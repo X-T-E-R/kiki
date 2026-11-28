@@ -1359,7 +1359,7 @@ describe('Sidebar entry distribution', () => {
     await act(async () => { expandButton?.click(); });
 
     const secondaryLabels = [...(nav?.querySelectorAll('[data-sidebar-secondary-nav] ul button') ?? [])].map((button) => button.children[1]?.textContent);
-    expect(secondaryLabels).toEqual(['Scheduled tasks', 'Capabilities', 'Discover Kiki']);
+    expect(secondaryLabels).toEqual(['Capabilities', 'Scheduled tasks', 'Discover Kiki']);
     expect(nav?.querySelector('[data-nav-board]')).toBeNull();
     expect(nav?.querySelector('[data-nav-cron]')).not.toBeNull();
     expect(nav?.querySelector('[data-nav-capabilities]')).not.toBeNull();
