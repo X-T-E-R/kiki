@@ -400,15 +400,20 @@ export function ConversationShell() {
   );
 
   const isLocalNewRoute = useMatch('/new') !== null;
-  const isPlaceNewRoute = useMatch('/p/:connectionId/new') !== null;
-  const isNewRoute = isLocalNewRoute || isPlaceNewRoute;
+  const isRemotePlaceNewRoute = useMatch('/p/:connectionId/new') !== null;
+  const isHomePlaceNewRoute = useMatch('/h/:homeId/new') !== null;
+  const isNewRoute = isLocalNewRoute || isRemotePlaceNewRoute || isHomePlaceNewRoute;
   const sessionSubrouteMatch = useMatch('/s/:id/*');
   const sessionDirectMatch = useMatch('/s/:id');
   const placeSessionSubrouteMatch = useMatch('/p/:connectionId/s/:id/*');
   const placeSessionDirectMatch = useMatch('/p/:connectionId/s/:id');
+  const homePlaceSessionSubrouteMatch = useMatch('/h/:homeId/s/:id/*');
+  const homePlaceSessionDirectMatch = useMatch('/h/:homeId/s/:id');
   const routeSessionId =
     placeSessionSubrouteMatch?.params.id
     ?? placeSessionDirectMatch?.params.id
+    ?? homePlaceSessionSubrouteMatch?.params.id
+    ?? homePlaceSessionDirectMatch?.params.id
     ?? sessionSubrouteMatch?.params.id
     ?? sessionDirectMatch?.params.id;
   const prevPhaseRef = useRef<ConversationPhase | null>(null);

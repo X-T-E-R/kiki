@@ -296,9 +296,13 @@ function makeSidebarSessionItem(
   const connectionId = source.isRemote && source.spaceKey.startsWith('remote:')
     ? source.spaceKey.slice('remote:'.length)
     : undefined;
-  const prefix = connectionId !== undefined ? `/p/${encodeURIComponent(connectionId)}` : '';
   const isLocalDefault = !source.isRemote && source.spaceKey === fallbackLocalSpaceKey;
-  const itemKey = source.isRemote ? `${source.spaceKey}:session:${row.id}` : `session:${row.id}`;
+  const prefix = connectionId !== undefined
+    ? `/p/${encodeURIComponent(connectionId)}`
+    : !isLocalDefault && source.spaceKey !== ''
+      ? `/h/${encodeURIComponent(source.spaceKey)}`
+      : '';
+  const itemKey = !isLocalDefault ? `${source.spaceKey}:session:${row.id}` : `session:${row.id}`;
   const refKey = encodeConversationRef({ spaceKey: source.spaceKey, kind: 'session', id: row.id });
   const seenSeq = seenV2[refKey]?.seq ?? (isLocalDefault ? (fallbackLocalSeen[row.id] ?? 0) : 0);
   const mode = sessionNotificationMode(session);
@@ -619,12 +623,16 @@ export function projectSidebarUnitGroups(
     const connectionId = source.isRemote && source.spaceKey.startsWith('remote:')
       ? source.spaceKey.slice('remote:'.length)
       : undefined;
-    const prefix = connectionId !== undefined ? `/p/${encodeURIComponent(connectionId)}` : '';
     const isLocalDefault = !source.isRemote && source.spaceKey === fallbackLocalSpaceKey;
+    const prefix = connectionId !== undefined
+      ? `/p/${encodeURIComponent(connectionId)}`
+      : !isLocalDefault && source.spaceKey !== ''
+        ? `/h/${encodeURIComponent(source.spaceKey)}`
+        : '';
 
     for (const room of source.rooms ?? []) {
       const baseRoomKey = roomSeenKey(room.id);
-      const itemKey = source.isRemote ? `${source.spaceKey}:${baseRoomKey}` : baseRoomKey;
+      const itemKey = !isLocalDefault ? `${source.spaceKey}:${baseRoomKey}` : baseRoomKey;
       if (seenRoomKeys.has(itemKey)) continue;
       seenRoomKeys.add(itemKey);
       const refKey = encodeConversationRef({ spaceKey: source.spaceKey, kind: 'room', id: room.id });

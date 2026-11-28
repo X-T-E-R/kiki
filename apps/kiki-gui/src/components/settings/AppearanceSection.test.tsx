@@ -110,7 +110,8 @@ beforeEach(async () => {
   resetLayoutPreferencesForTests();
   resetBackgroundPrefsCache();
   writeBackgroundPrefs({ light: null, dark: null, linked: true });
-  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+  vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
+    const url = String(input);
     const body = url.endsWith('/appearance/packs') ? PACKS : url.endsWith('/appearance/packs/dusk-harbor') ? { pack: PACK, bytes: 2048 } : null;
     return new Response(JSON.stringify(body === null ? { code: 40409, msg: 'not found', data: null } : { code: 0, msg: 'ok', data: body }), {
       status: 200,
@@ -614,19 +615,21 @@ describe('AppearanceSection', () => {
     expect(getSkinMock).toHaveBeenCalledWith('space-b-skin');
   });
 
-  it('defaults per-space Inbox and Activity off while AppRail is active, toggles them back on, and supports single-space auto-hide', async () => {
+  it('keeps per-space Activity on and Inbox off by default while AppRail is active, toggles both cleanly, and supports single-space auto-hide', async () => {
     const navGroup = container.querySelector('#st-card-appearance-layout [data-appearance-sidebar-nav]');
     expect(navGroup).not.toBeNull();
     expect(button('[data-appearance-nav-toggle="activity"]').getAttribute('aria-pressed')).toBe('false');
-    expect(button('[data-appearance-nav-toggle="usage"]').getAttribute('aria-pressed')).toBe('false');
+    expect(button('[data-appearance-nav-toggle="usage"]').getAttribute('aria-pressed')).toBe('true');
     expect(button('[data-appearance-nav-toggle="memory"]').getAttribute('aria-pressed')).toBe('true');
     expect(button('[data-appearance-nav-toggle="personas"]').getAttribute('aria-pressed')).toBe('true');
 
     await act(async () => { button('[data-appearance-nav-toggle="activity"]').click(); });
-    await act(async () => { button('[data-appearance-nav-toggle="usage"]').click(); });
     expect(button('[data-appearance-nav-toggle="activity"]').getAttribute('aria-pressed')).toBe('true');
-    expect(button('[data-appearance-nav-toggle="usage"]').getAttribute('aria-pressed')).toBe('true');
-    expect(readLayoutPreferences().railPinnedNavItems).toEqual(['memory', 'personas', 'activity', 'usage']);
+    expect(readLayoutPreferences().railPinnedNavItems).toEqual(['memory', 'personas', 'usage', 'activity']);
+
+    await act(async () => { button('[data-appearance-nav-toggle="usage"]').click(); });
+    expect(button('[data-appearance-nav-toggle="usage"]').getAttribute('aria-pressed')).toBe('false');
+    expect(readLayoutPreferences().railPinnedNavItems).toEqual(['memory', 'personas', 'activity']);
 
     const autoHideSwitch = container.querySelector<HTMLElement>('[data-auto-hide-single-space-rail]')!;
     expect(autoHideSwitch).not.toBeNull();
@@ -636,6 +639,7 @@ describe('AppearanceSection', () => {
   });
 
   it('renders pinnable rail plugin switches when plugins contribute rail/sidebar/toolbar panels', async () => {
+    await queryClient.cancelQueries({ queryKey: pluginGuiSlotsQueryKey('local', {}) });
     await act(async () => {
       queryClient.setQueryData(pluginGuiSlotsQueryKey('local', {}), [
         {
@@ -657,6 +661,7 @@ describe('AppearanceSection', () => {
         },
       ]);
     });
+    await renderAppearance();
     const railGroup = container.querySelector('#st-card-appearance-layout [data-appearance-rail-plugins]');
     expect(railGroup).not.toBeNull();
     const relayToggle = button('[data-appearance-rail-plugin-toggle="kiki-relay:relay"]');

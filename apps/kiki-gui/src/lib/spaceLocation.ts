@@ -98,7 +98,7 @@ export function useSpaceLocation(options?: {
   const controlClient = enabled
     ? (desktop ? localClient : (localClient ?? (inRemoteScope ? null : client)))
     : null;
-  const spaces = useSpaces(enabled && desktop ? controlClient : null);
+  const spaces = useSpaces(enabled ? controlClient : null);
   const remoteConnections = useRemoteConnections(enabled && resolvedConnectionId !== null ? controlClient : null);
   const handshake = useServerHandshake(
     enabled && (includeLocalMachine || (!inRemoteScope && !desktop)) ? controlClient : null,
@@ -106,7 +106,15 @@ export function useSpaceLocation(options?: {
 
   const here = currentSpace();
   const items = spaces.data ?? [];
-  const localResolved = resolveLocalSpace(here, conn?.localSpaceKey, items, t('st.spaces.main'), t('sidebar.space.unnamed'));
+  const inLocalHomePlace = typeof conn?.scopeId === 'string' && conn.scopeId.startsWith('local:') && conn.scopeId !== 'local';
+  const effectiveSpaceKey = inLocalHomePlace ? conn?.spaceKey : conn?.localSpaceKey;
+  const localResolved = resolveLocalSpace(
+    inLocalHomePlace ? null : here,
+    effectiveSpaceKey,
+    items,
+    t('st.spaces.main'),
+    t('sidebar.space.unnamed'),
+  );
   const localSpaceName = localResolved.name;
   const localMachineName = sanitizeHumanLabel(handshake.data?.targetLabel);
   const localComputerName =

@@ -30,6 +30,7 @@ import {
 import {
   buildPromptContent,
   flushDrafts,
+  qualifyPlaceDraftKey,
   readDraft,
   readNewSessionDraft,
   writeComposerState,
@@ -482,7 +483,11 @@ export function useNewSessionDraft({
     : personaDailySettingsKey(scopeId, dailyPersonaId);
   const draftKey = dailyPersonaId !== undefined
     ? personaDailyDraftKey(scopeId, dailyPersonaId)
-    : draftScopeId === 'local' ? DRAFT_KEY : `${DRAFT_KEY}:${draftScopeId}`;
+    : draftScopeId === 'local'
+      ? DRAFT_KEY
+      : draftScopeId.startsWith('local:') || draftScopeId.startsWith('remote:')
+        ? qualifyPlaceDraftKey(draftScopeId, DRAFT_KEY)
+        : `${DRAFT_KEY}:${draftScopeId}`;
   bindPendingNewSessionDraft({ scopeId, spaceKey, connectionId, draftKey });
   const navigate = useGuardedNavigate();
   const { t, locale } = useI18n();
@@ -1212,12 +1217,13 @@ export function useNewSessionDraft({
         const recoveryText = handoff.initialSkill !== undefined
           ? (handoff.initialSkill.userInput ?? `/${handoff.initialSkill.name}${handoff.initialSkill.args === '' ? '' : ` ${handoff.initialSkill.args}`}`)
           : handoff.initialPrompt;
+        const sessionDraftKey = qualifyPlaceDraftKey(scopeId, session.id);
         if (recoveryText !== undefined && recoveryText !== '') {
-          writeDraft(session.id, recoveryText);
+          writeDraft(sessionDraftKey, recoveryText);
           flushDrafts();
         }
         const effectiveAttachments = handoff.initialSkill?.attachments ?? handoff.initialAttachments;
-        writeComposerState(session.id, {
+        writeComposerState(sessionDraftKey, {
           attachments: effectiveAttachments ?? [],
           annotations: [],
           permissionMode: frozenHandoff.permissionMode,
@@ -1236,7 +1242,7 @@ export function useNewSessionDraft({
         // Let the route mount immediately while its guard revalidates it.
         queryClient.setQueryData(['space-view-target', scopeId, 'session', session.id], true);
         queryClient.setQueryData(['session', session.id], session);
-        const targetPath = placeSessionPath(connectionId, session.id);
+        const targetPath = placeSessionPath(scopeId, session.id);
         const navigateToSession = (onCancel: () => void) => navigate(targetPath, {
           state: {
             createdSession: { id: session.id, scopeId },

@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { PluginGuiSlotContribution, RemoteConnection } from '@kiki/protocol';
 import { readLayoutPreferences, writeLayoutPreferences } from '@kiki/session-core/settings';
 
-import { HostProvider, browserHost } from '../host';
+import { HostProvider, browserHost, type HostAdapter } from '../host';
 import { I18nProvider } from '../i18n';
 import { registerSessionPluginPanelOpener } from '../lib/pluginPanelPreview';
 import { ConnectionContext, type ConnectionValue } from '../state/connection';
@@ -78,9 +78,17 @@ describe('AppRail Zone 2 5-tone remote dots & Zone 3 plugin rail slots (real sea
   async function mountRail(options: {
     readonly initialEntry?: string;
     readonly remotes?: readonly RemoteConnection[];
+    readonly localSpaces?: ReadonlyArray<{ id: string; name: string; color?: string; path: string }>;
     readonly slots?: readonly PluginGuiSlotContribution[];
+    readonly hostOverride?: HostAdapter;
   }) {
-    const { initialEntry = '/new', remotes = [], slots = [] } = options;
+    const {
+      initialEntry = '/new',
+      remotes = [],
+      localSpaces = [],
+      slots = [],
+      hostOverride = browserHost,
+    } = options;
     const container = document.createElement('div');
     document.body.append(container);
     hosts.push(container);
@@ -102,7 +110,10 @@ describe('AppRail Zone 2 5-tone remote dots & Zone 3 plugin rail slots (real sea
             list: async () => remotes,
           },
           spaces: {
-            list: async () => ({ items: [] }),
+            list: async () => ({ items: localSpaces }),
+          },
+          homes: {
+            list: async () => ({ items: localSpaces }),
           },
         },
       },
@@ -148,7 +159,7 @@ describe('AppRail Zone 2 5-tone remote dots & Zone 3 plugin rail slots (real sea
       root.render(
         <QueryClientProvider client={queryClient}>
           <I18nProvider>
-            <HostProvider host={browserHost}>
+            <HostProvider host={hostOverride}>
               <ConnectionContext.Provider value={fakeConn}>
                 <MemoryRouter initialEntries={[initialEntry]}>
                   <LocationProbe onChange={(href) => { currentHref = href; }} />
@@ -189,15 +200,156 @@ describe('AppRail Zone 2 5-tone remote dots & Zone 3 plugin rail slots (real sea
       makeRemote('box-off', { label: 'Cold Box', state: 'offline' }),
     ];
 
-    const { container } = await mountRail({ initialEntry: '/new', remotes });
+    const { container } = await mountRail({
+      initialEntry: '/new',
+      remotes,
+      localSpaces: [
+        { id: 'main', name: 'Main space', path: 'C:/Users/example/.kiki' },
+        { id: 'h-niatavern01', name: '妮娅 · 私语酒馆', color: '#945439', path: 'C:/Users/example/.kiki-spaces/nia' },
+      ],
+    });
     expect(container.querySelector('[data-rail-plugins]')).toBeNull();
 
-    expect(container.querySelector('[data-rail-space="remote:ws-online"]')?.getAttribute('data-rail-space-dot')).toBe('online');
-    expect(container.querySelector('[data-rail-space="remote:mac-slow"]')?.getAttribute('data-rail-space-dot')).toBe('degraded');
+    // Zero native HTML `title=` attributes anywhere inside `[data-app-rail]`.
+    expect(container.querySelectorAll('[data-app-rail] [title]')).toHaveLength(0);
+
+    // 4-control Global Aggregation Pod with `全部空间` active on `/new` when `spaceScope === 'all'`.
+    expect(container.querySelectorAll('[data-rail-aggregated-group] button')).toHaveLength(4);
+    expect(container.querySelector('[data-rail-all-conversations]')?.getAttribute('aria-current')).toBe('page');
+    expect(container.querySelector('[data-rail-all-spaces]')?.getAttribute('aria-current')).toBeNull();
+
+    // Silence = healthy: `online` and `offline` render zero cutout dot; actionable/degraded states render single cutout dot.
+    const onlineTile = container.querySelector('[data-rail-space="remote:ws-online"]')!;
+    expect(onlineTile.getAttribute('data-rail-space-dot')).toBe('online');
+    expect(onlineTile.querySelector('[data-rail-space-cutout-dot]')).toBeNull();
+
+    const slowTile = container.querySelector('[data-rail-space="remote:mac-slow"]')!;
+    expect(slowTile.getAttribute('data-rail-space-dot')).toBe('degraded');
+    expect(slowTile.querySelector('[data-rail-space-cutout-dot="degraded"]')).not.toBeNull();
+
     expect(container.querySelector('[data-rail-space="remote:mac-stale-dup"]')).toBeNull();
-    expect(container.querySelector('[data-rail-space="remote:box-recovering"]')?.getAttribute('data-rail-space-dot')).toBe('reconnecting');
-    expect(container.querySelector('[data-rail-space="remote:box-auth"]')?.getAttribute('data-rail-space-dot')).toBe('action-required');
-    expect(container.querySelector('[data-rail-space="remote:box-off"]')?.getAttribute('data-rail-space-dot')).toBe('offline');
+    expect(container.querySelector('[data-rail-space="remote:box-recovering"] [data-rail-space-cutout-dot="reconnecting"]')).not.toBeNull();
+    expect(container.querySelector('[data-rail-space="remote:box-auth"] [data-rail-space-cutout-dot="action-required"]')).not.toBeNull();
+
+    const offlineTile = container.querySelector('[data-rail-space="remote:box-off"]')!;
+    expect(offlineTile.getAttribute('data-rail-space-dot')).toBe('offline');
+    expect(offlineTile.querySelector('[data-rail-space-cutout-dot]')).toBeNull();
+
+    // Local subspace renders centered bottom color bar, not corner dot.
+    expect(container.querySelector('[data-rail-space="space:h-niatavern01"] [data-rail-space-color-bar]')).not.toBeNull();
+
+    // Footer collapse button uses PanelLeftClose with aria-expanded="true".
+    const collapseBtn = container.querySelector('[data-sidebar-toggle="collapse"]')!;
+    expect(collapseBtn.getAttribute('aria-expanded')).toBe('true');
+    expect(collapseBtn.querySelector('[data-icon="panelLeftClose"]')).not.toBeNull();
+  });
+
+  it('binds Ctrl+1..9 only on desktop host (never browserHost and never Ctrl+0) and disables unavailable plugins on child /h/:homeId routes', async () => {
+    const remotes = [makeRemote('ws-online', { label: 'Mac', state: 'online', rttMs: 12 })];
+    const localSpaces = [
+      { id: 'main', name: 'Main space', path: 'C:/Users/example/.kiki' },
+      { id: 'h-niatavern01', name: '妮娅 · 私语酒馆', color: '#945439', path: 'C:/Users/example/.kiki-spaces/nia' },
+      { id: 'h-subtext01', name: 'Subtext', color: '#475569', path: 'C:/Users/example/.kiki-spaces/subtext' },
+    ];
+    const slots: PluginGuiSlotContribution[] = [
+      {
+        slot: 'rail-item',
+        pluginId: 'plug-main-only',
+        id: 'panel:p1',
+        panelId: 'p1',
+        bridge: 'kiki.panel.v1',
+        title: { default: 'Main Only Plugin' },
+        openMode: 'page',
+        defaultPinned: true,
+        dotTone: 'none',
+        order: 10,
+      },
+    ];
+
+    // 1. Browser host does NOT intercept Ctrl+2.
+    writeLayoutPreferences({ spaceScope: 'all' });
+    await mountRail({ initialEntry: '/new', remotes, localSpaces, slots, hostOverride: browserHost });
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Digit2', key: '2', ctrlKey: true, bubbles: true, cancelable: true }));
+    });
+    expect(readLayoutPreferences().spaceScope).toBe('all');
+
+    // 2. Desktop host binds Ctrl+2 -> `local:main`, Ctrl+3 -> `remote:ws-online`, Ctrl+4 -> `local:h-niatavern01` (`plugins=true`), Ctrl+5 -> `local:h-subtext01` (`plugins=false`), Ctrl+1 -> `all`, and ignores Ctrl+0.
+    const desktopHost = { ...browserHost, kind: 'electron' as const } as unknown as HostAdapter;
+    const prevFetch = globalThis.fetch;
+    const requestedPluginUrls: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      requestedPluginUrls.push(url);
+      if (url.includes('/api/api/')) {
+        return new Response(JSON.stringify({ code: 40401, msg: 'double_api_forbidden', data: null }), {
+          status: 404,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/local-homes/h-subtext01/plugins/gui-slots')) {
+        return new Response(JSON.stringify({ code: 0, msg: 'ok', data: { slots: [] } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/api/local-homes/h-niatavern01/plugins/gui-slots')) {
+        return new Response(JSON.stringify({ code: 0, msg: 'ok', data: { slots } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ code: 40401, msg: 'unexpected_url', data: null }), {
+        status: 404,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    try {
+      const mounted = await mountRail({ initialEntry: '/new', remotes, localSpaces, slots, hostOverride: desktopHost });
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Digit2', key: '2', ctrlKey: true, bubbles: true, cancelable: true }));
+      });
+      expect(readLayoutPreferences().spaceScope).toBe('local:main');
+
+      const zeroEvt = new KeyboardEvent('keydown', { code: 'Digit0', key: '0', ctrlKey: true, bubbles: true, cancelable: true });
+      await act(async () => { window.dispatchEvent(zeroEvt); });
+      expect(zeroEvt.defaultPrevented).toBe(false);
+
+      // Ctrl+3 -> paired remote `/p/ws-online/new` must NOT hit any fabricated `/proxy` plugin URL and must keep rail plugins enabled!
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Digit3', key: '3', ctrlKey: true, bubbles: true, cancelable: true }));
+      });
+      await flushMicrotasks(4);
+      expect(mounted.getHref()).toBe('/p/ws-online/new');
+      const plugBtnOnRemote = mounted.container.querySelector<HTMLButtonElement>('[data-rail-plugin="plug-main-only:p1"]')!;
+      expect(plugBtnOnRemote.getAttribute('data-rail-plugin-unavailable')).toBeNull();
+      expect(requestedPluginUrls.some((u) => u.includes('/proxy'))).toBe(false);
+
+      // Ctrl+4 -> child space `h-niatavern01` (`plugins=true`) hits `/api/local-homes/h-niatavern01/plugins/gui-slots` (no double `/api`) and keeps plugin enabled!
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Digit4', key: '4', ctrlKey: true, bubbles: true, cancelable: true }));
+      });
+      await flushMicrotasks(6);
+      expect(readLayoutPreferences().spaceScope).toBe('local:h-niatavern01');
+      expect(mounted.getHref()).toBe('/h/h-niatavern01/new');
+      const plugBtnOnSiyu = mounted.container.querySelector<HTMLButtonElement>('[data-rail-plugin="plug-main-only:p1"]')!;
+      expect(plugBtnOnSiyu.getAttribute('data-rail-plugin-unavailable')).toBeNull();
+
+      // Ctrl+5 -> child space `h-subtext01` (`plugins=false`, returning `[]`) dims/disables `plug-main-only` and clicking it is a no-op!
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Digit5', key: '5', ctrlKey: true, bubbles: true, cancelable: true }));
+      });
+      await flushMicrotasks(6);
+      expect(readLayoutPreferences().spaceScope).toBe('local:h-subtext01');
+      expect(mounted.getHref()).toBe('/h/h-subtext01/new');
+      const plugBtn = mounted.container.querySelector<HTMLButtonElement>('[data-rail-plugin="plug-main-only:p1"]')!;
+      expect(plugBtn.getAttribute('data-rail-plugin-unavailable')).toBe('true');
+      await act(async () => { plugBtn.click(); });
+      expect(mounted.getHref()).toBe('/h/h-subtext01/new');
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
   });
 
   it('pins kiki-relay by default with ok dot, opens page vs workspace panels, unpins via right-click menu, and overflows >5 items', async () => {

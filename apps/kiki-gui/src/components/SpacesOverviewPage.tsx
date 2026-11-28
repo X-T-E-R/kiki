@@ -286,8 +286,8 @@ export function SpacesOverviewPage({
   const mainSpaceRecord = localSpaces.find((item) => item.id === MAIN_SPACE_ID);
   const mainHomePath = mainSpaceRecord?.path ?? '';
   const otherLocalSpaces = useMemo(
-    () => localSpaces.filter((item) => item.id !== activeLocalHomeId),
-    [activeLocalHomeId, localSpaces],
+    () => localSpaces.filter((item) => item.id !== MAIN_SPACE_ID),
+    [localSpaces],
   );
 
   const allRemotePeers = useMemo(
@@ -378,12 +378,7 @@ export function SpacesOverviewPage({
     [localSource],
   );
 
-  const localTitle =
-    activeLocalHomeId === MAIN_SPACE_ID
-      ? t('sidebar.space.thisComputer')
-      : (localSpaces.find((s) => s.id === activeLocalHomeId)?.name ??
-        here?.name ??
-        activeLocalHomeId);
+  const localTitle = t('sidebar.space.thisComputer');
 
   const sshHosts = sshQuery.data?.hosts ?? [];
   const sshStatuses = sshQuery.data?.statuses ?? {};
@@ -549,9 +544,15 @@ export function SpacesOverviewPage({
   };
 
   const enterLocalMain = (newSession = false) => {
-    const targetKey = localSpaceKey || activeLocalHomeId;
+    if (activeLocalHomeId !== MAIN_SPACE_ID) {
+      const mode = launchWindowMode(readDesktopPrefs().windowMode);
+      void enterSpace(host, MAIN_SPACE_ID, mode, { inPlace: mode === 'switch' }).catch((err) => {
+        pushToast({ tone: 'error', text: errorText(locale, err) });
+      });
+      return;
+    }
     writeLayoutPreferences({
-      spaceScope: spaceKeyToScope(targetKey),
+      spaceScope: spaceKeyToScope(MAIN_SPACE_ID),
       sidebarCollapsed: false,
     });
     if (newSession) {
@@ -847,6 +848,33 @@ export function SpacesOverviewPage({
                 const tail = folderTail(space.path);
                 const openSubspace = () => {
                   const mode = launchWindowMode(readDesktopPrefs().windowMode);
+                  if (activeLocalHomeId === space.id) {
+                    writeLayoutPreferences({
+                      spaceScope: spaceKeyToScope(space.id),
+                      sidebarCollapsed: false,
+                    });
+                    const latestActive = localSource?.sessions.find((s) => !s.archived)?.id;
+                    void navigate(
+                      latestActive !== undefined
+                        ? `/s/${encodeURIComponent(latestActive)}`
+                        : '/new',
+                    );
+                    return;
+                  }
+                  if (activeLocalHomeId === MAIN_SPACE_ID && mode === 'switch') {
+                    writeLayoutPreferences({
+                      spaceScope: spaceKeyToScope(space.id),
+                      sidebarCollapsed: false,
+                    });
+                    const childSrc = multiSpaceSources.find((s) => s.spaceKey === space.id);
+                    const latestChildId = childSrc?.sessions.find((s) => !s.archived)?.id;
+                    void navigate(
+                      latestChildId !== undefined
+                        ? `/h/${encodeURIComponent(space.id)}/s/${encodeURIComponent(latestChildId)}`
+                        : `/h/${encodeURIComponent(space.id)}/new`,
+                    );
+                    return;
+                  }
                   void enterSpace(host, space.id, mode, {
                     inPlace: mode === 'switch',
                   }).catch((err) => {
@@ -941,6 +969,19 @@ export function SpacesOverviewPage({
                                 label: t('spaces.hub.enterSpace'),
                                 run: openSubspace,
                               },
+                              ...(desktop
+                                ? [
+                                    {
+                                      key: 'open-window',
+                                      label: t('sidebar.space.openInStandaloneWindow'),
+                                      run: () => {
+                                        void enterSpace(host, space.id, 'windows').catch((err) => {
+                                          pushToast({ tone: 'error', text: errorText(locale, err) });
+                                        });
+                                      },
+                                    },
+                                  ]
+                                : []),
                               {
                                 key: 'manage',
                                 label: t('spaces.hub.manageSpaces'),

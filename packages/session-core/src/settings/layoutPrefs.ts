@@ -73,11 +73,13 @@ export const DEFAULT_PINNED_NAV_ITEMS: readonly SidebarNavKey[] = [
   'usage',
 ];
 
-/** When the outer AppRail is active, cross-space Inbox and Usage already live
- * in the left rail's top trio, so per-space PrimaryNav defaults to memory & personas. */
+/** When the outer AppRail is active, cross-space Inbox lives in the left rail's
+ * aggregation pod, while per-space PrimaryNav keeps memory, personas, and
+ * single-space usage (`运行`) visible by default. */
 export const RAIL_DEFAULT_PINNED_NAV_ITEMS: readonly SidebarNavKey[] = [
   'memory',
   'personas',
+  'usage',
 ];
 
 const PHONE_PINNED_NAV_ITEMS: readonly SidebarNavKey[] = [];
@@ -160,8 +162,10 @@ export interface LayoutPreferences extends SessionListPreferences {
   unpinnedRailPlugins?: readonly string[];
   /** Whether that secondary navigation section is folded. Default: folded. */
   sidebarNavSectionCollapsed?: boolean;
-  /** Whether the sidebar persona group is folded. Default: expanded (`false`). */
+  /** Whether the sidebar persona group is folded in single-space view. Default: expanded (`false`). */
   sidebarPersonaSectionCollapsed?: boolean;
+  /** Whether the sidebar persona group is folded in `全部空间` aggregated view. Default: collapsed (`true`). */
+  sidebarAllSpacesPersonaCollapsed?: boolean;
   /** Whether the sidebar persona preview fold (>5 personas) is expanded to show all. */
   sidebarPersonasShowAll?: boolean;
 }
@@ -293,6 +297,9 @@ export function readLayoutPreferences(): LayoutPreferences {
   const sidebarPersonaSectionCollapsed = typeof stored['sidebarPersonaSectionCollapsed'] === 'boolean'
     ? stored['sidebarPersonaSectionCollapsed']
     : undefined;
+  const sidebarAllSpacesPersonaCollapsed = typeof stored['sidebarAllSpacesPersonaCollapsed'] === 'boolean'
+    ? stored['sidebarAllSpacesPersonaCollapsed']
+    : undefined;
   const sidebarPersonasShowAll = typeof stored['sidebarPersonasShowAll'] === 'boolean'
     ? stored['sidebarPersonasShowAll']
     : undefined;
@@ -322,6 +329,7 @@ export function readLayoutPreferences(): LayoutPreferences {
     ...(unpinnedRailPlugins !== undefined ? { unpinnedRailPlugins } : {}),
     sidebarNavSectionCollapsed,
     ...(sidebarPersonaSectionCollapsed !== undefined ? { sidebarPersonaSectionCollapsed } : {}),
+    ...(sidebarAllSpacesPersonaCollapsed !== undefined ? { sidebarAllSpacesPersonaCollapsed } : {}),
     ...(sidebarPersonasShowAll !== undefined ? { sidebarPersonasShowAll } : {}),
   };
 }
@@ -418,6 +426,11 @@ export function writeLayoutPreferences(patch: Partial<LayoutPreferences>): Layou
       : current.sidebarPersonaSectionCollapsed !== undefined
         ? { sidebarPersonaSectionCollapsed: current.sidebarPersonaSectionCollapsed }
         : {}),
+    ...(patch.sidebarAllSpacesPersonaCollapsed !== undefined
+      ? { sidebarAllSpacesPersonaCollapsed: patch.sidebarAllSpacesPersonaCollapsed }
+      : current.sidebarAllSpacesPersonaCollapsed !== undefined
+        ? { sidebarAllSpacesPersonaCollapsed: current.sidebarAllSpacesPersonaCollapsed }
+        : {}),
     ...(patch.sidebarPersonasShowAll !== undefined
       ? { sidebarPersonasShowAll: patch.sidebarPersonasShowAll }
       : current.sidebarPersonasShowAll !== undefined
@@ -465,6 +478,10 @@ export function writeLayoutPreferences(patch: Partial<LayoutPreferences>): Layou
 
 export function setSidebarPersonaSectionCollapsed(collapsed: boolean): LayoutPreferences {
   return writeLayoutPreferences({ sidebarPersonaSectionCollapsed: collapsed });
+}
+
+export function setSidebarAllSpacesPersonaCollapsed(collapsed: boolean): LayoutPreferences {
+  return writeLayoutPreferences({ sidebarAllSpacesPersonaCollapsed: collapsed });
 }
 
 export function setSidebarPersonasShowAll(showAll: boolean): LayoutPreferences {

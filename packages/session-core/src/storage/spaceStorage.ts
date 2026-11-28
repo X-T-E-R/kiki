@@ -69,16 +69,30 @@ export interface SpaceStorage {
   removeItem(key: string): void;
 }
 
+/** The storage key `key` maps to for an explicit target home (`main` or empty uses unprefixed keys). */
+export function spaceStorageKeyForHome(homeId: string | null | undefined, key: string): string {
+  const trimmed = typeof homeId === 'string' ? homeId.trim() : '';
+  return trimmed === '' || trimmed === 'main' ? key : `${SPACE_STORAGE_PREFIX}${trimmed}.${key}`;
+}
+
+/** Target-qualified `SpaceStorage` handle that never mutates the window's process-global `activeSpace()`. */
+export function spaceStorageForHome(homeId: string | null | undefined): SpaceStorage {
+  const trimmed = typeof homeId === 'string' ? homeId.trim() : '';
+  const prefix = trimmed === '' || trimmed === 'main' ? '' : `${SPACE_STORAGE_PREFIX}${trimmed}.`;
+  return {
+    getItem: (key) => localStorage.getItem(`${prefix}${key}`),
+    setItem: (key, value) => { localStorage.setItem(`${prefix}${key}`, value); },
+    removeItem: (key) => { localStorage.removeItem(`${prefix}${key}`); },
+  };
+}
+
 /** `localStorage` as the active space sees it — the drop-in for namespaced keys. */
-export const spaceStorage: SpaceStorage & { capture(): SpaceStorage } = {
-  capture: () => {
-    const prefix = active === null ? '' : `${SPACE_STORAGE_PREFIX}${active.homeId}.`;
-    return {
-      getItem: (key) => localStorage.getItem(`${prefix}${key}`),
-      setItem: (key, value) => { localStorage.setItem(`${prefix}${key}`, value); },
-      removeItem: (key) => { localStorage.removeItem(`${prefix}${key}`); },
-    };
-  },
+export const spaceStorage: SpaceStorage & {
+  capture(): SpaceStorage;
+  forHome(homeId: string | null | undefined): SpaceStorage;
+} = {
+  capture: () => spaceStorageForHome(active === null ? null : active.homeId),
+  forHome: (homeId) => spaceStorageForHome(homeId),
   getItem: (key) => localStorage.getItem(spaceStorageKey(key)),
   setItem: (key, value) => {
     localStorage.setItem(spaceStorageKey(key), value);

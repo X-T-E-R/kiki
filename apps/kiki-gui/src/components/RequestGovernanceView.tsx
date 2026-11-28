@@ -37,10 +37,10 @@ import {
 import { useLayoutPreferences } from '../lib/layoutHooks';
 import { useLiveAgentGovernance, type LiveAgentDimensionKind, type LiveAgentSnapshot } from '../lib/liveAgentGovernance';
 import { hasGuiPurpose, useRemoteConnections } from '../lib/remoteConnections';
-import { placeRoutePrefix } from '../lib/placeRoutes';
+import { parsePlaceRoute, placeRoutePrefix } from '../lib/placeRoutes';
 import { useSpaceLocation } from '../lib/spaceLocation';
 import { MAIN_SPACE_ID, currentSpaceId, useSpaces } from '../lib/spaces';
-import { ALL_SPACE_SCOPE, resolveSingleSpaceFallback } from '../lib/useMultiSpaceSessions';
+import { ALL_SPACE_SCOPE, resolveSingleSpaceFallback, useLocalHomeStatuses } from '../lib/useMultiSpaceSessions';
 import { useRequestGovernance } from '../lib/useRequestGovernance';
 import { sanitizeDisplayTitle, useSessionNames } from '../lib/threadTitles';
 import { ROOM_ITEMS_QUERY_KEY } from '../lib/useConversationList';
@@ -155,14 +155,15 @@ function formatLiveElapsed(
 export function RequestGovernanceView({ view = 'realtime' }: { view?: 'realtime' | 'limits' } = {}) {
   const { snapshot: requestSnapshot, stale: requestStale, loading: requestLoading } = useRequestGovernance();
   const liveAgent = useLiveAgentGovernance();
-  const { client, localClient, meta, localSpaceKey } = useConnection();
+  const { client, localClient, config, meta, localSpaceKey } = useConnection();
   const { t, locale, time } = useI18n();
   const location = useLocation();
   const navigate = useNavigate();
   const layoutPrefs = useLayoutPreferences();
   const { inRemoteScope, localSpaceName, spaceColor } = useSpaceLocation();
+  const inPlaceScope = inRemoteScope || parsePlaceRoute(location.pathname) !== undefined;
   const placePool = useOptionalPlaceClientPool();
-  const controlClient = localClient ?? (inRemoteScope ? null : client);
+  const controlClient = localClient ?? (inPlaceScope ? null : client);
   const hasRemoteApi = controlClient?.klient?.rest?.connections !== undefined;
   const remoteQuery = useRemoteConnections(hasRemoteApi ? controlClient : null);
   const spacesQuery = useSpaces(controlClient);
@@ -170,7 +171,7 @@ export function RequestGovernanceView({ view = 'realtime' }: { view?: 'realtime'
     () => resolveSingleSpaceFallback(location.search),
     [location.search],
   );
-  const localServerHomeId = !inRemoteScope ? meta?.server_home_id : undefined;
+  const localServerHomeId = !inPlaceScope ? meta?.server_home_id : undefined;
   const remoteComputers = useMemo<readonly RemoteConnection[]>(
     () =>
       (remoteQuery.data ?? []).filter(
@@ -180,12 +181,24 @@ export function RequestGovernanceView({ view = 'realtime' }: { view?: 'realtime'
       ),
     [localServerHomeId, remoteQuery.data],
   );
+  const otherLocalSpaces = useMemo(
+    () => (spacesQuery.data ?? []).filter((s) => s.id !== MAIN_SPACE_ID),
+    [spacesQuery.data],
+  );
   const hasMultipleSpaces =
     !forceSingleSpace &&
-    (remoteComputers.length > 0 ||
-      (spacesQuery.data ?? []).some((s) => s.id !== MAIN_SPACE_ID));
+    (remoteComputers.length > 0 || otherLocalSpaces.length > 0);
   const spaceScope = layoutPrefs.spaceScope ?? ALL_SPACE_SCOPE;
-  const isAllSpacesAggregated = !inRemoteScope && hasMultipleSpaces && spaceScope === ALL_SPACE_SCOPE;
+  const isAllSpacesAggregated = !inPlaceScope && hasMultipleSpaces && spaceScope === ALL_SPACE_SCOPE;
+  const localHomeStatuses = useLocalHomeStatuses({
+    baseUrl: config?.url ?? '',
+    token: config?.token,
+    enabled: isAllSpacesAggregated && otherLocalSpaces.length > 0,
+  });
+  const hotLocalChildSpaces = useMemo(() => {
+    const hotSet = new Set(localHomeStatuses.items.filter((st) => st.hot).map((st) => st.id));
+    return otherLocalSpaces.filter((sp) => hotSet.has(sp.id));
+  }, [localHomeStatuses.items, otherLocalSpaces]);
 
   const remoteLiveQueries = useQueries({
     queries: isAllSpacesAggregated
@@ -201,6 +214,33 @@ export function RequestGovernanceView({ view = 'realtime' }: { view?: 'realtime'
               rClient.listSessions({ page_size: 25 }).catch(() => ({ items: [] as readonly Session[] })),
               typeof rClient.getRequestGovernance === 'function'
                 ? rClient.getRequestGovernance().catch(() => undefined)
+                : Promise.resolve(undefined),
+            ]);
+            return {
+              sessions: sessPage.items.filter(
+                (s: Session) => !s.archived && (s.busy === true || s.executing === true),
+              ),
+              activeRequests: reqGov?.active ?? 0,
+            };
+          },
+        }))
+      : [],
+  });
+
+  const localChildLiveQueries = useQueries({
+    queries: isAllSpacesAggregated
+      ? hotLocalChildSpaces.map((sp) => ({
+          queryKey: ['multi-space-live-runtime', 'local-home', sp.id] as const,
+          enabled: placePool !== null,
+          staleTime: 10_000,
+          retry: false,
+          queryFn: async () => {
+            const cClient = placePool?.getOrCreateLocalHomeClient(sp.id) ?? null;
+            if (cClient === null) return { sessions: [] as readonly Session[], activeRequests: 0 };
+            const [sessPage, reqGov] = await Promise.all([
+              cClient.listSessions({ page_size: 25 }).catch(() => ({ items: [] as readonly Session[] })),
+              typeof cClient.getRequestGovernance === 'function'
+                ? cClient.getRequestGovernance().catch(() => undefined)
                 : Promise.resolve(undefined),
             ]);
             return {
@@ -612,7 +652,8 @@ export function RequestGovernanceView({ view = 'realtime' }: { view?: 'realtime'
           {(() => {
             const localCount = projection.sessionRows.length;
             const remoteTotal = remoteLiveQueries.reduce((acc, q) => acc + (q.data?.sessions.length ?? 0), 0);
-            const totalActiveAcrossSpaces = localCount + remoteTotal;
+            const childLocalTotal = localChildLiveQueries.reduce((acc, q) => acc + (q.data?.sessions.length ?? 0), 0);
+            const totalActiveAcrossSpaces = localCount + remoteTotal + childLocalTotal;
             return (
               <>
                 <button
@@ -626,7 +667,7 @@ export function RequestGovernanceView({ view = 'realtime' }: { view?: 'realtime'
                       : 'text-ink-soft hover:bg-ink/[0.04] hover:text-ink'
                   }`}
                 >
-                  <Icon name="profileThink" size={12} className="shrink-0 text-ink-soft" />
+                  <Icon name="layoutGrid" size={12} className="shrink-0 text-ink-soft" />
                   <span>{t('sidebar.space.allSpaces')}</span>
                   {totalActiveAcrossSpaces > 0 ? (
                     <span className="font-mono text-[11px] text-ink-faint tabular-nums">
@@ -693,6 +734,40 @@ export function RequestGovernanceView({ view = 'realtime' }: { view?: 'realtime'
                       ) : rBusy > 0 ? (
                         <span className="font-mono text-[11px] text-ink-faint tabular-nums">
                           {rBusy}
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })}
+                {hotLocalChildSpaces.map((sp, idx) => {
+                  const cQuery = localChildLiveQueries[idx];
+                  const cBusy = cQuery?.data?.sessions.length ?? 0;
+                  const chipKey = `local:${sp.id}`;
+                  const active = selectedSpaceFilter === chipKey;
+                  return (
+                    <button
+                      key={sp.id}
+                      type="button"
+                      data-governance-space-pill={chipKey}
+                      data-space-query-ready={cQuery?.isPending !== true ? 'true' : undefined}
+                      aria-pressed={active}
+                      onClick={() => { setSelectedSpaceFilter(chipKey); }}
+                      className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[12px] leading-4 transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink ${
+                        active
+                          ? 'bg-ink/[0.075] font-bold text-ink'
+                          : 'text-ink-soft hover:bg-ink/[0.04] hover:text-ink'
+                      }`}
+                    >
+                      <SpaceStamp
+                        spaceName={sp.name ?? sp.id}
+                        isRemote={false}
+                        colorHex={sp.color}
+                        variant="full"
+                        className={active ? 'font-bold text-ink' : 'text-ink-soft'}
+                      />
+                      {cBusy > 0 ? (
+                        <span className="font-mono text-[11px] text-ink-faint tabular-nums">
+                          {cBusy}
                         </span>
                       ) : null}
                     </button>
@@ -818,7 +893,7 @@ export function RequestGovernanceView({ view = 'realtime' }: { view?: 'realtime'
 
           {showSessionsColumn ? (
             <div className={splitLiveColumns ? 'min-w-0 space-y-6 lg:border-l lg:border-hairline lg:pl-8' : 'space-y-6'}>
-              {projection.sessionRows.length > 0 || (isAllSpacesAggregated && remoteComputers.length > 0) ? (
+              {projection.sessionRows.length > 0 || (isAllSpacesAggregated && (remoteComputers.length > 0 || hotLocalChildSpaces.length > 0)) ? (
                 <section
                   data-governance-sessions
                   data-execution-sessions
@@ -830,7 +905,7 @@ export function RequestGovernanceView({ view = 'realtime' }: { view?: 'realtime'
                       {locale === 'zh' ? '当前会话' : 'Current sessions'}
                     </h2>
                     <span data-governance-sessions-count className="text-[13px] leading-5 text-ink-faint tabular-nums">
-                      {projection.sessionRows.length + (isAllSpacesAggregated ? remoteLiveQueries.reduce((acc, q) => acc + (q.data?.sessions.length ?? 0), 0) : 0)}
+                      {projection.sessionRows.length + (isAllSpacesAggregated ? remoteLiveQueries.reduce((acc, q) => acc + (q.data?.sessions.length ?? 0), 0) + localChildLiveQueries.reduce((acc, q) => acc + (q.data?.sessions.length ?? 0), 0) : 0)}
                     </span>
                   </div>
                   {isAllSpacesAggregated ? (
@@ -902,7 +977,6 @@ export function RequestGovernanceView({ view = 'realtime' }: { view?: 'realtime'
                                     <button
                                       type="button"
                                       onClick={() => {
-                                        writeLayoutPreferences({ spaceScope: chipKey });
                                         void navigate(`/p/${encodeURIComponent(rec.id)}/s/${encodeURIComponent(sess.id)}`);
                                       }}
                                       className="min-w-0 flex-1 truncate text-left text-ink hover:underline"
@@ -920,6 +994,60 @@ export function RequestGovernanceView({ view = 'realtime' }: { view?: 'realtime'
                                 {!rOnline
                                   ? (locale === 'zh' ? '连接离线' : 'Offline')
                                   : (locale === 'zh' ? '在线空闲 · 当前无运行中会话' : 'Online · no active sessions')}
+                              </p>
+                            )}
+                          </div>
+                        );
+                      })}
+                      {hotLocalChildSpaces.map((sp, idx) => {
+                        const chipKey = `local:${sp.id}`;
+                        if (selectedSpaceFilter !== 'all' && selectedSpaceFilter !== chipKey) {
+                          return null;
+                        }
+                        const cSessions = localChildLiveQueries[idx]?.data?.sessions ?? [];
+                        return (
+                          <div key={sp.id} data-governance-space-chapter={chipKey} className="space-y-1">
+                            <div className="flex items-center justify-between pt-1 pb-0.5 text-[12px] leading-4">
+                              <SpaceStamp
+                                spaceName={sp.name ?? sp.id}
+                                isRemote={false}
+                                colorHex={sp.color}
+                                variant="full"
+                                className="font-bold text-ink-soft"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  writeLayoutPreferences({ spaceScope: chipKey });
+                                  void navigate(`/h/${encodeURIComponent(sp.id)}/usage`);
+                                }}
+                                className="text-[12px] leading-4 text-ink-faint transition-colors hover:text-ink"
+                              >
+                                {locale === 'zh' ? '进入空间运行 →' : 'Open space runtime →'}
+                              </button>
+                            </div>
+                            {cSessions.length > 0 ? (
+                              <ul className="divide-y divide-hairline border-t border-hairline">
+                                {cSessions.map((sess: Session) => (
+                                  <li key={sess.id} className="flex min-h-10 items-center justify-between gap-3 py-2 text-[13px] leading-5">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        void navigate(`/h/${encodeURIComponent(sp.id)}/s/${encodeURIComponent(sess.id)}`);
+                                      }}
+                                      className="min-w-0 flex-1 truncate text-left text-ink hover:underline"
+                                    >
+                                      {sanitizeDisplayTitle(sess.title ?? '') || t('sidebar.untitled')}
+                                    </button>
+                                    <span className="shrink-0 text-[12px] leading-4 text-ink-soft">
+                                      {t('sidebar.status.working')}
+                                    </span>
+                                  </li>
+                                ))}
+                              </ul>
+                            ) : (
+                              <p className="border-t border-hairline py-2.5 text-[12.5px] leading-4 text-ink-faint">
+                                {locale === 'zh' ? '在线空闲 · 当前无运行中会话' : 'Online · no active sessions'}
                               </p>
                             )}
                           </div>

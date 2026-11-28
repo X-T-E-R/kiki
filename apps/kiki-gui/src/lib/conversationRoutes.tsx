@@ -1,14 +1,14 @@
 import { Navigate, useLocation } from 'react-router-dom';
 import { parseConversationLink } from '@kiki/session-core/sessions';
-import { parsePlaceConnectionId, placeNewPath, placeRoutePrefix, stripPlacePrefix } from './placeRoutes';
+import { parsePlaceRoute, placeNewPath, stripPlacePrefix } from './placeRoutes';
 
 export function RoomLinkRedirect() {
   const location = useLocation();
-  const connectionId = parsePlaceConnectionId(location.pathname);
+  const placeTarget = parsePlaceRoute(location.pathname);
   const normalizedPath = stripPlacePrefix(location.pathname);
   const link = parseConversationLink(`${normalizedPath}${location.search}${location.hash}`);
   const target = link?.kind === 'room'
-    ? `${placeRoutePrefix(connectionId)}${link.href}`
-    : placeNewPath(connectionId);
+    ? `${placeTarget?.prefix ?? ''}${link.href}`
+    : placeNewPath(placeTarget?.scope);
   return <Navigate to={target} replace />;
 }

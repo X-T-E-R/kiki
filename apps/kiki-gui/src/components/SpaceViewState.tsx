@@ -40,18 +40,27 @@ export function SpaceViewMemory() {
 
 /** Check id-bearing routes before their controllers or task queries mount. */
 export function SpaceViewState({ children }: { readonly children: ReactNode }) {
-  const { client, scopeId, connectionId } = useConnection();
+  const { client, scopeId } = useConnection();
   const host = useHost();
   const { t } = useI18n();
   const location = useLocation();
   const sessionMatch = useMatch('/s/:id/*');
   const placeSessionMatch = useMatch('/p/:connectionId/s/:id/*');
+  const homePlaceSessionMatch = useMatch('/h/:homeId/s/:id/*');
   const roomMatch = useMatch('/rooms/:id');
   const placeRoomMatch = useMatch('/p/:connectionId/rooms/:id');
+  const homePlaceRoomMatch = useMatch('/h/:homeId/rooms/:id');
   const roomLinkMatch = useMatch('/r/:id');
   const placeRoomLinkMatch = useMatch('/p/:connectionId/r/:id');
-  const sessionId = placeSessionMatch?.params.id ?? sessionMatch?.params.id;
-  const roomId = placeRoomMatch?.params.id ?? placeRoomLinkMatch?.params.id ?? roomMatch?.params.id ?? roomLinkMatch?.params.id;
+  const homePlaceRoomLinkMatch = useMatch('/h/:homeId/r/:id');
+  const sessionId = placeSessionMatch?.params.id ?? homePlaceSessionMatch?.params.id ?? sessionMatch?.params.id;
+  const roomId =
+    placeRoomMatch?.params.id
+    ?? homePlaceRoomMatch?.params.id
+    ?? placeRoomLinkMatch?.params.id
+    ?? homePlaceRoomLinkMatch?.params.id
+    ?? roomMatch?.params.id
+    ?? roomLinkMatch?.params.id;
   const targetId = sessionId ?? roomId;
   const route = `${location.pathname}${location.search}${location.hash}`;
   const queryClient = useQueryClient();
@@ -141,7 +150,7 @@ export function SpaceViewState({ children }: { readonly children: ReactNode }) {
     markSpaceViewRoute(route);
   }, [checking, missing, targetId, target.isError, sessionId, route, scopeId, host]);
 
-  if (missing) return <Navigate to={placeNewPath(connectionId)} replace />;
+  if (missing) return <Navigate to={placeNewPath(scopeId)} replace />;
   if (checking) return <div className="p-8 text-[12.5px] text-ink-faint">{t('sidebar.loadingSessions')}</div>;
   return <>
     {target.isError ? <div role="alert" className="m-4 flex items-center gap-3 rounded-lg border border-danger/30 bg-danger/5 p-4 text-[13px] text-danger">

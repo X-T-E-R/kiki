@@ -39,11 +39,18 @@ import {
   type SpaceConversationSource,
 } from '@kiki/session-core/sessions';
 
+import { useQuery } from '@tanstack/react-query';
+
 import { useHost } from '../host';
 import { isDesktopHost } from '../host/host';
 import { useI18n } from '../i18n';
 import { useConnection } from '../state/connection';
-import { useOptionalPlaceClientPool, type PooledPlaceEntry } from '../state/placeClients';
+import {
+  asLocalHomePlacesHost,
+  buildLocalHomePlaceClient,
+  useOptionalPlaceClientPool,
+  type PooledPlaceEntry,
+} from '../state/placeClients';
 import { ApiError, createRemoteSpaceClient, type KikiClient } from './client';
 import { dedupeSessionsById } from '../components/persona/personaSessionUtils';
 import {
@@ -53,9 +60,113 @@ import {
   remoteSpaceKey,
   useRemoteConnections,
 } from './remoteConnections';
-import { MAIN_SPACE_ID, useSpaces, useSpaceStatuses } from './spaces';
+import {
+  MAIN_SPACE_ID,
+  currentSpaceId,
+  useSpaces,
+  useSpaceStatuses,
+  type SpaceListItem,
+} from './spaces';
 import { activeSpace } from './spaceStorage';
 import { startVisiblePoll } from './visiblePoll';
+
+export interface LocalHomeStatusItem {
+  readonly id: string;
+  readonly hot: boolean;
+  readonly serverHomeId?: string;
+  readonly busyCount: number;
+  readonly pendingCount: number;
+}
+
+export async function fetchLocalHomeStatuses(
+  baseConfig: { readonly url: string; readonly token?: string },
+  signal?: AbortSignal,
+): Promise<readonly LocalHomeStatusItem[] | null> {
+  const origin = (baseConfig.url === '' ? globalThis.location.origin : baseConfig.url).replace(/\/+$/, '');
+  const headers: Record<string, string> = { accept: 'application/json' };
+  if (typeof baseConfig.token === 'string' && baseConfig.token.trim() !== '') {
+    headers['authorization'] = `Bearer ${baseConfig.token.trim()}`;
+  }
+  try {
+    const response = await globalThis.fetch(`${origin}/api/local-homes/statuses`, {
+      method: 'GET',
+      headers,
+      signal,
+    });
+    if (!response.ok) return null;
+    const envelope = (await response.json()) as {
+      readonly code?: unknown;
+      readonly data?: { readonly items?: unknown };
+    } | null;
+    if (envelope?.code !== 0 || !Array.isArray(envelope.data?.items)) return null;
+    return envelope.data.items.flatMap((raw): LocalHomeStatusItem[] => {
+      if (typeof raw !== 'object' || raw === null) return [];
+      const rec = raw as Record<string, unknown>;
+      const id = typeof rec['id'] === 'string' ? rec['id'].trim() : '';
+      if (id === '') return [];
+      return [{
+        id,
+        hot: rec['hot'] === true,
+        serverHomeId: typeof rec['serverHomeId'] === 'string' ? rec['serverHomeId'] : undefined,
+        busyCount: typeof rec['busyCount'] === 'number' ? rec['busyCount'] : 0,
+        pendingCount: typeof rec['pendingCount'] === 'number' ? rec['pendingCount'] : 0,
+      }];
+    });
+  } catch {
+    return null;
+  }
+}
+
+export function useLocalHomeStatuses(options: {
+  readonly baseUrl: string;
+  readonly token?: string;
+  readonly enabled: boolean;
+}) {
+  const host = useHost();
+  const desktopStatuses = useSpaceStatuses(host, options.enabled);
+  const httpQuery = useQuery({
+    queryKey: ['spaces', 'local-home-statuses', options.baseUrl] as const,
+    queryFn: ({ signal }) =>
+      fetchLocalHomeStatuses({ url: options.baseUrl, token: options.token }, signal),
+    enabled: options.enabled,
+    refetchInterval: 8_000,
+    staleTime: 4_000,
+    retry: false,
+  });
+
+  const items = useMemo<readonly LocalHomeStatusItem[]>(() => {
+    if (httpQuery.data !== null && httpQuery.data !== undefined) {
+      return httpQuery.data;
+    }
+    return (desktopStatuses.data ?? []).map((st) => ({
+      id: st.homeId,
+      hot: st.hot,
+      busyCount: st.busyCount,
+      pendingCount: st.pendingCount,
+    }));
+  }, [httpQuery.data, desktopStatuses.data]);
+
+  return {
+    items,
+    refetch: httpQuery.refetch,
+  };
+}
+
+export function useMainFleetFallback(host: unknown, enabled: boolean) {
+  const placesHost = asLocalHomePlacesHost(host);
+  const canReadMainFleet = enabled && typeof placesHost.readMainFleet === 'function';
+  return useQuery({
+    queryKey: ['spaces', 'main-fleet-fallback'] as const,
+    queryFn: async () => {
+      if (placesHost.readMainFleet === undefined) return null;
+      return placesHost.readMainFleet();
+    },
+    enabled: canReadMainFleet,
+    staleTime: 15_000,
+    refetchInterval: 20_000,
+    retry: false,
+  });
+}
 
 export const ALL_SPACE_SCOPE = 'all';
 const SINGLE_SPACE_PREVIEW_STORAGE_KEY = 'kiki.singleSpacePreview';
@@ -164,11 +275,15 @@ export interface MultiSpaceSessionsResult {
   readonly loadingMoreSpaces: ReadonlySet<string>;
   readonly localSpaceKey: string;
   readonly localSpaceName: string;
+  readonly localSpaces: readonly SpaceListItem[];
+  readonly spacesLoading: boolean;
+  readonly localHomeStatuses: readonly LocalHomeStatusItem[];
   readonly remoteConnections: readonly RemoteConnection[];
   readonly remoteLoading: boolean;
   readonly hasMultipleSpaces: boolean;
   readonly refetchRemotes: () => Promise<void>;
   readonly refreshRemoteSpace: (connectionId: string) => Promise<void>;
+  readonly refreshLocalHomeSpace: (homeId: string) => Promise<void>;
   readonly loadMoreSpaceSessions: (spaceKey: string) => Promise<void>;
   readonly loadMoreSpaceGroupMembers: (spaceKey: string, groupId: string, cursor: string) => Promise<void>;
   readonly searchAcrossSpaces: (
@@ -293,8 +408,16 @@ async function fetchSpaceHead(
       filterSignature: sig,
       hasMoreSessions: unitPage.has_more && unitPage.next_cursor !== undefined,
       nextSessionCursor: unitPage.has_more ? unitPage.next_cursor : undefined,
-      rooms: roomsOutcome.status === 'fulfilled' ? (roomsOutcome.value ?? []) : undefined,
-      workspaces: workspacesOutcome.status === 'fulfilled' ? workspacesOutcome.value.items : undefined,
+      rooms:
+        roomsOutcome.status === 'fulfilled'
+          ? Array.isArray(roomsOutcome.value)
+            ? roomsOutcome.value
+            : []
+          : undefined,
+      workspaces:
+        workspacesOutcome.status === 'fulfilled' && Array.isArray(workspacesOutcome.value?.items)
+          ? workspacesOutcome.value.items
+          : undefined,
       partialFailure: workspacesOutcome.status === 'rejected' || roomsOutcome.status === 'rejected',
     };
   }
@@ -319,8 +442,16 @@ async function fetchSpaceHead(
     nextSessionCursor: sessionsPage.has_more
       ? (sessionsPage.next_cursor ?? sessionsPage.items.at(-1)?.id)
       : undefined,
-    rooms: roomsOutcome.status === 'fulfilled' ? (roomsOutcome.value ?? []) : undefined,
-    workspaces: workspacesOutcome.status === 'fulfilled' ? workspacesOutcome.value.items : undefined,
+    rooms:
+      roomsOutcome.status === 'fulfilled'
+        ? Array.isArray(roomsOutcome.value)
+          ? roomsOutcome.value
+          : []
+        : undefined,
+    workspaces:
+      workspacesOutcome.status === 'fulfilled' && Array.isArray(workspacesOutcome.value?.items)
+        ? workspacesOutcome.value.items
+        : undefined,
     partialFailure: workspacesOutcome.status === 'rejected' || roomsOutcome.status === 'rejected',
   };
 }
@@ -425,8 +556,27 @@ export function useMultiSpaceSessions({
   const remoteQuery = useRemoteConnections(enabled && hasRemoteApi ? controlClient : null, {
     poll: enabled && hasRemoteApi,
   });
-  const localSpacesQuery = useSpaces(desktop ? localClient : null);
-  useSpaceStatuses(host);
+  const localSpacesQuery = useSpaces(controlClient);
+  const isMainWindowRoot = currentSpaceId() === MAIN_SPACE_ID;
+  const childLocalSpaces = useMemo(
+    () => (isMainWindowRoot ? (localSpacesQuery.data ?? []).filter((item) => item.id !== MAIN_SPACE_ID) : []),
+    [isMainWindowRoot, localSpacesQuery.data],
+  );
+  const controlBaseUrl = controlClient?.baseUrl ?? config.url;
+  const controlToken = config.token;
+  const localHomeStatusesState = useLocalHomeStatuses({
+    baseUrl: controlBaseUrl,
+    token: controlToken,
+    enabled: enabled && isMainWindowRoot && (desktop || childLocalSpaces.length > 0),
+  });
+  const localHomeStatusById = useMemo(
+    () => new Map(localHomeStatusesState.items.map((item) => [item.id, item])),
+    [localHomeStatusesState.items],
+  );
+  const mainFleetFallback = useMainFleetFallback(
+    host,
+    enabled && !isMainWindowRoot && (remoteQuery.data?.length ?? 0) === 0,
+  );
 
   const localSpaceKey = connLocalSpaceKey ?? (inBrokeredScope ? 'main' : spaceKey);
   const here = activeSpace();
@@ -438,9 +588,13 @@ export function useMultiSpaceSessions({
 
   // Self-loop & canonical target.homeId dedup guard: never surface duplicate or self-loopback GUI peers.
   const localServerHomeId = !inBrokeredScope ? meta?.server_home_id : undefined;
+  const effectiveRawRemotes =
+    (remoteQuery.data?.length ?? 0) > 0
+      ? (remoteQuery.data ?? [])
+      : (mainFleetFallback.data?.remoteConnections ?? []);
   const remoteRecords = useMemo(
-    () => dedupeCanonicalGuiConnections(remoteQuery.data ?? [], localServerHomeId),
-    [remoteQuery.data, localServerHomeId],
+    () => dedupeCanonicalGuiConnections(effectiveRawRemotes, localServerHomeId),
+    [effectiveRawRemotes, localServerHomeId],
   );
   const onlineRemotes = useMemo(
     () => remoteRecords.filter((record) => isRemoteReachable(record)),
@@ -449,6 +603,19 @@ export function useMultiSpaceSessions({
   const onlineRemoteSignature = useMemo(
     () => onlineRemotes.map((r) => `${r.id}:${r.target.homeId}`).toSorted().join(','),
     [onlineRemotes],
+  );
+  const hotChildLocalSpaces = useMemo(
+    () =>
+      childLocalSpaces.filter((space) => {
+        if (localHomeStatusById.get(space.id)?.hot === true) return true;
+        const entry = placePool?.peekLocalHomeEntry(space.id);
+        return entry?.meta !== null && entry?.meta !== undefined;
+      }),
+    [childLocalSpaces, localHomeStatusById, placePool],
+  );
+  const hotChildSignature = useMemo(
+    () => hotChildLocalSpaces.map((s) => s.id).toSorted().join(','),
+    [hotChildLocalSpaces],
   );
 
   // Fallback local pool when rendered outside PlaceClientsProvider (e.g. unit tests).
@@ -466,28 +633,38 @@ export function useMultiSpaceSessions({
   const sidebarFilterSigRef = useRef(sidebarFilterSig);
   sidebarFilterSigRef.current = sidebarFilterSig;
 
-  const controlBaseUrl = controlClient?.baseUrl ?? config.url;
-  const controlToken = config.token;
-
   useEffect(() => {
     const pool = poolRef.current;
-    const desiredIds = new Set(onlineRemotes.map((r) => r.id));
+    const desiredIds = new Set([
+      ...onlineRemotes.map((r) => r.id),
+      ...hotChildLocalSpaces.map((s) => `local:${s.id}`),
+    ]);
     for (const [id, entry] of Array.from(pool.entries())) {
       const expectedGen = `${controlBaseUrl}|${controlToken}|${id}`;
-      if (!desiredIds.has(id) || entry.generationKey !== expectedGen || !hasRemoteApi) {
+      const isLocalEntry = id.startsWith('local:');
+      if (!desiredIds.has(id) || entry.generationKey !== expectedGen || (!isLocalEntry && !hasRemoteApi)) {
         pool.delete(id);
         void entry.client.dispose?.().catch?.(() => undefined);
       }
     }
-    if (remoteQuery.data === undefined) return;
-    if (placePool !== null) {
-      const enabledIds = new Set(remoteRecords.filter((r) => r.enabled).map((r) => r.id));
+    const remotesSettled = !hasRemoteApi || remoteQuery.data !== undefined;
+    const spacesSettled =
+      !localSpacesQuery.isFetching &&
+      (localSpacesQuery.data !== undefined || localSpacesQuery.fetchStatus === 'idle');
+    if (!remotesSettled && !spacesSettled) return;
+    if (placePool !== null && remotesSettled && spacesSettled) {
+      const enabledIds = new Set<string>([
+        ...remoteRecords.filter((r) => r.enabled).map((r) => r.id),
+        ...childLocalSpaces.map((s) => `local:${s.id}`),
+      ]);
       placePool.retainOnly(enabledIds);
     }
-    // Also drop snapshots for removed/disabled remotes so revoked peers leave the stream cleanly.
+    if (!remotesSettled || !spacesSettled) return;
+    // Also drop snapshots for removed/disabled remotes or deleted child spaces cleanly.
     const validKeys = new Set<string>([
       localSpaceKey,
       ...remoteRecords.filter((r) => r.enabled).map((r) => remoteSpaceKey(r.id)),
+      ...childLocalSpaces.map((s) => s.id),
     ]);
     setSnapshots((prev) => {
       let changed = false;
@@ -504,7 +681,22 @@ export function useMultiSpaceSessions({
       }
       return next;
     });
-  }, [onlineRemotes, remoteRecords, remoteQuery.data, controlBaseUrl, controlToken, hasRemoteApi, localSpaceKey, placePool]);
+  }, [
+    onlineRemotes,
+    hotChildLocalSpaces,
+    childLocalSpaces,
+    remoteRecords,
+    remoteQuery.data,
+    localSpacesQuery.isPending,
+    localSpacesQuery.isFetching,
+    localSpacesQuery.data,
+    localSpacesQuery.fetchStatus,
+    controlBaseUrl,
+    controlToken,
+    hasRemoteApi,
+    localSpaceKey,
+    placePool,
+  ]);
 
   useEffect(() => {
     const pool = poolRef.current;
@@ -538,6 +730,28 @@ export function useMultiSpaceSessions({
     poolRef.current.set(recordId, { generationKey, client: created });
     return created;
   }, [hasRemoteApi, controlClient, controlBaseUrl, controlToken, placePool]);
+
+  const getOrCreateLocalChildClient = useCallback((homeId: string): KikiClient | null => {
+    if (!isMainWindowRoot || controlClient === null || homeId === '' || homeId === MAIN_SPACE_ID) {
+      return null;
+    }
+    if (placePool !== null) {
+      return placePool.getOrCreateLocalHomeClient(homeId);
+    }
+    const poolKey = `local:${homeId}`;
+    const generationKey = `${controlBaseUrl}|${controlToken}|${poolKey}`;
+    const existing = poolRef.current.get(poolKey);
+    if (existing !== undefined && existing.generationKey === generationKey) {
+      return existing.client;
+    }
+    if (existing !== undefined) {
+      poolRef.current.delete(poolKey);
+      void existing.client.dispose?.().catch?.(() => undefined);
+    }
+    const created = buildLocalHomePlaceClient({ url: controlBaseUrl, token: controlToken }, homeId);
+    poolRef.current.set(poolKey, { generationKey, client: created });
+    return created;
+  }, [isMainWindowRoot, controlClient, controlBaseUrl, controlToken, placePool]);
 
   const isVerifiedActiveRemoteRecord = useCallback((record: RemoteConnection): boolean => {
     if (!inBrokeredScope || connectionId !== record.id) return false;
@@ -577,23 +791,64 @@ export function useMultiSpaceSessions({
     }
   }, [getOrCreateRemoteClient, placePool]);
 
-  // Immediately refresh a remote computer's sidebar snapshot when any mutation lands on it.
+  const refreshLocalHomeSpace = useCallback(async (homeId: string) => {
+    if (!isMainWindowRoot || homeId === '' || homeId === MAIN_SPACE_ID) return;
+    const placeEntry = placePool?.getOrCreateLocalHomeEntry(homeId) ?? null;
+    const targetClient = placeEntry?.client ?? getOrCreateLocalChildClient(homeId);
+    if (targetClient === null) return;
+    const controller = new AbortController();
+    const filter = sidebarFilterRef.current;
+    try {
+      const head = await fetchSpaceHead(targetClient, controller.signal, filter, metaCacheRef.current, placeEntry);
+      pollBackoffRef.current.delete(homeId);
+      setSnapshots((prev) => {
+        const next = new Map(prev);
+        next.set(homeId, mergeSpaceSnapshot(prev.get(homeId), head, Date.now(), filter?.sort ?? 'updated_desc'));
+        return next;
+      });
+      void localHomeStatusesState.refetch();
+    } catch {
+      if (controller.signal.aborted) return;
+      const prevBackoff = pollBackoffRef.current.get(homeId);
+      const failures = (prevBackoff?.failures ?? 0) + 1;
+      const delayMs = REMOTE_FAILURE_BACKOFF_MS[Math.min(failures - 1, REMOTE_FAILURE_BACKOFF_MS.length - 1)]!;
+      pollBackoffRef.current.set(homeId, { failures, nextRetryAt: Date.now() + delayMs });
+      setSnapshots((prev) => {
+        const existing = prev.get(homeId);
+        if (existing === undefined || existing.stale) return prev;
+        const next = new Map(prev);
+        next.set(homeId, { ...existing, stale: true });
+        return next;
+      });
+    }
+  }, [isMainWindowRoot, getOrCreateLocalChildClient, placePool, localHomeStatusesState.refetch]);
+
+  // Immediately refresh a remote computer's or local child space's sidebar snapshot when any mutation lands on it.
   useEffect(() => {
     if (placePool === null) return undefined;
-    return placePool.subscribeMutation((mutatedConnId) => {
-      pollBackoffRef.current.delete(remoteSpaceKey(mutatedConnId));
-      void refreshRemoteSpace(mutatedConnId);
+    return placePool.subscribeMutation((mutatedTargetId) => {
+      if (mutatedTargetId.startsWith('local:')) {
+        const hid = mutatedTargetId.slice('local:'.length);
+        pollBackoffRef.current.delete(hid);
+        void refreshLocalHomeSpace(hid);
+        return;
+      }
+      pollBackoffRef.current.delete(remoteSpaceKey(mutatedTargetId));
+      void refreshRemoteSpace(mutatedTargetId);
     });
-  }, [placePool, refreshRemoteSpace]);
+  }, [placePool, refreshLocalHomeSpace, refreshRemoteSpace]);
 
   const onlineRemotesRef = useRef(onlineRemotes);
   onlineRemotesRef.current = onlineRemotes;
+  const hotChildLocalSpacesRef = useRef(hotChildLocalSpaces);
+  hotChildLocalSpacesRef.current = hotChildLocalSpaces;
 
   useEffect(() => {
     if (!enabled) return;
     const needRemotePoll = onlineRemotesRef.current.some((r) => !isVerifiedActiveRemoteRecord(r));
+    const needChildPoll = hotChildLocalSpacesRef.current.length > 0;
     const needLocalBackgroundPoll = inBrokeredScope && controlClient !== null;
-    if (!needRemotePoll && !needLocalBackgroundPoll) return;
+    if (!needRemotePoll && !needChildPoll && !needLocalBackgroundPoll) return;
 
     const controller = new AbortController();
     let running = false;
@@ -617,6 +872,16 @@ export function useMultiSpaceSessions({
           if (remoteClient !== null) {
             const hasKnownMeta = placeEntry?.meta !== null && placeEntry?.meta !== undefined || metaCacheRef.current.get(remoteClient) != null;
             targets.push({ key, client: remoteClient, placeEntry, priority: hasKnownMeta ? 1 : 2 });
+          }
+        }
+        for (const childSpace of hotChildLocalSpacesRef.current) {
+          const key = childSpace.id;
+          const backoff = pollBackoffRef.current.get(key);
+          if (backoff !== undefined && now < backoff.nextRetryAt) continue;
+          const placeEntry = placePool?.getOrCreateLocalHomeEntry(key) ?? null;
+          const childClient = placeEntry?.client ?? getOrCreateLocalChildClient(key);
+          if (childClient !== null) {
+            targets.push({ key, client: childClient, placeEntry, priority: 1 });
           }
         }
         targets.sort((a, b) => a.priority - b.priority);
@@ -664,12 +929,14 @@ export function useMultiSpaceSessions({
   }, [
     enabled,
     onlineRemoteSignature,
+    hotChildSignature,
     sidebarFilterSig,
     isVerifiedActiveRemoteRecord,
     inBrokeredScope,
     controlClient,
     localSpaceKey,
     getOrCreateRemoteClient,
+    getOrCreateLocalChildClient,
     placePool,
   ]);
 
@@ -836,6 +1103,66 @@ export function useMultiSpaceSessions({
       });
     }
 
+    // 3. Hot/hydrated local child spaces when anchored on `main`.
+    for (const child of childLocalSpaces) {
+      const key = child.id;
+      const childLabel = child.name ?? child.id;
+      const snap = snapshots.get(key);
+      const status = localHomeStatusById.get(key);
+      const placeEntry = placePool?.peekLocalHomeEntry(key);
+      const isHot = status?.hot === true || (placeEntry?.meta !== null && placeEntry?.meta !== undefined);
+      const healthState: MultiSpaceHealth['state'] =
+        !isHot && snap === undefined
+          ? 'offline'
+          : snap?.stale === true
+            ? 'stale'
+            : isHot
+              ? 'online'
+              : 'stale';
+
+      if (isHot || snap !== undefined) {
+        const childSessions = dedupeSessionsById(snap?.sessions ?? [], true);
+        const childRooms = snap?.rooms ?? [];
+        const childWorkspaces = snap?.workspaces ?? [];
+        const childUnits = snap?.unitPages !== undefined
+          ? dedupeSidebarUnits(snap.unitPages)
+          : sessionsToFallbackUnits(childSessions);
+        outSources.push({
+          spaceKey: key,
+          spaceName: childLabel,
+          isRemote: false,
+          sessions: childSessions,
+          rooms: childRooms,
+          workspaces: childWorkspaces,
+        });
+        outUnitSources.push({
+          spaceKey: key,
+          spaceName: childLabel,
+          isRemote: false,
+          serverHomeId: snap?.serverHomeId ?? status?.serverHomeId ?? placeEntry?.meta?.server_home_id,
+          units: childUnits,
+          rooms: childRooms,
+          workspaces: childWorkspaces,
+          partialCoverage: healthState !== 'online' || snap?.sidebarGroupsCapable === false,
+        });
+        if (snap !== undefined) {
+          outHasMore.set(key, snap.hasMoreSessions);
+          if (snap.hasMoreSessions && snap.nextSessionCursor !== undefined) {
+            outNextCursors.set(key, snap.nextSessionCursor);
+          }
+        }
+      }
+
+      outHealth.set(key, {
+        spaceKey: key,
+        spaceName: childLabel,
+        isRemote: false,
+        state: healthState,
+        lastSyncedAt: snap?.lastSyncedAt,
+        color: child.color,
+      });
+    }
+
     return {
       sources: outSources,
       unitSources: outUnitSources,
@@ -855,6 +1182,9 @@ export function useMultiSpaceSessions({
     activeRooms,
     activeWorkspaces,
     remoteRecords,
+    childLocalSpaces,
+    localHomeStatusById,
+    placePool,
     isVerifiedActiveRemoteRecord,
   ]);
 
@@ -897,6 +1227,12 @@ export function useMultiSpaceSessions({
       if (snap?.sidebarGroupsCapable !== true) continue;
       const remoteClient = getOrCreateRemoteClient(record.id);
       if (remoteClient !== null) targets.push({ key, client: remoteClient });
+    }
+    for (const childSpace of hotChildLocalSpacesRef.current) {
+      const snap = snapshotsRef.current.get(childSpace.id);
+      if (snap?.sidebarGroupsCapable !== true) continue;
+      const childClient = getOrCreateLocalChildClient(childSpace.id);
+      if (childClient !== null) targets.push({ key: childSpace.id, client: childClient });
     }
 
     if (targets.length === 0) return;
@@ -952,7 +1288,16 @@ export function useMultiSpaceSessions({
     localSpaceKey,
     isVerifiedActiveRemoteRecord,
     getOrCreateRemoteClient,
+    getOrCreateLocalChildClient,
   ]);
+
+  const resolveSpaceClient = useCallback((targetSpaceKey: string): KikiClient | null => {
+    if (targetSpaceKey === localSpaceKey) return controlClient;
+    if (targetSpaceKey.startsWith('remote:')) {
+      return getOrCreateRemoteClient(targetSpaceKey.slice('remote:'.length));
+    }
+    return getOrCreateLocalChildClient(targetSpaceKey);
+  }, [controlClient, getOrCreateRemoteClient, getOrCreateLocalChildClient, localSpaceKey]);
 
   const loadMoreSpaceSessions = useCallback(async (targetSpaceKey: string) => {
     const currentSnap = snapshotsRef.current.get(targetSpaceKey);
@@ -964,11 +1309,7 @@ export function useMultiSpaceSessions({
     ) {
       return;
     }
-    const targetClient = targetSpaceKey === localSpaceKey
-      ? controlClient
-      : targetSpaceKey.startsWith('remote:')
-        ? getOrCreateRemoteClient(targetSpaceKey.slice('remote:'.length))
-        : null;
+    const targetClient = resolveSpaceClient(targetSpaceKey);
     if (targetClient === null) return;
 
     loadingMoreRef.current.add(targetSpaceKey);
@@ -1044,14 +1385,10 @@ export function useMultiSpaceSessions({
       loadingMoreRef.current.delete(targetSpaceKey);
       setLoadingMoreSpaces(new Set(loadingMoreRef.current));
     }
-  }, [controlClient, getOrCreateRemoteClient, localSpaceKey]);
+  }, [resolveSpaceClient]);
 
   const loadMoreSpaceGroupMembers = useCallback(async (targetSpaceKey: string, groupId: string, cursor: string) => {
-    const targetClient = targetSpaceKey === localSpaceKey
-      ? controlClient
-      : targetSpaceKey.startsWith('remote:')
-        ? getOrCreateRemoteClient(targetSpaceKey.slice('remote:'.length))
-        : null;
+    const targetClient = resolveSpaceClient(targetSpaceKey);
     const sidebarRest = targetClient?.klient.rest?.sidebar;
     if (sidebarRest === undefined) return;
     const filter = sidebarFilterRef.current;
@@ -1075,7 +1412,7 @@ export function useMultiSpaceSessions({
       });
       return next;
     });
-  }, [controlClient, getOrCreateRemoteClient, localSpaceKey]);
+  }, [resolveSpaceClient]);
 
   const searchAcrossSpaces = useCallback(async (
     rawQuery: string,
@@ -1128,6 +1465,19 @@ export function useMultiSpaceSessions({
         workspaces: remoteWorkspaces,
       });
     }
+    for (const childSpace of hotChildLocalSpaces) {
+      const key = childSpace.id;
+      if (!matchesSpaceScope(scope, key)) continue;
+      const childClient = getOrCreateLocalChildClient(key);
+      if (childClient === null) continue;
+      targets.push({
+        spaceKey: key,
+        spaceName: childSpace.name ?? childSpace.id,
+        isRemote: false,
+        client: childClient,
+        workspaces: snapshotsRef.current.get(key)?.workspaces ?? [],
+      });
+    }
 
     const results: SpaceConversationSource[] = [];
     await runWithConcurrency(targets, REMOTE_FETCH_CONCURRENCY, async (target) => {
@@ -1169,6 +1519,8 @@ export function useMultiSpaceSessions({
     client,
     controlClient,
     getOrCreateRemoteClient,
+    getOrCreateLocalChildClient,
+    hotChildLocalSpaces,
     inBrokeredScope,
     isVerifiedActiveRemoteRecord,
     localSpaceKey,
@@ -1176,7 +1528,7 @@ export function useMultiSpaceSessions({
     remoteRecords,
   ]);
 
-  const localSpaceCount = desktop ? Math.max(1, (localSpacesQuery.data ?? []).length) : 1;
+  const localSpaceCount = Math.max(1, (localSpacesQuery.data ?? []).length);
   const hasMultipleSpaces = localSpaceCount > 1 || remoteRecords.length > 0;
   const remoteLoading = hasRemoteApi && remoteQuery.isPending && remoteQuery.data === undefined;
 
@@ -1194,11 +1546,15 @@ export function useMultiSpaceSessions({
     loadingMoreSpaces,
     localSpaceKey,
     localSpaceName,
+    localSpaces: localSpacesQuery.data ?? [],
+    spacesLoading: localSpacesQuery.isPending,
+    localHomeStatuses: localHomeStatusesState.items,
     remoteConnections: remoteRecords,
     remoteLoading,
     hasMultipleSpaces,
     refetchRemotes,
     refreshRemoteSpace,
+    refreshLocalHomeSpace,
     loadMoreSpaceSessions,
     loadMoreSpaceGroupMembers,
     searchAcrossSpaces,

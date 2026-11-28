@@ -167,11 +167,15 @@ export function mergeMultiSpaceConversationItems(
     const connectionId = space.isRemote && space.spaceKey.startsWith('remote:')
       ? space.spaceKey.slice('remote:'.length)
       : undefined;
-    const prefix = connectionId !== undefined ? `/p/${encodeURIComponent(connectionId)}` : '';
     const isLocalDefault = !space.isRemote && space.spaceKey === fallbackLocalSpaceKey;
+    const prefix = connectionId !== undefined
+      ? `/p/${encodeURIComponent(connectionId)}`
+      : !isLocalDefault && space.spaceKey !== ''
+        ? `/h/${encodeURIComponent(space.spaceKey)}`
+        : '';
 
     for (const session of space.sessions) {
-      const itemKey = space.isRemote ? `${space.spaceKey}:session:${session.id}` : `session:${session.id}`;
+      const itemKey = !isLocalDefault ? `${space.spaceKey}:session:${session.id}` : `session:${session.id}`;
       if (seenKeys.has(itemKey)) continue;
       seenKeys.add(itemKey);
       const refKey = encodeConversationRef({ spaceKey: space.spaceKey, kind: 'session', id: session.id });
@@ -197,7 +201,7 @@ export function mergeMultiSpaceConversationItems(
 
     for (const room of space.rooms ?? []) {
       const baseRoomKey = roomSeenKey(room.id);
-      const itemKey = space.isRemote ? `${space.spaceKey}:${baseRoomKey}` : baseRoomKey;
+      const itemKey = !isLocalDefault ? `${space.spaceKey}:${baseRoomKey}` : baseRoomKey;
       if (seenKeys.has(itemKey)) continue;
       seenKeys.add(itemKey);
       const refKey = encodeConversationRef({ spaceKey: space.spaceKey, kind: 'room', id: room.id });

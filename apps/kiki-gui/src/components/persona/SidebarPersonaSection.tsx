@@ -16,6 +16,7 @@ import { isPinnedSession, sessionAttentionCursor, sessionRowState } from '@kiki/
 import {
   markConversationSeen,
   markSessionSeen,
+  setSidebarAllSpacesPersonaCollapsed,
   setSidebarPersonaSectionCollapsed,
   setSidebarPersonasShowAll,
   type SessionSeenMap,
@@ -23,6 +24,7 @@ import {
 
 import { useI18n } from '../../i18n';
 import { BOTS_QUERY_KEY } from '../../lib/botRooms';
+import { placeRoutePrefix as resolvePlaceRoutePrefix } from '../../lib/placeRoutes';
 import { useLayoutPreferences } from '../../lib/layoutHooks';
 import { invalidatePersonaSessionLists } from '../../lib/personaFreshness';
 import { pushToast } from '../../lib/toasts';
@@ -217,6 +219,8 @@ export interface SidebarPersonaSectionProps {
   readonly workspaceOptions?: readonly WorkspaceCatalogEntry[];
   /** Room names for member rows; the ids are what the row opens. */
   readonly rooms?: readonly RoomListItem[];
+  /** True when rendered in `全部空间` aggregated mode (defaults to compact/collapsed). */
+  readonly aggregatedAllSpaces?: boolean;
 }
 
 export function SidebarPersonaSection({
@@ -225,20 +229,20 @@ export function SidebarPersonaSection({
   seen,
   workspaceOptions,
   rooms = [],
+  aggregatedAllSpaces = false,
 }: SidebarPersonaSectionProps) {
   const { t, locale } = useI18n();
   const navigate = useGuardedNavigate();
   const location = useLocation();
   const queryClient = useQueryClient();
-  const { client, spaceKey, connectionId } = useConnection();
-  const placeRoutePrefix =
-    typeof connectionId === 'string' && connectionId !== ''
-      ? `/p/${encodeURIComponent(connectionId)}`
-      : '';
+  const { client, spaceKey, scopeId } = useConnection();
+  const placeRoutePrefix = resolvePlaceRoutePrefix(scopeId);
   const personasBasePath = `${placeRoutePrefix}/personas`;
   const sessionMenu = useSessionContextMenu({ activeSessionId, portal: true });
   const layoutPrefs = useLayoutPreferences();
-  const collapsed = layoutPrefs.sidebarPersonaSectionCollapsed === true;
+  const collapsed = aggregatedAllSpaces
+    ? (layoutPrefs.sidebarAllSpacesPersonaCollapsed ?? true)
+    : (layoutPrefs.sidebarPersonaSectionCollapsed === true);
   const showAllPersonas = layoutPrefs.sidebarPersonasShowAll === true;
   const privateFilter = layoutPrefs.filters.private ?? 'hide';
 
@@ -808,11 +812,22 @@ export function SidebarPersonaSection({
             data-sidebar-personas-toggle
             aria-expanded={!collapsed}
             aria-label={collapsed ? t('persona.expandSection') : t('persona.collapseSection')}
-            onClick={() => { setSidebarPersonaSectionCollapsed(!collapsed); }}
+            onClick={() => {
+              if (aggregatedAllSpaces) {
+                setSidebarAllSpacesPersonaCollapsed(!collapsed);
+              } else {
+                setSidebarPersonaSectionCollapsed(!collapsed);
+              }
+            }}
             className="row-interactive flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md px-1 text-left text-[12px] leading-4 font-bold text-section-ink transition-colors duration-[var(--kiki-motion-quick)] hover:text-ink pointer-coarse:h-11"
           >
             <DisclosureChevron open={!collapsed} size={12} className="shrink-0 text-ink-faint" />
             <span className="min-w-0 truncate">{t('persona.groupTitle')}</span>
+            {collapsed && visiblePersonas.length > 0 ? (
+              <span className="shrink-0 font-mono text-[11px] leading-4 font-normal text-ink-faint tabular-nums">
+                {visiblePersonas.length}
+              </span>
+            ) : null}
             {collapsed && (collapsedLife !== 'idle' || collapsedUnreadTotal > 0) ? (
               <span data-sidebar-personas-attention className="ml-0.5 flex shrink-0 items-center gap-1">
                 <SidebarRowDot signal kind={sidebarDotKindFromLife(collapsedLife) ?? 'unread'} />

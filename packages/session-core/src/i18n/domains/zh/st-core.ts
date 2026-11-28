@@ -1866,7 +1866,7 @@ export const stCoreZh = {
   'st.shortcuts.unsupported': '不能使用 {key}，请换一个按键。',
   'st.sidebarNav.autoHideSingleSpaceRail': '只有一个空间时自动隐藏最左侧空间栏',
   'st.sidebarNav.autoHideSingleSpaceRailHint': '默认保持显示，避免新增设备或空间时界面跳动；开启后在单空间下自动收起。',
-  'st.sidebarNav.railHint': '左侧空间栏开启时，「待办」与「运行」默认收在最左栏聚合入口；勾选可在每个空间的侧栏内单独显示该空间自己的待办与运行。',
+  'st.sidebarNav.railHint': '左侧空间栏开启时，「待办」默认收在最左栏聚合入口，而每个空间侧栏内保留「运行」用于查看该空间自身的运行情况；你也可在此随时开启或关闭各项工具。',
   'st.sidebarNav.railPluginsHint': '声明为全局栏的插件（如加密中转）默认常驻最左侧栏，也可将任意插件面板固定到最左侧栏。',
   'st.sidebarNav.railPluginsTitle': '最左侧栏常驻插件',
   'st.sidebarNav.title': '侧栏常用工具',

@@ -65,7 +65,7 @@ import { readWindowModeId, writeWindowModeId } from './lib/workModes';
 import { landingRouteFor } from './lib/workModeStartup';
 import { useHost } from './host';
 import { isDesktopHost } from './host/host';
-import { writeDraft } from '@kiki/session-core/composer';
+import { qualifyPlaceDraftKey, writeDraft } from '@kiki/session-core/composer';
 import {
   adjacentRunningSession,
   arrangePinnedFirst,
@@ -112,7 +112,7 @@ import { handleFindShortcut, QUICK_SWITCHER_EVENT, type FindRoute } from './lib/
 import { anyOverlayOpen, registerOverlay } from './lib/uiBusy';
 import { startVisiblePoll } from './lib/visiblePoll';
 import { useConversationSeen } from './lib/conversationOpen';
-import { parsePlaceConnectionId, placeNewPath, stripPlacePrefix } from './lib/placeRoutes';
+import { parsePlaceRoute, placeNewPath, stripPlacePrefix } from './lib/placeRoutes';
 import { useAwayNotifications } from './lib/useAwayNotifications';
 import { useInboxTriageState } from './lib/useInboxTriageState';
 import {
@@ -279,6 +279,35 @@ function PlaceOutlet({
   );
 }
 
+function LocalHomePlaceOutlet({
+  localSpaces,
+  spacesLoaded,
+  localHomeStatuses,
+  onLocalHomeReady,
+}: {
+  readonly localSpaces: readonly import('./lib/spaces').SpaceListItem[];
+  readonly spacesLoaded: boolean;
+  readonly localHomeStatuses: readonly import('./lib/useMultiSpaceSessions').LocalHomeStatusItem[];
+  readonly onLocalHomeReady: (homeId: string) => void;
+}) {
+  const { homeId } = useParams<{ homeId: string }>();
+  const status = useMemo(
+    () => (homeId === undefined ? undefined : localHomeStatuses.find((item) => item.id === homeId)),
+    [homeId, localHomeStatuses],
+  );
+  return (
+    <PlaceClientProvider
+      homeId={homeId}
+      localSpaces={localSpaces}
+      spacesLoaded={spacesLoaded}
+      localHomeHot={status?.hot}
+      onLocalHomeReady={onLocalHomeReady}
+    >
+      <Outlet />
+    </PlaceClientProvider>
+  );
+}
+
 function ActiveDiscoveryTourTag() {
   const { state } = useDiscovery();
   if (state.lifecycle !== 'active' && state.lifecycle !== 'left') return null;
@@ -426,11 +455,14 @@ function NormalApp() {
     [privateFilter, showArchived, workspaceFilter],
   );
   const focusedScopeKey = spaceScopeToKey(layoutPrefs.spaceScope);
-  const focusedRemoteConnId = focusedScopeKey?.startsWith('remote:')
-    ? focusedScopeKey.slice('remote:'.length)
-    : undefined;
-  const newSessionPath = focusedRemoteConnId !== undefined
-    ? placeNewPath(focusedRemoteConnId)
+  const focusedPlaceTarget =
+    focusedScopeKey === undefined || focusedScopeKey === spaceKey
+      ? undefined
+      : focusedScopeKey.startsWith('remote:')
+        ? focusedScopeKey
+        : `local:${focusedScopeKey}`;
+  const newSessionPath = focusedPlaceTarget !== undefined
+    ? placeNewPath(focusedPlaceTarget)
     : (workspaceFilter === undefined ? '/new' : `/new?workspace=${encodeURIComponent(workspaceFilter)}`);
   const [quickSwitcherOpen, setQuickSwitcherOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
@@ -642,17 +674,27 @@ function NormalApp() {
 
   const localSessionMatch = useMatch('/s/:id/*');
   const placeSessionMatch = useMatch('/p/:connectionId/s/:id/*');
+  const homePlaceSessionMatch = useMatch('/h/:homeId/s/:id/*');
   const placeNewMatch = useMatch('/p/:connectionId/new');
+  const homePlaceNewMatch = useMatch('/h/:homeId/new');
   const placeRoomMatch = useMatch('/p/:connectionId/rooms/:id');
-  const activePlaceConnectionId = parsePlaceConnectionId(location.pathname);
-  const activeSessionId = placeSessionMatch?.params.id ?? localSessionMatch?.params.id;
+  const homePlaceRoomMatch = useMatch('/h/:homeId/rooms/:id');
+  const activePlaceRoute = parsePlaceRoute(location.pathname);
+  const activeSessionId =
+    placeSessionMatch?.params.id
+    ?? homePlaceSessionMatch?.params.id
+    ?? localSessionMatch?.params.id;
   const localComposerAgentMatch = useMatch('/s/:id/agent/:agentId');
   const placeComposerAgentMatch = useMatch('/p/:connectionId/s/:id/agent/:agentId');
-  const composerAgentMatch = placeComposerAgentMatch ?? localComposerAgentMatch;
-  const activeComposerScopeId = activePlaceConnectionId !== undefined ? `remote:${activePlaceConnectionId}` : scopeId;
+  const homePlaceComposerAgentMatch = useMatch('/h/:homeId/s/:id/agent/:agentId');
+  const composerAgentMatch =
+    placeComposerAgentMatch
+    ?? homePlaceComposerAgentMatch
+    ?? localComposerAgentMatch;
+  const activeComposerScopeId = activePlaceRoute !== undefined ? activePlaceRoute.scope : scopeId;
   useNavigationComposerFocus(activeComposerScopeId, activeSessionId, composerAgentMatch?.params.agentId);
   const cleanAppPathname = stripPlacePrefix(location.pathname);
-  const isNewRoute = useMatch('/new') !== null || placeNewMatch !== null;
+  const isNewRoute = useMatch('/new') !== null || placeNewMatch !== null || homePlaceNewMatch !== null;
   const isSettingsRoute = cleanAppPathname === '/settings' || cleanAppPathname.startsWith('/settings/');
   const isUsageRoute = cleanAppPathname === '/usage';
 
@@ -923,10 +965,8 @@ function NormalApp() {
     enabled: !drawerClosed,
   });
   const localRoomMatch = useMatch('/rooms/:id');
-  const activeRoomId = placeRoomMatch?.params.id ?? localRoomMatch?.params.id;
-  const activePlaceSpaceKey = activePlaceConnectionId !== undefined
-    ? `remote:${activePlaceConnectionId}`
-    : spaceKey;
+  const activeRoomId = placeRoomMatch?.params.id ?? homePlaceRoomMatch?.params.id ?? localRoomMatch?.params.id;
+  const activePlaceSpaceKey = activePlaceRoute !== undefined ? activePlaceRoute.spaceKey : spaceKey;
   const activeConversationKey = activeSessionId !== undefined
     ? encodeConversationRef({ spaceKey: activePlaceSpaceKey, kind: 'session', id: activeSessionId })
     : activeRoomId !== undefined
@@ -946,14 +986,14 @@ function NormalApp() {
   }, [inboxTriage.inbox]);
   const activePlaceSource = useMemo(
     () =>
-      activePlaceConnectionId !== undefined
-        ? multiSpace.sources.find((entry) => entry.spaceKey === `remote:${activePlaceConnectionId}`)
+      activePlaceRoute !== undefined
+        ? multiSpace.sources.find((entry) => entry.spaceKey === activePlaceRoute.spaceKey)
         : undefined,
-    [activePlaceConnectionId, multiSpace.sources],
+    [activePlaceRoute, multiSpace.sources],
   );
   const activePlaceSessions = useMemo(
-    () => (activePlaceConnectionId === undefined ? sessions : (activePlaceSource?.sessions ?? [])),
-    [activePlaceConnectionId, activePlaceSource, sessions],
+    () => (activePlaceRoute === undefined ? sessions : (activePlaceSource?.sessions ?? [])),
+    [activePlaceRoute, activePlaceSource, sessions],
   );
   const activePlaceRooms = activePlaceSource?.rooms ?? [];
   const activePlaceWorkspaces = useMemo<readonly WorkspaceCatalogEntry[]>(
@@ -972,16 +1012,16 @@ function NormalApp() {
     (target: To) => {
       if (
         typeof target === 'string' &&
-        activePlaceConnectionId !== undefined &&
+        activePlaceRoute !== undefined &&
         target.startsWith('/') &&
-        !target.startsWith('/p/')
+        parsePlaceRoute(target) === undefined
       ) {
-        void navigate(`/p/${encodeURIComponent(activePlaceConnectionId)}${target}`);
+        void navigate(`${activePlaceRoute.prefix}${target}`);
         return;
       }
       void navigate(target);
     },
-    [activePlaceConnectionId, navigate],
+    [activePlaceRoute, navigate],
   );
   const sessionGroups = useMemo<readonly SessionGroup<ConversationListItem>[]>(() => {
     if (sidebarGroupsCapable) return [];
@@ -1004,7 +1044,7 @@ function NormalApp() {
     // A Bot's active home and a room member's own session keep their single
     // address (the Persona rows above, the room's row); everything else lists here.
     const items = rawItems.filter((item) =>
-      item.kind === 'room' || item.isRemote === true || !shouldHideFromSessionGroups(item.session, rawPersonaDirectory));
+      item.kind === 'room' || (item.spaceKey ?? spaceKey) !== spaceKey || !shouldHideFromSessionGroups(item.session, rawPersonaDirectory));
     const mergedWorkspaces: NamedConversationWorkspace[] = [...workspaceOptions];
     if (!localOnlyMatching) {
       const seenWs = new Set(workspaceOptions.map((ws) => ws.id));
@@ -1082,8 +1122,8 @@ function NormalApp() {
       seenV2,
       fallbackLocalSpaceKey: spaceKey,
       fallbackLocalSeen: seen,
-      shouldHideRow: (_row, session, _rowSpaceKey, isRemote) =>
-        !isRemote && shouldHideFromSessionGroups(session, rawPersonaDirectory),
+      shouldHideRow: (_row, session, rowSpaceKey) =>
+        rowSpaceKey === spaceKey && shouldHideFromSessionGroups(session, rawPersonaDirectory),
     });
   }, [
     sidebarGroupsCapable,
@@ -1100,7 +1140,9 @@ function NormalApp() {
     rawPersonaDirectory,
   ]);
 
-  const isRemoteSpaceFocused = activeSpaceScope.startsWith('remote:');
+  const isNonRootSpaceFocused =
+    activeSpaceScope !== ALL_SPACE_SCOPE &&
+    spaceScopeToKey(activeSpaceScope) !== spaceKey;
   const activeSessionsQuery = useMemo(() => {
     const base = sidebarGroupsCapable
       ? {
@@ -1113,10 +1155,10 @@ function NormalApp() {
           fetchNextPage: sidebarUnits.fetchNextPage,
         }
       : sessionsQuery;
-    if (!isRemoteSpaceFocused) return base;
+    if (!isNonRootSpaceFocused) return base;
     return {
       ...base,
-      isLoading: multiSpace.remoteLoading && activePlaceSessions.length === 0,
+      isLoading: (multiSpace.remoteLoading || multiSpace.spacesLoading) && activePlaceSessions.length === 0,
       isError: false,
       error: null,
     };
@@ -1130,8 +1172,9 @@ function NormalApp() {
     sidebarUnits.isFetchingNextPage,
     sidebarUnits.fetchNextPage,
     sessionsQuery,
-    isRemoteSpaceFocused,
+    isNonRootSpaceFocused,
     multiSpace.remoteLoading,
+    multiSpace.spacesLoading,
     activePlaceSessions.length,
   ]);
 
@@ -1320,10 +1363,10 @@ function NormalApp() {
       const applyDraft = (text: string) => {
         const trimmed = text.trim();
         if (trimmed === '') return;
-        const draftTarget = activeSessionId ?? 'new';
+        const draftTarget = qualifyPlaceDraftKey(activeComposerScopeId, activeSessionId ?? 'new');
         writeDraft(draftTarget, trimmed);
         if (activeSessionId === undefined) {
-          void navigate('/new');
+          void navigate(placeNewPath(activeComposerScopeId));
         }
       };
       if (detail.draft !== undefined && detail.draft.trim() !== '') {
@@ -1520,7 +1563,10 @@ function NormalApp() {
         onLoadMoreSpaceSessions={multiSpace.loadMoreSpaceSessions}
         hasMultipleSpaces={effectiveHasMultipleSpaces}
         localSpaceKey={multiSpace.localSpaceKey}
+        localSpaces={multiSpace.localSpaces}
+        localHomeStatuses={multiSpace.localHomeStatuses}
         onRefreshRemoteSpace={multiSpace.refreshRemoteSpace}
+        onRefreshLocalHomeSpace={multiSpace.refreshLocalHomeSpace}
         inboxTriage={inboxTriage}
       />
     </Suspense>
@@ -1669,16 +1715,106 @@ function NormalApp() {
             path="/capabilities"
             element={<CapabilitiesPage onToggleSidebar={() => { setSidebarOpen((value) => !value); }} />}
           />
-          {/* In-place paired remote computer routes (`/p/:connectionId/...`):
-              mounts the center conversation / new-session / room canvas + Right
-              Inspector Rail inside PlaceClientProvider while keeping Left
-              Sidebar and Settings permanently bound to the local home. */}
+          {/* In-place paired remote computer (`/p/:connectionId/...`) and local child space (`/h/:homeId/...`) routes */}
           <Route
             path="/p/:connectionId"
             element={
               <PlaceOutlet
                 remoteConnections={multiSpace.remoteConnections}
                 remoteLoaded={!multiSpace.remoteLoading}
+              />
+            }
+          >
+            <Route element={<ConversationShell />}>
+              <Route
+                path="new"
+                element={<NewSessionPage onToggleSidebar={() => { setSidebarOpen((value) => !value); }} />}
+              />
+              <Route
+                path="s/:id/*"
+                element={
+                  <SpaceViewState>
+                    <SessionRouteView
+                      sessionId={activeSessionId}
+                      onToggleSidebar={() => { setSidebarOpen((value) => !value); }}
+                      sessions={activePlaceSessions}
+                      sidebarBadge={sidebarBadge}
+                    />
+                  </SpaceViewState>
+                }
+              />
+            </Route>
+            <Route
+              path="s/:id/tasks"
+              element={<SpaceViewState><TasksPage onToggleSidebar={() => { setSidebarOpen((value) => !value); }} /></SpaceViewState>}
+            />
+            <Route path="r/:id" element={<SpaceViewState><RoomLinkRedirect /></SpaceViewState>} />
+            <Route
+              path="rooms/:id"
+              element={<SpaceViewState><RoomPage sessions={activePlaceSessions} onToggleSidebar={() => { setSidebarOpen((value) => !value); }} /></SpaceViewState>}
+            />
+            <Route
+              path="activity"
+              element={
+                <ActivityPage
+                  sessions={activePlaceSessions}
+                  rooms={activePlaceRooms}
+                  workspaceOptions={activePlaceWorkspaces}
+                  onToggleSidebar={() => { setSidebarOpen((value) => !value); }}
+                />
+              }
+            />
+            <Route
+              path="usage"
+              element={<UsagePage onToggleSidebar={() => { setSidebarOpen((value) => !value); }} />}
+            />
+            <Route
+              path="capabilities"
+              element={<CapabilitiesPage onToggleSidebar={() => { setSidebarOpen((value) => !value); }} />}
+            />
+            <Route
+              path="cron"
+              element={
+                <CronPage
+                  sessions={activePlaceSessions}
+                  workspaceOptions={activePlaceWorkspaces}
+                  onNavigate={navigateInActivePlace}
+                  onToggleSidebar={() => { setSidebarOpen((value) => !value); }}
+                />
+              }
+            />
+            <Route
+              path="memory"
+              element={
+                <MemoryPage
+                  workspaceOptions={activePlaceWorkspaces}
+                  workspacesLoading={false}
+                  onNavigate={navigateInActivePlace}
+                  onToggleSidebar={() => { setSidebarOpen((value) => !value); }}
+                />
+              }
+            />
+            <Route
+              path="personas"
+              element={<PersonasPage onToggleSidebar={() => { setSidebarOpen((value) => !value); }} />}
+            />
+            <Route
+              path="archived"
+              element={<ArchivedSessionsPage onToggleSidebar={() => { setSidebarOpen((value) => !value); }} />}
+            />
+            <Route
+              path="settings/*"
+              element={<SettingsPage onToggleSidebar={() => { setSidebarOpen((value) => !value); }} />}
+            />
+          </Route>
+          <Route
+            path="/h/:homeId"
+            element={
+              <LocalHomePlaceOutlet
+                localSpaces={multiSpace.localSpaces}
+                spacesLoaded={!multiSpace.spacesLoading}
+                localHomeStatuses={multiSpace.localHomeStatuses}
+                onLocalHomeReady={(readyHomeId) => { void multiSpace.refreshLocalHomeSpace(readyHomeId); }}
               />
             }
           >
@@ -1802,6 +1938,7 @@ function NormalApp() {
           unreadCount={Math.max(0, inboxTriage.allSpacesInbox.total - inboxTriage.allSpacesInbox.needsYouCount)}
           multiSpaceSources={multiSpace.sources}
           healthBySpace={multiSpace.healthBySpace}
+          localHomeStatuses={multiSpace.localHomeStatuses}
           hasMultipleSpaces={effectiveHasMultipleSpaces}
           forceSingleSpaceFallback={forceSingleSpaceFallback}
         />
