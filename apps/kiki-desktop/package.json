@@ -23,6 +23,7 @@
     "build": "tsdown --config tsdown.config.ts",
     "stage:server": "node --max-old-space-size=8192 scripts/stage-server.mjs",
     "package:dir": "node --max-old-space-size=8192 scripts/package-dir.mjs",
+    "install:macos": "node scripts/install-macos-app.mjs",
     "write:receipt": "node scripts/write-build-receipt.mjs",
     "smoke:node": "node scripts/smoke-packaged-node.mjs",
     "smoke:home": "node scripts/smoke-sanitized-home.mjs",

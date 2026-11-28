@@ -8,6 +8,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { build as buildElectron, DIR_TARGET, Platform } from 'electron-builder';
 import { build as buildTsdown } from 'tsdown';
+import {
+  formatCodesignSummary,
+  resolvePackageDirSigningConfig,
+  verifyAndInspectCodesign,
+} from './macos-signing.mjs';
 import { stageDesktopServer } from './stage-server.mjs';
 import { writeElectronBuildReceipt } from './write-build-receipt.mjs';
 
@@ -35,6 +40,7 @@ const { values } = parseArgs({
     'skip-gui-build': { type: 'boolean', default: false },
     'skip-stage-server': { type: 'boolean', default: false },
     'out-dir': { type: 'string', default: 'out' },
+    'adhoc-sign': { type: 'boolean', default: false },
   },
 });
 const outputDirName = String(values['out-dir'] ?? 'out').trim() || 'out';
@@ -63,19 +69,29 @@ if (!existsSync(electronDist)) {
   throw new Error(`Installed Electron dist directory not found: ${electronDist}`);
 }
 
-process.env['CSC_IDENTITY_AUTO_DISCOVERY'] = 'false';
+const signingPlan = resolvePackageDirSigningConfig({
+  platform: process.platform,
+  env: process.env,
+  adhocSign: Boolean(values['adhoc-sign']),
+});
+if (signingPlan.cscAutoDiscovery !== undefined) {
+  process.env['CSC_IDENTITY_AUTO_DISCOVERY'] = signingPlan.cscAutoDiscovery;
+}
+console.log(`[package-dir] Signing policy (${signingPlan.mode}): ${signingPlan.summary}`);
 
 console.log(`[package-dir] Packaging unpacked Electron app from local electronDist=${electronDist}...`);
 const targets = Platform.current().createTarget(DIR_TARGET);
+const baseElectronConfig = {
+  electronDist,
+  directories: { output: outputDirName },
+  ...(signingPlan.macConfig ? { mac: signingPlan.macConfig } : {}),
+};
 try {
   await buildElectron({
     projectDir: desktopRoot,
     targets,
     publish: 'never',
-    config: {
-      electronDist,
-      directories: { output: outputDirName },
-    },
+    config: baseElectronConfig,
   });
 } catch (error) {
   const msg = error instanceof Error ? `${error.message}\n${error.stack ?? ''}` : String(error);
@@ -86,8 +102,7 @@ try {
       targets,
       publish: 'never',
       config: {
-        electronDist,
-        directories: { output: outputDirName },
+        ...baseElectronConfig,
         win: {
           signAndEditExecutable: false,
         },
@@ -124,5 +139,8 @@ if (process.platform === 'win32') {
     cwd: desktopRoot,
     stdio: 'inherit',
   });
-  console.log(`[package-dir] Verified unpacked macOS app: ${appBundle}`);
+  const codesignDetails = verifyAndInspectCodesign(appBundle);
+  console.log(
+    `[package-dir] Verified unpacked macOS app: ${appBundle} (${formatCodesignSummary(codesignDetails)})`,
+  );
 }
