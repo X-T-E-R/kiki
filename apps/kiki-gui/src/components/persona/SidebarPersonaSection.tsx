@@ -230,7 +230,12 @@ export function SidebarPersonaSection({
   const navigate = useGuardedNavigate();
   const location = useLocation();
   const queryClient = useQueryClient();
-  const { client, spaceKey } = useConnection();
+  const { client, spaceKey, connectionId } = useConnection();
+  const placeRoutePrefix =
+    typeof connectionId === 'string' && connectionId !== ''
+      ? `/p/${encodeURIComponent(connectionId)}`
+      : '';
+  const personasBasePath = `${placeRoutePrefix}/personas`;
   const sessionMenu = useSessionContextMenu({ activeSessionId, portal: true });
   const layoutPrefs = useLayoutPreferences();
   const collapsed = layoutPrefs.sidebarPersonaSectionCollapsed === true;
@@ -368,7 +373,12 @@ export function SidebarPersonaSection({
       });
       const baseUnreadCount = hasFilteredOutOwned ? allowedUnreadSeed.length : persona.unreadCount;
       const directoryUnreadIds = new Set(allowedUnreadSeed);
-      const dailyUrl = `/p/${encodeURIComponent(persona.id)}/daily`;
+      const dailyUrl =
+        placeRoutePrefix !== ''
+          ? (persona.homeSessionId !== undefined
+              ? `${placeRoutePrefix}/s/${encodeURIComponent(persona.homeSessionId)}`
+              : `${personasBasePath}?persona=${encodeURIComponent(persona.id)}`)
+          : `/p/${encodeURIComponent(persona.id)}/daily`;
       let dailyThread: InlinePersonaThread | undefined;
       const extraThreads: InlinePersonaThread[] = [];
       const computedUnreadIds: string[] = [...allowedUnreadSeed];
@@ -431,7 +441,9 @@ export function SidebarPersonaSection({
           needsYou: state === 'needs-me',
           pinned: isPinnedSession(item),
           updatedAt: item.updated_at,
-          targetUrl: roomId === undefined ? `/s/${encodeURIComponent(item.id)}` : `/rooms/${encodeURIComponent(roomId)}`,
+          targetUrl: roomId === undefined
+            ? `${placeRoutePrefix}/s/${encodeURIComponent(item.id)}`
+            : `${placeRoutePrefix}/rooms/${encodeURIComponent(roomId)}`,
           session: item,
         });
       }
@@ -554,7 +566,7 @@ export function SidebarPersonaSection({
       });
     }
     return map;
-  }, [activeSessionId, filteredSessions, globalSessionIds, headsQuery.data, nonHiddenPersonas, privateFilter, rawSessionsById, roomNames, seen, serverSessionsByPersona, sessions, t]);
+  }, [activeSessionId, filteredSessions, globalSessionIds, headsQuery.data, nonHiddenPersonas, personasBasePath, placeRoutePrefix, privateFilter, rawSessionsById, roomNames, seen, serverSessionsByPersona, sessions, t]);
 
   const visiblePersonas = useMemo(
     () => orderSidebarPersonas(directory, savedOrder, { activePersonaId, statsById: personaThreadStats }),
@@ -728,7 +740,7 @@ export function SidebarPersonaSection({
         {
           key: 'all-conversations',
           label: rowMenuTotal > 0 ? `${t('persona.menu.conversations')} (${rowMenuTotal})` : t('persona.menu.conversations'),
-          run: () => { void navigate(`/personas?persona=${encodeURIComponent(rowMenu.persona.id)}&view=conversations`); },
+          run: () => { void navigate(`${personasBasePath}?persona=${encodeURIComponent(rowMenu.persona.id)}&view=conversations`); },
         },
         {
           key: 'memory',
@@ -783,7 +795,7 @@ export function SidebarPersonaSection({
         {
           key: 'settings',
           label: t('persona.menu.settings'),
-          run: () => { void navigate(`/personas?persona=${encodeURIComponent(rowMenu.persona.id)}&view=settings`); },
+          run: () => { void navigate(`${personasBasePath}?persona=${encodeURIComponent(rowMenu.persona.id)}&view=settings`); },
         },
       ];
 
@@ -832,7 +844,7 @@ export function SidebarPersonaSection({
             data-persona-manage
             aria-label={t('sidebar.persona.manage')}
             title={t('sidebar.persona.manage')}
-            onClick={() => { void navigate('/personas'); }}
+            onClick={() => { void navigate(personasBasePath); }}
             className={HEAD_BUTTON}
           >
             <Icon name="settings" size={14} />
@@ -852,7 +864,7 @@ export function SidebarPersonaSection({
             data-persona-create
             aria-label={t('persona.new')}
             title={t('persona.new')}
-            onClick={() => { void navigate('/personas?new=1'); }}
+            onClick={() => { void navigate(`${personasBasePath}?new=1`); }}
             className={HEAD_BUTTON}
           >
             <Icon name="plus" size={14} />

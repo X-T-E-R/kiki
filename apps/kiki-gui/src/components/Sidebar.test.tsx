@@ -801,7 +801,7 @@ describe('Sidebar header controls', () => {
       .toBe('1 item needs you');
   });
 
-  it('marks finished-unread runs with a quiet dot and reserves numeric count for needs-you', async () => {
+  it('marks finished-unread runs with a quiet count on PrimaryNav Inbox and upgrades to needs-you pill when blocked', async () => {
     const done = { ...session('s-done'), last_turn_reason: 'completed' as const, last_seq: 6 };
     const failed = { ...session('s-failed'), last_turn_reason: 'failed' as const, last_seq: 3 };
     const { container } = await mount({
@@ -810,7 +810,7 @@ describe('Sidebar header controls', () => {
     });
     const badge = container.querySelector('[data-activity-badge]');
     expect(badge?.getAttribute('data-activity-badge')).toBe('2');
-    expect(badge?.textContent).toBe('');
+    expect(badge?.textContent).toBe('2');
     expect(badge?.getAttribute('data-activity-badge-tone')).toBe('unread');
     expect(container.querySelector('[data-nav-activity]')?.getAttribute('aria-label'))
       .toBe('2 new items in Activity');
@@ -1343,7 +1343,7 @@ describe('Sidebar entry distribution', () => {
     const nav = container.querySelector('[data-primary-nav]');
     expect(nav?.getAttribute('aria-label')).toBe('Workspace tools');
     const labels = [...(nav?.querySelectorAll('button') ?? [])].map((button) => button.children[1]?.textContent);
-    expect(labels).toEqual(['Memory', 'Personas', 'Activity', 'More tools']);
+    expect(labels).toEqual(['Inbox', 'Memory', 'Personas', 'Activity', 'More tools']);
     expect(nav?.querySelector('[data-nav-personas]')).not.toBeNull();
     expect(nav?.querySelector('[data-nav-usage]')).not.toBeNull();
     // Memory is permanent, on or off: switched off the page is the turn-on guide.
@@ -4370,7 +4370,7 @@ describe('Sidebar inline session rename reliability and confirmation UX', () => 
 });
 
 describe('Sidebar Vibe42 Inbox-Zero, zero-jank pin, triage, 72h cold fold & optimistic click-to-read', () => {
-  it('defaults to sessions when inbox has 0 actionable items while keeping the single unread badge on the inbox tab, and defaults to inbox when an item needs you', async () => {
+  it('keeps the session list permanently visible while surfacing unread/needs-you badges on the PrimaryNav Inbox row without a mode switch bar', async () => {
     const done = { ...session('s-done'), last_turn_reason: 'completed' as const, last_seq: 5, updated_at: '2026-10-06T10:00:00Z' };
     const { container } = await mount({
       sidebarMode: undefined,
@@ -4378,11 +4378,13 @@ describe('Sidebar Vibe42 Inbox-Zero, zero-jank pin, triage, 72h cold fold & opti
       sessionGroups: [{ key: 'today', label: 'Today', items: [done] }],
       nowMs: FIXTURE_NOW_MS,
     });
-    expect(container.querySelector('[data-sidebar-mode="sessions"]')?.getAttribute('aria-selected')).toBe('true');
-    // Exactly one badge exists (on the Inbox tab), never duplicated on the bell button.
+    expect(container.querySelector('[data-sidebar-mode-switch]')).toBeNull();
+    expect(container.querySelector('[data-sidebar-sessions-bar]')).not.toBeNull();
+    expect(container.querySelector('[data-session-row="s-done"]')).not.toBeNull();
+    // Single badge lives inside PrimaryNav Inbox (`[data-nav-activity]`), never duplicated in header.
     expect(container.querySelectorAll('[data-activity-badge]')).toHaveLength(1);
-    expect(container.querySelector('[data-nav-activity] [data-activity-badge]')).toBeNull();
-    expect(container.querySelector('[data-sidebar-mode="inbox"] [data-activity-badge]')?.getAttribute('data-activity-badge-tone')).toBe('unread');
+    expect(container.querySelector('[data-primary-nav] [data-nav-activity] [data-activity-badge]')?.getAttribute('data-activity-badge-tone')).toBe('unread');
+    expect(container.querySelector('[data-sidebar-header] [data-nav-activity]')).toBeNull();
 
     const blocked = { ...session('s-blocked'), pending_interaction: 'approval' as const, last_seq: 6, updated_at: '2026-10-06T10:05:00Z' };
     const mountedBlocked = await mount({
@@ -4391,11 +4393,11 @@ describe('Sidebar Vibe42 Inbox-Zero, zero-jank pin, triage, 72h cold fold & opti
       sessionGroups: [{ key: 'today', label: 'Today', items: [blocked] }],
       nowMs: FIXTURE_NOW_MS,
     });
-    expect(mountedBlocked.container.querySelector('[data-sidebar-mode="inbox"]')?.getAttribute('aria-selected')).toBe('true');
-    expect(mountedBlocked.container.querySelector('[data-sidebar-inbox]')).not.toBeNull();
+    expect(mountedBlocked.container.querySelector('[data-primary-nav] [data-nav-activity] [data-activity-badge]')?.getAttribute('data-activity-badge-tone')).toBe('needs-you');
+    expect(mountedBlocked.container.querySelector('[data-session-row="s-blocked"]')).not.toBeNull();
   });
 
-  it('keeps sessions active after dragging sidebar width when needsYouCount is 0 without persisting implicit inbox mode', async () => {
+  it('keeps sessions active after dragging sidebar width without persisting implicit inbox mode', async () => {
     const done = { ...session('s-done'), last_turn_reason: 'completed' as const, last_seq: 5, updated_at: '2026-10-06T10:00:00Z' };
     const { container } = await mount({
       sidebarMode: undefined,
@@ -4403,14 +4405,14 @@ describe('Sidebar Vibe42 Inbox-Zero, zero-jank pin, triage, 72h cold fold & opti
       sessionGroups: [{ key: 'today', label: 'Today', items: [done] }],
       nowMs: FIXTURE_NOW_MS,
     });
-    expect(container.querySelector('[data-sidebar-mode="sessions"]')?.getAttribute('aria-selected')).toBe('true');
+    expect(container.querySelector('[data-sidebar-sessions-bar]')).not.toBeNull();
 
     await act(async () => {
       writeLayoutPreferences({ sidebarWidth: 324 });
     });
 
-    expect(container.querySelector('[data-sidebar-mode="sessions"]')?.getAttribute('aria-selected')).toBe('true');
-    expect(container.querySelector('[data-sidebar-mode="inbox"]')?.getAttribute('aria-selected')).toBe('false');
+    expect(container.querySelector('[data-sidebar-sessions-bar]')).not.toBeNull();
+    expect(container.querySelector('[data-session-row="s-done"]')).not.toBeNull();
     const stored = JSON.parse(localStorage.getItem('kiki.layout') ?? '{}') as Record<string, unknown>;
     expect(stored['sidebarWidth']).toBe(324);
     expect(stored['sidebarMode']).toBeUndefined();
@@ -4647,40 +4649,25 @@ describe('Sidebar Vibe42 Inbox-Zero, zero-jank pin, triage, 72h cold fold & opti
     }
   });
 
-  it('renders unified typographic tabs with keyboard roving focus and right-aligned session tools without a duplicate Sessions heading', async () => {
+  it('renders a clean single-purpose Sessions bar with right-aligned session tools and no duplicate Sessions heading or mode toggle', async () => {
     const running = { ...session('s-run'), title: 'Running job', busy: true, executing: true, last_seq: 4, updated_at: '2026-10-06T11:30:00Z' };
-    const { container, render } = await mount({
-      sidebarMode: 'sessions',
+    const { container } = await mount({
+      sidebarMode: undefined,
       sessions: [running],
       sessionGroups: [{ key: 'today', label: 'Today', items: [running] }],
       nowMs: FIXTURE_NOW_MS,
     });
-    const inboxTab = container.querySelector<HTMLButtonElement>('[data-sidebar-mode="inbox"]')!;
-    const sessionsTab = container.querySelector<HTMLButtonElement>('[data-sidebar-mode="sessions"]')!;
-    expect(sessionsTab.getAttribute('aria-selected')).toBe('true');
-    expect(sessionsTab.tabIndex).toBe(0);
-    expect(inboxTab.tabIndex).toBe(-1);
+    expect(container.querySelector('[data-sidebar-mode-switch]')).toBeNull();
+    expect(container.querySelector('[data-sidebar-sessions-bar]')).not.toBeNull();
+    expect(container.querySelector('[data-primary-nav] [data-nav-activity]')).not.toBeNull();
 
-    // Inline session actions live on the right of the unified mode bar, not below a duplicate Sessions heading.
+    // Inline session actions live on the right of the Sessions bar, not below a duplicate Sessions heading.
     const actionsBar = container.querySelector('[data-sidebar-mode-actions]');
     expect(actionsBar).not.toBeNull();
     expect(actionsBar?.querySelector('[data-filter-menu-toggle]')).not.toBeNull();
     expect(actionsBar?.querySelector('[data-view-menu-toggle]')).not.toBeNull();
     expect(actionsBar?.querySelector('[data-status-shortcut="running"]')).not.toBeNull();
     expect(container.querySelector('[data-session-list] h2')).toBeNull();
-
-    // ArrowLeft switches cleanly to inbox mode and hides session-list tools.
-    await act(async () => {
-      sessionsTab.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
-    });
-    await render({
-      sidebarMode: 'inbox',
-      sessions: [running],
-      sessionGroups: [{ key: 'today', label: 'Today', items: [running] }],
-      nowMs: FIXTURE_NOW_MS,
-    });
-    expect(container.querySelector('[data-sidebar-mode="inbox"]')?.getAttribute('aria-selected')).toBe('true');
-    expect(container.querySelector('[data-sidebar-mode-actions]')).toBeNull();
   });
 
   it('keeps the currently entered running or idle conversation visible in inbox active list without inflating badges, and moves it to working when navigating away', async () => {

@@ -1,6 +1,7 @@
 import { useState, useSyncExternalStore } from 'react';
 
 import {
+  ALL_SIDEBAR_NAV_KEYS,
   CHAT_WIDTH_CHOICES,
   DEFAULT_CODE_FONT_SIZE,
   DEFAULT_PROSE_FONT_SIZE,
@@ -13,17 +14,25 @@ import {
   MIN_UI_ZOOM,
   settingsServerSnapshot,
   settingsSnapshot,
+  shownPinnedNavItems,
   stepCodeFontSize,
   stepProseFontSize,
   stepUiZoom,
   subscribeSettings,
+  writeLayoutPreferences,
   writeSettings,
+  writeShownPinnedNavItems,
   type ChatWidthPreference,
   type MotionPreference,
+  type SidebarNavKey,
   type ThemePreference,
 } from '@kiki/session-core/settings';
 
 import { useI18n } from '../../i18n';
+import { useLayoutPreferences, usePhoneMode } from '../../lib/layoutHooks';
+import { hasGuiPurpose, useRemoteConnections } from '../../lib/remoteConnections';
+import { MAIN_SPACE_ID, useSpaces } from '../../lib/spaces';
+import { resolveSingleSpaceFallback } from '../../lib/useMultiSpaceSessions';
 import { spaceSettingsTargetIsSpace, spaceSettingsTargetOf } from '../../lib/spaceSettings';
 import {
   defaultAppearanceFor,
@@ -35,7 +44,7 @@ import {
   type SkinTweaks,
 } from '../../lib/skins';
 import { prefersDark, resolveTheme } from '../../lib/theme';
-import { Hint } from '../controls';
+import { Hint, Toggle } from '../controls';
 import { Icon } from '../icons';
 import { SECONDARY_BUTTON } from '../ui';
 import { AppearancePacks } from './AppearancePacks';
@@ -202,8 +211,35 @@ function ScaleStepper({
 export function AppearanceSection() {
   const { t } = useI18n();
   const settings = useSyncExternalStore(subscribeSettings, settingsSnapshot, settingsServerSnapshot);
-  const { client, meta, connectionId } = useConnection();
+  const layoutPrefs = useLayoutPreferences();
+  const phone = usePhoneMode();
+  const { client, localClient, meta, connectionId } = useConnection();
   const inPairedSpace = typeof connectionId === 'string' && connectionId !== '';
+  const controlClient = localClient ?? (inPairedSpace ? null : client) ?? null;
+  const hasRemoteApi = controlClient?.klient?.rest?.connections !== undefined;
+  const remoteQuery = useRemoteConnections(hasRemoteApi ? controlClient : null, { poll: false });
+  const spacesQuery = useSpaces(controlClient);
+  const localServerHomeId = !inPairedSpace ? meta?.server_home_id : undefined;
+  const hasMultipleSpaces =
+    (remoteQuery.data ?? []).some(
+      (rec) =>
+        hasGuiPurpose(rec) &&
+        (localServerHomeId === undefined || rec.target.homeId !== localServerHomeId),
+    ) || (spacesQuery.data ?? []).some((s) => s.id !== MAIN_SPACE_ID);
+  const forceSingleSpace = resolveSingleSpaceFallback(
+    typeof window !== 'undefined' ? window.location.search : '',
+  );
+  const railActive =
+    !phone &&
+    !forceSingleSpace &&
+    (layoutPrefs.autoHideSingleSpaceRail !== true || hasMultipleSpaces);
+  const activePinnedNavItems = shownPinnedNavItems(layoutPrefs, { phone, railActive });
+  const sidebarNavLabel = (key: SidebarNavKey): string => {
+    if (key === 'activity') return t('sidebar.mode.inbox');
+    if (key === 'personas') return t('persona.nav');
+    if (key === 'discover') return t('discovery.title');
+    return t(`nav.${key}`);
+  };
   const spaceTarget = spaceSettingsTargetOf(client, meta);
   const appearanceScope = !inPairedSpace && spaceSettingsTargetIsSpace(spaceTarget) ? 'space' : 'app';
   const inSpace = appearanceScope === 'space';
@@ -367,6 +403,65 @@ export function AppearanceSection() {
               choices={(['system', 'reduce', 'full'] as MotionPreference[]).map((choice) => ({
                 value: choice, label: t(`st.appearance.motion.${choice}`),
               }))}
+            />
+            {inSpace ? <span className="text-[12px] text-ink-faint">{t('st.scope.device')}</span> : null}
+          </SettingField>
+          <div className="space-y-2 py-1.5" data-settings-field data-appearance-sidebar-nav>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span id="sidebar-nav-tools-label" className="text-[13px] text-ink">
+                {t('st.sidebarNav.title')}
+              </span>
+              {inSpace ? <span className="text-[12px] text-ink-faint">{t('st.scope.device')}</span> : null}
+            </div>
+            <Hint>{t('st.sidebarNav.railHint')}</Hint>
+            <div
+              role="group"
+              aria-labelledby="sidebar-nav-tools-label"
+              className="flex flex-wrap items-center gap-1.5 pt-0.5"
+            >
+              {ALL_SIDEBAR_NAV_KEYS.map((key) => {
+                const checked = activePinnedNavItems.includes(key);
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    aria-pressed={checked}
+                    data-appearance-nav-toggle={key}
+                    onClick={() => {
+                      const next = checked
+                        ? activePinnedNavItems.filter((entry) => entry !== key)
+                        : [...activePinnedNavItems, key];
+                      writeShownPinnedNavItems(next, { phone, railActive });
+                    }}
+                    className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[12.5px] leading-4 transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink ${
+                      checked
+                        ? 'border-ink/25 bg-ink/[0.075] font-bold text-ink'
+                        : 'border-hairline bg-paper font-normal text-ink-soft hover:bg-ink/[0.03] hover:text-ink'
+                    }`}
+                  >
+                    {checked ? (
+                      <Icon name="check" size={12} className="shrink-0 text-ink" />
+                    ) : null}
+                    <span>{sidebarNavLabel(key)}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+          <SettingField
+            label={t('st.sidebarNav.autoHideSingleSpaceRail')}
+            htmlFor="auto-hide-single-space-rail"
+            help={t('st.sidebarNav.autoHideSingleSpaceRailHint')}
+          >
+            <Toggle
+              id="auto-hide-single-space-rail"
+              label={t('st.sidebarNav.autoHideSingleSpaceRail')}
+              layout="bare"
+              dataAttr="data-auto-hide-single-space-rail"
+              checked={layoutPrefs.autoHideSingleSpaceRail === true}
+              onChange={(checked) => {
+                writeLayoutPreferences({ autoHideSingleSpaceRail: checked });
+              }}
             />
             {inSpace ? <span className="text-[12px] text-ink-faint">{t('st.scope.device')}</span> : null}
           </SettingField>

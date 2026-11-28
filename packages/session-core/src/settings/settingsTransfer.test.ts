@@ -178,4 +178,32 @@ describe('local settings transfer projection', () => {
     expect(parseSettingsTransferPackage(basePackage())).toEqual(basePackage());
     expect(parseSettingsTransferPackage({ format: 'other' })).toBeUndefined();
   });
+
+  it('round-trips activity in pinnedNavItems, railPinnedNavItems, and autoHideSingleSpaceRail across settings transfer', async () => {
+    localStorage.setItem('kiki.layout', JSON.stringify({
+      pinnedNavItems: ['activity'],
+      railPinnedNavItems: ['activity', 'memory', 'personas', 'usage'],
+      autoHideSingleSpaceRail: true,
+    }));
+    const exported = readLocalSettingsTransferPreferences();
+    expect(exported).toEqual({
+      layout: {
+        pinnedNavItems: ['activity'],
+        railPinnedNavItems: ['activity', 'memory', 'personas', 'usage'],
+        autoHideSingleSpaceRail: true,
+      },
+    });
+    const attached = attachLocalSettingsTransferPreferences(basePackage());
+    expect(attached.preferences).toEqual(exported);
+
+    localStorage.clear();
+    const importRes = await applyLocalSettingsTransferPreferences(exported, 'overwrite');
+    expect(importRes.status).toBe('complete');
+    expect(readLocalSettingsTransferPreferences()).toEqual(exported);
+
+    const unpinAll = settingsTransferPreferencesSchema.parse({ layout: { pinnedNavItems: [] } });
+    const clearRes = await applyLocalSettingsTransferPreferences(unpinAll, 'overwrite');
+    expect(clearRes.status).toBe('complete');
+    expect(readLocalSettingsTransferPreferences()?.layout?.pinnedNavItems).toEqual([]);
+  });
 });

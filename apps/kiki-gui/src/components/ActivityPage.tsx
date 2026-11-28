@@ -16,7 +16,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useLocation, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { useVirtualizer } from '@tanstack/react-virtual';
 
@@ -31,6 +31,7 @@ import {
   type InboxItem,
   type InboxReason,
   type InboxTriageFilter,
+  type SpaceConversationSource,
 } from '@kiki/session-core/sessions';
 import {
   encodeConversationRef,
@@ -45,8 +46,13 @@ import { useSessionSeen } from '../lib/sessionSeen';
 
 import { useI18n } from '../i18n';
 import { beginExplicitConversationOpen, useConversationSeen } from '../lib/conversationOpen';
+import { parsePlaceConnectionId, placeHrefForSpaceKey } from '../lib/placeRoutes';
+import { useRemoteConnections } from '../lib/remoteConnections';
+import { MAIN_SPACE_ID, currentSpace, currentSpaceId } from '../lib/spaces';
+import { ALL_SPACE_SCOPE, type MultiSpaceHealth } from '../lib/useMultiSpaceSessions';
 import { pushToast } from '../lib/toasts';
 import { useOptionalConnection } from '../state/connection';
+import { PlaceClientProvider } from '../state/placeClients';
 import {
   ActivityInlineDecisionStrip,
   activityInlineQueryKey,
@@ -62,9 +68,18 @@ import { LifeMark } from './LifeMark';
 import { PAGE_WIDTH, PageHeader, useWorkspaceScope } from './PageChrome';
 import { PERSONAS_QUERY_KEY } from './persona/usePersonas';
 import { RelativeTime } from './RelativeTime';
+import { SpaceStamp } from './SpaceStamp';
 import { ThreadTitle } from './ThreadTitle';
 import { getPickerScaleConfig } from '../lib/subagentScaleConfig';
 import { WorkspaceScopeControl } from './WorkspaceScopeControl';
+
+interface ActivityItemSpaceMeta {
+  readonly spaceKey: string;
+  readonly spaceName: string;
+  readonly isRemote: boolean;
+  readonly offline: boolean;
+  readonly colorHex?: string;
+}
 
 type ActivityView = 'inbox' | 'comms';
 export const ACTIVITY_VIRTUALIZE_THRESHOLD = getPickerScaleConfig().catalogVirtualizeThreshold;
@@ -183,6 +198,9 @@ function InboxRow({
   item,
   workspaceName,
   personaLabel,
+  spaceMeta,
+  remoteConnections,
+  remoteLoaded = true,
   focused,
   selected = false,
   expanded,
@@ -199,6 +217,9 @@ function InboxRow({
   item: InboxItem;
   workspaceName: string | undefined;
   personaLabel: string | undefined;
+  spaceMeta?: ActivityItemSpaceMeta;
+  remoteConnections?: readonly import('@kiki/protocol').RemoteConnection[];
+  remoteLoaded?: boolean;
   focused: boolean;
   selected?: boolean;
   expanded: boolean;
@@ -210,7 +231,7 @@ function InboxRow({
   onInspectRow?: () => void;
   onToggleExpand?: () => void;
   onDismiss?: () => void;
-  onOpen: (href: string) => void;
+  onOpen: (href: string, itemSpaceKey?: string) => void;
 }) {
   const { t } = useI18n();
   const queryClient = useQueryClient();
@@ -250,7 +271,7 @@ function InboxRow({
           type="button"
           data-activity-open={item.sessionId}
           onFocus={onFocusRow}
-          onClick={() => { onOpen(itemHref(item, cachedInteractionTarget(queryClient, item))); }}
+          onClick={() => { onOpen(itemHref(item, cachedInteractionTarget(queryClient, item)), spaceMeta?.spaceKey); }}
           className="flex min-w-0 items-start gap-2 rounded-md px-1 py-0.5 text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink"
         >
           <ReasonMark item={item} />
@@ -277,6 +298,18 @@ function InboxRow({
               />
             </span>
             <span className="mt-px flex min-w-0 items-center gap-1.5 text-[12px] leading-4 text-ink-faint">
+              {spaceMeta !== undefined ? (
+                <>
+                  <SpaceStamp
+                    spaceName={spaceMeta.spaceName}
+                    isRemote={spaceMeta.isRemote}
+                    offline={spaceMeta.offline}
+                    colorHex={spaceMeta.colorHex}
+                    className="text-ink-soft"
+                  />
+                  <span aria-hidden>·</span>
+                </>
+              ) : null}
               <span
                 className={`shrink-0 ${
                   waiting
@@ -369,12 +402,27 @@ function InboxRow({
       </div>
 
       {!splitMode && canExpandInline && expanded && (item.reason === 'approval' || item.reason === 'question') ? (
-        <ActivityInlineDecisionStrip
-          sessionId={item.sessionId}
-          reason={item.reason}
-          lastSeq={item.lastSeq}
-          onOpenThread={(target) => { onOpen(itemHref(item, target)); }}
-        />
+        spaceMeta?.isRemote === true && spaceMeta.spaceKey.startsWith('remote:') && remoteConnections !== undefined ? (
+          <PlaceClientProvider
+            connectionId={spaceMeta.spaceKey.slice('remote:'.length)}
+            remoteConnections={remoteConnections}
+            remoteLoaded={remoteLoaded}
+          >
+            <ActivityInlineDecisionStrip
+              sessionId={item.sessionId}
+              reason={item.reason}
+              lastSeq={item.lastSeq}
+              onOpenThread={(target) => { onOpen(itemHref(item, target), spaceMeta.spaceKey); }}
+            />
+          </PlaceClientProvider>
+        ) : (
+          <ActivityInlineDecisionStrip
+            sessionId={item.sessionId}
+            reason={item.reason}
+            lastSeq={item.lastSeq}
+            onOpenThread={(target) => { onOpen(itemHref(item, target), spaceMeta?.spaceKey); }}
+          />
+        )
       ) : null}
     </div>
   );
@@ -385,6 +433,9 @@ function ActivityDetailPane({
   item,
   workspaceName,
   personaLabel,
+  spaceMeta,
+  remoteConnections,
+  remoteLoaded = true,
   canInline,
   dismissible,
   onDismiss,
@@ -393,10 +444,13 @@ function ActivityDetailPane({
   readonly item: InboxItem;
   readonly workspaceName: string | undefined;
   readonly personaLabel: string | undefined;
+  readonly spaceMeta?: ActivityItemSpaceMeta;
+  readonly remoteConnections?: readonly import('@kiki/protocol').RemoteConnection[];
+  readonly remoteLoaded?: boolean;
   readonly canInline: boolean;
   readonly dismissible: boolean;
   readonly onDismiss: () => void;
-  readonly onOpen: (href: string) => void;
+  readonly onOpen: (href: string, itemSpaceKey?: string) => void;
 }) {
   const { t } = useI18n();
   const queryClient = useQueryClient();
@@ -414,7 +468,20 @@ function ActivityDetailPane({
       <div className="mx-auto w-full max-w-[680px] space-y-5">
         <header className="space-y-2 border-b border-hairline pb-4">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-ink-faint">
-            <ReasonMark item={item} />
+            {spaceMeta !== undefined ? (
+              <>
+                <SpaceStamp
+                  spaceName={spaceMeta.spaceName}
+                  isRemote={spaceMeta.isRemote}
+                  offline={spaceMeta.offline}
+                  colorHex={spaceMeta.colorHex}
+                  variant="full"
+                  className="text-ink-soft"
+                />
+                <span aria-hidden>·</span>
+              </>
+            ) : null}
+            {spaceMeta === undefined || waiting || failed ? <ReasonMark item={item} /> : null}
             <span
               className={
                 waiting
@@ -457,7 +524,7 @@ function ActivityDetailPane({
                 <button
                   type="button"
                   data-activity-detail-open={item.sessionId}
-                  onClick={() => { onOpen(itemHref(item, cachedInteractionTarget(queryClient, item))); }}
+                  onClick={() => { onOpen(itemHref(item, cachedInteractionTarget(queryClient, item)), spaceMeta?.spaceKey); }}
                   className="inline-flex min-h-8 items-center gap-1.5 rounded-md border border-hairline px-3 text-[12.5px] font-normal text-ink transition-colors hover:border-hairline-strong hover:bg-ink/[0.03] focus-visible:outline-2 focus-visible:outline-selected-ink"
                 >
                   <span>{t('activity.reviewInThread')}</span>
@@ -480,13 +547,29 @@ function ActivityDetailPane({
         </header>
 
         {showInlineStrip ? (
-          <ActivityInlineDecisionStrip
-            key={`${item.reason}:${item.sessionId}:${item.lastSeq}`}
-            sessionId={item.sessionId}
-            reason={item.reason}
-            lastSeq={item.lastSeq}
-            onOpenThread={(target) => { onOpen(itemHref(item, target)); }}
-          />
+          spaceMeta?.isRemote === true && spaceMeta.spaceKey.startsWith('remote:') && remoteConnections !== undefined ? (
+            <PlaceClientProvider
+              connectionId={spaceMeta.spaceKey.slice('remote:'.length)}
+              remoteConnections={remoteConnections}
+              remoteLoaded={remoteLoaded}
+            >
+              <ActivityInlineDecisionStrip
+                key={`${item.reason}:${item.sessionId}:${item.lastSeq}`}
+                sessionId={item.sessionId}
+                reason={item.reason}
+                lastSeq={item.lastSeq}
+                onOpenThread={(target) => { onOpen(itemHref(item, target), spaceMeta.spaceKey); }}
+              />
+            </PlaceClientProvider>
+          ) : (
+            <ActivityInlineDecisionStrip
+              key={`${item.reason}:${item.sessionId}:${item.lastSeq}`}
+              sessionId={item.sessionId}
+              reason={item.reason}
+              lastSeq={item.lastSeq}
+              onOpenThread={(target) => { onOpen(itemHref(item, target), spaceMeta?.spaceKey); }}
+            />
+          )
         ) : item.preview !== undefined ? (
           <div className="space-y-1.5">
             <p className="text-[13.5px] leading-relaxed text-ink-soft">{item.preview}</p>
@@ -503,6 +586,9 @@ function InboxGroup({
   items,
   workspaceNames,
   personaNames,
+  spaceMetaById,
+  remoteConnections,
+  remoteLoaded = true,
   focusedSessionId,
   selectedSessionId,
   expandedIds,
@@ -522,6 +608,9 @@ function InboxGroup({
   items: readonly InboxItem[];
   workspaceNames: ReadonlyMap<string, string>;
   personaNames: ReadonlyMap<string, string>;
+  spaceMetaById?: ReadonlyMap<string, ActivityItemSpaceMeta>;
+  remoteConnections?: readonly import('@kiki/protocol').RemoteConnection[];
+  remoteLoaded?: boolean;
   focusedSessionId: string | undefined;
   selectedSessionId?: string | undefined;
   expandedIds: ReadonlySet<string>;
@@ -532,7 +621,7 @@ function InboxGroup({
   onInspectItem?: (sessionId: string) => void;
   onToggleExpand: (sessionId: string) => void;
   onDismissItem: (item: InboxItem) => void;
-  onOpen: (href: string) => void;
+  onOpen: (href: string, itemSpaceKey?: string) => void;
   hook: Record<string, string>;
   action?: ReactNode;
 }) {
@@ -557,6 +646,9 @@ function InboxGroup({
               item={item}
               workspaceName={workspaceNames.get(item.workspaceId)}
               personaLabel={personaLabel}
+              spaceMeta={spaceMetaById?.get(item.sessionId)}
+              remoteConnections={remoteConnections}
+              remoteLoaded={remoteLoaded}
               focused={focusedSessionId === item.sessionId}
               selected={splitMode && selectedSessionId === item.sessionId}
               expanded={expandedIds.has(item.sessionId)}
@@ -579,17 +671,150 @@ export interface ActivityPageProps {
   readonly sessions: readonly Session[];
   readonly rooms?: readonly RoomListItem[];
   readonly workspaceOptions: readonly { readonly id: string; readonly name: string; readonly root?: string }[];
+  readonly multiSpaceSources?: readonly SpaceConversationSource[];
+  readonly healthBySpace?: ReadonlyMap<string, MultiSpaceHealth>;
+  readonly spaceScope?: string;
+  readonly hasMultipleSpaces?: boolean;
   readonly onToggleSidebar: () => void;
 }
 
-export function ActivityPage({ sessions, rooms = [], workspaceOptions, onToggleSidebar }: ActivityPageProps) {
+export function ActivityPage({
+  sessions,
+  rooms = [],
+  workspaceOptions,
+  multiSpaceSources,
+  healthBySpace,
+  spaceScope = 'main',
+  hasMultipleSpaces = false,
+  onToggleSidebar,
+}: ActivityPageProps) {
   const { t } = useI18n();
+  const location = useLocation();
   const navigate = useGuardedNavigate();
   const queryClient = useQueryClient();
   const connection = useOptionalConnection();
-  const spaceKey = connection?.spaceKey ?? 'main';
+  const routePlaceConnectionId = parsePlaceConnectionId(location.pathname);
+  const spaceKey = routePlaceConnectionId !== undefined
+    ? `remote:${routePlaceConnectionId}`
+    : (connection?.spaceKey ?? 'main');
+  const controlClient = connection?.localClient ?? connection?.client ?? null;
+  const hasRemoteApi = controlClient?.klient?.rest?.connections !== undefined;
+  const remoteConnectionsQuery = useRemoteConnections(hasRemoteApi ? controlClient : null);
+  const aggregatedMode =
+    routePlaceConnectionId === undefined &&
+    hasMultipleSpaces &&
+    spaceScope === ALL_SPACE_SCOPE &&
+    multiSpaceSources !== undefined &&
+    multiSpaceSources.length > 0;
+  const [selectedSpaceFilter, setSelectedSpaceFilter] = useState<string>('all');
+  const localSpaceTitle =
+    currentSpaceId() === MAIN_SPACE_ID
+      ? t('sidebar.space.thisComputer')
+      : (currentSpace()?.name ?? currentSpaceId());
   const legacySeen = useSessionSeen();
   const seenV2 = useConversationSeen();
+
+  const aggregatedBundle = useMemo(() => {
+    if (!aggregatedMode || multiSpaceSources === undefined) return undefined;
+    const spaceMetaById = new Map<string, ActivityItemSpaceMeta>();
+    const allSessionsById = new Map<string, Session>();
+    const allRoomsById = new Map<string, RoomListItem>();
+    const mergedWorkspaceNames = new Map<string, string>(
+      workspaceOptions.map((ws) => [ws.id, ws.name]),
+    );
+    const spaceChips: {
+      readonly key: string;
+      readonly label: string;
+      readonly isRemote: boolean;
+      readonly offline: boolean;
+      readonly colorHex?: string;
+      readonly count: number;
+    }[] = [];
+
+    const needsYouAll: InboxItem[] = [];
+    const unreadAll: InboxItem[] = [];
+    const runningAll: InboxItem[] = [];
+
+    for (const src of multiSpaceSources) {
+      const srcLabel = src.isRemote ? (src.spaceName || 'Remote') : localSpaceTitle;
+      const offline = src.isRemote && healthBySpace?.get(src.spaceKey)?.state === 'offline';
+      const colorHex = src.isRemote ? undefined : currentSpace()?.color;
+      const srcSeen: Record<string, number> = src.isRemote ? {} : { ...legacySeen };
+      const srcRooms = src.rooms ?? [];
+      const srcWorkspaces = src.workspaces ?? [];
+      for (const s of src.sessions) {
+        allSessionsById.set(s.id, s);
+        const rec = seenV2[encodeConversationRef({ spaceKey: src.spaceKey, kind: 'session', id: s.id })];
+        if (rec !== undefined) srcSeen[s.id] = rec.seq;
+      }
+      for (const r of srcRooms) {
+        allRoomsById.set(r.id, r);
+        const rec = seenV2[encodeConversationRef({ spaceKey: src.spaceKey, kind: 'room', id: r.id })];
+        if (rec !== undefined) srcSeen[roomSeenKey(r.id)] = rec.seq;
+      }
+      for (const ws of srcWorkspaces) {
+        if (!mergedWorkspaceNames.has(ws.id)) mergedWorkspaceNames.set(ws.id, ws.name);
+      }
+      const srcModel = buildConversationInbox(src.sessions, srcRooms, srcSeen, srcWorkspaces);
+      const srcCount = srcModel.needsYou.length + srcModel.unread.length + srcModel.running.length;
+      spaceChips.push({
+        key: src.spaceKey,
+        label: srcLabel,
+        isRemote: src.isRemote,
+        offline,
+        colorHex,
+        count: srcCount,
+      });
+      const meta: ActivityItemSpaceMeta = {
+        spaceKey: src.spaceKey,
+        spaceName: srcLabel,
+        isRemote: src.isRemote,
+        offline,
+        colorHex,
+      };
+      for (const item of [...srcModel.needsYou, ...srcModel.unread, ...srcModel.running]) {
+        spaceMetaById.set(item.sessionId, meta);
+      }
+      if (selectedSpaceFilter === 'all' || selectedSpaceFilter === src.spaceKey) {
+        needsYouAll.push(...srcModel.needsYou);
+        unreadAll.push(...srcModel.unread);
+        runningAll.push(...srcModel.running);
+      }
+    }
+    const parseAt = (iso: string): number => {
+      const n = Date.parse(iso);
+      return Number.isFinite(n) ? n : 0;
+    };
+    needsYouAll.sort((a, b) => parseAt(a.at) - parseAt(b.at));
+    unreadAll.sort((a, b) => parseAt(b.at) - parseAt(a.at));
+    runningAll.sort((a, b) => parseAt(b.at) - parseAt(a.at));
+    const totalAcrossAll = spaceChips.reduce((sum, chip) => sum + chip.count, 0);
+    return {
+      model: {
+        needsYou: needsYouAll,
+        unread: unreadAll,
+        running: runningAll,
+        total: needsYouAll.length + unreadAll.length,
+        visibleItems: [...needsYouAll, ...unreadAll, ...runningAll],
+      },
+      spaceMetaById,
+      allSessionsById,
+      allRoomsById,
+      mergedWorkspaceNames,
+      spaceChips,
+      totalAcrossAll,
+    };
+  }, [
+    aggregatedMode,
+    multiSpaceSources,
+    workspaceOptions,
+    localSpaceTitle,
+    healthBySpace,
+    legacySeen,
+    seenV2,
+    selectedSpaceFilter,
+  ]);
+
   const seen = useMemo<SessionSeenMap>(() => {
     const merged: Record<string, number> = { ...legacySeen };
     let changed = false;
@@ -613,13 +838,14 @@ export function ActivityPage({ sessions, rooms = [], workspaceOptions, onToggleS
     return changed ? merged : legacySeen;
   }, [legacySeen, seenV2, sessions, rooms, spaceKey]);
 
-  const rawModel = useMemo(
+  const singleRawModel = useMemo(
     () => buildConversationInbox(sessions, rooms, seen, workspaceOptions),
     [sessions, rooms, seen, workspaceOptions],
   );
+  const rawModel = aggregatedBundle?.model ?? singleRawModel;
   const workspaceNames = useMemo(
-    () => new Map(workspaceOptions.map((workspace) => [workspace.id, workspace.name])),
-    [workspaceOptions],
+    () => aggregatedBundle?.mergedWorkspaceNames ?? new Map(workspaceOptions.map((workspace) => [workspace.id, workspace.name])),
+    [aggregatedBundle?.mergedWorkspaceNames, workspaceOptions],
   );
 
   const canQueryPersonas = typeof connection?.client?.listPersonas === 'function';
@@ -729,24 +955,33 @@ export function ActivityPage({ sessions, rooms = [], workspaceOptions, onToggleS
     setParams(updated, { replace: true });
   };
 
-  const sessionById = useMemo(() => new Map(sessions.map((s) => [s.id, s])), [sessions]);
-  const roomById = useMemo(() => new Map(rooms.map((r) => [r.id, r])), [rooms]);
+  const sessionById = useMemo(
+    () => aggregatedBundle?.allSessionsById ?? new Map(sessions.map((s) => [s.id, s])),
+    [aggregatedBundle?.allSessionsById, sessions],
+  );
+  const roomById = useMemo(
+    () => aggregatedBundle?.allRoomsById ?? new Map(rooms.map((r) => [r.id, r])),
+    [aggregatedBundle?.allRoomsById, rooms],
+  );
 
   const cursorForItem = (item: InboxItem): { readonly ref: ConversationRef; readonly cursor: AttentionCursor } => {
+    const itemSpaceKey = aggregatedBundle?.spaceMetaById.get(item.sessionId)?.spaceKey ?? spaceKey;
     if (item.roomId !== undefined) {
       return {
-        ref: { spaceKey, kind: 'room', id: item.roomId },
+        ref: { spaceKey: itemSpaceKey, kind: 'room', id: item.roomId },
         cursor: { seq: Math.max(0, Math.trunc(item.lastSeq)) },
       };
     }
     const session = sessionById.get(item.sessionId);
     return {
-      ref: { spaceKey, kind: 'session', id: item.sessionId },
+      ref: { spaceKey: itemSpaceKey, kind: 'session', id: item.sessionId },
       cursor: session !== undefined ? sessionAttentionCursor(session) : { seq: Math.max(0, Math.trunc(item.lastSeq)) },
     };
   };
 
-  const open = (href: string) => {
+  const open = (href: string, itemSpaceKey?: string) => {
+    const effectiveSpaceKey = itemSpaceKey ?? spaceKey;
+    const isRemoteTarget = effectiveSpaceKey.startsWith('remote:');
     const sessionMatch = /^\/s\/([^/?#]+)/.exec(href);
     const roomMatch = /^\/rooms\/([^/?#]+)/.exec(href);
     let handle: { commit(): void; cancel(): void } | undefined;
@@ -755,9 +990,9 @@ export function ActivityPage({ sessions, rooms = [], workspaceOptions, onToggleS
       const session = sessionById.get(id);
       if (session !== undefined) {
         handle = beginExplicitConversationOpen(
-          { spaceKey, kind: 'session', id },
+          { spaceKey: effectiveSpaceKey, kind: 'session', id },
           sessionAttentionCursor(session),
-          { syncLegacy: true },
+          { syncLegacy: !isRemoteTarget },
         );
       }
     } else if (roomMatch?.[1] !== undefined) {
@@ -765,13 +1000,14 @@ export function ActivityPage({ sessions, rooms = [], workspaceOptions, onToggleS
       const room = roomById.get(id);
       if (room !== undefined) {
         handle = beginExplicitConversationOpen(
-          { spaceKey, kind: 'room', id },
+          { spaceKey: effectiveSpaceKey, kind: 'room', id },
           { seq: Math.max(0, Math.trunc(room.lastSeq)) },
-          { syncLegacy: true },
+          { syncLegacy: !isRemoteTarget },
         );
       }
     }
-    void navigate(href, undefined, () => { handle?.cancel(); });
+    const finalHref = isRemoteTarget ? placeHrefForSpaceKey(effectiveSpaceKey, href) : href;
+    void navigate(finalHref, undefined, () => { handle?.cancel(); });
   };
 
   const dismissOne = (item: InboxItem) => {
@@ -1018,6 +1254,9 @@ export function ActivityPage({ sessions, rooms = [], workspaceOptions, onToggleS
                 item={item}
                 workspaceName={workspaceNames.get(item.workspaceId)}
                 personaLabel={personaLabel}
+                spaceMeta={aggregatedBundle?.spaceMetaById.get(item.sessionId)}
+                remoteConnections={remoteConnectionsQuery.data}
+                remoteLoaded={!remoteConnectionsQuery.isLoading}
                 focused={activeFocusedId === item.sessionId}
                 selected={splitActive && activeSelectedId === item.sessionId}
                 expanded={expandedIds.has(item.sessionId)}
@@ -1046,6 +1285,9 @@ export function ActivityPage({ sessions, rooms = [], workspaceOptions, onToggleS
           items={model.needsYou}
           workspaceNames={workspaceNames}
           personaNames={personaNames}
+          spaceMetaById={aggregatedBundle?.spaceMetaById}
+          remoteConnections={remoteConnectionsQuery.data}
+          remoteLoaded={!remoteConnectionsQuery.isLoading}
           focusedSessionId={activeFocusedId}
           selectedSessionId={activeSelectedId}
           expandedIds={expandedIds}
@@ -1067,6 +1309,9 @@ export function ActivityPage({ sessions, rooms = [], workspaceOptions, onToggleS
           items={model.unread}
           workspaceNames={workspaceNames}
           personaNames={personaNames}
+          spaceMetaById={aggregatedBundle?.spaceMetaById}
+          remoteConnections={remoteConnectionsQuery.data}
+          remoteLoaded={!remoteConnectionsQuery.isLoading}
           focusedSessionId={activeFocusedId}
           selectedSessionId={activeSelectedId}
           expandedIds={expandedIds}
@@ -1090,6 +1335,9 @@ export function ActivityPage({ sessions, rooms = [], workspaceOptions, onToggleS
           items={model.running}
           workspaceNames={workspaceNames}
           personaNames={personaNames}
+          spaceMetaById={aggregatedBundle?.spaceMetaById}
+          remoteConnections={remoteConnectionsQuery.data}
+          remoteLoaded={!remoteConnectionsQuery.isLoading}
           focusedSessionId={activeFocusedId}
           selectedSessionId={activeSelectedId}
           expandedIds={expandedIds}
@@ -1127,7 +1375,66 @@ export function ActivityPage({ sessions, rooms = [], workspaceOptions, onToggleS
 
   return (
     <div data-activity-page data-activity-view={view} className="flex min-h-0 min-w-0 flex-1 flex-col bg-paper">
-      <PageHeader title={t('nav.activity')} onToggleSidebar={onToggleSidebar} width={splitActive ? undefined : 'reading'} />
+      <PageHeader title={t('sidebar.mode.inbox')} onToggleSidebar={onToggleSidebar} width={splitActive ? undefined : 'reading'} />
+      {aggregatedBundle !== undefined && view === 'inbox' ? (
+        <div
+          data-activity-space-strip
+          className="shrink-0 border-b border-hairline/70 px-4 py-2 lg:px-6"
+        >
+          <div className={`${splitActive ? '' : `mx-auto ${PAGE_WIDTH.reading}`} flex flex-wrap items-center gap-1.5`}>
+            <button
+              type="button"
+              data-activity-space-chip="all"
+              aria-pressed={selectedSpaceFilter === 'all'}
+              onClick={() => { setSelectedSpaceFilter('all'); }}
+              className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[12px] leading-4 transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink ${
+                selectedSpaceFilter === 'all'
+                  ? 'bg-ink/[0.075] font-bold text-ink'
+                  : 'text-ink-soft hover:bg-ink/[0.04] hover:text-ink'
+              }`}
+            >
+              <Icon name="profileThink" size={12} className="shrink-0 text-ink-soft" />
+              <span>{t('sidebar.space.allSpaces')}</span>
+              {aggregatedBundle.totalAcrossAll > 0 ? (
+                <span className="font-mono text-[11px] text-ink-faint tabular-nums">
+                  {aggregatedBundle.totalAcrossAll}
+                </span>
+              ) : null}
+            </button>
+            {aggregatedBundle.spaceChips.map((chip) => {
+              const active = selectedSpaceFilter === chip.key;
+              return (
+                <button
+                  key={chip.key}
+                  type="button"
+                  data-activity-space-chip={chip.key}
+                  aria-pressed={active}
+                  onClick={() => { setSelectedSpaceFilter(chip.key); }}
+                  className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[12px] leading-4 transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink ${
+                    active
+                      ? 'bg-ink/[0.075] font-bold text-ink'
+                      : 'text-ink-soft hover:bg-ink/[0.04] hover:text-ink'
+                  }`}
+                >
+                  <SpaceStamp
+                    spaceName={chip.label}
+                    isRemote={chip.isRemote}
+                    offline={chip.offline}
+                    colorHex={chip.colorHex}
+                    variant="full"
+                    className={active ? 'font-bold text-ink' : 'text-ink-soft'}
+                  />
+                  {chip.count > 0 ? (
+                    <span className="font-mono text-[11px] text-ink-faint tabular-nums">
+                      {chip.count}
+                    </span>
+                  ) : null}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
       <div className="shrink-0 border-b border-hairline/70 px-4 lg:px-6">
         <div className={`${splitActive ? '' : `mx-auto ${PAGE_WIDTH.reading}`} flex w-full flex-col sm:flex-row sm:flex-wrap sm:items-center sm:gap-x-4 sm:gap-y-1.5`}>
           <div
@@ -1224,6 +1531,9 @@ export function ActivityPage({ sessions, rooms = [], workspaceOptions, onToggleS
             item={selectedItem}
             workspaceName={workspaceNames.get(selectedItem.workspaceId)}
             personaLabel={selectedPersonaLabel}
+            spaceMeta={aggregatedBundle?.spaceMetaById.get(selectedItem.sessionId)}
+            remoteConnections={remoteConnectionsQuery.data}
+            remoteLoaded={!remoteConnectionsQuery.isLoading}
             canInline={canInlineFor(selectedItem)}
             dismissible={selectedDismissible}
             onDismiss={() => { dismissOne(selectedItem); }}

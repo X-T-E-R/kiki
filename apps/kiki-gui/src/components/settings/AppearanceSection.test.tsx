@@ -12,7 +12,12 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { translate } from '@kiki/session-core/i18n';
-import { readSettings, writeSettings } from '@kiki/session-core/settings';
+import {
+  readLayoutPreferences,
+  readSettings,
+  resetLayoutPreferencesForTests,
+  writeSettings,
+} from '@kiki/session-core/settings';
 
 import { I18nProvider } from '../../i18n';
 import {
@@ -101,6 +106,7 @@ beforeEach(async () => {
   listSkinsMock.mockReset().mockResolvedValue({ items: [], directory: '/home/fixture/.kiki/themes', skipped: [] });
   getSkinMock.mockReset();
   localStorage.clear();
+  resetLayoutPreferencesForTests();
   resetBackgroundPrefsCache();
   writeBackgroundPrefs({ light: null, dark: null, linked: true });
   vi.stubGlobal('fetch', vi.fn(async (url: string) => {
@@ -605,5 +611,26 @@ describe('AppearanceSection', () => {
     }
     expect(listSkinsMock.mock.calls.length).toBeGreaterThan(listCallsBeforeSwitch);
     expect(getSkinMock).toHaveBeenCalledWith('space-b-skin');
+  });
+
+  it('defaults per-space Inbox and Activity off while AppRail is active, toggles them back on, and supports single-space auto-hide', async () => {
+    const navGroup = container.querySelector('#st-card-appearance-layout [data-appearance-sidebar-nav]');
+    expect(navGroup).not.toBeNull();
+    expect(button('[data-appearance-nav-toggle="activity"]').getAttribute('aria-pressed')).toBe('false');
+    expect(button('[data-appearance-nav-toggle="usage"]').getAttribute('aria-pressed')).toBe('false');
+    expect(button('[data-appearance-nav-toggle="memory"]').getAttribute('aria-pressed')).toBe('true');
+    expect(button('[data-appearance-nav-toggle="personas"]').getAttribute('aria-pressed')).toBe('true');
+
+    await act(async () => { button('[data-appearance-nav-toggle="activity"]').click(); });
+    await act(async () => { button('[data-appearance-nav-toggle="usage"]').click(); });
+    expect(button('[data-appearance-nav-toggle="activity"]').getAttribute('aria-pressed')).toBe('true');
+    expect(button('[data-appearance-nav-toggle="usage"]').getAttribute('aria-pressed')).toBe('true');
+    expect(readLayoutPreferences().railPinnedNavItems).toEqual(['memory', 'personas', 'activity', 'usage']);
+
+    const autoHideSwitch = container.querySelector<HTMLElement>('[data-auto-hide-single-space-rail]')!;
+    expect(autoHideSwitch).not.toBeNull();
+    expect(readLayoutPreferences().autoHideSingleSpaceRail).toBeUndefined();
+    await act(async () => { autoHideSwitch.click(); });
+    expect(readLayoutPreferences().autoHideSingleSpaceRail).toBe(true);
   });
 });

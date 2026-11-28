@@ -3,6 +3,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  RAIL_DEFAULT_PINNED_NAV_ITEMS,
   RAIL_DEFAULT_WIDTH,
   RAIL_MAX_WIDTH,
   RAIL_MIN_WIDTH,
@@ -15,6 +16,7 @@ import {
   SIDEBAR_MIN_WIDTH,
   subscribeLayoutPreferences,
   writeLayoutPreferences,
+  writeShownPinnedNavItems,
 } from './layoutPrefs';
 import {
   applyLocalSettingsTransferPreferences,
@@ -52,7 +54,7 @@ describe('readLayoutPreferences', () => {
       spaceScope: 'all',
       sidebarWidth: SIDEBAR_DEFAULT_WIDTH,
       railWidth: RAIL_DEFAULT_WIDTH,
-      pinnedNavItems: ['memory', 'personas', 'usage'],
+      pinnedNavItems: ['activity', 'memory', 'personas', 'usage'],
       sidebarNavSectionCollapsed: true,
     });
     expect(prefs.sidebarMode).toBeUndefined();
@@ -137,7 +139,7 @@ describe('readLayoutPreferences', () => {
     expect(prefs.sidebarNavSectionCollapsed).toBe(false);
 
     ls().setItem('kiki.layout', JSON.stringify({ pinnedNavItems: 'not-an-array' }));
-    expect(readLayoutPreferences().pinnedNavItems).toEqual(['memory', 'personas', 'usage']);
+    expect(readLayoutPreferences().pinnedNavItems).toEqual(['activity', 'memory', 'personas', 'usage']);
   });
 });
 
@@ -217,21 +219,39 @@ describe('pinned tools on a phone', () => {
   it('starts a phone with none pinned until this device saves a choice, which then wins', () => {
     resetLayoutPreferencesForTests();
     expect(shownPinnedNavItems(readLayoutPreferences(), true)).toEqual([]);
-    expect(shownPinnedNavItems(readLayoutPreferences(), false)).toEqual(['memory', 'personas', 'usage']);
+    expect(shownPinnedNavItems(readLayoutPreferences(), false)).toEqual(['activity', 'memory', 'personas', 'usage']);
+    expect(shownPinnedNavItems(readLayoutPreferences(), { railActive: true })).toEqual(RAIL_DEFAULT_PINNED_NAV_ITEMS);
 
     // An unrelated write must not save the default list as if it were chosen.
     writeLayoutPreferences({ sidebarNavSectionCollapsed: false, groupBy: 'none' });
     expect(stored()).not.toHaveProperty('pinnedNavItems');
+    expect(stored()).not.toHaveProperty('railPinnedNavItems');
     resetLayoutPreferencesForTests();
     expect(shownPinnedNavItems(readLayoutPreferences(), true)).toEqual([]);
+    expect(shownPinnedNavItems(readLayoutPreferences(), { railActive: true })).toEqual(['memory', 'personas']);
 
     // A choice is saved even when it equals the default, and a phone keeps it
     // across later writes and reloads.
-    writeLayoutPreferences({ pinnedNavItems: ['memory', 'personas', 'usage'] });
+    writeLayoutPreferences({ pinnedNavItems: ['activity', 'memory', 'personas', 'usage'] });
     writeLayoutPreferences({ sidebarWidth: 300 });
-    expect(stored()['pinnedNavItems']).toEqual(['memory', 'personas', 'usage']);
+    expect(stored()['pinnedNavItems']).toEqual(['activity', 'memory', 'personas', 'usage']);
     resetLayoutPreferencesForTests();
-    expect(shownPinnedNavItems(readLayoutPreferences(), true)).toEqual(['memory', 'personas', 'usage']);
+    expect(shownPinnedNavItems(readLayoutPreferences(), true)).toEqual(['activity', 'memory', 'personas', 'usage']);
+    // Rail mode still defaults to memory + personas until explicitly toggled via railPinnedNavItems.
+    expect(shownPinnedNavItems(readLayoutPreferences(), { railActive: true })).toEqual(['memory', 'personas']);
+
+    // Toggling per-space Inbox & Activity ON in rail mode persists railPinnedNavItems independently.
+    writeShownPinnedNavItems(['activity', 'memory', 'personas', 'usage'], { railActive: true });
+    expect(stored()['railPinnedNavItems']).toEqual(['activity', 'memory', 'personas', 'usage']);
+    resetLayoutPreferencesForTests();
+    expect(shownPinnedNavItems(readLayoutPreferences(), { railActive: true })).toEqual(['activity', 'memory', 'personas', 'usage']);
+
+    // autoHideSingleSpaceRail defaults to undefined (false) and round-trips cleanly.
+    expect(readLayoutPreferences().autoHideSingleSpaceRail).toBeUndefined();
+    writeLayoutPreferences({ autoHideSingleSpaceRail: true });
+    expect(readLayoutPreferences().autoHideSingleSpaceRail).toBe(true);
+    writeLayoutPreferences({ autoHideSingleSpaceRail: false });
+    expect(readLayoutPreferences().autoHideSingleSpaceRail).toBe(false);
 
     // Unpinning everything is a choice too.
     writeLayoutPreferences({ pinnedNavItems: [] });

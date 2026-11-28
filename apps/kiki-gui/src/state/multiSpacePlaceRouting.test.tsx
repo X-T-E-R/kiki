@@ -23,6 +23,7 @@ import {
   resetLayoutPreferencesForTests,
   writeDesktopPrefs,
   writeLayoutPreferences,
+  writeShownPinnedNavItems,
 } from '@kiki/session-core/settings';
 import { activeSpace, configureSpaceStorage } from '@kiki/session-core/storage';
 
@@ -237,11 +238,15 @@ function createFakeServer() {
   const recordedLocalCalls: Array<{ method: string; path: string; body?: unknown }> = [];
 
   const handleProcedure = (proc: { service?: string; method?: string } | undefined): unknown => {
+    const svc = proc?.service ?? '';
     const m = proc?.method ?? '';
+    if (svc === 'requestGovernance' && (m === 'getSnapshot' || m === 'snapshot')) {
+      return { domainId: 'test', runtimeEpoch: 'e1', seq: 1, asOf: new Date().toISOString(), active: 0, queued: 0, rules: [], dimensions: [], waiting: [] };
+    }
     if (m === 'listModels') return { items: [{ id: 'axon/test-model', provider_id: 'axon', remote_id: 'test-model', display_name: 'Test Model', max_context_size: 128000, support_efforts: ['medium'], default_effort: 'medium' }] };
     if (m === 'listProviders') return { items: [{ id: 'axon', type: 'openai', configured: true }] };
     if (m === 'listPlugins') return { plugins: [] };
-    if (m === 'listMethods') return { methods: [] };
+    if (m === 'listMethods' || m === 'methods') return [];
     if (m === 'listModelSwitches') return { items: [] };
     if (m === 'listMcpSessionCapabilities') return { servers: [] };
     if (m === 'read') return { panels: [] };
@@ -346,7 +351,7 @@ function createFakeServer() {
     if (operationOrPath === 'profiles' || operationOrPath === '/api/profiles' || operationOrPath === 'agentProfiles' || operationOrPath === '/api/agent-profiles') {
       return envelope({ items: [] });
     }
-    if (operationOrPath === 'personas' || operationOrPath === '/api/personas') {
+    if (operationOrPath === 'personas' || operationOrPath === '/api/personas' || operationOrPath === 'oauthMethods' || operationOrPath === '/api/oauth/methods' || operationOrPath.includes('oauth/methods')) {
       return envelope([]);
     }
     if (operationOrPath === 'plugins' || operationOrPath === 'pluginUsage' || operationOrPath === '/api/plugins' || operationOrPath === '/api/plugins/ui' || operationOrPath.includes('plugin')) {
@@ -366,6 +371,12 @@ function createFakeServer() {
     }
     if (operationOrPath === 'prompts') {
       return envelope({ active: null, queued: [] });
+    }
+    if (operationOrPath === 'requestGovernance' || operationOrPath === '/api/request-governance') {
+      return envelope({ domainId: 'test', runtimeEpoch: 'e1', seq: 1, asOf: new Date().toISOString(), active: 0, queued: 0, rules: [], dimensions: [], waiting: [] });
+    }
+    if (operationOrPath === 'authMethods' || operationOrPath === '/api/auth/methods') {
+      return envelope([]);
     }
     if (operationOrPath === 'approvals' || operationOrPath === 'questions' || operationOrPath === 'taskList' || operationOrPath === 'agentTaskList' || operationOrPath === 'subagents' || operationOrPath === 'terminals' || operationOrPath === 'userMessages' || operationOrPath === 'agentHooks' || operationOrPath === 'tools' || operationOrPath === '/api/tools' || operationOrPath === 'auth' || operationOrPath === '/api/auth' || operationOrPath === 'worktrees' || operationOrPath === '/api/worktrees') {
       return envelope({ items: [] });
@@ -582,82 +593,213 @@ describe('Real ConnectionProvider + App multi-space & in-place place routing (ze
         </HostProvider>,
       );
     });
-    await settle(12);
+    await settle(16);
+    for (let attempt = 0; attempt < 40 && !document.querySelector('[data-primary-nav]'); attempt += 1) {
+      await settle(4);
+    }
 
-    // 1. Verify Inbox (`待办` -> `工作中`) shows Local L1, L2 + Mac R1 + Dorm 3090 G1 with ZERO duplicates!
-    const workingRows = [...document.querySelectorAll<HTMLElement>('[data-inbox-bucket="working"]')];
-    const workingIds = workingRows.map((el) => `${el.dataset['inboxSpace']}::${el.dataset['inboxRow']}`);
-    expect(workingIds).toEqual(expect.arrayContaining([
-      'main::session-L1',
-      'main::session-L2',
-      `remote:${MAC_CONN_ID}::session-R1`,
-      `remote:${GPU_CONN_ID}::session-G1`,
-    ]));
-    // Zero local sessions duplicated under MacBook Air or Dorm 3090, and zero self-loop ghost!
-    expect(workingIds.filter((id) => id.includes('session-L1'))).toHaveLength(1);
-    expect(workingIds.filter((id) => id.includes('session-L2'))).toHaveLength(1);
-    expect(workingIds.some((id) => id.includes(SELF_CONN_ID))).toBe(false);
+    // 1. Verify AppRail Aggregated Views Trio (`◈` -> `/spaces`, `🔔` -> `/activity`, `📊` -> `/usage`) + default-hidden per-space `待办`/`运行` in PrimaryNav!
+    const appRail = document.querySelector<HTMLElement>('[data-app-rail]');
+    expect(appRail).not.toBeNull();
+    const aggGroup = appRail!.querySelector<HTMLElement>('[data-rail-aggregated-group]');
+    expect(aggGroup).not.toBeNull();
+    expect(aggGroup!.querySelectorAll('button')).toHaveLength(3);
+    expect(appRail!.querySelector('[data-rail-all-spaces]')?.getAttribute('aria-current')).toBeNull();
+    expect(appRail!.querySelector('[data-rail-agg-inbox]')?.getAttribute('aria-current')).toBeNull();
+    expect(appRail!.querySelector('[data-rail-agg-usage]')?.getAttribute('aria-current')).toBeNull();
+    expect(
+      Number(appRail!.querySelector('[data-rail-agg-usage] [data-rail-badge="muted"]')?.textContent),
+    ).toBeGreaterThanOrEqual(4);
+    expect(appRail!.querySelector(`[data-rail-space="remote:${MAC_CONN_ID}"]`)).not.toBeNull();
+    expect(appRail!.querySelector(`[data-rail-space="remote:${GPU_CONN_ID}"]`)).not.toBeNull();
+    expect(appRail!.querySelector(`[data-rail-space="remote:${SELF_CONN_ID}"]`)).toBeNull();
+    // In rail mode, per-space `待办` (`activity`) & `运行` (`usage`) are hidden by default (neither in PrimaryNav nor in `> 更多工具`), while `记忆` & `角色` stay visible!
+    expect(document.querySelector('[data-primary-nav] [data-nav-memory]')).not.toBeNull();
+    expect(document.querySelector('[data-primary-nav] [data-nav-personas]')).not.toBeNull();
+    expect(document.querySelector('[data-primary-nav] [data-nav-activity]')).toBeNull();
+    expect(document.querySelector('[data-primary-nav] [data-nav-usage]')).toBeNull();
+    expect(document.querySelector('[data-sidebar-mode-switch]')).toBeNull();
+    expect(document.querySelector('[data-sidebar-sessions-bar]')).not.toBeNull();
 
-    // Verify clean row metadata in `工作中`: no redundant `运行中`, no `主空间` on local rows, remote computer label on remote rows!
-    const localL1Row = document.querySelector<HTMLElement>('[data-inbox-row="session-L1"]')!;
-    expect(localL1Row.querySelector('[data-inbox-meta]')?.textContent).not.toContain('运行中');
-    expect(localL1Row.querySelector('[data-inbox-space-label]')).toBeNull();
-    const macR1Row = document.querySelector<HTMLElement>('[data-inbox-row="session-R1"]')!;
-    expect(macR1Row.querySelector('[data-inbox-meta]')?.textContent).not.toContain('运行中');
-    expect(macR1Row.querySelector('[data-inbox-space-label]')?.textContent).toBe('MacBook Air');
+    const allSessionRowIds = [...document.querySelectorAll<HTMLElement>('[data-session-row]')].map((el) => el.dataset['sessionRow']);
+    expect(allSessionRowIds).toEqual(expect.arrayContaining(['session-L1', 'session-L2', 'session-L3', 'session-R1', 'session-R2', 'session-G1']));
+    expect(allSessionRowIds.filter((id) => id === 'session-L1')).toHaveLength(1);
+    expect(allSessionRowIds.filter((id) => id === 'session-L2')).toHaveLength(1);
 
-    // 2. Open SpaceSwitchSheet and verify subtraction-first DOM invariants.
-    const switcher = document.querySelector<HTMLButtonElement>('[data-space-switcher]')!;
-    expect(switcher.querySelector('[data-space-scope-pill="all"]')?.textContent).toContain('所有电脑');
-    await act(async () => { switcher.click(); });
-    await settle(4);
-    const menu = document.querySelector<HTMLElement>('[data-space-switcher-menu]')!;
-    expect(menu).not.toBeNull();
-    expect(menu.textContent).not.toContain('另一个空间');
-    expect(menu.textContent).not.toContain('在新窗口打开');
-    expect(menu.textContent).not.toContain('⌃⌥');
-    expect(menu.textContent).not.toContain('Self Loopback Ghost');
-    expect(menu.querySelector(`[data-space-remote-item="${MAC_CONN_ID}"]`)?.textContent).toBe('MacBook Air');
-    expect(menu.querySelector(`[data-space-remote-item="${GPU_CONN_ID}"]`)?.textContent).toBe('Dorm 3090');
+    // Unified SpaceStamp at Line-2 start in aggregated `◈ 所有电脑` mode: `本机` on local rows, `Mac` on Mac rows, `3090` on Dorm 3090!
+    expect(document.querySelector('[data-session-row="session-L1"] [data-session-space-label]')?.textContent).toBe('本机');
+    expect(document.querySelector('[data-session-row="session-R1"] [data-session-space-label]')?.textContent).toBe('Mac');
+    expect(document.querySelector('[data-session-row="session-G1"] [data-session-space-label]')?.textContent).toBe('3090');
 
-    // 3. Switch spaceScope to MacBook Air (0ms view filter) and verify L1..L3 NEVER appear under MacBook Air!
+    const waitForDom = async (selector: string) => {
+      for (let attempt = 0; attempt < 40 && !document.querySelector(selector); attempt += 1) {
+        await settle(4);
+      }
+    };
+
+    // 1b. Click top-left `◈` (`[data-rail-all-spaces]`) -> opens `/spaces` (`设备与空间` Fleet & Devices Hub)!
     await act(async () => {
-      menu.querySelector<HTMLButtonElement>(`[data-space-remote-item="${MAC_CONN_ID}"]`)!.click();
+      document.querySelector<HTMLButtonElement>('[data-rail-all-spaces]')!.click();
+    });
+    await waitForDom('[data-spaces-overview-page]');
+    expect(router!.state.location.pathname).toBe('/spaces');
+    expect(document.querySelector('[data-rail-all-spaces]')?.getAttribute('aria-current')).toBe('page');
+    const spacesOverview = document.querySelector<HTMLElement>('[data-spaces-overview-page]');
+    expect(spacesOverview).not.toBeNull();
+    expect(spacesOverview!.querySelector('[data-spaces-pair-device]')).not.toBeNull();
+    expect(spacesOverview!.querySelector('[data-spaces-local-main]')).not.toBeNull();
+    expect(spacesOverview!.querySelector(`[data-spaces-remote-row="${MAC_CONN_ID}"]`)?.textContent).toContain('MacBook Air');
+    expect(spacesOverview!.querySelector(`[data-spaces-remote-row="${GPU_CONN_ID}"]`)?.textContent).toContain('Dorm 3090');
+    expect(spacesOverview!.querySelector(`[data-spaces-remote-row="${SELF_CONN_ID}"]`)).toBeNull();
+    expect(spacesOverview!.querySelector('[data-spaces-relay-strip]')).not.toBeNull();
+
+    // 2. Click `🔔` (`[data-rail-agg-inbox]`) on AppRail -> center stage opens aggregated `/activity` with cross-space filter chips & SpaceStamp rows!
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-rail-agg-inbox]')!.click();
+    });
+    await waitForDom('[data-activity-page]');
+    await settle(4);
+    expect(router!.state.location.pathname).toBe('/activity');
+    expect(document.querySelector('[data-rail-agg-inbox]')?.getAttribute('aria-current')).toBe('page');
+    expect(document.querySelector('[data-activity-space-strip]')).not.toBeNull();
+    expect(document.querySelector(`[data-activity-space-chip="remote:${MAC_CONN_ID}"]`)?.textContent).toContain('MacBook Air');
+    expect(document.querySelector(`[data-activity-space-chip="remote:${GPU_CONN_ID}"]`)?.textContent).toContain('Dorm 3090');
+    expect(document.querySelectorAll('[data-session-row]').length).toBeGreaterThanOrEqual(6);
+
+    // 2b. Toggle per-space `待办` (`activity`) & `运行` (`usage`) ON in Settings (`railPinnedNavItems`) -> they immediately appear in PrimaryNav, and clicking local PrimaryNav `运行` scopes strictly to local (`● 这台电脑`)!
+    await act(async () => {
+      writeShownPinnedNavItems(['activity', 'memory', 'personas', 'usage'], { railActive: true });
     });
     await settle(4);
+    expect(document.querySelector('[data-primary-nav] [data-nav-activity]')).not.toBeNull();
+    expect(document.querySelector('[data-primary-nav] [data-nav-usage]')).not.toBeNull();
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-primary-nav] [data-nav-usage]')!.click();
+    });
+    await waitForDom('[data-usage-page]');
+    await settle(4);
+    expect(router!.state.location.pathname).toBe('/usage');
+    expect(readLayoutPreferences().spaceScope).not.toBe('all');
+    expect(document.querySelector('[data-page-space-stamp="local"]')).not.toBeNull();
+    expect(document.querySelector('[data-governance-space-strip]')).toBeNull();
+    expect(document.querySelector('[data-primary-nav] [data-nav-usage]')?.getAttribute('aria-current')).toBe('page');
+    // Return to `/activity` before switching to Mac so step 3 tests `/p/<MAC_CONN_ID>/activity`
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-primary-nav] [data-nav-activity]')!.click();
+    });
+    await settle(6);
+    expect(router!.state.location.pathname).toBe('/activity');
+    expect(document.querySelector('[data-activity-space-strip]')).toBeNull();
+
+    // 3. Switch spaceScope to MacBook Air via AppRail (0ms view filter) -> Sidebar shows Mac's interior & sessions, and center transitions to `/p/<MAC_CONN_ID>/activity`!
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>(`[data-rail-space="remote:${MAC_CONN_ID}"]`)!.click();
+    });
+    await settle(6);
     expect(readLayoutPreferences().spaceScope).toBe(`remote:${MAC_CONN_ID}`);
+    expect(router!.state.location.pathname).toBe(`/p/${MAC_CONN_ID}/activity`);
     // Root window connection stayed local — activeSpace() was NEVER mutated to `remote:...`!
     expect(activeSpace()).toBeNull();
-    const macOnlyRows = [...document.querySelectorAll<HTMLElement>('[data-inbox-row]')].map((el) => el.dataset['inboxRow']);
+    expect(document.querySelector('[data-sidebar-scope-heading]')?.textContent).toContain('MacBook Air');
+    expect(document.querySelector('[data-primary-nav] [data-nav-activity]')?.getAttribute('aria-current')).toBe('page');
+    expect(document.querySelector('[data-page-space-stamp="remote"]')?.textContent).toContain('MacBook Air');
+    expect(document.querySelector('[data-activity-space-strip]')).toBeNull();
+    // F1 regression: `/p/<MAC_CONN_ID>/activity` renders ONLY Mac's inbox/running items (R1, R2) & Mac workspace names, ZERO local sessions (L1..L3)!
+    const macActivityPage = document.querySelector<HTMLElement>('[data-activity-page]')!;
+    expect(macActivityPage).not.toBeNull();
+    expect(macActivityPage.querySelector('[data-activity-open="session-R1"]')).not.toBeNull();
+    expect(macActivityPage.querySelector('[data-activity-open="session-R2"]')).not.toBeNull();
+    expect(macActivityPage.textContent).toContain('MetalLab');
+    expect(macActivityPage.textContent).toContain('XcodeApp');
+    expect(macActivityPage.querySelector('[data-activity-open="session-L1"]')).toBeNull();
+    expect(macActivityPage.querySelector('[data-activity-open="session-L2"]')).toBeNull();
+    expect(macActivityPage.querySelector('[data-activity-open="session-L3"]')).toBeNull();
+    expect(macActivityPage.querySelector('[data-activity-open="session-G1"]')).toBeNull();
+    expect(macActivityPage.textContent).not.toContain('Local Blender MMD Pipeline');
+
+    const macOnlyRows = [...document.querySelectorAll<HTMLElement>('[data-session-row]')].map((el) => el.dataset['sessionRow']);
     expect(macOnlyRows).toContain('session-R1');
+    expect(macOnlyRows).toContain('session-R2');
     expect(macOnlyRows).not.toContain('session-L1');
     expect(macOnlyRows).not.toContain('session-L2');
     expect(macOnlyRows).not.toContain('session-G1');
+    // Inside a single space's interior, redundant per-row SpaceStamps are omitted!
+    expect(document.querySelector('[data-session-row="session-R1"] [data-session-space-label]')).toBeNull();
 
-    // Switch to This computer -> only local sessions appear, zero Mac sessions!
-    await act(async () => { document.querySelector<HTMLButtonElement>('[data-space-switcher]')!.click(); });
-    await settle(2);
-    await act(async () => { document.querySelector<HTMLButtonElement>('[data-space-computer-local]')!.click(); });
-    await settle(4);
-    const localOnlyRows = [...document.querySelectorAll<HTMLElement>('[data-inbox-row]')].map((el) => el.dataset['inboxRow']);
-    expect(localOnlyRows).toContain('session-L1');
-    expect(localOnlyRows).not.toContain('session-R1');
-
-    // B1 regression: switch to `会话` while scoped to This computer (`local:main`) ->
-    // running count pill MUST reflect the 2 local running sessions (L1, L2), not drop to 0!
+    // 3b. Click `运行` in Mac's PrimaryNav -> opens `/p/<MAC_CONN_ID>/usage` scoped to Mac's PlaceClientProvider (no aggregated strip, `运行` highlighted)!
     await act(async () => {
-      document.querySelector<HTMLButtonElement>('[data-sidebar-mode="sessions"]')!.click();
+      document.querySelector<HTMLButtonElement>('[data-primary-nav] [data-nav-usage]')!.click();
+    });
+    await settle(6);
+    expect(router!.state.location.pathname).toBe(`/p/${MAC_CONN_ID}/usage`);
+    expect(document.querySelector('[data-primary-nav] [data-nav-usage]')?.getAttribute('aria-current')).toBe('page');
+    expect(document.querySelector('[data-page-space-stamp="remote"]')?.textContent).toContain('MacBook Air');
+    expect(document.querySelector('[data-governance-space-strip]')).toBeNull();
+    // 3c. From remote Mac (`/p/<MAC_CONN_ID>/usage`), 1-click `[data-rail-agg-inbox]` jumps straight to aggregated `/activity` with `spaceScope === 'all'`!
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-rail-agg-inbox]')!.click();
+    });
+    await settle(6);
+    expect(readLayoutPreferences().spaceScope).toBe('all');
+    expect(router!.state.location.pathname).toBe('/activity');
+    expect(document.querySelector('[data-rail-agg-inbox]')?.getAttribute('aria-current')).toBe('page');
+    expect(document.querySelector('[data-rail-all-spaces]')?.getAttribute('aria-current')).toBeNull();
+    expect(document.querySelector('[data-activity-space-strip]')).not.toBeNull();
+
+    // Switch back to remote Mac (`/p/<MAC_CONN_ID>/activity`), then 1-click `[data-rail-agg-usage]` -> jumps straight to aggregated `/usage` with `spaceScope === 'all'`!
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>(`[data-rail-space="remote:${MAC_CONN_ID}"]`)!.click();
+    });
+    await settle(6);
+    expect(readLayoutPreferences().spaceScope).toBe(`remote:${MAC_CONN_ID}`);
+    expect(router!.state.location.pathname).toBe(`/p/${MAC_CONN_ID}/activity`);
+
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-rail-agg-usage]')!.click();
+    });
+    await settle(6);
+    expect(readLayoutPreferences().spaceScope).toBe('all');
+    expect(router!.state.location.pathname).toBe('/usage');
+    expect(document.querySelector('[data-rail-agg-usage]')?.getAttribute('aria-current')).toBe('page');
+    expect(document.querySelector('[data-rail-all-spaces]')?.getAttribute('aria-current')).toBeNull();
+    expect(document.querySelector('[data-governance-space-strip]')).not.toBeNull();
+
+    // Return to `/p/<MAC_CONN_ID>/activity` before testing AppRail transition back to local `/activity`
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>(`[data-rail-space="remote:${MAC_CONN_ID}"]`)!.click();
     });
     await settle(4);
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-primary-nav] [data-nav-activity]')!.click();
+    });
+    await settle(4);
+    expect(router!.state.location.pathname).toBe(`/p/${MAC_CONN_ID}/activity`);
+
+    // 4. Switch to This computer via AppRail -> only local sessions appear, and B1 regression: running count pill reflects the 2 local running sessions (L1, L2)!
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-rail-space="local:current"]')!.click();
+    });
+    await settle(6);
+    expect(router!.state.location.pathname).toBe('/activity');
+    const localOnlyRows = [...document.querySelectorAll<HTMLElement>('[data-session-row]')].map((el) => el.dataset['sessionRow']);
+    expect(localOnlyRows).toContain('session-L1');
+    expect(localOnlyRows).not.toContain('session-R1');
     const localRunningPill = document.querySelector<HTMLButtonElement>('[data-status-shortcut="running"]');
     expect(localRunningPill).not.toBeNull();
     expect(localRunningPill!.textContent?.trim()).toBe('2');
 
-    // Return to All computers -> unified multi-computer Sessions list + running count = 4 (L1, L2, R1, G1)!
-    await act(async () => { document.querySelector<HTMLButtonElement>('[data-space-switcher]')!.click(); });
-    await settle(2);
-    await act(async () => { document.querySelector<HTMLButtonElement>('[data-space-scope-all]')!.click(); });
-    await settle(4);
+    // Return to All computers (`/spaces`) via AppRail `◈`, then click `+ 新会话` -> unified multi-computer Sessions list + running count = 4 (L1, L2, R1, G1)!
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-rail-all-spaces]')!.click();
+    });
+    await settle(6);
+    expect(router!.state.location.pathname).toBe('/spaces');
+    expect(document.querySelector('[data-rail-all-spaces]')?.getAttribute('aria-current')).toBe('page');
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-new-session]')!.click();
+    });
+    await settle(6);
+    expect(router!.state.location.pathname).toBe('/new');
     const allRunningPill = document.querySelector<HTMLButtonElement>('[data-status-shortcut="running"]');
     expect(allRunningPill?.textContent?.trim()).toBe('4');
     const sessionRowIds = [...document.querySelectorAll<HTMLElement>('[data-session-row]')].map((el) => el.dataset['sessionRow']);
@@ -750,5 +892,20 @@ describe('Real ConnectionProvider + App multi-space & in-place place routing (ze
     expect(firstPrompt.connectionId).toBe(MAC_CONN_ID);
     expect(firstPrompt.sessionId).toBe('session-R1');
     expect(firstPrompt.body['admission']).toBe('durable');
-  }, 30_000);
+
+    // 6. Single-Space Fallback (`?singleSpace=1`) -> 52px AppRail collapses to 0px, SpaceScopeControl (`kiki •`) returns, PrimaryNav restores `待办` & `运行` by default, and remote rows/stamps hide!
+    await act(async () => {
+      writeLayoutPreferences({ railPinnedNavItems: undefined });
+      await router!.navigate('/new?singleSpace=1');
+    });
+    await settle(8);
+    expect(document.querySelector('[data-app-rail]')).toBeNull();
+    expect(document.querySelector('[data-space-switcher]')).not.toBeNull();
+    expect(document.querySelector('[data-primary-nav] [data-nav-activity]')).not.toBeNull();
+    expect(document.querySelector('[data-primary-nav] [data-nav-usage]')).not.toBeNull();
+    expect(document.querySelectorAll('[data-session-space-label]')).toHaveLength(0);
+    const singleSpaceSessionIds = [...document.querySelectorAll<HTMLElement>('[data-session-row]')].map((el) => el.dataset['sessionRow']);
+    expect(singleSpaceSessionIds).toEqual(expect.arrayContaining(['session-L1', 'session-L2', 'session-L3']));
+    expect(singleSpaceSessionIds).not.toContain('session-R1');
+  }, 60_000);
 });

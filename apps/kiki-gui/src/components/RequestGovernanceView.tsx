@@ -19,12 +19,13 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useLocation, useNavigate } from 'react-router-dom';
+import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 
-import type { ModelCatalogItem, RequestGovernanceSnapshot, RoomListItem, Session } from '@kiki/protocol';
+import type { ModelCatalogItem, RemoteConnection, RequestGovernanceSnapshot, RoomListItem, Session } from '@kiki/protocol';
 import type { I18nKey } from '@kiki/session-core/i18n';
 import { buildConversationInbox, type InboxReason } from '@kiki/session-core/sessions';
+import { writeLayoutPreferences } from '@kiki/session-core/settings';
 import { formatWorkingDuration } from './composerWorking';
 
 import { useI18n } from '../i18n';
@@ -33,14 +34,22 @@ import {
   usePausedSessionDiscovery,
   useSessionExecutions,
 } from '../lib/executionControls';
+import { useLayoutPreferences } from '../lib/layoutHooks';
 import { useLiveAgentGovernance, type LiveAgentDimensionKind, type LiveAgentSnapshot } from '../lib/liveAgentGovernance';
+import { hasGuiPurpose, useRemoteConnections } from '../lib/remoteConnections';
+import { placeRoutePrefix } from '../lib/placeRoutes';
+import { useSpaceLocation } from '../lib/spaceLocation';
+import { MAIN_SPACE_ID, currentSpaceId, useSpaces } from '../lib/spaces';
+import { ALL_SPACE_SCOPE, resolveSingleSpaceFallback } from '../lib/useMultiSpaceSessions';
 import { useRequestGovernance } from '../lib/useRequestGovernance';
 import { sanitizeDisplayTitle, useSessionNames } from '../lib/threadTitles';
 import { ROOM_ITEMS_QUERY_KEY } from '../lib/useConversationList';
-import { useConnection } from '../state/connection';
+import { useConnection, useOptionalConnection } from '../state/connection';
+import { useOptionalPlaceClientPool } from '../state/placeClients';
 import { cachedSessionsFromQueryData } from '../lib/threadRefs';
 import { useSessionSeen } from '../lib/sessionSeen';
 import { DisclosureChevron, Icon } from './icons';
+import { SpaceStamp } from './SpaceStamp';
 import { ConcurrencyRulesEditor, type GovernanceRule } from './usage/ConcurrencyRulesEditor';
 import {
   PauseAllExecutions,
@@ -82,16 +91,26 @@ const REASON_LABEL_KEY: Record<InboxReason, I18nKey> = {
  * `3+1`, `+1` in the collapsed rail) while work is running or waiting, and
  * silent when idle.
  */
-export function RequestGovernanceBadge({ compact = false }: { compact?: boolean }) {
+export function RequestGovernanceBadge({
+  compact = false,
+  minActiveCount = 0,
+}: {
+  compact?: boolean;
+  minActiveCount?: number;
+}) {
   const { snapshot, stale } = useRequestGovernance({ background: true });
   const { t } = useI18n();
-  if (snapshot === undefined || (snapshot.active === 0 && snapshot.queued === 0)) return null;
-  const title = `${t('usage.governance.badge', { active: snapshot.active, queued: snapshot.queued })}${stale ? ` · ${t('usage.governance.stale', { time: snapshot.asOf })}` : ''}`;
-  const label = snapshot.active > 0 && snapshot.queued > 0
-    ? (compact ? `${snapshot.active}+${snapshot.queued}` : `${snapshot.active} · +${snapshot.queued}`)
-    : snapshot.active > 0
-      ? String(snapshot.active)
-      : `+${snapshot.queued}`;
+  const active = Math.max(snapshot?.active ?? 0, minActiveCount);
+  const queued = snapshot?.queued ?? 0;
+  if (active === 0 && queued === 0) return null;
+  const title = snapshot !== undefined
+    ? `${t('usage.governance.badge', { active, queued })}${stale ? ` · ${t('usage.governance.stale', { time: snapshot.asOf })}` : ''}`
+    : t('usage.governance.badge', { active, queued: 0 });
+  const label = active > 0 && queued > 0
+    ? (compact ? `${active}+${queued}` : `${active} · +${queued}`)
+    : active > 0
+      ? String(active)
+      : `+${queued}`;
   return (
     <span
       data-request-governance-badge
@@ -99,7 +118,7 @@ export function RequestGovernanceBadge({ compact = false }: { compact?: boolean 
       title={title}
       aria-label={title}
       className={compact
-        ? 'absolute -right-2 -bottom-1 whitespace-nowrap rounded bg-paper px-0.5 font-mono text-[10px] leading-3 text-[var(--kiki-chart-muted)] tabular-nums'
+        ? 'pointer-events-none absolute -top-0.5 -right-1.5 whitespace-nowrap rounded bg-paper/95 px-0.5 font-mono text-[9.5px] leading-3 text-[var(--kiki-chart-muted)] tabular-nums'
         : 'ml-auto shrink-0 font-mono text-[12px] leading-4 text-[var(--kiki-chart-muted)] tabular-nums'}
     >
       {label}
@@ -136,8 +155,65 @@ function formatLiveElapsed(
 export function RequestGovernanceView({ view = 'realtime' }: { view?: 'realtime' | 'limits' } = {}) {
   const { snapshot: requestSnapshot, stale: requestStale, loading: requestLoading } = useRequestGovernance();
   const liveAgent = useLiveAgentGovernance();
-  const { client } = useConnection();
+  const { client, localClient, meta, localSpaceKey } = useConnection();
   const { t, locale, time } = useI18n();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const layoutPrefs = useLayoutPreferences();
+  const { inRemoteScope, localSpaceName, spaceColor } = useSpaceLocation();
+  const placePool = useOptionalPlaceClientPool();
+  const controlClient = localClient ?? (inRemoteScope ? null : client);
+  const hasRemoteApi = controlClient?.klient?.rest?.connections !== undefined;
+  const remoteQuery = useRemoteConnections(hasRemoteApi ? controlClient : null);
+  const spacesQuery = useSpaces(controlClient);
+  const forceSingleSpace = useMemo(
+    () => resolveSingleSpaceFallback(location.search),
+    [location.search],
+  );
+  const localServerHomeId = !inRemoteScope ? meta?.server_home_id : undefined;
+  const remoteComputers = useMemo<readonly RemoteConnection[]>(
+    () =>
+      (remoteQuery.data ?? []).filter(
+        (rec) =>
+          hasGuiPurpose(rec) &&
+          (localServerHomeId === undefined || rec.target.homeId !== localServerHomeId),
+      ),
+    [localServerHomeId, remoteQuery.data],
+  );
+  const hasMultipleSpaces =
+    !forceSingleSpace &&
+    (remoteComputers.length > 0 ||
+      (spacesQuery.data ?? []).some((s) => s.id !== MAIN_SPACE_ID));
+  const spaceScope = layoutPrefs.spaceScope ?? ALL_SPACE_SCOPE;
+  const isAllSpacesAggregated = !inRemoteScope && hasMultipleSpaces && spaceScope === ALL_SPACE_SCOPE;
+
+  const remoteLiveQueries = useQueries({
+    queries: isAllSpacesAggregated
+      ? remoteComputers.map((rec) => ({
+          queryKey: ['multi-space-live-runtime', rec.id] as const,
+          enabled: rec.state === 'online' && placePool !== null,
+          staleTime: 10_000,
+          retry: false,
+          queryFn: async () => {
+            const rClient = placePool?.getOrCreateClient(rec.id) ?? null;
+            if (rClient === null) return { sessions: [] as readonly Session[], activeRequests: 0 };
+            const [sessPage, reqGov] = await Promise.all([
+              rClient.listSessions({ page_size: 25 }).catch(() => ({ items: [] as readonly Session[] })),
+              typeof rClient.getRequestGovernance === 'function'
+                ? rClient.getRequestGovernance().catch(() => undefined)
+                : Promise.resolve(undefined),
+            ]);
+            return {
+              sessions: sessPage.items.filter(
+                (s: Session) => !s.archived && (s.busy === true || s.executing === true),
+              ),
+              activeRequests: reqGov?.active ?? 0,
+            };
+          },
+        }))
+      : [],
+  });
+
   const queryClient = useQueryClient();
   const limitsRef = useRef<HTMLDivElement>(null);
   const manageBtnRef = useRef<HTMLButtonElement>(null);
@@ -146,10 +222,15 @@ export function RequestGovernanceView({ view = 'realtime' }: { view?: 'realtime'
   const [focusRuleRequest, setFocusRuleRequest] = useState<{ readonly id: string; readonly seq: number } | null>(null);
   const [breakdownOpen, setBreakdownOpen] = useState<boolean>(false);
   const [chosenConcurrencyDim, setChosenConcurrencyDim] = useState<LiveConcurrencyDimension | null>(null);
+  const [selectedSpaceFilter, setSelectedSpaceFilter] = useState<string>('all');
+  const resolvedLocalLabel =
+    currentSpaceId() === MAIN_SPACE_ID && (localSpaceKey ?? MAIN_SPACE_ID) === MAIN_SPACE_ID
+      ? t('sidebar.space.thisComputer')
+      : (localSpaceName || t('sidebar.space.thisComputer'));
 
   const agentSnapshot = liveAgent.snapshot ?? undefined;
   const rules: readonly GovernanceRule[] = useMemo(() => {
-    if (requestSnapshot !== undefined) return requestSnapshot.rules;
+    if (Array.isArray(requestSnapshot?.rules)) return requestSnapshot.rules;
     return (agentSnapshot?.rules ?? []).map((rule): GovernanceRule => ({
       ...rule,
       executors: rule.executors ? [...rule.executors] : undefined,
@@ -349,7 +430,7 @@ export function RequestGovernanceView({ view = 'realtime' }: { view?: 'realtime'
   const shownInlineRuleIds = new Set(shownConcurrencyRows.map((r) => r.ruleId).filter((id): id is string => id !== undefined));
   const extraPressuredRules = pressuredRules.filter((r) => !shownInlineRuleIds.has(r.ruleId));
   const showConcurrencySection = !isIdle && (shownConcurrencyRows.length > 0 || extraPressuredRules.length > 0);
-  const showSessionsColumn = projection.sessionRows.length > 0 || projection.unattributedWaiters.length > 0;
+  const showSessionsColumn = projection.sessionRows.length > 0 || projection.unattributedWaiters.length > 0 || (isAllSpacesAggregated && remoteComputers.length > 0);
   const splitLiveColumns = showConcurrencySection && showSessionsColumn;
   const concurrencyGridCols = 'grid-cols-[minmax(0,1fr)_2.75rem_2.75rem_4.75rem] sm:grid-cols-[minmax(0,1fr)_3.25rem_3.25rem_5.25rem]';
 
@@ -522,6 +603,107 @@ export function RequestGovernanceView({ view = 'realtime' }: { view?: 'realtime'
         </div>
       </div>
 
+      {/* 1b. Unified cross-space filter chips (shown only in `◈ 所有电脑` aggregated view, matching ActivityPage) */}
+      {isAllSpacesAggregated ? (
+        <div
+          data-governance-space-strip
+          className="flex flex-wrap items-center gap-1.5 border-b border-hairline/70 pb-3"
+        >
+          {(() => {
+            const localCount = projection.sessionRows.length;
+            const remoteTotal = remoteLiveQueries.reduce((acc, q) => acc + (q.data?.sessions.length ?? 0), 0);
+            const totalActiveAcrossSpaces = localCount + remoteTotal;
+            return (
+              <>
+                <button
+                  type="button"
+                  data-governance-space-pill="all"
+                  aria-pressed={selectedSpaceFilter === 'all'}
+                  onClick={() => { setSelectedSpaceFilter('all'); }}
+                  className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[12px] leading-4 transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink ${
+                    selectedSpaceFilter === 'all'
+                      ? 'bg-ink/[0.075] font-bold text-ink'
+                      : 'text-ink-soft hover:bg-ink/[0.04] hover:text-ink'
+                  }`}
+                >
+                  <Icon name="profileThink" size={12} className="shrink-0 text-ink-soft" />
+                  <span>{t('sidebar.space.allSpaces')}</span>
+                  {totalActiveAcrossSpaces > 0 ? (
+                    <span className="font-mono text-[11px] text-ink-faint tabular-nums">
+                      {totalActiveAcrossSpaces}
+                    </span>
+                  ) : null}
+                </button>
+                <button
+                  type="button"
+                  data-governance-space-pill="local"
+                  aria-pressed={selectedSpaceFilter === 'local'}
+                  onClick={() => { setSelectedSpaceFilter('local'); }}
+                  className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[12px] leading-4 transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink ${
+                    selectedSpaceFilter === 'local'
+                      ? 'bg-ink/[0.075] font-bold text-ink'
+                      : 'text-ink-soft hover:bg-ink/[0.04] hover:text-ink'
+                  }`}
+                >
+                  <SpaceStamp
+                    spaceName={resolvedLocalLabel}
+                    isRemote={false}
+                    colorHex={spaceColor}
+                    variant="full"
+                    className={selectedSpaceFilter === 'local' ? 'font-bold text-ink' : 'text-ink-soft'}
+                  />
+                  {localCount > 0 ? (
+                    <span className="font-mono text-[11px] text-ink-faint tabular-nums">
+                      {localCount}
+                    </span>
+                  ) : null}
+                </button>
+                {remoteComputers.map((rec, idx) => {
+                  const rQuery = remoteLiveQueries[idx];
+                  const rData = rQuery?.data;
+                  const rOnline = rec.state === 'online';
+                  const rBusy = rData?.sessions.length ?? 0;
+                  const chipKey = `remote:${rec.id}`;
+                  const active = selectedSpaceFilter === chipKey;
+                  return (
+                    <button
+                      key={rec.id}
+                      type="button"
+                      data-governance-space-pill={chipKey}
+                      data-space-query-ready={!rOnline || rQuery?.isPending !== true ? 'true' : undefined}
+                      aria-pressed={active}
+                      onClick={() => { setSelectedSpaceFilter(chipKey); }}
+                      className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[12px] leading-4 transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink ${
+                        active
+                          ? 'bg-ink/[0.075] font-bold text-ink'
+                          : 'text-ink-soft hover:bg-ink/[0.04] hover:text-ink'
+                      }`}
+                    >
+                      <SpaceStamp
+                        spaceName={rec.label}
+                        isRemote
+                        offline={!rOnline}
+                        variant="full"
+                        className={active ? 'font-bold text-ink' : 'text-ink-soft'}
+                      />
+                      {!rOnline ? (
+                        <span className="text-[11px] text-ink-faint">
+                          {locale === 'zh' ? '离线' : 'Offline'}
+                        </span>
+                      ) : rBusy > 0 ? (
+                        <span className="font-mono text-[11px] text-ink-faint tabular-nums">
+                          {rBusy}
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </>
+            );
+          })()}
+        </div>
+      ) : null}
+
       {/* 2. Needs you (only when real pending approvals/questions/budget pauses exist) */}
       {projection.pendingRows.length > 0 ? (
         <section data-governance-needs-you aria-labelledby="live-needs-you-heading" className="space-y-2">
@@ -636,35 +818,130 @@ export function RequestGovernanceView({ view = 'realtime' }: { view?: 'realtime'
 
           {showSessionsColumn ? (
             <div className={splitLiveColumns ? 'min-w-0 space-y-6 lg:border-l lg:border-hairline lg:pl-8' : 'space-y-6'}>
-              {projection.sessionRows.length > 0 ? (
+              {projection.sessionRows.length > 0 || (isAllSpacesAggregated && remoteComputers.length > 0) ? (
                 <section
                   data-governance-sessions
                   data-execution-sessions
                   aria-labelledby="live-sessions-heading"
-                  className="space-y-2"
+                  className="space-y-3"
                 >
                   <div className="flex items-baseline gap-2">
                     <h2 id="live-sessions-heading" className="font-sans text-[16px] leading-6 font-bold text-ink">
                       {locale === 'zh' ? '当前会话' : 'Current sessions'}
                     </h2>
                     <span data-governance-sessions-count className="text-[13px] leading-5 text-ink-faint tabular-nums">
-                      {projection.sessionRows.length}
+                      {projection.sessionRows.length + (isAllSpacesAggregated ? remoteLiveQueries.reduce((acc, q) => acc + (q.data?.sessions.length ?? 0), 0) : 0)}
                     </span>
                   </div>
-                  <ul className="divide-y divide-hairline border-t border-hairline">
-                    {projection.sessionRows.map((row) => (
-                      <ActiveRuntimeSessionRow
-                        key={row.sessionId}
-                        row={row}
-                        nowMs={nowMs}
-                        onRetryRead={refetchExecutions}
-                        onJumpToRule={openRulesEditor}
-                      />
-                    ))}
-                  </ul>
-                  {requestSnapshot !== undefined && requestSnapshot.queued > requestSnapshot.waiting.length ? (
+                  {isAllSpacesAggregated ? (
+                    <div className="space-y-4">
+                      {selectedSpaceFilter === 'all' || selectedSpaceFilter === 'local' ? (
+                        <div data-governance-space-chapter="local" className="space-y-1">
+                          <div className="flex items-center justify-between pt-1 pb-0.5 text-[12px] leading-4">
+                            <SpaceStamp
+                              spaceName={resolvedLocalLabel}
+                              isRemote={false}
+                              colorHex={spaceColor}
+                              variant="full"
+                              className="font-bold text-ink-soft"
+                            />
+                            <span className="text-ink-faint tabular-nums">{projection.sessionRows.length}</span>
+                          </div>
+                          {projection.sessionRows.length > 0 ? (
+                            <ul className="divide-y divide-hairline border-t border-hairline">
+                              {projection.sessionRows.map((row) => (
+                                <ActiveRuntimeSessionRow
+                                  key={row.sessionId}
+                                  row={row}
+                                  nowMs={nowMs}
+                                  onRetryRead={refetchExecutions}
+                                  onJumpToRule={openRulesEditor}
+                                />
+                              ))}
+                            </ul>
+                          ) : (
+                            <p className="border-t border-hairline py-2.5 text-[12.5px] leading-4 text-ink-faint">
+                              {locale === 'zh' ? '当前无运行中会话' : 'No active sessions'}
+                            </p>
+                          )}
+                        </div>
+                      ) : null}
+
+                      {remoteComputers.map((rec, idx) => {
+                        const chipKey = `remote:${rec.id}`;
+                        if (selectedSpaceFilter !== 'all' && selectedSpaceFilter !== chipKey) {
+                          return null;
+                        }
+                        const rOnline = rec.state === 'online';
+                        const rSessions = remoteLiveQueries[idx]?.data?.sessions ?? [];
+                        return (
+                          <div key={rec.id} data-governance-space-chapter={chipKey} className="space-y-1">
+                            <div className="flex items-center justify-between pt-1 pb-0.5 text-[12px] leading-4">
+                              <SpaceStamp
+                                spaceName={rec.label}
+                                isRemote
+                                offline={!rOnline}
+                                variant="full"
+                                className="font-bold text-ink-soft"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  writeLayoutPreferences({ spaceScope: chipKey });
+                                  void navigate(`/p/${encodeURIComponent(rec.id)}/usage`);
+                                }}
+                                className="text-[12px] leading-4 text-ink-faint transition-colors hover:text-ink"
+                              >
+                                {locale === 'zh' ? '进入空间运行 →' : 'Open space runtime →'}
+                              </button>
+                            </div>
+                            {rSessions.length > 0 ? (
+                              <ul className="divide-y divide-hairline border-t border-hairline">
+                                {rSessions.map((sess: Session) => (
+                                  <li key={sess.id} className="flex min-h-10 items-center justify-between gap-3 py-2 text-[13px] leading-5">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        writeLayoutPreferences({ spaceScope: chipKey });
+                                        void navigate(`/p/${encodeURIComponent(rec.id)}/s/${encodeURIComponent(sess.id)}`);
+                                      }}
+                                      className="min-w-0 flex-1 truncate text-left text-ink hover:underline"
+                                    >
+                                      {sanitizeDisplayTitle(sess.title ?? '') || t('sidebar.untitled')}
+                                    </button>
+                                    <span className="shrink-0 text-[12px] leading-4 text-ink-soft">
+                                      {t('sidebar.status.working')}
+                                    </span>
+                                  </li>
+                                ))}
+                              </ul>
+                            ) : (
+                              <p className="border-t border-hairline py-2.5 text-[12.5px] leading-4 text-ink-faint">
+                                {!rOnline
+                                  ? (locale === 'zh' ? '连接离线' : 'Offline')
+                                  : (locale === 'zh' ? '在线空闲 · 当前无运行中会话' : 'Online · no active sessions')}
+                              </p>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <ul className="divide-y divide-hairline border-t border-hairline">
+                      {projection.sessionRows.map((row) => (
+                        <ActiveRuntimeSessionRow
+                          key={row.sessionId}
+                          row={row}
+                          nowMs={nowMs}
+                          onRetryRead={refetchExecutions}
+                          onJumpToRule={openRulesEditor}
+                        />
+                      ))}
+                    </ul>
+                  )}
+                  {requestSnapshot !== undefined && requestSnapshot.queued > (requestSnapshot.waiting?.length ?? 0) ? (
                     <p data-governance-waiting-showing className="text-[12px] leading-4 text-ink-faint tabular-nums">
-                      {t('usage.governance.waitingShowing', { shown: requestSnapshot.waiting.length, total: requestSnapshot.queued })}
+                      {t('usage.governance.waitingShowing', { shown: requestSnapshot.waiting?.length ?? 0, total: requestSnapshot.queued })}
                     </p>
                   ) : null}
                 </section>
@@ -928,6 +1205,12 @@ function PressuredRuleRow({
   );
 }
 
+function prefixGovernanceHref(href: string, connectionId: string | null | undefined): string {
+  const prefix = placeRoutePrefix(connectionId);
+  if (prefix === '' || !href.startsWith('/') || href.startsWith('/p/')) return href;
+  return `${prefix}${href}`;
+}
+
 function PendingRuntimeRow({
   row,
   onRetryRead,
@@ -937,6 +1220,8 @@ function PendingRuntimeRow({
 }) {
   const { t, locale } = useI18n();
   const navigate = useNavigate();
+  const connectionId = useOptionalConnection()?.connectionId;
+  const targetHref = prefixGovernanceHref(row.href, connectionId);
   const reasonText = t(REASON_LABEL_KEY[row.reason]);
   return (
     <li
@@ -945,7 +1230,7 @@ function PendingRuntimeRow({
     >
       <button
         type="button"
-        onClick={() => { void navigate(row.href); }}
+        onClick={() => { void navigate(targetHref); }}
         title={row.title}
         className="min-w-0 truncate text-left text-[13px] leading-5 font-normal text-ink underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-selected-ink pointer-coarse:min-h-11"
       >
@@ -975,7 +1260,7 @@ function PendingRuntimeRow({
         <button
           type="button"
           data-governance-pending-action={row.sessionId}
-          onClick={() => { void navigate(row.href); }}
+          onClick={() => { void navigate(targetHref); }}
           className="inline-flex min-h-8 shrink-0 items-center gap-0.5 rounded-md px-2 text-[13px] leading-5 font-normal text-accent-ink transition-colors hover:bg-attention-soft/60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-selected-ink pointer-coarse:min-h-11"
         >
           <span>{locale === 'zh' ? '处理' : 'Handle'}</span>
@@ -999,6 +1284,8 @@ function ActiveRuntimeSessionRow({
 }) {
   const { t, locale, time } = useI18n();
   const navigate = useNavigate();
+  const connectionId = useOptionalConnection()?.connectionId;
+  const targetHref = prefixGovernanceHref(row.href, connectionId);
   const [agentsExpanded, setAgentsExpanded] = useState(false);
 
   const elapsed = formatLiveElapsed(row.startedAtMs, row.waitedMs, nowMs, t);
@@ -1025,7 +1312,7 @@ function ActiveRuntimeSessionRow({
             type="button"
             data-execution-session-open
             title={`${name}\n${row.sessionId}`}
-            onClick={() => { void navigate(row.href); }}
+            onClick={() => { void navigate(targetHref); }}
             className="group flex min-h-7 w-full min-w-0 items-center gap-2 rounded-sm text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-selected-ink pointer-coarse:min-h-11"
           >
             <span className={`min-w-0 truncate text-[13px] leading-5 font-normal underline-offset-2 group-hover:underline ${row.label.titled ? 'text-ink' : 'text-ink-soft'}`}>
@@ -1131,7 +1418,7 @@ function ActiveRuntimeSessionRow({
           <button
             type="button"
             aria-label={locale === 'zh' ? `打开 ${name}` : `Open ${name}`}
-            onClick={() => { void navigate(row.href); }}
+            onClick={() => { void navigate(targetHref); }}
             className="hidden h-8 w-8 shrink-0 items-center justify-center rounded-md text-ink-faint transition-colors hover:bg-ink/[0.04] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-selected-ink min-[720px]:inline-flex pointer-coarse:h-11 pointer-coarse:w-11"
           >
             <span aria-hidden>›</span>
@@ -1148,7 +1435,7 @@ function ActiveRuntimeSessionRow({
             <li key={agent.agentId} className="flex flex-wrap items-center gap-x-2 gap-y-0.5 py-0.5 text-[12px] leading-4">
               <button
                 type="button"
-                onClick={() => { void navigate(agent.href); }}
+                onClick={() => { void navigate(prefixGovernanceHref(agent.href, connectionId)); }}
                 className="font-mono text-ink underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-selected-ink"
               >
                 {agent.profileId ?? agent.agentId}

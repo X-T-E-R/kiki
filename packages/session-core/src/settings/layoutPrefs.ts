@@ -45,45 +45,70 @@ export interface SessionListPreferences {
 }
 
 /** Sidebar navigation destinations the user can show or tuck away. */
-export type SidebarNavKey = 'cron' | 'memory' | 'personas' | 'usage' | 'capabilities' | 'discover';
+export type SidebarNavKey =
+  | 'activity'
+  | 'cron'
+  | 'memory'
+  | 'personas'
+  | 'usage'
+  | 'capabilities'
+  | 'discover';
 
 export const ALL_SIDEBAR_NAV_KEYS: readonly SidebarNavKey[] = [
-  'cron',
+  'activity',
   'memory',
   'personas',
   'usage',
   'capabilities',
+  'cron',
   'discover',
 ];
 
-/** Scheduled tasks, capabilities and discovery start in "More
- * tools"; memory, personas and usage lead the navigation. */
+/** Single-space navigation (when the outer AppRail is hidden): inbox, memory,
+ * personas and usage lead the navigation; the rest start in "More tools". */
 export const DEFAULT_PINNED_NAV_ITEMS: readonly SidebarNavKey[] = [
+  'activity',
   'memory',
   'personas',
   'usage',
 ];
 
+/** When the outer AppRail is active, cross-space Inbox and Usage already live
+ * in the left rail's top trio, so per-space PrimaryNav defaults to memory & personas. */
+export const RAIL_DEFAULT_PINNED_NAV_ITEMS: readonly SidebarNavKey[] = [
+  'memory',
+  'personas',
+];
+
 const PHONE_PINNED_NAV_ITEMS: readonly SidebarNavKey[] = [];
+
+export interface ShownPinnedNavOptions {
+  readonly phone?: boolean;
+  readonly railActive?: boolean;
+}
 
 /**
  * The pinned tools a device shows. A phone that has never saved a choice
  * starts with none pinned, so its drawer opens on the conversation list
- * rather than a column of tool rows; any saved choice — made on the device
- * or brought in by a settings import — wins everywhere.
- *
- * "Never saved" is the default list itself, by identity: reading storage
- * without a stored list yields `DEFAULT_PINNED_NAV_ITEMS`, while a stored,
- * imported or chosen list is always an array of its own, even when it holds
- * the same three entries.
+ * rather than a column of tool rows; when the outer AppRail is active,
+ * per-space `activity` and `usage` start hidden unless the user turns them
+ * back on via Settings or the sidebar view menu.
  */
 export function shownPinnedNavItems(
-  preferences: Pick<LayoutPreferences, 'pinnedNavItems'>,
-  phone: boolean,
+  preferences: Pick<LayoutPreferences, 'pinnedNavItems' | 'railPinnedNavItems'>,
+  options: boolean | ShownPinnedNavOptions = false,
 ): readonly SidebarNavKey[] {
-  return phone && preferences.pinnedNavItems === DEFAULT_PINNED_NAV_ITEMS
-    ? PHONE_PINNED_NAV_ITEMS
-    : preferences.pinnedNavItems;
+  const phone = typeof options === 'boolean' ? options : options.phone === true;
+  const railActive = typeof options === 'boolean' ? false : options.railActive === true;
+  if (phone) {
+    return preferences.pinnedNavItems === DEFAULT_PINNED_NAV_ITEMS
+      ? PHONE_PINNED_NAV_ITEMS
+      : preferences.pinnedNavItems;
+  }
+  if (railActive) {
+    return preferences.railPinnedNavItems ?? RAIL_DEFAULT_PINNED_NAV_ITEMS;
+  }
+  return preferences.pinnedNavItems;
 }
 
 export type SidebarMode = 'inbox' | 'sessions';
@@ -115,10 +140,20 @@ export interface LayoutPreferences extends SessionListPreferences {
    */
   railOpen?: boolean;
   /**
-   * Navigation destinations shown directly in the primary nav. The rest are
-   * tucked into the secondary "More tools" section below it.
+   * Navigation destinations shown directly in the primary nav when the outer
+   * AppRail is hidden (single-space fallback or mobile).
    */
   pinnedNavItems: readonly SidebarNavKey[];
+  /**
+   * Explicit navigation destinations shown in per-space PrimaryNav when the
+   * outer AppRail is active (`undefined` defaults to `RAIL_DEFAULT_PINNED_NAV_ITEMS`).
+   */
+  railPinnedNavItems?: readonly SidebarNavKey[];
+  /**
+   * When true, automatically hide the 52px desktop AppRail whenever only a
+   * single space exists (`false` by default so the rail stays steady).
+   */
+  autoHideSingleSpaceRail?: boolean;
   /** Whether that secondary navigation section is folded. Default: folded. */
   sidebarNavSectionCollapsed?: boolean;
   /** Whether the sidebar persona group is folded. Default: expanded (`false`). */
@@ -225,6 +260,12 @@ export function readLayoutPreferences(): LayoutPreferences {
   const sidebarCollapsed = stored['sidebarCollapsed'];
   const railOpen = stored['railOpen'];
   const pinnedNavItems = parsePinnedNavItems(stored['pinnedNavItems']);
+  const railPinnedNavItems = Array.isArray(stored['railPinnedNavItems'])
+    ? parsePinnedNavItems(stored['railPinnedNavItems'])
+    : undefined;
+  const autoHideSingleSpaceRail = typeof stored['autoHideSingleSpaceRail'] === 'boolean'
+    ? stored['autoHideSingleSpaceRail']
+    : undefined;
   const sidebarNavSectionCollapsed = typeof stored['sidebarNavSectionCollapsed'] === 'boolean'
     ? stored['sidebarNavSectionCollapsed']
     : DEFAULT_LAYOUT_PREFERENCES.sidebarNavSectionCollapsed;
@@ -254,6 +295,8 @@ export function readLayoutPreferences(): LayoutPreferences {
     sidebarCollapsed: typeof sidebarCollapsed === 'boolean' ? sidebarCollapsed : undefined,
     railOpen: typeof railOpen === 'boolean' ? railOpen : undefined,
     pinnedNavItems,
+    ...(railPinnedNavItems !== undefined ? { railPinnedNavItems } : {}),
+    ...(autoHideSingleSpaceRail !== undefined ? { autoHideSingleSpaceRail } : {}),
     sidebarNavSectionCollapsed,
     ...(sidebarPersonaSectionCollapsed !== undefined ? { sidebarPersonaSectionCollapsed } : {}),
     ...(sidebarPersonasShowAll !== undefined ? { sidebarPersonasShowAll } : {}),
@@ -321,6 +364,12 @@ export function writeLayoutPreferences(patch: Partial<LayoutPreferences>): Layou
   const nextSidebarMode = 'sidebarMode' in patch
     ? parseSidebarMode(patch.sidebarMode)
     : current.sidebarMode;
+  const nextRailPinnedNavItems = 'railPinnedNavItems' in patch
+    ? (patch.railPinnedNavItems !== undefined ? parsePinnedNavItems(patch.railPinnedNavItems) : undefined)
+    : current.railPinnedNavItems;
+  const nextAutoHideSingleSpaceRail = 'autoHideSingleSpaceRail' in patch
+    ? (typeof patch.autoHideSingleSpaceRail === 'boolean' ? patch.autoHideSingleSpaceRail : undefined)
+    : current.autoHideSingleSpaceRail;
   const next: LayoutPreferences = {
     ...current,
     ...patch,
@@ -346,6 +395,16 @@ export function writeLayoutPreferences(patch: Partial<LayoutPreferences>): Layou
         ? { sidebarPersonasShowAll: current.sidebarPersonasShowAll }
         : {}),
   };
+  if (nextRailPinnedNavItems !== undefined) {
+    next.railPinnedNavItems = nextRailPinnedNavItems;
+  } else {
+    delete next.railPinnedNavItems;
+  }
+  if (nextAutoHideSingleSpaceRail !== undefined) {
+    next.autoHideSingleSpaceRail = nextAutoHideSingleSpaceRail;
+  } else {
+    delete next.autoHideSingleSpaceRail;
+  }
   if (nextSidebarMode !== undefined) {
     next.sidebarMode = nextSidebarMode;
   } else {
@@ -371,4 +430,16 @@ export function setSidebarPersonaSectionCollapsed(collapsed: boolean): LayoutPre
 
 export function setSidebarPersonasShowAll(showAll: boolean): LayoutPreferences {
   return writeLayoutPreferences({ sidebarPersonasShowAll: showAll });
+}
+
+export function writeShownPinnedNavItems(
+  next: readonly SidebarNavKey[],
+  options: boolean | ShownPinnedNavOptions = false,
+): LayoutPreferences {
+  const phone = typeof options === 'boolean' ? options : options.phone === true;
+  const railActive = typeof options === 'boolean' ? false : options.railActive === true;
+  if (!phone && railActive) {
+    return writeLayoutPreferences({ railPinnedNavItems: next });
+  }
+  return writeLayoutPreferences({ pinnedNavItems: next });
 }

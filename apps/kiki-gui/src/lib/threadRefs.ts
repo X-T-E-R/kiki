@@ -250,7 +250,9 @@ export function useThreadRefDirectory(
   fetchSession?: (sessionId: string) => Promise<Session>,
   fetchHostId?: () => Promise<string>,
   sourceHostId?: string,
+  options?: { readonly requireCwd?: boolean },
 ): ThreadRefDirectory {
+  const requireCwd = options?.requireCwd !== false;
   const client = useContext(QueryClientContext);
   const subscribe = useCallback(
     (listener: () => void) => subscribeSharedThreadStore(client, listener),
@@ -270,9 +272,9 @@ export function useThreadRefDirectory(
   const missing = useMemo(
     () => [...new Set(ids)].filter((id) => {
       const entry = snapshot.sessions.get(id);
-      return entry === undefined || !hasSessionCwd(entry);
+      return entry === undefined || (requireCwd && !hasSessionCwd(entry));
     }),
-    [ids, snapshot],
+    [ids, requireCwd, snapshot],
   );
   useEffect(() => {
     if (client === undefined || fetchSession === undefined || !sourceMatches) return;

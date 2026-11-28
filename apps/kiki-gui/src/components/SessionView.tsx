@@ -5998,7 +5998,7 @@ boundExecution,
   // The poll mounts only while the line can be visible.
   const { snapshot: governanceSnapshot } = useRequestGovernance({ enabled: composerWorking });
   const queued = useMemo(() => {
-    const waiting = governanceSnapshot?.waiting.filter((row) => row.sessionId === sessionId);
+    const waiting = governanceSnapshot?.waiting?.filter((row) => row.sessionId === sessionId);
     if (waiting === undefined || waiting.length === 0) return undefined;
     const longest = waiting.reduce((max, cur) => (cur.waitedMs > max.waitedMs ? cur : max), waiting[0]!);
     return {

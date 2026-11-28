@@ -50,6 +50,8 @@ const LAYOUT_KEYS = [
   'railWidth',
   'sidebarCollapsed',
   'pinnedNavItems',
+  'railPinnedNavItems',
+  'autoHideSingleSpaceRail',
   'sidebarNavSectionCollapsed',
   'sidebarPersonaSectionCollapsed',
   'groupBy',
@@ -264,8 +266,17 @@ function writeDesktopSetting(target: Partial<DesktopSettings>, key: LocalSetting
 function validLayoutValue(key: LayoutTransferKey, value: unknown): boolean {
   if (key === 'sidebarWidth') return typeof value === 'number' && Number.isFinite(value);
   if (key === 'railWidth') return typeof value === 'number' && Number.isFinite(value);
-  if (key === 'sidebarCollapsed' || key === 'sidebarNavSectionCollapsed' || key === 'sidebarPersonaSectionCollapsed') return typeof value === 'boolean';
-  if (key === 'pinnedNavItems') return Array.isArray(value) && value.every((item) => typeof item === 'string');
+  if (
+    key === 'sidebarCollapsed'
+    || key === 'autoHideSingleSpaceRail'
+    || key === 'sidebarNavSectionCollapsed'
+    || key === 'sidebarPersonaSectionCollapsed'
+  ) {
+    return typeof value === 'boolean';
+  }
+  if (key === 'pinnedNavItems' || key === 'railPinnedNavItems') {
+    return Array.isArray(value) && value.every((item) => typeof item === 'string');
+  }
   if (key === 'groupBy') return value === 'time' || value === 'workspace' || value === 'none';
   return value === 'updated-desc' || value === 'updated-asc' || value === 'created-desc' || value === 'title';
 }
@@ -293,6 +304,8 @@ function toLocalPreferences(value: SettingsTransferPreferences | undefined): Set
     if (layout.railWidth !== undefined) nextLayout.railWidth = layout.railWidth;
     if (layout.sidebarCollapsed !== undefined) nextLayout.sidebarCollapsed = layout.sidebarCollapsed;
     if (layout.pinnedNavItems !== undefined) nextLayout.pinnedNavItems = [...layout.pinnedNavItems];
+    if (layout.railPinnedNavItems !== undefined) nextLayout.railPinnedNavItems = [...layout.railPinnedNavItems];
+    if (layout.autoHideSingleSpaceRail !== undefined) nextLayout.autoHideSingleSpaceRail = layout.autoHideSingleSpaceRail;
     if (layout.sidebarNavSectionCollapsed !== undefined) nextLayout.sidebarNavSectionCollapsed = layout.sidebarNavSectionCollapsed;
     if (layout.sidebarPersonaSectionCollapsed !== undefined) nextLayout.sidebarPersonaSectionCollapsed = layout.sidebarPersonaSectionCollapsed;
     if (layout.groupBy !== undefined) nextLayout.groupBy = layout.groupBy;
@@ -403,7 +416,23 @@ function readLocalPreferencesFromStorage(): SettingsTransferPreferences | undefi
   if (hasOwn(storedLayout, 'sidebarWidth') && validLayoutValue('sidebarWidth', layoutPreferences.sidebarWidth)) layout.sidebarWidth = layoutPreferences.sidebarWidth;
   if (hasOwn(storedLayout, 'railWidth') && validLayoutValue('railWidth', layoutPreferences.railWidth)) layout.railWidth = layoutPreferences.railWidth;
   if (hasOwn(storedLayout, 'sidebarCollapsed') && validLayoutValue('sidebarCollapsed', layoutPreferences.sidebarCollapsed)) layout.sidebarCollapsed = layoutPreferences.sidebarCollapsed;
-  if (hasOwn(storedLayout, 'pinnedNavItems') && validLayoutValue('pinnedNavItems', layoutPreferences.pinnedNavItems)) layout.pinnedNavItems = [...layoutPreferences.pinnedNavItems];
+  if (hasOwn(storedLayout, 'pinnedNavItems') && validLayoutValue('pinnedNavItems', layoutPreferences.pinnedNavItems)) {
+    layout.pinnedNavItems = [...layoutPreferences.pinnedNavItems];
+  }
+  if (
+    hasOwn(storedLayout, 'railPinnedNavItems')
+    && layoutPreferences.railPinnedNavItems !== undefined
+    && validLayoutValue('railPinnedNavItems', layoutPreferences.railPinnedNavItems)
+  ) {
+    layout.railPinnedNavItems = [...layoutPreferences.railPinnedNavItems];
+  }
+  if (
+    hasOwn(storedLayout, 'autoHideSingleSpaceRail')
+    && layoutPreferences.autoHideSingleSpaceRail !== undefined
+    && validLayoutValue('autoHideSingleSpaceRail', layoutPreferences.autoHideSingleSpaceRail)
+  ) {
+    layout.autoHideSingleSpaceRail = layoutPreferences.autoHideSingleSpaceRail;
+  }
   if (hasOwn(storedLayout, 'sidebarNavSectionCollapsed') && validLayoutValue('sidebarNavSectionCollapsed', layoutPreferences.sidebarNavSectionCollapsed)) layout.sidebarNavSectionCollapsed = layoutPreferences.sidebarNavSectionCollapsed;
   if (hasOwn(storedLayout, 'sidebarPersonaSectionCollapsed') && validLayoutValue('sidebarPersonaSectionCollapsed', layoutPreferences.sidebarPersonaSectionCollapsed)) layout.sidebarPersonaSectionCollapsed = layoutPreferences.sidebarPersonaSectionCollapsed;
   if (hasOwn(storedLayout, 'groupBy') && validLayoutValue('groupBy', layoutPreferences.groupBy)) layout.groupBy = layoutPreferences.groupBy;
@@ -566,6 +595,20 @@ function applyLayoutPatch(
       expected.pinnedNavItems = [...incoming.pinnedNavItems];
       attempted.push('layout.pinnedNavItems');
     } else if (current?.layout?.pinnedNavItems !== undefined) expected.pinnedNavItems = [...current.layout.pinnedNavItems];
+  }
+  if (incoming.railPinnedNavItems !== undefined) {
+    if (preferencePatchAllowed('layout.railPinnedNavItems', current, mode)) {
+      patch.railPinnedNavItems = [...incoming.railPinnedNavItems];
+      expected.railPinnedNavItems = [...incoming.railPinnedNavItems];
+      attempted.push('layout.railPinnedNavItems');
+    } else if (current?.layout?.railPinnedNavItems !== undefined) expected.railPinnedNavItems = [...current.layout.railPinnedNavItems];
+  }
+  if (incoming.autoHideSingleSpaceRail !== undefined) {
+    if (preferencePatchAllowed('layout.autoHideSingleSpaceRail', current, mode)) {
+      patch.autoHideSingleSpaceRail = incoming.autoHideSingleSpaceRail;
+      expected.autoHideSingleSpaceRail = incoming.autoHideSingleSpaceRail;
+      attempted.push('layout.autoHideSingleSpaceRail');
+    } else if (current?.layout?.autoHideSingleSpaceRail !== undefined) expected.autoHideSingleSpaceRail = current.layout.autoHideSingleSpaceRail;
   }
   if (incoming.sidebarNavSectionCollapsed !== undefined) {
     if (preferencePatchAllowed('layout.sidebarNavSectionCollapsed', current, mode)) {

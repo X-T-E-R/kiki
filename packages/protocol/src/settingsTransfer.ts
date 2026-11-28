@@ -5,6 +5,17 @@ export const settingsTransferCategorySchema = /* @__PURE__ */ z.enum(SETTINGS_TR
 export type SettingsTransferCategory = z.infer<typeof settingsTransferCategorySchema>;
 export const SETTINGS_TRANSFER_MAX_BYTES = 8 * 1024 * 1024;
 
+const sidebarNavItemSchema = /* @__PURE__ */ z.enum([
+  'activity',
+  'cron',
+  'memory',
+  'personas',
+  'usage',
+  'capabilities',
+  'discover',
+]);
+const railPluginRefSchema = /* @__PURE__ */ z.string().min(3).max(128);
+
 export const settingsTransferPreferencesSchema = /* @__PURE__ */ z.object({
   settings: z.object({
     sendShortcut: z.enum(['enter', 'cmd-enter']).optional(),
@@ -25,7 +36,11 @@ export const settingsTransferPreferencesSchema = /* @__PURE__ */ z.object({
     sidebarWidth: z.number().min(200).max(480).optional(),
     railWidth: z.number().min(240).max(520).optional(),
     sidebarCollapsed: z.boolean().optional(),
-    pinnedNavItems: z.array(z.enum(['cron', 'memory', 'personas', 'usage', 'capabilities', 'discover'])).max(6).optional(),
+    pinnedNavItems: z.array(sidebarNavItemSchema).max(7).optional(),
+    railPinnedNavItems: z.array(sidebarNavItemSchema).max(7).optional(),
+    autoHideSingleSpaceRail: z.boolean().optional(),
+    pinnedRailPlugins: z.array(railPluginRefSchema).max(64).optional(),
+    unpinnedRailPlugins: z.array(railPluginRefSchema).max(64).optional(),
     sidebarNavSectionCollapsed: z.boolean().optional(),
     sidebarPersonaSectionCollapsed: z.boolean().optional(),
     groupBy: z.enum(['time', 'workspace', 'none']).optional(),

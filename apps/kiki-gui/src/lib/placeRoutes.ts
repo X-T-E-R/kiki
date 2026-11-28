@@ -8,7 +8,8 @@
  * Deliberately never matches `/p/:personaId/daily` (whose 3rd segment is `daily`).
  */
 
-const PLACE_PREFIX_RE = /^\/p\/([^/]+)(?=\/(?:new|s|rooms|r)(?:\/|$))/;
+const PLACE_PREFIX_RE =
+  /^\/p\/([^/]+)(?=\/(?:new|s|rooms|r|activity|usage|capabilities|cron|memory|personas|archived|settings)(?:\/|$))/;
 
 /** Return `/p/<connectionId>` for a remote computer, or `''` for local. */
 export function placeRoutePrefix(connectionId: string | null | undefined): string {

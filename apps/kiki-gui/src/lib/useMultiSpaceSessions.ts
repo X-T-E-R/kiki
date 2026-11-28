@@ -51,6 +51,7 @@ import { activeSpace } from './spaceStorage';
 import { startVisiblePoll } from './visiblePoll';
 
 export const ALL_SPACE_SCOPE = 'all';
+const SINGLE_SPACE_PREVIEW_STORAGE_KEY = 'kiki.singleSpacePreview';
 const MULTI_SPACE_POLL_MS = 20_000;
 const REMOTE_FETCH_CONCURRENCY = 1;
 const REMOTE_POLL_TIMEOUT_MS = 10_000;
@@ -59,6 +60,24 @@ function isRemoteSpaceReachable(state: RemoteConnection['state']): boolean {
   return state === 'online' || state === 'degraded';
 }
 const REMOTE_FAILURE_BACKOFF_MS = [15_000, 30_000, 60_000, 120_000] as const;
+
+/** Read `?singleSpace=1` (persisted in `sessionStorage` across `/` -> `/new` redirects within the tab; `?singleSpace=0` clears). */
+export function resolveSingleSpaceFallback(search: string): boolean {
+  const param = new URLSearchParams(search).get('singleSpace');
+  try {
+    if (param === '1') {
+      sessionStorage.setItem(SINGLE_SPACE_PREVIEW_STORAGE_KEY, '1');
+      return true;
+    }
+    if (param === '0') {
+      sessionStorage.removeItem(SINGLE_SPACE_PREVIEW_STORAGE_KEY);
+      return false;
+    }
+    return sessionStorage.getItem(SINGLE_SPACE_PREVIEW_STORAGE_KEY) === '1';
+  } catch {
+    return param === '1';
+  }
+}
 
 /** Convert a concrete `spaceKey` (`main`, `h-1`, `remote:<id>`) into a `LayoutPreferences.spaceScope` token. */
 export function spaceKeyToScope(spaceKey: string): string {

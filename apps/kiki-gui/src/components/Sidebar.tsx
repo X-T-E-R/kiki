@@ -42,6 +42,7 @@ import {
 } from '@kiki/session-core/commands';
 import { errorText } from '@kiki/session-core/i18n';
 import {
+  buildConversationInbox,
   formatElapsedClock,
   hasActiveSessionFilters,
   highlightTerms,
@@ -87,6 +88,7 @@ import {
   roomSeenKey,
   shownPinnedNavItems,
   writeLayoutPreferences,
+  writeShownPinnedNavItems,
   type ConversationRef,
   type SessionArchivedFilter,
   type SessionPrivateFilter,
@@ -104,15 +106,16 @@ import { copyTextToClipboard } from '../lib/clipboard';
 import { beginExplicitConversationOpen, useConversationSeen } from '../lib/conversationOpen';
 import { useLayoutPreferences, useMediaQuery, usePaneResize, usePhoneMode } from '../lib/layoutHooks';
 import { requestScopeNavigation } from '../lib/navScope';
-import { enterSpace, launchWindowMode } from '../lib/spaces';
+import { MAIN_SPACE_ID, currentSpace, currentSpaceId, enterSpace, launchWindowMode } from '../lib/spaces';
 import { clampOverlayPosition } from '../lib/overlayPosition';
 import { parsePlaceConnectionId, placeHrefForSpaceKey, stripPlacePrefix } from '../lib/placeRoutes';
+import { useRemoteConnections } from '../lib/remoteConnections';
 import { unzoomedPoint, unzoomedRect, unzoomedViewport } from '../lib/uiZoom';
 import { readExternalClientMark } from '../lib/externalClients';
 import { updateSessionNotificationMode } from '../lib/sessionNotificationMutation';
 import { ROOM_ITEMS_QUERY_KEY } from '../lib/useConversationList';
 import { useInboxTriageState, type InboxTriageController } from '../lib/useInboxTriageState';
-import { ALL_SPACE_SCOPE, matchesSpaceScope, type MultiSpaceHealth } from '../lib/useMultiSpaceSessions';
+import { ALL_SPACE_SCOPE, matchesSpaceScope, spaceKeyToScope, type MultiSpaceHealth } from '../lib/useMultiSpaceSessions';
 import { useSessionSearch, type SessionSearchState } from '../lib/sessionSearch';
 import { SESSION_SEARCH_EVENT } from '../lib/sidebarSearch';
 import { lifeOf, type LifeState } from '../lib/motion';
@@ -124,7 +127,8 @@ import { readWorkspaceGroupMemory, writeWorkspaceGroupMemory } from '../lib/side
 import { anyOverlayOpen, registerOverlay } from '../lib/uiBusy';
 import { isEditableTarget, isImeKeyEvent } from '../lib/shortcuts';
 import { useConnection } from '../state/connection';
-import { useOptionalPlaceClientPool } from '../state/placeClients';
+import { PlaceClientProvider, useOptionalPlaceClientPool } from '../state/placeClients';
+import { SpaceStamp } from './SpaceStamp';
 import { RelativeTime, useElapsedSince } from './RelativeTime';
 import { useSessionSeen } from '../lib/sessionSeen';
 import { useSessionActivity } from './ActivityPanel';
@@ -143,7 +147,6 @@ import { LifeMark } from './LifeMark';
 import { MiniContextMenu, type MiniMenuEntry } from './MiniContextMenu';
 import { DisclosureChevron, Icon, resolvePluginSlotIconName, Spinner } from './icons';
 import { SpaceScopeControl } from './sidebar/SpaceScopeControl';
-import { SidebarModeSwitch } from './sidebar/SidebarModeSwitch';
 import { SidebarInboxView } from './sidebar/SidebarInboxView';
 import { SidebarRowDot, sidebarDotKindFromLife, type SidebarRowDotKind } from './sidebar/SidebarRowSignal';
 import { partitionColdFold, partitionUnitColdFold } from './sidebar/coldFold';
@@ -187,6 +190,7 @@ const HEADER_ICON =
 const RAIL_ICON =
   'flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-ink-faint transition-colors hover:bg-ink/[0.05] hover:text-ink aria-[current=page]:bg-ink/[0.06] aria-[current=page]:text-ink focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink';
 
+const BellIcon = () => <Icon name="bell" size={16} className={ICON} />;
 const ClockIcon = () => <Icon name="clock" size={16} />;
 const UsageIcon = () => <Icon name="usage" size={16} />;
 /** Memory is a kept leaf of notes (a place), not the timeline's spark. */
@@ -409,7 +413,7 @@ function StatusMark({ session, state }: { session: Session; state: SessionRowSta
 type NavKey = SidebarNavKey;
 
 const NAV_ITEMS: readonly { key: NavKey; route: string; hook: Record<string, string>; icon: () => React.ReactNode }[] = [
-  { key: 'cron', route: '/cron', hook: { 'data-nav-cron': '' }, icon: ClockIcon },
+  { key: 'activity', route: '/activity', hook: { 'data-nav-activity': '' }, icon: BellIcon },
   // Always present, on or off: switched off it opens the turn-on guide, so
   // "what does Kiki remember" has one stable address either way.
   { key: 'memory', route: '/memory', hook: { 'data-nav-memory': '' }, icon: MemoryIcon },
@@ -418,8 +422,16 @@ const NAV_ITEMS: readonly { key: NavKey; route: string; hook: Record<string, str
   { key: 'personas', route: '/personas', hook: { 'data-nav-personas': '' }, icon: PersonaIcon },
   { key: 'usage', route: '/usage', hook: { 'data-nav-usage': '' }, icon: UsageIcon },
   { key: 'capabilities', route: '/capabilities', hook: { 'data-nav-capabilities': '' }, icon: CapabilitiesIcon },
+  { key: 'cron', route: '/cron', hook: { 'data-nav-cron': '' }, icon: ClockIcon },
   { key: 'discover', route: '/discover', hook: { 'data-nav-discover': '' }, icon: CompassIcon },
 ];
+
+function navItemLabel(key: NavKey, t: ReturnType<typeof useI18n>['t']): string {
+  if (key === 'activity') return t('sidebar.mode.inbox');
+  if (key === 'personas') return t('persona.nav');
+  if (key === 'discover') return t('discovery.title');
+  return t(`nav.${key}`);
+}
 
 const WORKSPACE_SCOPED_ROUTES: readonly string[] = ['/cron', '/memory'];
 
@@ -438,6 +450,7 @@ function openSidebarPluginPanel(options: {
   readonly reachableSessionId?: string;
   readonly activeWorkspaceId?: string;
   readonly currentPathname: string;
+  readonly routePrefix?: string;
   readonly navigate: (to: string) => unknown;
   readonly onCloseSidebar?: () => void;
 }): void {
@@ -449,6 +462,7 @@ function openSidebarPluginPanel(options: {
     reachableSessionId,
     activeWorkspaceId,
     currentPathname,
+    routePrefix = '',
     navigate,
     onCloseSidebar,
   } = options;
@@ -458,7 +472,7 @@ function openSidebarPluginPanel(options: {
   }
   const targetSessionId = activeSessionId ?? reachableSessionId;
   if (targetSessionId !== undefined && targetSessionId !== '') {
-    const targetRoute = `/s/${encodeURIComponent(targetSessionId)}`;
+    const targetRoute = `${routePrefix}/s/${encodeURIComponent(targetSessionId)}`;
     const alreadyAtTargetSession =
       currentPathname === targetRoute || currentPathname.startsWith(`${targetRoute}/`);
     if (!alreadyAtTargetSession) {
@@ -467,14 +481,13 @@ function openSidebarPluginPanel(options: {
       return;
     }
   }
-  void navigate(
-    buildPluginPanelHref({
-      pluginId,
-      panelId,
-      sessionId: activeSessionId ?? reachableSessionId,
-      workspaceId: activeWorkspaceId,
-    }),
-  );
+  const fallbackHref = buildPluginPanelHref({
+    pluginId,
+    panelId,
+    sessionId: activeSessionId ?? reachableSessionId,
+    workspaceId: routePrefix === '' ? activeWorkspaceId : undefined,
+  });
+  void navigate(`${routePrefix}${fallbackHref}`);
 }
 
 function PrimaryNav({
@@ -482,6 +495,11 @@ function PrimaryNav({
   reachableSessionId,
   activeWorkspaceId,
   badges,
+  inboxBadge,
+  routePrefix = '',
+  railActive = false,
+  localSpaceKey,
+  multiSpaceRunningCount,
   offscreen = false,
   onCloseSidebar,
 }: {
@@ -489,6 +507,16 @@ function PrimaryNav({
   reachableSessionId?: string;
   activeWorkspaceId: string | undefined;
   badges?: Partial<Record<NavKey, { count: number; label: string }>>;
+  inboxBadge?: {
+    readonly needsYou: number;
+    readonly unread: number;
+    readonly total: number;
+    readonly label: string;
+  };
+  routePrefix?: string;
+  railActive?: boolean;
+  localSpaceKey?: string;
+  multiSpaceRunningCount?: number;
   /** The drawer is closed: nothing here is on screen. */
   offscreen?: boolean;
   onCloseSidebar?: () => void;
@@ -496,12 +524,15 @@ function PrimaryNav({
   const { t, locale } = useI18n();
   const navigate = useGuardedNavigate();
   const location = useLocation();
+  const cleanPathname = stripPlacePrefix(location.pathname);
   const layoutPrefs = useLayoutPreferences();
-  const pinnedNavItems = shownPinnedNavItems(layoutPrefs, usePhoneMode());
+  const phone = usePhoneMode();
+  const spaceScope = layoutPrefs.spaceScope ?? ALL_SPACE_SCOPE;
+  const pinnedNavItems = shownPinnedNavItems(layoutPrefs, { phone, railActive });
   const sessionPluginPanel = useSessionPluginPanelSnapshot();
   const { slots: pluginGuiSlots } = usePluginGuiSlots({
     sessionId: activeSessionId,
-    workspaceId: activeWorkspaceId,
+    workspaceId: routePrefix === '' ? activeWorkspaceId : undefined,
     enabled: !offscreen,
   });
   const pluginSidebarPanels = useMemo(
@@ -509,8 +540,8 @@ function PrimaryNav({
     [pluginGuiSlots],
   );
   const activePanelParam = useMemo(
-    () => (location.pathname.startsWith('/capabilities') ? new URLSearchParams(location.search).get('panel') : null),
-    [location.pathname, location.search],
+    () => (cleanPathname.startsWith('/capabilities') ? new URLSearchParams(location.search).get('panel') : null),
+    [cleanPathname, location.search],
   );
   const activeInSessionPanelKey =
     sessionPluginPanel.activePluginPanelKey !== undefined &&
@@ -520,12 +551,32 @@ function PrimaryNav({
 
   const pinnedSet = useMemo(() => new Set<SidebarNavKey>(pinnedNavItems), [pinnedNavItems]);
   const primaryItems = useMemo(() => NAV_ITEMS.filter((item) => pinnedSet.has(item.key)), [pinnedSet]);
-  const secondaryItems = useMemo(() => NAV_ITEMS.filter((item) => !pinnedSet.has(item.key)), [pinnedSet]);
+  const secondaryItems = useMemo(
+    () =>
+      NAV_ITEMS.filter(
+        (item) =>
+          !pinnedSet.has(item.key) &&
+          !(railActive && (item.key === 'activity' || item.key === 'usage')),
+      ),
+    [pinnedSet, railActive],
+  );
 
   const isItemActive = useCallback(
-    (item: (typeof NAV_ITEMS)[number]) =>
-      location.pathname === item.route || (item.key === 'capabilities' && location.pathname.startsWith('/capabilities')),
-    [location.pathname],
+    (item: (typeof NAV_ITEMS)[number]) => {
+      const routeMatches =
+        cleanPathname === item.route ||
+        (item.key === 'capabilities' && cleanPathname.startsWith('/capabilities'));
+      if (!routeMatches) return false;
+      if (
+        railActive &&
+        routePrefix === '' &&
+        (item.key === 'activity' || item.key === 'usage')
+      ) {
+        return spaceScope !== ALL_SPACE_SCOPE;
+      }
+      return true;
+    },
+    [cleanPathname, railActive, routePrefix, spaceScope],
   );
 
   const sectionCollapsed = layoutPrefs.sidebarNavSectionCollapsed ?? true;
@@ -544,24 +595,69 @@ function PrimaryNav({
   const renderNavItem = (item: (typeof NAV_ITEMS)[number]) => {
     const current = isItemActive(item);
     const badge = badges?.[item.key];
-    const Icon = item.icon;
+    const IconComp = item.icon;
+    const isActivity = item.key === 'activity';
+    const targetHref =
+      item.key === 'discover'
+        ? item.route
+        : isActivity
+          ? `${routePrefix}/activity`
+          : `${routePrefix}${scopedRoute(item.route, routePrefix === '' ? activeWorkspaceId : undefined)}`;
     return (
       <li key={item.key}>
         <button
           type="button"
           {...item.hook}
           aria-current={current ? 'page' : undefined}
-          onClick={() => { void navigate(scopedRoute(item.route, activeWorkspaceId)); }}
+          aria-label={isActivity ? (inboxBadge?.label ?? t('sidebar.activityAria')) : undefined}
+          title={isActivity ? (inboxBadge?.label ?? t('sidebar.activityAria')) : undefined}
+          onClick={() => {
+            if (
+              railActive &&
+              routePrefix === '' &&
+              (item.key === 'activity' || item.key === 'usage') &&
+              spaceScope === ALL_SPACE_SCOPE
+            ) {
+              writeLayoutPreferences({
+                spaceScope: spaceKeyToScope(localSpaceKey ?? MAIN_SPACE_ID),
+              });
+            }
+            onCloseSidebar?.();
+            void navigate(targetHref);
+          }}
           className={`row-interactive flex h-8 w-full items-center gap-2 px-2 text-left text-[13px] leading-5 font-normal pointer-coarse:h-11 ${
             current ? 'text-ink' : 'text-ink-soft hover:text-ink'
           }`}
         >
-          <span className={`flex h-5 w-5 shrink-0 items-center justify-center ${current ? 'text-ink' : 'text-ink-faint'}`}><Icon /></span>
-          <span className="min-w-0 flex-1 truncate">{item.key === 'personas' ? t('persona.nav') : item.key === 'discover' ? t('discovery.title') : t(`nav.${item.key}`)}</span>
+          <span className={`flex h-5 w-5 shrink-0 items-center justify-center ${current ? 'text-ink' : 'text-ink-faint'}`}><IconComp /></span>
+          <span className="min-w-0 flex-1 truncate">{navItemLabel(item.key, t)}</span>
+          {isActivity ? (
+            inboxBadge !== undefined && inboxBadge.needsYou > 0 ? (
+              <span
+                data-nav-badge="activity-needs-you"
+                data-activity-badge={inboxBadge.total}
+                data-activity-badge-tone="needs-you"
+                className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-attention px-1.5 font-mono text-[10.5px] leading-none font-bold text-on-accent tabular-nums"
+              >
+                {inboxBadge.needsYou > 99 ? '99+' : inboxBadge.needsYou}
+              </span>
+            ) : inboxBadge !== undefined && inboxBadge.unread > 0 ? (
+              <span
+                data-nav-badge="activity-unread"
+                data-activity-badge={inboxBadge.total}
+                data-activity-badge-tone="unread"
+                className="shrink-0 px-0.5 font-mono text-[12px] leading-4 font-normal text-ink-faint tabular-nums"
+              >
+                {inboxBadge.unread}
+              </span>
+            ) : null
+          ) : null}
           {/* The badge polls once a second; behind a closed drawer it would
               poll for nobody. It reads again the moment the drawer opens. */}
-          {item.key === 'usage' && !offscreen ? <RequestGovernanceBadge /> : null}
-          {badge !== undefined && badge.count > 0 ? (
+          {item.key === 'usage' && !offscreen ? (
+            <RequestGovernanceBadge minActiveCount={multiSpaceRunningCount ?? 0} />
+          ) : null}
+          {!isActivity && badge !== undefined && badge.count > 0 ? (
             <span
               data-nav-badge={item.key}
               title={badge.label}
@@ -605,6 +701,7 @@ function PrimaryNav({
                     reachableSessionId,
                     activeWorkspaceId,
                     currentPathname: location.pathname,
+                    routePrefix,
                     navigate,
                     onCloseSidebar,
                   });
@@ -685,12 +782,19 @@ function CollapsedSidebarRail({
   activeSessionId,
   reachableSessionId,
   activeWorkspaceId,
+  inboxBadge,
   onNewSession,
   offscreen = false,
 }: {
   activeSessionId?: string;
   reachableSessionId?: string;
   activeWorkspaceId: string | undefined;
+  inboxBadge?: {
+    readonly needsYou: number;
+    readonly unread: number;
+    readonly total: number;
+    readonly label: string;
+  };
   onNewSession: () => void;
   offscreen?: boolean;
 }) {
@@ -728,8 +832,7 @@ function CollapsedSidebarRail({
     [location.pathname],
   );
   const railLabelOf = useCallback(
-    (item: (typeof NAV_ITEMS)[number]) =>
-      item.key === 'personas' ? t('persona.nav') : item.key === 'discover' ? t('discovery.title') : t(`nav.${item.key}`),
+    (item: (typeof NAV_ITEMS)[number]) => navItemLabel(item.key, t),
     [t],
   );
   const activeSecondaryRailItems = useMemo(
@@ -746,7 +849,9 @@ function CollapsedSidebarRail({
   );
   const renderRailNavItem = (item: (typeof NAV_ITEMS)[number]) => {
     const current = isRailItemActive(item);
-    const label = railLabelOf(item);
+    const label = item.key === 'activity'
+      ? (inboxBadge?.label ?? t('sidebar.activityAria'))
+      : railLabelOf(item);
     const ItemIcon = item.icon;
     return (
       <button
@@ -757,9 +862,31 @@ function CollapsedSidebarRail({
         aria-label={label}
         title={label}
         onClick={() => { void navigate(scopedRoute(item.route, activeWorkspaceId)); }}
-        className={RAIL_ICON}
+        className={`relative ${RAIL_ICON}`}
       >
-        <span className="relative"><ItemIcon />{item.key === 'usage' ? <RequestGovernanceBadge compact /> : null}</span>
+        <span className="relative">
+          <ItemIcon />
+          {item.key === 'activity' ? (
+            inboxBadge !== undefined && inboxBadge.needsYou > 0 ? (
+              <span
+                data-activity-badge={inboxBadge.total}
+                data-activity-badge-tone="needs-you"
+                aria-hidden
+                className="pointer-events-none absolute -top-1 -right-1.5 inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-attention px-1 font-mono text-[9.5px] leading-none font-bold text-on-accent tabular-nums"
+              >
+                {inboxBadge.needsYou > 99 ? '99+' : inboxBadge.needsYou}
+              </span>
+            ) : inboxBadge !== undefined && inboxBadge.unread > 0 ? (
+              <span
+                data-activity-badge={inboxBadge.total}
+                data-activity-badge-tone="unread"
+                aria-hidden
+                className="pointer-events-none absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full bg-ink-soft/75"
+              />
+            ) : null
+          ) : null}
+          {item.key === 'usage' ? <RequestGovernanceBadge compact /> : null}
+        </span>
       </button>
     );
   };
@@ -895,6 +1022,7 @@ export function Sidebar({
   id,
   inert,
   dockedInPanelGroup = false,
+  railDocked = false,
   temporaryOpen = false,
   onClose,
   nowMs,
@@ -968,6 +1096,8 @@ export function Sidebar({
   inert?: boolean;
   /** True when `App` hosts this sidebar inside a `react-resizable-panels` `<Panel>`. */
   dockedInPanelGroup?: boolean;
+  /** True when paired beside `<AppRail />` on desktop multi-space layouts. */
+  railDocked?: boolean;
   /** True when summoned temporarily as an overlay (e.g. 768-1359px preview); forces full list without persisting. */
   temporaryOpen?: boolean;
   /** Phone-drawer exit (a ✕ in the wordmark row); absent where the sidebar is docked. */
@@ -1001,8 +1131,11 @@ export function Sidebar({
   const host = useHost();
   const isPhone = usePhoneMode();
   const navigate = useGuardedNavigate();
-  const { client, scopeId, wsStatus, spaceKey: connSpaceKey, localSpaceKey: connLocalSpaceKey, localScopeId: connLocalScopeId } = useConnection();
+  const { client, localClient, scopeId, wsStatus, spaceKey: connSpaceKey, localSpaceKey: connLocalSpaceKey, localScopeId: connLocalScopeId } = useConnection();
   const placePool = useOptionalPlaceClientPool();
+  const controlClientForRemotes = localClient ?? client;
+  const hasRemoteConnectionsApi = controlClientForRemotes?.klient?.rest?.connections !== undefined;
+  const remoteConnectionsQuery = useRemoteConnections(hasRemoteConnectionsApi ? controlClientForRemotes : null);
   const currentSpaceKey = connSpaceKey || 'main';
   const effectiveLocalSpaceKey = localSpaceKeyProp ?? connLocalSpaceKey ?? 'main';
   const effectiveLocalScopeId = connLocalScopeId ?? 'local';
@@ -1313,20 +1446,70 @@ export function Sidebar({
   });
   const inboxTriage = externalInboxTriage ?? localInboxTriage;
   const unifiedInbox = inboxTriage.inbox;
-  const activeSidebarMode: SidebarMode =
-    sidebarModeOverride
-    ?? layoutPrefs.sidebarMode
-    ?? (unifiedInbox.needsYouCount > 0 ? 'inbox' : 'sessions');
+  const activeSidebarMode: SidebarMode = sidebarModeOverride ?? 'sessions';
+  const selectedRemoteId = hasMultipleSpaces && spaceScope.startsWith('remote:')
+    ? spaceScope.slice('remote:'.length)
+    : undefined;
+  const localSpaceTitle =
+    currentSpaceId() === MAIN_SPACE_ID
+      ? t('sidebar.space.thisComputer')
+      : (currentSpace()?.name ?? currentSpaceId());
+  const selectedRemoteSource =
+    selectedRemoteId !== undefined
+      ? multiSpaceSources?.find((src) => src.spaceKey === spaceScope)
+      : undefined;
+  const selectedRemoteLabel =
+    selectedRemoteSource?.spaceName
+    ?? remoteConnectionsQuery.data?.find((rec) => rec.id === selectedRemoteId)?.label
+    ?? t('sidebar.space.thisComputer');
+  const selectedRemoteOffline =
+    selectedRemoteId !== undefined && healthBySpace?.get(spaceScope)?.state === 'offline';
+  const scopedSpaceRoute = useCallback(
+    (surfacePath: string): string => {
+      if (selectedRemoteId !== undefined) {
+        return `/p/${encodeURIComponent(selectedRemoteId)}${surfacePath}`;
+      }
+      return surfacePath;
+    },
+    [selectedRemoteId],
+  );
   const badgeTotal = unifiedInbox.total;
   const badgeNeedsYou = unifiedInbox.needsYouCount;
   const badgeUnread = unifiedInbox.unreadCount;
-  // Blocked-only keeps the "needs you" wording; once finished runs are in the
-  // count too, the label says "new items" instead of overstating urgency.
   const activityLabel = badgeTotal === 0
     ? t('sidebar.activityAria')
     : badgeNeedsYou === badgeTotal
       ? tp('sidebar.activityCount', badgeTotal)
       : tp('activity.badgeCount', badgeTotal);
+  const localSpaceInboxBadge = useMemo(() => {
+    if (!railDocked || selectedRemoteId !== undefined || spaceScope !== ALL_SPACE_SCOPE) {
+      return { needsYou: badgeNeedsYou, unread: badgeUnread, total: badgeTotal, label: activityLabel };
+    }
+    const localBuilt = buildConversationInbox(personaSessions ?? sessions, rooms, seen);
+    const localNeeds = localBuilt.needsYou.length;
+    const localUnr = localBuilt.unread.length;
+    const localTot = localBuilt.total;
+    const localLbl = localTot === 0
+      ? t('sidebar.activityAria')
+      : localNeeds === localTot
+        ? tp('sidebar.activityCount', localTot)
+        : tp('activity.badgeCount', localTot);
+    return { needsYou: localNeeds, unread: localUnr, total: localTot, label: localLbl };
+  }, [
+    activityLabel,
+    badgeNeedsYou,
+    badgeTotal,
+    badgeUnread,
+    personaSessions,
+    railDocked,
+    rooms,
+    seen,
+    selectedRemoteId,
+    sessions,
+    spaceScope,
+    t,
+    tp,
+  ]);
 
   const openConversation = useCallback((
     ref: ConversationRef,
@@ -1441,7 +1624,7 @@ export function Sidebar({
   // persisted override wins over the breakpoint.
   const isDesktop = useMediaQuery('(min-width: 768px)');
   const isNarrowDesktop = useMediaQuery('(max-width: 1279px)');
-  const isCollapsed = isDesktop && !temporaryOpen && (layoutPrefs.sidebarCollapsed ?? isNarrowDesktop);
+  const isCollapsed = !railDocked && isDesktop && !temporaryOpen && (layoutPrefs.sidebarCollapsed ?? isNarrowDesktop);
 
   const refreshSessions = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: ['sessions'] });
@@ -2982,6 +3165,7 @@ export function Sidebar({
           activeSessionId={activeSessionId}
           reachableSessionId={reachableSessionId}
           activeWorkspaceId={activeWorkspaceId}
+          inboxBadge={{ needsYou: badgeNeedsYou, unread: badgeUnread, total: badgeTotal, label: activityLabel }}
           onNewSession={onNewSession}
           offscreen={inert === true}
         />
@@ -3008,12 +3192,41 @@ export function Sidebar({
           onDoubleClick={reset}
         />
       )}
-      {/* Wordmark row doubles as the utility row: search and activity are two
-          quiet icons, so the vertical space a permanent search field used to
-          take belongs to the session list. The wordmark itself is the space
-          menu (§6.4) and carries the current space's color and name. */}
-      <div className="flex h-12 shrink-0 items-center gap-1 pr-2.5 pl-[18px]">
-        <div className="min-w-0 flex-1"><SpaceScopeControl healthBySpace={healthBySpace} /></div>
+      <div className="flex h-12 shrink-0 items-center gap-1 pr-2.5 pl-[18px]" data-sidebar-header>
+        <div className="flex min-w-0 flex-1 items-center">
+          {railDocked ? (
+            hasMultipleSpaces && spaceScope === ALL_SPACE_SCOPE ? (
+              <span className="inline-flex min-w-0 items-center gap-1.5 truncate text-[13.5px] leading-5 font-bold text-ink" data-sidebar-scope-heading>
+                <Icon name="profileThink" size={14} className="shrink-0 text-ink-soft" />
+                <span className="truncate">{t('sidebar.space.allSpaces')}</span>
+              </span>
+            ) : selectedRemoteId !== undefined ? (
+              <span className="flex min-w-0 items-center text-[13.5px] leading-5 font-bold text-ink" data-sidebar-scope-heading>
+                <SpaceStamp
+                  spaceName={selectedRemoteLabel}
+                  isRemote
+                  offline={selectedRemoteOffline}
+                  variant="full"
+                  className="font-bold text-ink"
+                />
+              </span>
+            ) : (
+              <span className="flex min-w-0 items-center text-[13.5px] leading-5 font-bold text-ink" data-sidebar-scope-heading>
+                <SpaceStamp
+                  spaceName={localSpaceTitle}
+                  isRemote={false}
+                  colorHex={currentSpace()?.color}
+                  variant="full"
+                  className="font-bold text-ink"
+                />
+              </span>
+            )
+          ) : (
+            <div className="min-w-0 flex-1">
+              <SpaceScopeControl healthBySpace={healthBySpace} singleSpaceFallback={!hasMultipleSpaces} />
+            </div>
+          )}
+        </div>
         <button
           type="button"
           data-search-toggle
@@ -3030,21 +3243,7 @@ export function Sidebar({
         >
           <Icon name="search" size={16} />
         </button>
-        <button
-          type="button"
-          data-nav-activity
-          aria-label={activityLabel}
-          aria-current={location.pathname === '/activity' ? 'page' : undefined}
-          title={activityLabel}
-          onClick={() => { void navigate('/activity'); }}
-          className={`relative ${HEADER_ICON}`}
-        >
-          <Icon name="bell" size={16} />
-        </button>
         {onClose !== undefined ? (
-          // The phone drawer's exit sits in the thumb's top-left arc, beside
-          // the utilities; the browser back closes the layer too (App wires
-          // the history entry).
           <button
             type="button"
             aria-label={t('app.closeSidebar')}
@@ -3056,11 +3255,18 @@ export function Sidebar({
         ) : null}
       </div>
 
-      <div className="space-y-1 px-2.5 pb-2">
+      <div className="space-y-1 px-2.5 pb-1.5">
         <button
           type="button"
           data-new-session
-          onClick={onNewSession}
+          onClick={() => {
+            if (selectedRemoteId !== undefined) {
+              onClose?.();
+              void navigate(`/p/${encodeURIComponent(selectedRemoteId)}/new`);
+              return;
+            }
+            onNewSession();
+          }}
           className="flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] font-normal text-ink transition-colors duration-[var(--kiki-motion-quick)] hover:bg-ink/[0.045] pointer-coarse:h-11"
         >
           <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-accent/12 text-accent-ink"><Icon name="plus" size={12} /></span>
@@ -3083,10 +3289,7 @@ export function Sidebar({
             aria-activedescendant={activeKey === undefined ? undefined : `sidebar-result-${activeKey}`}
             onChange={(event) => { setSearchInput(event.target.value); }}
             onKeyDown={(event) => {
-              // Enter, Escape and the arrows belong to an open IME candidate
-              // window: picking a candidate must not open a result.
               if (isImeKeyEvent(event)) return;
-              // Escape collapses the field again, back to the icon.
               if (event.key === 'Escape' && searchInput === '') {
                 setSearchOpen(false);
                 return;
@@ -3115,27 +3318,48 @@ export function Sidebar({
         ) : null}
       </div>
 
-      <PrimaryNav
-        activeSessionId={activeSessionId}
-        reachableSessionId={reachableSessionId}
-        activeWorkspaceId={activeWorkspaceId}
-        badges={navBadges}
-        offscreen={inert === true}
-        onCloseSidebar={onClose}
-      />
+      {selectedRemoteId !== undefined ? (
+        <PlaceClientProvider
+          connectionId={selectedRemoteId}
+          remoteConnections={remoteConnectionsQuery.data ?? []}
+          remoteLoaded={!remoteConnectionsQuery.isLoading}
+        >
+          <PrimaryNav
+            activeSessionId={activeRouteSessionId}
+            reachableSessionId={selectedRemoteSource?.sessions[0]?.id}
+            activeWorkspaceId={undefined}
+            badges={navBadges}
+            inboxBadge={{ needsYou: badgeNeedsYou, unread: badgeUnread, total: badgeTotal, label: activityLabel }}
+            routePrefix={`/p/${encodeURIComponent(selectedRemoteId)}`}
+            railActive={railDocked}
+            localSpaceKey={effectiveLocalSpaceKey}
+            multiSpaceRunningCount={counts.running}
+            offscreen={inert === true}
+            onCloseSidebar={onClose}
+          />
+        </PlaceClientProvider>
+      ) : (
+        <PrimaryNav
+          activeSessionId={activeSessionId}
+          reachableSessionId={reachableSessionId}
+          activeWorkspaceId={activeWorkspaceId}
+          badges={navBadges}
+          inboxBadge={localSpaceInboxBadge}
+          railActive={railDocked}
+          localSpaceKey={effectiveLocalSpaceKey}
+          multiSpaceRunningCount={!railDocked && spaceScope === ALL_SPACE_SCOPE && hasMultipleSpaces ? counts.running : undefined}
+          offscreen={inert === true}
+          onCloseSidebar={onClose}
+        />
+      )}
 
-      {!search.active ? (
-        <SidebarModeSwitch
-          mode={activeSidebarMode}
-          onChange={(nextMode) => {
-            if (nextMode !== 'sessions') setOpenMenu(null);
-            writeLayoutPreferences({ sidebarMode: nextMode });
-          }}
-          needsYouCount={badgeNeedsYou}
-          unreadCount={badgeUnread}
-          total={badgeTotal}
-          actions={activeSidebarMode === 'sessions' ? (
-            <>
+      {!search.active && activeSidebarMode === 'sessions' ? (
+        <div className="@container shrink-0 px-2.5" data-sidebar-sessions-bar>
+          <div className="flex h-8 items-center justify-between gap-1 border-b border-hairline/70 pr-0.5 pl-2 pointer-coarse:min-h-11">
+            <span className="text-[12px] leading-4 font-normal text-ink-faint select-none">
+              {t('sidebar.mode.sessions')}
+            </span>
+            <div className="flex shrink-0 items-center gap-0.5 pointer-coarse:gap-1" data-sidebar-mode-actions>
               {counts.running > 0 ? (
                 <button
                   type="button"
@@ -3189,9 +3413,9 @@ export function Sidebar({
               >
                 <Icon name="sliders" size={14} />
               </button>
-            </>
-          ) : undefined}
-        />
+            </div>
+          </div>
+        </div>
       ) : null}
 
       {search.active ? (
@@ -3328,7 +3552,28 @@ export function Sidebar({
         role="region"
         aria-label={t('sidebar.listAria')}
       >
-        <SidebarPersonaSection sessions={personaSessions ?? sessions} activeSessionId={activeSessionId} seen={seen} workspaceOptions={workspaceOptions} rooms={rooms} />
+        {selectedRemoteId !== undefined ? (
+          <PlaceClientProvider
+            connectionId={selectedRemoteId}
+            remoteConnections={remoteConnectionsQuery.data ?? []}
+            remoteLoaded={!remoteConnectionsQuery.isLoading}
+          >
+            <SidebarPersonaSection
+              sessions={selectedRemoteSource?.sessions ?? EMPTY_SESSIONS}
+              activeSessionId={activeRouteSessionId}
+              seen={seen}
+              rooms={selectedRemoteSource?.rooms ?? []}
+            />
+          </PlaceClientProvider>
+        ) : (
+          <SidebarPersonaSection
+            sessions={personaSessions ?? sessions}
+            activeSessionId={activeSessionId}
+            seen={seen}
+            workspaceOptions={workspaceOptions}
+            rooms={rooms}
+          />
+        )}
 
         {filterChips.length > 0 ? (
           <div data-sidebar-filters aria-label={t('sidebar.filtersAria')} className="flex flex-wrap items-center gap-1 px-1 pb-1.5">
@@ -3664,8 +3909,16 @@ export function Sidebar({
                   const rowSpaceKey = item.spaceKey ?? currentSpaceKey;
                   const roomLocation = workspaceNameById.get(item.workspace_id)
                     ?? (item.room.workspace === '' ? undefined : shortCwd(item.room.workspace));
-                  const remoteSpaceName = item.isRemote === true && spaceScope === ALL_SPACE_SCOPE ? item.spaceName : undefined;
                   const remoteOffline = item.isRemote === true && healthBySpace?.get(rowSpaceKey)?.state === 'offline';
+                  const roomSpaceStamp =
+                    spaceScope === ALL_SPACE_SCOPE && hasMultipleSpaces
+                      ? {
+                          label: item.isRemote === true ? (item.spaceName || 'Remote') : localSpaceTitle,
+                          isRemote: item.isRemote === true,
+                          offline: remoteOffline,
+                          colorHex: item.isRemote === true ? undefined : currentSpace()?.color,
+                        }
+                      : undefined;
                   content = (
                     <div
                       data-session-node="root"
@@ -3680,8 +3933,7 @@ export function Sidebar({
                         showLocation={!groupNamesWorkspace}
                         showPin={groupBy === 'none'}
                         location={roomLocation}
-                        remoteSpaceName={remoteSpaceName}
-                        remoteOffline={remoteOffline}
+                        spaceStamp={roomSpaceStamp}
                         onOpen={() => { openRoomRow(item.room, item.href, rowSpaceKey); }}
                         onMenu={(x, y, toggle) => {
                           setMenu((current) =>
@@ -3701,8 +3953,16 @@ export function Sidebar({
                   const rowSeenSeq = isRemoteRow
                     ? (seenV2[encodeConversationRef({ spaceKey: rowSpaceKey, kind: 'session', id: session.id })]?.seq ?? 0)
                     : (seen[session.id] ?? 0);
-                  const remoteSpaceName = isRemoteRow && spaceScope === ALL_SPACE_SCOPE ? item.spaceName : undefined;
                   const remoteOffline = isRemoteRow && healthBySpace?.get(rowSpaceKey)?.state === 'offline';
+                  const rowSpaceStamp =
+                    !nested && spaceScope === ALL_SPACE_SCOPE && hasMultipleSpaces
+                      ? {
+                          label: isRemoteRow ? (item.spaceName || 'Remote') : localSpaceTitle,
+                          isRemote: isRemoteRow,
+                          offline: remoteOffline,
+                          colorHex: isRemoteRow ? undefined : currentSpace()?.color,
+                        }
+                      : undefined;
                   const memberShowPin = groupBy === 'none' || unitGroupId !== undefined;
                   content = (
                     <div
@@ -3728,8 +3988,7 @@ export function Sidebar({
                         nested={nested}
                         showLocation={!groupNamesWorkspace}
                         showPin={memberShowPin}
-                        remoteSpaceName={remoteSpaceName}
-                        remoteOffline={remoteOffline}
+                        spaceStamp={rowSpaceStamp}
                         parentTitle={relation === undefined
                           ? undefined
                           : titleOf.get(relation.parentId) ?? t('sidebar.thread.unknownParent')}
@@ -3779,13 +4038,16 @@ export function Sidebar({
         <button
           type="button"
           data-nav-settings
-          aria-current={location.pathname.startsWith('/settings') ? 'page' : undefined}
-          onClick={() => { void navigate('/settings'); }}
+          aria-current={normalizedPathname.startsWith('/settings') ? 'page' : undefined}
+          onClick={() => {
+            onClose?.();
+            void navigate(scopedSpaceRoute('/settings'));
+          }}
           className={`row-interactive flex h-9 min-w-0 flex-1 items-center gap-2 px-2 text-left text-[13px] pointer-coarse:h-11 ${
-            location.pathname.startsWith('/settings') ? 'text-ink' : 'text-ink-soft hover:text-ink'
+            normalizedPathname.startsWith('/settings') ? 'text-ink' : 'text-ink-soft hover:text-ink'
           }`}
         >
-          <span className={`flex h-5 w-5 shrink-0 items-center justify-center ${location.pathname.startsWith('/settings') ? 'text-ink' : 'text-ink-faint'}`}><Icon name="settings" size={16} className={ICON} /></span>
+          <span className={`flex h-5 w-5 shrink-0 items-center justify-center ${normalizedPathname.startsWith('/settings') ? 'text-ink' : 'text-ink-faint'}`}><Icon name="settings" size={16} className={ICON} /></span>
           <span className="min-w-0 flex-1 truncate">{t('sidebar.settings')}</span>
         </button>
         {readDesktopOverride() || isPhone || isMobileAppShellUserAgent() ? (
@@ -3802,16 +4064,18 @@ export function Sidebar({
             <span>{t('mobile.desktop.returnMobile')}</span>
           </button>
         ) : null}
-        <button
-          type="button"
-          data-sidebar-toggle="collapse"
-          aria-label={t('sidebar.collapseSidebar')}
-          title={t('sidebar.collapseSidebar')}
-          onClick={() => { writeLayoutPreferences({ sidebarCollapsed: true }); }}
-          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-ink-faint transition-colors hover:bg-ink/[0.06] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink max-md:hidden"
-        >
-          <Icon name="collapse" size={16} />
-        </button>
+        {!railDocked ? (
+          <button
+            type="button"
+            data-sidebar-toggle="collapse"
+            aria-label={t('sidebar.collapseSidebar')}
+            title={t('sidebar.collapseSidebar')}
+            onClick={() => { writeLayoutPreferences({ sidebarCollapsed: true }); }}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-ink-faint transition-colors hover:bg-ink/[0.06] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink max-md:hidden"
+          >
+            <Icon name="collapse" size={16} />
+          </button>
+        ) : null}
       </div>
 
       {openMenu === 'view' ? (
@@ -3822,6 +4086,7 @@ export function Sidebar({
           onGroupBy={onGroupBy}
           sortBy={sortBy}
           onSortBy={onSortBy}
+          railActive={railDocked}
         />
       ) : null}
       {openMenu === 'filter' ? (
@@ -4104,8 +4369,7 @@ const SessionRow = memo(function SessionRow({
   nested = false,
   showLocation = true,
   showPin = false,
-  remoteSpaceName,
-  remoteOffline = false,
+  spaceStamp,
   parentTitle,
   onOpen,
   onMenu,
@@ -4133,10 +4397,13 @@ const SessionRow = memo(function SessionRow({
   showLocation?: boolean;
   /** True when no Pinned group exists or to mark a pinned member inside a group. */
   showPin?: boolean;
-  /** Subtle remote computer label shown only in `All computers` scope for remote rows. */
-  remoteSpaceName?: string;
-  /** True when the remote computer is offline (renders quiet hollow dot + hover title). */
-  remoteOffline?: boolean;
+  /** Unified SpaceStamp rendered at Line-2 start in aggregated `全部空间` mode. */
+  spaceStamp?: {
+    readonly label: string;
+    readonly isRemote: boolean;
+    readonly offline?: boolean;
+    readonly colorHex?: string;
+  };
   parentTitle?: string;
   onOpen: () => void;
   onMenu: (x: number, y: number, toggle: boolean) => void;
@@ -4239,7 +4506,7 @@ const SessionRow = memo(function SessionRow({
     : undefined;
   const hasSignal = rowState === 'running' || rowState === 'needs-me' || rowState === 'unread';
   const archiveState = archiveError !== undefined ? 'failed' : archiving ? 'archiving' : undefined;
-  const hasFacts = location !== undefined || fact !== undefined || archived || session.worktree !== undefined || externalSource !== undefined || remoteSpaceName !== undefined;
+  const hasFacts = location !== undefined || fact !== undefined || archived || session.worktree !== undefined || externalSource !== undefined || spaceStamp !== undefined;
   // Root rows with a ⋯ only: a temporary row keeps its time on the first line
   // (it has no actions), and a nested row stays one line.
   const touchTime = !nested && !temporary;
@@ -4348,6 +4615,23 @@ const SessionRow = memo(function SessionRow({
           </span>
           {hasFacts || touchTime ? (
             <span className={`mt-px min-w-0 items-center gap-1.5 text-[12px] leading-4 text-ink-faint ${hasFacts ? 'flex' : 'hidden [@media(hover:none)]:flex'}`}>
+              {spaceStamp !== undefined ? (
+                <>
+                  <span data-session-space-label className="inline-flex shrink-0 items-center">
+                    <SpaceStamp
+                      spaceName={spaceStamp.label}
+                      isRemote={spaceStamp.isRemote}
+                      offline={spaceStamp.offline}
+                      colorHex={spaceStamp.colorHex}
+                      variant="short"
+                      className="text-ink-soft/90"
+                    />
+                  </span>
+                  {externalSource !== undefined || location !== undefined || fact !== undefined || session.worktree !== undefined || archived ? (
+                    <span aria-hidden className="shrink-0">·</span>
+                  ) : null}
+                </>
+              ) : null}
               {/* The source tag leads this line: which client drove the work is
                   a fact about the row, while everything after it is about right
                   now and can change under the reader. */}
@@ -4396,22 +4680,7 @@ const SessionRow = memo(function SessionRow({
                 <span data-session-archive-error className="min-w-0 truncate" title={fact.text}>{fact.text}</span>
               ) : null}
               <WorktreeMark worktree={session.worktree} className={fact === undefined && location === undefined ? 'max-w-full' : 'max-w-[40%] shrink-0'} />
-              {remoteSpaceName !== undefined ? (
-                <>
-                  {fact === undefined && location === undefined && externalSource === undefined ? null : <span aria-hidden className="shrink-0">·</span>}
-                  <span
-                    data-session-space-label
-                    title={remoteOffline ? t('sidebar.space.remoteOfflineTitle', { name: remoteSpaceName }) : remoteSpaceName}
-                    className="inline-flex min-w-0 shrink items-center gap-1 truncate text-ink-faint/90"
-                  >
-                    {remoteOffline ? (
-                      <span aria-hidden className="h-1.5 w-1.5 shrink-0 rounded-full border border-ink-faint/75" />
-                    ) : null}
-                    <span className="truncate">{remoteSpaceName}</span>
-                  </span>
-                </>
-              ) : null}
-              {archived ? <span className="shrink-0">{fact === undefined && location === undefined && remoteSpaceName === undefined ? '' : '· '}{t('sidebar.archived')}</span> : null}
+              {archived ? <span className="shrink-0">{fact === undefined && location === undefined ? '' : '· '}{t('sidebar.archived')}</span> : null}
               {touchTime ? (
                 // Without hover the ⋯ covers the first line's time slot for
                 // good (it is the only way into the row menu on iOS), so on
@@ -4483,8 +4752,7 @@ const RoomConversationRow = memo(function RoomConversationRow({
   showLocation = true,
   showPin = false,
   location,
-  remoteSpaceName,
-  remoteOffline = false,
+  spaceStamp,
   onOpen,
   onMenu,
   onTogglePin,
@@ -4501,10 +4769,13 @@ const RoomConversationRow = memo(function RoomConversationRow({
   showPin?: boolean;
   /** Resolved workspace name or shortened root; omitted when unknown. */
   location?: string | undefined;
-  /** Subtle remote computer label shown only in `All computers` scope for remote rows. */
-  remoteSpaceName?: string;
-  /** True when the remote computer is offline. */
-  remoteOffline?: boolean;
+  /** Unified SpaceStamp rendered at Line-2 start in aggregated `全部空间` mode. */
+  spaceStamp?: {
+    readonly label: string;
+    readonly isRemote: boolean;
+    readonly offline?: boolean;
+    readonly colorHex?: string;
+  };
   onOpen: () => void;
   onMenu: (x: number, y: number, toggle: boolean) => void;
   onTogglePin: () => void;
@@ -4542,7 +4813,7 @@ const RoomConversationRow = memo(function RoomConversationRow({
       : state === 'running'
         ? { kind: 'running', text: t('sidebar.status.working') }
         : undefined;
-  const hasFacts = visibleLocation !== undefined || fact !== undefined || archived || remoteSpaceName !== undefined;
+  const hasFacts = visibleLocation !== undefined || fact !== undefined || archived || spaceStamp !== undefined;
   const markTitle =
     state === 'needs-me'
       ? needsYouText
@@ -4616,6 +4887,23 @@ const RoomConversationRow = memo(function RoomConversationRow({
           </span>
           {/* Always there on touch: it carries the time the ⋯ covers above. */}
           <span className={`mt-px min-w-0 items-center gap-1.5 text-[12px] leading-4 text-ink-faint ${hasFacts ? 'flex' : 'hidden [@media(hover:none)]:flex'}`}>
+            {spaceStamp !== undefined ? (
+              <>
+                <span data-room-space-label className="inline-flex shrink-0 items-center">
+                  <SpaceStamp
+                    spaceName={spaceStamp.label}
+                    isRemote={spaceStamp.isRemote}
+                    offline={spaceStamp.offline}
+                    colorHex={spaceStamp.colorHex}
+                    variant="short"
+                    className="text-ink-soft/90"
+                  />
+                </span>
+                {visibleLocation !== undefined || fact !== undefined || archived ? (
+                  <span aria-hidden className="shrink-0">·</span>
+                ) : null}
+              </>
+            ) : null}
             {visibleLocation === undefined ? null : (
               <span data-room-location className="min-w-0 flex-1 truncate" title={location}>{visibleLocation}</span>
             )}
@@ -4634,22 +4922,7 @@ const RoomConversationRow = memo(function RoomConversationRow({
             ) : (
               <span data-room-archive-error className="min-w-0 truncate" title={fact.text}>{fact.text}</span>
             )}
-            {remoteSpaceName !== undefined ? (
-              <>
-                {visibleLocation === undefined && fact === undefined ? null : <span aria-hidden>·</span>}
-                <span
-                  data-room-space-label
-                  title={remoteOffline ? t('sidebar.space.remoteOfflineTitle', { name: remoteSpaceName }) : remoteSpaceName}
-                  className="inline-flex min-w-0 shrink items-center gap-1 truncate text-ink-faint/90"
-                >
-                  {remoteOffline ? (
-                    <span aria-hidden className="h-1.5 w-1.5 shrink-0 rounded-full border border-ink-faint/75" />
-                  ) : null}
-                  <span className="truncate">{remoteSpaceName}</span>
-                </span>
-              </>
-            ) : null}
-            {archived ? <span className="shrink-0">{visibleLocation === undefined && fact === undefined && remoteSpaceName === undefined ? '' : '· '}{t('sidebar.archived')}</span> : null}
+            {archived ? <span className="shrink-0">{visibleLocation === undefined && fact === undefined ? '' : '· '}{t('sidebar.archived')}</span> : null}
             <span data-room-time-touch className="ml-auto hidden shrink-0 pl-1 tabular-nums [@media(hover:none)]:inline">
               <RelativeTime at={item.updated_at} />
             </span>
@@ -5623,6 +5896,7 @@ function SidebarViewMenu({
   onGroupBy,
   sortBy,
   onSortBy,
+  railActive = false,
 }: {
   anchor: RefObject<HTMLButtonElement | null>;
   onClose: () => void;
@@ -5630,13 +5904,14 @@ function SidebarViewMenu({
   onGroupBy: (groupBy: 'time' | 'workspace' | 'none') => void;
   sortBy: SessionSortOrder;
   onSortBy: (sortBy: SessionSortOrder) => void;
+  railActive?: boolean;
 }) {
   const { t } = useI18n();
   const layoutPrefs = useLayoutPreferences();
   const phone = usePhoneMode();
   // The checks mirror what the nav shows, and a toggle starts from that list,
   // so on a phone the first pin saves just the one tool.
-  const pinnedNavItems = shownPinnedNavItems(layoutPrefs, phone);
+  const pinnedNavItems = shownPinnedNavItems(layoutPrefs, { phone, railActive });
   const pinnedSet = useMemo(() => new Set<SidebarNavKey>(pinnedNavItems), [pinnedNavItems]);
   const groups: readonly { value: 'time' | 'workspace' | 'none'; label: string }[] = [
     { value: 'time', label: t('sidebar.groupByTime') },
@@ -5686,11 +5961,7 @@ function SidebarViewMenu({
       <p className={MENU_HEADING}>{t('st.sidebarNav.title')}</p>
       {ALL_SIDEBAR_NAV_KEYS.map((key) => {
         const isPinned = pinnedSet.has(key);
-        const label = key === 'personas'
-          ? t('persona.nav')
-          : key === 'discover'
-            ? t('discovery.title')
-            : t(`nav.${key}`);
+        const label = navItemLabel(key, t);
         return (
           <button
             key={key}
@@ -5703,7 +5974,7 @@ function SidebarViewMenu({
               const next = isPinned
                 ? pinnedNavItems.filter((entry) => entry !== key)
                 : [...pinnedNavItems, key];
-              writeLayoutPreferences({ pinnedNavItems: next });
+              writeShownPinnedNavItems(next, { phone, railActive });
             }}
           >
             <MenuMark on={isPinned} />

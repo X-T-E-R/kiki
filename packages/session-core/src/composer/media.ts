@@ -511,7 +511,7 @@ export function unwrapFileLinkTarget(href: string): string | undefined {
   }
 }
 
-const APP_ROUTE_PREFIXES = ['/new', '/s', '/r', '/rooms', '/board', '/cron', '/memory', '/activity', '/personas', '/settings', '/usage', '/capabilities'];
+const APP_ROUTE_PREFIXES = ['/new', '/s', '/r', '/rooms', '/board', '/cron', '/memory', '/activity', '/personas', '/settings', '/usage', '/capabilities', '/spaces'];
 
 /** Href targets react-router should keep handling (app routes, not files). */
 export function isAppRouteHref(href: string): boolean {

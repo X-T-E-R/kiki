@@ -112,12 +112,14 @@ import { handleFindShortcut, QUICK_SWITCHER_EVENT, type FindRoute } from './lib/
 import { anyOverlayOpen, registerOverlay } from './lib/uiBusy';
 import { startVisiblePoll } from './lib/visiblePoll';
 import { useConversationSeen } from './lib/conversationOpen';
-import { placeNewPath } from './lib/placeRoutes';
+import { parsePlaceConnectionId, placeNewPath, stripPlacePrefix } from './lib/placeRoutes';
 import { useAwayNotifications } from './lib/useAwayNotifications';
 import { useInboxTriageState } from './lib/useInboxTriageState';
 import {
   ALL_SPACE_SCOPE,
   matchesSpaceScope,
+  resolveSingleSpaceFallback,
+  spaceKeyToScope,
   spaceScopeToKey,
   useMultiSpaceSessions,
 } from './lib/useMultiSpaceSessions';
@@ -143,6 +145,7 @@ import { useDesktopUpdateScheduler } from './lib/useDesktopUpdateScheduler';
 import { androidBridge, subscribeAndroidHostEvents } from './lib/androidBridge';
 import { normalizeDeepLinkRoute } from './mobile/mobileShellRoute';
 import { SidebarContext } from './components/sidebarContext';
+import { AppRail } from './components/AppRail';
 import { useDeferSecondaryBootQueries } from './lib/bootHydrationGate';
 import { retryRootReadModelDelay, retryRootReadModelQuery } from './lib/readModelRetry';
 
@@ -154,6 +157,9 @@ const DesktopResizableShell = lazyPage(() =>
 );
 const NewSessionPage = lazyPage(() => import('./components/NewSessionPage').then((m) => m.NewSessionPage));
 const ActivityPage = lazyPage(() => import('./components/ActivityPage').then((m) => m.ActivityPage));
+const SpacesOverviewPage = lazyPage(() =>
+  import('./components/SpacesOverviewPage').then((m) => m.SpacesOverviewPage),
+);
 const DiscoveryPage = lazyPage(() => import('./components/discovery/DiscoveryPage').then((m) => m.DiscoveryPage));
 const DiscoveryTourTag = lazyPage(() =>
   import('./components/discovery/DiscoveryTourTag').then((m) => m.DiscoveryTourTag),
@@ -638,26 +644,22 @@ function NormalApp() {
   const placeSessionMatch = useMatch('/p/:connectionId/s/:id/*');
   const placeNewMatch = useMatch('/p/:connectionId/new');
   const placeRoomMatch = useMatch('/p/:connectionId/rooms/:id');
-  const placeRoomLinkMatch = useMatch('/p/:connectionId/r/:id');
-  const activePlaceConnectionId =
-    placeSessionMatch?.params.connectionId
-    ?? placeNewMatch?.params.connectionId
-    ?? placeRoomMatch?.params.connectionId
-    ?? placeRoomLinkMatch?.params.connectionId;
+  const activePlaceConnectionId = parsePlaceConnectionId(location.pathname);
   const activeSessionId = placeSessionMatch?.params.id ?? localSessionMatch?.params.id;
   const localComposerAgentMatch = useMatch('/s/:id/agent/:agentId');
   const placeComposerAgentMatch = useMatch('/p/:connectionId/s/:id/agent/:agentId');
   const composerAgentMatch = placeComposerAgentMatch ?? localComposerAgentMatch;
   const activeComposerScopeId = activePlaceConnectionId !== undefined ? `remote:${activePlaceConnectionId}` : scopeId;
   useNavigationComposerFocus(activeComposerScopeId, activeSessionId, composerAgentMatch?.params.agentId);
+  const cleanAppPathname = stripPlacePrefix(location.pathname);
   const isNewRoute = useMatch('/new') !== null || placeNewMatch !== null;
-  const isSettingsRoute = useMatch('/settings/*') !== null;
-  const isUsageRoute = useMatch('/usage') !== null;
+  const isSettingsRoute = cleanAppPathname === '/settings' || cleanAppPathname.startsWith('/settings/');
+  const isUsageRoute = cleanAppPathname === '/usage';
 
-  const sidebarGroupsCapable = hasFlatSidebarSessionsCapability(meta) && client.klient?.rest?.sidebar !== undefined;
+  const sidebarUnitsEndpointSupported = hasFlatSidebarSessionsCapability(meta) && client.klient?.rest?.sidebar !== undefined;
   const sidebarSort = sidebarUnitQuerySort(layoutPrefs.sortBy);
   const sidebarUnits = useSidebarUnitsQuery({
-    enabled: sidebarGroupsCapable && (!drawerClosed || backgroundReady),
+    enabled: sidebarUnitsEndpointSupported && (!drawerClosed || backgroundReady),
     client,
     wsStatus,
     showArchived,
@@ -666,6 +668,8 @@ function NormalApp() {
     sort: sidebarSort,
     pinnedEnabled: backgroundReady || sidebarOpen,
   });
+  // Seamlessly degrade to flat `/api/sessions` while the server's sidebar-unit index is still building.
+  const sidebarGroupsCapable = sidebarUnitsEndpointSupported && !(sidebarUnits.isError && sidebarUnits.units.length === 0);
 
   const sessionsQuery = useInfiniteQuery({
     queryKey: sessionsKey,
@@ -898,7 +902,13 @@ function NormalApp() {
     enabled: !deferSecondaryBoot || backgroundReady,
   });
   const rawPersonaDirectory = personaDirectoryState.data === undefined ? undefined : personaDirectoryState.directory;
-  const activeSpaceScope = layoutPrefs.spaceScope ?? ALL_SPACE_SCOPE;
+  const forceSingleSpaceFallback = useMemo(
+    () => resolveSingleSpaceFallback(location.search),
+    [location.search],
+  );
+  const activeSpaceScope = forceSingleSpaceFallback
+    ? spaceKeyToScope(spaceKey)
+    : (layoutPrefs.spaceScope ?? ALL_SPACE_SCOPE);
   const multiSpaceSidebarFilter = useMemo(
     () => ({ showArchived, includePrivate, privateOnly, sort: sidebarSort }),
     [showArchived, includePrivate, privateOnly, sidebarSort],
@@ -934,11 +944,45 @@ function NormalApp() {
       ? undefined
       : { total: current.total, needsYou: current.needsYouCount > 0, needsYouCount: current.needsYouCount };
   }, [inboxTriage.inbox]);
-  const activePlaceSessions = useMemo(() => {
-    if (activePlaceConnectionId === undefined) return sessions;
-    const src = multiSpace.sources.find((entry) => entry.spaceKey === `remote:${activePlaceConnectionId}`);
-    return src?.sessions ?? [];
-  }, [activePlaceConnectionId, multiSpace.sources, sessions]);
+  const activePlaceSource = useMemo(
+    () =>
+      activePlaceConnectionId !== undefined
+        ? multiSpace.sources.find((entry) => entry.spaceKey === `remote:${activePlaceConnectionId}`)
+        : undefined,
+    [activePlaceConnectionId, multiSpace.sources],
+  );
+  const activePlaceSessions = useMemo(
+    () => (activePlaceConnectionId === undefined ? sessions : (activePlaceSource?.sessions ?? [])),
+    [activePlaceConnectionId, activePlaceSource, sessions],
+  );
+  const activePlaceRooms = activePlaceSource?.rooms ?? [];
+  const activePlaceWorkspaces = useMemo<readonly WorkspaceCatalogEntry[]>(
+    () =>
+      (activePlaceSource?.workspaces ?? []).map((ws) => ({
+        id: ws.id,
+        name: ws.name,
+        root: ws.root ?? '',
+        pinned: false,
+        created_at: '',
+        last_opened_at: '',
+      })),
+    [activePlaceSource?.workspaces],
+  );
+  const navigateInActivePlace = useCallback(
+    (target: To) => {
+      if (
+        typeof target === 'string' &&
+        activePlaceConnectionId !== undefined &&
+        target.startsWith('/') &&
+        !target.startsWith('/p/')
+      ) {
+        void navigate(`/p/${encodeURIComponent(activePlaceConnectionId)}${target}`);
+        return;
+      }
+      void navigate(target);
+    },
+    [activePlaceConnectionId, navigate],
+  );
   const sessionGroups = useMemo<readonly SessionGroup<ConversationListItem>[]>(() => {
     if (sidebarGroupsCapable) return [];
     const scopedSources = multiSpace.sources.filter((src) => matchesSpaceScope(activeSpaceScope, src.spaceKey));
@@ -1056,8 +1100,9 @@ function NormalApp() {
     rawPersonaDirectory,
   ]);
 
-  const activeSessionsQuery = useMemo(() => (
-    sidebarGroupsCapable
+  const isRemoteSpaceFocused = activeSpaceScope.startsWith('remote:');
+  const activeSessionsQuery = useMemo(() => {
+    const base = sidebarGroupsCapable
       ? {
           isLoading: sidebarUnits.isLoading,
           isError: sidebarUnits.isError,
@@ -1067,8 +1112,15 @@ function NormalApp() {
           isFetchingNextPage: sidebarUnits.isFetchingNextPage,
           fetchNextPage: sidebarUnits.fetchNextPage,
         }
-      : sessionsQuery
-  ), [
+      : sessionsQuery;
+    if (!isRemoteSpaceFocused) return base;
+    return {
+      ...base,
+      isLoading: multiSpace.remoteLoading && activePlaceSessions.length === 0,
+      isError: false,
+      error: null,
+    };
+  }, [
     sidebarGroupsCapable,
     sidebarUnits.isLoading,
     sidebarUnits.isError,
@@ -1078,6 +1130,9 @@ function NormalApp() {
     sidebarUnits.isFetchingNextPage,
     sidebarUnits.fetchNextPage,
     sessionsQuery,
+    isRemoteSpaceFocused,
+    multiSpace.remoteLoading,
+    activePlaceSessions.length,
   ]);
 
   const handleLoadMoreGroupMembers = useCallback(
@@ -1403,7 +1458,14 @@ function NormalApp() {
   );
 
   const wideDockedDesktop = useMediaQuery('(min-width: 1360px)');
-  const dockedSidebarSplit = wideDockedDesktop && layoutPrefs.sidebarCollapsed !== true;
+  const effectiveHasMultipleSpaces = !forceSingleSpaceFallback && multiSpace.hasMultipleSpaces;
+  const desktopRailActive =
+    !drawerStage &&
+    !forceSingleSpaceFallback &&
+    (layoutPrefs.autoHideSingleSpaceRail !== true || multiSpace.hasMultipleSpaces);
+  const desktopSessionPanelOpen =
+    !drawerStage && layoutPrefs.sidebarCollapsed !== true;
+  const dockedSidebarSplit = wideDockedDesktop && desktopSessionPanelOpen;
   const [sidebarMounted, setSidebarMounted] = useState(!deferSecondaryBoot);
   useEffect(() => {
     if (!deferSecondaryBoot) setSidebarMounted(true);
@@ -1423,6 +1485,7 @@ function NormalApp() {
         id="app-sidebar"
         inert={drawerClosed}
         dockedInPanelGroup={dockedSidebarSplit}
+        railDocked={desktopRailActive}
         temporaryOpen={sidebarOpen && !wideDockedDesktop}
         className={dockedSidebarSplit ? 'app-sidebar !w-full' : `app-sidebar ${sidebarOpen ? 'open' : ''}`}
         activeSessionId={activeSessionId}
@@ -1455,7 +1518,7 @@ function NormalApp() {
         nextCursorBySpace={multiSpace.nextCursorBySpace}
         loadingMoreSpaces={multiSpace.loadingMoreSpaces}
         onLoadMoreSpaceSessions={multiSpace.loadMoreSpaceSessions}
-        hasMultipleSpaces={multiSpace.hasMultipleSpaces}
+        hasMultipleSpaces={effectiveHasMultipleSpaces}
         localSpaceKey={multiSpace.localSpaceKey}
         onRefreshRemoteSpace={multiSpace.refreshRemoteSpace}
         inboxTriage={inboxTriage}
@@ -1466,7 +1529,7 @@ function NormalApp() {
   );
 
   const stageNode = (
-    <div className="app-stage">
+    <div className={`app-stage ${desktopRailActive && !desktopSessionPanelOpen ? '!pl-[var(--kiki-stage-gap)]' : ''}`}>
       <ShellAppearanceSync />
       {backgroundReady ? <ShellCatalogSync /> : null}
       {wsStatus !== 'open' && !isSettingsRoute ? (
@@ -1537,6 +1600,18 @@ function NormalApp() {
             element={<SettingsPage onToggleSidebar={() => { setSidebarOpen((value) => !value); }} />}
           />
           <Route
+            path="/spaces"
+            element={
+              <SpacesOverviewPage
+                multiSpaceSources={multiSpace.sources}
+                healthBySpace={multiSpace.healthBySpace}
+                localSpaceKey={multiSpace.localSpaceKey}
+                onRefreshRemotes={multiSpace.refetchRemotes}
+                onToggleSidebar={() => { setSidebarOpen((value) => !value); }}
+              />
+            }
+          />
+          <Route
             path="/usage"
             element={<UsagePage onToggleSidebar={() => { setSidebarOpen((value) => !value); }} />}
           />
@@ -1547,6 +1622,10 @@ function NormalApp() {
                 sessions={globalSessions}
                 rooms={conversations.rooms}
                 workspaceOptions={workspaceOptions}
+                multiSpaceSources={multiSpace.sources}
+                healthBySpace={multiSpace.healthBySpace}
+                spaceScope={activeSpaceScope}
+                hasMultipleSpaces={effectiveHasMultipleSpaces}
                 onToggleSidebar={() => { setSidebarOpen((value) => !value); }}
               />
             }
@@ -1631,6 +1710,59 @@ function NormalApp() {
               path="rooms/:id"
               element={<SpaceViewState><RoomPage sessions={activePlaceSessions} onToggleSidebar={() => { setSidebarOpen((value) => !value); }} /></SpaceViewState>}
             />
+            <Route
+              path="activity"
+              element={
+                <ActivityPage
+                  sessions={activePlaceSessions}
+                  rooms={activePlaceRooms}
+                  workspaceOptions={activePlaceWorkspaces}
+                  onToggleSidebar={() => { setSidebarOpen((value) => !value); }}
+                />
+              }
+            />
+            <Route
+              path="usage"
+              element={<UsagePage onToggleSidebar={() => { setSidebarOpen((value) => !value); }} />}
+            />
+            <Route
+              path="capabilities"
+              element={<CapabilitiesPage onToggleSidebar={() => { setSidebarOpen((value) => !value); }} />}
+            />
+            <Route
+              path="cron"
+              element={
+                <CronPage
+                  sessions={activePlaceSessions}
+                  workspaceOptions={activePlaceWorkspaces}
+                  onNavigate={navigateInActivePlace}
+                  onToggleSidebar={() => { setSidebarOpen((value) => !value); }}
+                />
+              }
+            />
+            <Route
+              path="memory"
+              element={
+                <MemoryPage
+                  workspaceOptions={activePlaceWorkspaces}
+                  workspacesLoading={false}
+                  onNavigate={navigateInActivePlace}
+                  onToggleSidebar={() => { setSidebarOpen((value) => !value); }}
+                />
+              }
+            />
+            <Route
+              path="personas"
+              element={<PersonasPage onToggleSidebar={() => { setSidebarOpen((value) => !value); }} />}
+            />
+            <Route
+              path="archived"
+              element={<ArchivedSessionsPage onToggleSidebar={() => { setSidebarOpen((value) => !value); }} />}
+            />
+            <Route
+              path="settings/*"
+              element={<SettingsPage onToggleSidebar={() => { setSidebarOpen((value) => !value); }} />}
+            />
           </Route>
           {/* More specific than the `/s/:id/*` splat, so the tasks browser wins
               over SessionRouteView while the sidebar keeps the session active. */}
@@ -1663,6 +1795,17 @@ function NormalApp() {
         sessionReachable={isSessionReachable}
       >
       <div ref={setDrawerHostEl} className="flex h-full overflow-hidden bg-canvas">
+      {!drawerStage ? (
+        <AppRail
+          sessionPanelOpen={desktopSessionPanelOpen}
+          needsYouCount={inboxTriage.allSpacesInbox.needsYouCount}
+          unreadCount={Math.max(0, inboxTriage.allSpacesInbox.total - inboxTriage.allSpacesInbox.needsYouCount)}
+          multiSpaceSources={multiSpace.sources}
+          healthBySpace={multiSpace.healthBySpace}
+          hasMultipleSpaces={effectiveHasMultipleSpaces}
+          forceSingleSpaceFallback={forceSingleSpaceFallback}
+        />
+      ) : null}
       {dockedSidebarSplit ? (
         <Suspense
           fallback={(
@@ -1734,7 +1877,7 @@ function NormalApp() {
         </Drawer.Provider>
       ) : (
         <>
-          {sidebarNode}
+          {!desktopRailActive || desktopSessionPanelOpen ? sidebarNode : null}
           {stageNode}
         </>
       )}

@@ -67,9 +67,11 @@ function isAbortError(error: unknown): boolean {
 export interface SpaceScopeControlProps {
   /** Optional per-space health map from `useMultiSpaceSessions` for quiet stale/offline dot. */
   readonly healthBySpace?: ReadonlyMap<string, MultiSpaceHealth>;
+  /** When true, suppresses paired remote computer capsules for single-space fallback (`?singleSpace=1`). */
+  readonly singleSpaceFallback?: boolean;
 }
 
-export function SpaceScopeControl({ healthBySpace }: SpaceScopeControlProps = {}) {
+export function SpaceScopeControl({ healthBySpace, singleSpaceFallback = false }: SpaceScopeControlProps = {}) {
   const {
     client,
     localClient,
@@ -125,9 +127,11 @@ export function SpaceScopeControl({ healthBySpace }: SpaceScopeControlProps = {}
   const localServerHomeId = !inBrokeredScope ? meta?.server_home_id : undefined;
   const records = remoteConnections.data ?? [];
   // Self-loop guard: never display a pairing that loops back to this local server.
-  const remoteItems = records.filter(
-    (record) => hasGuiPurpose(record) && (localServerHomeId === undefined || record.target.homeId !== localServerHomeId),
-  );
+  const remoteItems = singleSpaceFallback
+    ? []
+    : records.filter(
+        (record) => hasGuiPurpose(record) && (localServerHomeId === undefined || record.target.homeId !== localServerHomeId),
+      );
   const items = spaces.data ?? [];
   const others = items.filter((item) => item.id !== MAIN_SPACE_ID);
   const localUnavailable = desktop && directoryClient === null;

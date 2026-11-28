@@ -84,13 +84,14 @@ export function currentSpaceId(): string {
 
 /** `GET /homes`. A server without the route yields an empty list (single-home). */
 export function useSpaces(client: KikiClient | null) {
+  const canListHomes = client !== null && typeof client.klient?.rest?.homes?.list === 'function';
   return useQuery({
-    queryKey: spaceKeys.list(client),
+    queryKey: spaceKeys.list(canListHomes ? client : null),
     queryFn: () => {
       if (client === null) throw new Error('The local space connection is not ready.');
       return homesApi(client).list();
     },
-    enabled: client !== null,
+    enabled: canListHomes,
     staleTime: 30_000,
     select: (data) => data.items as readonly SpaceListItem[],
   });

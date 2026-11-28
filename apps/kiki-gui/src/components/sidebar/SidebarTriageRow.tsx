@@ -16,6 +16,7 @@ import { useI18n } from '../../i18n';
 import type { LifeState } from '../../lib/motion';
 import { Icon } from '../icons';
 import { RelativeTime } from '../RelativeTime';
+import { SpaceStamp } from '../SpaceStamp';
 import { ThreadTitle } from '../ThreadTitle';
 import { SidebarRowDot, sidebarDotKindFromLife } from './SidebarRowSignal';
 import { SidebarSnoozePopover } from './SidebarSnoozePopover';
@@ -125,8 +126,6 @@ export function SidebarTriageRow({
   // Homogeneous `working` bucket already names the running state in its header;
   // only show per-row state words where rows carry heterogeneous states.
   const showStateWord = bucket !== 'working';
-  // Local rows never append "主空间"; only remote computer rows show their computer label.
-  const showRemoteComputerLabel = showSpaceLabel && item.isRemote && item.spaceName !== '';
   const stateToneClass = item.needsYou
     ? 'text-attention'
     : item.reason === 'failed' || item.reason === 'cancelled'
@@ -181,6 +180,17 @@ export function SidebarTriageRow({
             data-inbox-meta
             className="mt-0.5 flex min-w-0 items-center gap-1 text-[12px] leading-4 text-ink-faint"
           >
+            {showSpaceLabel ? (
+              <>
+                <SpaceStamp
+                  spaceName={item.spaceName !== '' ? item.spaceName : t('sidebar.space.thisComputer')}
+                  isRemote={item.isRemote}
+                  offline={spaceOffline}
+                  locale={locale}
+                />
+                <span aria-hidden>·</span>
+              </>
+            ) : null}
             {bucket === 'snoozed' && item.snoozedUntil !== undefined ? (
               <span className="shrink-0 tabular-nums text-ink-soft">
                 {t('sidebar.inbox.snoozeUntil', { time: formatClock(item.snoozedUntil, locale) })}
@@ -198,21 +208,6 @@ export function SidebarTriageRow({
               <>
                 <span aria-hidden>·</span>
                 <span className="min-w-0 truncate">{item.workspaceName}</span>
-              </>
-            ) : null}
-            {showRemoteComputerLabel ? (
-              <>
-                <span aria-hidden>·</span>
-                <span
-                  data-inbox-space-label
-                  title={spaceOffline ? t('sidebar.space.remoteOfflineTitle', { name: item.spaceName }) : item.spaceName}
-                  className="inline-flex min-w-0 shrink items-center gap-1 truncate text-ink-faint/90"
-                >
-                  {spaceOffline ? (
-                    <span aria-hidden className="h-1.5 w-1.5 shrink-0 rounded-full border border-ink-faint/75" />
-                  ) : null}
-                  <span className="truncate">{item.spaceName}</span>
-                </span>
               </>
             ) : null}
           </span>

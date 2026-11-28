@@ -58,7 +58,7 @@ export function useThreadTitleResolver(texts: readonly string[], sessions: reado
   const supplied = useMemo(() => new Map(sessions.map((session) => [session.id, session.title])), [sessions]);
   const idsKey = JSON.stringify([...new Set(texts.flatMap((text) => findThreadRefs(text).map((ref) => ref.sessionId)))].filter((id) => !supplied.has(id)));
   const ids = useMemo(() => JSON.parse(idsKey) as string[], [idsKey]);
-  const directory = useThreadRefDirectory(ids, fetchSession);
+  const directory = useThreadRefDirectory(ids, fetchSession, undefined, undefined, { requireCwd: false });
   return useCallback(
     (text: string) => resolveThreadTitle(text, (id) => supplied.get(id) ?? directory.lookup(id).session?.title),
     [directory, supplied],
@@ -88,7 +88,7 @@ export function useSessionNamesWithClient(
   );
   const key = ids.join('\n');
   const stableIds = useMemo(() => (key === '' ? [] : key.split('\n')), [key]);
-  const directory = useThreadRefDirectory(stableIds, fetchSession);
+  const directory = useThreadRefDirectory(stableIds, fetchSession, undefined, undefined, { requireCwd: false });
   return useCallback((sessionId: string): SessionNameEntry => {
     const session = directory.lookup(sessionId).session;
     if (session === undefined) return { title: undefined, known: false };
