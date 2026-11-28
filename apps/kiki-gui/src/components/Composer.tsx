@@ -79,6 +79,7 @@ import { errorText, issueText, type I18nKey, type I18nParams } from '@kiki/sessi
 import {
   composerEnterAction,
   catalogModelSupportsEffort,
+  modelThinkingEffortsForDisplay,
   normalizeSelectableModelAlias,
   projectedProfileModelState,
   projectedProfileModelRuleSource,
@@ -3581,7 +3582,7 @@ function ComposerFull({
           modelShortLabel={modelShortLabel}
           modelSource={modelSource}
           currentEffort={statusEffort}
-          efforts={externalExecution ? executorEfforts : efforts}
+          efforts={externalExecution ? executorEfforts : modelThinkingEffortsForDisplay(statusModel?.support_efforts ?? efforts, statusModel !== undefined && catalogModelSupportsEffort(statusModel, 'off'))}
           onChangeModel={(next) => {
             if (externalExecution) return writeExecutorModel(next);
             const state = projectedProfileModelState(modelProjection, models, next ?? selectionDefaultModel ?? serverDefaultModel, modelSelectionPosition);
@@ -3696,7 +3697,7 @@ function ComposerFull({
             if (state === 'blocked') return;
             return onChangeModel(next);
           }}
-          efforts={externalExecution ? executorEfforts : efforts}
+          efforts={externalExecution ? executorEfforts : modelThinkingEffortsForDisplay(statusModel?.support_efforts ?? efforts, statusModel !== undefined && catalogModelSupportsEffort(statusModel, 'off'))}
           effort={statusEffort}
           onChangeEffort={onChangeEffort}
           domainNote={modelDomainState === 'warning' ? t('selection.modelMenuWarning', { source: modelRuleSource }) : undefined}

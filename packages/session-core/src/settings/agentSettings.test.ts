@@ -18,6 +18,7 @@ import {
   resolveCatalogModel,
   resolveSelectedEffort,
   sortThinkingEffortsForDisplay,
+  modelThinkingEffortsForDisplay,
   shippedEntryForProfile,
   subagentDefaultTargetFromConfig,
   subagentDefaultTargetPatch,
@@ -35,6 +36,12 @@ const validDraft: SubagentGovernanceDraft = {
 };
 
 describe('thinking effort display order', () => {
+  it('adds Off only for eligible models with named effort levels', () => {
+    expect(modelThinkingEffortsForDisplay(['high', 'low'], true)).toEqual(['off', 'low', 'high']);
+    expect(modelThinkingEffortsForDisplay(['off', 'high'], false)).toEqual(['high']);
+    expect(modelThinkingEffortsForDisplay([], true)).toEqual([]);
+  });
+
   it('orders common tiers on a new array without changing fallback or explicit selection', () => {
     const raw = Object.freeze(['high', 'max', 'low', 'medium', 'xhigh']);
     expect(sortThinkingEffortsForDisplay(raw)).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);

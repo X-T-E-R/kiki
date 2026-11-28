@@ -5,7 +5,7 @@ import type { AgentReferenceCandidate, ExecutorModelCatalogResponse, FsSearchHit
 import type { SlashActionId, SlashItem } from '@kiki/session-core/commands';
 import type { ExecutionChoice } from '@kiki/session-core/composer';
 import type { I18nKey } from '@kiki/session-core/i18n';
-import { sortThinkingEffortsForDisplay, type ComposerModelSource } from '@kiki/session-core/settings';
+import { modelThinkingEffortsForDisplay, sortThinkingEffortsForDisplay, type ComposerModelSource } from '@kiki/session-core/settings';
 
 import { useI18n } from '../i18n';
 import { agentUnavailableReason, type AgentCandidateGroup } from '../lib/agentMentionCandidates';
@@ -737,12 +737,13 @@ export function ModelChip({
   readonly onChangeModel: (model: string | undefined) => void | Promise<void>;
   readonly efforts: readonly string[] | undefined;
   readonly effort: string | undefined;
-  readonly onChangeEffort: (effort: string) => void;
+  readonly onChangeEffort: (effort: string | undefined) => void;
 }) {
   const { t } = useI18n();
   const navigate = useNavigate();
-  const displayEfforts = sortThinkingEffortsForDisplay(efforts ?? []);
-  const showEffort = displayEfforts.length > 0 && effort !== undefined;
+  const displayEfforts = modelThinkingEffortsForDisplay(efforts, efforts?.includes('off') === true);
+  const showEffort = displayEfforts.length > 0;
+  const showEffortLabel = effort !== undefined && displayEfforts.includes(effort);
   const sourceTitle = t('composer.modelTitle', { source: t(`composer.modelProvenance.${modelSource}`) });
   const servingEngine = executorLabel ?? engineLabel;
   const baseTitle = servingEngine !== undefined
@@ -796,12 +797,12 @@ export function ModelChip({
       buttonClassName={`${STATUS_SEGMENT_CLASS} max-w-full ${
         modelSource === 'override' ? STATUS_SEGMENT_SET : ''
       } disabled:cursor-not-allowed disabled:opacity-60`}
-      triggerIcon={<EffortGauge efforts={displayEfforts} effort={showEffort ? effort : undefined} />}
+      triggerIcon={<EffortGauge efforts={displayEfforts} effort={showEffortLabel ? effort : undefined} />}
       triggerLabel={shortLabel}
       triggerSuffix={
         showEffort || domainNote !== undefined ? (
           <>
-            {showEffort && effort !== undefined ? (
+            {showEffortLabel && effort !== undefined ? (
               <>
                 <span aria-hidden className="shrink-0 text-ink-faint/60 @max-[24rem]/toolbar:hidden">·</span>
                 <span data-effort-label className="shrink-0 text-ink-faint @max-[24rem]/toolbar:hidden">
@@ -846,7 +847,8 @@ export function ModelChip({
               aria-label={t('composer.effortTitle')}
               className="ml-auto flex items-center gap-0.5 rounded-md bg-paper p-0.5"
             >
-              {displayEfforts.map((level) => (
+              <button type="button" role="radio" aria-checked={effort === undefined} data-effort="" disabled={disabled} onClick={() => { onChangeEffort(undefined); }} className="rounded-[5px] px-2 py-0.5 text-[12px] text-ink-soft">{t('composer.execution.defaultEffort')}</button>
+            {displayEfforts.map((level) => (
                 <button
                   key={level}
                   type="button"

@@ -23,6 +23,8 @@ import {
 } from '@kiki/session-core/composer';
 import type { I18nKey } from '@kiki/session-core/i18n';
 import {
+  catalogModelSupportsEffort,
+  modelThinkingEffortsForDisplay,
   resolveCatalogModel,
   sortThinkingEffortsForDisplay,
   type ComposerModelSource,
@@ -95,7 +97,7 @@ export interface ExecutionSelectProps {
   readonly currentEffort?: string;
   readonly efforts?: readonly string[];
   readonly onChangeModel?: (model: string | undefined) => void | Promise<void>;
-  readonly onChangeEffort?: (effort: string) => void;
+  readonly onChangeEffort?: (effort: string | undefined) => void;
   readonly onCancelPending?: () => void;
   readonly executorResponse?: ExecutorModelCatalogResponse;
   readonly modelThinkingLevels?: Readonly<Record<string, readonly string[]>>;
@@ -256,11 +258,12 @@ export function ExecutionSelect({
 
   const displayEfforts = useMemo((): readonly string[] => {
     if (isNative) {
-      const modelEfforts = resolvedCurrentModel?.support_efforts;
-      if (modelEfforts !== undefined) {
-        return sortThinkingEffortsForDisplay(modelEfforts);
-      }
-      return sortThinkingEffortsForDisplay(efforts ?? []);
+      return resolvedCurrentModel === undefined
+        ? sortThinkingEffortsForDisplay(efforts ?? [])
+        : modelThinkingEffortsForDisplay(
+          resolvedCurrentModel.support_efforts ?? efforts,
+          catalogModelSupportsEffort(resolvedCurrentModel, 'off'),
+        );
     }
     return executorEffortLevels;
   }, [isNative, resolvedCurrentModel, efforts, executorEffortLevels]);
@@ -316,8 +319,9 @@ export function ExecutionSelect({
       return;
     }
     const m = (models ?? []).find((item) => item.id === modelId);
-    const nextEfforts = m?.support_efforts ?? [];
-    const nextEffort = (currentEffort && nextEfforts.includes(currentEffort)) ? currentEffort : undefined;
+    const nextEffort = currentEffort && m !== undefined && (currentEffort === 'off'
+      ? catalogModelSupportsEffort(m, 'off')
+      : m.support_efforts?.includes(currentEffort)) ? currentEffort : undefined;
     onChange({
       ...choice,
       external_connection_id: undefined,
@@ -358,7 +362,7 @@ export function ExecutionSelect({
     if (!isNative) setPickedEffort(effortVal ?? null);
     // Effort keeps the current binding. Publishing an execution choice here
     // would confirm a new context and can clear a bare external engine's persona.
-    onChangeEffort?.(effortVal ?? '');
+    onChangeEffort?.(isNative ? effortVal : effortVal ?? '');
   }, [isNative, onChangeEffort]);
 
   const pickerValue = isExternalClient

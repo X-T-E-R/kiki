@@ -102,6 +102,7 @@ export const composerZh = {
   'composer.contextMenuAria': '输入操作',
   'composer.contextTrayAria': '已附加到此消息',
   'composer.continuing': '另有 {count} 项继续运行',
+  'composer.effort.off': '关闭',
   'composer.effort.high': '高',
   'composer.effort.low': '低',
   'composer.effort.max': '最高',

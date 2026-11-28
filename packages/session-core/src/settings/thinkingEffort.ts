@@ -10,3 +10,12 @@ export function sortThinkingEffortsForDisplay(efforts: readonly string[]): strin
   let index = 0;
   return efforts.map((effort) => THINKING_EFFORT_DISPLAY_RANK.has(effort) ? ranked[index++]! : effort);
 }
+
+export function modelThinkingEffortsForDisplay(
+  efforts: readonly string[] | undefined,
+  allowThinkingOff: boolean,
+): string[] {
+  if (efforts === undefined || efforts.length === 0) return [];
+  const displayEfforts = sortThinkingEffortsForDisplay(efforts.filter((effort) => effort !== 'off'));
+  return allowThinkingOff && displayEfforts.length > 0 ? ['off', ...displayEfforts] : displayEfforts;
+}

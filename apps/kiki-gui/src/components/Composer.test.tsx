@@ -2009,6 +2009,16 @@ describe('Composer goal mode', () => {
 });
 
 describe('Composer model chip', () => {
+  it('offers Off only when the native model can disable thinking and exposes the default selection', async () => {
+    listModels.mockResolvedValue({ items: [{ id: 'fixture/think', remote_id: 'think', provider_id: 'fixture', max_context_size: 1000, support_efforts: ['low', 'high'], capabilities: ['thinking'] }] });
+    const onChangeEffort = vi.fn();
+    const { container } = await renderComposer({ model: 'fixture/think', effort: 'off', onChangeEffort });
+    await click(container.querySelector('#composer-model-select')!);
+    expect(container.querySelector('[data-effort="off"]')?.getAttribute('aria-checked')).toBe('true');
+    await click(container.querySelector('[data-effort=""]')!);
+    expect(onChangeEffort).toHaveBeenCalledWith(undefined);
+  });
+
   const catalog = {
     items: [
       { id: 'fixture/kiki-pro', provider_id: 'fixture', remote_id: 'kiki-pro', display_name: 'Kiki Pro', max_context_size: 128000 },
@@ -2074,7 +2084,7 @@ describe('Composer model chip', () => {
     expect(trigger.querySelector('[data-effort-label]')?.textContent).toBe('High');
     await click(trigger);
     expect([...container.querySelectorAll('[data-effort]')].map((node) => node.getAttribute('data-effort')))
-      .toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+      .toEqual(['', 'off', 'low', 'medium', 'high', 'xhigh', 'max']);
     expect(container.querySelector('[data-effort="high"]')?.getAttribute('aria-checked')).toBe('true');
     expect(onChangeEffort).not.toHaveBeenCalled();
     expect(efforts).toEqual(['high', 'max', 'low', 'medium', 'xhigh']);
@@ -2088,7 +2098,7 @@ describe('Composer model chip', () => {
     const { container } = await renderComposer({ model: 'fixture/kiki-pro', efforts, effort: 'Vendor-ULTRA' });
     await click(container.querySelector('#composer-model-select')!);
     expect([...container.querySelectorAll('[data-effort]')].map((node) => node.getAttribute('data-effort')))
-      .toEqual(['low', 'Vendor-ULTRA', 'high', 'Vendor-Fast', 'max']);
+      .toEqual(['', 'off', 'low', 'Vendor-ULTRA', 'high', 'Vendor-Fast', 'max']);
     expect(container.querySelector('[data-effort="Vendor-ULTRA"]')?.getAttribute('aria-checked')).toBe('true');
     expect(container.querySelector('[data-effort="Vendor-ULTRA"]')?.textContent).toContain('Vendor-ULTRA');
   });
@@ -4086,7 +4096,7 @@ describe('Composer restored selection diagnostics', () => {
     const selected = container.querySelector<HTMLButtonElement>('[data-execution-effort="medium"]')!;
     expect(selected.getAttribute('aria-checked')).toBe('true');
     await click(container.querySelector('[data-execution-effort=""]')!);
-    expect(onChangeEffort).toHaveBeenLastCalledWith('');
+    expect(onChangeEffort).toHaveBeenLastCalledWith(undefined);
     expect(onChangeExecution).not.toHaveBeenCalled();
   });
 
