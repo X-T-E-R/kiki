@@ -70,6 +70,7 @@ import {
 } from '#/main/trayService';
 import {
   isAllowedRendererNavigation,
+  isAllowedRendererPermission,
   resolveWindowBackgroundColor,
   shouldBlockRendererAccelerator,
   tryValidateExternalForNavigation,
@@ -299,11 +300,21 @@ if (!singleInstanceLock) {
 
   const hardenSession = (): void => {
     const defaultSession = session.defaultSession;
-    defaultSession.setPermissionCheckHandler((_webContents, permission) => {
-      return permission === 'clipboard-sanitized-write' || permission === 'notifications';
+    const trustedOrigins = (): readonly (string | null | undefined)[] => [
+      devRendererOrigin,
+      daemon.currentConnection?.url,
+    ];
+    defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin, details) => {
+      const origin = requestingOrigin || details?.securityOrigin || webContents?.getURL();
+      return isAllowedRendererPermission(permission, origin, trustedOrigins());
     });
-    defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
-      callback(permission === 'clipboard-sanitized-write' || permission === 'notifications');
+    defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
+      const securityOrigin =
+        'securityOrigin' in details && typeof details.securityOrigin === 'string' && details.securityOrigin !== ''
+          ? details.securityOrigin
+          : undefined;
+      const origin = securityOrigin || details.requestingUrl || webContents.getURL();
+      callback(isAllowedRendererPermission(permission, origin, trustedOrigins()));
     });
   };
 

@@ -28,9 +28,8 @@ import { useI18n } from '../i18n';
 import { androidBridge, hasAndroidBridge } from '../lib/androidBridge';
 import { composerInputElement, type ComposerInputHandle } from '../lib/composerInput';
 import { copyTextToClipboard } from '../lib/clipboard';
-import { isCoarsePointer } from '../lib/layoutHooks';
 import { runToastAction } from '../lib/toasts';
-import { pastedMediaType } from '@kiki/session-core/composer';
+import { isCoarsePointer, pastedMediaType } from '@kiki/session-core/composer';
 import { MiniContextMenu, type MiniMenuEntry } from './MiniContextMenu';
 
 /** Whether the async Clipboard read API is present (secure context). */
@@ -40,6 +39,46 @@ export function clipboardReadSupported(): boolean {
     typeof (navigator.clipboard?.readText) === 'function' &&
     typeof (navigator.clipboard?.writeText) === 'function'
   );
+}
+
+/** Offscreen execCommand('paste') fallback that never mutates the live editor value directly. */
+function readClipboardViaExecCommand(): string {
+  if (typeof document === 'undefined' || document.body === null) return '';
+  const previousActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const area = document.createElement('textarea');
+  area.setAttribute('aria-hidden', 'true');
+  area.tabIndex = -1;
+  area.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none;';
+  document.body.append(area);
+  try {
+    area.focus({ preventScroll: true });
+    const ok = document.execCommand('paste');
+    return ok ? area.value : '';
+  } catch {
+    return '';
+  } finally {
+    area.remove();
+    if (previousActive !== null && previousActive.isConnected) {
+      previousActive.focus({ preventScroll: true });
+    }
+  }
+}
+
+/** Shared plain-text clipboard reader used by ComposerContextMenu and EditableInputContextMenu. */
+export async function readPlainTextFromClipboard(): Promise<string> {
+  if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.readText === 'function') {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (typeof text === 'string') return text;
+    } catch {
+      // Denied or missing transient activation — fall through to bridge / execCommand.
+    }
+  }
+  if (hasAndroidBridge()) {
+    const bridged = await androidBridge.readClipboard();
+    if (bridged !== null) return bridged;
+  }
+  return readClipboardViaExecCommand();
 }
 
 interface MenuAnchor {
@@ -76,18 +115,31 @@ export function useComposerContextMenu({
 
   const closeMenu = useCallback(() => { setAnchor(null); }, []);
 
-  const [clipboardOk, setClipboardOk] = useState(false);
+  const [clipboardOk, setClipboardOk] = useState(() => clipboardReadSupported());
   useEffect(() => {
-    // Resolved after mount so SSR (none here) and the first client render agree.
     setClipboardOk(clipboardReadSupported());
   }, []);
 
-  // Right-click on the textarea fires a window blur as focus moves toward the
-  // native menu path; scroll/resize/blur all retire the surface (the shared
-  // MiniContextMenu keeps outside-pointer, Escape and viewport clamp).
+  // Dismiss only when the editor itself scrolls, the viewport resizes, or the
+  // window loses focus — never when a sibling transcript auto-scrolls during streaming.
   useEffect(() => {
     if (anchor === null) return;
-    const onScroll = () => { closeMenu(); };
+    const onScroll = (event: Event) => {
+      const target = event.target;
+      const el = textareaRef.current;
+      const editorEl = el !== null ? composerInputElement(el) : null;
+      if (
+        target !== window &&
+        target !== document &&
+        target instanceof Node &&
+        editorEl !== null &&
+        !target.contains(editorEl) &&
+        !editorEl.contains(target)
+      ) {
+        return;
+      }
+      closeMenu();
+    };
     const onResize = () => { closeMenu(); };
     const onBlur = () => { closeMenu(); };
     window.addEventListener('scroll', onScroll, true);
@@ -98,49 +150,51 @@ export function useComposerContextMenu({
       window.removeEventListener('resize', onResize);
       window.removeEventListener('blur', onBlur);
     };
-  }, [anchor, closeMenu]);
+  }, [anchor, closeMenu, textareaRef]);
 
   /** Re-pin the captured selection and focus so browser/execCommand act on the
    * range the user right-clicked (async clipboard reads can shift focus). */
-  const restoreSelection = useCallback((): ComposerInputHandle | HTMLTextAreaElement | null => {
+  const restoreSelection = useCallback((captured: MenuAnchor | null = anchor): ComposerInputHandle | HTMLTextAreaElement | null => {
     const el = textareaRef.current;
-    if (el === null || anchor === null) return null;
+    if (el === null || captured === null) return null;
     el.focus({ preventScroll: true });
     try {
-      el.setSelectionRange(anchor.start, anchor.end);
+      el.setSelectionRange(captured.start, captured.end);
     } catch {
       // Selection API unsupported; the browser caret still anchors the op.
     }
     return el;
   }, [textareaRef, anchor]);
 
-  const replaceRange = useCallback(() => {
+  const removeCapturedRange = useCallback((captured: MenuAnchor, expectedText: string) => {
     const el = textareaRef.current;
-    if (el === null || anchor === null) return false;
-    // setRangeText by itself does not fire an input event — dispatch one so the
-    // controlled textarea's React onChange climbs back into the parent.
-    el.setRangeText('');
+    if (el === null || el.disabled) return false;
+    if (el.value.slice(captured.start, captured.end) !== expectedText) return false;
+    // setRangeText by itself does not fire an input event on raw HTMLTextAreaElement —
+    // dispatch one so controlled React onChange climbs back into the parent.
+    el.setRangeText('', captured.start, captured.end, 'start');
     if (el instanceof HTMLTextAreaElement) el.dispatchEvent(new Event('input', { bubbles: true }));
     return true;
-  }, [textareaRef, anchor]);
+  }, [textareaRef]);
 
   /**
    * Rich read: image items become files, the first text/plain item the text.
    * Null when the engine has no `read()` or refuses it (caller falls back).
    */
-  const readClipboardItems = async (): Promise<{ text: string; files: File[] } | null> => {
-    if (typeof navigator.clipboard?.read !== 'function') return null;
+  const readClipboardItems = useCallback(async (): Promise<{ text: string; files: File[] } | null> => {
+    if (typeof navigator === 'undefined' || typeof navigator.clipboard?.read !== 'function') return null;
     try {
       const items = await navigator.clipboard.read();
       const files: File[] = [];
       let text = '';
       for (const item of items) {
+        const hasPlainText = item.types.includes('text/plain');
         const mediaType = item.types.find((type) => pastedMediaType({ name: '', type }) !== null);
         if (mediaType !== undefined) {
           const blob = await item.getType(mediaType);
           const ext = mediaType.split('/')[1]?.replace('jpeg', 'jpg').replace(/\+.*$/, '') ?? 'bin';
           files.push(new File([blob], `${mediaType.split('/')[0]}.${ext}`, { type: mediaType }));
-        } else {
+        } else if (!hasPlainText) {
           const fileType = item.types.find((type) => !type.startsWith('text/'));
           if (fileType !== undefined) {
             // Metadata-only sentinel: Composer explains the missing path,
@@ -148,51 +202,27 @@ export function useComposerContextMenu({
             files.push(new File([], 'clipboard-file', { type: fileType }));
           }
         }
-        if (text === '' && item.types.includes('text/plain')) {
-          text = await (await item.getType('text/plain')).text();
+        if (text === '' && hasPlainText) {
+          try {
+            text = await (await item.getType('text/plain')).text();
+          } catch {
+            // Fall back to readText below if getType('text/plain') fails.
+          }
         }
       }
       return { text, files };
     } catch {
       return null;
     }
-  };
+  }, []);
 
-  const readClipboard = async (): Promise<string> => {
-    if (typeof navigator.clipboard?.readText === 'function') {
-      try {
-        return (await navigator.clipboard.readText()) ?? '';
-      } catch {
-        // denied / no activation — fall through to the native command.
-      }
+  const readClipboardContent = useCallback(async (): Promise<{ text: string; files: File[] }> => {
+    const rich = await readClipboardItems();
+    if (rich !== null && (rich.text !== '' || rich.files.length > 0)) {
+      return rich;
     }
-    if (hasAndroidBridge()) {
-      const bridged = await androidBridge.readClipboard();
-      if (bridged !== null) return bridged;
-    }
-    return fallbackReadClipboard();
-  };
-
-  /** Exec-command fallback: `paste` writes into the currently-selected range. */
-  const fallbackReadClipboard = (): string => {
-    const el = textareaRef.current;
-    if (el === null) return '';
-    const before = el.value;
-    let ok = false;
-    try {
-      ok = document.execCommand('paste');
-    } catch {
-      ok = false;
-    }
-    // execCommand paste is synchronous: success deselects too, so commit to
-    // React immediately. A failed fallback leaves the value untouched.
-    if (ok) {
-      const next = el.value;
-      onChange(next);
-      return next.slice(before.length);
-    }
-    return '';
-  };
+    return { text: await readPlainTextFromClipboard(), files: [] };
+  }, [readClipboardItems]);
 
   const handleCopy = useCallback(() => {
     const el = textareaRef.current;
@@ -204,30 +234,34 @@ export function useComposerContextMenu({
   }, [textareaRef, anchor, closeMenu, t]);
 
   const handleCut = useCallback(() => {
-    const el = restoreSelection();
-    if (el === null || anchor === null || !anchor.hasSelection) {
+    const captured = anchor;
+    const el = restoreSelection(captured);
+    if (el === null || captured === null || !captured.hasSelection) {
       closeMenu();
       return;
     }
-    const text = el.value.slice(anchor.start, anchor.end);
+    const text = el.value.slice(captured.start, captured.end);
     runToastAction(t('contextMenu.cut'), async () => {
       await copyTextToClipboard(text);
-      replaceRange();
+      removeCapturedRange(captured, text);
     });
     closeMenu();
-  }, [restoreSelection, replaceRange, anchor, closeMenu, t]);
+  }, [restoreSelection, removeCapturedRange, anchor, closeMenu, t]);
 
   const handlePaste = useCallback(async () => {
-    if (anchor === null) return;
+    const captured = anchor;
+    if (captured === null) return;
     if (onPasteContent !== undefined) {
-      if (restoreSelection() === null) return;
+      if (restoreSelection(captured) === null) return;
       closeMenu();
-      await onPasteContent(async () => (await readClipboardItems()) ?? { text: await readClipboard(), files: [] });
+      await onPasteContent(readClipboardContent);
       return;
     }
     const rich = onPasteFiles !== undefined ? await readClipboardItems() : null;
-    const text = rich !== null ? rich.text : await readClipboard();
-    const el = restoreSelection();
+    const text = rich !== null && (rich.text !== '' || rich.files.length > 0)
+      ? rich.text
+      : await readPlainTextFromClipboard();
+    const el = restoreSelection(captured);
     if (el === null) {
       closeMenu();
       return;
@@ -239,12 +273,12 @@ export function useComposerContextMenu({
       } else {
         // Insert around the pinned range; the input event keeps the textarea
         // controlled and `onChange` climbs back into the parent.
-        el.setRangeText(text, anchor.start, anchor.end, 'end');
+        el.setRangeText(text, captured.start, captured.end, 'end');
         if (el instanceof HTMLTextAreaElement) el.dispatchEvent(new Event('input', { bubbles: true }));
       }
     }
     closeMenu();
-  }, [anchor, closeMenu, readClipboard, readClipboardItems, restoreSelection, onPastePlainText, onPasteFiles, onPasteContent]);
+  }, [anchor, closeMenu, readClipboardContent, readClipboardItems, restoreSelection, onPastePlainText, onPasteFiles, onPasteContent]);
 
   const handleSelectAll = useCallback(() => {
     const el = restoreSelection();
@@ -255,17 +289,21 @@ export function useComposerContextMenu({
   const onContextMenu = (event: MouseEvent<HTMLElement>) => {
     // Without the clipboard API the native menu is the only working Paste —
     // let it through instead of showing a menu whose paste can do nothing.
-    if (!clipboardOk) return;
+    if (!clipboardOk && !clipboardReadSupported()) return;
     // Touch reaches this through a long-press, where the platform's own
     // selection handles and Cut/Copy/Paste bar are the editing surface; a
     // pointer-anchored desktop menu in their place takes both away.
     if (isCoarsePointer()) return;
     // The card's blank chrome routes here too; the menu always acts on the
-    // textarea. Controls inside the card keep their own (native) menu.
+    // composer editor. Controls inside the card keep their own menu.
     const el = textareaRef.current;
     if (el === null || el.disabled) return;
     const target = event.target as HTMLElement;
-    if (target !== composerInputElement(el) && target.closest('button, a, input, [role="menu"], [role="dialog"], [role="listbox"]') !== null) return;
+    const editorEl = composerInputElement(el);
+    if (!editorEl.contains(target)) {
+      const interactive = target.closest('button, a, input, [role="menu"], [role="dialog"], [role="listbox"]');
+      if (interactive !== null && event.currentTarget.contains(interactive)) return;
+    }
     event.preventDefault();
     const start = el.selectionStart ?? 0;
     const end = el.selectionEnd ?? 0;

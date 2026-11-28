@@ -27,6 +27,7 @@ export type MiniMenuEntry =
       readonly label: string;
       readonly danger?: boolean;
       readonly disabled?: boolean;
+      readonly dataAttrs?: Readonly<Record<`data-${string}`, string>>;
       readonly run: () => void | Promise<void>;
     }
   | { readonly separator: true };
@@ -72,8 +73,9 @@ export function menuItems(entries: readonly MiniMenuEntry[], onClose: () => void
         type="button"
         role="menuitem"
         {...{ [itemDataAttribute]: entry.key }}
+        {...entry.dataAttrs}
         disabled={entry.disabled}
-        className={`w-full rounded-md px-3 py-1.5 text-left text-[12px] transition-colors hover:bg-paper focus-visible:bg-paper disabled:pointer-events-none disabled:opacity-45 ${
+        className={`w-full rounded-md px-3 py-1.5 text-left text-[12px] font-normal transition-colors hover:bg-paper focus-visible:bg-paper disabled:pointer-events-none disabled:opacity-45 ${
           entry.danger === true ? 'text-ink hover:text-danger' : 'text-ink'
         }`}
         onClick={() => {

@@ -5,14 +5,17 @@ import { describe, expect, it } from 'vitest';
 import {
   addAnnotation,
   addQuote,
+  blockSourceAnchor,
   buildAnnotationBlock,
   buildAnnotationsPrefix,
   buildQuotePrefix,
   canonicalSelectionText,
+  isCoarsePointer,
   removeAnnotation,
   removeQuote,
   selectionAnchorRect,
   selectionCarryoverPresentation,
+  selectionQuotableTextWithin,
   selectionTextWithin,
   selectionSourceAnchor,
   sourceTextVersion,
@@ -376,6 +379,111 @@ describe('source selection anchors', () => {
       expect(selectionSourceAnchor(selection)).toBeNull();
     } finally {
       container.remove();
+    }
+  });
+
+  it('tolerates triple-click / drag boundary drift onto outer wrappers or next sibling offset 0', () => {
+    const container = document.createElement('div');
+    container.innerHTML =
+      '<div class="row"><div data-source-block-id="msg-1" data-source-version="v1"><p>First paragraph text</p></div></div>' +
+      '<div class="row"><div data-source-block-id="msg-2" data-source-version="v2"><p>Second paragraph text</p></div></div>';
+    document.body.append(container);
+    try {
+      const p1Text = container.querySelector('[data-source-block-id="msg-1"] p')!.firstChild!;
+      const p2Text = container.querySelector('[data-source-block-id="msg-2"] p')!.firstChild!;
+      const selection = window.getSelection()!;
+      const range = document.createRange();
+      range.setStart(p1Text, 0);
+      range.setEnd(p2Text, 0);
+      selection.removeAllRanges();
+      selection.addRange(range);
+
+      expect(selectionQuotableTextWithin(container, selection)).toBe('First paragraph text');
+      expect(selectionSourceAnchor(selection)).toEqual({
+        blockId: 'msg-1',
+        version: 'v1',
+        start: 0,
+        end: canonicalSelectionText('First paragraph text').length,
+        text: canonicalSelectionText('First paragraph text'),
+      });
+      expect(blockSourceAnchor(container.querySelector<HTMLElement>('[data-source-block-id="msg-1"]')!)).toEqual({
+        blockId: 'msg-1',
+        version: 'v1',
+        start: 0,
+        end: canonicalSelectionText('First paragraph text').length,
+        text: canonicalSelectionText('First paragraph text'),
+      });
+    } finally {
+      container.remove();
+    }
+  });
+
+  it('allows multi-block and streaming-prose selections while still rejecting system reminders and folds', () => {
+    const container = document.createElement('div');
+    container.innerHTML =
+      '<div data-source-block-id="msg-1" data-source-version="v1"><p>First block</p></div>' +
+      '<div data-source-block-id="msg-2" data-source-version="v2"><p>Second block</p></div>' +
+      '<div data-assistant-prose><p>Streaming answer without block id</p></div>' +
+      '<div data-system-reminder><p>Internal reminder</p></div>' +
+      '<div data-history-fold><p>Folded step</p></div>';
+    document.body.append(container);
+    try {
+      const selection = window.getSelection()!;
+
+      const multiRange = document.createRange();
+      multiRange.setStart(container.querySelector('[data-source-block-id="msg-1"] p')!.firstChild!, 0);
+      multiRange.setEnd(container.querySelector('[data-source-block-id="msg-2"] p')!.firstChild!, 6);
+      selection.removeAllRanges();
+      selection.addRange(multiRange);
+      expect(selectionQuotableTextWithin(container, selection)).toBe('First blockSecond');
+      expect(selectionSourceAnchor(selection)).toBeNull();
+
+      selectText(container.querySelector('[data-assistant-prose] p')!);
+      expect(selectionQuotableTextWithin(container, selection)).toBe('Streaming answer without block id');
+
+      selectText(container.querySelector('[data-system-reminder] p')!);
+      expect(selectionQuotableTextWithin(container, selection)).toBeNull();
+
+      selectText(container.querySelector('[data-history-fold] p')!);
+      expect(selectionQuotableTextWithin(container, selection)).toBeNull();
+    } finally {
+      container.remove();
+    }
+  });
+
+  it('treats hybrid touch+mouse devices as non-coarse even when ontouchstart exists', () => {
+    const originalMatchMedia = window.matchMedia;
+    const hadOntouchstart = 'ontouchstart' in window;
+    try {
+      Object.defineProperty(window, 'ontouchstart', { configurable: true, value: null });
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        value: (query: string) => ({
+          matches: query === '(any-pointer: fine)',
+        }),
+      });
+      expect(isCoarsePointer()).toBe(false);
+
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        value: (query: string) => ({
+          matches: query === '(pointer: coarse)' || query === '(any-pointer: fine)',
+        }),
+      });
+      expect(isCoarsePointer()).toBe(false);
+
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        value: (query: string) => ({
+          matches: query === '(pointer: coarse)',
+        }),
+      });
+      expect(isCoarsePointer()).toBe(true);
+    } finally {
+      Object.defineProperty(window, 'matchMedia', { configurable: true, value: originalMatchMedia });
+      if (!hadOntouchstart) {
+        delete (window as unknown as Record<string, unknown>)['ontouchstart'];
+      }
     }
   });
 });

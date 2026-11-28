@@ -8,7 +8,7 @@
  * explicit `删除` + `保存` actions).
  */
 
-import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useEffect, useImperativeHandle, useMemo, useRef, useState, type RefObject } from 'react';
 import { Popover } from '@base-ui/react/popover';
 
 import {
@@ -24,11 +24,18 @@ import { unzoomedRect, unzoomedViewport } from '../lib/uiZoom';
 import { AnnotationEditorPopover, type AnnotationAnchorRect } from './AnnotationPopover';
 import { Icon } from './icons';
 
-type Target = {
+export interface SelectionAnnotationLaunchTarget {
   readonly text: string;
   readonly source: SelectionSourceAnchor | null;
   readonly anchor: AnnotationAnchorRect;
-};
+}
+
+export interface SelectionQuoteHandle {
+  readonly openAnnotation: (target: SelectionAnnotationLaunchTarget) => void;
+  readonly dismissPill: () => void;
+}
+
+type Target = SelectionAnnotationLaunchTarget;
 type Mode = 'actions' | 'annotate';
 
 const ANNOTATE_POPUP_ATTRS = {
@@ -41,16 +48,18 @@ export function SelectionQuoteButton({
   onAnnotate,
   onUpdateAnnotation,
   onRemoveAnnotation,
+  actionRef,
 }: {
-  /** The transcript container; a selection must live fully inside it. */
+  /** The transcript container; selections inside it surface the annotate entry. */
   containerRef: RefObject<HTMLElement | null>;
   /** Create the item immediately and return its stable id for comment updates. */
   onAnnotate: (text: string, comment: string, source?: SelectionSourceAnchor | null) => string;
   onUpdateAnnotation: (id: string, comment: string) => void;
   onRemoveAnnotation?: (id: string) => void;
+  /** Imperative bridge so TimelineContextMenu shares the single AnnotationEditorPopover flow. */
+  actionRef?: RefObject<SelectionQuoteHandle | null>;
 }) {
   const { t } = useI18n();
-  const [coarse] = useState(() => isCoarsePointer());
   const [target, setTarget] = useState<Target | null>(null);
   const [visible, setVisible] = useState(false);
   const [mode, setMode] = useState<Mode>('actions');
@@ -63,6 +72,9 @@ export function SelectionQuoteButton({
   const annotationIdRef = useRef<string | null>(null);
   const anchorRangeRef = useRef<Range | null>(null);
   const pillPopupRef = useRef<HTMLDivElement | null>(null);
+  const lastPointerTypeRef = useRef<string | null>(null);
+  const onAnnotateRef = useRef(onAnnotate);
+  onAnnotateRef.current = onAnnotate;
 
   const close = () => {
     setVisible(false);
@@ -76,8 +88,30 @@ export function SelectionQuoteButton({
   const closeRef = useRef(close);
   closeRef.current = close;
 
+  useImperativeHandle(
+    actionRef,
+    () => ({
+      openAnnotation: (launch) => {
+        const selection = typeof window !== 'undefined' ? window.getSelection() : null;
+        anchorRangeRef.current =
+          selection !== null && selection.rangeCount > 0 ? selection.getRangeAt(0).cloneRange() : null;
+        const id = onAnnotateRef.current(launch.text, '', launch.source);
+        annotationIdRef.current = id;
+        lastSyncedCommentRef.current = '';
+        setTarget(launch);
+        setComment('');
+        setMode('annotate');
+        setVisible(true);
+        selection?.removeAllRanges();
+      },
+      dismissPill: () => {
+        if (modeRef.current !== 'annotate') closeRef.current();
+      },
+    }),
+    [],
+  );
+
   useEffect(() => {
-    if (coarse) return;
     const evaluate = () => {
       if (modeRef.current === 'annotate') return;
       const container = containerRef.current;
@@ -148,7 +182,34 @@ export function SelectionQuoteButton({
       }
     };
 
-    const onMouseUp = () => { evaluate(); };
+    const onPointerDown = (event: PointerEvent) => {
+      lastPointerTypeRef.current = event.pointerType;
+    };
+    const onPointerUp = (event: PointerEvent) => {
+      lastPointerTypeRef.current = event.pointerType;
+      if (event.pointerType === 'touch') return;
+      if (event.button === 2) return;
+      evaluate();
+    };
+    const onMouseUp = (event: MouseEvent) => {
+      if (event.button === 2) return;
+      const pointerType = lastPointerTypeRef.current;
+      if (pointerType === 'touch') return;
+      if (pointerType === null && isCoarsePointer()) return;
+      evaluate();
+    };
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (modeRef.current === 'annotate') return;
+      if (
+        !event.shiftKey &&
+        event.key !== 'Shift' &&
+        !(event.key.toLowerCase() === 'a' && (event.ctrlKey || event.metaKey))
+      ) {
+        return;
+      }
+      if (lastPointerTypeRef.current === 'touch' && isCoarsePointer()) return;
+      evaluate();
+    };
     const onSelectionChange = () => {
       if (modeRef.current === 'annotate') return;
       const selection = window.getSelection();
@@ -191,21 +252,27 @@ export function SelectionQuoteButton({
       if (modeRef.current === 'annotate') refreshAnnotateAnchor();
       else if (targetRef.current !== null) closeRef.current();
     };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('pointerup', onPointerUp);
     document.addEventListener('mouseup', onMouseUp);
+    document.addEventListener('keyup', onKeyUp);
     document.addEventListener('selectionchange', onSelectionChange);
     document.addEventListener('mousedown', onMouseDown);
     window.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('scroll', onScroll, true);
     window.addEventListener('resize', onResize);
     return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('pointerup', onPointerUp);
       document.removeEventListener('mouseup', onMouseUp);
+      document.removeEventListener('keyup', onKeyUp);
       document.removeEventListener('selectionchange', onSelectionChange);
       document.removeEventListener('mousedown', onMouseDown);
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('scroll', onScroll, true);
       window.removeEventListener('resize', onResize);
     };
-  }, [coarse, containerRef]);
+  }, [containerRef]);
 
   const anchor = target?.anchor;
   const virtualAnchor = useMemo(
