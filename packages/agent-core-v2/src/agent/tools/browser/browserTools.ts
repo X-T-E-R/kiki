@@ -337,8 +337,9 @@ export class AgentBrowserService extends Disposable implements IAgentBrowserServ
                 : `${registeredNamesNote} Use groups or tools to load only the typed operations needed for this task. Tab/frame lifecycle uses BrowserTabs. Browser installation and cross-session management are not page operations.` });
       }
       if (input.action === 'connect') {
+        const connection = await this.store.resolve(browser);
         const status = await this.control.connect(browser, signal, this.requestContext(ctx));
-        if (status.state !== 'ready') {
+        if (status.state !== 'ready' && !(connection.type === 'ego-lite' && status.state === 'running')) {
           this.selections.delete(browser);
           return this.json({ ...status, selectedTab: null });
         }
@@ -444,7 +445,7 @@ export class AgentBrowserService extends Disposable implements IAgentBrowserServ
     }
     if (action === 'check') return this.json(await this.control.probeDiscovered(false, signal));
     const status = await this.control.probeDiscovered(true, signal);
-    if (status.state === 'ready') {
+    if (status.state === 'ready' || status.state === 'running') {
       this.selected = EGO_LITE_CONNECTION_ID;
       this.initialized = true;
     }
