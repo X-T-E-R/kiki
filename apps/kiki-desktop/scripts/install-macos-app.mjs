@@ -47,7 +47,13 @@ function isRunningDesktopGuiProcess(psOutput, destPath) {
   const macosPrefix = `${destPath}/Contents/MacOS/`;
   for (const line of psOutput.split(/\r?\n/)) {
     if (!line.includes(macosPrefix)) continue;
-    if (line.includes('server-entry.mjs') || line.includes('sqlite-indexer.mjs')) continue;
+    if (
+      line.includes('server-entry.mjs') ||
+      line.includes('sqlite-indexer.mjs') ||
+      line.includes('hostRunner.mjs')
+    ) {
+      continue;
+    }
     if (line.includes('--type=')) continue;
     return true;
   }
@@ -199,6 +205,7 @@ export async function installMacosApp(options = {}, deps = {}) {
   let rollbackDir = null;
   let backupPath = null;
   let movedExistingToBackup = false;
+  let movedStagingToDest = false;
   let installedCodesign = null;
 
   try {
@@ -214,6 +221,7 @@ export async function installMacosApp(options = {}, deps = {}) {
     }
 
     moveBundle(stagingPath, dest, fsOps, runCommand);
+    movedStagingToDest = true;
 
     installedCodesign = verifyAndInspectCodesign(dest, { runCommand });
     if (
@@ -255,11 +263,20 @@ export async function installMacosApp(options = {}, deps = {}) {
           `Install failed (${origMsg}) AND rollback from ${backupPath} failed (${restoreMsg}). Your previous app backup remains at: ${backupPath}`,
         );
       }
-    } else if (rollbackDir !== null) {
-      try {
-        fsOps.rmSync(rollbackDir, { recursive: true, force: true });
-      } catch {
-        // Best-effort cleanup of unused rollback directory.
+    } else {
+      if (movedStagingToDest && fsOps.existsSync(dest)) {
+        try {
+          fsOps.rmSync(dest, { recursive: true, force: true });
+        } catch {
+          // Best-effort cleanup of failed fresh install bundle.
+        }
+      }
+      if (rollbackDir !== null) {
+        try {
+          fsOps.rmSync(rollbackDir, { recursive: true, force: true });
+        } catch {
+          // Best-effort cleanup of unused rollback directory.
+        }
       }
     }
 

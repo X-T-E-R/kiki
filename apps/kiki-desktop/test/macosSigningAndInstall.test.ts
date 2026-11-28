@@ -295,7 +295,14 @@ describe('install-macos-app', () => {
       }
       if (cmd === '/usr/bin/xattr') return ok();
       if (cmd === '/usr/bin/osascript') return ok();
-      if (cmd === '/usr/bin/ps') return ok('  999 /Applications/Kiki.app/Contents/MacOS/Kiki server-entry.mjs\n');
+      if (cmd === '/usr/bin/ps') {
+        return ok(
+          [
+            `  999 ${dest}/Contents/MacOS/Kiki server-entry.mjs`,
+            ` 1000 ${dest}/Contents/MacOS/Kiki hostRunner.mjs`,
+          ].join('\n') + '\n',
+        );
+      }
       if (cmd === '/usr/bin/open') return ok();
       return fail(`unexpected command: ${cmd}`);
     };
@@ -451,5 +458,43 @@ describe('install-macos-app', () => {
     expect(existsSync(join(appsDir, 'Kiki.prev.app'))).toBe(false);
     expect(readdirSync(rollbackTmp)).toEqual([]);
     expect(readdirSync(appsDir)).toEqual(['Kiki.app']);
+  });
+
+  it('cleans up failed fresh-install destination bundle when post-swap codesign verify fails', async () => {
+    const root = makeTempDir('kiki-macos-fresh-fail-');
+    const appsDir = join(root, 'Applications');
+    const rollbackTmp = join(root, 'tmp');
+    mkdirSync(appsDir, { recursive: true });
+    mkdirSync(rollbackTmp, { recursive: true });
+
+    const source = join(root, 'out', 'mac-arm64', 'Kiki.app');
+    const dest = join(appsDir, 'Kiki.app');
+    makeFakeBundle(source, 'corrupt-on-copy');
+
+    let verifyCount = 0;
+    const runCommand: RunCommand = (cmd, args) => {
+      if (cmd === '/usr/bin/codesign' && args[0] === '--verify') {
+        verifyCount += 1;
+        return verifyCount === 1 ? ok() : fail('sealed resource is missing or invalid');
+      }
+      if (cmd === '/usr/bin/codesign' && args[0] === '-dv') {
+        return ok('', signedCodesignOutput('ABCD123456'));
+      }
+      if (cmd === '/usr/bin/ditto') {
+        cpSync(args[0]!, args[1]!, { recursive: true });
+        return ok();
+      }
+      return fail(`unexpected command: ${cmd}`);
+    };
+
+    await expect(
+      installMacosApp(
+        { source, dest },
+        { platform: 'darwin', runCommand, tmpdir: rollbackTmp, pid: 3002, log: () => {} },
+      ),
+    ).rejects.toThrow(/codesign --verify --deep --strict failed/);
+
+    expect(readdirSync(appsDir)).toEqual([]);
+    expect(readdirSync(rollbackTmp)).toEqual([]);
   });
 });
