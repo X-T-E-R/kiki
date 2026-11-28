@@ -6,10 +6,14 @@
  *              Branches, Todos (+ Plan), active Background tasks (only while
  *              running), Agents, and a bottom quiet history fold group
  *              (Working notes, settled Background tasks, Activity, Thread comms).
- *   Config     Live topology strip (0px when idle), unfolded session controls
+ *   Config     Live topology strip (0px when idle), first-screen conversation
+ *              settings (Notifications, Pin, Private, Approvals & Plan mode,
+ *              Title, Working directory, Archive/Export) and Context & compaction
+ *              controls (Auto-compact point, Renewal strategy + manual compact,
+ *              Auto-update context) above unfolded main-session controls
  *              (System capabilities, Session plugins, MCP, Channels, Cron,
- *              Persona, Memory — strictly main-session scoped), and folded
- *              agent foundation rows (Automatic rules, Capabilities, Session).
+ *              Persona, Memory) and folded agent foundation rows (Automatic
+ *              rules, Capabilities, Session).
  */
 
 import { Fragment, memo, useContext, useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -65,7 +69,9 @@ import { ActivityFeed, CapabilitiesBlock, NeedsYouList, ProfileHead, SessionEnvi
 import { RailTodos } from './DefaultRail';
 import { RailLiveTopology } from './RailLiveTopology';
 import { RunCronSection, SessionCronSection, useSessionCronTasks } from './SessionCronSection';
-import { SessionNotificationControl } from './SessionNotificationControl';
+import { SessionConfigSection } from './SessionConfigSection';
+import { ContextConfigSection } from './ContextConfigSection';
+import { useResolvedRailSession } from './useResolvedRailSession';
 import { SessionChannelsRail } from '../im/SessionChannelsRail';
 import { PersonaSettingsUpdate } from '../persona/PersonaSettingsUpdate';
 
@@ -303,7 +309,7 @@ export const Rail = memo(function Rail({
   const queryClient = useContext(QueryClientContext);
   const [activeTab, setActiveTab] = useState<RailTab>('run');
   const railTabIdPrefix = useId();
-  const session = state.session;
+  const session = useResolvedRailSession(state.sessionId, state.session);
   const [detailTask, setDetailTask] = useState<Task | null>(null);
   const [terminateSnapshot, setTerminateSnapshot] = useState<readonly Task[] | null>(null);
   const [terminatingAll, setTerminatingAll] = useState(false);
@@ -1099,18 +1105,34 @@ export const Rail = memo(function Rail({
                 }}
               />
 
+              <SessionConfigSection
+                sessionId={state.sessionId}
+                session={session}
+                state={state}
+                isMainAgent={isMainAgent}
+              />
+
+              <ContextConfigSection
+                sessionId={state.sessionId}
+                agentId={focusedAgentId}
+                modelId={focusedNode?.model ?? state.model}
+                profileName={state.profile ?? session?.agent_config?.profile}
+                maxContextTokens={state.maxContextTokens}
+                busy={busy}
+              />
+
               {isMainAgent ? (
                 <>
-                  <div className="pb-3" data-rail-section="environment">
+                  <div
+                    className={`${SECTION} empty:hidden [&:not(:has(>:not(:empty)))]:hidden`}
+                    data-rail-section="environment"
+                  >
                     <SessionEnvironmentControls sessionId={state.sessionId} />
                   </div>
                   <div
                     data-rail-section="session-integrations"
                     className={`${SECTION} space-y-0.5 empty:hidden [&:not(:has(>:not(:empty)))]:hidden`}
                   >
-                    {session !== undefined ? (
-                      <SessionNotificationControl session={session} />
-                    ) : null}
                     {session !== undefined ? (
                       <div className="empty:hidden">
                         <SessionChannelsRail
@@ -1140,7 +1162,7 @@ export const Rail = memo(function Rail({
               <div
                 data-rail-config-foundation=""
                 data-rail-section="foundation"
-                className={`${isMainAgent ? SECTION : 'space-y-0.5'} space-y-0.5 empty:hidden [&:not(:has(>:not(:empty)))]:hidden [&_[data-agent-hooks-state=loading]]:hidden [&_[data-agent-panel-part=hooks]:not(:has([data-agent-hooks-section]:not([data-agent-hooks-state=loading])))]:hidden`}
+                className={`${isMainAgent || session !== undefined ? SECTION : 'space-y-0.5'} space-y-0.5 empty:hidden [&:not(:has(>:not(:empty)))]:hidden [&_[data-agent-hooks-state=loading]]:hidden [&_[data-agent-panel-part=hooks]:not(:has([data-agent-hooks-section]:not([data-agent-hooks-state=loading])))]:hidden`}
               >
                 <AgentPanelContainer key={`hooks:${agentPanelKey}`} state={state} forest={forest} agentId={focusedAgentId} visible part="hooks" />
                 <CapabilitiesBlock sessionId={state.sessionId} agentId={focusedAgentId} workspaceId={session?.workspace_id} cwd={session?.metadata.cwd} />

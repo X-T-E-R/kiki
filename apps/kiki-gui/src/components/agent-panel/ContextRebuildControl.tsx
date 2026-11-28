@@ -19,7 +19,15 @@ const CHANGE_KEY = {
   injections: 'injections',
 } as const;
 
-export function ContextRebuildControl({ sessionId, agentId }: { sessionId: string; agentId: string }) {
+export function ContextRebuildControl({
+  sessionId,
+  agentId,
+  embedded = false,
+}: {
+  sessionId: string;
+  agentId: string;
+  embedded?: boolean;
+}) {
   const { t } = useI18n();
   const connection = useOptionalConnection();
   const klient = connection?.klient;
@@ -71,7 +79,7 @@ export function ContextRebuildControl({ sessionId, agentId }: { sessionId: strin
   };
   const loading = (!switched && busy) || (control === undefined && error === undefined);
 
-  return <section className="min-w-0 border-t border-ink/10 pt-4" data-context-rebuild>
+  return <section className={embedded ? 'min-w-0 pt-1' : 'min-w-0 border-t border-ink/10 pt-4'} data-context-rebuild>
     <div className="flex min-w-0 items-center gap-2" data-context-rebuild-switch>
       <div className="min-w-0 flex-1">
         <Toggle layout="row" label={t('agentPanel.rebuild.switch')} checked={control?.enabled === true} disabled={busy || control === undefined}

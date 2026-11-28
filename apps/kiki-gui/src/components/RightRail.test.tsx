@@ -2132,4 +2132,556 @@ describe('RightRail plugin preview routing and branch-owned rail', () => {
     expect(control.getAttribute('data-notification-mode')).toBe('all');
     expect((queryClient.getQueryData(['session', 'sess-1']) as { metadata: Record<string, unknown> }).metadata['kiki.notifications']).toBeUndefined();
   });
+
+  it('places Conversation settings and Context & compaction above Environment, resolves unhydrated session via getSession, and stays accessible when peeking a subagent', async () => {
+    const resolvedSession = {
+      id: 'sess-1',
+      workspace_id: 'ws-1',
+      title: 'Fallback Thread',
+      created_at: '2026-01-01T00:00:00.000Z',
+      updated_at: '2026-01-02T00:00:00.000Z',
+      busy: false,
+      metadata: { cwd: '/tmp/fallback', 'kiki.notifications': 'urgent' },
+      agent_config: { model: 'example-model', permission_mode: 'auto', plan_mode: false },
+      usage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0, total_cost_usd: 0, context_tokens: 0, context_limit: 0, turn_count: 1 },
+      permission_rules: [],
+      message_count: 1,
+      last_seq: 4,
+    } as unknown as import('@kiki/protocol').Session;
+
+    const getSession = vi.fn(async () => resolvedSession);
+    const updateSessionProfile = vi.fn(async (_id: string, body: { title?: string; metadata?: Record<string, unknown> }) => ({
+      ...resolvedSession,
+      ...(typeof body.title === 'string' ? { title: body.title } : {}),
+      ...(body.metadata !== undefined ? { metadata: body.metadata } : {}),
+    }));
+    const getAutoCompact = vi.fn(async () => ({
+      tokens: 320_000,
+      source: 'model' as const,
+      effectiveMaxContextTokens: 400_000,
+      reservedContextTokens: 40_000,
+    }));
+    const getContextStrategy = vi.fn(async () => ({
+      strategy: 'auto' as const,
+      source: 'default' as const,
+    }));
+
+    connectionHolder.current = {
+      scopeId: 'local',
+      spaceKey: 'main',
+      connectionSource: 'local',
+      client: {
+        getSession,
+        updateSessionProfile,
+        getAutoCompact,
+        getContextStrategy,
+        getConfig: async () => ({}),
+        getSessionOptionalCapabilities: async () => ({ revision: 1, rows: [] }),
+        getPluginUsage: async () => ({
+          home_id: 'home-1',
+          target: { workspace_id: 'ws-1', name: 'Work', root: '/tmp/fallback' },
+          revision: 1,
+          apply_state: 'applied',
+          errors: [],
+          plugins: [],
+        }),
+        sessions: {},
+      },
+    };
+
+    // 1. Main rail with state.session === undefined still resolves via getSession and puts Conversation + Context above Environment.
+    const mainRail = await renderRail({ empty: true, stateOverrides: { session: undefined } });
+    // Run tab must never show permission/plan mode controls.
+    expect(mainRail.querySelector('[data-rail-permission-mode]')).toBeNull();
+    expect(mainRail.querySelector('[data-rail-plan-mode]')).toBeNull();
+
+    await act(async () => {
+      mainRail.querySelector<HTMLButtonElement>('[data-rail-tab="config"]')!.click();
+    });
+    for (let i = 0; i < 6; i += 1) {
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    }
+    expect(getSession).toHaveBeenCalledWith('sess-1');
+    const sessionSettings = mainRail.querySelector('[data-rail-session-settings]')!;
+    const contextSettings = mainRail.querySelector('[data-rail-context-settings]')!;
+    const envSection = mainRail.querySelector('[data-rail-section="environment"]')!;
+    expect(sessionSettings).not.toBeNull();
+    expect(contextSettings).not.toBeNull();
+    expect(envSection).not.toBeNull();
+    expect(sessionSettings.querySelector('[data-rail-session-notifications]')?.getAttribute('data-notification-mode')).toBe('urgent');
+    expect(sessionSettings.compareDocumentPosition(contextSettings) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+    expect(contextSettings.compareDocumentPosition(envSection) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+
+    // 2. Peeking a subagent keeps Conversation settings & notifications accessible (with conversation scope badge) while keeping Strategy read-only.
+    const subRail = await renderRail({ subagent: context, onInspectMain: vi.fn(), stateOverrides: { session: resolvedSession } });
+    await act(async () => {
+      subRail.querySelector<HTMLButtonElement>('[data-rail-tab="config"]')!.click();
+    });
+    for (let i = 0; i < 6; i += 1) {
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    }
+    expect(subRail.querySelector('[data-rail-session-settings] [data-rail-session-scope]')).not.toBeNull();
+    expect(subRail.querySelector('[data-rail-session-notifications]')?.getAttribute('data-notification-mode')).toBe('urgent');
+    expect(subRail.querySelector('[data-rail-context-strategy] [role="radiogroup"]')?.getAttribute('aria-disabled')).toBe('true');
+    expect(subRail.querySelector('[data-rail-compact-now]')).toBeNull();
+  });
+
+  it('wires pin, private, inline title rename, archive/restore, live permissionMode/planMode sync, auto-compact, strategy, and manual compact', async () => {
+    const baseSession = {
+      id: 'sess-1',
+      workspace_id: 'ws-1',
+      title: 'Original Thread',
+      created_at: '2026-01-01T00:00:00.000Z',
+      updated_at: '2026-01-02T00:00:00.000Z',
+      busy: false,
+      archived: false,
+      private: false,
+      metadata: { cwd: '/tmp/work', custom_tag: 'keep-me' },
+      agent_config: { model: 'example-model', permission_mode: 'auto', plan_mode: false },
+      usage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0, total_cost_usd: 0, context_tokens: 0, context_limit: 0, turn_count: 2 },
+      permission_rules: [],
+      message_count: 2,
+      last_seq: 6,
+    } as unknown as import('@kiki/protocol').Session;
+
+    let currentSession = { ...baseSession };
+    const getSession = vi.fn(async () => currentSession);
+    const updateSessionProfile = vi.fn(async (_id: string, body: { title?: string; private?: boolean; metadata?: Record<string, unknown>; agent_config?: Record<string, unknown> }) => {
+      currentSession = {
+        ...currentSession,
+        ...(typeof body.title === 'string' ? { title: body.title } : {}),
+        ...(typeof body.private === 'boolean' ? { private: body.private } : {}),
+        ...(body.metadata !== undefined ? { metadata: body.metadata as typeof currentSession.metadata } : {}),
+        ...(body.agent_config !== undefined ? { agent_config: { ...currentSession.agent_config, ...body.agent_config } } : {}),
+      };
+      return currentSession;
+    });
+    const archiveSession = vi.fn(async () => ({ archived: true, outcomes: [{ id: 'sess-1', ok: true }] }));
+    const restoreSession = vi.fn(async () => ({ ...currentSession, archived: false }));
+    let compactStatus = {
+      tokens: 320_000,
+      source: 'model' as 'model' | 'session',
+      effectiveMaxContextTokens: 400_000,
+      reservedContextTokens: 40_000,
+    };
+    const getAutoCompact = vi.fn(async () => compactStatus);
+    const setAutoCompact = vi.fn(async (_sid: string, _aid: string, body: { tokens: number | null }) => {
+      compactStatus = body.tokens === null
+        ? { ...compactStatus, tokens: 320_000, source: 'model' }
+        : { ...compactStatus, tokens: body.tokens, source: 'session' };
+      return {
+        effective: compactStatus,
+        default: { ...compactStatus, tokens: 320_000, source: 'model' as const },
+        overrideCleared: body.tokens === null,
+      };
+    });
+    let strategyStatus = { strategy: 'auto' as 'auto' | 'summarize' | 'fresh', source: 'default' as 'default' | 'session' };
+    const getContextStrategy = vi.fn(async () => strategyStatus);
+    const setContextStrategy = vi.fn(async (_sid: string, _aid: string, body: { strategy: 'auto' | 'summarize' | 'fresh' | null }) => {
+      strategyStatus = body.strategy === null
+        ? { strategy: 'auto', source: 'default' }
+        : { strategy: body.strategy, source: 'session' };
+      return strategyStatus;
+    });
+    const compactSession = vi.fn(async () => ({ accepted: true, status: 'running' as const }));
+
+    const ctrl = createMockController('sess-1', {
+      ...createViewState('sess-1'),
+      session: baseSession,
+      permissionMode: 'auto',
+      planMode: false,
+    });
+    registryHolder.current = createMockRegistry(ctrl);
+    connectionHolder.current = {
+      scopeId: 'local',
+      spaceKey: 'main',
+      connectionSource: 'local',
+      client: {
+        getSession,
+        updateSessionProfile,
+        updateSession: updateSessionProfile,
+        archiveSession,
+        restoreSession,
+        getAutoCompact,
+        setAutoCompact,
+        getContextStrategy,
+        setContextStrategy,
+        compactSession,
+        sessions: {},
+      },
+    };
+
+    const rail = await renderRail({ empty: true, stateOverrides: { session: baseSession, permissionMode: 'auto', planMode: false } });
+    await act(async () => {
+      rail.querySelector<HTMLButtonElement>('[data-rail-tab="config"]')!.click();
+    });
+    for (let i = 0; i < 6; i += 1) {
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    }
+
+    // Pin toggle writes kiki.pinned preserving custom metadata.
+    await act(async () => {
+      rail.querySelector<HTMLButtonElement>('[data-rail-pin-switch]')!.click();
+    });
+    expect(updateSessionProfile).toHaveBeenCalledWith('sess-1', {
+      metadata: { cwd: '/tmp/work', custom_tag: 'keep-me', 'kiki.pinned': true },
+    });
+
+    // Private toggle writes { private: true }.
+    await act(async () => {
+      rail.querySelector<HTMLButtonElement>('[data-rail-private-switch]')!.click();
+    });
+    expect(updateSessionProfile).toHaveBeenCalledWith('sess-1', { private: true });
+
+    // Permission mode writes { agent_config: { permission_mode: 'review' } } and reflects live controller updates.
+    await act(async () => {
+      rail.querySelector<HTMLButtonElement>('[data-rail-permission-option="review"]')!.click();
+    });
+    expect(updateSessionProfile).toHaveBeenCalledWith('sess-1', { agent_config: { permission_mode: 'review' } });
+
+    await act(async () => {
+      ctrl.setMainState({ ...ctrl.getState(), permissionMode: 'manual', planMode: true });
+    });
+    expect(rail.querySelector('[data-rail-permission-mode]')?.getAttribute('data-rail-permission-mode')).toBe('manual');
+    expect(rail.querySelector('[data-rail-plan-mode]')?.getAttribute('data-rail-plan-mode')).toBe('on');
+
+    // Plan toggle writes { agent_config: { plan_mode: false } }.
+    await act(async () => {
+      rail.querySelector<HTMLButtonElement>('[data-rail-plan-switch]')!.click();
+    });
+    expect(updateSessionProfile).toHaveBeenCalledWith('sess-1', { agent_config: { plan_mode: false } });
+
+    // Inline title rename commits via Enter.
+    await act(async () => {
+      rail.querySelector<HTMLButtonElement>('[data-rail-session-title-edit]')!.click();
+    });
+    const titleInput = rail.querySelector<HTMLInputElement>('[data-rail-session-title-input]')!;
+    expect(titleInput).not.toBeNull();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(titleInput, 'Renamed Thread');
+      titleInput.dispatchEvent(new Event('input', { bubbles: true }));
+      titleInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    expect(updateSessionProfile).toHaveBeenCalledWith('sess-1', { title: 'Renamed Thread' });
+
+    // Auto-compact preset click writes override, then reset clears override.
+    const preset200k = rail.querySelector<HTMLButtonElement>('[data-rail-auto-compact-preset="200000"]')!;
+    expect(preset200k).not.toBeNull();
+    await act(async () => { preset200k.click(); });
+    for (let i = 0; i < 4; i += 1) {
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    }
+    expect(setAutoCompact).toHaveBeenCalledWith('sess-1', 'main', { tokens: 200_000 });
+    const resetCompact = rail.querySelector<HTMLButtonElement>('[data-rail-auto-compact-reset]')!;
+    expect(resetCompact).not.toBeNull();
+    await act(async () => { resetCompact.click(); });
+    expect(setAutoCompact).toHaveBeenLastCalledWith('sess-1', 'main', { tokens: null });
+
+    // Strategy switch + reset + manual compact now.
+    await act(async () => {
+      rail.querySelector<HTMLButtonElement>('[data-rail-strategy-option="fresh"]')!.click();
+    });
+    for (let i = 0; i < 4; i += 1) {
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    }
+    expect(setContextStrategy).toHaveBeenCalledWith('sess-1', 'main', { strategy: 'fresh' });
+    await act(async () => {
+      rail.querySelector<HTMLButtonElement>('[data-rail-strategy-reset]')!.click();
+    });
+    expect(setContextStrategy).toHaveBeenLastCalledWith('sess-1', 'main', { strategy: null });
+    await act(async () => {
+      rail.querySelector<HTMLButtonElement>('[data-rail-compact-now]')!.click();
+    });
+    expect(compactSession).toHaveBeenCalledWith('sess-1', {});
+
+    // Archive button triggers archiveSession.
+    await act(async () => {
+      rail.querySelector<HTMLButtonElement>('[data-rail-session-archive="archive"]')!.click();
+    });
+    expect(archiveSession).toHaveBeenCalledWith('sess-1', { include_attached: true, exclude_session_ids: [] });
+  });
+
+  it('stabilizes sidebar-units projection without render loops and still hydrates full session via getSession', async () => {
+    const hydratedSession = {
+      id: 'sess-sidebar-only',
+      workspace_id: 'ws-1',
+      title: 'Hydrated Ephemeral',
+      created_at: '2026-01-01T00:00:00.000Z',
+      updated_at: '2026-01-01T00:05:00.000Z',
+      message_count: 2,
+      last_seq: 10,
+      ephemeral: true,
+      agent_config: { model: 'kimi-k2', profile: 'frontend', permission_mode: 'auto' as const, plan_mode: false },
+      metadata: { cwd: '/tmp/ephemeral' },
+    };
+    let resolveFetch!: (value: typeof hydratedSession) => void;
+    const getSession = vi.fn(() => new Promise<typeof hydratedSession>((resolve) => { resolveFetch = resolve; }));
+    connectionHolder.current = {
+      scopeId: 'local',
+      spaceKey: 'main',
+      connectionSource: 'local',
+      client: { getSession, updateSessionProfile: vi.fn(), sessions: {} },
+    };
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(['sessions', 'sidebar-units'], {
+      pages: [{
+        revision: 1,
+        has_more: false,
+        units: [{
+          kind: 'session',
+          id: 'sess-sidebar-only',
+          sort_at: 1000,
+          row: {
+            id: 'sess-sidebar-only',
+            workspace_id: 'ws-1',
+            cwd: '/tmp/ephemeral',
+            title: 'Sidebar Preview',
+            created_at: '2026-01-01T00:00:00.000Z',
+            updated_at: '2026-01-01T00:00:00.000Z',
+            own_updated_at: '2026-01-01T00:00:00.000Z',
+            busy: false,
+            last_seq: 10,
+          },
+        }],
+      }],
+      pageParams: [undefined],
+    });
+
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    mounts.push({ container, root });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <I18nProvider>
+              <RightRail
+                state={{ ...createViewState('sess-sidebar-only'), session: undefined }}
+                forest={buildAgentForest([], [{ agentId: 'main', name: 'Main' }])}
+                onCancelTask={() => {}}
+                onStopAgentTask={async () => {}}
+                onOpenSubagent={() => {}}
+              />
+            </I18nProvider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-rail-tab="config"]')!.click();
+    });
+    // Immediate sidebar projection shows without infinite render loop, and getSession is still invoked.
+    expect(container.querySelector('[data-rail-session-title-edit]')?.textContent).toContain('Sidebar Preview');
+    expect(getSession).toHaveBeenCalledWith('sess-sidebar-only');
+
+    await act(async () => {
+      resolveFetch(hydratedSession);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    // Full hydrated record replaces the partial sidebar projection (hiding Private for ephemeral sessions).
+    expect(container.querySelector('[data-rail-session-title-edit]')?.textContent).toContain('Hydrated Ephemeral');
+    expect(container.querySelector('[data-rail-private-switch]')).toBeNull();
+  });
+
+  it('renders resolved auto-compact profile label and unnamed fallback without empty quotes', async () => {
+    const makeSession = (profile?: string) => ({
+      id: 'sess-prof',
+      workspace_id: 'ws-1',
+      title: 'Profile Compact',
+      created_at: '2026-01-01T00:00:00.000Z',
+      updated_at: '2026-01-01T00:00:00.000Z',
+      busy: false,
+      usage: {
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        total_cost_usd: 0,
+        context_tokens: 0,
+        context_limit: 0,
+        turn_count: 0,
+      },
+      permission_rules: [],
+      message_count: 1,
+      last_seq: 1,
+      agent_config: { model: 'kimi-k2', ...(profile !== undefined ? { profile } : {}) },
+      metadata: { cwd: '/tmp/prof' },
+    });
+    const getAutoCompact = vi.fn(async () => ({
+      tokens: 180_000,
+      source: 'profile' as const,
+      effectiveMaxContextTokens: 250_000,
+      reservedContextTokens: 0,
+    }));
+    const getContextStrategy = vi.fn(async () => ({
+      strategy: 'auto' as const,
+      source: 'profile' as const,
+    }));
+    connectionHolder.current = {
+      scopeId: 'local',
+      spaceKey: 'main',
+      connectionSource: 'local',
+      client: { getAutoCompact, getContextStrategy, sessions: {} },
+    };
+
+    const namedRail = await renderRail({
+      empty: true,
+      stateOverrides: { sessionId: 'sess-prof', session: makeSession('frontend'), profile: 'frontend' },
+    });
+    await act(async () => {
+      namedRail.querySelector<HTMLButtonElement>('[data-rail-tab="config"]')!.click();
+    });
+    for (let i = 0; i < 6; i += 1) {
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    }
+    const namedCompactText = namedRail.querySelector('[data-rail-auto-compact-value]')?.textContent ?? '';
+    expect(namedCompactText).toContain('frontend');
+    expect(namedCompactText).not.toContain('profile「」');
+    expect(namedRail.querySelector('[data-rail-strategy-source]')?.textContent).toContain('frontend');
+
+    const unnamedRail = await renderRail({
+      empty: true,
+      stateOverrides: { sessionId: 'sess-prof', session: makeSession(undefined), profile: undefined },
+    });
+    await act(async () => {
+      unnamedRail.querySelector<HTMLButtonElement>('[data-rail-tab="config"]')!.click();
+    });
+    for (let i = 0; i < 6; i += 1) {
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    }
+    const unnamedCompactText = unnamedRail.querySelector('[data-rail-auto-compact-value]')?.textContent ?? '';
+    expect(unnamedCompactText).not.toContain('profile「」');
+    expect(unnamedCompactText.trim().endsWith('profile')).toBe(true);
+  });
+
+  it('preserves sibling metadata on pin rollback, keeps optimistic title, and guards stale cross-session archive navigation', async () => {
+    const makeTestSession = (id: string, title: string, metadata: { cwd: string; [key: string]: unknown }) => ({
+      id,
+      workspace_id: 'ws-1',
+      title,
+      created_at: '2026-01-01T00:00:00.000Z',
+      updated_at: '2026-01-01T00:00:00.000Z',
+      busy: false,
+      usage: {
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        total_cost_usd: 0,
+        context_tokens: 0,
+        context_limit: 0,
+        turn_count: 0,
+      },
+      permission_rules: [],
+      message_count: 1,
+      last_seq: 1,
+      agent_config: { model: 'kimi-k2', permission_mode: 'auto' as const, plan_mode: false },
+      metadata,
+    });
+    const sessionA = makeTestSession('sess-a', 'Session A', { cwd: '/tmp/a', 'kiki.notifications': 'urgent' });
+    const sessionB = makeTestSession('sess-b', 'Session B', { cwd: '/tmp/b' });
+    let resolveArchive!: () => void;
+    let rejectPin!: (error: Error) => void;
+    const updateSessionProfile = vi.fn((_id: string, body: Record<string, unknown>) => {
+      if ('metadata' in body) {
+        return new Promise((_resolve, reject) => { rejectPin = reject; });
+      }
+      return Promise.resolve({ ...sessionA, ...body });
+    });
+    const archiveSession = vi.fn(() => new Promise<void>((resolve) => { resolveArchive = resolve; }));
+    connectionHolder.current = {
+      scopeId: 'local',
+      spaceKey: 'main',
+      connectionSource: 'local',
+      client: {
+        getSession: vi.fn(async () => sessionA),
+        updateSessionProfile,
+        archiveSession,
+        sessions: {},
+      },
+    };
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(['session', 'sess-a'], sessionA);
+
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    mounts.push({ container, root });
+
+    const renderFor = async (active: typeof sessionA, path = `/s/${active.id}`) => {
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <MemoryRouter initialEntries={[path]}>
+              <I18nProvider>
+                <RightRail
+                  state={{ ...createViewState(active.id), session: active }}
+                  forest={buildAgentForest([], [{ agentId: 'main', name: 'Main' }])}
+                  onCancelTask={() => {}}
+                  onStopAgentTask={async () => {}}
+                  onOpenSubagent={() => {}}
+                />
+              </I18nProvider>
+            </MemoryRouter>
+          </QueryClientProvider>,
+        );
+      });
+    };
+
+    await renderFor(sessionA);
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-rail-tab="config"]')!.click();
+    });
+
+    // Pin write fails while another metadata key changed concurrently: rollback must preserve sibling metadata.
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-rail-pin-switch]')!.click();
+    });
+    for (let i = 0; i < 3; i += 1) {
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    }
+    queryClient.setQueryData(['session', 'sess-a'], (old: typeof sessionA | undefined) =>
+      old === undefined ? old : { ...old, metadata: { ...old.metadata, 'kiki.notifications': 'off', concurrent_key: 'keep' } },
+    );
+    await act(async () => {
+      rejectPin(new Error('pin failed'));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const afterRollback = queryClient.getQueryData<typeof sessionA>(['session', 'sess-a']);
+    expect((afterRollback?.metadata as Record<string, unknown>)['kiki.notifications']).toBe('off');
+    expect((afterRollback?.metadata as Record<string, unknown>)['concurrent_key']).toBe('keep');
+    expect((afterRollback?.metadata as Record<string, unknown>)['kiki.pinned']).toBeUndefined();
+
+    // Optimistic title survives even when ['session', 'sess-a'] is evicted from queryClient.
+    queryClient.removeQueries({ queryKey: ['session', 'sess-a'] });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-rail-session-title-edit]')!.click();
+    });
+    const input = container.querySelector<HTMLInputElement>('[data-rail-session-title-input]')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(input, 'Optimistic Title');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    expect(container.querySelector('[data-rail-session-title-edit]')?.textContent).toContain('Optimistic Title');
+
+    // Start archive on Session A, switch to Session B before it settles: Session B controls must not stay busy.
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-rail-session-archive="archive"]')!.click();
+    });
+    await renderFor(sessionB);
+    expect(container.querySelector<HTMLButtonElement>('[data-rail-session-archive="archive"]')?.disabled).toBe(false);
+    await act(async () => {
+      resolveArchive();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(container.querySelector('[data-rail-session-title-edit]')?.textContent).toContain('Session B');
+  });
 });
