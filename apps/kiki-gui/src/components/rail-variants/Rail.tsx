@@ -6,14 +6,12 @@
  *              Branches, Todos (+ Plan), active Background tasks (only while
  *              running), Agents, and a bottom quiet history fold group
  *              (Working notes, settled Background tasks, Activity, Thread comms).
- *   Config     Live topology strip (0px when idle), first-screen conversation
- *              settings (Notifications, Pin, Private, Approvals & Plan mode,
- *              Title, Working directory, Archive/Export) and Context & compaction
- *              controls (Auto-compact point, Renewal strategy + manual compact,
- *              Auto-update context) above unfolded main-session controls
- *              (System capabilities, Session plugins, MCP, Channels, Cron,
- *              Persona, Memory) and folded agent foundation rows (Automatic
- *              rules, Capabilities, Session).
+ *   Config     Live topology strip (0px when idle), compact first-screen
+ *              conversation settings not duplicated in Composer (Notifications,
+ *              Pin, Private, Auto-update context) above unfolded main-session
+ *              controls (System capabilities, Session plugins, MCP, Channels,
+ *              Cron, Persona, Memory) and folded agent foundation rows
+ *              (Automatic rules, Capabilities, Session).
  */
 
 import { Fragment, memo, useContext, useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -70,7 +68,6 @@ import { RailTodos } from './DefaultRail';
 import { RailLiveTopology } from './RailLiveTopology';
 import { RunCronSection, SessionCronSection, useSessionCronTasks } from './SessionCronSection';
 import { SessionConfigSection } from './SessionConfigSection';
-import { ContextConfigSection } from './ContextConfigSection';
 import { useResolvedRailSession } from './useResolvedRailSession';
 import { SessionChannelsRail } from '../im/SessionChannelsRail';
 import { PersonaSettingsUpdate } from '../persona/PersonaSettingsUpdate';
@@ -1107,18 +1104,9 @@ export const Rail = memo(function Rail({
 
               <SessionConfigSection
                 sessionId={state.sessionId}
-                session={session}
-                state={state}
-                isMainAgent={isMainAgent}
-              />
-
-              <ContextConfigSection
-                sessionId={state.sessionId}
                 agentId={focusedAgentId}
-                modelId={focusedNode?.model ?? state.model}
-                profileName={state.profile ?? session?.agent_config?.profile}
-                maxContextTokens={state.maxContextTokens}
-                busy={busy}
+                session={session}
+                isMainAgent={isMainAgent}
               />
 
               {isMainAgent ? (
