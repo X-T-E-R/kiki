@@ -130,6 +130,9 @@ export function MiniContextPointerMenu({
             data-modal-escape={effectiveModalOwner}
             role="menu"
             aria-label={ariaLabel}
+            onMouseDown={(event) => {
+              if (!autofocus) event.preventDefault();
+            }}
             onKeyDown={(event) => {
               if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp' && event.key !== 'Home' && event.key !== 'End') return;
               const items = [...(menuRef.current?.querySelectorAll<HTMLButtonElement>('button:not([disabled])') ?? [])];

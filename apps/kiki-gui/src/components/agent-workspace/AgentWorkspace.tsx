@@ -92,7 +92,8 @@ import { MediaPreviewContext, useMediaPreview, type MediaPreviewApi } from '../m
 import { SubmissionRecovery } from '../SubmissionRecovery';
 import { ConversationDockColumn } from '../ConversationDockColumn';
 import { RightRail } from '../RightRail';
-import { SelectionQuoteButton } from '../SelectionQuoteButton';
+import { SelectionQuoteButton, type SelectionQuoteHandle } from '../SelectionQuoteButton';
+import { useTimelineContextMenu } from '../TimelineContextMenu';
 import { Transcript } from '../Transcript';
 import {
   AdmissionScope,
@@ -293,6 +294,25 @@ function WorkspaceSurface({
           },
     [annotations, timeline],
   );
+  const fallbackTimelineRef = useRef<HTMLDivElement | null>(null);
+  const effectiveContainerRef = annotations?.containerRef ?? timelineRef ?? fallbackTimelineRef;
+  const selectionQuoteRef = useRef<SelectionQuoteHandle | null>(null);
+  const {
+    onContextMenuCapture: onTimelineContextMenuCapture,
+    onContextMenu: onTimelineContextMenu,
+    menu: timelineContextMenu,
+  } = useTimelineContextMenu({
+    containerRef: effectiveContainerRef,
+    blocks: timeline.state.blocks,
+    sessionId: target.sessionId,
+    agentId: target.agentId,
+    onAnnotate: annotations?.onAnnotate,
+    onOpenAnnotationEditor:
+      annotations !== undefined
+        ? (launch) => { selectionQuoteRef.current?.openAnnotation(launch); }
+        : undefined,
+    onDismissSelectionPill: () => { selectionQuoteRef.current?.dismissPill(); },
+  });
   return (
     <TranscriptDetailProvider
       controller={controller ?? undefined}
@@ -305,7 +325,14 @@ function WorkspaceSurface({
       loadEntities={loadEntities}
     >
       {slots.header !== null ? createPortal(header, slots.header) : null}
-      <div ref={annotations?.containerRef ?? timelineRef} className="contents" data-agent-workspace-target={target.agentId}>
+      {/* eslint-disable-next-line jsx-a11y/no-static-element-interactions -- timeline right-click menu delegates across transcript messages and selections */}
+      <div
+        ref={effectiveContainerRef}
+        className="contents"
+        data-agent-workspace-target={target.agentId}
+        onContextMenuCapture={onTimelineContextMenuCapture}
+        onContextMenu={onTimelineContextMenu}
+      >
         {/* One list instance per agent. Child row ids are turn-scoped
             (`agent-turn-t1-prompt`), so two agents share row keys; a reused
             virtualizer would carry one agent's measured sizes, scroll anchor
@@ -318,8 +345,10 @@ function WorkspaceSurface({
           onAnnotate={annotations.onAnnotate}
           onUpdateAnnotation={annotations.onUpdate}
           onRemoveAnnotation={annotations.onRemove}
+          actionRef={selectionQuoteRef}
         />
       ) : null}
+      {timelineContextMenu}
       {timelineOverlay}
       {slots.dock !== null ? createPortal(dock, slots.dock) : null}
       {/* Below lg the session shell's shared rail never mounts: the routed

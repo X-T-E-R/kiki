@@ -33,7 +33,7 @@ import { createIpcHandlers } from '#/main/registerIpc';
 import { SpaceCatalog } from '#/main/spaceCatalog';
 import { combineSpaceAttentionTotal, OVERLAY_SIZE, renderPendingBadgeRgba } from '#/main/spaceBadge';
 import { parseSubscribeIntent, SubscribeIntentQueue } from '#/main/subscribeIntent';
-import { WindowService } from '#/main/windowService';
+import { isAllowedRendererPermission, WindowService } from '#/main/windowService';
 import { rescueWindowBounds } from '#/main/windowState';
 import { IPC_CHANNELS, IPC_EVENTS } from '#/shared/ipcChannels';
 import { verifyFuseConfig } from '../scripts/verify-fuses.mjs';
@@ -857,5 +857,30 @@ describe('save sink, notifications, prefs, updates, IPC Zod validation, and Elec
     await expect(
       assertWebBundleIntegrity(stagedWeb, { sourceDistDir: sourceDist, minFileCount: 2 }),
     ).rejects.toThrow(/Web bundle copy mismatch: source .* has 3 files, staged .* has 2 files/);
+  });
+
+  it('scopes clipboard-read, clipboard-sanitized-write, and notifications strictly to kiki-app://localhost and loopback server origins', () => {
+    const allowedOrigins = ['http://127.0.0.1:58627', 'http://localhost:5173'];
+
+    for (const permission of ['clipboard-read', 'clipboard-sanitized-write', 'notifications']) {
+      expect(isAllowedRendererPermission(permission, 'kiki-app://localhost', allowedOrigins)).toBe(true);
+      expect(isAllowedRendererPermission(permission, 'kiki-app://localhost/s/session-1', allowedOrigins)).toBe(true);
+      expect(isAllowedRendererPermission(permission, 'http://127.0.0.1:58627', allowedOrigins)).toBe(true);
+      expect(isAllowedRendererPermission(permission, 'http://127.0.0.1:58627/s/session-1', allowedOrigins)).toBe(true);
+      expect(isAllowedRendererPermission(permission, 'http://localhost:5173', allowedOrigins)).toBe(true);
+      expect(isAllowedRendererPermission(permission, 'https://evil.example', allowedOrigins)).toBe(false);
+      expect(isAllowedRendererPermission(permission, 'https://evil.example/clipboard', allowedOrigins)).toBe(false);
+      expect(isAllowedRendererPermission(permission, 'http://127.0.0.1:9999', allowedOrigins)).toBe(false);
+      expect(isAllowedRendererPermission(permission, 'null', allowedOrigins)).toBe(false);
+      expect(isAllowedRendererPermission(permission, '', allowedOrigins)).toBe(false);
+      expect(isAllowedRendererPermission(permission, undefined, allowedOrigins)).toBe(false);
+    }
+
+    // Non-loopback allowed origins are never trusted even if passed accidentally.
+    expect(isAllowedRendererPermission('clipboard-read', 'https://evil.example', ['https://evil.example'])).toBe(false);
+
+    // Unlisted permissions remain denied even on trusted origins.
+    expect(isAllowedRendererPermission('geolocation', 'kiki-app://localhost', allowedOrigins)).toBe(false);
+    expect(isAllowedRendererPermission('media', 'http://127.0.0.1:58627', allowedOrigins)).toBe(false);
   });
 });

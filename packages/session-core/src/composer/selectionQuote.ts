@@ -116,14 +116,101 @@ export function sourceTextVersion(text: string): string {
   return `${iterable.length}-${unsigned.toString(16)}`;
 }
 
+const SOURCE_IGNORED_SELECTOR =
+  'button, [data-source-ignore], .kiki-cb-tools, [data-streamdown="code-block-header"]';
+
+function nodeElement(node: Node | null): Element | null {
+  if (node === null) return null;
+  return node.nodeType === 1 ? (node as Element) : node.parentElement;
+}
+
+function resolveSingleSourceBlock(range: Range): HTMLElement | null {
+  const startSource = nodeElement(range.startContainer)?.closest<HTMLElement>('[data-source-block-id]') ?? null;
+  const endSource = nodeElement(range.endContainer)?.closest<HTMLElement>('[data-source-block-id]') ?? null;
+  if (startSource !== null && startSource === endSource) return startSource;
+
+  const root = range.commonAncestorContainer;
+  let found: HTMLElement | null = null;
+  let invalid = false;
+
+  const inspectText = (textNode: Text): void => {
+    if (invalid) return;
+    const value = textNode.textContent ?? '';
+    const length = value.length;
+    if (length === 0) return;
+    let startCmp: number;
+    let endCmp: number;
+    try {
+      startCmp = range.comparePoint(textNode, 0);
+      endCmp = range.comparePoint(textNode, length);
+    } catch {
+      return;
+    }
+    if (endCmp === -1 || startCmp === 1) return;
+    const from = textNode === range.startContainer ? range.startOffset : 0;
+    const to = textNode === range.endContainer ? range.endOffset : length;
+    if (from >= to) return;
+    if (canonicalSelectionText(value.slice(from, to)) === '') return;
+    const src = textNode.parentElement?.closest<HTMLElement>('[data-source-block-id]') ?? null;
+    if (src === null) {
+      invalid = true;
+      return;
+    }
+    if (found === null) found = src;
+    else if (found !== src) invalid = true;
+  };
+
+  const walk = (node: Node): void => {
+    if (invalid) return;
+    if (node.nodeType === 3) {
+      inspectText(node as Text);
+      return;
+    }
+    if (node.nodeType === 1 && (node as Element).matches(SOURCE_IGNORED_SELECTOR)) return;
+    for (let child = node.firstChild; child !== null; child = child.nextSibling) {
+      if (invalid) return;
+      walk(child);
+    }
+  };
+
+  walk(root);
+  return invalid ? null : found;
+}
+
+/** Capture a source anchor covering an entire `[data-source-block-id]` element. */
+export function blockSourceAnchor(source: HTMLElement): SelectionSourceAnchor | null {
+  const blockId = source.dataset['sourceBlockId'];
+  const version = source.dataset['sourceVersion'];
+  if (blockId === undefined || blockId === '' || version === undefined) return null;
+  let raw = '';
+  let hasOmitted = false;
+  const visit = (parent: Node): void => {
+    for (let child = parent.firstChild; child !== null; child = child.nextSibling) {
+      if (child.nodeType === 3) {
+        raw += child.textContent ?? '';
+        continue;
+      }
+      if (child.nodeType === 1) {
+        const el = child as Element;
+        if (el.matches(SOURCE_IGNORED_SELECTOR)) continue;
+        const omittedRaw = el.getAttribute('data-source-omitted-canonical-chars');
+        if (omittedRaw !== null && Number(omittedRaw) > 0) hasOmitted = true;
+        visit(el);
+      }
+    }
+  };
+  visit(source);
+  if (hasOmitted) return null;
+  const text = canonicalSelectionText(raw);
+  return text === '' ? null : { blockId, version, start: 0, end: text.length, text };
+}
+
 /** Capture the actual message and rendered occurrence, before focus collapses selection. */
 export function selectionSourceAnchor(selection: Selection): SelectionSourceAnchor | null {
   if (selection.rangeCount !== 1 || selection.isCollapsed) return null;
   const range = selection.getRangeAt(0);
-  const element = range.startContainer.nodeType === 1
-    ? range.startContainer as Element : range.startContainer.parentElement;
-  const source = element?.closest<HTMLElement>('[data-source-block-id]');
-  if (source === undefined || source === null || !source.contains(range.endContainer)) return null;
+  const source = resolveSingleSourceBlock(range);
+  if (source === null) return null;
   const blockId = source.dataset['sourceBlockId'];
   const version = source.dataset['sourceVersion'];
   if (blockId === undefined || version === undefined) return null;
@@ -156,7 +243,7 @@ export function selectionSourceAnchor(selection: Selection): SelectionSourceAnch
       }
       if (child.nodeType === 1) {
         const el = child as Element;
-        if (el.matches('button, [data-source-ignore], .kiki-cb-tools, [data-streamdown="code-block-header"]')) continue;
+        if (el.matches(SOURCE_IGNORED_SELECTOR)) continue;
         visit(el);
         const omittedRaw = el.getAttribute('data-source-omitted-canonical-chars');
         if (omittedRaw !== null) {
@@ -300,7 +387,7 @@ export function buildAnnotationsPrefix(
 }
 
 const NON_QUOTABLE_ANCESTOR_SELECTOR =
-  '[data-history-fold], [data-system-reminder], [data-system-message], [data-hook-row], [data-tool-row], [data-thinking-row], [data-composer-root]';
+  '[data-history-fold], [data-system-reminder], [data-composer-root], [data-annotation-panel], input, textarea, [contenteditable="true"]';
 
 /**
  * The selection's trimmed text when it lives entirely inside `container`
@@ -316,33 +403,94 @@ export function selectionTextWithin(container: Node, selection: Selection): stri
   return text === '' ? null : text;
 }
 
+function rangeHasQuotableContentIn(container: Node, range: Range): boolean {
+  let foundQuotable = false;
+  const walk = (node: Node): void => {
+    if (foundQuotable) return;
+    if (node.nodeType === 3) {
+      const value = node.textContent ?? '';
+      const length = value.length;
+      if (length === 0) return;
+      let startCmp: number;
+      let endCmp: number;
+      try {
+        startCmp = range.comparePoint(node, 0);
+        endCmp = range.comparePoint(node, length);
+      } catch {
+        return;
+      }
+      if (endCmp === -1 || startCmp === 1) return;
+      const from = node === range.startContainer ? range.startOffset : 0;
+      const to = node === range.endContainer ? range.endOffset : length;
+      if (from >= to) return;
+      if (value.slice(from, to).trim() === '') return;
+      const el = node.parentElement;
+      if (el !== null && el.closest(NON_QUOTABLE_ANCESTOR_SELECTOR) !== null) return;
+      foundQuotable = true;
+      return;
+    }
+    if (node.nodeType === 1 && (node as Element).matches(NON_QUOTABLE_ANCESTOR_SELECTOR)) return;
+    for (let child = node.firstChild; child !== null; child = child.nextSibling) {
+      if (foundQuotable) return;
+      walk(child);
+    }
+  };
+  walk(container);
+  return foundQuotable;
+}
+
 /**
- * Trimmed selection text when both endpoints live inside a single user or
- * assistant `[data-source-block-id]` message body within `container` and
- * outside internal system/process/fold chrome.
+ * Trimmed selection text inside `container` (tolerating triple-click / drag
+ * boundary drift onto outer wrappers, streaming prose, and multi-block
+ * selections) while excluding internal system reminders, collapsed folds,
+ * composer/annotation inputs, and editable fields.
  */
 export function selectionQuotableTextWithin(container: Node, selection: Selection): string | null {
-  const text = selectionTextWithin(container, selection);
-  if (text === null || selection.rangeCount !== 1) return null;
+  if (selection.isCollapsed || selection.rangeCount === 0) return null;
   const range = selection.getRangeAt(0);
-  const startEl = range.startContainer.nodeType === 1
-    ? range.startContainer as Element
-    : range.startContainer.parentElement;
-  const endEl = range.endContainer.nodeType === 1
-    ? range.endContainer as Element
-    : range.endContainer.parentElement;
-  if (startEl === null || endEl === null) return null;
-  const startSource = startEl.closest<HTMLElement>('[data-source-block-id]');
-  const endSource = endEl.closest<HTMLElement>('[data-source-block-id]');
-  if (startSource === null || startSource !== endSource || !container.contains(startSource)) return null;
-  const blockId = startSource.dataset['sourceBlockId'];
-  if (blockId === undefined || blockId === '') return null;
-  if (
-    startEl.closest(NON_QUOTABLE_ANCESTOR_SELECTOR) !== null ||
-    endEl.closest(NON_QUOTABLE_ANCESTOR_SELECTOR) !== null
-  ) {
-    return null;
+  const startIn = container.contains(range.startContainer);
+  const endIn = container.contains(range.endContainer);
+
+  let effectiveRange = range;
+  let text: string;
+
+  if (startIn && endIn) {
+    const startEl = nodeElement(range.startContainer);
+    const endEl = nodeElement(range.endContainer);
+    if (
+      startEl !== null &&
+      endEl !== null &&
+      startEl.closest(NON_QUOTABLE_ANCESTOR_SELECTOR) !== null &&
+      endEl.closest(NON_QUOTABLE_ANCESTOR_SELECTOR) !== null
+    ) {
+      return null;
+    }
+    text = selection.toString().trim();
+  } else {
+    // Allow boundary drift when the selection starts inside `container` (e.g.
+    // triple-click on the last paragraph or dragging slightly past the bottom
+    // edge of the transcript) as long as the range does not enter a composer or
+    // editable field.
+    const anchorIn = selection.anchorNode !== null && container.contains(selection.anchorNode);
+    const intersects = typeof range.intersectsNode === 'function' ? range.intersectsNode(container) : (startIn || endIn);
+    if (!intersects || (!anchorIn && !startIn && !endIn)) return null;
+    const startEl = nodeElement(range.startContainer);
+    const endEl = nodeElement(range.endContainer);
+    if (
+      startEl?.closest('[data-composer-root], [data-annotation-panel], input, textarea, [contenteditable="true"]') !== null ||
+      endEl?.closest('[data-composer-root], [data-annotation-panel], input, textarea, [contenteditable="true"]') !== null
+    ) {
+      return null;
+    }
+    const clamped = range.cloneRange();
+    if (!startIn) clamped.setStart(container, 0);
+    if (!endIn) clamped.setEnd(container, container.childNodes.length);
+    effectiveRange = clamped;
+    text = clamped.toString().trim();
   }
+
+  if (text === '') return null;
+  if (!rangeHasQuotableContentIn(container, effectiveRange)) return null;
   return text;
 }
 
@@ -356,16 +504,24 @@ export function selectionAnchorRect(selection: Selection): DOMRect | null {
   // Non-browser hosts (jsdom) lack range geometry entirely.
   if (typeof range.getBoundingClientRect !== 'function') return null;
   const rect = range.getBoundingClientRect();
-  return rect.width === 0 && rect.height === 0 ? null : rect;
+  if (rect.width > 0 || rect.height > 0) return rect;
+  if (typeof range.getClientRects === 'function') {
+    for (const candidate of Array.from(range.getClientRects())) {
+      if (candidate.width > 0 || candidate.height > 0) return candidate;
+    }
+  }
+  return null;
 }
 
 /**
- * Touch devices get no floating quote button: mobile text selection is
+ * Touch-only devices get no floating quote button: mobile text selection is
  * handle-driven and a hover-style popover fights the native callout bar.
+ * Hybrid laptops with both a touchscreen and mouse/trackpad expose
+ * `(any-pointer: fine)` and keep desktop selection interactions enabled.
  */
 export function isCoarsePointer(): boolean {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
-  return window.matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window;
+  return window.matchMedia('(pointer: coarse)').matches && !window.matchMedia('(any-pointer: fine)').matches;
 }
 
 export function selectionCarryoverPresentation(

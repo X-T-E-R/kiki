@@ -79,6 +79,49 @@ export function isAllowedRendererNavigation(targetUrl: string, daemonOrigin: str
   return parsedTarget.origin === parsedOrigin.origin;
 }
 
+const TRUSTED_RENDERER_PERMISSIONS = new Set([
+  'clipboard-read',
+  'clipboard-sanitized-write',
+  'notifications',
+]);
+
+export function isTrustedRendererOrigin(
+  originOrUrl: string | null | undefined,
+  allowedOrigins: readonly (string | null | undefined)[],
+): boolean {
+  if (typeof originOrUrl !== 'string' || originOrUrl.trim() === '') return false;
+  const parsedTarget = URL.parse(originOrUrl);
+  if (parsedTarget === null) return false;
+  if (
+    parsedTarget.protocol.toLowerCase() === 'kiki-app:' &&
+    parsedTarget.hostname.toLowerCase() === 'localhost'
+  ) {
+    return true;
+  }
+  for (const candidate of allowedOrigins) {
+    if (typeof candidate !== 'string' || candidate.trim() === '') continue;
+    const parsedCandidate = URL.parse(candidate);
+    if (parsedCandidate === null) continue;
+    if (
+      (parsedCandidate.protocol === 'http:' || parsedCandidate.protocol === 'https:') &&
+      isLoopbackHost(parsedCandidate.hostname) &&
+      parsedTarget.origin === parsedCandidate.origin
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isAllowedRendererPermission(
+  permission: string,
+  originOrUrl: string | null | undefined,
+  allowedOrigins: readonly (string | null | undefined)[],
+): boolean {
+  if (!TRUSTED_RENDERER_PERMISSIONS.has(permission)) return false;
+  return isTrustedRendererOrigin(originOrUrl, allowedOrigins);
+}
+
 export function shouldBlockRendererAccelerator(input: {
   readonly type: string;
   readonly key: string;

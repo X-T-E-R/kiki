@@ -1,6 +1,7 @@
 import { lazy, Suspense } from 'react';
 import { useLocation } from 'react-router-dom';
 
+import { EditableInputContextMenu } from './components/EditableInputContextMenu';
 import { shouldUseMobileShell } from './mobile/mobileShellRoute';
 
 let mobileShellPromise: Promise<{ default: (typeof import('./mobile/MobileAppShell'))['MobileAppShell'] }> | undefined;
@@ -36,8 +37,11 @@ export function ShellEntry() {
   const useMobile = shouldUseMobileShell(location);
 
   return (
-    <Suspense fallback={<div className="min-h-dvh w-full bg-paper" aria-busy="true" />}>
-      {useMobile ? <MobileAppShell /> : <DesktopApp />}
-    </Suspense>
+    <>
+      <Suspense fallback={<div className="min-h-dvh w-full bg-paper" aria-busy="true" />}>
+        {useMobile ? <MobileAppShell /> : <DesktopApp />}
+      </Suspense>
+      <EditableInputContextMenu />
+    </>
   );
 }

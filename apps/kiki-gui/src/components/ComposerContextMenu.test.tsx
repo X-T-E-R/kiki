@@ -6,7 +6,10 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { I18nProvider } from '../i18n';
+import type { ComposerInputHandle } from '../lib/composerInput';
+import { ComposerCodeMirror } from './ComposerCodeMirror';
 import { useComposerContextMenu } from './ComposerContextMenu';
+import { EditableInputContextMenu } from './EditableInputContextMenu';
 
 const containers: HTMLDivElement[] = [];
 const roots: ReturnType<typeof createRoot>[] = [];
@@ -246,5 +249,212 @@ describe('useComposerContextMenu clipping behaviours', () => {
     const textarea = container.querySelector('textarea')!;
     expect(textarea.selectionStart).toBe(0);
     expect(textarea.selectionEnd).toBe(textarea.value.length);
+  });
+
+  it('pastes plain text cleanly without a bogus clipboard-file sentinel when rich text also carries non-text MIME types', async () => {
+    const { clipboard } = mockClipboard('');
+    const getType = vi.fn((type: string) =>
+      Promise.resolve({ text: async (): Promise<string> => (type === 'text/plain' ? 'from-feishu' : '<p>from-feishu</p>') }),
+    );
+    Object.assign(clipboard, {
+      read: vi.fn(async () => [{ types: ['text/plain', 'text/html', 'application/rtf', 'web custom/format'], getType }]),
+    });
+    const onPasteFiles = vi.fn();
+    const { container } = await mount(undefined, onPasteFiles);
+    await openMenu(container, 6, 11);
+
+    await act(async () => {
+      (document.querySelector('[data-menu-action="paste"]') as HTMLButtonElement).click();
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+
+    expect(onPasteFiles).not.toHaveBeenCalled();
+    expect(container.querySelector('textarea')!.value).toBe('hello from-feishu');
+  });
+
+  it('falls back to readText when clipboard.read() returns empty items', async () => {
+    const { clipboard } = mockClipboard('fallback-text');
+    Object.assign(clipboard, { read: vi.fn(async () => []) });
+    const onPasteFiles = vi.fn();
+    const { container } = await mount(undefined, onPasteFiles);
+    await openMenu(container, 6, 11);
+
+    await act(async () => {
+      (document.querySelector('[data-menu-action="paste"]') as HTMLButtonElement).click();
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+
+    expect(clipboard.readText).toHaveBeenCalled();
+    expect(container.querySelector('textarea')!.value).toBe('hello fallback-text');
+  });
+
+  it('stays open when an unrelated sibling transcript container scrolls during streaming', async () => {
+    mockClipboard('pasted');
+    const { container } = await mount();
+    const siblingScroller = document.createElement('div');
+    document.body.append(siblingScroller);
+    try {
+      await openMenu(container, 0, 5);
+      expect(document.querySelector('[data-composer-context-menu]')).not.toBeNull();
+      await act(async () => {
+        siblingScroller.dispatchEvent(new Event('scroll', { bubbles: false }));
+      });
+      expect(document.querySelector('[data-composer-context-menu]')).not.toBeNull();
+    } finally {
+      siblingScroller.remove();
+    }
+  });
+
+  it('supports Cut, Copy, Paste, and Select All on real CodeMirror ComposerInputHandle even inside a dialog', async () => {
+    const { written } = mockClipboard('CODE_MIRROR');
+    let latestValue = 'alpha beta';
+    function CodeMirrorHarness() {
+      const [value, setValue] = useState('alpha beta');
+      latestValue = value;
+      const inputRef = useRef<ComposerInputHandle | null>(null);
+      const { onContextMenu, menu } = useComposerContextMenu({
+        textareaRef: inputRef,
+        onChange: setValue,
+      });
+      return (
+        <div role="dialog" aria-label="Modal composer">
+          <div data-composer-editor onContextMenu={onContextMenu}>
+            <ComposerCodeMirror
+              inputRef={inputRef}
+              value={value}
+              references={[]}
+              disabled={false}
+              label="Prompt"
+              placeholder=""
+              agentId="main"
+              onChange={(next) => { setValue(next); }}
+              onSelection={() => {}}
+              onKeyDown={() => {}}
+              onFocus={() => {}}
+              onBlur={() => {}}
+              onCompositionStart={() => {}}
+              onCompositionEnd={() => {}}
+              onPaste={() => {}}
+            />
+          </div>
+          {menu}
+        </div>
+      );
+    }
+
+    const container = document.createElement('div');
+    document.body.append(container);
+    containers.push(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(
+        <I18nProvider>
+          <CodeMirrorHarness />
+        </I18nProvider>,
+      );
+    });
+
+    const content = container.querySelector<HTMLElement>('[data-composer-input]')!;
+    const line = content.querySelector<HTMLElement>('.cm-line') ?? content;
+    const handle = (await import('../lib/composerInput')).composerInputOf(content)!;
+    expect(handle).not.toBeNull();
+
+    handle.setSelectionRange(6, 10); // "beta"
+    await act(async () => {
+      line.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 24, clientY: 24 }));
+    });
+    expect(document.querySelector('[data-composer-context-menu]')).not.toBeNull();
+
+    // Cut "beta"
+    await act(async () => {
+      (document.querySelector('[data-menu-action="cut"]') as HTMLButtonElement).click();
+      for (let i = 0; i < 4; i += 1) await Promise.resolve();
+    });
+    expect(written).toEqual(['beta']);
+    expect(latestValue).toBe('alpha ');
+
+    // Paste "CODE_MIRROR" at caret
+    handle.setSelectionRange(6, 6);
+    await act(async () => {
+      line.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 24, clientY: 24 }));
+    });
+    await act(async () => {
+      (document.querySelector('[data-menu-action="paste"]') as HTMLButtonElement).click();
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+    expect(latestValue).toBe('alpha CODE_MIRROR');
+  });
+});
+
+describe('EditableInputContextMenu global fallback', () => {
+  it('provides Cut, Copy, Paste, and Select All on controlled inputs and textareas without overriding prevented menus', async () => {
+    const { written } = mockClipboard('REPLACED');
+    let fieldValue = 'note draft';
+
+    function InputHarness() {
+      const [val, setVal] = useState('note draft');
+      fieldValue = val;
+      return (
+        <>
+          <textarea
+            data-annotation-panel-input=""
+            value={val}
+            onChange={(event) => { setVal(event.target.value); }}
+          />
+          <input
+            data-custom-prevented=""
+            value="guarded"
+            readOnly
+            onContextMenu={(event) => { event.preventDefault(); }}
+          />
+          <EditableInputContextMenu />
+        </>
+      );
+    }
+
+    const container = document.createElement('div');
+    document.body.append(container);
+    containers.push(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(
+        <I18nProvider>
+          <InputHarness />
+        </I18nProvider>,
+      );
+    });
+
+    const guarded = container.querySelector<HTMLInputElement>('[data-custom-prevented]')!;
+    await act(async () => {
+      guarded.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 10 }));
+    });
+    expect(document.querySelector('[data-editable-context-menu]')).toBeNull();
+
+    const area = container.querySelector<HTMLTextAreaElement>('[data-annotation-panel-input]')!;
+    area.focus();
+    area.setSelectionRange(5, 10); // "draft"
+    await act(async () => {
+      area.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 30, clientY: 30 }));
+    });
+    expect(document.querySelector('[data-editable-context-menu]')).not.toBeNull();
+
+    await act(async () => {
+      (document.querySelector('[data-menu-action="copy"]') as HTMLButtonElement).click();
+      await Promise.resolve();
+    });
+    expect(written).toEqual(['draft']);
+
+    area.setSelectionRange(5, 10);
+    await act(async () => {
+      area.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 30, clientY: 30 }));
+    });
+    await act(async () => {
+      (document.querySelector('[data-menu-action="paste"]') as HTMLButtonElement).click();
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+    expect(fieldValue).toBe('note REPLACED');
+    expect(area.value).toBe('note REPLACED');
   });
 });
