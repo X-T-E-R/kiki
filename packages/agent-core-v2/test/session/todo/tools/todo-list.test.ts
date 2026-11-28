@@ -5,8 +5,20 @@ import { NOTE_SECTIONS, mergeTodoNotes, type TodoNotes } from '#/session/todo/to
 import { ITodoListTool, TodoListInputSchema, TodoNotesSchema } from '#/agent/tools/todo-list/todo-list';
 import { TodoListTool } from '#/agent/tools/todo-list/todoListTool';
 import { IAgentScopeContext, makeAgentScopeContext } from '#/agent/scopeContext/scopeContext';
-import { TestInstantiationService } from '#/_base/di/test';
+import { IAgentToolExecutorService } from '#/agent/toolExecutor/toolExecutor';
+import { AgentToolExecutorService } from '#/agent/toolExecutor/toolExecutorService';
+import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
+import { AgentToolRegistryService } from '#/agent/toolRegistry/toolRegistryService';
+import { IAgentToolResultTruncationService } from '#/agent/toolResultTruncation/toolResultTruncation';
+import { IEventBus } from '#/app/event/eventBus';
+import { ITelemetryService } from '#/app/telemetry/telemetry';
+import { DisposableStore } from '#/_base/di/lifecycle';
+import { createServices, TestInstantiationService } from '#/_base/di/test';
 import { SyncDescriptor } from '#/_base/di/descriptors';
+import { registerLogServices } from '../../../_base/log/stubs';
+import { recordingTelemetry } from '../../../app/telemetry/stubs';
+import { registerStateServices } from '../../../state/stubs';
+import { registerTestAgentWireServices } from '../../../wire/stubs';
 import { executeTool } from '../../../tools/fixtures/execute-tool';
 
 const signal = new AbortController().signal;
@@ -137,6 +149,60 @@ describe('TodoListTool', () => {
       expect(fixture.getTodos()).toEqual([{ title: 'keep', status: 'pending' }]);
     }
     await fixture.dispose();
+  });
+
+  it('surfaces exact character count via AgentToolExecutorService instead of AJV anyOf rejection', async () => {
+    const disposables = new DisposableStore();
+    const fixture = makeTool([{ title: 'keep', status: 'pending' }]);
+    const ix = createServices(disposables, {
+      additionalServices: (reg) => {
+        registerStateServices(reg);
+        registerTestAgentWireServices(reg, 'wire/todo-list-executor');
+        reg.define(IAgentToolRegistryService, AgentToolRegistryService);
+        reg.define(IAgentToolExecutorService, AgentToolExecutorService);
+        reg.defineInstance(IAgentScopeContext, makeAgentScopeContext({ agentId: 'child', agentScope: 'child' }));
+        reg.defineInstance(ITelemetryService, recordingTelemetry([]));
+        reg.defineInstance(IAgentToolResultTruncationService, {
+          _serviceBrand: undefined,
+          truncateForModel: async (input) => input.result,
+        });
+        reg.defineInstance(IEventBus, {
+          publish: () => {},
+          subscribe: () => ({ dispose: () => {} }),
+        } as unknown as IEventBus);
+        registerLogServices(reg);
+      },
+      strict: true,
+    });
+    const registry = ix.get(IAgentToolRegistryService);
+    const executor = ix.get(IAgentToolExecutorService);
+    registry.register(fixture.tool);
+    try {
+      const results = [];
+      for await (const item of executor.execute(
+        [
+          {
+            id: 'oversized-note',
+            type: 'function',
+            name: TODO_LIST_TOOL_NAME,
+            arguments: JSON.stringify({ notes: { evidence: 'e'.repeat(1_525) } }),
+          },
+        ],
+        { turnId: 2, step: 4, signal },
+      )) {
+        results.push(item);
+      }
+      expect(results).toHaveLength(1);
+      expect(results[0]?.result.isError).toBe(true);
+      expect(results[0]?.result.output).toContain('Working notes section notes.evidence has 1525 characters (limit: 1,500).');
+      expect(results[0]?.result.output).not.toContain('anyOf');
+      expect(fixture.getNotes()).toBeUndefined();
+      expect(fixture.getTodos()).toEqual([{ title: 'keep', status: 'pending' }]);
+      expect(JSON.stringify(fixture.tool.parameters)).toContain('Limit: 1,500 characters.');
+    } finally {
+      await disposables.dispose();
+      await fixture.dispose();
+    }
   });
 
   it('resolveExecution description reflects the mode', async () => {
