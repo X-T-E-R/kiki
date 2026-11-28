@@ -102,6 +102,7 @@ export const composerEn = {
   'composer.contextMenuAria': 'Input actions',
   'composer.contextTrayAria': 'Attached to this message',
   'composer.continuing': '{count} more still running',
+  'composer.effort.off': 'Off',
   'composer.effort.high': 'High',
   'composer.effort.low': 'Low',
   'composer.effort.max': 'Max',
