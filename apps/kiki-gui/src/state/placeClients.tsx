@@ -33,7 +33,7 @@ import { Icon, Spinner } from '../components/icons';
 import { SpaceStamp } from '../components/SpaceStamp';
 import { useHost } from '../host';
 import { useI18n } from '../i18n';
-import { ApiError, KikiClient, createRemoteSpaceClient } from '../lib/client';
+import { ApiError, KikiClient, createLocalHomeSpaceClient, createRemoteSpaceClient } from '../lib/client';
 import { stripPlacePrefix } from '../lib/placeRoutes';
 import { MAIN_SPACE_ID, currentSpaceId, type SpaceListItem } from '../lib/spaces';
 import {
@@ -56,8 +56,6 @@ export function asLocalHomePlacesHost(host: unknown): LocalHomePlacesHostSeam {
   return (typeof host === 'object' && host !== null ? host : {}) as LocalHomePlacesHostSeam;
 }
 
-const LOCAL_HOME_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/u;
-
 /** Build a pooled `KikiClient` targeting `GET/POST /api/local-homes/:homeId/<subpath>` + WS `/api/local-homes/:homeId/events`. */
 export function buildLocalHomePlaceClient(
   baseConfig: { readonly url: string; readonly token?: string },
@@ -68,55 +66,11 @@ export function buildLocalHomePlaceClient(
     readonly fetch?: typeof fetch;
   },
 ): KikiClient {
-  if (!LOCAL_HOME_ID_PATTERN.test(homeId) || homeId === '.' || homeId === '..') {
-    throw new Error('Invalid local homeId');
-  }
-  const endpoint = (baseConfig.url === '' ? globalThis.location.origin : baseConfig.url).replace(/\/+$/u, '');
-  const prefix = `${endpoint}/api/local-homes/${encodeURIComponent(homeId)}`;
-  const token = baseConfig.token ?? '';
-  const fetchImpl = options?.fetch ?? globalThis.fetch;
-  const localHomeFetch: typeof fetch = async (input, init = {}) => {
-    const rawUrl =
-      input instanceof Request
-        ? input.url
-        : input instanceof URL
-          ? input.toString()
-          : String(input);
-    const parsed = new URL(rawUrl, endpoint);
-    const suffix = parsed.pathname.startsWith('/api/')
-      ? parsed.pathname.slice('/api'.length)
-      : parsed.pathname === '/api'
-        ? ''
-        : parsed.pathname;
-    const targetUrl = `${prefix}${suffix}${parsed.search}`;
-    const headers = new Headers(init.headers ?? (input instanceof Request ? input.headers : undefined));
-    if (token !== '') {
-      headers.set('authorization', `Bearer ${token}`);
-    }
-    const method = init.method ?? (input instanceof Request ? input.method : 'GET');
-    const body =
-      init.body !== undefined
-        ? init.body
-        : input instanceof Request && method !== 'GET' && method !== 'HEAD'
-          ? input.body
-          : undefined;
-    return fetchImpl(targetUrl, {
-      ...init,
-      method,
-      headers,
-      body,
-      redirect: 'error',
-    });
-  };
-  const ws = new URL(`${prefix}/events`);
-  ws.protocol = ws.protocol === 'https:' ? 'wss:' : 'ws:';
-  return new KikiClient({
-    baseUrl: endpoint,
-    token,
-    timeoutMs: options?.timeoutMs,
-    onSessionMutation: options?.onSessionMutation,
-    transport: { fetch: localHomeFetch, eventsUrl: ws.toString() },
-  });
+  return createLocalHomeSpaceClient(
+    { url: baseConfig.url, token: baseConfig.token ?? '' },
+    homeId,
+    options,
+  );
 }
 
 export function isLocalHomeColdError(error: unknown): boolean {
