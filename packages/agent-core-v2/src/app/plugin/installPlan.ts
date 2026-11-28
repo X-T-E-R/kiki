@@ -94,7 +94,10 @@ export function contributionNames(manifest: PluginManifest): readonly string[] {
     ...Object.entries(manifest.kiki?.dependencies ?? {}).map(([id, range]) => `dependency:${id}@${range}`),
     ...(manifest.kiki?.panels ?? []).map((panel) => `panel:${panel.id}`),
     ...(manifest.kiki?.guiSlots ?? [])
-      .filter((slot) => !(slot.slot === 'sidebar-panel' && slot.id === `panel:${slot.panelId}`))
+      .filter((slot) => !(
+        (slot.slot === 'sidebar-panel' && slot.id === `panel:${slot.panelId}`)
+        || (slot.slot === 'rail-item' && slot.panelId !== undefined && slot.id === `panel:${slot.panelId}`)
+      ))
       .map((slot) => `gui-slot:${slot.slot}:${slot.id}`),
     ...(manifest.kiki?.routes ?? []).map((route) => `route:${route.method}:${route.subpath}`),
     ...(manifest.kiki?.promptContext === true ? ['prompt-context'] : []),

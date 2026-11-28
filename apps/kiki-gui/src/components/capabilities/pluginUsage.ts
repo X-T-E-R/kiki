@@ -70,11 +70,11 @@ export function panelScopeFrom(
  * Until the slot is known and no scope was requested, say nothing.
  */
 export function panelSheetNotice(input: {
-  readonly slot?: 'sidebar' | 'workspace' | 'settings';
+  readonly slot?: 'sidebar' | 'workspace' | 'settings' | 'rail';
   readonly target?: PluginUsageTarget;
   readonly sessionId?: string;
 }): 'session' | 'workspace' | 'settings' | 'session-required' | 'pending' {
-  if (input.slot === 'workspace' || (input.target !== undefined && 'workspace_id' in input.target)) return 'workspace';
+  if (input.slot === 'workspace' || input.slot === 'rail' || (input.target !== undefined && 'workspace_id' in input.target)) return 'workspace';
   if (input.slot === 'settings') return 'settings';
   const hasSession = input.sessionId !== undefined || (input.target !== undefined && 'session_id' in input.target);
   if (input.slot === 'sidebar') return hasSession ? 'session' : 'session-required';

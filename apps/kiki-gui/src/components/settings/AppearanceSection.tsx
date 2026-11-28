@@ -1,5 +1,10 @@
-import { useState, useSyncExternalStore } from 'react';
+import { useMemo, useState, useSyncExternalStore } from 'react';
 
+import {
+  listPinnableRailPluginCandidates,
+  resolvePluginLocalizedText,
+  resolveRailPluginItems,
+} from '@kiki/session-core';
 import {
   ALL_SIDEBAR_NAV_KEYS,
   CHAT_WIDTH_CHOICES,
@@ -12,6 +17,7 @@ import {
   MIN_CODE_FONT_SIZE,
   MIN_PROSE_FONT_SIZE,
   MIN_UI_ZOOM,
+  setRailPluginPinned,
   settingsServerSnapshot,
   settingsSnapshot,
   shownPinnedNavItems,
@@ -46,6 +52,7 @@ import {
 import { prefersDark, resolveTheme } from '../../lib/theme';
 import { Hint, Toggle } from '../controls';
 import { Icon } from '../icons';
+import { usePluginGuiSlots } from '../plugins/PluginComposerSlots';
 import { SECONDARY_BUTTON } from '../ui';
 import { AppearancePacks } from './AppearancePacks';
 import { BackgroundSettings, useBackgroundPrefs } from './BackgroundSettings';
@@ -209,10 +216,26 @@ function ScaleStepper({
  * something is customized (the theme choice does not count).
  */
 export function AppearanceSection() {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const settings = useSyncExternalStore(subscribeSettings, settingsSnapshot, settingsServerSnapshot);
   const layoutPrefs = useLayoutPreferences();
   const phone = usePhoneMode();
+  const { slots: pluginGuiSlots } = usePluginGuiSlots({});
+  const pinnableRailPlugins = useMemo(
+    () => listPinnableRailPluginCandidates(pluginGuiSlots),
+    [pluginGuiSlots],
+  );
+  const activeRailPluginKeys = useMemo(
+    () =>
+      new Set(
+        resolveRailPluginItems({
+          slots: pluginGuiSlots,
+          pinnedRailPlugins: layoutPrefs.pinnedRailPlugins,
+          unpinnedRailPlugins: layoutPrefs.unpinnedRailPlugins,
+        }).map((item) => item.key),
+      ),
+    [layoutPrefs.pinnedRailPlugins, layoutPrefs.unpinnedRailPlugins, pluginGuiSlots],
+  );
   const { client, localClient, meta, connectionId } = useConnection();
   const inPairedSpace = typeof connectionId === 'string' && connectionId !== '';
   const controlClient = localClient ?? (inPairedSpace ? null : client) ?? null;
@@ -448,6 +471,48 @@ export function AppearanceSection() {
               })}
             </div>
           </div>
+          {pinnableRailPlugins.length > 0 ? (
+            <div className="space-y-2 py-1.5" data-settings-field data-appearance-rail-plugins>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span id="rail-plugins-tools-label" className="text-[13px] text-ink">
+                  {t('st.sidebarNav.railPluginsTitle')}
+                </span>
+                {inSpace ? <span className="text-[12px] text-ink-faint">{t('st.scope.device')}</span> : null}
+              </div>
+              <Hint>{t('st.sidebarNav.railPluginsHint')}</Hint>
+              <div
+                role="group"
+                aria-labelledby="rail-plugins-tools-label"
+                className="flex flex-wrap items-center gap-1.5 pt-0.5"
+              >
+                {pinnableRailPlugins.map((candidate) => {
+                  const checked = activeRailPluginKeys.has(candidate.key);
+                  const title = resolvePluginLocalizedText(candidate.title, locale);
+                  return (
+                    <button
+                      key={candidate.key}
+                      type="button"
+                      aria-pressed={checked}
+                      data-appearance-rail-plugin-toggle={candidate.key}
+                      onClick={() => {
+                        setRailPluginPinned(candidate.key, !checked, candidate.defaultPinned);
+                      }}
+                      className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[12.5px] leading-4 transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink ${
+                        checked
+                          ? 'border-ink/25 bg-ink/[0.075] font-bold text-ink'
+                          : 'border-hairline bg-paper font-normal text-ink-soft hover:bg-ink/[0.03] hover:text-ink'
+                      }`}
+                    >
+                      {checked ? (
+                        <Icon name="check" size={12} className="shrink-0 text-ink" />
+                      ) : null}
+                      <span>{title}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
           <SettingField
             label={t('st.sidebarNav.autoHideSingleSpaceRail')}
             htmlFor="auto-hide-single-space-rail"

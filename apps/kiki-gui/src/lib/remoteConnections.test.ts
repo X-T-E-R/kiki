@@ -5,10 +5,12 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import type { RemoteConnection } from '@kiki/protocol';
 
 import {
-  browsableRemote, completeConnectionEndpoint, connectionAddress, connectionIdOfSpaceKey, endpointIssue, endpointNetworkKind, fingerprint, formatPairingCode, formatPairingUri, identityBlock, pairingCodeIssue, parsePairingUri,
-  invitationBlock, labelIssue, readIdentityBlock, readInvitationBlock, remoteSpaceKey, remoteSpaceScope,
+  browsableRemote, completeConnectionEndpoint, connectionAddress, connectionIdOfSpaceKey, connectionStateTone, dedupeCanonicalGuiConnections, endpointIssue, endpointNetworkKind, fingerprint, formatPairingCode, formatPairingUri, identityBlock, pairingCodeIssue, parsePairingUri,
+  invitationBlock, labelIssue, readExtendedRemoteConnection, readIdentityBlock, readInvitationBlock, remoteSpaceKey, remoteSpaceScope,
   remoteSummaryView, purposeKeys, spacePlatformLabel,
 } from './remoteConnections';
+import { dedupeSshHostsForOverview } from '../components/SpacesOverviewPage';
+import { buildRemoteCandidateRoutes } from '../components/settings/remote/RemotePathDiagnostics';
 import { configureSpaceStorage } from './spaceStorage';
 import { readHomeViewRoute, writeSpaceViewRoute } from './spaceViewState';
 import { connectionFailureText } from '../components/settings/remote/parts';
@@ -207,5 +209,82 @@ describe('server refusals in the person’s terms', () => {
 
   it('leaves an unknown reason for the caller to pass through', () => {
     expect(connectionFailureText('something_new')).toBeNull();
+  });
+});
+
+describe('calm 5-tone states, canonical deduplication, candidate routes & SSH dedup', () => {
+  it('promotes high-RTT (>=1000ms) online peers to degraded and maps 5-tone states', () => {
+    const healthy = readExtendedRemoteConnection(record({ endpoint: 'https://100.64.0.10:19918', rttMs: 14 }));
+    expect(healthy.state).toBe('online');
+    expect(healthy.activeTransport).toBe('tailscale');
+    expect(connectionStateTone(healthy.state)).toBe('online');
+
+    const relayedSlow = readExtendedRemoteConnection(record({ endpoint: 'https://100.64.0.20:19918', rttMs: 2134 }));
+    expect(relayedSlow.state).toBe('degraded');
+    expect(connectionStateTone(relayedSlow.state)).toBe('degraded');
+
+    const recovering = readExtendedRemoteConnection(
+      Object.assign(record({ state: 'offline' }), { state: 'reconnecting', retryAttempt: 2 }),
+    );
+    expect(recovering.state).toBe('reconnecting');
+    expect(recovering.retryAttempt).toBe(2);
+    expect(connectionStateTone(recovering.state)).toBe('reconnecting');
+  });
+
+  it('coalesces duplicate GUI records for the same homeId and drops self-loopback + bridge-only ghosts', () => {
+    const localHome = '11111111-0000-4000-8000-000000000001';
+    const laptopHome = '22222222-0000-4000-8000-000000000002';
+    const staleLaptop = record({
+      id: A,
+      label: 'Studio Laptop (stale)',
+      target: { homeId: laptopHome, hostId: 'laptop-old', protocol: 1 },
+      state: 'offline',
+      lastConnectedAt: 100,
+    });
+    const liveLaptop = record({
+      id: B,
+      label: 'Studio Laptop',
+      target: { homeId: laptopHome, hostId: 'laptop-live', protocol: 1 },
+      state: 'online',
+      rttMs: 42,
+      lastConnectedAt: 200,
+    });
+    const ghostBridge = record({
+      id: '3c1f5a36-9d24-4e58-b1c7-6f30a2e8b699',
+      purposes: ['bridge'],
+      target: { homeId: laptopHome, hostId: 'laptop-live', protocol: 1 },
+    });
+    const selfLoop = record({
+      id: '4c1f5a36-9d24-4e58-b1c7-6f30a2e8b698',
+      target: { homeId: localHome, hostId: 'self', protocol: 1 },
+    });
+    const deduped = dedupeCanonicalGuiConnections([staleLaptop, ghostBridge, selfLoop, liveLaptop], localHome);
+    expect(deduped.map((item) => item.id)).toEqual([B]);
+  });
+
+  it('builds candidate routes including LAN, VPN, Relay and reverse peer_socket grant', () => {
+    const peer = record({
+      endpoint: 'https://100.64.0.20:19918',
+      endpoints: ['https://192.168.1.50:19918', 'https://100.64.0.20:19918'],
+      relayEndpoints: ['wss://relay.example.test/stream/abc'],
+    });
+    const routes = buildRemoteCandidateRoutes(peer, 'aaaa1111-2222-3333-4444-555555555555');
+    expect(routes.map((r) => ({ transport: r.transport, active: r.active }))).toEqual([
+      { transport: 'tailscale', active: true },
+      { transport: 'lan', active: false },
+      { transport: 'relay', active: false },
+      { transport: 'peer_socket', active: false },
+    ]);
+  });
+
+  it('deduplicates SSH host aliases against raw IP entries while keeping distinct explicit users apart', () => {
+    const hosts = [
+      { id: 'raw-ip', name: '192.168.1.50', hostname: '192.168.1.50', source: 'ssh-config' as const },
+      { id: 'studio-mac', name: 'Studio Mac', hostname: '192.168.1.50', user: 'dev', source: 'kiki' as const },
+      { id: 'gpu-alice', name: 'gpu-alice', hostname: '10.0.0.9', user: 'alice', source: 'kiki' as const },
+      { id: 'gpu-bob', name: 'gpu-bob', hostname: '10.0.0.9', user: 'bob', source: 'kiki' as const },
+    ];
+    const deduped = dedupeSshHostsForOverview(hosts);
+    expect(deduped.map((h) => h.id)).toEqual(['studio-mac', 'gpu-alice', 'gpu-bob']);
   });
 });

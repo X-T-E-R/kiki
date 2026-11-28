@@ -19,9 +19,11 @@ import {
   requestPluginPromptInsert,
   resolvePluginLocalizedText,
   resolvePluginToolFieldValue,
+  resolveRailPluginItems,
   selectComposerToolbarSlots,
   selectInspectorTabSlots,
   selectMessageActionSlots,
+  selectRailItemSlots,
   selectSettingsSectionSlots,
   selectSidebarPanelSlots,
   selectSlashCommandSlots,
@@ -342,5 +344,73 @@ describe('plugin prompt insertion bus', () => {
     expect(interpolatePluginPromptText('Run $ARGUMENTS   ', '')).toBe('Run');
     expect(interpolatePluginPromptText('Review this', '  --strict  ')).toBe('Review this\n--strict');
     expect(interpolatePluginPromptText('Review this', '  ')).toBe('Review this');
+  });
+});
+
+describe('rail plugin item resolution', () => {
+  it('orders self-declared rail-item slots, merges status-capsule telemetry, and applies user pin/unpin overrides', () => {
+    const slots: PluginGuiSlotContribution[] = [
+      {
+        slot: 'rail-item',
+        pluginId: 'kiki-relay',
+        id: 'panel:relay',
+        icon: 'globe',
+        title: { default: 'Encrypted Relay', zh: '加密中转' },
+        panelId: 'relay',
+        openMode: 'page',
+        defaultPinned: true,
+        dotTone: 'none',
+        bridge: 'kiki.panel.v1',
+        order: 20,
+      },
+      {
+        slot: 'status-capsule',
+        pluginId: 'kiki-relay',
+        id: 'relay-health',
+        label: { default: 'Relay' },
+        dotTone: 'ok',
+        order: 1,
+      },
+      {
+        slot: 'composer-toolbar',
+        pluginId: 'example-workbench',
+        id: 'wb-toolbar',
+        icon: 'terminal',
+        label: { default: 'Workbench' },
+        tone: 'accent',
+        badgeText: '3',
+        order: 40,
+        action: { kind: 'open_plugin_panel', panelId: 'workbench' },
+      },
+      {
+        slot: 'sidebar-panel',
+        pluginId: 'kiki-phone',
+        id: 'panel:preview',
+        title: { default: 'Phone Preview' },
+        panelId: 'preview',
+        bridge: 'kiki.panel.v1',
+        order: 50,
+      },
+    ];
+
+    expect(selectRailItemSlots(slots).map((s) => s.id)).toEqual(['panel:relay']);
+
+    const defaults = resolveRailPluginItems({ slots });
+    expect(defaults).toHaveLength(1);
+    expect(defaults[0]).toMatchObject({
+      key: 'kiki-relay:relay',
+      openMode: 'page',
+      dotTone: 'ok',
+    });
+
+    const customized = resolveRailPluginItems({
+      slots,
+      pinnedRailPlugins: ['example-workbench:workbench', 'kiki-phone:preview'],
+      unpinnedRailPlugins: ['kiki-relay:relay'],
+    });
+    expect(customized.map((item) => [item.key, item.openMode, item.dotTone, item.badgeText])).toEqual([
+      ['example-workbench:workbench', 'workspace', 'active', '3'],
+      ['kiki-phone:preview', 'workspace', 'none', undefined],
+    ]);
   });
 });

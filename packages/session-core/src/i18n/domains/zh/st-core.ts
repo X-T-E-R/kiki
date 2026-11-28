@@ -1867,6 +1867,8 @@ export const stCoreZh = {
   'st.sidebarNav.autoHideSingleSpaceRail': '只有一个空间时自动隐藏最左侧空间栏',
   'st.sidebarNav.autoHideSingleSpaceRailHint': '默认保持显示，避免新增设备或空间时界面跳动；开启后在单空间下自动收起。',
   'st.sidebarNav.railHint': '左侧空间栏开启时，「待办」与「运行」默认收在最左栏聚合入口；勾选可在每个空间的侧栏内单独显示该空间自己的待办与运行。',
+  'st.sidebarNav.railPluginsHint': '声明为全局栏的插件（如加密中转）默认常驻最左侧栏，也可将任意插件面板固定到最左侧栏。',
+  'st.sidebarNav.railPluginsTitle': '最左侧栏常驻插件',
   'st.sidebarNav.title': '侧栏常用工具',
   'st.sidecar.builtinSkills': '包含内置产品技能',
   'st.sidecar.pendingFields': '待生效字段：{fields}。此标记会一直显示，直到桌面端完成验证重启，或你在浏览器中明确确认。',

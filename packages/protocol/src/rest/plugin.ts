@@ -49,7 +49,7 @@ export const pluginPrerequisiteInstallSchema = /* @__PURE__ */ z.object({
 });
 
 export const pluginPanelSummarySchema = /* @__PURE__ */ z.object({
-  pluginId: z.string(), id: z.string(), label: z.string(), slot: z.enum(['sidebar', 'workspace', 'settings']),
+  pluginId: z.string(), id: z.string(), label: z.string(), slot: z.enum(['sidebar', 'workspace', 'settings', 'rail']),
 });
 export const pluginPanelDocumentSchema = /* @__PURE__ */ z.object({ html: z.string(), url: z.string().optional(), sandbox: z.literal('allow-scripts') });
 export const pluginPanelBridgeRequestSchema = /* @__PURE__ */ z.discriminatedUnion('method', [

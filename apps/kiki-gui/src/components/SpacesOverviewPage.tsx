@@ -1,11 +1,10 @@
 import { useMemo, useState } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQueryClient } from '@tanstack/react-query';
 
 import {
-  relayStatusSchema,
   type ConnectionGrant,
-  type RelayStatus,
   type RemoteConnection,
+  type SshHost,
 } from '@kiki/protocol';
 import {
   resolvePluginLocalizedText,
@@ -25,14 +24,19 @@ import {
   browsableRemote,
   connectionAddress,
   connectionsApi,
+  dedupeCanonicalGuiConnections,
   endpointNetworkKind,
   extractRelayTargetFingerprint,
+  formatCompactRtt,
   hasGuiPurpose,
+  isRemoteReachable,
+  readExtendedRemoteConnection,
   remoteConnectionKeys,
   remoteSpaceKey,
   remoteSummaryView,
   spacePlatformLabel,
   useInboundStatus,
+  useRelayStatus,
   useRemoteConnections,
 } from '../lib/remoteConnections';
 import { useConversationSeen } from '../lib/conversationOpen';
@@ -70,7 +74,11 @@ import {
 } from './plugins/PluginComposerSlots';
 import { AddConnectionBySshDialog } from './settings/remote/AddConnectionBySshDialog';
 import { PairSheet } from './settings/remote/PairSheet';
-import { connectionFailureText } from './settings/remote/parts';
+import { ConnectionStateDot, connectionFailureText } from './settings/remote/parts';
+import {
+  RemotePathDiagnostics,
+  progressiveReconnectCopy,
+} from './settings/remote/RemotePathDiagnostics';
 import {
   ThreadMessagesPanel,
   type ThreadMessagesSubject,
@@ -98,10 +106,14 @@ const COMPACT_GHOST_ACTION =
   'inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-[12px] leading-4 font-normal text-ink-soft transition-colors hover:bg-ink/[0.05] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink pointer-coarse:min-h-10';
 
 function deriveTransportTag(record: RemoteConnection): string | null {
-  const transportKind = record.transport?.kind;
-  if (transportKind === 'ssh') return 'SSH';
-  if (transportKind === 'ccp_tunnel') return 'Tunnel';
-  const ep = record.endpoint.trim();
+  const ext = readExtendedRemoteConnection(record);
+  if (ext.activeTransport === 'ssh') return 'SSH';
+  if (ext.activeTransport === 'ccp_tunnel') return 'Tunnel';
+  if (ext.activeTransport === 'peer_socket') return 'Reverse';
+  if (ext.activeTransport === 'relay') return 'Relay';
+  if (ext.activeTransport === 'lan') return 'LAN';
+  if (ext.activeTransport === 'tailscale') return 'VPN';
+  const ep = (ext.activeEndpoint ?? record.endpoint).trim();
   if (
     ep.startsWith('ws://') ||
     ep.startsWith('wss://') ||
@@ -115,6 +127,63 @@ function deriveTransportTag(record: RemoteConnection): string | null {
   if (net === 'https') return 'HTTPS';
   if ((record.relayEndpoints?.length ?? 0) > 0) return 'Relay';
   return null;
+}
+
+function sshHostOverviewScore(host: SshHost): number {
+  const hostPart = host.hostname?.trim().toLowerCase();
+  const namePart = host.name.trim().toLowerCase();
+  let score = 0;
+  if (hostPart !== undefined && hostPart !== '' && namePart !== hostPart) {
+    score += 4;
+  }
+  if (host.source === 'kiki') {
+    score += 2;
+  }
+  if (host.user !== undefined && host.user.trim() !== '') {
+    score += 1;
+  }
+  return score;
+}
+
+export function dedupeSshHostsForOverview(hosts: readonly SshHost[]): SshHost[] {
+  const byAddr = new Map<string, SshHost[]>();
+  const addrOrder: string[] = [];
+  for (const host of hosts) {
+    const rawAddr = (host.hostname ?? host.name).trim().toLowerCase();
+    const addrKey = `${rawAddr}:${host.port ?? 22}`;
+    let group = byAddr.get(addrKey);
+    if (group === undefined) {
+      group = [];
+      byAddr.set(addrKey, group);
+      addrOrder.push(addrKey);
+    }
+    group.push(host);
+  }
+
+  const deduped: SshHost[] = [];
+  for (const addrKey of addrOrder) {
+    const group = byAddr.get(addrKey)!;
+    if (group.length === 1) {
+      deduped.push(group[0]!);
+      continue;
+    }
+    const hasNamedUser = group.some((h) => h.user !== undefined && h.user.trim() !== '');
+    const filtered = hasNamedUser
+      ? group.filter((h) => h.user !== undefined && h.user.trim() !== '')
+      : group;
+    const byUser = new Map<string, SshHost>();
+    for (const candidate of filtered) {
+      const userKey = (candidate.user ?? '').trim().toLowerCase();
+      const prev = byUser.get(userKey);
+      if (prev === undefined || sshHostOverviewScore(candidate) > sshHostOverviewScore(prev)) {
+        byUser.set(userKey, candidate);
+      }
+    }
+    for (const winner of byUser.values()) {
+      deduped.push(winner);
+    }
+  }
+  return deduped;
 }
 
 function folderTail(rawPath: string | undefined): string | undefined {
@@ -174,27 +243,7 @@ export function SpacesOverviewPage({
     canReadSsh,
   );
 
-  const relayQuery = useQuery<RelayStatus | null>({
-    queryKey: ['spaces-overview-relays', controlClient?.baseUrl ?? null],
-    enabled:
-      controlClient !== null && typeof controlClient.requestApiJson === 'function',
-    staleTime: 30_000,
-    retry: false,
-    queryFn: async () => {
-      if (controlClient === null || typeof controlClient.requestApiJson !== 'function') {
-        return null;
-      }
-      try {
-        const raw = await controlClient.requestApiJson<unknown>(
-          'GET',
-          '/remote-connections/relays',
-        );
-        return relayStatusSchema.parse(raw);
-      } catch {
-        return null;
-      }
-    },
-  });
+  const relayQuery = useRelayStatus(controlClient);
 
   const { slots: pluginSlots } = usePluginGuiSlots({});
   const pluginCapsules = useMemo(
@@ -253,33 +302,48 @@ export function SpacesOverviewPage({
 
   const isPeerOnline = (record: RemoteConnection): boolean => {
     const health = healthBySpace?.get(remoteSpaceKey(record.id));
-    return record.enabled && record.state === 'online' && health?.state !== 'offline';
+    return isRemoteReachable(record) && health?.state !== 'offline';
   };
+
+  const reverseGrantByHomeId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const record of allRemotePeers) {
+      if (record.transport?.kind === 'peer_socket' && record.transport.grantId) {
+        map.set(record.target.homeId, record.transport.grantId);
+      }
+    }
+    return map;
+  }, [allRemotePeers]);
 
   const pairedComputers = useMemo(
     () =>
-      allRemotePeers
-        .filter((record) => hasGuiPurpose(record))
-        .toSorted((a, b) => {
-          const aOn = isPeerOnline(a) ? 1 : 0;
-          const bOn = isPeerOnline(b) ? 1 : 0;
-          if (aOn !== bOn) return bOn - aOn;
-          const aEn = a.enabled ? 1 : 0;
-          const bEn = b.enabled ? 1 : 0;
-          if (aEn !== bEn) return bEn - aEn;
-          return (b.lastConnectedAt ?? 0) - (a.lastConnectedAt ?? 0);
-        }),
+      dedupeCanonicalGuiConnections(allRemotePeers, localServerHomeId).toSorted((a, b) => {
+        const aOn = isPeerOnline(a) ? 1 : 0;
+        const bOn = isPeerOnline(b) ? 1 : 0;
+        if (aOn !== bOn) return bOn - aOn;
+        const aEn = a.enabled ? 1 : 0;
+        const bEn = b.enabled ? 1 : 0;
+        if (aEn !== bEn) return bEn - aEn;
+        return (b.lastConnectedAt ?? 0) - (a.lastConnectedAt ?? 0);
+      }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [allRemotePeers, healthBySpace],
+    [allRemotePeers, healthBySpace, localServerHomeId],
   );
 
-  const bridgeOnlyPeers = useMemo(
-    () =>
-      allRemotePeers.filter(
-        (record) => !hasGuiPurpose(record) && record.purposes.includes('bridge'),
-      ),
-    [allRemotePeers],
-  );
+  const bridgeOnlyPeers = useMemo(() => {
+    const pairedHomeIds = new Set(pairedComputers.map((rec) => rec.target.homeId));
+    const seenBridgeHomes = new Set<string>();
+    const list: RemoteConnection[] = [];
+    for (const record of allRemotePeers) {
+      if (hasGuiPurpose(record) || !record.purposes.includes('bridge')) continue;
+      if (pairedHomeIds.has(record.target.homeId)) continue;
+      const homeKey = record.target.homeId || record.id;
+      if (seenBridgeHomes.has(homeKey)) continue;
+      seenBridgeHomes.add(homeKey);
+      list.push(record);
+    }
+    return list;
+  }, [allRemotePeers, pairedComputers]);
 
   const localSource = useMemo(
     () => multiSpaceSources.find((src) => !src.isRemote),
@@ -403,9 +467,13 @@ export function SpacesOverviewPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [inboundOnlyGrants, needle],
   );
+  const dedupedSshHosts = useMemo(
+    () => dedupeSshHostsForOverview(sshHosts),
+    [sshHosts],
+  );
   const visibleSshHosts = useMemo(
     () =>
-      sshHosts
+      dedupedSshHosts
         .filter((h) => matchesNeedle([h.name, h.id, h.hostname, h.user]))
         .toSorted((a, b) => {
           const aState = visibleState(sshStatuses[a.id]);
@@ -419,7 +487,7 @@ export function SpacesOverviewPage({
           return a.name.localeCompare(b.name);
         }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [sshHosts, sshStatuses, needle],
+    [dedupedSshHosts, sshStatuses, needle],
   );
   const SSH_PREVIEW_LIMIT = 2;
   const shownSshHosts =
@@ -934,23 +1002,26 @@ export function SpacesOverviewPage({
                   {visiblePairedComputers.map((record) => {
                   const key = remoteSpaceKey(record.id);
                   const health = healthBySpace?.get(key);
+                  const ext = readExtendedRemoteConnection(record);
                   const online =
-                    record.enabled &&
-                    record.state === 'online' &&
-                    health?.state !== 'offline';
+                    isRemoteReachable(record) && health?.state !== 'offline';
+                  const degraded = online && ext.state === 'degraded';
+                  const reconnecting = !online && ext.state === 'reconnecting';
                   const browsable = browsableRemote(record);
                   const summary = remoteSummaryView(record);
                   const platform = spacePlatformLabel(summary?.platform);
                   const transportTag = deriveTransportTag(record);
-                  const rttLabel =
-                    online && typeof record.rttMs === 'number'
-                      ? record.rttMs >= 1000
-                        ? `${(record.rttMs / 1000).toFixed(1)}s`
-                        : `${Math.round(record.rttMs)}ms`
-                      : undefined;
-                  const transportBadge = [transportTag, rttLabel]
+                  const rttLabel = online ? formatCompactRtt(record.rttMs) : undefined;
+                  const transportBadge = [
+                    transportTag,
+                    rttLabel,
+                    degraded ? t('spaces.diag.degraded') : undefined,
+                  ]
                     .filter((part): part is string => part !== null && part !== undefined)
                     .join(' · ');
+                  const reconnectCopy = reconnecting
+                    ? progressiveReconnectCopy(record, t)
+                    : undefined;
 
                   const remoteSrc = multiSpaceSources.find(
                     (s) => s.spaceKey === key,
@@ -997,8 +1068,18 @@ export function SpacesOverviewPage({
                           ),
                         })
                       : undefined;
-                  const showDiag = !online && diagOpenId === record.id;
+                  const showDiag = diagOpenId === record.id;
                   const isBusy = busyRemoteId === record.id;
+                  const displayState =
+                    !record.enabled
+                      ? 'disabled'
+                      : record.fingerprintToVerify !== undefined
+                        ? 'identity_changed'
+                        : online
+                          ? ext.state
+                          : ext.state === 'online' || ext.state === 'degraded'
+                            ? 'offline'
+                            : ext.state;
 
                   return (
                     <div key={record.id} data-spaces-remote-row={record.id}>
@@ -1030,22 +1111,29 @@ export function SpacesOverviewPage({
                       >
                         <div className="min-w-0 flex-1 space-y-0.5">
                           <div className="flex min-w-0 flex-wrap items-center gap-2">
-                            <SpaceStamp
-                              spaceName={record.label}
-                              isRemote
-                              offline={!online}
-                              variant="full"
-                              className={`text-[13.5px] leading-5 font-bold ${
+                            <ConnectionStateDot state={displayState} />
+                            <span
+                              title={record.label}
+                              className={`truncate text-[13.5px] leading-5 font-bold ${
                                 online ? 'text-ink' : 'text-ink-soft'
                               }`}
-                            />
+                            >
+                              {record.label}
+                            </span>
                             {platform !== undefined ? (
                               <span className="shrink-0 text-[12px] leading-4 text-ink-faint">
                                 {platform}
                               </span>
                             ) : null}
                             {transportBadge !== '' ? (
-                              <span className="shrink-0 rounded bg-ink/[0.055] px-1.5 py-0.5 font-mono text-[11px] leading-4 text-ink-soft tabular-nums">
+                              <span
+                                data-spaces-transport-badge={degraded ? 'degraded' : 'normal'}
+                                className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[11px] leading-4 tabular-nums ${
+                                  degraded
+                                    ? 'border border-amber-rule/40 bg-amber-card text-amber-ink'
+                                    : 'bg-ink/[0.055] text-ink-soft'
+                                }`}
+                              >
                                 {transportBadge}
                               </span>
                             ) : null}
@@ -1085,6 +1173,18 @@ export function SpacesOverviewPage({
                                         count: summary?.borrowableTools ?? 0,
                                       })}
                                     </span>
+                                  </>
+                                ) : null}
+                              </>
+                            ) : reconnecting ? (
+                              <>
+                                <span className="text-accent-ink">
+                                  {reconnectCopy ?? t('st.remote.state.reconnecting')}
+                                </span>
+                                {lastSeenText !== undefined ? (
+                                  <>
+                                    <span aria-hidden>·</span>
+                                    <span>{lastSeenText}</span>
                                   </>
                                 ) : null}
                               </>
@@ -1210,6 +1310,20 @@ export function SpacesOverviewPage({
 
                           <button
                             type="button"
+                            data-spaces-remote-diag-toggle={record.id}
+                            aria-expanded={showDiag}
+                            onClick={() => {
+                              setDiagOpenId((cur) =>
+                                cur === record.id ? null : record.id,
+                              );
+                            }}
+                            className={COMPACT_GHOST_ACTION}
+                          >
+                            <span>{t('spaces.diag.toggle')}</span>
+                          </button>
+
+                          <button
+                            type="button"
                             data-spaces-remote-more={record.id}
                             aria-label={t('sidebar.menu.more')}
                             onClick={(event) => {
@@ -1282,45 +1396,24 @@ export function SpacesOverviewPage({
                       </div>
 
                       {showDiag ? (
-                        <div
-                          data-spaces-remote-diag={record.id}
-                          className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline/60 bg-canvas/50 px-4 py-2.5 text-[12px]"
-                        >
-                          <div className="min-w-0 space-y-0.5">
-                            <p className="truncate font-mono text-ink-soft">
-                              {connectionAddress(record.endpoint)}
-                            </p>
-                            {failureText !== undefined ? (
-                              <p className="text-ink-faint">{failureText}</p>
-                            ) : null}
-                          </div>
-                          <div className="flex shrink-0 items-center gap-1.5">
-                            {controlClient !== null ? (
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => {
+                        <RemotePathDiagnostics
+                          record={record}
+                          reverseGrantId={reverseGrantByHomeId.get(record.target.homeId)}
+                          failureText={failureText}
+                          busy={isBusy}
+                          onReprobe={
+                            controlClient !== null
+                              ? () => {
                                   void runRemoteAction(record.id, () =>
                                     connectionsApi(controlClient).retry(record.id),
                                   );
-                                }}
-                                className={COMPACT_ROW_ACTION}
-                              >
-                                <Icon name="refresh" size={12} />
-                                <span>{t('nav.scope.retry')}</span>
-                              </button>
-                            ) : null}
-                            <button
-                              type="button"
-                              onClick={() => {
-                                void navigate('/settings/spaces');
-                              }}
-                              className={COMPACT_GHOST_ACTION}
-                            >
-                              {t('spaces.hub.connectionSettings')}
-                            </button>
-                          </div>
-                        </div>
+                                }
+                              : undefined
+                          }
+                          onOpenSettings={() => {
+                            void navigate('/settings/spaces');
+                          }}
+                        />
                       ) : null}
                     </div>
                   );

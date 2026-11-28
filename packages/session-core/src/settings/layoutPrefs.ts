@@ -154,6 +154,10 @@ export interface LayoutPreferences extends SessionListPreferences {
    * single space exists (`false` by default so the rail stays steady).
    */
   autoHideSingleSpaceRail?: boolean;
+  /** Plugin panels (`<pluginId>:<panelId>`) explicitly pinned to the leftmost AppRail by the user. */
+  pinnedRailPlugins?: readonly string[];
+  /** Self-declared `slot: "rail"` plugins (`<pluginId>:<panelId>`) explicitly unpinned from AppRail by the user. */
+  unpinnedRailPlugins?: readonly string[];
   /** Whether that secondary navigation section is folded. Default: folded. */
   sidebarNavSectionCollapsed?: boolean;
   /** Whether the sidebar persona group is folded. Default: expanded (`false`). */
@@ -215,6 +219,21 @@ export function parsePinnedNavItems(value: unknown): readonly SidebarNavKey[] {
   return parsed;
 }
 
+export function parseRailPluginRefs(value: unknown): readonly string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return [
+    ...new Set(
+      value.filter(
+        (item): item is string =>
+          typeof item === 'string' &&
+          item.trim().length >= 3 &&
+          item.length <= 128 &&
+          item.includes(':'),
+      ),
+    ),
+  ].slice(0, 64);
+}
+
 /** Tolerant filter read: unknown entries drop out instead of voiding the set. */
 export function parseSessionListFilters(value: unknown): SessionListFilters {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return DEFAULT_SESSION_LIST_FILTERS;
@@ -266,6 +285,8 @@ export function readLayoutPreferences(): LayoutPreferences {
   const autoHideSingleSpaceRail = typeof stored['autoHideSingleSpaceRail'] === 'boolean'
     ? stored['autoHideSingleSpaceRail']
     : undefined;
+  const pinnedRailPlugins = parseRailPluginRefs(stored['pinnedRailPlugins']);
+  const unpinnedRailPlugins = parseRailPluginRefs(stored['unpinnedRailPlugins']);
   const sidebarNavSectionCollapsed = typeof stored['sidebarNavSectionCollapsed'] === 'boolean'
     ? stored['sidebarNavSectionCollapsed']
     : DEFAULT_LAYOUT_PREFERENCES.sidebarNavSectionCollapsed;
@@ -297,6 +318,8 @@ export function readLayoutPreferences(): LayoutPreferences {
     pinnedNavItems,
     ...(railPinnedNavItems !== undefined ? { railPinnedNavItems } : {}),
     ...(autoHideSingleSpaceRail !== undefined ? { autoHideSingleSpaceRail } : {}),
+    ...(pinnedRailPlugins !== undefined ? { pinnedRailPlugins } : {}),
+    ...(unpinnedRailPlugins !== undefined ? { unpinnedRailPlugins } : {}),
     sidebarNavSectionCollapsed,
     ...(sidebarPersonaSectionCollapsed !== undefined ? { sidebarPersonaSectionCollapsed } : {}),
     ...(sidebarPersonasShowAll !== undefined ? { sidebarPersonasShowAll } : {}),
@@ -370,6 +393,12 @@ export function writeLayoutPreferences(patch: Partial<LayoutPreferences>): Layou
   const nextAutoHideSingleSpaceRail = 'autoHideSingleSpaceRail' in patch
     ? (typeof patch.autoHideSingleSpaceRail === 'boolean' ? patch.autoHideSingleSpaceRail : undefined)
     : current.autoHideSingleSpaceRail;
+  const nextPinnedRailPlugins = 'pinnedRailPlugins' in patch
+    ? (patch.pinnedRailPlugins !== undefined ? parseRailPluginRefs(patch.pinnedRailPlugins) : undefined)
+    : current.pinnedRailPlugins;
+  const nextUnpinnedRailPlugins = 'unpinnedRailPlugins' in patch
+    ? (patch.unpinnedRailPlugins !== undefined ? parseRailPluginRefs(patch.unpinnedRailPlugins) : undefined)
+    : current.unpinnedRailPlugins;
   const next: LayoutPreferences = {
     ...current,
     ...patch,
@@ -404,6 +433,16 @@ export function writeLayoutPreferences(patch: Partial<LayoutPreferences>): Layou
     next.autoHideSingleSpaceRail = nextAutoHideSingleSpaceRail;
   } else {
     delete next.autoHideSingleSpaceRail;
+  }
+  if (nextPinnedRailPlugins !== undefined) {
+    next.pinnedRailPlugins = nextPinnedRailPlugins;
+  } else {
+    delete next.pinnedRailPlugins;
+  }
+  if (nextUnpinnedRailPlugins !== undefined) {
+    next.unpinnedRailPlugins = nextUnpinnedRailPlugins;
+  } else {
+    delete next.unpinnedRailPlugins;
   }
   if (nextSidebarMode !== undefined) {
     next.sidebarMode = nextSidebarMode;
@@ -442,4 +481,23 @@ export function writeShownPinnedNavItems(
     return writeLayoutPreferences({ railPinnedNavItems: next });
   }
   return writeLayoutPreferences({ pinnedNavItems: next });
+}
+
+export function setRailPluginPinned(
+  pluginKey: string,
+  pinned: boolean,
+  defaultPinned = false,
+): LayoutPreferences {
+  const current = layoutPreferencesSnapshot();
+  const pinnedList = (current.pinnedRailPlugins ?? []).filter((item) => item !== pluginKey);
+  const unpinnedList = (current.unpinnedRailPlugins ?? []).filter((item) => item !== pluginKey);
+  if (pinned) {
+    if (!defaultPinned) pinnedList.push(pluginKey);
+  } else if (defaultPinned) {
+    unpinnedList.push(pluginKey);
+  }
+  return writeLayoutPreferences({
+    pinnedRailPlugins: pinnedList.length > 0 ? pinnedList : undefined,
+    unpinnedRailPlugins: unpinnedList.length > 0 ? unpinnedList : undefined,
+  });
 }

@@ -70,6 +70,8 @@ export function classifyRemoteSwitchError(error: unknown): SpaceRowFailureKind {
 
 const REMOTE_TONE_DOT: Record<ReturnType<typeof connectionStateTone>, string> = {
   online: 'bg-success',
+  degraded: 'bg-amber-rule',
+  reconnecting: 'bg-accent animate-pulse motion-reduce:animate-none',
   attention: 'bg-attention',
   offline: 'border border-ink-faint/75',
   muted: 'border border-ink-faint/50',

@@ -447,6 +447,7 @@ export const capabilitiesEn = {
   'cap.panel.loading': 'Loading the panel…',
   'cap.panel.noSession': 'Open a session to use this panel',
   'cap.panel.open': 'Open panel',
+  'cap.panel.rail': 'Left rail global panel',
   'cap.panel.session': 'Acts on your last session',
   'cap.panel.settings': 'Settings panel',
   'cap.panel.sidebar': 'Sidebar panel',

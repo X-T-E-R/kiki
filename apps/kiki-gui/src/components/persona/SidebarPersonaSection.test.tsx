@@ -384,14 +384,24 @@ describe('reliable persona conversation discovery and unified inline expansion',
     expect(toggle.textContent?.trim()).toBe('');
 
     expect(container.querySelector('[data-persona-subthreads="xiao-you"]')).toBeNull();
+    listSessions.mockResolvedValueOnce({
+      items: [
+        hers({ id: 'home_you', title: '小柚', updated_at: '2026-10-01T10:00:00Z' }),
+        hers({ id: 'topic_loaded', title: '小柚 · 已在首屏切片', updated_at: '2026-10-03T10:00:00Z' }),
+        hers({ id: 'topic_cold_1', title: '小柚 · 冷归档对话一', updated_at: '2026-09-12T10:00:00Z' }),
+        hers({ id: 'topic_cold_2', title: '小柚 · 冷归档对话二', updated_at: '2026-08-05T10:00:00Z' }),
+      ],
+      has_more: false,
+    });
     await act(async () => { toggle.click(); });
     await flush();
     expect(toggle.getAttribute('aria-expanded')).toBe('true');
     const switcher = document.body.querySelector('[data-persona-conversation-switcher]')!;
     expect(switcher).not.toBeNull();
-    expect(switcher.querySelector('[data-conversation-kind="daily"]')).not.toBeNull();
-    expect(switcher.querySelector('[data-conversation-item="topic_loaded"]')).not.toBeNull();
-    expect(switcher.querySelector('[data-conversation-item="topic_cold_1"]')).not.toBeNull();
+    expect(switcher.querySelectorAll('[data-conversation-kind="daily"]')).toHaveLength(1);
+    expect(switcher.querySelectorAll('[data-conversation-item="topic_loaded"]')).toHaveLength(1);
+    expect(switcher.querySelectorAll('[data-conversation-item="topic_cold_1"]')).toHaveLength(1);
+    expect(switcher.querySelectorAll('[data-conversation-item="topic_cold_2"]')).toHaveLength(1);
 
     await act(async () => { toggle.click(); });
     expect(toggle.getAttribute('aria-expanded')).toBe('false');

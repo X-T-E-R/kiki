@@ -532,6 +532,45 @@ describe('plugin extension compatibility and consent', () => {
     ]);
     const explicitPlan = await manager.preview(root);
     expect(explicitPlan.contributions).toContain('gui-slot:sidebar-panel:phone-sidebar');
+
+    await writeFile(path.join(root, 'relay.html'), '<h1>Encrypted Relay</h1>');
+    const railData = {
+      name: 'kiki-relay',
+      'x-kiki': {
+        engines: { kiki: '^0.4.3' },
+        permissions: { uiPanel: true },
+        panels: [
+          {
+            schemaVersion: 1,
+            id: 'relay',
+            label: 'Encrypted Relay',
+            slot: 'rail',
+            path: './relay.html',
+            rail: { defaultPinned: true, order: 20, icon: 'globe', openMode: 'page' },
+          },
+        ],
+      },
+    };
+    await writeFile(path.join(root, 'kimi.plugin.json'), JSON.stringify(railData));
+    const railParsed = await parseManifest(root);
+    expect(railParsed.diagnostics).toEqual([]);
+    expect(railParsed.manifest?.kiki?.guiSlots).toEqual([
+      {
+        slot: 'rail-item',
+        pluginId: 'kiki-relay',
+        id: 'panel:relay',
+        icon: 'globe',
+        title: { default: 'Encrypted Relay' },
+        panelId: 'relay',
+        openMode: 'page',
+        defaultPinned: true,
+        dotTone: 'none',
+        bridge: 'kiki.panel.v1',
+        order: 20,
+      },
+    ]);
+    const railPlan = await manager.preview(root);
+    expect(railPlan.contributions).toEqual(['panel:relay']);
   });
 
   it('validates manifest guiSlots, routes, and promptContext declarations and rejects invalid subpaths or missing entry', async () => {

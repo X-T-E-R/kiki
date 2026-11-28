@@ -45,7 +45,14 @@ import { useI18n } from '../i18n';
 import { useConnection } from '../state/connection';
 import { useOptionalPlaceClientPool, type PooledPlaceEntry } from '../state/placeClients';
 import { ApiError, createRemoteSpaceClient, type KikiClient } from './client';
-import { hasGuiPurpose, remoteSpaceKey, useRemoteConnections } from './remoteConnections';
+import { dedupeSessionsById } from '../components/persona/personaSessionUtils';
+import {
+  dedupeCanonicalGuiConnections,
+  isRemoteReachable,
+  readExtendedRemoteConnection,
+  remoteSpaceKey,
+  useRemoteConnections,
+} from './remoteConnections';
 import { MAIN_SPACE_ID, useSpaces, useSpaceStatuses } from './spaces';
 import { activeSpace } from './spaceStorage';
 import { startVisiblePoll } from './visiblePoll';
@@ -55,10 +62,6 @@ const SINGLE_SPACE_PREVIEW_STORAGE_KEY = 'kiki.singleSpacePreview';
 const MULTI_SPACE_POLL_MS = 20_000;
 const REMOTE_FETCH_CONCURRENCY = 1;
 const REMOTE_POLL_TIMEOUT_MS = 10_000;
-
-function isRemoteSpaceReachable(state: RemoteConnection['state']): boolean {
-  return state === 'online' || state === 'degraded';
-}
 const REMOTE_FAILURE_BACKOFF_MS = [15_000, 30_000, 60_000, 120_000] as const;
 
 /** Read `?singleSpace=1` (persisted in `sessionStorage` across `/` -> `/new` redirects within the tab; `?singleSpace=0` clears). */
@@ -433,18 +436,14 @@ export function useMultiSpaceSessions({
       ? t('st.spaces.main')
       : (localSpaceEntry?.name ?? (here !== null && !here.homeId.startsWith('remote:') ? here.name : undefined) ?? localSpaceKey);
 
-  // Self-loop guard: discard any paired remote connection whose target homeId
-  // matches this local server's own server_home_id.
+  // Self-loop & canonical target.homeId dedup guard: never surface duplicate or self-loopback GUI peers.
   const localServerHomeId = !inBrokeredScope ? meta?.server_home_id : undefined;
   const remoteRecords = useMemo(
-    () => (remoteQuery.data ?? []).filter((record) =>
-      hasGuiPurpose(record) &&
-      (localServerHomeId === undefined || record.target.homeId !== localServerHomeId),
-    ),
+    () => dedupeCanonicalGuiConnections(remoteQuery.data ?? [], localServerHomeId),
     [remoteQuery.data, localServerHomeId],
   );
   const onlineRemotes = useMemo(
-    () => remoteRecords.filter((record) => record.enabled && isRemoteSpaceReachable(record.state)),
+    () => remoteRecords.filter((record) => isRemoteReachable(record)),
     [remoteRecords],
   );
   const onlineRemoteSignature = useMemo(
@@ -723,14 +722,14 @@ export function useMultiSpaceSessions({
 
     // 1. Local space (live from App when active, else cached from localClient).
     const localSnap = snapshots.get(localSpaceKey);
-    const localSessions = !inBrokeredScope ? activeSessions : (localSnap?.sessions ?? []);
+    const localSessions = dedupeSessionsById(!inBrokeredScope ? activeSessions : (localSnap?.sessions ?? []), true);
     const localRooms = !inBrokeredScope ? activeRooms : (localSnap?.rooms ?? []);
     const localWorkspaces = !inBrokeredScope ? activeWorkspaces : (localSnap?.workspaces ?? []);
     const localUnits = !inBrokeredScope
-      ? (activeSidebarUnits ?? sessionsToFallbackUnits(activeSessions))
+      ? (activeSidebarUnits ?? sessionsToFallbackUnits(localSessions))
       : (localSnap?.unitPages !== undefined
           ? dedupeSidebarUnits(localSnap.unitPages)
-          : sessionsToFallbackUnits(localSnap?.sessions ?? []));
+          : sessionsToFallbackUnits(localSessions));
     outSources.push({
       spaceKey: localSpaceKey,
       spaceName: localSpaceName,
@@ -770,23 +769,25 @@ export function useMultiSpaceSessions({
       const key = remoteSpaceKey(record.id);
       const isActiveRemote = isVerifiedActiveRemoteRecord(record);
       const snap = snapshots.get(key);
-      const remoteSessions = isActiveRemote ? activeSessions : (snap?.sessions ?? []);
+      const remoteSessions = dedupeSessionsById(isActiveRemote ? activeSessions : (snap?.sessions ?? []), true);
       const remoteRooms = isActiveRemote ? activeRooms : (snap?.rooms ?? []);
       const remoteWorkspaces = isActiveRemote ? activeWorkspaces : (snap?.workspaces ?? []);
       const remoteUnits = isActiveRemote
-        ? (activeSidebarUnits ?? sessionsToFallbackUnits(activeSessions))
+        ? (activeSidebarUnits ?? sessionsToFallbackUnits(remoteSessions))
         : (snap?.unitPages !== undefined
             ? dedupeSidebarUnits(snap.unitPages)
-            : sessionsToFallbackUnits(snap?.sessions ?? []));
+            : sessionsToFallbackUnits(remoteSessions));
 
+      const extended = readExtendedRemoteConnection(record);
+      const reachable = isRemoteReachable(record);
       const healthState: MultiSpaceHealth['state'] =
-        !isRemoteSpaceReachable(record.state) && !isActiveRemote
-          ? (record.state === 'reconnecting' && snap !== undefined ? 'stale' : 'offline')
-          : !isActiveRemote && (snap?.stale === true || record.state === 'degraded')
+        !reachable && !isActiveRemote
+          ? (extended.state === 'reconnecting' && snap !== undefined ? 'stale' : 'offline')
+          : !isActiveRemote && (snap?.stale === true || extended.state === 'degraded')
             ? 'stale'
             : 'online';
 
-      if (isActiveRemote || isRemoteSpaceReachable(record.state) || snap !== undefined) {
+      if (isActiveRemote || reachable || snap !== undefined) {
         outSources.push({
           spaceKey: key,
           spaceName: record.label,
@@ -1113,7 +1114,7 @@ export function useMultiSpaceSessions({
       const key = remoteSpaceKey(record.id);
       if (!matchesSpaceScope(scope, key)) continue;
       const isActiveRemote = isVerifiedActiveRemoteRecord(record);
-      if (!isActiveRemote && !isRemoteSpaceReachable(record.state)) continue;
+      if (!isActiveRemote && !isRemoteReachable(record)) continue;
       const remoteTargetClient = isActiveRemote ? client : getOrCreateRemoteClient(record.id);
       if (remoteTargetClient === null) continue;
       const remoteWorkspaces = isActiveRemote

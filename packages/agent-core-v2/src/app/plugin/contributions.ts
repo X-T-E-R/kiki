@@ -89,13 +89,21 @@ export const toolContributionSchema = z.object({
   mediaInputs: z.boolean().optional(),
 }).strict();
 
+export const panelRailPlacementSchema = z.object({
+  defaultPinned: z.boolean().default(true),
+  order: z.number().int().min(-1000).max(1000).default(100),
+  icon: z.string().min(1).max(64).optional(),
+  openMode: z.enum(['page', 'workspace']).default('page'),
+}).strict();
+
 export const panelContributionSchema = z.object({
   schemaVersion,
   id: slug,
   label: z.string().min(1).max(64),
-  slot: z.enum(['sidebar', 'workspace', 'settings']),
+  slot: z.enum(['sidebar', 'workspace', 'settings', 'rail']),
   path: z.string().startsWith('./').endsWith('.html'),
   assets: z.array(z.string().startsWith('./')).max(30).optional(),
+  rail: panelRailPlacementSchema.optional(),
 }).strict();
 
 export const commandContributionSchema = z.object({
@@ -506,7 +514,18 @@ export async function parsePluginExtension(
       diagnostics.push({ severity: 'error', message: `Duplicate GUI slot ${slotKey}` });
       continue;
     }
-    if ((rawSlot.slot === 'sidebar-panel' || rawSlot.slot === 'inspector-tab') && !panels.some((panel) => panel.id === rawSlot.panelId)) {
+    if (
+      (rawSlot.slot === 'sidebar-panel' || rawSlot.slot === 'inspector-tab')
+      && !panels.some((panel) => panel.id === rawSlot.panelId)
+    ) {
+      diagnostics.push({ severity: 'error', message: `GUI slot ${rawSlot.id} references unknown panel ${rawSlot.panelId}` });
+      continue;
+    }
+    if (
+      rawSlot.slot === 'rail-item'
+      && rawSlot.panelId !== undefined
+      && !panels.some((panel) => panel.id === rawSlot.panelId)
+    ) {
       diagnostics.push({ severity: 'error', message: `GUI slot ${rawSlot.id} references unknown panel ${rawSlot.panelId}` });
       continue;
     }
@@ -514,21 +533,43 @@ export async function parsePluginExtension(
     guiSlots.push({ ...rawSlot, pluginId: ownerId } as PluginGuiSlotContribution);
   }
   for (const panel of panels) {
-    if (panel.slot !== 'sidebar') continue;
-    if (guiSlots.some((slot) => slot.slot === 'sidebar-panel' && slot.panelId === panel.id)) continue;
-    const synthesizedId = `panel:${panel.id}`;
-    const slotKey = `sidebar-panel:${synthesizedId}`;
-    if (seenGuiSlotKeys.has(slotKey)) continue;
-    seenGuiSlotKeys.add(slotKey);
-    guiSlots.push({
-      slot: 'sidebar-panel',
-      pluginId: ownerId,
-      id: synthesizedId,
-      title: { default: panel.label },
-      panelId: panel.id,
-      bridge: 'kiki.panel.v1',
-      order: 100,
-    });
+    if (panel.slot === 'sidebar') {
+      if (guiSlots.some((slot) => slot.slot === 'sidebar-panel' && slot.panelId === panel.id)) continue;
+      const synthesizedId = `panel:${panel.id}`;
+      const slotKey = `sidebar-panel:${synthesizedId}`;
+      if (seenGuiSlotKeys.has(slotKey)) continue;
+      seenGuiSlotKeys.add(slotKey);
+      guiSlots.push({
+        slot: 'sidebar-panel',
+        pluginId: ownerId,
+        id: synthesizedId,
+        title: { default: panel.label },
+        panelId: panel.id,
+        bridge: 'kiki.panel.v1',
+        order: 100,
+      });
+      continue;
+    }
+    if (panel.slot === 'rail') {
+      if (guiSlots.some((slot) => slot.slot === 'rail-item' && slot.panelId === panel.id)) continue;
+      const synthesizedId = `panel:${panel.id}`;
+      const slotKey = `rail-item:${synthesizedId}`;
+      if (seenGuiSlotKeys.has(slotKey)) continue;
+      seenGuiSlotKeys.add(slotKey);
+      guiSlots.push({
+        slot: 'rail-item',
+        pluginId: ownerId,
+        id: synthesizedId,
+        ...(panel.rail?.icon !== undefined ? { icon: panel.rail.icon } : {}),
+        title: { default: panel.label },
+        panelId: panel.id,
+        openMode: panel.rail?.openMode ?? 'page',
+        defaultPinned: panel.rail?.defaultPinned ?? true,
+        dotTone: 'none',
+        bridge: 'kiki.panel.v1',
+        order: panel.rail?.order ?? 100,
+      });
+    }
   }
   const routes: PluginHttpRouteDescriptor[] = [];
   const seenRoutes = new Set<string>();

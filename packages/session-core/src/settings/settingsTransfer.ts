@@ -52,6 +52,8 @@ const LAYOUT_KEYS = [
   'pinnedNavItems',
   'railPinnedNavItems',
   'autoHideSingleSpaceRail',
+  'pinnedRailPlugins',
+  'unpinnedRailPlugins',
   'sidebarNavSectionCollapsed',
   'sidebarPersonaSectionCollapsed',
   'groupBy',
@@ -274,7 +276,12 @@ function validLayoutValue(key: LayoutTransferKey, value: unknown): boolean {
   ) {
     return typeof value === 'boolean';
   }
-  if (key === 'pinnedNavItems' || key === 'railPinnedNavItems') {
+  if (
+    key === 'pinnedNavItems'
+    || key === 'railPinnedNavItems'
+    || key === 'pinnedRailPlugins'
+    || key === 'unpinnedRailPlugins'
+  ) {
     return Array.isArray(value) && value.every((item) => typeof item === 'string');
   }
   if (key === 'groupBy') return value === 'time' || value === 'workspace' || value === 'none';
@@ -306,6 +313,8 @@ function toLocalPreferences(value: SettingsTransferPreferences | undefined): Set
     if (layout.pinnedNavItems !== undefined) nextLayout.pinnedNavItems = [...layout.pinnedNavItems];
     if (layout.railPinnedNavItems !== undefined) nextLayout.railPinnedNavItems = [...layout.railPinnedNavItems];
     if (layout.autoHideSingleSpaceRail !== undefined) nextLayout.autoHideSingleSpaceRail = layout.autoHideSingleSpaceRail;
+    if (layout.pinnedRailPlugins !== undefined) nextLayout.pinnedRailPlugins = [...layout.pinnedRailPlugins];
+    if (layout.unpinnedRailPlugins !== undefined) nextLayout.unpinnedRailPlugins = [...layout.unpinnedRailPlugins];
     if (layout.sidebarNavSectionCollapsed !== undefined) nextLayout.sidebarNavSectionCollapsed = layout.sidebarNavSectionCollapsed;
     if (layout.sidebarPersonaSectionCollapsed !== undefined) nextLayout.sidebarPersonaSectionCollapsed = layout.sidebarPersonaSectionCollapsed;
     if (layout.groupBy !== undefined) nextLayout.groupBy = layout.groupBy;
@@ -432,6 +441,20 @@ function readLocalPreferencesFromStorage(): SettingsTransferPreferences | undefi
     && validLayoutValue('autoHideSingleSpaceRail', layoutPreferences.autoHideSingleSpaceRail)
   ) {
     layout.autoHideSingleSpaceRail = layoutPreferences.autoHideSingleSpaceRail;
+  }
+  if (
+    hasOwn(storedLayout, 'pinnedRailPlugins')
+    && layoutPreferences.pinnedRailPlugins !== undefined
+    && validLayoutValue('pinnedRailPlugins', layoutPreferences.pinnedRailPlugins)
+  ) {
+    layout.pinnedRailPlugins = [...layoutPreferences.pinnedRailPlugins];
+  }
+  if (
+    hasOwn(storedLayout, 'unpinnedRailPlugins')
+    && layoutPreferences.unpinnedRailPlugins !== undefined
+    && validLayoutValue('unpinnedRailPlugins', layoutPreferences.unpinnedRailPlugins)
+  ) {
+    layout.unpinnedRailPlugins = [...layoutPreferences.unpinnedRailPlugins];
   }
   if (hasOwn(storedLayout, 'sidebarNavSectionCollapsed') && validLayoutValue('sidebarNavSectionCollapsed', layoutPreferences.sidebarNavSectionCollapsed)) layout.sidebarNavSectionCollapsed = layoutPreferences.sidebarNavSectionCollapsed;
   if (hasOwn(storedLayout, 'sidebarPersonaSectionCollapsed') && validLayoutValue('sidebarPersonaSectionCollapsed', layoutPreferences.sidebarPersonaSectionCollapsed)) layout.sidebarPersonaSectionCollapsed = layoutPreferences.sidebarPersonaSectionCollapsed;
@@ -609,6 +632,20 @@ function applyLayoutPatch(
       expected.autoHideSingleSpaceRail = incoming.autoHideSingleSpaceRail;
       attempted.push('layout.autoHideSingleSpaceRail');
     } else if (current?.layout?.autoHideSingleSpaceRail !== undefined) expected.autoHideSingleSpaceRail = current.layout.autoHideSingleSpaceRail;
+  }
+  if (incoming.pinnedRailPlugins !== undefined) {
+    if (preferencePatchAllowed('layout.pinnedRailPlugins', current, mode)) {
+      patch.pinnedRailPlugins = [...incoming.pinnedRailPlugins];
+      expected.pinnedRailPlugins = [...incoming.pinnedRailPlugins];
+      attempted.push('layout.pinnedRailPlugins');
+    } else if (current?.layout?.pinnedRailPlugins !== undefined) expected.pinnedRailPlugins = [...current.layout.pinnedRailPlugins];
+  }
+  if (incoming.unpinnedRailPlugins !== undefined) {
+    if (preferencePatchAllowed('layout.unpinnedRailPlugins', current, mode)) {
+      patch.unpinnedRailPlugins = [...incoming.unpinnedRailPlugins];
+      expected.unpinnedRailPlugins = [...incoming.unpinnedRailPlugins];
+      attempted.push('layout.unpinnedRailPlugins');
+    } else if (current?.layout?.unpinnedRailPlugins !== undefined) expected.unpinnedRailPlugins = [...current.layout.unpinnedRailPlugins];
   }
   if (incoming.sidebarNavSectionCollapsed !== undefined) {
     if (preferencePatchAllowed('layout.sidebarNavSectionCollapsed', current, mode)) {

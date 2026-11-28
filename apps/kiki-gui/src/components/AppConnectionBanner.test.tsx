@@ -216,4 +216,55 @@ describe('AppConnectionBanner', () => {
   it('does not promote an unknown diagnostic category into a permanent refusal', () => {
     expect(normalizeDesktopFailure({ message: rawDiagnostic, kind: 'starting', stderrTail: [1, 'line'] })).toEqual({ message: rawDiagnostic, kind: undefined, stderrTail: ['line'], logPath: null });
   });
+
+  it('suppresses <400ms micro-drops from an open session, escalates closed->reconnecting at 3000ms, and shows 1600ms restored notice on recovery', async () => {
+    vi.useFakeTimers();
+    try {
+      localStorage.setItem('kiki.locale', 'zh');
+      const container = document.createElement('div');
+      document.body.append(container);
+      hosts.push(container);
+      const root = createRoot(container);
+      roots.push(root);
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const paint = async (status: 'open' | 'connecting' | 'closed') => {
+        await act(async () => {
+          root.render(
+            <QueryClientProvider client={queryClient}>
+              <I18nProvider>
+                <AppConnectionBanner wsStatus={status} onReconnect={() => {}} />
+              </I18nProvider>
+            </QueryClientProvider>,
+          );
+        });
+      };
+
+      await paint('open');
+      expect(container.querySelector('[data-app-banner]')).toBeNull();
+
+      // 1. 250ms micro-blip: never flashes disconnect or restored banner.
+      await paint('closed');
+      await act(async () => { vi.advanceTimersByTime(250); });
+      expect(container.querySelector('[data-app-banner]')).toBeNull();
+      await paint('open');
+      expect(container.querySelector('[data-app-banner]')).toBeNull();
+
+      // 2. Real drop >= 400ms -> shows disconnected, escalates to reconnecting at 3000ms, then shows 1600ms emerald restored pill.
+      await paint('closed');
+      await act(async () => { vi.advanceTimersByTime(450); });
+      expect(container.querySelector('[data-app-banner]')?.getAttribute('data-recovery-state')).toBe('closed');
+      await act(async () => { vi.advanceTimersByTime(2_600); });
+      expect(container.querySelector('[data-app-banner]')?.getAttribute('data-recovery-state')).toBe('retrying');
+      expect(container.querySelector('[data-app-banner]')?.textContent).toContain('正在重连');
+
+      await paint('open');
+      const restored = container.querySelector('[data-app-banner]');
+      expect(restored?.getAttribute('data-recovery-state')).toBe('restored');
+      expect(restored?.textContent).toContain('已恢复连接');
+      await act(async () => { vi.advanceTimersByTime(1_650); });
+      expect(container.querySelector('[data-app-banner]')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

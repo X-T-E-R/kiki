@@ -457,7 +457,11 @@ function ContributionList({
       rows: contributions.panels.map((panel) => ({
         key: panel.id,
         name: panel.label,
-        meta: panel.slot === 'sidebar' ? t('cap.panel.sidebar') : t('cap.panel.workspace'),
+        meta: panel.slot === 'sidebar'
+          ? t('cap.panel.sidebar')
+          : panel.slot === 'rail'
+            ? t('cap.panel.rail')
+            : t('cap.panel.workspace'),
         action: onOpenPanel !== undefined && enabled ? (
           <button type="button" className={SECONDARY_BUTTON} onClick={() => { onOpenPanel(panel.id); }} data-plugin-open-panel={panel.id}>
             {t('cap.panel.open')}

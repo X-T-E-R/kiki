@@ -1200,10 +1200,12 @@ export function SidebarPersonaSection({
           align="end"
           persona={switcherState.persona}
           sessions={mergePersonaConversations(
-            [
-              ...(switcherQuery.data?.items ?? []).filter((item) => sessionMatchesPrivateFilter(item, privateFilter)),
-              ...(serverSessionsByPersona.get(switcherState.persona.id) ?? []),
-            ],
+            switcherQuery.data !== undefined || serverSessionsByPersona.has(switcherState.persona.id)
+              ? [
+                  ...(switcherQuery.data?.items ?? []).filter((item) => sessionMatchesPrivateFilter(item, privateFilter)),
+                  ...(serverSessionsByPersona.get(switcherState.persona.id) ?? []),
+                ]
+              : undefined,
             filteredSessions,
             switcherState.persona.id,
           )}

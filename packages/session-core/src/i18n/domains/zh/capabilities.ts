@@ -447,6 +447,7 @@ export const capabilitiesZh = {
   'cap.panel.loading': '正在加载面板…',
   'cap.panel.noSession': '打开会话后才能使用此面板',
   'cap.panel.open': '打开面板',
+  'cap.panel.rail': '左侧栏全局面板',
   'cap.panel.session': '作用于你最近的会话',
   'cap.panel.settings': '设置面板',
   'cap.panel.sidebar': '侧栏面板',

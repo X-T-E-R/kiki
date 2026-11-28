@@ -29,6 +29,7 @@ import {
   writeSkinPrefs,
 } from '../../lib/skins';
 import { AppearanceSection } from './AppearanceSection';
+import { pluginGuiSlotsQueryKey } from '../plugins/PluginComposerSlots';
 import { openOptions, openPanel } from './testControls';
 import { useUserSkins } from '../../lib/skins/useUserSkins';
 import { useAppearancePacks } from '../../lib/skins/useAppearancePacks';
@@ -632,5 +633,43 @@ describe('AppearanceSection', () => {
     expect(readLayoutPreferences().autoHideSingleSpaceRail).toBeUndefined();
     await act(async () => { autoHideSwitch.click(); });
     expect(readLayoutPreferences().autoHideSingleSpaceRail).toBe(true);
+  });
+
+  it('renders pinnable rail plugin switches when plugins contribute rail/sidebar/toolbar panels', async () => {
+    await act(async () => {
+      queryClient.setQueryData(pluginGuiSlotsQueryKey('local', {}), [
+        {
+          slot: 'sidebar-panel',
+          pluginId: 'kiki-relay',
+          id: 'panel:relay',
+          panelId: 'relay',
+          title: { default: 'Encrypted Relay' },
+          order: 20,
+        },
+        {
+          slot: 'sidebar-panel',
+          pluginId: 'kiki-phone',
+          id: 'panel:preview',
+          panelId: 'preview',
+          bridge: 'kiki.panel.v1',
+          title: { default: 'Phone Preview' },
+          order: 40,
+        },
+      ]);
+    });
+    const railGroup = container.querySelector('#st-card-appearance-layout [data-appearance-rail-plugins]');
+    expect(railGroup).not.toBeNull();
+    const relayToggle = button('[data-appearance-rail-plugin-toggle="kiki-relay:relay"]');
+    const phoneToggle = button('[data-appearance-rail-plugin-toggle="kiki-phone:preview"]');
+    expect(relayToggle.getAttribute('aria-pressed')).toBe('true');
+    expect(phoneToggle.getAttribute('aria-pressed')).toBe('false');
+
+    await act(async () => { phoneToggle.click(); });
+    expect(phoneToggle.getAttribute('aria-pressed')).toBe('true');
+    expect(readLayoutPreferences().pinnedRailPlugins).toEqual(['kiki-phone:preview']);
+
+    await act(async () => { relayToggle.click(); });
+    expect(relayToggle.getAttribute('aria-pressed')).toBe('false');
+    expect(readLayoutPreferences().unpinnedRailPlugins).toEqual(['kiki-relay:relay']);
   });
 });

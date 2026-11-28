@@ -127,6 +127,24 @@ export const pluginSandboxedPanelSlotSchema = /* @__PURE__ */ z.object({
   order: z.number().int().min(-1000).max(1000).default(0),
 }).strict();
 
+/** Slot 9: Leftmost AppRail global/infrastructure plugin item with optional live status dot and badge. */
+export const pluginRailItemSlotSchema = /* @__PURE__ */ z.object({
+  slot: z.literal('rail-item'),
+  pluginId: z.string().min(1),
+  id: z.string().regex(/^[a-z0-9][a-z0-9:-]{0,63}$/),
+  icon: z.string().min(1).max(64).optional(),
+  title: pluginLocalizedTextSchema,
+  tooltip: pluginLocalizedTextSchema.optional(),
+  panelId: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/).optional(),
+  openMode: z.enum(['page', 'workspace']).default('page'),
+  defaultPinned: z.boolean().default(true),
+  dotTone: z.enum(['none', 'idle', 'active', 'ok', 'warn', 'error']).default('none'),
+  badgeText: z.string().max(12).optional(),
+  bridge: z.literal('kiki.panel.v1').default('kiki.panel.v1'),
+  order: z.number().int().min(-1000).max(1000).default(100),
+  action: pluginSlotActionSchema.optional(),
+}).strict();
+
 /** Discriminated union of all declarative GUI extension slots (E12). */
 export const pluginGuiSlotContributionSchema = /* @__PURE__ */ z.discriminatedUnion('slot', [
   pluginComposerToolbarSlotSchema,
@@ -136,6 +154,7 @@ export const pluginGuiSlotContributionSchema = /* @__PURE__ */ z.discriminatedUn
   pluginSettingsSectionSlotSchema,
   pluginToolCardRendererSlotSchema,
   pluginSandboxedPanelSlotSchema,
+  pluginRailItemSlotSchema,
 ]);
 export type PluginGuiSlotContribution = z.infer<typeof pluginGuiSlotContributionSchema>;
 
@@ -148,6 +167,7 @@ export const pluginGuiSlotDeclarationSchema = /* @__PURE__ */ z.discriminatedUni
   pluginSettingsSectionSlotSchema.extend({ pluginId: z.string().min(1).optional() }).strict(),
   pluginToolCardRendererSlotSchema.extend({ pluginId: z.string().min(1).optional() }).strict(),
   pluginSandboxedPanelSlotSchema.extend({ pluginId: z.string().min(1).optional() }).strict(),
+  pluginRailItemSlotSchema.extend({ pluginId: z.string().min(1).optional() }).strict(),
 ]);
 export type PluginGuiSlotDeclaration = z.infer<typeof pluginGuiSlotDeclarationSchema>;
 

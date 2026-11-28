@@ -1532,7 +1532,7 @@ function NormalApp() {
     <div className={`app-stage ${desktopRailActive && !desktopSessionPanelOpen ? '!pl-[var(--kiki-stage-gap)]' : ''}`}>
       <ShellAppearanceSync />
       {backgroundReady ? <ShellCatalogSync /> : null}
-      {wsStatus !== 'open' && !isSettingsRoute ? (
+      {!isSettingsRoute ? (
         <AppConnectionBanner wsStatus={wsStatus} suppressInitialConnecting={wsBannerSuppressed} recovery={recovery} onReconnect={() => { if (nudge !== undefined) nudge(); else socket.nudge(); }} onOpenConnectionSettings={() => { void navigate(recovery?.failure?.kind === 'identity' ? '/settings/spaces' : '/settings/connection'); }} />
       ) : null}
       <RestartBanner />

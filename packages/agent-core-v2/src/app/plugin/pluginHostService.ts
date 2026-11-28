@@ -780,7 +780,9 @@ export class PluginHostService extends Service implements IPluginHostService {
         store.add(disposable);
         guiSlotDisposables.set(key, disposable);
         if (slot.slot === 'sidebar-panel' && slot.id === `panel:${slot.panelId}`) {
-          synthesizedPanelSlotKeys.set(slot.panelId, key);
+          synthesizedPanelSlotKeys.set(`sidebar-panel:${slot.panelId}`, key);
+        } else if (slot.slot === 'rail-item' && slot.panelId !== undefined && slot.id === `panel:${slot.panelId}`) {
+          synthesizedPanelSlotKeys.set(`rail-item:${slot.panelId}`, key);
         }
       }
 
@@ -927,11 +929,19 @@ export class PluginHostService extends Service implements IPluginHostService {
           });
           continue;
         }
+        if (slotDecl.slot === 'rail-item' && slotDecl.panelId !== undefined && !declaredPanels.some((panel) => panel.id === slotDecl.panelId)) {
+          this.logger?.current?.warn('plugin E12 dynamic panel slot references undeclared panel', {
+            pluginId: info.id,
+            panelId: slotDecl.panelId,
+          });
+          continue;
+        }
         const contribution = { ...slotDecl, pluginId: info.id } as PluginGuiSlotContribution;
-        if (contribution.slot === 'sidebar-panel') {
-          const synthesizedKey = synthesizedPanelSlotKeys.get(contribution.panelId);
+        if (contribution.slot === 'sidebar-panel' || (contribution.slot === 'rail-item' && contribution.panelId !== undefined)) {
+          const synthMapKey = `${contribution.slot}:${contribution.panelId}`;
+          const synthesizedKey = synthesizedPanelSlotKeys.get(synthMapKey);
           if (synthesizedKey !== undefined) {
-            synthesizedPanelSlotKeys.delete(contribution.panelId);
+            synthesizedPanelSlotKeys.delete(synthMapKey);
             const synthesizedDisposable = guiSlotDisposables.get(synthesizedKey);
             guiSlotDisposables.delete(synthesizedKey);
             synthesizedDisposable?.dispose();

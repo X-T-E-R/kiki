@@ -86,6 +86,7 @@ import {
   readDesktopPrefs,
   readLastSessionId,
   roomSeenKey,
+  setRailPluginPinned,
   shownPinnedNavItems,
   writeLayoutPreferences,
   writeShownPinnedNavItems,
@@ -163,7 +164,12 @@ import { WorktreeArchiveDialog } from './WorktreeArchiveDialog';
 import { WorktreeMark } from './WorktreeMark';
 import { ThreadTitle } from './ThreadTitle';
 import { RequestGovernanceBadge } from './RequestGovernanceView';
-import { resolvePluginLocalizedText, selectSidebarPanelSlots } from '@kiki/session-core';
+import {
+  listPinnableRailPluginCandidates,
+  resolvePluginLocalizedText,
+  resolveRailPluginItems,
+  selectSidebarPanelSlots,
+} from '@kiki/session-core';
 import { buildPluginPanelHref, usePluginGuiSlots } from './plugins/PluginComposerSlots';
 import {
   queueSessionPluginPanelOpen,
@@ -535,10 +541,75 @@ function PrimaryNav({
     workspaceId: routePrefix === '' ? activeWorkspaceId : undefined,
     enabled: !offscreen,
   });
-  const pluginSidebarPanels = useMemo(
-    () => selectSidebarPanelSlots(pluginGuiSlots),
+  const pinnableCandidatesByKey = useMemo(
+    () => new Map(listPinnableRailPluginCandidates(pluginGuiSlots).map((item) => [item.key, item])),
     [pluginGuiSlots],
   );
+  const railPluginKeys = useMemo(
+    () =>
+      railActive
+        ? new Set(
+            resolveRailPluginItems({
+              slots: pluginGuiSlots,
+              pinnedRailPlugins: layoutPrefs.pinnedRailPlugins,
+              unpinnedRailPlugins: layoutPrefs.unpinnedRailPlugins,
+            }).map((item) => item.key),
+          )
+        : new Set<string>(),
+    [layoutPrefs.pinnedRailPlugins, layoutPrefs.unpinnedRailPlugins, pluginGuiSlots, railActive],
+  );
+  const pluginSidebarPanels = useMemo(
+    () =>
+      selectSidebarPanelSlots(pluginGuiSlots).filter(
+        (panel) => !railPluginKeys.has(`${panel.pluginId}:${panel.panelId}`),
+      ),
+    [pluginGuiSlots, railPluginKeys],
+  );
+  const [pluginMenu, setPluginMenu] = useState<{
+    readonly x: number;
+    readonly y: number;
+    readonly panelKey: string;
+    readonly pluginId: string;
+    readonly panelId: string;
+    readonly title: string;
+  } | null>(null);
+  const pluginMenuEntries = useMemo<readonly MiniMenuEntry[]>(() => {
+    if (pluginMenu === null) return [];
+    const defaultPinned = pinnableCandidatesByKey.get(pluginMenu.panelKey)?.defaultPinned ?? false;
+    return [
+      {
+        key: 'pin',
+        label: t('rail.plugin.pinToRail'),
+        run: () => {
+          setRailPluginPinned(pluginMenu.panelKey, true, defaultPinned);
+        },
+      },
+      {
+        key: 'open-page',
+        label: t('rail.plugin.openInStage'),
+        run: () => {
+          onCloseSidebar?.();
+          const href = buildPluginPanelHref({
+            pluginId: pluginMenu.pluginId,
+            panelId: pluginMenu.panelId,
+            sessionId: activeSessionId ?? reachableSessionId,
+            workspaceId: routePrefix === '' ? activeWorkspaceId : undefined,
+          });
+          void navigate(`${routePrefix}${href}`);
+        },
+      },
+    ];
+  }, [
+    activeSessionId,
+    activeWorkspaceId,
+    navigate,
+    onCloseSidebar,
+    pinnableCandidatesByKey,
+    pluginMenu,
+    reachableSessionId,
+    routePrefix,
+    t,
+  ]);
   const activePanelParam = useMemo(
     () => (cleanPathname.startsWith('/capabilities') ? new URLSearchParams(location.search).get('panel') : null),
     [cleanPathname, location.search],
@@ -706,6 +777,17 @@ function PrimaryNav({
                     onCloseSidebar,
                   });
                 }}
+                onContextMenu={(event) => {
+                  event.preventDefault();
+                  setPluginMenu({
+                    x: event.clientX,
+                    y: event.clientY,
+                    panelKey,
+                    pluginId: panel.pluginId,
+                    panelId: panel.panelId,
+                    title,
+                  });
+                }}
                 className={`row-interactive flex h-8 w-full items-center gap-2 px-2 text-left text-[13px] leading-5 font-normal pointer-coarse:h-11 ${
                   current ? 'text-ink' : 'text-ink-soft hover:text-ink'
                 }`}
@@ -770,6 +852,19 @@ function PrimaryNav({
           )}
         </div>
       ) : null}
+      {pluginMenu !== null ? (
+        <MiniContextMenu
+          x={pluginMenu.x}
+          y={pluginMenu.y}
+          entries={pluginMenuEntries}
+          onClose={() => {
+            setPluginMenu(null);
+          }}
+          ariaLabel={pluginMenu.title}
+          overlayId="sidebar-plugin-context-menu"
+          dataAttribute="data-sidebar-plugin-menu"
+        />
+      ) : null}
     </nav>
   );
 }
@@ -784,6 +879,7 @@ function CollapsedSidebarRail({
   activeWorkspaceId,
   inboxBadge,
   onNewSession,
+  railActive = false,
   offscreen = false,
 }: {
   activeSessionId?: string;
@@ -796,6 +892,7 @@ function CollapsedSidebarRail({
     readonly label: string;
   };
   onNewSession: () => void;
+  railActive?: boolean;
   offscreen?: boolean;
 }) {
   const { t, locale } = useI18n();
@@ -811,9 +908,25 @@ function CollapsedSidebarRail({
     workspaceId: activeWorkspaceId,
     enabled: !offscreen,
   });
+  const railPluginKeys = useMemo(
+    () =>
+      railActive
+        ? new Set(
+            resolveRailPluginItems({
+              slots: pluginGuiSlots,
+              pinnedRailPlugins: layoutPrefs.pinnedRailPlugins,
+              unpinnedRailPlugins: layoutPrefs.unpinnedRailPlugins,
+            }).map((item) => item.key),
+          )
+        : new Set<string>(),
+    [layoutPrefs.pinnedRailPlugins, layoutPrefs.unpinnedRailPlugins, pluginGuiSlots, railActive],
+  );
   const pluginSidebarPanels = useMemo(
-    () => selectSidebarPanelSlots(pluginGuiSlots),
-    [pluginGuiSlots],
+    () =>
+      selectSidebarPanelSlots(pluginGuiSlots).filter(
+        (panel) => !railPluginKeys.has(`${panel.pluginId}:${panel.panelId}`),
+      ),
+    [pluginGuiSlots, railPluginKeys],
   );
   const activePanelParam = useMemo(
     () => (location.pathname.startsWith('/capabilities') ? new URLSearchParams(location.search).get('panel') : null),
@@ -3167,6 +3280,7 @@ export function Sidebar({
           activeWorkspaceId={activeWorkspaceId}
           inboxBadge={{ needsYou: badgeNeedsYou, unread: badgeUnread, total: badgeTotal, label: activityLabel }}
           onNewSession={onNewSession}
+          railActive={railDocked}
           offscreen={inert === true}
         />
       </aside>

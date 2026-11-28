@@ -131,4 +131,45 @@ describe('persona session attribution', () => {
     expect(merged.find((item) => item.id === 'topic-1')?.busy).toBe(true);
     expect(merged.find((item) => item.id === 'topic-2')?.title).toBe('Server renamed');
   });
+
+  it('coalesces duplicate session IDs across serverItems and loadedSessions across all early-return and full-merge paths', () => {
+    const olderCopy = session({
+      id: 'dup-1',
+      title: 'Old title',
+      updated_at: '2026-11-28T10:00:00Z',
+      agent_config: { model: '', persona: { id: 'nia', name: 'Nia' } },
+    });
+    const newerCopy = session({
+      id: 'dup-1',
+      title: 'Fresh title',
+      updated_at: '2026-11-28T11:00:00Z',
+      agent_config: { model: '', persona: { id: 'nia', name: 'Nia' } },
+    });
+    const secondTopic = session({
+      id: 'dup-2',
+      title: 'Second topic',
+      updated_at: '2026-11-28T09:00:00Z',
+      agent_config: { model: '', persona: { id: 'nia', name: 'Nia' } },
+    });
+
+    // 1. Both switcherQuery and sessionHeads concatenated in serverItems + empty loadedSessions
+    const serverOnly = mergePersonaConversations([olderCopy, secondTopic, newerCopy, secondTopic], [], 'nia');
+    expect(serverOnly.map((item) => [item.id, item.title])).toEqual([
+      ['dup-1', 'Fresh title'],
+      ['dup-2', 'Second topic'],
+    ]);
+
+    // 2. serverItems undefined + duplicate loadedSessions
+    const loadedOnly = mergePersonaConversations(undefined, [olderCopy, newerCopy], 'nia');
+    expect(loadedOnly.map((item) => [item.id, item.title])).toEqual([['dup-1', 'Fresh title']]);
+
+    // 3. Full overlap across serverItems (duplicated) and loadedSessions (duplicated)
+    const fullOverlap = mergePersonaConversations(
+      [olderCopy, secondTopic, newerCopy],
+      [olderCopy, secondTopic, newerCopy],
+      'nia',
+    );
+    expect(fullOverlap.map((item) => item.id)).toEqual(['dup-1', 'dup-2']);
+    expect(fullOverlap[0]?.title).toBe('Fresh title');
+  });
 });

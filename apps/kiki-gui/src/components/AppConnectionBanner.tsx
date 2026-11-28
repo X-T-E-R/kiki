@@ -1,4 +1,4 @@
-import { useState, useSyncExternalStore } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { TerminalConnectionStatus } from '@kiki/klient';
 
 import { useI18n } from '../i18n';
@@ -10,6 +10,9 @@ import { Dialog } from './Dialog';
 import { SECONDARY_BUTTON } from './ui';
 
 const REPEATED_RETRY_THRESHOLD = 3;
+export const BANNER_SHOW_AFTER_MS = 400;
+export const BANNER_CONNECTING_AFTER_MS = 3_000;
+export const BANNER_RESTORED_MS = 1_600;
 
 function latestRetryAttempt(log: readonly ConnectionLogEntry[]): number {
   for (let i = log.length - 1; i >= 0; i -= 1) {
@@ -21,7 +24,7 @@ function latestRetryAttempt(log: readonly ConnectionLogEntry[]): number {
   return 0;
 }
 
-/** One stable strip across discovery, backoff and socket reconnection. */
+/** One stable strip across discovery, backoff and socket reconnection, with 400ms/3000ms/1600ms hysteresis. */
 export function AppConnectionBanner({
   wsStatus, suppressInitialConnecting, onReconnect, recovery, onOpenConnectionSettings, onBackToLocal,
 }: {
@@ -34,18 +37,137 @@ export function AppConnectionBanner({
 }) {
   const { t } = useI18n();
   const [details, setDetails] = useState(false);
+
+  const blocked = recovery?.status === 'blocked';
+  const hasHardFailure = blocked || (recovery?.failure !== undefined && recovery.failure !== null);
+  const isHealthyOpen = wsStatus === 'open' && recovery === undefined;
   const suppressedTransient =
     suppressInitialConnecting === true &&
     (wsStatus === 'connecting' || wsStatus === 'closed') &&
     (recovery === undefined || (recovery.status === 'retrying' && recovery.failure === null));
-  const bannerVisible = !((wsStatus === 'open' && recovery === undefined) || suppressedTransient);
+
+  const prevHealthyOpenRef = useRef<boolean>(isHealthyOpen);
+  const shownSinceOpenRef = useRef<boolean>(!isHealthyOpen && !suppressedTransient);
+  const [microBlipSuppressed, setMicroBlipSuppressed] = useState(false);
+  const [escalatedReconnecting, setEscalatedReconnecting] = useState(false);
+  const [restoredVisible, setRestoredVisible] = useState(false);
+
+  let effectiveMicroBlipSuppressed = microBlipSuppressed;
+  let effectiveEscalatedReconnecting = escalatedReconnecting;
+  let effectiveRestoredVisible = restoredVisible;
+
+  // Synchronously reconcile state transitions during render so micro-drops never flash for 1 frame.
+  if (isHealthyOpen && !prevHealthyOpenRef.current) {
+    prevHealthyOpenRef.current = true;
+    if (effectiveMicroBlipSuppressed) {
+      effectiveMicroBlipSuppressed = false;
+      setMicroBlipSuppressed(false);
+    }
+    if (effectiveEscalatedReconnecting) {
+      effectiveEscalatedReconnecting = false;
+      setEscalatedReconnecting(false);
+    }
+    if (shownSinceOpenRef.current) {
+      shownSinceOpenRef.current = false;
+      if (!effectiveRestoredVisible) {
+        effectiveRestoredVisible = true;
+        setRestoredVisible(true);
+      }
+    }
+  } else if (!isHealthyOpen && prevHealthyOpenRef.current) {
+    prevHealthyOpenRef.current = false;
+    if (effectiveRestoredVisible) {
+      effectiveRestoredVisible = false;
+      setRestoredVisible(false);
+    }
+    if (!suppressedTransient && !hasHardFailure) {
+      shownSinceOpenRef.current = false;
+      if (!effectiveMicroBlipSuppressed) {
+        effectiveMicroBlipSuppressed = true;
+        setMicroBlipSuppressed(true);
+      }
+    } else if (hasHardFailure) {
+      shownSinceOpenRef.current = true;
+      if (effectiveMicroBlipSuppressed) {
+        effectiveMicroBlipSuppressed = false;
+        setMicroBlipSuppressed(false);
+      }
+    }
+  } else if (!isHealthyOpen && hasHardFailure && effectiveMicroBlipSuppressed) {
+    shownSinceOpenRef.current = true;
+    effectiveMicroBlipSuppressed = false;
+    setMicroBlipSuppressed(false);
+  }
+
+  useEffect(() => {
+    if (!effectiveMicroBlipSuppressed || isHealthyOpen || suppressedTransient || hasHardFailure) {
+      return undefined;
+    }
+    const showTimer = window.setTimeout(() => {
+      shownSinceOpenRef.current = true;
+      setMicroBlipSuppressed(false);
+    }, BANNER_SHOW_AFTER_MS);
+    return () => {
+      window.clearTimeout(showTimer);
+    };
+  }, [effectiveMicroBlipSuppressed, hasHardFailure, isHealthyOpen, suppressedTransient]);
+
+  useEffect(() => {
+    if (isHealthyOpen || blocked || suppressedTransient) {
+      setEscalatedReconnecting(false);
+      return undefined;
+    }
+    const escalateTimer = window.setTimeout(() => {
+      setEscalatedReconnecting(true);
+    }, BANNER_CONNECTING_AFTER_MS);
+    return () => {
+      window.clearTimeout(escalateTimer);
+    };
+  }, [blocked, isHealthyOpen, suppressedTransient]);
+
+  useEffect(() => {
+    if (!effectiveRestoredVisible) return undefined;
+    const hideTimer = window.setTimeout(() => {
+      setRestoredVisible(false);
+    }, BANNER_RESTORED_MS);
+    return () => {
+      window.clearTimeout(hideTimer);
+    };
+  }, [effectiveRestoredVisible]);
+
+  const disconnectBannerVisible = !(isHealthyOpen || suppressedTransient || effectiveMicroBlipSuppressed);
+  if (disconnectBannerVisible && !isHealthyOpen) {
+    shownSinceOpenRef.current = true;
+  }
+  const bannerVisible = disconnectBannerVisible || (isHealthyOpen && effectiveRestoredVisible);
   const location = useSpaceLocation({ enabled: bannerVisible });
   const conn = useOptionalConnection();
   const log = useSyncExternalStore(subscribeConnectionLog, connectionLog, connectionLog);
 
   if (!bannerVisible) return null;
-  const blocked = recovery?.status === 'blocked';
-  const retrying = recovery?.status === 'retrying' || (!blocked && wsStatus === 'connecting');
+
+  if (isHealthyOpen && effectiveRestoredVisible) {
+    const restoredText = location.inRemoteScope
+      ? t('app.connectionRestoredRemote', { space: location.spaceName })
+      : t('app.connectionRestored');
+    return (
+      <div className="pointer-events-none fixed inset-x-0 top-[calc(env(safe-area-inset-top,0px)+3.25rem)] z-40 flex justify-center px-3">
+        <div
+          data-app-banner
+          data-recovery-state="restored"
+          role="status"
+          className="pointer-events-auto inline-flex min-h-7 max-w-[min(calc(100vw-1.5rem),32rem)] items-center justify-center gap-2 rounded-full border border-success/35 bg-paper/95 px-3 py-1 text-center text-[12px] leading-4 font-normal text-success shadow-sm backdrop-blur-xs"
+        >
+          <span aria-hidden className="h-1.5 w-1.5 shrink-0 rounded-full bg-success" />
+          <span>{restoredText}</span>
+        </div>
+      </div>
+    );
+  }
+
+  const retrying =
+    recovery?.status === 'retrying' ||
+    (!blocked && (wsStatus === 'connecting' || effectiveEscalatedReconnecting));
   const canReconnect = !blocked;
   const failure = recovery?.failure;
 

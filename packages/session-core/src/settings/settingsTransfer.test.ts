@@ -184,6 +184,8 @@ describe('local settings transfer projection', () => {
       pinnedNavItems: ['activity'],
       railPinnedNavItems: ['activity', 'memory', 'personas', 'usage'],
       autoHideSingleSpaceRail: true,
+      pinnedRailPlugins: ['kiki-phone:preview'],
+      unpinnedRailPlugins: ['kiki-relay:relay'],
     }));
     const exported = readLocalSettingsTransferPreferences();
     expect(exported).toEqual({
@@ -191,6 +193,8 @@ describe('local settings transfer projection', () => {
         pinnedNavItems: ['activity'],
         railPinnedNavItems: ['activity', 'memory', 'personas', 'usage'],
         autoHideSingleSpaceRail: true,
+        pinnedRailPlugins: ['kiki-phone:preview'],
+        unpinnedRailPlugins: ['kiki-relay:relay'],
       },
     });
     const attached = attachLocalSettingsTransferPreferences(basePackage());

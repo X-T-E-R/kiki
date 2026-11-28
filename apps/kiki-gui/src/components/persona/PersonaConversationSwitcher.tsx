@@ -33,6 +33,7 @@ import { RelativeTime } from '../RelativeTime';
 import { useSessionContextMenu } from '../sessionContextMenu';
 import { PersonaAvatar, personaAvatarOf, type PersonaAvatarData } from './PersonaAvatar';
 import { personaNewConversationUrl } from './personaNavigation';
+import { dedupeSessionsById } from './personaSessionUtils';
 import type { PersonaDirectoryEntry } from './usePersonaDirectory';
 
 /** Rows the list shows before it truncates: the daily row plus eight others. */
@@ -128,7 +129,7 @@ export function PersonaConversationSwitcher({
   const workspaceMap = useMemo(() => new Map(workspaceOptions.map((w) => [w.id, w.name])), [workspaceOptions]);
 
   const items = useMemo(() => {
-    const personaSessions = sessions.filter((s) => !s.archived);
+    const personaSessions = dedupeSessionsById(sessions).filter((s) => !s.archived);
     const home = persona.homeSessionId === undefined
       ? undefined
       : personaSessions.find((s) => s.id === persona.homeSessionId);

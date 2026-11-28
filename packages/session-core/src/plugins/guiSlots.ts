@@ -1,6 +1,7 @@
 import type {
   PluginGuiSlotContribution,
   PluginLocalizedText,
+  PluginSlotAction,
 } from '@kiki/protocol';
 
 export type PluginComposerToolbarSlotContribution = Extract<
@@ -37,6 +38,11 @@ export type PluginSidebarPanelSlotContribution = PluginSandboxedPanelSlotContrib
 export type PluginInspectorTabSlotContribution = PluginSandboxedPanelSlotContribution & {
   slot: 'inspector-tab';
 };
+export type PluginRailItemSlotContribution = Extract<
+  PluginGuiSlotContribution,
+  { slot: 'rail-item' }
+>;
+export type PluginRailDotTone = PluginRailItemSlotContribution['dotTone'];
 export type PluginToolCardFieldSpec = PluginToolCardRendererSlotContribution['summaryFields'][number];
 
 const PROTOTYPE_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
@@ -155,6 +161,185 @@ export function selectInspectorTabSlots(
     slots,
     (slot): slot is PluginInspectorTabSlotContribution => slot.slot === 'inspector-tab',
   );
+}
+
+export function selectRailItemSlots(
+  slots: readonly PluginGuiSlotContribution[],
+): PluginRailItemSlotContribution[] {
+  return selectOrderedSlots(
+    slots,
+    (slot): slot is PluginRailItemSlotContribution => slot.slot === 'rail-item',
+  );
+}
+
+export interface ResolvedRailPluginItem {
+  readonly key: string;
+  readonly pluginId: string;
+  readonly panelId?: string;
+  readonly slotId: string;
+  readonly title: PluginLocalizedText;
+  readonly tooltip?: PluginLocalizedText;
+  readonly icon?: string;
+  readonly openMode: 'page' | 'workspace';
+  readonly defaultPinned: boolean;
+  readonly dotTone: PluginRailDotTone;
+  readonly badgeText?: string;
+  readonly order: number;
+  readonly action?: PluginSlotAction;
+}
+
+const LEGACY_DEFAULT_RAIL_PANELS: Readonly<Record<string, {
+  readonly openMode: 'page' | 'workspace';
+  readonly order: number;
+  readonly icon: string;
+  readonly zhTitle?: string;
+}>> = {
+  'kiki-relay:relay': {
+    openMode: 'page',
+    order: 20,
+    icon: 'globe',
+    zhTitle: '加密中转',
+  },
+};
+
+export function listPinnableRailPluginCandidates(
+  slots: readonly PluginGuiSlotContribution[],
+): ResolvedRailPluginItem[] {
+  const railSlots = selectRailItemSlots(slots);
+  const sidebarSlots = selectSidebarPanelSlots(slots);
+  const toolbarSlots = selectComposerToolbarSlots(slots);
+  const statusCapsules = selectStatusCapsuleSlots(slots);
+
+  const capsuleByPlugin = new Map<string, PluginStatusCapsuleSlotContribution>();
+  for (const cap of statusCapsules) {
+    if (!capsuleByPlugin.has(cap.pluginId)) capsuleByPlugin.set(cap.pluginId, cap);
+  }
+  const toolbarByKey = new Map<string, PluginComposerToolbarSlotContribution>();
+  for (const tb of toolbarSlots) {
+    if (tb.action.kind === 'open_plugin_panel') {
+      const k = `${tb.pluginId}:${tb.action.panelId}`;
+      if (!toolbarByKey.has(k)) toolbarByKey.set(k, tb);
+    }
+  }
+
+  const byKey = new Map<string, ResolvedRailPluginItem>();
+
+  const enrichTelemetry = (base: ResolvedRailPluginItem): ResolvedRailPluginItem => {
+    let dotTone = base.dotTone;
+    let badgeText = base.badgeText;
+    const cap = capsuleByPlugin.get(base.pluginId);
+    const tb = base.panelId !== undefined ? toolbarByKey.get(`${base.pluginId}:${base.panelId}`) : undefined;
+    if (dotTone === 'none') {
+      if (cap !== undefined) {
+        dotTone = cap.dotTone;
+      } else if (tb !== undefined) {
+        dotTone = tb.tone === 'warning' ? 'warn' : tb.tone === 'accent' ? 'active' : 'none';
+      }
+    }
+    if (badgeText === undefined && tb?.badgeText !== undefined && tb.badgeText.length <= 12) {
+      badgeText = tb.badgeText;
+    }
+    return {
+      ...base,
+      dotTone,
+      ...(badgeText !== undefined ? { badgeText } : {}),
+    };
+  };
+
+  for (const slot of railSlots) {
+    const key = `${slot.pluginId}:${slot.panelId ?? slot.id}`;
+    byKey.set(key, enrichTelemetry({
+      key,
+      pluginId: slot.pluginId,
+      ...(slot.panelId !== undefined ? { panelId: slot.panelId } : {}),
+      slotId: slot.id,
+      title: slot.title,
+      ...(slot.tooltip !== undefined ? { tooltip: slot.tooltip } : {}),
+      ...(slot.icon !== undefined ? { icon: slot.icon } : {}),
+      openMode: slot.openMode,
+      defaultPinned: slot.defaultPinned,
+      dotTone: slot.dotTone,
+      ...(slot.badgeText !== undefined ? { badgeText: slot.badgeText } : {}),
+      order: slot.order,
+      ...(slot.action !== undefined ? { action: slot.action } : {}),
+    }));
+  }
+
+  for (const slot of sidebarSlots) {
+    const key = `${slot.pluginId}:${slot.panelId}`;
+    if (byKey.has(key)) continue;
+    const legacyRail = LEGACY_DEFAULT_RAIL_PANELS[key];
+    const title: PluginLocalizedText = legacyRail?.zhTitle !== undefined && slot.title.zh === undefined
+      ? { ...slot.title, zh: legacyRail.zhTitle }
+      : slot.title;
+    byKey.set(key, enrichTelemetry({
+      key,
+      pluginId: slot.pluginId,
+      panelId: slot.panelId,
+      slotId: slot.id,
+      title,
+      icon: slot.icon ?? legacyRail?.icon,
+      openMode: legacyRail?.openMode ?? 'workspace',
+      defaultPinned: legacyRail !== undefined,
+      dotTone: 'none',
+      order: legacyRail?.order ?? slot.order,
+    }));
+  }
+
+  for (const tb of toolbarSlots) {
+    if (tb.action.kind !== 'open_plugin_panel') continue;
+    const key = `${tb.pluginId}:${tb.action.panelId}`;
+    if (byKey.has(key)) continue;
+    byKey.set(key, enrichTelemetry({
+      key,
+      pluginId: tb.pluginId,
+      panelId: tb.action.panelId,
+      slotId: tb.id,
+      title: tb.label,
+      ...(tb.tooltip !== undefined ? { tooltip: tb.tooltip } : {}),
+      ...(tb.icon !== undefined ? { icon: tb.icon } : {}),
+      openMode: 'workspace',
+      defaultPinned: false,
+      dotTone: 'none',
+      ...(tb.badgeText !== undefined && tb.badgeText.length <= 12 ? { badgeText: tb.badgeText } : {}),
+      order: tb.order,
+      action: tb.action,
+    }));
+  }
+
+  return [...byKey.values()].toSorted(
+    (left, right) => left.order - right.order || compareText(left.pluginId, right.pluginId) || compareText(left.key, right.key),
+  );
+}
+
+export function resolveRailPluginItems(input: {
+  readonly slots: readonly PluginGuiSlotContribution[];
+  readonly pinnedRailPlugins?: readonly string[];
+  readonly unpinnedRailPlugins?: readonly string[];
+}): ResolvedRailPluginItem[] {
+  const candidates = listPinnableRailPluginCandidates(input.slots);
+  const byKey = new Map(candidates.map((item) => [item.key, item]));
+  const unpinnedSet = new Set(input.unpinnedRailPlugins ?? []);
+  const seen = new Set<string>();
+  const resolved: ResolvedRailPluginItem[] = [];
+
+  for (const candidate of candidates) {
+    if (candidate.defaultPinned && !unpinnedSet.has(candidate.key)) {
+      seen.add(candidate.key);
+      resolved.push(candidate);
+    }
+  }
+
+  for (const pinnedKey of input.pinnedRailPlugins ?? []) {
+    if (seen.has(pinnedKey) || unpinnedSet.has(pinnedKey)) continue;
+    const candidate = byKey.get(pinnedKey);
+    if (candidate !== undefined) {
+      seen.add(pinnedKey);
+      resolved.push(candidate);
+    }
+  }
+
+  return resolved;
 }
 
 export function selectToolCardRendererSlots(

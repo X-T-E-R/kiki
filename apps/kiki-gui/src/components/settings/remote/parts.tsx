@@ -17,6 +17,8 @@ import { SECONDARY_BUTTON } from '../../ui';
 
 const TONE_CLASS: Record<RemoteStateTone, string> = {
   online: 'bg-success',
+  degraded: 'bg-amber-rule',
+  reconnecting: 'bg-accent animate-pulse motion-reduce:animate-none',
   attention: 'bg-attention',
   offline: 'border border-ink-faint/70',
   muted: 'bg-ink-faint/50',
@@ -24,10 +26,29 @@ const TONE_CLASS: Record<RemoteStateTone, string> = {
 
 const TONE_TEXT_CLASS: Record<RemoteStateTone, string> = {
   online: 'text-success',
+  degraded: 'text-amber-ink',
+  reconnecting: 'text-accent-ink',
   attention: 'text-attention',
   offline: 'text-ink-soft',
   muted: 'text-ink-faint',
 };
+
+export function ConnectionStateDot({
+  state,
+  className = '',
+}: {
+  readonly state: Parameters<typeof connectionStateKey>[0];
+  readonly className?: string;
+}) {
+  const tone = connectionStateTone(state);
+  return (
+    <span
+      aria-hidden
+      data-connection-dot={state}
+      className={`inline-block h-2 w-2 shrink-0 rounded-full ${TONE_CLASS[tone]} ${className}`}
+    />
+  );
+}
 
 /**
  * OneKiki's real state. A stale reading keeps its dot and adds "as of …", so an

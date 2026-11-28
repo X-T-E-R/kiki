@@ -8,7 +8,7 @@ import type { SessionSeenMap } from '@kiki/session-core/settings';
 
 import { BOTS_QUERY_KEY, useBotRoomApi } from '../../lib/botRooms';
 import { invalidatePersonaQueries } from '../../lib/personaFreshness';
-import { sessionPersonaId } from './personaSessionUtils';
+import { dedupeSessionsById, sessionPersonaId } from './personaSessionUtils';
 import { usePersonaList } from './usePersonas';
 
 export interface PersonaDirectoryEntry extends PersonaSummary {
@@ -61,7 +61,7 @@ export function buildPersonaDirectory(
   const botMap = new Map(bots.map((bot) => [bot.personaId, bot]));
   const sessionsById = new Map<string, Session>();
   const sessionsByPersona = new Map<string, Session[]>();
-  for (const session of sessions) {
+  for (const session of dedupeSessionsById(sessions, true)) {
     if (session.archived) continue;
     sessionsById.set(session.id, session);
     const personaId = sessionPersonaId(session);
