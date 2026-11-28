@@ -124,28 +124,38 @@ function cachedSerializableSnapshot(snapshot: NavSnapshot): NavSnapshot | null {
   }
 }
 
+const ALLOWED_SCOPE_KEYS = new Set(['homeId', 'scopeId', 'serverHomeId', 'connectionRef']);
+
+function hasExtraScopeKeys(scope: unknown): boolean {
+  return isRecord(scope) && Object.keys(scope).some((key) => !ALLOWED_SCOPE_KEYS.has(key));
+}
+
 function hydrate(): void {
   if (hydrated) return;
   hydrated = true;
   try {
     const saved: unknown = JSON.parse(sessionStorage.getItem(STORAGE_KEY) ?? 'null');
     if (!isRecord(saved) || saved['version'] !== 1) return;
+    let needsScrubPersist = false;
     const storedEntries = saved['entries'];
     const index = saved['currentIndex'];
     if (Array.isArray(storedEntries) && storedEntries.every(isEntry) &&
       new Set(storedEntries.map((entry) => entry.visitId)).size === storedEntries.length &&
       typeof index === 'number' && Number.isInteger(index) && index >= 0 && index < storedEntries.length) {
+      if (storedEntries.some((entry) => hasExtraScopeKeys(entry.scope))) needsScrubPersist = true;
       entries = storedEntries.map((entry) => ({ ...entry, scope: cloneNavScope(entry.scope) }));
       currentIndex = index;
     }
     if (Array.isArray(saved['snapshots'])) {
       for (const snapshot of saved['snapshots']) {
         if (!isSnapshot(snapshot)) continue;
+        if (hasExtraScopeKeys(snapshot.scope)) needsScrubPersist = true;
         snapshots.delete(snapshot.visitId);
         snapshots.set(snapshot.visitId, { ...snapshot, scope: cloneNavScope(snapshot.scope) });
       }
       trimSnapshots();
     }
+    if (needsScrubPersist) persist();
   } catch {
     // Navigation remains usable with disabled storage or a corrupt older cache.
   }

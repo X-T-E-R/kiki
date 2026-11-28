@@ -114,6 +114,7 @@ import {
   buildSkillActivation,
   parseSelectionCarryovers,
   reconcileEditedThreadRefs,
+  qualifyPlaceDraftKey,
   readComposerState,
   resolveComposerModelOverrides,
   recoverSubmittedDraft,
@@ -2295,8 +2296,8 @@ export function agentOlderErrorText(error: unknown): string {
   return error instanceof Error && error.message !== '' ? error.message : String(error);
 }
 
-export function agentDetailPath(sessionId: string, agentId: string, connectionId?: string | null): string {
-  return `${placeRoutePrefix(connectionId)}/s/${sessionId}/agent/${encodeURIComponent(agentId)}`;
+export function agentDetailPath(sessionId: string, agentId: string, target?: string | null): string {
+  return `${placeRoutePrefix(target)}/s/${sessionId}/agent/${encodeURIComponent(agentId)}`;
 }
 
 /**
@@ -2376,7 +2377,8 @@ export function SessionView({
   const host = useHost();
   const { id } = useParams<{ id: string }>();
   const sessionId = id!;
-  const { client, socket, meta, wsStatus, scopeId, connectionId } = useConnection();
+  const { client, socket, meta, wsStatus, scopeId } = useConnection();
+  const sessionDraftKey = useMemo(() => qualifyPlaceDraftKey(scopeId, sessionId), [scopeId, sessionId]);
   const { slots, previewPresentation } = useConversationShell();
   const terminalAvailable = terminalCapabilityAvailable(meta.capabilities);
   const { t, tp, locale } = useI18n();
@@ -2390,7 +2392,8 @@ export function SessionView({
   sessionPathRef.current = location.pathname;
   const localAgentMatch = useMatch('/s/:id/agent/:agentId');
   const placeAgentMatch = useMatch('/p/:connectionId/s/:id/agent/:agentId');
-  const selectedAgentId = placeAgentMatch?.params.agentId ?? localAgentMatch?.params.agentId;
+  const homePlaceAgentMatch = useMatch('/h/:homeId/s/:id/agent/:agentId');
+  const selectedAgentId = placeAgentMatch?.params.agentId ?? homePlaceAgentMatch?.params.agentId ?? localAgentMatch?.params.agentId;
   const selectedAgentIdRef = useRef(selectedAgentId);
   selectedAgentIdRef.current = selectedAgentId;
   const sessionIdRef = useRef(sessionId);
@@ -2443,7 +2446,7 @@ export function SessionView({
   // Composer chrome captured the last time this session was open (memory
   // only): attachment chips and pill overrides restore instead of vanishing
   // on every session switch. The /new hand-off state wins on first mount.
-  const restoredComposer = useMemo(() => readComposerState(sessionId), [sessionId]);
+  const restoredComposer = useMemo(() => readComposerState(sessionDraftKey), [sessionDraftKey]);
   // Whether the user moved the approval mode for this session's messages, as
   // opposed to the mode merely being the session's current value. A bare
   // external engine is run as it is, so an untouched mode is not sent.
@@ -2774,7 +2777,7 @@ export function SessionView({
     mountHost: 'seat',
     busyPlainSendMode: 'queue',
     interactionPlacementMode: 'tray',
-    storageKey: sessionId,
+    storageKey: sessionDraftKey,
     visible: true,
     initialAttachments: initialMainAttachments,
     syncInitialDraft: false,
@@ -2798,9 +2801,9 @@ export function SessionView({
       if (edit !== null) {
         edit.abort.abort();
         queueEditRef.current = null;
-        const chrome = readComposerState(sessionId);
-        writeDraft(sessionId, edit.savedDraft);
-        writeComposerState(sessionId, {
+        const chrome = readComposerState(sessionDraftKey);
+        writeDraft(sessionDraftKey, edit.savedDraft);
+        writeComposerState(sessionDraftKey, {
           ...chrome,
           attachments: attachmentsRef.current,
           annotations: edit.savedAnnotations,
@@ -3250,10 +3253,10 @@ export function SessionView({
     const timer = setTimeout(() => {
       if (!sessionAbsenceShouldLeaveRoute(loadError, sessionId, sessionPathRef.current, sessionStillListed)) return;
       if (readLastSessionId() === sessionId) writeLastSessionId(undefined);
-      void navigate(connectionId !== null ? placeNewPath(connectionId) : '/new', { replace: true });
+      void navigate(placeNewPath(scopeId), { replace: true });
     }, NOT_FOUND_FALLBACK_MS);
     return () => { clearTimeout(timer); };
-  }, [loadError, sessionId, navigate, t, sessionStillListed, connectionId]);
+  }, [loadError, sessionId, navigate, t, sessionStillListed, scopeId]);
 
   // Demand for what this page shows. Focus is the routed timeline's `delta`
   // lease: main's on the main page, the agent's on an agent page (whose
@@ -4225,7 +4228,7 @@ export function SessionView({
               const emptyAttachments: readonly ComposerAttachment[] = [];
               draftRef.current = '';
               attachmentsRef.current = emptyAttachments;
-              writeDraft(sessionId, '');
+              writeDraft(sessionDraftKey, '');
               setDraft('');
               setAttachments(emptyAttachments);
             },
@@ -4780,7 +4783,7 @@ boundExecution,
         queryClient.invalidateQueries({ queryKey: ['sessions'] }).catch(() => undefined);
         invalidatePersonaSessionLists(queryClient);
         pushToast({ tone: 'success', text: t('action.forkDoneSession') });
-        void navigate(placeSessionPath(connectionId, fork.id));
+        void navigate(placeSessionPath(scopeId, fork.id));
       })()
         .catch((error: unknown) => {
           pushToast({
@@ -4793,7 +4796,7 @@ boundExecution,
           setForkingMessage(false);
         });
     },
-    [controller, resolveAssistantMessageId, queryClient, navigate, connectionId, t, locale],
+    [controller, resolveAssistantMessageId, queryClient, navigate, scopeId, t, locale],
   );
 
   const transcriptRowActions = useMemo<TranscriptRowActions>(
@@ -4853,14 +4856,14 @@ boundExecution,
   // page" — returning via POP when main was the immediate previous visit keeps
   // main's exact scroll snapshot).
   const openSession = useCallback(() => {
-    const sessionPath = placeSessionPath(connectionId, sessionId);
+    const sessionPath = placeSessionPath(scopeId, sessionId);
     const back = getBackEntry();
     if (back !== null && back.pathname === sessionPath && back.search === '' && back.hash === '') {
       void navigate(-1);
       return;
     }
     void navigateVisits(sessionPath);
-  }, [connectionId, navigate, navigateVisits, sessionId]);
+  }, [scopeId, navigate, navigateVisits, sessionId]);
 
   const openAgent = useCallback(
     (agentId: string) => {
@@ -4872,13 +4875,13 @@ boundExecution,
       const isBranch = node?.isBranch === true || node?.branchSealed === true;
       const mode = liveSettings.subagentPanelOpenMode;
       if (isBranch || mode === 'fullscreen' || previewRef.current === null) {
-        void navigateVisits(agentDetailPath(sessionId, agentId, connectionId));
+        void navigateVisits(agentDetailPath(sessionId, agentId, scopeId));
         return;
       }
       const title = node?.label ?? agentId;
       previewRef.current.openAgentPanel(agentId, title);
     },
-    [connectionId, forest, liveSettings.subagentPanelOpenMode, navigateVisits, openSession, sessionId],
+    [scopeId, forest, liveSettings.subagentPanelOpenMode, navigateVisits, openSession, sessionId],
   );
   // `/btw` and the header's "Side question": fork a tool-less side agent from
   // the main context and anchor a compact ephemeral floating card right above
@@ -4965,7 +4968,7 @@ boundExecution,
             previewRef.current.openAgentPanel(created.agent_id, title);
             focusAgentTabWhenMounted(created.agent_id);
           } else {
-            void navigateVisits(agentDetailPath(sessionId, created.agent_id, connectionId));
+            void navigateVisits(agentDetailPath(sessionId, created.agent_id, scopeId));
           }
         } catch (error) {
           pushToast({ tone: 'error', text: t('branch.failed', { detail: sessionActionErrorText(locale, error) }) });
@@ -4974,22 +4977,22 @@ boundExecution,
         }
       })();
     },
-    [branchPending, client, connectionId, controller, locale, navigateVisits, openForkPopover, sessionId, t],
+    [branchPending, client, scopeId, controller, locale, navigateVisits, openForkPopover, sessionId, t],
   );
   const openForkSession = useCallback(
     (targetSessionId: string) => {
       if (targetSessionId !== '' && targetSessionId !== sessionId) {
-        void navigateVisits(placeSessionPath(connectionId, targetSessionId));
+        void navigateVisits(placeSessionPath(scopeId, targetSessionId));
       }
     },
-    [connectionId, navigateVisits, sessionId],
+    [scopeId, navigateVisits, sessionId],
   );
   const openAgentRoute = useCallback(
     (agentId: string) => {
-      const path = agentDetailPath(sessionId, agentId, connectionId);
+      const path = agentDetailPath(sessionId, agentId, scopeId);
       if (location.pathname !== path) void navigateVisits(path);
     },
-    [connectionId, location.pathname, navigateVisits, sessionId],
+    [scopeId, location.pathname, navigateVisits, sessionId],
   );
   const agentWorkspaceNavigation = useMemo<AgentWorkspaceNavigation>(
     () => ({
@@ -6313,7 +6316,7 @@ boundExecution,
     recoveringInterruption,
     suppressQueueOnlyRecovery: showRecoveryHoldBar,
     modelCatalog: modelsQuery.data?.items,
-    modelCatalogScope: connectionId ?? 'local',
+    modelCatalogScope: scopeId,
     onOpenModelPicker: handleOpenModelPicker,
     onOpenProviderSettings: handleOpenProviderSettings,
     onCompactContext: handleCompactFromError,
@@ -6325,7 +6328,7 @@ boundExecution,
     forest, openAgent, transcriptRowActionsWithBranch, forkLineage.byBlockId,
     openForkSession, openAgentRoute, handleContinueFailedTurn, handleRetryFailedTurn,
     handleRetryCompaction, state.session?.interrupted_work, handleRecoverInterruption,
-    recoveringInterruption, showRecoveryHoldBar, modelsQuery.data?.items, connectionId,
+    recoveringInterruption, showRecoveryHoldBar, modelsQuery.data?.items, scopeId,
     handleOpenModelPicker, handleOpenProviderSettings, handleCompactFromError,
   ]);
   const mainDockNode = useMemo(() => (
@@ -6341,7 +6344,7 @@ boundExecution,
           onClose={handleCloseBtw}
         />
       ) : null}
-      <SubmissionRecovery sessionId={sessionId} agentId={MAIN_AGENT_ID} draftKey={sessionId} state={timelineState} />
+      <SubmissionRecovery sessionId={sessionId} agentId={MAIN_AGENT_ID} draftKey={sessionDraftKey} state={timelineState} />
       <ResyncStatusBanner
         resyncing={state.resyncing} resyncFailed={state.resyncFailed}
         error={state.resyncError}

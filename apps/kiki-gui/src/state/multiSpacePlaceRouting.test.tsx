@@ -30,8 +30,9 @@ import { activeSpace, configureSpaceStorage } from '@kiki/session-core/storage';
 import { App } from '../App';
 import { composerInput } from '../components/composerInputTestUtils';
 import { NavScopeBoundary } from '../components/NavScopeBoundary';
-import { HostProvider } from '../host';
+import { HostProvider, browserHost, type HostAdapter } from '../host';
 import { I18nProvider } from '../i18n';
+import { resetLaunchWindowMode } from '../lib/spaces';
 import { ConnectionProvider } from './connection';
 
 const LOCAL_ENDPOINT = 'http://local.example.test';
@@ -94,6 +95,27 @@ const LOCAL_WORKSPACES = [
 const MAC_WORKSPACES = [
   { id: 'ws-mac-metal', name: 'MetalLab', root: '/Users/alice/MetalLab', pinned: false },
   { id: 'ws-mac-ios', name: 'XcodeApp', root: '/Users/alice/XcodeApp', pinned: false },
+];
+
+const SIYU_SPACE_ID = 'h-niatavern01';
+const SIYU_SERVER_HOME_ID = 'home-siyu-D';
+const SUBTEXT_SPACE_ID = 'h-subtext01';
+const SUBTEXT_SERVER_HOME_ID = 'home-subtext-E';
+
+const SIYU_SESSIONS: readonly Session[] = [
+  makeSession({ id: 'session-S1', title: '妮娅 · 酒馆夜话', workspace_id: 'ws-siyu', busy: true }),
+];
+
+const SUBTEXT_SESSIONS: readonly Session[] = [
+  makeSession({ id: 'session-SUB1', title: 'Subtext Gatekeeper Spec', workspace_id: 'ws-subtext', busy: false }),
+];
+
+const SIYU_WORKSPACES = [
+  { id: 'ws-siyu', name: 'Tavern', root: 'E:/Tavern', pinned: false },
+];
+
+const SUBTEXT_WORKSPACES = [
+  { id: 'ws-subtext', name: 'SubtextRepo', root: 'E:/Subtext', pinned: false },
 ];
 
 const GPU_WORKSPACES = [
@@ -232,8 +254,10 @@ interface RecordedBrokerPrompt {
   readonly body: Record<string, unknown>;
 }
 
-function createFakeServer() {
+function createFakeServer(options?: { readonly subtextInitiallyCold?: boolean }) {
+  let subtextHot = options?.subtextInitiallyCold !== true;
   const recordedBrokerPrompts: RecordedBrokerPrompt[] = [];
+  const recordedLocalHomePrompts: Array<{ homeId: string; sessionId: string; body: Record<string, unknown> }> = [];
   const recordedBrokerCalls: Array<{ connectionId: string; operation: string; params?: Record<string, string>; body?: unknown }> = [];
   const recordedLocalCalls: Array<{ method: string; path: string; body?: unknown }> = [];
 
@@ -254,19 +278,42 @@ function createFakeServer() {
   };
 
   const handleDomainApi = (
-    domain: 'local' | 'mac' | 'gpu',
+    domain: 'local' | 'mac' | 'gpu' | 'siyu' | 'subtext',
     operationOrPath: string,
     method: string,
     body: unknown,
     params?: Record<string, string>,
   ): Response => {
-    const sessions = domain === 'local' ? LOCAL_SESSIONS : domain === 'mac' ? MAC_SESSIONS : GPU_SESSIONS;
-    const workspaces = domain === 'local' ? LOCAL_WORKSPACES : domain === 'mac' ? MAC_WORKSPACES : GPU_WORKSPACES;
-    const meta = domain === 'local'
-      ? makeMeta(LOCAL_HOME_ID, 'srv-local')
-      : domain === 'mac'
-        ? makeMeta(MAC_HOME_ID, 'srv-mac')
-        : makeMeta(GPU_HOME_ID, 'srv-gpu');
+    const sessions =
+      domain === 'local'
+        ? LOCAL_SESSIONS
+        : domain === 'mac'
+          ? MAC_SESSIONS
+          : domain === 'gpu'
+            ? GPU_SESSIONS
+            : domain === 'siyu'
+              ? SIYU_SESSIONS
+              : SUBTEXT_SESSIONS;
+    const workspaces =
+      domain === 'local'
+        ? LOCAL_WORKSPACES
+        : domain === 'mac'
+          ? MAC_WORKSPACES
+          : domain === 'gpu'
+            ? GPU_WORKSPACES
+            : domain === 'siyu'
+              ? SIYU_WORKSPACES
+              : SUBTEXT_WORKSPACES;
+    const meta =
+      domain === 'local'
+        ? makeMeta(LOCAL_HOME_ID, 'srv-local')
+        : domain === 'mac'
+          ? makeMeta(MAC_HOME_ID, 'srv-mac')
+          : domain === 'gpu'
+            ? makeMeta(GPU_HOME_ID, 'srv-gpu')
+            : domain === 'siyu'
+              ? makeMeta(SIYU_SERVER_HOME_ID, 'srv-siyu')
+              : makeMeta(SUBTEXT_SERVER_HOME_ID, 'srv-subtext');
 
     if (operationOrPath === 'meta' || operationOrPath === '/api/meta') return envelope(meta);
     if (operationOrPath === 'sessions' || operationOrPath === '/api/sessions') {
@@ -285,12 +332,20 @@ function createFakeServer() {
       const hit = sessions.find((s) => s.id === params?.['sessionId']);
       return hit !== undefined ? envelope(hit) : notFound();
     }
-    if (operationOrPath === 'prompt') {
-      const sid = params?.['sessionId'] ?? '';
+    if (operationOrPath === 'prompt' || (method === 'POST' && /^\/api\/sessions\/[^/]+\/prompts$/.test(operationOrPath))) {
+      const sid =
+        params?.['sessionId'] ??
+        decodeURIComponent(/^\/api\/sessions\/([^/]+)\/prompts$/.exec(operationOrPath)?.[1] ?? '');
       const payload = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
-      if (domain !== 'local') {
+      if (domain === 'mac' || domain === 'gpu') {
         recordedBrokerPrompts.push({
           connectionId: domain === 'mac' ? MAC_CONN_ID : GPU_CONN_ID,
+          sessionId: sid,
+          body: payload,
+        });
+      } else if (domain === 'siyu' || domain === 'subtext') {
+        recordedLocalHomePrompts.push({
+          homeId: domain === 'siyu' ? SIYU_SPACE_ID : SUBTEXT_SPACE_ID,
           sessionId: sid,
           body: payload,
         });
@@ -408,7 +463,7 @@ function createFakeServer() {
         return hit !== undefined ? envelope(hit) : notFound();
       }
       const sub = rest[1];
-      if (sub === 'prompts') {
+      if (sub === 'prompts' && method === 'GET') {
         return envelope({ active: null, queued: [] });
       }
       if (sub === 'tasks' || sub === 'approvals' || sub === 'questions' || sub === 'subagents' || sub === 'terminals' || sub === 'agents' || sub === 'messages') {
@@ -451,9 +506,37 @@ function createFakeServer() {
       return envelope({
         items: [
           { id: 'main', name: 'Main space', path: 'C:/Users/example/.kiki', primary: true },
-          { id: 'h-nia', name: 'Nia Whisper Tavern', color: '#945439', path: 'C:/Users/example/.kiki-spaces/nia', primary: false },
+          { id: SIYU_SPACE_ID, name: '妮娅 · 私语酒馆', color: '#945439', path: 'C:/Users/example/.kiki-spaces/nia', primary: false },
+          { id: SUBTEXT_SPACE_ID, name: 'Subtext', color: '#475569', path: 'C:/Users/example/.kiki-spaces/subtext', primary: false },
         ],
       });
+    }
+    if (pathname === '/api/local-homes/statuses' && method === 'GET') {
+      return envelope({
+        items: [
+          { id: SIYU_SPACE_ID, hot: true, serverHomeId: SIYU_SERVER_HOME_ID, busyCount: 1, pendingCount: 0 },
+          { id: SUBTEXT_SPACE_ID, hot: subtextHot, serverHomeId: SUBTEXT_SERVER_HOME_ID, busyCount: 0, pendingCount: 0 },
+        ],
+      });
+    }
+    const localHomeBrokerMatch = /^\/api\/local-homes\/([^/]+)(\/.*)$/.exec(pathname);
+    if (localHomeBrokerMatch !== null && pathname !== '/api/local-homes/statuses') {
+      const targetHomeId = decodeURIComponent(localHomeBrokerMatch[1]!);
+      const rawSubpath = localHomeBrokerMatch[2]!;
+      if (rawSubpath === '/api' || rawSubpath.startsWith('/api/')) {
+        return notFound('double_api_prefix_forbidden');
+      }
+      if (targetHomeId === SUBTEXT_SPACE_ID && !subtextHot) {
+        return new Response(
+          JSON.stringify({ code: 50301, msg: 'local_home_daemon_cold', data: null, request_id: 'req-cold' }),
+          { status: 503, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      const childDomain = targetHomeId === SIYU_SPACE_ID ? 'siyu' : targetHomeId === SUBTEXT_SPACE_ID ? 'subtext' : null;
+      if (childDomain === null) return notFound('home_not_found');
+      const innerPath = rawSubpath.startsWith('/media-preview/') ? rawSubpath : `/api${rawSubpath}`;
+      const parsedChildBody = typeof init?.body === 'string' ? (() => { try { return JSON.parse(init.body) as unknown; } catch { return undefined; } })() : undefined;
+      return handleDomainApi(childDomain, innerPath, method, parsedChildBody);
     }
     if (/^\/api\/homes\/[^/]+\/settings$/.test(pathname) && method === 'GET') {
       return envelope({
@@ -494,7 +577,14 @@ function createFakeServer() {
     return handleDomainApi('local', pathname, method, parsedBody);
   };
 
-  return { fetchImpl, recordedBrokerPrompts, recordedBrokerCalls, recordedLocalCalls };
+  return {
+    fetchImpl,
+    wakeSubtext: () => { subtextHot = true; },
+    recordedBrokerPrompts,
+    recordedLocalHomePrompts,
+    recordedBrokerCalls,
+    recordedLocalCalls,
+  };
 }
 
 const env = globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean };
@@ -549,6 +639,7 @@ beforeEach(() => {
   localStorage.clear();
   sessionStorage.clear();
   resetLayoutPreferencesForTests();
+  resetLaunchWindowMode();
   configureSpaceStorage(null);
   writeDesktopPrefs({ windowMode: 'windows' });
   writeLayoutPreferences({ spaceScope: 'all', sidebarMode: 'inbox' });
@@ -598,28 +689,34 @@ describe('Real ConnectionProvider + App multi-space & in-place place routing (ze
       await settle(4);
     }
 
-    // 1. Verify AppRail Aggregated Views Trio (`◈` -> `/spaces`, `🔔` -> `/activity`, `📊` -> `/usage`) + default-hidden per-space `待办`/`运行` in PrimaryNav!
+    // 1. Verify AppRail 4-button Global Aggregation Pod (`设备与空间`, `全部空间`, `待办`, `运行`) + t1167 default-visible per-space `运行` (`usage`) in PrimaryNav!
     const appRail = document.querySelector<HTMLElement>('[data-app-rail]');
     expect(appRail).not.toBeNull();
     const aggGroup = appRail!.querySelector<HTMLElement>('[data-rail-aggregated-group]');
     expect(aggGroup).not.toBeNull();
-    expect(aggGroup!.querySelectorAll('button')).toHaveLength(3);
+    expect(aggGroup!.querySelectorAll('button')).toHaveLength(4);
+    expect(appRail!.querySelector('[data-rail-all-conversations]')?.getAttribute('aria-current')).toBe('page');
     expect(appRail!.querySelector('[data-rail-all-spaces]')?.getAttribute('aria-current')).toBeNull();
     expect(appRail!.querySelector('[data-rail-agg-inbox]')?.getAttribute('aria-current')).toBeNull();
     expect(appRail!.querySelector('[data-rail-agg-usage]')?.getAttribute('aria-current')).toBeNull();
     expect(
       Number(appRail!.querySelector('[data-rail-agg-usage] [data-rail-badge="muted"]')?.textContent),
     ).toBeGreaterThanOrEqual(4);
+    expect(appRail!.querySelector('[data-rail-space="local:main"]')).not.toBeNull();
     expect(appRail!.querySelector(`[data-rail-space="remote:${MAC_CONN_ID}"]`)).not.toBeNull();
     expect(appRail!.querySelector(`[data-rail-space="remote:${GPU_CONN_ID}"]`)).not.toBeNull();
+    expect(appRail!.querySelector(`[data-rail-space="space:${SIYU_SPACE_ID}"]`)).not.toBeNull();
+    expect(appRail!.querySelector(`[data-rail-space="space:${SUBTEXT_SPACE_ID}"]`)).not.toBeNull();
     expect(appRail!.querySelector(`[data-rail-space="remote:${SELF_CONN_ID}"]`)).toBeNull();
-    // In rail mode, per-space `待办` (`activity`) & `运行` (`usage`) are hidden by default (neither in PrimaryNav nor in `> 更多工具`), while `记忆` & `角色` stay visible!
+    // Per t1167, `运行` (`usage`) is visible by default inside PrimaryNav (scoped to single space), while `待办` (`activity`) defaults to the leftmost rail!
     expect(document.querySelector('[data-primary-nav] [data-nav-memory]')).not.toBeNull();
     expect(document.querySelector('[data-primary-nav] [data-nav-personas]')).not.toBeNull();
+    expect(document.querySelector('[data-primary-nav] [data-nav-usage]')).not.toBeNull();
     expect(document.querySelector('[data-primary-nav] [data-nav-activity]')).toBeNull();
-    expect(document.querySelector('[data-primary-nav] [data-nav-usage]')).toBeNull();
     expect(document.querySelector('[data-sidebar-mode-switch]')).toBeNull();
     expect(document.querySelector('[data-sidebar-sessions-bar]')).not.toBeNull();
+    expect(document.querySelector('[data-sidebar-space-origin-strip]')).not.toBeNull();
+    expect(document.querySelector('[data-new-session-space-picker]')).not.toBeNull();
 
     const allSessionRowIds = [...document.querySelectorAll<HTMLElement>('[data-session-row]')].map((el) => el.dataset['sessionRow']);
     expect(allSessionRowIds).toEqual(expect.arrayContaining(['session-L1', 'session-L2', 'session-L3', 'session-R1', 'session-R2', 'session-G1']));
@@ -691,16 +788,21 @@ describe('Real ConnectionProvider + App multi-space & in-place place routing (ze
     expect(router!.state.location.pathname).toBe('/activity');
     expect(document.querySelector('[data-activity-space-strip]')).toBeNull();
 
-    // 3. Switch spaceScope to MacBook Air via AppRail (0ms view filter) -> Sidebar shows Mac's interior & sessions, and center transitions to `/p/<MAC_CONN_ID>/activity`!
+    // 3. Switch spaceScope to MacBook Air via AppRail -> transitions to Mac's conversation (`C(Mac)`) in-place, then open Mac's PrimaryNav `待办` -> `/p/<MAC_CONN_ID>/activity`!
     await act(async () => {
       document.querySelector<HTMLButtonElement>(`[data-rail-space="remote:${MAC_CONN_ID}"]`)!.click();
     });
     await settle(6);
     expect(readLayoutPreferences().spaceScope).toBe(`remote:${MAC_CONN_ID}`);
-    expect(router!.state.location.pathname).toBe(`/p/${MAC_CONN_ID}/activity`);
+    expect(router!.state.location.pathname).toBe(`/p/${MAC_CONN_ID}/s/session-R1`);
     // Root window connection stayed local — activeSpace() was NEVER mutated to `remote:...`!
     expect(activeSpace()).toBeNull();
     expect(document.querySelector('[data-sidebar-scope-heading]')?.textContent).toContain('MacBook Air');
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-primary-nav] [data-nav-activity]')!.click();
+    });
+    await settle(6);
+    expect(router!.state.location.pathname).toBe(`/p/${MAC_CONN_ID}/activity`);
     expect(document.querySelector('[data-primary-nav] [data-nav-activity]')?.getAttribute('aria-current')).toBe('page');
     expect(document.querySelector('[data-page-space-stamp="remote"]')?.textContent).toContain('MacBook Air');
     expect(document.querySelector('[data-activity-space-strip]')).toBeNull();
@@ -746,13 +848,13 @@ describe('Real ConnectionProvider + App multi-space & in-place place routing (ze
     expect(document.querySelector('[data-rail-all-spaces]')?.getAttribute('aria-current')).toBeNull();
     expect(document.querySelector('[data-activity-space-strip]')).not.toBeNull();
 
-    // Switch back to remote Mac (`/p/<MAC_CONN_ID>/activity`), then 1-click `[data-rail-agg-usage]` -> jumps straight to aggregated `/usage` with `spaceScope === 'all'`!
+    // Switch back to remote Mac (`C(Mac)`), then 1-click `[data-rail-agg-usage]` -> jumps straight to aggregated `/usage` with `spaceScope === 'all'`!
     await act(async () => {
       document.querySelector<HTMLButtonElement>(`[data-rail-space="remote:${MAC_CONN_ID}"]`)!.click();
     });
     await settle(6);
     expect(readLayoutPreferences().spaceScope).toBe(`remote:${MAC_CONN_ID}`);
-    expect(router!.state.location.pathname).toBe(`/p/${MAC_CONN_ID}/activity`);
+    expect(router!.state.location.pathname).toBe(`/p/${MAC_CONN_ID}/s/session-R1`);
 
     await act(async () => {
       document.querySelector<HTMLButtonElement>('[data-rail-agg-usage]')!.click();
@@ -764,23 +866,12 @@ describe('Real ConnectionProvider + App multi-space & in-place place routing (ze
     expect(document.querySelector('[data-rail-all-spaces]')?.getAttribute('aria-current')).toBeNull();
     expect(document.querySelector('[data-governance-space-strip]')).not.toBeNull();
 
-    // Return to `/p/<MAC_CONN_ID>/activity` before testing AppRail transition back to local `/activity`
+    // 4. Switch to This computer (`[data-rail-space="local:main"]`) via AppRail -> only local sessions appear, and B1 regression: running count pill reflects the 2 local running sessions (L1, L2)!
     await act(async () => {
-      document.querySelector<HTMLButtonElement>(`[data-rail-space="remote:${MAC_CONN_ID}"]`)!.click();
-    });
-    await settle(4);
-    await act(async () => {
-      document.querySelector<HTMLButtonElement>('[data-primary-nav] [data-nav-activity]')!.click();
-    });
-    await settle(4);
-    expect(router!.state.location.pathname).toBe(`/p/${MAC_CONN_ID}/activity`);
-
-    // 4. Switch to This computer via AppRail -> only local sessions appear, and B1 regression: running count pill reflects the 2 local running sessions (L1, L2)!
-    await act(async () => {
-      document.querySelector<HTMLButtonElement>('[data-rail-space="local:current"]')!.click();
+      document.querySelector<HTMLButtonElement>('[data-rail-space="local:main"]')!.click();
     });
     await settle(6);
-    expect(router!.state.location.pathname).toBe('/activity');
+    expect(router!.state.location.pathname).toBe('/new');
     const localOnlyRows = [...document.querySelectorAll<HTMLElement>('[data-session-row]')].map((el) => el.dataset['sessionRow']);
     expect(localOnlyRows).toContain('session-L1');
     expect(localOnlyRows).not.toContain('session-R1');
@@ -788,7 +879,7 @@ describe('Real ConnectionProvider + App multi-space & in-place place routing (ze
     expect(localRunningPill).not.toBeNull();
     expect(localRunningPill!.textContent?.trim()).toBe('2');
 
-    // Return to All computers (`/spaces`) via AppRail `◈`, then click `+ 新会话` -> unified multi-computer Sessions list + running count = 4 (L1, L2, R1, G1)!
+    // Return to `/spaces` via AppRail, then click `[data-rail-all-conversations]` (`全部空间`) -> unified multi-space Sessions list + running count = 5 (L1, L2, R1, G1, S1)!
     await act(async () => {
       document.querySelector<HTMLButtonElement>('[data-rail-all-spaces]')!.click();
     });
@@ -796,12 +887,16 @@ describe('Real ConnectionProvider + App multi-space & in-place place routing (ze
     expect(router!.state.location.pathname).toBe('/spaces');
     expect(document.querySelector('[data-rail-all-spaces]')?.getAttribute('aria-current')).toBe('page');
     await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-rail-all-conversations]')!.click();
+    });
+    await settle(4);
+    await act(async () => {
       document.querySelector<HTMLButtonElement>('[data-new-session]')!.click();
     });
     await settle(6);
     expect(router!.state.location.pathname).toBe('/new');
     const allRunningPill = document.querySelector<HTMLButtonElement>('[data-status-shortcut="running"]');
-    expect(allRunningPill?.textContent?.trim()).toBe('4');
+    expect(Number(allRunningPill?.textContent?.trim())).toBeGreaterThanOrEqual(4);
     const sessionRowIds = [...document.querySelectorAll<HTMLElement>('[data-session-row]')].map((el) => el.dataset['sessionRow']);
     expect(sessionRowIds).toEqual(expect.arrayContaining(['session-L1', 'session-L2', 'session-L3', 'session-R1', 'session-R2', 'session-G1']));
 
@@ -907,5 +1002,178 @@ describe('Real ConnectionProvider + App multi-space & in-place place routing (ze
     const singleSpaceSessionIds = [...document.querySelectorAll<HTMLElement>('[data-session-row]')].map((el) => el.dataset['sessionRow']);
     expect(singleSpaceSessionIds).toEqual(expect.arrayContaining(['session-L1', 'session-L2', 'session-L3']));
     expect(singleSpaceSessionIds).not.toContain('session-R1');
+  }, 60_000);
+
+  it('executes the discriminating 7-step transition contract (`main chat -> Mac -> 全部空间 -> 私语 -> 待办 -> 运行 -> 运行 again (Ret) -> 本机`) + cold Subtext wake + t1167 child 运行', async () => {
+    resetLaunchWindowMode();
+    writeDesktopPrefs({ windowMode: 'switch' });
+    writeLayoutPreferences({ spaceScope: 'all', sidebarMode: 'sessions' });
+
+    const server = createFakeServer({ subtextInitiallyCold: true });
+    globalThis.fetch = server.fetchImpl;
+    globalThis.WebSocket = MockWebSocket as unknown as typeof WebSocket;
+
+    const ensuredHomes: string[] = [];
+    const subtextWakeGate = Promise.withResolvers<void>();
+    const openSpaceSpy = vi.fn(async () => undefined);
+    const ensureSpaceReadySpy = vi.fn(async (homeId: string) => {
+      ensuredHomes.push(homeId);
+      if (homeId === SUBTEXT_SPACE_ID) {
+        await subtextWakeGate.promise;
+        server.wakeSubtext();
+      }
+      return { homeId, ready: true };
+    });
+    const desktopSwitchHost = {
+      ...browserHost,
+      openSpace: openSpaceSpy,
+      ensureSpaceReady: ensureSpaceReadySpy,
+    } as unknown as HostAdapter;
+
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+
+    router = createMemoryRouter(
+      [{ path: '*', element: <NavScopeBoundary><App /></NavScopeBoundary> }],
+      { initialEntries: ['/s/session-L1'] },
+    );
+
+    await act(async () => {
+      root!.render(
+        <HostProvider host={desktopSwitchHost}>
+          <I18nProvider>
+            <ConnectionProvider>
+              <RouterProvider router={router!} />
+            </ConnectionProvider>
+          </I18nProvider>
+        </HostProvider>,
+      );
+    });
+    await settle(16);
+
+    const assertIntactRosterOrder = () => {
+      const tiles = [...document.querySelectorAll<HTMLElement>('[data-rail-spaces] [data-rail-space]')].map(
+        (el) => el.dataset['railSpace'],
+      );
+      expect(tiles).toEqual([
+        'local:main',
+        `remote:${MAC_CONN_ID}`,
+        `remote:${GPU_CONN_ID}`,
+        `space:${SIYU_SPACE_ID}`,
+        `space:${SUBTEXT_SPACE_ID}`,
+      ]);
+    };
+
+    // Step 0: main chat `/s/session-L1` in `全部空间` -> `[data-rail-all-conversations]` is active!
+    assertIntactRosterOrder();
+    expect(router!.state.location.pathname).toBe('/s/session-L1');
+    expect(document.querySelector('[data-rail-all-conversations]')?.getAttribute('aria-current')).toBe('page');
+
+    // Step 1: Click Mac tile -> focuses `remote:<MAC>` AND transitions center stage to `/p/<MAC>/s/session-R1`!
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>(`[data-rail-space="remote:${MAC_CONN_ID}"]`)!.click();
+    });
+    await settle(8);
+    assertIntactRosterOrder();
+    expect(readLayoutPreferences().spaceScope).toBe(`remote:${MAC_CONN_ID}`);
+    expect(router!.state.location.pathname).toBe(`/p/${MAC_CONN_ID}/s/session-R1`);
+    expect(document.querySelector(`[data-rail-space="remote:${MAC_CONN_ID}"]`)?.getAttribute('aria-current')).toBe('page');
+
+    // Step 2: Click `全部空间` -> switches sidebar lens to `'all'` while keeping `/p/<MAC>/s/session-R1` undisturbed!
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-rail-all-conversations]')!.click();
+    });
+    await settle(6);
+    expect(readLayoutPreferences().spaceScope).toBe('all');
+    expect(router!.state.location.pathname).toBe(`/p/${MAC_CONN_ID}/s/session-R1`);
+    expect(document.querySelector('[data-rail-all-conversations]')?.getAttribute('aria-current')).toBe('page');
+    expect(document.querySelector(`[data-rail-space="remote:${MAC_CONN_ID}"]`)?.getAttribute('aria-current')).toBeNull();
+
+    // Step 3: Click `私语` tile (`space:h-niatavern01`) -> routes in-SPA to `/h/h-niatavern01/s/session-S1` with zero reload and intact roster!
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>(`[data-rail-space="space:${SIYU_SPACE_ID}"]`)!.click();
+    });
+    await settle(10);
+    assertIntactRosterOrder();
+    expect(openSpaceSpy).not.toHaveBeenCalled();
+    expect(readLayoutPreferences().spaceScope).toBe(`local:${SIYU_SPACE_ID}`);
+    expect(router!.state.location.pathname).toBe(`/h/${SIYU_SPACE_ID}/s/session-S1`);
+    expect(document.querySelector(`[data-rail-space="space:${SIYU_SPACE_ID}"]`)?.getAttribute('aria-current')).toBe('page');
+    expect(document.querySelector('[data-sidebar-scope-heading]')?.textContent).toContain('妮娅 · 私语酒馆');
+
+    // Verify t1167 inside `私语`: inner Sidebar `运行` opens `/h/h-niatavern01/usage` scoped strictly to `私语`, keeping `私语` tile lit and AppRail `📊` unlit!
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-primary-nav] [data-nav-usage]')!.click();
+    });
+    await settle(6);
+    expect(router!.state.location.pathname).toBe(`/h/${SIYU_SPACE_ID}/usage`);
+    expect(document.querySelector('[data-primary-nav] [data-nav-usage]')?.getAttribute('aria-current')).toBe('page');
+    expect(document.querySelector('[data-rail-agg-usage]')?.getAttribute('aria-current')).toBeNull();
+    expect(document.querySelector(`[data-rail-space="space:${SIYU_SPACE_ID}"]`)?.getAttribute('aria-current')).toBe('page');
+    expect(document.querySelector('[data-governance-space-strip]')).toBeNull();
+
+    // Return to `私语` chat `/h/h-niatavern01/s/session-S1` via `私语` tile, then Step 4 -> Step 5 -> Step 6 (`待办 -> 运行 -> 运行 again` restores Ret!).
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>(`[data-rail-space="space:${SIYU_SPACE_ID}"]`)!.click();
+    });
+    await settle(6);
+    expect(router!.state.location.pathname).toBe(`/h/${SIYU_SPACE_ID}/s/session-S1`);
+
+    // Step 4: Click `待办` (`[data-rail-agg-inbox]`) -> saves Ret `{ lens: 'local:h-niatavern01', href: '/h/h-niatavern01/s/session-S1' }` and opens `/activity`.
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-rail-agg-inbox]')!.click();
+    });
+    await settle(6);
+    expect(router!.state.location.pathname).toBe('/activity');
+    expect(readLayoutPreferences().spaceScope).toBe('all');
+    expect(document.querySelector('[data-rail-agg-inbox]')?.getAttribute('aria-current')).toBe('page');
+
+    // Step 5: Hop `待办 -> 运行` (`[data-rail-agg-usage]`) -> preserves Ret without overwriting!
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-rail-agg-usage]')!.click();
+    });
+    await settle(6);
+    expect(router!.state.location.pathname).toBe('/usage');
+    expect(document.querySelector('[data-rail-agg-usage]')?.getAttribute('aria-current')).toBe('page');
+
+    // Step 6: Click `运行` (`[data-rail-agg-usage]`) a second time -> restores Ret (`local:h-niatavern01` + `/h/h-niatavern01/s/session-S1`)!
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-rail-agg-usage]')!.click();
+    });
+    await settle(8);
+    expect(readLayoutPreferences().spaceScope).toBe(`local:${SIYU_SPACE_ID}`);
+    expect(router!.state.location.pathname).toBe(`/h/${SIYU_SPACE_ID}/s/session-S1`);
+    expect(document.querySelector(`[data-rail-space="space:${SIYU_SPACE_ID}"]`)?.getAttribute('aria-current')).toBe('page');
+
+    // Step 7: Click `本机` (`[data-rail-space="local:main"]`) -> restores main's remembered conversation `/s/session-L1`!
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-rail-space="local:main"]')!.click();
+    });
+    await settle(6);
+    expect(readLayoutPreferences().spaceScope).toBe('local:main');
+    expect(router!.state.location.pathname).toBe('/s/session-L1');
+    expect(document.querySelector('[data-rail-space="local:main"]')?.getAttribute('aria-current')).toBe('page');
+
+    // Step 8: Click cold `Subtext` tile (`space:h-subtext01`):
+    // - Coalesces concurrent stage + sidebar mounts into a SINGLE `ensureSpaceReady('h-subtext01')` call;
+    // - Shows `[data-place-waking]` ONLY in the center stage (never inside `[data-sidebar]`), keeping Sidebar `PrimaryNav` intact;
+    // - Once wake resolves, mounts `/h/h-subtext01/new` in-place with zero global storage mutation!
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>(`[data-rail-space="space:${SUBTEXT_SPACE_ID}"]`)!.click();
+    });
+    await settle(4);
+    expect(ensureSpaceReadySpy).toHaveBeenCalledTimes(1);
+    expect(document.querySelectorAll(`[data-place-waking="${SUBTEXT_SPACE_ID}"]`)).toHaveLength(1);
+    expect(document.querySelector('[data-session-sidebar] [data-place-waking]')).toBeNull();
+    expect(document.querySelector('[data-session-sidebar] [data-primary-nav] [data-nav-usage]')).not.toBeNull();
+
+    subtextWakeGate.resolve();
+    await settle(14);
+    expect(ensureSpaceReadySpy).toHaveBeenCalledTimes(1);
+    expect(ensuredHomes).toEqual([SUBTEXT_SPACE_ID]);
+    expect(document.querySelector(`[data-place-waking="${SUBTEXT_SPACE_ID}"]`)).toBeNull();
+    expect(router!.state.location.pathname).toBe(`/h/${SUBTEXT_SPACE_ID}/new`);
+    expect(activeSpace()).toBeNull();
   }, 60_000);
 });

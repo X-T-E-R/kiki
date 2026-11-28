@@ -12,11 +12,60 @@ import {
 } from './attachments';
 import type { SelectionAnnotation, SelectionQuote } from './selectionQuote';
 import { readSettings, settingsSnapshot } from '../settings/settings';
-import { spaceStorage, spaceStorageKey, type SpaceStorage } from '../storage/spaceStorage';
+import { spaceStorage, spaceStorageKey, spaceStorageKeyForHome, type SpaceStorage } from '../storage/spaceStorage';
 
 const KEY = 'kiki.drafts';
 const PERSISTED_COMPOSER_STATE_KEY = 'kiki.composerStates';
 const PERSISTED_NEW_SESSION_DRAFT_KEY = 'kiki.newSessionDraft';
+const PLACE_TARGET_KEY_PREFIX = '@space:';
+
+export function placeTargetHomeOfScope(scopeId: string | null | undefined): string | undefined {
+  if (typeof scopeId !== 'string') return undefined;
+  if (scopeId.startsWith('local:')) {
+    const homeId = scopeId.slice('local:'.length).trim();
+    return homeId !== '' && homeId !== 'main' ? homeId : undefined;
+  }
+  if (scopeId.startsWith('remote:')) {
+    const connId = scopeId.slice('remote:'.length).trim();
+    return connId !== '' ? `remote:${connId}` : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Build a target-qualified draft/composer storage key for in-SPA place routes
+ * (`/h/:homeId/...` and `/p/:connectionId/...`) so drafts isolate cleanly in
+ * `kiki.space.<target>.kiki.drafts` without calling process-global `configureSpaceStorage`.
+ */
+export function qualifyPlaceDraftKey(scopeId: string | null | undefined, sessionKey: string): string {
+  if (sessionKey.startsWith(PLACE_TARGET_KEY_PREFIX)) return sessionKey;
+  const targetHome = placeTargetHomeOfScope(scopeId);
+  return targetHome === undefined ? sessionKey : `${PLACE_TARGET_KEY_PREFIX}${targetHome}/${sessionKey}`;
+}
+
+function resolveTargetKey(rawKey: string): {
+  readonly scope: string;
+  readonly storage: SpaceStorage;
+  readonly sessionKey: string;
+} {
+  if (rawKey.startsWith(PLACE_TARGET_KEY_PREFIX)) {
+    const slash = rawKey.indexOf('/', PLACE_TARGET_KEY_PREFIX.length);
+    if (slash > PLACE_TARGET_KEY_PREFIX.length) {
+      const targetHome = rawKey.slice(PLACE_TARGET_KEY_PREFIX.length, slash);
+      const sessionKey = rawKey.slice(slash + 1);
+      return {
+        scope: spaceStorageKeyForHome(targetHome, KEY),
+        storage: spaceStorage.forHome(targetHome),
+        sessionKey,
+      };
+    }
+  }
+  return {
+    scope: activeDraftScope(),
+    storage: spaceStorage.capture(),
+    sessionKey: rawKey,
+  };
+}
 
 const memoryByScope = new Map<string, Map<string, string>>();
 const hydratedScopes = new Set<string>();
@@ -117,35 +166,39 @@ function scheduleDraftWrite(): void {
   writeTimer = setTimeout(flushDrafts, DRAFT_WRITE_DELAY_MS);
 }
 
-function hydrateFromDiskIfNeeded(scope: string = activeDraftScope()): Map<string, string> {
+function hydrateFromDiskIfNeeded(
+  scope: string = activeDraftScope(),
+  storage: SpaceStorage = spaceStorage,
+): Map<string, string> {
   const scoped = draftMemoryForScope(scope);
   if (hydratedScopes.has(scope)) return scoped;
   hydratedScopes.add(scope);
   if (!draftsEnabled()) return scoped;
-  for (const [sessionId, text] of Object.entries(readAllStored())) {
+  for (const [sessionId, text] of Object.entries(readAllStored(storage))) {
     if (typeof text === 'string' && text !== '') scoped.set(sessionId, text);
   }
   return scoped;
 }
 
 export function readDraft(sessionId: string): string {
-  return hydrateFromDiskIfNeeded().get(sessionId) ?? '';
+  const { scope, storage, sessionKey } = resolveTargetKey(sessionId);
+  return hydrateFromDiskIfNeeded(scope, storage).get(sessionKey) ?? '';
 }
 
 export function writeDraft(sessionId: string, text: string): void {
-  const scope = activeDraftScope();
-  const scoped = hydrateFromDiskIfNeeded(scope);
-  if (text === '') scoped.delete(sessionId);
-  else scoped.set(sessionId, text);
+  const { scope, storage, sessionKey } = resolveTargetKey(sessionId);
+  const scoped = hydrateFromDiskIfNeeded(scope, storage);
+  if (text === '') scoped.delete(sessionKey);
+  else scoped.set(sessionKey, text);
   if (!draftsEnabledForTyping()) {
     cancelDraftWrite();
     return;
   }
   const batch = pending.get(scope) ?? {
-    storage: spaceStorage.capture(),
+    storage,
     drafts: new Map<string, string>(),
   };
-  batch.drafts.set(sessionId, text);
+  batch.drafts.set(sessionKey, text);
   pending.set(scope, batch);
   scheduleDraftWrite();
 }
@@ -291,9 +344,9 @@ function composerMemoryForScope(scope: string = activeDraftScope()): Map<string,
   return scoped;
 }
 
-function readAllStoredComposerScalars(): Record<string, PersistedComposerScalars> {
+function readAllStoredComposerScalars(storage: SpaceStorage = spaceStorage): Record<string, PersistedComposerScalars> {
   try {
-    const raw = spaceStorage.getItem(PERSISTED_COMPOSER_STATE_KEY);
+    const raw = storage.getItem(PERSISTED_COMPOSER_STATE_KEY);
     if (raw === null) return {};
     const parsed = JSON.parse(raw) as unknown;
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {};
@@ -342,17 +395,18 @@ function samePersistedComposerScalars(
 function persistComposerScalars(
   sessionId: string,
   scalars: PersistedComposerScalars,
+  storage: SpaceStorage = spaceStorage,
 ): void {
   if (!draftsEnabled()) return;
   const empty = scalars.modelOverride === undefined && scalars.effortOverride === undefined;
   if (empty) {
     try {
-      if (spaceStorage.getItem(PERSISTED_COMPOSER_STATE_KEY) === null) return;
+      if (storage.getItem(PERSISTED_COMPOSER_STATE_KEY) === null) return;
     } catch {
       return;
     }
   }
-  const all = readAllStoredComposerScalars();
+  const all = readAllStoredComposerScalars(storage);
   if (empty) {
     if (!(sessionId in all)) return;
     delete all[sessionId];
@@ -361,9 +415,9 @@ function persistComposerScalars(
   }
   try {
     if (Object.keys(all).length === 0) {
-      spaceStorage.removeItem(PERSISTED_COMPOSER_STATE_KEY);
+      storage.removeItem(PERSISTED_COMPOSER_STATE_KEY);
     } else {
-      spaceStorage.setItem(PERSISTED_COMPOSER_STATE_KEY, JSON.stringify(all));
+      storage.setItem(PERSISTED_COMPOSER_STATE_KEY, JSON.stringify(all));
     }
   } catch {
     // storage full / unavailable
@@ -438,10 +492,11 @@ export function clearNewSessionDraft(): void {
 export function readComposerState(
   sessionId: string,
 ): Partial<ComposerSessionState> {
-  const inMemory = composerMemoryForScope().get(sessionId);
+  const { scope, storage, sessionKey } = resolveTargetKey(sessionId);
+  const inMemory = composerMemoryForScope(scope).get(sessionKey);
   if (inMemory !== undefined) return inMemory;
   if (!draftsEnabled()) return {};
-  const stored = readAllStoredComposerScalars()[sessionId];
+  const stored = readAllStoredComposerScalars(storage)[sessionKey];
   if (typeof stored !== 'object' || stored === null) return {};
   return {
     modelOverride: typeof stored.modelOverride === 'string' ? stored.modelOverride : undefined,
@@ -453,9 +508,10 @@ export function readComposerState(
 }
 
 export function writeComposerState(sessionId: string, state: ComposerSessionState): void {
-  const scoped = composerMemoryForScope();
-  const previous = scoped.get(sessionId);
-  scoped.set(sessionId, state);
+  const { scope, storage, sessionKey } = resolveTargetKey(sessionId);
+  const scoped = composerMemoryForScope(scope);
+  const previous = scoped.get(sessionKey);
+  scoped.set(sessionKey, state);
   const nextScalars: PersistedComposerScalars = {
     modelOverride: state.modelOverride,
     effortOverride: state.effortOverride,
@@ -466,16 +522,17 @@ export function writeComposerState(sessionId: string, state: ComposerSessionStat
   if (previous !== undefined && samePersistedComposerScalars(previous, nextScalars)) {
     return;
   }
-  persistComposerScalars(sessionId, nextScalars);
+  persistComposerScalars(sessionKey, nextScalars, storage);
 }
 
 export function clearComposerState(sessionId: string): void {
-  const scopedComposer = composerMemoryForScope();
-  revokeAttachmentPreviewUrls(scopedComposer.get(sessionId)?.attachments);
-  scopedComposer.delete(sessionId);
-  pendingSubmissionMemoryForScope().delete(sessionId);
+  const { scope, storage, sessionKey } = resolveTargetKey(sessionId);
+  const scopedComposer = composerMemoryForScope(scope);
+  revokeAttachmentPreviewUrls(scopedComposer.get(sessionKey)?.attachments);
+  scopedComposer.delete(sessionKey);
+  pendingSubmissionMemoryForScope(scope).delete(sessionKey);
   if (draftsEnabled()) {
-    persistComposerScalars(sessionId, {});
+    persistComposerScalars(sessionKey, {}, storage);
   }
 }
 
@@ -494,6 +551,7 @@ export interface PendingComposerSubmission {
   readonly payload: string;
   readonly key: string;
   readonly draftText: string;
+  readonly notifyKey?: string;
   readonly afterModelSwitch?: string;
   readonly appendTiming?: DeferredAppendTiming;
   readonly skills?: readonly PromptSkillActivation[];
@@ -531,11 +589,13 @@ export function subscribePendingSubmissions(listener: PendingSubmissionListener)
 }
 
 export function readPendingSubmission(sessionId: string): PendingComposerSubmission | undefined {
-  return pendingSubmissionMemoryForScope().get(sessionId);
+  const { scope, sessionKey } = resolveTargetKey(sessionId);
+  return pendingSubmissionMemoryForScope(scope).get(sessionKey);
 }
 
 export function isPendingSubmissionInFlight(sessionId: string, scope?: string): boolean {
-  const current = pendingSubmissionMemoryForScope().get(sessionId);
+  const { scope: targetScope, sessionKey } = resolveTargetKey(sessionId);
+  const current = pendingSubmissionMemoryForScope(targetScope).get(sessionKey);
   if (current?.inFlightGeneration === undefined) return false;
   return scope === undefined || current.scope === scope;
 }
@@ -545,32 +605,34 @@ export function beginPendingSubmissionFlight(
   submission: Omit<PendingComposerSubmission, 'inFlightGeneration' | 'inFlightPromise' | 'retryInvalidated'>,
   inFlightPromise?: Promise<unknown>,
 ): { readonly submission: PendingComposerSubmission; readonly generation: number } {
+  const { scope, sessionKey } = resolveTargetKey(sessionId);
   nextPendingSubmissionGeneration += 1;
   const generation = nextPendingSubmissionGeneration;
   const next: PendingComposerSubmission = {
     ...submission,
+    notifyKey: sessionId,
     inFlightGeneration: generation,
     inFlightPromise,
   };
-  pendingSubmissionMemoryForScope().set(sessionId, next);
+  pendingSubmissionMemoryForScope(scope).set(sessionKey, next);
   notifyPendingSubmission(sessionId);
   return { submission: next, generation };
 }
 
 export function finishPendingSubmissionFlight(sessionId: string, generation: number): void {
-  const activeScope = activeDraftScope();
+  const { scope: preferredScope, storage: preferredStorage, sessionKey } = resolveTargetKey(sessionId);
   let ownerScope: string | undefined;
   let ownerMap: Map<string, PendingComposerSubmission> | undefined;
   let current: PendingComposerSubmission | undefined;
-  const activeMap = pendingSubmissionMemoryByScope.get(activeScope);
-  const activeCandidate = activeMap?.get(sessionId);
-  if (activeCandidate?.inFlightGeneration === generation) {
-    ownerScope = activeScope;
-    ownerMap = activeMap;
-    current = activeCandidate;
+  const preferredMap = pendingSubmissionMemoryByScope.get(preferredScope);
+  const preferredCandidate = preferredMap?.get(sessionKey);
+  if (preferredCandidate?.inFlightGeneration === generation) {
+    ownerScope = preferredScope;
+    ownerMap = preferredMap;
+    current = preferredCandidate;
   } else {
     for (const [scope, scoped] of pendingSubmissionMemoryByScope) {
-      const candidate = scoped.get(sessionId);
+      const candidate = scoped.get(sessionKey);
       if (candidate?.inFlightGeneration === generation) {
         ownerScope = scope;
         ownerMap = scoped;
@@ -580,46 +642,52 @@ export function finishPendingSubmissionFlight(sessionId: string, generation: num
     }
   }
   if (current === undefined || ownerMap === undefined || ownerScope === undefined) return;
-  const currentDraft = ownerScope === activeScope
-    ? readDraft(sessionId)
-    : (memoryByScope.get(ownerScope)?.get(sessionId) ?? '');
+  const currentDraft = ownerScope === preferredScope
+    ? (hydrateFromDiskIfNeeded(preferredScope, preferredStorage).get(sessionKey) ?? '')
+    : (memoryByScope.get(ownerScope)?.get(sessionKey) ?? '');
+  const notifyTarget = current.notifyKey ?? sessionId;
   if (current.retryInvalidated === true || currentDraft !== current.draftText) {
-    ownerMap.delete(sessionId);
+    ownerMap.delete(sessionKey);
   } else {
-    ownerMap.set(sessionId, {
+    ownerMap.set(sessionKey, {
       scope: current.scope,
       connectionScopeId: current.connectionScopeId,
       payload: current.payload,
       key: current.key,
       draftText: current.draftText,
+      notifyKey: current.notifyKey,
       afterModelSwitch: current.afterModelSwitch,
       appendTiming: current.appendTiming,
       skills: current.skills,
     });
   }
-  notifyPendingSubmission(sessionId);
+  notifyPendingSubmission(notifyTarget);
 }
 
 export function invalidatePendingSubmissionRetry(sessionId: string): void {
-  const scoped = pendingSubmissionMemoryForScope();
-  const current = scoped.get(sessionId);
+  const { scope, sessionKey } = resolveTargetKey(sessionId);
+  const scoped = pendingSubmissionMemoryForScope(scope);
+  const current = scoped.get(sessionKey);
   if (current === undefined) return;
+  const notifyTarget = current.notifyKey ?? sessionId;
   if (current.inFlightGeneration === undefined) {
-    scoped.delete(sessionId);
-    notifyPendingSubmission(sessionId);
+    scoped.delete(sessionKey);
+    notifyPendingSubmission(notifyTarget);
     return;
   }
   if (current.retryInvalidated === true) return;
-  scoped.set(sessionId, { ...current, retryInvalidated: true });
+  scoped.set(sessionKey, { ...current, retryInvalidated: true });
 }
 
 export function writePendingSubmission(sessionId: string, submission: PendingComposerSubmission | undefined): void {
-  const scoped = pendingSubmissionMemoryForScope();
+  const { scope, sessionKey } = resolveTargetKey(sessionId);
+  const scoped = pendingSubmissionMemoryForScope(scope);
   if (submission === undefined) {
-    if (scoped.delete(sessionId)) notifyPendingSubmission(sessionId);
+    const prev = scoped.get(sessionKey);
+    if (scoped.delete(sessionKey)) notifyPendingSubmission(prev?.notifyKey ?? sessionId);
     return;
   }
-  scoped.set(sessionId, submission);
+  scoped.set(sessionKey, { ...submission, notifyKey: submission.notifyKey ?? sessionId });
   notifyPendingSubmission(sessionId);
 }
 
@@ -629,7 +697,7 @@ export function clearPendingSubmissionsForConnection(connectionScopeId: string):
     for (const [key, entry] of scoped) {
       if (entry.connectionScopeId === connectionScopeId) {
         scoped.delete(key);
-        cleared.push(key);
+        cleared.push(entry.notifyKey ?? key);
       }
     }
   }
@@ -641,16 +709,18 @@ export function settlePendingSubmission(
   submissionKey: string,
   sentAnnotationIds?: ReadonlySet<string>,
 ): boolean {
-  const scoped = pendingSubmissionMemoryForScope();
-  const current = scoped.get(sessionId);
+  const { scope, sessionKey } = resolveTargetKey(sessionId);
+  const scoped = pendingSubmissionMemoryForScope(scope);
+  const current = scoped.get(sessionKey);
   if (current === undefined || current.key !== submissionKey) return false;
+  const notifyTarget = current.notifyKey ?? sessionId;
   if (current.retryInvalidated === true || readDraft(sessionId) !== current.draftText) {
-    scoped.delete(sessionId);
-    notifyPendingSubmission(sessionId);
+    scoped.delete(sessionKey);
+    notifyPendingSubmission(notifyTarget);
     return false;
   }
-  scoped.delete(sessionId);
-  notifyPendingSubmission(sessionId);
+  scoped.delete(sessionKey);
+  notifyPendingSubmission(notifyTarget);
   writeDraft(sessionId, '');
   const chrome = readComposerState(sessionId);
   revokeAttachmentPreviewUrls(chrome.attachments);
@@ -702,16 +772,18 @@ function historyMemoryForScope(scope: string = activeDraftScope()): Map<string, 
 export function pushInputHistory(key: string, text: string): void {
   const trimmed = text.trim();
   if (trimmed === '') return;
-  const scoped = historyMemoryForScope();
-  const list = scoped.get(key) ?? [];
+  const { scope, sessionKey } = resolveTargetKey(key);
+  const scoped = historyMemoryForScope(scope);
+  const list = scoped.get(sessionKey) ?? [];
   if (list.at(-1) !== trimmed) list.push(trimmed);
   while (list.length > INPUT_HISTORY_LIMIT) list.shift();
-  scoped.set(key, list);
+  scoped.set(sessionKey, list);
 }
 
 /** Newest-last recall order; the composer walks it backwards from the end. */
 export function readInputHistory(key: string): readonly string[] {
-  return historyMemoryForScope().get(key) ?? [];
+  const { scope, sessionKey } = resolveTargetKey(key);
+  return historyMemoryForScope(scope).get(sessionKey) ?? [];
 }
 
 /** Test-only: forget every recorded prompt. */
@@ -729,11 +801,12 @@ export function resetInputHistoryForTests(): void {
  * stored text — one channel that works whether or not that session's composer
  * is currently mounted.
  */
-const AGENT_ROUTE_RE = /^\/(?:p\/[^/]+\/)?s\/([^/]+)\/agent\/([^/]+)/;
+const AGENT_ROUTE_RE = /^\/(?:(?:p|h)\/[^/]+\/)?s\/([^/]+)\/agent\/([^/]+)/;
 
 /**
  * Canonical draft/composer storage key for one conversation target:
- * main sessions key on `sessionId`; branches and subagents always key on
+ * main sessions key on `sessionId` (or `@space:<target>/<sessionId>` inside
+ * in-SPA place routes); branches and subagents always key on
  * `JSON.stringify([scopeId ?? '', sessionId, agentId])`, even when `scopeId` is
  * empty/absent, so child drafts and annotations never collide with `main`.
  */
@@ -743,7 +816,11 @@ export function agentDraftKey(
   agentId?: string,
 ): string {
   if (agentId === undefined || agentId === '' || agentId === 'main') {
-    return sessionId;
+    return qualifyPlaceDraftKey(scopeId, sessionId);
+  }
+  const targetHome = placeTargetHomeOfScope(scopeId);
+  if (targetHome !== undefined) {
+    return qualifyPlaceDraftKey(scopeId, JSON.stringify([scopeId ?? '', sessionId, agentId]));
   }
   return JSON.stringify([scopeId ?? '', sessionId, agentId]);
 }

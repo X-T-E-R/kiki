@@ -107,16 +107,35 @@ import { copyTextToClipboard } from '../lib/clipboard';
 import { beginExplicitConversationOpen, useConversationSeen } from '../lib/conversationOpen';
 import { useLayoutPreferences, useMediaQuery, usePaneResize, usePhoneMode } from '../lib/layoutHooks';
 import { requestScopeNavigation } from '../lib/navScope';
-import { MAIN_SPACE_ID, currentSpace, currentSpaceId, enterSpace, launchWindowMode } from '../lib/spaces';
+import {
+  MAIN_SPACE_ID,
+  currentSpace,
+  currentSpaceId,
+  enterSpace,
+  launchWindowMode,
+  useSpaces,
+  type SpaceListItem,
+} from '../lib/spaces';
 import { clampOverlayPosition } from '../lib/overlayPosition';
-import { parsePlaceConnectionId, placeHrefForSpaceKey, stripPlacePrefix } from '../lib/placeRoutes';
-import { useRemoteConnections } from '../lib/remoteConnections';
+import { parsePlaceRoute, placeHrefForSpaceKey, stripPlacePrefix } from '../lib/placeRoutes';
+import {
+  dedupeCanonicalGuiConnections,
+  isRemoteReachableState,
+  readExtendedRemoteConnection,
+  useRemoteConnections,
+} from '../lib/remoteConnections';
 import { unzoomedPoint, unzoomedRect, unzoomedViewport } from '../lib/uiZoom';
 import { readExternalClientMark } from '../lib/externalClients';
 import { updateSessionNotificationMode } from '../lib/sessionNotificationMutation';
 import { ROOM_ITEMS_QUERY_KEY } from '../lib/useConversationList';
 import { useInboxTriageState, type InboxTriageController } from '../lib/useInboxTriageState';
-import { ALL_SPACE_SCOPE, matchesSpaceScope, spaceKeyToScope, type MultiSpaceHealth } from '../lib/useMultiSpaceSessions';
+import {
+  ALL_SPACE_SCOPE,
+  matchesSpaceScope,
+  spaceKeyToScope,
+  type LocalHomeStatusItem,
+  type MultiSpaceHealth,
+} from '../lib/useMultiSpaceSessions';
 import { useSessionSearch, type SessionSearchState } from '../lib/sessionSearch';
 import { SESSION_SEARCH_EVENT } from '../lib/sidebarSearch';
 import { lifeOf, type LifeState } from '../lib/motion';
@@ -125,11 +144,12 @@ import { readTopLevelThreads, writeTopLevelThreads } from '../lib/threadDisplayM
 import { pushToast, runToastAction } from '../lib/toasts';
 import { sanitizeDisplayTitle, useThreadTitleResolver } from '../lib/threadTitles';
 import { readWorkspaceGroupMemory, writeWorkspaceGroupMemory } from '../lib/sidebarGroupMemory';
-import { anyOverlayOpen, registerOverlay } from '../lib/uiBusy';
+import { anyOverlayOpen, floatingSurfaceZIndex, registerOverlay } from '../lib/uiBusy';
 import { isEditableTarget, isImeKeyEvent } from '../lib/shortcuts';
 import { useConnection } from '../state/connection';
 import { PlaceClientProvider, useOptionalPlaceClientPool } from '../state/placeClients';
-import { SpaceStamp } from './SpaceStamp';
+import { POPOVER_SURFACE_CLASS } from './popoverSurfaceClass';
+import { deriveSpaceBadge, SpaceStamp } from './SpaceStamp';
 import { RelativeTime, useElapsedSince } from './RelativeTime';
 import { useSessionSeen } from '../lib/sessionSeen';
 import { useSessionActivity } from './ActivityPanel';
@@ -535,11 +555,13 @@ function PrimaryNav({
   const phone = usePhoneMode();
   const spaceScope = layoutPrefs.spaceScope ?? ALL_SPACE_SCOPE;
   const pinnedNavItems = shownPinnedNavItems(layoutPrefs, { phone, railActive });
+  const activeConn = useConnection();
+  const placePending = routePrefix !== '' && activeConn.scopeId === 'local';
   const sessionPluginPanel = useSessionPluginPanelSnapshot();
   const { slots: pluginGuiSlots } = usePluginGuiSlots({
     sessionId: activeSessionId,
     workspaceId: routePrefix === '' ? activeWorkspaceId : undefined,
-    enabled: !offscreen,
+    enabled: !offscreen && !placePending,
   });
   const pinnableCandidatesByKey = useMemo(
     () => new Map(listPinnableRailPluginCandidates(pluginGuiSlots).map((item) => [item.key, item])),
@@ -634,20 +656,21 @@ function PrimaryNav({
 
   const isItemActive = useCallback(
     (item: (typeof NAV_ITEMS)[number]) => {
+      const expectedPrefix = item.key === 'discover' ? '' : (routePrefix ?? '');
       const routeMatches =
-        cleanPathname === item.route ||
-        (item.key === 'capabilities' && cleanPathname.startsWith('/capabilities'));
+        location.pathname === `${expectedPrefix}${item.route}` ||
+        (item.key === 'capabilities' && location.pathname.startsWith(`${expectedPrefix}/capabilities`));
       if (!routeMatches) return false;
       if (
         railActive &&
-        routePrefix === '' &&
+        expectedPrefix === '' &&
         (item.key === 'activity' || item.key === 'usage')
       ) {
         return spaceScope !== ALL_SPACE_SCOPE;
       }
       return true;
     },
-    [cleanPathname, railActive, routePrefix, spaceScope],
+    [location.pathname, railActive, routePrefix, spaceScope],
   );
 
   const sectionCollapsed = layoutPrefs.sidebarNavSectionCollapsed ?? true;
@@ -726,7 +749,18 @@ function PrimaryNav({
           {/* The badge polls once a second; behind a closed drawer it would
               poll for nobody. It reads again the moment the drawer opens. */}
           {item.key === 'usage' && !offscreen ? (
-            <RequestGovernanceBadge minActiveCount={multiSpaceRunningCount ?? 0} />
+            placePending ? (
+              (multiSpaceRunningCount ?? 0) > 0 ? (
+                <span
+                  data-request-governance-badge
+                  className="shrink-0 px-0.5 text-[12px] leading-4 font-normal text-ink-soft tabular-nums"
+                >
+                  {multiSpaceRunningCount}
+                </span>
+              ) : null
+            ) : (
+              <RequestGovernanceBadge minActiveCount={multiSpaceRunningCount ?? 0} />
+            )
           ) : null}
           {!isActivity && badge !== undefined && badge.count > 0 ? (
             <span
@@ -1147,7 +1181,10 @@ export function Sidebar({
   onLoadMoreSpaceSessions,
   hasMultipleSpaces = false,
   localSpaceKey: localSpaceKeyProp,
+  localSpaces: localSpacesProp,
+  localHomeStatuses: localHomeStatusesProp = [],
   onRefreshRemoteSpace,
+  onRefreshLocalHomeSpace,
   inboxTriage: externalInboxTriage,
   sidebarMode: sidebarModeOverride,
   sidebarUnitBuckets: rawSidebarUnitBuckets,
@@ -1234,8 +1271,14 @@ export function Sidebar({
   hasMultipleSpaces?: boolean;
   /** Local control home key for returning from a remote space in `全部空间` mode. */
   localSpaceKey?: string;
+  /** Registered local spaces from `main` catalog. */
+  localSpaces?: readonly SpaceListItem[];
+  /** Coarse hot/busy/pending status for registered local child homes. */
+  localHomeStatuses?: readonly LocalHomeStatusItem[];
   /** Immediate refresh hook for a remote computer after sidebar mutations. */
   onRefreshRemoteSpace?: (connectionId: string) => Promise<void>;
+  /** Immediate refresh hook for a local child home after sidebar mutations. */
+  onRefreshLocalHomeSpace?: (homeId: string) => Promise<void>;
   /** Shared inbox triage controller from App (falls back to local instance when omitted). */
   inboxTriage?: InboxTriageController;
   /** Optional explicit mode override (primarily for focused unit tests). */
@@ -1244,11 +1287,25 @@ export function Sidebar({
   const host = useHost();
   const isPhone = usePhoneMode();
   const navigate = useGuardedNavigate();
-  const { client, localClient, scopeId, wsStatus, spaceKey: connSpaceKey, localSpaceKey: connLocalSpaceKey, localScopeId: connLocalScopeId } = useConnection();
+  const { client, localClient, meta, scopeId, wsStatus, spaceKey: connSpaceKey, localSpaceKey: connLocalSpaceKey, localScopeId: connLocalScopeId } = useConnection();
   const placePool = useOptionalPlaceClientPool();
   const controlClientForRemotes = localClient ?? client;
   const hasRemoteConnectionsApi = controlClientForRemotes?.klient?.rest?.connections !== undefined;
   const remoteConnectionsQuery = useRemoteConnections(hasRemoteConnectionsApi ? controlClientForRemotes : null);
+  const localSpacesQuery = useSpaces(localSpacesProp === undefined ? controlClientForRemotes : null);
+  const effectiveLocalSpaces = localSpacesProp ?? localSpacesQuery.data ?? [];
+  const localSpacesById = useMemo(
+    () => new Map(effectiveLocalSpaces.map((entry) => [entry.id, entry] as const)),
+    [effectiveLocalSpaces],
+  );
+  const otherLocalSpaces = useMemo(
+    () => effectiveLocalSpaces.filter((entry) => entry.id !== MAIN_SPACE_ID),
+    [effectiveLocalSpaces],
+  );
+  const canonicalRemoteComputers = useMemo(
+    () => dedupeCanonicalGuiConnections(remoteConnectionsQuery.data ?? [], meta?.server_home_id),
+    [meta?.server_home_id, remoteConnectionsQuery.data],
+  );
   const currentSpaceKey = connSpaceKey || 'main';
   const effectiveLocalSpaceKey = localSpaceKeyProp ?? connLocalSpaceKey ?? 'main';
   const effectiveLocalScopeId = connLocalScopeId ?? 'local';
@@ -1340,26 +1397,55 @@ export function Sidebar({
       return override !== undefined && entry.title === override.from ? { ...entry, title: override.to } : entry;
     });
   }, [rawRooms, renamedTitles]);
+  const layoutPrefs = useLayoutPreferences();
+  const spaceScope = layoutPrefs.spaceScope ?? ALL_SPACE_SCOPE;
+  const [originFilterKey, setOriginFilterKey] = useState<string | null>(null);
+  const effectiveOriginFilterKey =
+    spaceScope === ALL_SPACE_SCOPE && hasMultipleSpaces ? originFilterKey : null;
+  const [newSessionPickerOpen, setNewSessionPickerOpen] = useState(false);
+  const newSessionPickerAnchorRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!newSessionPickerOpen) return undefined;
+    return registerOverlay('sidebar-new-session-space-picker');
+  }, [newSessionPickerOpen]);
+
+  const matchesOriginFilter = useCallback(
+    (itemSpaceKey: string | undefined): boolean => {
+      if (effectiveOriginFilterKey === null) return true;
+      return (itemSpaceKey ?? currentSpaceKey) === effectiveOriginFilterKey;
+    },
+    [currentSpaceKey, effectiveOriginFilterKey],
+  );
+
   const sessionGroups = useMemo(() => {
-    if (renamedTitles.size === 0) return rawSessionGroups;
-    return rawSessionGroups.map((group) => ({
-      ...group,
-      items: group.items.map((item) => {
-        const override = renamedTitles.get(item.key);
-        if (override === undefined) return item;
-        if (item.kind === 'room') {
-          return item.title === override.from
-            ? { ...item, title: override.to, room: { ...item.room, title: override.to } }
-            : item;
-        }
-        return item.session.title === override.from
-          ? { ...item, title: override.to, session: { ...item.session, title: override.to } }
-          : item;
-      }),
-    }));
-  }, [rawSessionGroups, renamedTitles]);
+    const baseGroups =
+      renamedTitles.size === 0
+        ? rawSessionGroups
+        : rawSessionGroups.map((group) => ({
+            ...group,
+            items: group.items.map((item) => {
+              const override = renamedTitles.get(item.key);
+              if (override === undefined) return item;
+              if (item.kind === 'room') {
+                return item.title === override.from
+                  ? { ...item, title: override.to, room: { ...item.room, title: override.to } }
+                  : item;
+              }
+              return item.session.title === override.from
+                ? { ...item, title: override.to, session: { ...item.session, title: override.to } }
+                : item;
+            }),
+          }));
+    if (effectiveOriginFilterKey === null) return baseGroups;
+    return baseGroups
+      .map((group) => ({
+        ...group,
+        items: group.items.filter((item) => matchesOriginFilter(item.spaceKey)),
+      }))
+      .filter((group) => group.items.length > 0);
+  }, [effectiveOriginFilterKey, matchesOriginFilter, rawSessionGroups, renamedTitles]);
   const sidebarUnitBuckets = useMemo(() => {
-    if (rawSidebarUnitBuckets === undefined || renamedTitles.size === 0) return rawSidebarUnitBuckets;
+    if (rawSidebarUnitBuckets === undefined) return undefined;
     const applyRename = <T extends ConversationListItem>(item: T): T => {
       const override = renamedTitles.get(item.key);
       if (override === undefined) return item;
@@ -1372,19 +1458,29 @@ export function Sidebar({
         ? { ...item, title: override.to, session: { ...item.session, title: override.to } }
         : item;
     };
-    return rawSidebarUnitBuckets.map((bucket) => ({
-      ...bucket,
-      items: bucket.items.map((item) => {
-        if (item.kind !== 'session-group') return applyRename(item);
-        const nextMembers = item.members.map((member) => applyRename(member));
-        const opener = item.openerId !== undefined
-          ? nextMembers.find((member) => member.id === item.openerId)
-          : nextMembers[0];
-        const nextTitle = opener !== undefined && opener.title.trim() !== '' ? opener.title : item.title;
-        return { ...item, title: nextTitle, members: nextMembers };
-      }),
-    }));
-  }, [rawSidebarUnitBuckets, renamedTitles]);
+    const renamedBuckets =
+      renamedTitles.size === 0
+        ? rawSidebarUnitBuckets
+        : rawSidebarUnitBuckets.map((bucket) => ({
+            ...bucket,
+            items: bucket.items.map((item) => {
+              if (item.kind !== 'session-group') return applyRename(item);
+              const nextMembers = item.members.map((member) => applyRename(member));
+              const opener = item.openerId !== undefined
+                ? nextMembers.find((member) => member.id === item.openerId)
+                : nextMembers[0];
+              const nextTitle = opener !== undefined && opener.title.trim() !== '' ? opener.title : item.title;
+              return { ...item, title: nextTitle, members: nextMembers };
+            }),
+          }));
+    if (effectiveOriginFilterKey === null) return renamedBuckets;
+    return renamedBuckets
+      .map((bucket) => ({
+        ...bucket,
+        items: bucket.items.filter((item) => matchesOriginFilter(item.spaceKey)),
+      }))
+      .filter((bucket) => bucket.items.length > 0);
+  }, [effectiveOriginFilterKey, matchesOriginFilter, rawSidebarUnitBuckets, renamedTitles]);
   const useUnitMode = sidebarGroupsEnabled && sidebarUnitBuckets !== undefined;
   const groupedSessionKeyToGroupId = useMemo(() => {
     const map = new Map<string, string>();
@@ -1520,11 +1616,9 @@ export function Sidebar({
     return changed ? merged : legacySeen;
   }, [legacySeen, seenV2, sessions, rooms, currentSpaceKey]);
 
-  const layoutPrefs = useLayoutPreferences();
-  const spaceScope = layoutPrefs.spaceScope ?? ALL_SPACE_SCOPE;
-  const activeRouteConnectionId = parsePlaceConnectionId(location.pathname);
-  const activeRouteSpaceKey = activeRouteConnectionId !== undefined
-    ? `remote:${activeRouteConnectionId}`
+  const activePlaceRoute = parsePlaceRoute(location.pathname);
+  const activeRouteSpaceKey = activePlaceRoute !== undefined
+    ? activePlaceRoute.spaceKey
     : currentSpaceKey;
   const normalizedPathname = stripPlacePrefix(location.pathname);
   const activeSessionMatch = /^\/s\/([^/?#]+)/.exec(normalizedPathname);
@@ -1563,6 +1657,16 @@ export function Sidebar({
   const selectedRemoteId = hasMultipleSpaces && spaceScope.startsWith('remote:')
     ? spaceScope.slice('remote:'.length)
     : undefined;
+  const rawFocusedLocalId = hasMultipleSpaces && spaceScope.startsWith('local:')
+    ? spaceScope.slice('local:'.length)
+    : undefined;
+  const selectedLocalSubspaceId =
+    rawFocusedLocalId !== undefined &&
+    rawFocusedLocalId !== '' &&
+    rawFocusedLocalId !== currentSpaceKey &&
+    rawFocusedLocalId !== effectiveLocalSpaceKey
+      ? rawFocusedLocalId
+      : undefined;
   const localSpaceTitle =
     currentSpaceId() === MAIN_SPACE_ID
       ? t('sidebar.space.thisComputer')
@@ -1577,14 +1681,54 @@ export function Sidebar({
     ?? t('sidebar.space.thisComputer');
   const selectedRemoteOffline =
     selectedRemoteId !== undefined && healthBySpace?.get(spaceScope)?.state === 'offline';
+  const selectedLocalSubspaceMeta =
+    selectedLocalSubspaceId !== undefined ? localSpacesById.get(selectedLocalSubspaceId) : undefined;
+  const selectedLocalSubspaceHot =
+    selectedLocalSubspaceId !== undefined
+      ? localHomeStatusesProp.find((st) => st.id === selectedLocalSubspaceId)?.hot
+      : undefined;
+  const selectedLocalSubspaceSource =
+    selectedLocalSubspaceId !== undefined
+      ? multiSpaceSources?.find((src) => src.spaceKey === selectedLocalSubspaceId)
+      : undefined;
+  const selectedLocalSubspaceLabel =
+    selectedLocalSubspaceSource?.spaceName
+    ?? selectedLocalSubspaceMeta?.name
+    ?? selectedLocalSubspaceId
+    ?? localSpaceTitle;
+  const onlineSpacesCount = useMemo(() => {
+    let count = 1;
+    for (const rec of canonicalRemoteComputers) {
+      const ext = readExtendedRemoteConnection(rec);
+      const rKey = `remote:${rec.id}`;
+      if (isRemoteReachableState(ext.state) && healthBySpace?.get(rKey)?.state !== 'offline') {
+        count += 1;
+      }
+    }
+    const hotChildIds = new Set(
+      localHomeStatusesProp.filter((st) => st.hot).map((st) => st.id),
+    );
+    for (const child of otherLocalSpaces) {
+      if (
+        hotChildIds.has(child.id) ||
+        multiSpaceSources?.some((src) => src.spaceKey === child.id) === true
+      ) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [canonicalRemoteComputers, healthBySpace, localHomeStatusesProp, multiSpaceSources, otherLocalSpaces]);
   const scopedSpaceRoute = useCallback(
     (surfacePath: string): string => {
       if (selectedRemoteId !== undefined) {
         return `/p/${encodeURIComponent(selectedRemoteId)}${surfacePath}`;
       }
+      if (selectedLocalSubspaceId !== undefined) {
+        return `/h/${encodeURIComponent(selectedLocalSubspaceId)}${surfacePath}`;
+      }
       return surfacePath;
     },
-    [selectedRemoteId],
+    [selectedLocalSubspaceId, selectedRemoteId],
   );
   const badgeTotal = unifiedInbox.total;
   const badgeNeedsYou = unifiedInbox.needsYouCount;
@@ -1595,7 +1739,7 @@ export function Sidebar({
       ? tp('sidebar.activityCount', badgeTotal)
       : tp('activity.badgeCount', badgeTotal);
   const localSpaceInboxBadge = useMemo(() => {
-    if (!railDocked || selectedRemoteId !== undefined || spaceScope !== ALL_SPACE_SCOPE) {
+    if (!railDocked || selectedRemoteId !== undefined || selectedLocalSubspaceId !== undefined || spaceScope !== ALL_SPACE_SCOPE) {
       return { needsYou: badgeNeedsYou, unread: badgeUnread, total: badgeTotal, label: activityLabel };
     }
     const localBuilt = buildConversationInbox(personaSessions ?? sessions, rooms, seen);
@@ -1617,6 +1761,7 @@ export function Sidebar({
     railDocked,
     rooms,
     seen,
+    selectedLocalSubspaceId,
     selectedRemoteId,
     sessions,
     spaceScope,
@@ -1651,11 +1796,20 @@ export function Sidebar({
         inboxTriage.clearViewingPin();
       }
     };
-    if (sameSpace || isRemoteTarget) {
-      // Two-Tier in-place routing: both local conversations (`/s/:id`) and
-      // paired remote computer conversations (`/p/:connectionId/s/:id`) open in
-      // 0ms via React Router without mutating the window's root connection.
-      const targetHref = isRemoteTarget ? placeHrefForSpaceKey(ref.spaceKey, href) : href;
+    const opensInSpaChildPlace =
+      isOtherLocalSubspace &&
+      currentSpaceKey === MAIN_SPACE_ID &&
+      !opensSeparateWindow &&
+      localSpacesById.has(targetHomeId);
+    if (sameSpace || isRemoteTarget || opensInSpaChildPlace) {
+      // Two-Tier in-place routing: root local conversations (`/s/:id`), paired
+      // remote computer conversations (`/p/:connectionId/s/:id`), and child
+      // home conversations (`/h/:homeId/s/:id` on `main` in switch mode) open
+      // in 0ms via React Router without mutating the window's root connection.
+      const targetHref =
+        isRemoteTarget || opensInSpaChildPlace
+          ? placeHrefForSpaceKey(ref.spaceKey, href)
+          : href;
       if (location.pathname === targetHref) {
         handle.commit();
       }
@@ -1672,7 +1826,7 @@ export function Sidebar({
       route: href,
       inPlace: true,
     }).catch(rollback);
-  }, [currentSpaceKey, effectiveLocalSpaceKey, effectiveLocalScopeId, host, inboxTriage, location.pathname, navigate]);
+  }, [currentSpaceKey, effectiveLocalSpaceKey, effectiveLocalScopeId, host, inboxTriage, localSpacesById, location.pathname, navigate]);
 
   const openSessionRow = useCallback((session: Session, targetSpaceKey = currentSpaceKey) => {
     openConversation(
@@ -1903,22 +2057,38 @@ export function Sidebar({
       ? itemSpaceKey.slice('remote:'.length)
       : undefined;
 
+  const localChildIdOf = (itemSpaceKey?: string): string | undefined =>
+    itemSpaceKey !== undefined &&
+    itemSpaceKey !== '' &&
+    itemSpaceKey !== currentSpaceKey &&
+    itemSpaceKey !== effectiveLocalSpaceKey &&
+    !itemSpaceKey.startsWith('remote:')
+      ? itemSpaceKey
+      : undefined;
+
   const clientForSpace = (itemSpaceKey?: string) => {
     const connId = remoteConnIdOf(itemSpaceKey);
-    return connId !== undefined ? (placePool?.getOrCreateClient(connId) ?? client) : client;
+    if (connId !== undefined) return placePool?.getOrCreateClient(connId) ?? client;
+    const childHomeId = localChildIdOf(itemSpaceKey);
+    if (childHomeId !== undefined) return placePool?.getOrCreateLocalHomeClient(childHomeId) ?? client;
+    return client;
   };
 
   const togglePin = (session: Session, itemSpaceKey?: string) => {
     setMenu(null);
     setActionError(null);
     const remoteConnId = remoteConnIdOf(itemSpaceKey);
+    const localChildId = localChildIdOf(itemSpaceKey);
     const targetClient = clientForSpace(itemSpaceKey);
     const next = togglePinned(isPinnedSession(session));
     const metadata = pinMetadataPatch(session, next);
-    if (remoteConnId !== undefined) {
+    if (remoteConnId !== undefined || localChildId !== undefined) {
       void targetClient
         .updateSessionProfile(session.id, { metadata })
-        .then(() => { void onRefreshRemoteSpace?.(remoteConnId); })
+        .then(() => {
+          if (remoteConnId !== undefined) void onRefreshRemoteSpace?.(remoteConnId);
+          if (localChildId !== undefined) void onRefreshLocalHomeSpace?.(localChildId);
+        })
         .catch((error: unknown) => {
           setActionError(error instanceof Error ? error.message : String(error));
         });
@@ -3310,16 +3480,39 @@ export function Sidebar({
         <div className="flex min-w-0 flex-1 items-center">
           {railDocked ? (
             hasMultipleSpaces && spaceScope === ALL_SPACE_SCOPE ? (
-              <span className="inline-flex min-w-0 items-center gap-1.5 truncate text-[13.5px] leading-5 font-bold text-ink" data-sidebar-scope-heading>
-                <Icon name="profileThink" size={14} className="shrink-0 text-ink-soft" />
-                <span className="truncate">{t('sidebar.space.allSpaces')}</span>
-              </span>
+              <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                <span className="inline-flex min-w-0 items-center gap-1.5 truncate text-[13.5px] leading-5 font-bold text-ink" data-sidebar-scope-heading>
+                  <Icon name="layoutGrid" size={14} className="shrink-0 text-ink-soft" />
+                  <span className="truncate">{t('sidebar.space.allSpaces')}</span>
+                </span>
+                <button
+                  type="button"
+                  data-sidebar-online-pill=""
+                  onClick={() => {
+                    onClose?.();
+                    void navigate('/spaces');
+                  }}
+                  className="shrink-0 rounded-full border border-hairline/80 bg-paper/80 px-1.5 py-0.5 text-[11px] leading-none font-normal text-ink-faint tabular-nums transition-colors hover:border-hairline-strong hover:bg-paper hover:text-ink"
+                >
+                  {t('spaces.hub.pulseOnline', { count: onlineSpacesCount })}
+                </button>
+              </div>
             ) : selectedRemoteId !== undefined ? (
               <span className="flex min-w-0 items-center text-[13.5px] leading-5 font-bold text-ink" data-sidebar-scope-heading>
                 <SpaceStamp
                   spaceName={selectedRemoteLabel}
                   isRemote
                   offline={selectedRemoteOffline}
+                  variant="full"
+                  className="font-bold text-ink"
+                />
+              </span>
+            ) : selectedLocalSubspaceId !== undefined ? (
+              <span className="flex min-w-0 items-center text-[13.5px] leading-5 font-bold text-ink" data-sidebar-scope-heading>
+                <SpaceStamp
+                  spaceName={selectedLocalSubspaceLabel}
+                  isRemote={false}
+                  colorHex={selectedLocalSubspaceMeta?.color}
                   variant="full"
                   className="font-bold text-ink"
                 />
@@ -3370,22 +3563,128 @@ export function Sidebar({
       </div>
 
       <div className="space-y-1 px-2.5 pb-1.5">
-        <button
-          type="button"
-          data-new-session
-          onClick={() => {
-            if (selectedRemoteId !== undefined) {
-              onClose?.();
-              void navigate(`/p/${encodeURIComponent(selectedRemoteId)}/new`);
-              return;
-            }
-            onNewSession();
-          }}
-          className="flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] font-normal text-ink transition-colors duration-[var(--kiki-motion-quick)] hover:bg-ink/[0.045] pointer-coarse:h-11"
-        >
-          <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-accent/12 text-accent-ink"><Icon name="plus" size={12} /></span>
-          <span className="min-w-0 flex-1 truncate">{t('sidebar.newSession')}</span>
-        </button>
+        <div ref={newSessionPickerAnchorRef} className="flex items-center gap-0.5">
+          <button
+            type="button"
+            data-new-session
+            onClick={() => {
+              if (selectedRemoteId !== undefined) {
+                onClose?.();
+                void navigate(`/p/${encodeURIComponent(selectedRemoteId)}/new`);
+                return;
+              }
+              if (selectedLocalSubspaceId !== undefined) {
+                onClose?.();
+                void navigate(`/h/${encodeURIComponent(selectedLocalSubspaceId)}/new`);
+                return;
+              }
+              onNewSession();
+            }}
+            className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md px-2 text-left text-[13px] font-normal text-ink transition-colors duration-[var(--kiki-motion-quick)] hover:bg-ink/[0.045] pointer-coarse:h-11"
+          >
+            <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-accent/12 text-accent-ink"><Icon name="plus" size={12} /></span>
+            <span className="min-w-0 flex-1 truncate">
+              {t('sidebar.newSession')}
+              {hasMultipleSpaces && spaceScope === ALL_SPACE_SCOPE ? (
+                <span className="text-[12px] font-normal text-ink-faint" data-new-session-default-space="">
+                  {` · ${deriveSpaceBadge(localSpaceTitle, 'PC', locale).text}`}
+                </span>
+              ) : null}
+            </span>
+          </button>
+          {hasMultipleSpaces && spaceScope === ALL_SPACE_SCOPE ? (
+            <Popover.Root open={newSessionPickerOpen} onOpenChange={setNewSessionPickerOpen}>
+              <Popover.Trigger
+                type="button"
+                data-new-session-space-picker=""
+                aria-label={t('sidebar.space.pickNewTargetAria')}
+                className="flex h-8 w-6 shrink-0 items-center justify-center rounded-md text-ink-faint transition-colors hover:bg-ink/[0.05] hover:text-ink aria-expanded:bg-ink/[0.06] aria-expanded:text-ink focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink pointer-coarse:h-11 pointer-coarse:w-9"
+              >
+                <Icon
+                  name="chevron"
+                  size={12}
+                  className={`transition-transform duration-[var(--kiki-motion-quick)] ease-out motion-reduce:transition-none ${
+                    newSessionPickerOpen ? '-rotate-90' : 'rotate-90'
+                  }`}
+                />
+              </Popover.Trigger>
+              <Popover.Portal>
+                <Popover.Positioner
+                  side="bottom"
+                  align="end"
+                  sideOffset={4}
+                  collisionPadding={8}
+                  positionMethod="fixed"
+                  style={{ zIndex: floatingSurfaceZIndex(newSessionPickerAnchorRef.current) }}
+                  className="outline-none"
+                >
+                  <Popover.Popup
+                    data-new-session-space-menu=""
+                    aria-label={t('sidebar.space.pickNewTargetAria')}
+                    className={`anim-enter flex w-56 flex-col gap-0.5 p-1 outline-none ${POPOVER_SURFACE_CLASS}`}
+                  >
+                    <button
+                      type="button"
+                      data-new-session-target="local:main"
+                      onClick={() => {
+                        setNewSessionPickerOpen(false);
+                        onClose?.();
+                        void navigate('/new');
+                      }}
+                      className="flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-[12.5px] leading-4 font-normal text-ink transition-colors hover:bg-paper"
+                    >
+                      <SpaceStamp spaceName={localSpaceTitle} isRemote={false} variant="full" />
+                    </button>
+                    {canonicalRemoteComputers.map((rec) => {
+                      const ext = readExtendedRemoteConnection(rec);
+                      const offline = !isRemoteReachableState(ext.state);
+                      return (
+                        <button
+                          key={rec.id}
+                          type="button"
+                          data-new-session-target={`remote:${rec.id}`}
+                          onClick={() => {
+                            setNewSessionPickerOpen(false);
+                            onClose?.();
+                            void navigate(`/p/${encodeURIComponent(rec.id)}/new`);
+                          }}
+                          className="flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-[12.5px] leading-4 font-normal text-ink transition-colors hover:bg-paper"
+                        >
+                          <SpaceStamp spaceName={rec.label} isRemote offline={offline} variant="full" />
+                        </button>
+                      );
+                    })}
+                    {otherLocalSpaces.map((sp) => (
+                      <button
+                        key={sp.id}
+                        type="button"
+                        data-new-session-target={`local:${sp.id}`}
+                        onClick={() => {
+                          setNewSessionPickerOpen(false);
+                          onClose?.();
+                          const mode = launchWindowMode(readDesktopPrefs().windowMode);
+                          if (currentSpaceKey === MAIN_SPACE_ID && mode === 'switch') {
+                            void navigate(`/h/${encodeURIComponent(sp.id)}/new`);
+                          } else {
+                            void enterSpace(host, sp.id, mode, { inPlace: mode === 'switch' });
+                          }
+                        }}
+                        className="flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-[12.5px] leading-4 font-normal text-ink transition-colors hover:bg-paper"
+                      >
+                        <SpaceStamp
+                          spaceName={sp.name ?? sp.id}
+                          isRemote={false}
+                          colorHex={sp.color}
+                          variant="full"
+                        />
+                      </button>
+                    ))}
+                  </Popover.Popup>
+                </Popover.Positioner>
+              </Popover.Portal>
+            </Popover.Root>
+          ) : null}
+        </div>
         {searchOpen ? (
         <div>
         <div className="relative">
@@ -3437,6 +3736,7 @@ export function Sidebar({
           connectionId={selectedRemoteId}
           remoteConnections={remoteConnectionsQuery.data ?? []}
           remoteLoaded={!remoteConnectionsQuery.isLoading}
+          chromeMode="sidebar-nav"
         >
           <PrimaryNav
             activeSessionId={activeRouteSessionId}
@@ -3445,6 +3745,28 @@ export function Sidebar({
             badges={navBadges}
             inboxBadge={{ needsYou: badgeNeedsYou, unread: badgeUnread, total: badgeTotal, label: activityLabel }}
             routePrefix={`/p/${encodeURIComponent(selectedRemoteId)}`}
+            railActive={railDocked}
+            localSpaceKey={effectiveLocalSpaceKey}
+            multiSpaceRunningCount={counts.running}
+            offscreen={inert === true}
+            onCloseSidebar={onClose}
+          />
+        </PlaceClientProvider>
+      ) : selectedLocalSubspaceId !== undefined ? (
+        <PlaceClientProvider
+          homeId={selectedLocalSubspaceId}
+          localSpaces={effectiveLocalSpaces}
+          spacesLoaded={!localSpacesQuery.isLoading || localSpacesProp !== undefined}
+          localHomeHot={selectedLocalSubspaceHot}
+          chromeMode="sidebar-nav"
+        >
+          <PrimaryNav
+            activeSessionId={activeRouteSessionId}
+            reachableSessionId={selectedLocalSubspaceSource?.sessions[0]?.id}
+            activeWorkspaceId={undefined}
+            badges={navBadges}
+            inboxBadge={{ needsYou: badgeNeedsYou, unread: badgeUnread, total: badgeTotal, label: activityLabel }}
+            routePrefix={`/h/${encodeURIComponent(selectedLocalSubspaceId)}`}
             railActive={railDocked}
             localSpaceKey={effectiveLocalSpaceKey}
             multiSpaceRunningCount={counts.running}
@@ -3461,7 +3783,11 @@ export function Sidebar({
           inboxBadge={localSpaceInboxBadge}
           railActive={railDocked}
           localSpaceKey={effectiveLocalSpaceKey}
-          multiSpaceRunningCount={!railDocked && spaceScope === ALL_SPACE_SCOPE && hasMultipleSpaces ? counts.running : undefined}
+          multiSpaceRunningCount={
+            !railDocked && spaceScope === ALL_SPACE_SCOPE && hasMultipleSpaces
+              ? counts.running
+              : activity.model.running.length
+          }
           offscreen={inert === true}
           onCloseSidebar={onClose}
         />
@@ -3529,6 +3855,93 @@ export function Sidebar({
               </button>
             </div>
           </div>
+          {spaceScope === ALL_SPACE_SCOPE && hasMultipleSpaces ? (
+            <div
+              data-sidebar-space-origin-strip=""
+              role="group"
+              aria-label={t('sidebar.space.originFilterAria')}
+              className="flex flex-wrap items-center gap-x-0.5 gap-y-1 pt-1.5 pb-0.5 pl-0.5"
+            >
+              <button
+                type="button"
+                data-origin-chip="all"
+                aria-pressed={effectiveOriginFilterKey === null}
+                onClick={() => { setOriginFilterKey(null); }}
+                className={`inline-flex h-5.5 shrink-0 items-center rounded-full px-1.5 text-[11px] leading-none transition-colors ${
+                  effectiveOriginFilterKey === null
+                    ? 'bg-paper font-bold text-ink shadow-[var(--kiki-sheet-shadow)] ring-1 ring-inset ring-hairline'
+                    : 'font-normal text-ink-faint hover:bg-ink/[0.045] hover:text-ink'
+                }`}
+              >
+                {t('sidebar.space.originAll')}
+              </button>
+              <button
+                type="button"
+                data-origin-chip={MAIN_SPACE_ID}
+                aria-pressed={effectiveOriginFilterKey === MAIN_SPACE_ID}
+                onClick={() => {
+                  setOriginFilterKey((cur) => (cur === MAIN_SPACE_ID ? null : MAIN_SPACE_ID));
+                }}
+                className={`inline-flex h-5.5 shrink-0 items-center gap-1 rounded-full px-1.5 text-[11px] leading-none transition-colors ${
+                  effectiveOriginFilterKey === MAIN_SPACE_ID
+                    ? 'bg-paper font-bold text-ink shadow-[var(--kiki-sheet-shadow)] ring-1 ring-inset ring-hairline'
+                    : 'font-normal text-ink-faint hover:bg-ink/[0.045] hover:text-ink'
+                }`}
+              >
+                <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-ink-soft" />
+                <span>{deriveSpaceBadge(localSpaceTitle, 'PC', locale).text}</span>
+              </button>
+              {canonicalRemoteComputers.map((rec) => {
+                const rKey = `remote:${rec.id}`;
+                const selectedChip = effectiveOriginFilterKey === rKey;
+                const badge = deriveSpaceBadge(rec.label, 'RM', locale);
+                return (
+                  <button
+                    key={rec.id}
+                    type="button"
+                    data-origin-chip={rKey}
+                    aria-pressed={selectedChip}
+                    onClick={() => {
+                      setOriginFilterKey((cur) => (cur === rKey ? null : rKey));
+                    }}
+                    className={`inline-flex h-5.5 shrink-0 items-center gap-1 rounded-full px-1.5 text-[11px] leading-none transition-colors ${
+                      selectedChip
+                        ? 'bg-paper font-bold text-ink shadow-[var(--kiki-sheet-shadow)] ring-1 ring-inset ring-hairline'
+                        : 'font-normal text-ink-faint hover:bg-ink/[0.045] hover:text-ink'
+                    }`}
+                  >
+                    <span aria-hidden className="h-1.5 w-1.5 rounded-full border border-current opacity-65" />
+                    <span className={badge.mono ? 'font-mono' : 'font-sans'}>{badge.text}</span>
+                  </button>
+                );
+              })}
+              {otherLocalSpaces.map((sp) => {
+                const selectedChip = effectiveOriginFilterKey === sp.id;
+                const badge = deriveSpaceBadge(sp.name ?? sp.id, 'SP', locale);
+                return (
+                  <button
+                    key={sp.id}
+                    type="button"
+                    data-origin-chip={sp.id}
+                    aria-pressed={selectedChip}
+                    onClick={() => {
+                      setOriginFilterKey((cur) => (cur === sp.id ? null : sp.id));
+                    }}
+                    className={`inline-flex h-5.5 shrink-0 items-center gap-1 rounded-full px-1.5 text-[11px] leading-none transition-colors ${
+                      selectedChip
+                        ? 'bg-paper font-bold text-ink shadow-[var(--kiki-sheet-shadow)] ring-1 ring-inset ring-hairline'
+                        : 'font-normal text-ink-faint hover:bg-ink/[0.045] hover:text-ink'
+                    }`}
+                  >
+                    {sp.color !== undefined ? (
+                      <span aria-hidden style={{ backgroundColor: sp.color }} className="h-1.5 w-1.5 rounded-full" />
+                    ) : null}
+                    <span className={badge.mono ? 'font-mono' : 'font-sans'}>{badge.text}</span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
         </div>
       ) : null}
 
@@ -3662,6 +4075,7 @@ export function Sidebar({
         onScroll={onListScroll}
         data-session-list-scrolled={listScrolled ? 'true' : undefined}
         className="min-h-0 flex-1 overflow-y-auto px-2.5 pt-1.5 pb-2"
+        data-sidebar-scroll=""
         data-session-list
         role="region"
         aria-label={t('sidebar.listAria')}
@@ -3671,12 +4085,28 @@ export function Sidebar({
             connectionId={selectedRemoteId}
             remoteConnections={remoteConnectionsQuery.data ?? []}
             remoteLoaded={!remoteConnectionsQuery.isLoading}
+            chromeMode="sidebar-inline"
           >
             <SidebarPersonaSection
               sessions={selectedRemoteSource?.sessions ?? EMPTY_SESSIONS}
               activeSessionId={activeRouteSessionId}
               seen={seen}
               rooms={selectedRemoteSource?.rooms ?? []}
+            />
+          </PlaceClientProvider>
+        ) : selectedLocalSubspaceId !== undefined ? (
+          <PlaceClientProvider
+            homeId={selectedLocalSubspaceId}
+            localSpaces={effectiveLocalSpaces}
+            spacesLoaded={!localSpacesQuery.isLoading || localSpacesProp !== undefined}
+            localHomeHot={selectedLocalSubspaceHot}
+            chromeMode="sidebar-inline"
+          >
+            <SidebarPersonaSection
+              sessions={selectedLocalSubspaceSource?.sessions ?? EMPTY_SESSIONS}
+              activeSessionId={activeRouteSessionId}
+              seen={seen}
+              rooms={selectedLocalSubspaceSource?.rooms ?? []}
             />
           </PlaceClientProvider>
         ) : (
@@ -3686,6 +4116,7 @@ export function Sidebar({
             seen={seen}
             workspaceOptions={workspaceOptions}
             rooms={rooms}
+            aggregatedAllSpaces={spaceScope === ALL_SPACE_SCOPE && hasMultipleSpaces}
           />
         )}
 
@@ -4024,13 +4455,22 @@ export function Sidebar({
                   const roomLocation = workspaceNameById.get(item.workspace_id)
                     ?? (item.room.workspace === '' ? undefined : shortCwd(item.room.workspace));
                   const remoteOffline = item.isRemote === true && healthBySpace?.get(rowSpaceKey)?.state === 'offline';
+                  const childRoomMeta = !item.isRemote && rowSpaceKey !== currentSpaceKey ? localSpacesById.get(rowSpaceKey) : undefined;
                   const roomSpaceStamp =
                     spaceScope === ALL_SPACE_SCOPE && hasMultipleSpaces
                       ? {
-                          label: item.isRemote === true ? (item.spaceName || 'Remote') : localSpaceTitle,
+                          label: item.isRemote === true
+                            ? (item.spaceName || 'Remote')
+                            : rowSpaceKey !== currentSpaceKey
+                              ? (item.spaceName || childRoomMeta?.name || rowSpaceKey)
+                              : localSpaceTitle,
                           isRemote: item.isRemote === true,
                           offline: remoteOffline,
-                          colorHex: item.isRemote === true ? undefined : currentSpace()?.color,
+                          colorHex: item.isRemote === true
+                            ? undefined
+                            : rowSpaceKey !== currentSpaceKey
+                              ? childRoomMeta?.color
+                              : currentSpace()?.color,
                         }
                       : undefined;
                   content = (
@@ -4064,17 +4504,27 @@ export function Sidebar({
                   const session = item.session;
                   const rowSpaceKey = item.spaceKey ?? currentSpaceKey;
                   const isRemoteRow = item.isRemote === true;
-                  const rowSeenSeq = isRemoteRow
+                  const isChildLocalRow = !isRemoteRow && rowSpaceKey !== currentSpaceKey;
+                  const childSessionMeta = isChildLocalRow ? localSpacesById.get(rowSpaceKey) : undefined;
+                  const rowSeenSeq = isRemoteRow || isChildLocalRow
                     ? (seenV2[encodeConversationRef({ spaceKey: rowSpaceKey, kind: 'session', id: session.id })]?.seq ?? 0)
                     : (seen[session.id] ?? 0);
                   const remoteOffline = isRemoteRow && healthBySpace?.get(rowSpaceKey)?.state === 'offline';
                   const rowSpaceStamp =
                     !nested && spaceScope === ALL_SPACE_SCOPE && hasMultipleSpaces
                       ? {
-                          label: isRemoteRow ? (item.spaceName || 'Remote') : localSpaceTitle,
+                          label: isRemoteRow
+                            ? (item.spaceName || 'Remote')
+                            : isChildLocalRow
+                              ? (item.spaceName || childSessionMeta?.name || rowSpaceKey)
+                              : localSpaceTitle,
                           isRemote: isRemoteRow,
                           offline: remoteOffline,
-                          colorHex: isRemoteRow ? undefined : currentSpace()?.color,
+                          colorHex: isRemoteRow
+                            ? undefined
+                            : isChildLocalRow
+                              ? childSessionMeta?.color
+                              : currentSpace()?.color,
                         }
                       : undefined;
                   const memberShowPin = groupBy === 'none' || unitGroupId !== undefined;

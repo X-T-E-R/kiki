@@ -22,6 +22,7 @@ import {
   invalidatePendingSubmissionRetry,
   isPendingSubmissionInFlight,
   pushInputHistory,
+  qualifyPlaceDraftKey,
   readComposerState,
   readDraft,
   readPendingSubmission,
@@ -294,6 +295,64 @@ describe('debounced composer drafts', () => {
     writeDraft('one', '');
     flushDrafts();
     expect(localStorage.getItem('kiki.drafts')).toBeNull();
+  });
+
+  it('isolates /h/:homeId and /p/:connectionId drafts, composer state, and recovery on identical session IDs without mutating global configureSpaceStorage', () => {
+    configureSpaceStorage(null);
+    const mainKey = qualifyPlaceDraftKey('local', 'shared-sess');
+    const childKey = qualifyPlaceDraftKey('local:h-niatavern01', 'shared-sess');
+    const remoteKey = qualifyPlaceDraftKey('remote:mac-1', 'shared-sess');
+
+    expect(mainKey).toBe('shared-sess');
+    expect(childKey).toBe('@space:h-niatavern01/shared-sess');
+    expect(remoteKey).toBe('@space:remote:mac-1/shared-sess');
+
+    writeDraft(mainKey, 'main draft text');
+    writeDraft(childKey, 'siyu child draft text');
+    writeDraft(remoteKey, 'mac remote draft text');
+    flushDrafts();
+
+    writeComposerState(mainKey, emptyState({ modelOverride: 'axon/main-model' }));
+    writeComposerState(childKey, emptyState({ modelOverride: 'axon/siyu-model' }));
+    pushInputHistory(mainKey, 'main history 1');
+    pushInputHistory(childKey, 'siyu history 1');
+    preserveSubmission({
+      sessionId: childKey,
+      agentId: 'main',
+      promptId: 'msg-child-1',
+      content: [{ type: 'text', text: 'unconfirmed child prompt' }],
+      createdAt: new Date().toISOString(),
+    });
+
+    // Global storage namespace remains main (`null`), yet each target writes its own isolated key!
+    expect(JSON.parse(localStorage.getItem('kiki.drafts') ?? '{}')).toEqual({
+      'shared-sess': 'main draft text',
+    });
+    expect(JSON.parse(localStorage.getItem('kiki.space.h-niatavern01.kiki.drafts') ?? '{}')).toEqual({
+      'shared-sess': 'siyu child draft text',
+    });
+    expect(JSON.parse(localStorage.getItem('kiki.space.remote:mac-1.kiki.drafts') ?? '{}')).toEqual({
+      'shared-sess': 'mac remote draft text',
+    });
+
+    expect(readDraft(mainKey)).toBe('main draft text');
+    expect(readDraft(childKey)).toBe('siyu child draft text');
+    expect(readDraft(remoteKey)).toBe('mac remote draft text');
+    expect(readComposerState(mainKey).modelOverride).toBe('axon/main-model');
+    expect(readComposerState(childKey).modelOverride).toBe('axon/siyu-model');
+    expect(readInputHistory(mainKey)).toEqual(['main history 1']);
+    expect(readInputHistory(childKey)).toEqual(['siyu history 1']);
+    expect(readUnconfirmedSubmissions(mainKey, 'main')).toEqual([]);
+    expect(readUnconfirmedSubmissions(childKey, 'main')).toHaveLength(1);
+
+    // Clearing child draft leaves main's identical session ID completely intact!
+    writeDraft(childKey, '');
+    clearComposerState(childKey);
+    forgetUnconfirmedSubmission(childKey, 'msg-child-1', 'main');
+    flushDrafts();
+    expect(readDraft(mainKey)).toBe('main draft text');
+    expect(readComposerState(mainKey).modelOverride).toBe('axon/main-model');
+    expect(readDraft(childKey)).toBe('');
   });
 });
 

@@ -46,9 +46,9 @@ import { useSessionSeen } from '../lib/sessionSeen';
 
 import { useI18n } from '../i18n';
 import { beginExplicitConversationOpen, useConversationSeen } from '../lib/conversationOpen';
-import { parsePlaceConnectionId, placeHrefForSpaceKey } from '../lib/placeRoutes';
+import { parsePlaceRoute, placeHrefForSpaceKey } from '../lib/placeRoutes';
 import { useRemoteConnections } from '../lib/remoteConnections';
-import { MAIN_SPACE_ID, currentSpace, currentSpaceId } from '../lib/spaces';
+import { MAIN_SPACE_ID, currentSpace, currentSpaceId, useSpaces, type SpaceListItem } from '../lib/spaces';
 import { ALL_SPACE_SCOPE, type MultiSpaceHealth } from '../lib/useMultiSpaceSessions';
 import { pushToast } from '../lib/toasts';
 import { useOptionalConnection } from '../state/connection';
@@ -201,6 +201,8 @@ function InboxRow({
   spaceMeta,
   remoteConnections,
   remoteLoaded = true,
+  localSpaces,
+  spacesLoaded = true,
   focused,
   selected = false,
   expanded,
@@ -220,6 +222,8 @@ function InboxRow({
   spaceMeta?: ActivityItemSpaceMeta;
   remoteConnections?: readonly import('@kiki/protocol').RemoteConnection[];
   remoteLoaded?: boolean;
+  localSpaces?: readonly SpaceListItem[];
+  spacesLoaded?: boolean;
   focused: boolean;
   selected?: boolean;
   expanded: boolean;
@@ -415,6 +419,19 @@ function InboxRow({
               onOpenThread={(target) => { onOpen(itemHref(item, target), spaceMeta.spaceKey); }}
             />
           </PlaceClientProvider>
+        ) : spaceMeta !== undefined && !spaceMeta.isRemote && spaceMeta.spaceKey !== MAIN_SPACE_ID && localSpaces !== undefined ? (
+          <PlaceClientProvider
+            homeId={spaceMeta.spaceKey}
+            localSpaces={localSpaces}
+            spacesLoaded={spacesLoaded}
+          >
+            <ActivityInlineDecisionStrip
+              sessionId={item.sessionId}
+              reason={item.reason}
+              lastSeq={item.lastSeq}
+              onOpenThread={(target) => { onOpen(itemHref(item, target), spaceMeta.spaceKey); }}
+            />
+          </PlaceClientProvider>
         ) : (
           <ActivityInlineDecisionStrip
             sessionId={item.sessionId}
@@ -436,6 +453,8 @@ function ActivityDetailPane({
   spaceMeta,
   remoteConnections,
   remoteLoaded = true,
+  localSpaces,
+  spacesLoaded = true,
   canInline,
   dismissible,
   onDismiss,
@@ -447,6 +466,8 @@ function ActivityDetailPane({
   readonly spaceMeta?: ActivityItemSpaceMeta;
   readonly remoteConnections?: readonly import('@kiki/protocol').RemoteConnection[];
   readonly remoteLoaded?: boolean;
+  readonly localSpaces?: readonly SpaceListItem[];
+  readonly spacesLoaded?: boolean;
   readonly canInline: boolean;
   readonly dismissible: boolean;
   readonly onDismiss: () => void;
@@ -561,6 +582,20 @@ function ActivityDetailPane({
                 onOpenThread={(target) => { onOpen(itemHref(item, target), spaceMeta.spaceKey); }}
               />
             </PlaceClientProvider>
+          ) : spaceMeta !== undefined && !spaceMeta.isRemote && spaceMeta.spaceKey !== MAIN_SPACE_ID && localSpaces !== undefined ? (
+            <PlaceClientProvider
+              homeId={spaceMeta.spaceKey}
+              localSpaces={localSpaces}
+              spacesLoaded={spacesLoaded}
+            >
+              <ActivityInlineDecisionStrip
+                key={`${item.reason}:${item.sessionId}:${item.lastSeq}`}
+                sessionId={item.sessionId}
+                reason={item.reason}
+                lastSeq={item.lastSeq}
+                onOpenThread={(target) => { onOpen(itemHref(item, target), spaceMeta.spaceKey); }}
+              />
+            </PlaceClientProvider>
           ) : (
             <ActivityInlineDecisionStrip
               key={`${item.reason}:${item.sessionId}:${item.lastSeq}`}
@@ -589,6 +624,8 @@ function InboxGroup({
   spaceMetaById,
   remoteConnections,
   remoteLoaded = true,
+  localSpaces,
+  spacesLoaded = true,
   focusedSessionId,
   selectedSessionId,
   expandedIds,
@@ -611,6 +648,8 @@ function InboxGroup({
   spaceMetaById?: ReadonlyMap<string, ActivityItemSpaceMeta>;
   remoteConnections?: readonly import('@kiki/protocol').RemoteConnection[];
   remoteLoaded?: boolean;
+  localSpaces?: readonly SpaceListItem[];
+  spacesLoaded?: boolean;
   focusedSessionId: string | undefined;
   selectedSessionId?: string | undefined;
   expandedIds: ReadonlySet<string>;
@@ -649,6 +688,8 @@ function InboxGroup({
               spaceMeta={spaceMetaById?.get(item.sessionId)}
               remoteConnections={remoteConnections}
               remoteLoaded={remoteLoaded}
+              localSpaces={localSpaces}
+              spacesLoaded={spacesLoaded}
               focused={focusedSessionId === item.sessionId}
               selected={splitMode && selectedSessionId === item.sessionId}
               expanded={expandedIds.has(item.sessionId)}
@@ -693,15 +734,20 @@ export function ActivityPage({
   const navigate = useGuardedNavigate();
   const queryClient = useQueryClient();
   const connection = useOptionalConnection();
-  const routePlaceConnectionId = parsePlaceConnectionId(location.pathname);
-  const spaceKey = routePlaceConnectionId !== undefined
-    ? `remote:${routePlaceConnectionId}`
+  const routePlace = parsePlaceRoute(location.pathname);
+  const spaceKey = routePlace !== undefined
+    ? routePlace.spaceKey
     : (connection?.spaceKey ?? 'main');
   const controlClient = connection?.localClient ?? connection?.client ?? null;
   const hasRemoteApi = controlClient?.klient?.rest?.connections !== undefined;
   const remoteConnectionsQuery = useRemoteConnections(hasRemoteApi ? controlClient : null);
+  const localSpacesQuery = useSpaces(controlClient);
+  const localSpacesById = useMemo(
+    () => new Map((localSpacesQuery.data ?? []).map((entry) => [entry.id, entry] as const)),
+    [localSpacesQuery.data],
+  );
   const aggregatedMode =
-    routePlaceConnectionId === undefined &&
+    routePlace === undefined &&
     hasMultipleSpaces &&
     spaceScope === ALL_SPACE_SCOPE &&
     multiSpaceSources !== undefined &&
@@ -736,10 +782,20 @@ export function ActivityPage({
     const runningAll: InboxItem[] = [];
 
     for (const src of multiSpaceSources) {
-      const srcLabel = src.isRemote ? (src.spaceName || 'Remote') : localSpaceTitle;
+      const isChildLocal = !src.isRemote && src.spaceKey !== spaceKey;
+      const childMeta = isChildLocal ? localSpacesById.get(src.spaceKey) : undefined;
+      const srcLabel = src.isRemote
+        ? (src.spaceName || 'Remote')
+        : isChildLocal
+          ? (src.spaceName || childMeta?.name || src.spaceKey)
+          : localSpaceTitle;
       const offline = src.isRemote && healthBySpace?.get(src.spaceKey)?.state === 'offline';
-      const colorHex = src.isRemote ? undefined : currentSpace()?.color;
-      const srcSeen: Record<string, number> = src.isRemote ? {} : { ...legacySeen };
+      const colorHex = src.isRemote
+        ? undefined
+        : isChildLocal
+          ? childMeta?.color
+          : currentSpace()?.color;
+      const srcSeen: Record<string, number> = src.isRemote || isChildLocal ? {} : { ...legacySeen };
       const srcRooms = src.rooms ?? [];
       const srcWorkspaces = src.workspaces ?? [];
       for (const s of src.sessions) {
@@ -982,6 +1038,7 @@ export function ActivityPage({
   const open = (href: string, itemSpaceKey?: string) => {
     const effectiveSpaceKey = itemSpaceKey ?? spaceKey;
     const isRemoteTarget = effectiveSpaceKey.startsWith('remote:');
+    const isPlaceTarget = isRemoteTarget || effectiveSpaceKey !== spaceKey;
     const sessionMatch = /^\/s\/([^/?#]+)/.exec(href);
     const roomMatch = /^\/rooms\/([^/?#]+)/.exec(href);
     let handle: { commit(): void; cancel(): void } | undefined;
@@ -992,7 +1049,7 @@ export function ActivityPage({
         handle = beginExplicitConversationOpen(
           { spaceKey: effectiveSpaceKey, kind: 'session', id },
           sessionAttentionCursor(session),
-          { syncLegacy: !isRemoteTarget },
+          { syncLegacy: !isPlaceTarget },
         );
       }
     } else if (roomMatch?.[1] !== undefined) {
@@ -1002,11 +1059,11 @@ export function ActivityPage({
         handle = beginExplicitConversationOpen(
           { spaceKey: effectiveSpaceKey, kind: 'room', id },
           { seq: Math.max(0, Math.trunc(room.lastSeq)) },
-          { syncLegacy: !isRemoteTarget },
+          { syncLegacy: !isPlaceTarget },
         );
       }
     }
-    const finalHref = isRemoteTarget ? placeHrefForSpaceKey(effectiveSpaceKey, href) : href;
+    const finalHref = isPlaceTarget ? placeHrefForSpaceKey(effectiveSpaceKey, href) : href;
     void navigate(finalHref, undefined, () => { handle?.cancel(); });
   };
 
@@ -1257,6 +1314,8 @@ export function ActivityPage({
                 spaceMeta={aggregatedBundle?.spaceMetaById.get(item.sessionId)}
                 remoteConnections={remoteConnectionsQuery.data}
                 remoteLoaded={!remoteConnectionsQuery.isLoading}
+                localSpaces={localSpacesQuery.data}
+                spacesLoaded={!localSpacesQuery.isLoading}
                 focused={activeFocusedId === item.sessionId}
                 selected={splitActive && activeSelectedId === item.sessionId}
                 expanded={expandedIds.has(item.sessionId)}
@@ -1288,6 +1347,8 @@ export function ActivityPage({
           spaceMetaById={aggregatedBundle?.spaceMetaById}
           remoteConnections={remoteConnectionsQuery.data}
           remoteLoaded={!remoteConnectionsQuery.isLoading}
+          localSpaces={localSpacesQuery.data}
+          spacesLoaded={!localSpacesQuery.isLoading}
           focusedSessionId={activeFocusedId}
           selectedSessionId={activeSelectedId}
           expandedIds={expandedIds}
@@ -1312,6 +1373,8 @@ export function ActivityPage({
           spaceMetaById={aggregatedBundle?.spaceMetaById}
           remoteConnections={remoteConnectionsQuery.data}
           remoteLoaded={!remoteConnectionsQuery.isLoading}
+          localSpaces={localSpacesQuery.data}
+          spacesLoaded={!localSpacesQuery.isLoading}
           focusedSessionId={activeFocusedId}
           selectedSessionId={activeSelectedId}
           expandedIds={expandedIds}
@@ -1338,6 +1401,8 @@ export function ActivityPage({
           spaceMetaById={aggregatedBundle?.spaceMetaById}
           remoteConnections={remoteConnectionsQuery.data}
           remoteLoaded={!remoteConnectionsQuery.isLoading}
+          localSpaces={localSpacesQuery.data}
+          spacesLoaded={!localSpacesQuery.isLoading}
           focusedSessionId={activeFocusedId}
           selectedSessionId={activeSelectedId}
           expandedIds={expandedIds}
@@ -1393,7 +1458,7 @@ export function ActivityPage({
                   : 'text-ink-soft hover:bg-ink/[0.04] hover:text-ink'
               }`}
             >
-              <Icon name="profileThink" size={12} className="shrink-0 text-ink-soft" />
+              <Icon name="layoutGrid" size={12} className="shrink-0 text-ink-soft" />
               <span>{t('sidebar.space.allSpaces')}</span>
               {aggregatedBundle.totalAcrossAll > 0 ? (
                 <span className="font-mono text-[11px] text-ink-faint tabular-nums">
@@ -1534,6 +1599,8 @@ export function ActivityPage({
             spaceMeta={aggregatedBundle?.spaceMetaById.get(selectedItem.sessionId)}
             remoteConnections={remoteConnectionsQuery.data}
             remoteLoaded={!remoteConnectionsQuery.isLoading}
+            localSpaces={localSpacesQuery.data}
+            spacesLoaded={!localSpacesQuery.isLoading}
             canInline={canInlineFor(selectedItem)}
             dismissible={selectedDismissible}
             onDismiss={() => { dismissOne(selectedItem); }}

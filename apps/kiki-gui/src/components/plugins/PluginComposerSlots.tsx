@@ -79,7 +79,10 @@ function buildBrokerApiUrl(connection: ConnectionValue, path: string, query?: Re
   const baseOrigin = rawBase === ''
     ? (typeof window !== 'undefined' && window.location?.origin ? window.location.origin : 'http://127.0.0.1')
     : rawBase;
-  const url = new URL(`/api${path.startsWith('/') ? path : `/${path}`}`, `${baseOrigin}/`);
+  const cleanSubpath = path.startsWith('/') ? path : `/${path}`;
+  const isLocalHomeBroker = /\/api\/local-homes\/[^/]+$/u.test(baseOrigin);
+  const normalizedPath = isLocalHomeBroker ? cleanSubpath : `/api${cleanSubpath}`;
+  const url = new URL(`${baseOrigin}${normalizedPath}`);
   if (query !== undefined) {
     for (const [key, value] of Object.entries(query)) {
       if (value !== undefined && value !== '') {
@@ -119,7 +122,7 @@ export async function fetchPluginGuiSlots(
     credentials: connection.config.token.trim() === '' ? 'include' : 'same-origin',
     signal,
   });
-  if (response.status === 404) return EMPTY_GUI_SLOTS;
+  if (response.status === 404 || response.status === 403 || response.status === 503) return EMPTY_GUI_SLOTS;
   if (!response.ok) {
     throw new ApiError({
       code: API_CODES.INVALID_RESPONSE,
@@ -150,6 +153,9 @@ export async function fetchPluginGuiSlots(
     });
   }
   const typedEnvelope = envelope as { code: number; msg?: string; data?: unknown };
+  if (typedEnvelope.code === 40301 || typedEnvelope.code === 40401 || typedEnvelope.code === 50301) {
+    return EMPTY_GUI_SLOTS;
+  }
   if (typedEnvelope.code !== 0) {
     throw new ApiError({
       code: typedEnvelope.code,
@@ -293,7 +299,12 @@ export function usePluginGuiSlots(scope: PluginGuiSlotScope = {}): {
   const connection = useSafeOptionalConnection();
   const contextQueryClient = useContext(QueryClientContext);
   const deferSecondaryBoot = useDeferSecondaryBootQueries();
-  const canQueryBroker = !deferSecondaryBoot && hasBrokerConnection(connection) && contextQueryClient !== undefined && scope.enabled !== false;
+  const canQueryBroker =
+    !deferSecondaryBoot &&
+    hasBrokerConnection(connection) &&
+    connection.connectionSource !== 'remote' &&
+    contextQueryClient !== undefined &&
+    scope.enabled !== false;
   const scopeId = connection?.scopeId ?? 'disconnected';
   const query = useQuery(
     {

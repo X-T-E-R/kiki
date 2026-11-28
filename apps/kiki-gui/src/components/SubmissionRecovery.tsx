@@ -10,6 +10,7 @@ import {
 } from '@kiki/session-core/composer';
 import { MAIN_AGENT_ID, type SessionViewState } from '@kiki/session-core/session';
 import { useI18n } from '../i18n';
+import { useOptionalConnection } from '../state/connection';
 import { ConversationDockColumn } from './ConversationDockColumn';
 import { Icon } from './icons';
 
@@ -38,11 +39,12 @@ export function SubmissionRecovery({
   readonly state: SessionViewState;
 }) {
   const { t, tp } = useI18n();
-  const [items, setItems] = useState(() => readUnconfirmedSubmissions(sessionId, agentId));
+  const scopeId = useOptionalConnection()?.scopeId;
+  const [items, setItems] = useState(() => readUnconfirmedSubmissions(sessionId, agentId, scopeId));
   const [expanded, setExpanded] = useState<string | null>(null);
   useEffect(() => {
     const sync = () => {
-      setItems(readUnconfirmedSubmissions(sessionId, agentId));
+      setItems(readUnconfirmedSubmissions(sessionId, agentId, scopeId));
     };
     sync();
     setExpanded(null);
@@ -51,6 +53,7 @@ export function SubmissionRecovery({
       if (
         event.key === null ||
         event.key === UNCONFIRMED_SUBMISSIONS_STORAGE_KEY ||
+        event.key.endsWith(`.${UNCONFIRMED_SUBMISSIONS_STORAGE_KEY}`) ||
         event.key.endsWith(`:${UNCONFIRMED_SUBMISSIONS_STORAGE_KEY}`)
       ) {
         sync();
@@ -61,7 +64,7 @@ export function SubmissionRecovery({
       unsubscribe();
       window.removeEventListener('storage', onStorage);
     };
-  }, [sessionId, agentId]);
+  }, [sessionId, agentId, scopeId]);
   useEffect(() => {
     const known = new Set<string>(state.queuedPromptIds);
     if (state.activePromptId !== undefined) known.add(state.activePromptId);
@@ -80,9 +83,9 @@ export function SubmissionRecovery({
     }
     const next = items.filter(item => !known.has(item.promptId));
     if (next.length === items.length) return;
-    for (const item of items) if (known.has(item.promptId)) forgetUnconfirmedSubmission(sessionId, item.promptId, agentId);
+    for (const item of items) if (known.has(item.promptId)) forgetUnconfirmedSubmission(sessionId, item.promptId, agentId, scopeId);
     setItems(next);
-  }, [sessionId, agentId, state, items]);
+  }, [sessionId, agentId, scopeId, state, items]);
   const inFlightPromptIds = new Set(
     state.blocks.flatMap(block =>
       block.kind === 'user' &&
@@ -102,7 +105,7 @@ export function SubmissionRecovery({
   if (visibleItems.length === 0) return null;
   const settle = (item: UnconfirmedSubmission, restore: boolean) => {
     if (restore) restorePromptToDraft(draftKey ?? sessionId, item.content);
-    forgetUnconfirmedSubmission(sessionId, item.promptId, agentId);
+    forgetUnconfirmedSubmission(sessionId, item.promptId, agentId, scopeId);
     setItems(current => current.filter(entry => entry.promptId !== item.promptId));
   };
   const single = visibleItems.length === 1;

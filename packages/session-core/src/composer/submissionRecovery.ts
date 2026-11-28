@@ -1,8 +1,30 @@
 import { messageContentSchema, type MessageContent } from '@kiki/protocol';
+import { placeTargetHomeOfScope } from './drafts';
 import { spaceStorage, type SpaceStorage } from '../storage/spaceStorage';
 
 export const UNCONFIRMED_SUBMISSIONS_STORAGE_KEY = 'kiki.unconfirmedSubmissions';
 const KEY = UNCONFIRMED_SUBMISSIONS_STORAGE_KEY;
+
+function resolveSubmissionTarget(sessionId: string, scopeId?: string): {
+  readonly storage: SpaceStorage;
+  readonly sessionKey: string;
+} {
+  if (sessionId.startsWith('@space:')) {
+    const slash = sessionId.indexOf('/', '@space:'.length);
+    if (slash > '@space:'.length) {
+      const targetHome = sessionId.slice('@space:'.length, slash);
+      return {
+        storage: spaceStorage.forHome(targetHome),
+        sessionKey: sessionId.slice(slash + 1),
+      };
+    }
+  }
+  const targetHome = placeTargetHomeOfScope(scopeId);
+  return {
+    storage: targetHome !== undefined ? spaceStorage.forHome(targetHome) : spaceStorage.capture(),
+    sessionKey: sessionId,
+  };
+}
 
 export interface UnconfirmedSubmission {
   readonly sessionId: string;
@@ -69,8 +91,11 @@ export interface SubmissionPreservation {
 /** Best-effort backup before transport submission; a failed backup must retain the composition until acknowledgement. */
 export function preserveSubmission(
   input: UnconfirmedSubmission,
-  options: { readonly persist?: boolean; readonly inFlight?: boolean } = {},
+  options: { readonly persist?: boolean; readonly inFlight?: boolean; readonly scopeId?: string } = {},
 ): SubmissionPreservation {
+  const { storage: targetStorage, sessionKey } = resolveSubmissionTarget(input.sessionId, options.scopeId);
+  const normalizedInput: UnconfirmedSubmission =
+    sessionKey === input.sessionId ? input : { ...input, sessionId: sessionKey };
   const trackFlight = options.inFlight === true;
   const key = flightKey(input.sessionId, input.agentId, input.promptId);
   let flightReleased = !trackFlight;
@@ -85,7 +110,7 @@ export function preserveSubmission(
   if (trackFlight) {
     inFlightSubmissions.set(key, (inFlightSubmissions.get(key) ?? 0) + 1);
   }
-  const storage = options.persist === false ? undefined : spaceStorage.capture();
+  const storage = options.persist === false ? undefined : targetStorage;
   if (storage === undefined) {
     return {
       persisted: false,
@@ -95,8 +120,8 @@ export function preserveSubmission(
   }
   let persisted = false;
   try {
-    const previous = read(storage).filter(item => item.sessionId !== input.sessionId || item.agentId !== input.agentId || item.promptId !== input.promptId);
-    write(storage, [...previous, input]);
+    const previous = read(storage).filter(item => item.sessionId !== normalizedInput.sessionId || item.agentId !== normalizedInput.agentId || item.promptId !== normalizedInput.promptId);
+    write(storage, [...previous, normalizedInput]);
     persisted = true;
   } catch { /* Backup capacity and storage policy do not constrain message submission. */ }
   return {
@@ -107,7 +132,7 @@ export function preserveSubmission(
     acknowledge: () => {
       clearFlight(false);
       try {
-        write(storage, read(storage).filter(item => item.sessionId !== input.sessionId || item.agentId !== input.agentId || item.promptId !== input.promptId));
+        write(storage, read(storage).filter(item => item.sessionId !== normalizedInput.sessionId || item.agentId !== normalizedInput.agentId || item.promptId !== normalizedInput.promptId));
       } catch {
         /* An accepted send must never become a failed submission because storage cleanup failed. */
         notifyUnconfirmedListeners();
@@ -116,19 +141,21 @@ export function preserveSubmission(
   };
 }
 
-export function readUnconfirmedSubmissions(sessionId: string, agentId?: string): readonly UnconfirmedSubmission[] {
-  return read(spaceStorage).filter(
-    item => item.sessionId === sessionId && (agentId === undefined || item.agentId === agentId),
+export function readUnconfirmedSubmissions(sessionId: string, agentId?: string, scopeId?: string): readonly UnconfirmedSubmission[] {
+  const { storage, sessionKey } = resolveSubmissionTarget(sessionId, scopeId);
+  return read(storage).filter(
+    item => item.sessionId === sessionKey && (agentId === undefined || item.agentId === agentId),
   );
 }
 
 /** Remove only an acknowledged identity or an item explicitly dismissed by its author; never resend. */
-export function forgetUnconfirmedSubmission(sessionId: string, promptId: string, agentId?: string): void {
+export function forgetUnconfirmedSubmission(sessionId: string, promptId: string, agentId?: string, scopeId?: string): void {
   if (typeof localStorage === 'undefined') return;
+  const { storage, sessionKey } = resolveSubmissionTarget(sessionId, scopeId);
   write(
-    spaceStorage,
-    read(spaceStorage).filter(
-      item => item.sessionId !== sessionId || item.promptId !== promptId || (agentId !== undefined && item.agentId !== agentId),
+    storage,
+    read(storage).filter(
+      item => item.sessionId !== sessionKey || item.promptId !== promptId || (agentId !== undefined && item.agentId !== agentId),
     ),
   );
 }

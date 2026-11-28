@@ -1866,7 +1866,7 @@ export const stCoreEn = {
   'st.shortcuts.unsupported': '{key} cannot be used. Try another key.',
   'st.sidebarNav.autoHideSingleSpaceRail': 'Auto-hide leftmost space rail when only one space exists',
   'st.sidebarNav.autoHideSingleSpaceRailHint': 'Kept visible by default so pairing a device never shifts layout; turn on to collapse when you have a single space.',
-  'st.sidebarNav.railHint': 'While the leftmost space rail is shown, cross-space Inbox and Activity live in the rail; turn them on here to also show each space’s own Inbox or Activity inside its sidebar.',
+  'st.sidebarNav.railHint': 'While the leftmost space rail is shown, cross-space Inbox defaults to the rail while each space’s sidebar keeps Activity visible to inspect that space’s own runtime and usage; toggle any tool here at any time.',
   'st.sidebarNav.railPluginsHint': 'Global rail plugins (such as Encrypted Relay) stay in the leftmost rail by default, and any plugin panel can be pinned alongside them.',
   'st.sidebarNav.railPluginsTitle': 'Left rail plugins',
   'st.sidebarNav.title': 'Sidebar tools',

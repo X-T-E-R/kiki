@@ -49,6 +49,7 @@ import {
   GripVertical,
   Hash,
   Layers2,
+  LayoutGrid,
   Lightbulb,
   List,
   Lock,
@@ -58,6 +59,8 @@ import {
   Minimize2,
   Minus,
   NotebookText,
+  PanelLeftClose,
+  PanelLeftOpen,
   PanelRight,
   Pencil,
   Pin,
@@ -132,6 +135,9 @@ export type IconName =
   | 'arrowUpRight'
   | 'expand'
   | 'collapse'
+  | 'panelLeftClose'
+  | 'panelLeftOpen'
+  | 'layoutGrid'
   | 'grip'
   | 'stop'
   | 'quote'
@@ -259,6 +265,9 @@ const LUCIDE_ICONS: Record<LucideIconName, LucideEntry> = {
   arrowUpRight: { component: ArrowUpRight },
   expand: { component: Maximize2 },
   collapse: { component: Minimize2 },
+  panelLeftClose: { component: PanelLeftClose },
+  panelLeftOpen: { component: PanelLeftOpen },
+  layoutGrid: { component: LayoutGrid },
   grip: { component: GripVertical },
   stop: { component: Square, fill: 'currentColor' },
   quote: { component: Quote },

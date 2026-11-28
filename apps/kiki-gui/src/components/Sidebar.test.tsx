@@ -4981,3 +4981,57 @@ describe('Sidebar automatic session groups & single-demand infinite scroll', () 
     });
   });
 });
+
+describe('Sidebar railDocked aggregation & t1167 per-space 运行', () => {
+  it('renders All Spaces header + online pill, new-session space picker, Space Origin strip, and t1167 per-space Activity by default', async () => {
+    writeLayoutPreferences({ spaceScope: 'all', railPinnedNavItems: undefined });
+    const mainSess = { ...session('s-main'), title: 'Main work' };
+    const childSess = { ...session('s-siyu'), title: 'Tavern chat' };
+    const localSpaces = [
+      { id: 'main', name: 'Main space', path: 'C:/Users/example/.kiki', primary: true },
+      { id: 'h-niatavern01', name: '妮娅 · 私语酒馆', color: '#945439', path: 'C:/Users/example/.kiki-spaces/nia', primary: false },
+    ];
+    const { container } = await mount({
+      railDocked: true,
+      hasMultipleSpaces: true,
+      localSpaces,
+      localHomeStatuses: [{ id: 'h-niatavern01', hot: true, busyCount: 1, pendingCount: 0 }],
+      sessions: [mainSess],
+      sessionGroups: [
+        {
+          key: 'today',
+          label: 'Today',
+          items: [
+            { ...threadItem(mainSess), spaceKey: 'main', isRemote: false },
+            {
+              ...threadItem(childSess),
+              key: 'h-niatavern01:session:s-siyu',
+              href: '/h/h-niatavern01/s/s-siyu',
+              spaceKey: 'h-niatavern01',
+              spaceName: '妮娅 · 私语酒馆',
+              isRemote: false,
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(container.querySelector('[data-sidebar-scope-heading]')?.textContent).toContain('All Spaces');
+    expect(container.querySelector('[data-sidebar-online-pill]')?.textContent).toContain('2');
+    expect(container.querySelector('[data-new-session-default-space]')).not.toBeNull();
+    expect(container.querySelector('[data-new-session-space-picker]')).not.toBeNull();
+    expect(container.querySelector('[data-primary-nav] [data-nav-usage]')).not.toBeNull();
+    expect(container.querySelector('[data-primary-nav] [data-nav-activity]')).toBeNull();
+
+    // Child local row shows its own SpaceStamp (`妮娅 · 私语酒馆`) instead of `This computer`.
+    expect(container.querySelector('[data-session-row="s-siyu"] [data-session-space-label]')?.textContent).toContain('私语');
+
+    // Space Origin quick-filter narrows rows locally without mutating `spaceScope`.
+    const siyuOriginChip = container.querySelector<HTMLButtonElement>('[data-origin-chip="h-niatavern01"]')!;
+    expect(siyuOriginChip).not.toBeNull();
+    await act(async () => { siyuOriginChip.click(); });
+    expect(readLayoutPreferences().spaceScope).toBe('all');
+    expect(container.querySelector('[data-session-row="s-siyu"]')).not.toBeNull();
+    expect(container.querySelector('[data-session-row="s-main"]')).toBeNull();
+  });
+});

@@ -320,8 +320,8 @@ describe('SpaceSwitcher (Two-Tier subtraction-first)', () => {
     const unregister = registerScopeNavigation(scopeNavigate);
     try {
       await render();
-      // Default scope shows quiet `All computers` capsule + degraded dot (Dorm 3090 offline).
-      expect(document.querySelector('[data-space-scope-pill="all"]')?.textContent).toContain('All computers');
+      // Default scope shows quiet `All Spaces` capsule + degraded dot (Dorm 3090 offline).
+      expect(document.querySelector('[data-space-scope-pill="all"]')?.textContent).toContain('All Spaces');
       expect(document.querySelector('[data-space-scope-degraded]')).not.toBeNull();
       expect(document.querySelector('[data-space-scope-clear]')).toBeNull();
 

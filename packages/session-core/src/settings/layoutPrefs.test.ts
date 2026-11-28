@@ -9,6 +9,7 @@ import {
   RAIL_MIN_WIDTH,
   readLayoutPreferences,
   resetLayoutPreferencesForTests,
+  setSidebarAllSpacesPersonaCollapsed,
   setSidebarPersonaSectionCollapsed,
   shownPinnedNavItems,
   SIDEBAR_DEFAULT_WIDTH,
@@ -228,7 +229,7 @@ describe('pinned tools on a phone', () => {
     expect(stored()).not.toHaveProperty('railPinnedNavItems');
     resetLayoutPreferencesForTests();
     expect(shownPinnedNavItems(readLayoutPreferences(), true)).toEqual([]);
-    expect(shownPinnedNavItems(readLayoutPreferences(), { railActive: true })).toEqual(['memory', 'personas']);
+    expect(shownPinnedNavItems(readLayoutPreferences(), { railActive: true })).toEqual(['memory', 'personas', 'usage']);
 
     // A choice is saved even when it equals the default, and a phone keeps it
     // across later writes and reloads.
@@ -237,14 +238,22 @@ describe('pinned tools on a phone', () => {
     expect(stored()['pinnedNavItems']).toEqual(['activity', 'memory', 'personas', 'usage']);
     resetLayoutPreferencesForTests();
     expect(shownPinnedNavItems(readLayoutPreferences(), true)).toEqual(['activity', 'memory', 'personas', 'usage']);
-    // Rail mode still defaults to memory + personas until explicitly toggled via railPinnedNavItems.
-    expect(shownPinnedNavItems(readLayoutPreferences(), { railActive: true })).toEqual(['memory', 'personas']);
+    // Rail mode defaults to memory + personas + usage until explicitly toggled via railPinnedNavItems.
+    expect(shownPinnedNavItems(readLayoutPreferences(), { railActive: true })).toEqual(['memory', 'personas', 'usage']);
 
-    // Toggling per-space Inbox & Activity ON in rail mode persists railPinnedNavItems independently.
+    // Toggling per-space Inbox & Activity in rail mode persists railPinnedNavItems independently.
     writeShownPinnedNavItems(['activity', 'memory', 'personas', 'usage'], { railActive: true });
     expect(stored()['railPinnedNavItems']).toEqual(['activity', 'memory', 'personas', 'usage']);
     resetLayoutPreferencesForTests();
     expect(shownPinnedNavItems(readLayoutPreferences(), { railActive: true })).toEqual(['activity', 'memory', 'personas', 'usage']);
+
+    // sidebarAllSpacesPersonaCollapsed defaults to undefined (treated as collapsed in all-spaces) and persists independently.
+    expect(readLayoutPreferences().sidebarAllSpacesPersonaCollapsed).toBeUndefined();
+    setSidebarAllSpacesPersonaCollapsed(false);
+    expect(readLayoutPreferences().sidebarAllSpacesPersonaCollapsed).toBe(false);
+    expect(readLayoutPreferences().sidebarPersonaSectionCollapsed).toBeUndefined();
+    setSidebarAllSpacesPersonaCollapsed(true);
+    expect(readLayoutPreferences().sidebarAllSpacesPersonaCollapsed).toBe(true);
 
     // autoHideSingleSpaceRail defaults to undefined (false) and round-trips cleanly.
     expect(readLayoutPreferences().autoHideSingleSpaceRail).toBeUndefined();
