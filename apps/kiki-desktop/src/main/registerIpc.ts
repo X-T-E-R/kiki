@@ -308,6 +308,27 @@ export function createIpcHandlers(services: DesktopServices): IpcHandlerMap {
       const { homeId } = validateIpcPayload(IPC_SCHEMAS[IPC_CHANNELS.desktopPrepareSpace], payload);
       return prepareTargetSpace(homeId);
     },
+    [IPC_CHANNELS.desktopEnsureSpaceReady]: async (payload) => {
+      const { homeId } = validateIpcPayload(
+        IPC_SCHEMAS[IPC_CHANNELS.desktopEnsureSpaceReady],
+        payload,
+      );
+      const space = await spaces.findSpace(homeId);
+      const targetPrefs = await prefsAndUpdates.readPrefs(space.path);
+      const oauthHomeDir = await resolveDesktopOauthHome({
+        homeDir: space.path,
+        prefs: targetPrefs,
+        kimiHome,
+        space,
+      });
+      await daemon.ensureSpaceDaemon(space.path, oauthHomeDir, targetPrefs.logLevel);
+      return { homeId: space.homeId, ready: true };
+    },
+    [IPC_CHANNELS.desktopReadMainFleet]: async (payload) => {
+      validateIpcPayload(IPC_SCHEMAS[IPC_CHANNELS.desktopReadMainFleet], payload);
+      const remoteConnections = await daemon.readMainRemoteConnections(spaces.mainHome);
+      return { mainHomeId: 'main' as const, remoteConnections };
+    },
     [IPC_CHANNELS.desktopOpenSpace]: async (payload) => {
       const { homeId } = validateIpcPayload(IPC_SCHEMAS[IPC_CHANNELS.desktopOpenSpace], payload);
       if (services.spaceWindowMode === 'switch') {

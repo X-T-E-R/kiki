@@ -125,7 +125,7 @@ import { createSecurityHeadersHook } from './middleware/securityHeaders';
 import { createWireCompressionHook } from './middleware/wireCompression';
 import { installReplyResolution } from './middleware/replyResolution';
 import { createKimiDeviceId } from '@kiki/oauth';
-import { loadOrCreateLocalOwnerToken } from './services/auth/localOwner';
+import { loadOrCreateLocalOwnerToken, matchesLocalOwner } from './services/auth/localOwner';
 import { ConnectionAdmission, AdmissionError } from './services/connections/admission';
 import { ConnectionAudience, peerAudience, peerGrant, isWebPathAllowed } from './services/connections/audience';
 import { RemoteConnectionsChanged } from './services/connections/events';
@@ -140,6 +140,8 @@ import { RemoteConnectionManager } from './services/connections/manager';
 import { SshRemoteConnector } from './services/sshRemote/connector';
 import { CcpTunnelConnector, SystemCcpTunnelRunner } from './services/ccpTunnel/connector';
 import { registerRemoteConnectionRoutes, CONNECTION_BROKER_WS } from './routes/remoteConnections';
+import { createLocalHomeBrokerWsServer, LOCAL_HOME_BROKER_WS } from './routes/localHomes';
+import { LocalHomeColdError } from './services/localSpaces/localHomeTarget';
 import { registerMeshRoutes } from './routes/mesh';
 import { registerSyncRoutes } from './routes/sync';
 import { registerPortableSpaceRoutes } from './routes/portableSpaces';
@@ -798,7 +800,7 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
         if (peerRequests.has(request.raw)) throw new AdmissionError(401, 'web_session_required');
         const principal = web.authenticate(request.raw);
         const path = decodeURIComponent(request.url.split('?', 1)[0]!);
-        if (!isWebPathAllowed(request.method, path)) throw new AdmissionError(403, 'local_owner_required');
+        if (!isWebPathAllowed(request.method, path) || /^\/api\/local-homes(?:\/|$)/.test(path)) throw new AdmissionError(403, 'local_owner_required');
         setWebPrincipal(request, principal); setWebPrincipal(request.raw, principal);
         reply.header('set-cookie', web.refreshCookie(request.raw));
         const detach = web.attach(principal, () => { request.raw.destroy(); reply.raw.destroy(); });
@@ -818,6 +820,15 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
       }
       if (isPeerRequestBridgeRequest(request)) {
         return authorizePeerRequestBridgeRequest(admission, validateCredential, token, request, reply);
+      }
+      if (/^\/api\/local-homes(?:\/|$)/.test(path)) {
+        if (!webRequests.has(request.raw) && !peerRequests.has(request.raw) && matchesLocalOwner(token, localOwnerToken)) return true;
+        if (admission.matchBearer(token) !== undefined || await validateCredential(token)) {
+          await reply.code(403).send({ code: 40101, msg: 'local_owner_required' });
+          return false;
+        }
+        await reply.code(401).send({ code: 40101, msg: 'Unauthorized' });
+        return false;
       }
       const authorized = await audience.authorize(token, request, reply);
       if (authorized && /^\/api\/sessions\/[^/]+\/terminals(?:\/|$)/.test(path) && !terminalTransportAllowed(request.raw)) {
@@ -856,9 +867,9 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
     }
     if (path.startsWith('/api/web-access')) reply.header('cache-control', 'no-store');
     if (request.headers.authorization === undefined && !peerRequests.has(request.raw) && ((path === '/api/web-access/session' && request.method === 'GET') || (['/api/web-access/exchange', '/api/web-access/logout'].includes(path) && request.method === 'POST'))) return;
-    if (webRequests.has(request.raw) && (/^\/api\/(?:debug|desktop|klient\/delegation|mesh|sync)(?:\/|$)/.test(path) || path === '/mcp')) return reply.code(403).send({ code: 40101, msg: 'local_owner_required' });
-    if (peerRequests.has(request.raw) && (/^\/api\/(?:debug|desktop|klient\/delegation|shutdown)(?:\/|$)/.test(path) || path === '/mcp')) return reply.code(403).send({ code: 40101, msg: 'local_owner_required' });
-    const d24 = /^\/api\/(?:web-access|remote-connections|thread-bridges|thread-bridge|usage-export|external-clients|session-access|storage|mesh|sync|desktop)(?:\/|$)/.test(path);
+    if (webRequests.has(request.raw) && (/^\/api\/(?:debug|desktop|klient\/delegation|local-homes|mesh|sync)(?:\/|$)/.test(path) || path === '/mcp')) return reply.code(403).send({ code: 40101, msg: 'local_owner_required' });
+    if (peerRequests.has(request.raw) && (/^\/api\/(?:debug|desktop|klient\/delegation|local-homes|shutdown)(?:\/|$)/.test(path) || path === '/mcp')) return reply.code(403).send({ code: 40101, msg: 'local_owner_required' });
+    const d24 = /^\/api\/(?:web-access|remote-connections|local-homes|thread-bridges|thread-bridge|usage-export|external-clients|session-access|storage|mesh|sync|desktop)(?:\/|$)/.test(path);
     if (opts.disableAuth !== true || d24 || peerGrant(request.headers) !== undefined || peerRequests.has(request.raw)) return authHook(request, reply);
   });
   if (opts.disableAuth === true) {
@@ -1898,9 +1909,13 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
   });
   const panelStreams = createPluginPanelStreamServer(core);
   const wssPanelStreams = panelStreams.server;
+  const localHomeBroker = createLocalHomeBrokerWsServer(core);
+  const wssLocalHomes = localHomeBroker.server;
   app.addHook('preClose', () => {
     for (const ws of wssPanelStreams.clients) ws.terminate();
     wssPanelStreams.close();
+    for (const ws of wssLocalHomes.clients) ws.terminate();
+    wssLocalHomes.close();
   });
   const wsAuthGeneration = new WeakMap<object, number>();
   if (managedTokenStore !== undefined) {
@@ -1910,7 +1925,7 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
       if (next === authGeneration) return;
       authGeneration = next;
       admission.closeAll();
-      for (const socket of [...wssV1.clients, ...wssKlient.clients, ...wssKlient.peerServer.clients, ...wssBroker.clients, ...wssPanelStreams.clients]) {
+      for (const socket of [...wssV1.clients, ...wssKlient.clients, ...wssKlient.peerServer.clients, ...wssBroker.clients, ...wssPanelStreams.clients, ...wssLocalHomes.clients]) {
         if (wsAuthGeneration.get(socket) === next) continue;
         if (wssPanelStreams.clients.has(socket)) panelStreams.closeStream(socket, 4001, 'server authentication changed');
         else socket.close(4001, 'server authentication changed');
@@ -1928,6 +1943,7 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
     const isV1 = url === WS_PATH_V1 || url.startsWith(`${WS_PATH_V1}?`);
     const isKlient = url === KLIENT_EVENTS_PATH || url.startsWith(`${KLIENT_EVENTS_PATH}?`);
     const isBroker = CONNECTION_BROKER_WS.test(url);
+    const isLocalHomeBroker = LOCAL_HOME_BROKER_WS.test(url);
     const isPanelStream = PLUGIN_PANEL_STREAM_PATH.test(url);
     const header = req.headers.authorization;
     const protocolToken = extractWsBearerToken(req.headers['sec-websocket-protocol']);
@@ -1943,7 +1959,7 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
         socket.end(`HTTP/1.1 ${invalid ? '401 Unauthorized' : '403 Forbidden'}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
         return;
       }
-    } else if (!isV1 && !isKlient && !isBroker && !isPanelStream) {
+    } else if (!isV1 && !isKlient && !isBroker && !isLocalHomeBroker && !isPanelStream) {
       socket.destroy();
       return;
     }
@@ -1970,10 +1986,16 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
     const admittedGeneration = managedTokenStore?.generation();
     let admitted: Awaited<ReturnType<ConnectionAudience['authorizeSocket']>> = 'local';
     let browser: WebPrincipal | undefined;
-    if (scoped === undefined && (opts.disableAuth !== true || isBroker || peerGrant(req.headers) !== undefined || peerRequests.has(req))) {
+    if (scoped === undefined && (opts.disableAuth !== true || isBroker || isLocalHomeBroker || peerGrant(req.headers) !== undefined || peerRequests.has(req))) {
       try {
         if (header === undefined && !hasBearerProtocol) {
           if (peerRequests.has(req)) throw new AdmissionError(401, 'connection_not_approved');
+          if (isLocalHomeBroker) {
+            if (webRequests.has(req) || typeof req.headers.cookie === 'string') {
+              throw new AdmissionError(403, 'local_owner_required');
+            }
+            throw new AdmissionError(401, 'invalid_owner_credential');
+          }
           web.requireOrigin(req); browser = web.authenticate(req); setWebPrincipal(req, browser);
           if (isBroker) {
             const brokerId = CONNECTION_BROKER_WS.exec(url)?.[1];
@@ -1983,19 +2005,46 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
               throw new AdmissionError(403, 'connection_not_shared');
             }
           }
+        } else if (isLocalHomeBroker) {
+          if (webRequests.has(req) || peerRequests.has(req)) throw new AdmissionError(403, 'local_owner_required');
+          if (candidate === null || !matchesLocalOwner(candidate, localOwnerToken)) {
+            if (candidate !== null && (admission.matchBearer(candidate) !== undefined || await validateCredential(candidate))) {
+              throw new AdmissionError(403, 'local_owner_required');
+            }
+            throw new AdmissionError(401, 'invalid_owner_credential');
+          }
+          admitted = 'local';
         } else admitted = await audience.authorizeSocket(candidate, req);
         if (isBroker && admitted !== 'local') throw new AdmissionError(403, 'local_owner_required');
         if (peerRequests.has(req) && admitted === 'local' && (isKlient || isV1)) throw new AdmissionError(403, 'connection_not_approved');
         if (admittedGeneration !== undefined && admittedGeneration !== managedTokenStore?.generation()) throw new AdmissionError(401, 'authentication_changed');
       } catch (error) {
         const status = error instanceof AdmissionError ? error.status : 401;
-        (socket as Socket).write(`HTTP/1.1 ${status} Unauthorized\r\nConnection: close\r\n\r\n`);
+        const phrase = status === 403 ? 'Forbidden' : 'Unauthorized';
+        (socket as Socket).write(`HTTP/1.1 ${status} ${phrase}\r\nConnection: close\r\n\r\n`);
         socket.destroy();
         return;
       }
     }
+    if (isLocalHomeBroker) {
+      try {
+        await localHomeBroker.prepareUpgrade(req);
+      } catch (error) {
+        if (error instanceof LocalHomeColdError) {
+          const body = JSON.stringify({ code: error.code, msg: error.reason, data: null });
+          socket.end(`HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+          return;
+        }
+        const status = error instanceof AdmissionError ? error.status : 500;
+        const reason = error instanceof AdmissionError ? error.reason : 'local_home_upgrade_failed';
+        const code = status === 403 ? 40301 : status === 404 ? 40401 : status === 409 ? 40901 : 40001;
+        const body = JSON.stringify({ code, msg: reason, data: null });
+        socket.end(`HTTP/1.1 ${status} Error\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+        return;
+      }
+    }
     (socket as Socket).setNoDelay(true);
-    const wss = isPanelStream ? wssPanelStreams : isBroker ? wssBroker : isV1 ? wssV1 : admitted === 'local' ? wssKlient : wssKlient.peerServer;
+    const wss = isPanelStream ? wssPanelStreams : isLocalHomeBroker ? wssLocalHomes : isBroker ? wssBroker : isV1 ? wssV1 : admitted === 'local' ? wssKlient : wssKlient.peerServer;
     wss.handleUpgrade(req, socket, head, (ws) => {
       if (admittedGeneration !== undefined) {
         wsAuthGeneration.set(ws, admittedGeneration);

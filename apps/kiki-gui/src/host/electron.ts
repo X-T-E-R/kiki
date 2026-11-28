@@ -1,3 +1,4 @@
+import type { RemoteConnection } from '@kiki/protocol';
 import {
   readSettings,
   type DesktopNativePrefs,
@@ -138,6 +139,8 @@ export interface KikiElectronBridge {
     spaceStatuses(): Promise<readonly DesktopSpaceStatus[]>;
     switchSpace(homeId: string): Promise<void>;
     prepareSpace(homeId: string): Promise<{ readonly homeId: string }>;
+    ensureSpaceReady?(homeId: string): Promise<{ readonly homeId: string; readonly ready: boolean }>;
+    readMainFleet?(): Promise<{ readonly mainHomeId: 'main'; readonly remoteConnections: readonly RemoteConnection[] }>;
     openSpace(homeId: string): Promise<void>;
     openRemoteSpace(connectionId: string): Promise<void>;
     createSpaceShortcut(homeId: string): Promise<KikiElectronShortcutResult>;
@@ -435,6 +438,22 @@ export function createElectronHost(bridge: KikiElectronBridge): ElectronHostAdap
     },
     switchSpace: async (homeId) => bridge.desktop.switchSpace(homeId),
     prepareSpace: async (homeId) => bridge.desktop.prepareSpace(homeId),
+    async ensureSpaceReady(homeId) {
+      if (typeof bridge.desktop.ensureSpaceReady !== 'function') {
+        return { homeId, ready: false };
+      }
+      return bridge.desktop.ensureSpaceReady(homeId);
+    },
+    async readMainFleet() {
+      if (typeof bridge.desktop.readMainFleet !== 'function') {
+        return { mainHomeId: 'main', remoteConnections: [] };
+      }
+      try {
+        return await bridge.desktop.readMainFleet();
+      } catch {
+        return { mainHomeId: 'main', remoteConnections: [] };
+      }
+    },
     openSpace: async (homeId) => bridge.desktop.openSpace(homeId),
     openRemoteSpace: async (connectionId) => bridge.desktop.openRemoteSpace(connectionId),
     async createSpaceShortcut(homeId) {

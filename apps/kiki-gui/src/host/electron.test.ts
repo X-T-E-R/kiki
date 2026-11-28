@@ -11,6 +11,7 @@ import {
   isElectronHost,
   type KikiElectronBridge,
 } from './electron';
+import { createLocalHomeSpaceClient } from '../lib/client';
 import { isDesktopHost } from './host';
 import { resolveHostAdapter } from './resolveHost';
 
@@ -81,6 +82,8 @@ function createMockBridge() {
       spaceStatuses: vi.fn(),
       switchSpace: vi.fn(),
       prepareSpace: vi.fn(),
+      ensureSpaceReady: vi.fn(),
+      readMainFleet: vi.fn(),
       openSpace: vi.fn(),
       openRemoteSpace: vi.fn(),
       createSpaceShortcut: vi.fn(),
@@ -583,4 +586,88 @@ describe('Electron host adapter', () => {
 
     expect(results.filter((item): item is string => item !== null)).toEqual([]);
   }, 15_000);
+
+  it('wires ensureSpaceReady and readMainFleet with graceful fallback on older desktop bridges', async () => {
+    const bridge = createMockBridge();
+    const host = createElectronHost(bridge);
+    const fleetRecord = {
+      id: '11111111-1111-4111-8111-111111111111',
+      label: 'Mac',
+      endpoint: 'https://mac.example.test:19918',
+      target: { homeId: '22222222-2222-4222-8222-222222222222', hostId: 'mac-host-1', protocol: 1 as const },
+      credentialRef: '11111111-1111-4111-8111-111111111111',
+      enabled: true,
+      backgroundSummary: true,
+      purposes: ['gui'] as ('gui' | 'bridge')[],
+      state: 'online' as const,
+      activeLeases: 0,
+    };
+    vi.mocked(bridge.desktop.ensureSpaceReady!).mockResolvedValueOnce({ homeId: 'h-niatavern01', ready: true });
+    vi.mocked(bridge.desktop.readMainFleet!).mockResolvedValueOnce({
+      mainHomeId: 'main',
+      remoteConnections: [fleetRecord],
+    });
+
+    await expect(host.ensureSpaceReady('h-niatavern01')).resolves.toEqual({ homeId: 'h-niatavern01', ready: true });
+    await expect(host.readMainFleet()).resolves.toEqual({
+      mainHomeId: 'main',
+      remoteConnections: [fleetRecord],
+    });
+    expect(bridge.desktop.ensureSpaceReady).toHaveBeenCalledWith('h-niatavern01');
+    expect(bridge.desktop.readMainFleet).toHaveBeenCalledOnce();
+
+    const legacyBridge = createMockBridge();
+    delete (legacyBridge.desktop as { ensureSpaceReady?: unknown }).ensureSpaceReady;
+    delete (legacyBridge.desktop as { readMainFleet?: unknown }).readMainFleet;
+    const legacyHost = createElectronHost(legacyBridge);
+    await expect(legacyHost.ensureSpaceReady('h-subtext')).resolves.toEqual({ homeId: 'h-subtext', ready: false });
+    await expect(legacyHost.readMainFleet()).resolves.toEqual({ mainHomeId: 'main', remoteConnections: [] });
+  });
+
+  it('creates a local-home loopback client rewriting /api/* to /api/local-homes/:homeId/* and WS to /events', async () => {
+    const calls: Array<{ readonly url: string; readonly method: string; readonly auth: string | null }> = [];
+    const customFetch = vi.fn<typeof fetch>(async (input, init) => {
+      const url = input instanceof Request ? input.url : String(input);
+      calls.push({
+        url,
+        method: init?.method ?? 'GET',
+        auth: new Headers(init?.headers).get('authorization'),
+      });
+      return Response.json({
+        code: 0,
+        msg: 'success',
+        data: {
+          server_home_id: '55555555-5555-4555-8555-555555555555',
+          server_id: 'child-srv',
+          server_version: '0.7.0',
+          dangerous_bypass_auth: false,
+          started_at: '2026-01-01T00:00:00Z',
+          open_in_apps: [],
+          capabilities: { websocket: true, file_upload: true, fs_query: true, mcp: true, tasks: true },
+        },
+      });
+    });
+
+    const client = createLocalHomeSpaceClient(
+      { url: 'http://127.0.0.1:41234/', token: 'main-owner-tok' },
+      'h-niatavern01',
+      { fetch: customFetch },
+    );
+    try {
+      await client.meta();
+      expect(calls).toEqual([
+        {
+          url: 'http://127.0.0.1:41234/api/local-homes/h-niatavern01/meta',
+          method: 'GET',
+          auth: 'Bearer main-owner-tok',
+        },
+      ]);
+    } finally {
+      await client.klient.close();
+    }
+
+    expect(() =>
+      createLocalHomeSpaceClient({ url: 'http://127.0.0.1:41234', token: 'tok' }, '../escape'),
+    ).toThrow('Invalid local homeId');
+  });
 });

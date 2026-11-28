@@ -15,6 +15,7 @@ import type {
   HostNotification,
   HostSubscribeIntent,
   LocalConnection,
+  MainFleetSnapshot,
   NavScopeIdentity,
   NotificationNavigationIntent,
   PluginFocusIntent,
@@ -249,6 +250,13 @@ const bridge: ElectronBridge = {
       ipcRenderer.invoke(IPC_CHANNELS.desktopPrepareSpace, { homeId }) as Promise<{
         readonly homeId: string;
       }>,
+    ensureSpaceReady: (homeId) =>
+      ipcRenderer.invoke(IPC_CHANNELS.desktopEnsureSpaceReady, { homeId }) as Promise<{
+        readonly homeId: string;
+        readonly ready: boolean;
+      }>,
+    readMainFleet: () =>
+      ipcRenderer.invoke(IPC_CHANNELS.desktopReadMainFleet) as Promise<MainFleetSnapshot>,
     openSpace: (homeId) =>
       ipcRenderer.invoke(IPC_CHANNELS.desktopOpenSpace, { homeId }) as Promise<void>,
     openRemoteSpace: (connectionId) =>

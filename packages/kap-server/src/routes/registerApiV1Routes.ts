@@ -75,6 +75,7 @@ import { registerShutdownRoutes } from './shutdown';
 import { registerDesktopLifecycleRoutes } from './desktopLifecycle';
 import { registerDesktopSshRoutes } from './desktopSsh';
 import { registerDesktopSpacesRoutes } from './desktopSpaces';
+import { registerLocalHomesRoutes } from './localHomes';
 import { DesktopSshProfileStore, defaultDesktopSshProfilePath } from '../services/desktopSsh/profileStore';
 import { DesktopSshTunnelManager } from '../services/desktopSsh/tunnelManager';
 import { PluginFocusPoller } from '../services/pluginFocus/pluginFocusPoller';
@@ -187,6 +188,7 @@ export async function registerApiV1Routes(
     await desktopFocusPoller.stop().catch(() => undefined);
     await desktopTunnels.shutdown().catch(() => undefined);
   });
+  registerLocalHomesRoutes(app as unknown as FastifyInstance, core);
   await app.register(
     async (apiV1) => {
       registerHealthRoute(apiV1);
