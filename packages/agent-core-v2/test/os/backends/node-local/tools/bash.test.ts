@@ -1855,8 +1855,12 @@ describe('BashTool background mode', () => {
 
     defaultSteer.abort(new Error('new input'));
     const defaultQueuedResult = await defaultQueuedRun;
-    expect(defaultQueuedResult.isError).toBeFalsy();
+    expect(defaultQueuedResult.isError).toBe(false);
     expect(String(defaultQueuedResult.output)).not.toContain('New input arrived before this command started');
+    expect(String(defaultQueuedResult.output)).toContain('New input ended this foreground wait');
+    if (defaultQueuedResult.isError !== true) {
+      expect(defaultQueuedResult.allowsTurnEndWithSendMessage).toBeUndefined();
+    }
     expect(defaultSpawnCount).toBe(maxSlots + 1);
 
     detachedHolder.finish(0);
@@ -2806,5 +2810,43 @@ describe('orphan grandchild cleanup after early root exit (process-task.ts:122)'
     resolveLateSpawn(lateProc);
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(lateProc.kill).toHaveBeenCalled();
+  });
+
+  it('does not collapse subagent spawn budget to 1ms when foregroundStartedAt already elapsed before spawn', async () => {
+    const subagentScope: IAgentScopeContext = {
+      _serviceBrand: undefined,
+      agentId: 'child-late-spawn',
+      parentAgentId: 'main',
+      scope: (sub?: string) => (sub ? `agent/child-late-spawn/${sub}` : 'agent/child-late-spawn'),
+    };
+    const delayedProc = processWithOutput({ stdout: 'spawned-ok\n', exitCode: 0 });
+    const delayedSpawn = vi.fn(
+      async () => {
+        await new Promise((resolve) => setTimeout(resolve, 35));
+        return delayedProc;
+      },
+    );
+    const { runner } = createTestRunner(delayedSpawn);
+    const tool = bashTool(
+      runner,
+      posixEnv,
+      createTestCtx('/tmp'),
+      createFakeTaskService().service,
+      stubToolPolicy(),
+      stubConfig(),
+      { scope: subagentScope },
+    );
+
+    const resolved = tool.resolveExecution({ command: 'echo ok', timeout: 5 });
+    const execution = isPromiseLike(resolved) ? await resolved : resolved;
+    if (execution.isError === true) throw new Error(String(execution.output));
+    const result = await execution.execute({
+      turnId: 0,
+      toolCallId: 'call_bash_late_spawn',
+      signal: new AbortController().signal,
+      foregroundStartedAt: Date.now() - 65_000,
+    } as ExecutableToolContext);
+    expect(result.isError).not.toBe(true);
+    expect(result.output).toContain('spawned-ok');
   });
 });

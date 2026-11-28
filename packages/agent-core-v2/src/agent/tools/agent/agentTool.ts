@@ -1099,6 +1099,7 @@ export class SubagentTool implements ISubagentTool {
           detachTimeoutMode: 'total_budget',
           autoBackgroundOnTimeout: !startDetached && allowBackground,
           signal: startDetached ? undefined : context.taskOwnerSignal ?? signal,
+          steerSignal: startDetached ? undefined : (this.isMainCaller || allowBackground ? context.steerSignal : undefined),
         };
         taskId = this.tasks.registerTask(
           new SubagentTask(

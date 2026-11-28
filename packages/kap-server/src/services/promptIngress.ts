@@ -64,6 +64,7 @@ export interface PromptIngressExecution {
   readonly steerTarget?: { readonly turnId?: number; readonly promptId?: string };
   onRestoreProgress(progress: RestoreProgress): void;
   beforeSubmit(): Promise<void>;
+  onSteerHandedOff?(): void;
 }
 interface Consumer {
   submit(sessionId: string, execution: PromptIngressExecution): Promise<PromptIngressResult>;
@@ -85,6 +86,7 @@ export class PromptIngress {
   private readonly stateMetaFlights = new Map<string, Promise<CachedSessionStateMeta | undefined>>();
   private readonly mutexes = new Map<string, Promise<void>>();
   private readonly publishedPageKeys = new Set<string>();
+  private readonly preemptReleases = new Map<string, () => void>();
   private closed = false;
   private outboxFlight?: Promise<void>;
   private rerunOutbox = false;
@@ -362,17 +364,39 @@ export class PromptIngress {
     return entry.agentId === 'main' ? projected : { ...projected, agent_id: entry.agentId };
   }
 
-  submit(sessionId: string, body: PromptSubmission, fingerprint: string, steerTarget?: PromptIngressExecution['steerTarget']): Promise<PromptIngressItem> {
-    return this.core.accessor.get(IWorkAdmissionService).run('durable-prompt', () => this.submitAdmitted(sessionId, body, fingerprint, steerTarget));
+  private registerPreemptRelease(progressKey: string, release: () => void): void {
+    const existing = this.preemptReleases.get(progressKey);
+    if (existing === undefined) {
+      this.preemptReleases.set(progressKey, release);
+      return;
+    }
+    this.preemptReleases.set(progressKey, () => {
+      existing();
+      release();
+    });
   }
 
-  private async submitAdmitted(sessionId: string, body: PromptSubmission, fingerprint: string, steerTarget?: PromptIngressExecution['steerTarget'], waitingSwitch = false): Promise<PromptIngressItem> {
+  private releasePreempt(progressKey: string): void {
+    const release = this.preemptReleases.get(progressKey);
+    if (release === undefined) return;
+    this.preemptReleases.delete(progressKey);
+    release();
+  }
+
+  submit(sessionId: string, body: PromptSubmission, fingerprint: string, steerTarget?: PromptIngressExecution['steerTarget'], onPreemptSettled?: () => void): Promise<PromptIngressItem> {
+    return this.core.accessor.get(IWorkAdmissionService).run('durable-prompt', () => this.submitAdmitted(sessionId, body, fingerprint, steerTarget, false, onPreemptSettled));
+  }
+
+  private async submitAdmitted(sessionId: string, body: PromptSubmission, fingerprint: string, steerTarget?: PromptIngressExecution['steerTarget'], waitingSwitch = false, onPreemptSettled?: () => void): Promise<PromptIngressItem> {
+    let preemptRegistered = false;
+    try {
     if (this.closed) throw new Error2(ErrorCodes.REQUEST_INVALID, 'The server is stopping. Retry this request after reconnecting.');
     if (body.prompt_id === undefined || body.prompt_id.length > 256) throw new Error2(ErrorCodes.REQUEST_INVALID, 'Durable admission requires a prompt_id of 1–256 characters.');
     if (body.content.every(part => part.type === 'text' && part.text.trim() === '')) throw new Error2(ErrorCodes.REQUEST_INVALID, 'A prompt must contain text or an attachment.');
     const agentId = body.agent_id ?? 'main';
     const target = await this.target(sessionId, agentId);
     const key = this.key(agentId, body.prompt_id);
+    const progressKey = `${target.scope}/${key}`;
     const existing = await this.read(target, key);
     if (existing !== undefined) {
       if (existing.fingerprint !== fingerprint) throw new Error2(ErrorCodes.PROMPT_ID_CONFLICT, 'This prompt_id already belongs to another request.');
@@ -387,7 +411,13 @@ export class PromptIngress {
         if (waitingSwitch && current.admission === 'waiting_switch') await this.registerSwitchEntry(target, key);
         return current;
       });
-      if (recovered.owner === this.owner && recovered.admission === 'restoring' && !waitingSwitch) this.schedule(target, recovered);
+      if (recovered.owner === this.owner && recovered.admission === 'restoring' && !waitingSwitch) {
+        if (onPreemptSettled !== undefined) {
+          this.registerPreemptRelease(progressKey, onPreemptSettled);
+          preemptRegistered = true;
+        }
+        this.schedule(target, recovered);
+      }
       if (recovered.admission === 'waiting_switch' && this.core.accessor.get(IWorkAdmissionService).state().operationId === undefined) this.start();
       return this.item(target, recovered);
     }
@@ -436,9 +466,18 @@ export class PromptIngress {
         return created;
       });
     });
-    if (entry.owner === this.owner && entry.admission === 'restoring') this.schedule(target, entry);
+    if (entry.owner === this.owner && entry.admission === 'restoring') {
+      if (onPreemptSettled !== undefined) {
+        this.registerPreemptRelease(progressKey, onPreemptSettled);
+        preemptRegistered = true;
+      }
+      this.schedule(target, entry);
+    }
     if (entry.admission === 'waiting_switch' && this.core.accessor.get(IWorkAdmissionService).state().operationId === undefined) this.start();
     return this.item(target, entry, true, entry.owner === this.owner && entry.result === undefined ? savedPayload : undefined);
+    } finally {
+      if (!preemptRegistered) onPreemptSettled?.();
+    }
   }
 
   async lookup(sessionId: string, agentId: string, promptId: string): Promise<PromptIngressItem | undefined> {
@@ -758,6 +797,7 @@ export class PromptIngress {
         let registerUnsettledSubmit: (() => void) | undefined;
         const rawSubmitFlight = withRestorePriority('interactive', () => this.consumer.submit(target.sessionId, { body: payload, fingerprint: entry.fingerprint, files: this.files(target), signal: controller.signal,
           steerTarget: entry.steerTarget,
+          onSteerHandedOff: () => this.releasePreempt(progressKey),
           onRestoreProgress: progress => {
             if (controller.signal.aborted) return;
             const previous = this.progress.get(progressKey);
@@ -878,11 +918,16 @@ export class PromptIngress {
           }
         }
       }
-    } finally { await lease.release(); }
+    } finally {
+      this.releasePreempt(`${target.scope}/${key}`);
+      await lease.release();
+    }
   }
 
   async close(): Promise<void> {
     this.closed = true;
+    for (const release of [...this.preemptReleases.values()]) release();
+    this.preemptReleases.clear();
     this.closeController.abort(new Error('Server stopped during prompt admission'));
     this.admissionListener.dispose();
     await this.outboxFlight;

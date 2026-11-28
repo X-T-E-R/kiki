@@ -199,7 +199,7 @@ export class AgentPlanService extends Service implements IAgentPlanService {
     void this.dispatcher.dispatch(new PlanSetGate({ gate }));
   }
 
-  private get isActive(): boolean {
+  get isActive(): boolean {
     return this.agentState.get(planKey).active;
   }
 

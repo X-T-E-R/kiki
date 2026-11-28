@@ -1,6 +1,6 @@
 import type { PublicError, SearchInput, SearchRunSyncEnvelope } from '@nb-corp/nb-search';
 import { parseNativeSearchInput, nativeSearchParameters } from '#/app/nbSearch/nativeInput';
-import { renderNativeEnvelope } from '#/app/nbSearch/nativeOutput';
+import { hasUsablePartialSearchOutput, renderNativeEnvelope } from '#/app/nbSearch/nativeOutput';
 import { isAbortError } from '#/_base/utils/abort';
 import { sliceUtf16 } from '#/_base/text/utf16';
 
@@ -120,6 +120,16 @@ function renderSearchResult(envelope: SearchRunSyncEnvelope): ExecutableToolResu
   if (envelope.output.results.length === 0) {
     return { isError: true, output: detail };
   }
+  if (envelope.status === 'partial' && hasUsablePartialSearchOutput(envelope.output)) {
+    const warning = detail.startsWith('Search completed partially')
+      ? detail
+      : `Search completed partially; the results above may be incomplete (${detail})`;
+    builder.write(`Warning: ${warning}\n`);
+    builder.write(
+      'When you rely on a result in your answer, cite it inline as a markdown link, e.g. [title](url).',
+    );
+    return builder.ok();
+  }
   return builder.error(detail);
 }
 
@@ -158,7 +168,15 @@ function renderTypedSearchResult(envelope: SearchRunSyncEnvelope): ExecutableToo
   if (envelope.status === 'succeeded') {
     return builder.ok();
   }
-  return builder.error(classifySearchFailure(envelope.error, envelope.status));
+  const detail = classifySearchFailure(envelope.error, envelope.status);
+  if (envelope.status === 'partial' && hasUsablePartialSearchOutput(output)) {
+    const warning = detail.startsWith('Search completed partially')
+      ? detail
+      : `Search completed partially; the results above may be incomplete (${detail})`;
+    builder.write(`\n\nWarning: ${warning}`);
+    return builder.ok();
+  }
+  return builder.error(detail);
 }
 
 function typedSources(data: unknown): Array<{ url: string; title?: string }> {

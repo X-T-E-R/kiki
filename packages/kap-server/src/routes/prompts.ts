@@ -21,6 +21,8 @@ import {
   workspacePersistenceScope,
   IAgentLifecycleService,
   IAgentLoopService,
+  IAgentPermissionModeService,
+  IAgentPlanService,
   IAgentTaskService,
   IAgentProfileService,
   IAgentToolPolicyService,
@@ -788,7 +790,13 @@ export function registerPromptsRoutes(app: PromptRouteHost, core: Scope, transcr
         }
         if (req.body.admission === 'durable' && ingressExecution === undefined) {
           const body = { ...req.body, admission: undefined };
-          sendResult(await ingress.submit(session_id, body, promptPayloadFingerprint(body), steerTarget));
+          const releasePreempt = preemptLiveDurableSteer(core, live, liveAgent, req.body, steerTarget);
+          try {
+            sendResult(await ingress.submit(session_id, body, promptPayloadFingerprint(body), steerTarget, releasePreempt));
+          } catch (error) {
+            releasePreempt?.();
+            throw error;
+          }
           return;
         }
         lease = await phase('prompt_acquire', () => acquireSessionOperation(core, session_id, 'operation', signal, { priority: 'interactive' }));
@@ -1027,7 +1035,10 @@ export function registerPromptsRoutes(app: PromptRouteHost, core: Scope, transcr
           }
           if (req.body.delivery_mode !== 'steer') return result;
           const native = nativeSteerState(resolved.prompt, result.prompt_id);
-          if (native !== undefined) return projectNativeSteer(result, native);
+          if (native !== undefined) {
+            ingressExecution?.onSteerHandedOff?.();
+            return projectNativeSteer(result, native);
+          }
           const queue = resolved.prompt.list();
           const pending = queue.pending.find(item => item.id === result.prompt_id);
           if (pending === undefined) {
@@ -1368,6 +1379,43 @@ export function registerPromptsRoutes(app: PromptRouteHost, core: Scope, transcr
     },
   );
   app.post(abortTurnRoute.path, abortTurnRoute.options, abortTurnRoute.handler as Parameters<PromptRouteHost['post']>[2]);
+}
+
+function preemptLiveDurableSteer(
+  core: Scope,
+  live: ISessionScopeHandle | undefined,
+  liveAgent: ReturnType<IAgentLifecycleService['get']>,
+  body: z.infer<typeof promptSubmissionSchema>,
+  steerTarget: PromptIngressExecution['steerTarget'],
+): (() => void) | undefined {
+  if (body.delivery_mode !== 'steer' || live === undefined || liveAgent === undefined || steerTarget?.turnId === undefined) return undefined;
+  if (live.accessor.get(ISessionContext).ephemeral) return undefined;
+  if (core.accessor.get(IWorkAdmissionService).state().operationId !== undefined) return undefined;
+  if (body.prompt_id === undefined || body.prompt_id.length > 256) return undefined;
+  if (body.content.every((part) => part.type === 'text' && part.text.trim() === '')) return undefined;
+  const loop = liveAgent.accessor.get(IAgentLoopService);
+  const loopStatus = loop.status();
+  if (loopStatus.executionPaused === true || loopStatus.activeTurnId !== steerTarget.turnId) return undefined;
+  if (liveAgent.accessor.get(IAgentPromptService).lookup(body.prompt_id) !== undefined) return undefined;
+  const profile = liveAgent.accessor.get(IAgentProfileService).data();
+  if ((profile.executorId ?? 'native') !== 'native') return undefined;
+  if (
+    body.execution !== undefined ||
+    body.after_model_switch !== undefined ||
+    body.model_switch_mode !== undefined ||
+    (body.profile !== undefined && body.profile !== profile.profileName) ||
+    (body.model !== undefined && body.model !== profile.modelAlias) ||
+    (body.thinking !== undefined && (body.thinking === null || body.thinking !== profile.thinkingLevel)) ||
+    (body.permission_mode !== undefined && body.permission_mode !== liveAgent.accessor.get(IAgentPermissionModeService).mode) ||
+    (body.plan_gate !== undefined && body.plan_gate !== liveAgent.accessor.get(IAgentPlanService).planGate) ||
+    (body.plan_mode !== undefined && body.plan_mode !== liveAgent.accessor.get(IAgentPlanService).isActive) ||
+    body.goal_objective !== undefined ||
+    body.goal_control !== undefined ||
+    body.persona_greeting_reply === true
+  ) {
+    return undefined;
+  }
+  return loop.preemptForegroundForInput?.(steerTarget.turnId, 10_000);
 }
 
 function projectPromptList(snapshot: PromptQueueSnapshot) {

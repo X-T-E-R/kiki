@@ -2,7 +2,7 @@ import { Jimp } from 'jimp';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { deferred } from '../../deferred';
 import { runAgentTurn } from '#/session/subagent/runAgentTurn';
-import { userCancellationReason } from '#/_base/utils/abort';
+import { abortable, userCancellationReason } from '#/_base/utils/abort';
 import { resetUnexpectedErrorHandler, setUnexpectedErrorHandler } from '#/_base/errors/unexpectedError';
 
 import { Readable } from 'node:stream';
@@ -1560,7 +1560,12 @@ describe('AgentPromptService', () => {
       ['ordinary-first', undefined], ['existing-now', 'accepted'], ['new-now', 'accepted'], ['ordinary-last', undefined],
     ]);
     prompt.resumeRecoveredQueue();
-    for (const id of ['existing-now', 'new-now', 'ordinary-first', 'ordinary-last']) {
+    await vi.waitFor(() => expect(prompt.list().active?.id).toBe('existing-now'));
+    expect(prompt.list().pending.map(item => item.id)).toEqual(['ordinary-first', 'ordinary-last']);
+    loop.drainNextBatch(context);
+    expect(prompt.lookup('new-now')).toMatchObject({ phase: 'launched', steered: true, turnId: 0 });
+    loop.settleActive();
+    for (const id of ['ordinary-first', 'ordinary-last']) {
       await vi.waitFor(() => expect(prompt.list().active?.id).toBe(id));
       loop.drainNextBatch(context);
       loop.settleActive();
@@ -4017,5 +4022,274 @@ describe('AgentPromptService', () => {
     await expect(prompt.abortDurably('restored-durably-3')).rejects.toThrow('disk flush failed');
     expect(prompt.lookup('restored-durably-3')?.phase).toBe('terminal');
     expect(prompt.lookup('restored-durably-3')?.terminal?.state).toBe('cancelled');
+  });
+
+  it('admits all pending Send now prompts together in FIFO order when Stop cancels the active turn while keeping ordinary queued prompts separate', async () => {
+    const local = createTestAgent(permissionModeServices('manual'));
+    const firstEntered = deferred<void>();
+    const releaseFirst = deferred<void>();
+    const secondEntered = deferred<void>();
+    const releaseSecond = deferred<void>();
+    const thirdEntered = deferred<void>();
+    const releaseThird = deferred<void>();
+    local.get(IAgentProfileService).update({ activeToolNames: [] });
+    local.get(IAgentLoopService).hooks.onWillBeginStep.register('hold-turns', async (ctx, next) => {
+      if (ctx.turnId === 0) {
+        firstEntered.resolve();
+        await abortable(releaseFirst.promise, ctx.signal);
+      } else if (ctx.turnId === 1) {
+        secondEntered.resolve();
+        await abortable(releaseSecond.promise, ctx.signal);
+      } else if (ctx.turnId === 2) {
+        thirdEntered.resolve();
+        await abortable(releaseThird.promise, ctx.signal);
+      }
+      await next();
+    });
+    local.mockNextResponse({ type: 'text', text: 'first reply' });
+    local.mockNextResponse({ type: 'text', text: 'merged send-now reply' });
+    local.mockNextResponse({ type: 'text', text: 'ordinary reply' });
+    const startedPromptIds: string[] = [];
+    const steeredEvents: PromptSteered[] = [];
+    local.get(IEventBus).subscribe(PromptStarted, event => startedPromptIds.push(event.promptId));
+    local.get(IEventBus).subscribe(PromptSteered, event => steeredEvents.push(event));
+    try {
+      const prompts = local.get(IAgentPromptService);
+      const active = await prompts.enqueue({ id: 'active-turn', message: message('initial work') });
+      await firstEntered.promise;
+      const activeTurn = await active.launched;
+      expect(activeTurn?.id).toBe(0);
+
+      const ordinary = await prompts.enqueue({ id: 'ordinary-queued', userMessageId: 'msg-ordinary', message: message('after turn') });
+      const attachment: ContentPart = { type: 'image_url', imageUrl: { url: 'https://example.test/second.png' } };
+      const now1 = await prompts.enqueue({
+        id: 'now-1',
+        userMessageId: 'msg-now-1',
+        message: message('first send now'),
+        nativeSteer: { turnId: activeTurn!.id },
+        waitForLaunch: false,
+      });
+      const now2 = await prompts.enqueue({
+        id: 'now-2',
+        userMessageId: 'msg-now-2',
+        message: { ...message('second send now'), content: [...message('second send now').content, attachment] },
+        nativeSteer: { turnId: activeTurn!.id },
+        waitForLaunch: false,
+      });
+      expect(now1.state).toBe('pending');
+      expect(now2.state).toBe('pending');
+
+      expect(prompts.abort(active.id)).toBe(true);
+      expect((await active.completion).state).toBe('cancelled');
+
+      await secondEntered.promise;
+      const continuationTurn1 = await now1.launched;
+      const continuationTurn2 = await now2.launched;
+      expect(continuationTurn1?.id).toBe(1);
+      expect(continuationTurn2?.id).toBe(1);
+      expect(now1.state).toBe('running');
+      expect(now2.state).toBe('steered');
+      expect(ordinary.state).toBe('pending');
+      expect(prompts.list().active?.id).toBe('now-1');
+      expect(prompts.list().pending.map(item => item.id)).toEqual(['ordinary-queued']);
+
+      releaseSecond.resolve();
+      await expect(now1.completion).resolves.toMatchObject({ state: 'completed' });
+      await expect(now2.completion).resolves.toMatchObject({ state: 'completed' });
+
+      await thirdEntered.promise;
+      expect((await ordinary.launched)?.id).toBe(2);
+      releaseThird.resolve();
+      await expect(ordinary.completion).resolves.toMatchObject({ state: 'completed' });
+
+      expect(local.llmCalls).toHaveLength(2);
+      const mergedUserMessages = local.llmCalls[0]!.history.filter(entry => entry.role === 'user');
+      const mergedText = JSON.stringify(mergedUserMessages.map(entry => entry.content));
+      expect(mergedText).toContain('first send now');
+      expect(mergedText).toContain('second send now');
+      expect(mergedText).not.toContain('after turn');
+      expect(mergedText.indexOf('first send now')).toBeLessThan(mergedText.indexOf('second send now'));
+
+      const contextUserMessages = local.get(IAgentContextMemoryService).get().filter(entry => entry.role === 'user' && entry.origin?.kind === 'user');
+      expect(contextUserMessages.map(entry => entry.id)).toEqual(['active-turn', 'msg-now-1', 'msg-now-2', 'msg-ordinary']);
+      expect(contextUserMessages.find(entry => entry.id === 'msg-now-2')?.content).toContainEqual(attachment);
+      expect(startedPromptIds).toEqual(['active-turn', 'now-1', 'ordinary-queued']);
+      expect(steeredEvents).toEqual([expect.objectContaining({ activePromptId: 'now-1', promptIds: ['now-2'] })]);
+      expect(prompts.lookup('now-1')).toMatchObject({ phase: 'terminal', turnId: 1, terminal: { state: 'completed' } });
+      expect(prompts.lookup('now-2')).toMatchObject({ phase: 'terminal', turnId: 1, steered: true, terminal: { state: 'completed' } });
+    } finally {
+      releaseFirst.resolve();
+      releaseSecond.resolve();
+      releaseThird.resolve();
+      await local.dispose();
+    }
+  });
+
+  it('preserves Send now click order after Stop and stops batching at an incompatible execution binding', async () => {
+    const { prompt, context, loop } = harness({ manualTurnResult: true });
+    const active = await prompt.enqueue({ id: 'active', message: message('active') });
+    loop.drainNextBatch(context);
+    const turnId = (await active.launched)!.id;
+    const q1 = await prompt.enqueue({ id: 'q1', userMessageId: 'u1', message: message('q1') });
+    const q2 = await prompt.enqueue({ id: 'q2', userMessageId: 'u2', message: message('q2'), execution: { model: 'other-model' } });
+    const q3 = await prompt.enqueue({ id: 'q3', userMessageId: 'u3', message: message('q3') });
+
+    const boundaryGate = deferred<never>();
+    const boundarySpy = vi.spyOn(loop, 'atStepBoundary').mockImplementation(() => boundaryGate.promise);
+    await prompt.acceptSteer([q3.id], turnId);
+    await vi.waitFor(() => expect(boundarySpy).toHaveBeenCalledTimes(1));
+    await prompt.acceptSteer([q1.id], turnId);
+    await prompt.acceptSteer([q2.id], turnId);
+
+    boundarySpy.mockRestore();
+    loop.settleActive({ type: 'cancelled', steps: 1, reason: new Error('User stopped') });
+    const abortErr = new Error('User stopped');
+    abortErr.name = 'AbortError';
+    boundaryGate.reject(abortErr);
+    await active.completion;
+
+    const t1 = await q3.launched;
+    expect(await q1.launched).toBe(t1);
+    expect(q3.state).toBe('running');
+    expect(q1.state).toBe('steered');
+    expect(q2.state).toBe('pending');
+    expect(prompt.list().pending.map(item => item.id)).toEqual(['q2']);
+    loop.drainNextBatch(context);
+    expect(context.get().slice(-2).map(entry => entry.id)).toEqual(['u3', 'u1']);
+
+    loop.settleActive();
+    await Promise.all([q3.completion, q1.completion]);
+    const t2 = await q2.launched;
+    expect(t2).not.toBe(t1);
+    loop.drainNextBatch(context);
+    expect(context.get().at(-1)?.id).toBe('u2');
+    loop.settleActive();
+    await q2.completion;
+  });
+
+  it('admits a late Send now targeting the stopped turn while the continuation batch is launching and survives secondary cancellation before commit', async () => {
+    const { prompt, context, loop } = harness({ manualTurnResult: true });
+    const active = await prompt.enqueue({ id: 'active', message: message('active') });
+    loop.drainNextBatch(context);
+    const turn0 = (await active.launched)!.id;
+
+    const boundaryGate = deferred<never>();
+    const boundarySpy = vi.spyOn(loop, 'atStepBoundary').mockImplementationOnce(() => boundaryGate.promise);
+    const now1 = await prompt.enqueue({ id: 'now-1', userMessageId: 'msg-1', message: message('first now') });
+    await prompt.acceptSteer([now1.id], turn0);
+    await vi.waitFor(() => expect(boundarySpy).toHaveBeenCalledTimes(1));
+
+    const hookEntered = deferred<void>();
+    const releaseHook = deferred<void>();
+    let holdOnce = true;
+    prompt.hooks.onBeforeSubmitPrompt.register('hold-continuation-launch', async (_ctx, next) => {
+      if (holdOnce) {
+        holdOnce = false;
+        hookEntered.resolve();
+        await releaseHook.promise;
+      }
+      await next();
+    });
+
+    loop.settleActive({ type: 'cancelled', steps: 1, reason: new Error('User stopped') });
+    const abortErr = new Error('User stopped');
+    abortErr.name = 'AbortError';
+    boundaryGate.reject(abortErr);
+    await active.completion;
+
+    await hookEntered.promise;
+    expect(prompt.list().launching?.id).toBe('now-1');
+    const now2 = await prompt.enqueue({
+      id: 'now-2',
+      userMessageId: 'msg-2',
+      message: message('late second now'),
+      nativeSteer: { turnId: turn0 },
+      waitForLaunch: false,
+    });
+    expect(now2.state).toBe('pending');
+
+    releaseHook.resolve();
+    const turn1 = await now1.launched;
+    expect(turn1).toBeDefined();
+    await vi.waitFor(() => expect(now2.state).toBe('steered'));
+    expect(await now2.launched).toBe(turn1);
+    loop.drainNextBatch(context);
+    expect(context.get().slice(-2).map(entry => entry.id)).toEqual(['msg-1', 'msg-2']);
+
+    const cancelGate = deferred<void>();
+    let holdCancelHook = true;
+    prompt.hooks.onBeforeSubmitPrompt.register('hold-cancel-batch', async (_ctx, next) => {
+      if (holdCancelHook) {
+        holdCancelHook = false;
+        cancelGate.resolve();
+        await Promise.resolve();
+      }
+      await next();
+    });
+    const boundaryGate2 = deferred<never>();
+    vi.spyOn(loop, 'atStepBoundary').mockImplementationOnce(() => boundaryGate2.promise);
+    const keep = await prompt.enqueue({ id: 'keep-now', userMessageId: 'msg-keep', message: message('keep') });
+    const drop = await prompt.enqueue({ id: 'drop-now', userMessageId: 'msg-drop', message: message('drop') });
+    await prompt.acceptSteer([keep.id], turn1!.id);
+    await prompt.acceptSteer([drop.id], turn1!.id);
+    loop.settleActive({ type: 'cancelled', steps: 1, reason: new Error('User stopped') });
+    boundaryGate2.reject(abortErr);
+    await Promise.all([now1.completion, now2.completion]);
+
+    await cancelGate.promise;
+    expect(prompt.abort(drop.id)).toBe(true);
+    expect((await drop.completion).state).toBe('cancelled');
+    const turn2 = await keep.launched;
+    expect(turn2).toBeDefined();
+    loop.drainNextBatch(context);
+    expect(context.get().at(-1)?.id).toBe('msg-keep');
+    loop.settleActive();
+    await expect(keep.completion).resolves.toMatchObject({ state: 'completed' });
+  });
+
+  it('preempts the active native turn immediately on acceptSteer before durable commit finishes, while skipping preemption on binding changes', async () => {
+    const { prompt, context, loop, dispatcher } = harness({ manualTurnResult: true });
+    const active = await prompt.enqueue({ id: 'active-fg', message: message('active') });
+    loop.drainNextBatch(context);
+    const turnId = (await active.launched)!.id;
+
+    const releaseSpy = vi.fn();
+    const preemptSpy = vi.fn(() => releaseSpy);
+    (loop as { preemptForegroundForInput?: (id: number) => () => void }).preemptForegroundForInput = preemptSpy;
+
+    const commitEntered = deferred<void>();
+    const releaseCommit = deferred<void>();
+    const originalDispatchDurably = dispatcher.dispatchDurably.bind(dispatcher);
+    vi.spyOn(dispatcher, 'dispatchDurably').mockImplementationOnce(async (event) => {
+      commitEntered.resolve();
+      await releaseCommit.promise;
+      return originalDispatchDurably(event);
+    });
+    const boundarySpy = vi.spyOn(loop, 'atStepBoundary');
+
+    const queued = await prompt.enqueue({ id: 'queued-steer-now', userMessageId: 'msg-steer-now', message: message('steer now') });
+    const accepted = prompt.acceptSteer([queued.id], turnId);
+    await commitEntered.promise;
+    expect(preemptSpy).toHaveBeenCalledTimes(1);
+    expect(preemptSpy).toHaveBeenCalledWith(turnId);
+    expect(releaseSpy).not.toHaveBeenCalled();
+
+    releaseCommit.resolve();
+    await accepted;
+    await vi.waitFor(() => {
+      expect(boundarySpy).toHaveBeenCalledTimes(1);
+      expect(releaseSpy).toHaveBeenCalledTimes(1);
+      expect(queued.state).toBe('steered');
+    });
+
+    const changed = await prompt.enqueue({
+      id: 'queued-binding-change',
+      message: message('changed binding'),
+      execution: { permissionMode: 'yolo' },
+    });
+    await prompt.acceptSteer([changed.id], turnId);
+    await Promise.resolve();
+    expect(preemptSpy).toHaveBeenCalledTimes(1);
+    expect(changed.state).toBe('pending');
   });
 });

@@ -3425,6 +3425,56 @@ describe('aborted step tool execution', () => {
       await ctx.dispose();
     }
   });
+
+  it('preempts foreground waits immediately via preemptForegroundForInput and holds the step boundary until the steer callback is registered and released', async () => {
+    const ctx = createTestAgent(permissionModeServices('yolo'));
+    try {
+      const toolStarted = deferred();
+      const observedEvents: string[] = [];
+      const probe: ExecutableTool = {
+        name: 'ForegroundPreemptHoldProbe',
+        foregroundPolicy: 'steerable_wait',
+        description: 'Releases immediately when steered.',
+        parameters: { type: 'object', properties: {}, additionalProperties: false },
+        resolveExecution: () => ({
+          approvalRule: 'ForegroundPreemptHoldProbe',
+          accesses: [],
+          execute: async ({ steerSignal }) => {
+            toolStarted.resolve();
+            if (!steerSignal?.aborted) {
+              await new Promise<void>((resolve) => {
+                steerSignal?.addEventListener('abort', () => resolve(), { once: true });
+              });
+            }
+            observedEvents.push('tool_released');
+            return { output: 'released on steer' };
+          },
+        }),
+      };
+      ctx.get(IAgentProfileService).update({ activeToolNames: ['ForegroundPreemptHoldProbe'] });
+      ctx.get(IAgentToolRegistryService).register(probe);
+      ctx.mockNextResponse({ type: 'function', id: 'call-hold', name: 'ForegroundPreemptHoldProbe', arguments: '{}' });
+      ctx.mockNextResponse({ type: 'text', text: 'step two after preempt handoff' });
+
+      const loopService = ctx.get(IAgentLoopService);
+      const { turn } = await loopService.enqueue(nextTurnMessage('start preempt hold probe')).assigned;
+      await toolStarted.promise;
+
+      const releaseHold = loopService.preemptForegroundForInput!(turn.id);
+      await vi.waitFor(() => expect(observedEvents).toEqual(['tool_released']));
+
+      const boundaryDone = loopService.atStepBoundary(async () => {
+        observedEvents.push('steer_boundary');
+      });
+      releaseHold();
+
+      await boundaryDone;
+      await expect(turn.result).resolves.toMatchObject({ type: 'completed', steps: 2 });
+      expect(observedEvents).toEqual(['tool_released', 'steer_boundary']);
+    } finally {
+      await ctx.dispose();
+    }
+  });
 });
 
 function nextTurnMessage(text: string): MessageStepRequest {

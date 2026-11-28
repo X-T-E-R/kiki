@@ -1550,16 +1550,88 @@ describe('nb-search tool adapters', () => {
     expect(result).toMatchObject({ isError: false, output: 'No search results found.' });
   });
 
-  it('keeps partial results and marks them incomplete', async () => {
+  it('keeps partial results with warnings without failing when results are non-empty', async () => {
     service.search = vi.fn().mockResolvedValue(searchEnvelope('partial'));
     const result = await execute(
       ix.get(IWebSearchTool).resolveExecution({ query: 'example query' }),
       new AbortController().signal,
     );
 
-    expect(result.isError).toBe(true);
+    expect(result.isError).toBe(false);
     expect(result.output).toContain('Title: Example');
     expect(result.output).toContain('Search completed partially');
+  });
+
+  it('marks partial search results as error when zero usable results were returned', async () => {
+    const emptyPartial = searchEnvelope('partial');
+    if (emptyPartial.output?.channel !== 'results') throw new Error('expected results output');
+    emptyPartial.output.results = [];
+    service.search = vi.fn().mockResolvedValue(emptyPartial);
+    const result = await execute(
+      ix.get(IWebSearchTool).resolveExecution({ query: 'example query' }),
+      new AbortController().signal,
+    );
+
+    expect(result.isError).toBe(true);
+    expect(result.output).toContain('Search completed partially');
+  });
+
+  it('treats multi-lane partial WebSearch envelopes with usable results as non-error while preserving warnings', async () => {
+    const partialWithResults = searchEnvelope('partial');
+    if (partialWithResults.output?.channel !== 'results') throw new Error('expected results output');
+    partialWithResults.output.lanes = ['exa.search', 'github.repositories'];
+    partialWithResults.output.lane_outcomes = [
+      { lane: 'exa.search', state: 'succeeded', ok: true, duration_ms: 120, result_count: 1, warnings: [] },
+      {
+        lane: 'github.repositories',
+        state: 'failed',
+        ok: false,
+        duration_ms: 80,
+        result_count: 0,
+        warnings: [],
+        error: { code: 'PROVIDER_RATE_LIMIT', message: 'GitHub rate limit hit', retryable: true },
+      },
+    ];
+    service.search = vi.fn().mockResolvedValue(partialWithResults);
+
+    const usable = await execute(
+      ix.get(IWebSearchTool).resolveExecution({ query: ['query one', 'query two'], preset: 'code-and-docs' }),
+      new AbortController().signal,
+    );
+    expect(usable.isError).toBe(false);
+    expect(usable.output).toContain('"status": "partial"');
+    expect(usable.output).toContain('GitHub rate limit hit');
+
+    const emptyMultiLane = searchEnvelope('partial');
+    if (emptyMultiLane.output?.channel !== 'results') throw new Error('expected results output');
+    emptyMultiLane.output.results = [];
+    service.search = vi.fn().mockResolvedValue(emptyMultiLane);
+    const emptyPartial = await execute(
+      ix.get(IWebSearchTool).resolveExecution({ query: ['query one', 'query two'], preset: 'code-and-docs' }),
+      new AbortController().signal,
+    );
+    expect(emptyPartial.isError).toBe(true);
+
+    const emptyTypedPartial = typedSearchEnvelope('partial');
+    if (emptyTypedPartial.output?.channel !== 'typed') throw new Error('expected typed output');
+    emptyTypedPartial.output.data = {
+      library: { id: '/example/library', title: 'Example Library' },
+      content: '',
+      sources: [],
+    };
+    service.search = vi.fn().mockResolvedValue(emptyTypedPartial);
+    const emptyTypedEnvelopeResult = await execute(
+      ix.get(IWebSearchTool).resolveExecution({ query: ['example library'], lane: 'context7.docs' }),
+      new AbortController().signal,
+    );
+    expect(emptyTypedEnvelopeResult.isError).toBe(true);
+
+    service.search = vi.fn().mockResolvedValue(typedSearchEnvelope('partial'));
+    const usableTypedEnvelopeResult = await execute(
+      ix.get(IWebSearchTool).resolveExecution({ query: ['example library'], lane: 'context7.docs' }),
+      new AbortController().signal,
+    );
+    expect(usableTypedEnvelopeResult.isError).toBe(false);
   });
 
   it('renders a succeeded typed lane with schema, sources, content, and JSON', async () => {
@@ -1598,16 +1670,30 @@ describe('nb-search tool adapters', () => {
     expect(result.spill).toBeDefined();
   });
 
-  it('keeps typed partial data and marks it incomplete', async () => {
+  it('keeps typed partial data with warnings without failing when payload is usable', async () => {
     service.search = vi.fn().mockResolvedValue(typedSearchEnvelope('partial'));
     const result = await execute(
       ix.get(IWebSearchTool).resolveExecution({ query: 'example library' }),
       new AbortController().signal,
     );
 
-    expect(result.isError).toBe(true);
+    expect(result.isError).toBe(false);
     expect(result.output).toContain('Schema: nb-search.docs-context@1');
     expect(result.output).toContain('Search completed partially');
+
+    const emptyTyped = typedSearchEnvelope('partial');
+    if (emptyTyped.output?.channel !== 'typed') throw new Error('expected typed output');
+    emptyTyped.output.data = {
+      library: { id: '/example/library', title: 'Example Library' },
+      content: '   ',
+      sources: [],
+    };
+    service.search = vi.fn().mockResolvedValue(emptyTyped);
+    const emptyResult = await execute(
+      ix.get(IWebSearchTool).resolveExecution({ query: 'example library' }),
+      new AbortController().signal,
+    );
+    expect(emptyResult.isError).toBe(true);
   });
 
   it('uses the default fetch chain and preserves extracted output wording', async () => {

@@ -166,6 +166,7 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
   private quiescenceDepth = 0;
   private activeBoundary?: import('./loop').StepBoundary;
   private boundaryWake?: ReturnType<typeof createControlledPromise<void>>;
+  private readonly steerPreemptHolds = new Map<number, Set<{ readonly promise: Promise<void>; readonly release: () => void }>>();
   private readonly boundaryRequests: Array<{
     readonly turnId: number;
     readonly preemptForeground: boolean;
@@ -413,6 +414,7 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
     const reason = abortError('Agent loop disposed');
     for (const job of this.pendingTurns.slice()) this.cancel(job.turn.id, reason);
     this.activeTurnJob?.turn.cancel(reason);
+    this.releaseSteerPreemptHolds();
     for (const request of this.standaloneStepQueue.drain()) {
       request.abort();
       this.rejectAssignment(request, reason);
@@ -590,7 +592,60 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
     return result;
   }
 
+  preemptForegroundForInput(turnId: number, timeoutMs = 10_000): () => void {
+    if (this.disposing) return () => {};
+    const job = this.activeTurnJob;
+    if (job === undefined || job.turn.id !== turnId || job.controller.signal.aborted) return () => {};
+    let holds = this.steerPreemptHolds.get(turnId);
+    if (holds === undefined) {
+      holds = new Set();
+      this.steerPreemptHolds.set(turnId, holds);
+    }
+    const hold = createControlledPromise<void>();
+    let released = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const entry = {
+      promise: hold,
+      release: (): void => {
+        if (released) return;
+        released = true;
+        if (timer !== undefined) clearTimeout(timer);
+        const current = this.steerPreemptHolds.get(turnId);
+        current?.delete(entry);
+        if (current !== undefined && current.size === 0) this.steerPreemptHolds.delete(turnId);
+        hold.resolve();
+      },
+    };
+    holds.add(entry);
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => entry.release(), timeoutMs);
+      timer.unref?.();
+    }
+    job.steerController.abort(abortError('New input awaiting a model boundary'));
+    return entry.release;
+  }
+
+  private releaseSteerPreemptHolds(turnId?: number): void {
+    if (turnId === undefined) {
+      for (const holds of [...this.steerPreemptHolds.values()]) {
+        for (const entry of [...holds]) entry.release();
+      }
+      this.steerPreemptHolds.clear();
+      return;
+    }
+    const holds = this.steerPreemptHolds.get(turnId);
+    if (holds === undefined) return;
+    for (const entry of [...holds]) entry.release();
+    this.steerPreemptHolds.delete(turnId);
+  }
+
   private async runBoundaryRequests(turnId: number, signal: AbortSignal): Promise<void> {
+    while (true) {
+      const holds = this.steerPreemptHolds.get(turnId);
+      if (holds === undefined || holds.size === 0) break;
+      signal.throwIfAborted();
+      await abortable(Promise.all([...holds].map(entry => entry.promise)), signal);
+    }
     if (!this.boundaryRequests.some(request => request.turnId === turnId)) return;
     const boundary = { turnId };
     this.activeBoundary = boundary;
@@ -1055,6 +1110,7 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
     for (let index = this.boundaryRequests.length - 1; index >= 0; index--) {
       if (this.boundaryRequests[index]!.turnId === turn.id) this.boundaryRequests.splice(index, 1)[0]!.result.reject(reason);
     }
+    this.releaseSteerPreemptHolds(turn.id);
     this.lastTurnResult = result?.type ?? 'failed';
     job.durableResult.resolve(result ?? { type: 'failed', steps: 0, error: new Error2(ErrorCodes.INTERNAL, 'Turn ended without an execution result') });
     this.activeTurnJob = undefined;
@@ -1213,7 +1269,10 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
     }) ? phase : undefined;
     if (runtime.job !== undefined) {
       runtime.job.steerController = new AbortController();
-      if (this.boundaryRequests.some((request) => request.turnId === runtime.turnId && request.preemptForeground)) {
+      if (
+        this.boundaryRequests.some((request) => request.turnId === runtime.turnId && request.preemptForeground) ||
+        (this.steerPreemptHolds.get(runtime.turnId)?.size ?? 0) > 0
+      ) {
         runtime.job.steerController.abort(abortError('New input awaiting a model boundary'));
       }
     }

@@ -908,7 +908,7 @@ export class AgentToolExecutorService implements IAgentToolExecutorService {
         options.onToolBodyStart?.();
         const bodySignal =
           executionSignal === wrapperPreBodyController?.signal ? effectiveSignal : executionSignal;
-        return execution.execute({ ...execContext, signal: bodySignal });
+        return execution.execute({ ...execContext, signal: bodySignal, foregroundStartedAt: Date.now() });
       };
       const extensions = this.extensions?.current;
       if (extensions?.hasToolExecutionWrappers === true && execContext.executionWait === undefined) {

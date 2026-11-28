@@ -449,10 +449,7 @@ export class BashTool implements IBashTool {
     const spawnBudgetMs =
       startsInBackground || canAutoDetachWait
         ? BASH_SPAWN_HANDSHAKE_TIMEOUT_MS
-        : Math.min(
-            BASH_SPAWN_HANDSHAKE_TIMEOUT_MS,
-            Math.max(1, effectiveForegroundTimeoutMs - Math.max(0, Date.now() - callStartedAt)),
-          );
+        : Math.min(BASH_SPAWN_HANDSHAKE_TIMEOUT_MS, effectiveForegroundTimeoutMs);
     const spawnDeadline = new AbortController();
     let spawnTimedOut = false;
     const spawnTimer = setTimeout(() => {
@@ -572,6 +569,7 @@ export class BashTool implements IBashTool {
           detachTimeoutMs: this.detachTimeoutMs(),
           autoBackgroundOnTimeout: autoBackgroundEnabled,
           signal: startDetached ? undefined : signal,
+          steerSignal: startDetached ? undefined : steer,
         },
       );
       foregroundTaskId = startDetached ? undefined : taskId;
@@ -608,7 +606,14 @@ export class BashTool implements IBashTool {
               title: 'New input moved task to background',
               brief: `Backgrounded ${taskId} on new input`,
             };
-      return this.backgroundStartedResult(taskId, proc, description, labels, startsInBackground ? undefined : builder);
+      return this.backgroundStartedResult(
+        taskId,
+        proc,
+        description,
+        labels,
+        startsInBackground ? undefined : builder,
+        startsInBackground ? 'background_started' : autoDetachedBeforeRegister ? 'foreground_detached' : 'steer_detached',
+      );
     }
 
     const disposeSteerDetach = attachForegroundSteerDetach(this.tasks, taskId, {

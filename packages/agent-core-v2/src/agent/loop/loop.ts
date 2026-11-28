@@ -211,6 +211,9 @@ export interface IAgentLoopService {
     options?: StepBoundaryOptions,
   ): Promise<void>;
 
+  /** Preempts active foreground tools for incoming input and holds the next step boundary until released. */
+  preemptForegroundForInput?(turnId: number, timeoutMs?: number): () => void;
+
   /** Failure-sensitive waiters reject when finalization is blocked; ordinary waiters remain held until the loop is idle. */
   settled(options?: { readonly rejectOnPersistenceFailure?: boolean }): Promise<void>;
 

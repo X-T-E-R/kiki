@@ -1757,4 +1757,425 @@ describe('server-v2 /api prompts', () => {
       await boundedIngress.close();
     }
   });
+
+  it('admits multiple Send now prompts together at the step boundary and after Stop with settled live and cold transcript state', async () => {
+    const requests: { readonly body: string }[] = [];
+    const firstEntered = promiseGate<void>();
+    const firstRelease = promiseGate<void>();
+    const secondEntered = promiseGate<void>();
+    const secondRelease = promiseGate<void>();
+    const thirdEntered = promiseGate<void>();
+    const thirdRelease = promiseGate<void>();
+    const provider = createHttpServer((request, response) => {
+      let body = '';
+      request.setEncoding('utf8');
+      request.on('data', chunk => { body += chunk; });
+      request.on('end', () => {
+        const index = requests.push({ body });
+        response.writeHead(200, { 'content-type': 'text/event-stream' });
+        const finish = (text: string) => {
+          if (response.destroyed || response.writableEnded) return;
+          response.end(`data: ${JSON.stringify({ id: `resp-${index}`, choices: [{ index: 0, delta: { content: text }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } })}\n\ndata: [DONE]\n\n`);
+        };
+        if (index === 1) {
+          response.write(`data: ${JSON.stringify({ id: 'resp-1', choices: [{ index: 0, delta: { content: 'First step running.' }, finish_reason: null }] })}\n\n`);
+          firstEntered.resolve();
+          void firstRelease.promise.then(() => finish(' Done.'));
+          return;
+        }
+        if (index === 2) {
+          response.write(`data: ${JSON.stringify({ id: 'resp-2', choices: [{ index: 0, delta: { content: 'Second step running.' }, finish_reason: null }] })}\n\n`);
+          secondEntered.resolve();
+          void secondRelease.promise.then(() => finish(' Both boundary steers received.'));
+          return;
+        }
+        if (index === 3) {
+          response.write(`data: ${JSON.stringify({ id: 'resp-3', choices: [{ index: 0, delta: { content: 'Third step running.' }, finish_reason: null }] })}\n\n`);
+          thirdEntered.resolve();
+          void thirdRelease.promise.then(() => finish(' Should be stopped.'));
+          return;
+        }
+        finish(`Post-stop reply ${index}.`);
+      });
+    });
+    await new Promise<void>(resolve => provider.listen(0, '127.0.0.1', resolve));
+    const address = provider.address();
+    if (address === null || typeof address === 'string') throw new Error('provider did not bind');
+    const client = new KikiClient({ baseUrl: fixture.base, token: bearerToken(fixture.server!) });
+    let controller: SessionController | undefined;
+    try {
+      await fixture.server!.core.accessor.get(IModelCatalogMutationService).updateProvider('stub', { base_url: `http://127.0.0.1:${address.port}/v1` });
+      await fixture.server!.core.accessor.get(IModelCatalogMutationService).updateModel('stub', { max_context_size: 100000 });
+      const id = await createSession(fixture.home!);
+      await createMainAgent(id);
+      const session = getLiveSessionById(fixture.server!.core.accessor, id);
+      const main = session!.accessor.get(IAgentLifecycleService).get('main')!;
+      await main.accessor.get(IAgentProfileService).bind({ profile: 'agent', model: 'stub' });
+      const prompt = main.accessor.get(IAgentPromptService);
+      const loop = main.accessor.get(IAgentLoopService);
+
+      controller = new SessionController(client.sessions, client.klient.session(id).view, id);
+      controller.setEphemeralHint(false);
+      await controller.open();
+
+      await client.submitPrompt(id, { prompt_id: 'turn-boundary', content: [{ type: 'text', text: 'Start boundary test.' }] });
+      await firstEntered.promise;
+
+      const b1 = await controller.sendPromptNow({ promptId: 'boundary-now-1', text: 'Boundary send now one.' });
+      const b2 = await controller.sendPromptNow({ promptId: 'boundary-now-2', text: 'Boundary send now two.' });
+      expect(['accepted', 'restoring']).toContain(b1.outcome);
+      expect(['accepted', 'restoring']).toContain(b2.outcome);
+      await vi.waitFor(() => {
+        expect(prompt.lookup('boundary-now-1')).toMatchObject({ steerAccepted: true });
+        expect(prompt.lookup('boundary-now-2')).toMatchObject({ steerAccepted: true });
+      });
+
+      firstRelease.resolve();
+      await secondEntered.promise;
+      expect(requests[1]!.body).toContain('Boundary send now one.');
+      expect(requests[1]!.body).toContain('Boundary send now two.');
+      expect(requests[1]!.body.indexOf('Boundary send now one.')).toBeLessThan(requests[1]!.body.indexOf('Boundary send now two.'));
+      secondRelease.resolve();
+      await loop.settled();
+
+      await client.submitPrompt(id, { prompt_id: 'turn-before-stop', content: [{ type: 'text', text: 'Long turn to stop.' }] });
+      await thirdEntered.promise;
+      const ordinary = await client.submitPrompt(id, { prompt_id: 'ordinary-after-stop', content: [{ type: 'text', text: 'Ordinary queued prompt.' }] });
+      expect(ordinary.status).toBe('queued');
+
+      const s1 = await controller.sendPromptNow({ promptId: 'stop-now-1', text: 'Post-stop send now one.' });
+      const s2 = await controller.sendPromptNow({ promptId: 'stop-now-2', text: 'Post-stop send now two.' });
+      expect(['accepted', 'restoring']).toContain(s1.outcome);
+      expect(['accepted', 'restoring']).toContain(s2.outcome);
+      await vi.waitFor(() => {
+        expect(prompt.lookup('stop-now-1')).toMatchObject({ steerAccepted: true });
+        expect(prompt.lookup('stop-now-2')).toMatchObject({ steerAccepted: true });
+        expect(controller!.getPendingSteers('main').map(item => item.promptId)).toEqual(expect.arrayContaining(['stop-now-1', 'stop-now-2']));
+      });
+
+      await controller.abortActive();
+      thirdRelease.resolve();
+      await vi.waitFor(() => {
+        expect(prompt.lookup('stop-now-1')).toMatchObject({ phase: 'terminal', terminal: { state: 'completed' } });
+        expect(prompt.lookup('stop-now-2')).toMatchObject({ phase: 'terminal', steered: true, terminal: { state: 'completed' } });
+        expect(prompt.lookup('ordinary-after-stop')).toMatchObject({ phase: 'terminal', terminal: { state: 'completed' } });
+      }, { timeout: 10_000 });
+      await loop.settled();
+
+      const stopTurnId = prompt.lookup('stop-now-1')?.turnId;
+      expect(stopTurnId).toEqual(expect.any(Number));
+      expect(prompt.lookup('stop-now-2')?.turnId).toBe(stopTurnId);
+      expect(prompt.lookup('ordinary-after-stop')?.turnId).toBeGreaterThan(stopTurnId!);
+
+      const mergedRequest = requests.find(entry => entry.body.includes('Post-stop send now one.'));
+      expect(mergedRequest).toBeDefined();
+      expect(mergedRequest!.body).toContain('Post-stop send now two.');
+      expect(mergedRequest!.body).not.toContain('Ordinary queued prompt.');
+      expect(mergedRequest!.body.indexOf('Post-stop send now one.')).toBeLessThan(mergedRequest!.body.indexOf('Post-stop send now two.'));
+
+      await vi.waitFor(() => {
+        expect(controller!.getPendingSteers('main')).toEqual([]);
+        const userTexts = controller!.getState().blocks
+          .filter((block): block is Extract<typeof block, { kind: 'user' }> => block.kind === 'user')
+          .map(block => block.text);
+        expect(userTexts).toContain('Post-stop send now one.');
+        expect(userTexts).toContain('Post-stop send now two.');
+      });
+
+      const livePage = await client.klient.session(id).view.transcript.page({ agentId: 'main' });
+      expect(livePage.prompts).toContainEqual(expect.objectContaining({ promptId: 'stop-now-1', status: 'completed' }));
+      expect(livePage.prompts).toContainEqual(expect.objectContaining({ promptId: 'stop-now-2', status: 'completed' }));
+      expect(livePage.prompts?.some(item => item.status === 'running')).toBe(false);
+
+      await main.accessor.get(IWireService).flush();
+      controller.close();
+      controller = undefined;
+      await closeSessionById(fixture.server!.core.accessor, id);
+
+      const coldPage = await client.klient.session(id).view.transcript.page({ agentId: 'main' });
+      expect(coldPage.prompts).toContainEqual(expect.objectContaining({ promptId: 'stop-now-1', status: 'completed' }));
+      expect(coldPage.prompts).toContainEqual(expect.objectContaining({ promptId: 'stop-now-2', status: 'completed' }));
+      expect(coldPage.prompts?.some(item => item.status === 'running')).toBe(false);
+    } finally {
+      firstRelease.resolve();
+      secondRelease.resolve();
+      thirdRelease.resolve();
+      controller?.close();
+      await client.klient.close();
+      await new Promise<void>(resolve => provider.close(() => resolve()));
+    }
+  }, 30_000);
+
+  it('detaches foreground Bash, TaskWait, and AgentRun waits to background under 200ms on durable Send now and queued :steer without killing tasks', async () => {
+    const sseToolCall = (id: string, callId: string, name: string, args: Record<string, unknown>) => [
+      `data: ${JSON.stringify({
+        id,
+        choices: [{
+          index: 0,
+          delta: {
+            tool_calls: [{
+              index: 0,
+              id: callId,
+              type: 'function',
+              function: { name, arguments: JSON.stringify(args) },
+            }],
+          },
+          finish_reason: 'tool_calls',
+        }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      })}`,
+      '',
+      'data: [DONE]',
+      '',
+    ].join('\n');
+    const sseText = (id: string, text: string) => [
+      `data: ${JSON.stringify({
+        id,
+        choices: [{ index: 0, delta: { content: text }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      })}`,
+      '',
+      'data: [DONE]',
+      '',
+    ].join('\n');
+
+    let mainStep = 0;
+    let subStep = 0;
+    const mainStep2 = promiseGate<string>();
+    const mainStep3 = promiseGate<string>();
+    const mainStep4 = promiseGate<string>();
+    const mainStep5 = promiseGate<string>();
+    const subStep2 = promiseGate<string>();
+    const subStep3 = promiseGate<string>();
+    let firstBashTaskId = '';
+
+    const provider = createHttpServer((request, response) => {
+      let raw = '';
+      request.setEncoding('utf8');
+      request.on('data', chunk => { raw += String(chunk); });
+      request.on('end', () => {
+        const parsed = JSON.parse(raw) as { messages?: Array<{ role?: string; content?: unknown }> };
+        const firstUser = JSON.stringify((parsed.messages ?? []).find(m => m.role === 'user') ?? '');
+        response.writeHead(200, { 'content-type': 'text/event-stream' });
+
+        if (firstUser.includes('GRANDCHILD_DETACH_PROBE')) {
+          response.end(sseToolCall('grand-1', 'call_grand_bash', 'Bash', {
+            command: 'node -e "setTimeout(() => {}, 30000)"',
+            timeout: 60,
+          }));
+          return;
+        }
+
+        if (firstUser.includes('CHILD_DETACH_PROBE')) {
+          subStep += 1;
+          if (subStep === 1) {
+            response.end(sseToolCall('sub-1', 'call_sub_bash', 'Bash', {
+              command: 'node -e "setTimeout(() => {}, 30000)"',
+              timeout: 60,
+            }));
+            return;
+          }
+          if (subStep === 2) {
+            subStep2.resolve(raw);
+            response.end(sseToolCall('sub-2', 'call_sub_agent', 'AgentRun', {
+              profile: 'agent',
+              model_alias: 'stub',
+              effort: 'high',
+              description: 'fg grandchild',
+              prompt: 'GRANDCHILD_DETACH_PROBE',
+            }));
+            return;
+          }
+          subStep3.resolve(raw);
+          response.end(sseText('sub-3', 'child done'));
+          return;
+        }
+
+        mainStep += 1;
+        if (mainStep === 1) {
+          response.end(sseToolCall('m-1', 'call_bash_1', 'Bash', {
+            command: 'node -e "setTimeout(() => {}, 30000)"',
+            timeout: 60,
+          }));
+          return;
+        }
+        if (mainStep === 2) {
+          mainStep2.resolve(raw);
+          response.end(sseToolCall('m-2', 'call_bash_2', 'Bash', {
+            command: 'node -e "setTimeout(() => {}, 30000)"',
+            timeout: 60,
+          }));
+          return;
+        }
+        if (mainStep === 3) {
+          mainStep3.resolve(raw);
+          response.end(sseToolCall('m-3', 'call_wait_1', 'TaskWait', {
+            task_id: firstBashTaskId,
+            timeout: 60,
+          }));
+          return;
+        }
+        if (mainStep === 4) {
+          mainStep4.resolve(raw);
+          response.end(sseToolCall('m-4', 'call_agent_fg', 'AgentRun', {
+            profile: 'agent',
+            model_alias: 'stub',
+            effort: 'high',
+            background: false,
+            description: 'fg child',
+            prompt: 'CHILD_DETACH_PROBE',
+          }));
+          return;
+        }
+        mainStep5.resolve(raw);
+        response.end(sseText('m-5', 'main done'));
+      });
+    });
+
+    await new Promise<void>(resolve => provider.listen(0, '127.0.0.1', () => resolve()));
+    const address = provider.address();
+    if (address === null || typeof address === 'string') throw new Error('provider failed to bind');
+    await fixture.server!.core.accessor.get(IModelCatalogMutationService).updateProvider('stub', {
+      base_url: `http://127.0.0.1:${address.port}/v1`,
+    });
+    await fixture.server!.core.accessor.get(IModelCatalogMutationService).updateModel('stub', {
+      max_context_size: 100000,
+    });
+
+    const id = await createSession(fixture.home!);
+    await createMainAgent(id);
+    const session = getLiveSessionById(fixture.server!.core.accessor, id)!;
+    const main = session.accessor.get(IAgentLifecycleService).get('main')!;
+    await main.accessor.get(IAgentProfileService).bind({ model: 'stub' });
+    main.accessor.get(IAgentPermissionModeService).setMode('yolo');
+    const mainTasks = main.accessor.get(IAgentTaskService);
+
+    const client = new KikiClient({
+      baseUrl: fixture.base,
+      token: bearerToken(fixture.server!),
+    });
+    let controller: SessionController | undefined;
+    try {
+      controller = new SessionController(client.sessions, client.klient.session(id).view, id);
+      controller.setEphemeralHint(false);
+      await controller.open();
+
+      await call('POST', `/api/sessions/${id}/prompts`, {
+        prompt_id: 'detach-initial',
+        content: [{ type: 'text', text: 'start foreground bash' }],
+      });
+      await vi.waitFor(() => {
+        expect(mainTasks.list(false).some(task => task.kind === 'process' && task.status === 'running' && task.detached === false)).toBe(true);
+      }, { timeout: 10_000 });
+      const bash1 = mainTasks.list(false).find(task => task.kind === 'process' && task.detached === false)!;
+      firstBashTaskId = bash1.taskId;
+
+      const t1 = performance.now();
+      const bash1Detached = mainTasks.waitForForegroundRelease(bash1.taskId).then(release => ({ release, elapsedMs: performance.now() - t1 }));
+      const durableNow = controller.sendPromptNow({ text: 'DURABLE_STEER_BASH' });
+      const detach1 = await bash1Detached;
+      await durableNow;
+      expect(detach1.release).toBe('detached');
+      expect(detach1.elapsedMs).toBeLessThan(200);
+      expect(mainTasks.getTask(bash1.taskId)).toMatchObject({ status: 'running', detached: true });
+      const step2Raw = await mainStep2.promise;
+      expect(step2Raw).toContain('DURABLE_STEER_BASH');
+      expect(step2Raw).toContain('New input ended this foreground wait');
+
+      await vi.waitFor(() => {
+        expect(mainTasks.list(false).some(task => task.kind === 'process' && task.taskId !== bash1.taskId && task.status === 'running' && task.detached === false)).toBe(true);
+      }, { timeout: 10_000 });
+      const bash2 = mainTasks.list(false).find(task => task.kind === 'process' && task.taskId !== bash1.taskId && task.detached === false)!;
+
+      const queued = await client.submitPrompt(id, {
+        prompt_id: 'queued-for-strip-steer',
+        content: [{ type: 'text', text: 'QUEUE_STRIP_STEER_BASH' }],
+      });
+      expect(queued.status).toBe('queued');
+      const t2 = performance.now();
+      const bash2Detached = mainTasks.waitForForegroundRelease(bash2.taskId).then(release => ({ release, elapsedMs: performance.now() - t2 }));
+      const steeredStrip = client.steerPrompt(id, 'queued-for-strip-steer');
+      const detach2 = await bash2Detached;
+      await steeredStrip;
+      expect(detach2.release).toBe('detached');
+      expect(detach2.elapsedMs).toBeLessThan(200);
+      expect(mainTasks.getTask(bash2.taskId)).toMatchObject({ status: 'running', detached: true });
+      const step3Raw = await mainStep3.promise;
+      expect(step3Raw).toContain('QUEUE_STRIP_STEER_BASH');
+
+      await vi.waitFor(() => {
+        const latest = main.accessor.get(IAgentContextMemoryService).get();
+        expect(latest.some(m => m.toolCalls.some(c => c.name === 'TaskWait'))).toBe(true);
+      }, { timeout: 10_000 });
+      const t3 = performance.now();
+      const sendWaitNow = controller.sendPromptNow({ text: 'DURABLE_STEER_TASKWAIT' });
+      await vi.waitFor(() => {
+        const msgs = main.accessor.get(IAgentContextMemoryService).get();
+        const found = msgs.find(m => m.role === 'tool' && m.toolCallId === 'call_wait_1');
+        expect(found).toBeDefined();
+      }, { timeout: 10_000, interval: 5 });
+      const waitElapsedMs = performance.now() - t3;
+      await sendWaitNow;
+      expect(waitElapsedMs).toBeLessThan(200);
+      expect(mainTasks.getTask(bash1.taskId)?.status).toBe('running');
+      const step4Raw = await mainStep4.promise;
+      expect(step4Raw).toContain('DURABLE_STEER_TASKWAIT');
+      expect(step4Raw).toContain('wait_status: interrupted');
+      expect(step4Raw).toContain('reason: steer');
+
+      await vi.waitFor(() => {
+        expect(mainTasks.list(false).some(task => task.kind === 'agent' && task.status === 'running' && task.detached === false)).toBe(true);
+      }, { timeout: 10_000 });
+      const childTask = mainTasks.list(false).find(task => task.kind === 'agent' && task.detached === false)!;
+      const childId = childTask.kind === 'agent' ? (childTask.agentId ?? '') : '';
+      const child = session.accessor.get(IAgentLifecycleService).get(childId)!;
+      const childTasks = child.accessor.get(IAgentTaskService);
+      await vi.waitFor(() => {
+        expect(childTasks.list(false).some(task => task.kind === 'process' && task.status === 'running' && task.detached === false)).toBe(true);
+      }, { timeout: 10_000 });
+
+      const t4 = performance.now();
+      const childTaskDetached = mainTasks.waitForForegroundRelease(childTask.taskId).then(release => ({ release, elapsedMs: performance.now() - t4 }));
+      const mainAgentSteer = controller.sendPromptNow({ text: 'DURABLE_STEER_AGENTRUN' });
+      const detach4 = await childTaskDetached;
+      await mainAgentSteer;
+      expect(detach4.release).toBe('detached');
+      expect(detach4.elapsedMs).toBeLessThan(200);
+      expect(mainTasks.getTask(childTask.taskId)).toMatchObject({ status: 'running', detached: true });
+      const step5Raw = await mainStep5.promise;
+      expect(step5Raw).toContain('DURABLE_STEER_AGENTRUN');
+
+      const childBash = childTasks.list(false).find(task => task.kind === 'process' && task.detached === false)!;
+      const t5 = performance.now();
+      const childBashDetached = childTasks.waitForForegroundRelease(childBash.taskId).then(release => ({ release, elapsedMs: performance.now() - t5 }));
+      const childBashSteer = controller.sendPromptNow({ agentId: childId, text: 'SUBAGENT_STEER_BASH' });
+      const detach5 = await childBashDetached;
+      await childBashSteer;
+      expect(detach5.release).toBe('detached');
+      expect(detach5.elapsedMs).toBeLessThan(200);
+      expect(childTasks.getTask(childBash.taskId)).toMatchObject({ status: 'running', detached: true });
+      expect(await subStep2.promise).toContain('SUBAGENT_STEER_BASH');
+
+      await vi.waitFor(() => {
+        expect(childTasks.list(false).some(task => task.kind === 'agent' && task.status === 'running' && task.detached === false)).toBe(true);
+      }, { timeout: 10_000 });
+      const grandTask = childTasks.list(false).find(task => task.kind === 'agent' && task.detached === false)!;
+      const t6 = performance.now();
+      const grandDetached = childTasks.waitForForegroundRelease(grandTask.taskId).then(release => ({ release, elapsedMs: performance.now() - t6 }));
+      const childAgentSteer = controller.sendPromptNow({ agentId: childId, text: 'SUBAGENT_STEER_AGENTRUN' });
+      const detach6 = await grandDetached;
+      await childAgentSteer;
+      expect(detach6.release).toBe('detached');
+      expect(detach6.elapsedMs).toBeLessThan(200);
+      expect(childTasks.getTask(grandTask.taskId)).toMatchObject({ status: 'running', detached: true });
+      expect(await subStep3.promise).toContain('SUBAGENT_STEER_AGENTRUN');
+
+      for (const task of mainTasks.list(true)) await mainTasks.stop(task.taskId, 'cleanup');
+      for (const task of childTasks.list(true)) await childTasks.stop(task.taskId, 'cleanup');
+    } finally {
+      controller?.close();
+      await client.klient.close();
+      await new Promise<void>(resolve => provider.close(() => resolve()));
+    }
+  }, 60_000);
 });
