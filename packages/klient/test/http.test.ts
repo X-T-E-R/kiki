@@ -1286,4 +1286,68 @@ describe('http transport', () => {
       else g['document'] = prevDocument;
     }
   });
+
+  it('coalesces concurrent read-only agentPanel.read and listModelSwitches calls and multiplexes identical WS listens', async () => {
+    let resolveFetch!: (response: Response) => void;
+    let fetchCount = 0;
+    const fetchMock = vi.fn((_url: string | URL, init?: RequestInit) => {
+      fetchCount += 1;
+      const body = JSON.parse(String(init?.body ?? '{}')) as { calls?: Array<{ id: string }> };
+      return new Promise<Response>((resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
+        resolveFetch = (res) => resolve(res);
+        if (Array.isArray(body.calls)) {
+          queueMicrotask(() => {
+            resolveFetch(Response.json({
+              code: 0,
+              msg: 'ok',
+              data: { results: body.calls!.map((entry) => ({ id: entry.id, ok: true, data: { live: false, tools: [] } })) },
+            }));
+          });
+        }
+      });
+    });
+
+    const server = new FakeWebSocketServer();
+    const channel = new HttpChannel({
+      endpoint: 'http://127.0.0.1:58627',
+      fetch: fetchMock as unknown as typeof fetch,
+      WebSocket: fakeWebSocket(server),
+      batch: false,
+    });
+    try {
+      const abortFirst = new AbortController();
+      const first = channel.call({}, 'agentPanelService', 'read', [{ session_id: 's1', agent_id: 'main' }], { signal: abortFirst.signal });
+      const second = channel.call({}, 'agentPanelService', 'read', [{ session_id: 's1', agent_id: 'main' }]);
+      expect(fetchCount).toBe(1);
+      abortFirst.abort();
+      await expect(first).rejects.toThrow();
+      resolveFetch(Response.json({ code: 0, msg: 'ok', data: { live: true, tools: [] } }));
+      expect(await second).toEqual({ live: true, tools: [] });
+      expect(fetchCount).toBe(1);
+
+      const seenA: unknown[] = [];
+      const seenB: unknown[] = [];
+      let readyA = 0;
+      let readyB = 0;
+      const subA = channel.listen({ sessionId: 's1', agentId: 'main' }, { kind: 'emitter', service: 'agentPromptService', event: 'onDidQueueModelSwitch' }, (d) => seenA.push(d), undefined, () => { readyA += 1; });
+      const subB = channel.listen({ sessionId: 's1', agentId: 'main' }, { kind: 'emitter', service: 'agentPromptService', event: 'onDidQueueModelSwitch' }, (d) => seenB.push(d), undefined, () => { readyB += 1; });
+      await tick(15);
+      const subscribeFrames = server.frames.filter((f) => f['type'] === 'subscribe');
+      expect(subscribeFrames).toHaveLength(1);
+      server.pushEvent({ ok: 1 });
+      await tick(5);
+      expect(readyA).toBe(1);
+      expect(readyB).toBe(1);
+      expect(seenA).toEqual([{ ok: 1 }]);
+      expect(seenB).toEqual([{ ok: 1 }]);
+
+      subA.dispose();
+      expect(server.frames.filter((f) => f['type'] === 'unsubscribe')).toHaveLength(0);
+      subB.dispose();
+      expect(server.frames.filter((f) => f['type'] === 'unsubscribe')).toHaveLength(1);
+    } finally {
+      await channel.close();
+    }
+  });
 });

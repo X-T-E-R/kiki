@@ -202,7 +202,7 @@ export function createWireCompressionHook(
     if (reply.statusCode < 200 || reply.statusCode === 204 || reply.statusCode === 304 || reply.statusCode >= 400) {
       return payload;
     }
-    if (mode === 'non-loopback' && isLoopbackRemoteAddress(req.socket.remoteAddress)) {
+    if (mode === 'non-loopback' && isLoopbackRemoteAddress(req.socket.remoteAddress) && req.headers['x-kiki-connection-grant'] === undefined) {
       return payload;
     }
     if (reply.getHeader('content-encoding') !== undefined) return payload;

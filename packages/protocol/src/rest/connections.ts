@@ -153,6 +153,8 @@ export const sshConnectionRegisterInputSchema = /* @__PURE__ */ z.discriminatedU
   z.object({ purpose: z.literal('bridge'), planId: z.string().uuid(), label: z.string().min(1).max(128) }).strict(),
 ]);
 export type SshConnectionRegisterInput = z.infer<typeof sshConnectionRegisterInputSchema>;
+export const activeTransportSchema = /* @__PURE__ */ z.enum(['lan', 'tailscale', 'https', 'relay', 'peer_socket', 'ssh', 'ccp_tunnel']);
+export type ActiveTransport = z.infer<typeof activeTransportSchema>;
 export const spaceSummarySchema = /* @__PURE__ */ z.object({
   online: z.literal(true),
   busy_sessions: z.number().int().nonnegative(),
@@ -164,6 +166,9 @@ export const spaceSummarySchema = /* @__PURE__ */ z.object({
   hostname: z.string().min(1).max(128).optional(),
   workspace_count: z.number().int().nonnegative().optional(),
   borrowable_tool_count: z.number().int().nonnegative().optional(),
+  directEndpoints: z.array(z.string().min(1).max(2048)).max(16).optional(),
+  relayEndpoints: z.array(z.string().min(1).max(2048)).max(16).optional(),
+  bootEpoch: z.string().min(1).max(128).optional(),
 });
 export type SpaceSummary = z.infer<typeof spaceSummarySchema>;
 export const remoteConnectionSchema = /* @__PURE__ */ z.object({
@@ -173,10 +178,16 @@ export const remoteConnectionSchema = /* @__PURE__ */ z.object({
   target: connectionIdentitySchema,
   credentialRef: z.string(), enabled: z.boolean(), backgroundSummary: z.boolean(),
   purposes: z.array(z.enum(['gui', 'bridge'])), transport: connectionTransportSchema.optional(),
-  state: z.enum(['offline', 'online', 'authentication_required', 'identity_changed', 'disabled']),
+  state: z.enum(['online', 'degraded', 'reconnecting', 'offline', 'authentication_required', 'identity_changed', 'disabled']),
   pinnedFingerprint: fingerprintSchema.optional(), fingerprintToVerify: fingerprintSchema.optional(),
   lastError: z.string().optional(), lastConnectedAt: z.number().optional(), activeLeases: z.number().int().nonnegative(),
   rttMs: z.number().int().nonnegative().optional(),
+  activeTransport: activeTransportSchema.optional(),
+  activeEndpoint: z.string().min(1).max(2048).optional(),
+  reversePeerGrantId: z.string().uuid().optional(),
+  failureSinceAt: z.number().optional(),
+  nextRetryAt: z.number().optional(),
+  retryAttempt: z.number().int().nonnegative().optional(),
   summary: z.object({ value: spaceSummarySchema, lastSeen: z.number(), stale: z.boolean() }).optional(),
   trustTier: peerTrustTierSchema.optional(),
   localTrusted: z.boolean().optional(),
@@ -186,5 +197,17 @@ export const remoteConnectionSchema = /* @__PURE__ */ z.object({
 export type RemoteConnection = z.infer<typeof remoteConnectionSchema>;
 export const connectionBrokerInputSchema = /* @__PURE__ */ z.object({ operation: z.string().min(1).max(128), params: z.record(z.string(), z.string()).optional(), query: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.array(z.string())])).optional(), headers: z.object({ ifNoneMatch: z.string().max(1024).regex(/^[^\r\n]*$/).optional(), range: z.string().max(128).regex(/^bytes=\d*-\d*$/).optional() }).strict().optional(), body: z.unknown().optional() }).strict();
 export type ConnectionBrokerInput = z.infer<typeof connectionBrokerInputSchema>;
-export const connectionHandshakeSchema = /* @__PURE__ */ z.object({ identity: connectionIdentitySchema, targetLabel: z.string().max(128).optional(), serverId: z.string(), inboundEnabled: z.boolean(), tlsFingerprint: fingerprintSchema.optional(), platform: spacePlatformSchema.optional(), capabilities: z.array(z.string().min(1).max(64)).max(64).optional(), x25519Recipient: z.string().regex(/^age1[a-z0-9]+$/).optional() });
+export const connectionHandshakeSchema = /* @__PURE__ */ z.object({
+  identity: connectionIdentitySchema,
+  targetLabel: z.string().max(128).optional(),
+  serverId: z.string(),
+  inboundEnabled: z.boolean(),
+  tlsFingerprint: fingerprintSchema.optional(),
+  platform: spacePlatformSchema.optional(),
+  capabilities: z.array(z.string().min(1).max(64)).max(64).optional(),
+  x25519Recipient: z.string().regex(/^age1[a-z0-9]+$/).optional(),
+  directEndpoints: z.array(z.string().min(1).max(2048)).max(16).optional(),
+  relayEndpoints: z.array(z.string().min(1).max(2048)).max(16).optional(),
+  bootEpoch: z.string().min(1).max(128).optional(),
+});
 export type ConnectionHandshake = z.infer<typeof connectionHandshakeSchema>;

@@ -10,7 +10,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readBoundedJsonBody } from '@kiki/klient/transports/http/bounded-body';
 import { AdmissionError, ConnectionAdmission } from '../src/services/connections/admission';
-import { RemoteConnectionManager } from '../src/services/connections/manager';
+import { BROKER_WS_MESSAGE_BYTES, RemoteConnectionManager } from '../src/services/connections/manager';
 import { registerRemoteConnectionRoutes } from '../src/routes/remoteConnections';
 
 const cleanups: Array<() => Promise<unknown>> = [];
@@ -266,13 +266,33 @@ describe('broker budgets against explicit adversarial transport fixtures', () =>
     await expect.poll(() => remote.readyState).toBe(WebSocket.CLOSED);
   });
 
+  it('forwards real 850 KiB transcript.reset view_signal frames without aborting', async () => {
+    const f = await fixture(); const { sourceUrl, record } = await f.start();
+    const client = new WebSocket(sourceUrl.replace('http:', 'ws:') + `/api/remote-connections/${record.id}/events`);
+    cleanups.push(async () => { client.terminate(); }); await once(client, 'open');
+    await expect.poll(() => f.events.clients.size).toBe(1);
+    const messages: string[] = [];
+    client.on('message', (data) => messages.push(String(data)));
+    const remote = [...f.events.clients][0]!;
+    const largeReset = JSON.stringify({
+      type: 'view_signal',
+      id: 'v1',
+      signal: { kind: 'transcript.reset', payload: 'z'.repeat(850 * 1024) },
+    });
+    remote.send(largeReset);
+    await expect.poll(() => messages.length, { timeout: 3000 }).toBe(1);
+    expect(messages[0]).toBe(largeReset);
+    client.terminate();
+    await expect.poll(() => f.manager.list()[0]?.activeLeases).toBe(0);
+  });
+
   it('still rejects oversized client-to-server commands', async () => {
     const f = await fixture(); const { sourceUrl, record } = await f.start();
     const client = new WebSocket(sourceUrl.replace('http:', 'ws:') + `/api/remote-connections/${record.id}/events`);
     cleanups.push(async () => { client.terminate(); }); await once(client, 'open');
     await expect.poll(() => f.events.clients.size).toBe(1);
     const closed = once(client, 'close');
-    client.send(JSON.stringify({ type: 'ping', data: 'x'.repeat(129 * 1024) }));
+    client.send(JSON.stringify({ type: 'ping', data: 'x'.repeat(BROKER_WS_MESSAGE_BYTES + 1024) }));
     expect((await closed)[0]).toBe(1009);
     await expect.poll(() => f.manager.list()[0]?.activeLeases).toBe(0);
   });
@@ -371,9 +391,9 @@ describe('broker budgets against explicit adversarial transport fixtures', () =>
 
     f.failHandshake(503);
     f.manager.recordTransportStrike(record.id, new AdmissionError(502, 'event_transport_closed'));
-    expect(f.manager.get(record.id).state).toBe('online');
+    expect(f.manager.get(record.id).state).toBe('reconnecting');
     f.manager.recordTransportStrike(record.id, new AdmissionError(502, 'event_transport_closed'));
-    expect(f.manager.get(record.id).state).toBe('online');
+    expect(f.manager.get(record.id).state).toBe('reconnecting');
     f.manager.recordTransportStrike(record.id, new AdmissionError(502, 'event_transport_closed'));
     expect(f.manager.get(record.id).state).toBe('offline');
   });

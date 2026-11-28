@@ -6,6 +6,7 @@ import { readBoundedJsonBody } from '@kiki/klient/transports/http/bounded-body';
 import {
   PEER_BRIDGE_CAPABILITY_CHUNKED_V1,
   PEER_BRIDGE_CAPABILITY_GROUP_IDENTITY_V1,
+  PEER_BRIDGE_CAPABILITY_GUI_FORWARD_V1,
   bridgeCreateSchema,
   bridgeListSchema,
   bridgeReadSchema,
@@ -15,6 +16,7 @@ import {
   bridgeWaitSchema,
   type RemoteConnection,
 } from '@kiki/protocol';
+import { z } from 'zod';
 import { okEnvelope, errEnvelope } from '../../envelope';
 import { AdmissionError } from '../connections/admission';
 import type { ConnectionLease, RemoteConnectionManager } from '../connections/manager';
@@ -22,9 +24,34 @@ import { peerFetch, pooledPinnedAgent, requirePinnedTls } from '../connections/p
 import { machineLabel } from '../connections/pairing';
 import { resolveWsPerMessageDeflate } from '../../middleware/wireCompression';
 import { ContentChangedError } from '../../transport/klient/boundedContent';
-import { resolvePeerBridgeChunkBytes, sliceUtf8Chunks } from '../../transport/klient/peerBridgeSocket';
+import {
+  resolvePeerBridgeChunkBytes,
+  sliceUtf8Chunks,
+  type PeerBridgeAdvertisement,
+} from '../../transport/klient/peerBridgeSocket';
 import { WS_BEARER_PROTOCOL_PREFIX } from '../../transport/ws/bearerProtocol';
 import type { SpaceThreadBridge } from './bridge';
+
+const guiForwardBodySchema = z.object({
+  method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']),
+  path: z.string().min(1).max(4096).refine((value) => value.startsWith('/api/'), { message: 'invalid_gui_forward_path' }),
+  body: z.unknown().optional(),
+  ownerToken: z.string().min(1).optional(),
+}).strict();
+
+export interface OutboundGuiForwardRequest {
+  readonly method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  readonly path: string;
+  readonly body?: unknown;
+  readonly ownerToken: string;
+  readonly grant: string;
+  readonly requestId: string;
+}
+
+export interface OutboundGuiForwardReply {
+  readonly status: number;
+  readonly envelope: Record<string, unknown>;
+}
 
 export interface OutboundPeerBridgeClientOptions {
   /** Override `KIKI_PEER_BRIDGE_CHUNK_BYTES` for chunked `bridge_response_chunk` frames. Defaults to `65536`. */
@@ -33,6 +60,13 @@ export interface OutboundPeerBridgeClientOptions {
   readonly bulkHighWaterBytes?: number;
   /** Environment bag used when explicit overrides are omitted. Defaults to `process.env`. */
   readonly env?: NodeJS.ProcessEnv;
+  /** Supplies this host's current reachable direct/relay endpoints and boot epoch for `bridge_attach` self-heal. */
+  readonly localAdvertisement?: () => Promise<PeerBridgeAdvertisement | undefined> | PeerBridgeAdvertisement | undefined;
+  /** Executes an authenticated inbound reverse `gui_forward` request against this host's HTTP routes. */
+  readonly localGuiForward?: (
+    req: OutboundGuiForwardRequest,
+    signal: AbortSignal,
+  ) => Promise<OutboundGuiForwardReply>;
 }
 
 const DEFAULT_BULK_HIGH_WATER_BYTES = 256 * 1024;
@@ -235,6 +269,11 @@ export class OutboundPeerBridgeClient {
   private readonly chunkBytes: number;
   private readonly bulkHighWaterBytes: number;
   private readonly env: NodeJS.ProcessEnv;
+  private readonly localAdvertisement?: () => Promise<PeerBridgeAdvertisement | undefined> | PeerBridgeAdvertisement | undefined;
+  private readonly localGuiForward?: (
+    req: OutboundGuiForwardRequest,
+    signal: AbortSignal,
+  ) => Promise<OutboundGuiForwardReply>;
   private networkState: 'available' | 'lost' = 'available';
   private closed = false;
 
@@ -248,6 +287,8 @@ export class OutboundPeerBridgeClient {
     this.env = opts.env ?? process.env;
     this.chunkBytes = resolvePeerBridgeChunkBytes(opts.chunkBytes, this.env);
     this.bulkHighWaterBytes = resolveBulkHighWaterBytes(opts.bulkHighWaterBytes, this.env);
+    this.localAdvertisement = opts.localAdvertisement;
+    this.localGuiForward = opts.localGuiForward;
   }
 
   start(): void {
@@ -465,7 +506,16 @@ export class OutboundPeerBridgeClient {
       const operation = data['operation'];
       const authorization = typeof data['authorization'] === 'string' ? data['authorization'] : '';
       const body = data['body'];
-      if (operation !== 'list' && operation !== 'read' && operation !== 'send' && operation !== 'wait' && operation !== 'create' && operation !== 'tools_list' && operation !== 'tools_call') {
+      if (
+        operation !== 'list'
+        && operation !== 'read'
+        && operation !== 'send'
+        && operation !== 'wait'
+        && operation !== 'create'
+        && operation !== 'tools_list'
+        && operation !== 'tools_call'
+        && operation !== 'gui_forward'
+      ) {
         sendFrame(ws, {
           type: 'bridge_response',
           id,
@@ -480,9 +530,29 @@ export class OutboundPeerBridgeClient {
       const isAborted = (): boolean => controller.signal.aborted || this.shutdownSignal.aborted || stopped;
       try {
         if (token === '') throw new AdmissionError(401, 'invalid_bridge_credential');
+        const signal = AbortSignal.any([controller.signal, this.shutdownSignal]);
+        if (operation === 'gui_forward') {
+          if (this.localGuiForward === undefined) {
+            throw new AdmissionError(403, 'gui_forward_unsupported');
+          }
+          const parsedBody = guiForwardBodySchema.parse(body);
+          const reply = await this.localGuiForward(
+            {
+              method: parsedBody.method,
+              path: parsedBody.path,
+              ...(parsedBody.body === undefined ? {} : { body: parsedBody.body }),
+              ownerToken: parsedBody.ownerToken ?? token,
+              grant: token,
+              requestId: id,
+            },
+            signal,
+          );
+          signal.throwIfAborted();
+          sendBridgeResponse(ws, id, reply.status, reply.envelope, isAborted);
+          return;
+        }
         const grant = this.bridge.authorizeCredential(token);
         detach = this.bridge.attach(grant.id, controller);
-        const signal = AbortSignal.any([controller.signal, this.shutdownSignal]);
         const result = operation === 'list' ? await this.bridge.inboundList(grant, bridgeListSchema.parse(body))
           : operation === 'read' ? await this.bridge.inboundRead(grant, bridgeReadSchema.parse(body), signal)
           : operation === 'send' ? await this.bridge.inboundSend(grant, bridgeSendSchema.parse(body), signal)
@@ -668,10 +738,23 @@ export class OutboundPeerBridgeClient {
           if (socket !== ws || stopped || paused) return;
           lastInboundAt = Date.now();
           attachSentCapabilities = true;
-          sendFrame(ws, {
-            type: 'bridge_attach',
-            id: randomUUID(),
-            data: { capabilities: [PEER_BRIDGE_CAPABILITY_CHUNKED_V1, PEER_BRIDGE_CAPABILITY_GROUP_IDENTITY_V1] },
+          const capabilities = [
+            PEER_BRIDGE_CAPABILITY_CHUNKED_V1,
+            PEER_BRIDGE_CAPABILITY_GROUP_IDENTITY_V1,
+            ...(this.localGuiForward === undefined ? [] : [PEER_BRIDGE_CAPABILITY_GUI_FORWARD_V1]),
+          ];
+          void Promise.resolve(this.localAdvertisement?.()).catch(() => undefined).then((ad) => {
+            if (socket !== ws || stopped || paused || ws.readyState !== WebSocket.OPEN) return;
+            sendFrame(ws, {
+              type: 'bridge_attach',
+              id: randomUUID(),
+              data: {
+                capabilities,
+                ...(ad?.directEndpoints !== undefined && ad.directEndpoints.length > 0 ? { directEndpoints: [...ad.directEndpoints] } : {}),
+                ...(ad?.relayEndpoints !== undefined && ad.relayEndpoints.length > 0 ? { relayEndpoints: [...ad.relayEndpoints] } : {}),
+                ...(ad?.bootEpoch !== undefined && ad.bootEpoch !== '' ? { bootEpoch: ad.bootEpoch } : {}),
+              },
+            });
           });
           heartbeatTimer = setInterval(() => {
             if (socket !== ws || ws.readyState !== WebSocket.OPEN) return;

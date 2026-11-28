@@ -102,8 +102,12 @@ class AuthoritativeReadFailure extends Error {
 
 function isAbortError(error: unknown, signal?: AbortSignal): boolean {
   if (signal?.aborted === true && error === signal.reason) return true;
-  if (!(error instanceof Error)) return false;
-  return error.name === 'AbortError' || (error as { code?: unknown }).code === 'ABORT_ERR';
+  if (typeof error !== 'object' || error === null) return false;
+  const name = (error as { name?: unknown }).name;
+  const code = (error as { code?: unknown }).code;
+  const message = (error as { message?: unknown }).message;
+  if (name === 'AbortError' || code === 'ABORT_ERR') return true;
+  return typeof message === 'string' && /query store read cancelled|operation was aborted/i.test(message);
 }
 
 function isResourceExhaustionError(error: unknown): boolean {
@@ -1067,6 +1071,8 @@ export class FileSessionIndex extends Disposable implements ISessionIndex {
     return this.withReadyReadModel(
       (generation) => this.listRecentFromReadModel(generation, query),
       () => this.listLegacy(query),
+      false,
+      query.signal,
     );
   }
 
@@ -1075,6 +1081,8 @@ export class FileSessionIndex extends Disposable implements ISessionIndex {
     return this.withReadyReadModel(
       (generation) => this.listSidebarUnitsFromReadModel(generation, query),
       () => this.listSidebarUnitsLegacy(query),
+      false,
+      query.signal,
     );
   }
 
@@ -1083,6 +1091,8 @@ export class FileSessionIndex extends Disposable implements ISessionIndex {
     return this.withReadyReadModel(
       (generation) => this.listSidebarGroupMembersFromReadModel(generation, query),
       () => this.listSidebarGroupMembersLegacy(query),
+      false,
+      query.signal,
     );
   }
 
@@ -1091,6 +1101,8 @@ export class FileSessionIndex extends Disposable implements ISessionIndex {
     return this.withReadyReadModel(
       (generation) => this.resolveSidebarUnitsFromReadModel(generation, query),
       () => this.resolveSidebarUnitsLegacy(query),
+      false,
+      query.signal,
     );
   }
 
@@ -1098,6 +1110,8 @@ export class FileSessionIndex extends Disposable implements ISessionIndex {
     return this.withReadyReadModel(
       (generation) => this.countFromReadModel(generation, query),
       () => this.countLegacy(query),
+      false,
+      query.signal,
     );
   }
 
@@ -1168,7 +1182,9 @@ export class FileSessionIndex extends Disposable implements ISessionIndex {
     op: (generation: number) => Promise<T>,
     legacy: () => Promise<T>,
     exclusive = false,
+    signal?: AbortSignal,
   ): Promise<T> {
+    signal?.throwIfAborted();
     const readRevision = this.readModelRevision;
     if (!this.readModelEnabled()) return legacy();
     if (this.recoveryRequired) {
@@ -1185,8 +1201,9 @@ export class FileSessionIndex extends Disposable implements ISessionIndex {
     }
     let manifest: Checkpoint | undefined;
     try {
-      manifest = await this.queryStore.getCheckpoint(SESSION_INDEX_MANIFEST);
+      manifest = await this.queryStore.getCheckpoint(SESSION_INDEX_MANIFEST, signal);
     } catch (error) {
+      if (isAbortError(error, signal)) throw error;
       if (isQueryStoreBusy(error) || readRevision !== this.readModelRevision) throw new SessionIndexBuildingError();
       this.markDegraded('read model read failed', error);
       this.kickPrepare();
@@ -1200,6 +1217,7 @@ export class FileSessionIndex extends Disposable implements ISessionIndex {
     }
     const publishedManifest = manifest;
     const read = async (): Promise<T> => {
+      signal?.throwIfAborted();
       if (readRevision !== this.readModelRevision) throw new SessionIndexBuildingError();
       if (this.mirror.dirtyEpoch() !== undefined) {
         if (Date.now() >= this.activeResourceExhaustionCooldownUntil()) {
@@ -1209,7 +1227,16 @@ export class FileSessionIndex extends Disposable implements ISessionIndex {
       }
       let generation = publishedManifest.seq;
       if (exclusive) {
-        const published = await this.queryStore.getCheckpoint(SESSION_INDEX_MANIFEST);
+        let published: Checkpoint | undefined;
+        try {
+          published = await this.queryStore.getCheckpoint(SESSION_INDEX_MANIFEST, signal);
+        } catch (error) {
+          if (isAbortError(error, signal)) throw error;
+          if (isQueryStoreBusy(error) || readRevision !== this.readModelRevision) throw new SessionIndexBuildingError();
+          this.markDegraded('read model read failed', error);
+          this.kickPrepare();
+          throw new SessionIndexBuildingError();
+        }
         if (readRevision !== this.readModelRevision) throw new SessionIndexBuildingError();
         if (published === undefined) {
           this.kickPrepare();
@@ -1225,6 +1252,7 @@ export class FileSessionIndex extends Disposable implements ISessionIndex {
         if (readRevision !== this.readModelRevision) throw new SessionIndexBuildingError();
         return result;
       } catch (error) {
+        if (isAbortError(error, signal)) throw error;
         if (error instanceof AuthoritativeReadFailure) throw error.cause;
         if (isQueryStoreBusy(error) || readRevision !== this.readModelRevision) throw new SessionIndexBuildingError();
         this.markDegraded('read model read failed', error);

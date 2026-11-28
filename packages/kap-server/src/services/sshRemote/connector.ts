@@ -114,7 +114,16 @@ export class SshRemoteConnector {
       tunnel.signal.addEventListener('abort', () => this.stop(record.id), { once: true });
       return { id: record.id, endpoint: tunnel.endpoint, target: { ...record.target } };
     })().catch((error: unknown) => { if (this.slots.get(record.id) === current) this.stop(record.id); throw error; });
-    const result = await current.pending; signal.throwIfAborted(); return result;
+    const result = await new Promise<SshRemoteResolved>((resolve, reject) => {
+      if (signal.aborted) { reject(signal.reason); return; }
+      const onAbort = () => reject(signal.reason);
+      signal.addEventListener('abort', onAbort, { once: true });
+      current.pending!.then(
+        (value) => { signal.removeEventListener('abort', onAbort); resolve(value); },
+        (error) => { signal.removeEventListener('abort', onAbort); reject(error); },
+      );
+    });
+    signal.throwIfAborted(); return result;
   }
   private async open(profile: SshRemoteProfile, bootstrap: Bootstrap, signal: AbortSignal): Promise<SshTunnelProcess> {
     const tunnel = await this.process.tunnel(profile, Number(new URL(bootstrap.url).port), signal);

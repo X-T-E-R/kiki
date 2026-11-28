@@ -3,13 +3,20 @@ import type { KlientFrame } from '@kiki/klient/host';
 import {
   PEER_BRIDGE_CAPABILITY_CHUNKED_V1,
   PEER_BRIDGE_CAPABILITY_GROUP_IDENTITY_V1,
+  PEER_BRIDGE_CAPABILITY_GUI_FORWARD_V1,
   peerBridgeAttachPayloadSchema,
   peerBridgeResponseChunkPayloadSchema,
   peerBridgeResponsePayloadSchema,
 } from '@kiki/protocol';
 import { AdmissionError } from '../../services/connections/admission';
 
-export type PeerBridgeOperation = 'list' | 'read' | 'send' | 'wait' | 'create' | 'tools_list' | 'tools_call';
+export type PeerBridgeOperation = 'list' | 'read' | 'send' | 'wait' | 'create' | 'tools_list' | 'tools_call' | 'gui_forward';
+
+export interface PeerBridgeAdvertisement {
+  readonly directEndpoints?: readonly string[];
+  readonly relayEndpoints?: readonly string[];
+  readonly bootEpoch?: string;
+}
 
 export interface PeerBridgeReply {
   readonly status: number;
@@ -45,7 +52,16 @@ interface PendingForward {
   chunkBuffer?: PendingChunkBuffer;
 }
 
-const DEFAULT_PEER_BRIDGE_OPERATIONS: readonly PeerBridgeOperation[] = ['list', 'read', 'send', 'wait', 'create', 'tools_list', 'tools_call'];
+const DEFAULT_PEER_BRIDGE_OPERATIONS: readonly PeerBridgeOperation[] = [
+  'list',
+  'read',
+  'send',
+  'wait',
+  'create',
+  'tools_list',
+  'tools_call',
+  'gui_forward',
+];
 
 /** Resolve the PeerBridge chunk payload limit in bytes from option or `KIKI_PEER_BRIDGE_CHUNK_BYTES`. */
 export function resolvePeerBridgeChunkBytes(
@@ -137,7 +153,7 @@ export function resolvePeerBridgeMaxReadBytes(
 
 function maxResponseBytes(operation: PeerBridgeOperation, maxToolsCallBytes: number, maxReadBytes: number): number {
   if (operation === 'read') return maxReadBytes;
-  if (operation === 'tools_call') return maxToolsCallBytes;
+  if (operation === 'tools_call' || operation === 'gui_forward') return maxToolsCallBytes;
   if (operation === 'tools_list') return 512 * 1024;
   if (operation === 'list') return PEER_BRIDGE_LIST_MAX_RESPONSE_BYTES;
   return 16 * 1024;
@@ -145,11 +161,17 @@ function maxResponseBytes(operation: PeerBridgeOperation, maxToolsCallBytes: num
 
 export class PeerBridgeRegistry {
   private readonly sessions = new Map<string, Set<PeerBridgeConnection>>();
-  private readonly attachListeners = new Set<(grantId: string) => void>();
+  private readonly attachListeners = new Set<(grantId: string, advertisement?: PeerBridgeAdvertisement) => void>();
+  private readonly detachListeners = new Set<(grantId: string) => void>();
 
-  onDidAttach(listener: (grantId: string) => void): { dispose(): void } {
+  onDidAttach(listener: (grantId: string, advertisement?: PeerBridgeAdvertisement) => void): { dispose(): void } {
     this.attachListeners.add(listener);
     return { dispose: () => { this.attachListeners.delete(listener); } };
+  }
+
+  onDidDetach(listener: (grantId: string) => void): { dispose(): void } {
+    this.detachListeners.add(listener);
+    return { dispose: () => { this.detachListeners.delete(listener); } };
   }
 
   register(connection: PeerBridgeConnection): void {
@@ -158,7 +180,7 @@ export class PeerBridgeRegistry {
     const set = this.sessions.get(grantId) ?? new Set<PeerBridgeConnection>();
     set.add(connection);
     this.sessions.set(grantId, set);
-    for (const listener of this.attachListeners) listener(grantId);
+    for (const listener of this.attachListeners) listener(grantId, connection.advertisement);
   }
 
   unregister(connection: PeerBridgeConnection): void {
@@ -167,7 +189,14 @@ export class PeerBridgeRegistry {
     const set = this.sessions.get(grantId);
     if (set === undefined) return;
     set.delete(connection);
-    if (set.size === 0) this.sessions.delete(grantId);
+    if (set.size === 0) {
+      this.sessions.delete(grantId);
+      for (const listener of this.detachListeners) listener(grantId);
+    }
+  }
+
+  getAdvertisement(grantId: string): PeerBridgeAdvertisement | undefined {
+    return this.select(grantId)?.advertisement;
   }
 
   isAttached(grantId: string, operation?: PeerBridgeOperation): boolean {
@@ -198,6 +227,7 @@ export class PeerBridgeRegistry {
 export class PeerBridgeConnection {
   private attachedOperations: ReadonlySet<PeerBridgeOperation> | undefined;
   private peerCapabilities: ReadonlySet<string> = new Set();
+  private attachedAdvertisement: PeerBridgeAdvertisement | undefined;
   private readonly pending = new Map<string, PendingForward>();
   private readonly maxToolsCallBytes: number;
   private readonly maxReadBytes: number;
@@ -211,6 +241,10 @@ export class PeerBridgeConnection {
   ) {
     this.maxToolsCallBytes = resolvePeerBridgeMaxToolsCallBytes(limits);
     this.maxReadBytes = resolvePeerBridgeMaxReadBytes(limits);
+  }
+
+  get advertisement(): PeerBridgeAdvertisement | undefined {
+    return this.attachedAdvertisement;
   }
 
   isAttached(operation?: PeerBridgeOperation): boolean {
@@ -306,6 +340,22 @@ export class PeerBridgeConnection {
     if (requestedCaps.has(PEER_BRIDGE_CAPABILITY_GROUP_IDENTITY_V1)) {
       negotiatedCaps.push(PEER_BRIDGE_CAPABILITY_GROUP_IDENTITY_V1);
     }
+    if (requestedCaps.has(PEER_BRIDGE_CAPABILITY_GUI_FORWARD_V1)) {
+      negotiatedCaps.push(PEER_BRIDGE_CAPABILITY_GUI_FORWARD_V1);
+    }
+    const directEndpoints = parsed.data.directEndpoints?.filter((u) => u.trim() !== '');
+    const relayEndpoints = parsed.data.relayEndpoints?.filter((u) => u.trim() !== '');
+    const bootEpoch = parsed.data.bootEpoch?.trim();
+    this.attachedAdvertisement =
+      (directEndpoints !== undefined && directEndpoints.length > 0)
+      || (relayEndpoints !== undefined && relayEndpoints.length > 0)
+      || (bootEpoch !== undefined && bootEpoch !== '')
+        ? {
+            ...(directEndpoints !== undefined && directEndpoints.length > 0 ? { directEndpoints } : {}),
+            ...(relayEndpoints !== undefined && relayEndpoints.length > 0 ? { relayEndpoints } : {}),
+            ...(bootEpoch !== undefined && bootEpoch !== '' ? { bootEpoch } : {}),
+          }
+        : undefined;
     this.attachedOperations = new Set(operations);
     this.peerCapabilities = new Set(negotiatedCaps);
     this.registry.register(this);
@@ -422,6 +472,7 @@ export class PeerBridgeConnection {
 
   private detachInternal(): void {
     this.attachedOperations = undefined;
+    this.attachedAdvertisement = undefined;
     this.peerCapabilities = new Set();
     this.registry?.unregister(this);
     const active = [...this.pending.values()];

@@ -28,7 +28,7 @@ import type { MetaResponse, RemoteConnection } from '@kiki/protocol';
 import { settingsServerSnapshot, settingsSnapshot, subscribeSettings } from '@kiki/session-core/settings';
 
 import { useI18n } from '../i18n';
-import { createRemoteSpaceClient, type KikiClient } from '../lib/client';
+import { ApiError, createRemoteSpaceClient, type KikiClient } from '../lib/client';
 import {
   ConnectionScope,
   refreshSessionAttention,
@@ -58,6 +58,32 @@ export const PlaceClientPoolContext = createContext<PlaceClientPoolValue | null>
 
 export function useOptionalPlaceClientPool(): PlaceClientPoolValue | null {
   return useContext(PlaceClientPoolContext);
+}
+
+function isNonRetryableRemoteError(error: unknown): boolean {
+  if (error instanceof ApiError) {
+    if (
+      error.source === 'transport'
+      || error.code < 0
+      || error.code === 401
+      || error.code === 403
+      || error.code === 404
+      || error.code === 409
+      || error.code === 502
+      || error.code === 504
+      || error.code === 40101
+    ) {
+      return true;
+    }
+    return /connection_timeout|connection_unreachable|connection_paused|connection_not_approved|inbound_disabled|identity_changed|timeout/i.test(
+      `${error.reason ?? ''} ${error.message}`,
+    );
+  }
+  if (error instanceof Error) {
+    if (error.name === 'AbortError' || error.name === 'TimeoutError') return true;
+    return /connection_timeout|connection_unreachable|aborted|timeout/i.test(error.message);
+  }
+  return false;
 }
 
 export function PlaceClientsProvider({ children }: { readonly children: ReactNode }) {
@@ -135,7 +161,13 @@ export function PlaceClientsProvider({ children }: { readonly children: ReactNod
       disposeEntry(existing);
     }
     const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: 1, staleTime: 0, refetchOnWindowFocus: false } },
+      defaultOptions: {
+        queries: {
+          retry: (failureCount, error) => failureCount < 1 && !isNonRetryableRemoteError(error),
+          staleTime: 0,
+          refetchOnWindowFocus: false,
+        },
+      },
     });
     const remoteClient = createRemoteSpaceClient({
       endpoint: controlBaseUrl,
@@ -248,36 +280,43 @@ export function PlaceClientProvider({
     }
 
     setMetaState({ connectionId, meta: null, error: null });
-    const promise = entry.metaPromise ?? entry.client.meta();
-    entry.metaPromise = promise;
-    void promise.then(
-      (remoteMeta) => {
-        if (entry.metaPromise === promise) entry.metaPromise = null;
-        if (
-          (localServerHomeId !== undefined && remoteMeta.server_home_id === localServerHomeId) ||
-          (expectedHomeId !== undefined && remoteMeta.server_home_id !== expectedHomeId)
-        ) {
-          if (!cancelled) {
-            setMetaState({ connectionId, meta: null, error: t('sidebar.space.fail.identityChanged') });
+    const startMetaFetch = (allowShared: boolean) => {
+      const shared = allowShared ? entry.metaPromise : null;
+      const promise = shared ?? entry.client.meta();
+      if (shared === null) entry.metaPromise = promise;
+      void promise.then(
+        (remoteMeta) => {
+          if (entry.metaPromise === promise) entry.metaPromise = null;
+          if (
+            (localServerHomeId !== undefined && remoteMeta.server_home_id === localServerHomeId) ||
+            (expectedHomeId !== undefined && remoteMeta.server_home_id !== expectedHomeId)
+          ) {
+            if (!cancelled) {
+              setMetaState({ connectionId, meta: null, error: t('sidebar.space.fail.identityChanged') });
+            }
+            return;
           }
-          return;
-        }
-        entry.meta = remoteMeta;
-        if (!cancelled) {
-          setMetaState({ connectionId, meta: remoteMeta, error: null });
-        }
-      },
-      (err: unknown) => {
-        if (entry.metaPromise === promise) entry.metaPromise = null;
-        if (!cancelled) {
+          entry.meta = remoteMeta;
+          if (!cancelled) {
+            setMetaState({ connectionId, meta: remoteMeta, error: null });
+          }
+        },
+        (err: unknown) => {
+          if (entry.metaPromise === promise) entry.metaPromise = null;
+          if (cancelled) return;
+          if (shared !== null && err instanceof Error && err.name === 'AbortError') {
+            startMetaFetch(false);
+            return;
+          }
           setMetaState({
             connectionId,
             meta: null,
             error: err instanceof Error && err.message !== '' ? err.message : t('sidebar.space.fail.unreachable'),
           });
-        }
-      },
-    );
+        },
+      );
+    };
+    startMetaFetch(true);
 
     return () => { cancelled = true; };
   }, [entry, connectionId, expectedHomeId, localServerHomeId, attempt, t]);

@@ -121,9 +121,13 @@ export const peerBridgeInstallSchema = /* @__PURE__ */ z.object({
 export type PeerBridgeInstall = z.infer<typeof peerBridgeInstallSchema>;
 export const PEER_BRIDGE_CAPABILITY_CHUNKED_V1 = 'chunked_v1';
 export const PEER_BRIDGE_CAPABILITY_GROUP_IDENTITY_V1 = 'group_identity_v1';
+export const PEER_BRIDGE_CAPABILITY_GUI_FORWARD_V1 = 'gui_forward_v1';
 export const peerBridgeAttachPayloadSchema = /* @__PURE__ */ z.object({
-  operations: z.array(z.enum(['list', 'read', 'send', 'wait', 'create', 'tools_list', 'tools_call'])).min(1).max(7).optional(),
+  operations: z.array(z.enum(['list', 'read', 'send', 'wait', 'create', 'tools_list', 'tools_call', 'gui_forward'])).min(1).max(8).optional(),
   capabilities: z.array(z.string().min(1).max(64)).max(32).optional(),
+  directEndpoints: z.array(z.string().min(1).max(2048)).max(16).optional(),
+  relayEndpoints: z.array(z.string().min(1).max(2048)).max(16).optional(),
+  bootEpoch: z.string().min(1).max(128).optional(),
 }).strict();
 export type PeerBridgeAttachPayload = z.infer<typeof peerBridgeAttachPayloadSchema>;
 export const peerBridgeResponsePayloadSchema = /* @__PURE__ */ z.object({

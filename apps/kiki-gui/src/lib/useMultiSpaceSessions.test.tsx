@@ -267,4 +267,159 @@ describe('useMultiSpaceSessions sidebar_groups & cross-host coalescing', () => {
     });
     expect(peerGroupMembers).toHaveBeenCalledWith('grp_shared', expect.objectContaining({ cursor: 'cur_1' }));
   });
+
+  it('includes degraded remotes in multi-space polling, skips retainOnly before remote list resolves, and does not cascade sessions/workspaces after non-404 meta timeout', async () => {
+    const degradedMeta = vi.fn().mockResolvedValue({
+      server_home_id: 'home_degraded',
+      capabilities: {},
+    });
+    const degradedListSessions = vi.fn().mockResolvedValue({
+      items: [makeRow('s_deg_1', 'DERP remote task', '2026-06-01T10:00:00Z')],
+      has_more: false,
+    });
+    const timeoutMeta = vi.fn().mockRejectedValue(new Error('connection_timeout'));
+    const timeoutListSessions = vi.fn().mockResolvedValue({ items: [], has_more: false });
+    const timeoutListWorkspaces = vi.fn().mockResolvedValue({ items: [] });
+
+    let resolveConnections!: (items: RemoteConnection[]) => void;
+    const pendingConnections = new Promise<RemoteConnection[]>((resolve) => { resolveConnections = resolve; });
+    const retainOnlySpy = vi.fn();
+
+    const makeClient = (
+      meta: ReturnType<typeof vi.fn>,
+      listSessions: ReturnType<typeof vi.fn>,
+      listWorkspaceCatalog: ReturnType<typeof vi.fn>,
+    ) => ({
+      meta,
+      listSessions,
+      listWorkspaceCatalog,
+      dispose: vi.fn().mockResolvedValue(undefined),
+      klient: { rest: { rooms: { listItems: vi.fn().mockResolvedValue([]) } } },
+    });
+
+    const entries = new Map<string, {
+      connectionId: string;
+      generationKey: string;
+      client: ReturnType<typeof makeClient>;
+      queryClient: QueryClient;
+      meta: null;
+      metaPromise: null;
+    }>([
+      ['conn_degraded', {
+        connectionId: 'conn_degraded',
+        generationKey: 'g1',
+        client: makeClient(degradedMeta, degradedListSessions, vi.fn().mockResolvedValue({ items: [] })),
+        queryClient: new QueryClient(),
+        meta: null,
+        metaPromise: null,
+      }],
+      ['conn_timeout', {
+        connectionId: 'conn_timeout',
+        generationKey: 'g2',
+        client: makeClient(timeoutMeta, timeoutListSessions, timeoutListWorkspaces),
+        queryClient: new QueryClient(),
+        meta: null,
+        metaPromise: null,
+      }],
+    ]);
+
+    const placePool = {
+      getOrCreateEntry: (id: string) => entries.get(id) ?? null,
+      getOrCreateClient: (id: string) => entries.get(id)?.client ?? null,
+      revoke: vi.fn(),
+      retainOnly: retainOnlySpy,
+      subscribeMutation: () => () => {},
+    };
+
+    const connection = {
+      client: {
+        baseUrl: 'http://127.0.0.1:58627',
+        klient: { rest: { connections: { list: () => pendingConnections } } },
+      },
+      localClient: {
+        baseUrl: 'http://127.0.0.1:58627',
+        klient: { rest: { connections: { list: () => pendingConnections } } },
+      },
+      config: { url: 'http://127.0.0.1:58627', token: 'tok' },
+      connectionSource: 'local' as const,
+      connectionId: undefined,
+      spaceKey: 'main',
+      localSpaceKey: 'main',
+      meta: { server_home_id: 'home_local', capabilities: {} },
+    };
+
+    const emptySessions: never[] = [];
+    const emptyRooms: never[] = [];
+    const emptyWorkspaces: never[] = [];
+    let latest!: MultiSpaceSessionsResult;
+    function Harness() {
+      const result = useMultiSpaceSessions({
+        activeSessions: emptySessions,
+        activeRooms: emptyRooms,
+        activeWorkspaces: emptyWorkspaces,
+        enabled: true,
+      });
+      useEffect(() => { latest = result; });
+      return null;
+    }
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <I18nProvider>
+            <HostProvider host={browserHost}>
+              <ConnectionContext.Provider value={connection as unknown as ConnectionValue}>
+                <PlaceClientPoolContext.Provider value={placePool as unknown as PlaceClientPoolValue}>
+                  <Harness />
+                </PlaceClientPoolContext.Provider>
+              </ConnectionContext.Provider>
+            </HostProvider>
+          </I18nProvider>
+        </QueryClientProvider>,
+      );
+    });
+
+    expect(retainOnlySpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveConnections([
+        {
+          id: 'conn_degraded',
+          label: 'Mac DERP',
+          endpoint: 'https://100.64.0.2:19918',
+          target: { homeId: 'home_degraded', hostId: 'host_mac', protocol: 1 },
+          credentialRef: 'conn_degraded',
+          purposes: ['gui'],
+          enabled: true,
+          backgroundSummary: true,
+          state: 'degraded',
+          rttMs: 1800,
+          activeLeases: 0,
+        },
+        {
+          id: 'conn_timeout',
+          label: 'Blackhole Laptop',
+          endpoint: 'https://192.168.1.99:19918',
+          target: { homeId: 'home_timeout', hostId: 'host_bh', protocol: 1 },
+          credentialRef: 'conn_timeout',
+          purposes: ['gui'],
+          enabled: true,
+          backgroundSummary: true,
+          state: 'online',
+          activeLeases: 0,
+        },
+      ]);
+    });
+
+    await vi.waitFor(() => {
+      expect(degradedListSessions).toHaveBeenCalledTimes(1);
+      expect(timeoutMeta).toHaveBeenCalledTimes(1);
+    }, { timeout: 2_000 });
+
+    expect(retainOnlySpy).toHaveBeenCalledWith(new Set(['conn_degraded', 'conn_timeout']));
+    expect(timeoutListSessions).not.toHaveBeenCalled();
+    expect(timeoutListWorkspaces).not.toHaveBeenCalled();
+    expect(latest.sources.some((s) => s.spaceKey === 'remote:conn_degraded' && s.sessions.some((x) => x.id === 's_deg_1'))).toBe(true);
+  });
 });

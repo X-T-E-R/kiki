@@ -388,7 +388,7 @@ export interface HttpRestFacade {
   readonly providerQuotas: import('./provider-quota.js').ProviderQuotaFacade;
   readonly portableSpaces: import('./portable-spaces.js').PortableSpacesFacade;
   healthz(baseUrlOverride?: string): Promise<boolean>;
-  meta(): Promise<MetaResponse & { readonly experimental_flags?: Record<string, boolean> }>;
+  meta(options?: HttpRestRequestOptions): Promise<MetaResponse & { readonly experimental_flags?: Record<string, boolean> }>;
   renewLease(body: { readonly lease_id?: string }): Promise<{
     readonly lease_id: string;
     readonly expires_at: number;
@@ -581,7 +581,7 @@ export interface HttpRestFacade {
 
   readonly workspaces: {
     list(): Promise<import('@kiki/protocol').ListWorkspacesResponse>;
-    listCatalog(opts?: { readonly includeTrust?: boolean }): Promise<import('@kiki/protocol').ListWorkspaceCatalogResponse>;
+    listCatalog(opts?: { readonly includeTrust?: boolean }, options?: HttpRestRequestOptions): Promise<import('@kiki/protocol').ListWorkspaceCatalogResponse>;
     detail(workspaceId: string): Promise<import('@kiki/protocol').Workspace>;
     inspect(root: string): Promise<import('@kiki/protocol').InspectWorkspaceResponse>;
     rename(workspaceId: string, name: string): Promise<import('@kiki/protocol').Workspace>;

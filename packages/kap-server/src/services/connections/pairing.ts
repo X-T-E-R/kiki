@@ -182,6 +182,23 @@ export function directEndpoints(bound: { host: string; port: number } | number, 
     .sort((left, right) => left[1].rank - right[1].rank || left[1].order - right[1].order)
     .map(([url]) => url);
 }
+export const DEFAULT_PEER_PORT = 19918;
+
+/** Resolves the preferred PeerListeners port, decoupling ephemeral `--port 0` daemons onto stable `19918`. */
+export function resolvePreferredPeerPort(
+  requestedPort: number,
+  boundPort: number,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const raw = env['KIKI_PEER_PORT'];
+  if (raw !== undefined && raw.trim() !== '') {
+    const parsed = Number.parseInt(raw.trim(), 10);
+    if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 65535) return parsed;
+  }
+  if (requestedPort === 0) return DEFAULT_PEER_PORT;
+  return boundPort;
+}
+
 export class PeerListeners {
   private readonly servers = new Map<string, { url: string; rank: number; order: number; close: () => Promise<void> }>();
   private loopbackServer?: { url: string; close: () => Promise<void> };

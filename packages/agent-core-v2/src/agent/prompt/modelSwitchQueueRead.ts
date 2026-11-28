@@ -300,6 +300,32 @@ export class PersistedModelSwitchReader {
         await this.prefixProof(scope, state.watermark, pinned) !== state.proof);
       if (changed) state = undefined;
       if (state === undefined) {
+        if (!pinned.sealed && source.size > READ_BYTES * 2) {
+          const wirePath = this.host.storage.pathFor?.(scope, AGENT_WIRE_RECORD_KEY);
+          if (wirePath !== undefined) {
+            const scanned = await scanColdWireMarkers(wirePath, ['prompt.model_switch'], signal, READ_BYTES * 2);
+            if (scanned !== undefined && scanned.matches.get('prompt.model_switch') !== true) {
+              const after = await this.source(scope, pinned);
+              if (this.canAppend(source, after) && after.size === source.size) {
+                const fastProof = await this.prefixProof(scope, source.size, pinned);
+                this.states.delete(scope);
+                this.states.set(scope, {
+                  source: after,
+                  watermark: source.size,
+                  proof: fastProof,
+                  switches: modelSwitchQueueKey.initial(),
+                  queue: promptQueueKey.initial(),
+                  offset: source.size,
+                  pending: Buffer.alloc(0),
+                  skip: false,
+                  complete: true,
+                });
+                while (this.states.size > 16) this.states.delete(this.states.keys().next().value!);
+                return [];
+              }
+            }
+          }
+        }
         const proof = await this.prefixProof(scope, source.size, pinned);
         const checkpoint = changed ? undefined : await this.checkpoint(scope, source.size, source.mtimeMs, signal);
         const offset = checkpoint?.offset ?? 0;

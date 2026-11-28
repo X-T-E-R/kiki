@@ -86,6 +86,7 @@ export interface SessionListQuery {
   readonly beforePosition?: { readonly updatedAt: number; readonly id: string };
   /** Keyset cursor: the page strictly newer than this session id. */
   readonly after?: string;
+  readonly signal?: AbortSignal;
 }
 
 export interface SidebarUnitListQuery {
@@ -133,6 +134,7 @@ export interface SidebarUnitResolveResult extends SidebarResolveUnitsResult<Sess
 export interface SessionCountQuery {
   readonly workspaceIds?: readonly string[];
   readonly includeArchived?: boolean;
+  readonly signal?: AbortSignal;
 }
 
 export type SessionIndexState = 'uninitialized' | 'preparing' | 'ready' | 'degraded';

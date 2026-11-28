@@ -164,7 +164,7 @@ export function useSpacePreferencesFrame(target: SpaceSettingsTarget | null): vo
       signal.throwIfAborted();
       return next;
     },
-    enabled: identity !== null,
+    enabled: identity !== null && Boolean(serverIdentity),
     staleTime: 30_000,
     retry: false,
   });

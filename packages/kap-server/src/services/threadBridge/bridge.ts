@@ -380,14 +380,19 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
     await this.change(async () => {
       if (epoch !== this.connections.credentialEpoch(input.connectionId)) denied('connection_not_approved');
       const record = this.connections.get(input.connectionId);
-      const outboundCredential = connectionGrantId === undefined || record.transport?.kind === 'peer_socket'
+      const isReversePeerInstall = connectionGrantId !== undefined
+        && (record.transport?.kind === 'peer_socket' || record.reversePeerGrantId === connectionGrantId)
+        && this.admission.approvedPeer(connectionGrantId)?.allowBridge === true;
+      const outboundCredential = connectionGrantId === undefined || isReversePeerInstall
         ? undefined
         : await this.connections.secrets.read<{ grantId: string }>({ connectionId: record.credentialRef, purpose: 'gui' }).catch((error: NodeJS.ErrnoException) => {
           if (error.code === 'ENOENT') return undefined;
           throw error;
         });
       if (connectionGrantId !== undefined) {
-        if (outboundCredential !== undefined) {
+        if (isReversePeerInstall) {
+          if (!this.admission.approvedPeer(connectionGrantId)?.allowBridge) denied('connection_not_approved');
+        } else if (outboundCredential !== undefined) {
           if (outboundCredential.grantId !== connectionGrantId) denied('connection_not_approved');
         } else if (record.purposes.includes('gui') || !this.admission.approvedPeer(connectionGrantId)?.allowBridge) {
           denied('connection_not_approved');
@@ -408,6 +413,28 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
     this.emitChange();
     const { connectionGrantId: _connectionGrantId, ...publicLink } = link;
     return publicLink;
+  }
+  async remapConnectionIds(remapped: ReadonlyMap<string, string>): Promise<number> {
+    if (remapped.size === 0) return 0;
+    let updated = 0;
+    await this.change(() => {
+      for (const entry of this.state.outbound) {
+        const nextId = remapped.get(entry.connectionId);
+        if (nextId !== undefined && nextId !== entry.connectionId) {
+          entry.connectionId = nextId;
+          updated += 1;
+        }
+      }
+      for (const entry of this.state.outbox) {
+        const nextId = remapped.get(entry.receipt.connectionId);
+        if (nextId !== undefined && nextId !== entry.receipt.connectionId) {
+          entry.receipt.connectionId = nextId;
+          updated += 1;
+        }
+      }
+    });
+    if (updated > 0) this.emitChange();
+    return updated;
   }
   async installFromPeer(peerGrantId: string, input: PeerBridgeInstall): Promise<BridgeLink> {
     const peer = this.admission.approvedPeer(peerGrantId);
@@ -680,9 +707,15 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
   }
   private resolveOutboundEntryCeiling(entry: Outbound): PermissionMode {
     const record = this.connections.list().find((item) => item.id === entry.connectionId);
-    if (record?.transport?.kind === 'peer_socket' && entry.connectionGrantId !== undefined) {
+    if (
+      entry.connectionGrantId !== undefined
+      && (record?.transport?.kind === 'peer_socket' || record?.reversePeerGrantId === entry.connectionGrantId)
+    ) {
       const peer = this.admission.approvedPeer(entry.connectionGrantId);
       if (peer?.trustTier === 'trusted_personal') {
+        return entry.grant.permissionCeiling ?? 'yolo';
+      }
+      if (record?.localTrusted === true || record?.trustTier === 'trusted_personal') {
         return entry.grant.permissionCeiling ?? 'yolo';
       }
       return constrainPermissionMode(entry.grant.permissionCeiling ?? 'auto', 'auto');
@@ -1387,17 +1420,20 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
     const controllers = this.outgoing.get(link.grant.id) ?? new Set<AbortController>(); controllers.add(controller); this.outgoing.set(link.grant.id, controllers);
     try {
       const { credential } = await this.connections.secrets.read<{ credential: string }>({ connectionId: link.grant.id, purpose: 'bridge' });
-      if (record.transport?.kind === 'peer_socket') {
-        const transport = await this.connections.acquireTransport(link.connectionId, lease.signal, 'bridge');
-        if (!sameIdentity(transport.target, descriptor.target)) denied('bridge_identity_mismatch');
+      const sendOverReverseSocket = async (grantId: string): Promise<T> => {
         if (this.peerBridges === undefined) throw new AdmissionError(503, 'peer_bridge_offline');
-        const reply = await this.peerBridges.forward(record.transport.grantId, operation, credential, body, lease.signal);
+        const reply = await this.peerBridges.forward(grantId, operation, credential, body, lease.signal);
         const envelope = reply.envelope as RemoteEnvelope<T>;
         if (reply.status < 200 || reply.status >= 300 || envelope.code !== 0) {
           throwBridgeEnvelopeError(reply.status >= 200 && reply.status < 300 ? 409 : reply.status, envelope);
         }
         if (envelope.data === null || typeof envelope.data !== 'object' || !sameIdentity(envelope.data.identity, descriptor.target)) denied('bridge_identity_mismatch');
         return envelope.data.result;
+      };
+      if (record.transport?.kind === 'peer_socket') {
+        const transport = await this.connections.acquireTransport(link.connectionId, lease.signal, 'bridge');
+        if (!sameIdentity(transport.target, descriptor.target)) denied('bridge_identity_mismatch');
+        return await sendOverReverseSocket(record.transport.grantId);
       }
       const serializedBody = JSON.stringify(body);
       const responseLimit = operation === 'read' ? SESSION_READ_BODY_BYTES : operation === 'tools_call' ? 16 * 1024 * 1024 : operation === 'tools_list' ? 512 * 1024 : operation === 'list' ? PEER_BRIDGE_LIST_MAX_RESPONSE_BYTES : 16 * 1024;
@@ -1434,6 +1470,16 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
       try {
         return await sendOverHttp();
       } catch (firstError) {
+        if (
+          record.reversePeerGrantId !== undefined
+          && this.peerBridges?.isAttached(record.reversePeerGrantId, operation)
+          && !parent?.aborted
+          && !this.lifetime.signal.aborted
+          && !lease.signal.aborted
+          && !(firstError instanceof AdmissionError && firstError.status < 500)
+        ) {
+          return await sendOverReverseSocket(record.reversePeerGrantId);
+        }
         if (operation === 'tools_call' || parent?.aborted || this.lifetime.signal.aborted || lease.signal.aborted || !isRetryableTransportError(firstError)) {
           throw firstError;
         }

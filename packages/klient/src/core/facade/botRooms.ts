@@ -9,7 +9,7 @@ export interface GlobalBotsFacade {
 }
 export interface GlobalRoomsFacade {
   list(): Promise<readonly RoomDocument[]>;
-  listItems(): Promise<readonly RoomListItem[]>;
+  listItems(options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number }): Promise<readonly RoomListItem[]>;
   get(roomId: string): Promise<RoomDocument | undefined>;
   create(input: CreateRoomInput): Promise<RoomDocument>;
   createFromThreads(input: CreateThreadRoomInput): Promise<RoomDocument>;

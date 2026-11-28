@@ -5536,4 +5536,43 @@ describe('FileSessionIndex (read model)', () => {
       querySpy.mockRestore();
     }
   });
+
+  it('rethrows caller abort and query-store cancellation from listRecent and count without degrading the ready read model', async () => {
+    await seedSession('sess-abort-1', { title: 'abort', createdAt: 10, updatedAt: 20, archived: false });
+    const store = build();
+    await store.prepare();
+    store.stopReconcileLoop();
+    expect(store.status().state).toBe('ready');
+    expect(store.status().degradedCount).toBe(0);
+
+    const aborted = new AbortController();
+    aborted.abort(new DOMException('Caller cancelled', 'AbortError'));
+    await expect(store.listRecent({ limit: 10, signal: aborted.signal })).rejects.toThrow(/Caller cancelled/);
+    await expect(store.count({ signal: aborted.signal })).rejects.toThrow(/Caller cancelled/);
+    expect(store.status().state).toBe('ready');
+    expect(store.status().degradedCount).toBe(0);
+
+    const checkpointSpy = vi.spyOn(queryStore, 'getCheckpoint').mockRejectedValueOnce(
+      new DOMException('Query store read cancelled', 'AbortError'),
+    );
+    try {
+      await expect(store.listRecent({ limit: 10 })).rejects.toThrow(/Query store read cancelled/);
+    } finally {
+      checkpointSpy.mockRestore();
+    }
+    expect(store.status().state).toBe('ready');
+    expect(store.status().degradedCount).toBe(0);
+
+    const listKeysSpy = vi.spyOn(queryStore, 'listKeys').mockRejectedValueOnce(
+      new DOMException('Query store read cancelled', 'AbortError'),
+    );
+    try {
+      await expect(store.count({})).rejects.toThrow(/Query store read cancelled/);
+    } finally {
+      listKeysSpy.mockRestore();
+    }
+    expect(store.status().state).toBe('ready');
+    expect(store.status().degradedCount).toBe(0);
+    expect(await store.count({})).toBe(1);
+  });
 });

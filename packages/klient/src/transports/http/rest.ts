@@ -131,7 +131,10 @@ export function createHttpRestFacade(transport: HttpRestTransport, validator?: H
       }
     },
 
-    meta: () => transport.json<MetaResponse & { readonly experimental_flags?: Record<string, boolean> }>('/meta'),
+    meta: (options) => transport.json<MetaResponse & { readonly experimental_flags?: Record<string, boolean> }>('/meta', {
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+    }),
 
     renewLease: (body) => transport.json<{
       readonly lease_id: string;
@@ -492,7 +495,10 @@ export function createHttpRestFacade(transport: HttpRestTransport, validator?: H
     },
     rooms: {
       list: () => transport.json('/rooms'),
-      listItems: () => transport.json('/rooms/items'),
+      listItems: (options) => transport.json('/rooms/items', {
+        signal: options?.signal,
+        timeoutMs: options?.timeoutMs,
+      }),
       get: (id) => transport.json(`/rooms/${encodeURIComponent(id)}`),
       create: (body) => transport.json('/rooms', { method: 'POST', body }),
       createFromThreads: (body) => transport.json('/rooms/from-threads', { method: 'POST', body }),
@@ -588,8 +594,10 @@ export function createHttpRestFacade(transport: HttpRestTransport, validator?: H
 
     workspaces: {
       list: () => transport.json('/workspaces'),
-      listCatalog: (opts) => transport.json('/workspaces', {
+      listCatalog: (opts, options) => transport.json('/workspaces', {
         query: opts?.includeTrust === true ? { view: 'catalog', include_trust: '1' } : { view: 'catalog' },
+        signal: options?.signal,
+        timeoutMs: options?.timeoutMs,
       }),
       detail: (workspaceId: string) => transport.json(`/workspaces/${encodeURIComponent(workspaceId)}`),
       trust: (workspaceId: string) => transport.json(`/workspaces/${encodeURIComponent(workspaceId)}/trust`),

@@ -506,4 +506,19 @@ describe('confirmed endpoint identity consumers', () => {
     expect(localStorage.getItem('kiki.spacePreferences.cache')).toBe(cache);
     for (const spy of [read, preview, apply, importPreferences]) expect(spy).not.toHaveBeenCalled();
   });
+
+  it('waits for non-empty server_id before issuing homes.detail so boot never fires an unidentified duplicate scan', async () => {
+    const read = vi.fn().mockResolvedValue(detail());
+    const client = mockClient({ detail: read });
+    surfaceConnection = { client, meta: { server_id: '', current_space_id: 'main' } };
+    function UnidentifiedFrame() {
+      useSpacePreferencesFrame({ client, identity: { serverId: '', homeId: 'main' } });
+      return null;
+    }
+    await act(async () => {
+      root.render(createElement(QueryClientProvider, { client: query }, createElement(UnidentifiedFrame)));
+    });
+    await flush();
+    expect(read).not.toHaveBeenCalled();
+  });
 });

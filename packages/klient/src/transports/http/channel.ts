@@ -127,11 +127,35 @@ interface QueuedBatchCall {
   timeoutHandle?: ReturnType<typeof setTimeout>;
 }
 
-interface ActiveListen {
-  readonly frame: KlientFrame;
+interface ListenSubscriber {
   readonly handler: (data: unknown) => void;
   readonly onError?: (error: Error, terminal?: boolean) => void;
   readonly onReady?: () => void;
+}
+
+interface ActiveListen {
+  readonly id: string;
+  readonly key: string;
+  readonly frame: KlientFrame;
+  ready: boolean;
+  readonly subscribers: Set<ListenSubscriber>;
+}
+
+interface CoalescedCallFlight {
+  readonly connection: Pick<HttpChannelOptions, 'endpoint' | 'token'>;
+  readonly timeoutMs: number;
+  readonly controller: AbortController;
+  readonly promise: Promise<unknown>;
+  waiters: number;
+}
+
+const COALESCED_READ_PROCEDURES = new Set([
+  'agentPanelService.read',
+  'agentPromptService.listModelSwitches',
+]);
+
+function listenSubscriptionKey(frame: KlientFrame): string {
+  return `${frame.scope ?? ''}\0${frame.workspaceId ?? ''}\0${frame.sessionId ?? ''}\0${frame.agentId ?? ''}\0${frame.service ?? ''}\0${frame.event ?? ''}`;
 }
 
 interface PendingStream {
@@ -153,6 +177,7 @@ export class HttpChannel implements KlientChannel {
   private readonly readingTimeoutMs: () => number;
   private readonly socket: HttpEventSocket;
   private readonly activeCalls = new Set<ActiveCall>();
+  private readonly coalescedCalls = new Map<string, CoalescedCallFlight>();
   private readonly batchEnabled: boolean;
   private readonly maxBatchSize: number;
   private readonly batchWindowMs: number;
@@ -560,6 +585,90 @@ export class HttpChannel implements KlientChannel {
     }
     const procedure = createProcedure(scope, service, method);
     const params = trimTrailingUndefined(args);
+    if (COALESCED_READ_PROCEDURES.has(`${service}.${method}`)) {
+      return this.callCoalesced(procedure, params, options);
+    }
+    return this.dispatchProcedureCall(procedure, params, options);
+  }
+
+  private callCoalesced(
+    procedure: KlientProcedure,
+    params: unknown[],
+    options?: CallOptions,
+  ): Promise<unknown> {
+    if (options?.signal?.aborted === true) {
+      return Promise.reject(options.signal.reason ?? createAbortError());
+    }
+    let paramsKey: string;
+    try {
+      paramsKey = JSON.stringify(params);
+    } catch {
+      return this.dispatchProcedureCall(procedure, params, options);
+    }
+    const timeoutMs = options?.timeoutMs ?? this.defaultTimeoutMs;
+    const key = `${this.connection.endpoint}\0${procedure.scope}\0${procedure.workspaceId ?? ''}\0${procedure.sessionId ?? ''}\0${procedure.agentId ?? ''}\0${procedure.service}.${procedure.method}\0${paramsKey}`;
+    let flight = this.coalescedCalls.get(key);
+    if (flight === undefined || flight.connection !== this.connection || flight.timeoutMs !== timeoutMs) {
+      const controller = new AbortController();
+      const created: CoalescedCallFlight = {
+        connection: this.connection,
+        timeoutMs,
+        controller,
+        waiters: 0,
+        promise: Promise.resolve(),
+      };
+      const promise = this.dispatchProcedureCall(procedure, params, {
+        signal: controller.signal,
+        timeoutMs: options?.timeoutMs,
+      }).finally(() => {
+        if (this.coalescedCalls.get(key) === created) {
+          this.coalescedCalls.delete(key);
+        }
+      });
+      (created as { promise: Promise<unknown> }).promise = promise;
+      this.coalescedCalls.set(key, created);
+      flight = created;
+    }
+    const activeFlight = flight;
+    activeFlight.waiters += 1;
+    const sourceSignal = options?.signal;
+    return new Promise<unknown>((resolve, reject) => {
+      let settled = false;
+      const onAbort = (): void => {
+        if (settled) return;
+        settled = true;
+        activeFlight.waiters -= 1;
+        if (activeFlight.waiters <= 0) {
+          if (this.coalescedCalls.get(key) === activeFlight) {
+            this.coalescedCalls.delete(key);
+          }
+          activeFlight.controller.abort(sourceSignal?.reason);
+        }
+        reject(sourceSignal?.reason ?? createAbortError());
+      };
+      sourceSignal?.addEventListener('abort', onAbort, { once: true });
+      activeFlight.promise.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          sourceSignal?.removeEventListener('abort', onAbort);
+          resolve(value);
+        },
+        (error) => {
+          if (settled) return;
+          settled = true;
+          sourceSignal?.removeEventListener('abort', onAbort);
+          reject(error);
+        },
+      );
+    });
+  }
+
+  private dispatchProcedureCall(
+    procedure: KlientProcedure,
+    params: unknown[],
+    options?: CallOptions,
+  ): Promise<unknown> {
     if (!this.batchEnabled || !this.batchSupported) {
       return this.dispatchSingleCall(procedure, params, options);
     }
@@ -1043,6 +1152,7 @@ export class HttpChannel implements KlientChannel {
   close(): Promise<void> {
     if (this.closed) return Promise.resolve();
     this.closed = true;
+    this.coalescedCalls.clear();
     this.drainQueuedBatch(() => new Error('http closed'));
     for (const call of this.activeCalls) call.controller.abort();
     this.activeCalls.clear();
@@ -1056,6 +1166,7 @@ class HttpEventSocket {
   private token: string | undefined;
   private readonly WebSocketCtor: typeof WebSocket | undefined;
   private readonly listens = new Map<string, ActiveListen>();
+  private readonly listensByKey = new Map<string, ActiveListen>();
   private readonly streams = new Map<string, PendingStream>();
   private ws: WebSocket | undefined;
   private socketGeneration = 0;
@@ -1296,26 +1407,46 @@ class HttpEventSocket {
     onReady?: () => void,
   ): IDisposable {
     this.requireWebSocket();
-    const id = this.nextId();
     const base = {
       type: 'subscribe',
-      id,
       scope: scopeKindOf(scope),
       workspaceId: scope.workspaceId,
       sessionId: scope.sessionId,
       agentId: scope.agentId,
     };
-    const frame: KlientFrame =
+    const template: KlientFrame =
       source.kind === 'stream'
         ? { ...base, event: source.name }
         : { ...base, service: source.service, event: source.event };
-    this.listens.set(id, { frame, handler, onError, onReady });
-    this.ensureConnected();
-    if (this.state === 'open') this.send(frame);
+    const key = listenSubscriptionKey(template);
+    const subscriber: ListenSubscriber = { handler, onError, onReady };
+    let active = this.listensByKey.get(key);
+    if (active !== undefined) {
+      active.subscribers.add(subscriber);
+      if (active.ready && this.state === 'open') {
+        queueMicrotask(() => {
+          if (active!.subscribers.has(subscriber) && active!.ready && this.state === 'open') {
+            subscriber.onReady?.();
+          }
+        });
+      }
+    } else {
+      const id = this.nextId();
+      const frame: KlientFrame = { ...template, id };
+      active = { id, key, frame, ready: false, subscribers: new Set([subscriber]) };
+      this.listens.set(id, active);
+      this.listensByKey.set(key, active);
+      this.ensureConnected();
+      if (this.state === 'open') this.send(frame);
+    }
+    const target = active;
     return {
       dispose: () => {
-        if (!this.listens.delete(id)) return;
-        if (this.state === 'open') this.send({ type: 'unsubscribe', id });
+        if (!target.subscribers.delete(subscriber)) return;
+        if (target.subscribers.size > 0) return;
+        if (this.listensByKey.get(target.key) === target) this.listensByKey.delete(target.key);
+        if (!this.listens.delete(target.id)) return;
+        if (this.state === 'open') this.send({ type: 'unsubscribe', id: target.id });
       },
     };
   }
@@ -1444,6 +1575,7 @@ class HttpEventSocket {
     for (const stream of this.streams.values()) stream.error(error);
     this.streams.clear();
     this.listens.clear();
+    this.listensByKey.clear();
     this.sessionViews.close();
     this.terminals.close();
   }
@@ -1515,7 +1647,10 @@ class HttpEventSocket {
           this.reconnectAttempt = 0;
         }
       }, STABLE_OPEN_RESET_MS);
-      for (const listen of this.listens.values()) this.send(listen.frame);
+      for (const listen of this.listens.values()) {
+        listen.ready = false;
+        this.send(listen.frame);
+      }
       for (const stream of this.streams.values()) this.sendStream(stream);
       this.sessionViews.opened();
       this.terminals.opened();
@@ -1571,17 +1706,26 @@ class HttpEventSocket {
     }
     const id = typeof frame.id === 'string' ? frame.id : '';
     switch (frame.type) {
-      case 'subscribed':
-        this.listens.get(id)?.onReady?.();
+      case 'subscribed': {
+        const listen = this.listens.get(id);
+        if (listen === undefined) return;
+        listen.ready = true;
+        for (const sub of [...listen.subscribers]) sub.onReady?.();
         return;
-      case 'event':
-        this.listens.get(id)?.handler(frame.data);
+      }
+      case 'event': {
+        const listen = this.listens.get(id);
+        if (listen === undefined) return;
+        for (const sub of [...listen.subscribers]) sub.handler(frame.data);
         return;
+      }
       case 'error': {
         const listen = this.listens.get(id);
         if (listen === undefined) return;
         this.listens.delete(id);
-        listen.onError?.(frameError(frame), true);
+        if (this.listensByKey.get(listen.key) === listen) this.listensByKey.delete(listen.key);
+        const err = frameError(frame);
+        for (const sub of [...listen.subscribers]) sub.onError?.(err, true);
         return;
       }
       case 'stream_data':
@@ -1613,7 +1757,10 @@ class HttpEventSocket {
 
   private notifyDisconnect(error: Error): void {
     clearTimeout(this.establishmentTimer);
-    for (const listen of this.listens.values()) listen.onError?.(error, false);
+    for (const listen of this.listens.values()) {
+      listen.ready = false;
+      for (const sub of [...listen.subscribers]) sub.onError?.(error, false);
+    }
     this.sessionViews.disconnected(error);
     this.terminals.disconnected(error);
   }

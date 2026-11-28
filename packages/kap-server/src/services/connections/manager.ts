@@ -1,17 +1,51 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { clearPinnedCandidateRoutes, closePinnedAgents, evictPinnedAgent, isIdempotentHttpMethod, isRetryableTransportError, peerFetch, requirePinnedTls, setPinnedCandidateRoutes, type PeerFetchInit, type PinnedCandidateRoutes } from './peerTls';
+import { networkInterfaces } from 'node:os';
+import {
+  classifyEndpointTransport,
+  clearPinnedCandidateRoutes,
+  closePinnedAgents,
+  evictPinnedAgent,
+  getSelectedPeerRoute,
+  isIdempotentHttpMethod,
+  isRetryableTransportError,
+  notePeerNetworkChanged,
+  peerFetch,
+  requirePinnedTls,
+  setPinnedCandidateRoutes,
+  type PeerFetchInit,
+  type PinnedCandidateRoutes,
+} from './peerTls';
 import { z } from 'zod';
 import { ConnectionSecretStore } from './secrets';
 import { join } from 'node:path';
 import {
-  CONNECTION_OPERATIONS, bridgeGrantSchema, connectionHandshakeSchema, connectionIdentitySchema, connectionOperationPath, connectionProvisionResultSchema, isDirectConnectionHost, remoteConnectionSchema, spaceSummarySchema,
-  type BridgeOperation, type ConnectionAddInput, type ConnectionBrokerInput, type ConnectionIdentity, type ConnectionOperation, type RemoteConnection, type SshConnectionRegisterInput, type SshRemoteProfile,
+  CONNECTION_OPERATIONS,
+  PEER_BRIDGE_CAPABILITY_GUI_FORWARD_V1,
+  bridgeGrantSchema,
+  connectionHandshakeSchema,
+  connectionIdentitySchema,
+  connectionOperationPath,
+  connectionProvisionResultSchema,
+  isDirectConnectionHost,
+  normalizeRelayEndpoint,
+  remoteConnectionSchema,
+  spaceSummarySchema,
+  type ActiveTransport,
+  type BridgeOperation,
+  type ConnectionAddInput,
+  type ConnectionBrokerInput,
+  type ConnectionIdentity,
+  type ConnectionOperation,
+  type RemoteConnection,
+  type SshConnectionRegisterInput,
+  type SshRemoteProfile,
 } from '@kiki/protocol';
 import { readBoundedJsonBody } from '@kiki/klient/transports/http/bounded-body';
 import { readPrivateFile, writePrivateFile } from '../auth/privateFiles';
 import { AdmissionError, sameIdentity } from './admission';
 import { isPeerProcedureAllowed } from './audience';
 import type { CcpTunnelConnector, CcpTunnelProcess } from '../ccpTunnel/connector';
+import type { PeerBridgeAdvertisement, PeerBridgeRegistry } from '../../transport/klient/peerBridgeSocket';
 import { parseKlientBatchEnvelope, parseKlientCallRequest, resolveKlientBatchMax } from '@kiki/klient/host';
 
 interface Credential { ownerToken: string; grant: string; grantId: string; revision: number }
@@ -23,12 +57,31 @@ interface VerifiedGuiSession {
   verifiedAt: number;
   provedAt: number;
 }
+export interface PeerHandshakeMetadata {
+  readonly directEndpoints?: readonly string[];
+  readonly relayEndpoints?: readonly string[];
+  readonly bootEpoch?: string;
+}
 const VERIFIED_HANDSHAKE_TTL_MS = 60_000;
 const VERIFIED_HANDSHAKE_MAX_AGE_MS = 15 * 60_000;
 const SUMMARY_PERSIST_INTERVAL_MS = 5 * 60_000;
 const TRANSPORT_OFFLINE_STRIKES = 3;
 const DEFAULT_FORWARD_TIMEOUT_MS = 30_000;
-const SPACE_SUMMARY_FORWARD_TIMEOUT_MS = 15_000;
+const SPACE_SUMMARY_FORWARD_TIMEOUT_MS = 10_000;
+const PROVE_PEER_TIMEOUT_MS = 10_000;
+const PROCEDURE_BATCH_HEADERS_TIMEOUT_MS = 12_000;
+const DEGRADED_RTT_MS = 1_000;
+const DEGRADED_BASELINE_MIN_MS = 250;
+const DEGRADED_BASELINE_MULTIPLIER = 3;
+const RTT_HISTORY_MAX_SAMPLES = 20;
+const STABLE_RETRY_RESET_MS = 30_000;
+const RECONNECT_LADDER_MS = [0, 1_000, 2_000, 4_000, 8_000, 15_000] as const;
+const CONNECT_FAILURE_COOLDOWN_MS = [2_500, 5_000, 10_000] as const;
+const WAKE_CHECK_INTERVAL_MS = 5_000;
+const WAKE_DRIFT_THRESHOLD_MS = 10_000;
+const NETIF_DEBOUNCE_MS = 300;
+const NETIF_MAX_DEBOUNCE_MS = 1_000;
+const SINGLEFLIGHT_READ_OPERATIONS: ReadonlySet<ConnectionOperation> = new Set(['meta', 'spaceSummary']);
 const UNTIMED_FORWARD_OPERATIONS: ReadonlySet<ConnectionOperation> = new Set([
   'prompt',
   'promptResume',
@@ -106,6 +159,63 @@ function isImmediateFailureError(error: unknown): boolean {
   return error instanceof AdmissionError
     && !(error.status >= 500 && TRANSIENT_ADMISSION_REASONS.has(error.reason));
 }
+
+function isHealthyState(state: RemoteConnection['state']): boolean {
+  return state === 'online' || state === 'degraded';
+}
+
+function computeReconnectDelayMs(attempt: number, random: () => number = Math.random): number {
+  const index = Math.max(0, Math.min(attempt, RECONNECT_LADDER_MS.length - 1));
+  const base = RECONNECT_LADDER_MS[index]!;
+  if (base === 0) return 0;
+  const jitter = 0.8 + Math.max(0, Math.min(1, random())) * 0.4;
+  return Math.round(base * jitter);
+}
+
+function networkInterfaceFingerprint(): string {
+  const entries: string[] = [];
+  for (const [name, addrs] of Object.entries(networkInterfaces())) {
+    for (const addr of addrs ?? []) {
+      if (addr.internal) continue;
+      entries.push(`${name}:${addr.family}:${addr.address}`);
+    }
+  }
+  entries.sort();
+  return entries.join('|');
+}
+
+function sameStringList(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  const left = a ?? [];
+  const right = b ?? [];
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
+function resolveRecordTransportMeta(record: RemoteConnection): {
+  readonly activeTransport: ActiveTransport;
+  readonly activeEndpoint: string;
+} {
+  if (record.transport?.kind === 'ssh') {
+    return { activeTransport: 'ssh', activeEndpoint: record.endpoint };
+  }
+  if (record.transport?.kind === 'ccp_tunnel') {
+    return { activeTransport: 'ccp_tunnel', activeEndpoint: record.endpoint };
+  }
+  if (record.transport?.kind === 'peer_socket') {
+    return { activeTransport: 'peer_socket', activeEndpoint: record.endpoint };
+  }
+  const selected = getSelectedPeerRoute(record.endpoint, record.pinnedFingerprint);
+  if (selected !== undefined) {
+    return { activeTransport: selected.transport, activeEndpoint: selected.url };
+  }
+  return {
+    activeTransport: classifyEndpointTransport(record.endpoint, 'direct'),
+    activeEndpoint: record.endpoint,
+  };
+}
 export class PairingBridgeRetirementError extends AdmissionError {
   constructor() { super(500, 'connection_stored_bridge_retirement_failed'); }
 }
@@ -127,14 +237,19 @@ export interface RemoteConnectionChange {
 export const BROKER_BODY_BYTES = 4 * 1024 * 1024;
 export const BROKER_FS_READ_BODY_BYTES = 16 * 1024 * 1024;
 export const BROKER_WS_MESSAGE_BYTES = 128 * 1024;
-export const BROKER_WS_BUFFER_BYTES = 256 * 1024;
-export const BROKER_WS_VIEW_BUFFER_BYTES = 16 * 1024 * 1024;
+export const BROKER_WS_BUFFER_BYTES = 32 * 1024 * 1024;
+export const BROKER_WS_VIEW_BUFFER_BYTES = 32 * 1024 * 1024;
 export class RemoteConnectionManager {
   private records: RemoteConnection[] = [];
   private readonly active = new Map<string, Set<AbortController>>();
   private readonly path: string;
   private tail: Promise<unknown> = Promise.resolve();
   private summaryTimer?: ReturnType<typeof setInterval>;
+  private wakeTimer?: ReturnType<typeof setInterval>;
+  private netDebounceTimer?: ReturnType<typeof setTimeout>;
+  private netDebounceFirstAt = 0;
+  private lastWakeTickMonotonic = 0;
+  private lastNetIfFingerprint = '';
   private summaryPolling = false;
   private stopped = false;
   private lastDiskPersistAt = 0;
@@ -146,10 +261,17 @@ export class RemoteConnectionManager {
   private readonly proofGenerations = new Map<string, number>();
   private readonly replacing = new Set<string>();
   private readonly verified = new Map<string, VerifiedGuiSession>();
-  private readonly proveFlights = new Map<string, Promise<Credential>>();
+  private readonly proveFlights = new Map<string, Promise<{ credential: Credential; handshake: PeerHandshakeMetadata; rttMs: number }>>();
   private readonly failureStrikes = new Map<string, number>();
+  private readonly connectCooldowns = new Map<string, { until: number; failures: number; reason: string; status: number }>();
+  private readonly reversePreferredUntil = new Map<string, number>();
+  private readonly inflightReadForwards = new Map<string, { readonly promise: Promise<{ status: number; statusText: string; headers: Array<[string, string]>; body: Uint8Array<ArrayBuffer> }>; isSettled(): boolean }>();
   private readonly countedStrikeErrors = new WeakSet<object>();
   private readonly healthProbes = new Map<string, Promise<void>>();
+  private readonly rttHistory = new Map<string, number[]>();
+  private readonly stableHealthySince = new Map<string, number>();
+  private readonly bootEpochs = new Map<string, string>();
+  private peerBridgeRegistry?: PeerBridgeRegistry;
   private retirePairingBridges?: (id: string, grantId: string) => Promise<void>;
   credentialEpoch(id: string): number { return this.epochs.get(id) ?? 0; }
   private proofGeneration(id: string): number { return this.proofGenerations.get(id) ?? 0; }
@@ -160,6 +282,8 @@ export class RemoteConnectionManager {
     return next;
   }
   setPairingBridgeRetirement(retire: (id: string, grantId: string) => Promise<void>): void { this.retirePairingBridges = retire; }
+  /** Attaches the inbound reverse `PeerBridgeRegistry` so GUI forwards and liveness can self-heal over reverse sockets. */
+  setPeerBridgeRegistry(registry: PeerBridgeRegistry): void { this.peerBridgeRegistry = registry; }
   private requireEpoch(id: string, epoch: number): void {
     if (this.credentialEpoch(id) !== epoch || this.replacing.has(id)) throw new AdmissionError(409, 'connection_stopped');
   }
@@ -169,21 +293,104 @@ export class RemoteConnectionManager {
     return { dispose: () => { this.changeListeners.delete(listener); } };
   }
   private stopSummary(id: string): void { const lease = this.summaryLeases.get(id); this.summaryLeases.delete(id); lease?.release(); }
+  private resolveHealthyState(id: string, rttMs?: number): 'online' | 'degraded' {
+    if (rttMs === undefined) return 'online';
+    const history = this.rttHistory.get(id) ?? [];
+    let baseline: number | undefined;
+    if (history.length >= 3) {
+      const sorted = [...history].sort((a, b) => a - b);
+      baseline = sorted[Math.floor(sorted.length / 2)];
+    }
+    history.push(rttMs);
+    if (history.length > RTT_HISTORY_MAX_SAMPLES) history.shift();
+    this.rttHistory.set(id, history);
+    if (rttMs >= DEGRADED_RTT_MS) return 'degraded';
+    if (baseline !== undefined && rttMs >= DEGRADED_BASELINE_MIN_MS && rttMs >= baseline * DEGRADED_BASELINE_MULTIPLIER) {
+      return 'degraded';
+    }
+    return 'online';
+  }
+  private applyNetworkOrWakeRecovery(): void {
+    if (this.stopped) return;
+    notePeerNetworkChanged();
+    evictPinnedAgent();
+    this.connectCooldowns.clear();
+    const now = Date.now();
+    for (const record of this.records) {
+      if (!record.enabled || record.state === 'authentication_required' || record.state === 'identity_changed' || record.state === 'disabled') continue;
+      this.invalidateProof(record.id);
+      if (record.state === 'reconnecting' || record.state === 'offline') {
+        record.retryAttempt = 0;
+        record.nextRetryAt = now;
+        this.lastSummaryAttempt.delete(record.id);
+      }
+    }
+    void this.pollSummaries().catch((error: unknown) => {
+      this.logger?.warn({ err: error }, 'remote connection wake poll failed');
+    });
+  }
+  /** Triggers immediate socket eviction and retry reset on system wake or network interface changes. */
+  notifyNetworkOrWakeChange(): void {
+    this.applyNetworkOrWakeRecovery();
+  }
   start(): void {
     const poll = (): void => {
       void this.pollSummaries().catch((error: unknown) => {
         this.logger?.warn({ err: error }, 'remote connection summary poll failed');
       });
     };
-    this.summaryTimer = setInterval(poll, 5000);
+    this.summaryTimer = setInterval(poll, 1_000);
     this.summaryTimer.unref();
+    this.lastWakeTickMonotonic = performance.now();
+    this.lastNetIfFingerprint = networkInterfaceFingerprint();
+    this.wakeTimer = setInterval(() => {
+      if (this.stopped) return;
+      const nowMono = performance.now();
+      const driftMs = nowMono - this.lastWakeTickMonotonic;
+      this.lastWakeTickMonotonic = nowMono;
+      if (driftMs > WAKE_DRIFT_THRESHOLD_MS) {
+        this.lastNetIfFingerprint = networkInterfaceFingerprint();
+        this.applyNetworkOrWakeRecovery();
+        return;
+      }
+      const nextFingerprint = networkInterfaceFingerprint();
+      if (nextFingerprint !== this.lastNetIfFingerprint) {
+        this.lastNetIfFingerprint = nextFingerprint;
+        const now = Date.now();
+        if (this.netDebounceFirstAt === 0) this.netDebounceFirstAt = now;
+        const remainingMax = Math.max(0, NETIF_MAX_DEBOUNCE_MS - (now - this.netDebounceFirstAt));
+        const delay = Math.min(NETIF_DEBOUNCE_MS, remainingMax);
+        if (this.netDebounceTimer !== undefined) clearTimeout(this.netDebounceTimer);
+        this.netDebounceTimer = setTimeout(() => {
+          this.netDebounceTimer = undefined;
+          this.netDebounceFirstAt = 0;
+          this.applyNetworkOrWakeRecovery();
+        }, delay);
+        this.netDebounceTimer.unref?.();
+      }
+    }, WAKE_CHECK_INTERVAL_MS);
+    this.wakeTimer.unref();
     poll();
   }
   async pollSummaries(): Promise<void> {
     if (this.stopped || this.summaryPolling) return;
     this.summaryPolling = true;
     try {
-      const due = this.records.filter((r) => r.enabled && r.purposes.includes('gui') && r.backgroundSummary && !['authentication_required', 'identity_changed'].includes(r.state) && Date.now() - (this.lastSummaryAttempt.get(r.id) ?? 0) >= (r.state === 'offline' ? 60000 : 5000));
+      const now = Date.now();
+      const due = this.records
+        .filter((r) => {
+          if (!r.enabled || !r.purposes.includes('gui') || !r.backgroundSummary) return false;
+          if (r.state === 'authentication_required' || r.state === 'identity_changed' || r.state === 'disabled') return false;
+          if (isHealthyState(r.state)) {
+            return now - (this.lastSummaryAttempt.get(r.id) ?? 0) >= 5_000;
+          }
+          if (r.nextRetryAt !== undefined) return now >= r.nextRetryAt;
+          return now - (this.lastSummaryAttempt.get(r.id) ?? 0) >= 5_000;
+        })
+        .sort((a, b) => {
+          const rank = (s: RemoteConnection['state']) => isHealthyState(s) ? 0 : s === 'reconnecting' ? 1 : 2;
+          return rank(a.state) - rank(b.state);
+        });
       for (let offset = 0; offset < due.length && !this.stopped; offset += 3) {
         await Promise.all(due.slice(offset, offset + 3).map(async (record) => {
           if (!this.records.includes(record) || this.replacing.has(record.id)) return;
@@ -195,16 +402,23 @@ export class RemoteConnectionManager {
           try {
             const startedAt = performance.now();
             const response = await this.forward(record.id, { operation: 'spaceSummary' }, lease.signal);
-            const envelope = await readBoundedJsonBody(response, 8192) as { code: number; data: unknown };
+            const envelope = await readBoundedJsonBody(response, 16_384) as { code: number; data: unknown };
             if (envelope.code !== 0) throw new AdmissionError(502, 'summary_unavailable');
             this.requireEpoch(record.id, epoch);
             lease.signal.throwIfAborted();
-            const wasOnline = record.state === 'online';
-            record.rttMs = Math.max(1, Math.round(performance.now() - startedAt));
-            record.summary = { value: spaceSummarySchema.parse(envelope.data), lastSeen: Date.now(), stale: false };
+            const previousState = record.state;
+            const parsedSummary = spaceSummarySchema.parse(envelope.data);
+            const rttMs = Math.max(1, Math.round(performance.now() - startedAt));
+            record.rttMs = rttMs;
+            record.summary = { value: parsedSummary, lastSeen: Date.now(), stale: false };
             this.summaryRevision += 1;
-            this.notePeerSuccess(record.id, epoch);
-            if (wasOnline) {
+            this.mergeAdvertisedEndpoints(record.id, {
+              directEndpoints: parsedSummary.directEndpoints,
+              relayEndpoints: parsedSummary.relayEndpoints,
+              bootEpoch: parsedSummary.bootEpoch,
+            });
+            this.notePeerSuccess(record.id, epoch, rttMs);
+            if (isHealthyState(previousState) && record.state === previousState) {
               succeeded = true;
             }
           } catch (error) {
@@ -248,7 +462,7 @@ export class RemoteConnectionManager {
         const normalized: RemoteConnection = {
           ...record,
           endpoint: record.transport === undefined ? validateEndpoint(record.endpoint) : descriptorEndpoint(record.transport),
-          state: record.state === 'online' ? 'offline' : record.state,
+          state: record.state === 'online' || record.state === 'degraded' || record.state === 'reconnecting' ? 'offline' : record.state,
           activeLeases: 0,
           summary: record.summary === undefined ? undefined : { ...record.summary, stale: true },
         };
@@ -276,22 +490,256 @@ export class RemoteConnectionManager {
     const endpoint = transport === undefined ? validateEndpoint(input.endpoint!) : descriptorEndpoint(transport);
     let created = false;
     return this.change(async () => {
+      const canonicalGui = this.records.find((entry) => entry.purposes.includes('gui') && entry.transport === undefined && sameIdentity(entry.target, input.target))
+        ?? this.records.find((entry) => entry.purposes.includes('gui') && entry.transport?.kind !== 'peer_socket' && sameIdentity(entry.target, input.target));
+      if (canonicalGui !== undefined) {
+        if (!canonicalGui.purposes.includes('bridge')) {
+          canonicalGui.purposes = [...canonicalGui.purposes, 'bridge'];
+        }
+        if (transport?.kind === 'peer_socket') {
+          canonicalGui.reversePeerGrantId = input.grantId;
+        } else {
+          const existingEndpoints = canonicalGui.endpoints ?? [canonicalGui.endpoint];
+          if (!existingEndpoints.includes(endpoint)) {
+            canonicalGui.endpoints = [endpoint, ...existingEndpoints];
+            this.syncRecordCandidates(canonicalGui);
+          }
+        }
+        return { ...canonicalGui };
+      }
       const existing = this.records.find((entry) => transport?.kind === 'peer_socket' && entry.transport?.kind === 'peer_socket' && sameIdentity(entry.target, input.target)
         || entry.transport === undefined && entry.purposes.length === 1 && entry.purposes[0] === 'bridge' && entry.endpoint === endpoint && sameIdentity(entry.target, input.target));
       if (existing !== undefined) {
         existing.label = input.label;
         existing.endpoint = endpoint;
         existing.transport = transport;
+        if (transport?.kind === 'peer_socket') existing.reversePeerGrantId = input.grantId;
         existing.enabled = true;
         if (existing.state === 'disabled') existing.state = 'offline';
         return { ...existing };
       }
       created = true;
       const id = randomUUID();
-      const record: RemoteConnection = { id, label: input.label, endpoint, target: { ...input.target }, transport, credentialRef: id, purposes: ['bridge'], enabled: true, backgroundSummary: false, state: 'offline', activeLeases: 0 };
+      const record: RemoteConnection = {
+        id,
+        label: input.label,
+        endpoint,
+        target: { ...input.target },
+        transport,
+        ...(transport?.kind === 'peer_socket' ? { reversePeerGrantId: input.grantId } : {}),
+        credentialRef: id,
+        purposes: ['bridge'],
+        enabled: true,
+        backgroundSummary: false,
+        state: 'offline',
+        activeLeases: 0,
+      };
       this.records.push(record);
       return { ...record };
     }, (saved) => ({ reason: created ? 'created' : 'updated', connection_id: saved.id }));
+  }
+  /** Deduplicates `(homeId, hostId)` records in place, absorbing active reverse peer grants and pruning revoked ghosts. */
+  async reconcileDuplicates(isGrantRevoked?: (grantId: string) => boolean): Promise<Map<string, string>> {
+    const remapped = new Map<string, string>();
+    let changed = false;
+    await this.serialize(async () => {
+      const groups = new Map<string, RemoteConnection[]>();
+      for (const record of this.records) {
+        const transportBucket = record.transport === undefined || record.transport.kind === 'peer_socket' ? 'direct' : record.transport.kind;
+        const key = `${record.target.homeId}\0${record.target.hostId}\0${transportBucket}`;
+        const list = groups.get(key) ?? [];
+        list.push(record);
+        groups.set(key, list);
+      }
+      const nextRecords: RemoteConnection[] = [];
+      const rankRecord = (r: RemoteConnection): number => {
+        let score = 0;
+        if (r.purposes.includes('gui')) score += 100;
+        if (r.transport?.kind !== 'peer_socket') score += 50;
+        if (r.pinnedFingerprint !== undefined) score += 20;
+        if (r.enabled) score += 5;
+        return score;
+      };
+      for (const group of groups.values()) {
+        if (group.length === 1) {
+          const solo = group[0]!;
+          if (solo.transport?.kind === 'peer_socket' && isGrantRevoked?.(solo.transport.grantId) === true) {
+            changed = true;
+            continue;
+          }
+          if (solo.reversePeerGrantId !== undefined && isGrantRevoked?.(solo.reversePeerGrantId) === true) {
+            delete solo.reversePeerGrantId;
+            changed = true;
+          }
+          nextRecords.push(solo);
+          continue;
+        }
+        const sorted = [...group].sort((a, b) => {
+          const diff = rankRecord(b) - rankRecord(a);
+          if (diff !== 0) return diff;
+          return (b.lastConnectedAt ?? 0) - (a.lastConnectedAt ?? 0);
+        });
+        const survivor = sorted[0]!;
+        const purposes = new Set(survivor.purposes);
+        const directSet = new Set(survivor.endpoints ?? (survivor.transport === undefined ? [survivor.endpoint] : []));
+        const relaySet = new Set(survivor.relayEndpoints ?? []);
+        let reverseGrantId = survivor.reversePeerGrantId;
+        if (reverseGrantId !== undefined && isGrantRevoked?.(reverseGrantId) === true) {
+          reverseGrantId = undefined;
+        }
+        for (const dup of sorted.slice(1)) {
+          changed = true;
+          remapped.set(dup.id, survivor.id);
+          for (const p of dup.purposes) purposes.add(p);
+          if (dup.transport === undefined) {
+            directSet.add(dup.endpoint);
+            for (const ep of dup.endpoints ?? []) directSet.add(ep);
+          }
+          for (const rel of dup.relayEndpoints ?? []) relaySet.add(rel);
+          const candidateGrant = dup.reversePeerGrantId ?? (dup.transport?.kind === 'peer_socket' ? dup.transport.grantId : undefined);
+          if (candidateGrant !== undefined && isGrantRevoked?.(candidateGrant) !== true) {
+            reverseGrantId = candidateGrant;
+          }
+        }
+        survivor.purposes = [...purposes];
+        if (survivor.transport === undefined && directSet.size > 0) {
+          survivor.endpoints = [...directSet];
+        }
+        if (relaySet.size > 0) {
+          survivor.relayEndpoints = [...relaySet];
+        }
+        if (reverseGrantId !== undefined) {
+          survivor.reversePeerGrantId = reverseGrantId;
+        } else {
+          delete survivor.reversePeerGrantId;
+        }
+        this.syncRecordCandidates(survivor);
+        nextRecords.push(survivor);
+      }
+      if (changed) {
+        this.records = nextRecords;
+        const revision = this.summaryRevision;
+        await writePrivateFile(this.path, JSON.stringify(this.records));
+        this.lastDiskPersistAt = Date.now();
+        this.persistedSummaryRevision = Math.max(this.persistedSummaryRevision, revision);
+        for (const listener of this.changeListeners) listener({ reason: 'updated' });
+      }
+    });
+    return remapped;
+  }
+  /** Merges freshly advertised direct/relay endpoints and evicts pooled sockets when `bootEpoch` changes. */
+  mergeAdvertisedEndpoints(
+    id: string,
+    update: { readonly directEndpoints?: readonly string[]; readonly relayEndpoints?: readonly string[]; readonly bootEpoch?: string },
+  ): boolean {
+    const record = this.records.find((entry) => entry.id === id);
+    if (record === undefined || record.transport !== undefined) return false;
+    let bootChanged = false;
+    if (update.bootEpoch !== undefined && update.bootEpoch.trim() !== '') {
+      const nextBoot = update.bootEpoch.trim();
+      const prevBoot = this.bootEpochs.get(id);
+      this.bootEpochs.set(id, nextBoot);
+      if (prevBoot !== undefined && prevBoot !== nextBoot) {
+        bootChanged = true;
+        evictPinnedAgent(record.endpoint, record.pinnedFingerprint);
+        this.invalidateProof(id);
+      }
+    }
+    const validDirect: string[] = [];
+    for (const raw of update.directEndpoints ?? []) {
+      try {
+        const normalized = validateEndpoint(raw);
+        if (record.pinnedFingerprint === undefined && new URL(normalized).protocol === 'https:') continue;
+        if (!validDirect.includes(normalized)) validDirect.push(normalized);
+      } catch {}
+    }
+    const validRelay: string[] = [];
+    if (record.pinnedFingerprint !== undefined) {
+      for (const raw of update.relayEndpoints ?? []) {
+        const normalized = normalizeRelayEndpoint(raw);
+        if (normalized !== undefined && !validRelay.includes(normalized)) validRelay.push(normalized);
+      }
+    }
+    let routesChanged = false;
+    if (validDirect.length > 0) {
+      const currentDirect = record.endpoints ?? [record.endpoint];
+      const mergedDirect = [...validDirect];
+      for (const existing of currentDirect) {
+        if (!mergedDirect.includes(existing)) mergedDirect.push(existing);
+      }
+      if (!sameStringList(currentDirect, mergedDirect)) {
+        record.endpoints = mergedDirect;
+        routesChanged = true;
+      }
+    }
+    if (validRelay.length > 0) {
+      const mergedRelay = [...validRelay];
+      for (const existing of record.relayEndpoints ?? []) {
+        if (!mergedRelay.includes(existing)) mergedRelay.push(existing);
+      }
+      if (!sameStringList(record.relayEndpoints, mergedRelay)) {
+        record.relayEndpoints = mergedRelay;
+        routesChanged = true;
+      }
+    }
+    if (routesChanged || bootChanged) {
+      this.connectCooldowns.delete(id);
+      this.reversePreferredUntil.delete(id);
+      this.syncRecordCandidates(record);
+      if (routesChanged) {
+        this.summaryRevision += 1;
+      }
+    }
+    return routesChanged || bootChanged;
+  }
+  /** Marks a peer record live and heals endpoints immediately when its reverse `peer_socket` attaches. */
+  noteReversePeerAttached(grantId: string, advertisement?: PeerBridgeAdvertisement): void {
+    if (this.stopped) return;
+    const record = this.records.find((entry) => entry.reversePeerGrantId === grantId || (entry.transport?.kind === 'peer_socket' && entry.transport.grantId === grantId));
+    if (record === undefined || !record.enabled || record.state === 'identity_changed' || record.state === 'authentication_required') return;
+    if (advertisement !== undefined) {
+      this.mergeAdvertisedEndpoints(record.id, advertisement);
+    }
+    this.connectCooldowns.delete(record.id);
+    this.failureStrikes.delete(record.id);
+    const now = Date.now();
+    if (!isHealthyState(record.state)) {
+      record.state = 'online';
+      record.activeTransport = 'peer_socket';
+      record.activeEndpoint = `peer://${encodeURIComponent(grantId)}`;
+      record.lastConnectedAt = now;
+      delete record.lastError;
+      delete record.failureSinceAt;
+      delete record.nextRetryAt;
+      this.lastSummaryAttempt.delete(record.id);
+      void this.change(async () => undefined, { reason: 'state_changed', connection_id: record.id }).catch(() => {});
+    }
+    if (record.purposes.includes('gui') && record.backgroundSummary) {
+      void this.pollSummaries().catch(() => {});
+    }
+  }
+  /** Updates transport diagnostics when the last reverse `peer_socket` for `grantId` detaches. */
+  noteReversePeerDetached(grantId: string): void {
+    if (this.stopped) return;
+    const record = this.records.find((entry) => entry.reversePeerGrantId === grantId || (entry.transport?.kind === 'peer_socket' && entry.transport.grantId === grantId));
+    if (record === undefined || !record.enabled) return;
+    if (record.activeTransport !== 'peer_socket') return;
+    delete record.activeTransport;
+    delete record.activeEndpoint;
+    if (record.transport?.kind === 'peer_socket') {
+      record.state = 'offline';
+      void this.change(async () => undefined, { reason: 'state_changed', connection_id: record.id }).catch(() => {});
+    } else if (isHealthyState(record.state)) {
+      record.state = 'reconnecting';
+      record.failureSinceAt = record.failureSinceAt ?? Date.now();
+      record.retryAttempt = (record.retryAttempt ?? 0) + 1;
+      record.nextRetryAt = Date.now();
+      this.lastSummaryAttempt.delete(record.id);
+      void this.change(async () => undefined, { reason: 'state_changed', connection_id: record.id }).catch(() => {});
+      if (record.purposes.includes('gui') && record.backgroundSummary) {
+        void this.pollSummaries().catch(() => {});
+      }
+    }
   }
   async registerSsh(input: SshConnectionRegisterInput, signal: AbortSignal, bridge?: SshPairBridge): Promise<RemoteConnection> {
     if (this.ssh === undefined) throw new AdmissionError(503, 'ssh_transport_unavailable');
@@ -358,8 +806,29 @@ export class RemoteConnectionManager {
         }
       }
       if (existing?.pinnedFingerprint !== undefined && (record.transport === undefined || record.transport.kind === 'ccp_tunnel') && record.pinnedFingerprint === undefined) throw new AdmissionError(409, 'connection_requires_tls');
-      const saved = existing === undefined ? record : { ...record, id: existing.id, credentialRef: existing.credentialRef,
-        label: label?.trim() || existing.label, backgroundSummary: existing.purposes.includes('gui') === record.purposes.includes('gui') ? existing.backgroundSummary : record.backgroundSummary };
+      const peerSocketSibling = this.records.find((entry) => entry !== existing && entry.transport?.kind === 'peer_socket' && sameIdentity(entry.target, record.target));
+      const inheritedReverseGrantId = record.reversePeerGrantId
+        ?? existing?.reversePeerGrantId
+        ?? peerSocketSibling?.reversePeerGrantId
+        ?? (peerSocketSibling?.transport?.kind === 'peer_socket' ? peerSocketSibling.transport.grantId : undefined);
+      const mergedPurposes: RemoteConnection['purposes'] = peerSocketSibling !== undefined && !record.purposes.includes('bridge')
+        ? [...record.purposes, 'bridge']
+        : record.purposes;
+      const saved: RemoteConnection = existing === undefined
+        ? {
+            ...record,
+            purposes: mergedPurposes,
+            ...(inheritedReverseGrantId === undefined ? {} : { reversePeerGrantId: inheritedReverseGrantId }),
+          }
+        : {
+            ...record,
+            id: existing.id,
+            credentialRef: existing.credentialRef,
+            purposes: mergedPurposes,
+            ...(inheritedReverseGrantId === undefined ? {} : { reversePeerGrantId: inheritedReverseGrantId }),
+            label: label?.trim() || existing.label,
+            backgroundSummary: existing.purposes.includes('gui') === record.purposes.includes('gui') ? existing.backgroundSummary : record.backgroundSummary,
+          };
       const ref = { connectionId: saved.credentialRef, purpose: 'gui' } as const;
       const previous = existing === undefined ? undefined : await this.secrets.read<Credential>(ref).catch((error: NodeJS.ErrnoException) => {
         if (error.code !== 'ENOENT') throw error;
@@ -370,7 +839,8 @@ export class RemoteConnectionManager {
       if (existing !== undefined) { this.stop(saved.id); this.lastSummaryAttempt.delete(saved.id); }
       try {
         await this.secrets.write(ref, credential);
-        const next = existing === undefined ? [...this.records, saved] : this.records.map((entry) => entry === existing ? saved : entry);
+        const baseList = existing === undefined ? [...this.records, saved] : this.records.map((entry) => entry === existing ? saved : entry);
+        const next = peerSocketSibling === undefined ? baseList : baseList.filter((entry) => entry !== peerSocketSibling);
         const revision = this.summaryRevision;
         try {
           await writePrivateFile(this.path, JSON.stringify(next));
@@ -425,12 +895,15 @@ export class RemoteConnectionManager {
     }, { reason: 'deleted', connection_id: id });
   }
   async enable(id: string, enabled: boolean): Promise<RemoteConnection> {
-    return this.change(async () => { const record = this.get(id); record.enabled = enabled; if (!enabled) { this.stop(id); record.state = 'disabled'; } else { record.state = 'offline'; delete record.lastError; } return { ...record }; }, { reason: 'state_changed', connection_id: id });
+    return this.change(async () => { const record = this.get(id); record.enabled = enabled; this.connectCooldowns.delete(id); if (!enabled) { this.stop(id); record.state = 'disabled'; } else { record.state = 'offline'; delete record.lastError; } return { ...record }; }, { reason: 'state_changed', connection_id: id });
   }
   async retry(id: string): Promise<RemoteConnection> {
     const record = this.get(id); if (!record.enabled) throw new AdmissionError(403, 'connection_disabled');
     if (!record.purposes.includes('gui') && ((record.transport !== undefined && record.transport.kind !== 'ccp_tunnel') || !(await this.hasPeerCredential(record)))) throw new AdmissionError(403, 'gui_connection_required');
     const epoch = this.credentialEpoch(id);
+    this.connectCooldowns.delete(id);
+    delete record.retryAttempt;
+    delete record.nextRetryAt;
     this.stop(id, 'gui'); delete record.lastError;
     const lease = this.lease(id, AbortSignal.timeout(15000));
     try {
@@ -534,9 +1007,16 @@ export class RemoteConnectionManager {
   async close(): Promise<void> {
     this.stopped = true;
     if (this.summaryTimer !== undefined) clearInterval(this.summaryTimer);
+    if (this.wakeTimer !== undefined) clearInterval(this.wakeTimer);
+    if (this.netDebounceTimer !== undefined) clearTimeout(this.netDebounceTimer);
     for (const id of [...this.active.keys(), ...this.bridgeActive.keys()]) this.stop(id);
     this.verified.clear();
     this.failureStrikes.clear();
+    this.connectCooldowns.clear();
+    this.inflightReadForwards.clear();
+    this.rttHistory.clear();
+    this.stableHealthySince.clear();
+    this.bootEpochs.clear();
     clearPinnedCandidateRoutes();
     closePinnedAgents();
     await this.ssh?.close();
@@ -560,6 +1040,7 @@ export class RemoteConnectionManager {
       this.stopSummary(id);
       this.invalidateProof(id);
       this.failureStrikes.delete(id);
+      this.connectCooldowns.delete(id);
     }
     if (purpose === undefined && record?.pinnedFingerprint !== undefined) {
       evictPinnedAgent(record.endpoint, record.pinnedFingerprint);
@@ -570,26 +1051,45 @@ export class RemoteConnectionManager {
     this.ssh?.stop(id, purpose);
     if (purpose === undefined) this.ccpTunnel?.stop(id);
   }
-  notePeerSuccess(id: string, epoch = this.credentialEpoch(id)): void {
+  notePeerSuccess(id: string, epoch = this.credentialEpoch(id), rttMs?: number, transportOverride?: { activeTransport: ActiveTransport; activeEndpoint: string }): void {
     if (epoch !== this.credentialEpoch(id) || this.replacing.has(id) || this.stopped) return;
     this.failureStrikes.delete(id);
+    this.connectCooldowns.delete(id);
     const now = Date.now();
     const cached = this.verified.get(id);
     if (cached !== undefined && cached.epoch === epoch && now - cached.provedAt < VERIFIED_HANDSHAKE_MAX_AGE_MS) {
       cached.verifiedAt = now;
     }
     const record = this.records.find((entry) => entry.id === id);
-    if (record !== undefined && record.enabled && record.state === 'offline') {
-      record.state = 'online';
+    if (record !== undefined && record.enabled) {
+      const previousState = record.state;
+      const nextState = rttMs !== undefined
+        ? this.resolveHealthyState(id, rttMs)
+        : (record.state === 'degraded' ? 'degraded' : 'online');
+      const transportMeta = transportOverride ?? resolveRecordTransportMeta(record);
+      record.activeTransport = transportMeta.activeTransport;
+      record.activeEndpoint = transportMeta.activeEndpoint;
       record.lastConnectedAt = now;
       delete record.lastError;
-      void this.change(async () => undefined, { reason: 'state_changed', connection_id: id }).catch(() => {});
+      delete record.failureSinceAt;
+      delete record.nextRetryAt;
+      const stableSince = this.stableHealthySince.get(id) ?? now;
+      this.stableHealthySince.set(id, stableSince);
+      if (record.retryAttempt !== undefined && now - stableSince >= STABLE_RETRY_RESET_MS) {
+        delete record.retryAttempt;
+      }
+      if (record.state !== nextState) {
+        record.state = nextState;
+        void this.change(async () => undefined, { reason: 'state_changed', connection_id: id }).catch(() => {});
+      } else if (previousState === 'offline' || previousState === 'reconnecting') {
+        void this.change(async () => undefined, { reason: 'state_changed', connection_id: id }).catch(() => {});
+      }
     }
   }
   recordTransportStrike(id: string, error: unknown, epoch = this.credentialEpoch(id)): void {
     const record = this.records.find((entry) => entry.id === id);
     if (epoch !== this.credentialEpoch(id) || this.replacing.has(id) || record === undefined || !record.enabled || this.stopped || record.state === 'identity_changed') return;
-    if (isImmediateFailureError(error) || record.state !== 'online') {
+    if (isImmediateFailureError(error) || record.state === 'offline' || record.state === 'authentication_required') {
       this.failed(id, error, epoch);
       return;
     }
@@ -601,9 +1101,21 @@ export class RemoteConnectionManager {
     this.failureStrikes.set(id, strikes);
     const cached = this.verified.get(id);
     const generation = this.invalidateProof(id);
+    this.stableHealthySince.delete(id);
     if (strikes >= TRANSPORT_OFFLINE_STRIKES) {
       this.failed(id, error, epoch);
       return;
+    }
+    const now = Date.now();
+    const previousState = record.state;
+    const nextAttempt = (record.retryAttempt ?? 0) + 1;
+    record.state = 'reconnecting';
+    record.failureSinceAt = record.failureSinceAt ?? now;
+    record.retryAttempt = nextAttempt;
+    record.nextRetryAt = now + computeReconnectDelayMs(nextAttempt - 1);
+    record.lastError = error instanceof Error ? error.message : 'connection_failed';
+    if (previousState !== 'reconnecting') {
+      void this.change(async () => undefined, { reason: 'state_changed', connection_id: id }).catch(() => {});
     }
     if (this.healthProbes.has(id)) return;
     const probe = (async () => {
@@ -613,11 +1125,15 @@ export class RemoteConnectionManager {
           : await this.secrets.read<Credential>({ connectionId: record.credentialRef, purpose: 'gui' });
         const endpoint = cached?.epoch === epoch ? cached.endpoint : record.endpoint;
         if (!endpoint.startsWith('http://') && !endpoint.startsWith('https://')) return;
-        await this.provePeer(endpoint, record.target, credential, AbortSignal.timeout(5000), record.pinnedFingerprint);
+        const startedAt = performance.now();
+        const handshake = await this.provePeer(endpoint, record.target, credential, AbortSignal.timeout(PROVE_PEER_TIMEOUT_MS), record.pinnedFingerprint);
         if (this.credentialEpoch(id) === epoch && this.proofGeneration(id) === generation && !this.replacing.has(id) && !this.stopped) {
-          const now = Date.now();
-          this.verified.set(id, { epoch, endpoint, pinnedFingerprint: record.pinnedFingerprint, credential, verifiedAt: now, provedAt: now });
-          this.notePeerSuccess(id, epoch);
+          const provedAt = Date.now();
+          const rttMs = Math.max(1, Math.round(performance.now() - startedAt));
+          this.verified.set(id, { epoch, endpoint, pinnedFingerprint: record.pinnedFingerprint, credential, verifiedAt: provedAt, provedAt });
+          record.rttMs = rttMs;
+          this.mergeAdvertisedEndpoints(id, handshake);
+          this.notePeerSuccess(id, epoch, rttMs);
         }
       } catch (probeError) {
         if (this.proofGeneration(id) === generation && (isImmediateFailureError(probeError) || (this.failureStrikes.get(id) ?? 0) >= 2)) {
@@ -642,7 +1158,7 @@ export class RemoteConnectionManager {
       const now = Date.now();
       if (
         cached !== undefined
-        && record.state === 'online'
+        && isHealthyState(record.state)
         && cached.epoch === epoch
         && cached.endpoint === transport.endpoint
         && cached.pinnedFingerprint === record.pinnedFingerprint
@@ -654,7 +1170,14 @@ export class RemoteConnectionManager {
       const generation = this.proofGeneration(id);
       const flightKey = `${id}:${epoch}:${generation}:${transport.endpoint}:${record.pinnedFingerprint ?? ''}`;
       let flight = forceProve ? undefined : this.proveFlights.get(flightKey);
-      let measuredRttMs: number | undefined;
+      if (flight === undefined && !forceProve) {
+        const cooldown = this.connectCooldowns.get(id);
+        if (cooldown !== undefined) {
+          if (now < cooldown.until) {
+            throw new AdmissionError(cooldown.status, cooldown.reason);
+          }
+        }
+      }
       if (flight === undefined) {
         const startedAt = performance.now();
         flight = (async () => {
@@ -664,16 +1187,16 @@ export class RemoteConnectionManager {
             }
             throw error;
           });
-          await this.provePeer(transport.endpoint, record.target, loaded, AbortSignal.timeout(15_000), record.pinnedFingerprint);
-          measuredRttMs = Math.max(1, Math.round(performance.now() - startedAt));
-          return loaded;
+          const handshake = await this.provePeer(transport.endpoint, record.target, loaded, AbortSignal.timeout(PROVE_PEER_TIMEOUT_MS), record.pinnedFingerprint);
+          const rttMs = Math.max(1, Math.round(performance.now() - startedAt));
+          return { credential: loaded, handshake, rttMs };
         })();
         this.proveFlights.set(flightKey, flight);
         void flight.finally(() => {
           if (this.proveFlights.get(flightKey) === flight) this.proveFlights.delete(flightKey);
         }).catch(() => {});
       }
-      const credential = await raceSignal(flight, deadlineSignal);
+      const { credential, handshake, rttMs: measuredRttMs } = await raceSignal(flight, deadlineSignal);
       deadlineSignal.throwIfAborted(); this.requireEpoch(id, epoch);
       if (this.proofGeneration(id) === generation) {
         const provedAt = Date.now();
@@ -686,14 +1209,42 @@ export class RemoteConnectionManager {
           provedAt,
         });
         this.failureStrikes.delete(id);
-        const wasOnline = record.state === 'online';
-        if (measuredRttMs !== undefined) record.rttMs = measuredRttMs;
-        record.state = 'online'; record.lastConnectedAt = Date.now(); delete record.lastError;
-        if (!wasOnline) await this.change(async () => undefined, { reason: 'state_changed', connection_id: id });
+        this.connectCooldowns.delete(id);
+        this.reversePreferredUntil.delete(id);
+        const previousState = record.state;
+        record.rttMs = measuredRttMs;
+        const nextState = this.resolveHealthyState(id, measuredRttMs);
+        const transportMeta = resolveRecordTransportMeta(record);
+        record.state = nextState;
+        record.activeTransport = transportMeta.activeTransport;
+        record.activeEndpoint = transportMeta.activeEndpoint;
+        record.lastConnectedAt = provedAt;
+        delete record.lastError;
+        delete record.failureSinceAt;
+        delete record.nextRetryAt;
+        const stableSince = this.stableHealthySince.get(id) ?? provedAt;
+        this.stableHealthySince.set(id, stableSince);
+        if (record.retryAttempt !== undefined && provedAt - stableSince >= STABLE_RETRY_RESET_MS) {
+          delete record.retryAttempt;
+        }
+        this.mergeAdvertisedEndpoints(id, handshake);
+        if (previousState !== nextState) await this.change(async () => undefined, { reason: 'state_changed', connection_id: id });
       }
       return { record, credential, transport, fromCache: false };
     } catch (error) {
       if (!signal.aborted) {
+        if (!(error instanceof AdmissionError)) {
+          const prev = this.connectCooldowns.get(id);
+          const failures = (prev?.failures ?? 0) + 1;
+          const delayMs = CONNECT_FAILURE_COOLDOWN_MS[Math.min(failures - 1, CONNECT_FAILURE_COOLDOWN_MS.length - 1)]!;
+          const isTimeout = error instanceof Error && (error.name === 'TimeoutError' || /timeout/i.test(error.message));
+          this.connectCooldowns.set(id, {
+            until: Date.now() + delayMs,
+            failures,
+            reason: isTimeout ? 'connection_timeout' : 'connection_unreachable',
+            status: isTimeout ? 504 : 502,
+          });
+        }
         if (!deadlineSignal.aborted || isImmediateFailureError(error)) this.invalidateProof(id);
         if (recordStrike && !deadlineSignal.aborted && !(error instanceof AdmissionError && error.reason === 'gui_connection_required')) this.recordTransportStrike(id, error, epoch);
       }
@@ -705,15 +1256,23 @@ export class RemoteConnectionManager {
     if (epoch !== this.credentialEpoch(id) || this.replacing.has(id) || record === undefined || !record.enabled || this.stopped || record.state === 'identity_changed') return;
     this.invalidateProof(id);
     this.failureStrikes.delete(id);
+    this.stableHealthySince.delete(id);
     this.stopSummary(id);
     if (record.summary !== undefined) record.summary.stale = true;
     const previousState = record.state;
+    const now = Date.now();
     const reason = error instanceof Error ? error.message : 'connection_failed'; record.lastError = reason;
     record.state = error instanceof AdmissionError && error.reason === 'identity_changed' ? 'identity_changed'
       : error instanceof AdmissionError && error.status === 401 ? 'authentication_required' : 'offline';
     if (record.state !== 'offline') {
+      delete record.nextRetryAt;
       evictPinnedAgent(record.endpoint, record.pinnedFingerprint);
       this.stop(id, record.state === 'identity_changed' ? undefined : 'gui');
+    } else {
+      const nextAttempt = (record.retryAttempt ?? 0) + 1;
+      record.failureSinceAt = record.failureSinceAt ?? now;
+      record.retryAttempt = nextAttempt;
+      record.nextRetryAt = now + computeReconnectDelayMs(nextAttempt - 1);
     }
     const changeEvent = record.state !== previousState
       ? { reason: 'state_changed' as const, connection_id: id }
@@ -747,9 +1306,14 @@ export class RemoteConnectionManager {
     const callSignal = timeoutMs === undefined ? signal : AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
     const method = CONNECTION_OPERATIONS[operation][0];
     const serializedBody = rawBody ?? (input.body === undefined ? undefined : JSON.stringify(input.body));
-    const executeAttempt = async (forceProve: boolean): Promise<Response> => {
-      const { record, transport, credential, fromCache } = await this.connect(id, signal, forceProve, callSignal, false);
-      this.requireEpoch(id, epoch); callSignal.throwIfAborted();
+    const canSingleflight = rawBody === undefined
+      && SINGLEFLIGHT_READ_OPERATIONS.has(operation)
+      && input.headers?.ifNoneMatch === undefined
+      && input.headers?.range === undefined
+      && (input.query === undefined || Object.keys(input.query).length === 0);
+    const executeAttempt = async (forceProve: boolean, leaseSignal: AbortSignal, deadlineSignal: AbortSignal): Promise<Response> => {
+      const { record, transport, credential, fromCache } = await this.connect(id, leaseSignal, forceProve, deadlineSignal, false);
+      this.requireEpoch(id, epoch); deadlineSignal.throwIfAborted();
       const url = new URL(connectionOperationPath(operation, input.params), transport.endpoint);
       for (const [key, value] of Object.entries(input.query ?? {})) for (const item of Array.isArray(value) ? value : [value]) url.searchParams.append(key, String(item));
       const headers = new Headers({ authorization: `Bearer ${credential.ownerToken}`, 'x-kiki-connection-grant': credential.grant });
@@ -762,17 +1326,18 @@ export class RemoteConnectionManager {
           method,
           headers,
           body: serializedBody,
-          signal: callSignal,
+          signal: deadlineSignal,
           duplex: rawBody === undefined ? undefined : 'half',
           idempotentRetry: options?.idempotentRetry,
+          headersTimeoutMs: operation === 'procedureBatch' ? PROCEDURE_BATCH_HEADERS_TIMEOUT_MS : undefined,
         } as PeerFetchInit,
         record.pinnedFingerprint,
       );
-      if (callSignal.aborted || this.credentialEpoch(id) !== epoch) {
-        await response.body?.cancel(); callSignal.throwIfAborted(); this.requireEpoch(id, epoch);
+      if (deadlineSignal.aborted || this.credentialEpoch(id) !== epoch) {
+        await response.body?.cancel(); deadlineSignal.throwIfAborted(); this.requireEpoch(id, epoch);
       }
       if (response.status === 401 || response.status === 403) {
-        const refusal = await readConnectionRefusal(response, callSignal);
+        const refusal = await readConnectionRefusal(response, deadlineSignal);
         if (
           (refusal?.msg === 'mesh_capability_denied' && (refusal.code === 40101 || refusal.code === 40302)) ||
           (refusal?.code === 40301 && typeof refusal.msg === 'string' && (
@@ -790,46 +1355,187 @@ export class RemoteConnectionManager {
         void response.body?.cancel().catch(() => {});
         this.invalidateProof(id);
         if (fromCache) {
-          await this.provePeer(transport.endpoint, record.target, credential, callSignal, record.pinnedFingerprint);
+          await this.provePeer(transport.endpoint, record.target, credential, deadlineSignal, record.pinnedFingerprint);
         }
         throw new AdmissionError(response.status, refusal?.code === 40301 && refusal.msg === 'inbound_disabled' ? 'inbound_disabled' : 'connection_not_approved');
       }
       this.notePeerSuccess(id, epoch);
       return response;
     };
-    try {
-      return await executeAttempt(false);
-    } catch (firstError) {
-      if (!callSignal.aborted && rawBody === undefined && (isIdempotentHttpMethod(method) || options?.idempotentRetry === true) && isRetryableTransportError(firstError)) {
-        const current = this.records.find((entry) => entry.id === id);
-        this.invalidateProof(id);
-        if (current !== undefined) evictPinnedAgent(current.endpoint, current.pinnedFingerprint);
-        try {
-          await abortableDelay(120 + Math.floor(Math.random() * 140), callSignal);
-          return await executeAttempt(true);
-        } catch (retryError) {
-          if (!signal.aborted) this.recordTransportStrike(id, retryError, epoch);
-          throw retryError;
-        }
+    const tryReversePeerSocketForward = async (deadlineSignal: AbortSignal): Promise<Response | undefined> => {
+      if (rawBody !== undefined || this.peerBridgeRegistry === undefined) return undefined;
+      const record = this.records.find((entry) => entry.id === id);
+      if (record === undefined || !record.enabled || record.state === 'identity_changed' || record.state === 'authentication_required') return undefined;
+      const reverseGrantId = record.reversePeerGrantId ?? (record.transport?.kind === 'peer_socket' ? record.transport.grantId : undefined);
+      if (reverseGrantId === undefined) return undefined;
+      if (!this.peerBridgeRegistry.supportsCapability(reverseGrantId, PEER_BRIDGE_CAPABILITY_GUI_FORWARD_V1, 'gui_forward')) return undefined;
+      const credential = await this.secrets.read<Credential>({ connectionId: record.credentialRef, purpose: 'gui' }).catch(() => undefined);
+      if (credential === undefined) return undefined;
+      const relativeUrl = new URL(connectionOperationPath(operation, input.params), 'http://peer.invalid');
+      for (const [key, value] of Object.entries(input.query ?? {})) {
+        for (const item of Array.isArray(value) ? value : [value]) relativeUrl.searchParams.append(key, String(item));
       }
-      if (!signal.aborted) this.recordTransportStrike(id, firstError, epoch);
-      throw firstError;
+      const startedAt = performance.now();
+      const reply = await this.peerBridgeRegistry.forward(
+        reverseGrantId,
+        'gui_forward',
+        credential.grant,
+        {
+          method,
+          path: `${relativeUrl.pathname}${relativeUrl.search}`,
+          ...(input.body === undefined ? {} : { body: input.body }),
+          ownerToken: credential.ownerToken,
+        },
+        deadlineSignal,
+      );
+      deadlineSignal.throwIfAborted();
+      this.requireEpoch(id, epoch);
+      if (reply.status === 401 || reply.status === 403) {
+        const msg = typeof reply.envelope.msg === 'string' ? reply.envelope.msg : '';
+        if (msg === 'inbound_disabled') throw new AdmissionError(403, 'inbound_disabled');
+        if (reply.status === 401) throw new AdmissionError(401, 'connection_not_approved');
+      }
+      const rttMs = Math.max(1, Math.round(performance.now() - startedAt));
+      record.rttMs = rttMs;
+      this.notePeerSuccess(id, epoch, rttMs, {
+        activeTransport: 'peer_socket',
+        activeEndpoint: `peer://${encodeURIComponent(reverseGrantId)}`,
+      });
+      return new Response(JSON.stringify(reply.envelope), {
+        status: reply.status,
+        headers: { 'content-type': 'application/json; charset=utf-8' },
+      });
+    };
+    const runWithRetry = async (leaseSignal: AbortSignal, deadlineSignal: AbortSignal, onBeforeStrike?: () => void): Promise<Response> => {
+      if ((this.reversePreferredUntil.get(id) ?? 0) > Date.now()) {
+        try {
+          const reverseRes = await tryReversePeerSocketForward(deadlineSignal);
+          if (reverseRes !== undefined) {
+            this.reversePreferredUntil.set(id, Date.now() + 30_000);
+            return reverseRes;
+          }
+        } catch (reverseError) {
+          if (isImmediateFailureError(reverseError)) {
+            onBeforeStrike?.();
+            if (!leaseSignal.aborted) this.recordTransportStrike(id, reverseError, epoch);
+            throw reverseError;
+          }
+        }
+        this.reversePreferredUntil.delete(id);
+      }
+      try {
+        const directRes = await executeAttempt(false, leaseSignal, deadlineSignal);
+        this.reversePreferredUntil.delete(id);
+        return directRes;
+      } catch (firstError) {
+        if (!deadlineSignal.aborted && !isImmediateFailureError(firstError)) {
+          try {
+            const reverseRes = await tryReversePeerSocketForward(deadlineSignal);
+            if (reverseRes !== undefined) {
+              this.reversePreferredUntil.set(id, Date.now() + 30_000);
+              return reverseRes;
+            }
+          } catch (reverseError) {
+            if (isImmediateFailureError(reverseError)) {
+              onBeforeStrike?.();
+              if (!leaseSignal.aborted) this.recordTransportStrike(id, reverseError, epoch);
+              throw reverseError;
+            }
+          }
+        }
+        if (!deadlineSignal.aborted && rawBody === undefined && (isIdempotentHttpMethod(method) || options?.idempotentRetry === true) && isRetryableTransportError(firstError)) {
+          const current = this.records.find((entry) => entry.id === id);
+          this.invalidateProof(id);
+          if (current !== undefined) evictPinnedAgent(current.endpoint, current.pinnedFingerprint);
+          try {
+            await abortableDelay(120 + Math.floor(Math.random() * 140), deadlineSignal);
+            return await executeAttempt(true, leaseSignal, deadlineSignal);
+          } catch (retryError) {
+            onBeforeStrike?.();
+            if (!leaseSignal.aborted) this.recordTransportStrike(id, retryError, epoch);
+            throw retryError;
+          }
+        }
+        onBeforeStrike?.();
+        if (!leaseSignal.aborted) this.recordTransportStrike(id, firstError, epoch);
+        throw firstError;
+      }
+    };
+    if (canSingleflight) {
+      const sfKey = `${id}:${epoch}:${operation}`;
+      let entry = this.inflightReadForwards.get(sfKey);
+      if (entry === undefined) {
+        const flightTimeout = timeoutMs ?? DEFAULT_FORWARD_TIMEOUT_MS;
+        let settled = false;
+        const promise = (async () => {
+          const sfLease = this.lease(id);
+          const sfDeadline = AbortSignal.any([sfLease.signal, AbortSignal.timeout(flightTimeout)]);
+          try {
+            const res = await runWithRetry(sfLease.signal, sfDeadline, () => { settled = true; });
+            const buf = new Uint8Array(await res.arrayBuffer());
+            settled = true;
+            return {
+              status: res.status,
+              statusText: res.statusText,
+              headers: [...res.headers.entries()],
+              body: buf,
+            };
+          } catch (error) {
+            settled = true;
+            throw error;
+          } finally {
+            sfLease.release();
+          }
+        })();
+        entry = { promise, isSettled: () => settled };
+        this.inflightReadForwards.set(sfKey, entry);
+        void promise.finally(() => {
+          if (this.inflightReadForwards.get(sfKey) === entry) this.inflightReadForwards.delete(sfKey);
+        }).catch(() => {});
+      }
+      const activeEntry = entry;
+      const buffered = await new Promise<{ status: number; statusText: string; headers: Array<[string, string]>; body: Uint8Array<ArrayBuffer> }>((resolve, reject) => {
+        if (callSignal.aborted && !activeEntry.isSettled()) {
+          reject(callSignal.reason);
+          return;
+        }
+        const onAbort = () => {
+          if (!activeEntry.isSettled()) reject(callSignal.reason);
+        };
+        callSignal.addEventListener('abort', onAbort, { once: true });
+        activeEntry.promise.then(
+          (value) => {
+            callSignal.removeEventListener('abort', onAbort);
+            resolve(value);
+          },
+          (error) => {
+            callSignal.removeEventListener('abort', onAbort);
+            reject(error);
+          },
+        );
+      });
+      return new Response(buffered.body, {
+        status: buffered.status,
+        statusText: buffered.statusText,
+        headers: buffered.headers,
+      });
     }
+    return runWithRetry(signal, callSignal);
   }
-  async provePeer(endpoint: string, target: ConnectionIdentity, credential: { grant: string; grantId?: string }, signal?: AbortSignal, fingerprint?: string, expectedStatus: 'approved' | 'invited' = 'approved', candidates?: PinnedCandidateRoutes): Promise<void> {
+  async provePeer(endpoint: string, target: ConnectionIdentity, credential: { grant: string; grantId?: string }, signal?: AbortSignal, fingerprint?: string, expectedStatus: 'approved' | 'invited' = 'approved', candidates?: PinnedCandidateRoutes): Promise<PeerHandshakeMetadata> {
     requirePinnedTls(endpoint, fingerprint);
     const nonce = randomBytes(16).toString('hex');
     const key = createHash('sha256').update(credential.grant).digest('hex');
     const hmac = (value: string) => createHmac('sha256', key).update(value).digest();
     const headers = new Headers({ 'x-kiki-handshake-nonce': nonce, 'x-kiki-handshake-proof': hmac(`kiki-handshake-req-v1:${nonce}`).toString('hex') });
     if (credential.grantId !== undefined) headers.set('x-kiki-handshake-grant', credential.grantId);
-    const deadline = signal === undefined ? AbortSignal.timeout(15000) : AbortSignal.any([signal, AbortSignal.timeout(15000)]);
+    const deadline = signal === undefined ? AbortSignal.timeout(PROVE_PEER_TIMEOUT_MS) : AbortSignal.any([signal, AbortSignal.timeout(PROVE_PEER_TIMEOUT_MS)]);
     const response = await peerFetch(
       endpoint + '/api/remote-connections/handshake',
       candidates === undefined ? { headers, signal: deadline } : { headers, signal: deadline, candidates },
       fingerprint,
     );
-    const envelope = await readBoundedJsonBody(response, 8192, deadline) as { code: number; data: unknown };
+    const envelope = await readBoundedJsonBody(response, 16_384, deadline) as { code: number; data: unknown };
     const hello = connectionHandshakeSchema.safeParse(envelope.data);
     if (!hello.success) throw new AdmissionError(response.ok || response.status === 401 ? 502 : response.status, 'handshake_unavailable');
     if (!sameIdentity(hello.data.identity, target)) throw new AdmissionError(409, 'identity_changed');
@@ -842,6 +1548,11 @@ export class RemoteConnectionManager {
     if (status === 'revoked') throw new AdmissionError(401, 'connection_not_approved');
     if (status === 'inbound_disabled' || !hello.data.inboundEnabled) throw new AdmissionError(403, 'inbound_disabled');
     if (status !== expectedStatus) throw new AdmissionError(401, 'handshake_failed');
+    return {
+      ...(hello.data.directEndpoints === undefined ? {} : { directEndpoints: hello.data.directEndpoints }),
+      ...(hello.data.relayEndpoints === undefined ? {} : { relayEndpoints: hello.data.relayEndpoints }),
+      ...(hello.data.bootEpoch === undefined ? {} : { bootEpoch: hello.data.bootEpoch }),
+    };
   }
   async cancelClaim(endpoint: string, target: ConnectionIdentity, credential: Credential, fingerprint?: string, candidates?: PinnedCandidateRoutes): Promise<void> {
     const signal = AbortSignal.timeout(15000);

@@ -781,7 +781,7 @@ describe('paired peer surface parity and host boundaries', () => {
 
           dropAll = true;
           await manager.pollSummaries();
-          expect(manager.get(paired.id).state).toBe('online');
+          expect(manager.get(paired.id).state).toBe('reconnecting');
 
           dropAll = false;
           clockOffset += 10_000;
@@ -1144,7 +1144,7 @@ describe('paired peer surface parity and host boundaries', () => {
         dropNextPost = true;
         holdHealthHandshake = true;
         await expect(manager.forward(paired.id, { operation: 'sessionCreate', body: { work_dir: '/tmp/work' } }, lease.signal)).rejects.toThrow();
-        expect(manager.get(paired.id).state).toBe('online');
+        expect(manager.get(paired.id).state).toBe('reconnecting');
 
         const afterStrike = await manager.forward(paired.id, { operation: 'meta' }, lease.signal);
         expect(afterStrike.status).toBe(200);

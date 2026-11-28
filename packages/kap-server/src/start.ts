@@ -160,7 +160,7 @@ import { createInboundMeshExecutor } from './services/mesh/inboundExecute';
 import { SyncService } from './services/sync/syncService';
 import { SyncPathForbiddenError } from './services/sync/fileSync';
 import { createPluginPanelStreamServer, PLUGIN_PANEL_STREAM_PATH } from './routes/pluginPanelStreams';
-import { PeerListeners, type PairingHooks } from './services/connections/pairing';
+import { PeerListeners, directEndpoints, resolvePreferredPeerPort, type PairingHooks } from './services/connections/pairing';
 import { loadPeerTlsIdentity } from './services/connections/tlsIdentity';
 import { registerHtmlPreviewRoutes } from './routes/htmlPreview';
 import { registerHostMediaPreviewRoutes } from './routes/hostMediaPreview';
@@ -1830,10 +1830,17 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
   const wssBroker = registerRemoteConnectionRoutes(app, admission, remoteConnections, registration.serverId, () => authTokenService.getToken(), sshRemote, pairingHooks, web, () => (peerListeners?.urls().length || peerListeners?.loopbackUrl() !== undefined) ? peerTls?.tlsFingerprint : undefined, mintPanelDocument, () => syncService.peekDeviceRecipient(), peerRequests, relayTunnel);
   threadBridge = await registerSpaceThreadBridge(app, core, admission, remoteConnections, transcriptService, shutdownController.signal, peerBridgeRegistry);
   const pairedBridge = threadBridge;
+  remoteConnections.setPeerBridgeRegistry(peerBridgeRegistry);
+  const remappedIds = await remoteConnections.reconcileDuplicates((grantId) => admission.approvedPeer(grantId) === undefined);
+  if (remappedIds.size > 0) {
+    await pairedBridge.remapConnectionIds(remappedIds);
+  }
   const connectionChangeSubscriptions = [
     remoteConnections.onDidChange((change) => publishConnectionsChanged(change.reason, change.connection_id)),
     admission.onDidPersistChange((change) => publishConnectionsChanged(change.reason, change.grantId)),
     pairedBridge.onDidChange(() => publishConnectionsChanged('updated')),
+    peerBridgeRegistry.onDidAttach((grantId, advertisement) => remoteConnections.noteReversePeerAttached(grantId, advertisement)),
+    peerBridgeRegistry.onDidDetach((grantId) => remoteConnections.noteReversePeerDetached(grantId)),
   ];
   app.addHook('preClose', () => { for (const subscription of connectionChangeSubscriptions) subscription.dispose(); });
   remoteConnections.setPairingBridgeRetirement((id, grantId) => pairedBridge.retirePairing(id, grantId));
@@ -1860,7 +1867,23 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
   registerProviderQuotaRoutes(app, providerQuota);
   app.addHook('preClose', async () => { providerQuota.close(); });
   const spaceSummary = new SpaceSummaryProjection(core);
-  app.get('/api/space-summary', async (_request, reply) => reply.send({ code: 0, msg: 'OK', data: spaceSummary.read() }));
+  app.get('/api/space-summary', async (request, reply) => {
+    const base = spaceSummary.read();
+    const extras = pairingHooks.current === undefined ? [] : await pairingHooks.current.endpoints().catch(() => []);
+    const advertisedDirect = directEndpoints({ host: request.socket.localAddress ?? '127.0.0.1', port: request.socket.localPort ?? 0 }, extras);
+    const callerPeer = peerAudience(request);
+    const advertisedRelay = callerPeer?.grantId === undefined ? undefined : pairingHooks.current?.relayGrantEndpoints?.(callerPeer.grantId);
+    return reply.send({
+      code: 0,
+      msg: 'OK',
+      data: {
+        ...base,
+        bootEpoch: registration.serverId,
+        ...(advertisedDirect.length > 0 ? { directEndpoints: advertisedDirect } : {}),
+        ...(advertisedRelay !== undefined && advertisedRelay.length > 0 ? { relayEndpoints: [...advertisedRelay] } : {}),
+      },
+    });
+  });
   app.addHook('onClose', async () => { spaceSummary.dispose(); await spaceSummary.disposeAsync(); });
   const scopedSockets = new WeakMap<IncomingMessage, SessionAccessToken>();
   const wssV1 = registerWsV1(core, {
@@ -2066,7 +2089,10 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
   const address = app.server.address();
   const boundPort = typeof address === 'object' && address !== null ? address.port : port;
   unmanagedSwitchOwner?.update({ port: boundPort });
-  if (peerTls !== undefined) peerListeners = new PeerListeners(app, boundPort, peerRequests, true, peerTls);
+  if (peerTls !== undefined) {
+    const preferredPeerPort = resolvePreferredPeerPort(port, boundPort, opts.env);
+    peerListeners = new PeerListeners(app, preferredPeerPort, peerRequests, true, peerTls);
+  }
   peerAdmissionHook = admission.onDidChange((change) => {
     if (change.enabled) void peerListeners?.ensure().catch(() => undefined);
     void relayTunnel.reconcileNow().catch(() => undefined);
@@ -2082,7 +2108,53 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
   catch (error) { if (startup === undefined) await close(); throw error; }
   remoteConnections.start();
   if (threadBridge !== undefined) {
-    outboundPeerBridge = new OutboundPeerBridgeClient(remoteConnections, threadBridge, shutdownController.signal, undefined, { env: opts.env });
+    outboundPeerBridge = new OutboundPeerBridgeClient(remoteConnections, threadBridge, shutdownController.signal, undefined, {
+      env: opts.env,
+      localAdvertisement: async () => {
+        const urls = pairingHooks.current === undefined ? [] : await pairingHooks.current.endpoints().catch(() => []);
+        const ranked = directEndpoints({ host: '127.0.0.1', port: boundPort }, urls);
+        return {
+          ...(ranked.length > 0 ? { directEndpoints: ranked } : {}),
+          bootEpoch: registration.serverId,
+        };
+      },
+      localGuiForward: async (req) => {
+        let pathname = req.path.split('?', 1)[0] ?? '';
+        try { pathname = decodeURIComponent(pathname); } catch {
+          return { status: 403, envelope: { code: 40101, msg: 'local_owner_required', data: null } };
+        }
+        if (/^\/api\/(?:debug|desktop|klient\/delegation|shutdown|web-access|usage-export)(?:\/|$)/.test(pathname) || pathname === '/mcp') {
+          return { status: 403, envelope: { code: 40101, msg: 'local_owner_required', data: null } };
+        }
+        const bearerPeer = admission.matchBearer(req.grant);
+        if (bearerPeer === undefined) {
+          admission.authorize(req.grant);
+          if (req.ownerToken === localOwnerToken) {
+            return { status: 403, envelope: { code: 40101, msg: 'local_owner_required', data: null } };
+          }
+        }
+        const injected = await app.inject({
+          method: req.method,
+          url: req.path,
+          headers: {
+            authorization: `Bearer ${bearerPeer !== undefined ? req.grant : req.ownerToken}`,
+            'x-kiki-connection-grant': req.grant,
+            ...(req.body === undefined ? {} : { 'content-type': 'application/json' }),
+          },
+          ...(req.body === undefined ? {} : { payload: JSON.stringify(req.body) }),
+        });
+        let envelope: Record<string, unknown>;
+        try {
+          const parsed = JSON.parse(injected.body) as unknown;
+          envelope = parsed !== null && typeof parsed === 'object'
+            ? parsed as Record<string, unknown>
+            : { code: injected.statusCode >= 200 && injected.statusCode < 300 ? 0 : 50001, msg: 'OK', data: parsed };
+        } catch {
+          envelope = { code: 50201, msg: 'invalid_gui_forward_response', data: null };
+        }
+        return { status: injected.statusCode, envelope };
+      },
+    });
     outboundPeerBridge.start();
   }
   usageExport.start();
@@ -2241,7 +2313,10 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
     port: boundPort,
     closed,
     exitReceipt,
-    notifyNetworkChange: (state) => { outboundPeerBridge?.notifyNetworkChange(state); },
+    notifyNetworkChange: (state) => {
+      outboundPeerBridge?.notifyNetworkChange(state);
+      if (state === 'available') remoteConnections.notifyNetworkOrWakeChange();
+    },
     subscribeTurnSummary,
     cancelActiveTurns,
     close,

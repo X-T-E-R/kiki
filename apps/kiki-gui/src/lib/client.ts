@@ -769,6 +769,7 @@ export class KikiClient {
   private activeUploads = 0;
   private readonly uploadWaiters: Array<{ readonly enter: () => void; readonly cancel: () => void }> = [];
   private readonly nativeAgentCache = new Set<string>();
+  private readonly autoCompactFlights = new Map<string, Promise<import('@kiki/protocol').AutoCompactStatus>>();
   private readonly onSessionMutation: KikiClientOptions['onSessionMutation'];
 
   constructor(options: KikiClientOptions) {
@@ -911,8 +912,8 @@ export class KikiClient {
     return this.rest.healthz(baseUrlOverride);
   }
 
-  meta(): Promise<MetaResponse & { experimental_flags?: Record<string, boolean> }> {
-    return this.run(() => this.rest.meta());
+  meta(options?: import('@kiki/klient').HttpRestRequestOptions): Promise<MetaResponse & { experimental_flags?: Record<string, boolean> }> {
+    return this.run(() => this.rest.meta(options));
   }
 
   async renewLease(_body: { readonly clientId: string; readonly kind: 'gui' }): Promise<void> {
@@ -2063,8 +2064,11 @@ export class KikiClient {
     return this.run(this.rest.workspaces.list());
   }
 
-  listWorkspaceCatalog(opts?: { readonly includeTrust?: boolean }): Promise<import('@kiki/protocol').ListWorkspaceCatalogResponse> {
-    return this.run(this.rest.workspaces.listCatalog(opts));
+  listWorkspaceCatalog(
+    opts?: { readonly includeTrust?: boolean },
+    options?: import('@kiki/klient').HttpRestRequestOptions,
+  ): Promise<import('@kiki/protocol').ListWorkspaceCatalogResponse> {
+    return this.run(this.rest.workspaces.listCatalog(opts, options));
   }
 
   getWorkspaceDetails(workspaceId: string): Promise<Workspace> {
@@ -3240,8 +3244,17 @@ export class KikiClient {
 
   /** Effective automatic-compaction point for one agent of a session. */
   getAutoCompact(sessionId: string, agentId: string, observe = false): Promise<import('@kiki/protocol').AutoCompactStatus> {
-    if (observe) return this.memoryRequest('GET', `/sessions/${encodeURIComponent(sessionId)}/agents/${encodeURIComponent(agentId)}/auto-compact`, { query: { observe: 'true' } });
-    return this.run(this.rest.sessions.getAutoCompact(sessionId, agentId));
+    const key = `${this.connection.baseUrl}\0${sessionId}\0${agentId}\0:${observe ? '1' : '0'}`;
+    const inflight = this.autoCompactFlights.get(key);
+    if (inflight !== undefined) return inflight;
+    const request = (observe
+      ? this.memoryRequest<import('@kiki/protocol').AutoCompactStatus>('GET', `/sessions/${encodeURIComponent(sessionId)}/agents/${encodeURIComponent(agentId)}/auto-compact`, { query: { observe: 'true' } })
+      : this.run(this.rest.sessions.getAutoCompact(sessionId, agentId))
+    ).finally(() => {
+      if (this.autoCompactFlights.get(key) === request) this.autoCompactFlights.delete(key);
+    });
+    this.autoCompactFlights.set(key, request);
+    return request;
   }
 
   /**
@@ -3264,6 +3277,8 @@ export class KikiClient {
     agentId: string,
     input: import('@kiki/protocol').AutoCompactWrite,
   ): Promise<import('@kiki/protocol').AutoCompactWriteResult> {
+    this.autoCompactFlights.delete(`${this.connection.baseUrl}\0${sessionId}\0${agentId}\0:1`);
+    this.autoCompactFlights.delete(`${this.connection.baseUrl}\0${sessionId}\0${agentId}\0:0`);
     return this.run(this.rest.sessions.setAutoCompact(sessionId, agentId, input));
   }
 

@@ -18,9 +18,48 @@ import { BROKER_BODY_BYTES, BROKER_FS_READ_BODY_BYTES, BROKER_WS_BUFFER_BYTES, B
 import { currentSpacePlatform, directEndpoints, machineLabel, pairOutbound, PairingRateLimit, type PairingHooks } from '../services/connections/pairing';
 import { webPrincipal, type WebAccess } from '../services/webAccess';
 import { pooledPinnedAgent, requirePinnedTls } from '../services/connections/peerTls';
+import { resolveWsPerMessageDeflate } from '../middleware/wireCompression';
 import type { MintPluginPanelDocument } from './pluginPanelDocuments';
 
 export const CONNECTION_BROKER_WS = /^\/api\/remote-connections\/([0-9a-f-]{36})\/events(?:\?.*)?$/;
+
+function isBrokerTimeoutError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if (error.name === 'TimeoutError') return true;
+  if (error.name === 'AbortError' && /timeout/i.test(error.message)) return true;
+  const code = (error as NodeJS.ErrnoException).code ?? (error.cause instanceof Error ? (error.cause as NodeJS.ErrnoException).code : undefined);
+  return code === 'ETIMEDOUT' || code === 'UND_ERR_CONNECT_TIMEOUT' || code === 'UND_ERR_HEADERS_TIMEOUT';
+}
+
+function isBrokerTransportError(error: unknown): boolean {
+  if (!(error instanceof Error) || error instanceof AdmissionError) return false;
+  if (error.cause instanceof Error && /redirect/i.test(error.cause.message)) return false;
+  const code = (error as NodeJS.ErrnoException).code ?? (error.cause instanceof Error ? (error.cause as NodeJS.ErrnoException).code : undefined);
+  if (code !== undefined && [
+    'ECONNREFUSED',
+    'EHOSTUNREACH',
+    'ENETUNREACH',
+    'ECONNRESET',
+    'EPIPE',
+    'ECONNABORTED',
+    'ENOTFOUND',
+    'EAI_AGAIN',
+    'ERR_SOCKET_CLOSED',
+    'UND_ERR_SOCKET',
+    'UND_ERR_CONNECT_TIMEOUT',
+  ].includes(code)) {
+    return true;
+  }
+  return /socket hang up|TLS handshake|network socket disconnected|other side closed|fetch failed/i.test(error.message);
+}
+
+function mapBrokerError(error: unknown, reason: unknown): AdmissionError | undefined {
+  if (reason instanceof AdmissionError) return reason;
+  if (error instanceof AdmissionError) return error;
+  if (isBrokerTimeoutError(error)) return new AdmissionError(504, 'connection_timeout');
+  if (isBrokerTransportError(error)) return new AdmissionError(502, 'connection_unreachable');
+  return undefined;
+}
 function isWebSharedRecord(record: { id: string; enabled: boolean; state: string; purposes: readonly string[] }, web: WebAccess | undefined): boolean {
   return web !== undefined && web.isConnectionShared(record.id) && record.enabled && !['disabled', 'authentication_required', 'identity_changed'].includes(record.state) && record.purposes.includes('gui');
 }
@@ -44,7 +83,32 @@ export function registerRemoteConnectionRoutes(app: FastifyInstance, admission: 
   };
   app.get('/api/remote-connections/handshake', async (req, reply) => {
     const recipient = x25519Recipient();
-    return reply.send(okEnvelope({ identity: admission.identity, ...req.headers.authorization === undefined ? {} : { targetLabel: machineLabel() }, serverId, inboundEnabled: admission.status().enabled, tlsFingerprint: tlsFingerprint(), platform: currentSpacePlatform(), capabilities: tlsFingerprint() === undefined ? ['handshake-mutual-proof-v1'] : ['tls-spki-pin-v1', 'handshake-mutual-proof-v1'], ...(recipient === undefined ? {} : { x25519Recipient: recipient }) }, req.id));
+    const isAuthenticated = reply.getHeader('x-kiki-handshake-status') === 'approved' || req.headers.authorization !== undefined;
+    let advertisedDirect: string[] | undefined;
+    let advertisedRelay: string[] | undefined;
+    if (isAuthenticated && hooks.current !== undefined) {
+      const extras = await hooks.current.endpoints().catch(() => []);
+      const ranked = directEndpoints({ host: req.socket.localAddress ?? '127.0.0.1', port: req.socket.localPort ?? 0 }, extras);
+      if (ranked.length > 0) advertisedDirect = ranked;
+      const grantId = typeof req.headers['x-kiki-handshake-grant'] === 'string' ? req.headers['x-kiki-handshake-grant'] : undefined;
+      if (grantId !== undefined) {
+        const relays = hooks.current.relayGrantEndpoints?.(grantId);
+        if (relays !== undefined && relays.length > 0) advertisedRelay = [...relays];
+      }
+    }
+    return reply.send(okEnvelope({
+      identity: admission.identity,
+      ...(req.headers.authorization === undefined ? {} : { targetLabel: machineLabel() }),
+      serverId,
+      inboundEnabled: admission.status().enabled,
+      tlsFingerprint: tlsFingerprint(),
+      platform: currentSpacePlatform(),
+      capabilities: tlsFingerprint() === undefined ? ['handshake-mutual-proof-v1'] : ['tls-spki-pin-v1', 'handshake-mutual-proof-v1'],
+      ...(recipient === undefined ? {} : { x25519Recipient: recipient }),
+      ...(isAuthenticated ? { bootEpoch: serverId } : {}),
+      ...(advertisedDirect === undefined ? {} : { directEndpoints: advertisedDirect }),
+      ...(advertisedRelay === undefined ? {} : { relayEndpoints: advertisedRelay }),
+    }, req.id));
   });
   app.post('/api/remote-connections/claim', { bodyLimit: 8192 }, async (req, reply) => respond(req.id, reply, async () => { const input = connectionClaimInputSchema.parse(req.body); return admission.claim(input.invitation, input.source); }));
   app.post('/api/remote-connections/provision', { bodyLimit: 8192 }, async (req, reply) => {
@@ -401,9 +465,8 @@ export function registerRemoteConnectionRoutes(app: FastifyInstance, admission: 
       return await reply.code(response.status).send(body);
     } catch (error) {
       cleanup();
-      const reason = controller.signal.reason;
-      if (reason instanceof AdmissionError) return await reply.code(reason.status).send(errEnvelope(40101, reason.reason, req.id));
-      if (error instanceof AdmissionError) return await reply.code(error.status).send(errEnvelope(40101, error.reason, req.id));
+      const mapped = mapBrokerError(error, controller.signal.reason);
+      if (mapped !== undefined) return await reply.code(mapped.status).send(errEnvelope(40101, mapped.reason, req.id));
       if (error instanceof RPCError) return await reply.code(400).send(errEnvelope(40001, error.message, req.id));
       throw error;
     }
@@ -430,9 +493,8 @@ export function registerRemoteConnectionRoutes(app: FastifyInstance, admission: 
         const response = await manager.forward(id, { operation: 'fileUpload' }, lease.signal, upload as unknown as NonNullable<RequestInit['body']>, req.headers['content-type']);
         return await reply.code(response.status).send(await readBoundedJsonBody(response, 8192));
       } catch (error) {
-        const reason = controller.signal.reason;
-        if (reason instanceof AdmissionError) return await reply.code(reason.status).send(errEnvelope(40101, reason.reason, req.id));
-        if (error instanceof AdmissionError) return await reply.code(error.status).send(errEnvelope(40101, error.reason, req.id));
+        const mapped = mapBrokerError(error, controller.signal.reason);
+        if (mapped !== undefined) return await reply.code(mapped.status).send(errEnvelope(40101, mapped.reason, req.id));
         throw error;
       }
       finally { detachWeb(); reply.raw.off('close', stop); release(); }
@@ -479,9 +541,8 @@ export function registerRemoteConnectionRoutes(app: FastifyInstance, admission: 
       return await reply.code(response.status).type(response.headers.get('content-type') ?? 'application/octet-stream').send(stream);
     } catch (error) {
       cleanup();
-      const reason = controller.signal.reason;
-      if (reason instanceof AdmissionError) return reply.code(reason.status).send(errEnvelope(40101, reason.reason, req.id));
-      if (error instanceof AdmissionError) return reply.code(error.status).send(errEnvelope(40101, error.reason, req.id));
+      const mapped = mapBrokerError(error, controller.signal.reason);
+      if (mapped !== undefined) return reply.code(mapped.status).send(errEnvelope(40101, mapped.reason, req.id));
       throw error;
     }
   });
@@ -532,10 +593,12 @@ async function brokerSocket(local: WebSocket, request: IncomingMessage, manager:
     const url = new URL('/api/klient/events', transport.endpoint); url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
     requirePinnedTls(url, record.pinnedFingerprint);
     const agent = record.pinnedFingerprint === undefined ? undefined : pooledPinnedAgent(transport.endpoint, record.pinnedFingerprint);
-    remote = new WebSocket(url, [`kimi-code.bearer.${credential.ownerToken}`], { agent, headers: { 'x-kiki-connection-grant': credential.grant }, maxPayload: 0, perMessageDeflate: false, followRedirects: false, handshakeTimeout: 15000 });
+    remote = new WebSocket(url, [`kimi-code.bearer.${credential.ownerToken}`], { agent, headers: { 'x-kiki-connection-grant': credential.grant }, maxPayload: 0, perMessageDeflate: resolveWsPerMessageDeflate(), followRedirects: false, handshakeTimeout: 12_000 });
     const target = remote;
     let lastPeerAliveAt = Date.now();
     let awaitingPong = false;
+    const onRawSocketData = () => { lastPeerAliveAt = Date.now(); };
+    let boundRawSocket: { off(event: 'data', fn: () => void): void } | undefined;
     const send = (to: WebSocket, data: RawData) => {
       const bytes = Array.isArray(data) ? data.reduce((size, chunk) => size + chunk.byteLength, 0) : data.byteLength;
       if (to.readyState !== WebSocket.OPEN || to.bufferedAmount + bytes > BROKER_WS_BUFFER_BYTES) { local.close(4008, 'slow consumer; reload current window'); target.terminate(); cleanup(); return; }
@@ -544,6 +607,11 @@ async function brokerSocket(local: WebSocket, request: IncomingMessage, manager:
     target.once('open', () => {
       lastPeerAliveAt = Date.now();
       awaitingPong = false;
+      const rawSocket = (target as unknown as { _socket?: { on(event: 'data', fn: () => void): void; off(event: 'data', fn: () => void): void } })._socket;
+      if (rawSocket !== undefined) {
+        rawSocket.on('data', onRawSocketData);
+        boundRawSocket = rawSocket;
+      }
       manager.notePeerSuccess(id, epoch);
       local.resume();
       pingTimer = setInterval(() => {
@@ -591,6 +659,8 @@ async function brokerSocket(local: WebSocket, request: IncomingMessage, manager:
       stop();
     });
     target.on('close', (code, reason) => {
+      boundRawSocket?.off('data', onRawSocketData);
+      boundRawSocket = undefined;
       if (code === 4001) manager.failed(id, new AdmissionError(401, 'connection_not_approved'), epoch);
       else if (!localClosed && code !== 1000 && code !== 1001 && code !== 1008 && code !== 4008) manager.recordTransportStrike(id, new AdmissionError(502, 'event_transport_closed'), epoch);
       forwardSocketClose(local, code, reason);

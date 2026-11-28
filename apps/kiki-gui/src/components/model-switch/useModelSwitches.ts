@@ -50,6 +50,7 @@ export function useModelSwitches(
     let reading = false;
     let retry: ReturnType<typeof setTimeout> | undefined;
     let failureCount = 0;
+    let preparingCount = 0;
     let failed = false;
     let controller: AbortController | undefined;
     let subscription: ReturnType<typeof generationClient.subscribeAgentModelSwitches>;
@@ -100,6 +101,7 @@ export function useModelSwitches(
         reading = false;
         failed = false;
         failureCount = 0;
+        preparingCount = 0;
         publish();
         setLoading(false);
       }).catch((error: unknown) => {
@@ -110,10 +112,12 @@ export function useModelSwitches(
         const preparing = error instanceof ApiError && error.code === API_CODES.REQUEST_INVALID &&
           (error.details as { reason?: unknown } | undefined)?.reason === 'model_switch_queue_preparing';
         failureCount = preparing ? 0 : failureCount + 1;
+        preparingCount = preparing ? preparingCount + 1 : 0;
         const retrying = failureCount < 3;
         setLoading(preparing);
         if (!preparing) setError(error instanceof Error ? error : new Error(String(error)));
-        if (retrying) retry = setTimeout(read, preparing ? 100 : 1000 * failureCount);
+        const preparingDelay = preparingCount <= 5 ? 100 : Math.min(1000, 100 * 2 ** (preparingCount - 5));
+        if (retrying) retry = setTimeout(read, preparing ? preparingDelay : 1000 * failureCount);
       });
     };
     const attach = () => {
@@ -126,10 +130,11 @@ export function useModelSwitches(
         publish();
         if (failed || unknown || (event.kind === 'status' && event.receipt.state === 'pending')) read();
       });
-      void subscription.ready.then(() => { if (!disposed) read(); }).catch(() => { subscriptionFailed = true; });
+      void subscription.ready.then(() => { if (!disposed && !reading) read(); }).catch(() => { subscriptionFailed = true; });
     };
     refreshRef.current = () => {
       failureCount = 0;
+      preparingCount = 0;
       if (subscriptionFailed) { subscription.dispose(); attach(); }
       read();
     };

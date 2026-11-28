@@ -14,7 +14,7 @@ import { readSpaceHome } from '@kiki/agent-core-v2/app/bootstrap/spaceHome';
 import { spacePresetDefaults } from '@kiki/agent-core-v2/app/bootstrap/spacePresets';
 import { splitConfigCredentials } from '@kiki/agent-core-v2/app/config/credentials';
 import { transformTomlData, camelToSnake, applySectionToToml } from '@kiki/agent-core-v2/app/config/toml';
-import { listSpaceResources, containsInlineMcpCredentials, type SpaceResource } from './resources';
+import { listSpaceResources, resourceFiles, containsInlineMcpCredentials, type SpaceResource } from './resources';
 import { listLiveServerInstances } from '../../instanceRegistry';
 
 const stateSchema = z.object({
@@ -163,9 +163,20 @@ function allowedUndoPath(path: string, home: string, main: string): boolean {
   return allowed(local) || allowed(parent) && !parent.startsWith(`${basename(home)}/`);
 }
 
+function resourceRevision(resource: SpaceResource | undefined): string | undefined {
+  if (resource === undefined) return undefined;
+  return resource.contentRevision ?? hash(resource.files);
+}
+async function resolveResourceFiles(sourceHome: string, resource: SpaceResource): Promise<Record<string, string>> {
+  if (Object.keys(resource.files).length > 0) return resource.files;
+  if (resource.relativePath === undefined) return {};
+  return resourceFiles(sourceHome, resource.relativePath);
+}
+
 export class SpacePreferencesStore {
   private readonly plans = new Map<string, Plan>();
   private readonly runtime = new Map<string, SpaceDetail>();
+  private readonly inflightDetails = new Map<string, Promise<SpaceDetail>>();
   constructor(private readonly registry: IConfigRegistry, private readonly runningHome?: string, private readonly runtimeConfig?: IConfigService) {}
 
   private readonly runtimeId = randomUUID();
@@ -256,7 +267,10 @@ export class SpacePreferencesStore {
       const supplement = localResources.find((item) => item.id === 'resource:instructions:AGENTS.md');
       if (supplement !== undefined) { supplement.id = 'resource:instructions:local-supplement'; supplement.name = 'Local instruction supplement'; }
       const frozen = await text(join(home, '.space-resources/instructions-fixed.md'));
-      if (frozen !== undefined) localResources.push({ id: 'resource:instructions:AGENTS.md', name: 'Main instructions', domain: 'instructions', value: { bytes: Buffer.byteLength(frozen), files: ['AGENTS.md'] }, files: { 'AGENTS.md': Buffer.from(frozen).toString('base64') }, dependencies: [] });
+      if (frozen !== undefined) {
+        const frozenFiles = { 'AGENTS.md': Buffer.from(frozen).toString('base64') };
+        localResources.push({ id: 'resource:instructions:AGENTS.md', name: 'Main instructions', domain: 'instructions', value: { bytes: Buffer.byteLength(frozen), files: ['AGENTS.md'] }, files: frozenFiles, contentRevision: hash(frozenFiles), dependencies: [] });
+      }
     }
     const items: SpaceItem[] = [];
     const groups: SpaceDetail['groups'] = GROUPS.map((domain) => ({ domain, mode: current.groups[domain] ?? (primary || source[domain] === false || source[domain] === 'isolated' ? 'fixed' : 'follow'), fixed_count: 0, follow_count: 0 }));
@@ -307,12 +321,12 @@ export class SpacePreferencesStore {
       const domain = (own ?? upstream)?.domain ?? id.split(':')[1] as SpaceDomain;
       const selection = current.selections[id] ?? { mode: primary || own !== undefined ? 'fixed' : groupMode(domain), reason: own !== undefined ? 'migrated' : undefined };
       const selected = selection.excluded ? undefined : own ?? (selection.mode === 'follow' ? upstream : undefined);
-      const value = selected === undefined ? null : { ...objectValue(selected.value), content_revision: hash(selected.files) };
-      const mainValue = upstream === undefined ? null : { ...objectValue(upstream.value), content_revision: hash(upstream.files) };
+      const value = selected === undefined ? null : { ...objectValue(selected.value), content_revision: resourceRevision(selected) };
+      const mainValue = upstream === undefined ? null : { ...objectValue(upstream.value), content_revision: resourceRevision(upstream) };
       items.push({ id, name: (own ?? upstream)?.name ?? id.split(':').slice(2).join(':'), domain, kind: 'resource', selection,
         stored: own?.value ?? null, effective: value, main: mainValue, actual: value,
         origin: selected === undefined ? 'unavailable' : selected === own ? 'home' : 'main', available: selected !== undefined,
-        pending: false, activation: 'restart', revision: hash([selection, own?.files, own?.value, value]), main_revision: hash([upstream?.files, upstream?.value]),
+        pending: false, activation: 'restart', revision: hash([selection, resourceRevision(own), own?.value, value]), main_revision: hash([resourceRevision(upstream), upstream?.value]),
         dependencies: selected?.dependencies ?? [], can_push: !primary && selected !== undefined && selected.blockedReason === undefined && !selection.excluded,
         blocked_reason: selected?.blockedReason });
     }
@@ -357,13 +371,22 @@ export class SpacePreferencesStore {
       if (item.selection.mode === 'fixed') group.fixed_count++; else group.follow_count++;
     }
     const detail: SpaceDetail = { schema: 2, id: metadata?.id ?? 'main', name: metadata?.name ?? 'Main space', primary,
-      revision: hash([current, local, localResources.map((item) => [item.id, item.files, item.value]), source]), inherit: source,
+      revision: hash([current, local, localResources.map((item) => [item.id, resourceRevision(item), item.value]), source]), inherit: source,
       groups, items, preferences: spacePreferenceValuesSchema.parse(prefs), preference_authority: current.preferences !== undefined,
       undo_id: current.undo_id, restart_required: restartRequired };
     return { detail, state: current, local, base, localResources, baseResources };
   }
 
-  async detail(home: string, main: string): Promise<SpaceDetail> { return (await this.snapshot(home, main)).detail; }
+  async detail(home: string, main: string): Promise<SpaceDetail> {
+    const key = `${home}\0${main}`;
+    const existing = this.inflightDetails.get(key);
+    if (existing !== undefined) return existing;
+    const flight = this.snapshot(home, main).then((snap) => snap.detail).finally(() => {
+      if (this.inflightDetails.get(key) === flight) this.inflightDetails.delete(key);
+    });
+    this.inflightDetails.set(key, flight);
+    return flight;
+  }
 
   async preview(home: string, main: string, request: SpacePlanRequest): Promise<SpacePreview> {
     const snapshot = await this.snapshot(home, main);
@@ -497,11 +520,12 @@ export class SpacePreferencesStore {
           const own = current.localResources.find((entry) => entry.id === id);
           const upstream = current.baseResources.find((entry) => entry.id === id);
           const resource = own ?? upstream;
-          if (action === 'push-to-main') await this.writeResource(main, resource!, files, parent.localResources.find((entry) => entry.id === id));
+          const resourceSourceHome = own !== undefined ? home : main;
+          if (action === 'push-to-main') await this.writeResource(main, resource!, resourceSourceHome, files, parent.localResources.find((entry) => entry.id === id), main);
           if (action === 'follow' || action === 'push-to-main' || action === 'exclude') {
             if (own !== undefined) await this.deactivateResource(home, own, files);
             if (action === 'follow' && upstream === undefined) next.selections[id] = { mode: 'fixed', excluded: true, reason: 'frozen' };
-          } else if (resource !== undefined) await this.writeResource(home, resource, files, own);
+          } else if (resource !== undefined) await this.writeResource(home, resource, resourceSourceHome, files, own, home);
         }
       }
       const validate = (value: Record<string, unknown>) => {
@@ -532,15 +556,17 @@ export class SpacePreferencesStore {
     });
   }
 
-  private async writeResource(home: string, resource: SpaceResource, files: Files, previous?: SpaceResource): Promise<void> {
+  private async writeResource(home: string, resource: SpaceResource, resourceSourceHome: string, files: Files, previous?: SpaceResource, previousSourceHome = home): Promise<void> {
     if (resource.blockedReason !== undefined) throw new Error(resource.blockedReason);
     if (previous?.blockedReason !== undefined) throw new Error('The destination resource requires its dedicated account flow');
-    for (const [relative, data] of Object.entries(previous?.files ?? {})) if (resource.files[relative] === undefined) {
+    const nextFiles = await resolveResourceFiles(resourceSourceHome, resource);
+    const prevFiles = previous === undefined ? {} : await resolveResourceFiles(previousSourceHome, previous);
+    for (const [relative, data] of Object.entries(prevFiles)) if (nextFiles[relative] === undefined) {
       files[join(home, '.space-resources/retained', hash(resource.id).slice(0, 16), relative)] = data;
       files[join(home, relative)] = null;
     }
     if (resource.id === 'resource:instructions:AGENTS.md' && readSpaceHome(home).space?.inherit.instructions === 'stack') {
-      files[join(home, '.space-resources/instructions-fixed.md')] = resource.files['AGENTS.md'] ?? null;
+      files[join(home, '.space-resources/instructions-fixed.md')] = nextFiles['AGENTS.md'] ?? null;
       return;
     }
     if (resource.domain === 'mcp') {
@@ -550,7 +576,7 @@ export class SpacePreferencesStore {
       data.mcpServers ??= {}; data.mcpServers[resource.name] = resource.value;
       files[path] = Buffer.from(JSON.stringify(data, null, 2)).toString('base64');
     } else {
-      for (const [relative, data] of Object.entries(resource.files)) files[join(home, relative)] = data;
+      for (const [relative, data] of Object.entries(nextFiles)) files[join(home, relative)] = data;
       if (resource.domain === 'plugins') {
         const path = join(home, 'plugins/installed.json');
         const original = files[path] === undefined ? await text(path) : Buffer.from(files[path]!, 'base64').toString();
@@ -565,7 +591,8 @@ export class SpacePreferencesStore {
 
   private async deactivateResource(home: string, resource: SpaceResource, files: Files): Promise<void> {
     if (resource.blockedReason !== undefined) throw new Error(resource.blockedReason);
-    for (const [relative, value] of Object.entries(resource.files)) {
+    const ownFiles = await resolveResourceFiles(home, resource);
+    for (const [relative, value] of Object.entries(ownFiles)) {
       files[join(home, '.space-resources/retained', hash(resource.id).slice(0, 16), relative)] = value;
       const stackedMain = resource.id === 'resource:instructions:AGENTS.md' && readSpaceHome(home).space?.inherit.instructions === 'stack';
       files[join(home, stackedMain ? '.space-resources/instructions-fixed.md' : relative)] = null;

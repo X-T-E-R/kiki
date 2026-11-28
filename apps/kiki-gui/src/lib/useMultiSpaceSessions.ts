@@ -43,8 +43,8 @@ import { useHost } from '../host';
 import { isDesktopHost } from '../host/host';
 import { useI18n } from '../i18n';
 import { useConnection } from '../state/connection';
-import { useOptionalPlaceClientPool } from '../state/placeClients';
-import { createRemoteSpaceClient, type KikiClient } from './client';
+import { useOptionalPlaceClientPool, type PooledPlaceEntry } from '../state/placeClients';
+import { ApiError, createRemoteSpaceClient, type KikiClient } from './client';
 import { hasGuiPurpose, remoteSpaceKey, useRemoteConnections } from './remoteConnections';
 import { MAIN_SPACE_ID, useSpaces, useSpaceStatuses } from './spaces';
 import { activeSpace } from './spaceStorage';
@@ -52,7 +52,13 @@ import { startVisiblePoll } from './visiblePoll';
 
 export const ALL_SPACE_SCOPE = 'all';
 const MULTI_SPACE_POLL_MS = 20_000;
-const REMOTE_FETCH_CONCURRENCY = 3;
+const REMOTE_FETCH_CONCURRENCY = 1;
+const REMOTE_POLL_TIMEOUT_MS = 10_000;
+
+function isRemoteSpaceReachable(state: RemoteConnection['state']): boolean {
+  return state === 'online' || state === 'degraded';
+}
+const REMOTE_FAILURE_BACKOFF_MS = [15_000, 30_000, 60_000, 120_000] as const;
 
 /** Convert a concrete `spaceKey` (`main`, `h-1`, `remote:<id>`) into a `LayoutPreferences.spaceScope` token. */
 export function spaceKeyToScope(spaceKey: string): string {
@@ -182,25 +188,67 @@ function filterSignatureOf(filter: MultiSpaceSidebarFilterQuery | undefined): st
   });
 }
 
+function isMissingMetaRouteError(error: unknown): boolean {
+  if (error instanceof ApiError) {
+    return error.code === 404 || error.code === 405 || error.code === 501 || /\b(?:404|405|501)\b/.test(error.message);
+  }
+  return false;
+}
+
 async function fetchSpaceHead(
   targetClient: KikiClient,
   signal: AbortSignal,
   filter: MultiSpaceSidebarFilterQuery | undefined,
   metaCache: WeakMap<KikiClient, MetaResponse | null>,
+  placeEntry: PooledPlaceEntry | null = null,
 ): Promise<SpaceHeadResult> {
-  const roomsPromise = targetClient.klient.rest?.rooms !== undefined
-    ? targetClient.klient.rest.rooms.listItems()
-    : undefined;
-  let cachedMeta = metaCache.get(targetClient);
+  const reqOpts = { signal, timeoutMs: REMOTE_POLL_TIMEOUT_MS };
+  let cachedMeta = placeEntry?.meta ?? metaCache.get(targetClient);
   if (cachedMeta === undefined) {
     try {
-      cachedMeta = await targetClient.meta();
+      let metaPromise: Promise<MetaResponse>;
+      if (placeEntry !== null) {
+        if (placeEntry.metaPromise === null) {
+          const sharedPromise = targetClient.meta({ timeoutMs: REMOTE_POLL_TIMEOUT_MS });
+          placeEntry.metaPromise = sharedPromise;
+          void sharedPromise.finally(() => {
+            if (placeEntry.metaPromise === sharedPromise) {
+              placeEntry.metaPromise = null;
+            }
+          }).catch(() => {});
+        }
+        metaPromise = new Promise<MetaResponse>((resolve, reject) => {
+          if (signal.aborted) {
+            reject(signal.reason instanceof Error ? signal.reason : new Error('Aborted'));
+            return;
+          }
+          const onAbort = () => reject(signal.reason instanceof Error ? signal.reason : new Error('Aborted'));
+          signal.addEventListener('abort', onAbort, { once: true });
+          placeEntry.metaPromise!.then(
+            (value) => { signal.removeEventListener('abort', onAbort); resolve(value); },
+            (err) => { signal.removeEventListener('abort', onAbort); reject(err); },
+          );
+        });
+      } else {
+        metaPromise = targetClient.meta(reqOpts);
+      }
+      cachedMeta = await metaPromise;
       metaCache.set(targetClient, cachedMeta);
-    } catch {
+      if (placeEntry !== null) placeEntry.meta = cachedMeta;
+    } catch (error) {
+      if (signal.aborted || !isMissingMetaRouteError(error)) {
+        throw error;
+      }
       cachedMeta = null;
       metaCache.set(targetClient, null);
     }
+  } else if (cachedMeta !== null && placeEntry !== null && placeEntry.meta === null) {
+    placeEntry.meta = cachedMeta;
   }
+  signal.throwIfAborted();
+  const roomsPromise = targetClient.klient.rest?.rooms !== undefined
+    ? targetClient.klient.rest.rooms.listItems(reqOpts)
+    : undefined;
   const sidebarRest = targetClient.klient.rest?.sidebar;
   const capable = cachedMeta !== null && cachedMeta !== undefined && hasFlatSidebarSessionsCapability(cachedMeta) && sidebarRest !== undefined;
   const sig = filterSignatureOf(filter);
@@ -208,8 +256,8 @@ async function fetchSpaceHead(
 
   if (capable) {
     const [unitPage, workspacesOutcome, roomsOutcome] = await Promise.all([
-      sidebarRest.list(query, { signal }),
-      Promise.allSettled([targetClient.listWorkspaceCatalog()]).then(([r]) => r),
+      sidebarRest.list(query, reqOpts),
+      Promise.allSettled([targetClient.listWorkspaceCatalog(undefined, reqOpts)]).then(([r]) => r),
       roomsPromise !== undefined
         ? Promise.allSettled([roomsPromise]).then(([r]) => r)
         : Promise.resolve({ status: 'fulfilled' as const, value: [] as RoomListItem[] }),
@@ -234,8 +282,8 @@ async function fetchSpaceHead(
       include_archive: filter?.showArchived || undefined,
       include_private: filter?.includePrivate || undefined,
       private_only: filter?.privateOnly || undefined,
-    }, { signal }),
-    Promise.allSettled([targetClient.listWorkspaceCatalog()]).then(([r]) => r),
+    }, reqOpts),
+    Promise.allSettled([targetClient.listWorkspaceCatalog(undefined, reqOpts)]).then(([r]) => r),
     roomsPromise !== undefined
       ? Promise.allSettled([roomsPromise]).then(([r]) => r)
       : Promise.resolve({ status: 'fulfilled' as const, value: [] as RoomListItem[] }),
@@ -377,7 +425,7 @@ export function useMultiSpaceSessions({
     [remoteQuery.data, localServerHomeId],
   );
   const onlineRemotes = useMemo(
-    () => remoteRecords.filter((record) => record.enabled && record.state === 'online'),
+    () => remoteRecords.filter((record) => record.enabled && isRemoteSpaceReachable(record.state)),
     [remoteRecords],
   );
   const onlineRemoteSignature = useMemo(
@@ -413,6 +461,7 @@ export function useMultiSpaceSessions({
         void entry.client.dispose?.().catch?.(() => undefined);
       }
     }
+    if (remoteQuery.data === undefined) return;
     if (placePool !== null) {
       const enabledIds = new Set(remoteRecords.filter((r) => r.enabled).map((r) => r.id));
       placePool.retainOnly(enabledIds);
@@ -437,7 +486,7 @@ export function useMultiSpaceSessions({
       }
       return next;
     });
-  }, [onlineRemotes, remoteRecords, controlBaseUrl, controlToken, hasRemoteApi, localSpaceKey, placePool]);
+  }, [onlineRemotes, remoteRecords, remoteQuery.data, controlBaseUrl, controlToken, hasRemoteApi, localSpaceKey, placePool]);
 
   useEffect(() => {
     const pool = poolRef.current;
@@ -477,14 +526,18 @@ export function useMultiSpaceSessions({
     return meta?.server_home_id !== undefined && meta.server_home_id === record.target.homeId;
   }, [inBrokeredScope, connectionId, meta?.server_home_id]);
 
+  const pollBackoffRef = useRef(new Map<string, { failures: number; nextRetryAt: number }>());
+
   const refreshRemoteSpace = useCallback(async (recordId: string) => {
-    const targetClient = getOrCreateRemoteClient(recordId);
+    const placeEntry = placePool?.getOrCreateEntry(recordId) ?? null;
+    const targetClient = placeEntry?.client ?? getOrCreateRemoteClient(recordId);
     if (targetClient === null) return;
     const controller = new AbortController();
     const key = remoteSpaceKey(recordId);
     const filter = sidebarFilterRef.current;
     try {
-      const head = await fetchSpaceHead(targetClient, controller.signal, filter, metaCacheRef.current);
+      const head = await fetchSpaceHead(targetClient, controller.signal, filter, metaCacheRef.current, placeEntry);
+      pollBackoffRef.current.delete(key);
       setSnapshots((prev) => {
         const next = new Map(prev);
         next.set(key, mergeSpaceSnapshot(prev.get(key), head, Date.now(), filter?.sort ?? 'updated_desc'));
@@ -492,6 +545,10 @@ export function useMultiSpaceSessions({
       });
     } catch {
       if (controller.signal.aborted) return;
+      const prevBackoff = pollBackoffRef.current.get(key);
+      const failures = (prevBackoff?.failures ?? 0) + 1;
+      const delayMs = REMOTE_FAILURE_BACKOFF_MS[Math.min(failures - 1, REMOTE_FAILURE_BACKOFF_MS.length - 1)]!;
+      pollBackoffRef.current.set(key, { failures, nextRetryAt: Date.now() + delayMs });
       setSnapshots((prev) => {
         const existing = prev.get(key);
         if (existing === undefined || existing.stale) return prev;
@@ -500,12 +557,13 @@ export function useMultiSpaceSessions({
         return next;
       });
     }
-  }, [getOrCreateRemoteClient]);
+  }, [getOrCreateRemoteClient, placePool]);
 
   // Immediately refresh a remote computer's sidebar snapshot when any mutation lands on it.
   useEffect(() => {
     if (placePool === null) return undefined;
     return placePool.subscribeMutation((mutatedConnId) => {
+      pollBackoffRef.current.delete(remoteSpaceKey(mutatedConnId));
       void refreshRemoteSpace(mutatedConnId);
     });
   }, [placePool, refreshRemoteSpace]);
@@ -526,23 +584,31 @@ export function useMultiSpaceSessions({
       if (running || controller.signal.aborted) return;
       running = true;
       try {
-        const targets: Array<{ readonly key: string; readonly client: KikiClient }> = [];
+        const now = Date.now();
+        const targets: Array<{ readonly key: string; readonly client: KikiClient; readonly placeEntry: PooledPlaceEntry | null; readonly priority: number }> = [];
         if (inBrokeredScope && controlClient !== null) {
-          targets.push({ key: localSpaceKey, client: controlClient });
+          targets.push({ key: localSpaceKey, client: controlClient, placeEntry: null, priority: 0 });
         }
         for (const record of onlineRemotesRef.current) {
           if (isVerifiedActiveRemoteRecord(record)) continue;
-          const remoteClient = getOrCreateRemoteClient(record.id);
+          const key = remoteSpaceKey(record.id);
+          const backoff = pollBackoffRef.current.get(key);
+          if (backoff !== undefined && now < backoff.nextRetryAt) continue;
+          const placeEntry = placePool?.getOrCreateEntry(record.id) ?? null;
+          const remoteClient = placeEntry?.client ?? getOrCreateRemoteClient(record.id);
           if (remoteClient !== null) {
-            targets.push({ key: remoteSpaceKey(record.id), client: remoteClient });
+            const hasKnownMeta = placeEntry?.meta !== null && placeEntry?.meta !== undefined || metaCacheRef.current.get(remoteClient) != null;
+            targets.push({ key, client: remoteClient, placeEntry, priority: hasKnownMeta ? 1 : 2 });
           }
         }
+        targets.sort((a, b) => a.priority - b.priority);
         await runWithConcurrency(targets, REMOTE_FETCH_CONCURRENCY, async (target) => {
           if (controller.signal.aborted) return;
           const filter = sidebarFilterRef.current;
           try {
-            const head = await fetchSpaceHead(target.client, controller.signal, filter, metaCacheRef.current);
+            const head = await fetchSpaceHead(target.client, controller.signal, filter, metaCacheRef.current, target.placeEntry);
             if (controller.signal.aborted) return;
+            pollBackoffRef.current.delete(target.key);
             setSnapshots((prev) => {
               const next = new Map(prev);
               next.set(target.key, mergeSpaceSnapshot(prev.get(target.key), head, Date.now(), filter?.sort ?? 'updated_desc'));
@@ -550,6 +616,10 @@ export function useMultiSpaceSessions({
             });
           } catch {
             if (controller.signal.aborted) return;
+            const prevBackoff = pollBackoffRef.current.get(target.key);
+            const failures = (prevBackoff?.failures ?? 0) + 1;
+            const delayMs = REMOTE_FAILURE_BACKOFF_MS[Math.min(failures - 1, REMOTE_FAILURE_BACKOFF_MS.length - 1)]!;
+            pollBackoffRef.current.set(target.key, { failures, nextRetryAt: Date.now() + delayMs });
             setSnapshots((prev) => {
               const existing = prev.get(target.key);
               if (existing === undefined || existing.stale) return prev;
@@ -582,6 +652,7 @@ export function useMultiSpaceSessions({
     controlClient,
     localSpaceKey,
     getOrCreateRemoteClient,
+    placePool,
   ]);
 
   const { sources, unitSources, healthBySpace, hasMoreBySpace, nextCursorBySpace } = useMemo(() => {
@@ -690,13 +761,13 @@ export function useMultiSpaceSessions({
             : sessionsToFallbackUnits(snap?.sessions ?? []));
 
       const healthState: MultiSpaceHealth['state'] =
-        record.state !== 'online' && !isActiveRemote
-          ? 'offline'
-          : !isActiveRemote && snap?.stale === true
+        !isRemoteSpaceReachable(record.state) && !isActiveRemote
+          ? (record.state === 'reconnecting' && snap !== undefined ? 'stale' : 'offline')
+          : !isActiveRemote && (snap?.stale === true || record.state === 'degraded')
             ? 'stale'
             : 'online';
 
-      if (isActiveRemote || record.state === 'online' || snap !== undefined) {
+      if (isActiveRemote || isRemoteSpaceReachable(record.state) || snap !== undefined) {
         outSources.push({
           spaceKey: key,
           spaceName: record.label,
@@ -1023,7 +1094,7 @@ export function useMultiSpaceSessions({
       const key = remoteSpaceKey(record.id);
       if (!matchesSpaceScope(scope, key)) continue;
       const isActiveRemote = isVerifiedActiveRemoteRecord(record);
-      if (!isActiveRemote && record.state !== 'online') continue;
+      if (!isActiveRemote && !isRemoteSpaceReachable(record.state)) continue;
       const remoteTargetClient = isActiveRemote ? client : getOrCreateRemoteClient(record.id);
       if (remoteTargetClient === null) continue;
       const remoteWorkspaces = isActiveRemote
