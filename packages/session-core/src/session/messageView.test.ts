@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { buildAgentForest } from './agentTree';
 import { personaGreeting, projectMessageView, projectSendMessage, projectSendMessages } from './messageView';
-import type { AssistantBlock, Block, ToolBlock, UserBlock } from './transcript';
+import type { AssistantBlock, Block, NoticeBlock, SubagentBlock, ToolBlock, UserBlock } from './transcript';
 
 function tool(overrides: Partial<ToolBlock> = {}): ToolBlock {
   return { kind: 'tool', id: 'tool-call', toolCallId: 'call', name: 'SendMessage',
@@ -608,6 +609,70 @@ describe('message view', () => {
     expect(summary.counts.subagents).toBe(1);
     expect(summary.counts.tools).toBe(1);
     expect(summary.durationMs).toBe(4250);
+  });
+
+  it('coalesces adjacent silent turns into one ActivitySummary without stacking collapsed rows', () => {
+    const read1 = tool({ id: 'r1', toolCallId: 'r1', name: 'Read', turnId: 't12', durationMs: 120 });
+    const bash1 = tool({ id: 'b1', toolCallId: 'b1', name: 'Bash', turnId: 't12', status: 'error', isError: true, durationMs: 300 });
+    const silentTask: Block = {
+      kind: 'system', id: 'task-note-13', text: 'Background task completed', variant: 'task',
+      createdAt: '2026-01-01T00:01:00Z', turnId: 't13',
+    };
+    const emptyUser: UserBlock = {
+      kind: 'user', id: 'u-empty', text: '   ', createdAt: '2026-01-01T00:01:00Z', turnId: 't13',
+    };
+    const read2 = tool({ id: 'r2', toolCallId: 'r2', name: 'Read', turnId: 't13', status: 'running', durationMs: 80 });
+    const view = projectMessageView([read1, bash1, silentTask, emptyUser, read2], {
+      completedTurnIds: ['t12'],
+    });
+    expect(view).toHaveLength(1);
+    const summary = view[0]!;
+    expect(summary.kind).toBe('activity-summary');
+    if (summary.kind !== 'activity-summary') throw new Error('Expected activity-summary');
+    expect(summary.id).toBe('activity-r1');
+    expect(summary.turnId).toBe('t12');
+    expect(summary.turnIds).toEqual(['t12', 't13']);
+    expect(summary.counts).toMatchObject({ reads: 2, commands: 1, tools: 3 });
+    expect(summary.failed).toBe(1);
+    expect(summary.running).toBe(true);
+    expect(summary.durationMs).toBe(500);
+  });
+
+  it('clears stale spinners on pre-compaction and settled completed-turn activity stretches', () => {
+    const compaction: NoticeBlock = {
+      kind: 'notice', id: 'compact-1', text: '上下文已压缩', tone: 'neutral',
+      compactionPhase: 'completed', turnId: 't5',
+    };
+    const stalePreCompactionChild: SubagentBlock = {
+      kind: 'subagent', id: 'sub-old', subagentId: 'agent-old', parentAgentId: 'main',
+      parentToolCallId: undefined, parentTurnId: 't4', name: 'old_worker', description: 'Old task',
+      model: undefined, thinkingEffort: undefined, status: 'running',
+      summary: undefined, error: undefined, startedAt: undefined, endedAt: undefined,
+      toolCallCount: 1, transcript: [],
+    };
+    const stalePreCompactionTool = tool({ id: 'old-read', toolCallId: 'old-read', name: 'Read', status: 'running', turnId: 't4' });
+    const settledChild: SubagentBlock = {
+      kind: 'subagent', id: 'sub-settled', subagentId: 'agent-settled', parentAgentId: 'main',
+      parentToolCallId: undefined, parentTurnId: 't6', name: 'settled_worker', description: 'Settled task',
+      model: undefined, thinkingEffort: undefined, status: 'running',
+      summary: undefined, error: undefined, startedAt: undefined, endedAt: undefined,
+      toolCallCount: 2, transcript: [],
+    };
+    const forest = buildAgentForest([], [
+      { agentId: 'main', name: 'Main' },
+      { agentId: 'agent-old', parentAgentId: 'main', status: 'idle', toolCallCount: 0 },
+      { agentId: 'agent-settled', parentAgentId: 'main', status: 'completed', toolCallCount: 2 },
+    ]);
+    const view = projectMessageView([stalePreCompactionTool, stalePreCompactionChild, compaction, settledChild], {
+      completedTurnIds: ['t4', 't5', 't6'],
+      forest,
+    });
+    expect(view.map((node) => node.kind)).toEqual(['activity-summary', 'notice', 'activity-summary']);
+    const before = view[0]!;
+    const after = view[2]!;
+    if (before.kind !== 'activity-summary' || after.kind !== 'activity-summary') throw new Error('Expected activity summaries');
+    expect(before.running).toBe(false);
+    expect(after.running).toBe(false);
   });
 
   it('creates only local greeting speech, with no turn or tool execution identity', () => {

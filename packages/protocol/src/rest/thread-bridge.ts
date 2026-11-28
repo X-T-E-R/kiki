@@ -3,6 +3,7 @@ import { bridgeOperationsSchema, connectionIdentitySchema } from './connections'
 import { contentRefSchema, contentSegmentSchema, transcriptResponseSchema } from '@kiki/transcript';
 
 export const bridgeThreadRefSchema = /* @__PURE__ */ z.object({ hostId: z.string().min(1).max(256), workspaceId: z.string().min(1).max(512), sessionId: z.string().min(1).max(256) }).strict();
+export const bridgeThreadRefInputSchema = /* @__PURE__ */ z.object({ hostId: z.string().min(1).max(256).optional(), workspaceId: z.string().min(1).max(512).optional(), sessionId: z.string().min(1).max(256) }).strict();
 export const bridgeScopeSchema = /* @__PURE__ */ z.object({ workspaceId: z.string().min(1).max(512), sessionId: z.string().min(1).max(256).optional() }).strict();
 export const bridgePermissionCeilingSchema = /* @__PURE__ */ z.enum(['manual', 'auto', 'review', 'yolo']);
 export type BridgePermissionCeiling = z.infer<typeof bridgePermissionCeilingSchema>;
@@ -19,14 +20,14 @@ export const bridgeGrantSchema = /* @__PURE__ */ bridgePolicySchema.extend({ id:
 export const bridgeInstallSchema = /* @__PURE__ */ z.object({ connectionId: z.string().uuid(), grant: bridgeGrantSchema, credential: z.string().min(32).max(128) }).strict();
 export const bridgeRequestSchema = /* @__PURE__ */ z.object({ bridgeId: z.string().uuid(), revision: z.number().int().positive(), source: bridgeThreadRefSchema }).strict();
 export const bridgeListSchema = /* @__PURE__ */ bridgeRequestSchema.extend({ workspaceId: z.string().min(1).max(512).optional(), cursor: z.string().max(4096).optional(), limit: z.number().int().min(1).max(100).optional() }).strict();
-export const bridgeReadSchema = /* @__PURE__ */ bridgeRequestSchema.extend({ target: bridgeThreadRefSchema, cursor: z.string().max(4096).optional(), limit: z.number().int().min(1).max(100).optional(), contentRef: contentRefSchema.optional() }).strict();
+export const bridgeReadSchema = /* @__PURE__ */ bridgeRequestSchema.extend({ target: bridgeThreadRefInputSchema, cursor: z.string().max(4096).optional(), limit: z.number().int().min(1).max(100).optional(), contentRef: contentRefSchema.optional() }).strict();
 export const bridgeSendSchema = /* @__PURE__ */ bridgeRequestSchema.extend({
-  target: bridgeThreadRefSchema, content: z.string().min(1).max(100000), idempotencyKey: z.string().min(1).max(256),
+  target: bridgeThreadRefInputSchema, content: z.string().min(1).max(100000), idempotencyKey: z.string().min(1).max(256),
   sourceHomeId: z.string().uuid(), targetHomeId: z.string().uuid(),
   createdAt: z.number().int().positive(), expiresAt: z.number().int().positive(), sourceSeq: z.number().int().positive(),
   causeId: z.string().min(1).max(128), hop: z.number().int().min(0).max(4),
 }).strict();
-export const bridgeWaitSchema = /* @__PURE__ */ bridgeRequestSchema.extend({ target: bridgeThreadRefSchema, cursor: z.string().max(4096).optional(), timeoutMs: z.number().int().min(0).max(60000).optional() }).strict();
+export const bridgeWaitSchema = /* @__PURE__ */ bridgeRequestSchema.extend({ target: bridgeThreadRefInputSchema, cursor: z.string().max(4096).optional(), timeoutMs: z.number().int().min(0).max(60000).optional() }).strict();
 export type BridgePolicy = z.infer<typeof bridgePolicySchema>;
 export type BridgeGrant = z.infer<typeof bridgeGrantSchema>;
 export type BridgeInstall = z.infer<typeof bridgeInstallSchema>;

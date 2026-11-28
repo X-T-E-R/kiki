@@ -104,8 +104,21 @@ export function originFromMetadata(metadata: unknown): PromptOriginLike | undefi
 export function originFromRecord(value: unknown): PromptOriginLike | undefined {
   if (typeof value !== 'object' || value === null) return undefined;
   const origin = (value as { origin?: unknown }).origin;
-  if (typeof origin !== 'object' || origin === null) return undefined;
-  return unwrapOrigin(origin as PromptOriginLike);
+  if (typeof origin === 'object' && origin !== null) {
+    return unwrapOrigin(origin as PromptOriginLike);
+  }
+  const delivery = (value as { delivery?: unknown }).delivery;
+  if (typeof delivery === 'object' && delivery !== null) {
+    const deliveryOrigin = (delivery as { origin?: unknown; kind?: unknown }).origin
+      ?? (delivery as { kind?: unknown }).kind;
+    if (deliveryOrigin === 'injection') {
+      return { kind: 'injection' };
+    }
+    if (typeof deliveryOrigin === 'object' && deliveryOrigin !== null) {
+      return unwrapOrigin(deliveryOrigin as PromptOriginLike);
+    }
+  }
+  return undefined;
 }
 
 export type TextLane = 'you' | 'peer' | 'skill' | 'shell' | 'system' | 'reminder';

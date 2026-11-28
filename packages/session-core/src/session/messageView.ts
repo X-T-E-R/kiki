@@ -1,3 +1,5 @@
+import type { AgentForest } from './agentTree';
+import { effectiveSubagentStatus, isLiveSubagentStatus } from './grouping';
 import { partialArrayItems, streamingMessageText } from './partialJson';
 import {
   buildNoticePlacementContext,
@@ -7,7 +9,7 @@ import {
 } from './transcript/timelinePlacement';
 import type {
   ActivitySummary, AssistantBlock, Block, MessageAttachment, MessageBlock, MessageChannelDelivery, MessageReach,
-  NoticeBlock, ToolBlock,
+  NoticeBlock, SubagentBlock, ToolBlock, UserBlock,
 } from './transcript/types';
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -173,6 +175,11 @@ export interface MessageViewOptions {
    */
   readonly failedTurnIds?: readonly string[];
   readonly personaName?: string;
+  /**
+   * Live agent roster/tree state used to settle subagent cards whose frozen
+   * transcript snapshot still says `running` after the child already finished.
+   */
+  readonly forest?: AgentForest;
 }
 
 /** A turn that did not complete: its partial text stays in the process. */
@@ -328,10 +335,59 @@ function dedupeActivityBlocks(blocks: readonly Block[]): {
   return { blocks: enriched, absorbedDurationByBlockId };
 }
 
+function latestSubagentCards(blocks: readonly Block[]): ReadonlyMap<string, string> {
+  const latest = new Map<string, string>();
+  for (const block of blocks) {
+    if (block.kind === 'subagent') latest.set(block.subagentId, block.id);
+  }
+  return latest;
+}
+
+function isVisibleUserInMessageView(block: UserBlock): boolean {
+  return (
+    block.text.trim() !== '' ||
+    block.contentPending === true ||
+    (block.media !== undefined && block.media.length > 0) ||
+    block.promptOutcome !== undefined ||
+    block.optimisticStatus !== undefined ||
+    block.steerStatus !== undefined ||
+    block.peerThread !== undefined ||
+    block.bridgedPeer !== undefined ||
+    block.agentMessage !== undefined ||
+    block.branchFold !== undefined
+  );
+}
+
+function isSubagentRunningInActivity(
+  block: SubagentBlock,
+  turnCompleted: boolean,
+  preCompaction: boolean,
+  forest: AgentForest | undefined,
+  latestCardIdByAgent: ReadonlyMap<string, string>,
+): boolean {
+  if (preCompaction) {
+    const node = forest?.byId[block.subagentId];
+    const isLatestRun = latestCardIdByAgent.get(block.subagentId) === block.id;
+    return isLatestRun && node !== undefined && isLiveSubagentStatus(node.status);
+  }
+  const status = effectiveSubagentStatus(block, forest, latestCardIdByAgent);
+  if (turnCompleted) {
+    if (forest === undefined) return false;
+    const isLatestRun = latestCardIdByAgent.get(block.subagentId) === block.id;
+    return isLatestRun && forest.byId[block.subagentId] !== undefined && isLiveSubagentStatus(status);
+  }
+  return isLiveSubagentStatus(status);
+}
+
 function activity(
   members: readonly Block[],
   turn: string | undefined,
-  absorbedDurationByBlockId?: ReadonlyMap<string, number>,
+  turnIds: readonly string[],
+  absorbedDurationByBlockId: ReadonlyMap<string, number> | undefined,
+  completed: ReadonlySet<string>,
+  forest: AgentForest | undefined,
+  latestCardIdByAgent: ReadonlyMap<string, string>,
+  preCompaction: boolean,
 ): ActivitySummary {
   const counts = { tools: 0, reads: 0, commands: 0, thinking: 0, subagents: 0, memories: 0 };
   const subagents = new Set<string>();
@@ -340,6 +396,8 @@ function activity(
   let running = false;
   let durationMs: number | undefined;
   for (const block of members) {
+    const blockTurn = turnId(block);
+    const turnCompleted = blockTurn !== undefined && completed.has(blockTurn);
     if (block.kind === 'tool') {
       counts.tools += 1;
       const external = block.toolCallId.startsWith('external:');
@@ -347,22 +405,26 @@ function activity(
       if (external ? block.display?.kind === 'command' : block.name === 'Bash') counts.commands += 1;
       if (!external && block.name === 'MemoryWrite' && block.status === 'done' && block.isError !== true) counts.memories += 1;
       if (block.status === 'error' || block.isError === true) failed += 1;
-      if (block.status === 'running') running = true;
+      if (block.status === 'running' && !turnCompleted && !preCompaction) running = true;
       if (block.durationSource === 'frame' && block.durationMs !== undefined) durationMs = (durationMs ?? 0) + block.durationMs;
       for (const ref of block.agentRefs ?? []) subagents.add(ref.agentId);
     } else if (block.kind === 'shell') {
       counts.commands += 1;
-      if (!block.done) running = true;
+      if (!block.done && !turnCompleted && !preCompaction) running = true;
       if (block.isError === true) failed += 1;
     } else if (block.kind === 'thinking') {
       counts.thinking += 1;
-      if (block.streaming) running = true;
+      if (block.streaming && !turnCompleted && !preCompaction) running = true;
     } else if (block.kind === 'assistant') {
-      if (block.streaming) running = true;
+      if (block.streaming && !turnCompleted && !preCompaction) running = true;
     } else if (block.kind === 'subagent') {
       subagents.add(block.subagentId);
-      if (block.status === 'running') running = true;
-      if (block.status === 'failed') failed += 1;
+      if (isSubagentRunningInActivity(block, turnCompleted, preCompaction, forest, latestCardIdByAgent)) {
+        running = true;
+      } else {
+        const resolved = effectiveSubagentStatus(block, forest, latestCardIdByAgent);
+        if (resolved === 'failed' || resolved === 'lost') failed += 1;
+      }
       const absorbedMs = absorbedDurationByBlockId?.get(block.id);
       if (absorbedMs !== undefined) durationMs = (durationMs ?? 0) + absorbedMs;
     } else if (block.kind === 'subagent-event') {
@@ -381,8 +443,18 @@ function activity(
   }
   counts.subagents = subagents.size;
   const sentMessages = sentMap.size > 0 ? [...sentMap.values()] : undefined;
-  return { kind: 'activity-summary', id: `activity-${members[0]!.id}`, turnId: turn,
-    members, counts, running, failed, durationMs, sentMessages };
+  return {
+    kind: 'activity-summary',
+    id: `activity-${members[0]!.id}`,
+    turnId: turn,
+    turnIds: turnIds.length > 1 ? turnIds : undefined,
+    members,
+    counts,
+    running,
+    failed,
+    durationMs,
+    sentMessages,
+  };
 }
 
 function isBackgroundTaskNotice(block: NoticeBlock): boolean {
@@ -410,7 +482,9 @@ export function projectMessageView(blocks: readonly Block[], options: MessageVie
   const nodes: MessageViewNode[] = [];
   let pending: Block[] = [];
   let pendingTurn: string | undefined;
+  let pendingTurns: string[] = [];
   const completed = new Set(options.completedTurnIds ?? []);
+  const latestCardIdByAgent = latestSubagentCards(blocks);
   const turns: string[] = [];
   const seen = new Set<string>();
   const calledSendMessage = new Set<string>();
@@ -453,36 +527,42 @@ export function projectMessageView(blocks: readonly Block[], options: MessageVie
     speechIds.add(reply.id);
   }
   /** What a finished turn leaves on the page: its speech, or the reason there is none. */
-  const endTurn = (turn: string | undefined) => {
-    if (turn === undefined || !completed.has(turn)) return;
+  const endTurnNode = (turn: string | undefined): Block | undefined => {
+    if (turn === undefined || !completed.has(turn)) return undefined;
     const reply = promoted.get(turn);
-    if (reply !== undefined) {
-      nodes.push(reply);
-      return;
-    }
+    if (reply !== undefined) return reply;
     // A failed turn says so once. Its own bubble carries the reason and the
     // retry when the prompt is on the page; otherwise this line is the only
     // place the reader learns the turn failed — never as speech, a cancel or
     // "did not reply".
     if (failed.has(turn)) {
       if (!failureShown.has(turn)) {
-        nodes.push({ kind: 'notice', id: `message-turn-failed-${turn}`, turnId: turn,
+        return {
+          kind: 'notice', id: `message-turn-failed-${turn}`, turnId: turn,
           text: '轮次失败', tone: 'danger',
           i18n: { key: 'notice.turnFailedDetail', params: { detail: '' } },
-          reasonCodes: ['message.turn_failed'] } satisfies NoticeBlock);
+          reasonCodes: ['message.turn_failed'],
+        } satisfies NoticeBlock;
       }
-      return;
+      return undefined;
     }
-    if (calledSendMessage.has(turn) || replies.get(turn) === undefined) return;
-    nodes.push({ kind: 'notice', id: `message-no-reply-${turn}`, turnId: turn,
+    if (calledSendMessage.has(turn) || replies.get(turn) === undefined) return undefined;
+    return {
+      kind: 'notice', id: `message-no-reply-${turn}`, turnId: turn,
       text: `${options.personaName ?? ''} 没有回复 · 查看过程`.trim(), tone: 'neutral',
       i18n: { key: 'message.noReply', params: { name: options.personaName ?? '' } },
-      reasonCodes: ['message.no_reply'] } satisfies NoticeBlock);
+      reasonCodes: ['message.no_reply'],
+    } satisfies NoticeBlock;
   };
+  const pendingSummaries: { readonly index: number; readonly members: readonly Block[]; readonly turn: string | undefined; readonly turnIds: readonly string[] }[] = [];
   const flush = () => {
-    if (pending.length > 0) nodes.push(activity(pending, pendingTurn, absorbedDurationByBlockId));
+    if (pending.length > 0) {
+      pendingSummaries.push({ index: nodes.length, members: pending, turn: pendingTurn, turnIds: pendingTurns });
+      nodes.push(activity(pending, pendingTurn, pendingTurns, absorbedDurationByBlockId, completed, options.forest, latestCardIdByAgent, false));
+    }
     pending = [];
     pendingTurn = undefined;
+    pendingTurns = [];
   };
   let lastTurn: string | undefined;
   const questionCalls = new Set<string>();
@@ -501,12 +581,16 @@ export function projectMessageView(blocks: readonly Block[], options: MessageVie
   for (const block of projected) {
     const turn = turnId(block);
     if (turn !== undefined && lastTurn !== undefined && turn !== lastTurn) {
-      flush();
-      endTurn(lastTurn);
+      const closing = endTurnNode(lastTurn);
+      if (closing !== undefined) {
+        flush();
+        nodes.push(closing);
+      }
     }
     if (turn !== undefined) lastTurn = turn;
     // The reply is speech now, not a step of the work that produced it.
     if (speechIds.has(block.id)) continue;
+    if (block.kind === 'user' && !isVisibleUserInMessageView(block)) continue;
     const visible = block.kind === 'user' || block.kind === 'message' || block.kind === 'question'
       || block.kind === 'approval'
       || (block.kind === 'notice' && isVisibleNoticeInMessageView(block, unresolvedCompactionFailureId, placementContext));
@@ -514,13 +598,38 @@ export function projectMessageView(blocks: readonly Block[], options: MessageVie
       flush();
       nodes.push(block);
     } else {
-      if (pending.length > 0 && turn !== undefined && pendingTurn !== undefined && pendingTurn !== turn) flush();
       if (pendingTurn === undefined && turn !== undefined) pendingTurn = turn;
+      if (turn !== undefined && !pendingTurns.includes(turn)) pendingTurns.push(turn);
       pending.push(block);
     }
   }
   flush();
-  endTurn(lastTurn);
+  const closing = endTurnNode(lastTurn);
+  if (closing !== undefined) nodes.push(closing);
+  let lastCompactionIdx = -1;
+  for (let idx = nodes.length - 1; idx >= 0; idx -= 1) {
+    const node = nodes[idx]!;
+    if (node.kind === 'notice' && node.compactionPhase !== undefined) {
+      lastCompactionIdx = idx;
+      break;
+    }
+  }
+  if (lastCompactionIdx > 0) {
+    for (const item of pendingSummaries) {
+      if (item.index < lastCompactionIdx) {
+        nodes[item.index] = activity(
+          item.members,
+          item.turn,
+          item.turnIds,
+          absorbedDurationByBlockId,
+          completed,
+          options.forest,
+          latestCardIdByAgent,
+          true,
+        );
+      }
+    }
+  }
   return nodes;
 }
 

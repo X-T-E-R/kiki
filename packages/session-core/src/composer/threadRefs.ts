@@ -12,19 +12,22 @@
 
 import type { Session, Workspace } from '@kiki/protocol';
 
-import { conversationRefLink } from '../sessions/conversationLinks';
+import { conversationRefLink, type ConversationLinkSpace } from '../sessions/conversationLinks';
 import { sessionIsExecuting } from '../sessions/sessionList';
 
 /** Session ids are `session_<uuid>` (seat sessions add a `seat_` infix). */
 const SESSION_ID = 'session_[A-Za-z0-9][A-Za-z0-9_-]*';
 const ROOM_ID = '[A-Za-z0-9][A-Za-z0-9_-]{0,127}';
+const SPACE_ID = '[A-Za-z0-9][A-Za-z0-9_-]{0,127}';
 const SESSION_ID_PATTERN = new RegExp(`^${SESSION_ID}$`);
 const ROOM_ID_PATTERN = new RegExp(`^${ROOM_ID}$`);
 /** Optional sub-route, query or hash after the id (`/agent/…`, `?turn=…`). */
 const TAIL = String.raw`(?:[/?#][^\s)\]）」”"']*)?`;
 const LEAD = String.raw`(^|[\s(\[（「“"'])`;
 const TRAIL = String.raw`(?=$|[\s)\]）」”"',.;:!?，。；：！？])`;
-const ORIGIN = String.raw`(?:(?:https?|tauri|electron):\/\/[^\s/]+)?`;
+const ORIGIN = String.raw`(?:(?:https?|tauri|electron|kiki-app):\/\/[^\s/]+)?`;
+const SPACE_PREFIX = String.raw`(?:\/p\/(?<connectionId>${SPACE_ID})|\/h\/(?<localHomeId>${SPACE_ID}))?`;
+const PROTOCOL_SPACE_PREFIX = String.raw`(?:p\/(?<protocolConnectionId>${SPACE_ID})\/|h\/(?<protocolLocalHomeId>${SPACE_ID})\/)?`;
 /** Loopback names/addresses identify this machine, regardless of port. */
 const LOOPBACK_HOSTS = new Set([
   'localhost', '127.0.0.1', '0.0.0.0', '[::1]', '::1',
@@ -34,7 +37,7 @@ const LOOPBACK_HOSTS = new Set([
 ]);
 
 const linkPattern = (): RegExp => new RegExp(
-  `${LEAD}((?:(?<origin>${ORIGIN})\\/(?<route>s|r|rooms)\\/(?<id>${SESSION_ID}|${ROOM_ID})|kiki:\\/\\/(?<protocolRoute>s|session|sessions|r|rooms)\\/(?<protocolId>${SESSION_ID}|${ROOM_ID}))(?<tail>${TAIL}))${TRAIL}`,
+  `${LEAD}((?:(?<origin>${ORIGIN})${SPACE_PREFIX}\\/(?<route>s|r|rooms)\\/(?<id>${SESSION_ID}|${ROOM_ID})|kiki:\\/\\/${PROTOCOL_SPACE_PREFIX}(?<protocolRoute>s|session|sessions|r|rooms)\\/(?<protocolId>${SESSION_ID}|${ROOM_ID}))(?<tail>${TAIL}))${TRAIL}`,
   'g',
 );
 
@@ -70,8 +73,10 @@ export interface ConversationRefMatch {
   readonly raw: string;
   readonly kind: ConversationRefKind;
   readonly id: string;
-  /** `/s/<id>` or `/rooms/<id>`, preserving the sub-route, query and hash. */
+  /** `/s/<id>`, `/p/<connId>/s/<id>`, `/h/<homeId>/s/<id>`, or `/rooms/<id>`, preserving tail. */
   readonly href: string;
+  readonly connectionId?: string;
+  readonly localHomeId?: string;
 }
 
 /** One thread link, retaining the thread-only caller contract. */
@@ -82,9 +87,11 @@ export interface ThreadRefMatch {
   /** The link exactly as written. */
   readonly raw: string;
   readonly sessionId: string;
+  readonly connectionId?: string;
+  readonly localHomeId?: string;
 }
 
-/** Every local thread or room link in `text`, in document order without overlap. */
+/** Every local or paired-space thread or room link in `text`, in document order without overlap. */
 export function findConversationRefs(text: string, options?: ConversationRefOptions): ConversationRefMatch[] {
   const matches: ConversationRefMatch[] = [];
   const ownHost = originHost(options?.origin);
@@ -100,31 +107,54 @@ export function findConversationRefs(text: string, options?: ConversationRefOpti
     const kind = route === 'r' || route === 'rooms' ? 'room' : 'session';
     const isSessionId = SESSION_ID_PATTERN.test(id);
     if (kind === 'session' ? !isSessionId : isSessionId || !ROOM_ID_PATTERN.test(id)) continue;
+    const connectionId = groups['connectionId'] ?? groups['protocolConnectionId'];
+    const localHomeId = groups['localHomeId'] ?? groups['protocolLocalHomeId'];
+    const space: ConversationLinkSpace | undefined =
+      connectionId !== undefined || localHomeId !== undefined
+        ? { ...(connectionId === undefined ? {} : { connectionId }), ...(localHomeId === undefined ? {} : { localHomeId }) }
+        : undefined;
     const start = match.index + lead.length;
-    matches.push({ start, end: start + raw.length, raw, kind, id, href: conversationRefLink(kind, id) + (groups['tail'] ?? '').replace(/[.,;:!?，。；：！？]+$/, '') });
+    matches.push({
+      start,
+      end: start + raw.length,
+      raw,
+      kind,
+      id,
+      href: conversationRefLink(kind, id, space) + (groups['tail'] ?? '').replace(/[.,;:!?，。；：！？]+$/, ''),
+      ...(connectionId === undefined ? {} : { connectionId }),
+      ...(localHomeId === undefined ? {} : { localHomeId }),
+    });
   }
   return matches;
 }
 
-/** Every local thread link in `text`, in order; room links are left out. */
+/** Every thread link in `text`, in order; room links are left out. */
 export function findThreadRefs(text: string, options?: ConversationRefOptions): ThreadRefMatch[] {
   return findConversationRefs(text, options)
     .filter((ref) => ref.kind === 'session')
-    .map(({ start, end, raw, id }) => ({ start, end, raw, sessionId: id }));
+    .map(({ start, end, raw, id, connectionId, localHomeId }) => ({
+      start,
+      end,
+      raw,
+      sessionId: id,
+      ...(connectionId === undefined ? {} : { connectionId }),
+      ...(localHomeId === undefined ? {} : { localHomeId }),
+    }));
 }
 
 /** The in-app route the sidebar's "Copy link" and "Add to conversation" write. */
-export function threadRefLink(sessionId: string): string {
-  return `/s/${sessionId}`;
+export function threadRefLink(sessionId: string, space?: ConversationLinkSpace): string {
+  return conversationRefLink('session', sessionId, space);
 }
 
 /**
- * GUI routes that look like a slash command but are links: `/s/<anything>`
- * and the other in-app pages with a sub-path. Command names never contain a
- * second `/`, so a token like this can never name a command.
+ * GUI routes that look like a slash command but are links: `/s/<anything>`,
+ * `/p/<connId>/s/<anything>`, `/h/<homeId>/s/<anything>`, and the other in-app
+ * pages with a sub-path. Command names never contain a second `/`, so a token
+ * like this can never name a command.
  */
 export function isAppRouteLink(token: string): boolean {
-  return /^\/(?:s|r|rooms|settings|board|cron|memory|usage|activity|capabilities)\/\S/.test(token);
+  return /^\/(?:p|h|s|r|rooms|settings|board|cron|memory|usage|activity|capabilities)\/\S/.test(token);
 }
 
 /** A short, stable stand-in label for a thread with no title. */
@@ -140,7 +170,11 @@ export type ThreadRefStatus = 'running' | 'awaiting_approval' | 'awaiting_answer
 /** What the GUI knows about one referenced thread at send time. */
 export interface ThreadRefInfo {
   readonly sessionId: string;
+  readonly space?: string;
   readonly hostId?: string;
+  readonly connectionId?: string;
+  readonly bridgeId?: string;
+  readonly localHomeId?: string;
   readonly title?: string;
   readonly workspaceId?: string;
   readonly workspaceName?: string;
@@ -148,6 +182,13 @@ export interface ThreadRefInfo {
   readonly status: ThreadRefStatus;
   /** Last activity on the thread (the record's `updated_at`), ISO 8601. */
   readonly updatedAt?: string;
+}
+
+export interface ThreadRefExtra {
+  readonly space?: string;
+  readonly connectionId?: string;
+  readonly bridgeId?: string;
+  readonly localHomeId?: string;
 }
 
 /** What the GUI knows about one referenced room at send time. */
@@ -180,12 +221,22 @@ export function threadRefInfoOf(
   session: Session | undefined,
   workspace: Pick<Workspace, 'name'> | undefined,
   hostId?: string,
+  extra?: ThreadRefExtra,
 ): ThreadRefInfo {
-  if (session === undefined) return { sessionId, hostId, status: 'unknown' };
+  const spaceFields = extra === undefined
+    ? {}
+    : {
+        ...(extra.space === undefined || extra.space.trim() === '' ? {} : { space: extra.space.trim() }),
+        ...(extra.connectionId === undefined || extra.connectionId === '' ? {} : { connectionId: extra.connectionId }),
+        ...(extra.bridgeId === undefined || extra.bridgeId === '' ? {} : { bridgeId: extra.bridgeId }),
+        ...(extra.localHomeId === undefined || extra.localHomeId === '' ? {} : { localHomeId: extra.localHomeId }),
+      };
+  if (session === undefined) return { sessionId, hostId, ...spaceFields, status: 'unknown' };
   const rawCwd = session.worktree?.source_root ?? session.metadata?.cwd;
   return {
     sessionId,
     hostId,
+    ...spaceFields,
     title: session.title.trim() === '' ? undefined : session.title.trim(),
     workspaceId: session.workspace_id,
     workspaceName: workspace?.name,
@@ -211,7 +262,11 @@ function attr(value: string): string {
 export function threadRefTag(info: ThreadRefInfo): string {
   const fields: [string, string | undefined][] = [
     ['id', info.sessionId],
+    ['space', info.space?.trim() === '' ? undefined : info.space?.trim()],
     ['host_id', info.hostId],
+    ['connection_id', info.connectionId],
+    ['bridge_id', info.bridgeId],
+    ['local_home_id', info.localHomeId],
     ['title', info.title?.trim() === '' ? undefined : info.title?.trim()],
     ['workspace', info.workspaceName],
     ['workspace_id', info.workspaceId],
@@ -241,7 +296,7 @@ export function roomRefTag(info: RoomRefInfo): string {
 
 /** The note that tells the model how to use referenced threads and rooms. */
 export const THREAD_REF_HINT =
-  'The user linked the Kiki threads above. Read one with ThreadRead using its host_id, workspace_id and id as session_id (omit host_id for this host if absent), or search it with HistorySearch (scope=session, session_id=<id>).' +
+  'The user linked the Kiki threads above. Read one with ThreadRead({ thread: { session_id: "<id>", host_id?, connection_id?, bridge_id?, workspace_id? } }) — pass host_id, connection_id, bridge_id and workspace_id when shown above (workspace_id may be omitted; ThreadRead auto-resolves local or paired remote threads). Only use HistorySearch (scope=session, session_id=<id>) when the thread belongs to this same host and workspace.' +
   ' A <room_ref> is a Kiki room the user linked; its page and log live at that room id, and speaking there uses ThreadSend({room: "<id>", content, mentions?}).';
 
 /**
@@ -253,19 +308,19 @@ export const THREAD_REF_HINT =
  */
 export function appendThreadRefContext(
   text: string,
-  resolve: (sessionId: string) => ThreadRefInfo,
-  resolveRoom?: (roomId: string) => RoomRefInfo,
+  resolve: (sessionId: string, ref?: ConversationRefMatch) => ThreadRefInfo,
+  resolveRoom?: (roomId: string, ref?: ConversationRefMatch) => RoomRefInfo,
   options?: ConversationRefOptions,
 ): string {
   const body = text;
   const seen = new Set<string>();
   const lines: string[] = [];
   for (const ref of findConversationRefs(body, options)) {
-    const key = `${ref.kind}:${ref.id}`;
+    const key = `${ref.kind}:${ref.connectionId ?? ''}:${ref.localHomeId ?? ''}:${ref.id}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    if (ref.kind === 'session') lines.push(threadRefTag(resolve(ref.id)));
-    else if (resolveRoom !== undefined) lines.push(roomRefTag(resolveRoom(ref.id)));
+    if (ref.kind === 'session') lines.push(threadRefTag(resolve(ref.id, ref)));
+    else if (resolveRoom !== undefined) lines.push(roomRefTag(resolveRoom(ref.id, ref)));
   }
   if (lines.length === 0) return body;
   return `${body}\n\n${BLOCK_OPEN}\n${lines.join('\n')}\n${THREAD_REF_HINT}\n${BLOCK_CLOSE}`;
@@ -273,8 +328,8 @@ export function appendThreadRefContext(
 
 export function prepareThreadRefContext(
   text: string,
-  resolve: (sessionId: string) => ThreadRefInfo,
-  resolveRoom?: (roomId: string) => RoomRefInfo,
+  resolve: (sessionId: string, ref?: ConversationRefMatch) => ThreadRefInfo,
+  resolveRoom?: (roomId: string, ref?: ConversationRefMatch) => RoomRefInfo,
   options?: ConversationRefOptions,
 ): { text: string; presentation?: import('@kiki/transcript').TextPresentation } {
   const prepared = appendThreadRefContext(text, resolve, resolveRoom, options);

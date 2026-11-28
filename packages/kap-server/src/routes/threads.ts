@@ -29,6 +29,7 @@ import {
   waitThreadsRequestSchema,
   waitThreadsResponseSchema,
   type ThreadRef as ThreadRefWire,
+  type ThreadRefInput as ThreadRefInputWire,
 } from '@kiki/protocol';
 import { mapError } from '../transport/errors';
 
@@ -363,8 +364,14 @@ async function sendOverrideSnapshot(
   }
 }
 
-function fromRefWire(ref: ThreadRefWire): ThreadRef {
-  return { hostId: ref.host_id, workspaceId: ref.workspace_id, sessionId: ref.session_id };
+function fromRefWire(ref: ThreadRefInputWire): ThreadRef {
+  return {
+    hostId: ref.host_id ?? '',
+    workspaceId: ref.workspace_id ?? '',
+    sessionId: ref.session_id,
+    bridgeId: ref.bridge_id,
+    connectionId: ref.connection_id,
+  };
 }
 
 function toRefWire(ref: ThreadRef): ThreadRefWire {

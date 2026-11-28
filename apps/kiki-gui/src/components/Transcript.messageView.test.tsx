@@ -846,4 +846,22 @@ describe('message view (Bot mode)', () => {
     const members = container.querySelector('[data-activity-summary-members]');
     expect(members?.textContent).toContain('Media generation media-post-1');
   });
+
+  it('coalesces silent continuation turns into one activity row and avoids duplicating read counts in live presence', async () => {
+    const blocks: Block[] = [
+      user('u1', '开始巡检', 't1'),
+      tool('r1', 'Read', 't1', { status: 'done', durationMs: 1200 }),
+      tool('b1', 'Bash', 't1', { status: 'done', durationMs: 800 }),
+      { kind: 'system', id: 'task-note-2', text: 'Background task completed', variant: 'task', createdAt: '2026-01-01T00:01:00Z', turnId: 't2' },
+      tool('r2', 'Read', 't2', { status: 'running', output: undefined }),
+    ];
+    const { container } = await render(timeline(blocks, 'message', { busy: true, abortableTurnId: 2 }));
+    const summaries = container.querySelectorAll('[data-activity-summary]');
+    expect(summaries).toHaveLength(1);
+    expect(summaries[0]?.textContent).toContain('读 2 个文件');
+    expect(summaries[0]?.textContent).toContain('跑 1 条命令');
+    const presence = container.querySelector('[data-message-presence]');
+    expect(presence?.textContent).toContain('小柚 正在处理');
+    expect(presence?.textContent).not.toContain('读了');
+  });
 });

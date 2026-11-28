@@ -235,12 +235,22 @@ function SessionMenuEntries({
 }) {
   const host = useHost();
   const { t } = useI18n();
+  const connection = useOptionalConnection();
+  const defaultLink = threadRefLink(
+    session.id,
+    connection?.connectionId
+      ? { connectionId: connection.connectionId }
+      : connection?.spaceKey !== undefined && connection.spaceKey !== 'main' && !connection.spaceKey.startsWith('remote:')
+        ? { localHomeId: connection.spaceKey }
+        : undefined,
+  );
+  const effectiveLink = copyLinkHref ?? defaultLink;
   const archived = session.archived === true;
   const canTogglePrivate = session.ephemeral !== true && !isSubagentSession(session);
   const canBranchOrFork = !isRemote && canTogglePrivate;
   const cwd = session.metadata?.cwd ?? '';
   const canReveal = !phone && !isRemote && !scopeId.startsWith('ssh:') && host.revealPath !== undefined && cwd !== '';
-  const canAddToConversation = !isRemote && activeSessionId !== undefined && activeSessionId !== session.id;
+  const canAddToConversation = activeSessionId !== undefined && activeSessionId !== session.id;
   const canJoinRoom = !isRemote && !isSubagentSession(session) && threadCommsEnabled !== false && onJoinRoom !== undefined;
   const runAndClose = (label: string, action: () => Promise<void>) => {
     onClose();
@@ -269,7 +279,7 @@ function SessionMenuEntries({
             data-menu-item="copy-link"
             className={SESSION_ROW_MENU_ITEM}
             onClick={() => {
-              runAndClose(t('menu.copyThreadLink'), () => copyTextToClipboard(copyLinkHref ?? `/s/${session.id}`));
+              runAndClose(t('menu.copyThreadLink'), () => copyTextToClipboard(effectiveLink));
             }}
           >
             {t('menu.copyThreadLink')}
@@ -403,7 +413,7 @@ function SessionMenuEntries({
             data-menu-item="copy-link"
             className={SESSION_ROW_MENU_ITEM}
             onClick={() => {
-              runAndClose(t('menu.copyThreadLink'), () => copyTextToClipboard(copyLinkHref ?? `/s/${session.id}`));
+              runAndClose(t('menu.copyThreadLink'), () => copyTextToClipboard(effectiveLink));
             }}
           >
             {t('menu.copyThreadLink')}
@@ -417,8 +427,7 @@ function SessionMenuEntries({
               onClick={() => {
                 if (activeSessionId === undefined) return;
                 onClose();
-                const link = threadRefLink(session.id);
-                if (!requestComposerInsert(activeSessionId, link)) appendToDraft(activeSessionId, link);
+                if (!requestComposerInsert(activeSessionId, effectiveLink)) appendToDraft(activeSessionId, effectiveLink);
               }}
             >
               {t('menu.addToConversation')}

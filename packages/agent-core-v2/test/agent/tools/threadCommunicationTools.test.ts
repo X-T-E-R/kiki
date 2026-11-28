@@ -83,6 +83,17 @@ describe('thread communication tools', () => {
       }).success,
     ).toBe(true);
     expect(
+      ReadThreadToolInputSchema.safeParse({
+        thread: { session_id: 'session_bare_only' },
+      }).success,
+    ).toBe(true);
+    expect(
+      SendMessageToThreadToolInputSchema.safeParse({
+        thread: { session_id: 'session_bare_only', connection_id: '44444444-4444-4444-8444-444444444444' },
+        content: 'hello remote without workspace',
+      }).success,
+    ).toBe(true);
+    expect(
       SendMessageToThreadToolInputSchema.safeParse({
         thread: {
           host_id: 'host',

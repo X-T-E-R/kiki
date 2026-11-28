@@ -2358,11 +2358,14 @@ const MessageViewRow = memo(function MessageViewRow({
             ? <Notice block={node} superseded={superseded} />
             : <OutcomeLine notice={node} onOpenProcess={() => { onOpenProcess(turnId, node.id); }} />;
   } else {
+    const readerTurnIds = node.turnIds ?? (node.turnId === undefined ? [] : [node.turnId]);
     body = (
       <ActivitySummaryRow
         summary={node}
         onOpenProcess={() => { onOpenProcess(turnId, node.members[0]?.id); }}
-        openReader={node.turnId === undefined ? undefined : <TurnStructureReader turnId={node.turnId} />}
+        openReader={readerTurnIds.length === 0
+          ? undefined
+          : <>{readerTurnIds.map((id) => <TurnStructureReader key={id} turnId={id} />)}</>}
         renderMember={(member) =>
           withGalleryOrder(member.id, agentId, blockOrder, member.kind === 'tool' ? (
             <ToolCard nested block={member} agentId={agentId} agentNames={agentNames} onOpenAgent={onOpenAgent} />
@@ -4514,10 +4517,16 @@ export const Transcript = memo(function Transcript({
     () => (view === 'message'
       // A silent stretch draws nothing; as a virtual row it would still
       // take a gap, so it is not a row at all.
-      ? buildMessageNodes(timelineBlocks, { busy: turnBusy, liveTurnId: runningTurnId, failedTurnIds, personaName: messageContext.persona?.name })
+      ? buildMessageNodes(timelineBlocks, {
+        busy: turnBusy,
+        liveTurnId: runningTurnId,
+        failedTurnIds,
+        personaName: messageContext.persona?.name,
+        forest: stableForest,
+      })
         .filter((node) => node.kind !== 'activity-summary' || !isSilentActivity(node))
       : []),
-    [view, timelineBlocks, turnBusy, runningTurnId, failedTurnIds, messageContext.persona?.name],
+    [view, timelineBlocks, turnBusy, runningTurnId, failedTurnIds, messageContext.persona?.name, stableForest],
   );
   const messageNodes = useMemo<readonly MessageTimelineNode[]>(
     () => (view === 'message'
@@ -4562,7 +4571,10 @@ export const Transcript = memo(function Transcript({
   // crossing a row) skips both passes over every fold member.
   const { expandedTurns, closedFoldKey } = useMemo(() => {
     const foldTurns = (open: boolean) => [...new Set(groupedNodes.flatMap(node => node.kind === 'history-fold' && openFolds.has(node.id) === open
-      ? node.members.flatMap(member => { const turn = displayNodeTurnId(member); return turn === undefined ? [] : [turn]; }) : []))].toSorted();
+      ? [
+        ...(node.turnIds ?? (node.turnId === undefined ? [] : [node.turnId])),
+        ...node.members.flatMap(member => { const turn = displayNodeTurnId(member); return turn === undefined ? [] : [turn]; }),
+      ] : []))].toSorted();
     return { expandedTurns: JSON.stringify(foldTurns(true)), closedFoldKey: JSON.stringify(foldTurns(false)) };
   }, [groupedNodes, openFolds]);
   const closedFoldTurns = useMemo(() => new Set(JSON.parse(closedFoldKey) as string[]), [closedFoldKey]);
@@ -7015,7 +7027,13 @@ export const Transcript = memo(function Transcript({
                           subagentFormOverrides={cardForms}
                           onToggleSubagentForm={handleToggleSubagentForm}
                           openFolds={openFolds}
-                          foldIncomplete={node.kind === 'history-fold' && normalizedTurnId !== undefined && incompleteTurns.has(normalizedTurnId)}
+                          foldIncomplete={
+                            node.kind === 'history-fold' &&
+                            (
+                              (normalizedTurnId !== undefined && incompleteTurns.has(normalizedTurnId)) ||
+                              node.turnIds?.some((id) => incompleteTurns.has(id)) === true
+                            )
+                          }
                           gapReadStatus={gapReadStatus}
                           onToggleFold={handleToggleFold}
                           onResolveApproval={onResolveApproval}

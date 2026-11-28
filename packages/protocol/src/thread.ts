@@ -8,6 +8,15 @@ export const threadRefSchema = /* @__PURE__ */ z.object({
 });
 export type ThreadRef = z.infer<typeof threadRefSchema>;
 
+export const threadRefInputSchema = /* @__PURE__ */ z.object({
+  host_id: z.string().trim().min(1).optional(),
+  workspace_id: z.string().trim().min(1).optional(),
+  session_id: z.string().trim().min(1),
+  bridge_id: z.string().uuid().optional(),
+  connection_id: z.string().uuid().optional(),
+});
+export type ThreadRefInput = z.infer<typeof threadRefInputSchema>;
+
 export const threadSummarySchema = /* @__PURE__ */ z.object({
   ref: threadRefSchema,
   title: z.string().optional(),

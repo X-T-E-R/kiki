@@ -25,10 +25,10 @@ import { IRoomService, roomMemberId, type RoomDocument } from '#/app/room/room';
 
 const ThreadRefSchema = z
   .object({
-    host_id: z.string().max(256).optional().describe('Executing home host by default; a different space requires an approved bridge.'),
+    host_id: z.string().max(256).optional().describe('Executing home host by default; a different space requires an approved bridge. Omit to auto-resolve local or uniquely matched paired remote threads.'),
     bridge_id: z.string().uuid().optional(),
     connection_id: z.string().uuid().optional(),
-    workspace_id: z.string().min(1).max(512),
+    workspace_id: z.string().min(1).max(512).optional().describe('Optional workspace ID; resolved automatically from session_id when omitted.'),
     session_id: z.string().min(1).max(256),
   })
   .strict();
@@ -348,7 +348,7 @@ export class WaitThreadsTool extends ThreadToolBase implements IWaitThreadsTool 
       description: 'Waiting for thread activity',
       execute: async (ctx) => {
         await this.requireCallerEnabled();
-        if (!ctx.signal.aborted && ctx.steerSignal?.aborted === true) {
+        if (ctx.signal?.aborted !== true && ctx.steerSignal?.aborted === true) {
           return {
             output: JSON.stringify({
               interrupted: true,
@@ -357,7 +357,11 @@ export class WaitThreadsTool extends ThreadToolBase implements IWaitThreadsTool 
             }, null, 2),
           };
         }
-        const waitSignal = ctx.steerSignal === undefined ? ctx.signal : AbortSignal.any([ctx.signal, ctx.steerSignal]);
+        const waitSignal = ctx.steerSignal === undefined
+          ? ctx.signal
+          : ctx.signal === undefined
+            ? ctx.steerSignal
+            : AbortSignal.any([ctx.signal, ctx.steerSignal]);
         try {
           const result = await this.threads.waitThreads({
             signal: waitSignal,
@@ -465,7 +469,7 @@ export class RoomAddTool extends RoomToolBase implements IRoomAddTool {
 }
 
 function fromToolRef(ref: z.infer<typeof ThreadRefSchema>): ThreadRef {
-  return { hostId: ref.host_id ?? 'local', workspaceId: ref.workspace_id, sessionId: ref.session_id, bridgeId: ref.bridge_id, connectionId: ref.connection_id };
+  return { hostId: ref.host_id ?? '', workspaceId: ref.workspace_id ?? '', sessionId: ref.session_id, bridgeId: ref.bridge_id, connectionId: ref.connection_id };
 }
 
 function mainAgentOnly(accessor: ServicesAccessor): boolean {

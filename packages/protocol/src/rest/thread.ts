@@ -9,6 +9,7 @@ import { z } from 'zod';
 import { bridgeReadViewSchema } from './thread-bridge';
 import {
   threadActivitySchema,
+  threadRefInputSchema,
   threadRefSchema,
   threadSummarySchema,
   threadTurnSchema,
@@ -28,7 +29,7 @@ export const listThreadsResponseSchema = /* @__PURE__ */ z.object({
 export type ListThreadsResponse = z.infer<typeof listThreadsResponseSchema>;
 
 export const readThreadRequestSchema = /* @__PURE__ */ z.object({
-  thread: threadRefSchema,
+  thread: threadRefInputSchema,
   content_ref: contentRefSchema.optional(),
   cursor: z.string().min(1).optional(),
   limit: z.number().int().min(1).max(100).optional(),
@@ -46,7 +47,7 @@ export type ReadThreadResponse = z.infer<typeof readThreadResponseSchema>;
 
 export const sendThreadMessageRequestSchema = /* @__PURE__ */ z
   .object({
-    target: threadRefSchema,
+    target: threadRefInputSchema,
     content: z.string().min(1).max(100_000),
     idempotency_key: z.string().min(1).max(256),
   })
@@ -63,7 +64,7 @@ export const sendThreadMessageResponseSchema = /* @__PURE__ */ z.object({
 export type SendThreadMessageResponse = z.infer<typeof sendThreadMessageResponseSchema>;
 
 export const waitThreadInputSchema = /* @__PURE__ */ z.object({
-  thread: threadRefSchema,
+  thread: threadRefInputSchema,
   cursor: z.string().min(1).optional(),
 });
 
@@ -75,7 +76,7 @@ export const waitThreadsRequestSchema = /* @__PURE__ */ z
   .superRefine((value, ctx) => {
     const seen = new Set<string>();
     value.threads.forEach((item, index) => {
-      const key = `${item.thread.host_id}\u0000${item.thread.workspace_id}\u0000${item.thread.session_id}`;
+      const key = `${item.thread.host_id ?? ''}\u0000${item.thread.workspace_id ?? ''}\u0000${item.thread.session_id}`;
       if (seen.has(key)) {
         ctx.addIssue({
           code: 'custom',

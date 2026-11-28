@@ -27,6 +27,7 @@ export interface SpaceThreadConnector {
   }): void;
   list(input: ListThreadsInput): Promise<ListThreadsResult>;
   read(input: ReadThreadInput): Promise<ReadThreadResult>;
+  discoverAndRead?(input: ReadThreadInput): Promise<ReadThreadResult | undefined>;
   send(input: SendPeerThreadMessageInput): Promise<SendThreadMessageResult>;
   wait(input: WaitThreadsInput): Promise<WaitThreadsResult>;
   beforeDelivery(message: AcceptedThreadMessage): Promise<'deliver' | 'pending'>;
