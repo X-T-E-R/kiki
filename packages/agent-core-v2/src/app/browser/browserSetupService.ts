@@ -508,7 +508,7 @@ export class BrowserSetupService extends Disposable implements IBrowserSetupServ
       ? this.egoSnapshot.status : this.egoDetectionStatus('preparing');
     if (result.state !== 'ready' || saved === undefined) return result;
     const admission = await this.control.status(saved.id);
-    return admission.state === 'ready' ? { ...result, state: 'connected', reason: undefined } : result;
+    return admission.state === 'ready' || admission.state === 'running' ? { ...result, state: 'connected', reason: undefined } : result;
   }
 
   private async detectEgo(resolved: BrowserResolvedConnection | undefined, signal: AbortSignal, recent: typeof this.egoLast): Promise<BrowserSetupStatus> {

@@ -36,6 +36,7 @@ interface LiveBrowser {
   target?: { tab: string; frame: string };
   captures?: Map<string, string>;
   webbridge?: { session: string; version: string; tabs: readonly BrowserTab[]; currentTabId?: string };
+  egoActive?: Map<symbol, NonNullable<BrowserStatus['currentCall']>>;
 }
 
 function textArg(args: Readonly<Record<string, unknown>>, key: string): string | undefined {
@@ -267,8 +268,9 @@ export class BrowserControlService implements IBrowserControlService {
   }
 
   async check(id: string, signal?: AbortSignal, context?: BrowserRequestContext): Promise<BrowserStatus> {
+    const startedGeneration = this.connections.get(id)?.status.generation ?? 0;
     const type = (await this.store.resolve(id)).type;
-    if (type === 'ego-lite') return this.egoProbe(id, signal, false);
+    if (type === 'ego-lite') return this.egoProbe(id, signal, false, startedGeneration);
     if (type === 'webbridge-command') return this.commandCheck(id, signal);
     const live = await this.live(id);
     return this.enqueue(live, async () => {
@@ -323,8 +325,9 @@ export class BrowserControlService implements IBrowserControlService {
   }
 
   async connect(id: string, signal?: AbortSignal, context?: BrowserRequestContext): Promise<BrowserStatus> {
+    const startedGeneration = this.connections.get(id)?.status.generation ?? 0;
     const type = (await this.store.resolve(id)).type;
-    if (type === 'ego-lite') return this.egoProbe(id, signal, true);
+    if (type === 'ego-lite') return this.egoProbe(id, signal, true, startedGeneration);
     if (type === 'webbridge-command') return this.commandConnect(id, signal);
     const live = await this.live(id);
     await this.assertAdmission(live);
@@ -389,6 +392,7 @@ export class BrowserControlService implements IBrowserControlService {
       signal?.throwIfAborted();
       const live = await this.live(id);
       live.admitting = false;
+      live.egoActive?.clear();
       live.status = { ...live.status, state: 'disconnected', generation: live.status.generation + 1, currentCall: undefined, checkedAt: new Date().toISOString(), error: undefined, failure: undefined };
       this.ego.abort(id);
       return { ...live.status };
@@ -824,6 +828,7 @@ export class BrowserControlService implements IBrowserControlService {
 
   private fail(live: LiveBrowser, error: unknown, unconfirmed: boolean): void {
     live.admitting = false;
+    live.egoActive?.clear();
     const message = error instanceof Error ? error.message : String(error);
     const endpoint = live.connection.type === 'agent-browser-cdp' ? live.connection.endpointSecret : undefined;
     live.observation = undefined;
@@ -973,31 +978,79 @@ export class BrowserControlService implements IBrowserControlService {
     }
   }
 
-  private async egoProbe(id: string, signal: AbortSignal | undefined, connect: boolean): Promise<BrowserStatus> {
+  private egoOperational(live: LiveBrowser): boolean {
+    return live.admitting && (live.status.state === 'ready' || live.status.state === 'running');
+  }
+
+  private assertEgoReady(live: LiveBrowser): void {
+    if (!live.connection.enabled) throw new BrowserError('browser.disabled', 'This browser connection is disabled', { details: { reason: 'connection_disabled' } });
+    if (!this.egoOperational(live)) throw new BrowserError('browser.disconnected', `Browser connection is ${live.status.state}; explicitly connect it before operating`);
+  }
+
+  private egoActiveCalls(live: LiveBrowser): Map<symbol, NonNullable<BrowserStatus['currentCall']>> {
+    live.egoActive ??= new Map();
+    return live.egoActive;
+  }
+
+  private egoNextActive(live: LiveBrowser): NonNullable<BrowserStatus['currentCall']> | undefined {
+    return live.egoActive?.values().next().value;
+  }
+
+  private async egoProbe(
+    id: string,
+    signal: AbortSignal | undefined,
+    connect: boolean,
+    startedGeneration = this.connections.get(id)?.status.generation ?? 0,
+  ): Promise<BrowserStatus> {
     const live = await this.live(id);
     await this.assertAdmission(live);
     signal?.throwIfAborted();
+    if (live.status.generation !== startedGeneration) return { ...live.status };
+    if (connect && this.egoOperational(live)) return { ...live.status };
     try {
       const probed = await this.ego.probe(live.connection, signal);
+      if (live.status.generation !== startedGeneration) return { ...live.status };
       const checkedAt = new Date().toISOString();
       if (probed.kind === 'ready') {
         if (connect) {
+          if (this.egoOperational(live)) return { ...live.status };
           live.admitting = true;
+          live.egoActive?.clear();
           this.ego.arm(id);
+          live.status = {
+            ...live.status,
+            state: 'ready',
+            generation: live.status.generation + 1,
+            currentCall: undefined,
+            checkedAt,
+            error: undefined,
+            failure: undefined,
+          };
+          return { ...live.status };
         }
-        live.status = { ...live.status, state: connect || live.admitting ? 'ready' : live.status.state === 'failed' ? 'idle' : live.status.state,
-          checkedAt, error: undefined, failure: undefined, ...(connect ? { generation: live.status.generation + 1 } : {}) };
+        const activeCall = this.egoNextActive(live);
+        const running = live.admitting && activeCall !== undefined;
+        live.status = {
+          ...live.status,
+          state: running ? 'running' : live.admitting ? 'ready' : live.status.state === 'failed' ? 'idle' : live.status.state,
+          currentCall: running ? live.status.currentCall ?? activeCall : undefined,
+          checkedAt,
+          error: undefined,
+          failure: undefined,
+        };
         return { ...live.status };
       }
       live.admitting = false;
+      live.egoActive?.clear();
       const onboarding = probed.kind === 'onboarding';
       const choose = probed.kind === 'choose' || probed.kind === 'missing';
-      live.status = { ...live.status, state: onboarding || choose ? 'requires_action' : 'failed', checkedAt,
+      live.status = { ...live.status, state: onboarding || choose ? 'requires_action' : 'failed', currentCall: undefined, checkedAt,
         failure: { code: onboarding || choose ? 'browser.requires_action' : 'browser.execution_failed' },
         error: onboarding ? 'Please complete the onboarding process first' : choose ? probed.kind === 'missing' ? 'Ego Lite is not installed' : 'Choose one Ego Lite CLI path' : egoNotReadyMessage(probed.output) };
       return { ...live.status };
     } catch (error) {
       if (signal?.aborted && error === signal.reason) throw error;
+      if (live.status.generation !== startedGeneration) return { ...live.status };
       this.fail(live, error, false);
       return { ...live.status };
     }
@@ -1006,13 +1059,13 @@ export class BrowserControlService implements IBrowserControlService {
   private async egoTabs(id: string, signal: AbortSignal | undefined, context?: BrowserRequestContext): Promise<readonly BrowserTab[]> {
     const live = await this.live(id);
     await this.assertAdmission(live);
-    this.assertReady(live);
+    this.assertEgoReady(live);
     if (context?.sessionDir === undefined) throw new BrowserError('browser.invalid', 'Ego Lite tabs need the agent session directory');
     const started = live.status;
     const ran = await this.ego.runAgent({ connection: live.connection, sessionDir: context.sessionDir, sessionId: context.caller.sessionId, agentId: context.caller.agentId, body: egoTabBody('list'), signal });
     if (live.status.generation !== started.generation) throw new BrowserError('browser.disconnected', 'Ego Lite connection was disconnected');
     if (ran.result.code !== 0 || ran.tabs === undefined) throw new BrowserError('browser.execution_failed', 'Ego Lite did not return tabs');
-    if (live.status.error === started.error && live.status.failure === started.failure) live.status = { ...live.status, error: undefined, failure: undefined };
+    if (live.admitting && live.status.error === started.error && live.status.failure === started.failure) live.status = { ...live.status, error: undefined, failure: undefined };
     return ran.tabs;
   }
 
@@ -1024,7 +1077,7 @@ export class BrowserControlService implements IBrowserControlService {
     if (input.tool === 'agent_browser_window_new' || /^agent_browser_(?:window_|frame_)/.test(input.tool)) {
       throw new BrowserError('browser.unsupported', 'The Ego Lite Page API has no window or frame method');
     }
-    this.assertReady(live);
+    this.assertEgoReady(live);
     const sessionDir = input.requestContext?.sessionDir;
     if (sessionDir === undefined) throw new BrowserError('browser.invalid', 'Ego Lite scripts need the session directory');
     const action = input.tool === 'agent_browser_tab_new' ? 'open' : input.tool === 'agent_browser_tab_switch' ? 'select' : input.tool === 'agent_browser_tab_close' ? 'close' : input.tool === 'browser__ego_run' ? 'script' : undefined;
@@ -1036,7 +1089,10 @@ export class BrowserControlService implements IBrowserControlService {
     const timeoutMs = typeof timeoutArg === 'number' && Number.isFinite(timeoutArg) && timeoutArg > 0 ? timeoutArg : undefined;
     const started = live.status;
     const startedGeneration = started.generation;
-    live.status = { ...live.status, state: 'running', currentCall: { ...input.caller, tool: input.tool, tab: label } };
+    const callToken = Symbol('ego-call');
+    const activeCall = { ...input.caller, tool: input.tool, tab: label };
+    this.egoActiveCalls(live).set(callToken, activeCall);
+    live.status = { ...live.status, state: 'running', currentCall: activeCall };
     try {
       const ran = await this.ego.runAgent({
         connection: live.connection, sessionDir, sessionId: input.caller.sessionId, agentId: input.caller.agentId,
@@ -1047,19 +1103,46 @@ export class BrowserControlService implements IBrowserControlService {
       if (live.status.generation !== startedGeneration) throw new BrowserError('browser.disconnected', 'Ego Lite connection was disconnected');
       if (ran.refused) throw new BrowserError('browser.target', 'Only an agent-opened labeled Ego Lite tab can be closed');
       if (ran.result.code !== 0) throw new BrowserError('browser.execution_failed', ran.result.stderr.trim() || ran.result.stdout.trim() || 'Ego Lite script failed');
-      if (live.status.error === started.error && live.status.failure === started.failure) {
-        live.status = { ...live.status, state: live.admitting ? 'ready' : 'stopping', currentCall: undefined, checkedAt: new Date().toISOString(), error: undefined, failure: undefined };
+      live.egoActive?.delete(callToken);
+      const nextCall = this.egoNextActive(live);
+      if (live.admitting) {
+        const sameFailure = live.status.error === started.error && live.status.failure === started.failure;
+        live.status = {
+          ...live.status,
+          state: nextCall !== undefined ? 'running' : 'ready',
+          currentCall: nextCall,
+          checkedAt: new Date().toISOString(),
+          ...(sameFailure ? { error: undefined, failure: undefined } : {}),
+        };
+      } else if (live.status.state === 'running') {
+        live.status = {
+          ...live.status,
+          state: nextCall !== undefined ? 'running' : 'stopping',
+          currentCall: nextCall,
+        };
       }
       return { browser: input.browser, generation: live.status.generation, executionHost: live.status.executionHost, runtimeSession: ran.binding.spaceId ?? ran.binding.name,
         tab: ran.pageLabel ?? label, result: { isError: false, content: [{ type: 'text', text: egoUserOutput(ran.result) }], structuredContent: { response: { success: true, data: { label: ran.pageLabel, spaceId: ran.binding.spaceId, shots: ran.shots } } } } };
     } catch (error) {
+      live.egoActive?.delete(callToken);
       if (live.status.generation !== startedGeneration) throw error;
+      const nextCall = this.egoNextActive(live);
       if (signal?.aborted && error === signal.reason) {
-        live.status = { ...live.status, state: live.admitting ? 'ready' : live.status.state, currentCall: undefined };
+        if (live.admitting) {
+          live.status = { ...live.status, state: nextCall !== undefined ? 'running' : 'ready', currentCall: nextCall };
+        } else if (live.status.state === 'running') {
+          live.status = { ...live.status, state: nextCall !== undefined ? 'running' : 'stopping', currentCall: nextCall };
+        }
         throw error;
       }
       if (error instanceof BrowserError && error.code !== 'browser.disabled') {
-        live.status = { ...live.status, state: live.admitting ? 'ready' : 'failed', currentCall: undefined, error: error.message, failure: { code: error.code } };
+        live.status = {
+          ...live.status,
+          state: live.admitting ? nextCall !== undefined ? 'running' : 'ready' : 'failed',
+          currentCall: live.admitting ? nextCall : undefined,
+          error: error.message,
+          failure: { code: error.code },
+        };
         throw error;
       }
       this.fail(live, error, false);

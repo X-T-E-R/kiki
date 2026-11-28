@@ -1699,3 +1699,337 @@ describe('Ego Lite runAgent execution timeout and process-tree abort', () => {
     }
   });
 });
+
+describe('Ego Lite concurrent multi-session execution', () => {
+  function setupControl(proc: ReturnType<typeof scripted>, fs: IHostFileSystem) {
+    const ix = new TestInstantiationService();
+    ix.stub(IFlagService, { enabled: () => true });
+    ix.stub(IHostProcessService, proc.service);
+    ix.stub(IHostFileSystem, fs);
+    ix.stub(IBrowserBackendFactory, { open: vi.fn(async () => { throw new Error('unused'); }) });
+    ix.stub(IBrowserConnectionStore, {
+      list: async () => ({ connections: [browserConnectionRecord(connection)], defaultBrowser: 'ego-lite' }),
+      resolve: async (id: string) => {
+        if (id !== connection.id) throw new BrowserError('browser.not_found', id);
+        return connection;
+      },
+      upsert: async () => browserConnectionRecord(connection),
+      remove: async () => undefined,
+      setDefault: async () => undefined,
+      revealEndpoint: async () => undefined,
+    });
+    ix.set(IBrowserControlService, new SyncDescriptor(BrowserControlService));
+    return { ix, control: ix.get(IBrowserControlService), store: ix.get(IBrowserConnectionStore) };
+  }
+
+  function makeAgentBrowser(
+    control: IBrowserControlService,
+    store: IBrowserConnectionStore,
+    sessionId: string,
+    agentId: string,
+    sessionDir: string,
+  ) {
+    const defaults = createDecorator<{ readonly _serviceBrand: undefined; ready: Promise<string | undefined> }>('sessionBrowserDefault');
+    const agentIx = new TestInstantiationService();
+    const fakeRuntime = new FakeRuntime({ workspaceId: 'w', runtimeId: 'local', generation: '1' }, { pathClass: 'win32' });
+    agentIx.stub(IBrowserControlService, control);
+    agentIx.stub(IBrowserConnectionStore, store);
+    agentIx.stub(defaults, { ready: Promise.resolve('ego-lite') });
+    agentIx.stub(IAgentScopeContext, { agentId });
+    agentIx.stub(ISessionContext, { sessionId, sessionDir });
+    agentIx.stub(ISessionWorkspaceContext, { workDir: sessionDir, additionalDirs: [] });
+    agentIx.stub(IAgentRuntimeService, { inspect: () => fakeRuntime, prepareFor: async () => fakeRuntime });
+    agentIx.stub(ISessionMediaStore, {});
+    agentIx.stub(ISessionInteractionService, { hasConsumer: () => false });
+    agentIx.stub(IFlagService, { enabled: () => true });
+    agentIx.stub(IConfigService, { get: <T>() => ({ connections: { 'ego-lite': connection } }) as T });
+    agentIx.stub(IAgentToolPolicyService, { isToolActiveForDisclosure: () => true });
+    agentIx.set(IAgentToolRegistryService, new SyncDescriptor(AgentToolRegistryService));
+    agentIx.set(IEventBus, new SyncDescriptor(EventBusService));
+    agentIx.set(IAgentBrowserService, new SyncDescriptor(AgentBrowserService));
+    return { agentIx, browser: agentIx.get(IAgentBrowserService) as AgentBrowserService };
+  }
+
+  it('runs concurrent multi-session ego_run and tabs without rejecting running state or bumping generation on connect/check', async () => {
+    const { fs } = memoryFs([versioned]);
+    const proc = scripted(() => ({ stdout: 'kiki-ego-ready\n' }));
+    const { ix, control, store } = setupControl(proc, fs);
+    const session1 = makeAgentBrowser(control, store, 's1', 'agent-1', 'C:/session-1');
+    const session2 = makeAgentBrowser(control, store, 's2', 'agent-2', 'C:/session-2');
+    type RunResult = Awaited<ReturnType<EgoBrowserRuntime['runAgent']>>;
+    const deferred: { sessionId: string; body: string; resolve: (value: RunResult) => void; reject: (error: unknown) => void }[] = [];
+    const run = vi.spyOn(EgoBrowserRuntime.prototype, 'runAgent').mockImplementation((input) => {
+      if (input.body === egoTabBody('list')) {
+        return Promise.resolve({
+          result: { code: 0, stdout: '', stderr: '', aborted: false, scriptPath: 'C:/tabs.mjs', argv: [] },
+          binding: { connectionId: connection.id, name: egoSpaceName(input.sessionId, input.agentId), spaceId: '10' },
+          tabs: [{ tabId: 'p1', targetId: 'p1', title: 'Pinned' }],
+          refused: false,
+          shots: [],
+        });
+      }
+      if (input.body === egoTabBody('select')) {
+        return Promise.resolve({
+          result: { code: 0, stdout: '', stderr: '', aborted: false, scriptPath: 'C:/select.mjs', argv: [] },
+          binding: { connectionId: connection.id, name: egoSpaceName(input.sessionId, input.agentId), spaceId: '10' },
+          pageLabel: 'p1',
+          refused: false,
+          shots: [],
+        });
+      }
+      return new Promise<RunResult>((resolve, reject) => {
+        deferred.push({ sessionId: input.sessionId, body: input.body, resolve, reject });
+      });
+    });
+    const probe = vi.spyOn(EgoBrowserRuntime.prototype, 'probe');
+    const ctx1 = { turnId: 1, toolCallId: 'c1', signal: new AbortController().signal };
+    const ctx2 = { turnId: 1, toolCallId: 'c2', signal: new AbortController().signal };
+    try {
+      const connected = await control.connect(connection.id);
+      expect(connected).toMatchObject({ state: 'ready', generation: 1 });
+      expect(probe).toHaveBeenCalledTimes(1);
+
+      const selected = await session2.browser.tabs({ action: 'select', browser: 'ego-lite', target: 'p1' }, ctx2.signal, ctx2);
+      expect(selected.isError).not.toBe(true);
+
+      const firstRun = session1.browser.egoRun({ browser: 'ego-lite', script: 'console.log("s1")' }, ctx1.signal, ctx1);
+      await vi.waitFor(() => expect(deferred).toHaveLength(1));
+      expect(await control.status(connection.id)).toMatchObject({
+        state: 'running',
+        generation: 1,
+        currentCall: { sessionId: 's1', agentId: 'agent-1', tool: 'browser__ego_run' },
+      });
+
+      const secondRun = session2.browser.egoRun({ browser: 'ego-lite', script: 'console.log("s2")' }, ctx2.signal, ctx2);
+      await vi.waitFor(() => expect(deferred).toHaveLength(2));
+
+      const idempotentConnect = await control.connect(connection.id);
+      expect(idempotentConnect).toMatchObject({ state: 'running', generation: 1 });
+      expect(probe).toHaveBeenCalledTimes(1);
+
+      const checked = await control.check(connection.id);
+      expect(checked).toMatchObject({ state: 'running', generation: 1, currentCall: { sessionId: 's2', agentId: 'agent-2', tool: 'browser__ego_run' } });
+      expect(probe).toHaveBeenCalledTimes(2);
+
+      const toolConnect = await session2.browser.connections({ action: 'connect', browser: 'ego-lite' }, ctx2.signal, ctx2);
+      expect(toolConnect.isError).not.toBe(true);
+      const parsedConnect = JSON.parse(toolConnect.output as string) as { state: string; generation: number; selectedTab: { tab: string; generation: number } | null };
+      expect(parsedConnect).toMatchObject({ state: 'running', generation: 1, selectedTab: { tab: 'p1', generation: 1 } });
+
+      deferred[0]!.resolve({
+        result: { code: 0, stdout: 's1-ok', stderr: '', aborted: false, scriptPath: 'C:/s1.mjs', argv: [] },
+        binding: { connectionId: connection.id, name: egoSpaceName('s1', 'agent-1'), spaceId: '11' },
+        refused: false,
+        shots: [],
+      });
+      const firstResult = await firstRun;
+      expect(firstResult.isError).not.toBe(true);
+      expect(await control.status(connection.id)).toMatchObject({
+        state: 'running',
+        generation: 1,
+        currentCall: { sessionId: 's2', agentId: 'agent-2', tool: 'browser__ego_run' },
+      });
+
+      deferred[1]!.resolve({
+        result: { code: 0, stdout: 's2-ok', stderr: '', aborted: false, scriptPath: 'C:/s2.mjs', argv: [] },
+        binding: { connectionId: connection.id, name: egoSpaceName('s2', 'agent-2'), spaceId: '12' },
+        refused: false,
+        shots: [],
+      });
+      const secondResult = await secondRun;
+      expect(secondResult.isError).not.toBe(true);
+      expect(await control.status(connection.id)).toMatchObject({
+        state: 'ready',
+        generation: 1,
+        currentCall: undefined,
+      });
+    } finally {
+      probe.mockRestore();
+      run.mockRestore();
+      await session2.agentIx.dispose();
+      await session1.agentIx.dispose();
+      await ix.dispose();
+    }
+  });
+
+  it('increments generation only once when concurrent sessions connect from idle', async () => {
+    const { fs } = memoryFs([versioned]);
+    const proc = scripted(() => ({ stdout: 'kiki-ego-ready\n' }));
+    const { ix, control } = setupControl(proc, fs);
+    type ProbeResult = Awaited<ReturnType<EgoBrowserRuntime['probe']>>;
+    const resolvers: ((value: ProbeResult) => void)[] = [];
+    const probe = vi.spyOn(EgoBrowserRuntime.prototype, 'probe').mockImplementation(() => new Promise<ProbeResult>((resolve) => {
+      resolvers.push(resolve);
+    }));
+    try {
+      const c1 = control.connect(connection.id);
+      const c2 = control.connect(connection.id);
+      await vi.waitFor(() => expect(resolvers).toHaveLength(2));
+      resolvers[0]!({ resolution: { kind: 'found', path: versioned }, output: 'kiki-ego-ready\n', kind: 'ready' });
+      expect(await c1).toMatchObject({ state: 'ready', generation: 1 });
+      resolvers[1]!({ resolution: { kind: 'found', path: versioned }, output: 'kiki-ego-ready\n', kind: 'ready' });
+      expect(await c2).toMatchObject({ state: 'ready', generation: 1 });
+      expect(await control.status(connection.id)).toMatchObject({ state: 'ready', generation: 1 });
+    } finally {
+      probe.mockRestore();
+      await ix.dispose();
+    }
+  });
+
+  it('deterministically returns to ready when one concurrent ego_run fails or aborts and its sibling succeeds', async () => {
+    const { fs } = memoryFs([versioned]);
+    const proc = scripted(() => ({ stdout: 'kiki-ego-ready\n' }));
+    const { ix, control } = setupControl(proc, fs);
+    type RunResult = Awaited<ReturnType<EgoBrowserRuntime['runAgent']>>;
+    const deferred: { resolve: (value: RunResult) => void; reject: (error: unknown) => void }[] = [];
+    const run = vi.spyOn(EgoBrowserRuntime.prototype, 'runAgent').mockImplementation(() => new Promise<RunResult>((resolve, reject) => {
+      deferred.push({ resolve, reject });
+    }));
+    const ctxA = { caller: { sessionId: 'sA', agentId: 'a' }, sessionDir: 'C:/session-a', turnId: 1, toolCallId: 'tA', elicit: async () => { throw new Error('unused'); } } satisfies BrowserRequestContext;
+    const ctxB = { caller: { sessionId: 'sB', agentId: 'b' }, sessionDir: 'C:/session-b', turnId: 1, toolCallId: 'tB', elicit: async () => { throw new Error('unused'); } } satisfies BrowserRequestContext;
+    const okResult = (spaceId: string): RunResult => ({
+      result: { code: 0, stdout: 'ok', stderr: '', aborted: false, scriptPath: 'C:/ok.mjs', argv: [] },
+      binding: { connectionId: connection.id, name: `kiki-${spaceId}`, spaceId },
+      refused: false,
+      shots: [],
+    });
+    try {
+      await control.connect(connection.id);
+      const callA = control.invoke({ browser: connection.id, tool: 'browser__ego_run', args: { script: 'a' }, caller: ctxA.caller, requestContext: ctxA });
+      const callB = control.invoke({ browser: connection.id, tool: 'browser__ego_run', args: { script: 'b' }, caller: ctxB.caller, requestContext: ctxB });
+      await vi.waitFor(() => expect(deferred).toHaveLength(2));
+
+      deferred[0]!.reject(new BrowserError('browser.execution_failed', 'call A boom'));
+      await expect(callA).rejects.toMatchObject({ code: 'browser.execution_failed', message: 'call A boom' });
+      expect(await control.status(connection.id)).toMatchObject({
+        state: 'running',
+        generation: 1,
+        currentCall: { sessionId: 'sB', agentId: 'b', tool: 'browser__ego_run' },
+        error: 'call A boom',
+        failure: { code: 'browser.execution_failed' },
+      });
+
+      deferred[1]!.resolve(okResult('20'));
+      await expect(callB).resolves.toMatchObject({ generation: 1 });
+      expect(await control.status(connection.id)).toMatchObject({
+        state: 'ready',
+        generation: 1,
+        currentCall: undefined,
+        error: 'call A boom',
+        failure: { code: 'browser.execution_failed' },
+      });
+
+      const callC = control.invoke({ browser: connection.id, tool: 'browser__ego_run', args: { script: 'c' }, caller: ctxA.caller, requestContext: ctxA });
+      await vi.waitFor(() => expect(deferred).toHaveLength(3));
+      deferred[2]!.resolve(okResult('21'));
+      await expect(callC).resolves.toMatchObject({ generation: 1 });
+      expect(await control.status(connection.id)).toMatchObject({
+        state: 'ready',
+        generation: 1,
+        currentCall: undefined,
+        error: undefined,
+        failure: undefined,
+      });
+
+      const abortA = new AbortController();
+      const abortReason = new Error('caller A cancelled');
+      const abortedCall = control.invoke({ browser: connection.id, tool: 'browser__ego_run', args: { script: 'd' }, caller: ctxA.caller, requestContext: ctxA }, abortA.signal);
+      const survivorCall = control.invoke({ browser: connection.id, tool: 'browser__ego_run', args: { script: 'e' }, caller: ctxB.caller, requestContext: ctxB });
+      await vi.waitFor(() => expect(deferred).toHaveLength(5));
+      abortA.abort(abortReason);
+      deferred[3]!.reject(abortReason);
+      await expect(abortedCall).rejects.toBe(abortReason);
+      expect(await control.status(connection.id)).toMatchObject({
+        state: 'running',
+        generation: 1,
+        currentCall: { sessionId: 'sB', agentId: 'b', tool: 'browser__ego_run' },
+      });
+      deferred[4]!.resolve(okResult('22'));
+      await expect(survivorCall).resolves.toMatchObject({ generation: 1 });
+      expect(await control.status(connection.id)).toMatchObject({
+        state: 'ready',
+        generation: 1,
+        currentCall: undefined,
+      });
+    } finally {
+      run.mockRestore();
+      await ix.dispose();
+    }
+  });
+
+  it('explicit disconnect clears active calls, bumps generation, and aborts all concurrent in-flight runs', async () => {
+    const { fs } = memoryFs([versioned]);
+    let probeDone = false;
+    const proc = scripted((_command, args) => {
+      if (!probeDone && args.includes('nodejs')) {
+        probeDone = true;
+        return { code: 0, stdout: 'kiki-ego-ready\n' };
+      }
+      return args.includes('nodejs') ? { hang: true, stdout: marked('space-x') } : { code: 0, stdout: '' };
+    });
+    const { ix, control } = setupControl(proc, fs);
+    const ctx1 = { caller: { sessionId: 's1', agentId: 'a1' }, sessionDir: 'C:/session-1', turnId: 1, toolCallId: 't1', elicit: async () => { throw new Error('unused'); } } satisfies BrowserRequestContext;
+    const ctx2 = { caller: { sessionId: 's2', agentId: 'a2' }, sessionDir: 'C:/session-2', turnId: 1, toolCallId: 't2', elicit: async () => { throw new Error('unused'); } } satisfies BrowserRequestContext;
+    try {
+      expect(await control.connect(connection.id)).toMatchObject({ state: 'ready', generation: 1 });
+      const run1 = control.invoke({ browser: connection.id, tool: 'browser__ego_run', args: { script: 'console.log(1)' }, caller: ctx1.caller, requestContext: ctx1 });
+      const run2 = control.invoke({ browser: connection.id, tool: 'browser__ego_run', args: { script: 'console.log(2)' }, caller: ctx2.caller, requestContext: ctx2 });
+      await vi.waitFor(() => expect(proc.calls.filter((call) => call.args.includes('nodejs'))).toHaveLength(3));
+      expect(proc.max()).toBe(2);
+
+      const disconnected = await control.disconnect(connection.id);
+      expect(disconnected).toMatchObject({ state: 'disconnected', generation: 2, currentCall: undefined });
+      await expect(run1).rejects.toBeTruthy();
+      await expect(run2).rejects.toBeTruthy();
+      expect(proc.kills[1]).toHaveBeenCalledTimes(1);
+      expect(proc.kills[2]).toHaveBeenCalledTimes(1);
+      expect(await control.status(connection.id)).toMatchObject({ state: 'disconnected', generation: 2, currentCall: undefined });
+
+      probeDone = false;
+      expect(await control.connect(connection.id)).toMatchObject({ state: 'ready', generation: 3, currentCall: undefined });
+    } finally {
+      proc.kills.forEach((kill) => release(kill));
+      await ix.dispose();
+    }
+  });
+
+  it('never resurrects an explicitly disconnected ego-lite connection from a racing connect or check probe', async () => {
+    const { fs } = memoryFs([versioned]);
+    const proc = scripted(() => ({ stdout: 'kiki-ego-ready\n' }));
+    const { ix, control } = setupControl(proc, fs);
+    type ProbeResult = Awaited<ReturnType<EgoBrowserRuntime['probe']>>;
+    const resolvers: ((value: ProbeResult) => void)[] = [];
+    const probe = vi.spyOn(EgoBrowserRuntime.prototype, 'probe').mockImplementation(() => new Promise<ProbeResult>((resolve) => {
+      resolvers.push(resolve);
+    }));
+    const arm = vi.spyOn(EgoBrowserRuntime.prototype, 'arm');
+    const ctx = { caller: { sessionId: 's1', agentId: 'a1' }, sessionDir: 'C:/session-1', turnId: 1, toolCallId: 't1', elicit: async () => { throw new Error('unused'); } } satisfies BrowserRequestContext;
+    try {
+      const slowConnect = control.connect(connection.id);
+      await vi.waitFor(() => expect(resolvers).toHaveLength(1));
+      expect(await control.disconnect(connection.id)).toMatchObject({ state: 'disconnected', generation: 1, currentCall: undefined });
+      resolvers[0]!({ resolution: { kind: 'found', path: versioned }, output: 'kiki-ego-ready\n', kind: 'ready' });
+      expect(await slowConnect).toMatchObject({ state: 'disconnected', generation: 1, currentCall: undefined });
+      expect(arm).not.toHaveBeenCalled();
+      expect(await control.status(connection.id)).toMatchObject({ state: 'disconnected', generation: 1, currentCall: undefined });
+      await expect(control.invoke({ browser: connection.id, tool: 'browser__ego_run', args: { script: 'console.log(1)' }, caller: ctx.caller, requestContext: ctx })).rejects.toMatchObject({ code: 'browser.disconnected' });
+
+      probe.mockResolvedValue({ resolution: { kind: 'found', path: versioned }, output: 'kiki-ego-ready\n', kind: 'ready' });
+      expect(await control.connect(connection.id)).toMatchObject({ state: 'ready', generation: 2 });
+      const [connectRaced, disconnectRaced] = await Promise.all([control.connect(connection.id), control.disconnect(connection.id)]);
+      expect(disconnectRaced).toMatchObject({ state: 'disconnected', generation: 3, currentCall: undefined });
+      expect(connectRaced).toMatchObject({ state: 'disconnected', generation: 3, currentCall: undefined });
+      expect(await control.status(connection.id)).toMatchObject({ state: 'disconnected', generation: 3, currentCall: undefined });
+
+      expect(await control.connect(connection.id)).toMatchObject({ state: 'ready', generation: 4 });
+      const [checkRaced, disconnectCheck] = await Promise.all([control.check(connection.id), control.disconnect(connection.id)]);
+      expect(disconnectCheck).toMatchObject({ state: 'disconnected', generation: 5, currentCall: undefined });
+      expect(checkRaced).toMatchObject({ state: 'disconnected', generation: 5, currentCall: undefined });
+      expect(await control.status(connection.id)).toMatchObject({ state: 'disconnected', generation: 5, currentCall: undefined });
+    } finally {
+      arm.mockRestore();
+      probe.mockRestore();
+      await ix.dispose();
+    }
+  });
+});
