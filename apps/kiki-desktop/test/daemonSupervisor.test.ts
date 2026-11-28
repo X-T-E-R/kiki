@@ -851,4 +851,157 @@ describe('DaemonSupervisor', () => {
     await supervisor.checkHealthAndRecoverIfNeeded();
     expect(spawnCount).toBe(0);
   });
+
+  it('coalesces concurrent ensureSpaceDaemon starts without mutating active targetHome or attached connection', async () => {
+    const mainHome = makeTempHome();
+    const childHome = makeTempHome();
+    const childOauthHome = makeTempHome();
+    mkdirSync(join(mainHome, 'server', 'instances'), { recursive: true });
+    writeFileSync(join(mainHome, 'server.local-owner'), 'tok-main');
+    writeFileSync(
+      join(mainHome, 'server', 'instances', 'm.json'),
+      JSON.stringify({ server_id: 'srv-main', pid: 6101, port: 56101, started_at: 1000 }),
+    );
+
+    const spawnCalls: Array<{ readonly args: readonly string[]; readonly env: NodeJS.ProcessEnv | undefined }> = [];
+    const stageEvents: unknown[] = [];
+    let childReady = false;
+    const supervisor = new DaemonSupervisor(
+      {
+        electronBinary: '/opt/kiki/kiki-desktop',
+        serverEntry: '/opt/kiki/server-entry.mjs',
+        homeDir: mainHome,
+        oauthHomeDir: mainHome,
+      },
+      {
+        pollIntervalMs: 5,
+        startupTimeoutMs: 5_000,
+        isPidAlive: (pid) => pid === 6101 || (childReady && pid === 6202),
+        spawnFn: (_cmd, args, opts) => {
+          spawnCalls.push({ args, env: opts.env });
+          const child = new FakeDaemonChild(6202);
+          setTimeout(() => {
+            mkdirSync(join(childHome, 'server', 'instances'), { recursive: true });
+            writeFileSync(join(childHome, 'server.local-owner'), 'tok-child');
+            writeFileSync(
+              join(childHome, 'server', 'instances', 'c.json'),
+              JSON.stringify({ server_id: 'srv-child', pid: 6202, port: 56202, started_at: 2000 }),
+            );
+            childReady = true;
+          }, 15);
+          return child;
+        },
+        fetchFn: async (input) => {
+          const url = new URL(requestUrlString(input));
+          if (url.port === '56101' && url.pathname === '/api/meta') {
+            return jsonResponse({ code: 0, data: { server_id: 'srv-main', home_id: 'main', desktop_managed: true } });
+          }
+          if (url.port === '56202' && url.pathname === '/api/meta') {
+            return jsonResponse({ code: 0, data: { server_id: 'srv-child', home_id: 'h-child', desktop_managed: true } });
+          }
+          return jsonResponse({ code: 1 }, 404);
+        },
+      },
+    );
+
+    await supervisor.discoverConnection();
+    supervisor.on('stage', (payload) => stageEvents.push(payload));
+
+    const [first, second, third] = await Promise.all([
+      supervisor.ensureSpaceDaemon(childHome, childOauthHome, 'debug'),
+      supervisor.ensureSpaceDaemon(childHome, childOauthHome, 'debug'),
+      supervisor.ensureSpaceDaemon(childHome, childOauthHome, 'debug'),
+    ]);
+
+    expect(spawnCalls).toHaveLength(1);
+    expect(spawnCalls[0]?.args).toContain('--idle-exit');
+    expect(spawnCalls[0]?.args).toContain('30m');
+    expect(spawnCalls[0]?.env?.['KIKI_HOME']).toBe(childHome);
+    expect(spawnCalls[0]?.env?.['KIKI_DESKTOP_OAUTH_HOME']).toBe(childOauthHome);
+    expect(first.config.url).toBe('http://127.0.0.1:56202');
+    expect(second.config.url).toBe('http://127.0.0.1:56202');
+    expect(third.config.url).toBe('http://127.0.0.1:56202');
+    expect(supervisor.activeHomeDir).toBe(mainHome);
+    expect(supervisor.currentConnection?.url).toBe('http://127.0.0.1:56101');
+    expect(stageEvents).toEqual([]);
+  });
+
+  it('reads main remote fleet from live daemon when hot and falls back to sanitized outbound-connections.json when cold', async () => {
+    const mainHome = makeTempHome();
+    const childHome = makeTempHome();
+    const connId = '11111111-1111-4111-8111-111111111111';
+    const rawRecord = {
+      id: connId,
+      label: 'Mac Studio',
+      endpoint: 'https://mac.example.test:19918',
+      target: { homeId: '22222222-2222-4222-8222-222222222222', hostId: 'mac-host-1', protocol: 1 },
+      credentialRef: connId,
+      enabled: true,
+      backgroundSummary: true,
+      purposes: ['gui'],
+      state: 'online',
+      activeLeases: 3,
+      summary: {
+        value: { online: true, busy_sessions: 1, needs_you_sessions: 0, revision: 'rev-1', as_of: 1000 },
+        lastSeen: 1000,
+        stale: false,
+      },
+      secretToken: 'MUST_BE_STRIPPED',
+      internalCredential: 'ALSO_STRIPPED',
+    };
+    mkdirSync(join(mainHome, 'server'), { recursive: true });
+    writeFileSync(join(mainHome, 'server', 'outbound-connections.json'), JSON.stringify([rawRecord]));
+
+    let mainHot = false;
+    const supervisor = new DaemonSupervisor(
+      {
+        electronBinary: '/opt/kiki/kiki-desktop',
+        serverEntry: '/opt/kiki/server-entry.mjs',
+        homeDir: childHome,
+      },
+      {
+        isPidAlive: () => mainHot,
+        fetchFn: async (input) => {
+          const url = new URL(requestUrlString(input));
+          if (mainHot && url.port === '56301' && url.pathname === '/api/meta') {
+            return jsonResponse({ code: 0, data: { server_id: 'srv-main', home_id: 'main', desktop_managed: true } });
+          }
+          if (mainHot && url.port === '56301' && url.pathname === '/api/remote-connections') {
+            return jsonResponse({ code: 0, data: [rawRecord] });
+          }
+          return jsonResponse({ code: 1 }, 404);
+        },
+      },
+    );
+
+    const coldFleet = await supervisor.readMainRemoteConnections(mainHome);
+    expect(coldFleet).toHaveLength(1);
+    expect(coldFleet[0]).toMatchObject({
+      id: connId,
+      label: 'Mac Studio',
+      state: 'offline',
+      activeLeases: 0,
+      summary: { stale: true },
+    });
+    expect((coldFleet[0] as unknown as Record<string, unknown>)['secretToken']).toBeUndefined();
+    expect((coldFleet[0] as unknown as Record<string, unknown>)['internalCredential']).toBeUndefined();
+
+    mkdirSync(join(mainHome, 'server', 'instances'), { recursive: true });
+    writeFileSync(join(mainHome, 'server.local-owner'), 'tok-main-hot');
+    writeFileSync(
+      join(mainHome, 'server', 'instances', 'm.json'),
+      JSON.stringify({ server_id: 'srv-main', pid: 6301, port: 56301, started_at: 1000 }),
+    );
+    mainHot = true;
+
+    const hotFleet = await supervisor.readMainRemoteConnections(mainHome);
+    expect(hotFleet).toHaveLength(1);
+    expect(hotFleet[0]).toMatchObject({
+      id: connId,
+      label: 'Mac Studio',
+      state: 'online',
+      activeLeases: 3,
+    });
+    expect((hotFleet[0] as unknown as Record<string, unknown>)['secretToken']).toBeUndefined();
+  });
 });

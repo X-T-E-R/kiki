@@ -51,6 +51,41 @@ const siblingSessionsEnvelopeSchema = z.object({
   }),
 });
 
+/** Probe a live loopback sibling space's session list for busy and pending-input counts. */
+export async function probeLocalHomeSessionCounts(
+  baseUrl: string,
+  token: string,
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<{ readonly busy: number; readonly needsYou: number; readonly needsYouSessionIds: string[] } | undefined> {
+  const signal = AbortSignal.timeout(SIBLING_PROBE_TIMEOUT_MS);
+  const res = await fetchImpl(new URL('/api/sessions?include_ephemeral=true', baseUrl), {
+    headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
+    redirect: 'error',
+    signal,
+  });
+  if (res.status !== 200) {
+    void res.body?.cancel().catch(() => undefined);
+    return undefined;
+  }
+  const parsed = siblingSessionsEnvelopeSchema.safeParse(
+    await readBoundedJsonBody(res, MAX_SIBLING_SESSIONS_BYTES, signal),
+  );
+  if (!parsed.success) return undefined;
+  const seenNeedsYou = new Set<string>();
+  let needsYou = 0;
+  let busy = 0;
+  for (const item of [...parsed.data.data.items, ...(parsed.data.data.ephemeral ?? [])]) {
+    const pending = item.pending_interaction === 'approval' || item.pending_interaction === 'question';
+    if (pending) {
+      needsYou += 1;
+      if (item.id !== undefined && item.id !== '') seenNeedsYou.add(item.id);
+    } else if (item.busy === true) {
+      busy += 1;
+    }
+  }
+  return { busy, needsYou, needsYouSessionIds: [...seenNeedsYou] };
+}
+
 export class LocalSpacesService {
   private readonly now: () => number;
   private readonly fetchImpl: typeof fetch;
@@ -151,31 +186,7 @@ export class LocalSpacesService {
         );
         return parsed.success ? parsed.data.data.managed : undefined;
       })(),
-      (async () => {
-        const signal = AbortSignal.timeout(SIBLING_PROBE_TIMEOUT_MS);
-        const res = await this.fetchImpl(new URL('/api/sessions?include_ephemeral=true', base), { headers, redirect: 'error', signal });
-        if (res.status !== 200) {
-          void res.body?.cancel().catch(() => undefined);
-          return undefined;
-        }
-        const parsed = siblingSessionsEnvelopeSchema.safeParse(
-          await readBoundedJsonBody(res, MAX_SIBLING_SESSIONS_BYTES, signal),
-        );
-        if (!parsed.success) return undefined;
-        const seenNeedsYou = new Set<string>();
-        let needsYou = 0;
-        let busy = 0;
-        for (const item of [...parsed.data.data.items, ...(parsed.data.data.ephemeral ?? [])]) {
-          const pending = item.pending_interaction === 'approval' || item.pending_interaction === 'question';
-          if (pending) {
-            needsYou += 1;
-            if (item.id !== undefined && item.id !== '') seenNeedsYou.add(item.id);
-          } else if (item.busy === true) {
-            busy += 1;
-          }
-        }
-        return { busy, needsYou, needsYouSessionIds: [...seenNeedsYou] };
-      })(),
+      probeLocalHomeSessionCounts(base, token, this.fetchImpl),
     ]);
     const desktopManaged = lifecycleRes.status === 'fulfilled' ? lifecycleRes.value : undefined;
     const counts = sessionsRes.status === 'fulfilled' ? sessionsRes.value : undefined;

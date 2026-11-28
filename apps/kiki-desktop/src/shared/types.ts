@@ -1,3 +1,4 @@
+import type { RemoteConnection } from '@kiki/protocol';
 import type {
   CompatibilitySettings,
   DesktopLogLevel,
@@ -118,6 +119,11 @@ export interface DesktopSpaceStatus {
   readonly pendingCount: number;
   readonly busyCount: number;
   readonly needsYouSessionIds?: readonly string[];
+}
+
+export interface MainFleetSnapshot {
+  readonly mainHomeId: 'main';
+  readonly remoteConnections: readonly RemoteConnection[];
 }
 
 export type SpaceShortcutErrorCode =
@@ -281,6 +287,8 @@ export interface ElectronBridge {
     spaceStatuses(): Promise<readonly DesktopSpaceStatus[]>;
     switchSpace(homeId: string): Promise<void>;
     prepareSpace(homeId: string): Promise<{ readonly homeId: string }>;
+    ensureSpaceReady(homeId: string): Promise<{ readonly homeId: string; readonly ready: boolean }>;
+    readMainFleet(): Promise<MainFleetSnapshot>;
     openSpace(homeId: string): Promise<void>;
     openRemoteSpace(connectionId: string): Promise<void>;
     createSpaceShortcut(homeId: string): Promise<SpaceShortcutResult | { readonly homeId: string; readonly path: string }>;

@@ -858,4 +858,109 @@ describe('save sink, notifications, prefs, updates, IPC Zod validation, and Elec
       assertWebBundleIntegrity(stagedWeb, { sourceDistDir: sourceDist, minFileCount: 2 }),
     ).rejects.toThrow(/Web bundle copy mismatch: source .* has 3 files, staged .* has 2 files/);
   });
+
+  it('wires desktopEnsureSpaceReady without mutating activeSpace/targetHome and returns main fleet in child windows', async () => {
+    const mainHome = makeTempDir();
+    const childHome = makeTempDir();
+    const siblingHome = makeTempDir();
+    const connId = '33333333-3333-4333-8333-333333333333';
+    const fsPromises = await import('node:fs/promises');
+    await fsPromises.mkdir(join(mainHome, 'server'), { recursive: true });
+    writeFileSync(
+      join(childHome, 'home.toml'),
+      `schema = 1\nid = "h-child01"\nname = "Tavern"\nbase = ${JSON.stringify(mainHome)}\n\n[inherit]\ncredentials = "isolated"\n`,
+    );
+    writeFileSync(
+      join(siblingHome, 'home.toml'),
+      `schema = 1\nid = "h-subtext"\nname = "Subtext"\nbase = ${JSON.stringify(mainHome)}\n\n[inherit]\ncredentials = "shared"\n`,
+    );
+    writeFileSync(
+      join(mainHome, 'homes.json'),
+      JSON.stringify([
+        { id: 'h-child01', name: 'Tavern', path: childHome },
+        { id: 'h-subtext', name: 'Subtext', path: siblingHome },
+      ]),
+    );
+    writeFileSync(
+      join(mainHome, 'server', 'outbound-connections.json'),
+      JSON.stringify([
+        {
+          id: connId,
+          label: '3090 Box',
+          endpoint: 'https://3090.example.test:19918',
+          target: { homeId: '44444444-4444-4444-8444-444444444444', hostId: 'box-3090', protocol: 1 },
+          credentialRef: connId,
+          enabled: true,
+          backgroundSummary: true,
+          purposes: ['gui'],
+          state: 'online',
+          activeLeases: 1,
+          leakedSecret: 'should-be-stripped',
+        },
+      ]),
+    );
+
+    const ensuredCalls: Array<{ readonly homeDir: string; readonly oauthHomeDir: string | undefined }> = [];
+    let setTargetHomeCalled = false;
+    const daemonStub = {
+      currentHomeDir: childHome,
+      currentConnection: { url: 'http://127.0.0.1:50001', token: 'child-token' },
+      setTargetHome: () => {
+        setTargetHomeCalled = true;
+      },
+      ensureSpaceDaemon: async (homeDir: string, oauthHomeDir?: string) => {
+        ensuredCalls.push({ homeDir, oauthHomeDir });
+        return { config: { url: 'http://127.0.0.1:50002', token: 'sibling-token' }, persist: false };
+      },
+      readMainRemoteConnections: (mainDir: string) =>
+        new DaemonSupervisor(
+          { electronBinary: '/opt/kiki/kiki-desktop', serverEntry: '/opt/kiki/server-entry.mjs', homeDir: childHome },
+          { isPidAlive: () => false },
+        ).readMainRemoteConnections(mainDir),
+    } as unknown as DaemonSupervisor;
+
+    const spaces = new SpaceCatalog(mainHome, mainHome, {
+      homeId: 'h-child01',
+      name: 'Tavern',
+      path: childHome,
+      baseHome: mainHome,
+      credentialsShared: false,
+      isPrimary: false,
+    });
+    const prefsAndUpdates = new PrefsAndUpdateService({
+      mainHome,
+      getActiveHome: () => spaces.getActiveSpace().path,
+      resolveLaunchExecutable: () => 'C:/Kiki/kiki-desktop.exe',
+    });
+    const handlers = createIpcHandlers({
+      daemon: daemonStub,
+      windows: {} as unknown as WindowService,
+      notifications: {} as unknown as NotificationService,
+      files: {} as unknown as FileAndClipboardService,
+      prefsAndUpdates,
+      subscribeQueue: new SubscribeIntentQueue(),
+      spaces,
+      spaceWindowMode: 'switch',
+      kimiHome: join(mainHome, '.kimi'),
+      openLogDirectory: async () => undefined,
+    });
+
+    const ensured = await handlers[IPC_CHANNELS.desktopEnsureSpaceReady]({ homeId: 'h-subtext' });
+    expect(ensured).toEqual({ homeId: 'h-subtext', ready: true });
+    expect(ensuredCalls).toHaveLength(1);
+    expect(ensuredCalls[0]?.homeDir).toBe(siblingHome);
+    expect(setTargetHomeCalled).toBe(false);
+    expect(spaces.getActiveSpace().homeId).toBe('h-child01');
+
+    await expect(handlers[IPC_CHANNELS.desktopEnsureSpaceReady]({ homeId: 'h-missing' })).rejects.toThrow(/Unknown space/);
+
+    const fleet = (await handlers[IPC_CHANNELS.desktopReadMainFleet](undefined)) as {
+      mainHomeId: string;
+      remoteConnections: Array<Record<string, unknown>>;
+    };
+    expect(fleet.mainHomeId).toBe('main');
+    expect(fleet.remoteConnections).toHaveLength(1);
+    expect(fleet.remoteConnections[0]).toMatchObject({ id: connId, label: '3090 Box', state: 'offline', activeLeases: 0 });
+    expect(fleet.remoteConnections[0]?.['leakedSecret']).toBeUndefined();
+  });
 });

@@ -15,7 +15,9 @@ import {
   desktopSshProfilesResponseSchema,
   desktopSshResumeResponseSchema,
   isLoopbackHost,
+  remoteConnectionSchema,
   type DesktopSshResolvedConnection,
+  type RemoteConnection,
 } from '@kiki/protocol';
 import { canonicalHomeKey } from '#/main/launchArgs';
 import { ELECTRON_RUN_AS_NODE_ENV, filterGuiChildEnv } from '#/main/releaseRedirect';
@@ -394,6 +396,8 @@ export class DaemonSupervisor extends EventEmitter {
   private preReadyChild: SpawnedDaemonChild | null = null;
   private readonly cancelledChildren = new WeakSet<SpawnedDaemonChild>();
   private readonly managedHomes = new Map<string, ManagedHomeRecord>();
+  private readonly backgroundEnsureFlights = new Map<string, Promise<LocalConnection>>();
+  private readonly backgroundEnsureAborts = new Set<AbortController>();
   private stagedScopeHandoff: { profile: SshProfile; connection: SshResolvedConnection } | null = null;
   private intentionalStopCount = 0;
   private detachedFromUi = false;
@@ -499,6 +503,10 @@ export class DaemonSupervisor extends EventEmitter {
   markShuttingDown(): void {
     this.shuttingDown = true;
     this.startupAbort?.abort(new Error('Desktop is shutting down'));
+    for (const abort of this.backgroundEnsureAborts) {
+      abort.abort(new Error('Desktop is shutting down'));
+    }
+    this.backgroundEnsureAborts.clear();
   }
 
   setTargetHome(homeDir: string, oauthHomeDir?: string): void {
@@ -889,6 +897,7 @@ export class DaemonSupervisor extends EventEmitter {
       readonly active: boolean;
       readonly signal: AbortSignal;
       readonly oauthHomeDir?: string;
+      readonly logLevel?: DesktopLogLevel;
     },
   ): Promise<LocalConnection> {
     const { active, signal } = options;
@@ -951,6 +960,7 @@ export class DaemonSupervisor extends EventEmitter {
                 ...(options.oauthHomeDir !== undefined
                   ? { oauthHomeDir: options.oauthHomeDir }
                   : {}),
+                ...(options.logLevel !== undefined ? { logLevel: options.logLevel } : {}),
                 idleExit: true,
               };
           const logLevel = targetDescriptor.logLevel ?? 'warn';
@@ -1692,6 +1702,112 @@ export class DaemonSupervisor extends EventEmitter {
     }
     this.recoveryAttempts = 0;
     return this.discoverConnection();
+  }
+
+  /**
+   * Ensures `homeDir`'s daemon is running without switching the active window's
+   * `descriptor.homeDir` or `attached` connection. Concurrent calls for the same
+   * home coalesce onto a single in-flight background start.
+   */
+  async ensureSpaceDaemon(
+    homeDir: string,
+    oauthHomeDir?: string,
+    logLevel?: DesktopLogLevel,
+  ): Promise<LocalConnection> {
+    if (this.shuttingDown) {
+      throw new Error('Desktop shell is shutting down');
+    }
+    if (this.isActiveHome(homeDir)) {
+      return this.attached !== null
+        ? { config: this.attached.config, persist: false }
+        : this.discoverConnection();
+    }
+    const key = canonicalHomeKey(homeDir);
+    const existingFlight = this.backgroundEnsureFlights.get(key);
+    if (existingFlight !== undefined) {
+      return existingFlight;
+    }
+    const abort = new AbortController();
+    this.backgroundEnsureAborts.add(abort);
+    const flight = this.ensureDaemonForHome(homeDir, {
+      active: false,
+      signal: abort.signal,
+      ...(oauthHomeDir !== undefined ? { oauthHomeDir } : {}),
+      ...(logLevel !== undefined ? { logLevel } : {}),
+    }).finally(() => {
+      this.backgroundEnsureAborts.delete(abort);
+      if (this.backgroundEnsureFlights.get(key) === flight) {
+        this.backgroundEnsureFlights.delete(key);
+      }
+    });
+    this.backgroundEnsureFlights.set(key, flight);
+    return flight;
+  }
+
+  /**
+   * Returns a sanitized read-only `RemoteConnection[]` projection for `mainHomeDir`,
+   * preferring a live main daemon and falling back to `<mainHome>/server/outbound-connections.json`
+   * with offline-at-rest states when main is cold.
+   */
+  async readMainRemoteConnections(mainHomeDir: string): Promise<readonly RemoteConnection[]> {
+    const parseRecords = (raw: unknown, coldFallback: boolean): RemoteConnection[] => {
+      if (!Array.isArray(raw)) return [];
+      const records: RemoteConnection[] = [];
+      for (const entry of raw) {
+        const parsed = remoteConnectionSchema.safeParse(entry);
+        if (!parsed.success) continue;
+        const record = parsed.data;
+        if (!coldFallback) {
+          records.push(record);
+          continue;
+        }
+        const normalizedState: RemoteConnection['state'] =
+          record.state === 'online' || record.state === 'degraded' || record.state === 'reconnecting'
+            ? 'offline'
+            : record.state;
+        records.push({
+          ...record,
+          state: normalizedState,
+          activeLeases: 0,
+          ...(record.summary !== undefined
+            ? { summary: { ...record.summary, stale: true } }
+            : {}),
+        });
+      }
+      return records;
+    };
+
+    try {
+      const liveConfig =
+        this.isActiveHome(mainHomeDir) && this.attached !== null
+          ? this.attached.config
+          : (await this.discoverVerifiedForHome(mainHomeDir, undefined, 2_000))?.config;
+      if (liveConfig !== undefined) {
+        const response = await this.fetchFn(`${liveConfig.url}/api/remote-connections`, {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${liveConfig.token}`,
+            Accept: 'application/json',
+          },
+          signal: AbortSignal.timeout(2_500),
+        });
+        if (response.ok) {
+          const envelope = (await response.json()) as { code?: number; data?: unknown };
+          if (envelope.code === 0 && Array.isArray(envelope.data)) {
+            return parseRecords(envelope.data, false);
+          }
+        }
+      }
+    } catch {
+      // Fall through to sanitized disk projection when main daemon is cold or unreachable.
+    }
+
+    try {
+      const text = await readFile(join(mainHomeDir, 'server', 'outbound-connections.json'), 'utf8');
+      return parseRecords(JSON.parse(text), true);
+    } catch {
+      return [];
+    }
   }
 
   /**

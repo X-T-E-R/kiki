@@ -1,3 +1,4 @@
+import type { RemoteConnection } from '@kiki/protocol';
 import type { DesktopLogLevel, DesktopNativePrefs, DesktopUpdateState, UpdateChannel } from '@kiki/session-core/settings';
 
 import type { ConnectionConfig, SshProfile } from '../state/connectionConfig';
@@ -247,6 +248,10 @@ interface HostCapabilities {
   switchSpace?: (homeId: string) => Promise<void>;
   /** Navigation staging: switch the backend only; the Router owns route/reload commit. */
   prepareSpace?: (homeId: string) => Promise<{ readonly homeId: string }>;
+  /** Start or verify a registered local space daemon in the background without switching the active window space. */
+  readonly ensureSpaceReady?: (homeId: string) => Promise<{ readonly homeId: string; readonly ready: boolean }>;
+  /** Read-only projection of main space's remote fleet for windows booted into a child space. */
+  readonly readMainFleet?: () => Promise<{ readonly mainHomeId: 'main'; readonly remoteConnections: readonly RemoteConnection[] }>;
   /** Windows mode: open (or focus) the space's own window (`open_space`). */
   openSpace?: (homeId: string) => Promise<void>;
   /**
@@ -283,9 +288,11 @@ export interface BrowserHostAdapter extends HostCapabilities {
   readonly kind: 'browser';
 }
 
-export interface TauriHostAdapter extends Required<Omit<HostCapabilities, 'connection'>> {
+export interface TauriHostAdapter extends Required<Omit<HostCapabilities, 'connection' | 'ensureSpaceReady' | 'readMainFleet'>> {
   readonly kind: 'tauri';
   readonly connection: Required<HostConnectionAdapter>;
+  readonly ensureSpaceReady?: HostCapabilities['ensureSpaceReady'];
+  readonly readMainFleet?: HostCapabilities['readMainFleet'];
 }
 
 export interface ElectronHostAdapter extends Required<Omit<HostCapabilities, 'connection'>> {
