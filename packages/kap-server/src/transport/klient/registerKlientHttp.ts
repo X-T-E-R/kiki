@@ -26,6 +26,8 @@ import { resolveWsPerMessageDeflate } from '../../middleware/wireCompression';
 import { TerminalHttpConnection } from './terminalHttp';
 import { PeerBridgeConnection, type PeerBridgeRegistry } from './peerBridgeSocket';
 import { peerAudience, isPeerFrameAllowed, isPeerProcedureAllowed, isWebProcedureAllowed, projectPeerBusEvent, type PeerAudience } from '../../services/connections/audience';
+import { AdmissionError } from '../../services/connections/admission';
+import { assertPeerPersonaHomeWorkspaceRegistered } from '../../services/connections/peerWorkspace';
 import { webPrincipal } from '../../services/webAccess';
 import { RemoteConnectionsChanged } from '../../services/connections/events';
 import { BROKER_WS_BUFFER_BYTES, BROKER_WS_MESSAGE_BYTES, BROKER_WS_VIEW_BUFFER_BYTES } from '../../services/connections/manager';
@@ -79,11 +81,23 @@ interface ActiveStream {
   cancel(): void;
 }
 
-function assertPeerInteractionProcedureAllowed(
+async function assertPeerInteractionProcedureAllowed(
   scope: Scope,
   procedure: { readonly scope: string; readonly sessionId?: string; readonly service: string; readonly method: string },
   params: readonly unknown[],
-): void {
+): Promise<void> {
+  if (procedure.scope === 'core' && procedure.service === 'botService' && procedure.method === 'ensureHomeSession') {
+    const personaId = typeof params[0] === 'string' ? params[0] : undefined;
+    if (personaId !== undefined) {
+      try {
+        await assertPeerPersonaHomeWorkspaceRegistered(scope, personaId);
+      } catch (error) {
+        if (error instanceof AdmissionError) throw new RPCError(40301, error.reason);
+        throw error;
+      }
+    }
+    return;
+  }
   if (procedure.scope !== 'session' || typeof procedure.sessionId !== 'string') return;
   if (procedure.service === 'sessionInteractionService' && procedure.method === 'respond') {
     const interactionId = typeof params[0] === 'string' ? params[0] : undefined;
@@ -128,7 +142,7 @@ export function registerKlientHttp(
       target = { scope: procedure.scope, service: procedure.service, method: procedure.method };
       const peer = peerAudience(req);
       if ((peer !== undefined && !isPeerProcedureAllowed(procedure, peer.meshCapabilities)) || (webPrincipal(req) !== undefined && !isWebProcedureAllowed(procedure))) throw new RPCError(40301, 'local_owner_required');
-      if (peer !== undefined) assertPeerInteractionProcedureAllowed(scope, procedure, params);
+      if (peer !== undefined) await assertPeerInteractionProcedureAllowed(scope, procedure, params);
       const data = await dispatcher.call(
         scopeRefFromProcedure(procedure),
         procedure.service,
@@ -198,7 +212,7 @@ export function registerKlientHttp(
         if ((isPeer && !isPeerProcedureAllowed(procedure, peerAudience(req)?.meshCapabilities)) || (isWeb && !isWebProcedureAllowed(procedure))) {
           throw new RPCError(40301, 'local_owner_required');
         }
-        if (isPeer) assertPeerInteractionProcedureAllowed(scope, procedure, params);
+        if (isPeer) await assertPeerInteractionProcedureAllowed(scope, procedure, params);
         const data = await dispatcher.call(
           scopeRefFromProcedure(procedure),
           procedure.service,
@@ -287,7 +301,14 @@ class KlientHttpConnection {
       peer?.grantId,
       opts.peerBridgeRegistry,
       (frame) => this.sendChecked(frame),
-      { env: opts.env },
+      {
+        env: opts.env,
+        isAlive: () => !this.closed && this.socket.readyState === this.socket.OPEN,
+        onAttached: (maxPayloadBytes) => {
+          const receiver = (this.socket as unknown as { _receiver?: { _maxPayload?: number } })._receiver;
+          if (receiver !== undefined) receiver._maxPayload = maxPayloadBytes;
+        },
+      },
     );
     const heartbeatIntervalMs = opts.heartbeatIntervalMs ?? KLIENT_WS_HEARTBEAT_INTERVAL_MS;
     const silenceTimeoutMs = opts.silenceTimeoutMs ?? KLIENT_WS_SILENCE_TIMEOUT_MS;

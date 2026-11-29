@@ -24,6 +24,13 @@ import type { StatResult } from './types';
 import { SshWindowsOutput } from './ssh-output';
 
 const POWERSHELL_PREAMBLE = "$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); [Console]::InputEncoding=[Console]::OutputEncoding; $OutputEncoding=[Console]::OutputEncoding";
+const POWERSHELL_SINGLE_QUOTE_RE = /['\u2018-\u201B]/g;
+
+/** Quotes a PowerShell single-quoted string literal, doubling ASCII and Unicode curly single quotes. */
+export function quotePowerShellSingle(value: string): string {
+  return `'${value.replace(POWERSHELL_SINGLE_QUOTE_RE, '$&$&')}'`;
+}
+
 function powershellCommand(script: string): string {
   const source = `${POWERSHELL_PREAMBLE}; ${script}`;
   const encoded = Buffer.from(source, 'utf16le').toString('base64');
@@ -318,6 +325,10 @@ function buildAuthHandler(
 
 // ── SSH process ────────────────────────────────────────────────────────
 
+const SSH_KILL_CLOSE_GRACE_MS = 2_000;
+const SSH_KILL_HARD_CLOSE_GRACE_MS = 500;
+const SSH_KILL_DESTROY_GRACE_MS = 1_000;
+
 /** Exported for unit tests only. Do not use directly. */
 export class SSHProcess implements KaosProcess {
   readonly stdin: Writable;
@@ -327,11 +338,17 @@ export class SSHProcess implements KaosProcess {
 
   private _exitCode: number | null = null;
   private readonly _exitPromise: Promise<number>;
+  private _resolveExit!: (code: number) => void;
   private readonly _channel: ClientChannel;
+  private readonly _killGraceMs: number | undefined;
+  private _closed = false;
   private _disposed = false;
+  private _killCloseTimer: ReturnType<typeof setTimeout> | undefined;
+  private _killDestroyTimer: ReturnType<typeof setTimeout> | undefined;
 
-  constructor(channel: ClientChannel, windowsCodePage?: number) {
+  constructor(channel: ClientChannel, windowsCodePage?: number, killGraceMs?: number) {
     this._channel = channel;
+    this._killGraceMs = killGraceMs;
     this.stdin = channel;
     const stdout = new BufferedReadable(channel as unknown as Readable);
     const stderr = new BufferedReadable(channel.stderr);
@@ -346,9 +363,12 @@ export class SSHProcess implements KaosProcess {
     this.stderr = decode(stderr);
 
     this._exitPromise = new Promise<number>((resolve) => {
+      this._resolveExit = resolve;
       // Listen to 'close' on the channel, not 'exit', to ensure all
       // buffered output is flushed before we resolve.
       channel.on('close', (code: number | null) => {
+        this._closed = true;
+        this._clearKillTimers();
         // Some ssh2 backends surface the exit status only on 'close'.
         this._exitCode ??= code ?? 1;
         resolve(this._exitCode);
@@ -368,22 +388,67 @@ export class SSHProcess implements KaosProcess {
   }
 
   kill(signal?: NodeJS.Signals): Promise<void> {
+    if (this._closed) return Promise.resolve();
     // SSH signals must be stripped of the "SIG" prefix (RFC 4254 §6.9):
     // e.g. 'SIGTERM' → 'TERM', 'SIGKILL' → 'KILL', 'SIGINT' → 'INT'.
     // Honor the caller's requested signal so that remote processes can
     // perform graceful shutdown on SIGTERM/SIGINT.
     const rawSignal = signal ?? 'SIGTERM';
     const sshSignal = rawSignal.startsWith('SIG') ? rawSignal.slice(3) : rawSignal;
-    this._channel.signal(sshSignal);
+    try {
+      this._channel.signal(sshSignal);
+    } catch {}
+    const defaultGrace = sshSignal === 'KILL' ? SSH_KILL_HARD_CLOSE_GRACE_MS : SSH_KILL_CLOSE_GRACE_MS;
+    const closeGraceMs = this._killGraceMs ?? defaultGrace;
+    const destroyGraceMs = this._killGraceMs ?? SSH_KILL_DESTROY_GRACE_MS;
+    if (this._killCloseTimer !== undefined && sshSignal === 'KILL') {
+      clearTimeout(this._killCloseTimer);
+      this._killCloseTimer = undefined;
+    }
+    if (this._killCloseTimer === undefined && this._killDestroyTimer === undefined) {
+      this._killCloseTimer = setTimeout(() => {
+        this._killCloseTimer = undefined;
+        if (this._closed) return;
+        try {
+          this._channel.close();
+        } catch {}
+        this._killDestroyTimer = setTimeout(() => {
+          this._killDestroyTimer = undefined;
+          if (this._closed) return;
+          try {
+            this._channel.destroy();
+          } catch {}
+          if (!this._closed) {
+            this._closed = true;
+            this._exitCode ??= 1;
+            this._resolveExit(this._exitCode);
+          }
+        }, destroyGraceMs);
+        this._killDestroyTimer.unref?.();
+      }, closeGraceMs);
+      this._killCloseTimer.unref?.();
+    }
     return Promise.resolve();
   }
 
   dispose(): void {
     if (this._disposed) return;
     this._disposed = true;
+    this._clearKillTimers();
     this.stdin.destroy();
     this.stdout.destroy();
     this.stderr.destroy();
+  }
+
+  private _clearKillTimers(): void {
+    if (this._killCloseTimer !== undefined) {
+      clearTimeout(this._killCloseTimer);
+      this._killCloseTimer = undefined;
+    }
+    if (this._killDestroyTimer !== undefined) {
+      clearTimeout(this._killDestroyTimer);
+      this._killDestroyTimer = undefined;
+    }
   }
 }
 
@@ -1383,20 +1448,18 @@ export class SSHKaos implements Kaos {
   }
 
   private static _buildWindowsScript(script: string, cwd: string, env?: Record<string, string>): string {
-    const quote = (value: string) => `'${value.replaceAll("'", "''")}'`;
     const statements = ["$ErrorActionPreference='Stop'", '$global:LASTEXITCODE=0'];
-    if (cwd !== '') statements.push(`Set-Location -LiteralPath ${quote(cwd)}`);
+    if (cwd !== '') statements.push(`Set-Location -LiteralPath ${quotePowerShellSingle(cwd)}`);
     for (const [key, value] of Object.entries(env ?? {})) {
       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) throw new KaosValueError(`SSHKaos.execWithEnv(): invalid env variable name ${JSON.stringify(key)}`);
-      statements.push(`$env:${key}=${quote(value)}`);
+      statements.push(`$env:${key}=${quotePowerShellSingle(value)}`);
     }
     statements.push(`& {\n${script}\n} | ForEach-Object { $__kikiSshOutput.Process($_) }`, '$ok=$?', 'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; if (!$ok) { exit 1 }; exit 0');
     return `$__kikiSshOutput = { Out-Default }.GetSteppablePipeline(); $__kikiSshOutput.Begin($true); try { ${statements.join('; ')} } catch { [Console]::Error.WriteLine($_.ToString()); exit 1 } finally { $__kikiSshOutput.End() }`;
   }
 
   private static _buildWindowsExecCommand(args: string[], cwd: string, env?: Record<string, string>): string {
-    const quote = (value: string) => `'${value.replaceAll("'", "''")}'`;
-    return SSHKaos._buildWindowsScript(`& ${args.map(quote).join(' ')}`, cwd, env);
+    return SSHKaos._buildWindowsScript(`& ${args.map(quotePowerShellSingle).join(' ')}`, cwd, env);
   }
 
   execPowerShell(
@@ -1427,7 +1490,7 @@ export class SSHKaos implements Kaos {
     const tempDir = this._osEnv.tempDir;
     if (!tempDir || !win32.isAbsolute(tempDir)) throw new KaosSSHError('Windows SSH host did not provide an absolute TEMP directory for script execution');
     const path = win32.join(tempDir, `kiki-ssh-${randomUUID()}.ps1`).replaceAll('\\', '/');
-    const quoted = `'${path.replaceAll("'", "''")}'`;
+    const quoted = quotePowerShellSingle(path);
     let cleanupPromise: Promise<void> | undefined;
     const cleanup = (): Promise<void> => cleanupPromise ??= this.remove(path).catch((error: unknown) => {
       if (!(error instanceof KaosFileNotFoundError)) throw new KaosSSHError(`Could not remove temporary SSH script ${path}: ${getErrorMessage(error)}`);

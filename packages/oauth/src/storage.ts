@@ -63,23 +63,44 @@ export type FileTokenInspection =
   | { readonly kind: 'valid'; readonly token: TokenInfo }
   | { readonly kind: 'unreadable'; readonly error: unknown };
 
-export async function withFileLock<T>(target: string, fn: () => Promise<T>): Promise<T> {
+export interface FileLockOptions {
+  readonly allowReadOnlyFallback?: boolean;
+  readonly lockfilePath?: string;
+  readonly staleMs?: number;
+  readonly retries?: number;
+  readonly busyMessage?: string;
+}
+
+export async function withFileLock<T>(
+  target: string,
+  fn: () => Promise<T>,
+  options: FileLockOptions = {},
+): Promise<T> {
   let release: (() => Promise<void>) | undefined;
+  const allowReadOnlyFallback = options.allowReadOnlyFallback ?? true;
   try {
-    await mkdirAsync(dirname(target), { recursive: true, mode: 0o700 });
-    const fh = await openAsync(target, 'a', 0o600);
-    await fh.close();
+    if (options.lockfilePath !== undefined) {
+      await mkdirAsync(dirname(options.lockfilePath), { recursive: true, mode: 0o700 });
+    } else {
+      await mkdirAsync(dirname(target), { recursive: true, mode: 0o700 });
+      const fh = await openAsync(target, 'a', 0o600);
+      await fh.close();
+    }
     release = await lockfile.lock(target, {
-      retries: { retries: 120, factor: 1, minTimeout: 50, maxTimeout: 500 },
-      stale: 5_000,
+      retries: { retries: options.retries ?? 120, factor: 1, minTimeout: 50, maxTimeout: 500 },
+      stale: options.staleMs ?? 5_000,
       realpath: false,
+      ...(options.lockfilePath === undefined ? {} : { lockfilePath: options.lockfilePath }),
     });
   } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ELOCKED' && options.busyMessage !== undefined) {
+      throw new Error(options.busyMessage, { cause: error });
+    }
     // A read-only / unwritable credentials dir (e.g. a mounted secrets volume)
     // must not break loading an otherwise usable credential: proceed without
     // the lock. Writes still fail at their own write step, as before.
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code !== 'EROFS' && code !== 'EACCES' && code !== 'EPERM') throw error;
+    if (!allowReadOnlyFallback || (code !== 'EROFS' && code !== 'EACCES' && code !== 'EPERM')) throw error;
     return fn();
   }
   try {

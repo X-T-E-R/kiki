@@ -36,7 +36,7 @@ export interface AuthHookOptions {
 }
 
 function decodeRequestPath(rawUrl: string): string | null {
-  const path = rawUrl.split('?', 1)[0] ?? rawUrl;
+  const path = rawUrl.split(/[?#]/, 1)[0] ?? rawUrl;
   try {
     return decodeURIComponent(path);
   } catch {

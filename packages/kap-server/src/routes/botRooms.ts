@@ -10,7 +10,10 @@ import {
   roomMemberParamsSchema, searchRoomThreadsInputSchema, searchRoomThreadsResultSchema,
   type RoomLogOptions,
 } from '@kiki/protocol';
-import { okEnvelope } from '../envelope';
+import { AdmissionError } from '../services/connections/admission';
+import { peerAudience } from '../services/connections/audience';
+import { assertPeerPersonaHomeWorkspaceRegistered } from '../services/connections/peerWorkspace';
+import { errEnvelope, okEnvelope } from '../envelope';
 import { defineRoute } from '../middleware/defineRoute';
 import { mapError } from '../transport/errors';
 
@@ -33,16 +36,33 @@ async function readRoomLog(service: IRoomService, roomId: string, query: RoomLog
 export function registerBotRoomRoutes(app: BotRoomRouteHost, core: Scope): void {
   const bots = () => core.accessor.get(IBotService);
   const rooms = () => core.accessor.get(IRoomService);
-  const handle = async (id: string, reply: { send(value: unknown): unknown }, run: () => Promise<unknown>) => {
+  const handle = async (
+    id: string,
+    reply: { send(value: unknown): unknown },
+    run: () => Promise<unknown>,
+  ) => {
     try { reply.send(okEnvelope(await run(), id)); }
-    catch (error) { reply.send(mapError(error, id)); }
+    catch (error) {
+      if (error instanceof AdmissionError) {
+        (reply as unknown as { code(status: number): { send(value: unknown): unknown } })
+          .code(error.status)
+          .send(errEnvelope(40301, error.reason, id));
+        return;
+      }
+      reply.send(mapError(error, id));
+    }
   };
   const add = (verb: keyof BotRoomRouteHost, route: Route) => { app[verb](route.path, route.options, route.handler); };
   add('get', defineRoute({ method: 'GET', path: '/bots', success: { data: z.array(botSummarySchema) }, tags: ['bots'] },
     (req, reply) => handle(req.id, reply, () => bots().list())));
   for (const action of ['enable', 'home'] as const) {
     add('post', defineRoute({ method: 'POST', path: `/bots/{id}/${action}`, params: botIdParamsSchema, success: { data: botSummarySchema }, tags: ['bots'] },
-      (req, reply) => handle(req.id, reply, () => action === 'enable' ? bots().enable(req.params.id) : bots().ensureHomeSession(req.params.id))));
+      (req, reply) => handle(req.id, reply, async () => {
+        if (peerAudience(req) !== undefined) {
+          await assertPeerPersonaHomeWorkspaceRegistered(core, req.params.id);
+        }
+        return action === 'enable' ? bots().enable(req.params.id) : bots().ensureHomeSession(req.params.id);
+      })));
   }
   add('patch', defineRoute({ method: 'PATCH', path: '/bots/{id}', params: botIdParamsSchema, body: botUpdateInputSchema, success: { data: botStateSchema }, tags: ['bots'] },
     (req, reply) => handle(req.id, reply, () => bots().update(req.params.id, req.body))));

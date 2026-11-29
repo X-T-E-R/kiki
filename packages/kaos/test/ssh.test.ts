@@ -8,6 +8,7 @@ import {
   KaosFileNotFoundError,
   KaosPermissionError,
   KaosSSHError,
+  quotePowerShellSingle,
   SSHKaos,
 } from '#/ssh';
 import type { StatResult } from '#/types';
@@ -740,15 +741,34 @@ describe('SSHKaos._buildExecCommand', () => {
     // Matches the behavior of plain exec() — no leading space, no KEY=...
     expect(build(['cmd', 'arg'], '/home/user', {})).toBe('cd /home/user && cmd arg');
   });
+
+  test('quotePowerShellSingle doubles ASCII and Unicode curly single quotes to block injection', () => {
+    expect(quotePowerShellSingle('Bob\u2019s Folder')).toBe("'Bob\u2019\u2019s Folder'");
+    expect(quotePowerShellSingle('a\u2018b\u2019c\u201Ad\u201Be\'f')).toBe(
+      "'a\u2018\u2018b\u2019\u2019c\u201A\u201Ad\u201B\u201Be''f'",
+    );
+    const buildWinScript = (SSHKaos as unknown as {
+      _buildWindowsScript: (script: string, cwd: string, env?: Record<string, string>) => string;
+    })._buildWindowsScript;
+    const buildWinExec = (SSHKaos as unknown as {
+      _buildWindowsExecCommand: (args: string[], cwd: string, env?: Record<string, string>) => string;
+    })._buildWindowsExecCommand;
+    const payload = 'Bob\u2019; Write-Output INJECTED; \u2018';
+    const scriptOut = buildWinScript('Write-Output ok', `C:\\Users\\${payload}`, { SAFE_ENV: payload });
+    expect(scriptOut).toContain(`Set-Location -LiteralPath 'C:\\Users\\Bob\u2019\u2019; Write-Output INJECTED; \u2018\u2018'`);
+    expect(scriptOut).toContain(`$env:SAFE_ENV='Bob\u2019\u2019; Write-Output INJECTED; \u2018\u2018'`);
+    const execOut = buildWinExec(['cmd.exe', '/c', payload], '');
+    expect(execOut).toContain(`'Bob\u2019\u2019; Write-Output INJECTED; \u2018\u2018'`);
+  });
 });
 
 describe.skipIf(process.platform !== 'win32')('Windows SSH script formatting', () => {
   const build = (SSHKaos as unknown as {
-    _buildWindowsScript: (script: string, cwd: string) => string;
+    _buildWindowsScript: (script: string, cwd: string, env?: Record<string, string>) => string;
   })._buildWindowsScript;
 
-  async function run(script: string, cwd = process.cwd()) {
-    const source = `$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); ${build(script, cwd)}`;
+  async function run(script: string, cwd = process.cwd(), env?: Record<string, string>) {
+    const source = `$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); ${build(script, cwd, env)}`;
     const child = spawn('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(source, 'utf16le').toString('base64')]);
     const result = new Promise<number | null>((resolve, reject) => {
       child.once('error', reject);
@@ -758,6 +778,22 @@ describe.skipIf(process.platform !== 'win32')('Windows SSH script formatting', (
     const [stdout, stderr, code] = await Promise.all([streamToBuffer(child.stdout), streamToBuffer(child.stderr), result]);
     return { stdout: stdout.toString('utf8'), stderr: stderr.toString('utf8'), code };
   }
+
+  it('prevents curly-quote PowerShell injection in env and args while preserving Bob’s Folder', async () => {
+    const injection = 'Bob\u2019; Write-Output INJECTED-FROM-ENV; \u2018';
+    const result = await run('[Console]::Out.Write($env:KIKI_TEST_CURLY)', process.cwd(), {
+      KIKI_TEST_CURLY: injection,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe(injection);
+    expect(result.stdout).not.toContain('\nINJECTED-FROM-ENV');
+
+    const folderResult = await run('[Console]::Out.Write($env:KIKI_TEST_FOLDER)', process.cwd(), {
+      KIKI_TEST_FOLDER: 'Bob\u2019s Folder',
+    });
+    expect(folderResult.code).toBe(0);
+    expect(folderResult.stdout).toBe('Bob\u2019s Folder');
+  });
 
   it.each(['\\', '/'])('renders PathInfo and subsequent pipeline text with %s cwd separators', async (separator) => {
     const cwd = process.cwd().replaceAll('\\', separator);

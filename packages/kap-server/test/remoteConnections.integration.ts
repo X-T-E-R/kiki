@@ -643,6 +643,97 @@ describe('directed remote admission and source broker (real isolated KAP)', () =
     expect(unregisteredSessionSlotSearch.status).toBe(403);
     expect(await unregisteredSessionSlotSearch.json()).toMatchObject({ code: 40101, msg: 'local_owner_required' });
 
+    const peerPutUnregisteredPersona = await fetch(`${endpoint(target)}/api/personas/peer-escape`, {
+      method: 'PUT',
+      headers: {
+        authorization: `Bearer ${claimed.peerToken}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        definition: {
+          id: 'peer-escape',
+          name: 'Peer Escape',
+          description: 'Peer escape test persona',
+          homeWorkspace: outside,
+        },
+      }),
+    });
+    expect(peerPutUnregisteredPersona.status).toBe(403);
+    expect(await peerPutUnregisteredPersona.json()).toMatchObject({ code: 40301, msg: 'peer_workspace_not_registered' });
+
+    const ownerPutUnregisteredPersona = await fetch(`${endpoint(target)}/api/personas/owner-outside`, {
+      method: 'PUT',
+      headers: {
+        authorization: `Bearer ${target.localOwnerToken}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        definition: {
+          id: 'owner-outside',
+          name: 'Owner Outside',
+          description: 'Owner outside workspace test persona',
+          homeWorkspace: outside,
+        },
+      }),
+    });
+    expect(ownerPutUnregisteredPersona.status).toBe(200);
+
+    const peerPersonaSession = await call(
+      target,
+      '/api/sessions',
+      { persona: 'owner-outside' },
+      claimed.peerToken,
+    );
+    expect(peerPersonaSession.status).toBe(403);
+    expect(await peerPersonaSession.json()).toMatchObject({ code: 40301, msg: 'peer_workspace_not_registered' });
+
+    const peerPersonaHome = await call(
+      target,
+      '/api/personas/owner-outside/home',
+      {},
+      claimed.peerToken,
+    );
+    expect(peerPersonaHome.status).toBe(403);
+    expect(await peerPersonaHome.json()).toMatchObject({ code: 40301, msg: 'peer_workspace_not_registered' });
+
+    const peerBotHome = await call(
+      target,
+      '/api/bots/owner-outside/home',
+      {},
+      claimed.peerToken,
+    );
+    expect(peerBotHome.status).toBe(403);
+    expect(await peerBotHome.json()).toMatchObject({ code: 40301, msg: 'peer_workspace_not_registered' });
+
+    const peerKlientBotHome = await call(
+      target,
+      '/api/klient/call',
+      {
+        procedure: { scope: 'core', service: 'botService', method: 'ensureHomeSession' },
+        params: ['owner-outside'],
+      },
+      claimed.peerToken,
+    );
+    expect(await peerKlientBotHome.json()).toMatchObject({ code: 40301, msg: 'peer_workspace_not_registered' });
+
+    const peerPutRegisteredPersona = await fetch(`${endpoint(target)}/api/personas/peer-registered`, {
+      method: 'PUT',
+      headers: {
+        authorization: `Bearer ${claimed.peerToken}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        definition: {
+          id: 'peer-registered',
+          name: 'Peer Registered',
+          description: 'Peer registered workspace test persona',
+          homeWorkspace: workspace,
+        },
+      }),
+    });
+    expect(peerPutRegisteredPersona.status).toBe(200);
+    expect((await peerPutRegisteredPersona.json() as { code: number }).code).toBe(0);
+
     const registeredPeerCreate = await call(
       target,
       '/api/sessions',

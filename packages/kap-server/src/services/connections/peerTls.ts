@@ -2,7 +2,7 @@ import { Agent, request } from 'node:https';
 import type { ClientRequest } from 'node:http';
 import { connect as connectNetSocket, isIP } from 'node:net';
 import { connect, type ConnectionOptions, type TLSSocket } from 'node:tls';
-import { Readable } from 'node:stream';
+import { Readable, Transform } from 'node:stream';
 import { createBrotliDecompress, createGunzip, createInflate, createZstdDecompress } from 'node:zlib';
 import {
   RELAY_WS_SUBPROTOCOL,
@@ -32,6 +32,10 @@ const SWITCH_ROUNDS_AFTER_NETWORK_CHANGE = 1;
 const NETWORK_CHANGE_WINDOW_MS = 30_000;
 const DRAIN_IDLE_MS = 10_000;
 const DRAIN_POLL_MS = 250;
+const DEFAULT_REUSED_SOCKET_HEADERS_TIMEOUT_MS = 5_000;
+const MIN_REUSED_SOCKET_HEADERS_TIMEOUT_MS = 4_000;
+const MAX_REUSED_SOCKET_HEADERS_TIMEOUT_MS = 10_000;
+const DEFAULT_MAX_DECOMPRESSED_RESPONSE_BYTES = 128 * 1024 * 1024;
 const REQUEST_SIGNAL = Symbol('kiki.peerTls.requestSignal');
 
 export interface PinnedCandidateRoutes {
@@ -1509,6 +1513,7 @@ export interface PeerFetchInit extends RequestInit {
   readonly idempotentRetry?: boolean;
   readonly candidates?: PinnedCandidateRoutes;
   readonly headersTimeoutMs?: number;
+  readonly maxDecompressedBytes?: number;
   readonly p2pDialer?: P2pIceDialer;
 }
 
@@ -1521,14 +1526,41 @@ function isReplayableBody(body: RequestInit['body']): boolean {
   return body === undefined || body === null || typeof body === 'string' || Buffer.isBuffer(body) || body instanceof Uint8Array;
 }
 
-function createResponseDecompressor(encoding: string | null): Readable & NodeJS.WritableStream | undefined {
+function createResponseDecompressor(
+  encoding: string | null,
+  maxOutputLength: number,
+): Readable & NodeJS.WritableStream | undefined {
   if (encoding === null) return undefined;
   const normalized = encoding.trim().toLowerCase();
-  if (normalized === 'zstd') return createZstdDecompress();
-  if (normalized === 'br') return createBrotliDecompress();
-  if (normalized === 'gzip' || normalized === 'x-gzip') return createGunzip();
-  if (normalized === 'deflate') return createInflate();
+  const options = { maxOutputLength };
+  if (normalized === 'zstd') return createZstdDecompress(options);
+  if (normalized === 'br') return createBrotliDecompress(options);
+  if (normalized === 'gzip' || normalized === 'x-gzip') return createGunzip(options);
+  if (normalized === 'deflate') return createInflate(options);
   return undefined;
+}
+
+function createByteLimitTransform(maxBytes: number): Transform {
+  let seen = 0;
+  return new Transform({
+    transform(chunk, _encoding, callback) {
+      const size = Buffer.isBuffer(chunk) ? chunk.byteLength : Buffer.byteLength(String(chunk));
+      seen += size;
+      if (seen > maxBytes) {
+        callback(new RangeError(`Decompressed peer response exceeded ${maxBytes} bytes`));
+        return;
+      }
+      callback(null, chunk);
+    },
+  });
+}
+
+function resolveReusedSocketHeadersTimeoutMs(routeCacheKey?: string): number {
+  const rttMs = routeCacheKey === undefined ? undefined : observedPaths.get(routeCacheKey)?.rttMs;
+  if (rttMs !== undefined && Number.isFinite(rttMs) && rttMs > 0) {
+    return Math.max(MIN_REUSED_SOCKET_HEADERS_TIMEOUT_MS, Math.min(MAX_REUSED_SOCKET_HEADERS_TIMEOUT_MS, Math.round(rttMs * 3)));
+  }
+  return DEFAULT_REUSED_SOCKET_HEADERS_TIMEOUT_MS;
 }
 
 function dispatchPinnedRequest(
@@ -1536,19 +1568,30 @@ function dispatchPinnedRequest(
   init: PeerFetchInit,
   agent: Agent,
   routeCacheKey?: string,
-): Promise<{ response: Response } | { retryableReusedError: Error }> {
-  return new Promise((resolve, reject) => {
+): Promise<{ response: Response } | { retryableReusedError: Error } | { error: unknown; evictPool: boolean }> {
+  return new Promise((resolve) => {
     const callerSignal = init.signal ?? undefined;
     if (callerSignal?.aborted) {
-      reject(callerSignal.reason instanceof Error ? callerSignal.reason : new Error('Request aborted'));
+      resolve({
+        error: callerSignal.reason instanceof Error ? callerSignal.reason : new Error('Request aborted'),
+        evictPool: false,
+      });
       return;
     }
     const requestStartedAt = performance.now();
     let responded = false;
     let settled = false;
     let headersTimer: ReturnType<typeof setTimeout> | undefined;
-    const handshakeController = callerSignal === undefined && init.headersTimeoutMs === undefined ? undefined : new AbortController();
-    const finish = (outcome: { response: Response } | { retryableReusedError: Error } | { error: unknown }) => {
+    const canIdempotentRetry = (init.idempotentRetry === true || isIdempotentHttpMethod(init.method))
+      && isReplayableBody(init.body);
+    const effectiveHeadersTimeoutMs = init.headersTimeoutMs !== undefined && init.headersTimeoutMs > 0
+      ? init.headersTimeoutMs
+      : canIdempotentRetry
+        ? resolveReusedSocketHeadersTimeoutMs(routeCacheKey)
+        : undefined;
+    const reusedOnlyHeadersTimeout = init.headersTimeoutMs === undefined && effectiveHeadersTimeoutMs !== undefined;
+    const handshakeController = callerSignal === undefined && effectiveHeadersTimeoutMs === undefined ? undefined : new AbortController();
+    const finish = (outcome: { response: Response } | { retryableReusedError: Error } | { error: unknown; evictPool: boolean }) => {
       if (settled) return;
       settled = true;
       if (headersTimer !== undefined) {
@@ -1556,8 +1599,7 @@ function dispatchPinnedRequest(
         headersTimer = undefined;
       }
       callerSignal?.removeEventListener('abort', onCallerAbort);
-      if ('error' in outcome) reject(outcome.error);
-      else resolve(outcome);
+      resolve(outcome);
     };
     const outboundHeaders = new Headers(init.headers);
     if (!outboundHeaders.has('accept-encoding') && !outboundHeaders.has('range')) {
@@ -1572,6 +1614,12 @@ function dispatchPinnedRequest(
         [REQUEST_SIGNAL]: handshakeController?.signal,
       } as Parameters<typeof request>[1],
       (res) => {
+        if (callerSignal?.aborted) {
+          const reason = callerSignal.reason instanceof Error ? callerSignal.reason : new Error('Request aborted');
+          res.destroy(reason);
+          finish({ error: reason, evictPool: false });
+          return;
+        }
         responded = true;
         if (headersTimer !== undefined) {
           clearTimeout(headersTimer);
@@ -1591,17 +1639,59 @@ function dispatchPinnedRequest(
         const noBody = [204, 205, 304].includes(res.statusCode!) || init.method === 'HEAD';
         let responseStream: ReadableStream<Uint8Array> | null = null;
         if (!noBody) {
-          const decompressor = createResponseDecompressor(headers.get('content-encoding'));
+          const maxDecompressedBytes = init.maxDecompressedBytes ?? DEFAULT_MAX_DECOMPRESSED_RESPONSE_BYTES;
+          const decompressor = createResponseDecompressor(headers.get('content-encoding'), maxDecompressedBytes);
+          let bodySource: Readable;
+          let limiter: Transform | undefined;
           if (decompressor !== undefined) {
             headers.delete('content-encoding');
             headers.delete('content-length');
-            res.on('error', (streamErr) => { decompressor.destroy(streamErr); });
-            decompressor.on('close', () => { if (!res.destroyed) res.destroy(); });
-            res.pipe(decompressor);
-            responseStream = Readable.toWeb(decompressor) as ReadableStream<Uint8Array>;
+            limiter = createByteLimitTransform(maxDecompressedBytes);
+            res.on('error', (streamErr) => {
+              decompressor.destroy(streamErr);
+              limiter?.destroy(streamErr);
+            });
+            decompressor.on('error', (streamErr) => {
+              limiter?.destroy(streamErr);
+              if (!res.destroyed) res.destroy(streamErr);
+            });
+            limiter.on('error', (streamErr) => {
+              if (!decompressor.destroyed) decompressor.destroy(streamErr);
+              if (!res.destroyed) res.destroy(streamErr);
+            });
+            limiter.on('close', () => {
+              if (!decompressor.destroyed) decompressor.destroy();
+              if (!res.destroyed) res.destroy();
+            });
+            decompressor.on('close', () => {
+              if (!res.destroyed) res.destroy();
+            });
+            res.pipe(decompressor).pipe(limiter);
+            bodySource = limiter;
           } else {
-            responseStream = Readable.toWeb(res) as ReadableStream<Uint8Array>;
+            bodySource = res;
           }
+          if (callerSignal !== undefined) {
+            const onBodyAbort = () => {
+              const reason = callerSignal.reason instanceof Error
+                ? callerSignal.reason
+                : new DOMException('Request aborted', 'AbortError');
+              if (limiter !== undefined && !limiter.destroyed) limiter.destroy(reason);
+              if (decompressor !== undefined && !decompressor.destroyed) decompressor.destroy(reason);
+              if (!res.destroyed) res.destroy(reason);
+            };
+            const detachBodyAbort = () => {
+              callerSignal.removeEventListener('abort', onBodyAbort);
+            };
+            callerSignal.addEventListener('abort', onBodyAbort, { once: true });
+            res.once('end', detachBodyAbort);
+            res.once('close', detachBodyAbort);
+            if (bodySource !== res) {
+              bodySource.once('close', detachBodyAbort);
+              bodySource.once('error', detachBodyAbort);
+            }
+          }
+          responseStream = Readable.toWeb(bodySource) as ReadableStream<Uint8Array>;
         }
         finish({
           response: new Response(
@@ -1611,33 +1701,46 @@ function dispatchPinnedRequest(
         });
       },
     );
-    if (init.headersTimeoutMs !== undefined && init.headersTimeoutMs > 0) {
+    if (effectiveHeadersTimeoutMs !== undefined && effectiveHeadersTimeoutMs > 0) {
       headersTimer = setTimeout(() => {
         if (responded || settled) return;
+        if (reusedOnlyHeadersTimeout && !req.reusedSocket) return;
         const timeoutErr = new DOMException('The operation was aborted due to timeout', 'TimeoutError');
         handshakeController?.abort(timeoutErr);
         const canRetryStaleSocket = req.reusedSocket
           && !callerSignal?.aborted
-          && (init.idempotentRetry === true || isIdempotentHttpMethod(init.method))
-          && isReplayableBody(init.body);
+          && canIdempotentRetry;
         req.destroy(timeoutErr);
         if (canRetryStaleSocket) {
           finish({ retryableReusedError: timeoutErr });
           return;
         }
-        finish({ error: timeoutErr });
-      }, init.headersTimeoutMs);
+        finish({ error: timeoutErr, evictPool: req.reusedSocket });
+      }, effectiveHeadersTimeoutMs);
       headersTimer.unref?.();
     }
     const onCallerAbort = () => {
       const reason = callerSignal?.reason instanceof Error ? callerSignal.reason : new Error('Request aborted');
+      const isTimeoutAbort = reason.name === 'TimeoutError';
       handshakeController?.abort(reason);
       req.destroy(reason);
-      finish({ error: reason });
+      finish({ error: reason, evictPool: !responded && req.reusedSocket && isTimeoutAbort });
     };
+    req.on('timeout', () => {
+      if (responded || settled) return;
+      const timeoutErr = new DOMException('The socket timed out before response headers arrived', 'TimeoutError');
+      handshakeController?.abort(timeoutErr);
+      req.destroy(timeoutErr);
+      if (req.reusedSocket && !callerSignal?.aborted && canIdempotentRetry) {
+        finish({ retryableReusedError: timeoutErr });
+        return;
+      }
+      finish({ error: timeoutErr, evictPool: req.reusedSocket });
+    });
     req.on('error', (error) => {
       if (callerSignal?.aborted) {
-        finish({ error: callerSignal.reason instanceof Error ? callerSignal.reason : error });
+        const reason = callerSignal.reason instanceof Error ? callerSignal.reason : error;
+        finish({ error: reason, evictPool: !responded && req.reusedSocket && reason.name === 'TimeoutError' });
         return;
       }
       const isStaleSocketTimeout = error.name === 'TimeoutError'
@@ -1645,14 +1748,13 @@ function dispatchPinnedRequest(
       if (
         !responded
         && req.reusedSocket
-        && (init.idempotentRetry === true || isIdempotentHttpMethod(init.method))
-        && isReplayableBody(init.body)
+        && canIdempotentRetry
         && (isRetryableTransportError(error) || isStaleSocketTimeout)
       ) {
         finish({ retryableReusedError: error });
         return;
       }
-      finish({ error });
+      finish({ error, evictPool: !responded && req.reusedSocket && isStaleSocketTimeout });
     });
     callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
     if (init.body === undefined || init.body === null) req.end();
@@ -1668,7 +1770,7 @@ function dispatchPinnedRequest(
 
 export async function peerFetch(url: string | URL, init: PeerFetchInit = {}, fingerprint?: string, observed?: (fingerprint: string) => void): Promise<Response> {
   requirePinnedTls(url, fingerprint);
-  const { idempotentRetry: _idempotentRetry, candidates, headersTimeoutMs: _headersTimeoutMs, p2pDialer, ...requestInit } = init;
+  const { idempotentRetry: _idempotentRetry, candidates, headersTimeoutMs: _headersTimeoutMs, maxDecompressedBytes: _maxDecompressedBytes, p2pDialer, ...requestInit } = init;
   if (fingerprint === undefined && observed === undefined && candidates === undefined && p2pDialer === undefined) {
     return fetch(url, { ...requestInit, redirect: 'error' });
   }
@@ -1679,12 +1781,20 @@ export async function peerFetch(url: string | URL, init: PeerFetchInit = {}, fin
     : pinnedAgent(fingerprint, observed, requestInit.signal ?? undefined, candidates, p2pDialer);
   const first = await dispatchPinnedRequest(url, init, agent, routeCacheKey);
   if ('response' in first) return first.response;
+  if ('error' in first) {
+    if (first.evictPool) evictPinnedAgent(url, fingerprint);
+    throw first.error;
+  }
   evictPinnedAgent(url, fingerprint);
   const retryAgent = usePool
     ? pooledPinnedAgent(url, fingerprint)
     : pinnedAgent(fingerprint, observed, requestInit.signal ?? undefined, candidates, p2pDialer);
   const second = await dispatchPinnedRequest(url, init, retryAgent, routeCacheKey);
   if ('response' in second) return second.response;
+  if ('error' in second) {
+    if (second.evictPool) evictPinnedAgent(url, fingerprint);
+    throw second.error;
+  }
   throw second.retryableReusedError;
 }
 

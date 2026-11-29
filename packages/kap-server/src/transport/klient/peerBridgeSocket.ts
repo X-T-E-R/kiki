@@ -30,12 +30,18 @@ export interface PeerBridgeLimitsOptions {
   readonly maxReadResponseBytes?: number;
   /** Environment bag used when explicit overrides are omitted. Defaults to `process.env`. */
   readonly env?: NodeJS.ProcessEnv;
+  /** Optional socket liveness predicate used by `PeerBridgeRegistry.select` to skip half-closed/dead sockets. */
+  readonly isAlive?: () => boolean;
+  /** Optional callback invoked after a valid `bridge_attach` completes so the transport can size its payload ceiling. */
+  readonly onAttached?: (maxSingleFrameBytes: number) => void;
 }
 
 export const DEFAULT_PEER_BRIDGE_CHUNK_BYTES = 64 * 1024;
 export const DEFAULT_PEER_BRIDGE_MAX_RESPONSE_MB = 16;
 export const PEER_BRIDGE_LIST_MAX_RESPONSE_BYTES = 1024 * 1024;
 export const PEER_BRIDGE_READ_MAX_RESPONSE_BYTES = 128 * 1024 * 1024;
+export const PEER_BRIDGE_MAX_SINGLE_FRAME_BYTES = 16 * 1024 * 1024;
+export const PEER_BRIDGE_ATTACHED_MAX_PAYLOAD_BYTES = 24 * 1024 * 1024;
 
 const MAX_CHUNKS_PER_RESPONSE = 65_536;
 
@@ -231,6 +237,8 @@ export class PeerBridgeConnection {
   private readonly pending = new Map<string, PendingForward>();
   private readonly maxToolsCallBytes: number;
   private readonly maxReadBytes: number;
+  private readonly isAlive?: () => boolean;
+  private readonly onAttached?: (maxSingleFrameBytes: number) => void;
   private closed = false;
 
   constructor(
@@ -241,6 +249,8 @@ export class PeerBridgeConnection {
   ) {
     this.maxToolsCallBytes = resolvePeerBridgeMaxToolsCallBytes(limits);
     this.maxReadBytes = resolvePeerBridgeMaxReadBytes(limits);
+    this.isAlive = limits.isAlive;
+    this.onAttached = limits.onAttached;
   }
 
   get advertisement(): PeerBridgeAdvertisement | undefined {
@@ -249,6 +259,7 @@ export class PeerBridgeConnection {
 
   isAttached(operation?: PeerBridgeOperation): boolean {
     if (this.closed || this.attachedOperations === undefined) return false;
+    if (this.isAlive !== undefined && !this.isAlive()) return false;
     return operation === undefined || this.attachedOperations.has(operation);
   }
 
@@ -358,6 +369,7 @@ export class PeerBridgeConnection {
         : undefined;
     this.attachedOperations = new Set(operations);
     this.peerCapabilities = new Set(negotiatedCaps);
+    this.onAttached?.(PEER_BRIDGE_ATTACHED_MAX_PAYLOAD_BYTES);
     this.registry.register(this);
     if (id !== '') {
       this.send({
@@ -380,7 +392,11 @@ export class PeerBridgeConnection {
     const entry = this.pending.get(id);
     if (entry === undefined) return;
     const rawSize = Buffer.byteLength(JSON.stringify(frame.data ?? null), 'utf8');
-    if (rawSize > maxResponseBytes(entry.operation, this.maxToolsCallBytes, this.maxReadBytes)) {
+    const singleFrameLimit = Math.min(
+      maxResponseBytes(entry.operation, this.maxToolsCallBytes, this.maxReadBytes),
+      PEER_BRIDGE_MAX_SINGLE_FRAME_BYTES,
+    );
+    if (rawSize > singleFrameLimit) {
       entry.settle({ error: new AdmissionError(502, 'bridge_response_too_large') });
       return;
     }

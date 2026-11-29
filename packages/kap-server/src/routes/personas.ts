@@ -35,7 +35,6 @@ import {
   IBootstrapService,
   ISessionIndex,
   IWorkspacePersistence,
-  IWorkspaceService,
   type Scope,
   type SessionSummary,
 } from '@kiki/agent-core-v2';
@@ -50,6 +49,9 @@ import { withReplyCloseSignal } from '../procedures/requestSignal';
 import { toAttentionCursor } from '../transport/ws/v1/sessionEventJournal';
 import { resolveSessionPersonaId } from './sessionPersona';
 import { resolveSessionFacts, toWireSession } from './sessions';
+import { AdmissionError } from '../services/connections/admission';
+import { peerAudience } from '../services/connections/audience';
+import { assertPeerPersonaHomeWorkspaceRegistered, resolvePeerHomeWorkspace } from '../services/connections/peerWorkspace';
 
 const PERSONA_SESSION_HEADS_MAX_SCAN = 20_000;
 const PERSONA_SESSION_HEADS_CONCURRENCY = 12;
@@ -270,6 +272,9 @@ export function registerPersonasRoutes(app: PersonasRouteHost, core: Scope, broa
     description: 'Ensure a persona daily chat without enabling automatic capabilities', tags: ['personas'], operationId: 'ensurePersonaHome',
   }, async (req, reply) => {
     try {
+      if (peerAudience(req) !== undefined) {
+        await assertPeerPersonaHomeWorkspaceRegistered(core, req.params.id);
+      }
       const home = await core.accessor.get(IBotService).ensureHomeSession(req.params.id);
       reply.send(okEnvelope({ homeSessionId: home.homeSessionId }, req.id));
     } catch (error) { sendPersonaError(reply as unknown as PersonaReply, req.id, error); }
@@ -449,8 +454,11 @@ export function registerPersonasRoutes(app: PersonasRouteHost, core: Scope, broa
       return;
     }
     try {
-      const configured = req.body.definition.homeWorkspace;
-      const homeWorkspace = configured === undefined ? undefined : (await core.accessor.get(IWorkspaceService).get(configured))?.root ?? configured;
+      const homeWorkspace = await resolvePeerHomeWorkspace(
+        core,
+        req.body.definition.homeWorkspace,
+        peerAudience(req) !== undefined,
+      );
       const snapshot = await core.accessor.get(IPersonaStore).put({
         ...req.body.definition,
         homeWorkspace,
@@ -664,6 +672,10 @@ function toWireImportPreview(preview: PersonaImportPreview) {
 }
 
 function sendPersonaError(reply: PersonaReply, requestId: string, error: unknown): void {
+  if (error instanceof AdmissionError) {
+    reply.code(error.status).send(errEnvelope(40301, error.reason, requestId));
+    return;
+  }
   const code = personaErrorCode(error);
   const message = error instanceof Error ? error.message : 'persona request failed';
   if (code === ErrorCode.FILE_TOO_LARGE) {

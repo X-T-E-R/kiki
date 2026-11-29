@@ -71,7 +71,7 @@ import {
   createKimiDefaultHeaders,
   type KimiHostIdentity,
 } from '@kiki/oauth';
-import { createAsyncApiDocument, CONNECTION_PROTOCOL, peerBridgeAttachPayloadSchema, type ExternalDelegationState } from '@kiki/protocol';
+import { createAsyncApiDocument, CONNECTION_PROTOCOL, type ExternalDelegationState } from '@kiki/protocol';
 import { readBoundedJsonBody } from '@kiki/klient/transports/http/bounded-body';
 import Fastify, { type FastifyInstance } from 'fastify';
 
@@ -805,7 +805,7 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
       try {
         if (peerRequests.has(request.raw)) throw new AdmissionError(401, 'web_session_required');
         const principal = web.authenticate(request.raw);
-        const path = decodeURIComponent(request.url.split('?', 1)[0]!);
+        const path = decodeURIComponent(request.url.split(/[?#]/, 1)[0]!);
         if (!isWebPathAllowed(request.method, path) || /^\/api\/local-homes(?:\/|$)/.test(path)) throw new AdmissionError(403, 'local_owner_required');
         setWebPrincipal(request, principal); setWebPrincipal(request.raw, principal);
         reply.header('set-cookie', web.refreshCookie(request.raw));
@@ -818,7 +818,7 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
       }
     },
     authorizeRequest: async (token, request, reply) => {
-      const path = decodeURIComponent(request.url.split('?', 1)[0]!);
+      const path = decodeURIComponent(request.url.split(/[?#]/, 1)[0]!);
       if (isExternalClientToolRequest(request.method, path)) return authorizeExternalClientToolRequest(externalClients, token, request, reply);
       if (isSpaceThreadBridgeDataRequest(request)) {
         if (threadBridge === undefined) { await reply.code(503).send({ code: 40101, msg: 'bridge_unavailable' }); return false; }
@@ -847,7 +847,7 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
   app.addHook('onRequest', async (request, reply) => {
     if (sessionAccessToken(request) !== undefined) return;
     let path: string;
-    try { path = decodeURIComponent(request.url.split('?', 1)[0]!); } catch { return authHook(request, reply); }
+    try { path = decodeURIComponent(request.url.split(/[?#]/, 1)[0]!); } catch { return authHook(request, reply); }
     if (request.method === 'POST' && path === '/api/remote-connections/pair/claim') {
       reply.header('cache-control', 'no-store');
       return;
@@ -1457,19 +1457,6 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
     peerBridgeRegistry,
     env: opts.env,
   });
-  wssKlient.peerServer.on('connection', (socket) => {
-    socket.on('message', (raw) => {
-      const text = typeof raw === 'string' ? raw : Buffer.isBuffer(raw) ? raw.toString('utf8') : Array.isArray(raw) ? Buffer.concat(raw).toString('utf8') : Buffer.from(raw).toString('utf8');
-      if (text.length > 2048 || !text.includes('"bridge_attach"')) return;
-      try {
-        const frame = JSON.parse(text) as { type?: unknown; data?: unknown };
-        if (frame.type === 'bridge_attach' && peerBridgeAttachPayloadSchema.safeParse(frame.data ?? {}).success) {
-          const receiver = (socket as unknown as { _receiver?: { _maxPayload?: number } })._receiver;
-          if (receiver !== undefined) receiver._maxPayload = 24 * 1024 * 1024;
-        }
-      } catch {}
-    });
-  });
   closePeerBridgeSockets = async () => {
     const sockets = [...wssKlient.peerServer.clients].filter((socket) => socket.readyState === socket.OPEN);
     if (sockets.length === 0) return;
@@ -1529,10 +1516,12 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
       throw new MeshPeerUnavailableError(404, 'peer_not_found', peerId, `Peer '${peerId}' not found`);
     }
     const lease = remoteConnections.lease(record.id);
+    const bodyDeadlineMs = operation === 'syncDeviceKey' || operation === 'syncCredentialsMerge' ? 30_000 : 120_000;
+    const callSignal = AbortSignal.any([lease.signal, AbortSignal.timeout(bodyDeadlineMs)]);
     try {
-      const response = await remoteConnections.forward(record.id, { operation, body }, lease.signal);
+      const response = await remoteConnections.forward(record.id, { operation, body }, callSignal);
       const limitBytes = operation === 'syncFilesExport' || operation === 'syncFilesImport' ? 96 * 1024 * 1024 : 64 * 1024 * 1024;
-      const parsed = (await readBoundedJsonBody(response, limitBytes, lease.signal).catch(() => ({}))) as {
+      const parsed = (await readBoundedJsonBody(response, limitBytes, callSignal).catch(() => ({}))) as {
         readonly code?: number;
         readonly msg?: string;
         readonly data?: T;
@@ -1786,6 +1775,12 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
       const mainAgent = live.accessor.get(IAgentLifecycleService).get(MAIN_AGENT_ID);
       const permissionMode = mainAgent?.accessor.get(IAgentPermissionModeService).mode ?? 'auto';
       return { permissionMode, approvalService };
+    },
+    resolveTargetPermissionMode: () => {
+      const configured = core.accessor.get(IConfigService).get<string>('defaultPermissionMode');
+      return configured === 'manual' || configured === 'review' || configured === 'auto' || configured === 'yolo'
+        ? configured
+        : 'auto';
     },
   });
   meshServiceRef = meshService;
@@ -2205,7 +2200,7 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
         };
       },
       localGuiForward: async (req) => {
-        let pathname = req.path.split('?', 1)[0] ?? '';
+        let pathname = req.path.split(/[?#]/, 1)[0] ?? '';
         try { pathname = decodeURIComponent(pathname); } catch {
           return { status: 403, envelope: { code: 40101, msg: 'local_owner_required', data: null } };
         }

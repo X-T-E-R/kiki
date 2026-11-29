@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import { once } from 'node:events';
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -90,6 +90,29 @@ describe('shared daemon Web access', () => {
     expect((await fetch(browser.origin + '/api/meta', { headers: { cookie: browser.cookie } })).status).toBe(200);
     expect((await fetch(browser.origin + '/api/web-access', { headers: { cookie: browser.cookie } })).status).toBe(403);
     expect((await fetch(browser.origin + '/api/debug/channels', { headers: { cookie: browser.cookie } })).status).toBe(403);
+    const rawOrigin = new URL(browser.origin);
+    const sendRawPath = (method: string, rawPath: string): Promise<{ status: number; body: string }> => new Promise((resolve, reject) => {
+      const req = httpRequest({
+        hostname: rawOrigin.hostname,
+        port: Number(rawOrigin.port),
+        method,
+        path: rawPath,
+        headers: { host: rawOrigin.host, origin: browser.origin, cookie: browser.cookie },
+      }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => { chunks.push(chunk); });
+        res.on('end', () => { resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }); });
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    const rawShutdown = await sendRawPath('POST', '/api/shutdown#x');
+    expect(rawShutdown.status).toBe(403);
+    expect(rawShutdown.body).toContain('local_owner_required');
+    const rawThreadBridges = await sendRawPath('GET', '/api/thread-bridges#x');
+    expect(rawThreadBridges.status).toBe(403);
+    expect(rawThreadBridges.body).toContain('local_owner_required');
+    expect((await fetch(browser.origin + '/api/meta', { headers: { cookie: browser.cookie } })).status).toBe(200);
     const bare = await fetch(base + '/api/web-access', { headers: { authorization: `Bearer ${server.authTokenService.getToken()}` } }); expect(bare.status).toBeGreaterThanOrEqual(400);
   });
   it('preserves native bearer and approved-peer admission on the extra carrier without granting Web control', async () => {

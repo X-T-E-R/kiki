@@ -34,7 +34,7 @@ export function isLoopbackLocalHomeMediaPreviewRequest(
   if (req.method !== 'GET' && req.method !== 'HEAD') return false;
   if (!isLoopbackPreviewClient(req)) return false;
   const rawUrl = req.raw?.url ?? req.url ?? '';
-  const rawPath = rawUrl.split('?', 1)[0] ?? '';
+  const rawPath = rawUrl.split(/[?#]/, 1)[0] ?? '';
   const match = LOCAL_HOME_MEDIA_PREVIEW_URL_RE.exec(rawPath);
   if (match === null || match[1] === undefined) return false;
   try {
@@ -144,7 +144,7 @@ function isColdTransportError(error: unknown): boolean {
 }
 
 function parseForwardSubpath(wildcard: string, rawUrl: string | undefined): string {
-  const rawPath = rawUrl === undefined ? '' : rawUrl.split('?', 1)[0] ?? '';
+  const rawPath = rawUrl === undefined ? '' : rawUrl.split(/[?#]/, 1)[0] ?? '';
   const rawMatch = /^\/api\/local-homes\/[^/]+\/(.*)$/.exec(rawPath);
   const candidate = rawMatch !== null && rawMatch[1] !== undefined ? rawMatch[1] : wildcard;
   for (const input of [candidate, wildcard]) {
@@ -241,7 +241,7 @@ async function forwardLocalHomeUpstream(
       signal: controller.signal,
     };
     if (hasRequestBody(req)) {
-      init.body = Readable.toWeb(req.raw) as unknown as BodyInit;
+      init.body = Readable.toWeb(req.raw) as unknown as RequestInit['body'];
       init.duplex = 'half';
     }
     const upstream = await fetch(upstreamUrl, init);

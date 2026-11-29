@@ -79,6 +79,11 @@ const DEFAULT_FORWARD_TIMEOUT_MS = 30_000;
 const SPACE_SUMMARY_FORWARD_TIMEOUT_MS = 10_000;
 const PROVE_PEER_TIMEOUT_MS = 10_000;
 const PROCEDURE_BATCH_HEADERS_TIMEOUT_MS = 12_000;
+const MESH_INBOUND_FORWARD_TIMEOUT_MS = 120_000;
+const SYNC_FORWARD_TIMEOUT_MS = 120_000;
+const SYNC_STREAM_FORWARD_TIMEOUT_MS = 300_000;
+const SUMMARY_HEALTHY_CONCURRENCY = 4;
+const SUMMARY_RECOVERY_CONCURRENCY = 2;
 const DEGRADED_RTT_MS = 1_000;
 const DEGRADED_BASELINE_MIN_MS = 250;
 const DEGRADED_BASELINE_MULTIPLIER = 3;
@@ -110,17 +115,22 @@ const UNTIMED_FORWARD_OPERATIONS: ReadonlySet<ConnectionOperation> = new Set([
   'documentPreviewAsset',
   'htmlPreviewResource',
   'appearanceAsset',
-  'syncBundleExport',
-  'syncBundleImport',
-  'syncFilesExport',
-  'syncFilesImport',
-  'syncSessionsExportStream',
-  'syncSessionsImportStream',
-  'meshInboundExecute',
 ]);
 
 function forwardTimeoutMs(operation: ConnectionOperation): number | undefined {
   if (operation === 'spaceSummary') return SPACE_SUMMARY_FORWARD_TIMEOUT_MS;
+  if (operation === 'meshInboundExecute') return MESH_INBOUND_FORWARD_TIMEOUT_MS;
+  if (
+    operation === 'syncBundleExport'
+    || operation === 'syncBundleImport'
+    || operation === 'syncFilesExport'
+    || operation === 'syncFilesImport'
+  ) {
+    return SYNC_FORWARD_TIMEOUT_MS;
+  }
+  if (operation === 'syncSessionsExportStream' || operation === 'syncSessionsImportStream') {
+    return SYNC_STREAM_FORWARD_TIMEOUT_MS;
+  }
   if (UNTIMED_FORWARD_OPERATIONS.has(operation)) return undefined;
   return DEFAULT_FORWARD_TIMEOUT_MS;
 }
@@ -298,7 +308,9 @@ export class RemoteConnectionManager {
   private netDebounceFirstAt = 0;
   private lastWakeTickMonotonic = 0;
   private lastNetIfFingerprint = '';
-  private summaryPolling = false;
+  private readonly inflightSummaryIds = new Set<string>();
+  private inflightHealthySummaries = 0;
+  private inflightRecoverySummaries = 0;
   private stopped = false;
   private lastDiskPersistAt = 0;
   private summaryRevision = 0;
@@ -618,67 +630,101 @@ export class RemoteConnectionManager {
     poll();
   }
   async pollSummaries(): Promise<void> {
-    if (this.stopped || this.summaryPolling) return;
-    this.summaryPolling = true;
-    try {
-      const now = Date.now();
-      const due = this.records
-        .filter((r) => {
-          if (!r.enabled || !r.purposes.includes('gui') || !r.backgroundSummary) return false;
-          if (r.state === 'authentication_required' || r.state === 'identity_changed' || r.state === 'disabled') return false;
-          if (isHealthyState(r.state)) {
-            return now - (this.lastSummaryAttempt.get(r.id) ?? 0) >= 5_000;
-          }
-          if (r.nextRetryAt !== undefined) return now >= r.nextRetryAt;
+    if (this.stopped) return;
+    const now = Date.now();
+    const due = this.records
+      .filter((r) => {
+        if (this.inflightSummaryIds.has(r.id)) return false;
+        if (!r.enabled || !r.purposes.includes('gui') || !r.backgroundSummary) return false;
+        if (r.state === 'authentication_required' || r.state === 'identity_changed' || r.state === 'disabled') return false;
+        if (isHealthyState(r.state)) {
           return now - (this.lastSummaryAttempt.get(r.id) ?? 0) >= 5_000;
-        })
-        .sort((a, b) => {
-          const rank = (s: RemoteConnection['state']) => isHealthyState(s) ? 0 : s === 'reconnecting' ? 1 : 2;
-          return rank(a.state) - rank(b.state);
-        });
-      for (let offset = 0; offset < due.length && !this.stopped; offset += 3) {
-        await Promise.all(due.slice(offset, offset + 3).map(async (record) => {
-          if (!this.records.includes(record) || this.replacing.has(record.id)) return;
-          const epoch = this.credentialEpoch(record.id);
-          this.lastSummaryAttempt.set(record.id, Date.now());
-          let lease = this.summaryLeases.get(record.id);
-          if (lease === undefined || lease.signal.aborted) { lease = this.lease(record.id); this.summaryLeases.set(record.id, lease); }
-          let succeeded = false;
-          try {
-            const startedAt = performance.now();
-            const response = await this.forward(record.id, { operation: 'spaceSummary' }, lease.signal);
-            const envelope = await readBoundedJsonBody(response, 16_384) as { code: number; data: unknown };
-            if (envelope.code !== 0) throw new AdmissionError(502, 'summary_unavailable');
-            this.requireEpoch(record.id, epoch);
-            lease.signal.throwIfAborted();
-            const previousState = record.state;
-            const parsedSummary = spaceSummarySchema.parse(envelope.data);
-            const rttMs = Math.max(1, Math.round(performance.now() - startedAt));
-            record.rttMs = rttMs;
-            record.summary = { value: parsedSummary, lastSeen: Date.now(), stale: false };
-            this.summaryRevision += 1;
-            this.mergeAdvertisedEndpoints(record.id, {
-              directEndpoints: parsedSummary.directEndpoints,
-              relayEndpoints: parsedSummary.relayEndpoints,
-              bootEpoch: parsedSummary.bootEpoch,
-            });
-            this.notePeerSuccess(record.id, epoch, rttMs);
-            if (isHealthyState(previousState) && record.state === previousState) {
-              succeeded = true;
-            }
-          } catch (error) {
-            if (!lease.signal.aborted) this.recordTransportStrike(record.id, error, epoch);
-          }
-          if (succeeded && Date.now() - this.lastDiskPersistAt >= SUMMARY_PERSIST_INTERVAL_MS) {
-            try {
-              await this.persistSummariesIfDue();
-            } catch (error) {
-              this.logger?.warn({ connection_id: record.id, err: error }, 'failed to persist outbound connection summary');
-            }
-          }
-        }));
+        }
+        if (r.nextRetryAt !== undefined) return now >= r.nextRetryAt;
+        return now - (this.lastSummaryAttempt.get(r.id) ?? 0) >= 5_000;
+      });
+    const healthyQueue = due.filter((r) => isHealthyState(r.state));
+    const recoveryQueue = due
+      .filter((r) => !isHealthyState(r.state))
+      .sort((a, b) => (a.state === 'reconnecting' ? 0 : 1) - (b.state === 'reconnecting' ? 0 : 1));
+
+    const pollOne = async (record: RemoteConnection): Promise<void> => {
+      if (this.stopped || !this.records.includes(record) || this.replacing.has(record.id)) return;
+      const epoch = this.credentialEpoch(record.id);
+      this.lastSummaryAttempt.set(record.id, Date.now());
+      let lease = this.summaryLeases.get(record.id);
+      if (lease === undefined || lease.signal.aborted) {
+        lease = this.lease(record.id);
+        this.summaryLeases.set(record.id, lease);
       }
-    } finally { this.summaryPolling = false; }
+      let succeeded = false;
+      try {
+        const startedAt = performance.now();
+        const summaryDeadline = AbortSignal.any([lease.signal, AbortSignal.timeout(SPACE_SUMMARY_FORWARD_TIMEOUT_MS)]);
+        const response = await this.forward(record.id, { operation: 'spaceSummary' }, summaryDeadline);
+        const envelope = await readBoundedJsonBody(response, 16_384, summaryDeadline) as { code: number; data: unknown };
+        if (envelope.code !== 0) throw new AdmissionError(502, 'summary_unavailable');
+        this.requireEpoch(record.id, epoch);
+        lease.signal.throwIfAborted();
+        const previousState = record.state;
+        const parsedSummary = spaceSummarySchema.parse(envelope.data);
+        const rttMs = Math.max(1, Math.round(performance.now() - startedAt));
+        record.rttMs = rttMs;
+        record.summary = { value: parsedSummary, lastSeen: Date.now(), stale: false };
+        this.summaryRevision += 1;
+        this.mergeAdvertisedEndpoints(record.id, {
+          directEndpoints: parsedSummary.directEndpoints,
+          relayEndpoints: parsedSummary.relayEndpoints,
+          bootEpoch: parsedSummary.bootEpoch,
+        });
+        this.notePeerSuccess(record.id, epoch, rttMs);
+        if (isHealthyState(previousState) && record.state === previousState) {
+          succeeded = true;
+        }
+      } catch (error) {
+        if (!lease.signal.aborted) this.recordTransportStrike(record.id, error, epoch);
+      }
+      if (succeeded && Date.now() - this.lastDiskPersistAt >= SUMMARY_PERSIST_INTERVAL_MS) {
+        try {
+          await this.persistSummariesIfDue();
+        } catch (error) {
+          this.logger?.warn({ connection_id: record.id, err: error }, 'failed to persist outbound connection summary');
+        }
+      }
+    };
+
+    const runLane = async (queue: RemoteConnection[], isHealthyLane: boolean): Promise<void> => {
+      const limit = isHealthyLane ? SUMMARY_HEALTHY_CONCURRENCY : SUMMARY_RECOVERY_CONCURRENCY;
+      const availableSlots = Math.max(0, limit - (isHealthyLane ? this.inflightHealthySummaries : this.inflightRecoverySummaries));
+      const workers = Math.min(availableSlots, queue.length);
+      if (workers === 0) return;
+      let cursor = 0;
+      const runWorker = async (): Promise<void> => {
+        while (!this.stopped) {
+          const index = cursor;
+          cursor += 1;
+          const record = queue[index];
+          if (record === undefined) return;
+          if (this.inflightSummaryIds.has(record.id)) continue;
+          this.inflightSummaryIds.add(record.id);
+          if (isHealthyLane) this.inflightHealthySummaries += 1;
+          else this.inflightRecoverySummaries += 1;
+          try {
+            await pollOne(record);
+          } finally {
+            this.inflightSummaryIds.delete(record.id);
+            if (isHealthyLane) this.inflightHealthySummaries = Math.max(0, this.inflightHealthySummaries - 1);
+            else this.inflightRecoverySummaries = Math.max(0, this.inflightRecoverySummaries - 1);
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: workers }, () => runWorker()));
+    };
+
+    await Promise.all([
+      runLane(healthyQueue, true),
+      runLane(recoveryQueue, false),
+    ]);
   }
   readonly secrets: ConnectionSecretStore;
   constructor(homeDir: string, readonly identity: ConnectionIdentity, readonly ssh?: ConnectionSshConnector, private readonly resolveLocal?: (localSpaceId: string, target: ConnectionIdentity, signal: AbortSignal) => Promise<Omit<ConnectionTransport, 'id'>>, private readonly logger?: { warn(obj: Record<string, unknown>, msg: string): void }, readonly ccpTunnel?: CcpTunnelConnector) {
@@ -1622,7 +1668,7 @@ export class RemoteConnectionManager {
           (refusal?.msg === 'mesh_capability_denied' && (refusal.code === 40101 || refusal.code === 40302)) ||
           (refusal?.code === 40301 && typeof refusal.msg === 'string' && (
             (['htmlPreviewOpen', 'htmlPreviewResource', 'htmlPreviewClose'].includes(operation) && ['html_preview_target_owner_grant_required', 'html_preview_document_origin_requires_local_connection', 'preview_path_outside_root', 'preview_resource_forbidden'].includes(refusal.msg))
-            || (['sessionCreate', 'fsSearch', 'draftFsSearch'].includes(operation) && refusal.msg === 'peer_workspace_not_registered')
+            || (['sessionCreate', 'fsSearch', 'draftFsSearch', 'personaPut', 'personaHome', 'botHome'].includes(operation) && refusal.msg === 'peer_workspace_not_registered')
             || (operation === 'approval' && refusal.msg === 'local_owner_required')
             || operation === 'meshInboundExecute'
             || operation === 'syncFilesExport'

@@ -167,6 +167,11 @@ export class P2pHelperSupervisor {
         this.child = undefined;
         this.stdoutReader?.close();
         this.stdoutReader = undefined;
+        if (child.exitCode === null && !child.killed) {
+          try {
+            child.kill();
+          } catch {}
+        }
         if (!this.closed) {
           this.crashedUntil = Date.now() + CRASH_BACKOFF_MS;
           this.options.logger?.warn({ reason }, 'kiki-p2p-helper exited; falling back to Direct/Relay transport');
@@ -182,6 +187,9 @@ export class P2pHelperSupervisor {
           handlers.onClosed?.('helper_exited');
         }
       };
+      child.stdin?.on('error', (err) => onExit(err.message));
+      child.stdout?.on('error', (err) => onExit(err.message));
+      child.stderr?.on('error', () => {});
       child.once('error', (err) => onExit(err.message));
       child.once('exit', (code, signal) => onExit(signal ?? String(code ?? 'unknown')));
       return child;
@@ -245,7 +253,7 @@ export class P2pHelperSupervisor {
 
   private sendCommand(payload: Record<string, unknown>): Promise<HelperResponse> {
     const child = this.ensureProcess();
-    if (child === undefined || child.stdin === null || child.stdin.destroyed) {
+    if (child === undefined || child.stdin === null || child.stdin.destroyed || child.stdin.writableEnded) {
       return Promise.resolve({ ok: false, error: 'p2p_helper_unavailable' });
     }
     const id = `cmd-${this.nextCommandId++}`;
@@ -257,7 +265,14 @@ export class P2pHelperSupervisor {
       timer.unref?.();
       this.pending.set(id, { resolve, reject, timer });
       try {
-        child.stdin!.write(`${JSON.stringify({ id, ...payload })}\n`);
+        child.stdin!.write(`${JSON.stringify({ id, ...payload })}\n`, (writeErr) => {
+          if (writeErr === null || writeErr === undefined) return;
+          const entry = this.pending.get(id);
+          if (entry === undefined) return;
+          this.pending.delete(id);
+          clearTimeout(entry.timer);
+          entry.reject(writeErr instanceof Error ? writeErr : new Error(String(writeErr)));
+        });
       } catch (error) {
         this.pending.delete(id);
         clearTimeout(timer);

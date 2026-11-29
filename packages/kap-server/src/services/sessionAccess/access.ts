@@ -98,7 +98,7 @@ export function registerSessionAccessAdmission(app: FastifyInstance, store: Sess
       request.headers.authorization = undefined;
       return;
     }
-    const path = request.url.split('?', 1)[0]!;
+    const path = request.url.split(/[?#]/, 1)[0]!;
     const bearer = request.headers.authorization?.slice(0, 7) === 'Bearer ' ? request.headers.authorization.slice(7) : undefined;
     if (bearer?.startsWith('ksa_')) {
       request.headers.authorization = '[redacted]';
@@ -137,7 +137,7 @@ export function registerSessionAccessAdmission(app: FastifyInstance, store: Sess
       if (field !== undefined) return reply.send(errEnvelope(40001, `Invalid session access model-switch field: ${field}`, request.id));
       return;
     }
-    const rawPath = request.url.split('?', 1)[0]!;
+    const rawPath = request.url.split(/[?#]/, 1)[0]!;
     const normalizedPath = normalizeSessionAccessPath(rawPath);
     if (normalizedPath !== undefined) {
       const action = /^\/api\/sessions\/[^/:]+:(compact|undo)$/.exec(normalizedPath);

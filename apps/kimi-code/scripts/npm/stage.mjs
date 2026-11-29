@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -5,6 +6,19 @@ import { pathToFileURL } from 'node:url';
 import { NODE_RUNTIME_RANGE } from '../native/node-runtime.mjs';
 
 export const NPM_DISTRIBUTIONS = [['lite', 'kiki-agent-lite'], ['full', 'kiki-agent']];
+const LEGAL_NOTICE_FILES = ['LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md'];
+
+function resolveLegalNoticePath(root, fileName) {
+  const candidates = [
+    resolve(root, fileName),
+    resolve(root, '../..', fileName),
+    resolve(import.meta.dirname, '../../../..', fileName),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  throw new Error(`Required legal notice file missing: ${fileName}`);
+}
 
 export async function stageNpmDistributions(root = resolve(import.meta.dirname, '../..')) {
   const source = JSON.parse(await readFile(resolve(root, 'package.json'), 'utf8'));
@@ -18,6 +32,9 @@ export async function stageNpmDistributions(root = resolve(import.meta.dirname, 
     await mkdir(dir, { recursive: true });
     for (const asset of ['dist', 'native', 'README.md']) {
       await cp(resolve(root, asset), resolve(dir, asset), { recursive: true });
+    }
+    for (const notice of LEGAL_NOTICE_FILES) {
+      await cp(resolveLegalNoticePath(root, notice), resolve(dir, notice));
     }
     const manifest = {
       name,
@@ -35,7 +52,9 @@ export async function stageNpmDistributions(root = resolve(import.meta.dirname, 
       engines: { node: NODE_RUNTIME_RANGE },
       dependencies: { ws: source.dependencies.ws },
       optionalDependencies: source.optionalDependencies,
-      files: kind === 'lite' ? ['dist', 'native', 'README.md'] : ['dist', 'native', 'desktop', 'scripts', 'README.md'],
+      files: kind === 'lite'
+        ? ['dist', 'native', 'README.md', ...LEGAL_NOTICE_FILES]
+        : ['dist', 'native', 'desktop', 'scripts', 'README.md', ...LEGAL_NOTICE_FILES],
       publishConfig: { access: 'public', registry: 'https://registry.npmjs.org/' },
     };
     if (kind === 'full') {

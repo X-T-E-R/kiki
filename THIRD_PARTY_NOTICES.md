@@ -394,3 +394,191 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## Cordis, Schemastery, Cosmokit, and Scope
+
+Source: [shigma/cordis](https://github.com/shigma/cordis), [shigma/schemastery](https://github.com/shigma/schemastery), [shigma/cosmokit](https://github.com/shigma/cosmokit), and DeepSeek Scope vendored under `packages/cordis-runtime/` (`LICENSE-cordis`, `LICENSE-schemastery`, `LICENSE-cosmokit`, `LICENSE-scope`).
+
+The upstream MIT licenses are reproduced verbatim:
+
+```
+MIT License
+
+Copyright (c) 2021-present Shigma
+Copyright (c) 2026 DeepSeek
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## OpenClaw
+
+Source: [openclaw/openclaw](https://github.com/openclaw/openclaw) at commit [`3c9b8602b79b2ae2f3c9a76ac7dfb9579ea8eefc`](https://github.com/openclaw/openclaw/commit/3c9b8602b79b2ae2f3c9a76ac7dfb9579ea8eefc).
+
+Adapted memory lifecycle, provenance, forgetting, and hybrid recall units in `packages/agent-core-v2/src/app/memory/` (see `packages/agent-core-v2/src/app/memory/NOTICE`).
+
+The upstream [`OPENCLAW-LICENSE`](packages/agent-core-v2/src/app/memory/OPENCLAW-LICENSE) (MIT License) is reproduced verbatim:
+
+```
+MIT License
+
+Copyright (c) 2026 OpenClaw Foundation
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## CC Switch
+
+Source: [farion1231/cc-switch](https://github.com/farion1231/cc-switch) at commit [`0345fad6048eed65b3423bedc8ce5711320ddfc3`](https://github.com/farion1231/cc-switch/commit/0345fad6048eed65b3423bedc8ce5711320ddfc3).
+
+Quota request shapes and response adapters adapted into `packages/kap-server/src/usage/quota/` (see `packages/kap-server/src/usage/quota/NOTICE`).
+
+The upstream [`CC-SWITCH-LICENSE`](packages/kap-server/src/usage/quota/CC-SWITCH-LICENSE) (MIT License) is reproduced verbatim:
+
+```
+MIT License
+
+Copyright (c) 2025 Jason Young
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## LiteLLM
+
+Source: [BerriAI/litellm](https://github.com/BerriAI/litellm) at commit [`cd0ac30881d3b28187525164fb1406533d2c2a0b`](https://github.com/BerriAI/litellm/commit/cd0ac30881d3b28187525164fb1406533d2c2a0b).
+
+Model pricing and context-window snapshot vendored in `packages/kap-server/vendor/litellm/model_prices_and_context_window.json` (see `packages/kap-server/vendor/litellm/NOTICE`).
+
+The upstream [`LICENSE`](packages/kap-server/vendor/litellm/LICENSE) (MIT License) is reproduced verbatim:
+
+```
+MIT License
+
+Copyright (c) 2023 Berri AI
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## pi-tui and OpenTUI
+
+Sources: [earendil-works/pi-mono (`packages/tui`)](https://github.com/earendil-works/pi-mono/tree/main/packages/tui) vendored in `packages/pi-tui/`, and [anomalyco/opentui](https://github.com/anomalyco/opentui) adapted in `packages/pi-tui/src/stdin-buffer.ts`.
+
+The upstream MIT licenses (`packages/pi-tui/LICENSE`) are reproduced verbatim:
+
+```
+MIT License
+
+Copyright (c) 2025 Mario Zechner
+Copyright (c) 2025 opentui
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## codex-browser-bridge
+
+Source: [DeliciousBuding/codex-browser-bridge](https://github.com/DeliciousBuding/codex-browser-bridge) at commit [`c692fb017d79d458927c6a8e350dc2d06224d46e`](https://github.com/DeliciousBuding/codex-browser-bridge/commit/c692fb017d79d458927c6a8e350dc2d06224d46e) (`v1.11.1`, patched derivative under `apps/kimi-code/vendor/codex-browser-bridge/`).
+
+The upstream [`LICENSE`](apps/kimi-code/vendor/codex-browser-bridge/win32-x64/LICENSE) (MIT License) is reproduced verbatim:
+
+```
+MIT License
+
+Copyright (c) 2026 DeliciousBuding
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

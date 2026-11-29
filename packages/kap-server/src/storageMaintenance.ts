@@ -109,7 +109,7 @@ export async function startStorageMaintenance(input: StorageMaintenanceInput): P
       authorizeCookie: async (request, reply) => {
         try {
           const principal = web.authenticate(request.raw);
-          const path = decodeURIComponent(request.url.split('?', 1)[0]!);
+          const path = decodeURIComponent(request.url.split(/[?#]/, 1)[0]!);
           if (!isWebPathAllowed(request.method, path)) throw new AdmissionError(403, 'local_owner_required');
           setWebPrincipal(request, principal); setWebPrincipal(request.raw, principal);
           reply.header('set-cookie', web.refreshCookie(request.raw));
@@ -121,7 +121,7 @@ export async function startStorageMaintenance(input: StorageMaintenanceInput): P
       },
     });
     app.addHook('onRequest', async (request, reply) => {
-      const path = request.url.split('?', 1)[0]!;
+      const path = request.url.split(/[?#]/, 1)[0]!;
       if (request.headers.authorization === undefined && ((path === '/api/web-access/session' && request.method === 'GET') || (['/api/web-access/exchange', '/api/web-access/logout'].includes(path) && request.method === 'POST'))) return;
       return auth(request, reply);
     });

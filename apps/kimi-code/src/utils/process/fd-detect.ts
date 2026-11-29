@@ -155,7 +155,10 @@ async function downloadFile(url: string, dest: string): Promise<void> {
   if (response.body === null) {
     throw new Error('Failed to download fd: empty response body');
   }
-  await pipeline(Readable.fromWeb(response.body), createWriteStream(dest));
+  await pipeline(
+    Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0]),
+    createWriteStream(dest),
+  );
 }
 
 function extractArchive(archivePath: string, extractDir: string, assetName: string): void {

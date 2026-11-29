@@ -13,6 +13,7 @@ import {
   type Scope,
 } from '@kiki/agent-core-v2';
 import { IWorkspacePersistence } from '@kiki/agent-core-v2/app/workspace/workspacePersistence';
+import { isSensitiveFile } from '@kiki/agent-core-v2/tool/path-access';
 import { MeshApprovalRejectedError, type MeshService } from './meshService';
 
 const execFileAsync = promisify(execFile);
@@ -20,6 +21,8 @@ const MAX_COMMAND_TIMEOUT_MS = 30_000;
 const MAX_COMMAND_BUFFER_BYTES = 256 * 1024;
 const MAX_SYNC_FILES = 256;
 const MAX_SYNC_FILE_BYTES = 4 * 1024 * 1024;
+const FORBIDDEN_SYNC_SEGMENTS = new Set(['.git', '.kiki', 'config.toml', 'hooks.toml']);
+const CONFIG_VARIANT_TOML_RE = /^config\.[^/\\]+\.toml$/i;
 
 export interface InboundMeshExecutorOptions {
   readonly core: Scope;
@@ -31,8 +34,13 @@ export interface InboundMeshExecutorOptions {
 export function createInboundMeshExecutor(
   options: InboundMeshExecutorOptions,
 ): (input: MeshInboundExecuteInput) => Promise<unknown> {
-  const allowedRoots = async (): Promise<string[]> => {
-    const roots = new Set<string>([resolve(options.homeDir)]);
+  const resolveHomeDir = async (): Promise<string> => {
+    const absHome = resolve(options.homeDir);
+    return realpath(absHome).catch(() => absHome);
+  };
+
+  const allowedRoots = async (includeHomeDir: boolean): Promise<string[]> => {
+    const roots = new Set<string>(includeHomeDir ? [resolve(options.homeDir)] : []);
     try {
       const persisted = await options.core.accessor.get(IWorkspacePersistence).load();
       for (const ws of persisted?.workspaces ?? []) {
@@ -51,22 +59,25 @@ export function createInboundMeshExecutor(
     return resolved;
   };
 
-  const assertWithinAllowedRoots = async (candidate: string): Promise<string> => {
+  const assertWithinAllowedRoots = async (
+    candidate: string,
+    includeHomeDir: boolean,
+  ): Promise<{ readonly abs: string; readonly matchedRoot: string; readonly realCandidate: string }> => {
     const abs = resolve(candidate);
-    const roots = await allowedRoots();
+    const roots = await allowedRoots(includeHomeDir);
     const realCandidate = await resolveNearestRealpath(abs);
-    const allowed = roots.some((root) => isPathContained(root, realCandidate));
-    if (!allowed) {
+    const matchedRoot = roots.find((root) => isPathContained(root, realCandidate));
+    if (matchedRoot === undefined) {
       throw new Error(`Target path '${candidate}' is not allowed outside registered roots`);
     }
-    return abs;
+    return { abs, matchedRoot, realCandidate };
   };
 
   return async (input: MeshInboundExecuteInput): Promise<unknown> => {
     switch (input.operation) {
       case 'remote_command': {
         const rawCwd = typeof input.payload?.['cwd'] === 'string' ? input.payload['cwd'] : options.homeDir;
-        const cwd = await assertWithinAllowedRoots(rawCwd);
+        const { abs: cwd } = await assertWithinAllowedRoots(rawCwd, true);
         const shell = process.platform === 'win32' ? (process.env['COMSPEC'] ?? 'cmd.exe') : '/bin/sh';
         const args = process.platform === 'win32' ? ['/d', '/s', '/c', input.action] : ['-lc', input.action];
         try {
@@ -139,9 +150,23 @@ export function createInboundMeshExecutor(
         if (rawFiles.length > MAX_SYNC_FILES) {
           throw new Error(`file_sync exceeds maximum file count (${MAX_SYNC_FILES})`);
         }
-        const verifiedRoot = await assertWithinAllowedRoots(rawRoot);
+        const realHomeDir = await resolveHomeDir();
+        const { abs: verifiedRoot, matchedRoot, realCandidate } = await assertWithinAllowedRoots(rawRoot, false);
+        if (isPathContained(realHomeDir, realCandidate)) {
+          throw new Error(`file_sync target root '${rawRoot}' is not allowed inside Kiki home`);
+        }
+        const rootRelSegments = relative(matchedRoot, realCandidate)
+          .replaceAll('\\', '/')
+          .split('/')
+          .filter((seg) => seg !== '');
+        if (hasForbiddenFileSyncSegment(rootRelSegments)) {
+          throw new Error(`file_sync target root '${rawRoot}' is not allowed`);
+        }
         await mkdir(verifiedRoot, { recursive: true });
         const realRoot = await realpath(verifiedRoot);
+        if (!isPathContained(matchedRoot, realRoot) || isPathContained(realHomeDir, realRoot)) {
+          throw new Error(`file_sync target root '${rawRoot}' is not allowed`);
+        }
         const cas = options.getMeshService().casStaging;
         const appliedPaths: string[] = [];
         const stagedSha256s: string[] = [];
@@ -157,12 +182,17 @@ export function createInboundMeshExecutor(
             throw new Error('Invalid file_sync entry fields');
           }
           const normalized = relPath.replaceAll('\\', '/');
+          const segments = normalized.split('/');
           if (
             normalized === '' ||
             normalized.startsWith('/') ||
+            normalized.includes('\0') ||
             isAbsolute(relPath) ||
-            normalized.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')
+            segments.some((seg) => seg === '' || seg === '.' || seg === '..' || seg.includes(':'))
           ) {
+            throw new Error(`file_sync path '${relPath}' is not allowed`);
+          }
+          if (hasForbiddenFileSyncSegment(segments)) {
             throw new Error(`file_sync path '${relPath}' is not allowed`);
           }
           const bytes = Buffer.from(contentBase64, 'base64');
@@ -170,19 +200,19 @@ export function createInboundMeshExecutor(
             throw new Error(`file_sync file '${relPath}' exceeds maximum size`);
           }
           const dest = resolve(realRoot, normalized);
-          if (!isPathContained(realRoot, dest)) {
-            throw new Error(`file_sync path '${relPath}' escapes target root`);
+          if (!isPathContained(realRoot, dest) || isPathContained(realHomeDir, dest) || isSensitiveFile(dest)) {
+            throw new Error(`file_sync path '${relPath}' is not allowed`);
           }
           await assertNoSymlinkPath(realRoot, normalized, `file_sync path '${relPath}'`);
           const destParent = dirname(dest);
           const realParent = await resolveNearestRealpath(destParent);
-          if (!isPathContained(realRoot, realParent)) {
+          if (!isPathContained(realRoot, realParent) || isPathContained(realHomeDir, realParent)) {
             throw new Error(`file_sync path '${relPath}' escapes target root via symlink`);
           }
           const staged = await cas.stageBytes(bytes);
           await mkdir(destParent, { recursive: true });
           const confirmedParent = await realpath(destParent);
-          if (!isPathContained(realRoot, confirmedParent)) {
+          if (!isPathContained(realRoot, confirmedParent) || isPathContained(realHomeDir, confirmedParent)) {
             throw new Error(`file_sync path '${relPath}' escapes target root via symlink`);
           }
           await assertLeafNotSymlink(dest, `file_sync path '${relPath}'`);
@@ -236,6 +266,23 @@ export function createInboundMeshExecutor(
         throw new Error(`Unsupported inbound mesh operation '${input.operation}'`);
     }
   };
+}
+
+function hasForbiddenFileSyncSegment(segments: readonly string[]): boolean {
+  for (const segment of segments) {
+    const cleaned = segment.toLowerCase().replace(/[\s.]+$/u, '');
+    const lower = segment.toLowerCase();
+    if (
+      FORBIDDEN_SYNC_SEGMENTS.has(lower) ||
+      FORBIDDEN_SYNC_SEGMENTS.has(cleaned) ||
+      CONFIG_VARIANT_TOML_RE.test(lower) ||
+      CONFIG_VARIANT_TOML_RE.test(cleaned) ||
+      isSensitiveFile(segment)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isPathContained(root: string, candidate: string): boolean {

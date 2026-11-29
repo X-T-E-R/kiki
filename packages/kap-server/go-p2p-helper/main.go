@@ -32,6 +32,7 @@ const (
 	dcBufferedLowThreshold  = 64 * 1024
 	dcBufferedHighThreshold = 256 * 1024
 	inboundQueueDepth       = 64
+	maxStdinLineBytes       = 512 * 1024
 )
 
 type requestEnvelope struct {
@@ -382,15 +383,28 @@ func (rt *helperRuntime) extractPairStats(att *attemptState) (localCand string, 
 		}
 	}
 	stats := att.pc.GetStats()
+	bestRank := 0
 	for _, s := range stats {
 		if cp, ok := s.(webrtc.ICECandidatePairStats); ok {
-			if cp.Nominated || cp.State == webrtc.StatsICECandidatePairStateSucceeded {
-				if cp.CurrentRoundTripTime > 0 {
-					ms := int(cp.CurrentRoundTripTime * 1000)
-					if ms < 1 {
-						ms = 1
-					}
-					rttMs = ms
+			if cp.CurrentRoundTripTime <= 0 {
+				continue
+			}
+			rank := 0
+			if cp.Nominated && cp.State == webrtc.StatsICECandidatePairStateSucceeded {
+				rank = 3
+			} else if cp.Nominated {
+				rank = 2
+			} else if cp.State == webrtc.StatsICECandidatePairStateSucceeded {
+				rank = 1
+			}
+			if rank > bestRank {
+				ms := int(cp.CurrentRoundTripTime * 1000)
+				if ms < 1 {
+					ms = 1
+				}
+				rttMs = ms
+				bestRank = rank
+				if bestRank == 3 {
 					break
 				}
 			}
@@ -865,13 +879,21 @@ func (rt *helperRuntime) handleStatus(req requestEnvelope) responseEnvelope {
 	statuses := make([]attemptStatus, 0, len(list))
 	for _, att := range list {
 		att.mu.Lock()
+		isClosed := att.closed
+		att.mu.Unlock()
+
+		var liveRtt int
+		if !isClosed && att.pc != nil {
+			_, _, liveRtt, _ = rt.extractPairStats(att)
+		}
+
+		att.mu.Lock()
 		state := "connecting"
 		if att.closed {
 			state = "closed"
 		} else if att.ready {
 			state = "connected"
 		}
-		_, _, liveRtt, _ := rt.extractPairStats(att)
 		rtt := att.rttMs
 		if liveRtt > 0 {
 			rtt = liveRtt
@@ -906,13 +928,46 @@ func (rt *helperRuntime) closeAll() {
 	}
 }
 
-func main() {
-	rt := newHelperRuntime()
-	scanner := bufio.NewScanner(os.Stdin)
-	scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
+func readLineBounded(r *bufio.Reader, maxBytes int) ([]byte, bool, error) {
+	var buf []byte
+	oversized := false
+	for {
+		frag, err := r.ReadSlice('\n')
+		if !oversized {
+			if len(buf)+len(frag) > maxBytes {
+				oversized = true
+				buf = nil
+			} else if len(frag) > 0 {
+				buf = append(buf, frag...)
+			}
+		}
+		if err == nil {
+			return buf, oversized, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			if len(buf) > 0 || oversized {
+				return buf, oversized, nil
+			}
+			return nil, false, io.EOF
+		}
+		return nil, false, err
+	}
+}
 
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+func (rt *helperRuntime) runCommandLoop(r io.Reader) {
+	reader := bufio.NewReaderSize(r, 64*1024)
+	for {
+		raw, oversized, err := readLineBounded(reader, maxStdinLineBytes)
+		if err != nil {
+			break
+		}
+		if oversized {
+			continue
+		}
+		line := strings.TrimSpace(string(raw))
 		if line == "" {
 			continue
 		}
@@ -938,6 +993,10 @@ func main() {
 		}
 		rt.writeJSON(resp)
 	}
+}
 
+func main() {
+	rt := newHelperRuntime()
+	rt.runCommandLoop(os.Stdin)
 	rt.closeAll()
 }

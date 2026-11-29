@@ -86,6 +86,7 @@ export interface MeshServiceOptions {
   readonly resolveSessionContext?: (
     sessionId: string,
   ) => Promise<MeshSessionExecutionContext | undefined> | MeshSessionExecutionContext | undefined;
+  readonly resolveTargetPermissionMode?: () => MeshPermissionMode;
   readonly onStateBatch?: (transitions: readonly MeshStateTransition[]) => void;
   readonly coalesceWindowMs?: number;
   readonly platform?: NodeJS.Platform;
@@ -173,6 +174,7 @@ export class MeshService {
   readonly coalescer: MeshStateCoalescer;
   private readonly hostId: string;
   private readonly resolveSessionContext?: MeshServiceOptions['resolveSessionContext'];
+  private readonly resolveTargetPermissionMode?: MeshServiceOptions['resolveTargetPermissionMode'];
   private readonly resolvePeer?: MeshServiceOptions['resolvePeer'];
   private readonly executeRemoteAction?: MeshServiceOptions['executeRemoteAction'];
   private readonly onInboundExecute?: MeshServiceOptions['onInboundExecute'];
@@ -203,6 +205,7 @@ export class MeshService {
       options.coalesceWindowMs ?? DEFAULT_COALESCE_WINDOW_MS,
     );
     this.resolveSessionContext = options.resolveSessionContext;
+    this.resolveTargetPermissionMode = options.resolveTargetPermissionMode;
   }
 
   getSessionLease(sessionId: string): Promise<MeshContextProjection> {
@@ -540,7 +543,7 @@ export class MeshService {
         output: { approved: true, decision: approval.decision },
       };
     } else {
-      forwardedResult = await this.executeInboundAction({
+      forwardedResult = await this.runInboundAction({
         operation: input.operation,
         action: input.action,
         targetId: 'local',
@@ -548,7 +551,7 @@ export class MeshService {
         overrideHumanLease: input.overrideHumanLease,
         expectedEpoch: input.expectedEpoch,
         payload: input.payload,
-      });
+      }, false);
     }
     const remoteEpoch =
       forwardedResult !== null &&
@@ -568,6 +571,13 @@ export class MeshService {
   }
 
   async executeInboundAction(input: MeshInboundExecuteInput): Promise<MeshInboundExecutionReceipt> {
+    return this.runInboundAction(input, true);
+  }
+
+  private async runInboundAction(
+    input: MeshInboundExecuteInput,
+    enforceTargetApproval: boolean,
+  ): Promise<MeshInboundExecutionReceipt> {
     if (input.targetId !== 'local') {
       throw new Error(`Inbound execution target '${input.targetId}' is not allowed`);
     }
@@ -575,6 +585,30 @@ export class MeshService {
       overrideHumanLease: input.overrideHumanLease,
       expectedEpoch: input.expectedEpoch,
     });
+    if (
+      enforceTargetApproval &&
+      input.operation !== 'remote_question' &&
+      input.operation !== 'interactive_login'
+    ) {
+      const targetCtx = await this.resolveInboundApprovalContext(input.sessionId);
+      const approval = await evaluateMeshApproval({
+        operation: input.operation,
+        permissionMode: targetCtx.permissionMode,
+        action: input.action,
+        targetLabel: 'local',
+        sessionId: input.sessionId,
+        approvalService: targetCtx.approvalService,
+      });
+      if (approval.decision !== 'approved') {
+        throw new MeshApprovalRejectedError(
+          approval.feedback ?? `Inbound action '${input.operation}' rejected (${approval.decision})`,
+        );
+      }
+      this.takeover.assertWritable('local', {
+        overrideHumanLease: input.overrideHumanLease,
+        expectedEpoch: input.expectedEpoch,
+      });
+    }
     const pinnedInput: MeshInboundExecuteInput = { ...input, targetId: 'local' };
     const output = this.onInboundExecute === undefined ? undefined : await this.onInboundExecute(pinnedInput);
     if (input.sessionId !== undefined) {
@@ -596,6 +630,20 @@ export class MeshService {
       action: input.action,
       epoch: this.takeover.currentEpoch('local'),
       ...(output === undefined ? {} : { output }),
+    };
+  }
+
+  private async resolveInboundApprovalContext(
+    sessionId: string | undefined,
+  ): Promise<MeshSessionExecutionContext> {
+    if (sessionId !== undefined && this.resolveSessionContext !== undefined) {
+      const resolved = await this.resolveSessionContext(sessionId);
+      if (resolved !== undefined) {
+        return resolved;
+      }
+    }
+    return {
+      permissionMode: this.resolveTargetPermissionMode?.() ?? 'auto',
     };
   }
 

@@ -19,8 +19,8 @@ export type {
 } from './types';
 export { tokenFromWire, tokenToWire } from './types';
 
-export type { TokenStorage } from './storage';
-export { FileTokenStorage } from './storage';
+export type { FileLockOptions, TokenStorage } from './storage';
+export { FileTokenStorage, withFileLock } from './storage';
 
 export type { DevicePollResult, RefreshOptions } from './oauth';
 export { pollDeviceToken, refreshAccessToken, requestDeviceAuthorization } from './oauth';
