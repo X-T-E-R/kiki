@@ -11,8 +11,7 @@
 import { useCallback, useContext, useEffect, useMemo, useSyncExternalStore } from 'react';
 import { QueryClientContext, type QueryClient } from '@tanstack/react-query';
 
-import { createBotRoomApi, roomQueryKey } from './botRooms';
-import { ROOM_ITEMS_QUERY_KEY } from './useConversationList';
+import { createBotRoomApi, ROOMS_QUERY_KEY, roomQueryKey } from './botRooms';
 import type { KikiClient } from './client';
 
 export interface RoomRefDirectoryEntry {
@@ -37,26 +36,59 @@ const noopSubscribe = () => () => {};
  * and a `members` array). Both are read by the fields they actually use, so a
  * surface that cached one still names a room seeded by the other.
  */
+function roomEntryFromRecord(item: unknown): { id: string; name: string; members: number | undefined } | undefined {
+  if (typeof item !== 'object' || item === null) return undefined;
+  const room = item as { id?: unknown; name?: unknown; title?: unknown; members?: unknown; memberCount?: unknown };
+  if (typeof room.id !== 'string') return undefined;
+  const name = typeof room.name === 'string' ? room.name : typeof room.title === 'string' ? room.title : room.id;
+  const members = Array.isArray(room.members) ? room.members.length
+    : typeof room.memberCount === 'number' ? room.memberCount : undefined;
+  return { id: room.id, name, members };
+}
+
 function roomsIn(data: unknown): { id: string; name: string; members: number | undefined }[] {
-  if (Array.isArray(data)) return roomsIn({ items: data });
+  if (Array.isArray(data)) {
+    return data.flatMap((item) => {
+      const entry = roomEntryFromRecord(item);
+      return entry === undefined ? [] : [entry];
+    });
+  }
   if (typeof data !== 'object' || data === null) return [];
   const items = (data as { items?: unknown }).items;
-  if (!Array.isArray(items)) return [];
-  return items.flatMap((item) => {
-    if (typeof item !== 'object' || item === null) return [];
-    const room = item as { id?: unknown; name?: unknown; title?: unknown; members?: unknown; memberCount?: unknown };
-    if (typeof room.id !== 'string') return [];
-    const name = typeof room.name === 'string' ? room.name : typeof room.title === 'string' ? room.title : room.id;
-    const members = Array.isArray(room.members) ? room.members.length
-      : typeof room.memberCount === 'number' ? room.memberCount : undefined;
-    return [{ id: room.id, name, members }];
-  });
+  if (Array.isArray(items)) return roomsIn(items);
+  const single = roomEntryFromRecord(data);
+  return single === undefined ? [] : [single];
+}
+
+function isRoomQueryKey(queryKey: readonly unknown[]): boolean {
+  if (queryKey[0] === ROOMS_QUERY_KEY[0]) return queryKey.length <= 2;
+  if (queryKey[0] === 'space' && queryKey[2] === ROOMS_QUERY_KEY[0]) return queryKey.length <= 4;
+  return false;
+}
+
+function isSingleRoomQueryKey(queryKey: readonly unknown[]): boolean {
+  if (queryKey[0] === ROOMS_QUERY_KEY[0]) {
+    return queryKey.length === 2 && queryKey[1] !== 'items' && queryKey[1] !== 'documents';
+  }
+  if (queryKey[0] === 'space' && queryKey[2] === ROOMS_QUERY_KEY[0]) {
+    return queryKey.length === 4 && queryKey[3] !== 'items' && queryKey[3] !== 'documents';
+  }
+  return false;
 }
 
 function snapshotOf(client: QueryClient | undefined): Map<string, { name: string; members: number | undefined }> {
   const rooms = new Map<string, { name: string; members: number | undefined }>();
   if (client === undefined) return rooms;
-  for (const [, data] of client.getQueriesData({ queryKey: ROOM_ITEMS_QUERY_KEY })) {
+  const matched = client.getQueriesData({ predicate: (query) => isRoomQueryKey(query.queryKey) });
+  // Read single-room records first so point fetches (`roomQueryKey(id)`) win over stale list summaries.
+  for (const [queryKey, data] of matched) {
+    if (!isSingleRoomQueryKey(queryKey)) continue;
+    for (const room of roomsIn(data)) {
+      if (!rooms.has(room.id)) rooms.set(room.id, { name: room.name, members: room.members });
+    }
+  }
+  for (const [queryKey, data] of matched) {
+    if (isSingleRoomQueryKey(queryKey)) continue;
     for (const room of roomsIn(data)) {
       if (!rooms.has(room.id)) rooms.set(room.id, { name: room.name, members: room.members });
     }
@@ -90,13 +122,13 @@ function subscribeSharedRoomStore(client: QueryClient | undefined, listener: () 
   store.listeners.add(listener);
   if (store.unsubscribe === undefined) {
     for (const query of client.getQueryCache().getAll()) {
-      if (query.queryKey[0] === ROOM_ITEMS_QUERY_KEY[0]) {
+      if (isRoomQueryKey(query.queryKey)) {
         store.seenCounts.set(query, query.state.dataUpdateCount);
       }
     }
     store.unsubscribe = client.getQueryCache().subscribe((event) => {
       if (event.type !== 'added' && event.type !== 'updated' && event.type !== 'removed') return;
-      if (event.query.queryKey[0] !== ROOM_ITEMS_QUERY_KEY[0]) return;
+      if (!isRoomQueryKey(event.query.queryKey)) return;
       if (event.type === 'added') {
         store.seenCounts.set(event.query, event.query.state.dataUpdateCount);
         if (event.query.state.data === undefined) return;
@@ -158,8 +190,15 @@ export function useRoomRefDirectory(
   }, [client, version]);
   useEffect(() => {
     if (client === undefined || fetchRoom === undefined || ids.length === 0) return;
+    const now = Date.now();
     for (const id of new Set(ids)) {
-      if (snapshot.has(id) || client.getQueryState(roomQueryKey(id)) !== undefined) continue;
+      if (snapshot.has(id)) continue;
+      const state = client.getQueryState(roomQueryKey(id));
+      if (state !== undefined) {
+        if (state.fetchStatus === 'fetching') continue;
+        if (state.status === 'success' && state.data !== undefined && !state.isInvalidated) continue;
+        if (state.status === 'error' && !state.isInvalidated && now - state.errorUpdatedAt < 60_000) continue;
+      }
       void client.prefetchQuery({ queryKey: roomQueryKey(id), queryFn: () => fetchRoom(id), staleTime: 60_000, retry: false })
         .catch(() => undefined);
     }

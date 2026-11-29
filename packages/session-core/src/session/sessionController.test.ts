@@ -6185,6 +6185,120 @@ describe('SessionController transcript authority', () => {
     controller.close();
   });
 
+  it('holds non-gapping live batches during an in-flight gap catchup so older recovered ops never regress terminal status', async () => {
+    const { controller, client, socket, flushAll } = await openTranscriptController();
+    const held = deferred<CatchupPage>();
+    client.getTranscriptOps.mockImplementationOnce((async () => held.promise) as never);
+    seedTextAgent(controller, 'main', 'f1', 'OLD');
+    const target = { type: 'frame' as const, turnId: 't1', stepId: 't1.1', frameId: 'f1' };
+
+    controller.handleTranscript(asTranscriptEvent({
+      type: 'transcript.ops',
+      agent_id: 'main',
+      seq: 3,
+      ops: [{ op: 'append', target, offset: 5, text: '!' }],
+    }));
+    flushAll();
+    await waitFor(() => client.getTranscriptOps.mock.calls.length === 1);
+
+    controller.handleTranscript(asTranscriptEvent({
+      type: 'transcript.ops',
+      agent_id: 'main',
+      seq: 4,
+      ops: [
+        { op: 'step.upsert', turnId: 't1', step: { stepId: 't1.1', ordinal: 1, status: 'completed' } },
+        { op: 'turn.upsert', turn: { kind: 'turn', turnId: 't1', ordinal: 1, status: 'completed', startedAt: FIXED_AT, finishedAt: FIXED_AT } },
+      ],
+    }));
+    flushAll();
+
+    held.resolve({
+      session_id: 'session_test',
+      agent_id: 'main',
+      epoch: 'epoch-1',
+      through_seq: 3,
+      complete: true,
+      batches: [
+        { seq: 2, ops: [{ op: 'append', target, offset: 3, text: ' A' }] },
+        {
+          seq: 3,
+          ops: [
+            { op: 'step.upsert', turnId: 't1', step: { stepId: 't1.1', ordinal: 1, status: 'running' } },
+            { op: 'turn.upsert', turn: { kind: 'turn', turnId: 't1', ordinal: 1, status: 'running', startedAt: FIXED_AT } },
+            { op: 'append', target, offset: 5, text: '!' },
+          ],
+        },
+      ],
+    });
+    await waitFor(() => {
+      flushAll();
+      const assistant = controller.getState().blocks.find((block) => block.kind === 'assistant');
+      return assistant !== undefined && assistant.text === 'OLD A!' && !assistant.streaming;
+    });
+    expect(controller.getState().blocks.find((block) => block.kind === 'assistant')).toMatchObject({
+      text: 'OLD A!',
+      streaming: false,
+    });
+    expect(controller.getState().busy).toBe(false);
+    expect(socket.updateTranscriptSince).toHaveBeenLastCalledWith('session_test', 'main', { seq: 4, epoch: 'epoch-1' });
+    expect(client.getTranscriptOps).toHaveBeenCalledTimes(1);
+    controller.close();
+  });
+
+  it('holds live completion arriving during a reconnect catchup without a prior gap', async () => {
+    const { controller, client, socket, flushAll } = await openTranscriptController();
+    const held = deferred<CatchupPage>();
+    client.getTranscriptOps.mockImplementationOnce((async () => held.promise) as never);
+    seedTextAgent(controller, 'main', 'f1', 'OLD');
+    const target = { type: 'frame' as const, turnId: 't1', stepId: 't1.1', frameId: 'f1' };
+
+    controller.handleWsDrop();
+    controller.handleReconnectAck();
+    await waitFor(() => client.getTranscriptOps.mock.calls.length === 1);
+
+    controller.handleTranscript(asTranscriptEvent({
+      type: 'transcript.ops',
+      agent_id: 'main',
+      seq: 4,
+      ops: [
+        { op: 'step.upsert', turnId: 't1', step: { stepId: 't1.1', ordinal: 1, status: 'completed' } },
+        { op: 'turn.upsert', turn: { kind: 'turn', turnId: 't1', ordinal: 1, status: 'completed', startedAt: FIXED_AT, finishedAt: FIXED_AT } },
+      ],
+    }));
+    flushAll();
+
+    held.resolve({
+      session_id: 'session_test',
+      agent_id: 'main',
+      epoch: 'epoch-1',
+      through_seq: 3,
+      complete: true,
+      batches: [
+        { seq: 2, ops: [{ op: 'append', target, offset: 3, text: ' A' }] },
+        {
+          seq: 3,
+          ops: [
+            { op: 'step.upsert', turnId: 't1', step: { stepId: 't1.1', ordinal: 1, status: 'running' } },
+            { op: 'turn.upsert', turn: { kind: 'turn', turnId: 't1', ordinal: 1, status: 'running', startedAt: FIXED_AT } },
+            { op: 'append', target, offset: 5, text: '!' },
+          ],
+        },
+      ],
+    });
+    await waitFor(() => {
+      flushAll();
+      const assistant = controller.getState().blocks.find((block) => block.kind === 'assistant');
+      return assistant !== undefined && assistant.text === 'OLD A!' && !assistant.streaming;
+    });
+    expect(controller.getState().blocks.find((block) => block.kind === 'assistant')).toMatchObject({
+      text: 'OLD A!',
+      streaming: false,
+    });
+    expect(controller.getState().busy).toBe(false);
+    expect(socket.updateTranscriptSince).toHaveBeenLastCalledWith('session_test', 'main', { seq: 4, epoch: 'epoch-1' });
+    controller.close();
+  });
+
   it('keeps pending prompts and unchanged keys across a transcript reset', async () => {
     const { controller, client, flushAll } = await openTranscriptController();
     client.submitPrompt = vi.fn(async () => ({

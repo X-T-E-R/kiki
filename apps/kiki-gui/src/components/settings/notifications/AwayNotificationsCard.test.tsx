@@ -137,4 +137,22 @@ describe('AwayNotificationsCard', () => {
     expect(card.querySelector('[data-notify-away]')).toBeNull();
     expect(card.textContent).toContain('cannot show system notifications');
   });
+
+  it('rolls back the master switch and surfaces an inline error when desktop prefs fail to save', async () => {
+    hostState.kind = 'tauri';
+    hostState.readDesktopPrefs = vi.fn(async () => ({ closeToTray: true, notifications: true }));
+    hostState.writeDesktopPrefs = vi.fn(async () => { throw new Error('disk full'); });
+
+    const card = await render();
+    await act(async () => { await Promise.resolve(); });
+    const master = card.querySelector<HTMLInputElement>('#notify-away-enabled')!;
+    expect(master.checked).toBe(true);
+
+    await act(async () => { master.click(); });
+    await vi.waitFor(() => {
+      expect(master.checked).toBe(true);
+      expect(readDesktopPrefs().notifications).toBe(true);
+      expect(card.textContent).toContain('could not save that choice');
+    });
+  });
 });

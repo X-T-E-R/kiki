@@ -83,6 +83,16 @@ export function persistUpdatePreference(host: UpdatePrefsHost, patch: Partial<De
   return write;
 }
 
+/** Read back the authoritative native value for a single preference after a failed write. */
+export async function resolveRollbackDesktopPref<K extends keyof DesktopNativePrefs>(
+  host: UpdatePrefsHost,
+  key: K,
+  fallback: DesktopNativePrefs[K],
+): Promise<DesktopNativePrefs[K]> {
+  const native = await host.readDesktopPrefs?.().catch(() => null);
+  return native?.[key] !== undefined ? native[key] : fallback;
+}
+
 /** Refresh the app-scope authority without replacing a choice whose write is still pending. */
 export async function hydrateUpdatePrefs(host: UpdatePrefsHost): Promise<void> {
   if (host.readDesktopPrefs === undefined) return;

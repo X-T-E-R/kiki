@@ -30,8 +30,11 @@ vi.mock('../../state/connection', () => ({
   useConnection: () => ({ client: { getConfig, patchConfig, meta, listModels, listTools } }),
   useOptionalConnection: () => ({ client: { getConfig, patchConfig, meta, listModels, listTools } }),
 }));
+const hostMock = vi.hoisted(() => ({
+  current: { kind: 'browser' } as Record<string, unknown>,
+}));
 vi.mock('../../host', () => ({
-  useHost: () => ({ kind: 'browser' }),
+  useHost: () => hostMock.current,
 }));
 
 const CONFIG: KikiConfigResponse = {
@@ -116,6 +119,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  hostMock.current = { kind: 'browser' };
   for (const root of roots.splice(0)) root.unmount();
   for (const container of containers.splice(0)) container.remove();
 });
@@ -728,5 +732,26 @@ describe('PlanSettings plan gate defaults', () => {
     await click(field.querySelector('[data-session-title-prompt-save]')!);
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
     expect(patchConfig).toHaveBeenCalledWith({ session_title: { prompt: CUSTOM_TITLE_PROMPT } });
+  });
+
+  it('rolls back desktop close-to-tray preference and surfaces an inline error when writeDesktopPrefs fails', async () => {
+    const readDesktopPrefsMock = vi.fn(async () => ({ closeToTray: true, notifications: true, windowMode: 'switch' as const }));
+    const writeDesktopPrefsMock = vi.fn(async () => { throw new Error('disk full'); });
+    hostMock.current = {
+      kind: 'electron',
+      readDesktopPrefs: readDesktopPrefsMock,
+      writeDesktopPrefs: writeDesktopPrefsMock,
+      supportsDesktopUpdates: vi.fn(async () => false),
+    };
+    const container = await renderSection('general', '/settings/general');
+    const quitBtn = container.querySelector<HTMLButtonElement>('[data-desktop-close-choice="quit"]')!;
+    const trayBtn = container.querySelector<HTMLButtonElement>('[data-desktop-close-choice="tray"]')!;
+    expect(trayBtn.getAttribute('aria-pressed')).toBe('true');
+
+    await click(quitBtn);
+    await vi.waitFor(() => {
+      expect(trayBtn.getAttribute('aria-pressed')).toBe('true');
+      expect(container.querySelector('#st-card-desktop')?.textContent).toContain('could not save that choice');
+    });
   });
 });

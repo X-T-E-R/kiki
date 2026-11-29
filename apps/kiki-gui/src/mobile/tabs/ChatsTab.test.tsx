@@ -177,4 +177,63 @@ describe('ChatsTab pagination and multi-space search', () => {
     expect(container.querySelector('[data-mobile-chat-row="s-deep-local"]')).not.toBeNull();
     expect(container.querySelector('[data-mobile-chat-row="s-deep-remote"]')).not.toBeNull();
   });
+
+  it('displays a partial-failure notice with retry when some spaces fail during multi-space search', async () => {
+    let attempts = 0;
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    roots.push(root);
+    containers.push(container);
+
+    await act(async () => {
+      flushSync(() => {
+        root.render(
+          <I18nProvider>
+            <ChatsTab
+              spaceLabel="All spaces"
+              spaceStatusTone="online"
+              items={[makeItem({ sessionId: 's-1', title: 'Local chat' })]}
+              showSpaceTag
+              onSearch={async () => {
+                attempts += 1;
+                return attempts === 1
+                  ? {
+                    items: [makeItem({ sessionId: 's-1', title: 'Local needle' })],
+                    failedSpaceCount: 2,
+                    failedSpaces: [
+                      { spaceKey: 'remote:a', spaceName: 'Mac' },
+                      { spaceKey: 'remote:b', spaceName: '3090' },
+                    ],
+                  }
+                  : {
+                    items: [makeItem({ sessionId: 's-1', title: 'Local needle' })],
+                    failedSpaceCount: 0,
+                    failedSpaces: [],
+                  };
+              }}
+              onOpenSpaceSheet={() => {}}
+              onOpenItem={() => {}}
+              onMarkRead={() => {}}
+              onArchive={() => {}}
+            />
+          </I18nProvider>,
+        );
+      });
+    });
+
+    const toggleBtn = container.querySelector<HTMLButtonElement>('header button:last-of-type')!;
+    await act(async () => { flushSync(() => { toggleBtn.click(); }); });
+    const searchInput = container.querySelector<HTMLInputElement>('input[type="search"]')!;
+    await act(async () => { flushSync(() => { setNativeInputValue(searchInput, 'needle'); }); });
+
+    const degraded = container.querySelector('[data-mobile-chats-search-degraded="2"]');
+    expect(degraded).not.toBeNull();
+    expect(degraded?.textContent).toContain('2');
+
+    const retryBtn = degraded!.querySelector<HTMLButtonElement>('button')!;
+    await act(async () => { flushSync(() => { retryBtn.click(); }); });
+    expect(attempts).toBe(2);
+    expect(container.querySelector('[data-mobile-chats-search-degraded]')).toBeNull();
+  });
 });

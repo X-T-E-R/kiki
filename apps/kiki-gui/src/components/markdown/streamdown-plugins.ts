@@ -22,9 +22,16 @@ type HeavyKind = 'code' | 'math' | 'mermaid';
 
 const loaded: { code?: CodePlugin; math?: MathPlugin; mermaid?: MermaidPlugin } = {};
 const inflight = new Set<HeavyKind>();
+const loggedFailure = new Set<HeavyKind>();
 let codeFlight: Promise<CodePlugin | undefined> | undefined;
 const listeners = new Set<() => void>();
 let version = 0;
+
+function logPluginFailureOnce(kind: HeavyKind, error: unknown): void {
+  if (loggedFailure.has(kind)) return;
+  loggedFailure.add(kind);
+  console.warn(`[markdown] failed to load @streamdown/${kind}; will retry on next use`, error);
+}
 
 function emit(): void {
   version += 1;
@@ -63,30 +70,45 @@ function makeSafeCode(codePlugin: CodePlugin): CodePlugin {
 function ensure(kind: HeavyKind): void {
   if (loaded[kind] !== undefined || inflight.has(kind)) return;
   inflight.add(kind);
-  const settle = () => {
+  const settle = (succeeded: boolean) => {
     inflight.delete(kind);
-    if (kind !== 'code') emit();
+    if (succeeded && kind !== 'code') emit();
   };
   if (kind === 'code') {
-    codeFlight = import('@streamdown/code')
+    const flight = import('@streamdown/code')
       .then((mod) => {
         loaded.code = makeSafeCode(
           mod.createCodePlugin({ themes: ['github-light', 'github-dark'] }) as CodePlugin,
         );
         return loaded.code;
       })
-      .catch(() => undefined)
-      .finally(settle);
+      .catch((error: unknown) => {
+        if (codeFlight === flight) codeFlight = undefined;
+        logPluginFailureOnce('code', error);
+        return undefined;
+      })
+      .finally(() => { settle(loaded.code !== undefined); });
+    codeFlight = flight;
   } else if (kind === 'math') {
-    import('@streamdown/math')
-      .then((mod) => { loaded.math = mod.createMathPlugin({ singleDollarTextMath: false }); })
-      .catch(() => undefined)
-      .finally(settle);
+    void import('@streamdown/math')
+      .then((mod) => {
+        loaded.math = mod.createMathPlugin({ singleDollarTextMath: false });
+        settle(true);
+      })
+      .catch((error: unknown) => {
+        logPluginFailureOnce('math', error);
+        settle(false);
+      });
   } else {
-    import('@streamdown/mermaid')
-      .then((mod) => { loaded.mermaid = mod.mermaid; })
-      .catch(() => undefined)
-      .finally(settle);
+    void import('@streamdown/mermaid')
+      .then((mod) => {
+        loaded.mermaid = mod.mermaid;
+        settle(true);
+      })
+      .catch((error: unknown) => {
+        logPluginFailureOnce('mermaid', error);
+        settle(false);
+      });
   }
 }
 

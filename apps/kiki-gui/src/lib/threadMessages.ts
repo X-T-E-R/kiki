@@ -136,13 +136,13 @@ export function newestFirst(a: ThreadMessage, b: ThreadMessage): number {
  */
 export function messageJumpHref(message: ThreadMessage): string | undefined {
   if (message.delivery !== 'delivered' || message.target.deleted) return undefined;
-  const session = encodeURIComponent(message.target.ref.session_id);
-  return `/s/${session}?block=${encodeURIComponent(`user-${message.message_id}`)}`;
+  const session = encodeURIComponent(message.target.ref.session_id.toWellFormed());
+  return `/s/${session}?block=${encodeURIComponent(`user-${message.message_id}`.toWellFormed())}`;
 }
 
 /** The thread itself, unless it was deleted. */
 export function endpointHref(endpoint: ThreadEndpoint): string | undefined {
-  return endpoint.deleted ? undefined : `/s/${encodeURIComponent(endpoint.ref.session_id)}`;
+  return endpoint.deleted ? undefined : `/s/${encodeURIComponent(endpoint.ref.session_id.toWellFormed())}`;
 }
 
 export interface RoomGroup {

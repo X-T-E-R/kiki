@@ -4653,8 +4653,18 @@ export class SessionController {
       batch.throughSeq > batch.cursor.seq
         ? { seq: batch.throughSeq, epoch: batch.cursor.epoch }
         : batch.cursor;
-    const store = this.ensureAgentTranscript(agentId);
+    const heldReplay = this.catchupReplay.get(agentId);
+    if (heldReplay !== undefined) {
+      heldReplay.chunks.push(...batch.chunks);
+      if (startCatchUp) void this.catchUpAgent(agentId);
+      return false;
+    }
     const priorCursor = this.timelines.get(agentId)?.cursor;
+    if (this.catchupByAgent.has(agentId)) {
+      this.catchupReplay.set(agentId, { preGapCursor: priorCursor, chunks: [...batch.chunks] });
+      return false;
+    }
+    const store = this.ensureAgentTranscript(agentId);
     const changedTasks = new Set(batch.ops.flatMap((op) => op.op === 'task.upsert' &&
       op.task.kind === 'subagent' && store.getTask(op.task.taskId)?.state !== op.task.state ? [op.task.taskId] : []));
     const previousTodo = store.getTodo('todo');
@@ -4788,6 +4798,16 @@ export class SessionController {
       if (live !== undefined && live.epoch === result.epoch && live.seq > cursor.seq) {
         cursor = live;
       }
+      const unflushed = this.pendingTranscriptBatches.get(agentId);
+      if (unflushed !== undefined) {
+        this.pendingTranscriptBatches.delete(agentId);
+        const existingReplay = this.catchupReplay.get(agentId);
+        if (existingReplay !== undefined) {
+          existingReplay.chunks.push(...unflushed.chunks);
+        } else {
+          this.catchupReplay.set(agentId, { preGapCursor: live, chunks: [...unflushed.chunks] });
+        }
+      }
       const pending = this.catchupReplay.get(agentId);
       this.catchupReplay.delete(agentId);
       const retried: TranscriptOperation[] = [];
@@ -4801,7 +4821,7 @@ export class SessionController {
             chunk.throughSeq > chunk.cursor.seq
               ? { seq: chunk.throughSeq, epoch: chunk.cursor.epoch ?? result.epoch }
               : { seq: chunk.cursor.seq, epoch: chunk.cursor.epoch ?? result.epoch };
-          if (chunk.cursor.seq <= recoveredThroughSeq) {
+          if (chunk.cursor.seq <= recoveredThroughSeq || (chunk.cursor.seq <= cursor.seq && chunkResumeCursor.seq <= cursor.seq)) {
             if (chunkResumeCursor.seq > cursor.seq) cursor = chunkResumeCursor;
             continue;
           }

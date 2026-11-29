@@ -13,6 +13,7 @@ import {
 import { useHost } from '../../host';
 import { isDesktopHost } from '../../host/host';
 import { useI18n } from '../../i18n';
+import { persistUpdatePreference, resolveRollbackDesktopPref } from '../../lib/desktopUpdates';
 import type { KikiClient } from '../../lib/client';
 import { useSpaceSettingsTarget, type SpaceSettingsTarget } from '../../lib/spaceSettings';
 import { useDirtyGuard, useGuardedNavigate } from '../dirtyGuard';
@@ -162,6 +163,9 @@ function WindowModeCard({ sub }: { sub: boolean }) {
   const host = useHost();
   const { t } = useI18n();
   const [prefs, setPrefs] = useState(readDesktopPrefs);
+  const [persistError, setPersistError] = useState<string | null>(null);
+  const confirmedMode = useRef<SpaceWindowMode>(prefs.windowMode);
+  const writeGen = useRef(0);
   // Windowing only exists on the desktop app; the browser shows no card at all.
   const desktop = isDesktopHost(host);
   // What the running process uses; a new choice waits for the next launch.
@@ -169,17 +173,36 @@ function WindowModeCard({ sub }: { sub: boolean }) {
 
   useEffect(() => {
     if (!isDesktopHost(host)) return;
+    let active = true;
     void host.readDesktopPrefs().then((native) => {
-      if (native === null) return;
-      writeDesktopPrefs(native);
-      setPrefs(readDesktopPrefs());
-    });
+      if (!active || native === null) return;
+      confirmedMode.current = native.windowMode;
+      if (writeGen.current === 0) {
+        writeDesktopPrefs(native);
+        setPrefs(readDesktopPrefs());
+      }
+    }).catch(() => {});
+    return () => { active = false; };
   }, [host]);
 
   const choose = (windowMode: SpaceWindowMode) => {
+    setPersistError(null);
     writeDesktopPrefs({ windowMode });
     setPrefs(readDesktopPrefs());
-    if (isDesktopHost(host)) void host.writeDesktopPrefs({ windowMode });
+    if (!isDesktopHost(host)) return;
+    const generation = ++writeGen.current;
+    void persistUpdatePreference(host, { windowMode }).then(
+      () => { confirmedMode.current = windowMode; },
+      async () => {
+        if (generation !== writeGen.current) return;
+        const previous = await resolveRollbackDesktopPref(host, 'windowMode', confirmedMode.current);
+        if (generation !== writeGen.current) return;
+        confirmedMode.current = previous;
+        writeDesktopPrefs({ windowMode: previous });
+        setPrefs(readDesktopPrefs());
+        setPersistError(t('st.about.prefsSaveFailed'));
+      },
+    );
   };
 
   if (!desktop) return null;
@@ -187,29 +210,36 @@ function WindowModeCard({ sub }: { sub: boolean }) {
   return (
     <SectionCard id="st-card-space-window" title={t('st.spaces.windowCardTitle')} scope="app" aside={aside}>
       {!sub ? (
-        <SettingsBox data-space-window-mode={prefs.windowMode} data-testid="space-window-box">
-          <SettingField
-            label={t('st.spaces.windowTitle')}
-            labelId="space-window-label"
-            help={t(prefs.windowMode === 'switch' ? 'st.spaces.windowSwitchDesc' : 'st.spaces.windowWindowsDesc')}
-          >
-            <SettingsSegmented<SpaceWindowMode>
-              ariaLabelledBy="space-window-label"
-              dataAttr="data-space-window-choice"
-              value={prefs.windowMode}
-              onChange={choose}
-              choices={[
-                { value: 'switch', label: t('st.spaces.windowSwitch') },
-                { value: 'windows', label: t('st.spaces.windowWindows') },
-              ]}
-            />
-          </SettingField>
-          <p className="text-[12px] text-ink-faint" data-space-window-note>
-            {prefs.windowMode !== launched
-              ? <span className="font-normal text-amber-ink">{t('st.spaces.windowPending')}</span>
-              : t('st.spaces.windowNextLaunch')}
-          </p>
-        </SettingsBox>
+        <>
+          <SettingsBox data-space-window-mode={prefs.windowMode} data-testid="space-window-box">
+            <SettingField
+              label={t('st.spaces.windowTitle')}
+              labelId="space-window-label"
+              help={t(prefs.windowMode === 'switch' ? 'st.spaces.windowSwitchDesc' : 'st.spaces.windowWindowsDesc')}
+            >
+              <SettingsSegmented<SpaceWindowMode>
+                ariaLabelledBy="space-window-label"
+                dataAttr="data-space-window-choice"
+                value={prefs.windowMode}
+                onChange={choose}
+                choices={[
+                  { value: 'switch', label: t('st.spaces.windowSwitch') },
+                  { value: 'windows', label: t('st.spaces.windowWindows') },
+                ]}
+              />
+            </SettingField>
+            <p className="text-[12px] text-ink-faint" data-space-window-note>
+              {prefs.windowMode !== launched
+                ? <span className="font-normal text-amber-ink">{t('st.spaces.windowPending')}</span>
+                : t('st.spaces.windowNextLaunch')}
+            </p>
+          </SettingsBox>
+          {persistError === null ? null : (
+            <div className="mt-3">
+              <FeedbackLine feedback={{ tone: 'error', text: persistError }} />
+            </div>
+          )}
+        </>
       ) : null}
     </SectionCard>
   );

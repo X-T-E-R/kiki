@@ -362,8 +362,8 @@ export function previewResourceKey(resource: Pick<PreviewResource, 'source'>, cw
     const sourceSuffix =
       source.sourceId === undefined || source.sourceId === ''
         ? ''
-        : `:${encodeURIComponent(source.sourceId)}`;
-    return `attachment:${encodeURIComponent(source.sessionId)}:${encodeURIComponent(source.fileId)}${sourceSuffix}`;
+        : `:${encodeURIComponent(source.sourceId.toWellFormed())}`;
+    return `attachment:${encodeURIComponent(source.sessionId.toWellFormed())}:${encodeURIComponent(source.fileId.toWellFormed())}${sourceSuffix}`;
   }
   return `url:${source.url}`;
 }

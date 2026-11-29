@@ -734,4 +734,37 @@ describe('URLs, domains, localhost/IPv4, URI schemes, and multi-space routes vs 
       expect(isNetworkHostTarget(codeIdent), codeIdent).toBe(false);
     }
   });
+
+  it('does not throw URIError when wrapping file targets containing lone UTF-16 surrogates', () => {
+    for (const bad of [
+      'report\uD83D.md',
+      'notes/plan-\uD83D.md',
+      'out/\uDE00x.png',
+      'docs/\uD800a.md',
+      'a\uDC00.png',
+    ]) {
+      const wrapped = wrapFileLinkTarget(bad);
+      expect(wrapped).toBeDefined();
+      expect(wrapped?.startsWith(FILE_LINK_SENTINEL)).toBe(true);
+      expect(unwrapFileLinkTarget(wrapped!)).toBe(bad.toWellFormed());
+    }
+  });
+
+  it('does not turn prose framework names, abbreviations, method calls, timestamps, or IPv6 URLs into local file references', () => {
+    const prose = [
+      'Built with Node.js, Next.js, Vue.js, Three.js, and Foo.js.',
+      'Use e.g. this or i.e. that, etc.',
+      'Call console.log(), foo.py(), foo.bar(), or a.b.c.d at 12:30:45.txt.',
+      'Check http://[::1]:8080/test.md and [::1]:8080/test.md and main.py:１２.',
+    ].join(' ');
+    expect(findFileReferences(prose)).toEqual([]);
+
+    expect(findFileReferences('请看 README.md。然后查看《CHANGELOG.md》和（src/app.ts）以及 src/Foo.js 与 Node.js:42').map((r) => r.target)).toEqual([
+      'README.md',
+      'CHANGELOG.md',
+      'src/app.ts',
+      'src/Foo.js',
+      'Node.js:42',
+    ]);
+  });
 });

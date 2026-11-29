@@ -11,7 +11,7 @@ export interface MdastNodeLike {
 }
 
 const BARE_SCHEME_URL_RE = /(?:https?|wss?|ftp):\/\/[^\s<>"'`，。；：！？、（）【】「」『』〈〉《》“”‘’]+/giu;
-const BARE_HOST_TOKEN_RE = /(?<![A-Za-z0-9_@./\\:=-])([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?::\d{1,5})?(?:\/[^\s<>"'`，。；：！？、（）【】「」『』〈〉《》“”‘’]*)?)/gu;
+const BARE_HOST_TOKEN_RE = /(?<![A-Za-z0-9_@./\\:=-])((?:\[[0-9a-fA-F:]+\](?::\d{1,5})?|[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?::\d{1,5})?)(?:\/[^\s<>"'`，。；：！？、（）【】「」『』〈〉《》“”‘’]*)?)/gu;
 const BARE_LOCALHOST_ONLY_RE = /^localhost$/iu;
 const BARE_IPV4_ONLY_RE = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/u;
 const RESERVED_PROSE_ONLY_TLDS = new Set(['test', 'example', 'invalid']);
@@ -71,7 +71,7 @@ function isAutolinkableBareHost(candidate: string): boolean {
 }
 
 function scanBareHostTokens(segment: string, baseOffset: number, out: BareUrlMatch[]): void {
-  if (!segment.includes('.') && !segment.toLowerCase().includes('localhost')) return;
+  if (!segment.includes('.') && !segment.includes('[') && !segment.toLowerCase().includes('localhost')) return;
   for (const match of segment.matchAll(BARE_HOST_TOKEN_RE)) {
     const raw = match[1]!;
     const candidate = trimTrailingUrlPunctuation(raw);
@@ -84,7 +84,7 @@ function scanBareHostTokens(segment: string, baseOffset: number, out: BareUrlMat
 }
 
 export function findBareUrlsInText(text: string): BareUrlMatch[] {
-  if (!text.includes('.') && !text.includes('://') && !text.toLowerCase().includes('localhost')) {
+  if (!text.includes('.') && !text.includes('://') && !text.includes('[') && !text.toLowerCase().includes('localhost')) {
     return [];
   }
   const matches: BareUrlMatch[] = [];

@@ -13,16 +13,16 @@ export type ConversationLink = {
 
 function spacePrefix(space?: ConversationLinkSpace): string {
   if (space?.connectionId !== undefined && space.connectionId !== '') {
-    return `/p/${encodeURIComponent(space.connectionId)}`;
+    return `/p/${encodeURIComponent(space.connectionId.toWellFormed())}`;
   }
   if (space?.localHomeId !== undefined && space.localHomeId !== '' && space.localHomeId !== 'main') {
-    return `/h/${encodeURIComponent(space.localHomeId)}`;
+    return `/h/${encodeURIComponent(space.localHomeId.toWellFormed())}`;
   }
   return '';
 }
 
 export function roomRefLink(roomId: string, space?: ConversationLinkSpace): string {
-  return `${spacePrefix(space)}/rooms/${encodeURIComponent(roomId)}`;
+  return `${spacePrefix(space)}/rooms/${encodeURIComponent(roomId.toWellFormed())}`;
 }
 
 /** The in-app route for a conversation object of either kind. */
