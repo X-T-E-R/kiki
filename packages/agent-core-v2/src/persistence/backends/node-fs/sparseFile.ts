@@ -20,7 +20,7 @@ const FALLBACK_SPARSE_PROBE_OFFSETS = [
   192 * 1024,
   256 * 1024,
 ] as const;
-const WORKER_IDLE_TIMEOUT_MS = 2_000;
+const WORKER_IDLE_TIMEOUT_MS = 60_000;
 const SPARSE_MARKER_RETRY_BASE_MS = 25;
 const SPARSE_MARKER_RETRY_MAX_MS = 100;
 const PENDING_SPARSE_MARKER_UNLINKS = new Set<string>();
@@ -227,10 +227,15 @@ function ensureWin32Worker(): Win32SparseWorker {
     exitHookRegistered = true;
     process.once('exit', () => closeSparseFileWorker());
   }
-  const proc = spawn(helperPath, ['--sparse-worker', 'v1'], {
-    stdio: ['pipe', 'pipe', 'ignore'],
-    windowsHide: true,
-  });
+  let proc: ChildProcessByStdio<Writable, Readable, null>;
+  try {
+    proc = spawn(helperPath, ['--sparse-worker', 'v1'], {
+      stdio: ['pipe', 'pipe', 'ignore'],
+      windowsHide: true,
+    });
+  } catch (error) {
+    throw new SparseHelperUnavailableError(error instanceof Error ? error.message : String(error));
+  }
   proc.unref();
   (proc.stdin as unknown as { unref?: () => void }).unref?.();
   (proc.stdout as unknown as { unref?: () => void }).unref?.();
@@ -295,17 +300,22 @@ function runWin32Raw(command: string): Promise<string[]> {
       clearTimeout(idleTimer);
       idleTimer = undefined;
     }
-    const worker = ensureWin32Worker();
-    setWorkerRef(worker, true);
     try {
-      await worker.ready;
-      worker.proc.stdin.write(`${command}\n`);
-      const response = await worker.nextLine();
-      return response.split('\t');
+      const worker = ensureWin32Worker();
+      setWorkerRef(worker, true);
+      try {
+        await worker.ready;
+        worker.proc.stdin.write(`${command}\n`);
+        const response = await worker.nextLine();
+        return response.split('\t');
+      } finally {
+        if (pendingCommands - 1 === 0 && activeWorker === worker) {
+          setWorkerRef(worker, false);
+        }
+      }
     } finally {
       pendingCommands = Math.max(0, pendingCommands - 1);
       if (pendingCommands === 0) {
-        if (activeWorker === worker) setWorkerRef(worker, false);
         armIdleClose();
       }
     }

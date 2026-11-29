@@ -179,8 +179,9 @@ export function resolveThinkingEffortForModel(
     const efforts = effortsFor(model);
     if (model === undefined || effort === 'off' && model.alwaysThinking === true
       || effort !== 'off' && (efforts.length > 0 ? !efforts.includes(effort) : !modelSupportsThinking(model))) {
+      const supportedHint = efforts.length > 0 ? ` (supported: ${efforts.join(', ')})` : '';
       throw new Error2(CONFIG_INVALID_ERROR_CODE,
-        `Thinking effort "${effort}" is not supported by the selected model. Provide a supported effort or correct its default.`,
+        `Thinking effort "${effort}" is not supported by the selected model${supportedHint}. Provide a supported effort or correct its default.`,
         { details: { thinkingEffort: effort, supportedEfforts: [...efforts] } });
     }
     return effort;

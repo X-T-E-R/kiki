@@ -33,8 +33,13 @@ import { createIpcHandlers } from '#/main/registerIpc';
 import { SpaceCatalog } from '#/main/spaceCatalog';
 import { combineSpaceAttentionTotal, OVERLAY_SIZE, renderPendingBadgeRgba } from '#/main/spaceBadge';
 import { parseSubscribeIntent, SubscribeIntentQueue } from '#/main/subscribeIntent';
-import { isAllowedRendererPermission, WindowService } from '#/main/windowService';
-import { rescueWindowBounds } from '#/main/windowState';
+import {
+  isAllowedRendererPermission,
+  mergeHostResolverRules,
+  mergeProxyBypassList,
+  WindowService,
+} from '#/main/windowService';
+import { rescueWindowBounds, selectPersistedWindowState } from '#/main/windowState';
 import { IPC_CHANNELS, IPC_EVENTS } from '#/shared/ipcChannels';
 import { verifyFuseConfig } from '../scripts/verify-fuses.mjs';
 import { writeElectronBuildReceipt } from '../scripts/write-build-receipt.mjs';
@@ -987,5 +992,110 @@ describe('save sink, notifications, prefs, updates, IPC Zod validation, and Elec
     // Unlisted permissions remain denied even on trusted origins.
     expect(isAllowedRendererPermission('geolocation', 'kiki-app://localhost', allowedOrigins)).toBe(false);
     expect(isAllowedRendererPermission('media', 'http://127.0.0.1:58627', allowedOrigins)).toBe(false);
+
+    // Fullscreen is allowed for trusted renderer origins and for child iframes hosted inside a trusted top-level frame,
+    // while clipboard/notification permissions stay strictly bound to the requesting origin.
+    expect(isAllowedRendererPermission('fullscreen', 'kiki-app://localhost', allowedOrigins)).toBe(true);
+    expect(isAllowedRendererPermission('fullscreen', 'http://127.0.0.1:58627/s/session-1', allowedOrigins)).toBe(true);
+    expect(
+      isAllowedRendererPermission(
+        'fullscreen',
+        'http://0123456789abcdef0123456789abcdef.kiki-document.localhost:54321/html-preview/id/index.html',
+        allowedOrigins,
+        'kiki-app://localhost/s/session-1',
+      ),
+    ).toBe(true);
+    expect(
+      isAllowedRendererPermission(
+        'fullscreen',
+        'https://player.example.test/embed',
+        allowedOrigins,
+        'http://127.0.0.1:58627/',
+      ),
+    ).toBe(true);
+    expect(
+      isAllowedRendererPermission(
+        'fullscreen',
+        'https://evil.example/embed',
+        allowedOrigins,
+        'https://evil.example/',
+      ),
+    ).toBe(false);
+    expect(
+      isAllowedRendererPermission(
+        'clipboard-read',
+        'http://0123456789abcdef0123456789abcdef.kiki-document.localhost:54321/',
+        allowedOrigins,
+        'kiki-app://localhost/',
+      ),
+    ).toBe(false);
+    expect(
+      isAllowedRendererPermission(
+        'notifications',
+        'https://player.example.test/embed',
+        allowedOrigins,
+        'kiki-app://localhost/',
+      ),
+    ).toBe(false);
+  });
+
+  it('guards window-state persistence during HTML5 fullscreen and merges Chromium loopback proxy bypass rules', () => {
+    const preState = {
+      x: 120,
+      y: 80,
+      width: 1440,
+      height: 920,
+      isMaximized: false,
+      isFullScreen: false,
+    };
+    const duringHtmlFs = selectPersistedWindowState(
+      {
+        bounds: { x: 0, y: 0, width: 2560, height: 1440 },
+        normalBounds: { x: 0, y: 0, width: 2560, height: 1440 },
+        isMaximized: false,
+        isFullScreen: true,
+        isHtmlFullScreen: true,
+      },
+      preState,
+    );
+    expect(duringHtmlFs).toEqual(preState);
+
+    const afterHtmlFs = selectPersistedWindowState(
+      {
+        bounds: { x: 140, y: 90, width: 1440, height: 920 },
+        normalBounds: { x: 140, y: 90, width: 1440, height: 920 },
+        isMaximized: false,
+        isFullScreen: false,
+        isHtmlFullScreen: false,
+      },
+      preState,
+    );
+    expect(afterHtmlFs).toEqual({
+      x: 140,
+      y: 90,
+      width: 1440,
+      height: 920,
+      isMaximized: false,
+      isFullScreen: false,
+    });
+
+    expect(mergeHostResolverRules('')).toBe('MAP *.kiki-document.localhost 127.0.0.1');
+    expect(mergeHostResolverRules('MAP foo.test 127.0.0.1')).toBe(
+      'MAP foo.test 127.0.0.1, MAP *.kiki-document.localhost 127.0.0.1',
+    );
+    expect(mergeHostResolverRules('MAP *.kiki-document.localhost 127.0.0.1')).toBe(
+      'MAP *.kiki-document.localhost 127.0.0.1',
+    );
+
+    const mergedBypass = mergeProxyBypassList('*.corp.example;localhost');
+    expect(mergedBypass.split(';')).toEqual([
+      '*.corp.example',
+      'localhost',
+      '<local>',
+      '*.localhost',
+      '*.kiki-document.localhost',
+      '127.0.0.1',
+      '[::1]',
+    ]);
   });
 });

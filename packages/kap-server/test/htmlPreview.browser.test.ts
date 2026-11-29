@@ -254,3 +254,132 @@ it.skipIf(process.env['KIKI_HTML_ORIGIN_PROOF'] === undefined)('preserves browse
     await writeFile(join(output, 'proof.json'), JSON.stringify({ unauthorizedStatus: unauthorized.status, openedStatus: openedResponse.status, payload, automaticPayload, automaticStatus: automaticResponse.status, fileProof, baselineProof, automaticProof, automaticOutsideProof, automaticVolumeRootProof, documentProof, outsideProof, volumeRootProof, baselineLayout, previewLayout, automaticResponses: automaticResponses.filter(({ url }) => /(?:styles|diagram|runtime|missing|adjacent-project|volume-root)/u.test(url)), previewResponses: previewResponses.filter(({ url }) => /(?:styles|diagram|runtime|missing|adjacent-project|volume-root)/u.test(url)), keyboard, nestedProof, afterReload, parentFixture, parentCsp: parentResponse?.headers()['content-security-policy'], isolation, afterClose, sandbox: preview.sandbox }, null, 2));
   } finally { await context.close(); await app.close(); }
 }, 60_000);
+
+it.skipIf(process.env['KIKI_HTML_ORIGIN_PROOF'] === undefined)('auto-allows standalone external CDN HTML while gating hybrid local+CDN HTML behind explicit upgrade', async () => {
+  const output = process.env['KIKI_HTML_ORIGIN_PROOF']!;
+  const root = join(output, 'cdn-fixture');
+  await mkdir(root, { recursive: true });
+  const standalonePath = join(root, 'standalone.html');
+  const hybridPath = join(root, 'hybrid.html');
+  await writeFile(join(root, 'local.css'), 'body{--local-ok:"yes";background:rgb(245,248,250)}');
+  await writeFile(join(root, 'sibling-secret.txt'), 'sibling-secret');
+  await writeFile(
+    standalonePath,
+    '<!doctype html><html><head><link rel="stylesheet" href="https://cdn.example.test/theme.css"><script src="https://cdn.example.test/widget.js"></script></head><body><h1 id="title">Standalone</h1></body></html>',
+  );
+  await writeFile(
+    hybridPath,
+    '<!doctype html><html><head><link rel="stylesheet" href="./local.css"><script src="https://cdn.example.test/widget.js"></script></head><body><h1 id="title">Hybrid</h1></body></html>',
+  );
+  const hostFs = {
+    realpath,
+    readText: (path: string) => readFile(path, 'utf8'),
+    stat: async (path: string) => {
+      const s = await stat(path);
+      return { isFile: s.isFile(), isDirectory: s.isDirectory(), size: s.size, mtimeMs: s.mtimeMs, ino: s.ino };
+    },
+  };
+  const app = Fastify();
+  app.addHook('onRequest', createOriginHook({}));
+  app.addHook('onRequest', createAuthHook({ isValid: async (token: string) => token === 'test-owner' } as IAuthTokenService));
+  app.get('/parent', async (_req, reply) =>
+    reply.type('text/html').send('<!doctype html><script>window.blockedMessages=[];window.addEventListener("message",e=>{if(e.data&&e.data.type==="kiki:html-preview-csp-blocked")window.blockedMessages.push({origin:e.origin,data:e.data})});</script><iframe></iframe>'),
+  );
+  registerHtmlPreviewRoutes(app, { accessor: { get: () => hostFs } } as unknown as Scope, {} as RemoteConnectionManager);
+  const endpoint = await app.listen({ host: '127.0.0.1', port: 0 });
+  const { chromium } = await import('playwright');
+  const context = await chromium.launchPersistentContext(join(output, 'browser-profile-cdn'), {
+    executablePath: process.env['KIKI_HTML_BROWSER'],
+    headless: true,
+    viewport: { width: 1280, height: 800 },
+    reducedMotion: 'reduce',
+  });
+  try {
+    const page = await context.newPage();
+    await page.route('https://cdn.example.test/theme.css', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'text/css', body: '#title{color:rgb(23,94,84)}' });
+    });
+    await page.route('https://cdn.example.test/widget.js', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'text/javascript', body: 'window.__cdnWidgetLoaded=true;' });
+    });
+
+    const standaloneOpen = await fetch(endpoint + '/api/fs:html-preview', {
+      method: 'POST',
+      headers: { authorization: 'Bearer test-owner', 'content-type': 'application/json' },
+      body: JSON.stringify({ path: standalonePath, workspace_root: root }),
+    });
+    expect(standaloneOpen.status).toBe(200);
+    const standalone = (await standaloneOpen.json() as { data: { url: string; sandbox: string; network_mode?: string } }).data;
+    expect(standalone.network_mode).toBe('standalone-web');
+
+    await page.goto(endpoint + '/parent');
+    await page.locator('iframe').evaluate((el, preview) => {
+      const f = el as HTMLIFrameElement;
+      f.sandbox.value = preview.sandbox;
+      f.src = preview.url;
+    }, standalone);
+    await page.frameLocator('iframe').locator('#title').waitFor();
+    const standaloneFrame = page.frames().find((f) => f.url().startsWith(standalone.url))!;
+    await standaloneFrame.waitForFunction(() => Reflect.get(window, '__cdnWidgetLoaded') === true);
+    const standaloneResult = await standaloneFrame.evaluate(async () => ({
+      color: getComputedStyle(document.querySelector('#title')!).color,
+      widget: Reflect.get(window, '__cdnWidgetLoaded'),
+      siblingStatus: (await fetch('./sibling-secret.txt')).status,
+    }));
+    expect(standaloneResult).toEqual({ color: 'rgb(23, 94, 84)', widget: true, siblingStatus: 403 });
+
+    const hybridDefaultOpen = await fetch(endpoint + '/api/fs:html-preview', {
+      method: 'POST',
+      headers: { authorization: 'Bearer test-owner', 'content-type': 'application/json' },
+      body: JSON.stringify({ path: hybridPath, workspace_root: root }),
+    });
+    expect(hybridDefaultOpen.status).toBe(200);
+    const hybridDefault = (await hybridDefaultOpen.json() as { data: { url: string; sandbox: string; network_mode?: string } }).data;
+    expect(hybridDefault.network_mode).toBe('local-tree');
+
+    await page.evaluate(() => { Reflect.set(window, 'blockedMessages', []); });
+    await page.locator('iframe').evaluate((el, preview) => {
+      const f = el as HTMLIFrameElement;
+      f.sandbox.value = preview.sandbox;
+      f.src = preview.url;
+    }, hybridDefault);
+    await page.frameLocator('iframe').locator('#title').waitFor();
+    await page.waitForFunction(() => (Reflect.get(window, 'blockedMessages') as unknown[]).length > 0);
+    const hybridDefaultFrame = page.frames().find((f) => f.url().startsWith(hybridDefault.url))!;
+    const hybridBefore = await hybridDefaultFrame.evaluate(() => ({
+      localCss: getComputedStyle(document.body).backgroundColor,
+      widget: Reflect.get(window, '__cdnWidgetLoaded') === true,
+    }));
+    const blockedMsgs = await page.evaluate(() => Reflect.get(window, 'blockedMessages') as Array<{ origin: string; data: { blockedUri: string } }>);
+    expect(hybridBefore).toEqual({ localCss: 'rgb(245, 248, 250)', widget: false });
+    expect(blockedMsgs[0]?.origin).toBe(new URL(hybridDefault.url).origin);
+    expect(blockedMsgs[0]?.data.blockedUri).toBe('https://cdn.example.test/widget.js');
+
+    const hybridUpgradeOpen = await fetch(endpoint + '/api/fs:html-preview', {
+      method: 'POST',
+      headers: { authorization: 'Bearer test-owner', 'content-type': 'application/json' },
+      body: JSON.stringify({ path: hybridPath, workspace_root: root, allow_external_resources: true }),
+    });
+    expect(hybridUpgradeOpen.status).toBe(200);
+    const hybridUpgraded = (await hybridUpgradeOpen.json() as { data: { url: string; sandbox: string; network_mode?: string } }).data;
+    expect(hybridUpgraded.network_mode).toBe('trusted-hybrid');
+
+    const upgradedNavigated = page.waitForEvent('framenavigated', (f) => f.url().startsWith(hybridUpgraded.url));
+    await page.locator('iframe').evaluate((el, preview) => {
+      const f = el as HTMLIFrameElement;
+      f.sandbox.value = preview.sandbox;
+      f.src = preview.url;
+    }, hybridUpgraded);
+    const hybridUpgradedFrame = await upgradedNavigated;
+    await hybridUpgradedFrame.locator('#title').waitFor();
+    await hybridUpgradedFrame.waitForFunction(() => Reflect.get(window, '__cdnWidgetLoaded') === true);
+    const hybridAfter = await hybridUpgradedFrame.evaluate(() => ({
+      localCss: getComputedStyle(document.body).backgroundColor,
+      widget: Reflect.get(window, '__cdnWidgetLoaded') === true,
+    }));
+    expect(hybridAfter).toEqual({ localCss: 'rgb(245, 248, 250)', widget: true });
+  } finally {
+    await context.close();
+    await app.close();
+  }
+}, 60_000);

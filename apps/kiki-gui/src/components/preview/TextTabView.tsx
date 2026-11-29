@@ -28,13 +28,16 @@ import {
   ChangedOnDiskStrip,
   classifyHtmlPreviewError,
   DelayedReadingNotice,
+  HtmlExternalResourcesStrip,
   isLocalKikiComputer,
   isRemoteUnavailableError,
   PreviewReadFailureView,
   readPreviewFileText,
   readWorkspaceTextViaSession,
+  resolvePreviewUrl,
   SandboxedHtmlPreview,
   SESSION_FS_READ_MAX_BYTES,
+  useHtmlPreviewCspBlocked,
   type HtmlPreviewState,
 } from './shared';
 
@@ -126,6 +129,16 @@ export function TextTabView({
   const htmlRootInput = htmlRootDraftMatches ? htmlRootDraft.input : workspaceRoot ?? '';
   const htmlRootOverride = htmlRootDraftMatches ? htmlRootDraft.override : undefined;
   const [htmlPreviewState, setHtmlPreviewState] = useState<HtmlPreviewState>({ status: 'idle' });
+  const [allowExternalScope, setAllowExternalScope] = useState<{
+    readonly client: KikiClient | undefined;
+    readonly path: string;
+    readonly workspaceRoot?: string;
+  } | null>(null);
+  const allowExternalResources =
+    allowExternalScope !== null &&
+    allowExternalScope.client === client &&
+    allowExternalScope.path === path &&
+    allowExternalScope.workspaceRoot === workspaceRoot;
   const expiryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [fullMarkdown, setFullMarkdown] = useState<{
     controller: HostFileEditorController; client: KikiClient; path: string;
@@ -153,9 +166,12 @@ export function TextTabView({
     let cancelled = false;
     let activePreviewId: string | null = null;
     setHtmlPreviewState({ status: 'loading' });
-    const request = remoteBrokerHtmlScope && htmlRootOverride !== undefined
+    const baseRequest = remoteBrokerHtmlScope && htmlRootOverride !== undefined
       ? { path, root: htmlRootOverride }
       : { path, workspace_root: workspaceRoot };
+    const request = allowExternalResources
+      ? { ...baseRequest, allow_external_resources: true }
+      : baseRequest;
     client.openHtmlPreview(request).then(
       (response) => {
         if (cancelled) {
@@ -163,13 +179,14 @@ export function TextTabView({
           return;
         }
         activePreviewId = response.preview_id;
-        const resolvedUrl = new URL(response.url, client.baseUrl).toString();
+        const resolvedUrl = resolvePreviewUrl(response.url, client.baseUrl);
         setHtmlPreviewState({
           status: 'ready',
           previewId: response.preview_id,
           url: resolvedUrl,
           sandbox: response.sandbox,
           expiresAt: response.expires_at,
+          networkMode: response.network_mode,
         });
         const ttl = Math.max(0, response.expires_at - Date.now());
         if (expiryTimerRef.current !== null) clearTimeout(expiryTimerRef.current);
@@ -192,7 +209,7 @@ export function TextTabView({
         activePreviewId = null;
       }
     };
-  }, [client, html, path, reloadKey, remoteBrokerHtmlScope, htmlRootOverride, workspaceRoot]);
+  }, [client, html, path, reloadKey, remoteBrokerHtmlScope, htmlRootOverride, workspaceRoot, allowExternalResources]);
 
   useEffect(() => {
     if (client === undefined) {
@@ -219,9 +236,23 @@ export function TextTabView({
     };
   }, [client, host, localKikiComputer, path, remoteBrokerHtmlScope, sessionId, workspaceRoot]);
 
+  const skipNextGenerationHtmlReloadRef = useRef(false);
   const reloadTab = useCallback(() => {
-    void controller?.reload();
-    if (html) setReloadKey((k) => k + 1);
+    if (html) {
+      skipNextGenerationHtmlReloadRef.current = true;
+      setReloadKey((k) => k + 1);
+    }
+    const activeController = controller;
+    if (activeController === null) {
+      skipNextGenerationHtmlReloadRef.current = false;
+      return;
+    }
+    const generationBefore = activeController.getState().generation;
+    void activeController.reload().finally(() => {
+      if (activeController.getState().generation === generationBefore) {
+        skipNextGenerationHtmlReloadRef.current = false;
+      }
+    });
   }, [controller, html]);
 
   useEffect(() => {
@@ -235,21 +266,6 @@ export function TextTabView({
     if (becameVisible) void controller?.checkDiskChange();
   }, [visible, controller]);
 
-  const prevWriteEpochRef = useRef(fileWriteEpoch);
-  useEffect(() => {
-    if (fileWriteEpoch !== prevWriteEpochRef.current) {
-      prevWriteEpochRef.current = fileWriteEpoch;
-      void controller?.checkDiskChange();
-    }
-  }, [fileWriteEpoch, controller]);
-
-  useEffect(() => {
-    if (!visible) return undefined;
-    const onFocus = () => { void controller?.checkDiskChange(); };
-    window.addEventListener('focus', onFocus);
-    return () => { window.removeEventListener('focus', onFocus); };
-  }, [visible, controller]);
-
   const subscribe = useMemo(
     () => controller?.subscribe ?? (() => () => {}),
     [controller],
@@ -261,6 +277,60 @@ export function TextTabView({
     [controller],
   );
   const snap = useSyncExternalStore(subscribe, getState);
+  const snapDirtyRef = useRef(snap.dirty);
+  snapDirtyRef.current = snap.dirty;
+
+  const prevWriteEpochRef = useRef(fileWriteEpoch);
+  useEffect(() => {
+    if (fileWriteEpoch !== prevWriteEpochRef.current) {
+      prevWriteEpochRef.current = fileWriteEpoch;
+      void controller?.checkDiskChange();
+      if (html && !snapDirtyRef.current) {
+        setReloadKey((k) => k + 1);
+      }
+    }
+  }, [fileWriteEpoch, controller, html]);
+
+  const prevControllerRef = useRef(controller);
+  const prevLastSavedAtRef = useRef<number | undefined>(snap.lastSavedAt);
+  const prevGenerationRef = useRef(snap.generation);
+  useEffect(() => {
+    if (prevControllerRef.current !== controller) {
+      prevControllerRef.current = controller;
+      prevLastSavedAtRef.current = snap.lastSavedAt;
+      prevGenerationRef.current = snap.generation;
+      skipNextGenerationHtmlReloadRef.current = false;
+      return;
+    }
+    let shouldRefreshHtml = false;
+    if (snap.lastSavedAt !== prevLastSavedAtRef.current) {
+      prevLastSavedAtRef.current = snap.lastSavedAt;
+      if (snap.lastSavedAt !== undefined) shouldRefreshHtml = true;
+    }
+    if (snap.generation !== prevGenerationRef.current) {
+      const hadSettledGeneration = prevGenerationRef.current > 0;
+      prevGenerationRef.current = snap.generation;
+      if (hadSettledGeneration && !snap.dirty) {
+        if (skipNextGenerationHtmlReloadRef.current) {
+          skipNextGenerationHtmlReloadRef.current = false;
+        } else {
+          shouldRefreshHtml = true;
+        }
+      }
+    }
+    if (html && shouldRefreshHtml) {
+      setReloadKey((k) => k + 1);
+    }
+  }, [controller, html, snap.dirty, snap.generation, snap.lastSavedAt]);
+
+  const blockedExternalCount = useHtmlPreviewCspBlocked(htmlPreviewState, allowExternalResources);
+
+  useEffect(() => {
+    if (!visible) return undefined;
+    const onFocus = () => { void controller?.checkDiskChange(); };
+    window.addEventListener('focus', onFocus);
+    return () => { window.removeEventListener('focus', onFocus); };
+  }, [visible, controller]);
   const textReadFailed = html
     ? snap.status === 'error' && htmlPreviewState.status === 'error'
     : snap.status === 'error';
@@ -568,7 +638,7 @@ export function TextTabView({
         renderedMode={hasRenderedMode && !textReadFailed ? mode : undefined}
         onToggleRenderedMode={hasRenderedMode && !textReadFailed ? setMode : undefined}
         onFindInFile={
-          snap.status === 'ready' && !html
+          snap.status === 'ready'
             ? () => {
                 if (hasRenderedMode && mode !== 'source') setMode('source');
                 setSearchNonce((n) => n + 1);
@@ -713,7 +783,13 @@ export function TextTabView({
               <>
                 {htmlPreviewState.status === 'ready' ? (
                   <div hidden={showEditor} className={`min-h-0 flex-1 flex-col ${showEditor ? 'hidden' : 'flex'}`}>
-                    <SandboxedHtmlPreview url={htmlPreviewState.url} sandbox={htmlPreviewState.sandbox} title={name} />
+                    <HtmlExternalResourcesStrip
+                      blockedCount={blockedExternalCount}
+                      onAllowExternal={() => {
+                        setAllowExternalScope({ client, path, workspaceRoot });
+                      }}
+                    />
+                    <SandboxedHtmlPreview key={reloadKey} url={htmlPreviewState.url} sandbox={htmlPreviewState.sandbox} title={name} />
                   </div>
                 ) : null}
                 {!showEditor && htmlPreviewState.status !== 'ready' ? (

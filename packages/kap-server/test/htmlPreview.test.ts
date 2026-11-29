@@ -16,7 +16,14 @@ import {
 } from '@kiki/agent-core-v2';
 import { IBlobStore } from '@kiki/agent-core-v2/persistence/interface/blobStore';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { registerHtmlPreviewRoutes, HTML_PREVIEW_OPAQUE_CSP } from '../src/routes/htmlPreview';
+import {
+  classifyHtmlDependencies,
+  HTML_PREVIEW_CSP,
+  HTML_PREVIEW_EXTERNAL_CSP,
+  HTML_PREVIEW_EXTERNAL_OPAQUE_CSP,
+  HTML_PREVIEW_OPAQUE_CSP,
+  registerHtmlPreviewRoutes,
+} from '../src/routes/htmlPreview';
 import { RemoteConnectionManager } from '../src/services/connections/manager';
 import { createOriginHook, isOriginAllowed } from '../src/middleware/origin';
 import { createSecurityHeadersHook } from '../src/middleware/securityHeaders';
@@ -1201,4 +1208,164 @@ it('injects link navigation shim only on document navigations and handles hash, 
   expect(dispatchLinkClick({ href: 'https://example.com/file.zip', download: '' })).toBe(false);
   expect(dispatchLinkClick({ href: 'javascript:alert(1)' })).toBe(false);
   expect(openedPopups).toHaveLength(countBefore);
+});
+
+describe('capability-separated external resource preview modes', () => {
+  it('classifies standalone web, local-tree, hybrid, and plain HTML dependencies accurately', () => {
+    expect(classifyHtmlDependencies(Buffer.from('<!doctype html><script src="https://cdn.example.test/tw.js"></script><link rel="stylesheet" href="https://fonts.example.test/inter.css"><h1>Hi</h1>'))).toEqual({
+      hasExternal: true,
+      hasLocalRelative: false,
+    });
+    expect(classifyHtmlDependencies(Buffer.from('<!doctype html><style>@import url("https://fonts.example.test/a.css");</style><script type="module">import x from "https://esm.example.test/x";</script>'))).toEqual({
+      hasExternal: true,
+      hasLocalRelative: false,
+    });
+    expect(classifyHtmlDependencies(Buffer.from('<!doctype html><link rel="stylesheet" href="./local.css"><script src="https://cdn.example.test/chart.js"></script>'))).toEqual({
+      hasExternal: true,
+      hasLocalRelative: true,
+    });
+    expect(classifyHtmlDependencies(Buffer.from('<!doctype html><script src="../app.js"></script>'))).toEqual({
+      hasExternal: false,
+      hasLocalRelative: true,
+    });
+    expect(classifyHtmlDependencies(Buffer.from('<!doctype html><h1>Plain</h1><a href="https://example.test/docs">Docs</a>'))).toEqual({
+      hasExternal: false,
+      hasLocalRelative: false,
+    });
+  });
+
+  it('auto-promotes standalone external-CDN HTML to fileOnly standalone-web mode while isolating sibling files', async () => {
+    const { app, root } = await fixture();
+    const standaloneFile = join(root, 'slides/standalone.html');
+    await writeFile(standaloneFile, '<!doctype html><link rel="stylesheet" href="https://cdn.example.test/style.css"><script src="https://cdn.example.test/app.js"></script><h1>Standalone CDN</h1>');
+    const opened = await app.inject({ method: 'POST', url: '/api/fs:html-preview', payload: { path: standaloneFile, workspace_root: root } });
+    expect(opened.statusCode, opened.body).toBe(200);
+    const data = opened.json().data as { url: string; preview_id: string; network_mode?: string };
+    expect(data.network_mode).toBe('standalone-web');
+    const docRes = await app.inject(data.url);
+    expect(docRes.statusCode).toBe(200);
+    expect(docRes.headers['content-security-policy']).toBe(HTML_PREVIEW_EXTERNAL_OPAQUE_CSP);
+    expect((await app.inject(new URL('../app.js', data.url).pathname)).statusCode).toBe(403);
+    const parsedUrl = new URL(data.url);
+    const { get } = await import('node:http');
+    const docOriginCsp = await new Promise<string | undefined>((resolve, reject) => {
+      const loopbackUrl = new URL(parsedUrl.toString());
+      loopbackUrl.hostname = '127.0.0.1';
+      get(loopbackUrl, { headers: { host: parsedUrl.host } }, (res) => {
+        res.resume();
+        res.on('end', () => { resolve(Array.isArray(res.headers['content-security-policy']) ? res.headers['content-security-policy'].join('; ') : res.headers['content-security-policy']); });
+        res.on('error', reject);
+      }).on('error', reject);
+    });
+    expect(docOriginCsp).toBe(HTML_PREVIEW_EXTERNAL_CSP);
+  });
+
+  it('keeps hybrid local+CDN HTML in strict local-tree mode by default and upgrades on allow_external_resources', async () => {
+    const { app, root } = await fixture();
+    const hybridFile = join(root, 'slides/hybrid.html');
+    await writeFile(hybridFile, '<!doctype html><script src="../app.js"></script><script src="https://cdn.example.test/chart.js"></script><h1>Hybrid</h1>');
+
+    const defaultOpen = await app.inject({ method: 'POST', url: '/api/fs:html-preview', payload: { path: hybridFile, workspace_root: root } });
+    expect(defaultOpen.statusCode, defaultOpen.body).toBe(200);
+    const localData = defaultOpen.json().data as { url: string; preview_id: string; network_mode?: string };
+    expect(localData.network_mode).toBe('local-tree');
+    expect((await app.inject(localData.url)).headers['content-security-policy']).toBe(HTML_PREVIEW_OPAQUE_CSP);
+    expect((await app.inject(new URL('../app.js', localData.url).pathname)).statusCode).toBe(200);
+
+    const upgradedOpen = await app.inject({
+      method: 'POST',
+      url: '/api/fs:html-preview',
+      payload: { path: hybridFile, workspace_root: root, allow_external_resources: true },
+    });
+    expect(upgradedOpen.statusCode, upgradedOpen.body).toBe(200);
+    const hybridData = upgradedOpen.json().data as { url: string; preview_id: string; network_mode?: string };
+    expect(hybridData.network_mode).toBe('trusted-hybrid');
+    expect((await app.inject(hybridData.url)).headers['content-security-policy']).toBe(HTML_PREVIEW_EXTERNAL_OPAQUE_CSP);
+    expect((await app.inject(new URL('../app.js', hybridData.url).pathname)).statusCode).toBe(200);
+    expect(HTML_PREVIEW_CSP).toContain("connect-src 'self' data: blob:");
+
+    const forcedLocal = await app.inject({
+      method: 'POST',
+      url: '/api/fs:html-preview',
+      payload: { path: join(root, 'slides/standalone-forced-local.html'), workspace_root: root, allow_external_resources: false },
+    });
+    expect(forcedLocal.statusCode).toBe(404);
+    const forcedFile = join(root, 'slides/standalone-forced-local.html');
+    await writeFile(forcedFile, '<!doctype html><html><head><script src="https://cdn.example.test/lib.js"></script></head><body>ok</body></html>');
+    const forcedRes = await app.inject({
+      method: 'POST',
+      url: '/api/fs:html-preview',
+      payload: { path: forcedFile, workspace_root: root, allow_external_resources: false },
+    });
+    expect(forcedRes.statusCode).toBe(200);
+    expect((forcedRes.json().data as { network_mode?: string }).network_mode).toBe('local-tree');
+
+    const bareFetchHybrid = Buffer.from('<script src="https://cdn.example.test/a.js"></script><script>fetch("data.json")</script>', 'utf8');
+    expect(classifyHtmlDependencies(bareFetchHybrid)).toEqual({ hasExternal: true, hasLocalRelative: true });
+    const svgLocalHybrid = Buffer.from('<link rel="stylesheet" href="https://cdn.example.test/a.css"><svg><image href="./sprite.png"/></svg>', 'utf8');
+    expect(classifyHtmlDependencies(svgLocalHybrid)).toEqual({ hasExternal: true, hasLocalRelative: true });
+    const preconnectOnly = Buffer.from('<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="dns-prefetch" href="https://cdn.example.test"><p>hi</p>', 'utf8');
+    expect(classifyHtmlDependencies(preconnectOnly)).toEqual({ hasExternal: false, hasLocalRelative: false });
+  });
+
+  it('emits kiki:html-preview-csp-blocked from the local navigation shim on CSP violations and head external links', async () => {
+    const { app, root } = await fixture();
+    const hybridFile = join(root, 'slides/hybrid-shim.html');
+    await writeFile(hybridFile, '<!doctype html><html><head><link rel="stylesheet" href="https://cdn.example.test/a.css"></head><body><script src="../app.js"></script></body></html>');
+    const opened = await app.inject({ method: 'POST', url: '/api/fs:html-preview', payload: { path: hybridFile, workspace_root: root } });
+    expect(opened.statusCode).toBe(200);
+    const { url } = opened.json().data as { url: string };
+    const parsed = new URL(url);
+    const loopback = new URL(url);
+    loopback.hostname = '127.0.0.1';
+    const { get } = await import('node:http');
+    const navHtml = await new Promise<string>((resolve, reject) => {
+      get(loopback, { headers: { host: parsed.host, 'sec-fetch-mode': 'navigate' } }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => { resolve(Buffer.concat(chunks).toString('utf8')); });
+        res.on('error', reject);
+      }).on('error', reject);
+    });
+    const scriptMatch = /<script>([\s\S]+?)<\/script><\/body><\/html>$/u.exec(navHtml);
+    expect(scriptMatch).not.toBeNull();
+    const { runInNewContext } = await import('node:vm');
+    let cspListener: ((event: Record<string, unknown>) => void) | undefined;
+    const posted: Array<{ message: unknown; targetOrigin: string }> = [];
+    runInNewContext(scriptMatch![1]!, {
+      URL,
+      Set,
+      Date,
+      decodeURIComponent,
+      location: { origin: `http://${parsed.host}`, href: url, hash: '', assign: () => {} },
+      parent: { postMessage: (message: unknown, targetOrigin: string) => { posted.push({ message, targetOrigin }); } },
+      document: {
+        baseURI: url,
+        querySelector: () => null,
+        querySelectorAll: () => [{
+          tagName: 'LINK',
+          getAttribute: (name: string) => (name === 'rel' ? 'stylesheet' : name === 'href' ? 'https://cdn.example.test/a.css' : null),
+        }],
+      },
+      addEventListener: (type: string, fn: (event: Record<string, unknown>) => void) => {
+        if (type === 'securitypolicyviolation') cspListener = fn;
+      },
+      open: () => null,
+    });
+    expect(cspListener).toBeDefined();
+    expect(posted).toEqual([
+      {
+        message: {
+          type: 'kiki:html-preview-csp-blocked',
+          blockedUri: 'https://cdn.example.test/a.css',
+          directive: 'style-src',
+        },
+        targetOrigin: '*',
+      },
+    ]);
+    cspListener!({ blockedURI: 'https://cdn.example.test/a.css', effectiveDirective: 'style-src' });
+    expect(posted).toHaveLength(1);
+    cspListener!({ blockedURI: 'data:text/plain;base64,QQ==', effectiveDirective: 'img-src' });
+    expect(posted).toHaveLength(1);
+  });
 });

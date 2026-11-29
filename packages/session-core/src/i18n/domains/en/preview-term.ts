@@ -79,6 +79,8 @@ export const previewTermEn = {
   'preview.forbidden': 'You do not have permission to read this attachment.',
   'preview.fullscreen': 'Fullscreen tab',
   'preview.htmlExpired': 'HTML preview session expired.',
+  'preview.htmlExternalBlocked': 'External network resources were blocked (CDN scripts, styles, or fonts).',
+  'preview.htmlLoadExternal': 'Load external resources',
   'preview.htmlPathOutsideRoot': 'This HTML preview tried to load a path outside the document resource root.',
   'preview.htmlReload': 'Reload',
   'preview.htmlRemoteGrantRequired': 'Remote HTML preview requires target owner authorization. View the source or download the file.',

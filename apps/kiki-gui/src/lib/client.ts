@@ -682,6 +682,7 @@ export function createLocalHomeSpaceClient(
   ws.protocol = ws.protocol === 'https:' ? 'wss:' : 'ws:';
   return new KikiClient({
     baseUrl: endpoint,
+    mediaBaseUrl: `${endpoint}/local-homes/${encodeURIComponent(homeId)}`,
     token: base.token,
     timeoutMs: options?.timeoutMs,
     onSessionMutation: options?.onSessionMutation,
@@ -693,6 +694,8 @@ export interface KikiClientOptions {
   readonly transport?: KikiClientTransport;
   /** Absolute base (`http://host:port`) or '' for same-origin (dev proxy). */
   readonly baseUrl: string;
+  /** Optional base URL used when resolving bearer-less `/media-preview/*` capability URLs (e.g. local-home child proxies). */
+  readonly mediaBaseUrl?: string;
   readonly token?: string;
   /** Per-request deadline; defaults to 30 seconds. */
   readonly timeoutMs?: number;
@@ -822,7 +825,9 @@ function isRemoteBaseUrl(baseUrl: string, hasCustomTransport: boolean): boolean 
 
 export class KikiClient {
   private connection: { baseUrl: string; token: string | undefined; signal: AbortController };
+  private readonly fixedMediaBaseUrl: string | undefined;
   get baseUrl(): string { return this.connection.baseUrl; }
+  get mediaBaseUrl(): string { return this.fixedMediaBaseUrl ?? this.connection.baseUrl; }
   private get token(): string | undefined { return this.connection.token; }
   readonly ownsMediaFetchLane = true;
   readonly isRemoteTransport: boolean;
@@ -850,6 +855,7 @@ export class KikiClient {
 
   constructor(options: KikiClientOptions) {
     this.onSessionMutation = options.onSessionMutation;
+    this.fixedMediaBaseUrl = options.mediaBaseUrl;
     this.transport = options.transport;
     this.isRemoteTransport = isRemoteBaseUrl(options.baseUrl, options.transport !== undefined);
     this.connection = { baseUrl: options.baseUrl, token: options.token || undefined, signal: new AbortController() };
@@ -1782,7 +1788,7 @@ export class KikiClient {
     }
     return {
       preview_id: record['preview_id'],
-      url: absoluteMediaUrl(this.baseUrl, record['url']),
+      url: resolveClientMediaUrl(this.mediaBaseUrl, record['url']),
       mime: record['mime'],
       size: record['size'],
       expires_at: record['expires_at'],
@@ -3544,11 +3550,21 @@ export class KikiClient {
   }
 }
 
-function absoluteMediaUrl(baseUrl: string, value: string): string {
+/** Resolve a server-issued media capability URL against `baseUrl` (preserving local-home proxy prefixes and relative bases). */
+export function resolveClientMediaUrl(baseUrl: string, value: string): string {
   if (/^https?:\/\//iu.test(value)) return value;
-  const root = baseUrl.replace(/\/+$/u, '');
-  const base = root === '' ? (globalThis.location?.origin ?? 'http://localhost') : root;
-  return new URL(value, `${base}/`).toString();
+  const origin =
+    typeof globalThis.location?.origin === 'string' && globalThis.location.origin !== 'null'
+      ? globalThis.location.origin
+      : 'http://localhost';
+  const trimmedBase = baseUrl.trim().replace(/\/+$/u, '');
+  const resolvedBase = new URL(trimmedBase === '' ? '/' : trimmedBase, `${origin}/`);
+  const basePath = resolvedBase.pathname.replace(/\/+$/u, '');
+  const localHomeMatch = /^(?:\/api)?(\/local-homes\/[^/]+)$/u.exec(basePath);
+  if (localHomeMatch !== null && value.startsWith('/media-preview/')) {
+    return `${resolvedBase.origin}${localHomeMatch[1]}${value}`;
+  }
+  return new URL(value, `${resolvedBase.origin}/`).toString();
 }
 
 /** Persona error codes (`@kiki/protocol` error-codes). */

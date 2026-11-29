@@ -79,6 +79,8 @@ export const previewTermZh = {
   'preview.forbidden': '无权读取该附件。',
   'preview.fullscreen': '全屏查看',
   'preview.htmlExpired': 'HTML 预览会话已过期。',
+  'preview.htmlExternalBlocked': '已拦截外部网络资源（CDN 脚本、样式或字体）',
+  'preview.htmlLoadExternal': '加载外部资源',
   'preview.htmlPathOutsideRoot': '该 HTML 预览尝试加载文档资源根目录之外的路径。',
   'preview.htmlReload': '重新加载',
   'preview.htmlRemoteGrantRequired': '远程 HTML 预览需要目标所有者授权。可查看源码或下载文件。',

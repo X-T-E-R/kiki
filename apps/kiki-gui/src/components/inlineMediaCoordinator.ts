@@ -1,23 +1,38 @@
 export const MAX_ACTIVE_INLINE_VIDEOS = 2;
 
-const activeInlineVideos = new Map<symbol, () => void>();
+interface ActiveInlineVideoEntry {
+  readonly release: () => void;
+  readonly isProtected?: () => boolean;
+}
+
+const activeInlineVideos = new Map<symbol, ActiveInlineVideoEntry>();
 const playingInlineMedia = new Set<HTMLMediaElement>();
 
 /**
  * Register an active inline timeline `<video>` facade and release the oldest
- * active inline video when more than `MAX_ACTIVE_INLINE_VIDEOS` decoders would
- * be mounted simultaneously.
+ * non-protected active inline video when more than `MAX_ACTIVE_INLINE_VIDEOS`
+ * decoders would be mounted simultaneously.
  */
-export function activateInlineVideo(id: symbol, release: () => void): () => void {
+export function activateInlineVideo(
+  id: symbol,
+  release: () => void,
+  isProtected?: () => boolean,
+): () => void {
   activeInlineVideos.delete(id);
-  activeInlineVideos.set(id, release);
+  activeInlineVideos.set(id, { release, isProtected });
   while (activeInlineVideos.size > MAX_ACTIVE_INLINE_VIDEOS) {
-    const oldest = activeInlineVideos.entries().next().value;
-    if (oldest === undefined) break;
-    const [oldestId, releaseOldest] = oldest;
-    if (oldestId === id) break;
-    activeInlineVideos.delete(oldestId);
-    releaseOldest();
+    let victimId: symbol | undefined;
+    let victimRelease: (() => void) | undefined;
+    for (const [candidateId, candidate] of activeInlineVideos.entries()) {
+      if (candidateId === id) continue;
+      if (candidate.isProtected?.() === true) continue;
+      victimId = candidateId;
+      victimRelease = candidate.release;
+      break;
+    }
+    if (victimId === undefined || victimRelease === undefined) break;
+    activeInlineVideos.delete(victimId);
+    victimRelease();
   }
   return () => {
     activeInlineVideos.delete(id);

@@ -56,12 +56,12 @@ describe('resolveThinkingEffortForModel', () => {
       ...thinkingModel, defaultEffort: undefined,
     }, true, true)).toThrow(/no resolvable default/);
     expect(() => resolveThinkingEffortForModel(undefined, undefined, undefined, true, true)).toThrow(/no resolvable default/);
-    expect(() => resolveThinkingEffortForModel(undefined, undefined, { ...thinkingModel, defaultEffort: 'on' }, true, true)).toThrow(/not supported/);
+    expect(() => resolveThinkingEffortForModel(undefined, undefined, { ...thinkingModel, defaultEffort: 'on' }, true, true)).toThrow(/not supported by the selected model \(supported: low, medium, high\)/);
     expect(resolveThinkingEffortForModel(undefined, undefined, { capabilities: ['thinking'], defaultEffort: 'high' }, true, true)).toBe('high');
     expect(resolveThinkingEffortForModel('low', undefined, thinkingModel, true, true)).toBe('low');
     expect(resolveThinkingEffortForModel(undefined, undefined, { capabilities: ['thinking'], supportEfforts: ['on'], defaultEffort: 'on' }, true, true)).toBe('on');
     expect(resolveThinkingEffortForModel('off', undefined, thinkingModel, true, true)).toBe('off');
-    expect(() => resolveThinkingEffortForModel('off', undefined, { ...thinkingModel, alwaysThinking: true }, true, true)).toThrow(/not supported/);
+    expect(() => resolveThinkingEffortForModel('off', undefined, { ...thinkingModel, alwaysThinking: true }, true, true)).toThrow(/not supported by the selected model \(supported: low, medium, high\)/);
   });
 
   it('uses off without an effort declaration only for known non-thinking models', () => {

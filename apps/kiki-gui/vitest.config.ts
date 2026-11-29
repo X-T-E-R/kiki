@@ -2,11 +2,18 @@
  * package instead of bubbling up to the root projects config. */
 
 import { createRequire } from 'node:module';
+import { availableParallelism } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
 import { defineConfig } from 'vitest/config';
 import { DEFAULT_VITEST_EXCLUDE } from '../../build/vitest-default-excludes.mjs';
 import { pdfAssetsPlugin } from './vite/pdfAssets';
+
+const defaultMaxWorkers = process.env['VITEST_MAX_WORKERS']
+  ? Number(process.env['VITEST_MAX_WORKERS'])
+  : process.platform === 'win32'
+    ? Math.min(6, Math.max(2, Math.floor(availableParallelism() / 4)))
+    : undefined;
 
 /**
  * `zod` belongs to `@kiki/protocol`, not to this app, and nothing the app
@@ -57,6 +64,7 @@ export default defineConfig({
   },
   test: {
     name: 'gui',
+    maxWorkers: defaultMaxWorkers,
     include: ['src/**/*.{test,integration,e2e}.ts', 'src/**/*.{test,integration,e2e}.tsx'],
     exclude: DEFAULT_VITEST_EXCLUDE,
   },

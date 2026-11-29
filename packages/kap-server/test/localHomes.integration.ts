@@ -479,4 +479,92 @@ describe('local-homes loopback broker routes', () => {
     );
     expect(unauthBypassWs.status).toBe(401);
   }, 30_000);
+
+  it('streams child-home media-preview capabilities without Bearer headers on loopback while blocking non-loopback, web, peer, and non-media paths', async () => {
+    const root = await makeTempDir('kiki-local-homes-media-');
+    const mainDir = join(root, 'main');
+    const childDir = join(root, 'child-media');
+    const workspaceDir = join(root, 'workspace');
+    await mkdir(mainDir, { recursive: true });
+    await mkdir(workspaceDir, { recursive: true });
+    const sampleMp4 = join(workspaceDir, 'clip.mp4');
+    const mp4Bytes = Buffer.from('0123456789abcdef-child-media-payload', 'utf8');
+    await writeFile(sampleMp4, mp4Bytes);
+
+    const main = await boot(mainDir);
+    const childMeta = await registerChildSpace(main, childDir, 'MediaChild');
+    const child = await boot(childDir);
+
+    const createSessionRes = await ownerFetch(child, '/api/sessions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cwd: workspaceDir }),
+    });
+    expect(createSessionRes.status).toBe(200);
+
+    const mintRes = await ownerFetch(main, `/api/local-homes/${encodeURIComponent(childMeta.id)}/fs:media-preview`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: sampleMp4 }),
+    });
+    expect(mintRes.status).toBe(200);
+    const minted = ((await mintRes.json()) as { data: { preview_id: string; url: string; mime: string; size: number } }).data;
+    expect(minted.url.endsWith(`/media-preview/${minted.preview_id}`)).toBe(true);
+    expect(minted.mime).toBe('video/mp4');
+    expect(minted.size).toBe(mp4Bytes.byteLength);
+
+    const proxyPath = `/local-homes/${encodeURIComponent(childMeta.id)}/media-preview/${minted.preview_id}`;
+    const rangeRes = await fetch(`${baseUrl(main)}${proxyPath}`, {
+      headers: { range: 'bytes=0-15' },
+    });
+    expect(rangeRes.status).toBe(206);
+    expect(rangeRes.headers.get('accept-ranges')).toBe('bytes');
+    expect(rangeRes.headers.get('content-range')).toBe(`bytes 0-15/${mp4Bytes.byteLength}`);
+    expect(Buffer.from(await rangeRes.arrayBuffer()).toString('utf8')).toBe('0123456789abcdef');
+
+    const badIdRes = await fetch(`${baseUrl(main)}/local-homes/${encodeURIComponent(childMeta.id)}/media-preview/not-a-hex-id`);
+    expect(badIdRes.status).toBe(404);
+
+    const nonMediaPathRes = await fetch(`${baseUrl(main)}/local-homes/${encodeURIComponent(childMeta.id)}/meta`);
+    expect(nonMediaPathRes.status).toBe(404);
+
+    const forgedHostStatus = await new Promise<number>((resolve, reject) => {
+      const req = httpRequest(
+        {
+          host: '127.0.0.1',
+          port: main.port,
+          path: proxyPath,
+          method: 'GET',
+          headers: { host: 'evil.example.test' },
+        },
+        (res) => {
+          res.resume();
+          res.on('end', () => { resolve(res.statusCode ?? 0); });
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    expect(forgedHostStatus).toBe(403);
+
+    const webEnableRes = await ownerFetch(main, '/api/web-access', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'temporary', host: '127.0.0.1', port: 0, insecureNoTls: true }),
+    });
+    expect(webEnableRes.status).toBe(200);
+    const webStatus = ((await webEnableRes.json()) as { data: { url: string | null } }).data;
+    const webRes = await fetch(`${webStatus.url}${proxyPath}`);
+    expect(webRes.status).toBe(403);
+
+    const revokeRes = await ownerFetch(
+      main,
+      `/api/local-homes/${encodeURIComponent(childMeta.id)}/fs:media-preview/${encodeURIComponent(minted.preview_id)}`,
+      { method: 'DELETE' },
+    );
+    expect(revokeRes.status).toBe(200);
+
+    const afterRevokeRes = await fetch(`${baseUrl(main)}${proxyPath}`);
+    expect(afterRevokeRes.status).toBe(404);
+  }, 30_000);
 });

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { MediaRef } from '@kiki/session-core/composer/media';
 
-import type { KikiClient } from '../lib/client';
+import { resolveClientMediaUrl, type KikiClient } from '../lib/client';
 
 export type PlaybackLoad =
   | { readonly status: 'fallback' | 'loading' | 'failed' }
@@ -169,8 +169,7 @@ function startPlaybackMint(
       failEntry(entry, attempt);
       return;
     }
-    const base = client.baseUrl || globalThis.location.origin;
-    entry.url = new URL(grant.url, `${base.replace(/\/+$/u, '')}/`).toString();
+    entry.url = resolveClientMediaUrl(client.mediaBaseUrl ?? client.baseUrl, grant.url);
     entry.mime = grant.mime;
     entry.expiresAt = grant.expires_at;
     entry.status = 'ready';

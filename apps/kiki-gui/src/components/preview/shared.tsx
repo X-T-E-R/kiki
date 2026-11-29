@@ -5,6 +5,7 @@
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
+import type { HtmlPreviewNetworkMode } from '@kiki/protocol';
 import { mentionToken } from '@kiki/session-core/composer';
 import { basenameOf, resolveHostPath, type FileReference, type MediaRef } from '@kiki/session-core/composer/media';
 import type { SessionViewState } from '@kiki/session-core/session';
@@ -933,6 +934,7 @@ export interface HtmlPreviewActiveState {
   readonly url: string;
   readonly sandbox: string;
   readonly expiresAt: number;
+  readonly networkMode?: HtmlPreviewNetworkMode;
 }
 
 export type HtmlPreviewState =
@@ -940,6 +942,18 @@ export type HtmlPreviewState =
   | { readonly status: 'loading' }
   | HtmlPreviewActiveState
   | { readonly status: 'error'; readonly error: unknown };
+
+/** Resolve a server-issued preview URL against a possibly empty or relative client baseUrl. */
+export function resolvePreviewUrl(url: string, baseUrl: string): string {
+  if (/^https?:\/\//iu.test(url)) return url;
+  const origin =
+    typeof window !== 'undefined' && typeof window.location?.origin === 'string' && window.location.origin !== 'null'
+      ? window.location.origin
+      : 'http://localhost';
+  const trimmedBase = baseUrl.trim();
+  const resolvedBase = trimmedBase === '' ? `${origin}/` : new URL(trimmedBase, `${origin}/`).toString();
+  return new URL(url, resolvedBase).toString();
+}
 
 export function classifyHtmlPreviewError(
   error: unknown,
@@ -950,6 +964,84 @@ export function classifyHtmlPreviewError(
   if (message.includes('preview_path_outside_root')) return 'path_outside_root';
   if (message.includes('html_preview_expired')) return 'expired';
   return 'generic';
+}
+
+/** Track external-resource CSP violation messages posted by the active local-tree HTML preview frame. */
+export function useHtmlPreviewCspBlocked(
+  previewState: HtmlPreviewState,
+  allowExternal: boolean,
+): number {
+  const [blockedCount, setBlockedCount] = useState(0);
+  const previewId = previewState.status === 'ready' ? previewState.previewId : null;
+  const previewUrl = previewState.status === 'ready' ? previewState.url : null;
+  const networkMode = previewState.status === 'ready' ? previewState.networkMode : undefined;
+
+  useEffect(() => {
+    setBlockedCount(0);
+    if (
+      allowExternal ||
+      previewId === null ||
+      previewUrl === null ||
+      networkMode === 'standalone-web' ||
+      networkMode === 'trusted-hybrid'
+    ) {
+      return undefined;
+    }
+    const expectedOrigin = URL.parse(previewUrl)?.origin;
+    if (expectedOrigin === undefined || expectedOrigin === 'null') return undefined;
+    const seen = new Set<string>();
+    const onMessage = (event: MessageEvent): void => {
+      if (event.origin !== expectedOrigin) return;
+      const payload = event.data as { readonly type?: unknown; readonly blockedUri?: unknown; readonly directive?: unknown } | null;
+      if (
+        payload === null ||
+        typeof payload !== 'object' ||
+        payload.type !== 'kiki:html-preview-csp-blocked' ||
+        typeof payload.blockedUri !== 'string' ||
+        payload.blockedUri === ''
+      ) {
+        return;
+      }
+      const key = `${typeof payload.directive === 'string' ? payload.directive : ''}|${payload.blockedUri}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      setBlockedCount(seen.size);
+    };
+    window.addEventListener('message', onMessage);
+    return () => {
+      window.removeEventListener('message', onMessage);
+    };
+  }, [allowExternal, previewId, previewUrl, networkMode]);
+
+  return blockedCount;
+}
+
+/** Zero-height-when-idle 1-line strip offering a 1-click upgrade to allow external CDN resources in local-tree HTML previews. */
+export function HtmlExternalResourcesStrip({
+  blockedCount,
+  onAllowExternal,
+}: {
+  readonly blockedCount: number;
+  readonly onAllowExternal: () => void;
+}) {
+  const { t } = useI18n();
+  if (blockedCount <= 0) return null;
+  return (
+    <div
+      data-html-external-resources-banner
+      className="flex shrink-0 items-center gap-2 border-b border-hairline bg-paper px-3 py-1.5 text-[12px] leading-4 text-ink-soft"
+    >
+      <span className="min-w-0 flex-1 truncate">{t('preview.htmlExternalBlocked')}</span>
+      <button
+        type="button"
+        data-html-allow-external
+        onClick={onAllowExternal}
+        className="shrink-0 rounded-full border border-hairline px-2.5 py-0.5 text-[12px] leading-4 font-normal text-ink transition-colors hover:border-hairline-strong hover:bg-ink/[0.04]"
+      >
+        {t('preview.htmlLoadExternal')}
+      </button>
+    </div>
+  );
 }
 
 export const SandboxedHtmlPreview = memo(function SandboxedHtmlPreview({
@@ -970,7 +1062,8 @@ export const SandboxedHtmlPreview = memo(function SandboxedHtmlPreview({
       referrerPolicy="no-referrer"
       allow="fullscreen"
       allowFullScreen
-      className="min-h-0 min-w-0 flex-1 border-0 bg-paper"
+      style={{ colorScheme: 'light' }}
+      className="block h-full w-full min-h-0 min-w-0 flex-1 border-0 bg-white"
     />
   );
 });
