@@ -153,4 +153,27 @@ describe('CodexAppServerClient process integration', () => {
     )).rejects.toMatchObject({ code: 'protocol' });
     await malformed.shutdown();
   }, 15_000);
+
+  it('rejects hang-turn with timeout when turn/start is never acknowledged', async () => {
+    const hanging = new CodexAppServerClient(
+      new NodeProcessService(),
+      {
+        id: 'fixture',
+        command: process.execPath,
+        commandArgsPrefix: [fixture, 'hang-turn'],
+        startupTimeoutMs: 15_000,
+        requestTimeoutMs: 250,
+        shutdownGraceMs: 1_000,
+      },
+    );
+    try {
+      await hanging.connect();
+      const thread = await hanging.startThread({ model: 'gpt-test' });
+      await expect(
+        hanging.startTurn({ threadId: thread.thread.id, input: [] }, new AbortController().signal, async () => {}),
+      ).rejects.toMatchObject({ code: 'timeout' });
+    } finally {
+      await hanging.shutdown();
+    }
+  }, 15_000);
 });

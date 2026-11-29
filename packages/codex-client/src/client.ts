@@ -47,6 +47,7 @@ const OVERSIZED_RESPONSE_VALUE_FIRST = /^\s*\{\s*"(?:result|error)"\s*:/;
 const OVERSIZED_RESPONSE_TAIL_ID = /,\s*"id"\s*:\s*("(?:\\(?:["\\/bfnrt]|u[\da-fA-F]{4})|[^"\\\u0000-\u001F])*"|\d+)\s*\}\s*$/;
 const CODEX_HISTORY_PAGE_SIZE = 100;
 const LEGACY_CURSOR_PREFIX = 'legacy:';
+const DEFAULT_CODEX_REQUEST_TIMEOUT_MS = 60_000;
 
 interface PendingRequest {
   readonly method: string;
@@ -400,7 +401,12 @@ export class CodexAppServerClient {
         throw error;
       }
     })();
-    return waitForResponse(started, 'turn/start', this.descriptor.requestTimeoutMs, signal);
+    return waitForResponse(
+      started,
+      'turn/start',
+      this.descriptor.requestTimeoutMs ?? DEFAULT_CODEX_REQUEST_TIMEOUT_MS,
+      signal,
+    );
   }
 
   async request(
@@ -409,7 +415,7 @@ export class CodexAppServerClient {
     signal?: AbortSignal,
   ): Promise<unknown> {
     if (this.#state !== 'ready' && this.#state !== 'turning') throw closedError(this.#state);
-    return this.#requestCore(method, params, this.descriptor.requestTimeoutMs, signal);
+    return this.#requestCore(method, params, this.descriptor.requestTimeoutMs ?? DEFAULT_CODEX_REQUEST_TIMEOUT_MS, signal);
   }
 
   shutdown(reason?: unknown): Promise<void> {

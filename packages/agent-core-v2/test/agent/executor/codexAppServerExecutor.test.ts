@@ -2103,4 +2103,31 @@ describe('real Codex client through execution settlement and capacity', () => {
       await harness.ix.dispose();
     }
   });
+
+  it('enforces the 60s default turn/start deadline on the production Codex client descriptor', async () => {
+    vi.useFakeTimers();
+    const fixture = realProtocolProcess('no-ack');
+    const harness = createHarness({ deferTurnCompletion: true });
+    harness.runtimeLease.runtime.process.spawn.mockImplementation(async () => fixture.process);
+    const prodSession = new CodexAppServerExecutorSession(harness.context);
+    try {
+      const starting = prodSession.run(
+        { kind: 'prompt', prompt: 'Hang forever without ACK' },
+        { signal: new AbortController().signal },
+      );
+      const failed = starting.catch((error: unknown) => error);
+      await vi.waitFor(() => expect(fixture.methods).toContain('turn/start'), { interval: 1 });
+      await vi.advanceTimersByTimeAsync(60_001);
+      expect(await failed).toMatchObject({
+        code: 'executor.session_failed',
+        details: { executorId: 'codex-app-server', threadId: 'thread-1', deliveryOutcome: 'unknown' },
+        cause: { code: 'timeout' },
+      });
+    } finally {
+      vi.useRealTimers();
+      fixture.exit();
+      fixture.releaseDispose();
+      await prodSession.shutdown();
+    }
+  });
 });

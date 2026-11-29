@@ -303,6 +303,21 @@ function delay(ms: number): Promise<void> {
   });
 }
 
+async function waitWithinGrace(waitPromise: Promise<unknown>, graceMs: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      waitPromise.then(() => true, () => true),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), graceMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 function abortReason(signal: AbortSignal): unknown {
   return signal.reason ?? new Error('Operation aborted');
 }
@@ -2084,7 +2099,13 @@ export class AcpProcessClient {
       ]);
       if (!exited) {
         await this.#sendTermination(child, true);
-        await child.wait().catch(() => undefined);
+        const killed = await waitWithinGrace(child.wait(), grace);
+        if (!killed) {
+          this.#options.logger?.warn?.('ACP process did not exit within grace after forced termination', {
+            pid: child.pid,
+            graceMs: grace,
+          });
+        }
       }
     } finally {
       await child.dispose();
@@ -2094,6 +2115,7 @@ export class AcpProcessClient {
   async #sendTermination(child: HostProcessLike, force: boolean): Promise<void> {
     try {
       if (this.#platform === 'win32') {
+        const grace = this.#descriptor.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
         const args = ['/PID', String(child.pid), '/T'];
         if (force) args.push('/F');
         const taskkill = await this.#processService.spawn('taskkill', args, {
@@ -2101,8 +2123,19 @@ export class AcpProcessClient {
           windowsHide: true,
           mergeStderr: false,
         });
-        await taskkill.wait();
-        await taskkill.dispose();
+        try {
+          const completed = await waitWithinGrace(taskkill.wait(), grace);
+          if (!completed) {
+            this.#options.logger?.warn?.('taskkill timed out while terminating ACP process', {
+              pid: child.pid,
+              force,
+              graceMs: grace,
+            });
+            await taskkill.kill('SIGKILL').catch(() => undefined);
+          }
+        } finally {
+          try { await taskkill.dispose(); } catch {}
+        }
       } else {
         await child.kill(force ? 'SIGKILL' : 'SIGTERM');
       }

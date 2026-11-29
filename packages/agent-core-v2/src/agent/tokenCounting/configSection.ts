@@ -15,8 +15,10 @@ export const TOKEN_COUNTING_STRATEGY_ENV = 'KIKI_TOKEN_COUNTING_STRATEGY';
 
 export const TOKEN_COUNTING_STRATEGIES = ['measured+estimated', 'measured', 'estimated'] as const;
 
+const DEFAULT_TOKEN_COUNTING_STRATEGY: TokenCountingStrategy = 'measured+estimated';
+
 export const TokenCountingConfigSchema: ConfigSchema<TokenCountingConfig> = z.object({
-  strategy: z.enum(TOKEN_COUNTING_STRATEGIES),
+  strategy: z.enum(TOKEN_COUNTING_STRATEGIES).default(DEFAULT_TOKEN_COUNTING_STRATEGY),
 });
 
 export type TokenCountingConfig = {

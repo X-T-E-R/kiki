@@ -128,6 +128,9 @@ interface PermissionContext {
 const HANDOFF_BEGIN = '--- BEGIN KIKI PRIOR TRANSCRIPT HANDOFF ---';
 const HANDOFF_END = '--- END KIKI PRIOR TRANSCRIPT HANDOFF ---';
 
+const DEFAULT_CODEX_STARTUP_TIMEOUT_MS = 60_000;
+const DEFAULT_CODEX_REQUEST_TIMEOUT_MS = 60_000;
+
 export class CodexAppServerExecutorSession implements AgentExecutorSession {
   readonly hooks = createHooks<{ onWillRun: { signal: AbortSignal } }, 'onWillRun'>([
     'onWillRun',
@@ -173,7 +176,8 @@ export class CodexAppServerExecutorSession implements AgentExecutorSession {
           commandArgsPrefix: context.descriptor.launchArgs,
           args: executorLaunchArgs(context.descriptor, context.descriptor.args),
           ...executorProcessOptions(context.descriptor, processService.redactDiagnostic),
-          startupTimeoutMs: context.descriptor.startupTimeoutMs,
+          startupTimeoutMs: context.descriptor.startupTimeoutMs ?? DEFAULT_CODEX_STARTUP_TIMEOUT_MS,
+          requestTimeoutMs: DEFAULT_CODEX_REQUEST_TIMEOUT_MS,
           shutdownGraceMs: context.descriptor.shutdownGraceMs,
           clientName: 'kiki-agent-core-v2',
         },

@@ -1476,12 +1476,15 @@ describe('Responses WebSocket opt-in configuration', () => {
     expect(responsesWebSocketToWire({ targets })?.targets).not.toBe(targets);
     expect(responsesWebSocketFromWire({ off: true })).toEqual({ off: true });
     expect(responsesWebSocketToWire(undefined)).toBeUndefined();
-    expect(() => ResponsesWebSocketSystemSchema.parse({})).toThrowError(
-      expect.objectContaining({ code: 'config.invalid', message: 'responses_web_socket needs targets or off' }),
-    );
-    expect(() => ResponsesWebSocketSystemSchema.parse({ off: true, targets })).toThrowError(
-      expect.objectContaining({ code: 'config.invalid' }),
-    );
+    const emptyWs = ResponsesWebSocketSystemSchema.safeParse({});
+    expect(emptyWs.success).toBe(false);
+    if (!emptyWs.success) {
+      expect(emptyWs.error.issues.map((issue) => issue.message)).toContain(
+        'responses_web_socket needs targets or off',
+      );
+    }
+    const conflictingWs = ResponsesWebSocketSystemSchema.safeParse({ off: true, targets });
+    expect(conflictingWs.success).toBe(false);
     expect(ResponsesWebSocketSystemSchema.parse({ off: true })).toEqual({ off: true });
     expect(ResponsesWebSocketSystemSchema.parse({ targets })).toEqual({ targets });
     const system = { targets: ['https://example.test/v1', 'https://backup.example.test/v1'] };

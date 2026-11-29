@@ -2275,4 +2275,33 @@ describe('rawGatewayQuota pool deduplication and channel matching', () => {
     expect(result.keys).toHaveLength(1);
     expect(result.keys[0]?.usage?.remaining).toBe(40);
   });
+
+  it('blocks private, loopback, CGNAT, link-local, trailing-dot, and IPv4-mapped IPv6 raw gateway hosts', async () => {
+    const { parseRawGatewayRoute } = await import('#/app/nbSearch/rawGatewayQuota');
+
+    for (const blocked of [
+      'http://localhost./raw/1',
+      'http://sub.localhost./raw/1',
+      'http://127.0.0.1/raw/1',
+      'http://100.64.0.1/raw/1',
+      'http://[::ffff:127.0.0.1]/raw/1',
+      'http://[::ffff:10.0.0.1]/raw/1',
+      'http://[::ffff:192.168.1.1]/raw/1',
+      'http://[fe81::1]/raw/1',
+      'http://[fec0::1]/raw/1',
+      'http://[fc00::1]/raw/1',
+      'http://[fd12::1]/raw/1',
+    ]) {
+      expect(parseRawGatewayRoute(blocked), blocked).toBeUndefined();
+    }
+
+    expect(parseRawGatewayRoute('https://api.example.test/raw/42')).toEqual({
+      origin: 'https://api.example.test',
+      channelId: '42',
+    });
+    expect(parseRawGatewayRoute('http://[::ffff:93.184.216.34]/raw/42')).toEqual({
+      origin: 'http://[::ffff:5db8:d822]',
+      channelId: '42',
+    });
+  });
 });

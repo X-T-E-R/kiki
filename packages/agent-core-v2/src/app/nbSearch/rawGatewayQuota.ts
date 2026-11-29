@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { isIP } from 'node:net';
+import { BlockList, isIP } from 'node:net';
 import { nbSearchKeyUsageViewSchema, type NbSearchKeyUsageView } from '@kiki/protocol';
 
 export interface RawGatewayRoute {
@@ -34,19 +34,46 @@ export function clearRawGatewayQuotaUnsupportedCache(): void {
   unsupportedRawGatewayKeys.clear();
 }
 
+const PRIVATE_HOST_BLOCK_LIST = new BlockList();
+PRIVATE_HOST_BLOCK_LIST.addSubnet('0.0.0.0', 8, 'ipv4');
+PRIVATE_HOST_BLOCK_LIST.addSubnet('10.0.0.0', 8, 'ipv4');
+PRIVATE_HOST_BLOCK_LIST.addSubnet('100.64.0.0', 10, 'ipv4');
+PRIVATE_HOST_BLOCK_LIST.addSubnet('127.0.0.0', 8, 'ipv4');
+PRIVATE_HOST_BLOCK_LIST.addSubnet('169.254.0.0', 16, 'ipv4');
+PRIVATE_HOST_BLOCK_LIST.addSubnet('172.16.0.0', 12, 'ipv4');
+PRIVATE_HOST_BLOCK_LIST.addSubnet('192.168.0.0', 16, 'ipv4');
+PRIVATE_HOST_BLOCK_LIST.addAddress('::', 'ipv6');
+PRIVATE_HOST_BLOCK_LIST.addAddress('::1', 'ipv6');
+PRIVATE_HOST_BLOCK_LIST.addSubnet('fc00::', 7, 'ipv6');
+PRIVATE_HOST_BLOCK_LIST.addSubnet('fe80::', 10, 'ipv6');
+PRIVATE_HOST_BLOCK_LIST.addSubnet('fec0::', 10, 'ipv6');
+
+const IPV4_MAPPED_DOTTED_RE = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/;
+const IPV4_MAPPED_HEX_RE = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/;
+
+function unwrapIpv4MappedIpv6(address: string): string | undefined {
+  const dotted = IPV4_MAPPED_DOTTED_RE.exec(address);
+  if (dotted?.[1] !== undefined && isIP(dotted[1]) === 4) return dotted[1];
+  const hex = IPV4_MAPPED_HEX_RE.exec(address);
+  if (hex?.[1] === undefined || hex[2] === undefined) return undefined;
+  const hi = Number.parseInt(hex[1], 16);
+  const lo = Number.parseInt(hex[2], 16);
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+}
+
 function isPrivateOrLoopbackHost(rawHost: string): boolean {
-  const host = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
-  const lower = host.toLowerCase();
-  if (lower === 'localhost' || lower.endsWith('.localhost')) return true;
+  const unbracketed = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
+  const withoutZone = unbracketed.split('%', 1)[0] ?? unbracketed;
+  const lower = withoutZone.toLowerCase().replace(/\.+$/, '');
+  if (lower.length === 0 || lower === 'localhost' || lower.endsWith('.localhost')) return true;
   const ipKind = isIP(lower);
   if (ipKind === 4) {
-    const parts = lower.split('.').map(Number);
-    const a = parts[0] ?? 0;
-    const b = parts[1] ?? 0;
-    return a === 127 || a === 10 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+    return PRIVATE_HOST_BLOCK_LIST.check(lower, 'ipv4');
   }
   if (ipKind === 6) {
-    return lower === '::1' || lower === '::' || lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('fe80:');
+    if (PRIVATE_HOST_BLOCK_LIST.check(lower, 'ipv6')) return true;
+    const mappedV4 = unwrapIpv4MappedIpv6(lower);
+    if (mappedV4 !== undefined) return PRIVATE_HOST_BLOCK_LIST.check(mappedV4, 'ipv4');
   }
   return false;
 }

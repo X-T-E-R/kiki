@@ -3496,4 +3496,88 @@ describe('SessionExternalDelegationService', () => {
     expect((await service.status({ authority, dispatchId: dispatch.dispatchId })).status).toBe('interrupted');
     expect(documents.get('root')).toMatchObject({ lastCloseReason: 'exit' });
   });
+
+  it('folds new durable wire records incrementally from saved byteOffset and rebuilds on storeGeneration change', async () => {
+    const service = ix.get(ISessionExternalDelegationService) as unknown as ProjectionInternals;
+    const listeners = new Set<(event: Event2) => void>();
+    const bus = {
+      subscribe: (first: unknown, second?: unknown) => {
+        if (second === undefined && typeof first === 'function') {
+          const listener = first as (event: Event2) => void;
+          listeners.add(listener);
+          return { dispose: () => { listeners.delete(listener); } };
+        }
+        return { dispose: () => {} };
+      },
+    };
+    const durableRecords: Array<{ readonly record: WireRecord; readonly endByte: number }> = [];
+    let storeGeneration = 'gen-1';
+    let totalBytes = 0;
+    const appendWire = (record: WireRecord): void => {
+      totalBytes += Buffer.byteLength(`${JSON.stringify(record)}\n`, 'utf8');
+      durableRecords.push({ record, endByte: totalBytes });
+    };
+    const observedStartBytes: Array<number | undefined> = [];
+    const wire = {
+      flush: async () => {},
+      journalIdentity: async () => ({
+        size: totalBytes,
+        mtimeMs: 1,
+        headHash: 'head-1',
+        storeGeneration,
+      }),
+      readJournal: async function* (options?: {
+        readonly startByte?: number;
+        readonly onProgress?: (progress: { readonly byteOffset: number; readonly canCheckpoint: boolean }) => void;
+      }): AsyncIterable<WireRecord> {
+        observedStartBytes.push(options?.startByte);
+        const startByte = options?.startByte ?? 0;
+        let offset = 0;
+        for (const entry of durableRecords) {
+          if (offset >= startByte) {
+            options?.onProgress?.({ byteOffset: entry.endByte, canCheckpoint: true });
+            yield entry.record;
+          }
+          offset = entry.endByte;
+        }
+      },
+    };
+    const agentHandle = {
+      id: 'incremental-agent',
+      accessor: {
+        get: (token: unknown) => {
+          if (token === IWireService) return wire;
+          if (token === IEventBus) return bus;
+          throw new Error(`unexpected token ${String(token)}`);
+        },
+      },
+    } as unknown as IAgentScopeHandle;
+
+    const fireDurable = (): void => {
+      const event = { constructor: { durable: true } } as unknown as Event2;
+      for (const listener of listeners) listener(event);
+    };
+
+    appendWire({ type: 'turn.started', turnId: 1, time: 10 });
+    appendWire({ type: 'assistant.delta', turnId: 1, delta: 'hello ', time: 11 });
+    const first = await service.buildTurnProjection(agentHandle);
+    expect(observedStartBytes).toEqual([undefined]);
+    const firstEndByte = totalBytes;
+
+    appendWire({ type: 'assistant.delta', turnId: 1, delta: 'world', time: 12 });
+    appendWire({ type: 'turn.ended', turnId: 1, reason: 'completed', time: 13 });
+    fireDurable();
+
+    const second = await service.buildTurnProjection(agentHandle);
+    expect(second).toBe(first);
+    expect(second.hasTurnEnd(1)).toBe(true);
+    expect(observedStartBytes).toEqual([undefined, firstEndByte]);
+
+    storeGeneration = 'gen-2';
+    fireDurable();
+    const third = await service.buildTurnProjection(agentHandle);
+    expect(third).not.toBe(second);
+    expect(third.hasTurnEnd(1)).toBe(true);
+    expect(observedStartBytes).toEqual([undefined, firstEndByte, undefined]);
+  });
 });

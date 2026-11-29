@@ -72,9 +72,12 @@ interface Consumer {
   projectDelivery?(sessionId: string, agentId: string, result: PromptItem): PromptItem;
 }
 
+const WORKER_LOCK_RETRY_DELAYS_MS = [100, 250, 500, 1_000, 2_000] as const;
+
 export class PromptIngress {
   private readonly owner = randomUUID();
   private readonly workers = new Map<string, { controller: AbortController; promise: Promise<void>; cancelAttempted: boolean; cancelHandled: boolean }>();
+  private readonly lockRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly unsettledSubmits = new Map<string, Promise<PromptIngressResult>>();
   private readonly cancelControllers = new Set<AbortController>();
   private readonly closeController = new AbortController();
@@ -572,9 +575,59 @@ export class PromptIngress {
     } finally { await worker.release(); }
   }
 
-  private schedule(target: Target, entry: Entry): void {
+  private clearLockRetry(progressKey: string): void {
+    const timer = this.lockRetryTimers.get(progressKey);
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    this.lockRetryTimers.delete(progressKey);
+  }
+
+  private scheduleLockRetry(target: Target, entryKey: string, progressKey: string, delayMs: number, nextAttempt: number): void {
+    this.clearLockRetry(progressKey);
+    if (this.closed) return;
+    const timer = setTimeout(() => {
+      this.lockRetryTimers.delete(progressKey);
+      if (this.closed || this.workers.has(progressKey)) return;
+      void this.read(target, entryKey).then((current) => {
+        if (this.closed || this.workers.has(progressKey) || current === undefined || current.owner !== this.owner) return;
+        if (
+          current.admission === 'restoring' ||
+          (current.cancelRequested === true && current.admission !== 'cancelled' && current.admission !== 'admitted')
+        ) {
+          this.schedule(target, current, nextAttempt);
+        }
+      }, () => undefined);
+    }, delayMs);
+    timer.unref?.();
+    this.lockRetryTimers.set(progressKey, timer);
+  }
+
+  private async holdAfterWorkerLockFailure(target: Target, key: string, progressKey: string, error: unknown): Promise<void> {
+    try {
+      await this.lockedKey(target, key, async () => {
+        const current = await this.read(target, key);
+        if (current === undefined || current.owner !== this.owner || current.admission !== 'restoring') return;
+        const mapped = mapError(error, current.body.prompt_id!);
+        await this.publish(target, {
+          ...current,
+          admission: 'held',
+          restoreProgress: this.progressSnapshot(progressKey),
+          error: { code: mapped.code, message: mapped.msg },
+        });
+      });
+    } catch (holdError) {
+      this.core.accessor.get(ILogService).warn('failed to mark prompt held after worker lock contention', {
+        sessionId: target.sessionId,
+        key,
+        error: holdError instanceof Error ? holdError.message : String(holdError),
+      });
+    }
+  }
+
+  private schedule(target: Target, entry: Entry, lockAttempt = 0): void {
     const key = `${target.scope}/${entry.key}`;
     if (this.closed) return;
+    this.clearLockRetry(key);
     const running = this.workers.get(key);
     if (running !== undefined) {
       void running.promise.then(async () => {
@@ -604,7 +657,10 @@ export class PromptIngress {
     }, 120_000);
     timeout.unref?.();
     const workerEntry = { controller, promise: Promise.resolve(), cancelAttempted: false, cancelHandled: false };
-    const run = () => this.run(target, entry.key, controller, timeout, previous, workerEntry);
+    let retryLockDelayMs: number | undefined;
+    const run = async (): Promise<void> => {
+      retryLockDelayMs = await this.run(target, entry.key, controller, timeout, previous, workerEntry, lockAttempt);
+    };
     const promise = (admission === undefined ? run() : admission.run(run)).catch(error => {
       this.core.accessor.get(ILogService).warn('durable prompt admission stopped', { error: error instanceof Error ? error.message : String(error) });
     }).finally(() => {
@@ -614,6 +670,9 @@ export class PromptIngress {
       this.progress.delete(key);
       if (entry.contentIdentity !== undefined && this.pendingContent.get(entry.contentIdentity)?.key === entry.key) this.pendingContent.delete(entry.contentIdentity);
       if (this.targetTails.get(lane) === promise) this.targetTails.delete(lane);
+      if (retryLockDelayMs !== undefined && !this.closed) {
+        this.scheduleLockRetry(target, entry.key, key, retryLockDelayMs, lockAttempt + 1);
+      }
     });
     workerEntry.promise = promise;
     this.workers.set(key, workerEntry);
@@ -740,17 +799,31 @@ export class PromptIngress {
     timeout: ReturnType<typeof setTimeout>,
     previous: Promise<void>,
     workerEntry: { cancelAttempted: boolean; cancelHandled: boolean },
-  ): Promise<void> {
-    if (this.closed) return;
-    const lease = await this.core.accessor.get(IFileSystemStorageService).acquireLock(`${target.scope}/prompt-ingress`, `${key}.worker.lock`, { waitForMs: 0 });
+    lockAttempt = 0,
+  ): Promise<number | undefined> {
+    const progressKey = `${target.scope}/${key}`;
+    let lease: { release(): Promise<void> } | undefined;
     try {
+      if (this.closed) return undefined;
+      try {
+        lease = await this.core.accessor.get(IFileSystemStorageService).acquireLock(`${target.scope}/prompt-ingress`, `${key}.worker.lock`, { waitForMs: 0 });
+      } catch (error) {
+        if (isError2(error) && error.code === 'storage.locked') {
+          const retryDelayMs = WORKER_LOCK_RETRY_DELAYS_MS[lockAttempt];
+          if (retryDelayMs !== undefined && !this.closed && !controller.signal.aborted) {
+            return retryDelayMs;
+          }
+          await this.holdAfterWorkerLockFailure(target, key, progressKey, error);
+          return undefined;
+        }
+        throw error;
+      }
       let entry = (await this.read(target, key))!;
-      if (entry.owner !== this.owner || (entry.admission !== 'restoring' && !entry.cancelRequested) || entry.admission === 'cancelled') return;
+      if (entry.owner !== this.owner || (entry.admission !== 'restoring' && !entry.cancelRequested) || entry.admission === 'cancelled') return undefined;
       let submittingStarted = false;
       let submitSettled = false;
       let settledResult: PromptIngressResult | undefined;
       let submitFlight: Promise<PromptIngressResult> | undefined;
-      const progressKey = `${target.scope}/${key}`;
       try {
         await abortable(previous.catch(() => {}), controller.signal);
         if (entry.cancelRequested) {
@@ -919,15 +992,19 @@ export class PromptIngress {
         }
       }
     } finally {
-      this.releasePreempt(`${target.scope}/${key}`);
-      await lease.release();
+      this.releasePreempt(progressKey);
+      if (lease !== undefined) await lease.release();
     }
+    return undefined;
   }
 
   async close(): Promise<void> {
     this.closed = true;
-    for (const release of [...this.preemptReleases.values()]) release();
+    for (const timer of this.lockRetryTimers.values()) clearTimeout(timer);
+    this.lockRetryTimers.clear();
+    const releases = Array.from(this.preemptReleases.values());
     this.preemptReleases.clear();
+    for (const release of releases) release();
     this.closeController.abort(new Error('Server stopped during prompt admission'));
     this.admissionListener.dispose();
     await this.outboxFlight;

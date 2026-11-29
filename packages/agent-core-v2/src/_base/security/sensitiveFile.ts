@@ -1,12 +1,16 @@
 const SENSITIVE_BASENAMES = new Set<string>([
   '.env',
+  '.git-credentials',
+  '.netrc',
+  '.npmrc',
+  '.pypirc',
   'id_rsa',
   'id_ed25519',
   'id_ecdsa',
   'credentials',
 ]);
 
-const SENSITIVE_PATH_SUFFIX_RE = /[/\\]\.(?:aws|gcp)[/\\]credentials(?:[/\\]|$)/i;
+const SENSITIVE_PATH_SUFFIX_RE = /(?:^|[/\\])(?:\.(?:aws|gcp)[/\\]credentials|\.docker[/\\]config\.json|\.kube[/\\]config|gh[/\\]hosts\.yml)(?:[/\\]|$)/i;
 
 const ENV_PREFIX = '.env.';
 const ENV_EXEMPTIONS = new Set<string>(['.env.example', '.env.sample', '.env.template']);
@@ -65,7 +69,7 @@ export function isSensitiveFile(path: string): boolean {
     }
   }
 
-  if (path.length >= 16) {
+  if (path.length >= 12) {
     const checkPath = hasAds ? path.slice(0, -7) : path;
     if (SENSITIVE_PATH_SUFFIX_RE.test(checkPath)) return true;
   }
