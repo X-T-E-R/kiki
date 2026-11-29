@@ -3450,6 +3450,7 @@ export function SessionView({
       return;
     }
     openModelSwitchPanel(target);
+    return 'deferred' as const;
   }, [canonicalModel, currentBoundModel, executionPending, harness, openModelSwitchPanel, pendingProfile, sessionModel, state.blocks, state.loaded, state.thinkingEffort]);
   const persistModeChange = useCallback((
     patch: { permission_mode?: PermissionMode; plan_mode?: boolean; plan_gate?: PromptPlanGate },

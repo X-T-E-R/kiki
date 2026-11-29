@@ -121,6 +121,81 @@ async function press(input: HTMLElement, key: string): Promise<void> {
 }
 
 describe('SearchableSelect', () => {
+  it('keeps source counts during global search and resets the default source on reopen', async () => {
+    const { container } = await renderSelect({ groupSidebar: true, hideFilter: false, value: 'west', recentLabel: 'Recent', options: [
+      { value: 'east', label: 'East model', group: 'CheapRouter-long-prefix-East' },
+      { value: 'west', label: 'West model', group: 'CheapRouter-long-prefix-West' },
+      { value: 'other', label: 'Other model', group: 'Other' },
+    ] });
+    await act(async () => { trigger(container).click(); });
+    expect(options(container).map((row) => row.dataset['optionValue'])).toEqual(['west']);
+    expect(openPanel().querySelector('[aria-label="CheapRouter-long-prefix-West"]')?.textContent).toContain('…West');
+    await press(searchInput(container), 'ArrowRight');
+    expect(options(container).map((row) => row.dataset['optionValue'])).toEqual(['other']);
+    await press(searchInput(container), 'ArrowLeft');
+    expect(options(container).map((row) => row.dataset['optionValue'])).toEqual(['west']);
+    await typeIn(searchInput(container), 'East');
+    expect(openPanel().querySelector('[aria-label="CheapRouter-long-prefix-East"] [data-source-count]')?.textContent).toBe('1');
+    expect(openPanel().querySelector('[aria-label="CheapRouter-long-prefix-West"] [data-source-count]')?.textContent).toBe('0');
+    expect(openPanel().querySelector('[aria-label="CheapRouter-long-prefix-West"]')?.className).toContain('opacity-40');
+    await press(searchInput(container), 'Escape'); await press(searchInput(container), 'Escape');
+    await act(async () => { trigger(container).click(); });
+    expect(options(container).map((row) => row.dataset['optionValue'])).toEqual(['west']);
+  });
+  it('focuses once on open and does not steal focus from a panel action on rerender', async () => {
+    const { container, root } = await renderSelect({ panelFooter: <button id="panel-action">Action</button> });
+    await act(async () => { trigger(container).click(); });
+    expect(document.activeElement).toBe(searchInput(container));
+    const action = document.getElementById('panel-action')!;
+    action.focus();
+    await act(async () => { root.render(<I18nProvider><SearchableSelect id="test-select" options={[...EIGHT_OPTIONS]} value="b" onChange={() => {}} panelFooter={<button id="panel-action">Action</button>} /></I18nProvider>); });
+    expect(document.activeElement).toBe(action);
+  });
+
+  it('filters across providers without duplicate recent rows and clears Escape before closing', async () => {
+    const { container } = await renderSelect({ groupSidebar: true, recentValues: ['a', 'missing', 'c'], recentLabel: 'Recent', options: [
+      { value: 'a', label: 'Model A', group: 'Example long provider East' },
+      { value: 'b', label: 'Model B', group: 'Example long provider West' },
+      { value: 'c', label: 'Disabled', disabled: true, group: 'Example long provider West' },
+    ], hideFilter: false });
+    await act(async () => { trigger(container).click(); });
+    expect(options(container).map((row) => row.getAttribute('data-option-value'))).toEqual(['a']);
+    expect(options(container)[0]?.textContent).toContain('…East');
+    expect(options(container)[0]?.title).toContain('Example long provider East');
+    await typeIn(searchInput(container), 'Model');
+    expect(options(container)).toHaveLength(2);
+    await press(searchInput(container), 'Escape');
+    expect(searchInput(container).value).toBe('');
+    expect(trigger(container).getAttribute('aria-expanded')).toBe('true');
+    await press(searchInput(container), 'Escape');
+    expect(trigger(container).getAttribute('aria-expanded')).toBe('false');
+  });
+  it('keeps all sources and the settings shortcut reachable in the phone sheet', async () => {
+    const original = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query === '(pointer: coarse) and (max-width: 639px)' || query === '(pointer: coarse)', addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    }));
+    try {
+      const { container } = await renderSelect({
+        groupSidebar: true,
+        value: 'b',
+        recentValues: ['b'],
+        recentLabel: 'Recent',
+        panelFooter: <button type="button" data-model-configure>Configure models</button>,
+        options: [{ value: 'a', label: 'Alpha', group: 'East' }, { value: 'b', label: 'Beta', group: 'West' }],
+      });
+      await act(async () => { trigger(container).click(); });
+      expect(trigger(container).textContent).toContain('Beta');
+      expect(openPanel().querySelector('[data-select-sources]')).toBeNull();
+      expect(options(container).map((row) => row.dataset['optionValue'])).toEqual(['b', 'a']);
+      expect(openPanel().querySelector('[data-model-configure]')?.textContent).toBe('Configure models');
+      await typeIn(searchInput(container), 'Alpha');
+      expect(options(container).map((row) => row.dataset['optionValue'])).toEqual(['a']);
+    } finally {
+      window.matchMedia = original;
+    }
+  });
+
   it('shows the selected label on the closed trigger, with a full-title tooltip', async () => {
     const { container } = await renderSelect();
     const button = trigger(container);

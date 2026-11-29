@@ -1616,7 +1616,7 @@ function ChildAgentWorkspace({
     }
   };
   const handleChangeAgentModel = async (model: string | undefined) => {
-    if (!agentKnown || model === undefined) return;
+    if (!agentKnown || model === undefined) return false;
     const target = externalExecutor ? model : resolveCatalogModel(modelsQuery.data?.items ?? [], model)?.id ?? model;
     const current = displayModel === undefined
       ? undefined
@@ -1634,6 +1634,7 @@ function ChildAgentWorkspace({
         await queryClient.invalidateQueries({
           queryKey: ['agentCapabilities', { session_id: sessionId, agent_id: agentId }],
         });
+        return true;
       } catch (error) {
         // The pick is a server-side rebind that can fail (a closed child whose
         // persisted binding cannot be restored). Swallow it here — the select is
@@ -1647,10 +1648,11 @@ function ChildAgentWorkspace({
           }),
         });
       }
-      return;
+      return false;
     }
     // A child with history switches through the shared three-mode panel.
     await openChildModelSwitch(target);
+    return 'deferred' as const;
   };
   // The explicit "new context" entry: same model, so the panel offers only the
   // two context-renewing modes. No rule is consulted — asking for it is the
