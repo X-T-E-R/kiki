@@ -20,7 +20,7 @@ import {
 } from '#/persistence/coldSegmentLog';
 import { withColdReaderGate } from '#/persistence/backends/node-fs/fileLock';
 import { removeSparseMarker } from '#/persistence/backends/node-fs/sparseFile';
-import { encodeJsonLines } from '#/persistence/jsonLines';
+import { encodeJsonLines, encodeJsonLinesAsync } from '#/persistence/jsonLines';
 import {
   AppendLogCorruptedError,
   IAppendLogStore,
@@ -454,7 +454,7 @@ export class AppendLogStore extends Disposable implements IAppendLogStore {
   }
 
   async rewrite<R>(scope: string, key: string, records: readonly R[]): Promise<void> {
-    const encoded = [...encodeJsonLines(records)];
+    for (const record of records) JSON.stringify(record);
     const state = this.state(scope, key);
     state.cutoverEpoch++;
     const prior = state.flushPromise ?? state.ready;
@@ -480,13 +480,11 @@ export class AppendLogStore extends Disposable implements IAppendLogStore {
               state.source.unexplained++;
             }
             let offset = 0;
-            let boundary = new Uint8Array(0);
+            let boundary: Uint8Array = new Uint8Array(0);
             const source = async function* () {
-              for (const chunk of encoded) {
+              for (const chunk of encodeJsonLines(records)) {
                 offset += chunk.byteLength;
-                boundary = chunk.byteLength >= 4096
-                  ? chunk.slice(-4096)
-                  : new Uint8Array([...boundary.slice(-(4096 - chunk.byteLength)), ...chunk]);
+                boundary = appendBoundaryWindow(boundary, chunk);
                 yield chunk;
               }
             };
@@ -528,6 +526,83 @@ export class AppendLogStore extends Disposable implements IAppendLogStore {
         state.storageFailure = { error };
         state.storageFailureRetriable = false;
         throw error;
+      }
+    });
+    await this.ownFlush(scope, key, state, rewrite, { value: false });
+  }
+
+  async rewriteStream<R>(scope: string, key: string, records: AsyncIterable<R>): Promise<void> {
+    const state = this.state(scope, key);
+    state.cutoverEpoch++;
+    const prior = state.flushPromise ?? state.ready;
+    const priorSettled = prior.then(
+      () => undefined,
+      () => undefined,
+    );
+    const rewrite = priorSettled.then(async () => {
+      const stagedKey = `${key}.rewrite-${randomUUID()}.tmp`;
+      let staged = false;
+      let cuttingOver = false;
+      try {
+        let offset = 0;
+        let boundary: Uint8Array = new Uint8Array(0);
+        const stagedSource = async function* () {
+          for await (const chunk of encodeJsonLinesAsync(records)) {
+            offset += chunk.byteLength;
+            boundary = appendBoundaryWindow(boundary, chunk);
+            yield chunk;
+          }
+        };
+        await this.storage.writeStream(scope, stagedKey, stagedSource(), { atomic: false });
+        staged = true;
+        cuttingOver = true;
+        let committed: { generation: string; offset: number; boundary: Uint8Array } | undefined;
+        await withColdExclusive(this.storage, scope, key, async () => {
+          const located = this.storage.pathFor(scope, key);
+          const replace = async (): Promise<void> => {
+            if (await hasColdStateForRewrite(this.storage, scope, key)) {
+              await discardColdUnlocked(this.storage, scope, key);
+            }
+            await waitActiveReadersIdle(this.storage, scope, key);
+            const generation = randomUUID();
+            state.position = undefined;
+            if (state.source !== undefined) {
+              state.source.revision++;
+              state.source.unexplained++;
+            }
+            await this.storage.write(scope, `${key}.generation`, textEncoder.encode(generation), {
+              atomic: true,
+              preserveDestinationOnError: true,
+            });
+            await this.storage.writeStream(scope, key, this.storage.readStream(scope, stagedKey), {
+              atomic: true,
+              preserveDestinationOnError: true,
+            });
+            committed = { generation, offset, boundary };
+            if (located !== undefined && located.length > 0) {
+              try {
+                await removeSparseMarker(located);
+              } catch {}
+            }
+          };
+          if (located === undefined || located.length === 0) await replace();
+          else await withColdReaderGate(located, replace);
+        });
+        if (committed === undefined) return false;
+        state.position = committed;
+        state.uncertainAppend = undefined;
+        state.storageFailure = undefined;
+        return true;
+      } catch (error) {
+        if (cuttingOver) {
+          state.storageFailure = { error };
+          state.storageFailureRetriable = false;
+        }
+        throw error;
+      } finally {
+        if (staged) {
+          await this.storage.delete(scope, stagedKey).catch(() => undefined);
+        }
       }
     });
     await this.ownFlush(scope, key, state, rewrite, { value: false });
@@ -1027,6 +1102,15 @@ export class AppendLogStore extends Disposable implements IAppendLogStore {
     }
     return 0;
   }
+}
+
+function appendBoundaryWindow(boundary: Uint8Array, chunk: Uint8Array): Uint8Array {
+  if (chunk.byteLength >= 4096) return chunk.slice(-4096);
+  const keep = boundary.subarray(Math.max(0, boundary.byteLength - (4096 - chunk.byteLength)));
+  const next = new Uint8Array(keep.byteLength + chunk.byteLength);
+  next.set(keep, 0);
+  next.set(chunk, keep.byteLength);
+  return next;
 }
 
 function boundaryProof(bytes: Uint8Array): string {

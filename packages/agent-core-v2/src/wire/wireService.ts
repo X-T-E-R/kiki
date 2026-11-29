@@ -20,6 +20,7 @@ import {
   IAppendLogStore,
 } from '#/persistence/interface/appendLogStore';
 import { coldManifestKey, logicalByteSize, readLogicalBytes } from '#/persistence/coldSegmentLog';
+import { readJsonLinesAsync } from '#/persistence/jsonLines';
 import { IFileSystemStorageService, StorageError, StorageErrors, type StorageReadRange } from '#/persistence/interface/storage';
 
 import {
@@ -66,13 +67,21 @@ import {
 const JOURNAL_HEAD_HASH_HEX_LENGTH = 32;
 const WIRE_DIGEST_BOUNDARY_BYTES = 4096;
 
+interface WireRewritePlan {
+  readonly hasRecords: boolean;
+  readonly prependMetadata: boolean;
+  readonly migrations: readonly WireMigration[];
+  readonly newerWireVersion: boolean;
+  readonly validRecordCount: number;
+}
+
 export class WireService extends Service implements IWireService {
   declare readonly _serviceBrand: undefined;
 
   private readonly wireScope: string;
   private persistQueue: Promise<void> | undefined;
   private pendingRepair:
-    | { readonly records: WireRecord[]; readonly truncation: AppendLogTruncation }
+    | { readonly plan: WireRewritePlan; readonly truncation: AppendLogTruncation }
     | undefined;
   private persistFailure: { readonly error: unknown } | undefined;
   private freshJournal = false;
@@ -358,9 +367,11 @@ export class WireService extends Service implements IWireService {
     }
     let truncation: AppendLogTruncation | undefined;
     let migrations: readonly WireMigration[] = [];
-    let rewrittenRecords: WireRecord[] | undefined;
+    let needsRewrite = false;
+    let prependMetadata = false;
     let newerWireVersion = false;
     let recordIndex = 0;
+    let validRecordCount = 0;
     let hasRecords = false;
 
     const acceptSourceRecord = (sourceRecord: unknown): WireRecord | undefined => {
@@ -372,7 +383,9 @@ export class WireService extends Service implements IWireService {
       if (!hasRecords) {
         hasRecords = true;
         if (sourceRecord.type !== 'metadata') {
-          rewrittenRecords = [createWireMetadataRecord()];
+          needsRewrite = true;
+          prependMetadata = true;
+          validRecordCount += 1;
           migrations = resolveWireMigrations('1.4');
         } else if (!isWireMetadataRecord(sourceRecord)) {
           throw new StorageError(
@@ -385,7 +398,7 @@ export class WireService extends Service implements IWireService {
         } else {
           migrations = resolveWireMigrations(sourceRecord.protocol_version);
           if (sourceRecord.protocol_version !== WIRE_PROTOCOL_VERSION) {
-            rewrittenRecords = [];
+            needsRewrite = true;
           }
         }
       }
@@ -394,7 +407,7 @@ export class WireService extends Service implements IWireService {
         !newerWireVersion && migratedRecord.type === 'metadata'
           ? { ...migratedRecord, protocol_version: WIRE_PROTOCOL_VERSION }
           : migratedRecord;
-      rewrittenRecords?.push(record);
+      validRecordCount += 1;
       if (record.type !== 'metadata') {
         recordIndex++;
       }
@@ -422,7 +435,7 @@ export class WireService extends Service implements IWireService {
             size,
             {
               requireTrailingNewline: false,
-              canCompactPayloads: () => hasRecords && rewrittenRecords === undefined && !newerWireVersion,
+              canCompactPayloads: () => hasRecords && !newerWireVersion,
               onFailure: (failure) => {
                 truncation = failure.unterminatedEof
                   ? { lineNumber: failure.lineNumber, reason: 'truncated' }
@@ -448,7 +461,7 @@ export class WireService extends Service implements IWireService {
                 canCheckpoint:
                   entry.newlineTerminated &&
                   hasRecords &&
-                  rewrittenRecords === undefined &&
+                  !needsRewrite &&
                   truncation === undefined,
               };
               onProgress?.(progress);
@@ -488,7 +501,7 @@ export class WireService extends Service implements IWireService {
           byteOffset: currentOffset,
           canCheckpoint:
             hasRecords &&
-            rewrittenRecords === undefined &&
+            !needsRewrite &&
             truncation === undefined,
         });
         if (record !== undefined) {
@@ -499,36 +512,69 @@ export class WireService extends Service implements IWireService {
 
     signal?.throwIfAborted();
     if (!hasRecords) {
-      rewrittenRecords = [createWireMetadataRecord()];
+      needsRewrite = true;
+      prependMetadata = true;
+      validRecordCount = 1;
     }
-    if (truncation !== undefined || rewrittenRecords !== undefined) {
+    const plan: WireRewritePlan = {
+      hasRecords,
+      prependMetadata,
+      migrations,
+      newerWireVersion,
+      validRecordCount,
+    };
+    if (truncation !== undefined || needsRewrite) {
       if (this.transcriptEpoch?.state === 'open') this.transcriptEpoch = { ...this.transcriptEpoch, trusted: false };
       this.epochReanchorable = false;
     }
     if (truncation !== undefined) {
       this.resetJournalPrefix();
-      await this.repairJournal(truncation, rewrittenRecords);
-    } else if (rewrittenRecords !== undefined) {
+      await this.repairJournal(truncation, plan);
+    } else if (needsRewrite) {
       this.resetJournalPrefix();
-      await this.log.rewrite(this.wireScope, AGENT_WIRE_RECORD_KEY, rewrittenRecords);
+      if (!plan.hasRecords) {
+        await this.log.rewrite(this.wireScope, AGENT_WIRE_RECORD_KEY, [createWireMetadataRecord()]);
+      } else if (this.log.rewriteStream !== undefined) {
+        await this.log.rewriteStream(
+          this.wireScope,
+          AGENT_WIRE_RECORD_KEY,
+          this.streamRewrittenRecords(plan, true),
+        );
+      } else {
+        const collected: WireRecord[] = [];
+        for await (const record of this.streamRewrittenRecords(plan, false)) {
+          collected.push(record);
+        }
+        await this.log.rewrite(this.wireScope, AGENT_WIRE_RECORD_KEY, collected);
+      }
+    }
+  }
+
+  private async *streamRewrittenRecords(
+    plan: WireRewritePlan,
+    fromStorageBytes: boolean,
+  ): AsyncGenerator<WireRecord> {
+    if (plan.prependMetadata) {
+      yield createWireMetadataRecord();
+    }
+    if (!plan.hasRecords) return;
+    const rawRecords = fromStorageBytes
+      ? readJsonLinesAsync<unknown>(readLogicalBytes(this.storage, this.wireScope, AGENT_WIRE_RECORD_KEY))
+      : this.log.read<unknown>(this.wireScope, AGENT_WIRE_RECORD_KEY, { onTruncate: () => {} });
+    for await (const sourceRecord of rawRecords) {
+      if (!isWireRecord(sourceRecord)) continue;
+      const migratedRecord = migrateWireRecord(sourceRecord, plan.migrations);
+      yield !plan.newerWireVersion && migratedRecord.type === 'metadata'
+        ? { ...migratedRecord, protocol_version: WIRE_PROTOCOL_VERSION }
+        : migratedRecord;
     }
   }
 
   private async repairJournal(
     truncation: AppendLogTruncation,
-    rewrittenRecords: WireRecord[] | undefined,
+    plan: WireRewritePlan,
   ): Promise<void> {
-    let records: WireRecord[] = rewrittenRecords ?? [];
-    if (rewrittenRecords === undefined) {
-      const tolerate = { onTruncate: () => {} };
-      for await (const record of this.log.read<WireRecord>(
-        this.wireScope,
-        AGENT_WIRE_RECORD_KEY,
-        tolerate,
-      )) {
-        records.push(record);
-      }
-    }
+    const useStreaming = this.log.rewriteStream !== undefined;
     const outcome = await repairWireJournal(
       {
         appendLog: this.log,
@@ -538,17 +584,20 @@ export class WireService extends Service implements IWireService {
       },
       this.wireScope,
       AGENT_WIRE_RECORD_KEY,
-      records,
+      {
+        recordCount: plan.validRecordCount,
+        stream: () => this.streamRewrittenRecords(plan, useStreaming),
+      },
       truncation,
     );
-    this.pendingRepair = outcome === 'failed' ? { records, truncation } : undefined;
+    this.pendingRepair = outcome === 'failed' ? { plan, truncation } : undefined;
   }
 
   private async repairPendingJournal(): Promise<void> {
     const pending = this.pendingRepair;
     if (pending === undefined) return;
     this.resetJournalPrefix();
-    await this.repairJournal(pending.truncation, pending.records);
+    await this.repairJournal(pending.truncation, pending.plan);
     if (this.pendingRepair !== undefined) {
       const error = new WireError(
         WireErrors.codes.RECORDS_WRITE_FAILED,

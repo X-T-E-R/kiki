@@ -624,3 +624,110 @@ describe('ACP flavor normalization', () => {
     expect(extractClaudeSubagentSessionEvent({ sessionId: 'child', update: { sessionUpdate: 'session_message', messageId: 'm', senderSessionId: 'parent', content: [{ type: 'text', text: 'Inspect' }] } })).toMatchObject({ type: 'delegation', childSessionId: 'child', parentSessionId: 'parent', prompt: 'Inspect' });
   });
 });
+
+describe('ACP bounded shutdown', () => {
+  function unkillableOpenProcess(
+    dispose: ReturnType<typeof vi.fn<() => void>>,
+    kill: ReturnType<typeof vi.fn<() => Promise<void>>>,
+    pid: number,
+  ): HostProcessLike {
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    let buffer = '';
+    const stdin = new Writable({
+      write(chunk, _encoding, callback) {
+        buffer += chunk.toString('utf8');
+        let nl = buffer.indexOf('\n');
+        while (nl >= 0) {
+          const line = buffer.slice(0, nl);
+          buffer = buffer.slice(nl + 1);
+          const msg = JSON.parse(line) as { id?: number; method?: string };
+          if (msg.method === 'initialize') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } })}\n`);
+          } else if (msg.method === 'session/new') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess-stuck' } })}\n`);
+          }
+          nl = buffer.indexOf('\n');
+        }
+        callback();
+      },
+    });
+    const neverResolves = new Promise<number>(() => {});
+    return {
+      pid,
+      exitCode: null,
+      stdin,
+      stdout,
+      stderr,
+      wait: () => neverResolves,
+      kill,
+      dispose: () => {
+        dispose();
+        stdout.end();
+      },
+    };
+  }
+
+  it('bounds shutdown wait when the child never exits after SIGKILL and logs a warning', async () => {
+    const dispose = vi.fn<() => void>();
+    const kill = vi.fn<() => Promise<void>>(async () => {});
+    const warn = vi.fn();
+    const child = unkillableOpenProcess(dispose, kill, 4242);
+    const processService: HostProcessServiceLike = {
+      spawn: vi.fn(async () => child),
+    };
+    const client = new AcpProcessClient(
+      processService,
+      { id: 'stuck-acp', command: 'acp', shutdownGraceMs: 30 },
+      { platform: 'linux', logger: { warn } },
+    );
+    await client.openSession({ cwd: '/workspace' });
+    const t0 = performance.now();
+    await client.shutdown();
+    const elapsed = performance.now() - t0;
+    expect(elapsed).toBeLessThan(2_000);
+    expect(kill).toHaveBeenCalledWith('SIGKILL');
+    expect(dispose).toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining('did not exit within grace'),
+      expect.objectContaining({ pid: 4242 }),
+    );
+  });
+
+  it('bounds win32 taskkill wait during shutdown and disposes taskkill on timeout', async () => {
+    const neverResolves = new Promise<number>(() => {});
+    const childDispose = vi.fn<() => void>();
+    const taskkillDispose = vi.fn<() => void>();
+    const taskkillKill = vi.fn<() => Promise<void>>(async () => {});
+    const warn = vi.fn();
+    const child = unkillableOpenProcess(childDispose, vi.fn<() => Promise<void>>(async () => {}), 5151);
+    const taskkill: HostProcessLike = {
+      pid: 9999,
+      exitCode: null,
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      wait: () => neverResolves,
+      kill: taskkillKill,
+      dispose: taskkillDispose,
+    };
+    const spawn = vi.fn(async (command: string) => (command === 'taskkill' ? taskkill : child));
+    const client = new AcpProcessClient(
+      { spawn },
+      { id: 'stuck-win32-acp', command: 'acp', shutdownGraceMs: 30 },
+      { platform: 'win32', logger: { warn } },
+    );
+    await client.openSession({ cwd: '/workspace' });
+    const t0 = performance.now();
+    await client.shutdown();
+    const elapsed = performance.now() - t0;
+    expect(elapsed).toBeLessThan(2_000);
+    expect(taskkillKill).toHaveBeenCalledWith('SIGKILL');
+    expect(taskkillDispose).toHaveBeenCalled();
+    expect(childDispose).toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining('taskkill timed out'),
+      expect.objectContaining({ pid: 5151 }),
+    );
+  });
+});

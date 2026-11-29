@@ -25,8 +25,11 @@ import {
   PromptStarted,
   promptRetryFor,
   IAtomicDocumentStore,
+  IFileSystemStorageService,
   IWireService,
   IFileService,
+  Error2,
+  ErrorCodes,
   IModelCatalogMutationService,
   ISessionContext,
   ISessionManager,
@@ -2178,4 +2181,39 @@ describe('server-v2 /api prompts', () => {
       await new Promise<void>(resolve => provider.close(() => resolve()));
     }
   }, 60_000);
+
+  it('retries durable prompt admission with backoff after transient worker.lock contention instead of stranding in restoring', async () => {
+    const id = await createSession(fixture.home!);
+    await createHeldMainAgent(id);
+    const session = getLiveSessionById(fixture.server!.core.accessor, id)!;
+    const scope = session.accessor.get(ISessionContext).scope();
+    const storage = fixture.server!.core.accessor.get(IFileSystemStorageService);
+    const originalAcquireLock = storage.acquireLock.bind(storage);
+    let lockBlocksRemaining = 2;
+    const acquireSpy = vi.spyOn(storage, 'acquireLock').mockImplementation(async (lockScope, lockKey, options) => {
+      if (lockScope === `${scope}/prompt-ingress` && lockKey.endsWith('.worker.lock') && lockBlocksRemaining > 0) {
+        lockBlocksRemaining -= 1;
+        throw new Error2(ErrorCodes.STORAGE_LOCKED, 'worker lock temporarily held by peer recovery');
+      }
+      return originalAcquireLock(lockScope, lockKey, options);
+    });
+    try {
+      const root = `/api/sessions/${id}/prompts`;
+      const saved = await call('POST', root, {
+        admission: 'durable',
+        prompt_id: 'lock-contention-retry',
+        content: [{ type: 'text', text: 'Retry after transient worker lock contention.' }],
+      });
+      expect(saved.body).toMatchObject({ code: 0, data: { admission: 'restoring' } });
+      await vi.waitFor(
+        async () => expect((await call('GET', `${root}/lock-contention-retry?admission=durable`)).body).toMatchObject({
+          data: { admission: 'admitted' },
+        }),
+        { timeout: 10_000 },
+      );
+      expect(lockBlocksRemaining).toBe(0);
+    } finally {
+      acquireSpy.mockRestore();
+    }
+  }, 30_000);
 });

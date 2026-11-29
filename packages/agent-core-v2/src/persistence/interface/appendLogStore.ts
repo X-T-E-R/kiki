@@ -125,6 +125,7 @@ export interface IAppendLogStore {
   append<R>(scope: string, key: string, record: R, options?: AppendLogOptions): void;
   read<R>(scope: string, key: string, options?: AppendLogReadOptions): AsyncIterable<R>;
   rewrite<R>(scope: string, key: string, records: readonly R[]): Promise<void>;
+  rewriteStream?<R>(scope: string, key: string, records: AsyncIterable<R>): Promise<void>;
   sealCold(scope: string, key: string, sealedCut: number, options?: ColdSealOptions): Promise<ColdSealResult>;
   discardCold(scope: string, key: string): Promise<void>;
   flush(): Promise<void>;

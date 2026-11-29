@@ -45,6 +45,7 @@ export class UsageParserWorker {
     this.ready = new Promise((resolve, reject) => { this.resolveReady = resolve; this.rejectReady = reject; });
     this.worker = new Worker(source, { name: 'kiki-usage-parser', execArgv: source.pathname.endsWith('.ts') ? ['--experimental-transform-types', '--disable-warning=ExperimentalWarning'] : [], resourceLimits: { maxOldGenerationSizeMb: RESOURCE_DEFAULTS.workerHeapMb } });
     this.openingTimer = setTimeout(() => { this.fail(new Error('Usage parser worker did not become ready')); }, 5000);
+    this.openingTimer.unref?.();
     this.abort = () => { this.fail(signal.reason instanceof Error ? signal.reason : new DOMException('Usage read cancelled', 'AbortError')); };
     signal.addEventListener('abort', this.abort, { once: true });
     this.worker.on('message', (event: UsageWorkerResponse) => {

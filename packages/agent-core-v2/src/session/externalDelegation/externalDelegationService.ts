@@ -35,7 +35,11 @@ import { ILogService } from '#/_base/log/log';
 import { sliceUtf16 } from '#/_base/text/utf16';
 import { IModelService } from '#/kosong/model/model';
 import { inputTotal, type TokenUsage } from '#/kosong/contract/usage';
-import { IWireService } from '#/wire/wire';
+import {
+  IWireService,
+  JOURNAL_HEAD_HASH_BYTES,
+  JournalTailUnreadableError,
+} from '#/wire/wire';
 import {
   ISessionDispatchService,
   type DispatchChild,
@@ -147,15 +151,20 @@ interface ExternalDelegationDocument {
   truncatedBeforeEventSeq?: number;
 }
 
+interface ProjectionSnapshot {
+  readonly generation: number;
+  readonly projection: AgentTurnProjection;
+  readonly byteOffset: number;
+  readonly storeGeneration?: string;
+  readonly headHash?: string;
+}
+
 interface ProjectionCacheEntry {
   readonly handle: IAgentScopeHandle;
   readonly subscriptions: DisposableStore;
   generation: number;
   requestedGeneration: number;
-  snapshot?: {
-    readonly generation: number;
-    readonly projection: AgentTurnProjection;
-  };
+  snapshot?: ProjectionSnapshot;
   rebuilding?: Promise<AgentTurnProjection>;
 }
 
@@ -950,8 +959,11 @@ export class SessionExternalDelegationService
     const entry = this.projectionEntry(handle);
     if (!cached) {
       return this.serializeProjectionBuild(handle.id, async () => {
-        await wire.flush();
-        return AgentTurnProjection.build(wire.readJournal());
+        const snapshot = await this.advanceTurnProjection(wire, entry, entry.generation);
+        if (this.projectionCache.get(handle.id) === entry) {
+          entry.snapshot = snapshot;
+        }
+        return snapshot.projection;
       });
     }
     const required = requiredGeneration ?? entry.generation;
@@ -967,16 +979,15 @@ export class SessionExternalDelegationService
       let rebuilding = entry.rebuilding;
       if (rebuilding === undefined) {
         rebuilding = this.serializeProjectionBuild(handle.id, async () => {
-          let projection: AgentTurnProjection;
+          let snapshot: ProjectionSnapshot;
           for (;;) {
             const generation = Math.max(entry.requestedGeneration, entry.generation);
-            await wire.flush();
-            projection = await AgentTurnProjection.build(wire.readJournal());
+            snapshot = await this.advanceTurnProjection(wire, entry, generation);
             if (this.projectionCache.get(handle.id) === entry) {
-              entry.snapshot = { generation, projection };
+              entry.snapshot = snapshot;
             }
             if (generation >= entry.generation && generation >= entry.requestedGeneration) {
-              return projection;
+              return snapshot.projection;
             }
           }
         });
@@ -990,6 +1001,87 @@ export class SessionExternalDelegationService
       }
       if (this.projectionCache.get(handle.id) !== entry) return projection;
     }
+  }
+
+  private async advanceTurnProjection(
+    wire: IWireService,
+    entry: ProjectionCacheEntry,
+    generation: number,
+  ): Promise<ProjectionSnapshot> {
+    await wire.flush();
+    const existing = entry.snapshot;
+    const identity = wire.journalIdentity === undefined
+      ? undefined
+      : await wire.journalIdentity().catch(() => undefined);
+    const canResume =
+      existing !== undefined &&
+      existing.byteOffset > 0 &&
+      identity !== undefined &&
+      existing.storeGeneration !== undefined &&
+      identity.storeGeneration === existing.storeGeneration &&
+      identity.size >= existing.byteOffset &&
+      (existing.byteOffset < JOURNAL_HEAD_HASH_BYTES || existing.headHash === identity.headHash);
+    if (canResume) {
+      if (identity.size === existing.byteOffset) {
+        return {
+          ...existing,
+          generation,
+          headHash: identity.headHash,
+        };
+      }
+      let byteOffset = existing.byteOffset;
+      let canAdvance = true;
+      try {
+        await existing.projection.apply(
+          wire.readJournal({
+            startByte: existing.byteOffset,
+            onProgress: (progress) => {
+              if (progress.canCheckpoint) byteOffset = progress.byteOffset;
+              else canAdvance = false;
+            },
+          }),
+        );
+        const afterIdentity = canAdvance && wire.journalIdentity !== undefined
+          ? await wire.journalIdentity().catch(() => identity)
+          : identity;
+        if (
+          canAdvance &&
+          afterIdentity !== undefined &&
+          afterIdentity.storeGeneration === existing.storeGeneration
+        ) {
+          return {
+            generation,
+            projection: existing.projection,
+            byteOffset,
+            storeGeneration: afterIdentity.storeGeneration,
+            headHash: afterIdentity.headHash,
+          };
+        }
+      } catch (error) {
+        entry.snapshot = undefined;
+        if (!(error instanceof JournalTailUnreadableError)) throw error;
+      }
+    }
+    let byteOffset = 0;
+    let canAdvance = true;
+    const projection = await AgentTurnProjection.build(
+      wire.readJournal({
+        onProgress: (progress) => {
+          if (progress.canCheckpoint) byteOffset = progress.byteOffset;
+          else canAdvance = false;
+        },
+      }),
+    );
+    const afterIdentity = canAdvance && wire.journalIdentity !== undefined
+      ? await wire.journalIdentity().catch(() => undefined)
+      : undefined;
+    return {
+      generation,
+      projection,
+      byteOffset: afterIdentity !== undefined && canAdvance ? byteOffset : 0,
+      storeGeneration: afterIdentity?.storeGeneration,
+      headHash: afterIdentity?.headHash,
+    };
   }
 
   private serializeProjectionBuild(

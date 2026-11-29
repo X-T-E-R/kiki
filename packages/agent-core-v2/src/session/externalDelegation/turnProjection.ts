@@ -46,11 +46,15 @@ export class AgentTurnProjection {
 
   static async build(records: AsyncIterable<WireRecord>): Promise<AgentTurnProjection> {
     const projection = new AgentTurnProjection();
-    await projection.rebuild(records);
+    await projection.apply(records);
     return projection;
   }
 
   private constructor() {}
+
+  async apply(records: AsyncIterable<WireRecord>): Promise<void> {
+    await this.rebuild(records);
+  }
 
   get cursor(): number {
     return this.nextSeq - 1;

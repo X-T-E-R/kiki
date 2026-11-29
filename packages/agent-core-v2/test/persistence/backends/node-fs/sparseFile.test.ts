@@ -12,21 +12,30 @@ vi.mock('node:child_process', async (importOriginal) => {
       if (typeof args[0] === 'string' && args[0].endsWith('windows-process-helper.exe')) {
         throw new Error('spawn windows-process-helper.exe UNKNOWN');
       }
+      if (typeof args[0] === 'string' && args[0].endsWith('hang-helper.mjs')) {
+        return actual.spawn(process.execPath, [args[0]], args[2]);
+      }
+      if (typeof args[0] === 'string' && args[0].endsWith('ok-helper.mjs')) {
+        return actual.spawn(process.execPath, [args[0]], args[2]);
+      }
       return actual.spawn(...args);
     }),
   };
 });
 
 import {
+  _setSparseCommandTimeoutMsForTests,
   closeSparseFileWorker,
   detectOrphanedSparseJournal,
   queryWin32SparseAttribute,
+  warmSparseFileWorker,
 } from '#/persistence/backends/node-fs/sparseFile';
 
 describe('sparseFile — windows-process-helper unavailable fallback', () => {
   const dirs: string[] = [];
 
   afterEach(async () => {
+    _setSparseCommandTimeoutMsForTests(undefined);
     closeSparseFileWorker();
     while (dirs.length > 0) {
       await rm(dirs.pop()!, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 });
@@ -54,4 +63,32 @@ describe('sparseFile — windows-process-helper unavailable fallback', () => {
     await writeFile(filePath, sparseBytes);
     expect(await detectOrphanedSparseJournal(filePath)).toBe(true);
   });
+
+  it('times out a silent win32 sparse helper command, tears down the hung worker, and unblocks subsequent commands', async () => {
+    if (process.platform !== 'win32') return;
+    const dir = await mkdtemp(join(tmpdir(), 'sparse-timeout-'));
+    dirs.push(dir);
+    const hangingHelper = join(dir, 'hang-helper.mjs');
+    const healthyHelper = join(dir, 'ok-helper.mjs');
+    await writeFile(
+      hangingHelper,
+      `process.stdout.write('ready\\tsparse-v1\\n'); setInterval(() => {}, 60000);\n`,
+    );
+    await writeFile(
+      healthyHelper,
+      `import { createInterface } from 'node:readline';\nprocess.stdout.write('ready\\tsparse-v1\\n');\nconst rl = createInterface({ input: process.stdin });\nrl.on('line', () => process.stdout.write('ok\\n'));\n`,
+    );
+    const prevEnv = process.env['KIKI_WINDOWS_PROCESS_HELPER'];
+    _setSparseCommandTimeoutMsForTests(200);
+    try {
+      process.env['KIKI_WINDOWS_PROCESS_HELPER'] = hangingHelper;
+      await expect(warmSparseFileWorker()).rejects.toThrow(/timed out/i);
+
+      process.env['KIKI_WINDOWS_PROCESS_HELPER'] = healthyHelper;
+      await expect(warmSparseFileWorker()).resolves.toBeUndefined();
+    } finally {
+      if (prevEnv === undefined) delete process.env['KIKI_WINDOWS_PROCESS_HELPER'];
+      else process.env['KIKI_WINDOWS_PROCESS_HELPER'] = prevEnv;
+    }
+  }, 15_000);
 });

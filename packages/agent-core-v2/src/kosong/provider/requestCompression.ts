@@ -149,25 +149,45 @@ function finishCompression(layer: {
   return layer.dictionary === undefined ? resolved : { ...resolved, dictionary: layer.dictionary };
 }
 
-function schemaIssues(error: z.ZodError): string {
-  return error.issues.map((issue) => issue.message).join('; ');
-}
-
 /**
  * A present system table must already be a complete effective value or explicit off.
  * A provider overlay stays on {@link RequestCompressionLayerSchema} and may name one field.
  */
-export const RequestCompressionSystemSchema = requestCompressionObject.superRefine((value) => {
+export const RequestCompressionSystemSchema = requestCompressionObject.superRefine((value, ctx) => {
   const parsed = RequestCompressionLayerSchema.safeParse(value);
-  if (!parsed.success) throw new Error2(CONFIG_INVALID_ERROR_CODE, schemaIssues(parsed.error));
-  resolveRequestCompression(parsed.data, undefined);
+  if (!parsed.success) {
+    for (const issue of parsed.error.issues) {
+      ctx.addIssue({ code: 'custom', message: issue.message, path: issue.path });
+    }
+    return;
+  }
+  try {
+    resolveRequestCompression(parsed.data, undefined);
+  } catch (error) {
+    ctx.addIssue({
+      code: 'custom',
+      message: error instanceof Error ? error.message : String(error),
+    });
+  }
 });
 
 /** A present system table must name targets or explicit off. */
-export const ResponsesWebSocketSystemSchema = responsesWebSocketObject.superRefine((value) => {
+export const ResponsesWebSocketSystemSchema = responsesWebSocketObject.superRefine((value, ctx) => {
   const parsed = ResponsesWebSocketLayerSchema.safeParse(value);
-  if (!parsed.success) throw new Error2(CONFIG_INVALID_ERROR_CODE, schemaIssues(parsed.error));
-  resolveResponsesWebSocket(parsed.data, undefined);
+  if (!parsed.success) {
+    for (const issue of parsed.error.issues) {
+      ctx.addIssue({ code: 'custom', message: issue.message, path: issue.path });
+    }
+    return;
+  }
+  try {
+    resolveResponsesWebSocket(parsed.data, undefined);
+  } catch (error) {
+    ctx.addIssue({
+      code: 'custom',
+      message: error instanceof Error ? error.message : String(error),
+    });
+  }
 });
 
 /** System-level configuration for Anthropic Message Threads (`mode`: `'auto' | 'off'`). */

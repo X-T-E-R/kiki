@@ -93,14 +93,26 @@ async function pruneWireJournalBackups(
   }
 }
 
+export interface WireRepairRecordStream {
+  readonly recordCount: number;
+  stream(): AsyncIterable<unknown>;
+}
+
+function isWireRepairRecordStream(
+  value: readonly unknown[] | WireRepairRecordStream,
+): value is WireRepairRecordStream {
+  return !Array.isArray(value);
+}
+
 export async function repairWireJournal(
   services: WireJournalRepairServices,
   scope: string,
   key: string,
-  records: readonly unknown[],
+  records: readonly unknown[] | WireRepairRecordStream,
   truncation: AppendLogTruncation,
 ): Promise<'repaired' | 'failed'> {
   const { appendLog, storage, log, telemetry } = services;
+  const recordCount = isWireRepairRecordStream(records) ? records.recordCount : records.length;
   let backupCreated = false;
   let outcome: 'repaired' | 'failed' = 'repaired';
   let droppedCount = 0;
@@ -125,7 +137,7 @@ export async function repairWireJournal(
             }
             yield chunk;
           }
-          droppedCount = Math.max(0, lines + Number(hasContent) - records.length);
+          droppedCount = Math.max(0, lines + Number(hasContent) - recordCount);
         };
         const existing = await listWireJournalBackups(storage, scope, key);
         const latest = existing.at(-1);
@@ -147,7 +159,15 @@ export async function repairWireJournal(
     } finally {
       pinned.close();
     }
-    await appendLog.rewrite(scope, key, records);
+    if (!isWireRepairRecordStream(records)) {
+      await appendLog.rewrite(scope, key, records);
+    } else if (appendLog.rewriteStream !== undefined) {
+      await appendLog.rewriteStream(scope, key, records.stream());
+    } else {
+      const collected: unknown[] = [];
+      for await (const record of records.stream()) collected.push(record);
+      await appendLog.rewrite(scope, key, collected);
+    }
   } catch (error) {
     outcome = 'failed';
     repairError = error;

@@ -135,7 +135,7 @@ function serializeValue(raw: unknown): string {
   }
   try {
     const json = JSON.stringify(raw);
-    if (json !== undefined) return json;
+    if (json !== undefined) return redactString(json);
   } catch {
   }
   if (typeof raw === 'function') return raw.name === '' ? '[Function]' : `[Function: ${raw.name}]`;

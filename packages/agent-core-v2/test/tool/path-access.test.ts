@@ -87,10 +87,39 @@ describe('isSensitiveFile', () => {
     }
   });
 
+  it('flags common developer credential files and paths', () => {
+    for (const path of [
+      '/home/user/.git-credentials',
+      '.git-credentials',
+      '/home/user/.netrc',
+      '.netrc',
+      '/home/user/.npmrc',
+      '.npmrc',
+      '/home/user/.pypirc',
+      '.pypirc',
+      '/home/user/.docker/config.json',
+      'C:\\Users\\alice\\.docker\\config.json',
+      '.docker/config.json',
+      '/home/user/.kube/config',
+      'C:\\Users\\alice\\.kube\\config',
+      '.kube/config',
+      '/home/user/.config/gh/hosts.yml',
+      'C:\\Users\\alice\\.config\\gh\\hosts.yml',
+      'gh/hosts.yml',
+      '/home/user/.NPMRC',
+      '/home/user/.docker/CONFIG.JSON::$DATA',
+    ]) {
+      expect(isSensitiveFile(path), path).toBe(true);
+    }
+  });
+
   it('does not flag normal source / config files or env exemplars', () => {
     for (const path of [
       'app.py',
       'config.yml',
+      'config.json',
+      'hosts.yml',
+      '/repo/config',
       'README.md',
       'package.json',
       'server.key.example',

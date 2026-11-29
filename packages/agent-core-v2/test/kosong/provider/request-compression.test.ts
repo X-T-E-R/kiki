@@ -358,16 +358,25 @@ describe('request compression system default', () => {
     expect(RequestCompressionWireSchema.parse({ min_bytes: 0, targets })).toEqual({ min_bytes: 0, targets });
   });
 
-  it('rejects an incomplete system table at config parse with config.invalid', () => {
-    expect(() => RequestCompressionSystemSchema.parse({ minBytes: 0 })).toThrowError(
-      expect.objectContaining({
-        code: 'config.invalid',
-        message: 'request_compression needs encoding and targets',
-      }),
-    );
-    expect(() => RequestCompressionSystemSchema.parse({ encoding: 'gzip', dictionary: true, targets: ['https://example.test/v1'] })).toThrowError(
-      expect.objectContaining({ code: 'config.invalid' }),
-    );
+  it('rejects an incomplete system table at config parse via safeParse without throwing', () => {
+    const empty = RequestCompressionSystemSchema.safeParse({});
+    expect(empty.success).toBe(false);
+    if (!empty.success) {
+      expect(empty.error.issues.map((issue) => issue.message)).toContain(
+        'request_compression needs encoding, targets, min_bytes, or dictionary',
+      );
+    }
+    const missing = RequestCompressionSystemSchema.safeParse({ minBytes: 0 });
+    expect(missing.success).toBe(false);
+    if (!missing.success) {
+      expect(missing.error.issues.map((issue) => issue.message)).toContain(
+        'request_compression needs encoding and targets',
+      );
+    }
+    const invalidDict = RequestCompressionSystemSchema.safeParse({
+      encoding: 'gzip', dictionary: true, targets: ['https://example.test/v1'],
+    });
+    expect(invalidDict.success).toBe(false);
     expect(RequestCompressionSystemSchema.parse({ encoding: 'off' })).toEqual({ encoding: 'off' });
     expect(RequestCompressionSystemSchema.parse({
       encoding: 'zstd', targets: ['https://example.test/v1'], minBytes: 1024, dictionary: true,

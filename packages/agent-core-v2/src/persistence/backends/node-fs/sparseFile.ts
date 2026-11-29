@@ -153,6 +153,14 @@ interface Win32SparseWorker {
   readonly rl: ReadlineInterface;
   readonly nextLine: () => Promise<string>;
   ready: Promise<void>;
+  readonly failAll: (error: Error) => void;
+}
+
+const DEFAULT_WIN32_COMMAND_TIMEOUT_MS = 10_000;
+let win32CommandTimeoutMs = DEFAULT_WIN32_COMMAND_TIMEOUT_MS;
+
+export function _setSparseCommandTimeoutMsForTests(timeoutMs: number | undefined): void {
+  win32CommandTimeoutMs = timeoutMs ?? DEFAULT_WIN32_COMMAND_TIMEOUT_MS;
 }
 
 let activeWorker: Win32SparseWorker | undefined;
@@ -253,6 +261,7 @@ function ensureWin32Worker(): Win32SparseWorker {
   };
   proc.once('error', (error) => failAll(error instanceof Error ? error : new Error(String(error))));
   proc.once('close', (code) => failAll(new Error(`win32 sparse helper exited (${String(code)})`)));
+  proc.stdin.on('error', (error) => failAll(error instanceof Error ? error : new Error(String(error))));
   const nextLine = (): Promise<string> => {
     if (buffered.length > 0) return Promise.resolve(buffered.shift()!);
     return new Promise<string>((resolvePromise, rejectPromise) => {
@@ -277,6 +286,7 @@ function ensureWin32Worker(): Win32SparseWorker {
     rl,
     nextLine,
     ready,
+    failAll,
   };
   activeWorker = worker;
   return worker;
@@ -303,12 +313,26 @@ function runWin32Raw(command: string): Promise<string[]> {
     try {
       const worker = ensureWin32Worker();
       setWorkerRef(worker, true);
+      const timeoutMs = win32CommandTimeoutMs;
+      let timer: ReturnType<typeof setTimeout> | undefined;
       try {
+        timer = setTimeout(() => {
+          const timeoutError = new Error(`win32 sparse helper command timed out after ${timeoutMs}ms`);
+          worker.failAll(timeoutError);
+          if (activeWorker === worker) closeSparseFileWorker();
+          else {
+            try { worker.rl.close(); } catch {}
+            try { worker.proc.stdin.end(); } catch {}
+            try { worker.proc.kill(); } catch {}
+          }
+        }, timeoutMs);
+        timer.unref?.();
         await worker.ready;
         worker.proc.stdin.write(`${command}\n`);
         const response = await worker.nextLine();
         return response.split('\t');
       } finally {
+        if (timer !== undefined) clearTimeout(timer);
         if (pendingCommands - 1 === 0 && activeWorker === worker) {
           setWorkerRef(worker, false);
         }

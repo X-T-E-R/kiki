@@ -4,7 +4,7 @@ import { mkdtemp, open, rm, stat, utimes, type FileHandle } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { DisposableStore } from '#/_base/di/lifecycle';
 import { SyncDescriptor } from '#/_base/di/descriptors';
@@ -2065,4 +2065,66 @@ describe('WireService flush', () => {
     );
     expect(parseWireTranscriptReceipt(JSON.parse(Buffer.from(openReceipt!).toString('utf8')))?.state).toBe('open');
   });
+
+  it('streams legacy 1.5 journal migration via rewriteStream without double-buffering in V8 heap', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'wire-legacy-stream-'));
+    try {
+      const fileStorage = new FileStorageService(dir);
+      const localIx = new TestInstantiationService();
+      localIx.stub(IFileSystemStorageService, fileStorage);
+      localIx.set(IAppendLogStore, new SyncDescriptor(AppendLogStore));
+      const appendLog = localIx.get(IAppendLogStore);
+      const scope = testWireScope(SCOPE, 'legacy-stream-migration');
+      const payload = 'x'.repeat(8 * 1024);
+      const recordCount = 2_000;
+      const sourceChunks = async function* (): AsyncGenerator<Uint8Array> {
+        const encoder = new TextEncoder();
+        yield encoder.encode(`${JSON.stringify({ type: 'metadata', protocol_version: '1.5', created_at: 1 })}\n`);
+        for (let i = 0; i < recordCount; i += 1) {
+          yield encoder.encode(`${JSON.stringify({ type: 'wire.test.legacy', seq: i, payload, time: i + 2 })}\n`);
+        }
+      };
+      await fileStorage.writeStream(scope, AGENT_WIRE_RECORD_KEY, sourceChunks(), { atomic: true });
+
+      const rewriteSpy = vi.spyOn(appendLog, 'rewrite');
+      const rewriteStreamSpy = vi.spyOn(appendLog, 'rewriteStream');
+      const svc = registerTestAgentWire(localIx, scope, {
+        log: appendLog,
+        storage: fileStorage,
+        logger: noopLogger,
+        telemetry: noopTelemetryService,
+      });
+
+      const heapBefore = process.memoryUsage().heapUsed;
+      let peakHeapDelta = 0;
+      let count = 0;
+      for await (const rec of svc.readJournal()) {
+        count += 1;
+        if (count % 250 === 0) {
+          peakHeapDelta = Math.max(peakHeapDelta, process.memoryUsage().heapUsed - heapBefore);
+        }
+        if (count === 1) {
+          expect(rec).toMatchObject({ type: 'metadata', protocol_version: WIRE_PROTOCOL_VERSION });
+        }
+      }
+      peakHeapDelta = Math.max(peakHeapDelta, process.memoryUsage().heapUsed - heapBefore);
+
+      expect(count).toBe(recordCount + 1);
+      expect(rewriteStreamSpy).toHaveBeenCalledTimes(1);
+      expect(rewriteSpy).not.toHaveBeenCalled();
+      expect(peakHeapDelta).toBeLessThan(64 * 1024 * 1024);
+
+      const firstLine = (await fileStorage.read(scope, AGENT_WIRE_RECORD_KEY))!;
+      const headerEnd = firstLine.indexOf(0x0a);
+      expect(JSON.parse(Buffer.from(firstLine.subarray(0, headerEnd)).toString('utf8'))).toMatchObject({
+        type: 'metadata',
+        protocol_version: WIRE_PROTOCOL_VERSION,
+      });
+      const leftover = (await fileStorage.list(scope)).filter((name) => name.includes('.rewrite-'));
+      expect(leftover).toEqual([]);
+      await localIx.dispose();
+    } finally {
+      await rm(dir, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 });
+    }
+  }, 30_000);
 });

@@ -1358,4 +1358,36 @@ describe('AppendLogStore', () => {
     expect(observedBuffers.every((size) => size < 65_536)).toBe(true);
     expect(await collect(SCOPE, KEY)).toEqual([{ type: 'wire.test', text: '日本語🛰' }]);
   });
+
+  it('rewriteStream atomically replaces records, advances generation, cleans staged files, and preserves original on stream error', async () => {
+    record.append<Rec>(SCOPE, KEY, { n: 1 });
+    record.append<Rec>(SCOPE, KEY, { n: 2 });
+    await record.flush(SCOPE, KEY);
+    const initialGeneration = await record.generation(SCOPE, KEY);
+
+    async function* failingStream(): AsyncGenerator<Rec> {
+      yield { n: 99 };
+      throw new Error('stream aborted mid-rewrite');
+    }
+
+    await expect(record.rewriteStream!(SCOPE, KEY, failingStream())).rejects.toThrow('stream aborted mid-rewrite');
+    expect(await collect<Rec>(SCOPE, KEY)).toEqual([{ n: 1 }, { n: 2 }]);
+    expect(await record.generation(SCOPE, KEY)).toBe(initialGeneration);
+
+    async function* replacementStream(): AsyncGenerator<Rec> {
+      yield { n: 10 };
+      yield { n: 20 };
+    }
+
+    await record.rewriteStream!(SCOPE, KEY, replacementStream());
+    const nextGeneration = await record.generation(SCOPE, KEY);
+    expect(nextGeneration).not.toBe(initialGeneration);
+    expect(await collect<Rec>(SCOPE, KEY)).toEqual([{ n: 10 }, { n: 20 }]);
+    const leftover = (await storage.list(SCOPE)).filter((name) => name.includes('.rewrite-'));
+    expect(leftover).toEqual([]);
+
+    record.append<Rec>(SCOPE, KEY, { n: 30 });
+    await record.flush(SCOPE, KEY);
+    expect(await collect<Rec>(SCOPE, KEY)).toEqual([{ n: 10 }, { n: 20 }, { n: 30 }]);
+  });
 });

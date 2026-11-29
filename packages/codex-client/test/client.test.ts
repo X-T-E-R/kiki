@@ -546,6 +546,27 @@ describe('Codex request and admission deadlines', () => {
     }
   });
 
+  it('times out a default-deadline turn/start after 60 seconds when requestTimeoutMs is omitted', async () => {
+    vi.useFakeTimers();
+    const fixture = scriptedProcess();
+    const client = turnClient(fixture);
+    try {
+      await client.connect();
+      const starting = client.startTurn(
+        { threadId: 'thread-1' },
+        new AbortController().signal,
+        async () => {},
+      );
+      void starting.catch(() => undefined);
+      await waitForFrame(fixture, 'turn/start');
+      await vi.advanceTimersByTimeAsync(60_001);
+      await expect(starting).rejects.toMatchObject({ code: 'timeout' });
+    } finally {
+      vi.useRealTimers();
+      await client.shutdown();
+    }
+  });
+
   it('keeps a timed-out RPC identity for its late response and admits the next RPC', async () => {
     vi.useFakeTimers();
     const fixture = scriptedProcess();
