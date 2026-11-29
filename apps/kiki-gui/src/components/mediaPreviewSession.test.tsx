@@ -361,7 +361,7 @@ describe('session media preview', () => {
     expect(mocks.readSessionMediaPreviewBytes).not.toHaveBeenCalled();
     expect(panel?.querySelector<HTMLTextAreaElement>('[data-testid="editor"]')?.value).toBe('\u0004\u0005');
 
-    const download = panel?.querySelector<HTMLButtonElement>('[data-download-file]');
+    const download = container.querySelector<HTMLButtonElement>('[data-preview-workspace] [data-download-file]');
     expect(download).not.toBeNull();
     await act(async () => {
       download?.click();
