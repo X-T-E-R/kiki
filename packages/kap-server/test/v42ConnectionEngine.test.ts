@@ -40,6 +40,7 @@ import {
 } from '../src/services/connections/peerTls';
 import { loadPeerTlsIdentity, spkiFingerprint } from '../src/services/connections/tlsIdentity';
 import { SshRemoteConnector } from '../src/services/sshRemote/connector';
+import type { SystemSshProcess } from '../src/services/sshRemote/process';
 import { PeerBridgeConnection, PeerBridgeRegistry } from '../src/transport/klient/peerBridgeSocket';
 import { createWireCompressionHook } from '../src/middleware/wireCompression';
 import { startServer } from '../src/start';
@@ -430,7 +431,7 @@ describe('v42 connection engine and cross-machine stall regressions', () => {
         }
         if (req.url === '/api/remote-connections/pair/claim') {
           const parsed = JSON.parse(bodyText) as { code: string; source: ConnectionIdentity; sourceLabel?: string; requestBridge?: boolean };
-          const claimed = await admission.claimPair(parsed.code, parsed.source, parsed.sourceLabel, parsed.requestBridge);
+          const claimed = await admission.claimPair(parsed.code, parsed.source, parsed.sourceLabel ?? 'DPD Source', parsed.requestBridge);
           res.setHeader('content-type', 'application/json');
           res.end(JSON.stringify({
             code: 0,
@@ -530,15 +531,13 @@ describe('v42 connection engine and cross-machine stall regressions', () => {
   it('aborts a second waiter on SshRemoteConnector.acquire immediately when its caller signal aborts', async () => {
     let releaseFirst!: () => void;
     const firstPending = new Promise<void>((resolve) => { releaseFirst = resolve; });
-    const connector = new SshRemoteConnector(
-      () => ({
-        endpoint: 'http://127.0.0.1:1',
-        ready: firstPending,
-        closed: new Promise<void>(() => {}),
+    const connector = new SshRemoteConnector({
+      process: {
+        query: () => firstPending,
         close: async () => {},
-      }),
-      async () => new Response(),
-    );
+      } as unknown as SystemSshProcess,
+      fetch: async () => new Response(),
+    });
     cleanups.push(async () => { releaseFirst(); await connector.close(); });
 
     const record = {
@@ -623,15 +622,10 @@ describe('v42 connection engine and cross-machine stall regressions', () => {
       plugins: [{ id: 'big-bin', root: join(mainHome, 'plugins/managed/big-bin'), enabled: true }],
     }));
     await writeFile(join(mainHome, 'skills/hello/SKILL.md'), '# Hello skill\n');
-    await writeFile(join(childHome, 'space.json'), JSON.stringify({
-      id: 'child',
-      name: 'Child',
-      created_at: '2026-01-01T00:00:00.000Z',
-      inherit: {
-        config: true, agents: true, instructions: true, skills: true,
-        mcp: true, appearance: true, plugins: true, credentials: 'shared', generic_roots: true,
-      },
-    }));
+    await writeFile(
+      join(childHome, 'home.toml'),
+      `schema = 1\nid = "h-child"\nname = "Child"\nbase = ${JSON.stringify(mainHome.replaceAll('\\', '/'))}\n`,
+    );
 
     const resources = await listSpaceResources(mainHome);
     const pluginRes = resources.find((entry) => entry.id === 'resource:plugins:big-bin');
@@ -651,18 +645,18 @@ describe('v42 connection engine and cross-machine stall regressions', () => {
     expect(elapsedMs).toBeLessThan(2_000);
     expect(d1).toBe(d2);
 
-    const plan = await store.preview(childHome, mainHome, { action: 'freeze', items: ['resource:skills:skills/hello'] });
+    const plan = await store.preview(childHome, mainHome, { action: 'fixed', items: ['resource:skills:skills/hello'] });
     expect(plan.rows.length).toBeGreaterThan(0);
-    await store.apply(childHome, mainHome, plan.token, ['resource:skills:skills/hello']);
+    await store.apply(childHome, mainHome, plan.token, ['resource:skills:skills/hello'], false);
     expect(await readFile(join(childHome, 'skills/hello/SKILL.md'), 'utf8')).toBe('# Hello skill\n');
   });
 
   it('keeps distinct ssh transport records separate during reconcileDuplicates while still merging direct+peer_socket duplicates', async () => {
     const home = await mkdtemp(join(tmpdir(), 'kiki-conn-ssh-distinct-'));
     homes.push(home);
-    const manager = new RemoteConnectionManager(home, TEST_HOST_IDENTITY);
+    const manager = new RemoteConnectionManager(home, makeIdentity('local-ssh-dup'));
     await manager.ready();
-    const target = makeIdentity('home-ssh-dup', 'host-ssh-dup');
+    const target = makeIdentity('ssh-dup');
     const direct = await manager.storePeer(
       {
         id: randomUUID(),
@@ -688,7 +682,17 @@ describe('v42 connection engine and cross-machine stall regressions', () => {
       label: 'Mac SSH',
       endpoint: 'ssh://mac-ssh',
       target,
-      transport: { kind: 'ssh', profile: { host: 'mac-ssh' } },
+      transport: {
+        kind: 'ssh',
+        profile: {
+          id: 'mac-ssh',
+          label: 'Mac SSH',
+          target: { kind: 'alias', alias: 'mac-ssh' },
+          remoteHome: '/Users/dev/.kiki',
+          remoteExecutable: 'kiki',
+          remoteShell: 'posix',
+        },
+      },
     });
 
     const remapped = await manager.reconcileDuplicates();

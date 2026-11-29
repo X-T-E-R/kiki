@@ -4,5 +4,6 @@
     "experimentalDecorators": true,
     "lib": ["ES2024", "DOM", "DOM.Iterable"]
   },
+  "files": ["../../apps/kiki-gui/node_modules/vite/client.d.ts"],
   "include": ["src", "test", "../../apps/kiki-gui/src/vite-pdf-assets.d.ts"]
 }
