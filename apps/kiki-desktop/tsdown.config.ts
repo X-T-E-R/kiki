@@ -13,8 +13,12 @@ const mainBanner = [
 ].join('\n');
 
 function resolveDesktopBuildId(): string {
+  const explicitSha = process.env['KIKI_BUILD_SHA']?.trim();
+  if (explicitSha) {
+    return explicitSha;
+  }
   const explicit =
-    process.env['KIKI_DESKTOP_BUNDLED'] === '1'
+    process.env['KIKI_DESKTOP_BUNDLED'] === '1' || process.env['KIKI_RUNTIME_MANAGED'] === '1'
       ? undefined
       : process.env['KIKI_BUILD_ID']?.trim();
   if (explicit) {

@@ -33,6 +33,7 @@ const buildSha =
 process.env['VITE_APP_VERSION'] = desktopVersion;
 process.env['VITE_BUILD_SHA'] = buildSha;
 process.env['KIKI_BUILD_SHA'] = buildSha;
+process.env['KIKI_BUILD_ID'] = buildSha;
 
 const { values } = parseArgs({
   args: process.argv.slice(2).filter((arg) => arg !== '--'),
@@ -53,6 +54,7 @@ if (!values['skip-stage-server']) {
       VITE_APP_VERSION: desktopVersion,
       VITE_BUILD_SHA: buildSha,
       KIKI_BUILD_SHA: buildSha,
+      KIKI_BUILD_ID: buildSha,
     },
   });
 }
@@ -62,6 +64,12 @@ await buildTsdown({
   cwd: desktopRoot,
   config: resolve(desktopRoot, 'tsdown.config.ts'),
 });
+const builtMainBundle = readFileSync(join(desktopRoot, 'dist', 'main', 'index.js'), 'utf8');
+if (!builtMainBundle.includes(JSON.stringify(buildSha))) {
+  throw new Error(
+    `[package-dir] dist/main/index.js did not bake expected buildSha=${buildSha}`,
+  );
+}
 
 const electronPkgJson = requireFromDesktop.resolve('electron/package.json');
 const electronDist = join(dirname(electronPkgJson), 'dist');
@@ -120,7 +128,10 @@ if (process.platform === 'win32') {
     cwd: desktopRoot,
     stdio: 'inherit',
   });
-  const receiptResult = await writeElectronBuildReceipt({ candidateDir: unpackedDir });
+  const receiptResult = await writeElectronBuildReceipt({
+    candidateDir: unpackedDir,
+    sourceCommit: buildSha,
+  });
   console.log(`[package-dir] Verified unpacked release: ${unpackedExe} (releaseId=${receiptResult.releaseId})`);
 } else if (process.platform === 'darwin') {
   const macOutDir = resolve(desktopRoot, outputDirName, process.arch === 'arm64' ? 'mac-arm64' : 'mac');
