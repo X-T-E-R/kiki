@@ -205,7 +205,7 @@ export class PeerListeners {
   private flight: Promise<void> = Promise.resolve();
   private closed = false;
   private refreshTimer?: ReturnType<typeof setInterval>;
-  constructor(private readonly app: FastifyInstance, private readonly port: number, private readonly peerRequests: WeakSet<IncomingMessage>, private readonly enabled: boolean, private readonly identity: PeerTlsIdentity) {}
+  constructor(private readonly app: FastifyInstance, private readonly port: number, private readonly peerRequests: WeakSet<IncomingMessage>, private readonly enabled: boolean, private readonly identity: PeerTlsIdentity, private readonly disableLanListeners = false) {}
   ensure(): Promise<readonly string[]> {
     if (!this.enabled || this.closed) return Promise.resolve([]);
     if (this.refreshTimer === undefined) {
@@ -220,6 +220,7 @@ export class PeerListeners {
           else { this.loopbackServer = { url: bound.url.replace(/^http:/, 'https:'), close: bound.close }; }
         }
       }
+      if (this.disableLanListeners) return;
       const ranked = rankedDirectAddresses();
       const hosts = new Set(ranked.map(({ address }) => address));
       for (const [host, listener] of this.servers) if (!hosts.has(host)) { this.servers.delete(host); await listener.close(); }
@@ -262,7 +263,7 @@ export class PeerListeners {
       headerTimers.set(socket, timer);
       socket.once('close', () => clearHeaders(socket));
     };
-    const tls = createTlsServer({ ...this.identity, handshakeTimeout: 15000 }, (socket) => { guardHeaders(socket); http.emit('connection', socket); });
+    const tls = createTlsServer({ ...this.identity, minVersion: 'TLSv1.3', handshakeTimeout: 15000 }, (socket) => { guardHeaders(socket); http.emit('connection', socket); });
     const sockets = new Set<Socket>();
     const server = createNetServer({ pauseOnConnect: true }, (socket) => {
       sockets.add(socket);

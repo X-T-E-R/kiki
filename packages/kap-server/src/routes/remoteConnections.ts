@@ -4,9 +4,10 @@ import type { FastifyInstance } from 'fastify';
 import type { IncomingMessage } from 'node:http';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
 import { z } from 'zod';
-import { MEDIA_PREVIEW_MAX_BYTES, bridgeOperationsSchema, pluginPanelDocumentSchema, connectionAddInputSchema, connectionBrokerInputSchema, connectionClaimInputSchema, connectionIdentitySchema, connectionInviteInputSchema, connectionPairInputSchema, connectionProvisionInputSchema, connectionTrustUpdateInputSchema, isLoopbackHost, meshCapabilitySchema, pairClaimInputSchema, pairCodeCreateInputSchema, peerTrustTierSchema, relayNodeCreateInputSchema, relayNodePatchInputSchema, relayProbeInputSchema, relaySubscriptionCreateInputSchema, sshConnectionConnectInputSchema, sshConnectionRegisterInputSchema, sshRemoteExecuteSchema, sshRemoteProfileSchema, bridgeGrantSchema } from '@kiki/protocol';
+import { MEDIA_PREVIEW_MAX_BYTES, bridgeOperationsSchema, pluginPanelDocumentSchema, connectionAddInputSchema, connectionBrokerInputSchema, connectionClaimInputSchema, connectionIdentitySchema, connectionInviteInputSchema, connectionPairInputSchema, connectionPolicyPatchInputSchema, connectionProvisionInputSchema, connectionTrustUpdateInputSchema, isLoopbackHost, meshCapabilitySchema, p2pSignalInputSchema, pairClaimInputSchema, pairCodeCreateInputSchema, peerTrustTierSchema, relayNodeCreateInputSchema, relayNodePatchInputSchema, relayPolicyPatchInputSchema, relayProbeInputSchema, relaySubscriptionCreateInputSchema, sshConnectionConnectInputSchema, sshConnectionRegisterInputSchema, sshRemoteExecuteSchema, sshRemoteProfileSchema, bridgeGrantSchema } from '@kiki/protocol';
 import type { SshRemoteConnector } from '../services/sshRemote/connector';
 import type { RelayTunnelService } from '../services/relayTunnel/relayTunnelService';
+import type { P2pCoordinator } from '../services/p2p/coordinator';
 import { readBoundedJsonBody, SESSION_READ_BODY_BYTES } from '@kiki/klient/transports/http/bounded-body';
 import { decodeJsonFrame, parseKlientBatchEnvelope, parseKlientCallRequest, resolveKlientBatchMax } from '@kiki/klient/host';
 import { RPCError } from '@kiki/klient';
@@ -70,7 +71,7 @@ function attachWebSharedConnection(request: object, id: string, manager: RemoteC
   if (!isWebSharedRecord(record, web)) throw new AdmissionError(403, 'connection_not_shared');
   return web!.attachConnection(id, close);
 }
-export function registerRemoteConnectionRoutes(app: FastifyInstance, admission: ConnectionAdmission, manager: RemoteConnectionManager, serverId: string, getOwnerToken: () => string, ssh?: SshRemoteConnector, hooks: { current?: PairingHooks } = {}, web?: WebAccess, tlsFingerprint: () => string | undefined = () => undefined, mintPanelDocument?: MintPluginPanelDocument, x25519Recipient: () => string | undefined = () => undefined, peerRequests?: WeakSet<IncomingMessage>, relayTunnel?: RelayTunnelService): WebSocketServer {
+export function registerRemoteConnectionRoutes(app: FastifyInstance, admission: ConnectionAdmission, manager: RemoteConnectionManager, serverId: string, getOwnerToken: () => string, ssh?: SshRemoteConnector, hooks: { current?: PairingHooks } = {}, web?: WebAccess, tlsFingerprint: () => string | undefined = () => undefined, mintPanelDocument?: MintPluginPanelDocument, x25519Recipient: () => string | undefined = () => undefined, peerRequests?: WeakSet<IncomingMessage>, relayTunnel?: RelayTunnelService, p2pCoordinator?: P2pCoordinator): WebSocketServer {
   const pairingLimit = new PairingRateLimit();
   const requireLocalOwner = (req: object): void => {
     if (webPrincipal(req) !== undefined || peerAudience(req) !== undefined) {
@@ -103,7 +104,11 @@ export function registerRemoteConnectionRoutes(app: FastifyInstance, admission: 
       inboundEnabled: admission.status().enabled,
       tlsFingerprint: tlsFingerprint(),
       platform: currentSpacePlatform(),
-      capabilities: tlsFingerprint() === undefined ? ['handshake-mutual-proof-v1'] : ['tls-spki-pin-v1', 'handshake-mutual-proof-v1'],
+      capabilities: tlsFingerprint() === undefined
+        ? ['handshake-mutual-proof-v1']
+        : p2pCoordinator?.isHelperAvailable() === true
+          ? ['tls-spki-pin-v1', 'handshake-mutual-proof-v1', 'p2p-ice-v1']
+          : ['tls-spki-pin-v1', 'handshake-mutual-proof-v1'],
       ...(recipient === undefined ? {} : { x25519Recipient: recipient }),
       ...(isAuthenticated ? { bootEpoch: serverId } : {}),
       ...(advertisedDirect === undefined ? {} : { directEndpoints: advertisedDirect }),
@@ -199,6 +204,18 @@ export function registerRemoteConnectionRoutes(app: FastifyInstance, admission: 
     await admission.revoke(body.grantId);
     return { revoked: true };
   }));
+  app.post('/api/remote-connections/p2p/signal', { bodyLimit: 16384 }, async (req, reply) => {
+    reply.header('cache-control', 'no-store');
+    return respond(req.id, reply, async () => {
+      const peer = peerAudience(req);
+      if (peer === undefined) throw new AdmissionError(403, 'peer_grant_required');
+      const input = p2pSignalInputSchema.parse(req.body);
+      if (p2pCoordinator === undefined) {
+        return { attemptId: input.attemptId, generation: input.generation, accepted: false, closed: true };
+      }
+      return p2pCoordinator.handleInboundSignal(peer.grantId, input);
+    });
+  });
   app.post('/api/remote-connections/inbound/peer-grant', { bodyLimit: 16 * 1024 * 1024 }, async (req, reply) => {
     reply.header('cache-control', 'no-store');
     return respond(req.id, reply, async () => {
@@ -270,6 +287,28 @@ export function registerRemoteConnectionRoutes(app: FastifyInstance, admission: 
         return relayTunnel.probeUrl(input.url);
       });
     });
+    app.patch('/api/remote-connections/relays/policy', { bodyLimit: 8192 }, async (req, reply) => {
+      reply.header('cache-control', 'no-store');
+      return respond(req.id, reply, async () => {
+        requireLocalOwner(req);
+        return relayTunnel.updatePolicy(relayPolicyPatchInputSchema.parse(req.body));
+      });
+    });
+    app.post('/api/remote-connections/relays/reprobe', async (req, reply) => {
+      reply.header('cache-control', 'no-store');
+      return respond(req.id, reply, async () => {
+        requireLocalOwner(req);
+        await relayTunnel.probeAndReconcile();
+        return relayTunnel.status();
+      });
+    });
+    app.post('/api/remote-connections/relays/nodes/:nodeId/reconnect', async (req, reply) => {
+      reply.header('cache-control', 'no-store');
+      return respond(req.id, reply, async () => {
+        requireLocalOwner(req);
+        return relayTunnel.reconnectNode((req.params as { nodeId: string }).nodeId);
+      });
+    });
   }
   app.post('/api/remote-connections/pair', { bodyLimit: 8192 }, async (req, reply) => {
     reply.header('cache-control', 'no-store');
@@ -337,6 +376,14 @@ export function registerRemoteConnectionRoutes(app: FastifyInstance, admission: 
     if (typeof enabled !== 'boolean') throw new AdmissionError(400, 'invalid_connection_setting'); return manager.enable((req.params as { connectionId: string }).connectionId, enabled);
   }));
   app.post('/api/remote-connections/:connectionId/retry', async (req, reply) => respond(req.id, reply, () => manager.retry((req.params as { connectionId: string }).connectionId)));
+  app.patch('/api/remote-connections/:connectionId/policy', { bodyLimit: 4096 }, async (req, reply) => {
+    reply.header('cache-control', 'no-store');
+    return respond(req.id, reply, async () => {
+      requireLocalOwner(req);
+      const input = connectionPolicyPatchInputSchema.parse(req.body);
+      return manager.setForceRelay((req.params as { connectionId: string }).connectionId, input.forceRelay);
+    });
+  });
   app.post('/api/remote-connections/:connectionId/verify-fingerprint', async (req, reply) => respond(req.id, reply, () => manager.verifyFingerprint((req.params as { connectionId: string }).connectionId)));
   app.post('/api/remote-connections/:connectionId/call', { bodyLimit: BROKER_BODY_BYTES }, async (req, reply) => {
     const id = (req.params as { connectionId: string }).connectionId;

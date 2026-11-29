@@ -13,6 +13,7 @@ import { rebuild } from '@electron/rebuild';
 import { build } from 'tsdown';
 import { rawTextPlugin } from '../../../build/raw-text-plugin.mjs';
 import { buildWindowsProcessHelper } from '../../../packages/agent-core-v2/scripts/build-windows-process-helper.mjs';
+import { buildP2pHelper } from '../../../packages/kap-server/scripts/build-p2p-helper.mjs';
 import {
   SOURCE_OWNED_ADAPTER_FILES,
 } from '../../../scripts/external-harness/production-manifest.mjs';
@@ -442,6 +443,27 @@ export async function stageDesktopServer({ skipGuiBuild = false, env = process.e
   await copyHistoryImportAssets({ appRoot: kimiCodeRoot, outDir: serverOutDir });
   await copySourceOwnedAdapterAssets({ repoRoot, outDir: serverOutDir });
 
+  let stagedP2pHelper;
+  if (env['KIKI_SKIP_P2P_HELPER'] !== '1') {
+    try {
+      stagedP2pHelper = await buildP2pHelper({
+        target,
+        outputDir: join(serverOutDir, 'bin'),
+        prebuiltPath: env['KIKI_P2P_HELPER_ARTIFACT'],
+      });
+      console.log(
+        `[stage-server] Staged ${stagedP2pHelper.binaryName} (${(stagedP2pHelper.bytes.byteLength / (1024 * 1024)).toFixed(2)} MiB) -> ${stagedP2pHelper.path}`,
+      );
+    } catch (error) {
+      if (env['KIKI_REQUIRE_P2P_HELPER'] === '1' || env['KIKI_P2P_HELPER_ARTIFACT']) {
+        throw error;
+      }
+      console.warn(
+        `[stage-server] Skipping optional kiki-p2p-helper staging: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
   if (target.startsWith('win32-')) {
     await buildWindowsProcessHelper({
       target,
@@ -592,6 +614,9 @@ export async function stageDesktopServer({ skipGuiBuild = false, env = process.e
   }
   if (target.startsWith('win32-')) {
     runtimeFilePairs.push([WINDOWS_PROCESS_HELPER_ASSET.key, 'native/windows-process-helper.exe', 0o755]);
+  }
+  if (stagedP2pHelper !== undefined) {
+    runtimeFilePairs.push(['kiki-p2p-helper', `bin/${stagedP2pHelper.binaryName}`, 0o755]);
   }
 
   const runtimeFiles = [];

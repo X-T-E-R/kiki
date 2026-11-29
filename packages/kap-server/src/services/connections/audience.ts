@@ -309,7 +309,7 @@ export class ConnectionAudience {
       if (/^\/api\/(?:usage-export|desktop)(?:\/|$)/.test(path)) throw new AdmissionError(403, 'local_owner_required');
       if (this.admission.unavailableReason === undefined && ((path === '/api/remote-connections/handshake' && request.method === 'GET') || (path === '/api/remote-connections/claim' && request.method === 'POST'))) return true;
       const peer = this.admission.authorize(peerGrant(request.headers));
-      if (request.method === 'POST' && path === '/api/remote-connections/pair/cancel') {
+      if (request.method === 'POST' && (path === '/api/remote-connections/pair/cancel' || path === '/api/remote-connections/p2p/signal')) {
         const audience = { grantId: peer.id, revision: peer.revision };
         peers.set(request, audience); peers.set(request.raw, audience); return true;
       }
@@ -328,7 +328,7 @@ export class ConnectionAudience {
     }
     if (path === '/api/remote-connections/handshake' && request.method === 'GET') return true;
     const isPeerBridgeRoute = path === '/api/thread-bridges/peer/outbound' || /^\/api\/thread-bridges\/peer\/outbound\/[0-9a-f-]{36}\/revoke$/.test(path);
-    if (request.method === 'POST' && (path === `/api/remote-connections/inbound/grants/${peer.id}/revoke` || path === '/api/remote-connections/pair/cancel' || isPeerBridgeRoute)) {
+    if (request.method === 'POST' && (path === `/api/remote-connections/inbound/grants/${peer.id}/revoke` || path === '/api/remote-connections/pair/cancel' || path === '/api/remote-connections/p2p/signal' || isPeerBridgeRoute)) {
       const audience = { grantId: peer.id, revision: peer.revision };
       peers.set(request, audience); peers.set(request.raw, audience);
       return true;

@@ -4,17 +4,23 @@ import {
   classifyEndpointTransport,
   clearPinnedCandidateRoutes,
   closePinnedAgents,
+  demoteP2pRoute,
   evictPinnedAgent,
+  getPeerPathSnapshot,
   getSelectedPeerRoute,
+  hasActiveP2pRoute,
   isIdempotentHttpMethod,
   isRetryableTransportError,
   notePeerNetworkChanged,
   peerFetch,
+  promoteP2pRoute,
+  redactEndpointForDisplay,
   requirePinnedTls,
   setPinnedCandidateRoutes,
   type PeerFetchInit,
   type PinnedCandidateRoutes,
 } from './peerTls';
+import type { P2pCoordinator, P2pIceDialer } from '../p2p/coordinator';
 import { z } from 'zod';
 import { ConnectionSecretStore } from './secrets';
 import { join } from 'node:path';
@@ -28,6 +34,7 @@ import {
   connectionProvisionResultSchema,
   isDirectConnectionHost,
   normalizeRelayEndpoint,
+  p2pSignalResponseSchema,
   remoteConnectionSchema,
   spaceSummarySchema,
   type ActiveTransport,
@@ -36,6 +43,8 @@ import {
   type ConnectionBrokerInput,
   type ConnectionIdentity,
   type ConnectionOperation,
+  type ConnectionPathSnapshot,
+  type RelayPolicy,
   type RemoteConnection,
   type SshConnectionRegisterInput,
   type SshRemoteProfile,
@@ -81,6 +90,8 @@ const WAKE_CHECK_INTERVAL_MS = 5_000;
 const WAKE_DRIFT_THRESHOLD_MS = 10_000;
 const NETIF_DEBOUNCE_MS = 300;
 const NETIF_MAX_DEBOUNCE_MS = 1_000;
+const P2P_SHORT_LIVED_MS = 90_000;
+const P2P_COOLDOWN_MS = 600_000;
 const SINGLEFLIGHT_READ_OPERATIONS: ReadonlySet<ConnectionOperation> = new Set(['meta', 'spaceSummary']);
 const UNTIMED_FORWARD_OPERATIONS: ReadonlySet<ConnectionOperation> = new Set([
   'prompt',
@@ -197,23 +208,60 @@ function sameStringList(a: readonly string[] | undefined, b: readonly string[] |
 function resolveRecordTransportMeta(record: RemoteConnection): {
   readonly activeTransport: ActiveTransport;
   readonly activeEndpoint: string;
+  readonly pathSnapshot?: ConnectionPathSnapshot;
 } {
   if (record.transport?.kind === 'ssh') {
-    return { activeTransport: 'ssh', activeEndpoint: record.endpoint };
+    return {
+      activeTransport: 'ssh',
+      activeEndpoint: record.endpoint,
+      pathSnapshot: {
+        revision: record.pathSnapshot?.revision ?? 1,
+        carrier: 'ssh',
+        pinVerified: false,
+        hops: ['local', 'ssh', 'peer'],
+        ...(record.rttMs === undefined ? {} : { rttMs: record.rttMs }),
+      },
+    };
   }
   if (record.transport?.kind === 'ccp_tunnel') {
-    return { activeTransport: 'ccp_tunnel', activeEndpoint: record.endpoint };
+    return {
+      activeTransport: 'ccp_tunnel',
+      activeEndpoint: record.endpoint,
+      pathSnapshot: {
+        revision: record.pathSnapshot?.revision ?? 1,
+        carrier: 'ccp_tunnel',
+        pinVerified: record.pinnedFingerprint !== undefined,
+        hops: ['local', `ccp:${record.transport.runtimeId}`, 'peer'],
+        ...(record.rttMs === undefined ? {} : { rttMs: record.rttMs }),
+      },
+    };
   }
   if (record.transport?.kind === 'peer_socket') {
-    return { activeTransport: 'peer_socket', activeEndpoint: record.endpoint };
+    return {
+      activeTransport: 'peer_socket',
+      activeEndpoint: record.endpoint,
+      pathSnapshot: {
+        revision: record.pathSnapshot?.revision ?? 1,
+        carrier: 'peer_socket',
+        pinVerified: record.pinnedFingerprint !== undefined,
+        hops: ['local', 'peer-socket', 'peer'],
+        ...(record.rttMs === undefined ? {} : { rttMs: record.rttMs }),
+      },
+    };
   }
   const selected = getSelectedPeerRoute(record.endpoint, record.pinnedFingerprint);
+  const snapshot = getPeerPathSnapshot(record.endpoint, record.pinnedFingerprint);
   if (selected !== undefined) {
-    return { activeTransport: selected.transport, activeEndpoint: selected.url };
+    return {
+      activeTransport: selected.transport,
+      activeEndpoint: redactEndpointForDisplay(selected.url),
+      ...(snapshot === undefined ? {} : { pathSnapshot: snapshot }),
+    };
   }
   return {
     activeTransport: classifyEndpointTransport(record.endpoint, 'direct'),
-    activeEndpoint: record.endpoint,
+    activeEndpoint: redactEndpointForDisplay(record.endpoint),
+    ...(snapshot === undefined ? {} : { pathSnapshot: snapshot }),
   };
 }
 export class PairingBridgeRetirementError extends AdmissionError {
@@ -271,6 +319,12 @@ export class RemoteConnectionManager {
   private readonly rttHistory = new Map<string, number[]>();
   private readonly stableHealthySince = new Map<string, number>();
   private readonly bootEpochs = new Map<string, string>();
+  private readonly p2pCooldownUntil = new Map<string, number>();
+  private readonly p2pPromotedAt = new Map<string, { readonly attemptId: string; readonly at: number }>();
+  private readonly p2pUpgradesInFlight = new Map<string, AbortController>();
+  private p2pCoordinator?: P2pCoordinator;
+  private getRelayPolicy?: () => RelayPolicy;
+  private getRelayStunUrls?: () => readonly string[];
   private peerBridgeRegistry?: PeerBridgeRegistry;
   private retirePairingBridges?: (id: string, grantId: string) => Promise<void>;
   credentialEpoch(id: string): number { return this.epochs.get(id) ?? 0; }
@@ -284,6 +338,196 @@ export class RemoteConnectionManager {
   setPairingBridgeRetirement(retire: (id: string, grantId: string) => Promise<void>): void { this.retirePairingBridges = retire; }
   /** Attaches the inbound reverse `PeerBridgeRegistry` so GUI forwards and liveness can self-heal over reverse sockets. */
   setPeerBridgeRegistry(registry: PeerBridgeRegistry): void { this.peerBridgeRegistry = registry; }
+  /** Attaches the `P2pCoordinator` and Relay policy callbacks for background ICE P2P upgrades. */
+  setP2pUpgradeContext(ctx: {
+    readonly coordinator: P2pCoordinator;
+    readonly getPolicy: () => RelayPolicy;
+    readonly getStunUrls: () => readonly string[];
+  }): void {
+    this.p2pCoordinator = ctx.coordinator;
+    this.getRelayPolicy = ctx.getPolicy;
+    this.getRelayStunUrls = ctx.getStunUrls;
+  }
+  /** Applies updated global relay policy (`p2pEnabled`, `relayTcpWssOnly`) across active connections. */
+  applyRelayPolicyChange(policy: RelayPolicy): void {
+    if (this.stopped) return;
+    const p2pDisabled = policy.p2pEnabled === false || policy.relayTcpWssOnly === true;
+    for (const record of this.records) {
+      if (record.transport !== undefined || record.pinnedFingerprint === undefined) continue;
+      if (p2pDisabled) {
+        this.cancelP2pUpgrade(record.id);
+        if (demoteP2pRoute(record.endpoint, record.pinnedFingerprint, undefined, true)) {
+          this.p2pPromotedAt.delete(record.id);
+          const meta = resolveRecordTransportMeta(record);
+          record.activeTransport = meta.activeTransport;
+          record.activeEndpoint = meta.activeEndpoint;
+          if (meta.pathSnapshot !== undefined) record.pathSnapshot = meta.pathSnapshot;
+          void this.change(async () => undefined, { reason: 'state_changed', connection_id: record.id }).catch(() => {});
+        }
+      } else if (isHealthyState(record.state) && record.enabled && record.forceRelay !== true) {
+        this.maybeTriggerP2pUpgrade(record.id);
+      }
+    }
+  }
+  /** Updates per-peer `forceRelay` preference, cancelling/demoting P2P when enabled. */
+  async setForceRelay(id: string, forceRelay: boolean): Promise<RemoteConnection> {
+    const saved = await this.change(async () => {
+      const record = this.get(id);
+      record.forceRelay = forceRelay;
+      if (forceRelay) {
+        this.cancelP2pUpgrade(id);
+        this.p2pPromotedAt.delete(id);
+        if (record.pinnedFingerprint !== undefined) {
+          demoteP2pRoute(record.endpoint, record.pinnedFingerprint, undefined, true);
+        }
+      } else {
+        this.p2pCooldownUntil.delete(id);
+      }
+      this.syncRecordCandidates(record);
+      const meta = resolveRecordTransportMeta(record);
+      record.activeTransport = meta.activeTransport;
+      record.activeEndpoint = meta.activeEndpoint;
+      if (meta.pathSnapshot !== undefined) record.pathSnapshot = meta.pathSnapshot;
+      return { ...record };
+    }, { reason: 'updated', connection_id: id });
+    if (!forceRelay && isHealthyState(saved.state) && saved.enabled) {
+      this.maybeTriggerP2pUpgrade(id);
+    }
+    return saved;
+  }
+  private cancelP2pUpgrade(id: string): void {
+    const controller = this.p2pUpgradesInFlight.get(id);
+    if (controller !== undefined) {
+      this.p2pUpgradesInFlight.delete(id);
+      controller.abort(new Error('p2p upgrade cancelled'));
+    }
+  }
+  /** Triggers a non-blocking background `p2p_ice` ICE upgrade when eligible. */
+  maybeTriggerP2pUpgrade(id: string): void {
+    if (this.stopped || this.p2pCoordinator === undefined || !this.p2pCoordinator.isHelperAvailable()) return;
+    if (this.p2pUpgradesInFlight.has(id)) return;
+    const record = this.records.find((entry) => entry.id === id);
+    if (
+      record === undefined ||
+      !record.enabled ||
+      record.transport !== undefined ||
+      record.pinnedFingerprint === undefined ||
+      record.forceRelay === true
+    ) {
+      return;
+    }
+    const policy = this.getRelayPolicy?.() ?? {};
+    if (policy.p2pEnabled === false || policy.relayTcpWssOnly === true) return;
+    if (hasActiveP2pRoute(record.endpoint, record.pinnedFingerprint)) return;
+    if (record.activeTransport === 'lan' || record.activeTransport === 'tailscale') return;
+    const cooldownUntil = this.p2pCooldownUntil.get(id);
+    if (cooldownUntil !== undefined && Date.now() < cooldownUntil) return;
+
+    const epoch = this.credentialEpoch(id);
+    const fingerprint = record.pinnedFingerprint;
+    const controller = new AbortController();
+    this.p2pUpgradesInFlight.set(id, controller);
+    const coordinator = this.p2pCoordinator;
+
+    void (async () => {
+      try {
+        const credential = await this.secrets.read<Credential>({ connectionId: record.credentialRef, purpose: 'gui' });
+        if (controller.signal.aborted || this.stopped || this.credentialEpoch(id) !== epoch) return;
+        const result = await coordinator.startOutboundUpgrade({
+          stunUrls: this.getRelayStunUrls?.() ?? [],
+          signal: controller.signal,
+          sendSignal: async (payload, sig) => {
+            const response = await peerFetch(
+              `${record.endpoint}/api/remote-connections/p2p/signal`,
+              {
+                method: 'POST',
+                headers: {
+                  authorization: `Bearer ${credential.ownerToken}`,
+                  'x-kiki-connection-grant': credential.grant,
+                  'content-type': 'application/json',
+                },
+                body: JSON.stringify(payload),
+                signal: sig,
+              },
+              fingerprint,
+            );
+            const envelope = (await readBoundedJsonBody(response, 32_768, sig)) as { code: number; data: unknown };
+            if (!response.ok || envelope.code !== 0) {
+              throw new Error(`p2p signal rejected (${response.status})`);
+            }
+            return p2pSignalResponseSchema.parse(envelope.data);
+          },
+          verifyP2pProbe: async (dialer: P2pIceDialer, sig) => {
+            const startedAt = performance.now();
+            await this.provePeer(
+              record.endpoint,
+              record.target,
+              credential,
+              sig,
+              fingerprint,
+              'approved',
+              undefined,
+              dialer,
+            );
+            return Math.max(1, Math.round(performance.now() - startedAt));
+          },
+          onPromoted: (dialer, probeRttMs) => {
+            const live = this.records.find((entry) => entry.id === id);
+            const currentPolicy = this.getRelayPolicy?.() ?? {};
+            if (
+              this.stopped ||
+              live === undefined ||
+              !live.enabled ||
+              live.forceRelay === true ||
+              currentPolicy.p2pEnabled === false ||
+              currentPolicy.relayTcpWssOnly === true ||
+              this.credentialEpoch(id) !== epoch
+            ) {
+              void dialer.close().catch(() => undefined);
+              return;
+            }
+            promoteP2pRoute(live.endpoint, fingerprint, dialer, probeRttMs);
+            this.p2pPromotedAt.set(id, { attemptId: dialer.attemptId, at: Date.now() });
+            this.p2pCooldownUntil.delete(id);
+            live.activeTransport = 'p2p_ice';
+            live.activeEndpoint = `p2p://${dialer.attemptId}`;
+            live.rttMs = probeRttMs;
+            const snapshot = getPeerPathSnapshot(live.endpoint, fingerprint);
+            if (snapshot !== undefined) live.pathSnapshot = snapshot;
+            void this.change(async () => undefined, { reason: 'state_changed', connection_id: id }).catch(() => {});
+          },
+          onDemoted: (attemptId, _reason) => {
+            const live = this.records.find((entry) => entry.id === id);
+            if (live === undefined || live.pinnedFingerprint === undefined) return;
+            demoteP2pRoute(live.endpoint, live.pinnedFingerprint, attemptId, false);
+            const promotedMeta = this.p2pPromotedAt.get(id);
+            if (promotedMeta?.attemptId === attemptId) {
+              this.p2pPromotedAt.delete(id);
+              if (Date.now() - promotedMeta.at < P2P_SHORT_LIVED_MS) {
+                this.p2pCooldownUntil.set(id, Date.now() + P2P_COOLDOWN_MS);
+              }
+            }
+            const meta = resolveRecordTransportMeta(live);
+            live.activeTransport = meta.activeTransport;
+            live.activeEndpoint = meta.activeEndpoint;
+            if (meta.pathSnapshot !== undefined) live.pathSnapshot = meta.pathSnapshot;
+            void this.change(async () => undefined, { reason: 'state_changed', connection_id: id }).catch(() => {});
+          },
+        });
+        if (!result.promoted && !controller.signal.aborted && result.reason !== 'helper_unavailable') {
+          this.p2pCooldownUntil.set(id, Date.now() + P2P_COOLDOWN_MS);
+        }
+      } catch {
+        if (!controller.signal.aborted) {
+          this.p2pCooldownUntil.set(id, Date.now() + P2P_COOLDOWN_MS);
+        }
+      } finally {
+        if (this.p2pUpgradesInFlight.get(id) === controller) {
+          this.p2pUpgradesInFlight.delete(id);
+        }
+      }
+    })();
+  }
   private requireEpoch(id: string, epoch: number): void {
     if (this.credentialEpoch(id) !== epoch || this.replacing.has(id)) throw new AdmissionError(409, 'connection_stopped');
   }
@@ -315,6 +559,7 @@ export class RemoteConnectionManager {
     notePeerNetworkChanged();
     evictPinnedAgent();
     this.connectCooldowns.clear();
+    this.p2pCooldownUntil.clear();
     const now = Date.now();
     for (const record of this.records) {
       if (!record.enabled || record.state === 'authentication_required' || record.state === 'identity_changed' || record.state === 'disabled') continue;
@@ -447,8 +692,11 @@ export class RemoteConnectionManager {
   }
   private syncRecordCandidates(record: RemoteConnection): void {
     if (record.transport !== undefined || record.pinnedFingerprint === undefined) return;
-    const directEndpoints = record.endpoints !== undefined ? record.endpoints : [record.endpoint];
     const relayEndpoints = record.relayEndpoints ?? [];
+    const directEndpoints =
+      record.forceRelay === true && relayEndpoints.length > 0
+        ? []
+        : (record.endpoints !== undefined ? record.endpoints : [record.endpoint]);
     setPinnedCandidateRoutes(record.endpoint, record.pinnedFingerprint, {
       directEndpoints,
       relayEndpoints,
@@ -473,7 +721,23 @@ export class RemoteConnectionManager {
     }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   }
-  list(): RemoteConnection[] { return this.records.map((record) => ({ ...record, activeLeases: (this.active.get(record.id)?.size ?? 0) + (this.bridgeActive.get(record.id)?.size ?? 0) })); }
+  private projectRecord(record: RemoteConnection): RemoteConnection {
+    const liveSnapshot =
+      record.transport === undefined && record.pinnedFingerprint !== undefined
+        ? getPeerPathSnapshot(record.endpoint, record.pinnedFingerprint)
+        : record.pathSnapshot;
+    const activeLeases = (this.active.get(record.id)?.size ?? 0) + (this.bridgeActive.get(record.id)?.size ?? 0);
+    if (liveSnapshot === undefined) {
+      return { ...record, activeLeases };
+    }
+    return {
+      ...record,
+      activeLeases,
+      activeTransport: liveSnapshot.carrier,
+      pathSnapshot: liveSnapshot,
+    };
+  }
+  list(): RemoteConnection[] { return this.records.map((record) => this.projectRecord(record)); }
   get(id: string): RemoteConnection {
     const record = this.records.find((entry) => entry.id === id);
     if (record === undefined) throw new AdmissionError(404, 'connection_not_found');
@@ -902,6 +1166,7 @@ export class RemoteConnectionManager {
     if (!record.purposes.includes('gui') && ((record.transport !== undefined && record.transport.kind !== 'ccp_tunnel') || !(await this.hasPeerCredential(record)))) throw new AdmissionError(403, 'gui_connection_required');
     const epoch = this.credentialEpoch(id);
     this.connectCooldowns.delete(id);
+    this.p2pCooldownUntil.delete(id);
     delete record.retryAttempt;
     delete record.nextRetryAt;
     this.stop(id, 'gui'); delete record.lastError;
@@ -1017,6 +1282,10 @@ export class RemoteConnectionManager {
     this.rttHistory.clear();
     this.stableHealthySince.clear();
     this.bootEpochs.clear();
+    for (const controller of this.p2pUpgradesInFlight.values()) controller.abort(new Error('manager closed'));
+    this.p2pUpgradesInFlight.clear();
+    this.p2pCooldownUntil.clear();
+    this.p2pPromotedAt.clear();
     clearPinnedCandidateRoutes();
     closePinnedAgents();
     await this.ssh?.close();
@@ -1043,6 +1312,9 @@ export class RemoteConnectionManager {
       this.connectCooldowns.delete(id);
     }
     if (purpose === undefined && record?.pinnedFingerprint !== undefined) {
+      this.cancelP2pUpgrade(id);
+      this.p2pPromotedAt.delete(id);
+      demoteP2pRoute(record.endpoint, record.pinnedFingerprint, undefined, false);
       evictPinnedAgent(record.endpoint, record.pinnedFingerprint);
     }
     for (const leases of purpose === 'gui' ? [this.active] : purpose === 'bridge' ? [this.bridgeActive] : [this.active, this.bridgeActive]) {
@@ -1068,7 +1340,10 @@ export class RemoteConnectionManager {
         : (record.state === 'degraded' ? 'degraded' : 'online');
       const transportMeta = transportOverride ?? resolveRecordTransportMeta(record);
       record.activeTransport = transportMeta.activeTransport;
-      record.activeEndpoint = transportMeta.activeEndpoint;
+      record.activeEndpoint = redactEndpointForDisplay(transportMeta.activeEndpoint);
+      if ('pathSnapshot' in transportMeta && transportMeta.pathSnapshot !== undefined) {
+        record.pathSnapshot = transportMeta.pathSnapshot;
+      }
       record.lastConnectedAt = now;
       delete record.lastError;
       delete record.failureSinceAt;
@@ -1083,6 +1358,9 @@ export class RemoteConnectionManager {
         void this.change(async () => undefined, { reason: 'state_changed', connection_id: id }).catch(() => {});
       } else if (previousState === 'offline' || previousState === 'reconnecting') {
         void this.change(async () => undefined, { reason: 'state_changed', connection_id: id }).catch(() => {});
+      }
+      if (transportOverride === undefined) {
+        this.maybeTriggerP2pUpgrade(id);
       }
     }
   }
@@ -1218,6 +1496,7 @@ export class RemoteConnectionManager {
         record.state = nextState;
         record.activeTransport = transportMeta.activeTransport;
         record.activeEndpoint = transportMeta.activeEndpoint;
+        if (transportMeta.pathSnapshot !== undefined) record.pathSnapshot = transportMeta.pathSnapshot;
         record.lastConnectedAt = provedAt;
         delete record.lastError;
         delete record.failureSinceAt;
@@ -1229,6 +1508,7 @@ export class RemoteConnectionManager {
         }
         this.mergeAdvertisedEndpoints(id, handshake);
         if (previousState !== nextState) await this.change(async () => undefined, { reason: 'state_changed', connection_id: id });
+        this.maybeTriggerP2pUpgrade(id);
       }
       return { record, credential, transport, fromCache: false };
     } catch (error) {
@@ -1522,7 +1802,7 @@ export class RemoteConnectionManager {
     }
     return runWithRetry(signal, callSignal);
   }
-  async provePeer(endpoint: string, target: ConnectionIdentity, credential: { grant: string; grantId?: string }, signal?: AbortSignal, fingerprint?: string, expectedStatus: 'approved' | 'invited' = 'approved', candidates?: PinnedCandidateRoutes): Promise<PeerHandshakeMetadata> {
+  async provePeer(endpoint: string, target: ConnectionIdentity, credential: { grant: string; grantId?: string }, signal?: AbortSignal, fingerprint?: string, expectedStatus: 'approved' | 'invited' = 'approved', candidates?: PinnedCandidateRoutes, p2pDialer?: P2pIceDialer): Promise<PeerHandshakeMetadata> {
     requirePinnedTls(endpoint, fingerprint);
     const nonce = randomBytes(16).toString('hex');
     const key = createHash('sha256').update(credential.grant).digest('hex');
@@ -1532,7 +1812,12 @@ export class RemoteConnectionManager {
     const deadline = signal === undefined ? AbortSignal.timeout(PROVE_PEER_TIMEOUT_MS) : AbortSignal.any([signal, AbortSignal.timeout(PROVE_PEER_TIMEOUT_MS)]);
     const response = await peerFetch(
       endpoint + '/api/remote-connections/handshake',
-      candidates === undefined ? { headers, signal: deadline } : { headers, signal: deadline, candidates },
+      {
+        headers,
+        signal: deadline,
+        ...(candidates === undefined ? {} : { candidates }),
+        ...(p2pDialer === undefined ? {} : { p2pDialer }),
+      },
       fingerprint,
     );
     const envelope = await readBoundedJsonBody(response, 16_384, deadline) as { code: number; data: unknown };

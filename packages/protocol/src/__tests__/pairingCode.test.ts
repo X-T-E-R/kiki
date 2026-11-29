@@ -7,16 +7,20 @@ import {
   formatPairingUri,
   formatRelayShareUri,
   generateRelayDeployGuide,
+  generateRelayDeployRecipe,
   isDirectConnectionHost,
   isValidRelaySubscriptionUrl,
   normalizePairingCode,
   normalizeRelayBaseUrl,
   normalizeRelayEndpoint,
+  p2pSignalInputSchema,
   pairCodeCreateOutputSchema,
   parsePairingUri,
   parseRelayShareUri,
   readConnectInput,
   readScanPayload,
+  relayPolicySchema,
+  relayStatusSchema,
   relaySubscriptionCreateInputSchema,
   remoteConnectionSchema,
 } from '../index';
@@ -216,5 +220,117 @@ describe('pairing code', () => {
     expect(guide.dockerComposeYaml).toContain('RELAY_SECRET: "${RELAY_SECRET:?Set RELAY_SECRET}"');
     expect(guide.dockerCommand).not.toContain('ghcr.io');
     expect(guide.npxCommand).not.toContain('@kiki/relay-server');
+    expect(guide.dockerCommand).toContain('/var/lib/kiki-relay/secret');
+    expect(guide.systemdBbrSnippet).toContain('net.ipv4.tcp_congestion_control = bbr');
+    expect(guide.systemdBbrSnippet).toContain('/var/lib/kiki-relay/secret');
+    expect(guide.railwaySnippet).toContain('RELAY_STUN_PORT=0');
+    expect(guide.railwaySnippet).toContain('/var/lib/kiki-relay/secret');
+    for (const target of ['systemd-bbr', 'docker', 'railway', 'caddy', 'nginx', 'openresty', 'cloudflare'] as const) {
+      expect(generateRelayDeployRecipe(target, { publicHost: 'relay.example.com', basePath: '/kiki-relay', port: 9440 }).length).toBeGreaterThan(20);
+    }
+    expect(normalizeRelayBaseUrl('wss://relay.example.com/kiki-relay/v1/transit')).toBe(
+      'wss://relay.example.com/kiki-relay',
+    );
+  });
+
+  it('validates v2 relay capabilities, policy, p2p_ice/relay_transit transports, pathSnapshot, and p2pSignalInputSchema', () => {
+    const statusV2 = relayStatusSchema.parse({
+      schemaVersion: 1,
+      inboundEnabled: true,
+      homeNodeId: 'sg-1',
+      standbyNodeIds: ['eu-1'],
+      policy: relayPolicySchema.parse({
+        preferredNodeId: 'sg-1',
+        relayTcpWssOnly: false,
+        p2pEnabled: true,
+      }),
+      revision: 7,
+      preferredFallbackReason: 'Locked node SG unavailable; temporarily using EU',
+      nodes: [
+        {
+          id: 'sg-1',
+          label: 'Singapore',
+          url: 'wss://sg.example.com/kiki-relay',
+          role: 'auto',
+          enabled: true,
+          tokenConfigured: true,
+          slot: 'home',
+          connected: true,
+          rttMs: 42,
+          region: 'SG',
+          probeAgeMs: 1200,
+          capabilities: {
+            impl: 'go',
+            carriers: ['wss'],
+            stunPort: 3478,
+            bbr: 'active',
+            transitPeers: ['eu-1'],
+          },
+        },
+      ],
+      subscriptions: [],
+    });
+    expect(statusV2.revision).toBe(7);
+    expect(statusV2.nodes[0]?.capabilities?.bbr).toBe('active');
+
+    const identity = { homeId: '11111111-1111-4111-8111-111111111111', hostId: 'peer-host', protocol: 1 as const };
+    const p2pConn = remoteConnectionSchema.parse({
+      id: '22222222-2222-4222-8222-222222222222',
+      label: 'Remote Box',
+      endpoint: 'https://peer.example.test',
+      target: identity,
+      credentialRef: 'cred-1',
+      enabled: true,
+      backgroundSummary: false,
+      purposes: ['gui'],
+      state: 'online',
+      activeLeases: 1,
+      activeTransport: 'p2p_ice',
+      forceRelay: false,
+      pathSnapshot: {
+        revision: 3,
+        carrier: 'p2p_ice',
+        pinVerified: true,
+        hops: ['local', 'p2p-ice', 'peer'],
+        localCandidate: '198.51.100.1:40001 (srflx)',
+        remoteCandidate: '203.0.113.2:50002 (srflx)',
+        rttMs: 18,
+        rttMeasuredAt: 1_800_000_000_000,
+        bytesSent: 4096,
+        bytesReceived: 8192,
+        drainingCarrier: 'relay',
+      },
+    });
+    expect(p2pConn.activeTransport).toBe('p2p_ice');
+    expect(p2pConn.pathSnapshot?.pinVerified).toBe(true);
+
+    const transitConn = remoteConnectionSchema.parse({
+      ...p2pConn,
+      activeTransport: 'relay_transit',
+      pathSnapshot: {
+        revision: 4,
+        carrier: 'relay_transit',
+        pinVerified: true,
+        hops: ['local', 'relay:eu.example.com', 'relay:sg-1', 'peer'],
+      },
+    });
+    expect(transitConn.activeTransport).toBe('relay_transit');
+
+    expect(
+      p2pSignalInputSchema.parse({
+        attemptId: 'attempt_0123456789',
+        generation: 1,
+        kind: 'offer',
+        sdp: 'v=0\r\n',
+        candidates: ['candidate:1 1 udp 2122260223 198.51.100.1 50000 typ host'],
+      }).kind,
+    ).toBe('offer');
+    expect(() =>
+      p2pSignalInputSchema.parse({
+        attemptId: '../bad',
+        generation: 1,
+        kind: 'offer',
+      }),
+    ).toThrow();
   });
 });

@@ -153,8 +153,58 @@ export const sshConnectionRegisterInputSchema = /* @__PURE__ */ z.discriminatedU
   z.object({ purpose: z.literal('bridge'), planId: z.string().uuid(), label: z.string().min(1).max(128) }).strict(),
 ]);
 export type SshConnectionRegisterInput = z.infer<typeof sshConnectionRegisterInputSchema>;
-export const activeTransportSchema = /* @__PURE__ */ z.enum(['lan', 'tailscale', 'https', 'relay', 'peer_socket', 'ssh', 'ccp_tunnel']);
+export const activeTransportSchema = /* @__PURE__ */ z.enum([
+  'lan',
+  'tailscale',
+  'https',
+  'p2p_ice',
+  'relay',
+  'relay_transit',
+  'peer_socket',
+  'ssh',
+  'ccp_tunnel',
+]);
 export type ActiveTransport = z.infer<typeof activeTransportSchema>;
+export const connectionPathCarrierSchema = activeTransportSchema;
+export type ConnectionPathCarrier = z.infer<typeof connectionPathCarrierSchema>;
+export const connectionPathSnapshotSchema = /* @__PURE__ */ z.object({
+  revision: z.number().int().nonnegative(),
+  carrier: connectionPathCarrierSchema,
+  pinVerified: z.boolean(),
+  hops: z.array(z.string().min(1).max(256)).max(16),
+  localCandidate: z.string().max(256).optional(),
+  remoteCandidate: z.string().max(256).optional(),
+  rttMs: z.number().int().nonnegative().optional(),
+  rttMeasuredAt: z.number().int().nonnegative().optional(),
+  bytesSent: z.number().int().nonnegative().optional(),
+  bytesReceived: z.number().int().nonnegative().optional(),
+  drainingCarrier: z.string().max(64).optional(),
+}).strict();
+export type ConnectionPathSnapshot = z.infer<typeof connectionPathSnapshotSchema>;
+export const connectionPolicyPatchInputSchema = /* @__PURE__ */ z.object({
+  forceRelay: z.boolean(),
+}).strict();
+export type ConnectionPolicyPatchInput = z.infer<typeof connectionPolicyPatchInputSchema>;
+export const p2pSignalInputSchema = /* @__PURE__ */ z.object({
+  attemptId: z.string().min(8).max(128).regex(/^[A-Za-z0-9_-]+$/),
+  generation: z.number().int().positive().max(1_000_000),
+  kind: z.enum(['offer', 'answer', 'candidates', 'close']),
+  sdp: z.string().max(12_288).optional(),
+  candidates: z.array(z.string().max(512)).max(64).optional(),
+  stunUrls: z.array(z.string().max(256)).max(8).optional(),
+  allowLoopback: z.boolean().optional(),
+}).strict();
+export type P2pSignalInput = z.infer<typeof p2pSignalInputSchema>;
+export const p2pSignalResponseSchema = /* @__PURE__ */ z.object({
+  attemptId: z.string().min(8).max(128),
+  generation: z.number().int().positive(),
+  accepted: z.boolean(),
+  sdp: z.string().max(12_288).optional(),
+  candidates: z.array(z.string().max(512)).max(64).optional(),
+  gatheringComplete: z.boolean().optional(),
+  closed: z.boolean().optional(),
+}).strict();
+export type P2pSignalResponse = z.infer<typeof p2pSignalResponseSchema>;
 export const spaceSummarySchema = /* @__PURE__ */ z.object({
   online: z.literal(true),
   busy_sessions: z.number().int().nonnegative(),
@@ -193,6 +243,8 @@ export const remoteConnectionSchema = /* @__PURE__ */ z.object({
   localTrusted: z.boolean().optional(),
   meshCapabilities: z.array(meshCapabilitySchema).optional(),
   x25519Recipient: z.string().regex(/^age1[a-z0-9]+$/).optional(),
+  forceRelay: z.boolean().optional(),
+  pathSnapshot: connectionPathSnapshotSchema.optional(),
 });
 export type RemoteConnection = z.infer<typeof remoteConnectionSchema>;
 export const connectionBrokerInputSchema = /* @__PURE__ */ z.object({ operation: z.string().min(1).max(128), params: z.record(z.string(), z.string()).optional(), query: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.array(z.string())])).optional(), headers: z.object({ ifNoneMatch: z.string().max(1024).regex(/^[^\r\n]*$/).optional(), range: z.string().max(128).regex(/^bytes=\d*-\d*$/).optional() }).strict().optional(), body: z.unknown().optional() }).strict();
