@@ -949,7 +949,7 @@ describe('IExternalHooksRunnerService integration', () => {
         ? { action: 'block', timedOut: undefined }
         : { action: 'allow', exitCode: 0, stdout: 'hook completed' })]);
       expect(hookSignal?.aborted).toBe(ending === 'cancel');
-      expect(kills).toEqual(ending === 'cancel' ? ['SIGTERM', 'SIGKILL'] : []);
+      expect(kills).toEqual(ending === 'cancel' ? ['SIGTERM'] : []);
     } finally {
       completeProcess();
       await postHook;

@@ -21,10 +21,10 @@ import {
   openSync,
   readdirSync,
   readFileSync,
-  renameSync,
   unlinkSync,
   writeSync,
 } from 'node:fs';
+import { renameWithRetrySync } from './rename-retry';
 import {
   chmod as chmodAsync,
   mkdir as mkdirAsync,
@@ -279,7 +279,7 @@ export class FileTokenStorage implements TokenStorage {
     }
     try {
       chmodSync(tmp, 0o600);
-      renameSync(tmp, target);
+      renameWithRetrySync(tmp, target);
     } catch (error) {
       try {
         unlinkSync(tmp);
@@ -408,7 +408,7 @@ export class FileTokenStorage implements TokenStorage {
       } finally {
         closeSync(fd);
       }
-      renameSync(tmp, marker);
+      renameWithRetrySync(tmp, marker);
     } catch (error) {
       try {
         unlinkSync(tmp);
@@ -431,7 +431,7 @@ export class FileTokenStorage implements TokenStorage {
     const target = this.pathFor(name);
     const quarantined = `${target}.remove.${process.pid}.${randomBytes(4).toString('hex')}`;
     try {
-      renameSync(target, quarantined);
+      renameWithRetrySync(target, quarantined);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true;
       throw error;
@@ -457,7 +457,7 @@ export class FileTokenStorage implements TokenStorage {
       unlinkSync(quarantined);
     } else {
       try {
-        renameSync(quarantined, target);
+        renameWithRetrySync(quarantined, target);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'EEXIST') unlinkSync(quarantined);
         else throw error;

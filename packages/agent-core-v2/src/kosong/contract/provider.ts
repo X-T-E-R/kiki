@@ -147,6 +147,7 @@ export interface GenerateOptions {
   anthropicThinkingBudgetOverride?: number;
   onProviderCacheEvidence?: (evidence: ProviderCacheEvidence) => void;
   signal?: AbortSignal;
+  streamIdleTimeoutMs?: number;
   auth?: ProviderRequestAuth;
   responseFormat?: ResponseFormat;
   toolChoice?: ToolChoice;

@@ -196,6 +196,13 @@ function normalizeRunOptions(
   return options ?? {};
 }
 
+export function normalizeOutputLayerErrorCode(error: unknown): string | undefined {
+  const rawCode = (error as { readonly code?: unknown } | null | undefined)?.code;
+  if (typeof rawCode === 'string' && rawCode.length > 0) return rawCode;
+  if (typeof rawCode === 'number' && Number.isFinite(rawCode)) return String(rawCode);
+  return undefined;
+}
+
 export async function* streamLlmComplete(
   deps: LlmCompleteDeps,
   raw: LlmCompleteRequest,
@@ -356,7 +363,7 @@ export async function* streamLlmComplete(
       yield {
         type: 'failed',
         message: error instanceof Error ? error.message : String(error),
-        code: (error as { code?: string } | null)?.code,
+        code: normalizeOutputLayerErrorCode(error),
       };
     }
   }

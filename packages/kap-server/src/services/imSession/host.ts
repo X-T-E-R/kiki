@@ -80,6 +80,8 @@ import type { ImAnswerResult, ImQuestionAnswer, ImSessionPorts, ImSubmitResult, 
 import { WechatQrLogin, type WechatLoginFetch } from './wechatLogin';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+const TELEGRAM_DOWNLOAD_TIMEOUT_MS = 30_000;
+const TELEGRAM_DOWNLOAD_MAX_BYTES = 50 * 1024 * 1024;
 const TELEGRAM_TOKEN = /^[0-9]{1,20}:[A-Za-z0-9_-]{20,128}$/u;
 const SESSION_KINDS = new Set<ImProviderKind>(['feishu_app', 'onebot_v11', 'wechat_bridge', 'discord', 'slack', 'matrix']);
 
@@ -104,15 +106,19 @@ export async function createImSessionHost(input: {
   const factories = [...(input.factories ?? loadSessionFactories(input.homeDir))];
   const plugins = new PluginImAdapterBridge(factories);
   let activeBridge: ImSessionBridge | undefined;
+  const hostLifetime = new AbortController();
+  const lifetimeSignal = input.signal === undefined ? hostLifetime.signal : AbortSignal.any([input.signal, hostLifetime.signal]);
   const ports = new NotificationSessionPorts(input.core, input.homeDir, input.notifications, input.logger, plugins,
     () => activeBridge?.policy() ?? { allowed: true, default_enabled: true },
-    async () => (await activeBridge!.snapshot()).bindings);
+    async () => (await activeBridge!.snapshot()).bindings,
+    lifetimeSignal);
   const fetchImpl = input.wechatFetch ?? ((url, init) => globalThis.fetch(url, init));
   const wechatLogin = new WechatQrLogin(fetchImpl, () => ports.wechatTokens(), async (credential) => ports.credentials.create!({ providerKind: 'wechat_bridge', credential }));
   const bridge = new ImSessionBridge({ ports, factories, locale: () => readHostLocale(input.homeDir), wechatLogin });
   activeBridge = bridge;
   let closing: Promise<void> | undefined;
   const close = (): Promise<void> => {
+    hostLifetime.abort();
     if (closing === undefined) {
       const current = bridge.close();
       closing = current;
@@ -157,7 +163,62 @@ export function loadSessionFactories(homeDir: string) {
   return loadHubFactories(homeDir);
 }
 
-function telegramHttp(token: string): ImHttpTransport {
+export async function downloadTelegramMedia(
+  token: string,
+  filePath: string,
+  options?: {
+    readonly signal?: AbortSignal;
+    readonly timeoutMs?: number;
+    readonly maxBytes?: number;
+    readonly fetchImpl?: typeof fetch;
+  },
+): Promise<Uint8Array> {
+  const timeoutMs = options?.timeoutMs ?? TELEGRAM_DOWNLOAD_TIMEOUT_MS;
+  const maxBytes = options?.maxBytes ?? TELEGRAM_DOWNLOAD_MAX_BYTES;
+  const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const signal = options?.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout]);
+  signal.throwIfAborted();
+  const response = await fetchImpl(new URL(filePath, `https://api.telegram.org/file/bot${token}/`), { signal });
+  if (!response.ok) throw new Error('telegram_download_failed');
+  const contentLengthHeader = response.headers.get('content-length');
+  if (contentLengthHeader !== null) {
+    const contentLength = Number(contentLengthHeader);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error('telegram_download_too_large');
+    }
+  }
+  if (response.body === null) return new Uint8Array(0);
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      signal.throwIfAborted();
+      const next = await reader.read();
+      if (next.done) break;
+      const chunk = next.value;
+      total += chunk.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error('telegram_download_too_large');
+      }
+      chunks.push(chunk);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+function telegramHttp(token: string, lifetimeSignal?: AbortSignal): ImHttpTransport {
   const http = createSafeHttpTransport();
   return {
     async call(method, body) {
@@ -169,10 +230,8 @@ function telegramHttp(token: string): ImHttpTransport {
       if ('blocked' in outcome) throw new Error('telegram_blocked');
       return { status: outcome.status, body: JSON.parse(outcome.body) as unknown };
     },
-    async download(filePath) {
-      const response = await fetch(new URL(filePath, `https://api.telegram.org/file/bot${token}/`));
-      if (!response.ok) throw new Error('telegram_download_failed');
-      return new Uint8Array(await response.arrayBuffer());
+    download(filePath) {
+      return downloadTelegramMedia(token, filePath, { signal: lifetimeSignal });
     },
   };
 }
@@ -191,6 +250,7 @@ class NotificationSessionPorts implements ImSessionPorts {
     private readonly plugins: PluginImAdapterBridge,
     private readonly readPolicy: () => ImPolicy,
     private readonly readBindings: () => Promise<readonly ImBinding[]>,
+    private readonly lifetimeSignal?: AbortSignal,
   ) {}
 
   readonly history = {
@@ -385,7 +445,7 @@ class NotificationSessionPorts implements ImSessionPorts {
 
   private async checkTelegram(credential: string): Promise<{ ok: boolean; accountId?: string; conflict?: 'webhook'; detail?: string }> {
     if (!TELEGRAM_TOKEN.test(credential)) return { ok: false, detail: 'unauthorized' };
-    const http = telegramHttp(credential);
+    const http = telegramHttp(credential, this.lifetimeSignal);
     const me = recordOf(recordOf((await http.call('getMe', {}))['body'])?.['result']);
     const id = me?.['id'];
     if (!Number.isSafeInteger(id)) return { ok: false, detail: 'unauthorized' };

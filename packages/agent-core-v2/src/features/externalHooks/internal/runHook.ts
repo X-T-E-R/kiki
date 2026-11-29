@@ -243,7 +243,11 @@ function safeExistsSync(candidate: string): boolean {
 }
 
 const DEFAULT_TIMEOUT_SECONDS = 30;
-const KILL_GRACE_MS = 100;
+const KILL_GRACE_MS = 1000;
+const KILL_CONFIRM_MS = 1000;
+const HOOK_MAX_STREAM_BYTES = 1024 * 1024;
+const STREAM_DRAIN_GRACE_MS = 250;
+const STREAM_DRAIN_MAX_MS = 500;
 const OptionalStringSchema = z.preprocess(
   (value) => (value === null ? undefined : value),
   z
@@ -311,20 +315,27 @@ export async function runHook(
   }
 
   return new Promise<HookResult>((resolve) => {
-    let stdout = '';
-    let stderr = '';
+    const stdoutBuf = new BoundedHookStream(HOOK_MAX_STREAM_BYTES);
+    const stderrBuf = new BoundedHookStream(HOOK_MAX_STREAM_BYTES);
+    const activity = createStreamActivityTracker();
     let settled = false;
     const timeoutMs = timeoutSeconds(options.timeout) * 1000;
 
     const cleanup = (): void => {
       clearTimeout(timeout);
       options.signal?.removeEventListener('abort', onAbort);
+      proc.stdout.removeListener('data', onStdoutData);
+      proc.stderr.removeListener('data', onStderrData);
     };
 
     const settle = async (result: HookResult, terminate = false): Promise<void> => {
       if (settled) return;
       settled = true;
       cleanup();
+      if (terminate) {
+        proc.stdout.destroy();
+        proc.stderr.destroy();
+      }
       const errors = terminate ? await killProcess(proc) : [];
       try { await proc.dispose(); }
       catch (error) { errors.push(error); }
@@ -350,31 +361,87 @@ export async function runHook(
       resolve(result);
     };
 
-    proc.stdout.setEncoding('utf8');
-    proc.stderr.setEncoding('utf8');
-    proc.stdout.on('data', (chunk: string) => {
-      stdout += chunk;
-    });
-    proc.stderr.on('data', (chunk: string) => {
-      stderr += chunk;
-    });
+    const handleStreamData = (
+      streamName: 'stdout' | 'stderr',
+      buffer: BoundedHookStream,
+      chunk: Buffer | string,
+    ): void => {
+      if (settled) return;
+      try {
+        activity.touch();
+        if (buffer.push(chunk)) {
+          const message = `output_limit_exceeded: Hook ${streamName} exceeded ${HOOK_MAX_STREAM_BYTES} bytes`;
+          void settle(
+            blockResult({
+              message,
+              reason: message,
+              stdout: stdoutBuf.text(),
+              stderr: stderrBuf.text(),
+              failClosed,
+            }),
+            true,
+          );
+        }
+      } catch (error) {
+        const message = toErrorMessage(error);
+        void settle(
+          blockResult({
+            message,
+            reason: message,
+            stdout: stdoutBuf.text(),
+            stderr: stderrBuf.text(),
+            failClosed,
+          }),
+          true,
+        );
+      }
+    };
 
-    const stdoutDone = new Promise<void>((done) => proc.stdout.once('end', done));
-    const stderrDone = new Promise<void>((done) => proc.stderr.once('end', done));
-    void Promise.all([proc.wait(), stdoutDone, stderrDone]).then(
-      ([code]) => settle(resultFromExitCode(code, stdout, stderr, failClosed)),
+    const onStdoutData = (chunk: Buffer | string): void => {
+      handleStreamData('stdout', stdoutBuf, chunk);
+    };
+    const onStderrData = (chunk: Buffer | string): void => {
+      handleStreamData('stderr', stderrBuf, chunk);
+    };
+
+    proc.stdout.on('error', () => {});
+    proc.stderr.on('error', () => {});
+    proc.stdout.on('data', onStdoutData);
+    proc.stderr.on('data', onStderrData);
+
+    const streamsDrained = Promise.all([
+      waitForStreamEnd(proc.stdout),
+      waitForStreamEnd(proc.stderr),
+    ]).then(() => undefined);
+
+    void proc.wait().then(
+      async (code) => {
+        if (settled) return;
+        await waitForStreamDrain(streamsDrained, activity);
+        if (settled) return;
+        await settle(resultFromExitCode(code, stdoutBuf.text(), stderrBuf.text(), failClosed));
+      },
       (error) => {
         const message = toErrorMessage(error);
-        return settle(blockResult({ message, reason: message, stdout, stderr: stderr + message, failClosed }), true);
+        return settle(
+          blockResult({
+            message,
+            reason: message,
+            stdout: stdoutBuf.text(),
+            stderr: stderrBuf.text() + message,
+            failClosed,
+          }),
+          true,
+        );
       },
     );
 
     const timeout = setTimeout(() => {
-      void settle(blockResult({ stdout, stderr, timedOut: true, failClosed }), true);
+      void settle(blockResult({ stdout: stdoutBuf.text(), stderr: stderrBuf.text(), timedOut: true, failClosed }), true);
     }, timeoutMs);
 
     const onAbort = (): void => {
-      void settle(blockResult({ stdout, stderr, failClosed }), true);
+      void settle(blockResult({ stdout: stdoutBuf.text(), stderr: stderrBuf.text(), failClosed }), true);
     };
 
     options.signal?.addEventListener('abort', onAbort, { once: true });
@@ -647,10 +714,147 @@ function blockResult(input: {
   };
 }
 
+class BoundedHookStream {
+  private readonly chunks: Buffer[] = [];
+  private bytes = 0;
+  private exceeded = false;
+
+  constructor(private readonly maxBytes: number) {}
+
+  push(chunk: Buffer | string): boolean {
+    if (this.exceeded) return false;
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+    if (buf.byteLength === 0) return false;
+    if (this.bytes + buf.byteLength > this.maxBytes) {
+      const remaining = this.maxBytes - this.bytes;
+      if (remaining > 0) {
+        this.chunks.push(Buffer.from(buf.subarray(0, remaining)));
+        this.bytes += remaining;
+      }
+      this.exceeded = true;
+      return true;
+    }
+    this.chunks.push(buf);
+    this.bytes += buf.byteLength;
+    return false;
+  }
+
+  text(): string {
+    return this.bytes === 0 ? '' : Buffer.concat(this.chunks, this.bytes).toString('utf8');
+  }
+}
+
+interface StreamActivityTracker {
+  touch(): void;
+  subscribe(listener: () => void): () => void;
+}
+
+function createStreamActivityTracker(): StreamActivityTracker {
+  const listeners = new Set<() => void>();
+  return {
+    touch() {
+      for (const listener of listeners) listener();
+    },
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+}
+
+function waitForStreamEnd(stream: NodeJS.ReadableStream): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const done = (): void => {
+      stream.removeListener('end', done);
+      stream.removeListener('close', done);
+      stream.removeListener('error', done);
+      resolve();
+    };
+    stream.once('end', done);
+    stream.once('close', done);
+    stream.once('error', done);
+  });
+}
+
+async function waitForStreamDrain(
+  streamDrained: Promise<void>,
+  activity: StreamActivityTracker,
+): Promise<void> {
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  let maxTimer: ReturnType<typeof setTimeout> | undefined;
+  let unsubscribe: (() => void) | undefined;
+  let resolveTimeout!: () => void;
+  const timeoutPromise = new Promise<void>((resolve) => {
+    resolveTimeout = resolve;
+  });
+  let settled = false;
+  const finishTimeout = (): void => {
+    if (settled) return;
+    settled = true;
+    resolveTimeout();
+  };
+  try {
+    const resetIdle = (): void => {
+      if (idleTimer !== undefined) clearTimeout(idleTimer);
+      idleTimer = setTimeout(finishTimeout, STREAM_DRAIN_GRACE_MS);
+      idleTimer.unref?.();
+    };
+    resetIdle();
+    unsubscribe = activity.subscribe(resetIdle);
+    maxTimer = setTimeout(finishTimeout, STREAM_DRAIN_MAX_MS);
+    maxTimer.unref?.();
+    await Promise.race([streamDrained, timeoutPromise]);
+  } finally {
+    unsubscribe?.();
+    if (idleTimer !== undefined) clearTimeout(idleTimer);
+    if (maxTimer !== undefined) clearTimeout(maxTimer);
+  }
+}
+
+function isEsrchError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const record = error as { code?: unknown; cause?: unknown; details?: { errno?: unknown } };
+  if (record.code === 'ESRCH' || record.details?.errno === 'ESRCH') return true;
+  if (typeof record.cause === 'object' && record.cause !== null) {
+    return (record.cause as { code?: unknown }).code === 'ESRCH';
+  }
+  return false;
+}
+
+async function waitForExitWithin(proc: IHostProcess, timeoutMs: number): Promise<boolean> {
+  if (proc.exitCode !== null) return true;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      proc.wait().then(() => true, () => true),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 async function killProcess(proc: IHostProcess): Promise<unknown[]> {
-  const attempts = await Promise.allSettled([
-    Promise.resolve().then(() => proc.kill('SIGTERM')),
-    new Promise<void>((resolve) => setTimeout(resolve, KILL_GRACE_MS)).then(() => proc.kill('SIGKILL')),
-  ]);
-  return attempts.flatMap((attempt) => attempt.status === 'rejected' ? [attempt.reason] : []);
+  const errors: unknown[] = [];
+  if (proc.exitCode !== null) return errors;
+  try {
+    await proc.kill('SIGTERM');
+  } catch (error) {
+    if (!isEsrchError(error)) errors.push(error);
+  }
+  if (await waitForExitWithin(proc, KILL_GRACE_MS)) return errors;
+  try {
+    await proc.kill('SIGKILL');
+  } catch (error) {
+    if (!isEsrchError(error)) errors.push(error);
+  }
+  if (!(await waitForExitWithin(proc, KILL_CONFIRM_MS))) {
+    errors.push(new Error(`Hook process ${proc.pid} did not exit after SIGTERM and SIGKILL`));
+  }
+  return errors;
 }

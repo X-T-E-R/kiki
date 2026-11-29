@@ -88,6 +88,7 @@ export interface ModelRequestParams {
   readonly onProviderCacheEvidence?: (evidence: ProviderCacheEvidence) => void;
   readonly attribution?: RequestAttribution;
   readonly retry?: 'never';
+  readonly streamIdleTimeoutMs?: number;
   readonly unmarkedOpaquePolicy?: import('./reasoningOrigin').UnmarkedOpaqueReasoningPolicy;
 }
 

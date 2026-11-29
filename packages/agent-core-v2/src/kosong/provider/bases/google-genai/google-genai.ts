@@ -28,7 +28,7 @@ import type {
   ThinkingEffort,
 } from '#/kosong/contract/provider';
 import type { Tool } from '#/kosong/contract/tool';
-import { addUsage, type TokenUsage } from '#/kosong/contract/usage';
+import { addUsage, sanitizeTokenCount, type TokenUsage } from '#/kosong/contract/usage';
 
 import { mergeConsecutiveUserMessages } from '../merge-user-messages';
 import {
@@ -721,17 +721,14 @@ export class GoogleGenAIStreamedMessage implements StreamedMessage {
   private _extractUsage(response: Record<string, unknown>): void {
     const usageMetadata = response['usageMetadata'] as Record<string, unknown> | undefined;
     if (usageMetadata) {
-      const promptTokenCount =
-        typeof usageMetadata['promptTokenCount'] === 'number'
-          ? usageMetadata['promptTokenCount']
-          : 0;
-      const cachedContentTokenCount =
-        typeof usageMetadata['cachedContentTokenCount'] === 'number'
-          ? usageMetadata['cachedContentTokenCount']
-          : 0;
+      const promptTokenCount = sanitizeTokenCount(usageMetadata['promptTokenCount']);
+      const cachedContentTokenCount = Math.min(
+        sanitizeTokenCount(usageMetadata['cachedContentTokenCount']),
+        promptTokenCount,
+      );
       this._hopUsage = {
-        inputOther: Math.max(promptTokenCount - cachedContentTokenCount, 0),
-        output: (usageMetadata['candidatesTokenCount'] as number) ?? 0,
+        inputOther: promptTokenCount - cachedContentTokenCount,
+        output: sanitizeTokenCount(usageMetadata['candidatesTokenCount']),
         inputCacheRead: cachedContentTokenCount,
         inputCacheCreation: 0,
       };

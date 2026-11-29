@@ -1,4 +1,6 @@
+import { ChatProviderError } from '#/kosong/contract/errors';
 import type { StreamedMessagePart, ToolCall } from '#/kosong/contract/message';
+import { MAX_TOOL_CALL_ARGUMENTS_BYTES } from '#/kosong/contract/toolCallIngress';
 
 export interface ChatCompletionStreamToolFunctionDelta {
   readonly name?: string;
@@ -60,6 +62,16 @@ export function convertChatCompletionStreamToolCall(
   if (!buffered.emitted) {
     if (!hasConcreteName) {
       if (hasArguments) {
+        if (
+          Buffer.byteLength(buffered.arguments, 'utf8') + Buffer.byteLength(functionArguments, 'utf8') >
+          MAX_TOOL_CALL_ARGUMENTS_BYTES
+        ) {
+          throw new ChatProviderError(
+            `Streamed tool-call arguments exceeded ${MAX_TOOL_CALL_ARGUMENTS_BYTES} byte limit.`,
+            undefined,
+            { details: { retry: false } },
+          );
+        }
         buffered.arguments += functionArguments;
       }
       bufferedByIndex.set(streamIndex, buffered);

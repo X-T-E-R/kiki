@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { renameWithRetry } from '@kiki/kaos/atomic-fs';
 import { availableParallelism } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -316,7 +317,7 @@ async function writeDiskCachedPreview(
   try {
     await mkdir(location.dir, { recursive: true });
     await writeFile(tempPath, payload);
-    await rename(tempPath, location.filePath);
+    await renameWithRetry(tempPath, location.filePath);
     if ((++diskWritesSinceSweep & 31) === 0) void sweepDiskPreviewCache(location.dir);
   } catch {
     await rm(tempPath, { force: true }).catch(() => undefined);

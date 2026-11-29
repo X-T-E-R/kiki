@@ -1,8 +1,12 @@
 import { getCoreVersion } from '#/_base/version';
+import { sliceUtf16 } from '#/_base/text/utf16';
 import { ErrorCode, McpError, ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 
-import type { MCPClient, MCPToolAnnotations, MCPToolDefinition, MCPToolResult } from './types';
+import type { MCPClient, MCPContentBlock, MCPToolAnnotations, MCPToolDefinition, MCPToolResult } from './types';
+
+export const MCP_MAX_TEXT_BLOCK_BYTES = 2 * 1024 * 1024;
+export const MCP_MAX_TEXT_RESULT_BYTES = 4 * 1024 * 1024;
 
 export const KIMI_MCP_CLIENT_NAME = 'kimi-code';
 export const KIMI_MCP_CLIENT_VERSION = getCoreVersion();
@@ -152,6 +156,75 @@ export function toMcpToolDefinition(tool: SdkListedTool): MCPToolDefinition {
   };
 }
 
+function truncateUtf8ToBudget(text: string, maxBytes: number): { readonly text: string; readonly bytes: number; readonly truncated: boolean } {
+  if (maxBytes <= 0) {
+    return {
+      text: `[MCP text output truncated: original ${Buffer.byteLength(text, 'utf8')} bytes exceeded result budget]`,
+      bytes: 0,
+      truncated: true,
+    };
+  }
+  if (text.length * 3 <= maxBytes) {
+    return { text, bytes: Buffer.byteLength(text, 'utf8'), truncated: false };
+  }
+  const originalBytes = Buffer.byteLength(text, 'utf8');
+  if (originalBytes <= maxBytes) {
+    return { text, bytes: originalBytes, truncated: false };
+  }
+  let low = 0;
+  let high = Math.min(text.length, maxBytes);
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    const candidate = sliceUtf16(text, 0, mid);
+    if (Buffer.byteLength(candidate, 'utf8') <= maxBytes) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  const prefix = sliceUtf16(text, 0, low);
+  const notice = `\n[MCP text output truncated: original ${originalBytes} bytes exceeded ${maxBytes} byte limit]`;
+  return {
+    text: `${prefix}${notice}`,
+    bytes: Buffer.byteLength(prefix, 'utf8'),
+    truncated: true,
+  };
+}
+
+function capMcpContentBlocks(blocks: readonly MCPContentBlock[]): MCPContentBlock[] {
+  let remainingBytes = MCP_MAX_TEXT_RESULT_BYTES;
+  let changed = false;
+  const out: MCPContentBlock[] = [];
+  for (const block of blocks) {
+    if (block.type === 'text' && typeof block.text === 'string') {
+      const budget = Math.min(MCP_MAX_TEXT_BLOCK_BYTES, remainingBytes);
+      const bounded = truncateUtf8ToBudget(block.text, budget);
+      remainingBytes = Math.max(0, remainingBytes - bounded.bytes);
+      if (bounded.truncated) {
+        changed = true;
+        out.push({ ...block, text: bounded.text });
+        continue;
+      }
+    } else if (
+      block.type === 'resource' &&
+      typeof block.resource === 'object' &&
+      block.resource !== null &&
+      typeof block.resource.text === 'string'
+    ) {
+      const budget = Math.min(MCP_MAX_TEXT_BLOCK_BYTES, remainingBytes);
+      const bounded = truncateUtf8ToBudget(block.resource.text, budget);
+      remainingBytes = Math.max(0, remainingBytes - bounded.bytes);
+      if (bounded.truncated) {
+        changed = true;
+        out.push({ ...block, resource: { ...block.resource, text: bounded.text } });
+        continue;
+      }
+    }
+    out.push(block);
+  }
+  return changed ? out : (blocks as MCPContentBlock[]);
+}
+
 export function toMcpToolResult(result: unknown): MCPToolResult {
   if (typeof result === 'object' && result !== null && 'content' in result) {
     const typed = result as {
@@ -162,7 +235,7 @@ export function toMcpToolResult(result: unknown): MCPToolResult {
     };
     if (Array.isArray(typed.content)) {
       return {
-        content: typed.content as MCPToolResult['content'],
+        content: capMcpContentBlocks(typed.content as MCPToolResult['content']),
         isError: typed.isError === true,
         structuredContent: typed.structuredContent,
         _meta:
@@ -174,11 +247,13 @@ export function toMcpToolResult(result: unknown): MCPToolResult {
   }
   if (typeof result === 'object' && result !== null && 'toolResult' in result) {
     const legacy = (result as { toolResult: unknown }).toolResult;
+    const rawText = typeof legacy === 'string' ? legacy : JSON.stringify(legacy);
+    const bounded = truncateUtf8ToBudget(rawText, MCP_MAX_TEXT_BLOCK_BYTES);
     return {
       content: [
         {
           type: 'text',
-          text: typeof legacy === 'string' ? legacy : JSON.stringify(legacy),
+          text: bounded.text,
         },
       ],
       isError: false,

@@ -1852,3 +1852,52 @@ describe("Markdown negative width safety", () => {
 		assert.doesNotThrow(() => markdown.render(-1));
 	});
 });
+
+describe("Markdown chaos hardening (C2 & M6)", () => {
+	it("renders 60-level, 500-level, and 1000-level nested blockquotes in < 100ms without stack overflow", () => {
+		for (const depth of [60, 500, 1000, 5000]) {
+			const input = ">".repeat(depth) + " x";
+			const startedAt = performance.now();
+			const md = new Markdown(input, 1, 0, defaultMarkdownTheme);
+			const lines = md.render(80);
+			const elapsedMs = performance.now() - startedAt;
+			assert.ok(lines.length > 0, `depth ${depth} should produce output`);
+			assert.ok(lines.some((line) => stripAnsi(line).includes("x")), `depth ${depth} should preserve text`);
+			assert.ok(elapsedMs < 100, `depth ${depth} took ${elapsedMs.toFixed(1)}ms, expected < 100ms`);
+		}
+	});
+
+	it("renders 200 KB of repeated '[a](' in < 100ms via plain-text fallback", () => {
+		const input = "[a](".repeat(50_000);
+		const startedAt = performance.now();
+		const md = new Markdown(input, 1, 0, defaultMarkdownTheme);
+		const lines = md.render(80);
+		const elapsedMs = performance.now() - startedAt;
+		assert.ok(lines.length > 0);
+		assert.ok(elapsedMs < 100, `200 KB '[a](' took ${elapsedMs.toFixed(1)}ms, expected < 100ms`);
+	});
+
+	it("caps deeply nested lists without stack overflow or OOM", () => {
+		const lines: string[] = [];
+		for (let i = 0; i < 40; i++) {
+			lines.push(`${"  ".repeat(i)}- item ${i}`);
+		}
+		const md = new Markdown(lines.join("\n"), 1, 0, defaultMarkdownTheme);
+		const rendered = md.render(80);
+		assert.ok(rendered.length > 0);
+		assert.ok(rendered.some((line) => stripAnsi(line).includes("item 39")));
+	});
+
+	it("falls back to plain text if theme throws during markdown rendering", () => {
+		const brokenTheme = {
+			...defaultMarkdownTheme,
+			heading: () => {
+				throw new Error("theme failure");
+			},
+		};
+		const md = new Markdown("# Boom\n\nBody text", 1, 0, brokenTheme);
+		const rendered = md.render(40);
+		assert.ok(rendered.some((line) => stripAnsi(line).includes("Boom")));
+		assert.ok(rendered.some((line) => stripAnsi(line).includes("Body text")));
+	});
+});

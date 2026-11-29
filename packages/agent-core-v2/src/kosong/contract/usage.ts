@@ -1,3 +1,12 @@
+export const MAX_TOKEN_COUNT = 1_000_000_000;
+
+export function sanitizeTokenCount(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    return 0;
+  }
+  return Math.min(Math.trunc(value), MAX_TOKEN_COUNT);
+}
+
 export interface TokenUsage {
   inputOther: number;
   output: number;

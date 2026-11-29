@@ -4,11 +4,11 @@ import {
   mkdir,
   open,
   readFile,
-  rename,
   rm,
   stat,
 } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { renameWithRetry } from '@kiki/kaos/atomic-fs';
 
 export class PrivateFileTooPermissiveError extends Error {
   readonly code = 'EPRIVATE_FILE_TOO_PERMISSIVE';
@@ -42,7 +42,7 @@ export async function writePrivateFile(
     await handle.sync();
     await handle.close();
     handle = undefined;
-    await rename(tmp, filePath);
+    await renameWithRetry(tmp, filePath);
   } catch (err) {
     if (handle) {
       await handle.close().catch(() => {});

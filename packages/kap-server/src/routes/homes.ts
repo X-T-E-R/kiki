@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { renameWithRetry } from '@kiki/kaos/atomic-fs';
 import { isAbsolute, join, normalize, parse, resolve, sep } from 'node:path';
 
 import { IBootstrapService, ISshHostService, IWorkspaceService, type Scope } from '@kiki/agent-core-v2';
@@ -57,7 +58,7 @@ async function writeHomes(main: string, records: SpaceRecord[]): Promise<void> {
   const temporary = `${path}.tmp-${randomUUID()}`;
   try {
     await writeFile(temporary, `${JSON.stringify(records, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
-    await rename(temporary, path);
+    await renameWithRetry(temporary, path);
   } finally {
     await rm(temporary, { force: true });
   }
@@ -358,7 +359,7 @@ export function registerHomesRoutes(app: HomesRouteHost, scope: Scope, credentia
           const temporary = `${file}.tmp-${randomUUID()}`;
           try {
             await writeFile(temporary, withCredentialMode(contents, desired), { flag: 'wx', mode: 0o600 });
-            await rename(temporary, file);
+            await renameWithRetry(temporary, file);
           } finally {
             await rm(temporary, { force: true });
           }

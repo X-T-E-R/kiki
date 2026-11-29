@@ -1,5 +1,5 @@
 import { toolCallIngress } from './toolCallIngress';
-import { APIEmptyResponseError, createAbortError, isAbortError, noteExecutedRequestDelivery, readProviderEventErrorCode } from './errors';
+import { APIEmptyResponseError, APITimeoutError, createAbortError, isAbortError, noteExecutedRequestDelivery, readProviderEventErrorCode } from './errors';
 import { attachErrorDetails, Error2 } from '#/_base/errors/errors';
 import type { StreamTapAbortControl } from './extensionHooks';
 import { LLM_EXTENSION_ERROR_CODES } from './extensionErrors';
@@ -36,6 +36,8 @@ export interface GenerateFailureFacts {
   readonly message: Message;
   readonly usage: TokenUsage | null;
 }
+
+export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 240_000;
 
 const THINKING_ONLY_STOP_CODE = 'antigravity_thinking_only';
 const generateFailureFacts = new WeakMap<object, GenerateFailureFacts>();
@@ -115,15 +117,32 @@ export async function generate(
     : tools;
 
   options?.onRequestStart?.();
+  const idleTimeoutMs = resolveStreamIdleTimeoutMs(options?.streamIdleTimeoutMs);
+  const watchdog = idleTimeoutMs === undefined ? undefined : new StreamIdleWatchdog(idleTimeoutMs);
+  const effectiveSignal =
+    watchdog === undefined
+      ? options?.signal
+      : options?.signal === undefined
+        ? watchdog.signal
+        : AbortSignal.any([options.signal, watchdog.signal]);
+  const providerOptions =
+    effectiveSignal === options?.signal ? options : { ...options, signal: effectiveSignal };
   let stream: StreamedMessage;
   try {
-    stream = await provider.generate(systemPrompt, wireTools, history, options);
+    watchdog?.arm();
+    const pendingStream = provider.generate(systemPrompt, wireTools, history, providerOptions);
+    stream = watchdog === undefined ? await pendingStream : await Promise.race([pendingStream, watchdog.promise]);
   } catch (error) {
-    if (typeof error === 'object' && error !== null && options?.googleContinuationToken !== undefined &&
-      !isAbortError(error) && readGenerateContinuationToken(error) === undefined) {
-      generateContinuationTokens.set(error, options.googleContinuationToken);
+    watchdog?.dispose();
+    const resolvedError =
+      watchdog?.timedOut === true && options?.signal?.aborted !== true
+        ? watchdog.timeoutError
+        : error;
+    if (typeof resolvedError === 'object' && resolvedError !== null && options?.googleContinuationToken !== undefined &&
+      !isAbortError(resolvedError) && readGenerateContinuationToken(resolvedError) === undefined) {
+      generateContinuationTokens.set(resolvedError, options.googleContinuationToken);
     }
-    throw error;
+    throw resolvedError;
   }
   systemPrompt = '';
   tools = [];
@@ -133,8 +152,8 @@ export async function generate(
   const onAbort = (): void => {
     cancellation ??= cancelStream(stream).catch(() => undefined);
   };
-  options?.signal?.addEventListener('abort', onAbort, { once: true });
-  if (options?.signal?.aborted) onAbort();
+  effectiveSignal?.addEventListener('abort', onAbort, { once: true });
+  if (effectiveSignal?.aborted) onAbort();
   try {
     if (stream.traceId !== undefined) {
       options?.onTraceId?.(stream.traceId);
@@ -148,8 +167,9 @@ export async function generate(
     let lastResumeAt = 0;
     const taps = options?.streamTaps;
     const tapControl = taps !== undefined && taps.length > 0 ? new RecoveryTapControl() : undefined;
+    const watchedStream = watchdog === undefined ? stream : watchStreamWithIdleTimeout(stream, watchdog);
 
-    for await (const part of toolCallIngress(stream, options?.toolCallIngress)) {
+    for await (const part of toolCallIngress(watchedStream, options?.toolCallIngress)) {
       const arrivedAt = Date.now();
       if (firstPartAt === undefined) {
         firstPartAt = arrivedAt;
@@ -296,21 +316,121 @@ export async function generate(
     }
     return result;
   } catch (error) {
+    watchdog?.dispose();
+    const resolvedError =
+      watchdog?.timedOut === true && options?.signal?.aborted !== true
+        ? watchdog.timeoutError
+        : error;
     flushPending();
-    if (stream.thinkingOnlyRecoveryBlocked === true) attachErrorDetails(error, { retry: false });
-    if (typeof error === 'object' && error !== null && stream.usage !== null) generateFailureUsage.set(error, stream.usage);
-    if (typeof error === 'object' && error !== null && stream.continuationToken !== undefined && !isAbortError(error)) {
-      generateContinuationTokens.set(error, stream.continuationToken);
+    if (stream.thinkingOnlyRecoveryBlocked === true) attachErrorDetails(resolvedError, { retry: false });
+    if (typeof resolvedError === 'object' && resolvedError !== null && stream.usage !== null) generateFailureUsage.set(resolvedError, stream.usage);
+    if (typeof resolvedError === 'object' && resolvedError !== null && stream.continuationToken !== undefined && !isAbortError(resolvedError)) {
+      generateContinuationTokens.set(resolvedError, stream.continuationToken);
     }
-    recordThinkingOnlyFacts(error, message, stream);
-    if (!isAbortError(error) && readGenerateFailureFacts(error) === undefined &&
+    recordThinkingOnlyFacts(resolvedError, message, stream);
+    if (!isAbortError(resolvedError) && readGenerateFailureFacts(resolvedError) === undefined &&
       (message.toolCalls.length > 0 || message.content.some(part => !isVacuousContentPart(part)))) {
-      noteExecutedRequestDelivery(error);
+      noteExecutedRequestDelivery(resolvedError);
     }
-    throw attachStreamDiagnostics(error, stream.diagnostics, isAbortError(error));
+    throw attachStreamDiagnostics(resolvedError, stream.diagnostics, isAbortError(resolvedError));
   } finally {
-    options?.signal?.removeEventListener('abort', onAbort);
+    watchdog?.dispose();
+    effectiveSignal?.removeEventListener('abort', onAbort);
     await cancellation;
+  }
+}
+
+function resolveStreamIdleTimeoutMs(explicit: number | undefined): number | undefined {
+  if (explicit !== undefined) {
+    return Number.isFinite(explicit) && explicit > 0 ? explicit : undefined;
+  }
+  const rawEnv = process.env['KIKI_LLM_STREAM_IDLE_TIMEOUT_MS'];
+  if (rawEnv !== undefined && rawEnv.trim().length > 0) {
+    const parsed = Number(rawEnv);
+    if (parsed === 0) return undefined;
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return DEFAULT_STREAM_IDLE_TIMEOUT_MS;
+}
+
+class StreamIdleWatchdog {
+  private readonly controller = new AbortController();
+  private readonly timeoutPromise: Promise<never>;
+  private rejectTimeout!: (error: APITimeoutError) => void;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private disposed = false;
+  private _timedOut = false;
+  private _timeoutError: APITimeoutError | undefined;
+
+  constructor(private readonly timeoutMs: number) {
+    this.timeoutPromise = new Promise<never>((_resolve, reject) => {
+      this.rejectTimeout = reject;
+    });
+    void this.timeoutPromise.catch(() => undefined);
+  }
+
+  get signal(): AbortSignal {
+    return this.controller.signal;
+  }
+
+  get promise(): Promise<never> {
+    return this.timeoutPromise;
+  }
+
+  get timedOut(): boolean {
+    return this._timedOut;
+  }
+
+  get timeoutError(): APITimeoutError {
+    return (
+      this._timeoutError ??
+      new APITimeoutError(
+        `LLM stream idle timeout after ${this.timeoutMs}ms without a decoded model event.`,
+      )
+    );
+  }
+
+  arm(): void {
+    if (this.disposed || this._timedOut) return;
+    if (this.timer !== undefined) clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      if (this.disposed || this._timedOut) return;
+      this._timedOut = true;
+      const err = new APITimeoutError(
+        `LLM stream idle timeout after ${this.timeoutMs}ms without a decoded model event.`,
+      );
+      this._timeoutError = err;
+      this.controller.abort(err);
+      this.rejectTimeout(err);
+    }, this.timeoutMs);
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    if (this.timer !== undefined) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+  }
+}
+
+async function* watchStreamWithIdleTimeout(
+  stream: AsyncIterable<StreamedMessagePart>,
+  watchdog: StreamIdleWatchdog,
+): AsyncIterable<StreamedMessagePart> {
+  const iterator = stream[Symbol.asyncIterator]();
+  try {
+    while (true) {
+      watchdog.arm();
+      const next = await Promise.race([iterator.next(), watchdog.promise]);
+      if (next.done) return;
+      watchdog.arm();
+      yield next.value;
+    }
+  } finally {
+    if (watchdog.timedOut) {
+      void iterator.return?.().catch(() => undefined);
+    }
   }
 }
 

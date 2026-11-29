@@ -100,14 +100,101 @@ export function requestIdentityFetchForAuth(auth: ProviderRequestAuth | undefine
   return (input, init) => fetchWithRequestIdentity(input, init, oauthHeaders);
 }
 
+export const MAX_SSE_LINE_BYTES = 16 * 1024 * 1024;
+
+export function guardSseLineLengthResponse(
+  response: Response,
+  maxLineBytes = MAX_SSE_LINE_BYTES,
+): Response {
+  const contentType = response.headers.get('content-type');
+  if (
+    response.body === null ||
+    !response.ok ||
+    !contentType?.toLowerCase().startsWith('text/event-stream')
+  ) {
+    return response;
+  }
+  const reader = response.body.getReader();
+  let currentLineBytes = 0;
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const next = await reader.read();
+        if (next.done) {
+          controller.close();
+          return;
+        }
+        const chunk = next.value;
+        let offset = 0;
+        while (offset < chunk.byteLength) {
+          const lf = chunk.indexOf(0x0a, offset);
+          const cr = chunk.indexOf(0x0d, offset);
+          let breakPos = -1;
+          if (lf !== -1 && cr !== -1) breakPos = Math.min(lf, cr);
+          else if (lf !== -1) breakPos = lf;
+          else if (cr !== -1) breakPos = cr;
+          if (breakPos === -1) {
+            currentLineBytes += chunk.byteLength - offset;
+            if (currentLineBytes > maxLineBytes) {
+              await reader.cancel().catch(() => undefined);
+              controller.error(
+                new ChatProviderError(
+                  `SSE line exceeded ${maxLineBytes} byte limit.`,
+                  undefined,
+                  { details: { retry: false } },
+                ),
+              );
+              return;
+            }
+            break;
+          }
+          currentLineBytes += breakPos - offset;
+          if (currentLineBytes > maxLineBytes) {
+            await reader.cancel().catch(() => undefined);
+            controller.error(
+              new ChatProviderError(
+                `SSE line exceeded ${maxLineBytes} byte limit.`,
+                undefined,
+                { details: { retry: false } },
+              ),
+            );
+            return;
+          }
+          currentLineBytes = 0;
+          offset = breakPos + 1;
+        }
+        controller.enqueue(chunk);
+      } catch (error) {
+        controller.error(error);
+      }
+    },
+    async cancel(reason) {
+      await reader.cancel(reason);
+    },
+  }, { highWaterMark: 0 });
+  const guarded = new Response(body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+  Object.defineProperties(guarded, {
+    url: { value: response.url },
+    redirected: { value: response.redirected },
+    type: { value: response.type },
+  });
+  return guarded;
+}
+
 async function fetchWithRequestIdentity(
   input: Parameters<typeof fetch>[0],
   init?: Parameters<typeof fetch>[1],
   oauthHeaders?: Headers,
 ): Promise<Response> {
   const request = new Request(input, { ...init, redirect: 'error' });
-  if (!request.headers.has(SUPPRESS_REQUEST_IDENTITY_HEADER) && !request.headers.has(SUPPRESS_USER_AGENT_HEADER) && oauthHeaders === undefined) return globalThis.fetch(request);
-  return globalThis.fetch(new Request(request, { headers: finalizeHeaders(request.headers, oauthHeaders), redirect: 'error' }));
+  const response = !request.headers.has(SUPPRESS_REQUEST_IDENTITY_HEADER) && !request.headers.has(SUPPRESS_USER_AGENT_HEADER) && oauthHeaders === undefined
+    ? await globalThis.fetch(request)
+    : await globalThis.fetch(new Request(request, { headers: finalizeHeaders(request.headers, oauthHeaders), redirect: 'error' }));
+  return guardSseLineLengthResponse(response);
 }
 
 export function finalizeProviderRequestHeaders(input: ConstructorParameters<typeof Headers>[0], auth?: ProviderRequestAuth): Headers {

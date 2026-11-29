@@ -26,21 +26,21 @@ export function registerWin32MoveFileReplace(fn: Win32MoveFileReplace | undefine
   win32MoveFileReplace = fn;
 }
 
-export async function replaceFileNonDestructive(
-  tmpPath: string,
-  filePath: string,
+export async function renameWithRetry(
+  srcPath: string,
+  destPath: string,
   signal?: AbortSignal,
 ): Promise<void> {
   signal?.throwIfAborted();
   if (process.platform !== 'win32') {
-    await rename(tmpPath, filePath);
+    await rename(srcPath, destPath);
     return;
   }
   let lastError: unknown;
   for (let attempt = 0; attempt < 5; attempt += 1) {
     signal?.throwIfAborted();
     try {
-      await rename(tmpPath, filePath);
+      await rename(srcPath, destPath);
       return;
     } catch (error) {
       lastError = error;
@@ -49,11 +49,50 @@ export async function replaceFileNonDestructive(
     }
     await delay(10 * (attempt + 1), undefined, { signal });
   }
-  if (win32MoveFileReplace !== undefined) {
-    await win32MoveFileReplace(tmpPath, filePath, signal);
+  throw lastError;
+}
+
+const syncSleepSignal = new Int32Array(new SharedArrayBuffer(4));
+
+export function renameWithRetrySync(srcPath: string, destPath: string): void {
+  if (process.platform !== 'win32') {
+    renameSync(srcPath, destPath);
     return;
   }
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      renameSync(srcPath, destPath);
+      return;
+    } catch (error) {
+      lastError = error;
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'EPERM' && code !== 'EACCES' && code !== 'EBUSY') throw error;
+    }
+    Atomics.wait(syncSleepSignal, 0, 0, 10 * (attempt + 1));
+  }
   throw lastError;
+}
+
+export async function replaceFileNonDestructive(
+  tmpPath: string,
+  filePath: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  try {
+    await renameWithRetry(tmpPath, filePath, signal);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (
+      process.platform === 'win32' &&
+      (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY') &&
+      win32MoveFileReplace !== undefined
+    ) {
+      await win32MoveFileReplace(tmpPath, filePath, signal);
+      return;
+    }
+    throw error;
+  }
 }
 
 export async function syncDir(dirPath: string): Promise<void> {
@@ -127,26 +166,9 @@ function syncFd(fd: number): Promise<void> {
 export const ATOMIC_TEMP_READY_SUFFIX = '.ready';
 
 async function markTempReady(tmpPath: string, signal?: AbortSignal): Promise<string> {
-  signal?.throwIfAborted();
   const readyPath = `${tmpPath}${ATOMIC_TEMP_READY_SUFFIX}`;
-  if (process.platform !== 'win32') {
-    await rename(tmpPath, readyPath);
-    return readyPath;
-  }
-  let lastError: unknown;
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    signal?.throwIfAborted();
-    try {
-      await rename(tmpPath, readyPath);
-      return readyPath;
-    } catch (error) {
-      lastError = error;
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== 'EPERM' && code !== 'EACCES' && code !== 'EBUSY') throw error;
-    }
-    await delay(10 * (attempt + 1), undefined, { signal });
-  }
-  throw lastError;
+  await renameWithRetry(tmpPath, readyPath, signal);
+  return readyPath;
 }
 
 async function commitAtomicTemp(
@@ -241,7 +263,7 @@ export function atomicWriteSync(
     } finally {
       closeSync(fd);
     }
-    renameSync(tmpPath, filePath);
+    renameWithRetrySync(tmpPath, filePath);
     renamed = true;
     if (mode !== undefined) {
       try {

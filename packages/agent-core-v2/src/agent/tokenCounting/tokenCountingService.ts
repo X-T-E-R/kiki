@@ -12,7 +12,7 @@ import {
   estimateTokensForMessages,
   estimateTokensForTools,
 } from '#/kosong/contract/tokens';
-import type { TokenUsage } from '#/kosong/contract/usage';
+import { sanitizeTokenCount, type TokenUsage } from '#/kosong/contract/usage';
 import { IAgentStateService } from '#/agent/state/agentState';
 import { IEventDispatcher } from '#/state/eventDispatcher';
 
@@ -145,7 +145,12 @@ function matchesContext(input: readonly Message[], context: readonly ContextMess
 }
 
 function tokenUsageTotal(usage: TokenUsage): number {
-  return usage.inputCacheRead + usage.inputCacheCreation + usage.inputOther + usage.output;
+  return sanitizeTokenCount(
+    sanitizeTokenCount(usage.inputCacheRead) +
+      sanitizeTokenCount(usage.inputCacheCreation) +
+      sanitizeTokenCount(usage.inputOther) +
+      sanitizeTokenCount(usage.output),
+  );
 }
 
 function normalizeSliceIndex(index: number, length: number): number {

@@ -30,7 +30,7 @@ export function remoteServeCommand(raw: SshRemoteProfile, ensure: boolean): stri
   const script = '& ' + values.map((v) => "'" + v.replaceAll("'", "''") + "'").join(' ') + '; exit $LASTEXITCODE';
   return 'powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand ' + Buffer.from(script, 'utf16le').toString('base64');
 }
-export interface SshProcessOptions { executable?: string; prefix?: string[]; timeoutMs?: number }
+export interface SshProcessOptions { executable?: string; prefix?: string[]; timeoutMs?: number; closeGraceMs?: number }
 export interface SshTunnelProcess { endpoint: string; signal: AbortSignal; close(): Promise<void> }
 function inspectFailure(child: ChildProcess): () => string | undefined {
   let tail = ''; let failure: string | undefined;
@@ -63,7 +63,8 @@ export class SystemSshProcess {
   }
   async close(): Promise<void> {
     this.closed = true;
-    await Promise.all([...this.children].map(async (child) => { const closed = once(child, 'close').catch(() => {}); child.kill(); await closed; }));
+    const graceMs = this.options.closeGraceMs ?? 5_000;
+    await Promise.all([...this.children].map((child) => terminateSshChild(child, graceMs)));
   }
   async query(profile: SshRemoteProfile, ensure: boolean, parent: AbortSignal): Promise<unknown> {
     const signal = AbortSignal.any([parent, AbortSignal.timeout(this.options.timeoutMs ?? (ensure ? 75000 : 15000))]);
@@ -116,7 +117,11 @@ export class SystemSshProcess {
     parent.addEventListener('abort', abort, { once: true }); if (parent.aborted) abort();
     child.once('error', () => { alive = false; lifetime.abort(new AdmissionError(502, 'ssh_process_failed')); });
     child.once('exit', () => { alive = false; lifetime.abort(new AdmissionError(502, 'ssh_tunnel_offline')); parent.removeEventListener('abort', abort); });
-    const close = async () => { abort(); if (alive) await once(child, 'close').catch(() => {}); parent.removeEventListener('abort', abort); };
+    const close = async () => {
+      abort();
+      if (alive) await terminateSshChild(child, this.options.closeGraceMs ?? 5_000);
+      parent.removeEventListener('abort', abort);
+    };
     try {
       await new Promise<void>((ready, reject) => {
         const timer = setTimeout(() => failed(), this.options.timeoutMs ?? 12000);
@@ -132,4 +137,38 @@ export class SystemSshProcess {
       return { endpoint: `http://127.0.0.1:${port}`, signal: lifetime.signal, close };
     } catch (error) { await close(); throw error; }
   }
+}
+
+async function terminateSshChild(child: ChildProcess, graceMs = 5_000): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const closed = once(child, 'close').then(() => true, () => true);
+  try {
+    child.kill('SIGTERM');
+  } catch {
+    return;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const exited = await Promise.race([
+    closed,
+    new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), graceMs);
+      timer.unref?.();
+    }),
+  ]);
+  if (timer !== undefined) clearTimeout(timer);
+  if (exited || child.exitCode !== null || child.signalCode !== null) return;
+  try {
+    child.kill('SIGKILL');
+  } catch {
+    return;
+  }
+  let confirmTimer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    closed,
+    new Promise<void>((resolve) => {
+      confirmTimer = setTimeout(resolve, 2_000);
+      confirmTimer.unref?.();
+    }),
+  ]);
+  if (confirmTimer !== undefined) clearTimeout(confirmTimer);
 }

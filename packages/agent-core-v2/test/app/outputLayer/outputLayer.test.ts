@@ -16,7 +16,8 @@ import type { ModelRequestInput, ModelRequestParams, ModelRequestEvent } from '#
 import type { FinishReason } from '#/kosong/contract/provider';
 import { IOutputLayerService } from '#/app/outputLayer/outputLayer';
 import { OutputLayerService } from '#/app/outputLayer/outputLayerService';
-import { OUTPUT_LAYER_DEFAULT_PRESETS, OUTPUT_LAYER_DEFAULT_SETTINGS, type OutputLayerRequest } from '@kiki/protocol';
+import { OUTPUT_LAYER_DEFAULT_PRESETS, OUTPUT_LAYER_DEFAULT_SETTINGS, outputLayerEventSchema, type OutputLayerRequest } from '@kiki/protocol';
+import { normalizeOutputLayerErrorCode } from '#/app/outputLayer/llmComplete';
 import { IConfigService } from '#/app/config/config';
 import type { RetryConfig } from '#/agent/stepRetry/configSection';
 import { APIConnectionError, APIStatusError, APIEmptyResponseError, APIProviderQuotaExhaustedError, markProviderEventError, noteExecutedRequestDelivery } from '#/kosong/contract/errors';
@@ -374,5 +375,25 @@ describe('output layer independent generation', () => {
     }
     await fixture.service.configure({ presets: saved, settings: { ...OUTPUT_LAYER_DEFAULT_SETTINGS, groupChars: 800 } });
     expect(fixture.settings.update).toHaveBeenCalledWith({ pluginId: 'kiki-output-layer', values: { presets: JSON.stringify(config.presets), ...OUTPUT_LAYER_DEFAULT_SETTINGS, groupChars: 800 } });
+  });
+
+  it('normalizes numeric DOMException error codes to strings on failed stream events', async () => {
+    expect(normalizeOutputLayerErrorCode(new DOMException('timeout', 'TimeoutError'))).toBe('23');
+    expect(normalizeOutputLayerErrorCode({ code: '' })).toBeUndefined();
+    expect(normalizeOutputLayerErrorCode({ code: Number.NaN })).toBeUndefined();
+    expect(normalizeOutputLayerErrorCode({ code: 'request.invalid' })).toBe('request.invalid');
+
+    const fixture = setup();
+    fixture.script(async function* () {
+      throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+    });
+    const events = await collect(fixture.service);
+    const failed = events.at(-1);
+    expect(failed).toEqual({
+      type: 'failed',
+      message: 'The operation was aborted due to timeout',
+      code: '23',
+    });
+    expect(() => outputLayerEventSchema.parse(failed)).not.toThrow();
   });
 });

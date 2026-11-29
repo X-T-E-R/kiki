@@ -42,7 +42,7 @@ import type {
   ToolCallIdPolicy,
 } from '#/kosong/contract/provider';
 import type { Tool } from '#/kosong/contract/tool';
-import type { TokenUsage } from '#/kosong/contract/usage';
+import { sanitizeTokenCount, type TokenUsage } from '#/kosong/contract/usage';
 import type { RequestCompression } from '#/kosong/contract/requestCompression';
 import type { ResponsesTransportDiagnostics, ResponsesWebSocketConfig } from '#/kosong/contract/responsesTransport';
 import { ResponsesWebSocketError } from './responses-websocket';
@@ -1071,10 +1071,11 @@ export class OpenAIResponsesStreamedMessage implements StreamedMessage {
   }
 
   private _extractUsage(usage: RawObject): void {
-    const inputTokens = readNumberField(usage, 'input_tokens') ?? 0;
-    const outputTokens = readNumberField(usage, 'output_tokens') ?? 0;
+    const inputTokens = sanitizeTokenCount(readNumberField(usage, 'input_tokens'));
+    const outputTokens = sanitizeTokenCount(readNumberField(usage, 'output_tokens'));
     const details = readObjectField(usage, 'input_tokens_details');
-    const cached = details ? (readNumberField(details, 'cached_tokens') ?? 0) : 0;
+    const rawCached = details ? readNumberField(details, 'cached_tokens') : undefined;
+    const cached = Math.min(sanitizeTokenCount(rawCached), inputTokens);
     this._usage = {
       inputOther: inputTokens - cached,
       output: outputTokens,

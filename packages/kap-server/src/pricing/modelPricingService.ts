@@ -3,11 +3,11 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
-  renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
+import { renameWithRetrySync } from '@kiki/kaos/atomic-fs';
 import { dirname, join, resolve } from 'node:path';
 
 import {
@@ -709,7 +709,7 @@ export class ModelPricingService implements IModelPricingService {
         const tempPath = `${this.cachePath}.${process.pid}.${randomUUID()}.tmp`;
         try {
           writeFileSync(tempPath, text, 'utf8');
-          renameSync(tempPath, this.cachePath);
+          renameWithRetrySync(tempPath, this.cachePath);
         } finally {
           rmSync(tempPath, { force: true });
         }

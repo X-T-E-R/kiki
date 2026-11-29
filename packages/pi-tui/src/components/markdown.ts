@@ -235,29 +235,173 @@ const LATEX_MARKDOWN_EXTENSIONS: readonly TokenizerExtension[] = [
 	},
 ];
 
+const MAX_MARKDOWN_PARSE_BYTES = 64 * 1024;
+const MAX_BLOCKQUOTE_DEPTH = 8;
+const MIN_BLOCKQUOTE_CONTENT_WIDTH = 8;
+const MAX_LIST_DEPTH = 16;
+const PRINTABLE_ASCII_REGEX = /^[\x20-\x7e]*$/;
+
+function wrapPlainAsciiLine(line: string, contentWidth: number): string[] {
+	if (line.length <= contentWidth) {
+		return [line];
+	}
+	const out: string[] = [];
+	let start = 0;
+	while (start < line.length) {
+		const remaining = line.length - start;
+		if (remaining <= contentWidth) {
+			out.push(line.slice(start));
+			break;
+		}
+		let end = start + contentWidth;
+		let spaceIdx = -1;
+		for (let pos = end; pos > start; pos--) {
+			if (line.charCodeAt(pos) === 0x20) {
+				spaceIdx = pos;
+				break;
+			}
+		}
+		if (spaceIdx > start) {
+			end = spaceIdx;
+			out.push(line.slice(start, end));
+			start = end + 1;
+		} else {
+			out.push(line.slice(start, end));
+			start = end;
+		}
+	}
+	return out;
+}
+
+const DEEP_BLOCKQUOTE_LINE_REGEX = /^(?: {0,3}>[ \t]?){9,}/m;
+
+function appendLines(target: string[], source: readonly string[]): void {
+	for (let i = 0; i < source.length; i++) {
+		target.push(source[i]!);
+	}
+}
+
+function exceedsByteLimit(text: string, maxBytes: number): boolean {
+	if (text.length > maxBytes) {
+		return true;
+	}
+	if (text.length * 3 <= maxBytes) {
+		return false;
+	}
+	return Buffer.byteLength(text, "utf8") > maxBytes;
+}
+
+function clampDeepBlockquotes(text: string): string {
+	if (!DEEP_BLOCKQUOTE_LINE_REGEX.test(text)) {
+		return text;
+	}
+	const lines = text.split("\n");
+	let fenceChar: string | undefined;
+	let fenceLen = 0;
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i]!;
+		const fenceMatch = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+		if (fenceMatch) {
+			const marker = fenceMatch[1]!;
+			if (fenceChar === undefined) {
+				fenceChar = marker[0];
+				fenceLen = marker.length;
+			} else if (marker[0] === fenceChar && marker.length >= fenceLen && line.trim() === marker) {
+				fenceChar = undefined;
+				fenceLen = 0;
+			}
+			continue;
+		}
+		if (fenceChar !== undefined) {
+			continue;
+		}
+		let pos = 0;
+		let depth = 0;
+		let keptEnd = 0;
+		while (pos < line.length) {
+			let spaces = 0;
+			while (spaces < 3 && pos + spaces < line.length && line[pos + spaces] === " ") {
+				spaces++;
+			}
+			if (pos + spaces >= line.length || line[pos + spaces] !== ">") {
+				break;
+			}
+			pos += spaces + 1;
+			if (pos < line.length && (line[pos] === " " || line[pos] === "\t")) {
+				pos++;
+			}
+			depth++;
+			if (depth === MAX_BLOCKQUOTE_DEPTH) {
+				keptEnd = pos;
+			}
+		}
+		if (depth > MAX_BLOCKQUOTE_DEPTH) {
+			lines[i] = line.slice(0, keptEnd) + line.slice(pos);
+		}
+	}
+	return lines.join("\n");
+}
+
+function extractFlatTokenText(tokens: readonly Token[]): string {
+	const parts: string[] = [];
+	const stack: Token[] = [];
+	for (let i = tokens.length - 1; i >= 0; i--) {
+		stack.push(tokens[i]!);
+	}
+	while (stack.length > 0) {
+		const token = stack.pop()!;
+		if (token.type === "list") {
+			const items = (token as Tokens.List).items;
+			for (let i = items.length - 1; i >= 0; i--) {
+				const itemTokens = items[i]?.tokens ?? [];
+				for (let j = itemTokens.length - 1; j >= 0; j--) {
+					stack.push(itemTokens[j]!);
+				}
+			}
+			continue;
+		}
+		if ("tokens" in token && Array.isArray(token.tokens) && token.tokens.length > 0) {
+			for (let i = token.tokens.length - 1; i >= 0; i--) {
+				stack.push(token.tokens[i]!);
+			}
+			continue;
+		}
+		if ("text" in token && typeof token.text === "string") {
+			parts.push(token.text);
+		} else if (typeof token.raw === "string") {
+			parts.push(token.raw);
+		}
+	}
+	return parts.join("");
+}
+
 function trimPartialClosingFences(tokens: readonly Token[]): void {
-	const token = tokens[tokens.length - 1];
-	if (token?.type === "list") {
-		trimPartialClosingFences(token.items[token.items.length - 1]?.tokens ?? []);
-		return;
-	}
-	if (token?.type === "blockquote") {
-		trimPartialClosingFences(token.tokens ?? []);
-		return;
-	}
-	if (token?.type !== "code") {
-		return;
-	}
+	let currentTokens: readonly Token[] = tokens;
+	while (currentTokens.length > 0) {
+		const token = currentTokens[currentTokens.length - 1];
+		if (token?.type === "list") {
+			currentTokens = token.items[token.items.length - 1]?.tokens ?? [];
+			continue;
+		}
+		if (token?.type === "blockquote") {
+			currentTokens = token.tokens ?? [];
+			continue;
+		}
+		if (token?.type !== "code") {
+			return;
+		}
 
-	// Trim streamed partial closing fences so code blocks do not shrink/flicker
-	// when the final fence character arrives. See https://github.com/earendil-works/pi/issues/5825.
-	const marker = /^(`{3,}|~{3,})/.exec(token.raw)?.[1];
-	const lastLine = token.raw.split("\n").pop();
-	if (!marker || !lastLine || lastLine.length >= marker.length || lastLine !== marker[0]?.repeat(lastLine.length)) {
+		// Trim streamed partial closing fences so code blocks do not shrink/flicker
+		// when the final fence character arrives. See https://github.com/earendil-works/pi/issues/5825.
+		const marker = /^(`{3,}|~{3,})/.exec(token.raw)?.[1];
+		const lastLine = token.raw.split("\n").pop();
+		if (!marker || !lastLine || lastLine.length >= marker.length || lastLine !== marker[0]?.repeat(lastLine.length)) {
+			return;
+		}
+
+		token.text = token.text.slice(0, -lastLine.length).replace(/\n$/, "");
 		return;
 	}
-
-	token.text = token.text.slice(0, -lastLine.length).replace(/\n$/, "");
 }
 
 const markdownParser = new Marked();
@@ -419,7 +563,12 @@ export class Markdown implements Component {
 
 		// Calculate available width for content (subtract horizontal padding)
 		const contentWidth = Math.max(1, width - this.paddingX * 2);
-		const text = this.options.transform?.(this.text, contentWidth) ?? this.text;
+		let text = this.text;
+		try {
+			text = this.options.transform?.(this.text, contentWidth) ?? this.text;
+		} catch {
+			text = this.text;
+		}
 
 		// Don't render anything if there's no actual text
 		if (!text || text.trim() === "") {
@@ -432,12 +581,58 @@ export class Markdown implements Component {
 		}
 
 		// Replace tabs with 3 spaces for consistent rendering
-		const normalizedText = text.replace(/\t/g, "   ");
-		const renderedBlocks =
-			this.renderIncrementalBlocks(normalizedText, contentWidth, width) ??
-			this.renderAllBlocks(normalizedText, contentWidth, width);
+		const rawNormalizedText = text.replace(/\t/g, "   ");
+		if (exceedsByteLimit(rawNormalizedText, MAX_MARKDOWN_PARSE_BYTES)) {
+			const result = this.renderPlainTextFallback(rawNormalizedText, contentWidth, width);
+			this.cachedText = this.text;
+			this.cachedWidth = width;
+			this.cachedLines = result;
+			this.clearBlockCache();
+			return result.length > 0 ? result : [""];
+		}
 
-		// Add top/bottom padding (empty lines)
+		try {
+			const normalizedText = clampDeepBlockquotes(rawNormalizedText);
+			const renderedBlocks =
+				this.renderIncrementalBlocks(normalizedText, contentWidth, width) ??
+				this.renderAllBlocks(normalizedText, contentWidth, width);
+
+			// Add top/bottom padding (empty lines)
+			const bgFn = this.defaultTextStyle?.bgColor;
+			const emptyLine = " ".repeat(Math.max(0, width));
+			const emptyLines: string[] = [];
+			for (let i = 0; i < this.paddingY; i++) {
+				const line = bgFn ? applyBackgroundToLine(emptyLine, width, bgFn) : emptyLine;
+				emptyLines.push(line);
+			}
+
+			// Combine top padding, content, and bottom padding
+			const result = emptyLines.concat(renderedBlocks.contentLines, emptyLines);
+
+			// Update cache
+			this.cachedText = this.text;
+			this.cachedWidth = width;
+			this.cachedLines = result;
+			this.cachedNormalizedText = normalizedText;
+			this.cachedBlockWidth = width;
+			this.cachedBlocks = renderedBlocks.sourceMatches ? renderedBlocks.blocks : undefined;
+			this.cachedContentLines = renderedBlocks.sourceMatches ? renderedBlocks.contentLines : undefined;
+			this.cachedHasReferenceDefinitions = REFERENCE_DEFINITION_REGEX.test(normalizedText);
+
+			return result.length > 0 ? result : [""];
+		} catch {
+			const result = this.renderPlainTextFallback(rawNormalizedText, contentWidth, width);
+			this.cachedText = this.text;
+			this.cachedWidth = width;
+			this.cachedLines = result;
+			this.clearBlockCache();
+			return result.length > 0 ? result : [""];
+		}
+	}
+
+	private renderPlainTextFallback(normalizedText: string, contentWidth: number, width: number): string[] {
+		const leftMargin = " ".repeat(Math.max(0, this.paddingX));
+		const rightMargin = " ".repeat(Math.max(0, this.paddingX));
 		const bgFn = this.defaultTextStyle?.bgColor;
 		const emptyLine = " ".repeat(Math.max(0, width));
 		const emptyLines: string[] = [];
@@ -446,20 +641,32 @@ export class Markdown implements Component {
 			emptyLines.push(line);
 		}
 
-		// Combine top padding, content, and bottom padding
-		const result = emptyLines.concat(renderedBlocks.contentLines, emptyLines);
+		const contentLines: string[] = [];
+		const rawLines = normalizedText.split("\n");
+		const hasDefaultStyle = this.defaultTextStyle !== undefined;
+		for (let i = 0; i < rawLines.length; i++) {
+			const rawLine = rawLines[i]!;
+			const isPureAscii = PRINTABLE_ASCII_REGEX.test(rawLine);
+			const wrapped = isPureAscii
+				? wrapPlainAsciiLine(rawLine, contentWidth)
+				: wrapTextWithAnsi(this.applyDefaultStyle(rawLine), contentWidth);
+			for (let j = 0; j < wrapped.length; j++) {
+				const segment = isPureAscii && hasDefaultStyle ? this.applyDefaultStyle(wrapped[j]!) : wrapped[j]!;
+				const lineWithMargins = leftMargin + segment + rightMargin;
+				if (bgFn) {
+					contentLines.push(applyBackgroundToLine(lineWithMargins, width, bgFn));
+				} else if (isPureAscii && !hasDefaultStyle) {
+					const paddingNeeded = Math.max(0, width - lineWithMargins.length);
+					contentLines.push(lineWithMargins + " ".repeat(paddingNeeded));
+				} else {
+					const visibleLen = visibleWidth(lineWithMargins);
+					const paddingNeeded = Math.max(0, width - visibleLen);
+					contentLines.push(lineWithMargins + " ".repeat(paddingNeeded));
+				}
+			}
+		}
 
-		// Update cache
-		this.cachedText = this.text;
-		this.cachedWidth = width;
-		this.cachedLines = result;
-		this.cachedNormalizedText = normalizedText;
-		this.cachedBlockWidth = width;
-		this.cachedBlocks = renderedBlocks.sourceMatches ? renderedBlocks.blocks : undefined;
-		this.cachedContentLines = renderedBlocks.sourceMatches ? renderedBlocks.contentLines : undefined;
-		this.cachedHasReferenceDefinitions = REFERENCE_DEFINITION_REGEX.test(normalizedText);
-
-		return result.length > 0 ? result : [""];
+		return emptyLines.concat(contentLines, emptyLines);
 	}
 
 	private renderIncrementalBlocks(
@@ -568,7 +775,7 @@ export class Markdown implements Component {
 				lineStart: startLine + contentLines.length,
 				lines,
 			});
-			contentLines.push(...lines);
+			appendLines(contentLines, lines);
 			sourceOffset += token.raw.length;
 		}
 
@@ -585,7 +792,7 @@ export class Markdown implements Component {
 			if (isImageLine(line)) {
 				wrappedLines.push(line);
 			} else {
-				wrappedLines.push(...wrapTextWithAnsi(line, contentWidth));
+				appendLines(wrappedLines, wrapTextWithAnsi(line, contentWidth));
 			}
 		}
 
@@ -699,6 +906,7 @@ export class Markdown implements Component {
 		width: number,
 		nextTokenType?: string,
 		styleContext?: InlineStyleContext,
+		blockquoteDepth = 0,
 	): string[] {
 		const lines: string[] = [];
 
@@ -783,8 +991,8 @@ export class Markdown implements Component {
 			}
 
 			case "list": {
-				const listLines = this.renderList(token as Tokens.List, 0, width, styleContext);
-				lines.push(...listLines);
+				const listLines = this.renderList(token as Tokens.List, 0, width, styleContext, blockquoteDepth);
+				appendLines(lines, listLines);
 				// Don't add spacing after lists if a space token follows
 				// (the space token will handle it)
 				break;
@@ -792,7 +1000,7 @@ export class Markdown implements Component {
 
 			case "table": {
 				const tableLines = this.renderTable(token as Tokens.Table, width, nextTokenType, styleContext);
-				lines.push(...tableLines);
+				appendLines(lines, tableLines);
 				break;
 			}
 
@@ -809,6 +1017,23 @@ export class Markdown implements Component {
 
 				// Calculate available width for quote content (subtract border "│ " = 2 chars)
 				const quoteContentWidth = Math.max(1, width - 2);
+				const quoteTokens = token.tokens || [];
+				if (
+					blockquoteDepth >= MAX_BLOCKQUOTE_DEPTH ||
+					(blockquoteDepth > 0 && quoteContentWidth < MIN_BLOCKQUOTE_CONTENT_WIDTH)
+				) {
+					const flatText = extractFlatTokenText(quoteTokens).trimEnd();
+					if (flatText.length > 0) {
+						const flatLines = flatText.split("\n");
+						for (let i = 0; i < flatLines.length; i++) {
+							lines.push(applyQuoteStyle(flatLines[i]!));
+						}
+					}
+					if (nextTokenType && nextTokenType !== "space") {
+						lines.push("");
+					}
+					break;
+				}
 
 				// Blockquotes contain block-level tokens (paragraph, list, code, etc.), so render
 				// children with renderToken() instead of renderInlineTokens().
@@ -817,13 +1042,19 @@ export class Markdown implements Component {
 					applyText: (text: string) => text,
 					stylePrefix: quoteStylePrefix,
 				};
-				const quoteTokens = token.tokens || [];
 				const renderedQuoteLines: string[] = [];
 				for (let i = 0; i < quoteTokens.length; i++) {
 					const quoteToken = quoteTokens[i]!;
 					const nextQuoteToken = quoteTokens[i + 1];
-					renderedQuoteLines.push(
-						...this.renderToken(quoteToken, quoteContentWidth, nextQuoteToken?.type, quoteInlineStyleContext),
+					appendLines(
+						renderedQuoteLines,
+						this.renderToken(
+							quoteToken,
+							quoteContentWidth,
+							nextQuoteToken?.type,
+							quoteInlineStyleContext,
+							blockquoteDepth + 1,
+						),
 					);
 				}
 
@@ -996,9 +1227,16 @@ export class Markdown implements Component {
 	/**
 	 * Render a list with proper nesting support
 	 */
-	private renderList(token: Tokens.List, depth: number, width: number, styleContext?: InlineStyleContext): string[] {
+	private renderList(
+		token: Tokens.List,
+		depth: number,
+		width: number,
+		styleContext?: InlineStyleContext,
+		blockquoteDepth = 0,
+	): string[] {
 		const lines: string[] = [];
-		const indent = "    ".repeat(depth);
+		const effectiveDepth = Math.min(depth, MAX_LIST_DEPTH);
+		const indent = "    ".repeat(effectiveDepth);
 		// Use the list's start property (defaults to 1 for ordered lists)
 		const startNumber = typeof token.start === "number" ? token.start : 1;
 
@@ -1021,12 +1259,28 @@ export class Markdown implements Component {
 
 			for (const itemToken of item.tokens) {
 				if (itemToken.type === "list") {
-					lines.push(...this.renderList(itemToken as Tokens.List, depth + 1, width, styleContext));
-					renderedAnyLine = true;
+					if (depth + 1 >= MAX_LIST_DEPTH) {
+						const flatText = extractFlatTokenText([itemToken]).trimEnd();
+						if (flatText.length > 0) {
+							for (const flatLine of flatText.split("\n")) {
+								for (const wrappedLine of wrapTextWithAnsi(this.applyDefaultStyle(flatLine), itemWidth)) {
+									const linePrefix = renderedAnyLine ? continuationPrefix : firstPrefix;
+									lines.push(linePrefix + wrappedLine);
+									renderedAnyLine = true;
+								}
+							}
+						}
+					} else {
+						appendLines(
+							lines,
+							this.renderList(itemToken as Tokens.List, depth + 1, width, styleContext, blockquoteDepth),
+						);
+						renderedAnyLine = true;
+					}
 					continue;
 				}
 
-				const itemLines = this.renderToken(itemToken, itemWidth, undefined, styleContext);
+				const itemLines = this.renderToken(itemToken, itemWidth, undefined, styleContext, blockquoteDepth);
 				for (const line of itemLines) {
 					for (const wrappedLine of wrapTextWithAnsi(line, itemWidth)) {
 						const linePrefix = renderedAnyLine ? continuationPrefix : firstPrefix;

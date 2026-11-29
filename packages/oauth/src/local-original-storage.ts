@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { open, readFile, rename, stat, unlink } from 'node:fs/promises';
+import { open, readFile, stat, unlink } from 'node:fs/promises';
+import { renameWithRetry } from './rename-retry';
 import { join } from 'node:path';
 
 import type { LocalOriginalOAuthBackend, OriginalOAuthKeyring, OriginalOAuthNative } from './local-original-types';
@@ -71,7 +72,7 @@ async function writeAtomic(path: string, bytes: Uint8Array, isCurrent?: () => bo
     await file.sync();
     await file.close();
     if (isCurrent !== undefined && !isCurrent()) throw new Error('credential lock changed');
-    await rename(temporary, path);
+    await renameWithRetry(temporary, path);
   } catch {
     await file?.close().catch(() => {});
     await unlink(temporary).catch(() => {});

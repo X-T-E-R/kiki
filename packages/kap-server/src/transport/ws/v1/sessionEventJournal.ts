@@ -1,5 +1,6 @@
 import { constants } from 'node:fs';
-import { type FileHandle, mkdir, open, readdir, rename, rm, stat } from 'node:fs/promises';
+import { type FileHandle, mkdir, open, readdir, rm, stat } from 'node:fs/promises';
+import { renameWithRetry } from '@kiki/kaos/atomic-fs';
 import { dirname, join } from 'node:path';
 import type { SessionAttentionCursor } from '@kiki/protocol';
 import { ulid } from 'ulid';
@@ -2239,7 +2240,7 @@ async function replaceJournalBuffers(
     } finally {
       await file.close();
     }
-    await rename(temporary, filePath);
+    await renameWithRetry(temporary, filePath);
     if (process.platform !== 'win32') {
       try {
         const parent = await open(dirname(filePath), 'r');

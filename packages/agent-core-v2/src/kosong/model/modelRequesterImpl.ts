@@ -237,6 +237,7 @@ export class ModelRequesterImpl implements ModelRequester {
     const baseOptions: GenerateOptions = {
       toolCallIngress: params.toolCallIngress,
       signal,
+      streamIdleTimeoutMs: params?.streamIdleTimeoutMs,
       streamTaps: params.streamTaps,
       cacheKey: params?.cacheKey,
       threadScopeKey:

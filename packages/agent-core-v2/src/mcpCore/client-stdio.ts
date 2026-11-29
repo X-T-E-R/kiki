@@ -432,22 +432,41 @@ class RuntimeStdioTransport implements Transport {
         const exited = await exitedWithin(child, this.options.drainTimeoutMs ?? 5_000);
         if (!exited || (this.ownedProcessTree && process.platform === 'win32')) {
           try {
-            await child.kill();
+            await child.kill('SIGTERM');
           } catch (cause) {
             throw new Error2(ErrorCodes.MCP_COMPUTER_STOP_UNCONFIRMED,
               'Computer driver cleanup failed; occupancy is retained', { cause });
           }
           if (!(await exitedWithin(child, 2_000))) {
-            throw new Error2(ErrorCodes.MCP_COMPUTER_STOP_UNCONFIRMED,
-              'Computer driver termination is unconfirmed; occupancy is retained');
+            let exitedAfterForceKill = false;
+            if (process.platform !== 'win32') {
+              try {
+                await child.kill('SIGKILL');
+              } catch (cause) {
+                throw new Error2(ErrorCodes.MCP_COMPUTER_STOP_UNCONFIRMED,
+                  'Computer driver cleanup failed; occupancy is retained', { cause });
+              }
+              exitedAfterForceKill = await exitedWithin(child, 2_000);
+            }
+            if (!exitedAfterForceKill) {
+              throw new Error2(ErrorCodes.MCP_COMPUTER_STOP_UNCONFIRMED,
+                'Computer driver termination is unconfirmed; occupancy is retained');
+            }
           }
         }
       } else {
-        await child.kill();
+        await child.kill('SIGTERM');
         if (!(await exitedWithin(child, 2_000))) {
-          throw new HostProcessError(HostProcessErrorCode.KillFailed, 'MCP process termination is unconfirmed.', {
-            details: { cleanupComplete: false, phase: 'verify', pid: child.pid },
-          });
+          let exitedAfterForceKill = false;
+          if (process.platform !== 'win32') {
+            await child.kill('SIGKILL');
+            exitedAfterForceKill = await exitedWithin(child, 2_000);
+          }
+          if (!exitedAfterForceKill) {
+            throw new HostProcessError(HostProcessErrorCode.KillFailed, 'MCP process termination is unconfirmed.', {
+              details: { cleanupComplete: false, phase: 'verify', pid: child.pid },
+            });
+          }
         }
       }
       await child.dispose();
@@ -462,8 +481,18 @@ class RuntimeStdioTransport implements Transport {
   }
 
   private onData(chunk: Buffer | string): void {
-    this.readBuffer.append(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
-    while (true) {
+    if (this.closed) return;
+    try {
+      this.readBuffer.append(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+    } catch (error) {
+      const err = error instanceof Error ? error : new Error(String(error));
+      this.readBuffer.clear();
+      this.process?.stdout.destroy();
+      this.onerror?.(err);
+      this.finish();
+      return;
+    }
+    while (!this.closed) {
       try {
         const message = this.readBuffer.readMessage();
         if (message === null) return;

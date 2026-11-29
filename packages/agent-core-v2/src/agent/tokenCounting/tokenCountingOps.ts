@@ -3,6 +3,7 @@ import { z } from 'zod';
 
 import { AgentStatusUpdated } from '#/agent/usage/usageEvents';
 import { Event2 } from '#/app/event/event2';
+import { sanitizeTokenCount } from '#/kosong/contract/usage';
 import { defineState } from '#/state/state';
 import { AgentModelSwitch } from '#/agent/modelSwitch/modelSwitchEvent';
 
@@ -52,7 +53,7 @@ export const tokenCountingKey = defineState(
 ).replayable({ schema: z.custom<TokenCountingState>() })
   .on(TokenCountingMeasured, (s, e, ctx) => {
     const length = normalizeAnchorLength(e.length);
-    const tokens = Math.max(0, e.tokens);
+    const tokens = sanitizeTokenCount(e.tokens);
     const anchor: TokenAnchor = { length, tokens, measured: true };
     const anchors = [...s.anchors.filter((a) => a.length < length), anchor];
     if (!(s.tokens === tokens && anchorsEqual(s.anchors, anchors))) {
@@ -63,7 +64,7 @@ export const tokenCountingKey = defineState(
   })
   .on(TokenCountingTruncated, (s, e, ctx) => {
     const length = normalizeAnchorLength(e.length);
-    const tokens = Math.max(0, e.tokens);
+    const tokens = sanitizeTokenCount(e.tokens);
     const anchors = s.anchors.filter((a) => a.length <= length);
     if (!(s.tokens === tokens && anchorsEqual(s.anchors, anchors))) {
       s.anchors = anchors;
@@ -73,7 +74,7 @@ export const tokenCountingKey = defineState(
   })
   .on(TokenCountingRebased, (s, e, ctx) => {
     const length = normalizeAnchorLength(e.length);
-    const tokens = Math.max(0, e.tokens);
+    const tokens = sanitizeTokenCount(e.tokens);
     const anchors: TokenAnchor[] = [{ length, tokens, measured: e.measured }];
     if (!(s.tokens === tokens && anchorsEqual(s.anchors, anchors))) {
       s.anchors = anchors;
@@ -83,8 +84,9 @@ export const tokenCountingKey = defineState(
   })
   .on(AgentModelSwitch, (s, e) => {
     if (e.context === undefined || e.contextTokens === undefined) return;
-    s.anchors = [{ length: e.context.length, tokens: e.contextTokens, measured: false }];
-    s.tokens = e.contextTokens;
+    const tokens = sanitizeTokenCount(e.contextTokens);
+    s.anchors = [{ length: e.context.length, tokens, measured: false }];
+    s.tokens = tokens;
   });
 
 function normalizeAnchorLength(length: number): number {

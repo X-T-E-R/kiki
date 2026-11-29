@@ -7,7 +7,7 @@ import { IPluginHostService } from '@kiki/agent-core-v2/app/plugin/pluginHostSer
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { NotificationService } from '../../../src/services/notifications/notificationService';
-import { createImSessionHost, mergeQuestionAnswers, readHostLocale } from '../../../src/services/imSession/host';
+import { createImSessionHost, downloadTelegramMedia, mergeQuestionAnswers, readHostLocale } from '../../../src/services/imSession/host';
 
 describe('im session credentials', () => {
   let home = '';
@@ -78,5 +78,54 @@ describe('im session credentials', () => {
     const done = mergeQuestionAnswers(questions, partial.answers, { kind: 'single', questionKey: 'B', optionIds: ['opt_1_0'], method: 'number_key' });
     expect(done.complete).toBe(true);
     expect(done.answers).toEqual({ A: 'One', q_0: 'One', B: 'Two', q_1: 'Two' });
+  });
+
+  it('bounds Telegram media downloads by timeout, host signal, and streaming byte cap', async () => {
+    const okBytes = await downloadTelegramMedia('123:token', 'photos/a.jpg', {
+      fetchImpl: async () => new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 }),
+      maxBytes: 16,
+      timeoutMs: 1_000,
+    });
+    expect(okBytes).toEqual(new Uint8Array([1, 2, 3, 4]));
+
+    await expect(
+      downloadTelegramMedia('123:token', 'photos/big-header.jpg', {
+        fetchImpl: async () =>
+          new Response(new Uint8Array([1, 2, 3]), {
+            status: 200,
+            headers: { 'content-length': '99999999' },
+          }),
+        maxBytes: 16,
+        timeoutMs: 1_000,
+      }),
+    ).rejects.toThrow('telegram_download_too_large');
+
+    await expect(
+      downloadTelegramMedia('123:token', 'photos/big-stream.jpg', {
+        fetchImpl: async () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(new Uint8Array(10));
+                controller.enqueue(new Uint8Array(10));
+                controller.close();
+              },
+            }),
+            { status: 200 },
+          ),
+        maxBytes: 16,
+        timeoutMs: 1_000,
+      }),
+    ).rejects.toThrow('telegram_download_too_large');
+
+    await expect(
+      downloadTelegramMedia('123:token', 'photos/hang.jpg', {
+        fetchImpl: (_input, init) =>
+          new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+          }),
+        timeoutMs: 40,
+      }),
+    ).rejects.toThrow();
   });
 });

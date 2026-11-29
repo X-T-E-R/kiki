@@ -60,7 +60,7 @@ import type {
   ToolCallIdPolicy,
 } from '#/kosong/contract/provider';
 import type { Tool } from '#/kosong/contract/tool';
-import type { TokenUsage } from '#/kosong/contract/usage';
+import { sanitizeTokenCount, type TokenUsage } from '#/kosong/contract/usage';
 import type {
   AnthropicMessageThreadsConfig,
   AnthropicMessageThreadsMode,
@@ -847,13 +847,17 @@ class AnthropicStreamedMessage implements StreamedMessage {
     cache_read_input_tokens?: number;
     cache_creation_input_tokens?: number;
   }): void {
-    const inputOther = typeof usage.input_tokens === 'number' ? usage.input_tokens : undefined;
-    const output = typeof usage.output_tokens === 'number' ? usage.output_tokens : undefined;
+    const inputOther = typeof usage.input_tokens === 'number'
+      ? sanitizeTokenCount(usage.input_tokens)
+      : undefined;
+    const output = typeof usage.output_tokens === 'number'
+      ? sanitizeTokenCount(usage.output_tokens)
+      : undefined;
     const inputCacheRead = typeof usage.cache_read_input_tokens === 'number'
-      ? usage.cache_read_input_tokens
+      ? sanitizeTokenCount(usage.cache_read_input_tokens)
       : undefined;
     const inputCacheCreation = typeof usage.cache_creation_input_tokens === 'number'
-      ? usage.cache_creation_input_tokens
+      ? sanitizeTokenCount(usage.cache_creation_input_tokens)
       : undefined;
     if (
       inputOther === undefined && output === undefined &&

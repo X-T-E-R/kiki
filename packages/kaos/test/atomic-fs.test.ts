@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -9,6 +9,8 @@ import {
   atomicWrite,
   atomicWriteStream,
   atomicWriteSync,
+  renameWithRetry,
+  renameWithRetrySync,
   writeFileAtomicDurable,
 } from '#/atomic-fs';
 
@@ -81,5 +83,24 @@ describe('@kiki/kaos/atomic-fs', () => {
     }
     await atomicWriteStream(streamed, chunks());
     expect(await readFile(streamed, 'utf8')).toBe('alpha-beta');
+  });
+
+  it('replaces target files cleanly via renameWithRetry and renameWithRetrySync', async () => {
+    const dir = await makeTempDir();
+    const target = join(dir, 'target.txt');
+    const src1 = join(dir, 'src1.tmp');
+    const src2 = join(dir, 'src2.tmp');
+    await writeFile(target, 'old', 'utf8');
+    await writeFile(src1, 'async-new', 'utf8');
+    await renameWithRetry(src1, target);
+    expect(await readFile(target, 'utf8')).toBe('async-new');
+
+    await writeFile(src2, 'sync-new', 'utf8');
+    renameWithRetrySync(src2, target);
+    expect(await readFile(target, 'utf8')).toBe('sync-new');
+
+    const controller = new AbortController();
+    controller.abort();
+    await expect(renameWithRetry(src1, target, controller.signal)).rejects.toThrow();
   });
 });

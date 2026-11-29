@@ -1,6 +1,8 @@
 import { randomBytes } from 'node:crypto';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+
+import { renameWithRetry } from '@kiki/kaos/atomic-fs';
 
 import { parse as parseToml, stringify as stringifyToml } from 'smol-toml';
 
@@ -101,7 +103,12 @@ export class GuiStoreService implements IGuiStoreService {
     const plain: Record<string, string> = { ...obj };
     const text = Object.keys(plain).length === 0 ? '' : stringifyToml(plain);
     const tmp = `${this.filePath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
-    await writeFile(tmp, text, { encoding: 'utf-8', mode: 0o600 });
-    await rename(tmp, this.filePath);
+    try {
+      await writeFile(tmp, text, { encoding: 'utf-8', mode: 0o600 });
+      await renameWithRetry(tmp, this.filePath);
+    } catch (error) {
+      await rm(tmp, { force: true }).catch(() => undefined);
+      throw error;
+    }
   }
 }

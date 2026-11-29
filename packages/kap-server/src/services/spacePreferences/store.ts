@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, open, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { renameWithRetry } from '@kiki/kaos/atomic-fs';
 import { basename, dirname, join, relative, isAbsolute } from 'node:path';
 import { parse, stringify } from 'smol-toml';
 import { z } from 'zod';
@@ -116,7 +117,7 @@ async function reclaimStaleLock(lock: string): Promise<boolean> {
   if (token === undefined) return false;
   const stalePath = `${lock}.stale-${token}`;
   try {
-    await rename(lock, stalePath);
+    await renameWithRetry(lock, stalePath);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') return true;
@@ -191,7 +192,7 @@ export class SpacePreferencesStore {
       const temporary = `${destination}.tmp`;
       try {
         await writeFile(temporary, payload, { mode: 0o600 });
-        await rename(temporary, destination);
+        await renameWithRetry(temporary, destination);
       } finally { await rm(temporary, { force: true }); }
     });
     return this.runtimeWrites;

@@ -1,4 +1,4 @@
-import { Readable, Writable } from 'node:stream';
+import { PassThrough, Readable, Writable } from 'node:stream';
 
 import { describe, expect, it, vi } from 'vitest';
 
@@ -480,6 +480,67 @@ describe('runHook process runner', () => {
       reason: expect.stringContaining('os.process.kill_failed'),
       cleanupError: expect.stringContaining('os.process.kill_failed'),
     });
+  });
+
+  it('caps flooding hook stdout at 1 MiB, terminates cleanly, and honors failClosed without throwing', async () => {
+    const floodScript = [
+      'const chunk = Buffer.alloc(64 * 1024, 65);',
+      'function writeMore() {',
+      '  while (process.stdout.write(chunk)) {}',
+      '  process.stdout.once("drain", writeMore);',
+      '}',
+      'process.stdout.on("error", () => process.exit(0));',
+      'writeMore();',
+    ].join('\n');
+
+    const failOpen = await runHook(hostProcess, nodeCommand(floodScript), {}, { timeout: 10 });
+    expect(failOpen.action).toBe('block');
+    expect(failOpen.failClosed).toBeUndefined();
+    expect(failOpen.reason).toContain('output_limit_exceeded');
+    expect(Buffer.byteLength(failOpen.stdout ?? '', 'utf8')).toBeLessThanOrEqual(1024 * 1024);
+
+    const failClosed = await runHook(hostProcess, nodeCommand(floodScript), {}, { timeout: 10, failClosed: true });
+    expect(failClosed.action).toBe('block');
+    expect(failClosed.failClosed).toBe(true);
+    expect(failClosed.reason).toContain('output_limit_exceeded');
+    expect(Buffer.byteLength(failClosed.stdout ?? '', 'utf8')).toBeLessThanOrEqual(1024 * 1024);
+  });
+
+  it('settles cleanly when hook exits 0 even if stdout stays open in a background grandchild', async () => {
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    let disposed = false;
+    const host: IHostProcessService = {
+      _serviceBrand: undefined,
+      spawn: async () => ({
+        _serviceBrand: undefined,
+        pid: 42,
+        exitCode: null,
+        stdin: new Writable({ write(_chunk, _encoding, cb) { cb(); } }),
+        stdout,
+        stderr,
+        wait: async () => {
+          stdout.write(JSON.stringify({ decision: 'allow', message: 'grandchild-ok' }));
+          return 0;
+        },
+        kill: async () => {},
+        dispose: () => {
+          disposed = true;
+          stdout.destroy();
+          stderr.destroy();
+        },
+      }),
+    };
+
+    const startedAt = Date.now();
+    const result = await runHook(host, 'grandchild-hook', {}, { timeout: 5 });
+    const elapsedMs = Date.now() - startedAt;
+    expect(result.action).toBe('allow');
+    expect(result.timedOut).toBeUndefined();
+    expect(result.exitCode).toBe(0);
+    expect(result.message).toBe('grandchild-ok');
+    expect(disposed).toBe(true);
+    expect(elapsedMs).toBeLessThan(2000);
   });
 });
 

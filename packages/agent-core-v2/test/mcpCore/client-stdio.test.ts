@@ -1,14 +1,17 @@
 import { mkdirSync, mkdtempSync, realpathSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { PassThrough, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { isComputerMcpConfig, computerToolDescription } from '#/mcpCore/computer';
 import { join } from 'pathe';
 import { describe, expect, it, vi } from 'vitest';
 
 import { Error2 } from '#/errors';
+import { MCP_MAX_TEXT_BLOCK_BYTES, toMcpToolResult } from '#/mcpCore/client-shared';
 import { mergeStdioEnv, StdioMcpClient, captureComputerMcpStop, allowComputerMcp, type StdioMcpClientOptions } from '#/mcpCore/client-stdio';
 import type { McpServerStdioConfig } from '#/mcpCore/config-schema';
+import type { IHostProcess, IHostProcessService } from '#/os/interface/hostProcess';
 import { HostProcessService } from '#/os/backends/node-local/hostProcessService';
 import { FakeRuntime } from '#/runtime/fakeRuntime';
 
@@ -705,7 +708,139 @@ describe('StdioMcpClient', () => {
       expect((await captureComputerMcpStop(name, config)()).state).toBe('unconfirmed');
     } finally { await proxy.close().catch(() => undefined); await next.close(); }
   });
+
+  it('handles newline-less >10 MiB stdout overflow without uncaught host exception', async () => {
+    const uncaught: unknown[] = [];
+    const onUncaught = (error: unknown) => { uncaught.push(error); };
+    process.on('uncaughtException', onUncaught);
+    const floodCode = [
+      'const chunk = Buffer.alloc(256 * 1024, 65);',
+      'let sent = 0;',
+      'function writeMore() {',
+      '  while (sent < 11 * 1024 * 1024) {',
+      '    sent += chunk.byteLength;',
+      '    if (!process.stdout.write(chunk)) { process.stdout.once("drain", writeMore); return; }',
+      '  }',
+      '  setTimeout(() => {}, 10_000);',
+      '}',
+      'process.stdout.on("error", () => process.exit(0));',
+      'writeMore();',
+    ].join('\n');
+    const client = createClient(
+      { transport: 'stdio', command: process.execPath, args: ['-e', floodCode] },
+      { startupTimeoutMs: 5_000 },
+    );
+    try {
+      await expect(client.connect()).rejects.toThrow();
+      expect(uncaught).toEqual([]);
+    } finally {
+      process.off('uncaughtException', onUncaught);
+      await client.close().catch(() => undefined);
+    }
+  });
+
+  it('escalates to SIGKILL when a stdio child ignores SIGTERM on POSIX', async () => {
+    if (process.platform === 'win32') {
+      const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+      Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+      try {
+        await verifyPosixSigkillEscalation();
+      } finally {
+        if (originalPlatform !== undefined) Object.defineProperty(process, 'platform', originalPlatform);
+      }
+      return;
+    }
+    await verifyPosixSigkillEscalation();
+  });
+
+  it('caps oversized MCP text tool results at the per-block byte budget', () => {
+    const huge = 'x'.repeat(MCP_MAX_TEXT_BLOCK_BYTES + 1024 * 1024);
+    const result = toMcpToolResult({
+      content: [{ type: 'text', text: huge }],
+      isError: false,
+    });
+    expect(result.content).toHaveLength(1);
+    const text = result.content[0]?.text ?? '';
+    expect(text).toContain('[MCP text output truncated:');
+    expect(Buffer.byteLength(text, 'utf8')).toBeLessThan(MCP_MAX_TEXT_BLOCK_BYTES + 256);
+  });
 });
+
+async function verifyPosixSigkillEscalation(): Promise<void> {
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const kills: Array<NodeJS.Signals | undefined> = [];
+  let resolveExit!: (code: number) => void;
+  const exited = new Promise<number>((resolve) => { resolveExit = resolve; });
+  const stubProc: IHostProcess = {
+    _serviceBrand: undefined,
+    pid: 99999,
+    exitCode: null,
+    stdin: new Writable({
+      write(chunk, _encoding, cb) {
+        const text = chunk.toString('utf8');
+        for (const line of text.split('\n')) {
+          if (!line.trim()) continue;
+          const msg = JSON.parse(line) as { id?: number; method?: string };
+          if (msg.method === 'initialize' && msg.id !== undefined) {
+            stdout.write(`${JSON.stringify({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                protocolVersion: '2025-03-26',
+                capabilities: {},
+                serverInfo: { name: 'stub', version: '1.0.0' },
+              },
+            })}\n`);
+          }
+        }
+        cb();
+      },
+    }),
+    stdout,
+    stderr,
+    wait: () => exited,
+    kill: async (signal) => {
+      kills.push(signal);
+      if (signal === 'SIGKILL') {
+        resolveExit(137);
+        stdout.end();
+        stderr.end();
+      }
+    },
+    dispose: () => {
+      stdout.destroy();
+      stderr.destroy();
+    },
+  };
+  const stubProcessService: IHostProcessService = {
+    _serviceBrand: undefined,
+    spawn: async () => stubProc,
+  };
+  const runtime = Object.assign(
+    new FakeRuntime(
+      { workspaceId: 'workspace', runtimeId: 'local', generation: 'test' },
+      { capabilities: ['process'], pathClass: hostProcessPathClass, environment: { osKind: 'Linux' } },
+    ),
+    { process: stubProcessService },
+  );
+  const client = new StdioMcpClient(
+    { transport: 'stdio', command: 'stub' },
+    {
+      runtimeResolver: {
+        _serviceBrand: undefined,
+        inspect: () => runtime,
+        acquire: () => ({ runtime, track: (resource) => resource, dispose: () => {} }),
+      },
+      workspaceId: 'workspace',
+      runtimeId: 'local',
+      defaultCwd: process.cwd(),
+    },
+  );
+  await client.connect();
+  await client.close();
+  expect(kills).toEqual(['SIGTERM', 'SIGKILL']);
+}
 
 describe('mergeStdioEnv', () => {
   it('defaults local MCP to the active home and preserves explicit remote choices', () => {

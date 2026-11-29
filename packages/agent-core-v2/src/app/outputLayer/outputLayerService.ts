@@ -26,7 +26,7 @@ import { IAppendLogStore } from '#/persistence/interface/appendLogStore';
 import { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
 import { IFileSystemStorageService } from '#/persistence/interface/storage';
 import { IOutputLayerService, type LlmCompleteRunOptions, type LlmCompleteUsageCallback } from './outputLayer';
-import { runLlmComplete, streamLlmComplete, type LlmCompleteDeps } from './llmComplete';
+import { normalizeOutputLayerErrorCode, runLlmComplete, streamLlmComplete, type LlmCompleteDeps } from './llmComplete';
 import { IPluginUsageService } from '#/app/pluginUsage/pluginUsage';
 import { ISessionIndex, type SessionSummary } from '#/app/sessionIndex/sessionIndex';
 import { IWorkspaceService } from '#/app/workspace/workspace';
@@ -173,7 +173,7 @@ export class OutputLayerService implements IOutputLayerService {
       yield { type: 'completed', text };
     } catch (error) {
       if (signal.aborted) yield { type: 'cancelled' };
-      else yield { type: 'failed', message: error instanceof Error ? error.message : String(error), code: (error as { code?: string } | null)?.code };
+      else yield { type: 'failed', message: error instanceof Error ? error.message : String(error), code: normalizeOutputLayerErrorCode(error) };
     }
   }
 }

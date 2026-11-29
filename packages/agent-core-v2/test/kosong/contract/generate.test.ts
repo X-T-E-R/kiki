@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { AdhocEndpointVault } from '#/session/adhocEndpoint/adhocEndpointVault';
 import { ToolCallIdNormalizer } from '#/agent/llmRequester/toolCallIdNormalizer';
 
-import { APIEmptyResponseError, ChatProviderError, isRetryableGenerateError, markProviderEventError } from '#/kosong/contract/errors';
+import { APIEmptyResponseError, APITimeoutError, ChatProviderError, isRetryableGenerateError, markProviderEventError } from '#/kosong/contract/errors';
 import { generate, readGenerateFailureFacts, readGenerateFailureUsage, type GenerateResult } from '#/kosong/contract/generate';
 import type { Message, StreamedMessagePart, ToolCall } from '#/kosong/contract/message';
 import type {
@@ -13,6 +13,8 @@ import type {
 } from '#/kosong/contract/provider';
 import type { Tool } from '#/kosong/contract/tool';
 import type { TokenUsage } from '#/kosong/contract/usage';
+import { guardSseLineLengthResponse } from '#/kosong/provider/bases/request-auth';
+import { OpenAILegacyChatProvider } from '#/kosong/provider/bases/openai/openai-legacy';
 
 const USAGE: TokenUsage = { inputOther: 10, output: 5, inputCacheRead: 2, inputCacheCreation: 1 };
 
@@ -508,7 +510,8 @@ describe('generate() per-turn intent passthrough', () => {
     await generate(provider, SYSTEM_PROMPT, NO_TOOLS, HISTORY, undefined, options);
 
     expect(generateSpy).toHaveBeenCalledTimes(1);
-    expect(generateSpy.mock.calls[0]?.[3]).toBe(options);
+    expect(generateSpy.mock.calls[0]?.[3]).toMatchObject(options);
+    expect(generateSpy.mock.calls[0]?.[3]?.signal).toBeInstanceOf(AbortSignal);
   });
 });
 
@@ -603,5 +606,124 @@ describe('endpoint credential ingress', () => {
     await expect(generate(createFakeProvider(cancelled).provider, SYSTEM_PROMPT, NO_TOOLS, HISTORY,
       { onMessagePart: (part) => { observed.push(part); } }, { signal: controller.signal, toolCallIngress: (call) => vault.scrub('parent', call) })).rejects.toThrow();
     expect(observed).toEqual([]);
+  });
+});
+
+describe('stream robustness boundaries (H1, H2, L1)', () => {
+  it('aborts stalled streams with a retryable APITimeoutError when no decoded model event arrives', async () => {
+    let cancelled = false;
+    const stalledStream: StreamedMessage = {
+      id: null,
+      usage: null,
+      finishReason: null,
+      rawFinishReason: null,
+      async *[Symbol.asyncIterator]() {
+        await new Promise<void>(() => {});
+      },
+      cancel() {
+        cancelled = true;
+      },
+    };
+    const { provider } = createFakeProvider(stalledStream);
+    const error = await generate(provider, SYSTEM_PROMPT, NO_TOOLS, HISTORY, undefined, {
+      streamIdleTimeoutMs: 40,
+    }).catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(APITimeoutError);
+    expect(isRetryableGenerateError(error)).toBe(true);
+    expect(cancelled).toBe(true);
+  });
+
+  it('rejects streamed tool-call arguments exceeding 16 MiB with ChatProviderError', async () => {
+    const chunk = 'a'.repeat(1024 * 1024);
+    const hugeStream: StreamedMessage = {
+      id: 'gen-huge',
+      usage: USAGE,
+      finishReason: 'tool_calls',
+      rawFinishReason: 'tool_calls',
+      async *[Symbol.asyncIterator]() {
+        yield { type: 'function', id: 'call_huge', name: 'Read', arguments: chunk, _streamIndex: 0 };
+        for (let i = 0; i < 16; i += 1) {
+          yield { type: 'tool_call_part', index: 0, argumentsPart: chunk };
+        }
+      },
+    };
+    const { provider } = createFakeProvider(hugeStream);
+    await expect(generate(provider, SYSTEM_PROMPT, NO_TOOLS, HISTORY)).rejects.toThrow(ChatProviderError);
+  });
+
+  it('rejects newline-less SSE lines exceeding the line byte cap', async () => {
+    const encoder = new TextEncoder();
+    const chunk = encoder.encode('x'.repeat(1024));
+    const response = new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(chunk);
+          controller.enqueue(chunk);
+          controller.close();
+        },
+      }),
+      { status: 200, headers: { 'content-type': 'text/event-stream' } },
+    );
+    const guarded = guardSseLineLengthResponse(response, 1500);
+    const reader = guarded.body!.getReader();
+    await expect(async () => {
+      while (!(await reader.read()).done) {}
+    }).rejects.toThrow(ChatProviderError);
+  });
+
+  it('aborts an OpenAI SSE keep-alive comment drip with retryable APITimeoutError', async () => {
+    const encoder = new TextEncoder();
+    let timer: ReturnType<typeof setInterval> | undefined;
+    vi.stubGlobal('fetch', async (_input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(': keep-alive\n\n'));
+          timer = setInterval(() => {
+            try {
+              controller.enqueue(encoder.encode(': keep-alive\n\n'));
+            } catch {
+              if (timer !== undefined) clearInterval(timer);
+            }
+          }, 15);
+          init?.signal?.addEventListener('abort', () => {
+            if (timer !== undefined) clearInterval(timer);
+            try {
+              controller.error(new DOMException('aborted', 'AbortError'));
+            } catch {}
+          }, { once: true });
+        },
+        cancel() {
+          if (timer !== undefined) clearInterval(timer);
+        },
+      });
+      return new Response(body, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    });
+    try {
+      const provider = new OpenAILegacyChatProvider({
+        model: 'gpt-test',
+        apiKey: 'test-key',
+        baseUrl: 'https://api.example.test/v1',
+      });
+      const error = await generate(provider, SYSTEM_PROMPT, NO_TOOLS, HISTORY, undefined, {
+        streamIdleTimeoutMs: 70,
+      }).catch((err: unknown) => err);
+      expect(error).toBeInstanceOf(APITimeoutError);
+      expect(isRetryableGenerateError(error)).toBe(true);
+    } finally {
+      if (timer !== undefined) clearInterval(timer);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('normalizes duplicate toolCallIds inside toolCallIngress even without scrub', async () => {
+    const stream = new FakeStreamedMessage([
+      { type: 'function', id: 'call_dup', name: 'Read', arguments: '{"a":1}', _streamIndex: 0 },
+      { type: 'function', id: 'call_dup', name: 'Read', arguments: '{"a":2}', _streamIndex: 1 },
+    ]);
+    const result = await generate(createFakeProvider(stream).provider, SYSTEM_PROMPT, NO_TOOLS, HISTORY);
+    expect(result.message.toolCalls.map((call) => call.id)).toEqual(['call_dup', 'call_dup__2']);
   });
 });

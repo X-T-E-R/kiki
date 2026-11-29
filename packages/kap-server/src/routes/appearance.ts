@@ -1,7 +1,8 @@
 import { lookup } from 'node:dns/promises';
 import { randomBytes } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { renameWithRetry } from '@kiki/kaos/atomic-fs';
 import https from 'node:https';
 import net, { type LookupFunction } from 'node:net';
 import { basename, dirname, join } from 'node:path';
@@ -451,7 +452,7 @@ async function installPack(themesDir: string, buffer: Buffer, replace: boolean):
   try {
     for (const file of files) await writeFile(join(staging, file.name), file.data);
     if (exists) await rm(target, { recursive: true, force: true });
-    await rename(staging, target);
+    await renameWithRetry(staging, target);
   } catch (error) {
     await rm(staging, { recursive: true, force: true });
     throw error;

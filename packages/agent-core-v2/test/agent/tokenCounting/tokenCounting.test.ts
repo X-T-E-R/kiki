@@ -5,7 +5,8 @@ import { IAgentStateService } from '#/agent/state/agentState';
 import { IAgentTokenCountingService } from '#/agent/tokenCounting/tokenCounting';
 import { TokenCountingMeasured, tokenCountingKey } from '#/agent/tokenCounting/tokenCountingOps';
 import { estimateTokensForMessages } from '#/kosong/contract/tokens';
-import type { TokenUsage } from '#/kosong/contract/usage';
+import { MAX_TOKEN_COUNT, sanitizeTokenCount, type TokenUsage } from '#/kosong/contract/usage';
+import { extractUsage } from '#/kosong/provider/bases/openai/openai-common';
 import { IAgentUsageService } from '#/agent/usage/usage';
 import { IWireService } from '#/wire/wire';
 
@@ -252,5 +253,49 @@ describe('Agent token counting', () => {
     expect(tokenCounting.statusSize()).toBe(
       Math.max(tokenCounting.get().size, tokenCounting.latestMeasured()),
     );
+  });
+
+  it('sanitizes NaN, negative, and infinite token counts in usage extraction and accounting', () => {
+    expect(sanitizeTokenCount(Number.NaN)).toBe(0);
+    expect(sanitizeTokenCount(-99999)).toBe(0);
+    expect(sanitizeTokenCount(Number.POSITIVE_INFINITY)).toBe(0);
+    expect(sanitizeTokenCount(1e12)).toBe(MAX_TOKEN_COUNT);
+    expect(sanitizeTokenCount(42.9)).toBe(42);
+
+    expect(
+      extractUsage({
+        prompt_tokens: -5,
+        completion_tokens: Number.POSITIVE_INFINITY,
+        cached_tokens: -99999,
+      }),
+    ).toEqual({
+      inputOther: 0,
+      output: 0,
+      inputCacheRead: 0,
+      inputCacheCreation: 0,
+    });
+
+    expect(
+      extractUsage({
+        prompt_tokens: 100,
+        completion_tokens: 20,
+        cached_tokens: 500,
+      }),
+    ).toEqual({
+      inputOther: 0,
+      output: 20,
+      inputCacheRead: 100,
+      inputCacheCreation: 0,
+    });
+
+    ctx.appendUserMessage([{ type: 'text', text: 'bad usage turn' }]);
+    const snapshot = context.get();
+    tokenCounting.measured(snapshot, [], {
+      inputOther: Number.NaN,
+      output: Number.POSITIVE_INFINITY,
+      inputCacheRead: -50,
+      inputCacheCreation: 10,
+    });
+    expect(tokenCounting.latestMeasured()).toBe(10);
   });
 });

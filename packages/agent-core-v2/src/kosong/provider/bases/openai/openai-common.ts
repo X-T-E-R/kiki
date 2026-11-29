@@ -28,7 +28,7 @@ import { extractText } from '#/kosong/contract/message';
 import type { ContentPart, Message } from '#/kosong/contract/message';
 import type { FinishReason } from '#/kosong/contract/provider';
 import type { Tool } from '#/kosong/contract/tool';
-import type { TokenUsage } from '#/kosong/contract/usage';
+import { sanitizeTokenCount, type TokenUsage } from '#/kosong/contract/usage';
 
 export function applyMissingProperties(
   target: Record<string, unknown>,
@@ -213,23 +213,24 @@ export function extractUsage(usage: unknown): TokenUsage | null {
     return null;
   }
   const u = usage as Record<string, unknown>;
-  const promptTokens = typeof u['prompt_tokens'] === 'number' ? u['prompt_tokens'] : 0;
-  const completionTokens = typeof u['completion_tokens'] === 'number' ? u['completion_tokens'] : 0;
+  const promptTokens = sanitizeTokenCount(u['prompt_tokens']);
+  const completionTokens = sanitizeTokenCount(u['completion_tokens']);
 
-  let cached = 0;
+  let rawCached: unknown = 0;
   if (typeof u['cached_tokens'] === 'number') {
-    cached = u['cached_tokens'];
+    rawCached = u['cached_tokens'];
   } else if (
     typeof u['prompt_tokens_details'] === 'object' &&
     u['prompt_tokens_details'] !== null
   ) {
     const details = u['prompt_tokens_details'] as Record<string, unknown>;
     if (typeof details['cached_tokens'] === 'number') {
-      cached = details['cached_tokens'];
+      rawCached = details['cached_tokens'];
     }
   } else if (typeof u['prompt_cache_hit_tokens'] === 'number') {
-    cached = u['prompt_cache_hit_tokens'];
+    rawCached = u['prompt_cache_hit_tokens'];
   }
+  const cached = Math.min(sanitizeTokenCount(rawCached), promptTokens);
 
   return {
     inputOther: promptTokens - cached,
