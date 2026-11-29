@@ -20,6 +20,7 @@ import {
   type SubagentGroup,
   type ToolGroup,
 } from './grouping';
+import { projectSendMessage } from './messageView';
 import { originFromRecord } from './transcript/classify';
 import { splitSystemReminders, type AssistantBlock, type Block, type QuestionBlock, type ShellBlock, type SubagentBlock, type SystemBlock, type ThinkingBlock, type ToolBlock, type UserBlock } from './transcript';
 
@@ -943,5 +944,75 @@ describe('folding the live turn, subagents, images and ends (FOLDING.md)', () =>
     expect(fold.members).toHaveLength(4);
     expect(fold.turnIds).toEqual(['t1', 't2']);
     expect(latestTurnId([fold])).toBe('t2');
+  });
+
+  it('keeps outbound ThreadSend standalone while folding settled non-handoff SendMessage into HistoryFold', () => {
+    const peerSend = inTurn(tool('ThreadSend', 'done', {
+      id: 'ts-peer',
+      args: { thread: { session_id: 'sess-mac' }, content: 'check entitlements' },
+    }), 't1');
+    const roomSend = inTurn(tool('ThreadSend', 'done', {
+      id: 'ts-room',
+      args: { room: 'release-070', content: '@ops smoke green' },
+    }), 't1');
+    const callToolSend = inTurn(tool('CallTool', 'done', {
+      id: 'ts-calltool',
+      args: { name: 'ThreadSend', arguments: { room: 'release-070', content: 'ping' } },
+    }), 't1');
+    const settledSendMsg = projectSendMessage(inTurn(tool('SendMessage', 'done', {
+      id: 'raw-sm-ok',
+      durationMs: 250,
+      args: { text: 'Synced to Feishu' },
+      output: JSON.stringify({ message_id: 'msg-ok', delivered_to: ['feishu'] }),
+    }), 't1'))!;
+    const failedSendMsg = projectSendMessage(inTurn(tool('SendMessage', 'error', {
+      id: 'raw-sm-fail',
+      args: { text: 'Retry webhook' },
+      output: JSON.stringify({ message_id: 'msg-fail', delivered_to: [], delivery: 'undeliverable', error: 'Webhook timeout' }),
+    }), 't1'))!;
+    const handoffSendMsg = projectSendMessage(inTurn(tool('SendMessage', 'done', {
+      id: 'raw-sm-handoff',
+      args: { to: '@豆豆', text: 'Draft changelog' },
+      output: JSON.stringify({
+        message_id: 'msg-handoff',
+        delivered_to: ['dou-dou'],
+        handoff: { target_persona_id: 'dou-dou', target_session_id: 'sess-dou', target_name: '豆豆', message_id: 'h1' },
+      }),
+    }), 't1'))!;
+
+    expect(isReadStep(peerSend)).toBe(false);
+    expect(isReadStep(callToolSend)).toBe(false);
+
+    const turnBlocks: Block[] = [
+      inTurn(text('user'), 't1'),
+      inTurn(read('/w/a.ts'), 't1'),
+      inTurn(read('/w/b.ts'), 't1'),
+      inTurn(read('/w/c.ts'), 't1'),
+      peerSend,
+      inTurn(read('/w/d.ts'), 't1'),
+      inTurn(shell(), 't1'),
+      roomSend,
+      settledSendMsg,
+      failedSendMsg,
+      handoffSendMsg,
+      inTurn(text('assistant'), 't1'),
+    ];
+    const grouped = groupBlocks(turnBlocks);
+    const folded = foldHistory(grouped, 't2', { foldSingleProcess: true });
+    expect(folded.map((n) => (n.kind === 'tool' || n.kind === 'message' ? `${n.kind}:${n.id}` : n.kind))).toEqual([
+      'user',
+      'history-fold',
+      'tool:ts-peer',
+      'history-fold',
+      'tool:ts-room',
+      'history-fold',
+      `message:${failedSendMsg.id}`,
+      `message:${handoffSendMsg.id}`,
+      'assistant',
+    ]);
+    const sendFold = folded[5] as HistoryFold;
+    expect(sendFold.steps).toBe(1);
+    expect(sendFold.durationMs).toBe(250);
+    expect(sendFold.members.map((m) => m.kind)).toEqual(['message']);
   });
 });

@@ -55,6 +55,49 @@ export function userMessageSource(
   return undefined;
 }
 
+/**
+ * True when a `UserBlock` arrived from another thread, bridged space, agent,
+ * or room rather than being typed by the human user in this conversation.
+ */
+export function isInboundCommUserBlock(
+  block: Pick<UserBlock, 'agentMessage' | 'peerThread' | 'bridgedPeer' | 'roomMessage' | 'sourceOrigin'>,
+): boolean {
+  const originKind =
+    typeof block.sourceOrigin === 'object' && block.sourceOrigin !== null
+      ? (block.sourceOrigin as { kind?: unknown }).kind
+      : undefined;
+  return (
+    block.agentMessage !== undefined ||
+    block.peerThread !== undefined ||
+    block.bridgedPeer !== undefined ||
+    block.roomMessage !== undefined ||
+    originKind === 'room_message'
+  );
+}
+
+/**
+ * Strip a leading `来自 <sender>：` or `群聊 #room：` prefix when the row's
+ * own label already names the sender or room.
+ */
+export function stripLeadingPeerPrefix(text: string, hasExplicitSender: boolean, isRoom = false): string {
+  let out = text;
+  if (hasExplicitSender) out = out.replace(/^来自\s*[^：:\r\n]+[：:]\s*/u, '');
+  if (isRoom) out = out.replace(/^(?:群聊|房间|Room)\s+#?[^\s：:\r\n]+[：:]\s*/iu, '');
+  return out;
+}
+
+/**
+ * Flatten a Markdown body into a clean single-line collapsed preview without
+ * raw inline backticks or bold markers; expanded views still render verbatim Markdown.
+ */
+export function inlinePlainPreview(text: string): string {
+  return text
+    .replace(/`([^`\r\n]+)`/g, '$1')
+    .replace(/\*\*([^*\r\n]+)\*\*/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 /** The envelope this block's own text opens with, once metadata and text shape agree on it. */
 function envelopeOf(
   block: Pick<UserBlock, 'text' | 'agentMessage' | 'peerThread' | 'bridgedPeer' | 'branchFold'>,

@@ -17,6 +17,7 @@ import { normalizeTurnId } from '../../lib/timelineLocate';
 import { useTimelineNavigation } from '../../lib/useTimelineNavigation';
 import { useGuardedNavigate } from '../dirtyGuard';
 import { DisclosureChevron, Icon } from '../icons';
+import { Markdown } from '../Markdown';
 import { useMediaPreview } from '../mediaPreviewContext';
 import type { SemanticContext, SemanticLink, SemanticTone, ToolSemantics } from '../toolSemantics';
 import { useRoomRefDirectory } from '../../lib/roomRefs';
@@ -273,9 +274,28 @@ export function SemanticBody({
         <p data-tool-preview-notice className="text-[12px] whitespace-pre-wrap text-ink-faint">{semantics.previewNotice}</p>
       ) : null}
       {semantics.preview !== undefined ? (
-        <pre data-tool-semantic-preview className="max-h-[32rem] overflow-y-auto rounded-md bg-panel px-3 py-2 font-mono text-[12px] leading-relaxed break-words whitespace-pre-wrap text-ink-soft">
-          {semantics.preview}
-        </pre>
+        semantics.previewMarkdown === true ? (
+          <div data-tool-semantic-preview className="kiki-prose max-h-[32rem] overflow-y-auto text-[13px] leading-[1.6] text-ink-soft [overflow-wrap:anywhere]">
+            <Markdown mode="static" text={semantics.preview} />
+          </div>
+        ) : (
+          <pre data-tool-semantic-preview className="max-h-[32rem] overflow-y-auto rounded-md bg-panel px-3 py-2 font-mono text-[12px] leading-relaxed break-words whitespace-pre-wrap text-ink-soft">
+            {semantics.preview}
+          </pre>
+        )
+      ) : null}
+      {semantics.previewMarkdown === true && semantics.link !== undefined ? (
+        <div>
+          <button
+            type="button"
+            data-tool-semantic-open={semantics.link.kind}
+            onClick={() => { follow(semantics.link!); }}
+            className="inline-flex min-h-7 -ml-1.5 items-center gap-1 rounded-md px-1.5 text-[12px] font-normal text-ink-soft transition-colors hover:bg-ink/[0.04] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink"
+          >
+            <span>{semantics.link.label}</span>
+            <Icon name="arrowUpRight" size={12} />
+          </button>
+        </div>
       ) : null}
       <div>
         <button

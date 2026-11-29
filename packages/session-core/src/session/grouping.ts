@@ -17,7 +17,7 @@ import { extractToolOutputMedia, toolResultMedia } from '../composer/media';
 import type { AgentForest, AgentStatus } from './agentTree';
 import { mergeTaskNotifications } from './transcript/project';
 import { buildNoticePlacementContext, classifyNoticePlacement, type NoticePlacementContext } from './transcript/timelinePlacement';
-import type { Block, ShellBlock, SubagentBlock, SystemBlock, ThinkingBlock, ToolBlock } from './transcript';
+import type { Block, MessageBlock, ShellBlock, SubagentBlock, SystemBlock, ThinkingBlock, ToolBlock } from './transcript';
 
 export interface ToolGroup {
   readonly kind: 'tool-group';
@@ -246,6 +246,40 @@ function subagentFailed(
   return error !== undefined && error !== '';
 }
 
+/**
+ * Outbound cross-thread or room sends (`ThreadSend`) stay visible as calm
+ * standalone communication rows rather than folding into `HistoryFold` or
+ * `ActivitySummary`.
+ */
+export function isStandaloneCommTool(block: ToolBlock): boolean {
+  if (block.toolCallId.startsWith('external:')) return false;
+  if (block.name === 'ThreadSend') return true;
+  if (block.name === 'CallTool' && typeof block.args === 'object' && block.args !== null) {
+    return (block.args as Record<string, unknown>)['name'] === 'ThreadSend';
+  }
+  return false;
+}
+
+/**
+ * Settled non-handoff `SendMessage` receipts fold into `HistoryFold` (`已处理`)
+ * in Process View while keeping failed or unconfirmed deliveries visible.
+ */
+export function isFoldableSendMessage(node: {
+  readonly kind: string;
+  readonly origin?: string;
+  readonly status?: string;
+  readonly handoff?: unknown;
+  readonly channels?: readonly { readonly status: string }[];
+}): node is MessageBlock {
+  return (
+    node.kind === 'message' &&
+    node.origin === 'send_message' &&
+    node.handoff === undefined &&
+    (node.status === 'sent' || node.status === 'cancelled') &&
+    !(node.channels?.some((channel) => channel.status === 'failed' || channel.status === 'unknown') === true)
+  );
+}
+
 function foldable(
   node: Row,
   forest?: AgentForest,
@@ -266,7 +300,9 @@ function foldable(
     case 'tool-group':
       return !groupHasRunning(node);
     case 'tool':
-      return node.status !== 'running';
+      return !isStandaloneCommTool(node) && node.status !== 'running';
+    case 'message':
+      return isFoldableSendMessage(node);
     case 'shell':
       return node.done;
     case 'thinking':
@@ -342,6 +378,9 @@ function buildFold(
     } else if (node.kind === 'tool') {
       steps += 1;
       addDuration(node);
+    } else if (node.kind === 'message') {
+      steps += 1;
+      if (node.sourceTool !== undefined) addDuration(node.sourceTool);
     } else if (node.kind === 'shell') {
       steps += 1;
     } else if (node.kind === 'thinking') {
@@ -469,7 +508,9 @@ export function readSubagentEndings(
   for (let i = 0; i < mergedLength; i += 1) {
     const mid = merged[i]!;
     const isBreaker =
-      mid.kind === 'user' || mid.kind === 'assistant' || mid.kind === 'message' || mid.kind === 'question' || mid.kind === 'approval' ||
+      mid.kind === 'user' || mid.kind === 'assistant' ||
+      (mid.kind === 'message' && !isFoldableSendMessage(mid)) ||
+      mid.kind === 'question' || mid.kind === 'approval' ||
       (mid.kind === 'notice' && classifyNoticePlacement(mid, noticeContext) !== 'foldable');
     breakerPrefix[i + 1] = breakerPrefix[i]! + (isBreaker ? 1 : 0);
     const midTurn = mid.kind === 'history-fold' ? normTurn(mid.turnId) : normTurn(foldTurnId(mid));
@@ -838,14 +879,15 @@ export function foldHistory(
     node.kind === 'thinking' ||
     node.kind === 'tool' ||
     node.kind === 'tool-group' ||
-    node.kind === 'subagent';
+    node.kind === 'subagent' ||
+    (node.kind === 'message' && isFoldableSendMessage(node));
   const out: DisplayNode[] = [];
   let run: Row[] = [];
   let runTurn: string | undefined;
   const flush = () => {
     const shouldFold =
       run.length >= HISTORY_FOLD_MIN ||
-      run.some((node) => node.kind === 'shell') ||
+      run.some((node) => node.kind === 'shell' || (node.kind === 'message' && isFoldableSendMessage(node))) ||
       (run.length === 1 && isInternalHarnessBoilerplate(run[0]!)) ||
       (foldSingleProcess && run.length === 1 && isSingleFoldableProcess(run[0]!));
     if (shouldFold) out.push(buildFold(run, runTurn, forest, latestCardIdByAgent));
@@ -1013,7 +1055,7 @@ export function stepObject(block: ToolBlock): StepObject {
 
 /** A pure read: a settled tool call that only looks at the world. */
 export function isReadStep(block: Block): block is ToolBlock {
-  if (block.kind !== 'tool') return false;
+  if (block.kind !== 'tool' || isStandaloneCommTool(block)) return false;
   // An image the agent looked at is its own row (see `MediaRun`), not a read.
   return READ_VERBS.has(stepObject(block).verb) && !isMediaTool(block);
 }

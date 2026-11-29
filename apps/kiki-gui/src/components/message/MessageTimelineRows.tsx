@@ -14,7 +14,9 @@ import { lazyComponent } from '../../lib/lazyComponent';
 import { useI18n } from '../../i18n';
 import { plainFailure } from '../agent-panel/failureText';
 import { LifeMark } from '../LifeMark';
-import { DisclosureChevron, Icon, Spinner } from '../icons';
+import { DisclosureChevron, Icon, Spinner, type IconName } from '../icons';
+import { Markdown } from '../Markdown';
+import { useFindReveal } from '../timeline/findReveal';
 import type { TimelineErrorAction } from '../timeline/TimelineErrorCallout';
 import { MESSAGE_FACE } from './MessageRow';
 
@@ -26,6 +28,7 @@ if (import.meta.env.MODE === 'test') {
   await TimelineErrorCallout.preload();
 }
 
+import { inlinePlainPreview } from './messageSource';
 import { activitySteps, isSilentActivity } from './messageTimeline';
 
 export { activitySteps, isSilentActivity } from './messageTimeline';
@@ -164,39 +167,119 @@ export function PresenceLine({ text, detail }: { readonly text: string; readonly
   );
 }
 
-/** A Bot-to-Bot handoff, identical on both sides: `小柚 → 豆豆：…`. */
+/**
+ * Calm single-line communication row on the `32px` message-view text axis:
+ * `24px` `MESSAGE_FACE` slot carrying a `14px` monochrome semantic icon, inline
+ * click-to-expand Markdown body along the `32px` hairline spine, and optional
+ * trailing target/source jump control.
+ */
 export function HandoffRow({
   from,
   to,
+  label,
   text,
+  icon = 'thread',
+  meta,
+  metaTone = 'plain',
+  sourceBlockId,
+  labelAttrs,
   onOpen,
   openLabel,
 }: {
-  readonly from: string;
-  readonly to: string;
+  readonly from?: string;
+  readonly to?: string;
+  readonly label?: ReactNode;
   readonly text: string;
+  readonly icon?: IconName;
+  readonly meta?: ReactNode;
+  readonly metaTone?: 'plain' | 'warn' | 'danger';
+  readonly sourceBlockId?: string;
+  readonly labelAttrs?: Record<string, string | undefined>;
   readonly onOpen?: () => void;
-  readonly openLabel: string;
+  readonly openLabel?: string;
 }) {
   const { t } = useI18n();
-  const line = t('message.handoff', { from, to, text: text.replace(/\s+/g, ' ').trim() });
+  const [open, setOpen] = useState(false);
+  useFindReveal(sourceBlockId ?? '', open, setOpen);
+  const preview = inlinePlainPreview(text);
+  const head = label ?? (from !== undefined && to !== undefined ? t('message.handoffHead', { from, to }) : (from ?? to ?? ''));
+  const plainSummary = typeof head === 'string'
+    ? (preview === '' ? head : `${head} · ${preview}`)
+    : preview;
+  const metaToneClass = metaTone === 'danger'
+    ? 'text-danger'
+    : metaTone === 'warn'
+      ? 'text-amber-ink'
+      : 'text-ink-faint';
   return (
-    <div data-message-handoff className="flex min-w-0 items-center gap-2">
-      <span className={`${MESSAGE_FACE} flex justify-center text-ink-faint`}><Icon name="thread" size={12} /></span>
-      {onOpen === undefined ? (
-        <span className="min-w-0 truncate text-[12.5px] text-ink-faint">{line}</span>
-      ) : (
+    <div data-message-handoff className="min-w-0">
+      <div className="flex min-w-0 items-center gap-2">
+        <span aria-hidden className={`${MESSAGE_FACE} flex items-center justify-center text-ink-faint`}>
+          <Icon name={icon} size={14} />
+        </span>
         <button
           type="button"
-          onClick={onOpen}
-          title={openLabel}
-          aria-label={`${line} — ${openLabel}`}
-          className="-ml-1.5 flex min-h-7 min-w-0 items-center gap-1 rounded-md px-1.5 text-left text-[12.5px] text-ink-faint transition-colors hover:bg-ink/[0.04] hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+          data-comm-toggle
+          aria-expanded={open}
+          title={plainSummary}
+          onClick={() => { setOpen((value) => !value); }}
+          className="group/comm -ml-1.5 flex min-h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md px-1.5 text-left text-[12.5px] text-ink-faint transition-colors duration-[var(--kiki-motion-quick)] hover:bg-ink/[0.04] hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
         >
-          <span className="min-w-0 truncate">{line}</span>
-          <Icon name="chevron" size={12} className="shrink-0" />
+          <span className="min-w-0 flex-1 truncate">
+            <span {...labelAttrs} className="text-ink-soft group-hover/comm:text-ink">{head}</span>
+            {preview !== '' ? (
+              <>
+                <span aria-hidden className="text-ink-faint">{' · '}</span>
+                <span className="text-ink-faint">{preview}</span>
+              </>
+            ) : null}
+          </span>
+          {meta !== undefined ? (
+            <span className={`max-w-[38%] shrink-0 truncate text-[12px] tabular-nums ${metaToneClass}`}>{meta}</span>
+          ) : null}
+          <DisclosureChevron
+            open={open}
+            className={`shrink-0 text-ink-faint ${open ? '' : 'opacity-0 group-hover/comm:opacity-100 group-focus-visible/comm:opacity-100'}`}
+          />
         </button>
-      )}
+        {onOpen !== undefined ? (
+          <button
+            type="button"
+            data-comm-open
+            onClick={onOpen}
+            title={openLabel}
+            aria-label={openLabel}
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-ink-faint transition-colors hover:bg-ink/[0.05] hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+          >
+            <Icon name="arrowUpRight" size={12} />
+          </button>
+        ) : null}
+      </div>
+      {open ? (
+        <div data-comm-body className="mt-1 ml-8 min-w-0 max-sm:ml-7">
+          <div className="space-y-1.5 border-l border-hairline pl-[17px] max-sm:pl-3">
+            {text.trim() !== '' ? (
+              <div
+                data-source-block-id={sourceBlockId}
+                className="kiki-prose text-[13px] leading-[1.6] text-ink-soft [overflow-wrap:anywhere]"
+              >
+                <Markdown mode="static" text={text} />
+              </div>
+            ) : null}
+            {onOpen !== undefined && openLabel !== undefined ? (
+              <button
+                type="button"
+                data-comm-open-inline
+                onClick={onOpen}
+                className="inline-flex min-h-7 -ml-1.5 items-center gap-1 rounded-md px-1.5 text-[12px] font-normal text-ink-soft transition-colors hover:bg-ink/[0.04] hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+              >
+                <span>{openLabel}</span>
+                <Icon name="arrowUpRight" size={12} />
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

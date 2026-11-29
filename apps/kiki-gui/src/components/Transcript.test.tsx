@@ -2216,6 +2216,8 @@ describe('live and event chrome', () => {
       });
       expect(opened).toEqual(['agent-244']);
       expect(row.querySelector('[data-actions-open]')).toBeNull();
+      await act(async () => { click(row.querySelector('[data-activity-toggle]')!); });
+      expect(row.querySelector('[data-actions-open]')).toBeNull();
       await act(async () => { click(row.querySelector('[data-source-block-id="user-agent-open-tap"]')!); });
       expect(row.querySelector('[data-actions-open]')).not.toBeNull();
       expect(opened).toEqual(['agent-244']);
@@ -2253,6 +2255,12 @@ describe('live and event chrome', () => {
     },
   ])('projects bubble envelope ($label)', async ({ block, expectedBody, excluded, sender, peer, noSender }) => {
     const container = await renderTranscript([block]);
+    const toggle = container.querySelector<HTMLElement>('[data-activity-toggle]');
+    if (toggle !== null) {
+      expect(container.querySelector('.bg-bubble-user')).toBeNull();
+      expect(container.querySelector('[data-activity-detail]')?.textContent).toBe(expectedBody);
+      await act(async () => { click(toggle); });
+    }
     expect(container.querySelector(`[data-source-block-id="${block.id}"]`)?.textContent).toBe(expectedBody);
     if (excluded) expect(container.textContent).not.toContain(excluded);
     if (sender) {
@@ -2341,8 +2349,10 @@ describe('live and event chrome', () => {
       ],
       { disabled: false, onEditMessage: () => undefined, onRegenerate: () => undefined, onFork: () => undefined },
     );
-    expect(container.querySelector('[data-source-block-id="user-thread-edit-1"]')?.textContent).toBe(body);
+    expect(container.querySelector('[data-activity-detail]')?.textContent).toBe(body);
     const row = container.querySelector('[data-block-id="user-thread-edit-1"]')!;
+    await act(async () => { click(row.querySelector('[data-activity-toggle]')!); });
+    expect(container.querySelector('[data-source-block-id="user-thread-edit-1"]')?.textContent).toBe(body);
     await act(async () => {
       flushSync(() => {
         click(row.querySelector('[data-row-action="edit"]')!);

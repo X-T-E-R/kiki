@@ -15,6 +15,7 @@ import {
 } from '@kiki/session-core/session';
 
 import type { PersonaAvatarData } from '../persona/PersonaAvatar';
+import { isInboundCommUserBlock } from './messageSource';
 
 function turnOf(block: Block): string | undefined {
   if (block.kind === 'subagent') return block.parentTurnId;
@@ -50,9 +51,9 @@ export function isHandoffMessage(block: MessageBlock): boolean {
   return block.handoff !== undefined;
 }
 
-/** An inbound message another Bot sent into this session. */
+/** An inbound message another thread, room, bridged space, or agent sent into this session. */
 export function isInboundHandoff(block: UserBlock): boolean {
-  return block.peerThread?.personaId !== undefined || block.peerThread?.senderName !== undefined;
+  return isInboundCommUserBlock(block);
 }
 
 export function buildMessageNodes(

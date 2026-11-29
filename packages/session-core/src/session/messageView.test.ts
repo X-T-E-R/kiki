@@ -683,4 +683,46 @@ describe('message view', () => {
     expect(greeting.turnId).toBeUndefined();
     expect(greeting.sourceTool).toBeUndefined();
   });
+
+  it('surfaces roomMessage and outbound ThreadSend as standalone rows in Message View while keeping SendMessage as pure speech', () => {
+    const human: UserBlock = { kind: 'user', id: 'u1', text: '同步群聊', createdAt: '2026-01-01T00:00:00Z', turnId: 't1' };
+    const r1 = tool({ id: 'r1', toolCallId: 'r1', name: 'Read', turnId: 't1', durationMs: 100 });
+    const threadSend = tool({
+      id: 'ts1',
+      toolCallId: 'ts1',
+      name: 'ThreadSend',
+      turnId: 't1',
+      args: { room: 'release-070', content: '@ops smoke green' },
+    });
+    const r2 = tool({ id: 'r2', toolCallId: 'r2', name: 'Bash', turnId: 't1', durationMs: 200 });
+    const sendMsg = projectSendMessage(tool({
+      id: 'sm1',
+      toolCallId: 'sm1',
+      name: 'SendMessage',
+      turnId: 't1',
+      args: { text: '已经同步好啦' },
+      output: JSON.stringify({ message_id: 'm1', delivered_to: ['feishu'] }),
+    }))!;
+    const roomInbound: UserBlock = {
+      kind: 'user',
+      id: 'u-room',
+      text: '@小柚 收到',
+      createdAt: '2026-01-01T00:01:00Z',
+      turnId: 't2',
+      sourceOrigin: { kind: 'room_message', roomId: 'release-070' },
+      roomMessage: { roomId: 'release-070', messageId: 'rm-1', targeted: true },
+    };
+
+    const view = projectMessageView([human, r1, threadSend, r2, sendMsg, roomInbound], {
+      completedTurnIds: ['t1', 't2'],
+    });
+    expect(view.map((n) => (n.kind === 'tool' || n.kind === 'user' || n.kind === 'message' ? `${n.kind}:${n.id}` : n.kind))).toEqual([
+      'user:u1',
+      'activity-summary',
+      'tool:ts1',
+      'activity-summary',
+      'message:sm1',
+      'user:u-room',
+    ]);
+  });
 });
