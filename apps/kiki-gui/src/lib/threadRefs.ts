@@ -168,6 +168,7 @@ function subscribeSharedThreadStore(client: QueryClient | undefined, listener: (
   const store = sharedThreadStoreFor(client);
   store.listeners.add(listener);
   if (store.unsubscribe === undefined) {
+    store.snapshot = undefined;
     for (const query of client.getQueryCache().getAll()) {
       if (isThreadRefQuery(query.queryKey)) {
         store.seenCounts.set(query, query.state.dataUpdateCount);
@@ -205,6 +206,9 @@ function subscribeSharedThreadStore(client: QueryClient | undefined, listener: (
 function readSharedThreadSnapshot(client: QueryClient | undefined): { sessions: Map<string, Session>; workspaces: Map<string, ThreadRefWorkspace> } {
   if (client === undefined) return EMPTY_THREAD_SNAPSHOT;
   const store = sharedThreadStoreFor(client);
+  if (store.unsubscribe === undefined) {
+    return snapshotOf(client);
+  }
   if (store.snapshot === undefined) store.snapshot = snapshotOf(client);
   return store.snapshot;
 }
@@ -283,19 +287,20 @@ export function useThreadRefDirectory(
   const placePool = useOptionalPlaceClientPool();
   const currentConnectionId = connection?.connectionId ?? undefined;
   const currentSpaceKey = connection?.spaceKey ?? 'main';
+  const active = ids.length > 0 || (refs !== undefined && refs.length > 0);
   const subscribe = useCallback(
-    (listener: () => void) => subscribeSharedThreadStore(client, listener),
-    [client],
+    (listener: () => void) => (active ? subscribeSharedThreadStore(client, listener) : noopSubscribe()),
+    [active, client],
   );
   const getVersion = useCallback(
-    () => (client === undefined ? 0 : sharedThreadStoreFor(client).version),
-    [client],
+    () => (!active || client === undefined ? 0 : sharedThreadStoreFor(client).version),
+    [active, client],
   );
   const version = useSyncExternalStore(subscribe, getVersion, () => 0);
   const snapshot = useMemo(() => {
     void version;
-    return readSharedThreadSnapshot(client);
-  }, [client, version]);
+    return active ? readSharedThreadSnapshot(client) : EMPTY_THREAD_SNAPSHOT;
+  }, [active, client, version]);
   const knownHostId = client?.getQueryData<string>(['thread-host-id']);
   const sourceMatches = sourceHostId === undefined || sourceHostId === knownHostId;
   const remoteRefTargets = useMemo(() => {
@@ -379,11 +384,12 @@ export function useThreadRefDirectory(
           isRemote: false,
         };
       }
-      const localSession = snapshot.sessions.get(sessionId);
+      const currentSnapshot = active ? snapshot : readSharedThreadSnapshot(client);
+      const localSession = currentSnapshot.sessions.get(sessionId);
       if (localSession !== undefined) {
         return {
           session: localSession,
-          workspace: snapshot.workspaces.get(localSession.workspace_id),
+          workspace: currentSnapshot.workspaces.get(localSession.workspace_id),
           hostId: knownHostId,
           isRemote: false,
         };
@@ -422,5 +428,5 @@ export function useThreadRefDirectory(
         });
       },
     };
-  }, [client, placePool, snapshot, knownHostId, currentConnectionId, currentSpaceKey, version]);
+  }, [active, client, placePool, snapshot, knownHostId, currentConnectionId, currentSpaceKey, version]);
 }

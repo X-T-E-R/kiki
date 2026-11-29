@@ -140,7 +140,7 @@ import { useSessionSearch, type SessionSearchState } from '../lib/sessionSearch'
 import { SESSION_SEARCH_EVENT } from '../lib/sidebarSearch';
 import { lifeOf, type LifeState } from '../lib/motion';
 import { nestConversationItems, sessionRelationOf, type ConversationTreeNode, type SessionRelation } from '../lib/sessionThreads';
-import { readTopLevelThreads, writeTopLevelThreads } from '../lib/threadDisplayMemory';
+import { readTopLevelThreads } from '../lib/threadDisplayMemory';
 import { pushToast, runToastAction } from '../lib/toasts';
 import { sanitizeDisplayTitle, useThreadTitleResolver } from '../lib/threadTitles';
 import { readWorkspaceGroupMemory, writeWorkspaceGroupMemory } from '../lib/sidebarGroupMemory';
@@ -183,7 +183,7 @@ import { isSubagentSession, ROOM_MAX_MEMBERS, useThreadCommsEnabled } from './ro
 import { WorktreeArchiveDialog } from './WorktreeArchiveDialog';
 import { WorktreeMark } from './WorktreeMark';
 import { ThreadTitle } from './ThreadTitle';
-import { RequestGovernanceBadge } from './RequestGovernanceView';
+import { RequestGovernanceBadge } from './RequestGovernanceBadge';
 import {
   listPinnableRailPluginCandidates,
   resolvePluginLocalizedText,
@@ -1590,15 +1590,6 @@ export function Sidebar({
     setPendingArchives(new Set());
     setArchiveErrors(new Map());
   }, [scopeId]);
-
-  const toggleThreadDisplay = (id: string) => {
-    const next = new Set(topLevelThreads);
-    if (next.has(id)) next.delete(id);
-    else next.add(id);
-    writeTopLevelThreads(scopeId, next);
-    setTopLevelThreads(next);
-    setMenu(null);
-  };
 
   // Bot homes and room member sessions never arrive here: the caller filters
   // them out (they keep their own addresses — a Bot row, the room's row),
@@ -4747,8 +4738,6 @@ export function Sidebar({
           copyLinkHref={menuItem.href}
           isRemote={menuItem.isRemote === true}
           title={resolveTitle(sessionLabel(menuItem.session, untitled))}
-          topLevel={sidebarGroupsEnabled ? undefined : topLevelThreads.has(menuItem.id)}
-          onToggleThreadDisplay={sidebarGroupsEnabled ? undefined : () => { toggleThreadDisplay(menuItem.id); }}
           extraTopEntries={sidebarGroupsEnabled && groupedSessionKeyToGroupId.has(menuItem.key) && menuItem.session.archived !== true
             ? [{
                 key: 'detach-group',

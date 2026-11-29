@@ -21,6 +21,7 @@ import { NotificationService, type NativeNotificationHandle } from '#/main/notif
 import {
   createElectronUpdaterAdapter,
   normalizeHttpsUpdaterFeedBaseUrl,
+  normalizeUpdaterFeedOverrideUrl,
   PrefsAndUpdateService,
   readDesktopBuildReceiptUpdaterMeta,
   readDesktopSpaceToml,
@@ -29,12 +30,13 @@ import {
   resolveDesktopUpdaterConfig,
   type AutoUpdaterDriver,
 } from '#/main/prefsAndUpdateService';
-import { createIpcHandlers } from '#/main/registerIpc';
+import { createIpcHandlers, isAuthorizedIpcSender, registerDesktopIpc } from '#/main/registerIpc';
 import { SpaceCatalog } from '#/main/spaceCatalog';
 import { combineSpaceAttentionTotal, OVERLAY_SIZE, renderPendingBadgeRgba } from '#/main/spaceBadge';
 import { parseSubscribeIntent, SubscribeIntentQueue } from '#/main/subscribeIntent';
 import {
   isAllowedRendererPermission,
+  isAllowedSubframeNavigation,
   mergeHostResolverRules,
   mergeProxyBypassList,
   WindowService,
@@ -1097,5 +1099,107 @@ describe('save sink, notifications, prefs, updates, IPC Zod validation, and Elec
       '127.0.0.1',
       '[::1]',
     ]);
+  });
+
+  it('rescues multi-monitor bounds against the overlapping display regardless of display order and centers off-screen on primaryWorkArea', () => {
+    const laptop = { x: 0, y: 0, width: 1440, height: 875 };
+    const monitor4k = { x: 1440, y: 0, width: 3840, height: 2120 };
+    const savedOn4k = { x: 1600, y: 100, width: 2800, height: 1800, isMaximized: false, isFullScreen: false };
+
+    const laptopFirst = rescueWindowBounds(savedOn4k, [laptop, monitor4k], { width: 1440, height: 920 }, laptop);
+    expect(laptopFirst).toEqual(savedOn4k);
+
+    const monitorFirst = rescueWindowBounds(savedOn4k, [monitor4k, laptop], { width: 1440, height: 920 }, laptop);
+    expect(monitorFirst).toEqual(savedOn4k);
+
+    const offScreen = rescueWindowBounds(
+      { x: 9000, y: 9000, width: 1200, height: 800, isMaximized: false, isFullScreen: false },
+      [monitor4k, laptop],
+      { width: 1440, height: 920 },
+      laptop,
+    );
+    expect(offScreen).toEqual({
+      x: 120,
+      y: 38,
+      width: 1200,
+      height: 800,
+      isMaximized: false,
+      isFullScreen: false,
+    });
+  });
+
+  it('enforces IPC senderFrame/origin authorization, subframe URL policy, and HTTPS KIKI_UPDATE_FEED_URL normalization', async () => {
+    const mainFrame = { url: 'kiki-app://localhost/s/abc' };
+    const subframe = { url: 'kiki-app://localhost/s/abc' };
+    const untrustedFrame = { url: 'https://evil.example.test/' };
+    const win = { isDestroyed: () => false, webContents: { mainFrame } };
+
+    expect(isAuthorizedIpcSender({ senderFrame: mainFrame }, { expectedOrigin: 'kiki-app://localhost', getMainWindow: () => win })).toBe(true);
+    expect(isAuthorizedIpcSender({ senderFrame: subframe }, { expectedOrigin: 'kiki-app://localhost', getMainWindow: () => win })).toBe(false);
+    expect(isAuthorizedIpcSender({ senderFrame: untrustedFrame }, { expectedOrigin: 'kiki-app://localhost', getMainWindow: () => win })).toBe(false);
+    expect(isAuthorizedIpcSender({ senderFrame: mainFrame }, { expectedOrigin: 'kiki-app://localhost', getMainWindow: () => null })).toBe(false);
+
+    const registered = new Map<string, (event: unknown, payload: unknown) => unknown>();
+    registerDesktopIpc(
+      { handle: (channel, listener) => { registered.set(channel, listener); } },
+      {
+        daemon: {} as never,
+        windows: {} as never,
+        notifications: {} as never,
+        files: {} as never,
+        prefsAndUpdates: { supportsUpdates: () => true } as never,
+        subscribeQueue: {} as never,
+        spaces: {} as never,
+        spaceWindowMode: 'switch',
+        openLogDirectory: async () => undefined,
+      },
+      {
+        authorizeSender: (event) => isAuthorizedIpcSender(event, { expectedOrigin: 'kiki-app://localhost', getMainWindow: () => win }),
+      },
+    );
+    const handler = registered.get(IPC_CHANNELS.desktopSupportsUpdates)!;
+    expect(handler({ senderFrame: mainFrame }, undefined)).toBe(true);
+    expect(() => handler({ senderFrame: subframe }, undefined)).toThrow(/Unauthorized IPC sender/);
+
+    expect(isAllowedSubframeNavigation('https://example.com/page')).toBe(true);
+    expect(isAllowedSubframeNavigation('about:blank')).toBe(true);
+    expect(isAllowedSubframeNavigation('kiki-app://localhost/preview')).toBe(true);
+    expect(isAllowedSubframeNavigation('file:///etc/passwd')).toBe(false);
+    expect(isAllowedSubframeNavigation('javascript:alert(1)')).toBe(false);
+    expect(isAllowedSubframeNavigation('data:text/html,hi')).toBe(false);
+
+    expect(normalizeUpdaterFeedOverrideUrl('https://updates.example.com/feed/')).toBe('https://updates.example.com/feed');
+    expect(normalizeUpdaterFeedOverrideUrl('http://updates.example.com/feed')).toBeNull();
+    expect(normalizeUpdaterFeedOverrideUrl('http://127.0.0.1:4123/feed', { allowInsecureLoopback: false })).toBeNull();
+    expect(normalizeUpdaterFeedOverrideUrl('http://127.0.0.1:4123/feed/', { allowInsecureLoopback: true })).toBe('http://127.0.0.1:4123/feed');
+
+    const feedUrls: string[] = [];
+    const driver: AutoUpdaterDriver = {
+      autoDownload: true,
+      allowPrerelease: false,
+      channel: null,
+      setFeedURL: (opts) => { feedUrls.push(opts.url); },
+      checkForUpdates: async () => null,
+      downloadUpdate: async () => undefined,
+      quitAndInstall: () => undefined,
+    };
+    const rejectedAdapter = createElectronUpdaterAdapter({
+      autoUpdater: driver,
+      getCurrentVersion: () => '0.7.0',
+      distribution: 'github',
+      getEnvFeedUrlOverride: () => 'http://evil.example.com/feed',
+      allowInsecureLoopbackFeedOverride: false,
+    });
+    await expect(rejectedAdapter.checkForUpdate('stable')).rejects.toThrow(/Invalid KIKI_UPDATE_FEED_URL/);
+
+    const acceptedAdapter = createElectronUpdaterAdapter({
+      autoUpdater: driver,
+      getCurrentVersion: () => '0.7.0',
+      distribution: 'github',
+      getEnvFeedUrlOverride: () => 'https://updates.example.com/feed/',
+      allowInsecureLoopbackFeedOverride: false,
+    });
+    await acceptedAdapter.checkForUpdate('stable');
+    expect(feedUrls).toEqual(['https://updates.example.com/feed']);
   });
 });

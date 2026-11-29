@@ -427,4 +427,57 @@ describe('ThreadRefChip room menu', () => {
     });
     expect(unknownInfo?.hostId).toBeUndefined();
   });
+
+  it('does not poison the shared thread snapshot when an inactive lookup precedes cache population', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const fetchSession = vi.fn(async () => record());
+
+    function Probe({ ids }: { readonly ids: readonly string[] }) {
+      const dir = useThreadRefDirectory(ids, fetchSession);
+      const entry = dir.lookup(ID);
+      return (
+        <div
+          data-resolved-title={entry.session?.title ?? ''}
+          data-resolved-workspace={entry.workspace?.name ?? ''}
+        />
+      );
+    }
+
+    const container = document.createElement('div');
+    document.body.append(container);
+    containers.push(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    // 1. Inactive directory (ids = []) calls lookup() while cache is empty.
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <Probe ids={[]} />
+        </QueryClientProvider>,
+      );
+    });
+    expect(container.querySelector('[data-resolved-title]')?.getAttribute('data-resolved-title')).toBe('');
+
+    // 2. Cache populates after the inactive lookup (no subscription was active).
+    client.setQueryData(['sessions', false, undefined], {
+      pages: [{ items: [record()], has_more: false }],
+      pageParams: [undefined],
+    });
+    client.setQueryData(['workspaces', 'catalog'], {
+      items: [workspace],
+    });
+
+    // 3. Active consumer mounts: must read fresh cache immediately with zero network fetch.
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <Probe ids={[ID]} />
+        </QueryClientProvider>,
+      );
+    });
+    expect(container.querySelector('[data-resolved-title]')?.getAttribute('data-resolved-title')).toBe('Fix the flaky upload test');
+    expect(container.querySelector('[data-resolved-workspace]')?.getAttribute('data-resolved-workspace')).toBe('kiki');
+    expect(fetchSession).not.toHaveBeenCalled();
+  });
 });

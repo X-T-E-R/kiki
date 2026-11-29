@@ -966,14 +966,15 @@ function applyRoster(draft: DraftNode, entry: AgentRosterDescriptor, now: number
     const inactiveIsOlder = inactiveAt !== undefined && draft.statusStartedAt !== undefined && inactiveAt < draft.statusStartedAt;
     inactive = !inactiveIsOlder;
   }
+  const taskOpen = draft.taskId !== undefined && isActiveStatus(draft.status ?? 'unknown');
+  const taskEnded = draft.status === 'completed' || draft.status === 'failed' || draft.status === 'cancelled';
   const runtimeSubagentInactive =
     inactive &&
     status === 'idle' &&
     entry.statusSource === 'runtime' &&
+    entry.disposedAt === undefined &&
     draft.taskKind === 'subagent' &&
-    (inactiveAt !== undefined || draft.statusStartedAt === undefined);
-  const taskOpen = draft.taskId !== undefined && isActiveStatus(draft.status ?? 'unknown');
-  const taskEnded = draft.status === 'completed' || draft.status === 'failed' || draft.status === 'cancelled';
+    (taskEnded || inactiveAt !== undefined || draft.statusStartedAt === undefined);
   const idleSuppressed = inactive && (taskOpen || taskEnded) && !runtimeSubagentInactive;
   if (inactive && !idleSuppressed) {
     draft.status = status;

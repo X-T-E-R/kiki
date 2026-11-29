@@ -145,4 +145,31 @@ describe('usage query freshness', () => {
     expect(observer.getCurrentResult().data).toBe(2);
     off(); stop(); queries.clear();
   });
+
+  it('coalesces rapid usage.settled bursts for usage-v2 summaries without invalidating sessions', async () => {
+    const queries = new QueryClient();
+    const summaryKey = ['usage-v2', { range: 'today' }];
+    const sessionsKey = ['sessions', false, undefined];
+    queries.setQueryData(summaryKey, 0);
+    queries.setQueryData(sessionsKey, { pages: [] });
+    let count = 0;
+    const read = vi.fn(async () => ++count);
+    const observer = new QueryObserver(queries, { queryKey: summaryKey, queryFn: read, staleTime: Infinity });
+    const stop = observer.subscribe(() => {});
+    const event = source();
+    const off = subscribeUsageFreshness(event.klient, queries, { summaryCoalesceMs: 120 });
+
+    event.emit('session-a');
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+
+    for (let i = 0; i < 15; i += 1) {
+      event.emit(`session-${i}`);
+    }
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(queries.getQueryState(sessionsKey)?.isInvalidated).toBe(false);
+
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+    expect(queries.getQueryState(sessionsKey)?.isInvalidated).toBe(false);
+    off(); stop(); queries.clear();
+  });
 });

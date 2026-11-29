@@ -63,43 +63,78 @@ export function windowStateFilePath(userDataDir: string): string {
   return join(userDataDir, 'window-state.json');
 }
 
-function hasVisibleIntersection(
+function intersectionMetrics(
   bounds: { readonly x: number; readonly y: number; readonly width: number; readonly height: number },
   area: DisplayWorkArea,
-): boolean {
+): { readonly width: number; readonly height: number; readonly area: number } {
   const overlapLeft = Math.max(bounds.x, area.x);
   const overlapTop = Math.max(bounds.y, area.y);
   const overlapRight = Math.min(bounds.x + bounds.width, area.x + area.width);
   const overlapBottom = Math.min(bounds.y + bounds.height, area.y + area.height);
-  const overlapWidth = overlapRight - overlapLeft;
-  const overlapHeight = overlapBottom - overlapTop;
+  const width = Math.max(0, overlapRight - overlapLeft);
+  const height = Math.max(0, overlapBottom - overlapTop);
+  return { width, height, area: width * height };
+}
+
+function hasVisibleIntersection(
+  bounds: { readonly x: number; readonly y: number; readonly width: number; readonly height: number },
+  area: DisplayWorkArea,
+): boolean {
+  const overlap = intersectionMetrics(bounds, area);
   return (
-    overlapWidth >= Math.min(MIN_VISIBLE_OVERLAP_X, bounds.width) &&
-    overlapHeight >= Math.min(MIN_VISIBLE_OVERLAP_Y, bounds.height)
+    overlap.width >= Math.min(MIN_VISIBLE_OVERLAP_X, bounds.width) &&
+    overlap.height >= Math.min(MIN_VISIBLE_OVERLAP_Y, bounds.height)
   );
+}
+
+function clampSizeToWorkArea(
+  rawWidth: number,
+  rawHeight: number,
+  area: DisplayWorkArea | undefined,
+): { readonly width: number; readonly height: number } {
+  const maxWidth = area !== undefined ? Math.max(MIN_WINDOW_WIDTH, area.width) : rawWidth;
+  const maxHeight = area !== undefined ? Math.max(MIN_WINDOW_HEIGHT, area.height) : rawHeight;
+  return {
+    width: Math.min(Math.max(MIN_WINDOW_WIDTH, Math.trunc(rawWidth)), maxWidth),
+    height: Math.min(Math.max(MIN_WINDOW_HEIGHT, Math.trunc(rawHeight)), maxHeight),
+  };
 }
 
 export function rescueWindowBounds(
   saved: PersistedWindowState | null,
   workAreas: readonly DisplayWorkArea[],
   defaults: { readonly width: number; readonly height: number },
+  primaryWorkArea?: DisplayWorkArea,
 ): PersistedWindowState {
-  const primary = workAreas[0];
-  const rawWidth = saved?.width ?? defaults.width;
-  const rawHeight = saved?.height ?? defaults.height;
-  const maxWidth = primary !== undefined ? Math.max(MIN_WINDOW_WIDTH, primary.width) : rawWidth;
-  const maxHeight = primary !== undefined ? Math.max(MIN_WINDOW_HEIGHT, primary.height) : rawHeight;
-  const width = Math.min(Math.max(MIN_WINDOW_WIDTH, Math.trunc(rawWidth)), maxWidth);
-  const height = Math.min(Math.max(MIN_WINDOW_HEIGHT, Math.trunc(rawHeight)), maxHeight);
+  const primary = primaryWorkArea ?? workAreas[0];
+  const rawWidth = Math.max(MIN_WINDOW_WIDTH, Math.trunc(saved?.width ?? defaults.width));
+  const rawHeight = Math.max(MIN_WINDOW_HEIGHT, Math.trunc(saved?.height ?? defaults.height));
   const isMaximized = saved?.isMaximized === true;
   const isFullScreen = saved?.isFullScreen === true;
 
   if (saved?.x !== undefined && saved.y !== undefined && workAreas.length > 0) {
-    const candidate = { x: Math.trunc(saved.x), y: Math.trunc(saved.y), width, height };
-    if (workAreas.some((area) => hasVisibleIntersection(candidate, area))) {
+    const rawCandidate = { x: Math.trunc(saved.x), y: Math.trunc(saved.y), width: rawWidth, height: rawHeight };
+    let bestArea: DisplayWorkArea | undefined;
+    let bestOverlapArea = -1;
+    for (const area of workAreas) {
+      if (!hasVisibleIntersection(rawCandidate, area)) continue;
+      const overlap = intersectionMetrics(rawCandidate, area);
+      if (overlap.area > bestOverlapArea) {
+        bestOverlapArea = overlap.area;
+        bestArea = area;
+      }
+    }
+    if (bestArea !== undefined) {
+      const { width, height } = clampSizeToWorkArea(rawWidth, rawHeight, bestArea);
+      let x = rawCandidate.x;
+      let y = rawCandidate.y;
+      if (!hasVisibleIntersection({ x, y, width, height }, bestArea)) {
+        x = Math.min(Math.max(x, bestArea.x), bestArea.x + Math.max(0, bestArea.width - width));
+        y = Math.min(Math.max(y, bestArea.y), bestArea.y + Math.max(0, bestArea.height - height));
+      }
       return {
-        x: candidate.x,
-        y: candidate.y,
+        x,
+        y,
         width,
         height,
         isMaximized,
@@ -108,6 +143,7 @@ export function rescueWindowBounds(
     }
   }
 
+  const { width, height } = clampSizeToWorkArea(rawWidth, rawHeight, primary);
   if (primary !== undefined) {
     return {
       x: Math.round(primary.x + Math.max(0, (primary.width - width) / 2)),

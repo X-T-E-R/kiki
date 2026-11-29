@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, useState } from 'react';
+import { act, useRef, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -9,7 +9,7 @@ import type { FsSearchHit } from '@kiki/protocol';
 
 import { I18nProvider } from '../i18n';
 import type { FsSearchFeedResult, FsSearchFeedSearch } from '../lib/fsSearchFeed';
-import { AddMenu, type AddMenuView } from './ComposerControls';
+import { AddMenu, ComposerCardContext, ComposerPanelOrigin, type AddMenuView } from './ComposerControls';
 
 const reactActEnvironment = globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean };
 
@@ -437,6 +437,80 @@ describe('Add menu SSH view availability', () => {
         (after.textContent ?? '').trim(),
         'ssh popover rendered an empty card after the source went away',
       ).not.toBe('');
+    }
+  });
+});
+
+describe('useComposerPanelAnchor programmatic and open-only tracking', () => {
+  it('registers scroll/resize listeners only while open and measures on programmatic click and aria-expanded open', async () => {
+    const addSpy = vi.spyOn(window, 'addEventListener');
+    const removeSpy = vi.spyOn(window, 'removeEventListener');
+    let setExpanded!: (next: boolean) => void;
+
+    function Harness() {
+      const cardRef = useRef<HTMLDivElement>(null);
+      const [expanded, updateExpanded] = useState(false);
+      setExpanded = updateExpanded;
+      return (
+        <ComposerCardContext.Provider value={cardRef}>
+          <div ref={cardRef} data-card>
+            <ComposerPanelOrigin className="origin">
+              <button
+                type="button"
+                data-trigger
+                aria-expanded={expanded}
+                onClick={() => { updateExpanded((value) => !value); }}
+              >
+                Model
+              </button>
+            </ComposerPanelOrigin>
+          </div>
+        </ComposerCardContext.Provider>
+      );
+    }
+
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    try {
+      await act(async () => {
+        root!.render(<Harness />);
+      });
+
+      const card = container.querySelector<HTMLElement>('[data-card]')!;
+      const origin = container.querySelector<HTMLElement>('.origin')!;
+      const trigger = container.querySelector<HTMLButtonElement>('[data-trigger]')!;
+      vi.spyOn(card, 'getBoundingClientRect').mockReturnValue(new DOMRect(100, 500, 600, 120));
+      vi.spyOn(origin, 'getBoundingClientRect').mockReturnValue(new DOMRect(140, 560, 80, 32));
+
+      // Closed on mount: zero window scroll/resize listeners and no --cp-* writes yet.
+      expect(addSpy.mock.calls.filter(([type]) => type === 'scroll' || type === 'resize')).toHaveLength(0);
+      expect(origin.style.getPropertyValue('--cp-max-w')).toBe('');
+
+      // 1. Programmatic open (like openSignal) flips aria-expanded="true" without pointerdown/keydown.
+      await act(async () => { setExpanded(true); });
+      await flush();
+      expect(origin.style.getPropertyValue('--cp-max-w')).toBe('600px');
+      expect(origin.style.getPropertyValue('--cp-left')).toBe('-40px');
+      expect(origin.style.getPropertyValue('--cp-max-h')).not.toBe('');
+      expect(addSpy.mock.calls.filter(([type]) => type === 'scroll')).toHaveLength(1);
+      expect(addSpy.mock.calls.filter(([type]) => type === 'resize')).toHaveLength(1);
+
+      // Closing detaches window scroll/resize listeners immediately.
+      await act(async () => { setExpanded(false); });
+      await flush();
+      expect(removeSpy.mock.calls.filter(([type]) => type === 'scroll')).toHaveLength(1);
+      expect(removeSpy.mock.calls.filter(([type]) => type === 'resize')).toHaveLength(1);
+
+      // 2. Programmatic trigger.click() (like handleOpenModelPicker) re-measures and re-tracks.
+      origin.style.removeProperty('--cp-max-w');
+      await act(async () => { trigger.click(); });
+      await flush();
+      expect(origin.style.getPropertyValue('--cp-max-w')).toBe('600px');
+      expect(addSpy.mock.calls.filter(([type]) => type === 'scroll')).toHaveLength(2);
+    } finally {
+      addSpy.mockRestore();
+      removeSpy.mockRestore();
     }
   });
 });

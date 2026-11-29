@@ -1,20 +1,11 @@
 /**
- * Session relations for the sidebar: a session created by another one
- * (ThreadCreate → `created_by_session_id`) or split off it as a child
- * (`parent_session_id` + `child_session_kind: 'child'`) nests under that
- * session when both are visible in the current view.
+ * Session provenance metadata for the sidebar: detects ThreadCreate threads
+ * (`created_by_session_id`), child branches (`parent_session_id` +
+ * `child_session_kind: 'child'`), and forks (`forked_from.session_id`).
  *
- * The rule is deliberately narrow so filters and views stay predictable:
- *   - a child nests only under a parent that is itself a visible top-level row;
- *   - time buckets are not meaningful for a thread (it belongs with its
- *     creator), so in the time view a child follows its parent across buckets;
- *     workspace buckets and the pinned bucket are meaningful, so there a child
- *     nests only inside the same bucket;
- *   - a pinned child stays in the pinned bucket;
- *   - anything that cannot nest stays a top-level row and carries a
- *     "from <parent>" mark instead.
- * One level only: a thread of a thread nests under the visible root it
- * descends from, so the list never indents more than once.
+ * Rows stay flat at the top level in their own bucket and sort order while
+ * preserving their `relation` provenance so no conversation is hidden behind
+ * automatic parent nesting.
  */
 
 import type { Session } from '@kiki/protocol';

@@ -172,25 +172,29 @@ export function MemoryPage({ workspaceOptions, workspacesLoading, onNavigate, on
   const rawWorkspace = params.get('workspace');
   const normalizedWorkspaceParam = rawWorkspace && rawWorkspace.trim() !== '' ? rawWorkspace : undefined;
   const isPlaceScope = typeof scopeId === 'string' && (scopeId.startsWith('local:') || scopeId.startsWith('remote:'));
+  const missingWorkspaceInOptions =
+    normalizedWorkspaceParam !== undefined &&
+    !workspaceOptions.some((workspace) => workspace.id === normalizedWorkspaceParam);
   const shouldFetchPlaceCatalog =
     isPlaceScope &&
-    normalizedWorkspaceParam !== undefined &&
-    workspaceOptions.length === 0 &&
-    !workspacesLoading;
+    !workspacesLoading &&
+    (workspaceOptions.length === 0 || missingWorkspaceInOptions);
   // Observe App's directory query without starting a second request on root
   // routes. Inside `<PlaceClientProvider>` (`/p/:id/memory` or `/h/:id/memory`),
-  // hydrate the place's workspace catalog if a `?workspace=` deep link arrives
-  // before `activePlaceWorkspaces` has populated.
+  // hydrate the place's workspace catalog whenever `activePlaceWorkspaces` is
+  // empty or does not yet include the requested `?workspace=` deep link.
   const workspaceDirectory = useQuery({
     queryKey: isPlaceScope ? ['workspaces', 'catalog', scopeId] : ['workspaces', 'catalog'],
     queryFn: () => client.listWorkspaceCatalog(),
     enabled: shouldFetchPlaceCatalog,
   });
-  const effectiveWorkspaceOptions = workspaceOptions.length > 0
-    ? workspaceOptions
-    : (workspaceDirectory.data?.items ?? []);
+  const effectiveWorkspaceOptions = isPlaceScope && workspaceDirectory.data !== undefined
+    ? workspaceDirectory.data.items
+    : workspaceOptions.length > 0
+      ? workspaceOptions
+      : (workspaceDirectory.data?.items ?? []);
   const effectiveWorkspacesLoading =
-    Boolean(workspacesLoading) || (shouldFetchPlaceCatalog && workspaceDirectory.isPending);
+    Boolean(workspacesLoading) || (shouldFetchPlaceCatalog && (workspaceDirectory.isPending || workspaceDirectory.isFetching));
   const scope = normalizedWorkspaceParam !== undefined && (effectiveWorkspacesLoading || workspaceDirectory.isError || effectiveWorkspaceOptions.some((workspace) => workspace.id === normalizedWorkspaceParam))
     ? normalizedWorkspaceParam : undefined;
   const mode = hasPersonaScope ? 'persona' : scope !== undefined ? 'workspace'

@@ -63,9 +63,14 @@ function advanceSessionUsage(session: PanelUsageSession, revision: number, agent
   for (const listener of session.listeners) listener();
 }
 
-function isUsageRead(query: Query, source: UsageSource | undefined): boolean {
+const USAGE_SUMMARY_COALESCE_MS = 600;
+
+function isUsageSummaryKey(key: unknown): boolean {
+  return key === 'usage-v2' || key === 'usage-v2-strip' || key === 'usage-v2-strip-session';
+}
+
+function isScopedUsageRead(query: Query, source: UsageSource | undefined): boolean {
   const [key, scope] = query.queryKey;
-  if (key === 'usage-v2' || key === 'usage-v2-strip' || key === 'usage-v2-strip-session') return true;
   if (key === 'sessions') return source === undefined;
   if (key === 'session') return source?.sessionId === undefined || scope === source.sessionId;
   if (key !== 'agentCapabilities' || query.queryKey.at(-1) === 'catalog') return false;
@@ -75,26 +80,85 @@ function isUsageRead(query: Query, source: UsageSource | undefined): boolean {
     (agentId === undefined || 'agent_id' in scope && scope.agent_id === agentId);
 }
 
-export function subscribeUsageFreshness(klient: Pick<Klient, 'events'>, queries: QueryClient): () => void {
+export function subscribeUsageFreshness(
+  klient: Pick<Klient, 'events'>,
+  queries: QueryClient,
+  options?: { readonly summaryCoalesceMs?: number },
+): () => void {
+  const summaryCoalesceMs = options?.summaryCoalesceMs ?? USAGE_SUMMARY_COALESCE_MS;
   let active = true;
-  let refreshing = false;
-  const pending = new Map<string | undefined, UsageSource | undefined>();
-  const drain = async () => {
-    refreshing = true;
+  let refreshingScoped = false;
+  let refreshingSummary = false;
+  let summaryDirty = false;
+  let lastSummaryFlushAt = -Infinity;
+  let summaryTimer: ReturnType<typeof setTimeout> | undefined;
+  const pendingScoped = new Map<string | undefined, UsageSource | undefined>();
+
+  const drainScoped = async () => {
+    refreshingScoped = true;
     try {
-      while (pending.size > 0) {
+      while (pendingScoped.size > 0) {
         if (!active) return;
-        const sources = [...pending.values()];
-        pending.clear();
-        const filters = { predicate: (query: Query) => sources.some((source) => isUsageRead(query, source)) };
+        const sources = [...pendingScoped.values()];
+        pendingScoped.clear();
+        const filters = { predicate: (query: Query) => sources.some((source) => isScopedUsageRead(query, source)) };
         await queries.cancelQueries(filters);
         if (active) await queries.invalidateQueries(filters, { cancelRefetch: false });
       }
-    } finally { refreshing = false; }
+    } finally { refreshingScoped = false; }
   };
+
+  const drainSummary = async () => {
+    if (!active || refreshingSummary || !summaryDirty) return;
+    refreshingSummary = true;
+    try {
+      while (summaryDirty) {
+        if (!active) return;
+        summaryDirty = false;
+        const filters = { predicate: (query: Query) => isUsageSummaryKey(query.queryKey[0]) };
+        await queries.cancelQueries(filters);
+        if (active) await queries.invalidateQueries(filters, { cancelRefetch: false });
+        lastSummaryFlushAt = Date.now();
+        if (summaryDirty && summaryCoalesceMs > 0) {
+          break;
+        }
+      }
+    } finally {
+      refreshingSummary = false;
+      if (active && summaryDirty) {
+        scheduleSummary(false);
+      }
+    }
+  };
+
+  const scheduleSummary = (immediate: boolean) => {
+    summaryDirty = true;
+    if (immediate) {
+      if (summaryTimer !== undefined) {
+        clearTimeout(summaryTimer);
+        summaryTimer = undefined;
+      }
+      if (!refreshingSummary) void drainSummary().catch(() => {});
+      return;
+    }
+    if (refreshingSummary || summaryTimer !== undefined) return;
+    const elapsed = Date.now() - lastSummaryFlushAt;
+    if (summaryCoalesceMs <= 0 || elapsed >= summaryCoalesceMs) {
+      void drainSummary().catch(() => {});
+      return;
+    }
+    summaryTimer = setTimeout(() => {
+      summaryTimer = undefined;
+      if (active && !refreshingSummary && summaryDirty) {
+        void drainSummary().catch(() => {});
+      }
+    }, Math.max(0, summaryCoalesceMs - elapsed));
+  };
+
   const refresh = (source?: UsageSource) => {
-    pending.set(JSON.stringify(source), source);
-    if (!refreshing) void drain().catch(() => {});
+    pendingScoped.set(JSON.stringify(source), source);
+    if (!refreshingScoped) void drainScoped().catch(() => {});
+    scheduleSummary(source === undefined);
   };
   const usage = panelUsageFor(klient);
   const subscription = klient.events.on('usage.settled', (source) => {
@@ -109,5 +173,12 @@ export function subscribeUsageFreshness(klient: Pick<Klient, 'events'>, queries:
     usage.attached = true;
     refresh();
   }).catch(() => {});
-  return () => { active = false; subscription.dispose(); };
+  return () => {
+    active = false;
+    if (summaryTimer !== undefined) {
+      clearTimeout(summaryTimer);
+      summaryTimer = undefined;
+    }
+    subscription.dispose();
+  };
 }
