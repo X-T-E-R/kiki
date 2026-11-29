@@ -177,8 +177,9 @@ describe('Composer thread links', () => {
       `compare with /s/${REF_ID}\n\n<thread_refs>\n` +
         `<thread_ref id="${REF_ID}" host_id="host-example" title="Fix the flaky upload test" workspace="kiki" workspace_id="wd_kiki" ` +
         'cwd="C:/src/kiki" status="running" updated_at="2026-01-01T11:30:00.000Z"/>\n' +
-        'The user linked the Kiki threads above. Read one with ThreadRead using its host_id, workspace_id and id as session_id ' +
-        '(omit host_id for this host if absent), or search it with HistorySearch (scope=session, session_id=<id>).' +
+        'The user linked the Kiki threads above. Read one with ThreadRead({ thread: { session_id: "<id>", host_id?, connection_id?, bridge_id?, workspace_id? } }) ' +
+        '— pass host_id, connection_id, bridge_id and workspace_id when shown above (workspace_id may be omitted; ThreadRead auto-resolves local or paired remote threads). ' +
+        'Only use HistorySearch (scope=session, session_id=<id>) when the thread belongs to this same host and workspace.' +
         ' A <room_ref> is a Kiki room the user linked; its page and log live at that room id, and speaking there uses ' +
         'ThreadSend({room: "<id>", content, mentions?}).\n</thread_refs>',
     );
@@ -196,43 +197,58 @@ describe('Composer thread links', () => {
     expect(onSend.mock.calls[0]?.[0]).toContain(`id="${REF_ID}" host_id="local"`);
   });
 
-  it('shows a tray chip with title, workspace and status, and removes the whole link from it', async () => {
+  it('renders an inline thread token with title and raw link tooltip without duplicating a tray chip', async () => {
     const container = await render({ sessionId: 'session_current', initial: `see /s/${REF_ID} now` }, seedLists);
-    const chip = container.querySelector<HTMLElement>(`[data-thread-ref-chip="${REF_ID}"]`)!;
-    expect(chip.textContent).toContain('Fix the flaky upload test');
-    expect(chip.textContent).toContain('kiki');
-    expect(chip.getAttribute('data-thread-ref-status')).toBe('running');
+    expect(container.querySelector('[data-thread-ref-chip]')).toBeNull();
     const token = container.querySelector<HTMLElement>('[data-thread-ref-token]');
     expect(token?.textContent).toBe('Fix the flaky upload test');
+    expect(token?.getAttribute('data-ref-kind')).toBe('session');
     expect(token).toBe(container.querySelector('[data-thread-ref-overlay-token]'));
     expect(token?.title).toBe(`Fix the flaky upload test\n/s/${REF_ID}`);
-    await click(chip.querySelector('button[aria-label^="Remove link to"]')!);
+    const input = composerInput(container);
+    const afterLink = `see /s/${REF_ID}`.length;
+    await act(async () => {
+      input.focus();
+      input.setSelectionRange(afterLink, afterLink);
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true, cancelable: true }));
+    });
     await settle();
     expect(composerInput(container).value).toBe('see now');
-    expect(container.querySelector('[data-thread-ref-chip]')).toBeNull();
+    expect(container.querySelector('[data-thread-ref-token]')).toBeNull();
   });
 
-  it('names a thread from the catalog cache and follows a workspace rename in it', async () => {
+  it('names a thread workspace from the catalog cache and follows a workspace rename in it', async () => {
     let queryClient: QueryClient | undefined;
-    const container = await render({ sessionId: 'session_current', initial: `see /s/${REF_ID} now` }, (client) => {
+    const onSend = vi.fn();
+    const container = await render({ sessionId: 'session_current', onSend, initial: `see /s/${REF_ID} now` }, (client) => {
       seedLists(client);
-      // A stale full listing under the retired key: the chip must ignore it.
+      // A stale full listing under the retired key: the thread ref must ignore it.
       client.setQueryData(['workspaces'], { items: [{ id: 'wd_kiki', name: 'stale-full-list-name' }] });
       queryClient = client;
     });
-    const chip = () => container.querySelector<HTMLElement>(`[data-thread-ref-chip="${REF_ID}"]`);
-    expect(chip()?.textContent).toContain('kiki');
+    await click(sendButton(container));
+    await settle();
+    expect(onSend.mock.calls[0]?.[0]).toContain('workspace="kiki"');
+    expect(onSend.mock.calls[0]?.[0]).not.toContain('stale-full-list-name');
+
     await act(async () => {
       queryClient!.setQueryData(['workspaces', 'catalog'], { items: [{ ...workspace, name: 'kiki-renamed' }] });
     });
     await settle();
-    expect(chip()?.textContent).toContain('kiki-renamed');
+    await act(async () => {
+      requestComposerInsert('session_current', `again /s/${REF_ID}`);
+    });
+    await settle();
+    await click(sendButton(container));
+    await settle();
+    expect(onSend.mock.calls[1]?.[0]).toContain('workspace="kiki-renamed"');
   });
 
   it('falls back to the short id for a thread it cannot resolve', async () => {
     const container = await render({ sessionId: 'session_current', initial: `/s/${REF_ID}` });
     expect(getSession).toHaveBeenCalledWith(REF_ID);
-    expect(container.querySelector(`[data-thread-ref-chip="${REF_ID}"]`)?.textContent).toContain('Thread 0f8e2a4c');
+    const token = container.querySelector<HTMLElement>('[data-thread-ref-token][data-ref-kind="session"]');
+    expect(token?.textContent).toBe('@Thread · 0f8e2a4c-1b3…');
   });
 
   it('keeps the caret when a thread title resolves after the link', async () => {
@@ -288,15 +304,15 @@ describe('Composer room links', () => {
     client.setQueryData(['rooms', 'items'], rooms);
   };
 
-  it('recognises a pasted room link as a chip that opens the room and rides along as context', async () => {
+  it('recognises a pasted room link as an inline token that rides along as context', async () => {
     const onSend = vi.fn();
     const container = await render({ sessionId: 'session_current', onSend, initial: `what did /rooms/${ROOM_ID} decide` }, (client) => {
       withRooms(client, [{ id: ROOM_ID, name: 'Release contract', members: [{}, {}] }]);
     });
-    const chip = container.querySelector<HTMLElement>(`[data-room-ref-chip="${ROOM_ID}"]`);
-    expect(chip).not.toBeNull();
-    expect(chip!.textContent).toContain('Release contract');
-    expect(chip!.querySelector('button[aria-label^="Remove link to room"]')).not.toBeNull();
+    const token = container.querySelector<HTMLElement>('[data-thread-ref-token][data-ref-kind="room"]');
+    expect(token).not.toBeNull();
+    expect(token?.textContent).toBe('Release contract');
+    expect(token?.title).toBe(`Release contract\n/rooms/${ROOM_ID}`);
     // The raw link stays the user's own text in the draft, never rewritten.
     expect(composerInput(container).value).toContain(`/rooms/${ROOM_ID}`);
     await click(sendButton(container));
@@ -311,10 +327,9 @@ describe('Composer room links', () => {
     const container = await render({ sessionId: 'session_current', onSend, initial: `/rooms/${ROOM_ID} versus /s/${REF_ID}` }, (client) => {
       withRooms(client, [{ id: ROOM_ID, name: 'Release contract', members: [{}] }]);
     });
-    expect(container.querySelector(`[data-room-ref-chip="${ROOM_ID}"]`)).not.toBeNull();
-    expect(container.querySelector(`[data-thread-ref-chip="${REF_ID}"]`)).not.toBeNull();
-    const kinds = [...container.querySelectorAll('[data-thread-ref-token]')].map((node) => node.getAttribute('data-ref-kind'));
-    expect(kinds).toEqual(['room', 'session']);
+    const tokens = [...container.querySelectorAll<HTMLElement>('[data-thread-ref-token]')];
+    expect(tokens.map((node) => node.getAttribute('data-ref-kind'))).toEqual(['room', 'session']);
+    expect(tokens.map((node) => node.textContent)).toEqual(['Release contract', 'Fix the flaky upload test']);
     await click(sendButton(container));
     await settle();
     const sent = onSend.mock.calls[0]?.[0] as string;
@@ -322,13 +337,14 @@ describe('Composer room links', () => {
     expect(sent).toContain(`<thread_ref id="${REF_ID}"`);
   });
 
-  it('falls back to the raw id for an unknown room without blocking the send', async () => {
+  it('falls back to a compact room token for an unknown room without blocking the send', async () => {
     const onSend = vi.fn();
     const container = await render({ sessionId: 'session_current', onSend, initial: `look at /rooms/${ROOM_ID}` }, (client) => {
       withRooms(client, []);
     });
-    const chip = container.querySelector<HTMLElement>(`[data-room-ref-chip="${ROOM_ID}"]`);
-    expect(chip!.textContent).toContain(ROOM_ID);
+    const token = container.querySelector<HTMLElement>('[data-thread-ref-token][data-ref-kind="room"]');
+    expect(token?.textContent).toBe('@Room · release-cont…');
+    expect(token?.title).toContain(`/rooms/${ROOM_ID}`);
     await click(sendButton(container));
     await settle();
     const sent = onSend.mock.calls[0]?.[0] as string;
@@ -337,11 +353,11 @@ describe('Composer room links', () => {
     expect(sent).not.toContain('name=');
   });
 
-  it('deletes a room link whole with Backspace and removes it from the tray', async () => {
+  it('deletes a room link whole with Backspace and removes its inline token', async () => {
     const container = await render({ sessionId: 'session_current', initial: `go /rooms/${ROOM_ID} now` }, (client) => {
       withRooms(client, [{ id: ROOM_ID, name: 'Release contract', members: [{}] }]);
     });
-    expect(container.querySelector(`[data-room-ref-chip="${ROOM_ID}"]`)).not.toBeNull();
+    expect(container.querySelector('[data-thread-ref-token][data-ref-kind="room"]')).not.toBeNull();
     const input = composerInput(container);
     const afterLink = `go /rooms/${ROOM_ID}`.length;
     await act(async () => {
@@ -350,7 +366,7 @@ describe('Composer room links', () => {
       input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true }));
     });
     await settle();
-    expect(container.querySelector(`[data-room-ref-chip="${ROOM_ID}"]`)).toBeNull();
+    expect(container.querySelector('[data-thread-ref-token][data-ref-kind="room"]')).toBeNull();
     expect(composerInput(container).value).not.toContain('/rooms/');
   });
 

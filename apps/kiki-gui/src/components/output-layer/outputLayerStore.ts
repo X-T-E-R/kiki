@@ -6,7 +6,7 @@
  * is solely owned by the backend OutputLayerClient.
  */
 
-import { useSyncExternalStore } from 'react';
+import { useCallback, useRef, useSyncExternalStore } from 'react';
 import {
   OUTPUT_LAYER_DEFAULT_PRESETS,
   OUTPUT_LAYER_DEFAULT_SETTINGS,
@@ -74,6 +74,17 @@ export interface OutputLayerStoreSnapshot {
   configurations: Record<string, OutputLayerConfiguration | null>;
   sessions: Record<string, OutputLayerSessionState>;
 }
+
+const DEFAULT_SESSION_STATE: OutputLayerSessionState = {
+  activePresetId: null,
+  viewMode: 'processed',
+};
+
+const FALLBACK_OUTPUT_LAYER_CONFIGURATION: OutputLayerConfiguration = {
+  enabled: false,
+  presets: [],
+  settings: { ...OUTPUT_LAYER_DEFAULT_SETTINGS },
+};
 
 class OutputLayerStore {
   private activeClient: OutputLayerClient | null = null;
@@ -193,18 +204,18 @@ class OutputLayerStore {
       if (changed) this.notify();
       return config;
     } catch (err) {
-      const fallback: OutputLayerConfiguration = {
-        enabled: false,
-        presets: [],
-        settings: { groupChars: 600, preloadBefore: 1, preloadAfter: 1, historyTokens: 16384 },
-      };
-      if (options?.contextKey) {
-        this.configurations[options.contextKey] = fallback;
+      const prevScoped = options?.contextKey ? (this.configurations[options.contextKey] ?? null) : null;
+      const prevGlobal = this.configuration;
+      let changed = false;
+      if (options?.contextKey && prevScoped !== FALLBACK_OUTPUT_LAYER_CONFIGURATION) {
+        this.configurations[options.contextKey] = FALLBACK_OUTPUT_LAYER_CONFIGURATION;
+        changed = true;
       }
-      if (!options?.contextKey || !options?.sessionId) {
-        this.configuration = fallback;
+      if ((!options?.contextKey || !options?.sessionId) && prevGlobal !== FALLBACK_OUTPUT_LAYER_CONFIGURATION) {
+        this.configuration = FALLBACK_OUTPUT_LAYER_CONFIGURATION;
+        changed = true;
       }
-      this.notify();
+      if (changed) this.notify();
       throw err;
     }
   }
@@ -240,21 +251,22 @@ class OutputLayerStore {
       const legacy = this.legacySessions[id];
       if (isSessionState(legacy)) return legacy;
     }
-    return {
-      activePresetId: null,
-      viewMode: 'processed',
-    };
+    return DEFAULT_SESSION_STATE;
   }
 
   public setActivePreset(sessionId: string | undefined, presetId: string | null) {
     const id = sessionId ?? '__global__';
     const current = this.getSessionState(id);
+    const nextViewMode = presetId !== null ? 'processed' : current.viewMode;
+    if (current.activePresetId === presetId && current.viewMode === nextViewMode && this.sessions[id] !== undefined) {
+      return;
+    }
     this.sessions = {
       ...this.sessions,
       [id]: {
         ...current,
         activePresetId: presetId,
-        viewMode: presetId !== null ? 'processed' : current.viewMode,
+        viewMode: nextViewMode,
       },
     };
     this.saveSessionStates();
@@ -264,6 +276,9 @@ class OutputLayerStore {
   public setViewMode(sessionId: string | undefined, viewMode: OutputLayerViewMode) {
     const id = sessionId ?? '__global__';
     const current = this.getSessionState(id);
+    if (current.viewMode === viewMode && this.sessions[id] !== undefined) {
+      return;
+    }
     this.sessions = {
       ...this.sessions,
       [id]: {
@@ -414,13 +429,32 @@ export function useOutputLayer(sessionId?: string) {
   const serverId = connection?.meta?.server_id ?? '';
   const contextKey = `${scopeKey}:${serverId}:${sessionId ?? '__all__'}`;
 
-  const snapshot = useSyncExternalStore(outputLayerStore.subscribe, outputLayerStore.getSnapshot, outputLayerStore.getSnapshot);
   const sessionKey = connection ? contextKey : sessionId;
-  const sessionState = outputLayerStore.getSessionState(sessionKey);
-
-  const configuration = connection
-    ? snapshot.configurations[contextKey] ?? null
-    : snapshot.configurations[contextKey] ?? snapshot.configuration;
+  const hasConnection = connection !== null;
+  const sliceRef = useRef<{
+    readonly configuration: OutputLayerConfiguration | null;
+    readonly sessionState: OutputLayerSessionState;
+  } | null>(null);
+  const getSlice = useCallback(() => {
+    const snapshot = outputLayerStore.getSnapshot();
+    const configuration = hasConnection
+      ? snapshot.configurations[contextKey] ?? null
+      : snapshot.configurations[contextKey] ?? snapshot.configuration;
+    const sessionState = outputLayerStore.getSessionState(sessionKey);
+    const previous = sliceRef.current;
+    if (
+      previous !== null &&
+      previous.configuration === configuration &&
+      previous.sessionState.activePresetId === sessionState.activePresetId &&
+      previous.sessionState.viewMode === sessionState.viewMode
+    ) {
+      return previous;
+    }
+    const next = { configuration, sessionState };
+    sliceRef.current = next;
+    return next;
+  }, [contextKey, hasConnection, sessionKey]);
+  const { configuration, sessionState } = useSyncExternalStore(outputLayerStore.subscribe, getSlice, getSlice);
   const isPluginEnabled = configuration?.enabled ?? false;
   const presets = configuration?.presets ?? OUTPUT_LAYER_DEFAULT_PRESETS;
   const settings = configuration?.settings ?? OUTPUT_LAYER_DEFAULT_SETTINGS;

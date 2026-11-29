@@ -24,9 +24,10 @@ const listBots = vi.hoisted(() => vi.fn(async () => [] as { personaId: string; n
 vi.mock('../lib/botRooms', () => ({ BOTS_QUERY_KEY: ['bots'], useBotRoomApi: () => ({ listBots }) }));
 
 const client = new KikiClient({ baseUrl: 'http://example.test', token: 'example-token' });
+let mockConnectionScopeId: string | undefined;
 vi.mock('../state/connection', () => ({
-  useConnection: () => ({ client }),
-  useOptionalConnection: () => ({ client }),
+  useConnection: () => ({ client, scopeId: mockConnectionScopeId }),
+  useOptionalConnection: () => ({ client, scopeId: mockConnectionScopeId }),
 }));
 
 const entries: MemoryEntry[] = MEMORY_TYPES.flatMap((type) =>
@@ -51,6 +52,7 @@ const reactActEnvironment = globalThis as typeof globalThis & { IS_REACT_ACT_ENV
 beforeAll(() => { reactActEnvironment.IS_REACT_ACT_ENVIRONMENT = true; });
 afterAll(() => { reactActEnvironment.IS_REACT_ACT_ENVIRONMENT = false; });
 beforeEach(() => {
+  mockConnectionScopeId = undefined;
   localStorage.setItem('kiki.locale', 'en');
   requests.length = 0;
   listBots.mockReset().mockResolvedValue([]);
@@ -3047,5 +3049,39 @@ describe('MemoryPage desktop split auto-select and provenance guards', () => {
     expect(container.querySelector('[data-memory-detail]')).toBeNull();
     expect(container.querySelector('[data-memory-detail-empty]')).not.toBeNull();
     expect(client.memoryJournal).not.toHaveBeenCalled();
+  });
+
+  it('fetches the place workspace catalog and preserves workspace scope when ?workspace= is missing from a non-empty snapshot', async () => {
+    mockConnectionScopeId = 'remote:mac-studio';
+    let resolveCatalog!: (value: { items: WorkspaceCatalogEntry[] }) => void;
+    const catalogSpy = vi.spyOn(client, 'listWorkspaceCatalog').mockReturnValue(
+      new Promise<{ items: WorkspaceCatalogEntry[] }>((resolve) => { resolveCatalog = resolve; }),
+    );
+    seedMemories({
+      'global::': [fixtureEntry({ id: 'm_global_remote', title: 'Remote global memory' })],
+      'workspace:ws-extra:': [fixtureEntry({ id: 'm_ws_extra', title: 'Extra workspace memory' })],
+    });
+    const partialSnapshotWorkspaces: WorkspaceCatalogEntry[] = [
+      { id: 'ws-other', name: 'Other', root: '/Users/alice/Other', pinned: false, created_at: '', last_opened_at: '' },
+    ];
+
+    const container = await renderPage('/memory?workspace=ws-extra', partialSnapshotWorkspaces);
+    expect(catalogSpy).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[data-memory-scope-kind]')?.getAttribute('data-memory-scope-kind')).toBe('workspace');
+    expect(container.querySelector('[data-memory-row="m_global_remote"]')).toBeNull();
+
+    await act(async () => {
+      resolveCatalog({
+        items: [
+          ...partialSnapshotWorkspaces,
+          { id: 'ws-extra', name: 'ExtraLab', root: '/Users/alice/ExtraLab', pinned: false, created_at: '', last_opened_at: '' },
+        ],
+      });
+    });
+    await flush();
+
+    expect(container.querySelector('[data-memory-scope-kind]')?.getAttribute('data-memory-scope-kind')).toBe('workspace');
+    expect(container.querySelector('[data-memory-row="m_ws_extra"]')).not.toBeNull();
+    expect(container.querySelector('[data-memory-row="m_global_remote"]')).toBeNull();
   });
 });

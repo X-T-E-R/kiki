@@ -243,17 +243,15 @@ function RoomView({
   const running = busyMembers.some((member) => member.kind === 'persona') || questions?.activeSessionId !== undefined;
   const tokens = roomTokenTotal(usageQuery.data);
 
-  const refreshAll = () => {
+  const refreshRoomMetadata = () => {
     log.refresh();
-    void queryClient.invalidateQueries({ queryKey: roomQueryKey(room.id) });
     void queryClient.invalidateQueries({ queryKey: roomUsageQueryKey(room.id) });
     void queryClient.invalidateQueries({ queryKey: ['rooms', room.id, 'member-sessions'] });
-    void queryClient.invalidateQueries({ queryKey: ROOMS_QUERY_KEY, exact: true });
     void queryClient.invalidateQueries({ queryKey: ROOM_ITEMS_QUERY_KEY });
   };
   const applyRoom = (next: RoomDocument) => {
     queryClient.setQueryData(roomQueryKey(room.id), next);
-    refreshAll();
+    refreshRoomMetadata();
   };
 
   const action = useMutation({
@@ -286,7 +284,11 @@ function RoomView({
   });
   const send = useMutation({
     mutationFn: (text: string) => api.postRoomMessage(room.id, { text, idempotencyKey: randomUuid() }),
-    onSuccess: refreshAll,
+    onSuccess: () => {
+      log.refresh();
+      void queryClient.invalidateQueries({ queryKey: roomUsageQueryKey(room.id) });
+      void queryClient.invalidateQueries({ queryKey: ROOM_ITEMS_QUERY_KEY });
+    },
   });
   const remove = useMutation({
     mutationFn: () => api.deleteRoom(room.id),

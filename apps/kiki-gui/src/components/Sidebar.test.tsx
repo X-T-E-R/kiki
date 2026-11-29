@@ -1140,7 +1140,7 @@ describe('Sidebar archive feedback', () => {
     expect(queryClient.getQueryState(['sessions', 'array-view'])?.isInvalidated).toBe(true);
   });
 
-  it('shows a nested thread archive status without obscuring its title', async () => {
+  it('shows a child thread archive status without obscuring its title', async () => {
     const parent = session('s-parent');
     const child = { ...session('s-child'), title: 'Docs pass', metadata: { ...session('s-child').metadata, created_by_session_id: 's-parent' } };
     let release!: () => void;
@@ -1150,23 +1150,23 @@ describe('Sidebar archive feedback', () => {
       sessionGroups: [{ key: 'today', label: 'Today', items: [parent, child] }],
     });
 
-    const nested = container.querySelector('[data-session-threads="s-parent"] [data-session-row="s-child"]');
-    expect(nested).not.toBeNull();
+    const row = container.querySelector('[data-session-row="s-child"]');
+    expect(row).not.toBeNull();
     const menu = await openMenuFor(container, 's-child');
     await act(async () => { menu.querySelector<HTMLButtonElement>('[data-menu-item="archive"]')!.click(); });
     await settle();
 
-    const status = nested?.querySelector('[data-session-archiving]');
+    const status = row?.querySelector('[data-session-archiving]');
     expect(status?.textContent).toContain('Archiving…');
     expect(status?.getAttribute('role')).toBe('status');
-    expect(nested?.getAttribute('aria-busy')).toBe('true');
-    expect(nested?.querySelector('[data-session-title]')?.textContent).toContain('Docs pass');
+    expect(row?.getAttribute('aria-busy')).toBe('true');
+    expect(row?.querySelector('[data-session-title]')?.textContent).toContain('Docs pass');
 
     await act(async () => { release(); await settle(); });
-    expect(nested?.querySelector('[data-session-archiving]')).toBeNull();
+    expect(row?.querySelector('[data-session-archiving]')).toBeNull();
   });
 
-  it('keeps a refused nested thread in place with its reason', async () => {
+  it('keeps a refused child thread in place with its reason', async () => {
     const parent = session('s-parent');
     const child = { ...session('s-child'), title: 'Docs pass', metadata: { ...session('s-child').metadata, created_by_session_id: 's-parent' } };
     archiveSession.mockRejectedValue(new Error('Archive refused: drafts were not saved'));
@@ -1181,12 +1181,12 @@ describe('Sidebar archive feedback', () => {
     await act(async () => { menu.querySelector<HTMLButtonElement>('[data-menu-item="archive"]')!.click(); });
     await settle();
 
-    const nested = container.querySelector('[data-session-threads="s-parent"] [data-session-row="s-child"]');
-    const status = nested?.querySelector('[data-session-archive-error]');
+    const row = container.querySelector('[data-session-row="s-child"]');
+    const status = row?.querySelector('[data-session-archive-error]');
     expect(status?.textContent).toContain('Archive refused: drafts were not saved');
     // The row is still there and still says what it is.
-    expect(nested?.getAttribute('aria-busy')).toBeNull();
-    expect(nested?.querySelector('[data-session-title]')?.textContent).toContain('Docs pass');
+    expect(row?.getAttribute('aria-busy')).toBeNull();
+    expect(row?.querySelector('[data-session-title]')?.textContent).toContain('Docs pass');
   });
 
   it('keeps an unfinished archive failure visible despite inactive caches', async () => {
@@ -2248,16 +2248,18 @@ describe('session thread relations', () => {
     expect(sessionRelationOf(related('f', { parent_session_id: 'root' }))).toBeUndefined();
   });
 
-  it('nests threads and branches under their creator, one level deep', () => {
+  it('keeps threads and branches as flat top-level rows while preserving creator provenance', () => {
     const root = session('root');
     const nested = nestSessionThreads(
       [group('all', [root, thread('t1', 'root'), branch('b1', 'root'), thread('t2', 't1')])],
       { crossGroups: true },
     );
     expect(nested).toHaveLength(1);
-    expect(nested[0]!.nodes.map((node) => node.session.id)).toEqual(['root']);
-    // Deeper descendants flatten onto the visible root instead of indenting twice.
-    expect(nested[0]!.nodes[0]!.children.map((node) => node.session.id)).toEqual(['t1', 'b1', 't2']);
+    expect(nested[0]!.nodes.map((node) => node.session.id)).toEqual(['root', 't1', 'b1', 't2']);
+    expect(nested[0]!.nodes.every((node) => node.children.length === 0)).toBe(true);
+    expect(nested[0]!.nodes[1]!.relation).toEqual({ kind: 'thread', parentId: 'root', agentId: 'main' });
+    expect(nested[0]!.nodes[2]!.relation).toEqual({ kind: 'branch', parentId: 'root' });
+    expect(nested[0]!.nodes[3]!.relation).toEqual({ kind: 'thread', parentId: 't1', agentId: 'main' });
     expect(nested[0]!.total).toBe(4);
   });
 
@@ -2268,11 +2270,12 @@ describe('session thread relations', () => {
     expect(nested[0]!.nodes[0]!.relation?.parentId).toBe('missing');
   });
 
-  it('nests across time buckets but never across workspace buckets', () => {
+  it('keeps threads in their own time and workspace buckets without cross-bucket nesting', () => {
     const groups = [group('today', [session('root')]), group('week', [thread('t1', 'root')])];
     const crossing = nestSessionThreads(groups, { crossGroups: true });
-    expect(crossing).toHaveLength(1);
-    expect(crossing[0]!.nodes[0]!.children.map((node) => node.session.id)).toEqual(['t1']);
+    expect(crossing.map((entry) => entry.key)).toEqual(['today', 'week']);
+    expect(crossing[0]!.nodes.map((node) => node.session.id)).toEqual(['root']);
+    expect(crossing[1]!.nodes.map((node) => node.session.id)).toEqual(['t1']);
     const contained = nestSessionThreads(groups, { crossGroups: false });
     expect(contained.map((entry) => entry.key)).toEqual(['today', 'week']);
     expect(contained[1]!.nodes.map((node) => node.session.id)).toEqual(['t1']);
@@ -2301,7 +2304,7 @@ describe('session thread relations', () => {
     expect(ids.toSorted()).toEqual(['a', 'b']);
   });
 
-  it('keeps promoted rows independent when thread activity also refreshes the parent aggregate', async () => {
+  it('keeps threads and creators ordered by their own clocks without exposing a dead thread-display menu toggle', async () => {
     const stamp = (day: number, hour = 10) => new Date(2026, 9, day, hour).toISOString();
     const parent = { ...session('root'), updated_at: stamp(4, 10), own_updated_at: stamp(4, 10) };
     const child = { ...thread('t1', 'root'), updated_at: stamp(4, 11), own_updated_at: stamp(4, 11) };
@@ -2314,229 +2317,44 @@ describe('session thread relations', () => {
         groupBy, workspaces: [], filters: DEFAULT_SESSION_LIST_FILTERS, nowMs: testNowMs,
       }),
     });
-    const first = await mount(propsFor([parent, child, other]));
-    const toggle = async (container: HTMLDivElement) => {
-      await act(async () => { container.querySelector('[data-session-row="t1"]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true })); });
-      await act(async () => { container.querySelector<HTMLButtonElement>('[data-menu-item="thread-display"]')!.click(); });
-    };
     const rows = (container: HTMLDivElement) => [...container.querySelectorAll('[data-session-row]')].map((row) => row.getAttribute('data-session-row'));
-    expect(rows(first.container)).toEqual(['other', 'root', 't1']);
-    await toggle(first.container);
+
+    const first = await mount(propsFor([parent, child, other]));
     expect(rows(first.container)).toEqual(['other', 't1', 'root']);
+    await act(async () => { first.container.querySelector('[data-session-row="t1"]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true })); });
+    expect(first.container.querySelector('[data-menu-item="thread-display"]')).toBeNull();
     await act(async () => { first.root.unmount(); });
 
     const freshChild = { ...child, updated_at: stamp(6, 11), own_updated_at: stamp(6, 11) };
     const aggregateParent = { ...parent, updated_at: freshChild.updated_at };
-    const second = await mount(propsFor([aggregateParent, freshChild, other]));
-    expect(rows(second.container)).toEqual(['t1', 'other', 'root']);
-    expect(second.container.querySelector('[data-session-threads="root"] [data-session-row="t1"]')).toBeNull();
-    expect(second.container.querySelector('[data-session-row="t1"] [data-session-relation-note]')).toBeNull();
-    await act(async () => { second.root.unmount(); });
-    const acrossTime = await mount(propsFor([aggregateParent, freshChild, other], 'time'));
-    expect(acrossTime.container.querySelector('[data-session-group-key="today"] [data-session-row="t1"]')).not.toBeNull();
-    expect(acrossTime.container.querySelector('[data-session-group-key="week"] [data-session-row="root"]')).not.toBeNull();
-    await act(async () => { acrossTime.root.unmount(); });
-
-    const freshParent = { ...aggregateParent, updated_at: stamp(6, 12), own_updated_at: stamp(6, 12) };
-    const third = await mount(propsFor([freshParent, freshChild, other], 'time'));
-    expect(rows(third.container)).toEqual(['root', 't1', 'other']);
-    expect(third.container.querySelector('[data-session-group-key="today"] [data-session-row="t1"]')).not.toBeNull();
-    expect(third.container.querySelector('[data-session-group-key="week"] [data-session-row="other"]')).not.toBeNull();
-    await toggle(third.container);
-    expect(third.container.querySelector('[data-session-threads="root"] [data-session-row="t1"]')).not.toBeNull();
+    const second = await mount(propsFor([aggregateParent, freshChild, other], 'time'));
+    expect(second.container.querySelector('[data-session-group-key="today"] [data-session-row="t1"]')).not.toBeNull();
+    expect(second.container.querySelector('[data-session-group-key="week"] [data-session-row="root"]')).not.toBeNull();
+    expect(second.container.querySelector('[data-session-threads="root"]')).toBeNull();
     expect(child.metadata).toEqual(metadata);
-    expect(freshChild.metadata).toEqual(metadata);
-    await act(async () => { third.root.unmount(); });
+    await act(async () => { second.root.unmount(); });
   });
 
-  it('promotes parent family when nested child recency updates, keeping top-level thread independent and respecting non-updated sort', async () => {
-    const baseNow = new Date(2026, 9, 10, 12).getTime();
-    const stamp = (day: number, hour = 10) => new Date(2026, 9, day, hour).toISOString();
-
-    // Family 1: p1 and c1 (day 8 = earlier in week, within 72h window)
-    const p1 = { ...session('p1'), created_at: stamp(1), updated_at: stamp(8, 10), own_updated_at: stamp(8, 10) };
-    const c1 = { ...thread('c1', 'p1'), created_at: stamp(2), updated_at: stamp(8, 11), own_updated_at: stamp(8, 11) };
-
-    // Family 2: p2 and c2 (day 9 = yesterday)
-    const p2 = { ...session('p2'), created_at: stamp(3), updated_at: stamp(9, 10), own_updated_at: stamp(9, 10) };
-    const c2 = { ...thread('c2', 'p2'), created_at: stamp(4), updated_at: stamp(9, 11), own_updated_at: stamp(9, 11) };
-
-    const rows = (container: HTMLDivElement) =>
-      [...container.querySelectorAll('[data-session-row]')].map((row) => row.getAttribute('data-session-row'));
-
-    const propsFor = (
-      items: Session[],
-      groupBy: 'none' | 'time' = 'time',
-      sortBy: SessionSortOrder = 'updated-desc',
-    ) => ({
-      sessions: items,
-      groupBy,
-      sortBy,
-      nowMs: baseNow,
-      sessionGroups: groupConversationItems(
-        mergeConversationItems(items, [], {}, sortBy),
-        {
-          groupBy,
-          workspaces: [],
-          filters: DEFAULT_SESSION_LIST_FILTERS,
-          nowMs: baseNow,
-          order: sortBy,
-        },
-      ),
-    });
-
-    // 1. Initial state: Family 2 (yesterday) precedes Family 1 (week)
-    const view = await mount(propsFor([p1, c1, p2, c2]));
-    expect(rows(view.container)).toEqual(['p2', 'c2', 'p1', 'c1']);
-    expect(view.container.querySelector('[data-session-group-key="yesterday"] [data-session-row="p2"]')).not.toBeNull();
-    expect(view.container.querySelector('[data-session-group-key="week"] [data-session-row="p1"]')).not.toBeNull();
-
-    // 2. Child c1 updates to today (day 10, 14:00) without refreshing parent p1
-    const freshC1 = { ...c1, updated_at: stamp(10, 14), own_updated_at: stamp(10, 14) };
-
-    const rerender = async (newProps: SidebarOverrides) => {
-      const { sessionGroups: rawGroups, initialEntries, ...rest } = newProps;
-      const sessionGroups = (rawGroups ?? []).map((group) => ({
-        ...group,
-        items: group.items.map((item) => ('kind' in item ? item : threadItem(item))),
-      }));
-      await act(async () => {
-        view.root.render(
-          <QueryClientProvider client={view.queryClient}>
-            <I18nProvider>
-              <HostProvider host={browserHost}>
-                <MemoryRouter initialEntries={initialEntries as string[] | undefined}>
-                  <Sidebar
-                    activeSessionId={undefined}
-                    sessions={[]}
-                    sessionGroups={sessionGroups}
-                    sessionsQuery={{
-                      isLoading: false,
-                      isError: false,
-                      error: null,
-                      hasNextPage: false,
-                      isFetchingNextPage: false,
-                      fetchNextPage: async () => {},
-                    }}
-                    workspaceOptions={[]}
-                    filters={DEFAULT_SESSION_LIST_FILTERS}
-                    onFiltersChange={() => {}}
-                    onNewSession={() => {}}
-                    groupBy="time"
-                    onGroupBy={() => {}}
-                    sortBy="updated-desc"
-                    onSortBy={() => {}}
-                    sidebarMode="sessions"
-                    {...rest}
-                  />
-                </MemoryRouter>
-              </HostProvider>
-            </I18nProvider>
-          </QueryClientProvider>,
-        );
-      });
-    };
-
-    await rerender(propsFor([p1, freshC1, p2, c2]));
-
-    // Parent p1 moves into 'today' bucket and precedes Family 2, with freshC1 nested inside it
-    expect(rows(view.container)).toEqual(['p1', 'c1', 'p2', 'c2']);
-    expect(view.container.querySelector('[data-session-group-key="today"] [data-session-row="p1"]')).not.toBeNull();
-    expect(view.container.querySelector('[data-session-threads="p1"] [data-session-row="c1"]')).not.toBeNull();
-    expect(view.container.querySelector('[data-session-group-key="yesterday"] [data-session-row="p2"]')).not.toBeNull();
-
-    // Own timestamp is preserved on each session row: p1 keeps day 6, freshC1 has day 10
-    const p1Time = view.container.querySelector('[data-session-row="p1"] [data-session-time]');
-    const c1Time = view.container.querySelector('[data-session-row="c1"] [data-session-time]');
-    expect(p1Time?.textContent).not.toEqual(c1Time?.textContent);
-
-    // 3. Promote c1 to top level: explicit topLevel thread stays independent and does not pull p1
-    await act(async () => {
-      view.container.querySelector('[data-session-row="c1"]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }));
-    });
-    await act(async () => {
-      view.container.querySelector<HTMLButtonElement>('[data-menu-item="thread-display"]')!.click();
-    });
-
-    // c1 is top-level in 'today', p1 drops back to 'week' behind Family 2 (yesterday)
-    expect(view.container.querySelector('[data-session-threads="p1"] [data-session-row="c1"]')).toBeNull();
-    expect(rows(view.container)).toEqual(['c1', 'p2', 'c2', 'p1']);
-    expect(view.container.querySelector('[data-session-group-key="today"] [data-session-row="c1"]')).not.toBeNull();
-    expect(view.container.querySelector('[data-session-group-key="yesterday"] [data-session-row="p2"]')).not.toBeNull();
-    expect(view.container.querySelector('[data-session-group-key="week"] [data-session-row="p1"]')).not.toBeNull();
-
-    // 4. Non updated-desc sort order: recency projection is not applied
-    // Toggle c1 back to nested first
-    await act(async () => {
-      view.container.querySelector('[data-session-row="c1"]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }));
-    });
-    await act(async () => {
-      view.container.querySelector<HTMLButtonElement>('[data-menu-item="thread-display"]')!.click();
-    });
-    expect(view.container.querySelector('[data-session-threads="p1"] [data-session-row="c1"]')).not.toBeNull();
-
-    // In created-desc order, p2 (created day 3) stays ahead of p1 (created day 1) despite c1 recent activity
-    await rerender(propsFor([p1, freshC1, p2, c2], 'none', 'created-desc'));
-    expect(rows(view.container)).toEqual(['p2', 'c2', 'p1', 'c1']);
-
-    await act(async () => { view.root.unmount(); });
-  });
-
-  it('toggles thread display through its menu, persists it, and preserves creator metadata', async () => {
-    const child = thread('t1', 'root');
-    const items = [session('root'), child];
-    const props = { sessions: items, sessionGroups: [group('today', items)] };
-    const first = await mount(props);
-    const openMenu = async (container: HTMLDivElement) => {
-      await act(async () => { container.querySelector('[data-session-row="t1"]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true })); });
-    };
-    await openMenu(first.container);
-    const promote = first.container.querySelector<HTMLButtonElement>('[data-menu-item="thread-display"]')!;
-    expect(promote.textContent).toBe('Show at top level');
-    await act(async () => { promote.click(); });
-    expect(first.container.querySelector('[data-session-threads="root"] [data-session-row="t1"]')).toBeNull();
-    expect(first.container.querySelector('[data-session-row="t1"] [data-session-relation-note]')).toBeNull();
-    expect(child.metadata['created_by_session_id']).toBe('root');
-    expect(child.updated_at).toBe('2026-01-01T00:00:00.000Z');
-    await act(async () => { first.root.unmount(); });
-    const second = await mount(props);
-    expect(second.container.querySelector('[data-session-threads="root"] [data-session-row="t1"]')).toBeNull();
-    await openMenu(second.container);
-    const nest = second.container.querySelector<HTMLButtonElement>('[data-menu-item="thread-display"]')!;
-    expect(nest.textContent).toBe('Show nested');
-    await act(async () => { nest.click(); });
-    expect(second.container.querySelector('[data-session-threads="root"] [data-session-row="t1"]')).not.toBeNull();
-    const third = await mount(props);
-    expect(third.container.querySelector('[data-session-threads="root"] [data-session-row="t1"]')).not.toBeNull();
-  });
-
-  it('does not offer a thread display toggle on ordinary or forked sessions', async () => {
-    const items = [session('root'), branch('forked', 'root')];
+  it('does not offer a thread display toggle on ordinary, thread, or forked sessions', async () => {
+    const items = [session('root'), thread('t1', 'root'), branch('forked', 'root')];
     const { container } = await mount({ sessions: items, sessionGroups: [group('today', items)] });
-    for (const id of ['root', 'forked']) {
+    for (const id of ['root', 't1', 'forked']) {
       await act(async () => { container.querySelector(`[data-session-row="${id}"]`)!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true })); });
       expect(container.querySelector('[data-menu-item="thread-display"]')).toBeNull();
     }
   });
 
-  it('renders children as single indented rows with no spine, fold bar or thread glyph', async () => {
+  it('renders related child threads and branches as flat top-level rows with no fold bar or spine', async () => {
     const root = session('root');
     const started = thread('t1', 'root');
     const forked = branch('b1', 'root');
     const items = [root, started, forked];
     const { container } = await mount({ sessions: items, sessionGroups: [group('today', items)] });
-    expect(container.querySelectorAll('[data-session-threads="root"] [data-session-row]')).toHaveLength(2);
+    expect(container.querySelector('[data-session-threads="root"]')).toBeNull();
     expect(container.querySelector('[data-session-threads-toggle]')).toBeNull();
-    // Only the fork carries a kind glyph; the started session is just indented.
-    expect(container.querySelector('[data-session-row="t1"] [data-session-relation]')).toBeNull();
-    expect(container.querySelector('[data-session-row="b1"] [data-session-relation="branch"]')).not.toBeNull();
-    // Nested rows are one line: no second-line fact at all.
-    expect(container.querySelector('[data-session-row="t1"] [data-session-location]')).toBeNull();
-    // The relation lives in the accessible name, in two distinct phrasings.
-    expect(container.querySelector('[data-session-row="t1"] button')?.getAttribute('aria-label'))
-      .toBe('t1, started by root');
-    expect(container.querySelector('[data-session-row="b1"] button')?.getAttribute('aria-label'))
-      .toBe('b1, a branch of root');
+    expect([...container.querySelectorAll('[data-session-row]')].map((row) => row.getAttribute('data-session-row')))
+      .toEqual(['root', 't1', 'b1']);
+    expect(container.querySelector('[data-session-row="t1"] [data-session-relation-note]')).toBeNull();
   });
 
   it('keeps an orphan top-level without rendering a from-parent subtitle in the row', async () => {
@@ -2992,9 +2810,9 @@ describe('Sidebar room rows', () => {
     expect(roomLocation(WORKSPACE_UNGROUPED_KEY, 'ungrouped-room')?.textContent).toBe('…/orphan/room');
     expect(sessionLocation('ws_test', 'named')).toBeNull();
     expect(roomLocation('ws_test', 'named-room')).toBeNull();
-    const nested = container.querySelector('[data-session-group-key="ws_test"][data-session-node="thread"] [data-session-row="child"]');
-    expect(nested).not.toBeNull();
-    expect(nested?.querySelector('[data-session-location]')).toBeNull();
+    const childRow = container.querySelector('[data-session-group-key="ws_test"] [data-session-row="child"]');
+    expect(childRow).not.toBeNull();
+    expect(childRow?.querySelector('[data-session-location]')).toBeNull();
   });
 
   it('carries the thread row states: unread, running, and needs you (approval and budget)', async () => {
@@ -3524,6 +3342,10 @@ describe('sidebar on a phone', () => {
   beforeEach(() => {
     stubPhone();
     resetLayoutPreferencesForTests();
+  });
+
+  afterEach(() => {
+    stubViewportWidth(1440);
   });
 
   it('pins no tools until this device saves a choice, then shows the saved one', async () => {

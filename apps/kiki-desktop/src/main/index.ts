@@ -48,7 +48,7 @@ import {
   resolveDesktopOauthHome,
   resolveDesktopUpdaterConfig,
 } from '#/main/prefsAndUpdateService';
-import { registerDesktopIpc } from '#/main/registerIpc';
+import { isAuthorizedIpcSender, registerDesktopIpc } from '#/main/registerIpc';
 import {
   maybeRedirectToCurrentRelease,
   resolveLaunchExecutable,
@@ -71,6 +71,7 @@ import {
 import {
   isAllowedRendererNavigation,
   isAllowedRendererPermission,
+  isAllowedSubframeNavigation,
   mergeHostResolverRules,
   mergeProxyBypassList,
   resolveWindowBackgroundColor,
@@ -400,6 +401,7 @@ if (!singleInstanceLock) {
       win.close();
     },
     destroy: () => {
+      persistCurrentWindowBounds(win);
       win.destroy();
     },
   });
@@ -409,8 +411,10 @@ if (!singleInstanceLock) {
   let notificationsRef: NotificationService | null = null;
   const htmlFullScreenWindows = new WeakSet<BrowserWindow>();
   const preHtmlFullScreenStates = new WeakMap<BrowserWindow, PersistedWindowState>();
+  const boundsSaveCancelers = new WeakMap<BrowserWindow, () => void>();
 
   const persistCurrentWindowBounds = (win: BrowserWindow): void => {
+    boundsSaveCancelers.get(win)?.();
     if (win.isDestroyed()) return;
     const isHtmlFullScreen = htmlFullScreenWindows.has(win);
     const next = selectPersistedWindowState(
@@ -477,10 +481,16 @@ if (!singleInstanceLock) {
     createBrowserWindow: async (initialUrl) => {
       const savedBounds = await readWindowState(userDataDir);
       const workAreas = screen.getAllDisplays().map((display) => display.workArea);
-      const bounds = rescueWindowBounds(savedBounds, workAreas, {
-        width: WINDOW_WIDTH,
-        height: WINDOW_HEIGHT,
-      });
+      const primaryWorkArea = screen.getPrimaryDisplay().workArea;
+      const bounds = rescueWindowBounds(
+        savedBounds,
+        workAreas,
+        {
+          width: WINDOW_WIDTH,
+          height: WINDOW_HEIGHT,
+        },
+        primaryWorkArea,
+      );
 
       const win = new BrowserWindow({
         ...(bounds.x !== undefined && bounds.y !== undefined ? { x: bounds.x, y: bounds.y } : {}),
@@ -514,6 +524,7 @@ if (!singleInstanceLock) {
           boundsSaveTimer = null;
         }
       };
+      boundsSaveCancelers.set(win, cancelBoundsSave);
       const scheduleBoundsSave = (): void => {
         if (htmlFullScreenWindows.has(win)) return;
         cancelBoundsSave();
@@ -565,13 +576,36 @@ if (!singleInstanceLock) {
           event.preventDefault();
         }
       });
-      win.webContents.on('will-navigate', (event, targetUrl) => {
+      const handleMainFrameNavigation = (
+        preventDefault: () => void,
+        targetUrl: string,
+        openExternalOnBlock: boolean,
+      ): void => {
         if (isAllowedRendererNavigation(targetUrl, devRendererOrigin ?? daemon.currentConnection?.url ?? null)) {
           return;
         }
-        event.preventDefault();
-        const external = tryValidateExternalForNavigation(targetUrl);
-        if (external !== null) void shell.openExternal(external);
+        preventDefault();
+        if (openExternalOnBlock) {
+          const external = tryValidateExternalForNavigation(targetUrl);
+          if (external !== null) void shell.openExternal(external);
+        }
+      };
+      win.webContents.on('will-navigate', (event, targetUrl) => {
+        handleMainFrameNavigation(() => { event.preventDefault(); }, targetUrl, true);
+      });
+      win.webContents.on('will-redirect', (details) => {
+        if (details.isMainFrame) {
+          handleMainFrameNavigation(() => { details.preventDefault(); }, details.url, false);
+        } else if (!isAllowedSubframeNavigation(details.url)) {
+          details.preventDefault();
+        }
+      });
+      win.webContents.on('will-frame-navigate', (details) => {
+        if (details.isMainFrame) {
+          handleMainFrameNavigation(() => { details.preventDefault(); }, details.url, true);
+        } else if (!isAllowedSubframeNavigation(details.url)) {
+          details.preventDefault();
+        }
       });
       win.webContents.setWindowOpenHandler(({ url }) => {
         const external = tryValidateExternalForNavigation(url);
@@ -708,6 +742,7 @@ if (!singleInstanceLock) {
       ? { updaterFeedBaseUrl: resolvedUpdaterConfig.updaterFeedBaseUrl }
       : {}),
     getEnvFeedUrlOverride: () => process.env['KIKI_UPDATE_FEED_URL'],
+    allowInsecureLoopbackFeedOverride: !app.isPackaged,
   });
 
   const confirmShutdownDialog = async (_reason: string, pendingWork: readonly string[]): Promise<boolean> => {
@@ -873,21 +908,31 @@ if (!singleInstanceLock) {
     sendToRenderer(IPC_EVENTS.subscribeUrl, intent.url);
   });
 
-  registerDesktopIpc(ipcMain, {
-    daemon,
-    windows,
-    notifications,
-    files,
-    prefsAndUpdates,
-    subscribeQueue,
-    spaces,
-    spaceWindowMode: instanceIdentity.effectiveWindowMode,
-    kimiHome,
-    openLogDirectory: async (dirPath) => {
-      await mkdir(dirPath, { recursive: true });
-      await files.openPath(dirPath);
+  registerDesktopIpc(
+    ipcMain,
+    {
+      daemon,
+      windows,
+      notifications,
+      files,
+      prefsAndUpdates,
+      subscribeQueue,
+      spaces,
+      spaceWindowMode: instanceIdentity.effectiveWindowMode,
+      kimiHome,
+      openLogDirectory: async (dirPath) => {
+        await mkdir(dirPath, { recursive: true });
+        await files.openPath(dirPath);
+      },
     },
-  });
+    {
+      authorizeSender: (event) =>
+        isAuthorizedIpcSender(event, {
+          expectedOrigin: effectiveRendererOrigin,
+          getMainWindow: () => activeBrowserWindow,
+        }),
+    },
+  );
 
   const switchToSpaceInCurrentWindow = async (space: DesktopSpace): Promise<void> => {
     const targetPrefs = await prefsAndUpdates.readPrefs(space.path);

@@ -34,6 +34,56 @@ export interface IpcRegistrar {
   handle(channel: string, listener: (event: unknown, payload: unknown) => unknown): void;
 }
 
+export interface IpcInvokeEventLike {
+  readonly senderFrame?: { readonly url?: string } | null;
+  readonly sender?: { readonly mainFrame?: unknown } | null;
+}
+
+export interface IpcSenderGuardOptions {
+  readonly expectedOrigin: string;
+  readonly getMainWindow?: () => {
+    readonly isDestroyed: () => boolean;
+    readonly webContents: { readonly mainFrame: unknown };
+  } | null;
+}
+
+export interface RegisterDesktopIpcOptions {
+  readonly authorizeSender?: (event: unknown) => boolean;
+}
+
+function matchesExpectedOrigin(frameUrl: string, expectedOrigin: string): boolean {
+  const parsedFrame = URL.parse(frameUrl);
+  const parsedExpected = URL.parse(expectedOrigin);
+  if (parsedFrame === null || parsedExpected === null) return false;
+  const frameProtocol = parsedFrame.protocol.toLowerCase();
+  const expectedProtocol = parsedExpected.protocol.toLowerCase();
+  if (expectedProtocol === 'kiki-app:') {
+    return (
+      frameProtocol === 'kiki-app:' &&
+      parsedFrame.hostname.toLowerCase() === parsedExpected.hostname.toLowerCase()
+    );
+  }
+  return parsedFrame.origin === parsedExpected.origin;
+}
+
+export function isAuthorizedIpcSender(event: unknown, options: IpcSenderGuardOptions): boolean {
+  if (typeof event !== 'object' || event === null) return false;
+  const invokeEvent = event as IpcInvokeEventLike;
+  const senderFrame = invokeEvent.senderFrame;
+  if (senderFrame === null || senderFrame === undefined || typeof senderFrame.url !== 'string') {
+    return false;
+  }
+  if (options.getMainWindow !== undefined) {
+    const win = options.getMainWindow();
+    if (win === null || win.isDestroyed() || senderFrame !== win.webContents.mainFrame) {
+      return false;
+    }
+  } else if (invokeEvent.sender?.mainFrame !== undefined && senderFrame !== invokeEvent.sender.mainFrame) {
+    return false;
+  }
+  return matchesExpectedOrigin(senderFrame.url, options.expectedOrigin);
+}
+
 export type IpcHandlerMap = Readonly<Record<IpcChannel, (payload: unknown) => unknown>>;
 
 export function createIpcHandlers(services: DesktopServices): IpcHandlerMap {
@@ -425,10 +475,20 @@ export function createIpcHandlers(services: DesktopServices): IpcHandlerMap {
   };
 }
 
-export function registerDesktopIpc(ipcMain: IpcRegistrar, services: DesktopServices): IpcHandlerMap {
+export function registerDesktopIpc(
+  ipcMain: IpcRegistrar,
+  services: DesktopServices,
+  options?: RegisterDesktopIpcOptions,
+): IpcHandlerMap {
   const handlers = createIpcHandlers(services);
+  const authorizeSender = options?.authorizeSender;
   for (const [channel, handler] of Object.entries(handlers)) {
-    ipcMain.handle(channel, (_event, payload) => handler(payload));
+    ipcMain.handle(channel, (event, payload) => {
+      if (authorizeSender !== undefined && !authorizeSender(event)) {
+        throw new Error(`Unauthorized IPC sender for channel ${channel}`);
+      }
+      return handler(payload);
+    });
   }
   return handlers;
 }

@@ -627,11 +627,28 @@ export function useMultiSpaceSessions({
   const snapshotsRef = useRef(snapshots);
   snapshotsRef.current = snapshots;
   const loadingMoreRef = useRef(new Set<string>());
+  const loadMoreControllersRef = useRef(new Map<string, AbortController>());
   const sidebarFilterRef = useRef(sidebarFilter);
   sidebarFilterRef.current = sidebarFilter;
   const sidebarFilterSig = filterSignatureOf(sidebarFilter);
   const sidebarFilterSigRef = useRef(sidebarFilterSig);
   sidebarFilterSigRef.current = sidebarFilterSig;
+
+  useEffect(() => {
+    const controllers = loadMoreControllersRef.current;
+    const abortAll = () => {
+      for (const controller of controllers.values()) {
+        controller.abort();
+      }
+      controllers.clear();
+      if (loadingMoreRef.current.size > 0) {
+        loadingMoreRef.current.clear();
+        setLoadingMoreSpaces(new Set());
+      }
+    };
+    abortAll();
+    return abortAll;
+  }, [sidebarFilterSig]);
 
   useEffect(() => {
     const pool = poolRef.current;
@@ -1038,7 +1055,7 @@ export function useMultiSpaceSessions({
       const snap = snapshots.get(key);
       const remoteSessions = dedupeSessionsById(isActiveRemote ? activeSessions : (snap?.sessions ?? []), true);
       const remoteRooms = isActiveRemote ? activeRooms : (snap?.rooms ?? []);
-      const remoteWorkspaces = isActiveRemote ? activeWorkspaces : (snap?.workspaces ?? []);
+      const remoteWorkspaces = isActiveRemote && activeWorkspaces.length > 0 ? activeWorkspaces : (snap?.workspaces ?? []);
       const remoteUnits = isActiveRemote
         ? (activeSidebarUnits ?? sessionsToFallbackUnits(remoteSessions))
         : (snap?.unitPages !== undefined
@@ -1312,24 +1329,30 @@ export function useMultiSpaceSessions({
     const targetClient = resolveSpaceClient(targetSpaceKey);
     if (targetClient === null) return;
 
+    const controller = new AbortController();
+    loadMoreControllersRef.current.set(targetSpaceKey, controller);
     loadingMoreRef.current.add(targetSpaceKey);
     setLoadingMoreSpaces(new Set(loadingMoreRef.current));
     const filter = sidebarFilterRef.current;
     const capturedFilterSig = sidebarFilterSigRef.current;
+    const capturedCursor = currentSnap.nextSessionCursor;
     const sort = filter?.sort ?? 'updated_desc';
     try {
       const sidebarRest = targetClient.klient.rest?.sidebar;
       if (currentSnap.sidebarGroupsCapable && sidebarRest !== undefined && currentSnap.unitPages !== undefined) {
         try {
-          const page = await sidebarRest.list({
-            ...buildRemoteSidebarQuery(filter),
-            cursor: currentSnap.nextSessionCursor,
-          });
-          if (sidebarFilterSigRef.current !== capturedFilterSig) return;
+          const page = await sidebarRest.list(
+            {
+              ...buildRemoteSidebarQuery(filter),
+              cursor: capturedCursor,
+            },
+            { signal: controller.signal },
+          );
+          if (controller.signal.aborted || sidebarFilterSigRef.current !== capturedFilterSig) return;
           setSnapshots((prev) => {
             const existing = prev.get(targetSpaceKey);
-            if (existing?.unitPages === undefined) return prev;
-            const nextPages = appendSidebarPage(existing.unitPages, page, currentSnap.nextSessionCursor);
+            if (existing?.unitPages === undefined || existing.nextSessionCursor !== capturedCursor) return prev;
+            const nextPages = appendSidebarPage(existing.unitPages, page, capturedCursor);
             const last = nextPages.pages.at(-1);
             const next = new Map(prev);
             next.set(targetSpaceKey, {
@@ -1342,10 +1365,10 @@ export function useMultiSpaceSessions({
             return next;
           });
         } catch (cause: unknown) {
-          if (sidebarFilterSigRef.current !== capturedFilterSig) return;
+          if (controller.signal.aborted || sidebarFilterSigRef.current !== capturedFilterSig) return;
           if (isPageTokenMismatchError(cause)) {
-            const head = await fetchSpaceHead(targetClient, new AbortController().signal, filter, metaCacheRef.current);
-            if (sidebarFilterSigRef.current !== capturedFilterSig) return;
+            const head = await fetchSpaceHead(targetClient, controller.signal, filter, metaCacheRef.current);
+            if (controller.signal.aborted || sidebarFilterSigRef.current !== capturedFilterSig) return;
             setSnapshots((prev) => {
               const next = new Map(prev);
               next.set(targetSpaceKey, mergeSpaceSnapshot(undefined, head, Date.now(), sort));
@@ -1358,16 +1381,19 @@ export function useMultiSpaceSessions({
         return;
       }
 
-      const page = await targetClient.listSessions({
-        before_id: currentSnap.nextSessionCursor,
-        include_archive: filter?.showArchived || undefined,
-        include_private: filter?.includePrivate || undefined,
-        private_only: filter?.privateOnly || undefined,
-      });
-      if (sidebarFilterSigRef.current !== capturedFilterSig) return;
+      const page = await targetClient.listSessions(
+        {
+          before_id: capturedCursor,
+          include_archive: filter?.showArchived || undefined,
+          include_private: filter?.includePrivate || undefined,
+          private_only: filter?.privateOnly || undefined,
+        },
+        { signal: controller.signal },
+      );
+      if (controller.signal.aborted || sidebarFilterSigRef.current !== capturedFilterSig) return;
       setSnapshots((prev) => {
         const existing = prev.get(targetSpaceKey);
-        if (existing === undefined) return prev;
+        if (existing === undefined || existing.nextSessionCursor !== capturedCursor) return prev;
         const seenIds = new Set(existing.sessions.map((session) => session.id));
         const appended = page.items.filter((session) => !seenIds.has(session.id));
         const next = new Map(prev);
@@ -1381,9 +1407,15 @@ export function useMultiSpaceSessions({
         });
         return next;
       });
+    } catch (cause: unknown) {
+      if (controller.signal.aborted) return;
+      throw cause;
     } finally {
-      loadingMoreRef.current.delete(targetSpaceKey);
-      setLoadingMoreSpaces(new Set(loadingMoreRef.current));
+      if (loadMoreControllersRef.current.get(targetSpaceKey) === controller) {
+        loadMoreControllersRef.current.delete(targetSpaceKey);
+        loadingMoreRef.current.delete(targetSpaceKey);
+        setLoadingMoreSpaces(new Set(loadingMoreRef.current));
+      }
     }
   }, [resolveSpaceClient]);
 
@@ -1392,6 +1424,7 @@ export function useMultiSpaceSessions({
     const sidebarRest = targetClient?.klient.rest?.sidebar;
     if (sidebarRest === undefined) return;
     const filter = sidebarFilterRef.current;
+    const capturedFilterSig = sidebarFilterSigRef.current;
     const response = await sidebarRest.groupMembers(groupId, {
       cursor,
       page_size: 50,
@@ -1399,6 +1432,7 @@ export function useMultiSpaceSessions({
       ...(filter?.includePrivate ? { include_private: true } : {}),
       ...(filter?.privateOnly ? { private_only: true } : {}),
     });
+    if (sidebarFilterSigRef.current !== capturedFilterSig) return;
     setSnapshots((prev) => {
       const existing = prev.get(targetSpaceKey);
       if (existing?.unitPages === undefined) return prev;

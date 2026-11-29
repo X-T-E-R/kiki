@@ -79,6 +79,17 @@ export function isAllowedRendererNavigation(targetUrl: string, daemonOrigin: str
   return parsedTarget.origin === parsedOrigin.origin;
 }
 
+export function isAllowedSubframeNavigation(targetUrl: string): boolean {
+  if (targetUrl === 'about:blank' || targetUrl === 'about:srcdoc') return true;
+  const parsed = URL.parse(targetUrl);
+  if (parsed === null) return false;
+  const protocol = parsed.protocol.toLowerCase();
+  if (protocol === 'http:' || protocol === 'https:' || protocol === 'blob:') {
+    return true;
+  }
+  return protocol === 'kiki-app:' && parsed.hostname.toLowerCase() === 'localhost';
+}
+
 const TRUSTED_RENDERER_PERMISSIONS = new Set([
   'clipboard-read',
   'clipboard-sanitized-write',

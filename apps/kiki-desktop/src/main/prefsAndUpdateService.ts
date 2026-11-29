@@ -57,6 +57,36 @@ export function normalizeHttpsUpdaterFeedBaseUrl(rawUrl: unknown): string | null
   return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
 }
 
+export function normalizeUpdaterFeedOverrideUrl(
+  rawUrl: unknown,
+  options?: { readonly allowInsecureLoopback?: boolean },
+): string | null {
+  const httpsNormalized = normalizeHttpsUpdaterFeedBaseUrl(rawUrl);
+  if (httpsNormalized !== null) return httpsNormalized;
+  if (options?.allowInsecureLoopback !== true || typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (trimmed === '' || /[\u0000-\u001F\u007F\s]/.test(trimmed)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  const isLoopback = hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]';
+  if (
+    parsed.protocol !== 'http:' ||
+    !isLoopback ||
+    parsed.username !== '' ||
+    parsed.password !== '' ||
+    parsed.search !== '' ||
+    parsed.hash !== ''
+  ) {
+    return null;
+  }
+  return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
+}
+
 export function resolveCustomUpdaterFeedUrl(
   updaterFeedBaseUrl: string | undefined,
   channel: UpdateChannel,
@@ -155,6 +185,7 @@ export function createElectronUpdaterAdapter(params: {
   readonly distribution: DesktopDistribution;
   readonly updaterFeedBaseUrl?: string;
   readonly getEnvFeedUrlOverride?: () => string | undefined;
+  readonly allowInsecureLoopbackFeedOverride?: boolean;
 }): UpdaterFeedAdapter {
   const applyChannelAndFeed = (channel: UpdateChannel): void => {
     params.autoUpdater.allowPrerelease = channel === 'beta';
@@ -169,7 +200,13 @@ export function createElectronUpdaterAdapter(params: {
     }
     const envOverride = params.getEnvFeedUrlOverride?.()?.trim();
     if (envOverride !== undefined && envOverride !== '') {
-      params.autoUpdater.setFeedURL({ provider: 'generic', url: envOverride });
+      const validatedOverride = normalizeUpdaterFeedOverrideUrl(envOverride, {
+        allowInsecureLoopback: params.allowInsecureLoopbackFeedOverride === true,
+      });
+      if (validatedOverride === null) {
+        throw new Error('Invalid KIKI_UPDATE_FEED_URL: expected an https:// feed URL');
+      }
+      params.autoUpdater.setFeedURL({ provider: 'generic', url: validatedOverride });
     }
   };
 

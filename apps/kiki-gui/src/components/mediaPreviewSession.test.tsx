@@ -267,8 +267,14 @@ describe('session media preview', () => {
     });
     vi.stubGlobal('createImageBitmap', createBitmap);
     vi.stubGlobal('OffscreenCanvas', offscreen);
+    const revokedBefore = vi.mocked(URL.revokeObjectURL).mock.calls.length;
     try {
-      await expect(previewThumbnail(new Uint8Array([1, 2, 3]), 'image/png')).resolves.toBe('blob:kiki-session-media');
+      const handle = await previewThumbnail(new Uint8Array([1, 2, 3]), 'image/png');
+      expect(handle?.url).toBe('blob:kiki-session-media');
+      handle?.release();
+      handle?.release();
+      expect(vi.mocked(URL.revokeObjectURL).mock.calls.length - revokedBefore).toBe(1);
+      expect(vi.mocked(URL.revokeObjectURL)).toHaveBeenLastCalledWith('blob:kiki-session-media');
       expect(createBitmap).toHaveBeenCalledTimes(1);
       expect(offscreen).toHaveBeenCalledWith(768, 384);
       expect(drawImage).toHaveBeenCalledWith(bitmap, 0, 0, 768, 384);

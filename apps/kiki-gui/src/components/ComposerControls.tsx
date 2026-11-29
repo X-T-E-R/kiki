@@ -77,19 +77,29 @@ export const ComposerCardContext = createContext<RefObject<HTMLElement | null> |
 export function useComposerPanelAnchor(rootRef: RefObject<HTMLElement | null>, open?: unknown): void {
   const cardRef = useContext(ComposerCardContext);
   useLayoutEffect(() => {
+    if (open === false) return;
     const root = rootRef.current;
     if (root === null || cardRef === undefined) return;
-    const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(() => { measure(); });
+    const written: Record<string, string> = {};
+    const setVar = (name: string, value: string) => {
+      if (written[name] === value) return;
+      written[name] = value;
+      root.style.setProperty(name, value);
+    };
     let observed: HTMLElement | null = null;
+    let frame: number | undefined;
+    let tracking = false;
+    const isPanelExpanded = () => open === true || (open !== undefined && Boolean(open)) || root.querySelector('[aria-expanded="true"]') !== null;
     const measure = () => {
       const card = cardRef.current;
       if (card === null) return;
-      if (observed !== card) {
+      if (tracking && observed !== card) {
         if (observed !== null) observer?.unobserve(observed);
         observed = card;
         observer?.observe(card);
         if (card.parentElement !== null) observer?.observe(card.parentElement);
       }
+      // Read phase: batch all layout queries before any style mutations.
       const origin = root.querySelector<HTMLElement>(':scope > [data-searchable-select]') ?? root;
       const rootRect = origin.getBoundingClientRect();
       const cardRect = card.getBoundingClientRect();
@@ -98,10 +108,6 @@ export function useComposerPanelAnchor(rootRef: RefObject<HTMLElement | null>, o
         viewportHeight > 0
           ? Math.min(cardRect.top - PANEL_GAP_PX, viewportHeight - 8)
           : cardRect.top - PANEL_GAP_PX;
-      root.style.setProperty('--cp-bottom', `${Math.max(0, rootRect.bottom - panelBottomEdge)}px`);
-      root.style.setProperty('--cp-left', `${cardRect.left - rootRect.left}px`);
-      root.style.setProperty('--cp-right', `${rootRect.right - cardRect.right}px`);
-      root.style.setProperty('--cp-max-w', `${cardRect.width}px`);
       let clipTop = 0;
       for (let node = origin.parentElement; node !== null; node = node.parentElement) {
         if (card.contains(node)) continue;
@@ -118,13 +124,13 @@ export function useComposerPanelAnchor(rootRef: RefObject<HTMLElement | null>, o
         hardCap,
         Math.max(Math.min(160, hardCap), Math.floor(panelBottomEdge - clipTop - 8)),
       );
-      root.style.setProperty('--cp-max-h', `${roomAbove}px`);
+      // Write phase: mutate custom properties only when values change.
+      setVar('--cp-bottom', `${Math.max(0, rootRect.bottom - panelBottomEdge)}px`);
+      setVar('--cp-left', `${cardRect.left - rootRect.left}px`);
+      setVar('--cp-right', `${rootRect.right - cardRect.right}px`);
+      setVar('--cp-max-w', `${cardRect.width}px`);
+      setVar('--cp-max-h', `${roomAbove}px`);
     };
-    measure();
-    let frame: number | undefined = requestAnimationFrame(() => {
-      frame = undefined;
-      measure();
-    });
     const scheduleMeasure = () => {
       if (frame !== undefined) return;
       frame = requestAnimationFrame(() => {
@@ -132,8 +138,12 @@ export function useComposerPanelAnchor(rootRef: RefObject<HTMLElement | null>, o
         measure();
       });
     };
+    const observer = typeof ResizeObserver === 'undefined'
+      ? undefined
+      : new ResizeObserver(() => {
+          scheduleMeasure();
+        });
     const onScroll = (event: Event) => {
-      if (open === false) return;
       const target = event.target;
       const card = cardRef.current;
       if (
@@ -147,17 +157,62 @@ export function useComposerPanelAnchor(rootRef: RefObject<HTMLElement | null>, o
       }
       scheduleMeasure();
     };
-    root.addEventListener('pointerdown', measure, true);
-    root.addEventListener('keydown', measure, true);
-    window.addEventListener('resize', scheduleMeasure);
-    window.addEventListener('scroll', onScroll, true);
-    return () => {
-      if (frame !== undefined) cancelAnimationFrame(frame);
-      root.removeEventListener('pointerdown', measure, true);
-      root.removeEventListener('keydown', measure, true);
-      window.removeEventListener('resize', scheduleMeasure);
+    const onResize = () => {
+      scheduleMeasure();
+    };
+    const startTracking = () => {
+      if (tracking) return;
+      tracking = true;
+      window.addEventListener('resize', onResize);
+      window.addEventListener('scroll', onScroll, true);
+      measure();
+      scheduleMeasure();
+    };
+    const stopTracking = () => {
+      if (!tracking) return;
+      tracking = false;
+      if (frame !== undefined) {
+        cancelAnimationFrame(frame);
+        frame = undefined;
+      }
+      window.removeEventListener('resize', onResize);
       window.removeEventListener('scroll', onScroll, true);
       observer?.disconnect();
+      observed = null;
+      for (const key of Object.keys(written)) delete written[key];
+    };
+    const syncTracking = () => {
+      if (isPanelExpanded()) {
+        startTracking();
+      } else {
+        stopTracking();
+      }
+    };
+    const onInteract = () => {
+      measure();
+    };
+    let mutationObserver: MutationObserver | undefined;
+    if (open === undefined && typeof MutationObserver !== 'undefined') {
+      mutationObserver = new MutationObserver(() => {
+        syncTracking();
+      });
+      mutationObserver.observe(root, {
+        attributes: true,
+        attributeFilter: ['aria-expanded'],
+        childList: true,
+        subtree: true,
+      });
+    }
+    syncTracking();
+    root.addEventListener('pointerdown', onInteract, true);
+    root.addEventListener('keydown', onInteract, true);
+    root.addEventListener('click', onInteract, true);
+    return () => {
+      mutationObserver?.disconnect();
+      stopTracking();
+      root.removeEventListener('pointerdown', onInteract, true);
+      root.removeEventListener('keydown', onInteract, true);
+      root.removeEventListener('click', onInteract, true);
     };
   }, [rootRef, cardRef, open]);
 }
