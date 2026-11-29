@@ -1,13 +1,13 @@
 // @vitest-environment jsdom
 
-import { beforeEach, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 
-import type { RemoteConnection } from '@kiki/protocol';
+import type { RelayStatus, RemoteConnection } from '@kiki/protocol';
 
 import {
-  browsableRemote, completeConnectionEndpoint, connectionAddress, connectionIdOfSpaceKey, connectionStateTone, dedupeCanonicalGuiConnections, endpointIssue, endpointNetworkKind, fingerprint, formatPairingCode, formatPairingUri, identityBlock, pairingCodeIssue, parsePairingUri,
+  browsableRemote, completeConnectionEndpoint, connectionAddress, connectionIdOfSpaceKey, connectionStateTone, dedupeCanonicalGuiConnections, endpointIssue, endpointNetworkKind, fingerprint, formatByteCount, formatPairingCode, formatPairingUri, identityBlock, pairingCodeIssue, parsePairingUri,
   invitationBlock, labelIssue, readExtendedRemoteConnection, readIdentityBlock, readInvitationBlock, remoteSpaceKey, remoteSpaceScope,
-  remoteSummaryView, purposeKeys, spacePlatformLabel,
+  remoteSummaryView, purposeKeys, shouldAcceptRelayStatusRevision, spacePlatformLabel,
 } from './remoteConnections';
 import { dedupeSshHostsForOverview } from '../components/SpacesOverviewPage';
 import { buildRemoteCandidateRoutes } from '../components/settings/remote/RemotePathDiagnostics';
@@ -286,5 +286,44 @@ describe('calm 5-tone states, canonical deduplication, candidate routes & SSH de
     ];
     const deduped = dedupeSshHostsForOverview(hosts);
     expect(deduped.map((h) => h.id)).toEqual(['studio-mac', 'gpu-alice', 'gpu-bob']);
+  });
+});
+
+describe('Relay v2 revision guard & RemotePathDiagnostics P2P/transit provenance', () => {
+  it('guards relay status updates by monotonic revision and formats byte counts honestly', () => {
+    const base: RelayStatus = {
+      schemaVersion: 1,
+      inboundEnabled: true,
+      standbyNodeIds: [],
+      nodes: [],
+      subscriptions: [],
+      revision: 5,
+    };
+    expect(shouldAcceptRelayStatusRevision(null, base)).toBe(true);
+    expect(shouldAcceptRelayStatusRevision(base, { ...base, revision: 6 })).toBe(true);
+    expect(shouldAcceptRelayStatusRevision(base, { ...base, revision: 5 })).toBe(true);
+    expect(shouldAcceptRelayStatusRevision(base, { ...base, revision: 4 })).toBe(false);
+    expect(shouldAcceptRelayStatusRevision(base, { ...base, revision: undefined })).toBe(false);
+    expect(formatByteCount(undefined)).toBeUndefined();
+    expect(formatByteCount(840)).toBe('840 B');
+    expect(formatByteCount(2048)).toBe('2.0 KiB');
+    expect(formatByteCount(3_670_016)).toBe('3.5 MiB');
+
+    const p2pExt = readExtendedRemoteConnection(
+      record({
+        activeTransport: 'relay',
+        forceRelay: true,
+        pathSnapshot: {
+          revision: 4,
+          carrier: 'p2p_ice',
+          pinVerified: true,
+          hops: ['This computer', 'Studio MacBook Air'],
+          rttMs: 24,
+        },
+      }),
+    );
+    expect(p2pExt.activeTransport).toBe('p2p_ice');
+    expect(p2pExt.forceRelay).toBe(true);
+    expect(p2pExt.pathSnapshot?.pinVerified).toBe(true);
   });
 });

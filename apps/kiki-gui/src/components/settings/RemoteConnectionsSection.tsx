@@ -20,7 +20,8 @@ import { useI18n } from '../../i18n';
 import { isLocalOwnerRequiredError, isPeerConnectionSource } from '../../lib/peerAccess';
 import {
   browsableRemote, connectionAddress, connectionsApi, fingerprint, formatCompactRtt, hasGuiPurpose,
-  isRemoteReachableState, readExtendedRemoteConnection, remoteConnectionKeys, remoteSummaryView, spacePlatformLabel, useRemoteConnections,
+  isRemoteReachableState, readExtendedRemoteConnection, remoteConnectionKeys, remoteSummaryView,
+  spacePlatformLabel, updateRemoteConnectionPolicy, useRemoteConnections,
 } from '../../lib/remoteConnections';
 import {
   hasThreadBridgesApi,
@@ -41,7 +42,11 @@ import { SECONDARY_BUTTON } from '../ui';
 import { SectionCard } from './SectionCard';
 import { SpaceRowMenu } from './spaces/SpaceRowMenu';
 import { PairSheet } from './remote/PairSheet';
-import { RemotePathDiagnostics } from './remote/RemotePathDiagnostics';
+import {
+  RemoteCarrierPill,
+  RemoteE2eeBadge,
+  RemotePathDiagnostics,
+} from './remote/RemotePathDiagnostics';
 import { ThreadMessagesPanel } from './remote/ThreadMessagesPanel';
 import { RemoteStateChip, connectionFailureText } from './remote/parts';
 import { useRemoteSpaceEntry } from './remote/useRemoteSpaceEntry';
@@ -66,7 +71,7 @@ export function RemoteConnectionsSection() {
   const [menu, setMenu] = useState<{ record: RemoteConnection; anchor: DOMRect; anchorElement: HTMLElement } | null>(null);
   const [feedback, setFeedback] = useState<Feedback>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [diagOpenId, setDiagOpenId] = useState<string | null>(null);
+  const [openDiagIds, setOpenDiagIds] = useState<ReadonlySet<string>>(() => new Set());
   const records = connections.data ?? [];
   const api = control === null ? null : connectionsApi(control);
   const enterRemoteSpace = useRemoteSpaceEntry();
@@ -136,14 +141,28 @@ export function RemoteConnectionsSection() {
                   key={record.id}
                   record={record}
                   busy={busyId === record.id}
-                  diagOpen={diagOpenId === record.id}
+                  diagOpen={openDiagIds.has(record.id)}
                   threadFact={threadFact}
-                  onToggleDiag={() => { setDiagOpenId((cur) => (cur === record.id ? null : record.id)); }}
+                  onToggleDiag={() => {
+                    setOpenDiagIds((cur) => {
+                      const next = new Set(cur);
+                      if (next.has(record.id)) next.delete(record.id);
+                      else next.add(record.id);
+                      return next;
+                    });
+                  }}
                   onReprobe={api === null ? undefined : () => {
                     run(
                       record,
                       (connection) => connection.retry(record.id),
                       { tone: 'success', text: t('st.remote.retried', { name: record.label }) },
+                    );
+                  }}
+                  onToggleForceRelay={control === null ? undefined : (forceRelay) => {
+                    run(
+                      record,
+                      () => updateRemoteConnectionPolicy(control, record.id, { forceRelay }),
+                      { tone: 'success', text: t('spaces.diag.forceRelayUpdated', { name: record.label }) },
                     );
                   }}
                   onEnter={() => { void enterRemoteSpace(record.id, record.label); }}
@@ -244,13 +263,14 @@ export function RemoteConnectionsSection() {
   );
 }
 
-function RemoteConnectionRow({ record, busy, diagOpen, threadFact, onToggleDiag, onReprobe, onEnter, onVerifyFingerprint, onMenu }: {
+function RemoteConnectionRow({ record, busy, diagOpen, threadFact, onToggleDiag, onReprobe, onToggleForceRelay, onEnter, onVerifyFingerprint, onMenu }: {
   record: RemoteConnection;
   busy: boolean;
   diagOpen: boolean;
   threadFact: ThreadMessageFact | null;
   onToggleDiag: () => void;
   onReprobe?: () => void;
+  onToggleForceRelay?: (forceRelay: boolean) => void;
   onEnter: () => void;
   onVerifyFingerprint?: () => void;
   onMenu: (anchor: DOMRect, element: HTMLElement) => void;
@@ -268,9 +288,10 @@ function RemoteConnectionRow({ record, busy, diagOpen, threadFact, onToggleDiag,
   const failureText = failure !== null ? t(failure) : record.lastError;
   const hasCounts = summary !== null && (summary.busy > 0 || summary.needsYou > 0);
   const platformLabel = spacePlatformLabel(summary?.platform);
-  const rttMs = reachable ? (summary?.rttMs ?? record.rttMs) : undefined;
+  const rttMs = reachable ? (ext.pathSnapshot?.rttMs ?? summary?.rttMs ?? record.rttMs) : undefined;
   const rttText = formatCompactRtt(rttMs);
   const borrowableTools = summary?.borrowableTools;
+  const activeCarrier = ext.pathSnapshot?.carrier ?? ext.activeTransport;
   return (
     <div role="listitem" data-remote-connection={record.id} data-remote-purpose={record.purposes.join('+')}
       data-remote-stale={summary !== null && summary.stale ? '' : undefined}
@@ -278,9 +299,20 @@ function RemoteConnectionRow({ record, busy, diagOpen, threadFact, onToggleDiag,
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2">
       <Icon name="web" size={14} className="shrink-0 text-ink-faint" />
       <div className="min-w-0 flex-1">
-        <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
           <span className="min-w-0 max-w-full truncate text-[13px] font-normal text-ink" title={record.label}>{record.label}</span>
           <RemoteStateChip state={ext.state} staleLabel={staleLabel} />
+          {reachable && activeCarrier !== undefined ? (
+            <RemoteCarrierPill carrier={activeCarrier} state={ext.state} />
+          ) : null}
+          {reachable && ext.pathSnapshot?.pinVerified === true ? (
+            <RemoteE2eeBadge pinVerified />
+          ) : null}
+          {ext.forceRelay ? (
+            <span className="shrink-0 rounded border border-hairline bg-ink/[0.04] px-1.5 py-0.5 text-[11px] leading-4 text-ink-faint">
+              {t('spaces.diag.forceRelayActive')}
+            </span>
+          ) : null}
         </div>
         <p className="mt-0.5 truncate font-mono text-[11px] text-ink-faint" data-remote-address title={record.endpoint}>
           {connectionAddress(record.endpoint)}
@@ -393,6 +425,7 @@ function RemoteConnectionRow({ record, busy, diagOpen, threadFact, onToggleDiag,
           failureText={failureText}
           busy={busy}
           onReprobe={onReprobe}
+          onToggleForceRelay={onToggleForceRelay}
         />
       ) : null}
     </div>

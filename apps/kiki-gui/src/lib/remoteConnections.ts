@@ -19,7 +19,26 @@
 import { useQuery } from '@tanstack/react-query';
 
 import type { ConnectionsFacade } from '@kiki/klient/http';
-import { extractRelayTargetFingerprint, formatPairingUri, isDirectConnectionHost, normalizePairingCode, normalizeRelayEndpoint, parsePairingUri, relayStatusSchema, type ConnectionIdentity, type RelayStatus, type RemoteConnection, type SpacePlatform, type SshRemoteProfile } from '@kiki/protocol';
+import {
+  connectionPathSnapshotSchema,
+  connectionPolicyPatchInputSchema,
+  extractRelayTargetFingerprint,
+  formatPairingUri,
+  isDirectConnectionHost,
+  normalizePairingCode,
+  normalizeRelayEndpoint,
+  parsePairingUri,
+  relayStatusSchema,
+  remoteConnectionSchema,
+  type ActiveTransport,
+  type ConnectionIdentity,
+  type ConnectionPathSnapshot,
+  type ConnectionPolicyPatchInput,
+  type RelayStatus,
+  type RemoteConnection,
+  type SpacePlatform,
+  type SshRemoteProfile,
+} from '@kiki/protocol';
 import type { I18nKey } from '@kiki/session-core/i18n';
 
 import type { KikiClient } from './client';
@@ -113,6 +132,42 @@ export function useInboundStatus(client: KikiClient | null) {
   });
 }
 
+export function shouldAcceptRelayStatusRevision(
+  current: RelayStatus | null | undefined,
+  incoming: RelayStatus,
+): boolean {
+  if (current === null || current === undefined) return true;
+  const curRev = current.revision;
+  const nextRev = incoming.revision;
+  if (typeof curRev === 'number' && typeof nextRev === 'number') {
+    return nextRev >= curRev;
+  }
+  if (typeof curRev === 'number' && nextRev === undefined) {
+    return false;
+  }
+  return true;
+}
+
+export async function updateRemoteConnectionPolicy(
+  client: KikiClient,
+  connectionId: string,
+  patch: ConnectionPolicyPatchInput,
+): Promise<RemoteConnection> {
+  if (typeof client.updateRemoteConnectionPolicy === 'function') {
+    return client.updateRemoteConnectionPolicy(connectionId, patch);
+  }
+  if (typeof client.requestApiJson === 'function') {
+    const body = connectionPolicyPatchInputSchema.parse(patch);
+    const raw = await client.requestApiJson<unknown>(
+      'PATCH',
+      `/remote-connections/${encodeURIComponent(connectionId)}/policy`,
+      { body },
+    );
+    return remoteConnectionSchema.parse(raw);
+  }
+  throw new Error('Remote connection policy updates require an HTTP connection to the server.');
+}
+
 export function useRelayStatus(
   client: KikiClient | null,
   options?: { readonly enabled?: boolean },
@@ -120,19 +175,31 @@ export function useRelayStatus(
   const canRequest =
     options?.enabled !== false &&
     client !== null &&
-    typeof client.requestApiJson === 'function';
+    (typeof client.getRelayStatus === 'function' || typeof client.requestApiJson === 'function');
   return useQuery<RelayStatus | null>({
     queryKey: [...remoteConnectionKeys.relays(), client?.baseUrl ?? null],
     enabled: canRequest,
     staleTime: 30_000,
     retry: false,
-    queryFn: async () => {
-      if (client === null || typeof client.requestApiJson !== 'function') {
-        return null;
+    structuralSharing: (oldData, newData) => {
+      const prev = oldData as RelayStatus | null | undefined;
+      const next = newData as RelayStatus | null;
+      if (next !== null && prev !== null && prev !== undefined && !shouldAcceptRelayStatusRevision(prev, next)) {
+        return prev;
       }
+      return next;
+    },
+    queryFn: async ({ signal }) => {
+      if (client === null) return null;
       try {
-        const raw = await client.requestApiJson<unknown>('GET', '/remote-connections/relays');
-        return relayStatusSchema.parse(raw);
+        if (typeof client.getRelayStatus === 'function') {
+          return await client.getRelayStatus(signal);
+        }
+        if (typeof client.requestApiJson === 'function') {
+          const raw = await client.requestApiJson<unknown>('GET', '/remote-connections/relays', { signal });
+          return relayStatusSchema.parse(raw);
+        }
+        return null;
       } catch {
         return null;
       }
@@ -146,8 +213,13 @@ export function deriveRelayStatusDotTone(
   if (status === null || status === undefined) return 'none';
   if (status.localServer?.state === 'error') return 'error';
   const enabledNodes = status.nodes.filter((node) => node.enabled);
+  const preferredId = status.policy?.preferredNodeId ?? undefined;
+  const isFallback =
+    preferredId !== undefined &&
+    (Boolean(status.preferredFallbackReason) ||
+      (status.homeNodeId !== undefined && status.homeNodeId !== preferredId));
   if (enabledNodes.some((node) => node.connected) || status.localServer?.state === 'running') {
-    return 'ok';
+    return isFallback ? 'warn' : 'ok';
   }
   if (enabledNodes.length > 0) {
     return enabledNodes.some((node) => Boolean(node.lastError)) ? 'warn' : 'idle';
@@ -182,14 +254,7 @@ export type ExtendedRemoteConnectionState =
   | 'degraded'
   | 'reconnecting';
 
-export type ActiveRemoteTransportKind =
-  | 'lan'
-  | 'tailscale'
-  | 'https'
-  | 'relay'
-  | 'peer_socket'
-  | 'ssh'
-  | 'ccp_tunnel';
+export type ActiveRemoteTransportKind = ActiveTransport;
 
 export interface ExtendedRemoteConnectionFields {
   readonly state: ExtendedRemoteConnectionState;
@@ -200,6 +265,8 @@ export interface ExtendedRemoteConnectionFields {
   readonly failureSinceAt?: number;
   readonly nextRetryAt?: number;
   readonly retryAttempt?: number;
+  readonly forceRelay: boolean;
+  readonly pathSnapshot?: ConnectionPathSnapshot;
 }
 
 const EXTENDED_STATES = new Set<string>([
@@ -216,7 +283,9 @@ const ACTIVE_TRANSPORTS = new Set<string>([
   'lan',
   'tailscale',
   'https',
+  'p2p_ice',
   'relay',
+  'relay_transit',
   'peer_socket',
   'ssh',
   'ccp_tunnel',
@@ -259,8 +328,14 @@ export function readExtendedRemoteConnection(
   const wireState = typeof bag['state'] === 'string' && EXTENDED_STATES.has(bag['state'])
     ? (bag['state'] as ExtendedRemoteConnectionState)
     : record.state;
+  const parsedSnapshot =
+    record.pathSnapshot !== undefined
+      ? connectionPathSnapshotSchema.safeParse(record.pathSnapshot)
+      : undefined;
+  const pathSnapshot = parsedSnapshot?.success ? parsedSnapshot.data : undefined;
+  const measuredRtt = pathSnapshot?.rttMs ?? record.rttMs;
   const effectiveState: ExtendedRemoteConnectionState =
-    wireState === 'online' && typeof record.rttMs === 'number' && record.rttMs >= 1000
+    wireState === 'online' && typeof measuredRtt === 'number' && measuredRtt >= 1000
       ? 'degraded'
       : wireState;
   const wireActiveEndpoint =
@@ -268,9 +343,11 @@ export function readExtendedRemoteConnection(
       ? bag['activeEndpoint'].trim()
       : undefined;
   const wireTransport =
-    typeof bag['activeTransport'] === 'string' && ACTIVE_TRANSPORTS.has(bag['activeTransport'])
-      ? (bag['activeTransport'] as ActiveRemoteTransportKind)
-      : inferEndpointTransportKind(wireActiveEndpoint ?? record.endpoint, record);
+    pathSnapshot !== undefined
+      ? pathSnapshot.carrier
+      : typeof bag['activeTransport'] === 'string' && ACTIVE_TRANSPORTS.has(bag['activeTransport'])
+        ? (bag['activeTransport'] as ActiveRemoteTransportKind)
+        : inferEndpointTransportKind(wireActiveEndpoint ?? record.endpoint, record);
   const reversePeerGrantId =
     typeof bag['reversePeerGrantId'] === 'string' && bag['reversePeerGrantId'] !== ''
       ? bag['reversePeerGrantId']
@@ -287,9 +364,12 @@ export function readExtendedRemoteConnection(
     typeof bag['retryAttempt'] === 'number' && Number.isFinite(bag['retryAttempt'])
       ? bag['retryAttempt']
       : undefined;
+  const forceRelay = bag['forceRelay'] === true;
   return {
     state: !record.enabled ? 'disabled' : effectiveState,
     rawState: wireState,
+    forceRelay,
+    ...(pathSnapshot !== undefined ? { pathSnapshot } : {}),
     ...(wireTransport !== undefined ? { activeTransport: wireTransport } : {}),
     ...(wireActiveEndpoint !== undefined ? { activeEndpoint: wireActiveEndpoint } : {}),
     ...(reversePeerGrantId !== undefined ? { reversePeerGrantId } : {}),
@@ -309,7 +389,18 @@ export function isRemoteReachable(record: RemoteConnection): boolean {
 
 export function formatCompactRtt(rttMs: number | undefined): string | undefined {
   if (typeof rttMs !== 'number' || !Number.isFinite(rttMs) || rttMs < 0) return undefined;
-  return rttMs >= 1000 ? `${(rttMs / 1000).toFixed(1)}s` : `${Math.round(rttMs)}ms`;
+  return rttMs >= 1000 ? `${(rttMs / 1000).toFixed(1)}s` : `${Math.round(rttMs)} ms`;
+}
+
+export function formatByteCount(bytes: number | undefined): string | undefined {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return undefined;
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const kib = bytes / 1024;
+  if (kib < 1024) return `${kib >= 100 ? Math.round(kib) : kib.toFixed(1)} KiB`;
+  const mib = kib / 1024;
+  if (mib < 1024) return `${mib >= 100 ? Math.round(mib) : mib.toFixed(1)} MiB`;
+  const gib = mib / 1024;
+  return `${gib.toFixed(2)} GiB`;
 }
 
 function remoteRecordRank(record: RemoteConnection): number {

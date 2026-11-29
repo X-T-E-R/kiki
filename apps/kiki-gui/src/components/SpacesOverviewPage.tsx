@@ -22,11 +22,8 @@ import { isDesktopHost } from '../host/host';
 import { useI18n } from '../i18n';
 import {
   browsableRemote,
-  connectionAddress,
   connectionsApi,
   dedupeCanonicalGuiConnections,
-  endpointNetworkKind,
-  extractRelayTargetFingerprint,
   formatCompactRtt,
   hasGuiPurpose,
   isRemoteReachable,
@@ -35,6 +32,7 @@ import {
   remoteSpaceKey,
   remoteSummaryView,
   spacePlatformLabel,
+  updateRemoteConnectionPolicy,
   useInboundStatus,
   useRelayStatus,
   useRemoteConnections,
@@ -76,6 +74,8 @@ import { AddConnectionBySshDialog } from './settings/remote/AddConnectionBySshDi
 import { PairSheet } from './settings/remote/PairSheet';
 import { ConnectionStateDot, connectionFailureText } from './settings/remote/parts';
 import {
+  RemoteCarrierPill,
+  RemoteE2eeBadge,
   RemotePathDiagnostics,
   progressiveReconnectCopy,
 } from './settings/remote/RemotePathDiagnostics';
@@ -104,30 +104,6 @@ const COMPACT_ROW_ACTION =
 
 const COMPACT_GHOST_ACTION =
   'inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-[12px] leading-4 font-normal text-ink-soft transition-colors hover:bg-ink/[0.05] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink pointer-coarse:min-h-10';
-
-function deriveTransportTag(record: RemoteConnection): string | null {
-  const ext = readExtendedRemoteConnection(record);
-  if (ext.activeTransport === 'ssh') return 'SSH';
-  if (ext.activeTransport === 'ccp_tunnel') return 'Tunnel';
-  if (ext.activeTransport === 'peer_socket') return 'Reverse';
-  if (ext.activeTransport === 'relay') return 'Relay';
-  if (ext.activeTransport === 'lan') return 'LAN';
-  if (ext.activeTransport === 'tailscale') return 'VPN';
-  const ep = (ext.activeEndpoint ?? record.endpoint).trim();
-  if (
-    ep.startsWith('ws://') ||
-    ep.startsWith('wss://') ||
-    extractRelayTargetFingerprint(ep) !== undefined
-  ) {
-    return 'Relay';
-  }
-  const net = endpointNetworkKind(ep);
-  if (net === 'lan') return 'LAN';
-  if (net === 'tailscale') return 'VPN';
-  if (net === 'https') return 'HTTPS';
-  if ((record.relayEndpoints?.length ?? 0) > 0) return 'Relay';
-  return null;
-}
 
 function sshHostOverviewScore(host: SshHost): number {
   const hostPart = host.hostname?.trim().toLowerCase();
@@ -260,7 +236,15 @@ export function SpacesOverviewPage({
   const [pairSheetOpen, setPairSheetOpen] = useState(false);
   const [createSpaceOpen, setCreateSpaceOpen] = useState(false);
   const [sshPairProfileId, setSshPairProfileId] = useState<string | null>(null);
-  const [diagOpenId, setDiagOpenId] = useState<string | null>(null);
+  const [openDiagIds, setOpenDiagIds] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleDiagId = (id: string) => {
+    setOpenDiagIds((cur) => {
+      const next = new Set(cur);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
   const [showBridgePeers, setShowBridgePeers] = useState(false);
   const [showAllSshHosts, setShowAllSshHosts] = useState(false);
   const [busyRemoteId, setBusyRemoteId] = useState<string | null>(null);
@@ -1051,15 +1035,9 @@ export function SpacesOverviewPage({
                   const browsable = browsableRemote(record);
                   const summary = remoteSummaryView(record);
                   const platform = spacePlatformLabel(summary?.platform);
-                  const transportTag = deriveTransportTag(record);
-                  const rttLabel = online ? formatCompactRtt(record.rttMs) : undefined;
-                  const transportBadge = [
-                    transportTag,
-                    rttLabel,
-                    degraded ? t('spaces.diag.degraded') : undefined,
-                  ]
-                    .filter((part): part is string => part !== null && part !== undefined)
-                    .join(' · ');
+                  const activeCarrier = ext.pathSnapshot?.carrier ?? ext.activeTransport;
+                  const effectiveRttMs = ext.pathSnapshot?.rttMs ?? record.rttMs;
+                  const rttLabel = online ? formatCompactRtt(effectiveRttMs) : undefined;
                   const reconnectCopy = reconnecting
                     ? progressiveReconnectCopy(record, t)
                     : undefined;
@@ -1109,7 +1087,7 @@ export function SpacesOverviewPage({
                           ),
                         })
                       : undefined;
-                  const showDiag = diagOpenId === record.id;
+                  const showDiag = openDiagIds.has(record.id);
                   const isBusy = busyRemoteId === record.id;
                   const displayState =
                     !record.enabled
@@ -1131,9 +1109,7 @@ export function SpacesOverviewPage({
                           if (online && browsable) {
                             enterRemoteComputer(record, false);
                           } else {
-                            setDiagOpenId((cur) =>
-                              cur === record.id ? null : record.id,
-                            );
+                            toggleDiagId(record.id);
                           }
                         }}
                         onKeyDown={(event) => {
@@ -1142,9 +1118,7 @@ export function SpacesOverviewPage({
                             if (online && browsable) {
                               enterRemoteComputer(record, false);
                             } else {
-                              setDiagOpenId((cur) =>
-                                cur === record.id ? null : record.id,
-                              );
+                              toggleDiagId(record.id);
                             }
                           }
                         }}
@@ -1166,16 +1140,20 @@ export function SpacesOverviewPage({
                                 {platform}
                               </span>
                             ) : null}
-                            {transportBadge !== '' ? (
-                              <span
-                                data-spaces-transport-badge={degraded ? 'degraded' : 'normal'}
-                                className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[11px] leading-4 tabular-nums ${
-                                  degraded
-                                    ? 'border border-amber-rule/40 bg-amber-card text-amber-ink'
-                                    : 'bg-ink/[0.055] text-ink-soft'
-                                }`}
-                              >
-                                {transportBadge}
+                            {online && activeCarrier !== undefined ? (
+                              <RemoteCarrierPill
+                                carrier={activeCarrier}
+                                state={ext.state}
+                                rttText={rttLabel}
+                                degradedLabel={degraded ? t('spaces.diag.degraded') : undefined}
+                              />
+                            ) : null}
+                            {online && ext.pathSnapshot?.pinVerified === true ? (
+                              <RemoteE2eeBadge pinVerified />
+                            ) : null}
+                            {ext.forceRelay ? (
+                              <span className="shrink-0 rounded border border-hairline bg-ink/[0.04] px-1.5 py-0.5 text-[11px] leading-4 text-ink-faint">
+                                {t('spaces.diag.forceRelayActive')}
                               </span>
                             ) : null}
                           </div>
@@ -1354,9 +1332,7 @@ export function SpacesOverviewPage({
                             data-spaces-remote-diag-toggle={record.id}
                             aria-expanded={showDiag}
                             onClick={() => {
-                              setDiagOpenId((cur) =>
-                                cur === record.id ? null : record.id,
-                              );
+                              toggleDiagId(record.id);
                             }}
                             className={COMPACT_GHOST_ACTION}
                           >
@@ -1447,6 +1423,17 @@ export function SpacesOverviewPage({
                               ? () => {
                                   void runRemoteAction(record.id, () =>
                                     connectionsApi(controlClient).retry(record.id),
+                                  );
+                                }
+                              : undefined
+                          }
+                          onToggleForceRelay={
+                            controlClient !== null
+                              ? (forceRelay) => {
+                                  void runRemoteAction(record.id, () =>
+                                    updateRemoteConnectionPolicy(controlClient, record.id, {
+                                      forceRelay,
+                                    }),
                                   );
                                 }
                               : undefined

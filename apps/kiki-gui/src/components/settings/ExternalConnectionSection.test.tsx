@@ -212,4 +212,180 @@ describe('External connection Encrypted Relay (kiki-relay)', () => {
       });
     });
   });
+
+  it('renders multi-region Access Points matrix, lock fallback banner, policy toggles, reconnect, revision guard, and 7 deploy recipes', async () => {
+    const rev5Status = {
+      schemaVersion: 1 as const,
+      revision: 5,
+      inboundEnabled: true,
+      homeNodeId: 'sg-1',
+      standbyNodeIds: ['eu-1'],
+      policy: {
+        preferredNodeId: 'tyo-1',
+        p2pEnabled: true,
+        relayTcpWssOnly: false,
+      },
+      preferredFallbackReason: 'Locked node Tokyo Edge unavailable; temporarily using SG Edge',
+      nodes: [
+        {
+          id: 'sg-1',
+          label: 'SG Edge',
+          url: 'wss://sg.example.com/kiki-relay',
+          role: 'auto' as const,
+          enabled: true,
+          tokenConfigured: true,
+          slot: 'home' as const,
+          connected: true,
+          rttMs: 42,
+          probeAgeMs: 12_000,
+          region: 'SG',
+          capabilities: {
+            impl: 'go' as const,
+            carriers: ['wss' as const],
+            stunPort: 3478,
+            bbr: 'active' as const,
+            transitPeers: ['eu-1'],
+          },
+        },
+        {
+          id: 'tyo-1',
+          label: 'Tokyo Edge',
+          url: 'wss://tyo.example.com/kiki-relay',
+          role: 'auto' as const,
+          enabled: true,
+          tokenConfigured: true,
+          slot: 'offline' as const,
+          connected: false,
+          region: 'TYO',
+          lastError: 'dial timeout',
+          capabilities: {
+            impl: 'go' as const,
+            carriers: ['wss' as const],
+            stunPort: 3478,
+            bbr: 'active' as const,
+          },
+        },
+        {
+          id: 'eu-1',
+          label: 'Frankfurt Transit',
+          url: 'wss://eu.example.com/kiki-relay',
+          role: 'backup-only' as const,
+          enabled: true,
+          tokenConfigured: true,
+          slot: 'standby' as const,
+          connected: true,
+          rttMs: 186,
+          probeAgeMs: 8_000,
+          region: 'EU',
+          capabilities: {
+            impl: 'go' as const,
+            carriers: ['wss' as const],
+            bbr: 'active' as const,
+            transitPeers: ['sg-1'],
+          },
+        },
+      ],
+      subscriptions: [],
+    };
+    const staleRev3Status = {
+      ...rev5Status,
+      revision: 3,
+      policy: { preferredNodeId: null, p2pEnabled: true, relayTcpWssOnly: false },
+      preferredFallbackReason: undefined,
+    };
+    const rev6TcpOnly = {
+      ...rev5Status,
+      revision: 6,
+      policy: { preferredNodeId: 'tyo-1', p2pEnabled: true, relayTcpWssOnly: true },
+    };
+    const rev7Cleared = {
+      ...rev6TcpOnly,
+      revision: 7,
+      policy: { preferredNodeId: null, p2pEnabled: true, relayTcpWssOnly: true },
+      preferredFallbackReason: undefined,
+    };
+    const rev8Reconnected = {
+      ...rev7Cleared,
+      revision: 8,
+    };
+
+    requestApiJson
+      .mockResolvedValueOnce(rev5Status)
+      .mockResolvedValueOnce(staleRev3Status)
+      .mockResolvedValueOnce(rev6TcpOnly)
+      .mockResolvedValueOnce(rev7Cleared)
+      .mockResolvedValueOnce(rev8Reconnected);
+    client.requestApiJson = requestApiJson;
+
+    const container = await render();
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-conn-relay-node="sg-1"]')).not.toBeNull();
+    });
+
+    const sgRow = container.querySelector('[data-conn-relay-node="sg-1"]')!;
+    expect(sgRow.textContent).toContain('SG');
+    expect(sgRow.textContent).toContain('WSS');
+    expect(sgRow.textContent).toContain('STUN');
+    expect(sgRow.textContent).toContain('BBR');
+    expect(sgRow.textContent).toContain('Transit');
+    expect(sgRow.textContent).toContain('42 ms');
+    expect(sgRow.textContent).toContain('12s ago');
+
+    // Unprobed offline node shows '—', never '0 ms', and exposes direct Reconnect button
+    const tyoRtt = container.querySelector('[data-conn-relay-rtt="tyo-1"]')!;
+    expect(tyoRtt.textContent).toContain('—');
+    expect(tyoRtt.textContent).not.toContain('0 ms');
+    const reconnectBtn = container.querySelector<HTMLButtonElement>('[data-conn-relay-reconnect="tyo-1"]')!;
+    expect(reconnectBtn).not.toBeNull();
+
+    // Locked fallback banner prefers the node's root cause and does not duplicate server summary prose
+    const fallbackBanner = container.querySelector('[data-conn-relay-fallback]')!;
+    expect(fallbackBanner.textContent).toContain('Tokyo Edge');
+    expect(fallbackBanner.textContent).toContain('SG Edge');
+    expect(fallbackBanner.textContent).toContain('dial timeout');
+    expect(fallbackBanner.textContent).not.toContain('Locked node Tokyo Edge unavailable');
+
+    // Re-measure returns a stale revision 3 -> must NOT overwrite revision 5 fallback notice
+    const reprobeBtn = container.querySelector<HTMLButtonElement>('[data-conn-relay-probe]')!;
+    await act(async () => { reprobeBtn.click(); });
+    await vi.waitFor(() => {
+      expect(requestApiJson).toHaveBeenCalledWith('POST', '/remote-connections/relays/reprobe', { body: {} });
+    });
+    expect(container.querySelector('[data-conn-relay-fallback]')).not.toBeNull();
+
+    // Toggle TCP/WSS only sends PATCH /remote-connections/relays/policy
+    const tcpOnlySwitch = container.querySelector<HTMLButtonElement>('[data-conn-relay-tcp-only-toggle]')!;
+    await act(async () => { tcpOnlySwitch.click(); });
+    await vi.waitFor(() => {
+      expect(requestApiJson).toHaveBeenCalledWith('PATCH', '/remote-connections/relays/policy', {
+        body: { relayTcpWssOnly: true },
+      });
+    });
+
+    // Clear lock sends preferredNodeId: null
+    const clearLockBtn = container.querySelector<HTMLButtonElement>('[data-conn-relay-clear-lock]')!;
+    await act(async () => { clearLockBtn.click(); });
+    await vi.waitFor(() => {
+      expect(requestApiJson).toHaveBeenCalledWith('PATCH', '/remote-connections/relays/policy', {
+        body: { preferredNodeId: null },
+      });
+      expect(container.querySelector('[data-conn-relay-fallback]')).toBeNull();
+    });
+
+    // Direct Reconnect calls POST /remote-connections/relays/nodes/tyo-1/reconnect
+    await act(async () => { reconnectBtn.click(); });
+    await vi.waitFor(() => {
+      expect(requestApiJson).toHaveBeenCalledWith('POST', '/remote-connections/relays/nodes/tyo-1/reconnect', {
+        body: {},
+      });
+    });
+
+    // Single-source 7-target deploy recipe generator
+    const systemdRecipe = container.querySelector('[data-conn-relay-deploy-recipe]')!;
+    expect(systemdRecipe.textContent).toContain('tcp_congestion_control = bbr');
+    expect(systemdRecipe.textContent).toContain('/var/lib/kiki-relay/secret');
+    const railwayTab = container.querySelector<HTMLButtonElement>('[data-conn-relay-deploy-tab="railway"]')!;
+    await act(async () => { railwayTab.click(); });
+    expect(container.querySelector('[data-conn-relay-deploy-recipe]')?.textContent).toContain('RELAY_STUN_PORT=0');
+  });
 });

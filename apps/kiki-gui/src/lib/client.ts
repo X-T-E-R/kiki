@@ -4,7 +4,27 @@
  * `@kiki/klient`; this module only preserves GUI-facing wire shapes.
  */
 
-import type { DeferredAppendTiming, DocumentPreviewRequest, DocumentPreviewResponse, NbSearchKeyUsageView, NbSearchManagedCredentialView, PromptSkillActivation, WorkPresetMutationResponse, WorkPresetPreference, WorkPresetsResponse, StorageMigrationAction, StorageMigrationView } from '@kiki/protocol';
+import {
+  connectionPolicyPatchInputSchema,
+  relayPolicyPatchInputSchema,
+  relayStatusSchema,
+  remoteConnectionSchema,
+  type ConnectionPolicyPatchInput,
+  type DeferredAppendTiming,
+  type DocumentPreviewRequest,
+  type DocumentPreviewResponse,
+  type NbSearchKeyUsageView,
+  type NbSearchManagedCredentialView,
+  type PromptSkillActivation,
+  type RelayPolicyPatchInput,
+  type RelayStatus,
+  type RemoteConnection,
+  type StorageMigrationAction,
+  type StorageMigrationView,
+  type WorkPresetMutationResponse,
+  type WorkPresetPreference,
+  type WorkPresetsResponse,
+} from '@kiki/protocol';
 import { createConnectionTransport, createKlient, createRebindableKlient, HTTP_TRANSPORT_TIMEOUT_REASON } from '@kiki/klient/http-lite';
 import { openPluginPanelStream, type PluginPanelStream, type PluginPanelStreamOptions } from './pluginPanelStream';
 import { translate } from '@kiki/session-core/i18n';
@@ -3106,6 +3126,49 @@ export class KikiClient {
     options: { readonly query?: Record<string, string | undefined>; readonly body?: unknown; readonly timeoutMs?: number; readonly signal?: AbortSignal; readonly token?: string } = {},
   ): Promise<T> {
     return this.memoryRequest<T>(method, path, options);
+  }
+
+  /** Reads the authoritative encrypted relay status snapshot. */
+  async getRelayStatus(signal?: AbortSignal): Promise<RelayStatus> {
+    const raw = await this.requestApiJson<unknown>('GET', '/remote-connections/relays', { signal });
+    return relayStatusSchema.parse(raw);
+  }
+
+  /** Updates encrypted relay routing & P2P transport policy. */
+  async updateRelayPolicy(patch: RelayPolicyPatchInput): Promise<RelayStatus> {
+    const body = relayPolicyPatchInputSchema.parse(patch);
+    const raw = await this.requestApiJson<unknown>('PATCH', '/remote-connections/relays/policy', { body });
+    return relayStatusSchema.parse(raw);
+  }
+
+  /** Re-probes all enabled relay access points and returns the reconciled snapshot. */
+  async reprobeRelays(): Promise<RelayStatus> {
+    const raw = await this.requestApiJson<unknown>('POST', '/remote-connections/relays/reprobe', { body: {} });
+    return relayStatusSchema.parse(raw);
+  }
+
+  /** Triggers an immediate reconnect for a specific relay node. */
+  async reconnectRelayNode(nodeId: string): Promise<RelayStatus> {
+    const raw = await this.requestApiJson<unknown>(
+      'POST',
+      `/remote-connections/relays/nodes/${encodeURIComponent(nodeId)}/reconnect`,
+      { body: {} },
+    );
+    return relayStatusSchema.parse(raw);
+  }
+
+  /** Updates per-peer routing policy (such as forcing encrypted relay). */
+  async updateRemoteConnectionPolicy(
+    connectionId: string,
+    patch: ConnectionPolicyPatchInput,
+  ): Promise<RemoteConnection> {
+    const body = connectionPolicyPatchInputSchema.parse(patch);
+    const raw = await this.requestApiJson<unknown>(
+      'PATCH',
+      `/remote-connections/${encodeURIComponent(connectionId)}/policy`,
+      { body },
+    );
+    return remoteConnectionSchema.parse(raw);
   }
 
   private async memoryRequest<T>(
