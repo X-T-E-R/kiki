@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebAccess } from '../src/services/webAccess';
+import { isWebPathAllowed } from '../src/services/connections/audience';
 
 describe('Web session lifecycle', () => {
   let home: string; let now: number; let web: WebAccess; let closed: number; let id: string;
@@ -71,5 +72,12 @@ describe('Web session lifecycle', () => {
     await web.ready();
     expect(web.status().sharedConnectionIds).toEqual([connB]);
     expect(web.isConnectionShared(connB)).toBe(true);
+  });
+  it('blocks owner-only routes even when a raw # fragment is appended', () => {
+    expect(isWebPathAllowed('POST', '/api/shutdown#x')).toBe(false);
+    expect(isWebPathAllowed('GET', '/api/thread-bridges#x')).toBe(false);
+    expect(isWebPathAllowed('POST', '/api/runtime-switch#x')).toBe(false);
+    expect(isWebPathAllowed('GET', '/api/web-access#x')).toBe(false);
+    expect(isWebPathAllowed('GET', '/api/meta#x')).toBe(true);
   });
 });

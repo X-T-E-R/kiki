@@ -77,7 +77,7 @@ export function registerSeatKlientDelegationRoutes(
 }
 
 function isSeatDelegationPath(rawUrl: string): boolean {
-  const rawPath = rawUrl.split('?', 1)[0] ?? rawUrl;
+  const rawPath = rawUrl.split(/[?#]/, 1)[0] ?? rawUrl;
   try {
     return decodeURIComponent(rawPath).startsWith(`${SEAT_KLIENT_DELEGATION_PREFIX}/`);
   } catch {

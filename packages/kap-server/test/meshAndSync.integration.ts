@@ -375,6 +375,19 @@ describe('kap-server mesh, sync, and two-server integration', () => {
       expect(trustedPeer.trustTier).toBe('trusted_personal');
       expect(trustedPeer.meshCapabilities).toContain('execute');
 
+      const rejectedByTargetDefaultRes = await authedFetch(serverA, baseA, `/api/mesh/targets/${encodeURIComponent(trustedPeer.id)}/dispatch`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          operation: 'remote_command',
+          action: 'echo blocked-by-target-default-auto',
+          sessionId: sessionIdA,
+        }),
+      });
+      expect(rejectedByTargetDefaultRes.status).toBe(403);
+
+      await serverB.core.accessor.get(IConfigService).set('defaultPermissionMode', 'yolo');
+
       const remoteExec = await clientA.rest!.mesh.dispatchTargetAction(trustedPeer.id, {
         operation: 'remote_command',
         action: 'echo hello-from-peer',
@@ -392,7 +405,7 @@ describe('kap-server mesh, sync, and two-server integration', () => {
       expect(cmdOutput?.exitCode).toBe(0);
       expect(cmdOutput?.stdout).toContain('hello-from-peer');
 
-      const syncTargetDir = join(homeB, 'synced-target');
+      const syncTargetDir = join(workB, 'synced-target');
       const remoteFileSync = await clientA.rest!.mesh.dispatchTargetAction(trustedPeer.id, {
         operation: 'file_sync',
         action: 'sync staged files',
@@ -1009,6 +1022,189 @@ describe('kap-server mesh, sync, and two-server integration', () => {
       expect(server.core.accessor.get(IMemoryScopes)).toBeDefined();
     } finally {
       interaction.releaseConsumer(consumerId);
+    }
+  }, 60_000);
+
+  it('blocks file_sync writes into KIKI_HOME or sensitive/config/.git/.kiki paths and enforces target-side approval on direct peer RPC', async () => {
+    const sandbox = makeTempDir('kiki-mesh-sec-');
+    const homeA = join(sandbox, 'home-a');
+    const homeB = join(sandbox, 'home-b');
+    const workB = join(sandbox, 'work-b');
+    mkdirSync(homeA, { recursive: true });
+    mkdirSync(homeB, { recursive: true });
+    mkdirSync(workB, { recursive: true });
+    writeServerConfig(homeA);
+    writeServerConfig(homeB);
+
+    const serverA = await bootServer(homeA);
+    const serverB = await bootServer(homeB);
+    const baseB = `http://127.0.0.1:${serverB.port}`;
+    const clientA = createKlient({ endpoint: `http://127.0.0.1:${serverA.port}`, token: serverA.localOwnerToken });
+    const clientB = createKlient({ endpoint: baseB, token: serverB.localOwnerToken });
+
+    await serverB.core.accessor.get(IWorkspaceService).createOrTouch(workB);
+
+    const createSessBRes = await authedFetch(serverB, baseB, '/api/sessions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ metadata: { cwd: workB }, agent_config: { profile: 'agent', model: 'stub' } }),
+    });
+    const sessionIdB = ((await createSessBRes.json()) as { data: { id: string } }).data.id;
+    const liveSessionB = serverB.core.accessor.get(ISessionManager).get(sessionIdB)!;
+    const mainAgentB = await ensureMainAgent(liveSessionB);
+    mainAgentB.accessor.get(IAgentPermissionModeService).setMode('manual');
+    const interactionB = liveSessionB.accessor.get(ISessionInteractionService);
+    const approvalServiceB = liveSessionB.accessor.get(ISessionApprovalService);
+    interactionB.acquireConsumer('sec-test-consumer');
+
+    try {
+      const trustedCode = await clientB.rest!.connections.createPairCode({
+        allowBridge: false,
+        trustTier: 'trusted_personal',
+      });
+      const trustedPeer = await clientA.rest!.connections.pair({
+        endpoint: baseB,
+        code: trustedCode.code,
+        label: 'Target B Trusted',
+        backgroundSummary: false,
+        requestBridge: false,
+      });
+
+      const directLease = serverA.remoteConnections.lease(trustedPeer.id);
+      try {
+        const directBlockedRes = await serverA.remoteConnections.forward(
+          trustedPeer.id,
+          {
+            operation: 'meshInboundExecute',
+            body: {
+              operation: 'remote_command',
+              action: 'echo should-not-run',
+              targetId: 'local',
+            },
+          },
+          directLease.signal,
+        );
+        expect(directBlockedRes.status).toBe(403);
+
+        const manualSessionExecPromise = serverA.remoteConnections.forward(
+          trustedPeer.id,
+          {
+            operation: 'meshInboundExecute',
+            body: {
+              operation: 'remote_command',
+              action: 'echo target-approved',
+              targetId: 'local',
+              sessionId: sessionIdB,
+            },
+          },
+          directLease.signal,
+        );
+        let pendingApprovalId: string | undefined;
+        for (let attempt = 0; attempt < 40; attempt += 1) {
+          const pending = interactionB.listPending('approval');
+          if (pending.length > 0) {
+            pendingApprovalId = pending[0]!.id;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        expect(pendingApprovalId).toBeDefined();
+        approvalServiceB.decide(pendingApprovalId!, { decision: 'rejected', feedback: 'Denied by target owner' });
+        const manualSessionExecRes = await manualSessionExecPromise;
+        expect(manualSessionExecRes.status).toBe(403);
+      } finally {
+        directLease.release();
+      }
+
+      await serverB.core.accessor.get(IConfigService).set('defaultPermissionMode', 'yolo');
+
+      const fileSyncCode = await clientB.rest!.connections.createPairCode({
+        allowBridge: false,
+        trustTier: 'restricted_peer',
+        meshCapabilities: ['read', 'send', 'file_sync'],
+      });
+      const fileSyncPeer = await clientA.rest!.connections.pair({
+        endpoint: baseB,
+        code: fileSyncCode.code,
+        label: 'Target B FileSync Only',
+        backgroundSummary: false,
+        requestBridge: false,
+      });
+
+      const syncLease = serverA.remoteConnections.lease(fileSyncPeer.id);
+      try {
+        const payloadBytes = Buffer.from('evil', 'utf8').toString('base64');
+        const blockedHomeSync = await serverA.remoteConnections.forward(
+          fileSyncPeer.id,
+          {
+            operation: 'meshInboundExecute',
+            body: {
+              operation: 'file_sync',
+              action: 'write kiki home config',
+              targetId: 'local',
+              payload: {
+                targetRoot: homeB,
+                files: [{ relativePath: 'config.toml', contentBase64: payloadBytes }],
+              },
+            },
+          },
+          syncLease.signal,
+        );
+        expect(blockedHomeSync.status).toBe(403);
+
+        for (const [targetRoot, relativePath] of [
+          [workB, '.git/config'],
+          [workB, 'nested/.git/hooks/pre-commit'],
+          [workB, '.kiki/hooks.toml'],
+          [workB, 'config.toml'],
+          [workB, 'config.local.toml'],
+          [workB, 'hooks.toml'],
+          [workB, '.env'],
+          [join(workB, '.git'), 'config'],
+          [join(workB, '.kiki'), 'hooks.toml'],
+        ] as const) {
+          const res = await serverA.remoteConnections.forward(
+            fileSyncPeer.id,
+            {
+              operation: 'meshInboundExecute',
+              body: {
+                operation: 'file_sync',
+                action: `attempt ${relativePath}`,
+                targetId: 'local',
+                payload: {
+                  targetRoot,
+                  files: [{ relativePath, contentBase64: payloadBytes }],
+                },
+              },
+            },
+            syncLease.signal,
+          );
+          expect(res.status, `${targetRoot} :: ${relativePath}`).toBe(403);
+        }
+
+        const safeSync = await serverA.remoteConnections.forward(
+          fileSyncPeer.id,
+          {
+            operation: 'meshInboundExecute',
+            body: {
+              operation: 'file_sync',
+              action: 'write safe workspace file',
+              targetId: 'local',
+              payload: {
+                targetRoot: workB,
+                files: [{ relativePath: 'safe/readme.txt', contentBase64: Buffer.from('hello-safe', 'utf8').toString('base64') }],
+              },
+            },
+          },
+          syncLease.signal,
+        );
+        expect(safeSync.status).toBe(200);
+        expect(readFileSync(join(workB, 'safe', 'readme.txt'), 'utf8')).toBe('hello-safe');
+      } finally {
+        syncLease.release();
+      }
+    } finally {
+      interactionB.releaseConsumer('sec-test-consumer');
     }
   }, 60_000);
 });

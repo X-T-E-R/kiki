@@ -183,4 +183,30 @@ describe('external host wake adapters (mock seat and queue)', () => {
       queueCodex(process.execPath, 'thread_12345678', 'hello', 150, workspace),
     ).rejects.toThrow(/codex queue timed out after 150ms/);
   });
+
+  it('serializes concurrent Codex deliveries with proper-lockfile without duplicate queueing', async () => {
+    const home = join(workspace, 'kiki-home');
+    const path = codexBindingPath(home, workspace, dispatchId);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, JSON.stringify({ thread: 'thread_12345678', codex: 'codex' }));
+    const deliveredSeqs: number[] = [];
+    const makeKlient = () => ({
+      events: async ({ cursor }: { cursor: number }) => ({
+        items: [event(1, 'agent_notify', 'first'), event(2, 'completed', 'done')].filter((item) => item.seq > cursor),
+        nextCursor: undefined,
+      }),
+      close: async () => {},
+    });
+    const slowQueue = async (_command: string, _thread: string, message: string): Promise<void> => {
+      const match = /event (\d+)/.exec(message);
+      deliveredSeqs.push(Number(match?.[1] ?? 0));
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    };
+    const [firstCount, secondCount] = await Promise.all([
+      deliverCodexEvents({ workspace, home, dispatch: dispatchId, klient: makeKlient() as never, queue: slowQueue }),
+      deliverCodexEvents({ workspace, home, dispatch: dispatchId, klient: makeKlient() as never, queue: slowQueue }),
+    ]);
+    expect(firstCount + secondCount).toBe(2);
+    expect(deliveredSeqs).toEqual([1, 2]);
+  });
 });

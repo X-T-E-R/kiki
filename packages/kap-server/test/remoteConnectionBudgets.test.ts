@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer as createHttpsServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -11,6 +12,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readBoundedJsonBody } from '@kiki/klient/transports/http/bounded-body';
 import { AdmissionError, ConnectionAdmission } from '../src/services/connections/admission';
 import { BROKER_WS_MESSAGE_BYTES, RemoteConnectionManager } from '../src/services/connections/manager';
+import { closePinnedAgents, peerFetch } from '../src/services/connections/peerTls';
+import { loadPeerTlsIdentity } from '../src/services/connections/tlsIdentity';
+import { P2pHelperSupervisor } from '../src/services/p2p/helperSupervisor';
 import { registerRemoteConnectionRoutes } from '../src/routes/remoteConnections';
 
 const cleanups: Array<() => Promise<unknown>> = [];
@@ -396,5 +400,101 @@ describe('broker budgets against explicit adversarial transport fixtures', () =>
     expect(f.manager.get(record.id).state).toBe('reconnecting');
     f.manager.recordTransportStrike(record.id, new AdmissionError(502, 'event_transport_closed'));
     expect(f.manager.get(record.id).state).toBe('offline');
+  });
+
+  it('survives p2p helper stdin EPIPE without throwing unhandled errors', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'kiki-p2p-epipe-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 80 }));
+    const scriptPath = process.platform === 'win32' ? join(dir, 'fake-helper.cmd') : join(dir, 'fake-helper.sh');
+    if (process.platform === 'win32') {
+      await writeFile(scriptPath, '@echo off\r\nexit /b 0\r\n', 'utf8');
+    } else {
+      await writeFile(scriptPath, '#!/bin/sh\nexec 0<&-\nsleep 5\n', 'utf8');
+      await chmod(scriptPath, 0o755);
+    }
+    const supervisor = new P2pHelperSupervisor({
+      helperPath: scriptPath,
+      logger: { warn: () => {} },
+    });
+    cleanups.push(() => supervisor.close());
+    const first = await supervisor.startAttempt({ attemptId: 'epipe-1', role: 'initiator' }, {});
+    expect(first.ok).toBe(false);
+    const second = await supervisor.startAttempt({ attemptId: 'epipe-2', role: 'initiator' }, {});
+    expect(second.ok).toBe(false);
+  });
+
+  it('aborts peerFetch mid-body stalls, caps decompressed output size, and retries timed-out reused sockets', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'kiki-peertls-sec-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 80 }));
+    cleanups.push(async () => { closePinnedAgents(); });
+    const tlsIdentity = await loadPeerTlsIdentity(dir);
+    let stallReusedCount = 0;
+    const srv = createHttpsServer({ key: tlsIdentity.key, cert: tlsIdentity.cert }, (req, res) => {
+      if (req.url === '/bomb') {
+        const compressed = gzipSync(Buffer.alloc(256 * 1024, 0x41));
+        res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-encoding': 'gzip' });
+        res.end(compressed);
+        return;
+      }
+      if (req.url === '/mid-body-stall') {
+        res.writeHead(200, { 'content-type': 'text/plain' });
+        res.write('first-chunk');
+        return;
+      }
+      if (req.url === '/warm') {
+        res.writeHead(200, { 'content-type': 'text/plain' });
+        res.end('warm-ok');
+        return;
+      }
+      if (req.url === '/stall-once-on-reused') {
+        stallReusedCount += 1;
+        if (stallReusedCount === 1) {
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'text/plain' });
+        res.end('recovered-on-fresh-socket');
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    srv.keepAliveTimeout = 30_000;
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    cleanups.push(() => new Promise<void>((resolve) => {
+      srv.closeAllConnections?.();
+      srv.close(() => resolve());
+    }));
+    const port = (srv.address() as { port: number }).port;
+    const origin = `https://127.0.0.1:${port}`;
+
+    const bombRes = await peerFetch(
+      `${origin}/bomb`,
+      { method: 'GET', maxDecompressedBytes: 32 * 1024 },
+      tlsIdentity.tlsFingerprint,
+    );
+    await expect(bombRes.arrayBuffer()).rejects.toThrow(/exceeded|maxOutputLength|length/i);
+
+    const midBodyController = new AbortController();
+    const midRes = await peerFetch(
+      `${origin}/mid-body-stall`,
+      { method: 'GET', signal: midBodyController.signal },
+      tlsIdentity.tlsFingerprint,
+    );
+    const reader = midRes.body!.getReader();
+    const firstChunk = await reader.read();
+    expect(Buffer.from(firstChunk.value!).toString('utf8')).toBe('first-chunk');
+    setTimeout(() => midBodyController.abort(new Error('mid-body-cancel')), 40);
+    await expect(reader.read()).rejects.toThrow(/mid-body-cancel|abort/i);
+
+    closePinnedAgents();
+    const warmRes = await peerFetch(`${origin}/warm`, { method: 'GET' }, tlsIdentity.tlsFingerprint);
+    expect(await warmRes.text()).toBe('warm-ok');
+    const recoveredRes = await peerFetch(
+      `${origin}/stall-once-on-reused`,
+      { method: 'GET', headersTimeoutMs: 250 },
+      tlsIdentity.tlsFingerprint,
+    );
+    expect(await recoveredRes.text()).toBe('recovered-on-fresh-socket');
+    expect(stallReusedCount).toBe(2);
   });
 });

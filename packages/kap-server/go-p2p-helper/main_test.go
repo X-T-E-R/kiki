@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -205,4 +206,38 @@ func TestLoopbackIceDataChannelBridgeEndToEnd(t *testing.T) {
 	if string(buf) != string(payload) {
 		t.Fatalf("echo mismatch: got %q want %q", string(buf), string(payload))
 	}
+}
+
+func TestCommandLoopSurvivesOversizedLine(t *testing.T) {
+	rt := newHelperRuntime()
+	defer rt.closeAll()
+
+	pr, pw := io.Pipe()
+	defer func() { _ = pw.Close(); _ = pr.Close() }()
+	rt.writer = bufio.NewWriterSize(pw, 64*1024)
+
+	oversized := make([]byte, maxStdinLineBytes+128*1024)
+	for i := range oversized {
+		oversized[i] = 'a'
+	}
+	input := string(oversized) + "\n" + `{"id":"ok-after-oversized","cmd":"status"}` + "\n"
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		rt.runCommandLoop(strings.NewReader(input))
+	}()
+
+	scanner := bufio.NewScanner(pr)
+	if !scanner.Scan() {
+		t.Fatalf("expected status response after oversized line")
+	}
+	var resp responseEnvelope
+	if err := json.Unmarshal(scanner.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.ID != "ok-after-oversized" || !resp.OK {
+		t.Fatalf("unexpected response: %#v", resp)
+	}
+	<-done
 }

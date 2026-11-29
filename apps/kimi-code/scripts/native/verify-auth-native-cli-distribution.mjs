@@ -27,6 +27,7 @@ function run(command, args, cwd = root) {
 const copiedApp = join(root, 'apps/kimi-code');
 await mkdir(join(copiedApp, 'scripts/npm'), { recursive: true });
 for (const name of ['package.json', 'README.md', 'scripts/npm/stage.mjs', 'scripts/npm/desktop-postinstall.mjs']) await cp(join(appRoot, name), join(copiedApp, name));
+for (const notice of ['LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md']) await cp(join(repoRoot, notice), join(root, notice));
 await mkdir(join(root, 'apps/kiki-gui'), { recursive: true });
 await cp(join(appRoot, '../kiki-gui/package.json'), join(root, 'apps/kiki-gui/package.json'));
 run(process.execPath, [req.resolve('tsdown/run'), '--config', join(appRoot, 'tsdown.config.ts'), '--out-dir', join(copiedApp, 'dist')], appRoot);

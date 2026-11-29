@@ -951,4 +951,30 @@ describe('provider quotas', () => {
       clearGatewayQuotaUnsupportedCache();
     }
   });
+
+  it('blocks private, loopback, CGNAT, link-local, site-local, trailing-dot, and IPv4-mapped IPv6 hosts in selectQuotaAdapter', () => {
+    const blockedUrls = [
+      'https://127.0.0.1/v1',
+      'https://localhost/v1',
+      'https://localhost./v1',
+      'https://sub.localhost./v1',
+      'https://[::1]/v1',
+      'https://[::ffff:127.0.0.1]/v1',
+      'https://[::ffff:10.0.0.1]/v1',
+      'https://[::ffff:192.168.1.1]/v1',
+      'https://[::ffff:100.64.0.1]/v1',
+      'https://[fe81::1]/v1',
+      'https://[fec0::1]/v1',
+      'https://100.64.0.1/v1',
+      'https://169.254.169.254/v1',
+      'https://172.16.0.1/v1',
+      'https://192.168.1.1/v1',
+      'https://10.0.0.1/v1',
+    ];
+    for (const url of blockedUrls) {
+      expect(selectQuotaAdapter(url, false), url).toBeUndefined();
+    }
+    expect(selectQuotaAdapter('https://api.example.test/v1', false)).toBeDefined();
+    expect(selectQuotaAdapter('https://[::ffff:93.184.216.34]/v1', false)).toBeDefined();
+  });
 });

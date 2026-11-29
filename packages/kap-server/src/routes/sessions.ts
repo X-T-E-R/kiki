@@ -32,6 +32,7 @@ import { loadAgentsMdDetailed } from '@kiki/agent-core-v2/agent/profile/context'
 import { resolveSpaceInheritance } from '@kiki/agent-core-v2/app/bootstrap/spaceInheritance';
 import { ISessionInstructionsProvider } from '@kiki/agent-core-v2/session/sessionInstructions/instructionsProvider';
 import { readSessionCursor } from '../lib/sessionObserver';
+import { resolvePeerHomeWorkspace } from '../services/connections/peerWorkspace';
 import { resolveSessionPersonaId } from './sessionPersona';
 import { resolveSessionModelBinding } from '@kiki/agent-core-v2/app/sessionLegacy/sessionLegacyService';
 import { createUnscopedAgentProfileCatalog } from '@kiki/agent-core-v2/workspace/workspaceAgentProfileLoader/unscopedAgentProfileCatalog';
@@ -566,8 +567,8 @@ export function registerSessionsRoutes(
             const configured = persona.definition.homeWorkspace;
             workDir = configured === undefined
               ? join(core.accessor.get(IBootstrapService).homeDir, 'bots', persona.definition.id)
-              : (await registry.get(configured))?.root ?? configured;
-            if (persona.definition.homeWorkspace === undefined) await core.accessor.get(IHostFileSystem).mkdir(workDir, { recursive: true });
+              : await resolvePeerHomeWorkspace(core, configured, peerAudience(req) !== undefined);
+            if (persona.definition.homeWorkspace === undefined && workDir !== undefined) await core.accessor.get(IHostFileSystem).mkdir(workDir, { recursive: true });
           }
           let autoWorkspaceName: string | undefined;
           if (workDir === undefined) {

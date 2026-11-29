@@ -276,7 +276,10 @@ export async function runAcpServer(opts: RunAcpServerOptions = {}): Promise<void
   redirectConsoleToStderr();
   const input = (opts.input ?? process.stdin) as Readable;
   const output = (opts.output ?? process.stdout) as Writable;
-  const stream = ndJsonStream(Writable.toWeb(output), Readable.toWeb(input));
+  const stream = ndJsonStream(
+    Writable.toWeb(output) as Parameters<typeof ndJsonStream>[0],
+    Readable.toWeb(input) as Parameters<typeof ndJsonStream>[1],
+  );
   const server = await runAcpServerWithStream(stream, opts);
   await server.conn.closed;
   await server.close();

@@ -6,7 +6,12 @@ import type { KlientFrame } from '@kiki/klient/host';
 import type { RemoteConnectionManager } from '../src/services/connections/manager';
 import { OutboundPeerBridgeClient } from '../src/services/threadBridge/outboundPeerBridgeClient';
 import type { SpaceThreadBridge } from '../src/services/threadBridge/bridge';
-import { PEER_BRIDGE_READ_MAX_RESPONSE_BYTES, PeerBridgeConnection, PeerBridgeRegistry } from '../src/transport/klient/peerBridgeSocket';
+import {
+  PEER_BRIDGE_MAX_SINGLE_FRAME_BYTES,
+  PEER_BRIDGE_READ_MAX_RESPONSE_BYTES,
+  PeerBridgeConnection,
+  PeerBridgeRegistry,
+} from '../src/transport/klient/peerBridgeSocket';
 
 interface Frame {
   readonly type?: string;
@@ -602,5 +607,58 @@ describe('PeerBridge chunked_v1 framing and two-lane anti-HOL scheduler', () => 
       for (const s of sockets) s.terminate();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it('skips dead sockets in PeerBridgeRegistry.select and caps non-chunked single bridge_response frames at 16 MiB', async () => {
+    const registry = new PeerBridgeRegistry();
+    const sentLive: KlientFrame[] = [];
+    const sentDead: KlientFrame[] = [];
+    let newerAlive = true;
+
+    const older = new PeerBridgeConnection('grant-l2', registry, (frame) => {
+      sentLive.push(frame);
+      if (frame.type === 'bridge_request' && typeof frame.id === 'string') {
+        older.receive({
+          type: 'bridge_response',
+          id: frame.id,
+          data: { status: 200, envelope: { code: 0, msg: 'ok', data: { via: 'older' } } },
+        });
+      }
+      return true;
+    }, { isAlive: () => true });
+
+    const newer = new PeerBridgeConnection('grant-l2', registry, (frame) => {
+      sentDead.push(frame);
+      return true;
+    }, { isAlive: () => newerAlive });
+
+    older.receive({ type: 'bridge_attach', id: 'a1', data: { operations: ['read'] } });
+    newer.receive({ type: 'bridge_attach', id: 'a2', data: { operations: ['read'] } });
+
+    newerAlive = false;
+    const reply = await registry.forward('grant-l2', 'read', 'cred', { id: 'x' }, new AbortController().signal);
+    expect(reply.envelope.data).toEqual({ via: 'older' });
+    expect(sentDead.some((f) => f.type === 'bridge_request')).toBe(false);
+
+    let capturedReqId = '';
+    const singleCapConn = new PeerBridgeConnection('grant-m4', registry, (frame) => {
+      if (frame.type === 'bridge_request' && typeof frame.id === 'string') capturedReqId = frame.id;
+      return true;
+    });
+    singleCapConn.receive({ type: 'bridge_attach', id: 'a3', data: { operations: ['read'] } });
+    const oversizedPromise = singleCapConn.forward('read', 'cred', {}, new AbortController().signal);
+    singleCapConn.receive({
+      type: 'bridge_response',
+      id: capturedReqId,
+      data: {
+        status: 200,
+        envelope: { code: 0, msg: 'ok', data: 'x'.repeat(PEER_BRIDGE_MAX_SINGLE_FRAME_BYTES + 1024) },
+      },
+    });
+    await expect(oversizedPromise).rejects.toMatchObject({ status: 502, reason: 'bridge_response_too_large' });
+    expect(PEER_BRIDGE_READ_MAX_RESPONSE_BYTES).toBeGreaterThan(PEER_BRIDGE_MAX_SINGLE_FRAME_BYTES);
+    older.dispose();
+    newer.dispose();
+    singleCapConn.dispose();
   });
 });

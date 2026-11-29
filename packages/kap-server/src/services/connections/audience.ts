@@ -254,10 +254,11 @@ export function projectPeerBusEvent(scope: KlientFrame['scope'], event: unknown)
 }
 
 export function isWebPathAllowed(method: string, path: string): boolean {
-  if (path === WEB_RUNTIME_SWITCH_PATH && method !== 'GET') return false;
-  if (WEB_DENIED_PATH_PATTERN.test(path) || path === WEB_DENIED_EXACT_PATH) return false;
-  if (path.startsWith(WEB_ACCESS_PATH_PREFIX)) return (WEB_ACCESS_ALLOWED_PATHS as readonly string[]).includes(path);
-  if (path.startsWith(WEB_REMOTE_CONNECTIONS_PREFIX)) return (method === 'GET' && path === WEB_REMOTE_CONNECTIONS_PATH) || WEB_REMOTE_CONNECTION_ACTION_PATTERN.test(path);
+  const normalized = path.split(/[?#]/, 1)[0] ?? path;
+  if (normalized === WEB_RUNTIME_SWITCH_PATH && method !== 'GET') return false;
+  if (WEB_DENIED_PATH_PATTERN.test(normalized) || normalized === WEB_DENIED_EXACT_PATH) return false;
+  if (normalized.startsWith(WEB_ACCESS_PATH_PREFIX)) return (WEB_ACCESS_ALLOWED_PATHS as readonly string[]).includes(normalized);
+  if (normalized.startsWith(WEB_REMOTE_CONNECTIONS_PREFIX)) return (method === 'GET' && normalized === WEB_REMOTE_CONNECTIONS_PATH) || WEB_REMOTE_CONNECTION_ACTION_PATTERN.test(normalized);
   return true;
 }
 export function isWebProcedureAllowed(procedure: Pick<KlientProcedure, 'service' | 'method'>): boolean {
@@ -304,7 +305,7 @@ export class ConnectionAudience {
       const bearer = this.admission.matchBearer(token);
       if (bearer !== undefined) return this.authorizePeer(bearer, request, reply);
       if (!(await this.validateOwner(token))) throw new AdmissionError(401, 'invalid_owner_credential');
-      let path = request.url.split('?', 1)[0]!;
+      let path = request.url.split(/[?#]/, 1)[0]!;
       try { path = decodeURIComponent(path); } catch { throw new AdmissionError(403, 'local_owner_required'); }
       if (/^\/api\/(?:usage-export|desktop)(?:\/|$)/.test(path)) throw new AdmissionError(403, 'local_owner_required');
       if (this.admission.unavailableReason === undefined && ((path === '/api/remote-connections/handshake' && request.method === 'GET') || (path === '/api/remote-connections/claim' && request.method === 'POST'))) return true;
@@ -320,7 +321,7 @@ export class ConnectionAudience {
     }
   }
   private authorizePeer(peer: { id: string; revision: number }, request: FastifyRequest, reply: FastifyReply): boolean {
-    const path = request.url.split('?', 1)[0]!;
+    const path = request.url.split(/[?#]/, 1)[0]!;
     const header = peerGrant(request.headers);
     if (header !== undefined && header !== '') {
       const presented = this.admission.matchBearer(header);
@@ -336,7 +337,7 @@ export class ConnectionAudience {
     return this.bindPeer(peer, request, reply);
   }
   private bindPeer(peer: { id: string; revision: number }, request: FastifyRequest, reply: FastifyReply): boolean {
-    const path = request.url.split('?', 1)[0]!;
+    const path = request.url.split(/[?#]/, 1)[0]!;
     const operation = matchConnectionOperation(request.method, path);
     if (operation === undefined || (operation.params['spaceId'] !== undefined && operation.params['spaceId'] !== this.currentSpaceId())) throw new AdmissionError(403, 'local_owner_required');
     const audience = this.peerContext(peer);
@@ -367,7 +368,7 @@ export class ConnectionAudience {
       if (!(await this.validateOwner(token))) throw new AdmissionError(401, 'invalid_owner_credential');
       peer = this.admission.authorize(peerGrant(request.headers));
     }
-    if (!isPeerSocketPath(request.url?.split('?', 1)[0])) throw new AdmissionError(403, 'local_owner_required');
+    if (!isPeerSocketPath(request.url?.split(/[?#]/, 1)[0])) throw new AdmissionError(403, 'local_owner_required');
     const audience = this.peerContext(peer);
     peers.set(request, audience);
     return audience;

@@ -139,6 +139,12 @@ jobs:
         with:
           targets: ${{ matrix.rust-target }}
 
+      - name: Setup Go for P2P helper
+        if: inputs.build-desktop && matrix.desktop-name != ''
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: packages/kap-server/go-p2p-helper/go.mod
+
       - name: Install dependencies
         if: matrix.target != 'win32-x64'
         run: pnpm install --frozen-lockfile
@@ -303,6 +309,7 @@ jobs:
         if: inputs.build-desktop && matrix.desktop-name != ''
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          KIKI_REQUIRE_P2P_HELPER: '1'
           VITE_APP_VERSION: ${{ inputs.release-version }}
           VITE_BUILD_SHA: ${{ inputs.release-source-sha }}
           KIKI_BUILD_SHA: ${{ inputs.release-source-sha }}

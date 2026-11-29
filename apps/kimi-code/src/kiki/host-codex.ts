@@ -1,10 +1,10 @@
 import { spawn } from 'node:child_process';
-import { open, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
-import { realpath } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 
 import { createSeatKlient, type SeatKlient } from '@kiki/klient/procedures';
+import { withFileLock } from '@kiki/oauth';
 import type { Command } from 'commander';
 
 import { resolveKikiHome } from './home';
@@ -38,20 +38,15 @@ async function atomicJson(path: string, value: unknown): Promise<void> {
 }
 
 async function withLock<T>(path: string, action: () => Promise<T>): Promise<T> {
-  const lock = `${path}.lock`;
-  for (let attempt = 0; attempt < 100; attempt++) {
-    try {
-      const file = await open(lock, 'wx');
-      try { return await action(); }
-      finally { await file.close(); await rm(lock, { force: true }); }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      const age = Date.now() - (await stat(lock).catch(() => ({ mtimeMs: Date.now() }))).mtimeMs;
-      if (age > 120_000) await rm(lock, { force: true });
-      await new Promise((done) => setTimeout(done, 100));
-    }
-  }
-  throw new Error('Codex binding is busy; rerun delivery.');
+  const dir = dirname(path);
+  await mkdir(dir, { recursive: true });
+  return withFileLock(dir, action, {
+    allowReadOnlyFallback: false,
+    lockfilePath: `${path}.lock`,
+    staleMs: 30_000,
+    retries: 100,
+    busyMessage: 'Codex binding is busy; rerun delivery.',
+  });
 }
 
 export async function deliverCodexEvents(options: {

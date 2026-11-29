@@ -221,6 +221,20 @@ describe('SSHProcess.kill()', () => {
     expect(stdout).toContain('ready');
     expect(stdout).toContain('cleanup done');
   }, 10000);
+
+  test('kill() falls back to channel.close() and destroy() when remote ignores signal', async () => {
+    const fake = createFakeChannel();
+    const proc = new SSHProcess(fake.channel as never, undefined, 25);
+
+    await proc.kill('SIGTERM');
+    expect(fake.signalCalls).toEqual(['TERM']);
+    expect(fake.closeCalls).toBe(0);
+
+    const exitCode = await proc.wait();
+    expect(fake.closeCalls).toBe(1);
+    expect(exitCode).toBe(1);
+    expect(proc.exitCode).toBe(1);
+  });
 });
 
 describe('Windows SSH output', () => {

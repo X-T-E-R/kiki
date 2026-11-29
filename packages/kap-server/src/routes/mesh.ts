@@ -318,7 +318,7 @@ export function registerMeshRoutes(app: FastifyInstance, mesh: MeshService): voi
         const capabilities = peer.meshCapabilities ?? DEFAULT_RESTRICTED_PEER_CAPABILITIES;
         const required = requiredCapabilityForOperation(input.operation);
         if (!capabilities.includes(required)) {
-          throw new MeshCapabilityDeniedError(peer.grantId, 'restricted_peer', required);
+          throw new MeshCapabilityDeniedError(peer.grantId, peer.trustTier ?? 'restricted_peer', required);
         }
       }
       return mesh.executeInboundAction(input);

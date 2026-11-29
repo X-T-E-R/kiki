@@ -295,7 +295,12 @@ it('stages the precompiled Windows helper on a Linux npm publisher and rejects m
     for (const kind of ['lite', 'full']) {
       const staged = join(appRoot, 'dist-npm', kind);
       expect(readFileSync(join(staged, 'dist', 'native', 'windows-process-helper.exe'))).toEqual(bytes);
-      expect(JSON.parse(readFileSync(join(staged, 'package.json'), 'utf8')).files).toContain('dist');
+      const manifest = JSON.parse(readFileSync(join(staged, 'package.json'), 'utf8'));
+      expect(manifest.files).toContain('dist');
+      for (const notice of ['LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md']) {
+        expect(manifest.files).toContain(notice);
+        expect(readFileSync(join(staged, notice), 'utf8').length).toBeGreaterThan(0);
+      }
     }
     console.log(JSON.stringify({ publisher: 'linux', compilerUsed: false, prebuiltCopied: true, npmDistributions: ['lite', 'full'], missingArtifactRejected: true }));
   } finally {

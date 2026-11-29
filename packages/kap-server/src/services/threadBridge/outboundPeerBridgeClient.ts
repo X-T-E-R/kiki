@@ -25,6 +25,7 @@ import { machineLabel } from '../connections/pairing';
 import { resolveWsPerMessageDeflate } from '../../middleware/wireCompression';
 import { ContentChangedError } from '../../transport/klient/boundedContent';
 import {
+  PEER_BRIDGE_MAX_SINGLE_FRAME_BYTES,
   resolvePeerBridgeChunkBytes,
   sliceUtf8Chunks,
   type PeerBridgeAdvertisement,
@@ -478,9 +479,10 @@ export class OutboundPeerBridgeClient {
       isAborted: () => boolean,
     ): void => {
       if (socket !== ws || scheduler === undefined || ws.readyState !== WebSocket.OPEN) return;
+      const serializedEnvelope = JSON.stringify(envelope);
+      const serializedBytes = Buffer.byteLength(serializedEnvelope, 'utf8');
       if (peerSupportsChunked) {
-        const serializedEnvelope = JSON.stringify(envelope);
-        if (Buffer.byteLength(serializedEnvelope, 'utf8') > this.chunkBytes) {
+        if (serializedBytes > this.chunkBytes) {
           const slices = sliceUtf8Chunks(serializedEnvelope, this.chunkBytes);
           const total = slices.length;
           const frames: KlientFrame[] = slices.map((chunk, seq) => ({
@@ -491,6 +493,16 @@ export class OutboundPeerBridgeClient {
           scheduler.enqueueBulk(id, frames, isAborted);
           return;
         }
+      } else if (serializedBytes > PEER_BRIDGE_MAX_SINGLE_FRAME_BYTES) {
+        scheduler.enqueueHigh({
+          type: 'bridge_response',
+          id,
+          data: {
+            status: 502,
+            envelope: errEnvelope(50201, 'bridge_response_requires_chunked_v1', id),
+          },
+        });
+        return;
       }
       scheduler.enqueueHigh({
         type: 'bridge_response',

@@ -1599,13 +1599,13 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
   }
 }
 
-export function isSpaceThreadBridgeDataRequest(request: { method: string; url: string }): boolean { return request.method === 'POST' && DATA_PATHS.has(request.url.split('?', 1)[0]!); }
+export function isSpaceThreadBridgeDataRequest(request: { method: string; url: string }): boolean { return request.method === 'POST' && DATA_PATHS.has(request.url.split(/[?#]/, 1)[0]!); }
 export async function authorizeSpaceThreadBridgeRequest(bridge: SpaceThreadBridge, token: string, request: FastifyRequest, reply: FastifyReply): Promise<boolean> {
   try { if (!isSpaceThreadBridgeDataRequest(request)) denied('local_owner_required'); authenticatedBridgeRequests.set(request, bridge.authorizeCredential(token)); return true; }
   catch (error) { if (!(error instanceof AdmissionError)) throw error; await reply.code(error.status).send(errEnvelope(40101, error.reason, request.id)); return false; }
 }
 export function isPeerRequestBridgeRequest(request: { method: string; url: string }): boolean {
-  return request.method === 'POST' && request.url.split('?', 1)[0] === '/api/thread-bridges/peer/request-bridge';
+  return request.method === 'POST' && request.url.split(/[?#]/, 1)[0] === '/api/thread-bridges/peer/request-bridge';
 }
 export async function authorizePeerRequestBridgeRequest(admission: ConnectionAdmission, validateOwner: CredentialValidator, token: string, request: FastifyRequest, reply: FastifyReply): Promise<boolean> {
   try {
