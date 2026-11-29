@@ -7,6 +7,7 @@
 import {
   projectMessageView,
   type ActivitySummary,
+  type AgentForest,
   type Block,
   type MessageBlock,
   type MessageViewNode,
@@ -61,12 +62,14 @@ export function buildMessageNodes(
     readonly liveTurnId?: string;
     readonly failedTurnIds?: readonly string[];
     readonly personaName?: string;
+    readonly forest?: AgentForest;
   },
 ): MessageViewNode[] {
   return projectMessageView(blocks, {
     completedTurnIds: completedTurnIds(blocks, { busy: options.busy, liveTurnId: options.liveTurnId }),
     failedTurnIds: options.failedTurnIds,
     personaName: options.personaName,
+    forest: options.forest,
   });
 }
 
@@ -100,6 +103,9 @@ export function presenceOf(nodes: readonly MessageViewNode[], busy: boolean): Pr
   }
   if (last?.kind === 'question' || last?.kind === 'approval') return undefined;
   const summary = last?.kind === 'activity-summary' ? last as ActivitySummary : undefined;
+  if (summary !== undefined && !isSilentActivity(summary)) {
+    return { kind: 'working', reads: 0, commands: 0, steps: 0 };
+  }
   const steps = summary === undefined ? 0 : summary.members.filter((member) => member.kind === 'tool' || member.kind === 'shell').length;
   return { kind: 'working', reads: summary?.counts.reads ?? 0, commands: summary?.counts.commands ?? 0, steps };
 }

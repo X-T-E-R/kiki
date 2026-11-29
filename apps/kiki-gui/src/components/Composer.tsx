@@ -1906,7 +1906,7 @@ function ComposerFull({
   );
   const fetchThreadSession = useCallback((id: string) => client.getSession(id), [client]);
   const fetchThreadHostId = useCallback(() => client.klient.global.threads.hostId(), [client]);
-  const threadRefDirectory = useThreadRefDirectory(threadRefIds, fetchThreadSession, fetchThreadHostId);
+  const threadRefDirectory = useThreadRefDirectory(threadRefIds, fetchThreadSession, fetchThreadHostId, undefined, { refs: threadRefs });
   const roomRefDirectory = useRoomRefDirectory(roomRefIds, roomRefFetcher(client));
   // The model gets the room's identity and what the client knows about it;
   // an unresolved room still carries its id and nothing invented.
@@ -1935,15 +1935,20 @@ function ComposerFull({
       if (ref.kind === 'agent') {
         label = `@${(ref.profile !== undefined ? agentLabelByProfile.get(ref.profile) : undefined) ?? ref.profile ?? ref.raw}`;
       } else if (ref.kind === 'session') {
-        const refId = conversationRefs.find((candidate) => candidate.raw === ref.raw)?.id;
-        const title = refId === undefined ? undefined : threadRefDirectory.lookup(refId).session?.title.trim();
+        const matchedRef = conversationRefs.find((candidate) => candidate.raw === ref.raw);
+        const refId = matchedRef?.id;
+        const entry = matchedRef === undefined ? undefined : threadRefDirectory.lookup(matchedRef.id, matchedRef);
+        const title = entry?.session?.title.trim();
+        const spaceLabel = entry?.spaceLabel;
         if (title === undefined || title === '') {
           unresolved = true;
           label = refId === undefined
             ? ref.raw
-            : `@${locale === 'zh' ? '会话' : 'Thread'} · ${shortRefId(refId)}`;
+            : spaceLabel !== undefined
+              ? `@${spaceLabel} · ${shortRefId(refId)}`
+              : `@${locale === 'zh' ? '会话' : 'Thread'} · ${shortRefId(refId)}`;
         } else {
-          label = title;
+          label = spaceLabel !== undefined ? `@${spaceLabel} · ${title}` : title;
         }
       } else if (ref.kind === 'room') {
         const refId = conversationRefs.find((candidate) => candidate.raw === ref.raw)?.id;

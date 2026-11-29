@@ -130,15 +130,23 @@ export function ThreadRefChip({
 }) {
   const { t } = useI18n();
   const navigate = useGuardedNavigate();
-  const href = suppliedHref ?? threadRefLink(sessionId);
+  const href = suppliedHref ?? threadRefLink(
+    sessionId,
+    entry.connectionId !== undefined
+      ? { connectionId: entry.connectionId }
+      : entry.localHomeId !== undefined
+        ? { localHomeId: entry.localHomeId }
+        : undefined,
+  );
   const session = entry.session;
   const title = session !== undefined && session.title.trim() !== '' ? session.title.trim() : undefined;
   const label = title ?? t('threadRef.unknown', { id: shortThreadId(sessionId) });
+  const spaceLabel = entry.spaceLabel;
   const status = threadRefStatusOf(session);
   const statusText = t(`threadRef.status.${status}`);
   const workspace = entry.workspace?.name;
   const life = session === undefined ? 'idle' : lifeOf(session);
-  const tooltip = [label, workspace, session === undefined ? t('threadRef.notLoaded') : statusText, sessionId]
+  const tooltip = [spaceLabel, label, workspace, session === undefined ? t('threadRef.notLoaded') : statusText, sessionId]
     .filter((part) => part !== undefined)
     .join(' · ');
   const room = useChipRoomMenu(entry, group);
@@ -153,13 +161,20 @@ export function ThreadRefChip({
           <LifeMark markId={`ref:${sessionId}`} life={life} still className="h-[6px] w-[6px]" tone={life === 'waiting' ? 'bg-attention' : undefined} />
         )}
       </span>
+      {spaceLabel !== undefined ? (
+        <>
+          <span data-thread-ref-space className="max-w-[11rem] shrink-0 truncate font-normal text-ink-soft">{spaceLabel}</span>
+          <span aria-hidden className="shrink-0 text-ink-faint">·</span>
+        </>
+      ) : null}
       <span className="min-w-0 truncate font-normal text-ink">{label}</span>
       {workspace !== undefined ? <span className="shrink-0 text-ink-faint">{workspace}</span> : null}
     </>
   );
+  const maxWidth = spaceLabel !== undefined ? 'max-w-[26rem]' : 'max-w-[18rem]';
   const shape = inline
-    ? 'mx-0.5 inline-flex h-[22px] max-w-[18rem] translate-y-[-1px] items-center gap-1 rounded-md bg-paper/80 px-1.5 align-middle text-[12.5px] leading-none shadow-[inset_0_0_0_1px_var(--color-hairline)]'
-    : 'context-chip anim-enter flex h-8 max-w-[18rem] min-w-0 items-center gap-1.5 rounded-[10px] bg-ink/[0.045] pl-2 text-[12px]';
+    ? `mx-0.5 inline-flex h-[22px] ${maxWidth} translate-y-[-1px] items-center gap-1 rounded-md bg-paper/80 px-1.5 align-middle text-[12.5px] leading-none shadow-[inset_0_0_0_1px_var(--color-hairline)]`
+    : `context-chip anim-enter flex h-8 ${maxWidth} min-w-0 items-center gap-1.5 rounded-[10px] bg-ink/[0.045] pl-2 text-[12px]`;
   if (onRemove !== undefined) {
     return (
       <span data-thread-ref-chip={sessionId} data-thread-ref-status={status} title={tooltip} className={`${shape} pr-1`} onContextMenu={room.onContextMenu}>
@@ -271,18 +286,24 @@ export function ThreadRefText({
   projectSegment: (segment: string) => ReactNode;
 }) {
   const refs = findConversationRefs(text);
-  const directory = useThreadRefDirectory(refs.filter((ref) => ref.kind === 'session').map((ref) => ref.id));
+  const threads = refs.filter((ref) => ref.kind === 'session');
+  const directory = useThreadRefDirectory(
+    threads.map((ref) => ref.id),
+    undefined,
+    undefined,
+    undefined,
+    { refs: threads },
+  );
   const rooms = useRoomRefDirectory(refs.filter((ref) => ref.kind === 'room').map((ref) => ref.id));
   if (refs.length === 0) return <>{projectSegment(text)}</>;
-  const threads = refs.filter((ref) => ref.kind === 'session');
-  const group = threads.map((ref) => directory.lookup(ref.id));
+  const group = threads.map((ref) => directory.lookup(ref.id, ref));
   const parts: ReactNode[] = [];
   let cursor = 0;
   for (const ref of refs) {
     if (ref.start > cursor) parts.push(<span key={`t-${cursor}`}>{projectSegment(text.slice(cursor, ref.start))}</span>);
     parts.push(ref.kind === 'room'
       ? <RoomRefChip key={`r-${ref.start}`} roomId={ref.id} entry={rooms.lookup(ref.id)} href={ref.href} inline />
-      : <ThreadRefChip key={`r-${ref.start}`} sessionId={ref.id} entry={directory.lookup(ref.id)} group={group} href={ref.href} inline />);
+      : <ThreadRefChip key={`r-${ref.start}`} sessionId={ref.id} entry={directory.lookup(ref.id, ref)} group={group} href={ref.href} inline />);
     cursor = ref.end;
   }
   if (cursor < text.length) parts.push(<span key={`t-${cursor}`}>{projectSegment(text.slice(cursor))}</span>);

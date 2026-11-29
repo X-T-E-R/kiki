@@ -1515,6 +1515,51 @@ describe('ThreadCommunicationService', () => {
     expect((await readPrepared(service, { thread, limit: 1 })).turns.map((turn) => turn.turnId)).toEqual([3]);
   });
 
+  it('auto-resolves missing workspaceId, loops bounded history_preparing on first read, and falls back to discoverAndRead for bare remote ids', async () => {
+    const service = ix.get(IThreadCommunicationService);
+    wireRecords = [
+      ...Array.from({ length: 10_001 }, () => ({ type: 'fixture.padding' })),
+      { type: 'turn.prompt', input: [{ type: 'text', text: 'Auto workspace input' }], origin: { kind: 'user' } },
+      { type: 'turn.ended', turnId: 0, reason: 'completed' },
+    ];
+    const localPage = await service.readThread({
+      thread: { hostId: '', workspaceId: '', sessionId: 'target' },
+      limit: 5,
+    });
+    expect(localPage.incomplete).toBeUndefined();
+    expect(localPage.thread).toEqual({ hostId: service.hostId, workspaceId: 'workspace-b', sessionId: 'target' });
+    expect(localPage.turns.map((turn) => turn.turnId)).toEqual([0]);
+
+    const discoveredRef = {
+      hostId: 'remote-macbook-host',
+      workspaceId: 'wd_remote_oracle',
+      sessionId: 'session_remote_only',
+      bridgeId: '11111111-2222-4333-8444-555555555555',
+      connectionId: '66666666-7777-4888-8999-aaaaaaaaaaaa',
+    };
+    const discoverAndRead = vi.fn(async () => ({
+      thread: discoveredRef,
+      turns: [],
+      view: {},
+    }));
+    spaceThreadCapability(service)[SPACE_THREAD_ROUTER]({
+      create: async () => { throw new Error('unused'); },
+      list: async () => ({ threads: [] }),
+      read: async () => { throw new Error('unused'); },
+      discoverAndRead,
+      send: async () => { throw new Error('unused'); },
+      wait: async () => ({ threads: [], timedOut: true }),
+      beforeDelivery: async () => 'deliver',
+    });
+    const discovered = await service.readThread({
+      caller: { workspaceId: 'workspace-a', sessionId: 'source' },
+      thread: { hostId: '', workspaceId: '', sessionId: 'session_remote_only' },
+      limit: 5,
+    });
+    expect(discoverAndRead).toHaveBeenCalledTimes(1);
+    expect(discovered.thread).toEqual(discoveredRef);
+  });
+
   it('serves local content refs without resuming the thread or dropping the bounded continuation', async () => {
     const service = ix.get(IThreadCommunicationService);
     const thread = ref(service.hostId, 'workspace-b', 'target');

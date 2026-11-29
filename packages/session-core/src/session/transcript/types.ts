@@ -387,11 +387,12 @@ export interface MessageAttachment {
   readonly kind?: string;
 }
 
-/** A contiguous, same-turn stretch of internal activity; members retain original order. */
+/** A contiguous stretch of internal activity (coalesced across silent turns); members retain original order. */
 export interface ActivitySummary {
   readonly kind: 'activity-summary';
   readonly id: string;
   readonly turnId?: string;
+  readonly turnIds?: readonly string[];
   readonly members: readonly Block[];
   readonly counts: {
     readonly tools: number;

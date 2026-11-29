@@ -335,4 +335,96 @@ describe('ThreadRefChip room menu', () => {
     await act(async () => { again.querySelector<HTMLButtonElement>('[data-menu-item="room-with-threads"]')!.click(); });
     expect(document.querySelector('[data-new-thread-room]')).not.toBeNull();
   });
+
+  it('attributes cross-machine /p/<connId>/s/<id> refs to the remote computer and avoids false local host_id on unresolved bare refs', async () => {
+    const connId = '11111111-2222-4333-8444-555555555555';
+    const bridgeId = '22222222-3333-4444-8555-666666666666';
+    const remoteSessionId = 'session_f8be3b79-1111-4222-8333-444444444444';
+    const unknownSessionId = 'session_99999999-1111-4222-8333-444444444444';
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(['thread-host-id'], 'host-local-pc');
+    client.setQueryData(['remote-connections', 'list', null], [{
+      id: connId,
+      label: '奶龙的 MacBook Air',
+      target: { hostId: 'host-macbook-air', homeId: 'home-macbook-air', serverId: 'srv-mba' },
+    }]);
+    client.setQueryData(['thread-bridges', 'status', null], {
+      identity: { hostId: 'host-local-pc', homeId: 'home-local', serverId: 'srv-local' },
+      inboundEnabled: true,
+      inbound: [],
+      outbound: [{
+        connectionId: connId,
+        enabled: true,
+        grant: {
+          id: bridgeId,
+          revision: 1,
+          enabled: true,
+          revoked: false,
+          createdAt: Date.now(),
+          expiresAt: Date.now() + 60_000,
+          operations: ['read', 'send'],
+          targetScope: { workspaceId: '*' },
+          sourceScope: { workspaceId: '*' },
+          source: { hostId: 'host-local-pc', homeId: 'home-local', serverId: 'srv-local' },
+          target: { hostId: 'host-macbook-air', homeId: 'home-macbook-air', serverId: 'srv-mba' },
+          location: 'network',
+          label: 'MacBook Air',
+        },
+      }],
+    });
+    client.setQueryData(['thread-ref', 'remote', connId, remoteSessionId], record({
+      id: remoteSessionId,
+      title: '甲骨文10万元额度怎么花',
+      workspace_id: 'wd_mba_oracle',
+    }));
+
+    let remoteInfo: ReturnType<ReturnType<typeof useThreadRefDirectory>['info']> | undefined;
+    let unknownInfo: ReturnType<ReturnType<typeof useThreadRefDirectory>['info']> | undefined;
+    function Probe() {
+      const dir = useThreadRefDirectory([remoteSessionId, unknownSessionId], undefined, undefined, undefined, {
+        refs: [{ id: remoteSessionId, connectionId: connId }],
+      });
+      remoteInfo = dir.info(remoteSessionId, { connectionId: connId });
+      unknownInfo = dir.info(unknownSessionId);
+      return (
+        <ThreadRefText
+          text={`帮我看看 /p/${connId}/s/${remoteSessionId} 进展`}
+          projectSegment={(segment) => segment}
+        />
+      );
+    }
+
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter>
+            <I18nProvider>
+              <Probe />
+            </I18nProvider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    const chip = container.querySelector<HTMLAnchorElement>(`[data-thread-ref-chip="${remoteSessionId}"]`);
+    expect(chip).not.toBeNull();
+    expect(chip?.getAttribute('href')).toBe(`/p/${connId}/s/${remoteSessionId}`);
+    expect(chip?.querySelector('[data-thread-ref-space]')?.textContent).toBe('奶龙的 MacBook Air');
+    expect(chip?.textContent).toContain('甲骨文10万元额度怎么花');
+
+    expect(remoteInfo).toMatchObject({
+      sessionId: remoteSessionId,
+      space: '奶龙的 MacBook Air',
+      hostId: 'host-macbook-air',
+      connectionId: connId,
+      bridgeId,
+      workspaceId: 'wd_mba_oracle',
+      title: '甲骨文10万元额度怎么花',
+    });
+    expect(unknownInfo?.hostId).toBeUndefined();
+  });
 });

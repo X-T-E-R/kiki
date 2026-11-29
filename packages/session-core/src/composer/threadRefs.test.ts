@@ -15,8 +15,10 @@ import {
   stripThreadRefContext,
   threadRefDeletionRange,
   threadRefInfoOf,
+  threadRefLink,
   threadRefTag,
 } from './threadRefs';
+import { parseConversationLink } from '../sessions/conversationLinks';
 
 const ID = 'session_0f8e2a4c-1b3d-4e5f-8a9b-0c1d2e3f4a5b';
 
@@ -148,8 +150,7 @@ describe('thread context block', () => {
       `${body}\n\n<thread_refs>\n` +
         `<thread_ref id="${ID}" host_id="host-example" title="Fix &quot;flaky&quot; &lt;tests&gt;" workspace="kiki" workspace_id="wd_1" ` +
         'cwd="C:/src/kiki" status="running" updated_at="2026-01-01T12:00:00.000Z"/>\n' +
-        'The user linked the Kiki threads above. Read one with ThreadRead using its host_id, workspace_id and id as session_id ' +
-        '(omit host_id for this host if absent), or search it with HistorySearch (scope=session, session_id=<id>).' +
+        'The user linked the Kiki threads above. Read one with ThreadRead({ thread: { session_id: "<id>", host_id?, connection_id?, bridge_id?, workspace_id? } }) — pass host_id, connection_id, bridge_id and workspace_id when shown above (workspace_id may be omitted; ThreadRead auto-resolves local or paired remote threads). Only use HistorySearch (scope=session, session_id=<id>) when the thread belongs to this same host and workspace.' +
         ' A <room_ref> is a Kiki room the user linked; its page and log live at that room id, and speaking there uses ThreadSend({room: "<id>", content, mentions?}).\n</thread_refs>',
     );
     expect(stripThreadRefContext(sent)).toBe(sent);
@@ -296,5 +297,70 @@ describe('composer editing', () => {
       cursor: `hello /s/${ID} `.length,
     });
     expect(insertThreadRef('ab', { start: 1, end: 1 }, '/s/x')).toEqual({ text: 'a /s/x b', cursor: 7 });
+  });
+
+  it('builds, parses, and formats space-aware remote and child-home thread links', () => {
+    const connId = '11111111-2222-4333-8444-555555555555';
+    expect(threadRefLink(ID)).toBe(`/s/${ID}`);
+    expect(threadRefLink(ID, { connectionId: connId })).toBe(`/p/${connId}/s/${ID}`);
+    expect(threadRefLink(ID, { localHomeId: 'whisper' })).toBe(`/h/whisper/s/${ID}`);
+    expect(threadRefLink(ID, { localHomeId: 'main' })).toBe(`/s/${ID}`);
+
+    expect(isAppRouteLink(`/p/${connId}/s/${ID}`)).toBe(true);
+    expect(isAppRouteLink(`/h/whisper/s/${ID}`)).toBe(true);
+
+    expect(parseConversationLink(`/p/${connId}/s/${ID}?turn=3`)).toEqual({
+      kind: 'session',
+      id: ID,
+      href: `/p/${connId}/s/${ID}?turn=3`,
+      connectionId: connId,
+    });
+    expect(parseConversationLink(`kiki://p/${connId}/s/${ID}`)).toEqual({
+      kind: 'session',
+      id: ID,
+      href: `/p/${connId}/s/${ID}`,
+      connectionId: connId,
+    });
+    expect(parseConversationLink(`kiki-app://localhost/p/${connId}/s/${ID}`)).toEqual({
+      kind: 'session',
+      id: ID,
+      href: `/p/${connId}/s/${ID}`,
+      connectionId: connId,
+    });
+    expect(parseConversationLink(`kiki-app://localhost/h/whisper/s/${ID}`)).toEqual({
+      kind: 'session',
+      id: ID,
+      href: `/h/whisper/s/${ID}`,
+      localHomeId: 'whisper',
+    });
+    expect(parseConversationLink(`http://127.0.0.1:5173/p/${connId}/s/${ID}?turn=2`)).toEqual({
+      kind: 'session',
+      id: ID,
+      href: `/p/${connId}/s/${ID}?turn=2`,
+      connectionId: connId,
+    });
+    expect(parseConversationLink(`https://evil.example/p/${connId}/s/${ID}`)).toBeUndefined();
+
+    const draft = `check /p/${connId}/s/${ID} and kiki-app://localhost/h/whisper/s/${ID}`;
+    const found = findConversationRefs(draft);
+    expect(found).toHaveLength(2);
+    expect(found[0]).toMatchObject({ kind: 'session', id: ID, connectionId: connId, href: `/p/${connId}/s/${ID}` });
+    expect(found[1]).toMatchObject({ kind: 'session', id: ID, localHomeId: 'whisper', href: `/h/whisper/s/${ID}` });
+
+    const appended = appendThreadRefContext(draft, (sessionId, ref) =>
+      ref?.connectionId === connId
+        ? threadRefInfoOf(sessionId, undefined, undefined, 'host-mba', {
+            space: '奶龙的 MacBook Air',
+            connectionId: connId,
+            bridgeId: '22222222-3333-4444-8555-666666666666',
+          })
+        : threadRefInfoOf(sessionId, undefined, undefined, undefined, {
+            space: '私语',
+            localHomeId: ref?.localHomeId,
+          }),
+    );
+    expect(appended).toContain(`space="奶龙的 MacBook Air" host_id="host-mba" connection_id="${connId}" bridge_id="22222222-3333-4444-8555-666666666666"`);
+    expect(appended).toContain(`space="私语" local_home_id="whisper"`);
+    expect(appended).not.toContain('host_id="local"');
   });
 });

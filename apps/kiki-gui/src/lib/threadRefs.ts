@@ -16,8 +16,18 @@ import { QueryClientContext, type QueryClient, type QueryKey } from '@tanstack/r
 
 import type { Session, SidebarRow, Workspace } from '@kiki/protocol';
 
-import { threadRefInfoOf, type ThreadRefInfo } from '@kiki/session-core/composer';
+import { threadRefInfoOf, type ConversationRefMatch, type ThreadRefInfo } from '@kiki/session-core/composer';
 import { sidebarRowToSession } from '@kiki/session-core/sessions';
+
+import { useOptionalConnection } from '../state/connection';
+import { useOptionalPlaceClientPool } from '../state/placeClients';
+import {
+  findCachedRemoteSessionAcrossConnections,
+  readCachedLocalSpaceNames,
+  readRemoteSessionFromCaches,
+  remoteThreadRefQueryKey,
+  resolveRemoteSpaceMeta,
+} from './threadRefLookup';
 
 /** The workspace label a chip and the context block show. Only `name` is read,
  * so the metadata-only catalog entry (`WorkspaceCatalogEntry`, no
@@ -27,15 +37,23 @@ type ThreadRefWorkspace = Pick<Workspace, 'name'>;
 /** The catalog row as the cache holds it: the lookup id plus that label. */
 type CachedWorkspaceLabel = Pick<Workspace, 'id' | 'name'>;
 
+export type ThreadRefTargetHint = Pick<ConversationRefMatch, 'connectionId' | 'localHomeId'>;
+
 export interface ThreadRefEntry {
   readonly session: Session | undefined;
   readonly workspace: ThreadRefWorkspace | undefined;
+  readonly spaceLabel?: string;
+  readonly hostId?: string;
+  readonly connectionId?: string;
+  readonly bridgeId?: string;
+  readonly localHomeId?: string;
+  readonly isRemote?: boolean;
 }
 
 export interface ThreadRefDirectory {
   readonly hostId?: string;
-  readonly lookup: (sessionId: string) => ThreadRefEntry;
-  readonly info: (sessionId: string) => ThreadRefInfo;
+  readonly lookup: (sessionId: string, ref?: ThreadRefTargetHint) => ThreadRefEntry;
+  readonly info: (sessionId: string, ref?: ThreadRefTargetHint) => ThreadRefInfo;
 }
 
 function isSessionLike(value: unknown): value is Session | SidebarRow {
@@ -120,7 +138,10 @@ const noopSubscribe = () => () => {};
 function isThreadRefQuery(key: QueryKey): boolean {
   return key[0] === 'sessions' || key[0] === 'thread-ref'
     || (key.length === 2 && key[0] === 'workspaces' && key[1] === 'catalog')
-    || (key.length === 1 && key[0] === 'thread-host-id');
+    || (key.length === 1 && key[0] === 'thread-host-id')
+    || (key[0] === 'remote-connections' && key[1] === 'list')
+    || (key[0] === 'thread-bridges' && key[1] === 'status')
+    || (key[0] === 'spaces' && key[1] === 'list');
 }
 
 interface SharedThreadCacheStore {
@@ -250,10 +271,18 @@ export function useThreadRefDirectory(
   fetchSession?: (sessionId: string) => Promise<Session>,
   fetchHostId?: () => Promise<string>,
   sourceHostId?: string,
-  options?: { readonly requireCwd?: boolean },
+  options?: {
+    readonly requireCwd?: boolean;
+    readonly refs?: readonly Pick<ConversationRefMatch, 'id' | 'connectionId' | 'localHomeId'>[];
+  },
 ): ThreadRefDirectory {
   const requireCwd = options?.requireCwd !== false;
+  const refs = options?.refs;
   const client = useContext(QueryClientContext);
+  const connection = useOptionalConnection();
+  const placePool = useOptionalPlaceClientPool();
+  const currentConnectionId = connection?.connectionId ?? undefined;
+  const currentSpaceKey = connection?.spaceKey ?? 'main';
   const subscribe = useCallback(
     (listener: () => void) => subscribeSharedThreadStore(client, listener),
     [client],
@@ -269,12 +298,30 @@ export function useThreadRefDirectory(
   }, [client, version]);
   const knownHostId = client?.getQueryData<string>(['thread-host-id']);
   const sourceMatches = sourceHostId === undefined || sourceHostId === knownHostId;
+  const remoteRefTargets = useMemo(() => {
+    if (refs === undefined || refs.length === 0) return [];
+    const seen = new Set<string>();
+    const out: { readonly connectionId: string; readonly sessionId: string }[] = [];
+    for (const ref of refs) {
+      if (ref.connectionId === undefined || ref.connectionId === '' || ref.connectionId === currentConnectionId) continue;
+      const key = `${ref.connectionId}:${ref.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ connectionId: ref.connectionId, sessionId: ref.id });
+    }
+    return out;
+  }, [refs, currentConnectionId]);
+  const remoteSessionIdSet = useMemo(
+    () => new Set(remoteRefTargets.map((item) => item.sessionId)),
+    [remoteRefTargets],
+  );
   const missing = useMemo(
     () => [...new Set(ids)].filter((id) => {
+      if (remoteSessionIdSet.has(id)) return false;
       const entry = snapshot.sessions.get(id);
       return entry === undefined || (requireCwd && !hasSessionCwd(entry));
     }),
-    [ids, requireCwd, snapshot],
+    [ids, remoteSessionIdSet, requireCwd, snapshot],
   );
   useEffect(() => {
     if (client === undefined || fetchSession === undefined || !sourceMatches) return;
@@ -284,24 +331,96 @@ export function useThreadRefDirectory(
       enqueueThreadRefPrefetch(client, id, fetchSession);
     }
   }, [client, fetchSession, missing, sourceMatches]);
+  useEffect(() => {
+    if (client === undefined || placePool === null || remoteRefTargets.length === 0) return;
+    for (const target of remoteRefTargets) {
+      const key = remoteThreadRefQueryKey(target.connectionId, target.sessionId);
+      if (client.getQueryState(key) !== undefined) continue;
+      const cached = readRemoteSessionFromCaches(client, placePool, target.connectionId, target.sessionId, cachedSessionsFromQueryData);
+      if (cached.session !== undefined && (!requireCwd || hasSessionCwd(cached.session))) continue;
+      const remoteClient = placePool.getOrCreateClient(target.connectionId);
+      if (remoteClient === null) continue;
+      void client.prefetchQuery({
+        queryKey: key,
+        queryFn: () => remoteClient.getSession(target.sessionId),
+        staleTime: 60_000,
+        retry: false,
+      });
+    }
+  }, [client, placePool, remoteRefTargets, requireCwd]);
   const hasRefs = ids.length > 0;
   useEffect(() => {
     if (client === undefined || fetchHostId === undefined || !hasRefs) return;
     void client.prefetchQuery({ queryKey: ['thread-host-id'], queryFn: fetchHostId, staleTime: Infinity, retry: false });
   }, [client, fetchHostId, hasRefs]);
-  const hostId = client?.getQueryData<string>(['thread-host-id']) ?? 'local';
   return useMemo(() => {
-    const lookup = (sessionId: string): ThreadRefEntry => {
-      const session = snapshot.sessions.get(sessionId);
-      return { session, workspace: session === undefined ? undefined : snapshot.workspaces.get(session.workspace_id) };
+    void version;
+    const localSpaceNames = readCachedLocalSpaceNames(client);
+    const lookup = (sessionId: string, ref?: ThreadRefTargetHint): ThreadRefEntry => {
+      if (ref?.connectionId !== undefined && ref.connectionId !== '' && ref.connectionId !== currentConnectionId) {
+        const meta = resolveRemoteSpaceMeta(client, ref.connectionId);
+        const cached = readRemoteSessionFromCaches(client, placePool, ref.connectionId, sessionId, cachedSessionsFromQueryData);
+        return {
+          session: cached.session,
+          workspace: cached.workspace,
+          spaceLabel: meta?.label,
+          hostId: meta?.hostId,
+          connectionId: ref.connectionId,
+          bridgeId: meta?.bridgeId,
+          isRemote: true,
+        };
+      }
+      if (ref?.localHomeId !== undefined && ref.localHomeId !== '' && ref.localHomeId !== currentSpaceKey) {
+        return {
+          session: undefined,
+          workspace: undefined,
+          spaceLabel: localSpaceNames.get(ref.localHomeId) ?? ref.localHomeId,
+          localHomeId: ref.localHomeId,
+          isRemote: false,
+        };
+      }
+      const localSession = snapshot.sessions.get(sessionId);
+      if (localSession !== undefined) {
+        return {
+          session: localSession,
+          workspace: snapshot.workspaces.get(localSession.workspace_id),
+          hostId: knownHostId,
+          isRemote: false,
+        };
+      }
+      const remoteMatch = findCachedRemoteSessionAcrossConnections(client, placePool, sessionId, cachedSessionsFromQueryData);
+      if (remoteMatch !== undefined) {
+        return {
+          session: remoteMatch.session,
+          workspace: remoteMatch.workspace,
+          spaceLabel: remoteMatch.meta.label,
+          hostId: remoteMatch.meta.hostId,
+          connectionId: remoteMatch.meta.connectionId,
+          bridgeId: remoteMatch.meta.bridgeId,
+          isRemote: true,
+        };
+      }
+      return { session: undefined, workspace: undefined };
     };
     return {
       hostId: knownHostId,
       lookup,
-      info: (sessionId) => {
-        const entry = lookup(sessionId);
-        return threadRefInfoOf(sessionId, entry.session, entry.workspace, hostId);
+      info: (sessionId, ref) => {
+        const entry = lookup(sessionId, ref);
+        const confirmedHostId = entry.isRemote
+          ? entry.hostId
+          : entry.localHomeId !== undefined
+            ? undefined
+            : entry.session !== undefined
+              ? (knownHostId ?? 'local')
+              : undefined;
+        return threadRefInfoOf(sessionId, entry.session, entry.workspace, confirmedHostId, {
+          space: entry.spaceLabel,
+          connectionId: entry.connectionId ?? (ref?.connectionId !== currentConnectionId ? ref?.connectionId : undefined),
+          bridgeId: entry.bridgeId,
+          localHomeId: entry.localHomeId ?? (ref?.localHomeId !== currentSpaceKey ? ref?.localHomeId : undefined),
+        });
       },
     };
-  }, [snapshot, hostId, knownHostId]);
+  }, [client, placePool, snapshot, knownHostId, currentConnectionId, currentSpaceKey, version]);
 }

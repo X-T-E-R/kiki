@@ -710,6 +710,37 @@ it('supports trusted bidirectional bridge-only yolo ceiling and notify_on_termin
       }),
     ).rejects.toThrow('bridge_operation_denied');
 
+    const readTool = f.main.accessor.get(IReadThreadTool);
+    const readWithoutWorkspace = await execute<{
+      thread: { hostId: string; workspaceId: string; sessionId: string; connectionId?: string };
+    }>(readTool, {
+      thread: {
+        connection_id: paired.id,
+        session_id: f.target.sessionId,
+      },
+      limit: 5,
+    });
+    expect(readWithoutWorkspace.thread).toMatchObject({
+      hostId: f.b.admission.identity.hostId,
+      workspaceId: f.target.workspaceId,
+      sessionId: f.target.sessionId,
+      connectionId: paired.id,
+    });
+    const discoveredBare = await execute<{
+      thread: { hostId: string; workspaceId: string; sessionId: string; connectionId?: string };
+    }>(readTool, {
+      thread: {
+        session_id: created.id,
+      },
+      limit: 5,
+    });
+    expect(discoveredBare.thread).toMatchObject({
+      hostId: f.b.admission.identity.hostId,
+      workspaceId: f.target.workspaceId,
+      sessionId: created.id,
+      connectionId: expect.any(String),
+    });
+
     const inboundStatus = await bClient.rest!.connections.inbound();
     const peerGrant = inboundStatus.grants.find((entry) => entry.trustTier === 'trusted_personal')!;
     await f.b.admission.setTrust(peerGrant.id, 'restricted_peer', ['read', 'send', 'execute']);

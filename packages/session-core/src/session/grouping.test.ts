@@ -20,6 +20,7 @@ import {
   type SubagentGroup,
   type ToolGroup,
 } from './grouping';
+import { originFromRecord } from './transcript/classify';
 import { splitSystemReminders, type AssistantBlock, type Block, type QuestionBlock, type ShellBlock, type SubagentBlock, type SystemBlock, type ThinkingBlock, type ToolBlock, type UserBlock } from './transcript';
 
 let counter = 0;
@@ -922,5 +923,25 @@ describe('folding the live turn, subagents, images and ends (FOLDING.md)', () =>
       { keepOpen: new Set(['sys-inj-unanchored', 'sys-hook-live']) },
     );
     expect(folded.map((n) => n.kind)).toEqual(['user', 'history-fold', 'user', 'history-fold']);
+  });
+
+  it('coalesces adjacent HistoryFolds across silent turns and treats delivery.origin=injection as injection', () => {
+    expect(originFromRecord({ delivery: { origin: 'injection' } })).toEqual({ kind: 'injection' });
+    expect(originFromRecord({ delivery: { kind: 'injection' } })).toEqual({ kind: 'injection' });
+    const silentTurns: Block[] = [
+      inTurn(text('user'), 't1'),
+      inTurn(read('/w/a.ts'), 't1'),
+      inTurn(shell(), 't1'),
+      inTurn(read('/w/b.ts'), 't2'),
+      inTurn(shell(), 't2'),
+      inTurn(text('assistant'), 't2'),
+    ];
+    const folded = foldHistory(silentTurns, 't9');
+    expect(folded.map((n) => n.kind)).toEqual(['user', 'history-fold', 'assistant']);
+    const fold = folded[1] as HistoryFold;
+    expect(fold.steps).toBe(4);
+    expect(fold.members).toHaveLength(4);
+    expect(fold.turnIds).toEqual(['t1', 't2']);
+    expect(latestTurnId([fold])).toBe('t2');
   });
 });

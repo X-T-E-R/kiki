@@ -104,6 +104,7 @@ const WAIT_POLL_MS = 200;
 const WAIT_ACTIVITY_LIMIT = 64;
 const DELIVERY_LEASE_MS = 30_000;
 const FAST_DELIVERY_TIMEOUT_MS = 5_000;
+const READ_HISTORY_PREP_BUDGET_MS = 4_500;
 const MAX_BACKGROUND_TARGET_DRAINS = 4;
 const ROOM_DELIVERY_RECEIPT_TTL_MS = 5 * 60_000;
 const ROOM_DELIVERY_RECEIPT_SCOPE = 'thread-communication';
@@ -538,7 +539,17 @@ export class ThreadCommunicationService extends Disposable implements IThreadCom
       await this.requireBridgeCaller(input.caller);
       return connector.read(input);
     }
-    input = { ...input, thread: this.requireLocalHost(input.thread) };
+    const localCandidate = this.requireLocalHost(input.thread);
+    const resolved = await this.resolveLocalThreadWorkspace(localCandidate);
+    if (resolved === undefined) {
+      if (this.connector?.discoverAndRead !== undefined && input.caller !== undefined) {
+        await this.requireBridgeCaller(input.caller);
+        const discovered = await this.connector.discoverAndRead(input);
+        if (discovered !== undefined) return discovered;
+      }
+      throw new Error2(ErrorCodes.THREAD_NOT_FOUND, `Thread "${input.thread.sessionId}" does not exist.`);
+    }
+    input = { ...input, thread: resolved };
     const summary = await this.requireThread(input.thread, input.caller);
     const limit = boundedLimit(input.limit, DEFAULT_READ_LIMIT, MAX_READ_LIMIT);
     const decoded = input.cursor === undefined ? undefined : decodeCursor(input.cursor, 'read');
@@ -551,7 +562,15 @@ export class ThreadCommunicationService extends Disposable implements IThreadCom
     if (input.contentRef !== undefined) return { thread: input.thread, turns: [], view: { segment: await this.turns.content(wireScope, input.contentRef, input.signal) } };
     await waitWithSignal(this.flushLiveMain(summary.id), input.signal);
     const beforeTurnId = decoded?.beforeTurnId ?? Number.MAX_SAFE_INTEGER;
-    const page = await this.turns.read(wireScope, beforeTurnId, limit, decoded?.source, input.signal);
+    let page = await this.turns.read(wireScope, beforeTurnId, limit, decoded?.source, input.signal);
+    if (page.preparing && page.turns.length === 0 && (decoded === undefined || decoded.source !== undefined)) {
+      const prepDeadline = Date.now() + READ_HISTORY_PREP_BUDGET_MS;
+      while (page.preparing && page.turns.length === 0 && Date.now() < prepDeadline) {
+        input.signal?.throwIfAborted();
+        await yieldToEventLoop();
+        page = await this.turns.read(wireScope, beforeTurnId, limit, page.source, input.signal);
+      }
+    }
     const nextBefore = page.preparing ? beforeTurnId : page.turns[0]?.turnId;
     return {
       thread: input.thread,
@@ -664,32 +683,31 @@ export class ThreadCommunicationService extends Disposable implements IThreadCom
     await waitWithSignal(this.requireThread(peer.source, caller, this.needsBridge(peer.target) || peer.allowWhenDisabled !== true), input.signal);
     input.signal?.throwIfAborted();
     let watchCursor: string | undefined;
+    const resolvedLocalTarget = this.needsBridge(peer.target)
+      ? undefined
+      : await this.requireResolvedLocalThread(peer.target);
+    const effectiveTarget = resolvedLocalTarget ?? peer.target;
+    if (resolvedLocalTarget !== undefined && sameThread(peer.source, resolvedLocalTarget)) {
+      throw new Error2(ErrorCodes.THREAD_SELF_SEND, 'A thread cannot send a message to itself.');
+    }
     if (input.notifyOnTerminal === true) {
-      if (this.needsBridge(peer.target)) {
-        this.requireConnector().assertCanWatch?.({ caller, target: peer.target });
+      if (this.needsBridge(effectiveTarget)) {
+        this.requireConnector().assertCanWatch?.({ caller, target: effectiveTarget });
       } else {
-        const localTarget = this.requireLocalHost(peer.target);
-        if (sameThread(peer.source, localTarget)) {
-          throw new Error2(ErrorCodes.THREAD_SELF_SEND, 'A thread cannot send a message to itself.');
-        }
-        await waitWithSignal(this.requireThread(localTarget, caller, peer.allowWhenDisabled !== true), input.signal);
+        await waitWithSignal(this.requireThread(effectiveTarget, caller, peer.allowWhenDisabled !== true), input.signal);
       }
       const baseline = await this.waitThreads({
         caller,
-        threads: [{ thread: peer.target }],
+        threads: [{ thread: effectiveTarget }],
         timeoutMs: 0,
         signal: peer.signal,
       });
       watchCursor = baseline.threads[0]?.cursor;
     }
     let result: SendThreadMessageResult;
-    if (this.needsBridge(peer.target)) {
-      result = await this.requireConnector().send({ ...peer, deliveryTimeoutMs: Math.max(0, deadline - Date.now()) });
+    if (this.needsBridge(effectiveTarget)) {
+      result = await this.requireConnector().send({ ...peer, target: effectiveTarget, deliveryTimeoutMs: Math.max(0, deadline - Date.now()) });
     } else {
-      const target = this.requireLocalHost(peer.target);
-      if (sameThread(peer.source, target)) {
-        throw new Error2(ErrorCodes.THREAD_SELF_SEND, 'A thread cannot send a message to itself.');
-      }
       result = await this.sendProducedMessage({
         producer: {
           kind: 'peer_thread',
@@ -698,18 +716,18 @@ export class ThreadCommunicationService extends Disposable implements IThreadCom
           allowWhenDisabled: peer.allowWhenDisabled,
         },
         caller,
-        target,
+        target: effectiveTarget,
         content: peer.content,
         idempotencyKey: peer.idempotencyKey,
         signal: peer.signal,
         deliveryTimeoutMs: Math.max(0, deadline - Date.now()),
       }, peer.allowWhenDisabled !== true);
       if (!result.deduplicated && result.delivery !== 'undeliverable') {
-        this.cancelSendWatchesForReply(peer.source, target);
+        this.cancelSendWatchesForReply(peer.source, effectiveTarget);
       }
     }
     if (input.notifyOnTerminal === true && !result.deduplicated && result.delivery !== 'undeliverable') {
-      const watchTarget = this.needsBridge(peer.target) ? peer.target : this.requireLocalHost(peer.target);
+      const watchTarget = effectiveTarget;
       const sendKeyHash = createHash('sha256').update(result.messageId).digest('hex').slice(0, 32);
       this.startTerminalWatch(
         caller,
@@ -737,7 +755,8 @@ export class ThreadCommunicationService extends Disposable implements IThreadCom
     input.signal?.throwIfAborted();
     await waitWithSignal(this.ensureRecovery(), input.signal);
     validateSendInput(input);
-    input = { ...input, target: this.requireLocalHost(input.target) };
+    const resolvedTarget = await this.requireResolvedLocalThread(input.target);
+    input = { ...input, target: resolvedTarget };
     await waitWithSignal(this.requireThread(input.target, input.caller, requireCommunication), input.signal);
     input.signal?.throwIfAborted();
     const storedInput = {
@@ -825,7 +844,12 @@ export class ThreadCommunicationService extends Disposable implements IThreadCom
       await this.requireBridgeCaller(input.caller);
       return connector.wait({ ...input, timeoutMs });
     }
-    input = { ...input, threads: input.threads.map((item) => ({ ...item, thread: this.requireLocalHost(item.thread) })) };
+    input = {
+      ...input,
+      threads: await Promise.all(
+        input.threads.map(async (item) => ({ ...item, thread: await this.requireResolvedLocalThread(item.thread) })),
+      ),
+    };
     for (const item of input.threads) {
       if (!(await this.globalEnabled(input.caller)) || !(await this.workspaceEnabled(item.thread.workspaceId))) throw threadDisabled(item.thread.workspaceId);
     }
@@ -918,6 +942,27 @@ export class ThreadCommunicationService extends Disposable implements IThreadCom
     return (await this.mailbox.getWorkspaceOverride(workspaceId, {
       signal: this.mailboxController.signal,
     })) !== false;
+  }
+
+  private async resolveLocalThreadWorkspace(ref: ThreadRef): Promise<ThreadRef | undefined> {
+    const local = this.requireLocalHost(ref);
+    if (local.workspaceId !== '') {
+      const summary = await this.sessions.get(local.sessionId, local.workspaceId);
+      return summary !== undefined && summary.workspaceId === local.workspaceId ? local : undefined;
+    }
+    const summary = await this.sessions.get(local.sessionId);
+    if (summary === undefined) return undefined;
+    return { ...local, workspaceId: summary.workspaceId };
+  }
+
+  private async requireResolvedLocalThread(ref: ThreadRef): Promise<ThreadRef> {
+    const local = this.requireLocalHost(ref);
+    if (local.workspaceId !== '') return local;
+    const summary = await this.sessions.get(local.sessionId);
+    if (summary === undefined) {
+      throw new Error2(ErrorCodes.THREAD_NOT_FOUND, `Thread "${local.sessionId}" does not exist.`);
+    }
+    return { ...local, workspaceId: summary.workspaceId };
   }
 
   private requireLocalHost(ref: ThreadRef): ThreadRef {

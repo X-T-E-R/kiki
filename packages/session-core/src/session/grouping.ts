@@ -108,6 +108,8 @@ export interface HistoryFold {
   /** Stable id from the first member (survives turns appending below). */
   readonly id: string;
   readonly turnId: string | undefined;
+  /** All distinct turn IDs covered when adjacent folds were coalesced across silent turns. */
+  readonly turnIds?: readonly string[];
   /** Members in occurrence order; read runs stay folded inside. */
   readonly members: readonly (Block | ToolGroup | SubagentEnding)[];
   /** Tool calls + shell runs (a read run counts each read). */
@@ -307,6 +309,7 @@ function buildFold(
   turnId: string | undefined,
   forest?: AgentForest,
   latestCardIdByAgent?: ReadonlyMap<string, string>,
+  explicitTurnIds?: readonly string[],
 ): HistoryFold {
   let steps = 0;
   let thoughts = 0;
@@ -316,10 +319,18 @@ function buildFold(
   let failed = 0;
   let duration: number | undefined;
   const sentMap = new Map<string, { subagentId: string; name: string; count: number }>();
+  const turnIds: string[] = [];
+  const recordTurn = (value: string | undefined) => {
+    const normalized = normTurn(value);
+    if (normalized !== undefined && !turnIds.includes(normalized)) turnIds.push(normalized);
+  };
+  for (const id of explicitTurnIds ?? []) recordTurn(id);
+  recordTurn(turnId);
   const addDuration = (tool: ToolBlock) => {
     if (tool.durationSource === 'frame' && tool.durationMs !== undefined) duration = (duration ?? 0) + tool.durationMs;
   };
   for (const node of run) {
+    recordTurn(foldTurnId(node));
     if (node.kind === 'tool-group') {
       failed += node.tools.filter((tool) => tool.status === 'error' || tool.isError === true).length;
     } else if (nodeFailed(node, forest, latestCardIdByAgent)) {
@@ -352,7 +363,9 @@ function buildFold(
   }
   const sentMessages = sentMap.size > 0 ? [...sentMap.values()] : undefined;
   return {
-    kind: 'history-fold', id: `fold-${run[0]!.id}`, turnId, members: run,
+    kind: 'history-fold', id: `fold-${run[0]!.id}`, turnId,
+    turnIds: turnIds.length > 1 ? turnIds : undefined,
+    members: run,
     steps, thoughts, agents, agentsDone, notes, failed, durationMs: duration, sentMessages,
   };
 }
@@ -361,7 +374,7 @@ function buildFold(
 export function latestTurnId(nodes: readonly DisplayNode[]): string | undefined {
   for (let index = nodes.length - 1; index >= 0; index -= 1) {
     const node = nodes[index]!;
-    const turn = node.kind === 'history-fold' ? node.turnId : foldTurnId(node);
+    const turn = node.kind === 'history-fold' ? (node.turnIds?.at(-1) ?? node.turnId) : foldTurnId(node);
     if (turn !== undefined) return normTurn(turn);
   }
   return undefined;
@@ -868,7 +881,26 @@ export function foldHistory(
     }
   }
   flush();
-  return out;
+  const coalesced: DisplayNode[] = [];
+  for (const node of out) {
+    const prev = coalesced.at(-1);
+    if (prev?.kind === 'history-fold' && node.kind === 'history-fold') {
+      const mergedTurnIds = [
+        ...(prev.turnIds ?? (prev.turnId === undefined ? [] : [prev.turnId])),
+        ...(node.turnIds ?? (node.turnId === undefined ? [] : [node.turnId])),
+      ];
+      coalesced[coalesced.length - 1] = buildFold(
+        [...prev.members, ...node.members],
+        prev.turnId ?? node.turnId,
+        forest,
+        latestCardIdByAgent,
+        mergedTurnIds,
+      );
+      continue;
+    }
+    coalesced.push(node);
+  }
+  return coalesced;
 }
 
 /** Minimum run length that folds. Two reads are cheaper to show than to hide. */
