@@ -1,7 +1,9 @@
 import {
   relayNodeConfigSchema,
+  relayPolicySchema,
   relaySubscriptionConfigSchema,
   type RelayNodeConfig,
+  type RelayPolicy,
   type RelaySubscriptionConfig,
 } from '@kiki/protocol';
 import { z } from 'zod';
@@ -14,6 +16,7 @@ export const RELAY_CONFIG_SECTION = 'relay';
 export const RelayConfigSchema = z.object({
   nodes: z.array(relayNodeConfigSchema).max(64).default([]),
   subscriptions: z.array(relaySubscriptionConfigSchema).max(32).default([]),
+  policy: relayPolicySchema.optional(),
 }).strict().superRefine((value, context) => {
   const nodeIds = new Set<string>();
   value.nodes.forEach((node, index) => {
@@ -32,14 +35,14 @@ export const RelayConfigSchema = z.object({
 });
 
 export type RelayConfig = z.infer<typeof RelayConfigSchema>;
-export type { RelayNodeConfig, RelaySubscriptionConfig };
+export type { RelayNodeConfig, RelayPolicy, RelaySubscriptionConfig };
 
 export const DEFAULT_RELAY_CONFIG: RelayConfig = {
   nodes: [],
   subscriptions: [],
 };
 
-/** Converts TOML snake_case `[relay]` payloads (including `nodes` and `subscriptions` arrays) to camelCase. */
+/** Converts TOML snake_case `[relay]` payloads (including `nodes`, `subscriptions`, and `policy`) to camelCase. */
 export function relayConfigFromToml(raw: unknown): unknown {
   if (!isPlainObject(raw)) return raw;
   const value = transformPlainObject(raw);
@@ -48,6 +51,9 @@ export function relayConfigFromToml(raw: unknown): unknown {
   }
   if (Array.isArray(value['subscriptions'])) {
     value['subscriptions'] = value['subscriptions'].map((entry) => (isPlainObject(entry) ? transformPlainObject(entry) : entry));
+  }
+  if (isPlainObject(value['policy'])) {
+    value['policy'] = transformPlainObject(value['policy']);
   }
   return value;
 }
@@ -61,6 +67,9 @@ export function relayConfigToToml(value: unknown, raw: unknown): unknown {
   }
   if (Array.isArray(converted['subscriptions'])) {
     converted['subscriptions'] = converted['subscriptions'].map((entry) => (isPlainObject(entry) ? plainObjectToToml(entry, undefined) : entry));
+  }
+  if (isPlainObject(converted['policy'])) {
+    converted['policy'] = plainObjectToToml(converted['policy'], isPlainObject(raw) && isPlainObject(raw['policy']) ? raw['policy'] : undefined);
   }
   return converted;
 }

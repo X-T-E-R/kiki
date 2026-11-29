@@ -12,15 +12,20 @@ import {
   isValidRelaySubscriptionUrl,
   normalizeRelayBaseUrl,
   parseRelayShareUri,
+  relayCapabilitiesSchema,
   relayManifestSchema,
   relayNodeCreateInputSchema,
   relayNodePatchInputSchema,
+  relayPolicyPatchInputSchema,
   relaySubscriptionCreateInputSchema,
+  type RelayCapabilities,
   type RelayNodeConfig,
   type RelayNodeCreateInput,
   type RelayNodeLiveStatus,
   type RelayNodePatchInput,
   type RelayNodeSlot,
+  type RelayPolicy,
+  type RelayPolicyPatchInput,
   type RelayProbeResult,
   type RelayStatus,
   type RelaySubscriptionConfig,
@@ -33,6 +38,7 @@ import type { PeerTlsIdentity } from '../connections/tlsIdentity';
 import {
   buildRelayPublishedBaseStreamUrl,
   buildRelayStreamEndpoint,
+  buildRelayTransitEndpoint,
   mintRelayGrantTicket,
   mintRelayPairingTicket,
   mintRelayPoolToken,
@@ -42,6 +48,8 @@ import {
 const MAX_STANDBY_RELAYS = 2;
 const HOME_WARM_POOL_SIZE = 2;
 const STANDBY_WARM_POOL_SIZE = 1;
+const MAX_ADAPTIVE_WARM_POOL_SIZE = 8;
+const ADAPTIVE_POOL_SHRINK_MS = 45_000;
 const HEARTBEAT_INTERVAL_MS = 25_000;
 const HEARTBEAT_TIMEOUT_MS = 15_000;
 const PROBE_INTERVAL_MS = 30_000;
@@ -61,13 +69,25 @@ export interface RelayTunnelServiceOptions {
   readonly ensurePeerLoopback: () => Promise<string | undefined>;
   readonly getLoopbackUrl: () => string | undefined;
   readonly onDidChange?: () => void;
+  readonly onDidPolicyChange?: (policy: RelayPolicy) => void;
   readonly fetchImpl?: typeof fetch;
+}
+
+interface TransitIngressEntry {
+  readonly nodeId: string;
+  readonly url: string;
+  readonly iat?: string;
 }
 
 interface NodeTelemetry {
   rttMs?: number;
   lastConnectedAt?: number;
   lastError?: string;
+  lastProbeAt?: number;
+  lastProbeOk?: boolean;
+  region?: string;
+  remoteNodeId?: string;
+  capabilities?: RelayCapabilities;
 }
 
 function rawDataToBuffer(data: RawData): Buffer {
@@ -93,15 +113,41 @@ function defaultNodeLabel(url: string): string {
   }
 }
 
+function parseTransitIngressEntries(raw: unknown): TransitIngressEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const parsed: TransitIngressEntry[] = [];
+  for (const rawEntry of raw) {
+    if (typeof rawEntry !== 'object' || rawEntry === null) continue;
+    const entry = rawEntry as Record<string, unknown>;
+    const entryNodeId = typeof entry['nodeId'] === 'string' ? entry['nodeId'].trim() : '';
+    const entryUrl = typeof entry['url'] === 'string' ? normalizeRelayBaseUrl(entry['url']) : undefined;
+    const entryIat = typeof entry['iat'] === 'string' && entry['iat'].trim() !== '' ? entry['iat'].trim() : undefined;
+    if (entryNodeId !== '' && entryUrl !== undefined) {
+      parsed.push({
+        nodeId: entryNodeId,
+        url: entryUrl,
+        ...(entryIat === undefined ? {} : { iat: entryIat }),
+      });
+    }
+  }
+  return parsed;
+}
+
 class RelayNodeHostSession {
   capKeyHex: string | undefined;
   connected = false;
   connecting = false;
+  registeredStunPort: number | undefined;
+  registeredNodeId: string | undefined;
+  registeredRegion: string | undefined;
+  registeredTransitIngress: TransitIngressEntry[] = [];
   private closed = false;
   private controlWs: WebSocket | undefined;
   private readonly idlePool = new Set<WebSocket>();
   private readonly activeStreams = new Set<{ readonly ws: WebSocket; readonly tcp?: Socket }>();
   private poolOpeningCount = 0;
+  private adaptiveWarmPoolTarget = 0;
+  private adaptiveShrinkTimer: ReturnType<typeof setTimeout> | undefined;
   private heartbeatTimer: ReturnType<typeof setInterval> | undefined;
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   private retryAttempt = 0;
@@ -117,6 +163,7 @@ class RelayNodeHostSession {
     private readonly ensurePeerLoopback: () => Promise<string | undefined>,
     private readonly getLoopbackUrl: () => string | undefined,
     private readonly notifyChange: () => void,
+    private readonly onConnectivityChange?: () => void,
   ) {}
 
   start(): void {
@@ -124,10 +171,41 @@ class RelayNodeHostSession {
     this.dialControl();
   }
 
+  reconnectNow(): void {
+    if (this.closed) return;
+    this.retryAttempt = 0;
+    this.teardownControlAndIdlePool();
+    this.dialControl();
+  }
+
+  private effectiveWarmPoolTarget(): number {
+    return Math.min(MAX_ADAPTIVE_WARM_POOL_SIZE, Math.max(this.warmPoolTarget, this.adaptiveWarmPoolTarget));
+  }
+
+  private boostAdaptiveWarmPool(requestedCount: number): void {
+    const clamped = Math.min(MAX_ADAPTIVE_WARM_POOL_SIZE, Math.max(this.warmPoolTarget, Math.floor(requestedCount)));
+    if (clamped > this.adaptiveWarmPoolTarget) {
+      this.adaptiveWarmPoolTarget = clamped;
+    }
+    if (this.adaptiveShrinkTimer !== undefined) {
+      clearTimeout(this.adaptiveShrinkTimer);
+    }
+    this.adaptiveShrinkTimer = setTimeout(() => {
+      this.adaptiveShrinkTimer = undefined;
+      this.adaptiveWarmPoolTarget = 0;
+      this.ensureWarmPool();
+    }, ADAPTIVE_POOL_SHRINK_MS);
+    this.adaptiveShrinkTimer.unref?.();
+    this.ensureWarmPool();
+  }
+
   updateConfig(nextNode: RelayNodeConfig, warmPoolTarget: number): void {
     const urlChanged = this.node.url !== nextNode.url || this.node.token !== nextNode.token;
     this.node = nextNode;
     this.warmPoolTarget = warmPoolTarget;
+    if (this.adaptiveWarmPoolTarget > 0 && this.adaptiveWarmPoolTarget < warmPoolTarget) {
+      this.adaptiveWarmPoolTarget = warmPoolTarget;
+    }
     if (urlChanged) {
       this.teardownControlAndIdlePool();
       if (!this.closed) this.dialControl();
@@ -229,12 +307,32 @@ class RelayNodeHostSession {
         this.connecting = false;
         this.retryAttempt = 0;
         this.awaitingPongSince = undefined;
+        if (typeof msg['stunPort'] === 'number' && Number.isInteger(msg['stunPort']) && msg['stunPort'] >= 1 && msg['stunPort'] <= 65535) {
+          this.registeredStunPort = msg['stunPort'];
+        }
+        if (typeof msg['nodeId'] === 'string' && msg['nodeId'].trim() !== '') {
+          this.registeredNodeId = msg['nodeId'].trim();
+          this.telemetry.remoteNodeId = this.registeredNodeId;
+        }
+        if (typeof msg['region'] === 'string' && msg['region'].trim() !== '') {
+          this.registeredRegion = msg['region'].trim();
+          this.telemetry.region = this.registeredRegion;
+        }
+        this.registeredTransitIngress = parseTransitIngressEntries(msg['transitIngress']);
         this.telemetry.lastConnectedAt = Date.now();
+        this.telemetry.lastProbeOk = true;
         delete this.telemetry.lastError;
         this.startHeartbeat(ws);
         this.ensureWarmPool();
         this.resolveReadyWaiters();
         this.notifyChange();
+        this.onConnectivityChange?.();
+        return;
+      }
+      if (type === 'transit_refresh' && this.connected) {
+        this.registeredTransitIngress = parseTransitIngressEntries(msg['transitIngress']);
+        this.notifyChange();
+        this.onConnectivityChange?.();
         return;
       }
       if (type === 'pong') {
@@ -246,13 +344,24 @@ class RelayNodeHostSession {
         return;
       }
       if (type === 'replenish' && this.connected) {
-        this.ensureWarmPool();
+        const need = typeof msg['need'] === 'number' && Number.isFinite(msg['need']) ? Math.floor(msg['need']) : 0;
+        if (need > this.warmPoolTarget) {
+          this.boostAdaptiveWarmPool(need);
+        } else {
+          this.ensureWarmPool();
+        }
         return;
       }
       if (type === 'open' && this.connected) {
         const ticket = typeof msg['ticket'] === 'string' ? msg['ticket'] : '';
+        const count = typeof msg['count'] === 'number' && Number.isFinite(msg['count']) ? Math.floor(msg['count']) : 0;
         if (/^[a-f0-9]{16,64}$/i.test(ticket)) {
           this.openPoolSocket(baseUrl, ticket);
+          if (count > 1) {
+            this.boostAdaptiveWarmPool(Math.max(this.effectiveWarmPoolTarget(), count));
+          }
+        } else if (count >= 1) {
+          this.boostAdaptiveWarmPool(count);
         }
         return;
       }
@@ -273,6 +382,7 @@ class RelayNodeHostSession {
       this.connected = false;
       this.connecting = false;
       this.capKeyHex = undefined;
+      this.registeredTransitIngress = [];
       this.stopHeartbeat();
       this.closeIdlePool();
       if (reason !== undefined && reason !== '') {
@@ -285,6 +395,7 @@ class RelayNodeHostSession {
       this.scheduleReconnect();
       if (wasConnected || reason !== undefined) {
         this.notifyChange();
+        this.onConnectivityChange?.();
       }
     };
 
@@ -354,7 +465,8 @@ class RelayNodeHostSession {
 
   ensureWarmPool(): void {
     if (this.closed || !this.connected || this.capKeyHex === undefined) return;
-    while (this.idlePool.size > this.warmPoolTarget) {
+    const target = this.effectiveWarmPoolTarget();
+    while (this.idlePool.size > target) {
       const extra = this.idlePool.values().next().value;
       if (extra === undefined) break;
       this.idlePool.delete(extra);
@@ -362,7 +474,7 @@ class RelayNodeHostSession {
     }
     const baseUrl = normalizeRelayBaseUrl(this.node.url);
     if (baseUrl === undefined) return;
-    while (this.idlePool.size + this.poolOpeningCount < this.warmPoolTarget) {
+    while (this.idlePool.size + this.poolOpeningCount < target) {
       this.openPoolSocket(baseUrl);
     }
   }
@@ -416,7 +528,7 @@ class RelayNodeHostSession {
         return;
       }
       if (isWarm && !activated) {
-        if (this.idlePool.size >= this.warmPoolTarget) {
+        if (this.idlePool.size >= this.effectiveWarmPoolTarget()) {
           ws.close(1000, 'pool shrink');
           return;
         }
@@ -583,6 +695,9 @@ class RelayNodeHostSession {
   private teardownControlAndIdlePool(): void {
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = undefined;
+    clearTimeout(this.adaptiveShrinkTimer);
+    this.adaptiveShrinkTimer = undefined;
+    this.adaptiveWarmPoolTarget = 0;
     this.stopHeartbeat();
     this.connected = false;
     this.connecting = false;
@@ -615,15 +730,133 @@ export class RelayTunnelService {
   private readonly telemetry = new Map<string, NodeTelemetry>();
   private homeNodeId: string | undefined;
   private standbyNodeIds: string[] = [];
+  private preferredFallbackReason: string | undefined;
+  private statusRevision = 0;
   private probeTimer: ReturnType<typeof setInterval> | undefined;
   private subscriptionTimer: ReturnType<typeof setInterval> | undefined;
   private configSubscription: { dispose(): void } | undefined;
   private closed = false;
   private mutationQueue: Promise<unknown> = Promise.resolve();
   private readonly fetchImpl: typeof fetch;
+  private readonly policyListeners = new Set<(policy: RelayPolicy) => void>();
 
   constructor(private readonly options: RelayTunnelServiceOptions) {
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  }
+
+  onDidPolicyChange(listener: (policy: RelayPolicy) => void): { dispose(): void } {
+    this.policyListeners.add(listener);
+    return { dispose: () => { this.policyListeners.delete(listener); } };
+  }
+
+  private emitChange(): void {
+    this.statusRevision += 1;
+    this.options.onDidChange?.();
+  }
+
+  private emitPolicyChange(policy: RelayPolicy): void {
+    this.options.onDidPolicyChange?.(policy);
+    for (const listener of this.policyListeners) {
+      listener(policy);
+    }
+  }
+
+  private writeConfig(next: {
+    readonly nodes: RelayNodeConfig[];
+    readonly subscriptions: RelaySubscriptionConfig[];
+    readonly policy?: RelayPolicy;
+  }): Promise<void> {
+    const payload: RelayConfig = {
+      nodes: next.nodes,
+      subscriptions: next.subscriptions,
+      ...(next.policy === undefined ? {} : { policy: next.policy }),
+    };
+    return this.options.configService.replace(
+      RELAY_CONFIG_SECTION,
+      payload,
+      ConfigTarget.User,
+    );
+  }
+
+  policy(): RelayPolicy {
+    const raw = this.readConfig().policy;
+    return {
+      preferredNodeId: raw?.preferredNodeId ?? null,
+      relayTcpWssOnly: raw?.relayTcpWssOnly ?? false,
+      p2pEnabled: raw?.p2pEnabled ?? true,
+    };
+  }
+
+  async updatePolicy(rawPatch: RelayPolicyPatchInput): Promise<RelayStatus> {
+    const patch = relayPolicyPatchInputSchema.parse(rawPatch);
+    return this.serializeMutation(async () => {
+      await this.options.configService.ready;
+      const current = this.readConfig();
+      const merged: RelayPolicy = {
+        ...current.policy,
+        ...(patch.preferredNodeId !== undefined ? { preferredNodeId: patch.preferredNodeId } : {}),
+        ...(patch.relayTcpWssOnly !== undefined ? { relayTcpWssOnly: patch.relayTcpWssOnly } : {}),
+        ...(patch.p2pEnabled !== undefined ? { p2pEnabled: patch.p2pEnabled } : {}),
+      };
+      await this.writeConfig({
+        nodes: current.nodes,
+        subscriptions: current.subscriptions,
+        policy: merged,
+      });
+      await this.reconcileNow();
+      const effective = this.policy();
+      this.emitPolicyChange(effective);
+      return this.status();
+    });
+  }
+
+  async reconnectNode(id: string): Promise<RelayStatus> {
+    return this.serializeMutation(async () => {
+      await this.options.configService.ready;
+      const current = this.readConfig();
+      const node = current.nodes.find((entry) => entry.id === id);
+      if (node === undefined) throw new AdmissionError(404, 'relay_node_not_found');
+      const probe = await this.measureProbe(node.url);
+      this.applyProbeToTelemetry(id, probe);
+      const existing = this.sessions.get(id);
+      if (existing !== undefined) {
+        existing.reconnectNow();
+      }
+      await this.reconcileNow();
+      if (node.enabled && this.options.isInboundEnabled()) {
+        await this.sessions.get(id)?.waitForConnected(1_500);
+      }
+      return this.status();
+    });
+  }
+
+  stunUrls(): string[] {
+    const config = this.readConfig();
+    const byId = new Map(config.nodes.map((node) => [node.id, node]));
+    const orderedIds = [
+      ...(this.homeNodeId === undefined ? [] : [this.homeNodeId]),
+      ...this.standbyNodeIds,
+      ...config.nodes.map((node) => node.id),
+    ];
+    const seen = new Set<string>();
+    const urls: string[] = [];
+    for (const id of orderedIds) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const node = byId.get(id);
+      if (node === undefined || !node.enabled) continue;
+      const session = this.sessions.get(id);
+      const tel = this.telemetry.get(id);
+      const stunPort = node.stunPort ?? session?.registeredStunPort ?? tel?.capabilities?.stunPort;
+      if (stunPort === undefined || !Number.isInteger(stunPort) || stunPort < 1 || stunPort > 65535) continue;
+      try {
+        const parsed = new URL(normalizeRelayBaseUrl(node.url) ?? node.url);
+        const host = parsed.hostname;
+        const candidate = `stun:${host}:${stunPort}`;
+        if (!urls.includes(candidate)) urls.push(candidate);
+      } catch {}
+    }
+    return urls;
   }
 
   async start(): Promise<void> {
@@ -686,6 +919,21 @@ export class RelayTunnelService {
     return record;
   }
 
+  private applyProbeToTelemetry(nodeId: string, result: RelayProbeResult): void {
+    const tel = this.nodeTelemetry(nodeId);
+    tel.lastProbeAt = Date.now();
+    if (result.ok && result.rttMs !== undefined) {
+      tel.lastProbeOk = true;
+      tel.rttMs = result.rttMs;
+      if (result.region !== undefined) tel.region = result.region;
+      if (result.nodeId !== undefined) tel.remoteNodeId = result.nodeId;
+      if (result.capabilities !== undefined) tel.capabilities = result.capabilities;
+    } else {
+      tel.lastProbeOk = false;
+      if (result.error !== undefined) tel.lastError = result.error;
+    }
+  }
+
   private async measureProbe(rawUrl: string): Promise<RelayProbeResult> {
     const normalized = normalizeRelayBaseUrl(rawUrl);
     if (normalized === undefined) {
@@ -704,18 +952,42 @@ export class RelayTunnelService {
         await response.body?.cancel().catch(() => undefined);
         return { ok: false, url: normalized, error: `HTTP ${response.status}` };
       }
-      const data = (await response.json()) as { ok?: unknown; version?: unknown };
+      const data = (await response.json()) as Record<string, unknown>;
       const rttMs = Math.max(1, Math.round(performance.now() - startedAt));
-      if (data?.ok !== true) {
+      if (data?.['ok'] !== true) {
         return { ok: false, url: normalized, error: 'Invalid probe payload' };
       }
+      const rawCaps: Record<string, unknown> = {};
+      if (data['impl'] === 'go' || data['impl'] === 'node' || data['impl'] === 'unknown') {
+        rawCaps['impl'] = data['impl'];
+      }
+      if (Array.isArray(data['carriers'])) {
+        const carriers = data['carriers'].filter((c): c is 'wss' | 'tcp' => c === 'wss' || c === 'tcp');
+        if (carriers.length > 0) rawCaps['carriers'] = carriers;
+      }
+      if (typeof data['stunPort'] === 'number' && Number.isInteger(data['stunPort']) && data['stunPort'] >= 1 && data['stunPort'] <= 65535) {
+        rawCaps['stunPort'] = data['stunPort'];
+      }
+      if (data['bbr'] === 'active' || data['bbr'] === 'unavailable' || data['bbr'] === 'unknown') {
+        rawCaps['bbr'] = data['bbr'];
+      }
+      if (Array.isArray(data['transitPeers'])) {
+        const peers = data['transitPeers'].filter((p): p is string => typeof p === 'string' && p.trim() !== '');
+        if (peers.length > 0) rawCaps['transitPeers'] = peers;
+      }
+      const parsedCaps = Object.keys(rawCaps).length > 0 ? relayCapabilitiesSchema.safeParse(rawCaps) : undefined;
+      const region = typeof data['region'] === 'string' && /^[A-Za-z0-9._-]{1,32}$/.test(data['region']) ? data['region'] : undefined;
+      const nodeId = typeof data['nodeId'] === 'string' && /^[A-Za-z0-9._:@-]{1,128}$/.test(data['nodeId']) ? data['nodeId'] : undefined;
       return {
         ok: true,
         url: normalized,
         rttMs,
-        ...(typeof data.version === 'number' && Number.isInteger(data.version) && data.version > 0
-          ? { version: data.version }
+        ...(typeof data['version'] === 'number' && Number.isInteger(data['version']) && data['version'] > 0
+          ? { version: data['version'] }
           : {}),
+        ...(nodeId === undefined ? {} : { nodeId }),
+        ...(region === undefined ? {} : { region }),
+        ...(parsedCaps?.success === true ? { capabilities: parsedCaps.data } : {}),
       };
     } catch (error) {
       return {
@@ -728,14 +1000,14 @@ export class RelayTunnelService {
 
   async probeUrl(rawUrl: string): Promise<RelayProbeResult> {
     const result = await this.measureProbe(rawUrl);
-    if (result.ok && result.rttMs !== undefined && !this.closed) {
+    if (!this.closed) {
       const config = this.readConfig();
       const matched = config.nodes.filter(
         (node) => normalizeRelayBaseUrl(node.url) === result.url,
       );
       if (matched.length > 0) {
         for (const node of matched) {
-          this.nodeTelemetry(node.id).rttMs = result.rttMs;
+          this.applyProbeToTelemetry(node.id, result);
         }
         await this.reconcileNow();
       }
@@ -750,13 +1022,20 @@ export class RelayTunnelService {
     await Promise.all(
       enabledNodes.map(async (node) => {
         const result = await this.measureProbe(node.url);
-        const tel = this.nodeTelemetry(node.id);
-        if (result.ok && result.rttMs !== undefined) {
-          tel.rttMs = result.rttMs;
-        }
+        this.applyProbeToTelemetry(node.id, result);
       }),
     );
     await this.reconcileNow();
+  }
+
+  private isNodeReachable(node: RelayNodeConfig): boolean {
+    const tel = this.telemetry.get(node.id);
+    const session = this.sessions.get(node.id);
+    if (tel?.lastProbeOk === false) return false;
+    if (session !== undefined && !session.connected && !session.connecting && tel?.lastError !== undefined) {
+      return false;
+    }
+    return true;
   }
 
   async reconcileNow(): Promise<void> {
@@ -773,26 +1052,28 @@ export class RelayTunnelService {
       this.sessions.clear();
       this.homeNodeId = undefined;
       this.standbyNodeIds = [];
-      this.options.onDidChange?.();
+      this.preferredFallbackReason = undefined;
+      this.emitChange();
       return;
     }
 
     await this.options.ensurePeerLoopback().catch(() => undefined);
     if (this.closed) return;
 
-    const missingRttNodes = enabledNodes.filter((node) => this.telemetry.get(node.id)?.rttMs === undefined);
-    if (missingRttNodes.length > 0) {
+    const unprobedNodes = enabledNodes.filter((node) => this.telemetry.get(node.id)?.lastProbeAt === undefined);
+    if (unprobedNodes.length > 0) {
       await Promise.all(
-        missingRttNodes.map(async (node) => {
+        unprobedNodes.map(async (node) => {
           const res = await this.measureProbe(node.url);
-          if (res.ok && res.rttMs !== undefined) {
-            this.nodeTelemetry(node.id).rttMs = res.rttMs;
-          }
+          this.applyProbeToTelemetry(node.id, res);
         }),
       );
     }
 
-    const rankRtt = (node: RelayNodeConfig): number => this.telemetry.get(node.id)?.rttMs ?? Number.POSITIVE_INFINITY;
+    const rankRtt = (node: RelayNodeConfig): number => {
+      if (!this.isNodeReachable(node)) return Number.POSITIVE_INFINITY;
+      return this.telemetry.get(node.id)?.rttMs ?? Number.POSITIVE_INFINITY;
+    };
     const autoNodes = enabledNodes
       .filter((node) => node.role === 'auto')
       .toSorted((left, right) => rankRtt(left) - rankRtt(right));
@@ -800,8 +1081,26 @@ export class RelayTunnelService {
       .filter((node) => node.role === 'backup-only')
       .toSorted((left, right) => rankRtt(left) - rankRtt(right));
 
+    const preferredId = config.policy?.preferredNodeId?.trim() || undefined;
     let nextHomeId: string | undefined;
-    if (autoNodes.length > 0) {
+    let fallbackReason: string | undefined;
+
+    if (preferredId !== undefined) {
+      const preferredNode = enabledNodes.find((node) => node.id === preferredId);
+      if (preferredNode !== undefined && this.isNodeReachable(preferredNode)) {
+        nextHomeId = preferredNode.id;
+      } else {
+        const reachableAuto = autoNodes.find((node) => node.id !== preferredId && this.isNodeReachable(node));
+        const reachableBackup = backupNodes.find((node) => node.id !== preferredId && this.isNodeReachable(node));
+        const fallbackNode = reachableAuto ?? reachableBackup ?? autoNodes.find((node) => node.id !== preferredId);
+        nextHomeId = fallbackNode?.id ?? preferredNode?.id;
+        const preferredName = preferredNode?.label?.trim() || preferredId;
+        const fallbackName = fallbackNode?.label?.trim() || fallbackNode?.id;
+        fallbackReason = fallbackName !== undefined && fallbackNode?.id !== preferredId
+          ? `Locked node ${preferredName} unavailable; temporarily using ${fallbackName}`
+          : `Locked node ${preferredName} unavailable`;
+      }
+    } else if (autoNodes.length > 0) {
       const bestAuto = autoNodes[0]!;
       const currentHome =
         this.homeNodeId === undefined
@@ -814,6 +1113,7 @@ export class RelayTunnelService {
 
       if (
         currentHome !== undefined &&
+        this.isNodeReachable(currentHome) &&
         currentSession?.connected === true &&
         currentRtt !== undefined
       ) {
@@ -829,8 +1129,11 @@ export class RelayTunnelService {
     }
 
     const standbyCandidates = [
-      ...autoNodes.filter((node) => node.id !== nextHomeId),
-      ...backupNodes,
+      ...(preferredId !== undefined && preferredId !== nextHomeId
+        ? enabledNodes.filter((node) => node.id === preferredId)
+        : []),
+      ...autoNodes.filter((node) => node.id !== nextHomeId && node.id !== preferredId),
+      ...backupNodes.filter((node) => node.id !== nextHomeId && node.id !== preferredId),
     ];
     const nextStandbyIds = standbyCandidates
       .slice(0, nextHomeId === undefined ? MAX_STANDBY_RELAYS + 1 : MAX_STANDBY_RELAYS)
@@ -838,6 +1141,7 @@ export class RelayTunnelService {
 
     this.homeNodeId = nextHomeId;
     this.standbyNodeIds = nextStandbyIds;
+    this.preferredFallbackReason = fallbackReason;
 
     const desiredActive = new Map<string, { node: RelayNodeConfig; warmPoolSize: number }>();
     for (const node of enabledNodes) {
@@ -867,14 +1171,20 @@ export class RelayTunnelService {
           this.nodeTelemetry(id),
           this.options.ensurePeerLoopback,
           this.options.getLoopbackUrl,
-          () => this.options.onDidChange?.(),
+          () => this.emitChange(),
+          () => {
+            const pref = this.readConfig().policy?.preferredNodeId?.trim();
+            if (pref !== undefined && pref !== '' && (id === pref || id === this.homeNodeId)) {
+              void this.reconcileNow().catch(() => undefined);
+            }
+          },
         );
         this.sessions.set(id, session);
         session.start();
       }
     }
 
-    this.options.onDidChange?.();
+    this.emitChange();
   }
 
   private orderedActiveSessions(): RelayNodeHostSession[] {
@@ -888,6 +1198,35 @@ export class RelayTunnelService {
       if (session !== undefined) list.push(session);
     }
     return list;
+  }
+
+  private appendTransitEndpoints(
+    endpoints: string[],
+    session: RelayNodeHostSession,
+    fp: string,
+    ticket: string,
+  ): void {
+    const homeRemoteId = session.registeredNodeId ?? this.telemetry.get(session.node.id)?.remoteNodeId ?? session.node.id;
+    const seenIngressBase = new Set<string>();
+    for (const ingress of session.registeredTransitIngress) {
+      seenIngressBase.add(ingress.url);
+      const url = buildRelayTransitEndpoint(ingress.url, fp, homeRemoteId, ticket, ingress.iat);
+      if (!endpoints.includes(url)) endpoints.push(url);
+    }
+    const config = this.readConfig();
+    for (const candidate of config.nodes) {
+      if (!candidate.enabled || candidate.id === session.node.id) continue;
+      const tel = this.telemetry.get(candidate.id);
+      const advertisesHome = tel?.capabilities?.transitPeers?.includes(homeRemoteId) === true;
+      const configuredVia = session.node.transitVia?.includes(candidate.id) === true
+        || (tel?.remoteNodeId !== undefined && session.node.transitVia?.includes(tel.remoteNodeId) === true);
+      if (!advertisesHome && !configuredVia) continue;
+      const ingressBase = normalizeRelayBaseUrl(candidate.url);
+      if (ingressBase === undefined || seenIngressBase.has(ingressBase)) continue;
+      seenIngressBase.add(ingressBase);
+      const url = buildRelayTransitEndpoint(ingressBase, fp, homeRemoteId, ticket);
+      if (!endpoints.includes(url)) endpoints.push(url);
+    }
   }
 
   async mintPairingEndpoints(expiresAtMs: number): Promise<string[]> {
@@ -906,6 +1245,9 @@ export class RelayTunnelService {
       if (baseUrl === undefined) continue;
       const ticket = mintRelayPairingTicket(session.capKeyHex, fp, expSec);
       endpoints.push(buildRelayStreamEndpoint(baseUrl, fp, ticket));
+      if (session.node.id === this.homeNodeId) {
+        this.appendTransitEndpoints(endpoints, session, fp, ticket);
+      }
     }
     return endpoints;
   }
@@ -920,6 +1262,9 @@ export class RelayTunnelService {
       if (baseUrl === undefined) continue;
       const ticket = mintRelayGrantTicket(session.capKeyHex, fp, grantId);
       endpoints.push(buildRelayStreamEndpoint(baseUrl, fp, ticket));
+      if (session.node.id === this.homeNodeId) {
+        this.appendTransitEndpoints(endpoints, session, fp, ticket);
+      }
     }
     return endpoints;
   }
@@ -959,6 +1304,16 @@ export class RelayTunnelService {
       } else {
         slot = 'offline';
       }
+      const region = node.region ?? session?.registeredRegion ?? tel?.region;
+      const stunPort = node.stunPort ?? session?.registeredStunPort ?? tel?.capabilities?.stunPort;
+      const capabilities: RelayCapabilities | undefined =
+        tel?.capabilities !== undefined || stunPort !== undefined
+          ? {
+              ...tel?.capabilities,
+              ...(stunPort === undefined ? {} : { stunPort }),
+            }
+          : undefined;
+      const probeAgeMs = tel?.lastProbeAt === undefined ? undefined : Math.max(0, Date.now() - tel.lastProbeAt);
       return {
         id: node.id,
         label: node.label?.trim() || defaultNodeLabel(baseUrl),
@@ -975,6 +1330,9 @@ export class RelayTunnelService {
         ...(session?.connected === true && fp !== undefined
           ? { publishedStreamUrl: buildRelayPublishedBaseStreamUrl(baseUrl, fp) }
           : {}),
+        ...(region === undefined ? {} : { region }),
+        ...(capabilities === undefined ? {} : { capabilities }),
+        ...(probeAgeMs === undefined ? {} : { probeAgeMs }),
       };
     });
 
@@ -986,6 +1344,9 @@ export class RelayTunnelService {
       standbyNodeIds: [...this.standbyNodeIds],
       nodes,
       subscriptions: config.subscriptions.map((sub) => ({ ...sub })),
+      policy: this.policy(),
+      revision: this.statusRevision,
+      ...(this.preferredFallbackReason === undefined ? {} : { preferredFallbackReason: this.preferredFallbackReason }),
     };
   }
 
@@ -1044,6 +1405,9 @@ export class RelayTunnelService {
           enabled,
           ...(label ?? prev.label ? { label: label ?? prev.label } : {}),
           ...(token ?? prev.token ? { token: token ?? prev.token } : {}),
+          ...('region' in input && input.region !== undefined ? { region: input.region } : prev.region !== undefined ? { region: prev.region } : {}),
+          ...('stunPort' in input && input.stunPort !== undefined ? { stunPort: input.stunPort } : prev.stunPort !== undefined ? { stunPort: prev.stunPort } : {}),
+          ...('transitVia' in input && input.transitVia !== undefined ? { transitVia: input.transitVia } : prev.transitVia !== undefined ? { transitVia: prev.transitVia } : {}),
         };
       } else {
         targetId = ('id' in input && input.id?.trim()) ? input.id.trim() : randomUUID();
@@ -1054,18 +1418,19 @@ export class RelayTunnelService {
           enabled,
           ...(label === undefined ? {} : { label }),
           ...(token === undefined ? {} : { token }),
+          ...('region' in input && input.region !== undefined ? { region: input.region } : {}),
+          ...('stunPort' in input && input.stunPort !== undefined ? { stunPort: input.stunPort } : {}),
+          ...('transitVia' in input && input.transitVia !== undefined ? { transitVia: input.transitVia } : {}),
         });
       }
 
-      await this.options.configService.replace(
-        RELAY_CONFIG_SECTION,
-        { nodes: nextNodes, subscriptions: current.subscriptions },
-        ConfigTarget.User,
-      );
+      await this.writeConfig({
+        nodes: nextNodes,
+        subscriptions: current.subscriptions,
+        policy: current.policy,
+      });
       const probe = await this.measureProbe(url);
-      if (probe.ok && probe.rttMs !== undefined) {
-        this.nodeTelemetry(targetId).rttMs = probe.rttMs;
-      }
+      this.applyProbeToTelemetry(targetId, probe);
       await this.reconcileNow();
       if (enabled && this.options.isInboundEnabled()) {
         await this.sessions.get(targetId)?.waitForConnected(1_500);
@@ -1090,6 +1455,9 @@ export class RelayTunnelService {
       }
       const nextLabel = patch.label === null ? undefined : (patch.label?.trim() || existing.label);
       const nextToken = patch.token === null ? undefined : (patch.token?.trim() || existing.token);
+      const nextRegion = patch.region === null ? undefined : (patch.region ?? existing.region);
+      const nextStunPort = patch.stunPort === null ? undefined : (patch.stunPort ?? existing.stunPort);
+      const nextTransitVia = patch.transitVia === null ? undefined : (patch.transitVia ?? existing.transitVia);
       const updated: RelayNodeConfig = {
         id: existing.id,
         url: nextUrl,
@@ -1098,13 +1466,16 @@ export class RelayTunnelService {
         ...(nextLabel === undefined ? {} : { label: nextLabel }),
         ...(nextToken === undefined ? {} : { token: nextToken }),
         ...(existing.subscriptionId === undefined ? {} : { subscriptionId: existing.subscriptionId }),
+        ...(nextRegion === undefined ? {} : { region: nextRegion }),
+        ...(nextStunPort === undefined ? {} : { stunPort: nextStunPort }),
+        ...(nextTransitVia === undefined ? {} : { transitVia: nextTransitVia }),
       };
       const nextNodes = current.nodes.map((entry, i) => (i === idx ? updated : entry));
-      await this.options.configService.replace(
-        RELAY_CONFIG_SECTION,
-        { nodes: nextNodes, subscriptions: current.subscriptions },
-        ConfigTarget.User,
-      );
+      await this.writeConfig({
+        nodes: nextNodes,
+        subscriptions: current.subscriptions,
+        policy: current.policy,
+      });
       await this.reconcileNow();
       return this.status();
     });
@@ -1119,11 +1490,15 @@ export class RelayTunnelService {
       }
       const nextNodes = current.nodes.filter((entry) => entry.id !== id);
       this.telemetry.delete(id);
-      await this.options.configService.replace(
-        RELAY_CONFIG_SECTION,
-        { nodes: nextNodes, subscriptions: current.subscriptions },
-        ConfigTarget.User,
-      );
+      const nextPolicy =
+        current.policy?.preferredNodeId === id
+          ? { ...current.policy, preferredNodeId: null }
+          : current.policy;
+      await this.writeConfig({
+        nodes: nextNodes,
+        subscriptions: current.subscriptions,
+        policy: nextPolicy,
+      });
       await this.reconcileNow();
       return this.status();
     });
@@ -1152,11 +1527,11 @@ export class RelayTunnelService {
       const nextSubscriptions = existing === undefined
         ? [...current.subscriptions, nextSub]
         : current.subscriptions.map((sub) => (sub.id === id ? nextSub : sub));
-      await this.options.configService.replace(
-        RELAY_CONFIG_SECTION,
-        { nodes: current.nodes, subscriptions: nextSubscriptions },
-        ConfigTarget.User,
-      );
+      await this.writeConfig({
+        nodes: current.nodes,
+        subscriptions: nextSubscriptions,
+        policy: current.policy,
+      });
       return id;
     });
     return this.refreshSubscription(subId);
@@ -1173,11 +1548,11 @@ export class RelayTunnelService {
         const failedSubs = current.subscriptions.map((entry, idx) =>
           idx === subIdx ? { ...entry, lastError: 'Relay subscription URL must use HTTPS' } : entry,
         );
-        await this.options.configService.replace(
-          RELAY_CONFIG_SECTION,
-          { nodes: current.nodes, subscriptions: failedSubs },
-          ConfigTarget.User,
-        );
+        await this.writeConfig({
+          nodes: current.nodes,
+          subscriptions: failedSubs,
+          policy: current.policy,
+        });
         throw new AdmissionError(400, 'invalid_relay_subscription_url');
       }
       const headers = new Headers({ accept: 'application/json' });
@@ -1198,11 +1573,11 @@ export class RelayTunnelService {
         const failedSubs = current.subscriptions.map((entry, idx) =>
           idx === subIdx ? { ...entry, lastError: message } : entry,
         );
-        await this.options.configService.replace(
-          RELAY_CONFIG_SECTION,
-          { nodes: current.nodes, subscriptions: failedSubs },
-          ConfigTarget.User,
-        );
+        await this.writeConfig({
+          nodes: current.nodes,
+          subscriptions: failedSubs,
+          policy: current.policy,
+        });
         throw new AdmissionError(502, 'relay_subscription_unreachable');
       }
 
@@ -1212,11 +1587,11 @@ export class RelayTunnelService {
           const { lastError: _cleared, ...rest } = entry;
           return { ...rest, lastSyncedAt: Date.now() };
         });
-        await this.options.configService.replace(
-          RELAY_CONFIG_SECTION,
-          { nodes: current.nodes, subscriptions: refreshedSubs },
-          ConfigTarget.User,
-        );
+        await this.writeConfig({
+          nodes: current.nodes,
+          subscriptions: refreshedSubs,
+          policy: current.policy,
+        });
         return this.status();
       }
 
@@ -1225,11 +1600,11 @@ export class RelayTunnelService {
         const failedSubs = current.subscriptions.map((entry, idx) =>
           idx === subIdx ? { ...entry, lastError: `HTTP ${response.status}` } : entry,
         );
-        await this.options.configService.replace(
-          RELAY_CONFIG_SECTION,
-          { nodes: current.nodes, subscriptions: failedSubs },
-          ConfigTarget.User,
-        );
+        await this.writeConfig({
+          nodes: current.nodes,
+          subscriptions: failedSubs,
+          policy: current.policy,
+        });
         throw new AdmissionError(502, 'relay_subscription_http_error');
       }
 
@@ -1276,6 +1651,9 @@ export class RelayTunnelService {
           subscriptionId: sub.id,
           ...(item.name ?? prevNode?.label ? { label: item.name ?? prevNode?.label } : {}),
           ...(item.token ? { token: item.token } : {}),
+          ...(item.region ?? prevNode?.region ? { region: item.region ?? prevNode?.region } : {}),
+          ...(item.stunPort ?? prevNode?.stunPort ? { stunPort: item.stunPort ?? prevNode?.stunPort } : {}),
+          ...(item.transitVia ?? prevNode?.transitVia ? { transitVia: item.transitVia ?? prevNode?.transitVia } : {}),
         });
       }
 
@@ -1299,11 +1677,11 @@ export class RelayTunnelService {
         idx === subIdx ? nextSub : entry,
       );
 
-      await this.options.configService.replace(
-        RELAY_CONFIG_SECTION,
-        { nodes: nextNodes, subscriptions: nextSubscriptions },
-        ConfigTarget.User,
-      );
+      await this.writeConfig({
+        nodes: nextNodes,
+        subscriptions: nextSubscriptions,
+        policy: current.policy,
+      });
       await this.probeAndReconcile();
       return this.status();
     });
@@ -1318,11 +1696,11 @@ export class RelayTunnelService {
       }
       const nextSubscriptions = current.subscriptions.filter((entry) => entry.id !== id);
       const nextNodes = current.nodes.filter((node) => node.subscriptionId !== id);
-      await this.options.configService.replace(
-        RELAY_CONFIG_SECTION,
-        { nodes: nextNodes, subscriptions: nextSubscriptions },
-        ConfigTarget.User,
-      );
+      await this.writeConfig({
+        nodes: nextNodes,
+        subscriptions: nextSubscriptions,
+        policy: current.policy,
+      });
       await this.reconcileNow();
       return this.status();
     });

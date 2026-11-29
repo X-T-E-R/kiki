@@ -1033,6 +1033,11 @@ markets = []
 nodes = []
 subscriptions = []
 
+# [relay.policy]
+  # preferred_node_id: string | null
+  # relay_tcp_wss_only: boolean
+  # p2p_enabled: boolean
+
 # ##########################################################################
 # requestCompression (config.toml: request_compression)
 #   owner: src/app/kosongConfig/configSection.ts

@@ -111,6 +111,26 @@ export function buildRelayStreamEndpoint(
   return `${base}/v1/stream?target=${encodeURIComponent(fp)}&rt=${encodeURIComponent(ticket)}`;
 }
 
+/** Builds an optional 1-leg inter-relay transit URL (`wss://<ingress>/v1/transit?target=<fp>&home=<homeNodeId>&rt=<homeTicket>[&iat=<token>]`). */
+export function buildRelayTransitEndpoint(
+  ingressBaseUrl: string,
+  fp: string,
+  homeNodeId: string,
+  homeTicket: string,
+  ingressToken?: string,
+): string {
+  const base = ingressBaseUrl.replace(/\/+$/, '');
+  const params = new URLSearchParams({
+    target: fp,
+    home: homeNodeId,
+    rt: homeTicket,
+  });
+  if (ingressToken !== undefined && ingressToken !== '') {
+    params.set('iat', ingressToken);
+  }
+  return `${base}/v1/transit?${params.toString()}`;
+}
+
 /** Builds a display-safe client stream URL omitting ticket material. */
 export function buildRelayPublishedBaseStreamUrl(relayBaseUrl: string, fp: string): string {
   const base = relayBaseUrl.replace(/\/+$/, '');

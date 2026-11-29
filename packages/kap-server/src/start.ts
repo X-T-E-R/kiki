@@ -64,6 +64,8 @@ import { HistoryNavigation } from './services/history/historyNavigation';
 import './services/historyTools';
 import { NotificationService } from './services/notifications/notificationService';
 import { RelayTunnelService } from './services/relayTunnel/relayTunnelService';
+import { P2pHelperSupervisor } from './services/p2p/helperSupervisor';
+import { P2pCoordinator } from './services/p2p/coordinator';
 import { EXTERNAL_DELEGATION_FLAG_ID } from '@kiki/agent-core-v2/session/externalDelegation/flag';
 import {
   createKimiDefaultHeaders,
@@ -1836,9 +1838,30 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
     },
     getLoopbackUrl: () => peerListeners?.loopbackUrl(),
     onDidChange: () => publishConnectionsChanged('updated'),
+    onDidPolicyChange: (policy) => remoteConnections.applyRelayPolicyChange(policy),
   });
-  app.addHook('preClose', async () => { await relayTunnel.close(); });
-  const wssBroker = registerRemoteConnectionRoutes(app, admission, remoteConnections, registration.serverId, () => authTokenService.getToken(), sshRemote, pairingHooks, web, () => (peerListeners?.urls().length || peerListeners?.loopbackUrl() !== undefined) ? peerTls?.tlsFingerprint : undefined, mintPanelDocument, () => syncService.peekDeviceRecipient(), peerRequests, relayTunnel);
+  const p2pSupervisor = new P2pHelperSupervisor({ env: opts.env, logger });
+  const p2pCoordinator = new P2pCoordinator({
+    supervisor: p2pSupervisor,
+    ensurePeerLoopback: async () => {
+      await peerListeners?.ensure();
+      return peerListeners?.loopbackUrl();
+    },
+    getLoopbackUrl: () => peerListeners?.loopbackUrl(),
+    getStunUrls: () => relayTunnel.stunUrls(),
+    logger,
+  });
+  remoteConnections.setP2pUpgradeContext({
+    coordinator: p2pCoordinator,
+    getPolicy: () => relayTunnel.policy(),
+    getStunUrls: () => relayTunnel.stunUrls(),
+  });
+  app.addHook('preClose', async () => {
+    await p2pCoordinator.close();
+    await p2pSupervisor.close();
+    await relayTunnel.close();
+  });
+  const wssBroker = registerRemoteConnectionRoutes(app, admission, remoteConnections, registration.serverId, () => authTokenService.getToken(), sshRemote, pairingHooks, web, () => (peerListeners?.urls().length || peerListeners?.loopbackUrl() !== undefined) ? peerTls?.tlsFingerprint : undefined, mintPanelDocument, () => syncService.peekDeviceRecipient(), peerRequests, relayTunnel, p2pCoordinator);
   threadBridge = await registerSpaceThreadBridge(app, core, admission, remoteConnections, transcriptService, shutdownController.signal, peerBridgeRegistry);
   const pairedBridge = threadBridge;
   remoteConnections.setPeerBridgeRegistry(peerBridgeRegistry);
@@ -2140,9 +2163,12 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
   unmanagedSwitchOwner?.update({ port: boundPort });
   if (peerTls !== undefined) {
     const preferredPeerPort = resolvePreferredPeerPort(port, boundPort, opts.env);
-    peerListeners = new PeerListeners(app, preferredPeerPort, peerRequests, true, peerTls);
+    peerListeners = new PeerListeners(app, preferredPeerPort, peerRequests, true, peerTls, opts.env?.['KIKI_DISABLE_LAN_PEER_LISTENERS'] === '1');
   }
   peerAdmissionHook = admission.onDidChange((change) => {
+    if (change.kind === 'revoked' && change.grantId !== undefined) {
+      p2pCoordinator.revokeGrant(change.grantId);
+    }
     if (change.enabled) void peerListeners?.ensure().catch(() => undefined);
     void relayTunnel.reconcileNow().catch(() => undefined);
   });
