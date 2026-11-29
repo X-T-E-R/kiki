@@ -266,6 +266,19 @@ export interface UseMultiSpaceSessionsOptions {
   readonly enabled?: boolean;
 }
 
+export interface MultiSpaceSearchFailure {
+  readonly spaceKey: string;
+  readonly spaceName: string;
+  readonly reason: 'unreachable' | 'error';
+  readonly message?: string;
+}
+
+export interface MultiSpaceSearchResult {
+  readonly sources: readonly SpaceConversationSource[];
+  readonly failedSpaces: readonly MultiSpaceSearchFailure[];
+  readonly failedSpaceCount: number;
+}
+
 export interface MultiSpaceSessionsResult {
   readonly sources: readonly SpaceConversationSource[];
   readonly unitSources: readonly SidebarUnitSpaceSource[];
@@ -290,7 +303,7 @@ export interface MultiSpaceSessionsResult {
     query: string,
     scope: string | undefined,
     signal: AbortSignal,
-  ) => Promise<readonly SpaceConversationSource[]>;
+  ) => Promise<MultiSpaceSearchResult>;
 }
 
 interface SpaceHeadResult {
@@ -1452,9 +1465,9 @@ export function useMultiSpaceSessions({
     rawQuery: string,
     scope: string | undefined,
     signal: AbortSignal,
-  ): Promise<readonly SpaceConversationSource[]> => {
+  ): Promise<MultiSpaceSearchResult> => {
     const q = rawQuery.trim();
-    if (q === '') return [];
+    if (q === '') return { sources: [], failedSpaces: [], failedSpaceCount: 0 };
 
     interface SearchTarget {
       readonly spaceKey: string;
@@ -1464,7 +1477,9 @@ export function useMultiSpaceSessions({
       readonly workspaces: readonly WorkspaceCatalogEntry[];
     }
 
+    const MAX_SEARCH_PAGES_PER_SPACE = 20;
     const targets: SearchTarget[] = [];
+    const failedSpaces: MultiSpaceSearchFailure[] = [];
     if (matchesSpaceScope(scope, localSpaceKey)) {
       const localTargetClient = !inBrokeredScope ? client : controlClient;
       if (localTargetClient !== null) {
@@ -1485,9 +1500,15 @@ export function useMultiSpaceSessions({
       const key = remoteSpaceKey(record.id);
       if (!matchesSpaceScope(scope, key)) continue;
       const isActiveRemote = isVerifiedActiveRemoteRecord(record);
-      if (!isActiveRemote && !isRemoteReachable(record)) continue;
+      if (!isActiveRemote && !isRemoteReachable(record)) {
+        failedSpaces.push({ spaceKey: key, spaceName: record.label, reason: 'unreachable' });
+        continue;
+      }
       const remoteTargetClient = isActiveRemote ? client : getOrCreateRemoteClient(record.id);
-      if (remoteTargetClient === null) continue;
+      if (remoteTargetClient === null) {
+        failedSpaces.push({ spaceKey: key, spaceName: record.label, reason: 'unreachable' });
+        continue;
+      }
       const remoteWorkspaces = isActiveRemote
         ? activeWorkspaces
         : (snapshotsRef.current.get(key)?.workspaces ?? []);
@@ -1503,7 +1524,10 @@ export function useMultiSpaceSessions({
       const key = childSpace.id;
       if (!matchesSpaceScope(scope, key)) continue;
       const childClient = getOrCreateLocalChildClient(key);
-      if (childClient === null) continue;
+      if (childClient === null) {
+        failedSpaces.push({ spaceKey: key, spaceName: childSpace.name ?? childSpace.id, reason: 'unreachable' });
+        continue;
+      }
       targets.push({
         spaceKey: key,
         spaceName: childSpace.name ?? childSpace.id,
@@ -1513,6 +1537,7 @@ export function useMultiSpaceSessions({
       });
     }
 
+    const totalScopeSpaces = targets.length + failedSpaces.length;
     const results: SpaceConversationSource[] = [];
     await runWithConcurrency(targets, REMOTE_FETCH_CONCURRENCY, async (target) => {
       if (signal.aborted) return;
@@ -1520,7 +1545,9 @@ export function useMultiSpaceSessions({
         const sessions: Session[] = [];
         const seenIds = new Set<string>();
         let beforeId: string | undefined;
-        while (!signal.aborted) {
+        let pagesRead = 0;
+        while (!signal.aborted && pagesRead < MAX_SEARCH_PAGES_PER_SPACE) {
+          pagesRead += 1;
           const page = await target.client.listSessions({ q, before_id: beforeId }, { signal });
           for (const item of page.items) {
             if (!seenIds.has(item.id)) {
@@ -1544,10 +1571,16 @@ export function useMultiSpaceSessions({
         });
       } catch (error) {
         if (signal.aborted) return;
-        if (targets.length === 1) throw error;
+        if (totalScopeSpaces === 1) throw error;
+        failedSpaces.push({
+          spaceKey: target.spaceKey,
+          spaceName: target.spaceName,
+          reason: 'error',
+          message: error instanceof Error ? error.message : String(error),
+        });
       }
     });
-    return results;
+    return { sources: results, failedSpaces, failedSpaceCount: failedSpaces.length };
   }, [
     activeWorkspaces,
     client,

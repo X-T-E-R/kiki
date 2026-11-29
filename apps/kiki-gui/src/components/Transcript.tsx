@@ -208,6 +208,7 @@ import {
 } from './timeline/PromptOutcome';
 import { AdmissionLine, useAdmissionView } from './timeline/AdmissionLine';
 import { Markdown } from './Markdown';
+import { RenderErrorBoundary } from './RenderErrorBoundary';
 import { AgentRefResolutionProvider } from './AgentRefChip';
 import { RenderedImageScope, useRenderedImageTargets } from './markdown/renderedImages';
 import { MediaPart, MediaPartList, useActiveDraftKey, type MediaFailureKind } from './mediaParts';
@@ -3170,7 +3171,23 @@ function MeasuredTranscriptRow({ index, rowKey, virtualizer, onDetach, arriving,
       }}
       className="relative flow-root w-full pb-px hover:z-20 focus-within:z-20 has-[[data-actions-open]]:z-20 has-[[data-row-menu-open]]:z-20"
     >
-      {children}
+      <RenderErrorBoundary
+        resetKey={rowKey}
+        scope="transcript-row"
+        fallback={(error) => (
+          <div
+            role="alert"
+            data-transcript-row-fallback="error"
+            className="mx-auto max-w-[var(--kiki-chat-content-width,760px)] px-6 py-2"
+          >
+            <pre className="overflow-x-auto whitespace-pre-wrap break-words rounded-lg border border-hairline bg-panel px-3 py-2 font-mono text-[12px] leading-relaxed text-ink-soft">
+              {error.message.trim() || error.name}
+            </pre>
+          </div>
+        )}
+      >
+        {children}
+      </RenderErrorBoundary>
     </div>
   );
 }

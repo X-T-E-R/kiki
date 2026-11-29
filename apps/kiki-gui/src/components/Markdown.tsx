@@ -55,7 +55,9 @@ import {
 } from './markdown/userTokens';
 import { useStreamdownPlugins } from './markdown/streamdown-plugins';
 import { useStreamdownRuntime, type LoadedStreamdownRuntime } from './markdown/streamdown-runtime';
+import { isPathologicalMarkdown } from './markdown/markdownSafety';
 import { StaticDocument } from './markdown/staticDocument';
+import { RenderErrorBoundary } from './RenderErrorBoundary';
 import './markdown/markdown.css';
 import { isOnKikiComputer } from './imageActions';
 import { buildResourceMenuEntries, useActiveDraftKey } from './mediaParts';
@@ -167,7 +169,7 @@ function remarkLocalFileLinks(includeImages = true) {
             if (normalizedHash.startsWith('#')) node.url = normalizedHash;
           } catch {}
         } else if (node.type === 'link' && /^\.\.?\//.test(node.url)) {
-          node.url = `${FILE_LINK_SENTINEL}${encodeURIComponent(node.url)}`;
+          node.url = `${FILE_LINK_SENTINEL}${encodeURIComponent(node.url.toWellFormed())}`;
         }
       }
       if (node.type === 'link' || node.type === 'code' || node.type === 'html') return;
@@ -555,19 +557,58 @@ function extendSanitizeProtocols(plugin: unknown): unknown {
   }] as typeof plugin;
 }
 
+const ENCODED_IPV6_HOST_URL_RE = /^((?:https?|wss?|ftp):\/\/)%5B([0-9a-fA-F:]+)%5D((?::\d{1,5})?(?:[/?#].*)?)$/i;
+
+interface HastNodeLike {
+  readonly type?: string;
+  readonly tagName?: string;
+  readonly properties?: Record<string, unknown>;
+  readonly children?: readonly HastNodeLike[];
+}
+
+/**
+ * `mdast-util-to-hast` passes link URLs through `encodeURI`, which percent-
+ * encodes IPv6 authority brackets (`[::1]` -> `%5B::1%5D`) and makes
+ * `rehype-harden`'s `new URL()` check reject valid IPv6 URLs. Restore the
+ * authority brackets before harden runs whenever the result parses as a URL.
+ */
+function rehypeRestoreIpv6HostHref() {
+  return (tree: HastNodeLike) => {
+    const visit = (node: HastNodeLike): void => {
+      const href = node.properties?.['href'];
+      if (node.type === 'element' && node.tagName === 'a' && typeof href === 'string' && href.includes('%5B')) {
+        const match = ENCODED_IPV6_HOST_URL_RE.exec(href);
+        if (match !== null) {
+          const restored = `${match[1]}[${match[2]}]${match[3]}`;
+          if (parsesAsUrl(restored)) {
+            node.properties!['href'] = restored;
+          }
+        }
+      }
+      if (node.children !== undefined) {
+        for (const child of node.children) visit(child);
+      }
+    };
+    visit(tree);
+  };
+}
+
 function getDerivedPluginLists(runtime: LoadedStreamdownRuntime): DerivedPluginLists {
   let cached = DERIVED_PLUGIN_CACHE.get(runtime);
   if (cached !== undefined) return cached;
-  const imageRehypePlugins = Object.entries(runtime.defaultRehypePlugins).map(([name, plugin]) =>
-    name === 'sanitize' ? extendSanitizeProtocols(plugin) : plugin,
-  );
+  const buildRehypePlugins = (includeRaw: boolean) => {
+    const entries = Object.entries(runtime.defaultRehypePlugins).filter(([name]) => includeRaw || name !== 'raw');
+    const out: unknown[] = [];
+    for (const [name, plugin] of entries) {
+      if (name === 'harden') out.push(rehypeRestoreIpv6HostHref);
+      out.push(name === 'sanitize' ? extendSanitizeProtocols(plugin) : plugin);
+    }
+    return out;
+  };
+  const imageRehypePlugins = buildRehypePlugins(true);
   // When markdown contains no `<`, mdast-util-to-hast emits zero `raw` HTML nodes,
   // so skipping rehype-raw avoids serializing and re-parsing every block via parse5.
-  const imageRehypePluginsNoRaw = Object.entries(runtime.defaultRehypePlugins)
-    .filter(([name]) => name !== 'raw')
-    .map(([name, plugin]) =>
-      name === 'sanitize' ? extendSanitizeProtocols(plugin) : plugin,
-    );
+  const imageRehypePluginsNoRaw = buildRehypePlugins(false);
   // Run autolink tail repair, `@streamdown/cjk`'s remarkPluginsAfter, and bare
   // URL/host autolinking BEFORE `remarkDocumentAssets` so web URLs adjacent to
   // CJK text or punctuation are already link nodes and never scanned as local files.
@@ -684,7 +725,9 @@ export const Markdown = memo(function Markdown({
   if (text !== initialTextRef.current) {
     hasStreamedRef.current = true;
   }
+  const pathological = useMemo(() => isPathologicalMarkdown(text), [text]);
   const plainParagraphs = useMemo<readonly string[] | null>(() => {
+    if (pathological) return null;
     if (isPlainProse(text)) return [text];
     if (!text.includes('\n\n') || text.includes('\r')) return null;
     const parts = text.split(/\n{2,}/);
@@ -693,14 +736,15 @@ export const Markdown = memo(function Markdown({
       if (!isPlainProse(part)) return null;
     }
     return parts;
-  }, [text]);
+  }, [pathological, text]);
   const plain =
+    !pathological &&
     plainParagraphs !== null &&
     findFileReferences(text).length === 0 &&
     !hasBareNetworkHostHint(text) &&
     (!enableUserTokens || !hasUserInlineToken(text));
-  const runtime = useStreamdownRuntime(!plain);
-  const plugins = useStreamdownPlugins(plain ? null : text, rootRef);
+  const runtime = useStreamdownRuntime(!plain && !pathological);
+  const plugins = useStreamdownPlugins(plain || pathological ? null : text, rootRef);
   const variantClass =
     variant === 'user'
       ? ' kiki-md--user'
@@ -746,7 +790,7 @@ export const Markdown = memo(function Markdown({
 
   useLayoutEffect(() => {
     const root = rootRef.current;
-    if (plain || root === null) return;
+    if (plain || pathological || root === null) return;
     let observer: MutationObserver | null = null;
     const apply = () => {
       observer?.disconnect();
@@ -835,6 +879,20 @@ export const Markdown = memo(function Markdown({
       </div>
     );
   }
+  if (pathological) {
+    if (variant === 'inline') {
+      return (
+        <span className={className} data-markdown-fallback="pathological" data-source-block-id={sourceBlockId} data-source-version={sourceVersion}>
+          {text}
+        </span>
+      );
+    }
+    return (
+      <div ref={rootRef} className={className} data-markdown-fallback="pathological" data-source-block-id={sourceBlockId} data-source-version={sourceVersion}>
+        <pre className="whitespace-pre-wrap break-words font-sans text-[inherit] leading-relaxed">{text}</pre>
+      </div>
+    );
+  }
   if (runtime === null) {
     if (variant === 'inline') {
       return (
@@ -904,16 +962,24 @@ export const Markdown = memo(function Markdown({
   const body = userRefs === undefined
     ? rendered
     : <MarkdownUserRefsProvider text={text} options={userRefs}>{rendered}</MarkdownUserRefsProvider>;
+  const errorFallback = variant === 'inline'
+    ? <span data-markdown-fallback="error">{text}</span>
+    : <pre data-markdown-fallback="error" className="whitespace-pre-wrap break-words font-sans text-[inherit] leading-relaxed">{text}</pre>;
+  const guardedBody = (
+    <RenderErrorBoundary resetKey={text} scope="markdown" fallback={errorFallback}>
+      {body}
+    </RenderErrorBoundary>
+  );
   if (variant === 'inline') {
     return (
       <span className={className} data-source-block-id={sourceBlockId} data-source-version={sourceVersion}>
-        {body}
+        {guardedBody}
       </span>
     );
   }
   return (
     <div ref={rootRef} className={className} data-source-block-id={sourceBlockId} data-source-version={sourceVersion}>
-      {body}
+      {guardedBody}
     </div>
   );
 });

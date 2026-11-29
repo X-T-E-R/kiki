@@ -643,7 +643,7 @@ export function isLocalFileLinkTarget(url: string): boolean {
 /** Wrap a local-file link target in the sentinel, undefined when not a file. */
 export function wrapFileLinkTarget(url: string, literalPath = false): string | undefined {
   return isLocalFileLinkTarget(url)
-    ? `${literalPath ? FILE_TEXT_REFERENCE_SENTINEL : FILE_LINK_SENTINEL}${encodeURIComponent(url)}`
+    ? `${literalPath ? FILE_TEXT_REFERENCE_SENTINEL : FILE_LINK_SENTINEL}${encodeURIComponent(url.toWellFormed())}`
     : undefined;
 }
 
@@ -787,22 +787,66 @@ function codeSpanRanges(text: string): readonly (readonly [number, number])[] {
 function trimReferencePunctuation(value: string): { readonly start: number; readonly end: number } {
   let start = 0;
   let end = value.length;
-  while (start < end && /[<([{"'“‘*_（【]/u.test(value[start]!)) start += 1;
-  while (end > start && /[)\]}>.,;:!?"'”’*_，。；：！？、）】]/u.test(value[end - 1]!)) end -= 1;
+  while (start < end && /[<([{"'“‘*_（【《「『〈]/u.test(value[start]!)) start += 1;
+  while (end > start && /[)\]}>.,;:!?"'”’*_，。；：！？、）】》」』〉]/u.test(value[end - 1]!)) end -= 1;
   return { start, end };
 }
 
-function isScannableFileReference(target: string): boolean {
-  if (target === '' || target.startsWith('-') || target.includes('@') || target.includes('=')) return false;
+const CAPITALIZED_JS_LIB_RE = /^[A-Z][A-Za-z0-9]*\.js$/;
+const TIMESTAMP_LIKE_FILE_RE = /^\d{1,2}:\d{2}(?::\d{2})?\./;
+const BARE_PROSE_IDENTIFIERS = new Set(['console.log', 'process.env']);
+const EXTRA_BARE_FILE_EXTS = new Set([
+  'zip', 'tar', 'gz', 'tgz', 'bz2', 'xz', '7z', 'rar', 'dmg', 'exe', 'msi', 'apk', 'ipa', 'deb', 'rpm', 'whl', 'wasm',
+  'so', 'dll', 'dylib', 'bin', 'dat', 'db', 'sqlite', 'sqlite3', 'parquet', 'arrow', 'feather', 'npy', 'npz', 'pt', 'pth', 'ckpt', 'onnx', 'safetensors',
+  'glb', 'gltf', 'stl', 'obj', 'fbx', 'step', 'stp', 'blend', 'psd', 'fig', 'sketch', 'ttf', 'otf', 'woff', 'woff2',
+  'doc', 'xls', 'ppt', 'rtf', 'epub', 'tex', 'bib', 'rst', 'adoc', 'patch', 'diff', 'pem', 'crt', 'cer', 'key', 'pub', 'p12',
+  'proto', 'avsc', 'tf', 'tfvars', 'hcl', 'nix', 'zig', 'sv', 'vhd', 'dart', 'ex', 'exs', 'erl', 'hrl', 'clj', 'cljs',
+  'scala', 'groovy', 'hs', 'ml', 'mli', 'fs', 'fsx', 'elm', 'nim', 'jl', 'f90', 'asm', 'map', 'bak', 'tmp', 'sample', 'dist',
+  'local', 'example', 'info', 'app', 'build', 'run', 'pro',
+]);
+
+let cachedBareFileExts: ReadonlySet<string> | undefined;
+function scannableBareExts(): ReadonlySet<string> {
+  if (cachedBareFileExts === undefined) {
+    cachedBareFileExts = new Set([
+      ...IMAGE_EXTS,
+      ...MARKDOWN_EXTS,
+      ...PDF_EXTS,
+      ...OFFICE_EXTS,
+      ...VIDEO_EXTS,
+      ...AUDIO_EXTS,
+      ...TEXT_EXTS,
+      ...EXTRA_BARE_FILE_EXTS,
+    ]);
+  }
+  return cachedBareFileExts;
+}
+
+function isScannableFileReference(target: string, followedByOpenParen = false): boolean {
+  if (target === '' || target.startsWith('-') || target.startsWith(':') || target.includes('@') || target.includes('=')) return false;
   if (target.startsWith('//') || target.startsWith('/') && !WINDOWS_ABS_RE.test(target) && !WINDOWS_ROOTED_RE.test(target)) return false;
   if (isExternalReferenceScheme(target) || isNetworkHostTarget(target)) return false;
   const cjkPrefixed = CJK_PREFIXED_ASCII_RE.exec(target);
   if (cjkPrefixed !== null && (isExternalReferenceScheme(cjkPrefixed[1]!) || isNetworkHostTarget(cjkPrefixed[1]!))) {
     return false;
   }
-  const path = splitFilePosition(target).path;
+  const parsed = splitFilePosition(target);
+  const path = parsed.path;
   if (isExternalReferenceScheme(path) || isNetworkHostTarget(path)) return false;
-  return FILE_EXTENSION_RE.test(path);
+  if (!FILE_EXTENSION_RE.test(path)) return false;
+  const hasPathSeparator = path.includes('/') || path.includes('\\');
+  if (!hasPathSeparator) {
+    if (followedByOpenParen) return false;
+    if (TIMESTAMP_LIKE_FILE_RE.test(path)) return false;
+    const hasExplicitPosition = parsed.line !== undefined || parsed.heading !== undefined;
+    if (!hasExplicitPosition) {
+      if (CAPITALIZED_JS_LIB_RE.test(path)) return false;
+      if (BARE_PROSE_IDENTIFIERS.has(path.toLowerCase())) return false;
+    }
+    const ext = extOf(path);
+    if (ext === '' || !scannableBareExts().has(ext)) return false;
+  }
+  return true;
 }
 
 /**
@@ -814,7 +858,7 @@ export function findFileReferences(text: string): readonly { start: number; end:
   const references: Array<{ start: number; end: number; target: string }> = [];
   const codeSpans = codeSpanRanges(text);
   let codeSpanIndex = 0;
-  const tokens = /[^\s<>"'()`\u005B\u005D{},;!?，。；：！？、（）【】「」『』〈〉《》“”‘’]+/gu;
+  const tokens = /(?:[a-z][a-z\d+.-]*:\/\/)?\[[0-9a-fA-F:]+\](?::\d{1,5})?(?:\/[^\s<>"'()`\u005B\u005D{},;!?，。；：！？、（）【】「」『』〈〉《》“”‘’]*)?|[^\s<>"'()`\u005B\u005D{},;!?，。；：！？、（）【】「」『』〈〉《》“”‘’]+/gu;
   for (const token of text.matchAll(tokens)) {
     const tokenStart = token.index ?? 0;
     const tokenText = token[0];
@@ -827,7 +871,8 @@ export function findFileReferences(text: string): readonly { start: number; end:
     }
     if (codeSpanIndex < codeSpans.length && end > codeSpans[codeSpanIndex]![0]) continue;
     const target = text.slice(start, end);
-    if (!isScannableFileReference(target)) continue;
+    const followedByOpenParen = text[end] === '(';
+    if (!isScannableFileReference(target, followedByOpenParen)) continue;
     references.push({ start, end, target });
   }
   return references;

@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 
 import { clearStoredDrafts } from '@kiki/session-core/composer';
 import type { Locale } from '@kiki/session-core/i18n';
@@ -16,9 +16,10 @@ import { useHost } from '../../host';
 import { isDesktopHost } from '../../host/host';
 import { useI18n } from '../../i18n';
 import { useCoarsePointer, usePhoneMode } from '../../lib/layoutHooks';
+import { persistUpdatePreference } from '../../lib/desktopUpdates';
 import { useOptionalConnection } from '../../state/connection';
 import { ConfirmDialog } from '../ConfirmDialog';
-import { Toggle } from '../controls';
+import { FeedbackLine, Toggle } from '../controls';
 import { SECONDARY_BUTTON } from '../ui';
 import { SectionCard } from './SectionCard';
 import { SettingField, SettingsBox } from './fields';
@@ -40,6 +41,9 @@ export function GeneralSection() {
   const inPairedSpace = typeof connectionId === 'string' && connectionId !== '';
   const settings = useSyncExternalStore(subscribeSettings, settingsSnapshot, settingsServerSnapshot);
   const [desktopPrefs, setDesktopPrefs] = useState(readDesktopPrefs);
+  const [desktopError, setDesktopError] = useState<string | null>(null);
+  const confirmedPrefs = useRef(desktopPrefs);
+  const desktopWriteGen = useRef(0);
   const [autostartEnabled, setAutostartEnabled] = useState<boolean | null>(null);
   const [autostartSupported, setAutostartSupported] = useState(false);
   const [autostartBusy, setAutostartBusy] = useState(false);
@@ -55,10 +59,13 @@ export function GeneralSection() {
     let active = true;
     void host.readDesktopPrefs().then((prefs) => {
       if (active && prefs !== null) {
-        setDesktopPrefs(prefs);
-        writeDesktopPrefs(prefs);
+        confirmedPrefs.current = prefs;
+        if (desktopWriteGen.current === 0) {
+          setDesktopPrefs(prefs);
+          writeDesktopPrefs(prefs);
+        }
       }
-    });
+    }).catch(() => {});
     if (host.getDesktopAutostart) {
       void host.getDesktopAutostart().then((status) => {
         if (!active || status === null) return;
@@ -70,15 +77,31 @@ export function GeneralSection() {
   }, [host]);
 
   const updateDesktop = (patch: Partial<typeof desktopPrefs>) => {
+    setDesktopError(null);
     const next = { ...desktopPrefs, ...patch };
     setDesktopPrefs(next);
-    writeDesktopPrefs(next);
-    if (isDesktopHost(host)) void host.writeDesktopPrefs(next);
+    writeDesktopPrefs(patch);
+    if (!isDesktopHost(host)) return;
+    const generation = ++desktopWriteGen.current;
+    void persistUpdatePreference(host, patch).then(
+      () => { confirmedPrefs.current = { ...confirmedPrefs.current, ...patch }; },
+      async () => {
+        if (generation !== desktopWriteGen.current) return;
+        const native = await host.readDesktopPrefs().catch(() => null);
+        if (generation !== desktopWriteGen.current) return;
+        if (native !== null) confirmedPrefs.current = { ...confirmedPrefs.current, ...native };
+        const restored = confirmedPrefs.current;
+        writeDesktopPrefs(restored);
+        setDesktopPrefs(restored);
+        setDesktopError(t('st.about.prefsSaveFailed'));
+      },
+    );
   };
 
   const toggleAutostart = (checked: boolean) => {
     if (!isDesktopHost(host) || !host.setDesktopAutostart || autostartBusy) return;
     const previous = autostartEnabled;
+    setDesktopError(null);
     setAutostartEnabled(checked);
     setAutostartBusy(true);
     void host.setDesktopAutostart(checked)
@@ -88,6 +111,7 @@ export function GeneralSection() {
       })
       .catch(() => {
         setAutostartEnabled(previous);
+        setDesktopError(t('st.about.prefsSaveFailed'));
       })
       .finally(() => {
         setAutostartBusy(false);
@@ -246,6 +270,11 @@ export function GeneralSection() {
               </div>
             ) : null}
           </SettingsBox>
+          {desktopError === null ? null : (
+            <div className="mt-3">
+              <FeedbackLine feedback={{ tone: 'error', text: desktopError }} />
+            </div>
+          )}
         </SectionCard>
       ) : null}
 

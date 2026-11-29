@@ -59,7 +59,7 @@ export async function getAppearancePack(endpoint: ServerEndpoint, id: string): P
 }
 
 export async function fetchPackFile(endpoint: ServerEndpoint, id: string, file: string): Promise<Blob | null> {
-  const response = await fetch(urlOf(endpoint, `/appearance/packs/${encodeURIComponent(id)}/files/${encodeURIComponent(file)}`), {
+  const response = await fetch(urlOf(endpoint, `/appearance/packs/${encodeURIComponent(id.toWellFormed())}/files/${encodeURIComponent(file.toWellFormed())}`), {
     headers: headersOf(endpoint),
   });
   return response.ok ? response.blob() : null;

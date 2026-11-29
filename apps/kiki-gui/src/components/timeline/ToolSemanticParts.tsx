@@ -120,15 +120,15 @@ export function useFollowLink(onOpenAgent?: (agentId: string) => void): (link: S
       case 'session': {
         const sessionId = link.sessionId ?? currentSession;
         if (sessionId === undefined) return;
-        const base = `/s/${encodeURIComponent(sessionId)}`;
-        const route = link.agentId === undefined || link.agentId === 'main' ? base : `${base}/agent/${encodeURIComponent(link.agentId)}`;
+        const base = `/s/${encodeURIComponent(sessionId.toWellFormed())}`;
+        const route = link.agentId === undefined || link.agentId === 'main' ? base : `${base}/agent/${encodeURIComponent(link.agentId.toWellFormed())}`;
         if (link.turn !== undefined) locate({ kind: 'turn', turnId: normalizeTurnId(link.turn) }, { sessionId, agentId: link.agentId, route });
         else void navigate(route);
         return;
       }
       case 'agent':
         if (onOpenAgent !== undefined) onOpenAgent(link.agentId);
-        else if (currentSession !== undefined) void navigate(`/s/${encodeURIComponent(currentSession)}/agent/${encodeURIComponent(link.agentId)}`);
+        else if (currentSession !== undefined) void navigate(`/s/${encodeURIComponent(currentSession.toWellFormed())}/agent/${encodeURIComponent(link.agentId.toWellFormed())}`);
         return;
       case 'route':
         void navigate(link.path);

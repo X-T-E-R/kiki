@@ -66,6 +66,7 @@ export const mobileZh = {
   'mobile.chats.filterRunning': '进行中',
   'mobile.chats.filterUnread': '未读',
   'mobile.chats.markRead': '已读',
+  'mobile.chats.searchPartialFailure': '有 {count} 个空间未能完成搜索',
   'mobile.chats.searchPlaceholder': '搜索对话…',
   'mobile.chats.title': '对话',
   'mobile.desktop.returnMobile': '手机视图',

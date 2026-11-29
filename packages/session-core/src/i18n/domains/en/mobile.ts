@@ -66,6 +66,7 @@ export const mobileEn = {
   'mobile.chats.filterRunning': 'Running',
   'mobile.chats.filterUnread': 'Unread',
   'mobile.chats.markRead': 'Read',
+  'mobile.chats.searchPartialFailure': '{count} space(s) could not be searched',
   'mobile.chats.searchPlaceholder': 'Search conversations…',
   'mobile.chats.title': 'Chats',
   'mobile.desktop.returnMobile': 'Mobile view',

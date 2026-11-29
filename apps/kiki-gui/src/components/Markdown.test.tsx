@@ -1193,4 +1193,111 @@ describe('Markdown URL vs local path routing and user variant', () => {
     expect(button.querySelector('strong, [data-streamdown="strong"]')?.textContent).toBe('Option A');
     expect(button.querySelector('code')?.textContent).toBe('streamdown');
   });
+
+  it('never throws URIError on lone UTF-16 surrogates in prose, inline code, links, images, or user tokens', async () => {
+    const api = makePreviewApi();
+    const cases = [
+      'saved to report\uD83D.md ok',
+      'see notes/plan-\uD83D.md',
+      '`out/\uDE00x.png`',
+      '[x](docs/\uD800a.md)',
+      '[rel](./dir\uD83D)',
+      '![i](a\uDC00.png)',
+    ];
+    for (const mode of ['streaming', 'static'] as const) {
+      for (const sample of cases) {
+        const probe = makeRoot();
+        await renderSettled(
+          probe.root,
+          <MemoryRouter>
+            <MediaPreviewContext.Provider value={api}>
+              <Markdown mode={mode} text={sample} variant="user" userRefs={{}} />
+            </MediaPreviewContext.Provider>
+          </MemoryRouter>,
+        );
+        expect(probe.container.querySelector('.kiki-md')).not.toBeNull();
+        expect(probe.container.innerHTML).not.toBe('');
+      }
+    }
+  });
+
+  it('renders 200 KB pathological unclosed GFM tables, emphasis storms, deep blockquotes, and HTML storms in < 100 ms without freezing', async () => {
+    const pathologicalCases = [
+      '| x | y \n'.repeat(25_000),
+      '*a_b**c__'.repeat(23_000),
+      `${'>'.repeat(5000)} x`,
+      '<div><span>'.repeat(18_000),
+      `${'['.repeat(20_000)}x${']'.repeat(20_000)}`,
+    ];
+    for (const mode of ['streaming', 'static'] as const) {
+      for (const sample of pathologicalCases) {
+        const probe = makeRoot();
+        const started = performance.now();
+        await renderSettled(
+          probe.root,
+          <MemoryRouter>
+            <Markdown mode={mode} text={sample} />
+          </MemoryRouter>,
+        );
+        const elapsedMs = performance.now() - started;
+        expect(elapsedMs).toBeLessThan(100);
+        expect(probe.container.querySelector('[data-markdown-fallback="pathological"]')).not.toBeNull();
+      }
+    }
+  });
+
+  it('keeps legitimate 600-row tables and link-dense reference blocks on the full Markdown path', async () => {
+    const bigTable = [
+      '| id | name | status |',
+      '| --- | --- | --- |',
+      ...Array.from({ length: 600 }, (_, i) => `| ${i + 1} | item-${i + 1} | ok |`),
+    ].join('\n');
+    const tableProbe = makeRoot();
+    await renderSettled(
+      tableProbe.root,
+      <MemoryRouter>
+        <Markdown mode="static" text={bigTable} />
+      </MemoryRouter>,
+    );
+    expect(tableProbe.container.querySelector('[data-markdown-fallback="pathological"]')).toBeNull();
+    expect(tableProbe.container.querySelector('table')).not.toBeNull();
+    expect(tableProbe.container.querySelectorAll('tbody tr')).toHaveLength(600);
+
+    const manyLinks = Array.from(
+      { length: 1_100 },
+      (_, i) => `- [ref-${i + 1}](https://example.com/item/${i + 1})`,
+    ).join('\n');
+    const linksProbe = makeRoot();
+    await renderSettled(
+      linksProbe.root,
+      <MemoryRouter>
+        <Markdown mode="static" text={manyLinks} />
+      </MemoryRouter>,
+    );
+    expect(linksProbe.container.querySelector('[data-markdown-fallback="pathological"]')).toBeNull();
+    expect(linksProbe.container.querySelectorAll('a')).toHaveLength(1_100);
+  });
+
+  it('does not link prose framework names, abbreviations, method calls, or IPv6 URLs as local files while keeping CJK-punctuated README.md clickable', async () => {
+    const openFile = vi.fn();
+    const api = makePreviewApi(openFile);
+    const probe = makeRoot();
+    await renderSettled(
+      probe.root,
+      <MemoryRouter>
+        <MediaPreviewContext.Provider value={api}>
+          <Markdown
+            mode="static"
+            text="Using Node.js, Next.js, Vue.js, Three.js (e.g. console.log() or foo.py()). Visit http://[::1]:8080/test.md or [::1]:8080/test.md. 请看 README.md。然后继续。"
+          />
+        </MediaPreviewContext.Provider>
+      </MemoryRouter>,
+    );
+    const links = [...probe.container.querySelectorAll('a')];
+    const fileLinks = links.filter((a) => a.getAttribute('title') !== null);
+    expect(fileLinks.map((a) => a.textContent)).toEqual(['README.md']);
+    expect(fileLinks[0]!.getAttribute('title')).toBe('C:/work/README.md');
+    const externalHrefs = links.filter((a) => a.getAttribute('target') === '_blank').map((a) => a.getAttribute('href'));
+    expect(externalHrefs).toContain('http://[::1]:8080/test.md');
+  });
 });

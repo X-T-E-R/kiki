@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState, type ComponentProps } from 'react';
 import type { Streamdown } from 'streamdown';
 
 import { getStreamdownRuntime, useStreamdownRuntime } from './streamdown-runtime';
+import { isPathologicalMarkdown } from './markdownSafety';
 
 const SEGMENT_TARGET = 2000;
 const LARGE_DOCUMENT = 16_000;
@@ -11,6 +12,7 @@ const REFERENCE_DEFINITION = /\]:/;
  * settled-prefix cache. Streamdown supplies the boundaries for fences, lists,
  * tables and HTML; concatenating its blocks preserves the source verbatim. */
 export function splitStaticDocument(text: string): string[] {
+  if (isPathologicalMarkdown(text)) return [text];
   if (text.length < LARGE_DOCUMENT || REFERENCE_DEFINITION.test(text) || text.includes('$$') || text.includes('\\[') || text.includes('\\(')) return [text];
   const parseBlocks = getStreamdownRuntime()?.parseMarkdownIntoBlocks;
   if (parseBlocks === undefined) return [text];
@@ -33,16 +35,27 @@ export function splitStaticDocument(text: string): string[] {
  * segment at once lets React batch them back into a single long task. Timers
  * also keep loading when a minimized window pauses animation frames. */
 export function StaticDocument({ children = '', ...props }: ComponentProps<typeof Streamdown>) {
-  const runtime = useStreamdownRuntime(true);
-  const segments = useMemo(() => splitStaticDocument(children), [children, runtime]);
+  const pathological = useMemo(() => isPathologicalMarkdown(children), [children]);
+  const runtime = useStreamdownRuntime(!pathological);
+  const segments = useMemo(
+    () => (pathological ? [children] : splitStaticDocument(children)),
+    [children, pathological, runtime],
+  );
   const [progress, setProgress] = useState({ segments, count: 1 });
   const count = progress.segments === segments ? progress.count : 1;
   if (progress.segments !== segments) setProgress({ segments, count });
   useEffect(() => {
-    if (count >= segments.length) return;
+    if (pathological || count >= segments.length) return;
     const task = window.setTimeout(() => { setProgress({ segments, count: count + 1 }); }, 0);
     return () => { window.clearTimeout(task); };
-  }, [segments, count]);
+  }, [pathological, segments, count]);
+  if (pathological) {
+    return (
+      <pre data-markdown-fallback="pathological" className="whitespace-pre-wrap break-words font-sans text-[inherit] leading-relaxed">
+        {children}
+      </pre>
+    );
+  }
   if (runtime === null) {
     return <p className="whitespace-pre-wrap break-words">{children}</p>;
   }

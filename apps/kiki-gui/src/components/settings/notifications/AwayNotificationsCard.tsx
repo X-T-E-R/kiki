@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 
 import type { AttentionKind } from '@kiki/session-core/sessions';
 import {
@@ -15,7 +15,8 @@ import { isDesktopHost } from '../../../host/host';
 import { browserNotificationPermission } from '../../../host/browser';
 import type { SystemNotificationPermission } from '../../../host/notificationPermission';
 import { useI18n } from '../../../i18n';
-import { Toggle } from '../../controls';
+import { persistUpdatePreference, resolveRollbackDesktopPref } from '../../../lib/desktopUpdates';
+import { FeedbackLine, Toggle } from '../../controls';
 import { SettingField, SettingsBox } from '../fields';
 import { SectionCard } from '../SectionCard';
 
@@ -38,6 +39,9 @@ export function AwayNotificationsCard() {
   const { t } = useI18n();
   const settings = useSyncExternalStore(subscribeSettings, settingsSnapshot, settingsServerSnapshot);
   const [enabled, setEnabled] = useState(() => readDesktopPrefs().notifications);
+  const [persistError, setPersistError] = useState<string | null>(null);
+  const confirmedEnabled = useRef(enabled);
+  const writeGen = useRef(0);
   const supported = host.notify !== undefined;
   const [permission, setPermission] = useState<SystemNotificationPermission | undefined>(() =>
     host.kind === 'browser' && supported ? browserNotificationPermission() : undefined,
@@ -77,15 +81,33 @@ export function AwayNotificationsCard() {
 
   useEffect(() => {
     if (!isDesktopHost(host)) return;
+    let active = true;
     void host.readDesktopPrefs().then((prefs) => {
-      if (prefs !== null) setEnabled(prefs.notifications);
-    });
+      if (!active || prefs === null) return;
+      confirmedEnabled.current = prefs.notifications;
+      if (writeGen.current === 0) setEnabled(prefs.notifications);
+    }).catch(() => {});
+    return () => { active = false; };
   }, [host]);
 
   const setMaster = (next: boolean) => {
+    setPersistError(null);
     setEnabled(next);
     writeDesktopPrefs({ notifications: next });
-    if (isDesktopHost(host)) void host.writeDesktopPrefs({ notifications: next });
+    if (!isDesktopHost(host)) return;
+    const generation = ++writeGen.current;
+    void persistUpdatePreference(host, { notifications: next }).then(
+      () => { confirmedEnabled.current = next; },
+      async () => {
+        if (generation !== writeGen.current) return;
+        const previous = await resolveRollbackDesktopPref(host, 'notifications', confirmedEnabled.current);
+        if (generation !== writeGen.current) return;
+        confirmedEnabled.current = previous;
+        writeDesktopPrefs({ notifications: previous });
+        setEnabled(previous);
+        setPersistError(t('st.about.prefsSaveFailed'));
+      },
+    );
   };
 
   return (
@@ -133,6 +155,9 @@ export function AwayNotificationsCard() {
               </SettingsBox>
             </fieldset>
           ) : null}
+          {persistError === null ? null : (
+            <FeedbackLine feedback={{ tone: 'error', text: persistError }} />
+          )}
         </div>
       ) : null}
     </SectionCard>

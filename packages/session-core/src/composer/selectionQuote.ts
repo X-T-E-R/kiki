@@ -268,7 +268,7 @@ export function selectionSourceAnchor(selection: Selection): SelectionSourceAnch
 }
 
 export function buildSourceAnchorPrefix(source?: SelectionSourceAnchor | null): string {
-  return source === undefined ? '' : `<!-- kiki-source:${encodeURIComponent(JSON.stringify(source))} -->\n\n`;
+  return source === undefined ? '' : `<!-- kiki-source:${encodeURIComponent(JSON.stringify(source).toWellFormed())} -->\n\n`;
 }
 
 /** Invalid explicit anchors stay invalid; never guess another message from their quote. */

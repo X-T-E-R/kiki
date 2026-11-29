@@ -100,7 +100,7 @@ function scanUserInlineTokens(value: string): InlineTokenMatch[] {
       raw.push({
         start: match.start,
         end: match.end,
-        url: `${USER_AGENT_REF_SENTINEL}${encodeURIComponent(match.profile)}?start=${match.start}`,
+        url: `${USER_AGENT_REF_SENTINEL}${encodeURIComponent(match.profile.toWellFormed())}?start=${match.start}`,
         label: match.raw,
         priority: 0,
       });
@@ -110,7 +110,7 @@ function scanUserInlineTokens(value: string): InlineTokenMatch[] {
     raw.push({
       start: match.start,
       end: match.end,
-      url: `${USER_THREAD_REF_SENTINEL}${encodeURIComponent(match.raw)}`,
+      url: `${USER_THREAD_REF_SENTINEL}${encodeURIComponent(match.raw.toWellFormed())}`,
       label: match.raw,
       priority: 1,
     });
@@ -123,7 +123,7 @@ function scanUserInlineTokens(value: string): InlineTokenMatch[] {
       raw.push({
         start: tokenStart,
         end: tokenStart + label.length,
-        url: `${USER_SUBAGENT_MENTION_SENTINEL}${encodeURIComponent(label)}`,
+        url: `${USER_SUBAGENT_MENTION_SENTINEL}${encodeURIComponent(label.toWellFormed())}`,
         label,
         priority: 2,
       });
@@ -159,12 +159,12 @@ export function remarkUserInlineTokens() {
         if (isBare) {
           const agentHit = findAgentRefs(node.url)[0];
           if (agentHit !== undefined && agentHit.start === 0 && agentHit.end === node.url.length) {
-            node.url = `${USER_AGENT_REF_SENTINEL}${encodeURIComponent(agentHit.profile)}?start=0`;
+            node.url = `${USER_AGENT_REF_SENTINEL}${encodeURIComponent(agentHit.profile.toWellFormed())}?start=0`;
             return;
           }
           const convHit = findConversationRefs(node.url)[0];
           if (convHit !== undefined && convHit.start === 0 && convHit.end === node.url.length) {
-            node.url = `${USER_THREAD_REF_SENTINEL}${encodeURIComponent(convHit.raw)}`;
+            node.url = `${USER_THREAD_REF_SENTINEL}${encodeURIComponent(convHit.raw.toWellFormed())}`;
             return;
           }
         }

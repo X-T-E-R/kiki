@@ -477,6 +477,19 @@ describe('SpacesSection in the main space', () => {
     expect(document.querySelector('[data-space-window-note]')?.textContent).toBe('Restart Kiki to use this.');
   });
 
+  it('rolls back window mode and surfaces an inline error when desktop prefs fail to save', async () => {
+    writeDesktopPrefs({ windowMode: 'switch' });
+    resetLaunchWindowMode();
+    host.readDesktopPrefs.mockResolvedValueOnce(null);
+    host.writeDesktopPrefs.mockRejectedValueOnce(new Error('disk full'));
+    await render(<SpacesSection />);
+    await click('[data-space-window-choice="windows"]');
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-space-window-mode]')?.getAttribute('data-space-window-mode')).toBe('switch');
+      expect(document.body.textContent).toContain('could not save that choice');
+    });
+  });
+
   it('creates a desktop shortcut on Windows and reports success', async () => {
     await render(<SpacesSection />);
     expect(document.querySelector('[data-space-shortcut]')).toBeNull();

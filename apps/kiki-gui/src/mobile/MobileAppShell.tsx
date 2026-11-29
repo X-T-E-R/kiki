@@ -392,13 +392,17 @@ export function MobileAppShell() {
   seenMapRef.current = seenMap;
 
   const searchChatItems = useCallback(
-    async (query: string, signal: AbortSignal): Promise<readonly UnifiedInboxItem[]> => {
-      const matchedSources = await multiSpace.searchAcrossSpaces(query, activeScope, signal);
-      return projectChatItemsFromEntries(
-        entriesFromSources(matchedSources),
-        seenMapRef.current,
-        t('mobile.chats.title'),
-      );
+    async (query: string, signal: AbortSignal) => {
+      const matched = await multiSpace.searchAcrossSpaces(query, activeScope, signal);
+      return {
+        items: projectChatItemsFromEntries(
+          entriesFromSources(matched.sources),
+          seenMapRef.current,
+          t('mobile.chats.title'),
+        ),
+        failedSpaceCount: matched.failedSpaceCount,
+        failedSpaces: matched.failedSpaces,
+      };
     },
     [activeScope, multiSpace, t],
   );

@@ -27,6 +27,7 @@ export interface LoadedStreamdownRuntime {
 
 let loadedRuntime: LoadedStreamdownRuntime | null = null;
 let runtimeFlight: Promise<LoadedStreamdownRuntime | null> | null = null;
+let loggedRuntimeFailure = false;
 let runtimeVersion = 0;
 const listeners = new Set<() => void>();
 
@@ -52,7 +53,8 @@ export function getStreamdownRuntime(): LoadedStreamdownRuntime | null {
 
 export function ensureStreamdownRuntime(): Promise<LoadedStreamdownRuntime | null> {
   if (loadedRuntime !== null) return Promise.resolve(loadedRuntime);
-  runtimeFlight ??= Promise.all([import('streamdown'), import('@streamdown/cjk')])
+  if (runtimeFlight !== null) return runtimeFlight;
+  const flight = Promise.all([import('streamdown'), import('@streamdown/cjk')])
     .then(([sd, cjkMod]) => {
       loadedRuntime = {
         Streamdown: sd.Streamdown,
@@ -66,8 +68,16 @@ export function ensureStreamdownRuntime(): Promise<LoadedStreamdownRuntime | nul
       emit();
       return loadedRuntime;
     })
-    .catch(() => null);
-  return runtimeFlight;
+    .catch((error: unknown) => {
+      if (runtimeFlight === flight) runtimeFlight = null;
+      if (!loggedRuntimeFailure) {
+        loggedRuntimeFailure = true;
+        console.warn('[markdown] streamdown runtime load failed; will retry on next render', error);
+      }
+      return null;
+    });
+  runtimeFlight = flight;
+  return flight;
 }
 
 export function useStreamdownRuntime(needed: boolean): LoadedStreamdownRuntime | null {

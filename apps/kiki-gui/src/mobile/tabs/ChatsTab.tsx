@@ -9,6 +9,14 @@ import { SpacePill } from '../SpacePill';
 
 type ChatsFilter = 'all' | 'unread' | 'running';
 
+export type ChatsSearchResult =
+  | readonly UnifiedInboxItem[]
+  | {
+    readonly items: readonly UnifiedInboxItem[];
+    readonly failedSpaceCount?: number;
+    readonly failedSpaces?: readonly { readonly spaceKey: string; readonly spaceName: string }[];
+  };
+
 interface ChatsTabProps {
   readonly spaceLabel: string;
   readonly spaceStatusTone: 'online' | 'attention' | 'offline';
@@ -17,7 +25,7 @@ interface ChatsTabProps {
   readonly hasMore?: boolean;
   readonly loadingMore?: boolean;
   readonly onLoadMore?: () => void;
-  readonly onSearch?: (query: string, signal: AbortSignal) => Promise<readonly UnifiedInboxItem[]>;
+  readonly onSearch?: (query: string, signal: AbortSignal) => Promise<ChatsSearchResult>;
   readonly onOpenSpaceSheet: () => void;
   readonly onOpenItem: (item: UnifiedInboxItem) => void;
   readonly onMarkRead: (item: UnifiedInboxItem) => void;
@@ -171,6 +179,8 @@ export function ChatsTab({
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [serverSearchItems, setServerSearchItems] = useState<readonly UnifiedInboxItem[] | null>(null);
+  const [failedSpaceCount, setFailedSpaceCount] = useState(0);
+  const [searchRetryNonce, setSearchRetryNonce] = useState(0);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [searching, setSearching] = useState(false);
 
@@ -179,6 +189,7 @@ export function ChatsTab({
   useEffect(() => {
     if (trimmedQuery === '' || onSearch === undefined) {
       setServerSearchItems(null);
+      setFailedSpaceCount(0);
       setSearchError(null);
       setSearching(false);
       return undefined;
@@ -186,14 +197,23 @@ export function ChatsTab({
     const controller = new AbortController();
     setSearching(true);
     setSearchError(null);
+    setFailedSpaceCount(0);
     void onSearch(trimmedQuery, controller.signal)
       .then((matched) => {
         if (controller.signal.aborted) return;
-        setServerSearchItems(matched);
+        if (Array.isArray(matched)) {
+          setServerSearchItems(matched);
+          setFailedSpaceCount(0);
+        } else {
+          const result = matched as Exclude<ChatsSearchResult, readonly UnifiedInboxItem[]>;
+          setServerSearchItems(result.items);
+          setFailedSpaceCount(result.failedSpaceCount ?? result.failedSpaces?.length ?? 0);
+        }
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted) return;
         setServerSearchItems(null);
+        setFailedSpaceCount(0);
         setSearchError(error instanceof Error ? error.message : String(error));
       })
       .finally(() => {
@@ -202,7 +222,7 @@ export function ChatsTab({
     return () => {
       controller.abort();
     };
-  }, [trimmedQuery, onSearch]);
+  }, [trimmedQuery, onSearch, searchRetryNonce]);
 
   const filtered = useMemo(() => {
     const q = trimmedQuery.toLowerCase();
@@ -312,6 +332,22 @@ export function ChatsTab({
           <p role="alert" className="mx-auto w-full max-w-[600px] px-4 pt-3 text-[13px] text-danger">
             {searchError}
           </p>
+        ) : null}
+        {failedSpaceCount > 0 ? (
+          <div
+            role="status"
+            data-mobile-chats-search-degraded={String(failedSpaceCount)}
+            className="mx-auto flex w-full max-w-[600px] items-center justify-between gap-2 px-4 pt-3 text-[12.5px] text-amber-ink"
+          >
+            <span>{t('mobile.chats.searchPartialFailure', { count: failedSpaceCount })}</span>
+            <button
+              type="button"
+              onClick={() => { setSearchRetryNonce((n) => n + 1); }}
+              className="shrink-0 underline underline-offset-2 hover:text-ink"
+            >
+              {t('common.retry')}
+            </button>
+          </div>
         ) : null}
         {filtered.length === 0 ? (
           <div className="flex flex-col items-center justify-center px-6 py-16 text-center">

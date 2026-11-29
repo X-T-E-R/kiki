@@ -334,10 +334,12 @@ describe('useMultiSpaceSessions sidebar_groups & cross-host coalescing', () => {
     const connection = {
       client: {
         baseUrl: 'http://127.0.0.1:58627',
+        listSessions: vi.fn().mockResolvedValue({ items: [], has_more: false }),
         klient: { rest: { connections: { list: () => pendingConnections } } },
       },
       localClient: {
         baseUrl: 'http://127.0.0.1:58627',
+        listSessions: vi.fn().mockResolvedValue({ items: [], has_more: false }),
         klient: { rest: { connections: { list: () => pendingConnections } } },
       },
       config: { url: 'http://127.0.0.1:58627', token: 'tok' },
@@ -421,5 +423,12 @@ describe('useMultiSpaceSessions sidebar_groups & cross-host coalescing', () => {
     expect(timeoutListSessions).not.toHaveBeenCalled();
     expect(timeoutListWorkspaces).not.toHaveBeenCalled();
     expect(latest.sources.some((s) => s.spaceKey === 'remote:conn_degraded' && s.sessions.some((x) => x.id === 's_deg_1'))).toBe(true);
+
+    degradedListSessions.mockRejectedValueOnce(new Error('remote search timeout'));
+    const searchResult = await latest.searchAcrossSpaces('needle', 'all', new AbortController().signal);
+    expect(searchResult.failedSpaceCount).toBe(1);
+    expect(searchResult.failedSpaces).toEqual([
+      expect.objectContaining({ spaceKey: 'remote:conn_degraded', spaceName: 'Mac DERP', reason: 'error' }),
+    ]);
   });
 });
