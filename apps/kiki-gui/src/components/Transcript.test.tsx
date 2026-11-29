@@ -1291,7 +1291,7 @@ describe('user message token projection', () => {
     expect(row.textContent).not.toContain('C:/work/report.pdf');
   });
 
-  it('keeps user-authored unknown XML, code, quotes, and comments literal', async () => {
+  it('keeps user-authored unknown XML, code, quotes, and comments from being stripped as generated context', async () => {
     const raw = [
       '```xml',
       '<thread_refs>',
@@ -1306,7 +1306,10 @@ describe('user message token projection', () => {
     ].join('\n');
     const container = await renderTranscript([userBlock({ id: 'user-raw-envelope', text: raw })]);
     const body = container.querySelector('[data-source-block-id="user-raw-envelope"]')!;
-    expect(body.textContent).toBe(raw);
+    expect(body.querySelector('pre code')?.textContent).toContain('<unknown_ref id="literal"/>');
+    expect(body.querySelector('pre code')?.textContent).toContain('<system-reminder>literal reminder</system-reminder>');
+    expect(body.querySelector('blockquote')?.textContent).toContain('A user-authored quote');
+    expect(body.textContent).toContain('Comment: keep this note literal');
     expect(container.querySelector('[data-user-context]')).toBeNull();
     expect(container.querySelector('[data-thread-ref-chip]')).toBeNull();
   });
@@ -2240,7 +2243,7 @@ describe('live and event chrome', () => {
     {
       label: 'literal "Message from" without metadata stays verbatim',
       block: userBlock({ id: 'user-literal-1', text: 'Message from agent "root" (main):\n\nI wrote this myself', userMessageId: 'm-literal-1' }),
-      expectedBody: 'Message from agent "root" (main):\n\nI wrote this myself',
+      expectedBody: 'Message from agent "root" (main):I wrote this myself',
       noSender: true,
     },
     {
@@ -11328,7 +11331,11 @@ it('keeps a legacy SSH host block as stored text and draws no per-message host r
   const container = await renderTranscript([{ kind: 'user', id: 'ssh-user', createdAt: '2026-01-01T00:00:00.000Z', text: stored }]);
   // Host membership is session state. A block already stored in an old message
   // stays literal text and does not grow a per-message host row.
-  expect(container.querySelector('.bg-bubble-user')?.textContent).toBe(stored);
+  const bubbleText = container.querySelector('.bg-bubble-user')?.textContent ?? '';
+  expect(bubbleText).toContain('Inspect the host');
+  expect(bubbleText).toContain('<ssh_host_refs>');
+  expect(bubbleText).toContain('[{"id":"example-host","name":"Example host"}]');
+  expect(bubbleText).toContain('</ssh_host_refs>');
   expect(container.querySelector('[data-user-ssh-hosts]')).toBeNull();
   expect(container.querySelector('[data-user-ssh-host]')).toBeNull();
 });

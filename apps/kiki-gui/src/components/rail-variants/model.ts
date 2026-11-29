@@ -21,6 +21,7 @@ import {
   type Block,
   type QuestionBlock,
 } from '@kiki/session-core/session';
+import { plainInline } from '@kiki/session-core/util';
 import { isEphemeralBtwNode } from '../agent-panel/InspectorBranches';
 import { getSubagentScaleConfig } from '../../lib/subagentScaleConfig';
 
@@ -580,7 +581,7 @@ export function pendingId(item: PendingItem): string {
 
 /** The object of a pending request in a few words: the command, the file, the question. */
 export function pendingSubject(item: PendingItem): string {
-  if (item.kind === 'question') return item.request.questions[0]?.question ?? item.request.questions[0]?.header ?? '';
+  if (item.kind === 'question') return plainInline(item.request.questions[0]?.question ?? item.request.questions[0]?.header ?? '');
   const display = item.request.tool_input_display as { command?: string; path?: string; url?: string } | null;
   if (display !== null && typeof display === 'object') {
     if (typeof display.command === 'string' && display.command !== '') return display.command.split('\n', 1)[0]!;

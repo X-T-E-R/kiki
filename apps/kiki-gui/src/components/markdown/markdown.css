@@ -18,6 +18,80 @@
   max-width: 100%;
 }
 
+/* ---- user-bubble, compact & inline markdown variants ---- */
+.kiki-user-text .kiki-md,
+.kiki-md--user,
+.kiki-md--compact,
+.kiki-md--inline {
+  font-size: inherit;
+  line-height: inherit;
+}
+
+.kiki-md--user p {
+  margin: 0.45em 0;
+}
+
+.kiki-md--user :is(h1, h2, h3, h4, h5, h6) {
+  margin: 0.65em 0 0.25em;
+}
+
+.kiki-md--user h1 {
+  font-size: 1.2em;
+}
+
+.kiki-md--user h2 {
+  font-size: 1.12em;
+}
+
+.kiki-md--user h3 {
+  font-size: 1.05em;
+}
+
+.kiki-md--user ul,
+.kiki-md--user ol {
+  margin: 0.4em 0;
+}
+
+.kiki-md--user blockquote {
+  margin: 0.45em 0;
+}
+
+.kiki-md--user :not(pre) > code {
+  background: color-mix(in srgb, var(--color-ink) 8%, transparent);
+}
+
+.kiki-md--user pre,
+.kiki-md--user .kiki-cb {
+  margin: 0.5em 0;
+}
+
+.kiki-md--compact p {
+  margin: 0.4em 0;
+}
+
+.kiki-md--compact :is(ul, ol) {
+  margin: 0.35em 0;
+}
+
+.kiki-md--compact :is(h1, h2, h3, h4, h5, h6) {
+  font-size: 1.05em;
+  margin: 0.55em 0 0.2em;
+}
+
+.kiki-md--inline {
+  display: inline;
+}
+
+.kiki-md--inline :not(pre) > code {
+  font-size: 0.9em;
+  padding: 0.05em 0.28em;
+}
+
+.kiki-thinking-md .kiki-md code,
+.kiki-thinking-md .kiki-md pre {
+  font-style: normal;
+}
+
 /* ---- links, citations & inline code ---- */
 .kiki-md a {
   overflow-wrap: anywhere;

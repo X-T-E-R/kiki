@@ -24,7 +24,7 @@ import { MediaPreviewContext } from '../mediaPreviewContext';
 import { configureRemoteMediaPlayback } from '../useSessionMediaPlayback';
 import { MessageAttachmentView, MessageRow } from './MessageRow';
 import { deliveryNotes } from './messageDelivery';
-import { messageAttachmentSubtype } from './messageMedia';
+import { extractMessageWebLinks, messageAttachmentSubtype } from './messageMedia';
 
 // The preview seam: opening an attachment is what a message row offers, and
 // the ref it hands over is what the assertion reads.
@@ -780,5 +780,19 @@ describe('failed message error disclosure', () => {
     expect(toggle.textContent).toContain('media_unsupported');
     expect(toggle.textContent).toContain('video/mp4');
     expect(container.querySelector('[data-copy-state]')).not.toBeNull();
+  });
+});
+
+describe('extractMessageWebLinks', () => {
+  it('stops bare URLs before CJK punctuation/text, bold markers, and preserves balanced parentheses', () => {
+    const links = extractMessageWebLinks([
+      '见https://github.com/X-T-E-R/kiki/blob/main/README.md，详情见下。',
+      '加粗 **https://example.com/path** 和维基 [Wiki](https://en.wikipedia.org/wiki/Function_(mathematics))。',
+    ].join('\n'));
+    expect(links.map((item) => item.url)).toEqual([
+      'https://en.wikipedia.org/wiki/Function_(mathematics)',
+      'https://github.com/X-T-E-R/kiki/blob/main/README.md',
+      'https://example.com/path',
+    ]);
   });
 });

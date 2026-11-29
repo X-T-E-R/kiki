@@ -17,8 +17,11 @@ import {
   subscribeAnnotationOverrideIds,
   writeAnnotationOverride,
 } from '@kiki/session-core/composer';
+import { findFileReferences } from '@kiki/session-core/composer/media';
 import { useI18n } from '../i18n';
 import { Icon } from './icons';
+import { Markdown } from './Markdown';
+import { hasBareNetworkHostHint } from './markdown/remarkLinks';
 import { AnchoredPopover, usePopover } from './overlays';
 
 interface SentNote {
@@ -192,6 +195,12 @@ function NoteBubble({
 const ROW_ACTION =
   'min-h-7 shrink-0 rounded-md px-1.5 text-[12px] font-normal text-ink-soft transition-colors hover:bg-ink/[0.05] hover:text-ink focus-visible:ring-2 focus-visible:ring-selected-ink/40 focus-visible:outline-none pointer-coarse:min-h-10';
 
+const NOTE_MARKDOWN_HINT = /[`*_~#[\]|<>]|(?:https?|wss?|ftp):\/\/|www\.|^\s*(?:[-+>]|\d+[.)]\s)/imu;
+
+function hasNoteMarkdown(text: string): boolean {
+  return NOTE_MARKDOWN_HINT.test(text) || hasBareNetworkHostHint(text) || findFileReferences(text).length > 0;
+}
+
 function SentNoteRow({
   note,
   onSave,
@@ -260,9 +269,15 @@ function SentNoteRow({
         </div>
       ) : (
         <div className="mt-1 flex items-start gap-1">
-          <p className="min-w-0 flex-1 text-[13px] leading-snug whitespace-pre-wrap text-ink [overflow-wrap:anywhere]">
-            <span data-annotation-bubble-comment className="whitespace-pre-wrap [overflow-wrap:anywhere]">{note.comment}</span>
-          </p>
+          {hasNoteMarkdown(note.comment) ? (
+            <div data-annotation-bubble-comment className="min-w-0 flex-1 text-[13px] leading-snug text-ink [overflow-wrap:anywhere]">
+              <Markdown text={note.comment} mode="static" variant="compact" preserveLineBreaks />
+            </div>
+          ) : (
+            <p className="min-w-0 flex-1 text-[13px] leading-snug whitespace-pre-wrap text-ink [overflow-wrap:anywhere]">
+              <span data-annotation-bubble-comment className="whitespace-pre-wrap [overflow-wrap:anywhere]">{note.comment}</span>
+            </p>
+          )}
           <button
             type="button"
             data-annotation-bubble-edit

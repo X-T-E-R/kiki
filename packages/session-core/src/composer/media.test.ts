@@ -10,9 +10,12 @@ import {
   findFileReferences,
   formatBytes,
   isAppRouteHref,
+  isLocalFileLinkTarget,
+  isNetworkHostTarget,
   joinPath,
   mediaFromContentParts,
   mediaRefWithAttachmentDetail,
+  normalizeNetworkHostHref,
   previewKindOf,
   resolveFileHref,
   resolveFileReference,
@@ -640,4 +643,95 @@ it('treats ~/ and ~\\ paths as home-rooted host paths without joining onto cwd',
   expect(findFileReferences('See ~/.kiki/config.toml:42 for details.')).toEqual([
     { start: 4, end: 26, target: '~/.kiki/config.toml:42' },
   ]);
+});
+
+describe('URLs, domains, localhost/IPv4, URI schemes, and multi-space routes vs real workspace paths', () => {
+  it.each([
+    'https://havetml.com/f/8q59yeWATg',
+    '见https://github.com/X-T-E-R/kiki/blob/main/README.md',
+    'wss://kiki.zjuam.art/api/kiki/relay',
+    'ws://127.0.0.1:8080/ws',
+    'vscode://file/C:/work/src/App.tsx:42',
+    'cursor://file/C:/work/src/App.tsx',
+    'ssh://user@example.com/repo',
+    'kiki-relay://node-1/session',
+    'tg://resolve?domain=kiki',
+    'weixin://dl/chat',
+    'tel:+1-555-0100',
+    'havetml.com/f/8q59yeWATg',
+    'github.com/X-T-E-R/kiki/blob/main/README.md',
+    'app.devin.ai',
+    'kiki.zjuam.art',
+    'kiki.zjuam.art/api/kiki/relay',
+    'nav.zjuam.art',
+    'my.vercel.app',
+    'web.dev/learn',
+    'linux.do/t/topic/123',
+    'arxiv.org/pdf/2401.12345.pdf',
+    'www.example.com',
+    'example.com/guide.md',
+    'bun.sh/docs',
+    '127.0.0.1:8080',
+    '127.0.0.1:8080/index.html',
+    'localhost:5173',
+    'localhost:5173/src/main.tsx',
+    '/p/conn-1/s/session_abc',
+    '/h/home-1/s/session_abc',
+    '/spaces',
+  ])('never misclassifies %s as a local workspace file', (target) => {
+    expect(isLocalFileLinkTarget(target)).toBe(false);
+    expect(wrapFileLinkTarget(target)).toBeUndefined();
+    expect(resolveFileReference(target, 'C:/work')).toBeUndefined();
+    expect(findFileReferences(`请查看 ${target} 以及（${target}）`)).toEqual([]);
+  });
+
+  it('rejects CJK-prefixed URLs and domains in prose scanning', () => {
+    const text = '见https://github.com/X-T-E-R/kiki/blob/main/README.md，以及见nav.zjuam.art和访问127.0.0.1:8080，代码见 apps/kiki-gui/src/App.tsx:42';
+    expect(findFileReferences(text).map((ref) => ref.target)).toEqual(['apps/kiki-gui/src/App.tsx:42']);
+  });
+
+  it.each([
+    ['vite.config.ts', 'C:/work/vite.config.ts', undefined, undefined],
+    ['vite.config.ts:42', 'C:/work/vite.config.ts', 42, undefined],
+    ['src/App.tsx:42', 'C:/work/src/App.tsx', 42, undefined],
+    ['packages/core/index.ts#L10-L20', 'C:/work/packages/core/index.ts', 10, 20],
+    ['README.md', 'C:/work/README.md', undefined, undefined],
+    ['build.sh', 'C:/work/build.sh', undefined, undefined],
+    ['meson.build', 'C:/work/meson.build', undefined, undefined],
+    ['config.local', 'C:/work/config.local', undefined, undefined],
+    ['env.example', 'C:/work/env.example', undefined, undefined],
+    ['app.pro', 'C:/work/app.pro', undefined, undefined],
+    ['installer.run', 'C:/work/installer.run', undefined, undefined],
+    ['README.info', 'C:/work/README.info', undefined, undefined],
+    ['Kiki.app', 'C:/work/Kiki.app', undefined, undefined],
+    ['Kiki.app/Contents/MacOS/Kiki', 'C:/work/Kiki.app/Contents/MacOS/Kiki', undefined, undefined],
+    ['./havetml.com', 'C:/work/havetml.com', undefined, undefined],
+    ['./foo.md#heading', 'C:/work/foo.md', undefined, undefined],
+    ['assets/logo.ai', 'C:/work/assets/logo.ai', undefined, undefined],
+    ['C:/work/test.ai', 'C:/work/test.ai', undefined, undefined],
+  ])('still resolves real workspace file %s', (target, expectedPath, line, endLine) => {
+    expect(isNetworkHostTarget(target)).toBe(false);
+    expect(isLocalFileLinkTarget(target)).toBe(true);
+    const resolved = resolveFileReference(target, 'C:/work');
+    expect(resolved?.path).toBe(expectedPath);
+    expect(resolved?.line).toBe(line);
+    expect(resolved?.endLine).toBe(endLine);
+  });
+
+  it('recognizes /p, /h, and /spaces as in-app routes and normalizes bare network hosts', () => {
+    expect(isAppRouteHref('/p/conn-1/s/session_1')).toBe(true);
+    expect(isAppRouteHref('/h/home-1/usage')).toBe(true);
+    expect(isAppRouteHref('/spaces')).toBe(true);
+    expect(normalizeNetworkHostHref('localhost:5173/src/main.tsx')).toBe('http://localhost:5173/src/main.tsx');
+    expect(normalizeNetworkHostHref('127.0.0.1:8080')).toBe('http://127.0.0.1:8080');
+    expect(normalizeNetworkHostHref('nav.zjuam.art')).toBe('https://nav.zjuam.art');
+    expect(normalizeNetworkHostHref('www.example.com/docs')).toBe('https://www.example.com/docs');
+    expect(normalizeNetworkHostHref('linux.do/t/123')).toBe('https://linux.do/t/123');
+    for (const codeIdent of [
+      'session.id', 'console.info', 'button.click', 'task.run', 'vite.build',
+      'router.link', 'rect.top', 'api.docs', 'room.chat', 'agent.bot',
+    ]) {
+      expect(isNetworkHostTarget(codeIdent), codeIdent).toBe(false);
+    }
+  });
 });

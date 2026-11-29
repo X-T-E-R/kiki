@@ -193,12 +193,34 @@ export function messageMediaRef(
   };
 }
 
-const MARKDOWN_LINK_RE = /(!?)\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/giu;
-const BARE_URL_RE = /(?<![(["'])\b(https?:\/\/[^\s<>)\]"']+)/giu;
+const MARKDOWN_LINK_RE = /(!?)\[([^\]]*)\]\((https?:\/\/(?:[^\s()]+|\([^\s()]*\))+)\)/giu;
+const BARE_URL_RE = /(?<![(["'])(https?:\/\/[^\s<>"'`，。；：！？、（）【】「」『』〈〉《》“”‘’]+)/giu;
 const IMAGE_URL_EXT_RE = /\.(?:png|jpe?g|gif|webp|avif|svg)(?:[?#].*)?$/iu;
 
 function cleanCapturedUrl(raw: string): string {
-  return raw.replace(/[.,;:!?]+$/u, '');
+  let end = raw.length;
+  while (end > 0) {
+    const ch = raw[end - 1]!;
+    if (/[.,;:!?*_~，。；：！？、]/.test(ch)) {
+      end -= 1;
+      continue;
+    }
+    if (ch === ')' || ch === ']' || ch === '}') {
+      const open = ch === ')' ? '(' : ch === ']' ? '[' : '{';
+      let opens = 0;
+      let closes = 0;
+      for (let i = 0; i < end; i += 1) {
+        if (raw[i] === open) opens += 1;
+        else if (raw[i] === ch) closes += 1;
+      }
+      if (closes > opens) {
+        end -= 1;
+        continue;
+      }
+    }
+    break;
+  }
+  return raw.slice(0, end);
 }
 
 function safeDecodeUrlPathname(pathname: string): string {

@@ -25,7 +25,7 @@ import type { ApprovalDecision, PermissionMode, QuestionAnswer, QuestionItem } f
 
 import type { ApprovalBlock, QuestionBlock } from '@kiki/session-core/session';
 import { settingsCardRoute } from '@kiki/session-core/sessions';
-import { buildHunks, type DiffHunk } from '@kiki/session-core/util';
+import { buildHunks, plainInline, type DiffHunk } from '@kiki/session-core/util';
 import { useI18n } from '../i18n';
 import { PERMISSION_RULES_ROUTE, saveAllowRule } from '../lib/permissionRules';
 import { pushToast } from '../lib/toasts';
@@ -1094,17 +1094,40 @@ function PlanReviewCard({
           {options !== undefined ? (
             <fieldset className="mt-2 space-y-1" disabled={sending !== null}>
               <legend className="mb-1 text-[12px] font-normal text-ink-soft">{t('ia.plan.choose')}</legend>
-              {options.map((option) => (
-                <label key={option.label} data-plan-option={option.label}
-                  className={`flex min-h-9 cursor-pointer items-start gap-2 rounded-md px-3 py-1.5 transition-colors ${choice === option.label ? 'bg-selected-ink/[0.07]' : 'hover:bg-ink/[0.04]'}`}>
-                  <input type="radio" name={`plan-choice-${block.request.approval_id}`} checked={choice === option.label}
-                    onChange={() => { setChoice(option.label); }} className="mt-1 h-3.5 w-3.5 accent-[var(--color-selected-ink)]" />
-                  <span className="min-w-0">
-                    <span className="block text-[13px] font-normal text-ink">{option.label}</span>
-                    {option.description !== '' ? <span className="block text-[12px] leading-snug text-ink-soft">{option.description}</span> : null}
-                  </span>
-                </label>
-              ))}
+              {options.map((option, index) => {
+                const optionId = `plan-choice-${block.request.approval_id}-${index}`;
+                return (
+                  <div
+                    key={option.label}
+                    data-plan-option={option.label}
+                    onClick={(event) => {
+                      if (sending !== null) return;
+                      if ((event.target as Element | null)?.closest('a, input, label') !== null) return;
+                      setChoice(option.label);
+                    }}
+                    className={`flex min-h-9 cursor-pointer items-start gap-2 rounded-md px-3 py-1.5 transition-colors ${choice === option.label ? 'bg-selected-ink/[0.07]' : 'hover:bg-ink/[0.04]'}`}
+                  >
+                    <input
+                      id={optionId}
+                      type="radio"
+                      name={`plan-choice-${block.request.approval_id}`}
+                      checked={choice === option.label}
+                      onChange={() => { setChoice(option.label); }}
+                      className="mt-1 h-3.5 w-3.5 accent-[var(--color-selected-ink)]"
+                    />
+                    <span className="min-w-0 flex-1">
+                      <label htmlFor={optionId} className="block cursor-pointer text-[13px] font-normal text-ink">
+                        <Markdown text={option.label} mode="static" variant="inline" nonInteractiveLinks />
+                      </label>
+                      {option.description !== '' ? (
+                        <span className="block text-[12px] leading-snug text-ink-soft">
+                          <Markdown text={option.description} mode="static" variant="inline" />
+                        </span>
+                      ) : null}
+                    </span>
+                  </div>
+                );
+              })}
             </fieldset>
           ) : null}
           <label htmlFor={noteId} className="mt-2 block text-[12px] font-normal text-ink-soft">{t('ia.plan.note')}</label>
@@ -1312,10 +1335,12 @@ function QuestionItemView({
       {item.header !== undefined ? (
         <p className="text-[12px] font-normal text-ink-faint">{item.header}</p>
       ) : null}
-      <p className="mt-0.5 text-[14px] font-normal text-ink">{item.question}</p>
+      <div className="mt-0.5 text-[14px] font-normal text-ink">
+        <Markdown text={item.question} mode="static" variant="compact" />
+      </div>
       {item.body !== undefined ? (
         <div className="mt-1 text-[13px] text-ink-soft">
-          <Markdown text={item.body} />
+          <Markdown text={item.body} mode="static" variant="compact" />
         </div>
       ) : null}
       <div className="mt-2 space-y-0.5">
@@ -1340,9 +1365,13 @@ function QuestionItemView({
                 {selected ? <Icon name="check" size={12} /> : null}
               </span>
               <span className="min-w-0">
-                <span className="block text-[13px] font-normal text-ink">{option.label}</span>
+                <span className="block text-[13px] font-normal text-ink">
+                  <Markdown text={option.label} mode="static" variant="inline" nonInteractiveLinks />
+                </span>
                 {option.description !== undefined ? (
-                  <span className="block text-[12px] text-ink-soft">{option.description}</span>
+                  <span className="block text-[12px] text-ink-soft">
+                    <Markdown text={option.description} mode="static" variant="inline" nonInteractiveLinks />
+                  </span>
                 ) : null}
               </span>
             </button>
@@ -1547,7 +1576,7 @@ export function InteractionRecord({
   const subject =
     block.kind === 'approval'
       ? <ApprovalSubject request={block.request} />
-      : <span className="min-w-0 truncate">{block.request.questions[0]?.question ?? t('ia.kikiAsks')}</span>;
+      : <span className="min-w-0 truncate">{plainInline(block.request.questions[0]?.question ?? '') || t('ia.kikiAsks')}</span>;
   return (
     <div
       data-interaction-record={id}

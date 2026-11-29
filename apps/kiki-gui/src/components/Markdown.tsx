@@ -22,7 +22,9 @@ import { sourceTextVersion, type TimelineAnnotation } from '@kiki/session-core/c
 import {
   resolveFileReference,
   findFileReferences,
+  isNetworkHostTarget,
   joinPath,
+  normalizeNetworkHostHref,
   FILE_LINK_SENTINEL,
   FILE_TEXT_REFERENCE_SENTINEL,
   unwrapFileLinkTarget,
@@ -38,6 +40,19 @@ import {
   syncDomAnnotationMarks,
   unregisterMarkedRoot,
 } from './markdown/domAnnotationMarks';
+import {
+  hasBareNetworkHostHint,
+  remarkBareUrlAutolinks,
+  remarkSoftBreaks,
+  type MdastNodeLike,
+} from './markdown/remarkLinks';
+import {
+  hasUserInlineToken,
+  MarkdownUserRefsProvider,
+  remarkUserInlineTokens,
+  renderUserTokenAnchor,
+  type MarkdownUserRefsOptions,
+} from './markdown/userTokens';
 import { useStreamdownPlugins } from './markdown/streamdown-plugins';
 import { useStreamdownRuntime, type LoadedStreamdownRuntime } from './markdown/streamdown-runtime';
 import { StaticDocument } from './markdown/staticDocument';
@@ -61,7 +76,7 @@ import { MiniContextMenu, type MiniMenuEntry } from './MiniContextMenu';
  * - runs of whitespace / edge whitespace — markdown collapses them
  */
 const MARKDOWN_REACTIVE =
-  /[\n\r`*_~#[\]|<>&\\]|^\s*(?:[-+>]|\d+[.)]\s)|https?:\/\/|www\.|[\w.+-]+@[\w-]+\.\w|\s{2}|^\s|\s$/i;
+  /[\n\r`*_~#[\]|<>&\\]|^\s*(?:[-+>]|\d+[.)]\s)|(?:https?|wss?|ftp):\/\/|www\.|[\w.+-]+@[\w-]+\.\w|\s{2}|^\s|\s$/i;
 
 export function isPlainProse(text: string): boolean {
   return text !== '' && !MARKDOWN_REACTIVE.test(text);
@@ -82,6 +97,7 @@ export function isInAppHref(href: string | undefined): href is string {
 const APP_ROUTES: { readonly pattern: RegExp; readonly name: IconName }[] = [
   { pattern: /^\/s\/[^/]+(?:\/.*)?$/, name: 'thread' },
   { pattern: /^\/(?:r|rooms)\/[^/]+(?:\/.*)?$/, name: 'room' },
+  { pattern: /^\/spaces(?:\/|$)/, name: 'compass' },
 
   { pattern: /^\/cron(?:\/|$)/, name: 'clock' },
   { pattern: /^\/memory(?:\/|$)/, name: 'memory' },
@@ -95,8 +111,15 @@ const APP_ROUTES: { readonly pattern: RegExp; readonly name: IconName }[] = [
 
 /** The route this href names, or undefined when it is not a page the app has. */
 function appRouteOf(href: string): { readonly name: IconName } | undefined {
-  const [path] = href.split(/[?#]/, 1);
-  return path === undefined ? undefined : APP_ROUTES.find((route) => route.pattern.test(path));
+  const [rawPath] = href.split(/[?#]/, 1);
+  if (rawPath === undefined) return undefined;
+  const spaceMatch = /^\/(?:p|h)\/[^/]+(\/.*)?$/u.exec(rawPath);
+  if (spaceMatch !== null) {
+    const subPath = spaceMatch[1] ?? '';
+    if (subPath === '' || subPath === '/') return { name: 'compass' };
+    return APP_ROUTES.find((route) => route.pattern.test(subPath)) ?? { name: 'compass' };
+  }
+  return APP_ROUTES.find((route) => route.pattern.test(rawPath));
 }
 
 /**
@@ -127,17 +150,7 @@ function InternalLink({ to, children }: { to: string; children: ReactNode }) {
  * still pristine and rewrites file-ish targets behind FILE_LINK_SENTINEL
  * (a plain path, which sanitize preserves); MarkdownAnchor unwraps it.
  */
-interface MdastLike {
-  type?: string;
-  /** Source offsets; absent means the node was built, not parsed. */
-  position?: { start?: { offset?: number }; end?: { offset?: number } };
-  url?: string;
-  /** Remark's emphasis markers; kept so a re-cut delimiter stays balanced. */
-  open?: string;
-  close?: string;
-  value?: string;
-  children?: MdastLike[];
-}
+type MdastLike = MdastNodeLike;
 
 function remarkLocalFileLinks(includeImages = true) {
   return (tree: MdastLike, file: VFileLike) => {
@@ -363,12 +376,6 @@ function lastParseablePrefix(url: string): number {
 
 function remarkDocumentAssets() { return remarkLocalFileLinks(true); }
 
-const REMARK_PLUGINS = [remarkDocumentAssets, remarkSplitAutolinkTail];
-const DOCUMENT_REMARK_PLUGINS = [
-  remarkDocumentAssets,
-  remarkSplitAutolinkTail,
-];
-
 /**
  * Link renderer: local file paths (absolute, file://, or workspace-relative)
  * open in the file preview pane; app routes keep the client-side Link;
@@ -378,12 +385,13 @@ const DOCUMENT_REMARK_PLUGINS = [
  * Right-click raises a small menu (G-1): file links get preview/copy-path/
  * copy-absolute plus the desktop opener pair; external links get open/copy.
  */
-function MarkdownAnchor({ href, children, documentDirectory, documentPath, rootRef }: {
+function MarkdownAnchor({ href, children, documentDirectory, documentPath, rootRef, nonInteractiveLinks }: {
   href?: string;
   children?: ReactNode;
   documentDirectory?: string;
   documentPath?: string;
   rootRef?: RefObject<HTMLDivElement | null>;
+  nonInteractiveLinks?: boolean;
 }) {
   const host = useHost();
   const { t } = useI18n();
@@ -392,6 +400,11 @@ function MarkdownAnchor({ href, children, documentDirectory, documentPath, rootR
   const localKikiComputer = isOnKikiComputer(connection);
   const draftKey = useActiveDraftKey(preview?.sessionId);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const userToken = renderUserTokenAnchor(href, children);
+  if (userToken !== undefined) return userToken;
+  if (nonInteractiveLinks === true) {
+    return <span className="underline decoration-hairline-strong underline-offset-2">{children}</span>;
+  }
   const target = href === undefined ? undefined : (unwrapFileLinkTarget(href) ?? href);
   const sameDocument = target?.startsWith('#') === true && documentPath !== undefined;
   const baseDirectory = documentDirectory ?? preview?.cwd;
@@ -481,7 +494,9 @@ function MarkdownAnchor({ href, children, documentDirectory, documentPath, rootR
   if (isInAppHref(href) && href.startsWith('/')) {
     return <InternalLink to={href}>{children}</InternalLink>;
   }
-  const url = href ?? '';
+  const url = href !== undefined && isNetworkHostTarget(href)
+    ? normalizeNetworkHostHref(href)
+    : (href ?? '');
   const canPreviewWeb = preview?.openWeb !== undefined && /^https?:\/\//iu.test(url);
   const entries: MiniMenuEntry[] = [
     ...(canPreviewWeb
@@ -496,7 +511,7 @@ function MarkdownAnchor({ href, children, documentDirectory, documentPath, rootR
           window, so the click is routed through the shell bridge there, while a
           browser keeps its native handling. */}
       <ExternalLink
-        href={href ?? ''}
+        href={url}
         onContextMenu={openMenu}
       >
         {children}
@@ -519,40 +534,60 @@ function MarkdownAnchor({ href, children, documentDirectory, documentPath, rootR
 interface DerivedPluginLists {
   readonly imageRehypePlugins: unknown[];
   readonly imageRehypePluginsNoRaw: unknown[];
-  readonly streamRemarkPlugins: unknown[];
-  readonly documentPlugins: unknown[];
+  readonly remarkBase: unknown[];
+  readonly remarkBreaks: unknown[];
+  readonly remarkUser: unknown[];
+  readonly remarkUserBreaks: unknown[];
 }
 
 const DERIVED_PLUGIN_CACHE = new WeakMap<LoadedStreamdownRuntime, DerivedPluginLists>();
 
+function extendSanitizeProtocols(plugin: unknown): unknown {
+  if (!Array.isArray(plugin)) return plugin;
+  const schema = plugin[1] as { protocols?: Record<string, string[]> };
+  return [plugin[0], {
+    ...schema,
+    protocols: {
+      ...schema.protocols,
+      href: [...(schema.protocols?.['href'] ?? []), 'ws', 'wss'],
+      src: [...(schema.protocols?.['src'] ?? []), 'data', 'blob', 'kimi-file'],
+    },
+  }] as typeof plugin;
+}
+
 function getDerivedPluginLists(runtime: LoadedStreamdownRuntime): DerivedPluginLists {
   let cached = DERIVED_PLUGIN_CACHE.get(runtime);
   if (cached !== undefined) return cached;
-  const imageRehypePlugins = Object.entries(runtime.defaultRehypePlugins).map(([name, plugin]) => {
-    if (name !== 'sanitize' || !Array.isArray(plugin)) return plugin;
-    const schema = plugin[1] as { protocols?: Record<string, string[]> };
-    return [plugin[0], {
-      ...schema,
-      protocols: { ...schema.protocols, src: [...(schema.protocols?.['src'] ?? []), 'data', 'blob', 'kimi-file'] },
-    }] as typeof plugin;
-  });
+  const imageRehypePlugins = Object.entries(runtime.defaultRehypePlugins).map(([name, plugin]) =>
+    name === 'sanitize' ? extendSanitizeProtocols(plugin) : plugin,
+  );
   // When markdown contains no `<`, mdast-util-to-hast emits zero `raw` HTML nodes,
   // so skipping rehype-raw avoids serializing and re-parsing every block via parse5.
   const imageRehypePluginsNoRaw = Object.entries(runtime.defaultRehypePlugins)
     .filter(([name]) => name !== 'raw')
-    .map(([name, plugin]) => {
-      if (name !== 'sanitize' || !Array.isArray(plugin)) return plugin;
-      const schema = plugin[1] as { protocols?: Record<string, string[]> };
-      return [plugin[0], {
-        ...schema,
-        protocols: { ...schema.protocols, src: [...(schema.protocols?.['src'] ?? []), 'data', 'blob', 'kimi-file'] },
-      }] as typeof plugin;
-    });
+    .map(([name, plugin]) =>
+      name === 'sanitize' ? extendSanitizeProtocols(plugin) : plugin,
+    );
+  // Run autolink tail repair, `@streamdown/cjk`'s remarkPluginsAfter, and bare
+  // URL/host autolinking BEFORE `remarkDocumentAssets` so web URLs adjacent to
+  // CJK text or punctuation are already link nodes and never scanned as local files.
+  const preFilePlugins = [
+    ...Object.values(runtime.defaultRemarkPlugins),
+    remarkSplitAutolinkTail,
+    ...(runtime.cjk?.remarkPluginsAfter ?? []),
+    remarkBareUrlAutolinks,
+  ];
+  const remarkBase = [...preFilePlugins, remarkDocumentAssets];
+  const remarkBreaks = [...remarkBase, remarkSoftBreaks];
+  const remarkUser = [...preFilePlugins, remarkUserInlineTokens, remarkDocumentAssets];
+  const remarkUserBreaks = [...remarkUser, remarkSoftBreaks];
   cached = {
     imageRehypePlugins,
     imageRehypePluginsNoRaw,
-    streamRemarkPlugins: [...Object.values(runtime.defaultRemarkPlugins), ...REMARK_PLUGINS],
-    documentPlugins: [...Object.values(runtime.defaultRemarkPlugins), ...DOCUMENT_REMARK_PLUGINS],
+    remarkBase,
+    remarkBreaks,
+    remarkUser,
+    remarkUserBreaks,
   };
   DERIVED_PLUGIN_CACHE.set(runtime, cached);
   return cached;
@@ -576,9 +611,15 @@ const components: Components = {
   img: MarkdownFileImage as Components['img'],
 };
 
+export type MarkdownVariant = 'default' | 'user' | 'compact' | 'inline';
+
 export const Markdown = memo(function Markdown({
   text,
   mode = 'streaming',
+  variant = 'default',
+  preserveLineBreaks,
+  userRefs,
+  nonInteractiveLinks = false,
   documentDirectory,
   documentPath,
   headingNavigation,
@@ -589,6 +630,13 @@ export const Markdown = memo(function Markdown({
 }: {
   text: string;
   mode?: 'streaming' | 'static';
+  variant?: MarkdownVariant;
+  /** Render single `\n` (`Shift+Enter`) soft breaks inside paragraphs as `<br />`. Defaults to true for `variant="user"`. */
+  preserveLineBreaks?: boolean;
+  /** Enable user-bubble inline chips (`kiki://agents/...`, `/s/session_...`, `@subagent`) inside Markdown prose. */
+  userRefs?: MarkdownUserRefsOptions;
+  /** Render links as styled spans (used when Markdown sits inside an interactive `<button>`). */
+  nonInteractiveLinks?: boolean;
   documentDirectory?: string;
   documentPath?: string;
   headingNavigation?: import('@kiki/session-core/composer/media').FileReference;
@@ -608,6 +656,8 @@ export const Markdown = memo(function Markdown({
   const rootRef = useRef<HTMLDivElement>(null);
   const headingResultRef = useRef(onHeadingResult);
   headingResultRef.current = onHeadingResult;
+  const effectivePreserveLineBreaks = preserveLineBreaks ?? variant === 'user';
+  const enableUserTokens = userRefs !== undefined;
   useEffect(() => {
     const root = rootRef.current;
     if (root === null || (documentPath === undefined && mode !== 'static')) return;
@@ -644,10 +694,22 @@ export const Markdown = memo(function Markdown({
     }
     return parts;
   }, [text]);
-  const plain = plainParagraphs !== null && findFileReferences(text).length === 0;
+  const plain =
+    plainParagraphs !== null &&
+    findFileReferences(text).length === 0 &&
+    !hasBareNetworkHostHint(text) &&
+    (!enableUserTokens || !hasUserInlineToken(text));
   const runtime = useStreamdownRuntime(!plain);
   const plugins = useStreamdownPlugins(plain ? null : text, rootRef);
-  const className = preserveEdgeMargins ? 'kiki-md kiki-md--edges' : 'kiki-md';
+  const variantClass =
+    variant === 'user'
+      ? ' kiki-md--user'
+      : variant === 'compact'
+        ? ' kiki-md--compact'
+        : variant === 'inline'
+          ? ' kiki-md--inline'
+          : '';
+  const className = `${preserveEdgeMargins ? 'kiki-md kiki-md--edges' : 'kiki-md'}${variantClass}`;
   const sourceVersion = useMemo(
     () => (sourceBlockId === undefined ? undefined : sourceTextVersion(text)),
     [sourceBlockId, text],
@@ -712,18 +774,55 @@ export const Markdown = memo(function Markdown({
 
   // Streamdown's memo omits components; remount only when document scope changes
   // (or when remountNonce advances after text/plugin changes under active DOM marks).
-  const renderKey = `${remountNonce}:${documentDirectory ?? ''}:${documentPath ?? ''}`;
+  const renderKey = `${remountNonce}:${documentDirectory ?? ''}:${documentPath ?? ''}:${nonInteractiveLinks ? 'ni' : ''}:${variant === 'inline' ? 'in' : ''}`;
   const renderers = useMemo<Components>(() => {
     const next: Components = {
       ...components,
-      a: (props) => <MarkdownAnchor {...props} documentDirectory={documentDirectory} documentPath={documentPath} rootRef={rootRef} />,
+      a: (props) => (
+        <MarkdownAnchor
+          {...props}
+          documentDirectory={documentDirectory}
+          documentPath={documentPath}
+          rootRef={rootRef}
+          nonInteractiveLinks={nonInteractiveLinks}
+        />
+      ),
     };
     if (documentDirectory !== undefined) {
       next.img = (props) => <MarkdownFileImage {...props} documentDirectory={documentDirectory} />;
     }
+    if (variant === 'inline') {
+      const BlockAsSpan = ({ children }: { children?: ReactNode }) => <span className="block">{children}</span>;
+      next.p = BlockAsSpan;
+      next.div = BlockAsSpan;
+      next.blockquote = BlockAsSpan;
+      next.ul = BlockAsSpan;
+      next.ol = BlockAsSpan;
+      next.li = BlockAsSpan;
+      next.h1 = BlockAsSpan;
+      next.h2 = BlockAsSpan;
+      next.h3 = BlockAsSpan;
+      next.h4 = BlockAsSpan;
+      next.h5 = BlockAsSpan;
+      next.h6 = BlockAsSpan;
+      next.pre = ({ children }: { children?: ReactNode }) => <code className="font-mono">{children}</code>;
+    }
     return next;
-  }, [documentDirectory, documentPath]);
+  }, [documentDirectory, documentPath, nonInteractiveLinks, variant]);
   if (plain && plainParagraphs !== null) {
+    if (variant === 'inline') {
+      return (
+        <span className={className} data-source-block-id={sourceBlockId} data-source-version={sourceVersion}>
+          {plainParagraphs.map((paragraph, index) => (
+            <span key={index} className={plainParagraphs.length > 1 ? 'block' : undefined}>
+              {annotationTargets === undefined || annotationTargets.length === 0
+                ? paragraph
+                : projectTextWithAnnotationMarks(paragraph, annotationTargets)}
+            </span>
+          ))}
+        </span>
+      );
+    }
     return (
       <div ref={rootRef} className={className} data-source-block-id={sourceBlockId} data-source-version={sourceVersion}>
         {plainParagraphs.map((paragraph, index) => (
@@ -737,6 +836,13 @@ export const Markdown = memo(function Markdown({
     );
   }
   if (runtime === null) {
+    if (variant === 'inline') {
+      return (
+        <span className={className} data-source-block-id={sourceBlockId} data-source-version={sourceVersion}>
+          {text}
+        </span>
+      );
+    }
     return (
       <div ref={rootRef} className={className} data-source-block-id={sourceBlockId} data-source-version={sourceVersion}>
         <p className="whitespace-pre-wrap break-words">{text}</p>
@@ -751,34 +857,63 @@ export const Markdown = memo(function Markdown({
       ? undefined
       : singleStreamingBlock;
   const rehypePlugins = (text.includes('<') ? pluginLists.imageRehypePlugins : pluginLists.imageRehypePluginsNoRaw) as never;
-  const remarkPlugins = (documentDirectory === undefined ? pluginLists.streamRemarkPlugins : pluginLists.documentPlugins) as never;
+  const remarkPlugins = (
+    enableUserTokens
+      ? (effectivePreserveLineBreaks ? pluginLists.remarkUserBreaks : pluginLists.remarkUser)
+      : (effectivePreserveLineBreaks ? pluginLists.remarkBreaks : pluginLists.remarkBase)
+  ) as never;
+  const rendered = variant === 'inline' ? (
+    <runtime.Block
+      key={renderKey}
+      content={text}
+      index={0}
+      isIncomplete={false}
+      shouldParseIncompleteMarkdown={false}
+      shouldNormalizeHtmlIndentation={false}
+      remarkPlugins={[...(runtime.cjk?.remarkPluginsBefore ?? []), ...(remarkPlugins as unknown[])] as never}
+      rehypePlugins={rehypePlugins}
+      components={renderers}
+    />
+  ) : (
+    <Renderer
+      key={renderKey}
+      mode={mode}
+      parseIncompleteMarkdown={mode === 'streaming'}
+      parseMarkdownIntoBlocksFn={parseBlocksFn}
+      plugins={plugins}
+      remarkPlugins={remarkPlugins}
+      rehypePlugins={rehypePlugins}
+      components={renderers}
+      // Streamdown's link safety defaults to ON and blocks any href it
+      // cannot open, drawing it as a greyed "Blocked URL" chip that is not a
+      // link at all. It is a click-time "open this external page?" prompt,
+      // not a security boundary: the URI sanitizer already ran (javascript:
+      // and data: never survive), and Kiki routes every external click
+      // through `openExternalUrl` and every in-app one through the router.
+      // Leaving it on also swallowed a bare `127.0.0.1:63474` that a GFM
+      // autolink had absorbed a trailing `**` into, so a bold preview URL
+      // read as literal markdown next to a broken bold marker. The real
+      // boundaries — the sanitizer and our own anchor — stay on.
+      linkSafety={LINK_SAFETY}
+      // kiki draws its own chrome; streamdown's built-in action rows stay off.
+      controls={CONTROLS}
+    >
+      {text}
+    </Renderer>
+  );
+  const body = userRefs === undefined
+    ? rendered
+    : <MarkdownUserRefsProvider text={text} options={userRefs}>{rendered}</MarkdownUserRefsProvider>;
+  if (variant === 'inline') {
+    return (
+      <span className={className} data-source-block-id={sourceBlockId} data-source-version={sourceVersion}>
+        {body}
+      </span>
+    );
+  }
   return (
     <div ref={rootRef} className={className} data-source-block-id={sourceBlockId} data-source-version={sourceVersion}>
-      <Renderer
-        key={renderKey}
-        mode={mode}
-        parseIncompleteMarkdown={mode === 'streaming'}
-        parseMarkdownIntoBlocksFn={parseBlocksFn}
-        plugins={plugins}
-        remarkPlugins={remarkPlugins}
-        rehypePlugins={rehypePlugins}
-        components={renderers}
-        // Streamdown's link safety defaults to ON and blocks any href it
-        // cannot open, drawing it as a greyed "Blocked URL" chip that is not a
-        // link at all. It is a click-time "open this external page?" prompt,
-        // not a security boundary: the URI sanitizer already ran (javascript:
-        // and data: never survive), and Kiki routes every external click
-        // through `openExternalUrl` and every in-app one through the router.
-        // Leaving it on also swallowed a bare `127.0.0.1:63474` that a GFM
-        // autolink had absorbed a trailing `**` into, so a bold preview URL
-        // read as literal markdown next to a broken bold marker. The real
-        // boundaries — the sanitizer and our own anchor — stay on.
-        linkSafety={LINK_SAFETY}
-        // kiki draws its own chrome; streamdown's built-in action rows stay off.
-        controls={CONTROLS}
-      >
-        {text}
-      </Renderer>
+      {body}
     </div>
   );
 });

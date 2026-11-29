@@ -4,6 +4,7 @@ import type { QuestionAnswer, QuestionItem } from '@kiki/protocol';
 import type { QuestionBlock } from '@kiki/session-core/session';
 
 import { Icon } from '../../components/icons';
+import { Markdown } from '../../components/Markdown';
 import {
   buildQuestionAnswers,
   questionAllowsOther,
@@ -116,8 +117,13 @@ export function MobileQuestionCard({ block, onAnswer, onDismiss, onOpenWorkbench
                 {question.header?.trim() ? (
                   <span className="mb-0.5 block text-[12px] font-normal uppercase text-ink-faint">{question.header}</span>
                 ) : null}
-                {question.question}
+                <Markdown text={question.question} mode="static" variant="inline" />
               </legend>
+              {question.body !== undefined && question.body.trim() !== '' ? (
+                <div className="mb-2.5 text-[13px] text-ink-soft">
+                  <Markdown text={question.body} mode="static" variant="compact" />
+                </div>
+              ) : null}
               <div className="flex flex-col gap-2">
                 {question.options.map((option) => {
                   const selected = selection.optionIds.includes(option.id);
@@ -133,9 +139,13 @@ export function MobileQuestionCard({ block, onAnswer, onDismiss, onOpenWorkbench
                         selected ? 'border-ink bg-ink/[0.04]' : 'border-hairline bg-paper hover:border-hairline-strong'
                       }`}
                     >
-                      <span className="text-[14px] font-normal text-ink">{option.label}</span>
+                      <span className="text-[14px] font-normal text-ink">
+                        <Markdown text={option.label} mode="static" variant="inline" nonInteractiveLinks />
+                      </span>
                       {option.description?.trim() ? (
-                        <span className="text-[12.5px] leading-snug text-ink-faint">{option.description}</span>
+                        <span className="text-[12.5px] leading-snug text-ink-faint">
+                          <Markdown text={option.description} mode="static" variant="inline" nonInteractiveLinks />
+                        </span>
                       ) : null}
                     </button>
                   );

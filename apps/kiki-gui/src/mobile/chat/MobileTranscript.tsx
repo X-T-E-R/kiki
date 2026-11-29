@@ -683,11 +683,11 @@ export function MobileTranscript({
         <div key={block.id} data-mobile-msg="user" className="flex flex-col items-end">
           <div
             data-steer-status={block.steerStatus}
-            className={`kiki-user-text max-w-[84%] rounded-[20px] rounded-br-[6px] px-4 py-2.5 leading-[1.7] text-ink whitespace-pre-wrap break-words steer-bubble ${
+            className={`kiki-user-text max-w-[84%] rounded-[20px] rounded-br-[6px] px-4 py-2.5 leading-[1.7] text-ink break-words steer-bubble ${
               block.steerStatus === undefined ? 'bg-bubble-user' : 'steer-bubble-pending border-dashed'
             }`}
           >
-            {block.text}
+            <Markdown text={block.text} mode="static" variant="user" />
           </div>
           {block.steerStatus !== undefined ? (
             <span role="status" data-steer-line={block.steerStatus} className="mt-1 mr-1 flex items-center gap-1.5 text-[11.5px] leading-4 text-ink-soft">

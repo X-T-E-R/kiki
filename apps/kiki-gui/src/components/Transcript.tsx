@@ -207,7 +207,7 @@ import {
 } from './timeline/PromptOutcome';
 import { AdmissionLine, useAdmissionView } from './timeline/AdmissionLine';
 import { Markdown } from './Markdown';
-import { projectTextWithAnnotationMarks } from './markdown/annotationMarks';
+import { AgentRefResolutionProvider } from './AgentRefChip';
 import { RenderedImageScope, useRenderedImageTargets } from './markdown/renderedImages';
 import { MediaPart, MediaPartList, useActiveDraftKey, type MediaFailureKind } from './mediaParts';
 import { basenameOf, extractToolOutputMedia, toolResultMedia, unwrapFileLinkTarget, type MediaRef } from '@kiki/session-core/composer/media';
@@ -229,8 +229,7 @@ import {
 import { plainFailure } from './agent-panel/failureText';
 import { CopyButton } from './timeline/ContentCopyButton';
 import { MessageLinkContext, MessageRowActions, messageLinkHref, useMessageLink, useMessageRowTapActions } from './RowActions';
-import { AgentRefText, AgentRefResolutionProvider, useAgentRefResolution } from './AgentRefChip';
-import { ThreadRefText } from './ThreadRefChip';
+
 import {
   activityOutcomeLabels,
   canFaithfullyRetryUserBlock,
@@ -768,16 +767,21 @@ const UserMessage = memo(function UserMessage({
   const media = block.media ?? [];
   const agentRefs = useMemo(() => agentRefsOfBlock(block), [block]);
   const messageId = block.userMessageId ?? block.clientRequestId;
+  const userRefs = useMemo(
+    () => ({ agentReferences: agentRefs, messageId }),
+    [agentRefs, messageId],
+  );
   const projectBody = useCallback(
-    (segment: string) => (
-      <AgentRefText
+    (segment: string, annotations?: readonly TimelineAnnotation[]) => (
+      <Markdown
         text={segment}
-        references={agentRefs}
-        messageId={messageId}
-        projectSegment={(rest) => <ThreadRefText text={rest} projectSegment={projectUserText} />}
+        mode="static"
+        variant="user"
+        userRefs={userRefs}
+        annotationTargets={annotations}
       />
     ),
-    [agentRefs, messageId],
+    [userRefs],
   );
   const admission = useAdmissionView(block.promptId);
   const optimisticStatusLabel = block.optimisticStatus === 'offline'
@@ -919,7 +923,7 @@ const UserMessage = memo(function UserMessage({
               <div
                 key={segment.key}
                 data-steer-status={block.steerStatus}
-                className={`kiki-user-text max-w-[80%] rounded-[12px] rounded-br-[6px] px-4 py-2 whitespace-pre-wrap text-ink steer-bubble ${
+                className={`kiki-user-text max-w-[80%] rounded-[12px] rounded-br-[6px] px-4 py-2 text-ink steer-bubble ${
                   block.steerStatus === undefined
                     ? 'bg-bubble-user'
                     : 'steer-bubble-pending border-dashed'
@@ -947,7 +951,7 @@ const UserMessage = memo(function UserMessage({
       ) : textRange || promptTextRange || (bodyText.trim() === '' && !serverRemaining) ? null : (
         <div
           data-steer-status={block.steerStatus}
-          className={`kiki-user-text max-w-[80%] rounded-[12px] rounded-br-[6px] px-4 py-2 whitespace-pre-wrap text-ink steer-bubble ${
+          className={`kiki-user-text max-w-[80%] rounded-[12px] rounded-br-[6px] px-4 py-2 text-ink steer-bubble ${
             block.steerStatus === undefined
               ? 'bg-bubble-user'
               : 'steer-bubble-pending border-dashed'
@@ -965,9 +969,7 @@ const UserMessage = memo(function UserMessage({
                 : undefined
             }
           >
-            {effectiveAnnotations === undefined || effectiveAnnotations.length === 0
-              ? projectBody(bodyText)
-              : projectTextWithAnnotationMarks(bodyText, effectiveAnnotations, projectBody)}
+            {projectBody(bodyText, effectiveAnnotations)}
             {!clipped && serverRemaining ? (
               <span
                 data-content-continuation={isServerFailed ? 'error' : isServerLoading ? 'loading' : 'idle'}
@@ -1385,7 +1387,7 @@ const ThinkingMessage = memo(function ThinkingMessage({ block }: { block: Thinki
   useFindReveal(block.fragments?.map((fragment) => fragment.id) ?? block.id, open, setOpen);
   // deepseek-harness's ReasoningRow summary rule: while tokens are streaming
   // the collapsed line tracks the LATEST line; once settled it pins the first.
-  const summary = block.streaming ? latestLineOf(block.text) : firstLineOf(block.text);
+  const summary = plainInline(block.streaming ? latestLineOf(block.text) : firstLineOf(block.text));
   // Thinking is the one activity row set in italic: it is the agent's voice,
   // not an action it performed, so it reads adjacent to the prose while still
   // keeping the lane's glyph column and rhythm.
@@ -1404,10 +1406,10 @@ const ThinkingMessage = memo(function ThinkingMessage({ block }: { block: Thinki
       onToggle={() => { setOpen((value) => !value); }}
     >
       {open ? (
-        <div className="border-l border-hairline pl-3 text-[length:calc(var(--kiki-prose-font-size,15.5px)-1.5px)] leading-[1.6] whitespace-pre-wrap text-ink-soft italic">
+        <div className="kiki-thinking-md border-l border-hairline pl-3 text-[length:calc(var(--kiki-prose-font-size,15.5px)-1.5px)] leading-[1.6] text-ink-soft italic">
           {(block.fragments ?? [block]).map((fragment, index) => (
             <div key={fragment.id} data-block-id={fragment.id} className={index === 0 ? undefined : 'mt-3'}>
-              {fragment.text}
+              <Markdown text={fragment.text} mode={block.streaming ? 'streaming' : 'static'} variant="compact" />
               <ContentContinuation source={frameContentSource(fragment)} roots={MESSAGE_TEXT_ROOTS} label={t('transcript.thinking')} className="mt-1 not-italic" />
             </div>
           ))}

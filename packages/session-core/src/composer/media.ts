@@ -376,10 +376,69 @@ const WINDOWS_ROOTED_RE = /^\/[A-Za-z]:[\\/]/;
 const UNC_RE = /^\\\\/;
 const HOME_ABS_RE = /^~[\\/]/;
 const SCHEME_RE = /^[a-z][a-z\d+.-]*:/i;
-const EXTERNAL_SCHEME_RE = /^(?:https?|ftp|mailto|ms|app|blob|data|javascript|file):/i;
+const EXTERNAL_SCHEME_RE = /^(?:https?|ftp|ws|wss|mailto|tel|sms|ms|app|blob|data|javascript|about|urn|magnet|tg|weixin|vscode|cursor|ssh|kiki|kiki-relay|file):/i;
 /** Bare or ./ ../-prefixed relative tokens that look like files (have an extension). */
 const RELATIVE_FILE_RE = /^\.?\.?[\\/]|^(?:[^/\\]+[/\\])*[^/\\]+\.[A-Za-z0-9]{1,10}(?:$|[^A-Za-z0-9])/u;
-const FILE_EXTENSION_RE = /(?:^|[\\/])[^/\\\s.][^/\\\s]*\.[A-Za-z][A-Za-z0-9]{0,9}(?:$|[^A-Za-z0-9])/u;
+const FILE_EXTENSION_RE = /(?:^|[\\/])[^/\\\s.][^/\\\s]*\.[A-Za-z][A-Za-z0-9]{0,9}(?:$|[?#])/u;
+const IPV4_HOST_RE = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?::(\d{1,5}))?$/u;
+const IPV6_HOST_RE = /^\[[0-9a-fA-F:]+\](?::(\d{1,5}))?$/u;
+const LOCALHOST_HOST_RE = /^localhost(?::(\d{1,5}))?$/i;
+const WWW_HOST_RE = /^www\.[a-z\d](?:[a-z\d-]*[a-z\d])?(?:\.[a-z\d](?:[a-z\d-]*[a-z\d])?)+(?::(\d{1,5}))?$/i;
+const DNS_HOST_RE = /^([a-z\d](?:[a-z\d-]*[a-z\d])?(?:\.[a-z\d](?:[a-z\d-]*[a-z\d])?)+)(?::(\d{1,5}))?$/i;
+const CJK_PREFIXED_ASCII_RE = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+([A-Za-z0-9].*)$/u;
+
+/** Unambiguous web TLDs that do not collide with code identifiers or file extensions. */
+const CORE_WEB_TLDS = new Set([
+  'com', 'org', 'net', 'edu', 'gov', 'mil', 'int', 'io', 'ai', 'art',
+  'cn', 'uk', 'jp', 'de', 'fr', 'au', 'ca', 'eu', 'hk', 'tw', 'sg', 'kr',
+  'nl', 'se', 'ch', 'ru', 'br', 'gg', 'xyz', 'vip', 'icu',
+  'cloud', 'tech', 'online', 'site', 'biz', 'ly', 'arpa',
+]);
+
+/**
+ * Web TLDs that are common words or extensions when bare 2-label (`Kiki.app`, `api.docs`,
+ * `room.chat`, `agent.bot`), so require `/path`, `:port`, or `>= 3` host labels
+ * (`my.vercel.app`, `web.dev/learn`, `linux.do/t/123`).
+ */
+const SUBDOMAIN_OR_PATH_WEB_TLDS = new Set([
+  'dev', 'app', 'do', 'page', 'blog', 'shop', 'store', 'news', 'studio', 'design',
+  'network', 'digital', 'space', 'world', 'live', 'wiki', 'docs', 'chat', 'bot',
+  'codes', 'media', 'tools', 'systems', 'works', 'me', 'co', 'us', 'tv', 'fm', 'im',
+  'es', 'cz', 'fi', 'dk', 'be', 'nz', 'mx', 'vn',
+]);
+
+/**
+ * TLDs that frequently appear as file extensions or JS/TS property chains (`session.id`,
+ * `console.info`, `button.click`, `task.run`, `meson.build`, `config.local`, `env.example`,
+ * `rect.top`, `router.link`, `build.sh`, `app.pro`), so only treat as network hosts with
+ * `/path` or `:port`.
+ */
+const PATH_OR_PORT_ONLY_TLDS = new Set([
+  'sh', 'cc', 'to', 'so', 'in', 'pl', 'rs', 'is', 'it', 'at', 'no',
+  'id', 'info', 'click', 'run', 'build', 'link', 'top', 'pro',
+  'local', 'internal', 'lan', 'home', 'localhost', 'test', 'example', 'invalid',
+  'my', 'ph', 'th',
+]);
+
+const MACOS_APP_BUNDLE_RE = /^[^/]+\.app\/Contents(?:\/|$)/i;
+
+const LOCAL_NETWORK_TLDS = new Set(['local', 'internal', 'lan', 'home', 'arpa', 'localhost']);
+
+function isValidPort(portText: string | undefined): boolean {
+  if (portText === undefined) return true;
+  const port = Number(portText);
+  return Number.isSafeInteger(port) && port >= 1 && port <= 65535;
+}
+
+function canParseWebUrl(url: string): boolean {
+  if (typeof URL.canParse === 'function') return URL.canParse(url);
+  try {
+    new URL(url);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export interface FileReference {
   readonly path: string;
@@ -395,9 +454,96 @@ export interface FileReference {
 }
 
 function isExternalReferenceScheme(path: string): boolean {
-  if (!SCHEME_RE.test(path) || WINDOWS_ABS_RE.test(path)) return false;
+  if (WINDOWS_ABS_RE.test(path)) return false;
   if (/^file:\/\//i.test(path)) return false;
-  return path.includes('://') || EXTERNAL_SCHEME_RE.test(path);
+  if (path.includes('://')) return true;
+  if (!SCHEME_RE.test(path)) return false;
+  return EXTERNAL_SCHEME_RE.test(path);
+}
+
+/**
+ * True when an unrooted token names a web host (`www.example.com`, `havetml.com/f/...`,
+ * `app.devin.ai`, `localhost:5173`, `127.0.0.1:8080/index.html`, `bun.sh/docs`)
+ * rather than a workspace-relative file path. Explicit local roots (`./`, `../`,
+ * `/`, `~/`, `C:\`, `file://`) always return false.
+ */
+export function isNetworkHostTarget(raw: string): boolean {
+  const value = raw.trim();
+  if (
+    value === ''
+    || /\s/u.test(value)
+    || value.includes('\\')
+    || value.startsWith('./')
+    || value.startsWith('../')
+    || value.startsWith('/')
+    || value.startsWith('~/')
+    || WINDOWS_ABS_RE.test(value)
+    || /^file:\/\//i.test(value)
+    || isExternalReferenceScheme(value)
+  ) {
+    return false;
+  }
+  const sepIndex = value.search(/[/?#]/u);
+  const firstSegment = sepIndex === -1 ? value : value.slice(0, sepIndex);
+  if (firstSegment === '') return false;
+  const hasSlash = value.includes('/');
+
+  const localhostMatch = LOCALHOST_HOST_RE.exec(firstSegment);
+  if (localhostMatch !== null) {
+    return isValidPort(localhostMatch[1]) && canParseWebUrl(`http://${value}`);
+  }
+  const ipv4Match = IPV4_HOST_RE.exec(firstSegment);
+  if (ipv4Match !== null) {
+    return isValidPort(ipv4Match[1]) && canParseWebUrl(`http://${value}`);
+  }
+  const ipv6Match = IPV6_HOST_RE.exec(firstSegment);
+  if (ipv6Match !== null) {
+    return isValidPort(ipv6Match[1]) && canParseWebUrl(`http://${value}`);
+  }
+  const wwwMatch = WWW_HOST_RE.exec(firstSegment);
+  if (wwwMatch !== null) {
+    return isValidPort(wwwMatch[1]) && canParseWebUrl(`https://${value}`);
+  }
+  const dnsMatch = DNS_HOST_RE.exec(firstSegment);
+  if (dnsMatch === null || !isValidPort(dnsMatch[2])) return false;
+  if (MACOS_APP_BUNDLE_RE.test(value)) return false;
+  const host = dnsMatch[1]!.toLowerCase();
+  const port = dnsMatch[2];
+  const labels = host.split('.');
+  const labelCount = labels.length;
+  const tld = labels[labelCount - 1]!;
+  if (CORE_WEB_TLDS.has(tld)) {
+    return canParseWebUrl(`https://${value}`);
+  }
+  if (SUBDOMAIN_OR_PATH_WEB_TLDS.has(tld) && (hasSlash || port !== undefined || labelCount >= 3)) {
+    return canParseWebUrl(`https://${value}`);
+  }
+  if (PATH_OR_PORT_ONLY_TLDS.has(tld) && (hasSlash || port !== undefined)) {
+    return canParseWebUrl(`${LOCAL_NETWORK_TLDS.has(tld) ? 'http' : 'https'}://${value}`);
+  }
+  if (port !== undefined && hasSlash) {
+    return canParseWebUrl(`http://${value}`);
+  }
+  return false;
+}
+
+/** Normalize a bare network host target (`www.example.com`, `localhost:5173`) to an absolute http(s) URL. */
+export function normalizeNetworkHostHref(raw: string): string {
+  const value = raw.trim();
+  if (value === '' || isExternalReferenceScheme(value)) return value;
+  const sepIndex = value.search(/[/?#]/u);
+  const firstSegment = sepIndex === -1 ? value : value.slice(0, sepIndex);
+  if (
+    LOCALHOST_HOST_RE.test(firstSegment)
+    || IPV4_HOST_RE.test(firstSegment)
+    || IPV6_HOST_RE.test(firstSegment)
+  ) {
+    return `http://${value}`;
+  }
+  const hostOnly = firstSegment.replace(/:\d{1,5}$/u, '').toLowerCase();
+  const dot = hostOnly.lastIndexOf('.');
+  const tld = dot >= 0 ? hostOnly.slice(dot + 1) : '';
+  return LOCAL_NETWORK_TLDS.has(tld) ? `http://${value}` : `https://${value}`;
 }
 
 function isFileLookingPath(path: string): boolean {
@@ -449,7 +595,7 @@ function positionReference(
 }
 
 function splitFilePosition(value: string): FileReference {
-  if (isExternalReferenceScheme(value)) return { path: value };
+  if (isExternalReferenceScheme(value) || isNetworkHostTarget(value)) return { path: value };
   const colonPosition = /^(.*?):(\d+)(?::(\d+))?$/u.exec(value);
   if (colonPosition !== null && isFileLookingPath(colonPosition[1]!)) {
     return positionReference(colonPosition[1]!, colonPosition[2]!, colonPosition[3]);
@@ -485,9 +631,10 @@ export const FILE_TEXT_REFERENCE_SENTINEL = '/__kiki-reference/';
 
 /** True when a markdown link target names a local file (any platform form). */
 export function isLocalFileLinkTarget(url: string): boolean {
+  if (isExternalReferenceScheme(url) || isNetworkHostTarget(url)) return false;
   const path = splitFilePosition(url).path;
   if (/^file:\/\//i.test(path)) return true;
-  if (isExternalReferenceScheme(path)) return false;
+  if (isExternalReferenceScheme(path) || isNetworkHostTarget(path)) return false;
   if (WINDOWS_ABS_RE.test(path) || UNC_RE.test(path) || /^\/[A-Za-z]:[\\/]/.test(path) || HOME_ABS_RE.test(path)) return true;
   if (path.startsWith('/')) return false; // posix absolute passes sanitize untouched
   return RELATIVE_FILE_RE.test(path);
@@ -511,7 +658,7 @@ export function unwrapFileLinkTarget(href: string): string | undefined {
   }
 }
 
-const APP_ROUTE_PREFIXES = ['/new', '/s', '/r', '/rooms', '/board', '/cron', '/memory', '/activity', '/personas', '/settings', '/usage', '/capabilities', '/spaces'];
+const APP_ROUTE_PREFIXES = ['/new', '/s', '/r', '/rooms', '/board', '/cron', '/memory', '/activity', '/personas', '/settings', '/usage', '/capabilities', '/spaces', '/p', '/h'];
 
 /** Href targets react-router should keep handling (app routes, not files). */
 export function isAppRouteHref(href: string): boolean {
@@ -590,7 +737,16 @@ export function resolveHostPath(path: string, cwd?: string): string {
  */
 export function resolveFileReference(href: string, cwd: string | undefined, literalPath = false): FileReference | undefined {
   const value = href.trim();
-  if (value === '' || value.startsWith('#') || value.startsWith('//') || isAppRouteHref(value)) return undefined;
+  if (
+    value === ''
+    || value.startsWith('#')
+    || value.startsWith('//')
+    || isAppRouteHref(value)
+    || isExternalReferenceScheme(value)
+    || isNetworkHostTarget(value)
+  ) {
+    return undefined;
+  }
   // Split before URL decoding: %3A and %23 can name literal filename characters.
   let reference = splitFilePosition(value);
   let path = reference.path;
@@ -599,7 +755,7 @@ export function resolveFileReference(href: string, cwd: string | undefined, lite
     path = fileUrl.path;
     if (fileUrl.suffix !== '') reference = splitFilePosition(`${path}${fileUrl.suffix}`);
   }
-  if (isExternalReferenceScheme(path)) return undefined;
+  if (isExternalReferenceScheme(path) || isNetworkHostTarget(path)) return undefined;
   if (fileUrl === undefined && !literalPath) path = decodeReferencePart(path);
   // Only the explicit slash + drive-root form is Windows, not arbitrary POSIX paths.
   if (/^\/[A-Za-z]:[\\/]/.test(path)) path = path.slice(1);
@@ -639,9 +795,13 @@ function trimReferencePunctuation(value: string): { readonly start: number; read
 function isScannableFileReference(target: string): boolean {
   if (target === '' || target.startsWith('-') || target.includes('@') || target.includes('=')) return false;
   if (target.startsWith('//') || target.startsWith('/') && !WINDOWS_ABS_RE.test(target) && !WINDOWS_ROOTED_RE.test(target)) return false;
-  if (isExternalReferenceScheme(target)) return false;
+  if (isExternalReferenceScheme(target) || isNetworkHostTarget(target)) return false;
+  const cjkPrefixed = CJK_PREFIXED_ASCII_RE.exec(target);
+  if (cjkPrefixed !== null && (isExternalReferenceScheme(cjkPrefixed[1]!) || isNetworkHostTarget(cjkPrefixed[1]!))) {
+    return false;
+  }
   const path = splitFilePosition(target).path;
-  if (isExternalReferenceScheme(path)) return false;
+  if (isExternalReferenceScheme(path) || isNetworkHostTarget(path)) return false;
   return FILE_EXTENSION_RE.test(path);
 }
 
@@ -654,7 +814,7 @@ export function findFileReferences(text: string): readonly { start: number; end:
   const references: Array<{ start: number; end: number; target: string }> = [];
   const codeSpans = codeSpanRanges(text);
   let codeSpanIndex = 0;
-  const tokens = /[^\s<>"'()`\u005B\u005D{},;!?]+/gu;
+  const tokens = /[^\s<>"'()`\u005B\u005D{},;!?，。；：！？、（）【】「」『』〈〉《》“”‘’]+/gu;
   for (const token of text.matchAll(tokens)) {
     const tokenStart = token.index ?? 0;
     const tokenText = token[0];

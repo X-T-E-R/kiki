@@ -2165,6 +2165,19 @@ input[data-add-search]:focus-visible {
   color: var(--color-selected-ink);
   text-decoration-color: var(--color-selected-ink);
 }
+.kiki-md a[data-thread-ref-chip],
+.kiki-md a[data-room-ref-chip],
+.kiki-md a[data-internal-link] {
+  text-decoration: none;
+}
+@media (pointer: coarse) {
+  .kiki-md a[data-thread-ref-chip],
+  .kiki-md a[data-room-ref-chip],
+  .kiki-md a[data-internal-link] {
+    padding-block: 0;
+    margin-block: 0;
+  }
+}
 .kiki-md img {
   max-width: 100%;
   height: auto;
