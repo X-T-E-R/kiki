@@ -1,7 +1,7 @@
 import { setInterval, clearInterval } from 'node:timers';
 import { serialize } from 'node:v8';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { PluginIsolationPoolService } from '../../../src/app/cordisRuntime/pluginIsolationPoolService';
 
@@ -16,12 +16,13 @@ afterEach(async () => {
 function makePool(
   budget: ConstructorParameters<typeof PluginIsolationPoolService>[0] = {},
   entry?: URL,
+  idleTimeoutMs?: number,
 ) {
   const pool = new PluginIsolationPoolService({
     callTimeoutMs: 30_000,
     oldSpaceMb: 128,
     ...budget,
-  }, entry);
+  }, entry, idleTimeoutMs);
   pools.push(pool);
   return pool;
 }
@@ -140,4 +141,23 @@ describe('plugin isolation worker pool', () => {
       })).rejects.toMatchObject({ code: 'stale_result' });
     },
   );
+
+  it('retires idle plugin isolation slots after idleTimeoutMs and spawns a fresh worker on next invoke', async () => {
+    const pool = makePool({ maxWorkers: 1, maxActiveRequests: 1 }, undefined, 60);
+    const registration = await register(pool, 'idle-plugin');
+    const first = await invoke<{ value: string }, { payload: { value: string }; threadId: number }>(
+      pool, 'idle-plugin', registration.generation, 'echo', { value: 'first' },
+    );
+
+    const slots = (pool as unknown as { slots: Array<{ worker?: unknown }> }).slots;
+    await vi.waitFor(() => {
+      expect(slots.every((slot) => slot.worker === undefined)).toBe(true);
+    }, { timeout: 2_000 });
+
+    const second = await invoke<{ value: string }, { payload: { value: string }; threadId: number }>(
+      pool, 'idle-plugin', registration.generation, 'echo', { value: 'second' },
+    );
+    expect(second.value.payload).toEqual({ value: 'second' });
+    expect(second.value.threadId).not.toBe(first.value.threadId);
+  }, 30_000);
 });

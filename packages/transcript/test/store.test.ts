@@ -1722,4 +1722,69 @@ describe('TranscriptStore', () => {
     const finalFrame = finalTurn?.kind === 'turn' ? finalTurn.steps[stepCount]?.frames[0] : undefined;
     expect(finalFrame?.kind === 'text' ? finalFrame.text : '').toBe('abc');
   });
+
+  it('does not alias WeakMap step or item index caches across a reused snapshot after batch append', () => {
+    const snapshotA = {
+      items: [
+        {
+          kind: 'turn' as const,
+          turnId: 't0',
+          ordinal: 0,
+          state: 'running' as const,
+          origin: { kind: 'user' as const },
+          prompt: 'initial',
+          steps: Array.from({ length: 5 }, (_, ordinal) => ({
+            kind: 'step' as const,
+            stepId: `t0.${ordinal}`,
+            turnId: 't0',
+            ordinal,
+            state: 'completed' as const,
+            frames: [],
+          })),
+        },
+        {
+          kind: 'turn' as const,
+          turnId: 't1',
+          ordinal: 1,
+          state: 'running' as const,
+          origin: { kind: 'user' as const },
+          prompt: 'second',
+          steps: [],
+        },
+      ],
+      tasks: [],
+      interactions: [],
+      attachments: [],
+      todos: [],
+      prompts: [],
+      meta: {},
+    };
+
+    const seed = new AgentTranscript('main');
+    seed.apply([
+      { op: 'reset', agentId: 'main', snapshot: snapshotA },
+      { op: 'step.upsert', turnId: 't0', step: { kind: 'step', stepId: 't0.0', turnId: 't0', ordinal: 0, state: 'completed' } },
+      { op: 'turn.upsert', turn: { kind: 'turn', turnId: 't0', ordinal: 0, state: 'running', origin: { kind: 'user' }, prompt: 'initial' } },
+    ]);
+
+    const tx1 = new AgentTranscript('main');
+    tx1.apply([{ op: 'reset', agentId: 'main', snapshot: snapshotA }]);
+    tx1.apply([
+      { op: 'step.upsert', turnId: 't0', step: { kind: 'step', stepId: 't0.4', turnId: 't0', ordinal: 4, state: 'completed', finishReason: 'stop' } },
+      { op: 'step.upsert', turnId: 't0', step: { kind: 'step', stepId: 't0.5', turnId: 't0', ordinal: 5, state: 'running' } },
+      { op: 'turn.upsert', turn: { kind: 'turn', turnId: 't1', ordinal: 1, state: 'completed', origin: { kind: 'user' }, prompt: 'second' } },
+      { op: 'turn.upsert', turn: { kind: 'turn', turnId: 't2', ordinal: 2, state: 'running', origin: { kind: 'user' }, prompt: 'third' } },
+    ]);
+
+    const tx2 = new AgentTranscript('main');
+    tx2.apply([{ op: 'reset', agentId: 'main', snapshot: snapshotA }]);
+    tx2.apply([
+      { op: 'step.upsert', turnId: 't0', step: { kind: 'step', stepId: 't0.5', turnId: 't0', ordinal: 5, state: 'running' } },
+      { op: 'turn.upsert', turn: { kind: 'turn', turnId: 't2', ordinal: 2, state: 'running', origin: { kind: 'user' }, prompt: 'third' } },
+    ]);
+
+    const t0 = tx2.getTurn('t0');
+    expect(t0?.steps.map((step) => step.stepId)).toEqual(['t0.0', 't0.1', 't0.2', 't0.3', 't0.4', 't0.5']);
+    expect(tx2.getItems().filter((item) => item.kind === 'turn').map((item) => item.turnId)).toEqual(['t0', 't1', 't2']);
+  });
 });

@@ -1,6 +1,6 @@
 import { registerConfigSection, registerFlagDefinition } from '@kiki/agent-core-v2';
 import { z } from 'zod';
-import { RESOURCE_DEFAULTS } from '@kiki/agent-core-v2/_base/node/resourceDefaults';
+import { isSharedPointerCage, RESOURCE_DEFAULTS } from '@kiki/agent-core-v2/_base/node/resourceDefaults';
 
 export const TRANSCRIPT_MEMORY_SECTION = 'transcriptMemory';
 export const TRANSCRIPT_RESIDENT_WINDOW_FLAG_ID = 'transcript_resident_window';
@@ -15,10 +15,17 @@ export const TranscriptMemoryConfigSchema = z
 
 export type TranscriptMemoryConfig = z.infer<typeof TranscriptMemoryConfigSchema>;
 
+export const SHARED_POINTER_CAGE_DETAIL_CACHE_BYTES = 32 * 1024 * 1024;
+
+export function defaultDetailCacheBudgetBytes(sharedCage: boolean = isSharedPointerCage()): number {
+  const base = RESOURCE_DEFAULTS.workerHeapMb * 1024 * 1024;
+  return sharedCage ? Math.min(base, SHARED_POINTER_CAGE_DETAIL_CACHE_BYTES) : base;
+}
+
 export const DEFAULT_TRANSCRIPT_MEMORY_CONFIG: Required<TranscriptMemoryConfig> = {
   tailTurns: 20,
   maxAgentBytes: 16 << 20,
-  maxDetailCacheBytes: RESOURCE_DEFAULTS.workerHeapMb * 1024 * 1024,
+  maxDetailCacheBytes: defaultDetailCacheBudgetBytes(),
 };
 
 registerConfigSection(TRANSCRIPT_MEMORY_SECTION, TranscriptMemoryConfigSchema, {

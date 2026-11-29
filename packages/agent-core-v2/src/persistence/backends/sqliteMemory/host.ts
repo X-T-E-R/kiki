@@ -1,5 +1,5 @@
 import { Worker } from 'node:worker_threads';
-import { RESOURCE_DEFAULTS } from '#/_base/node/resourceDefaults';
+import { RESOURCE_DEFAULTS, workerResourceLimits } from '#/_base/node/resourceDefaults';
 import { closeWorkerWithTimeout, WORKER_CLOSE_TIMEOUT_MS } from '#/_base/node/workerClose';
 import { resolveWorkerEntry } from '#/_base/node/workerEntry';
 import { memoryWorkerEntry, type MemoryOperation, type MemoryRequest, type MemoryResponse } from './protocol';
@@ -28,7 +28,7 @@ export class MemoryWorker {
       configuredEntry: memoryWorkerEntry(),
       unavailableMessage: 'Memory SQLite worker asset is unavailable',
     });
-    this.worker = new Worker(entry, { name: 'kiki-memory', workerData: { database }, execArgv: entry.pathname.endsWith('.ts') ? ['--experimental-transform-types', '--disable-warning=ExperimentalWarning'] : [], resourceLimits: { maxOldGenerationSizeMb: RESOURCE_DEFAULTS.workerHeapMb } });
+    this.worker = new Worker(entry, { name: 'kiki-memory', workerData: { database }, execArgv: entry.pathname.endsWith('.ts') ? ['--experimental-transform-types', '--disable-warning=ExperimentalWarning'] : [], resourceLimits: workerResourceLimits(RESOURCE_DEFAULTS.workerHeapMb) });
     this.worker.unref();
     this.exited = new Promise((resolve) => { this.worker.once('exit', () => { resolve(); }); });
     this.worker.on('message', (response: MemoryResponse) => {

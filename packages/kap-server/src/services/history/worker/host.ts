@@ -1,5 +1,5 @@
 import { Worker } from 'node:worker_threads';
-import { RESOURCE_DEFAULTS } from '@kiki/agent-core-v2/_base/node/resourceDefaults';
+import { isSharedPointerCage, RESOURCE_DEFAULTS, SHARED_POINTER_CAGE_WORKER_IDLE_MS, workerResourceLimits } from '@kiki/agent-core-v2/_base/node/resourceDefaults';
 import { resolveWorkerEntry } from '@kiki/agent-core-v2/_base/node/workerEntry';
 import { abortable } from '@kiki/agent-core-v2/_base/utils/abort';
 import { trackReaderWorkerThread } from '@kiki/agent-core-v2/persistence/backends/node-fs/fileLock';
@@ -25,10 +25,15 @@ export class HistoryNavigationWorker {
   private closing?: Promise<void>;
   private exited?: Promise<void>;
   private retiring?: Promise<void>;
+  private idleTimer?: ReturnType<typeof setTimeout>;
   report?: NavigationReport;
   retainedBodyChars = 0;
 
-  constructor(private readonly database: string, private readonly transcript: TranscriptService) {}
+  constructor(
+    private readonly database: string,
+    private readonly transcript: TranscriptService,
+    private readonly idleTimeoutMs: number = isSharedPointerCage() ? SHARED_POINTER_CAGE_WORKER_IDLE_MS : 0,
+  ) {}
 
   get isRunning(): boolean { return this.worker !== undefined; }
 
@@ -83,7 +88,7 @@ export class HistoryNavigationWorker {
       unavailableMessage: 'History navigation worker asset is unavailable',
     });
     const worker = new Worker(entry, { name: 'kiki-history-navigation', workerData: { database: this.database },
-      execArgv: [], resourceLimits: { maxOldGenerationSizeMb: RESOURCE_DEFAULTS.workerHeapMb } });
+      execArgv: [], resourceLimits: workerResourceLimits(RESOURCE_DEFAULTS.workerHeapMb) });
     trackReaderWorkerThread(worker);
     this.worker = worker;
     this.exited = new Promise(resolve => worker.once('exit', () => resolve()));
@@ -122,10 +127,78 @@ export class HistoryNavigationWorker {
     catch (error) { this.retire(worker, error, true); }
   }
 
+  private clearIdleTimer(): void {
+    if (this.idleTimer !== undefined) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+    }
+  }
+
+  private armIdleTimer(): void {
+    if (
+      this.idleTimeoutMs <= 0 ||
+      this.idleTimer !== undefined ||
+      this.closing !== undefined ||
+      this.retiring !== undefined ||
+      this.active !== undefined ||
+      this.waiting.length > 0 ||
+      this.worker === undefined
+    ) {
+      return;
+    }
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined;
+      this.retireIdle();
+    }, this.idleTimeoutMs);
+    this.idleTimer.unref?.();
+  }
+
+  private retireIdle(): void {
+    if (
+      this.closing !== undefined ||
+      this.retiring !== undefined ||
+      this.active !== undefined ||
+      this.waiting.length > 0 ||
+      this.worker === undefined
+    ) {
+      return;
+    }
+    const worker = this.worker;
+    const exited = this.exited!;
+    this.worker = undefined;
+    this.report = undefined;
+    this.retainedBodyChars = 0;
+    const forceTimer = setTimeout(() => { void worker.terminate(); }, 5000);
+    forceTimer.unref?.();
+    const request: NavigationRequest = {
+      id: ++this.serial,
+      method: 'close',
+      args: [],
+      cancellation: new SharedArrayBuffer(4),
+      detailBudget: 0,
+    };
+    try {
+      worker.ref();
+      worker.postMessage(request);
+    } catch {
+      void worker.terminate();
+    }
+    this.retiring = exited.finally(() => {
+      clearTimeout(forceTimer);
+      this.retiring = undefined;
+      this.pump();
+    });
+  }
+
   private pump(): void {
     if (this.active !== undefined || this.retiring !== undefined) return;
     const pending = this.waiting.shift();
-    if (pending === undefined) { this.worker?.unref(); return; }
+    if (pending === undefined) {
+      this.worker?.unref();
+      this.armIdleTimer();
+      return;
+    }
+    this.clearIdleTimer();
     this.active = pending;
     void this.dispatch(pending);
   }
@@ -152,6 +225,7 @@ export class HistoryNavigationWorker {
 
   private retire(worker: Worker, error: unknown, terminate: boolean): void {
     if (this.worker !== worker) return;
+    this.clearIdleTimer();
     this.worker = undefined;
     this.report = undefined;
     this.retainedBodyChars = 0;
@@ -165,6 +239,7 @@ export class HistoryNavigationWorker {
   }
 
   close(): Promise<void> {
+    this.clearIdleTimer();
     if (this.closing !== undefined) return this.closing;
     const reason = new Error('history navigation worker closed');
     for (const pending of this.waiting.slice()) pending.controller.abort(reason);

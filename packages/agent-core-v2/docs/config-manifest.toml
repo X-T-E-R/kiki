@@ -1155,7 +1155,7 @@ voice_mode = "none"
 # ##########################################################################
 
 [session_residency]
-idle_ttl_ms = 600000
+# idle_ttl_ms: integer (adaptive default: 600000 ms (180000 ms inside a 4 GiB shared V8 pointer cage))
 # max_live_sessions: integer (adaptive default: max(16, floor(totalmem / 128 MiB)), bounded to <= 24 inside a 4 GiB shared V8 pointer cage)
 min_idle_ms = 60000
 sweep_interval_ms = 30000

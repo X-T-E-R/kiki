@@ -67,8 +67,8 @@ describe('DaemonSupervisor', () => {
   it('computes Electron 4GiB-cage-safe heap sizing policy and injects ELECTRON_RUN_AS_NODE + KIKI_INJECTED_HEAP_OPTION without leaking redirect guard', () => {
     expect(computeDaemonHeapMb(4 * 1024 * 1024 * 1024)).toBe(1536);
     expect(computeDaemonHeapMb(8 * 1024 * 1024 * 1024)).toBe(2048);
-    expect(computeDaemonHeapMb(16 * 1024 * 1024 * 1024)).toBe(2560);
-    expect(computeDaemonHeapMb(64 * 1024 * 1024 * 1024)).toBe(2560);
+    expect(computeDaemonHeapMb(16 * 1024 * 1024 * 1024)).toBe(2048);
+    expect(computeDaemonHeapMb(64 * 1024 * 1024 * 1024)).toBe(2048);
     expect(buildDaemonNodeOptions('--max_old_space_size=2048', 64 * 1024 * 1024 * 1024)).toEqual({
       nodeOptions: '--max_old_space_size=2048',
       injectedHeapOption: '',
@@ -98,8 +98,8 @@ describe('DaemonSupervisor', () => {
       injectedHeapOption: '',
     });
     expect(resolveDaemonHeapCliArg('', 64 * 1024 * 1024 * 1024)).toEqual({
-      cliHeapArg: '--max-old-space-size=2560',
-      injectedHeapOption: '--max-old-space-size=2560',
+      cliHeapArg: '--max-old-space-size=2048',
+      injectedHeapOption: '--max-old-space-size=2048',
     });
 
     const env = buildDaemonSpawnEnv(
@@ -119,8 +119,8 @@ describe('DaemonSupervisor', () => {
     expect(env['ELECTRON_RUN_AS_NODE']).toBe('1');
     expect(env['KIKI_DESKTOP_BUNDLED']).toBe('1');
     expect(env['KIKI_NO_RELEASE_REDIRECT']).toBeUndefined();
-    expect(env['NODE_OPTIONS']).toBe('--trace-warnings --max-old-space-size=2560');
-    expect(env['KIKI_INJECTED_HEAP_OPTION']).toBe('--max-old-space-size=2560');
+    expect(env['NODE_OPTIONS']).toBe('--trace-warnings --max-old-space-size=2048');
+    expect(env['KIKI_INJECTED_HEAP_OPTION']).toBe('--max-old-space-size=2048');
   });
 
   it('spawns detached ELECTRON_RUN_AS_NODE daemon, unrefs on ready, and survives window close (detachDesktop)', async () => {
@@ -1003,5 +1003,56 @@ describe('DaemonSupervisor', () => {
       activeLeases: 3,
     });
     expect((hotFleet[0] as unknown as Record<string, unknown>)['secretToken']).toBeUndefined();
+  });
+
+  it('logs daemon exit code, unsigned 32-bit NTSTATUS hex, signal, and intentionality to desktop-backend.log', async () => {
+    const home = makeTempHome();
+    const child = new FakeDaemonChild(53448);
+    const supervisor = new DaemonSupervisor(
+      {
+        electronBinary: '/opt/kiki/kiki-desktop',
+        serverEntry: '/opt/kiki/server-entry.mjs',
+        homeDir: home,
+      },
+      {
+        isPidAlive: (pid) => pid === 53448,
+        openLogFd: (h) => ({ path: join(h, 'logs', 'desktop-backend.log'), fd: -1 }),
+        closeFd: () => undefined,
+        autoRecoverManagedExit: false,
+        spawnFn: () => {
+          mkdirSync(join(home, 'server', 'instances'), { recursive: true });
+          writeFileSync(join(home, 'server.local-owner'), 'tok-crash');
+          writeFileSync(
+            join(home, 'server', 'instances', 'srv-crash.json'),
+            JSON.stringify({ server_id: 'srv-crash', pid: 53448, port: 44123, started_at: 1000 }),
+          );
+          return child;
+        },
+        fetchFn: async (input) => {
+          const url = new URL(requestUrlString(input));
+          if (url.port === '44123' && url.pathname === '/api/meta') {
+            return jsonResponse({ code: 0, data: { server_id: 'srv-crash', home_id: 'main', desktop_managed: true } });
+          }
+          return jsonResponse({ code: 1 }, 404);
+        },
+        pollIntervalMs: 10,
+      },
+    );
+
+    await supervisor.discoverConnection();
+    child.emit('exit', -2147483645, null);
+
+    const logContent = readFileSync(join(home, 'logs', 'desktop-backend.log'), 'utf8').trim();
+    const record = JSON.parse(logContent) as Record<string, unknown>;
+    expect(record).toMatchObject({
+      source: 'desktop-supervisor',
+      event: 'daemon_exit',
+      serverId: 'srv-crash',
+      pid: 53448,
+      code: -2147483645,
+      codeHex: '0x80000003',
+      signal: null,
+      intentional: false,
+    });
   });
 });

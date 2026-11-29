@@ -3,7 +3,7 @@ import { pathToFileURL } from 'node:url';
 import { deserialize, serialize } from 'node:v8';
 import { Worker } from 'node:worker_threads';
 
-import { RESOURCE_DEFAULTS } from '#/_base/node/resourceDefaults';
+import { isSharedPointerCage, RESOURCE_DEFAULTS, SHARED_POINTER_CAGE_WORKER_IDLE_MS, workerResourceLimits } from '#/_base/node/resourceDefaults';
 import { resolveWorkerEntry } from '#/_base/node/workerEntry';
 import type {
   IPluginIsolationPoolService, IsolatedPluginInvocation, IsolatedPluginResult, PluginIsolationBudget,
@@ -41,6 +41,7 @@ interface Slot {
   worker?: Worker;
   active?: Pending;
   retiring?: Promise<void>;
+  idleTimer?: ReturnType<typeof setTimeout>;
 }
 
 let workerAsset: URL | undefined;
@@ -69,6 +70,7 @@ export class PluginIsolationPoolService implements IPluginIsolationPoolService {
       'plugin-isolation-worker.mjs',
       { unavailableMessage: 'Plugin isolation worker asset is unavailable' },
     ),
+    private readonly idleTimeoutMs: number = isSharedPointerCage() ? SHARED_POINTER_CAGE_WORKER_IDLE_MS : 0,
   ) {
     const maxWorkers = Math.max(1, Math.min(availableParallelism() - 1, budget.maxWorkers ?? RESOURCE_DEFAULTS.cpuWorkers));
     this.budget = Object.freeze({
@@ -152,6 +154,7 @@ export class PluginIsolationPoolService implements IPluginIsolationPoolService {
       }
       this.queue.splice(index, 1);
       this.queuedBytes -= pending.bytes.byteLength;
+      this.clearIdleTimer(slot);
       slot.registration = pending.registration;
       slot.active = pending;
       try {
@@ -169,7 +172,7 @@ export class PluginIsolationPoolService implements IPluginIsolationPoolService {
   private spawn(slot: Slot, registration: Registration): Worker {
     const worker = new Worker(this.entry, {
       name: `kiki-plugin:${registration.pluginId}`, execArgv: [],
-      resourceLimits: { maxOldGenerationSizeMb: this.budget.oldSpaceMb },
+      resourceLimits: workerResourceLimits(this.budget.oldSpaceMb),
       workerData: { entryUrl: registration.entryUrl, settings: registration.settings, maxPayloadBytes: this.budget.maxPayloadBytes, oldSpaceMb: this.budget.oldSpaceMb } satisfies IsolationWorkerData,
     });
     slot.worker = worker;
@@ -196,6 +199,9 @@ export class PluginIsolationPoolService implements IPluginIsolationPoolService {
       else this.settle(pending, new PluginIsolationError('plugin_error', response.message));
       worker.unref();
       this.pump();
+      if (slot.worker === worker && !slot.active && !slot.retiring) {
+        this.armIdleTimer(slot);
+      }
     });
     const fail = (error: unknown) => {
       if (slot.worker !== worker || slot.retiring) return;
@@ -230,7 +236,35 @@ export class PluginIsolationPoolService implements IPluginIsolationPoolService {
     else pending.resolve(result!);
   }
 
+  private clearIdleTimer(slot: Slot): void {
+    if (slot.idleTimer !== undefined) {
+      clearTimeout(slot.idleTimer);
+      slot.idleTimer = undefined;
+    }
+  }
+
+  private armIdleTimer(slot: Slot): void {
+    if (
+      this.idleTimeoutMs <= 0 ||
+      this.closing !== undefined ||
+      slot.idleTimer !== undefined ||
+      slot.active !== undefined ||
+      slot.retiring !== undefined ||
+      slot.worker === undefined
+    ) {
+      return;
+    }
+    slot.idleTimer = setTimeout(() => {
+      slot.idleTimer = undefined;
+      if (this.closing === undefined && slot.active === undefined && slot.retiring === undefined && slot.worker !== undefined) {
+        void this.retire(slot);
+      }
+    }, this.idleTimeoutMs);
+    slot.idleTimer.unref?.();
+  }
+
   private retire(slot: Slot): Promise<void> {
+    this.clearIdleTimer(slot);
     if (slot.retiring) return slot.retiring;
     const worker = slot.worker;
     slot.worker = undefined;

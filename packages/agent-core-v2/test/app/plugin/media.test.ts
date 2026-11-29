@@ -676,6 +676,49 @@ describe('media provider persisted vertical slice', () => {
     await target.app.accessor.get(IPluginSettingsService).update({ pluginId: 'kiki-media', values: { default3dProvider: 'kiki-media/deleted-3d' } });
     await expect(service.start({ request_id: 'mesh-default-stale', request: { kind: '3d', prompt: 'stale default' } }, owner)).rejects.toThrow('kiki-media/deleted-3d');
   }, 20_000);
+
+  it('settles invalid poll outcome schema as terminal provider_contract_error without retrying', async () => {
+    const target = host();
+    const badDir = path.join(root, 'bad-poll-plugin');
+    await mkdir(badDir, { recursive: true });
+    const countFile = path.join(badDir, 'poll-count.txt');
+    await writeFile(path.join(badDir, 'kimi.plugin.json'), JSON.stringify({
+      name: 'bad-poll-media',
+      version: '0.1.0',
+      'x-kiki': {
+        engines: { kiki: '>=0.4.0' },
+        entry: './entry.mjs',
+        permissions: { fs: 'outside' },
+        mediaProviders: [{ schemaVersion: 1, id: 'broken', kinds: ['video'], label: 'Broken Poll Provider', resumeVersion: 1 }],
+      },
+    }));
+    await writeFile(path.join(badDir, 'entry.mjs'), [
+      "import { appendFile } from 'node:fs/promises';",
+      "export function register(api) {",
+      "  api.registerMediaProvider({ schemaVersion: 1, id: 'broken', kinds: ['video'], label: 'Broken Poll Provider', resumeVersion: 1 }, {",
+      "    async describe() { return { models: [{ id: 'broken-v1', kind: 'video' }] }; },",
+      "    async submit() {",
+      "      return { state: 'pending', phase: 'generation', handle: { version: 1, data: { id: 'bad-handle' } }, retryAfterMs: 100 };",
+      "    },",
+      "    async poll() {",
+      `      await appendFile(${JSON.stringify(countFile)}, 'poll\\n');`,
+      "      return { state: 'complete', artifacts: 'not-an-array' };",
+      "    },",
+      "  });",
+      "}",
+    ].join('\n'));
+    await install(target, badDir);
+
+    const service = target.app.accessor.get(IPluginMediaService);
+    const started = await service.start({ request_id: 'bad-poll-1', provider: 'bad-poll-media/broken', request: { kind: 'video', prompt: 'broken poll' } }, owner);
+    const settled = await service.run(started.job_id);
+
+    expect(settled.state).toBe('failed');
+    expect(settled.can_resume).toBe(false);
+    expect(settled.error?.code).toBe('provider_contract_error');
+    expect(settled.error?.submission).toBe('accepted');
+    expect((await readFile(countFile, 'utf8')).trim().split('\n')).toEqual(['poll']);
+  }, 20_000);
 });
 
 describe('managed sources carry the package\'s own field text', () => {

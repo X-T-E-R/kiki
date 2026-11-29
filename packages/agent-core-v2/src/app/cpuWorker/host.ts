@@ -2,7 +2,7 @@ import { availableParallelism } from 'node:os';
 import { Worker, type Transferable } from 'node:worker_threads';
 import type { CpuRequest, CpuResponse } from './protocol';
 import { fromErrorPayload } from '#/_base/errors/serialize';
-import { isSharedPointerCage, RESOURCE_DEFAULTS } from '#/_base/node/resourceDefaults';
+import { isSharedPointerCage, RESOURCE_DEFAULTS, SHARED_POINTER_CAGE_WORKER_IDLE_MS, workerResourceLimits } from '#/_base/node/resourceDefaults';
 
 const DEFAULT_IDLE_TIMEOUT_MS = 60_000;
 const HARD_TERMINATE_GRACE_MS = 5_000;
@@ -112,7 +112,10 @@ export class CpuWorkerPool {
     this.maxQueuedBytes = positiveInteger(options.maxQueuedBytes ?? RESOURCE_DEFAULTS.cpuQueuedBytes, 'maxQueuedBytes');
     this.maxDetachedDraining = Math.max(2, this.size * 2);
     this.timeoutMs = positiveInteger(options.timeoutMs ?? 30_000, 'timeoutMs');
-    this.idleTimeoutMs = positiveInteger(options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS, 'idleTimeoutMs');
+    this.idleTimeoutMs = positiveInteger(
+      options.idleTimeoutMs ?? (isSharedPointerCage() ? SHARED_POINTER_CAGE_WORKER_IDLE_MS : DEFAULT_IDLE_TIMEOUT_MS),
+      'idleTimeoutMs',
+    );
     this.cancelGraceMs = positiveInteger(options.cancelGraceMs ?? HARD_TERMINATE_GRACE_MS, 'cancelGraceMs');
     this.bootTimeoutMs = positiveInteger(options.bootTimeoutMs ?? DEFAULT_BOOT_TIMEOUT_MS, 'bootTimeoutMs');
     this.closeTimeoutMs = positiveInteger(options.closeTimeoutMs ?? DEFAULT_CLOSE_TIMEOUT_MS, 'closeTimeoutMs');
@@ -460,7 +463,7 @@ export class CpuWorkerPool {
     const worker = new Worker(this.entry, {
       name: 'kiki-cpu',
       execArgv: [],
-      resourceLimits: { maxOldGenerationSizeMb: RESOURCE_DEFAULTS.workerHeapMb },
+      resourceLimits: workerResourceLimits(RESOURCE_DEFAULTS.workerHeapMb),
     });
     slot.worker = worker;
     slot.ready = undefined;

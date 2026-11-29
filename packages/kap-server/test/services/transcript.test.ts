@@ -67,6 +67,8 @@ import {
 } from '../../src/services/transcript/transcriptService';
 import {
   DEFAULT_TRANSCRIPT_MEMORY_CONFIG,
+  defaultDetailCacheBudgetBytes,
+  SHARED_POINTER_CAGE_DETAIL_CACHE_BYTES,
   TranscriptMemoryConfigSchema,
 } from '../../src/services/transcript/configSection';
 import { readWireRecordsBounded } from '../../src/services/transcript/boundedWireScan';
@@ -162,6 +164,8 @@ describe('transcript memory config', () => {
       maxAgentBytes: 16 << 20,
       maxDetailCacheBytes: RESOURCE_DEFAULTS.workerHeapMb * 1024 * 1024,
     });
+    expect(defaultDetailCacheBudgetBytes(true)).toBe(SHARED_POINTER_CAGE_DETAIL_CACHE_BYTES);
+    expect(defaultDetailCacheBudgetBytes(false)).toBe(RESOURCE_DEFAULTS.workerHeapMb * 1024 * 1024);
     expect(TranscriptMemoryConfigSchema.parse(DEFAULT_TRANSCRIPT_MEMORY_CONFIG)).toEqual(
       DEFAULT_TRANSCRIPT_MEMORY_CONFIG,
     );

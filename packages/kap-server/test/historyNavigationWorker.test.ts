@@ -6,10 +6,11 @@ import { dirname, extname, join, relative, resolve } from 'node:path';
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { TranscriptService } from '../src/services/transcript/transcriptService';
 import { HistoryNavigation } from '../src/services/history/historyNavigation';
+import { HistoryNavigationWorker } from '../src/services/history/worker/host';
 
 const BASELINE = 'cac800c750';
 const COMPARE_V2 = process.env['KIKI_HISTORY_NAVIGATION_BENCHMARK'] === '1';
@@ -435,6 +436,29 @@ describe('history navigation worker boundaries', () => {
       expect(navigation.canonicalReadReport().projectionBytes).toBeLessThanOrEqual(9 << 20);
     } finally {
       await navigation.close();
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it('retires idle history navigation worker after timeout and reopens cleanly on next request', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'history-navigation-idle-retire-'));
+    const wirePath = join(home, 'wire.jsonl');
+    await writeFile(wirePath, turnWire(0));
+    const worker = new HistoryNavigationWorker(join(home, 'navigation.sqlite'), transcriptStub(wirePath), 60);
+    try {
+      const first = await worker.request<{ complete: boolean }>('scan', [SESSION, AGENT], undefined, { session: SESSION, agent: AGENT });
+      expect(first.complete).toBe(true);
+      expect(worker.isRunning).toBe(true);
+
+      await vi.waitFor(() => {
+        expect(worker.isRunning).toBe(false);
+      }, { timeout: 2_000 });
+
+      const second = await worker.request<{ complete: boolean }>('scan', [SESSION, AGENT], undefined, { session: SESSION, agent: AGENT });
+      expect(second.complete).toBe(true);
+      expect(worker.isRunning).toBe(true);
+    } finally {
+      await worker.close();
       await rm(home, { recursive: true, force: true });
     }
   });

@@ -36,7 +36,7 @@ export class SqliteUsageReadModel extends Disposable implements IUsageReadModel 
     if (this.opening !== undefined) return this.opening;
     const flight = (async () => {
       if (this.writer?.isStopped) { await this.writer.close().catch(() => undefined); this.writer = undefined; await this.lease?.release(); this.lease = undefined; }
-      if (this.reader?.isStopped) { await this.reader.close().catch(() => undefined); this.reader = undefined; }
+      if (this.reader !== undefined && (this.reader.isStopped || this.reader.isClosing)) { await this.reader.close().catch(() => undefined); this.reader = undefined; }
       if (this.writer === undefined && Date.now() >= this.nextElection) {
         try {
           this.lease = await acquireFileLock(join(this.directory, 'writer.lock'), { owner: { kind: 'usage-read-model' } });
@@ -61,7 +61,22 @@ export class SqliteUsageReadModel extends Disposable implements IUsageReadModel 
     if (operation.type === 'query' && this.writer !== undefined) {
       while (await this.writer.request<boolean>({ type: 'maintain' }, signal)) await setImmediate(undefined, { signal });
     }
-    return this.reader!.request(operation, signal);
+    signal?.throwIfAborted();
+    if (this.reader === undefined || this.reader.isStopped || this.reader.isClosing) {
+      await this.ready();
+      signal?.throwIfAborted();
+    }
+    const reader = this.reader!;
+    try {
+      return await reader.request(operation, signal);
+    } catch (error) {
+      if (reader.isIdleRetired && !this.closed) {
+        await this.ready();
+        signal?.throwIfAborted();
+        return this.reader!.request(operation, signal);
+      }
+      throw error;
+    }
   }
   private async writeOperation<T>(operation: UsageStoreOperation): Promise<T> {
     await this.ready();
