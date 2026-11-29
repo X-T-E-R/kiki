@@ -507,6 +507,11 @@ function getStepIndexMap(steps: readonly TranscriptStep[]): Map<string, number> 
 export function findItemIndex(items: readonly TranscriptItem[], id: string): number {
   const tail = items.length - 1;
   if (tail >= 0 && itemIdOf(items[tail]!) === id) return tail;
+  const idx = getItemIndexMap(items).get(id);
+  if (idx === undefined) return -1;
+  const entry = items[idx];
+  if (entry !== undefined && itemIdOf(entry) === id) return idx;
+  itemIndexByItems.delete(items);
   return getItemIndexMap(items).get(id) ?? -1;
 }
 
@@ -519,6 +524,11 @@ function findStepIndex(steps: readonly TranscriptStep[], stepId: string): number
     }
     return -1;
   }
+  const idx = getStepIndexMap(steps).get(stepId);
+  if (idx === undefined) return -1;
+  const entry = steps[idx];
+  if (entry !== undefined && entry.stepId === stepId) return idx;
+  stepIndexBySteps.delete(steps);
   return getStepIndexMap(steps).get(stepId) ?? -1;
 }
 
@@ -577,7 +587,21 @@ function replaceItemAt(
   value: TranscriptItem,
   scratch?: ApplyBatchScratch,
 ): readonly TranscriptItem[] {
-  const sameId = itemIdOf(items[index]!) === itemIdOf(value);
+  const existing = index >= 0 && index < items.length ? items[index] : undefined;
+  if (existing === undefined) {
+    if (value.kind === 'turn') return insertTurn(items, value, scratch);
+    const reusable = scratch !== undefined && scratch.ownedItems === items;
+    const next = reusable ? (items as TranscriptItem[]) : [...items];
+    next.push(value);
+    if (reusable) {
+      const map = itemIndexByItems.get(next);
+      if (map !== undefined) map.set(itemIdOf(value), next.length - 1);
+    } else if (scratch !== undefined) {
+      scratch.ownedItems = next;
+    }
+    return next;
+  }
+  const sameId = itemIdOf(existing) === itemIdOf(value);
   if (scratch !== undefined && scratch.ownedItems === items) {
     (items as TranscriptItem[])[index] = value;
     if (!sameId) itemIndexByItems.delete(items);
@@ -585,7 +609,7 @@ function replaceItemAt(
   }
   const next = [...items];
   next[index] = value;
-  if (sameId) {
+  if (sameId && scratch === undefined) {
     const existingMap = itemIndexByItems.get(items);
     if (existingMap !== undefined) itemIndexByItems.set(next, existingMap);
   }
@@ -599,7 +623,9 @@ function replaceStepAt(
   value: TranscriptStep,
   scratch?: ApplyBatchScratch,
 ): TranscriptStep[] {
-  const sameId = steps[index]!.stepId === value.stepId;
+  const existing = index >= 0 && index < steps.length ? steps[index] : undefined;
+  if (existing === undefined) return insertStepOrdered(steps, value, scratch);
+  const sameId = existing.stepId === value.stepId;
   if (scratch !== undefined && scratch.ownedSteps.has(steps)) {
     const owned = steps as TranscriptStep[];
     owned[index] = value;
@@ -608,7 +634,7 @@ function replaceStepAt(
   }
   const next = [...steps];
   next[index] = value;
-  if (sameId) {
+  if (sameId && scratch === undefined) {
     const existingMap = stepIndexBySteps.get(steps);
     if (existingMap !== undefined) stepIndexBySteps.set(next, existingMap);
   }

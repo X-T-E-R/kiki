@@ -8,7 +8,7 @@ const heapFlag = /--max[-_]old[-_]space[-_]size(?:[-_]percentage)?(?:=|\s|$)/;
 
 export function mainHeapMb(memoryBytes = totalmem(), isElectron = process.versions['electron'] !== undefined): number {
   const quarterMb = Math.floor(memoryBytes / 1024 / 1024 / 4);
-  if (isElectron) return Math.min(2560, Math.max(1536, quarterMb));
+  if (isElectron) return Math.min(2048, Math.max(1536, quarterMb));
   return Math.max(8192, quarterMb);
 }
 

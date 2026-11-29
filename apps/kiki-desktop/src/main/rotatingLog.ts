@@ -1,4 +1,4 @@
-import { mkdirSync, openSync, renameSync, rmSync, statSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, renameSync, rmSync, statSync, writeSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { dirname, join } from 'pathe';
 import type { DesktopLogInfo, DesktopLogLevel } from '#/shared/types';
@@ -66,6 +66,34 @@ export function openDetachedBackendLogFd(
   }
   const fd = openSync(logPath, 'a', 0o600);
   return { path: logPath, fd };
+}
+
+/**
+ * Append one diagnostic line to `<home>/logs/desktop-backend.log` using the
+ * same size-based rotation policy as detached daemon stdio.
+ */
+export function appendBackendLogLine(
+  homeDir: string,
+  line: string,
+  maxBytes: number = LOG_MAX_BYTES,
+  backups: number = LOG_BACKUPS,
+): void {
+  let fd: number | undefined;
+  try {
+    const opened = openDetachedBackendLogFd(homeDir, maxBytes, backups);
+    fd = opened.fd;
+    writeSync(fd, line.endsWith('\n') ? line : `${line}\n`, undefined, 'utf8');
+  } catch {
+    return;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        return;
+      }
+    }
+  }
 }
 
 /**

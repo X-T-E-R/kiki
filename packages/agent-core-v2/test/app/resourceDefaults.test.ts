@@ -8,7 +8,7 @@ import { DisposableStore } from '#/_base/di/lifecycle';
 import { createServices } from '#/_base/di/test';
 import type { ISessionScopeHandle } from '#/_base/di/scope';
 import { Emitter, Event } from '#/_base/event';
-import { RESOURCE_DEFAULTS, isSharedPointerCage, mobilePlatformOf, resourceDefaults } from '#/_base/node/resourceDefaults';
+import { RESOURCE_DEFAULTS, SHARED_POINTER_CAGE_WORKER_IDLE_MS, isSharedPointerCage, mobilePlatformOf, resourceDefaults, workerResourceLimits } from '#/_base/node/resourceDefaults';
 import { IConfigService } from '#/app/config/config';
 import { IFlagService } from '#/app/flag/flag';
 import { CpuWorkersConfigSchema } from '#/app/cpuWorker/configSection';
@@ -79,6 +79,7 @@ it('caps worker heap, CPU workers, and search indexer budgets on Android, iOS, a
 it('bounds worker heaps, CPU workers, live sessions, and resident heap inside a 4 GiB shared V8 pointer cage', () => {
   expect(isSharedPointerCage({ memoryBytes: 64 * GiB }, { electron: '44.0.0' })).toBe(true);
   expect(isSharedPointerCage({ memoryBytes: 64 * GiB, heapLimitBytes: 4_395_630_592 }, {})).toBe(true);
+  expect(isSharedPointerCage({ memoryBytes: 64 * GiB, heapLimitBytes: 4_496_293_888 }, {})).toBe(false);
   expect(isSharedPointerCage({ memoryBytes: 64 * GiB, heapLimitBytes: 16 * GiB }, {})).toBe(false);
   expect(isSharedPointerCage({ memoryBytes: 8 * GiB, heapLimitBytes: 4_395_630_592 }, {})).toBe(false);
   expect(isSharedPointerCage({ memoryBytes: 64 * GiB, sharedPointerCage: false }, { electron: '44.0.0' })).toBe(false);
@@ -97,6 +98,12 @@ it('bounds worker heaps, CPU workers, live sessions, and resident heap inside a 
   expect(cagedSmallHeap.workerHeapMb).toBe(256);
   expect(cagedSmallHeap.cpuWorkers).toBe(3);
   expect(cagedSmallHeap.residentHeapBytes).toBe(Math.floor(1536 * 0.45) * 1024 ** 2);
+
+  expect(SHARED_POINTER_CAGE_WORKER_IDLE_MS).toBe(30_000);
+  expect(workerResourceLimits(256, undefined, true)).toEqual({ maxOldGenerationSizeMb: 256, maxYoungGenerationSizeMb: 16 });
+  expect(workerResourceLimits(256, 32, true)).toEqual({ maxOldGenerationSizeMb: 256, maxYoungGenerationSizeMb: 16 });
+  expect(workerResourceLimits(512, undefined, false)).toEqual({ maxOldGenerationSizeMb: 512 });
+  expect(workerResourceLimits(512, 32, false)).toEqual({ maxOldGenerationSizeMb: 512, maxYoungGenerationSizeMb: 32 });
 });
 
 it('keeps explicit resource choices above old schema caps and preserves uncapped provider rules', () => {

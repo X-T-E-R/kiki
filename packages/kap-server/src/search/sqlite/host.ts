@@ -6,7 +6,7 @@ import { resolve, sep } from 'node:path';
 import { isSea } from 'node:sea';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
-import { RESOURCE_DEFAULTS } from '@kiki/agent-core-v2/_base/node/resourceDefaults';
+import { isSharedPointerCage, RESOURCE_DEFAULTS, SHARED_POINTER_CAGE_WORKER_IDLE_MS, workerResourceLimits } from '@kiki/agent-core-v2/_base/node/resourceDefaults';
 
 import { GlobalSearchError, type GlobalSearchUnavailableReason } from '../contract';
 import type { NormalizedQuery, SearchBudgets } from '../match';
@@ -24,6 +24,7 @@ export interface SqliteHostOptions {
   readonly backoffMs?: readonly number[];
   readonly memoryBackoffMs?: readonly number[];
   readonly queryTimeoutMs?: number;
+  readonly readerIdleTimeoutMs?: number;
   readonly indexSubagents?: boolean;
   readonly onStateChange?: (snapshot: SqliteHostSnapshot) => void;
   readonly scheduleRestart?: (callback: () => void, delay: number) => NodeJS.Timeout;
@@ -113,6 +114,8 @@ export class SqliteSearchHost {
   private inflight?: string;
   private timeouts = 0;
   private readerOpening?: Promise<void>;
+  private readerClosing?: Promise<void>;
+  private readerIdleTimer?: NodeJS.Timeout;
 
   constructor(private readonly options: SqliteHostOptions) {}
 
@@ -262,9 +265,65 @@ export class SqliteSearchHost {
     }
   }
 
+  private clearReaderIdleTimer(): void {
+    if (this.readerIdleTimer !== undefined) {
+      clearTimeout(this.readerIdleTimer);
+      this.readerIdleTimer = undefined;
+    }
+  }
+
+  private armReaderIdleTimer(): void {
+    const idleMs = this.options.readerIdleTimeoutMs ?? (isSharedPointerCage() ? SHARED_POINTER_CAGE_WORKER_IDLE_MS : 0);
+    if (
+      idleMs <= 0 ||
+      this.stopped ||
+      this.readerIdleTimer !== undefined ||
+      this.readerClosing !== undefined ||
+      this.readerOpening !== undefined ||
+      this.readers.length === 0 ||
+      this.queries.size > 0 ||
+      this.reservedQuerySlots > 0 ||
+      this.queryWaiters.length > 0
+    ) {
+      return;
+    }
+    this.readerIdleTimer = setTimeout(() => {
+      this.readerIdleTimer = undefined;
+      void this.retireIdleReaders();
+    }, idleMs);
+    this.readerIdleTimer.unref?.();
+  }
+
+  private retireIdleReaders(): Promise<void> {
+    if (
+      this.stopped ||
+      this.readerClosing !== undefined ||
+      this.readerOpening !== undefined ||
+      this.readers.length === 0 ||
+      this.queries.size > 0 ||
+      this.reservedQuerySlots > 0 ||
+      this.queryWaiters.length > 0
+    ) {
+      return Promise.resolve();
+    }
+    const readers = this.readers.splice(0);
+    this.readerLoads.fill(0);
+    const closing = Promise.all(readers.map((reader) => reader.terminate())).then(() => undefined);
+    this.readerClosing = closing.finally(() => {
+      if (this.readerClosing === closing) this.readerClosing = undefined;
+    });
+    return this.readerClosing;
+  }
+
   private releaseQuerySlot(): void {
     const waiter = this.queryWaiters.shift();
-    if (waiter) { clearTimeout(waiter.timer); this.reservedQuerySlots++; waiter.resolve(); }
+    if (waiter) {
+      clearTimeout(waiter.timer);
+      this.reservedQuerySlots++;
+      waiter.resolve();
+      return;
+    }
+    this.armReaderIdleTimer();
   }
 
   async search(query: NormalizedQuery, pageToken?: string, budgets?: SearchBudgets): Promise<SqliteSearchResult & { stale: boolean }> {
@@ -274,6 +333,7 @@ export class SqliteSearchHost {
       await new Promise<void>((resolve, reject) => {
         const waiter = { resolve, reject, timer: setTimeout(() => {
           this.queryWaiters.splice(this.queryWaiters.indexOf(waiter), 1);
+          this.armReaderIdleTimer();
           reject(new GlobalSearchError('index_unavailable', 'search queue timed out'));
         }, this.options.queryTimeoutMs ?? 10_000) };
         this.queryWaiters.push(waiter);
@@ -301,6 +361,7 @@ export class SqliteSearchHost {
 
   async close(): Promise<void> {
     this.stopped = true;
+    this.clearReaderIdleTimer();
     this.finishReindex(new Error('search host closed'));
     if (this.timer) clearInterval(this.timer);
     if (this.restart) clearTimeout(this.restart);
@@ -317,7 +378,10 @@ export class SqliteSearchHost {
       clearTimeout(waiter.timer);
       waiter.reject(new Error('search host closed'));
     }
-    await Promise.all(readers.map((reader) => reader.terminate()));
+    await Promise.all([
+      ...readers.map((reader) => reader.terminate()),
+      this.readerClosing?.catch(() => undefined),
+    ]);
     if (child && child.exitCode === null) {
       await new Promise<void>((resolve) => {
         const deadline = setTimeout(() => child.kill(), 5000);
@@ -609,9 +673,12 @@ export class SqliteSearchHost {
   }
 
   private async openReader(): Promise<void> {
+    this.clearReaderIdleTimer();
+    if (this.readerClosing !== undefined) await this.readerClosing;
+    if (this.stopped) throw new GlobalSearchError('index_unavailable', 'search database is unavailable');
     if (this.readers.length >= QUERY_WORKER_COUNT || this.readerOpening) return this.readerOpening;
     this.readerOpening = (async () => {
-      while (this.readers.length < QUERY_WORKER_COUNT) await this.spawnReader();
+      while (!this.stopped && this.readers.length < QUERY_WORKER_COUNT) await this.spawnReader();
     })().finally(() => { this.readerOpening = undefined; });
     return this.readerOpening;
   }
@@ -624,7 +691,7 @@ export class SqliteSearchHost {
       const worker = new Worker(pathToFileURL(entry), { workerData: { database: this.options.database, bootSalt: this.bootSalt },
         execArgv: source ? ['--experimental-transform-types', '--import', 'tsx', '--import',
           new URL('./register-dev-hooks.mjs', import.meta.url).href] : [],
-        resourceLimits: { maxOldGenerationSizeMb: RESOURCE_DEFAULTS.workerHeapMb, maxYoungGenerationSizeMb: 32 } });
+        resourceLimits: workerResourceLimits(RESOURCE_DEFAULTS.workerHeapMb, 32) });
       const opening = setTimeout(() => { void worker.terminate(); reject(new Error('query worker ready timed out')); }, 5000);
       worker.on('message', (event: QueryEvent) => {
         if (event.type === 'ready') {
@@ -661,6 +728,7 @@ export class SqliteSearchHost {
   }
 
   private failReader(error: Error): Promise<void> {
+    this.clearReaderIdleTimer();
     const readers = this.readers.splice(0);
     const exit = Promise.all(readers.map((reader) => reader.terminate())).then(() => {});
     for (const [id, request] of this.queries) {

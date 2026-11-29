@@ -22,6 +22,7 @@ import {
 import { canonicalHomeKey } from '#/main/launchArgs';
 import { ELECTRON_RUN_AS_NODE_ENV, filterGuiChildEnv } from '#/main/releaseRedirect';
 import {
+  appendBackendLogLine,
   desktopBackendLogPath,
   openDetachedBackendLogFd,
   readBackendLogTail,
@@ -126,6 +127,7 @@ export interface DaemonSupervisorDeps {
   readonly isPidAlive?: (pid: number) => boolean;
   readonly forceKillPidTree?: (pid: number) => Promise<void>;
   readonly openLogFd?: (homeDir: string) => { readonly path: string; readonly fd: number };
+  readonly appendLogLine?: (homeDir: string, line: string) => void;
   readonly closeFd?: (fd: number) => void;
   readonly readLogTail?: (homeDir: string) => Promise<readonly string[]>;
   readonly now?: () => number;
@@ -163,7 +165,7 @@ interface EnsureLease {
 
 const EXPLICIT_HEAP_FLAG_GLOBAL_RE = /(^|\s)--max[-_]old[-_]space[-_]size(?:=|\s+)(\d+)(?=\s|$)/gi;
 const ELECTRON_DAEMON_MIN_HEAP_MB = 1536;
-const ELECTRON_DAEMON_MAX_HEAP_MB = 2560;
+const ELECTRON_DAEMON_MAX_HEAP_MB = 2048;
 const ELECTRON_EXPLICIT_HEAP_CAP_MB = 3072;
 
 export function computeDaemonHeapMb(totalMemoryBytes: number): number {
@@ -375,6 +377,7 @@ export class DaemonSupervisor extends EventEmitter {
   private readonly isPidAlive: (pid: number) => boolean;
   private readonly forceKillPidTree: NonNullable<DaemonSupervisorDeps['forceKillPidTree']>;
   private readonly openLogFd: NonNullable<DaemonSupervisorDeps['openLogFd']>;
+  private readonly appendLogLine: NonNullable<DaemonSupervisorDeps['appendLogLine']>;
   private readonly closeFd: (fd: number) => void;
   private readonly readLogTail: NonNullable<DaemonSupervisorDeps['readLogTail']>;
   private readonly now: () => number;
@@ -418,6 +421,7 @@ export class DaemonSupervisor extends EventEmitter {
         ? async () => undefined
         : (pid) => defaultForceKillPidTree(pid));
     this.openLogFd = deps.openLogFd ?? openDetachedBackendLogFd;
+    this.appendLogLine = deps.appendLogLine ?? appendBackendLogLine;
     this.closeFd = deps.closeFd ?? closeSync;
     this.readLogTail = deps.readLogTail ?? ((homeDir) => readBackendLogTail(homeDir, 100));
     this.now = deps.now ?? Date.now;
@@ -1070,9 +1074,12 @@ export class DaemonSupervisor extends EventEmitter {
                       startedAt: enriched.startedAt,
                       spawnedByThisShell: true,
                     });
-                    if (active && this.autoRecoverManagedExit) {
-                      this.attachRuntimeExitWatcher(child, homeDir, enriched.serverId);
-                    }
+                    this.attachRuntimeExitWatcher(
+                      child,
+                      homeDir,
+                      enriched.serverId,
+                      active && this.autoRecoverManagedExit,
+                    );
                     return enriched;
                   }
                 }
@@ -1135,14 +1142,33 @@ export class DaemonSupervisor extends EventEmitter {
     child: SpawnedDaemonChild,
     homeDir: string,
     serverId: string,
+    shouldAutoRecover: boolean,
   ): void {
-    child.on('exit', () => {
-      if (
+    child.on('exit', (code, signal) => {
+      const intentional =
         this.shuttingDown ||
         this.detachedFromUi ||
         this.intentionalStopCount > 0 ||
-        this.isExternalHotSwitchInProgress()
-      ) {
+        this.isExternalHotSwitchInProgress();
+      const codeHex =
+        typeof code === 'number' && code !== 0
+          ? `0x${(code >>> 0).toString(16).padStart(8, '0')}`
+          : undefined;
+      this.appendLogLine(
+        homeDir,
+        JSON.stringify({
+          time: new Date(this.now()).toISOString(),
+          source: 'desktop-supervisor',
+          event: 'daemon_exit',
+          serverId,
+          pid: child.pid ?? null,
+          code,
+          codeHex,
+          signal,
+          intentional,
+        }),
+      );
+      if (!shouldAutoRecover || intentional) {
         return;
       }
       if (!this.isActiveHome(homeDir)) return;

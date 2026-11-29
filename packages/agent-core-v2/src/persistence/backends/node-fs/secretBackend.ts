@@ -76,7 +76,10 @@ let syncHttpWorker: Worker | undefined;
 
 function getSyncHttpWorker(): Worker {
   if (syncHttpWorker !== undefined) return syncHttpWorker;
-  const worker = new Worker(SYNC_HTTP_WORKER_CODE, { eval: true });
+  const worker = new Worker(SYNC_HTTP_WORKER_CODE, {
+    eval: true,
+    resourceLimits: { maxOldGenerationSizeMb: 48, maxYoungGenerationSizeMb: 8 },
+  });
   worker.unref();
   worker.on('error', () => {
     if (syncHttpWorker === worker) syncHttpWorker = undefined;

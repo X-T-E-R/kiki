@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SyncDescriptor } from '#/_base/di/descriptors';
 import { TestInstantiationService } from '#/_base/di/test';
 import { ILogService } from '#/_base/log/log';
@@ -681,5 +681,27 @@ describe('Usage source read model', () => {
       position: [fracPage1.sessions[0]!.sortValue, fracPage1.sessions[0]!.session.id],
     });
     expect(fracPage2.sessions.map((item) => item.session.id)).toEqual([]);
+  });
+
+  it('retires idle read-only UsageReadModelWorker without retiring writable workers', async () => {
+    const database = join(home, 'idle-usage.sqlite');
+    const writer = new UsageReadModelWorker(database, true, undefined, 60);
+    let reader: UsageReadModelWorker | undefined;
+    try {
+      await writer.request({ type: 'source', source: '' });
+      reader = new UsageReadModelWorker(database, false, undefined, 60);
+      await reader.request({ type: 'source', source: '' });
+
+      await vi.waitFor(() => {
+        expect(reader!.isIdleRetired).toBe(true);
+        expect(reader!.isStopped).toBe(true);
+      }, { timeout: 2_000 });
+
+      expect(writer.isIdleRetired).toBe(false);
+      expect(writer.isStopped).toBe(false);
+      await expect(writer.request({ type: 'source', source: '' })).resolves.toBeUndefined();
+    } finally {
+      await Promise.all([writer.close(), reader?.close()]);
+    }
   });
 });

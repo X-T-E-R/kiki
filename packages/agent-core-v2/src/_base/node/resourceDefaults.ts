@@ -1,4 +1,6 @@
 import { availableParallelism, totalmem } from 'node:os';
+import { getHeapStatistics } from 'node:v8';
+import { isMainThread, type ResourceLimits } from 'node:worker_threads';
 
 export type MobilePlatform = 'android' | 'ios';
 
@@ -11,9 +13,10 @@ export interface ResourceHardware {
   readonly sharedPointerCage?: boolean;
 }
 
-const SHARED_POINTER_CAGE_LIMIT_BYTES = 4_500_000_000;
+const SHARED_POINTER_CAGE_LIMIT_BYTES = 4_450_000_000;
 const SHARED_POINTER_CAGE_MEMORY_THRESHOLD_BYTES = 8 * 1024 ** 3;
 const SHARED_POINTER_CAGE_BUDGET_MIB = 4096;
+export const SHARED_POINTER_CAGE_WORKER_IDLE_MS = 30_000;
 
 export function isSharedPointerCage(
   hardware?: Pick<ResourceHardware, 'memoryBytes' | 'heapLimitBytes' | 'sharedPointerCage'>,
@@ -127,4 +130,18 @@ export function resourceDefaults(hardware: ResourceHardware = { parallelism: ava
   };
 }
 
-export const RESOURCE_DEFAULTS = resourceDefaults();
+export const RESOURCE_DEFAULTS = resourceDefaults({
+  parallelism: availableParallelism(),
+  memoryBytes: totalmem(),
+  heapLimitBytes: isMainThread ? getHeapStatistics().heap_size_limit : undefined,
+});
+
+export function workerResourceLimits(
+  maxOldGenerationSizeMb: number = RESOURCE_DEFAULTS.workerHeapMb,
+  defaultYoungGenerationSizeMb?: number,
+  sharedCage: boolean = isSharedPointerCage(),
+): ResourceLimits {
+  const maxYoungGenerationSizeMb = sharedCage ? 16 : defaultYoungGenerationSizeMb;
+  if (maxYoungGenerationSizeMb === undefined) return { maxOldGenerationSizeMb };
+  return { maxOldGenerationSizeMb, maxYoungGenerationSizeMb };
+}

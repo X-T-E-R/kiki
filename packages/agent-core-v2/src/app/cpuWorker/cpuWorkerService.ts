@@ -1,7 +1,7 @@
 import { createDecorator, type ServiceIdentifier } from '#/_base/di/instantiation';
 import { Disposable } from '#/_base/di/lifecycle';
 import { registerScopedService, ScopeActivation } from '#/_base/di/scope';
-import { isSharedPointerCage } from '#/_base/node/resourceDefaults';
+import { isSharedPointerCage, SHARED_POINTER_CAGE_WORKER_IDLE_MS } from '#/_base/node/resourceDefaults';
 import { IConfigService } from '#/app/config/config';
 import { LifecycleScope } from '#/app/scopes';
 import { CPU_WORKERS_SECTION, CpuWorkersConfigSchema } from './configSection';
@@ -22,9 +22,14 @@ export class CpuWorkerService extends Disposable implements ICpuWorkerService {
     super();
     const parsed = CpuWorkersConfigSchema.parse(config.get(CPU_WORKERS_SECTION) ?? {});
     const isProductionRuntime = process.env['VITEST'] === undefined;
-    this.pool = createCpuPool(isProductionRuntime ? { ...parsed, warmWorkers: isSharedPointerCage() ? 1 : 2 } : parsed);
+    const sharedCage = isSharedPointerCage();
+    this.pool = createCpuPool(
+      isProductionRuntime
+        ? { ...parsed, warmWorkers: sharedCage ? 0 : 2, idleTimeoutMs: sharedCage ? SHARED_POINTER_CAGE_WORKER_IDLE_MS : undefined }
+        : parsed,
+    );
     this._register(registerCpuPool(this.pool));
-    if (isProductionRuntime) {
+    if (isProductionRuntime && !sharedCage) {
       this.pool.warm();
     }
   }

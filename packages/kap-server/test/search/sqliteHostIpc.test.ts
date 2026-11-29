@@ -211,4 +211,41 @@ describe('SqliteSearchHost IPC disconnect handling', () => {
     expect(syncSendCount).toBe(4);
     expect(host['inventoryBatch']).toBeUndefined();
   });
+
+  it('retires idle query reader workers after readerIdleTimeoutMs and reopens cleanly on next search', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'kiki-sqlite-reader-idle-'));
+    homes.push(home);
+    const queryScript = join(home, 'fake-query-worker.mjs');
+    await writeFile(
+      queryScript,
+      [
+        "import { parentPort, threadId } from 'node:worker_threads';",
+        "parentPort.postMessage({ type: 'ready' });",
+        "parentPort.on('message', (msg) => {",
+        "  if (msg?.type === 'search') {",
+        "    parentPort.postMessage({ type: 'result', id: msg.id, value: { rows: [], hasMore: false, pageToken: String(threadId) } });",
+        '  }',
+        '});',
+      ].join('\n'),
+    );
+
+    const host = new SqliteSearchHost({
+      database: join(home, 'index.sqlite'),
+      queryEntry: queryScript,
+      readerIdleTimeoutMs: 60,
+    });
+    hosts.push(host);
+
+    const fakeQuery = { raw: 'hello', mode: 'terms', phrases: ['hello'], terms: ['hello'], sort: 'score', limit: 10, role: 'all', includeToolOutput: false } as unknown as Parameters<SqliteSearchHost['search']>[0];
+    const first = await host.search(fakeQuery);
+    expect(host.snapshot().queryWorkers).toBe(1);
+
+    await vi.waitFor(() => {
+      expect(host.snapshot().queryWorkers).toBe(0);
+    }, { timeout: 2_000 });
+
+    const second = await host.search(fakeQuery);
+    expect(host.snapshot().queryWorkers).toBe(1);
+    expect(second.pageToken).not.toBe(first.pageToken);
+  });
 });

@@ -1,5 +1,5 @@
 import { Worker } from 'node:worker_threads';
-import { RESOURCE_DEFAULTS } from '@kiki/agent-core-v2/_base/node/resourceDefaults';
+import { RESOURCE_DEFAULTS, workerResourceLimits } from '@kiki/agent-core-v2/_base/node/resourceDefaults';
 import { resolveWorkerEntry } from '@kiki/agent-core-v2/_base/node/workerEntry';
 import type { UsageWireState } from '@kiki/agent-core-v2/agent/usage/usageWireFramer';
 import { usageWorkerEntry } from './runtime';
@@ -43,7 +43,7 @@ export class UsageParserWorker {
       unavailableMessage: 'Usage parser worker entry is unavailable',
     });
     this.ready = new Promise((resolve, reject) => { this.resolveReady = resolve; this.rejectReady = reject; });
-    this.worker = new Worker(source, { name: 'kiki-usage-parser', execArgv: source.pathname.endsWith('.ts') ? ['--experimental-transform-types', '--disable-warning=ExperimentalWarning'] : [], resourceLimits: { maxOldGenerationSizeMb: RESOURCE_DEFAULTS.workerHeapMb } });
+    this.worker = new Worker(source, { name: 'kiki-usage-parser', execArgv: source.pathname.endsWith('.ts') ? ['--experimental-transform-types', '--disable-warning=ExperimentalWarning'] : [], resourceLimits: workerResourceLimits(RESOURCE_DEFAULTS.workerHeapMb) });
     this.openingTimer = setTimeout(() => { this.fail(new Error('Usage parser worker did not become ready')); }, 5000);
     this.openingTimer.unref?.();
     this.abort = () => { this.fail(signal.reason instanceof Error ? signal.reason : new DOMException('Usage read cancelled', 'AbortError')); };

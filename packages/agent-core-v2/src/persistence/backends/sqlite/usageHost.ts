@@ -1,5 +1,5 @@
 import { Worker } from 'node:worker_threads';
-import { RESOURCE_DEFAULTS } from '#/_base/node/resourceDefaults';
+import { isSharedPointerCage, RESOURCE_DEFAULTS, SHARED_POINTER_CAGE_WORKER_IDLE_MS, workerResourceLimits } from '#/_base/node/resourceDefaults';
 import { closeWorkerWithTimeout, WORKER_CLOSE_TIMEOUT_MS } from '#/_base/node/workerClose';
 import { resolveWorkerEntry } from '#/_base/node/workerEntry';
 import { usageReadModelWorkerEntry, type UsageStoreOperation, type UsageStoreRequest, type UsageStoreResponse } from './usageProtocol';
@@ -35,19 +35,24 @@ export class UsageReadModelWorker {
   private readonly exited: Promise<void>;
   private readonly writable: boolean;
   private readonly requestTimeoutMs: number;
+  private readonly idleTimeoutMs: number;
+  private idleTimer?: ReturnType<typeof setTimeout>;
+  private idleRetired = false;
 
   constructor(
     database: string,
     writable: boolean,
     requestTimeoutMs = USAGE_WORKER_REQUEST_TIMEOUT_MS,
+    idleTimeoutMs = !writable && isSharedPointerCage() ? SHARED_POINTER_CAGE_WORKER_IDLE_MS : 0,
   ) {
     this.writable = writable;
     this.requestTimeoutMs = requestTimeoutMs;
+    this.idleTimeoutMs = writable ? 0 : idleTimeoutMs;
     const entry = resolveWorkerEntry(import.meta.url, './usageEntry.ts', 'usage-read-model-worker.mjs', {
       configuredEntry: usageReadModelWorkerEntry(),
       unavailableMessage: 'Usage read-model worker asset is unavailable',
     });
-    this.worker = new Worker(entry, { name: writable ? 'kiki-usage-writer' : 'kiki-usage-reader', workerData: { database, writable }, execArgv: entry.pathname.endsWith('.ts') ? ['--experimental-transform-types', '--disable-warning=ExperimentalWarning'] : [], resourceLimits: { maxOldGenerationSizeMb: RESOURCE_DEFAULTS.workerHeapMb } });
+    this.worker = new Worker(entry, { name: writable ? 'kiki-usage-writer' : 'kiki-usage-reader', workerData: { database, writable }, execArgv: entry.pathname.endsWith('.ts') ? ['--experimental-transform-types', '--disable-warning=ExperimentalWarning'] : [], resourceLimits: workerResourceLimits(RESOURCE_DEFAULTS.workerHeapMb) });
     this.worker.unref();
     this.exited = new Promise((resolve) => { this.worker.once('exit', () => resolve()); });
     this.worker.on('message', (response: UsageStoreResponse) => {
@@ -60,9 +65,16 @@ export class UsageReadModelWorker {
       this.pump();
     });
     this.worker.on('error', (error) => this.fail(error));
-    this.worker.on('exit', (code) => { if (this.active !== undefined || this.priorityWaiting.length > 0 || this.waiting.length > 0) this.fail(new Error(`Usage worker exited (${code})`)); this.stopped = true; });
+    this.worker.on('exit', (code) => {
+      this.clearIdleTimer();
+      if (this.active !== undefined || this.priorityWaiting.length > 0 || this.waiting.length > 0) this.fail(new Error(`Usage worker exited (${code})`));
+      this.stopped = true;
+    });
+    this.armIdleTimer();
   }
   get isStopped(): boolean { return this.stopped; }
+  get isClosing(): boolean { return this.closing !== undefined; }
+  get isIdleRetired(): boolean { return this.idleRetired; }
   request<T>(operation: UsageStoreOperation, signal?: AbortSignal): Promise<T> {
     signal?.throwIfAborted();
     if (this.stopped || this.closing !== undefined) return Promise.reject(new Error('Usage worker closed'));
@@ -85,6 +97,7 @@ export class UsageReadModelWorker {
       };
       const pending: Pending = { operation, priority, signal, cancellation, abort, resolve: (value) => resolve(value as T), reject };
       signal?.addEventListener('abort', abort!, { once: true });
+      this.clearIdleTimer();
       queue.push(pending);
       this.pump();
     });
@@ -94,12 +107,54 @@ export class UsageReadModelWorker {
     if (pending.watchdog !== undefined) clearTimeout(pending.watchdog);
     if (pending.requestWatchdog !== undefined) clearTimeout(pending.requestWatchdog);
   }
+  private clearIdleTimer(): void {
+    if (this.idleTimer !== undefined) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+    }
+  }
+  private armIdleTimer(): void {
+    if (
+      this.writable ||
+      this.idleTimeoutMs <= 0 ||
+      this.idleTimer !== undefined ||
+      this.stopped ||
+      this.closing !== undefined ||
+      this.active !== undefined ||
+      this.waiting.length > 0 ||
+      this.priorityWaiting.length > 0
+    ) {
+      return;
+    }
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined;
+      if (
+        !this.writable &&
+        !this.stopped &&
+        this.closing === undefined &&
+        this.active === undefined &&
+        this.waiting.length === 0 &&
+        this.priorityWaiting.length === 0
+      ) {
+        this.idleRetired = true;
+        void this.close();
+      }
+    }, this.idleTimeoutMs);
+    this.idleTimer.unref?.();
+  }
   private pump(): void {
     if (this.stopped || this.active !== undefined) return;
     const takePriority = this.priorityWaiting.length > 0 &&
       (this.waiting.length === 0 || this.priorityStreak < MAX_PRIORITY_BURST);
     const pending = takePriority ? this.priorityWaiting.shift() : this.waiting.shift() ?? this.priorityWaiting.shift();
-    if (pending === undefined) { if (this.closing === undefined) this.worker.unref(); return; }
+    if (pending === undefined) {
+      if (this.closing === undefined) {
+        this.worker.unref();
+        this.armIdleTimer();
+      }
+      return;
+    }
+    this.clearIdleTimer();
     this.priorityStreak = pending.priority ? this.priorityStreak + 1 : 0;
     this.active = pending;
     this.worker.ref();
@@ -115,6 +170,7 @@ export class UsageReadModelWorker {
     catch (error) { this.fail(error); }
   }
   close(timeoutMs = WORKER_CLOSE_TIMEOUT_MS): Promise<void> {
+    this.clearIdleTimer();
     if (this.closing !== undefined) return this.closing;
     if (this.stopped) return this.exited;
     const drain = this.enqueue<void>({ type: 'close' });
@@ -122,6 +178,7 @@ export class UsageReadModelWorker {
     return this.closing;
   }
   private fail(error: unknown): void {
+    this.clearIdleTimer();
     this.stopped = true;
     for (const pending of [this.active, ...this.priorityWaiting, ...this.waiting]) {
       if (pending === undefined) continue;

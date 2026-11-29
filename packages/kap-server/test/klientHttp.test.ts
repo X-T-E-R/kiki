@@ -897,6 +897,32 @@ it('names the failing procedure in unexpected klient HTTP and stream failure log
   } finally { client.terminate(); await app.close(); }
 });
 
+it('includes bounded diagnostic message for native TypeError in klient websocket failure logs', async () => {
+  const failure = new TypeError("Cannot read properties of undefined (reading 'stepId')");
+  const scope = { accessor: { get: <T>() => ({
+    getRequester: () => ({ request: () => ({ [Symbol.asyncIterator]: () => ({ next: async () => { throw failure; } }) }) }),
+  }) as T } } as unknown as Scope;
+  const lines: Record<string, unknown>[] = [];
+  const app = Fastify({ logger: { level: 'error', stream: { write: (line: string) => { lines.push(JSON.parse(line) as Record<string, unknown>); } } } });
+  const wss = registerKlientHttp(app, scope);
+  app.server.on('upgrade', (req, socket, head) => { wss.handleUpgrade(req, socket, head, (upgraded) => { wss.emit('connection', upgraded, req); }); });
+  await app.listen({ host: '127.0.0.1', port: 0 });
+  const address = app.server.address();
+  if (typeof address !== 'object' || address === null) throw new Error('missing address');
+  const client = new WebSocket(`ws://127.0.0.1:${address.port}/api/klient/events`);
+  try {
+    await new Promise<void>((resolve, reject) => { client.once('open', () => { resolve(); }); client.once('error', reject); });
+    client.send(JSON.stringify({ type: 'stream', id: 'stream-te', scope: 'core', service: 'modelResolver', method: 'generate', arg: ['example-model', { systemPrompt: '', messages: [] }] }));
+    await vi.waitFor(() => expect(lines.some((line) => line['msg'] === 'klient websocket operation failed')).toBe(true));
+    const entry = lines.find((line) => line['msg'] === 'klient websocket operation failed');
+    expect(entry).toMatchObject({
+      request_id: 'stream-te',
+      event_type: 'stream_error',
+      error: { name: 'TypeError', message: "Cannot read properties of undefined (reading 'stepId')" },
+    });
+  } finally { client.terminate(); await app.close(); }
+});
+
 it('sends protocol WebSocket pings, keeps connection alive on protocol pong frames, and uses 90s default silence timeout', async () => {
   expect(KLIENT_WS_SILENCE_TIMEOUT_MS).toBe(90_000);
   const scope = { accessor: { get: <T>() => ({}) as T } } as unknown as Scope;

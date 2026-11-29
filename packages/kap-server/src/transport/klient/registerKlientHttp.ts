@@ -69,10 +69,15 @@ function frameTarget(frame: KlientFrame): KlientFailureTarget {
   return { scope: text(frame.scope), service: text(frame.service), method: text(frame.method), event: text(frame.event) };
 }
 
-function failureIdentity(error: unknown): { readonly name?: string; readonly code?: string } {
+function failureIdentity(error: unknown): { readonly name?: string; readonly code?: string; readonly message?: string } {
   if (error === null || typeof error !== 'object') return {};
-  const record = error as { name?: unknown; code?: unknown };
-  return { name: typeof record.name === 'string' ? record.name : undefined, code: typeof record.code === 'string' ? record.code : undefined };
+  const record = error as { name?: unknown; code?: unknown; message?: unknown };
+  const name = typeof record.name === 'string' ? record.name : undefined;
+  const code = typeof record.code === 'string' ? record.code : undefined;
+  const message = (error instanceof TypeError || error instanceof ReferenceError || error instanceof RangeError) && typeof record.message === 'string'
+    ? record.message.replace(/\s+/g, ' ').trim().slice(0, 256)
+    : undefined;
+  return { name, code, message };
 }
 
 interface ActiveStream {

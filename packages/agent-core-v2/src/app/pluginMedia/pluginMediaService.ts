@@ -43,6 +43,9 @@ const PLUGIN_MEDIA_INPUTS_MAX_BYTES = 256 * 1024 * 1024;
 const PLUGIN_MEDIA_INPUTS_MAX_ENTRIES = 512;
 const PLUGIN_MEDIA_INPUTS_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const STAGED_INPUT_PIN_TTL_MS = 5 * 60 * 1000;
+const MAX_CONSECUTIVE_POLL_ERRORS = 20;
+const BASE_POLL_ERROR_DELAY_MS = 3_000;
+const MAX_POLL_ERROR_DELAY_MS = 60_000;
 
 export class PluginMediaService extends Service implements IPluginMediaService {
   declare readonly _serviceBrand: undefined;
@@ -493,13 +496,15 @@ export class PluginMediaService extends Service implements IPluginMediaService {
     try {
       const stagingDir = await this.staging(id);
       let outcome = record.outcome;
+      let consecutivePollErrors = 0;
       for (;;) {
         signal.throwIfAborted();
         if (outcome === undefined) {
           const action = record.handle === undefined ? 'submit' : 'poll';
           const input = record.handle ?? { request: record.input.request, model: record.input.model };
+          let rawOutcome: unknown;
           try {
-            outcome = mediaOutcomeSchema.parse(await this.hosts.requestMediaProvider(record.view.provider, action, input, signal, { jobId: id, stagingDir, owner: record.owner, model: record.input.model, onProgress: (update) => this.progress.get(id)?.(update) }, record.provider));
+            rawOutcome = await this.hosts.requestMediaProvider(record.view.provider, action, input, signal, { jobId: id, stagingDir, owner: record.owner, model: record.input.model, onProgress: (update) => this.progress.get(id)?.(update) }, record.provider);
           } catch (error) {
             signal.throwIfAborted();
             if (record.handle === undefined) throw error;
@@ -509,11 +514,26 @@ export class PluginMediaService extends Service implements IPluginMediaService {
                 error: { code: 'needs_provider', message: 'Enable the original compatible provider, endpoint and credential to resume.', submission: 'accepted' } } });
               return record.view;
             }
+            consecutivePollErrors += 1;
+            if (consecutivePollErrors >= MAX_CONSECUTIVE_POLL_ERRORS) {
+              record = await this.save({ ...record, outcome: undefined, view: { ...record.view, state: 'failed', can_resume: true,
+                error: { code: 'poll_error', message: String(error), submission: 'accepted' } } });
+              return record.view;
+            }
             record = await this.save({ ...record, view: { ...record.view, state: 'pending', can_resume: true,
               error: { code: 'poll_error', message: String(error), submission: 'accepted' } } });
-            await delay(3000, undefined, { signal });
+            const backoffMs = Math.min(MAX_POLL_ERROR_DELAY_MS, BASE_POLL_ERROR_DELAY_MS * (2 ** Math.min(consecutivePollErrors - 1, 5)));
+            await delay(backoffMs, undefined, { signal });
             continue;
           }
+          consecutivePollErrors = 0;
+          const parsed = mediaOutcomeSchema.safeParse(rawOutcome);
+          if (!parsed.success) {
+            record = await this.save({ ...record, outcome: undefined, view: { ...record.view, state: 'failed', can_resume: false,
+              error: { code: 'provider_contract_error', message: parsed.error.message, submission: record.handle === undefined ? 'unknown' : 'accepted' } } });
+            return record.view;
+          }
+          outcome = parsed.data;
           if (outcome.state === 'pending' && outcome.handle.version !== record.provider.definition.resumeVersion) throw new Error('Provider returned an incompatible resume handle');
           record = await this.save({ ...record, outcome, handle: outcome.state === 'pending' ? outcome.handle : record.handle,
             view: { ...record.view, state: outcome.state === 'pending' ? 'pending' : 'running', phase: outcome.state === 'pending' ? outcome.phase : 'download',
@@ -553,7 +573,7 @@ export class PluginMediaService extends Service implements IPluginMediaService {
   }
 
   private async isOwnerConfirmedPublic(owner: MediaJobOwner): Promise<boolean> {
-    const live = this.sessionManager?.get(owner.sessionId);
+    const live = typeof this.sessionManager?.get === 'function' ? this.sessionManager.get(owner.sessionId) : undefined;
     if (live !== undefined) {
       try {
         const ctx = live.accessor.get(ISessionContext);
