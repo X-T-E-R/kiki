@@ -23,8 +23,12 @@ import { Error2, ErrorCodes } from '#/errors';
 import { IConfigService } from '#/app/config/config';
 import { IFlagService } from '#/app/flag/flag';
 import { ISessionIndex } from '#/app/sessionIndex/sessionIndex';
+import { IAgentLifecycleService } from '#/session/agentLifecycle/agentLifecycle';
 import { ISessionActivityView } from '#/session/sessionActivity/sessionActivity';
 import { ISessionContext } from '#/session/sessionContext/sessionContext';
+import { IEventDispatcher } from '#/state/eventDispatcher';
+import { withForkCheckpointSource } from '#/state/eventDispatcherService';
+import { IWireService } from '#/wire/wire';
 import {
   type CreateChildSessionOptions,
   type ForkSessionOptions,
@@ -167,8 +171,9 @@ export class SessionManager implements ISessionManager {
         : { workspaceId: options.workspaceId, root: options.workDir },
     );
     const workspaceId = lease.instance.id;
-    const create = () =>
-      this.runWorkspaceOperation(
+    const create = async () => {
+      await this.reclaimBeforeAdmission(options.sessionId);
+      return this.runWorkspaceOperation(
         workspaceId,
         () => {
           if (options.sessionId !== undefined && this.sessions.has(options.sessionId)) {
@@ -178,6 +183,7 @@ export class SessionManager implements ISessionManager {
         },
         () => lease.dispose(),
       );
+    };
     if (options.sessionId === undefined) return create();
     return this.serializeLifecycle(options.sessionId, create);
   }
@@ -342,9 +348,15 @@ export class SessionManager implements ISessionManager {
       const idleSince = entry.idleSince;
       if (idleSince === undefined) return this.skipEviction('active');
       const config = this.residencyConfig();
-      const capacityPressure = this.sessions.size > config.maxLiveSessions || this.isOverResidentHeap(config);
-      const minimum = capacityPressure ? config.minIdleMs : config.idleTtlMs;
-      if (options?.ignoreIdleTtl !== true && Date.now() - idleSince < minimum) return this.skipEviction('idle_ttl');
+      const overHeap = this.isOverResidentHeap(config);
+      const overCapacity = this.sessions.size > config.maxLiveSessions;
+      const now = Date.now();
+      const minimum = overCapacity || overHeap ? config.minIdleMs : config.idleTtlMs;
+      if (options?.ignoreIdleTtl !== true && now - idleSince < minimum) {
+        const allowYoungOverCapacity =
+          (overCapacity || overHeap) && !this.hasAgedIdleCandidate(sessionId, config.minIdleMs, now);
+        if (!allowYoungOverCapacity) return this.skipEviction('idle_ttl');
+      }
       const generation = entry.generation;
       this.evictionAttempts += 1;
       try {
@@ -603,9 +615,19 @@ export class SessionManager implements ISessionManager {
             `session ${options.sourceSessionId} does not exist`,
           );
         }
+        const sourceHandle = this.sessions.get(options.sourceSessionId);
+        if (options.turnIndex === undefined) {
+          await this.prepareForkSourceCheckpoints(sourceHandle);
+        }
         return this.runWorkspaceOperation(
           target.workspaceId,
-          () => target.controller.fork(options),
+          () => withForkCheckpointSource(
+            {
+              sourceSessionId: options.sourceSessionId,
+              sourceAgentWire: (agentId) => this.readLiveAgentWire(sourceHandle, agentId),
+            },
+            () => target.controller.fork(options),
+          ),
           target.release,
         );
       },
@@ -625,13 +647,51 @@ export class SessionManager implements ISessionManager {
             `session ${options.sourceSessionId} does not exist`,
           );
         }
+        const sourceHandle = this.sessions.get(options.sourceSessionId);
         return this.runWorkspaceOperation(
           target.workspaceId,
-          () => target.controller.createChild(options),
+          () => withForkCheckpointSource(
+            {
+              sourceSessionId: options.sourceSessionId,
+              sourceAgentWire: (agentId) => this.readLiveAgentWire(sourceHandle, agentId),
+            },
+            () => target.controller.createChild(options),
+          ),
           target.release,
         );
       },
     );
+  }
+
+  private readLiveAgentWire(
+    sourceHandle: ISessionScopeHandle | undefined,
+    agentId: string,
+  ): IWireService | undefined {
+    try {
+      const agents = sourceHandle?.accessor?.get(IAgentLifecycleService);
+      return agents?.get(agentId)?.accessor?.get(IWireService);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async prepareForkSourceCheckpoints(
+    sourceHandle: ISessionScopeHandle | undefined,
+  ): Promise<void> {
+    if (sourceHandle === undefined || this.isSessionActive(sourceHandle)) return;
+    let agents: IAgentLifecycleService | undefined;
+    try {
+      agents = sourceHandle.accessor?.get(IAgentLifecycleService);
+    } catch {
+      return;
+    }
+    if (agents === undefined) return;
+    for (const agent of agents.list()) {
+      try {
+        await agent.accessor.get(IEventDispatcher).saveReplayCheckpoint?.();
+      } catch {
+      }
+    }
   }
 
   async promoteAgent(options: PromoteAgentOptions): Promise<ISessionScopeHandle> {
@@ -1002,27 +1062,59 @@ export class SessionManager implements ISessionManager {
     return Math.max(usage.heapUsed, usage.heapTotal) >= config.maxResidentHeapBytes;
   }
 
-  private startResidencyReclaim(openingSessionId?: string): void {
+  private hasAgedIdleCandidate(excludeSessionId: string, minIdleMs: number, now: number): boolean {
+    for (const [id, entry] of this.residency.entries()) {
+      if (
+        id !== excludeSessionId &&
+        entry.pins === 0 &&
+        entry.idleSince !== undefined &&
+        this.sessions.has(id) &&
+        !this.isEphemeral(id) &&
+        now - entry.idleSince >= minIdleMs
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private async reclaimBeforeAdmission(openingSessionId?: string): Promise<void> {
+    if (this.disposed || !this.evictionEnabled()) return;
+    const config = this.residencyConfig();
+    if (this.sessions.size < config.maxLiveSessions && !this.isOverResidentHeap(config)) return;
+    if (this.residencyReclaim !== undefined) {
+      await this.residencyReclaim;
+      if (this.disposed) return;
+      const latest = this.residencyConfig();
+      if (this.sessions.size < latest.maxLiveSessions && !this.isOverResidentHeap(latest)) return;
+    }
+    this.startResidencyReclaim(openingSessionId, true);
+    await this.residencyReclaim;
+  }
+
+  private startResidencyReclaim(openingSessionId?: string, forAdmission = openingSessionId !== undefined): void {
     if (this.residencyReclaim !== undefined || !this.evictionEnabled()) return;
-    this.residencyReclaim = withoutRestoreAttempt(() => this.reclaimIdleResidency(openingSessionId))
+    this.residencyReclaim = withoutRestoreAttempt(() => this.reclaimIdleResidency(openingSessionId, forAdmission))
       .catch(onUnexpectedError).finally(() => { this.residencyReclaim = undefined; });
   }
 
-  private async reclaimIdleResidency(openingSessionId?: string): Promise<void> {
+  private async reclaimIdleResidency(openingSessionId?: string, forAdmission = openingSessionId !== undefined): Promise<void> {
     const config = this.residencyConfig();
     const skipped = new Set<string>();
     while (!this.disposed) {
       const overHeap = this.isOverResidentHeap(config);
-      const overCapacity = openingSessionId !== undefined
+      const overCapacity = forAdmission
         ? this.sessions.size >= config.maxLiveSessions
         : this.sessions.size > config.maxLiveSessions;
       if (!overHeap && !overCapacity) return;
       const now = Date.now();
-      const candidate = [...this.residency.entries()]
+      const idleCandidates = [...this.residency.entries()]
         .filter(([id, entry]) => id !== openingSessionId && !skipped.has(id) && entry.pins === 0 &&
-          entry.idleSince !== undefined && this.sessions.has(id) && !this.isEphemeral(id) &&
-          (overHeap || now - entry.idleSince >= config.minIdleMs))
-        .sort((left, right) => left[1].lastAccess - right[1].lastAccess)[0];
+          entry.idleSince !== undefined && this.sessions.has(id) && !this.isEphemeral(id))
+        .sort((left, right) => left[1].lastAccess - right[1].lastAccess);
+      const candidate = overHeap
+        ? idleCandidates[0]
+        : (idleCandidates.find(([, entry]) => now - entry.idleSince! >= config.minIdleMs) ?? idleCandidates[0]);
       if (candidate === undefined) return;
       const unloaded = await this.evictIfIdle(candidate[0], { ignoreIdleTtl: true });
       if (!unloaded) skipped.add(candidate[0]);
@@ -1041,18 +1133,24 @@ export class SessionManager implements ISessionManager {
     if (!this.evictionEnabled()) return;
     const config = this.residencyConfig();
     if (this.isOverResidentHeap(config)) {
-      this.startResidencyReclaim(undefined);
+      this.startResidencyReclaim(undefined, false);
       await this.residencyReclaim;
       return;
     }
     const capacityPressure = this.sessions.size > config.maxLiveSessions;
     const minimum = capacityPressure ? config.minIdleMs : config.idleTtlMs;
     const now = Date.now();
-    const candidates = [...this.residency.entries()]
-      .filter(([, entry]) => entry.pins === 0 && entry.idleSince !== undefined && now - entry.idleSince >= minimum)
+    const idleCandidates = [...this.residency.entries()]
+      .filter(([id, entry]) => entry.pins === 0 && entry.idleSince !== undefined && this.sessions.has(id) && !this.isEphemeral(id))
       .sort((left, right) => left[1].lastAccess - right[1].lastAccess);
-    for (const [sessionId] of candidates) {
+    const agedCandidates = idleCandidates.filter(([, entry]) => now - entry.idleSince! >= minimum);
+    for (const [sessionId] of agedCandidates) {
       if (await this.evictIfIdle(sessionId)) return;
+    }
+    if (capacityPressure && this.sessions.size > config.maxLiveSessions) {
+      for (const [sessionId] of idleCandidates) {
+        if (await this.evictIfIdle(sessionId, { ignoreIdleTtl: true })) return;
+      }
     }
   }
 

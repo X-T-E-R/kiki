@@ -34,7 +34,7 @@ import { withSessionOperation } from '../../../lib/sessionOperationLease';
 import { RemoteConnectionsChanged } from '../../../services/connections/events';
 import type { CredentialValidator } from '../../../services/auth/credentials';
 import type { IConnectionRegistry } from '../connectionRegistry';
-import { encodeJsonValueBounded } from './boundedJsonEncoder';
+import { encodeSharedOutboundFrame } from './boundedJsonEncoder';
 import {
   type EventEnvelope,
   type JournalLogger,
@@ -165,6 +165,7 @@ export class WsConnectionV1 implements BroadcastTarget {
   private outbound: unknown[] = [];
   /** Cached serialization for byte accounting and non-coalesced sends. */
   private outboundSerialized: Array<string | undefined> = [];
+  private outboundFrameBytes: number[] = [];
   private outboundBytes = 0;
   private flushTimer?: ReturnType<typeof setTimeout>;
   private backpressureRetryTimer?: ReturnType<typeof setTimeout>;
@@ -1104,6 +1105,7 @@ export class WsConnectionV1 implements BroadcastTarget {
     }
     this.outbound.push(msg);
     this.outboundSerialized.push(serialized.text);
+    this.outboundFrameBytes.push(serialized.text === undefined ? 0 : serialized.bytes);
     this.outboundBytes += serialized.bytes;
     if (this.outboundBytes + this.heldBytes > this.maxOutboundBufferBytes) {
       this.terminateSlowOrSilent('slow_consumer', {
@@ -1143,6 +1145,7 @@ export class WsConnectionV1 implements BroadcastTarget {
     if (this.closed || this.socket.readyState !== this.socket.OPEN) {
       this.outbound = [];
       this.outboundSerialized = [];
+      this.outboundFrameBytes = [];
       this.outboundBytes = 0;
       return;
     }
@@ -1154,19 +1157,41 @@ export class WsConnectionV1 implements BroadcastTarget {
     this.backpressureSince = undefined;
     this.overLimitBackpressureRounds = 0;
 
-    const serializedByFrame = new Map<unknown, string>();
-    const byteLengthsByFrame = new Map<unknown, number>();
-    for (let i = 0; i < this.outbound.length; i++) {
-      const text = this.outboundSerialized[i];
-      if (text !== undefined) {
-        serializedByFrame.set(this.outbound[i], text);
-        byteLengthsByFrame.set(this.outbound[i], Buffer.byteLength(text));
+    if (this.outbound.length > 1) {
+      const serializedByFrame = new Map<unknown, string>();
+      const byteLengthsByFrame = new Map<unknown, number>();
+      for (let i = 0; i < this.outbound.length; i++) {
+        const text = this.outboundSerialized[i];
+        if (text !== undefined) {
+          const bytes = this.outboundFrameBytes[i] ?? Buffer.byteLength(text);
+          serializedByFrame.set(this.outbound[i], text);
+          byteLengthsByFrame.set(this.outbound[i], bytes);
+        }
       }
+      this.outbound = coalesceFrames(this.outbound, byteLengthsByFrame);
+      const nextSerialized: Array<string | undefined> = new Array(this.outbound.length);
+      const nextBytes: number[] = new Array(this.outbound.length);
+      let totalBytes = 0;
+      for (let i = 0; i < this.outbound.length; i += 1) {
+        const frame = this.outbound[i];
+        const existingText = serializedByFrame.get(frame);
+        if (existingText !== undefined) {
+          const bytes = byteLengthsByFrame.get(frame)!;
+          nextSerialized[i] = existingText;
+          nextBytes[i] = bytes;
+          totalBytes += bytes;
+        } else {
+          const text = JSON.stringify(frame);
+          const bytes = text === undefined ? 0 : Buffer.byteLength(text);
+          nextSerialized[i] = text;
+          nextBytes[i] = bytes;
+          totalBytes += bytes;
+        }
+      }
+      this.outboundSerialized = nextSerialized;
+      this.outboundFrameBytes = nextBytes;
+      this.outboundBytes = totalBytes;
     }
-    this.outbound = coalesceFrames(this.outbound, byteLengthsByFrame);
-    this.outboundSerialized = this.outbound.map((frame) => serializedByFrame.get(frame) ?? JSON.stringify(frame));
-    const frameBytes = this.outboundSerialized.map((text) => (text === undefined ? 0 : Buffer.byteLength(text)));
-    this.outboundBytes = frameBytes.reduce((total, bytes) => total + bytes, 0);
     let sent = 0;
     try {
       for (let i = 0; i < this.outbound.length; i += 1) {
@@ -1177,7 +1202,7 @@ export class WsConnectionV1 implements BroadcastTarget {
         }
         const frame = this.outbound[i];
         const text = this.outboundSerialized[i];
-        const bytes = frameBytes[i] ?? 0;
+        const bytes = this.outboundFrameBytes[i] ?? 0;
         sent = i + 1;
         if (text === undefined) continue;
         this.outboundBytes -= bytes;
@@ -1186,6 +1211,7 @@ export class WsConnectionV1 implements BroadcastTarget {
             bytes > Math.min(64 * 1024, this.maxOutboundBufferBytes)) {
           this.outbound.splice(0, sent);
           this.outboundSerialized.splice(0, sent);
+          this.outboundFrameBytes.splice(0, sent);
           sent = 0;
           void this.sendFragments(text);
           return;
@@ -1200,10 +1226,12 @@ export class WsConnectionV1 implements BroadcastTarget {
         if (sent >= this.outbound.length) {
           this.outbound = [];
           this.outboundSerialized = [];
+          this.outboundFrameBytes = [];
           this.outboundBytes = 0;
         } else {
           this.outbound.splice(0, sent);
           this.outboundSerialized.splice(0, sent);
+          this.outboundFrameBytes.splice(0, sent);
         }
       }
     }
@@ -1281,6 +1309,7 @@ export class WsConnectionV1 implements BroadcastTarget {
     this.backpressureRetryTimer = undefined;
     this.outbound = [];
     this.outboundSerialized = [];
+    this.outboundFrameBytes = [];
     this.outboundBytes = 0;
     this.backpressureSince = undefined;
     this.overLimitBackpressureRounds = 0;
@@ -1306,14 +1335,7 @@ function serializeOutboundFrame(
   value: unknown,
   maxBytes: number,
 ): { text?: string; bytes: number } {
-  const encoded = encodeJsonValueBounded(value, maxBytes);
-  if (encoded.ok) {
-    return { text: encoded.buffer.toString('utf8'), bytes: encoded.bytes };
-  }
-  if (encoded.reason === 'exceeded') {
-    return { bytes: encoded.omittedBytesAtLeast };
-  }
-  return { bytes: Number.POSITIVE_INFINITY };
+  return encodeSharedOutboundFrame(value, maxBytes);
 }
 
 function terminalAttachmentKey(sessionId: string, terminalId: string): string {

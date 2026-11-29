@@ -244,12 +244,18 @@ async function waitForPersistedAgentProfile(
 ): Promise<PersistedAgentProfileSnapshot | undefined> {
   signal?.throwIfAborted();
   if (signal === undefined) return flight;
+  let onAbort: (() => void) | undefined;
   const aborted = new Promise<never>((_resolve, reject) => {
-    signal.addEventListener('abort', () => {
+    onAbort = () => {
       reject(signal.reason ?? new DOMException('The request was aborted', 'AbortError'));
-    }, { once: true });
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
   });
-  return Promise.race([flight, aborted]);
+  try {
+    return await Promise.race([flight, aborted]);
+  } finally {
+    if (onAbort !== undefined) signal.removeEventListener('abort', onAbort);
+  }
 }
 
 function persistedAgentProfileFlightMap(core: AgentProfileSnapshotHost): Map<string, PersistedAgentProfileFlight> {

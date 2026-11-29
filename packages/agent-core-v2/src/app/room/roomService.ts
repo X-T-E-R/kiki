@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
+import { setImmediate as yieldToEventLoop, setTimeout as delay } from 'node:timers/promises';
 
 import { Disposable } from '#/_base/di/lifecycle';
 import { ref, type LiveRef } from '#/_base/di/instantiation';
@@ -887,15 +887,12 @@ export class RoomService extends Disposable implements IRoomService {
         continue;
       }
       if (head?.id === questionId) return;
-      await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(resolve, 100);
-        const abort = (): void => {
-          clearTimeout(timer);
-          reject(signal.reason);
-        };
-        signal.addEventListener('abort', abort, { once: true });
-        timer.unref?.();
-      });
+      try {
+        await delay(100, undefined, { ref: false, signal });
+      } catch (error) {
+        if (signal.aborted) throw signal.reason;
+        throw error;
+      }
     }
   }
 

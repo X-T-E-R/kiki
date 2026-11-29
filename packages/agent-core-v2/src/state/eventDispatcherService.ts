@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash } from 'node:crypto';
 import { applyPatches, produce, produceWithPatches } from 'immer';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 
@@ -20,6 +22,7 @@ import { event2FromRecord, type Event2, type Event2Class } from '#/app/event/eve
 import { IEventBus } from '#/app/event/eventBus';
 import type { ContentPart } from '#/kosong/contract/message';
 import { OrderedHookSlot } from '#/hooks';
+import { readLogicalBytes } from '#/persistence/coldSegmentLog';
 import { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
 import { IFileSystemStorageService } from '#/persistence/interface/storage';
 import {
@@ -28,13 +31,14 @@ import {
 } from '#/session/replayCheckpointArchive';
 import {
   IWireService,
+  JOURNAL_BOUNDARY_HASH_BYTES,
   JOURNAL_HEAD_HASH_BYTES,
   JournalTailUnreadableError,
   type WireJournalIdentity,
   type WireJournalProgress,
 } from '#/wire/wire';
 import { WireError, WireErrors } from '#/wire/errors';
-import type { PartsTransformer } from '#/wire/record';
+import { AGENT_WIRE_RECORD_KEY, type PartsTransformer } from '#/wire/record';
 
 import { IEventDispatcher } from './eventDispatcher';
 import { StateError, StateErrors } from './errors';
@@ -70,6 +74,37 @@ export const REPLAY_INCREMENTAL_CHECKPOINT_BYTES = 256 * 1024 * 1024;
 export const REPLAY_INCREMENTAL_CHECKPOINT_INTERVAL_MS = 8_000;
 const REPLAY_CHECKPOINT_GROWTH_DELAY_MS = 1_000;
 export { REPLAY_ABI_VERSION, type ReplayCheckpointWire };
+
+/** Source-session hint allowing a forked agent's dispatcher to seed from its parent's verified checkpoint and replay only the post-checkpoint tail. */
+export interface ForkCheckpointSource {
+  readonly sourceSessionId: string;
+  readonly sourceAgentWire?: (agentId: string) => IWireService | undefined;
+}
+
+const ownFoldTypesCache = new WeakMap<ReplayableStateKey<any>, ReadonlySet<string>>();
+
+function hasDomainFoldForEventType(key: ReplayableStateKey<any>, eventType: string): boolean {
+  let types = ownFoldTypesCache.get(key);
+  if (types === undefined) {
+    const set = new Set<string>();
+    for (const cls of key.replayable.folds.keys()) {
+      set.add(cls.type);
+    }
+    types = set;
+    ownFoldTypesCache.set(key, types);
+  }
+  return types.has(eventType);
+}
+
+const forkCheckpointSourceStorage = new AsyncLocalStorage<ForkCheckpointSource>();
+
+/** Runs `fn` with a fork checkpoint source hint visible to `EventDispatcherService.restore`. */
+export function withForkCheckpointSource<T>(
+  source: ForkCheckpointSource,
+  fn: () => T,
+): T {
+  return forkCheckpointSourceStorage.run(source, fn);
+}
 
 export interface ReplayCheckpointEnvelope {
   readonly format: 1;
@@ -371,10 +406,16 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
         const ctx = new FoldContextImpl(this, silent, pluginRegistry, anchor);
         let previous = this.agentState.get(key);
         const tracksPatches = !silent || keepsUndoCheckpoints(key) || meta.checkpoints.length > 0;
+        const protocolWrapperOnly =
+          !hasDomainFoldForEventType(key, event.type) &&
+          event.type !== 'context.undo';
         let next: any;
         let patches: readonly import('immer').Patch[] = [];
         let inversePatches: readonly import('immer').Patch[] = [];
-        if (!tracksPatches && key.replayable.directSilentFold === true) {
+        if (protocolWrapperOnly) {
+          fold(previous, event, ctx);
+          next = previous;
+        } else if (!tracksPatches && key.replayable.directSilentFold === true) {
           const direct = fold(previous, event, ctx);
           next = direct === undefined ? previous : direct;
         } else {
@@ -704,6 +745,17 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
           REPLAY_ABI_VERSION,
         );
       }
+      let fromForkSource: { readonly sourceAgentScope: string; readonly sourceWire?: IWireService } | undefined;
+      if (envelope === undefined) {
+        const forkCandidate = await this.loadForkSourceCheckpointEnvelope(docs);
+        if (forkCandidate !== undefined) {
+          envelope = forkCandidate.envelope;
+          fromForkSource = {
+            sourceAgentScope: forkCandidate.sourceAgentScope,
+            sourceWire: forkCandidate.sourceWire,
+          };
+        }
+      }
       if (envelope?.format !== 1 || envelope.replayAbi !== REPLAY_ABI_VERSION) return undefined;
       const names = new Set(envelope.stateNames);
       if (names.size !== envelope.stateNames.length) return undefined;
@@ -717,16 +769,18 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
       const missing = keys.filter((key) => !names.has(key.name));
       if (missing.some((key) => envelope.pluginInterpretation !== undefined ||
         key !== pluginStateKeys.conversation && key !== pluginStateKeys.world)) return undefined;
-      const upgraded = missing.length > 0 || keys.length !== names.size;
-      const verified = await verifyReplayCheckpointWire(envelope.wire, {
-        size: wire.size,
-        mtimeMs: wire.mtimeMs,
-        headHash: () => Promise.resolve(wire.headHash),
-        storeGeneration: () => Promise.resolve(wire.storeGeneration),
-        boundarySha256: (byteLength) => this.wire.journalBoundarySha256?.(byteLength) ?? Promise.resolve(undefined),
-        prefixSha256: (byteLength) => this.wire.journalSha256?.(byteLength) ?? Promise.resolve(undefined),
-        sealedDigest: this.wire.sealedJournalDigest === undefined ? undefined : () => this.wire.sealedJournalDigest!(),
-      });
+      const upgraded = fromForkSource !== undefined || missing.length > 0 || keys.length !== names.size;
+      const verified = fromForkSource !== undefined
+        ? await this.verifyForkSourceCheckpointWire(envelope.wire, wire, fromForkSource)
+        : await verifyReplayCheckpointWire(envelope.wire, {
+            size: wire.size,
+            mtimeMs: wire.mtimeMs,
+            headHash: () => Promise.resolve(wire.headHash),
+            storeGeneration: () => Promise.resolve(wire.storeGeneration),
+            boundarySha256: (byteLength) => this.wire.journalBoundarySha256?.(byteLength) ?? Promise.resolve(undefined),
+            prefixSha256: (byteLength) => this.wire.journalSha256?.(byteLength) ?? Promise.resolve(undefined),
+            sealedDigest: this.wire.sealedJournalDigest === undefined ? undefined : () => this.wire.sealedJournalDigest!(),
+          });
       if (verified === undefined) return undefined;
       const { tailByte } = verified;
       const payload = await decodeReplayCheckpointGraphAsync(envelope.graph) as ReplayCheckpointPayload;
@@ -772,6 +826,123 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
       this.resetReplayableState();
       return undefined;
     }
+  }
+
+  private async loadForkSourceCheckpointEnvelope(
+    docs: IAtomicDocumentStore,
+  ): Promise<{
+    readonly envelope: ReplayCheckpointEnvelope;
+    readonly sourceAgentScope: string;
+    readonly sourceWire?: IWireService;
+  } | undefined> {
+    const forkSource = forkCheckpointSourceStorage.getStore();
+    const scope = this.scope.current;
+    if (forkSource === undefined || scope === undefined) return undefined;
+    const targetAgentScope = scope.scope();
+    const agentSuffix = `/agents/${scope.agentId}`;
+    if (!targetAgentScope.endsWith(agentSuffix)) return undefined;
+    const targetSessionScope = targetAgentScope.slice(0, -agentSuffix.length);
+    const lastSlash = targetSessionScope.lastIndexOf('/');
+    const targetSessionId = lastSlash === -1 ? targetSessionScope : targetSessionScope.slice(lastSlash + 1);
+    if (targetSessionId === forkSource.sourceSessionId) return undefined;
+    const sourceSessionScope = lastSlash === -1
+      ? forkSource.sourceSessionId
+      : `${targetSessionScope.slice(0, lastSlash + 1)}${forkSource.sourceSessionId}`;
+    const sourceAgentScope = `${sourceSessionScope}${agentSuffix}`;
+    const sourceCheckpointScope = `${sourceAgentScope}/${REPLAY_CHECKPOINT_SCOPE}`;
+    let envelope = await docs.get<ReplayCheckpointEnvelope>(sourceCheckpointScope, REPLAY_CHECKPOINT_KEY);
+    if (envelope === undefined && this.storage?.current !== undefined) {
+      envelope = await readArchivedReplayCheckpointEnvelope(
+        this.storage.current,
+        sourceCheckpointScope,
+        REPLAY_ABI_VERSION,
+      );
+    }
+    if (envelope === undefined) return undefined;
+    return {
+      envelope,
+      sourceAgentScope,
+      sourceWire: forkSource.sourceAgentWire?.(scope.agentId),
+    };
+  }
+
+  private async verifyForkSourceCheckpointWire(
+    checkpointWire: ReplayCheckpointWire | undefined,
+    targetWire: WireJournalIdentity,
+    source: { readonly sourceAgentScope: string; readonly sourceWire?: IWireService },
+  ): Promise<{ readonly offset: number; readonly tailByte?: number } | undefined> {
+    if (
+      checkpointWire === undefined ||
+      checkpointWire.headHash === undefined ||
+      !Number.isSafeInteger(checkpointWire.size) ||
+      checkpointWire.size < 0 ||
+      !Number.isSafeInteger(targetWire.size) ||
+      targetWire.size < checkpointWire.size
+    ) {
+      return undefined;
+    }
+    if (checkpointWire.size >= JOURNAL_HEAD_HASH_BYTES && targetWire.headHash !== checkpointWire.headHash) {
+      return undefined;
+    }
+    if (isSha256(checkpointWire.boundarySha256)) {
+      const targetBoundary = await this.wire.journalBoundarySha256?.(checkpointWire.size);
+      if (targetBoundary !== checkpointWire.boundarySha256) return undefined;
+    }
+    const sourceWire = source.sourceWire;
+    const storage = this.storage?.current;
+    let sourceVerified: { readonly offset: number; readonly tailByte?: number } | undefined;
+    if (sourceWire?.journalIdentity !== undefined) {
+      const identity = await sourceWire.journalIdentity().catch(() => undefined);
+      if (identity !== undefined) {
+        sourceVerified = await verifyReplayCheckpointWire(checkpointWire, {
+          size: identity.size,
+          mtimeMs: identity.mtimeMs,
+          headHash: () => Promise.resolve(identity.headHash),
+          storeGeneration: () => Promise.resolve(identity.storeGeneration),
+          boundarySha256: (byteLength) => sourceWire.journalBoundarySha256?.(byteLength) ?? Promise.resolve(undefined),
+          prefixSha256: (byteLength) => sourceWire.journalSha256?.(byteLength) ?? Promise.resolve(undefined),
+          sealedDigest: sourceWire.sealedJournalDigest === undefined ? undefined : () => sourceWire.sealedJournalDigest!(),
+        });
+      }
+    } else if (storage !== undefined) {
+      const [sourceSize, sourceMtime] = await Promise.all([
+        storage.size(source.sourceAgentScope, AGENT_WIRE_RECORD_KEY).catch(() => undefined),
+        storage.mtime(source.sourceAgentScope, AGENT_WIRE_RECORD_KEY).catch(() => undefined),
+      ]);
+      if (sourceSize !== undefined && sourceMtime !== undefined) {
+        const digestSource = (start: number, end: number) =>
+          digestLogicalWireRange(storage, source.sourceAgentScope, start, end);
+        sourceVerified = await verifyReplayCheckpointWire(checkpointWire, {
+          size: sourceSize,
+          mtimeMs: sourceMtime,
+          headHash: async () => (await digestSource(0, Math.min(sourceSize, JOURNAL_HEAD_HASH_BYTES)))?.slice(0, 32),
+          storeGeneration: async () => {
+            const bytes = await storage.read(source.sourceAgentScope, `${AGENT_WIRE_RECORD_KEY}.generation`);
+            return bytes === undefined ? 'legacy' : new TextDecoder().decode(bytes);
+          },
+          boundarySha256: (end) => digestSource(Math.max(0, end - JOURNAL_BOUNDARY_HASH_BYTES), end),
+          prefixSha256: (end) => end < JOURNAL_HEAD_HASH_BYTES ? digestSource(0, end) : Promise.resolve(undefined),
+        });
+      }
+    }
+    if (sourceVerified === undefined) return undefined;
+    if (checkpointWire.size > 0) {
+      if (this.wire.journalSha256 === undefined) return undefined;
+      const targetPrefixPromise = this.wire.journalSha256(checkpointWire.size);
+      const sourcePrefixPromise = isSha256(checkpointWire.prefixSha256)
+        ? Promise.resolve(checkpointWire.prefixSha256)
+        : sourceWire?.journalSha256 !== undefined
+          ? sourceWire.journalSha256(checkpointWire.size)
+          : storage !== undefined
+            ? digestLogicalWireRange(storage, source.sourceAgentScope, 0, checkpointWire.size)
+            : Promise.resolve(undefined);
+      const [targetPrefixSha256, sourcePrefixSha256] = await Promise.all([targetPrefixPromise, sourcePrefixPromise]);
+      if (!isSha256(targetPrefixSha256) || targetPrefixSha256 !== sourcePrefixSha256) return undefined;
+    }
+    return {
+      offset: checkpointWire.size,
+      tailByte: targetWire.size > checkpointWire.size ? checkpointWire.size : undefined,
+    };
   }
 
   private resetReplayableState(): void {
@@ -1023,9 +1194,7 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
     for (const key of this.folded.states) {
       if (key.replayable.directSilentFold === true) {
         const value = this.agentState.get(key);
-        if (Array.isArray(value) && !Object.isFrozen(value)) {
-          Object.freeze(value);
-        }
+        freezeDirectSilentValue(value);
       }
     }
   }
@@ -1161,6 +1330,38 @@ function isDenseArray(value: unknown): value is readonly unknown[] {
 
 function isSha256(value: unknown): value is string {
   return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+}
+
+async function digestLogicalWireRange(
+  storage: IFileSystemStorageService,
+  scope: string,
+  start: number,
+  end: number,
+): Promise<string | undefined> {
+  if (end <= start) return createHash('sha256').digest('hex');
+  const hash = createHash('sha256');
+  let read = 0;
+  for await (const bytes of readLogicalBytes(storage, scope, AGENT_WIRE_RECORD_KEY, { start, end: end - 1 }, { chunkBytes: 64 * 1024 })) {
+    hash.update(bytes);
+    read += bytes.byteLength;
+  }
+  return read === end - start ? hash.digest('hex') : undefined;
+}
+
+function freezeDirectSilentValue(value: unknown): void {
+  if (value === null || typeof value !== 'object') return;
+  if (Array.isArray(value)) {
+    if (!Object.isFrozen(value)) Object.freeze(value);
+    return;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return;
+  for (const field of Object.values(value as Record<string, unknown>)) {
+    if (field !== null && typeof field === 'object' && !Object.isFrozen(field)) {
+      Object.freeze(field);
+    }
+  }
+  if (!Object.isFrozen(value)) Object.freeze(value);
 }
 
 function isStateMeta(value: unknown): value is StateMeta {

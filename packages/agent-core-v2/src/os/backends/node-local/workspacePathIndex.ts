@@ -272,6 +272,7 @@ export class WorkspacePathIndex {
   private started = false;
   private disposed = false;
   private watching = false;
+  private watcherFailed = false;
   private overflowed = false;
   private rootDeleted = false;
   private hadCommittedSnapshot = false;
@@ -324,9 +325,28 @@ export class WorkspacePathIndex {
     }
   }
 
-  private ensureStarted(triggerRefresh = true): void {
-    if (this.started || this.disposed || this.networkRoot) return;
-    this.started = true;
+  private closeWatcher(): void {
+    this.watching = false;
+    this.watcher?.close();
+    this.watcher = undefined;
+    if (this.repair !== undefined) {
+      clearInterval(this.repair);
+      this.repair = undefined;
+    }
+    this.clearWatcherPending();
+  }
+
+  private ensureWatcher(): void {
+    if (
+      this.watching ||
+      this.watcherFailed ||
+      this.disposed ||
+      this.networkRoot ||
+      this.rootDeleted ||
+      this.overflowed
+    ) {
+      return;
+    }
     try {
       if (!this.watchRootIsDirectory()) {
         this.rootDeleted = true;
@@ -336,18 +356,15 @@ export class WorkspacePathIndex {
       this.watcher = this.watchFn(this.root, { recursive: true }, (_kind, filename) => {
         if (isDeletedSpin()) {
           this.rootDeleted = true;
-          this.watching = false;
           this.hadCommittedSnapshot = false;
           this.reconcileQueued = false;
           this.activeScan = undefined;
           this.refreshController?.abort();
           this.refreshController = undefined;
-          this.clearWatcherPending();
+          this.closeWatcher();
           this.clearPublishedState();
           this.trigram?.reset();
           this.emitMutation(undefined);
-          this.watcher?.close();
-          this.watcher = undefined;
           return;
         }
         if (filename !== null && filename.split(/[\\/]/u).some(isAlwaysIgnoredPathSegment)) return;
@@ -365,8 +382,8 @@ export class WorkspacePathIndex {
           this.rootDeleted = true;
         }
         this.error = error;
-        this.watching = false;
-        this.clearWatcherPending();
+        this.watcherFailed = true;
+        this.closeWatcher();
         if (this.activeScan !== undefined) {
           this.loseScanFidelity(this.activeScan);
         } else {
@@ -376,19 +393,30 @@ export class WorkspacePathIndex {
           this.fuzzyCache.clear();
         }
         this.emitMutation(undefined);
-        this.watcher?.close();
-        this.watcher = undefined;
       });
       this.watcher.unref();
       this.watching = true;
-    } catch (error) {
-      this.error = error;
-    }
-    if (this.watching) {
       this.repair = setInterval(() => { this.scheduleReconcile(); }, 10 * 60_000);
       this.repair.unref();
-      if (triggerRefresh) void this.refresh();
+    } catch (error) {
+      this.error = error;
+      this.watcherFailed = true;
     }
+  }
+
+  private ensureStarted(triggerRefresh = true): void {
+    if (this.started || this.disposed || this.networkRoot) return;
+    this.started = true;
+    try {
+      if (!this.watchRootIsDirectory()) {
+        this.rootDeleted = true;
+        return;
+      }
+    } catch (error) {
+      this.error = error;
+      return;
+    }
+    if (triggerRefresh) void this.refresh();
   }
 
   private armReconcileTimer(): void {
@@ -738,6 +766,7 @@ export class WorkspacePathIndex {
         if (inventory.overflow) {
           if (this.disposed || revision !== this.revision || this.activeScan !== scan) return;
           this.overflowed = true;
+          this.closeWatcher();
           this.hadCommittedSnapshot = false;
           this.reconcileQueued = false;
           this.clearPublishedState();
@@ -833,6 +862,7 @@ export class WorkspacePathIndex {
           this.trigram?.rebuild(this.current);
         }
         this.error = undefined;
+        this.ensureWatcher();
       }, error => {
         if (!refreshController.signal.aborted) this.error = error;
       })
@@ -999,12 +1029,9 @@ export class WorkspacePathIndex {
   async dispose(): Promise<void> {
     this.disposed = true;
     this.controller.abort();
-    this.watcher?.close();
-    this.watcher = undefined;
+    this.closeWatcher();
     if (this.timer !== undefined) clearTimeout(this.timer);
     if (this.publishTimer !== undefined) clearTimeout(this.publishTimer);
-    if (this.repair !== undefined) clearInterval(this.repair);
-    this.clearWatcherPending();
     this.clearPublishedState();
     this.activeScan = undefined;
     this.refreshController = undefined;

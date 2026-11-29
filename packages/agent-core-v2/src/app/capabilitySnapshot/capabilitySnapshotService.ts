@@ -1,8 +1,11 @@
+import { ref, type LiveRef } from '#/_base/di/instantiation';
+import { Disposable, type IDisposable } from '#/_base/di/lifecycle';
 import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
 import { LifecycleScope } from '#/app/scopes';
 import { IConfigService } from '#/app/config/config';
 import { BRANCH_CONFIG_SECTION, type BranchConfig } from '#/app/branch/configSection';
 import { MEMORY_SECTION, memoryEnabled, type MemoryConfig } from '#/app/memory/configSection';
+import { ISessionManager } from '#/app/sessionManager/sessionManager';
 import { THREAD_COMMUNICATION_SECTION, type ThreadCommunicationConfig } from '#/app/threadCommunication/configSection';
 
 import { ICapabilitySnapshotService, type CapabilitySnapshotChange } from './capabilitySnapshot';
@@ -10,6 +13,7 @@ import { ICapabilitySnapshotService, type CapabilitySnapshotChange } from './cap
 const MEMORY_TOOLS = new Set(['MemoryWrite', 'MemorySearch', 'MemoryRead']);
 const THREAD_TOOLS = new Set(['ThreadList', 'ThreadRead', 'ThreadSend', 'ThreadWait', 'RoomRead', 'RoomAdd']);
 const BRANCH_TOOLS = new Set(['Branch']);
+const MAX_CACHED_SESSIONS = 4_096;
 
 interface SessionSnapshot {
   readonly workspaceId: string;
@@ -18,18 +22,41 @@ interface SessionSnapshot {
   thread: boolean;
 }
 
-export class CapabilitySnapshotService implements ICapabilitySnapshotService {
+export class CapabilitySnapshotService extends Disposable implements ICapabilitySnapshotService {
   declare readonly _serviceBrand: undefined;
   private readonly bySession = new Map<string, SessionSnapshot>();
+  private sessionDeleteSubscription: IDisposable | undefined;
   readonly ready: Promise<void>;
 
-  constructor(@IConfigService private readonly config: IConfigService) {
+  constructor(
+    @IConfigService private readonly config: IConfigService,
+    @ref(ISessionManager) private readonly sessions?: LiveRef<ISessionManager>,
+  ) {
+    super();
+    this.bindSessionDeletion(this.sessions?.current);
+    if (this.sessions !== undefined) {
+      this._register(this.sessions.onDidChange(() => this.bindSessionDeletion(this.sessions?.current)));
+    }
+    this._register({
+      dispose: () => {
+        void this.sessionDeleteSubscription?.dispose();
+        this.sessionDeleteSubscription = undefined;
+        this.bySession.clear();
+      },
+    });
     this.ready = config.ready.then(() => {
       for (const snapshot of this.bySession.values()) {
         snapshot.memory = this.readMemory(snapshot.workspaceId);
         snapshot.memoryWrite = this.readMemoryWrite(snapshot.workspaceId);
         snapshot.thread = this.readThread();
       }
+    });
+  }
+
+  private bindSessionDeletion(manager: ISessionManager | undefined): void {
+    void this.sessionDeleteSubscription?.dispose();
+    this.sessionDeleteSubscription = manager?.onDidDeleteSession?.(({ sessionId }) => {
+      this.bySession.delete(sessionId);
     });
   }
 
@@ -74,8 +101,16 @@ export class CapabilitySnapshotService implements ICapabilitySnapshotService {
     if (snapshot === undefined) {
       snapshot = { workspaceId, memory: this.readMemory(workspaceId), memoryWrite: this.readMemoryWrite(workspaceId), thread: this.readThread() };
       this.bySession.set(sessionId, snapshot);
+      while (this.bySession.size > MAX_CACHED_SESSIONS) {
+        const oldest = this.bySession.keys().next().value;
+        if (oldest === undefined) break;
+        this.bySession.delete(oldest);
+      }
     } else if (snapshot.workspaceId !== workspaceId) {
       throw new Error(`Session "${sessionId}" belongs to another workspace.`);
+    } else {
+      this.bySession.delete(sessionId);
+      this.bySession.set(sessionId, snapshot);
     }
     return snapshot;
   }
