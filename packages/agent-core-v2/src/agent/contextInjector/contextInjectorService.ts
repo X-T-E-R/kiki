@@ -14,7 +14,7 @@ import { IAgentSystemReminderService, wrapSystemReminder } from '#/agent/systemR
 import { IEventBus } from '#/app/event/eventBus';
 import type { ContentPart } from '#/kosong/contract/message';
 import type { ContextMessage } from '#/agent/contextMemory/types';
-import { CAPABILITY_PROVIDERS, capabilitySourceMessage, type CapabilityDeltaPart } from './capabilityDelta';
+import { CAPABILITY_PROVIDERS, capabilityDeltaParts, capabilitySourceMessage, type CapabilityDeltaPart } from './capabilityDelta';
 import {
   IAgentContextInjectorService,
   type ContextInjectionContent,
@@ -33,6 +33,14 @@ export class AgentContextInjectorService extends Service implements IAgentContex
   declare readonly _serviceBrand: undefined;
   private readonly entries = new Set<ContextInjectionEntry>();
   private compactionRearmPending = false;
+  private indexedHistory: readonly ContextMessage[] | undefined;
+  private indexedLength = 0;
+  private indexedFirst: ContextMessage | undefined;
+  private indexedMid: ContextMessage | undefined;
+  private indexedPrevLast: ContextMessage | undefined;
+  private indexedLast: ContextMessage | undefined;
+  private readonly indexedInjections = new Map<number, ContextMessage>();
+  private readonly positionsByVariant = new Map<string, number[]>();
 
   constructor(
     @IAgentContextMemoryService private readonly context: IAgentContextMemoryService,
@@ -50,6 +58,7 @@ export class AgentContextInjectorService extends Service implements IAgentContex
     );
     this._register(
       this.eventBus.subscribe(ContextSpliced, (splice) => {
+        if (splice.deleteCount > 0) this.resetInjectionIndex();
         if (isCompactionSplice(splice)) this.compactionRearmPending = true;
       }),
     );
@@ -155,13 +164,122 @@ export class AgentContextInjectorService extends Service implements IAgentContex
     }
   }
 
+  private resetInjectionIndex(): void {
+    this.indexedHistory = undefined;
+    this.indexedLength = 0;
+    this.indexedFirst = undefined;
+    this.indexedMid = undefined;
+    this.indexedPrevLast = undefined;
+    this.indexedLast = undefined;
+    this.indexedInjections.clear();
+    this.positionsByVariant.clear();
+  }
+
+  private indexMessageAt(index: number, message: ContextMessage): void {
+    const origin = message.origin;
+    if (origin?.kind !== 'injection') return;
+    this.indexedInjections.set(index, message);
+    const variant = origin.variant;
+    let list = this.positionsByVariant.get(variant);
+    if (list === undefined) {
+      list = [index];
+      this.positionsByVariant.set(variant, list);
+    } else {
+      list.push(index);
+    }
+    if (variant === 'capability_delta') {
+      const seen = new Set<string>([variant]);
+      for (const part of capabilityDeltaParts(message)) {
+        if (seen.has(part.variant)) continue;
+        seen.add(part.variant);
+        let partList = this.positionsByVariant.get(part.variant);
+        if (partList === undefined) {
+          partList = [index];
+          this.positionsByVariant.set(part.variant, partList);
+        } else {
+          partList.push(index);
+        }
+      }
+    }
+  }
+
+  private removeIndexedInjectionAt(index: number): void {
+    const previous = this.indexedInjections.get(index);
+    if (previous === undefined) return;
+    this.indexedInjections.delete(index);
+    const origin = previous.origin;
+    if (origin?.kind !== 'injection') return;
+    const removeFromVariant = (variant: string): void => {
+      const list = this.positionsByVariant.get(variant);
+      if (list === undefined) return;
+      const pos = list.lastIndexOf(index);
+      if (pos !== -1) list.splice(pos, 1);
+      if (list.length === 0) this.positionsByVariant.delete(variant);
+    };
+    removeFromVariant(origin.variant);
+    if (origin.variant === 'capability_delta') {
+      const seen = new Set<string>([origin.variant]);
+      for (const part of capabilityDeltaParts(previous)) {
+        if (seen.has(part.variant)) continue;
+        seen.add(part.variant);
+        removeFromVariant(part.variant);
+      }
+    }
+  }
+
+  private canExtendPrefix(history: readonly ContextMessage[], prefixLen: number): boolean {
+    if (prefixLen === 0) return true;
+    if (history.length < prefixLen) return false;
+    if (history[0] !== this.indexedFirst) return false;
+    const midIndex = this.indexedLength >> 1;
+    if (midIndex < prefixLen && history[midIndex] !== this.indexedMid) return false;
+    if (prefixLen === this.indexedLength) {
+      if (history[prefixLen - 1] !== this.indexedLast) return false;
+    } else if (prefixLen === this.indexedLength - 1) {
+      if (history[prefixLen - 1] !== this.indexedPrevLast) return false;
+    }
+    for (const [pos, expected] of this.indexedInjections) {
+      if (pos < prefixLen && history[pos] !== expected) return false;
+    }
+    return true;
+  }
+
+  private syncInjectionIndex(history: readonly ContextMessage[]): void {
+    const len = history.length;
+    if (this.indexedHistory === history && this.indexedLength === len) return;
+    let startIndex = 0;
+    if (this.indexedLength > 0 && len >= this.indexedLength) {
+      if (this.canExtendPrefix(history, this.indexedLength)) {
+        startIndex = this.indexedLength;
+      } else if (this.indexedLength > 1 && this.canExtendPrefix(history, this.indexedLength - 1)) {
+        startIndex = this.indexedLength - 1;
+        this.removeIndexedInjectionAt(startIndex);
+      } else {
+        this.resetInjectionIndex();
+      }
+    } else {
+      this.resetInjectionIndex();
+    }
+    for (let i = startIndex; i < len; i += 1) {
+      this.indexMessageAt(i, history[i]!);
+    }
+    this.indexedHistory = history;
+    this.indexedLength = len;
+    this.indexedFirst = len > 0 ? history[0] : undefined;
+    this.indexedMid = len > 0 ? history[len >> 1] : undefined;
+    this.indexedPrevLast = len > 1 ? history[len - 2] : undefined;
+    this.indexedLast = len > 0 ? history[len - 1] : undefined;
+  }
+
   private providerContext(
     entry: ContextInjectionEntry,
     isNewTurn: boolean,
     step?: BeforeStepContext,
   ): ContextInjectionContext<unknown> {
     const history = this.context.get();
-    const injectedPositions = findInjections(history, entry.name);
+    this.syncInjectionIndex(history);
+    const indexed = this.positionsByVariant.get(entry.name);
+    const injectedPositions = indexed === undefined ? [] : [...indexed];
     const lastInjectedAt = injectedPositions.at(-1) ?? null;
     const lastInjection = lastInjectedAt === null ? undefined : capabilitySourceMessage(history[lastInjectedAt]!, entry.name);
     return {
@@ -261,19 +379,6 @@ function isInjectionResult(
     !Array.isArray(content) &&
     'content' in content
   );
-}
-
-function findInjections(
-  history: readonly ContextMessage[],
-  variant: string,
-): number[] {
-  const positions: number[] = [];
-  history.forEach((message, index) => {
-    if (capabilitySourceMessage(message, variant) !== undefined) {
-      positions.push(index);
-    }
-  });
-  return positions;
 }
 
 registerScopedService(

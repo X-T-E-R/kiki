@@ -1,5 +1,8 @@
 const MAX_JSON_ENCODE_DEPTH = 512;
 const MAX_STREAM_JSON_DEPTH = 1024;
+const FAST_PATH_MAX_NODES = 512;
+const FAST_PATH_MAX_DEPTH = 64;
+const FAST_PATH_MAX_UPPER_BYTES = 8 * 1024 * 1024;
 const MAX_CAPTURED_KEY_BYTES = 64;
 const MAX_CAPTURED_SCALAR_BYTES = 512;
 const REUSABLE_SCRATCH_BYTES = 256 * 1024;
@@ -19,6 +22,191 @@ export type BoundedJsonEncodeResult =
   | { readonly ok: true; readonly buffer: Buffer; readonly bytes: number }
   | { readonly ok: false; readonly reason: 'exceeded'; readonly omittedBytesAtLeast: number }
   | { readonly ok: false; readonly reason: 'invalid'; readonly error: unknown };
+
+/** Result of encoding a JSON value as a UTF-8 JSON string under a strict UTF-8 byte cap. */
+export type BoundedJsonTextResult =
+  | { readonly ok: true; readonly text: string; readonly bytes: number }
+  | { readonly ok: false; readonly reason: 'exceeded'; readonly omittedBytesAtLeast: number }
+  | { readonly ok: false; readonly reason: 'invalid'; readonly error: unknown };
+
+interface SharedOutboundFrameEntry {
+  readonly ok: boolean;
+  readonly text?: string;
+  readonly bytes: number;
+  readonly maxCheckedBytes: number;
+}
+
+const sharedOutboundFrames = new WeakMap<object, SharedOutboundFrameEntry | null>();
+
+/** Marks an immutable broadcast frame so fan-out across multiple subscribers serializes it at most once. */
+export function markSharedOutboundFrame<T extends object>(frame: T): T {
+  if (!sharedOutboundFrames.has(frame)) {
+    sharedOutboundFrames.set(frame, null);
+  }
+  return frame;
+}
+
+/** Encodes a frame using the shared broadcast serialization cache when marked, while still enforcing each connection's byte ceiling. */
+export function encodeSharedOutboundFrame(
+  value: unknown,
+  maxBytes: number,
+): { readonly text?: string; readonly bytes: number } {
+  if (typeof value === 'object' && value !== null) {
+    const cached = sharedOutboundFrames.get(value);
+    if (cached !== undefined) {
+      if (cached !== null) {
+        if (cached.ok) {
+          return cached.bytes <= maxBytes
+            ? { text: cached.text, bytes: cached.bytes }
+            : { bytes: cached.bytes };
+        }
+        if (maxBytes <= cached.maxCheckedBytes) {
+          return { bytes: cached.bytes };
+        }
+      }
+      const encoded = encodeJsonTextBounded(value, maxBytes);
+      if (encoded.ok) {
+        sharedOutboundFrames.set(value, {
+          ok: true,
+          text: encoded.text,
+          bytes: encoded.bytes,
+          maxCheckedBytes: maxBytes,
+        });
+        return { text: encoded.text, bytes: encoded.bytes };
+      }
+      if (encoded.reason === 'exceeded') {
+        sharedOutboundFrames.set(value, {
+          ok: false,
+          bytes: encoded.omittedBytesAtLeast,
+          maxCheckedBytes: maxBytes,
+        });
+        return { bytes: encoded.omittedBytesAtLeast };
+      }
+      return { bytes: Number.POSITIVE_INFINITY };
+    }
+  }
+  const encoded = encodeJsonTextBounded(value, maxBytes);
+  if (encoded.ok) {
+    return { text: encoded.text, bytes: encoded.bytes };
+  }
+  if (encoded.reason === 'exceeded') {
+    return { bytes: encoded.omittedBytesAtLeast };
+  }
+  return { bytes: Number.POSITIVE_INFINITY };
+}
+
+type FastPathProbe =
+  | { readonly kind: 'native' }
+  | { readonly kind: 'fallback' }
+  | { readonly kind: 'exceeded'; readonly omittedBytesAtLeast: number };
+
+function probeNativeJsonFastPath(value: unknown, maxBytes: number): FastPathProbe {
+  const upperLimit = Math.min(FAST_PATH_MAX_UPPER_BYTES, Math.max(maxBytes * 6, 4096));
+  let nodes = 0;
+  let minBytes = 0;
+  let upperBytes = 0;
+  const seen = new Set<object>();
+
+  const visit = (current: unknown, depth: number, inArray: boolean): FastPathProbe | undefined => {
+    if (current === null) {
+      minBytes += 4;
+      upperBytes += 4;
+      return minBytes > maxBytes ? { kind: 'exceeded', omittedBytesAtLeast: minBytes } : undefined;
+    }
+    const kind = typeof current;
+    if (kind === 'string') {
+      const len = (current as string).length;
+      minBytes += len + 2;
+      if (minBytes > maxBytes) return { kind: 'exceeded', omittedBytesAtLeast: minBytes };
+      upperBytes += len * 6 + 2;
+      return upperBytes > upperLimit ? { kind: 'fallback' } : undefined;
+    }
+    if (kind === 'boolean') {
+      minBytes += 4;
+      upperBytes += 5;
+      return minBytes > maxBytes ? { kind: 'exceeded', omittedBytesAtLeast: minBytes } : undefined;
+    }
+    if (kind === 'number') {
+      minBytes += 1;
+      upperBytes += 25;
+      return minBytes > maxBytes ? { kind: 'exceeded', omittedBytesAtLeast: minBytes } : undefined;
+    }
+    if (kind === 'undefined' || kind === 'function' || kind === 'symbol') {
+      if (depth === 0) return { kind: 'fallback' };
+      if (inArray) {
+        minBytes += 4;
+        upperBytes += 4;
+        return minBytes > maxBytes ? { kind: 'exceeded', omittedBytesAtLeast: minBytes } : undefined;
+      }
+      return undefined;
+    }
+    if (kind !== 'object') return { kind: 'fallback' };
+    const obj = current as object;
+    if (depth > FAST_PATH_MAX_DEPTH) return { kind: 'fallback' };
+    nodes += 1;
+    if (nodes > FAST_PATH_MAX_NODES) return { kind: 'fallback' };
+    if (Buffer.isBuffer(obj)) {
+      const lower = minBytes + 25 + obj.byteLength * 2;
+      return lower > maxBytes ? { kind: 'exceeded', omittedBytesAtLeast: lower } : { kind: 'fallback' };
+    }
+    if (ArrayBuffer.isView(obj)) {
+      if (!(obj instanceof DataView)) {
+        const lower = minBytes + obj.byteLength * 5;
+        if (lower > maxBytes) return { kind: 'exceeded', omittedBytesAtLeast: lower };
+      }
+      return { kind: 'fallback' };
+    }
+    const proto = Object.getPrototypeOf(obj);
+    const isArr = Array.isArray(obj);
+    if (!isArr && proto !== Object.prototype && proto !== null) return { kind: 'fallback' };
+    if (typeof (obj as { toJSON?: unknown }).toJSON === 'function') return { kind: 'fallback' };
+    if (seen.has(obj)) return { kind: 'fallback' };
+    seen.add(obj);
+    try {
+      if (isArr) {
+        const len = obj.length;
+        if (len > 0 && minBytes + len * 2 + 1 > maxBytes) {
+          return { kind: 'exceeded', omittedBytesAtLeast: minBytes + len * 2 + 1 };
+        }
+        minBytes += 2;
+        upperBytes += 2;
+        if (minBytes > maxBytes) return { kind: 'exceeded', omittedBytesAtLeast: minBytes };
+        for (let i = 0; i < len; i += 1) {
+          if (i > 0) {
+            minBytes += 1;
+            upperBytes += 1;
+          }
+          const sub = visit(obj[i], depth + 1, true);
+          if (sub !== undefined) return sub;
+        }
+        return upperBytes > upperLimit ? { kind: 'fallback' } : undefined;
+      }
+      minBytes += 2;
+      upperBytes += 2;
+      if (minBytes > maxBytes) return { kind: 'exceeded', omittedBytesAtLeast: minBytes };
+      const record = obj as Record<string, unknown>;
+      let first = true;
+      for (const prop in record) {
+        if (!Object.hasOwn(record, prop)) continue;
+        const propVal = record[prop];
+        if (propVal === undefined || typeof propVal === 'function' || typeof propVal === 'symbol') continue;
+        minBytes += prop.length + 3 + (first ? 0 : 1);
+        upperBytes += prop.length * 6 + 3 + (first ? 0 : 1);
+        if (minBytes > maxBytes) return { kind: 'exceeded', omittedBytesAtLeast: minBytes };
+        if (upperBytes > upperLimit) return { kind: 'fallback' };
+        first = false;
+        const sub = visit(propVal, depth + 1, false);
+        if (sub !== undefined) return sub;
+      }
+      return undefined;
+    } finally {
+      seen.delete(obj);
+    }
+  };
+
+  const result = visit(value, 0, false);
+  return result ?? { kind: 'native' };
+}
 
 class BudgetExceededSignal {
   constructor(readonly omittedBytesAtLeast: number) {}
@@ -317,7 +505,28 @@ export function encodeJsonLineBounded(
   if (maxBytesWithLf < 2) {
     return { ok: false, reason: 'exceeded', omittedBytesAtLeast: 3 };
   }
-  const writer = new BoundedUtf8JsonWriter(maxBytesWithLf - 1, false);
+  const maxBodyBytes = maxBytesWithLf - 1;
+  const probe = probeNativeJsonFastPath(value, maxBodyBytes);
+  if (probe.kind === 'exceeded') {
+    return { ok: false, reason: 'exceeded', omittedBytesAtLeast: probe.omittedBytesAtLeast + 1 };
+  }
+  if (probe.kind === 'native') {
+    try {
+      const json = JSON.stringify(value);
+      if (json !== undefined) {
+        const bytes = Buffer.byteLength(json, 'utf8');
+        if (bytes > maxBodyBytes) {
+          return { ok: false, reason: 'exceeded', omittedBytesAtLeast: bytes + 1 };
+        }
+        const out = Buffer.allocUnsafe(bytes + 1);
+        out.write(json, 0, bytes, 'utf8');
+        out[bytes] = 0x0a;
+        return { ok: true, buffer: out, bytes: bytes + 1 };
+      }
+    } catch {
+    }
+  }
+  const writer = new BoundedUtf8JsonWriter(maxBodyBytes, false);
   try {
     const wrote = writer.writeValue(value, '', 0);
     if (!wrote) {
@@ -336,6 +545,52 @@ export function encodeJsonLineBounded(
 }
 
 /**
+ * Encode one JSON value as a UTF-8 JSON string under a strict byte ceiling,
+ * using native `JSON.stringify` when safe and falling back to the streaming byte writer.
+ */
+export function encodeJsonTextBounded(
+  value: unknown,
+  maxBytes: number,
+): BoundedJsonTextResult {
+  if (maxBytes < 1) {
+    return { ok: false, reason: 'exceeded', omittedBytesAtLeast: 1 };
+  }
+  const probe = probeNativeJsonFastPath(value, maxBytes);
+  if (probe.kind === 'exceeded') {
+    return { ok: false, reason: 'exceeded', omittedBytesAtLeast: probe.omittedBytesAtLeast };
+  }
+  if (probe.kind === 'native') {
+    try {
+      const json = JSON.stringify(value);
+      if (json !== undefined) {
+        const bytes = Buffer.byteLength(json, 'utf8');
+        if (bytes > maxBytes) {
+          return { ok: false, reason: 'exceeded', omittedBytesAtLeast: bytes };
+        }
+        return { ok: true, text: json, bytes };
+      }
+    } catch {
+    }
+  }
+  const writer = new BoundedUtf8JsonWriter(maxBytes, maxBytes > REUSABLE_SCRATCH_BYTES);
+  try {
+    const wrote = writer.writeValue(value, '', 0);
+    if (!wrote) {
+      return { ok: false, reason: 'invalid', error: new TypeError('Top-level value is not JSON-serializable') };
+    }
+    const buffer = writer.finish(false);
+    return { ok: true, text: buffer.toString('utf8'), bytes: buffer.byteLength };
+  } catch (error) {
+    if (error instanceof BudgetExceededSignal) {
+      return { ok: false, reason: 'exceeded', omittedBytesAtLeast: error.omittedBytesAtLeast };
+    }
+    return { ok: false, reason: 'invalid', error };
+  } finally {
+    writer.release();
+  }
+}
+
+/**
  * Encode one JSON value as UTF-8 bytes without trailing LF under a strict
  * byte ceiling (supports dynamic growth up to `maxBytes` for outbound frames).
  */
@@ -345,6 +600,23 @@ export function encodeJsonValueBounded(
 ): BoundedJsonEncodeResult {
   if (maxBytes < 1) {
     return { ok: false, reason: 'exceeded', omittedBytesAtLeast: 1 };
+  }
+  const probe = probeNativeJsonFastPath(value, maxBytes);
+  if (probe.kind === 'exceeded') {
+    return { ok: false, reason: 'exceeded', omittedBytesAtLeast: probe.omittedBytesAtLeast };
+  }
+  if (probe.kind === 'native') {
+    try {
+      const json = JSON.stringify(value);
+      if (json !== undefined) {
+        const bytes = Buffer.byteLength(json, 'utf8');
+        if (bytes > maxBytes) {
+          return { ok: false, reason: 'exceeded', omittedBytesAtLeast: bytes };
+        }
+        return { ok: true, buffer: Buffer.from(json, 'utf8'), bytes };
+      }
+    } catch {
+    }
   }
   const writer = new BoundedUtf8JsonWriter(maxBytes, maxBytes > REUSABLE_SCRATCH_BYTES);
   try {

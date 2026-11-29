@@ -381,7 +381,7 @@ export function registerTranscriptRoutes(app: TranscriptRouteHost, deps: Transcr
       const { agent_id, tool_call_id, cursor } = req.query;
       const read = async (signal?: AbortSignal) => {
         if (transcriptService.forSessionLive(session_id) !== undefined) {
-          const transcript = await transcriptService.ensureAgentHistory(session_id, agent_id);
+          const transcript = await transcriptService.ensureAgentHistory(session_id, agent_id, { tailFirst: true, signal });
           if (transcript === undefined) return undefined;
         }
         return readPlanWindow(transcriptService, session_id, agent_id, tool_call_id, tool_call_id === undefined ? cursor : undefined, signal);
@@ -681,6 +681,49 @@ function boundPlan(info: PlanInfo, frameId: string, stepId: string): ListedPlan 
   return contentRefs === undefined ? rest : { ...rest, contentRefs: [...contentRefs] };
 }
 
+function turnHasExitPlanMode(turn: TranscriptTurn, toolCallId?: string): boolean {
+  for (const step of turn.steps) {
+    for (const frame of step.frames) {
+      if (frame.kind === 'tool' && frame.name === 'ExitPlanMode') {
+        if (toolCallId === undefined || frame.toolCallId === toolCallId) return true;
+      }
+    }
+  }
+  return false;
+}
+
+interface PlanInteractionCache {
+  resolved?: readonly TranscriptInteraction[];
+}
+
+async function resolvePlanInteractions(
+  transcriptService: TranscriptService,
+  sessionId: string,
+  agentId: string,
+  fallbackInteractions: readonly TranscriptInteraction[],
+  cache: PlanInteractionCache,
+  signal: AbortSignal | undefined,
+): Promise<readonly TranscriptInteraction[]> {
+  if (cache.resolved !== undefined) {
+    return cache.resolved.length > 0 ? cache.resolved : fallbackInteractions;
+  }
+  const live = transcriptService.forSessionLive(sessionId, { tailFirst: true })?.getAgent(agentId)?.getInteractions();
+  if (live !== undefined && live.size > 0) {
+    cache.resolved = [...live.values()];
+    return cache.resolved;
+  }
+  if (typeof transcriptService.readColdPlanSummary === 'function') {
+    const summary = await transcriptService.readColdPlanSummary(sessionId, agentId, signal);
+    if (summary !== undefined) {
+      cache.resolved = summary.interactions;
+      return cache.resolved.length > 0 ? cache.resolved : fallbackInteractions;
+    }
+  }
+  const saved = await readPlanInteractions(transcriptService, sessionId, agentId, signal);
+  cache.resolved = saved;
+  return saved.length > 0 ? saved : fallbackInteractions;
+}
+
 async function plansOnPage(
   transcriptService: TranscriptService,
   sessionId: string,
@@ -688,14 +731,27 @@ async function plansOnPage(
   items: readonly TranscriptItem[],
   interactions: readonly TranscriptInteraction[],
   toolCallId: string | undefined,
+  interactionCache: PlanInteractionCache,
   signal: AbortSignal | undefined,
 ): Promise<PlanEntry[]> {
-  const saved = await readPlanInteractions(transcriptService, sessionId, agentId, signal);
-  const usable = saved.length > 0 ? saved : interactions;
-  const plans: PlanEntry[] = [];
+  const candidateTurns: TranscriptTurn[] = [];
   for (const item of items) {
     if (item.kind !== 'turn') continue;
+    if (!turnHidesPlan(item) && !turnHasExitPlanMode(item, toolCallId)) continue;
     const turn = await completeTurn(transcriptService, sessionId, agentId, item, signal);
+    if (turnHasExitPlanMode(turn, toolCallId)) candidateTurns.push(turn);
+  }
+  if (candidateTurns.length === 0) return [];
+  const usable = await resolvePlanInteractions(
+    transcriptService,
+    sessionId,
+    agentId,
+    interactions,
+    interactionCache,
+    signal,
+  );
+  const plans: PlanEntry[] = [];
+  for (const turn of candidateTurns) {
     for (const projected of projectTurnPlans(turn, usable, toolCallId)) {
       plans.push({ plan: boundPlan(projected.info, projected.frameId, projected.stepId), turnId: turn.turnId, frameId: projected.frameId });
     }
@@ -739,6 +795,85 @@ function planContinuation(agentId: string, source: ListCursor['source'], entries
   return `turn:${oldest.turnId}`;
 }
 
+async function readLiveResidentPlanWindow(
+  transcriptService: TranscriptService,
+  sessionId: string,
+  agentId: string,
+  toolCallId: string | undefined,
+  cursor: string | undefined,
+  frameResume: { readonly turnId: string; readonly frameId: string } | undefined,
+  interactionCache: PlanInteractionCache,
+  signal: AbortSignal | undefined,
+): Promise<{ plans: ListedPlan[]; page: ListedPage; missingTool?: boolean } | undefined> {
+  const transcript = transcriptService.forSessionLive(sessionId)?.getAgent(agentId);
+  if (transcript === undefined || transcript.hasMoreOlder || transcript.hasEvictedTail) return undefined;
+  if (cursor !== undefined && frameResume === undefined && !cursor.startsWith('turn:')) return undefined;
+  const items = transcript.getItems();
+  const liveInteractions = [...transcript.getInteractions().values()];
+  if (liveInteractions.length > 0 && interactionCache.resolved === undefined) {
+    interactionCache.resolved = liveInteractions;
+  }
+  let endIndex = items.length;
+  let pending: PlanEntry[] = [];
+  if (frameResume !== undefined) {
+    const turnIndex = items.findIndex((item) => item.kind === 'turn' && item.turnId === frameResume.turnId);
+    if (turnIndex < 0) return undefined;
+    endIndex = turnIndex;
+    const turn = items[turnIndex] as TranscriptTurn;
+    const projected = await plansOnPage(
+      transcriptService, sessionId, agentId, [turn], liveInteractions, toolCallId, interactionCache, signal,
+    );
+    const frameIndex = projected.findIndex((entry) => entry.frameId === frameResume.frameId);
+    pending = frameIndex < 0 ? [] : projected.slice(0, frameIndex);
+  } else if (cursor !== undefined && cursor.startsWith('turn:')) {
+    const targetTurnId = cursor.slice(5);
+    const turnIndex = items.findIndex((item) => item.kind === 'turn' && item.turnId === targetTurnId);
+    if (turnIndex < 0) return undefined;
+    endIndex = turnIndex;
+  }
+  if (toolCallId !== undefined) {
+    for (let i = endIndex - 1; i >= 0; i -= 1) {
+      const item = items[i]!;
+      if (item.kind !== 'turn') continue;
+      if (!turnHidesPlan(item) && !turnHasExitPlanMode(item, toolCallId)) continue;
+      const found = await plansOnPage(
+        transcriptService, sessionId, agentId, [item], liveInteractions, toolCallId, interactionCache, signal,
+      );
+      if (found.length > 0) return { plans: found.map((entry) => entry.plan), page: {} };
+    }
+    return { plans: [], page: {}, missingTool: true };
+  }
+  const chunks: PlanEntry[][] = pending.length > 0 ? [pending] : [];
+  let hasOlderTurn = false;
+  let accumulatedBytes = pending.length > 0 ? jsonBytes(pending.map((entry) => entry.plan)) : 0;
+  for (let i = endIndex - 1; i >= 0; i -= 1) {
+    const item = items[i]!;
+    if (item.kind !== 'turn') continue;
+    if (accumulatedBytes > LIST_PAGE_BYTES) {
+      hasOlderTurn = true;
+      break;
+    }
+    if (!turnHidesPlan(item) && !turnHasExitPlanMode(item)) continue;
+    const turnPlans = await plansOnPage(
+      transcriptService, sessionId, agentId, [item], liveInteractions, undefined, interactionCache, signal,
+    );
+    if (turnPlans.length === 0) continue;
+    chunks.push(turnPlans);
+    accumulatedBytes += jsonBytes(turnPlans.map((entry) => entry.plan));
+  }
+  const collected: PlanEntry[] = [];
+  for (let i = chunks.length - 1; i >= 0; i -= 1) {
+    collected.push(...chunks[i]!);
+  }
+  if (collected.length === 0) return { plans: [], page: {} };
+  const fitted = fitNewest(collected, (subset) => jsonBytes(subset.map((entry) => entry.plan)));
+  const oldestTurnId = collected[0]!.turnId;
+  const pageCursor = hasOlderTurn ? `turn:${oldestTurnId}` : undefined;
+  const hasMore = fitted.trimmed || hasOlderTurn;
+  const next = planContinuation(agentId, 'live', collected, fitted, pageCursor);
+  return { plans: fitted.kept.map((entry) => entry.plan), page: listedPage(hasMore, next) };
+}
+
 async function readPlanWindow(
   transcriptService: TranscriptService,
   sessionId: string,
@@ -752,21 +887,38 @@ async function readPlanWindow(
   const frameResume = parsed?.frameId !== undefined && parsed.anchor.startsWith('turn:')
     ? { turnId: parsed.anchor.slice(5), frameId: parsed.frameId }
     : undefined;
+  const interactionCache: PlanInteractionCache = {};
+  const source: ListCursor['source'] = transcriptService.forSessionLive(sessionId) !== undefined ? 'live' : 'cold';
+  if (source === 'live') {
+    const fastLive = await readLiveResidentPlanWindow(
+      transcriptService, sessionId, agentId, toolCallId, cursor, frameResume, interactionCache, signal,
+    );
+    if (fastLive !== undefined) return fastLive;
+  }
   let beforeItem = frameResume === undefined ? cursor : `turn:${frameResume.turnId}`;
   let pending: PlanEntry[] = [];
   if (frameResume !== undefined) {
     const turn = await loadListedTurn(transcriptService, sessionId, agentId, frameResume.turnId, signal);
     if (turn !== undefined) {
-      const projected = await plansOnPage(transcriptService, sessionId, agentId, [turn], [], toolCallId, signal);
+      const projected = await plansOnPage(transcriptService, sessionId, agentId, [turn], [], toolCallId, interactionCache, signal);
       const index = projected.findIndex((entry) => entry.frameId === frameResume.frameId);
       pending = index < 0 ? [] : projected.slice(0, index);
     }
   }
-  const source: ListCursor['source'] = transcriptService.forSessionLive(sessionId) !== undefined ? 'live' : 'cold';
-  if (source === 'cold' && typeof transcriptService.hasColdWireMarker === 'function') {
-    const hasExitPlanMode = await transcriptService.hasColdWireMarker(sessionId, agentId, 'ExitPlanMode', signal);
-    if (hasExitPlanMode === false) {
-      return toolCallId === undefined ? { plans: [], page: {} } : { plans: [], page: {}, missingTool: true };
+  if (source === 'cold') {
+    if (typeof transcriptService.readColdPlanSummary === 'function') {
+      const summary = await transcriptService.readColdPlanSummary(sessionId, agentId, signal);
+      if (summary !== undefined) {
+        interactionCache.resolved = summary.interactions;
+        if (!summary.hasPlanToolCall) {
+          return toolCallId === undefined ? { plans: [], page: {} } : { plans: [], page: {}, missingTool: true };
+        }
+      }
+    } else if (typeof transcriptService.hasColdWireMarker === 'function') {
+      const hasExitPlanMode = await transcriptService.hasColdWireMarker(sessionId, agentId, 'ExitPlanMode', signal);
+      if (hasExitPlanMode === false) {
+        return toolCallId === undefined ? { plans: [], page: {} } : { plans: [], page: {}, missingTool: true };
+      }
     }
   }
   const seen = new Set<string>();
@@ -775,7 +927,7 @@ async function readPlanWindow(
       agentId, beforeItem, pageSize: LIST_TURN_PAGE, signal,
     });
     if (page === undefined) return undefined;
-    const pagePlans = await plansOnPage(transcriptService, sessionId, agentId, page.items, page.interactions, toolCallId, signal);
+    const pagePlans = await plansOnPage(transcriptService, sessionId, agentId, page.items, page.interactions, toolCallId, interactionCache, signal);
     const plans = [...pagePlans, ...pending];
     pending = [];
     if (toolCallId !== undefined) {

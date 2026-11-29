@@ -50,6 +50,7 @@ const WATERMARK_DB_FILENAME = '.watermarks.sqlite';
 const GLOBAL_JOURNAL_ID = '_global';
 const FLUSH_DEBOUNCE_MS = 50;
 const WATERMARK_BUSY_TIMEOUT_MS = 50;
+const MAX_MUTATION_SEQ_ENTRIES = 16_384;
 
 /** Persistent journal-owned watermark projection for zero-disk cold session list reads. */
 export class JournalWatermarkIndex {
@@ -63,6 +64,8 @@ export class JournalWatermarkIndex {
   private readonly rows = new Map<string, StoredWatermarkRow>();
   private readonly dirty = new Set<string>();
   private readonly mutationSeq = new Map<string, number>();
+  private nextMutationSeq = 1;
+  private removalEpoch = 0;
   private coveredHits = 0;
   private liveHits = 0;
   private legacyMisses = 0;
@@ -164,6 +167,7 @@ export class JournalWatermarkIndex {
       this.repairMisses += 1;
       return undefined;
     }
+    const removalBefore = this.removalEpoch;
     const seqBefore = this.currentMutationSeq(sessionId);
     const row = this.rows.get(sessionId);
     const fullPath = sessionJournalPath(this.eventsDir, sessionId);
@@ -179,7 +183,11 @@ export class JournalWatermarkIndex {
       fileInfo = undefined;
     }
     if (this.closed || !this.covered) return undefined;
-    if (this.dirty.has(sessionId) || this.currentMutationSeq(sessionId) !== seqBefore) {
+    if (
+      this.dirty.has(sessionId) ||
+      this.removalEpoch !== removalBefore ||
+      this.currentMutationSeq(sessionId) !== seqBefore
+    ) {
       this.repairMisses += 1;
       return undefined;
     }
@@ -240,6 +248,7 @@ export class JournalWatermarkIndex {
 
   recordRemoved(sessionId: string): void {
     if (this.closed || sessionId === GLOBAL_JOURNAL_ID) return;
+    this.removalEpoch += 1;
     this.bumpMutation(sessionId);
     this.rows.delete(sessionId);
     this.dirty.delete(sessionId);
@@ -291,6 +300,9 @@ export class JournalWatermarkIndex {
       await this.preparePromise.catch(() => {});
     }
     this.stmts.clear();
+    this.rows.clear();
+    this.dirty.clear();
+    this.mutationSeq.clear();
     if (this.db !== undefined) {
       try {
         this.db.close();
@@ -360,6 +372,16 @@ export class JournalWatermarkIndex {
           }
         }
         db.exec('COMMIT');
+        for (const [sessionId, op] of batch) {
+          if (
+            op.kind === 'removed' &&
+            !this.rows.has(sessionId) &&
+            !this.dirty.has(sessionId) &&
+            !this.pendingWrites.has(sessionId)
+          ) {
+            this.mutationSeq.delete(sessionId);
+          }
+        }
       } catch (error) {
         try {
           db.exec('ROLLBACK');
@@ -376,7 +398,23 @@ export class JournalWatermarkIndex {
   }
 
   private bumpMutation(sessionId: string): void {
-    this.mutationSeq.set(sessionId, (this.mutationSeq.get(sessionId) ?? 0) + 1);
+    this.mutationSeq.delete(sessionId);
+    this.mutationSeq.set(sessionId, this.nextMutationSeq++);
+    if (this.mutationSeq.size > MAX_MUTATION_SEQ_ENTRIES) {
+      for (const candidate of this.mutationSeq.keys()) {
+        if (this.mutationSeq.size <= MAX_MUTATION_SEQ_ENTRIES) break;
+        if (
+          candidate === sessionId ||
+          this.rows.has(candidate) ||
+          this.dirty.has(candidate) ||
+          this.pendingWrites.has(candidate)
+        ) {
+          continue;
+        }
+        this.removalEpoch += 1;
+        this.mutationSeq.delete(candidate);
+      }
+    }
   }
 
   private ensureDb(): DatabaseSync {

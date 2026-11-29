@@ -93,6 +93,7 @@ import { buildResyncRequired } from './protocol';
 import {
   encodeJsonValueBounded,
   estimateJsonByteLengthBounded,
+  markSharedOutboundFrame,
   MAX_SINGLE_JOURNAL_LINE_BYTES,
 } from './boundedJsonEncoder';
 import {
@@ -488,13 +489,13 @@ export class SessionEventBroadcaster {
       agentId: 'main',
       sessionId: GLOBAL_SESSION_ID,
     };
-    const envelope: EventEnvelope = {
+    const envelope: EventEnvelope = markSharedOutboundFrame({
       type: event.type,
       seq: 0,
       session_id: GLOBAL_SESSION_ID,
       timestamp: new Date().toISOString(),
       payload: event,
-    };
+    });
     for (const target of this.globalTargets) {
       try {
         target.send(envelope, 'immediate');
@@ -521,13 +522,13 @@ export class SessionEventBroadcaster {
       agentId: 'main',
       sessionId: GLOBAL_SESSION_ID,
     };
-    const envelope: EventEnvelope = {
+    const envelope: EventEnvelope = markSharedOutboundFrame({
       type: event.type,
       seq: 0,
       session_id: GLOBAL_SESSION_ID,
       timestamp: new Date().toISOString(),
       payload: event,
-    };
+    });
     for (const target of this.globalTargets) {
       try {
         target.send(envelope, 'immediate');
@@ -551,13 +552,13 @@ export class SessionEventBroadcaster {
       agentId: 'main',
       sessionId: GLOBAL_SESSION_ID,
     };
-    const envelope: EventEnvelope = {
+    const envelope: EventEnvelope = markSharedOutboundFrame({
       type: event.type,
       seq: 0,
       session_id: GLOBAL_SESSION_ID,
       timestamp: new Date(change.at).toISOString(),
       payload: event,
-    };
+    });
     for (const target of this.globalTargets) {
       try {
         target.send(envelope, 'immediate');
@@ -1513,6 +1514,30 @@ export class SessionEventBroadcaster {
     return this.sendTranscriptOpsInternal(state, target, agentId, grade, ops, cursor, throughSeq, generation, false) === 'sent';
   }
 
+  private prepareTranscriptOpsEnvelope(
+    state: SessionState,
+    transcript: AgentTranscript,
+    agentId: string,
+    grade: TranscriptGrade,
+    ops: readonly TranscriptOperation[],
+    cursor: TranscriptCursor,
+    throughSeq: number,
+  ):
+    | { readonly kind: 'empty' }
+    | { readonly kind: 'oversized' }
+    | { readonly kind: 'envelope'; readonly envelope: EventEnvelope } {
+    const filtered = boundedTranscriptOps(filterOpsForGrade(grade, ops), transcript);
+    if (filtered.length === 0) return { kind: 'empty' };
+    const envelope = markSharedOutboundFrame(this.buildTranscriptEnvelope(state, 'transcript.ops', {
+      session_id: state.sessionId, agent_id: agentId, ops: filtered, cursor, through_seq: throughSeq,
+    }));
+    const needsWindowSizeCheck = filtered.length > 8 || filtered.some((op) => op.op === 'reset' || op.op === 'turn.upsert');
+    if (needsWindowSizeCheck && jsonBytes(envelope) > TRANSCRIPT_WINDOW_BYTES) {
+      return { kind: 'oversized' };
+    }
+    return { kind: 'envelope', envelope };
+  }
+
   private sendTranscriptOpsInternal(
     state: SessionState,
     target: BroadcastTarget,
@@ -1523,16 +1548,15 @@ export class SessionEventBroadcaster {
     throughSeq: number,
     generation: number | undefined,
     deferEvictedTailReset: boolean,
+    prepared?: ReturnType<SessionEventBroadcaster['prepareTranscriptOpsEnvelope']>,
   ): 'sent' | 'failed' | 'needs_async_reset' {
     const transcript = this.opts.transcriptService?.forSessionLive(state.sessionId)?.getAgent(agentId);
     if (transcript === undefined) return 'failed';
-    const filtered = boundedTranscriptOps(filterOpsForGrade(grade, ops), transcript);
-    if (filtered.length === 0) return 'sent';
-    const envelope = this.buildTranscriptEnvelope(state, 'transcript.ops', {
-      session_id: state.sessionId, agent_id: agentId, ops: filtered, cursor, through_seq: throughSeq,
-    });
-    const needsWindowSizeCheck = filtered.length > 8 || filtered.some((op) => op.op === 'reset' || op.op === 'turn.upsert');
-    if (needsWindowSizeCheck && jsonBytes(envelope) > TRANSCRIPT_WINDOW_BYTES) {
+    const resolved = prepared ?? this.prepareTranscriptOpsEnvelope(
+      state, transcript, agentId, grade, ops, cursor, throughSeq,
+    );
+    if (resolved.kind === 'empty') return 'sent';
+    if (resolved.kind === 'oversized') {
       if (grade === 'off') return 'sent';
       if (transcript.hasEvictedTail) {
         if (deferEvictedTailReset) return 'needs_async_reset';
@@ -1542,7 +1566,7 @@ export class SessionEventBroadcaster {
       const current = this.opts.transcriptService!.getTranscriptCursor(state.sessionId, agentId);
       return this.sendTranscriptReset(state, target, transcript, grade, current, generation) ? 'sent' : 'failed';
     }
-    return this.sendTranscriptEnvelope(state, target, envelope, generation) ? 'sent' : 'failed';
+    return this.sendTranscriptEnvelope(state, target, resolved.envelope, generation) ? 'sent' : 'failed';
   }
 
   private sendTranscriptEnvelope(
@@ -1598,6 +1622,8 @@ export class SessionEventBroadcaster {
     const opsDisposable = service.onSessionOps(
       state.sessionId,
       ({ agentId, ops }, cursor) => {
+        const transcript = this.opts.transcriptService?.forSessionLive(state.sessionId)?.getAgent(agentId);
+        let preparedByGrade: Map<TranscriptGrade, ReturnType<SessionEventBroadcaster['prepareTranscriptOpsEnvelope']>> | undefined;
         for (const [target, sub] of state.targets) {
           const grade = gradeFor(sub.transcriptGrades, agentId);
           if (grade === 'off') continue;
@@ -1606,7 +1632,16 @@ export class SessionEventBroadcaster {
           const through = seed?.delivered.get(agentId);
           if (!state.transcriptSeeded.has(target) && (through === undefined ||
               through.epoch !== cursor.epoch || cursor.seq !== through.seq + 1)) continue;
-          const sent = this.sendTranscriptOps(
+          let prepared: ReturnType<SessionEventBroadcaster['prepareTranscriptOpsEnvelope']> | undefined;
+          if (transcript !== undefined) {
+            preparedByGrade ??= new Map();
+            prepared = preparedByGrade.get(grade);
+            if (prepared === undefined) {
+              prepared = this.prepareTranscriptOpsEnvelope(state, transcript, agentId, grade, ops, cursor, cursor.seq);
+              preparedByGrade.set(grade, prepared);
+            }
+          }
+          const sent = this.sendTranscriptOpsInternal(
             state,
             target,
             agentId,
@@ -1615,7 +1650,9 @@ export class SessionEventBroadcaster {
             cursor,
             cursor.seq,
             sub.transcriptGeneration,
-          );
+            false,
+            prepared,
+          ) === 'sent';
           if (seed !== undefined && seed.generation === sub.transcriptGeneration && through !== undefined) {
             if (sent) seed.delivered.set(agentId, cursor);
             else seed.delivered.delete(agentId);
@@ -3421,7 +3458,7 @@ export class SessionEventBroadcaster {
     event: Event,
     extras: { epoch?: string; volatile?: boolean; offset?: number },
   ): EventEnvelope {
-    return {
+    return markSharedOutboundFrame({
       type: event.type,
       seq,
       session_id: sessionId,
@@ -3431,7 +3468,7 @@ export class SessionEventBroadcaster {
           : new Date().toISOString(),
       payload: event,
       ...extras,
-    };
+    });
   }
 
   private notifyRawTargetsGap(state: SessionState, seq: number): void {

@@ -58,6 +58,7 @@ import {
   type TranscriptAttachment,
   type TranscriptChangeEvent,
   type TranscriptCursor,
+  type TranscriptInteraction,
   type TranscriptMarker,
   type TranscriptOperation,
   type TranscriptPrompt,
@@ -220,6 +221,50 @@ const TODO_PREFIX_MAX = Math.max(
   ...INIT_RELEVANT_PREFIXES.map(prefix => prefix.length),
 );
 const TODO_NOOP_RECORD: ContextRecord = { type: 'noop' };
+const EXIT_PLAN_MODE_NEEDLE = Buffer.from('ExitPlanMode');
+const PLAN_INTERACTION_PREFIXES = [
+  'interaction.request',
+  'interaction.resolved',
+].map(type => Buffer.from(`{"type":"${type}"`));
+const PLAN_SKIP_PREFIXES = [
+  'llm.tools_snapshot',
+  'llm.request',
+  'usage.record',
+  'token_counting.',
+  'turn.prompt',
+  'turn.ended',
+  'turn.steer',
+  'turn.cancel',
+  'turn.step.',
+  'profile.',
+  'runtime.',
+  'metadata',
+  'forked',
+  'prompt.',
+  'subagent.',
+  'task.',
+  'tools.update_store',
+  'hook.',
+  'staleGuard.',
+  'plugin.',
+  'context_rebuild.',
+  'auto_compact.',
+  'todo.',
+  'permission.',
+  'config.',
+  'goal.',
+  'plan.',
+  'full_compaction.',
+  'mcp.',
+  'agent_message.',
+  'cron.',
+].map(type => Buffer.from(`{"type":"${type}`));
+const PLAN_PREFIX_MAX = Math.max(
+  RECORD_JSON_HEAD.length,
+  ...PLAN_INTERACTION_PREFIXES.map(prefix => prefix.length),
+  ...PLAN_SKIP_PREFIXES.map(prefix => prefix.length),
+);
+const COLD_PLAN_CACHE_MAX_ENTRIES = 64;
 const coldRecordBytesCache = new WeakMap<object, number>();
 
 function hasClosedJsonObjectFrame(line: Buffer): boolean {
@@ -486,6 +531,189 @@ async function scanColdTodoWire(
     complete: incompleteReason === undefined,
     incompleteReason,
   };
+}
+
+function classifyPlanLinePrefix(head: Buffer): 'skip' | 'interaction' | 'scan' {
+  if (head.length < RECORD_JSON_HEAD.length || !head.subarray(0, RECORD_JSON_HEAD.length).equals(RECORD_JSON_HEAD)) {
+    return 'scan';
+  }
+  for (let index = 0; index < PLAN_INTERACTION_PREFIXES.length; index += 1) {
+    const prefix = PLAN_INTERACTION_PREFIXES[index]!;
+    if (head.length >= prefix.length && head.subarray(0, prefix.length).equals(prefix)) return 'interaction';
+  }
+  for (let index = 0; index < PLAN_SKIP_PREFIXES.length; index += 1) {
+    const prefix = PLAN_SKIP_PREFIXES[index]!;
+    if (head.length >= prefix.length && head.subarray(0, prefix.length).equals(prefix)) return 'skip';
+  }
+  return 'scan';
+}
+
+async function scanColdPlanWire(
+  wirePath: string,
+  agentId: string,
+  signal?: AbortSignal,
+): Promise<{ readonly hasPlanToolCall: boolean; readonly interactions: readonly TranscriptInteraction[] } | undefined> {
+  const opened = await openLogicalWire(wirePath, signal);
+  if (opened === undefined) return undefined;
+  const probeBuf = Buffer.allocUnsafe(PLAN_PREFIX_MAX);
+  const overlapLen = EXIT_PLAN_MODE_NEEDLE.length - 1;
+  const carryBuf = Buffer.allocUnsafe(overlapLen);
+  let carryLen = 0;
+  let probeLen = 0;
+  let mode: 'probe' | 'skip' | 'interaction' | 'scan' = 'probe';
+  let hasPlanToolCall = false;
+  let lineChunks: Buffer[] = [];
+  let lineChunksBytes = 0;
+  let lineStartOffset = 0;
+  let lineByteLen = 0;
+  let recordCount = 0;
+  let yieldedAt = performance.now();
+  let draft: AgentTranscriptDraft | undefined;
+  let reducer: TranscriptFactReducer | undefined;
+  let adapter: TranscriptWireAdapter | undefined;
+
+  const ensureInteractionReducer = (): { reducer: TranscriptFactReducer; adapter: TranscriptWireAdapter; draft: AgentTranscriptDraft } => {
+    if (draft === undefined || reducer === undefined || adapter === undefined) {
+      draft = new AgentTranscriptDraft(agentId);
+      reducer = new TranscriptFactReducer(draft);
+      adapter = new TranscriptWireAdapter(agentId);
+    }
+    return { reducer, adapter, draft };
+  };
+
+  const scanSegmentForNeedle = (seg: Buffer): void => {
+    if (hasPlanToolCall || seg.length === 0) return;
+    if (carryLen > 0) {
+      const bridgeLen = Math.min(overlapLen, seg.length);
+      const bridge = Buffer.allocUnsafe(carryLen + bridgeLen);
+      carryBuf.copy(bridge, 0, 0, carryLen);
+      seg.copy(bridge, carryLen, 0, bridgeLen);
+      if (bridge.indexOf(EXIT_PLAN_MODE_NEEDLE) !== -1) {
+        hasPlanToolCall = true;
+        return;
+      }
+    }
+    if (seg.indexOf(EXIT_PLAN_MODE_NEEDLE) !== -1) {
+      hasPlanToolCall = true;
+      return;
+    }
+    if (seg.length >= overlapLen) {
+      seg.copy(carryBuf, 0, seg.length - overlapLen, seg.length);
+      carryLen = overlapLen;
+    } else {
+      const keep = Math.min(overlapLen, carryLen + seg.length);
+      const fromCarry = keep - seg.length;
+      if (fromCarry > 0) carryBuf.copy(carryBuf, 0, carryLen - fromCarry, carryLen);
+      seg.copy(carryBuf, fromCarry, 0, seg.length);
+      carryLen = keep;
+    }
+  };
+
+  const finishLine = (terminated: boolean): void => {
+    const endOffset = lineStartOffset + lineByteLen + (terminated ? 1 : 0);
+    if (lineByteLen === 0) return;
+    if (mode === 'probe') {
+      const probed = probeBuf.subarray(0, probeLen);
+      mode = classifyPlanLinePrefix(probed);
+      if (mode === 'scan') {
+        scanSegmentForNeedle(probed);
+      } else if (mode === 'interaction') {
+        lineChunks.push(Buffer.from(probed));
+        lineChunksBytes = probeLen;
+      }
+    }
+    if (mode === 'interaction') {
+      const rawLine = lineChunks.length === 1 ? lineChunks[0]! : Buffer.concat(lineChunks, lineChunksBytes);
+      const normalized = rawLine.length > 0 && rawLine.at(-1) === 0x0d
+        ? rawLine.subarray(0, rawLine.length - 1)
+        : rawLine;
+      try {
+        const parsed = JSON.parse(normalized.toString('utf8')) as ContextRecord;
+        if (parsed !== null && typeof parsed === 'object' && typeof parsed.type === 'string') {
+          const target = ensureInteractionReducer();
+          target.reducer.apply(target.adapter.add(parsed, {
+            startByteOffset: lineStartOffset,
+            endByteOffset: endOffset,
+            ordinal: recordCount,
+          }));
+        }
+      } catch {
+      }
+    }
+    recordCount += 1;
+  };
+
+  try {
+    for await (const rawChunk of opened.chunks()) {
+      signal?.throwIfAborted();
+      const chunk = Buffer.from(rawChunk.buffer, rawChunk.byteOffset, rawChunk.byteLength);
+      let cursor = 0;
+      while (cursor < chunk.byteLength) {
+        const nl = chunk.indexOf(0x0a, cursor);
+        const segEnd = nl === -1 ? chunk.byteLength : nl;
+        const segLen = segEnd - cursor;
+        if (segLen > 0) {
+          if (mode === 'probe') {
+            const take = Math.min(PLAN_PREFIX_MAX - probeLen, segLen);
+            chunk.copy(probeBuf, probeLen, cursor, cursor + take);
+            probeLen += take;
+            if (probeLen === PLAN_PREFIX_MAX) {
+              mode = classifyPlanLinePrefix(probeBuf);
+              if (mode === 'scan') {
+                scanSegmentForNeedle(probeBuf);
+                if (segLen > take) scanSegmentForNeedle(chunk.subarray(cursor + take, segEnd));
+              } else if (mode === 'interaction') {
+                lineChunks.push(Buffer.from(probeBuf));
+                lineChunksBytes = PLAN_PREFIX_MAX;
+                if (segLen > take) {
+                  lineChunks.push(Buffer.from(chunk.subarray(cursor + take, segEnd)));
+                  lineChunksBytes += segLen - take;
+                }
+              }
+            }
+          } else if (mode === 'scan') {
+            scanSegmentForNeedle(chunk.subarray(cursor, segEnd));
+          } else if (mode === 'interaction') {
+            lineChunks.push(Buffer.from(chunk.subarray(cursor, segEnd)));
+            lineChunksBytes += segLen;
+          }
+          lineByteLen += segLen;
+        }
+        if (nl === -1) break;
+        finishLine(true);
+        signal?.throwIfAborted();
+        lineStartOffset = lineStartOffset + lineByteLen + 1;
+        lineByteLen = 0;
+        mode = 'probe';
+        probeLen = 0;
+        carryLen = 0;
+        lineChunks = [];
+        lineChunksBytes = 0;
+        cursor = nl + 1;
+        if (performance.now() - yieldedAt >= 4) {
+          await new Promise<void>((resolve) => { setImmediate(resolve); });
+          signal?.throwIfAborted();
+          yieldedAt = performance.now();
+        }
+      }
+      if (performance.now() - yieldedAt >= 4) {
+        await new Promise<void>((resolve) => { setImmediate(resolve); });
+        signal?.throwIfAborted();
+        yieldedAt = performance.now();
+      }
+    }
+    if (lineByteLen > 0) {
+      finishLine(false);
+    }
+  } finally {
+    opened.close();
+  }
+  signal?.throwIfAborted();
+  if (draft !== undefined && reducer !== undefined && adapter !== undefined) {
+    reducer.apply(adapter.finish());
+    return { hasPlanToolCall, interactions: draft.snapshot().interactions };
+  }
+  return { hasPlanToolCall, interactions: [] };
 }
 
 function estimateColdRecordWeight(entry: ColdWireRecord): number {
@@ -1319,6 +1547,11 @@ export class TranscriptService {
   private readonly coldWindowFlights = new Map<string, ColdWindowFlight>();
   private readonly coldTodosFlights = new Map<string, ColdTodosFlight>();
   private readonly coldTodosCache = new Map<string, { fingerprint: string; todos: readonly TranscriptTodo[]; verified: boolean }>();
+  private readonly coldPlanCache = new Map<string, {
+    fingerprint: string;
+    hasPlanToolCall: boolean;
+    interactions: readonly TranscriptInteraction[];
+  }>();
   private readonly residencyMaintenance = new ResidencyMaintenanceScheduler();
   private readonly coldSnapshotCache = new Map<string, ColdSnapshotCacheEntry>();
   private readonly completeColdReplays = new WeakSet<AgentTranscriptSnapshot>();
@@ -3967,7 +4200,7 @@ export class TranscriptService {
     for (const wirePath of this.anchorWindows.keys()) {
       if (wirePath.split(/[/\\]/).includes(sessionId)) this.anchorWindows.delete(wirePath);
     }
-    for (const map of [this.turnStartIndexes, this.anchorOpeningSeeks, this.coldTodosCache]) {
+    for (const map of [this.turnStartIndexes, this.anchorOpeningSeeks, this.coldTodosCache, this.coldPlanCache]) {
       for (const wirePath of map.keys()) if (wirePath.split(/[/\\]/).includes(sessionId)) map.delete(wirePath);
     }
     for (const key of this.anchorSeeks.keys()) {
@@ -5426,6 +5659,57 @@ export class TranscriptService {
     const scanned = await scanColdWireMarkers(location.wirePath, [marker], signal, FIRST_SCREEN_WINDOW_BYTES);
     if (scanned === undefined) return undefined;
     return scanned.matches.get(marker) ?? false;
+  }
+
+  /** Fast fingerprint-cached scan for cold ExitPlanMode presence and projected plan interactions without full cold journal projection. */
+  async readColdPlanSummary(
+    sessionId: string,
+    agentId: string,
+    signal?: AbortSignal,
+  ): Promise<{ readonly hasPlanToolCall: boolean; readonly interactions: readonly TranscriptInteraction[] } | undefined> {
+    signal?.throwIfAborted();
+    if (this.deps.wireRecordReader !== undefined) return undefined;
+    const location = await this.historyWireLocation(sessionId, agentId);
+    if (location === undefined) return undefined;
+    const info = await stat(location.wirePath).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return undefined;
+      throw error;
+    });
+    signal?.throwIfAborted();
+    if (info === undefined) return { hasPlanToolCall: false, interactions: [] };
+    const fingerprint = `${fileIdentity(info)}:${fileFingerprint(info)}`;
+    const cached = this.coldPlanCache.get(location.wirePath);
+    if (cached !== undefined && cached.fingerprint === fingerprint) {
+      this.coldPlanCache.delete(location.wirePath);
+      this.coldPlanCache.set(location.wirePath, cached);
+      return { hasPlanToolCall: cached.hasPlanToolCall, interactions: cached.interactions };
+    }
+    const scanned = await scanColdPlanWire(location.wirePath, agentId, signal);
+    if (scanned === undefined) return undefined;
+    const reconciled = scanned.interactions.length === 0
+      ? scanned.interactions
+      : this.reconcileQuestionSnapshot(sessionId, {
+          items: [],
+          tasks: [],
+          interactions: [...scanned.interactions],
+          attachments: [],
+          todos: [],
+          prompts: [],
+          meta: {},
+          toolCallCount: 0,
+        }).interactions;
+    this.coldPlanCache.delete(location.wirePath);
+    this.coldPlanCache.set(location.wirePath, {
+      fingerprint,
+      hasPlanToolCall: scanned.hasPlanToolCall,
+      interactions: reconciled,
+    });
+    while (this.coldPlanCache.size > COLD_PLAN_CACHE_MAX_ENTRIES) {
+      const oldest = this.coldPlanCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.coldPlanCache.delete(oldest);
+    }
+    return { hasPlanToolCall: scanned.hasPlanToolCall, interactions: reconciled };
   }
 
   async readColdTodos(
@@ -6910,6 +7194,7 @@ export class TranscriptService {
     }
     this.coldTodosFlights.clear();
     this.coldTodosCache.clear();
+    this.coldPlanCache.clear();
     this.anchorSeeks.clear();
     this.anchorWindows.clear();
     this.turnStartIndexes.clear();

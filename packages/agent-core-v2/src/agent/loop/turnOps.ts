@@ -1,4 +1,5 @@
 /* oxlint-disable typescript-eslint/no-unsafe-declaration-merging, eslint-plugin-import/namespace -- Event2 class+payload-interface declaration merging is the sanctioned event-declaration idiom. */
+import { isDraft, original } from 'immer';
 import { z } from 'zod';
 
 import type { KimiErrorPayload } from '#/_base/errors/serialize';
@@ -127,10 +128,108 @@ export class TurnEnded extends Event2<TurnEndedPayload> {
 }
 export interface TurnEnded extends TurnEndedPayload {}
 
-function appendActiveTurnId(current: readonly number[] | undefined, turnId: number): readonly number[] {
-  const existing = current ?? [];
-  if (existing.includes(turnId)) return existing;
-  return [...existing, turnId];
+interface MutableTurnModelState {
+  nextTurnId: number;
+  cancelledTurnIds: number[];
+  heldCancelledTurns: Record<number, true>;
+  authorizedInputTurnId?: number;
+  anchorTurnIds: number[];
+  activeTurnIds?: number[];
+  openTurnIds?: number[];
+  lastEnded?: TurnModelState['lastEnded'];
+}
+
+interface TurnIdIndexMeta {
+  max: number;
+  set?: Set<number>;
+}
+
+const silentTurnIdIndex = new WeakMap<readonly number[], TurnIdIndexMeta>();
+
+function ensureMutableTurnState(state: TurnModelState, silent: boolean): MutableTurnModelState {
+  if (!silent) return state as MutableTurnModelState;
+  if (
+    !Object.isFrozen(state) &&
+    !Object.isFrozen(state.cancelledTurnIds) &&
+    !Object.isFrozen(state.heldCancelledTurns) &&
+    !Object.isFrozen(state.anchorTurnIds) &&
+    (state.activeTurnIds === undefined || !Object.isFrozen(state.activeTurnIds)) &&
+    (state.openTurnIds === undefined || !Object.isFrozen(state.openTurnIds))
+  ) {
+    return state as MutableTurnModelState;
+  }
+  return {
+    nextTurnId: state.nextTurnId,
+    cancelledTurnIds: [...state.cancelledTurnIds],
+    heldCancelledTurns: { ...state.heldCancelledTurns },
+    authorizedInputTurnId: state.authorizedInputTurnId,
+    anchorTurnIds: [...state.anchorTurnIds],
+    activeTurnIds: state.activeTurnIds === undefined ? undefined : [...state.activeTurnIds],
+    openTurnIds: state.openTurnIds === undefined ? undefined : [...state.openTurnIds],
+    lastEnded: state.lastEnded,
+  };
+}
+
+function pushUniqueTurnId(list: number[], turnId: number, silent: boolean): void {
+  const len = list.length;
+  if (len === 0) {
+    list.push(turnId);
+    if (silent) silentTurnIdIndex.set(list, { max: turnId });
+    return;
+  }
+  const last = list[len - 1]!;
+  if (last === turnId) return;
+  if (silent) {
+    let meta = silentTurnIdIndex.get(list);
+    if (meta === undefined) {
+      const set = new Set<number>();
+      let max = list[0]!;
+      for (let i = 0; i < len; i += 1) {
+        const value = list[i]!;
+        set.add(value);
+        if (value > max) max = value;
+      }
+      meta = { max, set };
+      silentTurnIdIndex.set(list, meta);
+    }
+    if (meta.set !== undefined) {
+      if (meta.set.has(turnId)) return;
+      meta.set.add(turnId);
+      list.push(turnId);
+      if (turnId > meta.max) meta.max = turnId;
+      return;
+    }
+    if (turnId > meta.max) {
+      list.push(turnId);
+      meta.max = turnId;
+      return;
+    }
+    const set = new Set<number>(list);
+    meta.set = set;
+    if (set.has(turnId)) return;
+    set.add(turnId);
+    list.push(turnId);
+    return;
+  }
+  const raw = isDraft(list) ? (original(list) ?? list) : list;
+  if (raw.includes(turnId)) return;
+  list.push(turnId);
+}
+
+function appendTurnIdField(
+  draft: MutableTurnModelState,
+  field: 'activeTurnIds' | 'openTurnIds',
+  turnId: number,
+  silent: boolean,
+): void {
+  const existing = draft[field];
+  if (existing === undefined) {
+    const next = [turnId];
+    if (silent) silentTurnIdIndex.set(next, { max: turnId });
+    draft[field] = next;
+    return;
+  }
+  pushUniqueTurnId(existing, turnId, silent);
 }
 
 export const turnKey = defineState(
@@ -144,6 +243,7 @@ export const turnKey = defineState(
     openTurnIds: [],
   }),
 ).replayable({
+  directSilentFold: true,
   schema: z.custom<TurnModelState>().refine(
     (state) => Object.hasOwn(state, 'heldCancelledTurns') &&
       Object.hasOwn(state, 'openTurnIds') &&
@@ -151,95 +251,133 @@ export const turnKey = defineState(
       (state.lastEnded?.reason !== 'failed' || Object.hasOwn(state.lastEnded, 'error')),
   ),
 })
-  .on(ContextAppendLoopEvent, (s, e) => {
+  .on(ContextAppendLoopEvent, (s, e, ctx) => {
     const { event } = e;
     if (event.type === 'tool.result' || event.turnId === undefined) return;
     const turnId = Number.parseInt(event.turnId, 10);
     if (!Number.isInteger(turnId)) return;
-    let next: TurnModelState = s;
-    if (turnId >= next.nextTurnId) next = advanceTurnClock(next, turnId + 1);
-    const activeTurnIds = appendActiveTurnId(next.activeTurnIds, turnId);
-    if (activeTurnIds !== next.activeTurnIds) next = { ...next, activeTurnIds };
-    if (next.lastEnded === undefined || turnId > next.lastEnded.turnId) {
-      const openTurnIds = appendActiveTurnId(next.openTurnIds, turnId);
-      if (openTurnIds !== next.openTurnIds) next = { ...next, openTurnIds };
+    const needsClock = turnId >= s.nextTurnId;
+    const active = s.activeTurnIds;
+    const activeTailHit = active !== undefined && active.length > 0 && active[active.length - 1] === turnId;
+    const shouldTrackOpen = s.lastEnded === undefined || turnId > s.lastEnded.turnId;
+    const open = s.openTurnIds;
+    const openTailHit = !shouldTrackOpen || (open !== undefined && open.length > 0 && open[open.length - 1] === turnId);
+    const shouldClearLastEnded = s.lastEnded !== undefined && turnId > s.lastEnded.turnId;
+    if (!needsClock && activeTailHit && openTailHit && !shouldClearLastEnded) return;
+    const draft = ensureMutableTurnState(s, ctx.silent);
+    if (turnId >= draft.nextTurnId) advanceTurnClockMutable(draft, turnId + 1);
+    appendTurnIdField(draft, 'activeTurnIds', turnId, ctx.silent);
+    if (draft.lastEnded === undefined || turnId > draft.lastEnded.turnId) {
+      appendTurnIdField(draft, 'openTurnIds', turnId, ctx.silent);
     }
-    if (next.lastEnded !== undefined && turnId > next.lastEnded.turnId) {
-      next = { ...next, lastEnded: undefined };
+    if (draft.lastEnded !== undefined && turnId > draft.lastEnded.turnId) {
+      draft.lastEnded = undefined;
     }
-    if (next !== s) return next;
+    return ctx.silent ? draft : undefined;
   })
-  .on(TurnPrompt, (s, e) => {
+  .on(TurnPrompt, (s, e, ctx) => {
     const turnId = e.turnId ?? s.nextTurnId;
-    const next = {
-      ...advanceTurnClock(s, Math.max(s.nextTurnId, turnId + 1)),
-      activeTurnIds: appendActiveTurnId(s.activeTurnIds, turnId),
-      openTurnIds: appendActiveTurnId(s.openTurnIds, turnId),
-    };
-    if (!isUndoAnchorOrigin(e.origin)) return next;
-    return { ...next, authorizedInputTurnId: turnId, anchorTurnIds: [...s.anchorTurnIds, turnId] };
+    const draft = ensureMutableTurnState(s, ctx.silent);
+    advanceTurnClockMutable(draft, Math.max(draft.nextTurnId, turnId + 1));
+    appendTurnIdField(draft, 'activeTurnIds', turnId, ctx.silent);
+    appendTurnIdField(draft, 'openTurnIds', turnId, ctx.silent);
+    if (isUndoAnchorOrigin(e.origin)) {
+      draft.authorizedInputTurnId = turnId;
+      draft.anchorTurnIds.push(turnId);
+    }
+    return ctx.silent ? draft : undefined;
   })
-  .on(ExternalActivity, (s, e) => ({
-    ...advanceTurnClock(s, Math.max(s.nextTurnId, e.turnId + 1)),
-    activeTurnIds: appendActiveTurnId(s.activeTurnIds, e.turnId),
-    openTurnIds: appendActiveTurnId(s.openTurnIds, e.turnId),
-  }))
+  .on(ExternalActivity, (s, e, ctx) => {
+    const draft = ensureMutableTurnState(s, ctx.silent);
+    advanceTurnClockMutable(draft, Math.max(draft.nextTurnId, e.turnId + 1));
+    appendTurnIdField(draft, 'activeTurnIds', e.turnId, ctx.silent);
+    appendTurnIdField(draft, 'openTurnIds', e.turnId, ctx.silent);
+    return ctx.silent ? draft : undefined;
+  })
   .on(ExternalText, () => {})
-  .on(TurnSteer, (s, e) => {
-    if (e.turnId !== undefined && isUndoAnchorOrigin(e.origin)) return { ...s, authorizedInputTurnId: e.turnId };
+  .on(TurnSteer, (s, e, ctx) => {
+    if (e.turnId !== undefined && isUndoAnchorOrigin(e.origin)) {
+      const draft = ensureMutableTurnState(s, ctx.silent);
+      draft.authorizedInputTurnId = e.turnId;
+      return ctx.silent ? draft : undefined;
+    }
   })
-  .on(ContextUndo, (s, e) => {
-    const firstRemoved = s.anchorTurnIds[s.anchorTurnIds.length - e.count];
-    const lastEnded = s.lastEnded;
-    return {
-      ...s,
-      anchorTurnIds: s.anchorTurnIds.slice(0, Math.max(0, s.anchorTurnIds.length - e.count)),
-      activeTurnIds: firstRemoved === undefined
-        ? []
-        : (s.activeTurnIds ?? []).filter((id) => id < firstRemoved),
-      openTurnIds: firstRemoved === undefined
-        ? []
-        : (s.openTurnIds ?? []).filter((id) => id < firstRemoved),
-      lastEnded:
-        lastEnded !== undefined &&
-        (firstRemoved === undefined || lastEnded.turnId >= firstRemoved)
-          ? undefined
-          : lastEnded,
-    };
+  .on(ContextUndo, (s, e, ctx) => {
+    const draft = ensureMutableTurnState(s, ctx.silent);
+    const firstRemoved = draft.anchorTurnIds[draft.anchorTurnIds.length - e.count];
+    const lastEnded = draft.lastEnded;
+    draft.anchorTurnIds = draft.anchorTurnIds.slice(0, Math.max(0, draft.anchorTurnIds.length - e.count));
+    draft.activeTurnIds = firstRemoved === undefined
+      ? []
+      : (draft.activeTurnIds ?? []).filter((id) => id < firstRemoved);
+    draft.openTurnIds = firstRemoved === undefined
+      ? []
+      : (draft.openTurnIds ?? []).filter((id) => id < firstRemoved);
+    if (lastEnded !== undefined && (firstRemoved === undefined || lastEnded.turnId >= firstRemoved)) {
+      draft.lastEnded = undefined;
+    }
+    return ctx.silent ? draft : undefined;
   })
-  .on(ContextApplyCompaction, (s) => ({ ...s, anchorTurnIds: [], activeTurnIds: [], openTurnIds: [] }))
-  .on(ContextClear, (s) => ({ ...s, anchorTurnIds: [], activeTurnIds: [], openTurnIds: [] }))
-  .on(TurnCancel, (s, e) => {
+  .on(ContextApplyCompaction, (s, _e, ctx) => {
+    const draft = ensureMutableTurnState(s, ctx.silent);
+    draft.anchorTurnIds = [];
+    draft.activeTurnIds = [];
+    draft.openTurnIds = [];
+    return ctx.silent ? draft : undefined;
+  })
+  .on(ContextClear, (s, _e, ctx) => {
+    const draft = ensureMutableTurnState(s, ctx.silent);
+    draft.anchorTurnIds = [];
+    draft.activeTurnIds = [];
+    draft.openTurnIds = [];
+    return ctx.silent ? draft : undefined;
+  })
+  .on(TurnCancel, (s, e, ctx) => {
     if (e.target === undefined || e.turnId === undefined) return;
     if (e.turnId < s.nextTurnId) return;
-    return advanceTurnClock(s, s.nextTurnId, [...s.cancelledTurnIds, e.turnId]);
+    const draft = ensureMutableTurnState(s, ctx.silent);
+    draft.cancelledTurnIds.push(e.turnId);
+    advanceTurnClockMutable(draft, draft.nextTurnId);
+    return ctx.silent ? draft : undefined;
   })
-  .on(TurnEnded, (s, e) => {
-    const clock = e.turnId < s.nextTurnId ? s : advanceTurnClock(s, e.turnId + 1);
-    const authorized = e.turnId === s.authorizedInputTurnId;
-    return {
-      ...clock,
-      openTurnIds: (s.openTurnIds ?? []).filter((id) => id !== e.turnId),
-      authorizedInputTurnId: authorized ? undefined : s.authorizedInputTurnId,
-      heldCancelledTurns: e.reason === 'cancelled'
-        ? { ...s.heldCancelledTurns, [e.turnId]: true }
-        : e.reason === 'completed' && authorized ? {} : s.heldCancelledTurns,
-      lastEnded: { turnId: e.turnId, reason: e.reason, error: e.error, durationMs: e.durationMs },
-    };
+  .on(TurnEnded, (s, e, ctx) => {
+    const draft = ensureMutableTurnState(s, ctx.silent);
+    if (e.turnId >= draft.nextTurnId) advanceTurnClockMutable(draft, e.turnId + 1);
+    const authorized = e.turnId === draft.authorizedInputTurnId;
+    const open = draft.openTurnIds;
+    if (open === undefined) {
+      draft.openTurnIds = [];
+    } else if (open.length > 0) {
+      let removed = false;
+      for (let i = open.length - 1; i >= 0; i -= 1) {
+        if (open[i] === e.turnId) {
+          open.splice(i, 1);
+          removed = true;
+        }
+      }
+      if (removed && ctx.silent) silentTurnIdIndex.delete(open);
+    }
+    if (authorized) draft.authorizedInputTurnId = undefined;
+    if (e.reason === 'cancelled') {
+      draft.heldCancelledTurns[e.turnId] = true;
+    } else if (e.reason === 'completed' && authorized) {
+      draft.heldCancelledTurns = {};
+    }
+    draft.lastEnded = { turnId: e.turnId, reason: e.reason, error: e.error, durationMs: e.durationMs };
+    return ctx.silent ? draft : undefined;
   });
 
-function advanceTurnClock(
-  state: TurnModelState,
-  nextTurnId: number,
-  cancelledTurnIds: readonly number[] = state.cancelledTurnIds,
-): TurnModelState {
-  const pendingCancellations = new Set(
-    cancelledTurnIds.filter((turnId) => turnId >= nextTurnId),
-  );
+function advanceTurnClockMutable(state: MutableTurnModelState, nextTurnId: number): void {
+  if (state.cancelledTurnIds.length === 0) {
+    state.nextTurnId = nextTurnId;
+    return;
+  }
+  const pendingCancellations = new Set<number>();
+  for (let i = 0; i < state.cancelledTurnIds.length; i += 1) {
+    const turnId = state.cancelledTurnIds[i]!;
+    if (turnId >= nextTurnId) pendingCancellations.add(turnId);
+  }
   while (pendingCancellations.delete(nextTurnId)) nextTurnId += 1;
-  return {
-    ...state,
-    nextTurnId,
-    cancelledTurnIds: [...pendingCancellations].toSorted((a, b) => a - b),
-  };
+  state.nextTurnId = nextTurnId;
+  state.cancelledTurnIds = [...pendingCancellations].toSorted((a, b) => a - b);
 }

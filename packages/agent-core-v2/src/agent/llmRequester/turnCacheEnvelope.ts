@@ -139,7 +139,64 @@ export function matchesTurnCacheEnvelopeScope(
   return { ok: true };
 }
 
-export function fingerprintCanonicalMessage(message: Message): string {
+interface SinglePartFingerprintEntry {
+  readonly role: Message['role'];
+  readonly name: string | undefined;
+  readonly toolCallId: string | undefined;
+  readonly partial: boolean | undefined;
+  readonly hasEmptyToolCalls: boolean;
+  readonly textSnapshot: string | undefined;
+  readonly digest: string;
+}
+
+interface MultiPartFingerprintEntry {
+  readonly role: Message['role'];
+  readonly name: string | undefined;
+  readonly toolCallId: string | undefined;
+  readonly partial: boolean | undefined;
+  readonly parts: readonly unknown[];
+  readonly textSnapshots: readonly (string | undefined)[];
+  readonly toolCallsKind: 'undefined' | 'empty' | 'ref';
+  readonly toolCallsRef: readonly unknown[] | undefined;
+  readonly digest: string;
+}
+
+const singlePartFingerprintCache = new WeakMap<object, SinglePartFingerprintEntry>();
+const multiPartFingerprintCache = new WeakMap<object, MultiPartFingerprintEntry>();
+
+function isTwoKeyTextPart(value: unknown): value is { readonly type: 'text'; readonly text: string } {
+  if (typeof value !== 'object' || value === null) return false;
+  const candidate = value as { readonly type?: unknown; readonly text?: unknown };
+  if (candidate.type !== 'text' || typeof candidate.text !== 'string') return false;
+  let count = 0;
+  for (const key in candidate) {
+    if (Object.hasOwn(candidate, key)) {
+      count += 1;
+      if (count > 2) return false;
+    }
+  }
+  return count === 2;
+}
+
+function isImmutableValue(value: unknown, depth: number): boolean {
+  if (value === null || typeof value !== 'object') return true;
+  if (depth > 4 || !Object.isFrozen(value)) return false;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      if (!isImmutableValue(value[i], depth + 1)) return false;
+    }
+    return true;
+  }
+  const record = value as Record<string, unknown>;
+  for (const key in record) {
+    if (Object.hasOwn(record, key) && !isImmutableValue(record[key], depth + 1)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function computeCanonicalMessageDigest(message: Message): string {
   const normalized = {
     role: message.role,
     name: message.name,
@@ -149,6 +206,124 @@ export function fingerprintCanonicalMessage(message: Message): string {
     toolCalls: message.toolCalls,
   };
   return createHash('sha256').update(JSON.stringify(normalized)).digest('hex');
+}
+
+export function fingerprintCanonicalMessage(message: Message): string {
+  const content = message.content;
+  const toolCalls = message.toolCalls;
+  const toolCallsEmpty = toolCalls === undefined || toolCalls.length === 0;
+  if (content.length === 1 && toolCallsEmpty) {
+    const part = content[0]!;
+    const hasEmptyToolCalls = toolCalls !== undefined;
+    if (isTwoKeyTextPart(part)) {
+      const cached = singlePartFingerprintCache.get(part);
+      if (
+        cached !== undefined &&
+        cached.role === message.role &&
+        cached.name === message.name &&
+        cached.toolCallId === message.toolCallId &&
+        cached.partial === message.partial &&
+        cached.hasEmptyToolCalls === hasEmptyToolCalls &&
+        cached.textSnapshot === part.text
+      ) {
+        return cached.digest;
+      }
+      const digest = computeCanonicalMessageDigest(message);
+      singlePartFingerprintCache.set(part, {
+        role: message.role,
+        name: message.name,
+        toolCallId: message.toolCallId,
+        partial: message.partial,
+        hasEmptyToolCalls,
+        textSnapshot: part.text,
+        digest,
+      });
+      return digest;
+    }
+    if (isImmutableValue(part, 0)) {
+      const cached = singlePartFingerprintCache.get(part);
+      if (
+        cached !== undefined &&
+        cached.textSnapshot === undefined &&
+        cached.role === message.role &&
+        cached.name === message.name &&
+        cached.toolCallId === message.toolCallId &&
+        cached.partial === message.partial &&
+        cached.hasEmptyToolCalls === hasEmptyToolCalls
+      ) {
+        return cached.digest;
+      }
+      const digest = computeCanonicalMessageDigest(message);
+      singlePartFingerprintCache.set(part, {
+        role: message.role,
+        name: message.name,
+        toolCallId: message.toolCallId,
+        partial: message.partial,
+        hasEmptyToolCalls,
+        textSnapshot: undefined,
+        digest,
+      });
+      return digest;
+    }
+    return computeCanonicalMessageDigest(message);
+  }
+  const anchor: object | undefined = content.length > 0 ? content[0] : toolCalls;
+  if (anchor !== undefined && (toolCallsEmpty || isImmutableValue(toolCalls, 0))) {
+    let cacheable = true;
+    for (let i = 0; i < content.length; i += 1) {
+      const part = content[i]!;
+      if (!isTwoKeyTextPart(part) && !isImmutableValue(part, 0)) {
+        cacheable = false;
+        break;
+      }
+    }
+    if (cacheable) {
+      const toolCallsKind: MultiPartFingerprintEntry['toolCallsKind'] =
+        toolCalls === undefined ? 'undefined' : toolCalls.length === 0 ? 'empty' : 'ref';
+      const cached = multiPartFingerprintCache.get(anchor);
+      if (
+        cached !== undefined &&
+        cached.role === message.role &&
+        cached.name === message.name &&
+        cached.toolCallId === message.toolCallId &&
+        cached.partial === message.partial &&
+        cached.toolCallsKind === toolCallsKind &&
+        (toolCallsKind !== 'ref' || cached.toolCallsRef === toolCalls) &&
+        cached.parts.length === content.length
+      ) {
+        let matched = true;
+        for (let i = 0; i < content.length; i += 1) {
+          const part = content[i]!;
+          if (cached.parts[i] !== part) {
+            matched = false;
+            break;
+          }
+          const snap = cached.textSnapshots[i];
+          if (snap !== undefined && (!isTwoKeyTextPart(part) || part.text !== snap)) {
+            matched = false;
+            break;
+          }
+        }
+        if (matched) return cached.digest;
+      }
+      const digest = computeCanonicalMessageDigest(message);
+      const parts = [...content];
+      const textSnapshots = parts.map((part) => (isTwoKeyTextPart(part) ? part.text : undefined));
+      multiPartFingerprintCache.set(anchor, {
+        role: message.role,
+        name: message.name,
+        toolCallId: message.toolCallId,
+        partial: message.partial,
+        parts,
+        textSnapshots,
+        toolCallsKind,
+        toolCallsRef: toolCallsKind === 'ref' ? toolCalls : undefined,
+        digest,
+      });
+      return digest;
+    }
+  }
+  return computeCanonicalMessageDigest(message);
 }
 
 export function verifyEnvelopePrefix(

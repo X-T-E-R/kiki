@@ -25,6 +25,7 @@ import { COLD_COMPACTION_SECTION, ColdCompactionConfigSchema, type ColdCompactio
 const CANDIDATE_PAGE_SIZE = 32;
 const MAX_CANDIDATE_PAGES = 8;
 const FOREGROUND_COOLDOWN_MS = 5_000;
+const MAX_CHECKED_SESSIONS = 8_192;
 
 class ForegroundSessionPreemptionError extends Error {
   constructor(sessionId: string) {
@@ -68,6 +69,14 @@ export class ColdCompactionService extends Disposable implements IColdCompaction
       this._register(
         this.sessions.onWillAccessSession((sessionId) => {
           this.noteForegroundAccess(sessionId);
+        }),
+      );
+    }
+    if (this.sessions.onDidDeleteSession !== undefined) {
+      this._register(
+        this.sessions.onDidDeleteSession(({ sessionId }) => {
+          this.checkedUpdatedAt.delete(sessionId);
+          this.recentForegroundAccess.delete(sessionId);
         }),
       );
     }
@@ -326,7 +335,13 @@ export class ColdCompactionService extends Disposable implements IColdCompaction
             true,
           );
           if (result === undefined) continue;
+          this.checkedUpdatedAt.delete(summary.id);
           this.checkedUpdatedAt.set(summary.id, summary.updatedAt);
+          while (this.checkedUpdatedAt.size > MAX_CHECKED_SESSIONS) {
+            const oldest = this.checkedUpdatedAt.keys().next().value;
+            if (oldest === undefined) break;
+            this.checkedUpdatedAt.delete(oldest);
+          }
           if (result.compactedJournals > 0) {
             compactedCount += 1;
           }

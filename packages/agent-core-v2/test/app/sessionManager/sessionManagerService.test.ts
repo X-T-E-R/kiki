@@ -1455,7 +1455,7 @@ describe('SessionManager', () => {
     await manager.dispose();
   });
 
-  it('unloads an idle session past maxLiveSessions only after minIdleMs, and a zero heap budget does not force it', async () => {
+  it('evicts oldest idle sessions past maxLiveSessions even before minIdleMs once aged candidates are exhausted, while keeping pinned/active sessions', async () => {
     const didCreate = new Emitter<SessionCreatedEvent>();
     const didClose = new Emitter<SessionClosedEvent>();
     const unloaded: string[] = [];
@@ -1491,7 +1491,7 @@ describe('SessionManager', () => {
       id: 'workspace-1',
       program: { sessionControllerGeneration: 'generation-1', createSessionController: () => service },
     } as unknown as WorkspaceInstance;
-    const fresh = new SessionManager(
+    const burst = new SessionManager(
       {
         acquire: async () => ({ instance: workspace, dispose: () => {} }),
         get: () => workspace,
@@ -1499,17 +1499,23 @@ describe('SessionManager', () => {
       { get: async () => ({ workspaceId: workspace.id, cwd: '/workspace' }) } as unknown as ISessionIndex,
       {
         ready: Promise.resolve(),
-        get: () => ({ idleTtlMs: 600_000, minIdleMs: 60_000, maxLiveSessions: 1, maxResidentHeapBytes: 0 }),
+        get: () => ({ idleTtlMs: 600_000, minIdleMs: 60_000, maxLiveSessions: 2, maxResidentHeapBytes: 0 }),
       } as never,
       { enabled: () => true } as never,
     );
-    await fresh.create({ workDir: '/workspace' });
-    await fresh.create({ workDir: '/workspace' });
-    await fresh.resume('held');
-    expect(unloaded).toEqual([]);
-    expect(fresh.residencyReport().liveSessions).toBe(3);
-    await fresh.dispose();
+    await burst.create({ workDir: '/workspace' });
+    const pinnedLease = await burst.acquireLive('session-1', 'active-work');
+    expect(pinnedLease).toBeDefined();
+    await burst.create({ workDir: '/workspace' });
+    await burst.create({ workDir: '/workspace' });
+    expect(unloaded).toEqual(['session-2']);
+    expect(burst.get('session-1')).toBeDefined();
+    expect(burst.get('session-3')).toBeDefined();
+    expect(burst.residencyReport().liveSessions).toBe(2);
+    pinnedLease?.dispose();
+    await burst.dispose();
 
+    unloaded.length = 0;
     next = 0;
     const aged = new SessionManager(
       {
