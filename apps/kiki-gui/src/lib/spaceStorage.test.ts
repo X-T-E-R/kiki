@@ -10,7 +10,11 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { parseModelPickerMemory, useModelPickerMemory } from './modelPickerMemory';
 
 import { loadPinnedLanes, savePinnedLanes } from '../components/settings/nbSearch/types';
 import { readTimelineView, writeTimelineView } from '../components/message/messageViewMode';
@@ -641,5 +645,31 @@ describe('storage source scan', () => {
         'apps/kiki-gui/src/lib/skins/store.ts',
       ]),
     );
+  });
+});
+
+describe('model picker device memory', () => {
+  it('keeps recent selections and count separate for each connection', async () => {
+    configureSpaceStorage(null);
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    const views = new Map<string, ReturnType<typeof useModelPickerMemory>>();
+    function Probe({ id }: { id: string }) { views.set(id, useModelPickerMemory({ connectionId: id, scopeId: 'home' })); return null; }
+    try {
+      await act(async () => { root.render([createElement(Probe, { key: 'a', id: 'a' }), createElement(Probe, { key: 'b', id: 'b' })]); });
+      await act(async () => { views.get('a')!.record('provider/model'); views.get('a')!.setLimit(3); });
+      expect(views.get('a')!.recent).toEqual(['provider/model']);
+      expect(views.get('a')!.limit).toBe(3);
+      expect(views.get('b')!.recent).toEqual([]);
+      expect(views.get('b')!.limit).toBe(10);
+    } finally { await act(async () => { root.unmount(); }); }
+  });
+  it('defaults to ten, bounds the preference, and retains only thirty unique nonempty ids', () => {
+    expect(parseModelPickerMemory(null)).toEqual({ limit: 10, recent: [] });
+    expect(parseModelPickerMemory('broken')).toEqual({ limit: 10, recent: [] });
+    expect(parseModelPickerMemory(JSON.stringify({ limit: 0, recent: ['', 'a', 'a', 1, 'b'] }))).toEqual({ limit: 1, recent: ['a', 'b'] });
+    const memory = parseModelPickerMemory(JSON.stringify({ limit: 99, recent: Array.from({ length: 40 }, (_, index) => `model-${index}`) }));
+    expect(memory.limit).toBe(30);
+    expect(memory.recent).toHaveLength(30);
   });
 });

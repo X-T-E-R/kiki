@@ -7,7 +7,7 @@
  */
 
 import { randomUuid } from '@kiki/session-core/util';
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 
 import {
@@ -27,7 +27,9 @@ import type {
   ModelSwitchMode,
   ModelSwitchReceipt,
 } from '../../lib/client';
+import { useModelPickerMemory } from '../../lib/modelPickerMemory';
 import { pushToast } from '../../lib/toasts';
+import { useOptionalConnection } from '../../state/connection';
 import type { ModelSwitchNoticeActions } from '../model-switch/ModelSwitchNotice';
 import { resolveSwitchEffort } from '../model-switch/switchEffort';
 import type { ModelSwitchesHandle } from '../model-switch/useModelSwitches';
@@ -126,6 +128,16 @@ export function useModelSwitchFlow({
 }: UseModelSwitchFlowInput): UseModelSwitchFlowResult {
   const { t } = useI18n();
   const queryClient = useQueryClient();
+  const { record } = useModelPickerMemory(useOptionalConnection());
+  const pendingRecent = useRef(new Map<string, typeof record>());
+  useEffect(() => {
+    for (const { receipt } of modelSwitches.switches) {
+      const remember = pendingRecent.current.get(receipt.operationId);
+      if (remember === undefined || receipt.state === 'pending' || receipt.state === 'preparing') continue;
+      pendingRecent.current.delete(receipt.operationId);
+      if (receipt.state === 'completed') remember(receipt.binding?.model ?? receipt.toModel);
+    }
+  }, [modelSwitches.switches]);
 
   const configQuery = useQuery({
     queryKey: ['config'],
@@ -242,6 +254,10 @@ export function useModelSwitchFlow({
           if (receipt.state === 'failed') {
             throw new Error(receipt.error?.message ?? t('modelSwitch.listFailed'));
           }
+          if (choice.fromModel !== choice.toModel && catalogItems?.some((item) => item.id === choice.toModel)) {
+            if (receipt.state === 'completed') record(receipt.binding?.model ?? receipt.toModel);
+            else if (receipt.state === 'pending' || receipt.state === 'preparing') pendingRecent.current.set(receipt.operationId, record);
+          }
         }
         modelSwitches.refresh();
         setDialog(undefined);
@@ -281,7 +297,7 @@ export function useModelSwitchFlow({
         });
       }
     },
-    [agentId, carriedThinking, client, modelSwitchPrefs, modelSwitches, queryClient, sessionId, setDialog, t],
+    [agentId, carriedThinking, catalogItems, client, modelSwitchPrefs, modelSwitches, queryClient, record, sessionId, setDialog, t],
   );
 
   const open = useCallback(

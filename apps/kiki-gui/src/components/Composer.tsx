@@ -721,7 +721,7 @@ function ComposerFull({
   onCompactContext?: () => void;
   /** Model picked in the panel; a bound agent rebinds on the server, so the
    * callback may be async and may fail (the panel reports that failure). */
-  onChangeModel: (model: string | undefined) => void | Promise<void>;
+  onChangeModel: (model: string | undefined) => void | boolean | 'deferred' | Promise<void | boolean | 'deferred'>;
   /** Profile picked in the select; the parent owns the confirm/pending flow. */
   onChangeAgentProfile?: (name: string) => void;
   /**
@@ -3579,6 +3579,8 @@ function ComposerFull({
           modelOptions={modelOptions}
           currentModel={bindingSetting?.model ?? (externalExecution ? validatingModel : normalizedModel)}
           effectiveModel={effectiveModel}
+          defaultModel={validateFile ? selectionDefaultModel : (normalizedServerDefaultModel ?? normalizedDefaultModel)}
+          boundModel={normalizedDefaultModel}
           modelShortLabel={modelShortLabel}
           modelSource={modelSource}
           currentEffort={statusEffort}
@@ -3586,7 +3588,7 @@ function ComposerFull({
           onChangeModel={(next) => {
             if (externalExecution) return writeExecutorModel(next);
             const state = projectedProfileModelState(modelProjection, models, next ?? selectionDefaultModel ?? serverDefaultModel, modelSelectionPosition);
-            if (state === 'blocked') return;
+            if (state === 'blocked') return false;
             return onChangeModel(next);
           }}
           onChangeEffort={onChangeEffort}
@@ -3694,7 +3696,7 @@ function ComposerFull({
           onChangeModel={(next) => {
             if (externalExecution) return writeExecutorModel(next);
             const state = projectedProfileModelState(modelProjection, models, next ?? selectionDefaultModel ?? serverDefaultModel, modelSelectionPosition);
-            if (state === 'blocked') return;
+            if (state === 'blocked') return false;
             return onChangeModel(next);
           }}
           efforts={externalExecution ? executorEfforts : modelThinkingEffortsForDisplay(statusModel?.support_efforts ?? efforts, statusModel !== undefined && catalogModelSupportsEffort(statusModel, 'off'))}
