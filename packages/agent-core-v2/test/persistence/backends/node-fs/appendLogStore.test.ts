@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { appendFile, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'pathe';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -1389,5 +1389,65 @@ describe('AppendLogStore', () => {
     record.append<Rec>(SCOPE, KEY, { n: 30 });
     await record.flush(SCOPE, KEY);
     expect(await collect<Rec>(SCOPE, KEY)).toEqual([{ n: 10 }, { n: 20 }, { n: 30 }]);
+  });
+
+  it('repairs a torn non-newline tail on real FileStorageService without handle identity mismatch', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'kiki-append-torn-tail-'));
+    const fsStorage = new FileStorageService(dir);
+    const fsLog = new AppendLogStore(fsStorage);
+    try {
+      fsLog.append('', 'session_index.jsonl', { id: 'session_1', workDir: '/tmp/a' });
+      await fsLog.flush('', 'session_index.jsonl');
+      await fsLog.sourceRevision('', 'session_index.jsonl');
+
+      const logPath = fsStorage.pathFor('', 'session_index.jsonl');
+      await appendFile(logPath, '{"id":"session_torn","workspaceId":"wd_x","cw', 'utf8');
+
+      const freshLog = new AppendLogStore(fsStorage);
+      try {
+        await freshLog.sourceRevision('', 'session_index.jsonl');
+        freshLog.append('', 'session_index.jsonl', { id: 'session_2', workDir: '/tmp/b' });
+        await freshLog.flush('', 'session_index.jsonl');
+
+        const records: unknown[] = [];
+        for await (const entry of freshLog.read('', 'session_index.jsonl')) {
+          records.push(entry);
+        }
+        expect(records).toEqual([
+          { id: 'session_1', workDir: '/tmp/a' },
+          { id: 'session_2', workDir: '/tmp/b' },
+        ]);
+      } finally {
+        freshLog.dispose();
+      }
+    } finally {
+      fsLog.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('recovers automatically after a transient EACCES during EOF verification before append', async () => {
+    await storage.write(SCOPE, KEY, enc.encode('{"n":1}\n'));
+    const originalReadStream = storage.readStream.bind(storage);
+    let blockReads = true;
+    storage.readStream = async function* (scope, key, range) {
+      if (blockReads && key === KEY) {
+        throw new StorageError(StorageErrors.codes.STORAGE_PERMISSION_DENIED, 'storage read failed: permission denied', {
+          details: { path: `${scope}/${key}`, op: 'read', errno: 'EACCES' },
+        });
+      }
+      yield* originalReadStream(scope, key, range);
+    };
+
+    record.append<Rec>(SCOPE, KEY, { n: 2 });
+    await expect(record.flush(SCOPE, KEY)).rejects.toMatchObject({
+      code: StorageErrors.codes.STORAGE_IO_FAILED,
+      details: expect.objectContaining({ committed: false, errno: 'EACCES' }),
+    });
+
+    blockReads = false;
+    record.append<Rec>(SCOPE, KEY, { n: 3 });
+    await record.flush(SCOPE, KEY);
+    expect(await collect<Rec>(SCOPE, KEY)).toEqual([{ n: 1 }, { n: 2 }, { n: 3 }]);
   });
 });

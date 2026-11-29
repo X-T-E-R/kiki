@@ -1,4 +1,10 @@
 import { type ContentPart, type ToolCall } from '#/kosong/contract/message';
+import { StorageError, StorageErrors } from '#/persistence/interface/storage';
+import {
+  isValidContextMessage,
+  isValidLoopRecordedEvent,
+  isValidReplacementPrompt,
+} from '#/wire/recordValidation';
 import type { WireRecord } from '#/wire/record';
 
 import { COMPACTION_ELISION_VARIANT } from './compactionHandoff';
@@ -115,7 +121,8 @@ export function createContextTranscriptReducer(): ContextTranscriptReducer {
     fold = createLoopEventFold(sink);
   };
 
-  const applyUndo = (count: number): void => {
+  const applyUndo = (count: unknown): void => {
+    if (typeof count !== 'number' || !Number.isSafeInteger(count) || count <= 0) return;
     const messages = logical.map((entry) => entry.message);
     const cut = computeUndoCut(messages, count);
     if (!isFullyUndoable(cut, count)) return;
@@ -167,20 +174,52 @@ export function createContextTranscriptReducer(): ContextTranscriptReducer {
   };
 
   const add = (record: WireRecord): void => {
+    if (record === null || typeof record !== 'object' || Array.isArray(record) || typeof record.type !== 'string') {
+      throw new StorageError(
+        StorageErrors.codes.STORAGE_CORRUPTED,
+        'Invalid wire record: expected JSON object with string type',
+      );
+    }
     switch (record.type) {
-      case 'context.append_message':
-        fold.appendMessage(record['message'] as ContextMessage, record.time);
+      case 'context.append_message': {
+        const message = record['message'];
+        if (!isValidContextMessage(message)) {
+          throw new StorageError(
+            StorageErrors.codes.STORAGE_CORRUPTED,
+            'Invalid context.append_message record: malformed message',
+          );
+        }
+        fold.appendMessage(message, record.time);
         break;
-      case 'context.append_loop_event':
-        fold.loopEvent(record['event'] as LoopRecordedEvent, record.time);
+      }
+      case 'context.append_loop_event': {
+        const event = record['event'];
+        if (!isValidLoopRecordedEvent(event)) {
+          throw new StorageError(
+            StorageErrors.codes.STORAGE_CORRUPTED,
+            'Invalid context.append_loop_event record: malformed event',
+          );
+        }
+        fold.loopEvent(event, record.time);
         break;
+      }
       case 'context.apply_compaction':
         applyCompaction(record);
         break;
       case 'context.undo': {
-        applyUndo(record['count'] as number);
-        const prompt = record['replacementPrompt'] as import('#/agent/prompt/promptService').PromptEnqueuedPayload | undefined;
-        if (prompt !== undefined) fold.appendMessage(prompt.message, record.time);
+        const replacement = record['replacementPrompt'];
+        if (replacement !== undefined && !isValidReplacementPrompt(replacement)) {
+          throw new StorageError(
+            StorageErrors.codes.STORAGE_CORRUPTED,
+            'Invalid context.undo record: malformed replacementPrompt',
+          );
+        }
+        const count = record['count'];
+        if (typeof count !== 'number' || !Number.isSafeInteger(count) || count <= 0) break;
+        applyUndo(count);
+        if (replacement !== undefined) {
+          fold.appendMessage((replacement as import('#/agent/prompt/promptService').PromptEnqueuedPayload).message, record.time);
+        }
         break;
       }
       case 'context.clear':
@@ -241,7 +280,7 @@ function toMutableEntry(message: ContextMessage, time: number | undefined): Muta
       providerMessageId: message.providerMessageId,
       role: message.role,
       content: [...message.content],
-      toolCalls: [...message.toolCalls],
+      toolCalls: Array.isArray(message.toolCalls) ? [...message.toolCalls] : [],
       ...(message.toolCallId !== undefined ? { toolCallId: message.toolCallId } : {}),
       ...(message.isError !== undefined ? { isError: message.isError } : {}),
       ...(message.note !== undefined ? { note: message.note } : {}),

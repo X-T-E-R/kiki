@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -13,7 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestTempDir } from '../../helpers/temp';
 import { createMailboxMigrationService } from '#/persistence/backends/sqliteMailbox/migration';
 import { CanonicalMailboxDatabase } from '#/persistence/backends/sqliteMailbox/database';
-import { assertMailboxStartupReady, assertMailboxStartupReadySync, authorityPath, migrationPath, readMailboxAuthority } from '#/persistence/backends/sqliteMailbox/authority';
+import { assertMailboxStartupReady, assertMailboxStartupReadySync, authorityPath, mailboxDirectory, migrationPath, openRuntimeMailbox, readMailboxAuthority } from '#/persistence/backends/sqliteMailbox/authority';
 
 let home: string;
 const handles: Array<{ close(): Promise<void> }> = [];
@@ -734,6 +734,28 @@ describe('canonical mailbox SQLite migration', () => {
     await expect(migration.rollback()).rejects.toThrow('accepted new canonical writes');
     expect((await migration.status()).canRollback).toBe(false);
     expect(await readMailboxAuthority(home)).toMatchObject({ migrationId: second.migrationId });
+  });
+
+  it('quarantines corrupt authority.json, migration.json, and mailbox SQLite files when no legacy directories exist', async () => {
+    const opened = await openRuntimeMailbox<Record<string, unknown>>(home, { hostId: 'example-owner', epoch: 1 });
+    await opened.close();
+    const auth = (await readMailboxAuthority(home))!;
+    const dbPath = join(mailboxDirectory(home), auth.database);
+
+    await writeFile(dbPath, Buffer.alloc(8192, 0x5a));
+    expect(() => assertMailboxStartupReadySync(home)).not.toThrow();
+    const dirEntriesAfterDb = await readdir(mailboxDirectory(home));
+    expect(dirEntriesAfterDb.some((name) => name.includes('.corrupt-'))).toBe(true);
+
+    const reopened = await openRuntimeMailbox<Record<string, unknown>>(home, { hostId: 'example-owner', epoch: 2 });
+    await reopened.close();
+
+    await writeFile(authorityPath(home), '{broken-authority');
+    await writeFile(migrationPath(home), '{broken-migration');
+    await expect(assertMailboxStartupReady(home)).resolves.toBeUndefined();
+    const finalDb = await openRuntimeMailbox<Record<string, unknown>>(home, { hostId: 'example-owner', epoch: 3 });
+    handles.push(finalDb);
+    expect(await readMailboxAuthority(home)).toBeDefined();
   });
 });
 

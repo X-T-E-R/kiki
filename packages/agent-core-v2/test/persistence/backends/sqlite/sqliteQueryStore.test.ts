@@ -1,4 +1,4 @@
-import { mkdtemp, rm, readFile, writeFile, mkdir } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, readFile, writeFile, mkdir } from 'node:fs/promises';
 import { execFile, fork, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { promisify } from 'node:util';
@@ -449,7 +449,7 @@ describe('SqliteQueryStore', () => {
     }
   }, 20_000);
 
-  it('surfaces database corruption and leaves canonical and legacy data intact', async () => {
+  it('quarantines corrupt derived database, recovers cleanly, and leaves canonical and legacy data intact', async () => {
     const directory = join(home, 'cache', SQLITE_QUERY_STORE_SUBDIR);
     await mkdir(directory, { recursive: true });
     const bytes = Buffer.from('invalid derived SQLite database');
@@ -457,10 +457,10 @@ describe('SqliteQueryStore', () => {
     await mkdir(join(home, 'store'), { recursive: true });
     await writeFile(join(home, 'store', 'mailbox-preserved'), 'canonical');
     const store = open();
-    await expect(store.get('a', 'missing')).rejects.toThrow(/database|encrypted/i);
-    await store.recover!();
-    await expect(store.get('a', 'missing')).rejects.toThrow();
-    expect(await readFile(join(directory, 'index.sqlite'))).toEqual(bytes);
+    expect(await store.get('a', 'missing')).toBeUndefined();
+    const quarantined = (await readdir(directory)).find((name) => name.startsWith('index.sqlite.corrupt-'));
+    expect(quarantined).toBeDefined();
+    expect(await readFile(join(directory, quarantined!))).toEqual(bytes);
     expect(await readFile(join(home, 'store', 'mailbox-preserved'), 'utf8')).toBe('canonical');
   });
 
@@ -539,5 +539,45 @@ describe('SqliteQueryStore', () => {
     } finally {
       await worker.close(100).catch(() => undefined);
     }
+  });
+
+  it('quarantines corrupt index.sqlite (0x5a overwrite, truncation, and mid-file page corruption) and recovers cleanly', async () => {
+    const directory = join(home, 'cache', SQLITE_QUERY_STORE_SUBDIR);
+    const dbPath = join(directory, 'index.sqlite');
+
+    const initial = open();
+    for (let i = 0; i < 40; i++) {
+      await initial.put('sessions', `s-${i}`, { id: `s-${i}`, title: 'x'.repeat(256) });
+    }
+    await initial.close();
+
+    await writeFile(dbPath, Buffer.alloc(8192, 0x5a));
+    const afterGarbage = open();
+    await afterGarbage.put('sessions', 'recovered-1', { id: 'recovered-1' });
+    expect(await afterGarbage.get('sessions', 'recovered-1')).toEqual({ id: 'recovered-1' });
+    await afterGarbage.close();
+    const afterGarbageFiles = await readdir(directory);
+    expect(afterGarbageFiles.some((f) => f.startsWith('index.sqlite.corrupt-'))).toBe(true);
+
+    const healthyBytes = await readFile(dbPath);
+    await writeFile(dbPath, healthyBytes.subarray(0, Math.floor(healthyBytes.length * 0.6)));
+    const afterTrunc = open();
+    await afterTrunc.put('sessions', 'recovered-2', { id: 'recovered-2' });
+    expect(await afterTrunc.get('sessions', 'recovered-2')).toEqual({ id: 'recovered-2' });
+    await afterTrunc.close();
+
+    const populated = open();
+    for (let i = 0; i < 60; i++) {
+      await populated.put('sessions', `p-${i}`, { id: `p-${i}`, payload: 'y'.repeat(512) });
+    }
+    await populated.close();
+    const fullBytes = Buffer.from(await readFile(dbPath));
+    expect(fullBytes.length).toBeGreaterThan(8192);
+    fullBytes.fill(0x5a, 4096, Math.min(8192, fullBytes.length));
+    await writeFile(dbPath, fullBytes);
+
+    const afterPageCorrupt = open();
+    await afterPageCorrupt.put('sessions', 'recovered-3', { id: 'recovered-3' });
+    expect(await afterPageCorrupt.get('sessions', 'recovered-3')).toEqual({ id: 'recovered-3' });
   });
 });

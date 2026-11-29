@@ -4,7 +4,11 @@ import { Disposable } from '#/_base/di/lifecycle';
 import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
 import { Emitter, type Event } from '#/_base/event';
 import { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
-import { IFileSystemStorageService } from '#/persistence/interface/storage';
+import {
+  IFileSystemStorageService,
+  isStorageError,
+  StorageErrors,
+} from '#/persistence/interface/storage';
 
 import type { Workspace } from './workspace';
 import {
@@ -74,18 +78,39 @@ export class FileWorkspacePersistence extends Disposable implements IWorkspacePe
     }
   }
 
-  private async readCatalog(): Promise<WorkspaceCatalog | undefined> {
-    const file = await this.docs.get<PersistedWorkspaceFile>(
+  private async quarantineCorruptCatalog(): Promise<void> {
+    const bytes = await this.storage.read(WORKSPACE_CATALOG_SCOPE, WORKSPACE_CATALOG_KEY).catch(() => undefined);
+    if (bytes === undefined) return;
+    await this.storage.write(
       WORKSPACE_CATALOG_SCOPE,
-      WORKSPACE_CATALOG_KEY,
-    );
+      `${WORKSPACE_CATALOG_KEY}.corrupt-${Date.now()}`,
+      bytes,
+    ).catch(() => {});
+    await this.storage.delete(WORKSPACE_CATALOG_SCOPE, WORKSPACE_CATALOG_KEY).catch(() => {});
+  }
+
+  private async readCatalog(): Promise<WorkspaceCatalog | undefined> {
+    let file: PersistedWorkspaceFile | undefined;
+    try {
+      file = await this.docs.get<PersistedWorkspaceFile>(
+        WORKSPACE_CATALOG_SCOPE,
+        WORKSPACE_CATALOG_KEY,
+      );
+    } catch (error) {
+      if (!isStorageError(error, StorageErrors.codes.STORAGE_DECODE_FAILED)) throw error;
+      await this.quarantineCorruptCatalog();
+      return undefined;
+    }
     if (file === undefined) return undefined;
     if (
       typeof file !== 'object' ||
       file === null ||
+      Array.isArray(file) ||
       typeof (file as { workspaces?: unknown }).workspaces !== 'object' ||
-      (file as { workspaces?: unknown }).workspaces === null
+      (file as { workspaces?: unknown }).workspaces === null ||
+      Array.isArray((file as { workspaces?: unknown }).workspaces)
     ) {
+      await this.quarantineCorruptCatalog();
       return undefined;
     }
     const now = Date.now();

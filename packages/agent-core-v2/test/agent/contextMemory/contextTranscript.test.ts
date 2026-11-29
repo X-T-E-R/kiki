@@ -772,4 +772,22 @@ describe('live fold parity', () => {
     expect(texts(result)).toEqual(['note']);
     expect(result.foldedLength).toBe(1);
   });
+
+  it('rejects non-object and malformed wire records with storage.corrupted and ignores invalid undo counts', () => {
+    expect(() => reduceContextTranscript([null as unknown as WireRecord])).toThrow(/Invalid wire record/);
+    expect(() => reduceContextTranscript([42 as unknown as WireRecord])).toThrow(/Invalid wire record/);
+    expect(() => reduceContextTranscript([{} as unknown as WireRecord])).toThrow(/Invalid wire record/);
+    expect(() => reduceContextTranscript([{ type: 'context.append_message', message: null } as unknown as WireRecord])).toThrow(/malformed message/);
+    expect(() => reduceContextTranscript([{ type: 'context.append_loop_event', event: null } as unknown as WireRecord])).toThrow(/malformed event/);
+    expect(() => reduceContextTranscript([{ type: 'context.undo', count: 1, replacementPrompt: { promptId: 'p1' } } as unknown as WireRecord])).toThrow(/malformed replacementPrompt/);
+
+    const preserved = reduceContextTranscript([
+      appendMessage(userMessage('u1')),
+      appendMessage(assistantMessage('a1')),
+      { type: 'context.undo' } as unknown as WireRecord,
+      { type: 'context.undo', count: 0 } as unknown as WireRecord,
+      { type: 'context.undo', count: -1 } as unknown as WireRecord,
+    ]);
+    expect(texts(preserved)).toEqual(['u1', 'a1']);
+  });
 });

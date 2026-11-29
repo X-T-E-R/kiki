@@ -5575,4 +5575,31 @@ describe('FileSessionIndex (read model)', () => {
     expect(store.status().degradedCount).toBe(0);
     expect(await store.count({})).toBe(1);
   });
+
+  it('quarantines corrupt, null, or deleted state.json and rebuilds from agents/main/wire.jsonl', async () => {
+    const sessDir = join(sessionsDir, workspaceId, 'sess-wire-heal');
+    const wireDir = join(sessDir, 'agents', 'main');
+    await fsp.mkdir(wireDir, { recursive: true });
+    await fsp.writeFile(
+      join(wireDir, 'wire.jsonl'),
+      `${JSON.stringify({ type: 'metadata', protocol_version: '1.1', created_at: '2026-01-01T00:00:00.000Z' })}\n`,
+    );
+    await fsp.writeFile(join(sessDir, 'state.json'), '{truncated');
+
+    const store = build();
+    const recovered = await store.get('sess-wire-heal', workspaceId);
+    expect(recovered?.id).toBe('sess-wire-heal');
+    const entriesAfterTrunc = await fsp.readdir(sessDir);
+    expect(entriesAfterTrunc.some((f) => f.startsWith('state.json.corrupt-'))).toBe(true);
+    const rewritten = JSON.parse(await fsp.readFile(join(sessDir, 'state.json'), 'utf8')) as Record<string, unknown>;
+    expect(rewritten['id']).toBe('sess-wire-heal');
+
+    await fsp.writeFile(join(sessDir, 'state.json'), 'null');
+    const recoveredNull = await store.get('sess-wire-heal', workspaceId);
+    expect(recoveredNull?.id).toBe('sess-wire-heal');
+
+    await fsp.rm(join(sessDir, 'state.json'));
+    const recoveredDeleted = await store.get('sess-wire-heal', workspaceId);
+    expect(recoveredDeleted?.id).toBe('sess-wire-heal');
+  });
 });

@@ -94,7 +94,8 @@ it('reports the requested home and stops its pre-ready tree before releasing the
   let now = 0;
   vi.spyOn(Date, 'now').mockImplementation(() => now);
   mocks.sleep.mockImplementation(async () => {
-    expect(await readFile(join(homeDir, 'server', 'ensure.lock'), 'utf8')).toBe(String(children[0]!.pid));
+    const lock = JSON.parse(await readFile(join(homeDir, 'server', 'ensure.lock'), 'utf8')) as { pid: number; startedAtMs: number; nonce: string };
+    expect(lock).toMatchObject({ pid: children[0]!.pid, startedAtMs: expect.any(Number), nonce: expect.any(String) });
     now += 60_000;
   });
   const fetch = vi.fn(() => { throw new Error('Unexpected network request'); });
@@ -181,7 +182,8 @@ it('cancels and stops only its retained pre-registration child', async () => {
   const homeDir = await home();
   const controller = new AbortController();
   mocks.sleep.mockImplementation(async () => {
-    expect(await readFile(join(homeDir, 'server', 'ensure.lock'), 'utf8')).toBe(String(children[0]!.pid));
+    const lock = JSON.parse(await readFile(join(homeDir, 'server', 'ensure.lock'), 'utf8')) as { pid: number; startedAtMs: number; nonce: string };
+    expect(lock).toMatchObject({ pid: children[0]!.pid, startedAtMs: expect.any(Number), nonce: expect.any(String) });
     controller.abort(new Error('fixture cancellation'));
     throw controller.signal.reason;
   });
@@ -200,8 +202,25 @@ it('retains the child PID lease rather than authorizing another launch when clea
   mocks.sleep.mockImplementation(async () => { now += 60_000; });
   await expect(ensureServer({ homeDir })).rejects.toThrow('PID lease was retained');
   expect(daemonSpawns()).toHaveLength(1);
-  expect(await readFile(join(homeDir, 'server', 'ensure.lock'), 'utf8')).toBe(String(children[0]!.pid));
+  expect(JSON.parse(await readFile(join(homeDir, 'server', 'ensure.lock'), 'utf8'))).toMatchObject({ pid: children[0]!.pid });
   await expect(ensureServer({ homeDir })).rejects.toThrow('lifecycle lock was not removed');
+  expect(daemonSpawns()).toHaveLength(1);
+});
+
+it('reclaims a stale JSON ensure.lock past the hard ceiling even if its PID is still alive', async () => {
+  const homeDir = await home();
+  await mkdir(join(homeDir, 'server'), { recursive: true });
+  const staleStartedAt = Date.now() - 200_000;
+  await writeFile(
+    join(homeDir, 'server', 'ensure.lock'),
+    JSON.stringify({ pid: process.pid, startedAtMs: staleStartedAt, nonce: 'stale-nonce' }),
+  );
+  const controller = new AbortController();
+  mocks.sleep.mockImplementation(async () => {
+    controller.abort(new Error('spawned after reclaim'));
+    throw controller.signal.reason;
+  });
+  await expect(ensureServer({ homeDir, signal: controller.signal })).rejects.toThrow('spawned after reclaim');
   expect(daemonSpawns()).toHaveLength(1);
 });
 

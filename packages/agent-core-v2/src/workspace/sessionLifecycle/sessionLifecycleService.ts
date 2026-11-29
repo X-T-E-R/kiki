@@ -54,6 +54,8 @@ import {
 import { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
 import {
   IFileSystemStorageService,
+  isStorageError,
+  StorageErrors,
   type IStorageLock,
 } from '#/persistence/interface/storage';
 import { IAgentLifecycleService, MAIN_AGENT_ID, type AgentRemovalMode } from '#/session/agentLifecycle/agentLifecycle';
@@ -790,7 +792,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
     const workDir = summary.cwd ?? this.workspaceContext.cwd;
 
     const phase = <T>(name: string, action: () => Promise<T>) => timeRestorePhase(this.log, { sessionId, workspaceId: this.workspaceId }, name, action);
-    const persistedMeta = await this.docs.get<SessionMeta>(this.sessionScope(sessionId), 'state.json');
+    const persistedMeta = await this.readOrRecoverSessionMeta(sessionId, workDir);
     const persistedDeclaredUserTools = persistedMeta?.declaredUserTools;
     const handle = await phase('session_materialize', () => this.materializeSession({
       sessionId,
@@ -2557,8 +2559,54 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
     }
   }
 
+  private async readOrRecoverSessionMeta(sessionId: string, fallbackCwd?: string): Promise<SessionMeta | undefined> {
+    const scope = this.sessionScope(sessionId);
+    let current: unknown;
+    let corrupt = false;
+    try {
+      current = await this.docs.get<unknown>(scope, 'state.json');
+    } catch (error) {
+      if (!isStorageError(error, StorageErrors.codes.STORAGE_DECODE_FAILED)) throw error;
+      corrupt = true;
+    }
+    if (!corrupt && current !== undefined) {
+      if (current !== null && typeof current === 'object' && !Array.isArray(current)) {
+        return current as SessionMeta;
+      }
+      corrupt = true;
+    }
+    const wireMtime = await this.storage.mtime(`${scope}/agents/main`, 'wire.jsonl').catch(() => undefined);
+    if (!corrupt && wireMtime === undefined) return undefined;
+    if (corrupt) {
+      const raw = await this.storage.read(scope, 'state.json').catch(() => undefined);
+      if (raw !== undefined) {
+        await this.storage.write(scope, `state.json.corrupt-${Date.now()}`, raw).catch(() => {});
+        await this.storage.delete(scope, 'state.json').catch(() => {});
+      }
+    }
+    if (wireMtime === undefined) return undefined;
+    const now = wireMtime > 0 ? wireMtime : Date.now();
+    const rebuilt: SessionMeta = {
+      id: sessionId,
+      version: 2,
+      cwd: fallbackCwd ?? this.workspaceContext.cwd,
+      createdAt: now,
+      updatedAt: now,
+      archived: false,
+      agents: {
+        main: {
+          type: 'main',
+          createdAt: now,
+        },
+      },
+    };
+    await this.docs.set(scope, 'state.json', rebuilt);
+    this.log.warn('session lifecycle recovered corrupt or missing state.json from wire.jsonl', { sessionId, scope });
+    return rebuilt;
+  }
+
   private async readMetaFromDisk(sessionId: string): Promise<SessionMeta | undefined> {
-    return this.docs.get<SessionMeta>(sessionScopeOf(this.handlerScope, sessionId), 'state.json');
+    return this.readOrRecoverSessionMeta(sessionId);
   }
 }
 

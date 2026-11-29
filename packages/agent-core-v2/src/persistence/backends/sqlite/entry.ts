@@ -1,4 +1,4 @@
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync, rmSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
@@ -55,7 +55,37 @@ function rollbackQuietly(connection: DatabaseSync): void {
 
 function check(): void { if (cancellation !== undefined && Atomics.load(cancellation, 0) !== 0) throw new DOMException('Query store read cancelled', 'AbortError'); }
 function quote(value: string): string { return `'${value.replaceAll("'", "''")}'`; }
-function open(): DatabaseSync {
+function isSqliteCorruptionError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const candidate = error as { errcode?: unknown; errstr?: unknown; message?: unknown };
+  if (typeof candidate.errcode === 'number') {
+    const primary = candidate.errcode & 0xff;
+    if (primary === 11 || primary === 26) return true;
+  }
+  if (typeof candidate.errstr === 'string' && /SQLITE_CORRUPT|SQLITE_NOTADB/i.test(candidate.errstr)) return true;
+  if (typeof candidate.message === 'string' && /database disk image is malformed|file is not a database|malformed database schema|SQLITE_CORRUPT|SQLITE_NOTADB|Unsupported query-store SQLite schema|Unrecognized query-store SQLite database/i.test(candidate.message)) return true;
+  return false;
+}
+
+function quarantineDatabaseSync(): void {
+  if (db !== undefined) {
+    try { db.connection.close(); } catch {}
+    db = undefined;
+  }
+  invalidateSortKindCache();
+  const stamp = Date.now();
+  if (existsSync(database)) {
+    try {
+      renameSync(database, `${database}.corrupt-${stamp}`);
+    } catch {
+      rmSync(database, { force: true });
+    }
+  }
+  rmSync(`${database}-wal`, { force: true });
+  rmSync(`${database}-shm`, { force: true });
+}
+
+function openInternal(): DatabaseSync {
   if (db !== undefined) return db.connection;
   mkdirSync(dirname(database), { recursive: true, mode: 0o700 });
   const connection = new DatabaseSync(database);
@@ -65,6 +95,11 @@ function open(): DatabaseSync {
     const version = Number(connection.prepare('PRAGMA user_version').get()!['user_version']);
     if (application !== 0 && application !== APPLICATION_ID || version > 1) throw new Error('Unsupported query-store SQLite schema');
     if (application === 0 && connection.prepare("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").get() !== undefined) throw new Error('Unrecognized query-store SQLite database');
+    if (application === APPLICATION_ID) {
+      const checkRow = connection.prepare('PRAGMA quick_check(1)').get() as Record<string, unknown> | undefined;
+      const checkValue = checkRow === undefined ? undefined : Object.values(checkRow)[0];
+      if (checkValue !== 'ok') throw new Error(`SQLITE_CORRUPT: ${String(checkValue ?? 'integrity check failed')}`);
+    }
     connection.function('kiki_value', { deterministic: true }, (json, path) => { check(); return scalarKey(getPath(JSON.parse(String(json)), String(path))); });
     connection.function('kiki_order', { deterministic: true }, (json, path) => { check(); return sortValue(getPath(JSON.parse(String(json)), String(path))); });
     connection.function('kiki_order_key', { deterministic: true }, (json, path) => { check(); return totalSortKey(getPath(JSON.parse(String(json)), String(path))); });
@@ -86,6 +121,16 @@ function open(): DatabaseSync {
     };
     return connection;
   } catch (error) { connection.close(); throw error; }
+}
+
+function open(): DatabaseSync {
+  try {
+    return openInternal();
+  } catch (error) {
+    if (!isSqliteCorruptionError(error)) throw error;
+    quarantineDatabaseSync();
+    return openInternal();
+  }
 }
 
 function transaction<T>(work: (connection: DatabaseSync) => T): T {
@@ -365,6 +410,10 @@ async function executeWithBusyRetry(operation: StoreOperation): Promise<unknown>
   for (;;) {
     try { return await execute(operation); }
     catch (error) {
+      if (isSqliteCorruptionError(error)) {
+        quarantineDatabaseSync();
+        throw error;
+      }
       const code = Number((error as { errcode?: number }).errcode) & 255;
       if (code !== 5 && code !== 6 || Date.now() + delay > deadline) throw error;
       check();

@@ -27,6 +27,7 @@ export interface AppendLogTruncation {
   readonly lineNumber: number;
   readonly reason: 'corrupted' | 'truncated';
   readonly cause?: unknown;
+  readonly interior?: boolean;
 }
 
 export interface AppendLogReadOptions {

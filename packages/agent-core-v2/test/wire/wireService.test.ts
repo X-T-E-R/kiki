@@ -1318,7 +1318,7 @@ describe('WireService readJournal', () => {
     expect(rewrites).toBe(0);
   });
 
-  it('reads a newer-version journal without stamping or rewriting it', async () => {
+  it('reads a newer-version journal without stamping or rewriting it and refuses appends', async () => {
     const seeded: WireRecord[] = [
       { type: 'metadata', protocol_version: '9.9', created_at: 1 },
       { type: 'wire.test.newer', value: 1, time: 2 },
@@ -1334,6 +1334,9 @@ describe('WireService readJournal', () => {
 
     expect(await collect(stub.readJournal())).toEqual(seeded);
     expect(rewrites).toBe(0);
+    expect(() => stub.appendRecord({ type: 'wire.test.write', time: 3 })).toThrow(
+      'newer protocol_version 9.9',
+    );
   });
 
   it('rejects a malformed metadata envelope as corrupted storage', async () => {
@@ -1349,7 +1352,7 @@ describe('WireService readJournal', () => {
     });
   });
 
-  it('skips malformed lines and reports them through onUnexpectedError', async () => {
+  it('rejects non-object JSON lines as storage.corrupted instead of silently skipping them', async () => {
     const seeded: WireRecord[] = [
       'garbage' as unknown as WireRecord,
       { type: 'metadata', protocol_version: WIRE_PROTOCOL_VERSION, created_at: 1 },
@@ -1358,24 +1361,51 @@ describe('WireService readJournal', () => {
     ];
     const stub = wireOverLog(recordingWireLog(seeded), 'malformed-lines');
 
+    await expect(collect(stub.readJournal())).rejects.toMatchObject({
+      code: StorageErrors.codes.STORAGE_CORRUPTED,
+    });
+  });
+
+  it('rejects schema-malformed canonical records as storage.corrupted and safely skips invalid context.undo counts', async () => {
+    const cases: WireRecord[] = [
+      { type: 'context.append_message', message: null } as unknown as WireRecord,
+      { type: 'context.append_message', message: { role: 'user' } } as unknown as WireRecord,
+      { type: 'context.append_loop_event', event: null } as unknown as WireRecord,
+      { type: 'context.undo', count: 1, replacementPrompt: { promptId: 'p1' } } as unknown as WireRecord,
+      { type: 'turn.prompt', input: null } as unknown as WireRecord,
+      { type: 'prompt.outcome_committed', terminal: null } as unknown as WireRecord,
+      { type: 'context.apply_compaction', compactedCount: 1 } as unknown as WireRecord,
+    ];
+    for (const [idx, malformedRecord] of cases.entries()) {
+      const stub = wireOverLog(
+        recordingWireLog([
+          { type: 'metadata', protocol_version: WIRE_PROTOCOL_VERSION, created_at: 1 },
+          malformedRecord,
+        ]),
+        `malformed-boundary-${idx}`,
+      );
+      await expect(collect(stub.readJournal())).rejects.toMatchObject({
+        code: StorageErrors.codes.STORAGE_CORRUPTED,
+      });
+    }
+
     const unexpected: unknown[] = [];
     setUnexpectedErrorHandler((error) => unexpected.push(error));
     try {
-      const yielded = await collect(stub.readJournal());
-
-      expect(yielded).toEqual([
+      const undoStub = wireOverLog(
+        recordingWireLog([
+          { type: 'metadata', protocol_version: WIRE_PROTOCOL_VERSION, created_at: 1 },
+          { type: 'context.undo' } as unknown as WireRecord,
+          { type: 'context.undo', count: 0 } as unknown as WireRecord,
+          { type: 'wire.test.ok', time: 4 },
+        ]),
+        'invalid-undo-count',
+      );
+      expect(await collect(undoStub.readJournal())).toEqual([
         { type: 'metadata', protocol_version: WIRE_PROTOCOL_VERSION, created_at: 1 },
-        { type: 'wire.test.ok', time: 3 },
+        { type: 'wire.test.ok', time: 4 },
       ]);
       expect(unexpected).toHaveLength(2);
-      expect(unexpected[0]).toMatchObject({
-        code: 'wire.unknown_record',
-        details: { type: undefined, index: 0 },
-      });
-      expect(unexpected[1]).toMatchObject({
-        code: 'wire.unknown_record',
-        details: { type: undefined, index: 1 },
-      });
     } finally {
       resetUnexpectedErrorHandler();
     }
@@ -1463,19 +1493,52 @@ describe('WireService corruption repair', () => {
     expect(await collect(wire.readJournal())).toEqual(yielded);
   });
 
-  it('truncates at a corrupted middle line, dropping later valid lines', async () => {
+  it('fails closed with storage.corrupted on interior corruption without truncating following valid lines', async () => {
     const prefix = `${currentMetadata()}\n${JSON.stringify({ type: 'wire.test.a', time: 1 })}\n`;
     const raw = `${prefix}GARBAGE\n${JSON.stringify({ type: 'wire.test.b', time: 2 })}\n`;
     await seedCorrupt(raw);
 
-    const yielded = await collect(wire.readJournal());
+    await expect(collect(wire.readJournal())).rejects.toMatchObject({
+      code: StorageErrors.codes.STORAGE_CORRUPTED,
+      details: expect.objectContaining({ lineNumber: 3, interior: true }),
+    });
+    expect(await rawBytes()).toBe(raw);
+    expect(await rawBytes(BACKUP_KEY)).toBeUndefined();
+  });
 
-    expect(yielded).toEqual([
-      { type: 'metadata', protocol_version: WIRE_PROTOCOL_VERSION, created_at: 1 },
-      { type: 'wire.test.a', time: 1 },
-    ]);
-    expect(await rawBytes()).toBe(prefix);
-    expect(await rawBytes(BACKUP_KEY)).toBe(raw);
+  it('detects 0-byte or missing wire.jsonl regression when replay checkpoint or state.json proves prior turns existed', async () => {
+    const sessionScope = 'sessions/ws_m4/sess_m4';
+    const agentScope = `${sessionScope}/agents/main`;
+    const localIx = disposables.add(new TestInstantiationService());
+    const regressedWire = registerTestAgentWire(localIx, agentScope, { log, storage });
+    await storage.write(
+      `${agentScope}/replay-checkpoints`,
+      'engine-v1',
+      enc.encode(JSON.stringify({ format: 1, wire: { size: 512 } })),
+    );
+    await storage.write(agentScope, AGENT_WIRE_RECORD_KEY, new Uint8Array(0));
+
+    await expect(regressedWire.seal()).rejects.toMatchObject({
+      code: StorageErrors.codes.STORAGE_CORRUPTED,
+      details: expect.objectContaining({ reason: 'journal_regressed', evidence: 'replay_checkpoint' }),
+    });
+    await expect(collect(regressedWire.readJournal())).rejects.toMatchObject({
+      code: StorageErrors.codes.STORAGE_CORRUPTED,
+      details: expect.objectContaining({ reason: 'journal_regressed', evidence: 'replay_checkpoint' }),
+    });
+
+    await storage.delete(`${agentScope}/replay-checkpoints`, 'engine-v1');
+    await storage.delete(agentScope, AGENT_WIRE_RECORD_KEY);
+    await storage.write(
+      sessionScope,
+      'state.json',
+      enc.encode(JSON.stringify({ id: 'sess_m4', lastPrompt: 'previous question' })),
+    );
+
+    await expect(regressedWire.seal()).rejects.toMatchObject({
+      code: StorageErrors.codes.STORAGE_CORRUPTED,
+      details: expect.objectContaining({ reason: 'journal_regressed', evidence: 'session_state' }),
+    });
   });
 
   it('does not surface AppendLogCorruptedError from the restore read path', async () => {
@@ -1537,11 +1600,11 @@ describe('WireService corruption repair', () => {
     expect(await rawBytes(BACKUP_KEY)).toBe(raw);
   });
 
-  it('reports a corrupted middle line through a warn log and the wire_repair event', async () => {
+  it('reports a corrupted trailing line through a warn log and the wire_repair event', async () => {
     const capture: RepairCapture = { warnings: [], events: [] };
     const svc = wireWithCapture(KEY, capture);
     const prefix = `${currentMetadata()}\n${JSON.stringify({ type: 'wire.test.a', time: 1 })}\n`;
-    const raw = `${prefix}GARBAGE\n${JSON.stringify({ type: 'wire.test.b', time: 2 })}\n`;
+    const raw = `${prefix}GARBAGE\n`;
     await seedCorrupt(raw);
 
     await collect(svc.readJournal());
@@ -1554,7 +1617,7 @@ describe('WireService corruption repair', () => {
       lineNumber: 3,
       reason: 'corrupted',
       outcome: 'repaired',
-      droppedCount: 2,
+      droppedCount: 1,
       backupCreated: true,
     });
     expect(capture.events).toEqual([
@@ -1563,7 +1626,7 @@ describe('WireService corruption repair', () => {
         payload: {
           kind: 'corrupted',
           outcome: 'repaired',
-          dropped_count: 2,
+          dropped_count: 1,
           backup_created: true,
         },
       },

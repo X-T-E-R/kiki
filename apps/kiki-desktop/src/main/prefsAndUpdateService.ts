@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { readFile, rename } from 'node:fs/promises';
 import { atomicWriteJson } from '@kiki/kaos/atomic-fs';
 import { readSpaceHome } from '@kiki/kaos/space-home';
 import { quoteShellArg } from '@kiki/shell-quoting';
@@ -509,15 +509,31 @@ export class PrefsAndUpdateService {
     return join(homeDir, 'desktop.json');
   }
 
-  private async readRawPrefsObject(homeDir: string): Promise<Record<string, unknown> | null> {
+  private async quarantineCorruptPrefs(filePath: string): Promise<void> {
+    const corruptPath = `${filePath}.corrupt-${this.now()}`;
     try {
-      const parsed: unknown = JSON.parse(await readFile(this.prefsFilePath(homeDir), 'utf8'));
-      return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
-        ? (parsed as Record<string, unknown>)
-        : null;
+      await rename(filePath, corruptPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    }
+  }
+
+  private async readRawPrefsObject(homeDir: string): Promise<Record<string, unknown> | null> {
+    const filePath = this.prefsFilePath(homeDir);
+    let rawText: string;
+    try {
+      rawText = await readFile(filePath, 'utf8');
     } catch {
       return null;
     }
+    try {
+      const parsed: unknown = JSON.parse(rawText);
+      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {}
+    await this.quarantineCorruptPrefs(filePath);
+    return null;
   }
 
   private preservedMainMeta(raw: Record<string, unknown> | null): {

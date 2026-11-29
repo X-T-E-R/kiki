@@ -33,7 +33,8 @@ import {
   type WireJournalReadOptions,
 } from './wire';
 import { WireError, WireErrors } from './errors';
-import { repairWireJournal } from './repair';
+import { hasValidRecordsAfterLine, repairWireJournal } from './repair';
+import { validateWireRecordBoundary } from './recordValidation';
 import {
   readWorkerJournalBatches,
   WORKER_JOURNAL_REPLAY_MIN_BYTES,
@@ -84,6 +85,7 @@ export class WireService extends Service implements IWireService {
     | { readonly plan: WireRewritePlan; readonly truncation: AppendLogTruncation }
     | undefined;
   private persistFailure: { readonly error: unknown } | undefined;
+  private readOnlyNewerVersion: string | undefined;
   private freshJournal = false;
   private epochReanchorable = false;
   private epochAppendFailed = false;
@@ -139,17 +141,172 @@ export class WireService extends Service implements IWireService {
   }
 
   async seal(): Promise<void> {
-    const tolerate = { onTruncate: () => {} };
+    let truncation: AppendLogTruncation | undefined;
+    const tolerate = {
+      onTruncate: (info: AppendLogTruncation) => {
+        truncation = info;
+      },
+    };
     const generation = this.journalGeneration;
     for await (const record of this.log.read(this.wireScope, AGENT_WIRE_RECORD_KEY, tolerate)) {
+      const validMetadata = isWireRecord(record) && isWireMetadataRecord(record);
+      if (validMetadata && isNewerWireVersion(record.protocol_version)) {
+        this.readOnlyNewerVersion = record.protocol_version;
+      }
       this.sealedFirstRecord = {
         generation,
-        validMetadata: isWireRecord(record) && isWireMetadataRecord(record),
+        validMetadata,
       };
       return;
     }
+    if (truncation !== undefined) {
+      const interior = truncation.interior === true
+        || (truncation.reason === 'corrupted'
+          && await hasValidRecordsAfterLine(this.storage, this.wireScope, AGENT_WIRE_RECORD_KEY, truncation.lineNumber));
+      if (interior) {
+        throw new StorageError(
+          StorageErrors.codes.STORAGE_CORRUPTED,
+          `Wire journal ${this.wireScope}/${AGENT_WIRE_RECORD_KEY} has interior corruption at line ${truncation.lineNumber}`,
+          {
+            cause: truncation.cause,
+            details: {
+              scope: this.wireScope,
+              key: AGENT_WIRE_RECORD_KEY,
+              lineNumber: truncation.lineNumber,
+              interior: true,
+            },
+          },
+        );
+      }
+      await this.assertNoJournalRegression();
+      return;
+    }
+    await this.assertNoJournalRegression();
     this.appendRecordLow(createWireMetadataRecord());
     this.freshJournal = true;
+  }
+
+  private async assertNoJournalRegression(): Promise<void> {
+    const checkpointEvidence = await this.readCheckpointPriorSize();
+    if (checkpointEvidence !== undefined) {
+      throw new StorageError(
+        StorageErrors.codes.STORAGE_CORRUPTED,
+        'Wire journal is missing or empty while replay checkpoint proves prior history existed',
+        {
+          details: {
+            scope: this.wireScope,
+            key: AGENT_WIRE_RECORD_KEY,
+            reason: 'journal_regressed',
+            evidence: 'replay_checkpoint',
+            expectedSize: checkpointEvidence,
+          },
+        },
+      );
+    }
+    const receiptEvidence = await this.readSealedReceiptPriorSize();
+    if (receiptEvidence !== undefined) {
+      throw new StorageError(
+        StorageErrors.codes.STORAGE_CORRUPTED,
+        'Wire journal is missing or empty while sealed transcript receipt proves prior history existed',
+        {
+          details: {
+            scope: this.wireScope,
+            key: AGENT_WIRE_RECORD_KEY,
+            reason: 'journal_regressed',
+            evidence: 'transcript_receipt',
+            expectedSize: receiptEvidence,
+          },
+        },
+      );
+    }
+    const stateEvidence = await this.hasSessionStatePriorActivity();
+    if (stateEvidence) {
+      throw new StorageError(
+        StorageErrors.codes.STORAGE_CORRUPTED,
+        'Wire journal is missing or empty while session state proves prior turns existed',
+        {
+          details: {
+            scope: this.wireScope,
+            key: AGENT_WIRE_RECORD_KEY,
+            reason: 'journal_regressed',
+            evidence: 'session_state',
+          },
+        },
+      );
+    }
+  }
+
+  private async readCheckpointPriorSize(): Promise<number | undefined> {
+    try {
+      const bytes = await this.storage.read(`${this.wireScope}/replay-checkpoints`, 'engine-v1');
+      if (bytes === undefined || bytes.byteLength === 0) return undefined;
+      const parsed: unknown = JSON.parse(Buffer.from(bytes).toString('utf8'));
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+      const wire = (parsed as { wire?: unknown }).wire;
+      if (wire === null || typeof wire !== 'object' || Array.isArray(wire)) return undefined;
+      const size = (wire as { size?: unknown }).size;
+      return typeof size === 'number' && Number.isFinite(size) && size > 0 ? size : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async readSealedReceiptPriorSize(): Promise<number | undefined> {
+    try {
+      const bytes = await this.storage.read(this.wireScope, WIRE_TRANSCRIPT_RECEIPT_KEY);
+      if (bytes === undefined || bytes.byteLength === 0) return undefined;
+      const receipt = parseWireTranscriptReceipt(JSON.parse(Buffer.from(bytes).toString('utf8')));
+      if (receipt?.state === 'sealed' && (receipt.wire?.size ?? 0) > 0) return receipt.wire!.size;
+      return undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async hasSessionStatePriorActivity(): Promise<boolean> {
+    const marker = '/agents/';
+    const idx = this.wireScope.lastIndexOf(marker);
+    if (idx <= 0) return false;
+    const sessionScope = this.wireScope.slice(0, idx);
+    const agentId = this.wireScope.slice(idx + marker.length);
+    if (agentId.length === 0 || agentId.includes('/')) return false;
+    try {
+      const bytes = await this.storage.read(sessionScope, 'state.json');
+      if (bytes === undefined || bytes.byteLength === 0) return false;
+      const parsed: unknown = JSON.parse(Buffer.from(bytes).toString('utf8'));
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+      const meta = parsed as Record<string, unknown>;
+      const agents = meta['agents'];
+      const agent =
+        agents !== null && typeof agents === 'object' && !Array.isArray(agents)
+          ? (agents as Record<string, unknown>)[agentId]
+          : undefined;
+      if (agent !== null && typeof agent === 'object' && !Array.isArray(agent)) {
+        const entry = agent as Record<string, unknown>;
+        if (
+          (typeof entry['toolCallCount'] === 'number' && entry['toolCallCount'] > 0) ||
+          (typeof entry['contextTokens'] === 'number' && entry['contextTokens'] > 0) ||
+          (entry['usage'] !== undefined && entry['usage'] !== null) ||
+          entry['status'] === 'completed' ||
+          entry['status'] === 'failed' ||
+          (typeof entry['resultSummary'] === 'string' && entry['resultSummary'].length > 0)
+        ) {
+          return true;
+        }
+      }
+      if (agentId === 'main') {
+        if (
+          (typeof meta['lastPrompt'] === 'string' && meta['lastPrompt'].length > 0) ||
+          (typeof meta['lastTurnReason'] === 'string' && meta['lastTurnReason'].length > 0) ||
+          (meta['usage'] !== undefined && meta['usage'] !== null)
+        ) {
+          return true;
+        }
+      }
+      return false;
+    } catch {
+      return false;
+    }
   }
 
   async beginTranscriptEpoch(): Promise<void> {
@@ -323,6 +480,20 @@ export class WireService extends Service implements IWireService {
 
   appendRecord(record: WireRecord, dehydrate?: RecordDehydrator): void {
     if (this.transcriptEpoch?.state === 'sealed') throw new Error('Transcript epoch has been sealed');
+    if (this.readOnlyNewerVersion !== undefined) {
+      throw new WireError(
+        WireErrors.codes.RECORDS_WRITE_FAILED,
+        `Refusing to append to wire journal with newer protocol_version ${this.readOnlyNewerVersion} (current: ${WIRE_PROTOCOL_VERSION}); upgrade Kiki before writing`,
+        {
+          details: {
+            scope: this.wireScope,
+            key: AGENT_WIRE_RECORD_KEY,
+            wireVersion: this.readOnlyNewerVersion,
+            currentVersion: WIRE_PROTOCOL_VERSION,
+          },
+        },
+      );
+    }
     if (
       this.pendingRepair === undefined &&
       dehydrate === undefined &&
@@ -376,9 +547,17 @@ export class WireService extends Service implements IWireService {
 
     const acceptSourceRecord = (sourceRecord: unknown): WireRecord | undefined => {
       if (!isWireRecord(sourceRecord)) {
-        this.reportSkippedRecord(undefined, recordIndex, true);
-        recordIndex++;
-        return undefined;
+        throw new StorageError(
+          StorageErrors.codes.STORAGE_CORRUPTED,
+          `Malformed wire record at index ${recordIndex}: expected JSON object with string type`,
+          {
+            details: {
+              scope: this.wireScope,
+              key: AGENT_WIRE_RECORD_KEY,
+              recordIndex,
+            },
+          },
+        );
       }
       if (!hasRecords) {
         hasRecords = true;
@@ -395,6 +574,7 @@ export class WireService extends Service implements IWireService {
           );
         } else if (isNewerWireVersion(sourceRecord.protocol_version)) {
           newerWireVersion = true;
+          this.readOnlyNewerVersion = sourceRecord.protocol_version;
         } else {
           migrations = resolveWireMigrations(sourceRecord.protocol_version);
           if (sourceRecord.protocol_version !== WIRE_PROTOCOL_VERSION) {
@@ -407,6 +587,14 @@ export class WireService extends Service implements IWireService {
         !newerWireVersion && migratedRecord.type === 'metadata'
           ? { ...migratedRecord, protocol_version: WIRE_PROTOCOL_VERSION }
           : migratedRecord;
+      const boundaryVerdict = record.type === 'metadata'
+        ? 'ok'
+        : validateWireRecordBoundary(record, this.wireScope, AGENT_WIRE_RECORD_KEY, recordIndex);
+      if (boundaryVerdict === 'skip') {
+        this.reportSkippedRecord(record.type, recordIndex, true);
+        recordIndex++;
+        return undefined;
+      }
       validRecordCount += 1;
       if (record.type !== 'metadata') {
         recordIndex++;
@@ -511,7 +699,34 @@ export class WireService extends Service implements IWireService {
     }
 
     signal?.throwIfAborted();
+    if (truncation !== undefined) {
+      const interior = truncation.interior === true
+        || (truncation.reason === 'corrupted'
+          && await hasValidRecordsAfterLine(
+            this.storage,
+            this.wireScope,
+            AGENT_WIRE_RECORD_KEY,
+            truncation.lineNumber,
+            signal,
+          ));
+      if (interior) {
+        throw new StorageError(
+          StorageErrors.codes.STORAGE_CORRUPTED,
+          `Wire journal ${this.wireScope}/${AGENT_WIRE_RECORD_KEY} has interior corruption at line ${truncation.lineNumber}; refusing to truncate following valid records`,
+          {
+            cause: truncation.cause,
+            details: {
+              scope: this.wireScope,
+              key: AGENT_WIRE_RECORD_KEY,
+              lineNumber: truncation.lineNumber,
+              interior: true,
+            },
+          },
+        );
+      }
+    }
     if (!hasRecords) {
+      await this.assertNoJournalRegression();
       needsRewrite = true;
       prependMetadata = true;
       validRecordCount = 1;

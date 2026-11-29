@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,8 +13,11 @@ import {
   getLiveServerInstance,
   HEARTBEAT_STALE_MS,
   listLiveServerInstances,
+  loadOrCreateServerHomeId,
   type ServerInstanceInfo,
 } from '../src/instanceRegistry';
+import { loadPeerTlsIdentity } from '../src/services/connections/tlsIdentity';
+import { UsageExportStore } from '../src/usage/export/store';
 import { type RunningServer, idleExitBlocked, startServer } from '../src/start';
 import { TEST_HOST_IDENTITY } from './helpers/hostIdentity';
 import { authHeaders } from './helpers/auth';
@@ -617,5 +620,51 @@ describe('startServer — instance registry wiring', () => {
     await running.closed;
     servers.splice(servers.indexOf(running), 1);
     expect(await listLiveServerInstances(home)).toHaveLength(0);
+  });
+
+  it('quarantines corrupt home-id, peer-tls.json, export.sqlite, web-access.json, and outbox.sqlite and boots cleanly', async () => {
+    home = mkdtempSync(join(tmpdir(), 'kimi-server-corrupt-aux-'));
+    mkdirSync(join(home, 'server'), { recursive: true, mode: 0o700 });
+    mkdirSync(join(home, 'notifications'), { recursive: true, mode: 0o700 });
+    mkdirSync(join(home, 'usage-export'), { recursive: true, mode: 0o700 });
+
+    writeFileSync(join(home, 'server', 'home-id'), '', { mode: 0o600 });
+    const recoveredFromEmpty = await loadOrCreateServerHomeId(home);
+    expect(recoveredFromEmpty).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+
+    writeFileSync(join(home, 'server', 'home-id'), 'corrupt-home-id', { mode: 0o600 });
+    const recoveredFromGarbage = await loadOrCreateServerHomeId(home);
+    expect(recoveredFromGarbage).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(readdirSync(join(home, 'server')).some((f) => f.startsWith('home-id.corrupt-'))).toBe(true);
+
+    writeFileSync(join(home, 'server', 'peer-tls.json'), '{broken', { mode: 0o600 });
+    const tls = await loadPeerTlsIdentity(home);
+    expect(tls.tlsFingerprint).toMatch(/^[a-f0-9]{64}$/);
+    expect(readdirSync(join(home, 'server')).some((f) => f.startsWith('peer-tls.json.corrupt-'))).toBe(true);
+
+    const exportDbPath = join(home, 'usage-export', 'export.sqlite');
+    writeFileSync(exportDbPath, Buffer.alloc(8192, 0x5a));
+    const exportStore = new UsageExportStore(exportDbPath);
+    try {
+      expect(exportStore.writer).toBe(true);
+    } finally {
+      exportStore.close();
+    }
+    expect(readdirSync(join(home, 'usage-export')).some((f) => f.startsWith('export.sqlite.corrupt-'))).toBe(true);
+
+    writeFileSync(join(home, 'server', 'web-access.json'), '{truncated', { mode: 0o600 });
+    writeFileSync(join(home, 'notifications', 'outbox.sqlite'), Buffer.alloc(8192, 0x5a));
+    const running = await startServer({
+      hostIdentity: TEST_HOST_IDENTITY,
+      host: '127.0.0.1',
+      port: 0,
+      homeDir: home,
+      logLevel: 'silent',
+    });
+    servers.push(running);
+    const health = await fetch(`http://127.0.0.1:${running.port}/api/healthz`);
+    expect(health.status).toBe(200);
+    expect(readdirSync(join(home, 'notifications')).some((f) => f.startsWith('outbox.sqlite.corrupt-'))).toBe(true);
+    expect(readdirSync(join(home, 'server')).some((f) => f.startsWith('web-access.json.corrupt-'))).toBe(true);
   });
 });

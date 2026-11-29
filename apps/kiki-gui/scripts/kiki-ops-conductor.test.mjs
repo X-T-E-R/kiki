@@ -7,6 +7,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -1739,6 +1740,74 @@ test('Electron v2 single-binary discovery, receipt validation, inspect, reconcil
     } finally {
       await newSrv.close();
     }
+  } finally {
+    await srv.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('rollbackRuntime and reconcileSwitch quarantine 0-byte/corrupt hot-switch artifacts and recover cleanly', async () => {
+  const root = makeTemp();
+  const runtimeRoot = join(root, 'runtime');
+  const kikiHome = join(root, 'kiki-home');
+  mkdirSync(runtimeRoot, { recursive: true });
+  mkdirSync(join(kikiHome, 'server', 'instances'), { recursive: true });
+
+  const oldRelId = seedV2Active(runtimeRoot, OLD_COMMIT, {
+    desktopContent: 'electron-v2-desktop-corrupt-test',
+    serverEntryContent: 'export const v = "corrupt-test";',
+  });
+  const ledgerPath = join(runtimeRoot, 'hot-switch-ledger.json');
+  const statePath = join(runtimeRoot, 'hot-switch.json');
+  const reportPath = join(runtimeRoot, 'hot-switch-report.json');
+
+  writeFileSync(ledgerPath, '');
+  writeFileSync(statePath, '{truncated');
+  writeFileSync(reportPath, '{corrupt-report');
+
+  const serverState = {
+    serverId: 'srv-reconcile-corrupt',
+    buildId: OLD_COMMIT,
+    workPending: [],
+    sessionsQuery: [],
+    controls: {},
+  };
+  const srv = await startFixtureHttpServer(serverState);
+  try {
+    const activeExe = join(runtimeRoot, 'active', 'kiki-desktop.exe');
+    writeFileSync(join(kikiHome, 'server.local-owner'), TOKEN);
+    writeFileSync(
+      join(kikiHome, 'server', 'instances', 'srv-reconcile-corrupt.json'),
+      JSON.stringify({ server_id: 'srv-reconcile-corrupt', host: '127.0.0.1', port: srv.port, pid: process.pid, build_id: OLD_COMMIT }),
+    );
+
+    let hotSwitchCalled = false;
+    const rb = await rollbackRuntime({
+      runtimeRoot,
+      kikiHome,
+      releaseId: oldRelId,
+      expectedCommit: OLD_COMMIT,
+      ledgerPath,
+      resolveProcessPath: () => activeExe,
+      runHotSwitch: async () => {
+        hotSwitchCalled = true;
+        return { code: 0, stdout: 'rolled back', stderr: '' };
+      },
+    });
+    assert.equal(hotSwitchCalled, true);
+    assert.equal(rb.ok, true);
+
+    const rec = await reconcileSwitch({
+      runtimeRoot,
+      kikiHome,
+      reportPath,
+      resolveProcessPath: () => activeExe,
+    });
+    assert.equal(rec.ok, true);
+    const runtimeFiles = readdirSync(runtimeRoot);
+    assert.ok(runtimeFiles.some((f) => f.startsWith('hot-switch-ledger.json.corrupt-')), 'expected quarantined ledger');
+    assert.ok(runtimeFiles.some((f) => f.startsWith('hot-switch.json.corrupt-')), 'expected quarantined hot-switch state');
+    assert.ok(runtimeFiles.some((f) => f.startsWith('hot-switch-report.json.corrupt-')), 'expected quarantined report');
   } finally {
     await srv.close();
     rmSync(root, { recursive: true, force: true });

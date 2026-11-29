@@ -12,6 +12,7 @@ import {
   discardColdSegments,
   discardColdUnlocked,
   hasColdStateForRewrite,
+  logicalByteSize,
   readLogicalBytes,
   scanColdWireMarkers,
   sealColdSegments,
@@ -19,6 +20,7 @@ import {
   withColdExclusive,
 } from '#/persistence/coldSegmentLog';
 import { withColdReaderGate } from '#/persistence/backends/node-fs/fileLock';
+import { formatFileStatIdentity } from '#/persistence/backends/node-fs/fileStorageService';
 import { removeSparseMarker } from '#/persistence/backends/node-fs/sparseFile';
 import { encodeJsonLines, encodeJsonLinesAsync } from '#/persistence/jsonLines';
 import {
@@ -56,11 +58,91 @@ function appendCommitted(error: unknown): boolean | undefined {
   return typeof committed === 'boolean' ? committed : undefined;
 }
 
+function readErrorErrno(error: unknown): string | undefined {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current !== null && typeof current === 'object'; depth += 1) {
+    const detailsErrno = (current as { details?: { errno?: unknown } }).details?.errno;
+    if (typeof detailsErrno === 'string') return detailsErrno;
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === 'string' && TRANSIENT_APPEND_ERRNOS.has(code)) return code;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return undefined;
+}
+
 function isUncommittedTransientAppend(error: unknown): boolean {
   if (appendCommitted(error) !== false || error === null || typeof error !== 'object') return false;
-  const errno = (error as { details?: { errno?: unknown } }).details?.errno;
-  if (typeof errno === 'string' && TRANSIENT_APPEND_ERRNOS.has(errno)) return true;
+  const errno = readErrorErrno(error);
+  if (errno !== undefined && TRANSIENT_APPEND_ERRNOS.has(errno)) return true;
   return (error as { code?: unknown }).code === 'storage.locked';
+}
+
+function isPlainJsonObjectLine(line: string): boolean {
+  const trimmed = line.endsWith('\r') ? line.slice(0, -1) : line;
+  if (trimmed.length === 0) return false;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed);
+  } catch {
+    return false;
+  }
+}
+
+async function hasValidJsonObjectSuffix(
+  storage: IFileSystemStorageService,
+  scope: string,
+  key: string,
+  startOffset: number,
+  endOffset: number | undefined,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const effectiveEnd = endOffset ?? (await logicalByteSize(storage, scope, key));
+  if (effectiveEnd !== undefined && startOffset >= effectiveEnd) return false;
+  const range = effectiveEnd === undefined
+    ? { start: startOffset, end: Number.MAX_SAFE_INTEGER }
+    : { start: startOffset, end: effectiveEnd - 1 };
+  let pending: Uint8Array[] = [];
+  let pendingLen = 0;
+  try {
+    for await (const chunk of readLogicalBytes(storage, scope, key, range, { signal })) {
+      let cursor = 0;
+      if (pendingLen > 0) {
+        const nl = chunk.indexOf(0x0a, 0);
+        if (nl === -1) {
+          const tail = Buffer.from(chunk);
+          pending.push(tail);
+          pendingLen += tail.byteLength;
+          continue;
+        }
+        const head = chunk.subarray(0, nl);
+        pending.push(head);
+        const merged = Buffer.concat(pending, pendingLen + head.byteLength);
+        pending = [];
+        pendingLen = 0;
+        cursor = nl + 1;
+        if (isPlainJsonObjectLine(merged.toString('utf8'))) return true;
+      }
+      let nl = chunk.indexOf(0x0a, cursor);
+      while (nl !== -1) {
+        const lineBuf = Buffer.from(chunk.buffer, chunk.byteOffset + cursor, nl - cursor);
+        cursor = nl + 1;
+        if (isPlainJsonObjectLine(lineBuf.toString('utf8'))) return true;
+        nl = chunk.indexOf(0x0a, cursor);
+      }
+      if (cursor < chunk.byteLength) {
+        const tail = Buffer.from(chunk.subarray(cursor));
+        pending.push(tail);
+        pendingLen += tail.byteLength;
+      }
+    }
+    if (pendingLen > 0) {
+      const merged = pending.length === 1 ? Buffer.from(pending[0]!) : Buffer.concat(pending, pendingLen);
+      if (isPlainJsonObjectLine(merged.toString('utf8'))) return true;
+    }
+  } catch (error) {
+    if (signal?.aborted) throw error;
+  }
+  return false;
 }
 
 function mayRetryAppendFailure(error: unknown, isRetry: boolean): boolean {
@@ -334,7 +416,15 @@ export class AppendLogStore extends Disposable implements IAppendLogStore {
             } catch (error) {
               const corrupted = new AppendLogCorruptedError(scope, key, lineNumber, error);
               if (onTruncate === undefined) throw corrupted;
-              onTruncate({ lineNumber, reason: 'corrupted', cause: corrupted });
+              const interior = await hasValidJsonObjectSuffix(
+                this.storage,
+                scope,
+                key,
+                position + lineBytes,
+                end,
+                options?.signal,
+              );
+              onTruncate({ lineNumber, reason: 'corrupted', cause: corrupted, interior });
               return;
             }
             position += lineBytes;
@@ -400,7 +490,15 @@ export class AppendLogStore extends Disposable implements IAppendLogStore {
         } catch (error) {
           const corrupted = new AppendLogCorruptedError(scope, key, lineNumber, error);
           if (onTruncate === undefined) throw corrupted;
-          onTruncate({ lineNumber, reason: 'corrupted', cause: corrupted });
+          const interior = await hasValidJsonObjectSuffix(
+            this.storage,
+            scope,
+            key,
+            position + lineBytes,
+            end,
+            options?.signal,
+          );
+          onTruncate({ lineNumber, reason: 'corrupted', cause: corrupted, interior });
           return;
         }
         position += lineBytes;
@@ -871,6 +969,7 @@ export class AppendLogStore extends Disposable implements IAppendLogStore {
           state.position = { generation, offset, boundary: Buffer.concat(chunks) };
         } catch (error) {
           prepared.length = 0;
+          const errno = readErrorErrno(error);
           const wrapped = error instanceof StorageError && appendCommitted(error) === false
             ? error
             : new StorageError(
@@ -878,7 +977,7 @@ export class AppendLogStore extends Disposable implements IAppendLogStore {
                 ? StorageErrors.codes.STORAGE_CORRUPTED
                 : StorageErrors.codes.STORAGE_IO_FAILED,
               'Append-log EOF verification failed before append',
-              { cause: error, details: { scope, key, committed: false } },
+              { cause: error, details: { scope, key, committed: false, errno } },
             );
           state.storageFailure ??= { error: wrapped };
           state.storageFailureRetriable = mayRetryAppendFailure(state.storageFailure.error, isRetry);
@@ -989,8 +1088,9 @@ export class AppendLogStore extends Disposable implements IAppendLogStore {
             }
             const handle = await open(located, 'r+');
             try {
-              const fhStat = await handle.stat();
-              const handleIdentity = `${fhStat.dev}:${fhStat.ino}`;
+              const fhStat = await handle.stat({ bigint: true });
+              const handleIdentity = formatFileStatIdentity(fhStat);
+              const fhSize = Number(fhStat.size);
               if (
                 (expectedIdentity !== undefined && handleIdentity !== expectedIdentity)
                 || (currentStat?.identity !== undefined && handleIdentity !== currentStat.identity)
@@ -1001,7 +1101,7 @@ export class AppendLogStore extends Disposable implements IAppendLogStore {
                   { details: { scope, key, committed: false } },
                 );
               }
-              if (fhStat.size !== position.offset || (currentStat !== undefined && currentStat.size !== position.offset)) {
+              if (fhSize !== position.offset || (currentStat !== undefined && currentStat.size !== position.offset)) {
                 throw new StorageError(
                   StorageErrors.codes.STORAGE_CORRUPTED,
                   'Append-log size changed before torn-tail repair',
@@ -1009,7 +1109,7 @@ export class AppendLogStore extends Disposable implements IAppendLogStore {
                 );
               }
               const verifyBuf = Buffer.allocUnsafe(tornBytes);
-              const { bytesRead } = await handle.read(verifyBuf, 0, tornBytes, fhStat.size - tornBytes);
+              const { bytesRead } = await handle.read(verifyBuf, 0, tornBytes, fhSize - tornBytes);
               if (bytesRead !== tornBytes || !verifyBuf.equals(tailBuf)) {
                 throw new StorageError(
                   StorageErrors.codes.STORAGE_CORRUPTED,
@@ -1022,7 +1122,7 @@ export class AppendLogStore extends Disposable implements IAppendLogStore {
                 preserveDestinationOnError: true,
               });
               mutated = true;
-              const truncateLen = fhStat.size - tornBytes;
+              const truncateLen = fhSize - tornBytes;
               await handle.truncate(truncateLen);
               await handle.sync();
               validEnd = truncateLen;
@@ -1057,10 +1157,11 @@ export class AppendLogStore extends Disposable implements IAppendLogStore {
     } catch (error) {
       if (error instanceof StorageError) throw error;
       if (!mutated) {
+        const errno = readErrorErrno(error);
         throw new StorageError(
           StorageErrors.codes.STORAGE_IO_FAILED,
           'Append-log torn-tail repair failed before mutation',
-          { cause: error, details: { scope, key, committed: false } },
+          { cause: error, details: { scope, key, committed: false, errno } },
         );
       }
       throw new StorageError(

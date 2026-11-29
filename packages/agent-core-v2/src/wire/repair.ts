@@ -5,7 +5,7 @@ import type {
   AppendLogTruncation,
   IAppendLogStore,
 } from '#/persistence/interface/appendLogStore';
-import type { IFileSystemStorageService } from '#/persistence/interface/storage';
+import { StorageError, StorageErrors, type IFileSystemStorageService } from '#/persistence/interface/storage';
 
 export interface WireJournalRepairServices {
   readonly appendLog: IAppendLogStore;
@@ -104,6 +104,75 @@ function isWireRepairRecordStream(
   return !Array.isArray(value);
 }
 
+function isPlainJsonObjectLine(line: string): boolean {
+  const trimmed = line.endsWith('\r') ? line.slice(0, -1) : line;
+  if (trimmed.length === 0) return false;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed);
+  } catch {
+    return false;
+  }
+}
+
+/** Returns true when at least one valid JSON object line exists after `lineNumber` in the logical journal. */
+export async function hasValidRecordsAfterLine(
+  storage: IFileSystemStorageService,
+  scope: string,
+  key: string,
+  lineNumber: number,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const pinned = await openPinnedLogicalRead(storage, scope, key, signal);
+  try {
+    if (pinned.size === undefined || pinned.size === 0) return false;
+    let currentLine = 0;
+    let pending: Uint8Array[] = [];
+    let pendingLen = 0;
+    for await (const chunk of pinned.read(undefined, { signal })) {
+      let cursor = 0;
+      if (pendingLen > 0) {
+        const nl = chunk.indexOf(0x0a, 0);
+        if (nl === -1) {
+          const tail = Buffer.from(chunk);
+          pending.push(tail);
+          pendingLen += tail.byteLength;
+          continue;
+        }
+        const head = chunk.subarray(0, nl);
+        pending.push(head);
+        const merged = Buffer.concat(pending, pendingLen + head.byteLength);
+        pending = [];
+        pendingLen = 0;
+        cursor = nl + 1;
+        currentLine += 1;
+        if (currentLine > lineNumber && isPlainJsonObjectLine(merged.toString('utf8'))) return true;
+      }
+      let nl = chunk.indexOf(0x0a, cursor);
+      while (nl !== -1) {
+        const lineBuf = Buffer.from(chunk.buffer, chunk.byteOffset + cursor, nl - cursor);
+        cursor = nl + 1;
+        currentLine += 1;
+        if (currentLine > lineNumber && isPlainJsonObjectLine(lineBuf.toString('utf8'))) return true;
+        nl = chunk.indexOf(0x0a, cursor);
+      }
+      if (cursor < chunk.byteLength) {
+        const tail = Buffer.from(chunk.subarray(cursor));
+        pending.push(tail);
+        pendingLen += tail.byteLength;
+      }
+    }
+    if (pendingLen > 0) {
+      currentLine += 1;
+      const merged = pending.length === 1 ? Buffer.from(pending[0]!) : Buffer.concat(pending, pendingLen);
+      if (currentLine > lineNumber && isPlainJsonObjectLine(merged.toString('utf8'))) return true;
+    }
+    return false;
+  } finally {
+    pinned.close();
+  }
+}
+
 export async function repairWireJournal(
   services: WireJournalRepairServices,
   scope: string,
@@ -112,6 +181,19 @@ export async function repairWireJournal(
   truncation: AppendLogTruncation,
 ): Promise<'repaired' | 'failed'> {
   const { appendLog, storage, log, telemetry } = services;
+  const interior = truncation.interior === true
+    || (truncation.reason === 'corrupted'
+      && await hasValidRecordsAfterLine(storage, scope, key, truncation.lineNumber));
+  if (interior) {
+    throw new StorageError(
+      StorageErrors.codes.STORAGE_CORRUPTED,
+      `Refusing to truncate wire journal ${scope}/${key} at corrupted line ${truncation.lineNumber}: valid records follow`,
+      {
+        cause: truncation.cause,
+        details: { scope, key, lineNumber: truncation.lineNumber, interior: true },
+      },
+    );
+  }
   const recordCount = isWireRepairRecordStream(records) ? records.recordCount : records.length;
   let backupCreated = false;
   let outcome: 'repaired' | 'failed' = 'repaired';
