@@ -3504,6 +3504,38 @@ describe('AgentTaskService restoration retry and paused agent settlement', () =>
     }
   }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
 
+  it('stopAllOnExit still stops unparked running agent tasks while pausing even when requiredAgents is pre-snapshotted', async () => {
+    const changed = new Emitter<Parameters<Parameters<ISessionExecutionControl['onDidChange']>[0]>[0]>();
+    const fx = createTestAgent(
+      sessionService(ISessionExecutionControl, {
+        ...stubExecutionControl(),
+        onDidChange: changed.event,
+        isHeld: () => true,
+        isPausing: () => true,
+        resumePoint: () => undefined,
+        isParked: () => false,
+      }),
+    );
+    await fx.get(IAtomicDocumentStore).set(fx.get(ISessionContext).scope(), 'execution-control.json', { requiredAgents: ['child-pausing'] });
+    changed.fire({ phase: 'pausing', agents: [] } as Parameters<Parameters<ISessionExecutionControl['onDidChange']>[0]>[0]);
+    await new Promise<void>((resolve) => { setImmediate(resolve); });
+    const tasks = fx.get(IAgentTaskService) as TaskServiceTestManager;
+    const completion = new Promise<{ result: string }>(() => {});
+    const taskId = tasks.registerTask(new SubagentTask({
+      agentId: 'child-pausing', profileName: 'coder', completion,
+    }, 'mid-step child during pausing', new AbortController()), { detached: true });
+    try {
+      expect(tasks.hasWorkPreventingPausedExit?.()).toBe(true);
+      await tasks.stopAllOnExit('Session closed');
+      expect(tasks.getTask(taskId)?.status).toBe('killed');
+      expect(tasks.getTask(taskId)?.stopReason).toBe('Session closed');
+      expect(tasks.getTask(taskId)?.terminalNotificationSuppressed).toBe(true);
+    } finally {
+      changed.dispose();
+      await fx.dispose();
+    }
+  }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
+
   it('self-heals resumeRestoration via backoff when no second caller retries and converges busy after permanent failure', async () => {
     const fx = createTestAgent(taskServices());
     const docs = fx.get(IAtomicDocumentStore);

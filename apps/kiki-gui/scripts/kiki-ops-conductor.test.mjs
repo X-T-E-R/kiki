@@ -29,6 +29,7 @@ import {
   rollbackRuntime,
   sanitizeOpsConfigToml,
   switchRuntime,
+  validateCandidateReceipt,
 } from './kiki-ops-conductor.mjs';
 
 const repoRoot = resolve(fileURLToPath(new URL('.', import.meta.url)), '..', '..', '..');
@@ -1535,5 +1536,211 @@ test('desktop-hot-switch.ps1 -Recover fast path rejects healthy headless space o
   } finally {
     await new Promise((res) => srv.close(res));
     rmSync(harnessDir, { recursive: true, force: true });
+  }
+});
+
+function writeV2UnpackedDir(dir, { desktopContent, serverEntryContent, nativeAddonsContent = '{"addons":[]}', appAsarContent = 'asar-bytes' }) {
+  const serverDir = join(dir, 'resources', 'app.asar.unpacked', 'dist', 'server');
+  mkdirSync(serverDir, { recursive: true });
+  writeFileSync(join(dir, 'kiki-desktop.exe'), desktopContent);
+  writeFileSync(join(dir, 'resources', 'app.asar'), appAsarContent);
+  writeFileSync(join(serverDir, 'server-entry.mjs'), serverEntryContent);
+  writeFileSync(join(serverDir, 'native-addons.json'), nativeAddonsContent);
+  const desktop = { sha256: sha256(desktopContent), bytes: Buffer.byteLength(desktopContent) };
+  const serverEntry = { sha256: sha256(serverEntryContent), bytes: Buffer.byteLength(serverEntryContent) };
+  const nativeAddons = { sha256: sha256(nativeAddonsContent), bytes: Buffer.byteLength(nativeAddonsContent) };
+  const appAsar = { sha256: sha256(appAsarContent), bytes: Buffer.byteLength(appAsarContent) };
+  return {
+    releaseId: `${desktop.sha256.slice(0, 24)}-${serverEntry.sha256.slice(0, 24)}`,
+    desktop,
+    serverEntry,
+    nativeAddons,
+    appAsar,
+  };
+}
+
+function writeV2Candidate(dir, commit, contents) {
+  const info = writeV2UnpackedDir(dir, contents);
+  const receipt = {
+    schemaVersion: 2,
+    runtimeKind: 'electron-single-binary',
+    sourceCommit: commit,
+    acceptanceRef: 'apps/kiki-desktop/package.json#0.7.0',
+    checkRef: 'pnpm --filter @kiki/desktop test',
+    serverEntry: 'resources/app.asar.unpacked/dist/server/server-entry.mjs',
+    nativeAddons: 'resources/app.asar.unpacked/dist/server/native-addons.json',
+    files: {
+      'kiki-desktop.exe': info.desktop,
+      'resources/app.asar': info.appAsar,
+      'server-entry.mjs': info.serverEntry,
+      'native-addons.json': info.nativeAddons,
+    },
+  };
+  writeFileSync(join(dir, 'desktop-build-receipt.json'), JSON.stringify(receipt, null, 2));
+  return info.releaseId;
+}
+
+function seedV2Active(runtimeRoot, commit, contents) {
+  const activeDir = join(runtimeRoot, 'active');
+  const info = writeV2UnpackedDir(activeDir, contents);
+  const manifest = {
+    schemaVersion: 2,
+    runtimeKind: 'electron-single-binary',
+    releaseId: info.releaseId,
+    gitSha: commit,
+    syncedAtUtc: new Date().toISOString(),
+    serverEntry: 'resources/app.asar.unpacked/dist/server/server-entry.mjs',
+    nativeAddons: 'resources/app.asar.unpacked/dist/server/native-addons.json',
+    files: {
+      'kiki-desktop.exe': info.desktop,
+      'server-entry.mjs': info.serverEntry,
+      'native-addons.json': info.nativeAddons,
+    },
+  };
+  writeFileSync(join(activeDir, 'active-release.json'), JSON.stringify(manifest, null, 2));
+  writeFileSync(join(runtimeRoot, 'current.json'), JSON.stringify({ ...manifest, promotedAtUtc: new Date().toISOString() }, null, 2));
+  return info.releaseId;
+}
+
+test('Electron v2 single-binary discovery, receipt validation, inspect, reconcile, and switch verification', async () => {
+  const root = makeTemp();
+  const runtimeRoot = join(root, 'Kiki');
+  const kikiHome = join(root, '.kiki');
+  const candidateDir = join(root, 'candidate-v2');
+  const oldRelId = seedV2Active(runtimeRoot, OLD_COMMIT, {
+    desktopContent: 'electron-v2-desktop-old',
+    serverEntryContent: 'export const v = "old";',
+  });
+  const newRelId = writeV2Candidate(candidateDir, NEW_COMMIT, {
+    desktopContent: 'electron-v2-desktop-new',
+    serverEntryContent: 'export const v = "new";',
+  });
+
+  const validated = validateCandidateReceipt(candidateDir, NEW_COMMIT);
+  assert.equal(validated.schemaVersion, 2);
+  assert.equal(validated.runtimeKind, 'electron-single-binary');
+  assert.equal(validated.releaseId, newRelId);
+
+  const releaseDir = join(runtimeRoot, 'releases', oldRelId);
+  writeV2UnpackedDir(releaseDir, {
+    desktopContent: 'electron-v2-desktop-old',
+    serverEntryContent: 'export const v = "old";',
+  });
+  const classifiedActive = classifyRuntimeServerPath(runtimeRoot, join(runtimeRoot, 'active', 'kiki-desktop.exe'));
+  assert.equal(classifiedActive?.layout, 'active');
+  assert.equal(classifiedActive?.releaseId, oldRelId);
+  assert.equal(classifiedActive?.schemaVersion, 2);
+
+  const classifiedRelease = classifyRuntimeServerPath(runtimeRoot, join(releaseDir, 'kiki-desktop.exe'));
+  assert.equal(classifiedRelease?.layout, 'releases');
+  assert.equal(classifiedRelease?.releaseId, oldRelId);
+  assert.equal(classifiedRelease?.schemaVersion, 2);
+
+  const v1Runtime = join(root, 'Kiki-v1');
+  const v1RelId = writeCandidate(join(root, 'cand-v1'), OLD_COMMIT, 'v1-desk', 'v1-srv');
+  seedActive(v1Runtime, v1RelId, OLD_COMMIT, 'v1-desk', 'v1-srv');
+  assert.equal(classifyRuntimeServerPath(v1Runtime, join(v1Runtime, 'active', 'kiki-desktop.exe')), null);
+
+  const serverState = {
+    serverId: 'srv-v2-old',
+    buildId: OLD_COMMIT,
+    workPending: ['sess-v2-1'],
+    sessionsQuery: [{ id: 'sess-v2-1', activity: { status: 'idle' }, meta: { title: 'Interrupted v2' } }],
+    controls: { 'sess-v2-1': { phase: 'running', agents: [] } },
+    agentTasks: { 'sess-v2-1': [] },
+    subagents: { 'sess-v2-1': [] },
+  };
+  const srv = await startFixtureHttpServer(serverState);
+  mkdirSync(join(kikiHome, 'server', 'instances'), { recursive: true });
+  writeFileSync(join(kikiHome, 'server.local-owner'), TOKEN);
+  writeFileSync(
+    join(kikiHome, 'server', 'instances', 'srv-v2-old.json'),
+    JSON.stringify({ server_id: 'srv-v2-old', host: '127.0.0.1', port: srv.port, pid: 88101, build_id: OLD_COMMIT }),
+  );
+  const reportPath = join(runtimeRoot, 'hot-switch-report.json');
+  writeFileSync(
+    reportPath,
+    JSON.stringify({
+      schemaVersion: 1,
+      outcome: 'succeeded',
+      kikiHome,
+      interruptedSessionRecords: [{ sessionId: 'sess-v2-1', kikiHome }],
+    }),
+  );
+
+  const pidToExe = new Map([[88101, join(runtimeRoot, 'active', 'kiki-desktop.exe')]]);
+  const resolveProcessPath = async (pid) => pidToExe.get(pid) ?? null;
+
+  try {
+    const inspected = await inspectRuntime({
+      runtimeRoot,
+      kikiHome,
+      candidateRoot: candidateDir,
+      expectedCommit: NEW_COMMIT,
+      resolveProcessPath,
+    });
+    assert.equal(inspected.readiness, 'busy_will_pause');
+    assert.equal(inspected.liveServer?.server_id, 'srv-v2-old');
+    assert.equal(inspected.liveServer?.releaseId, oldRelId);
+    assert.equal(inspected.candidate?.valid, true);
+    assert.equal(inspected.candidate?.releaseId, newRelId);
+
+    serverState.workPending = [];
+    const reconciled = await reconcileSwitch({
+      runtimeRoot,
+      kikiHome,
+      reportPath,
+      nudge: true,
+      resolveProcessPath,
+    });
+    assert.equal(reconciled.ok, true);
+    assert.equal(reconciled.liveServer?.server_id, 'srv-v2-old');
+    assert.equal(reconciled.results[0]?.nudged, true);
+    assert.equal(srv.receivedPrompts.length, 1);
+
+    const newServerState = {
+      serverId: 'srv-v2-new',
+      buildId: NEW_COMMIT,
+      workPending: [],
+      sessionsQuery: [],
+      controls: {},
+    };
+    const newSrv = await startFixtureHttpServer(newServerState);
+    try {
+      const switched = await switchRuntime({
+        runtimeRoot,
+        kikiHome,
+        candidateRoot: candidateDir,
+        expectedCommit: NEW_COMMIT,
+        resolveProcessPath,
+        runHotSwitch: async () => {
+          seedV2Active(runtimeRoot, NEW_COMMIT, {
+            desktopContent: 'electron-v2-desktop-new',
+            serverEntryContent: 'export const v = "new";',
+          });
+          rmSync(join(kikiHome, 'server', 'instances', 'srv-v2-old.json'), { force: true });
+          writeFileSync(
+            join(kikiHome, 'server', 'instances', 'srv-v2-new.json'),
+            JSON.stringify({ server_id: 'srv-v2-new', host: '127.0.0.1', port: newSrv.port, pid: 88202, build_id: NEW_COMMIT }),
+          );
+          pidToExe.delete(88101);
+          pidToExe.set(88202, join(runtimeRoot, 'active', 'kiki-desktop.exe'));
+          writeFileSync(
+            reportPath,
+            JSON.stringify({ schemaVersion: 1, outcome: 'succeeded', kikiHome, interruptedSessionRecords: [] }),
+          );
+          return { code: 0, stdout: `Running ${newRelId} (srv-v2-new)`, stderr: '' };
+        },
+      });
+      assert.equal(switched.ok, true);
+      assert.equal(switched.postSwitch.server_id, 'srv-v2-new');
+      assert.equal(switched.postSwitch.releaseId, newRelId);
+      assert.equal(switched.postSwitch.executablePath, join(runtimeRoot, 'active', 'kiki-desktop.exe'));
+    } finally {
+      await newSrv.close();
+    }
+  } finally {
+    await srv.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });

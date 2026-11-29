@@ -2873,6 +2873,45 @@ try {
         if ($targetsByHome.ContainsKey($k)) { $repSpace.postServerMeta = Format-ServerMetaReport $targetsByHome[$k] }
     }
     Release-OurPausesForAllSpaces $targetsByHome $recordedSpaces $interruptedAfterSettle
+    if ($interruptedAfterSettle -and $interruptedSessionRecords.Count -gt 0) {
+        $postChecks = @()
+        $workPendingByHome = @{}
+        foreach ($rec in @($interruptedSessionRecords)) {
+            $sid = [string]$rec.sessionId
+            $recHome = [string]$rec.kikiHome
+            $k = $recHome.ToLowerInvariant()
+            $target = $targetsByHome[$k]
+            if ($null -eq $target) { continue }
+            if (-not $workPendingByHome.ContainsKey($k)) {
+                try {
+                    $lc = Lifecycle $target.instance ''
+                    $workPendingByHome[$k] = @(Get-ObjectProperty $lc 'work_pending')
+                } catch {
+                    $workPendingByHome[$k] = @()
+                }
+            }
+            $phase = 'unknown'
+            $checkErr = $null
+            try {
+                $ctrl = Execution $target.instance $sid 'read'
+                $phase = [string](Get-ObjectProperty $ctrl 'phase')
+            } catch {
+                $checkErr = $_.Exception.Message
+            }
+            $activeNow = @($workPendingByHome[$k]) -ccontains $sid
+            if ($phase -ne 'running' -and $phase -ne 'idle') {
+                Write-Warning ("Interrupted session {0} ({1}) post-switch phase is '{2}' (active={3})." -f $sid, $recHome, $phase, $activeNow)
+            }
+            $postChecks += [ordered]@{
+                sessionId = $sid
+                kikiHome = $recHome
+                phase = $phase
+                active = $activeNow
+                error = $checkErr
+            }
+        }
+        $script:report | Add-Member -NotePropertyName postSwitchInterruptedChecks -NotePropertyValue @($postChecks) -Force
+    }
     $null = Ensure-TrayHostRunning $recordedSpaces
     $state.phase = 'complete'; Save-State
     $script:report.outcome = 'succeeded'

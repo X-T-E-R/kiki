@@ -29,10 +29,16 @@ import {
   assertEvidenceRef,
   assertFullCommit,
   DESKTOP_EXE,
+  ELECTRON_SINGLE_BINARY_RUNTIME_KIND,
   FULL_COMMIT_RE,
   FULL_HASH_RE,
+  getReceiptSchemaVersion,
+  NATIVE_ADDONS_JSON,
   RECEIPT_FILE_NAME,
   RECEIPT_SCHEMA_VERSION,
+  RECEIPT_SCHEMA_VERSION_V2,
+  resolveV2Layout,
+  SERVER_ENTRY_MJS,
   SERVER_EXE,
 } from './desktop-receipt-contract.mjs';
 
@@ -544,28 +550,82 @@ export function defaultResolveProcessPath(pid) {
   }
 }
 
-export function resolveActiveReleaseId(runtimeRoot) {
+function resolveActiveReleaseInfo(runtimeRoot) {
   const activeDir = join(resolve(runtimeRoot), 'active');
-  const desktopPath = join(activeDir, 'kiki-desktop.exe');
-  const serverPath = join(activeDir, 'kiki-server.exe');
+  const activeManifest = readJsonIfExists(join(activeDir, 'active-release.json'));
+  const desktopPath = join(activeDir, DESKTOP_EXE);
+  const serverPath = join(activeDir, SERVER_EXE);
+
+  let schemaVersion = null;
+  if (activeManifest !== null) {
+    schemaVersion = getReceiptSchemaVersion(activeManifest);
+    if (schemaVersion === null) {
+      throw new Error(
+        `Active release manifest schema is invalid under ${activeDir}: schemaVersion=${JSON.stringify(activeManifest.schemaVersion)}, runtimeKind=${JSON.stringify(activeManifest.runtimeKind)}.`,
+      );
+    }
+  } else if (existsSync(serverPath)) {
+    schemaVersion = RECEIPT_SCHEMA_VERSION;
+  } else if (resolveV2Layout(activeDir) !== null) {
+    schemaVersion = RECEIPT_SCHEMA_VERSION_V2;
+  } else {
+    throw new Error(
+      `Active runtime binaries are missing under ${activeDir} (expected ${DESKTOP_EXE} with ${SERVER_EXE} or v2 ${SERVER_ENTRY_MJS}).`,
+    );
+  }
+
+  if (schemaVersion === RECEIPT_SCHEMA_VERSION_V2) {
+    const v2Layout = resolveV2Layout(activeDir, activeManifest);
+    if (!existsSync(desktopPath) || v2Layout === null) {
+      throw new Error(
+        `Active Electron v2 runtime artifacts are missing under ${activeDir} (expected ${DESKTOP_EXE}, ${SERVER_ENTRY_MJS}, and ${NATIVE_ADDONS_JSON}).`,
+      );
+    }
+    const serverEntryPath = join(activeDir, v2Layout.serverEntryRel);
+    const nativeAddonsPath = join(activeDir, v2Layout.nativeAddonsRel);
+    if (!existsSync(serverEntryPath) || !existsSync(nativeAddonsPath)) {
+      throw new Error(
+        `Active Electron v2 runtime artifacts are missing under ${activeDir} (expected ${v2Layout.serverEntryPosix} and ${v2Layout.nativeAddonsPosix}).`,
+      );
+    }
+    const desktop = sha256File(desktopPath);
+    const serverEntry = sha256File(serverEntryPath);
+    sha256File(nativeAddonsPath);
+    const computed = `${desktop.sha256.slice(0, 24)}-${serverEntry.sha256.slice(0, 24)}`;
+    if (activeManifest !== null && activeManifest.releaseId !== computed) {
+      throw new Error(
+        `Active release manifest mismatch under ${activeDir}: active-release.json reports ${JSON.stringify(activeManifest.releaseId)}, verified binaries hash to ${computed}.`,
+      );
+    }
+    return {
+      schemaVersion: RECEIPT_SCHEMA_VERSION_V2,
+      releaseId: computed,
+      expectedActiveServer: desktopPath,
+    };
+  }
+
   if (!existsSync(desktopPath) || !existsSync(serverPath)) {
     throw new Error(
-      `Active runtime binaries are missing under ${activeDir} (expected kiki-desktop.exe and kiki-server.exe).`,
+      `Active runtime binaries are missing under ${activeDir} (expected ${DESKTOP_EXE} and ${SERVER_EXE}).`,
     );
   }
   const desktop = sha256File(desktopPath);
   const server = sha256File(serverPath);
   const computed = `${desktop.sha256.slice(0, 24)}-${server.sha256.slice(0, 24)}`;
-  const activeManifest = readJsonIfExists(join(activeDir, 'active-release.json'));
-  if (
-    activeManifest !== null &&
-    (activeManifest.schemaVersion !== 1 || activeManifest.releaseId !== computed)
-  ) {
+  if (activeManifest !== null && activeManifest.releaseId !== computed) {
     throw new Error(
       `Active release manifest mismatch under ${activeDir}: active-release.json reports ${JSON.stringify(activeManifest.releaseId)}, verified binaries hash to ${computed}.`,
     );
   }
-  return computed;
+  return {
+    schemaVersion: RECEIPT_SCHEMA_VERSION,
+    releaseId: computed,
+    expectedActiveServer: serverPath,
+  };
+}
+
+export function resolveActiveReleaseId(runtimeRoot) {
+  return resolveActiveReleaseInfo(runtimeRoot).releaseId;
 }
 
 export function classifyRuntimeServerPath(runtimeRoot, executablePath) {
@@ -573,30 +633,96 @@ export function classifyRuntimeServerPath(runtimeRoot, executablePath) {
   const cleanedExe = executablePath.replace(/^\\\\\?\\/, '');
   const normRoot = resolve(runtimeRoot);
   const normExe = normalizeComparePath(cleanedExe);
-  const expectedActive = normalizeComparePath(join(normRoot, 'active', 'kiki-server.exe'));
-  if (normExe === expectedActive) {
-    const releaseId = resolveActiveReleaseId(normRoot);
-    return { layout: 'active', releaseId, executablePath: cleanedExe };
+  const activeDir = join(normRoot, 'active');
+  const expectedActiveServer = normalizeComparePath(join(activeDir, SERVER_EXE));
+  if (normExe === expectedActiveServer) {
+    const info = resolveActiveReleaseInfo(normRoot);
+    return {
+      layout: 'active',
+      releaseId: info.releaseId,
+      executablePath: cleanedExe,
+      schemaVersion: RECEIPT_SCHEMA_VERSION,
+    };
+  }
+  const expectedActiveDesktop = normalizeComparePath(join(activeDir, DESKTOP_EXE));
+  if (normExe === expectedActiveDesktop) {
+    const activeManifest = readJsonIfExists(join(activeDir, 'active-release.json'));
+    const manifestSchema = activeManifest !== null ? getReceiptSchemaVersion(activeManifest) : null;
+    const isV2Active =
+      manifestSchema === RECEIPT_SCHEMA_VERSION_V2 ||
+      (activeManifest === null && !existsSync(join(activeDir, SERVER_EXE)) && resolveV2Layout(activeDir) !== null);
+    if (!isV2Active) return null;
+    const info = resolveActiveReleaseInfo(normRoot);
+    return {
+      layout: 'active',
+      releaseId: info.releaseId,
+      executablePath: cleanedExe,
+      schemaVersion: RECEIPT_SCHEMA_VERSION_V2,
+    };
   }
   const releasesDir = join(normRoot, 'releases');
   const releasesPrefix = normalizeComparePath(releasesDir) + (process.platform === 'win32' ? '\\' : '/');
   if (normExe.startsWith(releasesPrefix)) {
     const rel = relative(releasesDir, resolve(cleanedExe));
     const parts = rel.split(/[/\\]+/);
-    if (parts.length === 2 && RELEASE_ID_RE.test(parts[0]) && parts[1].toLowerCase() === 'kiki-server.exe') {
-      if (existsSync(cleanedExe)) {
-        const server = sha256File(cleanedExe);
-        const expectedServerPrefix = parts[0].split('-')[1];
-        if (server.sha256.slice(0, 24) !== expectedServerPrefix) {
-          throw new Error(
-            `Release server binary digest mismatch at ${cleanedExe}: expected prefix ${expectedServerPrefix}, got ${server.sha256.slice(0, 24)}.`,
-          );
+    if (parts.length === 2 && RELEASE_ID_RE.test(parts[0])) {
+      const [expectedDesktopPrefix, expectedServerPrefix] = parts[0].split('-');
+      const exeName = parts[1].toLowerCase();
+      if (exeName === SERVER_EXE) {
+        if (existsSync(cleanedExe)) {
+          const server = sha256File(cleanedExe);
+          if (server.sha256.slice(0, 24) !== expectedServerPrefix) {
+            throw new Error(
+              `Release server binary digest mismatch at ${cleanedExe}: expected prefix ${expectedServerPrefix}, got ${server.sha256.slice(0, 24)}.`,
+            );
+          }
         }
+        return {
+          layout: 'releases',
+          releaseId: parts[0],
+          executablePath: cleanedExe,
+          schemaVersion: RECEIPT_SCHEMA_VERSION,
+        };
       }
-      return { layout: 'releases', releaseId: parts[0], executablePath: cleanedExe };
+      if (exeName === DESKTOP_EXE) {
+        const releaseDir = join(releasesDir, parts[0]);
+        const v2Layout = resolveV2Layout(releaseDir);
+        if (v2Layout === null) return null;
+        if (existsSync(cleanedExe)) {
+          const desktop = sha256File(cleanedExe);
+          if (desktop.sha256.slice(0, 24) !== expectedDesktopPrefix) {
+            throw new Error(
+              `Release desktop binary digest mismatch at ${cleanedExe}: expected prefix ${expectedDesktopPrefix}, got ${desktop.sha256.slice(0, 24)}.`,
+            );
+          }
+          const serverEntry = sha256File(join(releaseDir, v2Layout.serverEntryRel));
+          if (serverEntry.sha256.slice(0, 24) !== expectedServerPrefix) {
+            throw new Error(
+              `Release server entry digest mismatch at ${join(releaseDir, v2Layout.serverEntryRel)}: expected prefix ${expectedServerPrefix}, got ${serverEntry.sha256.slice(0, 24)}.`,
+            );
+          }
+        }
+        return {
+          layout: 'releases',
+          releaseId: parts[0],
+          executablePath: cleanedExe,
+          schemaVersion: RECEIPT_SCHEMA_VERSION_V2,
+        };
+      }
     }
   }
   return null;
+}
+
+function assertReceiptFileMatches(expected, actual, label) {
+  if (
+    !expected ||
+    !FULL_HASH_RE.test(String(expected.sha256 ?? '')) ||
+    Number(expected.bytes) !== actual.bytes ||
+    expected.sha256 !== actual.sha256
+  ) {
+    throw new Error(`${label} does not match build receipt.`);
+  }
 }
 
 export function validateCandidateReceipt(candidateRoot, expectedCommit) {
@@ -606,7 +732,8 @@ export function validateCandidateReceipt(candidateRoot, expectedCommit) {
     throw new Error(`Build receipt is missing: ${receiptPath}`);
   }
   const receipt = JSON.parse(readFileSync(receiptPath, 'utf8').replace(/^\uFEFF/, ''));
-  if (!receipt || receipt.schemaVersion !== RECEIPT_SCHEMA_VERSION) {
+  const schemaVersion = getReceiptSchemaVersion(receipt);
+  if (schemaVersion === null) {
     throw new Error(`Build receipt is invalid: ${receiptPath}`);
   }
   let sourceCommit;
@@ -621,25 +748,46 @@ export function validateCandidateReceipt(candidateRoot, expectedCommit) {
   const acceptanceRef = assertEvidenceRef(receipt.acceptanceRef, 'acceptanceRef');
   const checkRef = assertEvidenceRef(receipt.checkRef, 'checkRef');
   const desktopPath = join(fullCandidate, DESKTOP_EXE);
-  const serverPath = join(fullCandidate, SERVER_EXE);
   const desktop = sha256File(desktopPath);
-  const server = sha256File(serverPath);
-  for (const [name, actual] of [
-    [DESKTOP_EXE, desktop],
-    [SERVER_EXE, server],
-  ]) {
-    const expected = receipt.files?.[name];
-    if (
-      !expected ||
-      !FULL_HASH_RE.test(String(expected.sha256 ?? '')) ||
-      Number(expected.bytes) !== actual.bytes ||
-      expected.sha256 !== actual.sha256
-    ) {
-      throw new Error(`${name} does not match build receipt.`);
+  assertReceiptFileMatches(receipt.files?.[DESKTOP_EXE], desktop, DESKTOP_EXE);
+
+  if (schemaVersion === RECEIPT_SCHEMA_VERSION_V2) {
+    const v2Layout = resolveV2Layout(fullCandidate, receipt);
+    if (v2Layout === null) {
+      throw new Error(`Electron v2 build artifacts (${SERVER_ENTRY_MJS} / ${NATIVE_ADDONS_JSON}) are missing in ${fullCandidate}.`);
     }
+    const serverEntry = sha256File(join(fullCandidate, v2Layout.serverEntryRel));
+    const nativeAddons = sha256File(join(fullCandidate, v2Layout.nativeAddonsRel));
+    const entryExpected = receipt.files?.[SERVER_ENTRY_MJS] ?? receipt.files?.[v2Layout.serverEntryPosix];
+    const addonsExpected = receipt.files?.[NATIVE_ADDONS_JSON] ?? receipt.files?.[v2Layout.nativeAddonsPosix];
+    assertReceiptFileMatches(entryExpected, serverEntry, SERVER_ENTRY_MJS);
+    assertReceiptFileMatches(addonsExpected, nativeAddons, NATIVE_ADDONS_JSON);
+    let appAsar;
+    if (v2Layout.isUnpacked && v2Layout.appAsarRel && receipt.files?.[v2Layout.appAsarPosix]) {
+      appAsar = sha256File(join(fullCandidate, v2Layout.appAsarRel));
+      assertReceiptFileMatches(receipt.files[v2Layout.appAsarPosix], appAsar, v2Layout.appAsarPosix);
+    }
+    return {
+      candidateRoot: fullCandidate,
+      schemaVersion: RECEIPT_SCHEMA_VERSION_V2,
+      runtimeKind: ELECTRON_SINGLE_BINARY_RUNTIME_KIND,
+      sourceCommit,
+      acceptanceRef,
+      checkRef,
+      releaseId: `${desktop.sha256.slice(0, 24)}-${serverEntry.sha256.slice(0, 24)}`,
+      desktop,
+      serverEntry,
+      nativeAddons,
+      ...(appAsar ? { appAsar } : {}),
+    };
   }
+
+  const serverPath = join(fullCandidate, SERVER_EXE);
+  const server = sha256File(serverPath);
+  assertReceiptFileMatches(receipt.files?.[SERVER_EXE], server, SERVER_EXE);
   return {
     candidateRoot: fullCandidate,
+    schemaVersion: RECEIPT_SCHEMA_VERSION,
     sourceCommit,
     acceptanceRef,
     checkRef,
@@ -693,6 +841,7 @@ export async function discoverLiveServer({
       executablePath: classified.executablePath,
       layout: classified.layout,
       releaseId: classified.releaseId,
+      schemaVersion: classified.schemaVersion,
     });
   }
   if (matches.length > 1) {
@@ -1470,7 +1619,6 @@ export async function verifySpaceHealth({
 }) {
   const resolvedRuntime = resolve(runtimeRoot);
   const resolvedHome = resolve(kikiHome);
-  const expectedActiveServer = join(resolvedRuntime, 'active', 'kiki-server.exe');
   let discovered;
   try {
     discovered = await discoverLiveServer({
@@ -1498,6 +1646,16 @@ export async function verifySpaceHealth({
     };
   }
   const srv = discovered.server;
+  let expectedActiveServer;
+  try {
+    expectedActiveServer = resolveActiveReleaseInfo(resolvedRuntime).expectedActiveServer;
+  } catch {
+    expectedActiveServer = join(
+      resolvedRuntime,
+      'active',
+      srv.schemaVersion === RECEIPT_SCHEMA_VERSION_V2 ? DESKTOP_EXE : SERVER_EXE,
+    );
+  }
   if (normalizeComparePath(srv.executablePath) !== normalizeComparePath(expectedActiveServer)) {
     return {
       ok: false,

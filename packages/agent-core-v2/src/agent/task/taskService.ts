@@ -36,6 +36,7 @@ import { IAgentContextInjectorService } from '#/agent/contextInjector/contextInj
 import { IAgentLoopService } from '#/agent/loop/loop';
 import { turnKey } from '#/agent/loop/turnOps';
 import { MessageStepRequest, type StepRequestAdmission } from '#/agent/loop/stepRequest';
+import { IAgentProfileService, type ProfileBindingSnapshot } from '#/agent/profile/profile';
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { IAgentLifecycleService } from '#/session/agentLifecycle/agentLifecycle';
 import { IAgentStateService } from '#/agent/state/agentState';
@@ -1768,7 +1769,8 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
     if (info.kind !== 'agent' || info.agentId === undefined) return false;
     if (this.executionControl.resumePoint(info.agentId) !== undefined) return true;
     if (!this.executionControl.isHeld()) return false;
-    return this.executionControl.isParked?.(info.agentId) === true || this.pausedRequiredAgents.has(info.agentId);
+    if (this.executionControl.isParked?.(info.agentId) === true) return true;
+    return this.executionControl.isPausing?.() !== true && this.pausedRequiredAgents.has(info.agentId);
   }
 
   override dispose(): void | Promise<void> {
@@ -2364,6 +2366,44 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
 
   private recordTaskStarted(info: AgentTaskInfo): void {
     void this.dispatcher.dispatch(new TaskStarted({ info }));
+    if (
+      this.executionControl.isPausing?.() === true &&
+      info.kind === 'agent' &&
+      info.agentId !== undefined &&
+      info.detached !== false &&
+      this.executionControl.retainInFlightAgentTask !== undefined
+    ) {
+      let binding: ProfileBindingSnapshot | undefined;
+      try {
+        const child = this.lifecycle.get(info.agentId);
+        binding = child === undefined ? undefined : structuredClone(child.accessor.get(IAgentProfileService).data());
+      } catch {
+        binding = undefined;
+      }
+      void this.executionControl.retainInFlightAgentTask({
+        parentAgentId: this.scopeContext.agentId,
+        agentId: info.agentId,
+        taskId: info.taskId,
+        description: info.description,
+        profile: info.profile,
+        model: info.model,
+        thinkingEffort: info.thinkingEffort,
+        thinkingEffortExplicit: info.thinkingEffortExplicit,
+        executorId: info.executorId,
+        executorProtocol: info.executorProtocol,
+        parentToolCallId: info.parentToolCallId,
+        collaborationTaskName: info.collaborationTaskName,
+        collaborationAgentType: info.collaborationAgentType,
+        detached: info.detached,
+        lifetime: info.lifetime,
+        timeoutMs: info.timeoutMs,
+        sourceRef: info.sourceRef,
+        parentSteering: info.parentSteering,
+        binding,
+      }).catch((error) => {
+        this.log.error('in-flight agent task pause retention failed', { taskId: info.taskId, error });
+      });
+    }
     this.telemetry.track2('background_task_created', {
       task_id: info.taskId,
       kind: info.kind === 'process' ? 'bash' : info.kind,

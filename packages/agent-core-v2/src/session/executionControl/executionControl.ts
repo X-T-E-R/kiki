@@ -37,6 +37,28 @@ export interface ExecutionResumePoint {
   readonly binding: ProfileBindingSnapshot;
 }
 
+export interface ExecutionInFlightAgentTask {
+  readonly parentAgentId: string;
+  readonly agentId: string;
+  readonly taskId: string;
+  readonly description: string;
+  readonly profile?: string;
+  readonly model?: string;
+  readonly thinkingEffort?: string;
+  readonly thinkingEffortExplicit?: boolean;
+  readonly executorId?: string;
+  readonly executorProtocol?: string;
+  readonly parentToolCallId?: string;
+  readonly collaborationTaskName?: string;
+  readonly collaborationAgentType?: string;
+  readonly detached?: boolean;
+  readonly lifetime?: import('#/agent/task/types').TaskLifetime;
+  readonly timeoutMs?: number;
+  readonly sourceRef?: import('@kiki/protocol').AgentRunSource;
+  readonly parentSteering?: string;
+  readonly binding?: ProfileBindingSnapshot;
+}
+
 export interface ExecutionPauseAgent {
   readonly agentId: string;
   readonly state: 'settling' | 'paused' | 'idle' | 'unknown';
@@ -81,6 +103,7 @@ export interface ISessionExecutionControl {
   isParked(agentId: string): boolean;
   invalidate(agentId: string, turnId: number): Promise<void>;
   retainAgent(agentId: string): Promise<void>;
+  retainInFlightAgentTask?(task: ExecutionInFlightAgentTask): Promise<void>;
 }
 
 export const ISessionExecutionControl = createDecorator<ISessionExecutionControl>('sessionExecutionControl');
