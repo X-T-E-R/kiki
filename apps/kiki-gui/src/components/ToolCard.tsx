@@ -757,32 +757,32 @@ ${engineError}`;
         status={block.name === 'AskUserQuestion' ? undefined : <StatusIcon block={effectiveStatusBlock} calmed={calmed} superseded={superseded} />}
         aside={block.name === 'AskUserQuestion' ? undefined : <SemanticJumpSlot link={semantics.link} onOpenAgent={onOpenAgent} />}
       >
-        {expanded ? (
-          <>
-            <SemanticBody
-              semantics={semantics}
-              onOpenAgent={onOpenAgent}
-              error={block.status === 'error' ? errorTitle : undefined}
-              raw={<>{inputWell}{outputWell}</>}
+      {expanded ? (
+        <div className={nested ? undefined : 'ml-[8.5px] border-l border-hairline pl-[17.5px]'}>
+          <SemanticBody
+            semantics={semantics}
+            onOpenAgent={onOpenAgent}
+            error={block.status === 'error' ? errorTitle : undefined}
+            raw={<>{inputWell}{outputWell}</>}
+          />
+          {/* The semantic body names the outcome; the fields behind it are
+              still the frame's own, so their controls stay at its tail
+              instead of hiding behind the raw disclosure. */}
+          <div className="space-y-1 pt-1">
+            <ContentContinuation
+              source={frameSource}
+              roots={EDIT_ROOTS}
+              label={editSource === undefined ? t('tc.input') : t('tc.changes')}
             />
-            {/* The semantic body names the outcome; the fields behind it are
-                still the frame's own, so their controls stay at its tail
-                instead of hiding behind the raw disclosure. */}
-            <div className="space-y-1 pt-1">
-              <ContentContinuation
-                source={frameSource}
-                roots={EDIT_ROOTS}
-                label={editSource === undefined ? t('tc.input') : t('tc.changes')}
-              />
-              <ContentContinuation
-                source={frameSource}
-                roots={OUTPUT_ROOTS}
-                label={t('tc.output')}
-                fallbackPrefixText={typeof block.output === 'string' ? block.output : undefined}
-              />
-            </div>
-          </>
-        ) : undefined}
+            <ContentContinuation
+              source={frameSource}
+              roots={OUTPUT_ROOTS}
+              label={t('tc.output')}
+              fallbackPrefixText={typeof block.output === 'string' ? block.output : undefined}
+            />
+          </div>
+        </div>
+      ) : undefined}
       </ActivityRow>
     );
   }

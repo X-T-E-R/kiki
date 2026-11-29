@@ -1,5 +1,5 @@
 import type { AgentForest } from './agentTree';
-import { effectiveSubagentStatus, isLiveSubagentStatus } from './grouping';
+import { effectiveSubagentStatus, isLiveSubagentStatus, isStandaloneCommTool } from './grouping';
 import { partialArrayItems, streamingMessageText } from './partialJson';
 import {
   buildNoticePlacementContext,
@@ -354,6 +354,7 @@ function isVisibleUserInMessageView(block: UserBlock): boolean {
     block.peerThread !== undefined ||
     block.bridgedPeer !== undefined ||
     block.agentMessage !== undefined ||
+    block.roomMessage !== undefined ||
     block.branchFold !== undefined
   );
 }
@@ -593,6 +594,7 @@ export function projectMessageView(blocks: readonly Block[], options: MessageVie
     if (block.kind === 'user' && !isVisibleUserInMessageView(block)) continue;
     const visible = block.kind === 'user' || block.kind === 'message' || block.kind === 'question'
       || block.kind === 'approval'
+      || (block.kind === 'tool' && isStandaloneCommTool(block))
       || (block.kind === 'notice' && isVisibleNoticeInMessageView(block, unresolvedCompactionFailureId, placementContext));
     if (visible) {
       flush();

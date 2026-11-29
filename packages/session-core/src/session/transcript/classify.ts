@@ -75,6 +75,7 @@ export interface PromptOriginLike {
   readonly throughTurnId?: number;
   readonly done?: boolean;
   readonly messageId?: string;
+  readonly roomId?: string;
   readonly targeted?: boolean;
   readonly notification?: boolean;
   readonly source?: { readonly hostId?: string; readonly workspaceId?: string; readonly sessionId?: string; readonly personaId?: string; readonly name?: string };

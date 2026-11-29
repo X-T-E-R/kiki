@@ -235,6 +235,14 @@ function classifiedTextToBlocks(input: {
                   senderName: classified.origin.source?.name,
                   messageId: classified.origin.messageId }
               : undefined,
+          roomMessage:
+            classified.origin?.kind === 'room_message'
+              ? {
+                  roomId: classified.origin.roomId,
+                  messageId: classified.origin.messageId,
+                  targeted: classified.origin.targeted,
+                }
+              : undefined,
           branchFold:
             classified.origin?.kind === 'branch_fold' && typeof classified.origin.branchId === 'string'
               ? {
@@ -3153,6 +3161,7 @@ function upsertPromptItemBlocks(
       ...existing, text, presentation: projection.presentation, promptStatus: nextStatus, media: nextMedia, queuedContent, sourceOrigin, contentSource, contentPending, promptTextParts,
       via: incoming?.via ?? existing.via,
       agentMessage: incoming?.agentMessage, bridgedPeer: incoming?.bridgedPeer, peerThread: incoming?.peerThread,
+      roomMessage: incoming?.roomMessage, branchFold: incoming?.branchFold,
     }, ...reminders);
     return next;
   }

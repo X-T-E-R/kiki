@@ -17,6 +17,7 @@ import type { ToolBlock } from '@kiki/session-core/session';
 
 import type { Locale } from '../i18n';
 import { roomHref } from '../components/comms/roomNames';
+import { inlinePlainPreview } from './message/messageSource';
 import type { IconName } from './icons';
 import { toolRecordCopy } from './toolRecordCopy';
 
@@ -65,6 +66,8 @@ export interface ToolSemantics {
   readonly itemsMore?: boolean;
   /** Full loaded text for the expanded reading well. */
   readonly preview?: string;
+  /** Render `preview` as static Markdown prose rather than raw monospace `<pre>`. */
+  readonly previewMarkdown?: boolean;
   readonly previewNotice?: string;
 }
 
@@ -297,7 +300,7 @@ function roomSend(
     icon: 'room',
     verb: t('tc.sem.thread.sendRoom'),
     object: name ?? shortId(room),
-    note: content === undefined ? undefined : clipLine(content, 90),
+    note: content === undefined ? undefined : clipLine(inlinePlainPreview(content), 90),
     noteTitle: content,
     state: !settled
       ? { text: t('tc.sem.thread.roomSending'), tone: 'plain' }
@@ -318,6 +321,7 @@ function roomSend(
       ...(str(result?.['messageId']) === undefined ? [] : [{ label: t('tc.sem.field.messageId'), value: str(result?.['messageId'])!, mono: true }]),
     ],
     preview: fullPreview(content),
+    previewMarkdown: true,
   };
 }
 
@@ -399,10 +403,10 @@ function describeThread(block: ToolBlock, ctx: SemanticContext): ToolSemantics {
       const delivery = rawDelivery === 'pending' && liveDelivery !== undefined ? liveDelivery : rawDelivery;
       const id = threadSessionId(args['thread']);
       return {
-        icon: 'thread',
+        icon: 'arrowUpRight',
         verb: t('tc.sem.thread.send'),
         object: threadName(id, ctx),
-        note: content === undefined ? undefined : clipLine(content, 90),
+        note: content === undefined ? undefined : clipLine(inlinePlainPreview(content), 90),
         noteTitle: content,
         state: delivery === 'delivered'
           ? { text: t('agentMessage.delivered'), tone: 'plain' }
@@ -417,6 +421,7 @@ function describeThread(block: ToolBlock, ctx: SemanticContext): ToolSemantics {
           ...(result?.['deduplicated'] === true ? [{ label: t('tc.sem.field.delivery'), value: t('agentMessage.deduplicated') }] : []),
         ],
         preview: fullPreview(content),
+        previewMarkdown: true,
       };
     }
     case 'ThreadWait': {

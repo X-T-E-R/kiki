@@ -3,6 +3,7 @@ import { extractToolOutputMedia } from '@kiki/session-core/composer/media';
 import type { ActivitySummary, Block, DisplayNode } from '@kiki/session-core/session';
 
 import { markdownVisibleText, type FindItem } from '../../lib/timelineFind';
+import { isInboundCommUserBlock } from '../message/messageSource';
 
 /** A row the timeline draws: the process tree, plus the message view's summary. */
 export type FindNode = DisplayNode | ActivitySummary;
@@ -73,7 +74,11 @@ export function buildFindItems(nodes: readonly FindNode[], includeToolOutput = f
   const out: FindItem[] = [];
   const pushBlock = (block: Block, reveal: readonly string[], processViewOnly = false) => {
     const toolOutput = block.kind === 'tool' || block.kind === 'shell';
-    const isExpandableItem = block.kind === 'subagent-event' || block.kind === 'question';
+    const isExpandableItem =
+      block.kind === 'subagent-event' ||
+      block.kind === 'question' ||
+      (block.kind === 'user' && isInboundCommUserBlock(block)) ||
+      (block.kind === 'message' && block.origin === 'send_message' && reveal.length > 0);
     if (
       toolOutput
         ? !includeToolOutput

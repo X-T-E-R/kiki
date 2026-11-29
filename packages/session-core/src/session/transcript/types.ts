@@ -80,6 +80,11 @@ export interface UserBlock {
     readonly senderName?: string;
     readonly messageId?: string;
   };
+  readonly roomMessage?: {
+    readonly roomId?: string;
+    readonly messageId?: string;
+    readonly targeted?: boolean;
+  };
   readonly branchFold?: {
     readonly foldId?: string;
     readonly branchId: string;

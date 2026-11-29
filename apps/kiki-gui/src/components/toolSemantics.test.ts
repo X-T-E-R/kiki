@@ -324,9 +324,10 @@ describe('room sends', () => {
     expect(view.preview).toBe(content);
   });
 
-  it('leaves a peer send exactly as it was, with its queue state', () => {
+  it('renders an outbound peer send with arrowUpRight, full preview markdown, and queue state', () => {
     const view = describeTool(tool('ThreadSend', native({ messageId: 'm', delivery: 'pending' }), { thread: { session_id: 'session_peer' }, content: 'ping' }), context)!;
-    expect(view.icon).toBe('thread');
+    expect(view.icon).toBe('arrowUpRight');
+    expect(view.previewMarkdown).toBe(true);
     expect(view.verb).toBe('Send to');
     expect(view.state?.text).toBe('Pending delivery');
     expect(view.link).toEqual({ kind: 'session', sessionId: 'session_peer', turn: undefined, label: 'Open thread' });

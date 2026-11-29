@@ -15,7 +15,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import { createViewState, projectAgentTranscriptView, type AssistantBlock, type Block, type SessionViewState, type ToolBlock, type UserBlock } from '@kiki/session-core/session';
+import { createViewState, projectAgentTranscriptView, projectSendMessage, type AssistantBlock, type Block, type SessionViewState, type ToolBlock, type UserBlock } from '@kiki/session-core/session';
 
 type TranscriptTurn = Parameters<typeof projectAgentTranscriptView>[2]['items'][number];
 
@@ -77,6 +77,7 @@ beforeAll(() => {
 });
 
 const editFixture = createConnectedTranscriptFixture();
+beforeAll(editFixture.start, 30_000);
 
 afterAll(async () => {
   for (const root of roots) await act(async () => { flushSync(() => { root.unmount(); }); });
@@ -533,7 +534,7 @@ describe('message view (Bot mode)', () => {
     expect(row.querySelector('[data-message-handoff]')?.textContent).toContain('请检查改动');
     expect(row.querySelector('[data-edit-editor]')).toBeNull();
     await act(async () => {
-      row.querySelector<HTMLButtonElement>('[data-message-handoff] button')!.click();
+      row.querySelector<HTMLButtonElement>('[data-message-handoff] [data-comm-open]')!.click();
       row.querySelector<HTMLButtonElement>('[data-row-action="fork"]')!.click();
       row.querySelector<HTMLButtonElement>('[data-row-action="edit"]')!.click();
     });
@@ -545,16 +546,21 @@ describe('message view (Bot mode)', () => {
     expect(row.querySelector('[data-message-handoff]')).not.toBeNull();
   });
 
-  it('shows only the body of a peer-thread bubble in the message view too', async () => {
+  it('renders a peer-thread colleague message as a calm expandable row without human bubble in message view', async () => {
     const blocks: Block[] = [
       user('u9', 'Message from thread "Design review" (sess-source):\n\nping', 't1', {
         peerThread: { sessionId: 'sess-source', messageId: 'm9' },
       }),
     ];
     const { container } = await render(timeline(blocks, 'message'));
-    expect(container.querySelector('[data-source-block-id="u9"]')?.textContent).toBe('ping');
+    expect(container.querySelector('.bg-bubble-user')).toBeNull();
+    expect(container.querySelector('[data-message-handoff]')?.textContent).toContain('ping');
     expect(container.textContent).not.toContain('Message from thread');
     expect(container.textContent).toContain('来自线程 sess-sou');
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-comm-toggle]')!.click();
+    });
+    expect(container.querySelector('[data-source-block-id="u9"]')?.textContent?.trim()).toBe('ping');
   });
 
   it('says who is working while the turn runs, without the process spinner', async () => {
@@ -863,5 +869,109 @@ describe('message view (Bot mode)', () => {
     const presence = container.querySelector('[data-message-presence]');
     expect(presence?.textContent).toContain('小柚 正在处理');
     expect(presence?.textContent).not.toContain('读了');
+  });
+
+  it('enforces D39 calm communication rows, semantic 14px icons, and SendMessage folding across Process and Message views', async () => {
+    const settledSend = projectSendMessage(sendMessage('sm-ok', 't1', '0.7.0 签名与侧栏已同步至飞书研发群。', {}, {
+      channels: [
+        { channel_id: 'internal', status: 'delivered' },
+        { channel_id: 'im:feishu-dev', status: 'delivered' },
+      ],
+    }))!;
+    const failedSend = projectSendMessage(sendMessage('sm-err', 't1', '备用群同步', { status: 'error', isError: true }, {
+      delivery: 'undeliverable',
+      delivered_to: [],
+      error: 'Webhook 502 Bad Gateway',
+    }))!;
+    const blocks: Block[] = [
+      user('u-human', '帮我核对签名并同步进展', 't1'),
+      tool('r1', 'Read', 't1', { args: { file_path: '/w/electron-builder.yml' } }),
+      tool('b1', 'Bash', 't1', { args: { command: 'pnpm test' } }),
+      tool('ts-peer', 'ThreadSend', 't1', {
+        args: { thread: { session_id: 'sess-mac' }, content: '请核验 **Kiki.app** 公证状态' },
+        output: JSON.stringify({ ok: true, data: { messageId: 'm-peer', delivery: 'delivered' } }),
+      }),
+      user('u-peer', 'Message from thread "Studio MacBook Air" (sess-mac):\n\nHelper 已补齐 `entitlementsInherit`', 't1', {
+        sourceOrigin: { kind: 'peer_thread' },
+        peerThread: { sessionId: 'sess-mac', messageId: 'm-peer-reply' },
+      }),
+      user('u-room', '群聊 #release-070：\n\n@运营专列 冒烟通过', 't1', {
+        sourceOrigin: { kind: 'room_message', roomId: 'release-070' },
+        roomMessage: { roomId: 'release-070', messageId: 'rm-1', targeted: true },
+      }),
+      tool('ts-room', 'ThreadSend', 't1', {
+        args: { room: 'release-070', content: '@运营专列 可进正式构建' },
+        output: JSON.stringify({ ok: true, data: { messageId: 'm-room', delivery: 'logged' } }),
+      }),
+      settledSend,
+      failedSend,
+      assistant('a-final', '全部核验与群内同步已完成。', 't1'),
+    ];
+
+    // 1. Process View: human bubble only on u-human; colleague & ThreadSend rows standalone with 14px semantic icons (never chevronInGlyph); settled SendMessage folded into 已处理; failed SendMessage exposed.
+    const processView = await render(timeline(blocks, 'process'));
+    const humanBubbles = processView.container.querySelectorAll('.bg-bubble-user');
+    expect(humanBubbles).toHaveLength(1);
+    expect(humanBubbles[0]?.textContent).toContain('帮我核对签名并同步进展');
+
+    const peerInbound = processView.container.querySelector('[data-block-id="u-peer"]')!;
+    expect(peerInbound.querySelector('[data-inbound-comm="thread"] [data-icon="thread"]')).not.toBeNull();
+    expect(peerInbound.querySelector('.h-4.w-\\[18px\\] [data-icon="chevron"]')).toBeNull();
+    expect(peerInbound.querySelector('[data-activity-toggle]')?.getAttribute('aria-label')).toContain('来自线程 sess-mac');
+    await act(async () => {
+      peerInbound.querySelector<HTMLButtonElement>('[data-activity-toggle]')!.click();
+    });
+    expect(peerInbound.querySelector('[data-source-block-id="u-peer"]')?.textContent).toContain('entitlementsInherit');
+
+    const roomInbound = processView.container.querySelector('[data-block-id="u-room"]')!;
+    expect(roomInbound.querySelector('[data-inbound-comm="room"] [data-icon="room"]')).not.toBeNull();
+    expect(roomInbound.querySelector('.h-4.w-\\[18px\\] [data-icon="chevron"]')).toBeNull();
+
+    const peerOutbound = processView.container.querySelector('[data-block-id="ts-peer"]')!;
+    expect(peerOutbound.querySelector('[data-icon="arrowUpRight"]')).not.toBeNull();
+    expect(peerOutbound.querySelector('.h-4.w-\\[18px\\] [data-icon="chevron"]')).toBeNull();
+
+    const roomOutbound = processView.container.querySelector('[data-block-id="ts-room"]')!;
+    expect(roomOutbound.querySelector('[data-icon="room"]')).not.toBeNull();
+
+    // Settled SendMessage is folded inside HistoryFold until expanded; failed SendMessage remains exposed with danger tone.
+    expect(processView.container.querySelector('[data-process-send-message="sm-ok"]')).toBeNull();
+    const exposedFail = processView.container.querySelector('[data-process-send-message="sm-err"]');
+    expect(exposedFail).not.toBeNull();
+    expect(exposedFail?.getAttribute('data-message-status')).toBe('failed');
+    expect(exposedFail?.querySelector('[data-activity-detail]')?.className).toContain('text-danger');
+
+    // Expanding peer outbound ThreadSend renders Markdown body along hairline spine.
+    await act(async () => {
+      peerOutbound.querySelector<HTMLButtonElement>('[data-activity-toggle]')!.click();
+    });
+    expect(peerOutbound.querySelector('[data-streamdown="strong"]')?.textContent).toBe('Kiki.app');
+
+    // Expanding HistoryFold reveals the folded settled SendMessage row with 14px ask icon.
+    const foldToggles = [...processView.container.querySelectorAll<HTMLButtonElement>('[data-history-fold] > [data-activity-row] [data-activity-toggle], [data-history-fold] [data-activity-toggle]')];
+    for (const btn of foldToggles) {
+      await act(async () => { btn.click(); });
+    }
+    const revealedSend = processView.container.querySelector('[data-process-send-message="sm-ok"]');
+    expect(revealedSend).not.toBeNull();
+    expect(revealedSend?.querySelector('[data-icon="ask"]')).not.toBeNull();
+    expect(revealedSend?.textContent).toContain('已发往 feishu-dev');
+
+    // 2. Message View: SendMessage is pure Bot speech without "已发往" receipt; colleague & ThreadSend rows sit on 32px axis with 14px semantic icons and expand inline.
+    const msgView = await render(timeline(blocks, 'message'));
+    expect(msgView.container.querySelectorAll('.bg-bubble-user')).toHaveLength(1);
+    expect(msgView.container.querySelector('[data-process-send-message]')).toBeNull();
+    expect(msgView.container.textContent).not.toContain('已发往');
+    expect(msgView.container.textContent).toContain('0.7.0 签名与侧栏已同步至飞书研发群。');
+
+    const msgOutboundRows = msgView.container.querySelectorAll('[data-message-outbound-comm]');
+    expect(msgOutboundRows).toHaveLength(2);
+    expect(msgOutboundRows[0]?.querySelector('[data-icon="arrowUpRight"]')).not.toBeNull();
+    expect(msgOutboundRows[1]?.querySelector('[data-icon="room"]')).not.toBeNull();
+
+    const msgHandoffRows = msgView.container.querySelectorAll('[data-message-view-row="user"] [data-message-handoff]');
+    expect(msgHandoffRows).toHaveLength(2);
+    expect(msgHandoffRows[0]?.querySelector('[data-icon="thread"]')).not.toBeNull();
+    expect(msgHandoffRows[1]?.querySelector('[data-icon="room"]')).not.toBeNull();
   });
 });

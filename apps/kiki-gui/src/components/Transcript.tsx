@@ -78,6 +78,7 @@ import {
   hasSubsequentModelSwitchResolution,
   isInternalHarnessBoilerplate,
   isMediaTool,
+  isStandaloneCommTool,
   latestFinalAssistantBlockId,
   latestUnresolvedCompactionId,
   settledFinalAssistantBlockIds,
@@ -244,7 +245,7 @@ import { useAutomaticContentRead, useContentContinuation, useTranscriptControlle
 import { useSessionRemainderPending } from './SessionRemainder';
 import { ContentContinuation, ContentOriginalDownload, ContinuationRow, frameContentSource, MESSAGE_TEXT_ROOTS, TURN_STEP_ARRAY_PATHS, TURN_STEP_ROOTS } from './ContentContinuation';
 import { ContentRangeText } from './ContentRangeText';
-import { displayUserMessageText } from './message/messageSource';
+import { displayUserMessageText, isInboundCommUserBlock } from './message/messageSource';
 import { buildMessageNodes, completedTurnIds, isInboundHandoff, isSilentActivity, presenceOf, speakerKey, speakerOf } from './message/messageTimeline';
 import { writeTimelineView, type TimelineView } from './message/messageViewMode';
 
@@ -286,6 +287,10 @@ const ActivitySummaryRow = lazyComponent(() => import('./message/MessageTimeline
 const HandoffRow = lazyComponent(() => import('./message/MessageTimelineRows').then((m) => m.HandoffRow));
 const OutcomeLine = lazyComponent(() => import('./message/MessageTimelineRows').then((m) => m.OutcomeLine));
 const PresenceLine = lazyComponent(() => import('./message/MessageTimelineRows').then((m) => m.PresenceLine));
+const InboundCommRow = lazyComponent(() => import('./timeline/TimelineCommRow').then((m) => m.InboundCommRow));
+const ProcessSendMessageRow = lazyComponent(() => import('./timeline/TimelineCommRow').then((m) => m.ProcessSendMessageRow));
+const MessageInboundCommRow = lazyComponent(() => import('./timeline/TimelineCommRow').then((m) => m.MessageInboundCommRow));
+const MessageOutboundToolCommRow = lazyComponent(() => import('./timeline/TimelineCommRow').then((m) => m.MessageOutboundToolCommRow));
 
 if (import.meta.env.MODE === 'test') {
   await Promise.all([
@@ -325,6 +330,10 @@ if (import.meta.env.MODE === 'test') {
     HandoffRow.preload(),
     OutcomeLine.preload(),
     PresenceLine.preload(),
+    InboundCommRow.preload(),
+    ProcessSendMessageRow.preload(),
+    MessageInboundCommRow.preload(),
+    MessageOutboundToolCommRow.preload(),
   ]);
 }
 import { useMessageViewContext } from './message/messageViewContext';
@@ -2011,6 +2020,7 @@ const BlockView = memo(function BlockView({
   stoppedTailTurnId,
   deliveredReply = false,
   superseded = false,
+  nested = false,
 }: {
   block: Exclude<Block, ToolBlock>;
   /** Turn whose stop the visible tail divider already states. */
@@ -2019,6 +2029,8 @@ const BlockView = memo(function BlockView({
   deliveredReply?: boolean;
   /** Older turn / superseded failure: render failures in quiet paper-and-ink. */
   superseded?: boolean;
+  /** Rendered inside a HistoryFold spine. */
+  nested?: boolean;
   /** Settled final reply of a completed turn — eligible for `:fork`. */
   canForkReply?: boolean;
   readOnly: boolean;
@@ -2086,7 +2098,16 @@ const BlockView = memo(function BlockView({
   const liveRowActions = readOnly ? undefined : rowActions;
   switch (block.kind) {
     case 'user':
-      return (
+      return isInboundCommUserBlock(block) ? (
+        <InboundCommRow
+          block={block}
+          rowActions={liveRowActions}
+          annotations={annotations}
+          senderIdentities={senderIdentities}
+          onOpenAgent={onOpenAgent}
+          superseded={superseded}
+        />
+      ) : (
         <UserMessage
           block={block}
           onCancelQueued={readOnly ? undefined : onCancelQueued}
@@ -2119,7 +2140,7 @@ const BlockView = memo(function BlockView({
     case 'thinking':
       return <ThinkingMessage block={block} />;
     case 'message':
-      return <ProcessMessage block={block} />;
+      return <ProcessMessage block={block} nested={nested} />;
     case 'shell':
       return <ShellMessage block={block} />;
     case 'subagent':
@@ -2229,24 +2250,8 @@ const BlockView = memo(function BlockView({
  * SendMessage in the process view: the same speech row as the message view,
  * so "this is what it said out loud" reads the same in both.
  */
-function ProcessMessage({ block }: { block: MessageBlock }) {
-  const { t } = useI18n();
-  const context = useMessageViewContext();
-  const preview = useMediaPreview();
-  const speaker = speakerOf(block, context.persona, t('agentMessage.agent'));
-  if (block.handoff !== undefined && block.status === 'sent') {
-    const handoff = block.handoff;
-    return (
-      <HandoffRow
-        from={speaker.name}
-        to={handoff.targetName}
-        text={block.text}
-        openLabel={t('message.openHandoff', { name: handoff.targetName })}
-        onOpen={context.onOpenSession === undefined ? undefined : () => { context.onOpenSession?.(handoff.targetSessionId); }}
-      />
-    );
-  }
-  return <MessageRow block={block} speaker={speaker} continued={false} currentSessionId={context.sessionId ?? preview?.sessionId} />;
+function ProcessMessage({ block, nested = false }: { block: MessageBlock; nested?: boolean }) {
+  return <ProcessSendMessageRow block={block} nested={nested} />;
 }
 
 /** A timeline row: the process view's display nodes plus the message view's activity summaries. */
@@ -2257,8 +2262,9 @@ type MessageTimelineNode = MessageViewNode | TurnGapNode;
  * Rows the message view draws itself; everything else (your bubbles, open
  * question and approval cards, dividers, gap rows) keeps the process view's row.
  */
-function isMessageViewOwnRow(node: TimelineNode): node is MessageBlock | ActivitySummary | NoticeBlock | UserBlock {
+function isMessageViewOwnRow(node: TimelineNode): node is MessageBlock | ActivitySummary | NoticeBlock | UserBlock | ToolBlock {
   if (node.kind === 'message' || node.kind === 'activity-summary') return true;
+  if (node.kind === 'tool') return isStandaloneCommTool(node);
   if (node.kind === 'notice') return node.executor === undefined && node.externalText === undefined;
   if (node.kind === 'user') return isInboundHandoff(node);
   return false;
@@ -2270,6 +2276,7 @@ const MessageViewRow = memo(function MessageViewRow({
   blockById,
   agentId,
   agentNames,
+  senderIdentities,
   onOpenAgent,
   onOpenProcess,
   blockOrder,
@@ -2278,11 +2285,12 @@ const MessageViewRow = memo(function MessageViewRow({
   forkableAssistantIds,
   superseded = false,
 }: {
-  node: MessageBlock | ActivitySummary | NoticeBlock | UserBlock;
+  node: MessageBlock | ActivitySummary | NoticeBlock | UserBlock | ToolBlock;
   previous: MessageTimelineNode | undefined;
   blockById: ReadonlyMap<string, Block>;
   agentId: string;
   agentNames: ReadonlyMap<string, string>;
+  senderIdentities?: ReadonlyMap<string, SenderIdentity>;
   onOpenAgent?: (agentId: string) => void;
   onOpenProcess: (turnId: string | undefined, blockId?: string) => void;
   /** blockId → index in `state.blocks`: a row's real place in the gallery. */
@@ -2312,9 +2320,11 @@ const MessageViewRow = memo(function MessageViewRow({
       const handoff = node.handoff;
       body = (
         <HandoffRow
+          icon="arrowUpRight"
           from={speaker.name}
           to={handoff.targetName}
           text={node.text}
+          sourceBlockId={node.id}
           openLabel={t('message.openHandoff', { name: handoff.targetName })}
           onOpen={context.onOpenSession === undefined ? undefined : () => { context.onOpenSession?.(handoff.targetSessionId); }}
         />
@@ -2336,18 +2346,11 @@ const MessageViewRow = memo(function MessageViewRow({
       );
     }
   } else if (node.kind === 'user') {
-    const sender = node.peerThread?.senderName ?? node.peerThread?.personaId ?? agentLabel;
-    const receiver = context.persona?.name ?? agentLabel;
-    const sourceSession = node.peerThread?.sessionId;
-    body = editing && mutateHandoff ? <EditUserRow block={node} rowActions={rowActions} onClose={() => { setEditing(false); }} /> : (
-      <HandoffRow
-        from={sender}
-        to={receiver}
-        text={node.text.replace(/^来自\s*[^：:]+[：:]\s*/u, '')}
-        openLabel={t('message.openHandoff', { name: sender })}
-        onOpen={sourceSession === undefined || context.onOpenSession === undefined ? undefined : () => { context.onOpenSession?.(sourceSession); }}
-      />
-    );
+    body = editing && mutateHandoff
+      ? <EditUserRow block={node} rowActions={rowActions} onClose={() => { setEditing(false); }} />
+      : <MessageInboundCommRow block={node} senderIdentities={senderIdentities} onOpenAgent={onOpenAgent} />;
+  } else if (node.kind === 'tool') {
+    body = <MessageOutboundToolCommRow block={node} onOpenAgent={onOpenAgent} />;
   } else if (node.kind === 'notice') {
     const placement = classifyNoticePlacement(node);
     body = node.externalText !== undefined
@@ -2505,7 +2508,7 @@ function rowSpacing(previous: TranscriptVirtualNode, node: TranscriptVirtualNode
     const speaker = messageSpeakerKey(node);
     if (speaker !== undefined && messageSpeakerKey(previous) === speaker) return '-mt-2';
   }
-  if (node.kind === 'user') return 'mt-1';
+  if (node.kind === 'user' && !isInboundCommUserBlock(node)) return 'mt-1';
   const lane = timelineLane(node);
   const previousLane = timelineLane(previous);
   if (lane === 'activity' && previousLane === 'activity') return '-mt-3';
@@ -2518,8 +2521,10 @@ function rowSpacing(previous: TranscriptVirtualNode, node: TranscriptVirtualNode
 /** Message-view rows that are a single status line rather than speech. */
 function isMessageViewStatusRow(node: TimelineNode): boolean {
   if (node.kind === 'activity-summary' || node.kind === 'turn-gap') return true;
+  if (node.kind === 'tool') return isStandaloneCommTool(node);
+  if (node.kind === 'user') return isInboundHandoff(node);
   if (node.kind === 'notice') return node.executor === undefined && node.externalText === undefined;
-  return node.kind === 'message' && (node.status === 'failed' || node.status === 'cancelled');
+  return node.kind === 'message' && (node.status === 'failed' || node.status === 'cancelled' || node.handoff !== undefined);
 }
 
 /** Lifecycle entries a subagent card already states through its own status. */
@@ -2630,9 +2635,11 @@ function collectDisplayNodeTurnIds(node: TimelineNode, out: string[]): void {
 function timelineLane(node: TimelineNode, noticePlacement?: TimelinePlacement): 'conversation' | 'activity' | 'divider' {
   switch (node.kind) {
     case 'user':
+      return isInboundCommUserBlock(node) ? 'activity' : 'conversation';
     case 'assistant':
-    case 'message':
       return 'conversation';
+    case 'message':
+      return node.origin === 'send_message' ? 'activity' : 'conversation';
     case 'approval':
       return node.resolution === undefined ? 'conversation' : 'activity';
     case 'question':
@@ -3438,7 +3445,7 @@ const TranscriptRow = memo(
     const rowTurnId = displayNodeTurnId(node);
     // Inside a live group every agent is one compact line until the reader
     // opens it; elsewhere a running card takes its full form.
-    const renderNode = (member: RenderNode, cardForm?: SubagentCardForm): ReactNode =>
+    const renderNode = (member: RenderNode, cardForm?: SubagentCardForm, inFold = false): ReactNode =>
       member.kind === 'turn-gap' ? (
         <TurnGapRow
           agentId={agentId}
@@ -3452,7 +3459,7 @@ const TranscriptRow = memo(
           expanded={openFolds.has(member.id)}
           incomplete={foldIncomplete}
           onToggle={onToggleFold}
-          renderMember={renderNode}
+          renderMember={(nestedMember) => renderNode(nestedMember, undefined, true)}
         />
       ) : member.kind === 'subagent-ended' ? (
         withGalleryOrder(member.note.id, agentId, blockOrder, (
@@ -3461,7 +3468,7 @@ const TranscriptRow = memo(
       ) : member.kind === 'media-run' ? (
         <TranscriptMediaRunRow run={member} agentId={agentId} blockOrder={blockOrder} superseded={superseded} />
       ) : member.kind === 'subagent-group' ? (
-        <SubagentGroupRow group={member} forest={forest} childBlocks={childBlocks} renderMember={(agent) => renderNode(agent, 'compact')} />
+        <SubagentGroupRow group={member} forest={forest} childBlocks={childBlocks} renderMember={(agent) => renderNode(agent, 'compact', inFold)} />
       ) : member.kind === 'tool-group' ? (
         <ToolGroupRow group={member} agentId={agentId} agentNames={agentNames} onOpenAgent={onOpenAgent} blockOrder={blockOrder} />
       ) : member.kind === 'tool' ? (
@@ -3477,6 +3484,7 @@ const TranscriptRow = memo(
             : undefined;
           return (
             <ToolCard
+              nested={inFold}
               block={member}
               agentId={agentId}
               agentNames={agentNames}
@@ -3493,6 +3501,7 @@ const TranscriptRow = memo(
         withGalleryOrder(galleryBlockId(member), agentId, blockOrder, (
           <BlockView
             block={member}
+            nested={inFold}
             onResolveApproval={onResolveApproval}
             onAnswerQuestion={onAnswerQuestion}
             onDismissQuestion={onDismissQuestion}
@@ -6975,7 +6984,7 @@ export const Transcript = memo(function Transcript({
                     {node === undefined ? null : view === 'message' && isMessageViewOwnRow(node) ? (
                       <div
                         data-transcript-lane="agent"
-                        data-mobile-msg={node.kind === 'message' ? 'assistant' : undefined}
+                        data-mobile-msg={node.kind === 'message' && node.handoff === undefined ? 'assistant' : undefined}
                         className={AGENT_LANE}
                       >
                         <MessageViewRow
@@ -6984,6 +6993,7 @@ export const Transcript = memo(function Transcript({
                           blockById={blockById}
                           agentId={agentId}
                           agentNames={agentNames}
+                          senderIdentities={senderIdentities}
                           onOpenAgent={onOpenAgent}
                           onOpenProcess={openProcessAt}
                           blockOrder={blockOrder}
@@ -6993,17 +7003,19 @@ export const Transcript = memo(function Transcript({
                           superseded={nodeSuperseded}
                         />
                       </div>
-                    ) : (
+                    ) : (() => {
+                      const isHumanUser = node.kind === 'user' && !isInboundCommUserBlock(node);
+                      return (
                       <div
-                        data-transcript-lane={node.kind === 'user' ? 'user' : 'agent'}
+                        data-transcript-lane={isHumanUser ? 'user' : 'agent'}
                         data-mobile-msg={
-                          node.kind === 'user'
+                          isHumanUser
                             ? 'user'
-                            : node.kind === 'assistant' || node.kind === 'message'
+                            : node.kind === 'assistant'
                               ? 'assistant'
                               : undefined
                         }
-                        className={node.kind === 'user' ? undefined : AGENT_LANE}
+                        className={isHumanUser ? undefined : AGENT_LANE}
                       >
                         {view === 'message' && node.kind === 'question'
                           && messageSpeakerKey(virtualNodes[virtualItem.index - 1]) !== 'bot:self' ? (
@@ -7054,13 +7066,14 @@ export const Transcript = memo(function Transcript({
                         {(node.kind === 'user' || node.kind === 'assistant') && offshootsByBlockId?.has(node.id) === true ? (
                           <TimelineOffshootRail
                             items={offshootsByBlockId.get(node.id)}
-                            align={node.kind === 'user' ? 'right' : 'left'}
+                            align={isHumanUser ? 'right' : 'left'}
                             onOpenFork={(forkSessionId) => { onOpenForkSession?.(forkSessionId); }}
                             onOpenBranch={(branchAgentId) => { (onOpenBranchAgent ?? onOpenAgent)?.(branchAgentId); }}
                           />
                         ) : null}
                       </div>
-                    )}
+                      );
+                    })()}
                     {isTurnTail && turnTailId !== undefined && (normalizedTurnId === undefined || !incompleteTurns.has(normalizedTurnId)) ? (
                       <TurnStepsContinuation turnId={turnTailId} visible={visible} foldOpen={!closedFoldTurns.has(turnTailId)} />
                     ) : null}
