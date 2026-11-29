@@ -479,4 +479,63 @@ describe('local-homes loopback broker routes', () => {
     );
     expect(unauthBypassWs.status).toBe(401);
   }, 30_000);
+
+  it('streams loopback GET/HEAD /media-preview/:id with Range without Bearer auth while keeping other paths gated', async () => {
+    const root = await makeTempDir('kiki-local-homes-media-');
+    const mainDir = join(root, 'main');
+    const childDir = join(root, 'child');
+    const mediaPath = join(root, 'clip.mp4');
+    const payload = Buffer.from('0123456789abcdef-video-bytes', 'utf8');
+    await mkdir(mainDir, { recursive: true });
+    await writeFile(mediaPath, payload);
+
+    const main = await boot(mainDir);
+    const childMeta = await registerChildSpace(main, childDir, 'Media Child');
+    await boot(childDir);
+
+    const mintRes = await ownerFetch(main, `/api/local-homes/${encodeURIComponent(childMeta.id)}/fs:media-preview`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: mediaPath }),
+    });
+    expect(mintRes.status).toBe(200);
+    const minted = ((await mintRes.json()) as { code: number; data: { preview_id: string } }).data;
+    expect(minted.preview_id).toMatch(/^[a-f0-9]{64}$/u);
+
+    const mediaUrl = `${baseUrl(main)}/api/local-homes/${encodeURIComponent(childMeta.id)}/media-preview/${minted.preview_id}`;
+
+    const fullRes = await fetch(mediaUrl);
+    expect(fullRes.status).toBe(200);
+    expect(fullRes.headers.get('content-type')).toContain('video/mp4');
+    expect(fullRes.headers.get('accept-ranges')).toBe('bytes');
+    expect(Buffer.from(await fullRes.arrayBuffer()).equals(payload)).toBe(true);
+
+    const headRes = await fetch(mediaUrl, { method: 'HEAD' });
+    expect(headRes.status).toBe(200);
+    expect(headRes.headers.get('content-length')).toBe(String(payload.byteLength));
+
+    const rangeRes = await fetch(mediaUrl, { headers: { range: 'bytes=4-11' } });
+    expect(rangeRes.status).toBe(206);
+    expect(rangeRes.headers.get('content-range')).toBe(`bytes 4-11/${payload.byteLength}`);
+    expect(Buffer.from(await rangeRes.arrayBuffer()).toString('utf8')).toBe('456789ab');
+
+    const postNoAuth = await fetch(mediaUrl, { method: 'POST' });
+    expect(postNoAuth.status).toBe(401);
+
+    const badIdNoAuth = await fetch(`${baseUrl(main)}/api/local-homes/${encodeURIComponent(childMeta.id)}/media-preview/not-64-hex`);
+    expect(badIdNoAuth.status).toBe(401);
+
+    const metaNoAuth = await fetch(`${baseUrl(main)}/api/local-homes/${encodeURIComponent(childMeta.id)}/meta`);
+    expect(metaNoAuth.status).toBe(401);
+
+    const revokeRes = await ownerFetch(
+      main,
+      `/api/local-homes/${encodeURIComponent(childMeta.id)}/fs:media-preview/${minted.preview_id}`,
+      { method: 'DELETE' },
+    );
+    expect(revokeRes.status).toBe(200);
+
+    const afterRevoke = await fetch(mediaUrl);
+    expect(afterRevoke.status).toBe(404);
+  }, 30_000);
 });

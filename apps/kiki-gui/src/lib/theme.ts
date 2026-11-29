@@ -35,6 +35,12 @@ export function applyTheme(resolved: ResolvedTheme): void {
   document.documentElement.dataset['theme'] = resolved;
 }
 
+/** Whether `<html data-theme>` currently resolves to dark mode. */
+export function isDarkTheme(): boolean {
+  if (typeof document === 'undefined') return false;
+  return document.documentElement.dataset['theme'] === 'dark';
+}
+
 /**
  * Fire `listener` whenever the resolved theme on `<html data-theme>` flips.
  * Surfaces that cannot follow CSS variables (xterm.js resolves colors itself)

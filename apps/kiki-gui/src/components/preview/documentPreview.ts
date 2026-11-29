@@ -22,9 +22,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import type { DocumentPreviewRequest, DocumentPreviewResponse, DocumentPreviewSource } from '@kiki/protocol';
 import { errorText } from '@kiki/session-core/i18n';
+import { API_CODES, ApiError } from '@kiki/session-core/transport';
 
 import { useI18n } from '../../i18n';
 import type { KikiClient } from '../../lib/client';
+import { pushToast } from '../../lib/toasts';
 
 export type DocumentPreviewState =
   | { readonly kind: 'loading' }
@@ -87,7 +89,25 @@ export interface DocumentPreviewController {
   readonly setNumPages: (count: number) => void;
   readonly canStepBack: boolean;
   readonly canStepForward: boolean;
+  /** Monotonic reload revision so renderers reload bytes after an explicit retry or disk change. */
+  readonly revision: number;
   readonly retry: () => void;
+}
+
+/**
+ * The server rejects a page it cannot produce as a request error. When it knew
+ * the document's length it says so (`Page 9 is outside 1-4.`); an Office file
+ * whose length it could not count only fails to render the page past the end.
+ */
+function isPageRejection(error: unknown): error is ApiError {
+  return error instanceof ApiError && error.source === 'server' && error.code === API_CODES.REQUEST_INVALID;
+}
+
+function rejectedPageCount(error: ApiError): number | undefined {
+  const match = /\boutside 1-(\d+)\./u.exec(error.message);
+  if (match === null) return undefined;
+  const count = Number(match[1]);
+  return Number.isSafeInteger(count) && count >= 1 ? count : undefined;
 }
 
 export function useDocumentPreview(
@@ -118,7 +138,8 @@ export function useDocumentPreview(
     });
   }, [scope]);
 
-  useEffect(() => { setNumPages(undefined); }, [client, sessionId, sourceKey]);
+  // A reload forgets the length too: the file may have gained pages since.
+  useEffect(() => { setNumPages(undefined); }, [client, sessionId, sourceKey, attempt]);
 
   useEffect(() => {
     settledKey.current = undefined;
@@ -145,6 +166,7 @@ export function useDocumentPreview(
       range: cursor.range,
       offset: cursor.offset,
     };
+    const requestedPage = cursor.page;
     client.documentPreview(sessionId, request, abort.signal).then((response) => {
       if (abort.signal.aborted) return;
       settledKey.current = key;
@@ -160,6 +182,16 @@ export function useDocumentPreview(
       if (shown !== undefined) {
         settledKey.current = JSON.stringify([sourceKey, shown.page ?? null, shown.sheet ?? null, null, null, attempt]);
         setCursor({ page: shown.page, sheet: shown.sheet });
+        // A forward turn the server rejected is the end of the document: record
+        // the length so Next disables instead of failing again on every press.
+        const shownPage = shown.page;
+        const pastEnd = shownPage !== undefined && requestedPage !== undefined && requestedPage > shownPage && isPageRejection(error);
+        if (pastEnd) {
+          const count = rejectedPageCount(error) ?? shownPage;
+          setNumPages((current) => current === undefined ? count : Math.min(current, count));
+        } else {
+          pushToast({ tone: 'error', text: errorText(locale, error) });
+        }
       }
       setState((current) => current.kind === 'ready' ? current : { kind: 'failed', message: errorText(locale, error) });
     });
@@ -209,5 +241,5 @@ export function useDocumentPreview(
 
   const retry = useCallback(() => { setAttempt((value) => value + 1); }, []);
 
-  return { state, page: cursor.page, sheet: cursor.sheet, goTo, step, canStepBack: bounds.back, canStepForward: bounds.forward, numPages, setNumPages, retry };
+  return { state, page: cursor.page, sheet: cursor.sheet, goTo, step, canStepBack: bounds.back, canStepForward: bounds.forward, numPages, setNumPages, revision: attempt, retry };
 }

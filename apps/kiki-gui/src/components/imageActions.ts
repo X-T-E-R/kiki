@@ -283,19 +283,89 @@ async function imagePngForClipboard(src: string): Promise<Blob> {
   }
 }
 
+const SVG_RASTER_MIN_LONG_EDGE = 512;
+const SVG_RASTER_MAX_LONG_EDGE = 2048;
+
+export interface SvgRasterDimensions {
+  readonly width: number;
+  readonly height: number;
+  /** True when the root element states its own pixel size. */
+  readonly explicit: boolean;
+}
+
+function parseSvgRoot(svgText: string): Element | undefined {
+  if (typeof DOMParser !== 'function') return undefined;
+  const parsed = new DOMParser().parseFromString(svgText, 'image/svg+xml');
+  const root = parsed.documentElement;
+  if (root.localName !== 'svg' || parsed.getElementsByTagName('parsererror').length > 0) return undefined;
+  return root;
+}
+
+function svgPixelLength(value: string | null): number | undefined {
+  const match = value === null ? null : /^\s*(\d*\.?\d+)(?:px)?\s*$/iu.exec(value);
+  if (match === null) return undefined;
+  const length = Number(match[1]);
+  return Number.isFinite(length) && length > 0 ? length : undefined;
+}
+
+function fitLongEdge(width: number, height: number, min: number, max: number): { width: number; height: number } {
+  const longEdge = Math.max(width, height);
+  const scale = longEdge < min ? min / longEdge : longEdge > max ? max / longEdge : 1;
+  return { width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)) };
+}
+
+function svgRasterDimensions(root: Element): SvgRasterDimensions | undefined {
+  const width = svgPixelLength(root.getAttribute('width'));
+  const height = svgPixelLength(root.getAttribute('height'));
+  if (width !== undefined && height !== undefined) {
+    return { ...fitLongEdge(width, height, 0, SVG_RASTER_MAX_LONG_EDGE), explicit: true };
+  }
+  const box = root.getAttribute('viewBox')?.trim().split(/[\s,]+/u).map(Number);
+  if (box?.length !== 4 || !box.every((value) => Number.isFinite(value)) || box[2]! <= 0 || box[3]! <= 0) return undefined;
+  return { ...fitLongEdge(box[2]!, box[3]!, SVG_RASTER_MIN_LONG_EDGE, SVG_RASTER_MAX_LONG_EDGE), explicit: false };
+}
+
+/**
+ * The pixel size to rasterize an SVG at: its own `width`/`height` when it has
+ * them, otherwise its `viewBox` scaled so the long edge lands in 512–2048px.
+ * Undefined when the text is not an SVG or names neither.
+ */
+export function parseSvgRasterDimensions(svgText: string): SvgRasterDimensions | undefined {
+  const root = parseSvgRoot(svgText);
+  return root === undefined ? undefined : svgRasterDimensions(root);
+}
+
+/**
+ * An SVG that only has a `viewBox` has no intrinsic size: engines decode it at
+ * a small default or at zero, so the copied bitmap is blurry or empty. Give the
+ * root a real pixel size before it is decoded.
+ */
+async function sizedSvgForRaster(blob: Blob): Promise<{ blob: Blob; dimensions?: SvgRasterDimensions }> {
+  const root = parseSvgRoot(new TextDecoder().decode(await readBlobBytes(blob)));
+  const dimensions = root === undefined ? undefined : svgRasterDimensions(root);
+  if (root === undefined || dimensions === undefined || dimensions.explicit) return { blob, dimensions };
+  root.setAttribute('width', String(dimensions.width));
+  root.setAttribute('height', String(dimensions.height));
+  return { blob: new Blob([new XMLSerializer().serializeToString(root)], { type: blob.type }), dimensions };
+}
+
 async function rasterPng(src: string, blob?: Blob): Promise<Blob> {
-  if (blob !== undefined && typeof createImageBitmap === 'function') {
+  const svg = blob?.type === 'image/svg+xml' ? await sizedSvgForRaster(blob) : undefined;
+  const source = svg?.blob ?? blob;
+  if (source !== undefined && typeof createImageBitmap === 'function') {
     try {
-      const bitmap = await createImageBitmap(blob);
+      const bitmap = await createImageBitmap(source);
       try {
-        const canvas = document.createElement('canvas');
-        canvas.width = bitmap.width;
-        canvas.height = bitmap.height;
-        const context = canvas.getContext('2d');
-        if (context === null) throw new Error('Canvas is unavailable');
-        context.drawImage(bitmap, 0, 0);
-        const out = await new Promise<Blob | null>((resolve) => { canvas.toBlob(resolve, 'image/png'); });
-        if (out !== null) return out;
+        if (bitmap.width > 0 && bitmap.height > 0) {
+          const canvas = document.createElement('canvas');
+          canvas.width = bitmap.width;
+          canvas.height = bitmap.height;
+          const context = canvas.getContext('2d');
+          if (context === null) throw new Error('Canvas is unavailable');
+          context.drawImage(bitmap, 0, 0);
+          const out = await new Promise<Blob | null>((resolve) => { canvas.toBlob(resolve, 'image/png'); });
+          if (out !== null) return out;
+        }
       } finally {
         bitmap.close();
       }
@@ -307,8 +377,8 @@ async function rasterPng(src: string, blob?: Blob): Promise<Blob> {
   // Decode the retyped blob rather than the source URL: the source may be a
   // `blob:` URL whose generic type the decoder rejects, and the URL may need
   // authorization a plain <img> cannot send.
-  const decodable = blob !== undefined && typeof URL.createObjectURL === 'function'
-    ? URL.createObjectURL(blob)
+  const decodable = source !== undefined && typeof URL.createObjectURL === 'function'
+    ? URL.createObjectURL(source)
     : src;
   const isBlobUrl = decodable.startsWith('blob:') || decodable.startsWith('data:');
   const image = new Image();
@@ -321,12 +391,16 @@ async function rasterPng(src: string, blob?: Blob): Promise<Blob> {
   } finally {
     if (decodable !== src) URL.revokeObjectURL(decodable);
   }
+  // An engine that still reports no intrinsic size is drawn at the parsed one.
+  const width = image.naturalWidth > 0 ? image.naturalWidth : svg?.dimensions?.width ?? 0;
+  const height = image.naturalHeight > 0 ? image.naturalHeight : svg?.dimensions?.height ?? 0;
+  if (width <= 0 || height <= 0) throw new Error('Image has no size to copy');
   const canvas = document.createElement('canvas');
-  canvas.width = image.naturalWidth;
-  canvas.height = image.naturalHeight;
+  canvas.width = width;
+  canvas.height = height;
   const context = canvas.getContext('2d');
   if (context === null) throw new Error('Canvas is unavailable');
-  context.drawImage(image, 0, 0);
+  context.drawImage(image, 0, 0, width, height);
   const out = await new Promise<Blob | null>((resolve) => { canvas.toBlob(resolve, 'image/png'); });
   if (out === null) throw new Error('Image could not be copied');
   return out;

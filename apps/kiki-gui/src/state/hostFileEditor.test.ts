@@ -460,4 +460,118 @@ describe('HostFileEditorController', () => {
     expect(controller.getState().draft).toBe('fresh');
     controller.dispose();
   });
+
+  it('refreshes etag after saveNow() and resolveConflict("overwrite") so checkDiskChange() does not false-positive', async () => {
+    let rev = 1;
+    let content = 'initial';
+    const seenIfNoneMatch: (string | undefined)[] = [];
+    const { controller } = makeController({
+      readFile: async (_path, options) => {
+        const currentEtag = `"v${rev}"`;
+        seenIfNoneMatch.push(options?.ifNoneMatch);
+        if (options?.ifNoneMatch !== undefined && options.ifNoneMatch === currentEtag) {
+          return { text: '', truncated: false, lossless: true, etag: currentEtag, notModified: true };
+        }
+        return { text: content, truncated: false, lossless: true, etag: currentEtag };
+      },
+      writeFile: async (_path, text) => {
+        content = text;
+        rev += 1;
+      },
+    });
+    await controller.load();
+    expect(controller.getState().etag).toBe('"v1"');
+
+    controller.beginEdit();
+    controller.setDraft('saved once');
+    await controller.saveNow();
+    expect(controller.getState()).toMatchObject({
+      savedText: 'saved once',
+      draft: 'saved once',
+      dirty: false,
+      etag: '"v2"',
+      changedOnDisk: false,
+      conflict: false,
+    });
+
+    await controller.checkDiskChange();
+    expect(seenIfNoneMatch.at(-1)).toBe('"v2"');
+    expect(controller.getState()).toMatchObject({
+      changedOnDisk: false,
+      conflict: false,
+    });
+
+    // External edit -> conflict -> overwrite -> refreshed etag keeps checkDiskChange clean
+    controller.setDraft('my overwrite');
+    content = 'external edit';
+    rev += 1;
+    await controller.checkDiskChange();
+    expect(controller.getState().conflict).toBe(true);
+
+    await controller.resolveConflict('overwrite');
+    expect(controller.getState()).toMatchObject({
+      savedText: 'my overwrite',
+      draft: 'my overwrite',
+      dirty: false,
+      etag: '"v4"',
+      changedOnDisk: false,
+      conflict: false,
+    });
+
+    await controller.checkDiskChange();
+    expect(seenIfNoneMatch.at(-1)).toBe('"v4"');
+    expect(controller.getState()).toMatchObject({
+      changedOnDisk: false,
+      conflict: false,
+    });
+    controller.dispose();
+  });
+
+  it('preserves concurrent user typing and detects racing external writes during post-save etag refresh', async () => {
+    let rev = 1;
+    let content = 'initial';
+    let releasePostRead!: () => void;
+    let postReadStarted!: () => void;
+    const postReadWait = new Promise<void>((resolve) => { postReadStarted = resolve; });
+    let readCalls = 0;
+
+    const { controller } = makeController({
+      readFile: async (_path, options) => {
+        readCalls += 1;
+        const currentEtag = `"v${rev}"`;
+        if (readCalls === 3) {
+          postReadStarted();
+          await new Promise<void>((resolve) => { releasePostRead = resolve; });
+        }
+        if (options?.ifNoneMatch !== undefined && options.ifNoneMatch === currentEtag) {
+          return { text: '', truncated: false, lossless: true, etag: currentEtag, notModified: true };
+        }
+        return { text: content, truncated: false, lossless: true, etag: currentEtag };
+      },
+      writeFile: async (_path, text) => {
+        content = text;
+        rev += 1;
+      },
+    });
+
+    await controller.load();
+    controller.beginEdit();
+    controller.setDraft('first');
+    const savePromise = controller.saveNow();
+    await postReadWait;
+    // User types more while post-save ETag refresh is in flight
+    controller.setDraft('first + more');
+    releasePostRead();
+    await savePromise;
+
+    expect(controller.getState()).toMatchObject({
+      savedText: 'first',
+      draft: 'first + more',
+      dirty: true,
+      etag: '"v2"',
+      changedOnDisk: false,
+      conflict: false,
+    });
+    controller.dispose();
+  });
 });

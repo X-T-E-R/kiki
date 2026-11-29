@@ -240,9 +240,11 @@ export interface PdfPageViewProps {
   /** Navigate to another 1-based page when an internal PDF link or named action is clicked. */
   readonly onNavigatePage?: (page: number) => void;
   readonly onRetry?: () => void;
+  /** Zoom percentage relative to fit-width (`100` = fit-width, clamped to `50..300`). */
+  readonly zoomPercent?: number;
 }
 
-export function PdfPageView({ client, assetUrl, sourceKey, page, name, documentDirectory, onPageCount, onNavigatePage, onRetry }: PdfPageViewProps) {
+export function PdfPageView({ client, assetUrl, sourceKey, page, name, documentDirectory, onPageCount, onNavigatePage, onRetry, zoomPercent = 100 }: PdfPageViewProps) {
   const host = useHost();
   const preview = useMediaPreview();
   const { t } = useI18n();
@@ -265,8 +267,30 @@ export function PdfPageView({ client, assetUrl, sourceKey, page, name, documentD
   const [documentVersion, setDocumentVersion] = useState(0);
   const [contentWidth, setContentWidth] = useState<number | undefined>(undefined);
   const sourceIdentity = sourceKey ?? assetUrl;
+  const assetTrackRef = useRef<{ sourceIdentity: string; page: number; assetUrl: string; assetRevision: number }>({
+    sourceIdentity,
+    page,
+    assetUrl,
+    assetRevision: 0,
+  });
+  if (assetTrackRef.current.sourceIdentity !== sourceIdentity) {
+    assetTrackRef.current = { sourceIdentity, page, assetUrl, assetRevision: 0 };
+  } else if (assetTrackRef.current.assetUrl !== assetUrl) {
+    const samePageReload = assetTrackRef.current.page === page;
+    assetTrackRef.current = {
+      sourceIdentity,
+      page,
+      assetUrl,
+      assetRevision: samePageReload ? assetTrackRef.current.assetRevision + 1 : assetTrackRef.current.assetRevision,
+    };
+  } else if (assetTrackRef.current.page !== page) {
+    assetTrackRef.current = { ...assetTrackRef.current, page };
+  }
+  const assetRevision = assetTrackRef.current.assetRevision;
+  const zoomScale = Math.min(3, Math.max(0.5, zoomPercent / 100));
   const layoutWidth = contentWidth ?? 640;
-  const renderKey = `${sourceIdentity}\u0000${attempt}\u0000${page}\u0000${layoutWidth}`;
+  const targetWidth = Math.max(1, Math.round(layoutWidth * zoomScale));
+  const renderKey = `${sourceIdentity}\u0000${assetRevision}\u0000${attempt}\u0000${page}\u0000${targetWidth}`;
   const isCurrentRender = state === 'ready' && renderedKey.current === renderKey;
 
   assetUrlRef.current = assetUrl;
@@ -393,7 +417,7 @@ export function PdfPageView({ client, assetUrl, sourceKey, page, name, documentD
       session.current = undefined;
       if (active !== undefined) queuePdfSessionDisposal(sourceIdentity, active);
     };
-  }, [attempt, cancelActiveRender, client, sourceIdentity]);
+  }, [assetRevision, attempt, cancelActiveRender, client, sourceIdentity]);
 
   useEffect(() => {
     const currentSession = session.current;
@@ -419,7 +443,7 @@ export function PdfPageView({ client, assetUrl, sourceKey, page, name, documentD
         }
         const unit = pageProxy.getViewport({ scale: 1 });
         const dpr = Math.min(globalThis.devicePixelRatio || 1, 2);
-        const viewport = pageProxy.getViewport({ scale: (layoutWidth / unit.width) * dpr });
+        const viewport = pageProxy.getViewport({ scale: (targetWidth / unit.width) * dpr });
         node.width = Math.floor(viewport.width);
         node.height = Math.floor(viewport.height);
         setAspect(unit.width / unit.height);
@@ -459,7 +483,7 @@ export function PdfPageView({ client, assetUrl, sourceKey, page, name, documentD
         return;
       }
     };
-  }, [cancelActiveRender, documentVersion, layoutWidth, page, renderKey, sourceIdentity]);
+  }, [cancelActiveRender, documentVersion, page, renderKey, sourceIdentity, targetWidth]);
 
   const navigateDestination = useCallback(async (dest: unknown): Promise<void> => {
     const doc = session.current?.document as (PDFDocumentProxy & {
@@ -516,7 +540,10 @@ export function PdfPageView({ client, assetUrl, sourceKey, page, name, documentD
         </div>
       ) : (
         <>
-          <div className="relative w-full">
+          <div
+            className="relative mx-auto"
+            style={zoomScale === 1 ? { width: '100%' } : { width: `${targetWidth}px` }}
+          >
             <canvas
               ref={canvas}
               className="block w-full rounded-[3px] bg-white shadow-[var(--kiki-sheet-shadow)]"

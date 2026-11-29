@@ -4,6 +4,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
 import type { Scope } from '@kiki/agent-core-v2';
 import { errEnvelope, okEnvelope } from '../envelope';
+import { isLoopbackPreviewClient } from '../lib/previewLocalClient';
 import { authenticatedAuthorization } from '../middleware/auth';
 import { resolveWsPerMessageDeflate } from '../middleware/wireCompression';
 import { AdmissionError } from '../services/connections/admission';
@@ -21,6 +22,37 @@ import { selectWsBearerProtocol } from '../transport/ws/bearerProtocol';
 
 /** WebSocket upgrade path matcher for the local-home loopback broker. */
 export const LOCAL_HOME_BROKER_WS = /^\/api\/local-homes\/([^/?]+)\/events(?:\?.*)?$/;
+
+const LOCAL_HOME_MEDIA_PREVIEW_SUBPATH_RE = /^\/media-preview\/[a-f0-9]{64}$/u;
+const LOCAL_HOME_MEDIA_PREVIEW_URL_RE = /^\/api\/local-homes\/([^/]+)\/media-preview\/([a-f0-9]{64})$/u;
+
+/** Return true when an incoming request is a loopback GET/HEAD capability stream for a child home's `/media-preview/:id`. */
+export function isLoopbackLocalHomeMediaPreviewRequest(
+  req: Pick<FastifyRequest, 'method' | 'ip' | 'headers'> & { readonly url?: string; readonly raw?: { readonly url?: string } },
+): boolean {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return false;
+  if (!isLoopbackPreviewClient(req)) return false;
+  const rawUrl = req.raw?.url ?? req.url ?? '';
+  const rawPath = rawUrl.split('?', 1)[0] ?? '';
+  const match = LOCAL_HOME_MEDIA_PREVIEW_URL_RE.exec(rawPath);
+  if (match === null || match[1] === undefined) return false;
+  try {
+    const homeId = decodeURIComponent(match[1]);
+    if (
+      homeId.length === 0 ||
+      homeId === '.' ||
+      homeId === '..' ||
+      homeId.includes('/') ||
+      homeId.includes('\\') ||
+      /[\0\r\n]/u.test(homeId)
+    ) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  return true;
+}
 
 const STRIPPED_REQUEST_HEADERS = new Set([
   'authorization',
@@ -142,7 +174,7 @@ function buildUpstreamUrl(baseUrl: string, strippedPath: string, rawUrl: string 
   return url.toString();
 }
 
-function buildUpstreamHeaders(req: FastifyRequest, token: string): Headers {
+function buildUpstreamHeaders(req: FastifyRequest, token?: string): Headers {
   const headers = new Headers();
   for (const [name, value] of Object.entries(req.headers)) {
     if (value === undefined) continue;
@@ -155,7 +187,9 @@ function buildUpstreamHeaders(req: FastifyRequest, token: string): Headers {
     }
   }
   headers.set('accept-encoding', 'identity');
-  headers.set('authorization', `Bearer ${token}`);
+  if (token !== undefined) {
+    headers.set('authorization', `Bearer ${token}`);
+  }
   return headers;
 }
 
@@ -229,12 +263,25 @@ export function registerLocalHomesRoutes(app: FastifyInstance, core: Scope): voi
       reply.raw.once('close', stop);
 
       try {
-        requireLocalOwner(req);
+        const mediaCapability =
+          isLoopbackLocalHomeMediaPreviewRequest(req) &&
+          webPrincipal(req) === undefined &&
+          webPrincipal(req.raw) === undefined &&
+          peerAudience(req) === undefined &&
+          peerAudience(req.raw) === undefined &&
+          sessionAccessToken(req) === undefined &&
+          sessionAccessToken(req.raw) === undefined;
+        if (!mediaCapability) {
+          requireLocalOwner(req);
+        }
         const homeId = req.params.homeId;
         const strippedPath = parseForwardSubpath(req.params['*'], req.raw.url);
+        if (mediaCapability && !LOCAL_HOME_MEDIA_PREVIEW_SUBPATH_RE.test(strippedPath)) {
+          requireLocalOwner(req);
+        }
         const target = await resolveAuthorizedLocalHome(core, homeId);
         const upstreamUrl = buildUpstreamUrl(target.baseUrl, strippedPath, req.raw.url);
-        const headers = buildUpstreamHeaders(req, target.token);
+        const headers = buildUpstreamHeaders(req, mediaCapability ? undefined : target.token);
         const init: RequestInit & { duplex?: 'half' } = {
           method: req.method,
           headers,

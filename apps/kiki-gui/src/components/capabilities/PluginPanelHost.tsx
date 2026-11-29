@@ -330,9 +330,11 @@ export function PluginPanelHost({
     <iframe
       ref={frameRef}
       title={effectiveLabel}
-      src={activeDocument.url === undefined ? undefined : new URL(activeDocument.url, client.baseUrl || window.location.origin).toString()}
+      src={activeDocument.url === undefined ? undefined : new URL(activeDocument.url, new URL(client.baseUrl || '/', window.location.href)).toString()}
       srcDoc={activeDocument.url === undefined ? activeDocument.html : undefined}
       sandbox="allow-scripts"
+      allow="fullscreen"
+      allowFullScreen
       referrerPolicy="no-referrer"
       onLoad={() => {
         recent.current = [];
@@ -342,7 +344,8 @@ export function PluginPanelHost({
       }}
       data-plugin-panel={`${pluginId}:${panelId}`}
       data-plugin-panel-variant={variant}
-      className={`${resolvedClassName} block border-0 bg-paper`}
+      style={{ colorScheme: 'light' }}
+      className={`${resolvedClassName} block border-0 bg-white`}
     />
   );
 }

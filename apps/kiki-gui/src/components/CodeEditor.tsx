@@ -41,45 +41,206 @@ import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirro
 import {
   bracketMatching,
   defaultHighlightStyle,
+  HighlightStyle,
   LanguageDescription,
   syntaxHighlighting,
+  type TagStyle,
 } from '@codemirror/language';
 import { languages } from '@codemirror/language-data';
 import { highlightSelectionMatches, openSearchPanel, search, searchKeymap } from '@codemirror/search';
 
 import { basenameOf, type FileReference } from '@kiki/session-core/composer/media';
+import { isDarkTheme, onThemeChange } from '#/lib/theme';
 
-/** Kiki-palette chrome: paper surface, hairline gutters, accent caret. */
-const KIKI_THEME = EditorView.theme({
-  '&': {
-    backgroundColor: 'transparent',
-    color: 'var(--color-ink)',
-    fontSize: 'calc(var(--kiki-code-font-size, 12.5px) - 0.5px)',
-    height: '100%',
-  },
-  '.cm-content': {
-    fontFamily: 'var(--font-mono)',
-    padding: '8px 0',
-    caretColor: 'var(--color-accent)',
-  },
-  '.cm-scroller': {
-    fontFamily: 'var(--font-mono)',
-    lineHeight: '1.6',
-  },
-  '.cm-gutters': {
-    backgroundColor: 'transparent',
-    color: 'var(--color-ink-faint)',
-    border: 'none',
-    borderRight: '1px solid var(--color-hairline)',
-    fontFamily: 'var(--font-mono)',
-    fontSize: 'calc(var(--kiki-code-font-size, 12.5px) - 2px)',
-  },
-  '.cm-activeLine': { backgroundColor: 'color-mix(in srgb, var(--color-accent) 5%, transparent)' },
-  '.cm-activeLineGutter': { backgroundColor: 'transparent', color: 'var(--color-ink-soft)' },
-  '&.cm-focused': { outline: 'none' },
-  '.cm-selectionMatch': { backgroundColor: 'color-mix(in srgb, var(--color-accent) 14%, transparent)' },
-  '.cm-cursor': { borderLeftColor: 'var(--color-accent)' },
-});
+/**
+ * WCAG AA (>= 5.4:1 on Inkstone `#1B2226` / `#252D31`) dark syntax palette,
+ * mapped from CodeMirror's `defaultHighlightStyle` tags onto Kiki's warm-ink
+ * copper, sage, amber, and ink-blue hues.
+ */
+const DARK_TOKEN_COLOR_MAP: Readonly<Record<string, string>> = {
+  '#404740': '#B5C0C5',
+  '#708': '#F09B78',
+  '#219': '#E9C078',
+  '#164': '#A6D4AC',
+  '#a11': '#9FD1B5',
+  '#e40': '#F3B282',
+  '#00f': '#8EC6E6',
+  '#30a': '#D8B4E2',
+  '#085': '#9CD3CE',
+  '#167': '#A8D1DF',
+  '#256': '#D7C49E',
+  '#00c': '#A3CBDE',
+  '#940': '#96A4AA',
+  '#f00': '#F1A29A',
+};
+
+const KIKI_DARK_HIGHLIGHT_STYLE = HighlightStyle.define(
+  defaultHighlightStyle.specs.map((spec): TagStyle => {
+    const record = spec as TagStyle & {
+      readonly color?: string;
+      readonly textDecoration?: string;
+      readonly fontWeight?: string;
+    };
+    if (typeof record.color === 'string') {
+      const mapped = DARK_TOKEN_COLOR_MAP[record.color.toLowerCase()];
+      if (mapped !== undefined) {
+        return record.color.toLowerCase() === '#940'
+          ? { ...record, color: mapped, fontStyle: 'italic' }
+          : { ...record, color: mapped };
+      }
+    }
+    if (record.fontWeight === 'bold' && record.textDecoration === 'underline') {
+      return { ...record, color: '#F4AE8D' };
+    }
+    if (record.textDecoration === 'underline' && record.fontWeight === undefined) {
+      return { ...record, color: '#8EC6E6' };
+    }
+    return record;
+  }),
+);
+
+/** Kiki-palette chrome: paper surface, hairline gutters, accent caret, and native search/selection tokens. */
+function makeKikiTheme(dark: boolean): Extension {
+  return EditorView.theme(
+    {
+      '&': {
+        backgroundColor: 'transparent',
+        color: 'var(--color-ink)',
+        fontSize: 'calc(var(--kiki-code-font-size, 12.5px) - 0.5px)',
+        height: '100%',
+      },
+      '.cm-content': {
+        fontFamily: 'var(--font-mono)',
+        padding: '8px 0',
+        caretColor: 'var(--color-accent)',
+      },
+      '.cm-scroller': {
+        fontFamily: 'var(--font-mono)',
+        lineHeight: '1.6',
+      },
+      '.cm-gutters': {
+        backgroundColor: 'transparent',
+        color: 'var(--color-ink-faint)',
+        border: 'none',
+        borderRight: '1px solid var(--color-hairline)',
+        fontFamily: 'var(--font-mono)',
+        fontSize: 'calc(var(--kiki-code-font-size, 12.5px) - 2px)',
+      },
+      '.cm-activeLine': {
+        backgroundColor: dark
+          ? 'color-mix(in srgb, var(--color-ink) 5%, transparent)'
+          : 'color-mix(in srgb, var(--color-accent) 5%, transparent)',
+      },
+      '.cm-activeLineGutter': { backgroundColor: 'transparent', color: 'var(--color-ink-soft)' },
+      '&.cm-focused': { outline: 'none' },
+      '.cm-selectionBackground, &.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, ::selection': {
+        backgroundColor: dark
+          ? 'color-mix(in srgb, var(--color-selected-ink) 32%, transparent)'
+          : 'color-mix(in srgb, var(--color-selected-ink) 20%, transparent)',
+      },
+      '.cm-selectionMatch': {
+        backgroundColor: dark
+          ? 'color-mix(in srgb, var(--color-accent) 24%, transparent)'
+          : 'color-mix(in srgb, var(--color-accent) 14%, transparent)',
+      },
+      '.cm-searchMatch': {
+        backgroundColor: dark
+          ? 'color-mix(in srgb, var(--color-amber-ink) 26%, transparent)'
+          : 'color-mix(in srgb, var(--color-amber-rule) 28%, transparent)',
+        outline: '1px solid color-mix(in srgb, var(--color-amber-rule) 60%, transparent)',
+        borderRadius: '2px',
+      },
+      '.cm-searchMatch.cm-searchMatch-selected': {
+        backgroundColor: dark
+          ? 'color-mix(in srgb, var(--color-accent) 42%, transparent)'
+          : 'color-mix(in srgb, var(--color-accent) 28%, transparent)',
+        outline: '1px solid var(--color-accent)',
+      },
+      '&.cm-focused .cm-matchingBracket, .cm-matchingBracket': {
+        backgroundColor: dark
+          ? 'color-mix(in srgb, var(--color-selected-ink) 26%, transparent)'
+          : 'color-mix(in srgb, var(--color-selected-ink) 16%, transparent)',
+        outline: '1px solid color-mix(in srgb, var(--color-selected-ink) 45%, transparent)',
+      },
+      '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--color-accent)' },
+      '.cm-panels': {
+        backgroundColor: 'var(--color-panel)',
+        color: 'var(--color-ink)',
+        borderColor: 'var(--color-hairline)',
+      },
+      '.cm-panels.cm-panels-top': {
+        borderBottom: '1px solid var(--color-hairline)',
+      },
+      '.cm-panels.cm-panels-bottom': {
+        borderTop: '1px solid var(--color-hairline)',
+      },
+      '.cm-panel.cm-search': {
+        backgroundColor: 'var(--color-panel)',
+        color: 'var(--color-ink)',
+        padding: '6px 10px',
+        fontFamily: 'var(--font-sans)',
+        fontSize: '12px',
+      },
+      '.cm-panel.cm-search input, .cm-panel.cm-search button, .cm-panel.cm-search label': {
+        fontSize: '12px',
+      },
+      '.cm-panel.cm-search .cm-textfield': {
+        backgroundColor: 'var(--color-paper)',
+        color: 'var(--color-ink)',
+        border: '1px solid var(--color-hairline-strong)',
+        borderRadius: '6px',
+        padding: '3px 8px',
+        outline: 'none',
+      },
+      '.cm-panel.cm-search .cm-textfield:focus': {
+        borderColor: 'var(--color-accent)',
+      },
+      '.cm-panel.cm-search .cm-button': {
+        backgroundImage: 'none',
+        backgroundColor: 'var(--color-paper)',
+        color: 'var(--color-ink-soft)',
+        border: '1px solid var(--color-hairline)',
+        borderRadius: '6px',
+        padding: '2px 8px',
+        cursor: 'pointer',
+      },
+      '.cm-panel.cm-search .cm-button:hover': {
+        borderColor: 'var(--color-hairline-strong)',
+        color: 'var(--color-ink)',
+      },
+      '.cm-panel.cm-search button[name="close"]': {
+        color: 'var(--color-ink-faint)',
+        backgroundColor: 'transparent',
+        border: 'none',
+        borderRadius: '4px',
+        cursor: 'pointer',
+      },
+      '.cm-panel.cm-search button[name="close"]:hover': {
+        color: 'var(--color-ink)',
+      },
+      '.cm-panel.cm-search label': {
+        color: 'var(--color-ink-soft)',
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: '4px',
+      },
+      '.cm-panel.cm-search input[type="checkbox"]': {
+        accentColor: 'var(--color-accent)',
+      },
+    },
+    { dark },
+  );
+}
+
+const KIKI_LIGHT_THEME = makeKikiTheme(false);
+const KIKI_DARK_THEME = makeKikiTheme(true);
+
+function themeExtensionsFor(dark: boolean): Extension {
+  return [
+    syntaxHighlighting(dark ? KIKI_DARK_HIGHLIGHT_STYLE : defaultHighlightStyle, { fallback: true }),
+    dark ? KIKI_DARK_THEME : KIKI_LIGHT_THEME,
+  ];
+}
 
 const LINE_BREAK = /\r\n|\r|\n/g;
 
@@ -201,7 +362,9 @@ export function CodeEditor({
   ariaLabelRef.current = ariaLabel;
   const readOnlyCompartment = useRef(new Compartment());
   const languageCompartment = useRef(new Compartment());
+  const themeCompartment = useRef(new Compartment());
   const languageExtensionRef = useRef<Extension>([]);
+  const darkThemeRef = useRef<boolean>(isDarkTheme());
   // Loaded bytes, and the last string reported to the host (starts equal).
   const externalTextRef = useRef(value);
   const emittedTextRef = useRef(value);
@@ -209,6 +372,7 @@ export function CodeEditor({
 
   const extensionsFor = (text: string): Extension => {
     const kind = uniformLineBreak(text);
+    darkThemeRef.current = isDarkTheme();
     return [
       lineNumbers(),
       highlightActiveLineGutter(),
@@ -218,9 +382,8 @@ export function CodeEditor({
       bracketMatching(),
       search({ top: true }),
       highlightSelectionMatches(),
-      syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
+      themeCompartment.current.of(themeExtensionsFor(darkThemeRef.current)),
       EditorView.lineWrapping,
-      KIKI_THEME,
       kind === undefined ? [] : EditorState.lineSeparator.of(kind),
       languageCompartment.current.of(languageExtensionRef.current),
       readOnlyCompartment.current.of([
@@ -327,6 +490,23 @@ export function CodeEditor({
     view.dispatch({ selection: { anchor, head }, effects: EditorView.scrollIntoView(anchor, { y: 'center' }) });
     view.focus();
   }, [navigation, generation]);
+
+  // React to Light <-> Dark theme flips without rebuilding the editor view.
+  useEffect(() => {
+    const syncTheme = () => {
+      const dark = isDarkTheme();
+      const container = containerRef.current;
+      if (container !== null) {
+        container.dataset['codeEditorTheme'] = dark ? 'dark' : 'light';
+      }
+      const view = viewRef.current;
+      if (view === null || dark === darkThemeRef.current) return;
+      darkThemeRef.current = dark;
+      view.dispatch({ effects: themeCompartment.current.reconfigure(themeExtensionsFor(dark)) });
+    };
+    syncTheme();
+    return onThemeChange(syncTheme);
+  }, [path]);
 
   // Read-only flips without a rebuild.
   useEffect(() => {

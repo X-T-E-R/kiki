@@ -120,6 +120,14 @@ describe('PluginPanelHost document source', () => {
     expect(frame.getAttribute('srcdoc')).toBeNull();
     expect(frame.getAttribute('sandbox')).toBe('allow-scripts');
     expect(frame.getAttribute('sandbox')).not.toContain('allow-same-origin');
+    expect(frame.getAttribute('allow')).toBe('fullscreen');
+    expect(frame.style.colorScheme).toBe('light');
+  });
+
+  it('resolves a server document URL when the client endpoint is a relative path', async () => {
+    connection.client.baseUrl = '/kiki/';
+    const frame = await renderPanel({ html: '<p>panel</p>', url: '/plugin-panel/grant' });
+    expect(frame.getAttribute('src')).toBe(`${window.location.origin}/plugin-panel/grant`);
   });
 
   it.each(['/plugin-panel/grant', 'http://document.kiki-document.localhost:1234/plugin-panel/grant'])('resolves %s for the same-origin web client', async (url) => {

@@ -22,9 +22,10 @@ export interface PreviewAssetImageProps {
   readonly alt: string;
   readonly width?: number;
   readonly height?: number;
+  readonly zoomPercent?: number;
 }
 
-export function PreviewAssetImage({ client, url, alt, width, height }: PreviewAssetImageProps) {
+export function PreviewAssetImage({ client, url, alt, width, height, zoomPercent = 100 }: PreviewAssetImageProps) {
   const { t } = useI18n();
   const [objectUrl, setObjectUrl] = useState<string | undefined>(undefined);
   const [failed, setFailed] = useState(false);
@@ -76,6 +77,7 @@ export function PreviewAssetImage({ client, url, alt, width, height }: PreviewAs
     );
   }
 
+  const zoomScale = Math.min(3, Math.max(0.5, zoomPercent / 100));
   return (
     <img
       src={objectUrl}
@@ -83,7 +85,12 @@ export function PreviewAssetImage({ client, url, alt, width, height }: PreviewAs
       width={width}
       height={height}
       data-preview-asset
-      className="mx-auto h-auto w-full max-w-[900px] rounded-[3px] shadow-[var(--kiki-sheet-shadow)]"
+      style={
+        zoomScale === 1
+          ? undefined
+          : { width: `${Math.round(zoomScale * 100)}%`, maxWidth: `${Math.round(900 * zoomScale)}px` }
+      }
+      className="mx-auto block h-auto w-full max-w-[900px] rounded-[3px] shadow-[var(--kiki-sheet-shadow)]"
     />
   );
 }

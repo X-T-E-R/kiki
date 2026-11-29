@@ -1404,6 +1404,37 @@ body[data-pane-resizing='true'] [data-terminal-panel] {
   font-feature-settings: var(--font-mono--font-feature-settings);
 }
 
+.cm-editor .cm-panels {
+  background-color: var(--color-panel);
+  color: var(--color-ink);
+  border-color: var(--color-hairline);
+}
+
+.cm-editor .cm-panel.cm-search .cm-textfield {
+  background-color: var(--color-paper);
+  color: var(--color-ink);
+  border-color: var(--color-hairline-strong);
+}
+
+.cm-editor .cm-panel.cm-search .cm-button {
+  background-image: none;
+  background-color: var(--color-paper);
+  color: var(--color-ink-soft);
+  border-color: var(--color-hairline);
+}
+
+.cm-editor .cm-panel.cm-search .cm-button:hover {
+  border-color: var(--color-hairline-strong);
+  color: var(--color-ink);
+}
+
+/* Light transparency checkerboard plate for inspecting transparent PNG/SVG artwork. */
+.kiki-image-checkerboard {
+  background-color: #f8f7f4;
+  background-image: conic-gradient(#e4e0d7 90deg, #f8f7f4 90deg 180deg, #e4e0d7 180deg 270deg, #f8f7f4 270deg);
+  background-size: 16px 16px;
+}
+
 .conversation-middle {
   position: relative;
   display: flex;

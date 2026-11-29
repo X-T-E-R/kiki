@@ -118,7 +118,7 @@ export function PreviewWebView({
         onClick={() => { void openExternalUrl(host, url, t('common.popupBlocked')); }}
         className={
           compact
-            ? iconButtonClass
+            ? `${iconButtonClass} border border-hairline bg-paper text-ink hover:border-accent hover:text-accent`
             : 'shrink-0 inline-flex items-center gap-1 rounded-full border border-hairline bg-paper px-2.5 py-0.5 text-[11px] font-normal text-ink transition-colors hover:border-accent hover:text-accent focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink'
         }
       >
@@ -169,6 +169,7 @@ export function PreviewWebView({
           entries={[
             { key: 'web-hint', label: t('preview.webHint'), disabled: true, run: () => {} },
             { separator: true },
+            { key: 'open-external', label: t('message.openInBrowser'), run: () => openExternalUrl(host, url, t('common.popupBlocked')) },
             { key: 'copy-url', label: t('preview.copyUrl'), run: () => copyTextToClipboard(url) },
             { key: 'reload', label: t('preview.reloadFile'), run: reload },
           ]}
@@ -206,7 +207,7 @@ export function PreviewWebView({
           </div>
         </div>
       ) : (
-        <div className="relative flex min-h-0 flex-1 flex-col bg-paper">
+        <div className="relative flex min-h-0 flex-1 flex-col bg-white">
           {frameState === 'loading' ? (
             <div className="pointer-events-none absolute inset-x-0 top-0 z-10 bg-paper/90" data-web-loading>
               <DelayedReadingNotice active />
@@ -220,8 +221,11 @@ export function PreviewWebView({
             onLoad={() => { setFrameState('ready'); }}
             onError={() => { setFrameState('failed'); }}
             sandbox={sandbox}
+            allow="fullscreen"
+            allowFullScreen
             referrerPolicy="no-referrer"
-            className="min-h-0 min-w-0 flex-1 border-0 bg-paper"
+            style={{ colorScheme: 'light' }}
+            className="min-h-0 min-w-0 flex-1 border-0 bg-white"
           />
         </div>
       )}

@@ -9,7 +9,7 @@
  * through this home's Work setup, not a second install flow.
  */
 
-import { useEffect, useMemo, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 
 import type { DocumentPreviewResponse } from '@kiki/protocol';
 import { basenameOf } from '@kiki/session-core/composer/media';
@@ -26,7 +26,11 @@ import { RendererInstall } from './RendererInstall';
 import { PdfPageView } from './PdfPageView';
 import { PreviewHeaderActionsPortal, usePreviewHeaderSlot } from './PreviewHeaderSlot';
 import { HeaderFileActions } from './ResourceHeader';
-import { INK_BUTTON_CLASS } from './shared';
+import { ChangedOnDiskStrip, INK_BUTTON_CLASS } from './shared';
+
+const DOC_ZOOM_MIN = 50;
+const DOC_ZOOM_MAX = 300;
+const DOC_ZOOM_STEPS = [50, 75, 100, 125, 150, 200, 250, 300] as const;
 
 export type DocumentTabSource =
   | { readonly kind: 'workspace'; readonly path: string; readonly runtimeId?: string }
@@ -59,6 +63,7 @@ export interface DocumentTabViewProps {
   readonly headerSubtitle?: ReactNode;
   readonly headerActions?: ReactNode;
   readonly onReadStateChange?: (status: 'loading' | 'ready' | 'failed') => void;
+  readonly fileWriteEpoch?: number;
   readonly externalReloadNonce?: number;
   /** False while the tab is hidden. An in-flight render is cancelled; a finished page stays. */
   readonly active?: boolean;
@@ -134,6 +139,63 @@ function PageControl({ controller, response }: { controller: DocumentPreviewCont
   );
 }
 
+function DocumentZoomControl({
+  zoomPercent,
+  onZoomChange,
+}: {
+  readonly zoomPercent: number;
+  readonly onZoomChange: (next: number) => void;
+}) {
+  const { t } = useI18n();
+  const stepZoom = (direction: 1 | -1) => {
+    const next = direction === 1
+      ? DOC_ZOOM_STEPS.find((step) => step > zoomPercent) ?? DOC_ZOOM_MAX
+      : DOC_ZOOM_STEPS.toReversed().find((step) => step < zoomPercent) ?? DOC_ZOOM_MIN;
+    onZoomChange(next);
+  };
+  return (
+    <span
+      role="group"
+      aria-label={t('preview.zoomGroup')}
+      data-document-zoom-group
+      className="flex shrink-0 items-center gap-0.5 rounded-md bg-ink/[0.05] p-0.5 text-[11px]"
+    >
+      <button
+        type="button"
+        aria-label={t('media.zoomOut')}
+        title={t('media.zoomOut')}
+        data-document-zoom-out
+        disabled={zoomPercent <= DOC_ZOOM_MIN}
+        onClick={() => { stepZoom(-1); }}
+        className="flex h-5 w-5 items-center justify-center rounded-[4px] text-ink-faint transition-colors hover:text-ink disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink"
+      >
+        <Icon name="dash" size={12} />
+      </button>
+      <button
+        type="button"
+        aria-label={t('preview.zoomFit')}
+        title={t('preview.zoomFit')}
+        data-document-zoom-reset
+        onClick={() => { onZoomChange(100); }}
+        className="min-w-[2.75rem] rounded-[4px] px-1 py-0.5 text-center font-mono text-[11px] text-ink-soft transition-colors hover:bg-paper hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink"
+      >
+        {zoomPercent}%
+      </button>
+      <button
+        type="button"
+        aria-label={t('media.zoomIn')}
+        title={t('media.zoomIn')}
+        data-document-zoom-in
+        disabled={zoomPercent >= DOC_ZOOM_MAX}
+        onClick={() => { stepZoom(1); }}
+        className="flex h-5 w-5 items-center justify-center rounded-[4px] text-ink-faint transition-colors hover:text-ink disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink"
+      >
+        <Icon name="plus" size={12} />
+      </button>
+    </span>
+  );
+}
+
 export function DocumentTabView({
   source,
   sessionId,
@@ -145,6 +207,7 @@ export function DocumentTabView({
   headerSubtitle,
   headerActions,
   onReadStateChange,
+  fileWriteEpoch = 0,
   externalReloadNonce,
   active = true,
 }: DocumentTabViewProps) {
@@ -163,14 +226,62 @@ export function DocumentTabView({
       ? documentSourceFor({ path: source.path, runtimeId: source.runtimeId })
       : documentSourceFor({ fileId: source.fileId, name: source.name, mediaType: source.mediaType })
   ), [source]);
+  const sourceIdentityKey = useMemo(
+    () => JSON.stringify({ sessionId: sessionId ?? null, source: documentSource }),
+    [sessionId, documentSource],
+  );
   const controller = useDocumentPreview(client, sessionId, documentSource, {}, active);
   const { state, retry } = controller;
+  const [zoomPercent, setZoomPercent] = useState(100);
+  const [changedOnDisk, setChangedOnDisk] = useState(false);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+
+  const handleReload = useCallback(() => {
+    setChangedOnDisk(false);
+    retry();
+  }, [retry]);
+
   useEffect(() => {
-    if (externalReloadNonce !== undefined && externalReloadNonce > 0) retry();
-  }, [externalReloadNonce, retry]);
+    setZoomPercent(100);
+    setChangedOnDisk(false);
+  }, [sourceIdentityKey]);
+
+  const prevWriteEpochRef = useRef(fileWriteEpoch);
+  useEffect(() => {
+    prevWriteEpochRef.current = fileWriteEpoch;
+  }, [sourceIdentityKey]);
+  useEffect(() => {
+    if (source.kind !== 'workspace') return;
+    if (fileWriteEpoch !== prevWriteEpochRef.current) {
+      prevWriteEpochRef.current = fileWriteEpoch;
+      setChangedOnDisk(true);
+    }
+  }, [fileWriteEpoch, source.kind]);
+
+  useEffect(() => {
+    if (externalReloadNonce !== undefined && externalReloadNonce > 0) handleReload();
+  }, [externalReloadNonce, handleReload]);
   useEffect(() => {
     onReadStateChange?.(state.kind);
   }, [state.kind, onReadStateChange]);
+
+  const isRenderedReady = state.kind === 'ready' && state.response.kind === 'ready';
+  useEffect(() => {
+    const container = scrollContainerRef.current;
+    if (container === null || !isRenderedReady) return undefined;
+    const onWheel = (event: WheelEvent) => {
+      if ((!event.ctrlKey && !event.metaKey) || event.deltaY === 0) return;
+      event.preventDefault();
+      const factor = Math.exp(-Math.max(-240, Math.min(240, event.deltaY)) * 0.0025);
+      setZoomPercent((current) => {
+        const raw = Math.round(current * factor);
+        const stepped = raw === current ? current + (event.deltaY < 0 ? 5 : -5) : raw;
+        return Math.min(DOC_ZOOM_MAX, Math.max(DOC_ZOOM_MIN, stepped));
+      });
+    };
+    container.addEventListener('wheel', onWheel, { passive: false });
+    return () => { container.removeEventListener('wheel', onWheel); };
+  }, [isRenderedReady]);
   // The caption names what the user recognises. A session attachment's
   // file id is an internal handle, never something to put in front of them.
   const name = source.kind === 'workspace'
@@ -181,9 +292,13 @@ export function DocumentTabView({
   const readyNav = state.kind === 'ready' && state.response.kind === 'ready'
     ? <PageControl controller={controller} response={state.response} />
     : null;
+  const zoomControls = isRenderedReady && !phoneMode
+    ? <DocumentZoomControl zoomPercent={zoomPercent} onZoomChange={setZoomPercent} />
+    : null;
   const docActions = (
     <>
       {!compact ? readyNav : null}
+      {!compact ? zoomControls : null}
       {wide && state.kind === 'ready' && state.response.kind === 'text' ? (
         <span className="shrink-0 rounded-[3px] bg-hairline/60 px-1.5 py-0.5 text-[10.5px] font-normal text-ink-soft" data-preview-fidelity="source">
           {t('preview.fidelitySource')}
@@ -197,7 +312,7 @@ export function DocumentTabView({
           workspaceRoot={workspaceRoot}
           canDownload={state.kind === 'ready' && onDownload !== undefined}
           readFailed={state.kind === 'failed'}
-          onReload={retry}
+          onReload={handleReload}
           widthTier={headerSlot.widthTier}
         />
       ) : (
@@ -229,22 +344,31 @@ export function DocumentTabView({
       <PreviewHeaderActionsPortal active={active}>
         {docActions}
       </PreviewHeaderActionsPortal>
-      {compact && readyNav !== null ? (
-        <div className="flex h-9 shrink-0 items-center justify-center border-b border-hairline px-3">
+      {compact && (readyNav !== null || zoomControls !== null) ? (
+        <div className="flex h-9 shrink-0 items-center justify-center gap-2 border-b border-hairline px-3">
           {readyNav}
+          {zoomControls}
         </div>
       ) : null}
     </>
   ) : (
-    <div data-preview-secondary-bar className={CAPTION}>
-      <div className="min-w-0 flex-1">
-        <span className="block truncate font-mono text-[11px] text-ink-faint" title={path}>
-          {compact ? name : path}
-        </span>
-        {headerSubtitle}
+    <>
+      <div data-preview-secondary-bar className={CAPTION}>
+        <div className="min-w-0 flex-1">
+          <span className="block truncate font-mono text-[11px] text-ink-faint" title={path}>
+            {compact ? name : path}
+          </span>
+          {headerSubtitle}
+        </div>
+        {docActions}
       </div>
-      {docActions}
-    </div>
+      {compact && (readyNav !== null || zoomControls !== null) ? (
+        <div className="flex h-9 shrink-0 items-center justify-center gap-2 border-b border-hairline px-3">
+          {readyNav}
+          {zoomControls}
+        </div>
+      ) : null}
+    </>
   );
 
   if (state.kind === 'loading') {
@@ -303,24 +427,28 @@ export function DocumentTabView({
       return (
         <>
           {header}
+          {changedOnDisk ? <ChangedOnDiskStrip onReload={handleReload} /> : null}
           <div
+            ref={scrollContainerRef}
             className="min-h-0 flex-1 overflow-auto bg-canvas px-4 py-5 [scrollbar-gutter:stable]"
             data-preview-document
             data-fidelity={response.fidelity}
             data-format={response.format}
             data-renderer="browser-pdf"
             data-source={response.source.kind}
+            data-zoom-percent={zoomPercent}
           >
             <PdfPageView
               client={client}
               assetUrl={asset.url}
-              sourceKey={JSON.stringify({ sessionId: sessionId ?? null, source: documentSource })}
+              sourceKey={`${sourceIdentityKey}\u0000${controller.revision}`}
               page={page}
               name={name}
               documentDirectory={pdfDirectory}
+              zoomPercent={zoomPercent}
               onPageCount={controller.setNumPages}
               onNavigatePage={(nextPage) => { controller.goTo({ page: nextPage }); }}
-              onRetry={controller.retry}
+              onRetry={handleReload}
             />
           </div>
         </>
@@ -329,7 +457,16 @@ export function DocumentTabView({
     return (
       <>
         {header}
-        <div className="min-h-0 flex-1 overflow-auto bg-canvas px-4 py-5" data-preview-document data-fidelity={response.fidelity} data-format={response.format} data-renderer={response.renderer}>
+        {changedOnDisk ? <ChangedOnDiskStrip onReload={handleReload} /> : null}
+        <div
+          ref={scrollContainerRef}
+          className="min-h-0 flex-1 overflow-auto bg-canvas px-4 py-5"
+          data-preview-document
+          data-fidelity={response.fidelity}
+          data-format={response.format}
+          data-renderer={response.renderer}
+          data-zoom-percent={zoomPercent}
+        >
           {response.assets.map((asset) => (
             <PreviewAssetImage
               key={asset.asset_id}
@@ -338,6 +475,7 @@ export function DocumentTabView({
               alt={t('preview.pageAlt', { name, page: response.navigation.kind === 'page' ? String(response.navigation.page) : '' })}
               width={asset.width}
               height={asset.height}
+              zoomPercent={zoomPercent}
             />
           ))}
         </div>
