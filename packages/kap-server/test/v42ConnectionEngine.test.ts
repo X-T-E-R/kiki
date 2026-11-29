@@ -120,7 +120,7 @@ describe('v42 connection engine and cross-machine stall regressions', () => {
   });
 
   it('deduplicates canonical (homeId, hostId) on ensurePeerBridgeTarget, storeGui, and startup reconcileDuplicates', async () => {
-    const home = await mkdtemp(join(tmpdir(), 'kiki-v42-dedup-'));
+    const home = await mkdtemp(join(tmpdir(), 'kiki-conn-dedup-'));
     homes.push(home);
     const manager = new RemoteConnectionManager(home, makeIdentity('local'));
     cleanups.push(() => manager.close());
@@ -200,7 +200,7 @@ describe('v42 connection engine and cross-machine stall regressions', () => {
   });
 
   it('heals endpoints on reverse peer_socket attach and falls back GUI forward over reverse peer_socket when direct HTTPS fails', async () => {
-    const home = await mkdtemp(join(tmpdir(), 'kiki-v42-reverse-gui-'));
+    const home = await mkdtemp(join(tmpdir(), 'kiki-conn-reverse-gui-'));
     homes.push(home);
     const manager = new RemoteConnectionManager(home, makeIdentity('win'));
     cleanups.push(() => manager.close());
@@ -299,7 +299,7 @@ describe('v42 connection engine and cross-machine stall regressions', () => {
   });
 
   it('enforces v42 SwitchHysteresis, transport classification, wire compression, and reused-socket TimeoutError retry', async () => {
-    expect(classifyEndpointTransport('https://100.94.23.86:19918')).toBe('tailscale');
+    expect(classifyEndpointTransport('https://100.64.0.42:19918')).toBe('tailscale');
     expect(classifyEndpointTransport('https://192.168.1.20:19918')).toBe('lan');
     expect(classifyEndpointTransport('https://macbook.local:19918')).toBe('lan');
     expect(classifyEndpointTransport('wss://relay.example.test/tunnel', 'relay')).toBe('relay');
@@ -311,7 +311,7 @@ describe('v42 connection engine and cross-machine stall regressions', () => {
     expect(shouldSwitchPeerRoute(100, 70, 2, false)).toBe(true);
     expect(shouldSwitchPeerRoute(100, 70, 1, true)).toBe(true);
 
-    const home = await mkdtemp(join(tmpdir(), 'kiki-v42-tls-'));
+    const home = await mkdtemp(join(tmpdir(), 'kiki-conn-tls-'));
     homes.push(home);
     const tls = await loadPeerTlsIdentity(home);
     const fp = spkiFingerprint(new X509Certificate(tls.cert).publicKey);
@@ -386,7 +386,7 @@ describe('v42 connection engine and cross-machine stall regressions', () => {
   });
 
   it('calibrates degraded RTT >= 1000ms, reconnecting jitter ladder, bootEpoch eviction, and maps broker timeouts to 504/502', async () => {
-    const home = await mkdtemp(join(tmpdir(), 'kiki-v42-dpd-'));
+    const home = await mkdtemp(join(tmpdir(), 'kiki-conn-dpd-'));
     homes.push(home);
     const tls = await loadPeerTlsIdentity(home);
     const targetIdentity = makeIdentity('dpd-target');
@@ -568,7 +568,7 @@ describe('v42 connection engine and cross-machine stall regressions', () => {
   });
 
   it('advertises directEndpoints and bootEpoch on authenticated handshake and space-summary while omitting them unauthenticated', async () => {
-    const home = await mkdtemp(join(tmpdir(), 'kiki-v42-routes-'));
+    const home = await mkdtemp(join(tmpdir(), 'kiki-conn-routes-'));
     homes.push(home);
     const server = await startServer({
       homeDir: home,
@@ -658,7 +658,7 @@ describe('v42 connection engine and cross-machine stall regressions', () => {
   });
 
   it('keeps distinct ssh transport records separate during reconcileDuplicates while still merging direct+peer_socket duplicates', async () => {
-    const home = await mkdtemp(join(tmpdir(), 'kiki-v42-ssh-distinct-'));
+    const home = await mkdtemp(join(tmpdir(), 'kiki-conn-ssh-distinct-'));
     homes.push(home);
     const manager = new RemoteConnectionManager(home, TEST_HOST_IDENTITY);
     await manager.ready();
