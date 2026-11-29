@@ -151,15 +151,8 @@ function LeafGlyph({ className }: { readonly className?: string }) {
 
 export function MemoryPage({ workspaceOptions, workspacesLoading, onNavigate, onToggleSidebar }: MemoryPageProps) {
   const { t, locale } = useI18n();
-  const { client } = useConnection();
+  const { client, scopeId } = useConnection();
   const queryClient = useQueryClient();
-  // Observe App's directory query without starting a second request. Its error
-  // and refetch remain available even though the route only passes isPending.
-  const workspaceDirectory = useQuery({
-    queryKey: ['workspaces', 'catalog'],
-    queryFn: () => client.listWorkspaceCatalog(),
-    enabled: false,
-  });
   const [emptyKind, setEmptyKind] = useState<{ search: string; kind: 'workspace' | 'persona' }>();
   // Exactly one scope at a time: persona wins over workspace when a deep link
   // carries both. The kind buttons and object pickers are mutually exclusive —
@@ -178,7 +171,27 @@ export function MemoryPage({ workspaceOptions, workspacesLoading, onNavigate, on
   const hasPersonaScope = personaParam !== undefined && (personasQuery.isPending || personasQuery.isError || persona !== undefined);
   const rawWorkspace = params.get('workspace');
   const normalizedWorkspaceParam = rawWorkspace && rawWorkspace.trim() !== '' ? rawWorkspace : undefined;
-  const scope = normalizedWorkspaceParam !== undefined && (workspacesLoading || workspaceDirectory.isError || workspaceOptions.some((workspace) => workspace.id === normalizedWorkspaceParam))
+  const isPlaceScope = typeof scopeId === 'string' && (scopeId.startsWith('local:') || scopeId.startsWith('remote:'));
+  const shouldFetchPlaceCatalog =
+    isPlaceScope &&
+    normalizedWorkspaceParam !== undefined &&
+    workspaceOptions.length === 0 &&
+    !workspacesLoading;
+  // Observe App's directory query without starting a second request on root
+  // routes. Inside `<PlaceClientProvider>` (`/p/:id/memory` or `/h/:id/memory`),
+  // hydrate the place's workspace catalog if a `?workspace=` deep link arrives
+  // before `activePlaceWorkspaces` has populated.
+  const workspaceDirectory = useQuery({
+    queryKey: isPlaceScope ? ['workspaces', 'catalog', scopeId] : ['workspaces', 'catalog'],
+    queryFn: () => client.listWorkspaceCatalog(),
+    enabled: shouldFetchPlaceCatalog,
+  });
+  const effectiveWorkspaceOptions = workspaceOptions.length > 0
+    ? workspaceOptions
+    : (workspaceDirectory.data?.items ?? []);
+  const effectiveWorkspacesLoading =
+    Boolean(workspacesLoading) || (shouldFetchPlaceCatalog && workspaceDirectory.isPending);
+  const scope = normalizedWorkspaceParam !== undefined && (effectiveWorkspacesLoading || workspaceDirectory.isError || effectiveWorkspaceOptions.some((workspace) => workspace.id === normalizedWorkspaceParam))
     ? normalizedWorkspaceParam : undefined;
   const mode = hasPersonaScope ? 'persona' : scope !== undefined ? 'workspace'
     : emptyKind?.search === params.toString() ? emptyKind.kind : 'global';
@@ -223,8 +236,8 @@ export function MemoryPage({ workspaceOptions, workspacesLoading, onNavigate, on
   const authority = useMemoryAuthorityQuery();
   const memorySources = useMemorySources({
     workspaceId: effectiveScope,
-    workspaces: workspaceOptions,
-    workspacesLoading,
+    workspaces: effectiveWorkspaceOptions,
+    workspacesLoading: effectiveWorkspacesLoading,
     workspacesError: workspaceDirectory.error,
     persona,
     settings,
@@ -232,7 +245,7 @@ export function MemoryPage({ workspaceOptions, workspacesLoading, onNavigate, on
   const resolvedPersonaScope = memorySources.effectiveWorkspaceId;
   const target = memoryTargetOf(resolvedPersonaScope, persona?.id);
   const missingObject = (mode === 'workspace' && scope === undefined) || (mode === 'persona' && persona === undefined);
-  const objectLoading = mode === 'workspace' ? workspacesLoading : mode === 'persona' && personasQuery.isPending;
+  const objectLoading = mode === 'workspace' ? effectiveWorkspacesLoading : mode === 'persona' && personasQuery.isPending;
   const scopeError = (mode === 'persona' ? personasQuery.error : null)
     ?? (mode === 'workspace' && missingObject ? workspaceDirectory.error : null)
     ?? memorySources.error;
@@ -241,13 +254,13 @@ export function MemoryPage({ workspaceOptions, workspacesLoading, onNavigate, on
   const botHomeId = memorySources.botWorkspaceId;
   const shardOptions = [
     { value: '', label: t('memory.shard.longterm') },
-    ...workspaceOptions.map((workspace) => ({ value: workspace.id, label: workspace.name, hint: workspace.root, keywords: workspace.id })),
-    ...(botHomeId !== undefined && !workspaceOptions.some((workspace) => workspace.id === botHomeId)
+    ...effectiveWorkspaceOptions.map((workspace) => ({ value: workspace.id, label: workspace.name, hint: workspace.root, keywords: workspace.id })),
+    ...(botHomeId !== undefined && !effectiveWorkspaceOptions.some((workspace) => workspace.id === botHomeId)
       ? [{ value: botHomeId, label: t('memory.source.botHome'), hint: memorySources.personaSnapshot?.definition.homeWorkspace ?? '', keywords: botHomeId }]
       : []),
   ];
   const globalEnabled = settings?.enabled === true;
-  const workspaceOverride = scope === undefined ? null : settings?.workspaces[scope] ?? null;
+  const workspaceOverride = scope === undefined ? null : settings?.workspaces?.[scope] ?? null;
   const scopeEnabled = scope === undefined ? globalEnabled : globalEnabled && workspaceOverride !== false;
 
   const applySettings = (next: MemorySettings) => {
@@ -359,6 +372,19 @@ export function MemoryPage({ workspaceOptions, workspacesLoading, onNavigate, on
               <div role="group" aria-label={t('memory.scope.aria')} data-anchor="memory-scope" data-memory-scope-kind={mode} className="flex min-w-0 items-center gap-1">
                 <button
                   type="button"
+                  data-memory-kind="workspace"
+                  aria-pressed={mode === 'workspace'}
+                  onClick={() => { if (mode !== 'workspace') patchParams(effectiveWorkspaceOptions.find((workspace) => workspace.id === scope)?.id ?? effectiveWorkspaceOptions[0]?.id, undefined, 'workspace'); }}
+                  className={`-mb-px inline-flex min-h-9 shrink-0 items-center border-b-2 px-3 py-1.5 text-[13px] leading-5 transition-colors outline-none focus-visible:ring-2 focus-visible:ring-selected-ink/40 disabled:cursor-not-allowed disabled:opacity-60 pointer-coarse:min-h-11 ${
+                    mode === 'workspace'
+                      ? 'border-ink font-normal text-ink'
+                      : 'border-transparent text-ink-soft hover:border-hairline-strong hover:text-ink'
+                  }`}
+                >
+                  {t('memory.scope.workspace')}
+                </button>
+                <button
+                  type="button"
                   data-memory-kind="global"
                   aria-pressed={mode === 'global'}
                   onClick={() => { patchParams(undefined, undefined); }}
@@ -369,19 +395,6 @@ export function MemoryPage({ workspaceOptions, workspacesLoading, onNavigate, on
                   }`}
                 >
                   {t('memory.scope.global')}
-                </button>
-                <button
-                  type="button"
-                  data-memory-kind="workspace"
-                  aria-pressed={mode === 'workspace'}
-                  onClick={() => { if (mode !== 'workspace') patchParams(workspaceOptions.find((workspace) => workspace.id === scope)?.id ?? workspaceOptions[0]?.id, undefined, 'workspace'); }}
-                  className={`-mb-px inline-flex min-h-9 shrink-0 items-center border-b-2 px-3 py-1.5 text-[13px] leading-5 transition-colors outline-none focus-visible:ring-2 focus-visible:ring-selected-ink/40 disabled:cursor-not-allowed disabled:opacity-60 pointer-coarse:min-h-11 ${
-                    mode === 'workspace'
-                      ? 'border-ink font-normal text-ink'
-                      : 'border-transparent text-ink-soft hover:border-hairline-strong hover:text-ink'
-                  }`}
-                >
-                  {t('memory.scope.workspace')}
                 </button>
                 <button
                   type="button"
@@ -403,10 +416,10 @@ export function MemoryPage({ workspaceOptions, workspacesLoading, onNavigate, on
                     <SearchableSelect
                       id="memory-workspace-picker"
                       ariaLabel={t('memory.workspace.aria')}
-                      options={workspaceOptions.map((workspace) => ({ value: workspace.id, label: workspace.name, hint: workspace.root, keywords: workspace.id }))}
+                      options={effectiveWorkspaceOptions.map((workspace) => ({ value: workspace.id, label: workspace.name, hint: workspace.root, keywords: workspace.id }))}
                       value={memorySources.effectiveWorkspaceId ?? ''}
-                      disabled={workspaceOptions.length === 0}
-                      triggerLabel={memorySources.rangeError !== null || (missingObject && workspaceDirectory.isError) ? t('memory.loadFailed') : memorySources.rangeLoading || (missingObject && workspacesLoading) ? t('memory.workspace.loading') : workspaceOptions.length === 0 ? t('memory.workspace.empty') : undefined}
+                      disabled={effectiveWorkspaceOptions.length === 0}
+                      triggerLabel={memorySources.rangeError !== null || (missingObject && workspaceDirectory.isError) ? t('memory.loadFailed') : memorySources.rangeLoading || (missingObject && effectiveWorkspacesLoading) ? t('memory.workspace.loading') : effectiveWorkspaceOptions.length === 0 ? t('memory.workspace.empty') : undefined}
                       onChange={(next) => { patchParams(next, undefined); }}
                       emptyText={t('memory.workspace.aria')}
                       searchPlaceholder={t('memory.workspace.search')}

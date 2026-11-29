@@ -1788,7 +1788,7 @@ function NormalApp() {
               element={
                 <MemoryPage
                   workspaceOptions={activePlaceWorkspaces}
-                  workspacesLoading={false}
+                  workspacesLoading={activePlaceSource === undefined && multiSpace.remoteLoading}
                   onNavigate={navigateInActivePlace}
                   onToggleSidebar={() => { setSidebarOpen((value) => !value); }}
                 />
@@ -1881,7 +1881,7 @@ function NormalApp() {
               element={
                 <MemoryPage
                   workspaceOptions={activePlaceWorkspaces}
-                  workspacesLoading={false}
+                  workspacesLoading={activePlaceSource === undefined && multiSpace.spacesLoading}
                   onNavigate={navigateInActivePlace}
                   onToggleSidebar={() => { setSidebarOpen((value) => !value); }}
                 />
@@ -2053,6 +2053,15 @@ function NormalApp() {
         <QuickSwitcher
           sessions={sessions}
           workspaces={workspaceOptions}
+          activeWorkspaceId={
+            activePlaceRoute !== undefined
+              ? (activePlaceSessions.find((session) => session.id === activeSessionId)?.workspace_id
+                  ?? activePlaceSessions.find((session) => session.archived !== true)?.workspace_id
+                  ?? activePlaceWorkspaces[0]?.id)
+              : (sessions.find((session) => session.id === activeSessionId)?.workspace_id
+                  ?? sessions.find((session) => session.archived !== true)?.workspace_id
+                  ?? workspaceOptions[0]?.id)
+          }
           initialQuery={switcherQuery}
           onClose={() => { setQuickSwitcherOpen(false); setSwitcherQuery(undefined); }}
         />

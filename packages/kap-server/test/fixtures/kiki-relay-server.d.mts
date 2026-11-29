@@ -9,6 +9,8 @@ export interface StartKikiRelayServerOptions {
   readonly basePath?: string;
   readonly publicUrl?: string;
   readonly label?: string;
+  readonly nodeId?: string;
+  readonly region?: string;
   readonly hostToken?: string;
   readonly secret?: string;
   readonly verifyUrl?: string;

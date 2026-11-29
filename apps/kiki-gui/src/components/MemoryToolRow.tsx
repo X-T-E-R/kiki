@@ -17,6 +17,7 @@
  */
 
 import { useState } from 'react';
+import { useLocation } from 'react-router-dom';
 
 import { errorText } from '@kiki/session-core/i18n';
 import { isMemoryToolName } from '@kiki/session-core/session';
@@ -24,6 +25,7 @@ import type { ToolBlock } from '@kiki/session-core/session';
 
 import { useI18n } from '../i18n';
 import { ApiError, MEMORY_REVISION_CONFLICT, type MemoryTarget } from '../lib/client';
+import { parsePlaceRoute } from '../lib/placeRoutes';
 import { pushToast } from '../lib/toasts';
 import { useOptionalConnection } from '../state/connection';
 import { DisclosureChevron, Icon } from './icons';
@@ -68,6 +70,7 @@ function resultSummary(output: unknown, name: string | undefined): { readonly te
 export function MemoryToolRow({ block, agentId = 'main' }: { readonly block: ToolBlock; readonly agentId?: string }) {
   const { t, tp, locale } = useI18n();
   const navigate = useGuardedNavigate();
+  const location = useLocation();
   const connection = useOptionalConnection();
   const sessionId = useMediaPreview()?.sessionId;
   const [expanded, setExpanded] = useState(false);
@@ -136,7 +139,8 @@ export function MemoryToolRow({ block, agentId = 'main' }: { readonly block: Too
         if (target.personaId !== undefined) params.set('persona', target.personaId);
         if (write.outcome === 'pending') params.set('tab', 'inbox');
         if (write.status === 'archived' || write.status === 'superseded') params.set('inactive', 'true');
-        void navigate(`/memory?${params}`);
+        const placePrefix = parsePlaceRoute(location.pathname)?.prefix ?? '';
+        void navigate(`${placePrefix}/memory?${params}`);
       })
       .catch((error: unknown) => { pushToast({ tone: 'error', text: t('memory.actionFailed', { detail: errorText(locale, error) }) }); });
   };

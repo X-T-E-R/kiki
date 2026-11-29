@@ -397,11 +397,13 @@ interface SpaceTileButtonProps {
   readonly tooltipPrimary: string;
   readonly tooltipSecondary?: string;
   readonly shortcut?: string;
-  readonly badgeText: string;
+  readonly badgeText?: string;
+  readonly icon?: IconName;
   readonly monospace?: boolean;
   readonly colorHex?: string;
   readonly dotState?: SpaceDotState;
   readonly dataAttr: string;
+  readonly extraHook?: Record<string, string>;
   readonly onClick: () => void;
   readonly onContextMenu?: (event: ReactMouseEvent<HTMLButtonElement>) => void;
 }
@@ -413,10 +415,12 @@ function SpaceTileButton({
   tooltipSecondary,
   shortcut,
   badgeText,
+  icon,
   monospace = false,
   colorHex,
   dotState = 'none',
   dataAttr,
+  extraHook,
   onClick,
   onContextMenu,
 }: SpaceTileButtonProps) {
@@ -437,6 +441,7 @@ function SpaceTileButton({
       >
         <button
           type="button"
+          {...extraHook}
           data-rail-space={dataAttr}
           data-rail-space-dot={dotState !== 'none' ? dotState : undefined}
           aria-current={active ? 'page' : undefined}
@@ -453,7 +458,11 @@ function SpaceTileButton({
                 : 'rounded-[14px] bg-ink/[0.045] font-normal text-ink-soft hover:rounded-[10px] hover:bg-ink/[0.08] hover:text-ink'
           }`}
         >
-          <span className="truncate">{badgeText}</span>
+          {icon !== undefined ? (
+            <Icon name={icon} size={16} />
+          ) : (
+            <span className="truncate">{badgeText}</span>
+          )}
           {colorHex !== undefined ? (
             <span
               aria-hidden
@@ -1346,28 +1355,6 @@ export function AppRail({
             }}
           />
           <RailIconButton
-            active={isAllConversationsActive}
-            ariaLabel={t('sidebar.space.allSpaces')}
-            tooltipPrimary={t('sidebar.space.allSpaces')}
-            tooltipSecondary={
-              runningSessionsCount > 0
-                ? t('spaces.hub.pulseRunning', { count: runningSessionsCount })
-                : undefined
-            }
-            shortcut={desktop ? formatRailShortcut(1, macKeys) : undefined}
-            icon="layoutGrid"
-            scopeStyle
-            hook={{ 'data-rail-all-conversations': '' }}
-            dotTone={
-              !isAllConversationsActive && inboxUrgentCount > 0
-                ? 'attention'
-                : !isAllConversationsActive && unreadCount > 0
-                  ? 'ink'
-                  : 'none'
-            }
-            onClick={selectAllConversations}
-          />
-          <RailIconButton
             active={isAggInboxActive}
             ariaLabel={`${t('sidebar.space.allSpaces')} · ${t('sidebar.mode.inbox')}`}
             tooltipPrimary={t('sidebar.mode.inbox')}
@@ -1410,6 +1397,28 @@ export function AppRail({
           data-rail-spaces
           className="flex min-h-0 w-full flex-1 flex-col items-center gap-1.5 overflow-y-auto py-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         >
+          <SpaceTileButton
+            active={isAllConversationsActive}
+            ariaLabel={t('sidebar.space.allSpaces')}
+            tooltipPrimary={t('sidebar.space.allSpaces')}
+            tooltipSecondary={
+              runningSessionsCount > 0
+                ? t('spaces.hub.pulseRunning', { count: runningSessionsCount })
+                : undefined
+            }
+            shortcut={desktop ? formatRailShortcut(1, macKeys) : undefined}
+            icon="layoutGrid"
+            dotState={
+              !isAllConversationsActive && inboxUrgentCount > 0
+                ? 'needs-you'
+                : !isAllConversationsActive && unreadCount > 0
+                  ? 'working'
+                  : 'none'
+            }
+            dataAttr="all"
+            extraHook={{ 'data-rail-all-conversations': '' }}
+            onClick={selectAllConversations}
+          />
           <SpaceTileButton
             active={isMainSpaceActive}
             ariaLabel={mainSpaceTitle}

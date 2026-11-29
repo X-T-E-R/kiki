@@ -117,7 +117,7 @@ import {
   type SpaceListItem,
 } from '../lib/spaces';
 import { clampOverlayPosition } from '../lib/overlayPosition';
-import { parsePlaceRoute, placeHrefForSpaceKey, stripPlacePrefix } from '../lib/placeRoutes';
+import { parsePlaceRoute, placeHrefForSpaceKey, scopedRoute, stripPlacePrefix } from '../lib/placeRoutes';
 import {
   dedupeCanonicalGuiConnections,
   isRemoteReachableState,
@@ -459,13 +459,16 @@ function navItemLabel(key: NavKey, t: ReturnType<typeof useI18n>['t']): string {
   return t(`nav.${key}`);
 }
 
-const WORKSPACE_SCOPED_ROUTES: readonly string[] = ['/cron', '/memory'];
-
-/** Workspace-scoped pages open pre-filtered to the active session's
- * workspace; the page's own switcher widens to all workspaces. */
-function scopedRoute(route: string, workspaceId: string | undefined): string {
-  if (workspaceId === undefined || !WORKSPACE_SCOPED_ROUTES.includes(route)) return route;
-  return `${route}?workspace=${encodeURIComponent(workspaceId)}`;
+function resolveSourceEffectiveWorkspaceId(
+  source: SpaceConversationSource | undefined,
+  activeRouteSessionId: string | undefined,
+): string | undefined {
+  if (source === undefined) return undefined;
+  return (
+    source.sessions.find((session) => session.id === activeRouteSessionId)?.workspace_id ??
+    source.sessions.find((session) => session.archived !== true)?.workspace_id ??
+    source.workspaces?.[0]?.id
+  );
 }
 
 function openSidebarPluginPanel(options: {
@@ -511,7 +514,7 @@ function openSidebarPluginPanel(options: {
     pluginId,
     panelId,
     sessionId: activeSessionId ?? reachableSessionId,
-    workspaceId: routePrefix === '' ? activeWorkspaceId : undefined,
+    workspaceId: activeWorkspaceId,
   });
   void navigate(`${routePrefix}${fallbackHref}`);
 }
@@ -560,7 +563,7 @@ function PrimaryNav({
   const sessionPluginPanel = useSessionPluginPanelSnapshot();
   const { slots: pluginGuiSlots } = usePluginGuiSlots({
     sessionId: activeSessionId,
-    workspaceId: routePrefix === '' ? activeWorkspaceId : undefined,
+    workspaceId: activeWorkspaceId,
     enabled: !offscreen && !placePending,
   });
   const pinnableCandidatesByKey = useMemo(
@@ -615,7 +618,7 @@ function PrimaryNav({
             pluginId: pluginMenu.pluginId,
             panelId: pluginMenu.panelId,
             sessionId: activeSessionId ?? reachableSessionId,
-            workspaceId: routePrefix === '' ? activeWorkspaceId : undefined,
+            workspaceId: activeWorkspaceId,
           });
           void navigate(`${routePrefix}${href}`);
         },
@@ -696,7 +699,7 @@ function PrimaryNav({
         ? item.route
         : isActivity
           ? `${routePrefix}/activity`
-          : `${routePrefix}${scopedRoute(item.route, routePrefix === '' ? activeWorkspaceId : undefined)}`;
+          : `${routePrefix}${scopedRoute(item.route, activeWorkspaceId)}`;
     return (
       <li key={item.key}>
         <button
@@ -708,8 +711,7 @@ function PrimaryNav({
           onClick={() => {
             if (
               railActive &&
-              routePrefix === '' &&
-              (item.key === 'activity' || item.key === 'usage') &&
+              (item.key === 'activity' || item.key === 'usage' || item.key === 'memory') &&
               spaceScope === ALL_SPACE_SCOPE
             ) {
               writeLayoutPreferences({
@@ -911,6 +913,7 @@ function CollapsedSidebarRail({
   activeSessionId,
   reachableSessionId,
   activeWorkspaceId,
+  routePrefix = '',
   inboxBadge,
   onNewSession,
   railActive = false,
@@ -919,6 +922,7 @@ function CollapsedSidebarRail({
   activeSessionId?: string;
   reachableSessionId?: string;
   activeWorkspaceId: string | undefined;
+  routePrefix?: string;
   inboxBadge?: {
     readonly needsYou: number;
     readonly unread: number;
@@ -973,10 +977,14 @@ function CollapsedSidebarRail({
       : undefined;
   const [moreMenuAnchor, setMoreMenuAnchor] = useState<{ x: number; y: number } | null>(null);
   const isRailItemActive = useCallback(
-    (item: (typeof NAV_ITEMS)[number]) =>
-      location.pathname === item.route
-      || (item.key === 'capabilities' && location.pathname.startsWith('/capabilities')),
-    [location.pathname],
+    (item: (typeof NAV_ITEMS)[number]) => {
+      const expectedPrefix = item.key === 'discover' ? '' : routePrefix;
+      return (
+        location.pathname === `${expectedPrefix}${item.route}`
+        || (item.key === 'capabilities' && location.pathname.startsWith(`${expectedPrefix}/capabilities`))
+      );
+    },
+    [location.pathname, routePrefix],
   );
   const railLabelOf = useCallback(
     (item: (typeof NAV_ITEMS)[number]) => navItemLabel(item.key, t),
@@ -986,13 +994,20 @@ function CollapsedSidebarRail({
     () => secondaryRailItems.filter(isRailItemActive),
     [secondaryRailItems, isRailItemActive],
   );
+  const railItemHref = useCallback(
+    (item: (typeof NAV_ITEMS)[number]) =>
+      item.key === 'discover'
+        ? item.route
+        : `${routePrefix}${scopedRoute(item.route, activeWorkspaceId)}`,
+    [activeWorkspaceId, routePrefix],
+  );
   const moreMenuEntries = useMemo<readonly MiniMenuEntry[]>(
     () => secondaryRailItems.map((item) => ({
       key: item.key,
       label: railLabelOf(item),
-      run: () => { void navigate(scopedRoute(item.route, activeWorkspaceId)); },
+      run: () => { void navigate(railItemHref(item)); },
     })),
-    [secondaryRailItems, railLabelOf, navigate, activeWorkspaceId],
+    [secondaryRailItems, railLabelOf, navigate, railItemHref],
   );
   const renderRailNavItem = (item: (typeof NAV_ITEMS)[number]) => {
     const current = isRailItemActive(item);
@@ -1008,7 +1023,7 @@ function CollapsedSidebarRail({
         aria-current={current ? 'page' : undefined}
         aria-label={label}
         title={label}
-        onClick={() => { void navigate(scopedRoute(item.route, activeWorkspaceId)); }}
+        onClick={() => { void navigate(railItemHref(item)); }}
         className={`relative ${RAIL_ICON}`}
       >
         <span className="relative">
@@ -1864,6 +1879,49 @@ export function Sidebar({
     }
     return sessions.find((session) => session.archived !== true)?.id;
   }, [activeSessionId, sessions]);
+  const mainEffectiveWorkspaceId =
+    activeWorkspaceId ??
+    sessions.find((session) => session.id === reachableSessionId)?.workspace_id ??
+    workspaceOptions[0]?.id;
+  const remoteEffectiveWorkspaceId = resolveSourceEffectiveWorkspaceId(
+    selectedRemoteSource,
+    activeRouteSessionId,
+  );
+  const subspaceEffectiveWorkspaceId = resolveSourceEffectiveWorkspaceId(
+    selectedLocalSubspaceSource,
+    activeRouteSessionId,
+  );
+  const allSpaceActivePlace =
+    selectedRemoteId === undefined &&
+    selectedLocalSubspaceId === undefined &&
+    spaceScope === ALL_SPACE_SCOPE
+      ? activePlaceRoute
+      : undefined;
+  const allSpacePlaceSource =
+    allSpaceActivePlace !== undefined
+      ? multiSpaceSources?.find((src) => src.spaceKey === allSpaceActivePlace.spaceKey)
+      : undefined;
+  const allSpacePlaceWorkspaceId = resolveSourceEffectiveWorkspaceId(
+    allSpacePlaceSource,
+    activeRouteSessionId,
+  );
+  const effectiveDefaultNavPrefix = allSpaceActivePlace?.prefix ?? '';
+  const effectiveDefaultNavWorkspaceId =
+    allSpaceActivePlace !== undefined ? allSpacePlaceWorkspaceId : mainEffectiveWorkspaceId;
+  const effectiveDefaultNavSpaceKey =
+    allSpaceActivePlace !== undefined ? allSpaceActivePlace.spaceKey : effectiveLocalSpaceKey;
+  const collapsedRoutePrefix =
+    selectedRemoteId !== undefined
+      ? `/p/${encodeURIComponent(selectedRemoteId)}`
+      : selectedLocalSubspaceId !== undefined
+        ? `/h/${encodeURIComponent(selectedLocalSubspaceId)}`
+        : effectiveDefaultNavPrefix;
+  const collapsedWorkspaceId =
+    selectedRemoteId !== undefined
+      ? remoteEffectiveWorkspaceId
+      : selectedLocalSubspaceId !== undefined
+        ? subspaceEffectiveWorkspaceId
+        : effectiveDefaultNavWorkspaceId;
 
   // Local panel-layout prefs: the sidebar owns its own width. Local live
   // width drives the inline CSS var during a drag; the persisted pref is
@@ -3447,7 +3505,8 @@ export function Sidebar({
         <CollapsedSidebarRail
           activeSessionId={activeSessionId}
           reachableSessionId={reachableSessionId}
-          activeWorkspaceId={activeWorkspaceId}
+          activeWorkspaceId={collapsedWorkspaceId}
+          routePrefix={collapsedRoutePrefix}
           inboxBadge={{ needsYou: badgeNeedsYou, unread: badgeUnread, total: badgeTotal, label: activityLabel }}
           onNewSession={onNewSession}
           railActive={railDocked}
@@ -3741,7 +3800,7 @@ export function Sidebar({
           <PrimaryNav
             activeSessionId={activeRouteSessionId}
             reachableSessionId={selectedRemoteSource?.sessions[0]?.id}
-            activeWorkspaceId={undefined}
+            activeWorkspaceId={remoteEffectiveWorkspaceId}
             badges={navBadges}
             inboxBadge={{ needsYou: badgeNeedsYou, unread: badgeUnread, total: badgeTotal, label: activityLabel }}
             routePrefix={`/p/${encodeURIComponent(selectedRemoteId)}`}
@@ -3763,7 +3822,7 @@ export function Sidebar({
           <PrimaryNav
             activeSessionId={activeRouteSessionId}
             reachableSessionId={selectedLocalSubspaceSource?.sessions[0]?.id}
-            activeWorkspaceId={undefined}
+            activeWorkspaceId={subspaceEffectiveWorkspaceId}
             badges={navBadges}
             inboxBadge={{ needsYou: badgeNeedsYou, unread: badgeUnread, total: badgeTotal, label: activityLabel }}
             routePrefix={`/h/${encodeURIComponent(selectedLocalSubspaceId)}`}
@@ -3776,13 +3835,18 @@ export function Sidebar({
         </PlaceClientProvider>
       ) : (
         <PrimaryNav
-          activeSessionId={activeSessionId}
-          reachableSessionId={reachableSessionId}
-          activeWorkspaceId={activeWorkspaceId}
+          activeSessionId={allSpaceActivePlace !== undefined ? activeRouteSessionId : activeSessionId}
+          reachableSessionId={
+            allSpaceActivePlace !== undefined
+              ? (allSpacePlaceSource?.sessions.find((session) => session.archived !== true)?.id ?? allSpacePlaceSource?.sessions[0]?.id)
+              : reachableSessionId
+          }
+          activeWorkspaceId={effectiveDefaultNavWorkspaceId}
           badges={navBadges}
           inboxBadge={localSpaceInboxBadge}
+          routePrefix={effectiveDefaultNavPrefix}
           railActive={railDocked}
-          localSpaceKey={effectiveLocalSpaceKey}
+          localSpaceKey={effectiveDefaultNavSpaceKey}
           multiSpaceRunningCount={
             !railDocked && spaceScope === ALL_SPACE_SCOPE && hasMultipleSpaces
               ? counts.running

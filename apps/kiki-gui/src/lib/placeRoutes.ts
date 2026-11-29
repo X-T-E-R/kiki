@@ -184,3 +184,11 @@ export function placeHrefForSpaceKey(spaceKey: string, localHref: string): strin
   }
   return `/h/${encodeURIComponent(rawHome)}${normalizedHref}`;
 }
+
+const WORKSPACE_SCOPED_ROUTES: readonly string[] = ['/cron', '/memory'];
+
+/** Workspace-scoped pages open pre-filtered to the active session's workspace; the page's own switcher widens to all workspaces. */
+export function scopedRoute(route: string, workspaceId: string | undefined): string {
+  if (workspaceId === undefined || !WORKSPACE_SCOPED_ROUTES.includes(route)) return route;
+  return `${route}?workspace=${encodeURIComponent(workspaceId)}`;
+}

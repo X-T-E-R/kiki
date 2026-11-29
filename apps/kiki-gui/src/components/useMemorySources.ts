@@ -19,7 +19,7 @@ export function memorySourceTargets(
   workspaceId: string | undefined,
   personaId: string | undefined,
   botWorkspaceId: string | undefined,
-  settings: MemorySettings | undefined,
+  _settings: MemorySettings | undefined,
   personaShared: readonly ('global' | 'workspace')[] = ['global', 'workspace'],
 ): MemoryTarget[] {
   const own: MemoryTarget[] = personaId === undefined
@@ -29,13 +29,12 @@ export function memorySourceTargets(
     if (workspaceId !== undefined) own.push(personaMemoryTarget(personaId, workspaceId));
   }
   const effectiveWorkspace = workspaceId ?? botWorkspaceId;
-  const followsGlobal = settings?.enabled === true
-    && effectiveWorkspace !== undefined
-    && settings.workspaces[effectiveWorkspace] === undefined;
   const shared: MemoryTarget[] = [];
-  if (personaId === undefined ? followsGlobal : personaShared.includes('global')) shared.push({ scope: 'global' });
-  if (personaId !== undefined && personaShared.includes('workspace') && effectiveWorkspace !== undefined) {
-    shared.push({ scope: 'workspace', workspaceId: effectiveWorkspace });
+  if (personaId !== undefined) {
+    if (personaShared.includes('global')) shared.push({ scope: 'global' });
+    if (personaShared.includes('workspace') && effectiveWorkspace !== undefined) {
+      shared.push({ scope: 'workspace', workspaceId: effectiveWorkspace });
+    }
   }
   const targets = [...shared, ...own];
   return targets.filter((target, index) => targets.findIndex((other) => memoryTargetKey(other) === memoryTargetKey(target)) === index);

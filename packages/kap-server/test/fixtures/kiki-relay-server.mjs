@@ -15,7 +15,7 @@ const wsModule = await import(new URL('../vendor/ws/wrapper.mjs', import.meta.ur
 );
 const { WebSocket, WebSocketServer } = wsModule;
 
-export const RELAY_PROTOCOL_VERSION = 1;
+export const RELAY_PROTOCOL_VERSION = 2;
 export const RELAY_WS_SUBPROTOCOL = 'kiki-relay-v1';
 
 const CHALLENGE_WINDOW_MS = 120_000;
@@ -152,20 +152,27 @@ function rejectHttpUpgrade(socket, statusCode, message) {
 function bridgeRelaySockets(clientWs, hostPoolWs, onDone) {
   let closed = false;
 
-  const checkDrainTimer = setInterval(() => {
-    if (clientWs.isPaused && hostPoolWs.readyState === WebSocket.OPEN && hostPoolWs.bufferedAmount <= BACKPRESSURE_LOW_WATER) {
+  const resumeClientIfDrained = () => {
+    if (!closed && clientWs.isPaused && hostPoolWs.readyState === WebSocket.OPEN && hostPoolWs.bufferedAmount <= BACKPRESSURE_LOW_WATER) {
       clientWs.resume();
     }
-    if (hostPoolWs.isPaused && clientWs.readyState === WebSocket.OPEN && clientWs.bufferedAmount <= BACKPRESSURE_LOW_WATER) {
+  };
+  const resumeHostIfDrained = () => {
+    if (!closed && hostPoolWs.isPaused && clientWs.readyState === WebSocket.OPEN && clientWs.bufferedAmount <= BACKPRESSURE_LOW_WATER) {
       hostPoolWs.resume();
     }
-  }, 15);
-  checkDrainTimer.unref?.();
+  };
+
+  const clientSocket = clientWs._socket;
+  const hostSocket = hostPoolWs._socket;
+  hostSocket?.on('drain', resumeClientIfDrained);
+  clientSocket?.on('drain', resumeHostIfDrained);
 
   const teardown = (closeCode = 1000, reason = '') => {
     if (closed) return;
     closed = true;
-    clearInterval(checkDrainTimer);
+    hostSocket?.off('drain', resumeClientIfDrained);
+    clientSocket?.off('drain', resumeHostIfDrained);
     if (clientWs.isPaused) clientWs.resume();
     if (hostPoolWs.isPaused) hostPoolWs.resume();
     try {
@@ -200,9 +207,7 @@ function bridgeRelaySockets(clientWs, hostPoolWs, onDone) {
         teardown(1011, 'forward error');
         return;
       }
-      if (!closed && clientWs.isPaused && hostPoolWs.bufferedAmount <= BACKPRESSURE_LOW_WATER) {
-        clientWs.resume();
-      }
+      resumeClientIfDrained();
     });
     if (!clientWs.isPaused && hostPoolWs.bufferedAmount >= BACKPRESSURE_HIGH_WATER) {
       clientWs.pause();
@@ -224,9 +229,7 @@ function bridgeRelaySockets(clientWs, hostPoolWs, onDone) {
         teardown(1011, 'forward error');
         return;
       }
-      if (!closed && hostPoolWs.isPaused && clientWs.bufferedAmount <= BACKPRESSURE_LOW_WATER) {
-        hostPoolWs.resume();
-      }
+      resumeHostIfDrained();
     });
     if (!hostPoolWs.isPaused && clientWs.bufferedAmount >= BACKPRESSURE_HIGH_WATER) {
       hostPoolWs.pause();
@@ -244,7 +247,7 @@ function bridgeRelaySockets(clientWs, hostPoolWs, onDone) {
 
 export async function startKikiRelayServer(options = {}) {
   const host = options.host ?? process.env.RELAY_HOST ?? '0.0.0.0';
-  const requestedPort = Number(options.port ?? process.env.RELAY_PORT ?? 9440);
+  const requestedPort = Number(options.port ?? process.env.RELAY_PORT ?? process.env.PORT ?? 9440);
   const publicUrlRaw = options.publicUrl ?? process.env.RELAY_PUBLIC_URL ?? '';
   const inferredPath = publicUrlRaw ? (() => {
     try { return normalizeBasePath(new URL(publicUrlRaw).pathname); } catch { return ''; }
@@ -252,6 +255,8 @@ export async function startKikiRelayServer(options = {}) {
   const basePath = normalizeBasePath(options.basePath ?? process.env.RELAY_BASE_PATH ?? inferredPath);
   const hostToken = (options.hostToken ?? process.env.RELAY_HOST_TOKEN ?? '').trim() || undefined;
   const label = (options.label ?? process.env.RELAY_NAME ?? '').trim() || undefined;
+  const nodeId = (options.nodeId ?? process.env.RELAY_NODE_ID ?? 'node-local').trim() || 'node-local';
+  const region = (options.region ?? process.env.RELAY_REGION ?? '').trim() || undefined;
   const verifyUrl = (options.verifyUrl ?? process.env.RELAY_VERIFY_URL ?? '').trim() || undefined;
   const trustProxy = Boolean(options.trustProxy ?? (process.env.RELAY_TRUST_PROXY === '1' || process.env.RELAY_TRUST_PROXY === 'true'));
   const requireTicketRaw = options.requireTicket ?? process.env.RELAY_REQUIRE_TICKET;
@@ -263,7 +268,7 @@ export async function startKikiRelayServer(options = {}) {
   const rateLimitPerMinute = Number(options.rateLimitPerMinute ?? 120);
   let probeDelayMs = Math.max(0, Number(options.probeDelayMs ?? 0) || 0);
 
-  const rawSecret = (options.secret ?? process.env.RELAY_SECRET ?? '').trim();
+  const rawSecret = (options.secret ?? process.env.RELAY_SERVER_SECRET ?? process.env.RELAY_SECRET ?? '').trim();
   const serverSecret = rawSecret
     ? createHash('sha256').update(rawSecret, 'utf8').digest()
     : randomBytes(32);
@@ -713,6 +718,12 @@ export async function startKikiRelayServer(options = {}) {
             ok: true,
             version: RELAY_PROTOCOL_VERSION,
             ts: Date.now(),
+            impl: 'node',
+            nodeId,
+            ...(region ? { region } : {}),
+            carriers: ['wss'],
+            bbr: 'unknown',
+            transitPeers: [],
           });
           res.writeHead(200, {
             'Content-Type': 'application/json; charset=utf-8',

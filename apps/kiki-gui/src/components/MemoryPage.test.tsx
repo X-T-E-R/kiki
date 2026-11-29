@@ -373,7 +373,7 @@ describe('MemoryPage advisor switch', () => {
 });
 
 describe('MemoryPage sources', () => {
-  it('puts global first only for a workspace following global, and changing the switch updates the list', async () => {
+  it('shows only the selected workspace memories regardless of follow/on/off switch state', async () => {
     const global = fixtureEntry({ id: 'm_global', title: 'Global preference' });
     const own = fixtureEntry({ id: 'm_workspace', title: 'Workspace rule', pinned: true });
     seedMemories({ 'global::': [global], 'workspace:wd_current:': [own] });
@@ -382,8 +382,8 @@ describe('MemoryPage sources', () => {
       return { workspace_id: workspace.id, enabled, effective_enabled: enabled !== false };
     });
     const container = await renderPage('/memory?workspace=wd_current', [workspace]);
-    expect([...container.querySelectorAll('[data-memory-source]')].map((node) => node.getAttribute('data-memory-source'))).toEqual(['global', 'workspace:wd_current']);
-    expect([...container.querySelectorAll('[data-memory-row]')].map((node) => node.getAttribute('data-memory-row'))).toEqual(['m_global', 'm_workspace']);
+    expect([...container.querySelectorAll('[data-memory-source]')].map((node) => node.getAttribute('data-memory-source'))).toEqual(['workspace:wd_current']);
+    expect([...container.querySelectorAll('[data-memory-row]')].map((node) => node.getAttribute('data-memory-row'))).toEqual(['m_workspace']);
     await click(container, '[data-memory-ws-option="true"]');
     expect(rowIds(container)).toEqual(['m_workspace']);
     await click(container, '[data-memory-ws-option="false"]');
@@ -393,7 +393,7 @@ describe('MemoryPage sources', () => {
     expect(client.patchWorkspaceMemorySettings).toHaveBeenLastCalledWith(workspace.id, null);
     expect(container.querySelector('[data-memory-ws-option][data-memory-ws-option="null"]')?.getAttribute('aria-pressed')).toBe('true');
     expect(await client.getMemorySettings()).toEqual(enabledSettings);
-    expect(rowIds(container)).toEqual(['m_global', 'm_workspace']);
+    expect(rowIds(container)).toEqual(['m_workspace']);
   });
 
   it('reaches a hidden Bot’s home memory through its workspace slice', async () => {
@@ -441,9 +441,16 @@ describe('MemoryPage sources', () => {
   });
 
   it('keeps duplicate ids in different namespaces distinct and writes to the selected source', async () => {
-    seedMemories({ 'global::': [fixtureEntry({ id: 'm_same', title: 'Global body' })], 'workspace:wd_current:': [fixtureEntry({ id: 'm_same', title: 'Workspace body' })] });
+    seedBot(['global', 'workspace']);
+    seedMemories({
+      'global::': [fixtureEntry({ id: 'm_same', title: 'Global body' })],
+      'workspace:wd_current:': [fixtureEntry({ id: 'm_same', title: 'Workspace body' })],
+      'persona::xiao-you': [],
+      'persona_workspace:wd_current:xiao-you': [],
+    });
     const put = vi.spyOn(client, 'putMemory').mockResolvedValue({ entry: fixtureEntry({ id: 'm_same' }), operationId: 'op_pin' });
-    const container = await renderPage('/memory?workspace=wd_current', [workspace]);
+    const container = await renderPage('/memory?persona=xiao-you&workspace=wd_current', [workspace]);
+    await flush();
     await click(container, '[data-memory-source="global"] [data-memory-row]');
     expect(container.querySelector('[data-memory-detail]')?.textContent).toContain('Global body');
     await click(container, '[data-memory-pin]');
@@ -503,17 +510,21 @@ describe('MemoryPage history detail', () => {
   });
 
   it.each([false, true])('does not offer a no-op replacement link when the replacement is absent from its namespace (other namespace: %s)', async (otherNamespace) => {
+    seedBot(['global', 'workspace']);
     const previous = fixtureEntry({ id: 'm_old', title: 'Retired rule', status: 'superseded', superseded_by: 'm_new' });
     const next = fixtureEntry({ id: 'm_new', title: 'Replacement outside the list', reason: 'Replaced after migration.' });
     seedMemories({
       'global::': [previous],
       'workspace:wd_current:': otherNamespace ? [fixtureEntry({ id: next.id, title: 'Unrelated workspace rule' })] : [],
+      'persona::xiao-you': [],
+      'persona_workspace:wd_current:xiao-you': [],
     });
     const get = vi.spyOn(client, 'getMemory').mockResolvedValue(next);
     vi.mocked(client.memoryJournal).mockImplementation(async (_target, id) => id === next.id ? [
       { id: next.id, operationId: 'op_supersede', action: 'supersede', at: next.updated, writer: 'agent', before: null, beforeRevision: null, afterRevision: next.revision },
     ] : []);
-    const container = await renderPage('/memory?workspace=wd_current', [workspace]);
+    const container = await renderPage('/memory?persona=xiao-you&workspace=wd_current', [workspace]);
+    await flush();
     await toggleInactive(container);
     await click(container, '[data-memory-source="global"] [data-memory-row="m_old"]');
     expect(get).toHaveBeenCalledWith({ scope: 'global' }, next.id);
@@ -723,8 +734,8 @@ describe('MemoryPage scope switcher', () => {
     await click(container, '[data-option-value="wd_042"]');
     expect(scopeKind(container)).toBe('workspace');
     expect(container.querySelector('[data-memory-workspace-switch]')).not.toBeNull();
-    expect(sourceKeys(container)).toEqual(['global', 'workspace:wd_042']);
-    expect(rowIds(container)).toEqual(['m_docs', 'm_shared']);
+    expect(sourceKeys(container)).toEqual(['workspace:wd_042']);
+    expect(rowIds(container)).toEqual(['m_docs']);
     // The kind label stays fixed; the picked object shows on the row-2 picker.
     expect(container.querySelector('[data-memory-kind="workspace"]')?.textContent).toContain('Workspace');
     expect(container.querySelector('#memory-workspace-picker')?.textContent).toContain('docs-site');
@@ -774,7 +785,7 @@ describe('MemoryPage scope switcher', () => {
   it('keeps three kinds for empty directories and shows disabled object pickers instead of a writable fallback', async () => {
     const list = seedMemories({ 'global::': [fixtureEntry({ id: 'm_global' })] });
     const container = await renderPage();
-    expect([...container.querySelectorAll('[data-memory-kind]')].map((node) => node.getAttribute('data-memory-kind'))).toEqual(['global', 'workspace', 'persona']);
+    expect([...container.querySelectorAll('[data-memory-kind]')].map((node) => node.getAttribute('data-memory-kind'))).toEqual(['workspace', 'global', 'persona']);
     await click(container, '[data-memory-kind="workspace"]');
     expect(scopeKind(container)).toBe('workspace');
     expect(container.querySelector<HTMLButtonElement>('#memory-workspace-picker')?.disabled).toBe(true);
@@ -881,7 +892,7 @@ describe('MemoryPage scope switcher', () => {
     const container = await renderPage(`/memory?${params}`, [workspace]);
     expect(scopeKind(container)).toBe(expectedKind);
     expect(container.querySelector('#memory-persona-picker')).toBeNull();
-    expect(rowIds(container)).toEqual(expectedKind === 'workspace' ? ['m_global', 'm_workspace'] : ['m_global']);
+    expect(rowIds(container)).toEqual(expectedKind === 'workspace' ? ['m_workspace'] : ['m_global']);
     expect(list.mock.calls.some(([target]) => target.workspaceId === 'wd_removed')).toBe(false);
     await click(container, '[data-memory-kind="global"]');
     expect(routeParams(container).has('persona')).toBe(false);
@@ -975,7 +986,7 @@ describe('MemoryPage scope switcher', () => {
     await click(container, '[data-route-back]');
     expect(scopeKind(container)).toBe('workspace');
     expect(routeParams(container).get('workspace')).toBe(workspace.id);
-    expect(rowIds(container)).toEqual(['m_global', 'm_workspace']);
+    expect(rowIds(container)).toEqual(['m_workspace']);
     expect(container.querySelector('[data-memory-editor]')).toBeNull();
   });
 });
@@ -1035,7 +1046,7 @@ describe('MemoryPage pending range regressions', () => {
     const list = seedMemories({ 'persona::xiao-you': [], 'persona_workspace:wd_current:xiao-you': [fixtureEntry({ id: 'm_current' })] });
     const put = vi.spyOn(client, 'putMemory').mockResolvedValue({ entry: fixtureEntry({ id: 'm_created' }), operationId: 'op_create' });
     const { container, rerender } = await mountPage('/memory?persona=xiao-you&workspace=wd_current', [], true);
-    expect(kindNames(container)).toEqual(['global', 'workspace', 'persona']);
+    expect(kindNames(container)).toEqual(['workspace', 'global', 'persona']);
     expect(container.querySelector('#memory-shard-picker')?.textContent).toContain('Loading workspaces');
     expect(container.querySelector('#memory-shard-picker')?.textContent).not.toContain('Long-term');
     expect(list).not.toHaveBeenCalled();
@@ -1149,7 +1160,7 @@ describe('MemoryPage pending range regressions', () => {
     const personas = deferred<Awaited<ReturnType<KikiClient['listPersonas']>>>();
     vi.mocked(client.listPersonas).mockReturnValue(personas.promise);
     const { container, rerender } = await mountPage('/memory', [], true);
-    expect(kindNames(container)).toEqual(['global', 'workspace', 'persona']);
+    expect(kindNames(container)).toEqual(['workspace', 'global', 'persona']);
     expect(container.querySelector('[data-memory-new]')).not.toBeNull();
     await click(container, '[data-memory-kind="workspace"]');
     expect(container.querySelector('#memory-workspace-picker')?.textContent).toContain('Loading workspaces');
@@ -1165,7 +1176,7 @@ describe('MemoryPage pending range regressions', () => {
     await act(async () => { personas.resolve([]); });
     await flush();
     expect(container.querySelector('#memory-persona-picker')?.textContent).toContain('No personas yet.');
-    expect(kindNames(container)).toEqual(['global', 'workspace', 'persona']);
+    expect(kindNames(container)).toEqual(['workspace', 'global', 'persona']);
     expect(container.querySelector('[data-memory-new]')).toBeNull();
   });
 

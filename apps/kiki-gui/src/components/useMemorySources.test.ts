@@ -94,9 +94,9 @@ describe('memorySourceTargets', () => {
       .toEqual(['global']);
   });
 
-  it('preserves global sharing before workspace memory when the workspace follows global enablement', () => {
+  it('keeps workspace mode isolated to that workspace even when it follows global enablement', () => {
     expect(targetKeys(memorySourceTargets('project', undefined, undefined, settings)))
-      .toEqual(['global', 'workspace:project']);
+      .toEqual(['workspace:project']);
   });
 
   it.each([true, false])('does not project global memory for an explicit workspace override of %s', (enabled) => {
@@ -111,7 +111,7 @@ describe('memorySourceTargets', () => {
 
   it('does not let another workspace override change the selected workspace sources', () => {
     expect(targetKeys(memorySourceTargets('project', undefined, undefined, { ...settings, workspaces: { other: false } })))
-      .toEqual(['global', 'workspace:project']);
+      .toEqual(['workspace:project']);
   });
 
   it.each([true, false])('keeps persona sharing policy separate from global enablement %s and workspace overrides', (enabled) => {

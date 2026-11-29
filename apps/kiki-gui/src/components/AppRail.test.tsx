@@ -213,9 +213,14 @@ describe('AppRail Zone 2 5-tone remote dots & Zone 3 plugin rail slots (real sea
     // Zero native HTML `title=` attributes anywhere inside `[data-app-rail]`.
     expect(container.querySelectorAll('[data-app-rail] [title]')).toHaveLength(0);
 
-    // 4-control Global Aggregation Pod with `全部空间` active on `/new` when `spaceScope === 'all'`.
-    expect(container.querySelectorAll('[data-rail-aggregated-group] button')).toHaveLength(4);
-    expect(container.querySelector('[data-rail-all-conversations]')?.getAttribute('aria-current')).toBe('page');
+    // 3-control Global Aggregation Pod (`/spaces`, `/activity`, `/usage`); `全部空间` lives in `[data-rail-spaces]` Slot 1 directly above `本机`.
+    expect(container.querySelectorAll('[data-rail-aggregated-group] button')).toHaveLength(3);
+    expect(container.querySelector('[data-rail-aggregated-group] [data-rail-all-conversations]')).toBeNull();
+    const spaceTiles = [...container.querySelectorAll<HTMLElement>('[data-rail-spaces] [data-rail-space]')].map(
+      (el) => el.dataset['railSpace'],
+    );
+    expect(spaceTiles.slice(0, 2)).toEqual(['all', 'local:main']);
+    expect(container.querySelector('[data-rail-spaces] [data-rail-all-conversations]')?.getAttribute('aria-current')).toBe('page');
     expect(container.querySelector('[data-rail-all-spaces]')?.getAttribute('aria-current')).toBeNull();
 
     // Silence = healthy: `online` and `offline` render zero cutout dot; actionable/degraded states render single cutout dot.

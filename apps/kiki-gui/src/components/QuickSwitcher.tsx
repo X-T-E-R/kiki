@@ -8,6 +8,7 @@
 import { useCallback, useDeferredValue, useMemo, useRef, useState } from 'react';
 import { Autocomplete } from '@base-ui/react/autocomplete';
 import { useVirtualizer } from '@tanstack/react-virtual';
+import { useLocation } from 'react-router-dom';
 
 import type { Session, WorkspaceCatalogEntry } from '@kiki/protocol';
 
@@ -34,6 +35,7 @@ import {
 import { errorText } from '@kiki/session-core/i18n';
 import { useI18n } from '../i18n';
 import { beginExplicitConversationOpen } from '../lib/conversationOpen';
+import { parsePlaceRoute, scopedRoute, stripPlacePrefix } from '../lib/placeRoutes';
 import { isImeKeyEvent } from '../lib/shortcuts';
 import { getPickerScaleConfig } from '../lib/subagentScaleConfig';
 import { pushToast } from '../lib/toasts';
@@ -192,17 +194,20 @@ function Highlighted({ text, ranges }: { readonly text: string; readonly ranges:
 export function QuickSwitcher({
   sessions,
   workspaces = [],
+  activeWorkspaceId,
   initialQuery,
   onClose,
 }: {
   sessions: readonly Session[];
   workspaces?: readonly WorkspaceCatalogEntry[];
+  activeWorkspaceId?: string;
   /** Seeds the search (the conversation find bar hands its query over). */
   initialQuery?: string;
   onClose: () => void;
 }) {
   const { t, time, locale } = useI18n();
   const navigate = useGuardedNavigate();
+  const location = useLocation();
   const connection = useOptionalConnection();
   const spaceKey = connection?.spaceKey ?? 'main';
   const sessionById = useMemo(() => new Map(sessions.map((s) => [s.id, s])), [sessions]);
@@ -320,6 +325,18 @@ export function QuickSwitcher({
       })),
     [settingsIndex, input],
   );
+  const placePrefix = parsePlaceRoute(location.pathname)?.prefix ?? '';
+  const activeRouteSessionMatch = /^\/s\/([^/?#]+)/.exec(stripPlacePrefix(location.pathname));
+  const activeRouteSessionId =
+    activeRouteSessionMatch?.[1] !== undefined ? decodeURIComponent(activeRouteSessionMatch[1]) : undefined;
+  const resolvedMemoryWorkspaceId =
+    placePrefix !== ''
+      ? activeWorkspaceId
+      : (activeWorkspaceId
+          ?? (activeRouteSessionId !== undefined ? sessionById.get(activeRouteSessionId)?.workspace_id : undefined)
+          ?? recentSessions.find((session) => session.archived !== true)?.workspace_id
+          ?? workspaces[0]?.id);
+  const memoryActionRoute = `${placePrefix}${scopedRoute('/memory', resolvedMemoryWorkspaceId)}`;
   const items = useMemo(
     () =>
       buildSwitcherItems({
@@ -336,7 +353,7 @@ export function QuickSwitcher({
             keywords: ['activity', 'usage', 'live', 'quotas', '运行', '用量', '实时', '额度'],
           },
           { actionId: 'cron', title: t('nav.cron'), route: '/cron' },
-          { actionId: 'memory', title: t('nav.memory'), route: '/memory' },
+          { actionId: 'memory', title: t('nav.memory'), route: memoryActionRoute },
           ...(advisorTitle === undefined ? [] : [{ actionId: ADVISOR_ACTION, title: advisorTitle, route: DECISION_JUDGES_ROUTE }]),
           { actionId: 'settings', title: settingsActionTitle, route: '/settings' },
         ],
@@ -352,6 +369,7 @@ export function QuickSwitcher({
       settingsActionTitle,
       settingsMatches,
       advisorTitle,
+      memoryActionRoute,
       t,
     ],
   );

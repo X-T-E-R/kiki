@@ -351,3 +351,49 @@ describe('quick switcher 10,000-session scale', () => {
     expect(document.querySelector('[data-test-location]')?.textContent).toBe('/s/session-4242');
   });
 });
+
+describe('quick switcher memory route scoping across places', () => {
+  it('never leaks main workspace ID into /h/:id/memory or /p/:id/memory when activeWorkspaceId is absent, and preserves explicit place workspaceId', async () => {
+    client.searchMessages.mockResolvedValue(readyPage());
+    const rootSessions = [{ ...session('s-main', 'Main session'), workspace_id: 'ws-main' }];
+    const renderAt = async (initialEntry: string, activeWorkspaceId?: string) => {
+      const container = document.createElement('div');
+      document.body.append(container);
+      const root = createRoot(container);
+      roots.push(root);
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <MemoryRouter initialEntries={[initialEntry]}>
+              <I18nProvider>
+                <LocationProbe />
+                <QuickSwitcher
+                  sessions={rootSessions}
+                  activeWorkspaceId={activeWorkspaceId}
+                  initialQuery="Memory"
+                  onClose={() => {}}
+                />
+              </I18nProvider>
+            </MemoryRouter>
+          </QueryClientProvider>,
+        );
+      });
+      const match = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((el) =>
+        (el.textContent ?? '').includes('Memory'),
+      );
+      expect(match).toBeDefined();
+      await act(async () => { match!.click(); });
+      const loc = document.querySelector('[data-test-location]')?.textContent;
+      for (const r of roots.splice(0)) {
+        await act(async () => { r.unmount(); });
+      }
+      document.body.innerHTML = '';
+      return loc;
+    };
+
+    expect(await renderAt('/h/h-niatavern01/new', undefined)).toBe('/h/h-niatavern01/memory');
+    expect(await renderAt('/h/h-niatavern01/s/sess-siyu', 'ws-siyu')).toBe('/h/h-niatavern01/memory?workspace=ws-siyu');
+    expect(await renderAt('/new', undefined)).toBe('/memory?workspace=ws-main');
+  });
+});

@@ -394,6 +394,56 @@ function createFakeServer(options?: { readonly subtextInitiallyCold?: boolean })
         transcript_coverage_version: 2,
       });
     }
+    if (
+      operationOrPath === '/api/memory/settings' ||
+      (operationOrPath === 'memoryEntries' && params?.['scope'] === 'settings')
+    ) {
+      return envelope({ enabled: true, approval: 'auto', budget: 2000, workspaces: {} });
+    }
+    if (
+      operationOrPath === '/api/memory/authority' ||
+      (operationOrPath === 'memoryEntries' && params?.['scope'] === 'authority')
+    ) {
+      return envelope({ backend: 'sqlite', writable: true, governed: true, migrating: false, read_only_recovery: false });
+    }
+    if (operationOrPath === '/api/memory/advisor' || operationOrPath.startsWith('/api/memory/advisor')) {
+      return envelope({ mode: 'off', available: false });
+    }
+    if (
+      operationOrPath === 'memoryEntries' ||
+      operationOrPath === '/api/memory/global' ||
+      operationOrPath.startsWith('/api/memory/workspace')
+    ) {
+      const isGlobal = operationOrPath === '/api/memory/global' || params?.['scope'] === 'global';
+      const entry = isGlobal
+        ? {
+            id: `m-global-${domain}`,
+            type: 'reference',
+            title: `Global memory on ${domain}`,
+            body: 'Global body',
+            status: 'active',
+            pinned: false,
+            created: '2026-01-01T12:00:00Z',
+            updated: '2026-01-01T12:00:00Z',
+            source: { writer: 'user' },
+            reason: 'Seed',
+            revision: 'rev-1',
+          }
+        : {
+            id: `m-ws-${domain}`,
+            type: 'project',
+            title: `Workspace memory on ${domain}`,
+            body: 'Workspace body',
+            status: 'active',
+            pinned: false,
+            created: '2026-01-01T12:00:00Z',
+            updated: '2026-01-01T12:00:00Z',
+            source: { writer: 'user' },
+            reason: 'Seed',
+            revision: 'rev-1',
+          };
+      return envelope({ items: [entry], coverage: { exhausted: true, complete: true, warnings: [] } });
+    }
     if (operationOrPath === 'config' || operationOrPath === '/api/config') {
       return envelope({ default_model: 'axon/test-model', providers: {}, models: {} });
     }
@@ -689,13 +739,14 @@ describe('Real ConnectionProvider + App multi-space & in-place place routing (ze
       await settle(4);
     }
 
-    // 1. Verify AppRail 4-button Global Aggregation Pod (`设备与空间`, `全部空间`, `待办`, `运行`) + t1167 default-visible per-space `运行` (`usage`) in PrimaryNav!
+    // 1. Verify AppRail 3-button Global Aggregation Pod (`设备与空间`, `待办`, `运行`) + `全部空间` in `[data-rail-spaces]` Slot 1 directly above `本机` + t1167 default-visible per-space `运行` (`usage`) in PrimaryNav!
     const appRail = document.querySelector<HTMLElement>('[data-app-rail]');
     expect(appRail).not.toBeNull();
     const aggGroup = appRail!.querySelector<HTMLElement>('[data-rail-aggregated-group]');
     expect(aggGroup).not.toBeNull();
-    expect(aggGroup!.querySelectorAll('button')).toHaveLength(4);
-    expect(appRail!.querySelector('[data-rail-all-conversations]')?.getAttribute('aria-current')).toBe('page');
+    expect(aggGroup!.querySelectorAll('button')).toHaveLength(3);
+    expect(aggGroup!.querySelector('[data-rail-all-conversations]')).toBeNull();
+    expect(appRail!.querySelector('[data-rail-spaces] [data-rail-all-conversations]')?.getAttribute('aria-current')).toBe('page');
     expect(appRail!.querySelector('[data-rail-all-spaces]')?.getAttribute('aria-current')).toBeNull();
     expect(appRail!.querySelector('[data-rail-agg-inbox]')?.getAttribute('aria-current')).toBeNull();
     expect(appRail!.querySelector('[data-rail-agg-usage]')?.getAttribute('aria-current')).toBeNull();
@@ -1057,6 +1108,7 @@ describe('Real ConnectionProvider + App multi-space & in-place place routing (ze
         (el) => el.dataset['railSpace'],
       );
       expect(tiles).toEqual([
+        'all',
         'local:main',
         `remote:${MAC_CONN_ID}`,
         `remote:${GPU_CONN_ID}`,
@@ -1090,6 +1142,17 @@ describe('Real ConnectionProvider + App multi-space & in-place place routing (ze
     expect(document.querySelector('[data-rail-all-conversations]')?.getAttribute('aria-current')).toBe('page');
     expect(document.querySelector(`[data-rail-space="remote:${MAC_CONN_ID}"]`)?.getAttribute('aria-current')).toBeNull();
 
+    // Step 2b (t1200): Clicking `记忆` while in `全部空间` lens on `/p/<MAC>/s/session-R1` MUST stay in Mac's place with Mac's workspace (`?workspace=ws-mac-metal`) and scope `spaceScope` to Mac — NEVER jump to `main`'s global `/memory`!
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-primary-nav] [data-nav-memory]')!.click();
+    });
+    await settle(10);
+    expect(readLayoutPreferences().spaceScope).toBe(`remote:${MAC_CONN_ID}`);
+    expect(router!.state.location.pathname).toBe(`/p/${MAC_CONN_ID}/memory`);
+    expect(router!.state.location.search).toBe('?workspace=ws-mac-metal');
+    expect(document.querySelector('[data-memory-scope-kind]')?.getAttribute('data-memory-scope-kind')).toBe('workspace');
+    expect(document.querySelector('[data-memory-source="global"]')).toBeNull();
+
     // Step 3: Click `私语` tile (`space:h-niatavern01`) -> routes in-SPA to `/h/h-niatavern01/s/session-S1` with zero reload and intact roster!
     await act(async () => {
       document.querySelector<HTMLButtonElement>(`[data-rail-space="space:${SIYU_SPACE_ID}"]`)!.click();
@@ -1101,6 +1164,18 @@ describe('Real ConnectionProvider + App multi-space & in-place place routing (ze
     expect(router!.state.location.pathname).toBe(`/h/${SIYU_SPACE_ID}/s/session-S1`);
     expect(document.querySelector(`[data-rail-space="space:${SIYU_SPACE_ID}"]`)?.getAttribute('aria-current')).toBe('page');
     expect(document.querySelector('[data-sidebar-scope-heading]')?.textContent).toContain('妮娅 · 私语酒馆');
+
+    // Step 3a (t1200): Clicking `记忆` inside `私语` routes to `/h/h-niatavern01/memory?workspace=ws-siyu` and shows strictly `ws-siyu` workspace memory (zero `global` group mixed in)!
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-primary-nav] [data-nav-memory]')!.click();
+    });
+    await settle(10);
+    expect(router!.state.location.pathname).toBe(`/h/${SIYU_SPACE_ID}/memory`);
+    expect(router!.state.location.search).toBe('?workspace=ws-siyu');
+    expect(document.querySelector('[data-memory-scope-kind]')?.getAttribute('data-memory-scope-kind')).toBe('workspace');
+    expect(document.querySelector('[data-memory-source="global"]')).toBeNull();
+    expect(document.querySelector('[data-memory-row="m-ws-siyu"]')).not.toBeNull();
+    expect(document.querySelector('[data-memory-row="m-global-siyu"]')).toBeNull();
 
     // Verify t1167 inside `私语`: inner Sidebar `运行` opens `/h/h-niatavern01/usage` scoped strictly to `私语`, keeping `私语` tile lit and AppRail `📊` unlit!
     await act(async () => {
