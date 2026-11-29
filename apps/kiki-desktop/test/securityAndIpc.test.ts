@@ -1201,5 +1201,11 @@ describe('save sink, notifications, prefs, updates, IPC Zod validation, and Elec
     });
     await acceptedAdapter.checkForUpdate('stable');
     expect(feedUrls).toEqual(['https://updates.example.com/feed']);
+
+    for (const ext of ['jar', 'appref-ms', 'xll', 'msix', 'library-ms', 'sct', 'psm1']) {
+      await expect(validateHostPath(`C:/work/payload.${ext}`, 'open', 'win32')).rejects.toThrow(
+        /Refusing to open executable host path/,
+      );
+    }
   });
 });

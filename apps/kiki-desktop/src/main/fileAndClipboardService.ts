@@ -43,6 +43,24 @@ const WINDOWS_EXECUTABLE_EXTENSIONS = new Set([
   'chm',
   'application',
   'settingcontent-ms',
+  'jar',
+  'appref-ms',
+  'xll',
+  'wsc',
+  'sct',
+  'psm1',
+  'msix',
+  'appx',
+  'appinstaller',
+  'diagcab',
+  'library-ms',
+  'search-ms',
+  'scf',
+  'inf',
+  'gadget',
+  'iso',
+  'img',
+  'vhd',
 ]);
 
 const MACOS_EXECUTABLE_EXTENSIONS = new Set(['app', 'command']);
@@ -98,7 +116,7 @@ export async function validateHostPath(
   if (op === 'open' && isExecutableHostPath(target, platform)) {
     throw new Error(`Refusing to open executable host path ${target}`);
   }
-  if (op === 'open' && platform !== 'win32') {
+  if (op === 'open' && platform === process.platform) {
     try {
       const resolved = await realpath(target);
       if (isExecutableHostPath(resolved, platform)) {
