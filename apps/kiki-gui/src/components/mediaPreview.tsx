@@ -309,7 +309,7 @@ export function MediaPreviewProvider({
           (tab) =>
             tab.kind === 'resource' &&
             tab.resource.source.kind === 'host-file' &&
-            dirtyPaths.has(tab.resource.source.path) &&
+            (dirtyPaths.has(tab.resource.source.path) || dirtyPaths.has(resolveHostPath(tab.resource.source.path, cwd))) &&
             !snapshot.tabsState.tabs.some((candidate) => previewTabKey(candidate, cwd) === previewTabKey(tab, cwd)),
         );
         if (kept.length === 0) return snapshot.tabsState;
@@ -340,7 +340,7 @@ export function MediaPreviewProvider({
         (tab) =>
           tab.kind === 'resource' &&
           tab.resource.source.kind === 'host-file' &&
-          dirtyPaths.has(tab.resource.source.path) &&
+          (dirtyPaths.has(tab.resource.source.path) || dirtyPaths.has(resolveHostPath(tab.resource.source.path, cwd))) &&
           !nextTabsState.tabs.some((candidate) => previewTabKey(candidate, cwd) === previewTabKey(tab, cwd)),
       );
       if (kept.length === 0) return nextTabsState;
@@ -528,21 +528,27 @@ export function MediaPreviewProvider({
   }, []);
 
   const reportDirty = useCallback((path: string, dirty: boolean) => {
+    const normalized = resolveHostPath(path, cwd);
     setDirtyPaths((previous) => {
-      const has = previous.has(path);
-      if (has === dirty) return previous;
+      if (dirty) {
+        if (previous.has(normalized)) return previous;
+        const next = new Set(previous);
+        next.add(normalized);
+        return next;
+      }
+      if (!previous.has(path) && !previous.has(normalized)) return previous;
       const next = new Set(previous);
-      if (dirty) next.add(path);
-      else next.delete(path);
+      next.delete(path);
+      next.delete(normalized);
       return next;
     });
-  }, []);
+  }, [cwd]);
 
   const requestClose = useCallback(
     (action: CloseAction) => {
       const currentTabs = tabsStateRef.current;
       const affected = affectedByClose(currentTabs, action, cwd);
-      const dirty = affected.filter((path) => dirtyPaths.has(path));
+      const dirty = affected.filter((path) => dirtyPaths.has(path) || dirtyPaths.has(resolveHostPath(path, cwd)));
       if (dirty.length > 0) {
         setConfirmClose({ dirty, action });
         return;

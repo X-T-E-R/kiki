@@ -135,11 +135,12 @@ export function ImageViewport({
   readonly onError?: () => void;
   readonly onContextMenu?: MouseEventHandler<HTMLDivElement>;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const phoneMode = usePhoneMode();
   const dpr = useDevicePixelRatio();
   const effectiveIdentity = identity ?? src;
   const [zoom, setZoom] = useState<'fit' | number>('fit');
+  const [backdrop, setBackdrop] = useState<'none' | 'checker' | 'light'>('none');
   const [natural, setNatural] = useState<{ readonly width: number; readonly height: number } | null>(null);
   const [viewportWidth, setViewportWidth] = useState(0);
   const scrollerRef = useRef<HTMLDivElement>(null);
@@ -164,6 +165,7 @@ export function ImageViewport({
   useEffect(() => {
     setNatural(null);
     setZoom('fit');
+    setBackdrop('none');
     anchor.current = null;
   }, [effectiveIdentity]);
 
@@ -273,6 +275,47 @@ export function ImageViewport({
                 {natural !== null ? <span data-image-zoom-percent className="w-9 shrink-0 text-right font-mono text-[11px] text-ink-faint">{percent}%</span> : null}
               </span>
             )}
+            <button
+              type="button"
+              data-image-backdrop-toggle
+              aria-pressed={backdrop !== 'none'}
+              title={
+                locale === 'zh'
+                  ? backdrop === 'none'
+                    ? '显示浅色透明底板'
+                    : backdrop === 'checker'
+                      ? '切换纯白底板'
+                      : '隐藏底板'
+                  : backdrop === 'none'
+                    ? 'Show light checkerboard backdrop'
+                    : backdrop === 'checker'
+                      ? 'Switch to solid white backdrop'
+                      : 'Hide backdrop'
+              }
+              aria-label={
+                locale === 'zh'
+                  ? backdrop === 'none'
+                    ? '显示浅色透明底板'
+                    : backdrop === 'checker'
+                      ? '切换纯白底板'
+                      : '隐藏底板'
+                  : backdrop === 'none'
+                    ? 'Show light checkerboard backdrop'
+                    : backdrop === 'checker'
+                      ? 'Switch to solid white backdrop'
+                      : 'Hide backdrop'
+              }
+              onClick={() => {
+                setBackdrop((current) => (current === 'none' ? 'checker' : current === 'checker' ? 'light' : 'none'));
+              }}
+              className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md border transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink ${
+                backdrop !== 'none'
+                  ? 'border-accent/60 bg-accent-soft text-accent-ink'
+                  : 'border-transparent text-ink-faint hover:text-ink'
+              }`}
+            >
+              <Icon name="layoutGrid" size={12} />
+            </button>
             {actions}
           </div>
         </div>
@@ -335,8 +378,11 @@ export function ImageViewport({
             setNatural({ width: nextWidth, height: nextHeight });
           }}
           onError={onError}
+          data-image-backdrop={backdrop}
           style={displayWidth === undefined ? undefined : { width: displayWidth, maxWidth: 'none' }}
-          className={`mx-auto block h-auto rounded-lg border border-hairline ${zoom === 'fit' ? 'max-w-full' : ''}`}
+          className={`mx-auto block h-auto rounded-lg border border-hairline ${zoom === 'fit' ? 'max-w-full' : ''} ${
+            backdrop === 'checker' ? 'kiki-image-checkerboard' : backdrop === 'light' ? 'bg-white' : ''
+          }`}
         />
       </div>
     </>

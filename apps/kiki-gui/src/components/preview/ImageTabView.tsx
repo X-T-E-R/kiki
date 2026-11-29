@@ -11,7 +11,9 @@ import { usePhoneMode } from '#/lib/layoutHooks';
 import { useOptionalConnection } from '#/state/connection';
 import { classifyHostFileReadError } from '#/state/hostFileEditor';
 import type { PreviewReadFailureReason, PreviewReadState } from '#/state/previewResource';
+import { CodeEditor } from '../CodeEditor';
 import { Icon } from '../icons';
+import { resolveImageMime } from '../imageActions';
 import { ImageViewport } from '../ImageViewport';
 import { useMessageImageMenu } from '../mediaParts';
 import { useMediaPreview } from '../mediaPreviewContext';
@@ -60,18 +62,25 @@ export function ImageTabView({
   const localKikiComputer = isLocalKikiComputer(connection);
   const remoteBrokered = connection?.connectionSource === 'remote';
   const name = basenameOf(path);
+  const isSvg = /\.svg$/iu.test(path);
   const [attempt, setAttempt] = useState(0);
   const [changedOnDisk, setChangedOnDisk] = useState(false);
+  const [viewMode, setViewMode] = useState<'rendered' | 'source'>('rendered');
   const [state, setState] = useState<
     | { readonly status: 'loading' }
     | { readonly status: 'error'; readonly reason: PreviewReadFailureReason }
-    | { readonly status: 'ready'; readonly url: string; readonly size: number; readonly etag?: string }
+    | { readonly status: 'ready'; readonly url: string; readonly size: number; readonly etag?: string; readonly svgText?: string; readonly generation: number }
   >({ status: 'loading' });
+  const generationRef = useRef(0);
   const imageMenu = useMessageImageMenu(
     { kind: 'image', path, name },
     state.status === 'ready' ? state.url : undefined,
     name,
   );
+
+  useEffect(() => {
+    setViewMode('rendered');
+  }, [path]);
 
   const reload = useCallback(() => {
     setChangedOnDisk(false);
@@ -105,8 +114,11 @@ export function ImageTabView({
     readPreviewFileBytes(client, path, { sessionId, workspaceRoot, localKikiComputer, remoteBrokered }).then(
       ({ bytes, mime, etag }) => {
         if (cancelled) return;
-        objectUrl = URL.createObjectURL(new Blob([bytes as BlobPart], { type: mime }));
-        setState({ status: 'ready', url: objectUrl, size: bytes.byteLength, etag });
+        const resolvedMime = resolveImageMime(bytes, mime) ?? mime;
+        objectUrl = URL.createObjectURL(new Blob([bytes as BlobPart], { type: resolvedMime }));
+        const svgText = isSvg ? new TextDecoder('utf-8').decode(bytes) : undefined;
+        generationRef.current += 1;
+        setState({ status: 'ready', url: objectUrl, size: bytes.byteLength, etag, svgText, generation: generationRef.current });
       },
       (error: unknown) => {
         if (!cancelled) setState({ status: 'error', reason: classifyHostFileReadError(error) });
@@ -116,7 +128,7 @@ export function ImageTabView({
       cancelled = true;
       if (objectUrl !== undefined) URL.revokeObjectURL(objectUrl);
     };
-  }, [attempt, client, localKikiComputer, path, remoteBrokered, sessionId, workspaceRoot]);
+  }, [attempt, client, isSvg, localKikiComputer, path, remoteBrokered, sessionId, workspaceRoot]);
 
   const lastProbeAtRef = useRef(0);
   const checkDiskChange = useCallback(async (force = false) => {
@@ -231,11 +243,82 @@ export function ImageTabView({
     );
   }
 
+  const svgModeToggle = isSvg && state.svgText !== undefined ? (
+    <span
+      role="group"
+      aria-label={t('preview.rendered')}
+      data-svg-view-mode
+      className="flex shrink-0 items-center gap-0.5 rounded-md bg-ink/[0.05] p-0.5 text-[11px]"
+    >
+      {(['rendered', 'source'] as const).map((option) => (
+        <button
+          key={option}
+          type="button"
+          aria-pressed={viewMode === option}
+          data-svg-mode={option}
+          onClick={() => { setViewMode(option); }}
+          className={`rounded-[5px] px-2 py-0.5 transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink ${
+            viewMode === option ? 'bg-paper text-ink shadow-[var(--kiki-sheet-shadow)]' : 'text-ink-faint hover:text-ink-soft'
+          }`}
+        >
+          {option === 'rendered' ? t('preview.rendered') : t('preview.source')}
+        </button>
+      ))}
+    </span>
+  ) : null;
+
+  if (isSvg && viewMode === 'source' && state.svgText !== undefined) {
+    const sourceActions = (
+      <>
+        {svgModeToggle}
+        <HeaderFileActions
+          path={path}
+          name={name}
+          sessionId={sessionId}
+          workspaceRoot={workspaceRoot}
+          resourceType="image"
+          canDownload
+          contentText={state.svgText}
+          onReload={reload}
+          widthTier={headerSlot.widthTier}
+        />
+      </>
+    );
+    return (
+      <>
+        {useUnifiedHead ? (
+          <PreviewHeaderActionsPortal active={visible}>
+            {sourceActions}
+          </PreviewHeaderActionsPortal>
+        ) : (
+          <div data-preview-secondary-bar className="flex h-9 shrink-0 items-center gap-2 border-b border-hairline px-3">
+            <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-faint" title={path}>
+              {compact ? name : path}
+            </span>
+            {sourceActions}
+          </div>
+        )}
+        {changedOnDisk ? <ChangedOnDiskStrip onReload={reload} /> : null}
+        <div className="flex min-h-0 flex-1 flex-col bg-paper" data-svg-source-editor>
+          <CodeEditor
+            path={path}
+            value={state.svgText}
+            generation={state.generation}
+            readOnly
+            onChange={() => {}}
+            ariaLabel={name}
+          />
+        </div>
+      </>
+    );
+  }
+
   return (
     <>
       {compact ? (
         useUnifiedHead ? (
           <PreviewHeaderActionsPortal active={visible}>
+            {svgModeToggle}
             <HeaderFileActions
               path={path}
               name={name}
@@ -252,6 +335,7 @@ export function ImageTabView({
             <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-faint" title={path}>
               {name}
             </span>
+            {svgModeToggle}
             <HeaderFileActions
               path={path}
               name={name}
@@ -276,6 +360,7 @@ export function ImageTabView({
         onError={() => { setState({ status: 'error', reason: 'corrupted' }); }}
         actions={
           <>
+            {svgModeToggle}
             <button
               type="button"
               onClick={reload}

@@ -246,12 +246,7 @@ export function PreviewWorkspace({
   );
   const isOrdinaryActiveTab =
     activeTabModel !== undefined &&
-    activeTabModel.kind !== 'panel' &&
-    !(
-      activeTabModel.kind === 'resource' &&
-      activeTabModel.resource.source.kind === 'host-file' &&
-      (activeTabModel.resource.type === 'video' || activeTabModel.resource.type === 'audio')
-    );
+    activeTabModel.kind !== 'panel';
   const unifiedHead = isOrdinaryActiveTab && (widthTier === 'compact' || normalizedTabs.length === 1);
   const headerSlotValue = useMemo<PreviewHeaderSlotContextValue>(
     () => ({
@@ -832,8 +827,11 @@ function HostFileResourceTabView({
       ) : resourceType === 'video' ? (
         <VideoTabView
           path={filePath}
+          scopeId={connection?.scopeId}
           sessionId={sessionId}
           workspaceRoot={workspaceRoot}
+          visible={visible}
+          fileWriteEpoch={fileWriteEpoch}
           externalReloadNonce={externalReloadNonce}
           onCloseTab={onCloseTab}
           onReadStateChange={onReadStateChange}
@@ -844,6 +842,8 @@ function HostFileResourceTabView({
           scopeId={connection?.scopeId}
           sessionId={sessionId}
           workspaceRoot={workspaceRoot}
+          visible={visible}
+          fileWriteEpoch={fileWriteEpoch}
           externalReloadNonce={externalReloadNonce}
           onCloseTab={onCloseTab}
           onReadStateChange={onReadStateChange}
@@ -855,6 +855,7 @@ function HostFileResourceTabView({
           workspaceRoot={workspaceRoot}
           client={connection?.client}
           active={visible}
+          fileWriteEpoch={fileWriteEpoch}
           externalReloadNonce={externalReloadNonce}
           onReadStateChange={
             onReadStateChange === undefined

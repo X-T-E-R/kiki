@@ -1314,9 +1314,9 @@ describe('PreviewWorkspace media tabs', () => {
     expect(video.hasAttribute('controls')).toBe(true);
     expect(video.getAttribute('src')).toBe('blob:mock');
     // The download anchor renders; the desktop opener pair does not (browser host).
-    expect(panel.querySelector('[data-download-file]')).not.toBeNull();
-    expect(panel.querySelector('[data-open-default-app]')).toBeNull();
-    expect(panel.querySelector('[data-reveal-file]')).toBeNull();
+    expect(workspace().querySelector('[data-download-file]')).not.toBeNull();
+    expect(workspace().querySelector('[data-open-default-app]')).toBeNull();
+    expect(workspace().querySelector('[data-reveal-file]')).toBeNull();
   });
 
   it('plays common audio files with native controls from the original bytes', async () => {
@@ -1333,10 +1333,10 @@ describe('PreviewWorkspace media tabs', () => {
     const audio = panel.querySelector<HTMLAudioElement>('audio[data-preview-audio]')!;
     expect(audio.hasAttribute('controls')).toBe(true);
     expect(audio.getAttribute('src')).toBe('blob:mock');
-    expect(panel.querySelector('[data-audio-meta]')?.textContent).toBe('4 B');
-    expect(panel.querySelector('[data-download-file]')).not.toBeNull();
-    expect(panel.querySelector('[data-open-default-app]')).toBeNull();
-    expect(panel.querySelector('[data-reveal-file]')).toBeNull();
+    expect(workspace().querySelector('[data-audio-meta]')?.textContent).toBe('4 B');
+    expect(workspace().querySelector('[data-download-file]')).not.toBeNull();
+    expect(workspace().querySelector('[data-open-default-app]')).toBeNull();
+    expect(workspace().querySelector('[data-reveal-file]')).toBeNull();
   });
 
   it('keeps a real audio read failure visible and retries the original read', async () => {
@@ -1415,16 +1415,16 @@ describe('PreviewWorkspace media tabs', () => {
       await openFile(probe.container, '/work/clips/intro.mp4');
       await act(async () => { await Promise.resolve(); });
       const panel = workspace().querySelector('[data-preview-tabpanel="/work/clips/intro.mp4"]')!;
-      expect(panel.querySelector('[data-download-file]')).not.toBeNull();
-      expect(panel.querySelector('[data-open-default-app]') !== null).toBe(expected);
-      expect(panel.querySelector('[data-reveal-file]') !== null).toBe(expected);
+      expect(workspace().querySelector('[data-download-file]')).not.toBeNull();
+      expect(workspace().querySelector('[data-open-default-app]') !== null).toBe(expected);
+      expect(workspace().querySelector('[data-reveal-file]') !== null).toBe(expected);
       if (expected) {
         await act(async () => {
-          panel.querySelector('[data-open-default-app]')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+          workspace().querySelector('[data-open-default-app]')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
         });
         expect(hostMock.openPath).toHaveBeenCalledWith('/work/clips/intro.mp4');
         await act(async () => {
-          panel.querySelector('[data-reveal-file]')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+          workspace().querySelector('[data-reveal-file]')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
         });
         expect(hostMock.revealPath).toHaveBeenCalledWith('/work/clips/intro.mp4');
       }

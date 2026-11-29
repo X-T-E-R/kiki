@@ -273,6 +273,19 @@ export class HostFileEditorController {
     if (dirty && this.snapshot.editing) this.scheduleAutosave();
   }
 
+  private async refreshPostSaveEtag(textToSave: string, fallbackEtag: string | undefined): Promise<string | undefined> {
+    try {
+      const refreshed = await this.options.readFile(this.options.path);
+      if (typeof refreshed === 'string') return undefined;
+      if (refreshed.etag !== undefined && refreshed.text === textToSave && !refreshed.truncated) {
+        return refreshed.etag;
+      }
+      return fallbackEtag;
+    } catch {
+      return undefined;
+    }
+  }
+
   /**
    * Save the buffer. Guards: not in edit mode, nothing dirty, a save in flight,
    * a parked conflict, or not editable all no-op. The on-disk probe runs first —
@@ -283,28 +296,33 @@ export class HostFileEditorController {
     if (!snap.editing || !snap.dirty || snap.saving || snap.conflict || !this.editable || this.disposed) return;
     const baseline = snap.savedText;
     const textToSave = snap.draft;
+    const saveLoadToken = this.loadToken;
     this.clearAutosave();
     this.patch({ saving: true });
     try {
       const current = await this.options.readFile(this.options.path);
-      if (this.disposed) return;
+      if (this.disposed || this.loadToken !== saveLoadToken) return;
       if ((typeof current === 'string' ? current : current.text) !== baseline ||
           (typeof current !== 'string' && (current.truncated || current.lossless === false))) {
         this.patch({ saving: false, conflict: true });
         return;
       }
       await this.options.writeFile!(this.options.path, textToSave);
-      if (this.disposed) return;
+      if (this.disposed || this.loadToken !== saveLoadToken) return;
+      const nextEtag = await this.refreshPostSaveEtag(textToSave, snap.etag);
+      if (this.disposed || this.loadToken !== saveLoadToken) return;
       const dirty = this.snapshot.draft !== textToSave;
       this.patch({
         saving: false,
         savedText: textToSave,
         dirty,
+        changedOnDisk: false,
+        etag: nextEtag,
         lastSavedAt: Date.now(),
       });
       if (dirty) this.scheduleAutosave();
     } catch (error) {
-      if (this.disposed) return;
+      if (this.disposed || this.loadToken !== saveLoadToken) return;
       this.patch({
         saving: false,
         error: error instanceof Error ? error.message : String(error),
@@ -329,21 +347,27 @@ export class HostFileEditorController {
     }
     if (!this.snapshot.editing || !this.editable) return;
     const textToSave = this.snapshot.draft;
+    const previousEtag = this.snapshot.etag;
+    const saveLoadToken = this.loadToken;
     this.clearAutosave();
     this.patch({ saving: true, conflict: false });
     try {
       await this.options.writeFile!(this.options.path, textToSave);
-      if (this.disposed) return;
+      if (this.disposed || this.loadToken !== saveLoadToken) return;
+      const nextEtag = await this.refreshPostSaveEtag(textToSave, previousEtag);
+      if (this.disposed || this.loadToken !== saveLoadToken) return;
       const dirty = this.snapshot.draft !== textToSave;
       this.patch({
         saving: false,
         savedText: textToSave,
         dirty,
+        changedOnDisk: false,
+        etag: nextEtag,
         lastSavedAt: Date.now(),
       });
       if (dirty) this.scheduleAutosave();
     } catch (error) {
-      if (this.disposed) return;
+      if (this.disposed || this.loadToken !== saveLoadToken) return;
       this.patch({
         saving: false,
         error: error instanceof Error ? error.message : String(error),

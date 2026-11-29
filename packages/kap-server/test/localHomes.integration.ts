@@ -514,6 +514,8 @@ describe('local-homes loopback broker routes', () => {
     expect(minted.size).toBe(mp4Bytes.byteLength);
 
     const proxyPath = `/local-homes/${encodeURIComponent(childMeta.id)}/media-preview/${minted.preview_id}`;
+    const apiMediaUrl = `${baseUrl(main)}/api/local-homes/${encodeURIComponent(childMeta.id)}/media-preview/${minted.preview_id}`;
+
     const rangeRes = await fetch(`${baseUrl(main)}${proxyPath}`, {
       headers: { range: 'bytes=0-15' },
     });
@@ -522,11 +524,32 @@ describe('local-homes loopback broker routes', () => {
     expect(rangeRes.headers.get('content-range')).toBe(`bytes 0-15/${mp4Bytes.byteLength}`);
     expect(Buffer.from(await rangeRes.arrayBuffer()).toString('utf8')).toBe('0123456789abcdef');
 
+    const fullApiRes = await fetch(apiMediaUrl);
+    expect(fullApiRes.status).toBe(200);
+    expect(Buffer.from(await fullApiRes.arrayBuffer()).equals(mp4Bytes)).toBe(true);
+
+    const headApiRes = await fetch(apiMediaUrl, { method: 'HEAD' });
+    expect(headApiRes.status).toBe(200);
+    expect(headApiRes.headers.get('content-length')).toBe(String(mp4Bytes.byteLength));
+
+    const rangeApiRes = await fetch(apiMediaUrl, { headers: { range: 'bytes=4-11' } });
+    expect(rangeApiRes.status).toBe(206);
+    expect(Buffer.from(await rangeApiRes.arrayBuffer()).toString('utf8')).toBe('456789ab');
+
+    const postNoAuth = await fetch(apiMediaUrl, { method: 'POST' });
+    expect(postNoAuth.status).toBe(401);
+
     const badIdRes = await fetch(`${baseUrl(main)}/local-homes/${encodeURIComponent(childMeta.id)}/media-preview/not-a-hex-id`);
     expect(badIdRes.status).toBe(404);
 
+    const badIdNoAuth = await fetch(`${baseUrl(main)}/api/local-homes/${encodeURIComponent(childMeta.id)}/media-preview/not-64-hex`);
+    expect(badIdNoAuth.status).toBe(401);
+
     const nonMediaPathRes = await fetch(`${baseUrl(main)}/local-homes/${encodeURIComponent(childMeta.id)}/meta`);
     expect(nonMediaPathRes.status).toBe(404);
+
+    const metaNoAuth = await fetch(`${baseUrl(main)}/api/local-homes/${encodeURIComponent(childMeta.id)}/meta`);
+    expect(metaNoAuth.status).toBe(401);
 
     const forgedHostStatus = await new Promise<number>((resolve, reject) => {
       const req = httpRequest(
@@ -566,5 +589,8 @@ describe('local-homes loopback broker routes', () => {
 
     const afterRevokeRes = await fetch(`${baseUrl(main)}${proxyPath}`);
     expect(afterRevokeRes.status).toBe(404);
+
+    const afterRevokeApiRes = await fetch(apiMediaUrl);
+    expect(afterRevokeApiRes.status).toBe(404);
   }, 30_000);
 });

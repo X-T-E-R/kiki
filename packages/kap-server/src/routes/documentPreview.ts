@@ -1,10 +1,13 @@
-import { readFile, stat } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { access, readdir, readFile, stat } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { FastifyRequest } from 'fastify';
 
 import {
   Error2,
   ErrorCodes,
+  IBootstrapService,
   IRuntimeResolver,
   ISessionContext,
   ISessionIndex,
@@ -272,14 +275,74 @@ export async function renderOfficeDocument(core: Scope, request: OfficePreviewRe
   };
 }
 
-async function resolveOfficeBinary(core: Scope): Promise<string> {
+async function isExecutableFile(candidate: string): Promise<boolean> {
+  try {
+    const info = await stat(candidate);
+    if (!info.isFile()) return false;
+    if (process.platform !== 'win32') {
+      await access(candidate, constants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function findManagedOfficeBinary(homeDir: string): Promise<string | undefined> {
+  const pluginDataDir = join(homeDir, 'plugins', 'data', 'kiki-office');
+  try {
+    const entries = await readdir(pluginDataDir);
+    const matching = entries
+      .filter((entry) => (process.platform === 'win32'
+        ? /^officecli(?:-[^\s/\\]+)?\.exe$/iu.test(entry)
+        : /^officecli(?:-[^\s/\\]+)?$/iu.test(entry)))
+      .toSorted((left, right) => right.localeCompare(left, undefined, { numeric: true }));
+    for (const entry of matching) {
+      const candidate = join(pluginDataDir, entry);
+      if (await isExecutableFile(candidate)) return candidate;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+/** Resolve the `officecli` binary path from plugin settings, managed Kiki prerequisite directories, or standard user bin paths. */
+export async function resolveOfficeBinary(core: Scope): Promise<string> {
   const fallback = process.platform === 'win32' ? 'officecli.exe' : 'officecli';
   try {
     const values = await core.accessor.get(IPluginSettingsService).forExecution('kiki-office');
     const configured = values['officecliPath'];
     if (typeof configured === 'string' && configured.trim().length > 0) return configured.trim();
   } catch {
-    return fallback;
+  }
+  let homeDir: string | undefined;
+  try {
+    homeDir = core.accessor.get(IBootstrapService).homeDir;
+  } catch {
+    homeDir = undefined;
+  }
+  if (typeof homeDir === 'string' && homeDir.trim().length > 0) {
+    const managed = await findManagedOfficeBinary(homeDir);
+    if (managed !== undefined) return managed;
+  }
+  const userHome = homedir();
+  const candidates: string[] = [];
+  if (typeof homeDir === 'string' && homeDir.trim().length > 0) {
+    candidates.push(join(homeDir, 'bin', fallback));
+  }
+  if (userHome.length > 0) {
+    candidates.push(
+      join(userHome, '.kiki', 'bin', fallback),
+      join(userHome, '.local', 'bin', fallback),
+      join(userHome, '.cargo', 'bin', fallback),
+    );
+  }
+  if (process.platform === 'win32' && typeof process.env['LOCALAPPDATA'] === 'string' && process.env['LOCALAPPDATA'].length > 0) {
+    candidates.push(join(process.env['LOCALAPPDATA'], 'Microsoft', 'WinGet', 'Links', fallback));
+  }
+  for (const candidate of candidates) {
+    if (await isExecutableFile(candidate)) return candidate;
   }
   return fallback;
 }

@@ -20,6 +20,7 @@ import { useI18n } from '../../i18n';
 import { copyTextToClipboard } from '../../lib/clipboard';
 import { afterPaint } from '../../lib/afterPaint';
 import { useMediaQuery, usePhoneMode } from '../../lib/layoutHooks';
+import { isDarkTheme, onThemeChange } from '../../lib/theme';
 import { pushToast } from '../../lib/toasts';
 import { Icon } from '../icons';
 import { registerCodeBlockBody, unwrapDomAnnotationMarks } from './domAnnotationMarks';
@@ -66,29 +67,53 @@ let nextDiagramId = 0;
 function KikiMermaidBlock({ children, isIncomplete }: PreProps) {
   const { code } = extractCode(children);
   const engine = useMermaidEngine();
-  const [rendered, setRendered] = useState<{ source: string; url: string } | null>(null);
+  const [isDark, setIsDark] = useState(isDarkTheme);
+  const [rendered, setRendered] = useState<{ source: string; theme: 'dark' | 'default'; url: string } | null>(null);
+  const activeUrlRef = useRef<string | undefined>(undefined);
+
+  useEffect(() => {
+    setIsDark(isDarkTheme());
+    return onThemeChange(() => {
+      setIsDark(isDarkTheme());
+    });
+  }, []);
+
+  useEffect(() => () => {
+    if (activeUrlRef.current !== undefined) {
+      URL.revokeObjectURL(activeUrlRef.current);
+      activeUrlRef.current = undefined;
+    }
+  }, []);
 
   useEffect(() => {
     if (engine === null || isIncomplete === true || code === '') return;
     let active = true;
-    let url: string | undefined;
-    const id = `kiki-mermaid-${++nextDiagramId}`;
-    void engine.getMermaid().render(id, code).then(({ svg }) => {
+    const theme = isDark ? 'dark' : 'default';
+    const id = `kiki-mermaid-${theme}-${++nextDiagramId}`;
+    void engine.getMermaid({ theme }).render(id, code).then(({ svg }) => {
       if (!active) return;
-      url = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }));
-      setRendered({ source: code, url });
-    }).catch(() => { if (active) setRendered(null); });
+      const nextUrl = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }));
+      const previousUrl = activeUrlRef.current;
+      activeUrlRef.current = nextUrl;
+      if (previousUrl !== undefined) URL.revokeObjectURL(previousUrl);
+      setRendered({ source: code, theme, url: nextUrl });
+    }).catch(() => {
+      if (active) setRendered(null);
+    });
     return () => {
       active = false;
-      if (url !== undefined) URL.revokeObjectURL(url);
     };
-  }, [code, engine, isIncomplete]);
+  }, [code, engine, isDark, isIncomplete]);
 
   if (rendered?.source !== code || isIncomplete === true) {
     return <KikiCodeBlock isIncomplete={isIncomplete}>{children}</KikiCodeBlock>;
   }
   return (
-    <div data-base-ui-swipe-ignore="x" className="kiki-md-mermaid my-3 overflow-x-auto rounded-[10px] border border-hairline bg-panel p-3">
+    <div
+      data-base-ui-swipe-ignore="x"
+      data-mermaid-theme={rendered.theme}
+      className="kiki-md-mermaid my-3 overflow-x-auto rounded-[10px] border border-hairline bg-panel p-3"
+    >
       <img src={rendered.url} alt={code} className="mx-auto h-auto max-w-full" />
     </div>
   );

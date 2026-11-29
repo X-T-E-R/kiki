@@ -179,7 +179,9 @@ export function PreviewTabStrip({
       activeTab?.kind === 'resource' && activeTab.resource.source.kind === 'host-file'
         ? activeTab.resource.source.path
         : undefined;
-    const activeDirty = activeHostPath !== undefined && dirtyPaths.has(activeHostPath);
+    const activeDirty =
+      activeHostPath !== undefined &&
+      (dirtyPaths.has(activeHostPath) || dirtyPaths.has(resolveHostPath(activeHostPath, cwd)));
     return (
       <div
         data-preview-tab-strip
@@ -264,7 +266,9 @@ export function PreviewTabStrip({
                 tab.kind === 'resource' && tab.resource.source.kind === 'host-file'
                   ? tab.resource.source.path
                   : undefined;
-              const dirty = hostPath !== undefined && dirtyPaths.has(hostPath);
+              const dirty =
+                hostPath !== undefined &&
+                (dirtyPaths.has(hostPath) || dirtyPaths.has(resolveHostPath(hostPath, cwd)));
               return (
                 <div
                   key={key}
@@ -569,7 +573,9 @@ function PreviewResourceTabChip({
       : source.kind === 'session-copy'
         ? source.fileId
         : source.url || name;
-  const dirty = hostPath !== undefined && dirtyPaths.has(hostPath);
+  const dirty =
+    hostPath !== undefined &&
+    (dirtyPaths.has(hostPath) || dirtyPaths.has(resolveHostPath(hostPath, cwd)));
   const targetDraftKey = activeDraftKey ?? sessionId;
   const canMention = showInlineMention && targetDraftKey !== undefined && trustedPath !== undefined && !readFailed;
 
