@@ -1,8 +1,9 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { IncomingMessage } from 'node:http';
 import { webAccessEnableInputSchema, webAccessSharedConnectionsInputSchema, webSessionSummarySchema, type WebAccessEnableInput, type WebAccessStatus, type WebSessionSummary, type WebAccessLink } from '@kiki/protocol';
-import { readPrivateFile, writePrivateFile } from './auth/privateFiles';
+import { PrivateFileTooPermissiveError, readPrivateFile, writePrivateFile } from './auth/privateFiles';
 import { AdmissionError } from './connections/admission';
 
 const CODE_TTL = 10 * 60 * 1000;
@@ -39,25 +40,47 @@ export class WebAccess {
     this.timer.unref();
   }
   async ready(): Promise<void> {
+    let raw: Buffer;
     try {
-      const state = JSON.parse((await readPrivateFile(this.path)).toString('utf8')) as { input?: unknown; sessions?: unknown[]; sharedConnectionIds?: unknown };
+      raw = await readPrivateFile(this.path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
+    }
+    let input: WebAccessEnableInput | undefined;
+    try {
+      const state = JSON.parse(raw.toString('utf8')) as { input?: unknown; sessions?: unknown[]; sharedConnectionIds?: unknown };
+      if (state === null || typeof state !== 'object' || Array.isArray(state)) throw new Error('Invalid Web access store');
       if (state.sharedConnectionIds !== undefined) {
         for (const id of webAccessSharedConnectionsInputSchema.parse({ connectionIds: state.sharedConnectionIds }).connectionIds) this.sharedConnections.add(id);
       }
       if (state.input === undefined) return;
-      const input = webAccessEnableInputSchema.parse(state.input);
-      if (input.mode !== 'persistent' || !Array.isArray(state.sessions)) throw new Error('Invalid Web access store');
-      if (state.sharedConnectionIds === undefined && input.sharedConnectionIds !== undefined) {
-        for (const id of input.sharedConnectionIds) this.sharedConnections.add(id);
+      const parsedInput = webAccessEnableInputSchema.parse(state.input);
+      if (parsedInput.mode !== 'persistent' || !Array.isArray(state.sessions)) throw new Error('Invalid Web access store');
+      if (state.sharedConnectionIds === undefined && parsedInput.sharedConnectionIds !== undefined) {
+        for (const id of parsedInput.sharedConnectionIds) this.sharedConnections.add(id);
       }
-      for (const raw of state.sessions) {
-        const entry = webSessionSummarySchema.parse(raw);
-        const hash = (raw as StoredSession).digest;
+      for (const rawSession of state.sessions) {
+        const entry = webSessionSummarySchema.parse(rawSession);
+        const hash = (rawSession as StoredSession).digest;
         if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash) || this.sessions.has(entry.id)) throw new Error('Invalid Web session digest');
         if (entry.lastUsedAt + IDLE_TTL > this.now()) this.sessions.set(entry.id, { ...entry, digest: hash });
       }
-      this.listener = await this.startListener(input); this.input = { ...input, sharedConnectionIds: [...this.sharedConnections] };
-    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+      input = parsedInput;
+    } catch (error) {
+      if (error instanceof PrivateFileTooPermissiveError) throw error;
+      this.sharedConnections.clear();
+      this.sessions.clear();
+      this.input = undefined;
+      await rename(this.path, `${this.path}.corrupt-${this.now()}`).catch((renameError) => {
+        if ((renameError as NodeJS.ErrnoException).code !== 'ENOENT') throw renameError;
+      });
+      return;
+    }
+    if (input !== undefined) {
+      this.listener = await this.startListener(input);
+      this.input = { ...input, sharedConnectionIds: [...this.sharedConnections] };
+    }
   }
   status(): WebAccessStatus {
     const enabled = this.listener !== undefined && (this.expiresAt === null || this.expiresAt > this.now());

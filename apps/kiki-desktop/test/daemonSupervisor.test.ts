@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { closeSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'pathe';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -11,6 +11,7 @@ import {
   resolveDaemonHeapCliArg,
   type SpawnedDaemonChild,
 } from '#/main/daemonSupervisor';
+import { PrefsAndUpdateService } from '#/main/prefsAndUpdateService';
 import {
   openDetachedBackendLogFd,
   readBackendLogTail,
@@ -1054,5 +1055,153 @@ describe('DaemonSupervisor', () => {
       signal: null,
       intentional: false,
     });
+  });
+
+  it('reclaims ensure.lock immediately when PID reuse changes processStartId and respects hard staleness ceiling', async () => {
+    const home = makeTempHome();
+    mkdirSync(join(home, 'server'), { recursive: true });
+    writeFileSync(
+      join(home, 'server', 'ensure.lock'),
+      JSON.stringify({
+        pid: 42424,
+        startedAtMs: 1_000,
+        nonce: 'old-owner-nonce',
+        processStartId: 'win32:111111111111',
+      }),
+    );
+
+    let spawned = 0;
+    const supervisor = new DaemonSupervisor(
+      {
+        electronBinary: '/opt/kiki/kiki-desktop',
+        serverEntry: '/opt/kiki/server-entry.mjs',
+        homeDir: home,
+      },
+      {
+        isPidAlive: (pid) => pid === 42424 || pid === 55555,
+        readProcessStartId: async (pid) => (pid === 42424 ? 'win32:222222222222' : 'win32:333333333333'),
+        now: () => 5_000,
+        openLogFd: (h) => ({ path: join(h, 'logs', 'desktop-backend.log'), fd: -1 }),
+        closeFd: () => undefined,
+        autoRecoverManagedExit: false,
+        spawnFn: () => {
+          spawned += 1;
+          mkdirSync(join(home, 'server', 'instances'), { recursive: true });
+          writeFileSync(join(home, 'server.local-owner'), 'tok-reclaimed');
+          writeFileSync(
+            join(home, 'server', 'instances', 'srv-reclaimed.json'),
+            JSON.stringify({ server_id: 'srv-reclaimed', pid: 55555, port: 44199, started_at: 5000 }),
+          );
+          return new FakeDaemonChild(55555);
+        },
+        fetchFn: async (input) => {
+          const url = new URL(requestUrlString(input));
+          if (url.port === '44199' && url.pathname === '/api/meta') {
+            return jsonResponse({ code: 0, data: { server_id: 'srv-reclaimed', home_id: 'main', desktop_managed: true } });
+          }
+          return jsonResponse({ code: 1 }, 404);
+        },
+        pollIntervalMs: 10,
+      },
+    );
+
+    const conn = await supervisor.discoverConnection();
+    expect(spawned).toBe(1);
+    expect(conn.config.url).toBe('http://127.0.0.1:44199');
+  });
+
+  it('does not suppress automatic recovery when hot-switch.json has a dead conductor PID or stale timestamp', async () => {
+    const runtimeRoot = makeTempHome();
+    const activeDir = join(runtimeRoot, 'active');
+    const home = makeTempHome();
+    mkdirSync(activeDir, { recursive: true });
+
+    let nowMs = 1_000_000;
+    let spawnCount = 0;
+    let alivePid = 0;
+    let serverReachable = true;
+    const supervisor = new DaemonSupervisor(
+      {
+        electronBinary: join(activeDir, 'kiki-desktop.exe'),
+        serverEntry: join(activeDir, 'server-entry.mjs'),
+        homeDir: home,
+      },
+      {
+        isPidAlive: (pid) => pid === alivePid,
+        now: () => nowMs,
+        openLogFd: (h) => ({ path: join(h, 'logs', 'desktop-backend.log'), fd: -1 }),
+        closeFd: () => undefined,
+        autoRecoverManagedExit: true,
+        spawnFn: () => {
+          spawnCount += 1;
+          const pid = 77000 + spawnCount;
+          alivePid = pid;
+          const port = 44200 + spawnCount;
+          mkdirSync(join(home, 'server', 'instances'), { recursive: true });
+          writeFileSync(join(home, 'server.local-owner'), `tok-hs-${spawnCount}`);
+          writeFileSync(
+            join(home, 'server', 'instances', `srv-hs-${spawnCount}.json`),
+            JSON.stringify({ server_id: `srv-hs-${spawnCount}`, pid, port, started_at: nowMs }),
+          );
+          serverReachable = true;
+          return new FakeDaemonChild(pid);
+        },
+        fetchFn: async (input) => {
+          const url = new URL(requestUrlString(input));
+          if (url.pathname === '/api/meta' && serverReachable) {
+            return jsonResponse({
+              code: 0,
+              data: { server_id: `srv-hs-${spawnCount}`, home_id: 'main', desktop_managed: true },
+            });
+          }
+          throw new Error('unreachable');
+        },
+        pollIntervalMs: 10,
+      },
+    );
+
+    await supervisor.discoverConnection();
+    expect(spawnCount).toBe(1);
+
+    writeFileSync(
+      join(runtimeRoot, 'hot-switch.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        phase: 'stopping',
+        pid: 999_999,
+        updatedAtUtc: new Date(nowMs).toISOString(),
+      }),
+    );
+    alivePid = 0;
+    serverReachable = false;
+    await supervisor.checkHealthAndRecoverIfNeeded();
+    expect(spawnCount).toBe(2);
+
+    writeFileSync(
+      join(runtimeRoot, 'hot-switch.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        phase: 'stopping',
+        updatedAtUtc: new Date(nowMs - 10 * 60_000).toISOString(),
+      }),
+    );
+    alivePid = 0;
+    serverReachable = false;
+    await supervisor.checkHealthAndRecoverIfNeeded();
+    expect(spawnCount).toBe(3);
+  });
+
+  it('quarantines corrupt desktop.json in PrefsAndUpdateService before falling back to defaults', async () => {
+    const home = makeTempHome();
+    writeFileSync(join(home, 'desktop.json'), '{truncated-prefs');
+    const prefs = new PrefsAndUpdateService({
+      mainHome: home,
+      getActiveHome: () => home,
+      resolveLaunchExecutable: () => '/opt/kiki/kiki-desktop',
+      now: () => 123456789,
+    });
+    expect(await prefs.readWindowTheme()).toBe('system');
+    const files = readdirSync(home);
+    expect(files.some((name) => name.startsWith('desktop.json.corrupt-'))).toBe(true);
   });
 });

@@ -3,7 +3,7 @@ import { Readable } from 'node:stream';
 import {
   Error2, ErrorCodes, IAgentLifecycleService, IAtomicDocumentStore, IBootstrapService, IFileService, IFileSystemStorageService,
   IBlobStore, ILogService, ISessionContext, ISessionIndex, ISessionManager, ISessionMetadata, IWorkAdmissionService, isError2,
-  sessionScopeOf, workspacePersistenceScope, type Scope,
+  isStorageError, StorageErrors, sessionScopeOf, workspacePersistenceScope, type Scope,
 } from '@kiki/agent-core-v2';
 import { ScopedMediaStore } from '@kiki/agent-core-v2/agent/media/sessionMediaStoreService';
 import { fileNotFoundError } from '@kiki/agent-core-v2/app/file/fileService';
@@ -283,8 +283,192 @@ export class PromptIngress {
       try { return await operation(); } finally { await lock.release(); }
     });
   }
-  private read(target: Target, key: string): Promise<Entry | undefined> {
-    return this.documents().get(`${target.scope}/prompt-ingress/requests`, `${key}.json`);
+  private async quarantineCorruptDoc(scope: string, key: string): Promise<void> {
+    const storage = this.core.accessor.get(IFileSystemStorageService);
+    const bytes = await storage.read(scope, key).catch(() => undefined);
+    if (bytes !== undefined) {
+      await storage.write(scope, `${key}.corrupt-${Date.now()}`, bytes).catch(() => {});
+      await storage.delete(scope, key).catch(() => {});
+    }
+  }
+  private isValidEntry(value: unknown): value is Entry {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+    const candidate = value as Partial<Entry>;
+    return (
+      candidate.version === 1 &&
+      typeof candidate.key === 'string' &&
+      candidate.key.length > 0 &&
+      typeof candidate.ordinal === 'number' &&
+      Number.isSafeInteger(candidate.ordinal) &&
+      candidate.ordinal >= 0 &&
+      typeof candidate.agentId === 'string' &&
+      typeof candidate.fingerprint === 'string' &&
+      typeof candidate.body === 'object' &&
+      candidate.body !== null &&
+      typeof candidate.createdAt === 'string' &&
+      typeof candidate.owner === 'string' &&
+      typeof candidate.admission === 'string' &&
+      typeof candidate.stage === 'string'
+    );
+  }
+  private isValidIndex(value: unknown): value is Index {
+    return (
+      typeof value === 'object' &&
+      value !== null &&
+      !Array.isArray(value) &&
+      typeof (value as Partial<Index>).next === 'number' &&
+      Number.isSafeInteger((value as Partial<Index>).next) &&
+      (value as Partial<Index>).next! >= 0
+    );
+  }
+  private isValidIndexPage(value: unknown): value is IndexPage {
+    return (
+      typeof value === 'object' &&
+      value !== null &&
+      !Array.isArray(value) &&
+      Array.isArray((value as Partial<IndexPage>).keys)
+    );
+  }
+  private async quarantineRequestAsHeld(target: Target, key: string, ordinal: number): Promise<Entry> {
+    const scope = `${target.scope}/prompt-ingress/requests`;
+    const fileKey = `${key}.json`;
+    await this.quarantineCorruptDoc(scope, fileKey);
+    let recoveredPayload: PromptSubmission | undefined;
+    try {
+      const rawPayload = await this.documents().get<unknown>(`${target.scope}/prompt-ingress/payloads`, fileKey);
+      if (
+        rawPayload !== null &&
+        typeof rawPayload === 'object' &&
+        !Array.isArray(rawPayload) &&
+        Array.isArray((rawPayload as Partial<PromptSubmission>).content)
+      ) {
+        recoveredPayload = rawPayload as PromptSubmission;
+      }
+    } catch {}
+    const promptId = typeof recoveredPayload?.prompt_id === 'string' && recoveredPayload.prompt_id.length > 0
+      ? recoveredPayload.prompt_id
+      : key;
+    const heldEntry: Entry = {
+      version: 1,
+      key,
+      ordinal,
+      agentId: 'main',
+      fingerprint: '',
+      body: {
+        prompt_id: promptId,
+        append_timing: recoveredPayload?.append_timing,
+        content: recoveredPayload !== undefined
+          ? this.preview(recoveredPayload.content)
+          : [{ type: 'text', text: '[Corrupt durable prompt quarantined]' }],
+      },
+      createdAt: new Date().toISOString(),
+      owner: this.owner,
+      admission: 'held',
+      stage: 'restoring',
+      error: {
+        code: 50001,
+        message: 'Corrupt durable prompt request metadata was quarantined; cancel or resubmit this prompt.',
+      },
+    };
+    await this.save(target, heldEntry);
+    return heldEntry;
+  }
+  private async read(target: Target, key: string, fallbackOrdinal?: number): Promise<Entry | undefined> {
+    const scope = `${target.scope}/prompt-ingress/requests`;
+    const fileKey = `${key}.json`;
+    try {
+      const value = await this.documents().get<unknown>(scope, fileKey);
+      if (value === undefined) return undefined;
+      if (this.isValidEntry(value)) return value;
+    } catch (error) {
+      if (!isStorageError(error, StorageErrors.codes.STORAGE_DECODE_FAILED)) throw error;
+    }
+    this.core.accessor.get(ILogService).warn('prompt ingress quarantining corrupt request document as held', { scope, key: fileKey });
+    return this.quarantineRequestAsHeld(target, key, fallbackOrdinal ?? 0);
+  }
+  private async readIndexOrRebuild(target: Target): Promise<Index> {
+    const scope = `${target.scope}/prompt-ingress`;
+    try {
+      const value = await this.documents().get<unknown>(scope, INDEX_KEY);
+      if (value === undefined) return { next: 0 };
+      if (this.isValidIndex(value)) return value;
+    } catch (error) {
+      if (!isStorageError(error, StorageErrors.codes.STORAGE_DECODE_FAILED)) throw error;
+    }
+    this.core.accessor.get(ILogService).warn('prompt ingress quarantining corrupt index document', { scope, key: INDEX_KEY });
+    await this.quarantineCorruptDoc(scope, INDEX_KEY);
+    return this.rebuildIndexAndPages(target);
+  }
+  private async readPageOrRebuild(target: Target, pageNumber: number): Promise<IndexPage | undefined> {
+    const scope = `${target.scope}/prompt-ingress/pages`;
+    const fileKey = `${pageNumber}.json`;
+    try {
+      const value = await this.documents().get<unknown>(scope, fileKey);
+      if (value === undefined) return undefined;
+      if (this.isValidIndexPage(value)) return value;
+    } catch (error) {
+      if (!isStorageError(error, StorageErrors.codes.STORAGE_DECODE_FAILED)) throw error;
+    }
+    this.core.accessor.get(ILogService).warn('prompt ingress quarantining corrupt page document', { scope, key: fileKey });
+    await this.quarantineCorruptDoc(scope, fileKey);
+    await this.rebuildIndexAndPages(target);
+    return this.documents().get<IndexPage>(scope, fileKey);
+  }
+  private async rebuildIndexAndPages(target: Target): Promise<Index> {
+    const storage = this.core.accessor.get(IFileSystemStorageService);
+    const requestsScope = `${target.scope}/prompt-ingress/requests`;
+    const pagesScope = `${target.scope}/prompt-ingress/pages`;
+    const files = await storage.list(requestsScope).catch(() => [] as readonly string[]);
+    const pageMap = new Map<number, (string | null)[]>();
+    const corruptKeys: string[] = [];
+    let maxOrdinal = -1;
+    const placeEntry = (entry: Entry): void => {
+      if (entry.ordinal > maxOrdinal) maxOrdinal = entry.ordinal;
+      const pageNum = Math.floor(entry.ordinal / PAGE_SIZE);
+      const slot = entry.ordinal % PAGE_SIZE;
+      let keys = pageMap.get(pageNum);
+      if (keys === undefined) {
+        keys = [];
+        pageMap.set(pageNum, keys);
+      }
+      while (keys.length <= slot) keys.push(null);
+      keys[slot] = entry.key;
+    };
+    for (const filename of files) {
+      if (!filename.endsWith('.json') || filename.includes('.corrupt-')) continue;
+      const key = filename.slice(0, -'.json'.length);
+      let decoded: unknown;
+      let corrupt = false;
+      try {
+        decoded = await this.documents().get<unknown>(requestsScope, filename);
+      } catch (error) {
+        if (!isStorageError(error, StorageErrors.codes.STORAGE_DECODE_FAILED)) throw error;
+        corrupt = true;
+      }
+      if (!corrupt && this.isValidEntry(decoded)) {
+        placeEntry(decoded);
+      } else if (corrupt || decoded !== undefined) {
+        corruptKeys.push(key);
+      }
+    }
+    for (const key of corruptKeys) {
+      const heldEntry = await this.quarantineRequestAsHeld(target, key, maxOrdinal + 1);
+      placeEntry(heldEntry);
+    }
+    const existingPages = await storage.list(pagesScope).catch(() => [] as readonly string[]);
+    for (const filename of existingPages) {
+      if (!filename.endsWith('.json') || filename.includes('.corrupt-')) continue;
+      const num = Number(filename.slice(0, -'.json'.length));
+      if (!pageMap.has(num)) {
+        await storage.delete(pagesScope, filename).catch(() => {});
+      }
+    }
+    for (const [pageNum, keys] of pageMap) {
+      await this.documents().set<IndexPage>(pagesScope, `${pageNum}.json`, { keys });
+    }
+    const rebuilt: Index = { next: maxOrdinal + 1 };
+    await this.documents().set<Index>(`${target.scope}/prompt-ingress`, INDEX_KEY, rebuilt);
+    return rebuilt;
   }
   private async payload(target: Target, key: string): Promise<PromptSubmission> {
     const body = await this.documents().get<PromptSubmission>(`${target.scope}/prompt-ingress/payloads`, `${key}.json`);
@@ -298,8 +482,8 @@ export class PromptIngress {
     return `${target.scope}\0${entry.ordinal}\0${entry.key}`;
   }
   private async ensureIndexNext(target: Target, minNext: number): Promise<void> {
-    const index = await this.documents().get<Index>(`${target.scope}/prompt-ingress`, INDEX_KEY);
-    if (index !== undefined && index.next >= minNext) return;
+    const index = await this.readIndexOrRebuild(target);
+    if (index.next >= minNext) return;
     await this.documents().set<Index>(`${target.scope}/prompt-ingress`, INDEX_KEY, { next: minNext });
   }
   private async publish(target: Target, entry: Entry, holdsIndexLock = false): Promise<void> {
@@ -330,13 +514,25 @@ export class PromptIngress {
     this.publishedPageKeys.add(token);
   }
   private async ensurePageKey(target: Target, entry: Entry): Promise<void> {
-    await this.documents().update<IndexPage>(`${target.scope}/prompt-ingress/pages`, `${Math.floor(entry.ordinal / PAGE_SIZE)}.json`, current => {
+    const pageNum = Math.floor(entry.ordinal / PAGE_SIZE);
+    const scope = `${target.scope}/prompt-ingress/pages`;
+    const fileKey = `${pageNum}.json`;
+    const updatePage = () => this.documents().update<IndexPage>(scope, fileKey, current => {
       const slot = entry.ordinal % PAGE_SIZE;
-      if (current?.keys[slot] === entry.key) return current;
-      const keys = [...(current?.keys ?? [])];
+      const validCurrent = this.isValidIndexPage(current) ? current : undefined;
+      if (validCurrent?.keys[slot] === entry.key) return validCurrent;
+      const keys = [...(validCurrent?.keys ?? [])];
       keys[slot] = entry.key;
       return { keys };
     });
+    try {
+      await updatePage();
+    } catch (error) {
+      if (!isStorageError(error, StorageErrors.codes.STORAGE_DECODE_FAILED)) throw error;
+      await this.quarantineCorruptDoc(scope, fileKey);
+      await this.rebuildIndexAndPages(target);
+      await updatePage();
+    }
   }
   private preview(content: PromptSubmission['content']): PromptSubmission['content'] {
     let text = '';
@@ -440,7 +636,7 @@ export class PromptIngress {
       return this.lockedIndex(target, async () => {
         const [raced, index] = await Promise.all([
           this.read(target, key),
-          this.documents().get<Index>(`${target.scope}/prompt-ingress`, INDEX_KEY),
+          this.readIndexOrRebuild(target),
         ]);
         if (raced !== undefined) {
           if (raced.fingerprint !== fingerprint) throw new Error2(ErrorCodes.PROMPT_ID_CONFLICT, 'This prompt_id already belongs to another request.');
@@ -496,10 +692,8 @@ export class PromptIngress {
     if (!Number.isSafeInteger(pageNumber) || pageNumber < 0 || (cursor !== undefined && String(pageNumber) !== cursor)) {
       throw new Error2(ErrorCodes.REQUEST_INVALID, 'Invalid durable prompt cursor.');
     }
-    const [index, page] = await Promise.all([
-      this.documents().get<Index>(`${target.scope}/prompt-ingress`, INDEX_KEY),
-      this.documents().get<IndexPage>(`${target.scope}/prompt-ingress/pages`, `${pageNumber}.json`),
-    ]);
+    const index = await this.readIndexOrRebuild(target);
+    const page = await this.readPageOrRebuild(target, pageNumber);
     const items: PromptIngressItem[] = [];
     for (const key of page?.keys ?? []) {
       if (key === null || key === undefined) continue;

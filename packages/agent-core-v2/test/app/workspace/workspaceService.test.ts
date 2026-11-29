@@ -798,6 +798,23 @@ describe('WorkspaceService (file-backed)', () => {
     const afterMerge = await readWorkspacesJson();
     expect(Object.keys(afterMerge.workspaces)).toEqual([unrelatedId]);
   });
+
+  it('quarantines corrupt or 0-byte workspaces.json and rebuilds cleanly from disk', async () => {
+    const projectRoot = join(homeDir, 'recover-project');
+    await fsp.mkdir(projectRoot, { recursive: true });
+    const registry = build();
+    await registry.createOrTouch(projectRoot);
+    await fsp.writeFile(join(homeDir, 'workspaces.json'), '{truncated', 'utf8');
+
+    const reopened = await restart();
+    await expect(reopened.list()).resolves.toBeDefined();
+    const entries = await fsp.readdir(homeDir);
+    expect(entries.some((name) => name.startsWith('workspaces.json.corrupt-'))).toBe(true);
+
+    await fsp.writeFile(join(homeDir, 'workspaces.json'), 'null', 'utf8');
+    const reopenedNull = await restart();
+    await expect(reopenedNull.list()).resolves.toBeDefined();
+  });
 });
 
 describe('workspaceRootKey', () => {

@@ -45,6 +45,15 @@ function delay(ms: number): Promise<void> {
   });
 }
 
+/** Formats a bigint stat record into the canonical storage file identity string. */
+export function formatFileStatIdentity(info: {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly birthtimeNs: bigint;
+}): string | undefined {
+  return info.ino > 0n ? `${info.dev}:${info.ino}:${info.birthtimeNs}` : undefined;
+}
+
 /** Retries only the open itself. A later write, sync, or close is not repeated. */
 export async function openAppendAfterTransientDenial(
   openFile: () => Promise<FileHandle>,
@@ -223,20 +232,35 @@ export class FileStorageService implements IFileSystemStorageService {
     options: StorageReadOptions = {},
   ): AsyncIterable<Uint8Array> {
     const filePath = this.pathFor(scope, key);
-    const stream = createReadStream(filePath, {
-      start: range?.start,
-      end: range?.end,
-      signal: options.signal,
-      highWaterMark: options.chunkBytes ?? 1024 * 1024,
-    });
-    try {
-      for await (const chunk of stream) {
-        yield chunk as Uint8Array;
+    for (let attempt = 0; ; attempt += 1) {
+      let emitted = false;
+      const stream = createReadStream(filePath, {
+        start: range?.start,
+        end: range?.end,
+        signal: options.signal,
+        highWaterMark: options.chunkBytes ?? 1024 * 1024,
+      });
+      try {
+        for await (const chunk of stream) {
+          emitted = true;
+          yield chunk as Uint8Array;
+        }
+        return;
+      } catch (error) {
+        options.signal?.throwIfAborted();
+        if (isEnoent(error)) return;
+        const code = (error as NodeJS.ErrnoException).code;
+        if (
+          !emitted &&
+          code !== undefined &&
+          TRANSIENT_OPEN_CODES.has(code) &&
+          attempt < TRANSIENT_OPEN_ATTEMPTS - 1
+        ) {
+          await delay(TRANSIENT_OPEN_DELAY_MS);
+          continue;
+        }
+        throw toStorageIoError(error, { path: filePath, op: 'read' });
       }
-    } catch (error) {
-      options.signal?.throwIfAborted();
-      if (isEnoent(error)) return;
-      throw toStorageIoError(error, { path: filePath, op: 'read' });
     }
   }
 
@@ -438,7 +462,7 @@ export class FileStorageService implements IFileSystemStorageService {
       const info = await stat(filePath, { bigint: true });
       return {
         size: Number(info.size),
-        identity: info.ino > 0n ? `${info.dev}:${info.ino}:${info.birthtimeNs}` : undefined,
+        identity: formatFileStatIdentity(info),
         revision: `${info.mtimeNs}:${info.ctimeNs}`,
       };
     } catch (error) {

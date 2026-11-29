@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'pathe';
 import { Disposable, toDisposable } from '#/_base/di/lifecycle';
 import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
@@ -81,7 +82,29 @@ export class SqliteQueryStore extends Disposable implements IQueryStore {
     const ready = this.ready();
     const worker = signal === undefined ? await ready : await abortable(ready, signal);
     signal?.throwIfAborted();
-    return worker.request<T>(operation, signal);
+    try {
+      return await worker.request<T>(operation, signal);
+    } catch (error) {
+      if (isSqliteCorruptionError(error)) {
+        await this.recover();
+        this.quarantineDatabaseFile();
+      }
+      throw error;
+    }
+  }
+
+  private quarantineDatabaseFile(): void {
+    const dbPath = join(this.directory, 'index.sqlite');
+    const stamp = Date.now();
+    if (existsSync(dbPath)) {
+      try {
+        renameSync(dbPath, `${dbPath}.corrupt-${stamp}`);
+      } catch {
+        rmSync(dbPath, { force: true });
+      }
+    }
+    rmSync(`${dbPath}-wal`, { force: true });
+    rmSync(`${dbPath}-shm`, { force: true });
   }
 
   private async reclaimStaging(worker: QueryStoreWorker): Promise<void> {
@@ -203,6 +226,18 @@ class SqliteQuery<T> implements IQuery<T> {
   limit(count: number): IQuery<T> { this.count = count; return this; }
   cursor(cursor: string | undefined): IQuery<T> { this.continuation = cursor; return this; }
   execute(signal?: AbortSignal): Promise<Page<T>> { return this.executeQuery({ collection: this.collection, filter: this.filter, column: this.column, sort: this.sort, limit: this.count, cursor: this.continuation }, signal); }
+}
+
+function isSqliteCorruptionError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const candidate = error as { errcode?: unknown; errstr?: unknown; message?: unknown };
+  if (typeof candidate.errcode === 'number') {
+    const primary = candidate.errcode & 0xff;
+    if (primary === 11 || primary === 26) return true;
+  }
+  if (typeof candidate.errstr === 'string' && /SQLITE_CORRUPT|SQLITE_NOTADB/i.test(candidate.errstr)) return true;
+  if (typeof candidate.message === 'string' && /database disk image is malformed|file is not a database|malformed database schema|SQLITE_CORRUPT|SQLITE_NOTADB|Unsupported query-store SQLite schema|Unrecognized query-store SQLite database/i.test(candidate.message)) return true;
+  return false;
 }
 
 registerScopedService(LifecycleScope.App, IQueryStore, SqliteQueryStore, ScopeActivation.OnScopeCreated, 'storage');

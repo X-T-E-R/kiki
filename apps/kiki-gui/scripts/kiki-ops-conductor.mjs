@@ -7,10 +7,13 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
+  closeSync,
   copyFileSync,
   existsSync,
+  fsyncSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   readlinkSync,
@@ -86,12 +89,34 @@ export function sha256File(filePath) {
 }
 
 export function writeTextAtomic(filePath, content) {
-  mkdirSync(dirname(filePath), { recursive: true });
-  const tempPath = join(dirname(filePath), `.${basename(filePath)}.${randomBytes(8).toString('hex')}.tmp`);
-  writeFileSync(tempPath, content, 'utf8');
+  const dir = dirname(filePath);
+  mkdirSync(dir, { recursive: true });
+  const tempPath = join(dir, `.${basename(filePath)}.${randomBytes(8).toString('hex')}.tmp`);
+  let fd;
   try {
+    fd = openSync(tempPath, 'wx', 0o600);
+    writeFileSync(fd, content, 'utf8');
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = undefined;
     renameSync(tempPath, filePath);
+    if (process.platform !== 'win32') {
+      let dirFd;
+      try {
+        dirFd = openSync(dir, 'r');
+        fsyncSync(dirFd);
+      } catch {
+        // Best-effort directory sync on filesystems that allow directory fsync.
+      } finally {
+        if (dirFd !== undefined) {
+          try { closeSync(dirFd); } catch {}
+        }
+      }
+    }
   } catch (error) {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch {}
+    }
     rmSync(tempPath, { force: true });
     throw error;
   }
@@ -114,6 +139,37 @@ function readJsonIfExists(filePath) {
   } catch (error) {
     throw new Error(`Invalid JSON in ${filePath}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
   }
+}
+
+function quarantineCorruptJsonFile(filePath) {
+  const corruptPath = `${filePath}.corrupt-${Date.now()}`;
+  try {
+    renameSync(filePath, corruptPath);
+    return corruptPath;
+  } catch {
+    rmSync(filePath, { force: true });
+    return null;
+  }
+}
+
+function readJsonIfExistsOrQuarantine(filePath) {
+  let raw;
+  try {
+    raw = readFileSync(filePath, 'utf8');
+  } catch (error) {
+    if (error && typeof error === 'object' && error.code === 'ENOENT') return null;
+    throw new Error(`Failed to read JSON file ${filePath}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  }
+  try {
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed;
+    }
+  } catch {
+    // Fall through to quarantine below.
+  }
+  quarantineCorruptJsonFile(filePath);
+  return null;
 }
 
 function assertNotSymlinkOrReparse(targetPath, label) {
@@ -1293,7 +1349,7 @@ export async function reconcileSwitch({
   const resolvedRuntime = resolve(runtimeRoot);
   const resolvedHome = resolve(kikiHome);
   const resolvedReportPath = resolve(reportPath ?? join(resolvedRuntime, 'hot-switch-report.json'));
-  const report = readJsonIfExists(resolvedReportPath);
+  const report = readJsonIfExistsOrQuarantine(resolvedReportPath);
 
   const targets = [];
   const seen = new Set();
@@ -1866,14 +1922,16 @@ export async function rollbackRuntime({
   const resolvedHome = resolve(kikiHome);
   const resolvedLedger = resolve(ledgerPath ?? join(resolvedRuntime, 'hot-switch-ledger.json'));
   const statePath = join(resolvedRuntime, 'hot-switch.json');
-  const existingState = readJsonIfExists(statePath);
-  const existingLedger = readJsonIfExists(resolvedLedger);
+  const existingState = readJsonIfExistsOrQuarantine(statePath);
+  const existingLedger = readJsonIfExistsOrQuarantine(resolvedLedger);
+  const currentManifest = readJsonIfExistsOrQuarantine(join(resolvedRuntime, 'current.json'));
 
   const resolvedReleaseId =
     releaseId ??
     existingState?.oldReleaseId ??
     existingLedger?.switchSnapshot?.previousReleaseId ??
     existingLedger?.liveServer?.releaseId ??
+    currentManifest?.previousReleaseId ??
     null;
   const resolvedBuildId =
     expectedCommit ??
@@ -1912,6 +1970,8 @@ export async function rollbackRuntime({
     const seededState = {
       schemaVersion: 1,
       phase: 'starting_failed',
+      pid: process.pid,
+      updatedAtUtc: new Date().toISOString(),
       kikiHome: resolvedHome,
       oldReleaseId: resolvedReleaseId,
       oldBuildId: resolvedBuildId ?? primarySnap?.oldBuildId ?? '',

@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync, rmSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { usageExportDestinationSchema, usageExportItemSchema, usageExportReceiptSchema, type UsageExportBatch, type UsageExportDestination, type UsageExportItem, type UsageExportQueue, type UsageExportReceipt } from '@kiki/protocol';
@@ -19,16 +19,41 @@ interface ProjectionPlan {
 }
 interface StoredVersionSummary { revision: number; hash: string; origins: string }
 interface ProjectionAccumulator { contribution: Contribution; pricingVersions: Set<string> }
+function isSqliteCorruptionError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const candidate = error as { errcode?: unknown; errstr?: unknown; message?: unknown };
+  if (typeof candidate.errcode === 'number') {
+    const primary = candidate.errcode & 0xff;
+    if (primary === 11 || primary === 26) return true;
+  }
+  if (typeof candidate.errstr === 'string' && /SQLITE_CORRUPT|SQLITE_NOTADB/i.test(candidate.errstr)) return true;
+  if (typeof candidate.message === 'string' && /database disk image is malformed|file is not a database|malformed database schema|SQLITE_CORRUPT|SQLITE_NOTADB/i.test(candidate.message)) return true;
+  return false;
+}
+
+function quarantineSqliteDatabaseSync(dbPath: string): void {
+  const stamp = Date.now();
+  if (existsSync(dbPath)) {
+    try {
+      renameSync(dbPath, `${dbPath}.corrupt-${stamp}`);
+    } catch {
+      rmSync(dbPath, { force: true });
+    }
+  }
+  rmSync(`${dbPath}-wal`, { force: true });
+  rmSync(`${dbPath}-shm`, { force: true });
+}
+
 /** Source staging is connection-local and file-backed; restart rebuilds it. Publication commits durable sources, metadata and outbox revisions in one FULL-synchronous transaction before bounded staging cleanup. */
 export class UsageExportStore {
-  private readonly db: DatabaseSync;
-  private readonly election: DatabaseSync;
+  private db!: DatabaseSync;
+  private election!: DatabaseSync;
   private readonly stmts = new Map<string, StatementSync>();
   private fence = '';
   private closed = false;
   private readonly projectedOrigins = new Map<string, Set<string>>();
   private projectionLane: Promise<void> = Promise.resolve();
-  private elected: boolean;
+  private elected = false;
   get writer(): boolean { return this.elected; }
   private stmt(sql: string): StatementSync {
     let statement = this.stmts.get(sql);
@@ -40,10 +65,48 @@ export class UsageExportStore {
   }
   constructor(path: string, private readonly legacyDisabled?: boolean) {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    this.election = new DatabaseSync(`${path}.writer.sqlite`);
-    this.election.exec('PRAGMA busy_timeout=0');
+    try {
+      this.initDatabases(path);
+    } catch (error) {
+      if (!isSqliteCorruptionError(error)) throw error;
+      this.closeHandlesQuietly();
+      quarantineSqliteDatabaseSync(path);
+      quarantineSqliteDatabaseSync(`${path}.writer.sqlite`);
+      this.initDatabases(path);
+    }
+  }
+  private closeHandlesQuietly(): void {
+    this.stmts.clear();
+    if (this.db !== undefined) {
+      try { this.db.close(); } catch {}
+    }
+    if (this.election !== undefined) {
+      try { if (this.elected) this.election.exec('ROLLBACK'); } catch {}
+      try { this.election.close(); } catch {}
+    }
+    this.elected = false;
+  }
+  private initDatabases(path: string): void {
+    const electionPath = `${path}.writer.sqlite`;
+    try {
+      this.election = new DatabaseSync(electionPath);
+      this.election.exec('PRAGMA busy_timeout=0');
+    } catch (error) {
+      if (!isSqliteCorruptionError(error)) throw error;
+      if (this.election !== undefined) {
+        try { this.election.close(); } catch {}
+      }
+      quarantineSqliteDatabaseSync(electionPath);
+      this.election = new DatabaseSync(electionPath);
+      this.election.exec('PRAGMA busy_timeout=0');
+    }
     let writer = false;
-    try { this.election.exec('BEGIN IMMEDIATE'); writer = true; } catch {}
+    try {
+      this.election.exec('BEGIN IMMEDIATE');
+      writer = true;
+    } catch (error) {
+      if (isSqliteCorruptionError(error)) throw error;
+    }
     this.elected = writer;
     this.db = new DatabaseSync(path);
     this.db.exec('PRAGMA busy_timeout=250;');

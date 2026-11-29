@@ -1,6 +1,6 @@
 import { execFile, spawn, type SpawnOptions } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { closeSync, existsSync, readFileSync } from 'node:fs';
+import { closeSync, existsSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, open, readdir, readFile, stat, unlink } from 'node:fs/promises';
 import { totalmem } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -19,6 +19,14 @@ import {
   type DesktopSshResolvedConnection,
   type RemoteConnection,
 } from '@kiki/protocol';
+import {
+  createEnsureLockPayload,
+  isEnsureLockStale,
+  parseEnsureLockContent,
+  readProcessStartId,
+  serializeEnsureLockPayload,
+  type ProcessStartIdReader,
+} from '#/main/ensureLock';
 import { canonicalHomeKey } from '#/main/launchArgs';
 import { ELECTRON_RUN_AS_NODE_ENV, filterGuiChildEnv } from '#/main/releaseRedirect';
 import {
@@ -53,6 +61,7 @@ const DEFAULT_SHUTDOWN_GRACE_MS = 3_000;
 const QUIT_PLAN_CACHE_TTL_MS = 15_000;
 const HEARTBEAT_FRESHNESS_MS = 60_000;
 const ENSURE_LOCK_STALE_MS = 30_000;
+const HOT_SWITCH_STALE_MS = 5 * 60_000;
 const RECOVERY_MAX_ATTEMPTS = 3;
 const RECOVERY_STABLE_WINDOW_MS = 60_000;
 
@@ -125,6 +134,7 @@ export interface DaemonSupervisorDeps {
   readonly fetchFn?: typeof fetch;
   readonly spawnFn?: (command: string, args: readonly string[], options: SpawnOptions) => SpawnedDaemonChild;
   readonly isPidAlive?: (pid: number) => boolean;
+  readonly readProcessStartId?: ProcessStartIdReader;
   readonly forceKillPidTree?: (pid: number) => Promise<void>;
   readonly openLogFd?: (homeDir: string) => { readonly path: string; readonly fd: number };
   readonly appendLogLine?: (homeDir: string, line: string) => void;
@@ -375,6 +385,7 @@ export class DaemonSupervisor extends EventEmitter {
   private readonly fetchFn: typeof fetch;
   private readonly spawnFn: NonNullable<DaemonSupervisorDeps['spawnFn']>;
   private readonly isPidAlive: (pid: number) => boolean;
+  private readonly readProcessStartId: ProcessStartIdReader;
   private readonly forceKillPidTree: NonNullable<DaemonSupervisorDeps['forceKillPidTree']>;
   private readonly openLogFd: NonNullable<DaemonSupervisorDeps['openLogFd']>;
   private readonly appendLogLine: NonNullable<DaemonSupervisorDeps['appendLogLine']>;
@@ -415,6 +426,9 @@ export class DaemonSupervisor extends EventEmitter {
     this.fetchFn = deps.fetchFn ?? fetch;
     this.spawnFn = deps.spawnFn ?? ((cmd, args, opts) => spawn(cmd, [...args], opts));
     this.isPidAlive = deps.isPidAlive ?? defaultIsPidAlive;
+    this.readProcessStartId =
+      deps.readProcessStartId ??
+      (deps.isPidAlive !== undefined ? async () => undefined : readProcessStartId);
     this.forceKillPidTree =
       deps.forceKillPidTree ??
       (deps.isPidAlive !== undefined
@@ -757,16 +771,18 @@ export class DaemonSupervisor extends EventEmitter {
           throw statError;
         }
 
-        const ownerText = (await readFile(lockPath, 'utf8').catch(() => '')).trim();
-        const ownerPid = Number(ownerText);
-        const ownerAlive =
-          Number.isInteger(ownerPid) && ownerPid > 0 ? this.isPidAlive(ownerPid) : false;
+        const ownerText = await readFile(lockPath, 'utf8').catch(() => '');
+        const stale = await isEnsureLockStale({
+          rawText: ownerText,
+          mtimeMs: info.mtimeMs,
+          nowMs: this.now(),
+          emptyStaleMs: ENSURE_LOCK_STALE_MS,
+          hardStaleMs: this.startupTimeoutMs + ENSURE_LOCK_STALE_MS,
+          isPidAlive: this.isPidAlive,
+          readProcessStartId: this.readProcessStartId,
+        });
 
-        if (
-          !ownerAlive &&
-          (ownerPid > 0 || this.now() - info.mtimeMs >= ENSURE_LOCK_STALE_MS) &&
-          (await readFile(lockPath, 'utf8').catch(() => '')).trim() === ownerText
-        ) {
+        if (stale && (await readFile(lockPath, 'utf8').catch(() => '')) === ownerText) {
           await unlink(lockPath).catch(() => undefined);
         } else {
           await this.sleep(Math.min(100, this.pollIntervalMs), signal);
@@ -774,24 +790,31 @@ export class DaemonSupervisor extends EventEmitter {
         continue;
       }
 
-      let owner = String(process.pid);
+      let owner = serializeEnsureLockPayload(
+        await createEnsureLockPayload(process.pid, this.now(), this.readProcessStartId),
+      );
       let release = true;
       try {
         await handle.writeFile(owner);
+        await handle.sync().catch(() => undefined);
         await handle.close();
         return await work({
           transferTo: async (pid: number) => {
             if (!Number.isSafeInteger(pid) || pid <= 0) {
               throw new Error('The starting server has no valid PID');
             }
-            if ((await readFile(lockPath, 'utf8').catch(() => '')).trim() !== owner) {
+            if ((await readFile(lockPath, 'utf8').catch(() => '')) !== owner) {
               throw new Error('The service startup lease changed ownership');
             }
+            const nextOwner = serializeEnsureLockPayload(
+              await createEnsureLockPayload(pid, this.now(), this.readProcessStartId),
+            );
             const leaseHandle = await open(lockPath, 'r+');
             try {
               await leaseHandle.truncate(0);
-              await leaseHandle.write(String(pid), 0, 'utf8');
-              owner = String(pid);
+              await leaseHandle.write(nextOwner, 0, 'utf8');
+              await leaseHandle.sync().catch(() => undefined);
+              owner = nextOwner;
             } finally {
               await leaseHandle.close();
             }
@@ -802,7 +825,7 @@ export class DaemonSupervisor extends EventEmitter {
         });
       } finally {
         await handle.close().catch(() => undefined);
-        if (release && (await readFile(lockPath, 'utf8').catch(() => '')).trim() === owner) {
+        if (release && (await readFile(lockPath, 'utf8').catch(() => '')) === owner) {
           await unlink(lockPath).catch(() => undefined);
         }
       }
@@ -1187,16 +1210,40 @@ export class DaemonSupervisor extends EventEmitter {
     for (const recordPath of candidates) {
       try {
         if (!existsSync(recordPath)) continue;
+        const info = statSync(recordPath);
         const parsed = JSON.parse(readFileSync(recordPath, 'utf8').replace(/^\uFEFF/, '')) as {
           readonly phase?: unknown;
+          readonly pid?: unknown;
+          readonly conductorPid?: unknown;
+          readonly ownerPid?: unknown;
+          readonly updatedAtUtc?: unknown;
+          readonly startedAtUtc?: unknown;
         };
         if (
-          parsed?.phase === 'pausing' ||
-          parsed?.phase === 'stopping' ||
-          parsed?.phase === 'starting'
+          parsed?.phase !== 'pausing' &&
+          parsed?.phase !== 'stopping' &&
+          parsed?.phase !== 'starting'
         ) {
-          return true;
+          continue;
         }
+        const rawPid = parsed.pid ?? parsed.conductorPid ?? parsed.ownerPid;
+        if (typeof rawPid === 'number' && Number.isSafeInteger(rawPid) && rawPid > 0) {
+          if (!this.isPidAlive(rawPid)) continue;
+        }
+        const updatedAtMs =
+          typeof parsed.updatedAtUtc === 'string' ? Date.parse(parsed.updatedAtUtc) : Number.NaN;
+        const startedAtMs =
+          typeof parsed.startedAtUtc === 'string' ? Date.parse(parsed.startedAtUtc) : Number.NaN;
+        const nowMs = this.now();
+        const observedAtMs = Number.isFinite(updatedAtMs)
+          ? updatedAtMs
+          : Number.isFinite(startedAtMs)
+            ? (info.mtimeMs <= nowMs + 60_000 ? Math.max(startedAtMs, info.mtimeMs) : startedAtMs)
+            : info.mtimeMs;
+        if (nowMs - observedAtMs >= HOT_SWITCH_STALE_MS) {
+          continue;
+        }
+        return true;
       } catch {
         continue;
       }
@@ -1398,8 +1445,8 @@ export class DaemonSupervisor extends EventEmitter {
       }
     }
     const lockPath = join(homeDir, 'server', 'ensure.lock');
-    const lockOwner = (await readFile(lockPath, 'utf8').catch(() => '')).trim();
-    if (lockOwner === String(pid)) {
+    const lockOwner = parseEnsureLockContent(await readFile(lockPath, 'utf8').catch(() => ''));
+    if (lockOwner?.pid === pid) {
       await unlink(lockPath).catch(() => undefined);
     }
   }
@@ -1438,8 +1485,15 @@ export class DaemonSupervisor extends EventEmitter {
       return true;
     }
     const lockPath = join(homeDir, 'server', 'ensure.lock');
-    const lockOwner = (await readFile(lockPath, 'utf8').catch(() => '')).trim();
-    return lockOwner === String(pid);
+    const lockOwner = parseEnsureLockContent(await readFile(lockPath, 'utf8').catch(() => ''));
+    if (lockOwner?.pid !== pid) return false;
+    if (!lockOwner.legacy && lockOwner.processStartId !== undefined) {
+      const liveStartId = await this.readProcessStartId(pid).catch(() => undefined);
+      if (liveStartId !== undefined && liveStartId !== lockOwner.processStartId) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private async waitForExitOrForceKill(
@@ -1479,6 +1533,9 @@ export class DaemonSupervisor extends EventEmitter {
   } | null> {
     const managedEntry = this.managedHomes.get(canonicalHomeKey(homeDir));
     const records = await this.readLiveInstanceRecords(homeDir, { ignoreHeartbeatStaleness: true });
+    const lockOwner = parseEnsureLockContent(
+      await readFile(join(homeDir, 'server', 'ensure.lock'), 'utf8').catch(() => ''),
+    );
     for (const record of records) {
       const recordServerId = record.server_id ?? record.serverId;
       const recordStartedAt = record.started_at ?? record.startedAt;
@@ -1486,8 +1543,7 @@ export class DaemonSupervisor extends EventEmitter {
         (managedEntry !== undefined &&
           (managedEntry.pid === record.pid ||
             (managedEntry.serverId !== undefined && managedEntry.serverId === recordServerId))) ||
-        (await readFile(join(homeDir, 'server', 'ensure.lock'), 'utf8').catch(() => '')).trim() ===
-          String(record.pid)
+        lockOwner?.pid === record.pid
       ) {
         return {
           pid: record.pid,

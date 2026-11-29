@@ -1,6 +1,8 @@
 import { z } from 'zod';
 
 import { ErrorCodes, Error2 } from '#/errors';
+import { StorageError, StorageErrors } from '#/persistence/interface/storage';
+import { isValidContextMessage, isValidLoopRecordedEvent } from '#/wire/recordValidation';
 import type { ContentPart } from '#/kosong/contract/message';
 import { estimateTokensForMessages } from '#/kosong/contract/tokens';
 import { defineState } from '#/state/state';
@@ -68,22 +70,22 @@ async function dehydrateRecord(
   transform: PartsTransformer,
 ): Promise<WireRecord> {
   if (record.type === 'context.append_message') {
-    const message = record['message'] as ContextMessage | undefined;
-    if (message === undefined) return record;
+    const message = record['message'];
+    if (!isValidContextMessage(message)) return record;
     const parts = await transform(message.content);
     if (parts === message.content) return record;
     return { ...record, message: { ...message, content: [...parts] } };
   }
   if (record.type === 'context.undo') {
     const prompt = record['replacementPrompt'] as import('#/agent/prompt/promptService').PromptEnqueuedPayload | undefined;
-    if (prompt === undefined) return record;
+    if (prompt === undefined || prompt === null || typeof prompt !== 'object' || !isValidContextMessage(prompt.message)) return record;
     const parts = await transform(prompt.message.content);
     if (parts === prompt.message.content) return record;
     return { ...record, replacementPrompt: { ...prompt, message: { ...prompt.message, content: [...parts] } } };
   }
   if (record.type === 'context.append_loop_event') {
-    const event = record['event'] as LoopRecordedEvent | undefined;
-    if (event === undefined) return record;
+    const event = record['event'];
+    if (!isValidLoopRecordedEvent(event)) return record;
     if (event.type === 'content.part') {
       const parts = await transform([event.part]);
       if (parts[0] === event.part) return record;
@@ -131,9 +133,12 @@ export const contextMemoryKey = defineState('contextMemory', (): ContextMessage[
       return resetFold(s.slice(0, cut.cutIndex)) as ContextMessage[];
     },
   })
-  .on(ContextAppendMessage, (s, e, ctx) => (
-    ctx.silent ? foldAppendMessageSilent(s, e.message) : foldAppendMessage(s, e.message)
-  ) as ContextMessage[])
+  .on(ContextAppendMessage, (s, e, ctx) => {
+    if (!isValidContextMessage(e.message)) {
+      throw new StorageError(StorageErrors.codes.STORAGE_CORRUPTED, 'Invalid context.append_message record: malformed message');
+    }
+    return (ctx.silent ? foldAppendMessageSilent(s, e.message) : foldAppendMessage(s, e.message)) as ContextMessage[];
+  })
   .on(ExternalText, (s, e, ctx) => {
     const message: ContextMessage = {
       role: 'user',
@@ -150,9 +155,12 @@ export const contextMemoryKey = defineState('contextMemory', (): ContextMessage[
     };
     return (ctx.silent ? foldExternalMessageSilent(s, message) : [...s, message]) as ContextMessage[];
   })
-  .on(ContextAppendLoopEvent, (s, e, ctx) => (
-    ctx.silent ? foldLoopEventSilent(s, e.event) : foldLoopEvent(s, e.event)
-  ) as ContextMessage[])
+  .on(ContextAppendLoopEvent, (s, e, ctx) => {
+    if (!isValidLoopRecordedEvent(e.event)) {
+      throw new StorageError(StorageErrors.codes.STORAGE_CORRUPTED, 'Invalid context.append_loop_event record: malformed event');
+    }
+    return (ctx.silent ? foldLoopEventSilent(s, e.event) : foldLoopEvent(s, e.event)) as ContextMessage[];
+  })
   .on(ContextClear, (s) => (s.length === 0 ? undefined : (resetFold([]) as ContextMessage[])))
   .on(ContextApplyCompaction, (s, e) => {
     const result = buildContextCompactionShape(
@@ -195,7 +203,7 @@ export function readContextCompactionShapeInput(
   const fields = record as UnknownRecord;
   const keptUserMessageCount = readOptionalNumber(fields, 'keptUserMessageCount');
   const shapeVersion = readOptionalNumber(fields, 'shapeVersion');
-  if (shapeVersion !== undefined && shapeVersion !== 1) throw new Error2(ErrorCodes.STORAGE_DECODE_FAILED, `Unknown compaction shape version ${shapeVersion}`);
+  if (shapeVersion !== undefined && shapeVersion !== 1) throw new StorageError(StorageErrors.codes.STORAGE_CORRUPTED, `Unknown compaction shape version ${shapeVersion}`);
   return {
     summary: readContextCompactionRawSummary(fields),
     legacySummaryMessage: readLegacySummaryMessage(fields),
@@ -219,8 +227,8 @@ export function readContextCompactedCount(record: ContextCompactionRecord): numb
   if (typeof compactedCount === 'number') return compactedCount;
   const legacyCount = fields['count'];
   if (typeof legacyCount === 'number') return legacyCount;
-  throw new Error2(
-    ErrorCodes.STORAGE_DECODE_FAILED,
+  throw new StorageError(
+    StorageErrors.codes.STORAGE_CORRUPTED,
     'Invalid context.apply_compaction record: missing compactedCount',
     {
       details: {
@@ -239,8 +247,8 @@ export function readContextCompactionSummary(record: ContextCompactionRecord): C
   const summary = fields['summary'];
   if (typeof summary === 'string') return createCompactionSummaryMessage(summary);
   if (isContextMessage(summary)) return summary;
-  throw new Error2(
-    ErrorCodes.STORAGE_DECODE_FAILED,
+  throw new StorageError(
+    StorageErrors.codes.STORAGE_CORRUPTED,
     'Invalid context.apply_compaction record: missing summary',
     {
       details: {
@@ -260,8 +268,8 @@ function readContextCompactionRawSummary(record: UnknownRecord): string {
   if (isContextMessage(summary)) {
     return textOf(summary);
   }
-  throw new Error2(
-    ErrorCodes.STORAGE_DECODE_FAILED,
+  throw new StorageError(
+    StorageErrors.codes.STORAGE_CORRUPTED,
     'Invalid context.apply_compaction record: missing summary',
     {
       details: {
@@ -314,6 +322,9 @@ export interface UndoCut {
 }
 
 export function computeUndoCut(state: readonly ContextMessage[], count: number): UndoCut {
+  if (!Number.isSafeInteger(count) || count <= 0) {
+    return { cutIndex: -1, removedCount: 0, stoppedAtCompaction: false };
+  }
   let remaining = count;
   let cutIndex = -1;
   let removedCount = 0;
@@ -341,7 +352,7 @@ export function computeUndoCut(state: readonly ContextMessage[], count: number):
 }
 
 export function isFullyUndoable(cut: UndoCut, count: number): boolean {
-  return cut.cutIndex >= 0 && cut.removedCount >= count;
+  return Number.isSafeInteger(count) && count > 0 && cut.cutIndex >= 0 && cut.removedCount >= count;
 }
 
 export type UndoUnavailableReason =

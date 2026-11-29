@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import {
   ConfigTarget, IConfigService, ISessionManager, ISessionActivityView,
   ISessionContext, ISessionMetadata,
@@ -207,39 +209,54 @@ export class NotificationService {
       void send.then(() => { sends.delete(send); }, () => { sends.delete(send); });
       return send;
     } }));
-    const runtime = new Runtime(config, join(this.homeDir, 'notifications', 'outbox.sqlite'), bounded,
-      (slot: string, scope: CredentialScope) => {
-        const spec = config.credential_slots[slot];
-        if (!spec || spec.provider_id !== scope.provider_id ||
-          spec.provider_instance_id !== scope.provider_instance_id || spec.purpose !== scope.purpose) throw new Error('credential_scope_violation');
-        const value = settings.credential_values[slot]?.token;
-        if (!value) throw new Error('credential_unavailable');
-        return value;
-      }, (id) => this.epochs.get(id) ?? 'unavailable');
-    const outboxDb = runtime.outbox.db;
-    const migrateOutbox = (): void => {
-      const hasMeta = outboxDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='kap_outbox_meta'").all().length > 0;
-      const version = hasMeta
-        ? Number((outboxDb.prepare("SELECT value FROM kap_outbox_meta WHERE key='schema_version'").get() as { value?: string } | undefined)?.value ?? 0)
-        : 0;
-      if (version < 2) {
-        outboxDb.exec('BEGIN IMMEDIATE');
-        try {
-          outboxDb.exec('CREATE TABLE IF NOT EXISTS kap_outbox_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
-          outboxDb.exec('CREATE INDEX IF NOT EXISTS notifications_created_at_idx ON deliveries (created_at DESC, delivery_id DESC)');
-          outboxDb.exec('CREATE INDEX IF NOT EXISTS notifications_channel_created_idx ON deliveries (channel_id, created_at DESC, delivery_id DESC)');
-          if (ensurePluginDigestReceipts(outboxDb) === 'ready') {
-            outboxDb.prepare("INSERT INTO kap_outbox_meta(key,value) VALUES('schema_version','2') ON CONFLICT(key) DO UPDATE SET value=excluded.value").run();
+    const outboxPath = join(this.homeDir, 'notifications', 'outbox.sqlite');
+    preflightSqliteOutboxSync(outboxPath);
+    const createAndMigrate = (): Runtime => {
+      const candidate = new Runtime(config, outboxPath, bounded,
+        (slot: string, scope: CredentialScope) => {
+          const spec = config.credential_slots[slot];
+          if (!spec || spec.provider_id !== scope.provider_id ||
+            spec.provider_instance_id !== scope.provider_instance_id || spec.purpose !== scope.purpose) throw new Error('credential_scope_violation');
+          const value = settings.credential_values[slot]?.token;
+          if (!value) throw new Error('credential_unavailable');
+          return value;
+        }, (id) => this.epochs.get(id) ?? 'unavailable');
+      try {
+        const outboxDb = candidate.outbox.db;
+        const hasMeta = outboxDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='kap_outbox_meta'").all().length > 0;
+        const version = hasMeta
+          ? Number((outboxDb.prepare("SELECT value FROM kap_outbox_meta WHERE key='schema_version'").get() as { value?: string } | undefined)?.value ?? 0)
+          : 0;
+        if (version < 2) {
+          outboxDb.exec('BEGIN IMMEDIATE');
+          try {
+            outboxDb.exec('CREATE TABLE IF NOT EXISTS kap_outbox_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+            outboxDb.exec('CREATE INDEX IF NOT EXISTS notifications_created_at_idx ON deliveries (created_at DESC, delivery_id DESC)');
+            outboxDb.exec('CREATE INDEX IF NOT EXISTS notifications_channel_created_idx ON deliveries (channel_id, created_at DESC, delivery_id DESC)');
+            if (ensurePluginDigestReceipts(outboxDb) === 'ready') {
+              outboxDb.prepare("INSERT INTO kap_outbox_meta(key,value) VALUES('schema_version','2') ON CONFLICT(key) DO UPDATE SET value=excluded.value").run();
+            }
+            outboxDb.exec('COMMIT');
+          } catch (error) {
+            try { outboxDb.exec('ROLLBACK'); } catch {}
+            throw error;
           }
-          outboxDb.exec('COMMIT');
-        } catch (error) {
-          try { outboxDb.exec('ROLLBACK'); } catch {}
-          throw error;
         }
+        try { prunePluginDigestReceipts(outboxDb); } catch {}
+        return candidate;
+      } catch (error) {
+        try { candidate.close(); } catch {}
+        throw error;
       }
-      try { prunePluginDigestReceipts(outboxDb); } catch {}
     };
-    migrateOutbox();
+    let runtime: Runtime;
+    try {
+      runtime = createAndMigrate();
+    } catch (error) {
+      if (!isSqliteCorruptionError(error)) throw error;
+      quarantineSqliteOutboxSync(outboxPath);
+      runtime = createAndMigrate();
+    }
     runtime.start(() => { this.onError(); });
     this.state = { runtime, controller, sends };
   }
@@ -631,5 +648,55 @@ export class NotificationService {
     for (const sub of this.subscriptions) sub.dispose();
     await joinDeliveries([this.writes]);
     if (this.state === state) await this.retireRuntime(state);
+  }
+}
+
+function isSqliteCorruptionError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const candidate = error as { errcode?: unknown; errstr?: unknown; message?: unknown };
+  if (typeof candidate.errcode === 'number') {
+    const primary = candidate.errcode & 0xff;
+    if (primary === 11 || primary === 26) return true;
+  }
+  if (typeof candidate.errstr === 'string' && /SQLITE_CORRUPT|SQLITE_NOTADB/i.test(candidate.errstr)) return true;
+  if (typeof candidate.message === 'string' && /database disk image is malformed|file is not a database|malformed database schema|SQLITE_CORRUPT|SQLITE_NOTADB/i.test(candidate.message)) return true;
+  return false;
+}
+
+function quarantineSqliteOutboxSync(dbPath: string): void {
+  const stamp = Date.now();
+  if (existsSync(dbPath)) {
+    try {
+      renameSync(dbPath, `${dbPath}.corrupt-${stamp}`);
+    } catch {
+      rmSync(dbPath, { force: true });
+    }
+  }
+  rmSync(`${dbPath}-wal`, { force: true });
+  rmSync(`${dbPath}-shm`, { force: true });
+}
+
+function preflightSqliteOutboxSync(dbPath: string): void {
+  if (!existsSync(dbPath)) return;
+  let probe: DatabaseSync | undefined;
+  try {
+    probe = new DatabaseSync(dbPath, { readOnly: true });
+    probe.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=100');
+    const row = probe.prepare('PRAGMA quick_check(1)').get() as Record<string, unknown> | undefined;
+    const result = row === undefined ? undefined : Object.values(row)[0];
+    if (result !== 'ok') {
+      throw new Error(`SQLITE_CORRUPT: ${String(result ?? 'integrity check failed')}`);
+    }
+  } catch (error) {
+    if (probe !== undefined) {
+      try { probe.close(); } catch {}
+      probe = undefined;
+    }
+    if (!isSqliteCorruptionError(error)) throw error;
+    quarantineSqliteOutboxSync(dbPath);
+  } finally {
+    if (probe !== undefined) {
+      try { probe.close(); } catch {}
+    }
   }
 }

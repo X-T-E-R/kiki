@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import type { IncomingMessage } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -79,5 +79,13 @@ describe('Web session lifecycle', () => {
     expect(isWebPathAllowed('POST', '/api/runtime-switch#x')).toBe(false);
     expect(isWebPathAllowed('GET', '/api/web-access#x')).toBe(false);
     expect(isWebPathAllowed('GET', '/api/meta#x')).toBe(true);
+  });
+  it('quarantines corrupt or 0-byte web-access.json on ready without crashing boot', async () => {
+    await mkdir(join(home, 'server'), { recursive: true });
+    await writeFile(join(home, 'server', 'web-access.json'), '{corrupt-json', { mode: 0o600 });
+    await expect(web.ready()).resolves.toBeUndefined();
+    expect(web.status().enabled).toBe(false);
+    const serverFiles = await readdir(join(home, 'server'));
+    expect(serverFiles.some((name) => name.startsWith('web-access.json.corrupt-'))).toBe(true);
   });
 });

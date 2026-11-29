@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, open, readdir, readFile, stat, unlink } from 'node:fs/promises';
+import { link, mkdir, open, readdir, readFile, rename, stat, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { resolveKikiHome } from '@kiki/agent-core-v2';
@@ -311,6 +311,47 @@ export function createInstanceRegistry(options: InstanceRegistryOptions = {}): I
   };
 }
 
+const SERVER_HOME_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+async function writeServerHomeIdAtomically(directory: string, targetPath: string, replaceExisting: boolean): Promise<void> {
+  const tmpPath = join(directory, `home-id.tmp-${process.pid}-${randomUUID()}`);
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(tmpPath, 'wx', 0o600);
+    await handle.writeFile(randomUUID());
+    await handle.sync();
+    await handle.close();
+    handle = undefined;
+    if (!replaceExisting) {
+      try {
+        await link(tmpPath, targetPath);
+        await unlink(tmpPath).catch(() => {});
+        return;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'EEXIST') {
+          await unlink(tmpPath).catch(() => {});
+          return;
+        }
+        if (code !== 'EPERM' && code !== 'EXDEV' && code !== 'ENOTSUP' && code !== 'ENOSYS') throw error;
+      }
+    }
+    await rename(tmpPath, targetPath);
+  } catch (error) {
+    if (handle !== undefined) await handle.close().catch(() => {});
+    await unlink(tmpPath).catch(() => {});
+    throw error;
+  }
+}
+
+async function assertPrivateRegularHomeId(path: string): Promise<Awaited<ReturnType<typeof stat>>> {
+  const info = await stat(path);
+  if (!info.isFile() || (process.platform !== 'win32' && (info.mode & 0o077) !== 0)) {
+    throw new Error('Server home identity file must be private and regular');
+  }
+  return info;
+}
+
 export async function loadOrCreateServerHomeId(homeDir: string, privateDirectory = true): Promise<string> {
   const directory = join(homeDir, 'server');
   const path = join(directory, 'home-id');
@@ -318,29 +359,28 @@ export async function loadOrCreateServerHomeId(homeDir: string, privateDirectory
   if (process.platform !== 'win32' && ((await stat(directory)).mode & (privateDirectory ? 0o077 : 0o022)) !== 0) {
     throw new Error('Server identity directory has unsafe permissions');
   }
-  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  let existingInfo: Awaited<ReturnType<typeof stat>> | undefined;
   try {
-    handle = await open(path, 'wx', 0o600);
+    existingInfo = await assertPrivateRegularHomeId(path);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
-  if (handle !== undefined) {
-    try {
-      await handle.writeFile(randomUUID());
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
+  if (existingInfo === undefined) {
+    await writeServerHomeIdAtomically(directory, path, false);
+    existingInfo = await assertPrivateRegularHomeId(path);
   }
-  const info = await stat(path);
-  if (!info.isFile() || (process.platform !== 'win32' && (info.mode & 0o077) !== 0)) {
-    throw new Error('Server home identity file must be private and regular');
-  }
-  const id = (await readFile(path, 'utf8')).trim();
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)) {
+  const existingId = (await readFile(path, 'utf8')).trim();
+  if (SERVER_HOME_ID_PATTERN.test(existingId)) return existingId;
+  await rename(path, `${path}.corrupt-${Date.now()}`).catch((error) => {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  });
+  await writeServerHomeIdAtomically(directory, path, true);
+  await assertPrivateRegularHomeId(path);
+  const regeneratedId = (await readFile(path, 'utf8')).trim();
+  if (!SERVER_HOME_ID_PATTERN.test(regeneratedId)) {
     throw new Error('Server home identity file is incomplete or invalid');
   }
-  return id;
+  return regeneratedId;
 }
 
 /** Resolve the instances directory for a given home (or the default kimi home). */

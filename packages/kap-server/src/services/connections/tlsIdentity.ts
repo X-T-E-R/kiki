@@ -1,6 +1,7 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign, X509Certificate, type KeyObject } from 'node:crypto';
+import { rename } from 'node:fs/promises';
 import { join } from 'node:path';
-import { readPrivateFile, writePrivateFile } from '../auth/privateFiles';
+import { PrivateFileTooPermissiveError, readPrivateFile, writePrivateFile } from '../auth/privateFiles';
 
 export interface PeerTlsIdentity { key: string; cert: string; tlsFingerprint: string }
 const CERT_VALIDITY_DAYS = 800;
@@ -101,23 +102,67 @@ function generate(): { key: string; cert: string } {
 }
 export async function loadPeerTlsIdentity(homeDir: string): Promise<PeerTlsIdentity> {
   const path = join(homeDir, 'server', 'peer-tls.json');
-  let stored: { key: string; cert: string };
-  try { stored = JSON.parse((await readPrivateFile(path)).toString('utf8')); }
-  catch (error) {
+  let raw: Buffer | undefined;
+  try {
+    raw = await readPrivateFile(path);
+  } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    stored = generate();
-    await writePrivateFile(path, JSON.stringify(stored));
   }
-  let certificate = new X509Certificate(stored.cert);
+  let verified: {
+    stored: { key: string; cert: string };
+    certificate: X509Certificate;
+    privateKey: KeyObject;
+    publicKey: KeyObject;
+    expectedFingerprint: string;
+  } | undefined;
+  if (raw !== undefined) {
+    try {
+      const parsed = JSON.parse(raw.toString('utf8')) as { key?: unknown; cert?: unknown } | null;
+      if (parsed === null || typeof parsed !== 'object' || typeof parsed.key !== 'string' || typeof parsed.cert !== 'string') {
+        throw new Error('Invalid peer TLS identity');
+      }
+      const certificate = new X509Certificate(parsed.cert);
+      const privateKey = createPrivateKey(parsed.key);
+      const publicKey = createPublicKey(privateKey);
+      const expectedFingerprint = spkiFingerprint(publicKey);
+      if (!certificate.verify(certificate.publicKey) || expectedFingerprint !== spkiFingerprint(certificate.publicKey)) {
+        throw new Error('Invalid peer TLS identity');
+      }
+      verified = {
+        stored: { key: parsed.key, cert: parsed.cert },
+        certificate,
+        privateKey,
+        publicKey,
+        expectedFingerprint,
+      };
+    } catch (error) {
+      if (error instanceof PrivateFileTooPermissiveError) throw error;
+      await rename(path, `${path}.corrupt-${Date.now()}`).catch((renameError) => {
+        if ((renameError as NodeJS.ErrnoException).code !== 'ENOENT') throw renameError;
+      });
+    }
+  }
+  if (verified !== undefined) {
+    let { stored, certificate } = verified;
+    const { privateKey, publicKey, expectedFingerprint } = verified;
+    if (needsCertificateRepair(certificate)) {
+      stored = { key: stored.key, cert: signCertificate(privateKey, publicKey) };
+      await writePrivateFile(path, JSON.stringify(stored));
+      certificate = new X509Certificate(stored.cert);
+      if (!certificate.verify(certificate.publicKey) || expectedFingerprint !== spkiFingerprint(certificate.publicKey)) {
+        throw new Error('Invalid peer TLS identity');
+      }
+    }
+    return { ...stored, tlsFingerprint: expectedFingerprint };
+  }
+  const stored = generate();
+  await writePrivateFile(path, JSON.stringify(stored));
+  const certificate = new X509Certificate(stored.cert);
   const privateKey = createPrivateKey(stored.key);
   const publicKey = createPublicKey(privateKey);
   const expectedFingerprint = spkiFingerprint(publicKey);
-  if (!certificate.verify(certificate.publicKey) || expectedFingerprint !== spkiFingerprint(certificate.publicKey)) throw new Error('Invalid peer TLS identity');
-  if (needsCertificateRepair(certificate)) {
-    stored = { key: stored.key, cert: signCertificate(privateKey, publicKey) };
-    await writePrivateFile(path, JSON.stringify(stored));
-    certificate = new X509Certificate(stored.cert);
-    if (!certificate.verify(certificate.publicKey) || expectedFingerprint !== spkiFingerprint(certificate.publicKey)) throw new Error('Invalid peer TLS identity');
+  if (!certificate.verify(certificate.publicKey) || expectedFingerprint !== spkiFingerprint(certificate.publicKey)) {
+    throw new Error('Invalid peer TLS identity');
   }
   return { ...stored, tlsFingerprint: expectedFingerprint };
 }

@@ -1,8 +1,10 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { open, mkdir, realpath, readFile, stat, unlink } from 'node:fs/promises';
 import { join, normalize, resolve } from 'node:path';
 import { isSea } from 'node:sea';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { promisify } from 'node:util';
 
 import { resolveGlobalLogPath, sameWorkDir } from '@kiki/node-sdk';
 import {
@@ -48,8 +50,109 @@ interface ServeOptions {
   readonly logLevel?: ServerLogLevel;
 }
 
+const execFileAsync = promisify(execFile);
+
 const ENSURE_TIMEOUT_MS = 60_000;
 const ENSURE_LOCK_STALE_MS = 65_000;
+const ENSURE_LOCK_HARD_STALE_MS = 150_000;
+const PROCESS_START_CACHE = new Map<number, { readonly value: string | undefined; readonly cachedAt: number }>();
+
+interface EnsureLockPayload {
+  readonly pid: number;
+  readonly startedAtMs: number;
+  readonly nonce: string;
+  readonly processStartId?: string;
+}
+
+type ParsedEnsureLock =
+  | (EnsureLockPayload & { readonly legacy: false })
+  | { readonly pid: number; readonly legacy: true };
+
+async function readProcessStartId(pid: number): Promise<string | undefined> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
+  const now = Date.now();
+  const cached = PROCESS_START_CACHE.get(pid);
+  if (cached !== undefined && now - cached.cachedAt < 5_000) return cached.value;
+  let value: string | undefined;
+  try {
+    if (process.platform === 'linux') {
+      const statText = await readFile(`/proc/${pid}/stat`, 'utf8');
+      const closeParen = statText.lastIndexOf(')');
+      if (closeParen !== -1) {
+        const startTicks = statText.slice(closeParen + 2).trim().split(/\s+/)[19];
+        if (startTicks !== undefined && /^\d+$/.test(startTicks)) value = `linux:${startTicks}`;
+      }
+    } else if (process.platform === 'darwin') {
+      const { stdout } = await execFileAsync('ps', ['-o', 'lstart=', '-p', String(pid)], { timeout: 1_500, windowsHide: true });
+      const trimmed = stdout.trim();
+      if (trimmed.length > 0) value = `darwin:${trimmed}`;
+    } else if (process.platform === 'win32') {
+      const { stdout } = await execFileAsync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', `$p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if ($p) { $p.StartTime.ToFileTimeUtc() }`],
+        { timeout: 1_500, windowsHide: true },
+      );
+      const trimmed = stdout.trim();
+      if (/^\d+$/.test(trimmed)) value = `win32:${trimmed}`;
+    }
+  } catch {
+    value = undefined;
+  }
+  if (PROCESS_START_CACHE.size >= 128) {
+    const oldest = PROCESS_START_CACHE.keys().next().value;
+    if (oldest !== undefined) PROCESS_START_CACHE.delete(oldest);
+  }
+  PROCESS_START_CACHE.set(pid, { value, cachedAt: now });
+  return value;
+}
+
+function parseEnsureLockContent(rawText: string): ParsedEnsureLock | null {
+  const trimmed = rawText.trim();
+  if (trimmed.length === 0) return null;
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as Partial<EnsureLockPayload> | null;
+      if (
+        parsed !== null &&
+        typeof parsed === 'object' &&
+        typeof parsed.pid === 'number' &&
+        Number.isSafeInteger(parsed.pid) &&
+        parsed.pid > 0 &&
+        typeof parsed.startedAtMs === 'number' &&
+        Number.isFinite(parsed.startedAtMs) &&
+        typeof parsed.nonce === 'string' &&
+        parsed.nonce.length > 0
+      ) {
+        return {
+          pid: parsed.pid,
+          startedAtMs: parsed.startedAtMs,
+          nonce: parsed.nonce,
+          ...(typeof parsed.processStartId === 'string' && parsed.processStartId.length > 0 ? { processStartId: parsed.processStartId } : {}),
+          legacy: false,
+        };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+  if (/^\d+$/.test(trimmed)) {
+    const pid = Number(trimmed);
+    if (Number.isSafeInteger(pid) && pid > 0) return { pid, legacy: true };
+  }
+  return null;
+}
+
+async function createEnsureLockString(pid: number): Promise<string> {
+  const processStartId = await readProcessStartId(pid).catch(() => undefined);
+  const payload: EnsureLockPayload = {
+    pid,
+    startedAtMs: Date.now(),
+    nonce: randomUUID(),
+    ...(processStartId !== undefined ? { processStartId } : {}),
+  };
+  return JSON.stringify(payload);
+}
 
 export function registerServeCommand(program: Command): void {
   program
@@ -404,32 +507,49 @@ async function withEnsureLock<T>(homeDir: string, work: (lease: EnsureLease) => 
         throw statError;
       }
       const ownerText = await readFile(lockPath, 'utf8').catch(() => '');
-      const owner = Number(ownerText);
-      let ownerAlive = Number.isInteger(owner) && owner > 0;
-      if (ownerAlive) {
-        try { process.kill(owner, 0); }
+      const parsedOwner = parseEnsureLockContent(ownerText);
+      const nowMs = Date.now();
+      const mtimeAgeMs = Math.max(0, nowMs - info.mtimeMs);
+      let stale = false;
+      if (parsedOwner === null) {
+        stale = mtimeAgeMs >= ENSURE_LOCK_STALE_MS;
+      } else {
+        let ownerAlive = true;
+        try { process.kill(parsedOwner.pid, 0); }
         catch (probeError) { ownerAlive = (probeError as NodeJS.ErrnoException).code !== 'ESRCH'; }
+        if (!ownerAlive) {
+          stale = true;
+        } else if (!parsedOwner.legacy && parsedOwner.processStartId !== undefined) {
+          const liveStartId = await readProcessStartId(parsedOwner.pid).catch(() => undefined);
+          if (liveStartId !== undefined && liveStartId !== parsedOwner.processStartId) stale = true;
+        }
+        if (!stale) {
+          const payloadAgeMs = !parsedOwner.legacy && nowMs >= parsedOwner.startedAtMs ? nowMs - parsedOwner.startedAtMs : 0;
+          if (Math.max(mtimeAgeMs, payloadAgeMs) >= ENSURE_LOCK_HARD_STALE_MS) stale = true;
+        }
       }
-      if (!ownerAlive && (owner > 0 || Date.now() - info.mtimeMs >= ENSURE_LOCK_STALE_MS)
-        && await readFile(lockPath, 'utf8').catch(() => '') === ownerText) {
+      if (stale && await readFile(lockPath, 'utf8').catch(() => '') === ownerText) {
         await unlink(lockPath).catch(() => {});
       } else { await sleep(100, undefined, { signal }); }
       continue;
     }
-    let owner = String(process.pid);
+    let owner = await createEnsureLockString(process.pid);
     let release = true;
     try {
       await handle.writeFile(owner);
+      await handle.sync().catch(() => {});
       await handle.close();
       return await work({
         async transferTo(pid) {
           if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error('The starting server has no valid PID');
           if (await readFile(lockPath, 'utf8') !== owner) throw new Error('The service startup lease changed ownership');
+          const nextOwner = await createEnsureLockString(pid);
           const lease = await open(lockPath, 'r+');
           try {
             await lease.truncate(0);
-            await lease.write(String(pid), 0, 'utf8');
-            owner = String(pid);
+            await lease.write(nextOwner, 0, 'utf8');
+            await lease.sync().catch(() => {});
+            owner = nextOwner;
           } finally { await lease.close(); }
         },
         retain() { release = false; },

@@ -1663,4 +1663,51 @@ describe('server-v2 /api prompts', () => {
       setSpy.mockRestore();
     }
   });
+
+  it('quarantines corrupt prompt-ingress index.json and pages/0.json and rebuilds from valid requests', async () => {
+    const id = await createSession(fixture.home as string);
+    const first = await call<PromptItemWire>('POST', `/api/sessions/${id}/prompts`, {
+      admission: 'durable',
+      prompt_id: 'corrupt-recover-p1',
+      content: [{ type: 'text', text: 'durable prompt before corruption' }],
+    });
+    expect(first.body.code, first.body.msg).toBe(0);
+
+    const storage = fixture.server!.core.accessor.get(IFileSystemStorageService);
+    const summary = await fixture.server!.core.accessor.get(ISessionIndex).get(id);
+    expect(summary).toBeDefined();
+    const ingressScope = `sessions/${summary!.workspaceId}/${id}/prompt-ingress`;
+    await storage.write(ingressScope, 'index.json', Buffer.from('{broken-index', 'utf8'));
+    await storage.write(`${ingressScope}/pages`, '0.json', Buffer.from('{broken-page', 'utf8'));
+
+    const listed = await call<{ ingress?: PromptItemWire[] }>('GET', `/api/sessions/${id}/prompts?admission=durable`);
+    expect(listed.body.code, listed.body.msg).toBe(0);
+    expect(listed.body.data.ingress?.map((item) => item.prompt_id)).toEqual(['corrupt-recover-p1']);
+
+    const second = await call<PromptItemWire>('POST', `/api/sessions/${id}/prompts`, {
+      admission: 'durable',
+      prompt_id: 'corrupt-recover-p2',
+      content: [{ type: 'text', text: 'durable prompt after recovery' }],
+    });
+    expect(second.body.code, second.body.msg).toBe(0);
+
+    const listedAfter = await call<{ ingress?: PromptItemWire[] }>('GET', `/api/sessions/${id}/prompts?admission=durable`);
+    expect(listedAfter.body.code, listedAfter.body.msg).toBe(0);
+    expect(listedAfter.body.data.ingress?.map((item) => item.prompt_id)).toEqual(['corrupt-recover-p1', 'corrupt-recover-p2']);
+
+    const requestFiles = (await storage.list(`${ingressScope}/requests`)).filter((f) => f.endsWith('.json') && !f.includes('.corrupt-'));
+    expect(requestFiles.length).toBeGreaterThanOrEqual(2);
+    const corruptedReqFile = requestFiles[0]!;
+    await storage.write(`${ingressScope}/requests`, corruptedReqFile, Buffer.from('{corrupt-request', 'utf8'));
+    await storage.write(ingressScope, 'index.json', Buffer.from('{broken-index-2', 'utf8'));
+
+    const listedHeld = await call<{ ingress?: Array<PromptItemWire & { admission?: string }> }>('GET', `/api/sessions/${id}/prompts?admission=durable`);
+    expect(listedHeld.body.code, listedHeld.body.msg).toBe(0);
+    expect(listedHeld.body.data.ingress?.some((item) => item.admission === 'held')).toBe(true);
+    const reqFilesAfter = await storage.list(`${ingressScope}/requests`);
+    expect(reqFilesAfter.some((f) => f.startsWith(`${corruptedReqFile}.corrupt-`))).toBe(true);
+
+    const ingressFiles = await storage.list(ingressScope);
+    expect(ingressFiles.some((f) => f.startsWith('index.json.corrupt-'))).toBe(true);
+  });
 });
