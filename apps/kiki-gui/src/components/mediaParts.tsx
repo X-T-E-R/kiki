@@ -1351,6 +1351,7 @@ function InlineUrlVideo({
   const [armed, setArmed] = useState(false);
   const tokenRef = useRef<symbol | null>(null);
   const releaseRef = useRef<(() => void) | null>(null);
+  const videoElementRef = useRef<HTMLVideoElement | null>(null);
 
   const releaseSlot = useCallback(() => {
     tokenRef.current = null;
@@ -1372,15 +1373,33 @@ function InlineUrlVideo({
     const token = Symbol('inline-video');
     releaseRef.current?.();
     tokenRef.current = token;
-    releaseRef.current = activateInlineVideo(token, () => {
-      if (tokenRef.current !== token) return;
-      tokenRef.current = null;
-      releaseRef.current = null;
-      flushSync(() => {
-        setArmed(false);
-      });
-    });
+    releaseRef.current = activateInlineVideo(
+      token,
+      () => {
+        if (tokenRef.current !== token) return;
+        tokenRef.current = null;
+        releaseRef.current = null;
+        flushSync(() => {
+          setArmed(false);
+        });
+      },
+      () => {
+        const video = videoElementRef.current;
+        if (video === null || typeof document === 'undefined') return false;
+        const fs = document.fullscreenElement;
+        return fs !== null && (fs === video || video.contains(fs));
+      },
+    );
     setArmed(true);
+  }, []);
+
+  const videoRef = useCallback((element: HTMLVideoElement | null) => {
+    videoElementRef.current = element;
+    const cleanup = inlineMediaCleanupRef(element);
+    return () => {
+      videoElementRef.current = null;
+      cleanup?.();
+    };
   }, []);
 
   if (!armed) {
@@ -1410,7 +1429,7 @@ function InlineUrlVideo({
 
   return (
     <video
-      ref={inlineMediaCleanupRef}
+      ref={videoRef}
       key={attempt}
       src={url}
       controls

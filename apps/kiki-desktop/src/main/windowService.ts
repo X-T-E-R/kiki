@@ -83,7 +83,44 @@ const TRUSTED_RENDERER_PERMISSIONS = new Set([
   'clipboard-read',
   'clipboard-sanitized-write',
   'notifications',
+  'fullscreen',
 ]);
+
+const KIKI_DOCUMENT_HOST_RULE = 'MAP *.kiki-document.localhost 127.0.0.1';
+const KIKI_LOOPBACK_PROXY_BYPASS_RULES = [
+  '<local>',
+  'localhost',
+  '*.localhost',
+  '*.kiki-document.localhost',
+  '127.0.0.1',
+  '[::1]',
+] as const;
+
+export function mergeHostResolverRules(existing: string | undefined): string {
+  const parts = (existing ?? '')
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry !== '');
+  if (!parts.some((entry) => entry.toLowerCase() === KIKI_DOCUMENT_HOST_RULE.toLowerCase())) {
+    parts.push(KIKI_DOCUMENT_HOST_RULE);
+  }
+  return parts.join(', ');
+}
+
+export function mergeProxyBypassList(existing: string | undefined): string {
+  const parts = (existing ?? '')
+    .split(/[;,]/u)
+    .map((entry) => entry.trim())
+    .filter((entry) => entry !== '');
+  const seen = new Set(parts.map((entry) => entry.toLowerCase()));
+  for (const rule of KIKI_LOOPBACK_PROXY_BYPASS_RULES) {
+    if (!seen.has(rule.toLowerCase())) {
+      parts.push(rule);
+      seen.add(rule.toLowerCase());
+    }
+  }
+  return parts.join(';');
+}
 
 export function isTrustedRendererOrigin(
   originOrUrl: string | null | undefined,
@@ -117,9 +154,14 @@ export function isAllowedRendererPermission(
   permission: string,
   originOrUrl: string | null | undefined,
   allowedOrigins: readonly (string | null | undefined)[],
+  topLevelOriginOrUrl?: string | null,
 ): boolean {
   if (!TRUSTED_RENDERER_PERMISSIONS.has(permission)) return false;
-  return isTrustedRendererOrigin(originOrUrl, allowedOrigins);
+  if (isTrustedRendererOrigin(originOrUrl, allowedOrigins)) return true;
+  if (permission === 'fullscreen') {
+    return isTrustedRendererOrigin(topLevelOriginOrUrl, allowedOrigins);
+  }
+  return false;
 }
 
 export function shouldBlockRendererAccelerator(input: {

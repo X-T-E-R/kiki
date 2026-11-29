@@ -40,8 +40,8 @@ import { Markdown } from './Markdown';
 import { PreviewWorkspace, isHtmlPreviewPath, relativeToCwd } from './PreviewWorkspace';
 import { LazyMediaLightbox, LazyPreviewWorkspace } from './preview/PreviewLoadBoundary';
 import { PreviewWebView } from './preview/WebTabView';
-import { DEFAULT_PREVIEW_WIDTH, readWorkspaceTextViaSession } from './preview/shared';
-import type { KikiClient } from '../lib/client';
+import { DEFAULT_PREVIEW_WIDTH, readWorkspaceTextViaSession, resolvePreviewUrl } from './preview/shared';
+import { createLocalHomeSpaceClient, resolveClientMediaUrl, type KikiClient } from '../lib/client';
 import { anyOverlayOpen } from '../lib/uiBusy';
 import {
   MAX_RESIDENT_PLUGIN_TABS,
@@ -2091,6 +2091,189 @@ describe('PreviewWorkspace HTML document preview', () => {
     await settle();
     expect(htmlPreviewMock.open).toHaveBeenCalledTimes(2);
     expect(probe.container.querySelector('[data-preview-html]')).not.toBeNull();
+  });
+
+  it('renders HTML preview iframe with light colorScheme, bg-white canvas, and full dimensions', async () => {
+    const probe = await mountHtmlTab();
+    const frame = probe.container.querySelector<HTMLIFrameElement>('[data-preview-html]');
+    expect(frame).not.toBeNull();
+    expect(frame!.className).toContain('bg-white');
+    expect(frame!.className).toContain('h-full');
+    expect(frame!.className).toContain('w-full');
+    expect(frame!.style.colorScheme).toBe('light');
+  });
+
+  it('resolves relative client.baseUrl for HTML previews and /api/local-homes/:homeId media playback without throwing', async () => {
+    expect(resolvePreviewUrl('/html-preview/abc/page.html', '')).toBe(`${window.location.origin}/html-preview/abc/page.html`);
+    expect(resolvePreviewUrl('/html-preview/abc/page.html', '/api/local-homes/subtext')).toBe(`${window.location.origin}/html-preview/abc/page.html`);
+    expect(resolvePreviewUrl('http://deadbeef.kiki-document.localhost:51234/html-preview/abc/page.html', '/api/local-homes/subtext')).toBe(
+      'http://deadbeef.kiki-document.localhost:51234/html-preview/abc/page.html',
+    );
+    expect(resolveClientMediaUrl('http://127.0.0.1:51207/local-homes/subtext', '/media-preview/id-1')).toBe(
+      'http://127.0.0.1:51207/local-homes/subtext/media-preview/id-1',
+    );
+    expect(resolveClientMediaUrl('http://127.0.0.1:51207/api/local-homes/subtext', '/media-preview/id-1')).toBe(
+      'http://127.0.0.1:51207/local-homes/subtext/media-preview/id-1',
+    );
+    expect(resolveClientMediaUrl('/api/local-homes/subtext', '/media-preview/id-1')).toBe(
+      `${window.location.origin}/local-homes/subtext/media-preview/id-1`,
+    );
+    expect(resolveClientMediaUrl('http://127.0.0.1:51207/local-homes/subtext', 'http://127.0.0.1:51208/media-preview/id-1')).toBe(
+      'http://127.0.0.1:51208/media-preview/id-1',
+    );
+
+    const childFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          code: 0,
+          msg: 'ok',
+          data: {
+            preview_id: 'a'.repeat(64),
+            url: `/media-preview/${'a'.repeat(64)}`,
+            mime: 'video/mp4',
+            size: 128,
+            expires_at: Date.now() + 60_000,
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    const childClient = createLocalHomeSpaceClient(
+      { url: 'http://127.0.0.1:51207', token: 'owner-tok' },
+      'subtext',
+      { fetch: childFetch },
+    );
+    const openedMedia = await childClient.openHostMediaPreview({ path: '/work/demo.mp4' });
+    expect(openedMedia.url.endsWith(`/local-homes/subtext/media-preview/${'a'.repeat(64)}`)).toBe(true);
+
+    connectionMock.activeClient = {
+      ...(connectionMock.defaultClient as object),
+      baseUrl: '/api/local-homes/subtext',
+    };
+    htmlPreviewMock.open.mockResolvedValueOnce({
+      preview_id: 'rel-cap',
+      url: '/html-preview/rel-cap/page.html',
+      expires_at: Date.now() + 60_000,
+      sandbox: HTML_PREVIEW_SANDBOX,
+    });
+    const probe = await mountHtmlTab();
+    const frame = probe.container.querySelector<HTMLIFrameElement>('[data-preview-html]');
+    expect(frame).not.toBeNull();
+    expect(frame!.getAttribute('src')).toBe(`${window.location.origin}/html-preview/rel-cap/page.html`);
+  });
+
+  it('auto-refreshes HTML preview after saving source edits and when fileWriteEpoch advances', async () => {
+    hostMock.desktop = true;
+    writeMock.mockClear();
+    const probe = makeRoot();
+    const renderWithSession = async (wroteOnDisk: boolean) => {
+      const baseView = createViewState('sess-html-refresh');
+      const sessionViewState = wroteOnDisk
+        ? {
+            ...baseView,
+            blocks: [
+              {
+                kind: 'tool' as const,
+                id: 'write-html-1',
+                toolCallId: 'write-html-1',
+                name: 'Write',
+                argsText: '',
+                args: { path: '/work/page.html' },
+                display: { kind: 'file_io' as const, operation: 'write' as const, path: '/work/page.html' },
+                description: undefined,
+                isError: undefined,
+                durationMs: undefined,
+                progressText: undefined,
+                status: 'done' as const,
+                output: [],
+              },
+            ],
+          }
+        : baseView;
+      await renderSettled(
+        probe.root,
+        <MediaPreviewProvider cwd="/work" sessionViewState={sessionViewState}>
+          <OpenButton path="/work/page.html" />
+        </MediaPreviewProvider>,
+      );
+    };
+    await renderWithSession(false);
+    await openFile(probe.container, '/work/page.html');
+    await settle();
+    expect(htmlPreviewMock.open).toHaveBeenCalledTimes(1);
+
+    // Edit in source mode and save -> HTML preview refreshes automatically.
+    await clickMode('source');
+    await act(async () => {
+      workspace().querySelector<HTMLButtonElement>('[data-edit-button]')!.click();
+    });
+    const editor = probe.container.querySelector<HTMLTextAreaElement>('[data-testid="editor"]')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+      setter.call(editor, '<!doctype html><h1>Updated</h1>');
+      editor.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      workspace().querySelector<HTMLButtonElement>('[data-save-button]')!.click();
+    });
+    await settle();
+    expect(writeMock).toHaveBeenCalledWith('/work/page.html', '<!doctype html><h1>Updated</h1>');
+    expect(htmlPreviewMock.open).toHaveBeenCalledTimes(2);
+
+    // External disk write (Write tool advancing fileWriteEpoch) while clean -> HTML preview refreshes automatically.
+    await renderWithSession(true);
+    await settle();
+    expect(htmlPreviewMock.open).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps external-resources strip zero-height until blocked by CSP, ignores foreign origins, and upgrades on 1-click', async () => {
+    htmlPreviewMock.open.mockResolvedValueOnce({
+      preview_id: 'local-1',
+      url: previewUrl,
+      expires_at: Date.now() + 60_000,
+      sandbox: HTML_PREVIEW_SANDBOX,
+      network_mode: 'local-tree',
+    });
+    const probe = await mountHtmlTab();
+    expect(probe.container.querySelector('[data-html-external-resources-banner]')).toBeNull();
+
+    // Message from a foreign origin must be ignored.
+    await act(async () => {
+      window.dispatchEvent(new MessageEvent('message', {
+        origin: 'https://evil.example',
+        data: { type: 'kiki:html-preview-csp-blocked', blockedUri: 'https://cdn.example.test/chart.js', directive: 'script-src' },
+      }));
+    });
+    expect(probe.container.querySelector('[data-html-external-resources-banner]')).toBeNull();
+
+    // Message from the exact document origin surfaces the 1-line strip.
+    const previewOrigin = new URL(previewUrl).origin;
+    await act(async () => {
+      window.dispatchEvent(new MessageEvent('message', {
+        origin: previewOrigin,
+        data: { type: 'kiki:html-preview-csp-blocked', blockedUri: 'https://cdn.example.test/chart.js', directive: 'script-src' },
+      }));
+    });
+    const banner = probe.container.querySelector('[data-html-external-resources-banner]');
+    expect(banner).not.toBeNull();
+
+    htmlPreviewMock.open.mockResolvedValueOnce({
+      preview_id: 'hybrid-2',
+      url: 'http://fedcba9876543210fedcba9876543210.kiki-document.localhost:5177/html-preview/hybrid-2/page.html',
+      expires_at: Date.now() + 60_000,
+      sandbox: HTML_PREVIEW_SANDBOX,
+      network_mode: 'trusted-hybrid',
+    });
+    await act(async () => {
+      banner!.querySelector<HTMLButtonElement>('[data-html-allow-external]')!.click();
+    });
+    await settle();
+    expect(htmlPreviewMock.open).toHaveBeenLastCalledWith({
+      path: '/work/page.html',
+      workspace_root: '/work',
+      allow_external_resources: true,
+    });
+    expect(probe.container.querySelector('[data-html-external-resources-banner]')).toBeNull();
   });
 });
 

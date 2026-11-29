@@ -20,7 +20,9 @@ interface TrackedMediaEntry {
 
 function isMediaElement(target: EventTarget | null): target is HTMLMediaElement {
   if (target === null || typeof target !== 'object' || !('tagName' in target)) return false;
-  const tag = String((target as { tagName?: unknown }).tagName ?? '').toUpperCase();
+  const rawTag = (target as { tagName?: unknown }).tagName;
+  if (typeof rawTag !== 'string') return false;
+  const tag = rawTag.toUpperCase();
   return tag === 'AUDIO' || tag === 'VIDEO';
 }
 
@@ -55,12 +57,19 @@ function arraysEqual(a: readonly string[], b: readonly string[]): boolean {
   return true;
 }
 
+function isElementInFullscreen(element: Element | null): boolean {
+  if (element === null || typeof document === 'undefined') return false;
+  const fs = document.fullscreenElement;
+  return fs !== null && (fs === element || element.contains(fs));
+}
+
 function computeElementOffscreen(
   scrollElement: HTMLElement | null,
   element: HTMLMediaElement,
   rowIndex: number | undefined,
   visibleRange: { readonly startIndex: number; readonly endIndex: number } | null,
 ): boolean {
+  if (isElementInFullscreen(element)) return false;
   if (scrollElement !== null && element.isConnected) {
     const scrollRect = scrollElement.getBoundingClientRect();
     const mediaRect = element.getBoundingClientRect();
@@ -127,11 +136,19 @@ export function useActiveTranscriptMedia(params: {
     const nextKeys: string[] = [];
     const seen = new Set<string>();
     for (const [el, entry] of entries.entries()) {
-      if (entry.playing || el === primary) {
+      if (entry.playing || el === primary || isElementInFullscreen(el)) {
         if (!seen.has(entry.rowKey)) {
           seen.add(entry.rowKey);
           nextKeys.push(entry.rowKey);
         }
+      }
+    }
+    const fsElement = typeof document !== 'undefined' ? document.fullscreenElement : null;
+    if (fsElement !== null && scrollElementRef.current !== null && scrollElementRef.current.contains(fsElement)) {
+      const fsRowKey = fsElement.closest<HTMLElement>('[data-row-key]')?.dataset['rowKey'];
+      if (fsRowKey !== undefined && fsRowKey !== '' && nodeIndexesRef.current.has(fsRowKey) && !seen.has(fsRowKey)) {
+        seen.add(fsRowKey);
+        nextKeys.push(fsRowKey);
       }
     }
     setPinnedRowKeys((prev) => (arraysEqual(prev, nextKeys) ? prev : nextKeys));
@@ -157,7 +174,7 @@ export function useActiveTranscriptMedia(params: {
       visibleRangeRef.current,
     );
 
-    if (!primaryEntry.playing && !nextOffscreen) {
+    if (!primaryEntry.playing && !nextOffscreen && !isElementInFullscreen(primary)) {
       entries.delete(primary);
       primaryRef.current = null;
       setPinnedRowKeys((prev) => (prev.length === 0 ? prev : []));
@@ -257,7 +274,7 @@ export function useActiveTranscriptMedia(params: {
         rowIndex,
         visibleRangeRef.current,
       );
-      if (el !== primaryRef.current || !isCurrentlyOffscreen) {
+      if ((el !== primaryRef.current || !isCurrentlyOffscreen) && !isElementInFullscreen(el)) {
         entriesRef.current.delete(el);
         if (primaryRef.current === el) primaryRef.current = null;
       }
@@ -301,6 +318,7 @@ export function useActiveTranscriptMedia(params: {
     scrollElement.addEventListener('abort', handleEnded, true);
     scrollElement.addEventListener('loadedmetadata', handleLoadedMeta, true);
     scrollElement.addEventListener('scroll', handleScroll, { passive: true });
+    document.addEventListener('fullscreenchange', syncState);
     return () => {
       if (scrollRafId !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(scrollRafId);
       scrollElement.removeEventListener('play', handlePlay, true);
@@ -312,6 +330,7 @@ export function useActiveTranscriptMedia(params: {
       scrollElement.removeEventListener('abort', handleEnded, true);
       scrollElement.removeEventListener('loadedmetadata', handleLoadedMeta, true);
       scrollElement.removeEventListener('scroll', handleScroll);
+      document.removeEventListener('fullscreenchange', syncState);
     };
   }, [scrollElement, syncState]);
 

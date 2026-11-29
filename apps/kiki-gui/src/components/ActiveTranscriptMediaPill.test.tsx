@@ -2,7 +2,10 @@
 import { act, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { I18nProvider } from '../i18n';
 import { ActiveTranscriptMediaPill, useActiveTranscriptMedia } from './ActiveTranscriptMediaPill';
+import { activateInlineVideo, notifyInlineMediaPlay, resetInlineMediaCoordinator } from './inlineMediaCoordinator';
+import { MediaPartList } from './mediaPreview';
 
 beforeAll(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -161,6 +164,117 @@ describe('useActiveTranscriptMedia and ActiveTranscriptMediaPill', () => {
       });
       expect(container.querySelector('[data-active-media-pill]')).toBeNull();
     } finally {
+      await act(async () => { root.unmount(); });
+      container.remove();
+    }
+  });
+
+  it('pins a virtualized video row while it is in fullscreen even when scrolled offscreen and paused, and protects fullscreen inline videos from eviction', async () => {
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    const originalFullscreen = Object.getOwnPropertyDescriptor(document, 'fullscreenElement');
+    let currentFs: Element | null = null;
+    Object.defineProperty(document, 'fullscreenElement', {
+      configurable: true,
+      get: () => currentFs,
+    });
+    resetInlineMediaCoordinator();
+    try {
+      await act(async () => {
+        root.render(<Harness initialRange={{ startIndex: 15, endIndex: 25 }} onLocate={vi.fn()} />);
+      });
+      const row20 = container.querySelector('[data-row-key="row-20"]')!;
+      const video = document.createElement('video');
+      row20.append(video);
+
+      currentFs = video;
+      await act(async () => {
+        document.dispatchEvent(new Event('fullscreenchange'));
+      });
+      // Scroll virtual window away from row-20: row-20 stays mounted while fullscreen without showing offscreen pill.
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('[data-scroll-up]')!.click();
+      });
+      expect(container.querySelector('[data-row-key="row-20"]')).not.toBeNull();
+      expect(container.querySelector('[data-active-media-pill]')).toBeNull();
+
+      // Playing then pausing while still in fullscreen keeps row-20 mounted without flashing the offscreen pill.
+      await act(async () => {
+        video.dispatchEvent(new Event('play', { bubbles: false }));
+        video.dispatchEvent(new Event('pause', { bubbles: false }));
+      });
+      expect(container.querySelector('[data-row-key="row-20"]')).not.toBeNull();
+      expect(container.querySelector('[data-active-media-pill]')).toBeNull();
+
+      // Exiting fullscreen surfaces the paused offscreen pill and dismissing it unmounts row-20.
+      currentFs = null;
+      await act(async () => {
+        document.dispatchEvent(new Event('fullscreenchange'));
+      });
+      const dismiss = container.querySelector<HTMLButtonElement>('[data-active-media-dismiss]');
+      expect(dismiss).not.toBeNull();
+      await act(async () => {
+        dismiss!.click();
+      });
+      expect(container.querySelector('[data-row-key="row-20"]')).toBeNull();
+
+      const released: string[] = [];
+      const t1 = Symbol('v1');
+      const t2 = Symbol('v2');
+      const t3 = Symbol('v3');
+      activateInlineVideo(t1, () => { released.push('v1'); }, () => true);
+      activateInlineVideo(t2, () => { released.push('v2'); }, () => false);
+      activateInlineVideo(t3, () => { released.push('v3'); }, () => false);
+      expect(released).toEqual(['v2']);
+    } finally {
+      resetInlineMediaCoordinator();
+      if (originalFullscreen !== undefined) {
+        Object.defineProperty(document, 'fullscreenElement', originalFullscreen);
+      } else {
+        delete (document as { fullscreenElement?: Element | null }).fullscreenElement;
+      }
+      await act(async () => { root.unmount(); });
+      container.remove();
+    }
+  });
+
+  it('keeps playing InlineUrlVideo registered across re-renders so another inline media pauses it', async () => {
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    resetInlineMediaCoordinator();
+    try {
+      const renderItems = async (name: string) => {
+        await act(async () => {
+          root.render(
+            <I18nProvider>
+              <MediaPartList
+                media={[{ kind: 'video', url: 'https://example.test/clip.mp4', mime: 'video/mp4', name }]}
+              />
+            </I18nProvider>,
+          );
+        });
+      };
+      await renderItems('clip-v1.mp4');
+      const facade = container.querySelector<HTMLButtonElement>('[data-inline-video-facade]');
+      expect(facade).not.toBeNull();
+      await act(async () => { facade!.click(); });
+
+      const video = container.querySelector<HTMLVideoElement>('video');
+      expect(video).not.toBeNull();
+      const pauseSpy = vi.fn();
+      video!.pause = pauseSpy;
+      Object.defineProperty(video!, 'paused', { configurable: true, get: () => false });
+
+      await act(async () => { video!.dispatchEvent(new Event('play')); });
+      await renderItems('clip-v2.mp4');
+
+      const otherAudio = document.createElement('audio');
+      notifyInlineMediaPlay(otherAudio);
+      expect(pauseSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      resetInlineMediaCoordinator();
       await act(async () => { root.unmount(); });
       container.remove();
     }

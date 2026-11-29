@@ -19,6 +19,32 @@ export interface PersistedWindowState {
   readonly isFullScreen: boolean;
 }
 
+export interface WindowBoundsSnapshot {
+  readonly bounds: DisplayWorkArea;
+  readonly normalBounds: DisplayWorkArea;
+  readonly isMaximized: boolean;
+  readonly isFullScreen: boolean;
+  readonly isHtmlFullScreen: boolean;
+}
+
+export function selectPersistedWindowState(
+  snapshot: WindowBoundsSnapshot,
+  preHtmlFullScreenState: PersistedWindowState | null,
+): PersistedWindowState | null {
+  if (snapshot.isHtmlFullScreen) {
+    return preHtmlFullScreenState;
+  }
+  const normalBounds = snapshot.isMaximized || snapshot.isFullScreen ? snapshot.normalBounds : snapshot.bounds;
+  return {
+    x: normalBounds.x,
+    y: normalBounds.y,
+    width: normalBounds.width,
+    height: normalBounds.height,
+    isMaximized: snapshot.isMaximized,
+    isFullScreen: snapshot.isFullScreen,
+  };
+}
+
 const MIN_WINDOW_WIDTH = 960;
 const MIN_WINDOW_HEIGHT = 640;
 const MIN_VISIBLE_OVERLAP_X = 120;

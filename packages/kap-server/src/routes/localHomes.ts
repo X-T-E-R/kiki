@@ -4,6 +4,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
 import type { Scope } from '@kiki/agent-core-v2';
 import { errEnvelope, okEnvelope } from '../envelope';
+import { isLoopbackPreviewClient } from '../lib/previewLocalClient';
 import { authenticatedAuthorization } from '../middleware/auth';
 import { resolveWsPerMessageDeflate } from '../middleware/wireCompression';
 import { AdmissionError } from '../services/connections/admission';
@@ -21,6 +22,8 @@ import { selectWsBearerProtocol } from '../transport/ws/bearerProtocol';
 
 /** WebSocket upgrade path matcher for the local-home loopback broker. */
 export const LOCAL_HOME_BROKER_WS = /^\/api\/local-homes\/([^/?]+)\/events(?:\?.*)?$/;
+
+const MEDIA_PREVIEW_ID_RE = /^[0-9a-f]{64}$/;
 
 const STRIPPED_REQUEST_HEADERS = new Set([
   'authorization',
@@ -73,6 +76,20 @@ function requireLocalOwner(req: FastifyRequest): void {
     sessionAccessToken(req.raw) !== undefined
   ) {
     throw new AdmissionError(403, 'local_owner_required');
+  }
+}
+
+function requireLocalMediaPreviewClient(req: FastifyRequest): void {
+  if (
+    !isLoopbackPreviewClient(req) ||
+    webPrincipal(req) !== undefined ||
+    webPrincipal(req.raw) !== undefined ||
+    peerAudience(req) !== undefined ||
+    peerAudience(req.raw) !== undefined ||
+    sessionAccessToken(req) !== undefined ||
+    sessionAccessToken(req.raw) !== undefined
+  ) {
+    throw new AdmissionError(403, 'media_preview_requires_local_connection');
   }
 }
 
@@ -142,7 +159,7 @@ function buildUpstreamUrl(baseUrl: string, strippedPath: string, rawUrl: string 
   return url.toString();
 }
 
-function buildUpstreamHeaders(req: FastifyRequest, token: string): Headers {
+function buildUpstreamHeaders(req: FastifyRequest, token?: string): Headers {
   const headers = new Headers();
   for (const [name, value] of Object.entries(req.headers)) {
     if (value === undefined) continue;
@@ -155,8 +172,101 @@ function buildUpstreamHeaders(req: FastifyRequest, token: string): Headers {
     }
   }
   headers.set('accept-encoding', 'identity');
-  headers.set('authorization', `Bearer ${token}`);
+  if (token !== undefined) {
+    headers.set('authorization', `Bearer ${token}`);
+  }
   return headers;
+}
+
+async function forwardLocalHomeUpstream(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  resolveRequest: () => Promise<{ readonly upstreamUrl: string; readonly headers: Headers }>,
+): Promise<unknown> {
+  const controller = new AbortController();
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  let stream: Readable | undefined;
+  let streaming = false;
+  let cleaned = false;
+  const stop = () => {
+    if (!reply.raw.writableEnded) {
+      controller.abort();
+      void reader?.cancel().catch(() => {});
+      stream?.destroy();
+    }
+  };
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    reply.raw.off('close', stop);
+  };
+  reply.raw.once('close', stop);
+
+  try {
+    const { upstreamUrl, headers } = await resolveRequest();
+    const init: RequestInit & { duplex?: 'half' } = {
+      method: req.method,
+      headers,
+      redirect: 'error',
+      signal: controller.signal,
+    };
+    if (hasRequestBody(req)) {
+      init.body = Readable.toWeb(req.raw) as unknown as BodyInit;
+      init.duplex = 'half';
+    }
+    const upstream = await fetch(upstreamUrl, init);
+    const hadContentEncoding = upstream.headers.has('content-encoding');
+    upstream.headers.forEach((value, name) => {
+      const lower = name.toLowerCase();
+      if (STRIPPED_RESPONSE_HEADERS.has(lower)) return;
+      if (lower === 'content-encoding') return;
+      if (lower === 'content-length' && hadContentEncoding) return;
+      reply.header(lower, value);
+    });
+    if (upstream.status === 204 || upstream.status === 304 || req.method === 'HEAD' || upstream.body === null) {
+      await upstream.body?.cancel().catch(() => {});
+      return await reply.code(upstream.status).send();
+    }
+    const contentType = (upstream.headers.get('content-type') ?? '').toLowerCase();
+    if (contentType.includes('application/x-ndjson') || contentType.includes('text/event-stream')) {
+      reply.raw.socket?.setNoDelay(true);
+    }
+    const bodyReader = upstream.body.getReader();
+    reader = bodyReader;
+    const responseStream = Readable.from(
+      (async function* () {
+        try {
+          for (;;) {
+            const next = await bodyReader.read();
+            if (next.done) break;
+            yield next.value;
+          }
+        } finally {
+          await bodyReader.cancel().catch(() => {});
+          bodyReader.releaseLock();
+          cleanup();
+        }
+      })(),
+    );
+    stream = responseStream;
+    responseStream.once('close', cleanup);
+    streaming = true;
+    return await reply.code(upstream.status).send(responseStream);
+  } catch (error) {
+    cleanup();
+    if (controller.signal.aborted && reply.raw.destroyed) {
+      return undefined;
+    }
+    if (error instanceof LocalHomeColdError || error instanceof AdmissionError) {
+      return sendLocalHomeError(reply, req.id, error);
+    }
+    if (isColdTransportError(error)) {
+      return await reply.code(503).send(errEnvelope(50301, 'local_home_daemon_cold', req.id));
+    }
+    throw error;
+  } finally {
+    if (!streaming) cleanup();
+  }
 }
 
 function hasRequestBody(req: FastifyRequest): boolean {
@@ -193,7 +303,7 @@ export function registerLocalHomesRoutes(app: FastifyInstance, core: Scope): voi
     try {
       requireLocalOwner(req);
       const items = await listAuthorizedLocalHomeStatuses(core);
-      return reply.send(okEnvelope({ items }, req.id));
+      return await reply.send(okEnvelope({ items }, req.id));
     } catch (error) {
       return sendLocalHomeError(reply, req.id, error);
     }
@@ -205,100 +315,38 @@ export function registerLocalHomesRoutes(app: FastifyInstance, core: Scope): voi
       done(null, payload);
     });
 
+    scoped.route<{ Params: { homeId: string; previewId: string } }>({
+      method: ['GET', 'HEAD'],
+      url: '/local-homes/:homeId/media-preview/:previewId',
+      handler: (req, reply) =>
+        forwardLocalHomeUpstream(req, reply, async () => {
+          requireLocalMediaPreviewClient(req);
+          const previewId = req.params.previewId;
+          if (!MEDIA_PREVIEW_ID_RE.test(previewId)) {
+            throw new AdmissionError(404, 'media_preview_not_found');
+          }
+          const target = await resolveAuthorizedLocalHome(core, req.params.homeId);
+          return {
+            upstreamUrl: new URL(`/media-preview/${previewId}`, target.baseUrl).toString(),
+            headers: buildUpstreamHeaders(req),
+          };
+        }),
+    });
+
     scoped.route<{ Params: { homeId: string; '*': string } }>({
       method: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'],
       url: '/api/local-homes/:homeId/*',
-      handler: async (req, reply) => {
-      const controller = new AbortController();
-      let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-      let stream: Readable | undefined;
-      let streaming = false;
-      let cleaned = false;
-      const stop = () => {
-        if (!reply.raw.writableEnded) {
-          controller.abort();
-          void reader?.cancel().catch(() => {});
-          stream?.destroy();
-        }
-      };
-      const cleanup = () => {
-        if (cleaned) return;
-        cleaned = true;
-        reply.raw.off('close', stop);
-      };
-      reply.raw.once('close', stop);
-
-      try {
-        requireLocalOwner(req);
-        const homeId = req.params.homeId;
-        const strippedPath = parseForwardSubpath(req.params['*'], req.raw.url);
-        const target = await resolveAuthorizedLocalHome(core, homeId);
-        const upstreamUrl = buildUpstreamUrl(target.baseUrl, strippedPath, req.raw.url);
-        const headers = buildUpstreamHeaders(req, target.token);
-        const init: RequestInit & { duplex?: 'half' } = {
-          method: req.method,
-          headers,
-          redirect: 'error',
-          signal: controller.signal,
-        };
-        if (hasRequestBody(req)) {
-          init.body = Readable.toWeb(req.raw) as unknown as BodyInit;
-          init.duplex = 'half';
-        }
-        const upstream = await fetch(upstreamUrl, init);
-        const hadContentEncoding = upstream.headers.has('content-encoding');
-        upstream.headers.forEach((value, name) => {
-          const lower = name.toLowerCase();
-          if (STRIPPED_RESPONSE_HEADERS.has(lower)) return;
-          if (lower === 'content-encoding') return;
-          if (lower === 'content-length' && hadContentEncoding) return;
-          reply.header(lower, value);
-        });
-        if (upstream.status === 204 || upstream.status === 304 || req.method === 'HEAD' || upstream.body === null) {
-          await upstream.body?.cancel().catch(() => {});
-          return await reply.code(upstream.status).send();
-        }
-        const contentType = (upstream.headers.get('content-type') ?? '').toLowerCase();
-        if (contentType.includes('application/x-ndjson') || contentType.includes('text/event-stream')) {
-          reply.raw.socket?.setNoDelay(true);
-        }
-        const bodyReader = upstream.body.getReader();
-        reader = bodyReader;
-        const responseStream = Readable.from(
-          (async function* () {
-            try {
-              for (;;) {
-                const next = await bodyReader.read();
-                if (next.done) break;
-                yield next.value;
-              }
-            } finally {
-              await bodyReader.cancel().catch(() => {});
-              bodyReader.releaseLock();
-              cleanup();
-            }
-          })(),
-        );
-        stream = responseStream;
-        responseStream.once('close', cleanup);
-        streaming = true;
-        return await reply.code(upstream.status).send(responseStream);
-      } catch (error) {
-        cleanup();
-        if (controller.signal.aborted && reply.raw.destroyed) {
-          return undefined;
-        }
-        if (error instanceof LocalHomeColdError || error instanceof AdmissionError) {
-          return sendLocalHomeError(reply, req.id, error);
-        }
-        if (isColdTransportError(error)) {
-          return reply.code(503).send(errEnvelope(50301, 'local_home_daemon_cold', req.id));
-        }
-        throw error;
-      } finally {
-        if (!streaming) cleanup();
-      }
-      },
+      handler: (req, reply) =>
+        forwardLocalHomeUpstream(req, reply, async () => {
+          requireLocalOwner(req);
+          const homeId = req.params.homeId;
+          const strippedPath = parseForwardSubpath(req.params['*'], req.raw.url);
+          const target = await resolveAuthorizedLocalHome(core, homeId);
+          return {
+            upstreamUrl: buildUpstreamUrl(target.baseUrl, strippedPath, req.raw.url),
+            headers: buildUpstreamHeaders(req, target.token),
+          };
+        }),
     });
   });
 }

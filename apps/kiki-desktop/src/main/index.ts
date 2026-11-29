@@ -71,13 +71,21 @@ import {
 import {
   isAllowedRendererNavigation,
   isAllowedRendererPermission,
+  mergeHostResolverRules,
+  mergeProxyBypassList,
   resolveWindowBackgroundColor,
   shouldBlockRendererAccelerator,
   tryValidateExternalForNavigation,
   WindowService,
   type ManagedWindowLike,
 } from '#/main/windowService';
-import { readWindowState, rescueWindowBounds, writeWindowState } from '#/main/windowState';
+import {
+  readWindowState,
+  rescueWindowBounds,
+  selectPersistedWindowState,
+  writeWindowState,
+  type PersistedWindowState,
+} from '#/main/windowState';
 import { IPC_EVENTS } from '#/shared/ipcChannels';
 import type {
   DesktopSpace,
@@ -98,6 +106,15 @@ const MAIN_DIR = import.meta.dirname;
 const PRELOAD_PATH = resolve(MAIN_DIR, '../preload/index.cjs');
 
 maybeRedirectToCurrentRelease();
+
+app.commandLine.appendSwitch(
+  'host-resolver-rules',
+  mergeHostResolverRules(app.commandLine.getSwitchValue('host-resolver-rules')),
+);
+app.commandLine.appendSwitch(
+  'proxy-bypass-list',
+  mergeProxyBypassList(app.commandLine.getSwitchValue('proxy-bypass-list')),
+);
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -306,7 +323,8 @@ if (!singleInstanceLock) {
     ];
     defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin, details) => {
       const origin = requestingOrigin || details?.securityOrigin || webContents?.getURL();
-      return isAllowedRendererPermission(permission, origin, trustedOrigins());
+      const topLevelUrl = webContents?.mainFrame?.url || webContents?.getURL();
+      return isAllowedRendererPermission(permission, origin, trustedOrigins(), topLevelUrl);
     });
     defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
       const securityOrigin =
@@ -314,7 +332,8 @@ if (!singleInstanceLock) {
           ? details.securityOrigin
           : undefined;
       const origin = securityOrigin || details.requestingUrl || webContents.getURL();
-      callback(isAllowedRendererPermission(permission, origin, trustedOrigins()));
+      const topLevelUrl = webContents.mainFrame?.url || webContents.getURL();
+      callback(isAllowedRendererPermission(permission, origin, trustedOrigins(), topLevelUrl));
     });
   };
 
@@ -388,18 +407,27 @@ if (!singleInstanceLock) {
   let closeToTrayCached = initialActivePrefs.closeToTray;
   let activeLocaleCached = initialActivePrefs.locale;
   let notificationsRef: NotificationService | null = null;
+  const htmlFullScreenWindows = new WeakSet<BrowserWindow>();
+  const preHtmlFullScreenStates = new WeakMap<BrowserWindow, PersistedWindowState>();
 
   const persistCurrentWindowBounds = (win: BrowserWindow): void => {
     if (win.isDestroyed()) return;
-    const normalBounds = win.isMaximized() || win.isFullScreen() ? win.getNormalBounds() : win.getBounds();
-    void writeWindowState(userDataDir, {
-      x: normalBounds.x,
-      y: normalBounds.y,
-      width: normalBounds.width,
-      height: normalBounds.height,
-      isMaximized: win.isMaximized(),
-      isFullScreen: win.isFullScreen(),
-    }).catch(() => undefined);
+    const isHtmlFullScreen = htmlFullScreenWindows.has(win);
+    const next = selectPersistedWindowState(
+      {
+        bounds: win.getBounds(),
+        normalBounds: win.getNormalBounds(),
+        isMaximized: win.isMaximized(),
+        isFullScreen: win.isFullScreen(),
+        isHtmlFullScreen,
+      },
+      preHtmlFullScreenStates.get(win) ?? null,
+    );
+    if (next === null) return;
+    if (!isHtmlFullScreen) {
+      preHtmlFullScreenStates.set(win, next);
+    }
+    void writeWindowState(userDataDir, next).catch(() => undefined);
   };
 
   const readDiskCloseToTray = (): boolean => {
@@ -474,19 +502,37 @@ if (!singleInstanceLock) {
       });
       if (bounds.isMaximized) win.maximize();
       if (bounds.isFullScreen) win.setFullScreen(true);
+      preHtmlFullScreenStates.set(win, bounds);
 
       activeBrowserWindow = win;
       const wrapped = wrapBrowserWindow(win);
 
       let boundsSaveTimer: ReturnType<typeof setTimeout> | null = null;
+      const cancelBoundsSave = (): void => {
+        if (boundsSaveTimer !== null) {
+          clearTimeout(boundsSaveTimer);
+          boundsSaveTimer = null;
+        }
+      };
       const scheduleBoundsSave = (): void => {
-        if (boundsSaveTimer !== null) clearTimeout(boundsSaveTimer);
+        if (htmlFullScreenWindows.has(win)) return;
+        cancelBoundsSave();
         boundsSaveTimer = setTimeout(() => {
           boundsSaveTimer = null;
-          persistCurrentWindowBounds(win);
+          if (!htmlFullScreenWindows.has(win)) {
+            persistCurrentWindowBounds(win);
+          }
         }, 250);
       };
 
+      win.on('enter-html-full-screen', () => {
+        cancelBoundsSave();
+        htmlFullScreenWindows.add(win);
+      });
+      win.on('leave-html-full-screen', () => {
+        cancelBoundsSave();
+        htmlFullScreenWindows.delete(win);
+      });
       win.on('resize', scheduleBoundsSave);
       win.on('move', scheduleBoundsSave);
       win.on('moved', () => {

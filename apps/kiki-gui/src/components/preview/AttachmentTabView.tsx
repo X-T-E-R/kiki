@@ -44,11 +44,14 @@ import {
   classifyHtmlPreviewError,
   DelayedReadingNotice,
   HEADER_ACTION_CLASS,
+  HtmlExternalResourcesStrip,
   INK_BUTTON_CLASS,
   isLocalKikiComputer,
   mentionTokenFor,
   relativeToCwd,
+  resolvePreviewUrl,
   SandboxedHtmlPreview,
+  useHtmlPreviewCspBlocked,
   usePreviewEnvironment,
   usePreviewReadingScroll,
   type HtmlPreviewState,
@@ -144,6 +147,19 @@ export function PreviewAttachmentView({
   const [attempt, setAttempt] = useState(0);
   const [searchNonce, setSearchNonce] = useState(0);
   const [htmlPreviewState, setHtmlPreviewState] = useState<HtmlPreviewState>({ status: 'idle' });
+  const [allowExternalScope, setAllowExternalScope] = useState<{
+    readonly client: typeof client;
+    readonly fileId: string | undefined;
+    readonly sessionId: string | undefined;
+    readonly source: PreviewResource['source'];
+  } | null>(null);
+  const allowExternalResources =
+    allowExternalScope !== null &&
+    allowExternalScope.client === client &&
+    allowExternalScope.fileId === fileId &&
+    allowExternalScope.sessionId === sessionId &&
+    allowExternalScope.source === source;
+  const blockedExternalCount = useHtmlPreviewCspBlocked(htmlPreviewState, allowExternalResources);
   const [docReadStatus, setDocReadStatus] = useState<'loading' | 'ready' | 'failed'>('loading');
   const [moreAnchor, setMoreAnchor] = useState<{ x: number; y: number } | null>(null);
   const expiryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -153,6 +169,23 @@ export function PreviewAttachmentView({
       setAttempt((value) => value + 1);
     }
   }, [externalReloadNonce]);
+
+  const mediaElementsRef = useRef<Set<HTMLMediaElement>>(new Set());
+  const registerMediaElement = useCallback((element: HTMLMediaElement | null) => {
+    if (element !== null) mediaElementsRef.current.add(element);
+    return () => {
+      if (element !== null) mediaElementsRef.current.delete(element);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (visible) return;
+    for (const element of mediaElementsRef.current) {
+      if (document.fullscreenElement !== element && !element.paused) {
+        element.pause();
+      }
+    }
+  }, [visible]);
 
   const canonicalItem = useMemo<MediaRef>(() => {
     const kind: MediaRef['kind'] =
@@ -282,11 +315,16 @@ export function PreviewAttachmentView({
           file_id: fileId,
           source_id: sourceId,
           name,
+          ...(allowExternalResources ? { allow_external_resources: true } : {}),
         });
       }
       const hostPath = !remoteScope && source.kind === 'host-file' ? resolveHostPath(source.path, workspaceRoot) : undefined;
       if (hostPath !== undefined) {
-        return client.openHtmlPreview({ path: hostPath, workspace_root: workspaceRoot });
+        return client.openHtmlPreview({
+          path: hostPath,
+          workspace_root: workspaceRoot,
+          ...(allowExternalResources ? { allow_external_resources: true } : {}),
+        });
       }
       throw new Error('html_preview_unavailable');
     };
@@ -297,13 +335,14 @@ export function PreviewAttachmentView({
           return;
         }
         activePreviewId = response.preview_id;
-        const resolvedUrl = new URL(response.url, client.baseUrl).toString();
+        const resolvedUrl = resolvePreviewUrl(response.url, client.baseUrl);
         setHtmlPreviewState({
           status: 'ready',
           previewId: response.preview_id,
           url: resolvedUrl,
           sandbox: response.sandbox,
           expiresAt: response.expires_at,
+          networkMode: response.network_mode,
         });
         const ttl = Math.max(0, response.expires_at - Date.now());
         if (expiryTimerRef.current !== null) clearTimeout(expiryTimerRef.current);
@@ -326,7 +365,7 @@ export function PreviewAttachmentView({
         activePreviewId = null;
       }
     };
-  }, [client, html, fileId, sourceId, source, sessionId, workspaceRoot, remoteScope, name, attempt]);
+  }, [client, html, fileId, sourceId, source, sessionId, workspaceRoot, remoteScope, name, attempt, allowExternalResources]);
 
   const downloadAttachment = useCallback(async () => {
     const targetName = downloadName ?? name;
@@ -701,7 +740,15 @@ export function PreviewAttachmentView({
           <div className="flex min-h-0 flex-1 flex-col">
             {html && mode === 'rendered' ? (
               htmlPreviewState.status === 'ready' ? (
-                <SandboxedHtmlPreview url={htmlPreviewState.url} sandbox={htmlPreviewState.sandbox} title={name} />
+                <>
+                  <HtmlExternalResourcesStrip
+                    blockedCount={blockedExternalCount}
+                    onAllowExternal={() => {
+                      setAllowExternalScope({ client, fileId, sessionId, source });
+                    }}
+                  />
+                  <SandboxedHtmlPreview key={attempt} url={htmlPreviewState.url} sandbox={htmlPreviewState.sandbox} title={name} />
+                </>
               ) : htmlPreviewState.status === 'loading' ? (
                 <DelayedReadingNotice active />
               ) : htmlPreviewState.status === 'error' ? (
@@ -759,9 +806,9 @@ export function PreviewAttachmentView({
             ) : playback.status === 'ready' ? (
               <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-3">
                 {playback.mime.startsWith('video/') ? (
-                  <video src={playback.url} controls playsInline onError={playback.fail} data-preview-video className="max-h-full max-w-full" />
+                  <video ref={registerMediaElement} src={playback.url} controls playsInline onError={playback.fail} data-preview-video className="max-h-full max-w-full" />
                 ) : (
-                  <audio src={playback.url} controls preload="metadata" onError={playback.fail} data-preview-audio className="w-full max-w-2xl" />
+                  <audio ref={registerMediaElement} src={playback.url} controls preload="metadata" onError={playback.fail} data-preview-audio className="w-full max-w-2xl" />
                 )}
               </div>
             ) : playback.status === 'failed' ? (
@@ -818,11 +865,11 @@ export function PreviewAttachmentView({
               />
             ) : load.mime.startsWith('video/') || effectiveResource.type === 'video' ? (
               <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-3">
-                <video src={load.url} controls playsInline data-preview-video className="max-h-full max-w-full" />
+                <video ref={registerMediaElement} src={load.url} controls playsInline data-preview-video className="max-h-full max-w-full" />
               </div>
             ) : load.mime.startsWith('audio/') || effectiveResource.type === 'audio' ? (
               <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-3">
-                <audio src={load.url} controls preload="metadata" data-preview-audio className="w-full max-w-2xl" />
+                <audio ref={registerMediaElement} src={load.url} controls preload="metadata" data-preview-audio className="w-full max-w-2xl" />
               </div>
             ) : textPreview || html || effectiveResource.type === 'text' || effectiveResource.type === 'markdown' ? (
               (() => {
