@@ -37,7 +37,7 @@ export interface GenerateFailureFacts {
   readonly usage: TokenUsage | null;
 }
 
-export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 240_000;
+export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 1_800_000;
 
 const THINKING_ONLY_STOP_CODE = 'antigravity_thinking_only';
 const generateFailureFacts = new WeakMap<object, GenerateFailureFacts>();
