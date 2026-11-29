@@ -138,7 +138,12 @@ export function useStreamdownPlugins(
   rootRef?: { readonly current: HTMLElement | null },
 ): PluginConfig {
   const runtime = useStreamdownRuntime(typeof text === 'string' && text !== '');
-  const cjk = runtime?.cjk;
+  // `Markdown.tsx` already runs `cjk.remarkPluginsAfter` ahead of `remarkBareUrlAutolinks`
+  // and `remarkDocumentAssets`, so strip `remarkPluginsAfter` here to avoid running it twice.
+  const cjk = useMemo(
+    () => (runtime?.cjk === undefined ? undefined : { ...runtime.cjk, remarkPluginsAfter: [] }),
+    [runtime?.cjk],
+  );
   const needs = useMemo(() => ({
     code: typeof text === 'string' && needsCodeEngine(text),
     math: typeof text === 'string' && (

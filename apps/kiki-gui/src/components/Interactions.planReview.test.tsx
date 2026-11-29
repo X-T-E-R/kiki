@@ -13,9 +13,9 @@ import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import type { ApprovalBlock } from '@kiki/session-core/session';
+import type { ApprovalBlock, QuestionBlock } from '@kiki/session-core/session';
 import { I18nProvider } from '../i18n';
-import { ApprovalCard, planReviewFromDisplay, type PlanReviewResponse } from './Interactions';
+import { ApprovalCard, planReviewFromDisplay, QuestionCard, type PlanReviewResponse } from './Interactions';
 
 vi.mock('../state/connection', () => ({ useOptionalConnection: () => null }));
 
@@ -119,5 +119,61 @@ describe('plan review card', () => {
     await act(async () => { click(view.querySelector('[data-plan-approve]')); });
     expect(view.querySelector('[role="alert"]')).not.toBeNull();
     expect(view.querySelector('[data-plan-approve]')).not.toBeNull();
+  });
+
+  it('renders Markdown inside plan options and QuestionCard without breaking selection or nesting anchors inside buttons', async () => {
+    const view = await render({
+      kind: 'plan_review',
+      plan: PLAN,
+      options: [
+        { label: '**Fast** `patch`', description: 'Keep [spec](https://example.com/spec) intact' },
+        { label: 'Full rewrite', description: 'Alternative path' },
+      ],
+    }, vi.fn(() => Promise.resolve()));
+    const optionRow = view.querySelector('[data-plan-option="**Fast** `patch`"]')!;
+    expect(optionRow.querySelector('strong, [data-streamdown="strong"]')?.textContent).toBe('Fast');
+    expect(optionRow.querySelector('code')?.textContent).toBe('patch');
+    const specLink = optionRow.querySelector<HTMLAnchorElement>('a[href="https://example.com/spec"]');
+    expect(specLink).not.toBeNull();
+    expect(specLink?.closest('label')).toBeNull();
+    expect(optionRow.querySelector('label div')).toBeNull();
+
+    const qBlock: QuestionBlock = {
+      kind: 'question',
+      id: 'q-md',
+      request: {
+        question_id: 'q-1',
+        session_id: 's',
+        tool_call_id: 'tc-1',
+        questions: [{
+          id: 'item-1',
+          question: 'Pick **one** for `config.ts`',
+          header: 'Choice',
+          options: [
+            { id: 'opt-a', label: '**Option A**', description: 'Uses `streamdown` and https://example.com/a' },
+            { id: 'opt-b', label: 'Option B', description: 'Fallback' },
+          ],
+          multi_select: false,
+        }],
+        created_at: '2026-01-01T00:00:00.000Z',
+      },
+      outcome: undefined,
+    };
+    const onAnswer = vi.fn(() => Promise.resolve());
+    const onDismiss = vi.fn(() => Promise.resolve());
+    await act(async () => {
+      flushSync(() => {
+        root!.render(<MemoryRouter><I18nProvider><QuestionCard block={qBlock} onAnswer={onAnswer} onDismiss={onDismiss} /></I18nProvider></MemoryRouter>);
+      });
+    });
+    expect(container!.querySelector('strong, [data-streamdown="strong"]')?.textContent).toBe('one');
+    expect(container!.querySelector('code')?.textContent).toBe('config.ts');
+    const optionButtons = [...container!.querySelectorAll<HTMLButtonElement>('button[aria-pressed]')];
+    expect(optionButtons[0]?.querySelector('strong, [data-streamdown="strong"]')?.textContent).toBe('Option A');
+    expect(optionButtons[0]?.querySelector('code')?.textContent).toBe('streamdown');
+    expect(optionButtons[0]?.querySelector('a')).toBeNull();
+    expect(optionButtons[0]?.querySelector('div')).toBeNull();
+    await act(async () => { click(optionButtons[0] ?? null); });
+    expect(optionButtons[0]?.getAttribute('aria-pressed')).toBe('true');
   });
 });

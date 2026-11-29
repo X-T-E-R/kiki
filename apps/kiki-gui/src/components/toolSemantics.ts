@@ -1186,6 +1186,7 @@ function describeFetch(block: ToolBlock, ctx: SemanticContext): ToolSemantics {
     icon: 'web',
     verb: action === 'get' || action === 'read' || action === 'cancel' ? toolRecordCopy(action, ctx.locale) : t('tc.sem.web.fetch'),
     object: url ?? str(args['job_id']),
+    link: url !== undefined && /^https?:\/\//i.test(url) ? { kind: 'external', url, label: url } : undefined,
   };
   const job = webJob(envelope, args, ctx);
   if (job !== undefined) return { ...base, ...job };
@@ -1203,7 +1204,9 @@ function describeFetch(block: ToolBlock, ctx: SemanticContext): ToolSemantics {
     const preview = parsed && (body !== '' || knownEmpty)
       ? webPreview(body, [warnings, knownEmpty ? toolRecordCopy('empty', ctx.locale) : undefined].filter(Boolean).join('\n') || undefined)
       : unknownWebPreview(block, ctx);
-    return { ...base, object: origin, state: webState(str(envelope['status']), ctx, knownEmpty),
+    return { ...base, object: origin,
+      link: origin !== undefined && /^https?:\/\//i.test(origin) ? { kind: 'external', url: origin, label: origin } : base.link,
+      state: webState(str(envelope['status']), ctx, knownEmpty),
       fields: [origin === undefined ? undefined : { label: toolRecordCopy('source', ctx.locale), value: origin },
         contentType === undefined ? undefined : { label: toolRecordCopy('contentType', ctx.locale), value: contentType }].filter((field): field is SemanticField => field !== undefined),
       ...preview,

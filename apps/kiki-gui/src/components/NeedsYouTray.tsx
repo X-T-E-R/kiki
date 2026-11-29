@@ -15,6 +15,7 @@ import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState, 
 
 import type { PermissionMode, QuestionAnswer } from '@kiki/protocol';
 import type { ApprovalBlock, QuestionBlock } from '@kiki/session-core/session';
+import { plainInline } from '@kiki/session-core/util';
 
 import { useI18n } from '../i18n';
 import { matchesShortcutAction } from '../lib/shortcuts';
@@ -41,7 +42,7 @@ function itemId(item: PendingItem): string {
 function itemSubject(item: PendingItem, fallback: string): ReactNode {
   return item.kind === 'approval'
     ? <ApprovalSubject request={item.request} />
-    : <span className="min-w-0 truncate">{item.request.questions[0]?.question ?? fallback}</span>;
+    : <span className="min-w-0 truncate">{plainInline(item.request.questions[0]?.question ?? '') || fallback}</span>;
 }
 
 /** Scrolls the transcript to an item's one-line record and flashes it. */

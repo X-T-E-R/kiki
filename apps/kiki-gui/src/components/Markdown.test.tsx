@@ -1018,3 +1018,179 @@ describe('mobile reading & containment', () => {
     }
   });
 });
+
+describe('Markdown URL vs local path routing and user variant', () => {
+  const makePreviewApi = (openFile = vi.fn(), openWeb = vi.fn()): MediaPreviewApi => ({
+    cwd: 'C:/work',
+    sessionId: undefined,
+    openFile,
+    openWeb,
+    openImage: vi.fn(),
+    openAttachment: vi.fn(),
+    previewTabCount: 0,
+    previewPanelOpen: false,
+    togglePreviewPanel: vi.fn(),
+    openAgentPanel: vi.fn(),
+    openBuiltinSkill: vi.fn(),
+    activeAgentPanelId: undefined,
+  });
+
+  it('routes CJK-adjacent URLs, bare domains, IP/localhost ports, and wss links as external links instead of local file previews', async () => {
+    const openFile = vi.fn();
+    const api = makePreviewApi(openFile);
+    const probe = makeRoot();
+    const sample = [
+      '见https://github.com/X-T-E-R/kiki/blob/main/README.md，以及 https://example.com/a，详见说明.md。',
+      '还有 nav.zjuam.art、127.0.0.1:8080、localhost:5173/src/main.tsx、havetml.com/f/8q59yeWATg。',
+      '查看 [docs](example.com/guide.md) 和 wss://kiki.zjuam.art/api/kiki/relay，本地文件是 apps/kiki-gui/src/App.tsx:42。',
+    ].join('\n');
+
+    await renderSettled(probe.root,
+      <MemoryRouter>
+        <MediaPreviewContext.Provider value={api}>
+          <Markdown text={sample} />
+        </MediaPreviewContext.Provider>
+      </MemoryRouter>,
+    );
+
+    const anchors = [...probe.container.querySelectorAll('a')];
+    const hrefs = anchors.map((a) => a.getAttribute('href'));
+    expect(hrefs).toContain('https://github.com/X-T-E-R/kiki/blob/main/README.md');
+    expect(hrefs).toContain('https://example.com/a');
+    expect(hrefs).toContain('https://nav.zjuam.art/');
+    expect(hrefs).toContain('http://127.0.0.1:8080/');
+    expect(hrefs).toContain('http://localhost:5173/src/main.tsx');
+    expect(hrefs).toContain('https://havetml.com/f/8q59yeWATg');
+    expect(hrefs).toContain('https://example.com/guide.md');
+    expect(hrefs).toContain('wss://kiki.zjuam.art/api/kiki/relay');
+
+    // None of the network links should be marked as local file links or call openFile on click
+    const externalHrefs = [
+      'https://github.com/X-T-E-R/kiki/blob/main/README.md',
+      'https://example.com/a',
+      'https://nav.zjuam.art/',
+      'http://127.0.0.1:8080/',
+      'http://localhost:5173/src/main.tsx',
+      'https://havetml.com/f/8q59yeWATg',
+      'https://example.com/guide.md',
+    ];
+    for (const href of externalHrefs) {
+      const a = anchors.find((el) => el.getAttribute('href') === href);
+      expect(a, `missing anchor for ${href}`).toBeDefined();
+      expect(a?.getAttribute('data-file-link')).toBeNull();
+      await act(async () => { a!.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); });
+    }
+    expect(openFile).not.toHaveBeenCalled();
+
+    // Real local file citation still calls openFile with line number
+    const localLink = anchors.find((el) => el.textContent?.includes('App.tsx:42'));
+    expect(localLink).toBeDefined();
+    await act(async () => { localLink!.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); });
+    expect(openFile).toHaveBeenCalledWith(expect.objectContaining({ path: 'C:/work/apps/kiki-gui/src/App.tsx', line: 42 }));
+  });
+
+  it('recognizes /p, /h, and /spaces app routes as internal links instead of local file links', async () => {
+    const openFile = vi.fn();
+    const api = makePreviewApi(openFile);
+    const probe = makeRoot();
+    await renderSettled(probe.root,
+      <MemoryRouter>
+        <MediaPreviewContext.Provider value={api}>
+          <Markdown text={'[peer](/p/conn-1/s/session_abc) [home](/h/home-1/usage) [spaces](/spaces)'} />
+        </MediaPreviewContext.Provider>
+      </MemoryRouter>,
+    );
+    const links = [...probe.container.querySelectorAll('a')];
+    expect(links.map((a) => a.getAttribute('href'))).toEqual(['/p/conn-1/s/session_abc', '/h/home-1/usage', '/spaces']);
+    for (const link of links) {
+      expect(link.getAttribute('data-file-link')).toBeNull();
+      await act(async () => { link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); });
+    }
+    expect(openFile).not.toHaveBeenCalled();
+  });
+
+  it('renders user variant with soft line breaks, fenced code, inline refs, and annotation highlights', async () => {
+    const probe = makeRoot();
+    const content = [
+      '第一行 **重点**',
+      '第二行 见https://example.com/spec 还有 @worker 与 /s/session_example',
+      '',
+      '```ts',
+      'const keep = 1;',
+      '```',
+    ].join('\n');
+
+    await renderSettled(probe.root,
+      <MemoryRouter>
+        <Markdown
+          text={content}
+          variant="user"
+          userRefs={{}}
+          annotationTargets={[{ id: 'ta-user-1', quote: '重点', comment: null }]}
+        />
+      </MemoryRouter>,
+    );
+
+    expect(probe.container.querySelector('.kiki-md--user')).not.toBeNull();
+    expect(probe.container.querySelector('strong, [data-streamdown="strong"]')?.textContent).toBe('重点');
+    expect(probe.container.querySelector('br')).not.toBeNull();
+    expect(probe.container.querySelector('pre code')?.textContent).toContain('const keep = 1;');
+    expect(probe.container.querySelector('a[href="https://example.com/spec"]')).not.toBeNull();
+    expect(probe.container.querySelector('[data-ref-chip="subagent"]')).not.toBeNull();
+    expect(probe.container.querySelector('[data-thread-ref-chip]')).not.toBeNull();
+    expect(probe.container.querySelector('mark[data-annotation-ref="ta-user-1"]')?.textContent).toBe('重点');
+  });
+
+  it('does not autolink everyday code identifiers or local bundle paths into external https URLs, while autolinking linux.do/t/123', async () => {
+    const api = makePreviewApi();
+    const probe = makeRoot();
+    await renderSettled(probe.root,
+      <MemoryRouter>
+        <MediaPreviewContext.Provider value={api}>
+          <Markdown
+            mode="static"
+            text="Check session.id, console.info, button.click, task.run, Kiki.app, Kiki.app/Contents/MacOS/Kiki, router.link, rect.top, api.docs, room.chat, agent.bot, and linux.do/t/123."
+          />
+        </MediaPreviewContext.Provider>
+      </MemoryRouter>,
+    );
+    const externalLinks = [...probe.container.querySelectorAll('a[target="_blank"]')].map((a) => a.getAttribute('href'));
+    expect(externalLinks).toEqual(['https://linux.do/t/123']);
+  });
+
+  it('keeps settled static user bubbles free of streaming remend auto-completion artifacts', async () => {
+    const probe = makeRoot();
+    await renderSettled(probe.root,
+      <MemoryRouter>
+        <Markdown
+          mode="static"
+          variant="user"
+          text={'check [WIP\n看下 `foo 怎么回事\n*note: check this'}
+        />
+      </MemoryRouter>,
+    );
+    expect(probe.container.querySelector('a')).toBeNull();
+    expect(probe.container.querySelector('code')).toBeNull();
+    expect(probe.container.querySelector('em')).toBeNull();
+    expect(probe.container.textContent).toContain('check [WIP');
+    expect(probe.container.textContent).toContain('看下 `foo 怎么回事');
+    expect(probe.container.textContent).toContain('*note: check this');
+  });
+
+  it('renders variant="inline" without nesting block div elements inside phrasing wrappers', async () => {
+    const probe = makeRoot();
+    await renderSettled(probe.root,
+      <MemoryRouter>
+        <button type="button">
+          <Markdown text="**Option A** `streamdown` https://example.com/a" mode="static" variant="inline" nonInteractiveLinks />
+        </button>
+      </MemoryRouter>,
+    );
+    const button = probe.container.querySelector('button')!;
+    expect(button.querySelector('div')).toBeNull();
+    expect(button.querySelector('p')).toBeNull();
+    expect(button.querySelector('a')).toBeNull();
+    expect(button.querySelector('strong, [data-streamdown="strong"]')?.textContent).toBe('Option A');
+    expect(button.querySelector('code')?.textContent).toBe('streamdown');
+  });
+});

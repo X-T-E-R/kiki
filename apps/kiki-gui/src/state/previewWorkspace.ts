@@ -145,6 +145,9 @@ export function previewTabKey(tab: PreviewTab | string, cwd?: string): string {
     ) {
       return tab;
     }
+    if (/^https?:\/\//iu.test(tab.trim())) {
+      return `web:${tab.trim()}`;
+    }
     return previewResourceKey({ source: { kind: 'host-file', path: tab } }, cwd);
   }
   if (tab.kind === 'resource') return previewResourceKey(tab.resource, cwd);
@@ -155,6 +158,10 @@ export function previewTabKey(tab: PreviewTab | string, cwd?: string): string {
 
 export function normalizeTabInput(input: string | PreviewTab, cwd?: string): PreviewTab {
   if (typeof input === 'string') {
+    const trimmed = input.trim();
+    if (/^https?:\/\//iu.test(trimmed)) {
+      return { kind: 'web', url: trimmed };
+    }
     return { kind: 'resource', resource: hostFileResource(input, cwd) };
   }
   if (input.kind === 'resource' && input.resource.source.kind === 'host-file' && cwd !== undefined) {

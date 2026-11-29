@@ -20,7 +20,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import type { PDFDocumentLoadingTask, PDFDocumentProxy } from 'pdfjs-dist';
-import { joinPath, resolveFileReference } from '@kiki/session-core/composer/media';
+import { isNetworkHostTarget, joinPath, normalizeNetworkHostHref, resolveFileReference } from '@kiki/session-core/composer/media';
 import { cMapUrl, standardFontDataUrl, workerSrc } from 'virtual:kiki-pdf-assets';
 
 import { openExternalUrl, useHost } from '../../host';
@@ -182,15 +182,17 @@ function extractPdfPageLinks(
 
     let target: PdfLinkTarget | undefined;
     const externalUrl = parseExternalPdfUrl(entry.url) ?? parseExternalPdfUrl(entry.unsafeUrl);
+    const trimmedUnsafe = typeof entry.unsafeUrl === 'string' ? entry.unsafeUrl.trim() : '';
     if (externalUrl !== undefined) {
       target = { kind: 'external', url: externalUrl };
+    } else if (trimmedUnsafe !== '' && isNetworkHostTarget(trimmedUnsafe)) {
+      target = { kind: 'external', url: normalizeNetworkHostHref(trimmedUnsafe) };
     } else if (
-      typeof entry.unsafeUrl === 'string' &&
-      entry.unsafeUrl.trim() !== '' &&
-      !/^[a-z][a-z\d+.-]*:/iu.test(entry.unsafeUrl.trim()) &&
-      !entry.unsafeUrl.trim().startsWith('//')
+      trimmedUnsafe !== '' &&
+      !/^[a-z][a-z\d+.-]*:/iu.test(trimmedUnsafe) &&
+      !trimmedUnsafe.startsWith('//')
     ) {
-      target = { kind: 'file', rawTarget: entry.unsafeUrl.trim() };
+      target = { kind: 'file', rawTarget: trimmedUnsafe };
     } else if (entry.dest !== undefined && entry.dest !== null && entry.dest !== '') {
       target = { kind: 'dest', dest: entry.dest };
     } else if (
@@ -607,7 +609,9 @@ export function PdfPageView({ client, assetUrl, sourceKey, page, name, documentD
                         } else if (/^\.\.?\//.test(target.rawTarget) && baseDir !== undefined && baseDir.trim() !== '') {
                           const rawPathPart = target.rawTarget.split(/[?#]/, 1)[0]!;
                           if (rawPathPart !== '' && !rawPathPart.endsWith('/')) {
-                            preview.openFile({ path: joinPath(baseDir, rawPathPart) });
+                            let decodedPath = rawPathPart;
+                            try { decodedPath = decodeURIComponent(rawPathPart); } catch {}
+                            preview.openFile({ path: joinPath(baseDir, decodedPath) });
                           }
                         }
                       }}

@@ -469,14 +469,25 @@ export function MediaPreviewProvider({
     [cwd, revealPreview, tabsState.tabs],
   );
 
+  const openWeb = useCallback((url: string, title?: string) => {
+    setNavigation(undefined);
+    setTabsState((state) => openPreviewTab(state, { kind: 'web', url, title }, cwd));
+    revealPreview();
+  }, [cwd, revealPreview]);
+
   const openFile = useCallback(
     (input: string | FileReference) => {
       const raw = typeof input === 'string' ? { path: input } : input;
+      const trimmedPath = raw.path.trim();
+      if (/^https?:\/\//iu.test(trimmedPath)) {
+        openWeb(trimmedPath);
+        return;
+      }
       const resource = hostFileResource(raw.path, cwd);
       const resolvedPath = resource.source.kind === 'host-file' ? resource.source.path : resolveHostPath(raw.path, cwd);
       openResource(resource, { ...raw, path: resolvedPath });
     },
-    [cwd, openResource],
+    [cwd, openResource, openWeb],
   );
 
   const openAgentPanel = useCallback((agentId: string, title?: string) => {
@@ -505,12 +516,6 @@ export function MediaPreviewProvider({
     },
     [cwd, openResource, sessionId, t],
   );
-
-  const openWeb = useCallback((url: string, title?: string) => {
-    setNavigation(undefined);
-    setTabsState((state) => openPreviewTab(state, { kind: 'web', url, title }, cwd));
-    revealPreview();
-  }, [cwd, revealPreview]);
 
   const openPluginPanel = useCallback((pluginId: string, panelId: string, title?: string) => {
     setNavigation(undefined);

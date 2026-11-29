@@ -272,4 +272,11 @@ describe('previewWorkspace tab reducer (#33)', () => {
       'skill:builtin:kiki-ops': { top: 64 },
     });
   });
+
+  it('routes http(s) URL strings passed to openPreviewTab into web tabs instead of host-file tabs', () => {
+    const state = openPreviewTab(EMPTY_PREVIEW_TABS, 'https://havetml.com/f/8q59yeWATg');
+    expect(state.tabs).toEqual([{ kind: 'web', url: 'https://havetml.com/f/8q59yeWATg' }]);
+    expect(state.active).toBe('web:https://havetml.com/f/8q59yeWATg');
+    expect(previewTabKey('https://havetml.com/f/8q59yeWATg')).toBe('web:https://havetml.com/f/8q59yeWATg');
+  });
 });

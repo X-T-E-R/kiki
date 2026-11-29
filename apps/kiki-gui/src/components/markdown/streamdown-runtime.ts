@@ -17,6 +17,7 @@ type CjkModule = typeof import('@streamdown/cjk');
 
 export interface LoadedStreamdownRuntime {
   readonly Streamdown: StreamdownModule['Streamdown'];
+  readonly Block: StreamdownModule['Block'];
   readonly CodeBlock: StreamdownModule['CodeBlock'];
   readonly defaultRemarkPlugins: StreamdownModule['defaultRemarkPlugins'];
   readonly defaultRehypePlugins: StreamdownModule['defaultRehypePlugins'];
@@ -55,6 +56,7 @@ export function ensureStreamdownRuntime(): Promise<LoadedStreamdownRuntime | nul
     .then(([sd, cjkMod]) => {
       loadedRuntime = {
         Streamdown: sd.Streamdown,
+        Block: sd.Block,
         CodeBlock: sd.CodeBlock,
         defaultRemarkPlugins: sd.defaultRemarkPlugins,
         defaultRehypePlugins: sd.defaultRehypePlugins,

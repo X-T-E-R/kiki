@@ -855,8 +855,8 @@ function RoomAttachmentList({
 function UserRoomRow({ entry, spaced }: { readonly entry: RoomMessage; readonly spaced: boolean }) {
   return (
     <div data-room-message={entry.id} data-room-from="user" className={`anim-enter group/msg flex flex-col items-end ${spaced ? 'mt-5' : ''}`}>
-      <div className="kiki-user-text max-w-[80%] rounded-[14px] rounded-br-[6px] bg-bubble-user px-4 py-2 break-words whitespace-pre-wrap text-ink">
-        {entry.text}
+      <div className="kiki-user-text max-w-[80%] rounded-[14px] rounded-br-[6px] bg-bubble-user px-4 py-2 break-words text-ink">
+        <Markdown text={entry.text} mode="static" variant="user" />
       </div>
       <RoomAttachmentList attachments={entry.attachments} align="end" />
       <span className="mt-1 text-[12px] text-ink-faint tabular-nums opacity-100 transition-opacity duration-[var(--kiki-motion-quick)] [@media(hover:hover)_and_(pointer:fine)]:opacity-0 [@media(hover:hover)_and_(pointer:fine)]:group-hover/msg:opacity-100 [@media(hover:hover)_and_(pointer:fine)]:group-focus-within/msg:opacity-100">

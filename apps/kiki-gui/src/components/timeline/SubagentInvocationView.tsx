@@ -4,7 +4,7 @@ import type { SessionViewTranscriptDetail } from '@kiki/klient/session-view';
 import { ContentContinuation, frameContentSource, INPUT_ROOTS, INPUT_TEXT_ROOTS, OUTPUT_ROOTS, TASK_SUMMARY_ROOTS } from '../ContentContinuation';
 import { useContentContinuation, useTranscriptController, useTranscriptTarget, type ContentBodySource } from '../transcriptDetail';
 import { Markdown } from '../Markdown';
-import { ReadableToolText } from './LoadedToolText';
+import { ReadableToolText, shouldVirtualizeToolText } from './LoadedToolText';
 
 import { useI18n } from '../../i18n';
 import { resolveProfileIcon } from '../../lib/profileIcon';
@@ -51,6 +51,7 @@ const WELL = 'max-h-60 overflow-auto rounded-md bg-panel px-3 py-2 font-mono tex
  * and the well's selection is what a reader copies from.
  */
 const SAID = 'kiki-prose max-h-72 overflow-auto px-1 py-0.5 !text-[13.5px] whitespace-pre-wrap break-words text-ink select-text';
+const SAID_MD = 'kiki-prose max-h-72 overflow-auto px-1 py-0.5 !text-[13.5px] text-ink select-text';
 const asText = (value: unknown): string => typeof value === 'string' ? value : JSON.stringify(value, null, 2) ?? String(value);
 
 function AdvisoriesRow({
@@ -135,7 +136,13 @@ export const SubagentInvocationView = memo(function SubagentInvocationView({ too
               <span>{t(key === 'prompt' ? 'tc.sem.prompt' : 'tc.sem.message')}</span>
               <CopyButton label={t(key === 'prompt' ? 'tc.sem.prompt' : 'tc.sem.message')} text={value as string} prepare={controller === undefined || caller === undefined || source === undefined ? undefined : (signal: AbortSignal) => controller.copyContentField(caller, source, ['input', key], signal)} />
             </div>
-            <ReadableToolText text={value as string} className={SAID} />
+            {shouldVirtualizeToolText(value as string) ? (
+              <ReadableToolText text={value as string} className={SAID} />
+            ) : (
+              <div className={SAID_MD}>
+                <Markdown text={value as string} mode="static" preserveLineBreaks />
+              </div>
+            )}
           </div>
         ))}
         {envelope === undefined || envelope === '{}' ? null : <ReadableToolText text={envelope} className={WELL} />}
