@@ -526,6 +526,7 @@ function PrimaryNav({
   badges,
   inboxBadge,
   routePrefix = '',
+  placeScopedClient = false,
   railActive = false,
   localSpaceKey,
   multiSpaceRunningCount,
@@ -543,6 +544,7 @@ function PrimaryNav({
     readonly label: string;
   };
   routePrefix?: string;
+  placeScopedClient?: boolean;
   railActive?: boolean;
   localSpaceKey?: string;
   multiSpaceRunningCount?: number;
@@ -559,11 +561,12 @@ function PrimaryNav({
   const spaceScope = layoutPrefs.spaceScope ?? ALL_SPACE_SCOPE;
   const pinnedNavItems = shownPinnedNavItems(layoutPrefs, { phone, railActive });
   const activeConn = useConnection();
-  const placePending = routePrefix !== '' && activeConn.scopeId === 'local';
+  const placePending = placeScopedClient && activeConn.scopeId === 'local';
+  const slotsMatchActiveConn = placeScopedClient || routePrefix === '';
   const sessionPluginPanel = useSessionPluginPanelSnapshot();
   const { slots: pluginGuiSlots } = usePluginGuiSlots({
-    sessionId: activeSessionId,
-    workspaceId: activeWorkspaceId,
+    sessionId: slotsMatchActiveConn ? activeSessionId : undefined,
+    workspaceId: slotsMatchActiveConn ? activeWorkspaceId : undefined,
     enabled: !offscreen && !placePending,
   });
   const pinnableCandidatesByKey = useMemo(
@@ -3804,6 +3807,7 @@ export function Sidebar({
             badges={navBadges}
             inboxBadge={{ needsYou: badgeNeedsYou, unread: badgeUnread, total: badgeTotal, label: activityLabel }}
             routePrefix={`/p/${encodeURIComponent(selectedRemoteId)}`}
+            placeScopedClient
             railActive={railDocked}
             localSpaceKey={effectiveLocalSpaceKey}
             multiSpaceRunningCount={counts.running}
@@ -3826,6 +3830,7 @@ export function Sidebar({
             badges={navBadges}
             inboxBadge={{ needsYou: badgeNeedsYou, unread: badgeUnread, total: badgeTotal, label: activityLabel }}
             routePrefix={`/h/${encodeURIComponent(selectedLocalSubspaceId)}`}
+            placeScopedClient
             railActive={railDocked}
             localSpaceKey={effectiveLocalSpaceKey}
             multiSpaceRunningCount={counts.running}
