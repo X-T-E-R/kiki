@@ -692,7 +692,7 @@ beforeEach(() => {
   resetLaunchWindowMode();
   configureSpaceStorage(null);
   writeDesktopPrefs({ windowMode: 'windows' });
-  writeLayoutPreferences({ spaceScope: 'all', sidebarMode: 'inbox' });
+  writeLayoutPreferences({ spaceScope: 'all', sidebarMode: 'sessions' });
   localStorage.setItem('kiki.connection', JSON.stringify({ url: LOCAL_ENDPOINT, token: LOCAL_TOKEN }));
 });
 
@@ -739,12 +739,17 @@ describe('Real ConnectionProvider + App multi-space & in-place place routing (ze
       await settle(4);
     }
 
-    // 1. Verify AppRail 3-button Global Aggregation Pod (`设备与空间`, `待办`, `运行`) + `全部空间` in `[data-rail-spaces]` Slot 1 directly above `本机` + t1167 default-visible per-space `运行` (`usage`) in PrimaryNav!
+    // 1. Verify cardless AppRail 3-button Global Aggregation Group (`设备与空间 -> 运行 -> 待办`) + `全部空间` in `[data-rail-spaces]` Slot 1 directly above `本机` + default-visible per-space `运行` (`usage`) in PrimaryNav!
     const appRail = document.querySelector<HTMLElement>('[data-app-rail]');
     expect(appRail).not.toBeNull();
     const aggGroup = appRail!.querySelector<HTMLElement>('[data-rail-aggregated-group]');
     expect(aggGroup).not.toBeNull();
-    expect(aggGroup!.querySelectorAll('button')).toHaveLength(3);
+    expect(aggGroup!.className).not.toContain('before:rounded-[12px]');
+    const aggButtons = [...aggGroup!.querySelectorAll<HTMLButtonElement>('button')];
+    expect(aggButtons).toHaveLength(3);
+    expect(aggButtons[0]?.hasAttribute('data-rail-all-spaces')).toBe(true);
+    expect(aggButtons[1]?.hasAttribute('data-rail-agg-usage')).toBe(true);
+    expect(aggButtons[2]?.hasAttribute('data-rail-agg-inbox')).toBe(true);
     expect(aggGroup!.querySelector('[data-rail-all-conversations]')).toBeNull();
     expect(appRail!.querySelector('[data-rail-spaces] [data-rail-all-conversations]')?.getAttribute('aria-current')).toBe('page');
     expect(appRail!.querySelector('[data-rail-all-spaces]')?.getAttribute('aria-current')).toBeNull();
@@ -774,10 +779,14 @@ describe('Real ConnectionProvider + App multi-space & in-place place routing (ze
     expect(allSessionRowIds.filter((id) => id === 'session-L1')).toHaveLength(1);
     expect(allSessionRowIds.filter((id) => id === 'session-L2')).toHaveLength(1);
 
-    // Unified SpaceStamp at Line-2 start in aggregated `◈ 所有电脑` mode: `本机` on local rows, `Mac` on Mac rows, `3090` on Dorm 3090!
-    expect(document.querySelector('[data-session-row="session-L1"] [data-session-space-label]')?.textContent).toBe('本机');
-    expect(document.querySelector('[data-session-row="session-R1"] [data-session-space-label]')?.textContent).toBe('Mac');
-    expect(document.querySelector('[data-session-row="session-G1"] [data-session-space-label]')?.textContent).toBe('3090');
+    // Clean space stamps in `全部空间` mode: `本机` rows omit redundant stamp; remote rows render dotless `Mac` / `3090` micro-tags!
+    expect(document.querySelector('[data-session-row="session-L1"] [data-session-space-label]')).toBeNull();
+    const macStamp = document.querySelector('[data-session-row="session-R1"] [data-session-space-label]');
+    expect(macStamp?.textContent).toBe('Mac');
+    expect(macStamp?.querySelector('[data-space-dot]')).toBeNull();
+    const gpuStamp = document.querySelector('[data-session-row="session-G1"] [data-session-space-label]');
+    expect(gpuStamp?.textContent).toBe('3090');
+    expect(gpuStamp?.querySelector('[data-space-dot]')).toBeNull();
 
     const waitForDom = async (selector: string) => {
       for (let attempt = 0; attempt < 40 && !document.querySelector(selector); attempt += 1) {
@@ -801,26 +810,43 @@ describe('Real ConnectionProvider + App multi-space & in-place place routing (ze
     expect(spacesOverview!.querySelector(`[data-spaces-remote-row="${SELF_CONN_ID}"]`)).toBeNull();
     expect(spacesOverview!.querySelector('[data-spaces-relay-strip]')).not.toBeNull();
 
-    // 2. Click `🔔` (`[data-rail-agg-inbox]`) on AppRail -> center stage opens aggregated `/activity` with cross-space filter chips & SpaceStamp rows!
+    // 2. Click `🔔` (`[data-rail-agg-inbox]`) on AppRail while on `/spaces` -> restores conversation route (`/new`), switches ONLY the sidebar to in-place `inbox` mode with top chrome + shared origin strip intact!
     await act(async () => {
       document.querySelector<HTMLButtonElement>('[data-rail-agg-inbox]')!.click();
     });
-    await waitForDom('[data-activity-page]');
+    await waitForDom('[data-sidebar-inbox]');
     await settle(4);
-    expect(router!.state.location.pathname).toBe('/activity');
+    expect(router!.state.location.pathname).toBe('/new');
+    expect(readLayoutPreferences().spaceScope).toBe('all');
+    expect(readLayoutPreferences().sidebarMode).toBe('inbox');
     expect(document.querySelector('[data-rail-agg-inbox]')?.getAttribute('aria-current')).toBe('page');
-    expect(document.querySelector('[data-activity-space-strip]')).not.toBeNull();
-    expect(document.querySelector(`[data-activity-space-chip="remote:${MAC_CONN_ID}"]`)?.textContent).toContain('MacBook Air');
-    expect(document.querySelector(`[data-activity-space-chip="remote:${GPU_CONN_ID}"]`)?.textContent).toContain('Dorm 3090');
-    expect(document.querySelectorAll('[data-session-row]').length).toBeGreaterThanOrEqual(6);
+    expect(document.querySelector('[data-rail-all-conversations]')?.getAttribute('aria-current')).toBeNull();
+    expect(document.querySelector('[data-sidebar-scope-heading]')?.textContent).toContain('全部空间');
+    expect(document.querySelector('[data-primary-nav]')).not.toBeNull();
+    expect(document.querySelector('[data-sidebar-inbox-bar]')).not.toBeNull();
+    expect(document.querySelector('[data-sidebar-space-origin-strip]')).not.toBeNull();
+    expect(document.querySelector('[data-activity-page]')).toBeNull();
 
-    // 2b. Toggle per-space `待办` (`activity`) & `运行` (`usage`) ON in Settings (`railPinnedNavItems`) -> they immediately appear in PrimaryNav, and clicking local PrimaryNav `运行` scopes strictly to local (`● 这台电脑`)!
+    // Clicking `🔔` again toggles sidebar back to `sessions` in-place without changing route.
     await act(async () => {
-      writeShownPinnedNavItems(['activity', 'memory', 'personas', 'usage'], { railActive: true });
+      document.querySelector<HTMLButtonElement>('[data-rail-agg-inbox]')!.click();
     });
     await settle(4);
-    expect(document.querySelector('[data-primary-nav] [data-nav-activity]')).not.toBeNull();
-    expect(document.querySelector('[data-primary-nav] [data-nav-usage]')).not.toBeNull();
+    expect(router!.state.location.pathname).toBe('/new');
+    expect(readLayoutPreferences().sidebarMode).toBe('sessions');
+    expect(document.querySelector('[data-sidebar-sessions-bar]')).not.toBeNull();
+    expect(document.querySelectorAll('[data-session-row]').length).toBeGreaterThanOrEqual(6);
+
+    // 2b. Toggle per-space `待办` (`activity`) & `运行` (`usage`) ON in Settings (`railPinnedNavItems`) -> `待办` renders directly BELOW `运行` in PrimaryNav, clicking `运行` opens local `/usage`, and clicking `待办` switches sidebar in-place to `inbox` mode (restoring conversation route, never `/activity`)!
+    await act(async () => {
+      writeShownPinnedNavItems(['memory', 'personas', 'usage', 'activity'], { railActive: true });
+    });
+    await settle(4);
+    const navButtons = [...document.querySelectorAll<HTMLButtonElement>('[data-primary-nav] > ul button')];
+    const usageIdx = navButtons.findIndex((b) => b.hasAttribute('data-nav-usage'));
+    const activityIdx = navButtons.findIndex((b) => b.hasAttribute('data-nav-activity'));
+    expect(usageIdx).toBeGreaterThanOrEqual(0);
+    expect(activityIdx).toBe(usageIdx + 1);
     await act(async () => {
       document.querySelector<HTMLButtonElement>('[data-primary-nav] [data-nav-usage]')!.click();
     });
@@ -831,45 +857,26 @@ describe('Real ConnectionProvider + App multi-space & in-place place routing (ze
     expect(document.querySelector('[data-page-space-stamp="local"]')).not.toBeNull();
     expect(document.querySelector('[data-governance-space-strip]')).toBeNull();
     expect(document.querySelector('[data-primary-nav] [data-nav-usage]')?.getAttribute('aria-current')).toBe('page');
-    // Return to `/activity` before switching to Mac so step 3 tests `/p/<MAC_CONN_ID>/activity`
     await act(async () => {
       document.querySelector<HTMLButtonElement>('[data-primary-nav] [data-nav-activity]')!.click();
     });
     await settle(6);
-    expect(router!.state.location.pathname).toBe('/activity');
-    expect(document.querySelector('[data-activity-space-strip]')).toBeNull();
+    expect(router!.state.location.pathname).not.toBe('/activity');
+    expect(readLayoutPreferences().sidebarMode).toBe('inbox');
+    expect(document.querySelector('[data-primary-nav] [data-nav-activity]')?.getAttribute('aria-current')).toBe('page');
+    expect(document.querySelector('[data-sidebar-inbox]')).not.toBeNull();
 
-    // 3. Switch spaceScope to MacBook Air via AppRail -> transitions to Mac's conversation (`C(Mac)`) in-place, then open Mac's PrimaryNav `待办` -> `/p/<MAC_CONN_ID>/activity`!
+    // 3. Switch spaceScope to MacBook Air via AppRail -> resets sidebarMode to `sessions` and transitions to Mac's conversation (`C(Mac)`) in-place; clicking Mac's PrimaryNav `待办` toggles Mac's in-sidebar inbox while keeping `/p/<MAC_CONN_ID>/s/session-R1` untouched!
     await act(async () => {
       document.querySelector<HTMLButtonElement>(`[data-rail-space="remote:${MAC_CONN_ID}"]`)!.click();
     });
     await settle(6);
     expect(readLayoutPreferences().spaceScope).toBe(`remote:${MAC_CONN_ID}`);
+    expect(readLayoutPreferences().sidebarMode).toBe('sessions');
     expect(router!.state.location.pathname).toBe(`/p/${MAC_CONN_ID}/s/session-R1`);
     // Root window connection stayed local — activeSpace() was NEVER mutated to `remote:...`!
     expect(activeSpace()).toBeNull();
     expect(document.querySelector('[data-sidebar-scope-heading]')?.textContent).toContain('MacBook Air');
-    await act(async () => {
-      document.querySelector<HTMLButtonElement>('[data-primary-nav] [data-nav-activity]')!.click();
-    });
-    await settle(6);
-    expect(router!.state.location.pathname).toBe(`/p/${MAC_CONN_ID}/activity`);
-    expect(document.querySelector('[data-primary-nav] [data-nav-activity]')?.getAttribute('aria-current')).toBe('page');
-    expect(document.querySelector('[data-page-space-stamp="remote"]')?.textContent).toContain('MacBook Air');
-    expect(document.querySelector('[data-activity-space-strip]')).toBeNull();
-    // F1 regression: `/p/<MAC_CONN_ID>/activity` renders ONLY Mac's inbox/running items (R1, R2) & Mac workspace names, ZERO local sessions (L1..L3)!
-    const macActivityPage = document.querySelector<HTMLElement>('[data-activity-page]')!;
-    expect(macActivityPage).not.toBeNull();
-    expect(macActivityPage.querySelector('[data-activity-open="session-R1"]')).not.toBeNull();
-    expect(macActivityPage.querySelector('[data-activity-open="session-R2"]')).not.toBeNull();
-    expect(macActivityPage.textContent).toContain('MetalLab');
-    expect(macActivityPage.textContent).toContain('XcodeApp');
-    expect(macActivityPage.querySelector('[data-activity-open="session-L1"]')).toBeNull();
-    expect(macActivityPage.querySelector('[data-activity-open="session-L2"]')).toBeNull();
-    expect(macActivityPage.querySelector('[data-activity-open="session-L3"]')).toBeNull();
-    expect(macActivityPage.querySelector('[data-activity-open="session-G1"]')).toBeNull();
-    expect(macActivityPage.textContent).not.toContain('Local Blender MMD Pipeline');
-
     const macOnlyRows = [...document.querySelectorAll<HTMLElement>('[data-session-row]')].map((el) => el.dataset['sessionRow']);
     expect(macOnlyRows).toContain('session-R1');
     expect(macOnlyRows).toContain('session-R2');
@@ -878,6 +885,17 @@ describe('Real ConnectionProvider + App multi-space & in-place place routing (ze
     expect(macOnlyRows).not.toContain('session-G1');
     // Inside a single space's interior, redundant per-row SpaceStamps are omitted!
     expect(document.querySelector('[data-session-row="session-R1"] [data-session-space-label]')).toBeNull();
+
+    // Clicking Mac's PrimaryNav `待办` switches ONLY Mac's sidebar to inbox (Mac items only, zero local items) while keeping `/p/<MAC_CONN_ID>/s/session-R1` in center!
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-primary-nav] [data-nav-activity]')!.click();
+    });
+    await settle(6);
+    expect(router!.state.location.pathname).toBe(`/p/${MAC_CONN_ID}/s/session-R1`);
+    expect(readLayoutPreferences().sidebarMode).toBe('inbox');
+    expect(document.querySelector('[data-primary-nav] [data-nav-activity]')?.getAttribute('aria-current')).toBe('page');
+    expect(document.querySelector('[data-sidebar-inbox] [data-inbox-row="session-R1"]')).not.toBeNull();
+    expect(document.querySelector('[data-sidebar-inbox] [data-inbox-row="session-L1"]')).toBeNull();
 
     // 3b. Click `运行` in Mac's PrimaryNav -> opens `/p/<MAC_CONN_ID>/usage` scoped to Mac's PlaceClientProvider (no aggregated strip, `运行` highlighted)!
     await act(async () => {
@@ -888,16 +906,18 @@ describe('Real ConnectionProvider + App multi-space & in-place place routing (ze
     expect(document.querySelector('[data-primary-nav] [data-nav-usage]')?.getAttribute('aria-current')).toBe('page');
     expect(document.querySelector('[data-page-space-stamp="remote"]')?.textContent).toContain('MacBook Air');
     expect(document.querySelector('[data-governance-space-strip]')).toBeNull();
-    // 3c. From remote Mac (`/p/<MAC_CONN_ID>/usage`), 1-click `[data-rail-agg-inbox]` jumps straight to aggregated `/activity` with `spaceScope === 'all'`!
+    // 3c. From remote Mac (`/p/<MAC_CONN_ID>/usage`), 1-click `[data-rail-agg-inbox]` restores conversation and switches sidebar in-place to aggregated `inbox` with `spaceScope === 'all'`!
     await act(async () => {
       document.querySelector<HTMLButtonElement>('[data-rail-agg-inbox]')!.click();
     });
     await settle(6);
     expect(readLayoutPreferences().spaceScope).toBe('all');
-    expect(router!.state.location.pathname).toBe('/activity');
+    expect(readLayoutPreferences().sidebarMode).toBe('inbox');
+    expect(router!.state.location.pathname).not.toBe('/activity');
     expect(document.querySelector('[data-rail-agg-inbox]')?.getAttribute('aria-current')).toBe('page');
     expect(document.querySelector('[data-rail-all-spaces]')?.getAttribute('aria-current')).toBeNull();
-    expect(document.querySelector('[data-activity-space-strip]')).not.toBeNull();
+    expect(document.querySelector('[data-sidebar-inbox]')).not.toBeNull();
+    expect(document.querySelector('[data-sidebar-space-origin-strip]')).not.toBeNull();
 
     // Switch back to remote Mac (`C(Mac)`), then 1-click `[data-rail-agg-usage]` -> jumps straight to aggregated `/usage` with `spaceScope === 'all'`!
     await act(async () => {
@@ -917,18 +937,37 @@ describe('Real ConnectionProvider + App multi-space & in-place place routing (ze
     expect(document.querySelector('[data-rail-all-spaces]')?.getAttribute('aria-current')).toBeNull();
     expect(document.querySelector('[data-governance-space-strip]')).not.toBeNull();
 
-    // 4. Switch to This computer (`[data-rail-space="local:main"]`) via AppRail -> only local sessions appear, and B1 regression: running count pill reflects the 2 local running sessions (L1, L2)!
+    // 4. Switch to This computer (`[data-rail-space="local:main"]`) via AppRail -> restores main's remembered conversation (`/s/session-L1`), only local sessions appear, and B1 regression: running count pill reflects the 2 local running sessions (L1, L2)!
     await act(async () => {
       document.querySelector<HTMLButtonElement>('[data-rail-space="local:main"]')!.click();
     });
     await settle(6);
-    expect(router!.state.location.pathname).toBe('/new');
+    expect(router!.state.location.pathname).toBe('/s/session-L1');
     const localOnlyRows = [...document.querySelectorAll<HTMLElement>('[data-session-row]')].map((el) => el.dataset['sessionRow']);
     expect(localOnlyRows).toContain('session-L1');
     expect(localOnlyRows).not.toContain('session-R1');
     const localRunningPill = document.querySelector<HTMLButtonElement>('[data-status-shortcut="running"]');
     expect(localRunningPill).not.toBeNull();
     expect(localRunningPill!.textContent?.trim()).toBe('2');
+
+    // Verify bare `/activity` redirects to conversation + `sidebarMode: 'inbox'`, while `/activity?view=comms` keeps rendering cross-thread comms log.
+    await act(async () => {
+      await router!.navigate('/activity');
+    });
+    await settle(6);
+    expect(router!.state.location.pathname).not.toBe('/activity');
+    expect(readLayoutPreferences().sidebarMode).toBe('inbox');
+    await act(async () => {
+      await router!.navigate('/activity?view=comms');
+    });
+    await waitForDom('[data-activity-page]');
+    expect(router!.state.location.pathname).toBe('/activity');
+    expect(router!.state.location.search).toBe('?view=comms');
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-rail-all-conversations]')!.click();
+    });
+    await settle(6);
+    expect(readLayoutPreferences().sidebarMode).toBe('sessions');
 
     // Return to `/spaces` via AppRail, then click `[data-rail-all-conversations]` (`全部空间`) -> unified multi-space Sessions list + running count = 5 (L1, L2, R1, G1, S1)!
     await act(async () => {
@@ -1146,7 +1185,9 @@ describe('Real ConnectionProvider + App multi-space & in-place place routing (ze
     await act(async () => {
       document.querySelector<HTMLButtonElement>('[data-primary-nav] [data-nav-memory]')!.click();
     });
-    await settle(10);
+    for (let attempt = 0; attempt < 40 && !document.querySelector('[data-memory-scope-kind]'); attempt += 1) {
+      await settle(4);
+    }
     expect(readLayoutPreferences().spaceScope).toBe(`remote:${MAC_CONN_ID}`);
     expect(router!.state.location.pathname).toBe(`/p/${MAC_CONN_ID}/memory`);
     expect(router!.state.location.search).toBe('?workspace=ws-mac-metal');
@@ -1195,16 +1236,31 @@ describe('Real ConnectionProvider + App multi-space & in-place place routing (ze
     await settle(6);
     expect(router!.state.location.pathname).toBe(`/h/${SIYU_SPACE_ID}/s/session-S1`);
 
-    // Step 4: Click `待办` (`[data-rail-agg-inbox]`) -> saves Ret `{ lens: 'local:h-niatavern01', href: '/h/h-niatavern01/s/session-S1' }` and opens `/activity`.
+    // Step 4: Click `待办` (`[data-rail-agg-inbox]`) -> switches ONLY the sidebar to aggregated in-place `inbox` mode while keeping `/h/h-niatavern01/s/session-S1` untouched in the center stage!
     await act(async () => {
       document.querySelector<HTMLButtonElement>('[data-rail-agg-inbox]')!.click();
     });
     await settle(6);
-    expect(router!.state.location.pathname).toBe('/activity');
+    expect(router!.state.location.pathname).toBe(`/h/${SIYU_SPACE_ID}/s/session-S1`);
     expect(readLayoutPreferences().spaceScope).toBe('all');
+    expect(readLayoutPreferences().sidebarMode).toBe('inbox');
     expect(document.querySelector('[data-rail-agg-inbox]')?.getAttribute('aria-current')).toBe('page');
+    expect(document.querySelector('[data-sidebar-inbox]')).not.toBeNull();
 
-    // Step 5: Hop `待办 -> 运行` (`[data-rail-agg-usage]`) -> preserves Ret without overwriting!
+    // Return to `私语` tile so Step 5-6 test reversible Ret across `/spaces -> /usage -> Ret`!
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>(`[data-rail-space="space:${SIYU_SPACE_ID}"]`)!.click();
+    });
+    await settle(6);
+    expect(readLayoutPreferences().sidebarMode).toBe('sessions');
+    expect(readLayoutPreferences().spaceScope).toBe(`local:${SIYU_SPACE_ID}`);
+
+    // Step 5: Hop `/spaces` -> `/usage` (`[data-rail-all-spaces]` -> `[data-rail-agg-usage]`) -> preserves Ret without overwriting!
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-rail-all-spaces]')!.click();
+    });
+    await settle(6);
+    expect(router!.state.location.pathname).toBe('/spaces');
     await act(async () => {
       document.querySelector<HTMLButtonElement>('[data-rail-agg-usage]')!.click();
     });

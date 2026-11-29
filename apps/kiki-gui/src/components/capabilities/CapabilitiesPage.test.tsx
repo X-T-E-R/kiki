@@ -201,6 +201,18 @@ describe('CapabilitiesPage workspace-scoped plugin panel opening', () => {
 
     expect(client.getPluginPanelDocument).toHaveBeenCalledWith('kiki-phone', 'preview', { workspace_id: 'ws_alpha' });
 
+    const sheet = document.querySelector<HTMLElement>('[data-plugin-panel-sheet="kiki-phone:preview"]');
+    expect(sheet).not.toBeNull();
+    const panelBody = sheet!.querySelector<HTMLElement>('[data-panel-body="flush"]');
+    expect(panelBody).not.toBeNull();
+    expect(panelBody!.className).toContain('flex');
+    expect(panelBody!.className).toContain('flex-1');
+    expect(panelBody!.className).toContain('overflow-hidden');
+    const iframe = sheet!.querySelector<HTMLIFrameElement>('iframe[data-plugin-panel="kiki-phone:preview"]');
+    expect(iframe).not.toBeNull();
+    expect(iframe!.className).toContain('flex-1');
+    expect(iframe!.className).toContain('h-full');
+
     await act(async () => {
       root.unmount();
     });

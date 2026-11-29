@@ -38,6 +38,7 @@ export function SidePanel({
   data,
   back,
   stepKey,
+  flushBody = false,
   dismissible,
   closeAriaLabel,
 }: {
@@ -56,6 +57,8 @@ export function SidePanel({
   back?: { readonly label: string; readonly onClick: () => void; readonly data?: Record<`data-${string}`, string> };
   /** Changes with the step, so the body re-enters and scrolls to top. */
   stepKey?: string;
+  /** When true, the body fills the full drawer height as a flex column with no padding or outer scrollbar (for full-bleed iframe/canvas hosts). */
+  flushBody?: boolean;
   /** Forwarded to Dialog: false keeps scrim clicks and a bare Escape from closing. */
   dismissible?: boolean;
   /** Override for the header close button's accessible name (a wizard's exit is a decision). */
@@ -92,7 +95,18 @@ export function SidePanel({
           <Icon name="close" size={16} />
         </button>
       </header>
-      <div key={stepKey} data-panel-step={stepKey} className={`min-h-0 flex-1 overflow-y-auto overscroll-y-contain px-5 py-4 ${stepKey !== undefined ? 'anim-enter' : ''}`}>{children}</div>
+      <div
+        key={stepKey}
+        data-panel-step={stepKey}
+        data-panel-body={flushBody ? 'flush' : 'scroll'}
+        className={`${
+          flushBody
+            ? 'flex min-h-0 flex-1 flex-col overflow-hidden'
+            : 'min-h-0 flex-1 overflow-y-auto overscroll-y-contain px-5 py-4'
+        } ${stepKey !== undefined ? 'anim-enter' : ''}`}
+      >
+        {children}
+      </div>
       {footer !== undefined ? (
         <footer className="flex shrink-0 flex-wrap items-center gap-2 border-t border-hairline bg-panel px-5 py-3">{footer}</footer>
       ) : null}

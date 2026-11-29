@@ -55,22 +55,22 @@ export type SidebarNavKey =
   | 'discover';
 
 export const ALL_SIDEBAR_NAV_KEYS: readonly SidebarNavKey[] = [
-  'activity',
   'memory',
   'personas',
   'usage',
+  'activity',
   'capabilities',
   'cron',
   'discover',
 ];
 
-/** Single-space navigation (when the outer AppRail is hidden): inbox, memory,
- * personas and usage lead the navigation; the rest start in "More tools". */
+/** Single-space navigation (when the outer AppRail is hidden): memory,
+ * personas, usage and inbox lead the navigation; the rest start in "More tools". */
 export const DEFAULT_PINNED_NAV_ITEMS: readonly SidebarNavKey[] = [
-  'activity',
   'memory',
   'personas',
   'usage',
+  'activity',
 ];
 
 /** When the outer AppRail is active, cross-space Inbox lives in the left rail's

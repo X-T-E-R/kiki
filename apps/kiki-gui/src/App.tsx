@@ -238,6 +238,26 @@ async function applyConnectionPluginFocus(input: {
   return { cursor: step.cursor, consumed: pluginFocusPublication(step, input.owner) };
 }
 
+function ActivityRouteGate({
+  fallbackTo,
+  children,
+}: {
+  readonly fallbackTo: string;
+  readonly children: React.ReactElement;
+}) {
+  const location = useLocation();
+  const isComms = useMemo(
+    () => new URLSearchParams(location.search).get('view') === 'comms',
+    [location.search],
+  );
+  useEffect(() => {
+    if (isComms) return;
+    writeLayoutPreferences({ sidebarMode: 'inbox', sidebarCollapsed: false });
+  }, [isComms]);
+  if (isComms) return children;
+  return <Navigate to={fallbackTo} replace />;
+}
+
 function RootRedirect() {
   const host = useHost();
   const { scopeId } = useConnection();
@@ -972,11 +992,13 @@ function NormalApp() {
     : activeRoomId !== undefined
       ? encodeConversationRef({ spaceKey: activePlaceSpaceKey, kind: 'room', id: activeRoomId })
       : undefined;
+  const activeSidebarMode = layoutPrefs.sidebarMode ?? 'sessions';
   const inboxTriage = useInboxTriageState({
     sources: multiSpace.sources,
     currentSpaceKey: spaceKey,
     spaceScope: activeSpaceScope,
     activeConversationKey,
+    inboxActive: activeSidebarMode === 'inbox',
   });
   const sidebarBadge = useMemo<SidebarBadge | undefined>(() => {
     const current = inboxTriage.inbox;
@@ -1568,6 +1590,7 @@ function NormalApp() {
         onRefreshRemoteSpace={multiSpace.refreshRemoteSpace}
         onRefreshLocalHomeSpace={multiSpace.refreshLocalHomeSpace}
         inboxTriage={inboxTriage}
+        sidebarMode={activeSidebarMode}
       />
     </Suspense>
   ) : (
@@ -1664,16 +1687,27 @@ function NormalApp() {
           <Route
             path="/activity"
             element={
-              <ActivityPage
-                sessions={globalSessions}
-                rooms={conversations.rooms}
-                workspaceOptions={workspaceOptions}
-                multiSpaceSources={multiSpace.sources}
-                healthBySpace={multiSpace.healthBySpace}
-                spaceScope={activeSpaceScope}
-                hasMultipleSpaces={effectiveHasMultipleSpaces}
-                onToggleSidebar={() => { setSidebarOpen((value) => !value); }}
-              />
+              <ActivityRouteGate
+                fallbackTo={(() => {
+                  const lastId = readLastSessionId();
+                  if (lastId !== undefined && sessions.some((s) => s.id === lastId && s.archived !== true)) {
+                    return `/s/${encodeURIComponent(lastId)}`;
+                  }
+                  const first = sessions.find((s) => s.archived !== true);
+                  return first !== undefined ? `/s/${encodeURIComponent(first.id)}` : '/new';
+                })()}
+              >
+                <ActivityPage
+                  sessions={globalSessions}
+                  rooms={conversations.rooms}
+                  workspaceOptions={workspaceOptions}
+                  multiSpaceSources={multiSpace.sources}
+                  healthBySpace={multiSpace.healthBySpace}
+                  spaceScope={activeSpaceScope}
+                  hasMultipleSpaces={effectiveHasMultipleSpaces}
+                  onToggleSidebar={() => { setSidebarOpen((value) => !value); }}
+                />
+              </ActivityRouteGate>
             }
           />
           <Route
@@ -1756,12 +1790,20 @@ function NormalApp() {
             <Route
               path="activity"
               element={
-                <ActivityPage
-                  sessions={activePlaceSessions}
-                  rooms={activePlaceRooms}
-                  workspaceOptions={activePlaceWorkspaces}
-                  onToggleSidebar={() => { setSidebarOpen((value) => !value); }}
-                />
+                <ActivityRouteGate
+                  fallbackTo={(() => {
+                    const prefix = activePlaceRoute?.prefix ?? '';
+                    const first = activePlaceSessions.find((s) => s.archived !== true);
+                    return first !== undefined ? `${prefix}/s/${encodeURIComponent(first.id)}` : `${prefix}/new`;
+                  })()}
+                >
+                  <ActivityPage
+                    sessions={activePlaceSessions}
+                    rooms={activePlaceRooms}
+                    workspaceOptions={activePlaceWorkspaces}
+                    onToggleSidebar={() => { setSidebarOpen((value) => !value); }}
+                  />
+                </ActivityRouteGate>
               }
             />
             <Route
@@ -1849,12 +1891,20 @@ function NormalApp() {
             <Route
               path="activity"
               element={
-                <ActivityPage
-                  sessions={activePlaceSessions}
-                  rooms={activePlaceRooms}
-                  workspaceOptions={activePlaceWorkspaces}
-                  onToggleSidebar={() => { setSidebarOpen((value) => !value); }}
-                />
+                <ActivityRouteGate
+                  fallbackTo={(() => {
+                    const prefix = activePlaceRoute?.prefix ?? '';
+                    const first = activePlaceSessions.find((s) => s.archived !== true);
+                    return first !== undefined ? `${prefix}/s/${encodeURIComponent(first.id)}` : `${prefix}/new`;
+                  })()}
+                >
+                  <ActivityPage
+                    sessions={activePlaceSessions}
+                    rooms={activePlaceRooms}
+                    workspaceOptions={activePlaceWorkspaces}
+                    onToggleSidebar={() => { setSidebarOpen((value) => !value); }}
+                  />
+                </ActivityRouteGate>
               }
             />
             <Route

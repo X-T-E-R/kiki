@@ -14,6 +14,7 @@ import type { SnoozePreset } from '@kiki/session-core/settings';
 
 import { useI18n } from '../../i18n';
 import type { LifeState } from '../../lib/motion';
+import { MAIN_SPACE_ID } from '../../lib/spaces';
 import { Icon } from '../icons';
 import { RelativeTime } from '../RelativeTime';
 import { SpaceStamp } from '../SpaceStamp';
@@ -29,6 +30,7 @@ export interface SidebarTriageRowProps {
   readonly active: boolean;
   readonly focused?: boolean;
   readonly showSpaceLabel: boolean;
+  readonly currentSpaceKey?: string;
   readonly spaceOffline?: boolean;
   readonly untitled: string;
   readonly resolveTitle?: (text: string) => string;
@@ -100,6 +102,7 @@ export function SidebarTriageRow({
   active,
   focused = false,
   showSpaceLabel,
+  currentSpaceKey,
   spaceOffline = false,
   untitled,
   resolveTitle,
@@ -138,6 +141,12 @@ export function SidebarTriageRow({
   const showWake = bucket === 'snoozed' && onRestore !== undefined;
   const showRestore = bucket === 'archived' && onRestore !== undefined;
   const hasActions = showSettle || showSnooze || showArchive || showWake || showRestore;
+
+  const isLocalMainSpace =
+    !item.isRemote &&
+    (item.spaceKey === MAIN_SPACE_ID ||
+      (currentSpaceKey !== undefined && item.spaceKey === currentSpaceKey));
+  const shouldShowSpaceStamp = showSpaceLabel && !isLocalMainSpace;
 
   return (
     <div
@@ -180,16 +189,16 @@ export function SidebarTriageRow({
             data-inbox-meta
             className="mt-0.5 flex min-w-0 items-center gap-1 text-[12px] leading-4 text-ink-faint"
           >
-            {showSpaceLabel ? (
-              <>
+            {shouldShowSpaceStamp ? (
+              <span data-inbox-space-label className="mr-0.5 inline-flex shrink-0 items-center">
                 <SpaceStamp
-                  spaceName={item.spaceName !== '' ? item.spaceName : t('sidebar.space.thisComputer')}
+                  spaceName={item.spaceName !== '' ? item.spaceName : item.spaceKey}
                   isRemote={item.isRemote}
                   offline={spaceOffline}
+                  showDot={false}
                   locale={locale}
                 />
-                <span aria-hidden>·</span>
-              </>
+              </span>
             ) : null}
             {bucket === 'snoozed' && item.snoozedUntil !== undefined ? (
               <span className="shrink-0 tabular-nums text-ink-soft">

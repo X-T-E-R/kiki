@@ -55,7 +55,7 @@ describe('readLayoutPreferences', () => {
       spaceScope: 'all',
       sidebarWidth: SIDEBAR_DEFAULT_WIDTH,
       railWidth: RAIL_DEFAULT_WIDTH,
-      pinnedNavItems: ['activity', 'memory', 'personas', 'usage'],
+      pinnedNavItems: ['memory', 'personas', 'usage', 'activity'],
       sidebarNavSectionCollapsed: true,
     });
     expect(prefs.sidebarMode).toBeUndefined();
@@ -140,7 +140,7 @@ describe('readLayoutPreferences', () => {
     expect(prefs.sidebarNavSectionCollapsed).toBe(false);
 
     ls().setItem('kiki.layout', JSON.stringify({ pinnedNavItems: 'not-an-array' }));
-    expect(readLayoutPreferences().pinnedNavItems).toEqual(['activity', 'memory', 'personas', 'usage']);
+    expect(readLayoutPreferences().pinnedNavItems).toEqual(['memory', 'personas', 'usage', 'activity']);
   });
 });
 
@@ -220,7 +220,7 @@ describe('pinned tools on a phone', () => {
   it('starts a phone with none pinned until this device saves a choice, which then wins', () => {
     resetLayoutPreferencesForTests();
     expect(shownPinnedNavItems(readLayoutPreferences(), true)).toEqual([]);
-    expect(shownPinnedNavItems(readLayoutPreferences(), false)).toEqual(['activity', 'memory', 'personas', 'usage']);
+    expect(shownPinnedNavItems(readLayoutPreferences(), false)).toEqual(['memory', 'personas', 'usage', 'activity']);
     expect(shownPinnedNavItems(readLayoutPreferences(), { railActive: true })).toEqual(RAIL_DEFAULT_PINNED_NAV_ITEMS);
 
     // An unrelated write must not save the default list as if it were chosen.
@@ -233,19 +233,19 @@ describe('pinned tools on a phone', () => {
 
     // A choice is saved even when it equals the default, and a phone keeps it
     // across later writes and reloads.
-    writeLayoutPreferences({ pinnedNavItems: ['activity', 'memory', 'personas', 'usage'] });
+    writeLayoutPreferences({ pinnedNavItems: ['memory', 'personas', 'usage', 'activity'] });
     writeLayoutPreferences({ sidebarWidth: 300 });
-    expect(stored()['pinnedNavItems']).toEqual(['activity', 'memory', 'personas', 'usage']);
+    expect(stored()['pinnedNavItems']).toEqual(['memory', 'personas', 'usage', 'activity']);
     resetLayoutPreferencesForTests();
-    expect(shownPinnedNavItems(readLayoutPreferences(), true)).toEqual(['activity', 'memory', 'personas', 'usage']);
+    expect(shownPinnedNavItems(readLayoutPreferences(), true)).toEqual(['memory', 'personas', 'usage', 'activity']);
     // Rail mode defaults to memory + personas + usage until explicitly toggled via railPinnedNavItems.
     expect(shownPinnedNavItems(readLayoutPreferences(), { railActive: true })).toEqual(['memory', 'personas', 'usage']);
 
     // Toggling per-space Inbox & Activity in rail mode persists railPinnedNavItems independently.
-    writeShownPinnedNavItems(['activity', 'memory', 'personas', 'usage'], { railActive: true });
-    expect(stored()['railPinnedNavItems']).toEqual(['activity', 'memory', 'personas', 'usage']);
+    writeShownPinnedNavItems(['memory', 'personas', 'usage', 'activity'], { railActive: true });
+    expect(stored()['railPinnedNavItems']).toEqual(['memory', 'personas', 'usage', 'activity']);
     resetLayoutPreferencesForTests();
-    expect(shownPinnedNavItems(readLayoutPreferences(), { railActive: true })).toEqual(['activity', 'memory', 'personas', 'usage']);
+    expect(shownPinnedNavItems(readLayoutPreferences(), { railActive: true })).toEqual(['memory', 'personas', 'usage', 'activity']);
 
     // sidebarAllSpacesPersonaCollapsed defaults to undefined (treated as collapsed in all-spaces) and persists independently.
     expect(readLayoutPreferences().sidebarAllSpacesPersonaCollapsed).toBeUndefined();

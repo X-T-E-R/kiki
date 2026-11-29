@@ -138,7 +138,7 @@ export function PluginPanelHost({
     className ??
     (variant === 'workspace'
       ? 'h-full min-h-0 min-w-0 w-full flex-1'
-      : 'h-full min-h-[420px] w-full');
+      : 'h-full min-h-[420px] min-w-0 w-full flex-1');
   const documentQuery = useQuery({
     queryKey: ['plugin-panel-document', pluginId, panelId, stableTargetKey, serverId, baseOrigin],
     queryFn: () => client.getPluginPanelDocument(pluginId, panelId, effectiveTarget),

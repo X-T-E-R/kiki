@@ -360,6 +360,22 @@ describe('buildUnifiedInbox', () => {
     );
     expect(triaged.active.map((item) => item.sessionId)).toEqual(['other-unread']);
     expect(triaged.archived.map((item) => item.sessionId)).toEqual(['viewed']);
+
+    // `viewedKeys` retains clicked-and-read rows across clicks during the current inbox session without badge inflation.
+    const held = buildUnifiedInbox(entries, seenMap, {}, 1000, { viewedKeys: new Set([viewedKey]) });
+    expect(held.active.map((item) => item.sessionId)).toEqual(['viewed', 'other-unread']);
+    expect(held.unreadCount).toBe(1);
+    expect(held.total).toBe(1);
+
+    // Settling removes a `viewedKeys` row immediately.
+    const settled = buildUnifiedInbox(
+      entries,
+      seenMap,
+      { [viewedKey]: { s: 'settled', epoch: 'e1', seq: 5, t: 500 } },
+      1000,
+      { viewedKeys: new Set([viewedKey]) },
+    );
+    expect(settled.active.map((item) => item.sessionId)).toEqual(['other-unread']);
   });
 
   it('keeps the currently entered running, idle, settled, or snoozed conversation in active without inflating badge counts or duplicating drawers', () => {

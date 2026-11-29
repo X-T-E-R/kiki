@@ -453,6 +453,13 @@ export interface UnifiedInboxOptions {
    */
   readonly pinnedViewingKey?: string;
   /**
+   * Encoded conversation keys viewed during the current inbox viewing session.
+   * Keeps clicked-and-read rows in place inside `active` (with cleared unread
+   * dots and zero badge inflation) until settled, snoozed, archived, resumed,
+   * or exiting inbox mode.
+   */
+  readonly viewedKeys?: ReadonlySet<string>;
+  /**
    * Encoded conversation key of the currently entered conversation route. Keeps
    * the currently viewed conversation (including while actively executing or
    * settled/idle) visible in `active` without duplicating it into `working` /
@@ -530,6 +537,7 @@ export function buildUnifiedInbox(
   const archived: UnifiedInboxItem[] = [];
   const seenKeys = new Set<string>();
   const pinnedViewingKey = options.pinnedViewingKey;
+  const viewedKeys = options.viewedKeys;
   const activeConversationKey = options.activeConversationKey;
 
   const routeItem = (item: UnifiedInboxItem): void => {
@@ -554,11 +562,21 @@ export function buildUnifiedInbox(
       case 'archived':
         archived.push(item);
         break;
-      case 'hidden':
-        if (pinnedViewingKey !== undefined && item.encodedKey === pinnedViewingKey) {
+      case 'hidden': {
+        const record = triageMap[item.encodedKey];
+        const settledAtCursor =
+          record !== undefined &&
+          record.s === 'settled' &&
+          isAttentionCursorSame(item.attentionCursor, record);
+        if (
+          !settledAtCursor &&
+          ((pinnedViewingKey !== undefined && item.encodedKey === pinnedViewingKey) ||
+            (viewedKeys !== undefined && viewedKeys.has(item.encodedKey)))
+        ) {
           active.push(item);
         }
         break;
+      }
       case 'settled':
         break;
     }

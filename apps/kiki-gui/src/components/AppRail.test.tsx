@@ -213,8 +213,15 @@ describe('AppRail Zone 2 5-tone remote dots & Zone 3 plugin rail slots (real sea
     // Zero native HTML `title=` attributes anywhere inside `[data-app-rail]`.
     expect(container.querySelectorAll('[data-app-rail] [title]')).toHaveLength(0);
 
-    // 3-control Global Aggregation Pod (`/spaces`, `/activity`, `/usage`); `全部空间` lives in `[data-rail-spaces]` Slot 1 directly above `本机`.
-    expect(container.querySelectorAll('[data-rail-aggregated-group] button')).toHaveLength(3);
+    // Cardless 3-control Global Aggregation Group (`spaces -> usage -> inbox`); `全部空间` lives in `[data-rail-spaces]` Slot 1 directly above `本机`.
+    const aggGroup = container.querySelector<HTMLElement>('[data-rail-aggregated-group]')!;
+    expect(aggGroup.className).not.toContain('before:rounded-[12px]');
+    expect(aggGroup.className).not.toContain('before:ring-1');
+    const aggButtons = [...aggGroup.querySelectorAll<HTMLButtonElement>('button')];
+    expect(aggButtons).toHaveLength(3);
+    expect(aggButtons[0]?.hasAttribute('data-rail-all-spaces')).toBe(true);
+    expect(aggButtons[1]?.hasAttribute('data-rail-agg-usage')).toBe(true);
+    expect(aggButtons[2]?.hasAttribute('data-rail-agg-inbox')).toBe(true);
     expect(container.querySelector('[data-rail-aggregated-group] [data-rail-all-conversations]')).toBeNull();
     const spaceTiles = [...container.querySelectorAll<HTMLElement>('[data-rail-spaces] [data-rail-space]')].map(
       (el) => el.dataset['railSpace'],

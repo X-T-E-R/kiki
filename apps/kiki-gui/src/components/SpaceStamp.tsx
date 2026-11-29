@@ -126,6 +126,7 @@ export interface SpaceStampProps {
   readonly offline?: boolean;
   readonly colorHex?: string;
   readonly variant?: 'short' | 'full';
+  readonly showDot?: boolean;
   readonly locale?: string;
   readonly className?: string;
 }
@@ -136,12 +137,28 @@ export function SpaceStamp({
   offline = false,
   colorHex,
   variant = 'short',
+  showDot = true,
   locale = 'zh',
   className = '',
 }: SpaceStampProps) {
   const short = deriveSpaceBadge(spaceName, isRemote ? 'RM' : 'PC', locale);
   const display = variant === 'full' ? spaceName : short.text;
   const mono = variant === 'short' && short.mono;
+  if (!showDot) {
+    return (
+      <span
+        data-space-stamp={variant}
+        data-space-remote={isRemote ? 'true' : 'false'}
+        data-space-stamp-dotless="true"
+        title={spaceName}
+        className={`inline-flex shrink-0 items-center rounded-[4px] bg-ink/[0.055] px-1 py-px text-[11px] leading-[15px] text-ink-soft ${
+          offline ? 'opacity-60' : ''
+        } ${className}`}
+      >
+        <span className={`truncate ${mono ? 'font-mono' : ''}`}>{display}</span>
+      </span>
+    );
+  }
   return (
     <span
       data-space-stamp={variant}

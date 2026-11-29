@@ -50,6 +50,7 @@ import { anyOverlayOpen, registerOverlay } from '../lib/uiBusy';
 import { createViewState } from '@kiki/session-core/session';
 import { canAbortActiveTurn, shouldHandleGlobalAbortOnEscape } from './SessionView';
 import { DirtyGuardContext, useDirtyGuardState } from './dirtyGuard';
+import { activityInlineQueryKey } from './activity/ActivityInlineDecisionStrip';
 import {
   mergeSearchPages,
   searchNextPageParam,
@@ -1343,7 +1344,7 @@ describe('Sidebar entry distribution', () => {
     const nav = container.querySelector('[data-primary-nav]');
     expect(nav?.getAttribute('aria-label')).toBe('Workspace tools');
     const labels = [...(nav?.querySelectorAll('button') ?? [])].map((button) => button.children[1]?.textContent);
-    expect(labels).toEqual(['Inbox', 'Memory', 'Personas', 'Activity', 'More tools']);
+    expect(labels).toEqual(['Memory', 'Personas', 'Activity', 'Inbox', 'More tools']);
     expect(nav?.querySelector('[data-nav-personas]')).not.toBeNull();
     expect(nav?.querySelector('[data-nav-usage]')).not.toBeNull();
     // Memory is permanent, on or off: switched off the page is the turn-on guide.
@@ -4404,7 +4405,8 @@ describe('Sidebar Vibe42 Inbox-Zero, zero-jank pin, triage, 72h cold fold & opti
       expect(pinnedRow).not.toBeNull();
       expect(pinnedRow?.getAttribute('data-inbox-unread')).toBe('false');
 
-      // Clicking another local conversation (local C) navigates away and releases the viewing pin cleanly.
+      // Clicking another conversation (local C) during the same inbox session keeps remote B visible
+      // with cleared unread dot (no disappearing rows under the pointer) until settled or exiting inbox mode.
       const localCUnread = { ...localC, last_turn_reason: 'completed' as const, last_seq: 5 };
       const nextSources = [
         { spaceKey: 'main', spaceName: 'Main space', isRemote: false, sessions: [localA, localCUnread], rooms: [], workspaces: [] },
@@ -4420,6 +4422,15 @@ describe('Sidebar Vibe42 Inbox-Zero, zero-jank pin, triage, 72h cold fold & opti
       });
       await act(async () => {
         mounted.container.querySelector<HTMLButtonElement>('[data-inbox-row="s-c"] button')!.click();
+      });
+      await settle();
+      const stillHeldRemoteB = mounted.container.querySelector('[data-inbox-row="s-remote-b"]');
+      expect(stillHeldRemoteB).not.toBeNull();
+      expect(stillHeldRemoteB?.getAttribute('data-inbox-unread')).toBe('false');
+
+      // Settling remote B via ✓ removes it immediately from active inbox.
+      await act(async () => {
+        stillHeldRemoteB?.querySelector<HTMLButtonElement>('[data-inbox-action="settle"]')!.click();
       });
       await settle();
       expect(mounted.container.querySelector('[data-inbox-row="s-remote-b"]')).toBeNull();
@@ -4845,15 +4856,154 @@ describe('Sidebar railDocked aggregation & t1167 per-space 运行', () => {
     expect(container.querySelector('[data-primary-nav] [data-nav-usage]')).not.toBeNull();
     expect(container.querySelector('[data-primary-nav] [data-nav-activity]')).toBeNull();
 
-    // Child local row shows its own SpaceStamp (`妮娅 · 私语酒馆`) instead of `This computer`.
-    expect(container.querySelector('[data-session-row="s-siyu"] [data-session-space-label]')?.textContent).toContain('私语');
+    // Local main-space row (`本机`) omits redundant space stamp; child local row renders dotless `私语` micro-tag.
+    expect(container.querySelector('[data-session-row="s-main"] [data-session-space-label]')).toBeNull();
+    const siyuStamp = container.querySelector('[data-session-row="s-siyu"] [data-session-space-label]');
+    expect(siyuStamp?.textContent).toContain('私语');
+    expect(siyuStamp?.querySelector('[data-space-dot]')).toBeNull();
+    expect(siyuStamp?.querySelector('[data-space-stamp-dotless="true"]')).not.toBeNull();
 
-    // Space Origin quick-filter narrows rows locally without mutating `spaceScope`.
+    // Space Origin quick-filter chips are dotless and narrow rows locally without mutating `spaceScope`.
+    expect(container.querySelectorAll('[data-sidebar-space-origin-strip] .rounded-full.h-1\\.5')).toHaveLength(0);
     const siyuOriginChip = container.querySelector<HTMLButtonElement>('[data-origin-chip="h-niatavern01"]')!;
     expect(siyuOriginChip).not.toBeNull();
     await act(async () => { siyuOriginChip.click(); });
     expect(readLayoutPreferences().spaceScope).toBe('all');
     expect(container.querySelector('[data-session-row="s-siyu"]')).not.toBeNull();
     expect(container.querySelector('[data-session-row="s-main"]')).toBeNull();
+  });
+
+  it('keeps top chrome and shared dotless origin strip in inbox mode, toggles in-place via PrimaryNav, and deep-links subagent interactions', async () => {
+    const mainApproval = {
+      ...session('s-main-apr'),
+      title: 'Subagent approval',
+      pending_interaction: 'approval' as const,
+      last_seq: 4,
+      updated_at: '2026-10-06T11:30:00Z',
+    };
+    const subDone = {
+      ...session('s-sub-done'),
+      title: 'Subspace finished',
+      last_turn_reason: 'completed' as const,
+      last_seq: 7,
+      updated_at: '2026-10-06T11:20:00Z',
+    };
+    writeLayoutPreferences({ spaceScope: 'all', sidebarMode: 'sessions' });
+    const navigated: string[] = [];
+    const mounted = await mount({
+      sidebarMode: undefined,
+      railDocked: false,
+      hasMultipleSpaces: true,
+      localSpaces: [
+        { id: 'main', name: 'Main space', path: 'C:/Users/example/.kiki', primary: true },
+        { id: 'h-niatavern01', name: '妮娅 · 私语酒馆', color: '#945439', path: 'C:/Users/example/.kiki-spaces/nia', primary: false },
+      ],
+      sessions: [mainApproval],
+      sessionGroups: [{ key: 'today', label: 'Today', items: [mainApproval] }],
+      multiSpaceSources: [
+        { spaceKey: 'main', spaceName: 'Main space', isRemote: false, sessions: [mainApproval], rooms: [], workspaces: [] },
+        { spaceKey: 'h-niatavern01', spaceName: '妮娅 · 私语酒馆', isRemote: false, sessions: [subDone], rooms: [], workspaces: [] },
+      ],
+      guard: {
+        dirty: false,
+        rawNavigate: (to) => {
+          navigated.push(typeof to === 'string' ? to : typeof to === 'number' ? String(to) : (to.pathname ?? ''));
+        },
+      },
+      initialEntries: ['/s/s-existing'],
+      nowMs: FIXTURE_NOW_MS,
+    });
+    mounted.queryClient.setQueryData(activityInlineQueryKey('s-main-apr', 'approval', 4), {
+      kind: 'approval',
+      approvals: [
+        {
+          approval_id: 'apr-99',
+          agent_id: 'sub-worker-1',
+          tool_name: 'Bash',
+          summary: 'Run build',
+          created_at: '2026-10-06T11:30:00Z',
+        },
+      ],
+    });
+
+    // Click PrimaryNav Inbox -> switches sidebar in-place to inbox mode without navigating to /activity!
+    await act(async () => {
+      mounted.container.querySelector<HTMLButtonElement>('[data-primary-nav] [data-nav-activity]')!.click();
+    });
+    await settle();
+    expect(navigated).toEqual([]);
+    expect(readLayoutPreferences().sidebarMode).toBe('inbox');
+    expect(mounted.container.querySelector('[data-sidebar-header]')).not.toBeNull();
+    expect(mounted.container.querySelector('[data-new-session]')).not.toBeNull();
+    expect(mounted.container.querySelector('[data-primary-nav]')).not.toBeNull();
+    expect(mounted.container.querySelector('[data-sidebar-inbox-bar]')).not.toBeNull();
+    expect(mounted.container.querySelector('[data-sidebar-space-origin-strip]')).not.toBeNull();
+    expect(mounted.container.querySelector('[data-inbox-row="s-main-apr"]')).not.toBeNull();
+    expect(mounted.container.querySelector('[data-inbox-row="s-sub-done"]')).not.toBeNull();
+
+    // Local main inbox row omits `本机` stamp; subspace inbox row renders dotless `私语` stamp.
+    expect(mounted.container.querySelector('[data-inbox-row="s-main-apr"] [data-inbox-space-label]')).toBeNull();
+    const subInboxStamp = mounted.container.querySelector('[data-inbox-row="s-sub-done"] [data-inbox-space-label]');
+    expect(subInboxStamp?.textContent).toContain('私语');
+    expect(subInboxStamp?.querySelector('[data-space-dot]')).toBeNull();
+
+    // Clicking the pending approval item deep-links directly to its subagent & interaction id without leaving inbox mode!
+    await act(async () => {
+      mounted.container.querySelector<HTMLButtonElement>('[data-inbox-row="s-main-apr"] button')!.click();
+    });
+    expect(navigated.at(-1)).toBe('/s/s-main-apr/agent/sub-worker-1?interaction=apr-99');
+    expect(readLayoutPreferences().sidebarMode).toBe('inbox');
+
+    // Shared origin filter chip narrows inbox items too!
+    await act(async () => {
+      mounted.container.querySelector<HTMLButtonElement>('[data-origin-chip="h-niatavern01"]')!.click();
+    });
+    expect(mounted.container.querySelector('[data-inbox-row="s-sub-done"]')).not.toBeNull();
+    expect(mounted.container.querySelector('[data-inbox-row="s-main-apr"]')).toBeNull();
+
+    // Clicking `切回会话` restores sessions mode in-place.
+    await act(async () => {
+      mounted.container.querySelector<HTMLButtonElement>('[data-sidebar-mode-toggle="sessions"]')!.click();
+    });
+    expect(readLayoutPreferences().sidebarMode).toBe('sessions');
+    expect(mounted.container.querySelector('[data-sidebar-sessions-bar]')).not.toBeNull();
+  });
+
+  it('activates in-place sidebar inbox from CollapsedSidebarRail overflow menu without navigating to /activity', async () => {
+    writeLayoutPreferences({
+      sidebarCollapsed: true,
+      sidebarMode: 'sessions',
+      pinnedNavItems: ['memory', 'personas', 'usage'],
+    });
+    const navigated: string[] = [];
+    const mounted = await mount({
+      sidebarMode: undefined,
+      railDocked: false,
+      guard: {
+        dirty: false,
+        rawNavigate: (to) => {
+          navigated.push(typeof to === 'string' ? to : typeof to === 'number' ? String(to) : (to.pathname ?? ''));
+        },
+      },
+      initialEntries: ['/new'],
+      nowMs: FIXTURE_NOW_MS,
+    });
+
+    await act(async () => {
+      mounted.container.querySelector<HTMLButtonElement>('[data-sidebar-rail-more]')!.click();
+    });
+    const menu = document.querySelector<HTMLElement>('[data-sidebar-rail-more-menu]');
+    expect(menu).not.toBeNull();
+    const inboxItem = Array.from(menu!.querySelectorAll<HTMLButtonElement>('button')).find(
+      (btn) => btn.textContent?.includes('Inbox') || btn.textContent?.includes('待办'),
+    );
+    expect(inboxItem).toBeDefined();
+    await act(async () => {
+      inboxItem!.click();
+    });
+
+    expect(navigated).toEqual([]);
+    expect(readLayoutPreferences().sidebarCollapsed).toBe(false);
+    expect(readLayoutPreferences().sidebarMode).toBe('inbox');
   });
 });

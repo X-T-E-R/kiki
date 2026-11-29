@@ -23,6 +23,7 @@ import {
   readDesktopPrefs,
   setRailPluginPinned,
   writeLayoutPreferences,
+  type SidebarMode,
 } from '@kiki/session-core/settings';
 
 import { useHost } from '../host';
@@ -614,6 +615,7 @@ function RailPluginButton({
 interface ReturnToConversationTarget {
   readonly lens: string;
   readonly href: string;
+  readonly sidebarMode?: SidebarMode;
 }
 
 export interface AppRailProps {
@@ -749,20 +751,19 @@ export function AppRail({
   const focusedKey = spaceScopeToKey(spaceScope);
   const activePlaceRoute = useMemo(() => parsePlaceRoute(location.pathname), [location.pathname]);
   const cleanPathname = stripPlacePrefix(location.pathname);
-  const surfaceTail = extractSurfaceTail(location.pathname);
   const activeRoutePlaceKey = activePlaceRoute !== undefined ? activePlaceRoute.spaceKey : activeRootSpaceId;
   const currentFullHref = `${location.pathname}${location.search}${location.hash}`;
   const onConversation = isConversationPathname(location.pathname);
 
+  const sidebarMode: SidebarMode = layoutPrefs.sidebarMode ?? 'sessions';
   const isAllSpacesHubActive = cleanPathname === '/spaces';
-  const isAggInboxActive =
-    spaceScope === ALL_SPACE_SCOPE && location.pathname === '/activity';
   const isAggUsageActive =
     spaceScope === ALL_SPACE_SCOPE && location.pathname === '/usage';
-  const isAggregatedOverlay =
-    isAllSpacesHubActive || isAggInboxActive || isAggUsageActive;
+  const isAggregatedOverlay = isAllSpacesHubActive || isAggUsageActive;
+  const isAggInboxActive =
+    !isAggregatedOverlay && spaceScope === ALL_SPACE_SCOPE && sidebarMode === 'inbox';
   const isAllConversationsActive =
-    spaceScope === ALL_SPACE_SCOPE && !isAggregatedOverlay;
+    !isAggregatedOverlay && spaceScope === ALL_SPACE_SCOPE && sidebarMode !== 'inbox';
 
   // Query active local child home's own `pluginGuiSlots` when viewing `/h/:homeId/...`
   // so child homes with `plugins=false` (e.g. `Subtext`) never execute `main`-only plugin actions.
@@ -889,19 +890,31 @@ export function AppRail({
   const commitTransition = useCallback(
     (options: {
       readonly nextScope?: string;
+      readonly nextSidebarMode?: SidebarMode;
       readonly nextSidebarCollapsed?: boolean;
       readonly nextReturn?: ReturnToConversationTarget | null | 'keep';
       readonly targetHref?: string;
     }) => {
-      const { nextScope, nextSidebarCollapsed, nextReturn = 'keep', targetHref } = options;
+      const {
+        nextScope,
+        nextSidebarMode,
+        nextSidebarCollapsed,
+        nextReturn = 'keep',
+        targetHref,
+      } = options;
 
       const applyState = () => {
         if (nextReturn !== 'keep') {
           returnToConversationRef.current = nextReturn;
         }
-        if (nextScope !== undefined || nextSidebarCollapsed !== undefined) {
+        if (
+          nextScope !== undefined ||
+          nextSidebarMode !== undefined ||
+          nextSidebarCollapsed !== undefined
+        ) {
           writeLayoutPreferences({
             ...(nextScope !== undefined ? { spaceScope: nextScope } : {}),
+            ...(nextSidebarMode !== undefined ? { sidebarMode: nextSidebarMode } : {}),
             ...(nextSidebarCollapsed !== undefined ? { sidebarCollapsed: nextSidebarCollapsed } : {}),
           });
         }
@@ -932,7 +945,7 @@ export function AppRail({
       : spaceScope === ALL_SPACE_SCOPE
         ? resolveAllConversationHref()
         : resolvePlaceConversationHref(focusedKey ?? activeRootSpaceId);
-    return { lens: spaceScope, href };
+    return { lens: spaceScope, href, sidebarMode };
   }, [
     activeRootSpaceId,
     currentFullHref,
@@ -940,6 +953,7 @@ export function AppRail({
     onConversation,
     resolveAllConversationHref,
     resolvePlaceConversationHref,
+    sidebarMode,
     spaceScope,
   ]);
 
@@ -958,6 +972,7 @@ export function AppRail({
     const targetHref = saved?.href ?? fallbackHref;
     commitTransition({
       nextScope: validLens,
+      nextSidebarMode: saved?.sidebarMode,
       nextSidebarCollapsed: false,
       nextReturn: null,
       targetHref,
@@ -982,6 +997,7 @@ export function AppRail({
     if (onConversation) {
       commitTransition({
         nextScope: ALL_SPACE_SCOPE,
+        nextSidebarMode: 'sessions',
         nextSidebarCollapsed: false,
         nextReturn: null,
       });
@@ -993,6 +1009,7 @@ export function AppRail({
         : resolveAllConversationHref();
     commitTransition({
       nextScope: ALL_SPACE_SCOPE,
+      nextSidebarMode: 'sessions',
       nextSidebarCollapsed: false,
       nextReturn: null,
       targetHref,
@@ -1006,8 +1023,45 @@ export function AppRail({
     sessionPanelOpen,
   ]);
 
+  const selectAggInbox = useCallback(() => {
+    if (isAggInboxActive && sessionPanelOpen) {
+      writeLayoutPreferences({ sidebarMode: 'sessions' });
+      return;
+    }
+    if (isAggInboxActive && !sessionPanelOpen) {
+      writeLayoutPreferences({ sidebarCollapsed: false, sidebarMode: 'inbox' });
+      return;
+    }
+    if (onConversation) {
+      commitTransition({
+        nextScope: ALL_SPACE_SCOPE,
+        nextSidebarMode: 'inbox',
+        nextSidebarCollapsed: false,
+        nextReturn: null,
+      });
+      return;
+    }
+    const targetHref =
+      returnToConversationRef.current !== null
+        ? returnToConversationRef.current.href
+        : resolveAllConversationHref();
+    commitTransition({
+      nextScope: ALL_SPACE_SCOPE,
+      nextSidebarMode: 'inbox',
+      nextSidebarCollapsed: false,
+      nextReturn: null,
+      targetHref,
+    });
+  }, [
+    commitTransition,
+    isAggInboxActive,
+    onConversation,
+    resolveAllConversationHref,
+    sessionPanelOpen,
+  ]);
+
   const selectAggregatedOverlay = useCallback(
-    (overlayHref: '/spaces' | '/activity' | '/usage', alreadyActive: boolean) => {
+    (overlayHref: '/spaces' | '/usage', alreadyActive: boolean) => {
       if (alreadyActive) {
         restoreFromReturnSlot();
         return;
@@ -1032,7 +1086,7 @@ export function AppRail({
   const selectPlaceInSpa = useCallback(
     (targetSpaceKey: string) => {
       const targetScope = spaceKeyToScope(targetSpaceKey);
-      const alreadyFocused = !isAggregatedOverlay && focusedKey === targetSpaceKey;
+      const alreadyFocused = !isAggregatedOverlay && focusedKey === targetSpaceKey && sidebarMode !== 'inbox';
       if (onConversation && activeRoutePlaceKey === targetSpaceKey) {
         if (alreadyFocused) {
           if (!sessionPanelOpen) {
@@ -1044,6 +1098,7 @@ export function AppRail({
         }
         commitTransition({
           nextScope: targetScope,
+          nextSidebarMode: 'sessions',
           nextSidebarCollapsed: false,
           nextReturn: null,
         });
@@ -1052,6 +1107,7 @@ export function AppRail({
       const targetHref = resolvePlaceConversationHref(targetSpaceKey);
       commitTransition({
         nextScope: targetScope,
+        nextSidebarMode: 'sessions',
         nextSidebarCollapsed: false,
         nextReturn: null,
         targetHref,
@@ -1065,6 +1121,7 @@ export function AppRail({
       onConversation,
       resolvePlaceConversationHref,
       sessionPanelOpen,
+      sidebarMode,
     ],
   );
 
@@ -1341,7 +1398,7 @@ export function AppRail({
           data-rail-aggregated-group
           role="group"
           aria-label={t('rail.agg.aria')}
-          className="relative flex w-full shrink-0 flex-col items-center gap-1 py-1 before:pointer-events-none before:absolute before:inset-x-1.5 before:inset-y-0 before:rounded-[12px] before:bg-ink/[0.035] before:ring-1 before:ring-inset before:ring-hairline/75"
+          className="relative flex w-full shrink-0 flex-col items-center gap-1"
         >
           <RailIconButton
             active={isAllSpacesHubActive}
@@ -1352,24 +1409,6 @@ export function AppRail({
             hook={{ 'data-rail-all-spaces': '' }}
             onClick={() => {
               selectAggregatedOverlay('/spaces', isAllSpacesHubActive);
-            }}
-          />
-          <RailIconButton
-            active={isAggInboxActive}
-            ariaLabel={`${t('sidebar.space.allSpaces')} · ${t('sidebar.mode.inbox')}`}
-            tooltipPrimary={t('sidebar.mode.inbox')}
-            tooltipSecondary={
-              inboxUrgentCount > 0
-                ? `${inboxUrgentCount} · ${t('sidebar.space.allSpaces')}`
-                : t('sidebar.space.allSpaces')
-            }
-            icon="bell"
-            hook={{ 'data-rail-agg-inbox': '' }}
-            badgeCount={inboxUrgentCount > 0 ? inboxUrgentCount : undefined}
-            badgeTone="attention"
-            dotTone={!isAggInboxActive && inboxUrgentCount === 0 && unreadCount > 0 ? 'ink' : 'none'}
-            onClick={() => {
-              selectAggregatedOverlay('/activity', isAggInboxActive);
             }}
           />
           <RailIconButton
@@ -1388,6 +1427,22 @@ export function AppRail({
             onClick={() => {
               selectAggregatedOverlay('/usage', isAggUsageActive);
             }}
+          />
+          <RailIconButton
+            active={isAggInboxActive}
+            ariaLabel={`${t('sidebar.space.allSpaces')} · ${t('sidebar.mode.inbox')}`}
+            tooltipPrimary={t('sidebar.mode.inbox')}
+            tooltipSecondary={
+              inboxUrgentCount > 0
+                ? `${inboxUrgentCount} · ${t('sidebar.space.allSpaces')}`
+                : t('sidebar.space.allSpaces')
+            }
+            icon="bell"
+            hook={{ 'data-rail-agg-inbox': '' }}
+            badgeCount={inboxUrgentCount > 0 ? inboxUrgentCount : undefined}
+            badgeTone="attention"
+            dotTone={!isAggInboxActive && inboxUrgentCount === 0 && unreadCount > 0 ? 'ink' : 'none'}
+            onClick={selectAggInbox}
           />
         </div>
 
@@ -1409,9 +1464,9 @@ export function AppRail({
             shortcut={desktop ? formatRailShortcut(1, macKeys) : undefined}
             icon="layoutGrid"
             dotState={
-              !isAllConversationsActive && inboxUrgentCount > 0
+              !isAllConversationsActive && !isAggInboxActive && inboxUrgentCount > 0
                 ? 'needs-you'
-                : !isAllConversationsActive && unreadCount > 0
+                : !isAllConversationsActive && !isAggInboxActive && unreadCount > 0
                   ? 'working'
                   : 'none'
             }

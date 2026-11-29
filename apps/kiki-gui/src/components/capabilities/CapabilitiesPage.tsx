@@ -582,10 +582,18 @@ function PanelSheet({ pluginId, panelId, sessionId, target, onClose }: {
       description={noticeKey !== undefined ? <span data-plugin-panel-context={notice}>{t(noticeKey)}</span> : undefined}
       overlayId="plugin-panel"
       width="lg"
+      flushBody
       data={{ 'data-plugin-panel-sheet': `${pluginId}:${panelId}` }}
     >
-      <div className="-mx-5 -my-4 flex min-h-full min-w-0 flex-col">
-        <PluginPanelHost pluginId={pluginId} panelId={panelId} label={label} sessionId={sessionId} target={target} />
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        <PluginPanelHost
+          pluginId={pluginId}
+          panelId={panelId}
+          label={label}
+          sessionId={sessionId}
+          target={target}
+          className="h-full min-h-0 min-w-0 w-full flex-1"
+        />
       </div>
     </SidePanel>
   );

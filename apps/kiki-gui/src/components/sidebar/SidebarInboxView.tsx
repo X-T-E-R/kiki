@@ -29,6 +29,7 @@ export interface SidebarInboxViewProps {
   readonly inbox: UnifiedInboxModel;
   readonly activeConversationKey?: string;
   readonly showSpaceLabel: boolean;
+  readonly currentSpaceKey?: string;
   readonly healthBySpace?: ReadonlyMap<string, MultiSpaceHealth>;
   readonly untitled: string;
   readonly resolveTitle?: (text: string) => string;
@@ -48,6 +49,7 @@ export function SidebarInboxView({
   inbox,
   activeConversationKey,
   showSpaceLabel,
+  currentSpaceKey,
   healthBySpace,
   untitled,
   resolveTitle,
@@ -195,6 +197,7 @@ export function SidebarInboxView({
               active={item.encodedKey === activeConversationKey}
               focused={item.encodedKey === resolvedFocusedKey}
               showSpaceLabel={showSpaceLabel}
+              currentSpaceKey={currentSpaceKey}
               spaceOffline={isSpaceOffline(item.spaceKey)}
               untitled={untitled}
               resolveTitle={resolveTitle}
@@ -248,6 +251,7 @@ export function SidebarInboxView({
                       bucket="working"
                       active={item.encodedKey === activeConversationKey}
                       showSpaceLabel={showSpaceLabel}
+                      currentSpaceKey={currentSpaceKey}
                       spaceOffline={isSpaceOffline(item.spaceKey)}
                       untitled={untitled}
                       resolveTitle={resolveTitle}
@@ -283,6 +287,7 @@ export function SidebarInboxView({
                       bucket="snoozed"
                       active={item.encodedKey === activeConversationKey}
                       showSpaceLabel={showSpaceLabel}
+                      currentSpaceKey={currentSpaceKey}
                       spaceOffline={isSpaceOffline(item.spaceKey)}
                       untitled={untitled}
                       resolveTitle={resolveTitle}
@@ -318,6 +323,7 @@ export function SidebarInboxView({
                       bucket="archived"
                       active={item.encodedKey === activeConversationKey}
                       showSpaceLabel={showSpaceLabel}
+                      currentSpaceKey={currentSpaceKey}
                       spaceOffline={isSpaceOffline(item.spaceKey)}
                       untitled={untitled}
                       resolveTitle={resolveTitle}
