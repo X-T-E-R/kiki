@@ -62,6 +62,7 @@ const LAYOUT_KEYS = [
   'sidebarPersonaSectionCollapsed',
   'groupBy',
   'sortBy',
+  'personaSortBy',
 ] as const;
 type LayoutTransferKey = typeof LAYOUT_KEYS[number];
 
@@ -325,6 +326,7 @@ function validLayoutValue(key: LayoutTransferKey, value: unknown): boolean {
     return Array.isArray(value) && value.every((item) => typeof item === 'string');
   }
   if (key === 'groupBy') return value === 'time' || value === 'workspace' || value === 'none';
+  if (key === 'personaSortBy') return value === 'name' || value === 'activity';
   return value === 'updated-desc' || value === 'updated-asc' || value === 'created-desc' || value === 'title';
 }
 
@@ -359,6 +361,7 @@ function toLocalPreferences(value: SettingsTransferPreferences | undefined): Set
     if (layout.sidebarPersonaSectionCollapsed !== undefined) nextLayout.sidebarPersonaSectionCollapsed = layout.sidebarPersonaSectionCollapsed;
     if (layout.groupBy !== undefined) nextLayout.groupBy = layout.groupBy;
     if (layout.sortBy !== undefined) nextLayout.sortBy = layout.sortBy;
+    if (layout.personaSortBy !== undefined) nextLayout.personaSortBy = layout.personaSortBy;
   }
   if (desktop !== undefined) {
     if (desktop.notifications !== undefined) nextDesktop.notifications = desktop.notifications;
@@ -500,6 +503,7 @@ function readLocalPreferencesFromStorage(): SettingsTransferPreferences | undefi
   if (hasOwn(storedLayout, 'sidebarPersonaSectionCollapsed') && validLayoutValue('sidebarPersonaSectionCollapsed', layoutPreferences.sidebarPersonaSectionCollapsed)) layout.sidebarPersonaSectionCollapsed = layoutPreferences.sidebarPersonaSectionCollapsed;
   if (hasOwn(storedLayout, 'groupBy') && validLayoutValue('groupBy', layoutPreferences.groupBy)) layout.groupBy = layoutPreferences.groupBy;
   if (hasOwn(storedLayout, 'sortBy') && validLayoutValue('sortBy', layoutPreferences.sortBy)) layout.sortBy = layoutPreferences.sortBy;
+  if (hasOwn(storedLayout, 'personaSortBy') && validLayoutValue('personaSortBy', layoutPreferences.personaSortBy)) layout.personaSortBy = layoutPreferences.personaSortBy;
 
   if (hasOwn(storedDesktop, 'notifications') && validDesktopValue('notifications', desktopPreferences.notifications)) desktop.notifications = desktopPreferences.notifications;
   if (hasOwn(storedDesktop, 'closeToTray') && validDesktopValue('closeToTray', desktopPreferences.closeToTray)) desktop.closeToTray = desktopPreferences.closeToTray;
@@ -714,6 +718,13 @@ function applyLayoutPatch(
       expected.sortBy = incoming.sortBy;
       attempted.push('layout.sortBy');
     } else if (current?.layout?.sortBy !== undefined) expected.sortBy = current.layout.sortBy;
+  }
+  if (incoming.personaSortBy !== undefined) {
+    if (preferencePatchAllowed('layout.personaSortBy', current, mode)) {
+      patch.personaSortBy = incoming.personaSortBy;
+      expected.personaSortBy = incoming.personaSortBy;
+      attempted.push('layout.personaSortBy');
+    } else if (current?.layout?.personaSortBy !== undefined) expected.personaSortBy = current.layout.personaSortBy;
   }
 }
 

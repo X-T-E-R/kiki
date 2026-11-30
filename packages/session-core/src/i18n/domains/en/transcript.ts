@@ -572,6 +572,7 @@ export const transcriptEn = {
   'transcript.exec.turnDiffFiles': '{count} files',
   'transcript.exec.unknownUpdate': 'Unrecognized engine update',
   'transcript.expandContent': 'Expand full content',
+  'transcript.expandFull': 'Show more',
   'transcript.failed': 'failed',
   'transcript.failedAria': 'failed',
   'transcript.floorTickAria': 'Go to message {index}: {preview}',

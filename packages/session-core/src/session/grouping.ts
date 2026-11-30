@@ -19,8 +19,27 @@ import type {
   TimelineMidTurnProseDisplay,
   TimelineRoomMessageDisplay,
 } from '../settings/settings';
-import type { AgentForest, AgentStatus } from './agentTree';
+import type { AgentForest } from './agentTree';
+import {
+  effectiveSubagentStatus,
+  isCrossThreadUserBlock,
+  isLiveSubagentStatus,
+  isPeerThreadSendTool,
+  isRoomThreadSendTool,
+  isRoomUserBlock,
+  isStandaloneCommTool,
+} from './timelinePredicates';
 import { mergeTaskNotifications } from './transcript/project';
+
+export {
+  effectiveSubagentStatus,
+  isCrossThreadUserBlock,
+  isLiveSubagentStatus,
+  isPeerThreadSendTool,
+  isRoomThreadSendTool,
+  isRoomUserBlock,
+  isStandaloneCommTool,
+};
 import { buildNoticePlacementContext, classifyNoticePlacement, type NoticePlacementContext } from './transcript/timelinePlacement';
 import type { Block, ShellBlock, SubagentBlock, SystemBlock, ThinkingBlock, ToolBlock, UserBlock } from './transcript';
 
@@ -153,38 +172,6 @@ function normTurn(turnId: string | undefined): string | undefined {
   return turnId.startsWith('t') ? turnId : `t${turnId}`;
 }
 
-/** An agent status whose run is still active or waiting on user input. */
-export function isLiveSubagentStatus(status: string): boolean {
-  return status === 'running' || status === 'background' || status === 'suspended';
-}
-
-/** Resolve the effective status of a subagent card against the live forest. */
-export function effectiveSubagentStatus(
-  block: SubagentBlock,
-  forest?: AgentForest,
-  latestCardIdByAgent?: ReadonlyMap<string, string>,
-): AgentStatus | SubagentBlock['status'] {
-  const isLatestRun = latestCardIdByAgent === undefined || latestCardIdByAgent.get(block.subagentId) === block.id;
-  if (!isLatestRun) return block.status;
-  const node = forest?.byId[block.subagentId];
-  if (node === undefined) return block.status;
-  if (isLiveSubagentStatus(block.status)) {
-    if (node.status === 'unknown') return block.status;
-    if (
-      node.status === 'idle' &&
-      (node.toolCallCount ?? 0) === 0 &&
-      node.error === undefined &&
-      node.summary === undefined &&
-      node.turnOutcome === undefined &&
-      node.endedAt === undefined &&
-      node.startedAt === undefined
-    ) {
-      return block.status;
-    }
-  }
-  return node.status;
-}
-
 /** A subagent whose run is still going (it needs watching, so it stays out). */
 export function subagentLive(
   block: SubagentBlock,
@@ -249,71 +236,6 @@ function subagentFailed(
   const isLatestRun = latestCardIdByAgent === undefined || latestCardIdByAgent.get(block.subagentId) === block.id;
   const error = isLatestRun ? (forest?.byId[block.subagentId]?.error ?? block.error) : block.error;
   return error !== undefined && error !== '';
-}
-
-function commArgsRecord(value: unknown): Record<string, unknown> | undefined {
-  if (typeof value === 'string') {
-    try {
-      return commArgsRecord(JSON.parse(value));
-    } catch {
-      return undefined;
-    }
-  }
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
-
-/**
- * Outbound cross-thread or room sends (`ThreadSend`) stay visible as calm
- * standalone communication rows unless the user chooses to fold them.
- */
-export function isStandaloneCommTool(block: ToolBlock): boolean {
-  if (block.toolCallId.startsWith('external:')) return false;
-  if (block.name === 'ThreadSend') return true;
-  if (block.name === 'CallTool') {
-    const outer = commArgsRecord(block.args) ?? commArgsRecord(block.argsText);
-    return outer?.['name'] === 'ThreadSend';
-  }
-  return false;
-}
-
-/** True for an outbound `ThreadSend` targeting a room/group chat (`room` arg set). */
-export function isRoomThreadSendTool(block: ToolBlock): boolean {
-  if (!isStandaloneCommTool(block)) return false;
-  const outer = commArgsRecord(block.args) ?? commArgsRecord(block.argsText);
-  const inner = block.name === 'CallTool'
-    ? (commArgsRecord(outer?.['arguments']) ?? commArgsRecord(outer?.['args']))
-    : outer;
-  const room = inner?.['room'];
-  return typeof room === 'string' ? room.trim() !== '' : room !== undefined && room !== null;
-}
-
-/** True for an outbound non-room `ThreadSend` targeting a peer thread. */
-export function isPeerThreadSendTool(block: ToolBlock): boolean {
-  return isStandaloneCommTool(block) && !isRoomThreadSendTool(block);
-}
-
-/** True when an inbound `UserBlock` originated from a room/group chat. */
-export function isRoomUserBlock(block: Pick<UserBlock, 'roomMessage' | 'sourceOrigin'>): boolean {
-  if (block.roomMessage !== undefined) return true;
-  return (
-    typeof block.sourceOrigin === 'object' &&
-    block.sourceOrigin !== null &&
-    (block.sourceOrigin as { kind?: unknown }).kind === 'room_message'
-  );
-}
-
-/** True when an inbound `UserBlock` originated from a peer thread, bridged space, or agent. */
-export function isCrossThreadUserBlock(
-  block: Pick<UserBlock, 'agentMessage' | 'peerThread' | 'bridgedPeer' | 'roomMessage' | 'sourceOrigin'>,
-): boolean {
-  if (isRoomUserBlock(block)) return false;
-  return (
-    block.peerThread !== undefined ||
-    block.bridgedPeer !== undefined ||
-    block.agentMessage !== undefined
-  );
 }
 
 function isFoldableCommUser(node: UserBlock, options: FoldOptions): boolean {
@@ -1058,10 +980,10 @@ export const READ_RUN_MIN = 3;
  * Memory tools. The row keeps its record and its view/undo actions; ordinary
  * settled calls fold with the rest of the process, and a running call stays out.
  */
-const MEMORY_TOOL_NAMES: readonly string[] = ['MemoryWrite', 'MemoryRead', 'MemorySearch'];
+const MEMORY_TOOL_NAMES: readonly string[] = new Set(['MemoryWrite', 'MemoryRead', 'MemorySearch']);
 
 export function isMemoryToolName(name: string): boolean {
-  return MEMORY_TOOL_NAMES.includes(name);
+  return MEMORY_TOOL_NAMES.has(name);
 }
 
 /** What a step did to its object, in the summary's vocabulary. */

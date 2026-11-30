@@ -7,7 +7,7 @@ import {
   isRoomThreadSendTool,
   isRoomUserBlock,
   isStandaloneCommTool,
-} from './grouping';
+} from './timelinePredicates';
 import { partialArrayItems, streamingMessageText } from './partialJson';
 import {
   buildNoticePlacementContext,

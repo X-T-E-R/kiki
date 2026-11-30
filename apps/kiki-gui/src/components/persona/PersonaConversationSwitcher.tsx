@@ -36,8 +36,8 @@ import { personaNewConversationUrl } from './personaNavigation';
 import { dedupeSessionsById } from './personaSessionUtils';
 import type { PersonaDirectoryEntry } from './usePersonaDirectory';
 
-/** Rows the list shows before it truncates: the daily row plus eight others. */
-const MAX_OTHER_ROWS = 8;
+/** Show the search bar once non-home conversations exceed this threshold. */
+const SEARCH_THRESHOLD = 8;
 
 export interface PersonaConversationSwitcherProps {
   readonly anchor: HTMLElement | null;
@@ -178,7 +178,7 @@ export function PersonaConversationSwitcher({
           session,
         };
       })
-      .sort((a, b) => {
+      .toSorted((a, b) => {
         if (a.needsYou !== b.needsYou) return a.needsYou ? -1 : 1;
         if ((a.life === 'working') !== (b.life === 'working')) return a.life === 'working' ? -1 : 1;
         if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
@@ -193,14 +193,7 @@ export function PersonaConversationSwitcher({
         || (item.workspaceName?.toLocaleLowerCase().includes(needle) ?? false);
       return [...list, ...others.filter(matches)];
     }
-    // The current conversation is never the row that got cut: "back to where I
-    // was" is the second half of the round trip.
-    const visible = others.slice(0, MAX_OTHER_ROWS);
-    if (others.length > MAX_OTHER_ROWS) {
-      const current = others.find((item) => item.isCurrent);
-      if (current !== undefined && !visible.includes(current)) visible[MAX_OTHER_ROWS - 1] = current;
-    }
-    return [...list, ...visible];
+    return [...list, ...others];
   }, [activeSessionId, persona, query, roomNames, seen, sessions, t, workspaceMap]);
 
   const conversationCount = useMemo(
@@ -268,7 +261,7 @@ export function PersonaConversationSwitcher({
         </button>
       </div>
 
-      {conversationCount > MAX_OTHER_ROWS ? (
+      {conversationCount > SEARCH_THRESHOLD ? (
         <div className="shrink-0 border-b border-hairline px-2 py-1.5">
           <div className="relative">
             <span className="pointer-events-none absolute top-1/2 left-2 -translate-y-1/2 text-ink-faint">
@@ -286,7 +279,7 @@ export function PersonaConversationSwitcher({
         </div>
       ) : null}
 
-      <div className="min-h-0 flex-1 overflow-y-auto p-1">
+      <div className="min-h-0 max-h-[min(56vh,360px)] flex-1 overflow-y-auto overscroll-contain p-1">
         <ul className="flex flex-col gap-px">
           {items.map((item) => (
             <li

@@ -49,6 +49,7 @@ export const settingsTransferPreferencesSchema = /* @__PURE__ */ z.object({
     sidebarPersonaSectionCollapsed: z.boolean().optional(),
     groupBy: z.enum(['time', 'workspace', 'none']).optional(),
     sortBy: z.enum(['updated-desc', 'updated-asc', 'created-desc', 'title']).optional(),
+    personaSortBy: z.enum(['name', 'activity']).optional(),
   }).strict().optional(),
   desktop: z.object({ notifications: z.boolean().optional(), closeToTray: z.boolean().optional() }).strict().optional(),
   locale: z.enum(['en', 'zh']).optional(),

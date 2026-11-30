@@ -16,9 +16,11 @@ import { isPinnedSession, sessionAttentionCursor, sessionRowState } from '@kiki/
 import {
   markConversationSeen,
   markSessionSeen,
+  setPersonaSortBy,
   setSidebarAllSpacesPersonaCollapsed,
   setSidebarPersonaSectionCollapsed,
   setSidebarPersonasShowAll,
+  type PersonaSortOrder,
   type SessionSeenMap,
 } from '@kiki/session-core/settings';
 
@@ -40,6 +42,15 @@ import { PersonaAvatar, personaAvatarOf } from './PersonaAvatar';
 import { PersonaConversationSwitcher } from './PersonaConversationSwitcher';
 import { personaNewConversationUrl } from './personaNavigation';
 import {
+  orderPersonasByMode,
+  PersonaSortPopover,
+  readSavedPersonaOrder,
+  reorderPersonaIds,
+  SIDEBAR_PERSONA_ORDER_KEY,
+  useSavedPersonaOrder,
+  writeSavedPersonaOrder,
+} from './personaOrder';
+import {
   compactPersonaThreadTitle,
   mergePersonaConversations,
   sessionMatchesPrivateFilter,
@@ -53,8 +64,7 @@ import { invalidatePersonas, PERSONAS_QUERY_KEY, personaQueryKey } from './usePe
 export const SIDEBAR_PERSONA_PREVIEW_LIMIT = 5;
 /** Inline non-home topic/room conversations surfaced by default before "+N more". */
 export const SIDEBAR_PERSONA_INLINE_THREAD_LIMIT = 3;
-/** Persisted user-chosen sidebar persona ordering. */
-export const SIDEBAR_PERSONA_ORDER_KEY = 'kiki.sidebar.personaOrder';
+export { readSavedPersonaOrder, reorderPersonaIds, SIDEBAR_PERSONA_ORDER_KEY };
 
 interface InlinePersonaThread {
   readonly id: string;
@@ -100,42 +110,8 @@ function activeRoutePersonaId(pathname: string, search: string): string | undefi
   return undefined;
 }
 
-export function readSavedPersonaOrder(): string[] {
-  try {
-    const raw = localStorage.getItem(SIDEBAR_PERSONA_ORDER_KEY);
-    if (raw === null || raw === '') return [];
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    const seen = new Set<string>();
-    const out: string[] = [];
-    for (const entry of parsed) {
-      if (typeof entry === 'string' && entry.trim() !== '' && !seen.has(entry)) {
-        seen.add(entry);
-        out.push(entry);
-      }
-    }
-    return out;
-  } catch {
-    return [];
-  }
-}
-
-function writeSavedPersonaOrder(order: readonly string[]): void {
-  try {
-    localStorage.setItem(SIDEBAR_PERSONA_ORDER_KEY, JSON.stringify(order));
-  } catch {
-    // Ignore storage quota or sandbox errors.
-  }
-}
-
-function lifePriority(life: PersonaDirectoryEntry['life'], unreadCount: number): number {
-  if (life === 'waiting') return 3;
-  if (life === 'working') return 2;
-  if (unreadCount > 0 || life === 'done') return 1;
-  return 0;
-}
-
 export interface PersonaOrderSignals {
+  readonly sortBy?: PersonaSortOrder;
   readonly activePersonaId?: string;
   readonly statsById?: ReadonlyMap<string, {
     readonly life: PersonaDirectoryEntry['life'];
@@ -145,9 +121,11 @@ export interface PersonaOrderSignals {
 }
 
 /**
- * Order visible sidebar personas. When the user saved an explicit drag/pin
- * order, follow it and append newly discovered entries; otherwise sort active,
- * pinned, and recently active personas to the top with stable natural fallback.
+ * Order visible sidebar personas according to the user's selected mode:
+ * - `'name'` (default): strictly fixed order — respects saved drag order
+ *   verbatim and appends unranked personas in natural locale-aware name order,
+ *   never jumping on background activity, unread, or active session changes.
+ * - `'activity'`: descending by latest conversation trigger/activity timestamp.
  */
 export function orderSidebarPersonas(
   items: readonly PersonaDirectoryEntry[],
@@ -155,61 +133,14 @@ export function orderSidebarPersonas(
   signals?: PersonaOrderSignals,
 ): PersonaDirectoryEntry[] {
   const visible = items.filter((item) => !item.hidden);
-  const indexMap = new Map<string, number>();
-  visible.forEach((item, index) => { indexMap.set(item.id, index); });
-
-  const smartCompare = (a: PersonaDirectoryEntry, b: PersonaDirectoryEntry): number => {
-    const aActive = signals?.activePersonaId === a.id ? 1 : 0;
-    const bActive = signals?.activePersonaId === b.id ? 1 : 0;
-    if (aActive !== bActive) return bActive - aActive;
-
-    const aStats = signals?.statsById?.get(a.id);
-    const bStats = signals?.statsById?.get(b.id);
-    const aUrgency = lifePriority(aStats?.life ?? a.life, aStats?.unreadCount ?? a.unreadCount);
-    const bUrgency = lifePriority(bStats?.life ?? b.life, bStats?.unreadCount ?? b.unreadCount);
-    if (aUrgency !== bUrgency) return bUrgency - aUrgency;
-
-    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-
-    const aTime = aStats?.latestActivityAt ?? a.lastActivityAt ?? 0;
-    const bTime = bStats?.latestActivityAt ?? b.lastActivityAt ?? 0;
-    if (aTime !== bTime) return bTime - aTime;
-
-    return (indexMap.get(a.id) ?? 0) - (indexMap.get(b.id) ?? 0);
-  };
-
-  if (savedOrder.length === 0) {
-    return visible.toSorted(smartCompare);
-  }
-  const rank = new Map<string, number>();
-  savedOrder.forEach((id, index) => { rank.set(id, index); });
-  const prioritized: PersonaDirectoryEntry[] = [];
-  const rest: PersonaDirectoryEntry[] = [];
-  for (const item of visible) {
-    if (rank.has(item.id)) prioritized.push(item);
-    else rest.push(item);
-  }
-  prioritized.sort((a, b) => (rank.get(a.id) ?? 0) - (rank.get(b.id) ?? 0));
-  rest.sort(smartCompare);
-  return [...prioritized, ...rest];
-}
-
-export function reorderPersonaIds(
-  currentIds: readonly string[],
-  draggedId: string,
-  targetId: string,
-  position: 'before' | 'after',
-): string[] {
-  if (draggedId === targetId) return [...currentIds];
-  const fromIndex = currentIds.indexOf(draggedId);
-  const toIndex = currentIds.indexOf(targetId);
-  if (fromIndex < 0 || toIndex < 0) return [...currentIds];
-  const next = currentIds.filter((id) => id !== draggedId);
-  const anchorIndex = next.indexOf(targetId);
-  if (anchorIndex < 0) return [...currentIds];
-  const insertAt = position === 'before' ? anchorIndex : anchorIndex + 1;
-  next.splice(insertAt, 0, draggedId);
-  return next;
+  const activityAtById = signals?.statsById === undefined
+    ? undefined
+    : new Map([...signals.statsById.entries()].map(([id, stats]) => [id, stats.latestActivityAt]));
+  return orderPersonasByMode(visible, {
+    sortBy: signals?.sortBy ?? 'name',
+    savedOrder,
+    activityAtById,
+  });
 }
 
 export interface SidebarPersonaSectionProps {
@@ -244,6 +175,7 @@ export function SidebarPersonaSection({
     ? (layoutPrefs.sidebarAllSpacesPersonaCollapsed ?? true)
     : (layoutPrefs.sidebarPersonaSectionCollapsed === true);
   const showAllPersonas = layoutPrefs.sidebarPersonasShowAll === true;
+  const personaSortBy: PersonaSortOrder = layoutPrefs.personaSortBy ?? 'name';
   const privateFilter = layoutPrefs.filters.private ?? 'hide';
 
   const filteredSessions = useMemo(
@@ -252,7 +184,7 @@ export function SidebarPersonaSection({
   );
 
   const { directory } = usePersonaDirectory({ sessions: filteredSessions, seen });
-  const [savedOrder, setSavedOrder] = useState<readonly string[]>(readSavedPersonaOrder);
+  const savedOrder = useSavedPersonaOrder();
   const [switcherState, setSwitcherState] = useState<{ persona: PersonaDirectoryEntry; anchor: HTMLElement } | null>(null);
   const [rowMenu, setRowMenu] = useState<{ persona: PersonaDirectoryEntry; x: number; y: number } | null>(null);
   const [roomDialog, setRoomDialog] = useState<{ readonly initialPersonaId?: string } | null>(null);
@@ -573,8 +505,8 @@ export function SidebarPersonaSection({
   }, [activeSessionId, filteredSessions, globalSessionIds, headsQuery.data, nonHiddenPersonas, personasBasePath, placeRoutePrefix, privateFilter, rawSessionsById, roomNames, seen, serverSessionsByPersona, sessions, t]);
 
   const visiblePersonas = useMemo(
-    () => orderSidebarPersonas(directory, savedOrder, { activePersonaId, statsById: personaThreadStats }),
-    [activePersonaId, directory, personaThreadStats, savedOrder],
+    () => orderSidebarPersonas(directory, savedOrder, { sortBy: personaSortBy, activePersonaId, statsById: personaThreadStats }),
+    [activePersonaId, directory, personaSortBy, personaThreadStats, savedOrder],
   );
 
   const hasOverflow = visiblePersonas.length > SIDEBAR_PERSONA_PREVIEW_LIMIT;
@@ -615,9 +547,9 @@ export function SidebarPersonaSection({
   const hiddenMoreCount = Math.max(0, visiblePersonas.length - shownPersonas.length);
 
   const commitPersonaOrder = useCallback((nextIds: readonly string[]) => {
-    setSavedOrder(nextIds);
+    if (personaSortBy !== 'name') setPersonaSortBy('name');
     writeSavedPersonaOrder(nextIds);
-  }, []);
+  }, [personaSortBy]);
 
   const allVisibleIds = useMemo(() => visiblePersonas.map((item) => item.id), [visiblePersonas]);
 
@@ -854,6 +786,13 @@ export function SidebarPersonaSection({
               <Icon name={showAllPersonas ? 'collapse' : 'expand'} size={14} />
             </button>
           ) : null}
+          {!collapsed ? (
+            <PersonaSortPopover
+              sortBy={personaSortBy}
+              hasCustomOrder={savedOrder.length > 0}
+              triggerClassName={HEAD_BUTTON}
+            />
+          ) : null}
           <button
             type="button"
             data-persona-manage
@@ -901,6 +840,20 @@ export function SidebarPersonaSection({
 
                 const activeSubthread = extraThreads.find((item) => item.isCurrent);
                 const inlineSubthreadActive = activeSubthread !== undefined;
+                const inlineThreads: InlinePersonaThread[] = [];
+                const seenInlineIds = new Set<string>();
+                if (activeSubthread !== undefined) {
+                  inlineThreads.push(activeSubthread);
+                  seenInlineIds.add(activeSubthread.id);
+                }
+                for (const candidate of extraThreads) {
+                  if (inlineThreads.length >= SIDEBAR_PERSONA_INLINE_THREAD_LIMIT) break;
+                  if (seenInlineIds.has(candidate.id)) continue;
+                  if (candidate.life === 'working' || candidate.needsYou) {
+                    inlineThreads.push(candidate);
+                    seenInlineIds.add(candidate.id);
+                  }
+                }
                 const isSelectedPersona = activePersonaId === persona.id
                   || inlineSubthreadActive
                   || (persona.homeSessionId !== undefined && persona.homeSessionId === activeSessionId);
@@ -1094,13 +1047,12 @@ export function SidebarPersonaSection({
                       </div>
                     </div>
 
-                    {activeSubthread !== undefined ? (
+                    {inlineThreads.length > 0 ? (
                       <ul
                         data-persona-subthreads={persona.id}
                         className="mt-0.5 mb-1 ml-[19px] flex flex-col gap-px border-l border-hairline pl-1.5"
                       >
-                        {(() => {
-                          const thread = activeSubthread;
+                        {inlineThreads.map((thread) => {
                           const subMenuOpen = sessionMenu.menuSessionId === thread.id;
                           const canOpenSubMenu = thread.session !== undefined;
                           const subSignal = thread.needsYou || thread.life === 'working' || thread.life === 'done';
@@ -1115,12 +1067,12 @@ export function SidebarPersonaSection({
                                 openSubthreadMenu(persona, thread, event.clientX, event.clientY);
                               }}
                             >
-                              <div className="row-interactive flex min-h-8 w-full items-center gap-1 bg-ink/[0.04] pr-1 pl-2 pointer-coarse:min-h-11">
+                              <div className={`row-interactive flex min-h-8 w-full items-center gap-1 pr-1 pl-2 pointer-coarse:min-h-11 ${thread.isCurrent ? 'bg-ink/[0.04]' : ''}`}>
                                 <button
                                   type="button"
                                   data-persona-subthread={thread.id}
                                   data-persona-subthread-kind={thread.kind}
-                                  aria-current="page"
+                                  aria-current={thread.isCurrent ? 'page' : undefined}
                                   title={thread.fullTitle}
                                   onClick={() => { void navigate(thread.targetUrl); }}
                                   className="flex h-full min-w-0 flex-1 items-center gap-2 text-left text-[13px] leading-5 font-normal focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink"
@@ -1162,7 +1114,7 @@ export function SidebarPersonaSection({
                               </div>
                             </li>
                           );
-                        })()}
+                        })}
                       </ul>
                     ) : null}
                   </li>

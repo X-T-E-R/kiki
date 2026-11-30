@@ -36,6 +36,7 @@ import {
   type UserBlock,
 } from '@kiki/session-core/session';
 
+import { useCollapsibleOverflow } from '../../lib/collapsibleOverflow';
 import { DisclosureChevron, Icon } from '../../components/icons';
 import { Markdown } from '../../components/Markdown';
 import { MessageRow } from '../../components/message/MessageRow';
@@ -597,6 +598,114 @@ function AssistantBubble({ text }: { readonly text: string }) {
   );
 }
 
+function MobilePeerBubble({
+  block,
+  superseded,
+  showPromptOutcome,
+  readOnly,
+  onRetryFailedTurn,
+}: {
+  readonly block: UserBlock;
+  readonly superseded: boolean;
+  readonly showPromptOutcome: boolean;
+  readonly readOnly: boolean;
+  readonly onRetryFailedTurn?: (block: UserBlock) => void;
+}) {
+  const { t } = useI18n();
+  const cleanBody = useMemo(
+    () => stripLeadingPeerPrefix(displayUserMessageText(block).text, true, false),
+    [block],
+  );
+  const { contentRef, contentId, isOverflowing, expanded, toggle } =
+    useCollapsibleOverflow<HTMLDivElement>(cleanBody);
+  const clipped = !expanded && isOverflowing;
+  const agentSender = block.agentMessage?.senderAgentId;
+  const agentLabel = agentSender === undefined
+    ? undefined
+    : agentSender === 'main'
+      ? t('agentMessage.fromMain')
+      : t('agentMessage.fromAgent', { name: block.agentMessage?.senderTaskName ?? agentSender });
+
+  return (
+    <div data-mobile-msg="user" className="flex flex-col items-end">
+      <span
+        data-peer-meta=""
+        className="mb-1 flex min-h-[18px] max-w-[88%] items-baseline gap-1.5 pr-1 text-[12px] text-ink-soft"
+      >
+        {block.bridgedPeer !== undefined ? (
+          <BridgedOriginRow block={block} compact />
+        ) : block.peerThread !== undefined && block.agentMessage === undefined ? (
+          <PeerThreadSource source={block.peerThread} />
+        ) : (
+          <span className="min-w-0 truncate">{agentLabel}</span>
+        )}
+        <span data-user-time className="shrink-0 text-[11.5px] leading-4 text-ink-faint tabular-nums">
+          <RelativeTime at={block.createdAt} />
+        </span>
+      </span>
+      <div
+        data-peer-dialog={block.bridgedPeer !== undefined ? 'bridged' : block.peerThread !== undefined ? 'thread' : 'agent'}
+        className="kiki-user-text max-w-[88%] rounded-[20px] rounded-br-[6px] bg-bubble-peer px-4 py-2.5 leading-[1.7] text-ink break-words"
+      >
+        <div
+          ref={contentRef}
+          id={contentId}
+          data-source-block-id={block.id}
+          data-collapsible-content
+          className={
+            clipped
+              ? 'max-h-36 overflow-hidden relative collapsed-content-fade'
+              : !expanded
+                ? 'max-h-36 overflow-hidden'
+                : undefined
+          }
+        >
+          <Markdown text={cleanBody} mode="static" variant="user" />
+        </div>
+        {clipped ? (
+          <div className="mt-1 flex justify-end select-none">
+            <button
+              type="button"
+              data-collapsible-toggle
+              onClick={toggle}
+              aria-expanded={false}
+              aria-controls={contentId}
+              className="inline-flex cursor-pointer items-center gap-1 text-[12px] leading-4 font-normal text-ink-soft transition-colors hover:text-ink"
+            >
+              <span>{t('transcript.expandFull')}</span>
+              <Icon name="chevron" size={12} className="rotate-90" />
+            </button>
+          </div>
+        ) : null}
+      </div>
+      {isOverflowing && expanded ? (
+        <button
+          type="button"
+          data-collapsible-toggle
+          onClick={toggle}
+          aria-expanded={true}
+          aria-controls={contentId}
+          className="mt-1 mr-1 inline-flex cursor-pointer items-center gap-1 text-[12px] font-normal text-ink-faint transition-colors hover:text-ink"
+        >
+          {t('transcript.showLess')}
+          <Icon name="chevron" size={12} className="-rotate-90" />
+        </button>
+      ) : null}
+      {showPromptOutcome ? (
+        <PromptOutcomeLine
+          outcome={block.promptOutcome ?? { status: 'blocked', delivered: false, at: block.createdAt }}
+          superseded={superseded}
+          onRetry={
+            !readOnly && onRetryFailedTurn !== undefined && block.text.trim() !== ''
+              ? () => { onRetryFailedTurn(block); }
+              : undefined
+          }
+        />
+      ) : null}
+    </div>
+  );
+}
+
 export function MobileTranscript({
   state,
   blocks,
@@ -732,57 +841,15 @@ export function MobileTranscript({
         !isDeliveredFailedTailDuplicate &&
         (block.promptOutcome !== undefined || block.promptStatus === 'blocked');
       if (isCrossThread) {
-        const cleanBody = stripLeadingPeerPrefix(displayUserMessageText(block).text, true, false);
-        const agentSender = block.agentMessage?.senderAgentId;
-        const agentLabel = agentSender === undefined
-          ? undefined
-          : agentSender === 'main'
-            ? t('agentMessage.fromMain')
-            : t('agentMessage.fromAgent', { name: block.agentMessage?.senderTaskName ?? agentSender });
         return (
-          <div key={block.id} data-mobile-msg="user" className="flex flex-col items-end">
-            <div
-              data-peer-dialog={block.bridgedPeer !== undefined ? 'bridged' : block.peerThread !== undefined ? 'thread' : 'agent'}
-              className="kiki-user-text max-w-[88%] overflow-hidden rounded-[14px] border border-hairline bg-paper text-ink shadow-[0_1px_2px_rgba(20,18,16,0.03)]"
-            >
-              <div
-                data-peer-dialog-header
-                className="flex min-w-0 items-center justify-between gap-2.5 border-b border-hairline/70 bg-ink/[0.025] px-3.5 py-1.5"
-              >
-                <span className="flex min-w-0 items-center gap-1.5">
-                  <Icon
-                    name={block.bridgedPeer !== undefined ? 'compass' : block.peerThread !== undefined ? 'thread' : 'agent'}
-                    size={14}
-                    className="shrink-0 text-ink-soft"
-                  />
-                  {block.bridgedPeer !== undefined ? (
-                    <BridgedOriginRow block={block} compact />
-                  ) : block.peerThread !== undefined && block.agentMessage === undefined ? (
-                    <PeerThreadSource source={block.peerThread} />
-                  ) : (
-                    <span className="min-w-0 truncate text-[12px] text-ink-soft">{agentLabel}</span>
-                  )}
-                </span>
-                <span data-user-time className="shrink-0 text-[11.5px] leading-4 text-ink-faint tabular-nums">
-                  <RelativeTime at={block.createdAt} />
-                </span>
-              </div>
-              <div className="px-3.5 py-2.5 leading-[1.65] break-words">
-                <Markdown text={cleanBody} mode="static" variant="user" />
-              </div>
-            </div>
-            {showPromptOutcome ? (
-              <PromptOutcomeLine
-                outcome={block.promptOutcome ?? { status: 'blocked', delivered: false, at: block.createdAt }}
-                superseded={superseded}
-                onRetry={
-                  !readOnly && onRetryFailedTurn !== undefined && block.text.trim() !== ''
-                    ? () => { onRetryFailedTurn(block); }
-                    : undefined
-                }
-              />
-            ) : null}
-          </div>
+          <MobilePeerBubble
+            key={block.id}
+            block={block}
+            superseded={superseded}
+            showPromptOutcome={showPromptOutcome}
+            readOnly={readOnly}
+            onRetryFailedTurn={onRetryFailedTurn}
+          />
         );
       }
       return (

@@ -180,7 +180,7 @@ describe('0.6.1 failureText & TimelineErrorCallout (Release Gate 2)', () => {
     await act(async () => {
       copyBtn.click();
     });
-    expect(copyBtn.getAttribute('data-copy-state')).not.toBe('copied');
+    expect(copyBtn.dataset.copyState).not.toBe('copied');
     expect(container.querySelector('[data-error-message]')?.className).toContain('select-text');
   });
 
@@ -334,9 +334,9 @@ describe('0.6.1 MobileTranscript parity (Reply & Message modes)', () => {
         loadingOlder={false}
         busy={false}
         messageMode={false}
-        onLoadOlder={async () => false}
+        onLoadOlder={() => undefined}
         onOpenHood={() => undefined}
-        onResolveApproval={async () => undefined}
+        onResolveApproval={() => undefined}
         onAnswerQuestion={async () => undefined}
         onDismissQuestion={async () => undefined}
         onOpenWorkbench={() => undefined}
@@ -357,9 +357,9 @@ describe('0.6.1 MobileTranscript parity (Reply & Message modes)', () => {
         loadingOlder={false}
         busy={false}
         messageMode
-        onLoadOlder={async () => false}
+        onLoadOlder={() => undefined}
         onOpenHood={() => undefined}
-        onResolveApproval={async () => undefined}
+        onResolveApproval={() => undefined}
         onAnswerQuestion={async () => undefined}
         onDismissQuestion={async () => undefined}
         onOpenWorkbench={() => undefined}
@@ -512,9 +512,9 @@ describe('0.6.1 MobileTranscript parity (Reply & Message modes)', () => {
           messageMode={false}
           modelCatalog={catalog}
           modelCatalogScope="local"
-          onLoadOlder={async () => false}
+          onLoadOlder={() => undefined}
           onOpenHood={() => undefined}
-          onResolveApproval={async () => undefined}
+          onResolveApproval={() => undefined}
           onAnswerQuestion={async () => undefined}
           onDismissQuestion={async () => undefined}
           onOpenWorkbench={() => undefined}
@@ -545,7 +545,7 @@ describe('0.6.1 MobileTranscript parity (Reply & Message modes)', () => {
     act(() => { detailsToggle?.click(); });
     const items = [...container.querySelectorAll('[data-mobile-injection-item]')];
     expect(items.length).toBe(3);
-    expect(items.map((el) => el.getAttribute('data-mobile-detail-kind'))).toEqual([
+    expect(items.map((el) => el.dataset.mobileDetailKind)).toEqual([
       'system:hook_result',
       'system:cron_job',
       'skill:web-craft',
@@ -644,7 +644,7 @@ describe('0.6.1 MobileTranscript parity (Reply & Message modes)', () => {
     const actionBtns = [...singlePrimaryTail.querySelectorAll<HTMLButtonElement>('[data-error-actions] [data-error-action]')];
     const primaryBtns = actionBtns.filter((btn) => btn.className.includes('bg-ink/[0.06]'));
     expect(primaryBtns).toHaveLength(1);
-    expect(primaryBtns[0]?.getAttribute('data-error-action')).toBe('switch-model');
+    expect(primaryBtns[0].dataset.errorAction).toBe('switch-model');
 
     const steerBlock = {
       kind: 'user' as const,
@@ -667,9 +667,9 @@ describe('0.6.1 MobileTranscript parity (Reply & Message modes)', () => {
         loadingOlder={false}
         busy
         messageMode={false}
-        onLoadOlder={async () => false}
+        onLoadOlder={() => undefined}
         onOpenHood={() => undefined}
-        onResolveApproval={async () => undefined}
+        onResolveApproval={() => undefined}
         onAnswerQuestion={async () => undefined}
         onDismissQuestion={async () => undefined}
         onOpenWorkbench={() => undefined}
@@ -747,9 +747,9 @@ describe('0.6.1 MobileTranscript parity (Reply & Message modes)', () => {
           busy={false}
           messageMode={messageMode}
           personaName="小柚"
-          onLoadOlder={async () => false}
+          onLoadOlder={() => undefined}
           onOpenHood={() => undefined}
-          onResolveApproval={async () => undefined}
+          onResolveApproval={() => undefined}
           onAnswerQuestion={async () => undefined}
           onDismissQuestion={async () => undefined}
           onOpenWorkbench={() => undefined}
@@ -803,9 +803,9 @@ describe('0.6.1 MobileTranscript parity (Reply & Message modes)', () => {
         loadingOlder={false}
         busy={false}
         messageMode={false}
-        onLoadOlder={async () => false}
+        onLoadOlder={() => undefined}
         onOpenHood={() => undefined}
-        onResolveApproval={async () => undefined}
+        onResolveApproval={() => undefined}
         onAnswerQuestion={async () => undefined}
         onDismissQuestion={async () => undefined}
         onOpenWorkbench={() => undefined}
@@ -814,7 +814,9 @@ describe('0.6.1 MobileTranscript parity (Reply & Message modes)', () => {
     expect(view.querySelectorAll('.bg-bubble-user')).toHaveLength(1);
     const peerDialog = view.querySelector('[data-peer-dialog="thread"]');
     expect(peerDialog).not.toBeNull();
-    expect(peerDialog?.querySelector('[data-peer-dialog-header] [data-icon="thread"]')).not.toBeNull();
+    expect(peerDialog?.className).toContain('bg-bubble-peer');
+    expect(view.querySelector('[data-peer-dialog-header]')).toBeNull();
+    expect(view.querySelector('[data-peer-meta] [data-peer-thread="sess-mac"]')).not.toBeNull();
     expect(peerDialog?.textContent).toContain('实机签名已验证通过。');
     expect(peerDialog?.textContent).not.toContain('Message from thread');
   });

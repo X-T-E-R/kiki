@@ -572,6 +572,7 @@ export const transcriptZh = {
   'transcript.exec.turnDiffFiles': '{count} 个文件',
   'transcript.exec.unknownUpdate': '未识别的引擎更新',
   'transcript.expandContent': '展开完整内容',
+  'transcript.expandFull': '展开全文',
   'transcript.failed': '失败',
   'transcript.failedAria': '失败',
   'transcript.floorTickAria': '跳转到第 {index} 条消息：{preview}',

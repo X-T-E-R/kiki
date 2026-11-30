@@ -1075,4 +1075,30 @@ describe('folding the live turn, subagents, images and ends (FOLDING.md)', () =>
     const fold = folded[1] as HistoryFold;
     expect(fold.members.map((m) => m.id)).toEqual(['asst-mid', expect.any(String), 'ts-peer', 'u-peer', 'ts-room', 'u-room']);
   });
+
+  it('treats outbound AgentNotify (direct and CallTool-wrapped) as standalone peer comms governed by timelineCrossThread', () => {
+    const directNotify = inTurn(tool('AgentNotify', 'done', { id: 'an-direct', args: { message: 'Found blocker' } }), 't1');
+    const wrappedNotify = inTurn(tool('CallTool', 'done', {
+      id: 'an-wrapped',
+      args: { name: 'AgentNotify', arguments: { message: 'Wrapped notice' } },
+    }), 't1');
+    const turnBlocks: Block[] = [
+      inTurn(text('user'), 't1'),
+      inTurn(read('/w/a.ts'), 't1'),
+      directNotify,
+      wrappedNotify,
+      inTurn(text('assistant'), 't1'),
+    ];
+    const exposed = foldHistory(groupBlocks(turnBlocks), 't2', { foldSingleProcess: true, timelineCrossThread: 'bubble' });
+    expect(exposed.map((n) => (n.kind === 'tool' ? `tool:${n.id}` : n.kind))).toEqual([
+      'user',
+      'history-fold',
+      'tool:an-direct',
+      'tool:an-wrapped',
+      'assistant',
+    ]);
+
+    const folded = foldHistory(groupBlocks(turnBlocks), 't2', { foldSingleProcess: true, timelineCrossThread: 'fold' });
+    expect(folded.map((n) => n.kind)).toEqual(['user', 'history-fold', 'assistant']);
+  });
 });

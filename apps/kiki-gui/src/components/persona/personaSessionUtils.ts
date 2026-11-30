@@ -22,6 +22,31 @@ export function sessionMatchesPrivateFilter(
   return true;
 }
 
+const GENERIC_PERSONA_HOME_TITLES = new Set(['日常', 'Daily']);
+
+/**
+ * True only for an untouched, auto-created persona home draft that has zero
+ * real conversation activity and no user-visible title beyond empty / default.
+ * Cold `SidebarRow` projections set `message_count: 0` while preserving
+ * `last_seq`, `title`, and `busy`, so any row with `last_seq > 0`, `busy`,
+ * non-empty `last_prompt`, or a real title is treated as non-blank.
+ */
+export function isBlankPersonaHomeDraft(
+  session: Session,
+  persona?: Pick<PersonaSummary, 'id' | 'name'>,
+): boolean {
+  if (session.busy === true) return false;
+  if ((session.message_count ?? 0) > 0) return false;
+  if ((session.last_seq ?? 0) > 0) return false;
+  if ((session.last_prompt ?? '').trim() !== '') return false;
+  const title = (session.title ?? '').trim();
+  if (title === '') return true;
+  if (GENERIC_PERSONA_HOME_TITLES.has(title)) return true;
+  const personaName = persona?.name?.trim();
+  if (personaName !== undefined && personaName !== '' && title === personaName) return true;
+  return false;
+}
+
 /** With a directory, only the current home is hidden; replaced legacy homes stay in history. */
 export function isBotOrRoomSession(
   session: Session,
@@ -35,20 +60,29 @@ export function isBotOrRoomSession(
 }
 
 /**
- * Single-address filter for the sidebar's plain `Sessions` list.
+ * Visibility filter for the sidebar's `Sessions` list.
  *
- * While the persona directory is still loading (`directory === undefined`), only
- * room-member sessions are hidden so a newly created or cold persona thread is
- * never black-holed out of both sections. Once the raw directory resolves
- * (including `hidden: true` entries), only active persona homes and room members
- * are suppressed; replaced old homes and unmatched sessions remain in `Sessions`.
+ * Always hides room-member seat sessions (`room_member_of`, whose address is
+ * the room itself) and blank untouched auto-created persona home drafts.
+ * Active/non-empty persona `homeSessionId` conversations stay visible in
+ * `Sessions` so they never vanish when `SidebarPersonaSection` is collapsed,
+ * truncated past the preview cap, or pointing elsewhere.
  */
 export function shouldHideFromSessionGroups(
   session: Session,
-  directory: readonly Pick<PersonaSummary, 'id' | 'homeSessionId'>[] | undefined,
+  directory: readonly (Pick<PersonaSummary, 'id' | 'homeSessionId'> & { readonly name?: string })[] | undefined,
 ): boolean {
   if (session.archived === true) return false;
-  return isBotOrRoomSession(session, directory ?? []);
+  if (typeof session.metadata?.['room_member_of'] === 'string') return true;
+  if (directory === undefined) return false;
+  const matched = directory.find(
+    (persona) => persona.homeSessionId === session.id && sessionBelongsToPersona(session, persona.id),
+  );
+  if (matched === undefined) return false;
+  return isBlankPersonaHomeDraft(
+    session,
+    matched.name !== undefined ? { id: matched.id, name: matched.name } : undefined,
+  );
 }
 
 export function sessionBelongsToPersona(session: Session, personaId: string): boolean {

@@ -26,8 +26,10 @@ import { useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 
 import type { PersonaSummary } from '@kiki/protocol';
+import { setPersonaSortBy, type PersonaSortOrder } from '@kiki/session-core/settings';
 
 import { useI18n } from '../../i18n';
+import { useLayoutPreferences } from '../../lib/layoutHooks';
 import { useConnection } from '../../state/connection';
 import { useAskKiki, useAskKikiWorkspace, AskKikiButton } from '../askKiki';
 import { DisclosureChevron, Icon } from '../icons';
@@ -42,7 +44,15 @@ import { PersonaAvatar, personaAvatarOf } from './PersonaAvatar';
 import { PersonaEditor } from './PersonaEditor';
 import { PersonaImportDialog } from './PersonaImportDialog';
 import { PersonaConversationsSection } from './PersonaConversationsSection';
-import { matchesPersona, sortPersonas, usePersonaList } from './usePersonas';
+import {
+  orderPersonasByMode,
+  PersonaSortPopover,
+  reorderPersonaIds,
+  useSavedPersonaOrder,
+  writeSavedPersonaOrder,
+} from './personaOrder';
+import { matchesPersona, usePersonaList } from './usePersonas';
+import { usePersonaSessionHeads } from './usePersonaSwitcherConversations';
 
 export function PersonasPage({ onToggleSidebar }: { readonly onToggleSidebar: () => void }) {
   const { t, tp } = useI18n();
@@ -52,7 +62,12 @@ export function PersonasPage({ onToggleSidebar }: { readonly onToggleSidebar: ()
   const [showArchived, setShowArchived] = useState(false);
   const [importing, setImporting] = useState(false);
   const [newMenuOpen, setNewMenuOpen] = useState(false);
+  const [draggingId, setDraggingId] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<{ id: string; position: 'before' | 'after' } | null>(null);
   const newMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const layoutPrefs = useLayoutPreferences();
+  const personaSortBy: PersonaSortOrder = layoutPrefs.personaSortBy ?? 'name';
+  const savedOrder = useSavedPersonaOrder();
   const listQuery = usePersonaList({ includeArchived: true });
   const { ask, busy: askingKiki } = useAskKiki();
   // Personas are server-scoped, but the conversation still runs somewhere: the
@@ -71,7 +86,30 @@ export function PersonasPage({ onToggleSidebar }: { readonly onToggleSidebar: ()
     staleTime: 60_000,
   });
 
-  const all = useMemo(() => sortPersonas(listQuery.data ?? []), [listQuery.data]);
+  const headsQuery = usePersonaSessionHeads({
+    enabled: personaSortBy === 'activity' && (listQuery.data?.length ?? 0) > 1,
+    perPersonaLimit: 10,
+    privateFilter: layoutPrefs.filters.private ?? 'hide',
+  });
+  const activityAtById = useMemo(() => {
+    const heads = headsQuery.data;
+    if (heads === undefined) return undefined;
+    const map = new Map<string, number>();
+    for (const [personaId, bucket] of Object.entries(heads)) {
+      let latest = 0;
+      for (const session of bucket.items) {
+        if (session.archived === true) continue;
+        const ts = Date.parse(session.updated_at ?? '');
+        if (Number.isFinite(ts) && ts > latest) latest = ts;
+      }
+      if (latest > 0) map.set(personaId, latest);
+    }
+    return map;
+  }, [headsQuery.data]);
+  const all = useMemo(
+    () => orderPersonasByMode(listQuery.data ?? [], { sortBy: personaSortBy, savedOrder, activityAtById }),
+    [activityAtById, listQuery.data, personaSortBy, savedOrder],
+  );
   // Search is a list tool: it appears once the roster is long enough to need
   // it, and a query typed before it went away stops narrowing the list.
   const searchable = all.length >= LIST_TOOLS_MIN_ITEMS;
@@ -81,6 +119,14 @@ export function PersonasPage({ onToggleSidebar }: { readonly onToggleSidebar: ()
     const hiddenAllowed = query !== '' || showHidden || item.hidden !== true || item.id === selectedId;
     return archivedAllowed && hiddenAllowed && matchesPersona(item, query);
   });
+  const activeRosterIds = useMemo(
+    () => all.filter((item) => !item.archived).map((item) => item.id),
+    [all],
+  );
+  const commitRosterOrder = (nextIds: readonly string[]) => {
+    if (personaSortBy !== 'name') setPersonaSortBy('name');
+    writeSavedPersonaOrder(nextIds);
+  };
   const hiddenCount = all.filter((item) => !item.archived && item.hidden === true).length;
   const archivedCount = all.filter((item) => item.archived).length;
   const selected = all.find((item) => item.id === selectedId);
@@ -214,8 +260,8 @@ export function PersonasPage({ onToggleSidebar }: { readonly onToggleSidebar: ()
             <SettingsPageScopeContext.Provider value="server">
             <div className="grid min-w-0 gap-8 md:grid-cols-[minmax(244px,0.72fr)_minmax(0,1.78fr)]" data-persona-list-detail>
               <div className={`min-w-0 ${detailOpen ? 'max-md:hidden' : ''}`}>
-                {searchable ? (
-                  <div className="mb-3">
+                <div className="mb-3 flex items-center gap-1.5">
+                  {searchable ? (
                     <input
                       type="search"
                       data-persona-search
@@ -223,19 +269,104 @@ export function PersonasPage({ onToggleSidebar }: { readonly onToggleSidebar: ()
                       onChange={(event) => { setSearch(event.target.value); }}
                       placeholder={t('persona.searchPlaceholder')}
                       aria-label={t('persona.searchAria')}
-                      className="h-8 w-full rounded-md border border-hairline bg-paper px-3 text-[13px] text-ink outline-none transition-colors placeholder:text-ink-faint focus:border-accent pointer-coarse:h-11"
+                      className="h-8 min-w-0 flex-1 rounded-md border border-hairline bg-paper px-3 text-[13px] text-ink outline-none transition-colors placeholder:text-ink-faint focus:border-accent pointer-coarse:h-11"
                     />
-                  </div>
-                ) : null}
+                  ) : <span className="flex-1 text-[12px] font-medium text-section-ink">{t('persona.listAria')}</span>}
+                  <PersonaSortPopover
+                    sortBy={personaSortBy}
+                    hasCustomOrder={savedOrder.length > 0}
+                    triggerClassName="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-hairline bg-paper text-ink-soft transition-colors hover:bg-ink/[0.05] hover:text-ink focus-visible:outline-2 focus-visible:outline-selected-ink pointer-coarse:h-11 pointer-coarse:w-11"
+                  />
+                </div>
                 {visible.length === 0 && query !== '' ? (
                   <p className="py-6 text-[13px] text-ink-soft">{t('persona.noMatches', { query })}</p>
                 ) : (
                   <ul aria-label={t('persona.listAria')} data-persona-list className="-mx-2 flex min-w-0 flex-col gap-0.5">
-                    {visible.map((persona) => (
-                      <li key={persona.id}>
-                        <PersonaRow persona={persona} active={persona.id === selectedId && !creating} onOpen={() => { select(persona.id); }} />
-                      </li>
-                    ))}
+                    {visible.map((persona) => {
+                      const canDrag = !persona.archived;
+                      const isDragging = draggingId === persona.id;
+                      const dropEdge = dropTarget?.id === persona.id ? dropTarget.position : undefined;
+                      return (
+                        <li
+                          key={persona.id}
+                          draggable={canDrag}
+                          data-persona-roster-row={persona.id}
+                          className={`relative transition-opacity ${isDragging ? 'opacity-55' : ''}`}
+                          onDragStart={(event) => {
+                            if (!canDrag) return;
+                            event.dataTransfer.effectAllowed = 'move';
+                            try { event.dataTransfer.setData('text/plain', persona.id); } catch { /* ignore */ }
+                            setDraggingId(persona.id);
+                          }}
+                          onDragOver={(event) => {
+                            if (!canDrag) return;
+                            const sourceId = draggingId ?? (() => {
+                              try { return event.dataTransfer.getData('text/plain') || null; } catch { return null; }
+                            })();
+                            if (sourceId === null || sourceId === persona.id || !activeRosterIds.includes(sourceId)) return;
+                            event.preventDefault();
+                            event.dataTransfer.dropEffect = 'move';
+                            const rect = event.currentTarget.getBoundingClientRect();
+                            const position: 'before' | 'after' = rect.height > 0
+                              ? (event.clientY < rect.top + rect.height / 2 ? 'before' : 'after')
+                              : (activeRosterIds.indexOf(sourceId) < activeRosterIds.indexOf(persona.id) ? 'after' : 'before');
+                            if (dropTarget?.id !== persona.id || dropTarget.position !== position) {
+                              setDropTarget({ id: persona.id, position });
+                            }
+                          }}
+                          onDragLeave={(event) => {
+                            if (dropTarget?.id === persona.id && !event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                              setDropTarget(null);
+                            }
+                          }}
+                          onDrop={(event) => {
+                            if (!canDrag) return;
+                            const sourceId = draggingId ?? (() => {
+                              try { return event.dataTransfer.getData('text/plain') || null; } catch { return null; }
+                            })();
+                            if (sourceId === null || !activeRosterIds.includes(sourceId)) return;
+                            event.preventDefault();
+                            const rect = event.currentTarget.getBoundingClientRect();
+                            const fallbackPos: 'before' | 'after' = rect.height > 0
+                              ? (event.clientY < rect.top + rect.height / 2 ? 'before' : 'after')
+                              : (activeRosterIds.indexOf(sourceId) < activeRosterIds.indexOf(persona.id) ? 'after' : 'before');
+                            const position = dropTarget?.id === persona.id ? dropTarget.position : fallbackPos;
+                            commitRosterOrder(reorderPersonaIds(activeRosterIds, sourceId, persona.id, position));
+                            setDraggingId(null);
+                            setDropTarget(null);
+                          }}
+                          onDragEnd={() => {
+                            setDraggingId(null);
+                            setDropTarget(null);
+                          }}
+                          onKeyDown={(event) => {
+                            if (!canDrag || !event.altKey || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown')) return;
+                            const idx = activeRosterIds.indexOf(persona.id);
+                            if (idx < 0) return;
+                            const neighborId = event.key === 'ArrowUp' ? activeRosterIds[idx - 1] : activeRosterIds[idx + 1];
+                            if (neighborId === undefined) return;
+                            event.preventDefault();
+                            commitRosterOrder(reorderPersonaIds(
+                              activeRosterIds,
+                              persona.id,
+                              neighborId,
+                              event.key === 'ArrowUp' ? 'before' : 'after',
+                            ));
+                          }}
+                        >
+                          {dropEdge !== undefined ? (
+                            <span
+                              aria-hidden
+                              data-persona-drop-indicator={dropEdge}
+                              className={`pointer-events-none absolute right-2 left-2 z-20 h-[2px] rounded-full bg-accent ${
+                                dropEdge === 'before' ? 'top-0' : 'bottom-0'
+                              }`}
+                            />
+                          ) : null}
+                          <PersonaRow persona={persona} active={persona.id === selectedId && !creating} onOpen={() => { select(persona.id); }} />
+                        </li>
+                      );
+                    })}
                   </ul>
                 )}
                 {/* Hidden and archived personas stay out of the roster until

@@ -209,11 +209,13 @@ describe('the honest tests', () => {
     expect(navigate).toHaveBeenCalledWith('/personas?persona=xiao-you&view=conversations');
   });
 
-  it('keeps the current conversation visible when the list is cut at eight', async () => {
+  it('renders all loaded conversations in the scrollable list without an 8-row cut while showing search above eight', async () => {
     const many = Array.from({ length: 12 }, (_, index) => session({ id: `topic_${index}`, title: `话题 ${index}`, updated_at: `2026-10-0${index % 9 + 1}T00:00:00Z` }));
     const rendered = await render({ sessions: many, activeSessionId: 'topic_0' });
     expect(rendered.container.querySelector('[data-conversation-item="topic_0"]')).not.toBeNull();
-    expect(menuItems(rendered.container)).toHaveLength(9);
+    expect(rendered.container.querySelector('[data-conversation-item="topic_11"]')).not.toBeNull();
+    expect(menuItems(rendered.container)).toHaveLength(13);
+    expect(rendered.container.querySelector('input[type="text"]')).not.toBeNull();
   });
 
   it('says the list is being read, or that it failed, rather than that there are none', async () => {

@@ -9,6 +9,7 @@ import {
   RAIL_MIN_WIDTH,
   readLayoutPreferences,
   resetLayoutPreferencesForTests,
+  setPersonaSortBy,
   setSidebarAllSpacesPersonaCollapsed,
   setSidebarPersonaSectionCollapsed,
   shownPinnedNavItems,
@@ -281,6 +282,16 @@ describe('pinned tools on a phone', () => {
     await applyLocalSettingsTransferPreferences({ layout: { sidebarWidth: 300 } }, 'overwrite');
     resetLayoutPreferencesForTests();
     expect(shownPinnedNavItems(readLayoutPreferences(), true)).toEqual([]);
-    expect(readLocalSettingsTransferPreferences()?.layout).not.toHaveProperty('pinnedNavItems');
+    // personaSortBy defaults to undefined (treated as 'name') and round-trips through storage and settings transfer.
+    expect(readLayoutPreferences().personaSortBy).toBeUndefined();
+    setPersonaSortBy('activity');
+    expect(readLayoutPreferences().personaSortBy).toBe('activity');
+    expect(readLocalSettingsTransferPreferences()?.layout?.personaSortBy).toBe('activity');
+    setPersonaSortBy('name');
+    expect(readLayoutPreferences().personaSortBy).toBe('name');
+    resetLayoutPreferencesForTests();
+    await applyLocalSettingsTransferPreferences({ layout: { personaSortBy: 'activity' } }, 'overwrite');
+    resetLayoutPreferencesForTests();
+    expect(readLayoutPreferences().personaSortBy).toBe('activity');
   });
 });

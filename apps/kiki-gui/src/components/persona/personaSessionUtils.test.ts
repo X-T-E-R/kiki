@@ -73,28 +73,32 @@ describe('persona session attribution', () => {
     expect(canSetPersonaHome({ ...valid, metadata: { ...valid.metadata, room_member_of: 'fixture-room' } }, 'a')).toBe(false);
   });
 
-  it('never black-holes unloaded, newly created, or replaced persona sessions while keeping active and hidden homes single-addressed', () => {
-    const activeHome = session({ id: 'home-alpha', metadata: { cwd: '/fixture/alpha', bot_persona_id: 'alpha', persona_home_managed: true } });
-    const hiddenHome = session({ id: 'home-secret', metadata: { cwd: '/fixture/secret', bot_persona_id: 'secret', persona_home_managed: true } });
-    const replacedHome = session({ id: 'old-alpha', metadata: { cwd: '/fixture/alpha', bot_persona_id: 'alpha' } });
-    const brandNewPersonaHome = session({ id: 'home-fast', metadata: { cwd: '/fixture/fast', bot_persona_id: 'fast-helper', persona_home_managed: true } });
+  it('hides only room members and blank untouched persona home drafts while keeping active persona homes visible in Sessions', () => {
+    const blankHome = session({ id: 'home-alpha', title: '', message_count: 0, last_seq: 0, metadata: { cwd: '/fixture/alpha', bot_persona_id: 'alpha', persona_home_managed: true } });
+    const blankNamedHome = session({ id: 'home-secret', title: 'Secret', message_count: 0, last_seq: 0, metadata: { cwd: '/fixture/secret', bot_persona_id: 'secret', persona_home_managed: true } });
+    const activeNamedHome = session({ id: 'home-alpha', title: '微信消息梳理与待办分派', message_count: 0, last_seq: 0, metadata: { cwd: '/fixture/alpha', bot_persona_id: 'alpha', persona_home_managed: true } });
+    const coldActiveHome = session({ id: 'home-alpha', title: 'Alpha', message_count: 0, last_seq: 4, metadata: { cwd: '/fixture/alpha', bot_persona_id: 'alpha', persona_home_managed: true } });
+    const replacedHome = session({ id: 'old-alpha', title: '', metadata: { cwd: '/fixture/alpha', bot_persona_id: 'alpha' } });
+    const brandNewPersonaHome = session({ id: 'home-fast', title: '', metadata: { cwd: '/fixture/fast', bot_persona_id: 'fast-helper', persona_home_managed: true } });
     const roomMember = session({ id: 'room-1', metadata: { cwd: '/fixture/room', room_persona_id: 'alpha', room_member_of: 'room-alpha' } });
 
     // Before personasQuery resolves (directory === undefined): only room members hide; persona threads remain visible.
-    expect(shouldHideFromSessionGroups(activeHome, undefined)).toBe(false);
+    expect(shouldHideFromSessionGroups(blankHome, undefined)).toBe(false);
     expect(shouldHideFromSessionGroups(brandNewPersonaHome, undefined)).toBe(false);
     expect(shouldHideFromSessionGroups(roomMember, undefined)).toBe(true);
 
     // Once raw directory resolves (including hidden: true entries):
     const directory = [
-      { id: 'alpha', homeSessionId: 'home-alpha' },
-      { id: 'secret', homeSessionId: 'home-secret' },
+      { id: 'alpha', name: 'Alpha', homeSessionId: 'home-alpha' },
+      { id: 'secret', name: 'Secret', homeSessionId: 'home-secret' },
     ];
-    expect(shouldHideFromSessionGroups(activeHome, directory)).toBe(true);
-    expect(shouldHideFromSessionGroups(hiddenHome, directory)).toBe(true);
+    expect(shouldHideFromSessionGroups(blankHome, directory)).toBe(true);
+    expect(shouldHideFromSessionGroups(blankNamedHome, directory)).toBe(true);
+    expect(shouldHideFromSessionGroups(activeNamedHome, directory)).toBe(false);
+    expect(shouldHideFromSessionGroups(coldActiveHome, directory)).toBe(false);
     expect(shouldHideFromSessionGroups(replacedHome, directory)).toBe(false);
     expect(shouldHideFromSessionGroups(brandNewPersonaHome, directory)).toBe(false);
-    expect(shouldHideFromSessionGroups({ ...activeHome, archived: true }, directory)).toBe(false);
+    expect(shouldHideFromSessionGroups({ ...blankHome, archived: true }, directory)).toBe(false);
   });
 
   it('prefers live local session state when updated_at matches a cached server item, while newer server timestamps still win', () => {

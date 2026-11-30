@@ -32,7 +32,7 @@ import {
   type UIEvent as ReactUIEvent,
 } from 'react';
 import { ensureStreamdownRuntime, getStreamdownRuntime } from './markdown/streamdown-runtime';
-import { isUndoAnchorOrigin, type TextPresentation, type ContentRef, type GoalMarkerChange, parseDaemonFileRefFileId, parseMediaBlobRef } from '@kiki/transcript';
+import { isUndoAnchorOrigin, type TextPresentation, type ContentRef, parseDaemonFileRefFileId, parseMediaBlobRef } from '@kiki/transcript';
 import { defaultRangeExtractor, elementScroll, useVirtualizer, type Virtualizer } from '@tanstack/react-virtual';
 import { useStickToBottom } from 'use-stick-to-bottom';
 
@@ -61,7 +61,6 @@ import {
   type CatalogModelLike,
 } from '@kiki/session-core/settings';
 import {
-  agentChildren,
   agentRefsOfBlock,
   assistantMessageIdFromBlock,
   buildNoticePlacementContext,
@@ -71,11 +70,7 @@ import {
   groupBlocks,
   groupHasError,
   groupHasRunning,
-  effectiveSubagentStatus,
   groupSummary,
-  hasConfirmedSubsequentSuccess,
-  hasSubsequentCompactionResolution,
-  hasSubsequentModelSwitchResolution,
   isCrossThreadUserBlock,
   isInternalHarnessBoilerplate,
   isMediaTool,
@@ -87,31 +82,23 @@ import {
   latestTurnId,
   MAIN_AGENT_ID,
   readSubagentEndings,
-  resolveInjectionHeading,
-  resolveRecoverableInterruption,
   snapshotSubagentAgentId,
-  stepObject,
   stabilizeAgentForest,
   turnReplyGap,
   type AgentForest,
-  type AgentTreeNode,
   type AssistantBlock,
   type Block,
   type DisplayNode,
   type HistoryFold,
   type MediaRun,
   type NoticeBlock,
-  type NoticePlacementContext,
   type TimelinePlacement,
   type SubagentEnding,
   type SessionController,
   type SessionViewState,
-  type ShellBlock,
-  type SkillBlock,
   type SubagentBlock,
   type SubagentEventBlock,
   type SystemBlock,
-  type SystemReminderBlock,
   type ThinkingBlock,
   type ToolBlock,
   type ToolGroup,
@@ -126,11 +113,9 @@ import {
   type MessageViewNode,
   projectMessageView,
 } from '@kiki/session-core/session';
-import { firstSentence, formatTokensPerSecond, plainInline } from '@kiki/session-core/util';
+import { plainInline } from '@kiki/session-core/util';
 import { useI18n } from '../i18n';
 import { anySignal } from '../lib/abortSignal';
-import { copyTextToClipboard } from '../lib/clipboard';
-import { pushToast } from '../lib/toasts';
 import {
   locateInTimeline,
   normalizeTurnId,
@@ -154,7 +139,6 @@ import {
 } from './ActivityHistory';
 import {
   ActivityRow,
-  ACTIVITY_BODY_INDENT,
   ACTIVITY_GUTTER,
   TimelineDivider,
 } from './timeline/ActivityRow';
@@ -169,8 +153,6 @@ import {
 } from './timeline/transcriptAnnotationStore';
 import { QuoteChip } from './ContextChips';
 import { ModelDisplayProvider, useResolvedModelDisplay } from './timeline/ModelDisplayContext';
-import type { TimelineErrorAction } from './timeline/TimelineErrorCallout';
-import { TurnFootnote } from './timeline/TurnFootnote';
 import { useConversationSeatHeight } from './ConversationShell';
 import {
   TRANSCRIPT_END_THRESHOLD,
@@ -821,13 +803,16 @@ const UserMessage = memo(function UserMessage({
       title={time.absoluteTime(block.createdAt)}
       onClick={tapActions.onClick}
     >
-      {/* Meta line mounts in-flow only when sender or peer-thread metadata is
-          present on non-peer-dialog user rows (e.g. branch folds); peer dialog
-          boxes carry their integrated header strip inside the framed box, while
-          ordinary human bubbles float their hover timestamp with zero height. */}
-      {isPeerDialog ? null : senderLabel !== undefined || (block.agentMessage === undefined && block.peerThread !== undefined) ? (
-        <span className="mb-1 flex min-h-[18px] max-w-full items-baseline gap-1.5 pr-1">
-          {block.agentMessage === undefined && block.peerThread !== undefined ? <PeerThreadSource source={block.peerThread} /> : null}
+      {/* Meta line mounts in-flow only when sender, peer-thread, or bridged-origin
+          metadata is present; ordinary human bubbles float their hover timestamp
+          with zero layout height. */}
+      {senderLabel !== undefined || (block.agentMessage === undefined && block.peerThread !== undefined) || (!editing && block.bridgedPeer !== undefined) ? (
+        <span data-peer-meta={isPeerDialog ? '' : undefined} className="mb-1 flex min-h-[18px] max-w-full items-baseline gap-1.5 pr-1">
+          {block.bridgedPeer !== undefined ? (
+            <BridgedOriginRow block={block} compact />
+          ) : block.agentMessage === undefined && block.peerThread !== undefined ? (
+            <PeerThreadSource source={block.peerThread} />
+          ) : null}
           {senderLabel === undefined ? null : senderOpen === undefined ? (
             <span
               {...senderAttrs}
@@ -921,11 +906,6 @@ const UserMessage = memo(function UserMessage({
         </div>
       ) : null}
       {media.length > 0 ? <div data-user-media className="mb-1.5"><MediaPartList media={media} align="end" /></div> : null}
-      {/* A message that crossed a machine names where it came from above the
-          bubble when not already housed in the colleague dialog header bar. */}
-      {!isPeerDialog && block.bridgedPeer !== undefined && !editing ? (
-        <div className="mb-1 flex justify-end"><BridgedOriginRow block={block} /></div>
-      ) : null}
       {editing && rowActions !== undefined ? (
         <EditUserRow block={block} rowActions={rowActions} onClose={() => { setEditing(false); }} />
       ) : orderedPromptSegments !== undefined ? (
@@ -936,13 +916,13 @@ const UserMessage = memo(function UserMessage({
                 key={segment.key}
                 data-steer-status={block.steerStatus}
                 data-peer-dialog={isPeerDialog ? (block.bridgedPeer !== undefined ? 'bridged' : block.peerThread !== undefined ? 'thread' : 'agent') : undefined}
-                className={isPeerDialog
-                  ? 'kiki-user-text max-w-[80%] overflow-hidden rounded-[12px] border border-hairline bg-paper px-3.5 py-2.5 text-ink shadow-[0_1px_2px_rgba(20,18,16,0.03)]'
-                  : `kiki-user-text max-w-[80%] rounded-[12px] rounded-br-[6px] px-4 py-2 text-ink steer-bubble ${
-                    block.steerStatus === undefined
+                className={`kiki-user-text max-w-[80%] rounded-[12px] rounded-br-[6px] px-4 py-2 text-ink steer-bubble ${
+                  isPeerDialog
+                    ? 'bg-bubble-peer'
+                    : block.steerStatus === undefined
                       ? 'bg-bubble-user'
                       : 'steer-bubble-pending border-dashed'
-                  }`}
+                }`}
               >
                 {projectBody(isPeerDialog ? stripLeadingPeerPrefix(segment.text, true, false) : segment.text)}
               </div>
@@ -967,128 +947,103 @@ const UserMessage = memo(function UserMessage({
         <div
           data-steer-status={block.steerStatus}
           data-peer-dialog={isPeerDialog ? (block.bridgedPeer !== undefined ? 'bridged' : block.peerThread !== undefined ? 'thread' : 'agent') : undefined}
-          className={isPeerDialog
-            ? 'kiki-user-text max-w-[80%] overflow-hidden rounded-[12px] border border-hairline bg-paper text-ink shadow-[0_1px_2px_rgba(20,18,16,0.03)]'
-            : `kiki-user-text max-w-[80%] rounded-[12px] rounded-br-[6px] px-4 py-2 text-ink steer-bubble ${
-              block.steerStatus === undefined
+          className={`kiki-user-text max-w-[80%] rounded-[12px] rounded-br-[6px] px-4 py-2 text-ink steer-bubble ${
+            isPeerDialog
+              ? 'bg-bubble-peer'
+              : block.steerStatus === undefined
                 ? 'bg-bubble-user'
                 : 'steer-bubble-pending border-dashed'
-            }`}
+          }`}
         >
-          {isPeerDialog ? (
-            <div
-              data-peer-dialog-header
-              className="flex min-w-0 items-center justify-between gap-3 border-b border-hairline/70 bg-ink/[0.025] px-3.5 py-1.5"
-            >
-              <span className="flex min-w-0 items-center gap-1.5">
-                <Icon
-                  name={block.bridgedPeer !== undefined ? 'compass' : block.peerThread !== undefined ? 'thread' : 'agent'}
-                  size={14}
-                  className="shrink-0 text-ink-soft"
-                />
-                {block.bridgedPeer !== undefined ? (
-                  <BridgedOriginRow block={block} compact />
-                ) : block.agentMessage === undefined && block.peerThread !== undefined ? (
-                  <PeerThreadSource source={block.peerThread} />
-                ) : senderLabel === undefined ? null : senderOpen === undefined ? (
-                  <span
-                    {...senderAttrs}
-                    className="min-w-0 truncate text-[12px] font-normal text-ink-soft"
-                    title={senderDetails}
-                  >
-                    {senderLabel}
-                  </span>
-                ) : (
-                  <button
-                    type="button"
-                    {...senderAttrs}
-                    onClick={senderOpen}
-                    title={senderDetails}
-                    className="-mx-1 min-w-0 cursor-pointer truncate rounded-md px-1 text-[12px] font-normal text-ink-soft transition-colors duration-[var(--kiki-motion-quick)] hover:bg-ink/[0.05] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink"
-                  >
-                    {senderLabel}
-                  </button>
-                )}
-                {senderMeta === '' ? null : (
-                  <span
-                    data-agent-message-sender-meta={block.agentMessage?.senderAgentId}
-                    className="shrink-0 text-[11.5px] font-normal text-ink-faint"
-                    title={senderDetails}
-                  >
-                    {senderMeta}
-                  </span>
-                )}
-                {senderDetails !== undefined && (senderModelRaw !== undefined || senderMeta !== '') ? (
-                  <button
-                    type="button"
-                    data-agent-message-sender-details-toggle={block.agentMessage?.senderAgentId ?? senderAgentId}
-                    aria-expanded={senderDetailsOpen}
-                    aria-controls={senderDetailsId}
-                    aria-label={t('transcript.promptOutcome.details')}
-                    onClick={() => { setSenderDetailsOpen((value) => !value); }}
-                    className="inline-flex min-h-6 min-w-6 shrink-0 cursor-pointer items-center justify-center rounded-[6px] px-1 text-[12px] font-normal text-ink-faint transition-colors hover:bg-ink/[0.05] hover:text-ink focus-visible:outline-2 focus-visible:outline-selected-ink pointer-coarse:min-h-11 pointer-coarse:min-w-11"
-                  >
-                    <DisclosureChevron open={senderDetailsOpen} />
-                  </button>
-                ) : null}
-              </span>
-              <span data-user-time className="shrink-0 text-[11.5px] leading-4 text-ink-faint tabular-nums">
-                <RelativeTime at={block.createdAt} />
-              </span>
-            </div>
-          ) : null}
-          <div className={isPeerDialog ? 'px-3.5 py-2.5' : undefined}>
-            <div
-              ref={contentRef}
-              id={contentId}
-              data-source-block-id={block.id}
-              data-source-version={sourceVersion}
-              data-collapsible-content
-              className={
-                clipped
+          <div
+            ref={contentRef}
+            id={contentId}
+            data-source-block-id={block.id}
+            data-source-version={sourceVersion}
+            data-collapsible-content
+            className={
+              isPeerDialog
+                ? clipped
+                  ? 'max-h-36 overflow-hidden relative collapsed-content-fade'
+                  : !expanded
+                    ? 'max-h-36 overflow-hidden'
+                    : undefined
+                : clipped
                   ? 'max-h-60 overflow-hidden relative collapsed-content-fade'
                   : undefined
-              }
-            >
-              {projectBody(bodyText, effectiveAnnotations)}
-              {!clipped && serverRemaining ? (
-                <span
-                  data-content-continuation={isServerFailed ? 'error' : isServerLoading ? 'loading' : 'idle'}
-                  className="inline-block ml-1 select-none"
-                >
-                  <button
-                    type="button"
-                    data-user-ellipsis
-                    data-content-continuation-action
-                    onClick={handleContinue}
-                    disabled={isServerLoading}
-                    aria-busy={isServerLoading}
-                    aria-label={t(
-                      isServerFailed
-                        ? 'transcript.detail.retry'
-                        : isServerLoading
-                          ? 'transcript.content.loading'
-                          : 'transcript.loadMoreSegment',
-                    )}
-                    title={t(
-                      isServerFailed
-                        ? 'transcript.detail.retry'
-                        : isServerLoading
-                          ? 'transcript.content.loading'
-                          : 'transcript.loadMoreSegment',
-                    )}
-                    className="cursor-pointer font-mono tracking-widest text-[13px] leading-none text-ink-faint transition-colors hover:text-ink focus-visible:outline-2 focus-visible:outline-selected-ink"
-                  >
-                    {isServerLoading ? '…' : isServerFailed ? '… ↺' : '……'}
-                  </button>
-                </span>
-              ) : null}
-            </div>
-            {clipped ? (
-              <div
-                data-content-continuation={serverRemaining ? (isServerFailed ? 'error' : isServerLoading ? 'loading' : 'idle') : undefined}
-                className="mt-1 flex justify-end select-none"
+            }
+          >
+            {projectBody(bodyText, effectiveAnnotations)}
+            {!clipped && serverRemaining ? (
+              <span
+                data-content-continuation={isServerFailed ? 'error' : isServerLoading ? 'loading' : 'idle'}
+                className="inline-block ml-1 select-none"
               >
+                <button
+                  type="button"
+                  data-user-ellipsis
+                  data-content-continuation-action
+                  onClick={handleContinue}
+                  disabled={isServerLoading}
+                  aria-busy={isServerLoading}
+                  aria-label={t(
+                    isServerFailed
+                      ? 'transcript.detail.retry'
+                      : isServerLoading
+                        ? 'transcript.content.loading'
+                        : 'transcript.loadMoreSegment',
+                  )}
+                  title={t(
+                    isServerFailed
+                      ? 'transcript.detail.retry'
+                      : isServerLoading
+                        ? 'transcript.content.loading'
+                        : 'transcript.loadMoreSegment',
+                  )}
+                  className="cursor-pointer font-mono tracking-widest text-[13px] leading-none text-ink-faint transition-colors hover:text-ink focus-visible:outline-2 focus-visible:outline-selected-ink"
+                >
+                  {isServerLoading ? '…' : isServerFailed ? '… ↺' : '……'}
+                </button>
+              </span>
+            ) : null}
+          </div>
+          {clipped ? (
+            <div
+              data-content-continuation={serverRemaining ? (isServerFailed ? 'error' : isServerLoading ? 'loading' : 'idle') : undefined}
+              className="mt-1 flex justify-end select-none"
+            >
+              {isPeerDialog ? (
+                <button
+                  type="button"
+                  data-user-ellipsis
+                  data-collapsible-toggle
+                  data-content-continuation-action={serverRemaining ? '' : undefined}
+                  onClick={handleContinue}
+                  disabled={isServerLoading}
+                  aria-busy={isServerLoading}
+                  aria-expanded={false}
+                  aria-controls={contentId}
+                  aria-label={t(
+                    isServerFailed
+                      ? 'transcript.detail.retry'
+                      : isServerLoading
+                        ? 'transcript.content.loading'
+                        : 'transcript.expandFull',
+                  )}
+                  className="inline-flex cursor-pointer items-center gap-1 text-[12px] leading-4 font-normal text-ink-soft transition-colors hover:text-ink focus-visible:outline-2 focus-visible:outline-selected-ink"
+                >
+                  <span>
+                    {isServerLoading
+                      ? '…'
+                      : isServerFailed
+                        ? t('transcript.detail.retry')
+                        : t('transcript.expandFull')}
+                  </span>
+                  {!isServerLoading && !isServerFailed ? (
+                    <Icon name="chevron" size={12} className="rotate-90" />
+                  ) : null}
+                </button>
+              ) : (
                 <button
                   type="button"
                   data-user-ellipsis
@@ -1115,9 +1070,9 @@ const UserMessage = memo(function UserMessage({
                 >
                   {isServerLoading ? '…' : isServerFailed ? '… ↺' : '……'}
                 </button>
-              </div>
-            ) : null}
-          </div>
+              )}
+            </div>
+          ) : null}
         </div>
       )}
       {!editing && orderedPromptSegments === undefined && isOverflowing && expanded ? (
@@ -1452,15 +1407,6 @@ const AssistantMessage = memo(function AssistantMessage({
 function firstLineOf(text: string): string {
   const newline = text.indexOf('\n');
   return newline === -1 ? text : text.slice(0, newline);
-}
-
-/** An injected body's first readable line: envelope tags are transport. */
-function injectionSummary(text: string): string {
-  for (const raw of text.split('\n')) {
-    const line = raw.replace(/<\/?[a-z][\w-]*(?:\s[^>]*)?>/gi, '').trim();
-    if (line !== '') return line;
-  }
-  return '';
 }
 
 const ThinkingMessage = memo(function ThinkingMessage({ block }: { block: ThinkingBlock }) {
@@ -4024,12 +3970,6 @@ const TurnStatusLine = memo(function TurnStatusLine({
   );
 });
 
-/** Latency readout: one decimal under 10s, whole seconds beyond. */
-function formatLatencySeconds(ms: number): string {
-  const s = Math.max(0, ms) / 1000;
-  return s < 10 ? String(Math.round(s * 10) / 10) : String(Math.round(s));
-}
-
 export { TurnExecutionBadge };
 
 export const TurnTailLine = memo(function TurnTailLine({
@@ -4985,13 +4925,11 @@ export const Transcript = memo(function Transcript({
     () => groupedNodes.length === 0 ? [undefined] : groupedNodes,
     [groupedNodes],
   );
-  const { lastUserVirtualIndex, lastWorkOrReplyVirtualIndex } = useMemo(() => {
-    let lastUser = -1;
+  const { lastWorkOrReplyVirtualIndex } = useMemo(() => {
     let lastWorkOrReply = -1;
     for (let i = 0; i < virtualNodes.length; i += 1) {
       const candidate = virtualNodes[i];
       if (candidate === undefined) continue;
-      if (candidate.kind === 'user') lastUser = i;
       if (
         candidate.kind === 'user' ||
         candidate.kind === 'assistant' ||
@@ -5002,7 +4940,7 @@ export const Transcript = memo(function Transcript({
         lastWorkOrReply = i;
       }
     }
-    return { lastUserVirtualIndex: lastUser, lastWorkOrReplyVirtualIndex: lastWorkOrReply };
+    return { lastWorkOrReplyVirtualIndex: lastWorkOrReply };
   }, [virtualNodes]);
   const nodeIndexes = useMemo(() => {
     const map = new Map<string, number>();
@@ -5052,13 +4990,13 @@ export const Transcript = memo(function Transcript({
       const index = nodeIndexes.get(rowKey);
       if (index !== undefined) indexes.add(index);
     }
-    return [...indexes].sort((left, right) => left - right);
+    return [...indexes].toSorted((left, right) => left - right);
   }, [activeTranscriptMedia.pinnedRowKeys, editingBlockIds, nodeIndexes, virtualNodes]);
   const rangeExtractor = useCallback((range: Parameters<typeof defaultRangeExtractor>[0]) => {
     if (pinnedIndexes.length === 0) return defaultRangeExtractor(range);
     const indexes = new Set(defaultRangeExtractor(range));
     for (const index of pinnedIndexes) indexes.add(index);
-    return [...indexes].sort((left, right) => left - right);
+    return [...indexes].toSorted((left, right) => left - right);
   }, [pinnedIndexes]);
   const stickToBottom = useStickToBottom({
     initial: 'instant',
@@ -5976,7 +5914,7 @@ export const Transcript = memo(function Transcript({
     const viewport = scroll.getBoundingClientRect();
     const firstVisible = [...scroll.querySelectorAll<HTMLElement>('[data-transcript-virtual-item]')]
       .filter(element => element.getBoundingClientRect().bottom > viewport.top)
-      .sort((left, right) => left.getBoundingClientRect().top - right.getBoundingClientRect().top)[0];
+      .toSorted((left, right) => left.getBoundingClientRect().top - right.getBoundingClientRect().top)[0];
     if (firstVisible !== row) return;
     const member = [...row.querySelectorAll<HTMLElement>('[data-fold-member], [data-fold-member] [data-block-id]')].find(element => {
       const id = element.dataset['blockId'];
@@ -6053,7 +5991,7 @@ export const Transcript = memo(function Transcript({
       const blockIds = [...scroll.querySelectorAll<HTMLElement>('[data-edit-editor]')]
         .map((editor) => editor.closest<HTMLElement>('[data-block-id]')?.dataset['blockId'])
         .filter((blockId): blockId is string => blockId !== undefined)
-        .sort();
+        .toSorted();
       hasEditing = blockIds.length > 0;
       setEditingBlockIds((previous) =>
         previous.length === blockIds.length && previous.every((blockId, index) => blockId === blockIds[index])
@@ -6063,7 +6001,7 @@ export const Transcript = memo(function Transcript({
     };
     const nodeMayTouchEditor = (node: Node): boolean => {
       if (!(node instanceof Element)) return false;
-      return node.hasAttribute('data-edit-editor') || node.querySelector('[data-edit-editor]') !== null;
+      return Object.hasOwn(node.dataset, "editEditor") || node.querySelector('[data-edit-editor]') !== null;
     };
     updateEditingRows();
     const observer = new MutationObserver((records) => {

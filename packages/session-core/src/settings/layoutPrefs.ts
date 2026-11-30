@@ -114,6 +114,7 @@ export function shownPinnedNavItems(
 }
 
 export type SidebarMode = 'inbox' | 'sessions';
+export type PersonaSortOrder = 'name' | 'activity';
 
 export interface LayoutPreferences extends SessionListPreferences {
   /**
@@ -168,6 +169,8 @@ export interface LayoutPreferences extends SessionListPreferences {
   sidebarAllSpacesPersonaCollapsed?: boolean;
   /** Whether the sidebar persona preview fold (>5 personas) is expanded to show all. */
   sidebarPersonasShowAll?: boolean;
+  /** Persona list ordering across sidebar and `/personas`: `'name'` (fixed & draggable, default) or `'activity'`. */
+  personaSortBy?: PersonaSortOrder;
 }
 
 export const SIDEBAR_DEFAULT_WIDTH = 264;
@@ -206,6 +209,10 @@ function isSortBy(value: unknown): value is SessionSortOrder {
 
 function parseSidebarMode(value: unknown): SidebarMode | undefined {
   return value === 'sessions' || value === 'inbox' ? value : undefined;
+}
+
+function parsePersonaSortBy(value: unknown): PersonaSortOrder | undefined {
+  return value === 'name' || value === 'activity' ? value : undefined;
 }
 
 function parseSpaceScope(value: unknown): string {
@@ -303,6 +310,7 @@ export function readLayoutPreferences(): LayoutPreferences {
   const sidebarPersonasShowAll = typeof stored['sidebarPersonasShowAll'] === 'boolean'
     ? stored['sidebarPersonasShowAll']
     : undefined;
+  const personaSortBy = parsePersonaSortBy(stored['personaSortBy']);
   const parsedSidebarMode = parseSidebarMode(sidebarMode);
   return {
     groupBy: isGroupBy(groupBy) ? groupBy : DEFAULT_LAYOUT_PREFERENCES.groupBy,
@@ -331,6 +339,7 @@ export function readLayoutPreferences(): LayoutPreferences {
     ...(sidebarPersonaSectionCollapsed !== undefined ? { sidebarPersonaSectionCollapsed } : {}),
     ...(sidebarAllSpacesPersonaCollapsed !== undefined ? { sidebarAllSpacesPersonaCollapsed } : {}),
     ...(sidebarPersonasShowAll !== undefined ? { sidebarPersonasShowAll } : {}),
+    ...(personaSortBy !== undefined ? { personaSortBy } : {}),
   };
 }
 
@@ -395,6 +404,9 @@ export function writeLayoutPreferences(patch: Partial<LayoutPreferences>): Layou
   const nextSidebarMode = 'sidebarMode' in patch
     ? parseSidebarMode(patch.sidebarMode)
     : current.sidebarMode;
+  const nextPersonaSortBy = 'personaSortBy' in patch
+    ? parsePersonaSortBy(patch.personaSortBy)
+    : current.personaSortBy;
   const nextRailPinnedNavItems = 'railPinnedNavItems' in patch
     ? (patch.railPinnedNavItems !== undefined ? parsePinnedNavItems(patch.railPinnedNavItems) : undefined)
     : current.railPinnedNavItems;
@@ -462,6 +474,11 @@ export function writeLayoutPreferences(patch: Partial<LayoutPreferences>): Layou
   } else {
     delete next.sidebarMode;
   }
+  if (nextPersonaSortBy !== undefined) {
+    next.personaSortBy = nextPersonaSortBy;
+  } else {
+    delete next.personaSortBy;
+  }
   // Every write stores the whole record, so an unrelated write (a width, the
   // grouping) would otherwise save the default tool list as if it had been
   // chosen. Only a list someone actually set is stored; the default stays
@@ -486,6 +503,10 @@ export function setSidebarAllSpacesPersonaCollapsed(collapsed: boolean): LayoutP
 
 export function setSidebarPersonasShowAll(showAll: boolean): LayoutPreferences {
   return writeLayoutPreferences({ sidebarPersonasShowAll: showAll });
+}
+
+export function setPersonaSortBy(sortBy: PersonaSortOrder): LayoutPreferences {
+  return writeLayoutPreferences({ personaSortBy: sortBy });
 }
 
 export function writeShownPinnedNavItems(

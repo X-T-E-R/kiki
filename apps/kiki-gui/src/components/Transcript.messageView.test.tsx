@@ -68,10 +68,10 @@ beforeAll(() => {
   localStorage.setItem('kiki.locale', 'zh');
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   // A tall viewport so the virtualizer renders every row of these short timelines.
-  install('offsetHeight', { get(this: HTMLElement) { return this.hasAttribute('data-transcript-scroll') ? 4000 : 40; } });
-  install('offsetWidth', { get(this: HTMLElement) { return this.hasAttribute('data-transcript-scroll') ? 760 : 0; } });
-  install('clientHeight', { get(this: HTMLElement) { return this.hasAttribute('data-transcript-scroll') ? 4000 : 0; } });
-  install('scrollHeight', { get(this: HTMLElement) { return this.hasAttribute('data-transcript-scroll') ? 4000 : 0; } });
+  install('offsetHeight', { get(this: HTMLElement) { return Object.hasOwn(this.dataset, "transcriptScroll") ? 4000 : 40; } });
+  install('offsetWidth', { get(this: HTMLElement) { return Object.hasOwn(this.dataset, "transcriptScroll") ? 760 : 0; } });
+  install('clientHeight', { get(this: HTMLElement) { return Object.hasOwn(this.dataset, "transcriptScroll") ? 4000 : 0; } });
+  install('scrollHeight', { get(this: HTMLElement) { return Object.hasOwn(this.dataset, "transcriptScroll") ? 4000 : 0; } });
   install('scrollTo', { value() {} });
   vi.stubGlobal('ResizeObserver', StillResizeObserver);
   vi.stubGlobal('__KIKI_PROXY_TARGET__', 'http://127.0.0.1:58627');
@@ -208,7 +208,7 @@ describe('message view (Bot mode)', () => {
     const { container } = await render(timeline(blocks, 'message'));
     const rows = [...container.querySelectorAll('[data-message-view-row="message"]')]
       .filter((row) => row.querySelector('[data-message-origin="ordinary_final"]') !== null)
-      .map((row) => row.getAttribute('data-block-id'));
+      .map((row) => row.dataset.blockId);
     expect(rows).toEqual(['ordinary-final-a1', 'ordinary-final-a2']);
     expect(container.textContent?.match(/好的。/gu)).toHaveLength(2);
   });
@@ -242,7 +242,7 @@ describe('message view (Bot mode)', () => {
       },
     }));
     expect(container.querySelectorAll('[data-turn-tail-gap]')).toHaveLength(1);
-    expect(container.querySelector('[data-turn-tail] [data-turn-tail-gap]')?.getAttribute('data-turn-tail-gap')).toBe('unknown');
+    expect(container.querySelector('[data-turn-tail] [data-turn-tail-gap]').dataset.turnTailGap).toBe('unknown');
     // The message view's own no-reply line belongs to a turn that wrote text
     // and stopped; an empty completion is not doubled up here.
     expect(container.querySelector('[data-message-outcome="no-reply"]')).toBeNull();
@@ -933,10 +933,13 @@ describe('message view (Bot mode)', () => {
     expect(humanBubbles[0]?.textContent).toContain('帮我核对签名并同步进展');
 
     const peerInbound = processView.container.querySelector('[data-block-id="u-peer"]')!;
-    expect(peerInbound.querySelector('[data-peer-dialog="thread"]')).not.toBeNull();
+    const peerBubble = peerInbound.querySelector('[data-peer-dialog="thread"]')!;
+    expect(peerBubble).not.toBeNull();
+    expect(peerBubble.className).toContain('bg-bubble-peer');
     expect(peerInbound.querySelector('.bg-bubble-user')).toBeNull();
-    expect(peerInbound.querySelector('[data-peer-dialog-header] [data-icon="thread"]')).not.toBeNull();
-    expect(peerInbound.querySelector('[data-peer-dialog-header]')?.textContent).toContain('来自线程 sess-mac');
+    expect(peerInbound.querySelector('[data-peer-dialog-header]')).toBeNull();
+    expect(peerInbound.querySelector('[data-peer-meta] [data-peer-thread="sess-mac"]')).not.toBeNull();
+    expect(peerInbound.querySelector('[data-peer-meta]')?.textContent).toContain('来自线程 sess-mac');
     const peerBody = peerInbound.querySelector('[data-source-block-id="u-peer"]')?.textContent ?? '';
     expect(peerBody).toContain('entitlementsInherit');
     expect(peerBody).not.toContain('Message from thread');
@@ -964,7 +967,7 @@ describe('message view (Bot mode)', () => {
     expect(procMsg1?.textContent).toContain('0.7.0 签名与侧栏已同步至飞书研发群。');
     expect(procMsg2).not.toBeNull();
     expect(procMsg2?.querySelector('[data-message-sender]')).toBeNull();
-    expect(procMsgFail?.getAttribute('data-message-status')).toBe('failed');
+    expect(procMsgFail.dataset.messageStatus).toBe('failed');
     expect(procMsgFail?.querySelector('button[disabled]')).not.toBeNull();
 
     // Expanding peer outbound ThreadSend renders Markdown body along hairline spine.
@@ -1073,5 +1076,44 @@ describe('message view (Bot mode)', () => {
         foldSteps: false,
       });
     }
+  });
+
+  it('renders inbound AgentNotify as a borderless collapsible bg-bubble-peer bubble and keeps outbound AgentNotify as a calm comm row', async () => {
+    const longNotifyLines = Array.from(
+      { length: 16 },
+      (_, idx) => `${idx + 1}. 子智能体巡检条目 ${idx + 1}：签名与回归校验日志摘要。`,
+    ).join('\n');
+    const blocks: Block[] = [
+      {
+        kind: 'user',
+        id: 'u-notify-in',
+        text: `Message from agent "ci-watcher" (agent-42):\n\n${longNotifyLines}`,
+        createdAt: '2026-01-01T00:00:05Z',
+        turnId: 't1',
+        agentMessage: { senderAgentId: 'agent-42', senderTaskName: 'ci-watcher' },
+      },
+      tool('an-out', 'AgentNotify', 't1', {
+        args: { message: '已发现构建签名差异，建议暂停合并。' },
+        argsText: JSON.stringify({ message: '已发现构建签名差异，建议暂停合并。' }),
+        output: JSON.stringify({ status: 'delivered', message_id: 'an-1' }),
+      }),
+      assistant('a-done', '收到，已调整发布顺序。', 't1'),
+    ];
+
+    const view = await render(timeline(blocks, 'process'));
+    const notifyRow = view.container.querySelector('[data-block-id="u-notify-in"]')!;
+    const bubble = notifyRow.querySelector('[data-peer-dialog="agent"]')!;
+    expect(bubble).not.toBeNull();
+    expect(bubble.className).toContain('bg-bubble-peer');
+    expect(notifyRow.querySelector('.bg-bubble-user')).toBeNull();
+    expect(notifyRow.querySelector('[data-peer-dialog-header]')).toBeNull();
+    expect(notifyRow.querySelector('[data-peer-meta]')?.textContent).toContain('ci-watcher');
+
+    const content = notifyRow.querySelector<HTMLElement>('[data-source-block-id="u-notify-in"]')!;
+    expect(content.className).toContain('max-h-36');
+    expect(content.textContent).not.toContain('Message from agent');
+
+    // Outbound AgentNotify stays visible as a calm standalone comm tool row.
+    expect(view.container.querySelector('[data-block-id="an-out"]')).not.toBeNull();
   });
 });

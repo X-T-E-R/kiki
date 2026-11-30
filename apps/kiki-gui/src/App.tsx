@@ -54,7 +54,7 @@ import { RestartBanner } from './components/RestartBanner';
 import { SessionRouteView, type SidebarBadge } from './components/SessionView';
 import { SpaceViewMemory, SpaceViewState } from './components/SpaceViewState';
 import { readSpaceViewRoute } from './lib/spaceViewState';
-import { shouldHideFromSessionGroups } from './components/persona/personaSessionUtils';
+import { dedupeSessionsById, shouldHideFromSessionGroups } from './components/persona/personaSessionUtils';
 import { usePersonaDirectory } from './components/persona/usePersonaDirectory';
 import { portableSpaceKeys } from './lib/portableSpaces';
 import { useSpaces } from './lib/spaces';
@@ -1536,6 +1536,13 @@ function NormalApp() {
     if (!deferSecondaryBoot) setSidebarMounted(true);
   }, [deferSecondaryBoot]);
 
+  const personaSessions = useMemo(() => {
+    const localMultiSessions = multiSpace.sources.flatMap((src) =>
+      src.spaceKey === spaceKey && !src.isRemote ? src.sessions : [],
+    );
+    if (localMultiSessions.length === 0) return globalSessions;
+    return dedupeSessionsById([...localMultiSessions, ...globalSessions], true);
+  }, [globalSessions, multiSpace.sources, spaceKey]);
   const sidebarNode = sidebarMounted || !drawerClosed ? (
     <Suspense
       fallback={
@@ -1555,7 +1562,7 @@ function NormalApp() {
         className={dockedSidebarSplit ? 'app-sidebar !w-full' : `app-sidebar ${sidebarOpen ? 'open' : ''}`}
         activeSessionId={activeSessionId}
         sessions={sessions}
-        personaSessions={globalSessions}
+        personaSessions={personaSessions}
         rooms={conversations.rooms}
         sessionGroups={sessionGroups}
         sidebarUnitBuckets={sidebarUnitBuckets}

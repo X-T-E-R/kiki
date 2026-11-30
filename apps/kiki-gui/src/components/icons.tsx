@@ -21,6 +21,7 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  ArrowUpDown,
   ArrowUpRight,
   BarChart3,
   Bell,
@@ -128,6 +129,7 @@ export type IconName =
   | 'panel'
   | 'filter'
   | 'sliders'
+  | 'sort'
   | 'pin'
   | 'settings'
   | 'arrowLeft'
@@ -255,6 +257,7 @@ const LUCIDE_ICONS: Record<LucideIconName, LucideEntry> = {
   panel: { component: PanelRight },
   filter: { component: Filter },
   sliders: { component: SlidersHorizontal },
+  sort: { component: ArrowUpDown },
   pin: { component: Pin },
   board: { component: Columns3 },
   usage: { component: BarChart3 },

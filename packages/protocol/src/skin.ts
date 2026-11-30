@@ -62,6 +62,7 @@ export const SKIN_COLOR_TOKENS = [
   'onDanger',
   // Incidental surfaces.
   'bubbleUser',
+  'bubblePeer',
   'scrollbar',
   'scrollbarHover',
   'termScrollbar',

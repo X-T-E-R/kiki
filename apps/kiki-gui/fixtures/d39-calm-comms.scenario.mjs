@@ -1,10 +1,17 @@
 /**
- * d39-calm-comms — realistic 2-turn multi-surface communication & folding
- * scenario exercising outbound `ThreadSend` (peer + `#room`), inbound
- * `peer_thread` and `room_message` colleague messages, intermediate failed
- * `Bash`, mid-turn assistant prose, and unified persona `SendMessage` speech
- * (with reply quote and consecutive same-speaker continuation) across both
- * Process View and Message View.
+ * d39-calm-comms — realistic multi-surface communication, collapsible
+ * borderless peer/AgentNotify bubbles, KaTeX math, and multi-persona sidebar
+ * scenario exercising:
+ *   - human warm bubble (`bg-bubble-user`) vs borderless cool-slate peer &
+ *     `AgentNotify` bubbles (`bg-bubble-peer`) with short + long collapsible
+ *     messages (`展开全文` / `收起`);
+ *   - outbound `ThreadSend` (peer + `#room`), inbound `room_message`,
+ *     intermediate failed `Bash`, mid-turn assistant prose, and unified persona
+ *     `SendMessage` speech across Process View and Message View;
+ *   - 7 personas (`小柚` + `妮娅`, `妮娅·极速`, `导演`, `科学家`, `掌柜`, `情报哨所`)
+ *     with non-empty `homeSessionId` main conversations visible in `会话`,
+ *     12+ topic conversations on `妮娅` for scrollable `PersonaConversationSwitcher`,
+ *     and staggered activity timestamps for dual-mode persona sorting.
  */
 
 import { sessionRecord, ts } from './helpers.mjs';
@@ -13,12 +20,20 @@ export const SID_D39 = 'session_fixture_d39_calm_comms';
 export const SID_PEER = 'session_fixture_mac_air';
 export const ROOM_ID = 'release-070';
 
+export const SID_NIA_HOME = 'session_fixture_nia_home';
+export const SID_SCIENTIST_HOME = 'session_fixture_scientist_home';
+export const SID_DIRECTOR_HOME = 'session_fixture_director_home';
+export const SID_FAST_HOME = 'session_fixture_fast_home';
+export const SID_SHOPKEEPER_HOME = 'session_fixture_shopkeeper_home';
+export const SID_SCOUT_HOME = 'session_fixture_scout_home';
+
 const WS_MAIN = 'wd_fixture_000000000000';
 const PERSONA = { id: 'xiao-you', name: '小柚' };
 const MODEL_PRO = 'gateway/model-pro';
 
 const personas = [
   {
+    homeSessionId: SID_D39,
     definition: {
       id: PERSONA.id,
       name: PERSONA.name,
@@ -30,6 +45,84 @@ const personas = [
       description: '你是小柚，干脆通透，先亮结论与证据。',
     },
   },
+  {
+    homeSessionId: SID_NIA_HOME,
+    definition: {
+      id: 'nia',
+      name: '妮娅',
+      title: '总控大管家',
+      job: '统筹日常待办、跨线程协调与长期知识沉淀。',
+      modelAlias: MODEL_PRO,
+      thinkingEffort: 'high',
+      delivery: 'message',
+      description: '你是妮娅，冷静果断、先给结论再给行动。',
+    },
+  },
+  {
+    homeSessionId: SID_FAST_HOME,
+    definition: {
+      id: 'nia-fast',
+      name: '妮娅·极速',
+      title: '极速贴身助理',
+      job: '秒级响应碎片查询、短消息整理与即时提醒。',
+      modelAlias: MODEL_PRO,
+      thinkingEffort: 'low',
+      delivery: 'message',
+      description: '你是妮娅·极速，短平快直接给答案。',
+    },
+  },
+  {
+    homeSessionId: SID_DIRECTOR_HOME,
+    definition: {
+      id: 'director',
+      name: '导演',
+      title: '视听统筹',
+      job: '分镜编排、代码动画合成与成片质检。',
+      modelAlias: MODEL_PRO,
+      thinkingEffort: 'high',
+      delivery: 'message',
+      description: '你是导演，把控节奏、构图与视听一致性。',
+    },
+  },
+  {
+    homeSessionId: SID_SCIENTIST_HOME,
+    definition: {
+      id: 'scientist',
+      name: '科学家',
+      title: '科研与实证',
+      job: '文献检索、实验设计与开源项目打磨。',
+      modelAlias: MODEL_PRO,
+      thinkingEffort: 'high',
+      delivery: 'message',
+      description: '你是科学家，追求可证伪假设与严谨基线。',
+    },
+  },
+  {
+    homeSessionId: SID_SHOPKEEPER_HOME,
+    definition: {
+      id: 'shopkeeper',
+      name: '掌柜',
+      title: '采买与资产台账',
+      job: '配额巡检、订阅续费台账与比价采购。',
+      modelAlias: MODEL_PRO,
+      thinkingEffort: 'medium',
+      delivery: 'message',
+      description: '你是掌柜，精打细算核实每一笔开销。',
+    },
+  },
+  {
+    homeSessionId: SID_SCOUT_HOME,
+    definition: {
+      id: 'scout',
+      name: '情报哨所',
+      title: '巡检与动态监测',
+      job: '定时扫描上游发布、依赖变更与异常告警。',
+      modelAlias: MODEL_PRO,
+      thinkingEffort: 'medium',
+      delivery: 'message',
+      description: '你是情报哨所，按优先级汇总关键异动。',
+    },
+  },
 ];
 
 const models = [
@@ -39,6 +132,44 @@ const models = [
 const providers = [
   { id: 'gateway', name: 'Cloud Gateway', kind: 'openai-compatible', configured: true },
 ];
+
+const longPeerPatrolReport = [
+  'Message from thread "Studio MacBook Air" (session_fixture_mac_air):',
+  '',
+  '【sys-patrol 跨机巡检交接清单 · 0.7.0 RC4】',
+  '1. macOS 正式包签名核验：`Kiki.app`、`Kiki Helper (Renderer).app`、`Kiki Helper (GPU).app` 全部补齐 `entitlementsInherit`，`codesign --verify --deep --strict` 通过。',
+  '2. 公证回执：`xcrun notarytool info` 返回 Accepted，`spctl --assess --type exec` 放行，冷启动首次点击语音输入正常弹出系统麦克风权限框。',
+  '3. 打包产物校验：arm64 dmg 142.4 MB、x64 dmg 148.1 MB、SHA-256 清单已写入发布归档目录，未见漏签 dylib 或孤立符号链接。',
+  '4. 侧栏单空间回归：`AppRail` 常驻、`PrimaryNav` 默认保留「记忆 / 角色 / 运行」三项，切换「全部空间」与本机视图无闪烁。',
+  '5. 角色会话可见性：12 个活跃角色的主会话与话题会话在「会话」分组和切换器里均可直接检索与滚动打开，不再出现空白黑洞。',
+  '6. 字体与公式渲染：KaTeX 样式按需延迟加载，普通纯文本段落零开销，行内与块级公式在 390px 移动端零横向溢出。',
+  '7. 性能基线：100 条历史消息滚动帧率稳定 60fps，长沟通气泡默认折叠至舒适高度，展开/收起无明显跳动。',
+  '8. 内存驻留：连续切换 10 个工作区与设置面板后渲染进程 RSS 稳定在 210 MB 左右，未见观察者泄漏。',
+  '9. Windows 热切预检：保留既有 `18790` 预览实例未受干扰，开发脚本默认分配随机空闲端口。',
+  '10. 桌面通知与托盘：离开提醒四项开关与设置导入导出往返校验一致，无额外脏字段写入。',
+  '11. 网络重连迟滞：`AppConnectionBanner` 400ms/3000ms/1600ms 迟滞阈值正常，短抖动不刷屏。',
+  '12. 权限审批深链：待办收件箱点击待审批项可直达对应子智能体交互锚点。',
+  '13. 远端主机状态：macbook-air 与 dorm-3090 心跳正常，SSH 隧道重连耗时 < 1.2s。',
+  '14. 主题适配：Paper 浅色与 Inkstone 深色下人类暖色气泡与同事冷灰蓝气泡区分度均通过 WCAG AA 对比度核验。',
+  '15. 建议下一步：确认无阻断后通知 `#release-070` 锁仓并触发正式构建。',
+].join('\n');
+
+const longAgentNotifyReport = [
+  'Message from agent "ci-watcher" (agent_ci_watcher):',
+  '',
+  '【子智能体回传 · 回归与构建核验摘要】',
+  '1. `@kiki/protocol`：40 个测试文件 677/677 全绿，包含 `bubblePeer` 皮肤色槽与 `personaSortBy` 迁移契约。',
+  '2. `@kiki/session-core`：`layoutPrefs`、`settingsTransfer`、`grouping`、`messageView` 112/112 全绿。',
+  '3. `@kiki/gui`：`Transcript`、`Sidebar`、`SidebarPersonaSection`、`PersonaConversationSwitcher`、`PersonasPage` 回归全绿。',
+  '4. 静态门禁：`typecheck`（protocol + session-core + gui）、`check-no-comments`（2960 文件）与 `check:meta` 全部通过。',
+  '5. 生产构建：`vite build` 产物校验无循环依赖或未解析静态资源，公式包仅按需懒加载。',
+  '6. 移动端 390×844 检查：长气泡折叠渐隐、展开全文、收起按钮触控区域与间距均满足 thumb-friendly 标准。',
+  '7. 暗色模式核验：`--color-bubble-peer`（`#21303b`）与人类气泡（`#293238`）及深纸底（`#1b2226`）层次分明。',
+  '8. 角色排序核验：默认按名称固定且支持拖拽与 `Alt+↑/↓`，切至按触发时间后拖拽自动落回固定自定义顺序。',
+  '9. 跨表面同步：侧栏与 `/personas` 列表共享同一持久化顺序存储，任一侧拖拽另一侧即时同步。',
+  '10. 已知非阻断提示：若后续新增自定义皮肤未显式声明 `bubblePeer`，会通过 `color-mix` 自动派生协调底色。',
+  '11. 当前结论：全部门禁绿灯，可以进入最终视觉验收与提交阶段。',
+].join('\n');
 
 const items = [
   {
@@ -125,6 +256,28 @@ const items = [
               kind: 'peer_thread',
               source: { workspaceId: WS_MAIN, sessionId: SID_PEER },
               messageId: 'm_d39_peer_in',
+            },
+          },
+          {
+            kind: 'text',
+            frameId: 'usr-d39-peer-long',
+            role: 'user',
+            text: longPeerPatrolReport,
+            origin: {
+              kind: 'peer_thread',
+              source: { workspaceId: WS_MAIN, sessionId: SID_PEER },
+              messageId: 'm_d39_peer_long',
+            },
+          },
+          {
+            kind: 'text',
+            frameId: 'usr-d39-agent-notify',
+            role: 'user',
+            text: longAgentNotifyReport,
+            origin: {
+              kind: 'agent_message',
+              senderAgentId: 'agent_ci_watcher',
+              senderTaskName: 'ci-watcher',
             },
           },
           {
@@ -278,9 +431,136 @@ const items = [
   },
 ];
 
+const niaTopicTitles = [
+  '妮娅｜跨机渲染与签名排障追踪',
+  '妮娅｜Q4 知识库归档与标签梳理',
+  '妮娅｜晨间简报排版与信息密度校准',
+  '妮娅｜插件市场权限审计清单',
+  '妮娅｜飞书群消息自动摘要规则',
+  '妮娅｜移动端离线缓存策略评估',
+  '妮娅｜多空间切换快捷键梳理',
+  '妮娅｜定时巡检告警降噪方案',
+  '妮娅｜模型配额看板日终复盘',
+  '妮娅｜设计系统暗色对比度核查',
+  '妮娅｜文档站双语目录结构对齐',
+  '妮娅｜发版前冒烟脚本清单整理',
+];
+
+const niaTopicSessions = niaTopicTitles.map((title, idx) =>
+  sessionRecord(`session_fixture_nia_topic_${String(idx + 1).padStart(2, '0')}`, {
+    title,
+    workspace_id: WS_MAIN,
+    delivery: 'message',
+    metadata: { cwd: '/workspace/kiki' },
+    agent_config: { model: '', persona: { id: 'nia', name: '妮娅' } },
+    updated_at: ts(30 + idx * 12),
+    last_seq: 4 + idx,
+  }),
+);
+
+const extraPersonaHomeSessions = [
+  sessionRecord(SID_NIA_HOME, {
+    title: '微信消息梳理与待办分派',
+    workspace_id: WS_MAIN,
+    delivery: 'message',
+    metadata: { cwd: '/workspace/kiki', bot_persona_id: 'nia', persona_home_managed: true },
+    agent_config: { model: '', persona: { id: 'nia', name: '妮娅' } },
+    updated_at: ts(5),
+    last_seq: 18,
+  }),
+  sessionRecord(SID_SCOUT_HOME, {
+    title: '早间上游依赖与发布雷达',
+    workspace_id: WS_MAIN,
+    delivery: 'message',
+    metadata: { cwd: '/workspace/kiki', bot_persona_id: 'scout', persona_home_managed: true },
+    agent_config: { model: '', persona: { id: 'scout', name: '情报哨所' } },
+    updated_at: ts(1),
+    last_seq: 9,
+  }),
+  sessionRecord(SID_SCIENTIST_HOME, {
+    title: 'NB-Corp/gpt-with-taste 冲千星专项',
+    workspace_id: WS_MAIN,
+    delivery: 'message',
+    metadata: { cwd: '/workspace/kiki', bot_persona_id: 'scientist', persona_home_managed: true },
+    agent_config: { model: '', persona: { id: 'scientist', name: '科学家' } },
+    updated_at: ts(8),
+    last_seq: 14,
+  }),
+  sessionRecord(SID_DIRECTOR_HOME, {
+    title: '0.7.0 宣传短片分镜与节奏校准',
+    workspace_id: WS_MAIN,
+    delivery: 'message',
+    metadata: { cwd: '/workspace/kiki', bot_persona_id: 'director', persona_home_managed: true },
+    agent_config: { model: '', persona: { id: 'director', name: '导演' } },
+    updated_at: ts(14),
+    last_seq: 6,
+  }),
+  sessionRecord(SID_SHOPKEEPER_HOME, {
+    title: '本月云算力与订阅台账核对',
+    workspace_id: WS_MAIN,
+    delivery: 'message',
+    metadata: { cwd: '/workspace/kiki', bot_persona_id: 'shopkeeper', persona_home_managed: true },
+    agent_config: { model: '', persona: { id: 'shopkeeper', name: '掌柜' } },
+    updated_at: ts(20),
+    last_seq: 5,
+  }),
+  sessionRecord(SID_FAST_HOME, {
+    title: '临时查词与快捷备忘',
+    workspace_id: WS_MAIN,
+    delivery: 'message',
+    metadata: { cwd: '/workspace/kiki', bot_persona_id: 'nia-fast', persona_home_managed: true },
+    agent_config: { model: '', persona: { id: 'nia-fast', name: '妮娅·极速' } },
+    updated_at: ts(26),
+    last_seq: 3,
+  }),
+];
+
+const allSessions = [
+  sessionRecord(SID_D39, {
+    title: 'Kiki 0.7.0 跨机渲染与签名排障',
+    workspace_id: WS_MAIN,
+    delivery: 'message',
+    metadata: { cwd: '/workspace/kiki', bot_persona_id: PERSONA.id, persona_home_managed: true },
+    agent_config: { model: '', persona: PERSONA },
+    updated_at: ts(2),
+    last_seq: 12,
+  }),
+  sessionRecord(SID_PEER, {
+    title: 'Studio MacBook Air',
+    workspace_id: WS_MAIN,
+    metadata: { cwd: '/workspace/kiki-mac' },
+    agent_config: { model: '' },
+    updated_at: ts(15),
+    last_seq: 4,
+  }),
+  ...extraPersonaHomeSessions,
+  ...niaTopicSessions,
+];
+
+const snapshots = Object.fromEntries(
+  allSessions.map((session) => [
+    session.id,
+    session.id === SID_D39
+      ? {
+          messages: [],
+          has_more: false,
+          agent_transcripts: {
+            main: { agent_id: 'main', has_more: false, seq: 12, items },
+          },
+        }
+      : {
+          messages: [],
+          has_more: false,
+          agent_transcripts: {
+            main: { agent_id: 'main', has_more: false, seq: 1, items: [] },
+          },
+        },
+  ]),
+);
+
 export default {
   workspaces: [
-    { id: WS_MAIN, root: '/workspace/kiki', name: 'kiki', created_at: ts(5_000), last_opened_at: ts(2), session_count: 2, pinned: true },
+    { id: WS_MAIN, root: '/workspace/kiki', name: 'kiki', created_at: ts(5_000), last_opened_at: ts(1), session_count: allSessions.length, pinned: true },
   ],
   config: {
     default_model: MODEL_PRO,
@@ -290,25 +570,7 @@ export default {
   },
   models,
   personas,
-  sessions: [
-    sessionRecord(SID_D39, {
-      title: 'Kiki 0.7.0 跨机渲染与签名排障',
-      workspace_id: WS_MAIN,
-      delivery: 'message',
-      metadata: { cwd: '/workspace/kiki', bot_persona_id: PERSONA.id },
-      agent_config: { model: '', persona: PERSONA },
-      updated_at: ts(2),
-      last_seq: 12,
-    }),
-    sessionRecord(SID_PEER, {
-      title: 'Studio MacBook Air',
-      workspace_id: WS_MAIN,
-      metadata: { cwd: '/workspace/kiki-mac' },
-      agent_config: { model: '' },
-      updated_at: ts(15),
-      last_seq: 4,
-    }),
-  ],
+  sessions: allSessions,
   rooms: [
     {
       room: {
@@ -333,20 +595,5 @@ export default {
       log: [],
     },
   ],
-  snapshots: {
-    [SID_D39]: {
-      messages: [],
-      has_more: false,
-      agent_transcripts: {
-        main: { agent_id: 'main', has_more: false, seq: 12, items },
-      },
-    },
-    [SID_PEER]: {
-      messages: [],
-      has_more: false,
-      agent_transcripts: {
-        main: { agent_id: 'main', has_more: false, seq: 1, items: [] },
-      },
-    },
-  },
+  snapshots,
 };

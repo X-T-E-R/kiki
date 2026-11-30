@@ -152,39 +152,50 @@ async function flush() {
 
 function rowIds(container: HTMLElement): string[] {
   return [...container.querySelectorAll('[data-sidebar-persona-row]')].map(
-    (row) => row.getAttribute('data-sidebar-persona-row') ?? '',
+    (row) => row.dataset.sidebarPersonaRow ?? '',
   );
 }
 
 function subthreadIds(container: HTMLElement, personaId = 'xiao-you'): string[] {
   return [...container.querySelectorAll(`[data-persona-subthreads="${personaId}"] [data-persona-subthread]`)].map(
-    (el) => el.getAttribute('data-persona-subthread') ?? '',
+    (el) => el.dataset.personaSubthread ?? '',
   );
 }
 
 describe('the sidebar persona group', () => {
-  it('sorts active, urgent, pinned, and recently active personas to the top when no custom order is saved, hides hidden entries, and keeps inline rows free of tagline clutter', async () => {
+  it('keeps fixed alphabetical name order by default (never jumping on activity/unread/active), switches cleanly to activity time order, hides hidden entries, and keeps inline rows free of tagline clutter', async () => {
     directory.entries = [
       persona({ id: 'zhou', name: '小周', title: '超长设定副标题不应挤占折叠单行空间' }),
       persona({ id: 'you', name: '小柚', pinned: true }),
       persona({ id: 'gui', name: '小桂', hidden: true }),
       persona({ id: 'dou', name: '豆豆', homeSessionId: 'active_home' }),
     ];
-    const container = await render([
-      hers({ id: 's_zhou', updated_at: new Date(100).toISOString(), last_seq: 0 }, 'zhou'),
+    const items = [
+      hers({ id: 's_zhou', updated_at: new Date(10_000).toISOString(), last_seq: 0 }, 'zhou'),
       hers({ id: 's_you_wait', pending_interaction: 'approval', updated_at: new Date(9_000).toISOString(), last_seq: 2 }, 'you'),
       hers({ id: 's1', updated_at: new Date(8_000).toISOString(), last_seq: 2 }, 'you'),
       hers({ id: 's2', updated_at: new Date(7_000).toISOString(), last_seq: 2 }, 'you'),
       hers({ id: 'active_home', updated_at: new Date(5_000).toISOString(), last_seq: 0 }, 'dou'),
-    ], 'active_home');
+    ];
+    const container = await render(items, 'active_home');
+    // Default `'name'` mode: strict fixed locale-aware name order (豆豆 < 小柚 < 小周), never jumping for newest timestamp on 小周.
     expect(rowIds(container)).toEqual(['dou', 'you', 'zhou']);
     const zhouPrimary = container.querySelector<HTMLButtonElement>('[data-persona-primary="zhou"]')!;
     expect(zhouPrimary.textContent).toContain('小周');
     expect(zhouPrimary.textContent).not.toContain('超长设定副标题');
     expect(zhouPrimary.getAttribute('title')).toContain('超长设定副标题不应挤占折叠单行空间');
+
+    // Switching via sort popover to `'activity'` sorts descending by latest trigger/activity timestamp.
+    const sortTrigger = container.querySelector<HTMLButtonElement>('[data-persona-sort-trigger]')!;
+    expect(sortTrigger.dataset.personaSortCurrent).toBe('name');
+    await act(async () => { sortTrigger.click(); });
+    const activityOpt = document.body.querySelector<HTMLButtonElement>('[data-persona-sort-option="activity"]')!;
+    expect(activityOpt).not.toBeNull();
+    await act(async () => { activityOpt.click(); });
+    expect(rowIds(container)).toEqual(['zhou', 'you', 'dou']);
   });
 
-  it('reorders personas via drag-and-drop and Alt+Arrow keys and persists the custom order in localStorage', async () => {
+  it('reorders personas via drag-and-drop and Alt+Arrow keys, auto-switches from activity mode on drag, persists in localStorage, and resets to alphabetical order', async () => {
     expect(reorderPersonaIds(['zhou', 'you', 'dou'], 'dou', 'zhou', 'before')).toEqual(['dou', 'zhou', 'you']);
     expect(orderSidebarPersonas([
       persona({ id: 'zhou', name: '小周' }),
@@ -198,10 +209,10 @@ describe('the sidebar persona group', () => {
       persona({ id: 'dou', name: '豆豆' }),
     ];
     const container = await render();
-    expect(rowIds(container)).toEqual(['zhou', 'you', 'dou']);
+    expect(rowIds(container)).toEqual(['dou', 'you', 'zhou']);
 
-    const sourceRow = container.querySelector<HTMLElement>('[data-sidebar-persona-row="dou"]')!;
-    const targetRow = container.querySelector<HTMLElement>('[data-sidebar-persona-row="zhou"]')!;
+    const sourceRow = container.querySelector<HTMLElement>('[data-sidebar-persona-row="zhou"]')!;
+    const targetRow = container.querySelector<HTMLElement>('[data-sidebar-persona-row="dou"]')!;
     vi.spyOn(targetRow, 'getBoundingClientRect').mockReturnValue({
       top: 100, bottom: 132, left: 0, right: 240, width: 240, height: 32, x: 0, y: 100, toJSON: () => ({}),
     });
@@ -232,20 +243,28 @@ describe('the sidebar persona group', () => {
       targetRow.dispatchEvent(dropEvt);
     });
 
-    expect(rowIds(container)).toEqual(['dou', 'zhou', 'you']);
-    expect(JSON.parse(localStorage.getItem(SIDEBAR_PERSONA_ORDER_KEY) ?? '[]')).toEqual(['dou', 'zhou', 'you']);
-
-    // Keyboard Alt+ArrowDown moves 'dou' after 'zhou' and persists.
-    const movedRow = container.querySelector<HTMLElement>('[data-sidebar-persona-row="dou"]')!;
-    await act(async () => {
-      movedRow.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', altKey: true, bubbles: true, cancelable: true }));
-    });
     expect(rowIds(container)).toEqual(['zhou', 'dou', 'you']);
     expect(JSON.parse(localStorage.getItem(SIDEBAR_PERSONA_ORDER_KEY) ?? '[]')).toEqual(['zhou', 'dou', 'you']);
 
+    // Keyboard Alt+ArrowDown moves 'zhou' after 'dou' and persists.
+    const movedRow = container.querySelector<HTMLElement>('[data-sidebar-persona-row="zhou"]')!;
+    await act(async () => {
+      movedRow.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', altKey: true, bubbles: true, cancelable: true }));
+    });
+    expect(rowIds(container)).toEqual(['dou', 'zhou', 'you']);
+    expect(JSON.parse(localStorage.getItem(SIDEBAR_PERSONA_ORDER_KEY) ?? '[]')).toEqual(['dou', 'zhou', 'you']);
+
     // Remounting reads the persisted order.
     const remounted = await render();
-    expect(rowIds(remounted)).toEqual(['zhou', 'dou', 'you']);
+    expect(rowIds(remounted)).toEqual(['dou', 'zhou', 'you']);
+
+    // Resetting custom order from the sort popover restores pure alphabetical name order.
+    await act(async () => { remounted.querySelector<HTMLButtonElement>('[data-persona-sort-trigger]')!.click(); });
+    const resetBtn = document.body.querySelector<HTMLButtonElement>('[data-persona-sort-reset]')!;
+    expect(resetBtn).not.toBeNull();
+    await act(async () => { resetBtn.click(); });
+    expect(rowIds(remounted)).toEqual(['dou', 'you', 'zhou']);
+    expect(localStorage.getItem(SIDEBAR_PERSONA_ORDER_KEY)).toBeNull();
   });
 
   it('says nothing when there are no personas: the primary nav owns that address', async () => {
@@ -379,7 +398,7 @@ describe('reliable persona conversation discovery and unified inline expansion',
     // Total conversations = home_you (1) + 4 non-home topics = 5; clicking plain chevron opens switcher popover.
     expect(SIDEBAR_PERSONA_INLINE_THREAD_LIMIT).toBe(3);
     const toggle = container.querySelector<HTMLButtonElement>('[data-persona-switcher-toggle="xiao-you"]')!;
-    expect(toggle.getAttribute('data-persona-thread-count')).toBe('5');
+    expect(toggle.dataset.personaThreadCount).toBe('5');
     // Plain chevron has no visible count badge pill — count stays in aria-label.
     expect(toggle.textContent?.trim()).toBe('');
 
@@ -466,7 +485,7 @@ describe('reliable persona conversation discovery and unified inline expansion',
     expect(hiddenContainer.querySelector('[data-persona-subthreads="xiao-you"]')).toBeNull();
     expect(hiddenContainer.textContent).not.toContain('绝密进行中标题');
     expect(hiddenContainer.textContent).not.toContain('绝密未读标题');
-    expect(hiddenContainer.querySelector('[data-persona-switcher-toggle="xiao-you"]')?.getAttribute('data-persona-thread-count')).toBe('3');
+    expect(hiddenContainer.querySelector('[data-persona-switcher-toggle="xiao-you"]').dataset.personaThreadCount).toBe('3');
 
     // 2. `filters.private: 'include'`: preserves unread status on cold and private serverItems without misclassifying seen/empty threads.
     writeLayoutPreferences({ filters: { status: [], workspaces: [], archived: 'hide', private: 'include' } });
@@ -499,7 +518,7 @@ describe('reliable persona conversation discovery and unified inline expansion',
     expect(includedContainer.querySelector('[data-persona-unread-count]')).toBeNull();
     expect(includedContainer.querySelector('[data-sidebar-persona-row="xiao-you"] [data-sidebar-signal="active"]')).not.toBeNull();
     expect(includedContainer.querySelector('[data-persona-subthreads="xiao-you"]')).toBeNull();
-    expect(includedContainer.querySelector('[data-persona-switcher-toggle="xiao-you"]')?.getAttribute('data-persona-thread-count')).toBe('6');
+    expect(includedContainer.querySelector('[data-persona-switcher-toggle="xiao-you"]').dataset.personaThreadCount).toBe('6');
 
     // 3. `filters.private: 'only'`: requests private_only: true, excludes public conversations,
     // and keeps the singleton filtered target one-click without [1 ▾] or a duplicate inline child.
@@ -580,12 +599,14 @@ describe('collapsible and count-bounded persona group', () => {
     expect(wrapper.className).not.toContain('overflow-y-auto');
     expect(wrapper.className).not.toContain('max-h-');
 
+    // Name order is fixed (p-alpha..p-juliet), while the 5-row folded preview
+    // rescues active/urgent personas (p-foxtrot, p-golf, p-hotel) into view.
     expect(rowIds(container)).toEqual([
+      'p-alpha',
+      'p-hotel',
+      'p-golf',
       'p-foxtrot',
       'p-echo',
-      'p-golf',
-      'p-hotel',
-      'p-delta',
     ]);
 
     const moreBtn = container.querySelector<HTMLButtonElement>('[data-sidebar-personas-more="more"]')!;
@@ -614,9 +635,9 @@ describe('collapsible and count-bounded persona group', () => {
       persona({ id: 'xiao-you', name: '小柚', pinned: false }),
     ];
     const container = await render();
-    expect(rowIds(container)).toEqual(['zhou', 'xiao-you']);
+    expect(rowIds(container)).toEqual(['xiao-you', 'zhou']);
 
-    const menuToggle = container.querySelector<HTMLButtonElement>('[data-persona-menu-toggle="xiao-you"]')!;
+    const menuToggle = container.querySelector<HTMLButtonElement>('[data-persona-menu-toggle="zhou"]')!;
     await act(async () => { menuToggle.click(); });
     const menu = document.body.querySelector('[data-persona-row-menu]')!;
     expect(menu).not.toBeNull();
@@ -625,16 +646,16 @@ describe('collapsible and count-bounded persona group', () => {
     const pinItem = menu.querySelector<HTMLButtonElement>('[data-menu-item="pin"]')!;
     await act(async () => { pinItem.click(); });
     await flush();
-    expect(updatePersona).toHaveBeenCalledWith('xiao-you', { pinned: true });
-    expect(rowIds(container)).toEqual(['xiao-you', 'zhou']);
-    expect(JSON.parse(localStorage.getItem(SIDEBAR_PERSONA_ORDER_KEY) ?? '[]')).toEqual(['xiao-you', 'zhou']);
+    expect(updatePersona).toHaveBeenCalledWith('zhou', { pinned: true });
+    expect(rowIds(container)).toEqual(['zhou', 'xiao-you']);
+    expect(JSON.parse(localStorage.getItem(SIDEBAR_PERSONA_ORDER_KEY) ?? '[]')).toEqual(['zhou', 'xiao-you']);
 
-    await act(async () => { container.querySelector<HTMLButtonElement>('[data-persona-menu-toggle="xiao-you"]')!.click(); });
+    await act(async () => { container.querySelector<HTMLButtonElement>('[data-persona-menu-toggle="zhou"]')!.click(); });
     const menu2 = document.body.querySelector('[data-persona-row-menu]')!;
     const hideItem = menu2.querySelector<HTMLButtonElement>('[data-menu-item="hide"]')!;
     await act(async () => { hideItem.click(); });
     await flush();
-    expect(updatePersona).toHaveBeenCalledWith('xiao-you', { hidden: true });
+    expect(updatePersona).toHaveBeenCalledWith('zhou', { hidden: true });
   });
 
   it('expands inline topic threads for active or attention personas while keeping idle multi-thread personas collapsed until toggled', async () => {
@@ -668,7 +689,7 @@ describe('collapsible and count-bounded persona group', () => {
     // Only the currently selected non-daily subthread renders inline under its persona;
     // inactive/unread/idle personas never auto-expand inline children.
     const activeSubthreads = [...container.querySelectorAll<HTMLButtonElement>('[data-persona-subthreads="contest-coach"] [data-persona-subthread]')];
-    expect(activeSubthreads.map((item) => item.getAttribute('data-persona-subthread'))).toEqual([
+    expect(activeSubthreads.map((item) => item.dataset.personaSubthread)).toEqual([
       'session_radar',
     ]);
     expect(activeSubthreads[0]?.textContent).toContain('全域赛程梳理');
