@@ -5,6 +5,7 @@ import '#/kosong/provider/providers/kimi/kimi.contrib';
 import '#/kosong/provider/providers/standard.contrib';
 import {
   defaultThinkingEffortForModel,
+  derivedBindingThinkingEffort,
   drivesThinkingThroughTraits,
   modelSupportsThinkingEffort,
   requiresStrictThinkingValidation,
@@ -43,6 +44,36 @@ describe('registry-driven vendor verdicts', () => {
   });
 });
 
+describe('derivedBindingThinkingEffort', () => {
+  const model = { capabilities: ['thinking'], supportEfforts: ['low', ' ', 'medium', 'high'] };
+
+  it('leaves declared defaults to the strict resolver', () => {
+    const defaults = { effort: 'low' };
+    expect(derivedBindingThinkingEffort({ ...model, preferredThinkingEffort: 'medium' }, defaults)).toBeUndefined();
+    expect(derivedBindingThinkingEffort({ ...model, overrides: { defaultEffort: 'medium' } }, defaults)).toBeUndefined();
+    expect(derivedBindingThinkingEffort({ ...model, defaultEffort: 'medium' }, defaults)).toBeUndefined();
+  });
+
+  it('prefers the global effort when the model supports it', () => {
+    expect(derivedBindingThinkingEffort(model, { effort: 'low' })).toBe('low');
+  });
+
+  it('picks the middle non-empty effort when the global effort is unsupported', () => {
+    expect(derivedBindingThinkingEffort(model, { effort: 'max' })).toBe('medium');
+  });
+
+  it('derives on for thinking models without a non-empty effort list', () => {
+    expect(derivedBindingThinkingEffort({ capabilities: ['thinking'] }, undefined)).toBe('on');
+    expect(derivedBindingThinkingEffort({ ...model, supportEfforts: [' '] }, undefined)).toBe('on');
+  });
+
+  it('does not derive an effort without model support', () => {
+    expect(derivedBindingThinkingEffort(undefined, { effort: 'low' })).toBeUndefined();
+    expect(derivedBindingThinkingEffort({}, { effort: 'low' })).toBeUndefined();
+    expect(derivedBindingThinkingEffort({ capabilities: ['tool_use'] }, { effort: 'low' })).toBeUndefined();
+  });
+});
+
 describe('resolveThinkingEffortForModel', () => {
   const thinkingModel = {
     capabilities: ['thinking'],
@@ -75,6 +106,11 @@ describe('resolveThinkingEffortForModel', () => {
     expect(() => resolveThinkingEffortForModel('off', undefined, { ...plain, alwaysThinking: true }, false, true)).toThrow(/not supported/);
     expect(() => resolveThinkingEffortForModel(undefined, undefined, { ...plain, adaptiveThinking: true }, false, true)).toThrow(/no resolvable default/);
     expect(() => resolveThinkingEffortForModel(undefined, undefined, { capabilities: ['thinking'], supportEfforts: ['low', 'high'] }, false, true)).toThrow(/no resolvable default/);
+  });
+
+  it('names the model in the missing-default error when a label is supplied', () => {
+    expect(() => resolveThinkingEffortForModel(undefined, undefined, {}, false, true, 'test-model'))
+      .toThrow('The selected model "test-model" has no resolvable default thinking effort.');
   });
 
   it('prefers a model default over the global effort when no effort is requested', () => {
