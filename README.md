@@ -188,7 +188,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the full guide. For questions and sup
 
 ## Acknowledgements
 
-Kiki began as a fork of [Kimi Code](https://github.com/MoonshotAI/kimi-code) and is now developed independently. Its TUI is built on [`pi-tui`](https://github.com/earendil-works/pi-mono/tree/main/packages/tui). The desktop app adapts code and interaction patterns from several other open-source projects. [ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md) lists each project, what Kiki took from it, and its license.
+Kiki began as a fork of [Kimi Code](https://github.com/MoonshotAI/kimi-code) and is now developed independently. Its TUI is built on [`pi-tui`](https://github.com/earendil-works/pi-mono/tree/main/packages/tui). The desktop app adapts code and interaction patterns from several other open-source projects. [ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md) lists each project, what Kiki took from it, and its license. Thanks as well to developers in the [LINUX DO](https://linux.do/) community for early testing and feedback.
 
 ## License
 
@@ -196,4 +196,4 @@ Released under the [MIT License](LICENSE).
 
 ## Friends
 
-[Linux.do](https://linux.do/)
+[LINUX DO](https://linux.do/)

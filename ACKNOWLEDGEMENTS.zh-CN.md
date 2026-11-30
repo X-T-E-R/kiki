@@ -11,7 +11,7 @@ Kiki 建立在很多人的工作之上。这一页列出 Kiki 复用了代码的
 - **[Kimi Code](https://github.com/MoonshotAI/kimi-code)**（MIT）。Kiki 最初是 Kimi Code 的整树 fork：CLI、智能体引擎、协议包、插件和文档都从这里长出来。原版权声明保留在 [LICENSE](LICENSE) 中。
 - **[pi-mono / pi-tui](https://github.com/earendil-works/pi-mono/tree/main/packages/tui)**（MIT）。终端界面运行在 `packages/pi-tui` 里内置的 pi-tui 副本上，包括它的差量渲染器、编辑器和 Markdown 组件。许可证保留在 `packages/pi-tui/LICENSE`。
 - **[OpenTUI](https://github.com/anomalyco/opentui)**（MIT）。pi-tui 里把终端原始输入切分成完整转义序列的 stdin 缓冲，基于 OpenTUI 的代码。
-- **[codeg](https://github.com/xintaofei/codeg)**（Apache-2.0）。桌面应用改编了 codeg 按需加载 Streamdown 代码、数学和 Mermaid 引擎的做法、贴底滚动的对话线程、可折叠溢出 hook，以及把 Kiki 服务端打包成 Tauri sidecar 的脚本。时间线的历史折叠沿用了 codeg 对已完成轮次的折叠方式。
+- **[codeg](https://github.com/xintaofei/codeg)**（Apache-2.0）。桌面应用改编了 codeg 按需加载 Streamdown 代码、数学和 Mermaid 引擎的做法、贴底滚动的对话线程、可折叠溢出 hook，以及早期把 Kiki 服务端打包成 Tauri sidecar 的脚本。时间线的历史折叠沿用了 codeg 对已完成轮次的折叠方式。
 - **[AionUi](https://github.com/iOfficeAI/AionUi)**（Apache-2.0）。代码块控件（语言标签、复制、长代码块折叠）、审批条的提交防护，以及模型和思考强度选择器在能力缺失时的降级处理，改编自 AionUi。选中文字后的引用按钮沿用了它「选中即回复」的行为。
 - **[grok-build](https://github.com/xai-org/grok-build)**（Apache-2.0）。编辑 diff 采用 grok-build 的做法：三行上下文、合并相邻片段、「N unchanged lines」分隔行，以及 `+N/-M` 的改动统计。
 - **[LiveAgent](https://github.com/Stack-Cairn/LiveAgent)**（MIT）。桌面应用唤醒后重连的策略、对托管服务进程的有界关闭，改编自 LiveAgent。输入框的右键菜单和时间线边缘按消息分布的刻度导航条，参照了 LiveAgent 的同类组件。
@@ -23,7 +23,8 @@ Kiki 建立在很多人的工作之上。这一页列出 Kiki 复用了代码的
 - **[tree-sitter-bash](https://github.com/tree-sitter/tree-sitter-bash)**（MIT）。Kiki 用纯 TypeScript 写的 bash 解析器（用来判断一条 shell 命令能否放行）复现了 tree-sitter-bash 的语法规则和节点类型，并以真实语法做对照测试。
 - **[Agent Client Protocol TypeScript SDK](https://github.com/agentclientprotocol/typescript-sdk)**（Apache-2.0）。`kiki acp` 和 Kiki 对外部 ACP 引擎的支持都建立在这个官方 SDK 上。
 - **[Streamdown](https://github.com/vercel/streamdown)**（Apache-2.0）。桌面应用和文件预览里的流式 Markdown、代码高亮、中日韩文本、数学公式和图表，都通过 Streamdown 及其插件渲染。
-- **[Tauri](https://github.com/tauri-apps/tauri)**（Apache-2.0 OR MIT）。桌面外壳、安装包、原生对话框、通知和带签名的 Windows 自动更新，都基于 Tauri 及其插件。
+- **[Electron](https://github.com/electron/electron)**（MIT）。自 `0.7` 起，桌面外壳、跨平台安装包、原生对话框、系统托盘与自动更新基于 Electron 及 `electron-updater` 构建。
+- **[Tauri](https://github.com/tauri-apps/tauri)**（Apache-2.0 OR MIT）。`0.6.x` 及更早版本的桌面外壳、安装包、原生对话框、通知与带签名的 Windows 自动更新基于 Tauri 及其插件；`0.7` 起桌面壳迁移至 Electron，过渡期签名更新清单机制保留兼容。
 - **[xterm.js](https://github.com/xtermjs/xterm.js)**（MIT）。桌面应用的终端面板。
 - **[CodeMirror](https://github.com/codemirror)**（MIT）。桌面应用里的文本与代码编辑。
 - **[use-stick-to-bottom](https://github.com/stackblitz-labs/use-stick-to-bottom)**（MIT）。流式输出时让对话停在最新一条消息。
@@ -40,4 +41,4 @@ Kiki 借鉴了以下项目的思路或行为，但不包含它们的任何代码
 - **[AnythingLLM](https://github.com/Mintplex-Labs/anything-llm)**（MIT）。在原位置编辑已发送消息的方式参照了 AnythingLLM 的编辑表单，输入框的撤销栈也采用同样的 100 条上限。
 - **[dsh-web-ui](https://github.com/zhu1090093659/dsh-web-ui)**（Apache-2.0）。「能力」页分组、可折叠的卡片，参照了 dsh-web-ui 插件分组的结构。
 
-感谢所有公开构建这些项目的人。
+感谢所有公开构建这些项目的人，也感谢 [LINUX DO](https://linux.do/) 社区开发者提供的实测反馈、讨论与建议。
