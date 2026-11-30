@@ -30,7 +30,10 @@ import {
   hooksToToml,
 } from '#/features/externalHooks/configSection';
 import { IAgentExternalHooksService } from '#/features/externalHooks/agent/agentExternalHooks';
-import { AgentExternalHooksService } from '#/features/externalHooks/agent/agentExternalHooksService';
+import {
+  AgentExternalHooksService,
+  HookResult,
+} from '#/features/externalHooks/agent/agentExternalHooksService';
 import { renderUserPromptHookBlockResult } from '#/features/externalHooks/internal/userPrompt';
 import { IAgentFullCompactionService } from '#/agent/fullCompaction/fullCompaction';
 import { IAgentLoopService, type AfterStepContext } from '#/agent/loop/loop';
@@ -95,6 +98,7 @@ import { IAgentProfileService } from '#/agent/profile/profile';
 import { ISessionIndex } from '#/app/sessionIndex/sessionIndex';
 import { IPluginUsageService } from '#/app/pluginUsage/pluginUsage';
 
+import { testAgent } from '../../harness';
 import { stubBootstrap } from '../../app/bootstrap/stubs';
 import { stubLoopWithHooks, stubToolExecutor } from '../../agent/loop/stubs';
 import { registerStateServices } from '../../state/stubs';
@@ -2222,4 +2226,85 @@ describe('IExternalHooksRunnerService integration', () => {
       await runner.dispose();
     }
   }, 15_000);
+});
+
+describe('UserPromptSubmit hook during cancelled prompt launch', () => {
+  it('aborts the hook signal and drops a late block when the launching prompt is cancelled', async () => {
+    const promptSubmitHook = vi.fn<IExternalHooksRunnerService['trigger']>(async () => []);
+    const ctx = testAgent({
+      hookEngine: {
+        trigger: (event, args) =>
+          event === 'UserPromptSubmit' ? promptSubmitHook(event, args) : Promise.resolve([]),
+        triggerBlock: async () => undefined,
+        fireAndForgetTrigger: async () => [],
+      },
+    });
+    try {
+      ctx.mockNextResponse({ type: 'text', text: 'second answer' });
+      const prompt = ctx.get(IAgentPromptService);
+      const hookResults: HookResult[] = [];
+      ctx.get(IEventBus).subscribe(HookResult, (event) => hookResults.push(event));
+
+      let markHookEntered!: () => void;
+      const hookEntered = new Promise<void>((resolve) => {
+        markHookEntered = resolve;
+      });
+      let finishHook!: () => void;
+      const hookFinished = new Promise<void>((resolve) => {
+        finishHook = resolve;
+      });
+      let hookAbortedOnReturn: boolean | undefined;
+      promptSubmitHook.mockImplementationOnce(async (_event, args) => {
+        markHookEntered();
+        await hookFinished;
+        hookAbortedOnReturn = args?.signal?.aborted;
+        return [{ action: 'block', message: 'blocked by policy' }];
+      });
+
+      let markHookChainSettled!: () => void;
+      const hookChainSettled = new Promise<void>((resolve) => {
+        markHookChainSettled = resolve;
+      });
+      prompt.hooks.onBeforeSubmitPrompt.register(
+        'test-observe-external-hooks',
+        async (_ctx, next) => {
+          try {
+            await next();
+          } finally {
+            markHookChainSettled();
+          }
+        },
+        { before: 'externalHooks' },
+      );
+
+      const first = await prompt.enqueue({
+        id: 'first',
+        message: { role: 'user', content: [{ type: 'text', text: 'first' }], toolCalls: [], origin: { kind: 'user' } },
+        waitForLaunch: false,
+      });
+      await hookEntered;
+      expect(prompt.abort('first')).toBe(true);
+      finishHook();
+      await hookChainSettled;
+      await expect(first.completion).resolves.toMatchObject({ promptId: 'first', state: 'cancelled' });
+
+      const second = await prompt.enqueue({
+        id: 'second',
+        message: { role: 'user', content: [{ type: 'text', text: 'second' }], toolCalls: [], origin: { kind: 'user' } },
+      });
+      await expect(second.completion).resolves.toMatchObject({ promptId: 'second', state: 'completed' });
+
+      expect(hookAbortedOnReturn).toBe(true);
+      expect(promptSubmitHook).toHaveBeenCalledTimes(2);
+      expect(hookResults).toEqual([]);
+      expect(ctx.context.get().filter((entry) => entry.origin?.kind === 'hook_result')).toEqual([]);
+      const allText = ctx.context
+        .get()
+        .flatMap((entry) => entry.content.map((part) => (part.type === 'text' ? part.text : '')))
+        .join('\n');
+      expect(allText).not.toContain('blocked by policy');
+    } finally {
+      await ctx.dispose();
+    }
+  });
 });

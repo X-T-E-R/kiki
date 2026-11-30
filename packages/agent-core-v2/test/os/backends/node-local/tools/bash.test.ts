@@ -1856,8 +1856,8 @@ describe('BashTool background mode', () => {
     defaultSteer.abort(new Error('new input'));
     const defaultQueuedResult = await defaultQueuedRun;
     expect(defaultQueuedResult.isError).toBe(false);
-    expect(String(defaultQueuedResult.output)).not.toContain('New input arrived before this command started');
-    expect(String(defaultQueuedResult.output)).toContain('New input ended this foreground wait');
+    expect(defaultQueuedResult.output).not.toContain('New input arrived before this command started');
+    expect(defaultQueuedResult.output).toContain('New input ended this foreground wait');
     if (defaultQueuedResult.isError !== true) {
       expect(defaultQueuedResult.allowsTurnEndWithSendMessage).toBeUndefined();
     }
@@ -2066,7 +2066,7 @@ describe('BashTool background mode', () => {
       : defaultExecution);
     expect(exec).toHaveBeenCalledTimes(1);
     expect(defaultResult.isError).toBeFalsy();
-    expect(String(defaultResult.output)).not.toContain('New input arrived before this command started');
+    expect(defaultResult.output).not.toContain('New input arrived before this command started');
     finish(0);
   });
 
@@ -2174,7 +2174,7 @@ describe('BashTool background mode', () => {
     });
   });
 
-  it('keeps task metadata independent when noisy foreground output is detached', async () => {
+  it('truncates noisy foreground output in the detach acknowledgement while keeping metadata and the full task log', async () => {
     const { proc, finish } = pendingProcess();
     const { runner } = createTestRunner(proc);
     const { service } = createFakeTaskService();
@@ -2189,9 +2189,11 @@ describe('BashTool background mode', () => {
       expect((proc.stdout as PassThrough).listenerCount('data')).toBeGreaterThanOrEqual(1);
     });
 
-    (proc.stdout as PassThrough).write(
-      Array.from({ length: 6000 }, (_, index) => `noisy output line ${String(index)}\n`).join(''),
-    );
+    const noisyOutput = Array.from(
+      { length: 6000 },
+      (_, index) => `noisy output line ${String(index)}\n`,
+    ).join('');
+    (proc.stdout as PassThrough).write(noisyOutput);
     service.detach(task.taskId);
     const result = await running;
 
@@ -2201,9 +2203,14 @@ describe('BashTool background mode', () => {
     expect(output).toContain(`task_id: ${task.taskId}`);
     expect(output).toContain('automatic_notification: true');
     expect(output).toContain('foreground_output:');
-    expect(output).toContain('noisy output line 0');
-    expect(output).toContain('noisy output line 5999');
-    expect(output).not.toContain('[...truncated]');
+    expect(output).toContain('noisy output line 0\n');
+    expect(output).not.toContain('noisy output line 5999\n');
+    expect(output).toContain(
+      `foreground output truncated: ${String(noisyOutput.length)} characters`,
+    );
+    expect(output).toContain('only the first 50000 are shown');
+    expect(output).toContain('The task is still running');
+    expect(output).toContain(`TaskOutput(task_id="${task.taskId}")`);
     expect(output.indexOf(`task_id: ${task.taskId}`)).toBeLessThan(
       output.indexOf('foreground_output:'),
     );
@@ -2213,6 +2220,68 @@ describe('BashTool background mode', () => {
       status: 'completed',
       detached: true,
     });
+    const fullOutput = await service.readOutput(task.taskId);
+    expect(fullOutput).toContain('noisy output line 0\n');
+    expect(fullOutput).toContain('noisy output line 5999\n');
+  });
+
+  it('leaves the detach acknowledgement untouched at exactly the delivery cap boundary', async () => {
+    const { proc, finish } = pendingProcess();
+    const { runner } = createTestRunner(proc);
+    const { service } = createFakeTaskService();
+    const tool = bashTool(runner, createTestEnv(), createTestCtx(), service);
+
+    const running = executeTool(tool, context({ command: 'edge', timeout: 60 }));
+    await vi.waitFor(() => {
+      expect(service.list(false)).toHaveLength(1);
+    });
+    const task = service.list(false)[0]!;
+    await vi.waitFor(() => {
+      expect((proc.stdout as PassThrough).listenerCount('data')).toBeGreaterThanOrEqual(1);
+    });
+
+    (proc.stdout as PassThrough).write('x'.repeat(50_000));
+    service.detach(task.taskId);
+    const result = await running;
+
+    expect(result).toMatchObject({ isError: false });
+    const output = result.output as string;
+    expect(output).toContain(`foreground_output:\n${'x'.repeat(50_000)}`);
+    expect(output.endsWith('x'.repeat(50_000))).toBe(true);
+    expect(output).not.toContain('foreground output truncated');
+
+    finish();
+    await expect(service.wait(task.taskId)).resolves.toMatchObject({ status: 'completed' });
+  });
+
+  it('omits the TaskOutput hint from the truncation notice when task tools are disabled', async () => {
+    const { proc, finish } = pendingProcess();
+    const { runner } = createTestRunner(proc);
+    const { service } = createFakeTaskService();
+    const tool = bashTool(runner, createTestEnv(), createTestCtx(), service, stubToolPolicy(() => false));
+
+    const running = executeTool(tool, context({ command: 'flood', timeout: 60 }));
+    await vi.waitFor(() => {
+      expect(service.list(false)).toHaveLength(1);
+    });
+    const task = service.list(false)[0]!;
+    await vi.waitFor(() => {
+      expect((proc.stdout as PassThrough).listenerCount('data')).toBeGreaterThanOrEqual(1);
+    });
+
+    (proc.stdout as PassThrough).write('y'.repeat(60_000));
+    service.detach(task.taskId);
+    const result = await running;
+
+    expect(result).toMatchObject({ isError: false });
+    const output = result.output as string;
+    expect(output).toContain('foreground output truncated: 60000 characters');
+    expect(output).toContain('only the first 50000 are shown');
+    expect(output).toContain('you will be automatically notified when it completes');
+    expect(output).not.toContain('TaskOutput');
+
+    finish();
+    await expect(service.wait(task.taskId)).resolves.toMatchObject({ status: 'completed' });
   });
 
   it('requires background tools to be enabled for background commands', async () => {
@@ -2839,7 +2908,7 @@ describe('orphan grandchild cleanup after early root exit (process-task.ts:122)'
 
     const resolved = tool.resolveExecution({ command: 'echo ok', timeout: 5 });
     const execution = isPromiseLike(resolved) ? await resolved : resolved;
-    if (execution.isError === true) throw new Error(String(execution.output));
+    if (execution.isError === true) throw new Error(typeof execution.output === 'string' ? execution.output : JSON.stringify(execution.output));
     const result = await execution.execute({
       turnId: 0,
       toolCallId: 'call_bash_late_spawn',

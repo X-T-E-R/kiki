@@ -192,7 +192,8 @@ describe('HostProcessService', () => {
 describe('HostProcessService Windows taskkill settlement', () => {
   let platform: NodeJS.Platform;
   let killer: EventEmitter & { kill: ReturnType<typeof vi.fn>; unref: ReturnType<typeof vi.fn> };
-  let root: EventEmitter;
+  let root: EventEmitter & { stdin: PassThrough; stdout: PassThrough; stderr: PassThrough };
+  let autoSpawn: boolean;
   let disposables: DisposableStore;
   let service: IHostProcessService;
   let commands: string[];
@@ -203,6 +204,7 @@ describe('HostProcessService Windows taskkill settlement', () => {
     Object.defineProperty(process, 'platform', { value: 'win32' });
     commands = [];
     spawnOptionsList = [];
+    autoSpawn = true;
     vi.doMock('node:child_process', async (importOriginal) => ({
       ...(await importOriginal<typeof import('node:child_process')>()),
       spawn: (command: string, args: readonly string[], options?: import('node:child_process').SpawnOptions) => {
@@ -215,7 +217,7 @@ describe('HostProcessService Windows taskkill settlement', () => {
         if (command === 'taskkill') killer = child;
         else {
           root = child;
-          queueMicrotask(() => child.emit('spawn'));
+          if (autoSpawn) queueMicrotask(() => child.emit('spawn'));
         }
         return child;
       },
@@ -331,6 +333,43 @@ describe('HostProcessService Windows taskkill settlement', () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it('keeps the child spawn error as cause and handles pipe errors until cleanup closes them', async () => {
+    autoSpawn = false;
+    const pending = service.spawn('fake-tool');
+    await vi.waitFor(() => { expect(root).toBeDefined(); });
+    const child = root;
+    const pipes = [child.stdin, child.stdout, child.stderr];
+    const pipeError = Object.assign(new Error('read ENOTCONN'), { code: 'ENOTCONN' });
+    const spawnError = Object.assign(new Error('spawn fake-tool ENOENT'), { code: 'ENOENT' });
+    for (const pipe of pipes) expect(() => pipe.emit('error', pipeError)).not.toThrow();
+    child.emit('error', spawnError);
+    for (const pipe of pipes) expect(() => pipe.emit('error', pipeError)).not.toThrow();
+    await expect(pending).rejects.toSatisfy((error: HostProcessError) => {
+      expect(error.code).toBe(HostProcessErrorCode.SpawnFailed);
+      expect(error.details).toMatchObject({ command: 'fake-tool', errno: 'ENOENT' });
+      expect(error.cause).toBe(spawnError);
+      return true;
+    });
+    await vi.runAllTimersAsync();
+    for (const pipe of pipes) {
+      expect(pipe.destroyed).toBe(true);
+      expect(pipe.listenerCount('error')).toBe(0);
+      expect(pipe.listenerCount('close')).toBe(0);
+    }
+    autoSpawn = true;
+    const next = await service.spawn('fake-tool');
+    await next.dispose();
+  });
+
+  it('hands successful pipes to the process without retaining startup listeners', async () => {
+    const proc = await service.spawn('fake-tool');
+    expect(root.stdin.listenerCount('error')).toBe(0);
+    expect(root.stdin.listenerCount('close')).toBe(0);
+    expect(root.stdout.listenerCount('error')).toBe(1);
+    expect(root.stderr.listenerCount('error')).toBe(1);
+    await proc.dispose();
   });
 });
 

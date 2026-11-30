@@ -46,9 +46,9 @@ export class SshHostFileSystem implements IHostFileSystem {
 
   constructor(private readonly connect: Connect) {}
 
-  readText(path: string, options?: { encoding?: BufferEncoding; errors?: 'strict' | 'replace' | 'ignore' }): Promise<string> {
+  readText(path: string, options?: { encoding?: BufferEncoding; errors?: 'strict' | 'replace' | 'ignore'; preserveBOM?: boolean }): Promise<string> {
     return withConnection(this.connect, async (ssh) => decodeTextWithErrors(
-      await ssh.readBytes(path), options?.encoding ?? 'utf-8', options?.errors ?? 'strict',
+      await ssh.readBytes(path), options?.encoding ?? 'utf-8', options?.errors ?? 'strict', options?.preserveBOM,
     ));
   }
 
@@ -153,7 +153,7 @@ async function probePosixRg(ssh: SSHKaos): Promise<string | undefined> {
     return match?.[1]?.trim();
   } finally {
     try {
-      proc.dispose();
+      void proc.dispose();
     } catch {}
   }
 }

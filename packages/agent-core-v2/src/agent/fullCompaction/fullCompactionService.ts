@@ -143,6 +143,7 @@ class CompactionPersistError extends Error {
 
 interface CompactionAttemptResult {
   readonly summary: string;
+  readonly summaryOutputTokens?: number;
   readonly usage: TokenUsage | null;
   readonly traceId?: string;
 }
@@ -1127,6 +1128,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
       const messages: Message[] = [...baseHistory, createUserMessage(finalInstruction)];
       const estimatedTokens = this.requestTokens(messages);
       try {
+        const thinkingEffort = this.profile.resolveModelContext().thinkingLevel;
         const result = await this.runSummaryRequest(messages, input.maxOutputSize, input.signal, {
           cacheInheritance: {
             mode: input.inheritanceMode,
@@ -1137,7 +1139,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
             coldFreezeKey: input.coldFreezeKey,
           },
         });
-        return collectSummary(result.finish, result.sawStreamToolCall);
+        return collectSummary(result.finish, thinkingEffort, result.sawStreamToolCall);
       } catch (error) {
         if (isAbortError(error) || input.signal.aborted) throw error;
         if (error instanceof CompactionToolOutputError) {
@@ -1322,6 +1324,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
         const relayReasons = selectionReasons(requestedStrategy, selectionSource, []);
         const result = await this.commitCompaction(active, {
           summary: relaySummary, contextSummary: relaySummary, compactedCount: compactCount, tokensBefore,
+          appendedInjectionCount: countAppendedInjections(this.context.get(), originalHistory.length),
           requestOverheadTokens: this.requestTokens([]), strategy: 'relay', shapeVersion: 1,
           reasonCodes: relayReasons,
         });
@@ -1365,6 +1368,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
         const relayReasons = selectionReasons(requestedStrategy, selectionSource, reasons);
         const result = await this.commitCompaction(active, {
           summary: relaySummary, contextSummary: relaySummary, compactedCount: compactCount, tokensBefore,
+          appendedInjectionCount: countAppendedInjections(this.context.get(), originalHistory.length),
           requestOverheadTokens: this.requestTokens([]), strategy: 'relay', shapeVersion: 1,
           reasonCodes: relayReasons,
         });
@@ -1423,6 +1427,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
         requestAttempts += 1;
 
         try {
+          thinkingEffort = this.profile.resolveModelContext().thinkingLevel;
           const result = await this.runSummaryRequest(messages, compactionMaxOutputSize, signal, {
             active,
             droppedCount,
@@ -1436,7 +1441,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
               coldFreezeKey,
             },
           });
-          attempt = collectSummary(result.finish, result.sawStreamToolCall);
+          attempt = collectSummary(result.finish, thinkingEffort, result.sawStreamToolCall);
           break;
         } catch (error) {
           if (isAbortError(error) || signal.aborted) throw error;
@@ -1541,7 +1546,8 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
           : withPreservedIndex(renderRelay({ ...relayInput, compactCount: targetCompactCount }));
         attemptedStrategy = 'relay';
         const result = await this.commitCompaction(active, { summary, contextSummary: summary, compactedCount: targetCompactCount,
-          tokensBefore, requestOverheadTokens: this.requestTokens([]), strategy: 'relay', shapeVersion: 1,
+          tokensBefore, appendedInjectionCount: countAppendedInjections(this.context.get(), originalHistory.length),
+          requestOverheadTokens: this.requestTokens([]), strategy: 'relay', shapeVersion: 1,
           reasonCodes: rescueReasons, fallbackFrom: 'summarize' });
         this.telemetry.track2('compaction_finished', { source: data.source, turn_id: active.originTurnId,
           tokens_before: result.tokensBefore, tokens_after: result.tokensAfter, duration_ms: Date.now() - startedAt,
@@ -1575,8 +1581,9 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
         contextSummary,
         compactedCount: compactCount,
         tokensBefore,
-        summaryOutputTokens: attempt.usage?.output,
-        summaryAddedTokens: attempt.usage === null ? undefined : Math.max(0,
+        appendedInjectionCount: countAppendedInjections(this.context.get(), originalHistory.length),
+        summaryOutputTokens: attempt.summaryOutputTokens,
+        summaryAddedTokens: attempt.summaryOutputTokens === undefined ? undefined : Math.max(0,
           this.tokenCounting.estimateText(contextSummary) - this.tokenCounting.estimateText(attempt.summary)),
         requestOverheadTokens: this.requestTokens([]),
         droppedCount: droppedCount === 0 ? undefined : droppedCount,
@@ -1690,7 +1697,11 @@ function findAPIStatusError(error: unknown): APIStatusError | undefined {
   return undefined;
 }
 
-function collectSummary(finish: AgentLLMRequestFinish, sawStreamToolCall = false): CompactionAttemptResult {
+function collectSummary(
+  finish: AgentLLMRequestFinish,
+  thinkingEffort: ProfileModelContext['thinkingLevel'],
+  sawStreamToolCall = false,
+): CompactionAttemptResult {
   if (
     sawStreamToolCall ||
     finish.message.toolCalls.length > 0 ||
@@ -1702,6 +1713,9 @@ function collectSummary(finish: AgentLLMRequestFinish, sawStreamToolCall = false
     throw new CompactionTruncatedError();
   }
 
+  const hasThinking =
+    thinkingEffort !== 'off' ||
+    finish.message.content.some((part) => part.type === 'think');
   const summary = finish.message.content
     .filter((part) => part.type === 'text')
     .map((part) => part.text)
@@ -1719,7 +1733,9 @@ function collectSummary(finish: AgentLLMRequestFinish, sawStreamToolCall = false
     );
   }
 
-  return { summary, usage: finish.usageKnown === false ? null : finish.usage, traceId: finish.traceId };
+  const usage = finish.usageKnown === false ? null : finish.usage;
+  const summaryOutputTokens = !hasThinking && usage !== null ? usage.output : undefined;
+  return { summary, summaryOutputTokens, usage, traceId: finish.traceId };
 }
 
 function buildBoundedCompactionInstruction(
@@ -1732,7 +1748,7 @@ function buildBoundedCompactionInstruction(
   if (tailStart === undefined) return baseInstruction;
   const firstText = tailStart.content.find((part) => part.type === 'text');
   const snippet = firstText?.type === 'text'
-    ? firstText.text.replace(/\s+/gu, ' ').trim().slice(0, 48)
+    ? firstText.text.replaceAll(/\s+/gu, ' ').trim().slice(0, 48)
     : '';
   const idPart = tailStart.id !== undefined ? `, id "${tailStart.id}"` : '';
   const snippetPart = snippet.length > 0 ? `, starting with "${snippet}"` : '';
@@ -1743,13 +1759,26 @@ function appendToolCallCorrection(instruction: string): string {
   return `${instruction}\n\nCorrection: Your previous compaction attempt invoked a tool, which is forbidden during compaction. Output the plain-text handoff summary directly without calling any tools.`;
 }
 
+function countAppendedInjections(
+  current: readonly ContextMessage[],
+  originalLength: number,
+): number | undefined {
+  let count = 0;
+  for (let index = originalLength; index < current.length; index++) {
+    if (current[index]?.origin?.kind === 'injection') count += 1;
+  }
+  return count > 0 ? count : undefined;
+}
+
 function historySafeToCompact(
   current: readonly ContextMessage[],
   original: readonly ContextMessage[],
 ): boolean {
   if (current.length < original.length) return false;
   if (!original.every((message, index) => message === current[index])) return false;
-  return current.slice(original.length).every(isRealUserInput);
+  return current
+    .slice(original.length)
+    .every((message) => isRealUserInput(message) || message.origin?.kind === 'injection');
 }
 
 function dropOldestMessageAndLeadingToolResults<T extends { readonly role: string }>(

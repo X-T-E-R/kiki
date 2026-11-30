@@ -520,7 +520,7 @@ export class AgentExternalHooksService extends Service implements IAgentExternal
     const origin = ctx.promptMessage.origin ?? USER_PROMPT_ORIGIN;
     if (origin.kind !== 'user') return false;
 
-    const signal = new AbortController().signal;
+    const signal = ctx.signal ?? new AbortController().signal;
     const input = ctx.promptMessage.content;
     const promptId = ctx.promptId ?? ctx.promptMessage.id;
     const userMessageId = ctx.userMessageId ?? ctx.promptMessage.id;

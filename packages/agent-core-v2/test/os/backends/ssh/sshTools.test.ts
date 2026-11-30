@@ -544,6 +544,20 @@ describe('SSH tools over a real ssh2 transport', () => {
     expect(await f.remote.fs.readText(path)).toBe('first\nsecond\n');
   });
 
+  it('preserves a UTF-8 BOM when editing over SSH', async () => {
+    const f = await fixture();
+    const path = '/home/tester/bom.ps1';
+    f.files.set(path, Buffer.from([0xef, 0xbb, 0xbf, 0x61, 0x0a, 0x62, 0x0a]));
+    const result = await execute(await f.tools.edit.resolveExecution({
+      host: 'dev',
+      path,
+      old_string: 'b',
+      new_string: 'c',
+    }));
+    expect(result.isError).not.toBe(true);
+    expect(f.files.get(path)).toEqual(Buffer.from([0xef, 0xbb, 0xbf, 0x61, 0x0a, 0x63, 0x0a]));
+  });
+
   it.each([true, false])('reads a negative-offset tail with absolute lines, using remote count=%s', async (remoteCount) => {
     const f = await fixture();
     const path = '/home/tester/tail.txt';
@@ -861,7 +875,7 @@ describe('SSH tools over a real ssh2 transport', () => {
       f.remote.fs.createExclusive('/home/tester/race-exclusive.txt', Buffer.from('one')),
       f.remote.fs.createExclusive('/home/tester/race-exclusive.txt', Buffer.from('two')),
     ]);
-    expect([firstRace, secondRace].sort()).toEqual([false, true]);
+    expect([firstRace, secondRace].toSorted()).toEqual([false, true]);
     expect(filesText(f.files.get('/home/tester/race-exclusive.txt'))).toMatch(/^(?:one|two)$/);
     expect((await f.remote.fs.readdir('/home/tester')).map((entry) => entry.name)).toContain('test.txt');
     await f.manager.disconnect('dev');

@@ -757,7 +757,18 @@ export class BashTool implements IBashTool {
       this.nextStepLines(scenario);
 
     const foregroundResult = builder.ok('');
-    const foregroundOutput = foregroundResult.output.length > 0 ? foregroundResult.output : '';
+    const retainedOutput = foregroundResult.output.length > 0 ? foregroundResult.output : '';
+    const foregroundOutput = sliceUtf16(retainedOutput, 0, DEFAULT_TOOL_RESULT_MAX_CHARS);
+    let truncationNotice = '';
+    if (foregroundOutput.length < retainedOutput.length) {
+      const fullOutputHint = this.allowBackground()
+        ? `use TaskOutput(task_id="${taskId}") to read the full output, including output produced after this message`
+        : 'you will be automatically notified when it completes';
+      truncationNotice =
+        `\n[foreground output truncated: ${String(builder.totalChars)} characters were produced ` +
+        `before this task moved to the background; only the first ${String(foregroundOutput.length)} are shown. ` +
+        `The task is still running and its output keeps growing — ${fullOutputHint}.]`;
+    }
     const result: ExecutableToolResult & {
       readonly brief: string;
     } = {
@@ -766,7 +777,7 @@ export class BashTool implements IBashTool {
       output:
         foregroundOutput.length === 0
           ? metadata
-          : `${metadata}\n\nforeground_output:\n${foregroundOutput}`,
+          : `${metadata}\n\nforeground_output:\n${foregroundOutput}${truncationNotice}`,
       brief: labels.brief,
     };
     return result;

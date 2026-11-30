@@ -70,6 +70,7 @@ const contextCompactionBaseShape = {
   summaryOutputTokens: z.number().optional(),
   keptUserMessageCount: z.number().optional(),
   keptHeadUserMessageCount: z.number().optional(),
+  appendedInjectionCount: z.number().optional(),
   droppedCount: z.number().optional(),
   legacyTail: z.boolean().optional(),
   strategy: z.enum(['summarize', 'relay']).optional(),

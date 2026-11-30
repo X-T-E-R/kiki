@@ -726,9 +726,11 @@ export class GoogleGenAIStreamedMessage implements StreamedMessage {
         sanitizeTokenCount(usageMetadata['cachedContentTokenCount']),
         promptTokenCount,
       );
+      const candidatesTokenCount = sanitizeTokenCount(usageMetadata['candidatesTokenCount']);
+      const thoughtsTokenCount = sanitizeTokenCount(usageMetadata['thoughtsTokenCount']);
       this._hopUsage = {
         inputOther: promptTokenCount - cachedContentTokenCount,
-        output: sanitizeTokenCount(usageMetadata['candidatesTokenCount']),
+        output: candidatesTokenCount + thoughtsTokenCount,
         inputCacheRead: cachedContentTokenCount,
         inputCacheCreation: 0,
       };

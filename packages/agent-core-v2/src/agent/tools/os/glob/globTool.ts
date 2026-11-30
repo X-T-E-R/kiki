@@ -1,4 +1,4 @@
-import { normalize, resolve } from 'pathe';
+import { dirname, normalize, relative, resolve } from 'pathe';
 import { runCpuTask } from '#/app/cpuWorker/runtime';
 import type { WorkspacePathIndex } from '#/os/backends/node-local/workspacePathIndex';
 
@@ -235,11 +235,14 @@ export class GlobTool implements IGlobTool {
             if (processService instanceof SshHostProcessService) {
               rgPath = 'rg';
             } else {
-              const resolution = await ensureRgPath(createRgProbe(processService, flightSignal), {
-                signal: flightSignal,
-                allowCachedFallback: true,
-                ...this.rgShareOptions(),
-              });
+              const resolution = await ensureRgPath(
+                createRgProbe(processService, flightSignal, globSearchCwd(workspace.workspaceDir, env.pathClass)),
+                {
+                  signal: flightSignal,
+                  allowCachedFallback: true,
+                  ...this.rgShareOptions(),
+                },
+              );
               rgPath = resolution.path;
               if (resolution.source !== 'system-path') {
                 this.telemetry.track2('glob_tool_rg_fallback', {
@@ -256,9 +259,10 @@ export class GlobTool implements IGlobTool {
             return { isError: true, output: rgUnavailableMessage(error) };
           }
 
+          const searchCwd = globSearchCwd(searchRoot, env.pathClass);
           let run;
           try {
-            run = await runRgOnce(processService, buildRgArgs(rgPath, args, false, env.pathClass === 'win32'), flightSignal, { cwd: searchRoot });
+            run = await runRgOnce(processService, buildRgArgs(rgPath, args, false, env.pathClass === 'win32', searchRoot, searchCwd), flightSignal, { cwd: searchCwd });
           } catch (error) {
             return { isError: true, output: formatRgSpawnError(error) };
           }
@@ -268,7 +272,7 @@ export class GlobTool implements IGlobTool {
 
           if (shouldRetryRipgrepEagain(run)) {
             try {
-              run = await runRgOnce(processService, buildRgArgs(rgPath, args, true, env.pathClass === 'win32'), flightSignal, { cwd: searchRoot });
+              run = await runRgOnce(processService, buildRgArgs(rgPath, args, true, env.pathClass === 'win32', searchRoot, searchCwd), flightSignal, { cwd: searchCwd });
             } catch (error) {
               return { isError: true, output: formatRgSpawnError(error) };
             }
@@ -302,8 +306,8 @@ export class GlobTool implements IGlobTool {
             const trimmed = entry.startsWith('./') || entry.startsWith('.\\') ? entry.slice(2) : entry;
             if (
               trimmed.length > 0 &&
-              trimmed.charCodeAt(0) !== 47 &&
-              trimmed.charCodeAt(0) !== 92 &&
+              trimmed.codePointAt(0) !== 47 &&
+              trimmed.codePointAt(0) !== 92 &&
               !trimmed.includes(':') &&
               !trimmed.includes('..')
             ) {
@@ -531,12 +535,12 @@ registerAgentToolService(IGlobTool, GlobTool, {
   requiredRuntimeCapabilities: ['fs', 'process'],
 });
 
-function createRgProbe(processService: IHostProcessService, signal?: AbortSignal): RgProbe {
+function createRgProbe(processService: IHostProcessService, signal?: AbortSignal, cwd?: string): RgProbe {
   return {
     exec: async (args) => {
       const [command, ...rest] = args;
       if (command === undefined) return { exitCode: -1 };
-      const proc = await processService.spawn(command, rest, { signal });
+      const proc = await processService.spawn(command, rest, cwd === undefined ? { signal } : { signal, cwd });
       const onAbort = (): void => {
         void proc.kill('SIGTERM').catch(() => undefined);
       };
@@ -565,21 +569,47 @@ function createRgProbe(processService: IHostProcessService, signal?: AbortSignal
   };
 }
 
-function buildRgArgs(rgPath: string, args: GlobInput, singleThreaded = false, insensitive = false): string[] {
+function globSearchCwd(searchRoot: string, pathClass: PathClass): string {
+  let cwd = searchRoot;
+  while (pathClass === 'win32' && cwd.length >= 260) {
+    const parent = dirname(cwd);
+    if (parent === cwd) break;
+    cwd = parent;
+  }
+  return cwd;
+}
+
+function buildRgArgs(
+  rgPath: string,
+  args: GlobInput,
+  singleThreaded = false,
+  insensitive = false,
+  searchRoot = '.',
+  cwd = searchRoot,
+): string[] {
+  const prefix = relative(cwd, searchRoot).replaceAll(/[\\*?[\]{}!]/g, '\\$&');
+  const searchGlob = (globPattern: string): string => {
+    if (cwd === searchRoot) return globPattern;
+    const negative = globPattern.startsWith('!');
+    const body = negative ? globPattern.slice(1) : globPattern;
+    if (body.length === 0) return globPattern;
+    const anchored = body.startsWith('/') || body.replace(/\/$/, '').includes('/');
+    return `${negative ? '!' : ''}${prefix}/${anchored ? body.replace(/^\//, '') : `**/${body}`}`;
+  };
   const cmd: string[] = [rgPath];
   if (singleThreaded) cmd.push('-j', '1');
   cmd.push('--files', '--hidden', '--sortr=modified');
   const pattern = args.pattern.replace(/^\//, '');
-  if (!/\{[^}]*\//u.test(pattern) && !pattern.includes('**') && (pattern === '*' || pattern.includes('/'))) {
+  if (!pattern.startsWith('!') && !/\{[^}]*\//u.test(pattern) && !pattern.includes('**') && (pattern === '*' || pattern.includes('/'))) {
     cmd.push('--max-depth', String(pattern.split('/').length));
   }
   for (const dir of VCS_DIRECTORIES_TO_EXCLUDE) {
-    cmd.push('--glob', `!${dir}`);
+    cmd.push('--glob', searchGlob(`!${dir}`));
   }
   if (insensitive) cmd.push('--glob-case-insensitive');
-  cmd.push('--glob', pattern);
+  cmd.push('--glob', searchGlob(args.pattern));
   if (args.include_ignored) cmd.push('--no-ignore');
-  cmd.push('.');
+  cmd.push(cwd === searchRoot ? '.' : searchRoot);
   return cmd;
 }
 

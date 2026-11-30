@@ -14,7 +14,7 @@ import {
   isFullyUndoable,
   readContextCompactedCount,
 } from './contextOps';
-import { createLoopEventFold, findProviderMessageRevision, type LoopRecordedEvent } from './loopEventFold';
+import { createLoopEventFold, findProviderMessageRevision } from './loopEventFold';
 import type { ContextMessage, ContextMessageSource } from './types';
 
 export interface ContextTranscript {
@@ -142,8 +142,11 @@ export function createContextTranscriptReducer(): ContextTranscriptReducer {
       record,
     );
     const compactedCount = readContextCompactedCount(record);
+    const nextMessageSet = new Set(nextMessages);
     for (const entry of previous.slice(compactedCount)) {
-      if (entry.message.origin?.kind === 'injection') removeEntry(transcript, entry);
+      if (entry.message.origin?.kind === 'injection' && !nextMessageSet.has(entry.message)) {
+        removeEntry(transcript, entry);
+      }
     }
     const summaryEntry: MutableEntry = {
       message: {

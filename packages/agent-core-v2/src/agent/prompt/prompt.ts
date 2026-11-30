@@ -17,6 +17,7 @@ export interface PromptSubmitContext {
   readonly messages?: readonly ContextMessage[];
   readonly isSteer: boolean;
   readonly appendMessage?: (message: ContextMessage) => void;
+  readonly signal?: AbortSignal;
   block: boolean;
 }
 
