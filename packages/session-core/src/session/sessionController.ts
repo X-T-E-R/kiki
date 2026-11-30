@@ -1341,7 +1341,7 @@ export class SessionController {
       const snapshot = await this.readSnapshot();
       if (this.closed || this.isSuspended || attachment !== this.viewAttachment) return;
       if (this.shell.cursor.epoch !== undefined && snapshot.epoch !== this.shell.cursor.epoch) {
-        void this.resync();
+        void this.resync({ prefetchedSnapshot: snapshot });
         return;
       }
       this.setSessionView(setResyncing(this.applyTranscriptShellSnapshot(snapshot), this.resyncInFlight), false);
@@ -2417,7 +2417,7 @@ export class SessionController {
   /** Refresh the session shell and subscription. Transcript baselines received
    * during the read retain their readiness, grade and resume cursor together;
    * a rewrite retains only baselines from a new transcript epoch. */
-  async resync(options: { rewrite?: boolean } = {}): Promise<void> {
+  async resync(options: { rewrite?: boolean; prefetchedSnapshot?: SessionSnapshotResponse } = {}): Promise<void> {
     if (this.closed || this.isSuspended) return;
     this.finishBootstrapOpening();
     const rewrite = options.rewrite === true;
@@ -2440,7 +2440,7 @@ export class SessionController {
     const baselineAtStart = new Map([...this.timelines.values()].map(({ agentId, baselineSerial }) => [agentId, baselineSerial]));
     const cursorsAtStart = rewrite ? new Map([...this.timelines.values()].map(({ agentId, cursor }) => [agentId, cursor])) : undefined;
     try {
-      const snapshot = await this.readSnapshot();
+      const snapshot = options.prefetchedSnapshot ?? await this.readSnapshot();
       if (this.closed || attachment !== this.viewAttachment) return;
       for (const { agentId } of this.storeTimelines) this.bumpHistoryGeneration(agentId);
       this.catchupReplay.clear();

@@ -894,6 +894,13 @@ export function useAgentWorkspaceCore(
         onRetry: failed ? () => modelSwitchFlow.noticeActions.retry?.(setting.input.operationId) : undefined,
       };
     }
+    if (modelSwitchFlow.pendingSetting !== undefined) {
+      return {
+        model: modelSwitchFlow.pendingSetting.model,
+        thinking: modelSwitchFlow.pendingSetting.thinking,
+        state: (execution.busy ? 'next_step' : 'applying') as 'next_step' | 'applying',
+      };
+    }
     if (execution.externalBindingSetting !== undefined) {
       return {
         ...execution.externalBindingSetting,
@@ -901,7 +908,7 @@ export function useAgentWorkspaceCore(
       };
     }
     return undefined;
-  }, [modelSwitches.setting, execution.busy, execution.externalBindingSetting, modelSwitchFlow.noticeActions]);
+  }, [modelSwitches.setting, modelSwitchFlow.pendingSetting, execution.busy, execution.externalBindingSetting, modelSwitchFlow.noticeActions]);
 
   const modelSwitchError = useMemo(
     () =>

@@ -7,7 +7,7 @@
  */
 
 import { randomUuid } from '@kiki/session-core/util';
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 
 import {
@@ -100,10 +100,16 @@ export interface UseModelSwitchFlowInput {
   readonly onChangeDialog?: (dialog: ModelSwitchDialogState | undefined) => void;
 }
 
+export interface OptimisticBindingSetting {
+  readonly model: string;
+  readonly thinking?: string | null;
+}
+
 export interface UseModelSwitchFlowResult {
   readonly dialog: ModelSwitchDialogState | undefined;
   readonly setDialog: (dialog: ModelSwitchDialogState | undefined) => void;
   readonly dialogEffort: ModelSwitchDialogEffort | undefined;
+  readonly pendingSetting: OptimisticBindingSetting | undefined;
   readonly submitting: boolean;
   readonly submit: (choice: ModelSwitchSubmitChoice) => Promise<void>;
   readonly open: (toModel: string, explicitMode?: ModelSwitchMode) => Promise<void>;
@@ -156,6 +162,52 @@ export function useModelSwitchFlow({
 
   const [submitting, setSubmitting] = useState(false);
   const [pendingOperationId, setPendingOperationId] = useState<string | undefined>(undefined);
+  const [pendingSettingState, setPendingSettingState] = useState<
+    (OptimisticBindingSetting & {
+      readonly seq: number;
+      readonly settled: boolean;
+      readonly previousThinking: string | undefined;
+    }) | undefined
+  >(undefined);
+  const pendingSeqRef = useRef(0);
+
+  useEffect(() => {
+    pendingSeqRef.current += 1;
+    setPendingSettingState(undefined);
+  }, [agentId, sessionId]);
+
+  useEffect(() => {
+    if (pendingSettingState === undefined || !pendingSettingState.settled) return;
+    if (modelSwitches.setting !== undefined || modelSwitches.active !== undefined) {
+      setPendingSettingState(undefined);
+      return;
+    }
+    const modelMatched = currentModel === pendingSettingState.model;
+    const thinkingMatched =
+      pendingSettingState.thinking === undefined
+        ? true
+        : pendingSettingState.thinking === null
+          ? carriedThinking !== pendingSettingState.previousThinking
+          : carriedThinking === pendingSettingState.thinking;
+    if (modelMatched && thinkingMatched) {
+      setPendingSettingState(undefined);
+      return;
+    }
+    const timeoutMs = modelMatched && pendingSettingState.thinking === null ? 250 : 2_500;
+    const seq = pendingSettingState.seq;
+    const timer = window.setTimeout(() => {
+      setPendingSettingState((current) => (current?.seq === seq ? undefined : current));
+    }, timeoutMs);
+    return () => { window.clearTimeout(timer); };
+  }, [carriedThinking, currentModel, modelSwitches.active, modelSwitches.setting, pendingSettingState]);
+
+  const pendingSetting = useMemo<OptimisticBindingSetting | undefined>(
+    () =>
+      pendingSettingState === undefined
+        ? undefined
+        : { model: pendingSettingState.model, thinking: pendingSettingState.thinking },
+    [pendingSettingState],
+  );
 
   const resolveTargetSwitchEffort = useCallback(
     (toModel: string, carried: string | undefined): ModelSwitchDialogEffort => {
@@ -198,7 +250,9 @@ export function useModelSwitchFlow({
   const submit = useCallback(
     async (choice: ModelSwitchSubmitChoice) => {
       setSubmitting(true);
+      let optimisticSeq: number | undefined;
       try {
+        let receipt: ModelSwitchReceipt;
         if (choice.editingOperationId !== undefined) {
           const existing = modelSwitches.switches.find(
             (entry) => entry.input.operationId === choice.editingOperationId,
@@ -209,7 +263,7 @@ export function useModelSwitchFlow({
               : existing !== undefined && existing !== null
                 ? null
                 : existing;
-          const receipt = await client.updateAgentModelSwitch(
+          receipt = await client.updateAgentModelSwitch(
             sessionId,
             agentId,
             {
@@ -231,7 +285,18 @@ export function useModelSwitchFlow({
               : choice.toModel === choice.fromModel && carriedThinking !== undefined
                 ? null
                 : undefined;
-          const receipt = await client.switchAgentModel(sessionId, agentId, {
+          if (choice.mode === 'direct') {
+            const seq = ++pendingSeqRef.current;
+            optimisticSeq = seq;
+            setPendingSettingState({
+              model: choice.toModel,
+              thinking: nextThinking,
+              seq,
+              settled: false,
+              previousThinking: carriedThinking,
+            });
+          }
+          receipt = await client.switchAgentModel(sessionId, agentId, {
             operationId: randomUuid(),
             model: choice.toModel,
             mode: choice.mode,
@@ -243,9 +308,24 @@ export function useModelSwitchFlow({
             throw new Error(receipt.error?.message ?? t('modelSwitch.listFailed'));
           }
         }
-        modelSwitches.refresh();
+        const needsListReconcile =
+          receipt.state !== 'completed'
+          || modelSwitches.error !== undefined
+          || modelSwitches.setting !== undefined
+          || modelSwitches.active !== undefined;
+        if (needsListReconcile) {
+          modelSwitches.refresh();
+        }
+        if (optimisticSeq !== undefined) {
+          const seq = optimisticSeq;
+          setPendingSettingState((current) => (current?.seq === seq ? { ...current, settled: true } : current));
+        }
         setDialog(undefined);
       } catch (error) {
+        if (optimisticSeq !== undefined) {
+          const seq = optimisticSeq;
+          setPendingSettingState((current) => (current?.seq === seq ? undefined : current));
+        }
         pushToast({
           tone: 'error',
           text: t(
@@ -306,20 +386,38 @@ export function useModelSwitchFlow({
 
   const applyEffortSetting = useCallback(
     async (model: string, effort: string | undefined): Promise<boolean> => {
+      const nextThinking = effort === '' ? null : effort ?? null;
+      const seq = ++pendingSeqRef.current;
+      setPendingSettingState({
+        model,
+        thinking: nextThinking,
+        seq,
+        settled: false,
+        previousThinking: carriedThinking,
+      });
       try {
         const receipt = await client.switchAgentModel(sessionId, agentId, {
           operationId: randomUuid(),
           model,
-          thinking: effort === '' ? null : effort ?? null,
+          thinking: nextThinking,
           mode: 'direct',
           intent: 'setting',
         });
         if (receipt.state === 'failed') {
           throw new Error(receipt.error?.message ?? t('modelSwitch.listFailed'));
         }
-        modelSwitches.refresh();
+        const needsListReconcile =
+          receipt.state !== 'completed'
+          || modelSwitches.error !== undefined
+          || modelSwitches.setting !== undefined
+          || modelSwitches.active !== undefined;
+        if (needsListReconcile) {
+          modelSwitches.refresh();
+        }
+        setPendingSettingState((current) => (current?.seq === seq ? { ...current, settled: true } : current));
         return true;
       } catch (error) {
+        setPendingSettingState((current) => (current?.seq === seq ? undefined : current));
         pushToast({
           tone: 'error',
           text: t('subagent.effortChangeFailed', {
@@ -329,7 +427,7 @@ export function useModelSwitchFlow({
         return false;
       }
     },
-    [agentId, client, modelSwitches, sessionId, t],
+    [agentId, carriedThinking, client, modelSwitches, sessionId, t],
   );
 
   const runModelSwitchAction = useCallback(
@@ -414,6 +512,7 @@ export function useModelSwitchFlow({
     dialog,
     setDialog,
     dialogEffort,
+    pendingSetting,
     submitting,
     submit,
     open,

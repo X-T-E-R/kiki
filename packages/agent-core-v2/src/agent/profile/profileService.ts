@@ -45,7 +45,7 @@ import { applyFileCallerCeiling, freezeBoundProfile, freezePromptInputs, validPr
 import { assertResearchExecutor, RESEARCH_READONLY_TOOLS } from './executionRestriction';
 import { assertNativeToolOverride, effectiveToolBinding, mergeToolBindingOverride } from './toolBinding';
 import { Disposable } from '#/_base/di/lifecycle';
-import { ISessionMetadata } from '#/session/sessionMetadata/sessionMetadata';
+import { ISessionMetadata, type AgentMeta } from '#/session/sessionMetadata/sessionMetadata';
 import { ref, type LiveRef } from '#/_base/di/instantiation';
 import { ILogService } from '#/_base/log/log';
 import { timeRestorePhase } from '#/session/agentLifecycle/restoreTiming';
@@ -348,6 +348,11 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
   private pluginBlockRefresh: Set<string> | 'all' = new Set();
   private systemPromptRefreshTail: Promise<void> = Promise.resolve();
   private promptLayoutMigrationPending = false;
+  private activeMetadataMerge: {
+    readonly merge: (current: AgentMeta) => Partial<AgentMeta>;
+    synced: boolean;
+    found: boolean;
+  } | undefined;
 
   constructor(
     @IEventDispatcher private readonly dispatcher: IEventDispatcher,
@@ -1331,19 +1336,44 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     await this.syncBindingMetadata();
   }
 
+  async runWithBindingMetadataMerge(
+    merge: (current: AgentMeta) => Partial<AgentMeta>,
+    run: () => Promise<void>,
+  ): Promise<{ readonly synced: boolean; readonly found: boolean }> {
+    const previous = this.activeMetadataMerge;
+    const scope = { merge, synced: false, found: false };
+    this.activeMetadataMerge = scope;
+    try {
+      await run();
+      return { synced: scope.synced, found: scope.found };
+    } finally {
+      this.activeMetadataMerge = previous;
+    }
+  }
+
   async syncBindingMetadata(): Promise<void> {
     await this.restoreCommittedPromptProjections();
     const binding = this.data();
     const executor = binding.executorId ?? 'native';
     const parentSteering = this.getParentSteering() ?? null;
-    await this.metadata.updateAgent(this.agentScope.agentId, (current) => ({
-      ...current, endpoint: binding.endpoint, execution: binding.execution, personaId: binding.personaId, model: binding.modelAlias, thinkingEffort: binding.thinkingLevel,
-      thinkingEffortExplicit: binding.thinkingEffortExplicit, parentSteering,
-      executor, executorProtocol: binding.executorProtocol,
-      negotiated: (current.executor ?? 'native') === executor ? current.negotiated : undefined,
-      executorAuth: current.executorAuth?.binding_fingerprint === agentExecutorBindingFingerprint(binding) ? current.executorAuth : undefined,
-      allowKikiSubagents: binding.allowKikiSubagents,
-    }));
+    const mergeScope = this.activeMetadataMerge;
+    let found = false;
+    await this.metadata.updateAgent(this.agentScope.agentId, (current) => {
+      found = true;
+      const next: AgentMeta = {
+        ...current, endpoint: binding.endpoint, execution: binding.execution, personaId: binding.personaId, model: binding.modelAlias, thinkingEffort: binding.thinkingLevel,
+        thinkingEffortExplicit: binding.thinkingEffortExplicit, parentSteering,
+        executor, executorProtocol: binding.executorProtocol,
+        negotiated: (current.executor ?? 'native') === executor ? current.negotiated : undefined,
+        executorAuth: current.executorAuth?.binding_fingerprint === agentExecutorBindingFingerprint(binding) ? current.executorAuth : undefined,
+        allowKikiSubagents: binding.allowKikiSubagents,
+      };
+      return mergeScope === undefined ? next : { ...next, ...mergeScope.merge(next) };
+    });
+    if (mergeScope !== undefined) {
+      mergeScope.synced = true;
+      mergeScope.found = found;
+    }
   }
 
   private async restoreCommittedPromptProjections(): Promise<void> {
@@ -2049,24 +2079,29 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     const oldCognition = this.cognitionBinding;
     const oldCognitionRevision = this.cognitionRevision;
     let nextCognitionRevision = oldCognitionRevision;
-    if (base !== undefined) {
-      try {
-        const assembled = await this.assembleModelSwitchPrompt(model, base, recipe, this.asResolvedRoleProfile(currentRoleProfile));
-        config.systemPrompt = assembled.text;
-        config.environmentDisclosure = assembled.environment;
-        config.promptBase = assembled.promptBase;
-        config.renderGeneration = previous.renderGeneration + 1;
-        nextFields = assembled.promptFields;
-        nextDiagnostics = assembled.promptBase.promptDiagnostics;
-        nextCognition = this.cognitionBinding;
-        nextCognitionRevision = this.cognitionRevision;
-      } finally {
-        this.cognitionBinding = oldCognition;
-        this.cognitionRevision = oldCognitionRevision;
+    const needsPromptAssembly = model !== previous.modelAlias
+      || previous.boundProfile?.promptContextPending === true
+      || previous.systemPrompt.length === 0;
+    if (needsPromptAssembly) {
+      if (base !== undefined) {
+        try {
+          const assembled = await this.assembleModelSwitchPrompt(model, base, recipe, this.asResolvedRoleProfile(currentRoleProfile));
+          config.systemPrompt = assembled.text;
+          config.environmentDisclosure = assembled.environment;
+          config.promptBase = assembled.promptBase;
+          config.renderGeneration = previous.renderGeneration + 1;
+          nextFields = assembled.promptFields;
+          nextDiagnostics = assembled.promptBase.promptDiagnostics;
+          nextCognition = this.cognitionBinding;
+          nextCognitionRevision = this.cognitionRevision;
+        } finally {
+          this.cognitionBinding = oldCognition;
+          this.cognitionRevision = oldCognitionRevision;
+        }
+      } else if (this.declaresCognitionOverlay(previous.modelAlias) || this.declaresCognitionOverlay(model)
+        || this.declaresModelProfilePrompt(previous.modelAlias, currentRoleProfile) || this.declaresModelProfilePrompt(model, currentRoleProfile)) {
+        throw new Error2(ErrorCodes.CONFIG_INVALID, 'The saved prompt base is unavailable; model switching cannot reconstruct its prompt.');
       }
-    } else if (this.declaresCognitionOverlay(previous.modelAlias) || this.declaresCognitionOverlay(model)
-      || this.declaresModelProfilePrompt(previous.modelAlias, currentRoleProfile) || this.declaresModelProfilePrompt(model, currentRoleProfile)) {
-      throw new Error2(ErrorCodes.CONFIG_INVALID, 'The saved prompt base is unavailable; model switching cannot reconstruct its prompt.');
     }
     const assertConstraints = () => {
       if (this.delegationPosition !== 'main') assertSubagentModelNotDenied(this.config, model, this.models);
@@ -2867,7 +2902,17 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
   ) {
     const profile = roleProfile ?? this.resolveActiveProfile();
     if (profile === undefined) throw new Error2(ErrorCodes.CONFIG_INVALID, 'The saved role cannot be resolved for model switching.');
-    const context = await this.buildSystemPromptContext(profile, undefined, this.currentPersona ?? null);
+    const dynamic = this.states.get(dynamicPromptKey);
+    const context = dynamic?.enabled === true
+      && (profile.executor ?? 'native') === 'native'
+      && this.profileState.boundProfile?.promptContextPending !== true
+      && !this.promptLayoutMigrationPending
+      ? stablePromptContext({
+        ...dynamic.context,
+        skillActive: this.isToolActiveForProfile(profile, 'Skill'),
+        persona: this.currentPersona === undefined ? '' : PERSONA_PROMPT_MARKER,
+      })
+      : await this.buildSystemPromptContext(profile, undefined, this.currentPersona ?? null);
     const diagnostics = this.boundPromptDiagnostics;
     try {
       return await this.assembleBoundSystemPrompt(profile, context, alias, { ...base, inputs: undefined }, this.currentPersona, this.profileState.roomPrompt, recipe ?? null);

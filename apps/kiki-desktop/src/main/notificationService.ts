@@ -182,7 +182,6 @@ export class NotificationService extends EventEmitter {
 
     handle.on('click', () => {
       this.active.delete(tracked);
-      void this.deps.onActivateWindow();
       if (options.route !== undefined && options.route.trim() !== '') {
         const intent: NotificationNavigationIntent = {
           route: options.route,
@@ -191,9 +190,11 @@ export class NotificationService extends EventEmitter {
           navigationId: String(this.nextNavigationSeq++),
         };
         this.pendingIntent = intent;
-        this.schedulePersist();
         this.emit('click', intent);
+        void this.deps.onActivateWindow();
+        this.schedulePersist();
       } else {
+        void this.deps.onActivateWindow();
         this.schedulePersist();
       }
     });

@@ -6872,3 +6872,18 @@ it('polls durable restoring admission on a cold-opened session, adopts the user 
   }
 });
 
+it('reuses the already-fetched snapshot when refreshShell detects an epoch mismatch on resume', async () => {
+  const { controller, client } = await openController();
+  try {
+    expect(client.snapshot).toHaveBeenCalledTimes(1);
+    controller.suspend();
+    client.snapshot.mockClear();
+    client.snapshot.mockResolvedValueOnce(snapshot({ epoch: 'epoch-2', as_of_seq: 25 }));
+    await controller.resume();
+    expect(client.snapshot).toHaveBeenCalledTimes(1);
+    expect(controller.getState().cursor).toEqual({ seq: 25, epoch: 'epoch-2' });
+  } finally {
+    controller.close();
+  }
+});
+

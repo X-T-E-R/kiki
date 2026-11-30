@@ -37,6 +37,7 @@ import { IAppendLogStore } from '@kiki/agent-core-v2/persistence/interface/appen
 import { IHostFileSystem } from '@kiki/agent-core-v2/os/interface/hostFileSystem';
 import { readPersistedPlan } from '@kiki/agent-core-v2/features/plan/planRead';
 import { IFileSystemStorageService } from '@kiki/agent-core-v2/persistence/interface/storage';
+import { ICpuWorkerService } from '@kiki/agent-core-v2/app/cpuWorker/cpuWorkerService';
 import { PersistedModelSwitchReader, ModelSwitchQueuePreparingError } from '@kiki/agent-core-v2/agent/prompt/modelSwitchQueueRead';
 import {
   readPersistedSessionMcpCapabilities,
@@ -538,14 +539,21 @@ export function createMemoryDispatcher(root: ScopeLike): MemoryDispatcher {
           const summary = await root.accessor.get(ISessionIndex).get(scope.sessionId);
           if (summary === undefined) throw new RPCError(NOT_FOUND, `session not found: ${scope.sessionId}`);
           const sessionScope = `sessions/${summary.workspaceId}/${scope.sessionId}`;
-          const metadata = await root.accessor.get(IAtomicDocumentStore).get<SessionMeta>(sessionScope, 'state.json');
-          if (!/^[a-zA-Z0-9_-]+$/.test(scope.agentId) ||
-            (scope.agentId !== 'main' && !Object.hasOwn(metadata?.agents ?? {}, scope.agentId))) {
+          if (!/^[a-zA-Z0-9_-]+$/.test(scope.agentId)) {
             throw new RPCError(NOT_FOUND, `agent not found: ${scope.agentId}`);
           }
+          if (scope.agentId !== 'main') {
+            const metadata = await root.accessor.get(IAtomicDocumentStore).get<SessionMeta>(sessionScope, 'state.json');
+            if (!Object.hasOwn(metadata?.agents ?? {}, scope.agentId)) {
+              throw new RPCError(NOT_FOUND, `agent not found: ${scope.agentId}`);
+            }
+          }
+          let cpuWorkers: ICpuWorkerService | undefined;
+          try { cpuWorkers = root.accessor.get(ICpuWorkerService); } catch { cpuWorkers = undefined; }
           modelSwitchReader ??= new PersistedModelSwitchReader({
             docs: root.accessor.get(IAtomicDocumentStore), storage: root.accessor.get(IFileSystemStorageService),
             files: root.accessor.get(IHostFileSystem),
+            workers: cpuWorkers,
           });
           try {
             const observe = (args[0] as { observe?: boolean } | undefined)?.observe === true;

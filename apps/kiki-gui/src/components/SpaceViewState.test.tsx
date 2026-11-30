@@ -361,4 +361,36 @@ describe('space view route validation', () => {
     expect(mounted).toHaveBeenCalledOnce();
     expect(readLastSessionId()).toBeUndefined();
   });
+
+  it('mounts freshly verified kikiNav.verifiedSession without duplicate getSession and re-validates on revisit', async () => {
+    queryClient.setQueryData(['space-view-target', 'local', 'session', 'verified-sess'], true);
+    getSession.mockResolvedValue({ id: 'verified-sess' });
+
+    await render('/s/verified-sess', {
+      kikiNav: {
+        visitId: 'visit-verified-1',
+        verifiedSession: { id: 'verified-sess', scopeId: 'local' },
+      },
+    });
+    expect(container.querySelector('[data-target]')).not.toBeNull();
+    expect(mounted).toHaveBeenCalledOnce();
+    expect(getSession).not.toHaveBeenCalled();
+
+    // Leaving consumes that one-shot visit verification so revisiting re-validates on the server.
+    await act(async () => { navigateRoute('/usage'); });
+    await flush();
+    queryClient.removeQueries({ queryKey: ['space-view-target', 'local', 'session', 'verified-sess'] });
+    await act(async () => {
+      navigateRoute('/s/verified-sess', {
+        state: {
+          kikiNav: {
+            visitId: 'visit-verified-1',
+            verifiedSession: { id: 'verified-sess', scopeId: 'local' },
+          },
+        },
+      });
+    });
+    await flush();
+    expect(getSession).toHaveBeenCalledWith('verified-sess');
+  });
 });

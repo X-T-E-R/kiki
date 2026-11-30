@@ -500,4 +500,65 @@ describe('failed switch mode recovery', () => {
     expect(ctx.get(IAgentStateService).get(contextWindowEpochKey)).toBe(1);
     expect(ctx.llmCalls).toHaveLength(0);
   });
+
+  it('commits model-switch metadata in one atomic updateAgent call and skips dynamic snapshot when dynamicPromptKey is active', async () => {
+    const { ctx, profile, metadata } = await createHost();
+    const updateSpy = vi.spyOn(metadata, 'updateAgent');
+    const beforeSnapshots = (await journal(ctx)).filter((record) => record.type === 'profile.dynamic_snapshot').length;
+
+    const receipt = await ctx.get(IAgentModelSwitchService).execute({
+      operationId: 'single-meta-write',
+      model: NEW,
+      mode: 'direct',
+    });
+    expect(receipt).toMatchObject({ state: 'completed', fromModel: OLD, toModel: NEW });
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+
+    const saved = (await metadata.read())?.agents?.['main'];
+    expect(saved).toMatchObject({
+      model: NEW,
+      labels: expect.objectContaining({ preserved: 'label', contextWindowEpoch: '0' }),
+    });
+    expect(typeof saved?.contextTokens).toBe('number');
+    expect(profile.getSystemPrompt()).toContain('NEW COGNITION');
+    expect(profile.getSystemPrompt()).toContain('NEW SHARED FIELD');
+    expect(profile.getSystemPrompt()).not.toContain('OLD COGNITION');
+    expect((await profile.getPromptDiagnostics()).identity.model_alias).toBe(NEW);
+
+    const afterSnapshots = (await journal(ctx)).filter((record) => record.type === 'profile.dynamic_snapshot').length;
+    expect(afterSnapshots).toBe(beforeSnapshots);
+  });
+
+  it('skips prompt re-assembly and dynamic snapshots on effort-only model switches', async () => {
+    const { ctx, profile, metadata } = await createHost();
+    ctx.kimiConfig = {
+      ...ctx.kimiConfig,
+      models: {
+        ...ctx.kimiConfig.models,
+        [OLD]: { ...ctx.kimiConfig.models![OLD]!, capabilities: ['thinking'], supportEfforts: ['off', 'low', 'medium', 'high'] },
+      },
+    };
+    const updateSpy = vi.spyOn(metadata, 'updateAgent');
+    const beforeGeneration = ctx.get(IAgentStateService).get(profileKey).renderGeneration;
+    const beforeSnapshots = (await journal(ctx)).filter((record) => record.type === 'profile.dynamic_snapshot').length;
+
+    const receipt = await ctx.get(IAgentModelSwitchService).execute({
+      operationId: 'effort-only-fast-path',
+      model: OLD,
+      thinking: 'high',
+      mode: 'direct',
+    });
+    expect(receipt).toMatchObject({ state: 'completed', fromModel: OLD, toModel: OLD });
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+    expect(profile.getEffectiveThinkingLevel()).toBe('high');
+    expect((await metadata.read())?.agents?.['main']?.thinkingEffort).toBe('high');
+    expect(ctx.get(IAgentStateService).get(profileKey).renderGeneration).toBe(beforeGeneration);
+
+    const records = await journal(ctx);
+    expect(records.filter((record) => record.type === 'profile.dynamic_snapshot')).toHaveLength(beforeSnapshots);
+    const switchRecord = records.find((record) => record.type === 'agent.model_switch' && record['operationId'] === 'effort-only-fast-path');
+    expect(switchRecord).toBeDefined();
+    expect((switchRecord?.['config'] as { systemPrompt?: unknown; promptBase?: unknown } | undefined)?.systemPrompt).toBeUndefined();
+    expect((switchRecord?.['config'] as { systemPrompt?: unknown; promptBase?: unknown } | undefined)?.promptBase).toBeUndefined();
+  });
 });
