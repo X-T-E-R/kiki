@@ -1165,10 +1165,12 @@ describe('message view (Bot mode)', () => {
         tasks: [
           {
             id: 'task-storefront',
+            session_id: 's1',
             kind: 'subagent',
             agent_id: 'agent-storefront',
             description: 'Polish README & social preview',
             status: 'completed',
+            created_at: '2026-01-01T00:00:01Z',
             started_at: '2026-01-01T00:00:01Z',
             completed_at: '2026-01-01T00:02:00Z',
             output_preview: 'Storefront polish approved and committed.',
@@ -1184,9 +1186,9 @@ describe('message view (Bot mode)', () => {
 
     await act(async () => { toggles[1]!.click(); });
     const members = container.querySelector('[data-activity-summary-members]');
-    const endedRow = members?.querySelector('[data-subagent-ended="agent-storefront"]');
+    const endedRow = members?.querySelector<HTMLElement>('[data-subagent-ended="agent-storefront"]');
     expect(endedRow).not.toBeNull();
-    expect(endedRow.dataset.subagentOutcome).toBe('completed');
+    expect(endedRow?.dataset['subagentOutcome']).toBe('completed');
     expect(members?.textContent).toContain('storefront_cleanup_owner');
     expect(members?.textContent).toContain('Storefront polish approved and committed.');
   });

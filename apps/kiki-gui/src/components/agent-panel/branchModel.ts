@@ -15,6 +15,13 @@ export function isEphemeralBtwNode(
   return node.toolsLocked === true && (node.label === 'BTW' || node.label.trim() === '' || node.nameSource === 'unreported');
 }
 
+export function isConversationBranchNode(node: AgentTreeNode | undefined): boolean {
+  return (
+    node !== undefined &&
+    (node.isBranch === true || node.branchSealed === true || isEphemeralBtwNode(node))
+  );
+}
+
 export function isSessionBranchNode(node: AgentTreeNode | undefined): node is AgentTreeNode {
   return (
     node !== undefined &&

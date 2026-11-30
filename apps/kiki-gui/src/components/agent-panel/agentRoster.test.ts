@@ -162,6 +162,84 @@ it('excludes session conversation branches from the background worker roster whi
   expect(labels(model.rows)).toEqual(['Worker 1']);
 });
 
+it('promotes non-branch subagents spawned under conversation branches into the main roster with branch provenance', () => {
+  const forestWithBranchWorkers = buildAgentForest([], [
+    { agentId: 'main', name: 'Main' },
+    { agentId: 'branch-open', parentAgentId: 'main', name: 'Art film branch', isBranch: true, branchSeed: 'fresh', status: 'idle' },
+    { agentId: 'branch-worker-1', parentAgentId: 'branch-open', name: 'stage0_composer', status: 'running', startedAt: '2026-12-01T10:00:00.000Z' },
+    { agentId: 'branch-worker-2', parentAgentId: 'branch-open', name: 'keyframe_foundry', status: 'running', startedAt: '2026-12-01T10:01:00.000Z' },
+    { agentId: 'branch-grandchild', parentAgentId: 'branch-worker-1', name: 'shot_reviewer', status: 'completed', endedAt: '2026-12-01T10:02:00.000Z' },
+    { agentId: 'branch-sealed', parentAgentId: 'main', name: 'Sealed branch', isBranch: true, branchSealed: true, status: 'completed' },
+    { agentId: 'sealed-worker', parentAgentId: 'branch-sealed', name: 'pullsheet_miner', status: 'completed', endedAt: '2026-12-01T09:00:00.000Z' },
+    ...Array.from({ length: 4 }, (_, index) => ({
+      agentId: `done-${index}`,
+      parentAgentId: 'main',
+      name: `Done ${index}`,
+      status: 'completed' as const,
+      endedAt: `2026-12-01T08:0${index}:00.000Z`,
+    })),
+  ]);
+
+  const model = buildRoster({
+    ...base,
+    forest: forestWithBranchWorkers,
+    waiting: new Set(),
+    agentCounts: { total: 11, subagents: 10, active: 2, idle: 1, unknown: 0, completed: 7, failed: 0, cancelled: 0 },
+  });
+  expect(model.counts.running).toBe(2);
+  expect(model.total).toBe(8);
+  // stage0_composer sorts first because its subtree has the latest update (10:02 > 10:01).
+  expect(labels(model.rows)).toEqual(['stage0_composer', 'keyframe_foundry', '[7 done]']);
+  const first = model.rows[0] as RosterAgentRow;
+  const second = model.rows[1] as RosterAgentRow;
+  expect(first.path).toEqual(['Art film branch']);
+  expect(second.path).toEqual(['Art film branch']);
+  expect(first.childCount).toBe(1);
+
+  // Expanding a promoted branch worker keeps grandchildren clean (no duplicate branch prefix).
+  const expanded = buildRoster({
+    ...base,
+    forest: forestWithBranchWorkers,
+    waiting: new Set(),
+    expanded: new Set(['branch-worker-1']),
+  });
+  const grandchildRow = expanded.rows.find(
+    (row): row is RosterAgentRow => row.kind === 'agent' && row.node.agentId === 'branch-grandchild',
+  );
+  expect(grandchildRow?.depth).toBe(1);
+  expect(grandchildRow?.path).toEqual([]);
+
+  // Filtering by running keeps both branch-owned running subagents visible with their branch trail.
+  const runningOnly = buildRoster({
+    ...base,
+    forest: forestWithBranchWorkers,
+    waiting: new Set(),
+    filter: 'running',
+  });
+  expect(labels(runningOnly.rows)).toEqual(['stage0_composer', 'keyframe_foundry']);
+  expect((runningOnly.rows[0] as RosterAgentRow).path).toEqual(['Art film branch']);
+
+  // Searching a grandchild under a branch keeps the full branch + parent trail.
+  const searchGrandchild = buildRoster({
+    ...base,
+    forest: forestWithBranchWorkers,
+    waiting: new Set(),
+    query: 'shot_reviewer',
+  });
+  expect(labels(searchGrandchild.rows)).toEqual(['shot_reviewer']);
+  expect((searchGrandchild.rows[0] as RosterAgentRow).path).toEqual(['Art film branch', 'stage0_composer']);
+
+  // Focusing inside the branch itself shows its direct subagents without redundant branch prefix.
+  const scopedToBranch = buildRoster({
+    ...base,
+    forest: forestWithBranchWorkers,
+    rootId: 'branch-open',
+    waiting: new Set(),
+  });
+  expect(labels(scopedToBranch.rows)).toEqual(['stage0_composer', 'keyframe_foundry']);
+  expect((scopedToBranch.rows[0] as RosterAgentRow).path).toEqual([]);
+});
+
 it('keeps a completed parent inside the ended group even when a cold grandchild has unknown status', () => {
   const mixed = buildAgentForest([], [
     { agentId: 'main', name: 'Main' },

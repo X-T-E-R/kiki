@@ -26,6 +26,7 @@
 import { MAIN_AGENT_ID, type AgentForest, type AgentTreeNode } from '@kiki/session-core/session';
 import type { SessionAgentCounts } from '@kiki/protocol';
 import { getSubagentScaleConfig } from '../../lib/subagentScaleConfig';
+import { isConversationBranchNode } from './branchModel';
 
 export type RosterBucket = 'waiting' | 'running' | 'idle' | 'unknown' | 'ended';
 
@@ -108,28 +109,54 @@ export interface RosterInput {
   readonly settledCap?: number;
 }
 
-import { isEphemeralBtwNode } from './branchModel';
-
-function isConversationBranch(node: AgentTreeNode): boolean {
-  return node.isBranch === true || node.branchSealed === true || isEphemeralBtwNode(node);
+/**
+ * Collect direct non-branch subagents from `candidateIds`, traversing
+ * transparently through conversation branch nodes so subagents spawned by a
+ * branch remain visible in the roster while branch rows themselves stay in the
+ * dedicated Branches section.
+ */
+function collectRosterChildren(
+  forest: AgentForest,
+  candidateIds: readonly string[],
+  seen: Set<string>,
+  branchPrefixOf: Map<string, readonly string[]>,
+): AgentTreeNode[] {
+  const out: AgentTreeNode[] = [];
+  const walk = (ids: readonly string[], branchPrefix: readonly string[]): void => {
+    for (const id of ids) {
+      if (seen.has(id)) continue;
+      const node = forest.byId[id];
+      if (node === undefined) continue;
+      seen.add(id);
+      if (isConversationBranchNode(node)) {
+        const nextPrefix = node.label !== '' ? [...branchPrefix, node.label] : branchPrefix;
+        walk(node.childIds, nextPrefix);
+        continue;
+      }
+      if (branchPrefix.length > 0) branchPrefixOf.set(node.agentId, branchPrefix);
+      out.push(node);
+    }
+  };
+  walk(candidateIds, []);
+  return out;
 }
 
-function childrenOf(forest: AgentForest, rootId: string): AgentTreeNode[] {
+function topCandidateIds(forest: AgentForest, rootId: string): string[] {
   if (rootId === MAIN_AGENT_ID) {
     const main = forest.byId[MAIN_AGENT_ID];
     // Subagents hang under main when main is known; otherwise every root that
     // is not main is a top-level team member. Conversation branches live in
-    // their own dedicated rail section, never mixed into background workers.
+    // their own dedicated rail section, while non-branch subagents spawned
+    // inside a branch are promoted through it.
     const ids = main !== undefined
       ? main.childIds
       : forest.roots.map((root) => root.agentId);
-    const extra = main !== undefined ? forest.roots.filter((root) => root.agentId !== MAIN_AGENT_ID) : [];
-    return [...ids.flatMap((id) => (forest.byId[id] === undefined ? [] : [forest.byId[id]!])), ...extra]
-      .filter((node) => !isConversationBranch(node));
+    const extra = main !== undefined
+      ? forest.roots.filter((root) => root.agentId !== MAIN_AGENT_ID).map((root) => root.agentId)
+      : [];
+    return [...ids, ...extra];
   }
-  return (forest.byId[rootId]?.childIds ?? [])
-    .flatMap((id) => (forest.byId[id] === undefined ? [] : [forest.byId[id]!]))
-    .filter((node) => !isConversationBranch(node));
+  return [...(forest.byId[rootId]?.childIds ?? [])];
 }
 
 function matches(node: AgentTreeNode, needle: string): boolean {
@@ -164,6 +191,7 @@ export function buildRoster(input: RosterInput): RosterModel {
   const waitingBelow = new Map<string, number>();
   const updatedAt = new Map<string, number>();
   const kids = new Map<string, AgentTreeNode[]>();
+  const branchPrefixOf = new Map<string, readonly string[]>();
   const seen = new Set<string>([rootId]);
 
   // Single post-order pass: bucket, subtree urgency, waiting descendants, and
@@ -174,13 +202,7 @@ export function buildRoster(input: RosterInput): RosterModel {
     const nextAncestorEnded = ancestorEnded || bucket === 'ended';
     bucketOf.set(node.agentId, bucket);
     counts[bucket] += 1;
-    const children: AgentTreeNode[] = [];
-    for (const id of node.childIds) {
-      const child = forest.byId[id];
-      if (child === undefined || isConversationBranch(child) || seen.has(id)) continue;
-      seen.add(id);
-      children.push(child);
-    }
+    const children = collectRosterChildren(forest, node.childIds, seen, branchPrefixOf);
     let rank = RANK[bucket];
     let below = 0;
     let maxTime = Math.max(timeOf(node.endedAt), timeOf(node.startedAt));
@@ -199,11 +221,7 @@ export function buildRoster(input: RosterInput): RosterModel {
     updatedAt.set(node.agentId, maxTime);
     kids.set(node.agentId, children);
   };
-  const top = childrenOf(forest, rootId).filter((node) => {
-    if (seen.has(node.agentId)) return false;
-    seen.add(node.agentId);
-    return true;
-  });
+  const top = collectRosterChildren(forest, topCandidateIds(forest, rootId), seen, branchPrefixOf);
   for (const node of top) visit(node);
   const total = counts.waiting + counts.running + counts.idle + counts.unknown + counts.ended;
 
@@ -227,7 +245,7 @@ export function buildRoster(input: RosterInput): RosterModel {
   const byUrgency = (list: readonly AgentTreeNode[]) =>
     list
       .map((node, index) => ({ node, index }))
-      .sort((a, b) => subtreeRank.get(a.node.agentId)! - subtreeRank.get(b.node.agentId)! || stampOf(b.node.agentId, b.node) - stampOf(a.node.agentId, a.node) || a.index - b.index)
+      .toSorted((a, b) => subtreeRank.get(a.node.agentId)! - subtreeRank.get(b.node.agentId)! || stampOf(b.node.agentId, b.node) - stampOf(a.node.agentId, a.node) || a.index - b.index)
       .map((entry) => entry.node);
 
   const rowFor = (node: AgentTreeNode, depth: number, path: readonly string[]): RosterAgentRow => ({
@@ -257,14 +275,17 @@ export function buildRoster(input: RosterInput): RosterModel {
           order: order++,
         });
       }
-      for (const child of kids.get(node.agentId) ?? []) walk(child, [...path, node.label]);
+      for (const child of kids.get(node.agentId) ?? []) {
+        const promotedPrefix = branchPrefixOf.get(child.agentId);
+        walk(child, promotedPrefix === undefined ? [...path, node.label] : [...path, node.label, ...promotedPrefix]);
+      }
     };
-    for (const node of top) walk(node, []);
+    for (const node of top) walk(node, branchPrefixOf.get(node.agentId) ?? []);
 
     // Merge remote server-search hits (deduped by agentId) when searching.
     if (needle !== '' && extraNodes !== undefined && extraNodes.length > 0) {
       for (const remote of extraNodes) {
-        if (remote.agentId === rootId || isConversationBranch(remote) || matchedIds.has(remote.agentId)) continue;
+        if (remote.agentId === rootId || isConversationBranchNode(remote) || matchedIds.has(remote.agentId)) continue;
         const bucket = rosterBucket(remote, waiting);
         if (filter !== 'all' && bucket !== filter) continue;
         matchedIds.add(remote.agentId);
@@ -309,7 +330,7 @@ export function buildRoster(input: RosterInput): RosterModel {
   let settledTotal = 0;
 
   const emit = (node: AgentTreeNode, depth: number): void => {
-    const row = rowFor(node, depth, []);
+    const row = rowFor(node, depth, branchPrefixOf.get(node.agentId) ?? []);
     rows.push(row);
     if (!row.expanded) return;
     for (const child of byUrgency(kids.get(node.agentId) ?? [])) emit(child, depth + 1);

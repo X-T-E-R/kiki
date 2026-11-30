@@ -22,7 +22,7 @@ import {
   type QuestionBlock,
 } from '@kiki/session-core/session';
 import { plainInline } from '@kiki/session-core/util';
-import { isEphemeralBtwNode } from '../agent-panel/InspectorBranches';
+import { isConversationBranchNode, isEphemeralBtwNode } from '../agent-panel/InspectorBranches';
 import { getSubagentScaleConfig } from '../../lib/subagentScaleConfig';
 
 /**
@@ -122,12 +122,8 @@ export function railVisibility(agentId: string, surfaceAgentId: string): RailVis
   };
 }
 
-/** Everyone under `rootId` (main: the non-branch worker team), depth-first. */
+/** Everyone under `rootId` (main: the non-branch worker team, including subagents spawned by branches), depth-first. */
 export function descendantIds(forest: AgentForest, rootId: string): string[] {
-  const isBranchNode = (id: string) => {
-    const node = forest.byId[id];
-    return node?.isBranch === true || node?.branchSealed === true || isEphemeralBtwNode(node);
-  };
   const out: string[] = [];
   const seen = new Set<string>([rootId]);
   const roots = rootId === MAIN_AGENT_ID
@@ -136,14 +132,17 @@ export function descendantIds(forest: AgentForest, rootId: string): string[] {
         ...forest.roots.map((node) => node.agentId).filter((id) => id !== MAIN_AGENT_ID),
       ]
     : [...(forest.byId[rootId]?.childIds ?? [])];
-  const stack = [...roots].reverse();
+  const stack = [...roots].toReversed();
   while (stack.length > 0) {
     const id = stack.pop()!;
-    if (seen.has(id) || isBranchNode(id)) continue;
+    if (seen.has(id)) continue;
     seen.add(id);
-    if (forest.byId[id] === undefined) continue;
-    out.push(id);
-    stack.push(...[...(forest.byId[id]?.childIds ?? [])].reverse());
+    const node = forest.byId[id];
+    if (node === undefined) continue;
+    if (!isConversationBranchNode(node)) {
+      out.push(id);
+    }
+    stack.push(...[...node.childIds].toReversed());
   }
   return out;
 }
@@ -488,7 +487,7 @@ export function sessionGraph(input: {
     // Keep newest settled branches within the bounded display window while
     // preserving exact composition and agentCount over every branch.
     const newest = [...settledBranches]
-      .sort((a, b) => b.recency - a.recency || b.order - a.order)
+      .toSorted((a, b) => b.recency - a.recency || b.order - a.order)
       .slice(0, settledCap);
     for (const entry of newest) rows.push(entry.row);
   }
@@ -539,7 +538,7 @@ export function axisTicks(
     const last = index === ticks.length - 1;
     if (last) { out.push({ tick, last: true }); break; }
     if (index === 0) { out.push({ tick, last: false }); continue; }
-    const previous = out[out.length - 1]!.tick;
+    const previous = out.at(-1)!.tick;
     const gapPx = width === 0 ? Number.POSITIVE_INFINITY : (pct(tick) - pct(previous)) * (width / 100);
     if (gapPx < labelPx) continue;
     out.push({ tick, last: false });

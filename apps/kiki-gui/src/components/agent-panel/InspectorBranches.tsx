@@ -11,7 +11,7 @@
 import { memo, useMemo, useState } from 'react';
 
 import type { I18nKey } from '@kiki/session-core/i18n';
-import type { AgentForest, AgentTreeNode, Block } from '@kiki/session-core/session';
+import type { AgentTreeNode } from '@kiki/session-core/session';
 import { plainInline } from '@kiki/session-core/util';
 import { useI18n } from '../../i18n';
 import { copyTextToClipboard } from '../../lib/clipboard';
@@ -22,6 +22,7 @@ import {
   branchLifecycleState,
   collectSessionBranches,
   extractBranchFoldSummaries,
+  isConversationBranchNode,
   isEphemeralBtwNode,
   isSessionBranchNode,
   MERGED_BRANCH_INLINE_LIMIT,
@@ -34,6 +35,7 @@ export {
   branchLifecycleState,
   collectSessionBranches,
   extractBranchFoldSummaries,
+  isConversationBranchNode,
   isEphemeralBtwNode,
   isSessionBranchNode,
   MERGED_BRANCH_INLINE_LIMIT,

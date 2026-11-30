@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { MAIN_AGENT_ID, type AgentForest, type AgentTreeNode } from '@kiki/session-core/session';
-import { fleetUnder, laneWindow, type FleetState } from './model';
+import { descendantIds, fleetUnder, laneWindow, type FleetState } from './model';
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -144,5 +144,33 @@ describe('laneWindow', () => {
         if (i > 0) expect(tick).toBeGreaterThan(window.ticks[i - 1]!);
       }
     }
+  });
+});
+
+describe('descendantIds', () => {
+  it('excludes conversation branches themselves while retaining non-branch subagents spawned under them', () => {
+    const forest = forestOf([
+      node(MAIN_AGENT_ID, { childIds: ['direct-worker', 'branch-open', 'branch-sealed'] }),
+      node('direct-worker', { parentAgentId: MAIN_AGENT_ID, status: 'completed' }),
+      node('branch-open', { parentAgentId: MAIN_AGENT_ID, isBranch: true, status: 'idle', childIds: ['branch-worker-1', 'branch-worker-2'] }),
+      node('branch-worker-1', { parentAgentId: 'branch-open', status: 'running', childIds: ['branch-grandchild'] }),
+      node('branch-grandchild', { parentAgentId: 'branch-worker-1', status: 'completed' }),
+      node('branch-worker-2', { parentAgentId: 'branch-open', status: 'running' }),
+      node('branch-sealed', { parentAgentId: MAIN_AGENT_ID, isBranch: true, branchSealed: true, status: 'completed', childIds: ['sealed-worker'] }),
+      node('sealed-worker', { parentAgentId: 'branch-sealed', status: 'completed' }),
+    ]);
+
+    expect(descendantIds(forest, MAIN_AGENT_ID)).toEqual([
+      'direct-worker',
+      'branch-worker-1',
+      'branch-grandchild',
+      'branch-worker-2',
+      'sealed-worker',
+    ]);
+    expect(descendantIds(forest, 'branch-open')).toEqual([
+      'branch-worker-1',
+      'branch-grandchild',
+      'branch-worker-2',
+    ]);
   });
 });

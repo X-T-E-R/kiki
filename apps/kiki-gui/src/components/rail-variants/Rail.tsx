@@ -48,6 +48,7 @@ import {
   collectSessionBranches,
   extractBranchFoldSummaries,
   InspectorBranches,
+  isConversationBranchNode,
   isSessionBranchNode,
 } from '../agent-panel/InspectorBranches';
 import { InspectorNow, NowAction, pendingBlocks } from '../agent-panel/InspectorNow';
@@ -126,7 +127,7 @@ function residentDirName(cwd: string | undefined): string | undefined {
 function lastLine(text: string | undefined): string | undefined {
   if (text === undefined) return undefined;
   const lines = text.split(/\r?\n/).map((line) => line.trim()).filter((line) => line !== '');
-  return lines[lines.length - 1];
+  return lines.at(-1);
 }
 
 function taskStatusTone(status: Task['status']): string {
@@ -388,17 +389,24 @@ export const Rail = memo(function Rail({
     () => collectSessionBranches(deferredForest, waitingAgentIds),
     [deferredForest, waitingAgentIds],
   );
+  const excludedBranchNodes = useMemo(
+    () =>
+      Object.values(deferredForest.byId).filter(
+        (node) => node.agentId !== MAIN_AGENT_ID && isConversationBranchNode(node),
+      ),
+    [deferredForest.byId],
+  );
   const localRosterCount = useMemo(() => descendantIds(deferredForest, focusedAgentId).length, [deferredForest, focusedAgentId]);
   const rosterAgentCounts = useMemo(() => {
     if (focusedAgentId !== MAIN_AGENT_ID || state.agentCounts === undefined) return undefined;
-    if (sessionBranches.all.length === 0) return state.agentCounts;
+    if (excludedBranchNodes.length === 0) return state.agentCounts;
     const next = {
       ...state.agentCounts,
-      subagents: Math.max(0, state.agentCounts.subagents - sessionBranches.all.length),
+      subagents: Math.max(0, state.agentCounts.subagents - excludedBranchNodes.length),
       idle: state.agentCounts.idle ?? 0,
     };
     let unmatched = 0;
-    for (const branch of sessionBranches.all) {
+    for (const branch of excludedBranchNodes) {
       if (branch.status === 'running' || branch.status === 'background' || branch.status === 'suspended') {
         if (next.active > 0) next.active -= 1;
         else unmatched += 1;
@@ -427,7 +435,7 @@ export const Rail = memo(function Rail({
       unmatched -= take;
     }
     return next;
-  }, [focusedAgentId, state.agentCounts, sessionBranches.all]);
+  }, [focusedAgentId, state.agentCounts, excludedBranchNodes]);
   const rosterCount = rosterAgentCounts !== undefined
     ? Math.max(localRosterCount, rosterAgentCounts.subagents)
     : localRosterCount;
