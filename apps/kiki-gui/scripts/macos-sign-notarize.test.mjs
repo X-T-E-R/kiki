@@ -9,10 +9,12 @@ import {
   buildNotaryAuthArgs,
   buildSingleCodesignArgs,
   discoverNestedBinaries,
+  isMachOBinary,
   isNotaryAccepted,
   parseNotarySubmissionId,
   resolveNotarizationAuth,
   resolveSigningConfig,
+  runCodesignWithRetry,
   verifySidecarEntitlements,
 } from './macos-sign-notarize.mjs';
 
@@ -199,4 +201,97 @@ test('notarytool output helpers extract submission ID and acceptance status', ()
   const rejected = '  id: abcdefab-1234-1234-1234-1234567890ab\n  status: Invalid\n';
   assert.equal(parseNotarySubmissionId(rejected), 'abcdefab-1234-1234-1234-1234567890ab');
   assert.equal(isNotaryAccepted(rejected), false);
+});
+
+test('discoverNestedBinaries detects extensionless Mach-O helpers while reserving bundled Node 24 for entitlements.node.plist', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'kiki-macos-node24-sign-'));
+  try {
+    const appPath = join(root, 'Kiki.app');
+    const nodeBinDir = join(appPath, 'Contents', 'Resources', 'runtime', 'node', 'bin');
+    const helperDir = join(appPath, 'Contents', 'Resources', 'app.asar.unpacked', 'dist', 'server');
+    mkdirSync(nodeBinDir, { recursive: true });
+    mkdirSync(helperDir, { recursive: true });
+
+    const macho64 = Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x00, 0x00, 0x00, 0x00]);
+    const bundledNode = join(nodeBinDir, 'node');
+    const spawnHelper = join(helperDir, 'spawn-helper');
+    const p2pHelper = join(helperDir, 'kiki-p2p-helper');
+    const plainScript = join(helperDir, 'server-entry.mjs');
+
+    writeFileSync(bundledNode, macho64);
+    writeFileSync(spawnHelper, macho64);
+    writeFileSync(p2pHelper, macho64);
+    writeFileSync(plainScript, 'export default {};\n');
+
+    assert.equal(isMachOBinary(spawnHelper), true);
+    assert.equal(isMachOBinary(plainScript), false);
+
+    const discovered = discoverNestedBinaries(appPath);
+    assert.deepEqual(discovered, [p2pHelper, spawnHelper]);
+    assert.ok(!discovered.includes(bundledNode), 'bundled Node 24 must be signed with entitlements.node.plist, not generic null entitlements');
+
+    const plan = buildBundleCodesignPlan({
+      appPath,
+      identity: 'Developer ID Application: Example Corp (TEAM123456)',
+      entitlementsPath: '/repo/entitlements.plist',
+      appEntitlementsPath: '/repo/entitlements.mac.plist',
+      nodeEntitlementsPath: '/repo/entitlements.node.plist',
+      nestedBinaries: discovered,
+      includeSidecar: false,
+      includeBundledNode: true,
+    });
+    const nodeStep = plan.find((step) => step.label === 'runtime:node');
+    assert.ok(nodeStep, 'plan must include runtime:node step');
+    assert.equal(nodeStep.targetPath, bundledNode);
+    assert.ok(nodeStep.args.includes('--entitlements'));
+    assert.ok(nodeStep.args.includes('/repo/entitlements.node.plist'));
+
+    const validNodeEntitlements = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>com.apple.security.cs.allow-jit</key><true/>
+  <key>com.apple.security.cs.allow-unsigned-executable-memory</key><true/>
+  <key>com.apple.security.cs.allow-dyld-environment-variables</key><true/>
+</dict></plist>`;
+    const ok = await verifySidecarEntitlements(appPath, async (_cmd, args) => {
+      assert.deepEqual(args, ['-d', '--entitlements', ':-', bundledNode]);
+      return { exitCode: 0, stdout: validNodeEntitlements, stderr: '' };
+    });
+    assert.equal(ok.sidecarPath, bundledNode);
+    assert.equal(ok.verifiedEntitlements.length, 3);
+
+    const forbiddenNodeEntitlements = validNodeEntitlements.replace(
+      '</dict>',
+      '  <key>com.apple.security.cs.disable-library-validation</key><true/>\n</dict>',
+    );
+    await assert.rejects(
+      () =>
+        verifySidecarEntitlements(appPath, async () => ({
+          exitCode: 0,
+          stdout: forbiddenNodeEntitlements,
+          stderr: '',
+        })),
+      /must NOT carry forbidden entitlements/,
+    );
+
+    let attempts = 0;
+    const delays = [];
+    await runCodesignWithRetry(['--force', '--sign', 'id', bundledNode], {
+      maxAttempts: 3,
+      baseDelayMs: 10,
+      sleepFn: async (ms) => {
+        delays.push(ms);
+      },
+      execRunner: async () => {
+        attempts += 1;
+        if (attempts < 3) {
+          return { exitCode: 1, stdout: '', stderr: 'The timestamp service is not available.' };
+        }
+        return { exitCode: 0, stdout: '', stderr: '' };
+      },
+    });
+    assert.equal(attempts, 3);
+    assert.deepEqual(delays, [10, 20]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

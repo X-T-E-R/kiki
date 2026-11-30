@@ -939,7 +939,41 @@ describe('PluginManager consumption plane', () => {
     }
   });
 
-  it('enabledMcpServers() leaves stdio node plugins on system node outside Electron / CLI binary', async () => {
+  it('enabledMcpServers() routes stdio node plugins to bundled Node 24 directly when KIKI_DESKTOP_BUNDLED=1 without ELECTRON_RUN_AS_NODE or __plugin_run_node', async () => {
+    const home = await makeKimiHome();
+    const root = await makePlugin('demo', {
+      mcpServers: { data: { command: 'node', args: ['./bin/data.mjs'] } },
+    });
+    const manager = new PluginManager({ kimiHomeDir: home });
+    await manager.load();
+    await manager.install(root);
+    await manager.setEnabled('demo', true);
+    const managedRoot = await managedPluginRoot(manager, 'demo');
+
+    const prevBundled = process.env['KIKI_DESKTOP_BUNDLED'];
+    process.env['KIKI_DESKTOP_BUNDLED'] = '1';
+    try {
+      const server = manager.enabledMcpServers()['plugin-demo:data'];
+      expect(server).toEqual(
+        expect.objectContaining({
+          command: process.execPath,
+          args: ['./bin/data.mjs'],
+          cwd: managedRoot,
+          env: expect.objectContaining({
+            KIKI_HOME: home,
+            KIKI_PLUGIN_ROOT: managedRoot,
+          }),
+        }),
+      );
+      expect(JSON.stringify(server)).not.toContain('ELECTRON_RUN_AS_NODE');
+      expect(JSON.stringify(server)).not.toContain('__plugin_run_node');
+    } finally {
+      if (prevBundled === undefined) delete process.env['KIKI_DESKTOP_BUNDLED'];
+      else process.env['KIKI_DESKTOP_BUNDLED'] = prevBundled;
+    }
+  });
+
+  it('enabledMcpServers() leaves stdio node plugins on system node outside Electron / bundled Node / SEA binary', async () => {
     const home = await makeKimiHome();
     const root = await makePlugin('demo', {
       mcpServers: { data: { command: 'node', args: ['./bin/data.mjs'] } },
@@ -949,14 +983,20 @@ describe('PluginManager consumption plane', () => {
     await manager.install(root);
     await manager.setEnabled('demo', true);
 
-    const server = manager.enabledMcpServers()['plugin-demo:data'];
-    expect(server).toEqual(
-      expect.objectContaining({
-        command: 'node',
-        args: ['./bin/data.mjs'],
-      }),
-    );
-    expect(JSON.stringify(server)).not.toContain('ELECTRON_RUN_AS_NODE');
+    const prevBundled = process.env['KIKI_DESKTOP_BUNDLED'];
+    delete process.env['KIKI_DESKTOP_BUNDLED'];
+    try {
+      const server = manager.enabledMcpServers()['plugin-demo:data'];
+      expect(server).toEqual(
+        expect.objectContaining({
+          command: 'node',
+          args: ['./bin/data.mjs'],
+        }),
+      );
+      expect(JSON.stringify(server)).not.toContain('ELECTRON_RUN_AS_NODE');
+    } finally {
+      if (prevBundled !== undefined) process.env['KIKI_DESKTOP_BUNDLED'] = prevBundled;
+    }
   });
 });
 

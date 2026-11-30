@@ -305,11 +305,19 @@ jobs:
             echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=$password"
           } >> "$GITHUB_ENV"
 
+      - name: Cache bundled Node 24 runtime archive
+        if: inputs.build-desktop && matrix.desktop-name != ''
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/kiki-node-runtime-cache
+          key: kiki-node-runtime-${{ hashFiles('.nvmrc') }}-${{ matrix.target }}
+
       - name: Build and stage desktop bundles
         if: inputs.build-desktop && matrix.desktop-name != ''
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
           KIKI_REQUIRE_P2P_HELPER: '1'
+          KIKI_NODE_RUNTIME_CACHE: ${{ runner.temp }}/kiki-node-runtime-cache
           VITE_APP_VERSION: ${{ inputs.release-version }}
           VITE_BUILD_SHA: ${{ inputs.release-source-sha }}
           KIKI_BUILD_SHA: ${{ inputs.release-source-sha }}

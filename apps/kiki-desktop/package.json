@@ -21,6 +21,7 @@
   },
   "scripts": {
     "build": "tsdown --config tsdown.config.ts",
+    "stage:node": "node scripts/stage-node-runtime.mjs",
     "stage:server": "node --max-old-space-size=8192 scripts/stage-server.mjs",
     "package:dir": "node --max-old-space-size=8192 scripts/package-dir.mjs",
     "install:macos": "node scripts/install-macos-app.mjs",
@@ -46,7 +47,6 @@
   },
   "devDependencies": {
     "@electron/fuses": "2.1.3",
-    "@electron/rebuild": "^4.2.1",
     "@types/node": "^22.15.3",
     "@types/ws": "^8.18.1",
     "electron": "44.10.1",
@@ -72,11 +72,19 @@
     ],
     "files": [
       "dist/**",
+      "!dist/runtime/**",
       "!dist/toolchain/**",
       "package.json",
       "!node_modules/**"
     ],
     "extraResources": [
+      {
+        "from": "dist/runtime/node",
+        "to": "runtime/node",
+        "filter": [
+          "**/*"
+        ]
+      },
       {
         "from": "icons",
         "to": "icons",
@@ -118,7 +126,13 @@
       "hardenedRuntime": true,
       "gatekeeperAssess": false,
       "entitlements": "build/entitlements.mac.plist",
-      "entitlementsInherit": "build/entitlements.mac.plist"
+      "entitlementsInherit": "build/entitlements.mac.plist",
+      "extendInfo": {
+        "NSLocalNetworkUsageDescription": "Kiki accesses your local network when connecting to LAN hosts, SSH targets, peer-to-peer devices, or local services from tools and terminals.",
+        "NSDesktopFolderUsageDescription": "Kiki accesses files in your Desktop folder when you open a workspace or run tools there.",
+        "NSDocumentsFolderUsageDescription": "Kiki accesses files in your Documents folder when you open a workspace or run tools there.",
+        "NSDownloadsFolderUsageDescription": "Kiki accesses files in your Downloads folder when you open a workspace or inspect files there."
+      }
     },
     "dmg": {
       "artifactName": "${productName}_${version}_${arch}.${ext}"

@@ -98,4 +98,14 @@ export class SpaceCatalog {
     }
     return { ...space, isPrimary: false };
   }
+
+  async listRegisteredSpacePaths(): Promise<readonly string[]> {
+    try {
+      const raw = await readFile(join(this.mainHome, 'homes.json'), 'utf8');
+      const parsed = z.array(homesJsonEntrySchema).parse(JSON.parse(raw));
+      return parsed.filter((item) => isAbsolute(item.path)).map((item) => item.path);
+    } catch {
+      return [];
+    }
+  }
 }

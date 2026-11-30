@@ -7,6 +7,7 @@ import { ManagedWriterOwner, RuntimeStore } from '../src/runtime/runtimeStore';
 import type { ServerExitReceipt } from '../src/start';
 import type { RuntimeRelease } from '../src/runtime/controller';
 import { installedRuntimeReleases, verifiedRuntimeRelease } from '../src/runtime/releases';
+import { buildRuntimeSpawnSpec } from '../src/runtime/supervisor';
 
 const identity = { serverId: 'example-server', homeId: 'example-home', pid: process.pid, startedAt: 1,
   host: '127.0.0.1', port: 0, serverVersion: '1.0.0' };
@@ -355,5 +356,92 @@ describe('durable natural switch reconciliation', () => {
       await f.controller.reconcile();
       expect(f.controller.status()).toMatchObject({ active: { releaseId: 'previous' }, operation: { reason: 'rollback', phase: 'completed' } });
     } finally { await f.close(); }
+  });
+
+  it('verifies schemaVersion 3 bundled-node releases and builds uncaged spawn specs without ELECTRON_RUN_AS_NODE', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'kiki-runtime-releases-v3-'));
+    const releaseId = `${'7a'.repeat(12)}-${'8b'.repeat(12)}`;
+    try {
+      const releaseDir = join(root, 'releases', releaseId);
+      const serverDir = join(releaseDir, 'resources', 'app.asar.unpacked', 'dist', 'server');
+      const nodeDir = join(releaseDir, 'resources', 'runtime', 'node');
+      await mkdir(serverDir, { recursive: true });
+      await mkdir(nodeDir, { recursive: true });
+      const desktopBytes = Buffer.from('electron-v3-shell');
+      const nodeBytes = Buffer.from('bundled-node24-exe');
+      const serverEntryBytes = Buffer.from('v3-server-entry');
+      const nativeAddonsBytes = Buffer.from(JSON.stringify({ schemaVersion: 1, packages: [] }));
+      const sha = (buf: Buffer) => createHash('sha256').update(buf).digest('hex');
+      await writeFile(join(releaseDir, 'kiki-desktop.exe'), desktopBytes);
+      await writeFile(join(releaseDir, 'resources', 'app.asar'), Buffer.from('asar-v3'));
+      await writeFile(join(nodeDir, 'node.exe'), nodeBytes);
+      await writeFile(join(serverDir, 'server-entry.mjs'), serverEntryBytes);
+      await writeFile(join(serverDir, 'native-addons.json'), nativeAddonsBytes);
+      await writeFile(join(releaseDir, 'runtime-release.json'), JSON.stringify({
+        schemaVersion: 3,
+        runtimeKind: 'bundled-node',
+        releaseId,
+        gitSha: '1122334455667788',
+        installedAt: '2026-11-30T00:00:00Z',
+        serverVersion: '0.7.0',
+        nodeRelativePath: 'resources/runtime/node/node.exe',
+        serverEntry: 'resources/app.asar.unpacked/dist/server/server-entry.mjs',
+        nativeAddons: 'resources/app.asar.unpacked/dist/server/native-addons.json',
+        rollbackVerifiedWith: [],
+        files: {
+          'kiki-desktop.exe': { sha256: sha(desktopBytes), bytes: desktopBytes.length },
+          'resources/runtime/node/node.exe': { sha256: sha(nodeBytes), bytes: nodeBytes.length },
+          'server-entry.mjs': { sha256: sha(serverEntryBytes), bytes: serverEntryBytes.length },
+          'native-addons.json': { sha256: sha(nativeAddonsBytes), bytes: nativeAddonsBytes.length },
+        },
+      }));
+      const verified = await verifiedRuntimeRelease(root, releaseId);
+      expect(verified.executable).toBe(join(nodeDir, 'node.exe'));
+      expect(verified.args).toEqual(['--use-system-ca', join(serverDir, 'server-entry.mjs')]);
+
+      const spawnV3 = buildRuntimeSpawnSpec(
+        { executable: verified.executable, args: verified.args, buildId: 'sha-v3' },
+        '/tmp/home',
+        { ELECTRON_RUN_AS_NODE: '1' },
+        32 * 1024 ** 3,
+      );
+      expect(spawnV3.env['ELECTRON_RUN_AS_NODE']).toBeUndefined();
+      expect(spawnV3.args.slice(0, 3)).toEqual(['--max-old-space-size=8192', '--use-system-ca', join(serverDir, 'server-entry.mjs')]);
+
+      const spawnV3ExplicitHigh = buildRuntimeSpawnSpec(
+        { executable: verified.executable, args: verified.args, buildId: 'sha-v3' },
+        '/tmp/home',
+        { NODE_OPTIONS: '--max-old-space-size=16384' },
+        32 * 1024 ** 3,
+      );
+      expect(spawnV3ExplicitHigh.args.slice(0, 3)).toEqual(['--max-old-space-size=16384', '--use-system-ca', join(serverDir, 'server-entry.mjs')]);
+
+      const spawnV3ExplicitLow = buildRuntimeSpawnSpec(
+        { executable: verified.executable, args: verified.args, buildId: 'sha-v3' },
+        '/tmp/home',
+        { NODE_OPTIONS: '--max_old_space_size=1024' },
+        32 * 1024 ** 3,
+      );
+      expect(spawnV3ExplicitLow.args.slice(0, 3)).toEqual(['--max-old-space-size=1024', '--use-system-ca', join(serverDir, 'server-entry.mjs')]);
+
+      const spawnV2 = buildRuntimeSpawnSpec(
+        { executable: join(releaseDir, 'kiki-desktop.exe'), args: [join(serverDir, 'server-entry.mjs')] },
+        '/tmp/home',
+        {},
+        32 * 1024 ** 3,
+      );
+      expect(spawnV2.env['ELECTRON_RUN_AS_NODE']).toBe('1');
+      expect(spawnV2.args.slice(0, 2)).toEqual(['--max-old-space-size=2048', join(serverDir, 'server-entry.mjs')]);
+
+      const spawnV2ExplicitLow = buildRuntimeSpawnSpec(
+        { executable: join(releaseDir, 'kiki-desktop.exe'), args: [join(serverDir, 'server-entry.mjs')] },
+        '/tmp/home',
+        { NODE_OPTIONS: '--max-old-space-size=1024' },
+        32 * 1024 ** 3,
+      );
+      expect(spawnV2ExplicitLow.args.slice(0, 2)).toEqual(['--max-old-space-size=1024', join(serverDir, 'server-entry.mjs')]);
+    } finally {
+      await rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    }
   });
 });

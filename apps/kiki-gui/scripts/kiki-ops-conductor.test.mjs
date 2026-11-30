@@ -1813,3 +1813,105 @@ test('rollbackRuntime and reconcileSwitch quarantine 0-byte/corrupt hot-switch a
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('schemaVersion 3 bundled-node candidate receipt validation, active/release classification, and unknown schema fail-closed', () => {
+  const root = makeTemp();
+  try {
+    const candidateDir = join(root, 'candidate-v3');
+    const runtimeRoot = join(root, 'runtime-v3');
+    const activeDir = join(runtimeRoot, 'active');
+    const serverRelDir = join('resources', 'app.asar.unpacked', 'dist', 'server');
+    const nodeRelDir = join('resources', 'runtime', 'node');
+
+    mkdirSync(join(candidateDir, serverRelDir), { recursive: true });
+    mkdirSync(join(candidateDir, nodeRelDir), { recursive: true });
+    const desktopContent = 'electron-shell-v3';
+    const entryContent = 'export const v = 3;';
+    const addonsContent = JSON.stringify({ schemaVersion: 1, addons: ['node-pty'] });
+    const asarContent = 'packed-asar-v3';
+    const nodeContent = 'bundled-node-24-exe';
+
+    writeFileSync(join(candidateDir, 'kiki-desktop.exe'), desktopContent);
+    writeFileSync(join(candidateDir, 'resources', 'app.asar'), asarContent);
+    writeFileSync(join(candidateDir, serverRelDir, 'server-entry.mjs'), entryContent);
+    writeFileSync(join(candidateDir, serverRelDir, 'native-addons.json'), addonsContent);
+    writeFileSync(join(candidateDir, nodeRelDir, 'node.exe'), nodeContent);
+
+    const dHash = createHash('sha256').update(desktopContent).digest('hex');
+    const eHash = createHash('sha256').update(entryContent).digest('hex');
+    const aHash = createHash('sha256').update(addonsContent).digest('hex');
+    const asarHash = createHash('sha256').update(asarContent).digest('hex');
+    const nHash = createHash('sha256').update(nodeContent).digest('hex');
+    const releaseId = `${dHash.slice(0, 24)}-${eHash.slice(0, 24)}`;
+
+    writeFileSync(
+      join(candidateDir, 'desktop-build-receipt.json'),
+      JSON.stringify({
+        schemaVersion: 3,
+        runtimeKind: 'bundled-node',
+        nodeRelativePath: 'resources/runtime/node/node.exe',
+        sourceCommit: NEW_COMMIT,
+        acceptanceRef: 'apps/kiki-desktop/package.json#0.7.0',
+        checkRef: 'smoke:node',
+        serverEntry: 'resources/app.asar.unpacked/dist/server/server-entry.mjs',
+        nativeAddons: 'resources/app.asar.unpacked/dist/server/native-addons.json',
+        files: {
+          'kiki-desktop.exe': { sha256: dHash, bytes: Buffer.byteLength(desktopContent) },
+          'resources/app.asar': { sha256: asarHash, bytes: Buffer.byteLength(asarContent) },
+          'resources/runtime/node/node.exe': { sha256: nHash, bytes: Buffer.byteLength(nodeContent) },
+          'server-entry.mjs': { sha256: eHash, bytes: Buffer.byteLength(entryContent) },
+          'native-addons.json': { sha256: aHash, bytes: Buffer.byteLength(addonsContent) },
+        },
+      }),
+    );
+
+    const validated = validateCandidateReceipt(candidateDir, NEW_COMMIT);
+    assert.equal(validated.schemaVersion, 3);
+    assert.equal(validated.runtimeKind, 'bundled-node');
+    assert.equal(validated.nodeRelativePath, 'resources/runtime/node/node.exe');
+    assert.equal(validated.releaseId, releaseId);
+
+    mkdirSync(join(activeDir, serverRelDir), { recursive: true });
+    mkdirSync(join(activeDir, nodeRelDir), { recursive: true });
+    writeFileSync(join(activeDir, 'kiki-desktop.exe'), desktopContent);
+    writeFileSync(join(activeDir, 'resources', 'app.asar'), asarContent);
+    writeFileSync(join(activeDir, serverRelDir, 'server-entry.mjs'), entryContent);
+    writeFileSync(join(activeDir, serverRelDir, 'native-addons.json'), addonsContent);
+    writeFileSync(join(activeDir, nodeRelDir, 'node.exe'), nodeContent);
+    writeFileSync(
+      join(activeDir, 'active-release.json'),
+      JSON.stringify({
+        schemaVersion: 3,
+        runtimeKind: 'bundled-node',
+        nodeRelativePath: 'resources/runtime/node/node.exe',
+        releaseId,
+      }),
+    );
+
+    const activeNodeExe = join(activeDir, 'resources', 'runtime', 'node', 'node.exe');
+    const classifiedActive = classifyRuntimeServerPath(runtimeRoot, activeNodeExe);
+    assert.equal(classifiedActive?.layout, 'active');
+    assert.equal(classifiedActive?.schemaVersion, 3);
+    assert.equal(classifiedActive?.releaseId, releaseId);
+    // Under v3, active kiki-desktop.exe is the UI shell, NOT the backend server.
+    assert.equal(classifyRuntimeServerPath(runtimeRoot, join(activeDir, 'kiki-desktop.exe')), null);
+
+    const releaseDir = join(runtimeRoot, 'releases', releaseId);
+    mkdirSync(join(releaseDir, serverRelDir), { recursive: true });
+    mkdirSync(join(releaseDir, nodeRelDir), { recursive: true });
+    writeFileSync(join(releaseDir, 'kiki-desktop.exe'), desktopContent);
+    writeFileSync(join(releaseDir, 'resources', 'app.asar'), asarContent);
+    writeFileSync(join(releaseDir, serverRelDir, 'server-entry.mjs'), entryContent);
+    writeFileSync(join(releaseDir, serverRelDir, 'native-addons.json'), addonsContent);
+    writeFileSync(join(releaseDir, nodeRelDir, 'node.exe'), nodeContent);
+    const classifiedRelease = classifyRuntimeServerPath(
+      runtimeRoot,
+      join(releaseDir, 'resources', 'runtime', 'node', 'node.exe'),
+    );
+    assert.equal(classifiedRelease?.layout, 'releases');
+    assert.equal(classifiedRelease?.schemaVersion, 3);
+    assert.equal(classifiedRelease?.releaseId, releaseId);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

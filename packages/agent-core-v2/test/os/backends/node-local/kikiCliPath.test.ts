@@ -201,7 +201,38 @@ describe('kikiShimFiles', () => {
     ]);
   });
 
-  it('sets ELECTRON_RUN_AS_NODE=1 and caps main heap for Electron server-entry shims', async () => {
+  it('uses bundled Node 24 with --use-system-ca and zero ELECTRON_RUN_AS_NODE for uncaged server-entry shims', async () => {
+    const bundledNodeExe = 'C:\\Kiki\\active\\resources\\runtime\\node\\node.exe';
+    const serverEntry = 'C:\\Kiki\\active\\resources\\app.asar.unpacked\\dist\\server\\server-entry.mjs';
+    const launch = await resolveKikiCliLaunch({
+      isSea: () => false,
+      execPath: bundledNodeExe,
+      argv: [bundledNodeExe, serverEntry, 'serve'],
+      isFile: () => Promise.resolve(true),
+      versions: {},
+    });
+    expect(launch).toEqual({
+      kind: 'node',
+      nodePath: bundledNodeExe,
+      entryPath: serverEntry,
+      useSystemCa: true,
+    });
+    const files = kikiShimFiles(launch!, 'win32');
+    expect(files).toEqual([
+      {
+        name: 'kiki',
+        content: `#!/bin/sh\nexec '${toShellExecutablePath(bundledNodeExe)}' '--use-system-ca' '${toShellExecutablePath(serverEntry)}' "$@"\n`,
+        mode: 0o755,
+      },
+      {
+        name: 'kiki.cmd',
+        content: `@echo off\r\n"${bundledNodeExe}" --use-system-ca "${serverEntry}" %*\r\n`,
+        mode: 0o755,
+      },
+    ]);
+  });
+
+  it('sets ELECTRON_RUN_AS_NODE=1 and single-source caged heap only when running inside legacy Electron', async () => {
     const electronExe = 'C:\\Kiki\\active\\kiki-desktop.exe';
     const serverEntry = 'C:\\Kiki\\active\\resources\\app.asar.unpacked\\dist\\server\\server-entry.mjs';
     const launch = await resolveKikiCliLaunch({
@@ -209,6 +240,7 @@ describe('kikiShimFiles', () => {
       execPath: electronExe,
       argv: [electronExe, serverEntry, 'serve'],
       isFile: () => Promise.resolve(true),
+      versions: { electron: '44.10.1' },
     });
     expect(launch).toEqual({
       kind: 'node',
@@ -217,18 +249,8 @@ describe('kikiShimFiles', () => {
       electronRunAsNode: true,
     });
     const files = kikiShimFiles(launch!, 'win32');
-    expect(files).toEqual([
-      {
-        name: 'kiki',
-        content: `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec '${toShellExecutablePath(electronExe)}' '--max-old-space-size=2560' '${toShellExecutablePath(serverEntry)}' "$@"\n`,
-        mode: 0o755,
-      },
-      {
-        name: 'kiki.cmd',
-        content: `@echo off\r\nsetlocal\r\nset "ELECTRON_RUN_AS_NODE=1"\r\n"${electronExe}" --max-old-space-size=2560 "${serverEntry}" %*\r\n`,
-        mode: 0o755,
-      },
-    ]);
+    expect(files[0]?.content).toMatch(/^#!\/bin\/sh\nELECTRON_RUN_AS_NODE=1 exec '.*kiki-desktop\.exe' '--max-old-space-size=(1536|2048)' '.*server-entry\.mjs' "\$@"\n$/);
+    expect(files[1]?.content).toMatch(/^@echo off\r\nsetlocal\r\nset "ELECTRON_RUN_AS_NODE=1"\r\n".*kiki-desktop\.exe" --max-old-space-size=(1536|2048) ".*server-entry\.mjs" %\*\r\n$/);
   });
 });
 

@@ -4,9 +4,12 @@ import { dirname, join } from 'node:path';
 export const RECEIPT_FILE_NAME = 'desktop-build-receipt.json';
 export const RECEIPT_SCHEMA_VERSION = 1;
 export const RECEIPT_SCHEMA_VERSION_V2 = 2;
+export const RECEIPT_SCHEMA_VERSION_V3 = 3;
 export const ELECTRON_SINGLE_BINARY_RUNTIME_KIND = 'electron-single-binary';
+export const BUNDLED_NODE_RUNTIME_KIND = 'bundled-node';
 export const DESKTOP_EXE = 'kiki-desktop.exe';
 export const SERVER_EXE = 'kiki-server.exe';
+export const BUNDLED_NODE_WIN_REL = 'resources/runtime/node/node.exe';
 export const SERVER_ENTRY_MJS = 'server-entry.mjs';
 export const NATIVE_ADDONS_JSON = 'native-addons.json';
 export const UNPACKED_SERVER_ENTRY_REL = 'resources/app.asar.unpacked/dist/server/server-entry.mjs';
@@ -29,7 +32,25 @@ export function getReceiptSchemaVersion(manifestOrReceipt) {
   ) {
     return RECEIPT_SCHEMA_VERSION_V2;
   }
+  if (
+    manifestOrReceipt.schemaVersion === RECEIPT_SCHEMA_VERSION_V3 &&
+    manifestOrReceipt.runtimeKind === BUNDLED_NODE_RUNTIME_KIND
+  ) {
+    return RECEIPT_SCHEMA_VERSION_V3;
+  }
   return null;
+}
+
+export function resolveBundledNodeRel(manifestOrReceipt = null) {
+  const raw =
+    manifestOrReceipt && typeof manifestOrReceipt.nodeRelativePath === 'string'
+      ? manifestOrReceipt.nodeRelativePath.trim()
+      : '';
+  const posix = raw !== '' ? assertSafeRelativeReleasePath(raw, 'V3 nodeRelativePath') : BUNDLED_NODE_WIN_REL;
+  return {
+    nodePosix: posix,
+    nodeRel: join(...posix.split('/')),
+  };
 }
 
 export function assertSafeRelativeReleasePath(relativePath, label) {

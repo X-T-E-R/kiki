@@ -564,7 +564,7 @@ describe('save sink, notifications, prefs, updates, IPC Zod validation, and Elec
   it('validates every IPC handler payload with Zod before executing service methods', async () => {
     const dir = makeTempDir();
     const daemon = new DaemonSupervisor({
-      electronBinary: '/opt/kiki/kiki-desktop',
+      nodeBinary: '/opt/kiki/resources/runtime/node/bin/node',
       serverEntry: '/opt/kiki/server-entry.mjs',
       homeDir: dir,
     });
@@ -637,17 +637,17 @@ describe('save sink, notifications, prefs, updates, IPC Zod validation, and Elec
     ).rejects.toThrow(/Invalid IPC payload/);
   });
 
-  it('verifies Electron Fuses policy (RunAsNode=ENABLE, GrantFileProtocolExtraPrivileges=DISABLE)', () => {
+  it('verifies Electron Fuses policy (RunAsNode=DISABLE, GrantFileProtocolExtraPrivileges=DISABLE)', () => {
     expect(
       verifyFuseConfig({
-        [FuseV1Options.RunAsNode]: FuseState.ENABLE,
+        [FuseV1Options.RunAsNode]: FuseState.DISABLE,
         [FuseV1Options.GrantFileProtocolExtraPrivileges]: FuseState.DISABLE,
         [FuseV1Options.OnlyLoadAppFromAsar]: FuseState.ENABLE,
       }, { packaged: true }),
     ).toEqual({ ok: true, failures: [] });
 
     const broken = verifyFuseConfig({
-      [FuseV1Options.RunAsNode]: FuseState.DISABLE,
+      [FuseV1Options.RunAsNode]: FuseState.ENABLE,
       [FuseV1Options.GrantFileProtocolExtraPrivileges]: FuseState.ENABLE,
     });
     expect(broken.ok).toBe(false);
@@ -663,11 +663,13 @@ describe('save sink, notifications, prefs, updates, IPC Zod validation, and Elec
       'dist',
       'server',
     );
-    await import('node:fs/promises').then((fs) =>
-      fs.mkdir(join(unpackedServerDir, 'web', 'assets'), { recursive: true }),
-    );
+    await import('node:fs/promises').then(async (fs) => {
+      await fs.mkdir(join(unpackedServerDir, 'web', 'assets'), { recursive: true });
+      await fs.mkdir(join(candidateDir, 'resources', 'runtime', 'node'), { recursive: true });
+    });
     writeFileSync(join(candidateDir, 'kiki-desktop.exe'), 'electron-bin');
     writeFileSync(join(candidateDir, 'resources', 'app.asar'), 'asar-payload');
+    writeFileSync(join(candidateDir, 'resources', 'runtime', 'node', 'node.exe'), 'bundled-node-24');
     writeFileSync(join(unpackedServerDir, 'server-entry.mjs'), 'export {};\n');
     writeFileSync(join(unpackedServerDir, 'native-addons.json'), '{"version":1}\n');
     writeFileSync(
@@ -816,9 +818,13 @@ describe('save sink, notifications, prefs, updates, IPC Zod validation, and Elec
       'server',
     );
     const webAssetsDir = join(unpackedServerDir, 'web', 'assets');
-    await import('node:fs/promises').then((fs) => fs.mkdir(webAssetsDir, { recursive: true }));
+    await import('node:fs/promises').then(async (fs) => {
+      await fs.mkdir(webAssetsDir, { recursive: true });
+      await fs.mkdir(join(candidateDir, 'resources', 'runtime', 'node'), { recursive: true });
+    });
     writeFileSync(join(candidateDir, 'kiki-desktop.exe'), 'electron-bin');
     writeFileSync(join(candidateDir, 'resources', 'app.asar'), 'asar-payload');
+    writeFileSync(join(candidateDir, 'resources', 'runtime', 'node', 'node.exe'), 'bundled-node-24');
     writeFileSync(join(unpackedServerDir, 'server-entry.mjs'), 'export {};\n');
     writeFileSync(join(unpackedServerDir, 'native-addons.json'), '{"version":1}\n');
     writeFileSync(
@@ -840,7 +846,9 @@ describe('save sink, notifications, prefs, updates, IPC Zod validation, and Elec
 
     writeFileSync(join(webAssetsDir, 'vendor-react-abc.js'), 'export const react = 1;\n');
     const valid = await writeElectronBuildReceipt({ candidateDir, sourceCommit: commit });
-    expect(valid.receipt.schemaVersion).toBe(2);
+    expect(valid.receipt.schemaVersion).toBe(3);
+    expect(valid.receipt.runtimeKind).toBe('bundled-node');
+    expect(valid.receipt.nodeRelativePath).toBe('resources/runtime/node/node.exe');
 
     const sourceDist = makeTempDir();
     const stagedWeb = join(makeTempDir(), 'web');
@@ -921,7 +929,7 @@ describe('save sink, notifications, prefs, updates, IPC Zod validation, and Elec
       },
       readMainRemoteConnections: (mainDir: string) =>
         new DaemonSupervisor(
-          { electronBinary: '/opt/kiki/kiki-desktop', serverEntry: '/opt/kiki/server-entry.mjs', homeDir: childHome },
+          { nodeBinary: '/opt/kiki/resources/runtime/node/bin/node', serverEntry: '/opt/kiki/server-entry.mjs', homeDir: childHome },
           { isPidAlive: () => false },
         ).readMainRemoteConnections(mainDir),
     } as unknown as DaemonSupervisor;

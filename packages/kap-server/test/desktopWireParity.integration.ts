@@ -38,7 +38,7 @@ describe('Electron DaemonSupervisor <-> real in-process kap-server /api/desktop/
 
   it('discovers the live server via real instance files and round-trips /api/desktop/spaces, /api/desktop/ssh/profiles, and /api/desktop/plugin-focus/{ack,remember} with zero HTTP mocking', async () => {
     const supervisor = new DaemonSupervisor({
-      electronBinary: process.execPath,
+      nodeBinary: process.execPath,
       serverEntry: 'unused-when-attaching-to-live-daemon',
       homeDir: home,
     });

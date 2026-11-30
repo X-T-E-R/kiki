@@ -34,15 +34,26 @@ const currentReleaseV2Schema = z.object({
   files: z.record(z.string(), fileDigestSchema).optional(),
 });
 
+const currentReleaseV3Schema = z.object({
+  schemaVersion: z.literal(3),
+  runtimeKind: z.literal('bundled-node'),
+  releaseId: z.string().regex(RELEASE_ID_RE),
+  nodeRelativePath: z.string().min(1).optional(),
+  serverEntry: z.string().min(1).optional(),
+  nativeAddons: z.string().min(1).optional(),
+  files: z.record(z.string(), fileDigestSchema).optional(),
+});
+
 const currentReleaseManifestSchema = z.discriminatedUnion('schemaVersion', [
   currentReleaseV1Schema,
   currentReleaseV2Schema,
+  currentReleaseV3Schema,
 ]);
 
 const activeReleaseManifestSchema = z.object({
-  schemaVersion: z.union([z.literal(1), z.literal(2)]),
+  schemaVersion: z.union([z.literal(1), z.literal(2), z.literal(3)]),
   releaseId: z.string().regex(RELEASE_ID_RE),
-  runtimeKind: z.literal('electron-single-binary').optional(),
+  runtimeKind: z.union([z.literal('electron-single-binary'), z.literal('bundled-node')]).optional(),
 });
 
 export type CurrentReleaseManifest = z.infer<typeof currentReleaseManifestSchema>;
@@ -55,12 +66,14 @@ export interface ReleaseLayout {
 }
 
 export interface PromotedRelease {
-  readonly schemaVersion: 1 | 2;
+  readonly schemaVersion: 1 | 2 | 3;
+  readonly runtimeKind?: 'electron-single-binary' | 'bundled-node';
   readonly releaseId: string;
   readonly releaseDir: string;
   readonly desktopExe: string;
   readonly isActive: boolean;
   readonly serverEntry?: string;
+  readonly nodeRelativePath?: string;
 }
 
 export interface RedirectPlan {
@@ -178,22 +191,43 @@ function isSafeRelativeManifestPath(relPath: string): boolean {
   return segments.every((segment) => segment !== '' && segment !== '.' && segment !== '..');
 }
 
+function defaultNodeRelativePath(platform: NodeJS.Platform): string {
+  return platform === 'win32' ? 'resources/runtime/node/node.exe' : 'resources/runtime/node/bin/node';
+}
+
 function hasValidRuntimeArtifacts(
   dir: string,
   manifest: CurrentReleaseManifest,
   strictReal: boolean,
+  platform: NodeJS.Platform,
   deps: Required<
     Pick<
       ReleaseRedirectDeps,
       'desktopExeName' | 'serverExeName' | 'isRealNonEmptyFile' | 'isNonEmptyFile'
     >
   >,
-): { readonly ok: boolean; readonly desktopExe: string; readonly serverEntry?: string } {
+): {
+  readonly ok: boolean;
+  readonly desktopExe: string;
+  readonly serverEntry?: string;
+  readonly nodeRelativePath?: string;
+} {
   const checkFile = strictReal ? deps.isRealNonEmptyFile : deps.isNonEmptyFile;
   const desktopExe = join(dir, deps.desktopExeName);
   if (!checkFile(desktopExe)) return { ok: false, desktopExe };
 
-  if (manifest.schemaVersion === 2) {
+  if (manifest.schemaVersion === 2 || manifest.schemaVersion === 3) {
+    let resolvedNodeRel: string | undefined;
+    if (manifest.schemaVersion === 3) {
+      const nodeRel = manifest.nodeRelativePath ?? defaultNodeRelativePath(platform);
+      if (!isSafeRelativeManifestPath(nodeRel)) {
+        return { ok: false, desktopExe };
+      }
+      if (!checkFile(join(dir, nodeRel))) {
+        return { ok: false, desktopExe };
+      }
+      resolvedNodeRel = nodeRel;
+    }
     if (manifest.serverEntry !== undefined && !isSafeRelativeManifestPath(manifest.serverEntry)) {
       return { ok: false, desktopExe };
     }
@@ -222,7 +256,12 @@ function hasValidRuntimeArtifacts(
     ) {
       return { ok: false, desktopExe };
     }
-    return { ok: true, desktopExe, serverEntry: entryPath };
+    return {
+      ok: true,
+      desktopExe,
+      serverEntry: entryPath,
+      ...(resolvedNodeRel !== undefined ? { nodeRelativePath: resolvedNodeRel } : {}),
+    };
   }
 
   const serverExe = join(dir, deps.serverExeName);
@@ -253,7 +292,18 @@ export function resolvePromotedRelease(
     return null;
   }
   const parsedManifest = currentReleaseManifestSchema.safeParse(parsedJson);
-  if (!parsedManifest.success) return null;
+  if (!parsedManifest.success) {
+    const rawVersion =
+      parsedJson !== null && typeof parsedJson === 'object' && 'schemaVersion' in parsedJson
+        ? (parsedJson as { readonly schemaVersion?: unknown }).schemaVersion
+        : undefined;
+    if (typeof rawVersion === 'number' && rawVersion > 3) {
+      console.warn(
+        `Unsupported Kiki release manifest schemaVersion ${String(rawVersion)}; ignoring release redirect.`,
+      );
+    }
+    return null;
+  }
   const manifest = parsedManifest.data;
 
   const activeDir = join(layout.runtimeRoot, 'active');
@@ -265,17 +315,24 @@ export function resolvePromotedRelease(
         if (
           parsedActive.success &&
           parsedActive.data.schemaVersion === manifest.schemaVersion &&
-          namesMatch(parsedActive.data.releaseId, manifest.releaseId, platform)
+          namesMatch(parsedActive.data.releaseId, manifest.releaseId, platform) &&
+          (manifest.schemaVersion === 1 ||
+            parsedActive.data.runtimeKind === undefined ||
+            parsedActive.data.runtimeKind === manifest.runtimeKind)
         ) {
-          const check = hasValidRuntimeArtifacts(activeDir, manifest, true, artifactDeps);
+          const check = hasValidRuntimeArtifacts(activeDir, manifest, true, platform, artifactDeps);
           if (check.ok) {
             return {
               schemaVersion: manifest.schemaVersion,
+              ...(manifest.schemaVersion !== 1 ? { runtimeKind: manifest.runtimeKind } : {}),
               releaseId: manifest.releaseId,
               releaseDir: activeDir,
               desktopExe: check.desktopExe,
               isActive: true,
               serverEntry: check.serverEntry,
+              ...(check.nodeRelativePath !== undefined
+                ? { nodeRelativePath: check.nodeRelativePath }
+                : {}),
             };
           }
         }
@@ -286,15 +343,17 @@ export function resolvePromotedRelease(
   }
 
   const releaseDir = join(layout.runtimeRoot, 'releases', manifest.releaseId);
-  const check = hasValidRuntimeArtifacts(releaseDir, manifest, false, artifactDeps);
+  const check = hasValidRuntimeArtifacts(releaseDir, manifest, false, platform, artifactDeps);
   if (!check.ok) return null;
   return {
     schemaVersion: manifest.schemaVersion,
+    ...(manifest.schemaVersion !== 1 ? { runtimeKind: manifest.runtimeKind } : {}),
     releaseId: manifest.releaseId,
     releaseDir,
     desktopExe: check.desktopExe,
     isActive: false,
     serverEntry: check.serverEntry,
+    ...(check.nodeRelativePath !== undefined ? { nodeRelativePath: check.nodeRelativePath } : {}),
   };
 }
 

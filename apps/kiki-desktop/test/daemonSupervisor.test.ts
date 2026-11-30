@@ -65,17 +65,18 @@ afterEach(() => {
 });
 
 describe('DaemonSupervisor', () => {
-  it('computes Electron 4GiB-cage-safe heap sizing policy and injects ELECTRON_RUN_AS_NODE + KIKI_INJECTED_HEAP_OPTION without leaking redirect guard', () => {
-    expect(computeDaemonHeapMb(4 * 1024 * 1024 * 1024)).toBe(1536);
+  it('computes uncaged bundled Node 24 heap policy and omits ELECTRON_RUN_AS_NODE while injecting KIKI_INJECTED_HEAP_OPTION without leaking redirect guard', () => {
+    expect(computeDaemonHeapMb(4 * 1024 * 1024 * 1024)).toBe(2048);
     expect(computeDaemonHeapMb(8 * 1024 * 1024 * 1024)).toBe(2048);
-    expect(computeDaemonHeapMb(16 * 1024 * 1024 * 1024)).toBe(2048);
-    expect(computeDaemonHeapMb(64 * 1024 * 1024 * 1024)).toBe(2048);
+    expect(computeDaemonHeapMb(16 * 1024 * 1024 * 1024)).toBe(4096);
+    expect(computeDaemonHeapMb(32 * 1024 * 1024 * 1024)).toBe(8192);
+    expect(computeDaemonHeapMb(64 * 1024 * 1024 * 1024)).toBe(8192);
     expect(buildDaemonNodeOptions('--max_old_space_size=2048', 64 * 1024 * 1024 * 1024)).toEqual({
       nodeOptions: '--max_old_space_size=2048',
       injectedHeapOption: '',
     });
     expect(buildDaemonNodeOptions('--max_old_space_size=8192', 64 * 1024 * 1024 * 1024)).toEqual({
-      nodeOptions: '--max-old-space-size=3072',
+      nodeOptions: '--max_old_space_size=8192',
       injectedHeapOption: '',
     });
     expect(resolveDaemonHeapCliArg('--max-old-space-size=2048', 64 * 1024 * 1024 * 1024)).toEqual({
@@ -83,62 +84,71 @@ describe('DaemonSupervisor', () => {
       injectedHeapOption: '',
     });
     expect(resolveDaemonHeapCliArg('--max-old-space-size=16384', 64 * 1024 * 1024 * 1024)).toEqual({
-      cliHeapArg: '--max-old-space-size=3072',
+      cliHeapArg: '--max-old-space-size=16384',
       injectedHeapOption: '',
     });
     expect(
       resolveDaemonHeapCliArg('--max-old-space-size=2048 --max-old-space-size=16384', 64 * 1024 * 1024 * 1024),
     ).toEqual({
-      cliHeapArg: '--max-old-space-size=3072',
+      cliHeapArg: '--max-old-space-size=16384',
       injectedHeapOption: '',
     });
     expect(
       buildDaemonNodeOptions('--max-old-space-size=2048 --max-old-space-size=16384', 64 * 1024 * 1024 * 1024),
     ).toEqual({
-      nodeOptions: '--max-old-space-size=2048 --max-old-space-size=3072',
+      nodeOptions: '--max-old-space-size=2048 --max-old-space-size=16384',
       injectedHeapOption: '',
     });
     expect(resolveDaemonHeapCliArg('', 64 * 1024 * 1024 * 1024)).toEqual({
-      cliHeapArg: '--max-old-space-size=2048',
-      injectedHeapOption: '--max-old-space-size=2048',
+      cliHeapArg: '--max-old-space-size=8192',
+      injectedHeapOption: '--max-old-space-size=8192',
     });
 
     const env = buildDaemonSpawnEnv(
       {
-        electronBinary: '/opt/kiki/kiki-desktop',
+        nodeBinary: '/opt/kiki/resources/runtime/node/bin/node',
+        shellBinary: '/opt/kiki/kiki-desktop',
         serverEntry: '/opt/kiki/server-entry.mjs',
         homeDir: '/home/user/.kiki',
         oauthHomeDir: '/home/user/.kiki',
       },
       {
+        ELECTRON_RUN_AS_NODE: '1',
         KIKI_NO_RELEASE_REDIRECT: '1',
         NODE_OPTIONS: '--trace-warnings',
       },
       64 * 1024 * 1024 * 1024,
     );
 
-    expect(env['ELECTRON_RUN_AS_NODE']).toBe('1');
+    expect(env['ELECTRON_RUN_AS_NODE']).toBeUndefined();
     expect(env['KIKI_DESKTOP_BUNDLED']).toBe('1');
     expect(env['KIKI_NO_RELEASE_REDIRECT']).toBeUndefined();
-    expect(env['NODE_OPTIONS']).toBe('--trace-warnings --max-old-space-size=2048');
-    expect(env['KIKI_INJECTED_HEAP_OPTION']).toBe('--max-old-space-size=2048');
+    expect(env['NODE_OPTIONS']).toBe('--trace-warnings --max-old-space-size=8192');
+    expect(env['KIKI_INJECTED_HEAP_OPTION']).toBe('--max-old-space-size=8192');
   });
 
-  it('spawns detached ELECTRON_RUN_AS_NODE daemon, unrefs on ready, and survives window close (detachDesktop)', async () => {
+  it('spawns detached bundled Node 24 daemon with --use-system-ca, unrefs on ready, and survives window close (detachDesktop)', async () => {
     const home = makeTempHome();
     const child = new FakeDaemonChild(4242);
+    let capturedCmd: string | undefined;
     let capturedArgs: readonly string[] | undefined;
     let capturedOptions: { detached?: boolean; env?: NodeJS.ProcessEnv } | undefined;
+    const priorityCalls: Array<readonly [number, number]> = [];
 
     const supervisor = new DaemonSupervisor(
       {
-        electronBinary: '/opt/kiki/kiki-desktop',
+        nodeBinary: '/opt/kiki/resources/runtime/node/bin/node',
+        shellBinary: '/opt/kiki/kiki-desktop',
         serverEntry: '/opt/kiki/server-entry.mjs',
         homeDir: home,
       },
       {
         isPidAlive: (pid) => pid === 4242,
-        spawnFn: (_cmd, args, options) => {
+        setProcessPriority: (pid, priority) => {
+          priorityCalls.push([pid, priority]);
+        },
+        spawnFn: (cmd, args, options) => {
+          capturedCmd = cmd;
           capturedArgs = args;
           capturedOptions = { detached: options.detached, env: options.env };
           mkdirSync(join(home, 'server', 'instances'), { recursive: true });
@@ -168,10 +178,13 @@ describe('DaemonSupervisor', () => {
       config: { url: 'http://127.0.0.1:19001', token: 'owner-secret-token' },
       persist: false,
     });
-    expect(capturedArgs?.[0]).toMatch(/^--max-old-space-size=\d+$/);
-    expect(capturedArgs?.[1]).toBe('/opt/kiki/server-entry.mjs');
+    expect(capturedCmd).toBe('/opt/kiki/resources/runtime/node/bin/node');
+    expect(capturedArgs?.[0]).toBe('--use-system-ca');
+    expect(capturedArgs?.[1]).toMatch(/^--max-old-space-size=\d+$/);
+    expect(capturedArgs?.[2]).toBe('/opt/kiki/server-entry.mjs');
     expect(capturedOptions?.detached).toBe(true);
-    expect(capturedOptions?.env?.['ELECTRON_RUN_AS_NODE']).toBe('1');
+    expect(capturedOptions?.env?.['ELECTRON_RUN_AS_NODE']).toBeUndefined();
+    expect(priorityCalls).toEqual([[4242, 0]]);
     expect(child.unrefCalled).toBe(true);
 
     // Closing the desktop window or calling cancelStartup after readiness MUST NOT kill the daemon.
@@ -186,7 +199,7 @@ describe('DaemonSupervisor', () => {
 
     const supervisor = new DaemonSupervisor(
       {
-        electronBinary: '/opt/kiki/kiki-desktop',
+        nodeBinary: '/opt/kiki/resources/runtime/node/bin/node',
         serverEntry: '/opt/kiki/server-entry.mjs',
         homeDir: home,
       },
@@ -219,7 +232,7 @@ describe('DaemonSupervisor', () => {
 
     const supervisor = new DaemonSupervisor(
       {
-        electronBinary: '/opt/kiki/kiki-desktop',
+        nodeBinary: '/opt/kiki/resources/runtime/node/bin/node',
         serverEntry: '/opt/kiki/server-entry.mjs',
         homeDir: home,
       },
@@ -319,7 +332,7 @@ describe('DaemonSupervisor', () => {
     const stoppedPorts: number[] = [];
     const supervisor = new DaemonSupervisor(
       {
-        electronBinary: '/opt/kiki/kiki-desktop',
+        nodeBinary: '/opt/kiki/resources/runtime/node/bin/node',
         serverEntry: '/opt/kiki/server-entry.mjs',
         homeDir: activeHome,
       },
@@ -386,7 +399,7 @@ describe('DaemonSupervisor', () => {
     const calls: string[] = [];
     const supervisor = new DaemonSupervisor(
       {
-        electronBinary: '/opt/kiki/kiki-desktop',
+        nodeBinary: '/opt/kiki/resources/runtime/node/bin/node',
         serverEntry: '/opt/kiki/server-entry.mjs',
         homeDir: home,
       },
@@ -465,7 +478,7 @@ describe('DaemonSupervisor', () => {
 
     const supervisor = new DaemonSupervisor(
       {
-        electronBinary: '/opt/kiki/kiki-desktop',
+        nodeBinary: '/opt/kiki/resources/runtime/node/bin/node',
         serverEntry: '/opt/kiki/server-entry.mjs',
         homeDir: activeHome,
       },
@@ -545,7 +558,7 @@ describe('DaemonSupervisor', () => {
     const stages: unknown[] = [];
     const supervisor = new DaemonSupervisor(
       {
-        electronBinary: '/opt/kiki/kiki-desktop',
+        nodeBinary: '/opt/kiki/resources/runtime/node/bin/node',
         serverEntry: '/opt/kiki/server-entry.mjs',
         homeDir: home,
       },
@@ -596,7 +609,7 @@ describe('DaemonSupervisor', () => {
 
     const supervisor = new DaemonSupervisor(
       {
-        electronBinary: '/opt/kiki/kiki-desktop',
+        nodeBinary: '/opt/kiki/resources/runtime/node/bin/node',
         serverEntry: '/opt/kiki/server-entry.mjs',
         homeDir: homeA,
       },
@@ -656,7 +669,7 @@ describe('DaemonSupervisor', () => {
 
     const supervisor = new DaemonSupervisor(
       {
-        electronBinary: '/opt/kiki/kiki-desktop',
+        nodeBinary: '/opt/kiki/resources/runtime/node/bin/node',
         serverEntry: '/opt/kiki/server-entry.mjs',
         homeDir: mainHome,
       },
@@ -747,7 +760,7 @@ describe('DaemonSupervisor', () => {
     let updAlive = true;
     const updSupervisor = new DaemonSupervisor(
       {
-        electronBinary: '/opt/kiki/kiki-desktop',
+        nodeBinary: '/opt/kiki/resources/runtime/node/bin/node',
         serverEntry: '/opt/kiki/server-entry.mjs',
         homeDir: updateHome,
       },
@@ -781,7 +794,7 @@ describe('DaemonSupervisor', () => {
   it('scrubs inherited parent SEA/daemon runtime env keys in buildDaemonSpawnEnv', () => {
     const env = buildDaemonSpawnEnv(
       {
-        electronBinary: '/opt/kiki/kiki-desktop',
+        nodeBinary: '/opt/kiki/resources/runtime/node/bin/node',
         serverEntry: '/opt/kiki/server-entry.mjs',
         homeDir: '/tmp/kiki-home',
         buildId: '070-new-sha',
@@ -822,7 +835,8 @@ describe('DaemonSupervisor', () => {
     let spawnCount = 0;
     const supervisor = new DaemonSupervisor(
       {
-        electronBinary: join(activeDir, 'kiki-desktop.exe'),
+        nodeBinary: join(activeDir, 'resources', 'runtime', 'node', 'node.exe'),
+        shellBinary: join(activeDir, 'kiki-desktop.exe'),
         serverEntry: join(activeDir, 'resources', 'app.asar.unpacked', 'dist', 'server', 'server-entry.mjs'),
         homeDir,
       },
@@ -869,7 +883,7 @@ describe('DaemonSupervisor', () => {
     let childReady = false;
     const supervisor = new DaemonSupervisor(
       {
-        electronBinary: '/opt/kiki/kiki-desktop',
+        nodeBinary: '/opt/kiki/resources/runtime/node/bin/node',
         serverEntry: '/opt/kiki/server-entry.mjs',
         homeDir: mainHome,
         oauthHomeDir: mainHome,
@@ -956,7 +970,7 @@ describe('DaemonSupervisor', () => {
     let mainHot = false;
     const supervisor = new DaemonSupervisor(
       {
-        electronBinary: '/opt/kiki/kiki-desktop',
+        nodeBinary: '/opt/kiki/resources/runtime/node/bin/node',
         serverEntry: '/opt/kiki/server-entry.mjs',
         homeDir: childHome,
       },
@@ -1011,7 +1025,7 @@ describe('DaemonSupervisor', () => {
     const child = new FakeDaemonChild(53448);
     const supervisor = new DaemonSupervisor(
       {
-        electronBinary: '/opt/kiki/kiki-desktop',
+        nodeBinary: '/opt/kiki/resources/runtime/node/bin/node',
         serverEntry: '/opt/kiki/server-entry.mjs',
         homeDir: home,
       },
@@ -1073,7 +1087,7 @@ describe('DaemonSupervisor', () => {
     let spawned = 0;
     const supervisor = new DaemonSupervisor(
       {
-        electronBinary: '/opt/kiki/kiki-desktop',
+        nodeBinary: '/opt/kiki/resources/runtime/node/bin/node',
         serverEntry: '/opt/kiki/server-entry.mjs',
         homeDir: home,
       },
@@ -1122,7 +1136,8 @@ describe('DaemonSupervisor', () => {
     let serverReachable = true;
     const supervisor = new DaemonSupervisor(
       {
-        electronBinary: join(activeDir, 'kiki-desktop.exe'),
+        nodeBinary: join(activeDir, 'resources', 'runtime', 'node', 'node.exe'),
+        shellBinary: join(activeDir, 'kiki-desktop.exe'),
         serverEntry: join(activeDir, 'server-entry.mjs'),
         homeDir: home,
       },
@@ -1189,6 +1204,129 @@ describe('DaemonSupervisor', () => {
     serverReachable = false;
     await supervisor.checkHealthAndRecoverIfNeeded();
     expect(spawnCount).toBe(3);
+  });
+
+  it('detects hot-switch.json from nested bundled nodeBinary even when shellBinary is omitted', async () => {
+    const runtimeRoot = makeTempHome();
+    const activeDir = join(runtimeRoot, 'active');
+    const homeDir = makeTempHome();
+    mkdirSync(join(activeDir, 'resources', 'runtime', 'node'), { recursive: true });
+    mkdirSync(join(homeDir, 'server', 'instances'), { recursive: true });
+    writeFileSync(join(homeDir, 'server.local-owner'), 'tok-hs-nested');
+    writeFileSync(
+      join(homeDir, 'server', 'instances', 'hs.json'),
+      JSON.stringify({ server_id: 'srv-hs-nested', pid: 7702, port: 57702, started_at: 1000 }),
+    );
+
+    let serverReachable = true;
+    let spawnCount = 0;
+    const supervisor = new DaemonSupervisor(
+      {
+        nodeBinary: join(activeDir, 'resources', 'runtime', 'node', 'node.exe'),
+        serverEntry: join(activeDir, 'resources', 'app.asar.unpacked', 'dist', 'server', 'server-entry.mjs'),
+        homeDir,
+      },
+      {
+        isPidAlive: () => serverReachable,
+        spawnFn: () => {
+          spawnCount += 1;
+          return new FakeDaemonChild(9998);
+        },
+        fetchFn: async (input) => {
+          const url = new URL(requestUrlString(input));
+          if (!serverReachable) throw new Error('ECONNREFUSED');
+          if (url.pathname === '/api/meta') {
+            return jsonResponse({ code: 0, data: { server_id: 'srv-hs-nested', home_id: 'main', desktop_managed: true } });
+          }
+          return jsonResponse({ code: 1 }, 404);
+        },
+      },
+    );
+
+    await supervisor.discoverConnection();
+    writeFileSync(join(runtimeRoot, 'hot-switch.json'), JSON.stringify({ schemaVersion: 1, phase: 'stopping' }));
+    serverReachable = false;
+    await supervisor.checkHealthAndRecoverIfNeeded();
+    expect(spawnCount).toBe(0);
+  });
+
+  it('drains all install-root bundled node.exe server & helper holders on update shutdown without touching system node', async () => {
+    const mainHome = makeTempHome();
+    const siblingHome = makeTempHome();
+    const nodeExe = 'C:/Users/demo/AppData/Local/Programs/Kiki/resources/runtime/node/node.exe';
+    mkdirSync(join(siblingHome, 'server', 'instances'), { recursive: true });
+    writeFileSync(join(siblingHome, 'server.local-owner'), 'tok-sib-update');
+    writeFileSync(
+      join(siblingHome, 'server', 'instances', 'sib.json'),
+      JSON.stringify({ server_id: 'srv-sib', pid: 88101, port: 58801, started_at: 2000 }),
+    );
+
+    const alive = new Set<number>([88101, 88102]);
+    const lifecycleStops: string[] = [];
+    const killedPids: number[] = [];
+
+    const supervisor = new DaemonSupervisor(
+      {
+        nodeBinary: nodeExe,
+        serverEntry: 'C:/Users/demo/AppData/Local/Programs/Kiki/resources/app.asar.unpacked/dist/server/server-entry.mjs',
+        homeDir: mainHome,
+      },
+      {
+        isPidAlive: (pid) => alive.has(pid),
+        forceKillPidTree: async (pid) => {
+          killedPids.push(pid);
+          alive.delete(pid);
+        },
+        listInstallRootNodeProcesses: async () =>
+          [
+            {
+              pid: 88101,
+              executablePath: nodeExe,
+              commandLine: `"${nodeExe}" --use-system-ca server-entry.mjs serve --port 0`,
+            },
+            {
+              pid: 88102,
+              executablePath: nodeExe,
+              commandLine: `"${nodeExe}" sqlite-indexer.mjs`,
+            },
+          ].filter((row) => alive.has(row.pid)),
+        fetchFn: async (input, init) => {
+          const url = new URL(requestUrlString(input));
+          const auth = new Headers(init?.headers).get('Authorization');
+          if (url.port === '58801' && auth === 'Bearer tok-sib-update') {
+            if (url.pathname === '/api/meta') {
+              return jsonResponse({ code: 0, data: { server_id: 'srv-sib', home_id: 'h-sib', desktop_managed: false } });
+            }
+            if (url.pathname === '/api/desktop-lifecycle' && init?.method === 'GET') {
+              return jsonResponse({
+                code: 0,
+                data: { server_id: 'srv-sib', home_id: 'h-sib', managed: false, draining: false, work_pending: [] },
+              });
+            }
+            if (url.pathname === '/api/desktop-lifecycle' && init?.method === 'POST') {
+              lifecycleStops.push(typeof init.body === 'string' ? init.body : '');
+              alive.delete(88101);
+              return jsonResponse({ code: 0, data: { ok: true } });
+            }
+          }
+          throw new Error('unreachable');
+        },
+        pollIntervalMs: 5,
+        shutdownGraceMs: 50,
+      },
+    );
+
+    const res = await supervisor.shutdownAllManagedDaemons({
+      action: 'update',
+      interruptWork: true,
+      drainInstallRoot: true,
+      knownSpaceHomes: [mainHome, siblingHome],
+    });
+    expect(res.stopped).toBe(true);
+    expect(lifecycleStops).toHaveLength(1);
+    expect(lifecycleStops[0]).toContain('"action":"update"');
+    expect(killedPids).toEqual([88102]);
+    expect(alive.size).toBe(0);
   });
 
   it('quarantines corrupt desktop.json in PrefsAndUpdateService before falling back to defaults', async () => {

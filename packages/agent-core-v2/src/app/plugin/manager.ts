@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { copyFile, cp, mkdir, mkdtemp, readdir, realpath, rename, rm, stat } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -1381,11 +1382,21 @@ function withPluginMcpRuntime(
     };
   }
 
-  if (config.command === 'node' && isKimiNativeBinary()) {
+  if (config.command === 'node' && isNodeSea()) {
     return {
       ...config,
       command: process.execPath,
       args: [KIMI_NODE_FALLBACK_SUBCOMMAND, ...(config.args ?? [])],
+      cwd: config.cwd ?? pluginRoot,
+      env,
+    };
+  }
+
+  if (config.command === 'node' && isBundledNodeRuntime()) {
+    return {
+      ...config,
+      command: process.execPath,
+      args: config.args ?? [],
       cwd: config.cwd ?? pluginRoot,
       env,
     };
@@ -1398,8 +1409,19 @@ function isElectron(): boolean {
   return typeof process.versions['electron'] === 'string';
 }
 
-function isKimiNativeBinary(): boolean {
-  return !path.basename(process.execPath).toLowerCase().startsWith('node');
+function isNodeSea(): boolean {
+  try {
+    const sea = createRequire(import.meta.url)('node:sea') as { isSea?: () => boolean };
+    return sea.isSea?.() === true;
+  } catch {
+    return false;
+  }
+}
+
+const BUNDLED_NODE_PATH_RE = /(?:^|[/\\])resources[/\\]runtime[/\\]node[/\\](?:bin[/\\])?node(?:\.exe)?$/i;
+
+function isBundledNodeRuntime(): boolean {
+  return process.env['KIKI_DESKTOP_BUNDLED'] === '1' || BUNDLED_NODE_PATH_RE.test(process.execPath);
 }
 
 async function countDiscoveredPluginSkills(

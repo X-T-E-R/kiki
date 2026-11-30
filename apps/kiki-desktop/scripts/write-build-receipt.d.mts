@@ -4,8 +4,9 @@ export interface BuildReceiptFileEntry {
 }
 
 export interface ElectronBuildReceipt {
-  readonly schemaVersion: 2;
-  readonly runtimeKind: 'electron-single-binary';
+  readonly schemaVersion: 3;
+  readonly runtimeKind: 'bundled-node';
+  readonly nodeRelativePath: string;
   readonly sourceCommit: string;
   readonly acceptanceRef: string;
   readonly checkRef: string;

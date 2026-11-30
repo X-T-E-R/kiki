@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { FuseState, FuseV1Options, getCurrentFuseWire } from '@electron/fuses';
 
 export const REQUIRED_ELECTRON_FUSES = Object.freeze({
-  [FuseV1Options.RunAsNode]: FuseState.ENABLE,
+  [FuseV1Options.RunAsNode]: FuseState.DISABLE,
   [FuseV1Options.GrantFileProtocolExtraPrivileges]: FuseState.DISABLE,
 });
 
@@ -15,14 +15,14 @@ export function verifyFuseConfig(
   options = { packaged: false },
 ) {
   const failures = [];
-  if (fuseWire[FuseV1Options.RunAsNode] !== FuseState.ENABLE) {
+  if (fuseWire[FuseV1Options.RunAsNode] !== FuseState.DISABLE) {
     failures.push(
-      'Fuse RunAsNode MUST be enabled so Kiki can spawn detached kiki-server via ELECTRON_RUN_AS_NODE=1.',
+      'Fuse RunAsNode MUST be disabled (Kiki backend runs under bundled standalone Node 24, never ELECTRON_RUN_AS_NODE).',
     );
   }
   if (fuseWire[FuseV1Options.GrantFileProtocolExtraPrivileges] !== FuseState.DISABLE) {
     failures.push(
-      'Fuse GrantFileProtocolExtraPrivileges MUST be disabled (main GUI runs over loopback HTTP, never file://).',
+      'Fuse GrantFileProtocolExtraPrivileges MUST be disabled (main GUI runs over kiki-app://localhost, never file://).',
     );
   }
   if (options.packaged && fuseWire[FuseV1Options.OnlyLoadAppFromAsar] !== FuseState.ENABLE) {
@@ -46,7 +46,7 @@ async function main() {
   const binaryArg = args.find((arg) => !arg.startsWith('--'));
   if (!binaryArg) {
     console.log(
-      'verify-fuses: policy check OK (RunAsNode=ENABLE, GrantFileProtocolExtraPrivileges=DISABLE). Pass <electron-binary-path> [--packaged] to inspect a built binary.',
+      'verify-fuses: policy check OK (RunAsNode=DISABLE, GrantFileProtocolExtraPrivileges=DISABLE). Pass <electron-binary-path> [--packaged] to inspect a built binary.',
     );
     return;
   }

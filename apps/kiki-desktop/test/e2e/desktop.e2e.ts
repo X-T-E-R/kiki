@@ -13,7 +13,7 @@ import type {
   SpaceShortcutResult,
 } from '#/shared/types';
 
-const testDir = dirname(fileURLToPath(import.meta.url));
+const testDir = import.meta.dirname;
 const desktopRoot = resolve(testDir, '../..');
 
 function resolveUnpackedPaths() {
@@ -22,6 +22,7 @@ function resolveUnpackedPaths() {
     return {
       dir,
       exe: join(dir, 'kiki-desktop.exe'),
+      nodeExe: join(dir, 'resources', 'runtime', 'node', 'node.exe'),
       serverEntry: join(dir, 'resources', 'app.asar.unpacked', 'dist', 'server', 'server-entry.mjs'),
     };
   }
@@ -29,6 +30,7 @@ function resolveUnpackedPaths() {
   return {
     dir,
     exe: join(dir, 'kiki-desktop'),
+    nodeExe: join(dir, 'resources', 'runtime', 'node', 'bin', 'node'),
     serverEntry: join(dir, 'resources', 'app.asar.unpacked', 'dist', 'server', 'server-entry.mjs'),
   };
 }
@@ -127,18 +129,19 @@ afterEach(async () => {
 
 describe('kiki-desktop real unpacked binary E2E (Layer 2)', () => {
   beforeAll(() => {
-    const { exe, serverEntry } = resolveUnpackedPaths();
-    if (existsSync(exe) && existsSync(serverEntry)) {
-      execFileSync(exe, [serverEntry, '--version'], {
-        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+    const { nodeExe, serverEntry } = resolveUnpackedPaths();
+    if (existsSync(nodeExe) && existsSync(serverEntry)) {
+      execFileSync(nodeExe, ['--use-system-ca', serverEntry, '--version'], {
+        env: cleanGuiEnv({}),
         stdio: 'ignore',
       });
     }
   });
 
   it('boots under 5s on kiki-app://localhost, preserves localStorage across daemon restart, enforces security & closeToTray, and manages sibling spaces cleanly', async () => {
-    const { exe, serverEntry } = resolveUnpackedPaths();
+    const { exe, nodeExe, serverEntry } = resolveUnpackedPaths();
     expect(existsSync(exe)).toBe(true);
+    expect(existsSync(nodeExe)).toBe(true);
     expect(existsSync(serverEntry)).toBe(true);
 
     const scratch = mkdtempSync(join(tmpdir(), 'kiki-e2e-main-'));
@@ -256,8 +259,8 @@ describe('kiki-desktop real unpacked binary E2E (Layer 2)', () => {
         : 'skipped';
       return {
         origin: window.location.origin,
-        hasProcess: typeof w['process'] !== 'undefined',
-        hasRequire: typeof w['require'] !== 'undefined',
+        hasProcess: w['process'] !== undefined,
+        hasRequire: w['require'] !== undefined,
         normalizedTraversal,
         backslashTraversal,
         queryDotsAllowed,
@@ -314,8 +317,8 @@ describe('kiki-desktop real unpacked binary E2E (Layer 2)', () => {
       try {
         await bridge.files.openPath('C:\\Windows\\System32\\calc.exe');
         return 'allowed';
-      } catch (err) {
-        return err instanceof Error ? err.message : String(err);
+      } catch (error) {
+        return error instanceof Error ? error.message : String(error);
       }
     });
     expect(exeBlocked).toMatch(/executable|refus|block|forbidden/i);
@@ -375,14 +378,12 @@ describe('kiki-desktop real unpacked binary E2E (Layer 2)', () => {
       'utf8',
     );
 
-    siblingProc = spawn(exe, ['--max-old-space-size=8192', serverEntry, 'serve', '--port', '0'], {
-      env: {
-        ...process.env,
-        ELECTRON_RUN_AS_NODE: '1',
+    siblingProc = spawn(nodeExe, ['--use-system-ca', '--max-old-space-size=8192', serverEntry, 'serve', '--port', '0'], {
+      env: cleanGuiEnv({
         KIKI_HOME: siblingHome,
         KIKI_CACHE_DIR: cacheDir,
         KIKI_DESKTOP_BUNDLED: '1',
-      },
+      }),
       stdio: 'ignore',
       windowsHide: true,
     });
@@ -673,17 +674,16 @@ describe('kiki-desktop real unpacked binary E2E (Layer 2)', () => {
     // Launch Electron AND a concurrent CLI `serve --ensure-only` on the exact same cold `rescueHome`
     // to verify `<home>/server/ensure.lock` guarantees a single daemon instance!
     const concurrentCliEnsure = new Promise<number | null>((resolveExit) => {
+      const { nodeExe } = resolveUnpackedPaths();
       const child = spawn(
-        exe,
-        ['--max-old-space-size=8192', serverEntry, 'serve', '--port', '0', '--ensure'],
+        nodeExe,
+        ['--use-system-ca', '--max-old-space-size=8192', serverEntry, 'serve', '--port', '0', '--ensure'],
         {
-          env: {
-            ...process.env,
-            ELECTRON_RUN_AS_NODE: '1',
+          env: cleanGuiEnv({
             KIKI_HOME: rescueHome,
             KIKI_CACHE_DIR: cacheDir,
             KIKI_DESKTOP_BUNDLED: '1',
-          },
+          }),
           stdio: 'ignore',
           windowsHide: true,
         },
@@ -829,7 +829,7 @@ describe('kiki-desktop real unpacked binary E2E (Layer 2)', () => {
         'const serverId = "srv-hung-e2e";',
         'mkdirSync(join(home, "server", "instances"), { recursive: true });',
         'writeFileSync(join(home, "server.local-owner"), token, "utf8");',
-        `const sub = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000)'], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, stdio: 'ignore', windowsHide: true });`,
+        `const sub = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000)'], { env: { ...process.env }, stdio: 'ignore', windowsHide: true });`,
         `writeFileSync(${JSON.stringify(grandchildPidFile)}, String(sub.pid), 'utf8');`,
         'const srv = createServer((req, res) => {',
         '  res.setHeader("Content-Type", "application/json");',

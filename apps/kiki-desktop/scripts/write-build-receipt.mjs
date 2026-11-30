@@ -22,6 +22,8 @@ const UNPACKED_SERVER_ENTRY_REL = 'resources/app.asar.unpacked/dist/server/serve
 const UNPACKED_NATIVE_ADDONS_REL = 'resources/app.asar.unpacked/dist/server/native-addons.json';
 const UNPACKED_WEB_DIR_REL = 'resources/app.asar.unpacked/dist/server/web';
 const UNPACKED_APP_ASAR_REL = 'resources/app.asar';
+const BUNDLED_NODE_WIN_REL = 'resources/runtime/node/node.exe';
+const BUNDLED_NODE_POSIX_REL = 'resources/runtime/node/bin/node';
 const VALID_DISTRIBUTIONS = new Set(['github', 'local', 'custom']);
 
 export function normalizeHttpsUpdaterFeedBaseUrl(rawUrl) {
@@ -130,11 +132,16 @@ export async function writeElectronBuildReceipt(options = {}) {
   const appAsarInfo = await sha256File(resolve(candidateDir, UNPACKED_APP_ASAR_REL));
   const serverEntryInfo = await sha256File(resolve(candidateDir, UNPACKED_SERVER_ENTRY_REL));
   const nativeAddonsInfo = await sha256File(resolve(candidateDir, UNPACKED_NATIVE_ADDONS_REL));
+  const nodeRelativePath = existsSync(resolve(candidateDir, BUNDLED_NODE_WIN_REL))
+    ? BUNDLED_NODE_WIN_REL
+    : BUNDLED_NODE_POSIX_REL;
+  const nodeBinaryInfo = await sha256File(resolve(candidateDir, nodeRelativePath));
   await assertWebBundleIntegrity(resolve(candidateDir, UNPACKED_WEB_DIR_REL));
 
   const receipt = {
-    schemaVersion: 2,
-    runtimeKind: 'electron-single-binary',
+    schemaVersion: 3,
+    runtimeKind: 'bundled-node',
+    nodeRelativePath,
     sourceCommit,
     acceptanceRef,
     checkRef,
@@ -144,6 +151,7 @@ export async function writeElectronBuildReceipt(options = {}) {
     files: {
       [DESKTOP_EXE]: desktopInfo,
       [UNPACKED_APP_ASAR_REL]: appAsarInfo,
+      [nodeRelativePath]: nodeBinaryInfo,
       'server-entry.mjs': serverEntryInfo,
       'native-addons.json': nativeAddonsInfo,
     },

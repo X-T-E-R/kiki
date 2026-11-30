@@ -124,8 +124,7 @@
   IfErrors kiki_shims_abort
   FileWrite $0 "@echo off$\r$\n"
   FileWrite $0 "setlocal$\r$\n"
-  FileWrite $0 "set $\"ELECTRON_RUN_AS_NODE=1$\"$\r$\n"
-  FileWrite $0 "$\"%~dp0..\kiki-desktop.exe$\" --max-old-space-size=2048 $\"%~dp0..\resources\app.asar.unpacked\dist\server\server-entry.mjs$\" %*$\r$\n"
+  FileWrite $0 "$\"%~dp0..\resources\runtime\node\node.exe$\" --use-system-ca $\"%~dp0..\resources\app.asar.unpacked\dist\server\server-entry.mjs$\" %*$\r$\n"
   FileWrite $0 "exit /b %ERRORLEVEL%$\r$\n"
   FileClose $0
   IfErrors kiki_shims_abort
@@ -134,7 +133,7 @@
   IfErrors kiki_shims_abort
   FileWrite $0 "#!/usr/bin/env sh$\n"
   FileWrite $0 "DIR=$\"$$(CDPATH= cd -- $\"$$(dirname -- $\"$$0$\")/..$\" && pwd)$\"$\n"
-  FileWrite $0 "ELECTRON_RUN_AS_NODE=1 exec $\"$$DIR/kiki-desktop.exe$\" --max-old-space-size=2048 $\"$$DIR/resources/app.asar.unpacked/dist/server/server-entry.mjs$\" $\"$$@$\"$\n"
+  FileWrite $0 "exec $\"$$DIR/resources/runtime/node/node.exe$\" --use-system-ca $\"$$DIR/resources/app.asar.unpacked/dist/server/server-entry.mjs$\" $\"$$@$\"$\n"
   FileClose $0
   IfErrors kiki_shims_abort
   Pop $0
@@ -145,6 +144,64 @@
   Abort "Could not install the Kiki CLI shims."
 
   kiki_shims_done:
+!macroend
+
+!macro KIKI_DRAIN_INSTALL_PROCESSES ACTION
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  ClearErrors
+  IfFileExists "$INSTDIR\resources\runtime\node\node.exe" 0 kiki_drain_done_${ACTION}
+  InitPluginsDir
+
+  StrCpy $1 "$PLUGINSDIR\kiki-drain-locks.ps1"
+  FileOpen $0 $1 w
+  IfErrors kiki_drain_done_${ACTION}
+  FileWrite $0 "$$ErrorActionPreference = 'SilentlyContinue'$\r$\n"
+  FileWrite $0 "$$root = $$env:KIKI_DRAIN_INSTDIR$\r$\n"
+  FileWrite $0 "if ([string]::IsNullOrWhiteSpace($$root)) { exit 0 }$\r$\n"
+  FileWrite $0 "$$root = [System.IO.Path]::GetFullPath($$root).TrimEnd('\')$\r$\n"
+  FileWrite $0 "$$nodeExe = [System.IO.Path]::GetFullPath((Join-Path $$root 'resources\runtime\node\node.exe'))$\r$\n"
+  FileWrite $0 "$$deskExe = [System.IO.Path]::GetFullPath((Join-Path $$root 'kiki-desktop.exe'))$\r$\n"
+  FileWrite $0 "$$procs = @(Get-CimInstance Win32_Process -Filter $\"Name='node.exe' OR Name='kiki-desktop.exe'$\")$\r$\n"
+  FileWrite $0 "$$matched = @()$\r$\n"
+  FileWrite $0 "foreach ($$p in $$procs) {$\r$\n"
+  FileWrite $0 "  if ([string]::IsNullOrWhiteSpace($$p.ExecutablePath)) { continue }$\r$\n"
+  FileWrite $0 "  try { $$ep = [System.IO.Path]::GetFullPath($$p.ExecutablePath) } catch { continue }$\r$\n"
+  FileWrite $0 "  if ($$ep.Equals($$nodeExe, [System.StringComparison]::OrdinalIgnoreCase) -or $$ep.Equals($$deskExe, [System.StringComparison]::OrdinalIgnoreCase)) {$\r$\n"
+  FileWrite $0 "    $$matched += $$p$\r$\n"
+  FileWrite $0 "  }$\r$\n"
+  FileWrite $0 "}$\r$\n"
+  FileWrite $0 "foreach ($$m in $$matched) {$\r$\n"
+  FileWrite $0 "  & taskkill.exe /PID ([int]$$m.ProcessId) /T /F 2>$$null | Out-Null$\r$\n"
+  FileWrite $0 "}$\r$\n"
+  FileWrite $0 "if ($$matched.Count -gt 0) { Start-Sleep -Milliseconds 400 }$\r$\n"
+  FileClose $0
+  IfErrors kiki_drain_cleanup_${ACTION}
+
+  StrCpy $3 "$INSTDIR"
+  System::Call 'kernel32::SetEnvironmentVariable(t "KIKI_DRAIN_INSTDIR", t r3) i .r0'
+  StrCmp $0 "0" kiki_drain_cleanup_${ACTION}
+
+  StrCpy $2 "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
+  IfFileExists "$2" kiki_drain_ps_ok_${ACTION}
+  StrCpy $2 "powershell.exe"
+  kiki_drain_ps_ok_${ACTION}:
+
+  nsExec::ExecToStack "$\"$2$\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $\"$1$\""
+  Pop $0
+  Pop $3
+  System::Call 'kernel32::SetEnvironmentVariable(t "KIKI_DRAIN_INSTDIR", p 0) i .r3'
+
+  kiki_drain_cleanup_${ACTION}:
+  Delete "$1"
+
+  kiki_drain_done_${ACTION}:
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
 !macroend
 
 !macro KIKI_REGISTER_URL_PROTOCOL
@@ -158,6 +215,10 @@
   DeleteRegKey HKCU "${KIKI_URL_REG_SUBKEY}"
 !macroend
 
+!macro customInit
+  !insertmacro KIKI_DRAIN_INSTALL_PROCESSES "init"
+!macroend
+
 !macro customInstall
   !insertmacro KIKI_WRITE_CLI_SHIMS
   !insertmacro KIKI_UPDATE_USER_PATH "add"
@@ -165,6 +226,7 @@
 !macroend
 
 !macro customUnInstall
+  !insertmacro KIKI_DRAIN_INSTALL_PROCESSES "uninstall"
 !ifdef isUpdated
   ${ifNot} ${isUpdated}
     !insertmacro KIKI_UNREGISTER_URL_PROTOCOL

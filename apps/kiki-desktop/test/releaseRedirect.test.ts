@@ -143,6 +143,86 @@ describe('releaseRedirect', () => {
     expect(resolveLaunchExecutable(oldExe, { platform: 'win32' })).toBe(newExe);
   });
 
+  it('supports schemaVersion 3 bundled-node manifests and rejects unknown schemaVersion > 3 cleanly', () => {
+    const root = makeTempRoot();
+    const oldDir = join(root, 'releases', OLD_RELEASE);
+    const newDir = join(root, 'releases', NEW_RELEASE);
+    const serverEntryRel = 'resources/app.asar.unpacked/dist/server/server-entry.mjs';
+    const nodeRel = 'resources/runtime/node/node.exe';
+
+    mkdirSync(oldDir, { recursive: true });
+    mkdirSync(join(newDir, 'resources/app.asar.unpacked/dist/server'), { recursive: true });
+    mkdirSync(join(newDir, 'resources/runtime/node'), { recursive: true });
+
+    const oldExe = join(oldDir, 'kiki-desktop.exe');
+    const newExe = join(newDir, 'kiki-desktop.exe');
+    writeFileSync(oldExe, 'old-desktop');
+    writeFileSync(newExe, 'new-electron-shell');
+    writeFileSync(join(newDir, nodeRel), 'bundled-node-24');
+    writeFileSync(join(newDir, 'resources/app.asar'), 'packed-electron-asar');
+    writeFileSync(join(newDir, serverEntryRel), 'export default {};');
+    writeFileSync(
+      join(newDir, 'resources/app.asar.unpacked/dist/server/native-addons.json'),
+      '{"addons":["node-pty"]}',
+    );
+    writeFileSync(
+      join(root, 'current.json'),
+      JSON.stringify({
+        schemaVersion: 3,
+        runtimeKind: 'bundled-node',
+        nodeRelativePath: nodeRel,
+        releaseId: NEW_RELEASE,
+        serverEntry: serverEntryRel,
+        nativeAddons: 'resources/app.asar.unpacked/dist/server/native-addons.json',
+      }),
+    );
+
+    const plan = resolveRedirectPlan({
+      currentExe: oldExe,
+      currentDir: oldDir,
+      argv: [oldExe, '--tray-only'],
+      env: { [ELECTRON_RUN_AS_NODE_ENV]: '1' },
+      deps: { platform: 'win32' },
+    });
+
+    expect(plan).not.toBeNull();
+    expect(plan?.executable).toBe(newExe);
+    expect(plan?.release.schemaVersion).toBe(3);
+    expect(plan?.release.runtimeKind).toBe('bundled-node');
+    expect(plan?.release.nodeRelativePath).toBe(nodeRel);
+    expect(plan?.env[ELECTRON_RUN_AS_NODE_ENV]).toBeUndefined();
+
+    // Missing bundled node.exe fails closed.
+    rmSync(join(newDir, nodeRel));
+    expect(
+      resolveRedirectPlan({
+        currentExe: oldExe,
+        argv: [oldExe],
+        env: {},
+        deps: { platform: 'win32' },
+      }),
+    ).toBeNull();
+
+    // Unknown future schemaVersion > 3 fails closed without throwing.
+    writeFileSync(join(newDir, nodeRel), 'bundled-node-24');
+    writeFileSync(
+      join(root, 'current.json'),
+      JSON.stringify({
+        schemaVersion: 99,
+        runtimeKind: 'future-runtime',
+        releaseId: NEW_RELEASE,
+      }),
+    );
+    expect(
+      resolveRedirectPlan({
+        currentExe: oldExe,
+        argv: [oldExe],
+        env: {},
+        deps: { platform: 'win32' },
+      }),
+    ).toBeNull();
+  });
+
   it('consumes and clears inherited KIKI_NO_RELEASE_REDIRECT guard without looping', () => {
     const root = makeTempRoot();
     const oldDir = join(root, 'releases', OLD_RELEASE);
