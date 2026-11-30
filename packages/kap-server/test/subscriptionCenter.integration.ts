@@ -474,7 +474,7 @@ describe('Subscription Center v1 backend, protocol, klient & multi-source invari
     expect(server.core.accessor.get(IConfigService).get<Record<string, unknown>>('models')?.['src-fast']).toBeUndefined();
 
     const configSvc = server.core.accessor.get(IConfigService);
-    const baselineModels = { ...(configSvc.get<Record<string, unknown>>('models') ?? {}) };
+    const baselineModels = { ...configSvc.get<Record<string, unknown>>('models') };
     await configSvc.set('models', {
       'src-code': {
         provider: 'local',
@@ -502,7 +502,7 @@ describe('Subscription Center v1 backend, protocol, klient & multi-source invari
     expect(syncedReset.status).toBe('updated');
     expect(syncedReset.kind === 'subscription' && syncedReset.source.needsReconcile).toBe(false);
 
-    const currentModels = { ...(configSvc.get<Record<string, unknown>>('models') ?? {}) };
+    const currentModels = { ...configSvc.get<Record<string, unknown>>('models') };
     delete currentModels['local-beta'];
     await configSvc.replace('models', currentModels);
     expect(configSvc.get<Record<string, unknown>>('models')?.['local-beta']).toBeUndefined();
@@ -918,4 +918,128 @@ describe('Subscription Center v1 backend, protocol, klient & multi-source invari
     expect(afterPurge.find((p) => p.id === 'sub-bundled-demo')).toBeUndefined();
     expect(afterPurge.find((p) => p.id === 'user-owned-plugin')).toBeDefined();
   }, 60_000);
+
+  it('groups non-recipe.toml recipe directories into recipe_dir entities and auto-pulls path-referenced recipes for models_providers-only selection', async () => {
+    const { toUnits } = await import('../src/services/portableSpace/treeProjection');
+    const { groupUnitsIntoSelectableEntities } = await import('../src/services/portableSpace/subscriptionScopes');
+    const { buildSubscriptionDependencyGraph } = await import('../src/services/portableSpace/subscriptionGraph');
+    const { selectPhysicalUnitsForSelection } = await import('../src/services/portableSpace/subscriptionPlanner');
+    const { resolveRecipeFileLocator } = await import('@kiki/agent-core-v2/app/recipes/recipePrimitives');
+
+    const packFiles = new Map<string, Buffer>([
+      ['config.toml', Buffer.from([
+        '[providers.axon]',
+        'type = "openai_responses"',
+        'base_url = "https://api.example.test/v1"',
+        '',
+        '[models.sol]',
+        'provider = "axon"',
+        'model = "gpt-6.2-sol"',
+        'max_context_size = 128000',
+        'recipe = "recipes/sol-luna/sol.toml"',
+        '',
+        '[models.luna]',
+        'provider = "axon"',
+        'model = "gpt-6-luna"',
+        'max_context_size = 128000',
+        'recipe = "./recipes/sol-luna/luna.toml"',
+        '',
+        '[models.neon]',
+        'provider = "axon"',
+        'model = "gemini-4-neon"',
+        'max_context_size = 128000',
+        'recipe = "recipes\\\\neon\\\\neon.toml"',
+        '',
+        '[models.dangling]',
+        'provider = "axon"',
+        'model = "dangling-model"',
+        'max_context_size = 128000',
+        'recipe = "sol-luna/luna.toml"',
+      ].join('\n') + '\n', 'utf8')],
+      ['recipes/sol-luna/sol.toml', Buffer.from('schema_version = 1\nid = "sol"\nname = "Sol Recipe"\nversion = "1.0.0"\n\n[prompts]\nsystem = { file = "sol-main.md" }\n', 'utf8')],
+      ['recipes/sol-luna/sol-main.md', Buffer.from('# Sol system prompt\n', 'utf8')],
+      ['recipes/sol-luna/luna.toml', Buffer.from('schema_version = 1\nid = "luna"\nname = "Luna Recipe"\nversion = "1.0.0"\n\n[prompts]\nsystem = { file = "prompts/luna-main.md" }\n', 'utf8')],
+      ['recipes/sol-luna/prompts/luna-main.md', Buffer.from('# Luna system prompt\n', 'utf8')],
+      ['recipes/neon/neon.toml', Buffer.from('schema_version = 1\nid = "neon"\nname = "Neon Recipe"\nversion = "1.0.0"\n\n[prompts]\nsystem = { file = "neon-main.md" }\n', 'utf8')],
+      ['recipes/neon/neon-main.md', Buffer.from('# Neon system prompt\n', 'utf8')],
+      ['recipes/unused/recipe.toml', Buffer.from('schema_version = 1\nid = "unused"\nname = "Unused Recipe"\nversion = "1.0.0"\n', 'utf8')],
+      ['agents/explore.md', Buffer.from('---\nname: explore\ndescription: Fast explorer\nmodel_alias: sol\n---\nExplore body.\n', 'utf8')],
+    ]);
+
+    const packUnits = toUnits(packFiles);
+    const grouped = groupUnitsIntoSelectableEntities(packUnits);
+    const recipeEntities = grouped.entities.filter((entity) => entity.domain === 'recipes');
+    expect(recipeEntities).toHaveLength(3);
+
+    const solLunaEntity = recipeEntities.find((entity) => entity.packageName === 'sol-luna');
+    expect(solLunaEntity).toBeDefined();
+    expect(solLunaEntity?.packageKind).toBe('recipe_dir');
+    expect(solLunaEntity?.memberUnitIds).toHaveLength(4);
+
+    const neonEntity = recipeEntities.find((entity) => entity.packageName === 'neon');
+    expect(neonEntity).toBeDefined();
+    expect(neonEntity?.packageKind).toBe('recipe_dir');
+    expect(neonEntity?.memberUnitIds).toHaveLength(2);
+
+    const graph = buildSubscriptionDependencyGraph(packUnits, new Map());
+    const solMeta = graph.metadataByEntityId.get('config:models.sol');
+    const lunaMeta = graph.metadataByEntityId.get('config:models.luna');
+    const neonMeta = graph.metadataByEntityId.get('config:models.neon');
+    const danglingMeta = graph.metadataByEntityId.get('config:models.dangling');
+    expect(solMeta?.hardDependsOnIds).toContain(solLunaEntity!.id);
+    expect(lunaMeta?.hardDependsOnIds).toContain(solLunaEntity!.id);
+    expect(neonMeta?.hardDependsOnIds).toContain(neonEntity!.id);
+    expect(danglingMeta?.blockedDependencyIds.length).toBeGreaterThan(0);
+
+    const modelsOnlySelection: PortableSpaceSubscriptionSelection = {
+      version: 1,
+      enabledScopes: ['models_providers'],
+      excludedIds: [],
+      includedIds: [],
+      includeCredentials: true,
+    };
+    const selected = selectPhysicalUnitsForSelection(packUnits, graph, modelsOnlySelection, {});
+    const selectedRecipePaths = [...selected.selectedUnits.values()]
+      .filter((unit) => unit.domain === 'recipes')
+      .map((unit) => unit.path)
+      .toSorted();
+    expect(selectedRecipePaths).toEqual([
+      'recipes/neon/neon-main.md',
+      'recipes/neon/neon.toml',
+      'recipes/sol-luna/luna.toml',
+      'recipes/sol-luna/prompts/luna-main.md',
+      'recipes/sol-luna/sol-main.md',
+      'recipes/sol-luna/sol.toml',
+    ]);
+    expect(selected.selectedUnits.has('config:models.sol')).toBe(true);
+    expect(selected.selectedUnits.has('config:models.luna')).toBe(true);
+    expect(selected.selectedUnits.has('config:models.neon')).toBe(true);
+    expect(selected.selectedUnits.has('config:models.dangling')).toBe(false);
+    expect(selected.selectedUnits.has('agents:agents/explore%2Emd')).toBe(false);
+    expect(selected.selectedUnits.has('recipes:recipes/unused/recipe%2Etoml')).toBe(false);
+
+    const { relative, resolve: resolvePath } = await import('node:path');
+    const virtualHome = resolvePath(tmpdir(), 'kiki-recipe-home');
+    const selectedRecipeSet = new Set(selectedRecipePaths);
+    for (const modelId of ['config:models.sol', 'config:models.luna', 'config:models.neon']) {
+      const recipeRef = (selected.selectedUnits.get(modelId)?.value as { recipe?: string } | undefined)?.recipe;
+      expect(typeof recipeRef).toBe('string');
+      const resolvedRuntimePath = resolveRecipeFileLocator(recipeRef ?? '', virtualHome);
+      const relativeFromHome = relative(virtualHome, resolvedRuntimePath).replaceAll('\\', '/');
+      expect(selectedRecipeSet.has(relativeFromHome), `${modelId} -> ${relativeFromHome}`).toBe(true);
+    }
+
+    const explicitlyExcludedSelection: PortableSpaceSubscriptionSelection = {
+      version: 1,
+      enabledScopes: ['models_providers'],
+      excludedIds: [solLunaEntity!.id],
+      includedIds: [],
+      includeCredentials: true,
+    };
+    const blockedSelected = selectPhysicalUnitsForSelection(packUnits, graph, explicitlyExcludedSelection, {});
+    expect(blockedSelected.selectedUnits.has('config:models.sol')).toBe(false);
+    expect(blockedSelected.selectedUnits.has('config:models.luna')).toBe(false);
+    expect(blockedSelected.selectedUnits.has('config:models.neon')).toBe(true);
+    expect(blockedSelected.selectedUnits.has('recipes:recipes/neon/neon%2Etoml')).toBe(true);
+  });
 });

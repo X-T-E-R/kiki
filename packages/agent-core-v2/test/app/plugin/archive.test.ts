@@ -15,7 +15,7 @@ import {
   MAX_ZIP_UNCOMPRESSED_BYTES,
 } from '#/app/plugin/archive';
 import { fingerprintDirectory } from '#/app/plugin/installPlan';
-import { isBlockedIp } from '#/app/plugin/networkSafety';
+import { isBlockedIp, isPrivateOrBlockedHost } from '#/app/plugin/networkSafety';
 
 vi.mock('node:fs', async (original) => {
   const actual = await original<typeof import('node:fs')>();
@@ -177,20 +177,58 @@ describe('plugin archive extraction', () => {
     })).rejects.toMatchObject({ code: 'plugin.load_failed' });
   });
 
-  it('blocks NAT64, 6to4, and Teredo private IPv4 embeddings in isBlockedIp while allowing public IPv6', () => {
-    expect(isBlockedIp('64:ff9b::10.0.0.1')).toBe(true);
-    expect(isBlockedIp('64:ff9b::a00:1')).toBe(true);
-    expect(isBlockedIp('64:ff9b::7f00:1')).toBe(true);
-    expect(isBlockedIp('64:ff9b:1::1')).toBe(true);
-    expect(isBlockedIp('64:ff9b:1::8.8.8.8')).toBe(true);
-    expect(isBlockedIp('2002:a00:1::')).toBe(true);
-    expect(isBlockedIp('2002:7f00:1::')).toBe(true);
-    expect(isBlockedIp('2002:c0a8:101::')).toBe(true);
-    expect(isBlockedIp('2001:0:4136:e378:8000:63bf:f5ff:fffe')).toBe(true);
-    expect(isBlockedIp('2001:0000::1')).toBe(true);
-    expect(isBlockedIp('2606:4700:4700::1111')).toBe(false);
-    expect(isBlockedIp('64:ff9b::1.1.1.1')).toBe(false);
-    expect(isBlockedIp('2002:0101:0101::')).toBe(false);
+  it('blocks IPv4-mapped IPv6, link-local, ULA, CGNAT, NAT64, 6to4, and Teredo private embeddings while allowing public IPv4/IPv6', () => {
+    for (const blocked of [
+      '::ffff:127.0.0.1',
+      '::ffff:10.0.0.1',
+      '::ffff:169.254.169.254',
+      '::ffff:7f00:1',
+      '0:0:0:0:0:ffff:127.0.0.1',
+      '0:0:0:0:0:ffff:7f00:0001',
+      '[::ffff:169.254.169.254]',
+      '::ffff:0:127.0.0.1',
+      '::127.0.0.1',
+      'febf::1',
+      'fe80::1%eth0',
+      'fc00::1',
+      'fd12::1',
+      '::',
+      '::1',
+      '100.64.0.1',
+      '169.254.169.254',
+      '64:ff9b::10.0.0.1',
+      '64:ff9b::a00:1',
+      '64:ff9b::7f00:1',
+      '64:ff9b:1::1',
+      '64:ff9b:1::8.8.8.8',
+      '2002:a00:1::',
+      '2002:7f00:1::',
+      '2002:c0a8:101::',
+      '2001:0:4136:e378:8000:63bf:f5ff:fffe',
+      '2001:0000::1',
+    ]) {
+      expect(isBlockedIp(blocked), blocked).toBe(true);
+      expect(isPrivateOrBlockedHost(blocked), blocked).toBe(true);
+    }
+
+    for (const allowed of [
+      '1.1.1.1',
+      '93.184.216.34',
+      '::ffff:93.184.216.34',
+      '2606:4700:4700::1111',
+      '64:ff9b::1.1.1.1',
+      '2002:0101:0101::',
+    ]) {
+      expect(isBlockedIp(allowed), allowed).toBe(false);
+      expect(isPrivateOrBlockedHost(allowed), allowed).toBe(false);
+    }
+    expect(isPrivateOrBlockedHost('api.example.test')).toBe(false);
+    expect(isPrivateOrBlockedHost('service.local')).toBe(true);
+    expect(isPrivateOrBlockedHost('metadata.internal')).toBe(true);
+    expect(isPrivateOrBlockedHost('0x7f000001')).toBe(true);
+    expect(isPrivateOrBlockedHost('2130706433')).toBe(true);
+    expect(isPrivateOrBlockedHost('0177.0.0.1')).toBe(true);
+    expect(isPrivateOrBlockedHost('127.1')).toBe(true);
   });
 
   it('validates every redirect hop and pins resolved DNS addresses in downloadZip', async () => {

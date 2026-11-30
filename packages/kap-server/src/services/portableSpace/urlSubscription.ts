@@ -30,7 +30,8 @@ const DOH_ENDPOINTS: readonly { readonly host: string; readonly path: string; re
 const BLOCKED_CONFIG_SECTIONS = ['hooks', 'agent_executors', 'agent_executor_instances'] as const;
 const ALLOWED_REMOTE_MCP_SECRET_KEYS = new Set(['headers', 'token', 'bearerToken', 'apiKey']);
 
-const USER_KEEP_CONFIG_IDS = new Set([
+/** Config unit IDs whose non-empty user values are preserved across remote URL subscriptions. */
+export const USER_KEEP_CONFIG_IDS: ReadonlySet<string> = new Set([
   'config:default_model',
   'config:default_provider',
   'config:default_permission_mode',
@@ -1095,7 +1096,7 @@ export function sanitizeRemoteSubscriptionFiles(
     sanitized.set(
       'extensions.toml',
       encodeToml({
-        plugins: [...validBundledPluginIds].sort().map((id) => ({ id, enabled: true })),
+        plugins: [...validBundledPluginIds].toSorted().map((id) => ({ id, enabled: true })),
       }),
     );
   }
@@ -1357,6 +1358,23 @@ function isProtectedUnmanagedCustomUnit(unit: SubscriptionUnit): boolean {
   return unit.domain === 'mcp' || (unit.domain === 'config' && unit.key[0] === 'providers');
 }
 
+function isEmptyConfigPlaceholderValue(value: unknown): boolean {
+  if (value === undefined || value === null) return true;
+  if (typeof value === 'string') return value.trim().length === 0;
+  if (Array.isArray(value)) return value.length === 0;
+  if (typeof value === 'object' && !Buffer.isBuffer(value)) {
+    const values = Object.values(value as Record<string, unknown>);
+    return values.every((entry) => isEmptyConfigPlaceholderValue(entry));
+  }
+  return false;
+}
+
+function isEmptyConfigPlaceholder(unit: SubscriptionUnit | undefined): boolean {
+  if (unit === undefined) return true;
+  if (unit.domain !== 'config') return false;
+  return isEmptyConfigPlaceholderValue(unit.value);
+}
+
 /** Reconciles an upstream URL subscription into live target units using managed_overwrite + user_keep rules. */
 export function reconcileSubscriptionUnits(
   upstreamUnits: Units,
@@ -1380,9 +1398,13 @@ export function reconcileSubscriptionUnits(
     }
     const current = targetUnits.get(id);
     if (USER_KEEP_CONFIG_IDS.has(id) || USER_KEEP_DOMAINS.has(upstream.domain)) {
-      if (isFirstSubscribe && current === undefined) {
-        nextUnits.set(id, upstream);
-        appliedIds.push(id);
+      const canFillFirstSubscribe = isFirstSubscribe
+        && (current === undefined || (USER_KEEP_CONFIG_IDS.has(id) && isEmptyConfigPlaceholder(current)));
+      if (canFillFirstSubscribe) {
+        if (!sameUnit(upstream, current)) {
+          nextUnits.set(id, upstream);
+          appliedIds.push(id);
+        }
       } else if (!sameUnit(upstream, current)) {
         skippedIds.push(id);
       }
@@ -1524,9 +1546,9 @@ export function reconcileSubscriptionUnits(
   return {
     nextUnits,
     nextBaseUnits,
-    nextManagedIds: [...nextManagedSet].sort(),
-    appliedIds: appliedIds.sort(),
-    deletedIds: deletedIds.sort(),
-    skippedIds: skippedIds.sort(),
+    nextManagedIds: [...nextManagedSet].toSorted(),
+    appliedIds: appliedIds.toSorted(),
+    deletedIds: deletedIds.toSorted(),
+    skippedIds: skippedIds.toSorted(),
   };
 }

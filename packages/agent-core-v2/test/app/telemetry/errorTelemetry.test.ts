@@ -8,12 +8,16 @@ import {
 import {
   ErrorTelemetryAppender,
   ErrorTelemetryService,
+  extractRedactedErrorSummary,
   projectErrorTelemetryEvent,
+  projectUnexpectedErrorEvent,
   sanitizeErrorTelemetryMessage,
   type ErrorTelemetryBatchPayload,
 } from '#/app/telemetry/errorTelemetryService';
+import type { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import type { IConfigService } from '#/app/config/config';
 import type { ITelemetryService } from '#/app/telemetry/telemetry';
+import { Error2, ErrorCodes } from '#/errors';
 import type { IFileSystemStorageService } from '#/persistence/interface/storage';
 
 describe('errorTelemetryConfig', () => {
@@ -66,10 +70,12 @@ describe('ErrorTelemetryAppender', () => {
   it('batches only error events, scrubs paths/tokens, sends bearer auth, and drops network errors silently', async () => {
     const sent: { url: string; headers: Record<string, string>; body: ErrorTelemetryBatchPayload }[] = [];
     const fetchFn = vi.fn<typeof fetch>(async (input, init) => {
+      const urlText = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const bodyText = typeof init?.body === 'string' ? init.body : '';
       sent.push({
-        url: String(input),
+        url: urlText,
         headers: (init?.headers ?? {}) as Record<string, string>,
-        body: JSON.parse(String(init?.body)) as ErrorTelemetryBatchPayload,
+        body: JSON.parse(bodyText) as ErrorTelemetryBatchPayload,
       });
       return new Response(null, { status: 204 });
     });
@@ -135,8 +141,8 @@ describe('ErrorTelemetryAppender', () => {
       model_id: 'gemini-4-neon',
       provider_id: 'anthropic',
       duration_ms: 340,
+      message_redacted: 'Failed reading <path> with <redacted>',
     });
-    expect(req.body.events[0]!.message_redacted).toBeUndefined();
 
     expect(req.body.events[1]).toMatchObject({
       category: 'tool',
@@ -149,8 +155,8 @@ describe('ErrorTelemetryAppender', () => {
       category: 'unexpected',
       event: 'unexpected_error',
       error_code: 'Error',
+      message_redacted: 'Crash at <path> using <redacted>',
     });
-    expect(req.body.events[2]!.message_redacted).toBeUndefined();
 
     const failingAppender = new ErrorTelemetryAppender({
       getConfig: () => ({
@@ -283,12 +289,109 @@ describe('ErrorTelemetryAppender', () => {
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     const [, init] = fetchSpy.mock.calls[0]!;
     expect(init?.redirect).toBe('error');
-    const body = JSON.parse(String(init?.body)) as ErrorTelemetryBatchPayload;
+    const body = JSON.parse(typeof init?.body === 'string' ? init.body : '') as ErrorTelemetryBatchPayload;
     const ev = body.events[0]!;
     expect(ev.error_code!.length).toBeLessThanOrEqual(128);
     expect(ev.error_code).not.toContain('sk-secret-token123456');
     expect(ev.error_code).not.toContain('https://evil.example.test');
     expect(ev.provider_id).not.toContain('leak999999');
     expect(ev.tool_name).not.toContain('C:\\Users\\bob');
+  });
+
+  it('reports real bootstrap kiki_version and populates redacted message_redacted for Error, Error2, and tool errors', async () => {
+    const configState: Record<string, unknown> = {
+      errorTelemetry: {
+        enabled: true,
+        endpoint: 'https://api.example.test/v1/kiki/telemetry',
+        flush_interval_ms: 60_000,
+        max_batch_size: 10,
+      },
+    };
+    const capturedBodies: ErrorTelemetryBatchPayload[] = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn<typeof fetch>(async (_input, init) => {
+      capturedBodies.push(JSON.parse(typeof init?.body === 'string' ? init.body : '') as ErrorTelemetryBatchPayload);
+      return new Response(null, { status: 204 });
+    });
+    const appenders: { track: (e: string, p?: Record<string, unknown>) => void }[] = [];
+    const service = new ErrorTelemetryService(
+      {
+        get: ((domain: string) => configState[domain]) as IConfigService['get'],
+        onDidChangeConfiguration: (() => ({ dispose() {} })) as unknown as IConfigService['onDidChangeConfiguration'],
+      } as IConfigService,
+      {
+        addAppender: (appender: { track: (e: string, p?: Record<string, unknown>) => void }) => {
+          appenders.push(appender);
+          return { dispose() {} };
+        },
+      } as unknown as ITelemetryService,
+      {
+        read: async () => new TextEncoder().encode(JSON.stringify({ client_id: 'cid-version' })),
+        write: async () => undefined,
+      } as unknown as IFileSystemStorageService,
+      {
+        clientIdentity: { productName: 'kiki', version: '0.7.0', platform: 'win32' },
+      } as unknown as IBootstrapService,
+    );
+    try {
+      appenders[0]!.track('tool_call', {
+        tool_name: 'AgentRun',
+        outcome: 'error',
+        error_type: 'error',
+        error_message: extractRedactedErrorSummary(
+          'subagent error: Failed reading E:/lab/secret.toml via https://internal.example.test/key with Bearer sk-secret-99999999\nstack line 2 should drop',
+          240,
+        ),
+        duration_ms: 120,
+      });
+      await service.flush();
+      expect(capturedBodies).toHaveLength(1);
+      const body = capturedBodies[0]!;
+      expect(body.kiki_version).toBe('0.7.0');
+      expect(body.kiki_version).not.toBe('unknown');
+      expect(body.events[0]).toMatchObject({
+        category: 'tool',
+        event: 'tool_call',
+        tool_name: 'AgentRun',
+        message_redacted: 'subagent error: Failed reading <path> via <url> with <redacted>',
+      });
+      expect(body.events[0]!.message_redacted).not.toContain('sk-secret-99999999');
+      expect(body.events[0]!.message_redacted).not.toContain('E:/lab/secret.toml');
+      expect(body.events[0]!.message_redacted).not.toContain('stack line 2');
+    } finally {
+      await service.shutdown();
+      service.dispose();
+      globalThis.fetch = origFetch;
+    }
+
+    const err2 = new Error2(
+      ErrorCodes.VALIDATION_FAILED,
+      'Invalid config at /Users/alice/.kiki/config.toml with api_key=tok_secret_12345',
+      { details: { statusCode: 422 } },
+    );
+    const projectedErr2 = projectUnexpectedErrorEvent(err2);
+    expect(projectedErr2.error_code).toBe(ErrorCodes.VALIDATION_FAILED);
+    expect(projectedErr2.status_code).toBe(422);
+    expect(projectedErr2.message_redacted).toBe('Invalid config at <path> with <redacted>');
+
+    const plainObjEvent = projectUnexpectedErrorEvent({
+      code: 'ECONNRESET',
+      message: 'Upstream reset from https://gw.example.test/v1',
+    });
+    expect(plainObjEvent.error_code).toBe('ECONNRESET');
+    expect(plainObjEvent.message_redacted).toBe('Upstream reset from <url>');
+
+    const secretAndPathScrubbed = sanitizeErrorTelemetryMessage(
+      'Failed /usr/local/bin/tool and /data/lab/exp.csv with AKIAIOSFODNN7EXAMPLE ghp_abcdefghijklmnopqrstuvwxyz123456 xoxb-1234567890-abcdef eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.signature_payload_value and -----BEGIN PRIVATE KEY-----abc-----END PRIVATE KEY-----',
+    );
+    expect(secretAndPathScrubbed).not.toContain('/usr/local');
+    expect(secretAndPathScrubbed).not.toContain('/data/lab');
+    expect(secretAndPathScrubbed).not.toContain('AKIAIOSFODNN7EXAMPLE');
+    expect(secretAndPathScrubbed).not.toContain('ghp_abcdefghijklmnopqrstuvwxyz123456');
+    expect(secretAndPathScrubbed).not.toContain('xoxb-1234567890-abcdef');
+    expect(secretAndPathScrubbed).not.toContain('eyJhbGciOiJIUzI1NiJ9');
+    expect(secretAndPathScrubbed).not.toContain('BEGIN PRIVATE KEY');
+    expect(secretAndPathScrubbed).toContain('<path>');
+    expect(secretAndPathScrubbed).toContain('<redacted>');
   });
 });

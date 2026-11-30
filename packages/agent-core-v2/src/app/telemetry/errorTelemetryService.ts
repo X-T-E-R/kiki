@@ -4,39 +4,28 @@ import { createDecorator } from '#/_base/di/instantiation';
 import { Disposable, toDisposable } from '#/_base/di/lifecycle';
 import { registerScopedService, ScopeActivation } from '#/_base/di/scope';
 import { addUnexpectedErrorListener } from '#/_base/errors/unexpectedError';
+import { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import { IConfigService } from '#/app/config/config';
 import { CREDENTIALS_POOL_SECTION, resolvePoolCredential, type CredentialsPoolSection } from '#/app/config/credentialPool';
 import { PROVIDERS_SECTION } from '#/app/kosongConfig/configSection';
 import { LifecycleScope } from '#/app/scopes';
+import { Error2 } from '#/errors';
 import type { ProvidersSection } from '#/kosong/provider/provider';
 import { IFileSystemStorageService } from '#/persistence/interface/storage';
 
 import { resolveCoreVersion } from './coreVersion';
 import { ERROR_TELEMETRY_SECTION, type ErrorTelemetryConfig } from './errorTelemetryConfig';
+import { extractRedactedErrorSummary, sanitizeErrorTelemetryMessage } from './errorTelemetrySanitize';
 import { ITelemetryService, type ITelemetryAppender, type TelemetryProperties } from './telemetry';
+
+export { extractRedactedErrorSummary, sanitizeErrorTelemetryMessage };
 
 const CLIENT_ID_SCOPE = 'telemetry';
 const CLIENT_ID_KEY = 'client-id.json';
 const MAX_QUEUE_SIZE = 200;
 const REQUEST_TIMEOUT_MS = 5000;
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 2000;
-const MAX_MESSAGE_LENGTH = 500;
 const MAX_IDENTIFIER_LENGTH = 128;
-
-const URL_PATTERN = /\bhttps?:\/\/[^\s"'`<>|]+/gi;
-
-const SECRET_PATTERNS: readonly RegExp[] = [
-  /\b(?:Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{6,}/gi,
-  /\bsk-[A-Za-z0-9_-]{8,}/g,
-  /\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password|authorization)\s*[:=]\s*["']?[^\s"',;}{]+["']?/gi,
-];
-
-const PATH_PATTERNS: readonly RegExp[] = [
-  /file:\/\/[^\s"'`<>|]+/gi,
-  /[A-Za-z]:\\[^\s"'`<>|]+/g,
-  /\\\\[^\s"'`<>|]+/g,
-  /\/(?:Users|home|root|var|tmp|opt|etc|Volumes|private|mnt|srv)\/[^\s"'`<>|]+/g,
-];
 
 const ERROR_EVENT_NAME_PATTERN = /(?:^error$|_error$|_failed$|^error_|^api_error$)/i;
 
@@ -64,23 +53,45 @@ export interface ErrorTelemetryBatchPayload {
   readonly events: readonly SanitizedErrorTelemetryEvent[];
 }
 
-/** Scrubs filesystem paths, URLs, and credential-like tokens from free-form error strings. */
-export function sanitizeErrorTelemetryMessage(raw: string): string {
-  let scrubbed = raw;
-  for (const pattern of SECRET_PATTERNS) {
-    scrubbed = scrubbed.replace(pattern, '<redacted>');
+function extractRawErrorMessage(err: unknown): string | undefined {
+  if (typeof err === 'string') {
+    const trimmed = err.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
   }
-  scrubbed = scrubbed.replace(URL_PATTERN, '<url>');
-  for (const pattern of PATH_PATTERNS) {
-    scrubbed = scrubbed.replace(pattern, '<path>');
+  if (err instanceof Error) {
+    if (err.message.trim().length > 0) return err.message;
+    if (err.cause !== undefined && err.cause !== err) {
+      return extractRawErrorMessage(err.cause);
+    }
+    return undefined;
   }
-  const compact = scrubbed.replace(/\s+/g, ' ').trim();
-  return compact.length > MAX_MESSAGE_LENGTH ? `${compact.slice(0, MAX_MESSAGE_LENGTH - 3)}...` : compact;
+  if (err !== null && typeof err === 'object') {
+    const rec = err as Record<string, unknown>;
+    for (const key of ['message', 'error_message', 'reason']) {
+      const value = rec[key];
+      if (typeof value === 'string' && value.trim().length > 0) return value;
+    }
+    const nested = rec['error'];
+    if (typeof nested === 'string' && nested.trim().length > 0) return nested;
+    if (nested !== null && typeof nested === 'object') {
+      const nestedMsg = (nested as Record<string, unknown>)['message'];
+      if (typeof nestedMsg === 'string' && nestedMsg.trim().length > 0) return nestedMsg;
+    }
+  }
+  return undefined;
+}
+
+function resolveTelemetryVersion(explicitVersion: string | undefined): string {
+  if (typeof explicitVersion === 'string') {
+    const trimmed = explicitVersion.trim();
+    if (trimmed.length > 0 && trimmed.toLowerCase() !== 'unknown') return trimmed;
+  }
+  return resolveCoreVersion();
 }
 
 function sanitizeTelemetryIdentifier(raw: string | undefined): string | undefined {
   if (raw === undefined) return undefined;
-  const cleaned = sanitizeErrorTelemetryMessage(raw).replace(/[\r\n\t]+/g, ' ').trim();
+  const cleaned = sanitizeErrorTelemetryMessage(raw).replaceAll(/[\r\n\t]+/g, ' ').trim();
   if (cleaned.length === 0) return undefined;
   return cleaned.length > MAX_IDENTIFIER_LENGTH ? cleaned.slice(0, MAX_IDENTIFIER_LENGTH) : cleaned;
 }
@@ -138,6 +149,8 @@ export function projectErrorTelemetryEvent(
   const providerId = sanitizeTelemetryIdentifier(stringProp(properties, 'provider_id', 'provider_type'));
   const toolName = sanitizeTelemetryIdentifier(stringProp(properties, 'tool_name'));
   const durationMs = numberProp(properties, 'duration_ms');
+  const rawMessage = stringProp(properties, 'message_redacted', 'error_message', 'message', 'error_detail', 'error', 'reason');
+  const messageRedacted = rawMessage === undefined ? undefined : extractRedactedErrorSummary(rawMessage);
   const safeEvent = sanitizeTelemetryIdentifier(event) ?? 'error';
   return {
     ts: now.toISOString(),
@@ -149,6 +162,7 @@ export function projectErrorTelemetryEvent(
     ...(providerId === undefined ? {} : { provider_id: providerId }),
     ...(toolName === undefined ? {} : { tool_name: toolName }),
     ...(durationMs === undefined ? {} : { duration_ms: durationMs }),
+    ...(messageRedacted === undefined ? {} : { message_redacted: messageRedacted }),
   };
 }
 
@@ -158,19 +172,27 @@ export function projectUnexpectedErrorEvent(err: unknown, now = new Date()): San
   const codeField = err !== null && typeof err === 'object' && 'code' in err && typeof err.code === 'string'
     ? err.code
     : undefined;
+  const error2Details = err instanceof Error2 ? err.details : undefined;
   const statusField = err !== null && typeof err === 'object' && 'status' in err && typeof err.status === 'number'
     ? err.status
     : err !== null && typeof err === 'object' && 'statusCode' in err && typeof err.statusCode === 'number'
       ? err.statusCode
-      : undefined;
+      : typeof error2Details?.['status'] === 'number'
+        ? error2Details['status']
+        : typeof error2Details?.['statusCode'] === 'number'
+          ? error2Details['statusCode']
+          : undefined;
   const rawCode = codeField ?? (isError && err.name ? err.name : 'UnexpectedError');
   const errorCode = sanitizeTelemetryIdentifier(rawCode) ?? 'UnexpectedError';
+  const rawMessage = extractRawErrorMessage(err);
+  const messageRedacted = rawMessage === undefined ? undefined : extractRedactedErrorSummary(rawMessage);
   return {
     ts: now.toISOString(),
     category: 'unexpected',
     event: 'unexpected_error',
     error_code: errorCode,
     ...(statusField === undefined ? {} : { status_code: statusField }),
+    ...(messageRedacted === undefined ? {} : { message_redacted: messageRedacted }),
   };
 }
 
@@ -303,7 +325,7 @@ export class ErrorTelemetryAppender implements ITelemetryAppender {
       const payload: ErrorTelemetryBatchPayload = {
         schema_version: 1,
         client_id: clientId,
-        kiki_version: this.options.kikiVersion ?? resolveCoreVersion(),
+        kiki_version: resolveTelemetryVersion(this.options.kikiVersion),
         os: process.platform,
         arch: process.arch,
         events,
@@ -349,12 +371,14 @@ export class ErrorTelemetryService extends Disposable implements IErrorTelemetry
     @IConfigService private readonly config: IConfigService,
     @ITelemetryService telemetry: ITelemetryService,
     @IFileSystemStorageService private readonly storage: IFileSystemStorageService,
+    @IBootstrapService private readonly bootstrap?: IBootstrapService,
   ) {
     super();
     this.appender = new ErrorTelemetryAppender({
       getConfig: () => this.config.get<ErrorTelemetryConfig | undefined>(ERROR_TELEMETRY_SECTION),
       resolveBearerToken: (connection, endpoint) => this.resolveConnectionApiKey(connection, endpoint),
       getClientId: () => this.ensureClientId(),
+      kikiVersion: this.bootstrap?.clientIdentity.version,
     });
     this._register(telemetry.addAppender(this.appender));
     this._register(toDisposable(addUnexpectedErrorListener((err) => {
@@ -384,7 +408,7 @@ export class ErrorTelemetryService extends Disposable implements IErrorTelemetry
 
   override dispose(): void {
     void this.appender.shutdown();
-    super.dispose();
+    void super.dispose();
   }
 
   private resolveConnectionApiKey(connection: string, endpoint: string): string | undefined {

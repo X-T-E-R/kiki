@@ -2284,19 +2284,36 @@ describe('rawGatewayQuota pool deduplication and channel matching', () => {
       'http://sub.localhost./raw/1',
       'http://127.0.0.1/raw/1',
       'http://100.64.0.1/raw/1',
+      'http://169.254.169.254/raw/1',
+      'http://[::]/raw/1',
+      'http://[::1]/raw/1',
       'http://[::ffff:127.0.0.1]/raw/1',
       'http://[::ffff:10.0.0.1]/raw/1',
+      'http://[::ffff:169.254.169.254]/raw/1',
+      'http://[::ffff:7f00:1]/raw/1',
+      'http://[0:0:0:0:0:ffff:127.0.0.1]/raw/1',
       'http://[::ffff:192.168.1.1]/raw/1',
       'http://[fe81::1]/raw/1',
+      'http://[febf::1]/raw/1',
       'http://[fec0::1]/raw/1',
       'http://[fc00::1]/raw/1',
       'http://[fd12::1]/raw/1',
+      'http://[64:ff9b::10.0.0.1]/raw/1',
+      'http://[2002:7f00:1::]/raw/1',
     ]) {
       expect(parseRawGatewayRoute(blocked), blocked).toBeUndefined();
     }
 
     expect(parseRawGatewayRoute('https://api.example.test/raw/42')).toEqual({
       origin: 'https://api.example.test',
+      channelId: '42',
+    });
+    expect(parseRawGatewayRoute('https://93.184.216.34/raw/42')).toEqual({
+      origin: 'https://93.184.216.34',
+      channelId: '42',
+    });
+    expect(parseRawGatewayRoute('https://[2606:4700:4700::1111]/raw/42')).toEqual({
+      origin: 'https://[2606:4700:4700::1111]',
       channelId: '42',
     });
     expect(parseRawGatewayRoute('http://[::ffff:93.184.216.34]/raw/42')).toEqual({

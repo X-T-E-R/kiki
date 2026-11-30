@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { posix as posixPath } from 'node:path';
 import {
   parseAgentFileText,
   parseAgentRouteFileText,
@@ -28,7 +29,7 @@ import {
   groupUnitsIntoSelectableEntities,
   type SelectableEntity,
 } from './subscriptionScopes';
-import { object, parseToml, type Data, type SpaceUnit, type Units } from './treeProjection';
+import { object, parseToml, type Units } from './treeProjection';
 
 const SPECIAL_MODEL_ALIASES = new Set(['inherit', 'auto']);
 
@@ -82,37 +83,80 @@ function extractPromptOverrideFiles(raw: unknown): string[] {
   return [...result];
 }
 
+interface RecipeResolutionContext {
+  readonly entityById: ReadonlyMap<string, SelectableEntity>;
+  readonly entityIdByMemberUnitId: ReadonlyMap<string, string>;
+  readonly recipeEntryByManifestId: ReadonlyMap<string, { readonly entityId: string; readonly unitId: string }>;
+  readonly targetUnits: Units;
+}
+
 function extractRecipeRef(rawRecipe: unknown): string | undefined {
-  if (typeof rawRecipe === 'string') return asNonEmptyString(rawRecipe);
-  const rec = object(rawRecipe);
-  return asNonEmptyString(rec['source']) ?? asNonEmptyString(rec['id']) ?? asNonEmptyString(rec['path']);
+  let raw: string | undefined;
+  if (typeof rawRecipe === 'string') {
+    raw = asNonEmptyString(rawRecipe);
+  } else {
+    const rec = object(rawRecipe);
+    raw = asNonEmptyString(rec['source']) ?? asNonEmptyString(rec['id']) ?? asNonEmptyString(rec['path']);
+  }
+  if (raw === undefined || raw.toLowerCase() === 'off') return undefined;
+  return raw;
 }
 
 function resolveRecipeTargetEntityId(
   ref: string,
-  packEntities: ReadonlyMap<string, SelectableEntity>,
-  targetUnits: Units,
+  ctx: RecipeResolutionContext,
+  baseDir?: string,
 ): { readonly toId?: string; readonly liveSatisfied: boolean } {
-  const normalized = ref.replaceAll('\\', '/').replace(/^\.\//u, '');
+  const cleaned = ref.replaceAll('\\', '/').replace(/\/+$/u, '');
+  const normalized = cleaned.replace(/^\.\//u, '');
   const candidates: string[] = [];
-  if (normalized.startsWith('recipes/')) {
-    candidates.push(encodeUnitId('recipes', [normalized]));
-    if (!normalized.endsWith('.toml')) {
-      candidates.push(encodeUnitId('recipes', [`${normalized}/recipe.toml`]));
-      candidates.push(encodeUnitId('recipes', [`${normalized}.toml`]));
+  const pushCandidate = (id: string) => {
+    if (!candidates.includes(id)) candidates.push(id);
+  };
+  const pushRecipePathCandidates = (recipePath: string) => {
+    pushCandidate(encodeUnitId('recipes', [recipePath]));
+    if (!recipePath.endsWith('.toml')) {
+      pushCandidate(encodeUnitId('recipes', [`${recipePath}/recipe.toml`]));
+      pushCandidate(encodeUnitId('recipes', [`${recipePath}.toml`]));
     }
+  };
+
+  if (normalized.startsWith('installation:')) {
+    const installId = normalized.slice('installation:'.length).trim();
+    if (installId.length > 0) pushCandidate(encodeUnitId('recipes', ['installation', installId]));
+  } else if (normalized.startsWith('recipes/')) {
+    pushRecipePathCandidates(normalized);
+  } else if (baseDir !== undefined && (cleaned.startsWith('./') || cleaned.startsWith('../') || normalized.includes('/') || normalized.endsWith('.toml'))) {
+    const joined = posixPath.normalize(posixPath.join(baseDir, cleaned));
+    if (joined.startsWith('recipes/')) {
+      pushRecipePathCandidates(joined);
+    }
+  } else if (!normalized.includes('/') && !normalized.endsWith('.toml')) {
+    pushCandidate(encodeUnitId('recipes', ['installation', normalized]));
+    pushRecipePathCandidates(`recipes/${normalized}`);
   } else {
-    candidates.push(encodeUnitId('recipes', ['installation', normalized]));
-    candidates.push(encodeUnitId('recipes', [`recipes/${normalized}/recipe.toml`]));
-    candidates.push(encodeUnitId('recipes', [`recipes/${normalized}.toml`]));
+    pushCandidate(encodeUnitId('recipes', [normalized]));
   }
+
   for (const id of candidates) {
-    if (packEntities.has(id)) {
-      return { toId: id, liveSatisfied: targetUnits.has(id) };
+    const ownerId = ctx.entityIdByMemberUnitId.get(id) ?? (ctx.entityById.has(id) ? id : undefined);
+    if (ownerId !== undefined) {
+      return { toId: ownerId, liveSatisfied: ctx.targetUnits.has(id) || ctx.targetUnits.has(ownerId) };
     }
   }
+
+  if (!normalized.includes('/') && !normalized.endsWith('.toml')) {
+    const byManifest = ctx.recipeEntryByManifestId.get(normalized);
+    if (byManifest !== undefined) {
+      return {
+        toId: byManifest.entityId,
+        liveSatisfied: ctx.targetUnits.has(byManifest.unitId) || ctx.targetUnits.has(byManifest.entityId),
+      };
+    }
+  }
+
   for (const id of candidates) {
-    if (targetUnits.has(id)) {
+    if (ctx.targetUnits.has(id)) {
       return { toId: id, liveSatisfied: true };
     }
   }
@@ -455,6 +499,28 @@ export function buildSubscriptionDependencyGraph(
     }
   }
 
+  const recipeEntryByManifestId = new Map<string, { readonly entityId: string; readonly unitId: string }>();
+  for (const entity of entities) {
+    if (entity.domain !== 'recipes') continue;
+    for (const memberId of entity.memberUnitIds) {
+      const memberUnit = packUnits.get(memberId);
+      if (memberUnit === undefined || !Buffer.isBuffer(memberUnit.value) || !memberUnit.path.endsWith('.toml')) continue;
+      try {
+        const parsed = recipeManifestSchema.safeParse(parseToml(memberUnit.value));
+        if (parsed.success && !recipeEntryByManifestId.has(parsed.data.id)) {
+          recipeEntryByManifestId.set(parsed.data.id, { entityId: entity.id, unitId: memberId });
+        }
+      } catch {
+      }
+    }
+  }
+  const recipeCtx: RecipeResolutionContext = {
+    entityById,
+    entityIdByMemberUnitId,
+    recipeEntryByManifestId,
+    targetUnits,
+  };
+
   const metadataByEntityId = new Map<string, ParsedEntityMetadata>();
   const allSlots: PortableSpaceBindingSlot[] = [];
   const recipeConsumersByRecipeEntityId = new Map<string, string[]>();
@@ -485,7 +551,7 @@ export function buildSubscriptionDependencyGraph(
       }
       const recipeRef = extractRecipeRef(cfg['recipe']);
       if (recipeRef !== undefined) {
-        const resolved = resolveRecipeTargetEntityId(recipeRef, entityById, targetUnits);
+        const resolved = resolveRecipeTargetEntityId(recipeRef, recipeCtx);
         if (resolved.toId !== undefined) {
           addEdge(edges, { toId: resolved.toId, kind: 'hard', via: 'recipe', liveSatisfied: resolved.liveSatisfied });
           if (!entityById.has(resolved.toId) && !resolved.liveSatisfied) blockedDependencyIds.push(resolved.toId);
@@ -519,7 +585,7 @@ export function buildSubscriptionDependencyGraph(
         }
         const recipeRef = extractRecipeRef(parsed.recipe);
         if (recipeRef !== undefined) {
-          const resolved = resolveRecipeTargetEntityId(recipeRef, entityById, targetUnits);
+          const resolved = resolveRecipeTargetEntityId(recipeRef, recipeCtx);
           if (resolved.toId !== undefined) {
             addEdge(edges, { toId: resolved.toId, kind: 'hard', via: 'recipe', liveSatisfied: resolved.liveSatisfied });
             if (!entityById.has(resolved.toId) && !resolved.liveSatisfied) blockedDependencyIds.push(resolved.toId);
@@ -618,38 +684,46 @@ export function buildSubscriptionDependencyGraph(
         });
       }
     } else if (unit.domain === 'recipes' && Buffer.isBuffer(unit.value) && unit.path.endsWith('.toml')) {
-      try {
-        const rawToml = parseToml(unit.value);
-        const parsed = recipeManifestSchema.safeParse(rawToml);
-        if (parsed.success && parsed.data.extends !== undefined) {
-          const ext = parsed.data.extends.source;
-          if (!/^https?:\/\//i.test(ext)) {
-            const resolved = resolveRecipeTargetEntityId(ext, entityById, targetUnits);
-            if (resolved.toId !== undefined && resolved.toId !== entity.id) {
-              addEdge(edges, { toId: resolved.toId, kind: 'hard', via: 'recipe_extends', liveSatisfied: resolved.liveSatisfied });
-              if (!entityById.has(resolved.toId) && !resolved.liveSatisfied) blockedDependencyIds.push(resolved.toId);
+      for (const memberId of entity.memberUnitIds) {
+        const memberUnit = packUnits.get(memberId);
+        if (memberUnit === undefined || !Buffer.isBuffer(memberUnit.value) || !memberUnit.path.endsWith('.toml')) continue;
+        try {
+          const rawToml = parseToml(memberUnit.value);
+          const parsed = recipeManifestSchema.safeParse(rawToml);
+          if (parsed.success && parsed.data.extends !== undefined) {
+            const ext = parsed.data.extends.source;
+            if (!/^https?:\/\//i.test(ext)) {
+              const resolved = resolveRecipeTargetEntityId(ext, recipeCtx, posixPath.dirname(memberUnit.path));
+              if (resolved.toId !== undefined && resolved.toId !== entity.id) {
+                addEdge(edges, { toId: resolved.toId, kind: 'hard', via: 'recipe_extends', liveSatisfied: resolved.liveSatisfied });
+                if (!entityById.has(resolved.toId) && !resolved.liveSatisfied) blockedDependencyIds.push(resolved.toId);
+              }
             }
           }
+        } catch (error) {
+          if (memberId === entity.id) {
+            blockedReason = error instanceof Error ? error.message : 'Invalid recipe TOML';
+            excluded.push({
+              id: entity.id,
+              domain: 'recipes',
+              path: entity.path,
+              reason: blockedReason.slice(0, 512),
+            });
+          } else {
+            warnings.push(`Recipe ${memberUnit.path}: ${error instanceof Error ? error.message : 'invalid recipe TOML'}`);
+          }
         }
-      } catch (error) {
-        blockedReason = error instanceof Error ? error.message : 'Invalid recipe TOML';
-        excluded.push({
-          id: entity.id,
-          domain: 'recipes',
-          path: entity.path,
-          reason: blockedReason.slice(0, 512),
-        });
       }
     }
 
-    const hardDependsOnIds = [...new Set(edges.filter((edge) => edge.kind === 'hard').map((edge) => edge.toId))].sort();
-    const softDependsOnIds = [...new Set(edges.filter((edge) => edge.kind === 'soft').map((edge) => edge.toId))].sort();
+    const hardDependsOnIds = [...new Set(edges.filter((edge) => edge.kind === 'hard').map((edge) => edge.toId))].toSorted();
+    const softDependsOnIds = [...new Set(edges.filter((edge) => edge.kind === 'soft').map((edge) => edge.toId))].toSorted();
     metadataByEntityId.set(entity.id, {
       entity,
       dependencyEdges: edges,
       softDependsOnIds,
       hardDependsOnIds,
-      blockedDependencyIds: [...new Set(blockedDependencyIds)].sort(),
+      blockedDependencyIds: [...new Set(blockedDependencyIds)].toSorted(),
       blockedReason,
       warnings,
       coupledCredentialIds: coupledCredentialsByEntityId.get(entity.id) ?? [],
@@ -921,7 +995,7 @@ export function projectModelBindingsForSelection(input: {
 /** Computes a deterministic SHA-256 digest of a sanitized unit map for snapshot/pack identity. */
 export function computePackDigest(units: Units): string {
   const hash = createHash('sha256');
-  const sortedIds = [...units.keys()].sort();
+  const sortedIds = [...units.keys()].toSorted();
   for (const id of sortedIds) {
     const unit = units.get(id)!;
     hash.update(id);

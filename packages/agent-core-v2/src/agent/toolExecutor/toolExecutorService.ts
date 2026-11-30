@@ -51,6 +51,7 @@ import type {
 import { IAgentStateService } from '#/agent/state/agentState';
 import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
 import { ILogService } from '#/_base/log/log';
+import { extractRedactedErrorSummary } from '#/app/telemetry/errorTelemetrySanitize';
 import type { ToolCallEvent } from '#/app/telemetry/events';
 import { ITelemetryService } from '#/app/telemetry/telemetry';
 import { OrderedHookSlot } from '#/hooks';
@@ -423,7 +424,11 @@ export class AgentToolExecutorService implements IAgentToolExecutorService {
       dup_type: dupType,
       trace_id: options.trace?.traceId,
     };
-    if (result.isError === true) properties['error_type'] = toolTelemetryErrorType(outcome);
+    if (result.isError === true) {
+      properties['error_type'] = toolTelemetryErrorType(outcome);
+      const errorMessage = extractRedactedErrorSummary(toolOutputText(result.output), 240);
+      if (errorMessage !== undefined) properties['error_message'] = errorMessage;
+    }
     this.telemetry.track2('tool_call', properties);
   }
 
