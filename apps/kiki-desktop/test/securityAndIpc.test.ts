@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'pathe';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -120,8 +120,8 @@ describe('host path and URL safety', () => {
   });
 
   it('serves kiki-app://localhost static files with SPA fallback, Range, CSP, .woff2, and symlink/traversal guards', async () => {
-    const webDir = makeTempDir();
-    const outsideDir = makeTempDir();
+    const webDir = realpathSync(makeTempDir());
+    const outsideDir = realpathSync(makeTempDir());
     writeFileSync(join(outsideDir, 'secret.txt'), 'TOP_SECRET');
     writeFileSync(join(webDir, 'index.html'), '<!doctype html><title>Kiki</title>');
     const assetsDir = join(webDir, 'assets');
@@ -209,14 +209,16 @@ describe('host path and URL safety', () => {
     writeFileSync(audioFile, Buffer.from([1, 2, 3]));
     writeFileSync(docFile, Buffer.from([4, 5]));
 
+    const winAudioPath = 'C:\\Users\\demo\\voice 世界.mp3';
+    const winDocPath = 'C:\\Users\\demo\\notes.pdf';
     const header = Buffer.alloc(20);
     header.writeUInt32LE(20, 0);
     header.writeInt32LE(1, 16);
-    const widePayload = Buffer.from(`${audioFile}\0${docFile}\0\0`, 'utf16le');
+    const widePayload = Buffer.from(`${winAudioPath}\0${winDocPath}\0\0`, 'utf16le');
     const cfHdrop = new Uint8Array(Buffer.concat([header, widePayload]));
 
     const parsedPaths = parseWindowsCfHdropBuffer(cfHdrop);
-    expect(parsedPaths).toEqual([audioFile, docFile]);
+    expect(parsedPaths).toEqual([winAudioPath, winDocPath]);
 
     // Narrow ANSI (fWide=0) GBK/GB18030 CJK path fallback
     const narrowHeader = Buffer.alloc(20);
@@ -235,7 +237,7 @@ describe('host path and URL safety', () => {
       tempSaveDir: join(dir, 'tmp'),
       showSaveDialog: async () => join(dir, 'blob-out.bin'),
       showOpenDialog: async () => null,
-      readOsClipboardFilePaths: () => parsedPaths,
+      readOsClipboardFilePaths: () => [audioFile, docFile],
       revealInFileManager: () => undefined,
       openWithDefaultApp: async () => undefined,
       openExternal: async () => undefined,

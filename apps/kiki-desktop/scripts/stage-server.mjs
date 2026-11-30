@@ -3,7 +3,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { cp, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, cp, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { builtinModules, createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -454,6 +454,9 @@ export async function stageDesktopServer({ skipGuiBuild = false, env = process.e
       const destAbs = join(serverOutDir, destRel);
       await mkdir(dirname(destAbs), { recursive: true });
       await cp(srcFile, destAbs);
+      if (process.platform !== 'win32' && srcFile.endsWith('spawn-helper')) {
+        await chmod(destAbs, 0o755);
+      }
       if (dep.collect === 'node-pty' && pkgRel === 'lib/unixTerminal.js') {
         const rawUnixTerminal = await readFile(destAbs, 'utf8');
         const patchedUnixTerminal = rawUnixTerminal
