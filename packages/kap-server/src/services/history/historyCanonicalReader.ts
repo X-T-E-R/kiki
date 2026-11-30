@@ -577,7 +577,9 @@ export class HistoryCanonicalReader {
     }
     await validate();
     const snapshot = replay.snapshot();
-    const turn = snapshot.items.find(item => item.kind === 'turn' && item.turnId === resident.turnId);
+    const turn = snapshot.items.find(
+      (item): item is TranscriptTurn => item.kind === 'turn' && item.turnId === resident.turnId,
+    );
     if (turn === undefined) return fail('not_found');
     if (resident.state === 'running' || !transcriptResidentTurnEquals(resident, turn, { matchesOffloadedMediaUrl: matchesDehydratedMediaUrl })) return fail('mismatch');
     this.residentFailures.delete(resident);

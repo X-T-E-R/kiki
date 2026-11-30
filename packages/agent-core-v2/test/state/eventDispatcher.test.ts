@@ -399,9 +399,11 @@ describe('EventDispatcherService', () => {
     await dispatcher.dispatch(new ContextApplyCompaction({
       summary: 'Compacted summary',
       compactedCount: 2,
-      preservedMessages: [{ role: 'user', content: [{ type: 'text', text: 'Summary' }], toolCalls: [], origin: { kind: 'compaction' } }],
     }));
-    expect(agentState.get(contextMemoryKey).length).toBeGreaterThanOrEqual(1);
+    const compacted = agentState.get(contextMemoryKey);
+    expect(compacted.length).toBeGreaterThanOrEqual(1);
+    expect(compacted.some((message) =>
+      message.content.some((part) => part.type === 'text' && part.text.includes('Compacted summary')))).toBe(true);
     expect(dispatcher.history(contextMemoryKey)).toHaveLength(0);
 
     await dispatcher.dispatch(new ContextClear({}));

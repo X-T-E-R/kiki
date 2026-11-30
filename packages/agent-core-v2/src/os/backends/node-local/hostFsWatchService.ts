@@ -362,7 +362,8 @@ class SignalWatchHandle implements IHostFsWatchHandle {
 function topLevelSegment(filename: string): string {
   let end = filename.length;
   for (let i = 0; i < filename.length; i += 1) {
-    const ch = filename.codePointAt(i);
+    /* oxlint-disable-next-line unicorn/prefer-code-point -- ASCII path separator scan checks UTF-16 code units. */
+    const ch = filename.charCodeAt(i);
     if (ch === 47 || ch === 92) {
       end = i;
       break;

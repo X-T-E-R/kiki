@@ -5413,12 +5413,12 @@ describe('SessionEventBroadcaster', () => {
         await boundedBc.subscribe('s-tail-3', t3.target);
         boundedBc.unsubscribe('s-tail-1', t1.target);
 
-        main1.bus.emit({ type: 'turn.started', turnId: 1, origin: { kind: 'user' }, prompt: 'A'.repeat(400) });
-        main2.bus.emit({ type: 'turn.started', turnId: 1, origin: { kind: 'user' }, prompt: 'B'.repeat(400) });
+        main1.bus.emit(agentEvent('turn.started', { turnId: 1, origin: { kind: 'user' }, prompt: 'A'.repeat(400) }));
+        main2.bus.emit(agentEvent('turn.started', { turnId: 1, origin: { kind: 'user' }, prompt: 'B'.repeat(400) }));
         await boundedBc.flushSessionJournal('s-tail-1');
         await boundedBc.flushSessionJournal('s-tail-2');
 
-        main3.bus.emit({ type: 'turn.started', turnId: 1, origin: { kind: 'user' }, prompt: 'C'.repeat(600) });
+        main3.bus.emit(agentEvent('turn.started', { turnId: 1, origin: { kind: 'user' }, prompt: 'C'.repeat(600) }));
         await boundedBc.flushSessionJournal('s-tail-3');
 
         expect(boundedBc.getTotalTailBytes()).toBeLessThanOrEqual(1200);
