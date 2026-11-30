@@ -980,7 +980,7 @@ export const READ_RUN_MIN = 3;
  * Memory tools. The row keeps its record and its view/undo actions; ordinary
  * settled calls fold with the rest of the process, and a running call stays out.
  */
-const MEMORY_TOOL_NAMES: readonly string[] = new Set(['MemoryWrite', 'MemoryRead', 'MemorySearch']);
+const MEMORY_TOOL_NAMES: ReadonlySet<string> = new Set(['MemoryWrite', 'MemoryRead', 'MemorySearch']);
 
 export function isMemoryToolName(name: string): boolean {
   return MEMORY_TOOL_NAMES.has(name);
