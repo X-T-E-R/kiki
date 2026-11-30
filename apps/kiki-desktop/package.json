@@ -168,9 +168,6 @@
       "category": "Development",
       "maintainer": "Kiki Maintainers <maintainers@kiki.dev>",
       "icon": "icons/icon.png",
-      "desktop": {
-        "StartupWMClass": "kiki-desktop"
-      },
       "target": [
         "AppImage",
         "deb"
