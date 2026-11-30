@@ -5030,6 +5030,8 @@ const WorkspaceGroupHeader = memo(function WorkspaceGroupHeader({
   const countText = totalCount !== undefined && totalCount > count
     ? t('sidebar.groupCountOf', { count, total: totalCount })
     : String(count);
+  const hasActions = onNewInWorkspace !== undefined || onTogglePin !== undefined;
+  const bothActions = onNewInWorkspace !== undefined && onTogglePin !== undefined;
   const body = (
     <>
       <span aria-hidden className="flex w-[7px] shrink-0 justify-center">
@@ -5037,31 +5039,34 @@ const WorkspaceGroupHeader = memo(function WorkspaceGroupHeader({
       </span>
       {/* Neutral ink throughout; the only colour on a header is the
           "Current" mark and a folded group's status dot. */}
-      <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
+      <span className="flex min-w-0 flex-1 items-center gap-1.5">
         <span className="min-w-0 truncate">{label}</span>
-        <span data-session-group-count className="shrink-0 font-normal text-ink-faint tabular-nums">{countText}</span>
         {current ? (
           <span data-session-group-current className="shrink-0 text-[12px] leading-4 font-normal text-selected-ink">{t('sidebar.currentWorkspace')}</span>
         ) : null}
+        {foldedLife !== 'idle' ? (
+          <span data-session-group-life={foldedLife} className="flex shrink-0 items-center">
+            <SidebarRowDot signal kind={sidebarDotKindFromLife(foldedLife)} />
+          </span>
+        ) : null}
       </span>
-      {foldedLife !== 'idle' ? (
-        <span data-session-group-life={foldedLife} className="flex shrink-0 items-center">
-          <SidebarRowDot signal kind={sidebarDotKindFromLife(foldedLife)} />
-        </span>
-      ) : null}
-      {onNewInWorkspace !== undefined ? <span aria-hidden className="w-7 shrink-0" /> : null}
-      {/* Trailing slot, as wide as the pin action: a kept pin mark, which
-          the action takes over on hover / focus. */}
+      {/* Trailing meta slot matching session row timestamps: kept pin mark
+          beside the count, hidden while hover/focus reveals the row actions. */}
       <span
-        className={`flex w-7 shrink-0 items-center justify-center text-ink-faint ${
-          onTogglePin === undefined ? '' : 'group-focus-within/ws:invisible group-hover/ws:invisible [@media(hover:none)]:invisible'
+        data-session-group-meta
+        className={`flex shrink-0 items-center gap-1 text-ink-faint ${
+          hasActions ? 'group-focus-within/ws:invisible group-hover/ws:invisible [@media(hover:none)]:hidden' : ''
         }`}
       >
-        {pinned ? <span data-session-group-pinned><PinIcon /></span> : null}
+        {pinned ? <span data-session-group-pinned className="flex items-center"><PinIcon /></span> : null}
+        <span data-session-group-count className="font-normal tabular-nums">{countText}</span>
       </span>
+      {hasActions ? (
+        <span aria-hidden className={`hidden shrink-0 [@media(hover:none)]:block ${bothActions ? 'w-12' : 'w-6'}`} />
+      ) : null}
     </>
   );
-  const rowClass = 'flex h-7 w-full items-center gap-2 pr-1 pl-2 text-left text-[12px] leading-4 font-bold text-ink-soft';
+  const rowClass = 'flex h-7 w-full items-center gap-2 pr-2 pl-2 text-left text-[12px] leading-4 font-bold text-ink-soft';
   return (
     <div className="group/ws sticky top-0 z-[1] bg-canvas" data-session-group-header={groupKey}>
       {foldable ? (
@@ -5089,7 +5094,9 @@ const WorkspaceGroupHeader = memo(function WorkspaceGroupHeader({
             event.stopPropagation();
             onNewInWorkspace();
           }}
-          className="absolute top-1/2 right-10 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-md text-ink-faint transition-[opacity,background-color,color] duration-[var(--kiki-motion-quick)] hover:bg-ink/[0.06] hover:text-ink focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink opacity-0 group-focus-within/ws:opacity-100 group-hover/ws:opacity-100 [@media(hover:none)]:opacity-100"
+          className={`absolute top-1/2 ${
+            onTogglePin === undefined ? 'right-1' : 'right-7'
+          } flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md bg-canvas text-ink-faint transition-[opacity,background-color,color] duration-[var(--kiki-motion-quick)] hover:bg-ink/[0.06] hover:text-ink focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink opacity-0 group-focus-within/ws:opacity-100 group-hover/ws:opacity-100 [@media(hover:none)]:opacity-100`}
         >
           <Icon name="plus" size={14} />
         </button>
@@ -5103,7 +5110,7 @@ const WorkspaceGroupHeader = memo(function WorkspaceGroupHeader({
           aria-label={pinned ? t('sidebar.unpinWorkspaceFor', { name: label }) : t('sidebar.pinWorkspaceFor', { name: label })}
           title={pinned ? t('sidebar.unpinWorkspace') : t('sidebar.pinWorkspace')}
           onClick={onTogglePin}
-          className={`absolute top-1/2 right-1 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-md transition-[opacity,background-color,color] duration-[var(--kiki-motion-quick)] hover:bg-ink/[0.06] hover:text-ink disabled:opacity-50 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink ${
+          className={`absolute top-1/2 right-1 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md bg-canvas transition-[opacity,background-color,color] duration-[var(--kiki-motion-quick)] hover:bg-ink/[0.06] hover:text-ink disabled:opacity-50 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink ${
             pinned ? 'text-ink-soft' : 'text-ink-faint'
           } opacity-0 group-focus-within/ws:opacity-100 group-hover/ws:opacity-100 [@media(hover:none)]:opacity-100`}
         >
