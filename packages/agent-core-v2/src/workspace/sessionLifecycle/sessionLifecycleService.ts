@@ -40,8 +40,6 @@ import {
   type SessionUsageSummary,
 } from '#/app/sessionIndex/sessionIndex';
 import { stripSessionGroupControls } from '#/app/sessionIndex/sessionGroup';
-import { buildSessionSummary } from '#/app/sessionIndex/sessionIndexSource';
-import { ISessionManager } from '#/app/sessionManager/sessionManager';
 import { IRetainedUsageService } from '#/app/retainedUsage/retainedUsage';
 import { ITelemetryService, privateSessionTelemetry } from '#/app/telemetry/telemetry';
 import { ErrorCodes, Error2, isError2 } from '#/errors';
@@ -93,7 +91,7 @@ import { ISessionContextSourceReloader } from '#/session/contextRebuild/contextS
 import { ISessionMcpHandle } from '#/session/mcp/sessionMcpHandle';
 import { ISessionWorkspaceInfo } from '#/session/workspaceInfo/workspaceInfo';
 import { ISessionHookWorkspace } from '#/features/externalHooks/session/hookRules';
-import { encodeSessionMeta, toEpochMs } from '#/session/sessionMetadata/sessionMetadataService';
+import { toEpochMs } from '#/session/sessionMetadata/sessionMetadataService';
 import { ISessionToolPolicy } from '#/session/sessionToolPolicy/sessionToolPolicy';
 import { ISessionTerminalService } from '#/session/terminal/terminalService';
 import { IEventDispatcher } from '#/state/eventDispatcher';
@@ -204,6 +202,7 @@ type MaterializeSessionOptions = Omit<CreateSessionOptions, 'sessionId'> & {
   readonly sessionId: string;
   readonly rollbackOnMaterializationFailure?: boolean;
   readonly skipIndexLookup?: boolean;
+  readonly isCreating?: () => boolean;
 };
 
 const NO_ABORT = new AbortController().signal;
@@ -463,6 +462,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
     }
     if (opts.ephemeral === true) this.ephemeralSessions.add(sessionId);
     this.triggerCreateSkillReload();
+    let creating = true;
     let handle: ISessionScopeHandle;
     try {
       handle = await this.materializeSession({
@@ -470,8 +470,10 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
         sessionId,
         rollbackOnMaterializationFailure: true,
         skipIndexLookup: generatedSessionId,
+        isCreating: () => creating,
       });
     } catch (error) {
+      creating = false;
       this.ephemeralSessions.delete(sessionId);
       throw error;
     }
@@ -528,7 +530,9 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
       }
     } catch (error) {
       const sessionDir = handle.accessor.get(ISessionContext).sessionDir;
-      return this.rollbackSession(sessionId, handle, sessionDir, error);
+      return await this.rollbackSession(sessionId, handle, sessionDir, error);
+    } finally {
+      creating = false;
     }
     await this.announceCreated({ sessionId, handle, source: 'startup' });
     return handle;
@@ -561,6 +565,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
     await phase('materialize_directories', () => this.workspaceDirs.ready);
     await phase('materialize_additional_directories', () => this.workspaceDirs.mergeAdditionalDirs(opts.workDir, opts.additionalDirs ?? []));
     let metadata: ISessionMetadata | undefined;
+    let freshLock: IStorageLock | undefined;
     const isPrivate = () => metadata === undefined ? opts.private === true : (metadata.isPrivate?.() ?? metadata.snapshot().private === true);
     const ctx: ISessionContext = {
       _serviceBrand: undefined,
@@ -569,6 +574,8 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
       sessionDir,
       ephemeral: this.ephemeralSessions.has(opts.sessionId),
       isPrivate,
+      ownsFreshSessionLock: opts.isCreating === undefined ? undefined : () =>
+        opts.isCreating?.() === true && freshLock !== undefined && this.sessionLocks.get(opts.sessionId) === freshLock,
       metaScope,
       cwd: opts.workDir,
       scope: (subKey?: string): string =>
@@ -589,7 +596,10 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
     const prePersistence: { revoke(): void; entry: LedgerEntry }[] = [];
     try {
       await phase('materialize_lock', () => this.acquireSessionLock(opts.sessionId, opts.waitForSessionMs));
-      if (opts.rollbackOnMaterializationFailure === true) await this.assertNewSession(opts.sessionId, opts.skipIndexLookup === true);
+      if (opts.rollbackOnMaterializationFailure === true) {
+        await this.assertNewSession(opts.sessionId, opts.skipIndexLookup === true);
+        freshLock = this.sessionLocks.get(opts.sessionId);
+      }
       workspaceReference = this.acquireWorkspaceReference();
       handle = createScopedChildHandle(
         this.instantiation,
