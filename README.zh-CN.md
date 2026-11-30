@@ -36,10 +36,10 @@ Kiki 是开源的本地智能体工作台。主会话把活拆开：规划交给
 | 平台 | 桌面 / 移动应用 | 独立 CLI / TUI |
 | --- | --- | --- |
 | Windows x64 | [`Kiki_*_x64-setup.exe`](https://github.com/X-T-E-R/kiki/releases/latest)（自动把 `kiki` 加入用户 `PATH`；0.7+ 内置自包含 Git Bash 与 `rg` 工具链） | 已包含在安装包里 |
-| macOS Apple Silicon | [`Kiki_*_aarch64.dmg`](https://github.com/X-T-E-R/kiki/releases/latest) | `kiki-darwin-arm64` |
-| macOS Intel | [`Kiki_*_x64.dmg`](https://github.com/X-T-E-R/kiki/releases/latest) | `kiki-darwin-x64` |
-| Linux x64 | [`Kiki_*_amd64.deb`](https://github.com/X-T-E-R/kiki/releases/latest)（安装 `kiki` 命令）或 `.AppImage` | `kiki-linux-x64` |
-| Linux ARM64 | — | `kiki-linux-arm64` |
+| macOS Apple Silicon | [`Kiki_*_aarch64.dmg`](https://github.com/X-T-E-R/kiki/releases/latest) | [`kiki-darwin-arm64`](https://github.com/X-T-E-R/kiki/releases/latest/download/kiki-darwin-arm64) |
+| macOS Intel | [`Kiki_*_x64.dmg`](https://github.com/X-T-E-R/kiki/releases/latest) | [`kiki-darwin-x64`](https://github.com/X-T-E-R/kiki/releases/latest/download/kiki-darwin-x64) |
+| Linux x64 | [`Kiki_*_amd64.deb`](https://github.com/X-T-E-R/kiki/releases/latest)（安装 `kiki` 命令）或 `.AppImage` | [`kiki-linux-x64`](https://github.com/X-T-E-R/kiki/releases/latest/download/kiki-linux-x64) |
+| Linux ARM64 | — | [`kiki-linux-arm64`](https://github.com/X-T-E-R/kiki/releases/latest/download/kiki-linux-arm64) |
 | Android 7.0+ | [`Kiki_*_android-release.apk`](https://github.com/X-T-E-R/kiki/releases/latest)（支持连电脑或手机本地独立运行；内置签名校验自动更新） | — |
 
 首次打开桌面版时，连接一个模型（账号登录、填入先验证再保存的 API 密钥，或检测本机已有登录），也可以先开一分钟离线导览（侧栏的 **发现 Kiki** 随时可再次打开）。
@@ -62,9 +62,19 @@ kiki                        # 终端界面；`kiki web` 打开浏览器界面，
 <summary>校验文件、macOS 首次打开与 Windows CLI 说明</summary>
 
 - 所有安装包、APK 与独立 CLI 均附带同名 `.sha256` 校验文件（安卓发布另附 `android-receipt.json`）。安装后运行 `kiki --version` 验证。
-- **macOS：** `.dmg` 目前未签名、未公证。先校验下载，拖入「应用程序」，首次启动用 **按住 Control 键点按 → 打开**；dmg 不会修改 `PATH`，如需在终端调用 `kiki` 可手动软链内置可执行文件。
+- **macOS：** `0.7+` 官方 `.dmg` 采用 Apple Developer ID 签名并完成公证（`0.6.2` 及本地未签名自编译包请先校验 `.sha256`、拖入「应用程序」，首次启动使用 **按住 Control 键点按 → 打开**）；dmg 不会修改 `PATH`，如需在终端调用 `kiki` 可手动软链内置可执行文件。
 - **Windows：** 0.7+ 的 Electron 桌面安装包已自带可移植的 Git Bash、`git` 与 `rg`，开箱即用无需额外下载。若在 Windows 上仅通过 npm 安装 CLI（不含桌面包），需安装 [Git for Windows](https://gitforwindows.org/)，或将 `KIKI_SHELL_PATH` 设为 `bash.exe` 的绝对路径。
 - 校验命令、更新通道与 `install.sh --apply` 云端笔记本一键同步空间，见[安装](https://x-t-e-r.github.io/kiki/zh/getting-started/installation)。
+
+</details>
+
+<details>
+<summary>默认网络外联与隐私边界</summary>
+
+- **默认零遥测：** 开源构建默认 0 遥测、0 统计上报，不外发崩溃日志或使用习惯。
+- **不采集、不上传第三方凭据：** 绝不对本机 `~/.claude`、`~/.codex` 或浏览器第三方登录凭据文件做哈希采集或外发上传（仅在你主动选择检测本机已有登录时做本地只读识别，凭据绝不离开本机）。
+- **模型请求仅直连配置地址：** 模型请求只发往你自己配置的接口地址或本地模型服务。
+- **自建中转端到端加密：** 可选自建的 `kiki-relay` 全程透传绑定目标空间 P-256 SPKI 指纹（`fp`）的内层 TLS 1.3，中转节点无法终止 TLS，也无法解密会话内容。
 
 </details>
 
@@ -174,7 +184,7 @@ pnpm dev:cli    # 以开发模式运行 CLI
 pnpm test       # 测试  ·  pnpm typecheck  ·  pnpm lint  ·  pnpm build
 ```
 
-完整贡献指南见 [CONTRIBUTING.md](CONTRIBUTING.md)。问题请提到 [Issues](https://github.com/X-T-E-R/kiki/issues)；安全漏洞请参见 [SECURITY.md](SECURITY.md)。
+完整贡献指南见 [CONTRIBUTING.md](CONTRIBUTING.md)。使用提问与求助渠道见 [SUPPORT.md](SUPPORT.md) 或 [Discussions](https://github.com/X-T-E-R/kiki/discussions)；程序缺陷请提到 [Issues](https://github.com/X-T-E-R/kiki/issues)；安全漏洞请参见 [SECURITY.md](SECURITY.md)。
 
 ## 致谢
 

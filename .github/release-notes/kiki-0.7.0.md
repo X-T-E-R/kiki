@@ -1,0 +1,62 @@
+# Kiki 0.7.0
+
+**Before you upgrade — three things to know:**
+
+1. **Your existing `~/.kiki` data stays intact.** Sessions, working notes, memory, spaces, model configs, and installed plugins carry over unchanged. Close running Kiki windows and background daemons using the same home before upgrading.
+2. **Biggest platform leaps in 0.7.0.** Desktop moves to **Electron 44** across Windows, macOS, and Linux; official macOS `.dmg` releases are now **Apple Developer ID signed and notarized**; the Windows installer bundles a self-contained **Git Bash, `git`, and `rg`** toolchain with zero extra setup; and the **Android APK** launches with dual-mode onboarding (connect to PC or run standalone locally) plus signed in-app updates.
+3. **Verify before running.** Every installer, APK, and standalone CLI asset ships with an adjacent `.sha256` checksum file (Android also includes `android-receipt.json`). After installing, run `kiki --version` to confirm `0.7.0`.
+
+## Highlights
+
+- **Electron 44 desktop shell, signed macOS builds, and zero-dependency Windows install.** Replaced the Tauri desktop shell with Electron 44 supervising a detached `kiki-server` daemon on a fixed `kiki-app://localhost` origin so local UI state survives daemon restarts. Official macOS `.dmg` builds are Developer ID signed and notarized, and the Windows NSIS installer bundles relocatable Git Bash, `git`, and `rg` out of the box.
+- **Sub-second cold open on 3GB+ sessions and cache-safe compaction.** Streaming CPU-worker journal indexing opens multi-week 3GB+ histories without blocking the main thread, while cache-safe context compaction preserves the KV-cache prefix across compaction boundaries on 250k+ long runs instead of resetting prompt cache hit rates after a summary.
+- **60fps resident device and remote GUI panels with Human Takeover.** Official plugins for physical Android/iOS phones (`kiki-phone` over warm `scrcpy`), local multi-DPI desktops (`kiki-cua`), and NetEase UU Remote, Proxmox VE, or VNC desktops (`kiki-uu-remote`) now stay resident across session switches (`0ms` re-open) with one-click Human Takeover protection.
+- **Dual-mode Android app and self-hosted E2EE `kiki-relay`.** Choose **Connect to PC Kiki** (over LAN or self-hosted `kiki-relay`) or **Run Kiki locally on phone** (embedded Bionic Node) on first launch, with SHA-256 and certificate-verified in-app APK updates. Self-hosted `kiki-relay` tunnels inner TLS 1.3 pinned to the target space's P-256 SPKI fingerprint (`fp`), so the relay operator cannot inspect session traffic or credentials.
+- **Cross-session peer threads and quieter control.** Long-lived sessions can coordinate directly via `ThreadSend`, `ThreadRead`, `ThreadWait`, and `@Thread` references alongside multi-persona Rooms, with per-session notification and quiet controls and consistent default permission modes across trusted bridges.
+- **Model thinking controls and layout polish.** Added explicit thinking-off and model-default choices (#108), automatic default thinking effort derivation when switching models (#112), rule-cell overflow fixes for long model aliases (#114), and a Turkish README translation (#105).
+
+## Community Contributors
+
+Thank you to our external contributors whose pull requests landed in this release cycle:
+
+- **@ElfenZ** — thinking off/default selector choices (#108), automatic default thinking effort derivation on model switch (#112), long model alias rule-cell overflow fix (#114)
+- **@Burakceliks** — Turkish README translation `README.tr.md` (#105)
+
+## Upgrade & Verification
+
+Close any other Kiki processes sharing the same home directory before upgrading.
+
+Download the package for your platform from this release. Every binary ships with an adjacent `.sha256` file:
+
+| Platform | Asset |
+| --- | --- |
+| Windows x64 (includes Git Bash, `git`, `rg`, and CLI) | `Kiki_0.7.0_x64-setup.exe` |
+| Linux x64 | `Kiki_0.7.0_amd64.AppImage` or `Kiki_0.7.0_amd64.deb` |
+| macOS Apple Silicon | `Kiki_0.7.0_aarch64.dmg` |
+| macOS Intel | `Kiki_0.7.0_x64.dmg` |
+| Android 7.0+ | `Kiki_0.7.0_android-release.apk` (with `android-receipt.json`) |
+
+Standalone CLI executables for Linux and macOS (each with an adjacent `.sha256` file): `kiki-linux-x64`, `kiki-linux-arm64`, `kiki-darwin-x64`, and `kiki-darwin-arm64`, or install via:
+
+```sh
+curl -fsSL https://github.com/X-T-E-R/kiki/releases/latest/download/install.sh | sh
+```
+
+For npm (requires Node.js 24.22.1+ on the 24 line, or 26.12.1+; Node.js 25 and earlier 26 releases are not supported):
+
+```sh
+npm install -g kiki-agent@0.7.0
+```
+
+For CLI/TUI only:
+
+```sh
+npm install -g kiki-agent-lite@0.7.0
+```
+
+**Platform notes:**
+
+- **Windows:** `Kiki_0.7.0_x64-setup.exe` is not Authenticode-signed; Windows SmartScreen may show **Unknown publisher**. Verify the downloaded installer against `Kiki_0.7.0_x64-setup.exe.sha256` before running. Automatic updates use a separate signed release-key manifest.
+- **macOS:** Official `0.7.0` `.dmg` downloads are signed with an Apple Developer ID certificate and notarized—mount the `.dmg` and drag Kiki to Applications. If you run a local unsigned build, verify its hash, Control-click Kiki in Applications and choose **Open** on first launch (or run `xattr -dr com.apple.quarantine /Applications/Kiki.app`). See the [installation guide](https://x-t-e-r.github.io/kiki/en/getting-started/installation#install-the-desktop-app) to link the bundled CLI. Linux and macOS desktop updates currently use manual replacement.
+
+[Installation guide](https://x-t-e-r.github.io/kiki/en/getting-started/installation) · [Desktop update channels](https://x-t-e-r.github.io/kiki/en/getting-started/desktop-app) · [Support & Discussions](https://github.com/X-T-E-R/kiki/discussions) · [Report a bug](https://github.com/X-T-E-R/kiki/issues/new?template=1-bug-report.yml)
