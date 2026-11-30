@@ -3,7 +3,7 @@
   "version": "0.7.0",
   "private": true,
   "description": "Kiki Electron 44 desktop shell with detached kiki-server daemon supervisor",
-  "author": "EasyAgent",
+  "author": "Kiki Maintainers <maintainers@kiki.dev>",
   "homepage": "https://github.com/X-T-E-R/kiki/releases",
   "repository": {
     "type": "git",
@@ -166,7 +166,11 @@
     },
     "linux": {
       "category": "Development",
+      "maintainer": "Kiki Maintainers <maintainers@kiki.dev>",
       "icon": "icons/icon.png",
+      "desktop": {
+        "StartupWMClass": "kiki-desktop"
+      },
       "target": [
         "AppImage",
         "deb"

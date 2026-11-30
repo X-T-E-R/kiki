@@ -296,6 +296,7 @@ jobs:
           password="$(node -e "console.log(require('crypto').randomUUID().replace(/-/g,''))")"
           key_path="$RUNNER_TEMP/kiki-build-updater.key"
           pnpm --filter @kiki/gui exec tauri signer generate --ci --password "$password" --write-keys "$key_path"
+          temp_public_key="$(node -e "const fs = require('node:fs'); const lines = fs.readFileSync(process.argv[1], 'utf8').trim().split(/\r?\n/); console.log(lines.at(-1).trim());" "$key_path.pub")"
           delimiter="KIKI_SIGNING_KEY_$(node -e "console.log(require('crypto').randomUUID().replace(/-/g,''))")"
           {
             echo "TAURI_SIGNING_PRIVATE_KEY<<$delimiter"
@@ -303,6 +304,7 @@ jobs:
             echo
             echo "$delimiter"
             echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=$password"
+            echo "KIKI_TEMP_UPDATER_PUBLIC_KEY=$temp_public_key"
           } >> "$GITHUB_ENV"
 
       - name: Cache bundled Node 24 runtime archive
@@ -356,7 +358,8 @@ jobs:
                 echo 'Expected one NSIS installer.' >&2
                 exit 1
               fi
-              pnpm --filter @kiki/gui exec tauri signer sign "${bundles[0]}"
+              installer_abs="$(node -p "require('node:path').resolve(process.argv[1])" "${bundles[0]}")"
+              pnpm --filter @kiki/gui exec tauri signer sign "$installer_abs"
               if [ ! -f "${bundles[0]}.sig" ]; then
                 echo 'Expected one NSIS installer and temporary updater signature.' >&2
                 exit 1
@@ -364,10 +367,10 @@ jobs:
               node apps/kiki-gui/scripts/verify-updater-signature.mjs \
                 --installer "${bundles[0]}" \
                 --signature "${bundles[0]}.sig" \
-                --public-key "$KIKI_UPDATER_PUBLIC_KEY"
+                --public-key "$KIKI_TEMP_UPDATER_PUBLIC_KEY"
               echo "KIKI_EMBEDDED_UPDATER_PUBLIC_KEY=$KIKI_UPDATER_PUBLIC_KEY" >> "$GITHUB_ENV"
               cp "${bundles[0]}" "$stage/"
-              for meta in "$bundle_dir"/*.yml "$bundle_dir"/*.blockmap; do
+              for meta in "$bundle_dir"/latest*.yml "$bundle_dir"/*.blockmap; do
                 cp "$meta" "$stage/"
               done
               ;;
