@@ -213,14 +213,14 @@ describe('local settings transfer projection', () => {
 
   it('round-trips timeline display preferences across settings transfer', async () => {
     localStorage.setItem('kiki.settings', JSON.stringify({
-      timelineCrossThread: 'card',
+      timelineCrossThread: 'line',
       timelineRoomMessage: 'fold',
       timelineMidTurnProse: 'fold',
       timelineSettledErrors: 'quiet',
     }));
     const exported = readLocalSettingsTransferPreferences();
     expect(exported?.settings).toEqual({
-      timelineCrossThread: 'card',
+      timelineCrossThread: 'line',
       timelineRoomMessage: 'fold',
       timelineMidTurnProse: 'fold',
       timelineSettledErrors: 'quiet',

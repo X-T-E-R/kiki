@@ -211,13 +211,13 @@ describe('settings persistence and validation', () => {
 
   it('normalizes timeline display settings with safe defaults', () => {
     localStorage.setItem('kiki.settings', JSON.stringify({
-      timelineCrossThread: 'card',
+      timelineCrossThread: 'line',
       timelineRoomMessage: 'fold',
       timelineMidTurnProse: 'fold',
       timelineSettledErrors: 'quiet',
     }));
     expect(readSettings()).toMatchObject({
-      timelineCrossThread: 'card',
+      timelineCrossThread: 'line',
       timelineRoomMessage: 'fold',
       timelineMidTurnProse: 'fold',
       timelineSettledErrors: 'quiet',
@@ -230,7 +230,7 @@ describe('settings persistence and validation', () => {
       timelineSettledErrors: null,
     }));
     expect(readSettings()).toMatchObject({
-      timelineCrossThread: 'line',
+      timelineCrossThread: 'bubble',
       timelineRoomMessage: 'line',
       timelineMidTurnProse: 'expose',
       timelineSettledErrors: 'badge',

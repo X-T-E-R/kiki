@@ -2082,7 +2082,7 @@ export const stCoreEn = {
   'st.thinking.placeholder': 'for example: high',
   'st.thinking.title': 'Default thinking',
   'st.timeline.crossThread': 'Cross-thread messages',
-  'st.timeline.crossThread.card': 'Expanded',
+  'st.timeline.crossThread.bubble': 'Dialog',
   'st.timeline.crossThread.fold': 'Fold into activity',
   'st.timeline.crossThread.line': 'Single line',
   'st.timeline.crossThreadHint': 'How messages with peer threads and agents appear.',

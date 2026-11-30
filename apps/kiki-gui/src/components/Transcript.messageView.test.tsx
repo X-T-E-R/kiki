@@ -547,21 +547,30 @@ describe('message view (Bot mode)', () => {
     expect(row.querySelector('[data-message-handoff]')).not.toBeNull();
   });
 
-  it('renders a peer-thread colleague message as a calm expandable row without human bubble in message view', async () => {
+  it('renders a peer-thread colleague message as a distinct dialog box by default and as a calm expandable row in line mode', async () => {
     const blocks: Block[] = [
       user('u9', 'Message from thread "Design review" (sess-source):\n\nping', 't1', {
         peerThread: { sessionId: 'sess-source', messageId: 'm9' },
       }),
     ];
-    const { container } = await render(timeline(blocks, 'message'));
-    expect(container.querySelector('.bg-bubble-user')).toBeNull();
-    expect(container.querySelector('[data-message-handoff]')?.textContent).toContain('ping');
-    expect(container.textContent).not.toContain('Message from thread');
-    expect(container.textContent).toContain('来自线程 sess-sou');
-    await act(async () => {
-      container.querySelector<HTMLButtonElement>('[data-comm-toggle]')!.click();
-    });
-    expect(container.querySelector('[data-source-block-id="u9"]')?.textContent?.trim()).toBe('ping');
+    try {
+      const { container } = await render(timeline(blocks, 'message'));
+      expect(container.querySelector('.bg-bubble-user')).toBeNull();
+      expect(container.querySelector('[data-peer-dialog="thread"]')).not.toBeNull();
+      expect(container.textContent).not.toContain('Message from thread');
+      expect(container.textContent).toContain('来自线程 sess-sou');
+      expect(container.querySelector('[data-source-block-id="u9"]')?.textContent?.trim()).toBe('ping');
+
+      await act(async () => { writeSettings({ timelineCrossThread: 'line' }); });
+      expect(container.querySelector('[data-peer-dialog]')).toBeNull();
+      expect(container.querySelector('[data-message-handoff]')?.textContent).toContain('ping');
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('[data-comm-toggle]')!.click();
+      });
+      expect(container.querySelector('[data-source-block-id="u9"]')?.textContent?.trim()).toBe('ping');
+    } finally {
+      writeSettings({ timelineCrossThread: 'bubble' });
+    }
   });
 
   it('says who is working while the turn runs, without the process spinner', async () => {
@@ -917,20 +926,20 @@ describe('message view (Bot mode)', () => {
       assistant('a-final', '全部核验与群内同步已完成。', 't1'),
     ];
 
-    // 1. Process View: human bubble only on u-human; colleague & ThreadSend rows standalone with 14px semantic icons; SendMessage renders as full persona speech (never folded, consecutive speaker merges avatar, replyTo quotes u-human, no redundant "查看过程").
+    // 1. Process View: human bubble only on u-human; inbound peerThread renders as distinct right-aligned colleague dialog box (zero .bg-bubble-user, integrated header, stripped envelope); room & outbound ThreadSend stay calm 1-line; SendMessage renders as full persona speech.
     const processView = await render(timeline(blocks, 'process'));
     const humanBubbles = processView.container.querySelectorAll('.bg-bubble-user');
     expect(humanBubbles).toHaveLength(1);
     expect(humanBubbles[0]?.textContent).toContain('帮我核对签名并同步进展');
 
     const peerInbound = processView.container.querySelector('[data-block-id="u-peer"]')!;
-    expect(peerInbound.querySelector('[data-inbound-comm="thread"] [data-icon="thread"]')).not.toBeNull();
-    expect(peerInbound.querySelector('.h-4.w-\\[18px\\] [data-icon="chevron"]')).toBeNull();
-    expect(peerInbound.querySelector('[data-activity-toggle]')?.getAttribute('aria-label')).toContain('来自线程 sess-mac');
-    await act(async () => {
-      peerInbound.querySelector<HTMLButtonElement>('[data-activity-toggle]')!.click();
-    });
-    expect(peerInbound.querySelector('[data-source-block-id="u-peer"]')?.textContent).toContain('entitlementsInherit');
+    expect(peerInbound.querySelector('[data-peer-dialog="thread"]')).not.toBeNull();
+    expect(peerInbound.querySelector('.bg-bubble-user')).toBeNull();
+    expect(peerInbound.querySelector('[data-peer-dialog-header] [data-icon="thread"]')).not.toBeNull();
+    expect(peerInbound.querySelector('[data-peer-dialog-header]')?.textContent).toContain('来自线程 sess-mac');
+    const peerBody = peerInbound.querySelector('[data-source-block-id="u-peer"]')?.textContent ?? '';
+    expect(peerBody).toContain('entitlementsInherit');
+    expect(peerBody).not.toContain('Message from thread');
 
     const roomInbound = processView.container.querySelector('[data-block-id="u-room"]')!;
     expect(roomInbound.querySelector('[data-inbound-comm="room"] [data-icon="room"]')).not.toBeNull();
@@ -964,9 +973,10 @@ describe('message view (Bot mode)', () => {
     });
     expect(peerOutbound.querySelector('[data-streamdown="strong"]')?.textContent).toBe('Kiki.app');
 
-    // 2. Message View: SendMessage is pure Bot speech matching Process View; colleague & ThreadSend rows sit on 32px axis with 14px semantic icons and expand inline.
+    // 2. Message View: SendMessage is pure Bot speech matching Process View; inbound peerThread renders as distinct colleague dialog box (zero .bg-bubble-user); room & outbound ThreadSend rows sit on 32px axis with 14px semantic icons.
     const msgView = await render(timeline(blocks, 'message'));
     expect(msgView.container.querySelectorAll('.bg-bubble-user')).toHaveLength(1);
+    expect(msgView.container.querySelector('[data-peer-dialog="thread"]')).not.toBeNull();
     expect(msgView.container.querySelector('[data-process-send-message]')).toBeNull();
     expect(msgView.container.textContent).not.toContain('已发往');
     expect(msgView.container.textContent).toContain('0.7.0 签名与侧栏已同步至飞书研发群。');
@@ -979,12 +989,11 @@ describe('message view (Bot mode)', () => {
     expect(msgOutboundRows[1]?.querySelector('[data-icon="room"]')).not.toBeNull();
 
     const msgHandoffRows = msgView.container.querySelectorAll('[data-message-view-row="user"] [data-message-handoff]');
-    expect(msgHandoffRows).toHaveLength(2);
-    expect(msgHandoffRows[0]?.querySelector('[data-icon="thread"]')).not.toBeNull();
-    expect(msgHandoffRows[1]?.querySelector('[data-icon="room"]')).not.toBeNull();
+    expect(msgHandoffRows).toHaveLength(1);
+    expect(msgHandoffRows[0]?.querySelector('[data-icon="room"]')).not.toBeNull();
   });
 
-  it('reacts immediately to timeline customization settings (crossThread card/fold, roomMessage fold, midTurnProse fold, settledErrors quiet)', async () => {
+  it('reacts immediately to timeline customization settings (crossThread bubble/line/fold, roomMessage fold, midTurnProse fold, settledErrors quiet)', async () => {
     const blocks: Block[] = [
       user('u-human', '查一下签名和报错', 't1'),
       assistant('a-mid', '我先查配置文件并联系测试机。', 't1'),
@@ -1011,16 +1020,19 @@ describe('message view (Bot mode)', () => {
 
     try {
       const view = await render(timeline(blocks, 'process'));
-      // Defaults: mid-turn prose exposed, failed badge red, cross-thread & room collapsed 1-line.
+      // Defaults: mid-turn prose exposed, failed badge red, cross-thread inbound renders as distinct colleague dialog box without .bg-bubble-user, outbound ThreadSend stays 1-line.
       expect(view.container.querySelector('[data-block-id="a-mid"]')).not.toBeNull();
       expect(view.container.querySelector('[data-history-fold-failed]')?.className).toContain('text-danger');
-      expect(view.container.querySelector('[data-block-id="u-peer"] [data-source-block-id="u-peer"]')).toBeNull();
-
-      // Switch cross-thread to expanded card mode: peer inbound & outbound bodies open inline immediately without human bubble.
-      await act(async () => { writeSettings({ timelineCrossThread: 'card' }); });
+      expect(view.container.querySelector('[data-block-id="u-peer"] [data-peer-dialog="thread"]')).not.toBeNull();
       expect(view.container.querySelector('[data-block-id="u-peer"] [data-source-block-id="u-peer"]')?.textContent).toContain('已补齐签名并验证通过。');
-      expect(view.container.querySelector('[data-block-id="ts-peer"] [data-tool-semantic-body]')?.textContent).toContain('Kiki.app');
       expect(view.container.querySelectorAll('.bg-bubble-user')).toHaveLength(1);
+      expect(view.container.querySelector('[data-block-id="ts-peer"] [data-tool-semantic-body]')).toBeNull();
+
+      // Switch cross-thread to calm 1-line mode: inbound peerThread collapses to InboundCommRow.
+      await act(async () => { writeSettings({ timelineCrossThread: 'line' }); });
+      expect(view.container.querySelector('[data-block-id="u-peer"] [data-peer-dialog]')).toBeNull();
+      expect(view.container.querySelector('[data-block-id="u-peer"] [data-inbound-comm="thread"]')).not.toBeNull();
+      expect(view.container.querySelector('[data-block-id="u-peer"] [data-source-block-id="u-peer"]')).toBeNull();
 
       // Switch cross-thread, room, mid-turn prose to fold and settled errors to quiet:
       await act(async () => {
@@ -1054,7 +1066,7 @@ describe('message view (Bot mode)', () => {
       expect(msgView.container.querySelector('[data-activity-summary]')).not.toBeNull();
     } finally {
       writeSettings({
-        timelineCrossThread: 'line',
+        timelineCrossThread: 'bubble',
         timelineRoomMessage: 'line',
         timelineMidTurnProse: 'expose',
         timelineSettledErrors: 'badge',

@@ -79,7 +79,7 @@ import {
   isCrossThreadUserBlock,
   isInternalHarnessBoilerplate,
   isMediaTool,
-  isPeerThreadSendTool,
+  isRoomUserBlock,
   isStandaloneCommTool,
   latestFinalAssistantBlockId,
   latestUnresolvedCompactionId,
@@ -248,7 +248,7 @@ import { useAutomaticContentRead, useContentContinuation, useTranscriptControlle
 import { useSessionRemainderPending } from './SessionRemainder';
 import { ContentContinuation, ContentOriginalDownload, ContinuationRow, frameContentSource, MESSAGE_TEXT_ROOTS, TURN_STEP_ARRAY_PATHS, TURN_STEP_ROOTS } from './ContentContinuation';
 import { ContentRangeText } from './ContentRangeText';
-import { displayUserMessageText, isInboundCommUserBlock } from './message/messageSource';
+import { displayUserMessageText, isInboundCommUserBlock, stripLeadingPeerPrefix } from './message/messageSource';
 import { buildMessageNodes, completedTurnIds, isInboundHandoff, isSilentActivity, presenceOf, speakerKey, speakerOf } from './message/messageTimeline';
 import { writeTimelineView, type TimelineView } from './message/messageViewMode';
 
@@ -709,12 +709,13 @@ const UserMessage = memo(function UserMessage({
     'data-peer-thread': block.peerThread?.sessionId,
     'data-branch-fold-sender': branchFold?.branchId,
   };
+  const isPeerDialog = isCrossThreadUserBlock(block);
   // The bubble reads the body only: a message from another agent or thread
-  // states its source in the meta line above, while the durable text keeps
+  // states its source in the header strip, while the durable text keeps
   // the producer's envelope for the model to read.
   const display = useMemo(() => displayUserMessageText(block), [block]);
   const carry = useMemo(() => parseSelectionCarryovers(display.text, display.presentation), [display.text, display.presentation]);
-  const bodyText = carry.body;
+  const bodyText = isPeerDialog ? stripLeadingPeerPrefix(carry.body, true, false) : carry.body;
   const quoteItems = carry.quotes.length > 0
     ? carry.quotes
     : carry.quote !== null
@@ -821,9 +822,10 @@ const UserMessage = memo(function UserMessage({
       onClick={tapActions.onClick}
     >
       {/* Meta line mounts in-flow only when sender or peer-thread metadata is
-          present; ordinary human bubbles float their hover timestamp with zero
-          reserved vertical height so consecutive turns stay compact. */}
-      {senderLabel !== undefined || (block.agentMessage === undefined && block.peerThread !== undefined) ? (
+          present on non-peer-dialog user rows (e.g. branch folds); peer dialog
+          boxes carry their integrated header strip inside the framed box, while
+          ordinary human bubbles float their hover timestamp with zero height. */}
+      {isPeerDialog ? null : senderLabel !== undefined || (block.agentMessage === undefined && block.peerThread !== undefined) ? (
         <span className="mb-1 flex min-h-[18px] max-w-full items-baseline gap-1.5 pr-1">
           {block.agentMessage === undefined && block.peerThread !== undefined ? <PeerThreadSource source={block.peerThread} /> : null}
           {senderLabel === undefined ? null : senderOpen === undefined ? (
@@ -919,9 +921,9 @@ const UserMessage = memo(function UserMessage({
         </div>
       ) : null}
       {media.length > 0 ? <div data-user-media className="mb-1.5"><MediaPartList media={media} align="end" /></div> : null}
-      {/* A message that crossed a machine names where it came from, above the
-          bubble it belongs to; a source this window can open is a link. */}
-      {block.bridgedPeer !== undefined && !editing ? (
+      {/* A message that crossed a machine names where it came from above the
+          bubble when not already housed in the colleague dialog header bar. */}
+      {!isPeerDialog && block.bridgedPeer !== undefined && !editing ? (
         <div className="mb-1 flex justify-end"><BridgedOriginRow block={block} /></div>
       ) : null}
       {editing && rowActions !== undefined ? (
@@ -933,13 +935,16 @@ const UserMessage = memo(function UserMessage({
               <div
                 key={segment.key}
                 data-steer-status={block.steerStatus}
-                className={`kiki-user-text max-w-[80%] rounded-[12px] rounded-br-[6px] px-4 py-2 text-ink steer-bubble ${
-                  block.steerStatus === undefined
-                    ? 'bg-bubble-user'
-                    : 'steer-bubble-pending border-dashed'
-                }`}
+                data-peer-dialog={isPeerDialog ? (block.bridgedPeer !== undefined ? 'bridged' : block.peerThread !== undefined ? 'thread' : 'agent') : undefined}
+                className={isPeerDialog
+                  ? 'kiki-user-text max-w-[80%] overflow-hidden rounded-[12px] border border-hairline bg-paper px-3.5 py-2.5 text-ink shadow-[0_1px_2px_rgba(20,18,16,0.03)]'
+                  : `kiki-user-text max-w-[80%] rounded-[12px] rounded-br-[6px] px-4 py-2 text-ink steer-bubble ${
+                    block.steerStatus === undefined
+                      ? 'bg-bubble-user'
+                      : 'steer-bubble-pending border-dashed'
+                  }`}
               >
-                {projectBody(segment.text)}
+                {projectBody(isPeerDialog ? stripLeadingPeerPrefix(segment.text, true, false) : segment.text)}
               </div>
             ) : (
               <div key={segment.key} className="w-full max-w-[80%]">
@@ -961,34 +966,134 @@ const UserMessage = memo(function UserMessage({
       ) : textRange || promptTextRange || (bodyText.trim() === '' && !serverRemaining) ? null : (
         <div
           data-steer-status={block.steerStatus}
-          className={`kiki-user-text max-w-[80%] rounded-[12px] rounded-br-[6px] px-4 py-2 text-ink steer-bubble ${
-            block.steerStatus === undefined
-              ? 'bg-bubble-user'
-              : 'steer-bubble-pending border-dashed'
-          }`}
+          data-peer-dialog={isPeerDialog ? (block.bridgedPeer !== undefined ? 'bridged' : block.peerThread !== undefined ? 'thread' : 'agent') : undefined}
+          className={isPeerDialog
+            ? 'kiki-user-text max-w-[80%] overflow-hidden rounded-[12px] border border-hairline bg-paper text-ink shadow-[0_1px_2px_rgba(20,18,16,0.03)]'
+            : `kiki-user-text max-w-[80%] rounded-[12px] rounded-br-[6px] px-4 py-2 text-ink steer-bubble ${
+              block.steerStatus === undefined
+                ? 'bg-bubble-user'
+                : 'steer-bubble-pending border-dashed'
+            }`}
         >
-          <div
-            ref={contentRef}
-            id={contentId}
-            data-source-block-id={block.id}
-            data-source-version={sourceVersion}
-            data-collapsible-content
-            className={
-              clipped
-                ? 'max-h-60 overflow-hidden relative collapsed-content-fade'
-                : undefined
-            }
-          >
-            {projectBody(bodyText, effectiveAnnotations)}
-            {!clipped && serverRemaining ? (
-              <span
-                data-content-continuation={isServerFailed ? 'error' : isServerLoading ? 'loading' : 'idle'}
-                className="inline-block ml-1 select-none"
+          {isPeerDialog ? (
+            <div
+              data-peer-dialog-header
+              className="flex min-w-0 items-center justify-between gap-3 border-b border-hairline/70 bg-ink/[0.025] px-3.5 py-1.5"
+            >
+              <span className="flex min-w-0 items-center gap-1.5">
+                <Icon
+                  name={block.bridgedPeer !== undefined ? 'compass' : block.peerThread !== undefined ? 'thread' : 'agent'}
+                  size={14}
+                  className="shrink-0 text-ink-soft"
+                />
+                {block.bridgedPeer !== undefined ? (
+                  <BridgedOriginRow block={block} compact />
+                ) : block.agentMessage === undefined && block.peerThread !== undefined ? (
+                  <PeerThreadSource source={block.peerThread} />
+                ) : senderLabel === undefined ? null : senderOpen === undefined ? (
+                  <span
+                    {...senderAttrs}
+                    className="min-w-0 truncate text-[12px] font-normal text-ink-soft"
+                    title={senderDetails}
+                  >
+                    {senderLabel}
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    {...senderAttrs}
+                    onClick={senderOpen}
+                    title={senderDetails}
+                    className="-mx-1 min-w-0 cursor-pointer truncate rounded-md px-1 text-[12px] font-normal text-ink-soft transition-colors duration-[var(--kiki-motion-quick)] hover:bg-ink/[0.05] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink"
+                  >
+                    {senderLabel}
+                  </button>
+                )}
+                {senderMeta === '' ? null : (
+                  <span
+                    data-agent-message-sender-meta={block.agentMessage?.senderAgentId}
+                    className="shrink-0 text-[11.5px] font-normal text-ink-faint"
+                    title={senderDetails}
+                  >
+                    {senderMeta}
+                  </span>
+                )}
+                {senderDetails !== undefined && (senderModelRaw !== undefined || senderMeta !== '') ? (
+                  <button
+                    type="button"
+                    data-agent-message-sender-details-toggle={block.agentMessage?.senderAgentId ?? senderAgentId}
+                    aria-expanded={senderDetailsOpen}
+                    aria-controls={senderDetailsId}
+                    aria-label={t('transcript.promptOutcome.details')}
+                    onClick={() => { setSenderDetailsOpen((value) => !value); }}
+                    className="inline-flex min-h-6 min-w-6 shrink-0 cursor-pointer items-center justify-center rounded-[6px] px-1 text-[12px] font-normal text-ink-faint transition-colors hover:bg-ink/[0.05] hover:text-ink focus-visible:outline-2 focus-visible:outline-selected-ink pointer-coarse:min-h-11 pointer-coarse:min-w-11"
+                  >
+                    <DisclosureChevron open={senderDetailsOpen} />
+                  </button>
+                ) : null}
+              </span>
+              <span data-user-time className="shrink-0 text-[11.5px] leading-4 text-ink-faint tabular-nums">
+                <RelativeTime at={block.createdAt} />
+              </span>
+            </div>
+          ) : null}
+          <div className={isPeerDialog ? 'px-3.5 py-2.5' : undefined}>
+            <div
+              ref={contentRef}
+              id={contentId}
+              data-source-block-id={block.id}
+              data-source-version={sourceVersion}
+              data-collapsible-content
+              className={
+                clipped
+                  ? 'max-h-60 overflow-hidden relative collapsed-content-fade'
+                  : undefined
+              }
+            >
+              {projectBody(bodyText, effectiveAnnotations)}
+              {!clipped && serverRemaining ? (
+                <span
+                  data-content-continuation={isServerFailed ? 'error' : isServerLoading ? 'loading' : 'idle'}
+                  className="inline-block ml-1 select-none"
+                >
+                  <button
+                    type="button"
+                    data-user-ellipsis
+                    data-content-continuation-action
+                    onClick={handleContinue}
+                    disabled={isServerLoading}
+                    aria-busy={isServerLoading}
+                    aria-label={t(
+                      isServerFailed
+                        ? 'transcript.detail.retry'
+                        : isServerLoading
+                          ? 'transcript.content.loading'
+                          : 'transcript.loadMoreSegment',
+                    )}
+                    title={t(
+                      isServerFailed
+                        ? 'transcript.detail.retry'
+                        : isServerLoading
+                          ? 'transcript.content.loading'
+                          : 'transcript.loadMoreSegment',
+                    )}
+                    className="cursor-pointer font-mono tracking-widest text-[13px] leading-none text-ink-faint transition-colors hover:text-ink focus-visible:outline-2 focus-visible:outline-selected-ink"
+                  >
+                    {isServerLoading ? '…' : isServerFailed ? '… ↺' : '……'}
+                  </button>
+                </span>
+              ) : null}
+            </div>
+            {clipped ? (
+              <div
+                data-content-continuation={serverRemaining ? (isServerFailed ? 'error' : isServerLoading ? 'loading' : 'idle') : undefined}
+                className="mt-1 flex justify-end select-none"
               >
                 <button
                   type="button"
                   data-user-ellipsis
-                  data-content-continuation-action
+                  data-collapsible-toggle
+                  data-content-continuation-action={serverRemaining ? '' : undefined}
                   onClick={handleContinue}
                   disabled={isServerLoading}
                   aria-busy={isServerLoading}
@@ -997,55 +1102,22 @@ const UserMessage = memo(function UserMessage({
                       ? 'transcript.detail.retry'
                       : isServerLoading
                         ? 'transcript.content.loading'
-                        : 'transcript.loadMoreSegment',
+                        : 'transcript.expandContent',
                   )}
                   title={t(
                     isServerFailed
                       ? 'transcript.detail.retry'
                       : isServerLoading
                         ? 'transcript.content.loading'
-                        : 'transcript.loadMoreSegment',
+                        : 'transcript.expandContent',
                   )}
                   className="cursor-pointer font-mono tracking-widest text-[13px] leading-none text-ink-faint transition-colors hover:text-ink focus-visible:outline-2 focus-visible:outline-selected-ink"
                 >
                   {isServerLoading ? '…' : isServerFailed ? '… ↺' : '……'}
                 </button>
-              </span>
+              </div>
             ) : null}
           </div>
-          {clipped ? (
-            <div
-              data-content-continuation={serverRemaining ? (isServerFailed ? 'error' : isServerLoading ? 'loading' : 'idle') : undefined}
-              className="mt-1 flex justify-end select-none"
-            >
-              <button
-                type="button"
-                data-user-ellipsis
-                data-collapsible-toggle
-                data-content-continuation-action={serverRemaining ? '' : undefined}
-                onClick={handleContinue}
-                disabled={isServerLoading}
-                aria-busy={isServerLoading}
-                aria-label={t(
-                  isServerFailed
-                    ? 'transcript.detail.retry'
-                    : isServerLoading
-                      ? 'transcript.content.loading'
-                      : 'transcript.expandContent',
-                )}
-                title={t(
-                  isServerFailed
-                    ? 'transcript.detail.retry'
-                    : isServerLoading
-                      ? 'transcript.content.loading'
-                      : 'transcript.expandContent',
-                )}
-                className="cursor-pointer font-mono tracking-widest text-[13px] leading-none text-ink-faint transition-colors hover:text-ink focus-visible:outline-2 focus-visible:outline-selected-ink"
-              >
-                {isServerLoading ? '…' : isServerFailed ? '… ↺' : '……'}
-              </button>
-            </div>
-          ) : null}
         </div>
       )}
       {!editing && orderedPromptSegments === undefined && isOverflowing && expanded ? (
@@ -2025,7 +2097,7 @@ const BlockView = memo(function BlockView({
   deliveredReply = false,
   superseded = false,
   nested = false,
-  crossThreadExpanded = false,
+  crossThreadBubble = true,
 }: {
   block: Exclude<Block, ToolBlock>;
   /** Turn whose stop the visible tail divider already states. */
@@ -2036,8 +2108,8 @@ const BlockView = memo(function BlockView({
   superseded?: boolean;
   /** Rendered inside a HistoryFold spine. */
   nested?: boolean;
-  /** Expand cross-thread peer messages by default when on the main timeline. */
-  crossThreadExpanded?: boolean;
+  /** Render inbound cross-thread peer/agent messages as distinct colleague dialog boxes when on the main timeline. */
+  crossThreadBubble?: boolean;
   /** Settled final reply of a completed turn — eligible for `:fork`. */
   canForkReply?: boolean;
   readOnly: boolean;
@@ -2105,7 +2177,7 @@ const BlockView = memo(function BlockView({
   const liveRowActions = readOnly ? undefined : rowActions;
   switch (block.kind) {
     case 'user':
-      return isInboundCommUserBlock(block) ? (
+      return isRoomUserBlock(block) || (isInboundCommUserBlock(block) && (nested || !crossThreadBubble)) ? (
         <InboundCommRow
           block={block}
           rowActions={liveRowActions}
@@ -2114,7 +2186,6 @@ const BlockView = memo(function BlockView({
           onOpenAgent={onOpenAgent}
           superseded={superseded}
           nested={nested}
-          defaultExpanded={!nested && crossThreadExpanded && isCrossThreadUserBlock(block)}
         />
       ) : (
         <UserMessage
@@ -2303,11 +2374,21 @@ type MessageTimelineNode = MessageViewNode | TurnGapNode;
  * Rows the message view draws itself; everything else (your bubbles, open
  * question and approval cards, dividers, gap rows) keeps the process view's row.
  */
-function isMessageViewOwnRow(node: TimelineNode): node is MessageBlock | ActivitySummary | NoticeBlock | UserBlock | ToolBlock {
+function isPersonaHandoffUser(node: UserBlock): boolean {
+  return node.peerThread?.personaId !== undefined && node.peerThread.senderName !== undefined;
+}
+
+function isMessageViewOwnRow(
+  node: TimelineNode,
+  crossThreadBubble = true,
+): node is MessageBlock | ActivitySummary | NoticeBlock | UserBlock | ToolBlock {
   if (node.kind === 'message' || node.kind === 'activity-summary') return true;
   if (node.kind === 'tool') return isStandaloneCommTool(node);
   if (node.kind === 'notice') return node.executor === undefined && node.externalText === undefined;
-  if (node.kind === 'user') return isInboundHandoff(node);
+  if (node.kind === 'user') {
+    if (crossThreadBubble && isCrossThreadUserBlock(node) && !isPersonaHandoffUser(node)) return false;
+    return isInboundHandoff(node);
+  }
   return false;
 }
 
@@ -2326,7 +2407,6 @@ const MessageViewRow = memo(function MessageViewRow({
   forkableAssistantIds,
   superseded = false,
   quietSettledErrors = false,
-  crossThreadExpanded = false,
 }: {
   node: MessageBlock | ActivitySummary | NoticeBlock | UserBlock | ToolBlock;
   previous: TimelineNode | undefined;
@@ -2343,7 +2423,6 @@ const MessageViewRow = memo(function MessageViewRow({
   forkableAssistantIds: ReadonlySet<string>;
   superseded?: boolean;
   quietSettledErrors?: boolean;
-  crossThreadExpanded?: boolean;
 }) {
   const { t } = useI18n();
   const context = useMessageViewContext();
@@ -2398,7 +2477,6 @@ const MessageViewRow = memo(function MessageViewRow({
           block={node}
           senderIdentities={senderIdentities}
           onOpenAgent={onOpenAgent}
-          defaultExpanded={crossThreadExpanded}
         />
       );
   } else if (node.kind === 'tool') {
@@ -2406,7 +2484,6 @@ const MessageViewRow = memo(function MessageViewRow({
       <MessageOutboundToolCommRow
         block={node}
         onOpenAgent={onOpenAgent}
-        defaultExpanded={crossThreadExpanded && isPeerThreadSendTool(node)}
       />
     );
   } else if (node.kind === 'notice') {
@@ -2559,12 +2636,22 @@ function nodeKey(node: TimelineNode): string {
  * amount as its content inside the `16px` row-gap virtual window: positions,
  * anchoring and the overlap gate all see one consistent geometry.
  */
-function rowSpacing(previous: TranscriptVirtualNode, node: TranscriptVirtualNode, view: 'process' | 'message' = 'process'): string {
+function isDialogUserNode(node: TimelineNode, crossThreadBubble: boolean): boolean {
+  if (node.kind !== 'user') return false;
+  return !isInboundCommUserBlock(node) || (crossThreadBubble && isCrossThreadUserBlock(node));
+}
+
+function rowSpacing(
+  previous: TranscriptVirtualNode,
+  node: TranscriptVirtualNode,
+  view: 'process' | 'message' = 'process',
+  crossThreadBubble = true,
+): string {
   if (previous === undefined || node === undefined) return '';
   if (view === 'message') {
     // One-line status rows (a work summary, "no reply", a failed send) hang
     // off the message above them: 8px instead of the 16px between speakers.
-    if (isMessageViewStatusRow(node)) return '-mt-2';
+    if (isMessageViewStatusRow(node, crossThreadBubble)) return '-mt-2';
     // A speaker's consecutive messages read as one run: 8px.
     const speaker = messageSpeakerKey(node);
     if (speaker !== undefined && messageSpeakerKey(previous) === speaker) return '-mt-2';
@@ -2572,9 +2659,9 @@ function rowSpacing(previous: TranscriptVirtualNode, node: TranscriptVirtualNode
     const speaker = messageSpeakerKey(node);
     if (speaker !== undefined && messageSpeakerKey(previous) === speaker) return '-mt-2';
   }
-  if (node.kind === 'user' && !isInboundCommUserBlock(node)) return 'mt-1';
-  const lane = timelineLane(node);
-  const previousLane = timelineLane(previous);
+  if (isDialogUserNode(node, crossThreadBubble)) return 'mt-1';
+  const lane = timelineLane(node, undefined, crossThreadBubble);
+  const previousLane = timelineLane(previous, undefined, crossThreadBubble);
   if (lane === 'activity' && previousLane === 'activity') return '-mt-3';
   if ((lane === 'activity' && previous.kind === 'assistant') || (node.kind === 'assistant' && previousLane === 'activity')) {
     return '-mt-0.5';
@@ -2583,10 +2670,12 @@ function rowSpacing(previous: TranscriptVirtualNode, node: TranscriptVirtualNode
 }
 
 /** Message-view rows that are a single status line rather than speech. */
-function isMessageViewStatusRow(node: TimelineNode): boolean {
+function isMessageViewStatusRow(node: TimelineNode, crossThreadBubble = true): boolean {
   if (node.kind === 'activity-summary' || node.kind === 'turn-gap') return true;
   if (node.kind === 'tool') return isStandaloneCommTool(node);
-  if (node.kind === 'user') return isInboundHandoff(node);
+  if (node.kind === 'user') {
+    return !(crossThreadBubble && isCrossThreadUserBlock(node) && !isPersonaHandoffUser(node)) && isInboundHandoff(node);
+  }
   if (node.kind === 'notice') return node.executor === undefined && node.externalText === undefined;
   return node.kind === 'message' && (node.status === 'failed' || node.status === 'cancelled' || node.handoff !== undefined);
 }
@@ -2696,10 +2785,14 @@ function collectDisplayNodeTurnIds(node: TimelineNode, out: string[]): void {
  * `divider`: a boundary between regions rather than an event inside one
  *   (compaction, markers, stop notices, system injections) — spans the column.
  */
-function timelineLane(node: TimelineNode, noticePlacement?: TimelinePlacement): 'conversation' | 'activity' | 'divider' {
+function timelineLane(
+  node: TimelineNode,
+  noticePlacement?: TimelinePlacement,
+  crossThreadBubble = true,
+): 'conversation' | 'activity' | 'divider' {
   switch (node.kind) {
     case 'user':
-      return isInboundCommUserBlock(node) ? 'activity' : 'conversation';
+      return isDialogUserNode(node, crossThreadBubble) ? 'conversation' : 'activity';
     case 'assistant':
       return 'conversation';
     case 'message':
@@ -3313,7 +3406,7 @@ type TranscriptRowProps = {
   nonUserTurn?: boolean;
   noticePlacement?: TimelinePlacement;
   quietSettledErrors?: boolean;
-  crossThreadExpanded?: boolean;
+  crossThreadBubble?: boolean;
 };
 
 function nodeUsesAgentNames(node: RenderNode): boolean {
@@ -3522,7 +3615,7 @@ const TranscriptRow = memo(
     nonUserTurn,
     noticePlacement,
     quietSettledErrors = false,
-    crossThreadExpanded = false,
+    crossThreadBubble = true,
   }: TranscriptRowProps) {
     const { locale } = useI18n();
     // data-turn-id makes a turn addressable from outside the transcript (the
@@ -3579,7 +3672,6 @@ const TranscriptRow = memo(
               calmed={isCalmedError}
               superseded={superseded}
               calmedErrorSummary={isCalmedError ? humanizeTimelineError(rawOutput, locale) : undefined}
-              defaultExpanded={!inFold && crossThreadExpanded && isPeerThreadSendTool(member)}
             />
           );
         })())
@@ -3590,7 +3682,7 @@ const TranscriptRow = memo(
           <BlockView
             block={member}
             nested={inFold}
-            crossThreadExpanded={crossThreadExpanded}
+            crossThreadBubble={crossThreadBubble}
             onResolveApproval={onResolveApproval}
             onAnswerQuestion={onAnswerQuestion}
             onDismissQuestion={onDismissQuestion}
@@ -3620,7 +3712,7 @@ const TranscriptRow = memo(
     // Conversation keeps the full content column; everything the agent DID is
     // inset into the shared activity lane, so a scan follows one glyph axis.
     // Dividers span the column by design and are therefore not inset.
-    const lane = timelineLane(node, noticePlacement);
+    const lane = timelineLane(node, noticePlacement, crossThreadBubble);
     return (
       <div
         data-block-id={nodeKey(node)}
@@ -3668,7 +3760,7 @@ const TranscriptRow = memo(
     prev.nonUserTurn === next.nonUserTurn &&
     prev.noticePlacement === next.noticePlacement &&
     prev.quietSettledErrors === next.quietSettledErrors &&
-    prev.crossThreadExpanded === next.crossThreadExpanded,
+    prev.crossThreadBubble === next.crossThreadBubble,
 );
 
 /**
@@ -4392,7 +4484,7 @@ export const Transcript = memo(function Transcript({
     timelineSettledErrors,
   } = desktopSettings;
   const quietSettledErrors = timelineSettledErrors === 'quiet';
-  const crossThreadExpanded = timelineCrossThread === 'card';
+  const crossThreadBubble = timelineCrossThread === 'bubble';
   // The fold preference is part of the grouping input: off renders the raw
   // step blocks (no groups at all), on folds runs of ≥2, and toggling it
   // re-groups on the next render — the switch applies instantly.
@@ -7053,7 +7145,7 @@ export const Transcript = memo(function Transcript({
               }
               const node = virtualNodes[virtualItem.index];
               const first = virtualItem.index === 0;
-              const spacing = first ? '' : rowSpacing(virtualNodes[virtualItem.index - 1], node, view);
+              const spacing = first ? '' : rowSpacing(virtualNodes[virtualItem.index - 1], node, view, crossThreadBubble);
               // The turn's own tail: the last row that still belongs to this
               // turn. The turn's structure can be cut by the window (its step
               // list, or one step's frames), and that outlet belongs here rather
@@ -7093,7 +7185,7 @@ export const Transcript = memo(function Transcript({
                   <div className={`mx-auto flex max-w-[var(--kiki-chat-content-width,760px)] flex-col gap-4 px-6 ${spacing}`}>
                     {first ? <TopEdge state={topEdgeState} reserveFeedback onLoadOlder={readingRestoreFailed ? async () => { reading.retryRestore(); return false; } : () => requestOlderAtReadingAnchor()} /> : null}
                     {visible && turnTailId !== undefined ? <TurnPreviewLease agentId={agentId} turnId={turnTailId} /> : null}
-                    {node === undefined ? null : (view === 'message' && isMessageViewOwnRow(node)) || node.kind === 'message' ? (
+                    {node === undefined ? null : (view === 'message' && isMessageViewOwnRow(node, crossThreadBubble)) || node.kind === 'message' ? (
                       <div
                         data-transcript-lane="agent"
                         data-mobile-msg={node.kind === 'message' && node.handoff === undefined ? 'assistant' : undefined}
@@ -7114,22 +7206,21 @@ export const Transcript = memo(function Transcript({
                           forkableAssistantIds={forkableAssistantIds}
                           superseded={nodeSuperseded}
                           quietSettledErrors={quietSettledErrors}
-                          crossThreadExpanded={crossThreadExpanded}
                         />
                       </div>
                     ) : (() => {
-                      const isHumanUser = node.kind === 'user' && !isInboundCommUserBlock(node);
+                      const isDialogUser = isDialogUserNode(node, crossThreadBubble);
                       return (
                       <div
-                        data-transcript-lane={isHumanUser ? 'user' : 'agent'}
+                        data-transcript-lane={isDialogUser ? 'user' : 'agent'}
                         data-mobile-msg={
-                          isHumanUser
+                          isDialogUser
                             ? 'user'
                             : node.kind === 'assistant'
                               ? 'assistant'
                               : undefined
                         }
-                        className={isHumanUser ? undefined : AGENT_LANE}
+                        className={isDialogUser ? undefined : AGENT_LANE}
                       >
                         {view === 'message' && node.kind === 'question'
                           && messageSpeakerKey(virtualNodes[virtualItem.index - 1]) !== 'bot:self' ? (
@@ -7177,12 +7268,12 @@ export const Transcript = memo(function Transcript({
                           nonUserTurn={normalizedTurnId !== undefined && nonUserTurns.has(normalizedTurnId)}
                           noticePlacement={node.kind === 'notice' ? classifyNoticePlacement(node, noticePlacementContext) : undefined}
                           quietSettledErrors={quietSettledErrors}
-                          crossThreadExpanded={crossThreadExpanded}
+                          crossThreadBubble={crossThreadBubble}
                         />
                         {(node.kind === 'user' || node.kind === 'assistant') && offshootsByBlockId?.has(node.id) === true ? (
                           <TimelineOffshootRail
                             items={offshootsByBlockId.get(node.id)}
-                            align={isHumanUser ? 'right' : 'left'}
+                            align={isDialogUser ? 'right' : 'left'}
                             onOpenFork={(forkSessionId) => { onOpenForkSession?.(forkSessionId); }}
                             onOpenBranch={(branchAgentId) => { (onOpenBranchAgent ?? onOpenAgent)?.(branchAgentId); }}
                           />

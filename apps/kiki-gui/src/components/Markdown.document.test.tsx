@@ -91,6 +91,39 @@ it('loads math from the maintained Streamdown plugin', async () => {
   expect(container.querySelector('.katex')).not.toBeNull();
 });
 
+it('renders inline $...$, \\(...\\), display \\[...\\], standalone $$...$$, and bare \\begin{aligned} while protecting dollar prices', async () => {
+  const sample = [
+    '质能方程 $E = mc^2$ 与麦克斯韦方程 \\( \\nabla \\cdot \\mathbf{E} = \\frac{\\rho}{\\varepsilon_0} \\)，以及 $10^{-4}$ 和 $0 \\le x \\le 1$。',
+    '',
+    '$$\\sum_{i=1}^n x_i$$',
+    '',
+    '\\[ \\int_{-\\infty}^{\\infty} e^{-x^2}\\,dx = \\sqrt{\\pi} \\]',
+    '',
+    '\\begin{aligned}',
+    'a &= b + c \\\\',
+    'd &= e - f',
+    '\\end{aligned}',
+    '',
+    '预算为 $10 and $20，而行内代码 `$E = mc^2$` 保持原样。',
+  ].join('\n');
+  const container = await render(sample);
+  await act(async () => { await import('@streamdown/math'); });
+  await vi.waitFor(() => {
+    expect(container.querySelectorAll('.katex').length).toBeGreaterThanOrEqual(7);
+  });
+  expect(container.querySelectorAll('.katex-display').length).toBeGreaterThanOrEqual(3);
+  expect(container.textContent).toContain('$10 and $20');
+  expect(container.querySelector('code')?.textContent).toBe('$E = mc^2$');
+});
+
+it('does not turn plain US dollar prices into KaTeX math', async () => {
+  const container = await render('The plan costs $10 and $20 per month ($19.99 billed yearly).');
+  await act(async () => { await import('@streamdown/math'); });
+  expect(container.querySelector('.katex')).toBeNull();
+  expect(container.textContent).toContain('$10 and $20');
+  expect(container.textContent).toContain('$19.99');
+});
+
 it('resolves relative Markdown images against the document, not the workspace root', async () => {
   const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:markdown-image');
   const revokeObjectURL = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});

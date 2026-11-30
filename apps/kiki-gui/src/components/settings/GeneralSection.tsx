@@ -235,9 +235,9 @@ export function GeneralSection() {
               value={settings.timelineCrossThread}
               onChange={(value) => { writeSettings({ timelineCrossThread: value }); }}
               choices={[
+                { value: 'bubble', label: t('st.timeline.crossThread.bubble') },
                 { value: 'line', label: t('st.timeline.crossThread.line') },
                 { value: 'fold', label: t('st.timeline.crossThread.fold') },
-                { value: 'card', label: t('st.timeline.crossThread.card') },
               ]}
             />
           </SettingField>

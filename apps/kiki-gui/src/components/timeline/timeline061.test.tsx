@@ -765,4 +765,57 @@ describe('0.6.1 MobileTranscript parity (Reply & Message modes)', () => {
       expect(view.textContent).toContain('这是紧接着的第二条补充。');
     }
   });
+
+  it('renders MobileTranscript inbound peerThread messages as distinct colleague dialog boxes without .bg-bubble-user', () => {
+    const blocks: Block[] = [
+      {
+        kind: 'user',
+        id: 'u-mob-human',
+        text: '我发出的普通消息',
+        createdAt: '2026-06-01T10:00:00.000Z',
+        turnId: 't1',
+      },
+      {
+        kind: 'user',
+        id: 'u-mob-peer',
+        text: 'Message from thread "Studio MacBook Air" (sess-mac):\n\n实机签名已验证通过。',
+        createdAt: '2026-06-01T10:01:00.000Z',
+        turnId: 't2',
+        sourceOrigin: { kind: 'peer_thread' },
+        peerThread: { sessionId: 'sess-mac', messageId: 'm-peer-1' },
+      },
+    ];
+    const baseState = {
+      sessionId: 's-mob-peer',
+      loaded: true,
+      transcriptReady: true,
+      busy: false,
+      blocks,
+      session: { id: 's-mob-peer', executor_id: 'native' } as SessionViewState['session'],
+    } as unknown as SessionViewState;
+
+    const view = mount(
+      <MobileTranscript
+        blocks={blocks}
+        state={baseState}
+        loaded
+        hasMoreHistory={false}
+        loadingOlder={false}
+        busy={false}
+        messageMode={false}
+        onLoadOlder={async () => false}
+        onOpenHood={() => undefined}
+        onResolveApproval={async () => undefined}
+        onAnswerQuestion={async () => undefined}
+        onDismissQuestion={async () => undefined}
+        onOpenWorkbench={() => undefined}
+      />,
+    );
+    expect(view.querySelectorAll('.bg-bubble-user')).toHaveLength(1);
+    const peerDialog = view.querySelector('[data-peer-dialog="thread"]');
+    expect(peerDialog).not.toBeNull();
+    expect(peerDialog?.querySelector('[data-peer-dialog-header] [data-icon="thread"]')).not.toBeNull();
+    expect(peerDialog?.textContent).toContain('实机签名已验证通过。');
+    expect(peerDialog?.textContent).not.toContain('Message from thread');
+  });
 });

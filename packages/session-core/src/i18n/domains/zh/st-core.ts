@@ -2082,7 +2082,7 @@ export const stCoreZh = {
   'st.thinking.placeholder': '例如：high',
   'st.thinking.title': '默认思考',
   'st.timeline.crossThread': '跨线程消息',
-  'st.timeline.crossThread.card': '展开正文',
+  'st.timeline.crossThread.bubble': '对话框',
   'st.timeline.crossThread.fold': '折入已处理',
   'st.timeline.crossThread.line': '安静单行',
   'st.timeline.crossThreadHint': '跨线程与智能体来往消息的展示方式。',

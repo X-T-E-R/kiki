@@ -13,7 +13,7 @@ const REFERENCE_DEFINITION = /\]:/;
  * tables and HTML; concatenating its blocks preserves the source verbatim. */
 export function splitStaticDocument(text: string): string[] {
   if (isPathologicalMarkdown(text)) return [text];
-  if (text.length < LARGE_DOCUMENT || REFERENCE_DEFINITION.test(text) || text.includes('$$') || text.includes('\\[') || text.includes('\\(')) return [text];
+  if (text.length < LARGE_DOCUMENT || REFERENCE_DEFINITION.test(text) || text.includes('$$') || text.includes('\\[') || text.includes('\\(') || text.includes('\\begin{')) return [text];
   const parseBlocks = getStreamdownRuntime()?.parseMarkdownIntoBlocks;
   if (parseBlocks === undefined) return [text];
   const blocks = parseBlocks(text);

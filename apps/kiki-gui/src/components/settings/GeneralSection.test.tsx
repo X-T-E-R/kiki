@@ -764,12 +764,12 @@ describe('PlanSettings plan gate defaults', () => {
     expect(card?.textContent).toContain('Fold consecutive reads');
     expect(card?.querySelector('[data-timeline-restore-defaults]')).toBeNull();
 
-    await click(card!.querySelector('[data-timeline-cross-thread-choice="card"]')!);
+    await click(card!.querySelector('[data-timeline-cross-thread-choice="line"]')!);
     await click(card!.querySelector('[data-timeline-room-message-choice="fold"]')!);
     await click(card!.querySelector('[data-timeline-mid-turn-prose-choice="fold"]')!);
     await click(card!.querySelector('[data-timeline-settled-errors-choice="quiet"]')!);
 
-    expect(card!.querySelector('[data-timeline-cross-thread-choice="card"]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(card!.querySelector('[data-timeline-cross-thread-choice="line"]')?.getAttribute('aria-pressed')).toBe('true');
     expect(card!.querySelector('[data-timeline-room-message-choice="fold"]')?.getAttribute('aria-pressed')).toBe('true');
     expect(card!.querySelector('[data-timeline-mid-turn-prose-choice="fold"]')?.getAttribute('aria-pressed')).toBe('true');
     expect(card!.querySelector('[data-timeline-settled-errors-choice="quiet"]')?.getAttribute('aria-pressed')).toBe('true');
@@ -778,7 +778,7 @@ describe('PlanSettings plan gate defaults', () => {
     expect(restoreBtn).not.toBeNull();
     await click(restoreBtn!);
 
-    expect(card!.querySelector('[data-timeline-cross-thread-choice="line"]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(card!.querySelector('[data-timeline-cross-thread-choice="bubble"]')?.getAttribute('aria-pressed')).toBe('true');
     expect(card!.querySelector('[data-timeline-room-message-choice="line"]')?.getAttribute('aria-pressed')).toBe('true');
     expect(card!.querySelector('[data-timeline-mid-turn-prose-choice="expose"]')?.getAttribute('aria-pressed')).toBe('true');
     expect(card!.querySelector('[data-timeline-settled-errors-choice="badge"]')?.getAttribute('aria-pressed')).toBe('true');

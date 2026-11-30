@@ -26,7 +26,7 @@ export const settingsTransferPreferencesSchema = /* @__PURE__ */ z.object({
     subagentPanelOpenMode: z.enum(['tab', 'fullscreen']).optional(),
     defaultAppendTiming: z.enum(['agent_idle', 'subagents_done', 'tasks_done']).optional(),
     foldSteps: z.boolean().optional(),
-    timelineCrossThread: z.enum(['line', 'fold', 'card']).optional(),
+    timelineCrossThread: z.enum(['bubble', 'line', 'fold']).optional(),
     timelineRoomMessage: z.enum(['line', 'fold']).optional(),
     timelineMidTurnProse: z.enum(['expose', 'fold']).optional(),
     timelineSettledErrors: z.enum(['badge', 'quiet']).optional(),

@@ -15,6 +15,8 @@ import {
   buildNoticePlacementContext,
   buildSupersededIncidentState,
   classifyNoticePlacement,
+  isCrossThreadUserBlock,
+  isRoomUserBlock,
   latestUnresolvedCompactionId,
   projectSendMessages,
   resolveInjectionHeading,
@@ -37,8 +39,11 @@ import {
 import { DisclosureChevron, Icon } from '../../components/icons';
 import { Markdown } from '../../components/Markdown';
 import { MessageRow } from '../../components/message/MessageRow';
+import { BridgedOriginRow } from '../../components/message/BridgedOriginLine';
 import { HandoffRow } from '../../components/message/MessageTimelineRows';
-import { displayUserMessageText } from '../../components/message/messageSource';
+import { displayUserMessageText, isInboundCommUserBlock, stripLeadingPeerPrefix } from '../../components/message/messageSource';
+import { PeerThreadSource } from '../../components/PeerThreadSource';
+import { InboundCommRow } from '../../components/timeline/TimelineCommRow';
 import { buildMessageNodes, speakerKey, speakerOf } from '../../components/message/messageTimeline';
 import { useMessageViewContext } from '../../components/message/messageViewContext';
 import { ModelSwitchNotice } from '../../components/model-switch/ModelSwitchNotice';
@@ -711,6 +716,11 @@ export function MobileTranscript({
 
   const renderBlock = (block: Block, previousBlock?: Block) => {
     if (block.kind === 'user') {
+      const isRoom = isRoomUserBlock(block);
+      const isCrossThread = isCrossThreadUserBlock(block);
+      if (isRoom || (isInboundCommUserBlock(block) && timelineCrossThread === 'line')) {
+        return <InboundCommRow key={block.id} block={block} />;
+      }
       const superseded = supersededIncidents.isTurnSuperseded(block.turnId);
       const isDeliveredFailedTailDuplicate =
         failedTailTurnId !== undefined &&
@@ -721,6 +731,60 @@ export function MobileTranscript({
       const showPromptOutcome =
         !isDeliveredFailedTailDuplicate &&
         (block.promptOutcome !== undefined || block.promptStatus === 'blocked');
+      if (isCrossThread) {
+        const cleanBody = stripLeadingPeerPrefix(displayUserMessageText(block).text, true, false);
+        const agentSender = block.agentMessage?.senderAgentId;
+        const agentLabel = agentSender === undefined
+          ? undefined
+          : agentSender === 'main'
+            ? t('agentMessage.fromMain')
+            : t('agentMessage.fromAgent', { name: block.agentMessage?.senderTaskName ?? agentSender });
+        return (
+          <div key={block.id} data-mobile-msg="user" className="flex flex-col items-end">
+            <div
+              data-peer-dialog={block.bridgedPeer !== undefined ? 'bridged' : block.peerThread !== undefined ? 'thread' : 'agent'}
+              className="kiki-user-text max-w-[88%] overflow-hidden rounded-[14px] border border-hairline bg-paper text-ink shadow-[0_1px_2px_rgba(20,18,16,0.03)]"
+            >
+              <div
+                data-peer-dialog-header
+                className="flex min-w-0 items-center justify-between gap-2.5 border-b border-hairline/70 bg-ink/[0.025] px-3.5 py-1.5"
+              >
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <Icon
+                    name={block.bridgedPeer !== undefined ? 'compass' : block.peerThread !== undefined ? 'thread' : 'agent'}
+                    size={14}
+                    className="shrink-0 text-ink-soft"
+                  />
+                  {block.bridgedPeer !== undefined ? (
+                    <BridgedOriginRow block={block} compact />
+                  ) : block.peerThread !== undefined && block.agentMessage === undefined ? (
+                    <PeerThreadSource source={block.peerThread} />
+                  ) : (
+                    <span className="min-w-0 truncate text-[12px] text-ink-soft">{agentLabel}</span>
+                  )}
+                </span>
+                <span data-user-time className="shrink-0 text-[11.5px] leading-4 text-ink-faint tabular-nums">
+                  <RelativeTime at={block.createdAt} />
+                </span>
+              </div>
+              <div className="px-3.5 py-2.5 leading-[1.65] break-words">
+                <Markdown text={cleanBody} mode="static" variant="user" />
+              </div>
+            </div>
+            {showPromptOutcome ? (
+              <PromptOutcomeLine
+                outcome={block.promptOutcome ?? { status: 'blocked', delivered: false, at: block.createdAt }}
+                superseded={superseded}
+                onRetry={
+                  !readOnly && onRetryFailedTurn !== undefined && block.text.trim() !== ''
+                    ? () => { onRetryFailedTurn(block); }
+                    : undefined
+                }
+              />
+            ) : null}
+          </div>
+        );
+      }
       return (
         <div key={block.id} data-mobile-msg="user" className="flex flex-col items-end">
           <div

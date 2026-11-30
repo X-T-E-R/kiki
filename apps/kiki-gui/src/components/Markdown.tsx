@@ -54,6 +54,7 @@ import {
   type MarkdownUserRefsOptions,
 } from './markdown/userTokens';
 import { useStreamdownPlugins } from './markdown/streamdown-plugins';
+import { normalizeMarkdownMath } from './markdown/mathNormalize';
 import { useStreamdownRuntime, type LoadedStreamdownRuntime } from './markdown/streamdown-runtime';
 import { isPathologicalMarkdown } from './markdown/markdownSafety';
 import { StaticDocument } from './markdown/staticDocument';
@@ -78,7 +79,7 @@ import { MiniContextMenu, type MiniMenuEntry } from './MiniContextMenu';
  * - runs of whitespace / edge whitespace — markdown collapses them
  */
 const MARKDOWN_REACTIVE =
-  /[\n\r`*_~#[\]|<>&\\]|^\s*(?:[-+>]|\d+[.)]\s)|(?:https?|wss?|ftp):\/\/|www\.|[\w.+-]+@[\w-]+\.\w|\s{2}|^\s|\s$/i;
+  /[\n\r`*_~#[\]|<>&\\$]|^\s*(?:[-+>]|\d+[.)]\s)|(?:https?|wss?|ftp):\/\/|www\.|[\w.+-]+@[\w-]+\.\w|\s{2}|^\s|\s$/i;
 
 export function isPlainProse(text: string): boolean {
   return text !== '' && !MARKDOWN_REACTIVE.test(text);
@@ -743,8 +744,12 @@ export const Markdown = memo(function Markdown({
     findFileReferences(text).length === 0 &&
     !hasBareNetworkHostHint(text) &&
     (!enableUserTokens || !hasUserInlineToken(text));
+  const normalizedText = useMemo(
+    () => (plain || pathological ? text : normalizeMarkdownMath(text)),
+    [plain, pathological, text],
+  );
   const runtime = useStreamdownRuntime(!plain && !pathological);
-  const plugins = useStreamdownPlugins(plain || pathological ? null : text, rootRef);
+  const plugins = useStreamdownPlugins(plain || pathological ? null : normalizedText, rootRef);
   const variantClass =
     variant === 'user'
       ? ' kiki-md--user'
@@ -816,9 +821,11 @@ export const Markdown = memo(function Markdown({
     };
   }, [markSignature, plain, remountNonce, text, mode, documentDirectory, documentPath, plugins, runtime]);
 
-  // Streamdown's memo omits components; remount only when document scope changes
-  // (or when remountNonce advances after text/plugin changes under active DOM marks).
-  const renderKey = `${remountNonce}:${documentDirectory ?? ''}:${documentPath ?? ''}:${nonInteractiveLinks ? 'ni' : ''}:${variant === 'inline' ? 'in' : ''}`;
+  // Streamdown's memo omits components, and its MarkdownParagraph/Li/Heading
+  // wrappers memoize solely on AST node position (ignoring children). Remount
+  // once when `plugins.math` transitions from unloaded to loaded so inline
+  // `$...$` inside an already-mounted paragraph renders `.katex` immediately.
+  const renderKey = `${remountNonce}:${plugins.math === undefined ? '0' : 'm'}:${documentDirectory ?? ''}:${documentPath ?? ''}:${nonInteractiveLinks ? 'ni' : ''}:${variant === 'inline' ? 'in' : ''}`;
   const renderers = useMemo<Components>(() => {
     const next: Components = {
       ...components,
@@ -914,22 +921,31 @@ export const Markdown = memo(function Markdown({
     : hasStreamedRef.current
       ? undefined
       : singleStreamingBlock;
-  const rehypePlugins = (text.includes('<') ? pluginLists.imageRehypePlugins : pluginLists.imageRehypePluginsNoRaw) as never;
+  const rehypePlugins = (normalizedText.includes('<') ? pluginLists.imageRehypePlugins : pluginLists.imageRehypePluginsNoRaw) as never;
   const remarkPlugins = (
     enableUserTokens
       ? (effectivePreserveLineBreaks ? pluginLists.remarkUserBreaks : pluginLists.remarkUser)
       : (effectivePreserveLineBreaks ? pluginLists.remarkBreaks : pluginLists.remarkBase)
   ) as never;
+  const inlineRemarkPlugins = [
+    ...(runtime.cjk?.remarkPluginsBefore ?? []),
+    ...(remarkPlugins as unknown[]),
+    ...(plugins.math === undefined ? [] : [plugins.math.remarkPlugin]),
+  ];
+  const inlineRehypePlugins = [
+    ...(rehypePlugins as unknown[]),
+    ...(plugins.math === undefined ? [] : [plugins.math.rehypePlugin]),
+  ];
   const rendered = variant === 'inline' ? (
     <runtime.Block
       key={renderKey}
-      content={text}
+      content={normalizedText}
       index={0}
       isIncomplete={false}
       shouldParseIncompleteMarkdown={false}
       shouldNormalizeHtmlIndentation={false}
-      remarkPlugins={[...(runtime.cjk?.remarkPluginsBefore ?? []), ...(remarkPlugins as unknown[])] as never}
-      rehypePlugins={rehypePlugins}
+      remarkPlugins={inlineRemarkPlugins as never}
+      rehypePlugins={inlineRehypePlugins as never}
       components={renderers}
     />
   ) : (
@@ -956,7 +972,7 @@ export const Markdown = memo(function Markdown({
       // kiki draws its own chrome; streamdown's built-in action rows stay off.
       controls={CONTROLS}
     >
-      {text}
+      {normalizedText}
     </Renderer>
   );
   const body = userRefs === undefined

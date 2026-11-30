@@ -42,19 +42,21 @@ export function browsableSourceSpace(
  * The line as the transcript renders it: the source read from this home's own
  * connection records, so the offer to open it is a fact about this window.
  */
-export function BridgedOriginRow({ block }: { block: UserBlock }) {
+export function BridgedOriginRow({ block, compact = false }: { block: UserBlock; compact?: boolean }) {
   const { client, localClient, connectionSource } = useConnection();
   const enter = useBridgedSourceEntry();
   const controlClient = localClient ?? (isPeerConnectionSource(connectionSource) || connectionSource === 'ssh' ? null : client);
   const records = useRemoteConnections(controlClient).data;
-  return <BridgedOriginLine block={block} records={records} onOpen={enter} />;
+  return <BridgedOriginLine block={block} records={records} onOpen={enter} compact={compact} />;
 }
 
-export function BridgedOriginLine({ block, records, onOpen }: {
+export function BridgedOriginLine({ block, records, onOpen, compact = false }: {
   block: UserBlock;
   /** The local home's connection records; absent while they load. */
   records?: readonly RemoteConnection[];
   onOpen?: (record: RemoteConnection) => void;
+  /** Omit the outer icon spacer when embedded inside a peer dialog header that supplies its own icon. */
+  compact?: boolean;
 }) {
   const { t } = useI18n();
   const host = useHost();
@@ -82,10 +84,10 @@ ${address}`;
   const target = isDesktopHost(host) || onOpen !== undefined ? browsableSourceSpace(block, records) : undefined;
 
   return (
-    <div data-bridged-origin className="flex min-w-0 items-center gap-2">
-      <span className="w-6 shrink-0 max-sm:w-5"><Icon name="thread" size={12} className="text-ink-faint" /></span>
+    <div data-bridged-origin className={`flex min-w-0 items-center ${compact ? 'gap-1' : 'gap-2'}`}>
+      {compact ? null : <span className="w-6 shrink-0 max-sm:w-5"><Icon name="thread" size={12} className="text-ink-faint" /></span>}
       {target === undefined ? (
-        <span className="min-w-0 truncate text-[12px] text-ink-faint" data-bridged-origin-text title={detail}>{line}</span>
+        <span className={`min-w-0 truncate text-[12px] ${compact ? 'text-ink-soft' : 'text-ink-faint'}`} data-bridged-origin-text title={detail}>{line}</span>
       ) : (
         <button
           type="button"
@@ -93,7 +95,7 @@ ${address}`;
           data-bridged-origin-open={target.id}
           title={`${t('transcript.bridgedOpen', { label: target.label })}
 ${address}`}
-          className="-ml-1.5 flex min-h-7 min-w-0 items-center gap-1 rounded-md px-1.5 text-left text-[12px] text-ink-faint transition-colors hover:bg-ink/[0.04] hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+          className={`${compact ? '-mx-1 min-h-6 px-1 text-ink-soft' : '-ml-1.5 min-h-7 px-1.5 text-ink-faint'} flex min-w-0 cursor-pointer items-center gap-1 rounded-md text-left text-[12px] transition-colors hover:bg-ink/[0.04] hover:text-ink focus-visible:outline-2 focus-visible:outline-accent`}
         >
           <span className="min-w-0 truncate" data-bridged-origin-text>{line}</span>
           <Icon name="chevron" size={12} className="shrink-0" />

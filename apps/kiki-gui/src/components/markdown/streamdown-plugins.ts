@@ -12,6 +12,7 @@ import type { ComponentProps } from 'react';
 import type { Streamdown } from 'streamdown';
 
 import { unwrapDomMarksInCodeBlocks } from './domAnnotationMarks';
+import { hasMathSyntax } from './mathNormalize';
 import { useStreamdownRuntime } from './streamdown-runtime';
 
 type PluginConfig = NonNullable<ComponentProps<typeof Streamdown>['plugins']>;
@@ -92,7 +93,10 @@ function ensure(kind: HeavyKind): void {
   } else if (kind === 'math') {
     void import('@streamdown/math')
       .then((mod) => {
-        loaded.math = mod.createMathPlugin({ singleDollarTextMath: false });
+        loaded.math = mod.createMathPlugin({
+          singleDollarTextMath: true,
+          errorColor: 'var(--color-ink-soft)',
+        });
         settle(true);
       })
       .catch((error: unknown) => {
@@ -115,6 +119,11 @@ function ensure(kind: HeavyKind): void {
 /** A superset of fenced and indented code; false positives only trigger a lazy import. */
 export function needsCodeEngine(text: string): boolean {
   return text.includes('```') || text.includes('~~~') || / {4}|\t/.test(text);
+}
+
+/** True when normalized or raw text uses display math, inline `$...$` math, LaTeX delimiters, or a math fence. */
+export function needsMathEngine(text: string): boolean {
+  return hasMathSyntax(text);
 }
 
 // Code highlighting already has an async callback contract. Keep its plugin
@@ -168,10 +177,7 @@ export function useStreamdownPlugins(
   );
   const needs = useMemo(() => ({
     code: typeof text === 'string' && needsCodeEngine(text),
-    math: typeof text === 'string' && (
-      text.includes('$$') || text.includes('\\(') || text.includes('\\[') ||
-      /(?:```|~~~)[^\S\r\n]*math\b/i.test(text)
-    ),
+    math: typeof text === 'string' && needsMathEngine(text),
   }), [text]);
   const { code, math } = needs;
   const currentVersion = useSyncExternalStore(subscribe, getVersion, getVersion);

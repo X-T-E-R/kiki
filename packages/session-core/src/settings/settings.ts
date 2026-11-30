@@ -159,18 +159,18 @@ export const MAX_REQUEST_TIMEOUT_SECONDS = 600;
 
 export type SubagentPanelOpenMode = 'tab' | 'fullscreen';
 
-export type TimelineCrossThreadDisplay = 'line' | 'fold' | 'card';
+export type TimelineCrossThreadDisplay = 'bubble' | 'line' | 'fold';
 export type TimelineRoomMessageDisplay = 'line' | 'fold';
 export type TimelineMidTurnProseDisplay = 'expose' | 'fold';
 export type TimelineSettledErrorsDisplay = 'badge' | 'quiet';
 
-export const DEFAULT_TIMELINE_CROSS_THREAD: TimelineCrossThreadDisplay = 'line';
+export const DEFAULT_TIMELINE_CROSS_THREAD: TimelineCrossThreadDisplay = 'bubble';
 export const DEFAULT_TIMELINE_ROOM_MESSAGE: TimelineRoomMessageDisplay = 'line';
 export const DEFAULT_TIMELINE_MID_TURN_PROSE: TimelineMidTurnProseDisplay = 'expose';
 export const DEFAULT_TIMELINE_SETTLED_ERRORS: TimelineSettledErrorsDisplay = 'badge';
 
 export function isTimelineCrossThreadDisplay(value: unknown): value is TimelineCrossThreadDisplay {
-  return value === 'line' || value === 'fold' || value === 'card';
+  return value === 'bubble' || value === 'line' || value === 'fold';
 }
 
 export function isTimelineRoomMessageDisplay(value: unknown): value is TimelineRoomMessageDisplay {

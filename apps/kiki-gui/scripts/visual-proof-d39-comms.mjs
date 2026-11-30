@@ -81,13 +81,17 @@ try {
   await page.goto(sessionUrl, { waitUntil: 'domcontentloaded' });
   await page.waitForSelector('[data-transcript-scroll]', { timeout: 20_000 });
   await page.waitForSelector('[data-message-handoff]', { timeout: 20_000 });
-  await settlePage(page, { parkPointer: false, waitMs: 300 });
+  await page.waitForSelector('.katex', { timeout: 20_000 });
+  await settlePage(page, { parkPointer: false, waitMs: 400 });
 
-  // Message View collapsed check
+  // Message View default check (inbound peerThread as distinct colleague dialog box + KaTeX math)
   const msgCollapsedMetrics = await page.evaluate(() => {
     const scroll = document.querySelector('[data-transcript-scroll]') ?? document;
     const humanBubbles = [...scroll.querySelectorAll('.bg-bubble-user')];
+    const peerDialogs = [...scroll.querySelectorAll('[data-peer-dialog]')];
     const handoffRows = [...scroll.querySelectorAll('[data-message-handoff]')];
+    const katexNodes = [...scroll.querySelectorAll('.katex')];
+    const katexDisplayNodes = [...scroll.querySelectorAll('.katex-display')];
     const botTexts = [...scroll.querySelectorAll('[data-message-text]')];
     const botLeft = botTexts[0]?.getBoundingClientRect().left ?? null;
     const handoffTextLefts = handoffRows.map((row) => {
@@ -95,10 +99,17 @@ try {
       return btn ? Math.round(btn.getBoundingClientRect().left + 6) : null;
     });
     const icons = handoffRows.map((row) => row.querySelector('[data-icon]')?.getAttribute('data-icon'));
+    const peerBodyText = peerDialogs[0]?.querySelector('[data-source-block-id]')?.textContent ?? '';
     return {
       humanBubbleCount: humanBubbles.length,
+      peerDialogCount: peerDialogs.length,
+      peerHasHumanBg: peerDialogs.some((el) => el.classList.contains('bg-bubble-user')),
+      peerHasEnvelopeLeak: peerBodyText.includes('Message from thread'),
       handoffCount: handoffRows.length,
       icons,
+      katexCount: katexNodes.length,
+      katexDisplayCount: katexDisplayNodes.length,
+      preservesCurrency: (scroll.textContent ?? '').includes('$10 and $20'),
       hasSentToReceipt: (scroll.textContent ?? '').includes('已发往'),
       botLeft: botLeft === null ? null : Math.round(botLeft),
       handoffTextLefts,
@@ -107,7 +118,13 @@ try {
   report.checks.messageCollapsed = msgCollapsedMetrics;
   if (
     msgCollapsedMetrics.humanBubbleCount !== 2 ||
-    msgCollapsedMetrics.handoffCount !== 4 ||
+    msgCollapsedMetrics.peerDialogCount !== 1 ||
+    msgCollapsedMetrics.peerHasHumanBg ||
+    msgCollapsedMetrics.peerHasEnvelopeLeak ||
+    msgCollapsedMetrics.handoffCount !== 3 ||
+    msgCollapsedMetrics.katexCount < 5 ||
+    msgCollapsedMetrics.katexDisplayCount < 2 ||
+    !msgCollapsedMetrics.preservesCurrency ||
     msgCollapsedMetrics.hasSentToReceipt
   ) {
     throw new Error(`Message View collapsed contract failed: ${JSON.stringify(msgCollapsedMetrics)}`);
@@ -133,17 +150,25 @@ try {
   const processBtn = page.locator('[data-timeline-view-option="process"]').first();
   await processBtn.click();
   await page.waitForSelector('[data-history-fold]', { timeout: 15_000 });
-  await settlePage(page, { parkPointer: false, waitMs: 300 });
+  await page.evaluate(() => {
+    const scroller = document.querySelector('[data-transcript-scroll]');
+    if (scroller) scroller.scrollTop = 0;
+  });
+  await page.waitForSelector('.katex', { timeout: 15_000 });
+  await settlePage(page, { parkPointer: false, waitMs: 350 });
 
   const procCollapsedMetrics = await page.evaluate(() => {
     const scroll = document.querySelector('[data-transcript-scroll]') ?? document;
     const humanBubbles = [...scroll.querySelectorAll('.bg-bubble-user')];
+    const peerDialogs = [...scroll.querySelectorAll('[data-peer-dialog]')];
     const folds = [...scroll.querySelectorAll('[data-history-fold]')];
     const inboundComms = [...scroll.querySelectorAll('[data-inbound-comm]')];
     const legacyCompressed = [...scroll.querySelectorAll('[data-process-send-message]')];
     const messageRows = [...scroll.querySelectorAll('[data-message-row]')];
     const exposedMessageRows = messageRows.filter((el) => el.closest('[data-history-fold]') === null);
     const failedBadges = [...scroll.querySelectorAll('[data-history-fold-failed]')];
+    const katexNodes = [...scroll.querySelectorAll('.katex')];
+    const katexDisplayNodes = [...scroll.querySelectorAll('.katex-display')];
     const prose = scroll.querySelector('.kiki-prose');
     const proseLeft = prose ? Math.round(prose.getBoundingClientRect().left) : null;
     const foldGlyphLeft = folds[0]?.querySelector('.w-\\[18px\\]')
@@ -158,11 +183,16 @@ try {
     );
     return {
       humanBubbleCount: humanBubbles.length,
+      peerDialogCount: peerDialogs.length,
+      peerHasHumanBg: peerDialogs.some((el) => el.classList.contains('bg-bubble-user')),
       foldCount: folds.length,
       failedBadgeCount: failedBadges.length,
       inboundCommCount: inboundComms.length,
       legacyCompressedCount: legacyCompressed.length,
       exposedMessageRows: exposedMessageRows.length,
+      katexCount: katexNodes.length,
+      katexDisplayCount: katexDisplayNodes.length,
+      preservesCurrency: (scroll.textContent ?? '').includes('$10 and $20'),
       proseLeft,
       foldGlyphLeft,
       commGlyphLefts,
@@ -172,17 +202,22 @@ try {
   report.checks.processCollapsed = procCollapsedMetrics;
   if (
     procCollapsedMetrics.humanBubbleCount !== 2 ||
+    procCollapsedMetrics.peerDialogCount !== 1 ||
+    procCollapsedMetrics.peerHasHumanBg ||
     procCollapsedMetrics.foldCount < 2 ||
     procCollapsedMetrics.failedBadgeCount < 1 ||
-    procCollapsedMetrics.inboundCommCount !== 2 ||
+    procCollapsedMetrics.inboundCommCount !== 1 ||
     procCollapsedMetrics.legacyCompressedCount !== 0 ||
     procCollapsedMetrics.exposedMessageRows < 2 ||
+    procCollapsedMetrics.katexCount < 5 ||
+    procCollapsedMetrics.katexDisplayCount < 2 ||
+    !procCollapsedMetrics.preservesCurrency ||
     procCollapsedMetrics.commChevronInLeftSlot
   ) {
     throw new Error(`Process View collapsed contract failed: ${JSON.stringify(procCollapsedMetrics)}`);
   }
 
-  const procCollapsedPath = join(OUT, 'd39-gui-process-collapsed@2x.png');
+  const procCollapsedPath = join(OUT, 'd39-gui-process-peer-dialog-and-math@2x.png');
   await page.screenshot({ path: procCollapsedPath });
   report.files.push(procCollapsedPath);
 
@@ -277,37 +312,41 @@ try {
   await page.screenshot({ path: settingsDefaultPath });
   report.files.push(settingsDefaultPath);
 
-  // Select cross-thread = 'card' and verify restore button appears
-  await page.locator('[data-timeline-cross-thread-choice="card"]').click();
+  // Select cross-thread = 'line' and verify restore button appears
+  await page.locator('[data-timeline-cross-thread-choice="line"]').click();
   await settlePage(page, { parkPointer: false, waitMs: 250 });
-  const restoreVisibleAfterCard = await page.locator('[data-timeline-restore-defaults]').isVisible();
-  if (!restoreVisibleAfterCard) {
+  const restoreVisibleAfterLine = await page.locator('[data-timeline-restore-defaults]').isVisible();
+  if (!restoreVisibleAfterLine) {
     throw new Error('Expected [data-timeline-restore-defaults] to appear after modifying timelineCrossThread');
   }
   const settingsModifiedPath = join(OUT, 'd39-gui-settings-timeline-modified@2x.png');
   await page.screenshot({ path: settingsModifiedPath });
   report.files.push(settingsModifiedPath);
 
-  // Navigate back to Process View and verify peer comm rows start expanded without .bg-bubble-user
+  // Navigate back to Process View and verify peer comm collapses to calm 1-line row without peer dialog box
   await page.goto(sessionUrl, { waitUntil: 'domcontentloaded' });
   await page.waitForSelector('[data-transcript-scroll]', { timeout: 20_000 });
   await page.locator('[data-timeline-view-option="process"]').first().click();
   await page.waitForSelector('[data-history-fold]', { timeout: 15_000 });
-  await settlePage(page, { parkPointer: false, waitMs: 300 });
-  const procCardMetrics = await page.evaluate(() => {
-    const scroll = document.querySelector('[data-transcript-scroll]') ?? document;
-    const peerInboundExpanded = scroll.querySelector('[data-inbound-comm="thread"][data-inbound-comm-expanded]') !== null;
-    const roomInboundExpanded = scroll.querySelector('[data-inbound-comm="room"][data-inbound-comm-expanded]') !== null;
-    const humanBubbles = scroll.querySelectorAll('.bg-bubble-user').length;
-    return { peerInboundExpanded, roomInboundExpanded, humanBubbles };
+  await page.evaluate(() => {
+    const scroller = document.querySelector('[data-transcript-scroll]');
+    if (scroller) scroller.scrollTop = 0;
   });
-  report.checks.processCrossThreadCard = procCardMetrics;
-  if (!procCardMetrics.peerInboundExpanded || procCardMetrics.roomInboundExpanded || procCardMetrics.humanBubbles !== 2) {
-    throw new Error(`Process View cross-thread card check failed: ${JSON.stringify(procCardMetrics)}`);
+  await settlePage(page, { parkPointer: false, waitMs: 300 });
+  const procLineMetrics = await page.evaluate(() => {
+    const scroll = document.querySelector('[data-transcript-scroll]') ?? document;
+    const peerDialogCount = scroll.querySelectorAll('[data-peer-dialog]').length;
+    const peerInboundLine = scroll.querySelector('[data-inbound-comm="thread"]') !== null;
+    const humanBubbles = scroll.querySelectorAll('.bg-bubble-user').length;
+    return { peerDialogCount, peerInboundLine, humanBubbles };
+  });
+  report.checks.processCrossThreadLine = procLineMetrics;
+  if (procLineMetrics.peerDialogCount !== 0 || !procLineMetrics.peerInboundLine || procLineMetrics.humanBubbles !== 2) {
+    throw new Error(`Process View cross-thread line check failed: ${JSON.stringify(procLineMetrics)}`);
   }
-  const procCardPath = join(OUT, 'd39-gui-process-cross-thread-card@2x.png');
-  await page.screenshot({ path: procCardPath });
-  report.files.push(procCardPath);
+  const procLinePath = join(OUT, 'd39-gui-process-cross-thread-line@2x.png');
+  await page.screenshot({ path: procLinePath });
+  report.files.push(procLinePath);
 
   // Switch all 4 timeline settings to fold / quiet in Settings UI
   await page.goto(settingsUrl, { waitUntil: 'domcontentloaded' });
@@ -396,17 +435,41 @@ try {
   await mobilePage.goto(sessionUrl, { waitUntil: 'domcontentloaded' });
   await mobilePage.waitForSelector('[data-transcript-scroll]', { timeout: 20_000 });
   await mobilePage.waitForSelector('[data-message-handoff]', { timeout: 20_000 });
-  await settlePage(mobilePage, { parkPointer: false, waitMs: 300 });
+  await mobilePage.evaluate(() => {
+    const scroller = document.querySelector('[data-transcript-scroll]');
+    if (scroller) scroller.scrollTop = 0;
+  });
+  await mobilePage.waitForSelector('.katex', { timeout: 20_000 });
+  await settlePage(mobilePage, { parkPointer: false, waitMs: 350 });
   const mobileCheck = await mobilePage.evaluate(() => {
     const toggles = [...document.querySelectorAll('[data-comm-toggle]')];
     const texts = toggles.map((btn) => (btn.querySelector('.truncate')?.textContent ?? '').trim());
     const hasDanglingDot = texts.some((t) => t.endsWith('·'));
-    return { texts, hasDanglingDot };
+    const peerDialogCount = document.querySelectorAll('[data-peer-dialog="thread"]').length;
+    const katexCount = document.querySelectorAll('.katex').length;
+    const katexDisplayCount = document.querySelectorAll('.katex-display').length;
+    const horizontalOverflow = document.documentElement.scrollWidth > window.innerWidth + 1;
+    return { texts, hasDanglingDot, peerDialogCount, katexCount, katexDisplayCount, horizontalOverflow };
   });
   report.checks.mobileMessage = mobileCheck;
-  if (mobileCheck.hasDanglingDot) {
-    throw new Error(`Mobile HandoffRow has dangling separator dot: ${JSON.stringify(mobileCheck)}`);
+  if (
+    mobileCheck.hasDanglingDot ||
+    mobileCheck.peerDialogCount !== 1 ||
+    mobileCheck.katexCount < 5 ||
+    mobileCheck.katexDisplayCount < 2 ||
+    mobileCheck.horizontalOverflow
+  ) {
+    throw new Error(`Mobile contract failed: ${JSON.stringify(mobileCheck)}`);
   }
+  const mobilePeerMathPath = join(OUT, 'd39-gui-mobile-peer-dialog-math@2x.png');
+  await mobilePage.screenshot({ path: mobilePeerMathPath });
+  report.files.push(mobilePeerMathPath);
+
+  await mobilePage.evaluate(() => {
+    const scroller = document.querySelector('[data-transcript-scroll]');
+    if (scroller) scroller.scrollTop = scroller.scrollHeight;
+  });
+  await settlePage(mobilePage, { parkPointer: false, waitMs: 250 });
   const mobileMsgPath = join(OUT, 'd39-gui-mobile-message@2x.png');
   await mobilePage.screenshot({ path: mobileMsgPath });
   report.files.push(mobileMsgPath);

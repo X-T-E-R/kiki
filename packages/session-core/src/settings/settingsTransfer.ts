@@ -143,7 +143,7 @@ function isLocalSettingValue(key: LocalSettingKey, value: unknown): value is Loc
   if (key === 'readingTimeoutSeconds') return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 2_147_483;
   if (key === 'subagentPanelOpenMode') return value === 'tab' || value === 'fullscreen';
   if (key === 'defaultAppendTiming') return value === 'agent_idle' || value === 'subagents_done' || value === 'tasks_done';
-  if (key === 'timelineCrossThread') return value === 'line' || value === 'fold' || value === 'card';
+  if (key === 'timelineCrossThread') return value === 'bubble' || value === 'line' || value === 'fold';
   if (key === 'timelineRoomMessage') return value === 'line' || value === 'fold';
   if (key === 'timelineMidTurnProse') return value === 'expose' || value === 'fold';
   if (key === 'timelineSettledErrors') return value === 'badge' || value === 'quiet';
@@ -219,7 +219,7 @@ function writeTransferSetting(target: LocalSettings, key: LocalSettingKey, value
     if (typeof value !== 'boolean') return false;
     target.foldSteps = value;
   } else if (key === 'timelineCrossThread') {
-    if (value !== 'line' && value !== 'fold' && value !== 'card') return false;
+    if (value !== 'bubble' && value !== 'line' && value !== 'fold') return false;
     target.timelineCrossThread = value;
   } else if (key === 'timelineRoomMessage') {
     if (value !== 'line' && value !== 'fold') return false;
@@ -275,7 +275,7 @@ function writeDesktopSetting(target: Partial<DesktopSettings>, key: LocalSetting
     if (typeof value !== 'boolean') return false;
     target.foldSteps = value;
   } else if (key === 'timelineCrossThread') {
-    if (value !== 'line' && value !== 'fold' && value !== 'card') return false;
+    if (value !== 'bubble' && value !== 'line' && value !== 'fold') return false;
     target.timelineCrossThread = value;
   } else if (key === 'timelineRoomMessage') {
     if (value !== 'line' && value !== 'fold') return false;
