@@ -500,4 +500,124 @@ describe('sealed journal consumers', () => {
       closeSparseFileWorker();
     }
   }, 30_000);
+
+  it('slims oversized profile.bind/model_switch records, incrementally extends tail windows on appends, and invalidates on visibility resets', async () => {
+    home = await mkdtemp(join(tmpdir(), 'cold-window-tail-extend-'));
+    const sessionDir = join(home, 'sessions', WORKSPACE_ID, SESSION_ID);
+    const agentDir = join(sessionDir, 'agents', 'main');
+    const wirePath = join(agentDir, 'wire.jsonl');
+    const bigPad = 'P'.repeat(64 * 1024);
+    const lines: string[] = [];
+    lines.push(line({
+      type: 'profile.bind',
+      modelAlias: 'model-alpha',
+      thinkingEffort: 'medium',
+      boundProfile: { blob: bigPad },
+      time: 1000,
+    }));
+    for (let i = 1; i <= 24; i += 1) {
+      lines.push(line({
+        type: 'turn.prompt',
+        turnId: i,
+        promptId: `p-${i}`,
+        input: [{ type: 'text', text: `TURN_${i}_${'M'.repeat(48 * 1024)}` }],
+        origin: { kind: 'user' },
+        time: 2000 + i * 100,
+      }));
+      lines.push(line({ type: 'turn.ended', turnId: i, reason: 'completed', time: 2050 + i * 100 }));
+    }
+    lines.push(line({
+      type: 'profile.bind',
+      modelAlias: 'model-beta',
+      thinkingEffort: 'high',
+      boundProfile: { blob: bigPad },
+      time: 9000,
+    }));
+    lines.push(line({
+      type: 'agent.model_switch',
+      operationId: 'op-switch-1',
+      fromModel: 'model-beta',
+      toModel: 'model-gamma',
+      thinking: 'xhigh',
+      mode: 'direct',
+      config: { huge: bigPad },
+      context: { huge: bigPad },
+      time: 9100,
+    }));
+    await mkdir(agentDir, { recursive: true });
+    await writeFile(wirePath, Buffer.from(lines.join('')));
+    const compacted = await compactRetainedSession(sessionDir, {
+      segmentBytes: 256 * 1024,
+      hotTailBytes: 128 * 1024,
+    });
+    expect(compacted.compactedJournals).toBe(1);
+
+    const core = {
+      accessor: {
+        get: (token: unknown) => token === ISessionIndex
+          ? { get: async (id: string) => id === SESSION_ID ? { workspaceId: WORKSPACE_ID } : undefined }
+          : token === ISessionManager
+            ? { get: () => undefined, list: () => [] }
+            : undefined,
+      },
+    } as unknown as Scope;
+    const service = new TranscriptService({ homeDir: home, core });
+    const internal = service as unknown as {
+      readScreenSnapshot(
+        sessionId: string,
+        agentId: string,
+        preserve?: () => readonly string[],
+        signal?: AbortSignal,
+        capture?: (s: unknown) => void,
+        tailFirst?: boolean,
+      ): Promise<import('@kiki/transcript').AgentTranscriptSnapshot | undefined>;
+      coldWireWindows: Map<string, { start: number; end: number; records: Array<{ record: Record<string, unknown> }> }>;
+    };
+    try {
+      const initial = await internal.readScreenSnapshot(SESSION_ID, 'main', () => [], undefined, undefined, true);
+      expect(initial).toBeDefined();
+      expect(initial!.meta.agent?.model).toBe('model-gamma');
+      expect(initial!.meta.agent?.thinkingEffort).toBe('xhigh');
+      expect(initial!.items.some((item) => item.kind === 'marker' && item.marker === 'model.switch')).toBe(true);
+      const win0 = internal.coldWireWindows.get(wirePath);
+      expect(win0).toBeDefined();
+      const bindRec = win0!.records.find((entry) => entry.record['type'] === 'profile.bind');
+      expect(bindRec?.record['boundProfile']).toBeUndefined();
+      const switchRec = win0!.records.find((entry) => entry.record['type'] === 'agent.model_switch');
+      expect(switchRec?.record['config']).toBeUndefined();
+      const initialStart = win0!.start;
+
+      await appendFile(wirePath, line({ type: 'llm.request', time: 9200, body: 'ignored' }));
+      const afterOpaque = await internal.readScreenSnapshot(SESSION_ID, 'main', () => [], undefined, undefined, true);
+      expect(afterOpaque?.meta.agent?.model).toBe('model-gamma');
+      expect(internal.coldWireWindows.get(wirePath)?.start).toBe(initialStart);
+
+      await appendFile(wirePath, line({ type: 'token_counting.measured', tokens: 42424, time: 9300 }));
+      const afterMeta = await internal.readScreenSnapshot(SESSION_ID, 'main', () => [], undefined, undefined, true);
+      expect(afterMeta?.meta.agent?.contextTokens).toBe(42424);
+      expect(internal.coldWireWindows.get(wirePath)?.start).toBe(initialStart);
+
+      await appendFile(wirePath, line({
+        type: 'turn.prompt',
+        turnId: 25,
+        promptId: 'p-25',
+        input: [{ type: 'text', text: 'LIVE_OPEN_TURN_25' }],
+        origin: { kind: 'user' },
+        time: 9400,
+      }));
+      const afterOpenCold = await internal.readScreenSnapshot(SESSION_ID, 'main', () => [], undefined, undefined, true);
+      const turn25Closed = afterOpenCold?.items.find((item) => item.kind === 'turn' && item.turnId === 't25');
+      expect(turn25Closed?.kind === 'turn' && turn25Closed.state).toBe('cancelled');
+      const afterOpenLive = await internal.readScreenSnapshot(SESSION_ID, 'main', () => ['t25'], undefined, undefined, true);
+      const turn25Running = afterOpenLive?.items.find((item) => item.kind === 'turn' && item.turnId === 't25');
+      expect(turn25Running?.kind === 'turn' && turn25Running.state).toBe('running');
+
+      await appendFile(wirePath, line({ type: 'context.clear', time: 9500 }));
+      const afterClear = await internal.readScreenSnapshot(SESSION_ID, 'main', () => [], undefined, undefined, true);
+      expect(afterClear?.items.filter((item) => item.kind === 'turn')).toHaveLength(0);
+    } finally {
+      service.dispose();
+      closeSparseFileWorker();
+    }
+  }, 30_000);
 });

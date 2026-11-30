@@ -52,6 +52,7 @@ import {
   TranscriptWireAdapter,
   isPlainAgentId,
   transcriptResidentValueEquals,
+  transcriptWireFactId,
   type AgentDescriptor,
   type AgentTranscriptSnapshot,
   type DurableTurnReleaseGlobals,
@@ -64,6 +65,7 @@ import {
   type TranscriptPrompt,
   type TranscriptResidentLimits,
   type TranscriptWireAdapterCheckpoint,
+  type TranscriptWireRecord,
   type TranscriptWireRecordPosition,
   type ToolCallFrame,
   type ToolCountSetOp,
@@ -92,7 +94,7 @@ import {
 
 import type { HistoryLocatorStore } from '../history/historyLocatorStore';
 import { openLogicalWire, streamLogicalWireRecords } from '../history/logicalWireRead';
-import { historyNavigationProof, matchesNavigationProof } from '../history/historyNavigationProof';
+import { historyNavigationProof, historyNavigationProofWithPrefix, matchesNavigationProof } from '../history/historyNavigationProof';
 import { CanonicalEntityPreparingError, type CanonicalToolLookup, type ResidentProofFailure, type ResidentTurnProofResult } from '../history/historyCanonicalReader';
 
 import {
@@ -113,6 +115,7 @@ import {
   verifyWitnessAppendSafe,
   WIRE_YIELD_BUDGET_MS,
   wireExactFingerprint,
+  wireFileIdentity,
   wrapYieldingRecordCallback,
   yieldIfTimeBudgetExceeded,
   type WireFileStat,
@@ -205,6 +208,12 @@ const WINDOW_OPAQUE_RECORDS = [
 ].map(type => ({
   prefix: Buffer.from(`{"type":"${type}",`), record: { type },
 }));
+const WINDOW_OPAQUE_TYPE_SET = new Set(WINDOW_OPAQUE_RECORDS.map(entry => entry.record.type));
+const PROFILE_BIND_PREFIX = Buffer.from('{"type":"profile.bind",');
+const MODEL_SWITCH_PREFIX = Buffer.from('{"type":"agent.model_switch",');
+const WINDOW_SLIM_MIN_BYTES = 2048;
+const COLD_WINDOW_TAIL_EXTEND_MAX_BYTES = 4 << 20;
+const COLD_WINDOW_TAIL_EXTEND_TURN_SLACK = 12;
 const TODO_RELEVANT_PREFIXES = [
   'tools.update_store',
   'executor.plan.update',
@@ -352,9 +361,49 @@ function transcriptOpaqueHeaderRecord(head: Buffer): ContextRecord | undefined {
   return undefined;
 }
 
+function slimWindowRecord(line: Buffer): ContextRecord | undefined {
+  if (line.length < WINDOW_SLIM_MIN_BYTES) return undefined;
+  const isProfileBind =
+    line.length >= PROFILE_BIND_PREFIX.length &&
+    line.subarray(0, PROFILE_BIND_PREFIX.length).equals(PROFILE_BIND_PREFIX);
+  const isModelSwitch =
+    !isProfileBind &&
+    line.length >= MODEL_SWITCH_PREFIX.length &&
+    line.subarray(0, MODEL_SWITCH_PREFIX.length).equals(MODEL_SWITCH_PREFIX);
+  if (!isProfileBind && !isModelSwitch) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line.toString('utf8'));
+  } catch {
+    return undefined;
+  }
+  if (parsed === null || typeof parsed !== 'object') return undefined;
+  const record = parsed as Record<string, unknown>;
+  if (isProfileBind && record['type'] === 'profile.bind') {
+    const factId = transcriptWireFactId(record as TranscriptWireRecord);
+    const slim: Record<string, unknown> & { type: string } = { type: 'profile.bind' };
+    if (factId !== undefined) slim['id'] = factId;
+    if (record['time'] !== undefined) slim['time'] = record['time'];
+    if (record['modelAlias'] !== undefined) slim['modelAlias'] = record['modelAlias'];
+    if (record['thinkingEffort'] !== undefined) slim['thinkingEffort'] = record['thinkingEffort'];
+    if (record['thinkingLevel'] !== undefined) slim['thinkingLevel'] = record['thinkingLevel'];
+    return slim as ContextRecord;
+  }
+  if (isModelSwitch && record['type'] === 'agent.model_switch') {
+    const factId = transcriptWireFactId(record as TranscriptWireRecord);
+    const slim: Record<string, unknown> & { type: string } = { type: 'agent.model_switch' };
+    if (factId !== undefined) slim['id'] = factId;
+    for (const field of ['time', 'operationId', 'fromModel', 'toModel', 'thinking', 'mode', 'newEpoch', 'summaryGenerated', 'contextTokens', 'entry', 'receipt']) {
+      if (record[field] !== undefined) slim[field] = record[field];
+    }
+    return slim as ContextRecord;
+  }
+  return undefined;
+}
+
 function transcriptWindowRecord(line: Buffer): ContextRecord | undefined {
   if (!hasClosedJsonObjectFrame(line)) return undefined;
-  return transcriptOpaqueHeaderRecord(line);
+  return transcriptOpaqueHeaderRecord(line) ?? slimWindowRecord(line);
 }
 
 function transcriptTodoPrefixSkippable(head: Buffer, checkInit: boolean): boolean {
@@ -1036,6 +1085,12 @@ interface ColdWireRecord {
   readonly position: TranscriptWireRecordPosition;
 }
 
+interface ColdProjectionMeta {
+  readonly unfinishedTurnIds: readonly string[];
+  readonly hasUnownedRunningPrompt: boolean;
+  readonly hasFinishMutations: boolean;
+}
+
 interface ColdWireWindow {
   readonly fingerprint: string;
   witness?: WirePrefixWitness;
@@ -1044,6 +1099,8 @@ interface ColdWireWindow {
   start: number;
   end: number;
   entire: boolean;
+  complete?: boolean;
+  loopBytes?: number;
   records: ColdWireRecord[];
   snapshot: AgentTranscriptSnapshot;
   bytes: number;
@@ -1054,6 +1111,9 @@ interface ColdWireWindow {
   headerAttachments?: AgentTranscriptSnapshot['attachments'];
   replayState?: TranscriptReplayState;
   navigationProof?: import('../history/historyNavigationProof').HistoryNavigationProof;
+  unfinishedTurnIds?: readonly string[];
+  hasUnownedRunningPrompt?: boolean;
+  hasFinishMutations?: boolean;
 }
 
 function completeColdWindowTurn(window: ColdWireWindow, turnId: string): TranscriptTurn | undefined {
@@ -1496,23 +1556,47 @@ export class TranscriptService {
     info: WireFileStat,
     stamp: string,
     signal?: AbortSignal,
+    verifiedAppend?: {
+      readonly fromFingerprint: string;
+      readonly nextWitness: WirePrefixWitness;
+      readonly visibilityCheckedTo?: number;
+    },
   ): Promise<string> {
     const spanFingerprint = `${wireExactFingerprint(info)}:${stamp}`;
+    const reuseVerified = (
+      entry: { fingerprint: string; witness?: WirePrefixWitness; visibilityCheckedTo?: number },
+    ): boolean => {
+      if (verifiedAppend === undefined || entry.witness === undefined) return false;
+      if (entry.witness.exactFingerprint !== verifiedAppend.fromFingerprint) return false;
+      if (entry.witness.sealStamp !== undefined && entry.witness.sealStamp !== stamp) return false;
+      const fromComplete = entry.witness.completeTailOffset;
+      if (entry.visibilityCheckedTo !== undefined && fromComplete !== undefined && entry.visibilityCheckedTo < fromComplete) {
+        return false;
+      }
+      entry.witness = { ...verifiedAppend.nextWitness, sealStamp: stamp };
+      entry.visibilityCheckedTo = verifiedAppend.visibilityCheckedTo;
+      entry.fingerprint = spanFingerprint;
+      return true;
+    };
     const spans = this.coldTurnSpans.get(wirePath);
     if (spans !== undefined) {
-      if (await this.matchesAppendSafeWitness(wirePath, spans, info, signal, stamp)) {
-        spans.fingerprint = spanFingerprint;
-      } else {
-        this.coldTurnSpans.delete(wirePath);
-        this.coldToolTurnIds.delete(wirePath);
+      if (!reuseVerified(spans)) {
+        if (await this.matchesAppendSafeWitness(wirePath, spans, info, signal, stamp)) {
+          spans.fingerprint = spanFingerprint;
+        } else {
+          this.coldTurnSpans.delete(wirePath);
+          this.coldToolTurnIds.delete(wirePath);
+        }
       }
     }
     const tools = this.coldToolTurnIds.get(wirePath);
     if (tools !== undefined) {
-      if (await this.matchesAppendSafeWitness(wirePath, tools, info, signal, stamp)) {
-        tools.fingerprint = spanFingerprint;
-      } else {
-        this.coldToolTurnIds.delete(wirePath);
+      if (!reuseVerified(tools)) {
+        if (await this.matchesAppendSafeWitness(wirePath, tools, info, signal, stamp)) {
+          tools.fingerprint = spanFingerprint;
+        } else {
+          this.coldToolTurnIds.delete(wirePath);
+        }
       }
     }
     return spanFingerprint;
@@ -2036,7 +2120,7 @@ export class TranscriptService {
           const cursorBefore = this.getTranscriptCursor(sessionId, agentId);
           const location = await this.historyWireLocation(sessionId, agentId);
           const infoBefore = location === undefined ? undefined : await stat(location.wirePath).catch(() => undefined);
-          const beforeWitness = location === undefined || infoBefore === undefined
+          const beforeWitness = location === undefined || infoBefore === undefined || infoBefore.size > FIRST_SCREEN_WINDOW_BYTES
             ? undefined
             : await captureWirePrefixWitness(location.wirePath, infoBefore, controller.signal).catch(() => undefined);
           const snapshot = await this.readScreenSnapshot(
@@ -2052,7 +2136,27 @@ export class TranscriptService {
           let witness: WirePrefixWitness | undefined;
           let visibilityCheckedTo: number | undefined;
           if (location !== undefined && infoAfter !== undefined) {
-            if (beforeWitness !== undefined) {
+            const windowEntry = this.coldWireWindows.get(location.wirePath);
+            const windowWitness = windowEntry?.witness;
+            if (windowWitness !== undefined) {
+              if (wireExactFingerprint(infoAfter) === windowWitness.exactFingerprint) {
+                witness = windowWitness;
+                visibilityCheckedTo = windowEntry?.visibilityCheckedTo ?? windowWitness.completeTailOffset;
+              } else if (infoAfter.size > windowWitness.observedSize) {
+                const checked = await verifyWitnessAppendSafe(
+                  location.wirePath,
+                  windowWitness,
+                  infoAfter,
+                  windowEntry?.visibilityCheckedTo ?? windowWitness.completeTailOffset,
+                  FIRST_SCREEN_WINDOW_BYTES,
+                  controller.signal,
+                ).catch(() => ({ valid: false as const }));
+                if (checked.valid) {
+                  witness = checked.witness ?? windowWitness;
+                  visibilityCheckedTo = checked.visibilityCheckedTo ?? windowEntry?.visibilityCheckedTo ?? windowWitness.completeTailOffset;
+                }
+              }
+            } else if (beforeWitness !== undefined) {
               const checked = await verifyWitnessAppendSafe(
                 location.wirePath,
                 beforeWitness,
@@ -3693,7 +3797,24 @@ export class TranscriptService {
     }
     window.headers = [...existingHeaders.values()];
     window.headerAttachments = [...attachmentsById.values()];
-    if (added) window.snapshot = await this.projectColdRecords(agentId, window.records, window.entire, preserveOpenTurnIds, captureReplayState, window, signal);
+    if (added) {
+      let projectionMeta: ColdProjectionMeta | undefined;
+      window.snapshot = await this.projectColdRecords(
+        agentId,
+        window.records,
+        window.entire,
+        preserveOpenTurnIds,
+        captureReplayState,
+        window,
+        signal,
+        preserveOpenTurnIds === undefined ? (meta) => { projectionMeta = meta; } : undefined,
+      );
+      if (projectionMeta !== undefined) {
+        window.unfinishedTurnIds = projectionMeta.unfinishedTurnIds;
+        window.hasUnownedRunningPrompt = projectionMeta.hasUnownedRunningPrompt;
+        window.hasFinishMutations = projectionMeta.hasFinishMutations;
+      }
+    }
   }
 
   async resolveOrphanOpenings(sessionId: string, agentId: string, snapshot: AgentTranscriptSnapshot,
@@ -3731,6 +3852,42 @@ export class TranscriptService {
     return { ...snapshot, items, attachments: [...attachmentsById.values()] };
   }
 
+  private async reuseColdWindowForCaller(
+    agentId: string,
+    window: ColdWireWindow,
+    preserveOpenTurnIds: (() => readonly string[]) | undefined,
+    captureReplayState: ((state: TranscriptReplayState) => void) | undefined,
+    signal: AbortSignal,
+  ): Promise<ColdWireWindow> {
+    if (preserveOpenTurnIds === undefined && captureReplayState === undefined) {
+      return window;
+    }
+    if (preserveOpenTurnIds === undefined && captureReplayState !== undefined && window.replayState !== undefined) {
+      captureReplayState(structuredClone(window.replayState));
+      return window;
+    }
+    if (
+      preserveOpenTurnIds !== undefined &&
+      window.unfinishedTurnIds !== undefined &&
+      window.hasUnownedRunningPrompt === false &&
+      (captureReplayState === undefined || window.replayState !== undefined)
+    ) {
+      const requestedOpen = preserveOpenTurnIds();
+      const needsPreservation =
+        requestedOpen.length > 0 &&
+        window.unfinishedTurnIds.length > 0 &&
+        requestedOpen.some((turnId) => window.unfinishedTurnIds!.includes(turnId));
+      if (!needsPreservation) {
+        if (captureReplayState !== undefined && window.replayState !== undefined) {
+          captureReplayState(structuredClone(window.replayState));
+        }
+        return window;
+      }
+    }
+    const snapshot = await this.projectColdRecords(agentId, window.records, window.entire, preserveOpenTurnIds, captureReplayState, window, signal);
+    return { ...window, snapshot };
+  }
+
   private async ensureColdWireWindow(sessionId: string, agentId: string, wirePath: string,
     info: { size: number; mtimeMs: number; ctimeMs: number; dev: number | bigint; ino: number | bigint; birthtimeMs: number },
     fingerprint: string, signal: AbortSignal, preserveOpenTurnIds?: () => readonly string[],
@@ -3752,38 +3909,51 @@ export class TranscriptService {
         this.rememberColdWindow(wirePath, existing);
         this.deleteColdSnapshotCache(wirePath);
       }
-      if (preserveOpenTurnIds === undefined && captureReplayState !== undefined && existing.replayState !== undefined) {
-        captureReplayState(structuredClone(existing.replayState));
-        return existing;
-      }
-      if (preserveOpenTurnIds !== undefined || captureReplayState !== undefined) {
-        const snapshot = await this.projectColdRecords(agentId, existing.records, existing.entire, preserveOpenTurnIds, captureReplayState, existing, signal);
-        return { ...existing, snapshot };
-      }
-      return existing;
+      return this.reuseColdWindowForCaller(agentId, existing, preserveOpenTurnIds, captureReplayState, signal);
     }
-    if (existing !== undefined) this.forgetColdWindow(wirePath);
+    const canTryTailExtend =
+      !allowDroppedTail &&
+      existing !== undefined &&
+      existing.payloadEvicted !== true &&
+      existing.droppedTail !== true &&
+      existing.complete !== false &&
+      existing.witness !== undefined &&
+      existing.witness.completeTailOffset === existing.end &&
+      info.size > existing.end &&
+      info.size - existing.end <= COLD_WINDOW_TAIL_EXTEND_MAX_BYTES &&
+      (mode === 'first-screen' || existing.entire || existing.headers !== undefined);
+    const tailExtendBase = canTryTailExtend ? existing : undefined;
+    if (existing !== undefined && !canTryTailExtend) this.forgetColdWindow(wirePath);
     const flightKey = `${wirePath}\0${fingerprint}\0${mode}`;
     let flight = this.coldWindowFlights.get(flightKey);
     if (flight !== undefined && !flight.controller.signal.aborted) {
       this.coldReadsShared += 1;
       const shared = await this.awaitColdWindowFlight(flight, signal);
       if (shared !== undefined) {
-        if (preserveOpenTurnIds === undefined && captureReplayState !== undefined && shared.replayState !== undefined) {
-          captureReplayState(structuredClone(shared.replayState));
-          return shared;
-        }
-        if (preserveOpenTurnIds !== undefined || captureReplayState !== undefined) {
-          const snapshot = await this.projectColdRecords(agentId, shared.records, shared.entire, preserveOpenTurnIds, captureReplayState, shared, signal);
-          return { ...shared, snapshot };
-        }
+        return this.reuseColdWindowForCaller(agentId, shared, preserveOpenTurnIds, captureReplayState, signal);
       }
       return shared;
     }
     const controller = new AbortController();
     let created!: ColdWindowFlight;
     const promise = Promise.resolve()
-      .then(() => this.buildColdWireWindow(sessionId, agentId, wirePath, info, fingerprint, controller.signal, undefined, undefined, mode))
+      .then(async () => {
+        if (tailExtendBase !== undefined) {
+          const extended = await this.tryExtendColdWireWindowTail(
+            sessionId,
+            agentId,
+            wirePath,
+            tailExtendBase,
+            info,
+            fingerprint,
+            controller.signal,
+            mode,
+          );
+          if (extended !== undefined) return extended;
+          if (this.coldWireWindows.get(wirePath) === tailExtendBase) this.forgetColdWindow(wirePath);
+        }
+        return this.buildColdWireWindow(sessionId, agentId, wirePath, info, fingerprint, controller.signal, undefined, undefined, mode);
+      })
       .finally(() => {
         created.settled = true;
         if (this.coldWindowFlights.get(flightKey) === created) this.coldWindowFlights.delete(flightKey);
@@ -3793,16 +3963,311 @@ export class TranscriptService {
     this.coldWindowFlights.set(flightKey, flight);
     const built = await this.awaitColdWindowFlight(flight, signal);
     if (built !== undefined) {
-      if (preserveOpenTurnIds === undefined && captureReplayState !== undefined && built.replayState !== undefined) {
-        captureReplayState(structuredClone(built.replayState));
-        return built;
-      }
-      if (preserveOpenTurnIds !== undefined || captureReplayState !== undefined) {
-        const snapshot = await this.projectColdRecords(agentId, built.records, built.entire, preserveOpenTurnIds, captureReplayState, built, signal);
-        return { ...built, snapshot };
-      }
+      return this.reuseColdWindowForCaller(agentId, built, preserveOpenTurnIds, captureReplayState, signal);
     }
     return built;
+  }
+
+  private async tryExtendColdWireWindowTail(
+    sessionId: string,
+    agentId: string,
+    wirePath: string,
+    existing: ColdWireWindow,
+    info: WireFileStat,
+    fingerprint: string,
+    signal: AbortSignal,
+    mode: 'headers' | 'records' | 'first-screen',
+  ): Promise<ColdWireWindow | undefined> {
+    if (existing.witness === undefined) return undefined;
+    const deltaStart = existing.end;
+    const deltaEnd = info.size;
+    if (deltaEnd <= deltaStart || deltaEnd - deltaStart > COLD_WINDOW_TAIL_EXTEND_MAX_BYTES) return undefined;
+    const loopBudgetBytes = this.resolveFirstScreenLoopBudgetBytes();
+    const skippedSet = existing.skippedTurnIds === undefined || existing.skippedTurnIds.length === 0
+      ? undefined
+      : new Set(existing.skippedTurnIds);
+    const existingTurnsCount = existing.snapshot.items.reduce((count, item) => count + (item.kind === 'turn' ? 1 : 0), 0);
+    const scanned = await this.scheduleHistoryRead(signal, async (owned) => {
+      const opened = await openLogicalWire(wirePath, owned);
+      if (opened === undefined) return undefined;
+      try {
+        const checked = await verifyWitnessAppendSafe(
+          wirePath,
+          existing.witness!,
+          info,
+          existing.visibilityCheckedTo,
+          COLD_WINDOW_TAIL_EXTEND_MAX_BYTES,
+          owned,
+          undefined,
+          opened,
+        );
+        if (!checked.valid || checked.witness === undefined) return undefined;
+        const deltaRecords: ColdWireRecord[] = [];
+        const spanMarkers: ScannedSpanMarker[] = [];
+        const toolTurnIds: Array<readonly [string, string]> = [];
+        let deltaLoopBytes = 0;
+        let newTurns = 0;
+        let allOpaque = true;
+        let deltaComplete = true;
+        let activeTurn: string | undefined;
+        let position = deltaStart;
+        let lineStartOffset = deltaStart;
+        let pendingChunks: Buffer[] = [];
+        let pendingBytes = 0;
+        const yieldBudget = createYieldBudget();
+        const processLine = (rawLine: Buffer, endOffset: number): boolean => {
+          const line = rawLine.length > 0 && rawLine.at(-1) === 0x0d ? rawLine.subarray(0, rawLine.length - 1) : rawLine;
+          if (line.length === 0) return true;
+          let record: ContextRecord;
+          try {
+            record = transcriptWindowRecord(line) ?? JSON.parse(line.toString('utf8')) as ContextRecord;
+          } catch (error) {
+            if (!(error instanceof SyntaxError) || endOffset !== deltaEnd) throw error;
+            deltaComplete = false;
+            return true;
+          }
+          if (record === null || typeof record !== 'object' || typeof record.type !== 'string') {
+            throw new Error('wire.jsonl: invalid record');
+          }
+          if (record.type === 'context.undo' || record.type === 'context.clear' || record.type === 'branch.base') {
+            return false;
+          }
+          if (record.type === 'context.append_message') {
+            const delivery = (record as { delivery?: unknown }).delivery;
+            const message = (record as { message?: { role?: unknown; origin?: { kind?: unknown } } }).message;
+            const kind = message?.origin?.kind;
+            if (
+              delivery === undefined &&
+              message?.role === 'user' &&
+              kind !== 'injection' &&
+              kind !== 'agent_message' &&
+              kind !== 'task' &&
+              kind !== 'branch_fold' &&
+              kind !== 'external_record'
+            ) {
+              return false;
+            }
+          }
+          const marker = classifySpanMarker(record, lineStartOffset, endOffset);
+          if (marker !== undefined) spanMarkers.push(marker);
+          const owningTurn = wireTurnId(record);
+          if (owningTurn !== undefined) activeTurn = owningTurn;
+          if (record.type === 'turn.prompt' || record.type === 'turn_begin') {
+            if (owningTurn === undefined) return false;
+            newTurns += 1;
+            if (existing.start > 0 && existingTurnsCount + newTurns > DEFAULT_TRANSCRIPT_MEMORY_CONFIG.tailTurns + COLD_WINDOW_TAIL_EXTEND_TURN_SLACK) {
+              return false;
+            }
+          }
+          if (activeTurn !== undefined) {
+            for (const toolId of extractRecordToolCallIds(record)) {
+              toolTurnIds.push([toolId, activeTurn]);
+            }
+          }
+          if (record.type === 'context.append_loop_event') {
+            deltaLoopBytes += line.byteLength;
+            if (skippedSet !== undefined && (skippedSet.has('*') || (activeTurn !== undefined && skippedSet.has(activeTurn)))) {
+              return false;
+            }
+            if ((existing.loopBytes ?? 0) + deltaLoopBytes > loopBudgetBytes) {
+              return false;
+            }
+          }
+          if (!WINDOW_OPAQUE_TYPE_SET.has(record.type)) allOpaque = false;
+          deltaRecords.push({ record, position: { startByteOffset: lineStartOffset, endByteOffset: endOffset } });
+          if (existing.records.length + deltaRecords.length > WIRE_COLD_READ_MAX_RECORDS) return false;
+          return true;
+        };
+        while (position < deltaEnd) {
+          owned.throwIfAborted();
+          const len = Math.min(FIRST_SCREEN_CHUNK_BYTES, deltaEnd - position);
+          const rawChunk = await opened.readAt(position, len);
+          if (rawChunk.byteLength === 0) return undefined;
+          const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk.buffer, rawChunk.byteOffset, rawChunk.byteLength);
+          this.coldReadBytes += chunk.byteLength;
+          let scanStart = 0;
+          for (;;) {
+            const newline = chunk.indexOf(0x0a, scanStart);
+            if (newline < 0) break;
+            const segment = chunk.subarray(scanStart, newline);
+            const endOffset = position + newline + 1;
+            scanStart = newline + 1;
+            let line: Buffer;
+            if (pendingChunks.length === 0) {
+              line = segment;
+            } else {
+              if (segment.length > 0) {
+                pendingChunks.push(segment);
+                pendingBytes += segment.length;
+              }
+              line = pendingChunks.length === 1 ? pendingChunks[0]! : Buffer.concat(pendingChunks, pendingBytes);
+              pendingChunks = [];
+              pendingBytes = 0;
+            }
+            if (!processLine(line, endOffset)) return undefined;
+            lineStartOffset = endOffset;
+            await yieldIfTimeBudgetExceeded(yieldBudget, owned);
+          }
+          if (scanStart < chunk.length) {
+            const tail = chunk.subarray(scanStart);
+            pendingChunks.push(tail);
+            pendingBytes += tail.length;
+          }
+          position += chunk.byteLength;
+          await yieldIfTimeBudgetExceeded(yieldBudget, owned);
+        }
+        if (pendingBytes > 0) {
+          const finalLine = pendingChunks.length === 1 ? pendingChunks[0]! : Buffer.concat(pendingChunks, pendingBytes);
+          pendingChunks = [];
+          pendingBytes = 0;
+          if (!processLine(finalLine, deltaEnd)) return undefined;
+        }
+        const navigationProof = mode === 'first-screen'
+          ? await historyNavigationProof(wirePath, deltaEnd, owned, opened)
+          : existing.navigationProof;
+        return {
+          deltaRecords,
+          spanMarkers,
+          toolTurnIds,
+          deltaLoopBytes,
+          allOpaque,
+          deltaComplete,
+          witness: checked.witness,
+          visibilityCheckedTo: checked.visibilityCheckedTo,
+          navigationProof,
+        };
+      } finally {
+        opened.close();
+      }
+    }, true);
+    if (scanned === undefined) return undefined;
+    const stamp = await sealStamp(wirePath);
+    const spanFingerprint = await this.reconcileColdSpanIndexes(wirePath, info, stamp, signal, {
+      fromFingerprint: existing.witness.exactFingerprint,
+      nextWitness: scanned.witness,
+      visibilityCheckedTo: scanned.visibilityCheckedTo,
+    });
+    const spanWitness = { ...scanned.witness, sealStamp: stamp };
+    if (scanned.spanMarkers.length > 0) {
+      await this.recordColdTurnSpans(wirePath, spanFingerprint, scanned.spanMarkers, deltaStart, deltaEnd, scanned.deltaComplete, deltaEnd, undefined, spanWitness, signal);
+    }
+    if (scanned.toolTurnIds.length > 0) {
+      this.recordColdToolTurnIds(wirePath, spanFingerprint, scanned.toolTurnIds, spanWitness, spanWitness.completeTailOffset);
+    }
+    const mergedRecords = scanned.deltaRecords.length === 0 ? existing.records : [...existing.records, ...scanned.deltaRecords];
+    const entire = existing.entire && scanned.deltaComplete;
+    let snapshot: AgentTranscriptSnapshot | undefined;
+    let replayState = existing.replayState;
+    let unfinishedTurnIds = existing.unfinishedTurnIds;
+    let hasUnownedRunningPrompt = existing.hasUnownedRunningPrompt;
+    let hasFinishMutations = existing.hasFinishMutations;
+    let bytes = existing.bytes;
+    if (scanned.allOpaque && entire === existing.entire) {
+      snapshot = existing.snapshot;
+      if (existing.replayState !== undefined && scanned.deltaRecords.length > 0) {
+        replayState = {
+          ...existing.replayState,
+          adapter: {
+            ...existing.replayState.adapter,
+            recordOrdinal: existing.replayState.adapter.recordOrdinal + scanned.deltaRecords.length,
+          },
+        };
+      }
+      bytes = existing.bytes + scanned.deltaRecords.length * 160;
+    } else if (
+      existing.hasFinishMutations === false &&
+      existing.hasUnownedRunningPrompt === false &&
+      existing.replayState !== undefined &&
+      entire === existing.entire &&
+      scanned.deltaRecords.length > 0
+    ) {
+      const metaDraft = new AgentTranscriptDraft(agentId);
+      metaDraft.apply([{ op: 'meta.merge', meta: existing.snapshot.meta }]);
+      const deltaReducer = new TranscriptFactReducer(metaDraft);
+      deltaReducer.restore(structuredClone(existing.replayState.acceptedDurableFacts));
+      const deltaAdapter = new TranscriptWireAdapter(agentId, {
+        turn: (turnId) => existing.snapshot.items.find((item): item is TranscriptTurn => item.kind === 'turn' && item.turnId === turnId),
+        task: (taskId) => existing.snapshot.tasks.find((task) => task.taskId === taskId),
+      });
+      deltaAdapter.restore(structuredClone(existing.replayState.adapter));
+      const startOrdinal = existing.records[0]?.position.ordinal;
+      let metaOnly = true;
+      for (let i = 0; i < scanned.deltaRecords.length; i += 1) {
+        const { record, position } = scanned.deltaRecords[i]!;
+        const facts = deltaAdapter.add(record, {
+          ...position,
+          ordinal: startOrdinal === undefined ? position.ordinal : startOrdinal + existing.records.length + i,
+        });
+        for (const fact of facts) {
+          for (const op of fact.operations) {
+            if (op.op !== 'meta.merge') {
+              metaOnly = false;
+              break;
+            }
+          }
+          if (!metaOnly) break;
+        }
+        if (!metaOnly) break;
+        deltaReducer.apply(facts);
+      }
+      if (metaOnly && deltaAdapter.finish().length === 0) {
+        snapshot = { ...existing.snapshot, meta: metaDraft.snapshot().meta };
+        replayState = {
+          adapter: deltaAdapter.checkpoint(),
+          acceptedDurableFacts: deltaReducer.checkpoint(),
+        };
+        bytes = existing.bytes + estimateColdSnapshotBytes(scanned.deltaRecords, FIRST_SCREEN_WINDOW_BYTES);
+      }
+    }
+    if (snapshot === undefined) {
+      let capturedReplayState: TranscriptReplayState | undefined;
+      let capturedMeta: ColdProjectionMeta | undefined;
+      snapshot = await this.projectColdRecords(
+        agentId,
+        mergedRecords,
+        entire,
+        undefined,
+        mode === 'first-screen' ? (state) => { capturedReplayState = state; } : undefined,
+        entire ? undefined : existing,
+        signal,
+        (meta) => { capturedMeta = meta; },
+      );
+      replayState = capturedReplayState;
+      unfinishedTurnIds = capturedMeta?.unfinishedTurnIds;
+      hasUnownedRunningPrompt = capturedMeta?.hasUnownedRunningPrompt;
+      hasFinishMutations = capturedMeta?.hasFinishMutations;
+      bytes = this.coldWindowBytes(snapshot, mergedRecords);
+      const maxWindowBytes = Math.min(
+        COLD_WIRE_WINDOWS_MAX_TOTAL_BYTES,
+        Math.max(COLD_WIRE_WINDOW_MAX_BYTES, existing.bytes + FIRST_SCREEN_WINDOW_BYTES),
+      );
+      if (bytes > maxWindowBytes && existing.start > 0) return undefined;
+    }
+    const extended: ColdWireWindow = {
+      fingerprint,
+      witness: scanned.witness,
+      visibilityCheckedTo: scanned.visibilityCheckedTo,
+      reachedTail: true,
+      start: existing.start,
+      end: deltaEnd,
+      entire,
+      complete: scanned.deltaComplete,
+      loopBytes: (existing.loopBytes ?? 0) + scanned.deltaLoopBytes,
+      records: mergedRecords,
+      snapshot,
+      bytes,
+      skippedTurnIds: existing.skippedTurnIds,
+      headers: existing.headers,
+      headerAttachments: existing.headerAttachments,
+      replayState,
+      navigationProof: scanned.navigationProof,
+      unfinishedTurnIds,
+      hasUnownedRunningPrompt,
+      hasFinishMutations,
+    };
+    this.rememberColdWindow(wirePath, extended);
+    this.deleteColdSnapshotCache(wirePath);
+    return extended;
   }
 
   private async awaitColdWindowFlight(flight: ColdWindowFlight, signal: AbortSignal): Promise<ColdWireWindow | undefined> {
@@ -3835,8 +4300,8 @@ export class TranscriptService {
     captureReplayState?: (state: TranscriptReplayState) => void, mode: 'headers' | 'records' | 'first-screen' = 'headers',
   ): Promise<ColdWireWindow | undefined> {
     const resolveHeaders = mode === 'headers';
-    const witness = await captureWirePrefixWitness(wirePath, info, signal);
-    const discovered = mode === 'first-screen' ? await this.firstScreenRecords(agentId, wirePath, info.size, signal) : undefined;
+    const discovered = mode === 'first-screen' ? await this.firstScreenRecords(agentId, wirePath, info, signal) : undefined;
+    const witness = discovered?.witness ?? await captureWirePrefixWitness(wirePath, info, signal);
     const start = discovered?.start ?? await this.tailRecordStart(wirePath, info.size, signal);
     const read = discovered ?? await this.readWireRange(wirePath, start, info.size, signal, !resolveHeaders);
     const stamp = await sealStamp(wirePath);
@@ -3854,6 +4319,7 @@ export class TranscriptService {
     }
     const entire = start === 0 && read.complete && !(discovered?.skippedTurnIds.length);
     let capturedReplayState: TranscriptReplayState | undefined;
+    let capturedProjectionMeta: ColdProjectionMeta | undefined;
     const captureForWindow =
       mode === 'first-screen' && preserveOpenTurnIds === undefined
         ? (state: TranscriptReplayState) => {
@@ -3861,7 +4327,16 @@ export class TranscriptService {
             captureReplayState?.(structuredClone(state));
           }
         : captureReplayState;
-    const snapshot = await this.projectColdRecords(agentId, read.records, entire, preserveOpenTurnIds, captureForWindow, undefined, signal);
+    const snapshot = await this.projectColdRecords(
+      agentId,
+      read.records,
+      entire,
+      preserveOpenTurnIds,
+      captureForWindow,
+      undefined,
+      signal,
+      preserveOpenTurnIds === undefined ? (meta) => { capturedProjectionMeta = meta; } : undefined,
+    );
     const window: ColdWireWindow = {
       fingerprint,
       witness,
@@ -3870,12 +4345,17 @@ export class TranscriptService {
       start,
       end: info.size,
       entire,
+      complete: read.complete,
+      loopBytes: discovered?.loopBytes,
       records: read.records,
       snapshot,
       bytes: 0,
       skippedTurnIds: discovered?.skippedTurnIds,
       replayState: capturedReplayState,
       navigationProof: discovered?.navigationProof,
+      unfinishedTurnIds: capturedProjectionMeta?.unfinishedTurnIds,
+      hasUnownedRunningPrompt: capturedProjectionMeta?.hasUnownedRunningPrompt,
+      hasFinishMutations: capturedProjectionMeta?.hasFinishMutations,
     };
     if (!entire && resolveHeaders) {
       await this.resolveColdWindowHeaders(sessionId, agentId, wirePath, window, signal, preserveOpenTurnIds, captureReplayState);
@@ -4221,6 +4701,7 @@ export class TranscriptService {
   private async projectColdRecords(agentId: string, records: readonly ColdWireRecord[], sawEntireFile: boolean,
     preserveOpenTurnIds?: () => readonly string[], captureReplayState?: (state: TranscriptReplayState) => void,
     recovered?: Pick<ColdWireWindow, 'headers' | 'headerAttachments'>, signal?: AbortSignal,
+    captureProjectionMeta?: (meta: ColdProjectionMeta) => void,
   ): Promise<AgentTranscriptSnapshot> {
     const transcript = new AgentTranscriptDraft(agentId);
     const reducer = new TranscriptFactReducer(transcript);
@@ -4262,18 +4743,42 @@ export class TranscriptService {
       preservedTurnIds.add(turnId);
     }
     captureReplayState?.({ adapter: adapter.checkpoint(), acceptedDurableFacts: reducer.checkpoint() });
-    reducer.apply(adapter.finish(preservedTurnIds.size > 0 ? preservedTurnIds : undefined));
+    const finishFacts = adapter.finish(preservedTurnIds.size > 0 ? preservedTurnIds : undefined);
+    let unfinishedTurnIds: string[] | undefined;
+    if (captureProjectionMeta !== undefined) {
+      const unfinished = new Set<string>();
+      for (const fact of finishFacts) {
+        for (const op of fact.operations) {
+          if (op.op === 'turn.upsert') unfinished.add(op.turn.turnId);
+          else if (op.op === 'step.upsert' || op.op === 'frame.upsert') unfinished.add(op.turnId);
+        }
+      }
+      unfinishedTurnIds = [...unfinished];
+    }
+    reducer.apply(finishFacts);
     for (const turn of preservedTurns) transcript.apply(snapshotTurnOps(turn));
-    const snapshot = settleClosedColdPrompts(transcript.snapshot(), preserveOpenTurnIds !== undefined);
+    const rawSnapshot = transcript.snapshot();
+    if (captureProjectionMeta !== undefined) {
+      const hasUnownedRunningPrompt = rawSnapshot.prompts.some(
+        (prompt) => prompt.status === 'running' && ownerTurnForPrompt(prompt, rawSnapshot.items) === undefined,
+      );
+      captureProjectionMeta({
+        unfinishedTurnIds: unfinishedTurnIds ?? [],
+        hasUnownedRunningPrompt,
+        hasFinishMutations: finishFacts.length > 0,
+      });
+    }
+    const snapshot = settleClosedColdPrompts(rawSnapshot, preserveOpenTurnIds !== undefined);
     if (!sawEntireFile) return { ...snapshot, toolCallCount: undefined, toolCallCountKnown: false, hasMoreOlder: true };
     return { ...snapshot, toolCallCount: undefined, toolCallCountKnown: false, hasMoreOlder: false };
   }
 
-  private firstScreenRecords(agentId: string, wirePath: string, end: number, signal: AbortSignal): Promise<{ start: number; records: ColdWireRecord[]; complete: boolean; skippedTurnIds: string[]; spanMarkers: ScannedSpanMarker[]; toolTurnIds: Array<readonly [string, string]>; navigationProof?: import('../history/historyNavigationProof').HistoryNavigationProof }> {
-    return this.scheduleHistoryRead(signal, owned => this.firstScreenRecordsInLane(agentId, wirePath, end, owned), true);
+  private firstScreenRecords(agentId: string, wirePath: string, info: WireFileStat, signal: AbortSignal): Promise<{ start: number; records: ColdWireRecord[]; complete: boolean; skippedTurnIds: string[]; spanMarkers: ScannedSpanMarker[]; toolTurnIds: Array<readonly [string, string]>; navigationProof?: import('../history/historyNavigationProof').HistoryNavigationProof; witness?: WirePrefixWitness; loopBytes: number }> {
+    return this.scheduleHistoryRead(signal, owned => this.firstScreenRecordsInLane(agentId, wirePath, info, owned), true);
   }
 
-  private async firstScreenRecordsInLane(agentId: string, wirePath: string, end: number, signal: AbortSignal): Promise<{ start: number; records: ColdWireRecord[]; complete: boolean; skippedTurnIds: string[]; spanMarkers: ScannedSpanMarker[]; toolTurnIds: Array<readonly [string, string]>; navigationProof?: import('../history/historyNavigationProof').HistoryNavigationProof }> {
+  private async firstScreenRecordsInLane(agentId: string, wirePath: string, info: WireFileStat, signal: AbortSignal): Promise<{ start: number; records: ColdWireRecord[]; complete: boolean; skippedTurnIds: string[]; spanMarkers: ScannedSpanMarker[]; toolTurnIds: Array<readonly [string, string]>; navigationProof?: import('../history/historyNavigationProof').HistoryNavigationProof; witness?: WirePrefixWitness; loopBytes: number }> {
+    const end = info.size;
     const records: ColdWireRecord[] = [];
     const spanMarkers: ScannedSpanMarker[] = [];
     const toolTurnIds: Array<readonly [string, string]> = [];
@@ -4291,6 +4796,7 @@ export class TranscriptService {
     let boundary = end;
     const startedAt = performance.now();
     let navigationProof: import('../history/historyNavigationProof').HistoryNavigationProof | undefined;
+    let witness: WirePrefixWitness | undefined;
     const finish = () => {
       if (skippedUnknownTurn) skippedTurnIds.add('*');
       records.reverse();
@@ -4299,12 +4805,31 @@ export class TranscriptService {
       this.coldReadRecords += scannedRecords;
       this.coldReadsCompleted++;
       this.coldReadDurationMs += performance.now() - startedAt;
-      return { start: boundary, records, complete, skippedTurnIds: [...skippedTurnIds], spanMarkers, toolTurnIds, navigationProof };
+      return { start: boundary, records, complete, skippedTurnIds: [...skippedTurnIds], spanMarkers, toolTurnIds, navigationProof, witness, loopBytes: timelineBytes };
     };
     const opened = await openLogicalWire(wirePath, signal);
-    if (opened === undefined) return { start: end, records, complete: false, skippedTurnIds: [], spanMarkers: [], toolTurnIds: [] };
+    if (opened === undefined) return { start: end, records, complete: false, skippedTurnIds: [], spanMarkers: [], toolTurnIds: [], loopBytes: 0 };
     try {
-      navigationProof = await historyNavigationProof(wirePath, end, signal, opened);
+      const proofWithPrefix = await historyNavigationProofWithPrefix(wirePath, end, signal, opened);
+      navigationProof = proofWithPrefix.proof;
+      const sameIdentity =
+        BigInt(info.dev) === proofWithPrefix.dev &&
+        BigInt(info.ino) === proofWithPrefix.ino &&
+        Math.abs(Number(proofWithPrefix.birthtimeMs) - Math.trunc(info.birthtimeMs)) <= 1;
+      const sameOrAppended =
+        proofWithPrefix.proof.size > info.size ||
+        (proofWithPrefix.proof.size === info.size && Math.abs(Number(proofWithPrefix.mtimeMs) - Math.trunc(info.mtimeMs)) <= 1);
+      if (sameIdentity && sameOrAppended) {
+        witness = {
+          identity: wireFileIdentity(info),
+          exactFingerprint: wireExactFingerprint(info),
+          observedSize: info.size,
+          boundaryOffset: proofWithPrefix.boundaryOffset,
+          boundarySha256: proofWithPrefix.boundarySha256,
+          headSha256: proofWithPrefix.headPrefixSha256,
+          completeTailOffset: proofWithPrefix.completeTailOffset,
+        };
+      }
     } catch (error) {
       opened.close();
       throw error;

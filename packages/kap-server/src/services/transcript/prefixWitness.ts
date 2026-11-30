@@ -98,8 +98,13 @@ interface SharedWireReader {
   close(): Promise<void>;
 }
 
-async function openSharedWireReader(wirePath: string, signal?: AbortSignal): Promise<SharedWireReader> {
-  const opened: LogicalWire | undefined = await openLogicalWire(wirePath, signal);
+async function openSharedWireReader(
+  wirePath: string,
+  signal?: AbortSignal,
+  existingWire?: LogicalWire,
+): Promise<SharedWireReader> {
+  const ownsWire = existingWire === undefined;
+  const opened: LogicalWire | undefined = existingWire ?? await openLogicalWire(wirePath, signal);
   const handle: FileHandle | undefined = opened === undefined ? await open(wirePath, 'r') : undefined;
   return {
     async readExact(position: number, length: number, readSignal?: AbortSignal): Promise<Buffer | undefined> {
@@ -122,7 +127,7 @@ async function openSharedWireReader(wirePath: string, signal?: AbortSignal): Pro
       return buffer;
     },
     async close(): Promise<void> {
-      opened?.close();
+      if (ownsWire) opened?.close();
       await handle?.close().catch(() => undefined);
     },
   };
@@ -133,6 +138,7 @@ async function readPrefixSamplesWithReader(
   targetSize: number,
   boundaryOffset: number,
   signal?: AbortSignal,
+  knownHeadSha256?: string,
 ): Promise<{ readonly headSha256: string; readonly boundarySha256: string; readonly completeTailOffset?: number } | undefined> {
   signal?.throwIfAborted();
   if (targetSize === 0) return { headSha256: '', boundarySha256: '', completeTailOffset: 0 };
@@ -145,11 +151,16 @@ async function readPrefixSamplesWithReader(
     if (lastNewline >= 0) return boundaryOffset + lastNewline + 1;
     return boundaryOffset === 0 ? 0 : undefined;
   };
-  const headBytes = await reader.readExact(0, headLen, signal);
-  if (headBytes === undefined) return undefined;
-  const headSha256 = createHash('sha256').update(headBytes).digest('hex');
-  if (boundaryOffset === 0 && boundaryLen === headLen) {
-    return { headSha256, boundarySha256: headSha256, completeTailOffset: completeTailOf(headBytes) };
+  let headSha256: string;
+  if (knownHeadSha256 !== undefined && boundaryOffset > 0) {
+    headSha256 = knownHeadSha256;
+  } else {
+    const headBytes = await reader.readExact(0, headLen, signal);
+    if (headBytes === undefined) return undefined;
+    headSha256 = createHash('sha256').update(headBytes).digest('hex');
+    if (boundaryOffset === 0 && boundaryLen === headLen) {
+      return { headSha256, boundarySha256: headSha256, completeTailOffset: completeTailOf(headBytes) };
+    }
   }
   const boundaryBytes = await reader.readExact(boundaryOffset, boundaryLen, signal);
   if (boundaryBytes === undefined) return undefined;
@@ -162,6 +173,7 @@ export async function captureWirePrefixWitness(
   info: WireFileStat,
   signal?: AbortSignal,
   sealStamp?: string,
+  existingWire?: LogicalWire,
 ): Promise<WirePrefixWitness | undefined> {
   signal?.throwIfAborted();
   const observedSize = info.size;
@@ -182,7 +194,7 @@ export async function captureWirePrefixWitness(
       sealStamp,
     };
   }
-  const reader = await openSharedWireReader(wirePath, signal);
+  const reader = await openSharedWireReader(wirePath, signal, existingWire);
   try {
     const samples = await readPrefixSamplesWithReader(reader, observedSize, boundaryOffset, signal);
     if (samples === undefined) return undefined;
@@ -348,6 +360,7 @@ export async function verifyWitnessAppendSafe(
   maxVisibilityScanBytes: number,
   signal?: AbortSignal,
   currentSealStamp?: string,
+  existingWire?: LogicalWire,
 ): Promise<{ readonly valid: boolean; readonly witness?: WirePrefixWitness; readonly visibilityCheckedTo?: number }> {
   signal?.throwIfAborted();
   if (wireFileIdentity(currentInfo) !== witness.identity) return { valid: false };
@@ -358,23 +371,31 @@ export async function verifyWitnessAppendSafe(
     if (wireExactFingerprint(currentInfo) !== witness.exactFingerprint) return { valid: false };
     const completeTarget = witness.completeTailOffset;
     if (visibilityCheckedTo !== undefined && completeTarget !== undefined && visibilityCheckedTo < completeTarget) {
-      const scanned = await scanAppendedTailForVisibilityReset(wirePath, visibilityCheckedTo, completeTarget, maxVisibilityScanBytes, signal);
-      if (scanned.hasReset) return { valid: false };
-      return { valid: true, witness, visibilityCheckedTo: scanned.completeTailOffset };
+      const reader = existingWire === undefined ? undefined : await openSharedWireReader(wirePath, signal, existingWire);
+      try {
+        const scanned = reader === undefined
+          ? await scanAppendedTailForVisibilityReset(wirePath, visibilityCheckedTo, completeTarget, maxVisibilityScanBytes, signal)
+          : await scanTailWithReader(reader, visibilityCheckedTo, completeTarget, maxVisibilityScanBytes, VISIBILITY_RESET_NEEDLES, signal);
+        if (scanned.hasReset) return { valid: false };
+        return { valid: true, witness, visibilityCheckedTo: scanned.completeTailOffset };
+      } finally {
+        await reader?.close();
+      }
     }
     return { valid: true, witness, visibilityCheckedTo: visibilityCheckedTo ?? witness.completeTailOffset };
   }
   const scanFrom = visibilityCheckedTo ?? witness.completeTailOffset;
   if (scanFrom === undefined) return { valid: false };
   if (currentInfo.size - scanFrom > maxVisibilityScanBytes) return { valid: false };
-  const reader = await openSharedWireReader(wirePath, signal);
+  const reader = await openSharedWireReader(wirePath, signal, existingWire);
   try {
     const intact = await verifyPrefixWithReader(wirePath, reader, witness, currentInfo, signal, currentSealStamp);
     if (!intact) return { valid: false };
     const scanned = await scanTailWithReader(reader, scanFrom, currentInfo.size, maxVisibilityScanBytes, VISIBILITY_RESET_NEEDLES, signal);
     if (scanned.hasReset) return { valid: false };
     const nextBoundaryOffset = Math.max(0, currentInfo.size - WIRE_PREFIX_BOUNDARY_BYTES);
-    const nextSamples = await readPrefixSamplesWithReader(reader, currentInfo.size, nextBoundaryOffset, signal);
+    const knownHead = witness.observedSize >= WIRE_PREFIX_BOUNDARY_BYTES ? witness.headSha256 : undefined;
+    const nextSamples = await readPrefixSamplesWithReader(reader, currentInfo.size, nextBoundaryOffset, signal, knownHead);
     if (nextSamples === undefined) return { valid: false };
     const afterRatchet = await stat(wirePath).catch(() => undefined);
     signal?.throwIfAborted();
