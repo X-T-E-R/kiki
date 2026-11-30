@@ -15,6 +15,7 @@ export interface ISessionContext {
   readonly sessionDir: string;
   readonly ephemeral?: boolean;
   readonly isPrivate?: () => boolean;
+  readonly ownsFreshSessionLock?: () => boolean;
   readonly metaScope: string;
   readonly cwd: string;
   scope(subKey?: string): string;

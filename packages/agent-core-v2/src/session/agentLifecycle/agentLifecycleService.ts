@@ -485,12 +485,16 @@ export class AgentLifecycleService extends Disposable implements IAgentLifecycle
       ) as IAgentScopeHandle;
       createdHandle = handle;
       priorAgentMeta = (await this.sessionMetadata.read()).agents?.[agentId];
+      let verifyNewWire: (() => boolean) | undefined;
       if (priorAgentMeta === undefined && opts.restoreBinding === undefined &&
         (opts.copiedIdentity === true || await this.storage.size(agentScope, AGENT_WIRE_RECORD_KEY) === undefined)) {
         createdAt = creationTime;
+        if (agentId === 'main' && opts.copiedIdentity !== true) {
+          verifyNewWire = this.ctx.ownsFreshSessionLock;
+        }
       }
       wire = handle.accessor.get(IWireService);
-      await wire.seal();
+      await wire.seal(verifyNewWire);
       await wire.beginTranscriptEpoch?.();
       handle.accessor.get(IAgentStateService).contributeState(interactionKey);
       this.subscribeInteractionBus(handle);

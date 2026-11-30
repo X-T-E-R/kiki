@@ -45,7 +45,8 @@ export class JournalTailUnreadableError extends Error {
 export interface IWireService {
   readonly _serviceBrand: undefined;
 
-  seal(): Promise<void>;
+  seal(ownsFreshSessionLock?: () => boolean): Promise<void>;
+  verifyFreshJournal?(): Promise<(() => boolean) | undefined> | undefined;
   beginTranscriptEpoch?(): Promise<void>;
   /**
    * Closes the open transcript epoch after its durable flush.

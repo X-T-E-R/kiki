@@ -76,6 +76,10 @@ export class WireService extends Service implements IWireService {
     | undefined;
   private persistFailure: { readonly error: unknown } | undefined;
   private freshJournal = false;
+  private freshInitialization: {
+    readonly ownsLock: () => boolean;
+    readonly metadata: Buffer;
+  } | undefined;
   private epochReanchorable = false;
   private epochAppendFailed = false;
   private openingEpoch = false;
@@ -129,8 +133,10 @@ export class WireService extends Service implements IWireService {
     this._register(this.log.acquire(this.wireScope, AGENT_WIRE_RECORD_KEY));
   }
 
-  async seal(): Promise<void> {
-    const tolerate = { onTruncate: () => {} };
+  async seal(ownsFreshSessionLock?: () => boolean): Promise<void> {
+    this.freshInitialization = undefined;
+    let truncated = false;
+    const tolerate = { onTruncate: () => { truncated = true; } };
     const generation = this.journalGeneration;
     for await (const record of this.log.read(this.wireScope, AGENT_WIRE_RECORD_KEY, tolerate)) {
       this.sealedFirstRecord = {
@@ -139,8 +145,24 @@ export class WireService extends Service implements IWireService {
       };
       return;
     }
-    this.appendRecordLow(createWireMetadataRecord());
+    const metadata = createWireMetadataRecord();
+    this.appendRecordLow(metadata);
     this.freshJournal = true;
+    this.recordFreshInitialization(truncated, ownsFreshSessionLock, generation, metadata);
+  }
+
+  private recordFreshInitialization(
+    truncated: boolean,
+    ownsFreshSessionLock: (() => boolean) | undefined,
+    generation: number,
+    metadata: WireRecord,
+  ): void {
+    if (!truncated && ownsFreshSessionLock?.() === true && this.journalGeneration === generation) {
+      this.freshInitialization = {
+        ownsLock: ownsFreshSessionLock,
+        metadata: Buffer.from(`${JSON.stringify(metadata)}\n`),
+      };
+    }
   }
 
   async beginTranscriptEpoch(): Promise<void> {
@@ -155,6 +177,7 @@ export class WireService extends Service implements IWireService {
       const endsWithNewline = base.boundary.at(-1) === 0x0a;
       let trusted = this.freshJournal && previousBytes === undefined;
       if (previousBytes !== undefined) {
+        this.freshInitialization = undefined;
         let previous: WireTranscriptReceipt | undefined;
         try {
           previous = parseWireTranscriptReceipt(JSON.parse(Buffer.from(previousBytes).toString('utf8')));
@@ -207,6 +230,26 @@ export class WireService extends Service implements IWireService {
       this.openingEpoch = false;
       this.openingAppends = undefined;
     }
+  }
+
+  verifyFreshJournal(): Promise<(() => boolean) | undefined> | undefined {
+    const initialization = this.freshInitialization;
+    this.freshInitialization = undefined;
+    const base = this.epochBase;
+    const proof = base?.identity;
+    const stillEmpty = () => initialization?.ownsLock() === true && this.transcriptEpoch?.state === 'open' &&
+      this.transcriptEpoch.trusted && this.journalGeneration === base?.generation && this.epochAcceptedRecords === 0 &&
+      this.persistQueue === undefined && this.persistFailure === undefined && this.pendingRepair === undefined;
+    if (initialization === undefined || base === undefined || proof?.identity === undefined ||
+      base.state.size !== initialization.metadata.byteLength ||
+      !base.boundary.equals(initialization.metadata) || proof.size !== initialization.metadata.byteLength || !stillEmpty()) {
+      return undefined;
+    }
+    return this.log.sourceRevision?.(this.wireScope, AGENT_WIRE_RECORD_KEY).then((source) => {
+      if (source === undefined || source.identity !== proof.identity || source.revision !== proof.revision ||
+        source.unexplained !== proof.unexplained || source.size !== proof.size) return undefined;
+      return stillEmpty;
+    }, () => undefined);
   }
 
   async sealTranscriptEpoch(): Promise<void> {
@@ -313,6 +356,7 @@ export class WireService extends Service implements IWireService {
   }
 
   appendRecord(record: WireRecord, dehydrate?: RecordDehydrator): void {
+    this.freshInitialization = undefined;
     if (this.transcriptEpoch?.state === 'sealed') throw new Error('Transcript epoch has been sealed');
     if (
       this.pendingRepair === undefined &&
@@ -758,6 +802,7 @@ export class WireService extends Service implements IWireService {
   }
 
   private resetJournalPrefix(): void {
+    this.freshInitialization = undefined;
     this.verifiedJournal = undefined;
     this.journalGeneration += 1;
     this.prefixHash = undefined;
