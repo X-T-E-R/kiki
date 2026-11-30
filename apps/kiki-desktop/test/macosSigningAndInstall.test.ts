@@ -263,6 +263,10 @@ describe('install-macos-app', () => {
     const armSource = join(root, 'out', 'mac-arm64', 'Kiki.app');
     makeFakeBundle(armSource, 'arm64');
     expect(resolveDefaultMacosAppSource(root, { arch: 'arm64' })).toBe(armSource);
+    const desktopNameRoot = makeTempDir('kiki-macos-src-desktop-');
+    const desktopNameSource = join(desktopNameRoot, 'out', 'mac-arm64', 'kiki-desktop.app');
+    makeFakeBundle(desktopNameSource, 'arm64-desktop');
+    expect(resolveDefaultMacosAppSource(desktopNameRoot, { arch: 'arm64' })).toBe(desktopNameSource);
     expect(resolvePrevAppPath(join(root, 'Applications', 'Kiki.app'))).toBe(
       join(root, 'Applications', 'Kiki.prev.app'),
     );

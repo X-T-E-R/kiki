@@ -493,7 +493,8 @@ export async function verifySidecarEntitlements(appPath, execRunner = runCommand
 export function rebuildDmgFromApp(appPath, dmgPath, volumeName = 'Kiki') {
   const staging = mkdtempSync(join(tmpdir(), 'kiki-dmg-stage-'));
   try {
-    const stagedApp = join(staging, basename(appPath));
+    const stagedAppName = volumeName.endsWith('.app') ? volumeName : `${volumeName}.app`;
+    const stagedApp = join(staging, stagedAppName);
     cpSync(appPath, stagedApp, { recursive: true, verbatimSymlinks: true });
     symlinkSync('/Applications', join(staging, 'Applications'));
     rmSync(dmgPath, { force: true });

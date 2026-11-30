@@ -25,10 +25,11 @@ const SAFE_BUNDLE_ID_RE = /^[A-Za-z0-9.-]+$/;
 export function resolveDefaultMacosAppSource(desktopRoot = DESKTOP_ROOT, options = {}) {
   const arch = options.arch ?? process.arch;
   const exists = options.existsSync ?? existsSync;
-  const candidates =
+  const outDirs =
     arch === 'arm64'
-      ? [join(desktopRoot, 'out', 'mac-arm64', 'Kiki.app'), join(desktopRoot, 'out', 'mac', 'Kiki.app')]
-      : [join(desktopRoot, 'out', 'mac', 'Kiki.app'), join(desktopRoot, 'out', 'mac-arm64', 'Kiki.app')];
+      ? [join(desktopRoot, 'out', 'mac-arm64'), join(desktopRoot, 'out', 'mac')]
+      : [join(desktopRoot, 'out', 'mac'), join(desktopRoot, 'out', 'mac-arm64')];
+  const candidates = outDirs.flatMap((dir) => [join(dir, 'Kiki.app'), join(dir, 'kiki-desktop.app')]);
   return candidates.find((candidate) => exists(candidate)) ?? candidates[0];
 }
 
