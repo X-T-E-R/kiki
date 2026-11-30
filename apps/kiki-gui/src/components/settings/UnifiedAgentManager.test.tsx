@@ -792,7 +792,8 @@ describe('profile menu restriction and advice editor', () => {
     await open('agent');
     await openTab('run');
     const rules = sheet().querySelector<HTMLElement>('[data-model-rules="self"]')!;
-    expect([...rules.querySelectorAll('[data-rule-column]')].map((node) => node.textContent)).toEqual(['Only these', 'Prefer', 'Avoid', 'Never']);
+    // Each cell names its own rule, so the four rules read in order without a header row.
+    expect([...rules.querySelectorAll('[data-rule-cell] > span')].map((node) => node.textContent).slice(0, 4)).toEqual(['Only these', 'Prefer', 'Avoid', 'Never']);
     await choose(rules.querySelector<HTMLElement>('#preferred-models-add')!, 'fixture/lite');
     await act(async () => rules.querySelector<HTMLButtonElement>('[data-preferred-effort="low"]')!.click());
     await save();
