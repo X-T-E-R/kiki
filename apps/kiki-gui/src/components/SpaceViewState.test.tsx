@@ -343,7 +343,7 @@ describe('space view route validation', () => {
 
   it('keeps a listed session on its route and leaves only after the roster drops it', async () => {
     writeLastSessionId('short');
-    queryClient.setQueryData(['sessions', false, undefined], { pages: [{ items: [{ id: 'short' }] }], pageParams: [] });
+    queryClient.setQueryData(['sessions', false, undefined], { pages: [{ items: [{ id: 'short', workspace_id: 'ws', updated_at: '2026-01-01T00:00:00Z' }] }], pageParams: [] });
     getSession.mockRejectedValue(new ApiError({ code: API_CODES.SESSION_NOT_FOUND, msg: 'session short does not exist', data: null }));
     await render('/s/short');
     await settleAbsence();

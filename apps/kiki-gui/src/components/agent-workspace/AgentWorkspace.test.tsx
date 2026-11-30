@@ -162,7 +162,7 @@ vi.mock('../rail-variants/DefaultSections', async (importOriginal) => ({
   ProfileHead: ({ label }: { label: string }) => <div data-rail-profile-head>{label}</div>,
   CapabilitiesBlock: () => null,
 }));
-vi.mock('../rail-variants/SessionCronSection', () => ({ SessionCronSection: () => null }));
+vi.mock('../rail-variants/SessionCronSection', () => ({ SessionCronSection: () => null, useSessionCronTasks: () => ({ activeTasks: [], tasks: [], loading: false }) }));
 vi.mock('../persona/PersonaSettingsUpdate', () => ({ PersonaSettingsUpdate: () => null }));
 vi.mock('../AgentPanelContainer', () => ({ AgentPanelContainer: () => null }));
 vi.mock('../RightRail', async (importOriginal) => {
@@ -1963,7 +1963,7 @@ it('lists and switches raw models and efforts from the actual external executor,
   await act(async () => { dock.querySelector<HTMLButtonElement>('[data-option-value="vendor/other"]')!.click(); });
   expect(harness.setAgentModel).toHaveBeenCalledWith('session', 'child', 'vendor/other');
   await act(async () => { pick.click(); });
-  expect(Array.from(dock.querySelectorAll('[data-effort]')).map((row) => row.getAttribute('data-effort'))).toEqual(['medium', 'high']);
+  expect(Array.from(dock.querySelectorAll('[data-effort]')).map((row) => row.getAttribute('data-effort'))).toEqual(['', 'medium', 'high']);
   await act(async () => { dock.querySelector<HTMLButtonElement>('[data-effort="high"]')!.click(); });
   expect(harness.setAgentEffort).toHaveBeenCalledWith('session', 'child', 'high');
   expect(dock.querySelector('[data-binding-setting="next_message"]')?.textContent).toContain('Applies from the next message');
@@ -2885,11 +2885,11 @@ it('updates only the selected child permission and displays its effective ceilin
   harness.getPermission.mockResolvedValue('manual');
   await renderWorkspace({ forest: testForest('running', true) });
   await settle();
-  await clickRuntimeControl('button[aria-label="Approvals"]');
+  await clickRuntimeControl('button[aria-label^="Approvals"]');
   await clickRuntimeControl('[data-permission-mode="yolo"]');
   expect(harness.agent).toHaveBeenCalledWith('child');
   expect(harness.setPermission).toHaveBeenCalledWith('yolo', { broadcast: false });
-  expect(dock.querySelector('button[aria-label="Approvals"]')?.textContent).toContain('Ask every time');
+  expect(dock.querySelector('button[aria-label^="Approvals"]')?.textContent).toContain('Ask every time');
   expect(harness.sendAgentMessage).not.toHaveBeenCalled();
 });
 
