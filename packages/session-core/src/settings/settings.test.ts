@@ -209,6 +209,34 @@ describe('settings persistence and validation', () => {
     } finally { configureSpacePortableSettings(); }
   });
 
+  it('normalizes timeline display settings with safe defaults', () => {
+    localStorage.setItem('kiki.settings', JSON.stringify({
+      timelineCrossThread: 'card',
+      timelineRoomMessage: 'fold',
+      timelineMidTurnProse: 'fold',
+      timelineSettledErrors: 'quiet',
+    }));
+    expect(readSettings()).toMatchObject({
+      timelineCrossThread: 'card',
+      timelineRoomMessage: 'fold',
+      timelineMidTurnProse: 'fold',
+      timelineSettledErrors: 'quiet',
+    });
+
+    localStorage.setItem('kiki.settings', JSON.stringify({
+      timelineCrossThread: 'bogus',
+      timelineRoomMessage: 'card',
+      timelineMidTurnProse: 42,
+      timelineSettledErrors: null,
+    }));
+    expect(readSettings()).toMatchObject({
+      timelineCrossThread: 'line',
+      timelineRoomMessage: 'line',
+      timelineMidTurnProse: 'expose',
+      timelineSettledErrors: 'badge',
+    });
+  });
+
   it('uses space authority for portable settings without changing device preferences or trusting stale cache writes', () => {
     writeSettings({ theme: 'light', sendShortcut: 'cmd-enter', motion: 'reduce', foldSteps: false });
     let confirmed = { theme: 'dark' as 'light' | 'dark' | 'system', proseFont: 'sans' as const, foldSteps: true, defaultAppendTiming: 'tasks_done' as const, worktreeSkipConfirm: false };
@@ -1852,10 +1880,10 @@ describe('settings search breadcrumbs and synonyms', () => {
     ['提供商', 'st-card-auth'],
     ['模型目录', 'st-card-providers'],
     ['模型目录刷新', 'st-card-catalog-refresh'],
-    // The fold-steps switch moved from its own timeline card into the
-    // interface-behaviour card; the legacy terms keep finding it.
-    ['transcript', 'st-card-ui-behavior'],
-    ['timeline', 'st-card-ui-behavior'],
+    ['transcript', 'st-card-timeline'],
+    ['timeline', 'st-card-timeline'],
+    ['cross-thread', 'st-card-timeline'],
+    ['mid-turn prose', 'st-card-timeline'],
     ['Profiles', 'st-card-main-agents'],
     ['子 Agent', 'st-card-subagents'],
   ])('matches the legacy/synonym term %s in English', (term, cardId) => {
@@ -1868,7 +1896,10 @@ describe('settings search breadcrumbs and synonyms', () => {
     ['供应商', 'st-card-providers'],
     ['model catalog', 'st-card-providers'],
     ['catalog refresh', 'st-card-catalog-refresh'],
-    ['会话记录', 'st-card-ui-behavior'],
+    ['会话记录', 'st-card-timeline'],
+    ['时间线', 'st-card-timeline'],
+    ['跨线程', 'st-card-timeline'],
+    ['过渡话术', 'st-card-timeline'],
   ])('matches the legacy/synonym term %s in Chinese', (term, cardId) => {
     const index = buildSettingsSearchIndex({}, tZh);
     expect(searchSettings(index, term).some((hit) => hit.cardId === cardId)).toBe(true);
@@ -2057,6 +2088,7 @@ describe('settings route resolver', () => {
   it('knows the canonical owner of every indexed card', () => {
     expect(settingsSectionForCard('st-card-mcp')).toBe('extensions');
     expect(settingsSectionForCard('st-card-language')).toBe('general');
+    expect(settingsSectionForCard('st-card-timeline')).toBe('general');
     expect(settingsSectionForCard('st-card-task-policy')).toBe('developer');
     expect(settingsSectionForCard('st-card-background-work')).toBe('sessions');
     // Dissolved cards leave the spec to their LEGACY_CARD_ALIASES entry.

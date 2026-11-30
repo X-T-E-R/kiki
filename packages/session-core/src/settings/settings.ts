@@ -159,6 +159,32 @@ export const MAX_REQUEST_TIMEOUT_SECONDS = 600;
 
 export type SubagentPanelOpenMode = 'tab' | 'fullscreen';
 
+export type TimelineCrossThreadDisplay = 'line' | 'fold' | 'card';
+export type TimelineRoomMessageDisplay = 'line' | 'fold';
+export type TimelineMidTurnProseDisplay = 'expose' | 'fold';
+export type TimelineSettledErrorsDisplay = 'badge' | 'quiet';
+
+export const DEFAULT_TIMELINE_CROSS_THREAD: TimelineCrossThreadDisplay = 'line';
+export const DEFAULT_TIMELINE_ROOM_MESSAGE: TimelineRoomMessageDisplay = 'line';
+export const DEFAULT_TIMELINE_MID_TURN_PROSE: TimelineMidTurnProseDisplay = 'expose';
+export const DEFAULT_TIMELINE_SETTLED_ERRORS: TimelineSettledErrorsDisplay = 'badge';
+
+export function isTimelineCrossThreadDisplay(value: unknown): value is TimelineCrossThreadDisplay {
+  return value === 'line' || value === 'fold' || value === 'card';
+}
+
+export function isTimelineRoomMessageDisplay(value: unknown): value is TimelineRoomMessageDisplay {
+  return value === 'line' || value === 'fold';
+}
+
+export function isTimelineMidTurnProseDisplay(value: unknown): value is TimelineMidTurnProseDisplay {
+  return value === 'expose' || value === 'fold';
+}
+
+export function isTimelineSettledErrorsDisplay(value: unknown): value is TimelineSettledErrorsDisplay {
+  return value === 'badge' || value === 'quiet';
+}
+
 export interface DesktopSettings {
   defaultPermissionMode: 'manual' | 'auto' | 'review' | 'yolo';
   defaultPlanMode: boolean;
@@ -174,6 +200,14 @@ export interface DesktopSettings {
   defaultAppendTiming: DefaultAppendTiming;
   /** Fold runs of ≥3 consecutive pure reads into one summary line (off by default). */
   foldSteps: boolean;
+  /** Display style for cross-thread and agent peer messages (`line` by default). */
+  timelineCrossThread: TimelineCrossThreadDisplay;
+  /** Display style for room / group-chat messages (`line` by default). */
+  timelineRoomMessage: TimelineRoomMessageDisplay;
+  /** Whether settled mid-turn assistant prose stays inline or folds in Process View (`expose` by default). */
+  timelineMidTurnProse: TimelineMidTurnProseDisplay;
+  /** Whether collapsed fold summaries highlight intermediate step failures in red (`badge` by default). */
+  timelineSettledErrors: TimelineSettledErrorsDisplay;
   /**
    * Skip the /new worktree opt-in's confirmation dialog (its "don't ask
    * again"). Settings carries the way back to asking.
@@ -515,6 +549,10 @@ const DEFAULTS: DesktopSettings = {
   subagentPanelOpenMode: 'tab',
   defaultAppendTiming: 'agent_idle',
   foldSteps: false,
+  timelineCrossThread: DEFAULT_TIMELINE_CROSS_THREAD,
+  timelineRoomMessage: DEFAULT_TIMELINE_ROOM_MESSAGE,
+  timelineMidTurnProse: DEFAULT_TIMELINE_MID_TURN_PROSE,
+  timelineSettledErrors: DEFAULT_TIMELINE_SETTLED_ERRORS,
   worktreeSkipConfirm: false,
   railOpenByDefault: true,
   showTerminalOnPhone: false,
@@ -622,6 +660,18 @@ function normalizeSettings(stored: Partial<DesktopSettings>): DesktopSettings {
       : DEFAULTS.defaultAppendTiming,
     foldSteps:
       typeof stored.foldSteps === 'boolean' ? stored.foldSteps : DEFAULTS.foldSteps,
+    timelineCrossThread: isTimelineCrossThreadDisplay(stored.timelineCrossThread)
+      ? stored.timelineCrossThread
+      : DEFAULTS.timelineCrossThread,
+    timelineRoomMessage: isTimelineRoomMessageDisplay(stored.timelineRoomMessage)
+      ? stored.timelineRoomMessage
+      : DEFAULTS.timelineRoomMessage,
+    timelineMidTurnProse: isTimelineMidTurnProseDisplay(stored.timelineMidTurnProse)
+      ? stored.timelineMidTurnProse
+      : DEFAULTS.timelineMidTurnProse,
+    timelineSettledErrors: isTimelineSettledErrorsDisplay(stored.timelineSettledErrors)
+      ? stored.timelineSettledErrors
+      : DEFAULTS.timelineSettledErrors,
     worktreeSkipConfirm:
       typeof stored.worktreeSkipConfirm === 'boolean' ? stored.worktreeSkipConfirm : DEFAULTS.worktreeSkipConfirm,
     railOpenByDefault:
@@ -2724,7 +2774,8 @@ export const SETTINGS_SEARCH_SPEC: readonly SettingsSearchSpecEntry[] = [
   { section: 'sessions', cardId: 'st-card-archived', titleKey: 'st.sessions.card.archive', keywordKeys: ['st.sessions.archivedHint', 'st.sessions.archivedOpen', 'st.sessions.archive.view'], synonyms: ['archive', 'archived', 'archived conversation', 'delete archived', '归档', '归档对话', '删除归档'] },
   { section: 'sessions', cardId: 'st-card-questions', titleKey: 'st.sessions.questionsTitle', keywordKeys: ['st.sessions.ask.label', 'st.composer.questions', 'st.composer.questionsBlock'], synonyms: ['ask user question', 'AskUserQuestion', '提问', '问题'] },
   { section: 'general', cardId: 'st-card-composer', titleKey: 'st.composer.title', keywordKeys: ['st.composer.sendShortcut', 'st.composer.persistDrafts', 'st.communication.appendTimingTitle'], synonyms: ['send shortcut', '发送快捷键', 'draft', '草稿', 'queue', '排队消息'] },
-  { section: 'general', cardId: 'st-card-ui-behavior', titleKey: 'st.uiBehavior.title', keywordKeys: ['st.transcript.foldSteps', 'st.layout.railOpenByDefault', 'st.composer.worktreeConfirm'], synonyms: ['timeline', '时间线', 'transcript', '会话记录', 'fold steps', 'fold reads', '折叠', '工具步骤', '连续读取', 'right panel', 'inspector', '右侧栏', '侧栏', 'worktree'] },
+  { section: 'general', cardId: 'st-card-timeline', titleKey: 'st.timeline.title', keywordKeys: ['st.timeline.crossThread', 'st.timeline.roomMessage', 'st.timeline.midTurnProse', 'st.timeline.settledErrors', 'st.transcript.foldSteps'], synonyms: ['timeline', '时间线', 'transcript', '会话记录', 'fold', 'fold steps', 'fold reads', '折叠', '工具步骤', '连续读取', 'cross-thread', 'cross thread', '跨线程', 'room', 'group chat', '群聊', '房间', 'mid-turn prose', '过渡话术', '轮中话术', 'errors', 'settled errors', '失败', '报错', '已处理'] },
+  { section: 'general', cardId: 'st-card-ui-behavior', titleKey: 'st.uiBehavior.title', keywordKeys: ['st.layout.railOpenByDefault', 'st.composer.worktreeConfirm'], synonyms: ['right panel', 'inspector', '右侧栏', '侧栏', 'worktree'] },
   { section: 'shortcuts', cardId: 'st-card-shortcuts', titleKey: 'st.shortcuts.title', keywordKeys: ['st.shortcuts.intro', 'st.shortcuts.platform', 'st.shortcuts.reset'], synonyms: ['shortcut', 'shortcuts', 'keybinding', 'keyboard', 'hotkey', '快捷键', '键位', '按键', '热键'] },
   { section: 'shortcuts', cardId: 'st-card-shortcuts-fixed', titleKey: 'st.shortcuts.fixedTitle', keywordKeys: ['st.shortcuts.fixedHint'], synonyms: ['esc', 'enter', '固定按键'] },
   { section: 'general', cardId: 'st-card-desktop', titleKey: 'st.desktop.title', keywordKeys: ['st.desktop.tray', 'st.desktop.quit'] },

@@ -3,6 +3,10 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { clearStoredDrafts } from '@kiki/session-core/composer';
 import type { Locale } from '@kiki/session-core/i18n';
 import {
+  DEFAULT_TIMELINE_CROSS_THREAD,
+  DEFAULT_TIMELINE_MID_TURN_PROSE,
+  DEFAULT_TIMELINE_ROOM_MESSAGE,
+  DEFAULT_TIMELINE_SETTLED_ERRORS,
   readDesktopPrefs,
   writeDesktopPrefs,
   writeLayoutPreferences,
@@ -11,6 +15,10 @@ import {
   settingsSnapshot,
   subscribeSettings,
   type SendShortcut,
+  type TimelineCrossThreadDisplay,
+  type TimelineMidTurnProseDisplay,
+  type TimelineRoomMessageDisplay,
+  type TimelineSettledErrorsDisplay,
 } from '@kiki/session-core/settings';
 import { useHost } from '../../host';
 import { isDesktopHost } from '../../host/host';
@@ -118,6 +126,23 @@ export function GeneralSection() {
       });
   };
 
+  const timelineModified =
+    settings.timelineCrossThread !== DEFAULT_TIMELINE_CROSS_THREAD ||
+    settings.timelineRoomMessage !== DEFAULT_TIMELINE_ROOM_MESSAGE ||
+    settings.timelineMidTurnProse !== DEFAULT_TIMELINE_MID_TURN_PROSE ||
+    settings.timelineSettledErrors !== DEFAULT_TIMELINE_SETTLED_ERRORS ||
+    settings.foldSteps !== false;
+
+  const resetTimelineDefaults = () => {
+    writeSettings({
+      timelineCrossThread: DEFAULT_TIMELINE_CROSS_THREAD,
+      timelineRoomMessage: DEFAULT_TIMELINE_ROOM_MESSAGE,
+      timelineMidTurnProse: DEFAULT_TIMELINE_MID_TURN_PROSE,
+      timelineSettledErrors: DEFAULT_TIMELINE_SETTLED_ERRORS,
+      foldSteps: false,
+    });
+  };
+
   return (
     <>
       <SectionCard id="st-card-language" title={t('st.language.regionTitle')}>
@@ -183,8 +208,87 @@ export function GeneralSection() {
         </SettingsBox>
       </SectionCard>
 
-      <SectionCard id="st-card-ui-behavior" title={t('st.uiBehavior.title')} scope="app">
+      <SectionCard
+        id="st-card-timeline"
+        title={t('st.timeline.title')}
+        scope="app"
+        actions={timelineModified ? (
+          <button
+            type="button"
+            className={SECONDARY_BUTTON}
+            data-timeline-restore-defaults
+            onClick={resetTimelineDefaults}
+          >
+            {t('st.timeline.restoreDefaults')}
+          </button>
+        ) : undefined}
+      >
         <SettingsBox>
+          <SettingField
+            label={t('st.timeline.crossThread')}
+            labelId="timeline-cross-thread-label"
+            help={t('st.timeline.crossThreadHint')}
+          >
+            <SettingsSegmented<TimelineCrossThreadDisplay>
+              ariaLabelledBy="timeline-cross-thread-label"
+              dataAttr="data-timeline-cross-thread-choice"
+              value={settings.timelineCrossThread}
+              onChange={(value) => { writeSettings({ timelineCrossThread: value }); }}
+              choices={[
+                { value: 'line', label: t('st.timeline.crossThread.line') },
+                { value: 'fold', label: t('st.timeline.crossThread.fold') },
+                { value: 'card', label: t('st.timeline.crossThread.card') },
+              ]}
+            />
+          </SettingField>
+          <SettingField
+            label={t('st.timeline.roomMessage')}
+            labelId="timeline-room-message-label"
+            help={t('st.timeline.roomMessageHint')}
+          >
+            <SettingsSegmented<TimelineRoomMessageDisplay>
+              ariaLabelledBy="timeline-room-message-label"
+              dataAttr="data-timeline-room-message-choice"
+              value={settings.timelineRoomMessage}
+              onChange={(value) => { writeSettings({ timelineRoomMessage: value }); }}
+              choices={[
+                { value: 'line', label: t('st.timeline.roomMessage.line') },
+                { value: 'fold', label: t('st.timeline.roomMessage.fold') },
+              ]}
+            />
+          </SettingField>
+          <SettingField
+            label={t('st.timeline.midTurnProse')}
+            labelId="timeline-mid-turn-prose-label"
+            help={t('st.timeline.midTurnProseHint')}
+          >
+            <SettingsSegmented<TimelineMidTurnProseDisplay>
+              ariaLabelledBy="timeline-mid-turn-prose-label"
+              dataAttr="data-timeline-mid-turn-prose-choice"
+              value={settings.timelineMidTurnProse}
+              onChange={(value) => { writeSettings({ timelineMidTurnProse: value }); }}
+              choices={[
+                { value: 'expose', label: t('st.timeline.midTurnProse.expose') },
+                { value: 'fold', label: t('st.timeline.midTurnProse.fold') },
+              ]}
+            />
+          </SettingField>
+          <SettingField
+            label={t('st.timeline.settledErrors')}
+            labelId="timeline-settled-errors-label"
+            help={t('st.timeline.settledErrorsHint')}
+          >
+            <SettingsSegmented<TimelineSettledErrorsDisplay>
+              ariaLabelledBy="timeline-settled-errors-label"
+              dataAttr="data-timeline-settled-errors-choice"
+              value={settings.timelineSettledErrors}
+              onChange={(value) => { writeSettings({ timelineSettledErrors: value }); }}
+              choices={[
+                { value: 'badge', label: t('st.timeline.settledErrors.badge') },
+                { value: 'quiet', label: t('st.timeline.settledErrors.quiet') },
+              ]}
+            />
+          </SettingField>
           <div className="space-y-1">
             <SettingField label={t('st.transcript.foldSteps')} help={t('st.transcript.foldStepsHint')}>
               <Toggle
@@ -196,6 +300,11 @@ export function GeneralSection() {
             </SettingField>
             <SpacePrefOrigin item="foldSteps" label={t('st.transcript.foldSteps')} />
           </div>
+        </SettingsBox>
+      </SectionCard>
+
+      <SectionCard id="st-card-ui-behavior" title={t('st.uiBehavior.title')} scope="app">
+        <SettingsBox>
           <div data-setting-rail-open>
             <SettingField label={t('st.layout.railOpenByDefault')} help={t('st.layout.railOpenByDefaultHint')}>
               <Toggle

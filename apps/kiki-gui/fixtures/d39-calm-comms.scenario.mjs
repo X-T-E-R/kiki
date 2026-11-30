@@ -2,8 +2,9 @@
  * d39-calm-comms — realistic 2-turn multi-surface communication & folding
  * scenario exercising outbound `ThreadSend` (peer + `#room`), inbound
  * `peer_thread` and `room_message` colleague messages, intermediate failed
- * `Bash`, mid-turn assistant prose, and `SendMessage` folding in Process View
- * vs pure Bot speech in Message View.
+ * `Bash`, mid-turn assistant prose, and unified persona `SendMessage` speech
+ * (with reply quote and consecutive same-speaker continuation) across both
+ * Process View and Message View.
  */
 
 import { sessionRecord, ts } from './helpers.mjs';
@@ -220,6 +221,7 @@ const items = [
             state: 'done',
             input: {
               text: '0.7.0 的 macOS 麦克风授权弹窗与单空间「运行」入口都修妥了，侧栏 18 项单测和 `check:meta` 全绿，已同步发版群。',
+              reply_to: 'user-agent-turn-t2-prompt',
             },
             output: JSON.stringify({
               message_id: 'send:d39:1',
@@ -228,6 +230,26 @@ const items = [
               channels: [
                 { channel_id: 'internal', status: 'delivered' },
                 { channel_id: 'im:feishu-dev', status: 'delivered' },
+              ],
+              attachments: [],
+              sender: { persona_id: PERSONA.id, name: PERSONA.name, session_id: SID_D39 },
+            }),
+          },
+          {
+            kind: 'tool',
+            frameId: 'tl-d39-send-ok-2',
+            toolCallId: 'call-d39-send-ok-2',
+            name: 'SendMessage',
+            state: 'done',
+            input: {
+              text: '另外，飞书研发群与发版单都已补录签核记录，今晚 20:00 锁仓前不需要再额外打补丁。',
+            },
+            output: JSON.stringify({
+              message_id: 'send:d39:2',
+              delivered_to: ['user'],
+              delivery: 'delivered',
+              channels: [
+                { channel_id: 'internal', status: 'delivered' },
               ],
               attachments: [],
               sender: { persona_id: PERSONA.id, name: PERSONA.name, session_id: SID_D39 },

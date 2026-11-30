@@ -754,4 +754,34 @@ describe('PlanSettings plan gate defaults', () => {
       expect(container.querySelector('#st-card-desktop')?.textContent).toContain('could not save that choice');
     });
   });
+
+  it('renders the Timeline display card with all 5 controls and restores defaults on click', async () => {
+    localStorage.clear();
+    const container = await renderSection('general', '/settings/general');
+    const card = container.querySelector('#st-card-timeline');
+    expect(card).not.toBeNull();
+    expect(container.querySelector('#st-card-ui-behavior')?.textContent).not.toContain('Fold consecutive reads');
+    expect(card?.textContent).toContain('Fold consecutive reads');
+    expect(card?.querySelector('[data-timeline-restore-defaults]')).toBeNull();
+
+    await click(card!.querySelector('[data-timeline-cross-thread-choice="card"]')!);
+    await click(card!.querySelector('[data-timeline-room-message-choice="fold"]')!);
+    await click(card!.querySelector('[data-timeline-mid-turn-prose-choice="fold"]')!);
+    await click(card!.querySelector('[data-timeline-settled-errors-choice="quiet"]')!);
+
+    expect(card!.querySelector('[data-timeline-cross-thread-choice="card"]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(card!.querySelector('[data-timeline-room-message-choice="fold"]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(card!.querySelector('[data-timeline-mid-turn-prose-choice="fold"]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(card!.querySelector('[data-timeline-settled-errors-choice="quiet"]')?.getAttribute('aria-pressed')).toBe('true');
+
+    const restoreBtn = card!.querySelector<HTMLButtonElement>('[data-timeline-restore-defaults]');
+    expect(restoreBtn).not.toBeNull();
+    await click(restoreBtn!);
+
+    expect(card!.querySelector('[data-timeline-cross-thread-choice="line"]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(card!.querySelector('[data-timeline-room-message-choice="line"]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(card!.querySelector('[data-timeline-mid-turn-prose-choice="expose"]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(card!.querySelector('[data-timeline-settled-errors-choice="badge"]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(card!.querySelector('[data-timeline-restore-defaults]')).toBeNull();
+  });
 });

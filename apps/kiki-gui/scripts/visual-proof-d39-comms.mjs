@@ -1,18 +1,18 @@
 /**
- * @2x visual & geometric proof for D39 calm timeline communication & folding.
+ * @2x visual & geometric proof for D39 calm timeline communication, unified
+ * persona `SendMessage` speech, and Settings -> General timeline customization.
  *
  * Walks `d39-calm-comms` in the built Kiki GUI (`zh` locale, desktop 1440px +
- * mobile 390px at `deviceScaleFactor: 2`) across both Process View (`过程`) and
- * Message View (`对话`), collapsed and expanded, asserting:
+ * mobile 390px at `deviceScaleFactor: 2`) across both Process View (`过程`),
+ * Message View (`对话`), and Settings -> General (`#st-card-timeline`), asserting:
  *   - zero `.bg-bubble-user` on colleague (`peer_thread` / `room_message`) rows;
  *   - 14px semantic `<Icon />` (`arrowUpRight` / `thread` / `room`) and zero
  *     leading `chevronInGlyph` (`>`) on communication rows;
- *   - `SendMessage` folded into `> 已处理` in Process View and rendered strictly
- *     as Bot speech (no `已发往` receipt caption) in Message View;
- *   - exact keyline alignment (`0px` in Process View, `32px` in Message View).
- *
- * Optionally captures `@2x` screenshots of a standalone preview HTML file when
- * `D39_WORKBENCH_HTML` is set.
+ *   - zero `[data-process-send-message]` compression: `SendMessage` renders via
+ *     canonical `[data-message-row]` with persona avatar, reply quote, and
+ *     consecutive same-speaker continuation in BOTH Process View and Message View;
+ *   - Settings `#st-card-timeline` (`时间线显示`) live-updates cross-thread card/fold,
+ *     room fold, mid-turn prose fold, quiet settled errors, and Restore defaults.
  */
 
 import { createReadStream, existsSync, statSync } from 'node:fs';
@@ -140,9 +140,10 @@ try {
     const humanBubbles = [...scroll.querySelectorAll('.bg-bubble-user')];
     const folds = [...scroll.querySelectorAll('[data-history-fold]')];
     const inboundComms = [...scroll.querySelectorAll('[data-inbound-comm]')];
-    const exposedSendMessages = [...scroll.querySelectorAll('[data-process-send-message]')].filter(
-      (el) => el.closest('[data-history-fold]') === null,
-    );
+    const legacyCompressed = [...scroll.querySelectorAll('[data-process-send-message]')];
+    const messageRows = [...scroll.querySelectorAll('[data-message-row]')];
+    const exposedMessageRows = messageRows.filter((el) => el.closest('[data-history-fold]') === null);
+    const failedBadges = [...scroll.querySelectorAll('[data-history-fold-failed]')];
     const prose = scroll.querySelector('.kiki-prose');
     const proseLeft = prose ? Math.round(prose.getBoundingClientRect().left) : null;
     const foldGlyphLeft = folds[0]?.querySelector('.w-\\[18px\\]')
@@ -158,8 +159,10 @@ try {
     return {
       humanBubbleCount: humanBubbles.length,
       foldCount: folds.length,
+      failedBadgeCount: failedBadges.length,
       inboundCommCount: inboundComms.length,
-      exposedSendMessages: exposedSendMessages.length,
+      legacyCompressedCount: legacyCompressed.length,
+      exposedMessageRows: exposedMessageRows.length,
       proseLeft,
       foldGlyphLeft,
       commGlyphLefts,
@@ -169,9 +172,11 @@ try {
   report.checks.processCollapsed = procCollapsedMetrics;
   if (
     procCollapsedMetrics.humanBubbleCount !== 2 ||
-    procCollapsedMetrics.foldCount < 3 ||
+    procCollapsedMetrics.foldCount < 2 ||
+    procCollapsedMetrics.failedBadgeCount < 1 ||
     procCollapsedMetrics.inboundCommCount !== 2 ||
-    procCollapsedMetrics.exposedSendMessages !== 0 ||
+    procCollapsedMetrics.legacyCompressedCount !== 0 ||
+    procCollapsedMetrics.exposedMessageRows < 2 ||
     procCollapsedMetrics.commChevronInLeftSlot
   ) {
     throw new Error(`Process View collapsed contract failed: ${JSON.stringify(procCollapsedMetrics)}`);
@@ -181,11 +186,54 @@ try {
   await page.screenshot({ path: procCollapsedPath });
   report.files.push(procCollapsedPath);
 
-  // Expand Turn 1 first HistoryFold + Turn 1 ThreadSend + Turn 1 InboundCommRow + Turn 2 SendMessage fold
+  // Scroll to bottom so Turn 2's unified persona SendMessage rows (reply quote + consecutive continuation) are in view
+  await page.evaluate(() => {
+    const scroller = document.querySelector('[data-transcript-scroll]');
+    if (scroller) scroller.scrollTop = scroller.scrollHeight;
+  });
+  await settlePage(page, { parkPointer: false, waitMs: 300 });
+  const procTurn2Metrics = await page.evaluate(() => {
+    const scroll = document.querySelector('[data-transcript-scroll]') ?? document;
+    const messageRows = [...scroll.querySelectorAll('[data-message-row]')];
+    const senders = messageRows.map((row) => row.querySelector('[data-message-sender]')?.textContent?.trim() ?? null);
+    const replyQuote = messageRows[0]?.querySelector('[data-message-reply]')?.textContent?.trim() ?? null;
+    const openProcessButtons = messageRows.flatMap((row) => [...row.querySelectorAll('[data-message-open-process]')]);
+    const inViewport = messageRows.every((row) => {
+      const rect = row.getBoundingClientRect();
+      return rect.top >= 48 && rect.bottom <= window.innerHeight;
+    });
+    return {
+      messageRowCount: messageRows.length,
+      senders,
+      replyQuote,
+      openProcessButtonCount: openProcessButtons.length,
+      inViewport,
+    };
+  });
+  report.checks.processTurn2SendMessage = procTurn2Metrics;
+  if (
+    procTurn2Metrics.messageRowCount !== 2 ||
+    procTurn2Metrics.senders[0] !== '小柚' ||
+    procTurn2Metrics.senders[1] !== null ||
+    !procTurn2Metrics.replyQuote ||
+    procTurn2Metrics.openProcessButtonCount !== 0 ||
+    !procTurn2Metrics.inViewport
+  ) {
+    throw new Error(`Process View Turn 2 unified SendMessage check failed: ${JSON.stringify(procTurn2Metrics)}`);
+  }
+  const procTurn2Path = join(OUT, 'd39-gui-process-sendmessage-unified@2x.png');
+  await page.screenshot({ path: procTurn2Path });
+  report.files.push(procTurn2Path);
+
+  // Expand Turn 1 first HistoryFold + Turn 1 ThreadSend + Turn 1 InboundCommRow
+  await page.evaluate(() => {
+    const scroller = document.querySelector('[data-transcript-scroll]');
+    if (scroller) scroller.scrollTop = 0;
+  });
+  await settlePage(page, { parkPointer: false, waitMs: 200 });
   await page.evaluate(() => {
     const folds = [...document.querySelectorAll('[data-history-fold]')];
     folds[0]?.querySelector('[data-activity-toggle]')?.click();
-    folds.at(-1)?.querySelector('[data-activity-toggle]')?.click();
     const peerSendToggle = [...document.querySelectorAll('[data-activity-row]')]
       .find((row) => row.querySelector('[data-icon="arrowUpRight"]') !== null)
       ?.querySelector('[data-activity-toggle]');
@@ -197,31 +245,142 @@ try {
   await page.screenshot({ path: procExpandedPath });
   report.files.push(procExpandedPath);
 
-  // Scroll to bottom so Turn 2's expanded HistoryFold containing <ProcessSendMessageRow> ('已发往 feishu-dev') is in view
-  const turn2SendCheck = await page.evaluate(() => {
-    const scroller = document.querySelector('[data-transcript-scroll]');
-    if (scroller) scroller.scrollTop = scroller.scrollHeight;
-    return true;
-  });
-  void turn2SendCheck;
+  // Settings -> General (`#st-card-timeline`) default & modified proofs + live Process View verification
+  const settingsUrl = `${webOrigin}/settings?server=${encodeURIComponent(fixtureOrigin)}&token=${FIXTURE_TOKEN}`;
+  await page.goto(settingsUrl, { waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('#st-card-timeline', { timeout: 20_000 });
+  await page.locator('#st-card-timeline').scrollIntoViewIfNeeded();
   await settlePage(page, { parkPointer: false, waitMs: 300 });
-  const procTurn2Metrics = await page.evaluate(() => {
-    const sendRow = document.querySelector('[data-process-send-message]');
-    const rect = sendRow?.getBoundingClientRect();
+  const settingsDefaultMetrics = await page.evaluate(() => {
+    const card = document.querySelector('#st-card-timeline');
     return {
-      found: sendRow !== null,
-      text: (sendRow?.textContent ?? '').trim(),
-      hasAskIcon: sendRow?.querySelector('[data-icon="ask"]') !== null,
-      inViewport: Boolean(rect && rect.top >= 48 && rect.bottom <= window.innerHeight),
+      present: card !== null,
+      restoreVisible: card?.querySelector('[data-timeline-restore-defaults]') !== null,
+      crossThreadChoices: card?.querySelectorAll('[data-timeline-cross-thread-choice]').length ?? 0,
+      roomChoices: card?.querySelectorAll('[data-timeline-room-message-choice]').length ?? 0,
+      midTurnChoices: card?.querySelectorAll('[data-timeline-mid-turn-prose-choice]').length ?? 0,
+      settledErrorsChoices: card?.querySelectorAll('[data-timeline-settled-errors-choice]').length ?? 0,
     };
   });
-  report.checks.processTurn2SendMessage = procTurn2Metrics;
-  if (!procTurn2Metrics.found || !procTurn2Metrics.hasAskIcon || !procTurn2Metrics.text.includes('已发往 feishu-dev') || !procTurn2Metrics.inViewport) {
-    throw new Error(`Process View Turn 2 SendMessage fold check failed: ${JSON.stringify(procTurn2Metrics)}`);
+  report.checks.settingsDefault = settingsDefaultMetrics;
+  if (
+    !settingsDefaultMetrics.present ||
+    settingsDefaultMetrics.restoreVisible ||
+    settingsDefaultMetrics.crossThreadChoices !== 3 ||
+    settingsDefaultMetrics.roomChoices !== 2 ||
+    settingsDefaultMetrics.midTurnChoices !== 2 ||
+    settingsDefaultMetrics.settledErrorsChoices !== 2
+  ) {
+    throw new Error(`Settings timeline default card check failed: ${JSON.stringify(settingsDefaultMetrics)}`);
   }
-  const procTurn2ExpandedPath = join(OUT, 'd39-gui-process-turn2-expanded@2x.png');
-  await page.screenshot({ path: procTurn2ExpandedPath });
-  report.files.push(procTurn2ExpandedPath);
+  const settingsDefaultPath = join(OUT, 'd39-gui-settings-timeline-default@2x.png');
+  await page.screenshot({ path: settingsDefaultPath });
+  report.files.push(settingsDefaultPath);
+
+  // Select cross-thread = 'card' and verify restore button appears
+  await page.locator('[data-timeline-cross-thread-choice="card"]').click();
+  await settlePage(page, { parkPointer: false, waitMs: 250 });
+  const restoreVisibleAfterCard = await page.locator('[data-timeline-restore-defaults]').isVisible();
+  if (!restoreVisibleAfterCard) {
+    throw new Error('Expected [data-timeline-restore-defaults] to appear after modifying timelineCrossThread');
+  }
+  const settingsModifiedPath = join(OUT, 'd39-gui-settings-timeline-modified@2x.png');
+  await page.screenshot({ path: settingsModifiedPath });
+  report.files.push(settingsModifiedPath);
+
+  // Navigate back to Process View and verify peer comm rows start expanded without .bg-bubble-user
+  await page.goto(sessionUrl, { waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('[data-transcript-scroll]', { timeout: 20_000 });
+  await page.locator('[data-timeline-view-option="process"]').first().click();
+  await page.waitForSelector('[data-history-fold]', { timeout: 15_000 });
+  await settlePage(page, { parkPointer: false, waitMs: 300 });
+  const procCardMetrics = await page.evaluate(() => {
+    const scroll = document.querySelector('[data-transcript-scroll]') ?? document;
+    const peerInboundExpanded = scroll.querySelector('[data-inbound-comm="thread"][data-inbound-comm-expanded]') !== null;
+    const roomInboundExpanded = scroll.querySelector('[data-inbound-comm="room"][data-inbound-comm-expanded]') !== null;
+    const humanBubbles = scroll.querySelectorAll('.bg-bubble-user').length;
+    return { peerInboundExpanded, roomInboundExpanded, humanBubbles };
+  });
+  report.checks.processCrossThreadCard = procCardMetrics;
+  if (!procCardMetrics.peerInboundExpanded || procCardMetrics.roomInboundExpanded || procCardMetrics.humanBubbles !== 2) {
+    throw new Error(`Process View cross-thread card check failed: ${JSON.stringify(procCardMetrics)}`);
+  }
+  const procCardPath = join(OUT, 'd39-gui-process-cross-thread-card@2x.png');
+  await page.screenshot({ path: procCardPath });
+  report.files.push(procCardPath);
+
+  // Switch all 4 timeline settings to fold / quiet in Settings UI
+  await page.goto(settingsUrl, { waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('#st-card-timeline', { timeout: 20_000 });
+  await page.locator('#st-card-timeline').scrollIntoViewIfNeeded();
+  await page.locator('[data-timeline-cross-thread-choice="fold"]').click();
+  await page.locator('[data-timeline-room-message-choice="fold"]').click();
+  await page.locator('[data-timeline-mid-turn-prose-choice="fold"]').click();
+  await page.locator('[data-timeline-settled-errors-choice="quiet"]').click();
+  await settlePage(page, { parkPointer: false, waitMs: 250 });
+
+  // Return to Process View: comm rows folded, mid-turn prose folded, red failure badge quiet, SendMessage still exposed
+  await page.goto(sessionUrl, { waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('[data-transcript-scroll]', { timeout: 20_000 });
+  await page.locator('[data-timeline-view-option="process"]').first().click();
+  await page.waitForSelector('[data-history-fold]', { timeout: 15_000 });
+  await settlePage(page, { parkPointer: false, waitMs: 300 });
+  const procQuietFoldedMetrics = await page.evaluate(() => {
+    const scroll = document.querySelector('[data-transcript-scroll]') ?? document;
+    const exposedInbound = [...scroll.querySelectorAll('[data-inbound-comm]')].filter(
+      (el) => el.closest('[data-history-fold]') === null,
+    );
+    const failedBadges = scroll.querySelectorAll('[data-history-fold-failed]').length;
+    const exposedMessageRows = [...scroll.querySelectorAll('[data-message-row]')].filter(
+      (el) => el.closest('[data-history-fold]') === null,
+    );
+    return {
+      exposedInboundCount: exposedInbound.length,
+      failedBadgeCount: failedBadges,
+      exposedMessageRows: exposedMessageRows.length,
+    };
+  });
+  report.checks.processAllFoldedQuiet = procQuietFoldedMetrics;
+  if (
+    procQuietFoldedMetrics.exposedInboundCount !== 0 ||
+    procQuietFoldedMetrics.failedBadgeCount !== 0 ||
+    procQuietFoldedMetrics.exposedMessageRows !== 2
+  ) {
+    throw new Error(`Process View all-folded quiet check failed: ${JSON.stringify(procQuietFoldedMetrics)}`);
+  }
+  const procAllFoldedPath = join(OUT, 'd39-gui-process-all-folded-quiet@2x.png');
+  await page.screenshot({ path: procAllFoldedPath });
+  report.files.push(procAllFoldedPath);
+
+  // Expand Turn 1's fold to verify folded mid-turn prose + nested peer comm
+  await page.evaluate(() => {
+    document.querySelector('[data-history-fold] [data-activity-toggle]')?.click();
+  });
+  await settlePage(page, { parkPointer: false, waitMs: 250 });
+  const procAllFoldedExpandedMetrics = await page.evaluate(() => {
+    const openFold = document.querySelector('[data-history-fold-open]');
+    return {
+      hasMidTurnProse: openFold?.querySelector('[data-fold-mid-turn-prose]') !== null,
+      hasNestedInboundComm: openFold?.querySelector('[data-inbound-comm]') !== null,
+    };
+  });
+  report.checks.processAllFoldedExpanded = procAllFoldedExpandedMetrics;
+  if (!procAllFoldedExpandedMetrics.hasMidTurnProse || !procAllFoldedExpandedMetrics.hasNestedInboundComm) {
+    throw new Error(`Expanded fold missing mid-turn prose or nested comm: ${JSON.stringify(procAllFoldedExpandedMetrics)}`);
+  }
+  const procAllFoldedExpandedPath = join(OUT, 'd39-gui-process-all-folded-expanded@2x.png');
+  await page.screenshot({ path: procAllFoldedExpandedPath });
+  report.files.push(procAllFoldedExpandedPath);
+
+  // Restore defaults in Settings and confirm restore button hides
+  await page.goto(settingsUrl, { waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('#st-card-timeline', { timeout: 20_000 });
+  await page.locator('[data-timeline-restore-defaults]').click();
+  await settlePage(page, { parkPointer: false, waitMs: 200 });
+  const restoreHiddenAfterReset = (await page.locator('[data-timeline-restore-defaults]').count()) === 0;
+  if (!restoreHiddenAfterReset) {
+    throw new Error('Expected [data-timeline-restore-defaults] to hide after restoring defaults');
+  }
   await context.close();
 
   // 2. Mobile 390x844 @2x
@@ -251,6 +410,20 @@ try {
   const mobileMsgPath = join(OUT, 'd39-gui-mobile-message@2x.png');
   await mobilePage.screenshot({ path: mobileMsgPath });
   report.files.push(mobileMsgPath);
+
+  const mobileProcBtn = mobilePage.locator('[data-timeline-view-option="process"]:visible').first();
+  if ((await mobileProcBtn.count()) > 0 && (await mobileProcBtn.isVisible())) {
+    await mobileProcBtn.click();
+    await mobilePage.waitForSelector('[data-history-fold]', { timeout: 15_000 });
+    await mobilePage.evaluate(() => {
+      const scroller = document.querySelector('[data-transcript-scroll]');
+      if (scroller) scroller.scrollTop = scroller.scrollHeight;
+    });
+    await settlePage(mobilePage, { parkPointer: false, waitMs: 300 });
+    const mobileProcPath = join(OUT, 'd39-gui-mobile-process-sendmessage@2x.png');
+    await mobilePage.screenshot({ path: mobileProcPath });
+    report.files.push(mobileProcPath);
+  }
   await mobileCtx.close();
 
   // 3. Optional standalone workbench HTML verification @2x

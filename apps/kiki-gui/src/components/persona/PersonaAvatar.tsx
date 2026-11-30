@@ -11,8 +11,8 @@
  * pairs, so both themes hold contrast without a second palette.
  */
 
-import { useEffect, useState } from 'react';
-import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { useContext, useEffect, useState } from 'react';
+import { QueryClientContext, useQuery, type QueryClient } from '@tanstack/react-query';
 
 import type { PersonaAvatarData } from '@kiki/protocol';
 
@@ -100,21 +100,58 @@ function cachedPersonaHasAvatar(
   return undefined;
 }
 
-export function PersonaAvatar({
+function PersonaAvatarView({
   persona,
-  size = 32,
-  decorative = false,
-  className = '',
+  size,
+  decorative,
+  className,
+  src,
 }: {
   readonly persona: PersonaAvatarData;
-  /** Edge length in px; the corner radius and initial scale with it. */
-  readonly size?: number;
-  /** Next to the visible name, the avatar is decoration and stays out of the a11y tree. */
-  readonly decorative?: boolean;
-  readonly className?: string;
+  readonly size: number;
+  readonly decorative: boolean;
+  readonly className: string;
+  readonly src: string | null;
+}) {
+  // A chosen circle applies to the picture only; the initial keeps the card.
+  const round = src !== null && persona.avatarShape === 'circle';
+  const radius = round ? size / 2 : avatarRadius(size);
+  const style = { width: size, height: size, borderRadius: radius, fontSize: Math.max(9, Math.round(size * 0.46)) };
+  const a11y = decorative ? { 'aria-hidden': true as const } : { role: 'img' as const, 'aria-label': persona.name };
+
+  return (
+    <span
+      data-persona-avatar={persona.id}
+      data-persona-avatar-kind={src === null ? 'initial' : 'image'}
+      data-persona-avatar-shape={round ? 'circle' : 'square'}
+      title={decorative ? undefined : persona.name}
+      style={style}
+      {...a11y}
+      className={`relative inline-flex shrink-0 select-none items-center justify-center overflow-hidden font-display leading-none font-normal ring-1 ring-inset ring-ink/[0.07] ${
+        src === null ? TINTS[personaTintIndex(persona.id)] : 'bg-panel'
+      } ${className}`}
+    >
+      {src === null ? personaInitial(persona.name) : (
+        <img src={src} alt="" draggable={false} className="h-full w-full object-cover" />
+      )}
+    </span>
+  );
+}
+
+function ConnectedPersonaAvatar({
+  persona,
+  size,
+  decorative,
+  className,
+  queryClient,
+}: {
+  readonly persona: PersonaAvatarData;
+  readonly size: number;
+  readonly decorative: boolean;
+  readonly className: string;
+  readonly queryClient: QueryClient;
 }) {
   const connection = useOptionalConnection();
-  const queryClient = useQueryClient();
   const url = persona.avatarUrl;
   const knownAvatar = cachedPersonaHasAvatar(queryClient, persona);
   const fetchable = url !== undefined && needsFetch(url) && connection !== null && knownAvatar !== false;
@@ -166,28 +203,35 @@ export function PersonaAvatar({
     return () => { URL.revokeObjectURL(next); };
   }, [blob]);
   const src = objectUrl ?? (url !== undefined && !needsFetch(url) ? url : null);
+  return <PersonaAvatarView persona={persona} size={size} decorative={decorative} className={className} src={src} />;
+}
 
-  // A chosen circle applies to the picture only; the initial keeps the card.
-  const round = src !== null && persona.avatarShape === 'circle';
-  const radius = round ? size / 2 : avatarRadius(size);
-  const style = { width: size, height: size, borderRadius: radius, fontSize: Math.max(9, Math.round(size * 0.46)) };
-  const a11y = decorative ? { 'aria-hidden': true as const } : { role: 'img' as const, 'aria-label': persona.name };
-
-  return (
-    <span
-      data-persona-avatar={persona.id}
-      data-persona-avatar-kind={src === null ? 'initial' : 'image'}
-      data-persona-avatar-shape={round ? 'circle' : 'square'}
-      title={decorative ? undefined : persona.name}
-      style={style}
-      {...a11y}
-      className={`relative inline-flex shrink-0 select-none items-center justify-center overflow-hidden font-display leading-none font-normal ring-1 ring-inset ring-ink/[0.07] ${
-        src === null ? TINTS[personaTintIndex(persona.id)] : 'bg-panel'
-      } ${className}`}
-    >
-      {src === null ? personaInitial(persona.name) : (
-        <img src={src} alt="" draggable={false} className="h-full w-full object-cover" />
-      )}
-    </span>
-  );
+export function PersonaAvatar({
+  persona,
+  size = 32,
+  decorative = false,
+  className = '',
+}: {
+  readonly persona: PersonaAvatarData;
+  /** Edge length in px; the corner radius and initial scale with it. */
+  readonly size?: number;
+  /** Next to the visible name, the avatar is decoration and stays out of the a11y tree. */
+  readonly decorative?: boolean;
+  readonly className?: string;
+}) {
+  const queryClient = useContext(QueryClientContext);
+  if (queryClient !== undefined) {
+    return (
+      <ConnectedPersonaAvatar
+        persona={persona}
+        size={size}
+        decorative={decorative}
+        className={className}
+        queryClient={queryClient}
+      />
+    );
+  }
+  const url = persona.avatarUrl;
+  const src = url !== undefined && !needsFetch(url) ? url : null;
+  return <PersonaAvatarView persona={persona} size={size} decorative={decorative} className={className} src={src} />;
 }

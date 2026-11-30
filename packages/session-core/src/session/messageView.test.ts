@@ -724,5 +724,39 @@ describe('message view', () => {
       'message:sm1',
       'user:u-room',
     ]);
+
+    const foldedRoom = projectMessageView([human, r1, threadSend, r2, sendMsg, roomInbound], {
+      completedTurnIds: ['t1', 't2'],
+      timelineRoomMessage: 'fold',
+    });
+    expect(foldedRoom.map((n) => (n.kind === 'tool' || n.kind === 'user' || n.kind === 'message' ? `${n.kind}:${n.id}` : n.kind))).toEqual([
+      'user:u1',
+      'activity-summary',
+      'message:sm1',
+      'activity-summary',
+    ]);
+  });
+
+  it('folds settled peer thread rows into ActivitySummary when timelineCrossThread is fold while keeping running ThreadSend visible', () => {
+    const human: UserBlock = { kind: 'user', id: 'u1', text: 'check peer', createdAt: '2026-01-01T00:00:00Z', turnId: 't1' };
+    const peerOut = tool({ id: 'ts-peer', toolCallId: 'ts-peer', name: 'ThreadSend', turnId: 't1', args: { thread: { session_id: 's-peer' }, content: 'ping' } });
+    const peerIn: UserBlock = {
+      kind: 'user',
+      id: 'u-peer',
+      text: 'pong',
+      createdAt: '2026-01-01T00:00:05Z',
+      turnId: 't1',
+      peerThread: { sessionId: 's-peer', messageId: 'm-peer' },
+    };
+    const peerRunning = tool({ id: 'ts-run', toolCallId: 'ts-run', name: 'ThreadSend', status: 'running', turnId: 't2', args: { thread: { session_id: 's-peer' }, content: 'live' } });
+    const view = projectMessageView([human, peerOut, peerIn, peerRunning], {
+      completedTurnIds: ['t1'],
+      timelineCrossThread: 'fold',
+    });
+    expect(view.map((n) => (n.kind === 'tool' || n.kind === 'user' ? `${n.kind}:${n.id}` : n.kind))).toEqual([
+      'user:u1',
+      'activity-summary',
+      'tool:ts-run',
+    ]);
   });
 });

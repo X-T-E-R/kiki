@@ -62,7 +62,7 @@ const EFFECT_KEY: Record<SettingsEffect, I18nKey> = {
 /** Card ids whose write target is this device even on a server-stored page. */
 const DEVICE_CARD_IDS = new Set([
   'st-card-language', 'st-card-appearance', 'st-card-appearance-type', 'st-card-appearance-layout',
-  'st-card-skin-files', 'st-card-composer', 'st-card-desktop',
+  'st-card-skin-files', 'st-card-composer', 'st-card-timeline', 'st-card-ui-behavior', 'st-card-desktop',
   'st-card-subagent-open-mode', 'st-card-append-timing', 'st-card-conn-server',
   'st-card-conn-timeout', 'st-card-conn-owned', 'st-card-conn-android', 'st-card-conn-disconnect', 'st-card-conn-ssh',
 ]);

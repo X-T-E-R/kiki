@@ -2,12 +2,13 @@
  * Calm single-line communication rows for Process View and Message View.
  *
  * Inbound colleague messages (`peerThread`, `bridgedPeer`, `agentMessage`,
- * `roomMessage`) and folded/live `SendMessage` steps render as quiet
- * monochrome `14px`-icon lines rather than right-aligned human bubbles or
- * heavy bordered cards, expanding along the shared hairline spine on demand.
+ * `roomMessage`) and outbound `ThreadSend` rows render as quiet monochrome
+ * `14px`-icon lines rather than right-aligned human bubbles or heavy bordered
+ * cards, expanding along the shared hairline spine on demand (or by default
+ * when configured).
  */
 
-import { memo, useCallback, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import { isUndoAnchorOrigin } from '@kiki/transcript';
 import {
   buildQuotePrefix,
@@ -19,8 +20,7 @@ import {
 } from '@kiki/session-core/composer';
 import {
   agentRefsOfBlock,
-  isFoldableSendMessage,
-  type MessageBlock,
+  isRoomUserBlock,
   type ToolBlock,
   type UserBlock,
 } from '@kiki/session-core/session';
@@ -36,18 +36,13 @@ import { QuoteChip } from '../ContextChips';
 import { ContentContinuation, MESSAGE_TEXT_ROOTS } from '../ContentContinuation';
 import { roomHref } from '../comms/roomNames';
 import { useGuardedNavigate } from '../dirtyGuard';
-import { DisclosureChevron, Icon, OutcomeMark } from '../icons';
+import { DisclosureChevron, Icon } from '../icons';
 import { Markdown } from '../Markdown';
-import { useMediaPreview } from '../mediaPreviewContext';
 import { MediaPartList } from '../mediaParts';
 import { browsableSourceSpace, BridgedOriginRow, useBridgedSourceEntry } from '../message/BridgedOriginLine';
-import { DeliveryNotes, withheldKinds } from '../message/messageDelivery';
-import { attachmentReceiptKind, isVoiceIntent } from '../message/messageMedia';
 import { EditUserRow } from '../message/EditUserRow';
-import { MessageAttachmentView, messageDraftText } from '../message/MessageRow';
 import { HandoffRow } from '../message/MessageTimelineRows';
 import { displayUserMessageText, inlinePlainPreview, stripLeadingPeerPrefix } from '../message/messageSource';
-import { speakerOf } from '../message/messageTimeline';
 import { useMessageViewContext } from '../message/messageViewContext';
 import { PeerThreadSource } from '../PeerThreadSource';
 import { RelativeTime } from '../RelativeTime';
@@ -56,13 +51,11 @@ import { SentAnnotationsBubble } from '../SentAnnotationsBubble';
 import { describeTool } from '../toolSemantics';
 import type { SenderIdentity, TranscriptRowActions } from '../Transcript';
 import { useContentContinuation } from '../transcriptDetail';
-import { ActivityRow } from './ActivityRow';
 import { CopyButton } from './ContentCopyButton';
 import { useFindReveal } from './findReveal';
 import { useResolvedModelDisplay } from './ModelDisplayContext';
 import { PromptOutcomeLine, usePromptOutcomeActions } from './PromptOutcome';
 import { useFollowLink, useSemanticContext } from './ToolSemanticParts';
-import { activityOutcomeLabels, DURATION_WORTH_SHOWING_MS } from './transcriptDeliveryContext';
 
 const EMPTY_IDS: readonly string[] = [];
 
@@ -90,26 +83,6 @@ function resolveRoomId(block: UserBlock): string | undefined {
     const id = (block.sourceOrigin as { roomId?: unknown }).roomId;
     if (typeof id === 'string' && id !== '') return id;
   }
-  return undefined;
-}
-
-function isRoomUserBlock(block: UserBlock): boolean {
-  if (block.roomMessage !== undefined) return true;
-  return (
-    typeof block.sourceOrigin === 'object' &&
-    block.sourceOrigin !== null &&
-    (block.sourceOrigin as { kind?: unknown }).kind === 'room_message'
-  );
-}
-
-function formatSendMessageDestination(block: MessageBlock, internalLabel: string): string | undefined {
-  if (block.to !== undefined && block.to.trim() !== '') return block.to.trim();
-  const externalChannels = (block.channels ?? [])
-    .filter((channel) => channel.channelId !== 'internal' && (channel.status === 'delivered' || channel.status === 'partial'))
-    .map((channel) => channel.channelId.replace(/^im:/, ''));
-  if (externalChannels.length > 0) return externalChannels.join(' · ');
-  const externalDelivered = block.deliveredTo.filter((dest) => dest !== 'user' && dest !== internalLabel);
-  if (externalDelivered.length > 0) return externalDelivered.join(' · ');
   return undefined;
 }
 
@@ -172,9 +145,11 @@ function ConnectedInboundBridgedHead({ block }: { readonly block: UserBlock }) {
 function ConnectedMessageBridgedHandoff({
   block,
   cleanBody,
+  defaultExpanded = false,
 }: {
   readonly block: UserBlock;
   readonly cleanBody: string;
+  readonly defaultExpanded?: boolean;
 }) {
   const { t } = useI18n();
   const connection = useOptionalConnection();
@@ -200,6 +175,7 @@ function ConnectedMessageBridgedHandoff({
       meta={<RelativeTime at={block.createdAt} />}
       openLabel={target === undefined ? undefined : t('transcript.bridgedOpen', { label: target.label })}
       onOpen={target === undefined ? undefined : () => { enterBridged(target); }}
+      defaultExpanded={defaultExpanded}
     />
   );
 }
@@ -211,6 +187,8 @@ export const InboundCommRow = memo(function InboundCommRow({
   senderIdentities,
   onOpenAgent,
   superseded = false,
+  nested = false,
+  defaultExpanded = false,
 }: {
   readonly block: UserBlock;
   readonly rowActions?: TranscriptRowActions;
@@ -218,6 +196,8 @@ export const InboundCommRow = memo(function InboundCommRow({
   readonly senderIdentities?: ReadonlyMap<string, SenderIdentity>;
   readonly onOpenAgent?: (agentId: string) => void;
   readonly superseded?: boolean;
+  readonly nested?: boolean;
+  readonly defaultExpanded?: boolean;
 }) {
   const { t, time } = useI18n();
   const msgContext = useMessageViewContext();
@@ -228,7 +208,8 @@ export const InboundCommRow = memo(function InboundCommRow({
   const messageLink = useMessageLink();
   const tapActions = useMessageRowTapActions<HTMLDivElement>();
   const [editing, setEditing] = useState(false);
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(defaultExpanded);
+  useEffect(() => { setExpanded(defaultExpanded); }, [defaultExpanded]);
   useFindReveal(block.id, expanded, setExpanded);
   useFindReveal(`clamp:${block.id}`, expanded, useCallback((open: boolean) => { if (open) setExpanded(true); }, []));
 
@@ -436,6 +417,7 @@ export const InboundCommRow = memo(function InboundCommRow({
       ref={tapActions.rowRef}
       data-activity-row
       data-inbound-comm={isRoom ? 'room' : block.peerThread !== undefined ? 'thread' : block.bridgedPeer !== undefined ? 'bridged' : 'agent'}
+      data-inbound-comm-expanded={expanded ? 'true' : undefined}
       data-actions-open={tapActions.open ? 'true' : undefined}
       title={time.absoluteTime(block.createdAt)}
       onClick={tapActions.onClick}
@@ -523,7 +505,7 @@ export const InboundCommRow = memo(function InboundCommRow({
 
       {expanded ? (
         <div className="pt-1 pb-1.5">
-          <div className="ml-[8.5px] space-y-1.5 border-l border-hairline pl-[17.5px]">
+          <div className={nested ? 'space-y-1.5 pl-[26px]' : 'ml-[8.5px] space-y-1.5 border-l border-hairline pl-[17.5px]'}>
             {quoteItems.length > 0 || carry.annotations.length > 0 ? (
               <div data-user-context className="flex flex-wrap items-center gap-1.5">
                 {quoteItems.map((item, index) => (
@@ -647,167 +629,16 @@ export const InboundCommRow = memo(function InboundCommRow({
   );
 });
 
-export const ProcessSendMessageRow = memo(function ProcessSendMessageRow({
-  block,
-  nested = false,
-}: {
-  readonly block: MessageBlock;
-  readonly nested?: boolean;
-}) {
-  const { t, time } = useI18n();
-  const context = useMessageViewContext();
-  const preview = useMediaPreview();
-  const [expanded, setExpanded] = useState(false);
-  useFindReveal(block.id, expanded, setExpanded);
-
-  const speaker = speakerOf(block, context.persona, t('agentMessage.agent'));
-  const currentSessionId = context.sessionId ?? preview?.sessionId;
-  const readable = block.sourceSessionId === undefined || block.sourceSessionId === currentSessionId;
-
-  if (block.handoff !== undefined && block.status === 'sent') {
-    const handoff = block.handoff;
-    const openTarget = context.onOpenSession === undefined
-      ? undefined
-      : () => { context.onOpenSession?.(handoff.targetSessionId); };
-    const openLabel = t('message.openHandoff', { name: handoff.targetName });
-    const previewLine = inlinePlainPreview(block.text);
-    return (
-      <ActivityRow
-        nested={nested}
-        attrs={{ 'data-process-handoff': handoff.targetSessionId }}
-        glyph={<Icon name="arrowUpRight" size={14} />}
-        label={t('message.handoffHead', { from: speaker.name, to: handoff.targetName })}
-        detail={previewLine !== '' ? previewLine : undefined}
-        expanded={expanded}
-        onToggle={() => { setExpanded((value) => !value); }}
-        aside={
-          openTarget === undefined ? undefined : (
-            <button
-              type="button"
-              data-tool-jump="session"
-              onClick={openTarget}
-              title={openLabel}
-              aria-label={openLabel}
-              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-ink-faint transition-colors hover:bg-ink/[0.05] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink"
-            >
-              <Icon name="arrowUpRight" size={12} />
-            </button>
-          )
-        }
-      >
-        {expanded ? (
-          <div className={nested ? 'space-y-1.5' : 'ml-[8.5px] space-y-1.5 border-l border-hairline pl-[17.5px]'}>
-            <div
-              data-source-block-id={block.id}
-              className="kiki-prose text-[13px] leading-[1.6] text-ink-soft [overflow-wrap:anywhere]"
-            >
-              <Markdown mode="static" text={block.text} />
-            </div>
-          </div>
-        ) : undefined}
-      </ActivityRow>
-    );
-  }
-
-  const draftText = messageDraftText(block);
-  const withheld = withheldKinds(block);
-  const attachments = block.attachments.filter((item) => !withheld.has(attachmentReceiptKind(item)));
-  const destination = formatSendMessageDestination(block, t('message.internal'));
-  const label = destination !== undefined
-    ? t('tc.sem.sendMessageTo', { target: destination })
-    : t('tc.sem.sendMessage');
-  const attachmentHint = attachments.length === 0
-    ? undefined
-    : attachments.some(isVoiceIntent)
-      ? t('message.media.voice')
-      : t('message.media.file');
-  const textLine = inlinePlainPreview(draftText);
-  const failureLine = block.status === 'failed' && block.failureDetail !== undefined
-    ? block.failureDetail.replace(/\s+/g, ' ').trim()
-    : undefined;
-  const detailText = [
-    failureLine !== undefined && failureLine !== '' ? failureLine : (textLine !== '' ? textLine : undefined),
-    failureLine === undefined && textLine === '' ? attachmentHint : undefined,
-  ]
-    .filter((part): part is string => part !== undefined && part !== '')
-    .join(' · ');
-  const frameDuration =
-    block.sourceTool?.durationSource === 'frame' && block.sourceTool.durationMs !== undefined
-      ? block.sourceTool.durationMs
-      : undefined;
-  const durationMeta =
-    block.status !== 'sending' && frameDuration !== undefined && frameDuration >= DURATION_WORTH_SHOWING_MS
-      ? time.formatDuration(frameDuration)
-      : undefined;
-  const messageStatus = block.status;
-  const foldable = isFoldableSendMessage(block);
-  const tone = !foldable && messageStatus !== 'sending'
-    ? (messageStatus === 'failed' ? 'danger' : 'warn')
-    : 'plain';
-
-  return (
-    <ActivityRow
-      nested={nested}
-      attrs={{ 'data-process-send-message': block.id, 'data-message-status': block.status }}
-      glyph={<Icon name="ask" size={14} />}
-      tone={tone}
-      label={label}
-      detail={detailText !== '' ? detailText : undefined}
-      meta={durationMeta}
-      status={
-        <OutcomeMark
-          state={
-            block.status === 'sending'
-              ? 'running'
-              : block.status === 'failed'
-                ? 'failed'
-                : block.status === 'cancelled'
-                  ? 'stopped'
-                  : 'done'
-          }
-          labels={activityOutcomeLabels(t)}
-        />
-      }
-      expanded={expanded}
-      onToggle={() => { setExpanded((value) => !value); }}
-    >
-      {expanded ? (
-        <div className={nested ? 'space-y-2' : 'ml-[8.5px] space-y-2 border-l border-hairline pl-[17.5px]'}>
-          {draftText.trim() !== '' ? (
-            <div
-              data-source-block-id={block.id}
-              className="kiki-prose text-[13px] leading-[1.6] text-ink-soft [overflow-wrap:anywhere]"
-            >
-              <Markdown mode="static" text={draftText} />
-            </div>
-          ) : null}
-          {attachments.length > 0 ? (
-            <div className="flex flex-col gap-1.5">
-              {attachments.map((attachment) => (
-                <MessageAttachmentView key={attachment.blobId} attachment={attachment} readable={readable} />
-              ))}
-            </div>
-          ) : null}
-          {block.failureDetail !== undefined && block.failureDetail !== '' ? (
-            <p className="font-mono text-[12px] text-danger whitespace-pre-wrap [overflow-wrap:anywhere]">
-              {block.failureDetail}
-            </p>
-          ) : null}
-          <DeliveryNotes block={block} />
-        </div>
-      ) : undefined}
-    </ActivityRow>
-  );
-});
-
 export const MessageInboundCommRow = memo(function MessageInboundCommRow({
   block,
   senderIdentities,
   onOpenAgent,
+  defaultExpanded = false,
 }: {
   readonly block: UserBlock;
   readonly senderIdentities?: ReadonlyMap<string, SenderIdentity>;
   readonly onOpenAgent?: (agentId: string) => void;
+  readonly defaultExpanded?: boolean;
 }) {
   const { t } = useI18n();
   const context = useMessageViewContext();
@@ -891,6 +722,7 @@ export const MessageInboundCommRow = memo(function MessageInboundCommRow({
           labelAttrs={{ 'data-peer-thread': sessionId }}
           openLabel={t('message.openHandoff', { name: sender })}
           onOpen={openSession}
+          defaultExpanded={defaultExpanded}
         />
       );
     }
@@ -910,13 +742,14 @@ export const MessageInboundCommRow = memo(function MessageInboundCommRow({
         meta={<RelativeTime at={block.createdAt} />}
         openLabel={t('room.openThread')}
         onOpen={openSession}
+        defaultExpanded={defaultExpanded}
       />
     );
   }
 
   if (block.bridgedPeer !== undefined) {
     if (connection !== null) {
-      return <ConnectedMessageBridgedHandoff block={block} cleanBody={cleanBody} />;
+      return <ConnectedMessageBridgedHandoff block={block} cleanBody={cleanBody} defaultExpanded={defaultExpanded} />;
     }
     const resolved = resolveBridgedDisplay(block, undefined, t('transcript.bridgedOriginUnknown'));
     return (
@@ -927,6 +760,7 @@ export const MessageInboundCommRow = memo(function MessageInboundCommRow({
         sourceBlockId={block.id}
         labelAttrs={{ 'data-bridged-origin': '' }}
         meta={<RelativeTime at={block.createdAt} />}
+        defaultExpanded={defaultExpanded}
       />
     );
   }
@@ -951,6 +785,7 @@ export const MessageInboundCommRow = memo(function MessageInboundCommRow({
           ? undefined
           : () => { onOpenAgent(senderAgentId); }
       }
+      defaultExpanded={defaultExpanded}
     />
   );
 });
@@ -958,9 +793,11 @@ export const MessageInboundCommRow = memo(function MessageInboundCommRow({
 export const MessageOutboundToolCommRow = memo(function MessageOutboundToolCommRow({
   block,
   onOpenAgent,
+  defaultExpanded = false,
 }: {
   readonly block: ToolBlock;
   readonly onOpenAgent?: (agentId: string) => void;
+  readonly defaultExpanded?: boolean;
 }) {
   const semanticContext = useSemanticContext();
   const follow = useFollowLink(onOpenAgent);
@@ -984,6 +821,7 @@ export const MessageOutboundToolCommRow = memo(function MessageOutboundToolCommR
         metaTone={metaTone}
         openLabel={semantics.link?.label}
         onOpen={semantics.link === undefined ? undefined : () => { follow(semantics.link!); }}
+        defaultExpanded={defaultExpanded}
       />
     </div>
   );

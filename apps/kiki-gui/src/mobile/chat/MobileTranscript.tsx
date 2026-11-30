@@ -1,14 +1,22 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
 import type { ApprovalDecision, SessionInterruptedWork } from '@kiki/protocol';
 import type { I18nKey } from '@kiki/session-core/i18n';
 import { isNativeExecutor } from '@kiki/session-core/composer';
-import type { CatalogModelLike } from '@kiki/session-core/settings';
+import {
+  settingsServerSnapshot,
+  settingsSnapshot,
+  subscribeSettings,
+  type CatalogModelLike,
+  type TimelineCrossThreadDisplay,
+  type TimelineRoomMessageDisplay,
+} from '@kiki/session-core/settings';
 import {
   buildNoticePlacementContext,
   buildSupersededIncidentState,
   classifyNoticePlacement,
   latestUnresolvedCompactionId,
+  projectSendMessages,
   resolveInjectionHeading,
   turnReplyGap,
   type ActivitySummary,
@@ -28,7 +36,11 @@ import {
 
 import { DisclosureChevron, Icon } from '../../components/icons';
 import { Markdown } from '../../components/Markdown';
-import { buildMessageNodes } from '../../components/message/messageTimeline';
+import { MessageRow } from '../../components/message/MessageRow';
+import { HandoffRow } from '../../components/message/MessageTimelineRows';
+import { displayUserMessageText } from '../../components/message/messageSource';
+import { buildMessageNodes, speakerKey, speakerOf } from '../../components/message/messageTimeline';
+import { useMessageViewContext } from '../../components/message/messageViewContext';
 import { ModelSwitchNotice } from '../../components/model-switch/ModelSwitchNotice';
 import { RelativeTime } from '../../components/RelativeTime';
 import { ActivityRow, TimelineDivider } from '../../components/timeline/ActivityRow';
@@ -139,6 +151,14 @@ function groupReplyBlocks(
   for (const block of blocks) {
     const turn = blockTurnId(block);
     if (block.kind === 'tool') {
+      const projected = projectSendMessages(block);
+      if (projected.length > 0) {
+        flushGroup();
+        for (const msg of projected) {
+          entries.push({ kind: 'block', block: msg, turnId: turn });
+        }
+        continue;
+      }
       if (pendingTurn !== undefined && turn !== undefined && pendingTurn !== turn) flushGroup();
       pendingTurn ??= turn;
       pendingTools.push(block);
@@ -185,9 +205,17 @@ function messageModeEntries(
   busy: boolean,
   personaName: string | undefined,
   failedTurnIds?: readonly string[],
+  timelineCrossThread?: TimelineCrossThreadDisplay,
+  timelineRoomMessage?: TimelineRoomMessageDisplay,
 ): readonly RenderEntry[] {
   const entries: RenderEntry[] = [];
-  for (const node of buildMessageNodes(blocks, { busy, personaName, failedTurnIds })) {
+  for (const node of buildMessageNodes(blocks, {
+    busy,
+    personaName,
+    failedTurnIds,
+    timelineCrossThread,
+    timelineRoomMessage,
+  })) {
     if (node.kind === 'activity-summary') {
       const summary = node as ActivitySummary;
       const tools = summary.members.filter((member): member is ToolBlock => member.kind === 'tool');
@@ -597,6 +625,12 @@ export function MobileTranscript({
   onRetryCompaction,
 }: MobileTranscriptProps) {
   const { t } = useI18n();
+  const messageContext = useMessageViewContext();
+  const { timelineCrossThread, timelineRoomMessage } = useSyncExternalStore(
+    subscribeSettings,
+    settingsSnapshot,
+    settingsServerSnapshot,
+  );
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pinnedBottomRef = useRef(true);
   const [expandedStepsId, setExpandedStepsId] = useState<string | null>(null);
@@ -613,9 +647,17 @@ export function MobileTranscript({
   const entries = useMemo(
     () =>
       messageMode
-        ? messageModeEntries(blocks, busy, personaName, state?.failedTurnIds)
+        ? messageModeEntries(blocks, busy, personaName, state?.failedTurnIds, timelineCrossThread, timelineRoomMessage)
         : groupReplyBlocks(blocks, placementContext),
-    [blocks, busy, messageMode, personaName, placementContext, state?.failedTurnIds],
+    [blocks, busy, messageMode, personaName, placementContext, state?.failedTurnIds, timelineCrossThread, timelineRoomMessage],
+  );
+  const blockById = useMemo<ReadonlyMap<string, Block>>(
+    () => (
+      entries.some((entry) => entry.kind === 'block' && entry.block.kind === 'message' && entry.block.replyTo !== undefined)
+        ? new Map(blocks.map((block) => [block.id, block] as const))
+        : new Map()
+    ),
+    [blocks, entries],
   );
   const hasUserTurn = useMemo(() => blocks.some((block) => block.kind === 'user'), [blocks]);
   const showGreeting = loaded && greeting !== undefined && !hasUserTurn && !hasMoreHistory;
@@ -667,7 +709,7 @@ export function MobileTranscript({
     return () => { observer.disconnect(); };
   }, []);
 
-  const renderBlock = (block: Block) => {
+  const renderBlock = (block: Block, previousBlock?: Block) => {
     if (block.kind === 'user') {
       const superseded = supersededIncidents.isTurnSuperseded(block.turnId);
       const isDeliveredFailedTailDuplicate =
@@ -725,8 +767,49 @@ export function MobileTranscript({
       return <AssistantBubble key={block.id} text={block.text} />;
     }
     if (block.kind === 'message') {
-      if (block.text.trim() === '' || block.handoff !== undefined) return null;
-      return <AssistantBubble key={block.id} text={block.text} />;
+      const fallbackPersona =
+        messageContext.persona ?? (personaName !== undefined && personaName.trim() !== '' ? { id: 'kiki-agent', name: personaName } : undefined);
+      const speaker = speakerOf(block, fallbackPersona, t('agentMessage.agent'));
+      if (block.handoff !== undefined && block.status === 'sent') {
+        const handoff = block.handoff;
+        return (
+          <HandoffRow
+            key={block.id}
+            icon="arrowUpRight"
+            from={speaker.name}
+            to={handoff.targetName}
+            text={block.text}
+            sourceBlockId={block.id}
+            openLabel={t('message.openHandoff', { name: handoff.targetName })}
+            onOpen={messageContext.onOpenSession === undefined ? undefined : () => { messageContext.onOpenSession?.(handoff.targetSessionId); }}
+          />
+        );
+      }
+      const quoted = block.replyTo === undefined
+        ? undefined
+        : blockById.get(block.replyTo) ?? [...blockById.values()].find(
+          (candidate) =>
+            (candidate.kind === 'user' && candidate.userMessageId === block.replyTo) ||
+            (candidate.kind === 'message' && candidate.messageId === block.replyTo),
+        );
+      const replyToText = quoted?.kind === 'user'
+        ? displayUserMessageText(quoted).text
+        : quoted?.kind === 'message'
+          ? quoted.text
+          : undefined;
+      const currentKey = speakerKey(block);
+      const previousKey = previousBlock === undefined ? undefined : speakerKey(previousBlock);
+      return (
+        <div key={block.id} data-mobile-msg="assistant">
+          <MessageRow
+            block={block}
+            speaker={speaker}
+            continued={currentKey !== undefined && currentKey === previousKey}
+            replyToText={replyToText}
+            currentSessionId={messageContext.sessionId ?? state?.sessionId}
+          />
+        </div>
+      );
     }
     if (block.kind === 'notice') {
       return (
@@ -834,7 +917,9 @@ export function MobileTranscript({
               <p className="font-sans text-[18px] leading-[26px] font-normal text-ink-soft">{t('mobile.chat.emptyHint')}</p>
             </div>
           ) : (
-            entries.map((entry) => {
+            entries.map((entry, entryIndex) => {
+              const previousEntry = entryIndex > 0 ? entries[entryIndex - 1] : undefined;
+              const previousBlock = previousEntry?.kind === 'block' ? previousEntry.block : undefined;
               const node = entry.kind === 'steps' ? (() => {
                 const label =
                   entry.running !== undefined
@@ -881,7 +966,7 @@ export function MobileTranscript({
                     {hasInjections && openInjections ? <MobileInjectionList injections={entry.injections} /> : null}
                   </div>
                 );
-              })() : renderBlock(entry.block);
+              })() : renderBlock(entry.block, previousBlock);
 
               if (node === null) return null;
               return (

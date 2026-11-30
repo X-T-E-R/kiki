@@ -14,10 +14,15 @@
  */
 
 import { extractToolOutputMedia, toolResultMedia } from '../composer/media';
+import type {
+  TimelineCrossThreadDisplay,
+  TimelineMidTurnProseDisplay,
+  TimelineRoomMessageDisplay,
+} from '../settings/settings';
 import type { AgentForest, AgentStatus } from './agentTree';
 import { mergeTaskNotifications } from './transcript/project';
 import { buildNoticePlacementContext, classifyNoticePlacement, type NoticePlacementContext } from './transcript/timelinePlacement';
-import type { Block, MessageBlock, ShellBlock, SubagentBlock, SystemBlock, ThinkingBlock, ToolBlock } from './transcript';
+import type { Block, ShellBlock, SubagentBlock, SystemBlock, ThinkingBlock, ToolBlock, UserBlock } from './transcript';
 
 export interface ToolGroup {
   readonly kind: 'tool-group';
@@ -246,38 +251,95 @@ function subagentFailed(
   return error !== undefined && error !== '';
 }
 
+function commArgsRecord(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value === 'string') {
+    try {
+      return commArgsRecord(JSON.parse(value));
+    } catch {
+      return undefined;
+    }
+  }
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
 /**
  * Outbound cross-thread or room sends (`ThreadSend`) stay visible as calm
- * standalone communication rows rather than folding into `HistoryFold` or
- * `ActivitySummary`.
+ * standalone communication rows unless the user chooses to fold them.
  */
 export function isStandaloneCommTool(block: ToolBlock): boolean {
   if (block.toolCallId.startsWith('external:')) return false;
   if (block.name === 'ThreadSend') return true;
-  if (block.name === 'CallTool' && typeof block.args === 'object' && block.args !== null) {
-    return (block.args as Record<string, unknown>)['name'] === 'ThreadSend';
+  if (block.name === 'CallTool') {
+    const outer = commArgsRecord(block.args) ?? commArgsRecord(block.argsText);
+    return outer?.['name'] === 'ThreadSend';
   }
   return false;
 }
 
-/**
- * Settled non-handoff `SendMessage` receipts fold into `HistoryFold` (`已处理`)
- * in Process View while keeping failed or unconfirmed deliveries visible.
- */
-export function isFoldableSendMessage(node: {
-  readonly kind: string;
-  readonly origin?: string;
-  readonly status?: string;
-  readonly handoff?: unknown;
-  readonly channels?: readonly { readonly status: string }[];
-}): node is MessageBlock {
+/** True for an outbound `ThreadSend` targeting a room/group chat (`room` arg set). */
+export function isRoomThreadSendTool(block: ToolBlock): boolean {
+  if (!isStandaloneCommTool(block)) return false;
+  const outer = commArgsRecord(block.args) ?? commArgsRecord(block.argsText);
+  const inner = block.name === 'CallTool'
+    ? (commArgsRecord(outer?.['arguments']) ?? commArgsRecord(outer?.['args']))
+    : outer;
+  const room = inner?.['room'];
+  return typeof room === 'string' ? room.trim() !== '' : room !== undefined && room !== null;
+}
+
+/** True for an outbound non-room `ThreadSend` targeting a peer thread. */
+export function isPeerThreadSendTool(block: ToolBlock): boolean {
+  return isStandaloneCommTool(block) && !isRoomThreadSendTool(block);
+}
+
+/** True when an inbound `UserBlock` originated from a room/group chat. */
+export function isRoomUserBlock(block: Pick<UserBlock, 'roomMessage' | 'sourceOrigin'>): boolean {
+  if (block.roomMessage !== undefined) return true;
   return (
-    node.kind === 'message' &&
-    node.origin === 'send_message' &&
-    node.handoff === undefined &&
-    (node.status === 'sent' || node.status === 'cancelled') &&
-    !(node.channels?.some((channel) => channel.status === 'failed' || channel.status === 'unknown') === true)
+    typeof block.sourceOrigin === 'object' &&
+    block.sourceOrigin !== null &&
+    (block.sourceOrigin as { kind?: unknown }).kind === 'room_message'
   );
+}
+
+/** True when an inbound `UserBlock` originated from a peer thread, bridged space, or agent. */
+export function isCrossThreadUserBlock(
+  block: Pick<UserBlock, 'agentMessage' | 'peerThread' | 'bridgedPeer' | 'roomMessage' | 'sourceOrigin'>,
+): boolean {
+  if (isRoomUserBlock(block)) return false;
+  return (
+    block.peerThread !== undefined ||
+    block.bridgedPeer !== undefined ||
+    block.agentMessage !== undefined
+  );
+}
+
+function isFoldableCommUser(node: UserBlock, options: FoldOptions): boolean {
+  if (
+    node.optimisticStatus !== undefined ||
+    node.steerStatus !== undefined ||
+    node.promptStatus !== undefined ||
+    node.promptOutcome !== undefined
+  ) {
+    return false;
+  }
+  if (isRoomUserBlock(node)) return options.timelineRoomMessage === 'fold';
+  if (isCrossThreadUserBlock(node)) return options.timelineCrossThread === 'fold';
+  return false;
+}
+
+function isFoldableCommTool(node: ToolBlock, options: FoldOptions): boolean {
+  if (!isStandaloneCommTool(node) || node.status === 'running') return false;
+  if (isRoomThreadSendTool(node)) return options.timelineRoomMessage === 'fold';
+  return options.timelineCrossThread === 'fold';
+}
+
+function isFoldedCommRow(node: Row, options: FoldOptions): boolean {
+  if (node.kind === 'user') return isFoldableCommUser(node, options);
+  if (node.kind === 'tool') return isFoldableCommTool(node, options);
+  return false;
 }
 
 function foldable(
@@ -285,6 +347,8 @@ function foldable(
   forest?: AgentForest,
   latestCardIdByAgent?: ReadonlyMap<string, string>,
   noticePlacementContext?: NoticePlacementContext,
+  options: FoldOptions = {},
+  midTurnAssistantIds?: ReadonlySet<string>,
 ): boolean {
   switch (node.kind) {
     case 'subagent-ended':
@@ -300,9 +364,14 @@ function foldable(
     case 'tool-group':
       return !groupHasRunning(node);
     case 'tool':
-      return !isStandaloneCommTool(node) && node.status !== 'running';
+      if (isStandaloneCommTool(node)) return isFoldableCommTool(node, options);
+      return node.status !== 'running';
+    case 'user':
+      return isFoldableCommUser(node, options);
+    case 'assistant':
+      return midTurnAssistantIds !== undefined && midTurnAssistantIds.has(node.id);
     case 'message':
-      return isFoldableSendMessage(node);
+      return false;
     case 'shell':
       return node.done;
     case 'thinking':
@@ -378,9 +447,6 @@ function buildFold(
     } else if (node.kind === 'tool') {
       steps += 1;
       addDuration(node);
-    } else if (node.kind === 'message') {
-      steps += 1;
-      if (node.sourceTool !== undefined) addDuration(node.sourceTool);
     } else if (node.kind === 'shell') {
       steps += 1;
     } else if (node.kind === 'thinking') {
@@ -509,7 +575,7 @@ export function readSubagentEndings(
     const mid = merged[i]!;
     const isBreaker =
       mid.kind === 'user' || mid.kind === 'assistant' ||
-      (mid.kind === 'message' && !isFoldableSendMessage(mid)) ||
+      mid.kind === 'message' ||
       mid.kind === 'question' || mid.kind === 'approval' ||
       (mid.kind === 'notice' && classifyNoticePlacement(mid, noticeContext) !== 'foldable');
     breakerPrefix[i + 1] = breakerPrefix[i]! + (isBreaker ? 1 : 0);
@@ -714,6 +780,12 @@ export interface FoldOptions {
    * folding behavior (including GUI virtual rows and tests).
    */
   readonly protectedBlockIds?: ReadonlySet<string>;
+  /** User preference for cross-thread/agent messages (`fold` folds settled comm rows into `HistoryFold`). */
+  readonly timelineCrossThread?: TimelineCrossThreadDisplay;
+  /** User preference for room/group-chat messages (`fold` folds settled room rows into `HistoryFold`). */
+  readonly timelineRoomMessage?: TimelineRoomMessageDisplay;
+  /** User preference for settled mid-turn assistant prose (`fold` folds non-final interim prose into `HistoryFold`). */
+  readonly timelineMidTurnProse?: TimelineMidTurnProseDisplay;
 }
 
 function latestSubagentCardIds(nodes: readonly DisplayNode[]): ReadonlyMap<string, string> {
@@ -862,6 +934,39 @@ export function foldHistory(
     nodes.filter((node): node is Block => node.kind !== 'tool-group' && node.kind !== 'history-fold' && node.kind !== 'subagent-group' && node.kind !== 'media-run' && node.kind !== 'subagent-ended'),
   );
   const rows = gatherRows(nodes, live, forest, latestCardIdByAgent, protectedBlockIds);
+  let midTurnAssistantIds: ReadonlySet<string> | undefined;
+  if (options.timelineMidTurnProse === 'fold') {
+    const ids = new Set<string>();
+    const turnsWithLaterStep = new Set<string>();
+    for (let index = rows.length - 1; index >= 0; index -= 1) {
+      const node = rows[index]!;
+      const turn = node.kind === 'history-fold'
+        ? normTurn(node.turnIds?.at(-1) ?? node.turnId)
+        : normTurn(foldTurnId(node));
+      if (turn === undefined) continue;
+      if (node.kind === 'assistant') {
+        if (!node.streaming && node.stopped !== true && turnsWithLaterStep.has(turn)) {
+          ids.add(node.id);
+        }
+        turnsWithLaterStep.add(turn);
+        continue;
+      }
+      if (
+        node.kind === 'tool' ||
+        node.kind === 'tool-group' ||
+        node.kind === 'shell' ||
+        node.kind === 'thinking' ||
+        node.kind === 'subagent' ||
+        node.kind === 'subagent-group' ||
+        node.kind === 'media-run' ||
+        node.kind === 'history-fold' ||
+        node.kind === 'message'
+      ) {
+        turnsWithLaterStep.add(turn);
+      }
+    }
+    if (ids.size > 0) midTurnAssistantIds = ids;
+  }
   // The newest row of the live turn, when it is process (the one the reader
   // is watching arrive); a message at the end already closes the stretch.
   let newest: string | undefined;
@@ -880,14 +985,15 @@ export function foldHistory(
     node.kind === 'tool' ||
     node.kind === 'tool-group' ||
     node.kind === 'subagent' ||
-    (node.kind === 'message' && isFoldableSendMessage(node));
+    node.kind === 'assistant' ||
+    isFoldedCommRow(node, options);
   const out: DisplayNode[] = [];
   let run: Row[] = [];
   let runTurn: string | undefined;
   const flush = () => {
     const shouldFold =
       run.length >= HISTORY_FOLD_MIN ||
-      run.some((node) => node.kind === 'shell' || (node.kind === 'message' && isFoldableSendMessage(node))) ||
+      run.some((node) => node.kind === 'shell' || node.kind === 'assistant' || isFoldedCommRow(node, options)) ||
       (run.length === 1 && isInternalHarnessBoilerplate(run[0]!)) ||
       (foldSingleProcess && run.length === 1 && isSingleFoldableProcess(run[0]!));
     if (shouldFold) out.push(buildFold(run, runTurn, forest, latestCardIdByAgent));
@@ -913,7 +1019,7 @@ export function foldHistory(
       !boilerplate &&
       !(foldSingleProcess && node.kind === 'thinking' && !node.streaming);
     const held = turn === live && !boilerplate && (heldByNewest || keepOpen?.has(node.id) === true);
-    const eligible = (turn !== undefined || boilerplate) && !held && foldable(node, forest, latestCardIdByAgent, noticePlacementContext);
+    const eligible = (turn !== undefined || boilerplate) && !held && foldable(node, forest, latestCardIdByAgent, noticePlacementContext, options, midTurnAssistantIds);
     if (!eligible || (run.length > 0 && turn !== runTurn)) flush();
     if (eligible) {
       run.push(node);

@@ -16,6 +16,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createViewState, projectAgentTranscriptView, projectSendMessage, type AssistantBlock, type Block, type SessionViewState, type ToolBlock, type UserBlock } from '@kiki/session-core/session';
+import { writeSettings } from '@kiki/session-core/settings';
 
 type TranscriptTurn = Parameters<typeof projectAgentTranscriptView>[2]['items'][number];
 
@@ -871,12 +872,19 @@ describe('message view (Bot mode)', () => {
     expect(presence?.textContent).not.toContain('读了');
   });
 
-  it('enforces D39 calm communication rows, semantic 14px icons, and SendMessage folding across Process and Message views', async () => {
-    const settledSend = projectSendMessage(sendMessage('sm-ok', 't1', '0.7.0 签名与侧栏已同步至飞书研发群。', {}, {
+  it('renders unified persona SendMessage speech (never compressed or folded) and calm communication rows across Process and Message views', async () => {
+    const settledSend = projectSendMessage(sendMessage('sm-ok', 't1', '0.7.0 签名与侧栏已同步至飞书研发群。', {
+      args: { text: '0.7.0 签名与侧栏已同步至飞书研发群。', reply_to: 'u-human' },
+    }, {
       channels: [
         { channel_id: 'internal', status: 'delivered' },
         { channel_id: 'im:feishu-dev', status: 'delivered' },
       ],
+      sender: { persona_id: 'bot-1', name: '小柚' },
+    }))!;
+    const followupSend = projectSendMessage(sendMessage('sm-ok-2', 't1', '紧接着补发一条冒烟通知。', {}, {
+      channels: [{ channel_id: 'internal', status: 'delivered' }],
+      sender: { persona_id: 'bot-1', name: '小柚' },
     }))!;
     const failedSend = projectSendMessage(sendMessage('sm-err', 't1', '备用群同步', { status: 'error', isError: true }, {
       delivery: 'undeliverable',
@@ -884,7 +892,7 @@ describe('message view (Bot mode)', () => {
       error: 'Webhook 502 Bad Gateway',
     }))!;
     const blocks: Block[] = [
-      user('u-human', '帮我核对签名并同步进展', 't1'),
+      user('u-human', '帮我核对签名并同步进展', 't1', { userMessageId: 'u-human' }),
       tool('r1', 'Read', 't1', { args: { file_path: '/w/electron-builder.yml' } }),
       tool('b1', 'Bash', 't1', { args: { command: 'pnpm test' } }),
       tool('ts-peer', 'ThreadSend', 't1', {
@@ -904,11 +912,12 @@ describe('message view (Bot mode)', () => {
         output: JSON.stringify({ ok: true, data: { messageId: 'm-room', delivery: 'logged' } }),
       }),
       settledSend,
+      followupSend,
       failedSend,
       assistant('a-final', '全部核验与群内同步已完成。', 't1'),
     ];
 
-    // 1. Process View: human bubble only on u-human; colleague & ThreadSend rows standalone with 14px semantic icons (never chevronInGlyph); settled SendMessage folded into 已处理; failed SendMessage exposed.
+    // 1. Process View: human bubble only on u-human; colleague & ThreadSend rows standalone with 14px semantic icons; SendMessage renders as full persona speech (never folded, consecutive speaker merges avatar, replyTo quotes u-human, no redundant "查看过程").
     const processView = await render(timeline(blocks, 'process'));
     const humanBubbles = processView.container.querySelectorAll('.bg-bubble-user');
     expect(humanBubbles).toHaveLength(1);
@@ -934,12 +943,20 @@ describe('message view (Bot mode)', () => {
     const roomOutbound = processView.container.querySelector('[data-block-id="ts-room"]')!;
     expect(roomOutbound.querySelector('[data-icon="room"]')).not.toBeNull();
 
-    // Settled SendMessage is folded inside HistoryFold until expanded; failed SendMessage remains exposed with danger tone.
-    expect(processView.container.querySelector('[data-process-send-message="sm-ok"]')).toBeNull();
-    const exposedFail = processView.container.querySelector('[data-process-send-message="sm-err"]');
-    expect(exposedFail).not.toBeNull();
-    expect(exposedFail?.getAttribute('data-message-status')).toBe('failed');
-    expect(exposedFail?.querySelector('[data-activity-detail]')?.className).toContain('text-danger');
+    // SendMessage renders via unified MessageRow in Process View (never folded, never ProcessSendMessageRow).
+    expect(processView.container.querySelector('[data-process-send-message]')).toBeNull();
+    const procMsg1 = processView.container.querySelector('[data-message-row="sm-ok"]');
+    const procMsg2 = processView.container.querySelector('[data-message-row="sm-ok-2"]');
+    const procMsgFail = processView.container.querySelector('[data-message-row="sm-err"]');
+    expect(procMsg1).not.toBeNull();
+    expect(procMsg1?.closest('[data-history-fold]')).toBeNull();
+    expect(procMsg1?.querySelector('[data-message-sender]')?.textContent).toBe('小柚');
+    expect(procMsg1?.querySelector('[data-message-reply]')?.textContent).toContain('帮我核对签名并同步进展');
+    expect(procMsg1?.textContent).toContain('0.7.0 签名与侧栏已同步至飞书研发群。');
+    expect(procMsg2).not.toBeNull();
+    expect(procMsg2?.querySelector('[data-message-sender]')).toBeNull();
+    expect(procMsgFail?.getAttribute('data-message-status')).toBe('failed');
+    expect(procMsgFail?.querySelector('button[disabled]')).not.toBeNull();
 
     // Expanding peer outbound ThreadSend renders Markdown body along hairline spine.
     await act(async () => {
@@ -947,22 +964,14 @@ describe('message view (Bot mode)', () => {
     });
     expect(peerOutbound.querySelector('[data-streamdown="strong"]')?.textContent).toBe('Kiki.app');
 
-    // Expanding HistoryFold reveals the folded settled SendMessage row with 14px ask icon.
-    const foldToggles = [...processView.container.querySelectorAll<HTMLButtonElement>('[data-history-fold] > [data-activity-row] [data-activity-toggle], [data-history-fold] [data-activity-toggle]')];
-    for (const btn of foldToggles) {
-      await act(async () => { btn.click(); });
-    }
-    const revealedSend = processView.container.querySelector('[data-process-send-message="sm-ok"]');
-    expect(revealedSend).not.toBeNull();
-    expect(revealedSend?.querySelector('[data-icon="ask"]')).not.toBeNull();
-    expect(revealedSend?.textContent).toContain('已发往 feishu-dev');
-
-    // 2. Message View: SendMessage is pure Bot speech without "已发往" receipt; colleague & ThreadSend rows sit on 32px axis with 14px semantic icons and expand inline.
+    // 2. Message View: SendMessage is pure Bot speech matching Process View; colleague & ThreadSend rows sit on 32px axis with 14px semantic icons and expand inline.
     const msgView = await render(timeline(blocks, 'message'));
     expect(msgView.container.querySelectorAll('.bg-bubble-user')).toHaveLength(1);
     expect(msgView.container.querySelector('[data-process-send-message]')).toBeNull();
     expect(msgView.container.textContent).not.toContain('已发往');
     expect(msgView.container.textContent).toContain('0.7.0 签名与侧栏已同步至飞书研发群。');
+    expect(msgView.container.querySelector('[data-message-row="sm-ok"] [data-message-sender]')?.textContent).toBe('小柚');
+    expect(msgView.container.querySelector('[data-message-row="sm-ok-2"] [data-message-sender]')).toBeNull();
 
     const msgOutboundRows = msgView.container.querySelectorAll('[data-message-outbound-comm]');
     expect(msgOutboundRows).toHaveLength(2);
@@ -973,5 +982,84 @@ describe('message view (Bot mode)', () => {
     expect(msgHandoffRows).toHaveLength(2);
     expect(msgHandoffRows[0]?.querySelector('[data-icon="thread"]')).not.toBeNull();
     expect(msgHandoffRows[1]?.querySelector('[data-icon="room"]')).not.toBeNull();
+  });
+
+  it('reacts immediately to timeline customization settings (crossThread card/fold, roomMessage fold, midTurnProse fold, settledErrors quiet)', async () => {
+    const blocks: Block[] = [
+      user('u-human', '查一下签名和报错', 't1'),
+      assistant('a-mid', '我先查配置文件并联系测试机。', 't1'),
+      tool('r1', 'Read', 't1', { args: { file_path: '/w/electron-builder.yml' } }),
+      tool('b-err', 'Bash', 't1', { status: 'error', isError: true, args: { command: 'codesign --verify' }, output: 'missing entitlement' }),
+      tool('ts-peer', 'ThreadSend', 't1', {
+        args: { thread: { session_id: 'sess-mac' }, content: '请复测 **Kiki.app**' },
+        output: JSON.stringify({ ok: true, data: { messageId: 'm-peer', delivery: 'delivered' } }),
+      }),
+      user('u-peer', 'Message from thread "Mac Air" (sess-mac):\n\n已补齐签名并验证通过。', 't1', {
+        sourceOrigin: { kind: 'peer_thread' },
+        peerThread: { sessionId: 'sess-mac', messageId: 'm-peer-reply' },
+      }),
+      tool('ts-room', 'ThreadSend', 't1', {
+        args: { room: 'release-070', content: '@运营 冒烟绿灯' },
+        output: JSON.stringify({ ok: true, data: { messageId: 'm-room', delivery: 'logged' } }),
+      }),
+      user('u-room', '群聊 #release-070：\n\n收到，准备发版。', 't1', {
+        sourceOrigin: { kind: 'room_message', roomId: 'release-070' },
+        roomMessage: { roomId: 'release-070', messageId: 'rm-1', targeted: true },
+      }),
+      assistant('a-final', '全部问题已定位并修妥。', 't1'),
+    ];
+
+    try {
+      const view = await render(timeline(blocks, 'process'));
+      // Defaults: mid-turn prose exposed, failed badge red, cross-thread & room collapsed 1-line.
+      expect(view.container.querySelector('[data-block-id="a-mid"]')).not.toBeNull();
+      expect(view.container.querySelector('[data-history-fold-failed]')?.className).toContain('text-danger');
+      expect(view.container.querySelector('[data-block-id="u-peer"] [data-source-block-id="u-peer"]')).toBeNull();
+
+      // Switch cross-thread to expanded card mode: peer inbound & outbound bodies open inline immediately without human bubble.
+      await act(async () => { writeSettings({ timelineCrossThread: 'card' }); });
+      expect(view.container.querySelector('[data-block-id="u-peer"] [data-source-block-id="u-peer"]')?.textContent).toContain('已补齐签名并验证通过。');
+      expect(view.container.querySelector('[data-block-id="ts-peer"] [data-tool-semantic-body]')?.textContent).toContain('Kiki.app');
+      expect(view.container.querySelectorAll('.bg-bubble-user')).toHaveLength(1);
+
+      // Switch cross-thread, room, mid-turn prose to fold and settled errors to quiet:
+      await act(async () => {
+        writeSettings({
+          timelineCrossThread: 'fold',
+          timelineRoomMessage: 'fold',
+          timelineMidTurnProse: 'fold',
+          timelineSettledErrors: 'quiet',
+        });
+      });
+      expect(view.container.querySelector('[data-block-id="a-mid"]')).toBeNull();
+      expect(view.container.querySelector('[data-block-id="ts-peer"]')).toBeNull();
+      expect(view.container.querySelector('[data-block-id="u-peer"]')).toBeNull();
+      expect(view.container.querySelector('[data-block-id="ts-room"]')).toBeNull();
+      expect(view.container.querySelector('[data-block-id="u-room"]')).toBeNull();
+      expect(view.container.querySelector('[data-block-id="a-final"]')).not.toBeNull();
+      expect(view.container.querySelector('[data-history-fold-failed]')).toBeNull();
+
+      // Expanding the fold reveals mid-turn prose, folded comm rows, and the failed bash step cleanly.
+      await act(async () => {
+        view.container.querySelector<HTMLButtonElement>('[data-history-fold] [data-activity-toggle]')!.click();
+      });
+      expect(view.container.querySelector('[data-fold-mid-turn-prose="a-mid"]')?.textContent).toContain('我先查配置文件并联系测试机。');
+      expect(view.container.querySelector('[data-history-fold-members] [data-block-id="u-peer"]')).not.toBeNull();
+      expect(view.container.querySelector('[data-history-fold-members] [data-block-id="b-err"]')).not.toBeNull();
+
+      // Message View also respects quietSettledErrors and folded cross-thread/room rows.
+      const msgView = await render(timeline(blocks, 'message'));
+      expect(msgView.container.querySelector('[data-activity-failed-badge]')).toBeNull();
+      expect(msgView.container.querySelectorAll('[data-message-handoff]')).toHaveLength(0);
+      expect(msgView.container.querySelector('[data-activity-summary]')).not.toBeNull();
+    } finally {
+      writeSettings({
+        timelineCrossThread: 'line',
+        timelineRoomMessage: 'line',
+        timelineMidTurnProse: 'expose',
+        timelineSettledErrors: 'badge',
+        foldSteps: false,
+      });
+    }
   });
 });

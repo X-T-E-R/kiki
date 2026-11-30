@@ -680,4 +680,89 @@ describe('0.6.1 MobileTranscript parity (Reply & Message modes)', () => {
     expect(mobileSteerBubble?.className).toContain('border-dashed');
     expect(mobileSteerBubble?.className).not.toContain('bg-bubble-user');
   });
+
+  it('renders SendMessage as unified persona speech (never swallowed into steps) in MobileTranscript reply and message modes', () => {
+    const blocks: Block[] = [
+      { kind: 'user', id: 'u1', userMessageId: 'um-1', text: '帮我查一下状态', turnId: 't1', createdAt: '2026-11-25T07:00:00Z' },
+      {
+        kind: 'tool',
+        id: 'sm-raw-1',
+        toolCallId: 'call-sm-1',
+        name: 'SendMessage',
+        argsText: '',
+        args: { text: '已经检查好了，主干绿色。', reply_to: 'um-1' },
+        display: undefined,
+        description: undefined,
+        status: 'done',
+        output: JSON.stringify({
+          message_id: 'm-1',
+          delivered_to: ['user'],
+          channels: [{ channel_id: 'internal', status: 'delivered' }],
+          sender: { persona_id: 'xiao-you', name: '小柚' },
+        }),
+        isError: false,
+        durationMs: 120,
+        progressText: undefined,
+        turnId: 't1',
+      },
+      {
+        kind: 'tool',
+        id: 'sm-raw-2',
+        toolCallId: 'call-sm-2',
+        name: 'SendMessage',
+        argsText: '',
+        args: { text: '这是紧接着的第二条补充。' },
+        display: undefined,
+        description: undefined,
+        status: 'done',
+        output: JSON.stringify({
+          message_id: 'm-2',
+          delivered_to: ['user'],
+          channels: [{ channel_id: 'internal', status: 'delivered' }],
+          sender: { persona_id: 'xiao-you', name: '小柚' },
+        }),
+        isError: false,
+        durationMs: 80,
+        progressText: undefined,
+        turnId: 't1',
+      },
+    ];
+    const baseState = {
+      sessionId: 's-mob-send',
+      loaded: true,
+      transcriptReady: true,
+      busy: false,
+      blocks,
+      session: { id: 's-mob-send', executor_id: 'native' } as SessionViewState['session'],
+    } as unknown as SessionViewState;
+
+    for (const messageMode of [false, true]) {
+      const view = mount(
+        <MobileTranscript
+          blocks={blocks}
+          state={baseState}
+          loaded
+          hasMoreHistory={false}
+          loadingOlder={false}
+          busy={false}
+          messageMode={messageMode}
+          personaName="小柚"
+          onLoadOlder={async () => false}
+          onOpenHood={() => undefined}
+          onResolveApproval={async () => undefined}
+          onAnswerQuestion={async () => undefined}
+          onDismissQuestion={async () => undefined}
+          onOpenWorkbench={() => undefined}
+        />,
+      );
+      expect(view.querySelector('[data-mobile-step-pill]')).toBeNull();
+      const messageRows = view.querySelectorAll('[data-message-row]');
+      expect(messageRows).toHaveLength(2);
+      expect(view.querySelectorAll('[data-message-sender]')).toHaveLength(1);
+      expect(view.querySelector('[data-message-sender]')?.textContent).toBe('小柚');
+      expect(view.querySelector('[data-message-reply]')?.textContent).toContain('帮我查一下状态');
+      expect(view.textContent).toContain('已经检查好了，主干绿色。');
+      expect(view.textContent).toContain('这是紧接着的第二条补充。');
+    }
+  });
 });

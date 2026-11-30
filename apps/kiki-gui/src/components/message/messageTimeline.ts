@@ -4,6 +4,7 @@
  * row continues the previous speaker, and what the presence line says.
  */
 
+import type { TimelineCrossThreadDisplay, TimelineRoomMessageDisplay } from '@kiki/session-core/settings';
 import {
   projectMessageView,
   type ActivitySummary,
@@ -64,6 +65,8 @@ export function buildMessageNodes(
     readonly failedTurnIds?: readonly string[];
     readonly personaName?: string;
     readonly forest?: AgentForest;
+    readonly timelineCrossThread?: TimelineCrossThreadDisplay;
+    readonly timelineRoomMessage?: TimelineRoomMessageDisplay;
   },
 ): MessageViewNode[] {
   return projectMessageView(blocks, {
@@ -71,6 +74,8 @@ export function buildMessageNodes(
     failedTurnIds: options.failedTurnIds,
     personaName: options.personaName,
     forest: options.forest,
+    timelineCrossThread: options.timelineCrossThread,
+    timelineRoomMessage: options.timelineRoomMessage,
   });
 }
 
@@ -124,7 +129,7 @@ export function speakerOf(block: MessageBlock, fallback: PersonaAvatarData | und
 }
 
 export function activitySteps(summary: ActivitySummary): number {
-  return summary.members.filter((member) => member.kind === 'tool' || member.kind === 'shell').length;
+  return summary.members.filter((member) => member.kind === 'tool' || member.kind === 'shell' || member.kind === 'user').length;
 }
 
 export function isSilentActivity(summary: ActivitySummary): boolean {

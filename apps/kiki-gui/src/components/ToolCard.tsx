@@ -7,7 +7,7 @@
  * The memory tools are quieter still and render through `MemoryToolRow`.
  */
 
-import { memo, useMemo, useState, type ReactNode } from 'react';
+import { memo, useEffect, useMemo, useState, type ReactNode } from 'react';
 
 import type { ToolInputDisplay } from '@kiki/protocol';
 import type { I18nKey } from '@kiki/session-core/i18n';
@@ -538,6 +538,7 @@ export const ToolCard = memo(function ToolCard({
   calmed = false,
   superseded = false,
   calmedErrorSummary,
+  defaultExpanded = false,
 }: {
   block: ToolBlock;
   agentId?: string;
@@ -552,6 +553,8 @@ export const ToolCard = memo(function ToolCard({
   superseded?: boolean;
   /** Optional humanized single-line summary for a calmed failure row. */
   calmedErrorSummary?: string;
+  /** Start expanded by default (used when cross-thread comms are set to expanded mode). */
+  defaultExpanded?: boolean;
 }) {
   const { t, tp, time, locale } = useI18n();
   const phoneMode = usePhoneMode();
@@ -559,7 +562,8 @@ export const ToolCard = memo(function ToolCard({
   const { slots: pluginGuiSlots } = usePluginGuiSlots({
     sessionId: transcriptTarget?.sessionId,
   });
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(defaultExpanded);
+  useEffect(() => { setExpanded(defaultExpanded); }, [defaultExpanded]);
   useFindReveal(sourceBlock.id, expanded, setExpanded);
   // A bridged call reads as the tool it calls, from the first streamed name
   // on; until that name has streamed the row says "Calling a tool".

@@ -35,6 +35,10 @@ const LOCAL_SETTING_KEYS = [
   'subagentPanelOpenMode',
   'defaultAppendTiming',
   'foldSteps',
+  'timelineCrossThread',
+  'timelineRoomMessage',
+  'timelineMidTurnProse',
+  'timelineSettledErrors',
   'worktreeSkipConfirm',
   'railOpenByDefault',
   'motion',
@@ -139,6 +143,10 @@ function isLocalSettingValue(key: LocalSettingKey, value: unknown): value is Loc
   if (key === 'readingTimeoutSeconds') return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 2_147_483;
   if (key === 'subagentPanelOpenMode') return value === 'tab' || value === 'fullscreen';
   if (key === 'defaultAppendTiming') return value === 'agent_idle' || value === 'subagents_done' || value === 'tasks_done';
+  if (key === 'timelineCrossThread') return value === 'line' || value === 'fold' || value === 'card';
+  if (key === 'timelineRoomMessage') return value === 'line' || value === 'fold';
+  if (key === 'timelineMidTurnProse') return value === 'expose' || value === 'fold';
+  if (key === 'timelineSettledErrors') return value === 'badge' || value === 'quiet';
   if (key === 'motion') return value === 'system' || value === 'reduce' || value === 'full';
   if (key === 'proseFont') return value === 'serif' || value === 'sans';
   return isAwayNotifications(value);
@@ -154,6 +162,10 @@ function readTransferSetting(source: LocalSettings | undefined, key: LocalSettin
   if (key === 'subagentPanelOpenMode') return source.subagentPanelOpenMode;
   if (key === 'defaultAppendTiming') return source.defaultAppendTiming;
   if (key === 'foldSteps') return source.foldSteps;
+  if (key === 'timelineCrossThread') return source.timelineCrossThread;
+  if (key === 'timelineRoomMessage') return source.timelineRoomMessage;
+  if (key === 'timelineMidTurnProse') return source.timelineMidTurnProse;
+  if (key === 'timelineSettledErrors') return source.timelineSettledErrors;
   if (key === 'worktreeSkipConfirm') return source.worktreeSkipConfirm;
   if (key === 'railOpenByDefault') return source.railOpenByDefault;
   if (key === 'motion') return source.motion;
@@ -170,6 +182,10 @@ function readDesktopSetting(source: DesktopSettings, key: LocalSettingKey): unkn
   if (key === 'subagentPanelOpenMode') return source.subagentPanelOpenMode;
   if (key === 'defaultAppendTiming') return source.defaultAppendTiming;
   if (key === 'foldSteps') return source.foldSteps;
+  if (key === 'timelineCrossThread') return source.timelineCrossThread;
+  if (key === 'timelineRoomMessage') return source.timelineRoomMessage;
+  if (key === 'timelineMidTurnProse') return source.timelineMidTurnProse;
+  if (key === 'timelineSettledErrors') return source.timelineSettledErrors;
   if (key === 'worktreeSkipConfirm') return source.worktreeSkipConfirm;
   if (key === 'railOpenByDefault') return source.railOpenByDefault;
   if (key === 'motion') return source.motion;
@@ -202,6 +218,18 @@ function writeTransferSetting(target: LocalSettings, key: LocalSettingKey, value
   } else if (key === 'foldSteps') {
     if (typeof value !== 'boolean') return false;
     target.foldSteps = value;
+  } else if (key === 'timelineCrossThread') {
+    if (value !== 'line' && value !== 'fold' && value !== 'card') return false;
+    target.timelineCrossThread = value;
+  } else if (key === 'timelineRoomMessage') {
+    if (value !== 'line' && value !== 'fold') return false;
+    target.timelineRoomMessage = value;
+  } else if (key === 'timelineMidTurnProse') {
+    if (value !== 'expose' && value !== 'fold') return false;
+    target.timelineMidTurnProse = value;
+  } else if (key === 'timelineSettledErrors') {
+    if (value !== 'badge' && value !== 'quiet') return false;
+    target.timelineSettledErrors = value;
   } else if (key === 'worktreeSkipConfirm') {
     if (typeof value !== 'boolean') return false;
     target.worktreeSkipConfirm = value;
@@ -246,6 +274,18 @@ function writeDesktopSetting(target: Partial<DesktopSettings>, key: LocalSetting
   } else if (key === 'foldSteps') {
     if (typeof value !== 'boolean') return false;
     target.foldSteps = value;
+  } else if (key === 'timelineCrossThread') {
+    if (value !== 'line' && value !== 'fold' && value !== 'card') return false;
+    target.timelineCrossThread = value;
+  } else if (key === 'timelineRoomMessage') {
+    if (value !== 'line' && value !== 'fold') return false;
+    target.timelineRoomMessage = value;
+  } else if (key === 'timelineMidTurnProse') {
+    if (value !== 'expose' && value !== 'fold') return false;
+    target.timelineMidTurnProse = value;
+  } else if (key === 'timelineSettledErrors') {
+    if (value !== 'badge' && value !== 'quiet') return false;
+    target.timelineSettledErrors = value;
   } else if (key === 'worktreeSkipConfirm') {
     if (typeof value !== 'boolean') return false;
     target.worktreeSkipConfirm = value;

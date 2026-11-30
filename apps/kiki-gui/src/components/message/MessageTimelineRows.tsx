@@ -6,7 +6,7 @@
  * lift to ink on hover, so the conversation stays the loudest thing.
  */
 
-import { memo, useState, type ReactNode } from 'react';
+import { memo, useEffect, useState, type ReactNode } from 'react';
 
 import type { ActivitySummary, Block, NoticeBlock } from '@kiki/session-core/session';
 
@@ -74,12 +74,15 @@ export const ActivitySummaryRow = memo(function ActivitySummaryRow({
   renderMember,
   onOpenProcess,
   openReader,
+  quietSettledErrors = false,
 }: {
   readonly summary: ActivitySummary;
   readonly renderMember: (member: Block) => ReactNode;
   readonly onOpenProcess?: () => void;
   /** Mounted only while the summary is open, so the stretch's full steps are read on demand and released on collapse. */
   readonly openReader?: ReactNode;
+  /** Suppress the red failure count on the collapsed summary header. */
+  readonly quietSettledErrors?: boolean;
 }) {
   const { t, time } = useI18n();
   const [open, setOpen] = useState(false);
@@ -87,7 +90,7 @@ export const ActivitySummaryRow = memo(function ActivitySummaryRow({
   const compact = activityParts(summary, t, true);
   if (full.length === 0 && summary.failed === 0 && !summary.running) return null;
   const duration = summary.durationMs !== undefined && summary.durationMs >= 1000 ? time.formatDuration(summary.durationMs) : undefined;
-  const failed = summary.failed > 0 ? t('transcript.fold.failed', { count: summary.failed }) : undefined;
+  const failed = !quietSettledErrors && summary.failed > 0 ? t('transcript.fold.failed', { count: summary.failed }) : undefined;
   const fullText = full.filter((part) => part.trim() !== '').join(' · ');
   const compactText = compact.filter((part) => part.trim() !== '').join(' · ');
   return (
@@ -105,7 +108,7 @@ export const ActivitySummaryRow = memo(function ActivitySummaryRow({
             {fullText !== '' ? <span className="max-sm:hidden">{fullText}</span> : null}
             {compactText !== '' ? <span className="sm:hidden">{compactText}</span> : null}
             {failed !== undefined ? (
-              <span className="text-danger">
+              <span data-activity-failed-badge className="text-danger">
                 {fullText !== '' ? <span className="max-sm:hidden"> · </span> : null}
                 {compactText !== '' ? <span className="sm:hidden"> · </span> : null}
                 {failed}
@@ -185,6 +188,7 @@ export function HandoffRow({
   labelAttrs,
   onOpen,
   openLabel,
+  defaultExpanded = false,
 }: {
   readonly from?: string;
   readonly to?: string;
@@ -197,9 +201,11 @@ export function HandoffRow({
   readonly labelAttrs?: Record<string, string | undefined>;
   readonly onOpen?: () => void;
   readonly openLabel?: string;
+  readonly defaultExpanded?: boolean;
 }) {
   const { t } = useI18n();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(defaultExpanded);
+  useEffect(() => { setOpen(defaultExpanded); }, [defaultExpanded]);
   useFindReveal(sourceBlockId ?? '', open, setOpen);
   const preview = inlinePlainPreview(text);
   const head = label ?? (from !== undefined && to !== undefined ? t('message.handoffHead', { from, to }) : (from ?? to ?? ''));

@@ -946,7 +946,7 @@ describe('folding the live turn, subagents, images and ends (FOLDING.md)', () =>
     expect(latestTurnId([fold])).toBe('t2');
   });
 
-  it('keeps outbound ThreadSend standalone while folding settled non-handoff SendMessage into HistoryFold', () => {
+  it('keeps outbound ThreadSend and all SendMessage speech rows standalone by default (never folding SendMessage)', () => {
     const peerSend = inTurn(tool('ThreadSend', 'done', {
       id: 'ts-peer',
       args: { thread: { session_id: 'sess-mac' }, content: 'check entitlements' },
@@ -1005,14 +1005,74 @@ describe('folding the live turn, subagents, images and ends (FOLDING.md)', () =>
       'tool:ts-peer',
       'history-fold',
       'tool:ts-room',
-      'history-fold',
+      `message:${settledSendMsg.id}`,
       `message:${failedSendMsg.id}`,
       `message:${handoffSendMsg.id}`,
       'assistant',
     ]);
-    const sendFold = folded[5] as HistoryFold;
-    expect(sendFold.steps).toBe(1);
-    expect(sendFold.durationMs).toBe(250);
-    expect(sendFold.members.map((m) => m.kind)).toEqual(['message']);
+  });
+
+  it('folds settled cross-thread comms, room messages, and mid-turn assistant prose when enabled while keeping final replies, streaming/stopped prose, running ThreadSend, and SendMessage exposed', () => {
+    const midProse = { kind: 'assistant' as const, id: 'asst-mid', text: 'Checking files first.', streaming: false, createdAt: '2026-01-01T00:00:01Z', turnId: 't1' };
+    const finalProse = { kind: 'assistant' as const, id: 'asst-final', text: 'All done.', streaming: false, createdAt: '2026-01-01T00:00:10Z', turnId: 't1' };
+    const peerOut = inTurn(tool('ThreadSend', 'done', { id: 'ts-peer', args: { thread: { session_id: 'sess-peer' }, content: 'ping' } }), 't1');
+    const peerRunning = inTurn(tool('ThreadSend', 'running', { id: 'ts-peer-run', args: { thread: { session_id: 'sess-peer' }, content: 'live' } }), 't2');
+    const roomOut = inTurn(tool('ThreadSend', 'done', { id: 'ts-room', args: { room: 'release-070', content: 'hi room' } }), 't1');
+    const peerIn: Block = {
+      kind: 'user',
+      id: 'u-peer',
+      text: 'Peer reply',
+      createdAt: '2026-01-01T00:00:05Z',
+      turnId: 't1',
+      peerThread: { sessionId: 'sess-peer', messageId: 'mp-1' },
+    };
+    const roomIn: Block = {
+      kind: 'user',
+      id: 'u-room',
+      text: 'Room reply',
+      createdAt: '2026-01-01T00:00:06Z',
+      turnId: 't1',
+      roomMessage: { roomId: 'release-070', messageId: 'rm-1', targeted: true },
+    };
+    const sendMsg = projectSendMessage(inTurn(tool('SendMessage', 'done', {
+      id: 'sm-1',
+      args: { text: 'Direct speech' },
+      output: JSON.stringify({ message_id: 'm1', delivered_to: ['user'] }),
+    }), 't1'))!;
+    const streamingProse = { kind: 'assistant' as const, id: 'asst-stream', text: 'Streaming...', streaming: true, createdAt: '2026-01-01T00:00:12Z', turnId: 't2' };
+    const stoppedProse = { kind: 'assistant' as const, id: 'asst-stop', text: 'Stopped.', streaming: false, stopped: true, createdAt: '2026-01-01T00:00:11Z', turnId: 't1' };
+
+    const blocks: Block[] = [
+      inTurn(text('user'), 't1'),
+      midProse,
+      inTurn(read('/w/a.ts'), 't1'),
+      peerOut,
+      peerIn,
+      roomOut,
+      roomIn,
+      sendMsg,
+      stoppedProse,
+      finalProse,
+      streamingProse,
+      peerRunning,
+    ];
+
+    const folded = foldHistory(blocks, 't2', {
+      timelineCrossThread: 'fold',
+      timelineRoomMessage: 'fold',
+      timelineMidTurnProse: 'fold',
+    });
+
+    expect(folded.map((n) => (n.kind === 'assistant' || n.kind === 'message' || n.kind === 'tool' ? `${n.kind}:${n.id}` : n.kind))).toEqual([
+      'user',
+      'history-fold',
+      `message:${sendMsg.id}`,
+      'assistant:asst-stop',
+      'assistant:asst-final',
+      'assistant:asst-stream',
+      'tool:ts-peer-run',
+    ]);
+    const fold = folded[1] as HistoryFold;
+    expect(fold.members.map((m) => m.id)).toEqual(['asst-mid', expect.any(String), 'ts-peer', 'u-peer', 'ts-room', 'u-room']);
   });
 });

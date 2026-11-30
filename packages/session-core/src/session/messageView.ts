@@ -1,5 +1,13 @@
+import type { TimelineCrossThreadDisplay, TimelineRoomMessageDisplay } from '../settings/settings';
 import type { AgentForest } from './agentTree';
-import { effectiveSubagentStatus, isLiveSubagentStatus, isStandaloneCommTool } from './grouping';
+import {
+  effectiveSubagentStatus,
+  isCrossThreadUserBlock,
+  isLiveSubagentStatus,
+  isRoomThreadSendTool,
+  isRoomUserBlock,
+  isStandaloneCommTool,
+} from './grouping';
 import { partialArrayItems, streamingMessageText } from './partialJson';
 import {
   buildNoticePlacementContext,
@@ -180,6 +188,10 @@ export interface MessageViewOptions {
    * transcript snapshot still says `running` after the child already finished.
    */
   readonly forest?: AgentForest;
+  /** User preference for cross-thread/agent messages (`fold` folds settled rows into `ActivitySummary`). */
+  readonly timelineCrossThread?: TimelineCrossThreadDisplay;
+  /** User preference for room/group-chat messages (`fold` folds settled rows into `ActivitySummary`). */
+  readonly timelineRoomMessage?: TimelineRoomMessageDisplay;
 }
 
 /** A turn that did not complete: its partial text stays in the process. */
@@ -592,9 +604,30 @@ export function projectMessageView(blocks: readonly Block[], options: MessageVie
     // The reply is speech now, not a step of the work that produced it.
     if (speechIds.has(block.id)) continue;
     if (block.kind === 'user' && !isVisibleUserInMessageView(block)) continue;
-    const visible = block.kind === 'user' || block.kind === 'message' || block.kind === 'question'
+    const isSettledCommUser = (user: UserBlock): boolean =>
+      user.optimisticStatus === undefined &&
+      user.steerStatus === undefined &&
+      user.promptStatus === undefined &&
+      user.promptOutcome === undefined;
+    const userVisible = block.kind === 'user' && (
+      !isSettledCommUser(block)
+        ? true
+        : isRoomUserBlock(block)
+          ? options.timelineRoomMessage !== 'fold'
+          : isCrossThreadUserBlock(block)
+            ? options.timelineCrossThread !== 'fold'
+            : true
+    );
+    const commToolVisible = block.kind === 'tool' && isStandaloneCommTool(block) && (
+      block.status === 'running'
+        ? true
+        : isRoomThreadSendTool(block)
+          ? options.timelineRoomMessage !== 'fold'
+          : options.timelineCrossThread !== 'fold'
+    );
+    const visible = userVisible || block.kind === 'message' || block.kind === 'question'
       || block.kind === 'approval'
-      || (block.kind === 'tool' && isStandaloneCommTool(block))
+      || commToolVisible
       || (block.kind === 'notice' && isVisibleNoticeInMessageView(block, unresolvedCompactionFailureId, placementContext));
     if (visible) {
       flush();

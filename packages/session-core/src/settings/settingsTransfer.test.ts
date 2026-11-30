@@ -210,4 +210,25 @@ describe('local settings transfer projection', () => {
     expect(clearRes.status).toBe('complete');
     expect(readLocalSettingsTransferPreferences()?.layout?.pinnedNavItems).toEqual([]);
   });
+
+  it('round-trips timeline display preferences across settings transfer', async () => {
+    localStorage.setItem('kiki.settings', JSON.stringify({
+      timelineCrossThread: 'card',
+      timelineRoomMessage: 'fold',
+      timelineMidTurnProse: 'fold',
+      timelineSettledErrors: 'quiet',
+    }));
+    const exported = readLocalSettingsTransferPreferences();
+    expect(exported?.settings).toEqual({
+      timelineCrossThread: 'card',
+      timelineRoomMessage: 'fold',
+      timelineMidTurnProse: 'fold',
+      timelineSettledErrors: 'quiet',
+    });
+
+    localStorage.clear();
+    const res = await applyLocalSettingsTransferPreferences(exported, 'overwrite');
+    expect(res.status).toBe('complete');
+    expect(readLocalSettingsTransferPreferences()?.settings).toEqual(exported?.settings);
+  });
 });
