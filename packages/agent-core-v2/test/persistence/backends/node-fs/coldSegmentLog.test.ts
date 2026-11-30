@@ -3819,4 +3819,97 @@ describe('cold segment journal', () => {
       await rm(root, { recursive: true, force: true });
     }
   }, 20_000);
+
+  it('caches verified sealed segments across pinned opens, coalesces concurrent reads, and fails closed on on-disk segment tampering or deletion', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'cold-seg-cache-'));
+    const scope = 'agents/main';
+    const storage = new FileStorageService(root);
+    try {
+      const payload = Buffer.from(
+        Array.from({ length: 120 }, (_, i) =>
+          `${JSON.stringify({ type: 'note', id: `seg-${i}`, pad: 'x'.repeat(2048) })}\n`,
+        ).join(''),
+      );
+      await storage.write(scope, KEY, payload);
+      const sealedCut = payload.byteLength;
+      const tail = Buffer.from(`${JSON.stringify({ type: 'note', id: 'hot-tail-0' })}\n`);
+      await appendFile(storage.pathFor(scope, KEY)!, tail);
+      await sealColdSegments(storage, scope, KEY, sealedCut, {
+        codec: 'zstd',
+        segmentBytes: 64 * 1024,
+      });
+
+      const manifestRaw = await storage.read(scope, coldManifestKey(KEY));
+      const manifest = JSON.parse(new TextDecoder().decode(manifestRaw!)) as {
+        segments: Array<{ key: string; logicalStart: number; logicalEnd: number }>;
+      };
+      expect(manifest.segments.length).toBeGreaterThanOrEqual(2);
+
+      const pinned1 = await openPinnedLogicalRead(storage, scope, KEY);
+      const pinned2 = await openPinnedLogicalRead(storage, scope, KEY);
+      try {
+        const readRange = async (
+          pinned: Awaited<ReturnType<typeof openPinnedLogicalRead>>,
+          start: number,
+          end: number,
+        ): Promise<Buffer> => {
+          const chunks: Uint8Array[] = [];
+          for await (const chunk of pinned.read({ start, end }, { chunkBytes: 32 * 1024 })) {
+            chunks.push(chunk);
+          }
+          return Buffer.concat(chunks);
+        };
+        const [a, b, headA, tailA] = await Promise.all([
+          readRange(pinned1, 0, 4095),
+          readRange(pinned2, 0, 4095),
+          readRange(pinned1, 0, 65535),
+          readRange(pinned1, sealedCut, sealedCut + tail.byteLength - 1),
+        ]);
+        expect(a.equals(payload.subarray(0, 4096))).toBe(true);
+        expect(b.equals(payload.subarray(0, 4096))).toBe(true);
+        expect(headA.equals(payload.subarray(0, 65536))).toBe(true);
+        expect(tailA.equals(tail)).toBe(true);
+      } finally {
+        pinned1.close();
+        pinned2.close();
+      }
+
+      const seg0Path = storage.pathFor(scope, manifest.segments[0]!.key)!;
+      const seg0Orig = await readFile(seg0Path);
+      const tampered = Buffer.from(seg0Orig);
+      tampered[tampered.byteLength - 1] = tampered[tampered.byteLength - 1]! ^ 0xff;
+      await writeFile(seg0Path, tampered);
+
+      const pinnedTampered = await openPinnedLogicalRead(storage, scope, KEY);
+      try {
+        await expect(
+          (async () => {
+            for await (const _chunk of pinnedTampered.read({ start: 0, end: 4095 })) {
+              void _chunk;
+            }
+          })(),
+        ).rejects.toMatchObject({ code: StorageErrors.codes.STORAGE_CORRUPTED });
+      } finally {
+        pinnedTampered.close();
+      }
+
+      await rm(seg0Path, { force: true });
+      const pinnedMissing = await openPinnedLogicalRead(storage, scope, KEY);
+      try {
+        await expect(
+          (async () => {
+            for await (const _chunk of pinnedMissing.read({ start: 0, end: 4095 })) {
+              void _chunk;
+            }
+          })(),
+        ).rejects.toMatchObject({ code: StorageErrors.codes.STORAGE_CORRUPTED });
+      } finally {
+        pinnedMissing.close();
+      }
+    } finally {
+      await storage.close();
+      closeSparseFileWorker();
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

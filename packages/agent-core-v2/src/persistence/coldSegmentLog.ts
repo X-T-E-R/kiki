@@ -60,6 +60,10 @@ const YIELD_BYTES = 64 * 1024;
 const DEFAULT_DENSE_READ_CHUNK_BYTES = 1024 * 1024;
 const SEAL_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const UNSEALED_PIN_ID = '__unsealed__';
+const COLD_SEGMENT_HEAD_BYTES = 64 * 1024;
+const COLD_SEGMENT_HEAD_CACHE_MAX_ENTRIES = 64;
+const COLD_SEGMENT_FULL_CACHE_MAX_BYTES = 24 * 1024 * 1024;
+const PINNED_HANDLE_SEGMENT_CACHE_MAX_ENTRIES = 4;
 
 const deflateRawAsync = promisify(deflateRaw);
 const inflateRawAsync = promisify(inflateRaw);
@@ -127,6 +131,60 @@ const sealPins = new Map<string, SealPin>();
 const logicalByteSizeFlights = new Map<string, Promise<number | undefined>>();
 const memoryIds = new WeakMap<object, string>();
 let memorySerial = 0;
+
+interface SegmentDecompressFlight {
+  readonly controller: AbortController;
+  readonly promise: Promise<Uint8Array>;
+  waiters: number;
+  settled: boolean;
+}
+
+const coldSegmentFullCache = new Map<string, Uint8Array>();
+let coldSegmentFullCacheBytes = 0;
+const coldSegmentHeadCache = new Map<string, Uint8Array>();
+const segmentDecompressFlights = new Map<string, SegmentDecompressFlight>();
+
+function rememberColdSegmentFull(cacheKey: string, plain: Uint8Array): void {
+  if (plain.byteLength > COLD_SEGMENT_FULL_CACHE_MAX_BYTES) return;
+  const existing = coldSegmentFullCache.get(cacheKey);
+  if (existing !== undefined) {
+    coldSegmentFullCache.delete(cacheKey);
+    coldSegmentFullCacheBytes -= existing.byteLength;
+  }
+  coldSegmentFullCache.set(cacheKey, plain);
+  coldSegmentFullCacheBytes += plain.byteLength;
+  while (coldSegmentFullCacheBytes > COLD_SEGMENT_FULL_CACHE_MAX_BYTES) {
+    const oldest = coldSegmentFullCache.keys().next().value;
+    if (oldest === undefined || oldest === cacheKey) break;
+    const evicted = coldSegmentFullCache.get(oldest);
+    coldSegmentFullCache.delete(oldest);
+    if (evicted !== undefined) coldSegmentFullCacheBytes -= evicted.byteLength;
+  }
+}
+
+function rememberColdSegmentHead(cacheKey: string, plain: Uint8Array): void {
+  const headLen = Math.min(plain.byteLength, COLD_SEGMENT_HEAD_BYTES);
+  const headCopy = plain.slice(0, headLen);
+  coldSegmentHeadCache.delete(cacheKey);
+  coldSegmentHeadCache.set(cacheKey, headCopy);
+  while (coldSegmentHeadCache.size > COLD_SEGMENT_HEAD_CACHE_MAX_ENTRIES) {
+    const oldest = coldSegmentHeadCache.keys().next().value;
+    if (oldest === undefined || oldest === cacheKey) break;
+    coldSegmentHeadCache.delete(oldest);
+  }
+}
+
+function purgeColdSegmentCaches(storage: IFileSystemStorageService, scope: string, key: string): void {
+  const prefix = `${resourceId(storage, scope, key)}\0`;
+  for (const [cacheKey, plain] of coldSegmentFullCache) {
+    if (!cacheKey.startsWith(prefix)) continue;
+    coldSegmentFullCache.delete(cacheKey);
+    coldSegmentFullCacheBytes -= plain.byteLength;
+  }
+  for (const cacheKey of coldSegmentHeadCache.keys()) {
+    if (cacheKey.startsWith(prefix)) coldSegmentHeadCache.delete(cacheKey);
+  }
+}
 
 function resourceId(storage: IFileSystemStorageService, scope: string, key: string): string {
   const located = storage.pathFor(scope, key);
@@ -1649,6 +1707,7 @@ export async function discardColdUnlocked(
       await removeSparseMarker(located).catch(() => undefined);
     }
     await storage.delete(scope, coldManifestKey(key));
+    purgeColdSegmentCaches(storage, scope, key);
     const sealId = sealIdOf(bytes);
     if (sealId !== undefined) await waitUnpinned(storage, scope, key, sealId, options.signal);
     await removeSegments(storage, scope, key, listedSegmentKeys(bytes, key), sealId);
@@ -1921,6 +1980,7 @@ async function sealUnlocked(
       }
       options.signal?.throwIfAborted();
       await writeManifestAtomic(storage, scope, manifestKey, encodedManifest, options.signal);
+      purgeColdSegmentCaches(storage, scope, key);
       manifestPublished = true;
       if (clearedFullDenseOnNoReclaim && located !== undefined) {
         await removeSparseMarker(located).catch(() => undefined);
@@ -2072,10 +2132,14 @@ export async function logicalByteSize(
   return signal === undefined ? flight : abortable(flight, signal);
 }
 
-function slices(bytes: Uint8Array, start: number, end: number): Uint8Array[] {
+function slices(bytes: Uint8Array, start: number, end: number, chunkBytes?: number): Uint8Array[] {
+  const step = Math.max(YIELD_BYTES, chunkBytes ?? YIELD_BYTES);
+  if (end - start <= step) {
+    return end > start ? [bytes.subarray(start, end)] : [];
+  }
   const parts: Uint8Array[] = [];
-  for (let offset = start; offset < end; offset += YIELD_BYTES) {
-    parts.push(bytes.subarray(offset, Math.min(end, offset + YIELD_BYTES)));
+  for (let offset = start; offset < end; offset += step) {
+    parts.push(bytes.subarray(offset, Math.min(end, offset + step)));
   }
   return parts;
 }
@@ -2171,6 +2235,116 @@ interface PinnedSegmentCache {
   readonly set: (segmentKey: string, plain: Uint8Array) => void;
 }
 
+interface VerifiedDiskSegmentLookup {
+  readonly cacheKey: string;
+}
+
+async function statDiskSegmentForCache(
+  storage: IFileSystemStorageService,
+  scope: string,
+  key: string,
+  manifest: ColdManifest,
+  segment: ColdSegment,
+  expected: number,
+  signal?: AbortSignal,
+): Promise<VerifiedDiskSegmentLookup | undefined> {
+  if (storage.read !== FileStorageService.prototype.read) return undefined;
+  const segPath = storage.pathFor(scope, segment.key);
+  if (segPath === undefined || segPath.length === 0) return undefined;
+  signal?.throwIfAborted();
+  let info;
+  try {
+    info = await stat(segPath, { bigint: true });
+  } catch (error) {
+    if (isMissingPathError(error)) throw corrupted(scope, key, 'segment-missing', error);
+    throw toStorageIoError(error, { path: segPath, op: 'stat' });
+  }
+  signal?.throwIfAborted();
+  if (!info.isFile()) throw corrupted(scope, key, 'segment');
+  const sized = Number(info.size);
+  if (!Number.isSafeInteger(sized) || sized > compressedInputLimit(expected)) {
+    throw corrupted(scope, key, 'segment');
+  }
+  const cacheKey = `${resourceId(storage, scope, key)}\0${manifest.sealId}\0${segment.key}\0${manifest.codec}\0${segment.uncompressedSha256}\0${expected}\0${String(info.dev)}:${String(info.ino)}:${String(info.size)}:${String(info.mtimeNs)}:${String(info.ctimeNs)}`;
+  return { cacheKey };
+}
+
+async function loadVerifiedSegmentBytes(
+  storage: IFileSystemStorageService,
+  scope: string,
+  key: string,
+  manifest: ColdManifest,
+  segment: ColdSegment,
+  localEnd: number,
+  options: StorageReadOptions | undefined,
+  segmentCache: PinnedSegmentCache | undefined,
+  diskLookup: VerifiedDiskSegmentLookup | undefined,
+): Promise<Uint8Array> {
+  const signal = options?.signal;
+  signal?.throwIfAborted();
+  const handleHit = segmentCache?.get(segment.key);
+  if (handleHit !== undefined) return handleHit;
+  if (diskLookup === undefined) {
+    const { plain } = await readAndVerifySegment(storage, scope, key, manifest, segment, options);
+    segmentCache?.set(segment.key, plain);
+    return plain;
+  }
+  const { cacheKey } = diskLookup;
+  const fullHit = coldSegmentFullCache.get(cacheKey);
+  if (fullHit !== undefined) {
+    coldSegmentFullCache.delete(cacheKey);
+    coldSegmentFullCache.set(cacheKey, fullHit);
+    segmentCache?.set(segment.key, fullHit);
+    return fullHit;
+  }
+  if (segment.logicalStart === 0 && localEnd <= COLD_SEGMENT_HEAD_BYTES) {
+    const headHit = coldSegmentHeadCache.get(cacheKey);
+    if (headHit !== undefined && headHit.byteLength >= localEnd) {
+      coldSegmentHeadCache.delete(cacheKey);
+      coldSegmentHeadCache.set(cacheKey, headHit);
+      return headHit;
+    }
+  }
+  let flight = segmentDecompressFlights.get(cacheKey);
+  if (flight === undefined || flight.controller.signal.aborted) {
+    const controller = new AbortController();
+    let created!: SegmentDecompressFlight;
+    const promise = readAndVerifySegment(storage, scope, key, manifest, segment, { signal: controller.signal })
+      .then(({ plain }) => {
+        if (segment.logicalStart === 0) rememberColdSegmentHead(cacheKey, plain);
+        rememberColdSegmentFull(cacheKey, plain);
+        return plain;
+      })
+      .finally(() => {
+        created.settled = true;
+        if (segmentDecompressFlights.get(cacheKey) === created) {
+          segmentDecompressFlights.delete(cacheKey);
+        }
+      });
+    void promise.catch(() => undefined);
+    created = { controller, promise, waiters: 0, settled: false };
+    flight = created;
+    segmentDecompressFlights.set(cacheKey, flight);
+  }
+  const active = flight;
+  active.waiters += 1;
+  const onAbort = (): void => {
+    if (active.waiters <= 1 && !active.settled) active.controller.abort(signal?.reason);
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+  try {
+    const plain = signal === undefined ? await active.promise : await abortable(active.promise, signal);
+    segmentCache?.set(segment.key, plain);
+    return plain;
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    active.waiters -= 1;
+    if (active.waiters === 0 && !active.settled && signal?.aborted) {
+      active.controller.abort(signal.reason);
+    }
+  }
+}
+
 async function* readPinned(
   storage: IFileSystemStorageService,
   scope: string,
@@ -2179,6 +2353,8 @@ async function* readPinned(
   range: StorageReadRange | undefined,
   options: StorageReadOptions | undefined,
   segmentCache?: PinnedSegmentCache,
+  hotTailHandle?: FileHandle,
+  hotTailPath?: string,
 ): AsyncIterable<Uint8Array> {
   const size = await storage.size(scope, key);
   if (size === undefined || size < manifest.sealedCut) throw corrupted(scope, key, 'original-shrunk');
@@ -2190,28 +2366,44 @@ async function* readPinned(
   if (size === 0 || requestedEnd < start) return;
   const end = Math.min(requestedEnd, size - 1);
   const needed = manifest.segments.filter((segment) => segment.logicalStart <= end && segment.logicalEnd > start);
+  const diskLookups = new Map<string, VerifiedDiskSegmentLookup>();
   for (const segment of needed) {
     if (segmentCache?.get(segment.key) !== undefined) continue;
     const expected = segment.logicalEnd - segment.logicalStart;
     if (expected < 1 || expected > manifest.segmentBytes) throw corrupted(scope, key, 'segment');
+    const diskLookup = await statDiskSegmentForCache(storage, scope, key, manifest, segment, expected, options?.signal);
+    if (diskLookup !== undefined) {
+      diskLookups.set(segment.key, diskLookup);
+      continue;
+    }
     const sized = await storage.size(scope, segment.key);
     if (sized === undefined) throw corrupted(scope, key, 'segment-missing');
     if (sized > compressedInputLimit(expected)) throw corrupted(scope, key, 'segment');
   }
   for (const segment of needed) {
     options?.signal?.throwIfAborted();
-    let plain = segmentCache?.get(segment.key);
-    if (plain === undefined) {
-      ({ plain } = await readAndVerifySegment(storage, scope, key, manifest, segment, options));
-      segmentCache?.set(segment.key, plain);
-    }
     const localStart = Math.max(0, start - segment.logicalStart);
-    const localEnd = Math.min(plain.byteLength, end - segment.logicalStart + 1);
-    for (const part of slices(plain, localStart, localEnd)) yield part;
+    const localEnd = Math.min(segment.logicalEnd - segment.logicalStart, end - segment.logicalStart + 1);
+    const plain = await loadVerifiedSegmentBytes(
+      storage,
+      scope,
+      key,
+      manifest,
+      segment,
+      localEnd,
+      options,
+      segmentCache,
+      diskLookups.get(segment.key),
+    );
+    for (const part of slices(plain, localStart, localEnd, options?.chunkBytes)) yield part;
   }
   if (end >= manifest.sealedCut) {
     const hotStart = Math.max(start, manifest.sealedCut);
-    yield* storage.readStream(scope, key, { start: hotStart, end }, options);
+    if (hotTailHandle !== undefined && hotTailPath !== undefined) {
+      yield* readFromPinnedDenseHandle(hotTailHandle, hotTailPath, size, { start: hotStart, end }, options);
+    } else {
+      yield* storage.readStream(scope, key, { start: hotStart, end }, options);
+    }
   }
 }
 
@@ -2259,6 +2451,8 @@ export async function openPinnedLogicalRead(
   let size: number | undefined;
   let denseHandle: FileHandle | undefined;
   let densePath: string | undefined;
+  let hotTailHandle: FileHandle | undefined;
+  let hotTailPath: string | undefined;
   let pinnedGeneration = 'legacy';
   let release = (): void => {};
   try {
@@ -2273,7 +2467,22 @@ export async function openPinnedLogicalRead(
         signal?.throwIfAborted();
         if (manifest !== undefined) {
           if (size === undefined || size < manifest.sealedCut) throw corrupted(scope, key, 'original-shrunk');
-          release = await pinSeal(storage, scope, key, manifest.sealId);
+          const canOpenHotTail =
+            located !== undefined &&
+            size > manifest.sealedCut &&
+            storage.readStream === FileStorageService.prototype.readStream;
+          if (canOpenHotTail) {
+            hotTailHandle = await open(located, 'r');
+            hotTailPath = located;
+          }
+          const capturedHotHandle = hotTailHandle;
+          release = await pinSeal(
+            storage,
+            scope,
+            key,
+            manifest.sealId,
+            capturedHotHandle === undefined ? undefined : () => capturedHotHandle.close(),
+          );
         } else if (size !== undefined) {
           const canOpenDense = located !== undefined && storage.readStream === FileStorageService.prototype.readStream;
           [pinnedGeneration, denseHandle] = await Promise.all([
@@ -2300,14 +2509,30 @@ export async function openPinnedLogicalRead(
     if (denseHandle !== undefined) {
       await denseHandle.close().catch(() => undefined);
     }
+    if (hotTailHandle !== undefined) {
+      await hotTailHandle.close().catch(() => undefined);
+    }
     throw error;
   }
   let closed = false;
-  let cachedSegment: { readonly key: string; readonly plain: Uint8Array } | undefined;
+  const cachedSegments = new Map<string, Uint8Array>();
   const segmentCache: PinnedSegmentCache = {
-    get: (segmentKey) => (cachedSegment?.key === segmentKey ? cachedSegment.plain : undefined),
+    get: (segmentKey) => {
+      const hit = cachedSegments.get(segmentKey);
+      if (hit === undefined) return undefined;
+      cachedSegments.delete(segmentKey);
+      cachedSegments.set(segmentKey, hit);
+      return hit;
+    },
     set: (segmentKey, plain) => {
-      if (!closed) cachedSegment = { key: segmentKey, plain };
+      if (closed) return;
+      cachedSegments.delete(segmentKey);
+      cachedSegments.set(segmentKey, plain);
+      while (cachedSegments.size > PINNED_HANDLE_SEGMENT_CACHE_MAX_ENTRIES) {
+        const oldest = cachedSegments.keys().next().value;
+        if (oldest === undefined || oldest === segmentKey) break;
+        cachedSegments.delete(oldest);
+      }
     },
   };
   let scanPlan: PinnedLogicalScanPlan | undefined;
@@ -2358,7 +2583,7 @@ export async function openPinnedLogicalRead(
     scanPlan,
     read(range, options) {
       if (manifest !== undefined) {
-        return readPinned(storage, scope, key, manifest, range, options, segmentCache);
+        return readPinned(storage, scope, key, manifest, range, options, segmentCache, hotTailHandle, hotTailPath);
       }
       if (denseHandle !== undefined && densePath !== undefined) {
         return readFromPinnedDenseHandle(denseHandle, densePath, size ?? 0, range, options);
@@ -2368,7 +2593,7 @@ export async function openPinnedLogicalRead(
     close() {
       if (closed) return;
       closed = true;
-      cachedSegment = undefined;
+      cachedSegments.clear();
       release();
     },
   };
