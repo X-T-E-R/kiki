@@ -176,6 +176,7 @@ export class AgentContextMemoryService extends Disposable implements IAgentConte
         summaryOutputTokens: input.summaryOutputTokens,
         keptUserMessageCount: result.keptUserMessageCount,
         keptHeadUserMessageCount: result.keptHeadUserMessageCount,
+        appendedInjectionCount: result.appendedInjectionCount > 0 ? result.appendedInjectionCount : undefined,
         droppedCount: result.droppedCount,
         strategy: input.strategy,
         shapeVersion: input.shapeVersion,

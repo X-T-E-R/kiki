@@ -681,6 +681,47 @@ describe('google-genai trailing model turn', () => {
     expect(seen).toHaveLength(0);
     expect(history[1]?.content[0]).toMatchObject({ type: 'image_url' });
   });
+
+  it('includes Gemini thoughtsTokenCount in output usage across streamed and non-streamed responses', async () => {
+    installFetch(() => responseSse({
+      candidates: [{ content: { role: 'model', parts: [{ text: 'done' }] }, finishReason: 'STOP' }],
+      usageMetadata: {
+        promptTokenCount: 1200,
+        cachedContentTokenCount: 200,
+        candidatesTokenCount: 40,
+        thoughtsTokenCount: 900,
+        totalTokenCount: 2140,
+      },
+    }));
+    const streamedProvider = new GoogleGenAIChatProvider({ model: 'gemini-4-neon', apiKey: KEY, stream: true });
+    const streamedResult = await generate(streamedProvider, 'system', [], [user('hi')], undefined, { auth: { apiKey: KEY } });
+    expect(streamedResult.usage).toEqual({
+      inputOther: 1000,
+      output: 940,
+      inputCacheRead: 200,
+      inputCacheCreation: 0,
+    });
+
+    vi.unstubAllGlobals();
+    installFetch(() => new Response(JSON.stringify({
+      candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+      usageMetadata: {
+        promptTokenCount: 20,
+        cachedContentTokenCount: 0,
+        candidatesTokenCount: 4,
+        thoughtsTokenCount: 0,
+        totalTokenCount: 24,
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    const nonStreamProvider = new GoogleGenAIChatProvider({ model: 'gemini-4-neon', apiKey: KEY, stream: false });
+    const nonStreamResult = await generate(nonStreamProvider, 'system', [], [user('hi')], undefined, { auth: { apiKey: KEY } });
+    expect(nonStreamResult.usage).toEqual({
+      inputOther: 20,
+      output: 4,
+      inputCacheRead: 0,
+      inputCacheCreation: 0,
+    });
+  });
 });
 
 function expectLocalRefusal(error: unknown, tail: string, kinds: readonly string[]): void {

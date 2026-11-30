@@ -35,26 +35,73 @@ function buildSpawnOptions(options: HostProcessOptions, defaults: Readonly<Recor
   return spawnOptions;
 }
 
-function waitForSpawn(child: ChildProcess, signal?: AbortSignal): Promise<void> {
+function waitForSpawn(
+  child: ChildProcess,
+  mergeStderr: boolean,
+  detached: boolean,
+  signal?: AbortSignal,
+): Promise<IHostProcess> {
   if (signal?.aborted === true) {
+    child.on('error', () => undefined);
+    for (const stream of [child.stdin, child.stdout, child.stderr]) {
+      if (stream !== null) {
+        stream.on('error', () => undefined);
+        stream.destroy();
+      }
+    }
+    try { child.kill(); } catch { }
     return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
   }
   return new Promise((resolve, reject) => {
-    const cleanup = (): void => {
+    const streams = [child.stdin, child.stdout, child.stderr].filter(
+      (stream): stream is Readable | Writable => stream !== null,
+    );
+    let streamError: Error | undefined;
+    const onStreamError = (error: Error): void => {
+      streamError ??= error;
+    };
+    const releaseStreams = streams.map((stream) => {
+      const onClose = (): void => {
+        stream.off('error', onStreamError);
+      };
+      stream.on('error', onStreamError);
+      stream.once('close', onClose);
+      return (): void => {
+        stream.off('error', onStreamError);
+        stream.off('close', onClose);
+      };
+    });
+    const cleanupChild = (): void => {
       child.off('spawn', onSpawn);
       child.off('error', onError);
       signal?.removeEventListener('abort', onAbort);
     };
     const onSpawn = (): void => {
-      cleanup();
-      resolve();
+      try {
+        if (streamError !== undefined) throw streamError;
+        if (child.pid !== undefined) {
+          try {
+            setPriority(child.pid, osConstants.priority.PRIORITY_NORMAL);
+          } catch {
+          }
+        }
+        const proc = new HostProcess(child, mergeStderr, detached);
+        cleanupChild();
+        for (const release of releaseStreams) release();
+        resolve(proc);
+      } catch (error) {
+        onError(error as Error);
+      }
     };
     const onError = (err: Error): void => {
-      cleanup();
+      cleanupChild();
+      for (const stream of streams) stream.destroy();
       reject(err);
     };
     const onAbort = (): void => {
-      cleanup();
+      cleanupChild();
+      child.once('error', () => undefined);
+      for (const stream of streams) stream.destroy();
       try { child.kill(); } catch { }
       reject(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
     };
@@ -268,19 +315,9 @@ export class HostProcessService implements IHostProcessService {
       } finally { this.pendingTrees.delete(pending); }
     }
     const child = spawn(launch.command, launch.args as string[], spawnOptions);
-    if (child.pid !== undefined) {
-      try {
-        setPriority(child.pid, osConstants.priority.PRIORITY_NORMAL);
-      } catch {
-      }
-    }
-    const processHandle = new HostProcess(child, options.mergeStderr ?? false, spawnOptions.detached === true);
-    const observedExit = processHandle.wait().catch(() => undefined);
     try {
-      await waitForSpawn(child, options.signal);
+      return await waitForSpawn(child, options.mergeStderr ?? false, spawnOptions.detached === true, options.signal);
     } catch (error) {
-      await observedExit;
-      processHandle.dispose();
       const err = error as NodeJS.ErrnoException;
       throw new HostProcessError(
         HostProcessErrorCode.SpawnFailed,
@@ -291,6 +328,5 @@ export class HostProcessService implements IHostProcessService {
         },
       );
     }
-    return processHandle;
   }
 }

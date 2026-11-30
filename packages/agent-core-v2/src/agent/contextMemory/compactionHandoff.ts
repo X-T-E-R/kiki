@@ -45,6 +45,7 @@ export interface ContextCompactionShapeInput {
   readonly requestOverheadTokens?: number;
   readonly keptUserMessageCount?: number;
   readonly keptHeadUserMessageCount?: number;
+  readonly appendedInjectionCount?: number;
   readonly droppedCount?: number;
   readonly legacyTail?: boolean;
   readonly userBudget?: { readonly max: number; readonly head: number };
@@ -58,6 +59,7 @@ export interface ContextCompactionShape {
   readonly tokensAfter: number;
   readonly keptUserMessageCount: number;
   readonly keptHeadUserMessageCount?: number;
+  readonly appendedInjectionCount: number;
   readonly droppedCount?: number;
   readonly messages: readonly ContextMessage[];
 }
@@ -82,6 +84,7 @@ export function buildContextCompactionShape(
       tokensBefore: input.tokensBefore,
       tokensAfter: input.tokensAfter ?? estimate.messages(messages),
       keptUserMessageCount: 0,
+      appendedInjectionCount: 0,
       droppedCount: input.droppedCount,
       messages,
     };
@@ -89,9 +92,23 @@ export function buildContextCompactionShape(
 
   const media = selectCompactionMedia(history, COMPACT_CARRIED_MEDIA_MAX_TOKENS, estimate);
   const compactedHistory = media.messages.slice(0, input.compactedCount);
-  const tail = media.messages
-    .slice(input.compactedCount)
-    .filter((message) => message.origin?.kind !== 'injection');
+  const rawTail = media.messages.slice(input.compactedCount);
+  const requestedAppendedInjections = Math.max(0, input.appendedInjectionCount ?? 0);
+  let tail: ContextMessage[];
+  let appendedInjectionCount = 0;
+  if (requestedAppendedInjections === 0) {
+    tail = rawTail.filter((message) => message.origin?.kind !== 'injection');
+  } else {
+    const injectionIndices: number[] = [];
+    for (let i = 0; i < rawTail.length; i++) {
+      if (rawTail[i]!.origin?.kind === 'injection') injectionIndices.push(i);
+    }
+    const keptIndices = new Set(injectionIndices.slice(-requestedAppendedInjections));
+    appendedInjectionCount = keptIndices.size;
+    tail = rawTail.filter(
+      (message, index) => message.origin?.kind !== 'injection' || keptIndices.has(index),
+    );
+  }
   const indexedHistory = compactedHistory.map((message, compactionPosition) => ({ ...message, compactionPosition }));
   const selection = selectCompactionUserMessages(
     collectCompactableUserMessages(indexedHistory),
@@ -126,6 +143,7 @@ export function buildContextCompactionShape(
     tokensAfter,
     keptUserMessageCount,
     keptHeadUserMessageCount,
+    appendedInjectionCount,
     droppedCount: input.droppedCount,
     messages,
   };
@@ -498,9 +516,9 @@ function truncateTextToTokensFromEnd(text: string, maxTokens: number): string {
   let start = text.length;
   for (let i = text.length - 1; i >= 0; i--) {
     let isAscii = false;
-    const code = text.charCodeAt(i);
+    const code = text.codePointAt(i);
     if (code >= 0xdc00 && code <= 0xdfff && i > 0) {
-      const high = text.charCodeAt(i - 1);
+      const high = text.codePointAt(i - 1);
       if (high >= 0xd800 && high <= 0xdbff) {
         i--;
       }

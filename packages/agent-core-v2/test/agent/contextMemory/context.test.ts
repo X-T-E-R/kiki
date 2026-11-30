@@ -943,6 +943,62 @@ describe('Agent context', () => {
       expect(shape.messages[1]?.origin?.kind).toBe('compaction_summary');
     });
 
+    it('keeps mid-compaction appended injections while dropping earlier injections', () => {
+      const history = [
+        userMessage('u1'),
+        userMessage('old reminder', { kind: 'injection', variant: 'host' }),
+        {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'a1' }],
+          toolCalls: [],
+        } as ContextMessage,
+        userMessage('stale tail reminder', { kind: 'injection', variant: 'host' }),
+        userMessage('new reminder', { kind: 'injection', variant: 'tool_update_pending' }),
+        userMessage('new user'),
+      ];
+
+      const shape = buildContextCompactionShape(history, {
+        summary: 'summary',
+        compactedCount: 3,
+        appendedInjectionCount: 1,
+        tokensBefore: 0,
+      });
+
+      expect(shape.messages.map(textOf)).toEqual([
+        'u1',
+        'summary',
+        'new reminder',
+        'new user',
+      ]);
+      expect(shape.messages[2]).toBe(history[4]);
+      expect(shape.appendedInjectionCount).toBe(1);
+    });
+
+    it('counts mid-compaction appended injections into tokensAfter', () => {
+      const base = [userMessage('u1'), {
+        role: 'assistant',
+        content: [{ type: 'text', text: 'a1' }],
+        toolCalls: [],
+      } as ContextMessage];
+      const appended = userMessage('new reminder', { kind: 'injection', variant: 'host' });
+
+      const without = buildContextCompactionShape(base, {
+        summary: 'summary',
+        compactedCount: 2,
+        tokensBefore: 0,
+      });
+      const withInjection = buildContextCompactionShape([...base, appended], {
+        summary: 'summary',
+        compactedCount: 2,
+        appendedInjectionCount: 1,
+        tokensBefore: 0,
+      });
+
+      expect(withInjection.tokensAfter).toBe(
+        without.tokensAfter + estimateTokensForMessages([appended]),
+      );
+    });
+
     it('prefers the measured summary output tokens over the text estimate', () => {
       const history = [userMessage('u1'), {
         role: 'assistant',
@@ -1224,7 +1280,7 @@ describe('Agent context', () => {
     const ids = (messages: readonly ContextMessage[]) => messages.flatMap(message => message.content.flatMap(part => part.type === 'image_url' ? [part.imageUrl.id] : [])).sort();
     const before = ids(history);
     const shape = buildContextCompactionShape(history, { summary: 'New handoff', compactedCount: 5, tokensBefore: 100_000 });
-    const expected = [...media('user', 4), ...media('tail', 12).slice(7), ...media('pending', 2)].map(part => part.imageUrl.id).sort();
+    const expected = [...media('user', 4), ...media('tail', 12).slice(7), ...media('pending', 2)].map(part => part.imageUrl.id).toSorted();
     expect(ids(shape.messages)).toEqual(expected);
     expect(shape.messages.find(message => message.toolCallId === 'recent')?.content).toHaveLength(6);
     expect(shape.messages.map(textOf).join('\n')).toContain('Keep this instruction');

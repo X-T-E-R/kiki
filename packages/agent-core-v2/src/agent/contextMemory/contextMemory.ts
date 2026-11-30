@@ -26,6 +26,7 @@ export interface ContextCompactionInput {
   readonly requestOverheadTokens?: number;
   readonly keptUserMessageCount?: number;
   readonly keptHeadUserMessageCount?: number;
+  readonly appendedInjectionCount?: number;
   readonly droppedCount?: number;
   readonly strategy?: 'summarize' | 'relay';
   readonly shapeVersion?: number;
@@ -41,6 +42,7 @@ export interface ContextCompactionResult {
   tokensAfter: number;
   keptUserMessageCount: number;
   keptHeadUserMessageCount?: number;
+  appendedInjectionCount?: number;
   droppedCount?: number;
   strategy?: 'summarize' | 'relay';
   shapeVersion?: number;

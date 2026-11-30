@@ -31,7 +31,7 @@ import { ExecutorHintDelivery } from '#/agent/execution/externalExecutorOps';
 import { IAgentFullCompactionService } from '#/agent/fullCompaction/fullCompaction';
 import { IAgentLoopService, TurnPersistenceError, type EnqueueReceipt, type Turn, type TurnResult } from '#/agent/loop/loop';
 import { IAgentLLMRequesterService } from '#/agent/llmRequester/llmRequester';
-import { TurnPrompt, TurnSteer } from '#/agent/loop/turnOps';
+import { TurnEnded, TurnPrompt, TurnSteer } from '#/agent/loop/turnOps';
 import { IAgentStateService } from '#/agent/state/agentState';
 import { IAgentSystemReminderService } from '#/agent/systemReminder/systemReminder';
 import { IAgentTaskService, type AgentTaskInfo } from '#/agent/task/task';
@@ -853,6 +853,7 @@ export class AgentPromptService implements IAgentPromptService {
   } | undefined;
   private readonly promptIds = new KeyReservationRegistry<string>();
   private readonly steeringPromptIds = new Set<string>();
+  private readonly steerHookControllers = new Map<string, AbortController>();
   private readonly recoveryPendingIds = new Set<string>();
   private steering = 0;
   private waitingForLoop = false;
@@ -876,7 +877,7 @@ export class AgentPromptService implements IAgentPromptService {
     @IAgentToolPolicyService private readonly toolPolicy: IAgentToolPolicyService,
     @IEventDispatcher private readonly dispatcher: IEventDispatcher,
     @IAgentStateService private readonly states: IAgentStateService,
-    @IEventBus eventBus: IEventBus,
+    @IEventBus private readonly eventBus: IEventBus,
     @ITelemetryService private readonly telemetry: ITelemetryService,
     @ISessionMetadata private readonly metadata: ISessionMetadata,
     @IEventService private readonly eventService: IEventService,
@@ -2615,7 +2616,35 @@ export class AgentPromptService implements IAgentPromptService {
         content: this.repairKnownTruncatedImages(item.id, item.message.content) }));
       const rerouted = mergeSteerMessages(batch);
       const hookMessages: ContextMessage[] = [];
-      const blocked = await this.blockedByHook(rerouted, true, message => hookMessages.push(message), batch.map(item => item.message), selected[0]?.id, selected[0]?.userMessageId);
+      const steerController = new AbortController();
+      for (const item of selected) this.steerHookControllers.set(item.id, steerController);
+      const stopOnTurnEnd = this.eventBus.subscribe(TurnEnded, (event) => {
+        if (event.turnId === targetTurnId) steerController.abort(userCancellationReason());
+      });
+      let blocked: boolean;
+      try {
+        blocked = await this.blockedByHook(
+          rerouted,
+          true,
+          message => hookMessages.push(message),
+          batch.map(item => item.message),
+          selected[0]?.id,
+          selected[0]?.userMessageId,
+          steerController.signal,
+        );
+      } catch (error) {
+        if (steerController.signal.aborted) {
+          throw new Error2(ErrorCodes.PROMPT_NOT_FOUND, 'one or more prompts are no longer pending');
+        }
+        throw error;
+      } finally {
+        void stopOnTurnEnd.dispose();
+        for (const item of selected) {
+          if (this.steerHookControllers.get(item.id) === steerController) {
+            this.steerHookControllers.delete(item.id);
+          }
+        }
+      }
       if (selected.some((item) => !this.pending.includes(item)) || this.active !== activeAtEntry || this.loop.status().activeTurnId !== targetTurnId) throw new Error2(ErrorCodes.PROMPT_NOT_FOUND, 'one or more prompts are no longer pending');
       if (blocked) {
         const blockError = extractHookBlockError(hookMessages);
@@ -2676,7 +2705,7 @@ export class AgentPromptService implements IAgentPromptService {
         return selected.map((item) => item.handle);
       }
       if (turn === undefined || turn.id !== targetTurnId || this.active !== activeAtEntry) {
-        for (const { item, index } of removed.reverse()) {
+        for (const { item, index } of removed.toReversed()) {
           if (this.steeringFlights.get(item.id)?.reason !== undefined) this.cancelUnlaunched(item, true);
           else this.pending.splice(index, 0, item);
         }
@@ -2930,6 +2959,7 @@ export class AgentPromptService implements IAgentPromptService {
   }
 
   private cancelUnlaunched(item: Record, beforeStart: boolean): void {
+    this.steerHookControllers.get(item.id)?.abort(userCancellationReason());
     this.releaseRecordWorkAdmission(item);
     this.immediatePromptIds.delete(item.id);
     this.pendingLaunchSteerIds.delete(item.id);
@@ -2984,6 +3014,7 @@ export class AgentPromptService implements IAgentPromptService {
       active.completionDeferred.resolve({ promptId: active.id, result: undefined, state: 'cancelled' });
     }
     for (const controller of this.promptSwitchControllers.values()) controller.abort(reason);
+    for (const controller of this.steerHookControllers.values()) controller.abort(reason);
     const switchFlight = this.switchFlight;
     switchFlight?.controller.abort(reason);
     this.releaseEditHold();
@@ -3018,7 +3049,7 @@ export class AgentPromptService implements IAgentPromptService {
       await active.turn.result;
     }
     await this.recoveryFlight;
-    await Promise.allSettled([...this.pendingAbortCommits]);
+    await Promise.allSettled(this.pendingAbortCommits);
   }
 
   inject(message: ContextMessage, options?: PromptInjectOptions): Promise<Turn | undefined> {
@@ -3332,7 +3363,7 @@ export class AgentPromptService implements IAgentPromptService {
       }
       const hookMessages: ContextMessage[] = [];
       const blocked = await this.timePhase(item.id, 'prompt_launch_hooks', () =>
-        this.blockedByHook(message, false, message => hookMessages.push(message), batch.map(item => item.message), item.id, item.userMessageId));
+        this.blockedByHook(message, false, message => hookMessages.push(message), batch.map(item => item.message), item.id, item.userMessageId, controller.signal));
       controller.signal.throwIfAborted();
       if (selected.slice(1).some(candidate => !this.pending.includes(candidate))) {
         this.pending.splice(Math.min(candidateIndex, this.pending.length), 0, item);
@@ -3699,8 +3730,8 @@ export class AgentPromptService implements IAgentPromptService {
     await materializePromptDaemonRefs(message.content, { files, mediaStore });
   }
 
-  private async blockedByHook(promptMessage: ContextMessage, isSteer: boolean, appendMessage?: (message: ContextMessage) => void, messages?: readonly ContextMessage[], promptId?: string, userMessageId?: string): Promise<boolean> {
-    const ctx = { promptId, userMessageId, promptMessage, messages, isSteer, appendMessage, block: false }; await this.hooks.onBeforeSubmitPrompt.run(ctx); return ctx.block;
+  private async blockedByHook(promptMessage: ContextMessage, isSteer: boolean, appendMessage?: (message: ContextMessage) => void, messages?: readonly ContextMessage[], promptId?: string, userMessageId?: string, signal?: AbortSignal): Promise<boolean> {
+    const ctx: PromptSubmitContext = { promptId, userMessageId, promptMessage, messages, isSteer, appendMessage, signal, block: false }; await this.hooks.onBeforeSubmitPrompt.run(ctx); return ctx.block;
   }
   private get fullCompaction(): IAgentFullCompactionService {
     if (this.fullCompactionService === undefined) {

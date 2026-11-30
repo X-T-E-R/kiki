@@ -32,7 +32,6 @@ import {
   foldLoopEvent,
   foldLoopEventSilent,
   resetFold,
-  type LoopRecordedEvent,
 } from './loopEventFold';
 import type { ContextMessage } from './types';
 
@@ -215,6 +214,7 @@ export function readContextCompactionShapeInput(
     summaryOutputTokens: readOptionalNumber(fields, 'summaryOutputTokens'),
     keptUserMessageCount,
     keptHeadUserMessageCount: readOptionalNumber(fields, 'keptHeadUserMessageCount'),
+    appendedInjectionCount: readOptionalNumber(fields, 'appendedInjectionCount'),
     droppedCount: readOptionalNumber(fields, 'droppedCount'),
     userBudget: fields['userBudget'] as { max: number; head: number } | undefined,
     legacyTail: readOptionalBoolean(fields, 'legacyTail') ?? keptUserMessageCount === undefined,

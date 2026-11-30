@@ -228,6 +228,67 @@ describe('FullCompaction', () => {
     } finally { await ctx.dispose(); }
   });
 
+  it.each([
+    {
+      label: 'discarded think blocks with thinking enabled',
+      thinkingLevel: 'high' as const,
+      expectedEffort: 'high',
+      parts: [{ type: 'think' as const, think: 'Extended reasoning discarded from the compacted context.' }, { type: 'text' as const, text: 'Concise summary.' }],
+    },
+    {
+      label: 'hidden reasoning output tokens when thinking is enabled without think blocks',
+      thinkingLevel: 'high' as const,
+      expectedEffort: 'high',
+      parts: [{ type: 'text' as const, text: 'Concise summary.' }],
+    },
+    {
+      label: 'discarded think blocks even when thinking level is off',
+      thinkingLevel: 'off' as const,
+      expectedEffort: 'off',
+      parts: [{ type: 'think' as const, think: 'Unsolicited gateway reasoning block.' }, { type: 'text' as const, text: 'Concise summary.' }],
+    },
+  ])('excludes reasoning output tokens from tokensAfter ($label)', async ({ thinkingLevel, expectedEffort, parts }) => {
+    const telemetry: TelemetryRecord[] = [];
+    const ctx = testAgent({
+      telemetry: recordingTelemetry(telemetry),
+      generate: async () => ({
+        ...textResult('Concise summary.'),
+        message: { role: 'assistant', content: parts, toolCalls: [] },
+        usage: { inputOther: 50_000, output: 8_000, inputCacheRead: 0, inputCacheCreation: 0 },
+      }),
+    });
+    try {
+      ctx.configure({ provider: CATALOGUED_PROVIDER, modelCapabilities: CATALOGUED_MODEL_CAPABILITIES });
+      await ctx.ready;
+      ctx.get(IAgentProfileService).update({ thinkingLevel });
+      ctx.appendExchange(1, 'old user one', 'old assistant one', 20_000);
+      ctx.appendExchange(2, 'recent user two', 'recent assistant two', 50_000);
+      const apply = vi.spyOn(ctx.context, 'applyCompaction');
+
+      expect(await beginSummarize(ctx)).toBe(true);
+      const result = await ctx.get(IAgentFullCompactionService).compacting!.promise;
+
+      const committed = apply.mock.calls[0]![0];
+      expect(committed.summaryOutputTokens).toBeUndefined();
+      expect(committed.summaryAddedTokens).toBeUndefined();
+      const messages = ctx.context.get();
+      const summary = messages.find((message) => message.origin?.kind === 'compaction_summary')!;
+      const tokens = ctx.get(IAgentTokenCountingService);
+      const finalText = summary.content.flatMap((part) => part.type === 'text' ? [part.text] : []).join('');
+      const expectedTokensAfter = committed.requestOverheadTokens! + tokens.estimateText(finalText) + tokens.estimateMessages(messages.filter((message) => message !== summary));
+      expect(result.tokensAfter).toBe(expectedTokensAfter);
+      expect(tokens.get().size).toBe(expectedTokensAfter);
+      expect(telemetry.find((record) => record.event === 'compaction_finished')?.properties).toMatchObject({
+        tokens_after: expectedTokensAfter,
+        output_tokens: 8_000,
+        thinking_effort: expectedEffort,
+      });
+      await ctx.expectResumeMatches();
+    } finally {
+      await ctx.dispose();
+    }
+  });
+
   it.each(['relay', 'summarize'] as const)('keeps a committed %s result when cancelled during system prompt refresh', async (strategy) => {
     const refreshing = deferred<void>();
     const release = deferred<void>();
@@ -2336,12 +2397,51 @@ describe('FullCompaction', () => {
     await ctx.expectResumeMatches();
   }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
 
-  it('cancels when a droppable user-role tail is appended during the summary request', async () => {
+  it('keeps an injection appended during the summary request', async () => {
     let ctx!: TestAgentContext;
     const generate: GenerateFn = async () => {
       ctx.appendSystemReminder('RACE-NOTIFY-OUTPUT', {
         kind: 'injection',
         variant: 'race-notification',
+      });
+      return textResult('Compacted summary.');
+    };
+    ctx = testAgent({ generate });
+    ctx.configure({
+      provider: CATALOGUED_PROVIDER,
+      modelCapabilities: CATALOGUED_MODEL_CAPABILITIES,
+      tools: SNAPSHOT_VISIBLE_TOOLS,
+    });
+    ctx.appendExchange(1, 'old user one', 'old assistant one', 20);
+    const completed = ctx.once('compaction.completed');
+
+    await beginSummarize(ctx, {});
+    await completed;
+
+    const events = ctx.newEvents();
+    expect(countEvents(events, 'full_compaction.complete')).toBe(1);
+    expect(countEvents(events, 'full_compaction.cancel')).toBe(0);
+    expect(ctx.context.get().at(-1)?.origin).toEqual({
+      kind: 'injection',
+      variant: 'race-notification',
+    });
+    expect(ctx.compactHistory().map((entry) => entry.text).join('\n')).toContain(
+      'Compacted summary.',
+    );
+    expect(ctx.compactHistory().map((entry) => entry.text).join('\n')).toContain(
+      'RACE-NOTIFY-OUTPUT',
+    );
+    await ctx.expectResumeMatches();
+  }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
+
+  it('still cancels when a non-injection droppable tail is appended during the summary request', async () => {
+    let ctx!: TestAgentContext;
+    const generate: GenerateFn = async () => {
+      ctx.context.append({
+        role: 'user',
+        content: [{ type: 'text', text: 'HOOK-BLOCK-TAIL' }],
+        toolCalls: [],
+        origin: { kind: 'hook_result', event: 'UserPromptSubmit' },
       });
       return textResult('Stale compacted summary.');
     };
@@ -2358,7 +2458,7 @@ describe('FullCompaction', () => {
     await cancelled;
 
     expect(ctx.compactHistory().map((entry) => entry.text).join('\n')).toContain(
-      'RACE-NOTIFY-OUTPUT',
+      'HOOK-BLOCK-TAIL',
     );
     expect(countEvents(ctx.newEvents(), 'full_compaction.complete')).toBe(0);
     await ctx.expectResumeMatches();

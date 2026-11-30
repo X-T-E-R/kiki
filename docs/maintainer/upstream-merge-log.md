@@ -6,6 +6,68 @@ Record every accepted, adapted, deferred, rejected, or already-covered upstream 
 
 ---
 
+## 2026-12-01 — Upstream review sweep (`upstream/main` `e88ccccfd8`, 747 commits since `2026-09-15`)
+
+Local baseline: `d99a7c0498` (`0.7.0`); ported on branch `fix/070-upstream-batch0-ports`. Window: `2026-10-24` → `e88ccccfd8` (565 non-merge commits) + gap back-check `2026-09-15` → `2026-10-23` (182 non-merge commits).
+
+### Disposition: `adopt` / `adapt` (Batch 0 — landed in `0.7.0`)
+
+| Date | Upstream commit | Disposition | Local HEAD | Notes |
+| --- | --- | --- | --- | --- |
+| 2026-12-01 | [f56a260fee](https://github.com/MoonshotAI/kimi-code/commit/f56a260fee) #5334 | adapt | `fix/070-upstream-batch0-ports` | `google-genai.ts` `_extractUsage` 将 `thoughtsTokenCount` 计入 `output`，避免 Gemini 2.5/3/4 思考 token 在用量与计费统计中漏算。补流式/非流式回归。 |
+| 2026-12-01 | [c5d039d2ae](https://github.com/MoonshotAI/kimi-code/commit/c5d039d2ae) #5639 (core half) | adapt | `fix/070-upstream-batch0-ports` | `fullCompactionService.ts` 在 `thinkingEffort !== 'off'` 或响应含 `think` 分片时置空 `summaryOutputTokens`（与 `summaryAddedTokens`），回落到摘要文本估算，避免压缩思考 token 虚高 `tokensAfter`（telemetry 仍保留原始 `output_tokens`）。同步覆盖 `summarizeHistoryWithGuard`。 |
+| 2026-12-01 | [63338e9d06](https://github.com/MoonshotAI/kimi-code/commit/63338e9d06) #5244 | adapt | `fix/070-upstream-batch0-ports` | `PromptSubmitContext` 增加 `signal?: AbortSignal`，`promptService.ts` 在 launch 与 steer 路径传入对应中止信号并在取消/轮次结束/drain 时中止；`agentExternalHooksService.ts` 消费 `ctx.signal`，防止已取消轮次的 `UserPromptSubmit` hook 泄漏 block 到下一轮。 |
+| 2026-12-01 | [0235ca0c06](https://github.com/MoonshotAI/kimi-code/commit/0235ca0c06) #5532 (`fsService` half) | adapt | `fix/070-upstream-batch0-ports` | `workspaceFs/fsService.ts` 的 `suggestWithRg` 与 `grepWithRg` 在 `spawn` 失败时通过 `.catch` 释放 runtime lease，避免永久泄漏阻塞 workspace 回收（`gitService.ts:178` 既有覆盖）。 |
+| 2026-12-01 | [98c1cfbfbd](https://github.com/MoonshotAI/kimi-code/commit/98c1cfbfbd) #4431 | adopt | `fix/070-upstream-batch0-ports` | `mcpCore/oauth/callback-server.ts` 响应显式设置 `connection: close` 并追踪销毁空闲 `unusedSockets`，消除 Chromium 预连接导致 `server.close()` 挂死。 |
+| 2026-12-01 | [b53e7a8b5b](https://github.com/MoonshotAI/kimi-code/commit/b53e7a8b5b) #5239 | adapt | `fix/070-upstream-batch0-ports` | `bashTool.ts` `backgroundStartedResult` 复用 `sliceUtf16(..., 0, DEFAULT_TOOL_RESULT_MAX_CHARS)` 截断 detach 时的 `foreground_output` 并附 `TaskOutput` 指针（禁用 task 工具时改为自动通知提示），防止噪声命令撑爆上下文。 |
+| 2026-12-01 | [8985b71d7a](https://github.com/MoonshotAI/kimi-code/commit/8985b71d7a) #4644 | adapt | `fix/070-upstream-batch0-ports` | 复用 `@kiki/kaos` `decodeTextWithErrors(..., ignoreBOM)`，沿 `IHostFileSystem.readText` / `HostFileSystem` / `SshHostFileSystem` 贯通 `preserveBOM?: boolean`，`FileEditService.edit()` 传入 `preserveBOM: true`，保住 Windows `.ps1`/`.cs`/`.csv` 等文件 UTF-8 BOM。 |
+| 2026-12-01 | [4ac656c502](https://github.com/MoonshotAI/kimi-code/commit/4ac656c502) #4822 | adapt | `fix/070-upstream-batch0-ports` | `fullCompactionService.ts` `historySafeToCompact` 允许压缩期间追加的 `origin.kind === 'injection'`，并通过 `appendedInjectionCount` 在 `compactionHandoff` / `contextEvents` / `contextOps` / `contextTranscript` 保留压缩后新增提醒并计入 `tokensAfter`，同时保留 Kiki 既有的未压缩尾部旧 injection 丢弃语义。 |
+| 2026-12-01 | [41b7acceb3](https://github.com/MoonshotAI/kimi-code/commit/41b7acceb3) #4825 | adapt | `fix/070-upstream-batch0-ports` | `globTool.ts` 在 Windows `searchRoot.length >= 260` 时向上钳制 `rg` `cwd` 并为 `--glob` 补转义相对前缀（保留 `--max-depth` 与 `--glob-case-insensitive`）；`hostProcessService.ts` 在 `waitForSpawn` 内托管启动管道错误直至关闭，防长路径/失败 spawn 触发未捕获 pipe error。 |
+
+### Queued in parallel branches (out of this slice's write boundary)
+
+| Upstream | Disposition | Notes |
+| --- | --- | --- |
+| #5685 (`fd1e8dfd15`) | queued (desktop runtime branch) | `apps/kiki-desktop/package.json` `build.mac.extendInfo` 补充 `NSLocalNetworkUsageDescription` 与 Desktop/Documents/Downloads TCC 描述，归并行桌面运行时分支落地。 |
+| #4777 (`b9c18978ac`) | defer (`kap-server` slice) | 从 `kap-server` HTTP 错误信封剥离 `err.stack`（`packages/kap-server` 属独立切片，落地前需核对本地集成测试断言）。 |
+
+### Disposition: `defer` (Batch 1 — `0.7.1`)
+
+| Upstream | Notes |
+| --- | --- |
+| #5659 (`d0a3bbe172`) + #5268 (`3a43c683de`) | Prompt-cache-preserving tool call resume order (`callIndex`) 与原始参数字节 (`argsRaw`)。 |
+| #5101/#5234 (`9492766742`) + #5231 (`29953c86bb`) | 流结束时校验并重试非法 tool call JSON 参数。 |
+| #5454 (`5b4fa96cb8`) + #4883 (`638c6ffe03`) | 自动压缩竞态收敛与基于实测 usage 锚定的 token 计数。 |
+| #5730 (`d4f14dda08`) + #5592 (`10cbda8cc3`) + #5438 (`523bc8f747`) + #5302 (`9f04403761`) | 压缩后动态工具目录合并与 `unload_tools` 替换序卫生。 |
+| #5301 (`afa8ef65ee`) + #4413 (`8dabf4a10e`) + #4767 (`97637e54a0`) | 远端上传媒体 400 失效重传恢复与 MCP 返回图片上传复用。 |
+| #5509 (`df01263496`) | 外部 `PreToolUse`/`PostToolUse` hook 上下文注入与工具 I/O 改写。 |
+| #5253 (`c0e9faf0bd`) | 基于 `@kiki/tree-sitter-bash` 的静态只读 Bash 命令自动放行（仅改善 `manual`/`auto`，保留 `yolo` 不受限）。 |
+| #5720 (`02aedb3d4e`, desktop wake half) | Electron `powerMonitor` `resume`/`unlock-screen` 触发 SSH/远端连接主动探活重连与 `host_not_found` 退避重试。 |
+| #5643 (`31b168d300`) | 可编辑 provider `display_name` 与不可变 key。 |
+| #5433 (`357a3118c5`) + #4283 (`4be3f0b741`) + #4643 (`42cb675304`) | MCP 启动 2s 等待上限、瞬断自动重连与 OAuth waiter 取消隔离。 |
+| #5573 (`abde108ee3`) + #4770 (`823c159a38`) + #4766 (`adc46cc072`) | 多根 workspace 项目 skills 发现与 resume 后监控。 |
+| #5333 (`a731006e02`) / #5646 (`9304e3b26d`) + #5292 (`8286e8f626`) / #4895 (`88e3c20739`) + #5056 (`b37c9bb857`) | Beta vs Experimental 标志分层、活跃会话迁移至 Git worktree、Bedrock 与 Vertex AI ADC。 |
+| #4541/#5357/#5446/#5447/#5547/#5586/#5455 | `packages/acp-server` 缺陷打包修复。 |
+| #5590/#5594/#5588/#5466/#3851 | TUI 全屏鼠标、`Ctrl+F` 搜索与 Mermaid 图（仅按需语义移植到 `DaemonTUI`）。 |
+
+### Disposition: `covered` (verified against local Kiki code)
+
+#5754 (`e88ccccfd8`, `AgentTaskService.reconcile` 读单条 `agents[agentId]` 元数据，不扫全量 wire)、#5505 (`d98f858e15`, `fileLock.ts` 已校验 `processStartedAt` + `queryWin32ProcessCreationFileTime`)、#5250 (`e9538e3704`, `Scope.dispose()` 已返回异步 teardown Promise 并在 server close await)、#5494 (`e30834aab1`, `metadata.drain()` 先 await `this.ready`)、#5377 (`87011ba460`, `google-genai.ts` 已透传 `abortSignal` 且逐块提取 `usageMetadata`)、#4208/#4230 (`20b59915bb`/`b2603264ec`, Gemini 4 `thinkingLevel`)、#5576 (`cad77bfb10`, `workspaceRootKey`)、#4868 (`68b849c90d`, `timeoutMs > 0`)、#4365 (`eb1205c402`, `sliceUtf16`)、#4183 (`c15638b0a1`, video uploader `signal`)、#3846 (`31f1b6824d`, MCP 401→`needs-auth`)、#5342 (`4f4dde7b8f`, `ToolListChangedNotificationSchema`)、#3887 (`e3f48a225b`, `TASKKILL_TIMEOUT_MS`)、#4791 (`4d44cc6ee6`, `windowsCommandLine.ts`)、#4800/#4563 (`4b4cf3a9de`/`1eb3c537eb`, RFC 5987 `contentDisposition.ts`)、#4434/#5185 (`f47400a418`/`89d92177cf`, `securityHeaders.ts` CSP)、#4486 (`180b7f81e7`, `AppendLogStore` committed-boundary 恢复)、#5620 (`2c5ce9af45`, `WorkspacePathIndex` 共享递归 watcher)、#5532 `gitService` half (`gitService.ts:178`)、#4773 (`881e61b407`, Kiki 明确保留 queued manual compaction 契约)、#4410 (`a9dc3a9af4`)、#4242 (`c1459a6184`, `agentHookDirectories`)。
+
+### Disposition: `reject`
+
+| Category | Representative PRs / SHAs | Notes |
+| --- | --- | --- |
+| SSH stdio `Duplex` pipe EPIPE | #5724 (`46cb5b2caf`) | Kiki `SystemSshProcess` 使用 OpenSSH `-L` TCP 转发且 `stdio: ['ignore', 'pipe', 'pipe']`，结构性免疫。 |
+| `packages/core` 提取与 actor/xstate/human 重写 | #4352/#4630/#4820/#5132/#5211/#5359/#5541/#5595/#5544/#5626/#5599/#5394/#5745 | 按 `upstream-sync.md` 排除；Kiki 保持 Event2/Fiber/Scope DI 与 `AgentPromptService`/`FileLock` 架构。 |
+| Tower / Secondary-model / Remote-Control / Cloud Feedback / Telemetry | #5725/#5665/#5709/#5481/#5479/#5613/#5150/#4427/#5018/#5037/#4311/#4272/#4192/#4169 | Kiki 已退役或无对应产品面。 |
+| 上游 Vue Desktop/Web UI 与 KAP v1 turns-and-items | #5079 (`5db75e0c20`)、#4663/#4891/#4963/#5113/#5093/#5707/#5734 等 | Kiki 保持 React 19 `apps/kiki-gui` + 独立进程 `kiki-server` daemon + `@kiki/transcript` op-batch 契约，不回退到 Electron 主进程内嵌 server。 |
+| 上游已自回滚实验 | #4655 (reverted #5649)、#5351 (reverted #5489)、#3964 (reverted #4013)、#3911 (dropped #5538) | 上游已撤回，不移植。 |
+| `Workspace`→`Project` 重命名与移除 `kaos`/`kosong` | #5206/#4184/#4599/#5254 | Kiki 持续使用 `@kiki/kaos` 与 Workspace/Space 术语。 |
+| 上游 legacy TUI controller 与 CI/dist 同步噪声 | #5628/#5460/#5137/#5140 及 ~220 条 dist/changelog 提交 | Kiki 使用 `DaemonTUI`，无对应代码或产品增量。 |
+
+---
+
 ## 2026-10-25 — Provider media & managed selection follow-ups
 
 | Date | Upstream commit | Disposition | Local HEAD | Notes |

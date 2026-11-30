@@ -717,7 +717,10 @@ export class WorkspaceFsService implements IWorkspaceFsService {
       { workspaceId: this.workspaceId, runtimeId: this.runtimeId },
       ['process'],
     );
-    const proc = await lease.runtime.process!.spawn(rgBinary, args, { cwd: this.workDir });
+    const proc = await lease.runtime.process!.spawn(rgBinary, args, { cwd: this.workDir }).catch((error: unknown) => {
+      lease.dispose();
+      throw error;
+    });
 
     const top = new SuggestTopHeap(cap);
     const seenDirs = new Set<string>();
@@ -918,7 +921,10 @@ export class WorkspaceFsService implements IWorkspaceFsService {
     args.push('--', req.pattern, ...(candidates ?? ['.']));
 
     const lease = this.resolver.acquire({ workspaceId: this.workspaceId, runtimeId: this.runtimeId }, ['process']);
-    const proc = await lease.runtime.process!.spawn(rgPath, args, { cwd: this.workDir });
+    const proc = await lease.runtime.process!.spawn(rgPath, args, { cwd: this.workDir }).catch((error: unknown) => {
+      lease.dispose();
+      throw error;
+    });
 
     const acc = new RgJsonAccumulator(req);
     let killed = false;
