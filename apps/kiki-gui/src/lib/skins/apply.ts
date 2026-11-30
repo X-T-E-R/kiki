@@ -111,7 +111,7 @@ export const FOCAL_FALLBACKS: Readonly<Partial<Record<SkinColorToken, string>>> 
   selectedInk: 'var(--color-accent-ink)',
   attention: 'var(--color-accent-ink)',
   attentionSoft: 'var(--color-accent-soft)',
-  bubblePeer: 'color-mix(in oklab, var(--color-selected) 55%, var(--color-paper))',
+  bubblePeer: 'color-mix(in oklab, var(--color-bubble-user) 35%, var(--color-paper))',
 };
 
 /** Local per-token overrides from the settings editor, applied over the skin. */

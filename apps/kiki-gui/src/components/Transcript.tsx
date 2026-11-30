@@ -918,7 +918,7 @@ const UserMessage = memo(function UserMessage({
                 data-peer-dialog={isPeerDialog ? (block.bridgedPeer !== undefined ? 'bridged' : block.peerThread !== undefined ? 'thread' : 'agent') : undefined}
                 className={`kiki-user-text max-w-[80%] rounded-[12px] rounded-br-[6px] px-4 py-2 text-ink steer-bubble ${
                   isPeerDialog
-                    ? 'bg-bubble-peer'
+                    ? 'border border-hairline bg-bubble-peer'
                     : block.steerStatus === undefined
                       ? 'bg-bubble-user'
                       : 'steer-bubble-pending border-dashed'
@@ -949,7 +949,7 @@ const UserMessage = memo(function UserMessage({
           data-peer-dialog={isPeerDialog ? (block.bridgedPeer !== undefined ? 'bridged' : block.peerThread !== undefined ? 'thread' : 'agent') : undefined}
           className={`kiki-user-text max-w-[80%] rounded-[12px] rounded-br-[6px] px-4 py-2 text-ink steer-bubble ${
             isPeerDialog
-              ? 'bg-bubble-peer'
+              ? 'border border-hairline bg-bubble-peer'
               : block.steerStatus === undefined
                 ? 'bg-bubble-user'
                 : 'steer-bubble-pending border-dashed'

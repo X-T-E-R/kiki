@@ -645,7 +645,7 @@ function MobilePeerBubble({
       </span>
       <div
         data-peer-dialog={block.bridgedPeer !== undefined ? 'bridged' : block.peerThread !== undefined ? 'thread' : 'agent'}
-        className="kiki-user-text max-w-[88%] rounded-[20px] rounded-br-[6px] bg-bubble-peer px-4 py-2.5 leading-[1.7] text-ink break-words"
+        className="kiki-user-text max-w-[88%] rounded-[20px] rounded-br-[6px] border border-hairline bg-bubble-peer px-4 py-2.5 leading-[1.7] text-ink break-words"
       >
         <div
           ref={contentRef}

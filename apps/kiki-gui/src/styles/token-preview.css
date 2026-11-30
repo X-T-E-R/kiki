@@ -42,7 +42,7 @@
   --color-danger: #c92a2a;
   --color-amber-ink: #b45309;
   --color-bubble-user: #f3ede1;
-  --color-bubble-peer: #e6eef4;
+  --color-bubble-peer: #f8f5ef;
   --color-scrollbar: #d9cfba;
   --kiki-sheet-shadow: 0 0 0 1px rgb(28 25 23 / 0.06);
 }
@@ -65,7 +65,7 @@
   --color-attention: #ff8340;
   --color-attention-soft: #3a2415;
   --color-bubble-user: #231e18;
-  --color-bubble-peer: #1d2932;
+  --color-bubble-peer: #1b1713;
   --kiki-sheet-shadow: 0 0 0 1px rgb(242 236 226 / 0.06);
 }
 
@@ -97,7 +97,7 @@
   --color-danger: #b0261e;
   --color-amber-ink: #87480b;
   --color-bubble-user: #eee8dc;
-  --color-bubble-peer: #e4ebf1;
+  --color-bubble-peer: #f6f5f0;
   --color-scrollbar: #d8d0c1;
   --kiki-sheet-shadow: 0 0 0 1px rgb(27 26 23 / 0.06), 0 1px 2px rgb(27 26 23 / 0.04),
     0 8px 24px -14px rgb(27 26 23 / 0.14);
@@ -125,7 +125,7 @@
   --color-danger: #f08a80;
   --color-amber-ink: #e3a64a;
   --color-bubble-user: #25231e;
-  --color-bubble-peer: #1e2a34;
+  --color-bubble-peer: #1d1b17;
   --kiki-sheet-shadow: 0 0 0 1px rgb(236 232 224 / 0.06), 0 8px 24px -12px rgb(0 0 0 / 0.5);
 }
 
@@ -177,7 +177,7 @@
   --color-danger: #b3261e;
   --color-amber-ink: #8a4a06;
   --color-bubble-user: #ecebe7;
-  --color-bubble-peer: #e2eeec;
+  --color-bubble-peer: #f5f4f1;
   --color-scrollbar: #d4d0ca;
   --kiki-sheet-shadow: 0 0 0 1px rgb(26 25 24 / 0.07), 0 1px 2px rgb(26 25 24 / 0.05),
     0 10px 28px -16px rgb(26 25 24 / 0.18);
@@ -213,7 +213,7 @@
   --color-danger: #f28b82;
   --color-amber-ink: #e6a94c;
   --color-bubble-user: #252526;
-  --color-bubble-peer: #1a2d2b;
+  --color-bubble-peer: #1d1d1e;
   --kiki-sheet-shadow: 0 0 0 1px rgb(235 234 232 / 0.06), 0 8px 24px -12px rgb(0 0 0 / 0.55);
 }
 
@@ -244,7 +244,7 @@
   --color-danger: #ad2a1f;
   --color-amber-ink: #86470c;
   --color-bubble-user: #efe9de;
-  --color-bubble-peer: #e5eadf;
+  --color-bubble-peer: #f7f4ee;
   --color-scrollbar: #d6ccbb;
   --kiki-sheet-shadow: 0 0 0 1px rgb(29 26 22 / 0.06), 0 1px 2px rgb(29 26 22 / 0.05),
     0 8px 22px -14px rgb(29 26 22 / 0.16);
@@ -272,7 +272,7 @@
   --color-danger: #f08a80;
   --color-amber-ink: #e3a64a;
   --color-bubble-user: #26221c;
-  --color-bubble-peer: #21291d;
+  --color-bubble-peer: #1d1a16;
   --kiki-sheet-shadow: 0 0 0 1px rgb(238 232 222 / 0.06), 0 8px 24px -12px rgb(0 0 0 / 0.5);
 }
 

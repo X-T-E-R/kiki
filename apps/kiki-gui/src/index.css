@@ -68,7 +68,7 @@
    * scrollbar thumbs, and the shadow/scrim ink. Tokenized so the dark dual
    * below can move them with everything else. */
   --color-bubble-user: #eee8dc;
-  --color-bubble-peer: #e4ebf1;
+  --color-bubble-peer: #f6f5f0;
   --color-scrollbar: #d8d0c1;
   --color-scrollbar-hover: #c4baa8;
   --color-term-scrollbar: #4a4238;
@@ -185,7 +185,7 @@
   --color-attention: #F4AE8D;
   --color-attention-soft: #382A25;
   --color-bubble-user: #293238;
-  --color-bubble-peer: #21303b;
+  --color-bubble-peer: #20272c;
   --color-scrollbar: #4F5F68;
   --color-scrollbar-hover: #74838C;
   --color-term-scrollbar: #526068;
