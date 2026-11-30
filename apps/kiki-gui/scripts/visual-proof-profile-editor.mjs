@@ -45,9 +45,43 @@ export function createProfileEditorWalker({ page, shot, resizeViewport, setProof
       throw new Error(`${label} overflows horizontally (document ${geometry.documentWidth}/${geometry.viewportWidth}; panel ${geometry.panelScrollWidth}/${geometry.panelClientWidth}; children ${JSON.stringify(geometry.panelOverflowChildren)})`);
     }
   };
+  // Rule cells hold long provider/model aliases: a chip wider than its own
+  // cell paints over the next rule, so measure containment, not just overflow.
+  const assertRuleCellsContain = async (label) => {
+    const problems = await page.evaluate(() => {
+      const round = (value) => Math.round(value * 10) / 10;
+      const found = [];
+      for (const matrix of document.querySelectorAll('[data-model-rules]')) {
+        if (matrix.getBoundingClientRect().width === 0) continue;
+        const name = matrix.getAttribute('data-model-rules');
+        const chips = [...matrix.querySelectorAll('[data-alias-chip], [data-model-picker]')]
+          .map((chip) => ({ text: chip.textContent?.trim(), rect: chip.getBoundingClientRect(), cell: chip.closest('[data-rule-cell]') }));
+        for (const chip of chips) {
+          const cellRect = chip.cell.getBoundingClientRect();
+          if (chip.rect.width > cellRect.width + 1 || chip.rect.right > cellRect.right + 1) {
+            found.push({ matrix: name, chip: chip.text, chipW: round(chip.rect.width), cellW: round(cellRect.width) });
+          }
+        }
+        for (let i = 0; i < chips.length; i += 1) {
+          for (let j = i + 1; j < chips.length; j += 1) {
+            if (chips[i].cell === chips[j].cell) continue;
+            const a = chips[i].rect;
+            const b = chips[j].rect;
+            if (a.right > b.left + 1 && b.right > a.left + 1 && a.bottom > b.top + 1 && b.bottom > a.top + 1) {
+              found.push({ matrix: name, overlap: [chips[i].text, chips[j].text] });
+            }
+          }
+        }
+      }
+      return found;
+    });
+    if (problems.length > 0) throw new Error(`${label} rule chips escape their cell: ${JSON.stringify(problems)}`);
+  };
   const openTeam = async () => {
     await page.goto(url('/settings/agents'), { waitUntil: 'domcontentloaded' });
     await page.waitForSelector('[data-team-row="lead"]', { timeout: 15_000 });
+    // Alias checks need the model catalog, which arrives after the rows do.
+    await page.waitForSelector('[data-team-row="reviewer"] [data-team-warning]', { timeout: 15_000 });
     await page.waitForTimeout(400);
   };
   const openProfile = async (selector) => {
@@ -107,6 +141,17 @@ export function createProfileEditorWalker({ page, shot, resizeViewport, setProof
     await page.keyboard.press('Escape');
     await scrollTo('[data-profile-section="subagents"]');
     await shot(`profile-editor-subagents-${theme}`);
+    await closeSheet();
+
+    // Model rules: the long alias must stay inside its own rule column.
+    await openProfile('[data-team-open="implementer"]');
+    await scrollTo('[data-model-rules="self"]');
+    await assertRuleCellsContain('self rules');
+    await shot(`profile-rules-self-${theme}`);
+    await sheet().locator('[data-profile-tab="dispatch"]').click();
+    await scrollTo('[data-model-rules="spawn"]');
+    await assertRuleCellsContain('spawn rules');
+    await shot(`profile-rules-spawn-${theme}`);
     await closeSheet();
 
     // Child agents: the switch is one control and the three lists are named.
@@ -248,6 +293,8 @@ export function createProfileEditorWalker({ page, shot, resizeViewport, setProof
     await shot(`profile-dispatch-off-390-${theme}`);
     await sheet().locator('[data-dispatch-can-spawn-mode="inherit"]').click();
     await assertNoOverflow('child agent lists at 390');
+    await scrollTo('[data-model-rules="spawn"]');
+    await assertRuleCellsContain('spawn rules at 390');
     await discardDraft();
     await scrollTo('[data-profile-section="advanced"]');
     await assertNoOverflow('advanced at 390');
