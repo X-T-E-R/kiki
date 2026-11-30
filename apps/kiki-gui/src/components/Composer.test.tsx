@@ -194,6 +194,7 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
+  localStorage.removeItem('kiki.modelPicker');
   resetInputHistoryForTests();
   clearToasts();
   // Keep the existing Enter-path coverage explicit; the default is covered below.
@@ -2009,6 +2010,112 @@ describe('Composer goal mode', () => {
 });
 
 describe('Composer model chip', () => {
+  it('offers Off only when the native model can disable thinking and exposes the default selection', async () => {
+    listModels.mockResolvedValue({ items: [{ id: 'fixture/think', remote_id: 'think', provider_id: 'fixture', max_context_size: 1000, support_efforts: ['low', 'high'], capabilities: ['thinking'] }] });
+    const onChangeEffort = vi.fn();
+    const { container } = await renderComposer({ model: 'fixture/think', effort: 'off', onChangeEffort });
+    await click(container.querySelector('#composer-model-select')!);
+    expect(container.querySelector('[data-effort="off"]')?.getAttribute('aria-checked')).toBe('true');
+    await click(container.querySelector('[data-effort=""]')!);
+    expect(onChangeEffort).toHaveBeenCalledWith(undefined);
+  });
+
+  it('checks the model the session runs instead of a stale execution override', async () => {
+    localStorage.removeItem('kiki.modelPicker');
+    const items = [
+      { id: 'router-a/default', remote_id: 'default', provider_id: 'router-a', display_name: 'Default display', max_context_size: 128000 },
+      { id: 'router-b/bound', remote_id: 'bound', provider_id: 'router-b', display_name: 'Bound display', max_context_size: 1000000 },
+      { id: 'router-c/stale', remote_id: 'stale', provider_id: 'router-c', display_name: 'Stale display', max_context_size: 200000 },
+    ];
+    listModels.mockResolvedValue({ items });
+    const { container } = await renderComposer({
+      execution: { executor: 'native', profile: 'agent', overrides: { model: 'router-c/stale' } },
+      onChangeExecution: vi.fn(),
+      onChangeModel: vi.fn(),
+      model: undefined,
+      defaultModel: 'router-b/bound',
+      serverDefaultModel: 'router-a/default',
+      modelSource: 'session',
+    });
+    await click(container.querySelector('[data-execution-trigger]')!);
+    const defaultRow = container.querySelector('[data-execution-model-default]')!;
+    expect(defaultRow.textContent).toContain('router-a/default');
+    expect(defaultRow.getAttribute('aria-selected')).toBe('false');
+    expect(container.querySelector('[data-execution-model="router-b/bound"]')?.getAttribute('aria-selected')).toBe('true');
+    await click(container.querySelector('button[aria-label="router-c"][aria-pressed]')!);
+    expect(container.querySelector('[data-execution-model="router-c/stale"]')?.getAttribute('aria-selected')).toBe('false');
+  });
+
+  it('keeps the default row naming the inherited default after the session binds another model', async () => {
+    localStorage.removeItem('kiki.modelPicker');
+    const items = [
+      { id: 'router-a/default', remote_id: 'default', provider_id: 'router-a', display_name: 'Default display', max_context_size: 128000 },
+      { id: 'router-b/bound', remote_id: 'bound', provider_id: 'router-b', display_name: 'Bound display', max_context_size: 1000000 },
+    ];
+    listModels.mockResolvedValue({ items });
+    const base = {
+      execution: { executor: 'native', profile: 'agent', overrides: undefined },
+      onChangeExecution: vi.fn(),
+      onChangeModel: vi.fn(),
+      serverDefaultModel: 'router-a/default',
+    };
+    const { container, rerender } = await renderComposer({ ...base, model: undefined, defaultModel: undefined, modelSource: 'server-default' });
+    const toggle = async () => { await click(container.querySelector('[data-execution-trigger]')!); };
+    const defaultRow = () => container.querySelector('[data-execution-model-default]')!;
+    await toggle();
+    expect(defaultRow().getAttribute('aria-selected')).toBe('true');
+    expect(defaultRow().textContent).toContain('router-a/default');
+    await toggle();
+    await rerender({ ...base, model: undefined, defaultModel: 'router-b/bound', modelSource: 'session' });
+    await toggle();
+    expect(defaultRow().getAttribute('aria-selected')).toBe('false');
+    expect(defaultRow().textContent).toContain('router-a/default');
+    expect(defaultRow().textContent).not.toContain('bound');
+    expect(container.querySelector('[data-execution-model="router-b/bound"]')?.getAttribute('aria-selected')).toBe('true');
+  });
+
+  it.each([
+    ['a session bound elsewhere', 'router-b/bound', 'router-a/default'],
+    ['a session already on the default', 'router-a/default', undefined],
+    ['a draft with a transient pick', undefined, undefined],
+  ])('picking the default row from %s asks for %s', async (_case, boundModel, expected) => {
+    localStorage.removeItem('kiki.modelPicker');
+    const items = [
+      { id: 'router-a/default', remote_id: 'default', provider_id: 'router-a', display_name: 'Default display', max_context_size: 128000 },
+      { id: 'router-b/bound', remote_id: 'bound', provider_id: 'router-b', display_name: 'Bound display', max_context_size: 1000000 },
+    ];
+    listModels.mockResolvedValue({ items });
+    const onChangeModel = vi.fn();
+    const { container } = await renderComposer({
+      execution: { executor: 'native', profile: 'agent', overrides: undefined },
+      onChangeExecution: vi.fn(),
+      onChangeModel,
+      model: boundModel === undefined ? 'router-b/bound' : undefined,
+      defaultModel: boundModel,
+      serverDefaultModel: 'router-a/default',
+      modelSource: boundModel === undefined ? 'override' : 'session',
+    });
+    await click(container.querySelector('[data-execution-trigger]')!);
+    await click(container.querySelector('[data-execution-model-default]')!);
+    expect(onChangeModel).toHaveBeenLastCalledWith(expected);
+  });
+
+  it.each(['success', 'rejected'] as const)('records native execution picks only after %s completion', async (outcome) => {
+    localStorage.removeItem('kiki.modelPicker');
+    listModels.mockResolvedValue(catalog);
+    let complete!: () => void;
+    let reject!: (error: Error) => void;
+    const onChangeModel = vi.fn(() => new Promise<void>((resolve, fail) => { complete = resolve; reject = fail; }));
+    const { container } = await renderComposer({ model: 'fixture/kiki-pro', execution: { executor: 'native', profile: undefined, overrides: undefined }, onChangeExecution: vi.fn(), onChangeModel });
+    for (let index = 0; index < 5; index += 1) await settle();
+    await click(container.querySelector('[data-execution-trigger]')!);
+    await click(container.querySelector('[data-execution-model="fixture/kiki-air"]')!);
+    expect(localStorage.getItem('kiki.modelPicker')).toBeNull();
+    await act(async () => { if (outcome === 'success') complete(); else reject(new Error('refused')); });
+    if (outcome === 'success') expect(localStorage.getItem('kiki.modelPicker')).toContain('fixture/kiki-air');
+    else expect(localStorage.getItem('kiki.modelPicker')).toBeNull();
+  });
+
   const catalog = {
     items: [
       { id: 'fixture/kiki-pro', provider_id: 'fixture', remote_id: 'kiki-pro', display_name: 'Kiki Pro', max_context_size: 128000 },
@@ -2074,7 +2181,7 @@ describe('Composer model chip', () => {
     expect(trigger.querySelector('[data-effort-label]')?.textContent).toBe('High');
     await click(trigger);
     expect([...container.querySelectorAll('[data-effort]')].map((node) => node.getAttribute('data-effort')))
-      .toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+      .toEqual(['', 'off', 'low', 'medium', 'high', 'xhigh', 'max']);
     expect(container.querySelector('[data-effort="high"]')?.getAttribute('aria-checked')).toBe('true');
     expect(onChangeEffort).not.toHaveBeenCalled();
     expect(efforts).toEqual(['high', 'max', 'low', 'medium', 'xhigh']);
@@ -2088,7 +2195,7 @@ describe('Composer model chip', () => {
     const { container } = await renderComposer({ model: 'fixture/kiki-pro', efforts, effort: 'Vendor-ULTRA' });
     await click(container.querySelector('#composer-model-select')!);
     expect([...container.querySelectorAll('[data-effort]')].map((node) => node.getAttribute('data-effort')))
-      .toEqual(['low', 'Vendor-ULTRA', 'high', 'Vendor-Fast', 'max']);
+      .toEqual(['', 'off', 'low', 'Vendor-ULTRA', 'high', 'Vendor-Fast', 'max']);
     expect(container.querySelector('[data-effort="Vendor-ULTRA"]')?.getAttribute('aria-checked')).toBe('true');
     expect(container.querySelector('[data-effort="Vendor-ULTRA"]')?.textContent).toContain('Vendor-ULTRA');
   });
@@ -2165,12 +2272,14 @@ describe('Composer model chip', () => {
 
     await click(trigger);
     const rows = [...container.querySelectorAll<HTMLButtonElement>('[role="option"]')];
-    expect(rows).toHaveLength(3);
+    expect(rows).toHaveLength(2);
     expect(rows[0]?.querySelector('[data-option-label]')?.textContent).toBe('Follow default: K3 256K');
     expect(rows[0]?.querySelector('[data-option-meta]')?.textContent).toContain('alpha');
-    const headers = [...container.querySelectorAll('#composer-model-select-list p')].map((node) => node.textContent);
-    expect(headers).toContain('alpha');
-    expect(headers).toContain('beta');
+    expect(rows[1]?.dataset['optionValue']).toBe('alpha/k3-256k');
+    expect(container.querySelector('[data-select-source][aria-label="alpha"]')?.getAttribute('aria-pressed')).toBe('true');
+    await click(container.querySelector('[data-select-source][aria-label="beta"]')!);
+    expect(container.querySelector('[data-option-value="beta/k3-256k"]')).not.toBeNull();
+    expect(container.querySelector('[data-option-value="alpha/k3-256k"]')).toBeNull();
   });
 
   it('resolves a bare-alias override onto the first candidate row', async () => {
@@ -2243,6 +2352,7 @@ describe('Composer model chip', () => {
     expect(facts('opus')).toEqual(['1M', 'auto-compact 800k']);
     expect(row('opus').querySelector('[data-option-meta]')?.textContent).toContain('claude-opus-4-1');
     expect(row('opus').title).toBe('Claude Opus 4.1\nopus → claude-opus-4-1');
+    await click(container.querySelector('[data-select-source][aria-label="openrouter"]')!);
     // No display name: the alias is the label and is not repeated in the hint.
     expect(row('qwen3-coder').querySelector('[data-option-label]')?.textContent).toBe('qwen3-coder');
     expect(row('qwen3-coder').querySelector('[data-option-meta]')?.textContent).toContain('qwen/qwen3-coder');
@@ -4086,7 +4196,7 @@ describe('Composer restored selection diagnostics', () => {
     const selected = container.querySelector<HTMLButtonElement>('[data-execution-effort="medium"]')!;
     expect(selected.getAttribute('aria-checked')).toBe('true');
     await click(container.querySelector('[data-execution-effort=""]')!);
-    expect(onChangeEffort).toHaveBeenLastCalledWith('');
+    expect(onChangeEffort).toHaveBeenLastCalledWith(undefined);
     expect(onChangeExecution).not.toHaveBeenCalled();
   });
 

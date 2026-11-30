@@ -113,6 +113,22 @@ export function modelSupportsThinking(model: ModelThinkingMetadata | undefined):
   );
 }
 
+/** Derives an effort for a new binding only when the model declares no default. */
+export function derivedBindingThinkingEffort(
+  model: ModelThinkingMetadata | undefined,
+  defaults: ThinkingDefaults | undefined,
+): string | undefined {
+  if (model === undefined || (
+    normalizeRequestedThinkingEffort(model.preferredThinkingEffort)
+    ?? normalizeRequestedThinkingEffort(model.overrides?.defaultEffort)
+    ?? normalizeRequestedThinkingEffort(model.defaultEffort)
+  ) !== undefined) return undefined;
+  const efforts = effortsFor(model);
+  if (efforts.length === 0) return modelSupportsThinking(model) ? 'on' : undefined;
+  const globalEffort = normalizeRequestedThinkingEffort(defaults?.effort);
+  return globalEffort !== undefined && efforts.includes(globalEffort) ? globalEffort : middleOf(efforts);
+}
+
 export function defaultThinkingEffortForModel(
   model: ModelThinkingMetadata | undefined,
 ): ThinkingEffort {
@@ -164,6 +180,7 @@ export function resolveThinkingEffortForModel(
   model: ModelThinkingMetadata | undefined,
   strictValidation = false,
   requireModelDefault = false,
+  modelLabel?: string,
 ): ThinkingEffort {
   if (requireModelDefault) {
     const effort = normalizeRequestedThinkingEffort(requested)
@@ -173,7 +190,7 @@ export function resolveThinkingEffortForModel(
       ?? (model?.capabilities !== undefined && !modelSupportsThinking(model) ? 'off' : undefined);
     if (effort === undefined) {
       throw new Error2(CONFIG_INVALID_ERROR_CODE,
-        'The selected model has no resolvable default thinking effort. Provide effort explicitly or configure a model default.',
+        `The selected model${modelLabel === undefined ? '' : ` "${modelLabel}"`} has no resolvable default thinking effort. Provide effort explicitly or configure a model default.`,
         { details: { requiredParameter: 'effort' } });
     }
     const efforts = effortsFor(model);

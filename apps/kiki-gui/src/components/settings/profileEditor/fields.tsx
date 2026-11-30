@@ -90,12 +90,12 @@ export function AliasChips({ id, values, onChange, models, disabled, addLabel, c
     const alias = next.trim();
     if (alias !== '' && !values.includes(alias)) onChange([...values, alias]);
   };
-  return <div className="flex flex-wrap items-center gap-1.5" data-alias-chips={id}>
+  return <div className="flex min-w-0 flex-wrap items-center gap-1.5" data-alias-chips={id}>
     {values.map((alias) => {
       const missing = models.length > 0 && !known.has(alias) && alias !== '*';
       return <span key={alias} data-alias-chip={alias} data-alias-missing={missing ? 'true' : undefined}
         title={missing ? t('st.profiles.aliasMissingTitle', { alias }) : alias}
-        className={`inline-flex h-7 max-w-full items-center gap-1 rounded-md border pl-2 pr-0.5 font-mono text-[11.5px] ${missing ? 'border-amber-ink/40 text-amber-ink' : 'border-hairline text-ink'}`}>
+        className={`inline-flex h-7 max-w-full min-w-0 items-center gap-1 rounded-md border pl-2 pr-0.5 font-mono text-[11.5px] ${missing ? 'border-amber-ink/40 text-amber-ink' : 'border-hairline text-ink'}`}>
         {missing ? <Icon name="warning" size={12} /> : null}
         <span className="min-w-0 truncate">{alias}</span>
         <button type="button" disabled={disabled} aria-label={t('st.profiles.removeItem', { item: alias })}

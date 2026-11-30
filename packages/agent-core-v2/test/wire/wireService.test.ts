@@ -140,9 +140,24 @@ describe('WireService seal', () => {
     });
     await log.flush();
 
-    await wire.seal();
+    await wire.seal(() => true);
+    await wire.beginTranscriptEpoch!();
 
+    expect(await wire.verifyFreshJournal?.()).toBeUndefined();
     expect(await readRecords()).toEqual([{ type: 'wire.test.existing', time: 1 }]);
+    expect(await collect(wire.readJournal())).toEqual([{ type: 'wire.test.existing', time: 1 }]);
+  });
+
+  it('proves a fresh metadata-only journal and invalidates the proof on append', async () => {
+    await wire.seal(() => true);
+    await wire.beginTranscriptEpoch!();
+
+    const stillEmpty = await wire.verifyFreshJournal?.();
+    expect(stillEmpty?.()).toBe(true);
+    expect(await wire.verifyFreshJournal?.()).toBeUndefined();
+    wire.appendRecord({ type: 'wire.test.append', time: 1 });
+    expect(stillEmpty?.()).toBe(false);
+    await wire.flush();
   });
 
   it('durably opens before acceptance and seals only after all accepted wire records flush', async () => {
@@ -1481,7 +1496,10 @@ describe('WireService corruption repair', () => {
     const valid = `${currentMetadata()}\n${JSON.stringify({ type: 'wire.test.ok', time: 3 })}\n`;
     const torn = `${JSON.stringify({ type: 'wire.test.torn', time: 4 }).slice(0, 12)}`;
     await seedCorrupt(valid + torn);
+    await wire.seal(() => true);
+    await wire.beginTranscriptEpoch!();
 
+    expect(await wire.verifyFreshJournal?.()).toBeUndefined();
     const yielded = await collect(wire.readJournal());
 
     expect(yielded).toEqual([

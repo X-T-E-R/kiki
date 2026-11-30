@@ -1,0 +1,12 @@
+blank_issues_enabled: false
+contact_links:
+  - name: "Security Vulnerabilities / 安全漏洞"
+    url: "https://github.com/X-T-E-R/kiki/security/advisories/new"
+    about: |
+      Report suspected security vulnerabilities privately through GitHub Security Advisories (see SECURITY.md).
+      请通过 GitHub 安全公告私密上报安全漏洞（详见 SECURITY.md），勿提交公开 Issue。
+  - name: "Discussions (Questions & Help) / 讨论区（使用与配置问答）"
+    url: "https://github.com/X-T-E-R/kiki/discussions"
+    about: |
+      Ask usage, installation, and configuration questions, or share workflows and recipes.
+      使用、安装与配置提问，或交流工作流与模型配方，请前往 GitHub Discussions。

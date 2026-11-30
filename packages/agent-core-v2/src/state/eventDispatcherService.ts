@@ -8,7 +8,7 @@ import { ref, type LiveRef } from '#/_base/di/instantiation';
 import { onUnexpectedError } from '#/_base/errors/unexpectedError';
 import { Service } from '#/_base/di/service';
 import { ILogService } from '#/_base/log/log';
-import { restoreSignal, timeRestorePhase } from '#/session/agentLifecycle/restoreTiming';
+import { restoreSignal, throwIfRestoreAborted, timeRestorePhase } from '#/session/agentLifecycle/restoreTiming';
 import { type CollectionView } from '#/_base/di/collection';
 import { LifecycleScope } from '#/app/scopes';
 import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
@@ -962,9 +962,21 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
     const context = { agentId: this.scope.current?.agentId };
     const phase = <T>(name: string, action: () => Promise<T>) => timeRestorePhase(this.log.current, context, name, action);
     try {
-      let checkpointRestored = await phase('checkpoint_restore', () => this.restoreReplayCheckpoint());
+      throwIfRestoreAborted();
+      const verify = this.wire.verifyFreshJournal?.();
+      const stillEmpty = verify === undefined ? undefined : await verify;
+      throwIfRestoreAborted();
+      const emptyJournal = stillEmpty?.() === true;
+      let checkpointRestored = emptyJournal ? undefined : await phase('checkpoint_restore', () => this.restoreReplayCheckpoint());
       if (checkpointRestored === undefined) {
-        await phase('journal_replay', () => this.replayJournal());
+        if (emptyJournal) {
+          for (const name of ['checkpoint_restore', 'journal_replay']) {
+            this.log.current?.info('agent restore phase', { ...context, phase: name, status: 'skipped', elapsedMs: 0 });
+          }
+          this.freezeDirectFoldState();
+        } else {
+          await phase('journal_replay', () => this.replayJournal());
+        }
         await phase('state_rehydrate', () => this.rehydrateStates(false));
       } else {
         try {
@@ -1191,6 +1203,10 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
         }
       }
     }
+    this.freezeDirectFoldState();
+  }
+
+  private freezeDirectFoldState(): void {
     for (const key of this.folded.states) {
       if (key.replayable.directSilentFold === true) {
         const value = this.agentState.get(key);

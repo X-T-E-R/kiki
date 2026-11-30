@@ -15,13 +15,20 @@ export interface RuleRow {
 }
 
 const COLUMN_KEY = { allow: 'st.profiles.ruleAllow', prefer: 'st.profiles.rulePrefer', avoid: 'st.profiles.ruleAvoid', block: 'st.profiles.ruleBlock' } as const;
-const GRID = 'sm:grid-cols-[5.5rem_repeat(4,minmax(0,1fr))]';
+/**
+ * Two rules per line, whatever the window: a model alias chip reaches ~250px and
+ * the settings pane caps this card near 916px, so a four-column row would leave
+ * each cell narrower than its own chip. Every cell names its own rule, which is
+ * also why there is no header row to lose when a row wraps.
+ */
+const GRID = 'grid-cols-1 @[34rem]:grid-cols-2';
 
 /**
- * One rule card: rows are what is being ruled (models, effort, tools), columns
- * are how hard the rule is — only these, prefer, avoid, never. Every cell maps to
- * one frontmatter field, so the card is a presentation of the existing lists,
- * not a new model of them.
+ * One rule card: rows are what is being ruled (models, effort, tools), cells are
+ * how hard the rule is — only these, prefer, avoid, never. Every cell maps to one
+ * frontmatter field, so the card is a presentation of the existing lists, not a
+ * new model of them. A row's cells wrap two per line and each carries its own
+ * caption, so a rule is never read off a header that has scrolled away.
  */
 export function RuleMatrix({ title, rows, action, dataRules }: {
   title: string;
@@ -32,25 +39,20 @@ export function RuleMatrix({ title, rows, action, dataRules }: {
   const { t } = useI18n();
   const columns: readonly RuleColumn[] = ['allow', 'prefer', 'avoid', 'block'];
   const grid = GRID;
-  return <section data-model-rules={dataRules} aria-label={title} className="min-w-0 space-y-2">
+  return <section data-model-rules={dataRules} aria-label={title} className="@container min-w-0 space-y-2">
     <div className="flex min-h-7 items-center justify-between gap-2">
       <h4 className="text-[13px] font-bold text-ink">{title}</h4>
       {action}
     </div>
     <div className="min-w-0 rounded-lg border border-hairline">
-      <div className={`hidden gap-x-4 border-b border-hairline px-3 py-1.5 text-[11.5px] text-ink-faint sm:grid ${grid}`} aria-hidden>
-        <span />
-        {columns.map((column) => <span key={column} data-rule-column={column}
-          className={column === 'block' || column === 'allow' ? 'font-normal text-ink-soft' : 'text-ink-faint'}>{t(COLUMN_KEY[column])}</span>)}
-      </div>
       {rows.map((row, index) => <div key={row.id} data-rule-row={row.id}
-        className={`grid min-w-0 grid-cols-1 gap-x-4 gap-y-2 px-3 py-2.5 ${grid} ${index > 0 ? 'border-t border-hairline' : ''}`}>
-        <span className="pt-1 text-[12px] font-normal text-ink-soft">{row.label}</span>
+        className={`grid min-w-0 gap-x-4 gap-y-2 px-3 py-2.5 ${grid} ${index > 0 ? 'border-t border-hairline' : ''}`}>
+        <span className="col-span-full pt-1 text-[12px] font-normal text-ink-soft">{row.label}</span>
         {columns.map((column) => {
           const cell = row.cells[column];
-          if (cell === null || cell === undefined) return <span key={column} aria-hidden className="hidden h-7 items-center text-[12px] text-ink-faint/60 sm:inline-flex">—</span>;
+          if (cell === null || cell === undefined) return null;
           return <div key={column} data-rule-cell={column} className="min-w-0">
-            <span className="mb-1 block text-[11px] text-ink-faint sm:hidden">{t(COLUMN_KEY[column])}</span>
+            <span className="mb-1 block text-[11px] text-ink-faint">{t(COLUMN_KEY[column])}</span>
             {cell}
           </div>;
         })}

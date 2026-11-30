@@ -169,6 +169,7 @@ export async function initializeSpaceStorage(
 
 /** Keys that point at the active space's own data. */
 export const SPACE_SCOPED_STORAGE_KEYS = [
+  'kiki.modelPicker',
   'kiki.lastSessionId',
   'kiki.viewRoute',
   'kiki.drafts',

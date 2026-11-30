@@ -1194,4 +1194,91 @@ describe('EventDispatcherService', () => {
       resetUnexpectedErrorHandler();
     }
   });
+
+  it('skips checkpoint and journal replay when verifyFreshJournal proves an empty new wire and still runs restore hooks', async () => {
+    let readJournalCalls = 0;
+    let docReadCalls = 0;
+    const freshWire: IWireService = {
+      _serviceBrand: undefined,
+      seal: async () => {},
+      verifyFreshJournal: async () => () => true,
+      appendRecord: () => {},
+      flush: async () => {},
+      readJournal: async function* () {
+        readJournalCalls += 1;
+        yield* [];
+      },
+    };
+    const docs = {
+      _serviceBrand: undefined,
+      get: async () => {
+        docReadCalls += 1;
+        return undefined;
+      },
+      set: async () => {},
+      update: async () => undefined,
+      delete: async () => {},
+      list: async () => [],
+      watch: () => () => ({ dispose: () => {} }),
+      acquire: () => ({ dispose: () => {} }),
+    } as unknown as IAtomicDocumentStore;
+    const scope = {
+      _serviceBrand: undefined,
+      agentId: 'main',
+      agentScope: 'sessions/ws/s-fresh/agents/main',
+      parentAgentId: undefined,
+      scope: (subKey?: string) => (subKey ? `sessions/ws/s-fresh/agents/main/${subKey}` : 'sessions/ws/s-fresh/agents/main'),
+    } as unknown as IAgentScopeContext;
+    const host = disposables.add(new TestInstantiationService());
+    host.set(IEventBus, new SyncDescriptor(EventBusService));
+    host.set(IAgentBlobService, noopBlob);
+    host.set(IWireService, freshWire);
+    host.set(IAtomicDocumentStore, docs);
+    host.set(IAgentScopeContext, scope);
+    host.set(IAgentStateService, new AgentStateService());
+    host.set(IEventDispatcher, new SyncDescriptor(EventDispatcherService));
+    const dispatcher = host.get(IEventDispatcher);
+    const state = host.get(IAgentStateService);
+    state.contributeState(counterKey);
+
+    let restored = 0;
+    dispatcher.hooks.onDidRestore.register('test', async (_context, next) => {
+      restored += 1;
+      await next();
+    });
+
+    await dispatcher.restore();
+    expect(readJournalCalls).toBe(0);
+    expect(docReadCalls).toBe(0);
+    expect(restored).toBe(1);
+    expect(state.get(counterKey).value).toBe(0);
+  });
+
+  it('falls back to journal replay when verifyFreshJournal invalidates before replay starts', async () => {
+    let readJournalCalls = 0;
+    const invalidatedWire: IWireService = {
+      _serviceBrand: undefined,
+      seal: async () => {},
+      verifyFreshJournal: async () => () => false,
+      appendRecord: () => {},
+      flush: async () => {},
+      readJournal: async function* () {
+        readJournalCalls += 1;
+        yield { type: 'state.test.counter.add', by: 5 } as never;
+      },
+    };
+    const host = disposables.add(new TestInstantiationService());
+    host.set(IEventBus, new SyncDescriptor(EventBusService));
+    host.set(IAgentBlobService, noopBlob);
+    host.set(IWireService, invalidatedWire);
+    host.set(IAgentStateService, new AgentStateService());
+    host.set(IEventDispatcher, new SyncDescriptor(EventDispatcherService));
+    const dispatcher = host.get(IEventDispatcher);
+    const state = host.get(IAgentStateService);
+    state.contributeState(counterKey);
+
+    await dispatcher.restore();
+    expect(readJournalCalls).toBe(1);
+    expect(state.get(counterKey).value).toBe(5);
+  });
 });

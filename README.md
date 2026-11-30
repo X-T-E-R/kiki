@@ -9,7 +9,7 @@
 
 [Download](#start-here) · [Docs](https://x-t-e-r.github.io/kiki/en/) · [Plugins](https://github.com/X-T-E-R/kiki-plugins) · [Recipes](https://github.com/X-T-E-R/kiki-recipes) · [Screenshot tour](marketing/gallery.en.md) · [Issues](https://github.com/X-T-E-R/kiki/issues)
 
-English · [简体中文](README.zh-CN.md)
+English · [简体中文](README.zh-CN.md) · [Türkçe](README.tr.md)
 
 </div>
 
@@ -36,10 +36,10 @@ Pick your platform from [GitHub Releases](https://github.com/X-T-E-R/kiki/releas
 | Platform | Desktop / Mobile App | Standalone CLI / TUI |
 | --- | --- | --- |
 | Windows x64 | [`Kiki_*_x64-setup.exe`](https://github.com/X-T-E-R/kiki/releases/latest) (adds `kiki` to user `PATH`; bundles self-contained Git Bash and `rg` in 0.7+) | Included in the installer |
-| macOS Apple Silicon | [`Kiki_*_aarch64.dmg`](https://github.com/X-T-E-R/kiki/releases/latest) | `kiki-darwin-arm64` |
-| macOS Intel | [`Kiki_*_x64.dmg`](https://github.com/X-T-E-R/kiki/releases/latest) | `kiki-darwin-x64` |
-| Linux x64 | [`Kiki_*_amd64.deb`](https://github.com/X-T-E-R/kiki/releases/latest) (adds `kiki` to `PATH`) or `.AppImage` | `kiki-linux-x64` |
-| Linux ARM64 | — | `kiki-linux-arm64` |
+| macOS Apple Silicon | [`Kiki_*_aarch64.dmg`](https://github.com/X-T-E-R/kiki/releases/latest) | [`kiki-darwin-arm64`](https://github.com/X-T-E-R/kiki/releases/latest/download/kiki-darwin-arm64) |
+| macOS Intel | [`Kiki_*_x64.dmg`](https://github.com/X-T-E-R/kiki/releases/latest) | [`kiki-darwin-x64`](https://github.com/X-T-E-R/kiki/releases/latest/download/kiki-darwin-x64) |
+| Linux x64 | [`Kiki_*_amd64.deb`](https://github.com/X-T-E-R/kiki/releases/latest) (adds `kiki` to `PATH`) or `.AppImage` | [`kiki-linux-x64`](https://github.com/X-T-E-R/kiki/releases/latest/download/kiki-linux-x64) |
+| Linux ARM64 | — | [`kiki-linux-arm64`](https://github.com/X-T-E-R/kiki/releases/latest/download/kiki-linux-arm64) |
 | Android 7.0+ | [`Kiki_*_android-release.apk`](https://github.com/X-T-E-R/kiki/releases/latest) (connect to PC or run standalone on phone; signed in-app updater) | — |
 
 On first desktop launch, connect a model (account sign-in, API key verified before saving, or an existing sign-in on this machine), or run the one-minute offline tour (**Discover Kiki** in the sidebar brings it back any time).
@@ -62,9 +62,19 @@ kiki                        # terminal UI; `kiki web` for browser, `kiki desktop
 <summary>Checksums, macOS first-launch, and Windows CLI notes</summary>
 
 - Every installer, APK, and standalone CLI asset ships with an adjacent `.sha256` checksum file (Android releases also include `android-receipt.json`). Verify with `kiki --version` after install.
-- **macOS:** the `.dmg` is currently unsigned and not notarized. Verify the checksum, drag Kiki to Applications, and use **Control-click → Open** on first launch; link the bundled CLI manually if you want `kiki` on `PATH`.
+- **macOS:** official `0.7+` `.dmg` releases are signed with an Apple Developer ID certificate and notarized (`0.6.2` and unsigned local builds still require verifying the checksum, dragging Kiki to Applications, and using **Control-click → Open** on first launch). Link the bundled CLI manually if you want `kiki` on `PATH`.
 - **Windows:** the 0.7+ Electron desktop installer bundles its own relocatable Git Bash, `git`, and `rg` toolchain with zero extra downloads. If you install only the CLI via npm on Windows without the desktop bundle, install [Git for Windows](https://gitforwindows.org/) (or set `KIKI_SHELL_PATH` to `bash.exe`).
 - See [Installation](https://x-t-e-r.github.io/kiki/en/getting-started/installation) for checksum commands, update channels, and `install.sh --apply` cloud-notebook space cloning.
+
+</details>
+
+<details>
+<summary>Network &amp; privacy defaults</summary>
+
+- **Zero telemetry by default:** open-source builds send no telemetry, crash reports, or usage analytics.
+- **No third-party credential harvesting:** Kiki never hashes, collects, or uploads local credential files such as `~/.claude`, `~/.codex`, or browser login stores (any optional local sign-in detection stays strictly on your machine).
+- **Direct provider traffic only:** model requests go strictly to the provider endpoints or local servers you configure.
+- **End-to-end encrypted relay:** optional self-hosted `kiki-relay` tunnels inner TLS 1.3 pinned to the target space's P-256 SPKI fingerprint (`fp`), so the relay node cannot terminate TLS or inspect session contents.
 
 </details>
 
@@ -174,11 +184,11 @@ pnpm dev:cli    # run the CLI in dev mode
 pnpm test       # tests  ·  pnpm typecheck  ·  pnpm lint  ·  pnpm build
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the full guide. Report bugs in [Issues](https://github.com/X-T-E-R/kiki/issues); for security vulnerabilities, see [SECURITY.md](SECURITY.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the full guide. For questions and support channels, see [SUPPORT.md](SUPPORT.md) or [Discussions](https://github.com/X-T-E-R/kiki/discussions); report bugs in [Issues](https://github.com/X-T-E-R/kiki/issues), and see [SECURITY.md](SECURITY.md) for security vulnerabilities.
 
 ## Acknowledgements
 
-Kiki began as a fork of [Kimi Code](https://github.com/MoonshotAI/kimi-code) and is now developed independently. Its TUI is built on [`pi-tui`](https://github.com/earendil-works/pi-mono/tree/main/packages/tui). The desktop app adapts code and interaction patterns from several other open-source projects. [ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md) lists each project, what Kiki took from it, and its license.
+Kiki began as a fork of [Kimi Code](https://github.com/MoonshotAI/kimi-code) and is now developed independently. Its TUI is built on [`pi-tui`](https://github.com/earendil-works/pi-mono/tree/main/packages/tui). The desktop app adapts code and interaction patterns from several other open-source projects. [ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md) lists each project, what Kiki took from it, and its license. Thanks as well to developers in the [LINUX DO](https://linux.do/) community for early testing and feedback.
 
 ## License
 
@@ -186,4 +196,4 @@ Released under the [MIT License](LICENSE).
 
 ## Friends
 
-[Linux.do](https://linux.do/)
+[LINUX DO](https://linux.do/)

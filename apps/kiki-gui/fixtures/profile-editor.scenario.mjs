@@ -57,9 +57,13 @@ export default {
     { provider: 'fixture', model: 'fixture/astra', display_name: 'Astra', max_context_size: 1_000_000, support_efforts: ['high', 'xhigh'], default_effort: 'xhigh' },
     { provider: 'fixture', model: 'fixture/flash', display_name: 'Flash', max_context_size: 128_000, support_efforts: ['high', 'max'], default_effort: 'max' },
     { provider: 'fixture', model: 'fixture/m3', display_name: 'M3', max_context_size: 200_000, support_efforts: ['high', 'max'] },
+    // A long provider/model alias: rule cells must keep it inside their own
+    // column instead of letting the chip paint over the next rule.
+    { provider: 'fixture-cloud', model: 'deepseek-flash', display_name: 'DeepSeek Flash', max_context_size: 262_144, support_efforts: ['low', 'medium', 'high', 'max'], default_effort: 'high' },
   ],
   providers: [
     { id: 'fixture', type: 'anthropic', has_api_key: true, status: 'connected', models: ['fixture/k3', 'fixture/sol', 'fixture/astra', 'fixture/flash', 'fixture/m3'] },
+    { id: 'fixture-cloud', type: 'anthropic', has_api_key: true, status: 'connected', models: ['fixture-cloud/deepseek-flash'] },
   ],
   workspaces: [
     { id: WSID, root: 'C:/fixture/workshop', name: 'workshop', created_at: new Date(Date.now() - 7_200_000).toISOString(), last_opened_at: new Date().toISOString(), session_count: 3, pinned: false },
@@ -86,7 +90,7 @@ export default {
       // A second implementer.md in the same folder lost first-wins discovery.
       shadowed_files: [`${HOME}/archive/implementer.md`, `${HOME}/implementer.old.md`],
       spawn_constraints: { allowed_models: ['fixture/flash', 'fixture/k3'], allowed_efforts: ['high', 'max'], disallowed_tools: ['WebFetch'] },
-      allowed_models: ['fixture/sol', 'fixture/k3'],
+      allowed_models: ['fixture/sol', 'fixture-cloud/deepseek-flash'],
       model_profiles: [
         { alias: 'fixture/k3', when: 'The change is small and the context fits in 256k.', thinking_effort: 'max' },
         { alias: 'fixture/m3', when: 'Bulk mechanical edits across many files.', thinking_effort: 'high' },
@@ -166,7 +170,7 @@ export default {
     [`${HOME}/implementer.md`]: {
       content: `${frontmatter([
         'name: implementer', 'description: Owns an engineering objective end to end.', 'model_alias: fixture/sol', 'thinking_effort: max',
-        'allowed_models: [fixture/sol, fixture/k3]', 'allowed_subagents: [explore]', 'model_profiles:',
+        'allowed_models: [fixture/sol, fixture-cloud/deepseek-flash]', 'allowed_subagents: [explore]', 'model_profiles:',
         '  - alias: fixture/k3', '    when: The change is small and the context fits in 256k.', '    thinking_effort: max',
         '  - alias: fixture/m3', '    when: Bulk mechanical edits across many files.', '    thinking_effort: high',
         '    request_params: { temperature: 0.2 }',

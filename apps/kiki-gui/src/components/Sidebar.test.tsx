@@ -2379,8 +2379,8 @@ describe('Sidebar grouping', () => {
       sessionGroups: [{ key: 'ws_test', label: 'app', items: [a] }],
     });
     const header = ws.container.querySelector('[data-session-group="ws_test"]');
-    // The count sits right after the label, inside the header, not in the row-actions column.
-    expect(header?.querySelector('[data-session-group-count]')?.textContent).toBe('1');
+    const meta = header?.querySelector('[data-session-group-meta]');
+    expect(meta?.querySelector('[data-session-group-count]')?.textContent).toBe('1');
     expect(ws.container.querySelector('[data-session-row="a"] [data-session-location]')).toBeNull();
   });
 
@@ -2492,6 +2492,27 @@ describe('Sidebar workspace groups', () => {
     const { container } = await mount({ ...grouped(), activeSessionId: 'b1' });
     expect(container.querySelector('[data-session-group-header="ws_b"] [data-session-group-current]')?.textContent).toBe('Current');
     expect(container.querySelector('[data-session-group-header="ws_a"] [data-session-group-current]')).toBeNull();
+  });
+
+  it('places workspace group count at the trailing edge with kept pin mark and keeps plus and pin as separate focus targets', async () => {
+    const { container } = await mount({ ...grouped(), onNewSession: vi.fn() });
+    const pinnedMeta = container.querySelector('[data-session-group="ws_a"] [data-session-group-meta]')!;
+    expect(pinnedMeta.querySelector('[data-session-group-pinned]')).not.toBeNull();
+    expect(pinnedMeta.querySelector('[data-session-group-count]')?.textContent).toBe('1');
+    expect(pinnedMeta.className).toContain('group-hover/ws:invisible');
+    expect(pinnedMeta.className).toContain('group-focus-within/ws:invisible');
+
+    const unpinnedMeta = container.querySelector('[data-session-group="ws_b"] [data-session-group-meta]')!;
+    expect(unpinnedMeta.querySelector('[data-session-group-pinned]')).toBeNull();
+    expect(unpinnedMeta.querySelector('[data-session-group-count]')?.textContent).toBe('1');
+
+    const plus = container.querySelector<HTMLButtonElement>('[data-session-group-new="ws_b"]')!;
+    const pin = container.querySelector<HTMLButtonElement>('[data-session-group-pin="ws_b"]')!;
+    expect(plus).not.toBe(pin);
+    expect(plus.contains(pin)).toBe(false);
+    expect(pin.contains(plus)).toBe(false);
+    expect(plus.className).toContain('right-7');
+    expect(pin.className).toContain('right-1');
   });
 
   it('pins a workspace from its header, as a sibling of the fold toggle', async () => {

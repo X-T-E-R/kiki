@@ -23,12 +23,16 @@ import {
 } from '@kiki/session-core/composer';
 import type { I18nKey } from '@kiki/session-core/i18n';
 import {
+  catalogModelSupportsEffort,
+  modelThinkingEffortsForDisplay,
   resolveCatalogModel,
   sortThinkingEffortsForDisplay,
   type ComposerModelSource,
 } from '@kiki/session-core/settings';
 
 import { useI18n } from '../../i18n';
+import { useModelPickerMemory } from '#/lib/modelPickerMemory';
+import { pushToast } from '#/lib/toasts';
 import { externalClientsFacade } from '../../lib/externalClients';
 import { useDeferSecondaryBootQueries } from '../../lib/bootHydrationGate';
 import { isPeerConnectionSource } from '../../lib/peerAccess';
@@ -90,12 +94,14 @@ export interface ExecutionSelectProps {
   readonly modelOptions?: readonly SearchableSelectOption[];
   readonly currentModel?: string;
   readonly effectiveModel?: string;
+  readonly defaultModel?: string;
+  readonly boundModel?: string;
   readonly modelShortLabel?: string;
   readonly modelSource?: ComposerModelSource;
   readonly currentEffort?: string;
   readonly efforts?: readonly string[];
-  readonly onChangeModel?: (model: string | undefined) => void | Promise<void>;
-  readonly onChangeEffort?: (effort: string) => void;
+  readonly onChangeModel?: (model: string | undefined) => void | boolean | 'deferred' | Promise<void | boolean | 'deferred'>;
+  readonly onChangeEffort?: (effort: string | undefined) => void;
   readonly onCancelPending?: () => void;
   readonly executorResponse?: ExecutorModelCatalogResponse;
   readonly modelThinkingLevels?: Readonly<Record<string, readonly string[]>>;
@@ -124,7 +130,10 @@ export function ExecutionSelect({
   modelOptions = [],
   currentModel,
   effectiveModel,
+  defaultModel,
+  boundModel,
   modelShortLabel,
+  modelSource,
   currentEffort,
   efforts = [],
   onChangeModel,
@@ -144,6 +153,7 @@ export function ExecutionSelect({
   const rootRef = useRef<HTMLDivElement>(null);
   const providerGroupLabel = useProviderGroupLabel();
   const optConnection = useOptionalConnection();
+  const memory = useModelPickerMemory(optConnection);
 
   useComposerPanelAnchor(rootRef);
 
@@ -250,17 +260,19 @@ export function ExecutionSelect({
 
   const resolvedCurrentModel = useMemo(() => {
     if (!isNative) return undefined;
-    const targetId = currentModel ?? effectiveModel;
+    const targetId = currentModel ?? effectiveModel ?? boundModel;
     return targetId ? resolveCatalogModel(models ?? [], targetId) : undefined;
-  }, [isNative, currentModel, effectiveModel, models]);
+  }, [isNative, currentModel, effectiveModel, boundModel, models]);
+  const resolvedDefaultModel = defaultModel === undefined ? undefined : resolveCatalogModel(models, defaultModel);
 
   const displayEfforts = useMemo((): readonly string[] => {
     if (isNative) {
-      const modelEfforts = resolvedCurrentModel?.support_efforts;
-      if (modelEfforts !== undefined) {
-        return sortThinkingEffortsForDisplay(modelEfforts);
-      }
-      return sortThinkingEffortsForDisplay(efforts ?? []);
+      return resolvedCurrentModel === undefined
+        ? sortThinkingEffortsForDisplay(efforts ?? [])
+        : modelThinkingEffortsForDisplay(
+          resolvedCurrentModel.support_efforts ?? efforts,
+          catalogModelSupportsEffort(resolvedCurrentModel, 'off'),
+        );
     }
     return executorEffortLevels;
   }, [isNative, resolvedCurrentModel, efforts, executorEffortLevels]);
@@ -291,11 +303,6 @@ export function ExecutionSelect({
 
   // Handlers for instant selection
   const handleSelectDefault = useCallback(() => {
-    if (isNative && onChangeModel !== undefined) {
-      void onChangeModel(undefined);
-      onPicked?.();
-      return;
-    }
     onChange({
       ...choice,
       external_connection_id: undefined,
@@ -303,21 +310,17 @@ export function ExecutionSelect({
       overrides: choice.overrides !== undefined ? { model: null, thinking: null } : undefined,
     });
     onPicked?.();
-  }, [isNative, onChangeModel, onChange, choice, onPicked]);
+  }, [onChange, choice, onPicked]);
 
   const handleSelectNativeModel = useCallback((modelId: string) => {
     if (onRequireSwitchConfirmation) {
       onRequireSwitchConfirmation(modelId);
       return;
     }
-    if (onChangeModel !== undefined) {
-      void onChangeModel(modelId);
-      onPicked?.();
-      return;
-    }
     const m = (models ?? []).find((item) => item.id === modelId);
-    const nextEfforts = m?.support_efforts ?? [];
-    const nextEffort = (currentEffort && nextEfforts.includes(currentEffort)) ? currentEffort : undefined;
+    const nextEffort = currentEffort && m !== undefined && (currentEffort === 'off'
+      ? catalogModelSupportsEffort(m, 'off')
+      : m.support_efforts?.includes(currentEffort)) ? currentEffort : undefined;
     onChange({
       ...choice,
       external_connection_id: undefined,
@@ -328,7 +331,32 @@ export function ExecutionSelect({
       },
     });
     onPicked?.();
-  }, [onRequireSwitchConfirmation, models, currentEffort, onChangeModel, onChange, choice, onPicked]);
+  }, [onRequireSwitchConfirmation, models, currentEffort, onChange, choice, onPicked]);
+
+  const commitNativeModel = async (value: string): Promise<boolean> => {
+    const target = resolvedDefaultModel?.id ?? defaultModel;
+    const canonicalBound = boundModel === undefined ? undefined : resolveCatalogModel(models, boundModel)?.id ?? boundModel;
+    const next = value !== '' ? value : canonicalBound !== undefined && canonicalBound !== target ? target : undefined;
+    try {
+      if (onChangeModel !== undefined) {
+        const result = await onChangeModel(next);
+        if (result === false) return false;
+        if (result !== 'deferred') {
+          if (next !== undefined) memory.record(next);
+          onPicked?.();
+        }
+      } else if (next === undefined) {
+        handleSelectDefault();
+      } else {
+        handleSelectNativeModel(next);
+        if (onRequireSwitchConfirmation === undefined) memory.record(next);
+      }
+      return true;
+    } catch (error) {
+      pushToast({ tone: 'error', text: t('subagent.modelChangeFailed', { detail: error instanceof Error ? error.message : String(error) }) });
+      return false;
+    }
+  };
 
   const handleSelectExternalModel = useCallback((modelVal: string) => {
     if (onRequireSwitchConfirmation) {
@@ -358,19 +386,22 @@ export function ExecutionSelect({
     if (!isNative) setPickedEffort(effortVal ?? null);
     // Effort keeps the current binding. Publishing an execution choice here
     // would confirm a new context and can clear a bare external engine's persona.
-    onChangeEffort?.(effortVal ?? '');
+    onChangeEffort?.(isNative ? effortVal : effortVal ?? '');
   }, [isNative, onChangeEffort]);
 
   const pickerValue = isExternalClient
     ? `__ext__:${choice.external_connection_id}`
     : isNative
-      ? (currentModel ?? '')
+      ? (currentModel === undefined && boundModel === undefined && modelSource !== 'override'
+        ? '' : resolvedCurrentModel?.id ?? currentModel ?? effectiveModel ?? boundModel ?? '')
       : (typeof choice.overrides?.model === 'string' ? choice.overrides.model : '');
 
   const pickerOptions = useMemo<readonly SearchableSelectOption[]>(() => {
     const defaultRow: SearchableSelectOption = {
       value: '',
       label: t('composer.execution.defaultModelOption'),
+      disabled: isNative ? modelOptions.find((option) => option.value === '')?.disabled : undefined,
+      hint: isNative ? resolvedDefaultModel?.id ?? defaultModel : undefined,
       dataAttrs: {
         'data-menu-row': '',
         'data-execution-model-default': '',
@@ -435,6 +466,8 @@ export function ExecutionSelect({
     t,
     showSetupNotice,
     isNative,
+    defaultModel,
+    resolvedDefaultModel,
     models,
     modelOptions,
     providerGroupLabel,
@@ -504,7 +537,7 @@ export function ExecutionSelect({
   const panelFooter = (
     showSetupNotice
     || externalConnections.length > 0
-    || (supportsEffort && displayEfforts.length > 0)
+    || isNative
   ) ? (
     <>
       {showSetupNotice ? (
@@ -560,8 +593,20 @@ export function ExecutionSelect({
           })}
         </div>
       ) : null}
-      {supportsEffort && displayEfforts.length > 0 ? (
-        <div className="shrink-0 border-t border-hairline bg-canvas/50 px-3 py-2.5">
+      {isNative ? (
+        <Link
+          to="/settings/ai?tab=providers#st-card-providers-add"
+          data-model-configure
+          onClick={requestClose}
+          className="block w-full border-t border-hairline px-3 py-2 text-left text-[12px] font-normal text-ink-soft hover:bg-paper hover:text-ink focus-visible:ring-2 focus-visible:ring-selected-ink/40 focus-visible:outline-none"
+        >
+          {t('composer.configureModels')}
+        </Link>
+      ) : null}
+    </>
+  ) : undefined;
+  const effortControls = supportsEffort && displayEfforts.length > 0 ? (
+        <div data-model-effort-controls className="shrink-0 border-t border-hairline bg-canvas/50 px-3 py-2.5">
           <p className="mb-1 text-[11.5px] font-normal text-ink-faint">
             {t('composer.execution.effortHeading')}
           </p>
@@ -600,8 +645,6 @@ export function ExecutionSelect({
             })}
           </div>
         </div>
-      ) : null}
-    </>
   ) : undefined;
 
   return (
@@ -610,6 +653,10 @@ export function ExecutionSelect({
         id="composer-execution-select"
         rootClassName="relative flex min-w-0 max-w-full"
         options={pickerOptions}
+        groupSidebar={isNative}
+        initialGroup={resolvedCurrentModel?.provider_id ? providerGroupLabel(resolvedCurrentModel.provider_id) : undefined}
+        recentValues={isNative ? memory.recent.slice(0, memory.limit) : undefined}
+        recentLabel={t('modelPicker.recent')}
         value={pickerValue}
         disabled={disabled}
         allowCustomValue={!isNative && !showSetupNotice}
@@ -646,16 +693,14 @@ export function ExecutionSelect({
           </span>
         ) : undefined}
         buttonClassName={`${STATUS_SEGMENT_CLASS} max-w-[min(16rem,100%)] overflow-hidden ${pending ? 'pr-5 font-normal text-accent-ink hover:text-accent-ink' : choice.executor !== 'native' || isExternalClient ? STATUS_SEGMENT_SET : ''} disabled:cursor-not-allowed disabled:opacity-60`}
-        panelClassName="composer-floating-panel max-h-[min(var(--available-height,28rem),28rem,calc(100dvh-120px))] w-[min(340px,calc(100vw-2rem))] [&>*]:shrink-0 [&>[role=listbox]]:min-h-0 [&>[role=listbox]]:flex-1 [&>[role=listbox]]:shrink"
+        panelClassName={`composer-floating-panel max-h-[min(var(--available-height,28rem),28rem,calc(100dvh-120px))] ${isNative ? 'w-[min(448px,calc(100dvw-16px))]' : 'w-[min(340px,calc(100vw-2rem))]'} [&>*]:shrink-0 [&>[role=listbox]]:min-h-0 [&>[role=listbox]]:flex-1 [&>[role=listbox]]:shrink [&>[data-select-body]]:min-h-0 [&>[data-select-body]]:shrink`}
         panelHeader={panelHeader}
-        panelFooter={panelFooter}
+        columnFooter={isNative ? effortControls : undefined}
+        panelFooter={isNative ? panelFooter : <>{panelFooter}{effortControls}</>}
+        onCommit={isNative ? commitNativeModel : undefined}
         onChange={(next) => {
           if (next === '') {
             handleSelectDefault();
-            return;
-          }
-          if (isNative) {
-            handleSelectNativeModel(next);
             return;
           }
           handleSelectExternalModel(next);

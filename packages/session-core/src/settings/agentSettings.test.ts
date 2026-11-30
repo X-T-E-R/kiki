@@ -18,6 +18,7 @@ import {
   resolveCatalogModel,
   resolveSelectedEffort,
   sortThinkingEffortsForDisplay,
+  modelThinkingEffortsForDisplay,
   shippedEntryForProfile,
   subagentDefaultTargetFromConfig,
   subagentDefaultTargetPatch,
@@ -35,6 +36,12 @@ const validDraft: SubagentGovernanceDraft = {
 };
 
 describe('thinking effort display order', () => {
+  it('adds Off only for eligible models with named effort levels', () => {
+    expect(modelThinkingEffortsForDisplay(['high', 'low'], true)).toEqual(['off', 'low', 'high']);
+    expect(modelThinkingEffortsForDisplay(['off', 'high'], false)).toEqual(['high']);
+    expect(modelThinkingEffortsForDisplay([], true)).toEqual([]);
+  });
+
   it('orders common tiers on a new array without changing fallback or explicit selection', () => {
     const raw = Object.freeze(['high', 'max', 'low', 'medium', 'xhigh']);
     expect(sortThinkingEffortsForDisplay(raw)).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
@@ -733,12 +740,13 @@ it('attributes only proven menu exclusions and does not mislabel another hard-do
   expect(projectedProfileModelRuleSource({ restrict_models_to_menu: true }, models, 'outside', 'example')).toBe('profile:example');
 });
 
-describe('subagent AgentList default fields helpers', async () => {
-  const {
-    subagentAgentListFieldsFromConfig,
-    subagentAgentListFieldsPatch,
-    toggleAgentListField,
-  } = await import('./agentCapabilitiesSettings');
+import {
+  subagentAgentListFieldsFromConfig,
+  subagentAgentListFieldsPatch,
+  toggleAgentListField,
+} from './agentCapabilitiesSettings';
+
+describe('subagent AgentList default fields helpers', () => {
 
   it('defaults to the 4 autonomous-friendly telemetry fields when unset and marks non-default lists custom', () => {
     expect(subagentAgentListFieldsFromConfig({})).toEqual({

@@ -5,7 +5,7 @@ import type { AgentReferenceCandidate, ExecutorModelCatalogResponse, FsSearchHit
 import type { SlashActionId, SlashItem } from '@kiki/session-core/commands';
 import type { ExecutionChoice } from '@kiki/session-core/composer';
 import type { I18nKey } from '@kiki/session-core/i18n';
-import { sortThinkingEffortsForDisplay, type ComposerModelSource } from '@kiki/session-core/settings';
+import { modelThinkingEffortsForDisplay, type ComposerModelSource } from '@kiki/session-core/settings';
 
 import { useI18n } from '../i18n';
 import { agentUnavailableReason, type AgentCandidateGroup } from '../lib/agentMentionCandidates';
@@ -13,6 +13,8 @@ import { isExecutorActionAvailable, mapExecutorCapabilities } from '../lib/execu
 import type { FsSearchFeedView } from '../lib/fsSearchFeed';
 import { useCoarsePointer } from '../lib/layoutHooks';
 import { lazyComponent } from '../lib/lazyComponent';
+import { useModelPickerMemory } from '#/lib/modelPickerMemory';
+import { useOptionalConnection } from '#/state/connection';
 import { getPickerScaleConfig } from '../lib/subagentScaleConfig';
 import { formatThinkingEffortWord } from '../lib/thinkingEffort';
 import { pushToast } from '../lib/toasts';
@@ -734,15 +736,17 @@ export function ModelChip({
   readonly shortLabel?: string;
   readonly modelSource: ComposerModelSource;
   readonly disabled?: boolean;
-  readonly onChangeModel: (model: string | undefined) => void | Promise<void>;
+  readonly onChangeModel: (model: string | undefined) => void | boolean | 'deferred' | Promise<void | boolean | 'deferred'>;
   readonly efforts: readonly string[] | undefined;
   readonly effort: string | undefined;
-  readonly onChangeEffort: (effort: string) => void;
+  readonly onChangeEffort: (effort: string | undefined) => void;
 }) {
   const { t } = useI18n();
   const navigate = useNavigate();
-  const displayEfforts = sortThinkingEffortsForDisplay(efforts ?? []);
-  const showEffort = displayEfforts.length > 0 && effort !== undefined;
+  const memory = useModelPickerMemory(useOptionalConnection());
+  const displayEfforts = modelThinkingEffortsForDisplay(efforts, efforts?.includes('off') === true);
+  const showEffort = displayEfforts.length > 0;
+  const showEffortLabel = effort !== undefined && displayEfforts.includes(effort);
   const sourceTitle = t('composer.modelTitle', { source: t(`composer.modelProvenance.${modelSource}`) });
   const servingEngine = executorLabel ?? engineLabel;
   const baseTitle = servingEngine !== undefined
@@ -768,20 +772,28 @@ export function ModelChip({
       id="composer-model-select"
       rootClassName="relative flex min-w-0 max-w-full"
       options={hasCatalog ? modelOptions : []}
+      groupSidebar={executorLabel === undefined && hasCatalog}
+      recentValues={executorLabel === undefined ? memory.recent.slice(0, memory.limit) : undefined}
+      recentLabel={t('modelPicker.recent')}
       allowCustomValue={false}
       hideFilter={!hasCatalog}
       value={hasCatalog ? (resolvedModelKey ?? model ?? '') : (effectiveModel ?? '')}
-      onChange={(next) => {
-        void Promise.resolve(onChangeModel(next === '' ? undefined : next)).catch(
-          (error: unknown) => {
-            pushToast({
-              tone: 'error',
-              text: t('subagent.modelChangeFailed', {
-                detail: error instanceof Error ? error.message : String(error),
-              }),
-            });
-          },
-        );
+      onChange={() => {}}
+      onCommit={async (next) => {
+        try {
+          const result = await onChangeModel(next === '' ? undefined : next);
+          if (result === false) return false;
+          if (result !== 'deferred' && next !== '' && executorLabel === undefined) memory.record(next);
+          return true;
+        } catch (error) {
+          pushToast({
+            tone: 'error',
+            text: t('subagent.modelChangeFailed', {
+              detail: error instanceof Error ? error.message : String(error),
+            }),
+          });
+          return false;
+        }
       }}
       disabled={disabled}
       openSignal={openSignal}
@@ -792,16 +804,16 @@ export function ModelChip({
       density="compact"
       placement="above"
       hideChevron
-      panelClassName="composer-floating-panel max-h-[min(var(--available-height,420px),420px,calc(100dvh-120px))] w-96 [&>*]:shrink-0 [&>[role=listbox]]:min-h-0 [&>[role=listbox]]:shrink"
+      panelClassName="composer-floating-panel max-h-[min(var(--available-height,420px),420px,calc(100dvh-120px))] w-[min(448px,calc(100dvw-16px))] [&>*]:shrink-0 [&>[role=listbox]]:min-h-0 [&>[role=listbox]]:shrink [&>[data-select-body]]:min-h-0 [&>[data-select-body]]:shrink"
       buttonClassName={`${STATUS_SEGMENT_CLASS} max-w-full ${
         modelSource === 'override' ? STATUS_SEGMENT_SET : ''
       } disabled:cursor-not-allowed disabled:opacity-60`}
-      triggerIcon={<EffortGauge efforts={displayEfforts} effort={showEffort ? effort : undefined} />}
+      triggerIcon={<EffortGauge efforts={displayEfforts} effort={showEffortLabel ? effort : undefined} />}
       triggerLabel={shortLabel}
       triggerSuffix={
         showEffort || domainNote !== undefined ? (
           <>
-            {showEffort && effort !== undefined ? (
+            {showEffortLabel && effort !== undefined ? (
               <>
                 <span aria-hidden className="shrink-0 text-ink-faint/60 @max-[24rem]/toolbar:hidden">·</span>
                 <span data-effort-label className="shrink-0 text-ink-faint @max-[24rem]/toolbar:hidden">
@@ -834,19 +846,32 @@ export function ModelChip({
           ) : null}
         </div>
       }
-      panelFooter={
-        <>
-        {showEffort ? (
-          <div className="flex items-center gap-2 border-t border-hairline px-3 py-2">
+      columnFooter={showEffort ? (
+          <div data-model-effort-controls className="shrink-0 border-t border-hairline px-3 py-2">
             <span className="shrink-0 text-[12px] font-normal text-ink-faint">
               {t('composer.effortHeading')}
             </span>
             <div
               role="radiogroup"
               aria-label={t('composer.effortTitle')}
-              className="ml-auto flex items-center gap-0.5 rounded-md bg-paper p-0.5"
+              className="mt-1 flex flex-wrap items-center gap-0.5 rounded-md bg-paper p-0.5"
             >
-              {displayEfforts.map((level) => (
+              <button
+                type="button"
+                role="radio"
+                aria-checked={effort === undefined}
+                data-effort=""
+                disabled={disabled}
+                onClick={() => { onChangeEffort(undefined); }}
+                className={`rounded-[5px] px-2 py-0.5 text-[12px] transition-colors focus-visible:ring-2 focus-visible:ring-selected-ink/40 focus-visible:outline-none ${
+                  effort === undefined
+                    ? 'bg-panel text-ink shadow-[var(--kiki-sheet-shadow)]'
+                    : 'text-ink-soft hover:text-ink'
+                }`}
+              >
+                {t('composer.execution.defaultEffort')}
+              </button>
+            {displayEfforts.map((level) => (
                 <button
                   key={level}
                   type="button"
@@ -866,17 +891,17 @@ export function ModelChip({
               ))}
             </div>
           </div>
-        ) : null}
-        {executorLabel === undefined ? <button
+      ) : undefined}
+      panelFooter={executorLabel === undefined ? (
+        <button
           type="button"
           data-model-configure
           onClick={() => { void navigate('/settings/ai?tab=providers#st-card-providers-add'); }}
           className="w-full border-t border-hairline px-3 py-2 text-left text-[12px] font-normal text-ink-soft hover:bg-paper hover:text-ink focus-visible:ring-2 focus-visible:ring-selected-ink/40 focus-visible:outline-none"
         >
           {t('composer.configureModels')}
-        </button> : null}
-        </>
-      }
+        </button>
+      ) : undefined}
     />
     </ComposerPanelOrigin>
   );

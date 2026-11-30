@@ -27,13 +27,12 @@
 
 import { useCallback, useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, useTransition, type DragEvent, type FocusEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useFsSearchFeed, type FsSearchFeedSearch, type FsSearchFeedView } from '../lib/fsSearchFeed';
+import { useFsSearchFeed, type FsSearchFeedSearch } from '../lib/fsSearchFeed';
 import { isPeerConnectionSource } from '../lib/peerAccess';
-import { getPickerScaleConfig } from '../lib/subagentScaleConfig';
 import { formatThinkingEffortWord } from '../lib/thinkingEffort';
 import { useNavigate } from 'react-router-dom';
 
-import type { AgentReferenceCandidate, AgentReferenceCandidatesQuery, DeferredAppendTiming, ExecutorModelCatalogResponse, FsSearchHit, PermissionMode, PromptPlanGate, PromptSkillActivation, SessionUsageError } from '@kiki/protocol';
+import type { AgentReferenceCandidate, AgentReferenceCandidatesQuery, DeferredAppendTiming, FsSearchHit, PermissionMode, PromptPlanGate, PromptSkillActivation, SessionUsageError } from '@kiki/protocol';
 
 import {
   buildSlashItems,
@@ -79,12 +78,12 @@ import { errorText, issueText, type I18nKey, type I18nParams } from '@kiki/sessi
 import {
   composerEnterAction,
   catalogModelSupportsEffort,
+  modelThinkingEffortsForDisplay,
   normalizeSelectableModelAlias,
   projectedProfileModelState,
   projectedProfileModelRuleSource,
   resolveCatalogModel,
   resolveSelectedEffort,
-  sortThinkingEffortsForDisplay,
   settingsServerSnapshot,
   settingsSnapshot,
   subscribeSettings,
@@ -102,23 +101,16 @@ import {
 import { API_CODES, ApiError, type NamedAgentProfile } from '../lib/client';
 import { isExecutorActionAvailable, mapExecutorCapabilities, resolveExecutorModelThinkingLevels } from '../lib/executorCapabilities';
 import {
-  agentUnavailableReason,
   filterAgentCandidates,
   groupAgentCandidates,
-  type AgentCandidateGroup,
 } from '../lib/agentMentionCandidates';
 import { pendingModelSwitchChange, type PendingModelSwitch } from '@kiki/session-core/session/modelSwitchQueue';
 import {
   anyOverlayOpen,
   COMPOSER_FLOATING_GROUP,
-  FLOATING_OWNER_ATTRIBUTE,
   FLOATING_PORTAL_OWNERS_ATTRIBUTE,
-  floatingSurfaceZIndex,
-  MODAL_ESCAPE_ATTRIBUTE,
   notifyFloatingGroupOpen,
-  owningModalId,
   registerOverlay,
-  resolveFloatingOwners,
   subscribeFloatingGroup,
 } from '../lib/uiBusy';
 import { useLayerHistory } from '../lib/layerHistory';
@@ -143,7 +135,7 @@ import { useComposerContextMenu } from './ComposerContextMenu';
 import { ComposerInput, type ComposerReferenceLabel, type ComposerSkillSpan } from './ComposerInput';
 import { normalizeComposerText, type ComposerInputHandle } from '../lib/composerInput';
 import { Icon, resolvePluginSlotIconName } from './icons';
-import { useElapsedSince, useNow } from './RelativeTime';
+import { useElapsedSince } from './RelativeTime';
 import { useComposerSsh } from './ssh/ComposerSsh';
 import { roomRefFetcher, useRoomRefDirectory } from '../lib/roomRefs';
 import { useThreadRefDirectory } from '../lib/threadRefs';
@@ -168,7 +160,6 @@ import {
   SendTimingRows,
   STATUS_SEGMENT_CLASS,
   STATUS_SEGMENT_ICON_CLASS,
-  STATUS_SEGMENT_SET,
   usePopover,
   type RunMode,
   type RunModeControls,
@@ -720,7 +711,7 @@ function ComposerFull({
   onCompactContext?: () => void;
   /** Model picked in the panel; a bound agent rebinds on the server, so the
    * callback may be async and may fail (the panel reports that failure). */
-  onChangeModel: (model: string | undefined) => void | Promise<void>;
+  onChangeModel: (model: string | undefined) => void | boolean | 'deferred' | Promise<void | boolean | 'deferred'>;
   /** Profile picked in the select; the parent owns the confirm/pending flow. */
   onChangeAgentProfile?: (name: string) => void;
   /**
@@ -3583,14 +3574,16 @@ function ComposerFull({
           modelOptions={modelOptions}
           currentModel={bindingSetting?.model ?? (externalExecution ? validatingModel : normalizedModel)}
           effectiveModel={effectiveModel}
+          defaultModel={validateFile ? selectionDefaultModel : (normalizedServerDefaultModel ?? normalizedDefaultModel)}
+          boundModel={normalizedDefaultModel}
           modelShortLabel={modelShortLabel}
           modelSource={modelSource}
           currentEffort={statusEffort}
-          efforts={externalExecution ? executorEfforts : efforts}
+          efforts={externalExecution ? executorEfforts : modelThinkingEffortsForDisplay(statusModel?.support_efforts ?? efforts, statusModel !== undefined && catalogModelSupportsEffort(statusModel, 'off'))}
           onChangeModel={(next) => {
             if (externalExecution) return writeExecutorModel(next);
             const state = projectedProfileModelState(modelProjection, models, next ?? selectionDefaultModel ?? serverDefaultModel, modelSelectionPosition);
-            if (state === 'blocked') return;
+            if (state === 'blocked') return false;
             return onChangeModel(next);
           }}
           onChangeEffort={onChangeEffort}
@@ -3698,10 +3691,10 @@ function ComposerFull({
           onChangeModel={(next) => {
             if (externalExecution) return writeExecutorModel(next);
             const state = projectedProfileModelState(modelProjection, models, next ?? selectionDefaultModel ?? serverDefaultModel, modelSelectionPosition);
-            if (state === 'blocked') return;
+            if (state === 'blocked') return false;
             return onChangeModel(next);
           }}
-          efforts={externalExecution ? executorEfforts : efforts}
+          efforts={externalExecution ? executorEfforts : modelThinkingEffortsForDisplay(statusModel?.support_efforts ?? efforts, statusModel !== undefined && catalogModelSupportsEffort(statusModel, 'off'))}
           effort={statusEffort}
           onChangeEffort={onChangeEffort}
           domainNote={modelDomainState === 'warning' ? t('selection.modelMenuWarning', { source: modelRuleSource }) : undefined}
@@ -4868,7 +4861,6 @@ function CompactModelSheet({
     notifyFloatingGroupOpen(COMPOSER_FLOATING_GROUP, 'compact-model-sheet', triggerRef.current);
     return registerOverlay('compact-model-sheet');
   }, [open]);
-  const triggerEl = triggerRef.current;
   const guardSubPopoverDismiss = (nextOpen: boolean, eventDetails: { reason?: string; event?: Event; cancel: () => void }) => {
     if (!nextOpen && (eventDetails.reason === 'outside-press' || eventDetails.reason === 'escape-key')) {
       if (typeof document !== 'undefined') {
