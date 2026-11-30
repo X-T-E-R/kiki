@@ -291,4 +291,28 @@ export async function load() {
       rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
     }
   });
+
+  it('ignores require text inside minified template/string literals while rejecting real minified imports', () => {
+    mkdirSync(resolve('.tmp'), { recursive: true });
+    const dir = mkdtempSync(resolve('.tmp', 'check-bundle-minified-'));
+    try {
+      const okFile = join(dir, 'ok.mjs');
+      writeFileSync(
+        okFile,
+        'import{createRequire as r}from"node:module";const x=`require("ajv/dist/runtime/uri").default`;const y=\'require("fake-pkg")\';export{r,x,y};\n',
+      );
+      expect(checkBundle(okFile)).toEqual([]);
+
+      const badFile = join(dir, 'bad.mjs');
+      writeFileSync(
+        badFile,
+        'import{foo}from"unbundled-ext";const z=`${require("bad-in-expr")}`;export{foo,z};\n',
+      );
+      const errors = checkBundle(badFile);
+      expect(errors).toContain('external import remains: unbundled-ext');
+      expect(errors).toContain('external require remains: bad-in-expr');
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    }
+  });
 });

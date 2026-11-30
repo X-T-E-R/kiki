@@ -22,8 +22,11 @@ import { ISessionContext } from '#/session/sessionContext/sessionContext';
 import {
   BLOBREF_PROTOCOL,
   CheckpointBlobMissingError,
+  IAgentBlobCache,
   IAgentBlobService,
+  MAX_SINGLE_CACHEABLE_BLOB_BYTES,
   MISSING_MEDIA_PLACEHOLDER,
+  defaultAgentBlobCacheMaxBytes,
   type AgentBlobOffloadOptions,
   type AgentHostPinnedInput,
 } from './agentBlobService';
@@ -31,11 +34,51 @@ import { parseMediaBlobRef } from '#/agent/media/mediaRef';
 import { ByteLruCache } from './byteLruCache';
 
 const DEFAULT_THRESHOLD = 4096;
-const DEFAULT_MAX_CACHE_SIZE = 50 * 1024 * 1024;
-const MAX_SINGLE_CACHEABLE_BLOB_BYTES = 4 * 1024 * 1024;
 const LARGE_ENOSPC_FAIL_BASE64_CHARS = 256 * 1024;
 const STREAM_CHUNK_BYTES = 64 * 1024;
 const DATA_URI_HEADER_RE = /^data:([^;]+);base64,/;
+
+export class AgentBlobCacheService implements IAgentBlobCache {
+  declare readonly _serviceBrand: undefined;
+
+  private readonly cache: ByteLruCache;
+
+  constructor(maxBytes: number = defaultAgentBlobCacheMaxBytes()) {
+    this.cache = new ByteLruCache(maxBytes);
+  }
+
+  get sizeBytes(): number {
+    return this.cache.sizeBytes;
+  }
+
+  get maxSizeBytes(): number {
+    return this.cache.maxSizeBytes;
+  }
+
+  get(key: string): Buffer | undefined {
+    return this.cache.get(key);
+  }
+
+  set(key: string, value: Buffer): void {
+    this.cache.set(key, value);
+  }
+
+  delete(key: string): boolean {
+    return this.cache.delete(key);
+  }
+
+  deleteByPrefix(prefix: string): number {
+    return this.cache.deleteByPrefix(prefix);
+  }
+
+  clear(): void {
+    this.cache.clear();
+  }
+
+  dispose(): void {
+    this.cache.clear();
+  }
+}
 
 interface RememberedOffload {
   readonly part: ContentPart;
@@ -47,7 +90,8 @@ export class AgentBlobServiceImpl implements IAgentBlobService {
 
   private readonly storageScope: string;
   private readonly agentId: string;
-  private readonly cache = new ByteLruCache(DEFAULT_MAX_CACHE_SIZE);
+  private readonly cacheKeyPrefix: string;
+  private fallbackCache: ByteLruCache | undefined;
   private readonly offloadedPartRefs = new WeakMap<ContentPart, RememberedOffload>();
 
   constructor(
@@ -56,9 +100,29 @@ export class AgentBlobServiceImpl implements IAgentBlobService {
     @ref(IContentAddressedStore) private readonly casRef?: LiveRef<IContentAddressedStore>,
     @ref(ISessionContext) private readonly sessionRef?: LiveRef<ISessionContext>,
     @ref(IAtomicDocumentStore) private readonly documentsRef?: LiveRef<IAtomicDocumentStore>,
+    @ref(IAgentBlobCache) private readonly sharedCacheRef?: LiveRef<IAgentBlobCache>,
   ) {
     this.storageScope = agentCtx.scope('blobs');
     this.agentId = agentCtx.agentId;
+    const sessionId = sessionRef?.current?.sessionId ?? '';
+    this.cacheKeyPrefix = `${sessionId}\0${this.agentId}\0${this.storageScope}\0`;
+  }
+
+  dispose(): void {
+    this.sharedCacheRef?.current?.deleteByPrefix(this.cacheKeyPrefix);
+    this.fallbackCache?.clear();
+    this.fallbackCache = undefined;
+  }
+
+  private blobCache(): Pick<IAgentBlobCache, 'get' | 'set' | 'delete'> {
+    const shared = this.sharedCacheRef?.current;
+    if (shared !== undefined) return shared;
+    this.fallbackCache ??= new ByteLruCache(defaultAgentBlobCacheMaxBytes());
+    return this.fallbackCache;
+  }
+
+  private cacheKey(hash: string): string {
+    return `${this.cacheKeyPrefix}${hash}`;
   }
 
   protected get threshold(): number {
@@ -80,7 +144,7 @@ export class AgentBlobServiceImpl implements IAgentBlobService {
       const stored = await cas.putBytes(data, { signal: options?.signal });
       await cas.linkAlias(stored.sha256, this.storageScope, stored.sha256, { signal: options?.signal });
       if (data.byteLength <= MAX_SINGLE_CACHEABLE_BLOB_BYTES) {
-        this.cache.set(stored.sha256, Buffer.from(data.buffer, data.byteOffset, data.byteLength));
+        this.blobCache().set(this.cacheKey(stored.sha256), Buffer.from(data.buffer, data.byteOffset, data.byteLength));
       }
       return formatBlobRef(mimeType, stored.sha256);
     }
@@ -90,7 +154,7 @@ export class AgentBlobServiceImpl implements IAgentBlobService {
       await this.blobs.put(this.storageScope, hash, data);
     }
     if (data.byteLength <= MAX_SINGLE_CACHEABLE_BLOB_BYTES) {
-      this.cache.set(hash, Buffer.from(data.buffer, data.byteOffset, data.byteLength));
+      this.blobCache().set(this.cacheKey(hash), Buffer.from(data.buffer, data.byteOffset, data.byteLength));
     }
     return formatBlobRef(mimeType, hash);
   }
@@ -271,7 +335,7 @@ export class AgentBlobServiceImpl implements IAgentBlobService {
     for (const hash of hashes) {
       const present = await this.blobs.has(this.storageScope, hash).catch(() => false);
       if (!present) {
-        this.cache.delete?.(hash);
+        this.blobCache().delete(this.cacheKey(hash));
         return false;
       }
     }
@@ -307,7 +371,9 @@ export class AgentBlobServiceImpl implements IAgentBlobService {
   }
 
   private async readBlob(hash: string): Promise<Buffer | undefined> {
-    const cached = this.cache.get(hash);
+    const key = this.cacheKey(hash);
+    const cache = this.blobCache();
+    const cached = cache.get(key);
     if (cached !== undefined) {
       let exists: boolean;
       try {
@@ -320,7 +386,7 @@ export class AgentBlobServiceImpl implements IAgentBlobService {
         }
       }
       if (exists) return cached;
-      this.cache.delete?.(hash);
+      cache.delete(key);
       return undefined;
     }
 
@@ -337,7 +403,7 @@ export class AgentBlobServiceImpl implements IAgentBlobService {
 
     const buffer = Buffer.from(payload);
     if (buffer.byteLength <= MAX_SINGLE_CACHEABLE_BLOB_BYTES) {
-      this.cache.set(hash, buffer);
+      cache.set(key, buffer);
     }
     return buffer;
   }
@@ -484,6 +550,14 @@ function asMediaContainer(value: unknown): { url: unknown } | undefined {
   const obj = value as Record<string, unknown>;
   return 'url' in obj ? (obj as { url: unknown }) : undefined;
 }
+
+registerScopedService(
+  LifecycleScope.App,
+  IAgentBlobCache,
+  AgentBlobCacheService,
+  ScopeActivation.OnScopeCreated,
+  'agentBlobCache',
+);
 
 registerScopedService(
   LifecycleScope.Agent,

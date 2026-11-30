@@ -7,10 +7,15 @@ import { LifecycleScope } from '#/app/scopes';
 import { createScopedTestHost, stubPair } from '#/_base/di/test';
 import {
   BLOBREF_PROTOCOL,
+  DEFAULT_AGENT_BLOB_CACHE_BYTES,
+  IAgentBlobCache,
   IAgentBlobService,
+  MAX_SINGLE_CACHEABLE_BLOB_BYTES,
   MISSING_MEDIA_PLACEHOLDER,
+  SHARED_CAGE_AGENT_BLOB_CACHE_BYTES,
+  defaultAgentBlobCacheMaxBytes,
 } from '#/agent/blob/agentBlobService';
-import { AgentBlobServiceImpl } from '#/agent/blob/agentBlobServiceImpl';
+import { AgentBlobCacheService, AgentBlobServiceImpl } from '#/agent/blob/agentBlobServiceImpl';
 import { IAgentScopeContext, makeAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { BlobStoreService } from '#/persistence/backends/node-fs/blobStoreService';
 import { InMemoryStorageService } from '#/persistence/backends/memory/inMemoryStorageService';
@@ -242,6 +247,88 @@ describe('agent blob service (offload/load of inline media)', () => {
       await expect(svc.offloadParts([imagePart(uri)])).rejects.toThrow(/permission denied/);
     } finally {
       blobs.put = origPut;
+    }
+  });
+
+  it('bounds default cache budget by pointer-cage mode and enforces a 2 MiB single-blob cap', () => {
+    expect(defaultAgentBlobCacheMaxBytes(true)).toBe(64 * 1024 * 1024);
+    expect(defaultAgentBlobCacheMaxBytes(true)).toBe(SHARED_CAGE_AGENT_BLOB_CACHE_BYTES);
+    expect(defaultAgentBlobCacheMaxBytes(false)).toBe(128 * 1024 * 1024);
+    expect(defaultAgentBlobCacheMaxBytes(false)).toBe(DEFAULT_AGENT_BLOB_CACHE_BYTES);
+    expect(MAX_SINGLE_CACHEABLE_BLOB_BYTES).toBe(2 * 1024 * 1024);
+  });
+
+  it('shares a single process-wide LRU budget across 15 live agents, isolates keys per agent, skips >2 MiB blobs, and clears on dispose', async () => {
+    const sharedBudget = 4 * 1024 * 1024;
+    const sharedCache = new AgentBlobCacheService(sharedBudget);
+    const multiHost = createScopedTestHost([
+      stubPair(IFileSystemStorageService, new InMemoryStorageService()),
+      [IBlobStore as ServiceIdentifier<unknown>, new SyncDescriptor(BlobStoreService, [])],
+      stubPair(IAgentBlobCache, sharedCache),
+    ]);
+    try {
+      const store = multiHost.app.accessor.get(IBlobStore);
+      const agents = Array.from({ length: 15 }, (_, index) => {
+        const agentId = `agent-${index}`;
+        const scope = multiHost.child(LifecycleScope.Agent, agentId, [
+          stubPair(IAgentScopeContext, makeAgentScopeContext({ agentId, agentScope: `sessions/s${index}/agents/${agentId}` })),
+          [IAgentBlobService as ServiceIdentifier<unknown>, new SyncDescriptor(AgentBlobServiceImpl)],
+        ]);
+        return { agentId, scope, service: scope.accessor.get(IAgentBlobService) };
+      });
+
+      const chunkBytes = 512 * 1024;
+      const refs: string[][] = [];
+      for (let agentIndex = 0; agentIndex < agents.length; agentIndex += 1) {
+        const agent = agents[agentIndex]!;
+        const agentRefs: string[] = [];
+        for (let blobIndex = 0; blobIndex < 2; blobIndex += 1) {
+          const payload = Buffer.alloc(chunkBytes, (agentIndex * 7 + blobIndex + 1) & 0xff);
+          const ref = await agent.service.offloadBytes!('image/png', payload);
+          agentRefs.push(ref);
+          expect(sharedCache.sizeBytes).toBeLessThanOrEqual(sharedBudget);
+        }
+        refs.push(agentRefs);
+      }
+
+      expect(sharedCache.sizeBytes).toBeGreaterThan(0);
+      expect(sharedCache.sizeBytes).toBeLessThanOrEqual(sharedBudget);
+
+      for (let agentIndex = 0; agentIndex < agents.length; agentIndex += 1) {
+        const agent = agents[agentIndex]!;
+        for (let blobIndex = 0; blobIndex < 2; blobIndex += 1) {
+          const loaded = await agent.service.loadParts([imagePart(refs[agentIndex]![blobIndex]!)]);
+          const expected = dataUri('image/png', Buffer.alloc(chunkBytes, (agentIndex * 7 + blobIndex + 1) & 0xff).toString('base64'));
+          expect(imageUrl(loaded[0]!)).toBe(expected);
+          expect(sharedCache.sizeBytes).toBeLessThanOrEqual(sharedBudget);
+        }
+      }
+
+      const sizeBeforeOversized = sharedCache.sizeBytes;
+      const oversized = Buffer.alloc(MAX_SINGLE_CACHEABLE_BLOB_BYTES + 1, 0xab);
+      const oversizedRef = await agents[0]!.service.offloadBytes!('image/png', oversized);
+      expect(sharedCache.sizeBytes).toBe(sizeBeforeOversized);
+      const loadedOversized = await agents[0]!.service.loadParts([imagePart(oversizedRef)]);
+      expect(imageUrl(loadedOversized[0]!)).toBe(dataUri('image/png', oversized.toString('base64')));
+      expect(sharedCache.sizeBytes).toBe(sizeBeforeOversized);
+
+      const samePayload = Buffer.alloc(16 * 1024, 0x55);
+      const refA = await agents[0]!.service.offloadBytes!('image/png', samePayload);
+      const refB = await agents[1]!.service.offloadBytes!('image/png', samePayload);
+      expect(refA).toBe(refB);
+      const hash = refA.slice('blobref:image/png;'.length);
+      await store.delete('sessions/s0/agents/agent-0/blobs', hash);
+      expect(imageUrl((await agents[0]!.service.loadParts([imagePart(refA)]))[0]!)).toBe(MISSING_MEDIA_PLACEHOLDER);
+      expect(imageUrl((await agents[1]!.service.loadParts([imagePart(refB)]))[0]!)).toBe(dataUri('image/png', samePayload.toString('base64')));
+
+      const beforeDisposeBytes = sharedCache.sizeBytes;
+      expect(beforeDisposeBytes).toBeGreaterThan(0);
+      for (const agent of agents) {
+        await agent.scope.dispose();
+      }
+      expect(sharedCache.sizeBytes).toBe(0);
+    } finally {
+      await multiHost.dispose();
     }
   });
 });

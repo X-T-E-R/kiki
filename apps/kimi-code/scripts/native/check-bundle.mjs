@@ -45,7 +45,7 @@ function isIdentChar(code) {
   );
 }
 
-function stripComments(text, { maskLiterals = false } = {}) {
+function stripComments(text, { maskLiterals = false, maskNonSpecifierLiterals = false } = {}) {
   const out = [];
   const length = text.length;
   // Track template literal `${ ... }` brace nesting so closing `}` resumes template scanning.
@@ -53,6 +53,8 @@ function stripComments(text, { maskLiterals = false } = {}) {
   let braceDepth = 0;
   let lastTokenKind = 'punct';
   let lastWord = '';
+  let lastPunct = '';
+  let wordBeforeOpenParen = '';
   let index = 0;
 
   const canStartRegex = () => {
@@ -104,9 +106,15 @@ function stripComments(text, { maskLiterals = false } = {}) {
         index += 1;
         if (cur === quote || cur === '\n') break;
       }
-      out.push(maskLiterals ? `${quote}${quote}` : text.slice(start, index));
+      const isModuleSpecifier =
+        (lastTokenKind === 'word' && (lastWord === 'from' || lastWord === 'import')) ||
+        (lastTokenKind === 'punct' && lastPunct === '(' && (wordBeforeOpenParen === 'require' || wordBeforeOpenParen === 'import'));
+      const maskString = maskLiterals || (maskNonSpecifierLiterals && !isModuleSpecifier);
+      out.push(maskString ? `${quote}${quote}` : text.slice(start, index));
       lastTokenKind = 'value';
       lastWord = '';
+      lastPunct = '';
+      wordBeforeOpenParen = '';
       continue;
     }
 
@@ -138,7 +146,7 @@ function stripComments(text, { maskLiterals = false } = {}) {
         }
         index += 1;
       }
-      if (maskLiterals) {
+      if (maskLiterals || maskNonSpecifierLiterals) {
         const rawSlice = text.slice(start, index);
         const newlines = rawSlice.replace(/[^\n]/g, '');
         out.push(`${ch}${newlines}${enteredExpr ? '${' : '`'}`);
@@ -147,6 +155,8 @@ function stripComments(text, { maskLiterals = false } = {}) {
       }
       lastTokenKind = enteredExpr ? 'punct' : 'value';
       lastWord = '';
+      lastPunct = enteredExpr ? '{' : '';
+      wordBeforeOpenParen = '';
       continue;
     }
 
@@ -171,9 +181,11 @@ function stripComments(text, { maskLiterals = false } = {}) {
         }
         index += 1;
       }
-      out.push(maskLiterals ? '/x/' : text.slice(start, index));
+      out.push(maskLiterals || maskNonSpecifierLiterals ? '/x/' : text.slice(start, index));
       lastTokenKind = 'value';
       lastWord = '';
+      lastPunct = '';
+      wordBeforeOpenParen = '';
       continue;
     }
 
@@ -186,6 +198,8 @@ function stripComments(text, { maskLiterals = false } = {}) {
       out.push(word);
       lastTokenKind = 'word';
       lastWord = word;
+      lastPunct = '';
+      wordBeforeOpenParen = '';
       continue;
     }
 
@@ -194,6 +208,8 @@ function stripComments(text, { maskLiterals = false } = {}) {
       out.push(ch);
       lastTokenKind = 'punct';
       lastWord = '';
+      lastPunct = '{';
+      wordBeforeOpenParen = '';
       index += 1;
       continue;
     }
@@ -203,6 +219,8 @@ function stripComments(text, { maskLiterals = false } = {}) {
       out.push(ch);
       lastTokenKind = 'punct';
       lastWord = '';
+      lastPunct = '}';
+      wordBeforeOpenParen = '';
       index += 1;
       continue;
     }
@@ -211,12 +229,18 @@ function stripComments(text, { maskLiterals = false } = {}) {
     if (ch !== ' ' && ch !== '\t' && ch !== '\r' && ch !== '\n') {
       if (ch === ')' || ch === ']') {
         lastTokenKind = 'value';
+        lastPunct = ch;
+        wordBeforeOpenParen = '';
       } else if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
         out.push(next);
         index += 1;
         lastTokenKind = 'value';
+        lastPunct = '';
+        wordBeforeOpenParen = '';
       } else {
+        wordBeforeOpenParen = ch === '(' && lastTokenKind === 'word' ? lastWord : '';
         lastTokenKind = 'punct';
+        lastPunct = ch;
       }
       lastWord = '';
     }
@@ -227,7 +251,7 @@ function stripComments(text, { maskLiterals = false } = {}) {
 }
 
 function executableLines(text) {
-  return stripComments(text)
+  return stripComments(text, { maskNonSpecifierLiterals: true })
     .split('\n')
     .map((line) => line.trim())
     .filter((line) => line.length > 0);
@@ -257,12 +281,11 @@ export function checkBundle(bundlePath, { worker = false } = {}) {
     for (const match of line.matchAll(/(?<![.\w])import\(\s*["']([^"']+)["']\s*\)/g)) {
       checkSpecifier(match[1], 'dynamic import');
     }
-    if (line.startsWith('import ')) {
-      for (const match of line.matchAll(/\bfrom\s+["']([^"']+)["']/g)) {
-        checkSpecifier(match[1], 'import');
-      }
-      const sideEffect = line.match(/^import\s*["']([^"']+)["']/);
-      if (sideEffect) checkSpecifier(sideEffect[1], 'import');
+    for (const match of line.matchAll(/(?<![.\w])import\b[^;\n]*?\bfrom\s*["']([^"']+)["']/g)) {
+      checkSpecifier(match[1], 'import');
+    }
+    for (const match of line.matchAll(/(?<![.\w])import\s*["']([^"']+)["']/g)) {
+      checkSpecifier(match[1], 'import');
     }
   }
 

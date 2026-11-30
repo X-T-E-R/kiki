@@ -1,10 +1,34 @@
 import type { ContentPart } from '#/kosong/contract/message';
 import type { HostPinnedRefRecord } from '#/agent/media/hostPinnedMedia';
+import { isSharedPointerCage } from '#/_base/node/resourceDefaults';
 
 import { createDecorator } from '#/_base/di/instantiation';
 
 export const BLOBREF_PROTOCOL = 'blobref:';
 export const MISSING_MEDIA_PLACEHOLDER = '[media missing]';
+export const MAX_SINGLE_CACHEABLE_BLOB_BYTES = 2 * 1024 * 1024;
+export const SHARED_CAGE_AGENT_BLOB_CACHE_BYTES = 64 * 1024 * 1024;
+export const DEFAULT_AGENT_BLOB_CACHE_BYTES = 128 * 1024 * 1024;
+
+export function defaultAgentBlobCacheMaxBytes(sharedCage: boolean = isSharedPointerCage()): number {
+  return sharedCage ? SHARED_CAGE_AGENT_BLOB_CACHE_BYTES : DEFAULT_AGENT_BLOB_CACHE_BYTES;
+}
+
+export interface IAgentBlobCache {
+  readonly _serviceBrand: undefined;
+  readonly sizeBytes: number;
+  readonly maxSizeBytes: number;
+
+  get(key: string): Buffer | undefined;
+  set(key: string, value: Buffer): void;
+  delete(key: string): boolean;
+  deleteByPrefix(prefix: string): number;
+  clear(): void;
+}
+
+export const IAgentBlobCache = createDecorator<IAgentBlobCache>(
+  'agentBlobCache',
+);
 
 export class CheckpointBlobMissingError extends Error {
   constructor(readonly ref: string) {

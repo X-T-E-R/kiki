@@ -405,7 +405,7 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
         const meta = this.ensureMeta(key);
         const ctx = new FoldContextImpl(this, silent, pluginRegistry, anchor);
         let previous = this.agentState.get(key);
-        const tracksPatches = !silent || keepsUndoCheckpoints(key) || meta.checkpoints.length > 0;
+        const tracksPatches = keepsUndoCheckpoints(key) || meta.checkpoints.length > 0;
         const protocolWrapperOnly =
           !hasDomainFoldForEventType(key, event.type) &&
           event.type !== 'context.undo';
@@ -415,7 +415,7 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
         if (protocolWrapperOnly) {
           fold(previous, event, ctx);
           next = previous;
-        } else if (!tracksPatches && key.replayable.directSilentFold === true) {
+        } else if (silent && !tracksPatches && key.replayable.directSilentFold === true) {
           const direct = fold(previous, event, ctx);
           next = direct === undefined ? previous : direct;
         } else {
@@ -450,7 +450,9 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
           previous = restored;
           [next, patches, inversePatches] = produceWithPatches<any>(restored, ctx.afterUndo);
         }
-        const compacted = compactArrayReplacement(previous, next, patches, inversePatches);
+        const compacted = patches.length === 0 && inversePatches.length === 0
+          ? { patches, inversePatches }
+          : compactArrayReplacement(previous, next, patches, inversePatches);
         prepared.push({ key, meta, ctx, next, ...compacted });
       }
     }
@@ -527,7 +529,11 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
       }
       return;
     }
-    if (!keepsUndoCheckpoints(key) && meta.history.length > HISTORY_TAIL) {
+    if (!keepsUndoCheckpoints(key)) {
+      meta.history.length = 0;
+      return;
+    }
+    if (meta.history.length > HISTORY_TAIL) {
       meta.history.splice(0, meta.history.length - HISTORY_TAIL);
     }
   }
@@ -687,10 +693,10 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
       for (const key of keys) {
         const meta = this.ensureMeta(key);
         const rawValue = this.agentState.get(key);
-        const dehydrateState = key.replayable.blobs?.dehydrateState;
-        const value = dehydrateState === undefined
+        const blobs = key.replayable.blobs;
+        const value = blobs?.dehydrateState === undefined
           ? rawValue
-          : await dehydrateState(rawValue, offloadTransform);
+          : await blobs.dehydrateState(rawValue, offloadTransform);
         if (!this.checkpointStable(generation, revision, signal)) return false;
         serializedStates.push({
           name: key.name,
@@ -1069,10 +1075,10 @@ export class EventDispatcherService extends Service implements IEventDispatcher 
         for (const key of keys) {
           const meta = this.ensureMeta(key);
           const rawValue = this.agentState.get(key);
-          const dehydrateState = key.replayable.blobs?.dehydrateState;
-          const value = dehydrateState === undefined
+          const blobs = key.replayable.blobs;
+          const value = blobs?.dehydrateState === undefined
             ? rawValue
-            : await dehydrateState(rawValue, offloadTransform);
+            : await blobs.dehydrateState(rawValue, offloadTransform);
           if (!this.isCheckpointGenerationCurrent(generation) || this.restorePhase !== 'restoring') {
             return false;
           }

@@ -121,6 +121,7 @@ export interface TurnStepCompletedPayload {
   readonly llmClientConsumeMs?: number;
   readonly providerFinishReason?: FinishReason;
   readonly rawFinishReason?: string;
+  readonly providerMessageId?: string;
 }
 
 export class TurnStepCompleted extends Event2<TurnStepCompletedPayload> {

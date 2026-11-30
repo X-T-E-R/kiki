@@ -25,6 +25,7 @@ export interface HostFsWatchOptions {
   readonly recursive?: boolean;
   readonly ignored?: HostFsWatchIgnore;
   readonly signal?: boolean;
+  readonly emitChangedPath?: boolean;
 }
 
 export interface IHostFsWatchHandle extends IDisposable {

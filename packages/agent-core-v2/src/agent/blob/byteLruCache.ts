@@ -12,6 +12,14 @@ export class ByteLruCache {
     }
   }
 
+  get sizeBytes(): number {
+    return this.cache?.calculatedSize ?? 0;
+  }
+
+  get maxSizeBytes(): number {
+    return this.maxBytes;
+  }
+
   get(key: string): Buffer | undefined {
     return this.cache?.get(key);
   }
@@ -27,5 +35,21 @@ export class ByteLruCache {
 
   delete(key: string): boolean {
     return this.cache?.delete(key) ?? false;
+  }
+
+  deleteByPrefix(prefix: string): number {
+    if (this.cache === undefined) return 0;
+    let deleted = 0;
+    for (const key of this.cache.keys()) {
+      if (key.startsWith(prefix)) {
+        this.cache.delete(key);
+        deleted += 1;
+      }
+    }
+    return deleted;
+  }
+
+  clear(): void {
+    this.cache?.clear();
   }
 }

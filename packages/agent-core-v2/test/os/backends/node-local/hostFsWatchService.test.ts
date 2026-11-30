@@ -597,4 +597,41 @@ describe('host filesystem change notifications', () => {
     expect(logWarn).not.toHaveBeenCalled();
     await liveHandle.dispose();
   });
+
+  it('emits actual changed paths over a single native recursive watch when emitChangedPath is enabled', async () => {
+    const existing = new Set<string>(['/sessions', '/sessions/ws1/s1/session-meta/state.json']);
+    let listener: ((eventType: string, filename: string | null) => void) | undefined;
+    const watchNative = vi.fn((_root, cb) => {
+      listener = cb;
+      return { close: vi.fn(), on: vi.fn() };
+    });
+    const watchFallback = vi.fn(() => { throw new Error('unexpected chokidar fallback'); });
+    const service = new HostFsWatchService({
+      platform: 'win32',
+      homeDir: '/Users/example',
+      exists: (p) => existing.has(p.replaceAll('\\', '/')),
+      watchNative,
+      watchFallback,
+      scheduleRetry: () => ({ dispose: () => {} }),
+    });
+    const events: HostFsChange[] = [];
+    handle = service.watch('/sessions', {
+      signal: true,
+      emitChangedPath: true,
+      ignored: (p) => p.replaceAll('\\', '/').includes('wire.jsonl'),
+    });
+    handle.onDidChange((event) => events.push(event));
+    await handle.ready;
+
+    expect(watchNative).toHaveBeenCalledTimes(1);
+    expect(watchFallback).not.toHaveBeenCalled();
+
+    listener?.('change', 'ws1/s1/agents/main/wire.jsonl');
+    listener?.('change', 'ws1/s1/session-meta/state.json');
+    listener?.('rename', 'ws1/s2');
+    expect(events.map((e) => ({ path: e.path.replaceAll('\\', '/'), action: e.action }))).toEqual([
+      { path: '/sessions/ws1/s1/session-meta/state.json', action: 'modified' },
+      { path: '/sessions/ws1/s2', action: 'deleted' },
+    ]);
+  });
 });
