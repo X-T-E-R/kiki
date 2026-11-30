@@ -2345,7 +2345,10 @@ const MessageViewRow = memo(function MessageViewRow({
   agentId,
   agentNames,
   senderIdentities,
+  childBlocks,
+  forest,
   onOpenAgent,
+  onLocateDispatch,
   onOpenProcess,
   blockOrder,
   rowActions,
@@ -2360,7 +2363,10 @@ const MessageViewRow = memo(function MessageViewRow({
   agentId: string;
   agentNames: ReadonlyMap<string, string>;
   senderIdentities?: ReadonlyMap<string, SenderIdentity>;
+  childBlocks: ReadonlyMap<string, SubagentBlock>;
+  forest?: AgentForest;
   onOpenAgent?: (agentId: string) => void;
+  onLocateDispatch?: (agentId: string, cardId?: string) => void;
   onOpenProcess?: (turnId: string | undefined, blockId?: string) => void;
   /** blockId → index in `state.blocks`: a row's real place in the gallery. */
   blockOrder: ReadonlyMap<string, number>;
@@ -2454,7 +2460,7 @@ const MessageViewRow = memo(function MessageViewRow({
           ? undefined
           : <>{readerTurnIds.map((id) => <TurnStructureReader key={id} turnId={id} />)}</>}
         renderMember={(member) =>
-          withGalleryOrder(member.id, agentId, blockOrder, member.kind === 'tool' ? (
+          withGalleryOrder(member.kind === 'subagent-ended' ? member.note.id : member.id, agentId, blockOrder, member.kind === 'tool' ? (
             <ToolCard nested block={member} agentId={agentId} agentNames={agentNames} onOpenAgent={onOpenAgent} />
           ) : member.kind === 'user' ? (
             <InboundCommRow block={member} nested senderIdentities={senderIdentities} onOpenAgent={onOpenAgent} />
@@ -2469,6 +2475,8 @@ const MessageViewRow = memo(function MessageViewRow({
             </p>
           ) : member.kind === 'subagent' ? (
             <SubagentEventLine block={member} onOpen={onOpenAgent === undefined ? undefined : () => { onOpenAgent(member.subagentId); }} />
+          ) : member.kind === 'subagent-ended' ? (
+            <EndedRow ending={member} forest={forest} childBlocks={childBlocks} onOpenAgent={onOpenAgent} onLocateDispatch={onLocateDispatch} />
           ) : member.kind === 'subagent-event' ? (
             <SubagentEventRow block={member} onOpenAgent={onOpenAgent} />
           ) : member.kind === 'notice' ? (
@@ -4672,12 +4680,13 @@ export const Transcript = memo(function Transcript({
         failedTurnIds,
         personaName: messageContext.persona?.name,
         forest: stableForest,
+        tasks: state.tasks,
         timelineCrossThread,
         timelineRoomMessage,
       })
         .filter((node) => node.kind !== 'activity-summary' || !isSilentActivity(node))
       : []),
-    [view, timelineBlocks, turnBusy, runningTurnId, failedTurnIds, messageContext.persona?.name, stableForest, timelineCrossThread, timelineRoomMessage],
+    [view, timelineBlocks, turnBusy, runningTurnId, failedTurnIds, messageContext.persona?.name, stableForest, state.tasks, timelineCrossThread, timelineRoomMessage],
   );
   const messageNodes = useMemo<readonly MessageTimelineNode[]>(
     () => (view === 'message'
@@ -6001,7 +6010,7 @@ export const Transcript = memo(function Transcript({
     };
     const nodeMayTouchEditor = (node: Node): boolean => {
       if (!(node instanceof Element)) return false;
-      return node.hasAttribute('data-edit-editor') || node.querySelector('[data-edit-editor]') !== null;
+      return Object.hasOwn(node.dataset, "editEditor") || node.querySelector('[data-edit-editor]') !== null;
     };
     updateEditingRows();
     const observer = new MutationObserver((records) => {
@@ -7136,7 +7145,10 @@ export const Transcript = memo(function Transcript({
                           agentId={agentId}
                           agentNames={agentNames}
                           senderIdentities={senderIdentities}
+                          childBlocks={childBlocks}
+                          forest={stableForest}
                           onOpenAgent={onOpenAgent}
+                          onLocateDispatch={handleLocateDispatch}
                           onOpenProcess={view === 'message' ? openProcessAt : undefined}
                           blockOrder={blockOrder}
                           rowActions={readOnly ? undefined : rowActions}

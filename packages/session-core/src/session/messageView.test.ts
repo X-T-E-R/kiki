@@ -759,4 +759,128 @@ describe('message view', () => {
       'tool:ts-run',
     ]);
   });
+
+  it('projects cross-turn subagent completions into SubagentEnding members with agentsDone while keeping same-turn completions absorbed', () => {
+    const dispatchCard: Block = {
+      kind: 'subagent',
+      id: 'sub-card-1',
+      subagentId: 'agent-1095',
+      taskId: 'task-1095',
+      parentAgentId: 'main',
+      parentToolCallId: 'tc-dispatch-1',
+      parentTurnId: 't1',
+      name: 'storefront_cleanup_owner',
+      description: 'Clean up README storefront',
+      model: 'gemini-4-neon',
+      thinkingEffort: 'xhigh',
+      status: 'completed',
+      summary: undefined,
+      error: undefined,
+      endedAt: undefined,
+      toolCallCount: 0,
+      transcript: [],
+    };
+    const sameTurnComplete: Block = {
+      kind: 'subagent-event',
+      id: 'subagent-event-agent-1095-completed-task-1095',
+      subagentId: 'agent-1095',
+      parentAgentId: 'main',
+      name: 'storefront_cleanup_owner',
+      event: 'completed',
+      status: 'completed',
+      at: '2026-01-01T00:00:30Z',
+      turnId: 't1',
+    };
+    const crossTurnTaskNote: Block = {
+      kind: 'system',
+      id: 'sys-task-1095',
+      variant: 'task',
+      taskId: 'task-1095',
+      text: 'Background agent completed\nStorefront polish landed cleanly.',
+      createdAt: '2026-01-01T00:02:00Z',
+      turnId: 't2',
+      taskNotification: {
+        type: 'task.completed',
+        sourceId: 'task-1095',
+        agentId: 'agent-1095',
+        status: 'completed',
+        outputPreview: 'Storefront polish landed cleanly.',
+      },
+    };
+    const crossTurnCompleteEvent: Block = {
+      kind: 'subagent-event',
+      id: 'subagent-event-agent-1095-completed-task-1095',
+      subagentId: 'agent-1095',
+      parentAgentId: 'main',
+      name: 'storefront_cleanup_owner',
+      event: 'completed',
+      status: 'completed',
+      at: '2026-01-01T00:02:00Z',
+      turnId: 't2',
+    };
+    const failedCrossTurnNote: Block = {
+      kind: 'system',
+      id: 'sys-task-fail',
+      variant: 'task',
+      taskId: 'task-fail',
+      text: 'Background agent failed\nBuild exited with code 1.',
+      createdAt: '2026-01-01T00:03:00Z',
+      turnId: 't3',
+    };
+
+    const view = projectMessageView(
+      [
+        { kind: 'user', id: 'u1', text: 'Polish storefront', createdAt: '2026-01-01T00:00:00Z', turnId: 't1' },
+        dispatchCard,
+        { kind: 'assistant', id: 'a1', text: 'Dispatched.', streaming: false, createdAt: '2026-01-01T00:00:10Z', turnId: 't1' },
+        crossTurnTaskNote,
+        crossTurnCompleteEvent,
+        { kind: 'assistant', id: 'a2', text: 'Merged.', streaming: false, createdAt: '2026-01-01T00:02:10Z', turnId: 't2' },
+        failedCrossTurnNote,
+        { kind: 'assistant', id: 'a3', text: 'Build failed.', streaming: false, createdAt: '2026-01-01T00:03:10Z', turnId: 't3' },
+      ],
+      {
+        completedTurnIds: ['t1', 't2', 't3'],
+        tasks: [
+          { id: 'task-1095', agent_id: 'agent-1095', status: 'completed', output_preview: 'Storefront polish landed cleanly.' },
+          { id: 'task-fail', agent_id: 'agent-fail', status: 'failed', output_preview: 'Build exited with code 1.' },
+        ],
+      },
+    );
+
+    const summaries = view.filter((node) => node.kind === 'activity-summary');
+    expect(summaries).toHaveLength(3);
+    // Turn 1: dispatch only, no agentsDone
+    expect(summaries[0]!.counts.subagents).toBe(1);
+    expect(summaries[0]!.agentsDone).toBeUndefined();
+    // Turn 2: cross-turn completion emits SubagentEnding and dedupes matching subagent-event
+    expect(summaries[1]!.agentsDone).toBe(1);
+    expect(summaries[1]!.failed).toBe(0);
+    expect(summaries[1]!.members.map((m) => m.kind)).toEqual(['subagent-ended']);
+    // Turn 3: failed cross-turn completion increments both agentsDone and failed
+    expect(summaries[2]!.agentsDone).toBe(1);
+    expect(summaries[2]!.failed).toBe(1);
+    expect(summaries[2]!.members[0]?.kind === 'subagent-ended' && summaries[2]!.members[0].outcome).toBe('failed');
+
+    // Cross-turn terminal subagent-event WITHOUT a SystemBlock notification is preserved (not eaten by t1 card).
+    const eventOnly = projectMessageView(
+      [
+        dispatchCard,
+        { kind: 'assistant', id: 'a1', text: 'Dispatched.', streaming: false, createdAt: '2026-01-01T00:00:10Z', turnId: 't1' },
+        crossTurnCompleteEvent,
+        { kind: 'assistant', id: 'a2', text: 'All done.', streaming: false, createdAt: '2026-01-01T00:02:10Z', turnId: 't2' },
+      ],
+      { completedTurnIds: ['t1', 't2'] },
+    );
+    const eventOnlySummaries = eventOnly.filter((node) => node.kind === 'activity-summary');
+    expect(eventOnlySummaries).toHaveLength(2);
+    expect(eventOnlySummaries[1]!.agentsDone).toBe(1);
+    expect(eventOnlySummaries[1]!.members.map((m) => m.kind)).toEqual(['subagent-event']);
+
+    // Same-turn completion stays absorbed into the dispatch card.
+    const sameTurn = projectMessageView([dispatchCard, sameTurnComplete], { completedTurnIds: ['t1'] });
+    const sameTurnSummary = sameTurn.find((node) => node.kind === 'activity-summary');
+    expect(sameTurnSummary?.agentsDone).toBeUndefined();
+    expect(sameTurnSummary?.members.map((m) => m.kind)).toEqual(['subagent']);
+  });
 });

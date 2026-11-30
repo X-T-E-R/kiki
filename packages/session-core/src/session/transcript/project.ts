@@ -83,6 +83,9 @@ import {
   type ThinkingBlock,
 } from './types';
 import { projectSendMessages } from '../messageView';
+import { mergeTaskNotifications } from './timelinePlacement';
+
+export { mergeTaskNotifications };
 import { questionAnswerTexts } from './questionAnswers';
 
 export type AgentTranscriptProjectionSource = {
@@ -5321,26 +5324,6 @@ function reconcileQuestionTaskNotifications(
     };
   }
   return droppedIndices.size === 0 ? out : out.filter((_block, index) => !droppedIndices.has(index));
-}
-
-/** One terminal notification per task execution, preferring its delivered receipt over a summary echo. */
-export function mergeTaskNotifications<T extends { readonly kind: string; readonly id: string; readonly variant?: string; readonly taskId?: string }>(nodes: readonly T[]): T[] {
-  const out: T[] = [];
-  const indexByTask = new Map<string, number>();
-  for (const node of nodes) {
-    if (node.kind !== 'system' || node.variant !== 'task' || node.taskId === undefined || node.taskId === '') {
-      out.push(node);
-      continue;
-    }
-    const index = indexByTask.get(node.taskId);
-    if (index === undefined) {
-      indexByTask.set(node.taskId, out.length);
-      out.push(node);
-    } else if (out[index]!.id.startsWith('system-agent-frame-task-notified:') && !node.id.startsWith('system-agent-frame-task-notified:')) {
-      out[index] = node;
-    }
-  }
-  return out;
 }
 
 function isMarkerDivider(block: Block | undefined): block is NoticeBlock {

@@ -1116,4 +1116,78 @@ describe('message view (Bot mode)', () => {
     // Outbound AgentNotify stays visible as a calm standalone comm tool row.
     expect(view.container.querySelector('[data-block-id="an-out"]')).not.toBeNull();
   });
+
+  it('displays cross-turn subagent completion timelines in Message View even without tools in the wakeup turn', async () => {
+    const dispatchCard: Block = {
+      kind: 'subagent',
+      id: 'sub-card-msg-1',
+      subagentId: 'agent-storefront',
+      taskId: 'task-storefront',
+      parentAgentId: 'main',
+      parentToolCallId: 'tc-dispatch-msg-1',
+      parentTurnId: 't1',
+      name: 'storefront_cleanup_owner',
+      description: 'Polish README & social preview',
+      model: 'gemini-4-neon',
+      thinkingEffort: 'xhigh',
+      status: 'completed',
+      summary: undefined,
+      error: undefined,
+      endedAt: undefined,
+      toolCallCount: 0,
+      transcript: [],
+    };
+    const completionNote: Block = {
+      kind: 'system',
+      id: 'sys-complete-storefront',
+      variant: 'task',
+      taskId: 'task-storefront',
+      text: 'Background agent completed\nStorefront polish approved and committed.',
+      createdAt: '2026-01-01T00:02:00Z',
+      turnId: 't2',
+      taskNotification: {
+        type: 'task.completed',
+        sourceId: 'task-storefront',
+        agentId: 'agent-storefront',
+        status: 'completed',
+        outputPreview: 'Storefront polish approved and committed.',
+      },
+    };
+    const blocks: Block[] = [
+      user('u1', '顺手整顿一下门面', 't1'),
+      dispatchCard,
+      assistant('a1', '已派发后台子智能体处理。', 't1'),
+      completionNote,
+      assistant('a2', '门面已经整顿并合入主线。', 't2'),
+    ];
+    const { container } = await render(
+      timeline(blocks, 'message', {
+        tasks: [
+          {
+            id: 'task-storefront',
+            kind: 'subagent',
+            agent_id: 'agent-storefront',
+            description: 'Polish README & social preview',
+            status: 'completed',
+            started_at: '2026-01-01T00:00:01Z',
+            completed_at: '2026-01-01T00:02:00Z',
+            output_preview: 'Storefront polish approved and committed.',
+          },
+        ],
+      }),
+    );
+
+    const toggles = [...container.querySelectorAll<HTMLButtonElement>('[data-activity-summary-toggle]')];
+    expect(toggles).toHaveLength(2);
+    expect(toggles[0]?.textContent).toContain('1 个子智能体');
+    expect(toggles[1]?.textContent).toContain('1 个子智能体完成');
+
+    await act(async () => { toggles[1]!.click(); });
+    const members = container.querySelector('[data-activity-summary-members]');
+    const endedRow = members?.querySelector('[data-subagent-ended="agent-storefront"]');
+    expect(endedRow).not.toBeNull();
+    expect(endedRow.dataset.subagentOutcome).toBe('completed');
+    expect(members?.textContent).toContain('storefront_cleanup_owner');
+    expect(members?.textContent).toContain('Storefront polish approved and committed.');
+  });
 });

@@ -29,7 +29,24 @@ import {
   isRoomUserBlock,
   isStandaloneCommTool,
 } from './timelinePredicates';
-import { mergeTaskNotifications } from './transcript/project';
+import {
+  buildNoticePlacementContext,
+  classifyNoticePlacement,
+  mergeTaskNotifications,
+  type NoticePlacementContext,
+} from './transcript/timelinePlacement';
+import type {
+  Block,
+  EndingTask,
+  ShellBlock,
+  SubagentBlock,
+  SubagentEnding,
+  SubagentOutcome,
+  SystemBlock,
+  ThinkingBlock,
+  ToolBlock,
+  UserBlock,
+} from './transcript/types';
 
 export {
   effectiveSubagentStatus,
@@ -40,8 +57,7 @@ export {
   isRoomUserBlock,
   isStandaloneCommTool,
 };
-import { buildNoticePlacementContext, classifyNoticePlacement, type NoticePlacementContext } from './transcript/timelinePlacement';
-import type { Block, ShellBlock, SubagentBlock, SystemBlock, ThinkingBlock, ToolBlock, UserBlock } from './transcript';
+export type { EndingTask, SubagentEnding, SubagentOutcome };
 
 export interface ToolGroup {
   readonly kind: 'tool-group';
@@ -71,29 +87,6 @@ export interface ToolGroup {
 }
 
 export type DisplayNode = Block | ToolGroup | HistoryFold | SubagentGroup | MediaRun | SubagentEnding;
-
-export type SubagentOutcome = 'completed' | 'failed' | 'cancelled' | 'timedOut';
-
-/**
- * A subagent's run ended in a later turn than the one that dispatched it:
- * the task notification, read as the agent it is about. When the dispatch
- * sits in the same turn the card itself carries the end and no row is made.
- */
-export interface SubagentEnding {
-  readonly kind: 'subagent-ended';
-  readonly id: string;
-  readonly turnId: string | undefined;
-  readonly agentId: string;
-  readonly taskId: string;
-  readonly task?: EndingTask;
-  readonly outcome: SubagentOutcome;
-  /** The notification this row stands for (its text is the fallback receipt). */
-  readonly note: SystemBlock;
-  /** The dispatch card is on this page, so the row can point back to it. */
-  readonly dispatchOnPage: boolean;
-  /** Specific run card id on this page when multiple runs exist for the same agent. */
-  readonly dispatchCardId?: string;
-}
 
 /**
  * Two or more subagents dispatched together while at least one still runs:
@@ -407,18 +400,6 @@ export function latestTurnId(nodes: readonly DisplayNode[]): string | undefined 
   return undefined;
 }
 /** Just the fields of a session task this needs. */
-export interface EndingTask {
-  readonly id: string;
-  readonly agent_id?: string;
-  readonly status: string;
-  readonly stop_reason?: string;
-  readonly started_at?: string;
-  readonly completed_at?: string;
-  readonly output_preview?: string;
-  readonly model?: string;
-  readonly thinking_effort?: string;
-}
-
 function outcomeOf(task: EndingTask | undefined, note: SystemBlock): SubagentOutcome {
   // The headline ("Background agent failed") is agent-core's; the task
   // record wins when it knows.

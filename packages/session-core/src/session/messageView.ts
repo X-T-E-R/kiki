@@ -1,5 +1,6 @@
 import type { TimelineCrossThreadDisplay, TimelineRoomMessageDisplay } from '../settings/settings';
 import type { AgentForest } from './agentTree';
+import { readSubagentEndings } from './grouping';
 import {
   effectiveSubagentStatus,
   isCrossThreadUserBlock,
@@ -16,8 +17,8 @@ import {
   type NoticePlacementContext,
 } from './transcript/timelinePlacement';
 import type {
-  ActivitySummary, AssistantBlock, Block, MessageAttachment, MessageBlock, MessageChannelDelivery, MessageReach,
-  NoticeBlock, SubagentBlock, ToolBlock, UserBlock,
+  ActivitySummary, ActivitySummaryMember, AssistantBlock, Block, EndingTask, MessageAttachment, MessageBlock,
+  MessageChannelDelivery, MessageReach, NoticeBlock, SubagentBlock, ToolBlock, UserBlock,
 } from './transcript/types';
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -188,6 +189,8 @@ export interface MessageViewOptions {
    * transcript snapshot still says `running` after the child already finished.
    */
   readonly forest?: AgentForest;
+  /** Session tasks used to turn cross-turn task notifications into `SubagentEnding` rows. */
+  readonly tasks?: readonly EndingTask[];
   /** User preference for cross-thread/agent messages (`fold` folds settled rows into `ActivitySummary`). */
   readonly timelineCrossThread?: TimelineCrossThreadDisplay;
   /** User preference for room/group-chat messages (`fold` folds settled rows into `ActivitySummary`). */
@@ -213,7 +216,12 @@ function replySpeech(block: AssistantBlock, turn: string): MessageBlock {
   };
 }
 
-function turnId(block: Block): string | undefined {
+function normTurn(value: string | undefined): string | undefined {
+  if (value === undefined || value === '') return undefined;
+  return value.startsWith('t') ? value : `t${value}`;
+}
+
+function turnId(block: ActivitySummaryMember): string | undefined {
   if (block.kind === 'subagent') return block.parentTurnId;
   if (block.kind === 'question' || block.kind === 'approval') {
     return block.request.turn_id === undefined ? undefined : `t${block.request.turn_id}`;
@@ -227,8 +235,7 @@ function isNativeSendMessageCall(block: Block): boolean {
     block.toolCallId !== undefined && !block.toolCallId.startsWith('external:');
 }
 
-const SUBAGENT_CARD_ABSORBED_EVENTS: ReadonlySet<string> = new Set([
-  'spawned',
+const SUBAGENT_TERMINAL_EVENTS: ReadonlySet<string> = new Set([
   'completed',
   'failed',
   'cancelled',
@@ -245,18 +252,31 @@ function toolDescriptionArg(tool: ToolBlock): string | undefined {
  * spawned child renders once (instead of AgentRun tool + SubagentBlock +
  * spawned event = 3 redundant rows) and successful AgentSend/resume calls do
  * not echo alongside their lifecycle rows. Failed dispatch calls stay visible.
+ * Cross-turn terminal subagent events are kept unless already represented by a
+ * `SubagentEnding` row.
  */
-function dedupeActivityBlocks(blocks: readonly Block[]): {
-  readonly blocks: readonly Block[];
+function dedupeActivityBlocks(blocks: readonly ActivitySummaryMember[]): {
+  readonly blocks: readonly ActivitySummaryMember[];
   readonly absorbedDurationByBlockId: ReadonlyMap<string, number>;
 } {
   const cards = new Set<string>();
   const cardTaskIds = new Set<string>();
   const cardCountByAgent = new Map<string, number>();
+  const cardTurnsByAgent = new Map<string, Set<string | undefined>>();
+  const endingTaskIds = new Set<string>();
+  const endingTurnsByAgent = new Map<string, Set<string | undefined>>();
   const dispatchCalls = new Map<string, string>();
   const sentCalls = new Set<string>();
   const resumedCalls = new Set<string>();
   for (const block of blocks) {
+    if (block.kind === 'subagent-ended') {
+      if (block.taskId !== '') endingTaskIds.add(block.taskId);
+      const turns = endingTurnsByAgent.get(block.agentId);
+      const normalized = normTurn(block.turnId);
+      if (turns === undefined) endingTurnsByAgent.set(block.agentId, new Set([normalized]));
+      else turns.add(normalized);
+      continue;
+    }
     if (block.kind === 'subagent-event') {
       if (block.event === 'sent' && block.anchorToolCallId !== undefined) {
         sentCalls.add(block.anchorToolCallId);
@@ -269,10 +289,14 @@ function dedupeActivityBlocks(blocks: readonly Block[]): {
     if (block.kind !== 'subagent') continue;
     cards.add(block.subagentId);
     cardCountByAgent.set(block.subagentId, (cardCountByAgent.get(block.subagentId) ?? 0) + 1);
+    const cardTurn = normTurn(block.parentTurnId);
+    const turns = cardTurnsByAgent.get(block.subagentId);
+    if (turns === undefined) cardTurnsByAgent.set(block.subagentId, new Set([cardTurn]));
+    else turns.add(cardTurn);
     if (block.taskId !== undefined && block.taskId !== '') cardTaskIds.add(block.taskId);
     if (block.parentToolCallId !== undefined && block.parentToolCallId !== '') dispatchCalls.set(block.parentToolCallId, block.id);
   }
-  if (cards.size === 0 && sentCalls.size === 0 && resumedCalls.size === 0) {
+  if (cards.size === 0 && endingTaskIds.size === 0 && endingTurnsByAgent.size === 0 && sentCalls.size === 0 && resumedCalls.size === 0) {
     return { blocks, absorbedDurationByBlockId: new Map() };
   }
 
@@ -297,23 +321,44 @@ function dedupeActivityBlocks(blocks: readonly Block[]): {
     }
   };
 
-  const kept: Block[] = [];
+  const kept: ActivitySummaryMember[] = [];
   for (const block of blocks) {
+    if (block.kind === 'subagent-ended') {
+      kept.push(block);
+      continue;
+    }
     if (block.kind === 'subagent-event') {
       if (block.event === 'resumed' && block.anchorToolCallId !== undefined && dispatchCalls.has(block.anchorToolCallId)) {
         continue;
       }
-      if (cards.has(block.subagentId) && SUBAGENT_CARD_ABSORBED_EVENTS.has(block.event)) {
-        const prefix = `subagent-event-${block.subagentId}-${block.event}-`;
-        if (block.id.startsWith(prefix)) {
-          const eventTaskId = block.id.slice(prefix.length);
-          if (eventTaskId !== '' && cardTaskIds.size > 0 && (cardCountByAgent.get(block.subagentId) ?? 0) > 1) {
-            if (cardTaskIds.has(eventTaskId)) continue;
-          } else {
-            continue;
-          }
+      const prefix = `subagent-event-${block.subagentId}-${block.event}-`;
+      const eventTaskId = block.id.startsWith(prefix) ? block.id.slice(prefix.length) : '';
+      if (block.event === 'spawned' && cards.has(block.subagentId)) {
+        if (eventTaskId !== '' && cardTaskIds.size > 0 && (cardCountByAgent.get(block.subagentId) ?? 0) > 1) {
+          if (cardTaskIds.has(eventTaskId)) continue;
         } else {
           continue;
+        }
+      }
+      if (SUBAGENT_TERMINAL_EVENTS.has(block.event)) {
+        const eventTurn = normTurn(block.turnId);
+        const coveredByEnding =
+          (eventTaskId !== '' && endingTaskIds.has(eventTaskId)) ||
+          endingTurnsByAgent.get(block.subagentId)?.has(eventTurn) === true;
+        if (coveredByEnding) continue;
+        if (cards.has(block.subagentId)) {
+          const cardTurns = cardTurnsByAgent.get(block.subagentId);
+          const sameTurnAsCard =
+            eventTurn === undefined
+              ? (cardTurns?.has(undefined) === true)
+              : (cardTurns?.has(eventTurn) === true);
+          if (sameTurnAsCard) {
+            if (eventTaskId !== '' && cardTaskIds.size > 0 && (cardCountByAgent.get(block.subagentId) ?? 0) > 1) {
+              if (cardTaskIds.has(eventTaskId)) continue;
+            } else {
+              continue;
+            }
+          }
         }
       }
       kept.push(block);
@@ -393,7 +438,7 @@ function isSubagentRunningInActivity(
 }
 
 function activity(
-  members: readonly Block[],
+  members: readonly ActivitySummaryMember[],
   turn: string | undefined,
   turnIds: readonly string[],
   absorbedDurationByBlockId: ReadonlyMap<string, number> | undefined,
@@ -405,6 +450,7 @@ function activity(
   const counts = { tools: 0, reads: 0, commands: 0, thinking: 0, subagents: 0, memories: 0 };
   const subagents = new Set<string>();
   const sentMap = new Map<string, { subagentId: string; name: string; count: number }>();
+  let agentsDone = 0;
   let failed = 0;
   let running = false;
   let durationMs: number | undefined;
@@ -440,14 +486,22 @@ function activity(
       }
       const absorbedMs = absorbedDurationByBlockId?.get(block.id);
       if (absorbedMs !== undefined) durationMs = (durationMs ?? 0) + absorbedMs;
+    } else if (block.kind === 'subagent-ended') {
+      agentsDone += 1;
+      if (block.outcome === 'failed' || block.outcome === 'timedOut') failed += 1;
     } else if (block.kind === 'subagent-event') {
-      subagents.add(block.subagentId);
-      if (block.event === 'sent') {
-        const existing = sentMap.get(block.subagentId);
-        if (existing === undefined) {
-          sentMap.set(block.subagentId, { subagentId: block.subagentId, name: block.name, count: 1 });
-        } else {
-          sentMap.set(block.subagentId, { ...existing, count: existing.count + 1 });
+      if (SUBAGENT_TERMINAL_EVENTS.has(block.event)) {
+        agentsDone += 1;
+        if (block.event === 'failed') failed += 1;
+      } else {
+        subagents.add(block.subagentId);
+        if (block.event === 'sent') {
+          const existing = sentMap.get(block.subagentId);
+          if (existing === undefined) {
+            sentMap.set(block.subagentId, { subagentId: block.subagentId, name: block.name, count: 1 });
+          } else {
+            sentMap.set(block.subagentId, { ...existing, count: existing.count + 1 });
+          }
         }
       }
     } else if (block.kind === 'notice' && block.tone === 'danger') {
@@ -463,6 +517,7 @@ function activity(
     turnIds: turnIds.length > 1 ? turnIds : undefined,
     members,
     counts,
+    agentsDone: agentsDone > 0 ? agentsDone : undefined,
     running,
     failed,
     durationMs,
@@ -493,7 +548,7 @@ function isVisibleNoticeInMessageView(
  */
 export function projectMessageView(blocks: readonly Block[], options: MessageViewOptions = {}): MessageViewNode[] {
   const nodes: MessageViewNode[] = [];
-  let pending: Block[] = [];
+  let pending: ActivitySummaryMember[] = [];
   let pendingTurn: string | undefined;
   let pendingTurns: string[] = [];
   const completed = new Set(options.completedTurnIds ?? []);
@@ -567,7 +622,7 @@ export function projectMessageView(blocks: readonly Block[], options: MessageVie
       reasonCodes: ['message.no_reply'],
     } satisfies NoticeBlock;
   };
-  const pendingSummaries: { readonly index: number; readonly members: readonly Block[]; readonly turn: string | undefined; readonly turnIds: readonly string[] }[] = [];
+  const pendingSummaries: { readonly index: number; readonly members: readonly ActivitySummaryMember[]; readonly turn: string | undefined; readonly turnIds: readonly string[] }[] = [];
   const flush = () => {
     if (pending.length > 0) {
       pendingSummaries.push({ index: nodes.length, members: pending, turn: pendingTurn, turnIds: pendingTurns });
@@ -590,7 +645,8 @@ export function projectMessageView(blocks: readonly Block[], options: MessageVie
     const messages = projectSendMessages(block);
     return messages.length === 0 ? [block] : messages;
   });
-  const { blocks: projected, absorbedDurationByBlockId } = dedupeActivityBlocks(rawProjected);
+  const withEndings = readSubagentEndings(rawProjected, options.tasks ?? []) as ActivitySummaryMember[];
+  const { blocks: projected, absorbedDurationByBlockId } = dedupeActivityBlocks(withEndings);
   for (const block of projected) {
     const turn = turnId(block);
     if (turn !== undefined && lastTurn !== undefined && turn !== lastTurn) {
@@ -625,10 +681,10 @@ export function projectMessageView(blocks: readonly Block[], options: MessageVie
           ? options.timelineRoomMessage !== 'fold'
           : options.timelineCrossThread !== 'fold'
     );
-    const visible = userVisible || block.kind === 'message' || block.kind === 'question'
+    const visible = block.kind !== 'subagent-ended' && (userVisible || block.kind === 'message' || block.kind === 'question'
       || block.kind === 'approval'
       || commToolVisible
-      || (block.kind === 'notice' && isVisibleNoticeInMessageView(block, unresolvedCompactionFailureId, placementContext));
+      || (block.kind === 'notice' && isVisibleNoticeInMessageView(block, unresolvedCompactionFailureId, placementContext)));
     if (visible) {
       flush();
       nodes.push(block);

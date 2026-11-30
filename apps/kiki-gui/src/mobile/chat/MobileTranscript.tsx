@@ -24,11 +24,13 @@ import {
   type ActivitySummary,
   type ApprovalBlock,
   type Block,
+  type EndingTask,
   type MessageBlock,
   type NoticeBlock,
   type NoticePlacementContext,
   type SessionViewState,
   type SkillBlock,
+  type SubagentEnding,
   type SupersededIncidentState,
   type SystemBlock,
   type SystemReminderBlock,
@@ -94,7 +96,7 @@ interface MobileTranscriptProps {
   readonly onRetryCompaction?: (strategy: 'summarize' | 'relay') => void;
 }
 
-type MobileFoldedDetailItem = SystemReminderBlock | SystemBlock | SkillBlock | NoticeBlock;
+type MobileFoldedDetailItem = SystemReminderBlock | SystemBlock | SkillBlock | NoticeBlock | SubagentEnding;
 
 type RenderEntry =
   | { readonly kind: 'block'; readonly block: Block; readonly turnId?: string }
@@ -103,6 +105,7 @@ type RenderEntry =
       readonly id: string;
       readonly turnId?: string;
       readonly count: number;
+      readonly agentsDone?: number;
       readonly onlyInjections?: boolean;
       readonly running?: ToolBlock;
       readonly single?: ToolBlock;
@@ -210,6 +213,7 @@ function messageModeEntries(
   blocks: readonly Block[],
   busy: boolean,
   personaName: string | undefined,
+  tasks?: readonly EndingTask[],
   failedTurnIds?: readonly string[],
   timelineCrossThread?: TimelineCrossThreadDisplay,
   timelineRoomMessage?: TimelineRoomMessageDisplay,
@@ -218,6 +222,7 @@ function messageModeEntries(
   for (const node of buildMessageNodes(blocks, {
     busy,
     personaName,
+    tasks,
     failedTurnIds,
     timelineCrossThread,
     timelineRoomMessage,
@@ -230,13 +235,15 @@ function messageModeEntries(
           member.kind === 'system-reminder' ||
           member.kind === 'system' ||
           member.kind === 'skill' ||
-          member.kind === 'notice',
+          member.kind === 'notice' ||
+          member.kind === 'subagent-ended',
       );
       entries.push({
         kind: 'steps',
         id: `act-${summary.id}`,
         turnId: normTurn(summary.turnId),
         count: Math.max(1, summary.members.length),
+        agentsDone: summary.agentsDone,
         running: busy ? tools.find((tool) => tool.status === 'running') : undefined,
         single: tools.length === 1 && summary.members.length === 1 ? tools[0] : undefined,
         injections,
@@ -492,6 +499,10 @@ function MobileInjectionList({
           label = t(kindKey, { name: item.name });
           body = item.text !== '' ? item.text : (item.args ?? item.name);
           detailKind = `skill:${item.name}`;
+        } else if (item.kind === 'subagent-ended') {
+          label = `${item.agentId} · ${t(`transcript.agentEnd.${item.outcome}` as const)}`;
+          body = item.task?.output_preview ?? item.note.taskNotification?.outputPreview ?? item.note.text;
+          detailKind = `subagent-ended:${item.outcome}`;
         } else {
           const resolved = item.i18n !== undefined ? t(item.i18n.key, item.i18n.params) : item.text;
           label = resolved;
@@ -738,7 +749,7 @@ export function MobileTranscript({
   onRecoverInterruption,
   onRetryCompaction,
 }: MobileTranscriptProps) {
-  const { t } = useI18n();
+  const { t, tp } = useI18n();
   const messageContext = useMessageViewContext();
   const { timelineCrossThread, timelineRoomMessage } = useSyncExternalStore(
     subscribeSettings,
@@ -761,9 +772,9 @@ export function MobileTranscript({
   const entries = useMemo(
     () =>
       messageMode
-        ? messageModeEntries(blocks, busy, personaName, state?.failedTurnIds, timelineCrossThread, timelineRoomMessage)
+        ? messageModeEntries(blocks, busy, personaName, state?.tasks, state?.failedTurnIds, timelineCrossThread, timelineRoomMessage)
         : groupReplyBlocks(blocks, placementContext),
-    [blocks, busy, messageMode, personaName, placementContext, state?.failedTurnIds, timelineCrossThread, timelineRoomMessage],
+    [blocks, busy, messageMode, personaName, placementContext, state?.tasks, state?.failedTurnIds, timelineCrossThread, timelineRoomMessage],
   );
   const blockById = useMemo<ReadonlyMap<string, Block>>(
     () => (
@@ -1057,11 +1068,13 @@ export function MobileTranscript({
                     ? toolLabel(entry.running)
                     : entry.single !== undefined
                       ? toolLabel(entry.single)
-                      : entry.onlyInjections === true
-                        ? t('transcript.systemReminder')
-                        : entry.count === 1
-                          ? t('mobile.chat.thinking')
-                          : t('mobile.chat.toolSteps', { count: entry.count });
+                      : (entry.agentsDone ?? 0) > 0 && entry.count === entry.agentsDone
+                        ? tp('transcript.fold.agentsDone', entry.agentsDone!)
+                        : entry.onlyInjections === true
+                          ? t('transcript.systemReminder')
+                          : entry.count === 1
+                            ? t('mobile.chat.thinking')
+                            : t('mobile.chat.toolSteps', { count: entry.count });
                 const hasInjections = entry.injections.length > 0;
                 const openInjections = expandedStepsId === entry.id;
                 return (

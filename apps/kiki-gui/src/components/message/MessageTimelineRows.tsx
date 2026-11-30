@@ -8,7 +8,7 @@
 
 import { memo, useEffect, useState, type ReactNode } from 'react';
 
-import type { ActivitySummary, Block, NoticeBlock } from '@kiki/session-core/session';
+import type { ActivitySummary, ActivitySummaryMember, NoticeBlock } from '@kiki/session-core/session';
 
 import { lazyComponent } from '../../lib/lazyComponent';
 import { useI18n } from '../../i18n';
@@ -36,9 +36,11 @@ export { activitySteps, isSilentActivity } from './messageTimeline';
 export function activityParts(
   summary: ActivitySummary,
   t: ReturnType<typeof useI18n>['t'],
+  tp: ReturnType<typeof useI18n>['tp'],
   compact: boolean,
 ): string[] {
   const steps = activitySteps(summary);
+  const agentsDone = summary.agentsDone ?? 0;
   const sentParts = (summary.sentMessages ?? []).map((item) =>
     t('transcript.fold.sentTo', { name: item.name, count: item.count }),
   );
@@ -46,6 +48,7 @@ export function activityParts(
     const parts: string[] = [];
     if (steps > 0) parts.push(t('message.steps', { count: steps }));
     if (summary.counts.subagents > 0) parts.push(t('message.subagents', { count: summary.counts.subagents }));
+    if (agentsDone > 0) parts.push(tp('transcript.fold.agentsDone', agentsDone));
     parts.push(...sentParts);
     if (parts.length === 0 && summary.counts.thinking > 0) parts.push(t('message.thoughts', { count: summary.counts.thinking }));
     return parts.filter((part) => part.trim() !== '');
@@ -55,6 +58,7 @@ export function activityParts(
     reads > 0 ? t('message.reads', { count: reads }) : null,
     commands > 0 ? t('message.commands', { count: commands }) : null,
     subagents > 0 ? t('message.subagents', { count: subagents }) : null,
+    agentsDone > 0 ? tp('transcript.fold.agentsDone', agentsDone) : null,
     ...sentParts,
     memories > 0 ? t('message.memories', { count: memories }) : null,
   ].filter((part): part is string => part !== null);
@@ -77,17 +81,17 @@ export const ActivitySummaryRow = memo(function ActivitySummaryRow({
   quietSettledErrors = false,
 }: {
   readonly summary: ActivitySummary;
-  readonly renderMember: (member: Block) => ReactNode;
+  readonly renderMember: (member: ActivitySummaryMember) => ReactNode;
   readonly onOpenProcess?: () => void;
   /** Mounted only while the summary is open, so the stretch's full steps are read on demand and released on collapse. */
   readonly openReader?: ReactNode;
   /** Suppress the red failure count on the collapsed summary header. */
   readonly quietSettledErrors?: boolean;
 }) {
-  const { t, time } = useI18n();
+  const { t, tp, time } = useI18n();
   const [open, setOpen] = useState(false);
-  const full = activityParts(summary, t, false);
-  const compact = activityParts(summary, t, true);
+  const full = activityParts(summary, t, tp, false);
+  const compact = activityParts(summary, t, tp, true);
   if (full.length === 0 && summary.failed === 0 && !summary.running) return null;
   const duration = summary.durationMs !== undefined && summary.durationMs >= 1000 ? time.formatDuration(summary.durationMs) : undefined;
   const failed = !quietSettledErrors && summary.failed > 0 ? t('transcript.fold.failed', { count: summary.failed }) : undefined;

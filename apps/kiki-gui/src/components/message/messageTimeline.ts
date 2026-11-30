@@ -10,6 +10,7 @@ import {
   type ActivitySummary,
   type AgentForest,
   type Block,
+  type EndingTask,
   type MessageBlock,
   type MessageViewNode,
   type UserBlock,
@@ -65,6 +66,7 @@ export function buildMessageNodes(
     readonly failedTurnIds?: readonly string[];
     readonly personaName?: string;
     readonly forest?: AgentForest;
+    readonly tasks?: readonly EndingTask[];
     readonly timelineCrossThread?: TimelineCrossThreadDisplay;
     readonly timelineRoomMessage?: TimelineRoomMessageDisplay;
   },
@@ -74,6 +76,7 @@ export function buildMessageNodes(
     failedTurnIds: options.failedTurnIds,
     personaName: options.personaName,
     forest: options.forest,
+    tasks: options.tasks,
     timelineCrossThread: options.timelineCrossThread,
     timelineRoomMessage: options.timelineRoomMessage,
   });
@@ -100,7 +103,7 @@ export type Presence =
 
 export function presenceOf(nodes: readonly MessageViewNode[], busy: boolean): Presence | undefined {
   if (!busy) return undefined;
-  const last = nodes[nodes.length - 1];
+  const last = nodes.at(-1);
   if (last?.kind === 'message' && last.status === 'sending') {
     // The growing draft is the signal once text arrives; before that the
     // call has started but nothing is readable yet.
@@ -133,7 +136,7 @@ export function activitySteps(summary: ActivitySummary): number {
 }
 
 export function isSilentActivity(summary: ActivitySummary): boolean {
-  if (summary.running || summary.failed > 0) return false;
+  if (summary.running || summary.failed > 0 || (summary.agentsDone ?? 0) > 0) return false;
   const { reads, commands, subagents, memories, thinking } = summary.counts;
   return activitySteps(summary) === 0 && reads + commands + subagents + memories + thinking === 0;
 }

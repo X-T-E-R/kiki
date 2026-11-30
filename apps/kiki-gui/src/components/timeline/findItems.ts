@@ -132,7 +132,9 @@ export function buildFindItems(nodes: readonly FindNode[], includeToolOutput = f
         // tool checkbox selects it, so it must count here too; the process
         // view is the surface that can open and paint it.
         for (const member of node.members) {
-          if (member.kind === 'tool' || member.kind === 'shell' || member.kind === 'subagent-event') {
+          if (member.kind === 'subagent-ended') {
+            visit(member, [...reveal, node.id]);
+          } else if (member.kind === 'tool' || member.kind === 'shell' || member.kind === 'subagent-event') {
             pushBlock(member, [...reveal, node.id], member.kind !== 'subagent-event');
           }
         }

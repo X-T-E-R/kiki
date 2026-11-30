@@ -392,13 +392,50 @@ export interface MessageAttachment {
   readonly kind?: string;
 }
 
+export type SubagentOutcome = 'completed' | 'failed' | 'cancelled' | 'timedOut';
+
+export interface EndingTask {
+  readonly id: string;
+  readonly agent_id?: string;
+  readonly status: string;
+  readonly stop_reason?: string;
+  readonly started_at?: string;
+  readonly completed_at?: string;
+  readonly output_preview?: string;
+  readonly model?: string;
+  readonly thinking_effort?: string;
+}
+
+/**
+ * A subagent's run ended in a later turn than the one that dispatched it:
+ * the task notification, read as the agent it is about. When the dispatch
+ * sits in the same turn the card itself carries the end and no row is made.
+ */
+export interface SubagentEnding {
+  readonly kind: 'subagent-ended';
+  readonly id: string;
+  readonly turnId: string | undefined;
+  readonly agentId: string;
+  readonly taskId: string;
+  readonly task?: EndingTask;
+  readonly outcome: SubagentOutcome;
+  /** The notification this row stands for (its text is the fallback receipt). */
+  readonly note: SystemBlock;
+  /** The dispatch card is on this page, so the row can point back to it. */
+  readonly dispatchOnPage: boolean;
+  /** Specific run card id on this page when multiple runs exist for the same agent. */
+  readonly dispatchCardId?: string;
+}
+
+export type ActivitySummaryMember = Block | SubagentEnding;
+
 /** A contiguous stretch of internal activity (coalesced across silent turns); members retain original order. */
 export interface ActivitySummary {
   readonly kind: 'activity-summary';
   readonly id: string;
   readonly turnId?: string;
   readonly turnIds?: readonly string[];
-  readonly members: readonly Block[];
+  readonly members: readonly ActivitySummaryMember[];
   readonly counts: {
     readonly tools: number;
     readonly reads: number;
@@ -407,6 +444,8 @@ export interface ActivitySummary {
     readonly subagents: number;
     readonly memories: number;
   };
+  /** Subagent runs that finished in this stretch (cross-turn endings or unabsorbed terminal events). */
+  readonly agentsDone?: number;
   readonly sentMessages?: readonly { readonly subagentId: string; readonly name: string; readonly count: number }[];
   readonly running: boolean;
   readonly failed: number;
