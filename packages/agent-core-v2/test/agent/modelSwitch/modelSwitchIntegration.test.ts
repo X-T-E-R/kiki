@@ -81,6 +81,22 @@ afterEach(async () => {
 });
 
 describe('model switch integration with current prompt projections', () => {
+  it('derives an automatic effort from the target model without recording a user selection', async () => {
+    const { ctx, profile } = await createHost();
+    ctx.kimiConfig = { ...ctx.kimiConfig, thinking: { effort: 'unsupported' }, models: { ...ctx.kimiConfig.models,
+      [NEW]: { ...ctx.kimiConfig.models![NEW]!, capabilities: ['thinking'], supportEfforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: undefined },
+    } };
+    const prepared = await profile.prepareModelSwitchBinding(NEW);
+    expect(prepared.thinking).toBe('high');
+    expect(prepared.config.thinkingEffortExplicit).not.toBe(true);
+    const preparedReset = await profile.prepareModelSwitchBinding(NEW, null);
+    expect(preparedReset.thinking).toBe('high');
+    expect(preparedReset.config.thinkingEffortExplicit).toBe(false);
+    const receipt = await ctx.get(IAgentModelSwitchService).execute({ operationId: 'automatic-target-effort', model: NEW, mode: 'direct' });
+    expect(receipt).toMatchObject({ state: 'completed', binding: { model: NEW, thinking: 'high' } });
+    expect(profile.getEffectiveThinkingLevel()).toBe('high');
+  });
+
   it.each([
     { persona: 'low', modelProfile: 'medium', requested: undefined, expected: 'low' },
     { persona: undefined, modelProfile: 'medium', requested: undefined, expected: 'medium' },
