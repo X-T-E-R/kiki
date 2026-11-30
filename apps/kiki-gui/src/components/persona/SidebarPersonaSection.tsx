@@ -513,7 +513,6 @@ export function SidebarPersonaSection({
   const shownPersonas = useMemo(() => {
     if (!hasOverflow || showAllPersonas) return visiblePersonas;
     const top = visiblePersonas.slice(0, SIDEBAR_PERSONA_PREVIEW_LIMIT);
-    const topIds = new Set(top.map((item) => item.id));
     const mustShow = visiblePersonas.slice(SIDEBAR_PERSONA_PREVIEW_LIMIT).filter((item) => {
       const stats = personaThreadStats.get(item.id);
       const life = stats?.life ?? item.life;
@@ -521,27 +520,19 @@ export function SidebarPersonaSection({
       return item.id === activePersonaId || life !== 'idle' || unread > 0;
     });
     if (mustShow.length === 0) return top;
-    const combined = [...top];
-    for (const urgent of mustShow) {
-      if (topIds.has(urgent.id)) continue;
-      let replaceIdx = -1;
-      for (let i = combined.length - 1; i >= 0; i -= 1) {
-        const candidate = combined[i]!;
-        const cStats = personaThreadStats.get(candidate.id);
-        const cLife = cStats?.life ?? candidate.life;
-        const cUnread = cStats?.unreadCount ?? candidate.unreadCount;
-        if (candidate.id !== activePersonaId && cLife === 'idle' && cUnread === 0) {
-          replaceIdx = i;
-          break;
-        }
-      }
-      if (replaceIdx >= 0) {
-        combined.splice(replaceIdx, 1, urgent);
-      } else {
-        combined.push(urgent);
+    const replaceableIndices: number[] = [];
+    for (let i = top.length - 1; i >= 0 && replaceableIndices.length < mustShow.length; i -= 1) {
+      const candidate = top[i]!;
+      const cStats = personaThreadStats.get(candidate.id);
+      const cLife = cStats?.life ?? candidate.life;
+      const cUnread = cStats?.unreadCount ?? candidate.unreadCount;
+      if (candidate.id !== activePersonaId && cLife === 'idle' && cUnread === 0) {
+        replaceableIndices.push(i);
       }
     }
-    return combined;
+    const dropped = new Set(replaceableIndices);
+    const survivingTop = top.filter((_, idx) => !dropped.has(idx));
+    return [...survivingTop, ...mustShow];
   }, [activePersonaId, hasOverflow, personaThreadStats, showAllPersonas, visiblePersonas]);
 
   const hiddenMoreCount = Math.max(0, visiblePersonas.length - shownPersonas.length);

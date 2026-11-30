@@ -57,6 +57,14 @@ interface StoredRow {
   readonly value: string;
 }
 
+function toSqliteInt(value: number): number {
+  return Number.isFinite(value) ? Math.trunc(value) : 0;
+}
+
+function toNullableSqliteInt(value: number | undefined): number | null {
+  return value === undefined ? null : toSqliteInt(value);
+}
+
 function decodeRow(row: StoredRow): HistoryNavRow {
   const value = JSON.parse(row.value) as Partial<HistoryNavRow>;
   const result = { ...value, workspace: row.workspace, session: row.session, agent: row.agent,
@@ -100,10 +108,10 @@ export class HistoryNavigationDb implements NavigationStore {
       if (applicationId !== 0 && applicationId !== APPLICATION_ID || applicationId === 0 && tables.length > 0) {
         throw new Error(`unrecognized history navigation index at ${actual}`);
       }
-      const allowedTables = [...TABLES, 'scopes', 'directory_views', ...SEARCH_TABLES,
-        ...SEARCH_TABLES.flatMap(table => ['data', 'idx', 'config', 'docsize'].map(suffix => `${table}_${suffix}`))];
+      const allowedTables = new Set([...TABLES, 'scopes', 'directory_views', ...SEARCH_TABLES,
+        ...SEARCH_TABLES.flatMap(table => ['data', 'idx', 'config', 'docsize'].map(suffix => `${table}_${suffix}`))]);
       const versionMismatch = applicationId === APPLICATION_ID && version !== SCHEMA_VERSION;
-      if (!versionMismatch && tables.some(name => !allowedTables.includes(name))) {
+      if (!versionMismatch && tables.some(name => !allowedTables.has(name))) {
         throw new Error(`unrecognized history navigation tables at ${actual}`);
       }
       db.exec('PRAGMA busy_timeout=15000');
@@ -228,10 +236,10 @@ export class HistoryNavigationDb implements NavigationStore {
     try {
       navigationStatement(this.db, 'DELETE FROM turn_boundaries WHERE scope=?').run(id);
       const insert = navigationStatement(this.db, 'INSERT INTO turn_boundaries(scope,turn_id,start_byte,end_byte) VALUES(?,?,?,?)');
-      for (const turn of boundaries.turns) insert.run(id, turn.turn, turn.start, turn.end);
+      for (const turn of boundaries.turns) insert.run(id, toSqliteInt(turn.turn), toSqliteInt(turn.start), toSqliteInt(turn.end));
       navigationStatement(this.db, `INSERT INTO boundary_manifest(scope,watermark,proof) VALUES(?,?,?)
         ON CONFLICT(scope) DO UPDATE SET watermark=excluded.watermark,proof=excluded.proof`)
-        .run(id, boundaries.watermark, JSON.stringify(boundaries.proof));
+        .run(id, toSqliteInt(boundaries.watermark), JSON.stringify(boundaries.proof));
       this.db.exec('COMMIT');
       this.transaction.open = false;
     } catch (error) { this.rollbackSlice(); throw error; }
@@ -275,7 +283,7 @@ export class HistoryNavigationDb implements NavigationStore {
       ON CONFLICT(scope,bucket,key) DO NOTHING`).run(id, span.turnId, JSON.stringify(seed));
     navigationStatement(this.db, `INSERT INTO canonical_spans(scope,turn_id,ordinal,start_byte,end_byte,digest) VALUES(?,?,?,?,?,?)
       ON CONFLICT(scope,turn_id,ordinal) DO UPDATE SET start_byte=excluded.start_byte,end_byte=excluded.end_byte,digest=excluded.digest`)
-      .run(id, span.turnId, span.ordinal, span.start, span.end, Buffer.from(span.digest, 'hex'));
+      .run(id, span.turnId, toSqliteInt(span.ordinal), toSqliteInt(span.start), toSqliteInt(span.end), Buffer.from(span.digest, 'hex'));
   }
   canonicalSeed(scope: string, turnId: string): HistoryCanonicalSeed | undefined {
     return new SqliteNavigationMap<HistoryCanonicalSeed>(this.db, this.scope(scope), 'canonicalSeeds').get(turnId);
@@ -304,7 +312,7 @@ export class HistoryNavigationDb implements NavigationStore {
     const value = JSON.stringify(manifest);
     if (Buffer.byteLength(value) > MANIFEST_MAX_BYTES) throw new Error('navigation manifest exceeds 16 KiB');
     const id = this.scope(scope, true);
-    const now = Date.now();
+    const now = toSqliteInt(Date.now());
     navigationStatement(this.db, 'UPDATE scopes SET last_used_at=? WHERE id=?').run(now, id);
     const state = new SqliteNavigationMap(this.db, id, 'cursor');
     state.set('adapter', cursor); state.set('canonicalSources', 1);
@@ -542,7 +550,16 @@ export class HistoryNavigationDb implements NavigationStore {
     navigationStatement(this.db, `INSERT INTO rows(scope,key,kind,turn,step,active,position,time,value) VALUES(?,?,?,?,?,?,?,?,?)
       ON CONFLICT(scope,key) DO UPDATE SET kind=excluded.kind,turn=excluded.turn,step=excluded.step,active=excluded.active,
       position=excluded.position,time=excluded.time,value=excluded.value`).run(
-      this.sourceScope(workspace, session, agent, true), this.localKey(key), kind, turn, step ?? null, Number(active), position ?? null, time ?? null, JSON.stringify(payload));
+      this.sourceScope(workspace, session, agent, true),
+      this.localKey(key),
+      kind,
+      toSqliteInt(turn),
+      step ?? null,
+      Number(active),
+      toNullableSqliteInt(position),
+      toNullableSqliteInt(time),
+      JSON.stringify(payload),
+    );
   }
 }
 

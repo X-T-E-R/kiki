@@ -87,6 +87,7 @@ const archiveSession = vi.fn<(
 /** A family archive that confirmed exactly one conversation. */
 const archived = (id: string): ArchiveFamilyResponse => ({ archived: true, outcomes: [{ id, ok: true }] });
 const restoreSession = vi.fn(async () => { throw new Error('not stubbed'); });
+const recoverSession = vi.fn(async (_id: string) => ({ recovered: true }));
 const updateSession = vi.fn(async (_id: string, body: Record<string, unknown>) => ({ id: _id, ...body }));
 const updateSessionProfile = vi.fn(async (id: string, body: Record<string, unknown>) => ({ id, ...body }));
 const forkSessionMock = vi.fn(async (id: string, body: Record<string, unknown> = {}) => ({ ...session(`${id}_fork`), ...body }));
@@ -126,6 +127,7 @@ vi.mock('../state/connection', () => {
       compactSession,
       getConfig,
       restoreSession,
+      recoverSession,
       updateSession,
       forkSession: forkSessionMock,
       createBranch: createBranchMock,
@@ -272,6 +274,8 @@ beforeEach(() => {
   listPersonas.mockResolvedValue([]);
   archiveSession.mockReset();
   archiveSession.mockImplementation(async (id: string) => archived(id));
+  recoverSession.mockReset();
+  recoverSession.mockResolvedValue({ recovered: true });
   updateSession.mockReset();
   updateSession.mockImplementation(async (id: string, body: Record<string, unknown>) => ({ id, ...body }));
   updateSessionProfile.mockReset();
@@ -797,7 +801,7 @@ describe('Sidebar header controls', () => {
       sessionGroups: [{ key: 'today', label: 'Today', items: [blocked] }],
     });
     expect(container.querySelector('[data-activity-badge]')?.textContent).toBe('1');
-    expect(container.querySelector('[data-activity-badge]')?.getAttribute('data-activity-badge-tone')).toBe('needs-you');
+    expect(container.querySelector('[data-activity-badge]').dataset.activityBadgeTone).toBe('needs-you');
     expect(container.querySelector('[data-nav-activity]')?.getAttribute('aria-label'))
       .toBe('1 item needs you');
   });
@@ -810,9 +814,9 @@ describe('Sidebar header controls', () => {
       sessionGroups: [{ key: 'today', label: 'Today', items: [done, failed] }],
     });
     const badge = container.querySelector('[data-activity-badge]');
-    expect(badge?.getAttribute('data-activity-badge')).toBe('2');
+    expect(badge.dataset.activityBadge).toBe('2');
     expect(badge?.textContent).toBe('2');
-    expect(badge?.getAttribute('data-activity-badge-tone')).toBe('unread');
+    expect(badge.dataset.activityBadgeTone).toBe('unread');
     expect(container.querySelector('[data-nav-activity]')?.getAttribute('aria-label'))
       .toBe('2 new items in Activity');
 
@@ -822,9 +826,9 @@ describe('Sidebar header controls', () => {
       sessionGroups: [{ key: 'today', label: 'Today', items: [blocked, done, failed] }],
     });
     const mixedBadge = mixed.container.querySelector('[data-activity-badge]');
-    expect(mixedBadge?.getAttribute('data-activity-badge')).toBe('3');
+    expect(mixedBadge.dataset.activityBadge).toBe('3');
     expect(mixedBadge?.textContent).toBe('1');
-    expect(mixedBadge?.getAttribute('data-activity-badge-tone')).toBe('needs-you');
+    expect(mixedBadge.dataset.activityBadgeTone).toBe('needs-you');
   });
 
   it('shows the phone-drawer exit only where the shell wires onClose', async () => {
@@ -845,9 +849,9 @@ describe('Sidebar session row states', () => {
     const cleanup = { ...session('cleanup'), busy: true, executing: false, cleanup_pending: true, last_turn_reason: 'completed' as const };
     const { container } = await mount({ sessions: [cleanup], sessionGroups: [{ key: 'today', label: 'Today', items: [cleanup] }] });
     const row = container.querySelector('[data-session-row="cleanup"]');
-    expect(row?.getAttribute('data-session-row-state')).toBe('cleanup-pending');
+    expect(row.dataset.sessionRowState).toBe('cleanup-pending');
     expect(row?.textContent).toContain('Process cleanup unconfirmed');
-    expect(row?.querySelector('[data-session-status]')?.getAttribute('data-session-status')).toBe('cleanup-pending');
+    expect(row?.querySelector('[data-session-status]').dataset.sessionStatus).toBe('cleanup-pending');
     expect(row?.querySelectorAll('button').length).toBeGreaterThan(1);
   });
 
@@ -864,14 +868,14 @@ describe('Sidebar session row states', () => {
       sessionGroups: [{ key: 'today', label: 'Today', items }],
     });
     const stateOf = (id: string) =>
-      container.querySelector(`[data-session-row="${id}"]`)?.getAttribute('data-session-row-state');
+      container.querySelector(`[data-session-row="${id}"]`).dataset.sessionRowState;
     expect(stateOf('s-blocked')).toBe('needs-me');
     expect(stateOf('s-running')).toBe('running');
     expect(stateOf('s-unread')).toBe('unread');
     expect(stateOf('s-read')).toBe('read');
     // Each state carries its own marker; only the caught-up row has none.
     const markOf = (id: string) =>
-      container.querySelector(`[data-session-row="${id}"] [data-session-status]`)?.getAttribute('data-session-status');
+      container.querySelector(`[data-session-row="${id}"] [data-session-status]`).dataset.sessionStatus;
     expect(markOf('s-unread')).toBe('unread');
     expect(markOf('s-read')).toBe('idle');
     // Blocking beats running on the same row.
@@ -880,7 +884,7 @@ describe('Sidebar session row states', () => {
       sessions: [both],
       sessionGroups: [{ key: 'today', label: 'Today', items: [both] }],
     });
-    expect(mixed.container.querySelector('[data-session-row="s-both"]')?.getAttribute('data-session-row-state'))
+    expect(mixed.container.querySelector('[data-session-row="s-both"]').dataset.sessionRowState)
       .toBe('needs-me');
   });
 
@@ -1047,7 +1051,7 @@ describe('Sidebar archive feedback', () => {
     // The row never left: a refusal is not a row that vanishes and returns.
     const row = container.querySelector('[data-session-row="s-refused"]');
     expect(row).not.toBeNull();
-    expect(row?.getAttribute('data-session-archive')).toBe('failed');
+    expect(row.dataset.sessionArchive).toBe('failed');
     expect(row?.getAttribute('aria-busy')).toBeNull();
     expect(row?.textContent).toContain('Kept thread');
     expect(row?.querySelector('[data-session-archive-error]')?.textContent)
@@ -1281,7 +1285,7 @@ describe('Sidebar temporary conversations', () => {
     expect(block?.querySelector('[data-session-row="s-temp"]')).not.toBeNull();
     expect(block?.querySelector('[data-session-pin-toggle]')).toBeNull();
     // It opens the block list, and never joins the paged groups.
-    const blocks = [...container.querySelectorAll('[data-session-group-block]')].map((node) => node.getAttribute('data-session-group-block'));
+    const blocks = [...container.querySelectorAll('[data-session-group-block]')].map((node) => node.dataset.sessionGroupBlock);
     expect(blocks).toEqual(['ephemeral', 'today']);
   });
 
@@ -1293,7 +1297,7 @@ describe('Sidebar temporary conversations', () => {
       queryClient.setQueryData(['sessions', 'ephemeral'], { pages: [{ items: rows.slice(0, 50), has_more: true, next_cursor: rows[49]!.id }, { items: rows.slice(50), has_more: false }], pageParams: [undefined, rows[49]!.id] });
     });
     await settle();
-    const ids = [...container.querySelectorAll('[data-session-ephemeral] [data-session-row]')].map((node) => node.getAttribute('data-session-row'));
+    const ids = [...container.querySelectorAll('[data-session-ephemeral] [data-session-row]')].map((node) => node.dataset.sessionRow);
     expect(ids).toEqual(rows.map((row) => row.id));
     expect(listEphemeralSessions).toHaveBeenCalledWith({ before_id: undefined, page_size: 50 });
   });
@@ -1314,7 +1318,7 @@ describe('Sidebar temporary conversations', () => {
     await act(async () => { more?.click(); });
     await settle();
     expect(listEphemeralSessions).toHaveBeenLastCalledWith({ before_id: first[49]!.id, page_size: 50 });
-    const ids = [...container.querySelectorAll('[data-session-ephemeral] [data-session-row]')].map((node) => node.getAttribute('data-session-row'));
+    const ids = [...container.querySelectorAll('[data-session-ephemeral] [data-session-row]')].map((node) => node.dataset.sessionRow);
     expect(ids.at(-1)).toBe('temporary-50');
     // Nothing left to read, so the row retires with the page.
     expect(container.querySelector('[data-session-ephemeral-load-more]')).toBeNull();
@@ -1544,7 +1548,7 @@ describe('Sidebar view menu', () => {
     const { container } = await mount(listed());
     const view = await openViewMenu(container);
     expect(view.querySelectorAll('[data-group-by]')).toHaveLength(3);
-    expect([...view.querySelectorAll('[data-sort-by]')].map((node) => node.getAttribute('data-sort-by')))
+    expect([...view.querySelectorAll('[data-sort-by]')].map((node) => node.dataset.sortBy))
       .toEqual(['updated-desc', 'created-desc', 'title']);
     // Nothing in the View menu hides a session.
     expect(view.querySelector('[data-workspace-filter], [data-status-filter], [data-archived-filter]')).toBeNull();
@@ -1629,7 +1633,7 @@ describe('Sidebar filters', () => {
     const { container } = await mount({ ...listed(), workspaceOptions: [wsA, wsB], onFiltersChange });
     const menu = await openFilterMenu(container);
     // Only the states some session is in are offered: the one listed session is idle.
-    expect([...menu.querySelectorAll('[data-status-filter]')].map((node) => node.getAttribute('data-status-filter')))
+    expect([...menu.querySelectorAll('[data-status-filter]')].map((node) => node.dataset.statusFilter))
       .toEqual(['idle']);
     await act(async () => {
       menu.querySelector<HTMLButtonElement>('[data-status-filter="idle"]')?.click();
@@ -1995,13 +1999,13 @@ describe('Sidebar session menu location & link group', () => {
   it('promotes branch and fork with seed submenus to level 1 and keeps export/compact/undo under More on desktop', async () => {
     const { container } = await mount(listed());
     const menu = await openSessionMenu(container);
-    const keys = () => [...menu.querySelectorAll('[role="menuitem"]')].map((element) => element.getAttribute('data-menu-item'));
+    const keys = () => [...menu.querySelectorAll('[role="menuitem"]')].map((element) => element.dataset.menuItem);
     expect(keys()).toEqual(['pin', 'toggle-mute', 'rename', 'private', 'branch', 'fork', 'copy-link', 'join-room', 'copy-path', 'archive', 'more']);
 
     const branchBtn = menu.querySelector<HTMLButtonElement>('[data-menu-item="branch"]')!;
     await act(async () => { branchBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })); });
     const branchSubmenu = menu.querySelector('[data-session-submenu="branch"]');
-    expect([...(branchSubmenu?.querySelectorAll('[role="menuitem"]') ?? [])].map((element) => element.getAttribute('data-menu-item')))
+    expect([...(branchSubmenu?.querySelectorAll('[role="menuitem"]') ?? [])].map((element) => element.dataset.menuItem))
       .toEqual(['branch-fresh', 'branch-compact', 'branch-verbatim']);
     await act(async () => { document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true })); });
     expect(menu.querySelector('[data-session-submenu]')).toBeNull();
@@ -2010,7 +2014,7 @@ describe('Sidebar session menu location & link group', () => {
     const forkBtn = menu.querySelector<HTMLButtonElement>('[data-menu-item="fork"]')!;
     await act(async () => { forkBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })); });
     const forkSubmenu = menu.querySelector('[data-session-submenu="fork"]');
-    expect([...(forkSubmenu?.querySelectorAll('[role="menuitem"]') ?? [])].map((element) => element.getAttribute('data-menu-item')))
+    expect([...(forkSubmenu?.querySelectorAll('[role="menuitem"]') ?? [])].map((element) => element.dataset.menuItem))
       .toEqual(['fork-verbatim', 'fork-fresh', 'fork-compact']);
     await act(async () => { document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true })); });
     expect(document.activeElement).toBe(forkBtn);
@@ -2020,7 +2024,7 @@ describe('Sidebar session menu location & link group', () => {
     await act(async () => { more.click(); });
     expect(more.getAttribute('aria-expanded')).toBe('true');
     const submenu = menu.querySelector('[data-session-submenu="more"]');
-    expect([...(submenu?.querySelectorAll('[role="menuitem"]') ?? [])].map((element) => element.getAttribute('data-menu-item')))
+    expect([...(submenu?.querySelectorAll('[role="menuitem"]') ?? [])].map((element) => element.dataset.menuItem))
       .toEqual(['export', 'compact', 'undo']);
     // Focus moves in, and ← brings it back to More with the submenu closed.
     expect(submenu?.contains(document.activeElement)).toBe(true);
@@ -2111,12 +2115,12 @@ describe('Sidebar session menu keyboard focus', () => {
     await key(items[0]!, 'ArrowDown');
     expect(document.activeElement).toBe(items[1]);
     await key(document.activeElement!, 'End');
-    expect(document.activeElement).toBe(items[items.length - 1]);
+    expect(document.activeElement).toBe(items.at(-1));
     // Arrows wrap around both ends.
     await key(document.activeElement!, 'ArrowDown');
     expect(document.activeElement).toBe(items[0]);
     await key(document.activeElement!, 'ArrowUp');
-    expect(document.activeElement).toBe(items[items.length - 1]);
+    expect(document.activeElement).toBe(items.at(-1));
     await key(document.activeElement!, 'Home');
     expect(document.activeElement).toBe(items[0]);
   });
@@ -2318,7 +2322,7 @@ describe('session thread relations', () => {
         groupBy, workspaces: [], filters: DEFAULT_SESSION_LIST_FILTERS, nowMs: testNowMs,
       }),
     });
-    const rows = (container: HTMLDivElement) => [...container.querySelectorAll('[data-session-row]')].map((row) => row.getAttribute('data-session-row'));
+    const rows = (container: HTMLDivElement) => [...container.querySelectorAll('[data-session-row]')].map((row) => row.dataset.sessionRow);
 
     const first = await mount(propsFor([parent, child, other]));
     expect(rows(first.container)).toEqual(['other', 't1', 'root']);
@@ -2353,7 +2357,7 @@ describe('session thread relations', () => {
     const { container } = await mount({ sessions: items, sessionGroups: [group('today', items)] });
     expect(container.querySelector('[data-session-threads="root"]')).toBeNull();
     expect(container.querySelector('[data-session-threads-toggle]')).toBeNull();
-    expect([...container.querySelectorAll('[data-session-row]')].map((row) => row.getAttribute('data-session-row')))
+    expect([...container.querySelectorAll('[data-session-row]')].map((row) => row.dataset.sessionRow))
       .toEqual(['root', 't1', 'b1']);
     expect(container.querySelector('[data-session-row="t1"] [data-session-relation-note]')).toBeNull();
   });
@@ -2405,7 +2409,7 @@ describe('Sidebar grouping', () => {
     expect(container.querySelector('[data-session-row="blocked_dot"] [data-sidebar-dot="needs_you"] span')?.className).toContain('bg-attention');
     expect(container.querySelector('[data-session-row="run"] [data-sidebar-dot="working"] span')?.className).toContain('status-dot-busy');
     expect(container.querySelector('[data-session-row="unread_done"] [data-sidebar-dot="unread"] span')?.className).toContain('border-ink-soft');
-    expect(container.querySelector('[data-session-row="read"] [data-sidebar-signal]')?.getAttribute('data-sidebar-signal')).toBe('normal');
+    expect(container.querySelector('[data-session-row="read"] [data-sidebar-signal]').dataset.sidebarSignal).toBe('normal');
     expect(container.querySelector('[data-session-row="read"] [data-sidebar-dot]')).toBeNull();
     // The header's running count is the one mark allowed to breathe.
     expect(container.querySelector('[data-activity-summary] [data-life]')?.hasAttribute('data-life-still')).toBe(false);
@@ -2459,7 +2463,7 @@ describe('Sidebar grouping', () => {
     const header = container.querySelector<HTMLButtonElement>('[data-session-group="ws_test"]')!;
     expect(header.querySelector('[data-session-group-life]')).toBeNull();
     await act(async () => { header.click(); });
-    expect(header.querySelector('[data-session-group-life]')?.getAttribute('data-session-group-life')).toBe('waiting');
+    expect(header.querySelector('[data-session-group-life]').dataset.sessionGroupLife).toBe('waiting');
   });
 
   it('counts a nav badge as plain accent-ink text, with no filled chip', async () => {
@@ -2619,7 +2623,7 @@ describe('Sidebar workspace groups', () => {
     const { container } = await mount({ ...grouped(), activeSessionId: 'a1' });
     const header = container.querySelector('[data-session-group-header="ws_a"]')!;
     const tinted = [...header.querySelectorAll('[class*="text-selected-ink"], [class*="text-accent"], [class*="text-section-ink"]')];
-    expect(tinted.map((node) => node.hasAttribute('data-session-group-current'))).toEqual([true]);
+    expect(tinted.map((node) => Object.hasOwn(node.dataset, "sessionGroupCurrent"))).toEqual([true]);
   });
 
   it('starts a draft in the row workspace, not the open session, and keeps the fold', async () => {
@@ -2800,7 +2804,7 @@ describe('Sidebar room rows', () => {
     expect(row).not.toBeNull();
     expect(row?.querySelector('[data-room-kind]')?.textContent).toBe('#');
     expect(row?.textContent).toContain('0.31 发布');
-    expect(row?.getAttribute('data-room-row-state')).toBe('read');
+    expect(row.dataset.roomRowState).toBe('read');
     await act(async () => { row!.querySelector('button')!.click(); });
     expect(row?.querySelector('button')?.getAttribute('aria-current')).toBe('page');
   });
@@ -2847,16 +2851,16 @@ describe('Sidebar room rows', () => {
       workspaceOptions: [workspace('ws_test', 'app')],
       sessionGroups: [{ key: 'today', label: 'Today', items: [roomItem(unread), roomItem(running), roomItem(approval), roomItem(budget)] }],
     });
-    expect(container.querySelector('[data-room-row="room_unread"]')?.getAttribute('data-room-row-state')).toBe('unread');
+    expect(container.querySelector('[data-room-row="room_unread"]').dataset.roomRowState).toBe('unread');
     const runningRow = container.querySelector('[data-room-row="room_running"]');
-    expect(runningRow?.getAttribute('data-room-row-state')).toBe('running');
+    expect(runningRow.dataset.roomRowState).toBe('running');
     expect(runningRow?.querySelector('[data-room-live]')?.textContent).toBe('Running');
     expect(runningRow?.querySelector('[data-room-location]')?.textContent).toBe('app');
     const approvalRow = container.querySelector('[data-room-row="room_approval"]');
-    expect(approvalRow?.getAttribute('data-room-row-state')).toBe('needs-me');
+    expect(approvalRow.dataset.roomRowState).toBe('needs-me');
     expect(approvalRow?.querySelector('[data-room-needs-you]')?.textContent).toBe('Awaiting approval');
     const budgetRow = container.querySelector('[data-room-row="room_budget"]');
-    expect(budgetRow?.getAttribute('data-room-row-state')).toBe('needs-me');
+    expect(budgetRow.dataset.roomRowState).toBe('needs-me');
     expect(budgetRow?.querySelector('[data-room-needs-you]')?.textContent).toBe('Room budget exhausted');
   });
 
@@ -2903,7 +2907,7 @@ describe('Sidebar room rows', () => {
     roomRest.pause.mockResolvedValue(roomDocument(room, true));
     const { container } = await mount(listedRoom(roomSummary({ id: 'room_1' })));
     const menu = await openRoomMenu(container);
-    const order = [...menu.querySelectorAll('[data-menu-item]')].map((node) => node.getAttribute('data-menu-item'));
+    const order = [...menu.querySelectorAll('[data-menu-item]')].map((node) => node.dataset.menuItem);
     expect(order).toEqual(['members', 'budget', 'pause', 'copy-link', 'pin', 'rename', 'archive', 'delete']);
     // The pause label waits for the full room document, then offers Pause.
     const pause = menu.querySelector<HTMLButtonElement>('[data-menu-item="pause"]')!;
@@ -2984,7 +2988,7 @@ describe('Sidebar room rows', () => {
     const { container } = await mount(listedRoom(room));
     expect(container.querySelector('[data-room-pin-toggle]')).toBeNull();
     const menu = await openRoomMenu(container);
-    const order = [...menu.querySelectorAll('[data-menu-item]')].map((node) => node.getAttribute('data-menu-item'));
+    const order = [...menu.querySelectorAll('[data-menu-item]')].map((node) => node.dataset.menuItem);
     expect(order).toEqual(['copy-link', 'delete']);
     expect(menu.textContent).toContain('Restore');
     roomRest.update.mockResolvedValue(roomDocument(roomSummary({ id: 'room_1' })));
@@ -3037,7 +3041,7 @@ describe('Sidebar room rows', () => {
 
     const row = container.querySelector('[data-room-row="room_1"]');
     expect(row).not.toBeNull();
-    expect(row?.getAttribute('data-room-archive')).toBe('failed');
+    expect(row.dataset.roomArchive).toBe('failed');
     expect(row?.textContent).toContain('Release room');
     expect(row?.querySelector('[data-room-archive-error]')?.textContent)
       .toBe('Room archive refused: members are still active');
@@ -3087,7 +3091,7 @@ describe('collapsed icon rail', () => {
     stubViewportWidth(1100);
     const { container } = await mount();
     const aside = container.querySelector<HTMLElement>('[data-session-sidebar]');
-    expect(aside?.getAttribute('data-sidebar-collapsed')).toBe('true');
+    expect(aside.dataset.sidebarCollapsed).toBe('true');
     expect(aside?.style.getPropertyValue('--kiki-sidebar-width')).toBe('56px');
     // No resizer, no session list, no search: the rail is destinations only.
     expect(container.querySelector('[data-sidebar-resizer]')).toBeNull();
@@ -3116,7 +3120,7 @@ describe('collapsed icon rail', () => {
   it('stays expanded by default at 1280px and wider', async () => {
     stubViewportWidth(1440);
     const { container } = await mount();
-    expect(container.querySelector('[data-session-sidebar]')?.getAttribute('data-sidebar-collapsed')).toBeNull();
+    expect(container.querySelector('[data-session-sidebar]').dataset.sidebarCollapsed).toBeNull();
     expect(container.querySelector('[data-sidebar-resizer]')).not.toBeNull();
     expect(container.querySelector('[data-session-list]')).not.toBeNull();
     expect(container.querySelector('[data-sidebar-toggle="collapse"]')).not.toBeNull();
@@ -3128,14 +3132,14 @@ describe('collapsed icon rail', () => {
   it('toggle writes the sidebarCollapsed override and switches the layout', async () => {
     stubViewportWidth(1100);
     const { container } = await mount();
-    expect(container.querySelector('[data-session-sidebar]')?.getAttribute('data-sidebar-collapsed')).toBe('true');
+    expect(container.querySelector('[data-session-sidebar]').dataset.sidebarCollapsed).toBe('true');
 
     const expand = container.querySelector<HTMLButtonElement>('[data-sidebar-toggle="expand"]');
     if (expand === null) throw new Error('expand toggle not rendered');
     await act(async () => { expand.click(); });
     expect(readLayoutPreferences().sidebarCollapsed).toBe(false);
     expect(JSON.parse(localStorage.getItem('kiki.layout') ?? '{}').sidebarCollapsed).toBe(false);
-    expect(container.querySelector('[data-session-sidebar]')?.getAttribute('data-sidebar-collapsed')).toBeNull();
+    expect(container.querySelector('[data-session-sidebar]').dataset.sidebarCollapsed).toBeNull();
     expect(container.querySelector('[data-session-list]')).not.toBeNull();
 
     const collapse = container.querySelector<HTMLButtonElement>('[data-sidebar-toggle="collapse"]');
@@ -3143,7 +3147,7 @@ describe('collapsed icon rail', () => {
     await act(async () => { collapse.click(); });
     expect(readLayoutPreferences().sidebarCollapsed).toBe(true);
     expect(JSON.parse(localStorage.getItem('kiki.layout') ?? '{}').sidebarCollapsed).toBe(true);
-    expect(container.querySelector('[data-session-sidebar]')?.getAttribute('data-sidebar-collapsed')).toBe('true');
+    expect(container.querySelector('[data-session-sidebar]').dataset.sidebarCollapsed).toBe('true');
     expect(container.querySelector('[data-session-list]')).toBeNull();
   });
 });
@@ -3398,10 +3402,10 @@ describe('sidebar on a phone', () => {
     await act(async () => { trigger!.click(); });
     const sheet = document.querySelector<HTMLElement>('[data-session-menu]');
     expect(sheet?.classList.contains('kiki-action-sheet-layer')).toBe(true);
-    expect([...sheet!.querySelectorAll('[role="menuitem"]')].map((element) => element.getAttribute('data-menu-item')))
+    expect([...sheet!.querySelectorAll('[role="menuitem"]')].map((element) => element.dataset.menuItem))
       .toEqual(['pin', 'toggle-mute', 'rename', 'private', 'branch', 'fork', 'copy-link', 'add-to-conversation', 'join-room', 'copy-path', 'archive']);
     await act(async () => { sheet!.querySelector<HTMLButtonElement>('[data-menu-item="fork"]')!.click(); });
-    expect([...sheet!.querySelectorAll('[role="menuitem"]')].map((element) => element.getAttribute('data-menu-item')))
+    expect([...sheet!.querySelectorAll('[role="menuitem"]')].map((element) => element.dataset.menuItem))
       .toEqual(['seed-back', 'fork-verbatim', 'fork-fresh', 'fork-compact']);
     await act(async () => { sheet!.querySelector<HTMLButtonElement>('[data-menu-item="fork-compact"]')!.click(); });
     await settle();
@@ -3651,7 +3655,7 @@ describe('sidebar on a phone', () => {
         { pluginId: 'kiki-phone', panelId: 'preview', title: row?.textContent?.trim() },
       ]);
       // Did not navigate away from /s/s-phone!
-      expect(container.querySelector('[data-sidebar-route]')?.getAttribute('data-sidebar-route')).toBe('/s/s-phone');
+      expect(container.querySelector('[data-sidebar-route]').dataset.sidebarRoute).toBe('/s/s-phone');
 
       // When the session opener reports the panel active, Sidebar marks aria-current="page".
       await act(async () => {
@@ -4011,7 +4015,7 @@ describe('Sidebar inline session rename reliability and confirmation UX', () => 
   it('commits dirty draft and closes unchanged draft on keyboard focus exit outside the rename editor without closing on internal Tab or IME', async () => {
     const item = session('s-tab');
     const outsideButton = document.createElement('button');
-    document.body.appendChild(outsideButton);
+    document.body.append(outsideButton);
     try {
       const { container } = await mount({
         sessions: [item],
@@ -4227,7 +4231,7 @@ describe('Sidebar Vibe42 Inbox-Zero, zero-jank pin, triage, 72h cold fold & opti
     expect(container.querySelector('[data-session-row="s-done"]')).not.toBeNull();
     // Single badge lives inside PrimaryNav Inbox (`[data-nav-activity]`), never duplicated in header.
     expect(container.querySelectorAll('[data-activity-badge]')).toHaveLength(1);
-    expect(container.querySelector('[data-primary-nav] [data-nav-activity] [data-activity-badge]')?.getAttribute('data-activity-badge-tone')).toBe('unread');
+    expect(container.querySelector('[data-primary-nav] [data-nav-activity] [data-activity-badge]').dataset.activityBadgeTone).toBe('unread');
     expect(container.querySelector('[data-sidebar-header] [data-nav-activity]')).toBeNull();
 
     const blocked = { ...session('s-blocked'), pending_interaction: 'approval' as const, last_seq: 6, updated_at: '2026-10-06T10:05:00Z' };
@@ -4237,7 +4241,7 @@ describe('Sidebar Vibe42 Inbox-Zero, zero-jank pin, triage, 72h cold fold & opti
       sessionGroups: [{ key: 'today', label: 'Today', items: [blocked] }],
       nowMs: FIXTURE_NOW_MS,
     });
-    expect(mountedBlocked.container.querySelector('[data-primary-nav] [data-nav-activity] [data-activity-badge]')?.getAttribute('data-activity-badge-tone')).toBe('needs-you');
+    expect(mountedBlocked.container.querySelector('[data-primary-nav] [data-nav-activity] [data-activity-badge]').dataset.activityBadgeTone).toBe('needs-you');
     expect(mountedBlocked.container.querySelector('[data-session-row="s-blocked"]')).not.toBeNull();
   });
 
@@ -4272,7 +4276,7 @@ describe('Sidebar Vibe42 Inbox-Zero, zero-jank pin, triage, 72h cold fold & opti
       nowMs: FIXTURE_NOW_MS,
     });
     const row1 = mounted.container.querySelector('[data-inbox-row="s-1"]')!;
-    expect(row1.getAttribute('data-inbox-unread')).toBe('true');
+    expect(row1.dataset.inboxUnread).toBe('true');
 
     // Click s-1: unread dot clears synchronously AND row stays pinned in active stream.
     await act(async () => {
@@ -4280,7 +4284,7 @@ describe('Sidebar Vibe42 Inbox-Zero, zero-jank pin, triage, 72h cold fold & opti
     });
     const pinnedRow = mounted.container.querySelector('[data-inbox-row="s-1"]');
     expect(pinnedRow).not.toBeNull();
-    expect(pinnedRow?.getAttribute('data-inbox-unread')).toBe('false');
+    expect(pinnedRow.dataset.inboxUnread).toBe('false');
 
     // Settle via ✓ button (or e): row disappears from active stream immediately.
     await act(async () => {
@@ -4362,7 +4366,7 @@ describe('Sidebar Vibe42 Inbox-Zero, zero-jank pin, triage, 72h cold fold & opti
     expect(container.querySelector('[data-session-row="s-recent"]')).not.toBeNull();
     expect(container.querySelector('[data-session-row="s-week-read"]')).not.toBeNull();
     expect(container.querySelector('[data-session-row="s-old-read"]')).toBeNull();
-    expect(container.querySelector('[data-session-row="s-old-unread"]')?.getAttribute('data-session-row-state')).toBe('unread');
+    expect(container.querySelector('[data-session-row="s-old-unread"]').dataset.sessionRowState).toBe('unread');
     const foldToggle = container.querySelector<HTMLButtonElement>('[data-sidebar-cold-fold="collapsed"]')!;
     expect(foldToggle.textContent).toContain('Older · 1');
 
@@ -4383,7 +4387,7 @@ describe('Sidebar Vibe42 Inbox-Zero, zero-jank pin, triage, 72h cold fold & opti
       groupBy: 'time',
       nowMs: FIXTURE_NOW_MS,
     });
-    expect(container.querySelector('[data-session-row="s-old-unread"]')?.getAttribute('data-session-row-state')).toBe('read');
+    expect(container.querySelector('[data-session-row="s-old-unread"]').dataset.sessionRowState).toBe('read');
 
     // Expanding the fold reveals the folded historical read row.
     await act(async () => {
@@ -4424,7 +4428,7 @@ describe('Sidebar Vibe42 Inbox-Zero, zero-jank pin, triage, 72h cold fold & opti
       expect(scopeNav).not.toHaveBeenCalled();
       const pinnedRow = mounted.container.querySelector('[data-inbox-row="s-remote-b"]');
       expect(pinnedRow).not.toBeNull();
-      expect(pinnedRow?.getAttribute('data-inbox-unread')).toBe('false');
+      expect(pinnedRow.dataset.inboxUnread).toBe('false');
 
       // Clicking another conversation (local C) during the same inbox session keeps remote B visible
       // with cleared unread dot (no disappearing rows under the pointer) until settled or exiting inbox mode.
@@ -4447,7 +4451,7 @@ describe('Sidebar Vibe42 Inbox-Zero, zero-jank pin, triage, 72h cold fold & opti
       await settle();
       const stillHeldRemoteB = mounted.container.querySelector('[data-inbox-row="s-remote-b"]');
       expect(stillHeldRemoteB).not.toBeNull();
-      expect(stillHeldRemoteB?.getAttribute('data-inbox-unread')).toBe('false');
+      expect(stillHeldRemoteB.dataset.inboxUnread).toBe('false');
 
       // Settling remote B via ✓ removes it immediately from active inbox.
       await act(async () => {
@@ -4490,14 +4494,14 @@ describe('Sidebar Vibe42 Inbox-Zero, zero-jank pin, triage, 72h cold fold & opti
         inPlace: true,
       });
       // Optimistically cleared while in flight.
-      expect(mounted.container.querySelector('[data-inbox-row="s-subspace-unread"]')?.getAttribute('data-inbox-unread')).toBe('false');
+      expect(mounted.container.querySelector('[data-inbox-row="s-subspace-unread"]').dataset.inboxUnread).toBe('false');
 
       // DirtyGuard / abort rejects navigation -> optimistic read overlay rolls back so unread dot returns.
       await act(async () => {
         rejectNav(new DOMException('Navigation cancelled.', 'AbortError'));
       });
       await settle();
-      expect(mounted.container.querySelector('[data-inbox-row="s-subspace-unread"]')?.getAttribute('data-inbox-unread')).toBe('true');
+      expect(mounted.container.querySelector('[data-inbox-row="s-subspace-unread"]').dataset.inboxUnread).toBe('true');
     } finally {
       unregister();
     }
@@ -4794,9 +4798,9 @@ describe('Sidebar automatic session groups & single-demand infinite scroll', () 
 
     const activeRow = container.querySelector('[data-session-row="s_patrol"]')!;
     const mutedRow = container.querySelector('[data-session-row="s_patrol_muted"]')!;
-    expect(activeRow.getAttribute('data-session-row-state')).toBe('unread');
+    expect(activeRow.dataset.sessionRowState).toBe('unread');
     expect(activeRow.querySelector('[data-session-muted]')).toBeNull();
-    expect(mutedRow.getAttribute('data-session-row-state')).toBe('read');
+    expect(mutedRow.dataset.sessionRowState).toBe('read');
     expect(mutedRow.querySelector('[data-session-muted]')).not.toBeNull();
 
     await act(async () => {
@@ -5026,5 +5030,57 @@ describe('Sidebar railDocked aggregation & t1167 per-space 运行', () => {
     expect(navigated).toEqual([]);
     expect(readLayoutPreferences().sidebarCollapsed).toBe(false);
     expect(readLayoutPreferences().sidebarMode).toBe('inbox');
+  });
+
+  it('renders a 0px-when-empty 1-click wake interrupted bar in Sessions mode and recovers all interrupted sessions', async () => {
+    const idleOnly = await mount({
+      sessions: [
+        { ...session('s-idle'), title: 'Quiet thread', updated_at: fixtureStamp(6, 11) },
+      ],
+      sidebarMode: 'sessions',
+      nowMs: FIXTURE_NOW_MS,
+    });
+    expect(idleOnly.container.querySelector('[data-sidebar-wake-interrupted-bar]')).toBeNull();
+
+    const interruptedWork = {
+      interrupted_at: fixtureStamp(6, 11),
+      count: 1,
+      targets: [{ agent_id: 'main', kind: 'main' as const, reason: 'recovery' as const }],
+    };
+    let resolveFirst!: () => void;
+    const firstPending = new Promise<{ recovered: boolean }>((resolve) => {
+      resolveFirst = () => { resolve({ recovered: true }); };
+    });
+    recoverSession.mockReset();
+    recoverSession
+      .mockImplementationOnce(() => firstPending)
+      .mockResolvedValueOnce({ recovered: true });
+
+    const mounted = await mount({
+      sessions: [
+        { ...session('s-int-1'), title: 'Restarted A', updated_at: fixtureStamp(6, 11), interrupted_work: interruptedWork },
+        { ...session('s-int-2'), title: 'Restarted B', updated_at: fixtureStamp(6, 10), interrupted_work: interruptedWork },
+        { ...session('s-ok'), title: 'Normal', updated_at: fixtureStamp(6, 9) },
+      ],
+      sidebarMode: 'sessions',
+      nowMs: FIXTURE_NOW_MS,
+    });
+
+    const bar = mounted.container.querySelector('[data-sidebar-wake-interrupted-bar]');
+    expect(bar).not.toBeNull();
+    const btn = bar!.querySelector<HTMLButtonElement>('[data-sidebar-wake-all-button]')!;
+    expect(btn).not.toBeNull();
+    expect(btn.textContent).toContain('2');
+    expect(btn.disabled).toBe(false);
+
+    await act(async () => { btn.click(); });
+    expect(btn.disabled).toBe(true);
+    expect(recoverSession).toHaveBeenCalledTimes(2);
+    expect(recoverSession).toHaveBeenCalledWith('s-int-1');
+    expect(recoverSession).toHaveBeenCalledWith('s-int-2');
+
+    await act(async () => { resolveFirst(); await firstPending; });
+    await settle();
+    expect(btn.disabled).toBe(false);
   });
 });

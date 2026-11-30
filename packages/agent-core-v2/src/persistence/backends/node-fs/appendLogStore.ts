@@ -13,6 +13,7 @@ import {
   discardColdUnlocked,
   hasColdStateForRewrite,
   logicalByteSize,
+  prepareColdTruncateUnlocked,
   readLogicalBytes,
   scanColdWireMarkers,
   sealColdSegments,
@@ -1076,6 +1077,38 @@ export class AppendLogStore extends Disposable implements IAppendLogStore {
               { details: { scope, key, committed: false } },
             );
           }
+          const coldPlan = await prepareColdTruncateUnlocked(
+            this.storage,
+            scope,
+            key,
+            currentGeneration,
+            validEnd,
+          );
+          const commitGenerationAndManifest = async (nextGen: string): Promise<void> => {
+            if (coldPlan.kind === 'sync_manifest') {
+              await coldPlan.commit(nextGen);
+              try {
+                await this.storage.write(scope, `${key}.generation`, textEncoder.encode(nextGen), {
+                  atomic: true,
+                  preserveDestinationOnError: true,
+                });
+              } catch (error) {
+                try {
+                  await coldPlan.rollback();
+                } catch {
+                  mutated = true;
+                }
+                throw error;
+              }
+              mutated = true;
+              return;
+            }
+            await this.storage.write(scope, `${key}.generation`, textEncoder.encode(nextGen), {
+              atomic: true,
+              preserveDestinationOnError: true,
+            });
+            mutated = true;
+          };
           const generation = randomUUID();
           if (located !== undefined && located.length > 0) {
             const currentStat = await this.storage.stat?.(scope, key);
@@ -1086,14 +1119,27 @@ export class AppendLogStore extends Disposable implements IAppendLogStore {
                 { details: { scope, key, committed: false } },
               );
             }
+            if (currentStat !== undefined && currentStat.size !== position.offset) {
+              throw new StorageError(
+                StorageErrors.codes.STORAGE_CORRUPTED,
+                'Append-log size changed before torn-tail repair',
+                { details: { scope, key, committed: false } },
+              );
+            }
+            if (coldPlan.kind === 'unseal_required') {
+              await discardColdUnlocked(this.storage, scope, key, { requireValidManifest: true });
+            }
             const handle = await open(located, 'r+');
             try {
               const fhStat = await handle.stat({ bigint: true });
               const handleIdentity = formatFileStatIdentity(fhStat);
               const fhSize = Number(fhStat.size);
               if (
-                (expectedIdentity !== undefined && handleIdentity !== expectedIdentity)
-                || (currentStat?.identity !== undefined && handleIdentity !== currentStat.identity)
+                coldPlan.kind !== 'unseal_required'
+                && (
+                  (expectedIdentity !== undefined && handleIdentity !== expectedIdentity)
+                  || (currentStat?.identity !== undefined && handleIdentity !== currentStat.identity)
+                )
               ) {
                 throw new StorageError(
                   StorageErrors.codes.STORAGE_CORRUPTED,
@@ -1101,7 +1147,7 @@ export class AppendLogStore extends Disposable implements IAppendLogStore {
                   { details: { scope, key, committed: false } },
                 );
               }
-              if (fhSize !== position.offset || (currentStat !== undefined && currentStat.size !== position.offset)) {
+              if (fhSize !== position.offset) {
                 throw new StorageError(
                   StorageErrors.codes.STORAGE_CORRUPTED,
                   'Append-log size changed before torn-tail repair',
@@ -1117,11 +1163,7 @@ export class AppendLogStore extends Disposable implements IAppendLogStore {
                   { details: { scope, key, committed: false } },
                 );
               }
-              await this.storage.write(scope, `${key}.generation`, textEncoder.encode(generation), {
-                atomic: true,
-                preserveDestinationOnError: true,
-              });
-              mutated = true;
+              await commitGenerationAndManifest(generation);
               const truncateLen = fhSize - tornBytes;
               await handle.truncate(truncateLen);
               await handle.sync();
@@ -1130,6 +1172,9 @@ export class AppendLogStore extends Disposable implements IAppendLogStore {
               await handle.close();
             }
           } else {
+            if (coldPlan.kind === 'unseal_required') {
+              await discardColdUnlocked(this.storage, scope, key, { requireValidManifest: true });
+            }
             const existing = await this.storage.read(scope, key);
             if (
               existing === undefined
@@ -1142,11 +1187,7 @@ export class AppendLogStore extends Disposable implements IAppendLogStore {
                 { details: { scope, key, committed: false } },
               );
             }
-            await this.storage.write(scope, `${key}.generation`, textEncoder.encode(generation), {
-              atomic: true,
-              preserveDestinationOnError: true,
-            });
-            mutated = true;
+            await commitGenerationAndManifest(generation);
             await this.storage.write(scope, key, existing.subarray(0, validEnd), { atomic: true });
           }
           nextGeneration = generation;

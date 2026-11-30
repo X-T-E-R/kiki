@@ -389,4 +389,30 @@ describe('SQLite derived search index', () => {
     await rm(join(home, 's1'), { recursive: true });
     expect(await hits('apple')).toEqual([]);
   });
+
+  it('truncates fractional updatedAt values before STRICT INTEGER comparisons and writes without re-sync churn', async () => {
+    await wire([user('fractional timestamp needle')]);
+    await writeFile(join(home, 's1', 'state.json'), JSON.stringify({ title: 'Fractional Title' }));
+    const fractionalUpdatedAt = 1796032049439.375;
+    const input = { ...session(), title: 'Fractional Title', updatedAt: fractionalUpdatedAt };
+
+    expect(await index.syncSession(input)).toBe(true);
+    const stored = index.db.prepare('SELECT updated_at FROM sessions WHERE id=?').get('s1') as { updated_at: number };
+    expect(stored.updated_at).toBe(1796032049439);
+    const titleDoc = index.db.prepare("SELECT time FROM docs WHERE session_id=? AND role='title'").get('s1') as { time: number };
+    expect(titleDoc.time).toBe(1796032049439);
+    expect((await hits('fractional')).map((hit) => hit.text).toSorted()).toEqual([
+      'Fractional Title',
+      'fractional timestamp needle',
+    ]);
+
+    const readGeneration = (): number =>
+      (index.db.prepare("SELECT CAST(v AS INTEGER) AS g FROM meta WHERE k='generation'").get() as { g: number }).g;
+    const beforeTotalChanges = (index.db.prepare('SELECT total_changes() AS n').get() as { n: number }).n;
+    const beforeGen = readGeneration();
+    expect(await index.syncSession(input)).toBe(true);
+    const afterTotalChanges = (index.db.prepare('SELECT total_changes() AS n').get() as { n: number }).n;
+    expect(afterTotalChanges).toBe(beforeTotalChanges);
+    expect(readGeneration()).toBe(beforeGen);
+  });
 });

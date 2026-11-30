@@ -773,25 +773,70 @@ export async function readColdManifestSummary(
   signal?: AbortSignal,
 ): Promise<ColdManifestSummary | undefined> {
   return withColdExclusive(storage, scope, key, async () => {
-    const manifest = await loadMatchedManifest(storage, scope, key, undefined, signal);
-    if (manifest === undefined) {
-      await verifyJournalCoversOrphanedSegments(
-        storage,
-        scope,
-        key,
-        locatedJournal(storage, scope, key),
-        signal,
-      );
-      return undefined;
-    }
-    return {
-      format: manifest.format,
-      codec: manifest.codec,
-      sealedCut: manifest.sealedCut,
-      logicalSize: manifest.logicalSize,
-      originalRetained: manifest.originalRetained,
+    const located = locatedJournal(storage, scope, key);
+    const inspect = async (): Promise<ColdManifestSummary | undefined> => {
+      const manifest = await loadMatchedManifest(storage, scope, key, undefined, signal);
+      if (manifest === undefined) {
+        await verifyJournalCoversOrphanedSegments(
+          storage,
+          scope,
+          key,
+          located,
+          signal,
+        );
+        return undefined;
+      }
+      return {
+        format: manifest.format,
+        codec: manifest.codec,
+        sealedCut: manifest.sealedCut,
+        logicalSize: manifest.logicalSize,
+        originalRetained: manifest.originalRetained,
+      };
     };
+    return located === undefined ? inspect() : withColdReaderGate(located, inspect, signal);
   }, signal);
+}
+
+/** Plan for reconciling cold segment metadata when truncating a journal in place. */
+export type ColdTruncatePlan =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'unseal_required' }
+  | {
+      readonly kind: 'sync_manifest';
+      commit(nextGeneration: string): Promise<void>;
+      rollback(): Promise<void>;
+    };
+
+/** Inspects cold segment state under the exclusive + reader-gate locks before a journal truncation. */
+export async function prepareColdTruncateUnlocked(
+  storage: IFileSystemStorageService,
+  scope: string,
+  key: string,
+  expectedGeneration: string,
+  truncateLen: number,
+  signal?: AbortSignal,
+): Promise<ColdTruncatePlan> {
+  const manifest = await loadMatchedManifest(storage, scope, key, expectedGeneration, signal);
+  if (manifest === undefined) return { kind: 'none' };
+  if (truncateLen < manifest.sealedCut) return { kind: 'unseal_required' };
+  const manifestKey = coldManifestKey(key);
+  const previousEncoded = serializeValidatedManifest(manifest, key);
+  return {
+    kind: 'sync_manifest',
+    commit: async (nextGeneration: string): Promise<void> => {
+      const nextManifest: ColdManifest = {
+        ...manifest,
+        generation: nextGeneration,
+        logicalSize: truncateLen,
+      };
+      const encoded = serializeValidatedManifest(nextManifest, key);
+      await writeManifestAtomic(storage, scope, manifestKey, encoded, signal);
+    },
+    rollback: async (): Promise<void> => {
+      await writeManifestAtomic(storage, scope, manifestKey, previousEncoded, signal);
+    },
+  };
 }
 
 export async function hasColdStateForRewrite(
@@ -1452,16 +1497,18 @@ async function restoreRangeFromManifest(
     } catch (error) {
       writeErr = error;
     } finally {
-      await handle.close().catch((closeErr) => {
-        if (writeErr === undefined) writeErr = closeErr;
+      await handle.close().catch((error) => {
+        if (writeErr === undefined) writeErr = error;
       });
     }
     try {
       await restoreFileBasicTimes(located, savedTimes);
-    } catch (timesErr) {
-      if (writeErr === undefined) writeErr = timesErr;
+    } catch (error) {
+      if (writeErr === undefined) writeErr = error;
     }
-    if (writeErr !== undefined) throw writeErr;
+    if (writeErr !== undefined) {
+      throw writeErr instanceof Error ? writeErr : new Error('Cold journal restore failed', { cause: writeErr });
+    }
   } else {
     const head = start > 0 ? await readManifestRange(storage, scope, key, manifest, 0, start - 1, { signal }) : new Uint8Array();
     const middle = await readManifestRange(storage, scope, key, manifest, start, end - 1, { signal });
@@ -1863,19 +1910,18 @@ async function sealUnlocked(
       segments: written,
     };
     const encodedManifest = serializeValidatedManifest(manifest, key);
-    const previous = await storage.read(scope, manifestKey);
-    if (await generationOf(storage, scope, key) !== generation) {
-      throw corrupted(scope, key, 'generation');
-    }
-    options.signal?.throwIfAborted();
-    await writeManifestAtomic(storage, scope, manifestKey, encodedManifest, options.signal);
-    manifestPublished = true;
-
     const fresh = new Set(written.map((segment) => segment.key));
     let allocatedBytesBefore: number | undefined;
     let allocatedBytesAfter: number | undefined;
 
     const finalizePostCommit = async (): Promise<void> => {
+      const previous = await storage.read(scope, manifestKey, { signal: options.signal });
+      if (await generationOf(storage, scope, key) !== generation) {
+        throw corrupted(scope, key, 'generation');
+      }
+      options.signal?.throwIfAborted();
+      await writeManifestAtomic(storage, scope, manifestKey, encodedManifest, options.signal);
+      manifestPublished = true;
       if (clearedFullDenseOnNoReclaim && located !== undefined) {
         await removeSparseMarker(located).catch(() => undefined);
       }
@@ -2007,13 +2053,17 @@ export async function logicalByteSize(
   let flight = logicalByteSizeFlights.get(id);
   if (flight === undefined) {
     flight = withColdExclusive(storage, scope, key, async () => {
-      const [manifest, size] = await Promise.all([
-        loadMatchedManifest(storage, scope, key, undefined),
-        storage.size(scope, key),
-      ]);
-      if (manifest === undefined) return size;
-      if (size === undefined || size < manifest.sealedCut) throw corrupted(scope, key, 'original-shrunk');
-      return size;
+      const located = locatedJournal(storage, scope, key);
+      const measure = async (): Promise<number | undefined> => {
+        const [manifest, size] = await Promise.all([
+          loadMatchedManifest(storage, scope, key, undefined),
+          storage.size(scope, key),
+        ]);
+        if (manifest === undefined) return size;
+        if (size === undefined || size < manifest.sealedCut) throw corrupted(scope, key, 'original-shrunk');
+        return size;
+      };
+      return located === undefined ? measure() : withColdReaderGate(located, measure);
     }).finally(() => {
       if (logicalByteSizeFlights.get(id) === flight) logicalByteSizeFlights.delete(id);
     });

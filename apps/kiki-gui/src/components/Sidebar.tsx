@@ -281,7 +281,7 @@ function isSessionStillListed(queryClient: QueryClient, sessionId: string): bool
 }
 
 function bucketHeaderDomId(groupKey: string): string {
-  return `sidebar-bucket-${groupKey.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+  return `sidebar-bucket-${groupKey.replaceAll(/[^a-zA-Z0-9_-]/g, '_')}`;
 }
 
 function collapsedSessionGroupLife(
@@ -1767,6 +1767,10 @@ export function Sidebar({
   }, [effectiveOriginFilterKey, matchesOriginFilter, unifiedInbox]);
   const unreadMarkableInboxItems = useMemo(
     () => filteredInbox.active.filter((item) => !item.needsYou && !item.busy && item.unread),
+    [filteredInbox.active],
+  );
+  const interruptedInboxItems = useMemo(
+    () => filteredInbox.active.filter((item) => item.reason === 'interrupted' && item.ref.kind === 'session'),
     [filteredInbox.active],
   );
   const selectedRemoteId = hasMultipleSpaces && spaceScope.startsWith('remote:')
@@ -3558,7 +3562,7 @@ export function Sidebar({
     initialRect: { width: 260, height: 640 },
     measureElement: (element, _entry, instance) => {
       const height = Math.round(element.getBoundingClientRect().height);
-      return height > 0 ? height : instance.options.estimateSize(Number(element.getAttribute('data-index') ?? 0));
+      return height > 0 ? height : instance.options.estimateSize(Number(element.dataset.index ?? 0));
     },
     observeElementRect: (instance, cb) => {
       const el = instance.scrollElement;
@@ -3582,7 +3586,7 @@ export function Sidebar({
   });
 
   const virtualItems = listWindowed ? listVirtualizer.getVirtualItems() : [];
-  const lastVirtualIndex = virtualItems.length > 0 ? virtualItems[virtualItems.length - 1]!.index : -1;
+  const lastVirtualIndex = virtualItems.length > 0 ? virtualItems.at(-1)!.index : -1;
   const totalVirtualSize = listWindowed ? listVirtualizer.getTotalSize() : 0;
   const visibleContentHeight = hasLoaderRow ? Math.max(0, totalVirtualSize - 40) : totalVirtualSize;
   const isFetchingAnyNext =
@@ -4211,6 +4215,27 @@ export function Sidebar({
               })}
             </div>
           ) : null}
+        </div>
+      ) : null}
+
+      {!search.active && activeSidebarMode === 'sessions' && interruptedInboxItems.length > 0 ? (
+        <div data-sidebar-wake-interrupted-bar="" className="shrink-0 px-2.5 pt-1.5">
+          <button
+            type="button"
+            data-sidebar-wake-all-button=""
+            disabled={recoveringInterrupted}
+            onClick={() => { void handleRecoverAllInterrupted(interruptedInboxItems); }}
+            className="flex h-7 w-full items-center justify-between gap-2 rounded-md border border-amber-rule/45 bg-amber-rule/[0.08] px-2 text-left text-[12px] font-normal text-amber-ink transition-colors hover:bg-amber-rule/[0.14] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink disabled:cursor-default disabled:opacity-60"
+          >
+            <span className="flex min-w-0 items-center gap-1.5 truncate">
+              <span aria-hidden className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-rule" />
+              <span className="truncate">
+                {recoveringInterrupted
+                  ? t('sidebar.inbox.recovering')
+                  : t('sidebar.inbox.recoverAll', { count: interruptedInboxItems.length })}
+              </span>
+            </span>
+          </button>
         </div>
       ) : null}
 
@@ -5032,12 +5057,12 @@ export function Sidebar({
                 setJustRenamed((prev) => ({ key: target.key, seq: (prev?.seq ?? 0) + 1 }));
                 setRenaming((current) => current === target ? null : current);
                 refreshRooms();
-              } catch (cause: unknown) {
+              } catch (error: unknown) {
                 if (renameSequences.current.get(target.key) === sequence) {
                   setRenamedTitles((prev) => { const next = new Map(prev); next.delete(target.key); return next; });
                   refreshRooms();
                 }
-                throw cause;
+                throw error;
               }
               return;
             }
@@ -5097,12 +5122,12 @@ export function Sidebar({
                   invalidatePersonaSessionLists(queryClient);
                 }
               }
-            } catch (cause: unknown) {
+            } catch (error: unknown) {
               if (renameSequences.current.get(target.key) === sequence) {
                 setRenamedTitles((prev) => { const next = new Map(prev); next.delete(target.key); return next; });
                 patchSessionTitle(previousTitle);
               }
-              throw cause;
+              throw error;
             }
           }}
           onClose={closeRenameEditor}
@@ -6353,7 +6378,7 @@ function SearchResults({
     initialRect: { width: 260, height: 640 },
     measureElement: (element, _entry, instance) => {
       const height = Math.round(element.getBoundingClientRect().height);
-      return height > 0 ? height : instance.options.estimateSize(Number(element.getAttribute('data-index') ?? 0));
+      return height > 0 ? height : instance.options.estimateSize(Number(element.dataset.index ?? 0));
     },
     observeElementRect: (instance, cb) => {
       const el = instance.scrollElement;
@@ -7040,7 +7065,7 @@ function SidebarRenameEditor({
     if (item.session.title.trim() !== '') return item.session.title;
     const rawPrompt = item.session.last_prompt?.trim() ?? '';
     if (rawPrompt === '') return '';
-    return resolveTitle(rawPrompt).replace(/\s+/g, ' ').trim().slice(0, 200);
+    return resolveTitle(rawPrompt).replaceAll(/\s+/g, ' ').trim().slice(0, 200);
   });
   const placeholder = item.kind === 'session' ? untitled : undefined;
   const [busy, setBusy] = useState(false);
@@ -7140,10 +7165,10 @@ function SidebarRenameEditor({
     submittingRef.current = true;
     setBusy(true);
     setError(null);
-    void Promise.resolve(onSubmitRef.current(trimmed)).catch((cause: unknown) => {
+    void Promise.resolve(onSubmitRef.current(trimmed)).catch((error: unknown) => {
       submittingRef.current = false;
       setBusy(false);
-      setError(cause instanceof Error ? cause.message : String(cause));
+      setError(error instanceof Error ? error.message : String(error));
       window.requestAnimationFrame(() => {
         inputRef.current?.focus();
       });

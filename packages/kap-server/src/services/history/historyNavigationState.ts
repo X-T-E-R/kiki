@@ -5,6 +5,10 @@ const statementCaches = new WeakMap<DatabaseSync, Map<string, StatementSync>>();
 const MAX_CACHED_STATEMENTS = 128;
 const scopeCaches = new WeakMap<DatabaseSync, Map<string, number>>();
 
+function toSqliteInt(value: number): number {
+  return Number.isFinite(value) ? Math.trunc(value) : 0;
+}
+
 export function clearNavigationScopes(db: DatabaseSync): void { scopeCaches.delete(db); }
 
 export function navigationScope(db: DatabaseSync, name: string, create = true): number {
@@ -135,7 +139,7 @@ export class SqliteNavigationTurnSequence implements NavigationTurnSequence {
   push(id: string, startOrdinal: number): void {
     navigationStatement(this.db, `INSERT INTO turn_sequence(scope,seq,id,start_ordinal,active)
       VALUES(?,(SELECT COALESCE(MAX(seq),0)+1 FROM turn_sequence WHERE scope=?),?,?,1)`)
-      .run(this.scope, this.scope, id, startOrdinal);
+      .run(this.scope, this.scope, id, toSqliteInt(startOrdinal));
   }
   at(_index: -1): string | undefined {
     return (navigationStatement(this.db, 'SELECT id FROM turn_sequence WHERE scope=? AND active=1 ORDER BY seq DESC LIMIT 1')
@@ -170,7 +174,7 @@ export class SqliteNavigationAnchorSequence implements NavigationAnchorSequence 
   push(anchor: NavigationAnchor): void {
     navigationStatement(this.db, `INSERT INTO anchor_sequence(scope,seq,ordinal,turn_id,message_id,active)
       VALUES(?,(SELECT COALESCE(MAX(seq),0)+1 FROM anchor_sequence WHERE scope=?),?,?,?,1)`)
-      .run(this.scope, this.scope, anchor.ordinal, anchor.turnId ?? null, anchor.messageId ?? null);
+      .run(this.scope, this.scope, toSqliteInt(anchor.ordinal), anchor.turnId ?? null, anchor.messageId ?? null);
   }
   nthFromLast(count: number): NavigationAnchor | undefined {
     const row = navigationStatement(this.db, `SELECT ordinal,turn_id,message_id FROM anchor_sequence

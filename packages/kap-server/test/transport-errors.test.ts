@@ -209,4 +209,101 @@ describe('installErrorHandler (catch-all)', () => {
       ]);
     }
   });
+
+  it('suppresses AbortError, ABORT_ERR, and ECONNRESET on disconnected clients before or after reply finalization', () => {
+    type HandlerFn = Parameters<Parameters<typeof installErrorHandler>[0]['setErrorHandler']>[0];
+    let handler: HandlerFn | undefined;
+    installErrorHandler({
+      setErrorHandler(fn) {
+        handler = fn;
+      },
+    });
+    expect(handler).toBeDefined();
+
+    const abortErr = Object.assign(new Error('cancelled by disconnect'), { code: 'ABORT_ERR' });
+    const resetErr = Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+    const cases = [
+      {
+        err: abortErr,
+        reqRaw: { destroyed: true, aborted: false },
+        replyRaw: { destroyed: false, writableEnded: false, headersSent: false },
+      },
+      {
+        err: resetErr,
+        reqRaw: { destroyed: false, aborted: false },
+        replyRaw: { destroyed: true, writableEnded: false, headersSent: false },
+      },
+      {
+        err: new DOMException('aborted', 'AbortError'),
+        reqRaw: { destroyed: false, aborted: true },
+        replyRaw: { destroyed: false, writableEnded: false, headersSent: false },
+      },
+    ];
+
+    for (const c of cases) {
+      const errorLogs: unknown[] = [];
+      const debugLogs: Array<{ meta: unknown; msg?: string }> = [];
+      let sendCalls = 0;
+      handler!(
+        c.err as unknown as Parameters<HandlerFn>[0],
+        {
+          id: 'req-abort',
+          method: 'GET',
+          routeOptions: { url: '/api/sessions/:id/transcript' },
+          raw: c.reqRaw,
+          log: {
+            error: (meta, msg) => errorLogs.push({ meta, msg }),
+            debug: (meta, msg) => debugLogs.push({ meta, msg }),
+          },
+        },
+        {
+          sent: false,
+          raw: c.replyRaw,
+          type() { return this; },
+          serializer() { return this; },
+          removeHeader() { return this; },
+          status() { return this; },
+          send() {
+            sendCalls += 1;
+            return this;
+          },
+        } as unknown as Parameters<HandlerFn>[2],
+      );
+      expect(sendCalls).toBe(0);
+      expect(errorLogs).toEqual([]);
+      expect(debugLogs).toEqual([
+        {
+          meta: { request_id: 'req-abort', method: 'GET', route: '/api/sessions/:id/transcript' },
+          msg: 'request aborted by client',
+        },
+      ]);
+    }
+  });
+
+  it('logs static route pattern and method on unhandled errors without exposing raw req.url or query parameters', async () => {
+    const lines: Record<string, unknown>[] = [];
+    const app = Fastify({ logger: { level: 'debug', stream: { write: (line: string) => void lines.push(JSON.parse(line)) } } });
+    installErrorHandler(app);
+    app.get('/api/sessions/:id/preview', async () => {
+      throw new Error('unexpected crash');
+    });
+    try {
+      await app.listen({ host: '127.0.0.1', port: 0 });
+      const { port } = app.server.address() as { port: number };
+      const res = await fetch(`http://127.0.0.1:${port}/api/sessions/secret-session-42/preview?token=super-secret-token`);
+      expect(await res.json()).toMatchObject({ code: ErrorCode.INTERNAL_ERROR });
+      const unhandled = lines.filter((entry) => entry['msg'] === 'unhandled error');
+      expect(unhandled).toHaveLength(1);
+      expect(unhandled[0]).toMatchObject({
+        error_type: 'Error',
+        method: 'GET',
+        route: '/api/sessions/:id/preview',
+      });
+      const serialized = JSON.stringify(unhandled[0]);
+      expect(serialized).not.toContain('secret-session-42');
+      expect(serialized).not.toContain('super-secret-token');
+    } finally {
+      await app.close();
+    }
+  });
 });
