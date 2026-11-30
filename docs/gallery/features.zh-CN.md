@@ -1,6 +1,6 @@
 # Kiki 功能一览
 
-每项能力对你有什么用，以及详细说明在哪。在线的**功能介绍**分类是完整导览，这一页是仓库内的索引。[返回 README](../README.zh-CN.md) · [截图巡览](gallery.zh-CN.md) · [在线功能一览 →](https://x-t-e-r.github.io/kiki/zh/features/)
+每项能力对你有什么用，以及详细说明在哪。在线的**功能介绍**分类是完整导览，这一页是仓库内的索引。[返回 README](../../README.zh-CN.md) · [截图巡览](gallery.zh-CN.md) · [在线功能一览 →](https://x-t-e-r.github.io/kiki/zh/features/)
 
 ## 从这里开始
 

@@ -805,8 +805,8 @@ export function buildWl1(locale) {
                 ordinal: 2,
                 prompt: pick(
                   locale,
-                  'Land the changelog, then have the reviewer confirm the tests.',
-                  '把更新日志落地，再让审阅者确认测试。',
+                  'Check pending changesets before drafting the changelog.',
+                  '先检查待处理的 changeset，再起草更新日志。',
                 ),
                 minutesAgo: 11,
                 frames: [

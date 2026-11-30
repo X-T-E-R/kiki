@@ -2,13 +2,13 @@
 
 Kiki 建立在很多人的工作之上。这一页列出 Kiki 复用了代码的开源项目，以及只借鉴了思路、没有用到其代码的项目，并写明 Kiki 从每个项目拿了什么、对应的许可证。
 
-桌面应用中改编代码所依据的上游固定版本，见 [apps/kiki-gui/ATTRIBUTION.md](apps/kiki-gui/ATTRIBUTION.md) 和 [apps/kiki-gui/THIRD_PARTY_NOTICES.md](apps/kiki-gui/THIRD_PARTY_NOTICES.md)。
+桌面应用中改编代码所依据的上游固定版本，见 [apps/kiki-gui/ATTRIBUTION.md](../../apps/kiki-gui/ATTRIBUTION.md) 和 [apps/kiki-gui/THIRD_PARTY_NOTICES.md](../../apps/kiki-gui/THIRD_PARTY_NOTICES.md)。
 
 ## 代码复用
 
 以下项目的代码被 Kiki fork、内置、移植、改编，或作为依赖直接使用。
 
-- **[Kimi Code](https://github.com/MoonshotAI/kimi-code)**（MIT）。Kiki 最初是 Kimi Code 的整树 fork：CLI、智能体引擎、协议包、插件和文档都从这里长出来。原版权声明保留在 [LICENSE](LICENSE) 中。
+- **[Kimi Code](https://github.com/MoonshotAI/kimi-code)**（MIT）。Kiki 最初是 Kimi Code 的整树 fork：CLI、智能体引擎、协议包、插件和文档都从这里长出来。原版权声明保留在 [LICENSE](../../LICENSE) 中。
 - **[pi-mono / pi-tui](https://github.com/earendil-works/pi-mono/tree/main/packages/tui)**（MIT）。终端界面运行在 `packages/pi-tui` 里内置的 pi-tui 副本上，包括它的差量渲染器、编辑器和 Markdown 组件。许可证保留在 `packages/pi-tui/LICENSE`。
 - **[OpenTUI](https://github.com/anomalyco/opentui)**（MIT）。pi-tui 里把终端原始输入切分成完整转义序列的 stdin 缓冲，基于 OpenTUI 的代码。
 - **[codeg](https://github.com/xintaofei/codeg)**（Apache-2.0）。桌面应用改编了 codeg 按需加载 Streamdown 代码、数学和 Mermaid 引擎的做法、贴底滚动的对话线程、可折叠溢出 hook，以及早期把 Kiki 服务端打包成 Tauri sidecar 的脚本。时间线的历史折叠沿用了 codeg 对已完成轮次的折叠方式。

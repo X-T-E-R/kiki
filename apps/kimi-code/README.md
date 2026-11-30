@@ -73,7 +73,7 @@ kiki web
 
 - Source: https://github.com/X-T-E-R/kiki
 - Issues: https://github.com/X-T-E-R/kiki/issues
-- Security: report privately per https://github.com/X-T-E-R/kiki/blob/kiki/SECURITY.md
+- Security: report privately per https://github.com/X-T-E-R/kiki/blob/kiki/.github/SECURITY.md
 
 ## License
 

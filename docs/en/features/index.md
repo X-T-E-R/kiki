@@ -8,7 +8,7 @@ Kiki is an open-source AI agent workbench that runs on your machine. Hand it a f
 
 Work files stay in the folder you pick; sessions, history, and configuration stay in your local Kiki home, and model requests go only to the providers or local servers you connect. The desktop app, the terminal UI (`kiki`), and the browser UI (`kiki web`) all connect to the same local daemon, so you can start a task in one window and pick it up in another.
 
-![The Kiki workbench: the subagents a lead session dispatched, an active goal, and a queued message, all on one screen.](/shots/index/wl-20261005-hero-workbench.en.png)
+![The Kiki workbench: the subagents a lead session dispatched, an active goal, and a queued message, all on one screen.](/shots/index/hero-workbench.en.png)
 
 New to Kiki? Start with [Installation](/en/getting-started/installation) and [First launch](/en/getting-started/first-launch), then come back here. Already running it? Browse by what you want to get done — each section below matches the left sidebar and links to the dedicated feature page and settings entry.
 

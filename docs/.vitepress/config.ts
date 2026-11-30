@@ -32,7 +32,7 @@ const config = withMermaid(defineConfig({
   sitemap: {
     hostname: 'https://x-t-e-r.github.io/kiki/',
     transformItems: (items) => items.filter((item) => {
-      const normalized = item.url.replace(/^\/+|\/+$/g, '').replace(/\.html$/, '')
+      const normalized = item.url.replaceAll(/^\/+|\/+$/g, '').replace(/\.html$/, '')
       return !legacyRedirectPaths.has(normalized)
     }),
   },
@@ -43,7 +43,7 @@ const config = withMermaid(defineConfig({
     ['meta', { name: 'theme-color', content: '#e8590c' }],
   ],
 
-  srcExclude: ['AGENTS.md', 'superpowers/**', 'examples/**', 'maintainer/**'],
+  srcExclude: ['AGENTS.md', 'superpowers/**', 'examples/**', 'maintainer/**', 'i18n/**', 'gallery/**'],
 
   // Code blocks are always rendered on the dark "shell" surface (theme vars), so
   // Shiki must always emit dark-theme token colors; a light/dark dual theme would

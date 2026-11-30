@@ -1,6 +1,6 @@
 # Kiki features
 
-What each capability does for you, and where to read the details. The online **Features** section is the long-form tour; this page is the in-repo index. [Back to the README](../README.md) · [Screenshot tour](gallery.en.md) · [Online features →](https://x-t-e-r.github.io/kiki/en/features/)
+What each capability does for you, and where to read the details. The online **Features** section is the long-form tour; this page is the in-repo index. [Back to the README](../../README.md) · [Screenshot tour](gallery.en.md) · [Online features →](https://x-t-e-r.github.io/kiki/en/features/)
 
 ## Start here
 

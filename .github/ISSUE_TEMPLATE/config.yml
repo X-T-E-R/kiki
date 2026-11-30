@@ -3,8 +3,8 @@ contact_links:
   - name: "Security Vulnerabilities / 安全漏洞"
     url: "https://github.com/X-T-E-R/kiki/security/advisories/new"
     about: |
-      Report suspected security vulnerabilities privately through GitHub Security Advisories (see SECURITY.md).
-      请通过 GitHub 安全公告私密上报安全漏洞（详见 SECURITY.md），勿提交公开 Issue。
+      Report suspected security vulnerabilities privately through GitHub Security Advisories (see .github/SECURITY.md).
+      请通过 GitHub 安全公告私密上报安全漏洞（详见 .github/SECURITY.md），勿提交公开 Issue。
   - name: "Discussions (Questions & Help) / 讨论区（使用与配置问答）"
     url: "https://github.com/X-T-E-R/kiki/discussions"
     about: |

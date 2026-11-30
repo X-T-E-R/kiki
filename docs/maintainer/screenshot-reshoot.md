@@ -1,6 +1,6 @@
 # Marketing Screenshot Guide & Ledger
 
-All public screenshots live in `docs/public/shots/**` and serve `README.md`, `README.zh-CN.md`, `marketing/*.md`, and the VitePress site under `docs/`. Each image is a fixture render of the real GUI against an example project (`sample-app` with neutral hosts such as `example.com` and `example.test`, and placeholder credentials such as `YOUR_API_KEY`). Keep the "rendered example" caption wherever these frames appear. The flagship video demo is a separate real recording; see [./launch/demo-storyboard.md](./launch/demo-storyboard.md).
+All public screenshots live in `docs/public/shots/**` and serve `README.md`, `README.zh-CN.md`, `docs/gallery/*.md`, and the VitePress site under `docs/`. Each image is a fixture render of the real GUI against an example project (`sample-app` with neutral hosts such as `example.com` and `example.test`, and placeholder credentials such as `YOUR_API_KEY`). Keep the "rendered example" caption wherever these frames appear. The flagship video demo is recorded separately from a live environment.
 
 ## Prerequisites
 
@@ -77,10 +77,10 @@ All 136 previously tracked screenshots were audited for the post-redesign GUI: *
 
 | File(s) | Status | Runner / Source | Notes |
 | --- | --- | --- | --- |
-| `index/hero-workbench.{en,zh}.png` | re-rendered | `marketing-shots.mjs` (`h01`) / `marketing-campaign.mjs` | Updated shell, sidebar spaces header, Mode chip, and live queue. |
-| `theme-dark/hero-workbench.{en,zh}.dark.png` | re-rendered | `marketing-campaign.mjs` (`hero-workbench`) | Dark theme counterpart of main hero workbench. |
-| `index/wl-20261005-hero-workbench.{en,zh}.png` | re-rendered | `marketing-workbench-longwork-shots.mjs` (`wl-hero-workbench`) | README & VitePress hero light theme. |
-| `theme-dark/wl-20261005-hero-workbench.{en,zh}.dark.png` | re-rendered | `marketing-workbench-longwork-shots.mjs` (`wl-hero-workbench`) | README & VitePress hero dark theme (`themes: ['light', 'dark']`). |
+| `index/hero-workbench.{en,zh}.png` | re-rendered | `marketing-shots.mjs` (`h01`) / `marketing-campaign.mjs` | Primary README & VitePress hero light theme (updated shell, sidebar spaces header, Mode chip, and live queue). |
+| `theme-dark/hero-workbench.{en,zh}.dark.png` | re-rendered | `marketing-campaign.mjs` (`hero-workbench`) | Primary README & VitePress hero dark theme counterpart. |
+| `index/wl-20261005-hero-workbench.{en,zh}.png` | re-rendered | `marketing-workbench-longwork-shots.mjs` (`wl-hero-workbench`) | Alternate long-work hero light theme. |
+| `theme-dark/wl-20261005-hero-workbench.{en,zh}.dark.png` | re-rendered | `marketing-workbench-longwork-shots.mjs` (`wl-hero-workbench`) | Alternate long-work hero dark theme (`themes: ['light', 'dark']`). |
 
 ### Workbench (16 frames — all re-rendered)
 
@@ -106,9 +106,9 @@ All 136 previously tracked screenshots were audited for the post-redesign GUI: *
 | `long-work/wl-20261005-longwork-goal-queue.{en,zh}.png` | re-rendered | `marketing-workbench-longwork-shots.mjs` | Expanded queued-messages stack. |
 | `long-work/wl-20261005-longwork-scheduled.{en,zh}.png` | re-rendered | `marketing-workbench-longwork-shots.mjs` | Scheduled tasks page variant. |
 | `long-work/wl-20261005-longwork-context.{en,zh}.png` | re-rendered | `marketing-workbench-longwork-shots.mjs` | Context renewal strategy panel. |
-| `long-work/r04-task-board.{en,zh}.png` | unchanged | `marketing-shots.mjs` (manual/plugin) | Owned by optional `kiki-task-board` plugin (`marketing/task-board.*.md`); not a core GUI route. |
+| `long-work/r04-task-board.{en,zh}.png` | unchanged | `marketing-shots.mjs` (manual/plugin) | Owned by optional `kiki-task-board` plugin (`docs/gallery/task-board.*.md`); not a core GUI route. |
 | `long-work/board-task-detail.{en,zh}.png` | unchanged | `marketing-p2-shots.mjs` (manual/plugin) | Owned by optional `kiki-task-board` plugin; kept unchanged. |
-| `long-work/wl-20261005-longwork-board.{en,zh}.png` | retired | Removed via `git rm` | Unreferenced across `README*`, `marketing/**`, and `docs/**`; showed removed sidebar Task board nav item. |
+| `long-work/wl-20261005-longwork-board.{en,zh}.png` | retired | Removed via `git rm` | Unreferenced across `README*`, `docs/gallery/**`, and `docs/**`; showed removed sidebar Task board nav item. |
 
 ### Daily Driver (10 frames — all re-rendered)
 

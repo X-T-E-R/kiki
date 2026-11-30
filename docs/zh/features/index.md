@@ -8,7 +8,7 @@ Kiki 是一个跑在你机器上的开源 AI 智能体工作台。你把一个�
 
 工作文件留在你选定的文件夹里；会话、历史和配置保存在你本机的 Kiki home 下，模型请求只发往你自己连接的供应商或本地服务。桌面应用、终端界面（`kiki`）和浏览器界面（`kiki web`）连接同一个本地守护进程，在一个窗口开的活，换一个窗口接着做。
 
-![Kiki 工作台：主会话派出的子智能体、进行中的目标和一条排队消息同屏可见。](/shots/index/wl-20261005-hero-workbench.zh.png)
+![Kiki 工作台：主会话派出的子智能体、进行中的目标和一条排队消息同屏可见。](/shots/index/hero-workbench.zh.png)
 
 第一次用 Kiki？先看 [安装](/zh/getting-started/installation) 和 [首次启动](/zh/getting-started/first-launch)，再回到这里。已经在用？按你想做的事直接往下看——每一节对应左侧栏的一组能力，点进专页即可查看完整工作流与设置入口。
 

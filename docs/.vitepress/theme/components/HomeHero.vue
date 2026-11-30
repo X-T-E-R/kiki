@@ -71,8 +71,8 @@ const heroAlt = computed(() => isZh.value
  * canonical screenshot store, populated by `marketing-collect.mjs`.
  */
 const heroShot = computed(() => withBase(isZh.value
-  ? '/shots/index/wl-20261005-hero-workbench.zh.png'
-  : '/shots/index/wl-20261005-hero-workbench.en.png'))
+  ? '/shots/index/hero-workbench.zh.png'
+  : '/shots/index/hero-workbench.en.png'))
 
 /**
  * The intrinsic size of the master frame, for the browser to reserve space

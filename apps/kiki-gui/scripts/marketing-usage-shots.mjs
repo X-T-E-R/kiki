@@ -36,8 +36,8 @@ import { settlePage } from './lib/settle-page.mjs';
  *
  * Frames and where they land:
  *
- *   ux-usage-live    features/daily.md, marketing/gallery
- *   ux-usage-export  features/daily.md, marketing/gallery
+ *   ux-usage-live    features/daily.md, docs/gallery
+ *   ux-usage-export  features/daily.md, docs/gallery
  */
 
 /**

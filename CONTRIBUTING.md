@@ -112,9 +112,26 @@ has the full rule.
 - Auto-formatting via `pnpm lint:fix`.
 - Follow existing local patterns when the lint rules do not cover a style choice.
 
+## Translations
+
+Kiki uses a two-tier README translation policy so the repository root stays clean and installation instructions never silently drift:
+
+- **Tier 1 (maintainer-synced, repository root — 2 files max):** `README.md` (canonical English) and `README.zh-CN.md` (Simplified Chinese, mirroring `docs/en/` and `docs/zh/`). Both stay in lockstep on every release PR.
+- **Tier 2 (community-maintained, `docs/i18n/`):** Community README translations live at `docs/i18n/README.<lang>.md` (never in the repository root). Up to two community locales are linked directly from the root language switcher; once three or more community translations exist, the root switcher points to a `docs/i18n/README.md` index table with each locale's last-synced version.
+
+When opening a translation PR:
+
+- Place the file at `docs/i18n/README.<lang>.md` and include the two-line community translation notice at the top naming the synced Kiki version and linking back to `../../README.md` and `../../README.zh-CN.md`.
+- Keep all relative links (`../public/...`, `../../LICENSE`, `../../.github/SECURITY.md`, etc.) verified against the repository tree.
+- Do not add links to third-party auto-translation proxy hosts (such as `openaitx.github.io`).
+
+## Code of Conduct
+
+Participation in this repository is governed by the [Code of Conduct](.github/CODE_OF_CONDUCT.md).
+
 ## Reporting Security Issues
 
-Found a security issue? Please see [SECURITY.md](SECURITY.md) instead of opening a public issue.
+Found a security issue? Please see [.github/SECURITY.md](.github/SECURITY.md) instead of opening a public issue.
 
 ## License
 

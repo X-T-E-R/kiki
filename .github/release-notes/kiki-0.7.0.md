@@ -20,7 +20,7 @@
 Thank you to our external contributors whose pull requests landed in this release cycle:
 
 - **@ElfenZ** — thinking off/default selector choices (#108), automatic default thinking effort derivation on model switch (#112), long model alias rule-cell overflow fix (#114)
-- **@Burakceliks** — Turkish README translation `README.tr.md` (#105)
+- **@Burakceliks** — Turkish README translation (`docs/i18n/README.tr.md`, #105)
 
 ## Upgrade & Verification
 
