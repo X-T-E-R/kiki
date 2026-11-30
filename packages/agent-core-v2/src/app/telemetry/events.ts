@@ -86,11 +86,13 @@ export interface ToolCallEvent {
   duration_ms: number;
   dup_type: 'normal' | 'same_step' | 'cross_step';
   error_type?: 'cancelled' | 'error';
+  error_message?: string;
   trace_id?: string;
 }
 
 export interface ApiErrorEvent {
   error_type: string;
+  error_message?: string;
   model: string;
   alias?: string;
   retryable: boolean;
@@ -526,6 +528,7 @@ export const telemetryEventDefinitions = {
       duration_ms: 'Wall-clock execution time in milliseconds',
       dup_type: 'Whether the call was a duplicate within the same step or across steps',
       error_type: 'Error category when the call failed',
+      error_message: 'Redacted single-line error summary when the call failed',
       trace_id:
         'Trace id of the LLM request that produced this tool call; absent for non-Kimi protocols',
     },
@@ -544,6 +547,7 @@ export const telemetryEventDefinitions = {
     comment: 'An LLM API request fails.',
     properties: {
       error_type: 'Classified error category',
+      error_message: 'Redacted single-line error summary from the failed request',
       model: 'Model id the request targeted',
       alias: 'Model alias the request targeted',
       retryable: 'Whether the error is retryable',

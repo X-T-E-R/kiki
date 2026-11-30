@@ -1,3 +1,4 @@
+import { recipeManifestSchema } from '@kiki/agent-core-v2';
 import {
   PORTABLE_SUBSCRIPTION_SCOPES,
   type PortableSpaceDomain,
@@ -5,7 +6,7 @@ import {
   type PortableSubscriptionScope,
 } from '@kiki/protocol';
 import { RECIPE_INSTALLATIONS, RECIPE_STORE } from './recipeStore';
-import type { SpaceUnit, Units } from './treeProjection';
+import { parseToml, type SpaceUnit, type Units } from './treeProjection';
 
 export interface SelectableEntity {
   readonly id: string;
@@ -83,6 +84,38 @@ function labelForUnit(unit: SpaceUnit): string {
     return match?.[1] ?? unit.path;
   }
   return unit.path.slice(0, 256);
+}
+
+function isValidRecipeManifestUnit(unit: SpaceUnit): boolean {
+  if (!Buffer.isBuffer(unit.value) || !unit.path.endsWith('.toml')) return false;
+  try {
+    return recipeManifestSchema.safeParse(parseToml(unit.value)).success;
+  } catch {
+    return false;
+  }
+}
+
+function findRecipeDirAnchor(
+  folder: string,
+  members: readonly [string, SpaceUnit][],
+): [string, SpaceUnit] | undefined {
+  const canonical = members.find(([, unit]) => unit.path === `recipes/${folder}/recipe.toml`);
+  if (canonical !== undefined) return canonical;
+  const sameNamed = members.find(
+    ([, unit]) => unit.path === `recipes/${folder}/${folder}.toml` && isValidRecipeManifestUnit(unit),
+  );
+  if (sameNamed !== undefined) return sameNamed;
+  const directManifests = members
+    .filter(([, unit]) => {
+      const parts = unit.path.split('/');
+      return parts.length === 3 && parts[0] === 'recipes' && parts[1] === folder && isValidRecipeManifestUnit(unit);
+    })
+    .toSorted((a, b) => (a[1].path < b[1].path ? -1 : a[1].path > b[1].path ? 1 : 0));
+  if (directManifests.length > 0) return directManifests[0];
+  const nestedManifests = members
+    .filter(([, unit]) => isValidRecipeManifestUnit(unit))
+    .toSorted((a, b) => (a[1].path < b[1].path ? -1 : a[1].path > b[1].path ? 1 : 0));
+  return nestedManifests[0];
 }
 
 /** Groups physical non-secret units into stable UI-selectable entities with canonical entry anchors. */
@@ -177,7 +210,7 @@ export function groupUnitsIntoSelectableEntities(units: Units): {
       }
       continue;
     }
-    const memberUnitIds = members.map(([id]) => id).sort();
+    const memberUnitIds = members.map(([id]) => id).toSorted();
     for (const memberId of memberUnitIds) entityIdByMemberUnitId.set(memberId, anchor[0]);
     entities.push({
       id: anchor[0],
@@ -197,7 +230,7 @@ export function groupUnitsIntoSelectableEntities(units: Units): {
     const dirAnchor = members.find(([, unit]) => unit.path === `agents/${folder}/AGENT.md` || unit.path === `agents/${folder}/${folder}.md`);
     if (dirAnchor !== undefined) {
       for (const [id] of members) claimed.add(id);
-      const memberUnitIds = members.map(([id]) => id).sort();
+      const memberUnitIds = members.map(([id]) => id).toSorted();
       for (const memberId of memberUnitIds) entityIdByMemberUnitId.set(memberId, dirAnchor[0]);
       entities.push({
         id: dirAnchor[0],
@@ -214,7 +247,7 @@ export function groupUnitsIntoSelectableEntities(units: Units): {
       const standaloneUnit = units.get(standaloneId)!;
       claimed.add(standaloneId);
       for (const [id] of members) claimed.add(id);
-      const memberUnitIds = [standaloneId, ...members.map(([id]) => id)].sort();
+      const memberUnitIds = [standaloneId, ...members.map(([id]) => id)].toSorted();
       for (const memberId of memberUnitIds) entityIdByMemberUnitId.set(memberId, standaloneId);
       entities.push({
         id: standaloneId,
@@ -231,10 +264,10 @@ export function groupUnitsIntoSelectableEntities(units: Units): {
   }
 
   for (const [folder, members] of recipeFolders) {
-    const anchor = members.find(([, unit]) => unit.path === `recipes/${folder}/recipe.toml`);
+    const anchor = findRecipeDirAnchor(folder, members);
     if (anchor === undefined) continue;
     for (const [id] of members) claimed.add(id);
-    const memberUnitIds = members.map(([id]) => id).sort();
+    const memberUnitIds = members.map(([id]) => id).toSorted();
     for (const memberId of memberUnitIds) entityIdByMemberUnitId.set(memberId, anchor[0]);
     entities.push({
       id: anchor[0],
@@ -258,7 +291,7 @@ export function groupUnitsIntoSelectableEntities(units: Units): {
       const bundledMembers = pluginFolders.get(pluginId) ?? [];
       for (const [memberId] of bundledMembers) claimed.add(memberId);
       claimed.add(id);
-      const memberUnitIds = [id, ...bundledMembers.map(([memberId]) => memberId)].sort();
+      const memberUnitIds = [id, ...bundledMembers.map(([memberId]) => memberId)].toSorted();
       for (const memberId of memberUnitIds) entityIdByMemberUnitId.set(memberId, id);
       entities.push({
         id,
@@ -278,7 +311,7 @@ export function groupUnitsIntoSelectableEntities(units: Units): {
       const storeMembers = storeRecipeFolders.get(installId) ?? [];
       for (const [memberId] of storeMembers) claimed.add(memberId);
       claimed.add(id);
-      const memberUnitIds = [id, ...storeMembers.map(([memberId]) => memberId)].sort();
+      const memberUnitIds = [id, ...storeMembers.map(([memberId]) => memberId)].toSorted();
       for (const memberId of memberUnitIds) entityIdByMemberUnitId.set(memberId, id);
       entities.push({
         id,

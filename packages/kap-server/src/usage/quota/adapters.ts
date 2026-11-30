@@ -1,4 +1,4 @@
-import { BlockList, isIP } from 'node:net';
+import { isPrivateOrBlockedHost } from '@kiki/agent-core-v2/app/plugin/networkSafety';
 import type { ProviderQuotaMeter } from '@kiki/protocol';
 import { parseManagedUsagePayload, openaiCodexAccountId } from '@kiki/oauth';
 
@@ -137,62 +137,6 @@ const FIRST_PARTY_NO_API_KEY_QUOTA_HOSTS = new Set([
   'dashscope.aliyuncs.com',
 ]);
 
-const PRIVATE_HOST_BLOCKLIST = new BlockList();
-PRIVATE_HOST_BLOCKLIST.addSubnet('0.0.0.0', 8, 'ipv4');
-PRIVATE_HOST_BLOCKLIST.addSubnet('10.0.0.0', 8, 'ipv4');
-PRIVATE_HOST_BLOCKLIST.addSubnet('100.64.0.0', 10, 'ipv4');
-PRIVATE_HOST_BLOCKLIST.addSubnet('127.0.0.0', 8, 'ipv4');
-PRIVATE_HOST_BLOCKLIST.addSubnet('169.254.0.0', 16, 'ipv4');
-PRIVATE_HOST_BLOCKLIST.addSubnet('172.16.0.0', 12, 'ipv4');
-PRIVATE_HOST_BLOCKLIST.addSubnet('192.0.0.0', 24, 'ipv4');
-PRIVATE_HOST_BLOCKLIST.addSubnet('192.0.2.0', 24, 'ipv4');
-PRIVATE_HOST_BLOCKLIST.addSubnet('192.168.0.0', 16, 'ipv4');
-PRIVATE_HOST_BLOCKLIST.addSubnet('198.18.0.0', 15, 'ipv4');
-PRIVATE_HOST_BLOCKLIST.addSubnet('198.51.100.0', 24, 'ipv4');
-PRIVATE_HOST_BLOCKLIST.addSubnet('203.0.113.0', 24, 'ipv4');
-PRIVATE_HOST_BLOCKLIST.addSubnet('224.0.0.0', 4, 'ipv4');
-PRIVATE_HOST_BLOCKLIST.addSubnet('240.0.0.0', 4, 'ipv4');
-PRIVATE_HOST_BLOCKLIST.addAddress('::', 'ipv6');
-PRIVATE_HOST_BLOCKLIST.addAddress('::1', 'ipv6');
-PRIVATE_HOST_BLOCKLIST.addSubnet('64:ff9b::', 96, 'ipv6');
-PRIVATE_HOST_BLOCKLIST.addSubnet('64:ff9b:1::', 48, 'ipv6');
-PRIVATE_HOST_BLOCKLIST.addSubnet('100::', 64, 'ipv6');
-PRIVATE_HOST_BLOCKLIST.addSubnet('fc00::', 7, 'ipv6');
-PRIVATE_HOST_BLOCKLIST.addSubnet('fe80::', 10, 'ipv6');
-PRIVATE_HOST_BLOCKLIST.addSubnet('fec0::', 10, 'ipv6');
-PRIVATE_HOST_BLOCKLIST.addSubnet('ff00::', 8, 'ipv6');
-
-function extractMappedIpv4(ipv6: string): string | undefined {
-  const dotted = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ipv6);
-  if (dotted?.[1] !== undefined && isIP(dotted[1]) === 4) return dotted[1];
-  const hex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(ipv6);
-  if (hex !== null) {
-    const hi = Number.parseInt(hex[1]!, 16);
-    const lo = Number.parseInt(hex[2]!, 16);
-    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-  }
-  return undefined;
-}
-
-function isLocalOrPrivateHost(rawHost: string): boolean {
-  const unbracketed = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
-  const withoutZone = unbracketed.split('%', 1)[0] ?? '';
-  const lower = withoutZone.trim().toLowerCase().replace(/\.+$/u, '');
-  if (lower === '' || lower === 'localhost' || lower.endsWith('.localhost') || lower.endsWith('.local') || lower.endsWith('.internal')) {
-    return true;
-  }
-  const ipKind = isIP(lower);
-  if (ipKind === 4) {
-    return PRIVATE_HOST_BLOCKLIST.check(lower, 'ipv4');
-  }
-  if (ipKind === 6) {
-    const mappedIpv4 = extractMappedIpv4(lower);
-    if (mappedIpv4 !== undefined) return PRIVATE_HOST_BLOCKLIST.check(mappedIpv4, 'ipv4');
-    return PRIVATE_HOST_BLOCKLIST.check(lower, 'ipv6');
-  }
-  return false;
-}
-
 function resolveGatewayUsageUrl(url: URL): string {
   const pathname = url.pathname.replace(/\/+$/u, '');
   if (pathname === '') return `${url.origin}/v1/usage`;
@@ -210,7 +154,7 @@ export function gatewayQuotaCacheKeyForBaseUrl(baseUrl: string | undefined): str
   let url: URL;
   try { url = new URL(baseUrl); } catch { return undefined; }
   if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) return undefined;
-  if (isLocalOrPrivateHost(url.hostname.toLowerCase())) return undefined;
+  if (isPrivateOrBlockedHost(url.hostname)) return undefined;
   return resolveGatewayUsageUrl(url).toLowerCase();
 }
 
@@ -220,7 +164,7 @@ export function selectQuotaAdapter(baseUrl: string | undefined, oauth: boolean, 
   try { url = new URL(baseUrl); } catch { return undefined; }
   if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) return undefined;
   const host = url.hostname.toLowerCase();
-  if (isLocalOrPrivateHost(host)) return undefined;
+  if (isPrivateOrBlockedHost(host)) return undefined;
   if (!url.port) {
     if (host === 'api.kimi.com' && /^\/coding\/v1\/?$/.test(url.pathname)) return { id: 'kimi', label: 'Kimi Code 官方用量', url: 'https://api.kimi.com/coding/v1/usages', oauth };
     if (oauth && host === 'chatgpt.com' && url.pathname.startsWith('/backend-api/codex')) return { id: 'codex', label: 'ChatGPT / Codex 官方额度', url: 'https://chatgpt.com/backend-api/wham/usage', oauth: true };

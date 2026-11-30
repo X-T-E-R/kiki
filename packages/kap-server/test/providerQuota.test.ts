@@ -958,13 +958,20 @@ describe('provider quotas', () => {
       'https://localhost/v1',
       'https://localhost./v1',
       'https://sub.localhost./v1',
+      'https://[::]/v1',
       'https://[::1]/v1',
       'https://[::ffff:127.0.0.1]/v1',
       'https://[::ffff:10.0.0.1]/v1',
+      'https://[::ffff:169.254.169.254]/v1',
+      'https://[::ffff:7f00:1]/v1',
+      'https://[0:0:0:0:0:ffff:127.0.0.1]/v1',
       'https://[::ffff:192.168.1.1]/v1',
       'https://[::ffff:100.64.0.1]/v1',
       'https://[fe81::1]/v1',
+      'https://[febf::1]/v1',
+      'https://[fc00::1]/v1',
       'https://[fec0::1]/v1',
+      'https://[2002:7f00:1::]/v1',
       'https://100.64.0.1/v1',
       'https://169.254.169.254/v1',
       'https://172.16.0.1/v1',
@@ -975,6 +982,8 @@ describe('provider quotas', () => {
       expect(selectQuotaAdapter(url, false), url).toBeUndefined();
     }
     expect(selectQuotaAdapter('https://api.example.test/v1', false)).toBeDefined();
+    expect(selectQuotaAdapter('https://93.184.216.34/v1', false)).toBeDefined();
+    expect(selectQuotaAdapter('https://[2606:4700:4700::1111]/v1', false)).toBeDefined();
     expect(selectQuotaAdapter('https://[::ffff:93.184.216.34]/v1', false)).toBeDefined();
   });
 });

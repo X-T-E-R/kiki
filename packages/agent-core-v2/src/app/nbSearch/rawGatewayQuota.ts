@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { BlockList, isIP } from 'node:net';
 import { nbSearchKeyUsageViewSchema, type NbSearchKeyUsageView } from '@kiki/protocol';
+import { isPrivateOrBlockedHost } from '#/app/plugin/networkSafety';
 
 export interface RawGatewayRoute {
   readonly origin: string;
@@ -34,50 +34,6 @@ export function clearRawGatewayQuotaUnsupportedCache(): void {
   unsupportedRawGatewayKeys.clear();
 }
 
-const PRIVATE_HOST_BLOCK_LIST = new BlockList();
-PRIVATE_HOST_BLOCK_LIST.addSubnet('0.0.0.0', 8, 'ipv4');
-PRIVATE_HOST_BLOCK_LIST.addSubnet('10.0.0.0', 8, 'ipv4');
-PRIVATE_HOST_BLOCK_LIST.addSubnet('100.64.0.0', 10, 'ipv4');
-PRIVATE_HOST_BLOCK_LIST.addSubnet('127.0.0.0', 8, 'ipv4');
-PRIVATE_HOST_BLOCK_LIST.addSubnet('169.254.0.0', 16, 'ipv4');
-PRIVATE_HOST_BLOCK_LIST.addSubnet('172.16.0.0', 12, 'ipv4');
-PRIVATE_HOST_BLOCK_LIST.addSubnet('192.168.0.0', 16, 'ipv4');
-PRIVATE_HOST_BLOCK_LIST.addAddress('::', 'ipv6');
-PRIVATE_HOST_BLOCK_LIST.addAddress('::1', 'ipv6');
-PRIVATE_HOST_BLOCK_LIST.addSubnet('fc00::', 7, 'ipv6');
-PRIVATE_HOST_BLOCK_LIST.addSubnet('fe80::', 10, 'ipv6');
-PRIVATE_HOST_BLOCK_LIST.addSubnet('fec0::', 10, 'ipv6');
-
-const IPV4_MAPPED_DOTTED_RE = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/;
-const IPV4_MAPPED_HEX_RE = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/;
-
-function unwrapIpv4MappedIpv6(address: string): string | undefined {
-  const dotted = IPV4_MAPPED_DOTTED_RE.exec(address);
-  if (dotted?.[1] !== undefined && isIP(dotted[1]) === 4) return dotted[1];
-  const hex = IPV4_MAPPED_HEX_RE.exec(address);
-  if (hex?.[1] === undefined || hex[2] === undefined) return undefined;
-  const hi = Number.parseInt(hex[1], 16);
-  const lo = Number.parseInt(hex[2], 16);
-  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-}
-
-function isPrivateOrLoopbackHost(rawHost: string): boolean {
-  const unbracketed = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
-  const withoutZone = unbracketed.split('%', 1)[0] ?? unbracketed;
-  const lower = withoutZone.toLowerCase().replace(/\.+$/, '');
-  if (lower.length === 0 || lower === 'localhost' || lower.endsWith('.localhost')) return true;
-  const ipKind = isIP(lower);
-  if (ipKind === 4) {
-    return PRIVATE_HOST_BLOCK_LIST.check(lower, 'ipv4');
-  }
-  if (ipKind === 6) {
-    if (PRIVATE_HOST_BLOCK_LIST.check(lower, 'ipv6')) return true;
-    const mappedV4 = unwrapIpv4MappedIpv6(lower);
-    if (mappedV4 !== undefined) return PRIVATE_HOST_BLOCK_LIST.check(mappedV4, 'ipv4');
-  }
-  return false;
-}
-
 export function parseRawGatewayRoute(baseUrl: string | undefined): RawGatewayRoute | undefined {
   const trimmed = baseUrl?.trim();
   if (!trimmed || !URL.canParse(trimmed)) return undefined;
@@ -85,7 +41,7 @@ export function parseRawGatewayRoute(baseUrl: string | undefined): RawGatewayRou
   if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.username || url.password || url.search || url.hash) {
     return undefined;
   }
-  if (isPrivateOrLoopbackHost(url.hostname)) return undefined;
+  if (isPrivateOrBlockedHost(url.hostname)) return undefined;
   const match = RAW_GATEWAY_PATH_RE.exec(url.pathname);
   if (!match?.[1]) return undefined;
   return { origin: url.origin, channelId: match[1] };

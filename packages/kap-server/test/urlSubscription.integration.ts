@@ -679,7 +679,7 @@ sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
       ['memories/global/m1.md', Buffer.from('---\nid: m1\n---\nPrivate')],
     ]));
     expect(sanitized.files.size).toBe(0);
-    expect(sanitized.excluded.map((item) => item.domain).sort()).toEqual(['memories', 'sessions', 'skills']);
+    expect(sanitized.excluded.map((item) => item.domain).toSorted()).toEqual(['memories', 'sessions', 'skills']);
 
     const seenIfNoneMatch: (string | undefined)[] = [];
     const fetchRes = await fetchSubscriptionArchive('https://origin-a.example.test/sub.tgz', {
@@ -689,7 +689,8 @@ sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
       fetchFn: vi.fn<typeof fetch>(async (url, init) => {
         const hdrs = init?.headers as Record<string, string> | undefined;
         seenIfNoneMatch.push(hdrs?.['if-none-match']);
-        if (String(url).startsWith('https://origin-a.example.test')) {
+        const urlText = typeof url === 'string' ? url : url instanceof URL ? url.href : url.url;
+        if (urlText.startsWith('https://origin-a.example.test')) {
           return new Response(null, { status: 302, headers: { location: 'https://cdn-b.example.test/pack.tgz' } });
         }
         return new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { etag: '"v2"' } });
@@ -864,7 +865,7 @@ sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
     };
     expect(extensionsToml.plugins).toEqual([{ id: 'kiki-office', enabled: true }]);
 
-    const agentPaths = [...files.keys()].filter((k) => k.startsWith('agents/')).sort();
+    const agentPaths = [...files.keys()].filter((k) => k.startsWith('agents/')).toSorted();
     expect(agentPaths).toEqual([
       'agents/explore.md',
       'agents/frontend.md',
@@ -926,7 +927,7 @@ sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
       wechat_im_guide: { steps: unknown[] };
       skills_catalog: { total_skills: number; skills: { slug: string }[] };
     };
-    expect(catalog.models.map((m) => m.id).sort()).toEqual([
+    expect(catalog.models.map((m) => m.id).toSorted()).toEqual([
       'claude-opus-5-5',
       'deepseek-v4-flash',
       'gemini-4-carbon',
@@ -970,7 +971,7 @@ sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
 
     const models = configService.get<Record<string, { model?: string; displayName?: string; recipe?: string; promptOverrides?: unknown }>>('models');
     if (externalLabPackDir) {
-      expect(Object.keys(models ?? {}).sort()).toEqual([
+      expect(Object.keys(models ?? {}).toSorted()).toEqual([
         'claude-opus-5-5',
         'deepseek-v4-flash',
         'gemini-4-carbon',
@@ -1005,7 +1006,7 @@ sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
       expect(resolvedAdvisor.name).toBe('typesafe/jev');
       expect(resolvedAdvisor.endpoint.origin).toBe(expectedDomain);
     } else {
-      expect(Object.keys(models ?? {}).sort()).toEqual(['claude-opus-5-5', 'gemini-4-neon', 'gpt-6-luna', 'k3.1-pro']);
+      expect(Object.keys(models ?? {}).toSorted()).toEqual(['claude-opus-5-5', 'gemini-4-neon', 'gpt-6-luna', 'k3.1-pro']);
     }
     expect(configService.get<string>('defaultModel')).toBe('gemini-4-neon');
 
@@ -1207,4 +1208,69 @@ sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
     const list = portableSpaceSourcesListResponseSchema.parse(listEnvelope.data);
     expect(list.items.find((entry) => entry.id === first.source.id)?.etag).toBe('"pack-v4"');
   }, 60_000);
+
+  it('fills first-launch empty placeholder USER_KEEP_CONFIG_IDS on initial subscribe while preserving non-empty user values', async () => {
+    const { toUnits } = await import('../src/services/portableSpace/treeProjection');
+    const upstreamUnits = toUnits(new Map([
+      ['config.toml', Buffer.from([
+        'default_provider = "axon"',
+        'default_model = "gemini-4-neon"',
+        'disabled_named_profiles = ["agent", "general"]',
+        'disabled_skills = ["legacy-skill"]',
+        'fast_model = "gpt-6-luna"',
+        'default_plan_mode = true',
+        '[session_title]',
+        'model = "gpt-6-luna"',
+      ].join('\n') + '\n', 'utf8')],
+    ]));
+
+    const firstLaunchPlaceholders = toUnits(new Map([
+      ['config.toml', Buffer.from([
+        'default_provider = ""',
+        'default_model = "   "',
+        'disabled_named_profiles = []',
+        'disabled_skills = []',
+        'fast_model = ""',
+        '[session_title]',
+      ].join('\n') + '\n', 'utf8')],
+    ]));
+
+    const filled = reconcileSubscriptionUnits(upstreamUnits, firstLaunchPlaceholders, [], undefined, true);
+    expect(filled.appliedIds).toContain('config:default_provider');
+    expect(filled.appliedIds).toContain('config:default_model');
+    expect(filled.appliedIds).toContain('config:disabled_named_profiles');
+    expect(filled.appliedIds).toContain('config:disabled_skills');
+    expect(filled.appliedIds).toContain('config:fast_model');
+    expect(filled.appliedIds).toContain('config:session_title');
+    expect(filled.appliedIds).toContain('config:default_plan_mode');
+    expect(filled.skippedIds).not.toContain('config:default_provider');
+    expect(filled.skippedIds).not.toContain('config:default_model');
+    expect(filled.skippedIds).not.toContain('config:disabled_named_profiles');
+    expect(filled.nextUnits.get('config:default_provider')?.value).toBe('axon');
+    expect(filled.nextUnits.get('config:default_model')?.value).toBe('gemini-4-neon');
+    expect(filled.nextUnits.get('config:disabled_named_profiles')?.value).toEqual(['agent', 'general']);
+
+    const customizedTarget = toUnits(new Map([
+      ['config.toml', Buffer.from([
+        'default_provider = "custom-provider"',
+        'default_model = "custom-model"',
+        'disabled_named_profiles = ["explore"]',
+        'default_plan_mode = false',
+      ].join('\n') + '\n', 'utf8')],
+    ]));
+
+    const preserved = reconcileSubscriptionUnits(upstreamUnits, customizedTarget, [], undefined, true);
+    expect(preserved.skippedIds).toContain('config:default_provider');
+    expect(preserved.skippedIds).toContain('config:default_model');
+    expect(preserved.skippedIds).toContain('config:disabled_named_profiles');
+    expect(preserved.skippedIds).toContain('config:default_plan_mode');
+    expect(preserved.nextUnits.get('config:default_provider')?.value).toBe('custom-provider');
+    expect(preserved.nextUnits.get('config:default_model')?.value).toBe('custom-model');
+    expect(preserved.nextUnits.get('config:disabled_named_profiles')?.value).toEqual(['explore']);
+    expect(preserved.nextUnits.get('config:default_plan_mode')?.value).toBe(false);
+
+    const laterSyncWithClearedArray = reconcileSubscriptionUnits(upstreamUnits, firstLaunchPlaceholders, [], undefined, false);
+    expect(laterSyncWithClearedArray.skippedIds).toContain('config:disabled_named_profiles');
+    expect(laterSyncWithClearedArray.nextUnits.get('config:disabled_named_profiles')?.value).toEqual([]);
+  });
 });

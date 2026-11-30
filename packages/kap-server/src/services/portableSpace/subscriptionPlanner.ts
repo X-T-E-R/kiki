@@ -14,12 +14,13 @@ import {
   projectModelBindingsForSelection,
   type SubscriptionDependencyGraph,
 } from './subscriptionGraph';
-import { encodeUnitId, encodeUnitSegment, scopeForUnit } from './subscriptionScopes';
-import { object, type Data, type SpaceUnit, type Units } from './treeProjection';
+import { encodeUnitId, scopeForUnit } from './subscriptionScopes';
+import { object, type SpaceUnit, type Units } from './treeProjection';
 import {
   assertNoRemoteExecutableMcp,
   assertSafeRemoteCredentialBindings,
   reconcileSubscriptionUnits,
+  USER_KEEP_CONFIG_IDS,
 } from './urlSubscription';
 
 export interface PendingTransferRecord {
@@ -82,21 +83,9 @@ export interface SubscriptionApplyPlan {
   readonly newlyPreservedLocalIds: Set<string>;
 }
 
-const USER_KEEP_IDS = new Set([
-  'config:default_model',
-  'config:default_provider',
-  'config:default_permission_mode',
-  'config:default_plan_mode',
-  'config:thinking',
-  'config:fast_model',
-  'config:session_title',
-  'config:disabled_skills',
-  'config:disabled_named_profiles',
-]);
-
 /** Computes an O(S + U) indexed winner and current-owner map across all ordered URL subscriptions for one space. */
 export function computeWinnerIndex(sources: readonly SubscriptionSourcePlanState[]): WinnerIndex {
-  const ordered = [...sources].sort((a, b) => a.priority - b.priority);
+  const ordered = [...sources].toSorted((a, b) => a.priority - b.priority);
   const winnerByUnitId = new Map<string, string>();
   const candidatesByUnitId = new Map<string, string[]>();
   const currentOwnerByUnitId = new Map<string, string>();
@@ -175,7 +164,7 @@ export function selectPhysicalUnitsForSelection(
         label: entity.label,
         path: entity.path,
         memberUnitIds: [...entity.memberUnitIds],
-        dependsOnIds: [...new Set([...meta.hardDependsOnIds, ...meta.softDependsOnIds])].sort(),
+        dependsOnIds: [...new Set([...meta.hardDependsOnIds, ...meta.softDependsOnIds])].toSorted(),
         softDependsOnIds: meta.softDependsOnIds,
         referencedByIds: [...(graph.referencedByIds.get(entity.id) ?? [])],
         dependencyEdges: meta.dependencyEdges,
@@ -218,7 +207,7 @@ export function selectPhysicalUnitsForSelection(
   return {
     selectedEntityIds: evaluation.selectedItemIds,
     selectedUnits,
-    declaredUnitIds: [...selectedUnits.keys()].sort(),
+    declaredUnitIds: [...selectedUnits.keys()].toSorted(),
     selectedCredentialIds,
   };
 }
@@ -263,7 +252,7 @@ function connectedGroupForUnit(
     const mcpUnitId = encodeUnitId('mcp', [unit.key[1]]);
     if (allUnits.has(mcpUnitId)) group.add(mcpUnitId);
   }
-  return [...group].sort();
+  return [...group].toSorted();
 }
 
 function isRequiredBySurvivingUnits(
@@ -329,7 +318,7 @@ export function planRelinquishment(input: {
 
   const enabledPeers = [...peers]
     .filter((peer) => peer.enabled && peer.id !== source.id)
-    .sort((a, b) => a.priority - b.priority);
+    .toSorted((a, b) => a.priority - b.priority);
 
   const relinquishSet = new Set(relinquishUnitIds.filter((id) => source.managedIds.includes(id)));
 
@@ -348,7 +337,7 @@ export function planRelinquishment(input: {
         managedCount: source.managedIds.length,
         deletedIds: [],
         handedOffIds: [],
-        preservedLocalIds: [...preservedLocal].sort(),
+        preservedLocalIds: [...preservedLocal].toSorted(),
         preservedDependencyIds: [],
         pendingReconcileIds: [],
         addedIds: [],
@@ -362,7 +351,7 @@ export function planRelinquishment(input: {
   }
 
   const processed = new Set<string>();
-  const sortedRelinquish = [...relinquishSet].sort();
+  const sortedRelinquish = [...relinquishSet].toSorted();
 
   for (const seedId of sortedRelinquish) {
     if (processed.has(seedId)) continue;
@@ -379,7 +368,7 @@ export function planRelinquishment(input: {
     }
 
     const anyKeepOrModified = groupIds.some((id) => {
-      if (USER_KEEP_IDS.has(id)) return true;
+      if (USER_KEEP_CONFIG_IDS.has(id)) return true;
       const liveUnit = targetUnits.get(id);
       if (liveUnit === undefined) return true;
       if (id === 'config:error_telemetry' && object(liveUnit.value)['enabled'] === false) return true;
@@ -537,11 +526,11 @@ export function planRelinquishment(input: {
     nextUnits,
     impact: {
       managedCount: source.managedIds.length,
-      deletedIds: [...deleted].sort(),
-      handedOffIds: [...handedOff].sort(),
-      preservedLocalIds: [...preservedLocal].sort(),
-      preservedDependencyIds: [...preservedDependency].sort(),
-      pendingReconcileIds: [...pendingReconcile].sort(),
+      deletedIds: [...deleted].toSorted(),
+      handedOffIds: [...handedOff].toSorted(),
+      preservedLocalIds: [...preservedLocal].toSorted(),
+      preservedDependencyIds: [...preservedDependency].toSorted(),
+      pendingReconcileIds: [...pendingReconcile].toSorted(),
       addedIds: [],
       updatedIds: [],
     },
@@ -608,7 +597,7 @@ export function planSubscriptionApply(input: {
     ...peers.filter((peer) => peer.id !== source.id),
     {
       ...source,
-      declaredUnitIds: [...selectedRawUnits.keys()].sort(),
+      declaredUnitIds: [...selectedRawUnits.keys()].toSorted(),
     },
   ];
   const winnerIndex = computeWinnerIndex(allSourcesForWinner);
@@ -744,10 +733,10 @@ export function planSubscriptionApply(input: {
     }
   }
 
-  const nextManagedIds = [...nextManagedSet].sort();
-  const finalAppliedIds = [...appliedSet].sort();
-  const finalDeletedIds = [...deletedSet].sort();
-  const finalSkippedIds = [...skippedSet].sort();
+  const nextManagedIds = [...nextManagedSet].toSorted();
+  const finalAppliedIds = [...appliedSet].toSorted();
+  const finalDeletedIds = [...deletedSet].toSorted();
+  const finalSkippedIds = [...skippedSet].toSorted();
 
   const peerManagedUpdates = new Map<string, Set<string>>(relinqPlan.remainingManagedBySource);
   const peerExpectedHashUpdates = new Map<string, Record<string, string>>(relinqPlan.updatedExpectedHashesBySource);
@@ -780,16 +769,16 @@ export function planSubscriptionApply(input: {
     else if (!sameUnit(nextUnits.get(id), targetUnits.get(id))) updatedIds.push(id);
   }
 
-  const combinedPreservedLocal = [...new Set([...relinqPlan.impact.preservedLocalIds, ...preservedFromCreds])].sort();
+  const combinedPreservedLocal = [...new Set([...relinqPlan.impact.preservedLocalIds, ...preservedFromCreds])].toSorted();
   const impact: PortableSpaceImpact = {
     managedCount: source.managedIds.length,
-    deletedIds: [...new Set([...relinqPlan.impact.deletedIds, ...finalDeletedIds])].sort(),
+    deletedIds: [...new Set([...relinqPlan.impact.deletedIds, ...finalDeletedIds])].toSorted(),
     handedOffIds: relinqPlan.impact.handedOffIds,
     preservedLocalIds: combinedPreservedLocal,
     preservedDependencyIds: relinqPlan.impact.preservedDependencyIds,
     pendingReconcileIds: relinqPlan.impact.pendingReconcileIds,
-    addedIds: addedIds.sort(),
-    updatedIds: updatedIds.sort(),
+    addedIds: addedIds.toSorted(),
+    updatedIds: updatedIds.toSorted(),
   };
 
   return {
@@ -797,10 +786,10 @@ export function planSubscriptionApply(input: {
     nextRawBaseUnits: selectedRawUnits,
     nextManagedIds,
     nextAppliedExpectedHashes,
-    nextDeclaredUnitIds: [...selectedRawUnits.keys()].sort(),
+    nextDeclaredUnitIds: [...selectedRawUnits.keys()].toSorted(),
     appliedIds: finalAppliedIds,
     deletedIds: impact.deletedIds,
-    skippedIds: [...new Set([...finalSkippedIds, ...skippedByPriority])].sort(),
+    skippedIds: [...new Set([...finalSkippedIds, ...skippedByPriority])].toSorted(),
     impact,
     holdsToUpsert: projection.holdsToUpsert,
     clearedHoldTargets: projection.clearedTargets,
@@ -870,7 +859,7 @@ export function planOnceImport(input: {
     nextUnits: merged.nextUnits,
     appliedIds: merged.appliedIds,
     deletedIds: [],
-    skippedIds: [...new Set([...merged.skippedIds, ...skippedByPeer])].sort(),
+    skippedIds: [...new Set([...merged.skippedIds, ...skippedByPeer])].toSorted(),
     impact: {
       managedCount: 0,
       deletedIds: [],
@@ -878,8 +867,8 @@ export function planOnceImport(input: {
       preservedLocalIds: [],
       preservedDependencyIds: [],
       pendingReconcileIds: [],
-      addedIds: addedIds.sort(),
-      updatedIds: updatedIds.sort(),
+      addedIds: addedIds.toSorted(),
+      updatedIds: updatedIds.toSorted(),
     },
     holdsToUpsert: projection.holdsToUpsert,
     clearedHoldTargets: projection.clearedTargets,

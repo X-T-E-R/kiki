@@ -216,6 +216,26 @@ export function evaluateSubscriptionSelection(
     }
   }
 
+  if (selectedItemIds.size > 0 && index.nonLiveHardTargetsByItemId.size > 0) {
+    const closureQueue = [...selectedItemIds];
+    let head = 0;
+    while (head < closureQueue.length) {
+      const currentId = closureQueue[head++]!;
+      const targets = index.nonLiveHardTargetsByItemId.get(currentId);
+      if (targets === undefined) continue;
+      for (let j = 0; j < targets.length; j += 1) {
+        const toId = targets[j]!;
+        if (selectedItemIds.has(toId)) continue;
+        if (excluded !== undefined && excluded.has(toId)) continue;
+        const dep = index.itemById.get(toId);
+        if (dep === undefined || !dep.selectable) continue;
+        selectedItemIds.add(toId);
+        selectedCountByScope[SCOPE_ORDINAL[dep.scope]]! += 1;
+        closureQueue.push(toId);
+      }
+    }
+  }
+
   const blockedByItemId = new Map<string, string[]>();
   const hardItems = index.itemsWithHardDeps;
   if (hardItems.length > 0) {
@@ -428,7 +448,7 @@ export function evaluateSubscriptionSelection(
     unresolvedRequiredSlots,
     invalidTargetSlots,
     deferredSlots,
-    coupledCredentialIds: credentialSet.size > 0 ? [...credentialSet].sort() : [],
+    coupledCredentialIds: credentialSet.size > 0 ? [...credentialSet].toSorted() : [],
     hasHardBlockers,
     canConfirmInitial: selectedItemIds.size > 0 && !hasHardBlockers && bindingsReady,
     canConfirmEdit: !hasHardBlockers && bindingsReady,
@@ -554,8 +574,8 @@ export function toggleSubscriptionItem(
   return {
     version: 1,
     enabledScopes: canonicalScopes(enabledScopes),
-    excludedIds: excluded.size > 0 ? [...excluded].sort() : [],
-    includedIds: included.size > 0 ? [...included].sort() : [],
+    excludedIds: excluded.size > 0 ? [...excluded].toSorted() : [],
+    includedIds: included.size > 0 ? [...included].toSorted() : [],
     includeCredentials: selection.includeCredentials,
   };
 }
