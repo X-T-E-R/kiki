@@ -6010,7 +6010,7 @@ export const Transcript = memo(function Transcript({
     };
     const nodeMayTouchEditor = (node: Node): boolean => {
       if (!(node instanceof Element)) return false;
-      return Object.hasOwn(node.dataset, "editEditor") || node.querySelector('[data-edit-editor]') !== null;
+      return (node instanceof HTMLElement && Object.hasOwn(node.dataset, 'editEditor')) || node.querySelector('[data-edit-editor]') !== null;
     };
     updateEditingRows();
     const observer = new MutationObserver((records) => {
