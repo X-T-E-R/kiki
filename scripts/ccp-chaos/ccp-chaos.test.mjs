@@ -11,6 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 
 import {
+  checkAddedInternalMocks,
   checkDiffMockRatchet,
   collectRegisteredFlagIds,
   collectRegisteredRoutes,
@@ -839,7 +840,7 @@ describe('Scenario S7 Soak Slopes & Scenario S8 Extreme Media Generator', () => 
       const scanned = scanIntraMonorepoMocks(tmpRepo, { allowlist: {} });
       assert.equal(scanned.violations.length, 2);
       assert.deepEqual(
-        scanned.violations.map((entry) => entry.file).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
+        scanned.violations.map((entry) => entry.file).toSorted((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
         [
           'packages/agent-core-v2/test/bad.integration.ts',
           'packages/kap-server/test/bad.test.ts',
@@ -945,6 +946,135 @@ describe('Scenario S7 Soak Slopes & Scenario S8 Extreme Media Generator', () => 
       assert.equal(disabledScan.violations[0].line, 5);
     } finally {
       fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
+  it('closes the cross-file offset loophole: deleting old internal vi.mock(s) in File A while adding 1 new internal vi.mock in File B MUST FAIL', () => {
+    const tmpGitRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'kiki-hygiene-no-offset-'));
+    try {
+      const gitEnv = {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Test',
+        GIT_AUTHOR_EMAIL: 'test@example.test',
+        GIT_COMMITTER_NAME: 'Test',
+        GIT_COMMITTER_EMAIL: 'test@example.test',
+      };
+      execFileSync('git', ['init', '-q', '-b', 'kiki'], { cwd: tmpGitRepo, env: gitEnv });
+      const testDir = path.join(tmpGitRepo, 'packages', 'kap-server', 'test');
+      fs.mkdirSync(testDir, { recursive: true });
+      const fileA = path.join(testDir, 'legacyA.test.ts');
+      const fileB = path.join(testDir, 'targetB.test.ts');
+      fs.writeFileSync(
+        fileA,
+        [
+          "import { describe, it, vi } from 'vitest';",
+          "vi.mock('../src/legacyOne', () => ({}));",
+          "vi.mock('../src/legacyTwo', () => ({}));",
+          "describe('A', () => { it('works', () => {}); });",
+          '',
+        ].join('\n'),
+      );
+      fs.writeFileSync(
+        fileB,
+        [
+          "import { describe, it } from 'vitest';",
+          "describe('B', () => { it('works', () => {}); });",
+          '',
+        ].join('\n'),
+      );
+      execFileSync('git', ['add', '.'], { cwd: tmpGitRepo, env: gitEnv });
+      execFileSync('git', ['commit', '-q', '-m', 'base with 2 legacy mocks in File A'], { cwd: tmpGitRepo, env: gitEnv });
+      execFileSync('git', ['update-ref', 'refs/remotes/origin/kiki', 'HEAD'], { cwd: tmpGitRepo, env: gitEnv });
+      execFileSync('git', ['checkout', '-q', '-b', 'feat/offset-attempt'], { cwd: tmpGitRepo, env: gitEnv });
+
+      // Delete 1 old mock in File A + add 1 new internal mock in File B (total count flat: 2 -> 2)
+      fs.writeFileSync(
+        fileA,
+        [
+          "import { describe, it, vi } from 'vitest';",
+          "vi.mock('../src/legacyTwo', () => ({}));",
+          "describe('A', () => { it('works', () => {}); });",
+          '',
+        ].join('\n'),
+      );
+      fs.writeFileSync(
+        fileB,
+        [
+          "import { describe, it, vi } from 'vitest';",
+          "vi.mock('../src/brandNewSecret', () => ({}));",
+          "describe('B', () => { it('works', () => {}); });",
+          '',
+        ].join('\n'),
+      );
+      execFileSync('git', ['add', '.'], { cwd: tmpGitRepo, env: gitEnv });
+      execFileSync('git', ['commit', '-q', '-m', 'delete 1 old in A + add 1 new in B'], { cwd: tmpGitRepo, env: gitEnv });
+
+      const addedFlat = checkAddedInternalMocks({ repoRoot: tmpGitRepo });
+      assert.equal(addedFlat.ok, false);
+      assert.equal(addedFlat.offsettingAllowed, false);
+      assert.equal(addedFlat.removedInternalMocks.length, 1);
+      assert.equal(addedFlat.addedInternalMocks.length, 1);
+      assert.equal(addedFlat.addedInternalMocks[0].file, 'packages/kap-server/test/targetB.test.ts');
+      assert.equal(addedFlat.addedInternalMocks[0].target, '../src/brandNewSecret');
+
+      const hygieneFlat = runTestHygieneCheck({ repoRoot: tmpGitRepo });
+      assert.equal(hygieneFlat.ok, false);
+      assert.equal(hygieneFlat.addedInternalMocks.length, 1);
+
+      // Delete BOTH old mocks in File A while keeping 1 new mock in File B (total count DECREASES: 2 -> 1) -> STILL FAILS!
+      fs.writeFileSync(
+        fileA,
+        [
+          "import { describe, it } from 'vitest';",
+          "describe('A', () => { it('works', () => {}); });",
+          '',
+        ].join('\n'),
+      );
+      execFileSync('git', ['add', '.'], { cwd: tmpGitRepo, env: gitEnv });
+      execFileSync('git', ['commit', '-q', '-m', 'delete second old mock in A (net -1 total)'], { cwd: tmpGitRepo, env: gitEnv });
+
+      const addedNetNegative = checkAddedInternalMocks({ repoRoot: tmpGitRepo });
+      assert.equal(addedNetNegative.ok, false);
+      assert.equal(addedNetNegative.removedInternalMocks.length, 2);
+      assert.equal(addedNetNegative.addedInternalMocks.length, 1);
+
+      // CLI --check-added-internal-mocks must exit non-zero!
+      const scriptPath = path.join(import.meta.dirname, 'check-test-hygiene.mjs');
+      let cliExitCode = 0;
+      try {
+        execFileSync(process.execPath, [scriptPath, '--repo', tmpGitRepo, '--check-added-internal-mocks', '--json'], {
+          encoding: 'utf8',
+          stdio: 'pipe',
+        });
+      } catch (error) {
+        cliExitCode = error.status ?? 1;
+      }
+      assert.notEqual(cliExitCode, 0, '--check-added-internal-mocks must fail non-zero on delete-old + add-new');
+
+      // Pure deletion (remove the newly added mock in File B, leaving 0 mocks) -> PASSES!
+      fs.writeFileSync(
+        fileB,
+        [
+          "import { describe, it } from 'vitest';",
+          "describe('B', () => { it('works', () => {}); });",
+          '',
+        ].join('\n'),
+      );
+      execFileSync('git', ['add', '.'], { cwd: tmpGitRepo, env: gitEnv });
+      execFileSync('git', ['commit', '-q', '-m', 'remove new mock from B'], { cwd: tmpGitRepo, env: gitEnv });
+
+      const pureDelete = checkAddedInternalMocks({ repoRoot: tmpGitRepo });
+      assert.equal(pureDelete.ok, true);
+      assert.equal(pureDelete.addedInternalMocks.length, 0);
+      assert.equal(pureDelete.removedInternalMocks.length, 2);
+      const cliPassOut = execFileSync(
+        process.execPath,
+        [scriptPath, '--repo', tmpGitRepo, '--check-added-internal-mocks', '--json'],
+        { encoding: 'utf8' },
+      );
+      assert.equal(JSON.parse(cliPassOut).ok, true);
+    } finally {
+      fs.rmSync(tmpGitRepo, { recursive: true, force: true });
     }
   });
 });
@@ -1214,8 +1344,8 @@ describe('ESC-20261122-002 Workstation-Cliff Matrix, Real-Dir Dual Cliffs, SQLit
       assert.equal(umbrellaTree.symlinksUsed, 0);
       assert.equal(fs.existsSync(path.join(subDir, '.git')), true);
       assert.equal(fs.existsSync(path.join(umbrellaDir, '.git')), false);
-      assert.ok(subTree.sampleNeedles.length >= 1);
-      assert.ok(umbrellaTree.sampleNeedles.length >= 1);
+      assert.ok(subTree.sampleNeedles.length > 0);
+      assert.ok(umbrellaTree.sampleNeedles.length > 0);
       assert.equal(fs.lstatSync(path.join(subDir, subTree.sampleNeedles[0].relPath)).isSymbolicLink(), false);
       assert.equal(fs.lstatSync(path.join(umbrellaDir, umbrellaTree.sampleNeedles[0].relPath)).isSymbolicLink(), false);
 

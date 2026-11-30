@@ -683,6 +683,7 @@ export class AgentExternalHooksService extends Service implements IAgentExternal
           turnId: ctx.turnId,
           step: ctx.step,
           stopHookActive: false,
+          response: latestAssistantText(this.context.get(), ctx.turnId),
         }),
       });
       ctx.signal.throwIfAborted();
@@ -702,7 +703,7 @@ export class AgentExternalHooksService extends Service implements IAgentExternal
         step: ctx.step,
         stopHookActive: false,
         agentName: targetName,
-        response: latestAssistantText(this.context.get()),
+        response: latestAssistantText(this.context.get(), ctx.turnId),
       }),
     });
     ctx.signal.throwIfAborted();
@@ -759,15 +760,37 @@ export class AgentExternalHooksService extends Service implements IAgentExternal
   }
 }
 
-function latestAssistantText(messages: readonly ContextMessage[]): string {
+function extractAssistantMessageText(message: ContextMessage): string {
+  return message.content
+    .filter((part): part is Extract<(typeof message.content)[number], { type: 'text' }> => part.type === 'text')
+    .map((part) => part.text)
+    .join('')
+    .trim();
+}
+
+function latestAssistantText(messages: readonly ContextMessage[], turnId?: number): string {
+  if (turnId !== undefined) {
+    let hasTaggedTurn = false;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const message = messages[i]!;
+      const messageTurnId = message.source?.turnId;
+      if (messageTurnId !== undefined) {
+        hasTaggedTurn = true;
+        if (message.role === 'assistant' && messageTurnId === turnId) {
+          const text = extractAssistantMessageText(message);
+          if (text.length > 0) return text;
+        }
+      }
+    }
+    if (hasTaggedTurn) return '';
+  }
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const message = messages[i]!;
+    if (message.role === 'user' && (message.origin === undefined || message.origin.kind === 'user')) {
+      break;
+    }
     if (message.role !== 'assistant') continue;
-    const text = message.content
-      .filter((part): part is Extract<(typeof message.content)[number], { type: 'text' }> => part.type === 'text')
-      .map((part) => part.text)
-      .join('')
-      .trim();
+    const text = extractAssistantMessageText(message);
     if (text.length > 0) return text;
   }
   return '';

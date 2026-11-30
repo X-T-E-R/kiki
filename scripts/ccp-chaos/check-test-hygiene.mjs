@@ -117,7 +117,7 @@ function stripStringsAndCommentsPreservingLines(src, filePath = 'test.ts') {
 
 const TEST_FILE_RE = /\.(?:test|spec|integration|e2e)\.[cm]?[jt]sx?$/u;
 const DISABLED_TEST_RE = /^\s*(?:it|test|describe)\.(?:skip|todo)\s*\(/u;
-const INTRA_MONOREPO_MOCK_GLOBAL_RE = /\b(?:vi\.(?:doM|m)ock|mock\.module)\s*\(\s*(?:import\s*\(\s*)?['"`]((?:#\/|@kiki\/|@nb-corp\/|\.\.?\/)[^'"`]+)['"`]/gu;
+const INTRA_MONOREPO_MOCK_GLOBAL_RE = /\b(?:vi\.(?:doM|m)ock|mock\.module)\s*\(\s*(?:import\s*\(\s*)?['"`]((?:(?:#\/|@kiki\/|@nb-corp\/|\.\.?\/)[^'"`]+|\.\.?))['"`]/gu;
 const SPY_OPTION_RE = /,\s*\{\s*spy\s*:\s*true\s*\}\s*\)$/u;
 const IMPORT_ORIGINAL_FACTORY_RE = /,\s*(?:async\s*)?\(?\s*(?:importOriginal|original)\b/u;
 const FAKE_OVERRIDE_IN_FACTORY_RE = /\bvi\.fn\s*\(|\bclass\s*\{/u;
@@ -243,7 +243,7 @@ function findIntraMonorepoMocks(rawText, lineNumberAtOffset, filePath = 'test.ts
     hits.push({
       line: lineNumberAtOffset(match.index),
       target: match[1],
-      text: match[0].replace(/\s+/gu, ' ').trim(),
+      text: match[0].replaceAll(/\s+/gu, ' ').trim(),
     });
   }
   return hits;
@@ -711,60 +711,106 @@ export function scanIntraMonorepoMocks(
   return { violations, legacyExempted };
 }
 
-export function checkDiffMockRatchet({ repoRoot = DEFAULT_ROOT, baseRef, diffText } = {}) {
+export function checkDiffMockRatchet({ repoRoot = DEFAULT_ROOT, baseRef, diffText, staged = false } = {}) {
   let rawDiff = diffText;
   let baselineAvailable = true;
   let baselineError = null;
   let resolvedBaseRef = baseRef ?? null;
   if (rawDiff === undefined) {
-    const resolved = resolveDefaultDiffArgs(repoRoot, baseRef);
-    resolvedBaseRef = resolved.baseRef;
-    if (!resolved.ok) {
-      baselineAvailable = false;
-      baselineError = resolved.error;
-      rawDiff = '';
-    } else {
-      const res = spawnSync('git', resolved.args, { cwd: repoRoot, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
+    if (staged) {
+      const res = spawnSync('git', ['diff', '--cached', '-M', '-U0'], { cwd: repoRoot, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
       if (res.status === 0) {
-        const untrackedChunks = [];
-        const untrackedRes = spawnSync(
-          'git',
-          ['ls-files', '--others', '--exclude-standard', '--', 'packages', 'apps', 'scripts'],
-          { cwd: repoRoot, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 },
-        );
-        if (untrackedRes.status === 0) {
-          for (const rel of untrackedRes.stdout.split(/\r?\n/u).filter(Boolean)) {
-            if (!TEST_FILE_RE.test(rel)) continue;
-            const abs = path.join(repoRoot, rel);
-            if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
-            const lines = fs.readFileSync(abs, 'utf8').split(/\r?\n/u);
-            untrackedChunks.push(
-              `diff --git a/${rel} b/${rel}`,
-              'new file mode 100644',
-              '--- /dev/null',
-              `+++ b/${rel}`,
-              `@@ -0,0 +1,${lines.length} @@`,
-              ...lines.map((line) => `+${line}`),
-            );
-          }
-        }
-        rawDiff = untrackedChunks.length > 0 ? `${res.stdout}\n${untrackedChunks.join('\n')}\n` : res.stdout;
+        resolvedBaseRef = 'INDEX';
+        rawDiff = res.stdout;
       } else {
         baselineAvailable = false;
-        baselineError = `git ${resolved.args.join(' ')} failed (exit ${String(res.status)}): ${(res.stderr ?? '').trim()}`;
+        baselineError = `git diff --cached failed (exit ${String(res.status)}): ${(res.stderr ?? '').trim()}`;
         rawDiff = '';
+      }
+    } else {
+      const resolved = resolveDefaultDiffArgs(repoRoot, baseRef);
+      resolvedBaseRef = resolved.baseRef;
+      if (!resolved.ok) {
+        baselineAvailable = false;
+        baselineError = resolved.error;
+        rawDiff = '';
+      } else {
+        const res = spawnSync('git', resolved.args, { cwd: repoRoot, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
+        if (res.status === 0) {
+          const untrackedChunks = [];
+          const untrackedRes = spawnSync(
+            'git',
+            ['ls-files', '--others', '--exclude-standard', '--', 'packages', 'apps', 'scripts'],
+            { cwd: repoRoot, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 },
+          );
+          if (untrackedRes.status === 0) {
+            for (const rel of untrackedRes.stdout.split(/\r?\n/u).filter(Boolean)) {
+              if (!TEST_FILE_RE.test(rel)) continue;
+              const abs = path.join(repoRoot, rel);
+              if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
+              const lines = fs.readFileSync(abs, 'utf8').split(/\r?\n/u);
+              untrackedChunks.push(
+                `diff --git a/${rel} b/${rel}`,
+                'new file mode 100644',
+                '--- /dev/null',
+                `+++ b/${rel}`,
+                `@@ -0,0 +1,${lines.length} @@`,
+                ...lines.map((line) => `+${line}`),
+              );
+            }
+          }
+          rawDiff = untrackedChunks.length > 0 ? `${res.stdout}\n${untrackedChunks.join('\n')}\n` : res.stdout;
+        } else {
+          baselineAvailable = false;
+          baselineError = `git ${resolved.args.join(' ')} failed (exit ${String(res.status)}): ${(res.stderr ?? '').trim()}`;
+          rawDiff = '';
+        }
       }
     }
   }
 
   const mockViolations = [];
+  const removedMocks = [];
   const weakAssertionViolations = [];
   const disabledAddedViolations = [];
 
   let currentFile = null;
   let currentLine = 0;
+  let oldLine = 0;
   let addedHunk = [];
+  let removedHunk = [];
+  const flushRemovedHunk = () => {
+    if (!currentFile || removedHunk.length === 0) {
+      removedHunk = [];
+      return;
+    }
+    const hunkText = removedHunk.map((entry) => entry.text).join('\n');
+    const offsets = [];
+    let cursor = 0;
+    for (const entry of removedHunk) {
+      offsets.push({ start: cursor, line: entry.line });
+      cursor += entry.text.length + 1;
+    }
+    const lineNumberAtOffset = (offset) => {
+      let line = removedHunk[0].line;
+      for (const item of offsets) {
+        if (item.start <= offset) line = item.line;
+        else break;
+      }
+      return line;
+    };
+    for (const found of findIntraMonorepoMocks(hunkText, lineNumberAtOffset, currentFile)) {
+      removedMocks.push({
+        file: currentFile,
+        line: found.line,
+        target: found.target,
+        text: found.text,
+      });
+    }
+    removedHunk = [];
+  };
   const flushHunk = () => {
+    flushRemovedHunk();
     if (!currentFile || addedHunk.length === 0) {
       addedHunk = [];
       return;
@@ -822,15 +868,21 @@ export function checkDiffMockRatchet({ repoRoot = DEFAULT_ROOT, baseRef, diffTex
     }
     if (rawLine.startsWith('@@ ')) {
       flushHunk();
-      const m = /\+(\d+)/u.exec(rawLine);
-      currentLine = m ? Number.parseInt(m[1], 10) - 1 : 0;
+      const m = /-(\d+)(?:,\d+)? \+(\d+)/u.exec(rawLine);
+      oldLine = m ? Number.parseInt(m[1], 10) - 1 : 0;
+      currentLine = m ? Number.parseInt(m[2], 10) - 1 : 0;
       continue;
     }
     if (!currentFile || !TEST_FILE_RE.test(currentFile)) continue;
     if (rawLine.startsWith('+') && !rawLine.startsWith('+++')) {
+      flushRemovedHunk();
       currentLine += 1;
       const added = rawLine.slice(1);
       addedHunk.push({ line: currentLine, text: added });
+    } else if (rawLine.startsWith('-') && !rawLine.startsWith('---')) {
+      if (addedHunk.length > 0) flushHunk();
+      oldLine += 1;
+      removedHunk.push({ line: oldLine, text: rawLine.slice(1) });
     } else {
       flushHunk();
     }
@@ -842,8 +894,46 @@ export function checkDiffMockRatchet({ repoRoot = DEFAULT_ROOT, baseRef, diffTex
     baselineError,
     baseRef: resolvedBaseRef,
     mockViolations,
+    removedMocks,
     weakAssertionViolations,
     disabledAddedViolations,
+  };
+}
+
+export function checkAddedInternalMocks({
+  repoRoot = DEFAULT_ROOT,
+  baseRef,
+  diffText,
+  staged = false,
+  roots = ['packages', 'apps', 'scripts'],
+} = {}) {
+  const diffRatchet = checkDiffMockRatchet({ repoRoot, baseRef, diffText, staged });
+  const combined = [];
+  const seen = new Set();
+  const pushUnique = (entry, source) => {
+    const key = `${entry.file}:${entry.line}:${entry.target}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    combined.push({ ...entry, source });
+  };
+  for (const hit of diffRatchet.mockViolations) {
+    pushUnique(hit, 'diff_hunk');
+  }
+  if (diffText === undefined && !staged && diffRatchet.baselineAvailable) {
+    const treeScan = scanIntraMonorepoMocks(repoRoot, { baseRef, roots });
+    for (const hit of treeScan.violations) {
+      pushUnique(hit, 'file_baseline');
+    }
+  }
+  const ok = diffRatchet.baselineAvailable && combined.length === 0;
+  return {
+    ok,
+    offsettingAllowed: false,
+    baselineAvailable: diffRatchet.baselineAvailable,
+    baselineError: diffRatchet.baselineError,
+    baseRef: diffRatchet.baseRef,
+    addedInternalMocks: combined,
+    removedInternalMocks: diffRatchet.removedMocks,
   };
 }
 
@@ -904,7 +994,25 @@ export function runTestHygieneCheck({ repoRoot = DEFAULT_ROOT, baseRef, diffText
   const disabled = scanDisabledTests(repoRoot, { roots: scanRoots });
   const intraMonorepoMocks = scanIntraMonorepoMocks(repoRoot, { baseRef, roots: scanRoots });
   const diffRatchet = checkDiffMockRatchet({ repoRoot, baseRef, diffText });
+  const addedInternalMocks = [];
+  const seenAdded = new Set();
+  for (const hit of diffRatchet.mockViolations) {
+    const key = `${hit.file}:${hit.line}:${hit.target}`;
+    if (!seenAdded.has(key)) {
+      seenAdded.add(key);
+      addedInternalMocks.push({ ...hit, source: 'diff_hunk' });
+    }
+  }
   const enforceTreeMocks = diffText === undefined;
+  if (enforceTreeMocks) {
+    for (const hit of intraMonorepoMocks.violations) {
+      const key = `${hit.file}:${hit.line}:${hit.target}`;
+      if (!seenAdded.has(key)) {
+        seenAdded.add(key);
+        addedInternalMocks.push({ ...hit, source: 'file_baseline' });
+      }
+    }
+  }
   const requireBaseline = Boolean(baseRef) || diffText !== undefined;
 
   const ok =
@@ -912,6 +1020,7 @@ export function runTestHygieneCheck({ repoRoot = DEFAULT_ROOT, baseRef, diffText
     disabled.violations.length === 0 &&
     (!enforceTreeMocks || intraMonorepoMocks.violations.length === 0) &&
     (!requireBaseline || diffRatchet.baselineAvailable) &&
+    addedInternalMocks.length === 0 &&
     diffRatchet.mockViolations.length === 0 &&
     diffRatchet.disabledAddedViolations.length === 0;
 
@@ -925,6 +1034,7 @@ export function runTestHygieneCheck({ repoRoot = DEFAULT_ROOT, baseRef, diffText
     disabledTests: disabled,
     intraMonorepoMocks,
     diffRatchet,
+    addedInternalMocks,
   };
 }
 
@@ -932,19 +1042,45 @@ const isMain = Boolean(process.argv[1] && path.resolve(process.argv[1]) === impo
 if (isMain) {
   const args = process.argv.slice(2);
   let baseRef;
+  let repoRoot = DEFAULT_ROOT;
   let enforce = false;
+  let checkAddedOnly = false;
+  let staged = false;
   let asJson = false;
   for (let i = 0; i < args.length; i += 1) {
     if (args[i] === '--base' && args[i + 1]) baseRef = args[++i];
+    else if (args[i] === '--repo' && args[i + 1]) repoRoot = path.resolve(args[++i]);
     else if (args[i] === '--enforce') enforce = true;
+    else if (args[i] === '--check-added-internal-mocks') checkAddedOnly = true;
+    else if (args[i] === '--staged') staged = true;
     else if (args[i] === '--json') asJson = true;
   }
-  const report = runTestHygieneCheck({ repoRoot: DEFAULT_ROOT, baseRef });
+  if (checkAddedOnly) {
+    const result = checkAddedInternalMocks({ repoRoot, baseRef, staged });
+    if (asJson) {
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    } else {
+      process.stdout.write(
+        `[test-hygiene:added-internal-mocks] ok=${result.ok} baseline=${result.baselineAvailable ? (result.baseRef ?? 'inline') : 'unavailable'} added=${result.addedInternalMocks.length} removed=${result.removedInternalMocks.length} offsettingAllowed=false\n`,
+      );
+      if (!result.baselineAvailable) {
+        process.stderr.write(`  [BASELINE] ${result.baselineError}\n`);
+      }
+      for (const m of result.addedInternalMocks) {
+        process.stderr.write(`  [ADDED-VI.MOCK] ${m.file}:${m.line} internal mock "${m.target}" (${m.source})\n`);
+      }
+    }
+    if (!result.ok) {
+      process.exit(1);
+    }
+    process.exit(0);
+  }
+  const report = runTestHygieneCheck({ repoRoot, baseRef });
   if (asJson) {
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   } else {
     process.stdout.write(
-      `[test-hygiene] ok=${report.ok} baseline=${report.diffRatchet.baselineAvailable ? (report.diffRatchet.baseRef ?? 'inline') : 'unavailable'} flags=${report.discoveredFlagsCount} routes=${report.discoveredRoutesCount} contracts=${report.contractsChecked} contractFailures=${report.contractFailures.length} unexemptedDisabled=${report.disabledTests.violations.length} legacyDisabled=${report.disabledTests.legacyExempted.length} unexemptedTreeMocks=${report.intraMonorepoMocks.violations.length} legacyTreeMocks=${report.intraMonorepoMocks.legacyExempted.length} diffMocks=${report.diffRatchet.mockViolations.length}\n`,
+      `[test-hygiene] ok=${report.ok} baseline=${report.diffRatchet.baselineAvailable ? (report.diffRatchet.baseRef ?? 'inline') : 'unavailable'} flags=${report.discoveredFlagsCount} routes=${report.discoveredRoutesCount} contracts=${report.contractsChecked} contractFailures=${report.contractFailures.length} unexemptedDisabled=${report.disabledTests.violations.length} legacyDisabled=${report.disabledTests.legacyExempted.length} unexemptedTreeMocks=${report.intraMonorepoMocks.violations.length} legacyTreeMocks=${report.intraMonorepoMocks.legacyExempted.length} diffMocks=${report.diffRatchet.mockViolations.length} addedInternalMocks=${report.addedInternalMocks.length}\n`,
     );
     if (!report.diffRatchet.baselineAvailable) {
       process.stderr.write(`  [BASELINE] ${report.diffRatchet.baselineError}\n`);

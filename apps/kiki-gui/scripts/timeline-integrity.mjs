@@ -4,17 +4,28 @@
  * transcript list:
  *   - overlap: consecutive virtual rows whose boxes have positive-area intersection;
  *   - tail-overlap: last virtual row intersecting `[data-transcript-tail-slot]`;
+ *   - composer-overlap: last visible row or `[data-transcript-tail-slot]` extending
+ *     behind the sticky bottom composer (`bottom > composer.top + 1`);
  *   - escape: visible row content (respecting legitimate scroll clips) painting
  *     below its own row box;
  *   - hole: a gap between consecutive rows larger than the list's row gap (diagnostic).
  * Every painted frame is gated: zero multi-frame pardons and zero multi-pixel
- * tolerances (only a 0.5px float-rounding subpixel epsilon). Missing monitor
- * installation or zero sampled frames is a hard failure.
+ * tolerances (only a 0.5px float-rounding subpixel epsilon, 1px for composer seam).
+ * Missing monitor installation or zero sampled frames is a hard failure.
  */
+
+const COMPOSER_OVERLAP_TOLERANCE_PX = 1;
+const DEFAULT_COLLAPSIBLE_SELECTOR = [
+  '[data-collapsible-toggle]',
+  '[data-history-fold] button',
+  '[data-activity-toggle]',
+  'button[aria-expanded]',
+].join(', ');
 
 const MONITOR = () => {
   const GAP = 16;
   const EPSILON = 0.5;
+  const COMPOSER_EPSILON = 1;
   const INTERSECTION_EPSILON = 0.01;
   const round2 = (value) => Number(value.toFixed(2));
   const getZoom = () => {
@@ -30,6 +41,7 @@ const MONITOR = () => {
     windowFrames: 0,
     rowPairSamples: 0,
     tailPairSamples: 0,
+    composerPairSamples: 0,
     observedHeightChanges: 0,
     counts: {},
     samples: [],
@@ -176,8 +188,9 @@ const MONITOR = () => {
         });
       }
       const tailSlot = scroll.querySelector('[data-transcript-tail-slot]');
+      let tailRect = null;
       if (tailSlot !== null && items.length > 0) {
-        const tailRect = tailSlot.getBoundingClientRect();
+        tailRect = tailSlot.getBoundingClientRect();
         const last = items[items.length - 1];
         if (tailRect.height > EPSILON && tailRect.width > EPSILON) {
           const pairInView = Math.max(last.rect.bottom, tailRect.bottom) > viewport.top
@@ -200,6 +213,78 @@ const MONITOR = () => {
                   tailRect: packRect(tailRect),
                 },
               });
+            }
+          }
+        }
+      }
+      const hostRoot = scroll.closest('[data-agent-workspace-target]');
+      const composer = hostRoot?.querySelector('[data-composer-card], [data-composer-variant]')
+        ?? document.querySelector('[data-composer-card], [data-composer-variant]');
+      if (composer !== null) {
+        const composerRect = composer.getBoundingClientRect();
+        const composerHorizWithViewport = Math.min(viewport.right, composerRect.right) - Math.max(viewport.left, composerRect.left);
+        if (composerRect.height > EPSILON && composerRect.width > EPSILON && composerHorizWithViewport > INTERSECTION_EPSILON) {
+          const scrollClipsY = isVerticalClip(scroll);
+          const atBottom = scroll.scrollHeight <= 0 || scroll.scrollHeight - (scroll.scrollTop + scroll.clientHeight) <= 2;
+          const visibleItems = items.filter(
+            (item) => item.rect.height > EPSILON && item.rect.width > EPSILON
+              && item.rect.bottom > viewport.top + EPSILON && item.rect.top < viewport.bottom - EPSILON,
+          );
+          const lastVisible = visibleItems.length > 0
+            ? visibleItems[visibleItems.length - 1]
+            : (atBottom && items.length > 0 ? items[items.length - 1] : null);
+          if (lastVisible !== null) {
+            const horiz = Math.min(lastVisible.rect.right, composerRect.right) - Math.max(lastVisible.rect.left, composerRect.left);
+            if (horiz > INTERSECTION_EPSILON) {
+              if (countSamples) state.composerPairSamples += 1;
+              const paintedBottom = scrollClipsY ? Math.min(lastVisible.rect.bottom, viewport.bottom) : lastVisible.rect.bottom;
+              const effectiveBottom = (atBottom && lastVisible === items[items.length - 1])
+                ? Math.max(paintedBottom, lastVisible.rect.bottom)
+                : paintedBottom;
+              const overlapPx = effectiveBottom - composerRect.top;
+              if (overlapPx > COMPOSER_EPSILON) {
+                found.push({
+                  kind: 'composer-overlap',
+                  signature: `${host}|composer-overlap|${lastVisible.index}`,
+                  detail: {
+                    host,
+                    index: lastVisible.index,
+                    row: describe(lastVisible.element),
+                    nextRow: '[data-composer]',
+                    px: round2(overlapPx),
+                    zoom,
+                    atBottom,
+                    rowRect: packRect(lastVisible.rect),
+                    composerRect: packRect(composerRect),
+                  },
+                });
+              }
+            }
+          }
+          if (tailRect !== null && tailRect.height > EPSILON && tailRect.width > EPSILON) {
+            const tailHoriz = Math.min(tailRect.right, composerRect.right) - Math.max(tailRect.left, composerRect.left);
+            const tailInView = tailRect.bottom > viewport.top + EPSILON && tailRect.top < viewport.bottom - EPSILON;
+            if (tailHoriz > INTERSECTION_EPSILON && (tailInView || atBottom)) {
+              const paintedTailBottom = scrollClipsY ? Math.min(tailRect.bottom, viewport.bottom) : tailRect.bottom;
+              const effectiveTailBottom = atBottom ? Math.max(paintedTailBottom, tailRect.bottom) : paintedTailBottom;
+              const tailComposerPx = effectiveTailBottom - composerRect.top;
+              if (tailComposerPx > COMPOSER_EPSILON) {
+                found.push({
+                  kind: 'composer-overlap',
+                  signature: `${host}|composer-overlap|tail-slot`,
+                  detail: {
+                    host,
+                    index: items.length > 0 ? items[items.length - 1].index : -1,
+                    row: '[data-transcript-tail-slot]',
+                    nextRow: '[data-composer]',
+                    px: round2(tailComposerPx),
+                    zoom,
+                    atBottom,
+                    tailRect: packRect(tailRect),
+                    composerRect: packRect(composerRect),
+                  },
+                });
+              }
             }
           }
         }
@@ -253,6 +338,7 @@ export async function drainTimeline(page) {
         windowFrames: 0,
         rowPairSamples: 0,
         tailPairSamples: 0,
+        composerPairSamples: 0,
         observedHeightChanges: 0,
         counts: {},
         samples: [],
@@ -266,6 +352,7 @@ export async function drainTimeline(page) {
       windowFrames: state.windowFrames,
       rowPairSamples: state.rowPairSamples,
       tailPairSamples: state.tailPairSamples,
+      composerPairSamples: state.composerPairSamples,
       observedHeightChanges: state.observedHeightChanges,
       counts: state.counts,
       samples: state.samples,
@@ -275,6 +362,7 @@ export async function drainTimeline(page) {
     state.windowFrames = 0;
     state.rowPairSamples = 0;
     state.tailPairSamples = 0;
+    state.composerPairSamples = 0;
     state.observedHeightChanges = 0;
     state.counts = {};
     state.samples = [];
@@ -314,9 +402,223 @@ export async function timelineAtRest(page, { frames = 6, timeoutMs = 3000 } = {}
 export const TIMELINE_MAX_TRANSIENT_FRAMES = 0;
 
 /**
+ * Pure geometry & content snapshot evaluator matching the in-page monitor's
+ * invariants (row monotonicity/overlap, tail-slot overlap, sticky composer
+ * overlap `lastRow.bottom <= composer.top + 1`, and expected content markers).
+ */
+export function evaluateTimelineGeometry({
+  viewport,
+  rows = [],
+  tailSlot = null,
+  composer = null,
+  scrollClipsY = true,
+  atBottom = true,
+  requireNonEmpty = false,
+  minVisibleRows = 0,
+  expectedMarkers = [],
+} = {}) {
+  const EPSILON = 0.5;
+  const INTERSECTION_EPSILON = 0.01;
+  const round2 = (v) => Number(v.toFixed(2));
+  const sorted = [...rows].sort((a, b) => a.index - b.index);
+  const violations = [];
+  const vp = viewport ?? { top: 0, bottom: Number.POSITIVE_INFINITY, left: 0, right: Number.POSITIVE_INFINITY };
+
+  for (let i = 0; i < sorted.length - 1; i += 1) {
+    const cur = sorted[i];
+    const next = sorted[i + 1];
+    if (next.rect.top + EPSILON < cur.rect.top) {
+      violations.push({
+        kind: 'non-monotonic',
+        index: cur.index,
+        nextIndex: next.index,
+        px: round2(cur.rect.top - next.rect.top),
+      });
+    }
+    if (next.index === cur.index + 1) {
+      const overlapX = Math.min(cur.rect.right, next.rect.right) - Math.max(cur.rect.left, next.rect.left);
+      const overlapY = Math.min(cur.rect.bottom, next.rect.bottom) - Math.max(cur.rect.top, next.rect.top);
+      if (overlapX > INTERSECTION_EPSILON && overlapY > INTERSECTION_EPSILON) {
+        violations.push({
+          kind: 'overlap',
+          index: cur.index,
+          nextIndex: next.index,
+          px: round2(overlapY),
+        });
+      }
+    }
+  }
+
+  if (tailSlot && sorted.length > 0) {
+    const last = sorted[sorted.length - 1];
+    const overlapX = Math.min(last.rect.right, tailSlot.right) - Math.max(last.rect.left, tailSlot.left);
+    const overlapY = Math.min(last.rect.bottom, tailSlot.bottom) - Math.max(last.rect.top, tailSlot.top);
+    if (overlapX > INTERSECTION_EPSILON && overlapY > INTERSECTION_EPSILON) {
+      violations.push({
+        kind: 'tail-overlap',
+        index: last.index,
+        px: round2(overlapY),
+      });
+    }
+  }
+
+  const visibleRows = sorted.filter(
+    (item) => item.rect.height > EPSILON && item.rect.width > EPSILON
+      && item.rect.bottom > vp.top + EPSILON && item.rect.top < vp.bottom - EPSILON,
+  );
+
+  if (composer && composer.height > EPSILON && composer.width > EPSILON) {
+    const lastVisible = visibleRows.length > 0
+      ? visibleRows[visibleRows.length - 1]
+      : (atBottom && sorted.length > 0 ? sorted[sorted.length - 1] : null);
+    if (lastVisible) {
+      const horiz = Math.min(lastVisible.rect.right, composer.right) - Math.max(lastVisible.rect.left, composer.left);
+      if (horiz > INTERSECTION_EPSILON) {
+        const paintedBottom = scrollClipsY ? Math.min(lastVisible.rect.bottom, vp.bottom) : lastVisible.rect.bottom;
+        const effectiveBottom = (atBottom && lastVisible === sorted[sorted.length - 1])
+          ? Math.max(paintedBottom, lastVisible.rect.bottom)
+          : paintedBottom;
+        const overlapPx = effectiveBottom - composer.top;
+        if (overlapPx > COMPOSER_OVERLAP_TOLERANCE_PX) {
+          violations.push({
+            kind: 'composer-overlap',
+            index: lastVisible.index,
+            px: round2(overlapPx),
+            atBottom,
+          });
+        }
+      }
+    }
+    if (tailSlot && tailSlot.height > EPSILON && tailSlot.width > EPSILON) {
+      const tailHoriz = Math.min(tailSlot.right, composer.right) - Math.max(tailSlot.left, composer.left);
+      if (tailHoriz > INTERSECTION_EPSILON) {
+        const paintedTailBottom = scrollClipsY ? Math.min(tailSlot.bottom, vp.bottom) : tailSlot.bottom;
+        const effectiveTailBottom = atBottom ? Math.max(paintedTailBottom, tailSlot.bottom) : paintedTailBottom;
+        const tailOverlapPx = effectiveTailBottom - composer.top;
+        if (tailOverlapPx > COMPOSER_OVERLAP_TOLERANCE_PX) {
+          violations.push({
+            kind: 'composer-overlap',
+            row: '[data-transcript-tail-slot]',
+            px: round2(tailOverlapPx),
+            atBottom,
+          });
+        }
+      }
+    }
+  }
+
+  const effectiveMinRows = Math.max(minVisibleRows, requireNonEmpty || expectedMarkers.length > 0 ? 1 : 0);
+  if (effectiveMinRows > 0 && visibleRows.length < effectiveMinRows) {
+    violations.push({
+      kind: 'empty-viewport',
+      expectedMinRows: effectiveMinRows,
+      actualVisibleRows: visibleRows.length,
+    });
+  }
+
+  const missingMarkers = [];
+  if (expectedMarkers.length > 0) {
+    const corpus = visibleRows.map((r) => `${r.text ?? ''} ${(r.blockIds ?? []).join(' ')}`).join('\n');
+    for (const marker of expectedMarkers) {
+      const matched = marker instanceof RegExp ? marker.test(corpus) : corpus.includes(String(marker));
+      if (!matched) {
+        missingMarkers.push(String(marker));
+        violations.push({
+          kind: 'missing-content',
+          marker: String(marker),
+        });
+      }
+    }
+  }
+
+  return {
+    ok: violations.length === 0,
+    visibleRowCount: visibleRows.length,
+    missingMarkers,
+    violations,
+  };
+}
+
+/**
+ * Inspect visible transcript rows for non-empty content and required message markers
+ * so an empty or swallowed viewport can never pass geometry checks vacuous-green.
+ */
+export async function inspectTimelineContent(
+  page,
+  { targetAgentId = null, requireNonEmpty = false, minVisibleRows = 0, expectedMarkers = [] } = {},
+) {
+  const serializedMarkers = expectedMarkers.map((m) => (
+    m instanceof RegExp ? { kind: 'regex', source: m.source, flags: m.flags } : { kind: 'string', value: String(m) }
+  ));
+  return page.evaluate(({ aid, needNonEmpty, minRows, markers }) => {
+    const EPSILON = 0.5;
+    const host = aid ? document.querySelector(`[data-agent-workspace-target="${aid}"]`) : null;
+    const scroller = host?.querySelector('[data-transcript-scroll]') ?? document.querySelector('[data-transcript-scroll]');
+    if (!scroller) {
+      return {
+        ok: false,
+        visibleRows: 0,
+        totalRows: 0,
+        matchedMarkers: [],
+        missingMarkers: markers.map((m) => (m.kind === 'regex' ? `/${m.source}/${m.flags}` : m.value)),
+        failures: [{ at: 'content', kind: 'no-scroller', reason: 'no [data-transcript-scroll] container found' }],
+      };
+    }
+    const viewport = scroller.getBoundingClientRect();
+    const allRows = [...scroller.querySelectorAll('[data-transcript-virtual-item]')]
+      .map((el) => ({
+        el,
+        index: Number(el.getAttribute('data-index') ?? 0),
+        rect: el.getBoundingClientRect(),
+      }))
+      .sort((a, b) => a.index - b.index);
+    const visible = allRows.filter(
+      (r) => r.rect.height > EPSILON && r.rect.width > EPSILON
+        && r.rect.bottom > viewport.top + EPSILON && r.rect.top < viewport.bottom - EPSILON,
+    );
+    const failures = [];
+    const effectiveMinRows = Math.max(minRows, needNonEmpty || markers.length > 0 ? 1 : 0);
+    if (effectiveMinRows > 0 && visible.length < effectiveMinRows) {
+      failures.push({
+        at: 'content',
+        kind: 'empty-viewport',
+        expectedMinRows: effectiveMinRows,
+        actualVisibleRows: visible.length,
+        totalRows: allRows.length,
+      });
+    }
+    const visibleText = visible.map((r) => (r.el.textContent ?? '').trim()).join('\n');
+    const visibleBlockIds = visible.flatMap((r) => [...r.el.querySelectorAll('[data-block-id]')].map((b) => b.getAttribute('data-block-id') ?? ''));
+    const searchable = `${visibleText}\n${visibleBlockIds.join('\n')}`;
+    const matchedMarkers = [];
+    const missingMarkers = [];
+    for (const marker of markers) {
+      const label = marker.kind === 'regex' ? `/${marker.source}/${marker.flags}` : marker.value;
+      const hit = marker.kind === 'regex'
+        ? new RegExp(marker.source, marker.flags).test(searchable)
+        : searchable.includes(marker.value);
+      if (hit) matchedMarkers.push(label);
+      else {
+        missingMarkers.push(label);
+        failures.push({ at: 'content', kind: 'missing-content', marker: label });
+      }
+    }
+    return {
+      ok: failures.length === 0,
+      visibleRows: visible.length,
+      totalRows: allRows.length,
+      matchedMarkers,
+      missingMarkers,
+      failures,
+    };
+  }, { aid: targetAgentId, needNonEmpty: requireNonEmpty, minRows: minVisibleRows, markers: serializedMarkers });
+}
+
+/**
  * Collect both settled-state (at-rest) and live painted-frame
- * timeline overlap/tail-overlap/escape violations without throwing.
- * Fails closed if the monitor is missing or sampled zero frames.
+ * timeline overlap/tail-overlap/composer-overlap/escape violations without throwing.
+ * Fails closed if the monitor is missing or sampled zero frames, and optionally
+ * verifies non-empty expected content markers/counts.
  */
 export async function collectTimelineIntegrity(page, options = {}) {
   const restResult = await timelineAtRest(page, options);
@@ -334,10 +636,27 @@ export async function collectTimelineIntegrity(page, options = {}) {
       failures.push({ at: 'rest', ...violation });
     }
   }
-  for (const kind of ['overlap', 'escape', 'tail-overlap']) {
+  for (const kind of ['overlap', 'escape', 'tail-overlap', 'composer-overlap']) {
     const worst = report.longest[kind];
     if (worst !== undefined && worst.frames > TIMELINE_MAX_TRANSIENT_FRAMES) {
       failures.push({ at: 'live', kind, ...worst });
+    }
+  }
+  const checkContent = Boolean(
+    options.requireNonEmpty
+    || (typeof options.minVisibleRows === 'number' && options.minVisibleRows > 0)
+    || (Array.isArray(options.expectedMarkers) && options.expectedMarkers.length > 0),
+  );
+  let content = null;
+  if (checkContent) {
+    content = await inspectTimelineContent(page, {
+      targetAgentId: options.targetAgentId ?? null,
+      requireNonEmpty: Boolean(options.requireNonEmpty),
+      minVisibleRows: options.minVisibleRows ?? 0,
+      expectedMarkers: options.expectedMarkers ?? [],
+    });
+    for (const failure of content.failures) {
+      failures.push(failure);
     }
   }
   const totals = summarizeTimeline(report);
@@ -347,24 +666,149 @@ export async function collectTimelineIntegrity(page, options = {}) {
     windowFrames: report.windowFrames ?? report.frames,
     rowPairSamples: report.rowPairSamples ?? 0,
     tailPairSamples: report.tailPairSamples ?? 0,
+    composerPairSamples: report.composerPairSamples ?? 0,
     observedHeightChanges: report.observedHeightChanges ?? 0,
     firstOffendingFrame: report.firstOffendingFrame ?? null,
+    content,
     totals,
     failures,
   };
 }
 
 /**
- * Proof gate: fail when rows overlap / escape at rest, or when an overlap or
- * escape stayed on screen longer than the transient budget. Holes (gaps) are
- * reported but not gated — they never hide content.
+ * Proof gate: fail when rows overlap / escape / hide behind composer at rest,
+ * or when an overlap/escape/composer-overlap stayed on screen longer than the
+ * transient budget, or when requested expected content is missing.
  */
-export async function assertTimelineIntegrity(page, context) {
-  const { frames, totals, failures } = await collectTimelineIntegrity(page);
+export async function assertTimelineIntegrity(page, context, options = {}) {
+  const { frames, totals, content, failures } = await collectTimelineIntegrity(page, options);
   if (failures.length > 0) {
-    throw new Error(`${context}: timeline rows overlap — ${JSON.stringify(failures.slice(0, 4))} totals=${JSON.stringify(totals)}`);
+    throw new Error(`${context}: timeline integrity failed — ${JSON.stringify(failures.slice(0, 4))} totals=${JSON.stringify(totals)}`);
   }
-  return { frames, totals };
+  return { frames, totals, content };
+}
+
+async function inspectRowMonotonicity(page, targetAgentId = null) {
+  return page.evaluate((aid) => {
+    const EPSILON = 0.5;
+    const host = aid ? document.querySelector(`[data-agent-workspace-target="${aid}"]`) : null;
+    const scroller = host?.querySelector('[data-transcript-scroll]') ?? document.querySelector('[data-transcript-scroll]');
+    if (!scroller) return { ok: false, rowCount: 0, violations: [{ kind: 'no-scroller' }] };
+    const rows = [...scroller.querySelectorAll('[data-transcript-virtual-item]')]
+      .map((el) => ({ index: Number(el.getAttribute('data-index') ?? 0), rect: el.getBoundingClientRect() }))
+      .filter((r) => r.rect.height > EPSILON && r.rect.width > EPSILON)
+      .sort((a, b) => a.index - b.index);
+    const violations = [];
+    for (let i = 0; i < rows.length - 1; i += 1) {
+      const cur = rows[i];
+      const next = rows[i + 1];
+      if (next.rect.top + EPSILON < cur.rect.top) {
+        violations.push({
+          kind: 'non-monotonic',
+          index: cur.index,
+          nextIndex: next.index,
+          px: Number((cur.rect.top - next.rect.top).toFixed(2)),
+        });
+      }
+      if (next.index === cur.index + 1 && cur.rect.bottom - next.rect.top > EPSILON) {
+        violations.push({
+          kind: 'overlap',
+          index: cur.index,
+          nextIndex: next.index,
+          px: Number((cur.rect.bottom - next.rect.top).toFixed(2)),
+        });
+      }
+    }
+    return { ok: violations.length === 0, rowCount: rows.length, violations };
+  }, targetAgentId);
+}
+
+/**
+ * Verify row monotonicity and zero overlap both before and after toggling
+ * collapsible tool/thinking/fold blocks (expand + restore round-trip).
+ */
+export async function collectExpandCollapseReflow(
+  page,
+  {
+    selector = DEFAULT_COLLAPSIBLE_SELECTOR,
+    targetAgentId = null,
+    maxToggles = 4,
+    requireToggles = 0,
+    settleFrames = 4,
+    timeoutMs = 3000,
+    expectedMarkers = [],
+    minVisibleRows = 0,
+    requireNonEmpty = false,
+  } = {},
+) {
+  const failures = [];
+  const integrityOpts = { frames: settleFrames, timeoutMs, targetAgentId, expectedMarkers, minVisibleRows, requireNonEmpty };
+  const beforeMono = await inspectRowMonotonicity(page, targetAgentId);
+  const beforeIntegrity = await collectTimelineIntegrity(page, integrityOpts);
+  for (const v of beforeMono.violations) failures.push({ phase: 'before', ...v });
+  for (const f of beforeIntegrity.failures) failures.push({ phase: 'before', ...f });
+
+  const toggleCount = await page.evaluate(({ sel, aid }) => {
+    const host = aid ? document.querySelector(`[data-agent-workspace-target="${aid}"]`) : null;
+    const scroller = host?.querySelector('[data-transcript-scroll]') ?? document.querySelector('[data-transcript-scroll]');
+    if (!scroller) return 0;
+    return scroller.querySelectorAll(sel).length;
+  }, { sel: selector, aid: targetAgentId });
+
+  if (requireToggles > 0 && toggleCount < requireToggles) {
+    failures.push({
+      phase: 'discover',
+      kind: 'insufficient-collapsible-toggles',
+      expected: requireToggles,
+      actual: toggleCount,
+    });
+  }
+
+  const limit = Math.min(toggleCount, maxToggles);
+  const transitions = [];
+  for (let i = 0; i < limit; i += 1) {
+    const toggleAndCheck = async (stepLabel) => {
+      const clicked = await page.evaluate(({ sel, aid, idx }) => {
+        const host = aid ? document.querySelector(`[data-agent-workspace-target="${aid}"]`) : null;
+        const scroller = host?.querySelector('[data-transcript-scroll]') ?? document.querySelector('[data-transcript-scroll]');
+        const buttons = scroller ? [...scroller.querySelectorAll(sel)] : [];
+        const btn = buttons[idx];
+        if (!btn) return null;
+        const beforeExpanded = btn.getAttribute('aria-expanded');
+        btn.click();
+        return { beforeExpanded, afterExpanded: btn.getAttribute('aria-expanded') };
+      }, { sel: selector, aid: targetAgentId, idx: i });
+      const mono = await inspectRowMonotonicity(page, targetAgentId);
+      const integrity = await collectTimelineIntegrity(page, integrityOpts);
+      for (const v of mono.violations) failures.push({ phase: stepLabel, toggleIndex: i, ...v });
+      for (const f of integrity.failures) failures.push({ phase: stepLabel, toggleIndex: i, ...f });
+      return { toggleIndex: i, stepLabel, clicked, ok: mono.ok && integrity.failures.length === 0 };
+    };
+    transitions.push(await toggleAndCheck('toggled'));
+    transitions.push(await toggleAndCheck('restored'));
+  }
+
+  return {
+    ok: failures.length === 0,
+    discoveredToggles: toggleCount,
+    togglesTested: limit,
+    before: { ok: beforeMono.ok && beforeIntegrity.failures.length === 0, rowCount: beforeMono.rowCount },
+    transitions,
+    failures,
+  };
+}
+
+/**
+ * Proof gate wrapper around `collectExpandCollapseReflow` that throws on any
+ * monotonicity, overlap, composer-overlap, escape, or content failure before
+ * or after toggling collapsible blocks.
+ */
+export async function assertExpandCollapseReflow(page, context, options = {}) {
+  const result = await collectExpandCollapseReflow(page, options);
+  if (!result.ok) {
+    throw new Error(`${context}: expand/collapse reflow failed — ${JSON.stringify(result.failures.slice(0, 4))}`);
+  }
+  return result;
 }
 
 /**

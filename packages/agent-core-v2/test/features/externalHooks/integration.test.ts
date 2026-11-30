@@ -2308,3 +2308,162 @@ describe('UserPromptSubmit hook during cancelled prompt launch', () => {
     }
   });
 });
+
+describe('Stop and SubagentStop turn-scoped response plumbing', () => {
+  it('passes current-turn response to root Stop hooks and never leaks a previous turn response', async () => {
+    const disposables = new DisposableStore();
+    let ix: TestInstantiationService | undefined;
+    try {
+      const loop = stubLoopWithHooks();
+      const context = stubContextMemory();
+      const observedStops: Array<{ event: string; inputData?: Record<string, unknown> }> = [];
+      const hookEngine = {
+        trigger: async () => [],
+        fireAndForgetTrigger: async () => [],
+        triggerBlock: async (event: string, args: { inputData?: Record<string, unknown> }) => {
+          observedStops.push({ event, inputData: args.inputData });
+          return undefined;
+        },
+      };
+
+      ix = createServices(disposables, {
+        strict: true,
+        additionalServices: (reg) => {
+          registerStateServices(reg);
+          registerTestAgentWireServices(reg, 'wire/stop-response-root');
+          reg.defineInstance(IBootstrapService, stubBootstrap());
+          reg.defineInstance(ISessionContext, stubSessionContext());
+          reg.defineInstance(ISessionMetadata, stubSessionMetadata());
+          reg.definePartialInstance(IConfigService, {});
+          reg.definePartialInstance(IPluginService, {});
+          reg.defineInstance(IAgentContextMemoryService, context);
+          reg.defineInstance(IAgentLoopService, loop);
+          reg.define(IEventBus, EventBusService);
+          reg.definePartialInstance(IAgentPromptService, {
+            hooks: createHooks(['onBeforeSubmitPrompt']),
+          });
+          reg.defineInstance(IAgentToolExecutorService, stubToolExecutor());
+          reg.definePartialInstance(IAgentPermissionGate, {});
+          reg.definePartialInstance(IAgentFullCompactionService, {
+            hooks: createHooks(['onWillCompact']),
+          });
+          reg.definePartialInstance(IAgentTaskService, {});
+          reg.definePartialInstance(IAgentProfileService, { getRecipeScriptHooks: async () => [] });
+        },
+      });
+      ix.set(IExternalHooksRunnerService, stubHookRunner(hookEngine));
+      ix.set(IAgentExternalHooksService, new SyncDescriptor(AgentExternalHooksService));
+      ix.get(IAgentExternalHooksService);
+      const eventBus = ix.get(IEventBus);
+      const signal = new AbortController().signal;
+
+      context.append({
+        role: 'assistant',
+        content: [{ type: 'text', text: 'turn 1 final delivery' }],
+        toolCalls: [],
+        source: { turnId: 1, step: 1 },
+      });
+      await loop.hooks.onDidFinishStep.run({ ...makeAfterStep(signal), turnId: 1, step: 1 });
+      eventBus.publish(new TurnEnded({ turnId: 1, reason: 'completed', durationMs: 0 }));
+
+      context.append({
+        role: 'user',
+        content: [{ type: 'text', text: 'next prompt' }],
+        toolCalls: [],
+        origin: { kind: 'user' },
+        source: { turnId: 2 },
+      });
+      await loop.hooks.onDidFinishStep.run({ ...makeAfterStep(signal), turnId: 2, step: 1 });
+      eventBus.publish(new TurnEnded({ turnId: 2, reason: 'completed', durationMs: 0 }));
+
+      context.append({
+        role: 'assistant',
+        content: [{ type: 'text', text: 'turn 3 answer' }],
+        toolCalls: [],
+        source: { turnId: 3, step: 1 },
+      });
+      await loop.hooks.onDidFinishStep.run({ ...makeAfterStep(signal), turnId: 3, step: 1 });
+
+      expect(observedStops).toEqual([
+        { event: 'Stop', inputData: expect.objectContaining({ turnId: 1, response: 'turn 1 final delivery' }) },
+        { event: 'Stop', inputData: expect.objectContaining({ turnId: 2, response: '' }) },
+        { event: 'Stop', inputData: expect.objectContaining({ turnId: 3, response: 'turn 3 answer' }) },
+      ]);
+    } finally {
+      await ix?.dispose();
+      await disposables.dispose();
+    }
+  });
+
+  it('scopes SubagentStop response to the current turn without leaking prior turn text', async () => {
+    const disposables = new DisposableStore();
+    let ix: TestInstantiationService | undefined;
+    try {
+      const loop = stubLoopWithHooks();
+      const context = stubContextMemory();
+      const observedStops: Array<{ event: string; inputData?: Record<string, unknown> }> = [];
+      const hookEngine = {
+        trigger: async () => [],
+        fireAndForgetTrigger: async () => [],
+        triggerBlock: async (event: string, args: { inputData?: Record<string, unknown> }) => {
+          observedStops.push({ event, inputData: args.inputData });
+          return undefined;
+        },
+      };
+
+      ix = createServices(disposables, {
+        strict: true,
+        additionalServices: (reg) => {
+          registerStateServices(reg);
+          registerTestAgentWireServices(reg, 'wire/stop-response-subagent');
+          reg.defineInstance(IBootstrapService, stubBootstrap());
+          reg.defineInstance(ISessionContext, stubSessionContext());
+          reg.defineInstance(ISessionMetadata, stubSessionMetadata());
+          reg.defineInstance(
+            IAgentScopeContext,
+            makeAgentScopeContext({ agentId: 'child-1', agentScope: 'subagent', parentAgentId: 'main' }),
+          );
+          reg.definePartialInstance(IConfigService, {});
+          reg.definePartialInstance(IPluginService, {});
+          reg.defineInstance(IAgentContextMemoryService, context);
+          reg.defineInstance(IAgentLoopService, loop);
+          reg.define(IEventBus, EventBusService);
+          reg.definePartialInstance(IAgentPromptService, {
+            hooks: createHooks(['onBeforeSubmitPrompt']),
+          });
+          reg.defineInstance(IAgentToolExecutorService, stubToolExecutor());
+          reg.definePartialInstance(IAgentPermissionGate, {});
+          reg.definePartialInstance(IAgentFullCompactionService, {
+            hooks: createHooks(['onWillCompact']),
+          });
+          reg.definePartialInstance(IAgentTaskService, {});
+          reg.definePartialInstance(IAgentProfileService, { getRecipeScriptHooks: async () => [] });
+        },
+      });
+      ix.set(IExternalHooksRunnerService, stubHookRunner(hookEngine));
+      ix.set(IAgentExternalHooksService, new SyncDescriptor(AgentExternalHooksService));
+      ix.get(IAgentExternalHooksService);
+      const eventBus = ix.get(IEventBus);
+      const signal = new AbortController().signal;
+
+      context.append({
+        role: 'assistant',
+        content: [{ type: 'text', text: 'stale subagent turn 1' }],
+        toolCalls: [],
+        source: { turnId: 1, step: 1 },
+      });
+      await loop.hooks.onDidFinishStep.run({ ...makeAfterStep(signal), turnId: 1, step: 1 });
+      eventBus.publish(new TurnEnded({ turnId: 1, reason: 'completed', durationMs: 0 }));
+
+      await loop.hooks.onDidFinishStep.run({ ...makeAfterStep(signal), turnId: 2, step: 1 });
+
+      expect(observedStops).toEqual([
+        { event: 'SubagentStop', inputData: expect.objectContaining({ turnId: 1, response: 'stale subagent turn 1' }) },
+        { event: 'SubagentStop', inputData: expect.objectContaining({ turnId: 2, response: '' }) },
+      ]);
+    } finally {
+      await ix?.dispose();
+      await disposables.dispose();
+    }
+  });
+});
