@@ -7,6 +7,8 @@ import { spawn } from 'node:child_process';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
+import { isSharedPointerCage } from '@kiki/agent-core-v2/_base/node/resourceDefaults';
+
 import { OfficePreviewCleanupError } from './officeCliPreview';
 
 export type DocumentPreviewFormat = 'pdf' | 'docx' | 'xlsx' | 'pptx';
@@ -170,7 +172,13 @@ const MAX_TEXT_BYTES = 1024 * 1024;
 const MAX_ASSET_BYTES = 8 * 1024 * 1024;
 const MAX_BROWSER_PDF_BYTES = 64 * 1024 * 1024;
 const DEFAULT_ASSET_TTL_MS = 10 * 60_000;
-const DEFAULT_ASSET_BYTE_BUDGET = 128 * 1024 * 1024;
+export const SHARED_CAGE_DOCUMENT_PREVIEW_ASSET_BYTE_BUDGET = 32 * 1024 * 1024;
+export const DEFAULT_DOCUMENT_PREVIEW_ASSET_BYTE_BUDGET = 128 * 1024 * 1024;
+
+export function defaultDocumentPreviewAssetByteBudget(sharedCage: boolean = isSharedPointerCage()): number {
+  return sharedCage ? SHARED_CAGE_DOCUMENT_PREVIEW_ASSET_BYTE_BUDGET : DEFAULT_DOCUMENT_PREVIEW_ASSET_BYTE_BUDGET;
+}
+
 const MAX_ASSETS = 256;
 const PNG_MAGIC = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -188,7 +196,7 @@ export class DocumentPreviewService {
     this.pdftoppmPath = options.pdftoppmPath ?? 'pdftoppm';
     this.pdfinfoPath = options.pdfinfoPath ?? 'pdfinfo';
     this.assetTtlMs = options.assetTtlMs ?? DEFAULT_ASSET_TTL_MS;
-    this.assetByteBudget = options.assetByteBudget ?? DEFAULT_ASSET_BYTE_BUDGET;
+    this.assetByteBudget = options.assetByteBudget ?? defaultDocumentPreviewAssetByteBudget();
     if (!Number.isSafeInteger(this.assetByteBudget) || this.assetByteBudget <= 0) {
       throw new Error('assetByteBudget must be a positive safe integer');
     }

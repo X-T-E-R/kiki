@@ -385,7 +385,11 @@ export async function stageDesktopServer({ skipGuiBuild = false, env = process.e
       platform: 'node',
       target: 'node24',
       sourcemap: false,
-      minify: false,
+      minify: {
+        compress: true,
+        mangle: { keepNames: true },
+        codegen: true,
+      },
       silent: true,
       banner: { js: cjsCompatBanner },
       plugins: [rawTextPlugin()],

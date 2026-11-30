@@ -1329,6 +1329,39 @@ describe('Agent loop', () => {
     );
   });
 
+  it('invokes fallback loop error handlers via handler.match(context) when no primary handler matches', async () => {
+    profile.update({ activeToolNames: [] });
+    const seenFallbackErrors: string[] = [];
+
+    loop.registerLoopErrorHandler(
+      {
+        id: 'test-fallback-recover-error',
+        match: (hookCtx) => hookCtx.error instanceof Error && hookCtx.error.message.includes('Unexpected generate call'),
+        handle: async (hookCtx) => {
+          seenFallbackErrors.push(hookCtx.error instanceof Error ? hookCtx.error.message : String(hookCtx.error));
+          if (seenFallbackErrors.length === 1 && hookCtx.failedDriver !== undefined) {
+            ctx.mockNextResponse({ type: 'text', text: 'Recovered by fallback.' });
+            loop.enqueue(hookCtx.failedDriver, { at: 'head' });
+            return true;
+          }
+          return undefined;
+        },
+      },
+      { phase: 'fallback' },
+    );
+
+    await ctx.rpc.prompt({ input: [{ type: 'text', text: 'Hello fallback' }] });
+    await ctx.untilTurnEnd();
+
+    expect(seenFallbackErrors).toEqual(['Unexpected generate call #1']);
+    expect(ctx.allEvents).toContainEqual(
+      expect.objectContaining({
+        event: 'turn.ended',
+        args: expect.objectContaining({ reason: 'completed' }),
+      }),
+    );
+  });
+
   it('reports an untyped LLM error message without an internal-code prefix', async () => {
     profile.update({ activeToolNames: [] });
 

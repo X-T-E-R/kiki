@@ -32,6 +32,7 @@ import type { UsageAccountingSnapshot, UsageAggregateWire, UsageQuery, UsageResp
 import { IModelPricingService } from '../pricing/modelPricingService';
 import type { UsageSourceChanges } from './usageSourceTracker';
 import { UsageReadAllowance } from '@kiki/agent-core-v2/agent/usage/usageWireFramer';
+import { isSharedPointerCage } from '@kiki/agent-core-v2/_base/node/resourceDefaults';
 import { readUsageWireTail, usageRecoveryPool, type UsageRecoveryPool, type WireLineContinuation } from './usageRecovery';
 import { parseUsageRangeProjection, projectionFileName, type UsageRangeProjection } from './usageRangeProjection';
 
@@ -51,6 +52,13 @@ function resolveCatalogBatchSources(): number {
 const DAY_MS = 24 * 60 * 60 * 1000;
 const PERSISTENCE_SCOPE = 'cache/usage-aggregation-v1';
 const BOUNDARY_BYTES = 4 * 1024;
+export const SHARED_CAGE_USAGE_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+export const DEFAULT_USAGE_CACHE_MAX_BYTES = 128 * 1024 * 1024;
+
+export function defaultUsageCacheMaxBytes(sharedCage: boolean = isSharedPointerCage()): number {
+  return sharedCage ? SHARED_CAGE_USAGE_CACHE_MAX_BYTES : DEFAULT_USAGE_CACHE_MAX_BYTES;
+}
+
 const DEFAULT_LIMITS: UsageAggregationLimits = {
   sessionScanLimit: 500,
   sourceScanLimit: 2048,
@@ -62,7 +70,7 @@ const DEFAULT_LIMITS: UsageAggregationLimits = {
   cacheMaxEntries: 500,
   cacheMaxRecords: 200_000,
   cacheMaxEntryRecords: 100_000,
-  cacheMaxBytes: 128 * 1024 * 1024,
+  cacheMaxBytes: defaultUsageCacheMaxBytes(),
   drilldownSessionLimit: 100,
   drilldownTurnLimit: 100,
 };
@@ -264,7 +272,7 @@ export class UsageAggregationService {
     private readonly sourceChanges?: UsageSourceChanges,
     private readonly recovery: UsageRecoveryPool = usageRecoveryPool(core),
   ) {
-    this.limits = { ...DEFAULT_LIMITS, ...limits };
+    this.limits = { ...DEFAULT_LIMITS, cacheMaxBytes: defaultUsageCacheMaxBytes(), ...limits };
     this.sourceSubscription = sourceChanges?.onDidChange((change) => {
       if (typeof change === 'object' && (change.kind === 'retained' || change.kind === 'operation')) {
         if (change.kind === 'operation') {

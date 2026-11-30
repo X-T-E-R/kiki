@@ -627,15 +627,15 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
 
   private releaseSteerPreemptHolds(turnId?: number): void {
     if (turnId === undefined) {
-      for (const holds of [...this.steerPreemptHolds.values()]) {
-        for (const entry of [...holds]) entry.release();
+      for (const holds of Array.from(this.steerPreemptHolds.values())) {
+        for (const entry of Array.from(holds)) entry.release();
       }
       this.steerPreemptHolds.clear();
       return;
     }
     const holds = this.steerPreemptHolds.get(turnId);
     if (holds === undefined) return;
-    for (const entry of [...holds]) entry.release();
+    for (const entry of Array.from(holds)) entry.release();
     this.steerPreemptHolds.delete(turnId);
   }
 
@@ -1499,6 +1499,7 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
     const primary = this.errorHandlers.find((entry) => entry.match(context));
     const handlers = primary === undefined ? this.fallbackErrorHandlers : [primary, ...this.fallbackErrorHandlers];
     for (const handler of handlers) {
+      /* oxlint-disable-next-line unicorn/prefer-regexp-test -- LoopErrorHandler.match is a domain predicate, not String.prototype.match. */
       if (handler !== primary && !handler.match(context)) continue;
       try {
         if (await handler.handle(context)) {
@@ -2247,6 +2248,7 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
         llmClientConsumeMs: response?.timing?.clientConsumeMs,
         providerFinishReason: response?.providerFinishReason,
         rawFinishReason: response?.rawFinishReason,
+        providerMessageId: response?.providerMessageId,
       }),
     );
   }

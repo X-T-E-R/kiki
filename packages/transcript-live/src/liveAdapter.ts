@@ -664,6 +664,7 @@ export class AgentTranscriptLiveAdapter {
       state: persisted?.state ?? 'running',
       startedAt: persisted?.startedAt ?? (event.time === undefined ? nowIso() : epochMsToIso(event.time)),
       endedAt: persisted?.endedAt,
+      providerResponseId: persisted?.providerResponseId,
     };
     this.frameOrdinal = 0;
     this.openText = undefined;
@@ -683,6 +684,7 @@ export class AgentTranscriptLiveAdapter {
     finishReason?: string;
     rawFinishReason?: string;
     providerFinishReason?: string;
+    providerMessageId?: string;
     llmFirstTokenLatencyMs?: number;
     llmStreamDurationMs?: number;
     llmRequestBuildMs?: number;
@@ -701,6 +703,16 @@ export class AgentTranscriptLiveAdapter {
       usages.push(event.usage);
       this.stepUsageByTurn.set(turnId, usages);
     }
+    const finishReason = event.finishReason ?? event.rawFinishReason ?? event.providerFinishReason;
+    const interrupted = finishReason === 'interrupted' || finishReason === 'error';
+    const eventProviderResponseId =
+      typeof event.providerMessageId === 'string' && event.providerMessageId.trim().length > 0
+        ? event.providerMessageId
+        : undefined;
+    const providerResponseId =
+      interrupted || finishReason === undefined
+        ? undefined
+        : (eventProviderResponseId ?? persisted?.providerResponseId ?? prev?.providerResponseId);
     this.currentStep = {
       kind: 'step',
       stepId,
@@ -710,7 +722,8 @@ export class AgentTranscriptLiveAdapter {
       startedAt: persisted?.startedAt ?? prev?.startedAt,
       endedAt: persisted?.endedAt ?? nowIso(),
       usage: event.usage,
-      finishReason: event.finishReason ?? event.rawFinishReason ?? event.providerFinishReason,
+      finishReason,
+      providerResponseId,
       timing: {
         llmFirstTokenLatencyMs: event.llmFirstTokenLatencyMs,
         llmStreamDurationMs: event.llmStreamDurationMs,
@@ -1120,7 +1133,7 @@ export class AgentTranscriptLiveAdapter {
     const previous = existing?.frame;
     const terminal = previous !== undefined && previous.state !== 'running';
     const frame: ToolCallFrame = {
-      ...(previous ?? {}),
+      ...previous,
       kind: 'tool',
       frameId,
       part:

@@ -347,7 +347,7 @@ describe('EventDispatcherService', () => {
     });
   });
 
-  it('retains context append deltas instead of 500 full conversation arrays', async () => {
+  it('omits patch history for custom-onUndo contextMemory while preserving conversation undo and compacting undoable array deltas', async () => {
     agentState.contributeState(contextMemoryKey);
     const seed: ContextMessage[] = Array.from({ length: 1000 }, (_, index) => ({
       role: 'user', content: [{ type: 'text', text: `Earlier message ${index}` }], toolCalls: [], origin: { kind: 'user' },
@@ -358,42 +358,72 @@ describe('EventDispatcherService', () => {
         role: 'user', content: [{ type: 'text', text: `New message ${index}` }], toolCalls: [], origin: { kind: 'user' },
       } }));
     }
-    const history = dispatcher.history(contextMemoryKey);
+    expect(dispatcher.history(contextMemoryKey)).toHaveLength(0);
+    expect(agentState.get(contextMemoryKey)).toHaveLength(1501);
+    await dispatcher.dispatch(new ContextUndo({ count: 1 }));
+    expect(agentState.get(contextMemoryKey)).toHaveLength(1500);
+
+    const undoableArrayKey = defineState('state.test.undoable_array_deltas', (): string[] => [])
+      .replayable({ schema: z.array(z.string()) })
+      .undoable()
+      .on(ItemAdd, (s, e) => [...s, e.item]);
+    agentState.contributeState(undoableArrayKey);
+    for (let index = 0; index < 501; index++) {
+      await dispatcher.dispatch(new ItemAdd({ item: `item-${index}` }));
+    }
+    const history = dispatcher.history(undoableArrayKey);
     expect(history).toHaveLength(500);
     const patches = history.flatMap((entry) => [...entry.patches, ...entry.inversePatches]);
     expect(patches.filter((patch) => patch.path.length === 0)).toHaveLength(0);
-    expect(patches).toHaveLength(1000);
-    expect(agentState.get(contextMemoryKey)).toHaveLength(1501);
-    dispatcher.undo(contextMemoryKey, history.at(-1)!.id);
-    expect(agentState.get(contextMemoryKey)).toHaveLength(1500);
-    await dispatcher.dispatch(new ContextUndo({ count: 1 }));
-    expect(agentState.get(contextMemoryKey)).toHaveLength(1499);
+    dispatcher.undo(undoableArrayKey, history.at(-1)!.id);
+    expect(agentState.get(undoableArrayKey)).toHaveLength(500);
   });
 
-  it('keeps loop fold identity and inverse patches correct after replacing or truncating context', async () => {
+  it('drops old large context and non-undoable snapshots immediately without retaining patch history', async () => {
     agentState.contributeState(contextMemoryKey);
+    const snapshotKey = defineState('state.test.dynamic_snapshot', (): { readonly payload: string } => ({ payload: 'initial' }))
+      .replayable({ schema: z.object({ payload: z.string() }) })
+      .on(CounterSet, (_prev, event) => ({ payload: `rev-${event.value}:${'x'.repeat(4096)}` }));
+    agentState.contributeState(snapshotKey);
+
     await dispatcher.dispatch(new ContextAppendMessage({ message: {
       role: 'user', content: [{ type: 'text', text: 'Prompt' }], toolCalls: [], origin: { kind: 'user' },
     } }));
     await dispatcher.dispatch(new ContextAppendLoopEvent({ event: { type: 'step.begin', uuid: 'step-a' } }));
     await dispatcher.dispatch(new ContextAppendLoopEvent({ event: { type: 'content.part', stepUuid: 'step-a', part: { type: 'text', text: 'First' } } }));
-    const first = agentState.get(contextMemoryKey);
     await dispatcher.dispatch(new ContextAppendLoopEvent({ event: { type: 'content.part', stepUuid: 'step-a', part: { type: 'text', text: 'Second' } } }));
-    const replacement = dispatcher.history(contextMemoryKey).at(-1)!;
-    expect(replacement.patches.every((patch) => patch.path.length > 0)).toBe(true);
-    dispatcher.undo(contextMemoryKey, replacement.id);
-    expect(agentState.get(contextMemoryKey)).toEqual(first);
+    const preCompaction = agentState.get(contextMemoryKey);
+    const preCompactionRef = new WeakRef(preCompaction);
+    expect(dispatcher.history(contextMemoryKey)).toHaveLength(0);
+
+    await dispatcher.dispatch(new ContextApplyCompaction({
+      summary: 'Compacted summary',
+      compactedCount: 2,
+    }));
+    const compacted = agentState.get(contextMemoryKey);
+    expect(compacted.length).toBeGreaterThanOrEqual(1);
+    expect(compacted.some((message) =>
+      message.content.some((part) => part.type === 'text' && part.text.includes('Compacted summary')))).toBe(true);
+    expect(dispatcher.history(contextMemoryKey)).toHaveLength(0);
+
     await dispatcher.dispatch(new ContextClear({}));
     expect(agentState.get(contextMemoryKey)).toEqual([]);
-    const cleared = dispatcher.history(contextMemoryKey).at(-1)!;
-    expect(cleared.patches.every((patch) => patch.path.length > 0)).toBe(true);
-    dispatcher.undo(contextMemoryKey, cleared.id);
-    expect(agentState.get(contextMemoryKey)).toEqual(first);
+    expect(dispatcher.history(contextMemoryKey)).toHaveLength(0);
+
+    await dispatcher.dispatch(new CounterSet({ value: 1 }));
+    const firstSnapshot = agentState.get(snapshotKey);
+    const firstSnapshotRef = new WeakRef(firstSnapshot);
+    await dispatcher.dispatch(new CounterSet({ value: 2 }));
+    expect(dispatcher.history(snapshotKey)).toHaveLength(0);
+    expect(agentState.get(snapshotKey).payload.startsWith('rev-2:')).toBe(true);
+    expect(preCompactionRef.deref()).not.toBe(agentState.get(contextMemoryKey));
+    expect(firstSnapshotRef.deref()).not.toBe(agentState.get(snapshotKey));
   });
 
-  it('preserves mixed array replacements and leaves sparse arrays as exact root patches', async () => {
+  it('preserves mixed array replacements and leaves sparse arrays as exact root patches on undoable keys', async () => {
     let next = [1, 2, 3];
     const key = defineState('state.test.array', (): number[] => []).replayable({ schema: z.custom<number[]>() })
+      .undoable()
       .on(CounterSet, () => next);
     agentState.contributeState(key);
     await dispatcher.dispatch(new CounterSet({ value: 0 }));
@@ -414,12 +444,19 @@ describe('EventDispatcherService', () => {
     expect(agentState.get(key)).toEqual([1, 2, 3]);
   });
 
-  it('records patch history and rolls back with undo(patchId)', async () => {
+  it('records patch history and rolls back with undo(patchId) for undoable states while skipping history for non-undoable states', async () => {
+    const undoableCounterKey = defineState<CounterState>('state.test.undoable_counter', () => ({ value: 0 }))
+      .replayable({ schema: z.object({ value: z.number() }) })
+      .undoable()
+      .on(CounterAdd, (s, e) => { s.value += e.by; });
+    agentState.contributeState(undoableCounterKey);
+
     await dispatcher.dispatch(new CounterAdd({ by: 1 }));
     await dispatcher.dispatch(new CounterAdd({ by: 2 }));
     await dispatcher.dispatch(new CounterAdd({ by: 4 }));
 
-    const history = dispatcher.history(counterKey);
+    expect(dispatcher.history(counterKey)).toEqual([]);
+    const history = dispatcher.history(undoableCounterKey);
     expect(history).toHaveLength(3);
     expect(history.map((entry) => entry.eventType)).toEqual([
       'state.test.counter.add',
@@ -428,9 +465,9 @@ describe('EventDispatcherService', () => {
     ]);
     expect(history[1]!.patches).toEqual([{ op: 'replace', path: ['value'], value: 3 }]);
 
-    dispatcher.undo(counterKey, history[1]!.id);
-    expect(agentState.get(counterKey).value).toBe(1);
-    expect(dispatcher.history(counterKey)).toHaveLength(1);
+    dispatcher.undo(undoableCounterKey, history[1]!.id);
+    expect(agentState.get(undoableCounterKey).value).toBe(1);
+    expect(dispatcher.history(undoableCounterKey)).toHaveLength(1);
   });
 
   it('drives the checkpoint protocol: checkpoint markers, depth, undoToCheckpoint', async () => {
@@ -929,6 +966,7 @@ describe('EventDispatcherService', () => {
   it('withdraws a disposed replayable contribution from dispatcher folds and history', async () => {
     const removableKey = defineState('state.test.removable', () => 0)
       .replayable({ schema: z.number() })
+      .undoable()
       .on(CounterAdd, (state, event) => state + event.by);
     const contribution = agentState.contributeState(removableKey);
     await dispatcher.restore();
@@ -1017,10 +1055,8 @@ describe('EventDispatcherService', () => {
     const first = createHost();
     await first.dispatcher.restore();
     await first.dispatcher.dispatch(new CounterAdd({ by: 5 }));
-    expect(first.dispatcher.history(snapshotKey)).toHaveLength(1);
-    first.dispatcher.undo(snapshotKey, first.dispatcher.history(snapshotKey)[0]!.id);
-    expect(first.state.get(snapshotKey).constructor).toBe('initial');
-    await first.dispatcher.dispatch(new CounterAdd({ by: 5 }));
+    expect(first.dispatcher.history(snapshotKey)).toEqual([]);
+    expect(first.state.get(snapshotKey).constructor).toBe('rev-5');
     await first.dispatcher.dispatch(new ItemAdd({ item: 'before-anchor' }));
     await first.dispatcher.dispatch(new ContextAppendMessage({
       message: { role: 'user', content: [{ type: 'text', text: 'User turn 1' }], toolCalls: [], origin: { kind: 'user' } },
@@ -1033,7 +1069,7 @@ describe('EventDispatcherService', () => {
     expect(decoded.states.find((entry) => entry.name === snapshotKey.name)?.meta).toEqual({
       history: [],
       checkpoints: [],
-      nextPatchId: 3,
+      nextPatchId: 1,
     });
     expect(decoded.states.find((entry) => entry.name === undoableTodoKey.name)?.meta.history.length).toBeGreaterThan(0);
 

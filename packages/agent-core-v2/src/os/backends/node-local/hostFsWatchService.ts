@@ -181,6 +181,7 @@ class SignalWatchHandle implements IHostFsWatchHandle {
   private readonly emitter: Emitter<HostFsChange>;
   private readonly ignored: HostFsWatchIgnore;
   private readonly recursive: boolean;
+  private readonly emitChangedPath: boolean;
   private readonly ignoredTopLevel = new Map<string, boolean>();
   private nativeWatcher: NativeFsWatcher | undefined;
   private chokidarLeg: IHostFsWatchHandle | undefined;
@@ -201,6 +202,7 @@ class SignalWatchHandle implements IHostFsWatchHandle {
     this.onDidChange = this.emitter.event;
     this.ignored = options?.ignored ?? DEFAULT_IGNORED;
     this.recursive = options?.recursive !== false;
+    this.emitChangedPath = options?.emitChangedPath === true;
     this.startNativeLeg();
   }
 
@@ -230,7 +232,7 @@ class SignalWatchHandle implements IHostFsWatchHandle {
       const isDeletedSpin = this.runtime.exists === undefined
         ? undefined
         : createDeletedRootSpinDetector(this.root, this.runtime.exists);
-      watcher = this.runtime.watchNative(this.root, (_eventType, filename) => {
+      watcher = this.runtime.watchNative(this.root, (eventType, filename) => {
         if (this.disposed) return;
         if (isDeletedSpin?.()) {
           this.onNativeError(
@@ -244,6 +246,13 @@ class SignalWatchHandle implements IHostFsWatchHandle {
         if (this.isIgnoredTopLevel(filename)) return;
         const absPath = resolveNativeSignalPath(this.root, filename);
         if (absPath !== this.root && this.ignored(absPath)) return;
+        if (this.emitChangedPath && absPath !== this.root) {
+          const action: HostFsChangeAction = eventType === 'rename'
+            ? (this.runtime.exists?.(absPath) === false ? 'deleted' : 'created')
+            : 'modified';
+          this.emitter.fire({ path: absPath, action, kind: 'directory' });
+          return;
+        }
         this.fireInvalidation();
       }, onError, this.recursive);
       if (earlyError !== undefined) {
@@ -353,6 +362,7 @@ class SignalWatchHandle implements IHostFsWatchHandle {
 function topLevelSegment(filename: string): string {
   let end = filename.length;
   for (let i = 0; i < filename.length; i += 1) {
+    /* oxlint-disable-next-line unicorn/prefer-code-point -- ASCII path separator scan checks UTF-16 code units. */
     const ch = filename.charCodeAt(i);
     if (ch === 47 || ch === 92) {
       end = i;

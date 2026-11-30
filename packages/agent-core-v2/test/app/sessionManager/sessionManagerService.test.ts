@@ -1512,7 +1512,7 @@ describe('SessionManager', () => {
     expect(burst.get('session-1')).toBeDefined();
     expect(burst.get('session-3')).toBeDefined();
     expect(burst.residencyReport().liveSessions).toBe(2);
-    pinnedLease?.dispose();
+    await pinnedLease?.dispose();
     await burst.dispose();
 
     unloaded.length = 0;
@@ -2015,6 +2015,72 @@ describe('SessionManager controller retirement', () => {
       await (manager as unknown as { evictOne(): Promise<void> }).evictOne();
       expect(unloaded).toEqual(['idle-warm', 'incoming']);
       expect(manager.get('incoming')).toBeUndefined();
+    } finally {
+      memSpy.mockRestore();
+      await manager.dispose();
+    }
+  });
+
+  it('evicts idle sessions when heapUsed plus external memory crosses maxResidentHeapBytes even if heapTotal is lower', async () => {
+    const didCreate = new Emitter<SessionCreatedEvent>();
+    const didClose = new Emitter<SessionClosedEvent>();
+    const unloaded: string[] = [];
+    const service = {
+      onWillCreateSession: Event.None,
+      onDidCreateSession: didCreate.event,
+      onWillCloseSession: Event.None,
+      onDidCloseSession: didClose.event,
+      onDidArchiveSession: Event.None,
+      onDidForkSession: Event.None,
+      create: async () => {
+        const handle = { id: 'idle-ext' } as unknown as ISessionScopeHandle;
+        didCreate.fire({ sessionId: 'idle-ext', handle, source: 'startup' });
+        return handle;
+      },
+      resume: async (sessionId: string) => {
+        const handle = { id: sessionId } as unknown as ISessionScopeHandle;
+        didCreate.fire({ sessionId, handle, source: 'resume' });
+        return handle;
+      },
+      unload: async (sessionId: string, canCommit?: () => boolean) => {
+        if (canCommit?.() === false) return false;
+        unloaded.push(sessionId);
+        didClose.fire({ sessionId, reason: 'evict' });
+        return true;
+      },
+      dispose: () => {},
+    } as unknown as SessionLifecycleService;
+    const workspace = {
+      id: 'workspace-1',
+      program: { sessionControllerGeneration: 'generation-1', createSessionController: () => service },
+    } as unknown as WorkspaceInstance;
+    const budget = 512 * 1024 * 1024;
+    const memSpy = vi.spyOn(process, 'memoryUsage').mockReturnValue({
+      rss: 1024 * 1024 * 1024,
+      heapTotal: 320 * 1024 * 1024,
+      heapUsed: 200 * 1024 * 1024,
+      external: 400 * 1024 * 1024,
+      arrayBuffers: 380 * 1024 * 1024,
+    });
+    const manager = new SessionManager(
+      { acquire: async () => ({ instance: workspace, dispose: () => {} }), get: () => workspace } as unknown as IWorkspaceInstanceManager,
+      { get: async () => ({ workspaceId: workspace.id, cwd: '/workspace' }) } as unknown as ISessionIndex,
+      {
+        ready: Promise.resolve(),
+        get: () => ({ idleTtlMs: 600_000, minIdleMs: 60_000, maxLiveSessions: 24, maxResidentHeapBytes: budget, sweepIntervalMs: 300_000 }),
+      } as never,
+      { enabled: () => true } as never,
+    );
+    try {
+      await manager.create({ workDir: '/workspace' });
+      await manager.resume('incoming-ext');
+      expect(unloaded).toEqual(['idle-ext']);
+      expect(manager.get('idle-ext')).toBeUndefined();
+      expect(manager.get('incoming-ext')).toBeDefined();
+
+      await (manager as unknown as { evictOne(): Promise<void> }).evictOne();
+      expect(unloaded).toEqual(['idle-ext', 'incoming-ext']);
+      expect(manager.get('incoming-ext')).toBeUndefined();
     } finally {
       memSpy.mockRestore();
       await manager.dispose();

@@ -2517,6 +2517,7 @@ export class TranscriptWireAdapter {
     const existing = this.#tools.get(toolCallId) ?? this.lookups?.tool?.(toolCallId);
     const previous = existing?.frame;
     const terminal = previous !== undefined && previous.state !== 'running';
+    const input = event['args'] ?? previous?.input;
     const frame: ToolCallFrame = {
       ...(terminal ? previous : {}),
       kind: 'tool',
@@ -2530,7 +2531,7 @@ export class TranscriptWireAdapter {
       toolCallId,
       name: name ?? previous?.name ?? '',
       state: terminal ? previous.state : 'running',
-      input: event['args'] ?? previous?.input,
+      input,
       inputText: previous?.inputText,
       display: normalizeStoredExternalToolDisplay(event['display'] ?? extras?.['display'], {
         name, title: name, kind: stringOf(extras?.['kind']), rawInput: event['args'],
@@ -2538,6 +2539,7 @@ export class TranscriptWireAdapter {
         locations: Array.isArray(event['locations']) ? event['locations'] : Array.isArray(extras?.['locations']) ? extras['locations'] : undefined,
       }) ?? previous?.display,
       startedAt: isoOf(time) ?? previous?.startedAt,
+      todoId: previous?.todoId ?? (!toolCallId.startsWith('external:') && name === 'TodoList' && hasTodoWriteItems(input) ? 'todo' : undefined),
     };
     const hit = { turnId, stepId, frame };
     this.storeTool(toolCallId, hit);
@@ -3142,6 +3144,7 @@ export function transcriptWireFactId(record: TranscriptWireRecord, ordinal?: num
 function hashText(value: string): string {
   let hash = 2166136261;
   for (let index = 0; index < value.length; index += 1) {
+    /* oxlint-disable-next-line unicorn/prefer-code-point -- FNV-1a hashes UTF-16 code units to keep factId hashes stable. */
     hash ^= value.charCodeAt(index);
     hash = Math.imul(hash, 16777619);
   }
@@ -3459,6 +3462,27 @@ function externalPlanItems(value: unknown): TodoItem[] {
     });
   }
   return items;
+}
+
+function hasTodoWriteItems(input: unknown): boolean {
+  let resolved = input;
+  if (typeof resolved === 'string' && resolved.length > 0) {
+    try {
+      resolved = JSON.parse(resolved) as unknown;
+    } catch {
+      return false;
+    }
+  }
+  const todos = objectOf(resolved)?.['todos'];
+  if (!Array.isArray(todos)) return false;
+  for (const entry of todos) {
+    const item = objectOf(entry);
+    const title = item?.['title'];
+    const status = item?.['status'];
+    if (typeof title !== 'string') return false;
+    if (status !== 'pending' && status !== 'in_progress' && status !== 'done') return false;
+  }
+  return true;
 }
 
 function todoItemsOf(value: unknown): TodoItem[] {

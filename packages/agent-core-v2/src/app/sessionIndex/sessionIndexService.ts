@@ -244,6 +244,8 @@ export class FileSessionIndex extends Disposable implements ISessionIndex {
     const root = join(this.bootstrap.homeDir, this.bootstrap.scope('sessions'));
     try {
       const watch = this._register(this.fsWatch.watch(root, {
+        signal: true,
+        emitChangedPath: true,
         ignored: (path) => {
           const entry = relative(root, path);
           if (entry.startsWith('..')) return true;

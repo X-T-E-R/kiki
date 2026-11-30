@@ -427,7 +427,7 @@ export class SessionManager implements ISessionManager {
   }
 
   private lifecycleKeys(...ids: (string | undefined)[]): string[] {
-    return [...new Set(ids.filter((id): id is string => id !== undefined))].sort();
+    return [...new Set(ids.filter((id): id is string => id !== undefined))].toSorted();
   }
 
   withLifecycleSerialization<T>(
@@ -748,7 +748,7 @@ export class SessionManager implements ISessionManager {
     if (this.evictionTimer !== undefined) clearInterval(this.evictionTimer);
     for (const state of this.residency.values()) await state.activitySubscription?.dispose();
     this.residency.clear();
-    for (const { controller, subscriptions } of [...this.controllerEntries].reverse()) {
+    for (const { controller, subscriptions } of [...this.controllerEntries].toReversed()) {
       await subscriptions.dispose();
       await controller.dispose();
     }
@@ -1059,7 +1059,8 @@ export class SessionManager implements ISessionManager {
   private isOverResidentHeap(config: Required<SessionResidencyConfig>): boolean {
     if (config.maxResidentHeapBytes <= 0) return false;
     const usage = process.memoryUsage();
-    return Math.max(usage.heapUsed, usage.heapTotal) >= config.maxResidentHeapBytes;
+    const external = typeof usage.external === 'number' && Number.isFinite(usage.external) ? usage.external : 0;
+    return Math.max(usage.heapUsed, usage.heapTotal, usage.heapUsed + external) >= config.maxResidentHeapBytes;
   }
 
   private hasAgedIdleCandidate(excludeSessionId: string, minIdleMs: number, now: number): boolean {
@@ -1111,7 +1112,7 @@ export class SessionManager implements ISessionManager {
       const idleCandidates = [...this.residency.entries()]
         .filter(([id, entry]) => id !== openingSessionId && !skipped.has(id) && entry.pins === 0 &&
           entry.idleSince !== undefined && this.sessions.has(id) && !this.isEphemeral(id))
-        .sort((left, right) => left[1].lastAccess - right[1].lastAccess);
+        .toSorted((left, right) => left[1].lastAccess - right[1].lastAccess);
       const candidate = overHeap
         ? idleCandidates[0]
         : (idleCandidates.find(([, entry]) => now - entry.idleSince! >= config.minIdleMs) ?? idleCandidates[0]);
@@ -1142,7 +1143,7 @@ export class SessionManager implements ISessionManager {
     const now = Date.now();
     const idleCandidates = [...this.residency.entries()]
       .filter(([id, entry]) => entry.pins === 0 && entry.idleSince !== undefined && this.sessions.has(id) && !this.isEphemeral(id))
-      .sort((left, right) => left[1].lastAccess - right[1].lastAccess);
+      .toSorted((left, right) => left[1].lastAccess - right[1].lastAccess);
     const agedCandidates = idleCandidates.filter(([, entry]) => now - entry.idleSince! >= minimum);
     for (const [sessionId] of agedCandidates) {
       if (await this.evictIfIdle(sessionId)) return;

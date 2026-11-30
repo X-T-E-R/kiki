@@ -46,7 +46,12 @@ import type { UsageQuery, UsageResponse } from '@kiki/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { IModelPricingService } from '../src/pricing/modelPricingService';
-import { UsageAggregationService } from '../src/usage/usageAggregationService';
+import {
+  DEFAULT_USAGE_CACHE_MAX_BYTES,
+  SHARED_CAGE_USAGE_CACHE_MAX_BYTES,
+  UsageAggregationService,
+  defaultUsageCacheMaxBytes,
+} from '../src/usage/usageAggregationService';
 import { UsageSourceTracker, type UsageSourceChange, type UsageSourceChanges } from '../src/usage/usageSourceTracker';
 import { UsageRecoveryPool } from '../src/usage/usageRecovery';
 import { IAtomicDocumentStore } from '@kiki/agent-core-v2/persistence/interface/atomicDocumentStore';
@@ -2776,6 +2781,21 @@ describe('SQLite Usage history source lifecycle', () => {
     } finally {
       f.service.dispose();
       changes.dispose();
+    }
+  });
+
+  it('scales default usage cache budget by pointer-cage mode while honoring explicit overrides', () => {
+    expect(defaultUsageCacheMaxBytes(true)).toBe(32 * 1024 * 1024);
+    expect(defaultUsageCacheMaxBytes(true)).toBe(SHARED_CAGE_USAGE_CACHE_MAX_BYTES);
+    expect(defaultUsageCacheMaxBytes(false)).toBe(128 * 1024 * 1024);
+    expect(defaultUsageCacheMaxBytes(false)).toBe(DEFAULT_USAGE_CACHE_MAX_BYTES);
+
+    const core = { accessor: { get: () => undefined } } as unknown as Scope;
+    const explicit = new UsageAggregationService(core, Date.now, { cacheMaxBytes: 7 * 1024 * 1024 });
+    try {
+      expect((explicit as unknown as { limits: { cacheMaxBytes: number } }).limits.cacheMaxBytes).toBe(7 * 1024 * 1024);
+    } finally {
+      explicit.dispose();
     }
   });
 });

@@ -5602,4 +5602,18 @@ describe('FileSessionIndex (read model)', () => {
     const recoveredDeleted = await store.get('sess-wire-heal', workspaceId);
     expect(recoveredDeleted?.id).toBe('sess-wire-heal');
   });
+
+  it('requests a native recursive signal watch with emitChangedPath to avoid per-directory Chokidar handles', async () => {
+    const watchSpy = vi.spyOn(TestSessionIndexWatch.prototype, 'watch');
+    try {
+      const store = build();
+      await store.prepare();
+      expect(watchSpy).toHaveBeenCalledTimes(1);
+      const [, options] = watchSpy.mock.calls[0]!;
+      expect(options?.signal).toBe(true);
+      expect(options?.emitChangedPath).toBe(true);
+    } finally {
+      watchSpy.mockRestore();
+    }
+  });
 });

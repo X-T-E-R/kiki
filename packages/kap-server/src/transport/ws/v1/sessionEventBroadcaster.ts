@@ -44,6 +44,7 @@ import type {
   PluginPublishedWsTopicInput,
 } from '../../../protocol/rest-plugin-broker';
 import { ISessionDispatchService } from '@kiki/agent-core-v2/session/dispatch/dispatch';
+import { isSharedPointerCage } from '@kiki/agent-core-v2/_base/node/resourceDefaults';
 import { abortable } from '@kiki/agent-core-v2/_base/utils/abort';
 import type {
   ConfigWarningItem,
@@ -261,6 +262,7 @@ interface SessionState {
   deferredWork?: SessionActivityState;
   readonly tail: SessionTailEntry[];
   tailBytes: number;
+  lastTailActivitySeq: number;
   readonly targets: Map<BroadcastTarget, TargetSubscription>;
   readonly rawTargets: Set<RawSessionTarget>;
   readonly interactionConsumers: Map<BroadcastTarget, string>;
@@ -279,6 +281,12 @@ interface SessionState {
 
 export const DEFAULT_MAX_BUFFER_SIZE = 1000;
 const MAX_TAIL_BUFFER_BYTES = 8 * 1024 * 1024;
+export const SHARED_CAGE_MAX_TOTAL_TAIL_BYTES = 32 * 1024 * 1024;
+export const DEFAULT_MAX_TOTAL_TAIL_BYTES = 96 * 1024 * 1024;
+
+export function defaultMaxTotalTailBytes(sharedCage: boolean = isSharedPointerCage()): number {
+  return sharedCage ? SHARED_CAGE_MAX_TOTAL_TAIL_BYTES : DEFAULT_MAX_TOTAL_TAIL_BYTES;
+}
 const MAX_SESSION_QUEUE_LIVE_BYTES = 4 * 1024 * 1024;
 const MAX_PROCESS_QUEUE_LIVE_BYTES = 64 * 1024 * 1024;
 const MIN_QUEUED_TASK_BYTES = 256;
@@ -380,6 +388,9 @@ export class SessionEventBroadcaster {
   /** Session ids whose closing state is being drained and disposed. */
   private readonly evictions = new Map<string, Promise<void>>();
   private readonly maxBufferSize: number;
+  private readonly maxTotalTailBytes: number;
+  private totalTailBytes = 0;
+  private tailActivitySeq = 0;
   private readonly coreEventSubscription: IDisposable;
   private readonly sessionLifecycleSubscription: IDisposable;
   private pluginTopicSubscription?: IDisposable;
@@ -397,10 +408,12 @@ export class SessionEventBroadcaster {
       readonly core: Scope;
       readonly logger?: JournalLogger;
       readonly maxBufferSize?: number;
+      readonly maxTotalTailBytes?: number;
       readonly transcriptService?: TranscriptService;
     },
   ) {
     this.maxBufferSize = opts.maxBufferSize ?? DEFAULT_MAX_BUFFER_SIZE;
+    this.maxTotalTailBytes = opts.maxTotalTailBytes ?? defaultMaxTotalTailBytes();
     this.watermarkIndex = new JournalWatermarkIndex(opts.eventsDir, opts.logger);
     this.coreEventSubscription = opts.core.accessor
       .get(IEventService)
@@ -2198,6 +2211,7 @@ export class SessionEventBroadcaster {
     await Promise.allSettled([...this.evictions.values(), ...this.pendingStates.values()]);
     for (const [sessionId, state] of this.sessions) {
       await this.drainSessionQueue(state);
+      this.clearSessionTail(state);
       await disposeSessionState(state);
       this.opts.transcriptService?.dropSession(sessionId);
     }
@@ -2228,6 +2242,7 @@ export class SessionEventBroadcaster {
 
     this.sessions.delete(sessionId);
     await this.drainSessionQueue(state);
+    this.clearSessionTail(state);
     await disposeSessionState(state);
     this.opts.transcriptService?.dropSession(sessionId);
   }
@@ -2281,6 +2296,7 @@ export class SessionEventBroadcaster {
       authoritativeContext: false,
       tail: [],
       tailBytes: 0,
+      lastTailActivitySeq: 0,
       targets: new Map(),
       rawTargets: new Set(),
       interactionConsumers: new Map(),
@@ -2301,6 +2317,7 @@ export class SessionEventBroadcaster {
       this.attachInteractions(sessionId, session, state);
     } catch (error) {
       this.sessions.delete(sessionId);
+      this.clearSessionTail(state);
       await disposeSessionState(state);
       if (error instanceof Error && error.message === 'InstantiationService has been disposed') return undefined;
       throw error;
@@ -2338,6 +2355,7 @@ export class SessionEventBroadcaster {
       authoritativeContext: false,
       tail: [],
       tailBytes: 0,
+      lastTailActivitySeq: 0,
       targets: new Map(),
       rawTargets: new Set(),
       interactionConsumers: new Map(),
@@ -3239,7 +3257,52 @@ export class SessionEventBroadcaster {
     );
   }
 
+  getTotalTailBytes(): number {
+    return this.totalTailBytes;
+  }
+
+  private adjustTailBytes(state: SessionState, delta: number): void {
+    const next = Math.max(0, state.tailBytes + delta);
+    const actualDelta = next - state.tailBytes;
+    state.tailBytes = next;
+    this.totalTailBytes = Math.max(0, this.totalTailBytes + actualDelta);
+  }
+
+  private clearSessionTail(state: SessionState): void {
+    if (state.tailBytes > 0) this.adjustTailBytes(state, -state.tailBytes);
+    state.tail.length = 0;
+  }
+
+  private evictGlobalTailBytes(activeState: SessionState): void {
+    while (this.totalTailBytes > this.maxTotalTailBytes) {
+      let victim: SessionState | undefined;
+      let victimInactive = false;
+      for (const candidate of this.sessions.values()) {
+        if (candidate.tail.length === 0 || candidate === activeState) continue;
+        const inactive = candidate.targets.size === 0 && candidate.rawTargets.size === 0;
+        if (
+          victim === undefined ||
+          (inactive && !victimInactive) ||
+          (inactive === victimInactive && candidate.lastTailActivitySeq < victim.lastTailActivitySeq)
+        ) {
+          victim = candidate;
+          victimInactive = inactive;
+        }
+      }
+      if (victim === undefined) {
+        if (activeState.tail.length === 0) break;
+        victim = activeState;
+      }
+      while (victim.tail.length > 0 && this.totalTailBytes > this.maxTotalTailBytes) {
+        const dropped = victim.tail.shift();
+        if (dropped === undefined) break;
+        this.adjustTailBytes(victim, -dropped.bytes);
+      }
+    }
+  }
+
   private pushTailOutcome(state: SessionState, outcome: JournalAppendOutcome): void {
+    state.lastTailActivitySeq = ++this.tailActivitySeq;
     if (outcome.kind === 'event') {
       state.tail.push({
         kind: 'event',
@@ -3253,11 +3316,11 @@ export class SessionEventBroadcaster {
         sessionId: outcome.sessionId,
         rosterHint: outcome.rosterHint,
       });
-      state.tailBytes += outcome.bytes;
+      this.adjustTailBytes(state, outcome.bytes);
     } else if (outcome.collapsedIntoPrevious) {
       const last = state.tail.at(-1);
       if (last !== undefined && last.kind === 'gap' && last.gap.reason === 'queue_backpressure') {
-        state.tailBytes = Math.max(0, state.tailBytes - last.bytes + outcome.bytes);
+        this.adjustTailBytes(state, outcome.bytes - last.bytes);
         state.tail[state.tail.length - 1] = {
           kind: 'gap',
           seq: outcome.seq,
@@ -3275,7 +3338,7 @@ export class SessionEventBroadcaster {
           bytes: outcome.bytes,
           gap: outcome.gap,
         });
-        state.tailBytes += outcome.bytes;
+        this.adjustTailBytes(state, outcome.bytes);
       }
     } else {
       state.tail.push({
@@ -3286,13 +3349,16 @@ export class SessionEventBroadcaster {
         bytes: outcome.bytes,
         gap: outcome.gap,
       });
-      state.tailBytes += outcome.bytes;
+      this.adjustTailBytes(state, outcome.bytes);
     }
 
     while (state.tail.length > this.maxBufferSize || state.tailBytes > MAX_TAIL_BUFFER_BYTES) {
       const dropped = state.tail.shift();
       if (dropped === undefined) break;
-      state.tailBytes = Math.max(0, state.tailBytes - dropped.bytes);
+      this.adjustTailBytes(state, -dropped.bytes);
+    }
+    if (this.totalTailBytes > this.maxTotalTailBytes) {
+      this.evictGlobalTailBytes(state);
     }
   }
 

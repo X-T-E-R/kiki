@@ -6,6 +6,11 @@ import {
   projectPromptContentParts,
   toProtocolMessage,
 } from '../../../src/services/messages/messageProjection';
+import {
+  DEFAULT_MESSAGE_HISTORY_CACHE_MAX_TOTAL_BYTES,
+  SHARED_CAGE_MESSAGE_HISTORY_CACHE_MAX_TOTAL_BYTES,
+  defaultMessageHistoryCacheMaxTotalBytes,
+} from '../../../src/services/messages/messageHistory';
 
 const SESSION_ID = 'session_1';
 const CREATED_AT = 1_700_000_000_000;
@@ -240,5 +245,12 @@ describe('toProtocolMessage', () => {
     expect(toProtocolMessage(SESSION_ID, 0, userText('a'), CREATED_AT)).not.toHaveProperty(
       'metadata',
     );
+  });
+
+  it('scales default message history cache total byte budget by pointer-cage mode', () => {
+    expect(defaultMessageHistoryCacheMaxTotalBytes(true)).toBe(16 << 20);
+    expect(defaultMessageHistoryCacheMaxTotalBytes(true)).toBe(SHARED_CAGE_MESSAGE_HISTORY_CACHE_MAX_TOTAL_BYTES);
+    expect(defaultMessageHistoryCacheMaxTotalBytes(false)).toBe(64 << 20);
+    expect(defaultMessageHistoryCacheMaxTotalBytes(false)).toBe(DEFAULT_MESSAGE_HISTORY_CACHE_MAX_TOTAL_BYTES);
   });
 });

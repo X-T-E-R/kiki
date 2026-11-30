@@ -1399,6 +1399,164 @@ describe('TranscriptService live integration', () => {
     } finally { releaseFlush(); service.dispose(); await database.close(); await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }); }
   }, 40_000);
 
+  it('proves and releases a full live native turn with streaming deltas, TodoList, media offload, providerResponseId, and ms drift while still rejecting tampered or running turns', async () => {
+    const home = await seedWireHome(undefined, true);
+    const path = join(home, 'sessions/ws/s1/agents/main/wire.jsonl');
+    let releaseFlush!: () => void;
+    const flushing = new Promise<void>((resolve) => { releaseFlush = resolve; });
+    const agents = new FakeAgents();
+    const main = agents.add('main', {
+      wire: {
+        ...stubAgentWire(),
+        flush: async () => flushing,
+        verifyTranscriptLiveEpoch: async () => false,
+        isTranscriptLiveEpochVerified: () => false,
+      },
+    });
+    const warn = vi.fn();
+    const service = new TranscriptService({
+      homeDir: home,
+      logger: { warn },
+      core: fakeCoreWithAgents(new SessionInteractionService(new TestSessionStateService()), agents),
+      residentLimits: { tailTurns: 0, maxBytes: 1 },
+    });
+    const database = HistoryNavigationDb.lazy(join(home, 'navigation.sqlite'));
+    const navigation = new HistoryLocatorStore(database, service);
+    service.setHistoryLocatorReader(() => navigation);
+    const rawImage = Buffer.from('native-turn-png-bytes-payload');
+    const imageBase64 = rawImage.toString('base64');
+    const imageDataUri = `data:image/png;base64,${imageBase64}`;
+    const imageSha256 = createHash('sha256').update(rawImage).digest('hex');
+    const imageBlobRef = `blobref:image/png;${imageSha256}`;
+    const todoArgs = { todos: [{ title: 'Fix resident proof', status: 'done' }] };
+    const liveOutputWithImage = [{ type: 'image_url', imageUrl: { url: imageDataUri } }];
+    const diskOutputWithBlobRef = [{ type: 'image_url', imageUrl: { url: imageBlobRef } }];
+
+    const durableRecords: Record<string, unknown>[] = [
+      { type: 'turn.prompt', turnId: 1, promptId: 'p1', input: [{ type: 'text', text: 'Run tools and report' }], origin: { kind: 'user' }, time: 10_000 },
+      { type: 'context.append_loop_event', event: { type: 'step.begin', uuid: 'step-1', turnId: '1', step: 1 }, time: 10_010 },
+      { type: 'context.append_loop_event', event: { type: 'content.part', uuid: 'think-1', stepUuid: 'step-1', turnId: '1', part: { type: 'think', think: 'Checking state' } }, time: 10_020 },
+      { type: 'context.append_loop_event', event: { type: 'content.part', uuid: 'text-1', stepUuid: 'step-1', turnId: '1', part: { type: 'text', text: 'Working on it' } }, time: 10_030 },
+      { type: 'context.append_loop_event', event: { type: 'tool.call', uuid: 'call-todo-uuid', stepUuid: 'step-1', turnId: '1', step: 1, toolCallId: 'call-todo', name: 'TodoList', args: todoArgs }, time: 10_040 },
+      { type: 'context.append_loop_event', event: { type: 'tool.result', parentUuid: 'call-todo-uuid', toolCallId: 'call-todo', result: { output: 'ok', isError: false, note: 'side-channel note' } }, time: 10_060 },
+      { type: 'context.append_loop_event', event: { type: 'tool.call', uuid: 'call-img-uuid', stepUuid: 'step-1', turnId: '1', step: 1, toolCallId: 'call-img', name: 'ReadMediaFile', args: { path: 'a.png' } }, time: 10_070 },
+      { type: 'context.append_loop_event', event: { type: 'tool.result', parentUuid: 'call-img-uuid', toolCallId: 'call-img', result: { output: diskOutputWithBlobRef, isError: false } }, time: 10_090 },
+      {
+        type: 'context.append_loop_event',
+        event: {
+          type: 'step.end',
+          uuid: 'step-1',
+          turnId: '1',
+          step: 1,
+          finishReason: 'end_turn',
+          messageId: 'msg_provider_001',
+          usage: { inputOther: 10, output: 20, inputCacheRead: 5, inputCacheCreation: 2 },
+        },
+        time: 10_110,
+      },
+      { type: 'turn.ended', turnId: 1, reason: 'completed', durationMs: 120, time: 10_120 },
+    ];
+
+    const liveEvents: Record<string, unknown>[] = [
+      durableRecords[0]!,
+      { type: 'turn.step.started', turnId: 1, step: 1, stepId: 'step-1', time: 10_005 },
+      durableRecords[1]!,
+      { type: 'thinking.delta', turnId: 1, step: 1, stepId: 'step-1', partId: 'think-1', delta: 'Checking state' },
+      durableRecords[2]!,
+      { type: 'assistant.delta', turnId: 1, step: 1, stepId: 'step-1', partId: 'text-1', delta: 'Working on it' },
+      durableRecords[3]!,
+      { type: 'tool.call.delta', turnId: 1, step: 1, stepId: 'step-1', toolCallId: 'call-todo', name: 'TodoList', argumentsPart: JSON.stringify(todoArgs) },
+      durableRecords[4]!,
+      { type: 'tool.call.started', turnId: 1, toolCallId: 'call-todo', name: 'TodoList', args: todoArgs, display: { title: 'Update todos' }, time: 10_045 },
+      { type: 'tool.progress', turnId: 1, toolCallId: 'call-todo', update: { kind: 'status', text: 'saving' } },
+      durableRecords[5]!,
+      { type: 'tool.result', turnId: 1, toolCallId: 'call-todo', output: 'ok', isError: false, time: 10_068 },
+      { type: 'tool.call.delta', turnId: 1, step: 1, stepId: 'step-1', toolCallId: 'call-img', name: 'ReadMediaFile', argumentsPart: '{"path":"a.png"}' },
+      durableRecords[6]!,
+      { type: 'tool.call.started', turnId: 1, toolCallId: 'call-img', name: 'ReadMediaFile', args: { path: 'a.png' }, display: { title: 'Read image' }, time: 10_073 },
+      { type: 'context.append_loop_event', event: { type: 'tool.result', parentUuid: 'call-img-uuid', toolCallId: 'call-img', result: { output: liveOutputWithImage, isError: false } }, time: 10_090 },
+      { type: 'tool.result', turnId: 1, toolCallId: 'call-img', output: liveOutputWithImage, isError: false, time: 10_097 },
+      durableRecords[8]!,
+      {
+        type: 'turn.step.completed',
+        turnId: 1,
+        step: 1,
+        stepId: 'step-1',
+        finishReason: 'end_turn',
+        usage: { inputOther: 10, output: 20, inputCacheRead: 5, inputCacheCreation: 2 },
+      },
+      durableRecords[9]!,
+    ];
+
+    try {
+      const store = service.forSessionLive('s1')!;
+      await service.whenReady('s1');
+      await appendFixtureFile(path, durableRecords.map((record) => JSON.stringify(record)).join('\n') + '\n');
+      for (const event of liveEvents) main.bus.emit(ev(event));
+
+      const residentTurn = store.getAgent('main')?.getTurn('t1');
+      expect(residentTurn).toBeDefined();
+      expect(residentTurn!.steps[0]?.providerResponseId).toBe('msg_provider_001');
+      const todoFrame = residentTurn!.steps[0]?.frames.find((frame) => frame.kind === 'tool' && frame.toolCallId === 'call-todo');
+      expect(todoFrame?.kind === 'tool' && todoFrame.todoId).toBe('todo');
+      expect(todoFrame?.kind === 'tool' && todoFrame.inputText).toBe(JSON.stringify(todoArgs));
+
+      const proof = await navigation.prepareResidentProof('s1', 'main', new AbortController().signal);
+      expect(proof).toBeDefined();
+      const ok = await proof!.prove(residentTurn!, new AbortController().signal);
+      expect(ok.status).toBe('found');
+
+      const tamperedText: TranscriptTurn = {
+        ...residentTurn!,
+        steps: residentTurn!.steps.map((step) => ({
+          ...step,
+          frames: step.frames.map((frame) => frame.kind === 'text' ? { ...frame, text: 'tampered text' } : frame),
+        })),
+      };
+      expect((await proof!.prove(tamperedText, new AbortController().signal)).status).toBe('mismatch');
+
+      const tamperedToolOutput: TranscriptTurn = {
+        ...residentTurn!,
+        steps: residentTurn!.steps.map((step) => ({
+          ...step,
+          frames: step.frames.map((frame) =>
+            frame.kind === 'tool' && frame.toolCallId === 'call-todo' ? { ...frame, output: 'tampered' } : frame),
+        })),
+      };
+      expect((await proof!.prove(tamperedToolOutput, new AbortController().signal)).status).toBe('mismatch');
+
+      const tamperedMedia: TranscriptTurn = {
+        ...residentTurn!,
+        steps: residentTurn!.steps.map((step) => ({
+          ...step,
+          frames: step.frames.map((frame) =>
+            frame.kind === 'tool' && frame.toolCallId === 'call-img'
+              ? { ...frame, output: [{ type: 'image_url', imageUrl: { url: `data:image/png;base64,${Buffer.from('different-bytes').toString('base64')}` } }] }
+              : frame),
+        })),
+      };
+      expect((await proof!.prove(tamperedMedia, new AbortController().signal)).status).toBe('mismatch');
+
+      const missingFrame: TranscriptTurn = {
+        ...residentTurn!,
+        steps: residentTurn!.steps.map((step) => ({ ...step, frames: step.frames.slice(0, -1) })),
+      };
+      expect((await proof!.prove(missingFrame, new AbortController().signal)).status).toBe('mismatch');
+
+      const stillRunning: TranscriptTurn = { ...residentTurn!, state: 'running' };
+      expect((await proof!.prove(stillRunning, new AbortController().signal)).status).toBe('mismatch');
+
+      releaseFlush();
+      await vi.waitFor(() => expect(store.getAgent('main')?.getTurn('t1')).toBeUndefined(), { timeout: 15_000 });
+      expect(warn).not.toHaveBeenCalledWith(expect.objectContaining({ mismatch: expect.any(Number) }), 'transcript: retaining turns without matching bounded durable proof');
+    } finally {
+      releaseFlush();
+      service.dispose();
+      await database.close();
+      await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    }
+  }, 30_000);
+
   it('continues a live preview from its resident turn when durable history has not proven it', async () => {
     const home = await seedWireHome(undefined, true);
     const path = join(home, 'sessions/ws/s1/agents/main/wire.jsonl');

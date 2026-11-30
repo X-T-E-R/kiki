@@ -11,8 +11,11 @@ import type { IAuthTokenService } from '../src/services/auth/authTokenService';
 
 import { OfficePreviewCleanupError } from '../src/services/documentPreview/officeCliPreview';
 import {
+  DEFAULT_DOCUMENT_PREVIEW_ASSET_BYTE_BUDGET,
   DocumentPreviewDependencyError,
   DocumentPreviewService,
+  SHARED_CAGE_DOCUMENT_PREVIEW_ASSET_BYTE_BUDGET,
+  defaultDocumentPreviewAssetByteBudget,
   type DocumentPreviewFile,
 } from '../src/services/documentPreview/documentPreviewService';
 
@@ -200,5 +203,15 @@ describe('document preview host path authority', () => {
       expect(disposeSession).toHaveBeenCalledTimes(1);
       expect(disposeRuntime).toHaveBeenCalledTimes(1);
     } finally { await app.close(); }
+  });
+
+  it('scales default document preview asset byte budget by pointer-cage mode while honoring explicit options', () => {
+    expect(defaultDocumentPreviewAssetByteBudget(true)).toBe(32 * 1024 * 1024);
+    expect(defaultDocumentPreviewAssetByteBudget(true)).toBe(SHARED_CAGE_DOCUMENT_PREVIEW_ASSET_BYTE_BUDGET);
+    expect(defaultDocumentPreviewAssetByteBudget(false)).toBe(128 * 1024 * 1024);
+    expect(defaultDocumentPreviewAssetByteBudget(false)).toBe(DEFAULT_DOCUMENT_PREVIEW_ASSET_BYTE_BUDGET);
+
+    const explicit = new DocumentPreviewService({ assetByteBudget: 5 * 1024 * 1024 });
+    expect((explicit as unknown as { assetByteBudget: number }).assetByteBudget).toBe(5 * 1024 * 1024);
   });
 });

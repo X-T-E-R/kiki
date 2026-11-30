@@ -1,8 +1,9 @@
+import { createHash } from 'node:crypto';
 import { open, stat, type FileHandle } from 'node:fs/promises';
 
 import { openLogicalWire, readLogicalInto, type LogicalWire } from './logicalWireRead';
 
-import { AgentTranscriptDraft, TranscriptFactReducer, TranscriptWireAdapter, transcriptResidentValueEquals,
+import { AgentTranscriptDraft, TranscriptFactReducer, TranscriptWireAdapter, parseMediaBlobRef, transcriptResidentTurnEquals,
   type AgentTranscriptSnapshot, type ContentSource, type ToolCallFrame, type TranscriptFrame, type TranscriptTurn } from '@kiki/transcript';
 import { HistoryResidentProof } from './historyResidentProof';
 import type { HistoryCanonicalSpan, HistoryNavManifest, HistoryNavigationDb, LazyHistoryNavigationDb } from './historyNavigationDb';
@@ -20,6 +21,17 @@ async function readAddressedBytes(
 ): Promise<number> {
   if (logical !== undefined) return readLogicalInto(logical, buffer, offset, length, position);
   return (await handle!.read(buffer, offset, length, position)).bytesRead;
+}
+
+const DATA_URI_BASE64_RE = /^data:([^;]+);base64,/;
+
+function matchesDehydratedMediaUrl(residentUrl: string, durableUrl: string): boolean {
+  const match = DATA_URI_BASE64_RE.exec(residentUrl);
+  if (match === null) return false;
+  const parsed = parseMediaBlobRef(durableUrl);
+  if (parsed?.kind !== 'mime' || parsed.mime !== match[1]) return false;
+  const decoded = Buffer.from(residentUrl.slice(match[0].length), 'base64');
+  return createHash('sha256').update(decoded).digest('hex') === parsed.hash;
 }
 
 const CACHE_BYTES = 4 << 20;
@@ -565,9 +577,11 @@ export class HistoryCanonicalReader {
     }
     await validate();
     const snapshot = replay.snapshot();
-    const turn = snapshot.items.find(item => item.kind === 'turn' && item.turnId === resident.turnId);
+    const turn = snapshot.items.find(
+      (item): item is TranscriptTurn => item.kind === 'turn' && item.turnId === resident.turnId,
+    );
     if (turn === undefined) return fail('not_found');
-    if (resident.state === 'running' || !transcriptResidentValueEquals(resident, turn)) return fail('mismatch');
+    if (resident.state === 'running' || !transcriptResidentTurnEquals(resident, turn, { matchesOffloadedMediaUrl: matchesDehydratedMediaUrl })) return fail('mismatch');
     this.residentFailures.delete(resident);
     return { status: 'found', snapshot: { ...snapshot, items: [resident] } };
   }

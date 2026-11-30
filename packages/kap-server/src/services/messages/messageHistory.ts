@@ -27,6 +27,7 @@ import {
 } from '@kiki/agent-core-v2';
 import type { ContentPart } from '@kiki/agent-core-v2/kosong/contract/message';
 import { MISSING_MEDIA_PLACEHOLDER } from '@kiki/agent-core-v2/agent/blob/agentBlobService';
+import { isSharedPointerCage } from '@kiki/agent-core-v2/_base/node/resourceDefaults';
 import { logicalByteSize, readLogicalBytes } from '@kiki/agent-core-v2/persistence/coldSegmentLog';
 import { readWireContextProjection } from '@kiki/agent-core-v2/persistence/wireContextRead';
 import { agentScopeOf, sessionScopeOf, workspacePersistenceScope } from '@kiki/agent-core-v2/workspace/sessionLifecycle/internal/addressing';
@@ -39,7 +40,14 @@ const DEFAULT_PAGE_SIZE = 50;
 const MAX_PAGE_SIZE = 100;
 const MESSAGE_HISTORY_CACHE_CAPACITY = 128;
 export const MESSAGE_HISTORY_CACHE_MAX_ENTRY_BYTES = 2 << 20;
-export const MESSAGE_HISTORY_CACHE_MAX_TOTAL_BYTES = 64 << 20;
+export const SHARED_CAGE_MESSAGE_HISTORY_CACHE_MAX_TOTAL_BYTES = 16 << 20;
+export const DEFAULT_MESSAGE_HISTORY_CACHE_MAX_TOTAL_BYTES = 64 << 20;
+
+export function defaultMessageHistoryCacheMaxTotalBytes(sharedCage: boolean = isSharedPointerCage()): number {
+  return sharedCage ? SHARED_CAGE_MESSAGE_HISTORY_CACHE_MAX_TOTAL_BYTES : DEFAULT_MESSAGE_HISTORY_CACHE_MAX_TOTAL_BYTES;
+}
+
+export const MESSAGE_HISTORY_CACHE_MAX_TOTAL_BYTES = defaultMessageHistoryCacheMaxTotalBytes();
 export const MESSAGE_HISTORY_SPILL_MAX_BYTES = 4 << 20;
 const MESSAGE_HISTORY_ESTIMATE_MESSAGE_OVERHEAD_BYTES = 256;
 const MESSAGE_HISTORY_ESTIMATE_PART_OVERHEAD_BYTES = 32;

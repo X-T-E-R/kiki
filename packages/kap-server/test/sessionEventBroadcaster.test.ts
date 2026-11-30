@@ -62,7 +62,10 @@ import { createAsyncApiDocument, agentStatusUpdatedEventSchema, turnEndedEventSc
 import {
   type BroadcastDelivery,
   type BroadcastTarget,
+  DEFAULT_MAX_TOTAL_TAIL_BYTES,
+  SHARED_CAGE_MAX_TOTAL_TAIL_BYTES,
   SessionEventBroadcaster,
+  defaultMaxTotalTailBytes,
 } from '../src/transport/ws/v1/sessionEventBroadcaster';
 import type { EventEnvelope } from '../src/transport/ws/v1/sessionEventJournal';
 import {
@@ -3673,7 +3676,7 @@ describe('SessionEventBroadcaster', () => {
       const ids = transcriptEnvelopes(view.envelopes)
         .filter((e) => e.type === 'transcript.reset')
         .map((e) => (e.payload as { agent_id: string }).agent_id)
-        .sort();
+        .toSorted();
       expect(ids).toEqual(['main']);
       expect(backfillSpy.mock.calls.map((call) => call[1])).toEqual(['main']);
     });
@@ -3833,7 +3836,7 @@ describe('SessionEventBroadcaster', () => {
           expect(frames.every((frame) => (frame.payload as { agent_id: string }).agent_id === fast.id)).toBe(true);
         } else {
           expect(frames.filter((frame) => frame.type === 'transcript.reset').map((frame) =>
-            (frame.payload as { agent_id: string }).agent_id).sort()).toEqual(['main', 'visible-child']);
+            (frame.payload as { agent_id: string }).agent_id).toSorted()).toEqual(['main', 'visible-child']);
           expect(frames.some((frame) => frame.type === 'transcript.ops' && (frame.payload as OpsPayload).agent_id === fast.id)).toBe(true);
           const blockedReset = frames.find((frame) => frame.type === 'transcript.reset' && (frame.payload as { agent_id: string }).agent_id === blockedAgent)!.payload as import('@kiki/transcript').TranscriptResetEvent;
           expect(blockedReset.snapshot.items.filter((item) => item.kind === 'turn').map((item) => item.prompt)).toEqual(persistedPrompts[blockedAgent]);
@@ -3910,9 +3913,9 @@ describe('SessionEventBroadcaster', () => {
       const ids = transcriptEnvelopes(view.envelopes)
         .filter((e) => e.type === 'transcript.reset')
         .map((e) => (e.payload as { agent_id: string }).agent_id)
-        .sort();
+        .toSorted();
       expect(ids).toEqual(['main', 'sub-1']);
-      expect(backfillSpy.mock.calls.map((call) => call[1]).sort()).toEqual(['main', 'sub-1']);
+      expect(backfillSpy.mock.calls.map((call) => call[1]).toSorted()).toEqual(['main', 'sub-1']);
     });
 
     it('sends no resets when the target downgrades while the seed is in flight', async () => {
@@ -5376,6 +5379,54 @@ describe('SessionEventBroadcaster', () => {
         expect(buffered.resyncRequired).toBe('journal_gap');
       } finally {
         bc.removeGlobalRawTarget(target);
+      }
+    });
+
+    it('bounds default total tail budget by pointer-cage mode and evicts oldest/inactive session tails across sessions', async () => {
+      expect(defaultMaxTotalTailBytes(true)).toBe(32 * 1024 * 1024);
+      expect(defaultMaxTotalTailBytes(true)).toBe(SHARED_CAGE_MAX_TOTAL_TAIL_BYTES);
+      expect(defaultMaxTotalTailBytes(false)).toBe(96 * 1024 * 1024);
+      expect(defaultMaxTotalTailBytes(false)).toBe(DEFAULT_MAX_TOTAL_TAIL_BYTES);
+
+      const boundedEventsDir = await mkdtemp(join(tmpdir(), 'kap-bc-global-tail-'));
+      const boundedBc = new SessionEventBroadcaster({
+        eventsDir: boundedEventsDir,
+        core: makeCore(sessions, eventBus),
+        maxTotalTailBytes: 1200,
+      });
+      try {
+        const lc1 = new FakeLifecycle();
+        const main1 = lc1.addAgent('main');
+        const lc2 = new FakeLifecycle();
+        const main2 = lc2.addAgent('main');
+        const lc3 = new FakeLifecycle();
+        const main3 = lc3.addAgent('main');
+        sessions.set('s-tail-1', lc1);
+        sessions.set('s-tail-2', lc2);
+        sessions.set('s-tail-3', lc3);
+
+        const t1 = collectingTarget();
+        const t2 = collectingTarget();
+        const t3 = collectingTarget();
+        await boundedBc.subscribe('s-tail-1', t1.target);
+        await boundedBc.subscribe('s-tail-2', t2.target);
+        await boundedBc.subscribe('s-tail-3', t3.target);
+        boundedBc.unsubscribe('s-tail-1', t1.target);
+
+        main1.bus.emit(agentEvent('turn.started', { turnId: 1, origin: { kind: 'user' }, prompt: 'A'.repeat(400) }));
+        main2.bus.emit(agentEvent('turn.started', { turnId: 1, origin: { kind: 'user' }, prompt: 'B'.repeat(400) }));
+        await boundedBc.flushSessionJournal('s-tail-1');
+        await boundedBc.flushSessionJournal('s-tail-2');
+
+        main3.bus.emit(agentEvent('turn.started', { turnId: 1, origin: { kind: 'user' }, prompt: 'C'.repeat(600) }));
+        await boundedBc.flushSessionJournal('s-tail-3');
+
+        expect(boundedBc.getTotalTailBytes()).toBeLessThanOrEqual(1200);
+        expect(boundedBc.getSessionJournalMetrics('s-tail-1')?.tailCount ?? 0).toBe(0);
+        expect(boundedBc.getSessionJournalMetrics('s-tail-3')?.tailCount ?? 0).toBeGreaterThan(0);
+      } finally {
+        await boundedBc.close();
+        await rm(boundedEventsDir, { recursive: true, force: true, maxRetries: 5 });
       }
     });
   });

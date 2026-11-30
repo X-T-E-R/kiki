@@ -25,6 +25,8 @@ export interface HostFsWatchOptions {
   readonly recursive?: boolean;
   readonly ignored?: HostFsWatchIgnore;
   readonly signal?: boolean;
+  /** When paired with `signal: true`, emit each non-ignored native event's resolved path (with `kind: 'directory'`) instead of coalescing to the watch root. */
+  readonly emitChangedPath?: boolean;
 }
 
 export interface IHostFsWatchHandle extends IDisposable {
