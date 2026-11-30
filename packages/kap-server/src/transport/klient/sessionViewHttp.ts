@@ -347,7 +347,9 @@ export class SessionViewHttpConnection {
       }
     }
     await timeSessionViewPhase('attach_drain', fields, () => target.drain(), timing);
-    await timeSessionViewPhase('attach_seed', fields, () => broadcaster.flushTranscriptSeed(fields.sessionId, target), timing);
+    if (upgrading || replay.resyncRequired === false) {
+      await timeSessionViewPhase('attach_seed', fields, () => broadcaster.flushTranscriptSeed(fields.sessionId, target), timing);
+    }
     if (this.closed || this.detached.has(id) || this.frames.get(id) !== frame) {
       broadcaster.unsubscribe(frame.sessionId, target);
       if (this.views.get(id) === view) this.views.delete(id);

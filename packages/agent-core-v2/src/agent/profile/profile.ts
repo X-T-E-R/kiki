@@ -346,6 +346,10 @@ export interface IAgentProfileService {
     readonly callerConstraints?: readonly (BindingConstraintInput | SpawnConstraints)[];
   }): Promise<PreparedModelSwitchBinding>;
   syncBindingMetadata(): Promise<void>;
+  runWithBindingMetadataMerge?(
+    merge: (current: import('#/session/sessionMetadata/sessionMetadata').AgentMeta) => Partial<import('#/session/sessionMetadata/sessionMetadata').AgentMeta>,
+    run: () => Promise<void>,
+  ): Promise<{ readonly synced: boolean; readonly found: boolean }>;
   publishBindingAdvisories(): void;
   republishStatus(): void;
   inspectToolPolicy(): Promise<ProfileToolPolicyStatus>;

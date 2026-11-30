@@ -835,4 +835,54 @@ describe('in-place cross-space DirtyGuard cancellation and non-desktop direct sc
     // Children stay mounted (no blank screen).
     expect(container.querySelector('[data-buffer]')).not.toBeNull();
   });
+
+  it('keeps live same-space notification navigation silent without NavScopeRecovery overlay or redundant meta and passes verifiedSession', async () => {
+    const router = await mount('/s/shared');
+    requests.length = 0;
+
+    let releaseSession!: () => void;
+    entityDelays.set(
+      `${endpoints.a}/api/sessions/notify-target`,
+      new Promise<void>((resolve) => { releaseSession = resolve; }),
+    );
+
+    const navPromise = requestScopeNavigation({
+      homeId: 'home-a',
+      scopeId: 'local',
+      route: '/s/notify-target',
+    });
+    await flush();
+
+    // Live same-space navigation must not flash NavScopeRecovery or mark the app inert.
+    expect(recovery?.state.phase).toBe('idle');
+    expect(container.querySelector('[data-nav-scope-recovery]')).toBeNull();
+    expect(container.querySelector('[inert]')).toBeNull();
+    // Redundant /api/meta round-trip is skipped when serverHomeId is already verified.
+    expect(requests.filter((url) => url.endsWith('/api/meta'))).toHaveLength(0);
+
+    await act(async () => { releaseSession(); });
+    await navPromise;
+    await flush();
+
+    expect(router.state.location.pathname).toBe('/s/notify-target');
+    expect((router.state.location.state as { kikiNav?: { verifiedSession?: unknown } } | null)?.kikiNav?.verifiedSession).toEqual({
+      id: 'notify-target',
+      scopeId: 'local',
+    });
+
+    // Failures still publish recovery UI even for same-space navigation.
+    entityFailures.set(
+      `${endpoints.a}/api/sessions/missing-notify`,
+      new ApiError({ code: API_CODES.SESSION_NOT_FOUND, msg: 'session missing-notify does not exist', data: null }),
+    );
+    await expect(
+      requestScopeNavigation({
+        homeId: 'home-a',
+        scopeId: 'local',
+        route: '/s/missing-notify',
+      }),
+    ).rejects.toThrow();
+    await flush();
+    expect(recovery?.state).toMatchObject({ phase: 'failed', reason: 'target-missing' });
+  });
 });

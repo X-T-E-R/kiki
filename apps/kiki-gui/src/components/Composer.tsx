@@ -211,6 +211,7 @@ if (import.meta.env.MODE === 'test') {
     MentionMenuBody.preload(),
     ExternalModelChoice.preload(),
     ModelChip.preload(),
+    import('./ModelPicker').catch(() => undefined),
     ComposerWorkingLine.preload(),
   ]);
 }

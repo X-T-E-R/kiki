@@ -15,6 +15,9 @@ import { useConnection, useOptionalControllerRegistry } from '../state/connectio
 
 /** Re-read an absence before trusting it: one index miss during a resume is not a deletion. */
 export const SESSION_ABSENCE_RECHECK_DELAYS_MS = [250, 750] as const;
+const VERIFIED_NAV_STALE_MS = 5_000;
+const CONSUMED_VERIFIED_VISITS_MAX = 64;
+const consumedVerifiedVisits = new Set<string>();
 
 /** A loaded roster row is independent evidence that the id is not a deletion event. */
 export function sessionListedInCache(queryClient: QueryClient, sessionId: string): boolean {
@@ -72,9 +75,17 @@ export function SpaceViewState({ children }: { readonly children: ReactNode }) {
   if (mountedAt.current.key !== targetKey) mountedAt.current = { key: targetKey, at: Date.now() };
   const createdSession = (location.state as { createdSession?: { id?: string; scopeId?: string } } | null)?.createdSession;
   const createdHere = sessionId !== undefined && createdSession?.id === sessionId && createdSession.scopeId === scopeId;
+  const kikiNav = (location.state as {
+    kikiNav?: { visitId?: string; verifiedSession?: { id?: string; scopeId?: string } };
+  } | null)?.kikiNav;
+  const verifiedVisitId = typeof kikiNav?.visitId === 'string' && kikiNav.visitId !== '' ? kikiNav.visitId : undefined;
+  const verifiedSession = kikiNav?.verifiedSession;
+  const verifiedHere = sessionId !== undefined && verifiedSession?.id === sessionId && verifiedSession.scopeId === scopeId &&
+    (verifiedVisitId === undefined || !consumedVerifiedVisits.has(verifiedVisitId));
   const target = useQuery({
     queryKey,
     enabled: targetId !== undefined,
+    staleTime: verifiedHere ? VERIFIED_NAV_STALE_MS : 0,
     retry: false,
     queryFn: async () => {
       if (sessionId !== undefined) {
@@ -123,7 +134,7 @@ export function SpaceViewState({ children }: { readonly children: ReactNode }) {
   }, [client, registry, sessionId]);
   // Only this visit's creation result, a retained controller, or an already admitted target can keep
   // its controller mounted during revalidation; an old cache entry cannot.
-  const confirmed = (target.data === true && (createdHere ||
+  const confirmed = (target.data === true && (createdHere || verifiedHere ||
     (admittedTarget.current?.queryClient === queryClient && admittedTarget.current.key === targetKey))) || hasRetainedController;
   // A cached result is not a read: an old negative must be re-read before the route can leave,
   // and an old positive must be re-read before the controller may mount.
@@ -142,6 +153,18 @@ export function SpaceViewState({ children }: { readonly children: ReactNode }) {
     delete nextState['createdSession'];
     void navigate(route, { replace: true, state: nextState });
   }, [queryClient, targetKey, checking, target.data, createdHere, missing, location.state, navigate, route]);
+
+  useEffect(() => {
+    if (!verifiedHere || verifiedVisitId === undefined) return;
+    return () => {
+      consumedVerifiedVisits.add(verifiedVisitId);
+      while (consumedVerifiedVisits.size > CONSUMED_VERIFIED_VISITS_MAX) {
+        const oldest = consumedVerifiedVisits.values().next().value;
+        if (oldest === undefined) break;
+        consumedVerifiedVisits.delete(oldest);
+      }
+    };
+  }, [verifiedHere, verifiedVisitId]);
 
   useEffect(() => {
     if (missing && sessionId !== undefined && readLastSessionId() === sessionId) writeLastSessionId(undefined);

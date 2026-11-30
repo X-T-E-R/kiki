@@ -4400,3 +4400,109 @@ it('does not render duplicate user bubbles when WS delivers an attachment send b
   await settle();
   expect(timeline.querySelectorAll('[data-timeline-user="inspect screenshot"]')).toHaveLength(1);
 });
+
+it('useModelSwitchFlow exposes optimistic pendingSetting during direct switches, skips redundant refresh on completed idle switches, and rolls back on failure', async () => {
+  const refresh = vi.fn();
+  const switchesHandle = {
+    switches: [] as readonly QueuedModelSwitch[],
+    active: undefined,
+    setting: undefined,
+    dependency: undefined,
+    loading: false,
+    error: undefined,
+    refresh,
+  };
+  let resolveSwitch!: (receipt: {
+    operationId: string;
+    agentId: string;
+    state: 'completed' | 'failed';
+    mode: 'direct';
+    fromModel: string;
+    toModel: string;
+  }) => void;
+  let rejectSwitch!: (error: Error) => void;
+  const switchClient: ModelSwitchFlowClient = {
+    switchAgentModel: vi.fn().mockImplementation(
+      () => new Promise((resolve, reject) => {
+        resolveSwitch = resolve;
+        rejectSwitch = reject;
+      }),
+    ),
+    updateAgentModelSwitch: vi.fn(),
+    cancelAgentModelSwitch: vi.fn(),
+    recoverAgentModelSwitch: vi.fn(),
+    getConfig: vi.fn().mockResolvedValue({}),
+    patchConfig: vi.fn().mockResolvedValue({}),
+  };
+
+  let flow!: UseModelSwitchFlowResult;
+  function Probe({ model, thinking }: { model: string; thinking: string | undefined }) {
+    flow = useModelSwitchFlow({
+      client: switchClient,
+      sessionId: 'session-opt',
+      agentId: 'main',
+      catalogItems: MODEL_SWITCH_CATALOG,
+      currentModel: model,
+      carriedThinking: thinking,
+      switches: switchesHandle,
+      rawConfigModelSwitch: { default_mode: 'direct', confirm: false, rules: [] },
+    });
+    return null;
+  }
+
+  await act(async () => root.render(
+    <QueryClientProvider client={queries}>
+      <I18nProvider>
+        <Probe model="fixture/kiki-pro" thinking="medium" />
+      </I18nProvider>
+    </QueryClientProvider>,
+  ));
+  await settle();
+  expect(flow.pendingSetting).toBeUndefined();
+
+  let pendingPromise!: Promise<boolean>;
+  await act(async () => {
+    pendingPromise = flow.applyEffortSetting('fixture/kiki-pro', 'high');
+  });
+  expect(flow.pendingSetting).toEqual({ model: 'fixture/kiki-pro', thinking: 'high' });
+
+  await act(async () => {
+    resolveSwitch({
+      operationId: 'op-done',
+      agentId: 'main',
+      state: 'completed',
+      mode: 'direct',
+      fromModel: 'fixture/kiki-pro',
+      toModel: 'fixture/kiki-pro',
+    });
+    expect(await pendingPromise).toBe(true);
+  });
+  expect(refresh).not.toHaveBeenCalled();
+
+  await act(async () => root.render(
+    <QueryClientProvider client={queries}>
+      <I18nProvider>
+        <Probe model="fixture/kiki-pro" thinking="high" />
+      </I18nProvider>
+    </QueryClientProvider>,
+  ));
+  await settle();
+  expect(flow.pendingSetting).toBeUndefined();
+
+  harness.pushToast.mockClear();
+  let failedPromise!: Promise<boolean>;
+  await act(async () => {
+    failedPromise = flow.applyEffortSetting('fixture/kiki-pro', 'low');
+  });
+  expect(flow.pendingSetting).toEqual({ model: 'fixture/kiki-pro', thinking: 'low' });
+
+  await act(async () => {
+    rejectSwitch(new Error('backend offline'));
+    expect(await failedPromise).toBe(false);
+  });
+  expect(flow.pendingSetting).toBeUndefined();
+  expect(harness.pushToast).toHaveBeenCalledWith({
+    tone: 'error',
+    text: translate('en', 'subagent.effortChangeFailed', { detail: 'backend offline' }),
+  });
+});

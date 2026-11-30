@@ -30,7 +30,7 @@ import { planKey } from '#/features/plan/planOps';
 import { IAgentMemorySnapshot, memoryEntryReference } from '#/app/memory/memorySnapshot';
 import { readTodoState, todoKey } from '#/session/todo/todoOps';
 import { ISessionContext } from '#/session/sessionContext/sessionContext';
-import { ISessionMetadata } from '#/session/sessionMetadata/sessionMetadata';
+import { ISessionMetadata, type AgentMeta } from '#/session/sessionMetadata/sessionMetadata';
 import { directChildAgents } from '#/session/agentCollaboration/directChildren';
 import { ErrorCodes, Error2, isError2 } from '#/errors';
 import { IAgentModelSwitchService, type ModelSwitchInput, type ModelSwitchExecuteOptions, type ModelSwitchReceipt } from './modelSwitch';
@@ -221,9 +221,28 @@ export class AgentModelSwitchService extends Disposable implements IAgentModelSw
       await this.dispatcher.flush();
       const completed = this.states.get(modelSwitchCompletionsKey).get(active.input.operationId);
       if (completed === undefined) throw new Error2(ErrorCodes.STORAGE_DECODE_FAILED, 'Model switch completion is unavailable; restore the agent journal before continuing.');
-      if (active.binding !== undefined) await active.binding.syncMetadata();
-      else await this.profile.syncBindingMetadata();
-      await this.syncMetadata();
+      const contextTokens = this.tokens.get().size;
+      const epoch = this.states.get(contextWindowEpochKey);
+      const merge = (current: AgentMeta): Partial<AgentMeta> => ({
+        contextTokens,
+        labels: { ...current.labels, contextWindowEpoch: String(epoch) },
+      });
+      if (typeof this.profile.runWithBindingMetadataMerge === 'function') {
+        const outcome = await this.profile.runWithBindingMetadataMerge(merge, () =>
+          active.binding !== undefined ? active.binding.syncMetadata() : this.profile.syncBindingMetadata(),
+        );
+        if (outcome.synced) {
+          if (!outcome.found) {
+            throw new ModelSwitchMetadataMissingError('The model switch is committed, but the agent metadata entry is missing. Restore the agent through its lifecycle before retrying this operation; a closed agent must not continue.');
+          }
+        } else {
+          await this.syncMetadata();
+        }
+      } else {
+        if (active.binding !== undefined) await active.binding.syncMetadata();
+        else await this.profile.syncBindingMetadata();
+        await this.syncMetadata();
+      }
       if (!active.confirmed) {
         this.requester.invalidatePromptSnapshots();
         if (active.event?.context !== undefined) await this.dispatcher.dispatch(new ContextSpliced({ start: 0,

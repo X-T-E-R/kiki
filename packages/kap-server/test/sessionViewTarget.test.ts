@@ -905,6 +905,46 @@ describe('SessionViewTarget', () => {
       timing.unsubscribe(collect);
     }
   });
+
+  it('skips flushTranscriptSeed when non-upgrading attach returns resyncRequired', async () => {
+    const broadcaster = {
+      subscribe: vi.fn(async () => true),
+      unsubscribe: vi.fn(),
+      getCursor: vi.fn(async () => ({ seq: 40, epoch: 'epoch-2' })),
+      getBufferedSince: vi.fn(async () => ({ events: [], resyncRequired: 'journal_gap' as const, currentSeq: 40, epoch: 'epoch-2' })),
+      flushTranscriptSeed: vi.fn(async () => {}),
+    };
+    const send = vi.fn();
+    const errors = vi.fn();
+    const connection = new SessionViewHttpConnection(
+      broadcaster as unknown as SessionEventBroadcaster,
+      send,
+      errors,
+      { core: { accessor: { get: () => ({ get: () => ({}) }) } } as never },
+    );
+    try {
+      connection.receive({
+        type: 'view_attach',
+        id: 'v-stale',
+        sessionId: 's1',
+        data: {
+          generation: 1,
+          transcript_coverage_version: TRANSCRIPT_COVERAGE_VERSION,
+          input: { sessionCursor: { seq: 10, epoch: 'epoch-1' }, transcriptGrades: { main: 'delta' } },
+        },
+      });
+      await vi.waitFor(() =>
+        expect(send).toHaveBeenCalledWith(expect.objectContaining({
+          id: 'v-stale',
+          data: expect.objectContaining({ type: 'resyncRequired', reason: 'journal_gap' }),
+        })),
+      );
+      expect(broadcaster.flushTranscriptSeed).not.toHaveBeenCalled();
+      expect(errors).not.toHaveBeenCalled();
+    } finally {
+      connection.dispose();
+    }
+  });
 });
 
 it.each(['journal_gap', 'future_reason'])('blocks coverage acknowledgement after %s and recovers on a new generation', (reason) => {

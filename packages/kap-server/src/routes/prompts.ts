@@ -477,12 +477,16 @@ export function registerPromptsRoutes(app: PromptRouteHost, core: Scope, transcr
       throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `session ${session_id} does not exist`);
     }
     const workspaceId = live?.accessor.get(ISessionContext).workspaceId ?? summary!.workspaceId;
-    const metadata = live !== undefined
-      ? await live.accessor.get(ISessionMetadata).read()
-      : await readColdSessionMeta(core, workspaceId, session_id);
-    if (!/^[a-zA-Z0-9_-]+$/.test(agent_id) ||
-      (agent_id !== MAIN_AGENT_ID && !Object.hasOwn(metadata?.agents ?? {}, agent_id))) {
+    if (!/^[a-zA-Z0-9_-]+$/.test(agent_id)) {
       throw new Error2(ErrorCodes.AGENT_NOT_FOUND, `agent ${agent_id} does not exist`);
+    }
+    if (agent_id !== MAIN_AGENT_ID) {
+      const metadata = live !== undefined
+        ? await live.accessor.get(ISessionMetadata).read()
+        : await readColdSessionMeta(core, workspaceId, session_id);
+      if (!Object.hasOwn(metadata?.agents ?? {}, agent_id)) {
+        throw new Error2(ErrorCodes.AGENT_NOT_FOUND, `agent ${agent_id} does not exist`);
+      }
     }
     let cpuWorkers: ICpuWorkerService | undefined;
     try { cpuWorkers = core.accessor.get(ICpuWorkerService); } catch { cpuWorkers = undefined; }

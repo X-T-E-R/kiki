@@ -37,6 +37,7 @@ export function NavScopeBoundary({ children }: { readonly children: ReactNode })
   const location = useLocation();
   const rawNavigate = useNavigate();
   const action = useNavigationType();
+  const queryClient = useContext(QueryClientContext);
   // `spaceKey` is the same home id as the boot-resolved space for a local space,
   // and the connection discriminator (`remote:<connectionId>`) for a remote one:
   // a remote space is not a local home, so it must never be asked of activeSpace().
@@ -45,10 +46,18 @@ export function NavScopeBoundary({ children }: { readonly children: ReactNode })
     scopeId: connection.scopeId, serverHomeId: connection.meta.server_home_id, connectionRef: connection.connectionRef,
   }), [connection.spaceKey, connection.scopeId, connection.meta.server_home_id, connection.connectionRef]);
   const [state, setState] = useState<ScopeRestoreState>({ phase: 'idle' });
+  const statePhaseRef = useRef(state.phase);
+  statePhaseRef.current = state.phase;
   const tokenRef = useRef<string | undefined>(undefined);
   const acceptedRef = useRef<ScopeDestination | null>(null);
+  const verifiedSessionRef = useRef<{ readonly id: string; readonly scopeId: string } | undefined>(undefined);
   const inPlaceHandoffRef = useRef(false);
-  const explicitRef = useRef<{ target: ScopeDestination; visitId: string; redirect?: NavigationRedirect } | null>(null);
+  const explicitRef = useRef<{
+    target: ScopeDestination;
+    visitId: string;
+    redirect?: NavigationRedirect;
+    verifiedSession?: { readonly id: string; readonly scopeId: string };
+  } | null>(null);
   const retryRef = useRef<(() => void) | null>(null);
   const bootAttemptRef = useRef<AbortController | null>(null);
   const verifiedBootRef = useRef<string | null>(null);
@@ -69,7 +78,16 @@ export function NavScopeBoundary({ children }: { readonly children: ReactNode })
       if (explicit.redirect !== undefined) {
         if (typeof explicit.redirect.target === 'number') { if (explicit.redirect.target !== 0) void rawNavigate(explicit.redirect.target); }
         else void rawNavigate(explicit.redirect.target, explicit.redirect.options);
-      } else void rawNavigate(explicit.target.route, { ...options, state: { kikiNav: { visitId: explicit.visitId, scope: explicit.target.scope } } });
+      } else void rawNavigate(explicit.target.route, {
+        ...options,
+        state: {
+          kikiNav: {
+            visitId: explicit.visitId,
+            scope: explicit.target.scope,
+            ...(explicit.verifiedSession !== undefined ? { verifiedSession: explicit.verifiedSession } : {}),
+          },
+        },
+      });
     } else if (typeof to === 'number') void rawNavigate(to);
     else void rawNavigate(to, options);
   }, [rawNavigate]);
@@ -79,7 +97,17 @@ export function NavScopeBoundary({ children }: { readonly children: ReactNode })
   };
   const preparationTailRef = useRef<Promise<void>>(Promise.resolve());
   const prepare = useCallback(async (next: ScopeDestination, signal: AbortSignal, requestedLocation?: ScopeLocation, inPlace = false): Promise<void | NavigationRedirect> => {
-    const publish = inPlace ? () => {} : setState;
+    const silentPending = !inPlace && requestedLocation === undefined && statePhaseRef.current === 'idle' &&
+      tokenRef.current === undefined && !isCrossScopeNavigation(active, next.scope) &&
+      (next.scope.serverHomeId === undefined || next.scope.serverHomeId === active.serverHomeId);
+    const publish = inPlace
+      ? () => {}
+      : silentPending
+        ? (nextState: ScopeRestoreState) => {
+            if (nextState.phase === 'restoring' || nextState.phase === 'verifying') return;
+            setState(nextState);
+          }
+        : setState;
     const previous = preparationTailRef.current;
     let release!: () => void;
     preparationTailRef.current = new Promise<void>((resolve) => { release = resolve; });
@@ -125,10 +153,20 @@ export function NavScopeBoundary({ children }: { readonly children: ReactNode })
         try {
           assertCurrent();
           acceptedRef.current = { ...candidate, scope: prepared.scope };
+          verifiedSessionRef.current = prepared.validatedSession === undefined
+            ? undefined
+            : { id: prepared.validatedSession.id, scopeId: prepared.scope.scopeId };
           inPlaceHandoffRef.current = inPlace;
           await prepared.commit();
           committed = true;
           assertCurrent();
+          if (prepared.validatedSession !== undefined) {
+            queryClient?.setQueryData(['session', prepared.validatedSession.id], prepared.validatedSession);
+            queryClient?.setQueryData(
+              ['space-view-target', prepared.scope.scopeId, 'session', prepared.validatedSession.id],
+              true,
+            );
+          }
           if (skipped && candidateVisit !== null && source !== null) {
             const delta = getVisitDelta(candidateVisit.visitId, source);
             if (delta === null) throw new DOMException('Navigation changed', 'AbortError');
@@ -138,6 +176,7 @@ export function NavScopeBoundary({ children }: { readonly children: ReactNode })
           return;
         } catch (error) {
           acceptedRef.current = null;
+          verifiedSessionRef.current = undefined;
           inPlaceHandoffRef.current = false;
           await prepared.dispose();
           if (committed) {
@@ -157,7 +196,7 @@ export function NavScopeBoundary({ children }: { readonly children: ReactNode })
         }
       }
     } finally { release(); }
-  }, [connection.scopeAdapter, connection.clearScopeReload, active]);
+  }, [connection.scopeAdapter, connection.clearScopeReload, active, queryClient]);
   const guard = useDirtyGuardState(location, performNavigation, {
     needsPreparation: (next) => {
       const destination = destinationForLocation(next, active);
@@ -272,9 +311,16 @@ export function NavScopeBoundary({ children }: { readonly children: ReactNode })
       initialToken = undefined;
       explicitRef.current = null;
       acceptedRef.current = null;
+      verifiedSessionRef.current = undefined;
       const redirect = await prepare(next, signal, undefined, inPlace);
       signal.throwIfAborted();
-      explicitRef.current = { target: acceptedRef.current ?? next, visitId: createVisitId(), redirect: redirect ?? undefined };
+      explicitRef.current = {
+        target: acceptedRef.current ?? next,
+        visitId: createVisitId(),
+        redirect: redirect ?? undefined,
+        verifiedSession: verifiedSessionRef.current,
+      };
+      verifiedSessionRef.current = undefined;
     };
     if (!inPlace) {
       retryRef.current = () => { void Promise.resolve(guard.value.runAction?.(execute, next.route)).catch(() => {}); };
@@ -325,7 +371,6 @@ export function NavScopeBoundary({ children }: { readonly children: ReactNode })
       void Promise.resolve(guard.confirm()).catch(() => {});
     }
   }, [guard.confirm]);
-  const queryClient = useContext(QueryClientContext);
   // A paired space's pairing record lives on this window's own home — the same
   // control connection the adapter lists it from — never on the paired space.
   const failedPairing = state.phase === 'failed' ? connectionIdOfSpaceKey(state.target.scope.scopeId) : null;

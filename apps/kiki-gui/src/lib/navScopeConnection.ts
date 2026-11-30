@@ -1,9 +1,9 @@
-import { CONNECTION_PROTOCOL, type MetaResponse } from '@kiki/protocol';
+import { CONNECTION_PROTOCOL, type MetaResponse, type Session } from '@kiki/protocol';
 import { RPCError } from '@kiki/klient';
 import type { HostAdapter } from '../host';
 import { writeStoredConfig, type ConnectionSelection } from '../state/connectionConfig';
 import { API_CODES, ApiError, createRemoteSpaceClient, isSessionNotFoundMessage, KikiClient } from './client';
-import { ScopeRestoreError, type ScopeConnectionAdapter, type ScopeRestoreFailure } from './navScope';
+import { ScopeRestoreError, type ScopeConnectionAdapter, type ScopeRestoreFailure, type ScopeRouteValidationResult } from './navScope';
 import type { NavScopeIdentity } from './navHistory';
 import { parseActiveSpacePayload } from './spaceStorage';
 
@@ -117,19 +117,30 @@ export async function validateScopeRoute(
   signal: AbortSignal,
   remote = false,
   authFailure: ScopeRestoreFailure = 'auth-required',
-): Promise<void> {
+): Promise<ScopeRouteValidationResult> {
   signal.throwIfAborted();
   const pathname = new URL(route, 'http://example.test').pathname;
   const sessionId = /^\/s\/([^/]+)/.exec(pathname)?.[1];
   const roomId = /^\/(?:rooms|r)\/([^/]+)$/.exec(pathname)?.[1];
+  let validatedSession: Session | undefined;
   try {
     if (sessionId !== undefined) {
-      await withAbort(client.getSession(decodeURIComponent(sessionId)), signal);
-      signal.throwIfAborted();
+      const decodedSessionId = decodeURIComponent(sessionId);
       const agentId = /^\/s\/[^/]+\/agent\/([^/]+)$/.exec(pathname)?.[1];
-      if (agentId !== undefined && decodeURIComponent(agentId) !== 'main') {
-        const agents = await withAbort(client.klient.session(decodeURIComponent(sessionId)).agents(), signal);
-        if (!Object.hasOwn(agents, decodeURIComponent(agentId))) throw new ScopeRestoreError('target-missing');
+      const decodedAgentId = agentId !== undefined ? decodeURIComponent(agentId) : undefined;
+      if (decodedAgentId !== undefined && decodedAgentId !== 'main') {
+        const [sessionResult, agentsResult] = await Promise.allSettled([
+          withAbort(client.getSession(decodedSessionId), signal),
+          withAbort(client.klient.session(decodedSessionId).agents(), signal),
+        ]);
+        if (sessionResult.status === 'rejected') throw sessionResult.reason;
+        signal.throwIfAborted();
+        if (agentsResult.status === 'rejected') throw agentsResult.reason;
+        validatedSession = sessionResult.value;
+        if (!Object.hasOwn(agentsResult.value, decodedAgentId)) throw new ScopeRestoreError('target-missing');
+      } else {
+        validatedSession = await withAbort(client.getSession(decodedSessionId), signal);
+        signal.throwIfAborted();
       }
     }
     if (roomId !== undefined) {
@@ -150,6 +161,7 @@ export async function validateScopeRoute(
     throw error;
   }
   signal.throwIfAborted();
+  return validatedSession === undefined ? {} : { session: validatedSession };
 }
 
 /** Uses desktop discovery and the existing SSH profile/tunnel identity handshake. */
@@ -162,18 +174,28 @@ export function createScopeConnectionAdapter(options: ScopeConnectionOptions): S
       const remote = scope.scopeId.startsWith('remote:') || scope.homeId.startsWith('remote:');
       if (!crossHome && scope.scopeId === source.scope.scopeId && token === undefined) {
         const fastAuthFailure = authFailureFor(source.selection);
-        let meta: MetaResponse;
-        try { meta = await withAbort(source.client.meta(), signal); }
-        catch (error) {
-          if (remote) throw remoteScopeFailure(error);
-          if ((error instanceof ApiError || error instanceof RPCError) && error.code === API_CODES.UNAUTHORIZED) throw new ScopeRestoreError(fastAuthFailure);
-          throw error;
+        if (scope.connectionRef !== undefined && scope.connectionRef !== source.scope.connectionRef) {
+          throw new ScopeRestoreError('identity-mismatch');
         }
-        signal.throwIfAborted();
-        const expectedHome = scope.serverHomeId ?? source.scope.serverHomeId;
-        if ((expectedHome !== undefined && expectedHome !== meta.server_home_id) ||
-            (scope.connectionRef !== undefined && scope.connectionRef !== source.scope.connectionRef)) throw new ScopeRestoreError('identity-mismatch');
-        return { scope: { ...source.scope, serverHomeId: meta.server_home_id },
+        if (scope.serverHomeId !== undefined && source.scope.serverHomeId !== undefined &&
+            scope.serverHomeId !== source.scope.serverHomeId) {
+          throw new ScopeRestoreError('identity-mismatch');
+        }
+        let resolvedServerHomeId = source.scope.serverHomeId;
+        if (resolvedServerHomeId === undefined) {
+          let meta: MetaResponse;
+          try { meta = await withAbort(source.client.meta(), signal); }
+          catch (error) {
+            if (remote) throw remoteScopeFailure(error);
+            if ((error instanceof ApiError || error instanceof RPCError) && error.code === API_CODES.UNAUTHORIZED) throw new ScopeRestoreError(fastAuthFailure);
+            throw error;
+          }
+          signal.throwIfAborted();
+          const expectedHome = scope.serverHomeId ?? source.scope.serverHomeId;
+          if (expectedHome !== undefined && expectedHome !== meta.server_home_id) throw new ScopeRestoreError('identity-mismatch');
+          resolvedServerHomeId = meta.server_home_id;
+        }
+        return { scope: { ...source.scope, serverHomeId: resolvedServerHomeId },
           validate: (route, nextSignal) => validateScopeRoute(source.client, route, nextSignal, remote, fastAuthFailure),
           commit: () => { signal.throwIfAborted(); }, dispose: () => {} };
       }

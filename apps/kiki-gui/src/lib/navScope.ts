@@ -1,3 +1,4 @@
+import type { Session } from '@kiki/protocol';
 import { clearNavHistory, cloneNavScope, createVisitId, getVisitForLocation, isCrossScopeNavigation, type NavScopeIdentity } from './navHistory';
 import { isSpaceViewRoute } from './spaceViewState';
 
@@ -22,11 +23,17 @@ export type ScopeRestoreState =
 export class ScopeRestoreError extends Error {
   constructor(readonly reason: ScopeRestoreFailure) { super(reason); this.name = 'ScopeRestoreError'; }
 }
+export interface ScopeRouteValidationResult {
+  readonly session?: Session;
+}
 export interface PreparedScope {
   readonly scope: NavScopeIdentity;
-  validate(route: string, signal: AbortSignal): Promise<void>;
+  validate(route: string, signal: AbortSignal): Promise<ScopeRouteValidationResult | void>;
   commit(): void | Promise<void>;
   dispose(): void | Promise<void>;
+}
+export interface PreparedScopeDestination extends PreparedScope {
+  readonly validatedSession?: Session;
 }
 export interface ScopeConnectionAdapter {
   prepare(scope: NavScopeIdentity, signal: AbortSignal, token?: string): Promise<PreparedScope>;
@@ -58,7 +65,7 @@ export async function prepareScopeDestination(
   signal: AbortSignal,
   publish: (state: ScopeRestoreState) => void,
   token?: string,
-): Promise<PreparedScope> {
+): Promise<PreparedScopeDestination> {
   let prepared: PreparedScope | undefined;
   try {
     signal.throwIfAborted();
@@ -68,9 +75,9 @@ export async function prepareScopeDestination(
     signal.throwIfAborted();
     publish({ phase: 'verifying', target });
     if (isCrossScopeNavigation(prepared.scope, target.scope)) throw new ScopeRestoreError('identity-mismatch');
-    await prepared.validate(target.route, signal);
+    const validated = await prepared.validate(target.route, signal);
     signal.throwIfAborted();
-    return prepared;
+    return validated?.session === undefined ? prepared : { ...prepared, validatedSession: validated.session };
   } catch (error) {
     await prepared?.dispose();
     if (signal.aborted || (error instanceof DOMException && error.name === 'AbortError')) throw error;
