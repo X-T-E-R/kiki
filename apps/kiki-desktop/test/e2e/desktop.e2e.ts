@@ -35,11 +35,18 @@ function resolveUnpackedPaths() {
   };
 }
 
+const SCRUBBED_GUI_ENV_KEYS = new Set([
+  'ELECTRON_RUN_AS_NODE',
+  'KIKI_BUILD_ID',
+  'KIKI_BUILD_CHANNEL',
+  'KIKI_SQLITE_INDEXER_SEA',
+]);
+
 function cleanGuiEnv(overrides: Record<string, string>): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (v === undefined) continue;
-    if (k.toUpperCase() === 'ELECTRON_RUN_AS_NODE') continue;
+    if (SCRUBBED_GUI_ENV_KEYS.has(k.toUpperCase())) continue;
     env[k] = v;
   }
   env['NO_PROXY'] = '127.0.0.1,localhost';

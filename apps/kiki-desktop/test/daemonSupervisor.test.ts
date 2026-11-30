@@ -1329,6 +1329,98 @@ describe('DaemonSupervisor', () => {
     expect(alive.size).toBe(0);
   });
 
+  it('restarts an older-build managed sibling daemon across a desktop buildId upgrade without stalling on drain', async () => {
+    const mainHome = makeTempHome();
+    const siblingHome = makeTempHome();
+    mkdirSync(join(siblingHome, 'server', 'instances'), { recursive: true });
+    writeFileSync(join(siblingHome, 'server.local-owner'), 'tok-sib-upgrade');
+    writeFileSync(
+      join(siblingHome, 'server', 'instances', 'old.json'),
+      JSON.stringify({ server_id: 'srv-old', pid: 71001, port: 57101, started_at: 1000 }),
+    );
+
+    const alive = new Set<number>([71001]);
+    let spawnedNew = false;
+    let stoppedOld = false;
+    const supervisor = new DaemonSupervisor(
+      {
+        nodeBinary: '/opt/kiki/resources/runtime/node/bin/node',
+        serverEntry: '/opt/kiki/server-entry.mjs',
+        homeDir: mainHome,
+        buildId: 'new-build-sha',
+      },
+      {
+        pollIntervalMs: 5,
+        startupTimeoutMs: 5_000,
+        shutdownGraceMs: 100,
+        isPidAlive: (pid) => alive.has(pid),
+        openLogFd: (h) => ({ path: join(h, 'logs', 'desktop-backend.log'), fd: -1 }),
+        closeFd: () => undefined,
+        spawnFn: () => {
+          spawnedNew = true;
+          alive.add(71002);
+          writeFileSync(
+            join(siblingHome, 'server', 'instances', 'new.json'),
+            JSON.stringify({ server_id: 'srv-new', pid: 71002, port: 57102, started_at: 2000 }),
+          );
+          return new FakeDaemonChild(71002);
+        },
+        fetchFn: async (input, init) => {
+          const url = new URL(requestUrlString(input));
+          if (url.port === '57101' && alive.has(71001)) {
+            if (url.pathname === '/api/meta') {
+              return jsonResponse({
+                code: 0,
+                data: {
+                  server_id: 'srv-old',
+                  home_id: 'h-work',
+                  desktop_managed: true,
+                  build_id: 'old-build-sha',
+                },
+              });
+            }
+            if (url.pathname === '/api/desktop-lifecycle' && init?.method === 'GET') {
+              return jsonResponse({
+                code: 0,
+                data: {
+                  server_id: 'srv-old',
+                  home_id: 'h-work',
+                  managed: true,
+                  draining: false,
+                  work_pending: [],
+                },
+              });
+            }
+            if (url.pathname === '/api/desktop-lifecycle' && init?.method === 'POST') {
+              stoppedOld = true;
+              alive.delete(71001);
+              return jsonResponse({ code: 0, data: { ok: true } });
+            }
+          }
+          if (url.port === '57102' && alive.has(71002) && url.pathname === '/api/meta') {
+            return jsonResponse({
+              code: 0,
+              data: {
+                server_id: 'srv-new',
+                home_id: 'h-work',
+                desktop_managed: true,
+                build_id: 'new-build-sha',
+              },
+            });
+          }
+          throw new Error(`unexpected fetch ${url.href}`);
+        },
+      },
+    );
+
+    const conn = await supervisor.restartSpace(siblingHome);
+    expect(stoppedOld).toBe(true);
+    expect(spawnedNew).toBe(true);
+    expect(conn.config.url).toBe('http://127.0.0.1:57102');
+    expect(alive.has(71001)).toBe(false);
+    expect(alive.has(71002)).toBe(true);
+  });
+
   it('quarantines corrupt desktop.json in PrefsAndUpdateService before falling back to defaults', async () => {
     const home = makeTempHome();
     writeFileSync(join(home, 'desktop.json'), '{truncated-prefs');

@@ -739,6 +739,7 @@ export class DaemonSupervisor extends EventEmitter {
     token: string,
     signal?: AbortSignal,
     timeoutMs: number = DEFAULT_HTTP_TIMEOUT_MS,
+    allowBuildMismatch = false,
   ): Promise<VerifiedBackend | null> {
     const url = `http://127.0.0.1:${port}`;
     const timeoutSignal = AbortSignal.timeout(timeoutMs);
@@ -756,7 +757,7 @@ export class DaemonSupervisor extends EventEmitter {
       const data = parsed.data.data;
       const serverId = data.server_id ?? data.serverId ?? '';
       const homeId = data.current_space_id ?? data.home_id ?? data.homeId ?? 'main';
-      if (this.descriptor.buildId !== undefined && this.descriptor.buildId !== '') {
+      if (!allowBuildMismatch && this.descriptor.buildId !== undefined && this.descriptor.buildId !== '') {
         const reportedBuild = data.build_id ?? data.buildId;
         if (reportedBuild !== null && reportedBuild !== undefined && reportedBuild !== this.descriptor.buildId) {
           return null;
@@ -777,8 +778,9 @@ export class DaemonSupervisor extends EventEmitter {
     homeDir: string,
     signal?: AbortSignal,
     timeoutMs: number = DEFAULT_HTTP_TIMEOUT_MS,
+    allowBuildMismatch = false,
   ): Promise<VerifiedBackend | null> {
-    if (this.isActiveHome(homeDir) && this.attached !== null) {
+    if (!allowBuildMismatch && this.isActiveHome(homeDir) && this.attached !== null) {
       const parsedUrl = URL.parse(this.attached.config.url);
       const port = parsedUrl !== null ? Number(parsedUrl.port) : 0;
       if (port > 0) {
@@ -805,7 +807,13 @@ export class DaemonSupervisor extends EventEmitter {
     if (records.length === 0) return null;
     const probes = await Promise.all(
       records.map(async (record) => {
-        const verified = await this.verifyEndpoint(record.port, token, signal, timeoutMs);
+        const verified = await this.verifyEndpoint(
+          record.port,
+          token,
+          signal,
+          timeoutMs,
+          allowBuildMismatch,
+        );
         if (verified === null) return null;
         const startedAt = record.started_at ?? record.startedAt;
         return {
@@ -824,7 +832,7 @@ export class DaemonSupervisor extends EventEmitter {
           startedAt: matched.startedAt,
         });
       }
-      if (this.isActiveHome(homeDir)) {
+      if (!allowBuildMismatch && this.isActiveHome(homeDir)) {
         this.attached = matched;
       }
     }
@@ -1523,7 +1531,7 @@ export class DaemonSupervisor extends EventEmitter {
       if (deadlineSignal.aborted) return null;
     }
 
-    const backend = await this.discoverVerifiedForHome(homeDir, deadlineSignal, timeoutMs);
+    const backend = await this.discoverVerifiedForHome(homeDir, deadlineSignal, timeoutMs, true);
     if (backend === null || deadlineSignal.aborted) return null;
     return fetchLifecycle(backend);
   }
