@@ -8,7 +8,13 @@ interface ErrorHandlerHost {
   setErrorHandler(
     handler: (
       err: FastifyError,
-      req: { id: string; log: { error: (obj: object | string, msg?: string) => void; debug?: (obj: object | string, msg?: string) => void } },
+      req: {
+        id: string;
+        readonly method?: string;
+        readonly routeOptions?: { readonly url?: string };
+        readonly raw?: { readonly destroyed?: boolean; readonly aborted?: boolean };
+        log: { error: (obj: object | string, msg?: string) => void; debug?: (obj: object | string, msg?: string) => void };
+      },
       reply: Pick<FastifyReply, 'status' | 'send' | 'type' | 'serializer' | 'removeHeader'> & {
         readonly sent?: boolean;
         readonly raw?: { readonly destroyed: boolean; readonly writableEnded: boolean; readonly headersSent?: boolean };
@@ -35,6 +41,40 @@ function isReplyFinalized(reply: {
   );
 }
 
+function isCancellationError(err: unknown): boolean {
+  if (err === 'aborted' || err === 'cancelled') return true;
+  if (err === null || typeof err !== 'object') return false;
+  const candidate = err as { readonly name?: unknown; readonly code?: unknown };
+  return (
+    candidate.name === 'AbortError' ||
+    candidate.code === 'ABORT_ERR' ||
+    candidate.code === 'ECONNRESET' ||
+    candidate.code === 'ERR_STREAM_PREMATURE_CLOSE'
+  );
+}
+
+function isClientDisconnected(
+  req: { readonly raw?: { readonly destroyed?: boolean; readonly aborted?: boolean } },
+  reply: { readonly raw?: { readonly destroyed: boolean; readonly writableEnded: boolean } },
+): boolean {
+  return (
+    (reply.raw?.destroyed === true && !reply.raw.writableEnded) ||
+    req.raw?.destroyed === true ||
+    req.raw?.aborted === true
+  );
+}
+
+function safeRouteMeta(req: {
+  readonly method?: string;
+  readonly routeOptions?: { readonly url?: string };
+}): { readonly method?: string; readonly route?: string } {
+  const meta: { method?: string; route?: string } = {};
+  if (typeof req.method === 'string' && req.method.length > 0) meta.method = req.method;
+  const route = req.routeOptions?.url;
+  if (typeof route === 'string' && route.length > 0) meta.route = route;
+  return meta;
+}
+
 /** Installs the catch-all REST error handler. Provider failures keep their wire code but add the
  *  engine's stable `error_kind` classification to `details`; their remaining details (upstream
  *  text, request ids) stay server-side. */
@@ -42,12 +82,14 @@ export function installErrorHandler(app: ErrorHandlerHost): void {
   app.setErrorHandler((err, req, reply) => {
     const requestId = req.id;
     const errorType = classifyErrorType(err);
+    const routeMeta = safeRouteMeta(req);
+    const clientAborted = isCancellationError(err) && isClientDisconnected(req, reply);
+    if (clientAborted) {
+      req.log.debug?.({ request_id: requestId, ...routeMeta }, 'request aborted by client');
+      return;
+    }
     if (isReplyFinalized(reply)) {
-      if (err.name === 'AbortError' && reply.raw?.destroyed === true && !reply.raw.writableEnded) {
-        req.log.debug?.({ request_id: requestId }, 'request aborted by client');
-      } else {
-        req.log.error({ error_type: errorType, request_id: requestId }, 'unhandled error');
-      }
+      req.log.error({ error_type: errorType, request_id: requestId, ...routeMeta }, 'unhandled error');
       return;
     }
     try {
@@ -84,7 +126,7 @@ export function installErrorHandler(app: ErrorHandlerHost): void {
           .send(errEnvelope(ErrorCode.SESSION_INDEX_BUILDING, err.message, requestId, err.stack));
         return;
       }
-      req.log.error({ error_type: errorType, request_id: requestId }, 'unhandled error');
+      req.log.error({ error_type: errorType, request_id: requestId, ...routeMeta }, 'unhandled error');
       const errorKind = isError2(err) ? providerErrorKindOf(err.details) : undefined;
       reply.status(200).send({
         ...errEnvelope(

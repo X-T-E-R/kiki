@@ -32,6 +32,10 @@ function openStore(path: string, readOnly = false): DatabaseSync {
   }
 }
 
+function toSqliteInt(value: number): number {
+  return Number.isFinite(value) ? Math.trunc(value) : 0;
+}
+
 function rollbackQuietly(db: DatabaseSync): void {
   if (!db.isTransaction) return;
   try { db.exec('ROLLBACK'); } catch {}
@@ -160,11 +164,11 @@ export function executeWorkspaceTrigram(operation: WorkspaceTrigramOperation, si
             item.entry.path,
             item.entry.mtimeMs,
             item.entry.ctimeMs,
-            item.entry.size,
+            toSqliteInt(item.entry.size),
             item.entry.ino,
             operation.epoch,
             Number(item.text === undefined),
-            Number(item.text !== undefined && /[^\x00-\x7f]/u.test(item.text)),
+            Number(item.text !== undefined && /[^\x00-\x7F]/u.test(item.text)),
           ) as { id: number };
           remove.run(row.id);
           if (item.text !== undefined) insert.run(row.id, item.text);
@@ -183,8 +187,9 @@ export function executeWorkspaceTrigram(operation: WorkspaceTrigramOperation, si
     let removedPending: readonly string[] = operation.removed ?? [];
     for (const entry of operation.entries) {
       signal?.throwIfAborted();
+      const entrySize = toSqliteInt(entry.size);
       const old = find.get(entry.path) as { id: number; mtime: number; ctime: number; size: number; ino: number } | undefined;
-      if (old !== undefined && old.mtime === entry.mtimeMs && old.ctime === entry.ctimeMs && old.size === entry.size && old.ino === entry.ino) {
+      if (old !== undefined && old.mtime === entry.mtimeMs && old.ctime === entry.ctimeMs && old.size === entrySize && old.ino === entry.ino) {
         prepared.push({ entry, existingId: old.id, unchanged: true });
         continue;
       }

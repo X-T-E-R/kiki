@@ -25,6 +25,10 @@ const MAX_BATCH_CHARS = 4 << 20;
 const BINARY = /data:[^;\s]+;base64,|[A-Za-z0-9+/]{256,}={0,2}/gi;
 const EMPTY_STEP: StepTrackerState = { byUuid: {}, byToolCall: {}, begins: 0 };
 
+function toSqliteInt(value: number): number {
+  return Number.isFinite(value) ? Math.trunc(value) : 0;
+}
+
 function subagentPrompt(line: string): ExtractedWireMessage | undefined {
   let record: unknown;
   try { record = JSON.parse(line); } catch { return undefined; }
@@ -313,7 +317,17 @@ export class SqliteSearchIndex {
   private insertDoc(fileId: number | null, sessionId: string, lineOffset: number, ord: number,
     role: string, time: number, turn: number | undefined, stepId: string | undefined, text: string): void {
     const info = this.stmt('INSERT INTO docs(file_id,session_id,line_offset,ord,role,time,turn,step_id,text) VALUES(?,?,?,?,?,?,?,?,?)')
-      .run(fileId, sessionId, lineOffset, ord, role, time, turn ?? null, stepId ?? null, text);
+      .run(
+        fileId,
+        sessionId,
+        toSqliteInt(lineOffset),
+        toSqliteInt(ord),
+        role,
+        toSqliteInt(time),
+        turn === undefined ? null : toSqliteInt(turn),
+        stepId ?? null,
+        text,
+      );
     const id = Number(info.lastInsertRowid);
     this.stmt('INSERT INTO docs_terms(rowid,terms) VALUES(?,?)').run(id, encodeTerms(text));
     this.stmt('INSERT INTO docs_tri(rowid,text) VALUES(?,?)').run(id, normalizeLiteral(text));
@@ -380,7 +394,7 @@ export class SqliteSearchIndex {
       while (!this.closed && !this.options.isStopped?.()) {
         const batch = this.db.prepare('SELECT id FROM sessions WHERE id>? ORDER BY id LIMIT 100')
           .all(after) as { id: string }[];
-        if (!batch.length) return true;
+        if (batch.length === 0) return true;
         for (const { id } of batch) {
           if (!current.has(id) && !await this.removeSession(id)) return false;
           after = id;
@@ -398,7 +412,7 @@ export class SqliteSearchIndex {
     while (!this.closed && !this.options.isStopped?.()) {
       if (this.walStuck) return false;
       const docs = db.prepare('SELECT id FROM docs WHERE session_id=? LIMIT 128').all(id) as { id: number }[];
-      const file = docs.length ? undefined : db.prepare('SELECT id,path FROM files WHERE session_id=? LIMIT 1')
+      const file = docs.length > 0 ? undefined : db.prepare('SELECT id,path FROM files WHERE session_id=? LIMIT 1')
         .get(id) as { id: number; path: string } | undefined;
       db.exec('BEGIN');
       try {
@@ -410,7 +424,7 @@ export class SqliteSearchIndex {
             db.prepare('DELETE FROM file_failures WHERE path=?').run(file.path);
             db.prepare('DELETE FROM files WHERE id=?').run(file.id);
           }
-        } else if (!docs.length) {
+        } else if (docs.length === 0) {
           const removed = Number(this.stmt('DELETE FROM sessions WHERE id=?').run(id).changes);
           this.cachedSessions = Math.max(0, this.cachedSessions - removed);
         }
@@ -418,7 +432,7 @@ export class SqliteSearchIndex {
         db.exec('COMMIT');
       } catch (error) { db.exec('ROLLBACK'); this.countsDirty = true; throw error; }
       this.afterCommit();
-      if (!docs.length && !file) { this.pendingSessions.delete(id); return true; }
+      if (docs.length === 0 && !file) { this.pendingSessions.delete(id); return true; }
       await new Promise<void>((resolve) => setImmediate(resolve));
     }
     return false;
@@ -448,6 +462,7 @@ export class SqliteSearchIndex {
     const id = await identity(session.dir);
     if (id === undefined) return this.removeSession(session.id);
     const db = this.db;
+    const updatedAt = toSqliteInt(session.updatedAt);
     const existing = this.stmt('SELECT workspace_id,title,identity,dir,updated_at FROM sessions WHERE id=?').get(session.id) as
       { workspace_id: string; title: string; identity: string; dir: string; updated_at: number } | undefined;
     const fastMetaUnchanged =
@@ -455,7 +470,7 @@ export class SqliteSearchIndex {
       existing.identity === id &&
       existing.dir === session.dir &&
       existing.workspace_id === session.workspaceId &&
-      existing.updated_at === session.updatedAt &&
+      existing.updated_at === updatedAt &&
       !this.indexSubagents &&
       session.title !== undefined &&
       existing.title === session.title;
@@ -470,14 +485,14 @@ export class SqliteSearchIndex {
       existing.identity === id &&
       existing.dir === session.dir &&
       existing.workspace_id === session.workspaceId &&
-      existing.updated_at === session.updatedAt &&
+      existing.updated_at === updatedAt &&
       existing.title === title;
     if (!rowUnchanged) {
       db.exec('BEGIN');
       try {
         const inserted = existing === undefined || existing.identity !== id || existing.dir !== session.dir;
         this.stmt('INSERT INTO sessions(id,workspace_id,title,dir,identity,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET workspace_id=excluded.workspace_id,title=excluded.title,dir=excluded.dir,identity=excluded.identity,updated_at=excluded.updated_at')
-          .run(session.id, session.workspaceId, title, session.dir, id, session.updatedAt);
+          .run(session.id, session.workspaceId, title, session.dir, id, updatedAt);
         if (inserted) this.cachedSessions += 1;
         if (existing === undefined || existing.title !== title || existing.identity !== id) {
           if (existing !== undefined && existing.identity === id) {
@@ -486,16 +501,17 @@ export class SqliteSearchIndex {
             if (oldTitle) this.deleteDocs('id', oldTitle.id);
             this.bumpGeneration();
           }
-          if (title) this.insertDoc(null, session.id, -1, 0, 'title', session.updatedAt, undefined, undefined, title);
+          if (title) this.insertDoc(null, session.id, -1, 0, 'title', updatedAt, undefined, undefined, title);
         }
         db.exec('COMMIT');
       } catch (error) { db.exec('ROLLBACK'); this.countsDirty = true; throw error; }
     }
+    const normalizedSession = updatedAt === session.updatedAt ? session : { ...session, updatedAt };
     const files = await wireFiles(session.dir, this.indexSubagents);
     for (const file of files) {
       if (this.options.isStopped?.()) return false;
       if (this.walStuck) return pause();
-      await this.syncFile(session, file.path, file.agentId, branchAgents.has(file.agentId));
+      await this.syncFile(normalizedSession, file.path, file.agentId, branchAgents.has(file.agentId));
     }
     if (this.walStuck) return pause();
     const paths = new Set(files.map((file) => file.path));
@@ -513,7 +529,7 @@ export class SqliteSearchIndex {
           continue;
         }
         if (await stat(file.path).then((info) => info.isFile(), () => false)) {
-          await this.syncFile(session, file.path, file.agent_id, false);
+          await this.syncFile(normalizedSession, file.path, file.agent_id, false);
           continue;
         }
       }
@@ -539,6 +555,7 @@ export class SqliteSearchIndex {
   private async syncFile(session: SqliteSessionInput, path: string, agentId: string, isBranch = false): Promise<void> {
     const db = this.db;
     let st = await stat(path);
+    let fileSize = toSqliteInt(st.size);
     let file = this.stmt('SELECT * FROM files WHERE path=?').get(path) as FileRow | undefined;
     const policy = agentId === 'main' || this.indexSubagents ? 'full' : 'skip';
     if (policy === 'skip') {
@@ -549,16 +566,16 @@ export class SqliteSearchIndex {
       } else if (file?.policy !== 'skip') {
         if (file && !await this.removeFile(file.id)) return;
         db.prepare("INSERT INTO files(session_id,agent_id,path,ino,size,mtime_ms,offset,tail_hash,turn_next,turn_has,step_state,policy) VALUES(?,?,?,?,?,?,0,NULL,0,0,?,'skip')")
-          .run(session.id, agentId, path, String(st.ino), st.size, st.mtimeMs, JSON.stringify(EMPTY_STEP));
-      } else if (file.size !== st.size || file.mtime_ms !== st.mtimeMs || file.ino !== String(st.ino)) {
-        db.prepare('UPDATE files SET ino=?,size=?,mtime_ms=? WHERE id=?').run(String(st.ino), st.size, st.mtimeMs, file.id);
+          .run(session.id, agentId, path, String(st.ino), fileSize, st.mtimeMs, JSON.stringify(EMPTY_STEP));
+      } else if (file.size !== fileSize || file.mtime_ms !== st.mtimeMs || file.ino !== String(st.ino)) {
+        db.prepare('UPDATE files SET ino=?,size=?,mtime_ms=? WHERE id=?').run(String(st.ino), fileSize, st.mtimeMs, file.id);
       }
       return;
     }
     const failure = this.stmt('SELECT strikes FROM file_failures WHERE path=?').get(path) as { strikes: number } | undefined;
     if (failure && failure.strikes >= 2) {
       if (!file) db.prepare("INSERT INTO files(session_id,agent_id,path,ino,size,mtime_ms,offset,tail_hash,turn_next,turn_has,step_state,policy) VALUES(?,?,?,?,?,?,0,NULL,0,0,?,'quarantined')")
-        .run(session.id, agentId, path, String(st.ino), st.size, st.mtimeMs, JSON.stringify(EMPTY_STEP));
+        .run(session.id, agentId, path, String(st.ino), fileSize, st.mtimeMs, JSON.stringify(EMPTY_STEP));
       else if (file.policy !== 'quarantined') db.prepare("UPDATE files SET policy='quarantined' WHERE id=?").run(file.id);
       return;
     }
@@ -566,8 +583,8 @@ export class SqliteSearchIndex {
     if (
       file !== undefined &&
       file.policy === policy &&
-      file.offset === st.size &&
-      st.size === file.size &&
+      file.offset === fileSize &&
+      fileSize === file.size &&
       st.mtimeMs === file.mtime_ms &&
       String(st.ino) === file.ino
     ) {
@@ -580,12 +597,13 @@ export class SqliteSearchIndex {
     try {
       pinned = await openPinnedLogicalRead(storage, address.scope, address.key);
       st = await stat(path);
-      const changed = file && (st.size !== file.size || st.mtimeMs !== file.mtime_ms || file.ino !== String(st.ino));
-      const replace = file && (st.size < file.offset || file.policy !== policy || (changed && file.offset > 0 &&
-        (file.ino !== String(st.ino) || (st.size === file.size && st.mtimeMs !== file.mtime_ms) ||
+      fileSize = toSqliteInt(st.size);
+      const changed = file && (fileSize !== file.size || st.mtimeMs !== file.mtime_ms || file.ino !== String(st.ino));
+      const replace = file && (fileSize < file.offset || file.policy !== policy || (changed && file.offset > 0 &&
+        (file.ino !== String(st.ino) || (fileSize === file.size && st.mtimeMs !== file.mtime_ms) ||
           file.tail_hash !== await this.tailHash(path, file.offset, pinned))));
-      if (!replace && file?.offset === st.size) {
-        if (changed) db.prepare('UPDATE files SET size=?,mtime_ms=? WHERE id=?').run(st.size, st.mtimeMs, file.id);
+      if (!replace && file?.offset === fileSize) {
+        if (changed) db.prepare('UPDATE files SET size=?,mtime_ms=? WHERE id=?').run(fileSize, st.mtimeMs, file.id);
         return;
       }
       db.prepare("INSERT INTO meta(k,v) VALUES('inflight',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").run(path);
@@ -595,7 +613,7 @@ export class SqliteSearchIndex {
       }
       if (!file) {
         db.prepare("INSERT INTO files(session_id,agent_id,path,ino,size,mtime_ms,offset,tail_hash,turn_next,turn_has,step_state,policy) VALUES(?,?,?,?,?,?,0,NULL,0,0,?,?)")
-          .run(session.id, agentId, path, String(st.ino), st.size, st.mtimeMs, JSON.stringify(EMPTY_STEP), policy);
+          .run(session.id, agentId, path, String(st.ino), fileSize, st.mtimeMs, JSON.stringify(EMPTY_STEP), policy);
         file = db.prepare('SELECT * FROM files WHERE path=?').get(path) as unknown as FileRow;
       }
       if (!pinned?.sealed) fd = await open(path, 'r');
@@ -619,7 +637,7 @@ export class SqliteSearchIndex {
         if (offset === file!.offset) return;
         const hash = await this.tailHash(path, offset, pinned);
         db.prepare('UPDATE files SET ino=?,size=?,mtime_ms=?,offset=?,tail_hash=?,turn_next=?,turn_has=?,step_state=? WHERE id=?')
-          .run(String(st.ino), st.size, st.mtimeMs, offset, hash, next, Number(hasTurn), JSON.stringify(step), file!.id);
+          .run(String(st.ino), fileSize, st.mtimeMs, toSqliteInt(offset), hash, toSqliteInt(next), Number(hasTurn), JSON.stringify(step), file!.id);
         db.exec('COMMIT');
         file!.offset = offset;
         docs = 0;
@@ -646,7 +664,7 @@ export class SqliteSearchIndex {
           if (nl < 0 || nl >= bytesRead) break;
           const lineOffset = offset;
           offset = position - bytesRead + nl + 1;
-          if (pending.length && !dropping) {
+          if (pending.length > 0 && !dropping) {
             const line = pending.toString('utf8');
             if (line.includes('"type":"context.append_') || line.includes('"type":"context.undo"') || line.includes('"type":"branch.base"')) {
               const analysis = analyzeWireLine(line);
@@ -692,7 +710,7 @@ export class SqliteSearchIndex {
                 const ordinal = step.byUuid[analysis.step.uuid];
                 if (ordinal !== undefined) step.byToolCall[analysis.step.toolCallId] = ordinal;
               }
-              const prompt = agentId === 'main' || analysis.messages.length ? undefined : subagentPrompt(line);
+              const prompt = agentId === 'main' || analysis.messages.length > 0 ? undefined : subagentPrompt(line);
               const messages = prompt === undefined ? analysis.messages : [prompt];
               for (let i = 0; i < messages.length; i++) {
                 const message = messages[i]!;
@@ -789,9 +807,9 @@ export class SqliteSearchIndex {
     if (q.role === undefined && q.includeToolOutput !== true) filters.push("d.role!='tool'");
     const joins = (table: string) => `JOIN docs d ON d.id=${table}.rowid
       JOIN sessions s ON s.id=d.session_id LEFT JOIN files f ON f.id=d.file_id`;
-    const scopedWhere = filters.length ? ` AND ${filters.join(' AND ')}` : '';
+    const scopedWhere = filters.length > 0 ? ` AND ${filters.join(' AND ')}` : '';
     if (q.mode === 'terms') {
-      if (!terms.length) matchedIds = [];
+      if (terms.length === 0) matchedIds = [];
       else {
         const expression = terms.map((term) => quoteTerm(encodeTerm(term))).join(q.op === 'OR' ? ' OR ' : ' AND ');
         if (ranked) {
@@ -819,7 +837,7 @@ export class SqliteSearchIndex {
         WHERE docs_tri MATCH ?${scopedWhere} LIMIT ?`)
         .all(quoteTerm(literal), ...filterValues, budgets.literalCandidateCap + 1) as { rowid: number }[];
     } else {
-      const cjk = /^[\u3400-\u9fff\u3040-\u30ff\uff00-\uffef]{2}$/.test(literal);
+      const cjk = /^[\u3400-\u9FFF\u3040-\u30FF\uFF00-\uFFEF]{2}$/.test(literal);
       matchedIds = cjk
         ? db.prepare(`SELECT docs_terms.rowid FROM docs_terms ${joins('docs_terms')}
           WHERE docs_terms MATCH ?${scopedWhere} LIMIT ?`)
@@ -867,7 +885,7 @@ export class SqliteSearchIndex {
           text: hit.text, time: hit.time, turn: hit.turn ?? undefined, stepId: hit.step_id ?? undefined };
       const tokens = q.mode === 'terms' && !ranked ? tokenize(hit.text) : [];
       let score = rank === undefined ? 0 : -rank;
-      if (tokens.length) for (const term of terms) {
+      if (tokens.length > 0) for (const term of terms) {
         const frequency = tokens.filter((token) => token === term).length;
         if (frequency) score += (frequency / tokens.length) * Math.log(1 + N / (dfs.get(term) || 1));
       }
@@ -887,7 +905,7 @@ export class SqliteSearchIndex {
     }
     const { pageRows, hasMore } = paginateRows(q, page, valid);
     return { rows: pageRows, hasMore, incomplete,
-      pageToken: hasMore ? encodePageToken(q, 'index', boundaryOf(q, pageRows[pageRows.length - 1]!), generation) : undefined };
+      pageToken: hasMore ? encodePageToken(q, 'index', boundaryOf(q, pageRows.at(-1)!), generation) : undefined };
   }
 
   private async verifySources(rows: readonly MatchedRow[], budget: SqliteQueryBudget,

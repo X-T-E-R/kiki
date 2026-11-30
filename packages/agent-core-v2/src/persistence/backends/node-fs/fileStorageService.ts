@@ -176,7 +176,7 @@ function isPidAlive(pid: number): boolean {
 
 function isSimpleRelativeSegment(segment: string): boolean {
   if (segment.length === 0 || segment === '.') return false;
-  if (segment.charCodeAt(0) === 47 || segment.charCodeAt(0) === 92) return false;
+  if (segment.codePointAt(0) === 47 || segment.codePointAt(0) === 92) return false;
   if (segment.includes('\\') || segment.includes('..') || segment.includes('//') || segment.startsWith('./') || segment.includes('/.')) return false;
   if (segment.endsWith('/')) return false;
   return true;
@@ -200,12 +200,26 @@ export class FileStorageService implements IFileSystemStorageService {
 
   async read(scope: string, key: string, options: StorageReadOptions = {}): Promise<Uint8Array | undefined> {
     const filePath = this.pathFor(scope, key);
+    let openAttempts = 0;
     for (let attempt = 0; ; attempt += 1) {
+      options.signal?.throwIfAborted();
       let bytes: Uint8Array;
       try {
-        bytes = await readFile(filePath);
+        bytes = await readFile(filePath, { signal: options.signal });
       } catch (error) {
+        options.signal?.throwIfAborted();
         if (!isEnoent(error)) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (
+            code !== undefined &&
+            TRANSIENT_OPEN_CODES.has(code) &&
+            openAttempts < TRANSIENT_OPEN_ATTEMPTS - 1
+          ) {
+            openAttempts += 1;
+            attempt -= 1;
+            await delay(TRANSIENT_OPEN_DELAY_MS);
+            continue;
+          }
           throw toStorageIoError(error, { path: filePath, op: 'read' });
         }
         if (!this.recoverMissingDocuments || options.recoverMissing === false) return undefined;
@@ -221,7 +235,8 @@ export class FileStorageService implements IFileSystemStorageService {
         size = undefined;
       }
       if (size === undefined || size === bytes.length) return bytes;
-      await new Promise((resolve) => setTimeout(resolve, TORN_READ_RETRY_DELAY_MS));
+      options.signal?.throwIfAborted();
+      await delay(TORN_READ_RETRY_DELAY_MS);
     }
   }
 

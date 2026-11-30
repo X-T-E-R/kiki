@@ -600,13 +600,14 @@ describe('collapsible and count-bounded persona group', () => {
     expect(wrapper.className).not.toContain('max-h-');
 
     // Name order is fixed (p-alpha..p-juliet), while the 5-row folded preview
-    // rescues active/urgent personas (p-foxtrot, p-golf, p-hotel) into view.
+    // rescues active/urgent personas (p-foxtrot, p-golf, p-hotel) in their
+    // original visiblePersonas relative order rather than reversing them.
     expect(rowIds(container)).toEqual([
       'p-alpha',
-      'p-hotel',
-      'p-golf',
-      'p-foxtrot',
       'p-echo',
+      'p-foxtrot',
+      'p-golf',
+      'p-hotel',
     ]);
 
     const moreBtn = container.querySelector<HTMLButtonElement>('[data-sidebar-personas-more="more"]')!;

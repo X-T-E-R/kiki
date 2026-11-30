@@ -1,6 +1,6 @@
 import { ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, open, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, open, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
@@ -43,7 +43,9 @@ import { InMemoryStorageService } from '#/persistence/backends/memory/inMemorySt
 import {
   COLD_SEGMENT_BYTES,
   COLD_ZSTD_SEGMENT_BYTES,
+  logicalByteSize,
   openPinnedLogicalRead,
+  prepareColdTruncateUnlocked,
   readColdManifestSummary,
   readLogicalBytes,
   scanColdWireMarkers,
@@ -1890,7 +1892,7 @@ describe('cold segment journal', () => {
         id: `dense-new-${idx}`,
         body: `DENSE_NEW_${idx}_${'Y'.repeat(1_100)}`,
       }));
-      await log.append(SCOPE, KEY, oldRecords);
+      log.append(SCOPE, KEY, oldRecords);
       await log.flush(SCOPE, KEY);
 
       const wirePath = join(root, SCOPE, KEY);
@@ -1912,7 +1914,7 @@ describe('cold segment journal', () => {
       const page2 = await concatBytes(pinned.read({ start: half, end: oldBytes.byteLength - 1 }));
       expect(page2).toEqual(oldBytes.subarray(half));
 
-      await pinned.close();
+      pinned.close();
       await rewritePromise;
       expect(rewriteDone).toBe(true);
 
@@ -1921,7 +1923,7 @@ describe('cold segment journal', () => {
       try {
         expect(await concatBytes(pinnedAfter.read())).toEqual(newBytes);
       } finally {
-        await pinnedAfter.close();
+        pinnedAfter.close();
       }
     } finally {
       await log.dispose();
@@ -2201,7 +2203,7 @@ describe('cold segment journal', () => {
       expect(await idleSweep).toBe(0);
 
       expect(await concatBytes(pinnedOldSeal.read())).toEqual(fullExpectedBytes);
-      await pinnedOldSeal.close();
+      pinnedOldSeal.close();
       pinnedOldSeal = undefined;
 
       await heldSessionLock?.release();
@@ -2279,7 +2281,7 @@ describe('cold segment journal', () => {
       expect(await concatBytes(readLogicalBytes(storage, SCOPE, KEY))).toEqual(densePayload);
       const densePin = await openPinnedLogicalRead(storage, SCOPE, KEY);
       expect(await concatBytes(densePin.read())).toEqual(densePayload);
-      await densePin.close();
+      densePin.close();
       expect(spawned).toEqual([]);
 
       await compactRetainedJournal(wirePath, {
@@ -2299,7 +2301,7 @@ describe('cold segment journal', () => {
       expect(await concatBytes(readLogicalBytes(storage, SCOPE, KEY))).toEqual(densePayload);
       const sealedPin = await openPinnedLogicalRead(storage, SCOPE, KEY);
       expect(await concatBytes(sealedPin.read())).toEqual(densePayload);
-      await sealedPin.close();
+      sealedPin.close();
       expect(spawned).toEqual([]);
 
       if (process.platform === 'win32') {
@@ -2523,9 +2525,9 @@ describe('cold segment journal', () => {
         await expect(resealPromise).rejects.toThrow('preempted during reader drain');
 
         const dirsWhilePinned = await readdir(`${wirePath}.segments`);
-        expect(dirsWhilePinned.sort()).toEqual([seal1Id, seal2Id].sort());
+        expect(dirsWhilePinned.toSorted()).toEqual([seal1Id, seal2Id].toSorted());
         expect(await concatBytes(pinned.read())).toEqual(Buffer.concat([part1, part2]));
-        await pinned.close();
+        pinned.close();
         return { wirePath, activeSealId: seal2Id };
       };
 
@@ -2713,7 +2715,7 @@ describe('cold segment journal', () => {
       const segEntriesAfter = (await readdir(`${wirePath}.segments`, { recursive: true })).filter((entry) =>
         entry.endsWith('.zst'),
       );
-      expect(segEntriesAfter.sort()).toEqual(segEntriesBefore.sort());
+      expect(segEntriesAfter.toSorted()).toEqual(segEntriesBefore.toSorted());
     } finally {
       if (prevHelperEnv === undefined) delete process.env['KIKI_WINDOWS_PROCESS_HELPER'];
       else process.env['KIKI_WINDOWS_PROCESS_HELPER'] = prevHelperEnv;
@@ -2840,7 +2842,7 @@ describe('cold segment journal', () => {
       const zstAfterDense = (await readdir(`${wireDenseZero}.segments`, { recursive: true })).filter((entry) =>
         entry.endsWith('.zst'),
       );
-      expect(zstAfterDense.sort()).toEqual(zstBeforeDense.sort());
+      expect(zstAfterDense.toSorted()).toEqual(zstBeforeDense.toSorted());
 
       const scopeZeroLen = 'agents/empty-wire';
       await mkdir(join(root, scopeZeroLen), { recursive: true });
@@ -2864,8 +2866,8 @@ describe('cold segment journal', () => {
         code: StorageErrors.codes.STORAGE_CORRUPTED,
       });
       expect(
-        (await readdir(`${wireZeroLen}.segments`, { recursive: true })).filter((e) => e.endsWith('.zst')).sort(),
-      ).toEqual(zstBeforeZero.sort());
+        (await readdir(`${wireZeroLen}.segments`, { recursive: true })).filter((e) => e.endsWith('.zst')).toSorted(),
+      ).toEqual(zstBeforeZero.toSorted());
 
       const scopeAbsent = 'agents/absent-wire';
       await mkdir(join(root, scopeAbsent), { recursive: true });
@@ -2886,8 +2888,8 @@ describe('cold segment journal', () => {
         code: StorageErrors.codes.STORAGE_CORRUPTED,
       });
       expect(
-        (await readdir(`${wireAbsent}.segments`, { recursive: true })).filter((e) => e.endsWith('.zst')).sort(),
-      ).toEqual(zstBeforeAbsent.sort());
+        (await readdir(`${wireAbsent}.segments`, { recursive: true })).filter((e) => e.endsWith('.zst')).toSorted(),
+      ).toEqual(zstBeforeAbsent.toSorted());
     } finally {
       closeSparseFileWorker();
       await storage.close();
@@ -3527,7 +3529,7 @@ describe('cold segment journal', () => {
         records.push({ type: 'note', id: `pad-${i}`, body: filler } as unknown as WireRecord);
       }
       for (const rec of records) {
-        await log.append(scope, KEY, rec);
+        log.append(scope, KEY, rec);
       }
       await log.flush(scope, KEY);
       const totalSize = (await storage.size(scope, KEY)) ?? 0;
@@ -3584,6 +3586,236 @@ describe('cold segment journal', () => {
       const afterAbort = await scanColdWireMarkers(wirePath, ['ExitPlanMode']);
       expect(afterAbort?.matches.get('ExitPlanMode')).toBe(true);
     } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it('reconciles cold manifest generation when AppendLogStore repairs a torn trailing line after sealedCut', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'cold-torn-tail-'));
+    const storage = new FileStorageService(root);
+    const scope = 'sessions/ws/torn-tail/agents/main';
+    const log1 = createTestAppendLogStore(storage);
+    let log2: ReturnType<typeof createTestAppendLogStore> | undefined;
+    try {
+      const filler = 'a'.repeat(16 * 1024);
+      const initialRecords: WireRecord[] = [];
+      for (let i = 0; i < 20; i += 1) {
+        const rec = { type: 'note', id: `sealed-${i}`, body: filler } as unknown as WireRecord;
+        initialRecords.push(rec);
+        log1.append(scope, KEY, rec);
+      }
+      await log1.flush(scope, KEY);
+      const sealedCut = (await storage.size(scope, KEY)) ?? 0;
+      const tailRecord = { type: 'note', id: 'tail-valid', body: 'ok' } as unknown as WireRecord;
+      log1.append(scope, KEY, tailRecord);
+      await log1.flush(scope, KEY);
+      await log1.dispose();
+
+      const sealed = await sealColdSegments(storage, scope, KEY, sealedCut, {
+        codec: 'zstd',
+        reclaim: true,
+        segmentBytes: 64 * 1024,
+        keepHeadBytes: 0,
+      });
+      expect(sealed.segmentCount).toBeGreaterThan(0);
+      expect(sealed.generation).toBe('legacy');
+
+      const wirePath = storage.pathFor(scope, KEY)!;
+      await appendFile(wirePath, '{"type":"note","id":"torn-fragment"');
+
+      log2 = createTestAppendLogStore(storage);
+      const resumedRecord = { type: 'note', id: 'resumed-after-repair', body: 'fresh' } as unknown as WireRecord;
+      log2.append(scope, KEY, resumedRecord);
+      await log2.flush(scope, KEY);
+
+      const nextGen = await log2.generation(scope, KEY);
+      expect(nextGen).not.toBe('legacy');
+      const summary = await readColdManifestSummary(storage, scope, KEY);
+      expect(summary?.sealedCut).toBe(sealedCut);
+      const size = await logicalByteSize(storage, scope, KEY);
+      expect(size).toBe((await storage.size(scope, KEY)) ?? 0);
+
+      const pinned = await openPinnedLogicalRead(storage, scope, KEY);
+      try {
+        expect(pinned.sealed).toBe(true);
+        expect(pinned.size).toBe(size);
+      } finally {
+        pinned.close();
+      }
+
+      const ids: string[] = [];
+      for await (const rec of log2.read<WireRecord>(scope, KEY)) {
+        ids.push((rec as unknown as { id: string }).id);
+      }
+      expect(ids).toEqual([
+        ...initialRecords.map((r) => (r as unknown as { id: string }).id),
+        'tail-valid',
+        'resumed-after-repair',
+      ]);
+
+      const unsealed = await unsealColdSegments(storage, scope, KEY);
+      expect(unsealed.hadManifest).toBe(true);
+      expect(await readColdManifestSummary(storage, scope, KEY)).toBeUndefined();
+    } finally {
+      await log2?.dispose();
+      await storage.close();
+      closeSparseFileWorker();
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it('reconciles torn trailing line immediately at sealedCut and reports unseal_required below sealedCut', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'cold-torn-boundary-'));
+    const storage = new FileStorageService(root);
+    const scope = 'sessions/ws/torn-boundary/agents/main';
+    const log1 = createTestAppendLogStore(storage);
+    let log2: ReturnType<typeof createTestAppendLogStore> | undefined;
+    try {
+      const filler = 'b'.repeat(16 * 1024);
+      const initialRecords: WireRecord[] = [];
+      for (let i = 0; i < 16; i += 1) {
+        const rec = { type: 'note', id: `base-${i}`, body: filler } as unknown as WireRecord;
+        initialRecords.push(rec);
+        log1.append(scope, KEY, rec);
+      }
+      await log1.flush(scope, KEY);
+      const sealedCut = (await storage.size(scope, KEY)) ?? 0;
+      await log1.dispose();
+
+      const sealed = await sealColdSegments(storage, scope, KEY, sealedCut, {
+        codec: 'zstd',
+        reclaim: true,
+        segmentBytes: 64 * 1024,
+        keepHeadBytes: 0,
+      });
+      expect(sealed.segmentCount).toBeGreaterThan(0);
+
+      const belowCutPlan = await withColdExclusive(storage, scope, KEY, () =>
+        prepareColdTruncateUnlocked(storage, scope, KEY, 'legacy', sealedCut - 1),
+      );
+      expect(belowCutPlan.kind).toBe('unseal_required');
+
+      const wirePath = storage.pathFor(scope, KEY)!;
+      await appendFile(wirePath, '{"type":"note","id":"torn-at-cut"');
+
+      log2 = createTestAppendLogStore(storage);
+      const resumed = { type: 'note', id: 'after-boundary-repair' } as unknown as WireRecord;
+      log2.append(scope, KEY, resumed);
+      await log2.flush(scope, KEY);
+
+      const summary = await readColdManifestSummary(storage, scope, KEY);
+      expect(summary?.sealedCut).toBe(sealedCut);
+      const ids: string[] = [];
+      for await (const rec of log2.read<WireRecord>(scope, KEY)) {
+        ids.push((rec as unknown as { id: string }).id);
+      }
+      expect(ids).toEqual([
+        ...initialRecords.map((r) => (r as unknown as { id: string }).id),
+        'after-boundary-repair',
+      ]);
+    } finally {
+      await log2?.dispose();
+      await storage.close();
+      closeSparseFileWorker();
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it('preserves cold manifest and generation agreement when manifest or generation write fails during torn-tail repair', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'cold-torn-fault-'));
+    const scope = 'sessions/ws/torn-fault/agents/main';
+    let failKey: string | undefined;
+    let failCount = 0;
+    class FaultyStorage extends FileStorageService {
+      override async write(
+        s: string,
+        k: string,
+        data: Uint8Array,
+        options?: Parameters<FileStorageService['write']>[3],
+      ): Promise<void> {
+        if (k === failKey) {
+          failCount += 1;
+          throw Object.assign(new Error(`injected EIO on ${k}`), { code: 'EIO' });
+        }
+        return super.write(s, k, data, options);
+      }
+    }
+    const storage = new FaultyStorage(root);
+    const log1 = createTestAppendLogStore(storage);
+    let log2: ReturnType<typeof createTestAppendLogStore> | undefined;
+    let log3: ReturnType<typeof createTestAppendLogStore> | undefined;
+    let log4: ReturnType<typeof createTestAppendLogStore> | undefined;
+    try {
+      const filler = 'c'.repeat(16 * 1024);
+      const initialRecords: WireRecord[] = [];
+      for (let i = 0; i < 16; i += 1) {
+        const rec = { type: 'note', id: `fault-base-${i}`, body: filler } as unknown as WireRecord;
+        initialRecords.push(rec);
+        log1.append(scope, KEY, rec);
+      }
+      await log1.flush(scope, KEY);
+      const sealedCut = (await storage.size(scope, KEY)) ?? 0;
+      const tailRecord = { type: 'note', id: 'fault-tail-valid' } as unknown as WireRecord;
+      log1.append(scope, KEY, tailRecord);
+      await log1.flush(scope, KEY);
+      await log1.dispose();
+
+      await sealColdSegments(storage, scope, KEY, sealedCut, {
+        codec: 'zstd',
+        reclaim: true,
+        segmentBytes: 64 * 1024,
+        keepHeadBytes: 0,
+      });
+      await appendFile(storage.pathFor(scope, KEY)!, '{"type":"note","id":"torn-under-fault"');
+
+      failKey = `${KEY}.segments.json`;
+      log2 = createTestAppendLogStore(storage);
+      log2.append(scope, KEY, { type: 'note', id: 'retry-1' } as unknown as WireRecord);
+      await expect(log2.flush(scope, KEY)).rejects.toMatchObject({
+        code: StorageErrors.codes.STORAGE_IO_FAILED,
+        details: expect.objectContaining({ committed: false }),
+      });
+      await log2.dispose();
+      log2 = undefined;
+
+      expect(await readColdManifestSummary(storage, scope, KEY)).toBeDefined();
+      expect(await logicalByteSize(storage, scope, KEY)).toBe((await storage.size(scope, KEY)) ?? 0);
+      expect(await storage.read(scope, `${KEY}.generation`)).toBeUndefined();
+
+      failKey = `${KEY}.generation`;
+      log3 = createTestAppendLogStore(storage);
+      log3.append(scope, KEY, { type: 'note', id: 'retry-2' } as unknown as WireRecord);
+      await expect(log3.flush(scope, KEY)).rejects.toMatchObject({
+        code: StorageErrors.codes.STORAGE_IO_FAILED,
+        details: expect.objectContaining({ committed: false }),
+      });
+      await log3.dispose();
+      log3 = undefined;
+
+      expect(await readColdManifestSummary(storage, scope, KEY)).toBeDefined();
+      expect(await logicalByteSize(storage, scope, KEY)).toBe((await storage.size(scope, KEY)) ?? 0);
+      expect(await storage.read(scope, `${KEY}.generation`)).toBeUndefined();
+      expect(failCount).toBeGreaterThanOrEqual(2);
+
+      failKey = undefined;
+      log4 = createTestAppendLogStore(storage);
+      log4.append(scope, KEY, { type: 'note', id: 'recovered-after-faults' } as unknown as WireRecord);
+      await log4.flush(scope, KEY);
+      const ids: string[] = [];
+      for await (const rec of log4.read<WireRecord>(scope, KEY)) {
+        ids.push((rec as unknown as { id: string }).id);
+      }
+      expect(ids).toEqual([
+        ...initialRecords.map((r) => (r as unknown as { id: string }).id),
+        'fault-tail-valid',
+        'recovered-after-faults',
+      ]);
+    } finally {
+      await log2?.dispose();
+      await log3?.dispose();
+      await log4?.dispose();
+      await storage.close();
+      closeSparseFileWorker();
       await rm(root, { recursive: true, force: true });
     }
   }, 20_000);

@@ -2667,7 +2667,12 @@ export class TranscriptService {
           }
         } catch (error: unknown) {
           if (!signal.aborted) {
-            this.deps.logger?.warn({ sessionId, agentId, error }, 'transcript: durability clearance failed; keeping resident history');
+            const rawDetails = (error as { details?: { readonly reason?: unknown } } | undefined)?.details;
+            const reason = typeof rawDetails?.reason === 'string' ? rawDetails.reason : undefined;
+            this.deps.logger?.warn(
+              reason === undefined ? { sessionId, agentId, error } : { sessionId, agentId, error, reason },
+              'transcript: durability clearance failed; keeping resident history',
+            );
           }
         }
       },
@@ -3229,8 +3234,10 @@ export class TranscriptService {
   private logTranscriptFailure(sessionId: string, agentId: string, error: unknown): void {
     const code = (error as NodeJS.ErrnoException | undefined)?.code;
     const detail = code ?? (error instanceof Error ? error.message : String(error));
+    const rawDetails = (error as { details?: { readonly reason?: unknown } } | undefined)?.details;
+    const reason = typeof rawDetails?.reason === 'string' ? rawDetails.reason : undefined;
     this.deps.logger?.warn(
-      { sessionId, agentId, err: detail },
+      reason === undefined ? { sessionId, agentId, err: detail } : { sessionId, agentId, err: detail, reason },
       'transcript: history snapshot unavailable',
     );
   }
@@ -6771,7 +6778,6 @@ export class TranscriptService {
     budget: AnchorReadBudget, signal?: AbortSignal): Promise<AgentTranscriptSnapshot | undefined> {
     signal?.throwIfAborted();
     this.assertReadableAgent(sessionId, agentId);
-    const { fingerprint } = seek;
     const fileSize = info.size;
     const end = Math.min(fileSize, Math.max(0, seek.at));
     const cached = this.anchorWindows.get(wirePath);
@@ -7484,7 +7490,7 @@ async function verifySealedWireBytes(wirePath: string, wire: WireTranscriptRecei
 
 async function readWireTail(wirePath: string, size: number, length: number, signal: AbortSignal): Promise<Buffer> {
   if (length === 0) return Buffer.alloc(0);
-  const logical = await openLogicalWire(wirePath);
+  const logical = await openLogicalWire(wirePath, signal);
   if (logical !== undefined) {
     try {
       if (logical.size !== size) return Buffer.alloc(0);

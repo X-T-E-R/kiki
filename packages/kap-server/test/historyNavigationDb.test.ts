@@ -515,4 +515,28 @@ describe('history navigation schema 4 postings', () => {
       expect(db.readManifest('ws\0s3\0main')?.generation).toBe('g3');
     } finally { db.close(); await rm(home, { recursive: true, force: true }); }
   });
+
+  it('coerces fractional numeric timestamps into STRICT INTEGER columns without throwing', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'history-strict-int-'));
+    const path = join(home, 'navigation.sqlite');
+    const db = await HistoryNavigationDb.open(path);
+    try {
+      const rowKey = ['ws', 's1', 'main', 'turn', '1', '', '', ''].join('\0');
+      await db.put(HISTORY_NAV_COLLECTION, rowKey, {
+        workspace: 'ws',
+        session: 's1',
+        agent: 'main',
+        kind: 'turn',
+        turn: 1.9,
+        active: true,
+        position: 42.5,
+        time: 1796032049439.375,
+      });
+      const stored = await db.get<{ turn: number; position?: number; time?: number }>(HISTORY_NAV_COLLECTION, rowKey);
+      expect(stored).toMatchObject({ turn: 1, position: 42, time: 1796032049439 });
+    } finally {
+      db.close();
+      await rm(home, { recursive: true, force: true });
+    }
+  });
 });

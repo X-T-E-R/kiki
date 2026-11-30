@@ -6,6 +6,8 @@ import { inflateRawSync } from 'node:zlib';
 
 import { ISessionIndex, ISessionManager, type IHistoryArchive, type Scope } from '@kiki/agent-core-v2';
 import { exportSessionDirectory } from '@kiki/agent-core-v2/app/sessionExport/sessionExportService';
+import { AppendLogStore } from '@kiki/agent-core-v2/persistence/backends/node-fs/appendLogStore';
+import { FileStorageService } from '@kiki/agent-core-v2/persistence/backends/node-fs/fileStorageService';
 import { closeSparseFileWorker } from '@kiki/agent-core-v2/persistence/backends/node-fs/sparseFile';
 import {
   compactRetainedSession,
@@ -399,6 +401,102 @@ describe('sealed journal consumers', () => {
       expect(hits.rows.length).toBeGreaterThan(0);
     } finally {
       searchIndex.close();
+      closeSparseFileWorker();
+    }
+  }, 30_000);
+
+  it('keeps TranscriptService cold snapshots and tail reads healthy after torn-tail repair and resumed appends on a compacted sparse journal', async () => {
+    home = await mkdtemp(join(tmpdir(), 'cold-torn-resume-'));
+    const sessionDir = join(home, 'sessions', WORKSPACE_ID, SESSION_ID);
+    const agentDir = join(sessionDir, 'agents', 'main');
+    const wirePath = join(agentDir, 'wire.jsonl');
+    const records: string[] = [];
+    for (let i = 1; i <= 110; i += 1) {
+      records.push(
+        line({
+          type: 'turn.prompt',
+          turnId: i,
+          promptId: `p-${i}`,
+          input: [{ type: 'text', text: `TURN_${i} ${'RESUMED_COLD_PAD_'.repeat(180)}` }],
+          origin: { kind: 'user' },
+          time: 1000 + i * 10,
+        }),
+        line({
+          type: 'context.append_message',
+          time: 1000 + i * 10,
+          message: {
+            role: 'user',
+            origin: { kind: 'user' },
+            content: [{ type: 'text', text: `TURN_${i} ${'RESUMED_COLD_PAD_'.repeat(180)}` }],
+          },
+        }),
+        line({ type: 'turn.ended', turnId: i, reason: 'completed', time: 1005 + i * 10 }),
+      );
+    }
+    await mkdir(agentDir, { recursive: true });
+    await writeFile(wirePath, Buffer.from(records.join('')));
+    await writeFile(join(sessionDir, 'state.json'), JSON.stringify({ title: 'Torn Tail Resume Session' }));
+
+    const compacted = await compactRetainedSession(sessionDir, {
+      segmentBytes: 128 * 1024,
+      hotTailBytes: 64 * 1024,
+    });
+    expect(compacted.compactedJournals).toBe(1);
+
+    await appendFile(wirePath, '{"type":"turn.prompt","turnId":111,"promptId":"torn');
+
+    const storage = new FileStorageService(sessionDir);
+    const appendLog = new AppendLogStore(storage);
+    const core = {
+      accessor: {
+        get: (token: unknown) => token === ISessionIndex
+          ? { get: async (id: string) => id === SESSION_ID ? { workspaceId: WORKSPACE_ID } : undefined }
+          : token === ISessionManager
+            ? { get: () => undefined, list: () => [] }
+            : undefined,
+      },
+    } as unknown as Scope;
+    const service = new TranscriptService({ homeDir: home, core });
+    try {
+      appendLog.append('agents/main', 'wire.jsonl', {
+        type: 'turn.prompt',
+        turnId: 111,
+        promptId: 'p-111',
+        input: [{ type: 'text', text: 'RESUMED_AFTER_TORN_TAIL_111' }],
+        origin: { kind: 'user' },
+        time: 9110,
+      });
+      appendLog.append('agents/main', 'wire.jsonl', {
+        type: 'turn.ended',
+        turnId: 111,
+        reason: 'completed',
+        time: 9115,
+      });
+      await appendLog.flush('agents/main', 'wire.jsonl');
+
+      const coldSnap = await service.readColdSnapshot(SESSION_ID, 'main');
+      expect(coldSnap).toBeDefined();
+      expect(
+        coldSnap!.items.some((item) => item.kind === 'turn' && item.prompt?.startsWith('TURN_1 ')),
+      ).toBe(true);
+      expect(
+        coldSnap!.items.some((item) => item.kind === 'turn' && item.prompt === 'RESUMED_AFTER_TORN_TAIL_111'),
+      ).toBe(true);
+
+      const tailSnap = await service.readColdSnapshot(SESSION_ID, 'main', undefined, undefined, undefined, true);
+      expect(tailSnap).toBeDefined();
+      expect(
+        tailSnap!.items.some((item) => item.kind === 'turn' && item.prompt === 'RESUMED_AFTER_TORN_TAIL_111'),
+      ).toBe(true);
+
+      expect((await service.readColdTodos(SESSION_ID, 'main'))?.todos).toEqual([]);
+
+      const unsealed = await unsealRetainedSession(sessionDir);
+      expect(unsealed.unsealedJournals).toBe(1);
+    } finally {
+      await appendLog.dispose();
+      await storage.close();
+      service.dispose();
       closeSparseFileWorker();
     }
   }, 30_000);
