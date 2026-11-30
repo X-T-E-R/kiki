@@ -61,6 +61,8 @@ function parseMobileMemoryBudgetMb(
   return Number.isSafeInteger(parsed) && parsed >= 64 ? parsed : undefined;
 }
 
+export { computeMainHeapMb, parseExplicitMainHeapMb } from './workerHeapPolicy';
+
 export function resourceDefaults(hardware: ResourceHardware = { parallelism: availableParallelism(), memoryBytes: totalmem() }) {
   const memoryMiB = Math.floor(hardware.memoryBytes / 1024 / 1024);
   const spareCpus = Math.max(1, hardware.parallelism - 1);
@@ -114,19 +116,19 @@ export function resourceDefaults(hardware: ResourceHardware = { parallelism: ava
       residentHeapBytes: residentHeapMiB * 1024 * 1024,
     };
   }
-  const workerHeapMb = Math.max(512, Math.floor(memoryMiB / 64));
-  const cpuWorkers = Math.max(1, Math.min(spareCpus, Math.floor(memoryMiB / 4 / workerHeapMb)));
+  const workerHeapMb = Math.min(768, Math.max(256, Math.floor(memoryMiB / 48)));
+  const cpuWorkers = Math.max(1, Math.min(8, spareCpus, Math.floor(memoryMiB / 8 / workerHeapMb)));
   return {
     workerHeapMb,
-    searchIndexerSoftMb: workerHeapMb * 2 + 256,
-    searchIndexerHardMb: workerHeapMb * 3 + 256,
+    searchIndexerSoftMb: Math.min(1536, workerHeapMb * 2 + 256),
+    searchIndexerHardMb: Math.min(2304, workerHeapMb * 3 + 256),
     cpuWorkers,
     workerQueue: Math.max(128, hardware.parallelism * 16),
     cpuQueue: Math.max(128, cpuWorkers * 16),
     cpuQueuedBytes: Math.max(64, Math.floor(memoryMiB / 128)) * 1024 * 1024,
-    liveSessions: Math.max(16, Math.floor(memoryMiB / 128)),
+    liveSessions: Math.max(12, Math.min(64, Math.floor(memoryMiB / 512))),
     queuedRestores: Math.max(128, hardware.parallelism * 16),
-    residentHeapBytes: Math.max(256, Math.floor(memoryMiB / 8)) * 1024 * 1024,
+    residentHeapBytes: Math.min(4096, Math.max(256, Math.floor(memoryMiB / 8))) * 1024 * 1024,
   };
 }
 

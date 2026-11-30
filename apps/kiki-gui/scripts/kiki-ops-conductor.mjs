@@ -31,6 +31,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   assertEvidenceRef,
   assertFullCommit,
+  BUNDLED_NODE_RUNTIME_KIND,
+  BUNDLED_NODE_WIN_REL,
   DESKTOP_EXE,
   ELECTRON_SINGLE_BINARY_RUNTIME_KIND,
   FULL_COMMIT_RE,
@@ -40,6 +42,8 @@ import {
   RECEIPT_FILE_NAME,
   RECEIPT_SCHEMA_VERSION,
   RECEIPT_SCHEMA_VERSION_V2,
+  RECEIPT_SCHEMA_VERSION_V3,
+  resolveBundledNodeRel,
   resolveV2Layout,
   SERVER_ENTRY_MJS,
   SERVER_EXE,
@@ -612,6 +616,8 @@ function resolveActiveReleaseInfo(runtimeRoot) {
   const desktopPath = join(activeDir, DESKTOP_EXE);
   const serverPath = join(activeDir, SERVER_EXE);
 
+  const bundledNodeDefaultPath = join(activeDir, ...BUNDLED_NODE_WIN_REL.split('/'));
+
   let schemaVersion = null;
   if (activeManifest !== null) {
     schemaVersion = getReceiptSchemaVersion(activeManifest);
@@ -622,27 +628,41 @@ function resolveActiveReleaseInfo(runtimeRoot) {
     }
   } else if (existsSync(serverPath)) {
     schemaVersion = RECEIPT_SCHEMA_VERSION;
+  } else if (existsSync(bundledNodeDefaultPath) && resolveV2Layout(activeDir) !== null) {
+    schemaVersion = RECEIPT_SCHEMA_VERSION_V3;
   } else if (resolveV2Layout(activeDir) !== null) {
     schemaVersion = RECEIPT_SCHEMA_VERSION_V2;
   } else {
     throw new Error(
-      `Active runtime binaries are missing under ${activeDir} (expected ${DESKTOP_EXE} with ${SERVER_EXE} or v2 ${SERVER_ENTRY_MJS}).`,
+      `Active runtime binaries are missing under ${activeDir} (expected ${DESKTOP_EXE} with ${SERVER_EXE} or v2/v3 ${SERVER_ENTRY_MJS}).`,
     );
   }
 
-  if (schemaVersion === RECEIPT_SCHEMA_VERSION_V2) {
+  if (schemaVersion === RECEIPT_SCHEMA_VERSION_V3 || schemaVersion === RECEIPT_SCHEMA_VERSION_V2) {
     const v2Layout = resolveV2Layout(activeDir, activeManifest);
     if (!existsSync(desktopPath) || v2Layout === null) {
       throw new Error(
-        `Active Electron v2 runtime artifacts are missing under ${activeDir} (expected ${DESKTOP_EXE}, ${SERVER_ENTRY_MJS}, and ${NATIVE_ADDONS_JSON}).`,
+        `Active v${schemaVersion} runtime artifacts are missing under ${activeDir} (expected ${DESKTOP_EXE}, ${SERVER_ENTRY_MJS}, and ${NATIVE_ADDONS_JSON}).`,
       );
     }
     const serverEntryPath = join(activeDir, v2Layout.serverEntryRel);
     const nativeAddonsPath = join(activeDir, v2Layout.nativeAddonsRel);
     if (!existsSync(serverEntryPath) || !existsSync(nativeAddonsPath)) {
       throw new Error(
-        `Active Electron v2 runtime artifacts are missing under ${activeDir} (expected ${v2Layout.serverEntryPosix} and ${v2Layout.nativeAddonsPosix}).`,
+        `Active v${schemaVersion} runtime artifacts are missing under ${activeDir} (expected ${v2Layout.serverEntryPosix} and ${v2Layout.nativeAddonsPosix}).`,
       );
+    }
+    let expectedActiveServer = desktopPath;
+    if (schemaVersion === RECEIPT_SCHEMA_VERSION_V3) {
+      const { nodeRel, nodePosix } = resolveBundledNodeRel(activeManifest);
+      const nodePath = join(activeDir, nodeRel);
+      if (!existsSync(nodePath)) {
+        throw new Error(
+          `Active bundled-node v3 runtime binary is missing under ${activeDir} (expected ${nodePosix}).`,
+        );
+      }
+      sha256File(nodePath);
+      expectedActiveServer = nodePath;
     }
     const desktop = sha256File(desktopPath);
     const serverEntry = sha256File(serverEntryPath);
@@ -654,9 +674,9 @@ function resolveActiveReleaseInfo(runtimeRoot) {
       );
     }
     return {
-      schemaVersion: RECEIPT_SCHEMA_VERSION_V2,
+      schemaVersion,
       releaseId: computed,
-      expectedActiveServer: desktopPath,
+      expectedActiveServer,
     };
   }
 
@@ -701,12 +721,35 @@ export function classifyRuntimeServerPath(runtimeRoot, executablePath) {
     };
   }
   const expectedActiveDesktop = normalizeComparePath(join(activeDir, DESKTOP_EXE));
+  const activeManifestForClassify = readJsonIfExists(join(activeDir, 'active-release.json'));
+  const activeNodeInfo = resolveBundledNodeRel(activeManifestForClassify);
+  const expectedActiveBundledNode = normalizeComparePath(join(activeDir, activeNodeInfo.nodeRel));
+  if (normExe === expectedActiveBundledNode) {
+    const manifestSchema =
+      activeManifestForClassify !== null ? getReceiptSchemaVersion(activeManifestForClassify) : null;
+    const isV3Active =
+      manifestSchema === RECEIPT_SCHEMA_VERSION_V3 ||
+      (activeManifestForClassify === null &&
+        !existsSync(join(activeDir, SERVER_EXE)) &&
+        resolveV2Layout(activeDir) !== null);
+    if (!isV3Active) return null;
+    const info = resolveActiveReleaseInfo(normRoot);
+    return {
+      layout: 'active',
+      releaseId: info.releaseId,
+      executablePath: cleanedExe,
+      schemaVersion: RECEIPT_SCHEMA_VERSION_V3,
+    };
+  }
   if (normExe === expectedActiveDesktop) {
-    const activeManifest = readJsonIfExists(join(activeDir, 'active-release.json'));
-    const manifestSchema = activeManifest !== null ? getReceiptSchemaVersion(activeManifest) : null;
+    const manifestSchema =
+      activeManifestForClassify !== null ? getReceiptSchemaVersion(activeManifestForClassify) : null;
     const isV2Active =
       manifestSchema === RECEIPT_SCHEMA_VERSION_V2 ||
-      (activeManifest === null && !existsSync(join(activeDir, SERVER_EXE)) && resolveV2Layout(activeDir) !== null);
+      (activeManifestForClassify === null &&
+        !existsSync(join(activeDir, SERVER_EXE)) &&
+        !existsSync(join(activeDir, activeNodeInfo.nodeRel)) &&
+        resolveV2Layout(activeDir) !== null);
     if (!isV2Active) return null;
     const info = resolveActiveReleaseInfo(normRoot);
     return {
@@ -721,34 +764,19 @@ export function classifyRuntimeServerPath(runtimeRoot, executablePath) {
   if (normExe.startsWith(releasesPrefix)) {
     const rel = relative(releasesDir, resolve(cleanedExe));
     const parts = rel.split(/[/\\]+/);
-    if (parts.length === 2 && RELEASE_ID_RE.test(parts[0])) {
+    if (parts.length >= 2 && RELEASE_ID_RE.test(parts[0])) {
       const [expectedDesktopPrefix, expectedServerPrefix] = parts[0].split('-');
-      const exeName = parts[1].toLowerCase();
-      if (exeName === SERVER_EXE) {
-        if (existsSync(cleanedExe)) {
-          const server = sha256File(cleanedExe);
-          if (server.sha256.slice(0, 24) !== expectedServerPrefix) {
-            throw new Error(
-              `Release server binary digest mismatch at ${cleanedExe}: expected prefix ${expectedServerPrefix}, got ${server.sha256.slice(0, 24)}.`,
-            );
-          }
-        }
-        return {
-          layout: 'releases',
-          releaseId: parts[0],
-          executablePath: cleanedExe,
-          schemaVersion: RECEIPT_SCHEMA_VERSION,
-        };
-      }
-      if (exeName === DESKTOP_EXE) {
-        const releaseDir = join(releasesDir, parts[0]);
+      const releaseDir = join(releasesDir, parts[0]);
+      const relSubPosix = parts.slice(1).join('/').toLowerCase();
+      if (relSubPosix === BUNDLED_NODE_WIN_REL) {
         const v2Layout = resolveV2Layout(releaseDir);
         if (v2Layout === null) return null;
-        if (existsSync(cleanedExe)) {
-          const desktop = sha256File(cleanedExe);
+        const desktopExePath = join(releaseDir, DESKTOP_EXE);
+        if (existsSync(desktopExePath)) {
+          const desktop = sha256File(desktopExePath);
           if (desktop.sha256.slice(0, 24) !== expectedDesktopPrefix) {
             throw new Error(
-              `Release desktop binary digest mismatch at ${cleanedExe}: expected prefix ${expectedDesktopPrefix}, got ${desktop.sha256.slice(0, 24)}.`,
+              `Release desktop binary digest mismatch at ${desktopExePath}: expected prefix ${expectedDesktopPrefix}, got ${desktop.sha256.slice(0, 24)}.`,
             );
           }
           const serverEntry = sha256File(join(releaseDir, v2Layout.serverEntryRel));
@@ -762,8 +790,51 @@ export function classifyRuntimeServerPath(runtimeRoot, executablePath) {
           layout: 'releases',
           releaseId: parts[0],
           executablePath: cleanedExe,
-          schemaVersion: RECEIPT_SCHEMA_VERSION_V2,
+          schemaVersion: RECEIPT_SCHEMA_VERSION_V3,
         };
+      }
+      if (parts.length === 2) {
+        const exeName = parts[1].toLowerCase();
+        if (exeName === SERVER_EXE) {
+          if (existsSync(cleanedExe)) {
+            const server = sha256File(cleanedExe);
+            if (server.sha256.slice(0, 24) !== expectedServerPrefix) {
+              throw new Error(
+                `Release server binary digest mismatch at ${cleanedExe}: expected prefix ${expectedServerPrefix}, got ${server.sha256.slice(0, 24)}.`,
+              );
+            }
+          }
+          return {
+            layout: 'releases',
+            releaseId: parts[0],
+            executablePath: cleanedExe,
+            schemaVersion: RECEIPT_SCHEMA_VERSION,
+          };
+        }
+        if (exeName === DESKTOP_EXE) {
+          const v2Layout = resolveV2Layout(releaseDir);
+          if (v2Layout === null) return null;
+          if (existsSync(cleanedExe)) {
+            const desktop = sha256File(cleanedExe);
+            if (desktop.sha256.slice(0, 24) !== expectedDesktopPrefix) {
+              throw new Error(
+                `Release desktop binary digest mismatch at ${cleanedExe}: expected prefix ${expectedDesktopPrefix}, got ${desktop.sha256.slice(0, 24)}.`,
+              );
+            }
+            const serverEntry = sha256File(join(releaseDir, v2Layout.serverEntryRel));
+            if (serverEntry.sha256.slice(0, 24) !== expectedServerPrefix) {
+              throw new Error(
+                `Release server entry digest mismatch at ${join(releaseDir, v2Layout.serverEntryRel)}: expected prefix ${expectedServerPrefix}, got ${serverEntry.sha256.slice(0, 24)}.`,
+              );
+            }
+          }
+          return {
+            layout: 'releases',
+            releaseId: parts[0],
+            executablePath: cleanedExe,
+            schemaVersion: RECEIPT_SCHEMA_VERSION_V2,
+          };
+        }
       }
     }
   }
@@ -807,10 +878,10 @@ export function validateCandidateReceipt(candidateRoot, expectedCommit) {
   const desktop = sha256File(desktopPath);
   assertReceiptFileMatches(receipt.files?.[DESKTOP_EXE], desktop, DESKTOP_EXE);
 
-  if (schemaVersion === RECEIPT_SCHEMA_VERSION_V2) {
+  if (schemaVersion === RECEIPT_SCHEMA_VERSION_V3 || schemaVersion === RECEIPT_SCHEMA_VERSION_V2) {
     const v2Layout = resolveV2Layout(fullCandidate, receipt);
     if (v2Layout === null) {
-      throw new Error(`Electron v2 build artifacts (${SERVER_ENTRY_MJS} / ${NATIVE_ADDONS_JSON}) are missing in ${fullCandidate}.`);
+      throw new Error(`v${schemaVersion} build artifacts (${SERVER_ENTRY_MJS} / ${NATIVE_ADDONS_JSON}) are missing in ${fullCandidate}.`);
     }
     const serverEntry = sha256File(join(fullCandidate, v2Layout.serverEntryRel));
     const nativeAddons = sha256File(join(fullCandidate, v2Layout.nativeAddonsRel));
@@ -818,6 +889,15 @@ export function validateCandidateReceipt(candidateRoot, expectedCommit) {
     const addonsExpected = receipt.files?.[NATIVE_ADDONS_JSON] ?? receipt.files?.[v2Layout.nativeAddonsPosix];
     assertReceiptFileMatches(entryExpected, serverEntry, SERVER_ENTRY_MJS);
     assertReceiptFileMatches(addonsExpected, nativeAddons, NATIVE_ADDONS_JSON);
+    let bundledNode;
+    let nodeRelativePath;
+    if (schemaVersion === RECEIPT_SCHEMA_VERSION_V3) {
+      const resolvedNode = resolveBundledNodeRel(receipt);
+      nodeRelativePath = resolvedNode.nodePosix;
+      bundledNode = sha256File(join(fullCandidate, resolvedNode.nodeRel));
+      const nodeExpected = receipt.files?.[resolvedNode.nodePosix];
+      assertReceiptFileMatches(nodeExpected, bundledNode, resolvedNode.nodePosix);
+    }
     let appAsar;
     if (v2Layout.isUnpacked && v2Layout.appAsarRel && receipt.files?.[v2Layout.appAsarPosix]) {
       appAsar = sha256File(join(fullCandidate, v2Layout.appAsarRel));
@@ -825,8 +905,12 @@ export function validateCandidateReceipt(candidateRoot, expectedCommit) {
     }
     return {
       candidateRoot: fullCandidate,
-      schemaVersion: RECEIPT_SCHEMA_VERSION_V2,
-      runtimeKind: ELECTRON_SINGLE_BINARY_RUNTIME_KIND,
+      schemaVersion,
+      runtimeKind:
+        schemaVersion === RECEIPT_SCHEMA_VERSION_V3
+          ? BUNDLED_NODE_RUNTIME_KIND
+          : ELECTRON_SINGLE_BINARY_RUNTIME_KIND,
+      ...(nodeRelativePath ? { nodeRelativePath } : {}),
       sourceCommit,
       acceptanceRef,
       checkRef,
@@ -834,6 +918,7 @@ export function validateCandidateReceipt(candidateRoot, expectedCommit) {
       desktop,
       serverEntry,
       nativeAddons,
+      ...(bundledNode ? { bundledNode } : {}),
       ...(appAsar ? { appAsar } : {}),
     };
   }
@@ -1706,11 +1791,14 @@ export async function verifySpaceHealth({
   try {
     expectedActiveServer = resolveActiveReleaseInfo(resolvedRuntime).expectedActiveServer;
   } catch {
-    expectedActiveServer = join(
-      resolvedRuntime,
-      'active',
-      srv.schemaVersion === RECEIPT_SCHEMA_VERSION_V2 ? DESKTOP_EXE : SERVER_EXE,
-    );
+    expectedActiveServer =
+      srv.schemaVersion === RECEIPT_SCHEMA_VERSION_V3
+        ? join(resolvedRuntime, 'active', ...BUNDLED_NODE_WIN_REL.split('/'))
+        : join(
+            resolvedRuntime,
+            'active',
+            srv.schemaVersion === RECEIPT_SCHEMA_VERSION_V2 ? DESKTOP_EXE : SERVER_EXE,
+          );
   }
   if (normalizeComparePath(srv.executablePath) !== normalizeComparePath(expectedActiveServer)) {
     return {

@@ -11,8 +11,10 @@ const policy = import.meta.resolve('@kiki/node-sdk/worker-heap-policy');
 const launcher = new URL('../../src/native/main-heap.ts', import.meta.url).href;
 
 it('sizes the main heap and exempts short commands', () => {
-  expect(mainHeapMb(16 * 1024 ** 3, false)).toBe(8192);
-  expect(mainHeapMb(64 * 1024 ** 3, false)).toBe(16384);
+  expect(mainHeapMb(8 * 1024 ** 3, false)).toBe(2048);
+  expect(mainHeapMb(16 * 1024 ** 3, false)).toBe(4096);
+  expect(mainHeapMb(32 * 1024 ** 3, false)).toBe(8192);
+  expect(mainHeapMb(64 * 1024 ** 3, false)).toBe(8192);
   expect(mainHeapMb(4 * 1024 ** 3, true)).toBe(1536);
   expect(mainHeapMb(8 * 1024 ** 3, true)).toBe(2048);
   expect(mainHeapMb(64 * 1024 ** 3, true)).toBe(2048);

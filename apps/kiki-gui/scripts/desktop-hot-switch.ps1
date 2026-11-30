@@ -354,6 +354,11 @@ function Test-IsElectronServerCommandLine([string]$CommandLine) {
     return ($CommandLine -match '(?i)(?:^|[\s"''\\\/])server-entry\.mjs(?:["''\s]|$)')
 }
 
+function Test-IsBundledNodeServerCommandLine([string]$CommandLine) {
+    if ([string]::IsNullOrWhiteSpace($CommandLine)) { return $false }
+    return ((Test-IsElectronServerCommandLine $CommandLine) -and ($CommandLine -match '(?i)(?:^|\s)serve(?:\s|$)'))
+}
+
 function Test-IsChromiumSubprocessCommandLine([string]$CommandLine) {
     if ([string]::IsNullOrWhiteSpace($CommandLine)) { return $false }
     return ($CommandLine -match '(?i)(?:^|\s)--type=')
@@ -367,7 +372,7 @@ function Test-IsElectronBackendHelperCommandLine([string]$CommandLine) {
 function Strip-LeadingServerEntryArgument([string]$LaunchArgs) {
     if ([string]::IsNullOrWhiteSpace($LaunchArgs)) { return '' }
     $trimmed = $LaunchArgs.Trim()
-    if ($trimmed -match '^(?i)(?:--max[-_]old[-_]space[-_]size=\d+\s+)*(?:"[^"]*server-entry\.mjs"|''[^'']*server-entry\.mjs''|\S*server-entry\.mjs)(?:\s+(.*))?$') {
+    if ($trimmed -match '^(?i)(?:(?:--use-system-ca|--max[-_]old[-_]space[-_]size=\d+)\s+)*(?:"[^"]*server-entry\.mjs"|''[^'']*server-entry\.mjs''|\S*server-entry\.mjs)(?:\s+(.*))?$') {
         if ($Matches.ContainsKey(1) -and $null -ne $Matches[1]) { return ([string]$Matches[1]).Trim() }
         return ''
     }
@@ -382,10 +387,11 @@ function Get-OtherActiveServerPids([int[]]$OwnedPids = @()) {
     $activePath = Get-ActivePath $runtime
     $expectedActiveServer = Join-Path $activePath 'kiki-server.exe'
     $expectedActiveDesktop = Join-Path $activePath 'kiki-desktop.exe'
-    $desktopCmdByPid = @{}
+    $expectedActiveBundledNode = Join-Path $activePath 'resources\runtime\node\node.exe'
+    $cmdByPid = @{}
     try {
-        foreach ($wmiProc in @(Get-CimInstance Win32_Process -Filter "Name='kiki-desktop.exe'" -ErrorAction SilentlyContinue)) {
-            $desktopCmdByPid[[int]$wmiProc.ProcessId] = [string]$wmiProc.CommandLine
+        foreach ($wmiProc in @(Get-CimInstance Win32_Process -Filter "Name='kiki-desktop.exe' OR Name='node.exe'" -ErrorAction SilentlyContinue)) {
+            $cmdByPid[[int]$wmiProc.ProcessId] = [string]$wmiProc.CommandLine
         }
     } catch {}
     $otherPids = @()
@@ -393,7 +399,7 @@ function Get-OtherActiveServerPids([int[]]$OwnedPids = @()) {
         try {
             if ($proc.HasExited) { continue }
             $procPath = Get-ProcessPathSafe $proc
-            if ($procPath -and ($procPath -ieq $expectedActiveServer) -and (-not $ownedSet.Contains([int]$proc.Id))) {
+            if ($procPath -and ((Get-FullPath $procPath) -ieq $expectedActiveServer) -and (-not $ownedSet.Contains([int]$proc.Id))) {
                 $otherPids += [int]$proc.Id
             }
         } catch {}
@@ -402,8 +408,18 @@ function Get-OtherActiveServerPids([int[]]$OwnedPids = @()) {
         try {
             if ($proc.HasExited) { continue }
             $procPath = Get-ProcessPathSafe $proc
-            $cmdLine = if ($desktopCmdByPid.ContainsKey([int]$proc.Id)) { $desktopCmdByPid[[int]$proc.Id] } else { '' }
-            if ($procPath -and ($procPath -ieq $expectedActiveDesktop) -and ((Test-IsElectronServerCommandLine $cmdLine) -or (Test-IsElectronBackendHelperCommandLine $cmdLine)) -and (-not $ownedSet.Contains([int]$proc.Id))) {
+            $cmdLine = if ($cmdByPid.ContainsKey([int]$proc.Id)) { $cmdByPid[[int]$proc.Id] } else { '' }
+            if ($procPath -and ((Get-FullPath $procPath) -ieq $expectedActiveDesktop) -and ((Test-IsElectronServerCommandLine $cmdLine) -or (Test-IsElectronBackendHelperCommandLine $cmdLine)) -and (-not $ownedSet.Contains([int]$proc.Id))) {
+                $otherPids += [int]$proc.Id
+            }
+        } catch {}
+    }
+    foreach ($proc in @(Get-Process -Name 'node' -ErrorAction SilentlyContinue)) {
+        try {
+            if ($proc.HasExited) { continue }
+            $procPath = Get-ProcessPathSafe $proc
+            $cmdLine = if ($cmdByPid.ContainsKey([int]$proc.Id)) { $cmdByPid[[int]$proc.Id] } else { '' }
+            if ($procPath -and ((Get-FullPath $procPath) -ieq $expectedActiveBundledNode) -and ((Test-IsBundledNodeServerCommandLine $cmdLine) -or (Test-IsElectronBackendHelperCommandLine $cmdLine)) -and (-not $ownedSet.Contains([int]$proc.Id))) {
                 $otherPids += [int]$proc.Id
             }
         } catch {}
@@ -413,15 +429,27 @@ function Get-OtherActiveServerPids([int[]]$OwnedPids = @()) {
 
 function Get-RuntimeServerBinaryInfo([string]$BinaryPath, [string]$CommandLine = '') {
     if ([string]::IsNullOrWhiteSpace($BinaryPath)) { return $null }
+    $normBinary = Get-FullPath $BinaryPath
     $activePath = Get-ActivePath $runtime
     $expectedActiveServer = Join-Path $activePath 'kiki-server.exe'
     $expectedActiveDesktop = Join-Path $activePath 'kiki-desktop.exe'
-    if ($BinaryPath -ieq $expectedActiveServer) {
+    $expectedActiveBundledNode = Join-Path $activePath 'resources\runtime\node\node.exe'
+    if ($normBinary -ieq $expectedActiveServer) {
         $activeReleaseId = Resolve-ActiveReleaseId $runtime
         if ([string]::IsNullOrWhiteSpace($activeReleaseId)) { return $null }
         return [pscustomobject]@{ layout = 'active'; releaseId = $activeReleaseId; executablePath = $BinaryPath; schemaVersion = 1 }
     }
-    if ($BinaryPath -ieq $expectedActiveDesktop) {
+    if ($normBinary -ieq $expectedActiveBundledNode) {
+        $activeManifest = Read-ActiveManifest $runtime -AllowMissing
+        $activeSchema = if ($null -ne $activeManifest) { Get-ManifestSchemaVersion $activeManifest } else { Get-DirectoryReleaseSchemaVersion $activePath }
+        if ($activeSchema -eq 3 -and ([string]::IsNullOrWhiteSpace($CommandLine) -or (Test-IsBundledNodeServerCommandLine $CommandLine) -or (Test-IsElectronBackendHelperCommandLine $CommandLine))) {
+            $activeReleaseId = Resolve-ActiveReleaseId $runtime
+            if ([string]::IsNullOrWhiteSpace($activeReleaseId)) { return $null }
+            return [pscustomobject]@{ layout = 'active'; releaseId = $activeReleaseId; executablePath = $BinaryPath; schemaVersion = 3 }
+        }
+        return $null
+    }
+    if ($normBinary -ieq $expectedActiveDesktop) {
         $activeManifest = Read-ActiveManifest $runtime -AllowMissing
         $activeSchema = if ($null -ne $activeManifest) { Get-ManifestSchemaVersion $activeManifest } else { Get-DirectoryReleaseSchemaVersion $activePath }
         if ($activeSchema -eq 2 -and ([string]::IsNullOrWhiteSpace($CommandLine) -or (Test-IsElectronServerCommandLine $CommandLine) -or (Test-IsElectronBackendHelperCommandLine $CommandLine))) {
@@ -430,15 +458,21 @@ function Get-RuntimeServerBinaryInfo([string]$BinaryPath, [string]$CommandLine =
             return [pscustomobject]@{ layout = 'active'; releaseId = $activeReleaseId; executablePath = $BinaryPath; schemaVersion = 2 }
         }
     }
-    $releasesPrefix = (Join-Path $runtime 'releases') + '\'
-    if ($BinaryPath.StartsWith($releasesPrefix, [StringComparison]::OrdinalIgnoreCase)) {
-        $releaseId = Split-Path -Leaf (Split-Path -Parent $BinaryPath)
-        if ($releaseId -match '^[0-9a-f]{24}-[0-9a-f]{24}$') {
+    $releasesDir = Join-Path $runtime 'releases'
+    $releasesPrefix = $releasesDir.TrimEnd('\') + '\'
+    if ($normBinary.StartsWith($releasesPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        $relRemainder = $normBinary.Substring($releasesPrefix.Length)
+        $parts = $relRemainder.Split('\')
+        if ($parts.Length -ge 2 -and $parts[0] -match '^[0-9a-f]{24}-[0-9a-f]{24}$') {
+            $releaseId = $parts[0]
             $releaseDir = Get-ReleasePath $runtime $releaseId
-            if ($BinaryPath -ieq (Join-Path $releaseDir 'kiki-server.exe')) {
+            if ($normBinary -ieq (Join-Path $releaseDir 'kiki-server.exe')) {
                 return [pscustomobject]@{ layout = 'releases'; releaseId = $releaseId; executablePath = $BinaryPath; schemaVersion = 1 }
             }
-            if ($BinaryPath -ieq (Join-Path $releaseDir 'kiki-desktop.exe') -and (Get-DirectoryReleaseSchemaVersion $releaseDir) -eq 2 -and ([string]::IsNullOrWhiteSpace($CommandLine) -or (Test-IsElectronServerCommandLine $CommandLine) -or (Test-IsElectronBackendHelperCommandLine $CommandLine))) {
+            if ($normBinary -ieq (Join-Path $releaseDir 'resources\runtime\node\node.exe') -and (Get-DirectoryReleaseSchemaVersion $releaseDir) -eq 3 -and ([string]::IsNullOrWhiteSpace($CommandLine) -or (Test-IsBundledNodeServerCommandLine $CommandLine) -or (Test-IsElectronBackendHelperCommandLine $CommandLine))) {
+                return [pscustomobject]@{ layout = 'releases'; releaseId = $releaseId; executablePath = $BinaryPath; schemaVersion = 3 }
+            }
+            if ($normBinary -ieq (Join-Path $releaseDir 'kiki-desktop.exe') -and (Get-DirectoryReleaseSchemaVersion $releaseDir) -eq 2 -and ([string]::IsNullOrWhiteSpace($CommandLine) -or (Test-IsElectronServerCommandLine $CommandLine) -or (Test-IsElectronBackendHelperCommandLine $CommandLine))) {
                 return [pscustomobject]@{ layout = 'releases'; releaseId = $releaseId; executablePath = $BinaryPath; schemaVersion = 2 }
             }
         }
@@ -606,13 +640,13 @@ function Get-InferredHomeFromChildArgs([string]$LaunchArgs) {
 function Find-RuntimeServerEntries([string[]]$KnownHomes = @()) {
     $wmiByPid = @{}
     try {
-        foreach ($wmiProc in @(Get-CimInstance Win32_Process -Filter "Name='kiki-server.exe' OR Name='kiki-desktop.exe'" -ErrorAction SilentlyContinue)) {
+        foreach ($wmiProc in @(Get-CimInstance Win32_Process -Filter "Name='kiki-server.exe' OR Name='kiki-desktop.exe' OR Name='node.exe'" -ErrorAction SilentlyContinue)) {
             $wmiByPid[[int]$wmiProc.ProcessId] = $wmiProc
         }
     } catch {}
     $candidates = @()
     $matchedPids = New-Object 'System.Collections.Generic.HashSet[int]'
-    foreach ($proc in @(Get-Process -Name 'kiki-server', 'kiki-desktop' -ErrorAction SilentlyContinue)) {
+    foreach ($proc in @(Get-Process -Name 'kiki-server', 'kiki-desktop', 'node' -ErrorAction SilentlyContinue)) {
         try {
             if ($proc.HasExited) { continue }
             $procPid = [int]$proc.Id
@@ -620,12 +654,13 @@ function Find-RuntimeServerEntries([string[]]$KnownHomes = @()) {
             $wmi = if ($wmiByPid.ContainsKey($procPid)) { $wmiByPid[$procPid] } else { $null }
             $cmdLine = if ($null -ne $wmi) { [string]$wmi.CommandLine } else { '' }
             if ($proc.ProcessName -ieq 'kiki-desktop' -and (-not ((Test-IsElectronServerCommandLine $cmdLine) -or (Test-IsElectronBackendHelperCommandLine $cmdLine)))) { continue }
+            if ($proc.ProcessName -ieq 'node' -and (-not ((Test-IsBundledNodeServerCommandLine $cmdLine) -or (Test-IsElectronBackendHelperCommandLine $cmdLine)))) { continue }
             $binaryInfo = Get-RuntimeServerBinaryInfo $procPath $cmdLine
             if ($null -eq $binaryInfo) { continue }
             $null = $matchedPids.Add($procPid)
             $parentPid = if ($null -ne $wmi) { [int]$wmi.ParentProcessId } else { 0 }
             $rawLaunchArgs = Split-ExecutableAndArguments $cmdLine
-            $launchArgs = if ($binaryInfo.schemaVersion -eq 2) { Strip-LeadingServerEntryArgument $rawLaunchArgs } else { $rawLaunchArgs }
+            $launchArgs = if ($binaryInfo.schemaVersion -eq 2 -or $binaryInfo.schemaVersion -eq 3) { Strip-LeadingServerEntryArgument $rawLaunchArgs } else { $rawLaunchArgs }
             $candidates += [pscustomobject]@{
                 process = $proc
                 pid = $procPid
@@ -911,9 +946,14 @@ function Stop-SpaceServerGracefully([object]$ServerInfo, [bool]$InterruptWork = 
 }
 
 function Get-ExpectedDesktopPathForServer([object]$ServerInfo) {
-    $exePath = Get-ObjectProperty $ServerInfo 'executablePath'
-    if (-not [string]::IsNullOrWhiteSpace([string]$exePath)) {
-        return Join-Path (Split-Path -Parent ([string]$exePath)) 'kiki-desktop.exe'
+    $exePath = [string](Get-ObjectProperty $ServerInfo 'executablePath')
+    if (-not [string]::IsNullOrWhiteSpace($exePath)) {
+        $normExe = Get-FullPath $exePath
+        if ($normExe.EndsWith('\resources\runtime\node\node.exe', [StringComparison]::OrdinalIgnoreCase)) {
+            $rootDir = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $normExe)))
+            return Join-Path $rootDir 'kiki-desktop.exe'
+        }
+        return Join-Path (Split-Path -Parent $normExe) 'kiki-desktop.exe'
     }
     return Join-Path (Get-ReleasePath $runtime $ServerInfo.releaseId) 'kiki-desktop.exe'
 }
@@ -1055,12 +1095,19 @@ function New-CanaryOwnerToken {
     return [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
 }
 
-function Invoke-CanaryCheck([string]$ServerExePath, [string]$ExpectedBuildId = '', [int]$TimeoutSeconds = 0, [string]$ServerEntryPath = '') {
+function Invoke-CanaryCheck([string]$ServerExePath, [string]$ExpectedBuildId = '', [int]$TimeoutSeconds = 0, [string]$ServerEntryPath = '', [int]$SchemaVersion = 0) {
     if (-not (Test-Path -LiteralPath $ServerExePath -PathType Leaf)) {
         throw "Canary server executable is missing: $ServerExePath"
     }
     if (-not [string]::IsNullOrWhiteSpace($ServerEntryPath) -and (-not (Test-Path -LiteralPath $ServerEntryPath -PathType Leaf))) {
         throw "Canary server entry is missing: $ServerEntryPath"
+    }
+    $resolvedCanarySchema = if ($SchemaVersion -gt 0) {
+        $SchemaVersion
+    } elseif (-not [string]::IsNullOrWhiteSpace($ServerEntryPath)) {
+        if ($ServerExePath.EndsWith('\node.exe', [StringComparison]::OrdinalIgnoreCase) -or ([IO.Path]::GetFileName($ServerExePath) -ieq 'node.exe')) { 3 } else { 2 }
+    } else {
+        1
     }
     $artifactSha256 = Get-Sha256 $ServerExePath
     $canaryHome = Join-Path ([IO.Path]::GetTempPath()) ('kiki-canary-' + [guid]::NewGuid().ToString('N'))
@@ -1079,25 +1126,29 @@ function Invoke-CanaryCheck([string]$ServerExePath, [string]$ExpectedBuildId = '
 
         $psi = New-Object Diagnostics.ProcessStartInfo
         $psi.FileName = $ServerExePath
-        $psi.Arguments = if (-not [string]::IsNullOrWhiteSpace($ServerEntryPath)) {
-            ('--max-old-space-size=2048 {0} serve --port 0 --idle-exit 2m' -f (Format-WindowsProcessArgument $ServerEntryPath))
+        if ($resolvedCanarySchema -eq 3) {
+            $psi.Arguments = ('--use-system-ca --max-old-space-size=8192 {0} serve --port 0 --idle-exit 2m' -f (Format-WindowsProcessArgument $ServerEntryPath))
+            if ($psi.EnvironmentVariables.ContainsKey('ELECTRON_RUN_AS_NODE')) {
+                $psi.EnvironmentVariables.Remove('ELECTRON_RUN_AS_NODE')
+            }
+        } elseif ($resolvedCanarySchema -eq 2) {
+            $psi.Arguments = ('--max-old-space-size=2048 {0} serve --port 0 --idle-exit 2m' -f (Format-WindowsProcessArgument $ServerEntryPath))
+            $psi.EnvironmentVariables['ELECTRON_RUN_AS_NODE'] = '1'
         } else {
-            'serve --port 0 --idle-exit 2m'
+            $psi.Arguments = 'serve --port 0 --idle-exit 2m'
+            if ($psi.EnvironmentVariables.ContainsKey('ELECTRON_RUN_AS_NODE')) {
+                $psi.EnvironmentVariables.Remove('ELECTRON_RUN_AS_NODE')
+            }
         }
         $psi.WorkingDirectory = Split-Path -Parent $ServerExePath
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
         $psi.EnvironmentVariables['KIKI_HOME'] = $canaryHome
         $psi.EnvironmentVariables['KIKI_SEARCH_DISABLED'] = '1'
-        if (-not [string]::IsNullOrWhiteSpace($ServerEntryPath)) {
-            $psi.EnvironmentVariables['ELECTRON_RUN_AS_NODE'] = '1'
-        } elseif ($psi.EnvironmentVariables.ContainsKey('ELECTRON_RUN_AS_NODE')) {
-            $psi.EnvironmentVariables.Remove('ELECTRON_RUN_AS_NODE')
-        }
-        # Match desktop sidecar heap injection so production SEA/Electron serve does not re-exec into a second PID.
+        # Match desktop sidecar heap injection so production SEA/Electron/bundled-Node serve does not re-exec into a second PID.
         $existingNodeOpts = if ($psi.EnvironmentVariables.ContainsKey('NODE_OPTIONS')) { [string]$psi.EnvironmentVariables['NODE_OPTIONS'] } else { '' }
         if ($existingNodeOpts -notmatch '--max[-_]old[-_]space[-_]size') {
-            $heapFlag = if (-not [string]::IsNullOrWhiteSpace($ServerEntryPath)) { '--max-old-space-size=2048' } else { '--max-old-space-size=8192' }
+            $heapFlag = if ($resolvedCanarySchema -eq 2) { '--max-old-space-size=2048' } else { '--max-old-space-size=8192' }
             $psi.EnvironmentVariables['NODE_OPTIONS'] = ($existingNodeOpts + ' ' + $heapFlag).Trim()
             $psi.EnvironmentVariables['KIKI_INJECTED_HEAP_OPTION'] = $heapFlag
         }
@@ -1469,7 +1520,13 @@ function Await-AllReleases([object[]]$SpaceStates, [string]$ReleaseId, [string]$
         if ($null -ne $activeMan) { Get-ManifestSchemaVersion $activeMan } else { 1 }
     }
     $expectedActiveDesktop = Join-Path (Get-ActivePath $runtime) 'kiki-desktop.exe'
-    $expectedActiveServer = if ($targetSchema -eq 2) { $expectedActiveDesktop } else { Join-Path (Get-ActivePath $runtime) 'kiki-server.exe' }
+    $expectedActiveServer = if ($targetSchema -eq 3) {
+        Join-Path (Get-ActivePath $runtime) 'resources\runtime\node\node.exe'
+    } elseif ($targetSchema -eq 2) {
+        $expectedActiveDesktop
+    } else {
+        Join-Path (Get-ActivePath $runtime) 'kiki-server.exe'
+    }
     $deadline = [DateTime]::UtcNow.AddSeconds($StartupSeconds)
     $readyByKey = @{}
     do {
@@ -1537,12 +1594,15 @@ function Test-InstalledRelease([string]$ReleaseId) {
         $desktopPath = Join-Path $path 'kiki-desktop.exe'
         if (-not (Test-Path -LiteralPath $desktopPath -PathType Leaf)) { return $false }
         $schema = Get-DirectoryReleaseSchemaVersion $path
-        if ($schema -eq 2) {
+        if ($schema -eq 2 -or $schema -eq 3) {
             $v2 = Resolve-V2Layout $path
             if ($null -eq $v2) { return $false }
             $serverEntryPath = Join-Path $path $v2.ServerEntryRel
             $nativeAddonsPath = Join-Path $path $v2.NativeAddonsRel
             if (-not (Test-Path -LiteralPath $serverEntryPath -PathType Leaf) -or -not (Test-Path -LiteralPath $nativeAddonsPath -PathType Leaf)) {
+                return $false
+            }
+            if ($schema -eq 3 -and (-not (Test-Path -LiteralPath (Join-Path $path 'resources\runtime\node\node.exe') -PathType Leaf))) {
                 return $false
             }
             if ($v2.IsUnpacked -and (-not (Test-Path -LiteralPath (Join-Path $path $v2.AppAsarRel) -PathType Leaf))) {
@@ -1569,34 +1629,46 @@ function Select-InstalledRelease([string]$ReleaseId, [string]$BuildId, [string]$
     $path = Get-ReleasePath $runtime $ReleaseId
     $schema = Get-DirectoryReleaseSchemaVersion $path
     $desktop = Get-ArtifactInfo (Join-Path $path 'kiki-desktop.exe') "$Label Kiki GUI"
-    if ($schema -eq 2) {
+    if ($schema -eq 2 -or $schema -eq 3) {
         $v2 = Resolve-V2Layout $path
         if ($null -eq $v2) {
-            throw "The $($Label.ToLowerInvariant()) release directory is missing v2 server-entry.mjs or native-addons.json."
+            throw "The $($Label.ToLowerInvariant()) release directory is missing v$schema server-entry.mjs or native-addons.json."
         }
         $serverEntry = Get-ArtifactInfo (Join-Path $path $v2.ServerEntryRel) "$Label Kiki server entry"
         $nativeAddons = Get-ArtifactInfo (Join-Path $path $v2.NativeAddonsRel) "$Label Kiki native addon manifest"
+        $bundledNode = if ($schema -eq 3) { Get-ArtifactInfo (Join-Path $path 'resources\runtime\node\node.exe') "$Label bundled Node 24 runtime" } else { $null }
         if (('{0}-{1}' -f $desktop.Hash.Substring(0,24), $serverEntry.Hash.Substring(0,24)) -cne $ReleaseId) {
             throw "The $($Label.ToLowerInvariant()) binaries no longer match their installed release. Restore the release files before continuing."
         }
         $manifestObj = [ordered]@{
-            schemaVersion = 2; runtimeKind = 'electron-single-binary'; releaseId = $ReleaseId; gitSha = $BuildId; promotedAtUtc = [DateTime]::UtcNow.ToString('o')
+            schemaVersion = $schema
+            runtimeKind = if ($schema -eq 3) { 'bundled-node' } else { 'electron-single-binary' }
+            releaseId = $ReleaseId
+            gitSha = $BuildId
+            promotedAtUtc = [DateTime]::UtcNow.ToString('o')
+        }
+        if ($schema -eq 3) {
+            $manifestObj['nodeRelativePath'] = 'resources/runtime/node/node.exe'
         }
         if ($v2.IsUnpacked) {
             $manifestObj['serverEntry'] = $v2.ServerEntryPosix
             $manifestObj['nativeAddons'] = $v2.NativeAddonsPosix
         }
-        $manifestObj['files'] = [ordered]@{
+        $filesOut = [ordered]@{
             'kiki-desktop.exe' = @{ sha256 = $desktop.Hash; bytes = $desktop.Length }
             'server-entry.mjs' = @{ sha256 = $serverEntry.Hash; bytes = $serverEntry.Length }
             'native-addons.json' = @{ sha256 = $nativeAddons.Hash; bytes = $nativeAddons.Length }
         }
+        if ($schema -eq 3 -and $null -ne $bundledNode) {
+            $filesOut['resources/runtime/node/node.exe'] = @{ sha256 = $bundledNode.Hash; bytes = $bundledNode.Length }
+        }
+        $manifestObj['files'] = $filesOut
         Write-AtomicUtf8Json (Join-Path $runtime 'current.json') $manifestObj
-        Publish-ElectronCliShim $runtime $ReleaseId $v2.ServerEntryRel | Out-Host
+        Publish-ElectronCliShim $runtime $ReleaseId $v2.ServerEntryRel $schema 'resources\runtime\node\node.exe' | Out-Host
         if ($RequireActiveSync) {
-            Sync-ActiveRelease $runtime $ReleaseId $BuildId $desktop $null -SchemaVersion 2 -ExpectedServerEntry $serverEntry -ExpectedNativeAddons $nativeAddons | Out-Null
+            Sync-ActiveRelease $runtime $ReleaseId $BuildId $desktop $null -SchemaVersion $schema -ExpectedServerEntry $serverEntry -ExpectedNativeAddons $nativeAddons -ExpectedBundledNode $bundledNode -NodeRelativePath 'resources\runtime\node\node.exe' | Out-Null
         } else {
-            Sync-ActiveRelease $runtime $ReleaseId $BuildId $desktop $null -SkipIfLocked -SchemaVersion 2 -ExpectedServerEntry $serverEntry -ExpectedNativeAddons $nativeAddons | Out-Null
+            Sync-ActiveRelease $runtime $ReleaseId $BuildId $desktop $null -SkipIfLocked -SchemaVersion $schema -ExpectedServerEntry $serverEntry -ExpectedNativeAddons $nativeAddons -ExpectedBundledNode $bundledNode -NodeRelativePath 'resources\runtime\node\node.exe' | Out-Null
         }
         return
     }
@@ -2057,9 +2129,9 @@ if ($InspectOnly) {
             }
             if ($CanaryCheck) {
                 try {
-                    $canaryExe = if ($verifiedCand.SchemaVersion -eq 2) { $verifiedCand.Desktop.Path } else { $verifiedCand.Sidecar.Path }
-                    $canaryEntry = if ($verifiedCand.SchemaVersion -eq 2) { $verifiedCand.ServerEntry.Path } else { '' }
-                    $canaryReport = Invoke-CanaryCheck $canaryExe $verifiedCand.GitSha $CanaryTimeoutSeconds $canaryEntry
+                    $canaryExe = if ($verifiedCand.SchemaVersion -eq 3) { $verifiedCand.BundledNode.Path } elseif ($verifiedCand.SchemaVersion -eq 2) { $verifiedCand.Desktop.Path } else { $verifiedCand.Sidecar.Path }
+                    $canaryEntry = if ($verifiedCand.SchemaVersion -eq 2 -or $verifiedCand.SchemaVersion -eq 3) { $verifiedCand.ServerEntry.Path } else { '' }
+                    $canaryReport = Invoke-CanaryCheck $canaryExe $verifiedCand.GitSha $CanaryTimeoutSeconds $canaryEntry $verifiedCand.SchemaVersion
                 } catch {
                     $inspectFailed = $true
                     $canaryReport = [ordered]@{ passed = $false; error = $_.Exception.Message }
@@ -2121,8 +2193,9 @@ if ($CanaryOnly) {
         $targetPath = $verifiedCand.Path
         $releaseId = [string]$verifiedCand.ReleaseId
         $sourceCommit = [string]$verifiedCand.GitSha
-        $canaryExe = if ($verifiedCand.SchemaVersion -eq 2) { $verifiedCand.Desktop.Path } else { $verifiedCand.Sidecar.Path }
-        $canaryEntry = if ($verifiedCand.SchemaVersion -eq 2) { $verifiedCand.ServerEntry.Path } else { '' }
+        $canaryExe = if ($verifiedCand.SchemaVersion -eq 3) { $verifiedCand.BundledNode.Path } elseif ($verifiedCand.SchemaVersion -eq 2) { $verifiedCand.Desktop.Path } else { $verifiedCand.Sidecar.Path }
+        $canaryEntry = if ($verifiedCand.SchemaVersion -eq 2 -or $verifiedCand.SchemaVersion -eq 3) { $verifiedCand.ServerEntry.Path } else { '' }
+        $canarySchema = [int]$verifiedCand.SchemaVersion
     } else {
         $currentManifest = Read-CurrentManifest $runtime -AllowMissing
         if ($null -eq $currentManifest -or [string]::IsNullOrWhiteSpace([string]$currentManifest.releaseId)) {
@@ -2140,7 +2213,13 @@ if ($CanaryOnly) {
         $targetPath = $stagedDir
         $releaseId = [string]$relManifest.releaseId
         $sourceCommit = [string]$relManifest.gitSha
-        if ([int]$relManifest.schemaVersion -eq 2) {
+        $canarySchema = [int]$relManifest.schemaVersion
+        if ($canarySchema -eq 3) {
+            $nodeRel = Resolve-BundledNodeRelativePath $relManifest
+            $canaryExe = Join-Path $stagedDir $nodeRel.WinRel
+            $entryRel = [string](Get-ObjectProperty $relManifest.serverEntry 'file')
+            $canaryEntry = Join-Path $stagedDir ($entryRel.Replace('/', '\'))
+        } elseif ($canarySchema -eq 2) {
             $canaryExe = Join-Path $stagedDir ([string]$relManifest.desktop.file)
             $entryRel = [string](Get-ObjectProperty $relManifest.serverEntry 'file')
             $canaryEntry = Join-Path $stagedDir ($entryRel.Replace('/', '\'))
@@ -2151,7 +2230,7 @@ if ($CanaryOnly) {
     }
 
     try {
-        $canaryResult = Invoke-CanaryCheck $canaryExe $sourceCommit $CanaryTimeoutSeconds $canaryEntry
+        $canaryResult = Invoke-CanaryCheck $canaryExe $sourceCommit $CanaryTimeoutSeconds $canaryEntry $canarySchema
     } catch {
         throw ("Canary check failed; live desktop was not modified: {0}" -f $_.Exception.Message)
     }
@@ -2546,9 +2625,9 @@ try {
     # 3. Run canary check FIRST BEFORE touching, fencing, pausing, or closing ANY space (0s blackout during canary!).
     if ($CanaryCheck) {
         try {
-            $canaryExe = if ($verified.SchemaVersion -eq 2) { $verified.Desktop.Path } else { $verified.Sidecar.Path }
-            $canaryEntry = if ($verified.SchemaVersion -eq 2) { $verified.ServerEntry.Path } else { '' }
-            $canaryResult = Invoke-CanaryCheck $canaryExe $expectedBuildId $CanaryTimeoutSeconds $canaryEntry
+            $canaryExe = if ($verified.SchemaVersion -eq 3) { $verified.BundledNode.Path } elseif ($verified.SchemaVersion -eq 2) { $verified.Desktop.Path } else { $verified.Sidecar.Path }
+            $canaryEntry = if ($verified.SchemaVersion -eq 2 -or $verified.SchemaVersion -eq 3) { $verified.ServerEntry.Path } else { '' }
+            $canaryResult = Invoke-CanaryCheck $canaryExe $expectedBuildId $CanaryTimeoutSeconds $canaryEntry $verified.SchemaVersion
             $script:report.canaryPassed = $true
             $script:report.canary = $canaryResult
             Write-Host ("Canary check passed (build={0}, elapsed={1}ms)" -f $canaryResult.build_id, $canaryResult.elapsedMs)
@@ -2836,7 +2915,7 @@ try {
             Invoke-Promotion $runtime $verified | Out-Host
             if ((Read-CurrentManifest $runtime).releaseId -cne $targetRelease) { throw 'Promotion did not select the verified candidate.' }
         }
-        Sync-ActiveRelease $runtime $targetRelease $expectedBuildId $verified.Desktop $verified.Sidecar -SchemaVersion $verified.SchemaVersion -ExpectedServerEntry $verified.ServerEntry -ExpectedNativeAddons $verified.NativeAddons | Out-Null
+        Sync-ActiveRelease $runtime $targetRelease $expectedBuildId $verified.Desktop $verified.Sidecar -SchemaVersion $verified.SchemaVersion -ExpectedServerEntry $verified.ServerEntry -ExpectedNativeAddons $verified.NativeAddons -ExpectedBundledNode $verified.BundledNode -NodeRelativePath ([string]$verified.NodeRelativeWinPath) | Out-Null
         $launchers = Start-AllSpaces $recordedSpaces
         $targetsByHome = Await-AllReleases $recordedSpaces $targetRelease $expectedBuildId $launchers $tokensByHome
     } catch {

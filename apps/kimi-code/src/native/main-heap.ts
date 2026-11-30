@@ -2,14 +2,13 @@ import { spawn } from 'node:child_process';
 import { totalmem } from 'node:os';
 import { isSea } from 'node:sea';
 import { getHeapStatistics } from 'node:v8';
+import { computeMainHeapMb } from '@kiki/node-sdk/worker-heap-policy';
 
 let initialized = false;
 const heapFlag = /--max[-_]old[-_]space[-_]size(?:[-_]percentage)?(?:=|\s|$)/;
 
 export function mainHeapMb(memoryBytes = totalmem(), isElectron = process.versions['electron'] !== undefined): number {
-  const quarterMb = Math.floor(memoryBytes / 1024 / 1024 / 4);
-  if (isElectron) return Math.min(2048, Math.max(1536, quarterMb));
-  return Math.max(8192, quarterMb);
+  return computeMainHeapMb(memoryBytes, isElectron);
 }
 
 export function legacyHeapOptions(argv: readonly string[]): { argv: string[]; options: string[] } {

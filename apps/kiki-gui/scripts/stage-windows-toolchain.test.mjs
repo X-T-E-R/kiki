@@ -173,51 +173,45 @@ describe('stage-windows-toolchain helpers', () => {
 
         const missingSeaEnv = { ...process.env };
         delete missingSeaEnv['KIKI_SEA_EXEC'];
-        delete missingSeaEnv['KIKI_ELECTRON_NODE_EXEC'];
-        delete missingSeaEnv['KIKI_ELECTRON_SERVER_ENTRY'];
+        delete missingSeaEnv['KIKI_BUNDLED_NODE_EXEC'];
         const missingRes = spawnSync(
           comSpec,
           ['/d', '/s', '/c', `""${nodeCmdPath}" -v"`],
           { env: missingSeaEnv, encoding: 'utf8', windowsVerbatimArguments: true },
         );
         assert.equal(missingRes.status, 127);
+        assert.ok(!cmdShim.includes('ELECTRON_RUN_AS_NODE'), 'node.cmd must not use ELECTRON_RUN_AS_NODE');
+        assert.ok(!createToolchainNodePosixWrapper().includes('ELECTRON_RUN_AS_NODE'));
 
-        const electronAppDir = join(tempDir, 'win-unpacked');
-        const electronToolchainBin = join(electronAppDir, 'toolchain', 'bin');
-        const electronServerDir = join(electronAppDir, 'resources', 'app.asar.unpacked', 'dist', 'server');
-        mkdirSync(electronToolchainBin, { recursive: true });
-        mkdirSync(electronServerDir, { recursive: true });
-        const unpackedNodeCmd = join(electronToolchainBin, 'node.cmd');
+        const bundledAppDir = join(tempDir, 'win-unpacked');
+        const bundledToolchainBin = join(bundledAppDir, 'toolchain', 'bin');
+        mkdirSync(bundledToolchainBin, { recursive: true });
+        const unpackedNodeCmd = join(bundledToolchainBin, 'node.cmd');
         writeFileSync(unpackedNodeCmd, cmdShim, 'utf8');
+        const fakeNodeCmd = join(tempDir, 'fake-node.cmd');
         writeFileSync(
-          join(electronServerDir, 'server-entry.mjs'),
-          'export {};\n',
-          'utf8',
-        );
-        const fakeElectronCmd = join(tempDir, 'fake-electron.cmd');
-        writeFileSync(
-          fakeElectronCmd,
+          fakeNodeCmd,
           [
             '@echo off',
-            'if not "%ELECTRON_RUN_AS_NODE%"=="1" exit /b 9',
-            'if "%~2"=="__plugin_run_node" echo %~4& exit /b 0',
+            'if defined ELECTRON_RUN_AS_NODE exit /b 9',
+            'if "%~1"=="-e" echo %~2& exit /b 0',
             'exit /b 4',
             '',
           ].join('\r\n'),
           'utf8',
         );
-        const electronEnv = {
+        const bundledEnv = {
           ...missingSeaEnv,
-          KIKI_ELECTRON_NODE_EXEC: fakeElectronCmd,
-          KIKI_ELECTRON_SERVER_ENTRY: join(electronServerDir, 'server-entry.mjs'),
+          KIKI_BUNDLED_NODE_EXEC: fakeNodeCmd,
         };
-        const electronRes = spawnSync(
+        delete bundledEnv['ELECTRON_RUN_AS_NODE'];
+        const bundledRes = spawnSync(
           comSpec,
-          ['/d', '/s', '/c', `""${unpackedNodeCmd}" -e "console.log('electron-node-ok')""`],
-          { env: electronEnv, encoding: 'utf8', windowsVerbatimArguments: true },
+          ['/d', '/s', '/c', `""${unpackedNodeCmd}" -e "console.log('bundled-node-ok')""`],
+          { env: bundledEnv, encoding: 'utf8', windowsVerbatimArguments: true },
         );
-        assert.equal(electronRes.status, 0, electronRes.stderr);
-        assert.equal(electronRes.stdout.trim(), "console.log('electron-node-ok')");
+        assert.equal(bundledRes.status, 0, bundledRes.stderr);
+        assert.equal(bundledRes.stdout.trim(), "console.log('bundled-node-ok')");
       } finally {
         rmSync(tempDir, { recursive: true, force: true });
       }

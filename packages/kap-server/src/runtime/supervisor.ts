@@ -3,9 +3,10 @@ import { randomUUID } from 'node:crypto';
 import { readBoundedJsonBody } from '@kiki/klient/transports/http/bounded-body';
 import { spawn, type SpawnOptions } from 'node:child_process';
 import { totalmem } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
+import { computeMainHeapMb, parseExplicitMainHeapMb } from '@kiki/agent-core-v2/_base/node/resourceDefaults';
 import { z } from 'zod';
 import { RuntimeController, runtimeReleaseSchema, type RuntimeDriver, type RuntimeRelease } from './controller';
 import { installedRuntimeReleases, readInstalledRuntimeRelease, readRuntimeReleasePointer, releaseIdSchema, verifiedRuntimeRelease } from './releases';
@@ -64,6 +65,45 @@ export async function runtimeControllerRequest(homeDir: string, action: 'status'
   return payload.data;
 }
 
+function isLegacyElectronExecutable(executablePath: string): boolean {
+  const name = basename(executablePath).toLowerCase();
+  return name === 'kiki-desktop.exe' || name === 'kiki-desktop' || name === 'kiki' || name === 'electron.exe' || name === 'electron';
+}
+
+export function buildRuntimeSpawnSpec(
+  target: Pick<RuntimeRelease, 'executable' | 'args' | 'buildId' | 'buildChannel' | 'idleExit' | 'port'>,
+  homeDir: string,
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+  totalMemoryBytes: number = totalmem(),
+): { readonly args: readonly string[]; readonly env: NodeJS.ProcessEnv } {
+  const childEnv: NodeJS.ProcessEnv = { ...runtimeChildEnvironment(sourceEnv), KIKI_HOME: homeDir, KIKI_RUNTIME_MANAGED: '1' };
+  if (target.buildId !== undefined) childEnv['KIKI_BUILD_ID'] = target.buildId;
+  else delete childEnv['KIKI_BUILD_ID'];
+  if (target.buildChannel !== undefined) childEnv['KIKI_BUILD_CHANNEL'] = target.buildChannel;
+  else delete childEnv['KIKI_BUILD_CHANNEL'];
+  delete childEnv['ELECTRON_RUN_AS_NODE'];
+
+  const isLegacyElectron = target.args.length > 0 && isLegacyElectronExecutable(target.executable);
+  const isBundledNode = target.args.length > 0 && !isLegacyElectron;
+  const explicitHeapMb = parseExplicitMainHeapMb(childEnv['NODE_OPTIONS']);
+  const prefixArgs: string[] = [];
+  if (isLegacyElectron) {
+    childEnv['ELECTRON_RUN_AS_NODE'] = '1';
+    const heapMb = explicitHeapMb !== undefined ? Math.min(2048, explicitHeapMb) : computeMainHeapMb(totalMemoryBytes, true);
+    prefixArgs.push(`--max-old-space-size=${heapMb}`);
+  } else if (isBundledNode) {
+    if (!target.args.includes('--use-system-ca')) {
+      prefixArgs.push('--use-system-ca');
+    }
+    const heapMb = explicitHeapMb ?? computeMainHeapMb(totalMemoryBytes, false);
+    prefixArgs.push(`--max-old-space-size=${heapMb}`);
+  }
+  return {
+    args: [...prefixArgs, ...target.args, 'serve', '--home', homeDir, '--idle-exit', target.idleExit ?? '0ms', '--port', String(target.port ?? 0), '--json'],
+    env: childEnv,
+  };
+}
+
 export function createRuntimeProcessDriver(homeDir: string, options?: { readonly env?: NodeJS.ProcessEnv; readonly spawnOptions?: SpawnOptions }): RuntimeDriver {
   const token = loadOrCreateLocalOwnerToken(homeDir);
   const call = async (writer: ManagedWriter, body?: object): Promise<{ code?: number; data?: unknown }> => {
@@ -91,19 +131,10 @@ export function createRuntimeProcessDriver(homeDir: string, options?: { readonly
       if (result.code !== 0) throw new Error('The managed writer could not prepare or cancel the natural switch.');
     },
     start: async target => {
-      const childEnv: NodeJS.ProcessEnv = { ...runtimeChildEnvironment(options?.env ?? process.env), KIKI_HOME: homeDir, KIKI_RUNTIME_MANAGED: '1' };
-      if (target.buildId !== undefined) childEnv['KIKI_BUILD_ID'] = target.buildId;
-      else delete childEnv['KIKI_BUILD_ID'];
-      if (target.buildChannel !== undefined) childEnv['KIKI_BUILD_CHANNEL'] = target.buildChannel;
-      else delete childEnv['KIKI_BUILD_CHANNEL'];
-      if (target.args.length > 0) childEnv['ELECTRON_RUN_AS_NODE'] = '1';
-      else delete childEnv['ELECTRON_RUN_AS_NODE'];
-      const nodeHeapArgs = target.args.length > 0
-        ? [`--max-old-space-size=${Math.min(2048, Math.max(1536, Math.floor(totalmem() / 1_048_576 / 4)))}`]
-        : [];
-      const child = spawn(target.executable, [...nodeHeapArgs, ...target.args, 'serve', '--home', homeDir, '--idle-exit', target.idleExit ?? '0ms', '--port', String(target.port ?? 0), '--json'], {
+      const spawnSpec = buildRuntimeSpawnSpec(target, homeDir, options?.env ?? process.env);
+      const child = spawn(target.executable, [...spawnSpec.args], {
         detached: true, stdio: 'ignore', ...options?.spawnOptions, windowsHide: true,
-        env: childEnv,
+        env: spawnSpec.env,
       });
       let spawnError: Error | undefined;
       child.on('error', error => { spawnError = error; });

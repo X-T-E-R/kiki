@@ -1,13 +1,13 @@
 import { execFile, spawn, type SpawnOptions } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { closeSync, existsSync, readFileSync, statSync } from 'node:fs';
+import { closeSync, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { mkdir, open, readdir, readFile, stat, unlink } from 'node:fs/promises';
-import { totalmem } from 'node:os';
+import { setPriority, totalmem } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { dirname, join, resolve } from 'pathe';
+import { basename, dirname, join, normalize, resolve } from 'pathe';
 import { z } from 'zod';
-import { removeInjectedHeapOption } from '@kiki/node-sdk/worker-heap-policy';
+import { computeMainHeapMb, parseExplicitMainHeapMb, removeInjectedHeapOption } from '@kiki/node-sdk/worker-heap-policy';
 import {
   desktopPluginFocusResponseSchema,
   desktopSpacesResponseSchema,
@@ -28,7 +28,7 @@ import {
   type ProcessStartIdReader,
 } from '#/main/ensureLock';
 import { canonicalHomeKey } from '#/main/launchArgs';
-import { ELECTRON_RUN_AS_NODE_ENV, filterGuiChildEnv } from '#/main/releaseRedirect';
+import { filterGuiChildEnv, stripWindowsVerbatimPrefix } from '#/main/releaseRedirect';
 import {
   appendBackendLogLine,
   desktopBackendLogPath,
@@ -120,7 +120,8 @@ export interface SpawnedDaemonChild {
 }
 
 export interface DaemonRuntimeDescriptor {
-  readonly electronBinary: string;
+  readonly nodeBinary: string;
+  readonly shellBinary?: string;
   readonly serverEntry: string;
   readonly homeDir: string;
   readonly oauthHomeDir?: string;
@@ -130,12 +131,20 @@ export interface DaemonRuntimeDescriptor {
   readonly idleExit?: boolean;
 }
 
+export interface InstallRootNodeProcess {
+  readonly pid: number;
+  readonly executablePath: string;
+  readonly commandLine: string;
+}
+
 export interface DaemonSupervisorDeps {
   readonly fetchFn?: typeof fetch;
   readonly spawnFn?: (command: string, args: readonly string[], options: SpawnOptions) => SpawnedDaemonChild;
   readonly isPidAlive?: (pid: number) => boolean;
   readonly readProcessStartId?: ProcessStartIdReader;
   readonly forceKillPidTree?: (pid: number) => Promise<void>;
+  readonly listInstallRootNodeProcesses?: (nodeBinary: string) => Promise<readonly InstallRootNodeProcess[]>;
+  readonly setProcessPriority?: (pid: number, priority: number) => void;
   readonly openLogFd?: (homeDir: string) => { readonly path: string; readonly fd: number };
   readonly appendLogLine?: (homeDir: string, line: string) => void;
   readonly closeFd?: (fd: number) => void;
@@ -173,39 +182,18 @@ interface EnsureLease {
   retain(): void;
 }
 
-const EXPLICIT_HEAP_FLAG_GLOBAL_RE = /(^|\s)--max[-_]old[-_]space[-_]size(?:=|\s+)(\d+)(?=\s|$)/gi;
-const ELECTRON_DAEMON_MIN_HEAP_MB = 1536;
-const ELECTRON_DAEMON_MAX_HEAP_MB = 2048;
-const ELECTRON_EXPLICIT_HEAP_CAP_MB = 3072;
-
 export function computeDaemonHeapMb(totalMemoryBytes: number): number {
-  return Math.min(
-    ELECTRON_DAEMON_MAX_HEAP_MB,
-    Math.max(ELECTRON_DAEMON_MIN_HEAP_MB, Math.floor(totalMemoryBytes / 1_048_576 / 4)),
-  );
-}
-
-function lastExplicitHeapMb(existingNodeOptions: string): number | undefined {
-  let lastValid: number | undefined;
-  for (const match of existingNodeOptions.matchAll(EXPLICIT_HEAP_FLAG_GLOBAL_RE)) {
-    const raw = match[2];
-    if (raw === undefined) continue;
-    const parsed = Number.parseInt(raw, 10);
-    if (Number.isSafeInteger(parsed) && parsed > 0) {
-      lastValid = parsed;
-    }
-  }
-  return lastValid;
+  return computeMainHeapMb(totalMemoryBytes, false);
 }
 
 export function resolveDaemonHeapCliArg(
   existingNodeOptions: string,
   totalMemoryBytes: number = totalmem(),
 ): { readonly cliHeapArg: string; readonly injectedHeapOption: string } {
-  const explicitMb = lastExplicitHeapMb(existingNodeOptions);
+  const explicitMb = parseExplicitMainHeapMb(existingNodeOptions);
   if (explicitMb !== undefined) {
     return {
-      cliHeapArg: `--max-old-space-size=${Math.min(ELECTRON_EXPLICIT_HEAP_CAP_MB, explicitMb)}`,
+      cliHeapArg: `--max-old-space-size=${explicitMb}`,
       injectedHeapOption: '',
     };
   }
@@ -220,21 +208,9 @@ export function buildDaemonNodeOptions(
   existingNodeOptions: string,
   totalMemoryBytes: number = totalmem(),
 ): { readonly nodeOptions: string; readonly injectedHeapOption: string } {
-  const explicitMb = lastExplicitHeapMb(existingNodeOptions);
+  const explicitMb = parseExplicitMainHeapMb(existingNodeOptions);
   if (explicitMb !== undefined) {
-    let changed = false;
-    const clamped = existingNodeOptions.replace(
-      EXPLICIT_HEAP_FLAG_GLOBAL_RE,
-      (fullMatch, prefix: string, rawMb: string) => {
-        const parsed = Number.parseInt(rawMb, 10);
-        if (Number.isSafeInteger(parsed) && parsed > ELECTRON_EXPLICIT_HEAP_CAP_MB) {
-          changed = true;
-          return `${prefix}--max-old-space-size=${ELECTRON_EXPLICIT_HEAP_CAP_MB}`;
-        }
-        return fullMatch;
-      },
-    );
-    return { nodeOptions: changed ? clamped : existingNodeOptions, injectedHeapOption: '' };
+    return { nodeOptions: existingNodeOptions, injectedHeapOption: '' };
   }
   const normalized = existingNodeOptions.replaceAll('_', '-');
   if (normalized.includes('--max-old-space-size')) {
@@ -246,6 +222,123 @@ export function buildDaemonNodeOptions(
     nodeOptions: trimmed === '' ? heapOption : `${trimmed} ${heapOption}`,
     injectedHeapOption: heapOption,
   };
+}
+
+export function resolveInstallRootFromRuntime(
+  nodeBinary: string,
+  shellBinary?: string,
+): string {
+  if (shellBinary !== undefined && shellBinary.trim() !== '') {
+    return dirname(normalize(stripWindowsVerbatimPrefix(shellBinary)));
+  }
+  const normalizedNode = normalize(stripWindowsVerbatimPrefix(nodeBinary));
+  const nodeDir = dirname(normalizedNode);
+  const parts = nodeDir.split('/').filter((segment) => segment.length > 0);
+  const lower = parts.map((segment) => segment.toLowerCase());
+  const tailLen =
+    lower.length >= 4 &&
+    lower.at(-4) === 'resources' &&
+    lower.at(-3) === 'runtime' &&
+    lower.at(-2) === 'node' &&
+    lower.at(-1) === 'bin'
+      ? 4
+      : lower.length >= 3 &&
+          lower.at(-3) === 'resources' &&
+          lower.at(-2) === 'runtime' &&
+          lower.at(-1) === 'node'
+        ? 3
+        : 0;
+  if (tailLen > 0) {
+    let cur = nodeDir;
+    for (let i = 0; i < tailLen; i += 1) {
+      cur = dirname(cur);
+    }
+    return cur;
+  }
+  return nodeDir;
+}
+
+function normalizeExePathForCompare(rawPath: string, platform: NodeJS.Platform = process.platform): string {
+  const cleaned = normalize(stripWindowsVerbatimPrefix(rawPath.trim()));
+  let resolved = cleaned;
+  try {
+    resolved = normalize(stripWindowsVerbatimPrefix(realpathSync(cleaned)));
+  } catch {
+    // Keep normalized path when file does not exist or is synthetic.
+  }
+  return platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+export async function defaultListInstallRootNodeProcesses(
+  nodeBinary: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<readonly InstallRootNodeProcess[]> {
+  if (!nodeBinary || basename(nodeBinary).toLowerCase() === 'node') {
+    // Never enumerate against an unqualified PATH lookup like "node".
+    if (!nodeBinary.includes('/') && !nodeBinary.includes('\\')) return [];
+  }
+  const targetNormalized = normalizeExePathForCompare(nodeBinary, platform);
+  if (platform === 'win32') {
+    const systemRoot = process.env['SystemRoot'] ?? 'C:\\Windows';
+    const psExe = join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const script = [
+      '$target = $env:KIKI_TARGET_NODE_EXE',
+      'if ([string]::IsNullOrWhiteSpace($target)) { exit 0 }',
+      '$normTarget = [System.IO.Path]::GetFullPath($target).TrimEnd("\\")',
+      '$rows = @(Get-CimInstance Win32_Process -Filter "Name=\'node.exe\'" -ErrorAction SilentlyContinue | ForEach-Object {',
+      '  $ep = $_.ExecutablePath',
+      '  if ([string]::IsNullOrWhiteSpace($ep)) { return }',
+      '  try { $np = [System.IO.Path]::GetFullPath($ep).TrimEnd("\\") } catch { return }',
+      '  if ($np.Equals($normTarget, [System.StringComparison]::OrdinalIgnoreCase)) {',
+      '    [pscustomobject]@{ pid = [int]$_.ProcessId; executablePath = $ep; commandLine = [string]$_.CommandLine }',
+      '  }',
+      '})',
+      '$rows | ConvertTo-Json -Compress',
+    ].join('; ');
+    try {
+      const { stdout } = await execFileAsync(
+        existsSync(psExe) ? psExe : 'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', script],
+        {
+          env: { ...process.env, KIKI_TARGET_NODE_EXE: stripWindowsVerbatimPrefix(nodeBinary) },
+          windowsHide: true,
+          timeout: 5_000,
+        },
+      );
+      const trimmed = stdout.trim();
+      if (trimmed === '' || trimmed === 'null') return [];
+      const parsed = JSON.parse(trimmed) as InstallRootNodeProcess | InstallRootNodeProcess[];
+      const items = Array.isArray(parsed) ? parsed : [parsed];
+      return items.filter(
+        (item) =>
+          typeof item?.pid === 'number' &&
+          item.pid > 0 &&
+          typeof item.executablePath === 'string' &&
+          normalizeExePathForCompare(item.executablePath, 'win32') === targetNormalized,
+      );
+    } catch {
+      return [];
+    }
+  }
+  try {
+    const { stdout } = await execFileAsync('ps', ['-eo', 'pid=,args='], { timeout: 4_000 });
+    const matched: InstallRootNodeProcess[] = [];
+    for (const line of stdout.split(/\r?\n/u)) {
+      const m = /^\s*(\d+)\s+(.*)$/u.exec(line);
+      if (!m || m[1] === undefined || m[2] === undefined) continue;
+      const pid = Number.parseInt(m[1], 10);
+      if (!Number.isSafeInteger(pid) || pid <= 0) continue;
+      const commandLine = m[2].trim();
+      const firstToken = commandLine.split(/\s+/u)[0] ?? '';
+      if (!firstToken) continue;
+      if (normalizeExePathForCompare(firstToken, platform) === targetNormalized) {
+        matched.push({ pid, executablePath: firstToken, commandLine });
+      }
+    }
+    return matched;
+  } catch {
+    return [];
+  }
 }
 
 const STALE_PARENT_DAEMON_ENV_KEYS = [
@@ -286,7 +379,7 @@ export function buildDaemonSpawnEnv(
     const resolved = resolveDaemonHeapCliArg(rawNodeOptions, totalMemoryBytes);
     injectedHeapOption = resolved.injectedHeapOption;
     const stripped = rawNodeOptions
-      .replace(/(?:^|\s)--max[-_]old[-_]space[-_]size(?:=|\s+)\d+(?=\s|$)/gi, ' ')
+      .replaceAll(/(?:^|\s)--max[-_]old[-_]space[-_]size(?:=|\s+)\d+(?=\s|$)/gi, ' ')
       .trim();
     if (stripped === '') {
       delete cleanEnv['NODE_OPTIONS'];
@@ -300,7 +393,6 @@ export function buildDaemonSpawnEnv(
   }
   const threadpoolSize = cleanEnv['UV_THREADPOOL_SIZE']?.trim() || '32';
 
-  cleanEnv[ELECTRON_RUN_AS_NODE_ENV] = '1';
   cleanEnv['KIKI_HOME'] = descriptor.homeDir;
   cleanEnv['KIKI_DESKTOP_BUNDLED'] = '1';
   cleanEnv['UV_THREADPOOL_SIZE'] = threadpoolSize;
@@ -387,6 +479,10 @@ export class DaemonSupervisor extends EventEmitter {
   private readonly isPidAlive: (pid: number) => boolean;
   private readonly readProcessStartId: ProcessStartIdReader;
   private readonly forceKillPidTree: NonNullable<DaemonSupervisorDeps['forceKillPidTree']>;
+  private readonly listInstallRootNodeProcesses: NonNullable<
+    DaemonSupervisorDeps['listInstallRootNodeProcesses']
+  >;
+  private readonly setProcessPriority: NonNullable<DaemonSupervisorDeps['setProcessPriority']>;
   private readonly openLogFd: NonNullable<DaemonSupervisorDeps['openLogFd']>;
   private readonly appendLogLine: NonNullable<DaemonSupervisorDeps['appendLogLine']>;
   private readonly closeFd: (fd: number) => void;
@@ -434,6 +530,14 @@ export class DaemonSupervisor extends EventEmitter {
       (deps.isPidAlive !== undefined
         ? async () => undefined
         : (pid) => defaultForceKillPidTree(pid));
+    this.listInstallRootNodeProcesses =
+      deps.listInstallRootNodeProcesses ??
+      (deps.isPidAlive !== undefined
+        ? async () => []
+        : (nodeBinary) => defaultListInstallRootNodeProcesses(nodeBinary));
+    this.setProcessPriority =
+      deps.setProcessPriority ??
+      (deps.isPidAlive !== undefined ? () => undefined : (pid, priority) => setPriority(pid, priority));
     this.openLogFd = deps.openLogFd ?? openDetachedBackendLogFd;
     this.appendLogLine = deps.appendLogLine ?? appendBackendLogLine;
     this.closeFd = deps.closeFd ?? closeSync;
@@ -998,6 +1102,7 @@ export class DaemonSupervisor extends EventEmitter {
             totalMem,
           );
           const args = [
+            '--use-system-ca',
             cliHeapArg,
             targetDescriptor.serverEntry,
             'serve',
@@ -1024,12 +1129,19 @@ export class DaemonSupervisor extends EventEmitter {
             spawnError: Error | null;
           } = { exited: null, spawnError: null };
 
-          const child = this.spawnFn(targetDescriptor.electronBinary, args, {
+          const child = this.spawnFn(targetDescriptor.nodeBinary, args, {
             env,
             detached: true,
             windowsHide: true,
             stdio: logFd !== undefined ? ['ignore', logFd, logFd] : 'ignore',
           });
+          if (child.pid !== undefined && child.pid > 0) {
+            try {
+              this.setProcessPriority(child.pid, 0);
+            } catch {
+              // Non-fatal: reset daemon from any inherited AboveNormal priority on Windows.
+            }
+          }
           if (logFd !== undefined) {
             this.closeFd(logFd);
           }
@@ -1202,10 +1314,13 @@ export class DaemonSupervisor extends EventEmitter {
   }
 
   private isExternalHotSwitchInProgress(): boolean {
-    const execDir = dirname(this.descriptor.electronBinary);
+    const installRoot = resolveInstallRootFromRuntime(
+      this.descriptor.nodeBinary,
+      this.descriptor.shellBinary,
+    );
     const candidates = [
-      resolve(execDir, '..', 'hot-switch.json'),
-      resolve(execDir, '..', '..', 'hot-switch.json'),
+      resolve(installRoot, '..', 'hot-switch.json'),
+      resolve(installRoot, '..', '..', 'hot-switch.json'),
     ];
     for (const recordPath of candidates) {
       try {
@@ -1724,12 +1839,112 @@ export class DaemonSupervisor extends EventEmitter {
     return plan.pendingWork;
   }
 
+  private extractHomeDirFromCommandLine(commandLine: string): string | null {
+    const match = /(?:^|\s)--home(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))/u.exec(commandLine);
+    const value = match?.[1] ?? match?.[2] ?? match?.[3];
+    return value !== undefined && value.trim() !== '' ? value.trim() : null;
+  }
+
+  private async drainInstallRootProcessesForUpdate(
+    candidateHomes: readonly string[],
+    probeTimeoutMs: number,
+    graceMs: number,
+  ): Promise<boolean> {
+    const firstPass = await this.listInstallRootNodeProcesses(this.descriptor.nodeBinary).catch(
+      () => [],
+    );
+    if (firstPass.length === 0) return false;
+    let drainedAny = false;
+
+    const pidToHome = new Map<number, string>();
+    for (const homeDir of candidateHomes) {
+      const records = await this.readLiveInstanceRecords(homeDir, {
+        ignoreHeartbeatStaleness: true,
+      });
+      for (const rec of records) {
+        pidToHome.set(rec.pid, homeDir);
+      }
+    }
+
+    const serverProcs = firstPass.filter(
+      (proc) =>
+        proc.pid !== process.pid &&
+        /server-entry\.mjs/i.test(proc.commandLine) &&
+        /\bserve\b/i.test(proc.commandLine),
+    );
+    for (const proc of serverProcs) {
+      if (!this.isPidAlive(proc.pid)) continue;
+      drainedAny = true;
+      const discoveredHome =
+        pidToHome.get(proc.pid) ?? this.extractHomeDirFromCommandLine(proc.commandLine);
+      if (discoveredHome !== null) {
+        const stopRes = await this.stopManagedDaemonForHome(discoveredHome, {
+          action: 'update',
+          interruptWork: true,
+          probeTimeoutMs,
+          graceMs,
+        }).catch((): StopManagedDaemonResult => ({ stopped: false, reason: 'not-running' }));
+        if (stopRes.stopped && !this.isPidAlive(proc.pid)) {
+          continue;
+        }
+        // Even if the daemon was externally started from the same install-root bundled node.exe,
+        // update must release the executable file lock after attempting graceful /api/desktop-lifecycle.
+        if (this.isPidAlive(proc.pid)) {
+          const token = await this.readOwnerToken(discoveredHome);
+          const records = await this.readLiveInstanceRecords(discoveredHome, {
+            ignoreHeartbeatStaleness: true,
+          });
+          const matchRec = records.find((rec) => rec.pid === proc.pid);
+          if (token !== null && matchRec !== undefined) {
+            const serverId = matchRec.server_id ?? matchRec.serverId ?? '';
+            await this.fetchFn(`http://127.0.0.1:${matchRec.port}/api/desktop-lifecycle`, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                action: 'update',
+                server_id: serverId,
+                consent: true,
+                interrupt_work: true,
+              }),
+              signal: AbortSignal.timeout(Math.min(probeTimeoutMs, 2_000)),
+            }).catch(() => undefined);
+            const deadline = this.now() + Math.max(0, Math.min(graceMs, 2_000));
+            const stepMs = Math.min(25, this.pollIntervalMs);
+            while (this.now() < deadline && this.isPidAlive(proc.pid)) {
+              await this.sleep(stepMs);
+            }
+          }
+        }
+      }
+      if (this.isPidAlive(proc.pid)) {
+        await this.forceKillPidTree(proc.pid);
+      }
+    }
+
+    // Second pass: clear any remaining install-root bundled node.exe holders (workers/helpers/shims)
+    // so Windows NSIS auto-update never encounters EBUSY on resources/runtime/node/node.exe.
+    const secondPass = await this.listInstallRootNodeProcesses(this.descriptor.nodeBinary).catch(
+      () => [],
+    );
+    for (const proc of secondPass) {
+      if (proc.pid === process.pid || !this.isPidAlive(proc.pid)) continue;
+      drainedAny = true;
+      await this.forceKillPidTree(proc.pid);
+    }
+    return drainedAny;
+  }
+
   async shutdownAllManagedDaemons(options: {
     readonly action?: 'quit' | 'update';
     readonly interruptWork: boolean;
     readonly probeTimeoutMs?: number;
     readonly graceMs?: number;
     readonly preProbed?: ManagedQuitPlan;
+    readonly drainInstallRoot?: boolean;
+    readonly knownSpaceHomes?: readonly string[];
   }): Promise<StopManagedDaemonResult> {
     this.markShuttingDown();
     const action = options.action ?? 'quit';
@@ -1744,12 +1959,23 @@ export class DaemonSupervisor extends EventEmitter {
     const defaultProbeTimeoutMs =
       action === 'update' ? DEFAULT_HTTP_TIMEOUT_MS : this.quitProbeTimeoutMs;
     const defaultGraceMs = action === 'update' ? this.shutdownGraceMs : this.quitGraceMs;
+    const effectiveProbeTimeoutMs = options.probeTimeoutMs ?? defaultProbeTimeoutMs;
+    const effectiveGraceMs = options.graceMs ?? defaultGraceMs;
     const preReady = this.preReadyChild;
     this.preReadyChild = null;
     if (preReady !== null) {
       await this.stopUnreadyChild(preReady);
     }
-    const homes = this.getTrackedManagedHomes();
+    const homeMap = new Map<string, string>();
+    for (const homeDir of this.getTrackedManagedHomes()) {
+      homeMap.set(canonicalHomeKey(homeDir), homeDir);
+    }
+    for (const extraHome of options.knownSpaceHomes ?? []) {
+      if (extraHome.trim() !== '') {
+        homeMap.set(canonicalHomeKey(extraHome), extraHome);
+      }
+    }
+    const homes = [...homeMap.values()];
     const results = await Promise.all(
       homes.map((homeDir) => {
         const homeKey = canonicalHomeKey(homeDir);
@@ -1757,13 +1983,21 @@ export class DaemonSupervisor extends EventEmitter {
         return this.stopManagedDaemonForHome(homeDir, {
           action,
           interruptWork: options.interruptWork,
-          probeTimeoutMs: options.probeTimeoutMs ?? defaultProbeTimeoutMs,
-          graceMs: options.graceMs ?? defaultGraceMs,
+          probeTimeoutMs: effectiveProbeTimeoutMs,
+          graceMs: effectiveGraceMs,
           ...(hasPreProbed ? { preProbed: { resolved: plan.byHomeKey.get(homeKey) ?? null } } : {}),
         }).catch((): StopManagedDaemonResult => ({ stopped: false, reason: 'not-running' }));
       }),
     );
-    const anyStopped = results.some((item) => item.stopped);
+    let anyStopped = results.some((item) => item.stopped);
+    if (action === 'update' && options.drainInstallRoot !== false) {
+      const drainedInstallRoot = await this.drainInstallRootProcessesForUpdate(
+        homes,
+        effectiveProbeTimeoutMs,
+        effectiveGraceMs,
+      );
+      anyStopped = anyStopped || drainedInstallRoot;
+    }
     return {
       stopped: anyStopped,
       reason: anyStopped ? 'stopped' : 'not-running',

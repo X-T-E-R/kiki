@@ -211,7 +211,11 @@ describe('NSIS Windows CLI PATH & Shim Hook (installer.nsh)', () => {
       'SendMessageTimeoutW(p 0xffff, i ${WM_SETTINGCHANGE}, p 0, w "Environment", i 2, i 1000, *p .r3)',
     );
     expect(nshText).toContain('SetEnvironmentVariable');
-    expect(nshText).toContain('ELECTRON_RUN_AS_NODE=1');
+    expect(nshText).not.toContain('ELECTRON_RUN_AS_NODE=1');
+    expect(nshText).toContain('resources\\runtime\\node\\node.exe');
+    expect(nshText).toContain('--use-system-ca');
+    expect(nshText).toContain('!macro KIKI_DRAIN_INSTALL_PROCESSES');
+    expect(nshText).toContain('!macro customInit');
     expect(nshText).toContain('!macro customInstall');
     expect(nshText).toContain('!macro customUnInstall');
 

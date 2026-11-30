@@ -3,10 +3,13 @@
 import { execFile, execFileSync } from 'node:child_process';
 import {
   chmodSync,
+  closeSync,
   cpSync,
   existsSync,
   mkdtempSync,
+  openSync,
   readdirSync,
+  readSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -14,6 +17,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, extname, join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
 
@@ -42,8 +46,28 @@ export const DEFAULT_APP_ENTITLEMENTS_PATH = resolve(
   'build',
   'entitlements.mac.plist',
 );
+export const DEFAULT_NODE_ENTITLEMENTS_PATH = resolve(
+  KIKI_ROOT,
+  'apps',
+  'kiki-desktop',
+  'build',
+  'entitlements.node.plist',
+);
+export const BUNDLED_NODE_BUNDLE_REL = join('Contents', 'Resources', 'runtime', 'node', 'bin', 'node');
+export const REQUIRED_NODE_ENTITLEMENTS = [
+  'com.apple.security.cs.allow-jit',
+  'com.apple.security.cs.allow-unsigned-executable-memory',
+  'com.apple.security.cs.allow-dyld-environment-variables',
+];
+export const FORBIDDEN_NODE_ENTITLEMENTS = [
+  'com.apple.security.cs.disable-library-validation',
+];
 
 const NESTED_BINARY_EXTENSIONS = new Set(['.dylib', '.so', '.node']);
+const MACHO_MAGICS = new Set([0xfeedface, 0xfeedfacf, 0xcefaedfe, 0xcffaedfe]);
+const MACHO_FAT_MAGICS = new Set([0xcafebabe, 0xbebafeca]);
+const TRANSIENT_CODESIGN_ERROR_RE =
+  /timestamp service|timestamp was expected|errSecInternalComponent|connection reset|timed out|ECONNRESET|ETIMEDOUT|unable to build chain/i;
 
 function trimNonEmpty(value) {
   if (typeof value !== 'string') return '';
@@ -63,12 +87,16 @@ export function resolveSigningConfig(options = {}, env = process.env) {
   const appEntitlementsPath = resolve(
     trimNonEmpty(options.appEntitlements) || DEFAULT_APP_ENTITLEMENTS_PATH,
   );
+  const nodeEntitlementsPath = resolve(
+    trimNonEmpty(options.nodeEntitlements) || DEFAULT_NODE_ENTITLEMENTS_PATH,
+  );
   return {
     identity,
     adHoc: identity === '-',
     keychainPath,
     entitlementsPath,
     appEntitlementsPath,
+    nodeEntitlementsPath,
   };
 }
 
@@ -177,11 +205,42 @@ export function buildSingleCodesignArgs({
   return args;
 }
 
+export function isMachOBinary(filePath) {
+  let fd;
+  try {
+    fd = openSync(filePath, 'r');
+    const buf = Buffer.alloc(8);
+    const bytesRead = readSync(fd, buf, 0, 8, 0);
+    if (bytesRead < 4) return false;
+    const magicBe = buf.readUInt32BE(0);
+    if (MACHO_MAGICS.has(magicBe)) return true;
+    if (MACHO_FAT_MAGICS.has(magicBe) && bytesRead >= 8) {
+      const nfatArch = magicBe === 0xcafebabe ? buf.readUInt32BE(4) : buf.readUInt32LE(4);
+      return nfatArch >= 1 && nfatArch <= 16;
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+}
+
 export function discoverNestedBinaries(appPath) {
   const contentsDir = join(appPath, 'Contents');
   if (!existsSync(contentsDir)) return [];
-  const mainExe = join(contentsDir, 'MacOS', 'kiki-desktop');
-  const sidecarExe = join(contentsDir, 'MacOS', 'kiki-server');
+  const excluded = new Set([
+    join(contentsDir, 'MacOS', 'kiki-desktop'),
+    join(contentsDir, 'MacOS', 'Kiki'),
+    join(contentsDir, 'MacOS', 'kiki-server'),
+    join(appPath, BUNDLED_NODE_BUNDLE_REL),
+  ]);
   const results = [];
 
   function walk(dir) {
@@ -193,9 +252,9 @@ export function discoverNestedBinaries(appPath) {
         continue;
       }
       if (!entry.isFile()) continue;
-      if (fullPath === mainExe || fullPath === sidecarExe) continue;
+      if (excluded.has(fullPath)) continue;
       const ext = extname(entry.name).toLowerCase();
-      if (NESTED_BINARY_EXTENSIONS.has(ext)) {
+      if (NESTED_BINARY_EXTENSIONS.has(ext) || isMachOBinary(fullPath)) {
         results.push(fullPath);
       }
     }
@@ -227,15 +286,19 @@ export function buildBundleCodesignPlan({
   identity,
   entitlementsPath,
   appEntitlementsPath = entitlementsPath,
+  nodeEntitlementsPath = DEFAULT_NODE_ENTITLEMENTS_PATH,
   keychainPath = null,
   nestedBinaries = [],
   nestedBundles = [],
   includeSidecar = true,
+  includeBundledNode = false,
 }) {
   const sidecarPath = join(appPath, 'Contents', 'MacOS', 'kiki-server');
+  const bundledNodePath = join(appPath, BUNDLED_NODE_BUNDLE_REL);
   const plan = [];
 
   for (const nested of nestedBinaries) {
+    if (nested === bundledNodePath) continue;
     plan.push({
       label: `nested:${basename(nested)}`,
       targetPath: nested,
@@ -258,6 +321,21 @@ export function buildBundleCodesignPlan({
         identity,
         targetPath: bundle,
         entitlementsPath: bundle.endsWith('.app') ? appEntitlementsPath : null,
+        keychainPath,
+        hardenedRuntime: true,
+        timestamp: true,
+      }),
+    });
+  }
+
+  if (includeBundledNode) {
+    plan.push({
+      label: 'runtime:node',
+      targetPath: bundledNodePath,
+      args: buildSingleCodesignArgs({
+        identity,
+        targetPath: bundledNodePath,
+        entitlementsPath: nodeEntitlementsPath,
         keychainPath,
         hardenedRuntime: true,
         timestamp: true,
@@ -296,6 +374,42 @@ export function buildBundleCodesignPlan({
   return plan;
 }
 
+export function assertNodeRuntimeEntitlements(xmlText, targetLabel) {
+  const text = typeof xmlText === 'string' ? xmlText : '';
+  const hasTrueKey = (key) =>
+    new RegExp(`<key>${key.replaceAll('.', '\\.')}</key>\\s*<true\\s*/>`, 'u').test(text);
+  const missing = REQUIRED_NODE_ENTITLEMENTS.filter((key) => !hasTrueKey(key));
+  if (missing.length > 0) {
+    throw new Error(
+      `${targetLabel} is missing required bundled Node 24 Hardened Runtime entitlements: ${missing.join(', ')}`,
+    );
+  }
+  const forbidden = FORBIDDEN_NODE_ENTITLEMENTS.filter((key) => hasTrueKey(key));
+  if (forbidden.length > 0) {
+    throw new Error(
+      `${targetLabel} must NOT carry forbidden entitlements under Hardened Runtime: ${forbidden.join(', ')}`,
+    );
+  }
+}
+
+export async function runCodesignWithRetry(
+  args,
+  { execRunner = runCommand, maxAttempts = 5, baseDelayMs = 1_000, sleepFn = delay } = {},
+) {
+  let attempt = 0;
+  for (;;) {
+    attempt += 1;
+    const res = await execRunner('codesign', args, { capture: true });
+    if (res.exitCode === 0) return res;
+    const detail = `${res.stderr}\n${res.stdout}`.trim();
+    if (attempt >= maxAttempts || !TRANSIENT_CODESIGN_ERROR_RE.test(detail)) {
+      throw new Error(`codesign failed (exit=${res.exitCode}): ${detail}`);
+    }
+    const waitMs = baseDelayMs * 2 ** (attempt - 1);
+    await sleepFn(waitMs);
+  }
+}
+
 export function parseNotarySubmissionId(output) {
   if (typeof output !== 'string') return null;
   const match = /\bid:\s*([0-9a-fA-F-]{8,})\b/.exec(output);
@@ -330,6 +444,25 @@ async function runCommand(cmd, args, { capture = false } = {}) {
 }
 
 export async function verifySidecarEntitlements(appPath, execRunner = runCommand) {
+  const bundledNodePath = join(appPath, BUNDLED_NODE_BUNDLE_REL);
+  if (existsSync(bundledNodePath)) {
+    const result = await execRunner(
+      'codesign',
+      ['-d', '--entitlements', ':-', bundledNodePath],
+      { capture: true },
+    );
+    if (result.exitCode !== 0) {
+      throw new Error(
+        `Failed to read entitlements from ${bundledNodePath}: ${result.stderr || result.stdout}`,
+      );
+    }
+    assertNodeRuntimeEntitlements(result.stdout, bundledNodePath);
+    return {
+      sidecarPath: bundledNodePath,
+      verifiedEntitlements: [...REQUIRED_NODE_ENTITLEMENTS],
+    };
+  }
+
   const macosDir = join(appPath, 'Contents', 'MacOS');
   const candidates = [
     join(macosDir, 'kiki-server'),
@@ -515,15 +648,18 @@ export async function signAndNotarizeMacosDesktop(options = {}, env = process.en
   const nestedBinaries = discoverNestedBinaries(appPath);
   const nestedBundles = discoverNestedBundles(appPath);
   const includeSidecar = existsSync(join(appPath, 'Contents', 'MacOS', 'kiki-server'));
+  const includeBundledNode = existsSync(join(appPath, BUNDLED_NODE_BUNDLE_REL));
   const plan = buildBundleCodesignPlan({
     appPath,
     identity: signing.identity,
     entitlementsPath: signing.entitlementsPath,
     appEntitlementsPath: signing.appEntitlementsPath,
+    nodeEntitlementsPath: signing.nodeEntitlementsPath,
     keychainPath: signing.keychainPath,
     nestedBinaries,
     nestedBundles,
     includeSidecar,
+    includeBundledNode,
   });
 
   console.log(
@@ -531,7 +667,7 @@ export async function signAndNotarizeMacosDesktop(options = {}, env = process.en
   );
   for (const step of plan) {
     console.log(`[macos-sign] codesign ${step.label}`);
-    await runCommand('codesign', step.args);
+    await runCodesignWithRetry(step.args);
   }
 
   const preNotaryCheck = await verifyMacosBundle({
@@ -556,7 +692,7 @@ export async function signAndNotarizeMacosDesktop(options = {}, env = process.en
         timestamp: true,
       });
       console.log(`[macos-sign] Signing DMG: ${dmgPath}`);
-      await runCommand('codesign', dmgSignArgs);
+      await runCodesignWithRetry(dmgSignArgs);
     }
   }
 
@@ -632,6 +768,7 @@ function parseCliArgs(argv) {
       keychain: { type: 'string' },
       entitlements: { type: 'string' },
       'app-entitlements': { type: 'string' },
+      'node-entitlements': { type: 'string' },
       'keychain-profile': { type: 'string' },
       'api-key': { type: 'string' },
       'api-issuer': { type: 'string' },
@@ -650,6 +787,7 @@ function parseCliArgs(argv) {
     keychain: values.keychain,
     entitlements: values.entitlements,
     appEntitlements: values['app-entitlements'],
+    nodeEntitlements: values['node-entitlements'],
     keychainProfile: values['keychain-profile'],
     apiKey: values['api-key'],
     apiIssuer: values['api-issuer'],

@@ -8,7 +8,7 @@ import { DisposableStore } from '#/_base/di/lifecycle';
 import { createServices } from '#/_base/di/test';
 import type { ISessionScopeHandle } from '#/_base/di/scope';
 import { Emitter, Event } from '#/_base/event';
-import { RESOURCE_DEFAULTS, SHARED_POINTER_CAGE_WORKER_IDLE_MS, isSharedPointerCage, mobilePlatformOf, resourceDefaults, workerResourceLimits } from '#/_base/node/resourceDefaults';
+import { computeMainHeapMb, RESOURCE_DEFAULTS, SHARED_POINTER_CAGE_WORKER_IDLE_MS, isSharedPointerCage, mobilePlatformOf, resourceDefaults, workerResourceLimits } from '#/_base/node/resourceDefaults';
 import { IConfigService } from '#/app/config/config';
 import { IFlagService } from '#/app/flag/flag';
 import { CpuWorkersConfigSchema } from '#/app/cpuWorker/configSection';
@@ -25,17 +25,32 @@ import { IWorkspaceInstanceManager } from '#/workspace/workspaceInstance/workspa
 const GiB = 1024 ** 3;
 
 it.each([
-  { parallelism: 1, gib: 4, workers: 1, heap: 512, sessions: 32 },
-  { parallelism: 8, gib: 16, workers: 7, heap: 512, sessions: 128 },
-  { parallelism: 20, gib: 32, workers: 16, heap: 512, sessions: 256 },
-  { parallelism: 20, gib: 64, workers: 16, heap: 1024, sessions: 512 },
-])('sizes defaults for $parallelism CPUs / $gib GiB', ({ parallelism, gib, workers, heap, sessions }) => {
+  { parallelism: 1, gib: 4, workers: 1, heap: 256, sessions: 12, residentMiB: 512, softMb: 768, hardMb: 1024 },
+  { parallelism: 8, gib: 8, workers: 4, heap: 256, sessions: 16, residentMiB: 1024, softMb: 768, hardMb: 1024 },
+  { parallelism: 8, gib: 16, workers: 6, heap: 341, sessions: 32, residentMiB: 2048, softMb: 938, hardMb: 1279 },
+  { parallelism: 20, gib: 32, workers: 6, heap: 682, sessions: 64, residentMiB: 4096, softMb: 1536, hardMb: 2302 },
+  { parallelism: 20, gib: 64, workers: 8, heap: 768, sessions: 64, residentMiB: 4096, softMb: 1536, hardMb: 2304 },
+])('sizes bounded uncaged defaults for $parallelism CPUs / $gib GiB', ({ parallelism, gib, workers, heap, sessions, residentMiB, softMb, hardMb }) => {
   const value = resourceDefaults({ parallelism, memoryBytes: gib * GiB });
   expect(value.cpuWorkers).toBe(workers);
   expect(value.workerHeapMb).toBe(heap);
   expect(value.liveSessions).toBe(sessions);
+  expect(value.residentHeapBytes).toBe(residentMiB * 1024 ** 2);
+  expect(value.searchIndexerSoftMb).toBe(softMb);
+  expect(value.searchIndexerHardMb).toBe(hardMb);
   expect(value.workerQueue).toBeGreaterThanOrEqual(128);
   expect(value.cpuWorkers * heap * 1024 ** 2).toBeLessThanOrEqual(gib * GiB / 4);
+});
+
+it('computes single-source main heap budget across uncaged and shared-cage hosts', () => {
+  expect(computeMainHeapMb(4 * GiB, false)).toBe(2048);
+  expect(computeMainHeapMb(8 * GiB, false)).toBe(2048);
+  expect(computeMainHeapMb(16 * GiB, false)).toBe(4096);
+  expect(computeMainHeapMb(32 * GiB, false)).toBe(8192);
+  expect(computeMainHeapMb(64 * GiB, false)).toBe(8192);
+  expect(computeMainHeapMb(4 * GiB, true)).toBe(1536);
+  expect(computeMainHeapMb(8 * GiB, true)).toBe(2048);
+  expect(computeMainHeapMb(64 * GiB, true)).toBe(2048);
 });
 
 it('caps worker heap, CPU workers, and search indexer budgets on Android, iOS, and mobile profiles', () => {
@@ -206,9 +221,8 @@ describe('100-session resource policy fixture', () => {
       expect(nextBurst.peak).toBeLessThanOrEqual(next.maxConcurrentRestores);
       expect(oldRevisit.evictions).toBe(192);
       expect(oldRevisit.restores).toBe(200);
-      expect(nextRevisit.evictions).toBe(0);
-      expect(nextRevisit.restores).toBe(100);
-      expect(nextRevisit.live).toBe(100);
+      expect(nextRevisit.live).toBeLessThanOrEqual(hardware.liveSessions);
+      expect(nextRevisit.restores).toBeGreaterThanOrEqual(100);
     } finally { await rm(home, { recursive: true, force: true }); }
   }, 30_000);
 });

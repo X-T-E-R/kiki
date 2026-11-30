@@ -15,6 +15,11 @@ const releaseFilesV2Schema = z.object({
   'server-entry.mjs': fileDigestSchema,
   'native-addons.json': fileDigestSchema,
 });
+const releaseFilesV3Schema = z.object({
+  'kiki-desktop.exe': fileDigestSchema,
+  'server-entry.mjs': fileDigestSchema,
+  'native-addons.json': fileDigestSchema,
+}).catchall(fileDigestSchema);
 
 const releaseManifestV1Schema = z.object({
   schemaVersion: z.literal(1), releaseId: releaseIdSchema, gitSha: z.string(), installedAt: z.string(),
@@ -25,6 +30,8 @@ const releaseManifestV1Schema = z.object({
 });
 const UNPACKED_SERVER_ENTRY_REL = 'resources/app.asar.unpacked/dist/server/server-entry.mjs';
 const UNPACKED_NATIVE_ADDONS_REL = 'resources/app.asar.unpacked/dist/server/native-addons.json';
+const DEFAULT_BUNDLED_NODE_WIN_REL = 'resources/runtime/node/node.exe';
+const DEFAULT_BUNDLED_NODE_POSIX_REL = 'resources/runtime/node/bin/node';
 
 const releaseManifestV2Schema = z.object({
   schemaVersion: z.literal(2), runtimeKind: z.literal('electron-single-binary'),
@@ -36,7 +43,22 @@ const releaseManifestV2Schema = z.object({
   rollbackVerifiedWith: z.array(releaseIdSchema).default([]),
   files: releaseFilesV2Schema,
 });
-const releaseManifestSchema = z.discriminatedUnion('schemaVersion', [releaseManifestV1Schema, releaseManifestV2Schema]);
+const releaseManifestV3Schema = z.object({
+  schemaVersion: z.literal(3), runtimeKind: z.literal('bundled-node'),
+  releaseId: releaseIdSchema, gitSha: z.string(), installedAt: z.string(),
+  promotedAtUtc: z.string().optional(),
+  serverVersion: z.string(), buildId: z.string().optional(), buildChannel: z.string().optional(),
+  nodeRelativePath: z.string().min(1).optional(),
+  serverEntry: z.string().min(1).optional(),
+  nativeAddons: z.string().min(1).optional(),
+  rollbackVerifiedWith: z.array(releaseIdSchema).default([]),
+  files: releaseFilesV3Schema,
+});
+const releaseManifestSchema = z.discriminatedUnion('schemaVersion', [
+  releaseManifestV1Schema,
+  releaseManifestV2Schema,
+  releaseManifestV3Schema,
+]);
 
 const currentManifestV1Schema = z.object({
   schemaVersion: z.literal(1), releaseId: releaseIdSchema, gitSha: z.string(), promotedAtUtc: z.string(),
@@ -54,7 +76,22 @@ const currentManifestV2Schema = z.object({
   rollbackVerifiedWith: z.array(releaseIdSchema).optional(),
   files: releaseFilesV2Schema,
 });
-const currentManifestSchema = z.discriminatedUnion('schemaVersion', [currentManifestV1Schema, currentManifestV2Schema]);
+const currentManifestV3Schema = z.object({
+  schemaVersion: z.literal(3), runtimeKind: z.literal('bundled-node'),
+  releaseId: releaseIdSchema, gitSha: z.string(), promotedAtUtc: z.string(),
+  installedAt: z.string().optional(), serverVersion: z.string().optional(), buildId: z.string().optional(),
+  buildChannel: z.string().optional(),
+  nodeRelativePath: z.string().min(1).optional(),
+  serverEntry: z.string().min(1).optional(),
+  nativeAddons: z.string().min(1).optional(),
+  rollbackVerifiedWith: z.array(releaseIdSchema).optional(),
+  files: releaseFilesV3Schema,
+});
+const currentManifestSchema = z.discriminatedUnion('schemaVersion', [
+  currentManifestV1Schema,
+  currentManifestV2Schema,
+  currentManifestV3Schema,
+]);
 
 export type InstalledRuntimeRelease = z.infer<typeof releaseManifestSchema>;
 
@@ -102,7 +139,16 @@ async function resolveV2ArtifactPaths(
   return undefined;
 }
 
-async function hashReleaseFiles(releaseDir: string, schemaVersion: 1 | 2): Promise<ManifestFiles> {
+async function resolveBundledNodeRel(releaseDir: string, explicitRel?: string): Promise<string | undefined> {
+  if (explicitRel !== undefined && explicitRel.trim() !== '') {
+    return (await fileExists(join(releaseDir, explicitRel))) ? explicitRel : undefined;
+  }
+  if (await fileExists(join(releaseDir, DEFAULT_BUNDLED_NODE_WIN_REL))) return DEFAULT_BUNDLED_NODE_WIN_REL;
+  if (await fileExists(join(releaseDir, DEFAULT_BUNDLED_NODE_POSIX_REL))) return DEFAULT_BUNDLED_NODE_POSIX_REL;
+  return undefined;
+}
+
+async function hashReleaseFiles(releaseDir: string, schemaVersion: 1 | 2 | 3): Promise<ManifestFiles> {
   if (schemaVersion === 1) {
     const [serverFile, desktopFile] = await Promise.all([
       hashFile(join(releaseDir, 'kiki-server.exe')),
@@ -118,6 +164,13 @@ async function hashReleaseFiles(releaseDir: string, schemaVersion: 1 | 2): Promi
     hashFile(entryPath),
     hashFile(addonsPath),
   ]);
+  if (schemaVersion === 3) {
+    const nodeRel = await resolveBundledNodeRel(releaseDir);
+    if (nodeRel !== undefined) {
+      const nodeFile = await hashFile(join(releaseDir, nodeRel));
+      return { 'kiki-desktop.exe': desktopFile, 'server-entry.mjs': serverEntry, 'native-addons.json': nativeAddons, [nodeRel]: nodeFile };
+    }
+  }
   return { 'kiki-desktop.exe': desktopFile, 'server-entry.mjs': serverEntry, 'native-addons.json': nativeAddons };
 }
 
@@ -133,6 +186,16 @@ function manifestForCurrent(current: z.infer<typeof currentManifestSchema>, rele
     rollbackVerifiedWith: current.rollbackVerifiedWith ?? [],
     files: current.files,
   };
+  if (current.schemaVersion === 3) {
+    return releaseManifestV3Schema.parse({
+      ...shared,
+      schemaVersion: 3,
+      runtimeKind: 'bundled-node',
+      nodeRelativePath: current.nodeRelativePath,
+      serverEntry: current.serverEntry,
+      nativeAddons: current.nativeAddons,
+    });
+  }
   if (current.schemaVersion === 2) {
     return releaseManifestV2Schema.parse({
       ...shared,
@@ -171,6 +234,18 @@ async function fallbackInstalledRelease(root: string, releaseId: string): Promis
     ? await resolveV2ArtifactPaths(releaseDir)
     : undefined;
   if (v2Resolved !== undefined) {
+    const nodeRel = await resolveBundledNodeRel(releaseDir);
+    if (nodeRel !== undefined) {
+      return releaseManifestV3Schema.parse({
+        ...shared,
+        schemaVersion: 3,
+        runtimeKind: 'bundled-node',
+        nodeRelativePath: nodeRel,
+        serverEntry: v2Resolved.unpackedLayout ? UNPACKED_SERVER_ENTRY_REL : undefined,
+        nativeAddons: v2Resolved.unpackedLayout ? UNPACKED_NATIVE_ADDONS_REL : undefined,
+        files: await hashReleaseFiles(releaseDir, 3),
+      });
+    }
     return releaseManifestV2Schema.parse({
       ...shared,
       schemaVersion: 2,
@@ -225,6 +300,31 @@ async function verifyFileDigest(filePath: string, expected: { sha256: string; by
 export async function verifiedRuntimeRelease(root: string, releaseId: string): Promise<RuntimeRelease> {
   const manifest = await readInstalledRuntimeRelease(root, releaseId);
   const releaseDir = join(root, 'releases', releaseId);
+  if (manifest.schemaVersion === 3) {
+    const desktop = join(releaseDir, 'kiki-desktop.exe');
+    await verifyFileDigest(desktop, manifest.files['kiki-desktop.exe'], 'desktop binary');
+    const resolved = await resolveV2ArtifactPaths(releaseDir, manifest);
+    const serverEntryPath = resolved?.serverEntryPath ?? join(releaseDir, UNPACKED_SERVER_ENTRY_REL);
+    const nativeAddonsPath = resolved?.nativeAddonsPath ?? join(releaseDir, UNPACKED_NATIVE_ADDONS_REL);
+    if (resolved?.unpackedLayout && !(await fileExists(join(releaseDir, 'resources', 'app.asar')))) {
+      throw new Error('The installed Electron app.asar archive is missing.');
+    }
+    const nodeRel = await resolveBundledNodeRel(releaseDir, manifest.nodeRelativePath);
+    if (nodeRel === undefined) {
+      throw new Error('The installed bundled Node runtime binary is missing.');
+    }
+    const nodePath = join(releaseDir, nodeRel);
+    const expectedNodeDigest = manifest.files[nodeRel] ?? manifest.files['node'];
+    if (expectedNodeDigest !== undefined) {
+      await verifyFileDigest(nodePath, expectedNodeDigest, 'bundled Node runtime');
+    }
+    await verifyFileDigest(serverEntryPath, manifest.files['server-entry.mjs'], 'server entry');
+    await verifyFileDigest(nativeAddonsPath, manifest.files['native-addons.json'], 'native addon manifest');
+    return runtimeReleaseSchema.parse({
+      releaseId, executable: nodePath, args: ['--use-system-ca', serverEntryPath], serverVersion: manifest.serverVersion,
+      buildId: manifest.buildId, buildChannel: manifest.buildChannel, rollbackVerifiedWith: manifest.rollbackVerifiedWith,
+    });
+  }
   if (manifest.schemaVersion === 2) {
     const desktop = join(releaseDir, 'kiki-desktop.exe');
     await verifyFileDigest(desktop, manifest.files['kiki-desktop.exe'], 'desktop binary');
@@ -251,5 +351,5 @@ export async function readRuntimeReleasePointer(root: string, kind: 'installed' 
   let raw: unknown;
   try { raw = JSON.parse(await readFile(join(root, `${kind}.json`), 'utf8')); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
-  return z.object({ schemaVersion: z.union([z.literal(1), z.literal(2)]), releaseId: releaseIdSchema }).parse(raw).releaseId;
+  return z.object({ schemaVersion: z.union([z.literal(1), z.literal(2), z.literal(3)]), releaseId: releaseIdSchema }).parse(raw).releaseId;
 }

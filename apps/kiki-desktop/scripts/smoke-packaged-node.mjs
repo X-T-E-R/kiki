@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/* eslint-disable no-console -- Layer 1 real-binary ELECTRON_RUN_AS_NODE smoke suite. */
+/* eslint-disable no-console -- Layer 1 real-binary bundled Node 24 smoke suite. */
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -17,6 +17,7 @@ function resolveUnpackedPaths() {
     return {
       dir,
       exe: join(dir, 'kiki-desktop.exe'),
+      nodeExe: join(dir, 'resources', 'runtime', 'node', 'node.exe'),
       serverDir: join(dir, 'resources', 'app.asar.unpacked', 'dist', 'server'),
     };
   }
@@ -38,6 +39,7 @@ function resolveUnpackedPaths() {
     return {
       dir: appBundle,
       exe,
+      nodeExe: join(appBundle, 'Contents', 'Resources', 'runtime', 'node', 'bin', 'node'),
       serverDir: join(appBundle, 'Contents', 'Resources', 'app.asar.unpacked', 'dist', 'server'),
     };
   }
@@ -46,20 +48,27 @@ function resolveUnpackedPaths() {
     return {
       dir,
       exe: join(dir, 'kiki-desktop'),
+      nodeExe: join(dir, 'resources', 'runtime', 'node', 'bin', 'node'),
       serverDir: join(dir, 'resources', 'app.asar.unpacked', 'dist', 'server'),
     };
   }
   throw new Error(`Unsupported platform for unpacked smoke: ${process.platform}`);
 }
 
-function runNodeChild(exe, args, envOverrides, timeoutMs = 60_000) {
+function buildCleanNodeEnv(envOverrides) {
+  const clean = { ...process.env, ...envOverrides };
+  for (const key of Object.keys(clean)) {
+    if (key.toUpperCase() === 'ELECTRON_RUN_AS_NODE') {
+      delete clean[key];
+    }
+  }
+  return clean;
+}
+
+function runBundledNodeChild(nodeExe, args, envOverrides, timeoutMs = 60_000) {
   return new Promise((resolveRun, rejectRun) => {
-    const child = spawn(exe, args, {
-      env: {
-        ...process.env,
-        ELECTRON_RUN_AS_NODE: '1',
-        ...envOverrides,
-      },
+    const child = spawn(nodeExe, ['--use-system-ca', ...args], {
+      env: buildCleanNodeEnv(envOverrides),
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -96,8 +105,9 @@ function runNodeChild(exe, args, envOverrides, timeoutMs = 60_000) {
   });
 }
 
-const { exe, serverDir } = resolveUnpackedPaths();
-assert.ok(existsSync(exe), `Unpacked binary missing: ${exe}`);
+const { exe, nodeExe, serverDir } = resolveUnpackedPaths();
+assert.ok(existsSync(exe), `Unpacked Electron binary missing: ${exe}`);
+assert.ok(existsSync(nodeExe), `Unpacked bundled Node 24 binary missing: ${nodeExe}`);
 const serverEntry = join(serverDir, 'server-entry.mjs');
 assert.ok(existsSync(serverEntry), `Unpacked server-entry.mjs missing: ${serverEntry}`);
 
@@ -106,15 +116,15 @@ const tempHome = join(scratchRoot, 'home');
 const tempCache = join(scratchRoot, 'cache');
 
 try {
-  console.log('[smoke:node] 1/4 Verifying packaged Electron fuses...');
+  console.log('[smoke:node] 1/5 Verifying packaged Electron fuses (RunAsNode=DISABLE)...');
   execFileSync(process.execPath, [join(scriptDir, 'verify-fuses.mjs'), exe, '--packaged'], {
     cwd: desktopRoot,
     stdio: 'inherit',
   });
 
-  console.log('[smoke:node] 2/4 Running KIKI_NATIVE_ASSET_SMOKE=1 under real kiki-desktop.exe (ELECTRON_RUN_AS_NODE=1)...');
-  const nativeSmoke = await runNodeChild(
-    exe,
+  console.log('[smoke:node] 2/5 Running KIKI_NATIVE_ASSET_SMOKE=1 + node-pty spawn + uncaged 8GiB heap probe under bundled Node 24...');
+  const nativeSmoke = await runBundledNodeChild(
+    nodeExe,
     [serverEntry],
     {
       KIKI_HOME: tempHome,
@@ -127,7 +137,46 @@ try {
   assert.match(nativeSmoke.stdout, /Native asset smoke passed/);
   console.log(`  -> ${nativeSmoke.stdout.trim().split('\n').join('\n  -> ')}`);
 
-  console.log('[smoke:node] 3/4 Verifying node:sqlite WAL+FTS5 and remaining worker bundles under kiki-desktop.exe...');
+  const ptyAndHeapProbePath = join(scratchRoot, 'pty-heap-probe.mjs');
+  writeFileSync(
+    ptyAndHeapProbePath,
+    [
+      "import assert from 'node:assert/strict';",
+      "import { createRequire } from 'node:module';",
+      "import { join } from 'node:path';",
+      "import { getHeapStatistics } from 'node:v8';",
+      "assert.equal(process.versions.electron, undefined);",
+      "assert.notEqual(process.config?.variables?.v8_enable_pointer_compression, 1);",
+      "assert.ok(getHeapStatistics().heap_size_limit / 1048576 > 7500, 'Expected >7500 MiB heap limit');",
+      `const req = createRequire(${JSON.stringify(join(serverDir, 'native', 'node_modules', '.kimi-native-entry.cjs'))});`,
+      "assert.equal(typeof req('@kiki/auth-native').ageEncrypt, 'function');",
+      "assert.equal(typeof req('@napi-rs/keyring').AsyncEntry, 'function');",
+      "assert.ok(req('@mariozechner/clipboard'));",
+      "const pty = req('node-pty');",
+      "const shell = process.platform === 'win32' ? (process.env.ComSpec || 'cmd.exe') : '/bin/sh';",
+      "const shellArgs = process.platform === 'win32' ? ['/d', '/s', '/c', 'echo PACKAGED_PTY_OK'] : ['-c', 'echo PACKAGED_PTY_OK'];",
+      "const out = await new Promise((res, rej) => {",
+      "  let buf = '';",
+      "  const term = pty.spawn(shell, shellArgs, { cols: 80, rows: 24, useConptyDll: process.platform === 'win32' });",
+      "  const t = setTimeout(() => { try { term.kill(); } catch {} rej(new Error('pty timeout: ' + buf)); }, 15000);",
+      "  term.onData((d) => { buf += d; });",
+      "  term.onExit(() => { clearTimeout(t); res(buf); });",
+      "});",
+      "assert.ok(out.includes('PACKAGED_PTY_OK'), 'Expected PACKAGED_PTY_OK in PTY output: ' + out);",
+      "console.log('UNCAGED_PTY_AND_ADDONS_OK');",
+      "process.exit(0);",
+    ].join('\n'),
+    'utf8',
+  );
+  const ptyProbeRes = await runBundledNodeChild(
+    nodeExe,
+    ['--max-old-space-size=8192', ptyAndHeapProbePath],
+    { KIKI_HOME: tempHome, KIKI_CACHE_DIR: tempCache },
+    45_000,
+  );
+  assert.match(ptyProbeRes.stdout, /UNCAGED_PTY_AND_ADDONS_OK/);
+
+  console.log('[smoke:node] 3/5 Verifying node:sqlite WAL+FTS5, cpu-worker, and bundled toolchain under bundled Node 24...');
   const requiredServerAssets = [
     'sqlite-indexer.mjs',
     'sqlite-query-worker.mjs',
@@ -185,6 +234,7 @@ try {
   const sqliteAndWorkerProbe = `
     import assert from 'node:assert/strict';
     import { once } from 'node:events';
+    import { totalmem } from 'node:os';
     import { join } from 'node:path';
     import { DatabaseSync } from 'node:sqlite';
     import { setFlagsFromString } from 'node:v8';
@@ -201,8 +251,9 @@ try {
     db.close();
 
     setFlagsFromString('--max-old-space-size=0');
+    const expectedWorkerHeapMb = Math.min(768, Math.max(256, Math.floor(totalmem() / 1048576 / 48)));
     const cpuWorker = new Worker(join(${JSON.stringify(serverDir)}, 'cpu-worker.mjs'), {
-      resourceLimits: { maxOldGenerationSizeMb: 256 },
+      resourceLimits: { maxOldGenerationSizeMb: expectedWorkerHeapMb },
     });
     try {
       const [firstMsg] = await once(cpuWorker, 'message');
@@ -224,23 +275,21 @@ try {
   `;
   const probePath = join(scratchRoot, 'sqlite-worker-probe.mjs');
   writeFileSync(probePath, sqliteAndWorkerProbe, 'utf8');
-  const probeRes = await runNodeChild(exe, [probePath], {
+  const probeRes = await runBundledNodeChild(nodeExe, [probePath], {
     KIKI_HOME: tempHome,
     KIKI_CACHE_DIR: tempCache,
   });
   assert.doesNotMatch(probeRes.stderr, /KIKI_WORKER_HEAP_LIMIT/);
   assert.match(probeRes.stdout, /SQLITE_AND_WORKERS_OK/);
 
-  console.log('[smoke:node] 4/4 Booting live server-entry.mjs serve --port 0 in isolated KIKI_HOME...');
+  console.log('[smoke:node] 4/5 Booting live bundled Node 24 server-entry.mjs serve --port 0 in isolated KIKI_HOME...');
   const liveHome = join(scratchRoot, 'live-home');
-  const serverProc = spawn(exe, [serverEntry, 'serve', '--port', '0'], {
-    env: {
-      ...process.env,
-      ELECTRON_RUN_AS_NODE: '1',
+  const serverProc = spawn(nodeExe, ['--use-system-ca', serverEntry, 'serve', '--port', '0'], {
+    env: buildCleanNodeEnv({
       KIKI_HOME: liveHome,
       KIKI_CACHE_DIR: tempCache,
       KIKI_DESKTOP_BUNDLED: '1',
-    },
+    }),
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
   });
@@ -373,16 +422,20 @@ try {
     assert.match(promoteOut, /Promoted Kiki release/);
     assert.ok(existsSync(join(tempRuntimeRoot, 'active', 'kiki-desktop.exe')));
     assert.ok(existsSync(join(tempRuntimeRoot, 'active', 'resources', 'app.asar')));
+    assert.ok(existsSync(join(tempRuntimeRoot, 'active', 'resources', 'runtime', 'node', 'node.exe')));
     assert.ok(!existsSync(join(tempRuntimeRoot, 'cli', 'kiki.exe')), 'Stale v1 cli\\kiki.exe must be absent');
     const publishedCliCmd = join(tempRuntimeRoot, 'cli', 'kiki.cmd');
-    assert.ok(existsSync(publishedCliCmd), 'Promoted v2 runtime must publish cli\\kiki.cmd');
+    assert.ok(existsSync(publishedCliCmd), 'Promoted v3 runtime must publish cli\\kiki.cmd');
+    const publishedCliText = readFileSync(publishedCliCmd, 'utf8');
+    assert.doesNotMatch(publishedCliText, /ELECTRON_RUN_AS_NODE/, 'v3 cli\\kiki.cmd must not use ELECTRON_RUN_AS_NODE');
+    assert.match(publishedCliText, /--use-system-ca/, 'v3 cli\\kiki.cmd must pass --use-system-ca');
     const cliVersionOut = execFileSync(
       'cmd.exe',
       ['/d', '/s', '/c', `""${publishedCliCmd}" --version"`],
       {
         encoding: 'utf8',
         windowsVerbatimArguments: true,
-        env: { ...process.env, KIKI_HOME: promotedHome, KIKI_CACHE_DIR: tempCache },
+        env: buildCleanNodeEnv({ KIKI_HOME: promotedHome, KIKI_CACHE_DIR: tempCache }),
       },
     ).trim();
     assert.match(cliVersionOut, /\d+\.\d+\.\d+/, `Unexpected cli\\kiki.cmd --version output: ${cliVersionOut}`);

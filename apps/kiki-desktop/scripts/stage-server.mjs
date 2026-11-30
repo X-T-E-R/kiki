@@ -9,7 +9,6 @@ import { tmpdir } from 'node:os';
 import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
-import { rebuild } from '@electron/rebuild';
 import { build } from 'tsdown';
 import { rawTextPlugin } from '../../../build/raw-text-plugin.mjs';
 import { buildWindowsProcessHelper } from '../../../packages/agent-core-v2/scripts/build-windows-process-helper.mjs';
@@ -22,7 +21,8 @@ import { stageWindowsToolchain } from '../../kiki-gui/scripts/stage-windows-tool
 import { stageWebBundle } from '../../kiki-gui/scripts/web-bundle-integrity.mjs';
 import { copyKikiDocs } from '../../kimi-code/scripts/local-docs.mjs';
 import { resolvePnpmInvocation } from '../../kimi-code/scripts/native/01-bundle.mjs';
-import { collectAuthNativePackage } from '../../kimi-code/scripts/native/assets.mjs';
+import { collectAuthNativePackage, collectNodePtyPackage } from '../../kimi-code/scripts/native/assets.mjs';
+import { stageNodeRuntime } from './stage-node-runtime.mjs';
 import { checkBundle } from '../../kimi-code/scripts/native/check-bundle.mjs';
 import { copySourceOwnedAdapterAssets } from '../../kimi-code/scripts/native/external-harness-assets.mjs';
 import { copyHistoryImportAssets } from '../../kimi-code/scripts/native/history-assets.mjs';
@@ -50,7 +50,6 @@ const kimiCodeRoot = resolve(repoRoot, 'apps/kimi-code');
 const guiRoot = resolve(repoRoot, 'apps/kiki-gui');
 const serverOutDir = resolve(desktopRoot, 'dist/server');
 
-const requireFromDesktop = createRequire(pathToFileURL(resolve(desktopRoot, 'package.json')));
 const requireFromKimiCode = createRequire(pathToFileURL(resolve(kimiCodeRoot, 'package.json')));
 
 const builtins = new Set([
@@ -201,132 +200,26 @@ async function collectJsAndNativePackageFiles(packageRoot, { includeNativeFiles,
   return [...selected].sort((a, b) => a.localeCompare(b));
 }
 
-async function rebuildNodePtyForElectron({ sourceNodePtyRoot, target, electronVersion, arch }) {
-  const nodePtyPkg = JSON.parse(await readFile(join(sourceNodePtyRoot, 'package.json'), 'utf8'));
-  const cacheDir = resolve(
-    repoRoot,
-    '.tmp',
-    'electron-rebuild-cache',
-    `node-pty-${nodePtyPkg.version}-electron-${electronVersion}-${target}`,
-  );
-  const nativeNames = target.startsWith('win32-')
-    ? [
-        'pty.node',
-        'conpty.node',
-        'conpty_console_list.node',
-        'winpty.dll',
-        'winpty-agent.exe',
-        'conpty/conpty.dll',
-        'conpty/OpenConsole.exe',
-      ]
-    : target.startsWith('darwin-')
-      ? ['pty.node', 'spawn-helper']
-      : ['pty.node'];
-
-  const cachedReady = nativeNames.every((name) => existsSync(join(cacheDir, 'build/Release', name)));
-  if (!cachedReady) {
-    const workRoot = resolve(repoRoot, '.tmp', `kiki-node-pty-rebuild-${process.pid}-${Date.now()}`);
-    const stagedNodePty = join(workRoot, 'node_modules', 'node-pty');
-    const reqFromNodePty = createRequire(join(sourceNodePtyRoot, 'package.json'));
-    const nodeAddonApiRoot = dirname(reqFromNodePty.resolve('node-addon-api/package.json'));
-    await mkdir(dirname(stagedNodePty), { recursive: true });
-    await writeFile(
-      join(workRoot, 'package.json'),
-      JSON.stringify({ name: 'kiki-pty-rebuild', private: true, dependencies: { 'node-pty': nodePtyPkg.version } }),
-    );
-    await cp(nodeAddonApiRoot, join(workRoot, 'node_modules', 'node-addon-api'), { recursive: true });
-    await cp(sourceNodePtyRoot, stagedNodePty, { recursive: true });
-
-    try {
-      if (process.platform === 'win32') {
-        for (const gypRel of ['binding.gyp', 'deps/winpty/src/winpty.gyp']) {
-          const gypPath = join(stagedNodePty, gypRel);
-          if (existsSync(gypPath)) {
-            const raw = await readFile(gypPath, 'utf8');
-            await writeFile(gypPath, raw.replaceAll("'SpectreMitigation': 'Spectre'", "'SpectreMitigation': 'false'"));
-          }
-        }
-      }
-
-      console.log(`[stage-server] Rebuilding node-pty@${nodePtyPkg.version} for Electron ${electronVersion} (${target})...`);
-      await rebuild({
-        buildPath: workRoot,
-        electronVersion,
-        arch,
-        onlyModules: ['node-pty'],
-        force: true,
-      });
-
-      if (target.startsWith('win32-')) {
-        const prebuiltConptyDir = join(sourceNodePtyRoot, 'prebuilds', target, 'conpty');
-        const destConptyDir = join(stagedNodePty, 'build', 'Release', 'conpty');
-        await mkdir(destConptyDir, { recursive: true });
-        for (const helperName of ['conpty.dll', 'OpenConsole.exe']) {
-          await cp(join(prebuiltConptyDir, helperName), join(destConptyDir, helperName));
-        }
-      }
-
-      await rm(cacheDir, { recursive: true, force: true });
-      await mkdir(join(cacheDir, 'build', 'Release'), { recursive: true });
-      await cp(join(stagedNodePty, 'package.json'), join(cacheDir, 'package.json'));
-      await cp(join(stagedNodePty, 'lib'), join(cacheDir, 'lib'), { recursive: true });
-      await cp(join(stagedNodePty, 'LICENSE'), join(cacheDir, 'LICENSE'));
-      if (target.startsWith('win32-')) {
-        await mkdir(join(cacheDir, 'deps', 'winpty'), { recursive: true });
-        await cp(join(stagedNodePty, 'deps', 'winpty', 'LICENSE'), join(cacheDir, 'deps', 'winpty', 'LICENSE'));
-      }
-      for (const name of nativeNames) {
-        const srcFile = join(stagedNodePty, 'build', 'Release', name);
-        const dstFile = join(cacheDir, 'build', 'Release', name);
-        await mkdir(dirname(dstFile), { recursive: true });
-        await cp(srcFile, dstFile);
-      }
-    } finally {
-      await rm(workRoot, { recursive: true, force: true }).catch(() => undefined);
-    }
-  }
-
-  const unixTerminalJs = join(cacheDir, 'lib', 'unixTerminal.js');
-  if (existsSync(unixTerminalJs)) {
-    const rawUnixTerminal = await readFile(unixTerminalJs, 'utf8');
-    const patchedUnixTerminal = rawUnixTerminal
-      .replaceAll(
-        "helperPath.replace('app.asar', 'app.asar.unpacked')",
-        "helperPath.replace(/app\\.asar(?!\\.unpacked)/, 'app.asar.unpacked')",
-      )
-      .replaceAll(
-        "helperPath.replace('node_modules.asar', 'node_modules.asar.unpacked')",
-        "helperPath.replace(/node_modules\\.asar(?!\\.unpacked)/, 'node_modules.asar.unpacked')",
-      );
-    if (patchedUnixTerminal !== rawUnixTerminal) {
-      await writeFile(unixTerminalJs, patchedUnixTerminal, 'utf8');
-    }
-  }
-
-  const files = [
-    join(cacheDir, 'package.json'),
-    join(cacheDir, 'LICENSE'),
-    ...(target.startsWith('win32-') ? [join(cacheDir, 'deps', 'winpty', 'LICENSE')] : []),
-    ...(await listFilesRecursive(join(cacheDir, 'lib'))).filter((f) => f.endsWith('.js') && !f.endsWith('.test.js')),
-    ...nativeNames.map((name) => join(cacheDir, 'build', 'Release', name)),
-  ];
-  return { root: cacheDir, files: [...new Set(files)].sort((a, b) => a.localeCompare(b)) };
-}
-
 export async function stageDesktopServer({ skipGuiBuild = false, env = process.env } = {}) {
   const target = env['KIKI_BUILD_TARGET'] ?? `${process.platform}-${process.arch}`;
   const arch = target.split('-')[1] ?? process.arch;
   const pnpm = resolvePnpmInvocation();
 
-  const electronPkgPath = requireFromDesktop.resolve('electron/package.json');
-  const electronVersion = JSON.parse(readFileSync(electronPkgPath, 'utf8')).version;
-  const electronBinaryPath = requireFromDesktop('electron');
   const kimiPkg = JSON.parse(readFileSync(join(kimiCodeRoot, 'package.json'), 'utf8'));
   const desktopPkg = JSON.parse(readFileSync(join(desktopRoot, 'package.json'), 'utf8'));
   const commit = resolveGitCommit();
   const buildSha = env['VITE_BUILD_SHA']?.trim() || env['KIKI_BUILD_SHA']?.trim() || resolveFullGitSha();
   const appVersion = env['VITE_APP_VERSION']?.trim() || String(desktopPkg.version || kimiPkg.version);
   const channel = env['KIKI_CHANNEL'] ?? 'desktop';
+
+  const stagedNode = await stageNodeRuntime({
+    target,
+    outputDir: resolve(desktopRoot, 'dist/runtime/node'),
+    env,
+  });
+  console.log(
+    `[stage-server] ${stagedNode.reused ? 'Reused' : 'Staged'} bundled Node v${stagedNode.nodeVersion} (${target}, ${(stagedNode.bytes / 1024 / 1024).toFixed(2)} MiB) -> ${stagedNode.binaryPath}`,
+  );
 
   const authPrebuild = resolve(repoRoot, 'packages/auth-native/prebuilds', target, 'auth-native.node');
   if (!existsSync(authPrebuild)) {
@@ -541,14 +434,8 @@ export async function stageDesktopServer({ skipGuiBuild = false, env = process.e
     let sourceBase = sourceRoot;
     let sourceFiles;
     if (dep.collect === 'node-pty') {
-      const rebuilt = await rebuildNodePtyForElectron({
-        sourceNodePtyRoot: sourceRoot,
-        target,
-        electronVersion,
-        arch,
-      });
-      sourceBase = rebuilt.root;
-      sourceFiles = rebuilt.files;
+      const collected = await collectNodePtyPackage({ packageRoot: sourceRoot, target });
+      sourceFiles = Object.values(collected.assets);
     } else if (dep.collect === 'auth-native') {
       const collected = await collectAuthNativePackage({ packageRoot: sourceRoot, target });
       sourceFiles = Object.values(collected.assets);
@@ -567,6 +454,21 @@ export async function stageDesktopServer({ skipGuiBuild = false, env = process.e
       const destAbs = join(serverOutDir, destRel);
       await mkdir(dirname(destAbs), { recursive: true });
       await cp(srcFile, destAbs);
+      if (dep.collect === 'node-pty' && pkgRel === 'lib/unixTerminal.js') {
+        const rawUnixTerminal = await readFile(destAbs, 'utf8');
+        const patchedUnixTerminal = rawUnixTerminal
+          .replaceAll(
+            "helperPath.replace('app.asar', 'app.asar.unpacked')",
+            "helperPath.replace(/app\\.asar(?!\\.unpacked)/, 'app.asar.unpacked')",
+          )
+          .replaceAll(
+            "helperPath.replace('node_modules.asar', 'node_modules.asar.unpacked')",
+            "helperPath.replace(/node_modules\\.asar(?!\\.unpacked)/, 'node_modules.asar.unpacked')",
+          );
+        if (patchedUnixTerminal !== rawUnixTerminal) {
+          await writeFile(destAbs, patchedUnixTerminal, 'utf8');
+        }
+      }
       const bytes = await readFile(destAbs);
       entries.push({
         assetKey: `native/${target}/${destRel}`,
@@ -644,11 +546,21 @@ export async function stageDesktopServer({ skipGuiBuild = false, env = process.e
   };
   await writeFile(join(serverOutDir, 'native-addons.json'), `${JSON.stringify(manifest, null, 2)}\n`);
 
-  if (target === `${process.platform}-${process.arch}` && existsSync(electronBinaryPath)) {
-    console.log(`[stage-server] Verifying ABI compatibility under Electron ${electronVersion} ELECTRON_RUN_AS_NODE=1...`);
+  if (target === `${process.platform}-${process.arch}` && existsSync(stagedNode.binaryPath)) {
+    console.log(
+      `[stage-server] Probing staged bundled Node v${stagedNode.nodeVersion} (--use-system-ca, native addons, node-pty spawn, sqlite, worker_threads)...`,
+    );
     const probeScript = [
+      "import assert from 'node:assert/strict';",
+      "import { once } from 'node:events';",
       "import { createRequire } from 'node:module';",
       "import { join } from 'node:path';",
+      "import { DatabaseSync } from 'node:sqlite';",
+      "import { getHeapStatistics } from 'node:v8';",
+      "import { Worker } from 'node:worker_threads';",
+      "assert.equal(process.versions.electron, undefined, 'Expected standalone Node 24, not Electron');",
+      "assert.notEqual(process.config?.variables?.v8_enable_pointer_compression, 1, 'Expected uncaged 64-bit V8');",
+      "assert.ok(getHeapStatistics().heap_size_limit / 1048576 > 7500, 'Expected uncaged 8GiB heap limit');",
       `const req = createRequire(${JSON.stringify(join(nativeModulesDir, '.kimi-native-entry.cjs'))});`,
       "const auth = req('@kiki/auth-native');",
       "if (typeof auth.ageEncrypt !== 'function') throw new Error('auth-native failed');",
@@ -658,25 +570,49 @@ export async function stageDesktopServer({ skipGuiBuild = false, env = process.e
       "if (!clip) throw new Error('clipboard failed');",
       "const pty = req('node-pty');",
       "if (typeof pty.spawn !== 'function') throw new Error('node-pty failed');",
-      ...(process.platform === 'win32'
-        ? [
-            `req(${JSON.stringify(join(nativeModulesDir, 'node-pty/build/Release/conpty.node'))});`,
-            `req(${JSON.stringify(join(nativeModulesDir, 'node-pty/build/Release/pty.node'))});`,
-          ]
-        : []),
-      "console.log('ABI_OK:' + process.versions.modules);",
+      "const ptyShell = process.platform === 'win32' ? (process.env.ComSpec || 'cmd.exe') : '/bin/sh';",
+      "const ptyArgs = process.platform === 'win32' ? ['/d', '/s', '/c', 'echo PTY_STAGE_OK'] : ['-c', 'echo PTY_STAGE_OK'];",
+      "const ptyOut = await new Promise((resolvePty, rejectPty) => {",
+      "  let out = '';",
+      "  const term = pty.spawn(ptyShell, ptyArgs, { cols: 80, rows: 24, useConptyDll: process.platform === 'win32' });",
+      "  const timer = setTimeout(() => { try { term.kill(); } catch {} rejectPty(new Error('node-pty probe timed out: ' + out)); }, 15000);",
+      "  term.onData((chunk) => { out += chunk; });",
+      "  term.onExit(() => { clearTimeout(timer); resolvePty(out); });",
+      "});",
+      "if (!ptyOut.includes('PTY_STAGE_OK')) throw new Error('node-pty echo mismatch: ' + ptyOut);",
+      "const db = new DatabaseSync(':memory:');",
+      "db.exec('CREATE VIRTUAL TABLE t USING fts5(body)');",
+      "db.prepare('INSERT INTO t(body) VALUES (?)').run('bundled node 24');",
+      "assert.equal(db.prepare('SELECT body FROM t WHERE t MATCH ?').get('bundled').body, 'bundled node 24');",
+      "db.close();",
+      "const w = new Worker('import { parentPort } from \"node:worker_threads\"; parentPort.postMessage(\"WORKER_OK\");', { eval: true });",
+      "const [wMsg] = await once(w, 'message');",
+      "assert.equal(wMsg, 'WORKER_OK');",
+      "await w.terminate();",
+      "console.log('ABI_OK:' + process.versions.modules + ':NODE_' + process.version);",
+      "process.exit(0);",
     ].join('\n');
 
-    const probe = spawnSync(electronBinaryPath, ['--input-type=module', '-e', probeScript], {
-      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
-      encoding: 'utf8',
-    });
+    const probeEnv = { ...process.env };
+    delete probeEnv['ELECTRON_RUN_AS_NODE'];
+    delete probeEnv['NODE_OPTIONS'];
+    const probe = spawnSync(
+      stagedNode.binaryPath,
+      ['--use-system-ca', '--max-old-space-size=8192', '--input-type=module', '-e', probeScript],
+      {
+        env: probeEnv,
+        encoding: 'utf8',
+        timeout: 45_000,
+      },
+    );
     if (probe.status !== 0 || !probe.stdout.includes('ABI_OK:')) {
       throw new Error(
-        `Electron ABI verification failed (status=${probe.status}):\nstdout: ${probe.stdout}\nstderr: ${probe.stderr}`,
+        `Bundled Node 24 runtime probe failed (status=${probe.status}):\nstdout: ${probe.stdout}\nstderr: ${probe.stderr}`,
       );
     }
-    console.log(`[stage-server] ${probe.stdout.trim()} (${manifestPackages.length} packages, ${runtimeFiles.length} runtime files)`);
+    console.log(
+      `[stage-server] ${probe.stdout.trim()} (${manifestPackages.length} packages, ${runtimeFiles.length} runtime files)`,
+    );
   }
 
   const serverStat = await stat(join(serverOutDir, 'server-entry.mjs'));

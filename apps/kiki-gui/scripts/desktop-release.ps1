@@ -101,14 +101,39 @@ function Test-ManifestIdentity([object]$Manifest) {
         $runtimeKind = [string](Get-ObjectProperty $Manifest 'runtimeKind')
         return ($runtimeKind -ceq 'electron-single-binary')
     }
+    if ($schemaVersion -eq 3) {
+        $runtimeKind = [string](Get-ObjectProperty $Manifest 'runtimeKind')
+        return ($runtimeKind -ceq 'bundled-node')
+    }
     return $false
 }
 
 function Get-ManifestSchemaVersion([object]$Manifest) {
     if ($null -eq $Manifest) { return 1 }
     $schemaVersion = Get-ObjectProperty $Manifest 'schemaVersion'
-    if ($schemaVersion -eq 2) { return 2 }
-    return 1
+    if ($null -eq $schemaVersion) {
+        throw 'Kiki manifest is missing schemaVersion.'
+    }
+    switch ([int]$schemaVersion) {
+        1 { return 1 }
+        2 { return 2 }
+        3 { return 3 }
+        default { throw "Unsupported Kiki manifest schemaVersion: $schemaVersion" }
+    }
+}
+
+function Resolve-BundledNodeRelativePath([object]$ManifestOrReceipt = $null) {
+    $raw = [string](Get-ObjectProperty $ManifestOrReceipt 'nodeRelativePath')
+    $winRel = if (-not [string]::IsNullOrWhiteSpace($raw)) {
+        Assert-SafeRelativeReleasePath $raw 'V3 nodeRelativePath'
+    }
+    else {
+        'resources\runtime\node\node.exe'
+    }
+    return [pscustomobject]@{
+        WinRel = $winRel
+        PosixRel = $winRel.Replace('\', '/')
+    }
 }
 
 function Assert-SafeRelativeReleasePath([string]$RelativePath, [string]$Label) {
@@ -187,12 +212,27 @@ function Resolve-V2Layout([string]$DirectoryPath = '', [object]$ManifestOrReceip
 function Get-DirectoryReleaseSchemaVersion([string]$DirectoryPath) {
     $serverExe = Join-Path $DirectoryPath 'kiki-server.exe'
     if ((-not (Test-Path -LiteralPath $serverExe -PathType Leaf)) -and ($null -ne (Resolve-V2Layout $DirectoryPath))) {
+        $bundledNodeExe = Join-Path $DirectoryPath 'resources\runtime\node\node.exe'
+        if (Test-Path -LiteralPath $bundledNodeExe -PathType Leaf) {
+            return 3
+        }
         return 2
     }
     return 1
 }
 
 function Get-ReleaseRequiredFileNames([int]$SchemaVersion, [string]$DirectoryPath = '', [object]$Manifest = $null) {
+    if ($SchemaVersion -eq 3) {
+        $v2 = Resolve-V2Layout $DirectoryPath $Manifest
+        $nodeInfo = Resolve-BundledNodeRelativePath $Manifest
+        if ($null -ne $v2 -and $v2.IsUnpacked) {
+            return @('kiki-desktop.exe', $nodeInfo.WinRel, $v2.AppAsarRel, $v2.ServerEntryRel, $v2.NativeAddonsRel)
+        }
+        if ($null -ne $v2) {
+            return @('kiki-desktop.exe', $nodeInfo.WinRel, $v2.ServerEntryRel, $v2.NativeAddonsRel)
+        }
+        return @('kiki-desktop.exe', $nodeInfo.WinRel, 'resources\app.asar', 'resources\app.asar.unpacked\dist\server\server-entry.mjs', 'resources\app.asar.unpacked\dist\server\native-addons.json')
+    }
     if ($SchemaVersion -eq 2) {
         $v2 = Resolve-V2Layout $DirectoryPath $Manifest
         if ($null -ne $v2 -and $v2.IsUnpacked) {
@@ -207,7 +247,7 @@ function Get-ReleaseRequiredFileNames([int]$SchemaVersion, [string]$DirectoryPat
 }
 
 function Get-ReleaseStaleFileNames([int]$SchemaVersion) {
-    if ($SchemaVersion -eq 2) {
+    if ($SchemaVersion -eq 2 -or $SchemaVersion -eq 3) {
         return @('kiki-server.exe')
     }
     return @('server-entry.mjs', 'native-addons.json', 'resources', 'locales', 'swiftshader', 'icudtl.dat', 'v8_context_snapshot.bin', 'chrome_100_percent.pak', 'chrome_200_percent.pak', 'resources.pak')
@@ -277,12 +317,15 @@ function Get-ActiveRuntimeProcesses([string]$Root) {
     $activeDir = Get-ActivePath $Root
     $prefix = $activeDir.TrimEnd('\') + '\'
     $found = @()
-    foreach ($proc in @(Get-Process -Name 'kiki-desktop', 'kiki-server' -ErrorAction SilentlyContinue)) {
+    foreach ($proc in @(Get-Process -Name 'kiki-desktop', 'kiki-server', 'node' -ErrorAction SilentlyContinue)) {
         try {
             if ($proc.HasExited) { continue }
             $procPath = Get-ProcessPathSafe $proc
-            if ($procPath -and $procPath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
-                $found += $proc
+            if (-not [string]::IsNullOrWhiteSpace($procPath)) {
+                $normProcPath = Get-FullPath $procPath
+                if ($normProcPath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+                    $found += $proc
+                }
             }
         }
         catch {
@@ -297,9 +340,14 @@ function Resolve-ActiveReleaseId([string]$Root) {
     $serverPath = Join-Path $activeDir 'kiki-server.exe'
     $activeManifest = Read-ActiveManifest $Root -AllowMissing
     $schema = if ($null -ne $activeManifest) { Get-ManifestSchemaVersion $activeManifest } else { Get-DirectoryReleaseSchemaVersion $activeDir }
-    if ($schema -eq 2 -and (Test-Path -LiteralPath $desktopPath -PathType Leaf)) {
+    if (($schema -eq 2 -or $schema -eq 3) -and (Test-Path -LiteralPath $desktopPath -PathType Leaf)) {
         $v2 = Resolve-V2Layout $activeDir $activeManifest
-        if ($null -ne $v2) {
+        $nodeOk = $true
+        if ($schema -eq 3) {
+            $nodeInfo = Resolve-BundledNodeRelativePath $activeManifest
+            $nodeOk = Test-Path -LiteralPath (Join-Path $activeDir $nodeInfo.WinRel) -PathType Leaf
+        }
+        if ($nodeOk -and $null -ne $v2) {
             $serverEntryPath = Join-Path $activeDir $v2.ServerEntryRel
             $nativeAddonsPath = Join-Path $activeDir $v2.NativeAddonsRel
             if ((Test-Path -LiteralPath $serverEntryPath -PathType Leaf) -and (Test-Path -LiteralPath $nativeAddonsPath -PathType Leaf)) {
@@ -443,7 +491,9 @@ function Sync-ActiveReleaseCore(
     [int]$SchemaVersion = 1,
     [object]$ServerEntryInfo = $null,
     [object]$NativeAddonsInfo = $null,
-    [object]$V2Layout = $null
+    [object]$V2Layout = $null,
+    [object]$BundledNodeInfo = $null,
+    [string]$NodeRelativePath = ''
 ) {
     $activePath = Get-ActivePath $RootPath
     $releasePath = Get-ReleasePath $RootPath $ReleaseId
@@ -451,17 +501,42 @@ function Sync-ActiveReleaseCore(
     $activeBuildInfo = Join-Path $activePath 'build-info.txt'
     $activeManifestPath = Join-Path $activePath 'active-release.json'
 
-    $resolvedV2 = if ($SchemaVersion -eq 2) {
+    $resolvedV2 = if ($SchemaVersion -eq 2 -or $SchemaVersion -eq 3) {
         if ($null -ne $V2Layout) { $V2Layout } else { Resolve-V2Layout $releasePath }
     }
     else {
         $null
     }
-    if ($SchemaVersion -eq 2 -and $null -eq $resolvedV2) {
-        throw "Release directory at $releasePath is missing v2 server-entry.mjs or native-addons.json."
+    if (($SchemaVersion -eq 2 -or $SchemaVersion -eq 3) -and $null -eq $resolvedV2) {
+        throw "Release directory at $releasePath is missing v$SchemaVersion server-entry.mjs or native-addons.json."
     }
 
-    $requiredSpecs = if ($SchemaVersion -eq 2) {
+    $nodeRelObj = if ($SchemaVersion -eq 3) {
+        if (-not [string]::IsNullOrWhiteSpace($NodeRelativePath)) {
+            $winNode = Assert-SafeRelativeReleasePath $NodeRelativePath 'V3 nodeRelativePath'
+            [pscustomobject]@{ WinRel = $winNode; PosixRel = $winNode.Replace('\', '/') }
+        }
+        else {
+            Resolve-BundledNodeRelativePath $null
+        }
+    }
+    else {
+        $null
+    }
+    $resolvedBundledNode = $BundledNodeInfo
+    if ($SchemaVersion -eq 3 -and $null -eq $resolvedBundledNode) {
+        $resolvedBundledNode = Get-ArtifactInfo (Join-Path $releasePath $nodeRelObj.WinRel) 'Active bundled Node runtime'
+    }
+
+    $requiredSpecs = if ($SchemaVersion -eq 3) {
+        @(
+            @{ RelPath = 'kiki-desktop.exe'; ManifestKey = 'kiki-desktop.exe'; Label = 'Active Kiki GUI'; Expected = $DesktopInfo },
+            @{ RelPath = $nodeRelObj.WinRel; ManifestKey = $nodeRelObj.PosixRel; Label = 'Active bundled Node runtime'; Expected = $resolvedBundledNode },
+            @{ RelPath = $resolvedV2.ServerEntryRel; ManifestKey = 'server-entry.mjs'; Label = 'Active Kiki server entry'; Expected = $ServerEntryInfo },
+            @{ RelPath = $resolvedV2.NativeAddonsRel; ManifestKey = 'native-addons.json'; Label = 'Active Kiki native addon manifest'; Expected = $NativeAddonsInfo }
+        )
+    }
+    elseif ($SchemaVersion -eq 2) {
         @(
             @{ RelPath = 'kiki-desktop.exe'; ManifestKey = 'kiki-desktop.exe'; Label = 'Active Kiki GUI'; Expected = $DesktopInfo },
             @{ RelPath = $resolvedV2.ServerEntryRel; ManifestKey = 'server-entry.mjs'; Label = 'Active Kiki server entry'; Expected = $ServerEntryInfo },
@@ -554,7 +629,7 @@ function Sync-ActiveReleaseCore(
     [IO.Directory]::CreateDirectory($activePath) | Out-Null
     $nonce = [guid]::NewGuid().ToString('N')
 
-    if ($SchemaVersion -eq 2) {
+    if ($SchemaVersion -eq 2 -or $SchemaVersion -eq 3) {
         $stageDir = Join-Path $activePath ('.stage-{0}' -f $nonce)
         $backupDir = Join-Path $activePath ('.backup-{0}' -f $nonce)
         $rollbackMoves = New-Object System.Collections.Generic.List[object]
@@ -610,11 +685,14 @@ function Sync-ActiveReleaseCore(
                     $filesMap[$spec.ManifestKey] = [ordered]@{ sha256 = $spec.Expected.Hash; bytes = $spec.Expected.Length }
                 }
                 $activeManifest = [ordered]@{
-                    schemaVersion = 2
-                    runtimeKind = 'electron-single-binary'
+                    schemaVersion = $SchemaVersion
+                    runtimeKind = if ($SchemaVersion -eq 3) { 'bundled-node' } else { 'electron-single-binary' }
                     releaseId = $ReleaseId
                     gitSha = $GitSha
                     syncedAtUtc = [DateTime]::UtcNow.ToString('o')
+                }
+                if ($SchemaVersion -eq 3 -and $null -ne $nodeRelObj) {
+                    $activeManifest['nodeRelativePath'] = $nodeRelObj.PosixRel
                 }
                 if ($resolvedV2.IsUnpacked) {
                     $activeManifest['serverEntry'] = $resolvedV2.ServerEntryPosix
@@ -834,7 +912,9 @@ function Sync-ActiveRelease(
     [switch]$SkipIfLocked,
     [int]$SchemaVersion = 0,
     [object]$ExpectedServerEntry = $null,
-    [object]$ExpectedNativeAddons = $null
+    [object]$ExpectedNativeAddons = $null,
+    [object]$ExpectedBundledNode = $null,
+    [string]$NodeRelativePath = ''
 ) {
     $rootPath = Get-FullPath $Root
     $activePath = Get-ActivePath $rootPath
@@ -848,16 +928,21 @@ function Sync-ActiveRelease(
     $sidecarInfo = $null
     $serverEntryInfo = $null
     $nativeAddonsInfo = $null
+    $bundledNodeInfo = $null
     $v2Layout = $null
-    if ($resolvedSchema -eq 2) {
+    if ($resolvedSchema -eq 2 -or $resolvedSchema -eq 3) {
         $v2Layout = Resolve-V2Layout $releasePath
         if ($null -eq $v2Layout) {
-            throw "Release directory at $releasePath is missing v2 server-entry.mjs or native-addons.json."
+            throw "Release directory at $releasePath is missing v$resolvedSchema server-entry.mjs or native-addons.json."
         }
         $releaseServerEntry = Join-Path $releasePath $v2Layout.ServerEntryRel
         $releaseNativeAddons = Join-Path $releasePath $v2Layout.NativeAddonsRel
         $serverEntryInfo = if ($null -ne $ExpectedServerEntry) { $ExpectedServerEntry } else { Get-ArtifactInfo $releaseServerEntry 'Release Kiki server entry' }
         $nativeAddonsInfo = if ($null -ne $ExpectedNativeAddons) { $ExpectedNativeAddons } else { Get-ArtifactInfo $releaseNativeAddons 'Release Kiki native addon manifest' }
+        if ($resolvedSchema -eq 3) {
+            $nodeRel = if (-not [string]::IsNullOrWhiteSpace($NodeRelativePath)) { Assert-SafeRelativeReleasePath $NodeRelativePath 'V3 nodeRelativePath' } else { 'resources\runtime\node\node.exe' }
+            $bundledNodeInfo = if ($null -ne $ExpectedBundledNode) { $ExpectedBundledNode } else { Get-ArtifactInfo (Join-Path $releasePath $nodeRel) 'Release bundled Node runtime' }
+        }
         if (('{0}-{1}' -f $desktopInfo.Hash.Substring(0, 24), $serverEntryInfo.Hash.Substring(0, 24)) -cne $ReleaseId) {
             throw "Release binaries at $releasePath do not match releaseId $ReleaseId; active runtime was not modified."
         }
@@ -903,7 +988,7 @@ function Sync-ActiveRelease(
         throw "Cannot acquire active publication lock under $rootPath."
     }
     try {
-        return Sync-ActiveReleaseCore $rootPath $ReleaseId $resolvedGitSha $desktopInfo $sidecarInfo -SkipIfLocked:$SkipIfLocked -SchemaVersion $resolvedSchema -ServerEntryInfo $serverEntryInfo -NativeAddonsInfo $nativeAddonsInfo -V2Layout $v2Layout
+        return Sync-ActiveReleaseCore $rootPath $ReleaseId $resolvedGitSha $desktopInfo $sidecarInfo -SkipIfLocked:$SkipIfLocked -SchemaVersion $resolvedSchema -ServerEntryInfo $serverEntryInfo -NativeAddonsInfo $nativeAddonsInfo -V2Layout $v2Layout -BundledNodeInfo $bundledNodeInfo -NodeRelativePath $NodeRelativePath
     }
     finally {
         $activeLock.Dispose()
@@ -982,7 +1067,8 @@ function Assert-ReceiptIdentity([object]$Receipt, [string]$ExpectedCommit) {
     $source = [string](Get-ObjectProperty $Receipt 'sourceCommit')
     $acceptance = [string](Get-ObjectProperty $Receipt 'acceptanceRef')
     $check = [string](Get-ObjectProperty $Receipt 'checkRef')
-    $validSchema = ($schema -eq 1) -or ($schema -eq 2 -and ([string](Get-ObjectProperty $Receipt 'runtimeKind')) -ceq 'electron-single-binary')
+    $runtimeKind = [string](Get-ObjectProperty $Receipt 'runtimeKind')
+    $validSchema = ($schema -eq 1) -or ($schema -eq 2 -and $runtimeKind -ceq 'electron-single-binary') -or ($schema -eq 3 -and $runtimeKind -ceq 'bundled-node')
     if ((-not $validSchema) -or $source -cnotmatch '^[0-9a-f]{40}$') {
         throw 'Kiki build receipt is invalid. The runtime was not changed.'
     }
@@ -1006,10 +1092,10 @@ function Assert-ReceiptFile([object]$Record, [object]$Actual, [string]$Label) {
     }
 }
 
-function Assert-ReceiptFiles([object]$Receipt, [object]$Desktop, [object]$Server, [int]$SchemaVersion = 1, [object]$ServerEntry = $null, [object]$NativeAddons = $null, [object]$AppAsar = $null) {
+function Assert-ReceiptFiles([object]$Receipt, [object]$Desktop, [object]$Server, [int]$SchemaVersion = 1, [object]$ServerEntry = $null, [object]$NativeAddons = $null, [object]$AppAsar = $null, [object]$BundledNode = $null, [string]$NodePosixRel = 'resources/runtime/node/node.exe') {
     $files = Get-ObjectProperty $Receipt 'files'
     Assert-ReceiptFile (Get-ObjectProperty $files 'kiki-desktop.exe') $Desktop 'Kiki GUI'
-    if ($SchemaVersion -eq 2) {
+    if ($SchemaVersion -eq 2 -or $SchemaVersion -eq 3) {
         $entryRecord = Get-ObjectProperty $files 'server-entry.mjs'
         if ($null -eq $entryRecord) {
             $entryRecord = Get-ObjectProperty $files 'resources/app.asar.unpacked/dist/server/server-entry.mjs'
@@ -1020,6 +1106,10 @@ function Assert-ReceiptFiles([object]$Receipt, [object]$Desktop, [object]$Server
         }
         Assert-ReceiptFile $entryRecord $ServerEntry 'Kiki server entry'
         Assert-ReceiptFile $addonsRecord $NativeAddons 'Kiki native addon manifest'
+        if ($SchemaVersion -eq 3) {
+            $nodeRecord = Get-ObjectProperty $files $NodePosixRel
+            Assert-ReceiptFile $nodeRecord $BundledNode 'Kiki bundled Node 24 runtime'
+        }
         if ($null -ne $AppAsar) {
             $asarRecord = Get-ObjectProperty $files 'resources/app.asar'
             if ($null -ne $asarRecord) {
@@ -1046,18 +1136,23 @@ function Read-PromotionCandidate([string]$Candidate, [string]$ExpectedCommit) {
     $gitSha = Assert-ReceiptIdentity $receipt $ExpectedCommit
     $schemaVersion = Get-ManifestSchemaVersion $receipt
     $desktop = Get-ArtifactInfo (Join-Path $path 'kiki-desktop.exe') 'Kiki GUI build artifact'
-    if ($schemaVersion -eq 2) {
+    if ($schemaVersion -eq 2 -or $schemaVersion -eq 3) {
         $v2Layout = Resolve-V2Layout $path $receipt
         if ($null -eq $v2Layout) {
-            throw "Kiki v2 server entry or native addon manifest is missing in candidate: $path. The runtime was not changed."
+            throw "Kiki v$schemaVersion server entry or native addon manifest is missing in candidate: $path. The runtime was not changed."
         }
         $serverEntry = Get-ArtifactInfo (Join-Path $path $v2Layout.ServerEntryRel) 'Kiki server entry build artifact'
         $nativeAddons = Get-ArtifactInfo (Join-Path $path $v2Layout.NativeAddonsRel) 'Kiki native addon manifest build artifact'
         $appAsar = if ($v2Layout.IsUnpacked) { Get-ArtifactInfo (Join-Path $path $v2Layout.AppAsarRel) 'Kiki app.asar build artifact' } else { $null }
-        Assert-ReceiptFiles $receipt $desktop $null 2 $serverEntry $nativeAddons $appAsar
+        $nodeRelObj = if ($schemaVersion -eq 3) { Resolve-BundledNodeRelativePath $receipt } else { $null }
+        $bundledNode = if ($schemaVersion -eq 3) { Get-ArtifactInfo (Join-Path $path $nodeRelObj.WinRel) 'Kiki bundled Node 24 runtime build artifact' } else { $null }
+        Assert-ReceiptFiles $receipt $desktop $null $schemaVersion $serverEntry $nativeAddons $appAsar $bundledNode ($(if ($null -ne $nodeRelObj) { $nodeRelObj.PosixRel } else { 'resources/runtime/node/node.exe' }))
         return [pscustomobject]@{
-            SchemaVersion = 2
-            RuntimeKind = 'electron-single-binary'
+            SchemaVersion = $schemaVersion
+            RuntimeKind = if ($schemaVersion -eq 3) { 'bundled-node' } else { 'electron-single-binary' }
+            NodeRelativePath = if ($null -ne $nodeRelObj) { $nodeRelObj.PosixRel } else { $null }
+            NodeRelativeWinPath = if ($null -ne $nodeRelObj) { $nodeRelObj.WinRel } else { $null }
+            BundledNode = $bundledNode
             Path = $path
             GitSha = $gitSha
             Desktop = $desktop
@@ -1074,6 +1169,9 @@ function Read-PromotionCandidate([string]$Candidate, [string]$ExpectedCommit) {
     return [pscustomobject]@{
         SchemaVersion = 1
         RuntimeKind = $null
+        NodeRelativePath = $null
+        NodeRelativeWinPath = $null
+        BundledNode = $null
         Path = $path
         GitSha = $gitSha
         Desktop = $desktop
@@ -1094,7 +1192,15 @@ function Invoke-Promotion([string]$Root, [object]$Verified) {
     $serverEntrySource = Get-ObjectProperty $Verified 'ServerEntry'
     $nativeAddonsSource = Get-ObjectProperty $Verified 'NativeAddons'
     $appAsarSource = Get-ObjectProperty $Verified 'AppAsar'
-    $v2Layout = if ($schemaVersion -eq 2) {
+    $bundledNodeSource = Get-ObjectProperty $Verified 'BundledNode'
+    $nodeRelPosix = [string](Get-ObjectProperty $Verified 'NodeRelativePath')
+    $nodeRelWin = [string](Get-ObjectProperty $Verified 'NodeRelativeWinPath')
+    if ($schemaVersion -eq 3 -and [string]::IsNullOrWhiteSpace($nodeRelWin)) {
+        $tmpNode = Resolve-BundledNodeRelativePath $Verified
+        $nodeRelPosix = $tmpNode.PosixRel
+        $nodeRelWin = $tmpNode.WinRel
+    }
+    $v2Layout = if ($schemaVersion -eq 2 -or $schemaVersion -eq 3) {
         $existingV2 = Get-ObjectProperty $Verified 'V2Layout'
         if ($null -ne $existingV2) { $existingV2 } else { Resolve-V2Layout $Verified.Path }
     }
@@ -1115,9 +1221,12 @@ function Invoke-Promotion([string]$Root, [object]$Verified) {
             throw "The Kiki release path is not a directory: $releasePath. Remove it and retry."
         }
         Assert-ArtifactMatches $mainSource $mainDestination 'Promoted Kiki GUI'
-        if ($schemaVersion -eq 2) {
+        if ($schemaVersion -eq 2 -or $schemaVersion -eq 3) {
             Assert-ArtifactMatches $serverEntrySource (Join-Path $releasePath $v2Layout.ServerEntryRel) 'Promoted Kiki server entry'
             Assert-ArtifactMatches $nativeAddonsSource (Join-Path $releasePath $v2Layout.NativeAddonsRel) 'Promoted Kiki native addon manifest'
+            if ($schemaVersion -eq 3 -and $null -ne $bundledNodeSource) {
+                Assert-ArtifactMatches $bundledNodeSource (Join-Path $releasePath $nodeRelWin) 'Promoted Kiki bundled Node runtime'
+            }
             if ($null -ne $appAsarSource) {
                 Assert-ArtifactMatches $appAsarSource (Join-Path $releasePath $v2Layout.AppAsarRel) 'Promoted Kiki app.asar'
             }
@@ -1130,11 +1239,14 @@ function Invoke-Promotion([string]$Root, [object]$Verified) {
         $stagingPath = Join-Path $releasesPath ('.pending-{0}' -f [guid]::NewGuid().ToString('N'))
         [IO.Directory]::CreateDirectory($stagingPath) | Out-Null
         try {
-            if ($schemaVersion -eq 2) {
+            if ($schemaVersion -eq 2 -or $schemaVersion -eq 3) {
                 Copy-DirectoryTreeStrict $Verified.Path $stagingPath @('desktop-build-receipt.json')
                 Assert-ArtifactMatches $mainSource (Join-Path $stagingPath 'kiki-desktop.exe') 'Promoted Kiki GUI'
                 Assert-ArtifactMatches $serverEntrySource (Join-Path $stagingPath $v2Layout.ServerEntryRel) 'Promoted Kiki server entry'
                 Assert-ArtifactMatches $nativeAddonsSource (Join-Path $stagingPath $v2Layout.NativeAddonsRel) 'Promoted Kiki native addon manifest'
+                if ($schemaVersion -eq 3 -and $null -ne $bundledNodeSource) {
+                    Assert-ArtifactMatches $bundledNodeSource (Join-Path $stagingPath $nodeRelWin) 'Promoted Kiki bundled Node runtime'
+                }
                 if ($null -ne $appAsarSource) {
                     Assert-ArtifactMatches $appAsarSource (Join-Path $stagingPath $v2Layout.AppAsarRel) 'Promoted Kiki app.asar'
                 }
@@ -1160,13 +1272,13 @@ function Invoke-Promotion([string]$Root, [object]$Verified) {
         Publish-CliExecutable $rootPath $sidecarDestination $sidecarSource
     }
     elseif ($null -ne $v2Layout) {
-        Publish-ElectronCliShim $rootPath $releaseId $v2Layout.ServerEntryRel
+        Publish-ElectronCliShim $rootPath $releaseId $v2Layout.ServerEntryRel $schemaVersion $nodeRelWin
     }
     Publish-BundledToolchain $rootPath $Verified.Path
 
     $current = Read-CurrentManifest $rootPath -AllowMissing
     if ($null -ne $current -and $current.releaseId -ceq $releaseId -and (Get-ManifestSchemaVersion $current) -eq $schemaVersion) {
-        $syncResult = Sync-ActiveRelease $rootPath $releaseId $gitSha $mainSource $sidecarSource -SkipIfLocked -SchemaVersion $schemaVersion -ExpectedServerEntry $serverEntrySource -ExpectedNativeAddons $nativeAddonsSource
+        $syncResult = Sync-ActiveRelease $rootPath $releaseId $gitSha $mainSource $sidecarSource -SkipIfLocked -SchemaVersion $schemaVersion -ExpectedServerEntry $serverEntrySource -ExpectedNativeAddons $nativeAddonsSource -ExpectedBundledNode $bundledNodeSource -NodeRelativePath $nodeRelWin
         Write-SourceDiagnostic $Verified.Path $gitSha
         if ($syncResult.Locked) {
             Write-Output "Active runtime is in use; current.json is staged for the next switch/relaunch: $($syncResult.ActivePath)"
@@ -1184,23 +1296,30 @@ function Invoke-Promotion([string]$Root, [object]$Verified) {
         return
     }
 
-    $manifest = if ($schemaVersion -eq 2) {
+    $manifest = if ($schemaVersion -eq 2 -or $schemaVersion -eq 3) {
         $m = [ordered]@{
-            schemaVersion = 2
-            runtimeKind = 'electron-single-binary'
+            schemaVersion = $schemaVersion
+            runtimeKind = if ($schemaVersion -eq 3) { 'bundled-node' } else { 'electron-single-binary' }
             releaseId = $releaseId
             gitSha = $gitSha
             promotedAtUtc = [DateTime]::UtcNow.ToString('o')
+        }
+        if ($schemaVersion -eq 3 -and -not [string]::IsNullOrWhiteSpace($nodeRelPosix)) {
+            $m['nodeRelativePath'] = $nodeRelPosix
         }
         if ($null -ne $v2Layout -and $v2Layout.IsUnpacked) {
             $m['serverEntry'] = $v2Layout.ServerEntryPosix
             $m['nativeAddons'] = $v2Layout.NativeAddonsPosix
         }
-        $m['files'] = [ordered]@{
+        $filesOut = [ordered]@{
             'kiki-desktop.exe' = [ordered]@{ sha256 = $mainSource.Hash; bytes = $mainSource.Length }
             'server-entry.mjs' = [ordered]@{ sha256 = $serverEntrySource.Hash; bytes = $serverEntrySource.Length }
             'native-addons.json' = [ordered]@{ sha256 = $nativeAddonsSource.Hash; bytes = $nativeAddonsSource.Length }
         }
+        if ($schemaVersion -eq 3 -and $null -ne $bundledNodeSource) {
+            $filesOut[$nodeRelPosix] = [ordered]@{ sha256 = $bundledNodeSource.Hash; bytes = $bundledNodeSource.Length }
+        }
+        $m['files'] = $filesOut
         $m
     }
     else {
@@ -1216,7 +1335,7 @@ function Invoke-Promotion([string]$Root, [object]$Verified) {
         }
     }
     Write-AtomicUtf8Json (Join-Path $rootPath 'current.json') $manifest
-    $syncResult = Sync-ActiveRelease $rootPath $releaseId $gitSha $mainSource $sidecarSource -SkipIfLocked -SchemaVersion $schemaVersion -ExpectedServerEntry $serverEntrySource -ExpectedNativeAddons $nativeAddonsSource
+    $syncResult = Sync-ActiveRelease $rootPath $releaseId $gitSha $mainSource $sidecarSource -SkipIfLocked -SchemaVersion $schemaVersion -ExpectedServerEntry $serverEntrySource -ExpectedNativeAddons $nativeAddonsSource -ExpectedBundledNode $bundledNodeSource -NodeRelativePath $nodeRelWin
     Write-SourceDiagnostic $Verified.Path $gitSha
     if ($syncResult.Locked) {
         Write-Output "Active runtime is in use; current.json is staged for the next switch/relaunch: $($syncResult.ActivePath)"
@@ -1265,7 +1384,7 @@ function Publish-CliExecutable([string]$Root, [string]$SourcePath, [object]$Side
     Write-Output "Add '$cliDirectory' to PATH to run 'kiki' from any terminal (the Kiki installer does this automatically)."
 }
 
-function Publish-ElectronCliShim([string]$Root, [string]$ReleaseId, [string]$ServerEntryRel) {
+function Publish-ElectronCliShim([string]$Root, [string]$ReleaseId, [string]$ServerEntryRel, [int]$SchemaVersion = 2, [string]$NodeRelativePath = 'resources\runtime\node\node.exe') {
     $cliDirectory = Join-Path $Root 'cli'
     [IO.Directory]::CreateDirectory($cliDirectory) | Out-Null
     $staleExe = Join-Path $cliDirectory 'kiki.exe'
@@ -1286,29 +1405,55 @@ function Publish-ElectronCliShim([string]$Root, [string]$ReleaseId, [string]$Ser
     }
     $winRel = ($ServerEntryRel -replace '/', '\')
     $posixRel = ($ServerEntryRel -replace '\\', '/')
+    $nodeWinRel = if ([string]::IsNullOrWhiteSpace($NodeRelativePath)) { 'resources\runtime\node\node.exe' } else { ($NodeRelativePath -replace '/', '\') }
+    $nodePosixRel = ($nodeWinRel -replace '\\', '/')
     $cmdPath = Join-Path $cliDirectory 'kiki.cmd'
     $shPath = Join-Path $cliDirectory 'kiki'
-    $cmdText = @(
-        '@echo off',
-        'setlocal',
-        'set "ELECTRON_RUN_AS_NODE=1"',
-        'set "_KIKI_RUNTIME=%~dp0.."',
-        ('if exist "%_KIKI_RUNTIME%\active\kiki-desktop.exe" if exist "%_KIKI_RUNTIME%\active\{0}" (' -f $winRel),
-        ('  "%_KIKI_RUNTIME%\active\kiki-desktop.exe" --max-old-space-size=2048 "%_KIKI_RUNTIME%\active\{0}" %*' -f $winRel),
-        '  exit /b %ERRORLEVEL%',
-        ')',
-        ('"%_KIKI_RUNTIME%\releases\{0}\kiki-desktop.exe" --max-old-space-size=2048 "%_KIKI_RUNTIME%\releases\{0}\{1}" %*' -f $ReleaseId, $winRel),
-        'exit /b %ERRORLEVEL%'
-    ) -join "`r`n"
-    $shText = @(
-        '#!/usr/bin/env sh',
-        'RUNTIME_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"',
-        ('if [ -f "$RUNTIME_DIR/active/kiki-desktop.exe" ] && [ -f "$RUNTIME_DIR/active/{0}" ]; then' -f $posixRel),
-        ('  ELECTRON_RUN_AS_NODE=1 exec "$RUNTIME_DIR/active/kiki-desktop.exe" --max-old-space-size=2048 "$RUNTIME_DIR/active/{0}" "$@"' -f $posixRel),
-        'fi',
-        ('ELECTRON_RUN_AS_NODE=1 exec "$RUNTIME_DIR/releases/{0}/kiki-desktop.exe" --max-old-space-size=2048 "$RUNTIME_DIR/releases/{0}/{1}" "$@"' -f $ReleaseId, $posixRel),
-        ''
-    ) -join "`n"
+    if ($SchemaVersion -eq 3) {
+        $cmdText = @(
+            '@echo off',
+            'setlocal',
+            'set "_KIKI_RUNTIME=%~dp0.."',
+            ('if exist "%_KIKI_RUNTIME%\active\{0}" if exist "%_KIKI_RUNTIME%\active\{1}" (' -f $nodeWinRel, $winRel),
+            ('  "%_KIKI_RUNTIME%\active\{0}" --use-system-ca "%_KIKI_RUNTIME%\active\{1}" %*' -f $nodeWinRel, $winRel),
+            '  exit /b %ERRORLEVEL%',
+            ')',
+            ('"%_KIKI_RUNTIME%\releases\{0}\{1}" --use-system-ca "%_KIKI_RUNTIME%\releases\{0}\{2}" %*' -f $ReleaseId, $nodeWinRel, $winRel),
+            'exit /b %ERRORLEVEL%'
+        ) -join "`r`n"
+        $shText = @(
+            '#!/usr/bin/env sh',
+            'RUNTIME_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"',
+            ('if [ -f "$RUNTIME_DIR/active/{0}" ] && [ -f "$RUNTIME_DIR/active/{1}" ]; then' -f $nodePosixRel, $posixRel),
+            ('  exec "$RUNTIME_DIR/active/{0}" --use-system-ca "$RUNTIME_DIR/active/{1}" "$@"' -f $nodePosixRel, $posixRel),
+            'fi',
+            ('exec "$RUNTIME_DIR/releases/{0}/{1}" --use-system-ca "$RUNTIME_DIR/releases/{0}/{2}" "$@"' -f $ReleaseId, $nodePosixRel, $posixRel),
+            ''
+        ) -join "`n"
+    }
+    else {
+        $cmdText = @(
+            '@echo off',
+            'setlocal',
+            'set "ELECTRON_RUN_AS_NODE=1"',
+            'set "_KIKI_RUNTIME=%~dp0.."',
+            ('if exist "%_KIKI_RUNTIME%\active\kiki-desktop.exe" if exist "%_KIKI_RUNTIME%\active\{0}" (' -f $winRel),
+            ('  "%_KIKI_RUNTIME%\active\kiki-desktop.exe" --max-old-space-size=2048 "%_KIKI_RUNTIME%\active\{0}" %*' -f $winRel),
+            '  exit /b %ERRORLEVEL%',
+            ')',
+            ('"%_KIKI_RUNTIME%\releases\{0}\kiki-desktop.exe" --max-old-space-size=2048 "%_KIKI_RUNTIME%\releases\{0}\{1}" %*' -f $ReleaseId, $winRel),
+            'exit /b %ERRORLEVEL%'
+        ) -join "`r`n"
+        $shText = @(
+            '#!/usr/bin/env sh',
+            'RUNTIME_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"',
+            ('if [ -f "$RUNTIME_DIR/active/kiki-desktop.exe" ] && [ -f "$RUNTIME_DIR/active/{0}" ]; then' -f $posixRel),
+            ('  ELECTRON_RUN_AS_NODE=1 exec "$RUNTIME_DIR/active/kiki-desktop.exe" --max-old-space-size=2048 "$RUNTIME_DIR/active/{0}" "$@"' -f $posixRel),
+            'fi',
+            ('ELECTRON_RUN_AS_NODE=1 exec "$RUNTIME_DIR/releases/{0}/kiki-desktop.exe" --max-old-space-size=2048 "$RUNTIME_DIR/releases/{0}/{1}" "$@"' -f $ReleaseId, $posixRel),
+            ''
+        ) -join "`n"
+    }
     $utf8NoBom = New-Object Text.UTF8Encoding($false)
     [IO.File]::WriteAllText($cmdPath, "$cmdText`r`n", $utf8NoBom)
     [IO.File]::WriteAllText($shPath, $shText, $utf8NoBom)
@@ -1371,8 +1516,17 @@ function Resolve-LaunchTarget([string]$Root) {
     $usingActive = Test-ActiveReleaseAligned $rootPath $releaseId $schemaVersion
     $launchDirectory = if ($usingActive) { Get-ActivePath $rootPath } else { $releasePath }
     $mainPath = Join-Path $launchDirectory 'kiki-desktop.exe'
-    $sidecarPath = if ($schemaVersion -eq 2) { $mainPath } else { Join-Path $launchDirectory 'kiki-server.exe' }
-    $serverEntryPath = if ($schemaVersion -eq 2) {
+    $nodeInfo = if ($schemaVersion -eq 3) { Resolve-BundledNodeRelativePath $manifest } else { $null }
+    $sidecarPath = if ($schemaVersion -eq 3) {
+        Join-Path $launchDirectory $nodeInfo.WinRel
+    }
+    elseif ($schemaVersion -eq 2) {
+        $mainPath
+    }
+    else {
+        Join-Path $launchDirectory 'kiki-server.exe'
+    }
+    $serverEntryPath = if ($schemaVersion -eq 2 -or $schemaVersion -eq 3) {
         $v2 = Resolve-V2Layout $launchDirectory $manifest
         $entryRel = if ($null -ne $v2) { $v2.ServerEntryRel } else { 'server-entry.mjs' }
         Join-Path $launchDirectory $entryRel
@@ -1382,7 +1536,8 @@ function Resolve-LaunchTarget([string]$Root) {
     }
     return [pscustomobject]@{
         SchemaVersion = $schemaVersion
-        RuntimeKind = if ($schemaVersion -eq 2) { 'electron-single-binary' } else { $null }
+        RuntimeKind = if ($schemaVersion -eq 3) { 'bundled-node' } elseif ($schemaVersion -eq 2) { 'electron-single-binary' } else { $null }
+        NodeRelativePath = if ($null -ne $nodeInfo) { $nodeInfo.PosixRel } else { $null }
         Root = $rootPath
         ReleasePath = $releasePath
         LaunchDirectory = $launchDirectory
@@ -1560,14 +1715,21 @@ function Invoke-Launch([string]$Root, [string]$LaunchHome, [switch]$PassThru, [s
             $sidecarInfo = $null
             $serverEntryInfo = $null
             $nativeAddonsInfo = $null
+            $bundledNodeInfo = $null
+            $nodeRelWin = ''
             $v2Layout = $null
-            if ($schemaVersion -eq 2) {
+            if ($schemaVersion -eq 2 -or $schemaVersion -eq 3) {
                 $v2Layout = Resolve-V2Layout $releasePath $manifest
                 if ($null -eq $v2Layout) {
-                    throw "Release directory at $releasePath is missing v2 server-entry.mjs or native-addons.json; launch aborted."
+                    throw "Release directory at $releasePath is missing v$schemaVersion server-entry.mjs or native-addons.json; launch aborted."
                 }
                 $serverEntryInfo = Get-ArtifactInfo (Join-Path $releasePath $v2Layout.ServerEntryRel) 'Release Kiki server entry'
                 $nativeAddonsInfo = Get-ArtifactInfo (Join-Path $releasePath $v2Layout.NativeAddonsRel) 'Release Kiki native addon manifest'
+                if ($schemaVersion -eq 3) {
+                    $nodeInfo = Resolve-BundledNodeRelativePath $manifest
+                    $nodeRelWin = $nodeInfo.WinRel
+                    $bundledNodeInfo = Get-ArtifactInfo (Join-Path $releasePath $nodeRelWin) 'Release bundled Node runtime'
+                }
                 if (('{0}-{1}' -f $desktopInfo.Hash.Substring(0, 24), $serverEntryInfo.Hash.Substring(0, 24)) -cne $releaseId) {
                     throw "Release binaries at $releasePath do not match releaseId $releaseId; launch aborted."
                 }
@@ -1580,7 +1742,7 @@ function Invoke-Launch([string]$Root, [string]$LaunchHome, [switch]$PassThru, [s
             }
             $gitSha = [string](Get-ObjectProperty $manifest 'gitSha')
             if ([string]::IsNullOrWhiteSpace($gitSha)) { $gitSha = 'unknown' }
-            $syncResult = Sync-ActiveReleaseCore $rootPath $releaseId $gitSha $desktopInfo $sidecarInfo -SkipIfLocked -SchemaVersion $schemaVersion -ServerEntryInfo $serverEntryInfo -NativeAddonsInfo $nativeAddonsInfo -V2Layout $v2Layout
+            $syncResult = Sync-ActiveReleaseCore $rootPath $releaseId $gitSha $desktopInfo $sidecarInfo -SkipIfLocked -SchemaVersion $schemaVersion -ServerEntryInfo $serverEntryInfo -NativeAddonsInfo $nativeAddonsInfo -V2Layout $v2Layout -BundledNodeInfo $bundledNodeInfo -NodeRelativePath $nodeRelWin
             if ($syncResult.Locked) {
                 Write-Warning ("Active runtime at {0} is locked by running process(es); launching release {1} from releases directory without modifying active." -f $syncResult.ActivePath, $releaseId)
             }
@@ -1640,14 +1802,21 @@ function Invoke-HeadlessLaunch(
             $sidecarInfo = $null
             $serverEntryInfo = $null
             $nativeAddonsInfo = $null
+            $bundledNodeInfo = $null
+            $nodeRelWin = ''
             $v2Layout = $null
-            if ($schemaVersion -eq 2) {
+            if ($schemaVersion -eq 2 -or $schemaVersion -eq 3) {
                 $v2Layout = Resolve-V2Layout $releasePath $manifest
                 if ($null -eq $v2Layout) {
-                    throw "Release directory at $releasePath is missing v2 server-entry.mjs or native-addons.json; headless launch aborted."
+                    throw "Release directory at $releasePath is missing v$schemaVersion server-entry.mjs or native-addons.json; headless launch aborted."
                 }
                 $serverEntryInfo = Get-ArtifactInfo (Join-Path $releasePath $v2Layout.ServerEntryRel) 'Release Kiki server entry'
                 $nativeAddonsInfo = Get-ArtifactInfo (Join-Path $releasePath $v2Layout.NativeAddonsRel) 'Release Kiki native addon manifest'
+                if ($schemaVersion -eq 3) {
+                    $nodeInfo = Resolve-BundledNodeRelativePath $manifest
+                    $nodeRelWin = $nodeInfo.WinRel
+                    $bundledNodeInfo = Get-ArtifactInfo (Join-Path $releasePath $nodeRelWin) 'Release bundled Node runtime'
+                }
                 if (('{0}-{1}' -f $desktopInfo.Hash.Substring(0, 24), $serverEntryInfo.Hash.Substring(0, 24)) -cne $releaseId) {
                     throw "Release binaries at $releasePath do not match releaseId $releaseId; headless launch aborted."
                 }
@@ -1660,7 +1829,7 @@ function Invoke-HeadlessLaunch(
             }
             $gitSha = [string](Get-ObjectProperty $manifest 'gitSha')
             if ([string]::IsNullOrWhiteSpace($gitSha)) { $gitSha = 'unknown' }
-            $syncResult = Sync-ActiveReleaseCore $rootPath $releaseId $gitSha $desktopInfo $sidecarInfo -SkipIfLocked -SchemaVersion $schemaVersion -ServerEntryInfo $serverEntryInfo -NativeAddonsInfo $nativeAddonsInfo -V2Layout $v2Layout
+            $syncResult = Sync-ActiveReleaseCore $rootPath $releaseId $gitSha $desktopInfo $sidecarInfo -SkipIfLocked -SchemaVersion $schemaVersion -ServerEntryInfo $serverEntryInfo -NativeAddonsInfo $nativeAddonsInfo -V2Layout $v2Layout -BundledNodeInfo $bundledNodeInfo -NodeRelativePath $nodeRelWin
             if ($syncResult.Locked) {
                 Write-Warning ("Active runtime at {0} is locked by running process(es); launching headless server {1} from releases directory without modifying active." -f $syncResult.ActivePath, $releaseId)
             }
@@ -1701,7 +1870,17 @@ function Invoke-HeadlessLaunch(
             Remove-Item Env:KIKI_RUNTIME_MANAGED -ErrorAction SilentlyContinue
         }
         $effectiveArgs = if ([string]::IsNullOrWhiteSpace($LaunchArguments)) { 'serve' } else { $LaunchArguments.Trim() }
-        if ($target.SchemaVersion -eq 2) {
+        if ($target.SchemaVersion -eq 3) {
+            Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
+            $totalMemBytes = [int64]0
+            try {
+                $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
+                if ($null -ne $cs -and $cs.TotalPhysicalMemory -gt 0) { $totalMemBytes = [int64]$cs.TotalPhysicalMemory }
+            } catch {}
+            $heapMb = [Math]::Min(8192, [Math]::Max(2048, [int][Math]::Floor([double]$totalMemBytes / 1048576.0 / 4.0)))
+            $effectiveArgs = ('--use-system-ca --max-old-space-size={0} {1} {2}' -f $heapMb, (Format-WindowsProcessArgument $target.ServerEntryPath), $effectiveArgs)
+        }
+        elseif ($target.SchemaVersion -eq 2) {
             $env:ELECTRON_RUN_AS_NODE = '1'
             $totalMemBytes = [int64]0
             try {

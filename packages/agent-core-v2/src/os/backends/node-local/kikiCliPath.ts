@@ -1,13 +1,15 @@
 import { createRequire } from 'node:module';
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { totalmem } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
 import { resolveKikiHome } from '@kiki/oauth';
+import { computeMainHeapMb } from '#/_base/node/resourceDefaults';
 
 const CLI_ENTRY_BASENAME = 'main.mjs';
-const ELECTRON_SERVER_ENTRY_BASENAME = 'server-entry.mjs';
-const ELECTRON_SHIM_HEAP_FLAG = '--max-old-space-size=2560';
+const SERVER_ENTRY_BASENAME = 'server-entry.mjs';
+const USE_SYSTEM_CA_FLAG = '--use-system-ca';
 const SHIM_DIRECTORY = 'shim';
 const NODE_SHIM_DIRECTORY = 'node-shim';
 const SHIM_FILE_MODE = 0o755;
@@ -28,6 +30,7 @@ export interface KikiCliNodeEntry {
   readonly nodePath: string;
   readonly entryPath: string;
   readonly electronRunAsNode?: boolean;
+  readonly useSystemCa?: boolean;
 }
 
 export interface KikiCliLaunchDeps {
@@ -35,15 +38,16 @@ export interface KikiCliLaunchDeps {
   readonly execPath: string;
   readonly argv: readonly string[];
   readonly isFile: (path: string) => Promise<boolean>;
+  readonly versions?: Readonly<Record<string, string | undefined>>;
 }
 
 /**
  * Name the running Kiki CLI, or `undefined` when it cannot be named
  * reliably. A packaged SEA binary is always `process.execPath`. Otherwise
- * only a built `main.mjs` CLI entry is accepted: a development runner (`tsx`
- * on `src/main.ts`), an embedded harness, or an arbitrary Node program
- * cannot tell us which CLI is running, and forwarding to a guessed path
- * would be worse than leaving the user's PATH alone.
+ * only a built `main.mjs` or packaged `server-entry.mjs` CLI entry is accepted:
+ * a development runner (`tsx` on `src/main.ts`), an embedded harness, or an
+ * arbitrary Node program cannot tell us which CLI is running, and forwarding to
+ * a guessed path would be worse than leaving the user's PATH alone.
  */
 export async function resolveKikiCliLaunch(
   deps: KikiCliLaunchDeps,
@@ -52,15 +56,19 @@ export async function resolveKikiCliLaunch(
   const entry = deps.argv[1];
   if (entry === undefined || entry.length === 0) return undefined;
   const entryBase = basename(entry);
-  if (entryBase !== CLI_ENTRY_BASENAME && entryBase !== ELECTRON_SERVER_ENTRY_BASENAME) {
+  if (entryBase !== CLI_ENTRY_BASENAME && entryBase !== SERVER_ENTRY_BASENAME) {
     return undefined;
   }
   if (!(await deps.isFile(entry))) return undefined;
+  const versions = deps.versions ?? process.versions;
+  const isElectronRuntime = entryBase === SERVER_ENTRY_BASENAME && versions['electron'] !== undefined;
+  const isBundledNodeServer = entryBase === SERVER_ENTRY_BASENAME && !isElectronRuntime;
   return {
     kind: 'node',
     nodePath: deps.execPath,
     entryPath: entry,
-    ...(entryBase === ELECTRON_SERVER_ENTRY_BASENAME ? { electronRunAsNode: true } : {}),
+    ...(isElectronRuntime ? { electronRunAsNode: true } : {}),
+    ...(isBundledNodeServer ? { useSystemCa: true } : {}),
   };
 }
 
@@ -92,12 +100,16 @@ export function toShellExecutablePath(nativePath: string): string {
 export function kikiShimFiles(launch: KikiCliLaunch, platform: string): readonly KikiShimFile[] {
   const shellPath = platform === 'win32' ? toShellExecutablePath : (path: string) => path;
   const electronRunAsNode = launch.kind === 'node' && launch.electronRunAsNode === true;
+  const useSystemCa = launch.kind === 'node' && launch.useSystemCa === true;
+  const electronHeapFlag = `--max-old-space-size=${computeMainHeapMb(totalmem(), true)}`;
   const shellArgs =
     launch.kind === 'executable'
       ? [shellPath(launch.executable)]
       : electronRunAsNode
-        ? [shellPath(launch.nodePath), ELECTRON_SHIM_HEAP_FLAG, shellPath(launch.entryPath)]
-        : [shellPath(launch.nodePath), shellPath(launch.entryPath)];
+        ? [shellPath(launch.nodePath), electronHeapFlag, shellPath(launch.entryPath)]
+        : useSystemCa
+          ? [shellPath(launch.nodePath), USE_SYSTEM_CA_FLAG, shellPath(launch.entryPath)]
+          : [shellPath(launch.nodePath), shellPath(launch.entryPath)];
   const files: KikiShimFile[] = [
     {
       name: POSIX_SHIM_NAME,
@@ -108,7 +120,7 @@ export function kikiShimFiles(launch: KikiCliLaunch, platform: string): readonly
   if (platform === 'win32') {
     files.push({
       name: WINDOWS_CMD_SHIM_NAME,
-      content: renderCmdShim(launch),
+      content: renderCmdShim(launch, electronHeapFlag),
       mode: SHIM_FILE_MODE,
     });
   }
@@ -124,9 +136,12 @@ function quoteShell(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
-function renderCmdShim(launch: KikiCliLaunch): string {
+function renderCmdShim(launch: KikiCliLaunch, electronHeapFlag: string): string {
   if (launch.kind === 'node' && launch.electronRunAsNode === true) {
-    return `@echo off\r\nsetlocal\r\nset "ELECTRON_RUN_AS_NODE=1"\r\n${quoteDouble(launch.nodePath)} ${ELECTRON_SHIM_HEAP_FLAG} ${quoteDouble(launch.entryPath)} %*\r\n`;
+    return `@echo off\r\nsetlocal\r\nset "ELECTRON_RUN_AS_NODE=1"\r\n${quoteDouble(launch.nodePath)} ${electronHeapFlag} ${quoteDouble(launch.entryPath)} %*\r\n`;
+  }
+  if (launch.kind === 'node' && launch.useSystemCa === true) {
+    return `@echo off\r\n${quoteDouble(launch.nodePath)} ${USE_SYSTEM_CA_FLAG} ${quoteDouble(launch.entryPath)} %*\r\n`;
   }
   const args =
     launch.kind === 'executable' ? [launch.executable] : [launch.nodePath, launch.entryPath];

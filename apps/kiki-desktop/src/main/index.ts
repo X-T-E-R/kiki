@@ -274,9 +274,31 @@ if (!singleInstanceLock) {
     space: startupSpace,
   }).catch(() => kimiHome);
 
+  const envNodeBinary = process.env['KIKI_DESKTOP_NODE_BINARY']?.trim();
+  const resolveDevNodeBinary = (): string => {
+    const stagedNode = resolve(
+      MAIN_DIR,
+      process.platform === 'win32' ? '../runtime/node/node.exe' : '../runtime/node/bin/node',
+    );
+    if (existsSync(stagedNode)) return stagedNode;
+    return process.env['KIKI_DEV_NODE']?.trim() || 'node';
+  };
+  const nodeBinary =
+    envNodeBinary !== undefined && envNodeBinary !== ''
+      ? envNodeBinary
+      : app.isPackaged
+        ? join(
+            process.resourcesPath,
+            'runtime',
+            'node',
+            process.platform === 'win32' ? 'node.exe' : join('bin', 'node'),
+          )
+        : resolveDevNodeBinary();
+
   const daemon = new DaemonSupervisor(
     {
-      electronBinary: resolveLaunchExecutable(process.execPath),
+      nodeBinary,
+      shellBinary: resolveLaunchExecutable(process.execPath),
       serverEntry,
       homeDir: startupHome,
       oauthHomeDir: initialOauthHome,
@@ -859,7 +881,21 @@ if (!singleInstanceLock) {
       return confirmShutdownDialog('Installing the update', pending);
     },
     prepareDaemonForUpdate: async () => {
-      await daemon.shutdownAllManagedDaemons({ action: 'update', interruptWork: true });
+      const knownHomes = new Set<string>([mainHome, startupHome, spaces.getActiveSpace().path]);
+      try {
+        const listed = await spaces.listRegisteredSpacePaths();
+        for (const spacePath of listed) {
+          knownHomes.add(spacePath);
+        }
+      } catch {
+        // Best-effort discovery of registered sibling spaces before update lock-drain.
+      }
+      await daemon.shutdownAllManagedDaemons({
+        action: 'update',
+        interruptWork: true,
+        drainInstallRoot: true,
+        knownSpaceHomes: [...knownHomes],
+      });
     },
     markInstallingUpdate: (flag) => {
       installingUpdate = flag;

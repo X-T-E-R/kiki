@@ -947,37 +947,41 @@ if (Test-Path -LiteralPath (Join-Path $activeDir 'kiki-server.exe')) {
 '@, (New-Object Text.UTF8Encoding($false)))
     Invoke-Controller @('-HotSwitchPath', $hotSwitchPath, '-ControllerPath', $controller, '-RuntimePath', $runtimeRoot, '-V1ReleaseId', $secondReleaseId, '-V2ReleaseId', $v2ReleaseId, '-Commit', $expectedCommit) 0 $v2SwitchRunner | Out-Null
 
-    # 9. Full unpacked Electron v2 directory tree (resources\app.asar + resources\app.asar.unpacked\dist\server\** + DLLs/locales), write-build-receipt.mjs, v2<->v1 tree cleanup, and --type=* / helper filtering.
-    $v2UnpackedCandidate = Join-Path $testRoot 'v2-unpacked-candidate'
-    [IO.Directory]::CreateDirectory((Join-Path $v2UnpackedCandidate 'locales')) | Out-Null
-    [IO.Directory]::CreateDirectory((Join-Path $v2UnpackedCandidate 'resources\icons')) | Out-Null
-    [IO.Directory]::CreateDirectory((Join-Path $v2UnpackedCandidate 'resources\app.asar.unpacked\dist\server\native\node_modules\node-pty\build\Release')) | Out-Null
-    [IO.Directory]::CreateDirectory((Join-Path $v2UnpackedCandidate 'resources\app.asar.unpacked\dist\server\web\assets')) | Out-Null
-    [IO.File]::WriteAllText((Join-Path $v2UnpackedCandidate 'kiki-desktop.exe'), 'electron-44-unpacked-binary')
-    [IO.File]::WriteAllText((Join-Path $v2UnpackedCandidate 'ffmpeg.dll'), 'ffmpeg-dll-payload')
-    [IO.File]::WriteAllText((Join-Path $v2UnpackedCandidate 'icudtl.dat'), 'icu-data-payload')
-    [IO.File]::WriteAllText((Join-Path $v2UnpackedCandidate 'locales\en-US.pak'), 'en-us-pak')
-    [IO.File]::WriteAllText((Join-Path $v2UnpackedCandidate 'resources\app.asar'), 'packed-asar-archive')
-    [IO.File]::WriteAllText((Join-Path $v2UnpackedCandidate 'resources\icons\icon.ico'), 'tray-icon-bytes')
-    [IO.File]::WriteAllText((Join-Path $v2UnpackedCandidate 'resources\app.asar.unpacked\dist\server\server-entry.mjs'), 'export const unpackedServer = true;')
-    [IO.File]::WriteAllText((Join-Path $v2UnpackedCandidate 'resources\app.asar.unpacked\dist\server\native-addons.json'), '{"format":1,"packages":["node-pty"]}')
-    [IO.File]::WriteAllText((Join-Path $v2UnpackedCandidate 'resources\app.asar.unpacked\dist\server\sqlite-indexer.mjs'), 'export const indexer = true;')
-    [IO.File]::WriteAllText((Join-Path $v2UnpackedCandidate 'resources\app.asar.unpacked\dist\server\native\node_modules\node-pty\build\Release\pty.node'), 'pty-abi-149')
-    [IO.File]::WriteAllText((Join-Path $v2UnpackedCandidate 'resources\app.asar.unpacked\dist\server\web\index.html'), '<!doctype html><script type="module" src="/assets/index-v2.js"></script>')
-    [IO.File]::WriteAllText((Join-Path $v2UnpackedCandidate 'resources\app.asar.unpacked\dist\server\web\assets\index-v2.js'), 'export const ui = true;')
+    # 9. Full unpacked v3 (bundled-node) directory tree (resources\runtime\node\node.exe + resources\app.asar + resources\app.asar.unpacked\dist\server\** + DLLs/locales), write-build-receipt.mjs, v3<->v1 tree cleanup, unknown schemaVersion fail-closed, and v3 process identity matrix.
+    $v3UnpackedCandidate = Join-Path $testRoot 'v3-unpacked-candidate'
+    [IO.Directory]::CreateDirectory((Join-Path $v3UnpackedCandidate 'locales')) | Out-Null
+    [IO.Directory]::CreateDirectory((Join-Path $v3UnpackedCandidate 'resources\icons')) | Out-Null
+    [IO.Directory]::CreateDirectory((Join-Path $v3UnpackedCandidate 'resources\runtime\node')) | Out-Null
+    [IO.Directory]::CreateDirectory((Join-Path $v3UnpackedCandidate 'resources\app.asar.unpacked\dist\server\native\node_modules\node-pty\build\Release')) | Out-Null
+    [IO.Directory]::CreateDirectory((Join-Path $v3UnpackedCandidate 'resources\app.asar.unpacked\dist\server\web\assets')) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $v3UnpackedCandidate 'kiki-desktop.exe'), 'electron-44-unpacked-binary')
+    [IO.File]::WriteAllText((Join-Path $v3UnpackedCandidate 'ffmpeg.dll'), 'ffmpeg-dll-payload')
+    [IO.File]::WriteAllText((Join-Path $v3UnpackedCandidate 'icudtl.dat'), 'icu-data-payload')
+    [IO.File]::WriteAllText((Join-Path $v3UnpackedCandidate 'locales\en-US.pak'), 'en-us-pak')
+    [IO.File]::WriteAllText((Join-Path $v3UnpackedCandidate 'resources\app.asar'), 'packed-asar-archive')
+    [IO.File]::WriteAllText((Join-Path $v3UnpackedCandidate 'resources\icons\icon.ico'), 'tray-icon-bytes')
+    [IO.File]::WriteAllText((Join-Path $v3UnpackedCandidate 'resources\runtime\node\node.exe'), 'bundled-node-24-binary')
+    [IO.File]::WriteAllText((Join-Path $v3UnpackedCandidate 'resources\app.asar.unpacked\dist\server\server-entry.mjs'), 'export const unpackedServer = true;')
+    [IO.File]::WriteAllText((Join-Path $v3UnpackedCandidate 'resources\app.asar.unpacked\dist\server\native-addons.json'), '{"format":1,"packages":["node-pty"]}')
+    [IO.File]::WriteAllText((Join-Path $v3UnpackedCandidate 'resources\app.asar.unpacked\dist\server\sqlite-indexer.mjs'), 'export const indexer = true;')
+    [IO.File]::WriteAllText((Join-Path $v3UnpackedCandidate 'resources\app.asar.unpacked\dist\server\native\node_modules\node-pty\build\Release\pty.node'), 'pty-abi-137')
+    [IO.File]::WriteAllText((Join-Path $v3UnpackedCandidate 'resources\app.asar.unpacked\dist\server\web\index.html'), '<!doctype html><script type="module" src="/assets/index-v3.js"></script>')
+    [IO.File]::WriteAllText((Join-Path $v3UnpackedCandidate 'resources\app.asar.unpacked\dist\server\web\assets\index-v3.js'), 'export const ui = true;')
 
     $receiptWriter = Join-Path $repoRoot 'apps\kiki-desktop\scripts\write-build-receipt.mjs'
-    $nodeOut = & node $receiptWriter --candidate-dir $v2UnpackedCandidate --source-commit $expectedCommit 2>&1 | Out-String
+    $nodeOut = & node $receiptWriter --candidate-dir $v3UnpackedCandidate --source-commit $expectedCommit 2>&1 | Out-String
     if ($LASTEXITCODE -ne 0) {
         throw "write-build-receipt.mjs failed:`n$nodeOut"
     }
-    $unpackedPromoteOut = Invoke-Controller @('-Action', 'Promote', '-RuntimeRoot', $runtimeRoot, '-CandidateRoot', $v2UnpackedCandidate, '-ExpectedCommit', $expectedCommit)
-    Assert-True ($unpackedPromoteOut -match 'Promoted Kiki release') "Unpacked v2 promotion failed.`n$unpackedPromoteOut"
+    $unpackedPromoteOut = Invoke-Controller @('-Action', 'Promote', '-RuntimeRoot', $runtimeRoot, '-CandidateRoot', $v3UnpackedCandidate, '-ExpectedCommit', $expectedCommit)
+    Assert-True ($unpackedPromoteOut -match 'Promoted Kiki release') "Unpacked v3 promotion failed.`n$unpackedPromoteOut"
 
     $unpackedCurrent = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-    Assert-Equal 2 ([int]$unpackedCurrent.schemaVersion) 'Unpacked v2 schemaVersion mismatch.'
-    Assert-Equal 'resources/app.asar.unpacked/dist/server/server-entry.mjs' ([string]$unpackedCurrent.serverEntry) 'Unpacked v2 serverEntry mismatch.'
-    Assert-Equal 'resources/app.asar.unpacked/dist/server/native-addons.json' ([string]$unpackedCurrent.nativeAddons) 'Unpacked v2 nativeAddons mismatch.'
+    Assert-Equal 3 ([int]$unpackedCurrent.schemaVersion) 'Unpacked v3 schemaVersion mismatch.'
+    Assert-Equal 'bundled-node' ([string]$unpackedCurrent.runtimeKind) 'Unpacked v3 runtimeKind mismatch.'
+    Assert-Equal 'resources/runtime/node/node.exe' ([string]$unpackedCurrent.nodeRelativePath) 'Unpacked v3 nodeRelativePath mismatch.'
+    Assert-Equal 'resources/app.asar.unpacked/dist/server/server-entry.mjs' ([string]$unpackedCurrent.serverEntry) 'Unpacked v3 serverEntry mismatch.'
+    Assert-Equal 'resources/app.asar.unpacked/dist/server/native-addons.json' ([string]$unpackedCurrent.nativeAddons) 'Unpacked v3 nativeAddons mismatch.'
     $unpackedReleaseId = [string]$unpackedCurrent.releaseId
 
     foreach ($relCheck in @(
@@ -987,25 +991,26 @@ if (Test-Path -LiteralPath (Join-Path $activeDir 'kiki-server.exe')) {
         'locales\en-US.pak',
         'resources\app.asar',
         'resources\icons\icon.ico',
+        'resources\runtime\node\node.exe',
         'resources\app.asar.unpacked\dist\server\server-entry.mjs',
         'resources\app.asar.unpacked\dist\server\native-addons.json',
         'resources\app.asar.unpacked\dist\server\sqlite-indexer.mjs',
         'resources\app.asar.unpacked\dist\server\native\node_modules\node-pty\build\Release\pty.node'
     )) {
-        Assert-True (Test-Path -LiteralPath (Join-Path (Join-Path (Join-Path $runtimeRoot 'releases') $unpackedReleaseId) $relCheck) -PathType Leaf) "Promoted unpacked release missing $relCheck"
-        Assert-True (Test-Path -LiteralPath (Join-Path $activeDir $relCheck) -PathType Leaf) "Synced active\ missing unpacked artifact $relCheck"
+        Assert-True (Test-Path -LiteralPath (Join-Path (Join-Path (Join-Path $runtimeRoot 'releases') $unpackedReleaseId) $relCheck) -PathType Leaf) "Promoted unpacked v3 release missing $relCheck"
+        Assert-True (Test-Path -LiteralPath (Join-Path $activeDir $relCheck) -PathType Leaf) "Synced active\ missing unpacked v3 artifact $relCheck"
     }
-    Assert-True (-not (Test-Path -LiteralPath (Join-Path $activeDir 'kiki-server.exe'))) 'Unpacked v2 active\ still had stale kiki-server.exe.'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $activeDir 'kiki-server.exe'))) 'Unpacked v3 active\ still had stale kiki-server.exe.'
     $cliDir = Join-Path $runtimeRoot 'cli'
-    Assert-True (-not (Test-Path -LiteralPath (Join-Path $cliDir 'kiki.exe'))) 'Unpacked v2 Promote left stale v1 cli\kiki.exe on PATH.'
-    Assert-True (Test-Path -LiteralPath (Join-Path $cliDir 'kiki.cmd') -PathType Leaf) 'Unpacked v2 Promote did not publish cli\kiki.cmd.'
-    Assert-True (Test-Path -LiteralPath (Join-Path $cliDir 'kiki') -PathType Leaf) 'Unpacked v2 Promote did not publish POSIX cli\kiki.'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $cliDir 'kiki.exe'))) 'Unpacked v3 Promote left stale v1 cli\kiki.exe on PATH.'
+    Assert-True (Test-Path -LiteralPath (Join-Path $cliDir 'kiki.cmd') -PathType Leaf) 'Unpacked v3 Promote did not publish cli\kiki.cmd.'
+    Assert-True (Test-Path -LiteralPath (Join-Path $cliDir 'kiki') -PathType Leaf) 'Unpacked v3 Promote did not publish POSIX cli\kiki.'
     $cliCmdText = Get-Content -LiteralPath (Join-Path $cliDir 'kiki.cmd') -Raw
-    Assert-True ($cliCmdText.Contains('ELECTRON_RUN_AS_NODE=1') -and $cliCmdText.Contains('resources\app.asar.unpacked\dist\server\server-entry.mjs')) 'cli\kiki.cmd did not point at unpacked v2 server-entry.mjs.'
+    Assert-True ((-not $cliCmdText.Contains('ELECTRON_RUN_AS_NODE')) -and $cliCmdText.Contains('resources\runtime\node\node.exe') -and $cliCmdText.Contains('--use-system-ca') -and $cliCmdText.Contains('resources\app.asar.unpacked\dist\server\server-entry.mjs')) 'cli\kiki.cmd did not invoke bundled Node 24 with --use-system-ca.'
 
-    $v2UnpackedSwitchRunner = Join-Path $testRoot 'v2-unpacked-switch-unit.ps1'
-    [IO.File]::WriteAllText($v2UnpackedSwitchRunner, @'
-param([string]$HotSwitchPath, [string]$ControllerPath, [string]$RuntimePath, [string]$V1ReleaseId, [string]$UnpackedV2ReleaseId, [string]$Commit)
+    $v3UnpackedSwitchRunner = Join-Path $testRoot 'v3-unpacked-switch-unit.ps1'
+    [IO.File]::WriteAllText($v3UnpackedSwitchRunner, @'
+param([string]$HotSwitchPath, [string]$ControllerPath, [string]$RuntimePath, [string]$V1ReleaseId, [string]$UnpackedV3ReleaseId, [string]$Commit)
 $ErrorActionPreference = 'Stop'
 . $ControllerPath -Action Launch
 $runtime = [IO.Path]::GetFullPath($RuntimePath)
@@ -1016,9 +1021,13 @@ $fnNames = @(
     'Get-ExplicitHomeFromCommandLine',
     'Get-ShellHomeFromCommandLine',
     'Test-IsElectronServerCommandLine',
+    'Test-IsBundledNodeServerCommandLine',
     'Test-IsChromiumSubprocessCommandLine',
     'Test-IsElectronBackendHelperCommandLine',
+    'Strip-LeadingServerEntryArgument',
     'Get-InferredHomeFromChildArgs',
+    'Get-RuntimeServerBinaryInfo',
+    'Get-ExpectedDesktopPathForServer',
     'Find-ShellEntries',
     'Test-InstalledRelease',
     'Select-InstalledRelease'
@@ -1027,20 +1036,53 @@ foreach ($definition in $ast.FindAll({ param($node) $node -is [Management.Automa
     . ([scriptblock]::Create($definition.Extent.Text))
 }
 
+# Unknown future schemaVersion MUST fail closed (never silently fall back to v1).
+$unknownThrew = $false
+try {
+    $null = Get-ManifestSchemaVersion ([pscustomobject]@{ schemaVersion = 99; releaseId = $UnpackedV3ReleaseId })
+} catch {
+    if ($_.Exception.Message -match 'Unsupported Kiki manifest schemaVersion') { $unknownThrew = $true }
+}
+if (-not $unknownThrew) {
+    throw 'Get-ManifestSchemaVersion did not fail closed on unknown schemaVersion 99.'
+}
+
 $origHash = ${function:Get-Sha256}
-function Get-Sha256 { throw 'Resolve-LaunchTarget must not hash unpacked v2 executables.' }
+function Get-Sha256 { throw 'Resolve-LaunchTarget must not hash unpacked v3 executables.' }
 $targetUnpacked = Resolve-LaunchTarget $runtime
 $expectedEntry = Join-Path (Join-Path $runtime 'active') 'resources\app.asar.unpacked\dist\server\server-entry.mjs'
-if (-not $targetUnpacked.UsingActive -or $targetUnpacked.ServerEntryPath -ine $expectedEntry) {
-    throw "Unpacked Resolve-LaunchTarget failed: UsingActive=$($targetUnpacked.UsingActive) ServerEntryPath=$($targetUnpacked.ServerEntryPath)"
+$expectedNode = Join-Path (Join-Path $runtime 'active') 'resources\runtime\node\node.exe'
+if (-not $targetUnpacked.UsingActive -or $targetUnpacked.SchemaVersion -ne 3 -or $targetUnpacked.RuntimeKind -cne 'bundled-node' -or $targetUnpacked.SidecarPath -ine $expectedNode -or $targetUnpacked.ServerEntryPath -ine $expectedEntry) {
+    throw "Unpacked v3 Resolve-LaunchTarget failed: Schema=$($targetUnpacked.SchemaVersion) SidecarPath=$($targetUnpacked.SidecarPath) ServerEntryPath=$($targetUnpacked.ServerEntryPath)"
 }
 ${function:Get-Sha256} = $origHash
 
-if (-not (Test-InstalledRelease $UnpackedV2ReleaseId)) {
-    throw "Unpacked v2 release $UnpackedV2ReleaseId was not recognized as installed."
+if (-not (Test-InstalledRelease $UnpackedV3ReleaseId)) {
+    throw "Unpacked v3 release $UnpackedV3ReleaseId was not recognized as installed."
 }
 
-# Verify Chromium --type=* and Electron backend helper command lines are filtered out of Find-ShellEntries.
+# Verify F2 Windows v3 process identity matrix:
+# - Unrelated system node.exe MUST NOT match
+# - Foreground CLI `kiki --version` MUST NOT match as server
+# - Active bundled node.exe + server-entry.mjs serve MUST match as schemaVersion=3
+$sysNodeInfo = Get-RuntimeServerBinaryInfo 'C:\Program Files\nodejs\node.exe' '"C:\Program Files\nodejs\node.exe" server-entry.mjs serve --port 0'
+if ($null -ne $sysNodeInfo) { throw 'System node.exe was falsely classified as Kiki runtime server!' }
+$cliVerInfo = Get-RuntimeServerBinaryInfo $expectedNode "`"$expectedNode`" --use-system-ca `"$expectedEntry`" --version"
+if ($null -ne $cliVerInfo) { throw 'Foreground CLI --version was falsely classified as Kiki runtime server!' }
+$v3SrvInfo = Get-RuntimeServerBinaryInfo $expectedNode "`"$expectedNode`" --use-system-ca --max-old-space-size=8192 `"$expectedEntry`" serve --port 0"
+if ($null -eq $v3SrvInfo -or $v3SrvInfo.schemaVersion -ne 3 -or $v3SrvInfo.releaseId -cne $UnpackedV3ReleaseId) {
+    throw 'Active bundled node.exe server was not classified as schemaVersion 3.'
+}
+$strippedV3Args = Strip-LeadingServerEntryArgument "--use-system-ca --max-old-space-size=8192 `"$expectedEntry`" serve --port 0 --idle-exit 2m"
+if ($strippedV3Args -cne 'serve --port 0 --idle-exit 2m') {
+    throw "Strip-LeadingServerEntryArgument failed on v3 flags: '$strippedV3Args'"
+}
+$expectedDesktopFromNode = Get-ExpectedDesktopPathForServer $v3SrvInfo
+if ($expectedDesktopFromNode -ine (Join-Path (Join-Path $runtime 'active') 'kiki-desktop.exe')) {
+    throw "Get-ExpectedDesktopPathForServer returned wrong path for bundled node.exe: '$expectedDesktopFromNode'"
+}
+
+# Verify Chromium --type=* and backend helper command lines are filtered out of Find-ShellEntries.
 foreach ($subCmd in @(
     '"C:\rt\active\kiki-desktop.exe" --type=gpu-process --gpu-preferences=abc',
     '"C:\rt\active\kiki-desktop.exe" --type=renderer --lang=en-US --app-path="C:\rt\active\resources\app.asar"',
@@ -1093,46 +1135,47 @@ if ($shells.Count -ne 1 -or $shells[0].pid -ne 101) {
     throw "Find-ShellEntries misclassified subprocesses; expected only PID 101, got PIDs: $(($shells | ForEach-Object { $_.pid }) -join ',')"
 }
 
-# Rollback unpacked v2 -> v1 must purge resources\, locales\, ffmpeg.dll, icudtl.dat from active\ and restore kiki-server.exe.
+# Rollback unpacked v3 -> v1 must purge resources\, locales\, ffmpeg.dll, icudtl.dat from active\ and restore kiki-server.exe.
 Select-InstalledRelease $V1ReleaseId $Commit 'Original' -RequireActiveSync
 $activeDir = Join-Path $runtime 'active'
 if (-not (Test-Path -LiteralPath (Join-Path $activeDir 'kiki-server.exe') -PathType Leaf)) {
-    throw 'Unpacked v2 -> v1 rollback did not restore kiki-server.exe.'
+    throw 'Unpacked v3 -> v1 rollback did not restore kiki-server.exe.'
 }
 foreach ($mustBeGone in @('resources', 'locales', 'ffmpeg.dll', 'icudtl.dat')) {
     if (Test-Path -LiteralPath (Join-Path $activeDir $mustBeGone)) {
-        throw "Unpacked v2 -> v1 rollback left stale '$mustBeGone' in active\."
+        throw "Unpacked v3 -> v1 rollback left stale '$mustBeGone' in active\."
     }
 }
 $cliDirInner = Join-Path $runtime 'cli'
 if (-not (Test-Path -LiteralPath (Join-Path $cliDirInner 'kiki.exe') -PathType Leaf)) {
-    throw 'Unpacked v2 -> v1 rollback did not restore cli\kiki.exe.'
+    throw 'Unpacked v3 -> v1 rollback did not restore cli\kiki.exe.'
 }
 if ((Test-Path -LiteralPath (Join-Path $cliDirInner 'kiki.cmd')) -or (Test-Path -LiteralPath (Join-Path $cliDirInner 'kiki'))) {
-    throw 'Unpacked v2 -> v1 rollback left v2 cli\kiki.cmd or cli\kiki shim.'
+    throw 'Unpacked v3 -> v1 rollback left v3 cli\kiki.cmd or cli\kiki shim.'
 }
 
-# Switch v1 -> unpacked v2 must restore full unpacked tree and purge kiki-server.exe.
-Select-InstalledRelease $UnpackedV2ReleaseId $Commit 'Target' -RequireActiveSync
+# Switch v1 -> unpacked v3 must restore full unpacked tree including resources\runtime\node\node.exe and purge kiki-server.exe.
+Select-InstalledRelease $UnpackedV3ReleaseId $Commit 'Target' -RequireActiveSync
 if (Test-Path -LiteralPath (Join-Path $activeDir 'kiki-server.exe')) {
-    throw 'v1 -> unpacked v2 switch left stale kiki-server.exe.'
+    throw 'v1 -> unpacked v3 switch left stale kiki-server.exe.'
 }
 if ((Test-Path -LiteralPath (Join-Path $cliDirInner 'kiki.exe')) -or -not (Test-Path -LiteralPath (Join-Path $cliDirInner 'kiki.cmd') -PathType Leaf)) {
-    throw 'v1 -> unpacked v2 switch did not replace cli\kiki.exe with cli\kiki.cmd.'
+    throw 'v1 -> unpacked v3 switch did not replace cli\kiki.exe with cli\kiki.cmd.'
 }
 foreach ($mustExist in @(
     'ffmpeg.dll',
     'locales\en-US.pak',
     'resources\app.asar',
+    'resources\runtime\node\node.exe',
     'resources\app.asar.unpacked\dist\server\server-entry.mjs',
     'resources\app.asar.unpacked\dist\server\native\node_modules\node-pty\build\Release\pty.node'
 )) {
     if (-not (Test-Path -LiteralPath (Join-Path $activeDir $mustExist) -PathType Leaf)) {
-        throw "v1 -> unpacked v2 switch did not restore '$mustExist' in active\."
+        throw "v1 -> unpacked v3 switch did not restore '$mustExist' in active\."
     }
 }
 '@, (New-Object Text.UTF8Encoding($false)))
-    Invoke-Controller @('-HotSwitchPath', $hotSwitchPath, '-ControllerPath', $controller, '-RuntimePath', $runtimeRoot, '-V1ReleaseId', $secondReleaseId, '-UnpackedV2ReleaseId', $unpackedReleaseId, '-Commit', $expectedCommit) 0 $v2UnpackedSwitchRunner | Out-Null
+    Invoke-Controller @('-HotSwitchPath', $hotSwitchPath, '-ControllerPath', $controller, '-RuntimePath', $runtimeRoot, '-V1ReleaseId', $secondReleaseId, '-UnpackedV3ReleaseId', $unpackedReleaseId, '-Commit', $expectedCommit) 0 $v3UnpackedSwitchRunner | Out-Null
 
     # --- Foreground Self-Termination Guard & -CanaryOnly verification ---
     $guardUnitRunner = Join-Path $testRoot 'hot-switch-guard-unit.ps1'
@@ -1222,9 +1265,13 @@ public static class Program {
         if (string.IsNullOrEmpty(home) || !joined.Contains("serve")) {
             return 3;
         }
-        if (Environment.GetEnvironmentVariable("ELECTRON_RUN_AS_NODE") == "1" && !joined.Contains("--max-old-space-size=2048")) {
-            Console.Error.WriteLine("Missing --max-old-space-size=2048 on CLI argv");
+        if (Environment.GetEnvironmentVariable("ELECTRON_RUN_AS_NODE") == "1") {
+            Console.Error.WriteLine("Unexpected ELECTRON_RUN_AS_NODE=1 on v3 bundled-node canary");
             return 4;
+        }
+        if (!joined.Contains("--use-system-ca") || !joined.Contains("--max-old-space-size=8192")) {
+            Console.Error.WriteLine("Missing --use-system-ca or --max-old-space-size=8192 on CLI argv: " + joined);
+            return 5;
         }
         string buildId = Environment.GetEnvironmentVariable("KIKI_BUILD_ID") ?? "";
         string token = File.ReadAllText(Path.Combine(home, "server.local-owner")).Trim();
@@ -1288,23 +1335,24 @@ public static class Program {
 "@
     Add-Type -TypeDefinition $canaryMockCs -OutputAssembly $canaryMockExe -OutputType ConsoleApplication -ReferencedAssemblies 'System.dll', 'System.Net.dll'
 
-    $canaryV2Candidate = Join-Path $testRoot 'canary-v2-candidate'
-    $canaryV2UnpackedEntryDir = Join-Path $canaryV2Candidate 'resources\app.asar.unpacked\dist\server'
-    [IO.Directory]::CreateDirectory((Join-Path $canaryV2UnpackedEntryDir 'web\assets')) | Out-Null
-    [IO.Directory]::CreateDirectory((Join-Path $canaryV2Candidate 'resources')) | Out-Null
-    Copy-Item -LiteralPath $canaryMockExe -Destination (Join-Path $canaryV2Candidate 'kiki-desktop.exe') -Force
-    [IO.File]::WriteAllText((Join-Path $canaryV2Candidate 'resources\app.asar'), 'asar-canary', (New-Object Text.UTF8Encoding($false)))
-    $canaryEntryPath = Join-Path $canaryV2UnpackedEntryDir 'server-entry.mjs'
+    $canaryV3Candidate = Join-Path $testRoot 'canary-v3-candidate'
+    $canaryV3UnpackedEntryDir = Join-Path $canaryV3Candidate 'resources\app.asar.unpacked\dist\server'
+    [IO.Directory]::CreateDirectory((Join-Path $canaryV3UnpackedEntryDir 'web\assets')) | Out-Null
+    [IO.Directory]::CreateDirectory((Join-Path $canaryV3Candidate 'resources\runtime\node')) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $canaryV3Candidate 'kiki-desktop.exe'), 'electron-shell-canary', (New-Object Text.UTF8Encoding($false)))
+    Copy-Item -LiteralPath $canaryMockExe -Destination (Join-Path $canaryV3Candidate 'resources\runtime\node\node.exe') -Force
+    [IO.File]::WriteAllText((Join-Path $canaryV3Candidate 'resources\app.asar'), 'asar-canary', (New-Object Text.UTF8Encoding($false)))
+    $canaryEntryPath = Join-Path $canaryV3UnpackedEntryDir 'server-entry.mjs'
     [IO.File]::WriteAllText($canaryEntryPath, 'export {};', (New-Object Text.UTF8Encoding($false)))
-    [IO.File]::WriteAllText((Join-Path $canaryV2UnpackedEntryDir 'native-addons.json'), '{"format":1,"packages":[]}', (New-Object Text.UTF8Encoding($false)))
-    [IO.File]::WriteAllText((Join-Path $canaryV2UnpackedEntryDir 'web\index.html'), '<!doctype html><script type="module" src="/assets/index-canary.js"></script>', (New-Object Text.UTF8Encoding($false)))
-    [IO.File]::WriteAllText((Join-Path $canaryV2UnpackedEntryDir 'web\assets\index-canary.js'), 'export {};', (New-Object Text.UTF8Encoding($false)))
+    [IO.File]::WriteAllText((Join-Path $canaryV3UnpackedEntryDir 'native-addons.json'), '{"format":1,"packages":[]}', (New-Object Text.UTF8Encoding($false)))
+    [IO.File]::WriteAllText((Join-Path $canaryV3UnpackedEntryDir 'web\index.html'), '<!doctype html><script type="module" src="/assets/index-canary.js"></script>', (New-Object Text.UTF8Encoding($false)))
+    [IO.File]::WriteAllText((Join-Path $canaryV3UnpackedEntryDir 'web\assets\index-canary.js'), 'export {};', (New-Object Text.UTF8Encoding($false)))
     $canaryCommit = 'c' * 40
-    $canaryReceiptOut = & node $receiptWriter --candidate-dir $canaryV2Candidate --source-commit $canaryCommit 2>&1 | Out-String
+    $canaryReceiptOut = & node $receiptWriter --candidate-dir $canaryV3Candidate --source-commit $canaryCommit 2>&1 | Out-String
     if ($LASTEXITCODE -ne 0) {
         throw "write-build-receipt.mjs failed for canary candidate:`n$canaryReceiptOut"
     }
-    $canaryReceiptParsed = Get-Content -LiteralPath (Join-Path $canaryV2Candidate 'desktop-build-receipt.json') -Raw | ConvertFrom-Json
+    $canaryReceiptParsed = Get-Content -LiteralPath (Join-Path $canaryV3Candidate 'desktop-build-receipt.json') -Raw | ConvertFrom-Json
     $canaryExeSha = [string]$canaryReceiptParsed.files.'kiki-desktop.exe'.sha256
     $canaryEntrySha = [string]$canaryReceiptParsed.files.'server-entry.mjs'.sha256
     $canaryRelId = '{0}-{1}' -f $canaryExeSha.Substring(0, 24), $canaryEntrySha.Substring(0, 24)
@@ -1324,7 +1372,7 @@ public static class Program {
         $fgGuardOut = Invoke-Controller @(
             '-RuntimeRoot', $guardRt,
             '-KikiHome', $guardHome,
-            '-CandidateRoot', $canaryV2Candidate,
+            '-CandidateRoot', $canaryV3Candidate,
             '-ExpectedCommit', $canaryCommit
         ) 1 $hotSwitchPath
         Assert-True ($fgGuardOut.Contains('Refusing foreground hot-switch') -and $fgGuardOut.Contains('-Detach')) "Foreground self-termination guard did not reject managed session.`n$fgGuardOut"
@@ -1335,7 +1383,7 @@ public static class Program {
         $canaryOkRaw = Invoke-Controller @(
             '-RuntimeRoot', $guardRt,
             '-KikiHome', $guardHome,
-            '-CandidateRoot', $canaryV2Candidate,
+            '-CandidateRoot', $canaryV3Candidate,
             '-CanaryOnly',
             '-CanaryTimeoutSeconds', '15'
         ) 0 $hotSwitchPath
@@ -1352,7 +1400,7 @@ public static class Program {
         $canaryFailOut = Invoke-Controller @(
             '-RuntimeRoot', $guardRt,
             '-KikiHome', $guardHome,
-            '-CandidateRoot', $canaryV2Candidate,
+            '-CandidateRoot', $canaryV3Candidate,
             '-CanaryOnly',
             '-CanaryTimeoutSeconds', '10'
         ) 1 $hotSwitchPath

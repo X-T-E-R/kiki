@@ -1,7 +1,18 @@
+import { getPriority, setPriority } from 'node:os';
 import './native/threadpool';
 import './native/worker-heap';
 import { initializeMainHeap } from './native/main-heap';
 import { mcpModeError, type McpModeOptions } from './kiki/mcpMode';
+
+if (process.platform === 'win32') {
+  try {
+    if (getPriority() < 0) {
+      setPriority(0);
+    }
+  } catch {
+    // Non-fatal: avoid inheriting AboveNormal priority from Electron/launcher.
+  }
+}
 
 function commandArguments(argv: readonly string[]): readonly string[] {
   const second = argv[1];
@@ -84,4 +95,4 @@ if (!launching && indexerArg > 0) {
   }
 }
 
-export {};
+
