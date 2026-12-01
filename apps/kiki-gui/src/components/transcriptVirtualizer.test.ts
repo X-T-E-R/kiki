@@ -84,7 +84,7 @@ describe('stick-to-bottom + shouldAdjustScrollPositionOnItemSizeChange integrati
     for (let i = 0; i < 4; i += 1) {
       instance.itemSizeCache.set(`k${i}`, 300);
       const row = document.createElement('div');
-      row.setAttribute('data-transcript-virtual-item', '');
+      row.dataset.transcriptVirtualItem = '';
       row.dataset['index'] = String(i);
       row.dataset['rowKey'] = `k${i}`;
       scroll.append(row);
@@ -106,9 +106,9 @@ describe('stick-to-bottom + shouldAdjustScrollPositionOnItemSizeChange integrati
       landAtEnd,
     };
 
-    const cleanup = installTranscriptAnchoring(instance, stick);
-    cleanups.push(() => { cleanup(); scroll.remove(); });
-    return { scroll, instance, changes, stick, stop, landAtEnd };
+    const anchoring = installTranscriptAnchoring(instance, stick);
+    cleanups.push(() => { anchoring.dispose(); scroll.remove(); });
+    return { scroll, instance, changes, stick, stop, landAtEnd, anchoring };
   }
 
   it('keeps the bottom pinned on row growth while following bottom', () => {
@@ -181,37 +181,45 @@ describe('in-row prose anchoring', () => {
     const instance = new Virtualizer<HTMLDivElement, HTMLDivElement>({
       count: 1, getScrollElement: () => scroll, estimateSize: () => 2000, getItemKey: () => 'answer',
       scrollToFn: () => {}, observeElementRect: () => {}, observeElementOffset: () => {},
+      onChange: () => { anchoring.compensateProseAnchor(); },
     });
     instance.scrollElement = scroll;
     instance.scrollOffset = scroll.scrollTop;
     instance.elementsCache.set('answer', row);
     instance.itemSizeCache.set('answer', 2000);
-    const move = vi.spyOn(instance, 'scrollToOffset').mockImplementation((offset) => { scroll.scrollTop = offset; });
+    const move = vi.spyOn(instance, 'scrollToOffset');
     const stick: TranscriptStickController = {
       isFollowing: () => following,
       stop: () => { following = false; },
       landAtEnd: () => { following = true; },
     };
-    const cleanup = installTranscriptAnchoring(instance, stick);
-    cleanups.push(() => { cleanup(); scroll.remove(); });
+    const anchoring = installTranscriptAnchoring(instance, stick);
+    cleanups.push(() => { anchoring.dispose(); scroll.remove(); });
     const item: VirtualItem = { index: 0, key: 'answer', start: 900, size: 2000, end: 2900, lane: 0 };
-    const resize = (delta = 440, changed = item) => instance.shouldAdjustScrollPositionOnItemSizeChange!(changed, delta, instance);
-    return { scroll, row, instance, item, move, resize, setInset: (value: number) => { inset = value; }, setFollowing: (value: boolean) => { following = value; }, cleanup };
+    const resize = (delta = 440, changed = item) => {
+      const adjusted = instance.shouldAdjustScrollPositionOnItemSizeChange?.(changed, delta, instance) ?? false;
+      if (!adjusted) anchoring.compensateProseAnchor();
+      return adjusted;
+    };
+    return { scroll, row, instance, item, move, resize, anchoring, setInset: (value: number) => { inset = value; }, setFollowing: (value: boolean) => { following = value; }, cleanup: () => { anchoring.dispose(); } };
   }
 
-  it('compensates only the prose inset, not the entire row growth, without replaying it', () => {
+  it('compensates only the prose inset, not the entire row growth, without nested scrollToOffset or replay', () => {
     const test = setup();
     test.setInset(250);
     expect(test.resize()).toBe(false);
-    expect(test.move).toHaveBeenCalledExactlyOnceWith(1120, { align: 'start' });
+    // Never calls nested instance.scrollToOffset inside shouldAdjustScrollPositionOnItemSizeChange.
+    expect(test.move).not.toHaveBeenCalled();
+    expect(test.scroll.scrollTop).toBe(1120);
     expect(test.instance.scrollOffset).toBe(1120);
     expect(test.resize()).toBe(false);
-    expect(test.move).toHaveBeenCalledTimes(1);
+    expect(test.scroll.scrollTop).toBe(1120);
   });
 
   it('leaves growth below the visible prose to the original non-compensating row model', () => {
     const test = setup();
     expect(test.resize()).toBe(false);
+    expect(test.scroll.scrollTop).toBe(1000);
     expect(test.move).not.toHaveBeenCalled();
   });
 
@@ -219,6 +227,7 @@ describe('in-row prose anchoring', () => {
     const test = setup();
     test.setInset(250);
     expect(test.resize(440, { ...test.item, start: 0, size: 500, end: 500 })).toBe(true);
+    expect(test.scroll.scrollTop).toBe(1000);
     test.scroll.scrollTop = 3450;
     test.instance.scrollOffset = 3450;
     test.setFollowing(true);
@@ -226,27 +235,81 @@ describe('in-row prose anchoring', () => {
     expect(test.move).not.toHaveBeenCalled();
   });
 
+  it('keeps TA-F01 prose anchoring active when released inside the 80px end band and under CSS zoom', () => {
+    const previousZoom = document.documentElement.style.zoom;
+    document.documentElement.style.zoom = '1.25';
+    try {
+      const scroll = document.createElement('div');
+      const row = document.createElement('div');
+      row.dataset['index'] = '0';
+      row.innerHTML = '<div class="kiki-md"><p>Near-end detached paragraph</p></div>';
+      scroll.append(row);
+      document.body.append(scroll);
+      // distanceFromEnd = 4000 - 500 - 3460 = 40px (inside 80px end band, but released!)
+      scroll.scrollTop = 3460;
+      Object.defineProperties(scroll, {
+        clientHeight: { value: 500, configurable: true },
+        scrollHeight: { value: 4000, configurable: true },
+      });
+      const zoom = 1.25;
+      const rect = (top: number, height: number) => ({
+        x: 0, y: top, top, bottom: top + height, left: 0, right: 760, width: 760, height, toJSON: () => ({}),
+      });
+      let layoutInset = 130;
+      vi.spyOn(scroll, 'getBoundingClientRect').mockImplementation(() => rect(0, scroll.clientHeight * zoom));
+      vi.spyOn(row, 'getBoundingClientRect').mockImplementation(() => rect((3360 - scroll.scrollTop) * zoom, 2000 * zoom));
+      vi.spyOn(row.querySelector('p')!, 'getBoundingClientRect').mockImplementation(() => rect((3360 + layoutInset - scroll.scrollTop) * zoom, 70 * zoom));
+      const instance = new Virtualizer<HTMLDivElement, HTMLDivElement>({
+        count: 1, getScrollElement: () => scroll, estimateSize: () => 2000, getItemKey: () => 'answer',
+        scrollToFn: () => {}, observeElementRect: () => {}, observeElementOffset: () => {},
+      });
+      instance.scrollElement = scroll;
+      instance.scrollOffset = scroll.scrollTop;
+      instance.elementsCache.set('answer', row);
+      instance.itemSizeCache.set('answer', 2000);
+      const stick: TranscriptStickController = {
+        isFollowing: () => false,
+        stop: () => {},
+        landAtEnd: () => {},
+      };
+      const anchoring = installTranscriptAnchoring(instance, stick);
+      cleanups.push(() => { anchoring.dispose(); scroll.remove(); });
+      // Simulate scroll input immediately followed by a late-loading 440px image (no 120ms wait).
+      scroll.scrollTop = 3455;
+      scroll.dispatchEvent(new Event('scroll'));
+      layoutInset = 570; // +440 layout px (+550 zoomed px)
+      const item: VirtualItem = { index: 0, key: 'answer', start: 3360, size: 2000, end: 5360, lane: 0 };
+      expect(instance.shouldAdjustScrollPositionOnItemSizeChange!(item, 440, instance)).toBe(false);
+      const delta = anchoring.compensateProseAnchor();
+      expect(delta).toBeCloseTo(440, 2);
+      expect(scroll.scrollTop).toBeCloseTo(3895, 2);
+      expect(instance.scrollOffset).toBeCloseTo(3895, 2);
+    } finally {
+      document.documentElement.style.zoom = previousZoom;
+    }
+  });
+
   it('does not reuse stale prose after user movement, replacement, hidden layout or disposal', () => {
     const moved = setup();
     moved.scroll.scrollTop += 100;
     moved.setInset(250);
     expect(moved.resize()).toBe(false);
-    expect(moved.move).not.toHaveBeenCalled();
+    expect(moved.scroll.scrollTop).toBe(1100);
     const replaced = setup();
     replaced.instance.elementsCache.set('answer', document.createElement('div'));
     replaced.setInset(250);
     expect(replaced.resize()).toBe(false);
-    expect(replaced.move).not.toHaveBeenCalled();
+    expect(replaced.scroll.scrollTop).toBe(1000);
     const hidden = setup();
     Object.defineProperty(hidden.scroll, 'clientHeight', { value: 0 });
     hidden.setInset(250);
     expect(hidden.resize()).toBe(false);
-    expect(hidden.move).not.toHaveBeenCalled();
+    expect(hidden.scroll.scrollTop).toBe(1000);
     const disposed = setup();
     disposed.cleanup();
     disposed.setInset(250);
     expect(disposed.resize()).toBe(false);
-    expect(disposed.move).not.toHaveBeenCalled();
+    expect(disposed.scroll.scrollTop).toBe(1000);
   });
 });
 
@@ -280,9 +343,9 @@ describe('a shrinking viewport', () => {
       stop: () => { following = false; },
       landAtEnd,
     };
-    const cleanup = installTranscriptAnchoring(instance, stick);
+    const anchoring = installTranscriptAnchoring(instance, stick);
     const shrink = (next: number) => { height = next; for (const observer of observers) observer(); };
-    return { scroll, landAtEnd, shrink, cleanup };
+    return { scroll, landAtEnd, shrink, cleanup: () => { anchoring.dispose(); } };
   }
 
   it('keeps a reader following the end at the end when the keyboard opens', () => {

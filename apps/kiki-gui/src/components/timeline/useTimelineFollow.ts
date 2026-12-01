@@ -1,0 +1,497 @@
+/**
+ * Single React hook owning the transcript's viewport bus, 2-state follow FSM,
+ * `@tanstack/react-virtual` scroll/height synchronization, and `TA-F01`
+ * post-resize prose anchor compensation.
+ *
+ * Consolidates scroll/follow ownership and all viewport DOM listeners into one
+ * hook. Adapted from T3 Code's `useTimelineFollow.ts` (MIT), OpenCode's pre-scroll
+ * `contentRef.style.height` sync (`message-timeline.tsx:425–429`, MIT), and
+ * Pi Desktop's post-write `scrollTop` capture (`useTranscriptScroll.ts`, MIT).
+ */
+
+import {
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type MutableRefObject,
+  type RefObject,
+} from 'react';
+import { elementScroll } from '@tanstack/react-virtual';
+
+import {
+  installTranscriptAnchoring,
+  reconcileMountedRows,
+  type TranscriptAnchoringHandle,
+  type TranscriptStickController,
+  type TranscriptVirtualizer,
+} from '../transcriptVirtualizer';
+import {
+  applyNavigationToFollow,
+  attachTimelineViewport,
+  FOLLOWING,
+  transitionTimelineFollow,
+  type TimelineFollow,
+  type TimelineFollowEvent,
+  type TimelineNavigation,
+  type TimelineViewport,
+} from './timelineViewport';
+
+interface TimelineFollowStore {
+  readonly subscribe: (listener: () => void) => () => void;
+  readonly getSnapshot: () => { readonly key: string; readonly follow: TimelineFollow };
+  readonly read: (key: string) => TimelineFollow;
+  readonly set: (key: string, next: TimelineFollow) => { readonly before: TimelineFollow; readonly after: TimelineFollow };
+  readonly dispatch: (key: string, event: TimelineFollowEvent) => { readonly before: TimelineFollow; readonly after: TimelineFollow };
+}
+
+function createTimelineFollowStore(initialKey: string): TimelineFollowStore {
+  let snapshot: { readonly key: string; readonly follow: TimelineFollow } = {
+    key: initialKey,
+    follow: FOLLOWING,
+  };
+  const listeners = new Set<() => void>();
+  const read = (key: string): TimelineFollow =>
+    snapshot.key === key ? snapshot.follow : FOLLOWING;
+  return {
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    getSnapshot: () => snapshot,
+    read,
+    set: (key, next) => {
+      const before = read(key);
+      if (snapshot.key !== key || before !== next) {
+        snapshot = { key, follow: next };
+        for (const listener of listeners) listener();
+      }
+      return { before, after: next };
+    },
+    dispatch: (key, event) => {
+      const before = read(key);
+      const after = transitionTimelineFollow(before, event);
+      if (snapshot.key !== key || after !== snapshot.follow) {
+        snapshot = { key, follow: after };
+        for (const listener of listeners) listener();
+      }
+      return { before, after };
+    },
+  };
+}
+
+export interface UseTimelineFollowOptions {
+  readonly scrollElement: HTMLDivElement | null;
+  readonly scrollRef: RefObject<HTMLDivElement | null>;
+  readonly contentRef: RefObject<HTMLDivElement | null>;
+  readonly virtualizerRef: RefObject<TranscriptVirtualizer | null>;
+  readonly visible: boolean;
+  readonly visibleRef: RefObject<boolean>;
+  readonly loaded: boolean;
+  readonly loadError: string | undefined;
+  readonly visitKey: string;
+  readonly seatPaddingEnd: number;
+  readonly isResetPending: () => boolean;
+  readonly isOlderOwningPrepend: () => boolean;
+  readonly isNavRestorePending: () => boolean;
+  readonly isRekeyedFoldActive: () => boolean;
+  readonly onAnchorChanged: (instance: TranscriptVirtualizer, following: boolean) => void;
+}
+
+export interface TimelineScrollOps {
+  readonly syncContentHeight: (instance?: TranscriptVirtualizer | null) => number;
+  readonly scrollToOffset: (
+    offset: number,
+    options?: { align?: 'start' | 'center' | 'end' | 'auto'; behavior?: ScrollBehavior },
+  ) => void;
+  readonly scrollToIndex: (
+    index: number,
+    options?: { align?: 'start' | 'center' | 'end' | 'auto'; behavior?: ScrollBehavior },
+  ) => void;
+}
+
+export interface TimelineFollowHandle extends TimelineScrollOps {
+  readonly follow: TimelineFollow;
+  readonly isFollowing: () => boolean;
+  readonly viewportRef: RefObject<TimelineViewport | null>;
+  /** Referentially stable scroll operations safe for effect/callback dependency arrays. */
+  readonly scrollOps: TimelineScrollOps;
+  readonly holdProgrammaticScroll: () => () => void;
+  readonly recordProgrammaticWrite: () => void;
+  readonly scrollToFn: (
+    offset: number,
+    options: { adjustments?: number; behavior?: ScrollBehavior },
+    instance: TranscriptVirtualizer,
+  ) => void;
+  readonly handleVirtualizerChange: (instance: TranscriptVirtualizer) => void;
+  readonly landAtEnd: () => void;
+  readonly releaseFollow: () => void;
+  readonly initialScrollDoneRef: MutableRefObject<boolean>;
+  readonly onScrollElementChanged: (node: HTMLDivElement | null, previous: HTMLDivElement | null) => void;
+}
+
+export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFollowHandle {
+  const {
+    scrollElement,
+    scrollRef,
+    contentRef,
+    virtualizerRef,
+    visible,
+    visibleRef,
+    loaded,
+    loadError,
+    visitKey,
+    seatPaddingEnd,
+  } = options;
+
+  const callbacksRef = useRef(options);
+  callbacksRef.current = options;
+
+  const visitKeyRef = useRef(visitKey);
+  visitKeyRef.current = visitKey;
+
+  const [followStore] = useState(() => createTimelineFollowStore(visitKey));
+  const followSnapshot = useSyncExternalStore(followStore.subscribe, followStore.getSnapshot);
+  const follow = followSnapshot.key === visitKey ? followSnapshot.follow : FOLLOWING;
+
+  const isFollowing = useCallback(
+    (): boolean => followStore.read(visitKeyRef.current).mode === 'following',
+    [followStore],
+  );
+
+  const viewportRef = useRef<TimelineViewport | null>(null);
+  const anchoringRef = useRef<TranscriptAnchoringHandle | null>(null);
+  const initialScrollDoneRef = useRef(false);
+  const lastTotalSizeRef = useRef(0);
+
+  const onScrollElementChanged = useCallback((node: HTMLDivElement | null, previous: HTMLDivElement | null) => {
+    if (node !== null && node !== previous) {
+      // A freshly mounted scroll container starts at scrollTop 0; re-arm
+      // initial bottom landing so it never inherits a stale flag.
+      initialScrollDoneRef.current = false;
+      lastTotalSizeRef.current = 0;
+    }
+  }, []);
+
+  const syncContentHeight = useCallback((instance?: TranscriptVirtualizer | null): number => {
+    const target = instance ?? virtualizerRef.current;
+    if (target === null) return 0;
+    const nextTotalSize = target.getTotalSize();
+    const content = contentRef.current;
+    const heightText = `${nextTotalSize}px`;
+    if (content !== null && content.style.height !== heightText) {
+      content.style.height = heightText;
+    }
+    return nextTotalSize;
+  }, [contentRef, virtualizerRef]);
+
+  const holdProgrammaticScroll = useCallback((): () => void => {
+    return viewportRef.current?.holdProgrammaticScroll() ?? (() => {});
+  }, []);
+
+  const recordProgrammaticWrite = useCallback((): void => {
+    viewportRef.current?.recordProgrammaticWrite();
+  }, []);
+
+  const applyFollowTransition = useCallback((next: TimelineFollow) => {
+    const { before, after } = followStore.set(visitKeyRef.current, next);
+    if (before.mode === 'following' && after.mode === 'released') {
+      virtualizerRef.current?.cancelScroll();
+      viewportRef.current?.followReleased();
+    }
+  }, [followStore, virtualizerRef]);
+
+  const releaseFollow = useCallback(() => {
+    const current = followStore.read(visitKeyRef.current);
+    const next = transitionTimelineFollow(current, { type: 'navigated' });
+    applyFollowTransition(next);
+    viewportRef.current?.navigate({ releasesFollow: true });
+  }, [applyFollowTransition, followStore]);
+
+  const scrollToFn = useCallback((
+    offset: number,
+    scrollOptions: { adjustments?: number; behavior?: ScrollBehavior },
+    instance: TranscriptVirtualizer,
+  ) => {
+    // Expose the computed total height before writing scrollTop so the browser
+    // never clamps an anchor correction or bottom pin to the previous height.
+    syncContentHeight(instance);
+    const el = instance.scrollElement;
+    const isSync = scrollOptions?.behavior !== 'smooth';
+    const releaseHold = isSync ? viewportRef.current?.holdProgrammaticScroll() : undefined;
+    try {
+      elementScroll(offset, scrollOptions, instance);
+      if (el !== null && el.isConnected && isSync) {
+        viewportRef.current?.recordProgrammaticWrite();
+      }
+    } finally {
+      releaseHold?.();
+    }
+  }, [syncContentHeight]);
+
+  const scrollToOffset = useCallback((
+    offset: number,
+    scrollOptions?: { align?: 'start' | 'center' | 'end' | 'auto'; behavior?: ScrollBehavior },
+  ) => {
+    const instance = virtualizerRef.current;
+    if (instance === null) return;
+    // Sync content height BEFORE getOffsetForAlignment clamps against scrollHeight.
+    syncContentHeight(instance);
+    const isSync = scrollOptions?.behavior !== 'smooth';
+    const releaseHold = isSync ? viewportRef.current?.holdProgrammaticScroll() : undefined;
+    try {
+      instance.scrollToOffset(offset, scrollOptions);
+      const el = scrollRef.current;
+      if (el !== null && el.isConnected && isSync) {
+        viewportRef.current?.recordProgrammaticWrite();
+        instance.scrollOffset = el.scrollTop;
+      }
+    } finally {
+      releaseHold?.();
+    }
+  }, [scrollRef, syncContentHeight, virtualizerRef]);
+
+  const scrollToIndex = useCallback((
+    index: number,
+    scrollOptions?: { align?: 'start' | 'center' | 'end' | 'auto'; behavior?: ScrollBehavior },
+  ) => {
+    const instance = virtualizerRef.current;
+    if (instance === null) return;
+    // Sync content height BEFORE getOffsetForIndex clamps against scrollHeight.
+    syncContentHeight(instance);
+    const isSync = scrollOptions?.behavior !== 'smooth';
+    const releaseHold = isSync ? viewportRef.current?.holdProgrammaticScroll() : undefined;
+    try {
+      instance.scrollToIndex(index, scrollOptions);
+      const el = scrollRef.current;
+      if (el !== null && el.isConnected && isSync) {
+        viewportRef.current?.recordProgrammaticWrite();
+        instance.scrollOffset = el.scrollTop;
+      }
+    } finally {
+      releaseHold?.();
+    }
+  }, [scrollRef, syncContentHeight, virtualizerRef]);
+
+  const landAtEnd = useCallback(() => {
+    const instance = virtualizerRef.current;
+    const el = scrollRef.current;
+    viewportRef.current?.navigate({ releasesFollow: false });
+    followStore.dispatch(visitKeyRef.current, { type: 'followEnd' });
+    if (instance === null) return;
+    const releaseHold = viewportRef.current?.holdProgrammaticScroll();
+    try {
+      syncContentHeight(instance);
+      if (el !== null && el.isConnected && el.clientHeight > 0) {
+        const target = Math.max(0, el.scrollHeight - el.clientHeight);
+        el.scrollTop = target;
+        viewportRef.current?.recordProgrammaticWrite();
+        instance.scrollOffset = el.scrollTop;
+      }
+      instance.scrollToEnd();
+      reconcileMountedRows(instance);
+      syncContentHeight(instance);
+      if (el !== null && el.isConnected && el.clientHeight > 0) {
+        const settledTarget = Math.max(0, el.scrollHeight - el.clientHeight);
+        if (settledTarget > el.scrollTop + 0.5) {
+          el.scrollTop = settledTarget;
+        }
+        viewportRef.current?.recordProgrammaticWrite();
+        instance.scrollOffset = el.scrollTop;
+      }
+      lastTotalSizeRef.current = instance.getTotalSize();
+    } finally {
+      releaseHold?.();
+    }
+  }, [followStore, scrollRef, syncContentHeight, virtualizerRef]);
+
+  const stickController = useMemo<TranscriptStickController>(() => ({
+    isFollowing,
+    stop: releaseFollow,
+    landAtEnd,
+  }), [isFollowing, releaseFollow, landAtEnd]);
+
+  // Attach the sole TimelineViewport bus + transcript anchoring once per mounted
+  // scroll container. Both follow state transitions and TA-F01 prose anchoring
+  // listen to this single bus.
+  useLayoutEffect(() => {
+    const el = scrollElement;
+    const instance = virtualizerRef.current;
+    if (el === null || instance === null) {
+      viewportRef.current = null;
+      anchoringRef.current = null;
+      return;
+    }
+    const nextViewport = attachTimelineViewport(el);
+    viewportRef.current = nextViewport;
+
+    const unsubNav = nextViewport.subscribe((navigation: TimelineNavigation) => {
+      if (!visibleRef.current || callbacksRef.current.isResetPending()) return;
+      const current = followStore.read(visitKeyRef.current);
+      const next = applyNavigationToFollow(current, navigation, nextViewport.contentScrollsUp);
+      applyFollowTransition(next);
+    });
+
+    const unsubResize = nextViewport.subscribeResize((resize) => {
+      if (!visibleRef.current || callbacksRef.current.isResetPending()) return;
+      if (resize.movedManually) {
+        const current = followStore.read(visitKeyRef.current);
+        applyFollowTransition(transitionTimelineFollow(current, { type: 'navigated' }));
+        return;
+      }
+      if (
+        isFollowing() &&
+        resize.nextHeight < resize.prevHeight &&
+        resize.scrollHeight - resize.nextHeight - resize.scrollTop > 0.5
+      ) {
+        landAtEnd();
+      }
+    });
+
+    const anchoring = installTranscriptAnchoring(instance, stickController, {
+      viewport: nextViewport,
+      isEnabled: () => visibleRef.current && !callbacksRef.current.isResetPending(),
+    });
+    anchoringRef.current = anchoring;
+
+    return () => {
+      anchoring.dispose();
+      if (anchoringRef.current === anchoring) anchoringRef.current = null;
+      unsubResize();
+      unsubNav();
+      nextViewport.dispose();
+      if (viewportRef.current === nextViewport) viewportRef.current = null;
+    };
+  }, [
+    scrollElement,
+    loaded,
+    loadError,
+    virtualizerRef,
+    visibleRef,
+    followStore,
+    applyFollowTransition,
+    isFollowing,
+    landAtEnd,
+    stickController,
+  ]);
+
+  const handleVirtualizerChange = useCallback((instance: TranscriptVirtualizer) => {
+    const nextTotalSize = syncContentHeight(instance);
+    // A hidden (display:none) box reports scrollTop 0, and a pending transcript
+    // reset has not restored the pre-reset anchor yet: sync height only.
+    if (!visibleRef.current || callbacksRef.current.isResetPending()) {
+      return;
+    }
+    const prevTotalSize = lastTotalSizeRef.current;
+    lastTotalSizeRef.current = nextTotalSize;
+
+    // Apply any pending TA-F01 same-row prose inset shift synchronously now that
+    // itemSizeCache and contentRef.style.height are updated (never nested in
+    // shouldAdjustScrollPositionOnItemSizeChange).
+    anchoringRef.current?.compensateProseAnchor();
+
+    const following = isFollowing();
+    const el = scrollRef.current;
+    if (
+      following &&
+      nextTotalSize > prevTotalSize &&
+      initialScrollDoneRef.current &&
+      !callbacksRef.current.isOlderOwningPrepend() &&
+      !callbacksRef.current.isNavRestorePending() &&
+      !callbacksRef.current.isRekeyedFoldActive() &&
+      el !== null &&
+      el.isConnected &&
+      el.clientHeight > 0 &&
+      el.scrollHeight - el.clientHeight - el.scrollTop > 0.5
+    ) {
+      const releaseHold = viewportRef.current?.holdProgrammaticScroll();
+      try {
+        const target = Math.max(0, el.scrollHeight - el.clientHeight);
+        el.scrollTop = target;
+        viewportRef.current?.recordProgrammaticWrite();
+        instance.scrollOffset = el.scrollTop;
+      } finally {
+        releaseHold?.();
+      }
+    }
+
+    if (el !== null && el.isConnected && el.clientHeight > 0) {
+      callbacksRef.current.onAnchorChanged(instance, following);
+    }
+  }, [isFollowing, scrollRef, syncContentHeight, visibleRef]);
+
+  // Keep bottom pinned synchronously when Slice 1's floating composer seat or
+  // tail slot grows paddingEnd while following. Shrinking paddingEnd is handled
+  // safely by the viewport bus's clamp detection without releasing follow.
+  const prevSeatPaddingEndRef = useRef(seatPaddingEnd);
+  useLayoutEffect(() => {
+    const prev = prevSeatPaddingEndRef.current;
+    prevSeatPaddingEndRef.current = seatPaddingEnd;
+    if (seatPaddingEnd <= prev) return;
+    if (
+      !visible ||
+      !initialScrollDoneRef.current ||
+      callbacksRef.current.isOlderOwningPrepend() ||
+      callbacksRef.current.isNavRestorePending() ||
+      callbacksRef.current.isRekeyedFoldActive() ||
+      !isFollowing()
+    ) {
+      return;
+    }
+    const el = scrollRef.current;
+    const instance = virtualizerRef.current;
+    if (el === null || instance === null || !el.isConnected || el.clientHeight <= 0) return;
+    syncContentHeight(instance);
+    const target = Math.max(0, el.scrollHeight - el.clientHeight);
+    if (target - el.scrollTop <= 0.5) return;
+    const releaseHold = viewportRef.current?.holdProgrammaticScroll();
+    try {
+      el.scrollTop = target;
+      viewportRef.current?.recordProgrammaticWrite();
+      instance.scrollOffset = el.scrollTop;
+      lastTotalSizeRef.current = instance.getTotalSize();
+    } finally {
+      releaseHold?.();
+    }
+  }, [seatPaddingEnd, visible, isFollowing, scrollRef, syncContentHeight, virtualizerRef]);
+
+  const scrollOps = useMemo<TimelineScrollOps>(() => ({
+    syncContentHeight,
+    scrollToOffset,
+    scrollToIndex,
+  }), [syncContentHeight, scrollToOffset, scrollToIndex]);
+
+  return useMemo(() => ({
+    follow,
+    isFollowing,
+    viewportRef,
+    scrollOps,
+    syncContentHeight,
+    holdProgrammaticScroll,
+    recordProgrammaticWrite,
+    scrollToFn,
+    handleVirtualizerChange,
+    scrollToOffset,
+    scrollToIndex,
+    landAtEnd,
+    releaseFollow,
+    initialScrollDoneRef,
+    onScrollElementChanged,
+  }), [
+    follow,
+    isFollowing,
+    scrollOps,
+    syncContentHeight,
+    holdProgrammaticScroll,
+    recordProgrammaticWrite,
+    scrollToFn,
+    handleVirtualizerChange,
+    scrollToOffset,
+    scrollToIndex,
+    landAtEnd,
+    releaseFollow,
+    onScrollElementChanged,
+  ]);
+}

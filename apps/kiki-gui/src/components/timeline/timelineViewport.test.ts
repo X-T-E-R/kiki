@@ -1,0 +1,385 @@
+// @vitest-environment jsdom
+
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Virtualizer } from '@tanstack/react-virtual';
+
+import {
+  applyNavigationToFollow,
+  attachTimelineViewport,
+  FOLLOWING,
+  initialTimelineFollow,
+  isTimelineScrollTarget,
+  TIMELINE_BOTTOM_LANDING_PX,
+  TIMELINE_END_BAND_PX,
+  transitionTimelineFollow,
+  type TimelineFollow,
+  type TimelineNavigation,
+} from './timelineViewport';
+import { installTranscriptAnchoring, type TranscriptStickController } from '../transcriptVirtualizer';
+
+describe('TimelineFollow 2-state FSM reducer', () => {
+  it('starts in following or released { atEnd: false }', () => {
+    expect(initialTimelineFollow(true)).toEqual({ mode: 'following' });
+    expect(initialTimelineFollow(false)).toEqual({ mode: 'released', atEnd: false });
+  });
+
+  it('never drops following on leftEnd or re-arms from released { atEnd: true } before leaving end band', () => {
+    // Transient leftEnd during streaming while following is a no-op.
+    expect(transitionTimelineFollow(FOLLOWING, { type: 'leftEnd' })).toBe(FOLLOWING);
+
+    // Upward intent releases while still inside end band (`atEnd: true`).
+    const releasedNearEnd = transitionTimelineFollow(FOLLOWING, { type: 'navigated' });
+    expect(releasedNearEnd).toEqual({ mode: 'released', atEnd: true });
+
+    // Staying in the end band MUST NOT re-arm follow on `reachedEnd`.
+    expect(transitionTimelineFollow(releasedNearEnd, { type: 'reachedEnd' })).toBe(releasedNearEnd);
+
+    // Leaving the end band transitions to `{ mode: 'released', atEnd: false }`.
+    const releasedAway = transitionTimelineFollow(releasedNearEnd, { type: 'leftEnd' });
+    expect(releasedAway).toEqual({ mode: 'released', atEnd: false });
+
+    // Genuine return to bottom after leaving end band re-arms `following`.
+    expect(transitionTimelineFollow(releasedAway, { type: 'reachedEnd' })).toBe(FOLLOWING);
+
+    // Explicit Latest (`followEnd`) always re-arms regardless of `atEnd`.
+    expect(transitionTimelineFollow(releasedNearEnd, { type: 'followEnd' })).toBe(FOLLOWING);
+    expect(transitionTimelineFollow(releasedAway, { type: 'followEnd' })).toBe(FOLLOWING);
+  });
+
+  it('distinguishes 80px end band from <=2px bottom landing and ignores growth/clamp/resize/programmatic scroll', () => {
+    const canScroll = () => true;
+    const baseScroll = {
+      source: 'scroll' as const,
+      direction: 'none' as const,
+      top: 1000,
+      prevTop: 1000,
+      scrollHeight: 1600,
+      clientHeight: 600,
+      distanceFromEnd: 0,
+      programmatic: false,
+      clamped: false,
+      contentGrew: false,
+      viewportResized: false,
+    };
+
+    // Content growth pushing distanceFromEnd > 80px while following never releases.
+    expect(
+      applyNavigationToFollow(
+        FOLLOWING,
+        { ...baseScroll, distanceFromEnd: 240, scrollHeight: 1840, contentGrew: true },
+        canScroll,
+      ),
+    ).toBe(FOLLOWING);
+
+    // Layout clamp decreasing scrollTop while following never releases.
+    expect(
+      applyNavigationToFollow(
+        FOLLOWING,
+        { ...baseScroll, direction: 'up', top: 800, prevTop: 1000, scrollHeight: 1400, distanceFromEnd: 0, clamped: true },
+        canScroll,
+      ),
+    ).toBe(FOLLOWING);
+
+    // Viewport resize while following never releases.
+    expect(
+      applyNavigationToFollow(
+        FOLLOWING,
+        { ...baseScroll, distanceFromEnd: 120, clientHeight: 480, viewportResized: true },
+        canScroll,
+      ),
+    ).toBe(FOLLOWING);
+
+    // Programmatic restore landing at distanceFromEnd = 0 while released never re-arms.
+    const releasedAway: TimelineFollow = { mode: 'released', atEnd: false };
+    expect(
+      applyNavigationToFollow(
+        releasedAway,
+        { ...baseScroll, direction: 'down', top: 1000, prevTop: 400, distanceFromEnd: 0, programmatic: true },
+        canScroll,
+      ),
+    ).toBe(releasedAway);
+
+    // Scrolling down into the 80px end band (e.g. 40px from end) does NOT re-arm;
+    // landing within <=2px does.
+    expect(
+      applyNavigationToFollow(
+        releasedAway,
+        { ...baseScroll, direction: 'down', top: 960, prevTop: 400, distanceFromEnd: 40 },
+        canScroll,
+      ),
+    ).toBe(releasedAway);
+    expect(
+      applyNavigationToFollow(
+        releasedAway,
+        { ...baseScroll, direction: 'down', top: 998.5, prevTop: 960, distanceFromEnd: 1.5 },
+        canScroll,
+      ),
+    ).toBe(FOLLOWING);
+    expect(TIMELINE_END_BAND_PX).toBe(80);
+    expect(TIMELINE_BOTTOM_LANDING_PX).toBe(2);
+  });
+});
+
+describe('attachTimelineViewport single DOM input bus', () => {
+  const cleanups: (() => void)[] = [];
+  afterEach(() => {
+    for (const cleanup of cleanups.splice(0)) cleanup();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  function makeScroller(initial: { scrollHeight: number; clientHeight: number; scrollTop: number; clientWidth?: number }) {
+    const scroll = document.createElement('div');
+    document.body.append(scroll);
+    let height = initial.scrollHeight;
+    let clientH = initial.clientHeight;
+    const clientW = initial.clientWidth ?? 760;
+    let top = initial.scrollTop;
+    let dprOffset = 0;
+
+    Object.defineProperties(scroll, {
+      scrollHeight: { get: () => height, configurable: true },
+      clientHeight: { get: () => clientH, configurable: true },
+      clientWidth: { get: () => clientW, configurable: true },
+      scrollTop: {
+        get: () => top,
+        set: (value: number) => {
+          const max = Math.max(0, height - clientH);
+          top = Math.max(0, Math.min(value + dprOffset, max));
+        },
+        configurable: true,
+      },
+    });
+
+    const viewport = attachTimelineViewport(scroll);
+    const events: TimelineNavigation[] = [];
+    viewport.subscribe((nav) => events.push(nav));
+    cleanups.push(() => { viewport.dispose(); scroll.remove(); });
+
+    return {
+      scroll,
+      viewport,
+      events,
+      setScrollHeight: (next: number) => { height = next; },
+      setClientHeight: (next: number) => { clientH = next; },
+      setRawScrollTop: (next: number) => { top = next; },
+      setDprOffset: (offset: number) => { dprOffset = offset; },
+    };
+  }
+
+  it('captures actual post-write scrollTop for fractional-DPR safety without false follow escape', () => {
+    const t = makeScroller({ scrollHeight: 1441, clientHeight: 600, scrollTop: 841 });
+    let follow: TimelineFollow = FOLLOWING;
+    t.viewport.subscribe((nav) => {
+      follow = applyNavigationToFollow(follow, nav, t.viewport.contentScrollsUp);
+    });
+
+    // Simulate fractional DPR rounding: ask for 841, browser lands at 840.909.
+    t.setDprOffset(-0.091);
+    const release = t.viewport.holdProgrammaticScroll();
+    t.scroll.scrollTop = 841;
+    t.viewport.recordProgrammaticWrite();
+    release();
+    expect(t.scroll.scrollTop).toBeCloseTo(840.909, 3);
+
+    // Subsequent async native scroll event arrives at actual reached 840.909.
+    t.scroll.dispatchEvent(new Event('scroll'));
+    expect(t.events.at(-1)).toMatchObject({ source: 'scroll', programmatic: true });
+    expect(follow).toBe(FOLLOWING);
+  });
+
+  it('ref-counts holdProgrammaticScroll idempotently across overlapping holds', () => {
+    const t = makeScroller({ scrollHeight: 2000, clientHeight: 600, scrollTop: 1400 });
+    const releaseA = t.viewport.holdProgrammaticScroll();
+    const releaseB = t.viewport.holdProgrammaticScroll();
+    expect(t.viewport.isProgrammaticScrollActive()).toBe(true);
+
+    // Double-releasing A must not release B's hold.
+    releaseA();
+    releaseA();
+    expect(t.viewport.isProgrammaticScrollActive()).toBe(true);
+
+    t.scroll.scrollTop = 500;
+    t.scroll.dispatchEvent(new Event('scroll'));
+    expect(t.events.at(-1)).toMatchObject({ source: 'scroll', programmatic: true });
+
+    releaseB();
+    expect(t.viewport.isProgrammaticScrollActive()).toBe(false);
+  });
+
+  it('ignores horizontal wheel, zoom wheel, editable/consumed keys, and nested scrollers', () => {
+    const t = makeScroller({ scrollHeight: 2000, clientHeight: 600, scrollTop: 1400 });
+
+    // Horizontal wheel & pinch-zoom wheel.
+    t.scroll.dispatchEvent(new WheelEvent('wheel', { deltaX: 120, deltaY: 0, bubbles: true }));
+    t.scroll.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, ctrlKey: true, bubbles: true }));
+    t.scroll.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, metaKey: true, bubbles: true }));
+    expect(t.events).toEqual([]);
+
+    // Editable input & defaultPrevented key.
+    const input = document.createElement('textarea');
+    t.scroll.append(input);
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'PageUp', bubbles: true }));
+    const prevented = new KeyboardEvent('keydown', { key: 'PageUp', bubbles: true, cancelable: true });
+    prevented.preventDefault();
+    t.scroll.dispatchEvent(prevented);
+    expect(t.events).toEqual([]);
+
+    // Nested scroller with room to scroll up consumes wheel & key gestures.
+    const nested = document.createElement('div');
+    nested.style.overflowY = 'auto';
+    Object.defineProperties(nested, {
+      scrollHeight: { value: 400, configurable: true },
+      clientHeight: { value: 100, configurable: true },
+      scrollTop: { value: 50, configurable: true, writable: true },
+    });
+    const inner = document.createElement('pre');
+    nested.append(inner);
+    t.scroll.append(nested);
+
+    expect(isTimelineScrollTarget(inner, t.scroll, -120)).toBe(false);
+    inner.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true }));
+    inner.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }));
+    expect(t.events).toEqual([]);
+
+    // Once nested scroller reaches its top boundary (and lacks overscroll-behavior: contain),
+    // upward wheel chains to the timeline.
+    nested.scrollTop = 0;
+    expect(isTimelineScrollTarget(inner, t.scroll, -120)).toBe(true);
+    inner.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true }));
+    expect(t.events).toEqual([{ source: 'wheel', direction: 'up' }]);
+
+    // overscroll-behavior-y: contain still keeps the gesture inside the nested scroller.
+    nested.style.overscrollBehaviorY = 'contain';
+    expect(isTimelineScrollTarget(inner, t.scroll, -120)).toBe(false);
+  });
+
+  it('never samples hidden zero-height pane geometry into scroll baselines or releases follow', () => {
+    const t = makeScroller({ scrollHeight: 2000, clientHeight: 600, scrollTop: 1400 });
+    let follow: TimelineFollow = FOLLOWING;
+    t.viewport.subscribe((nav) => {
+      follow = applyNavigationToFollow(follow, nav, t.viewport.contentScrollsUp);
+    });
+
+    // Hide pane: browser reports clientHeight 0 and scrollTop 0.
+    t.setClientHeight(0);
+    t.setRawScrollTop(0);
+    t.scroll.dispatchEvent(new Event('scroll'));
+    expect(t.events).toEqual([]);
+    expect(follow).toBe(FOLLOWING);
+  });
+
+  it('preserves follow across viewport growth clamp (closing keyboard or shrinking composer)', () => {
+    const observers: (() => void)[] = [];
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(cb: () => void) { observers.push(cb); }
+      observe() {}
+      disconnect() {}
+    });
+
+    const t = makeScroller({ scrollHeight: 4000, clientHeight: 450, scrollTop: 3550 });
+    let follow: TimelineFollow = FOLLOWING;
+    const resizes: { movedManually: boolean; clamped: boolean }[] = [];
+    t.viewport.subscribe((nav) => {
+      follow = applyNavigationToFollow(follow, nav, t.viewport.contentScrollsUp);
+    });
+    t.viewport.subscribeResize((r) => {
+      resizes.push({ movedManually: r.movedManually, clamped: r.clamped });
+      if (r.movedManually) follow = transitionTimelineFollow(follow, { type: 'navigated' });
+    });
+
+    // Viewport grows 450 -> 800; browser clamps scrollTop 3550 -> 3200.
+    t.setClientHeight(800);
+    t.setRawScrollTop(3200);
+    for (const cb of observers) cb();
+    t.scroll.dispatchEvent(new Event('scroll'));
+
+    expect(resizes).toEqual([{ movedManually: false, clamped: true }]);
+    expect(follow).toBe(FOLLOWING);
+  });
+
+  it('keeps detached near-end TA-F01 prose anchor intact when image arrives right after wheel-up', () => {
+    const scroll = document.createElement('div');
+    const row = document.createElement('div');
+    row.dataset['index'] = '0';
+    row.innerHTML = '<div class="kiki-md"><p>Detached near-end prose</p></div>';
+    scroll.append(row);
+    document.body.append(scroll);
+
+    // At bottom initially: scrollHeight 4000, clientHeight 500 -> max 3500.
+    let scrollHeight = 4000;
+    let scrollTop = 3500;
+    Object.defineProperties(scroll, {
+      clientHeight: { value: 500, configurable: true },
+      scrollHeight: { get: () => scrollHeight, configurable: true },
+      scrollTop: {
+        get: () => scrollTop,
+        set: (value: number) => {
+          scrollTop = Math.max(0, Math.min(value, scrollHeight - 500));
+        },
+        configurable: true,
+      },
+    });
+    const rect = (top: number, height: number) => ({
+      x: 0, y: top, top, bottom: top + height, left: 0, right: 760, width: 760, height, toJSON: () => ({}),
+    });
+    let inset = 150;
+    vi.spyOn(scroll, 'getBoundingClientRect').mockImplementation(() => rect(0, 500));
+    vi.spyOn(row, 'getBoundingClientRect').mockImplementation(() => rect(3360 - scrollTop, 2000));
+    vi.spyOn(row.querySelector('p')!, 'getBoundingClientRect').mockImplementation(() => rect(3360 + inset - scrollTop, 60));
+
+    const viewport = attachTimelineViewport(scroll);
+    let follow: TimelineFollow = FOLLOWING;
+    viewport.subscribe((nav) => {
+      const next = applyNavigationToFollow(follow, nav, viewport.contentScrollsUp);
+      const wasFollowing = follow.mode === 'following';
+      follow = next;
+      if (wasFollowing && follow.mode === 'released') viewport.followReleased();
+    });
+
+    const instance = new Virtualizer<HTMLDivElement, HTMLDivElement>({
+      count: 1,
+      paddingStart: 3360,
+      getScrollElement: () => scroll,
+      estimateSize: () => 2000,
+      getItemKey: () => 'r0',
+      scrollToFn: () => {},
+      observeElementRect: () => {},
+      observeElementOffset: () => {},
+      onChange: () => { anchoring.compensateProseAnchor(); },
+    });
+    instance.scrollElement = scroll;
+    instance.scrollOffset = scrollTop;
+    instance.elementsCache.set('r0', row);
+    instance.itemSizeCache.set('r0', 2000);
+    instance.getTotalSize();
+
+    const stick: TranscriptStickController = {
+      isFollowing: () => follow.mode === 'following',
+      stop: () => { follow = transitionTimelineFollow(follow, { type: 'navigated' }); },
+      landAtEnd: () => { follow = FOLLOWING; },
+    };
+    const anchoring = installTranscriptAnchoring(instance, stick, { viewport });
+    cleanups.push(() => { anchoring.dispose(); viewport.dispose(); scroll.remove(); });
+
+    // User wheels up 30px (still inside 80px end band -> released { atEnd: true }).
+    scroll.dispatchEvent(new WheelEvent('wheel', { deltaY: -30, bubbles: true }));
+    expect(follow).toEqual({ mode: 'released', atEnd: true });
+    scrollTop = 3470;
+    instance.scrollOffset = 3470;
+    scroll.dispatchEvent(new Event('scroll'));
+
+    const beforeParagraphTop = row.querySelector('p')!.getBoundingClientRect().top;
+
+    // Image loads immediately (0ms after scroll input!) adding +440px above paragraph.
+    scrollHeight = 4440;
+    inset = 590;
+    instance.resizeItem(0, 2440);
+
+    const afterParagraphTop = row.querySelector('p')!.getBoundingClientRect().top;
+    expect(Math.abs(afterParagraphTop - beforeParagraphTop)).toBeLessThanOrEqual(2);
+    expect(scrollTop).toBe(3910);
+    // Must stay released (never re-arm follow from programmatic TA-F01 compensation).
+    expect(follow).toEqual({ mode: 'released', atEnd: true });
+  });
+});

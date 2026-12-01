@@ -1,0 +1,549 @@
+/**
+ * Single DOM viewport input bus and 2-state follow FSM for the transcript.
+ *
+ * Adapted from T3 Code's `timelineViewport.ts` (MIT) and Pi Desktop's
+ * `useTranscriptScroll.ts` post-write `scrollTop` capture (MIT).
+ *
+ * Invariants:
+ * - One set of DOM listeners + one viewport ResizeObserver per scroll node.
+ * - Real upward user input releases follow synchronously; horizontal/zoom wheel,
+ *   editable/consumed keys, and gestures consumed by nested scrollers are ignored.
+ * - Programmatic writes, content growth, viewport resizes, and layout clamps
+ *   NEVER release or re-arm follow.
+ * - Follow re-arms ONLY via explicit `followEnd` (Latest command) or a genuine
+ *   downward reader scroll landing within `TIMELINE_BOTTOM_LANDING_PX` after
+ *   first leaving the `TIMELINE_END_BAND_PX` end band.
+ * - Hidden/unlaid-out boxes (`clientHeight === 0`) are never sampled into
+ *   observed geometry or saved scroll baselines.
+ */
+
+export const TIMELINE_END_BAND_PX = 80;
+export const TIMELINE_BOTTOM_LANDING_PX = 2;
+
+export type TimelineScrollDirection = 'up' | 'down';
+
+export interface TimelineScrollNavigation {
+  readonly source: 'scroll';
+  readonly direction: TimelineScrollDirection | 'none';
+  readonly top: number;
+  readonly prevTop: number;
+  readonly scrollHeight: number;
+  readonly clientHeight: number;
+  readonly distanceFromEnd: number;
+  readonly programmatic: boolean;
+  readonly clamped: boolean;
+  readonly contentGrew: boolean;
+  readonly viewportResized: boolean;
+}
+
+export type TimelineNavigation =
+  | { readonly source: 'wheel'; readonly direction: TimelineScrollDirection }
+  | { readonly source: 'touch'; readonly direction: TimelineScrollDirection }
+  | { readonly source: 'pointer'; readonly direction: TimelineScrollDirection; readonly onScrollbar: boolean }
+  | { readonly source: 'key'; readonly key: string; readonly direction: TimelineScrollDirection }
+  | TimelineScrollNavigation
+  | { readonly source: 'command'; readonly releasesFollow: boolean };
+
+export interface TimelineViewportResize {
+  readonly prevHeight: number;
+  readonly nextHeight: number;
+  readonly scrollTop: number;
+  readonly scrollHeight: number;
+  readonly movedManually: boolean;
+  readonly clamped: boolean;
+}
+
+export interface TimelineViewport {
+  readonly scrollNode: HTMLElement;
+  /** Subscribe to every normalized navigation event on this scroll container. */
+  subscribe(listener: (navigation: TimelineNavigation) => void): () => void;
+  /** Subscribe to viewport height changes observed on this scroll container. */
+  subscribeResize(listener: (resize: TimelineViewportResize) => void): () => void;
+  /** Emit a programmatic UI command (locate, disclosure, Latest jump). */
+  navigate(options: { readonly releasesFollow: boolean }): void;
+  /**
+   * Ref-counted idempotent hold marking our own programmatic scrolling so
+   * resulting `scroll` events are never misclassified as user movement.
+   */
+  holdProgrammaticScroll(): () => void;
+  /**
+   * Capture actual post-write `scrollNode.scrollTop` and geometry.
+   * Under fractional DPR, browsers may land a fraction of a pixel away from
+   * the requested offset; recording the actual reached value ensures the
+   * subsequent async `scroll` event matches it.
+   */
+  recordProgrammaticWrite(): void;
+  /** True while one or more programmatic scroll holds are active. */
+  isProgrammaticScrollActive(): boolean;
+  /** True when the scroll box currently has scrollable content overflowing the viewport. */
+  readonly contentScrollsUp: () => boolean;
+  /** Broadcast that follow mode just transitioned from `following` to `released`. */
+  followReleased(): void;
+  onFollowReleased(listener: () => void): () => void;
+  dispose(): void;
+}
+
+/**
+ * Pure 2-state follow machine.
+ * - `following`: viewport tracks the live end.
+ * - `released`: reader owns the viewport; `atEnd` remembers whether the reader
+ *   released while still inside the 80px end band so staying there never
+ *   accidentally re-arms follow before genuinely leaving and returning.
+ */
+export type TimelineFollow =
+  | { readonly mode: 'following' }
+  | { readonly mode: 'released'; readonly atEnd: boolean };
+
+export type TimelineFollowEvent =
+  | { readonly type: 'navigated' }
+  | { readonly type: 'followEnd' }
+  | { readonly type: 'reachedEnd' }
+  | { readonly type: 'leftEnd' };
+
+export const FOLLOWING: TimelineFollow = { mode: 'following' };
+
+export function initialTimelineFollow(followEnd: boolean): TimelineFollow {
+  return followEnd ? FOLLOWING : { mode: 'released', atEnd: false };
+}
+
+export function transitionTimelineFollow(
+  state: TimelineFollow,
+  event: TimelineFollowEvent,
+): TimelineFollow {
+  switch (event.type) {
+    case 'navigated':
+      return state.mode === 'released' ? state : { mode: 'released', atEnd: true };
+    case 'followEnd':
+      return FOLLOWING;
+    case 'reachedEnd':
+      return state.mode === 'released' && !state.atEnd ? FOLLOWING : state;
+    case 'leftEnd':
+      return state.mode === 'released' && state.atEnd ? { mode: 'released', atEnd: false } : state;
+  }
+}
+
+/**
+ * Pure reducer step mapping a normalized `TimelineNavigation` event onto the
+ * 2-state `TimelineFollow` machine.
+ */
+export function applyNavigationToFollow(
+  state: TimelineFollow,
+  navigation: TimelineNavigation,
+  contentScrollsUp: () => boolean,
+): TimelineFollow {
+  switch (navigation.source) {
+    case 'wheel':
+    case 'touch':
+    case 'key':
+      return navigation.direction === 'up' && contentScrollsUp()
+        ? transitionTimelineFollow(state, { type: 'navigated' })
+        : state;
+    case 'pointer':
+      return navigation.onScrollbar && navigation.direction === 'up' && contentScrollsUp()
+        ? transitionTimelineFollow(state, { type: 'navigated' })
+        : state;
+    case 'command':
+      return navigation.releasesFollow
+        ? transitionTimelineFollow(state, { type: 'navigated' })
+        : state;
+    case 'scroll': {
+      if (
+        navigation.programmatic ||
+        navigation.clamped ||
+        navigation.contentGrew ||
+        navigation.viewportResized
+      ) {
+        return state;
+      }
+      if (navigation.direction === 'up' && navigation.distanceFromEnd > TIMELINE_BOTTOM_LANDING_PX) {
+        let next = transitionTimelineFollow(state, { type: 'navigated' });
+        if (navigation.distanceFromEnd > TIMELINE_END_BAND_PX) {
+          next = transitionTimelineFollow(next, { type: 'leftEnd' });
+        }
+        return next;
+      }
+      if (navigation.distanceFromEnd > TIMELINE_END_BAND_PX) {
+        return transitionTimelineFollow(state, { type: 'leftEnd' });
+      }
+      if (navigation.direction === 'down' && navigation.distanceFromEnd <= TIMELINE_BOTTOM_LANDING_PX) {
+        return transitionTimelineFollow(state, { type: 'reachedEnd' });
+      }
+      return state;
+    }
+  }
+}
+
+const UP_KEYS: ReadonlySet<string> = new Set(['ArrowUp', 'PageUp', 'Home']);
+const DOWN_KEYS: ReadonlySet<string> = new Set(['ArrowDown', 'PageDown', 'End']);
+const EDITABLE_SELECTOR = 'input, textarea, select, [contenteditable="true"], [contenteditable=""], [role="textbox"]';
+const INTERACTIVE_SPACE_SELECTOR = 'button, a, summary, [role="button"], [role="checkbox"], [role="switch"], [role="menuitem"]';
+
+export function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return target.isContentEditable || target.closest(EDITABLE_SELECTOR) !== null;
+}
+
+/**
+ * Returns true when a vertical gesture targeting `target` belongs to `timeline`
+ * rather than a nested scrollable descendant (code block, table, expanded dock).
+ */
+export function isTimelineScrollTarget(
+  target: EventTarget | null,
+  timeline: HTMLElement,
+  deltaY: number,
+): boolean {
+  if (!(target instanceof Element) || !timeline.contains(target) || deltaY === 0) return false;
+  const view = timeline.ownerDocument.defaultView;
+  if (view === null || typeof view.getComputedStyle !== 'function') return true;
+  for (
+    let element: Element | null = target;
+    element !== null && element !== timeline;
+    element = element.parentElement
+  ) {
+    const style = view.getComputedStyle(element);
+    if (style.overflowY !== 'auto' && style.overflowY !== 'scroll') continue;
+    const maxScroll = element.scrollHeight - element.clientHeight;
+    if (maxScroll <= 1) {
+      if (style.overscrollBehaviorY === 'contain' || style.overscrollBehaviorY === 'none') {
+        return false;
+      }
+      continue;
+    }
+    const canScroll = deltaY < 0
+      ? element.scrollTop > 0.5
+      : element.scrollTop < maxScroll - 0.5;
+    if (
+      canScroll ||
+      style.overscrollBehaviorY === 'contain' ||
+      style.overscrollBehaviorY === 'none'
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isJsdomEnvironment(scrollNode: HTMLElement): boolean {
+  const ua = scrollNode.ownerDocument.defaultView?.navigator?.userAgent
+    ?? (typeof navigator !== 'undefined' ? navigator.userAgent : '');
+  return /jsdom/i.test(ua);
+}
+
+/**
+ * Attach the single viewport input bus and viewport ResizeObserver to a
+ * mounted transcript scroll container.
+ */
+export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewport {
+  const listeners = new Set<(navigation: TimelineNavigation) => void>();
+  const resizeListeners = new Set<(resize: TimelineViewportResize) => void>();
+  const followReleasedListeners = new Set<() => void>();
+
+  const hasNativeRo =
+    typeof ResizeObserver === 'function' && !isJsdomEnvironment(scrollNode);
+
+  let disposed = false;
+  let programmaticHolds = 0;
+  let lastProgrammaticTop: number | null = null;
+  let lastObservedTop = hasNativeRo ? 0 : scrollNode.scrollTop;
+  let lastObservedHeight = hasNativeRo ? 0 : scrollNode.scrollHeight;
+  let lastObservedClientHeight = hasNativeRo ? 0 : scrollNode.clientHeight;
+  let hasObservedGeometry = !hasNativeRo && scrollNode.clientHeight > 0;
+  let viewportHeight = hasNativeRo ? 0 : scrollNode.clientHeight;
+
+  let lastTouchY: number | undefined;
+  let lastPointerY: number | undefined;
+
+  const emit = (navigation: TimelineNavigation) => {
+    if (disposed) return;
+    for (const listener of listeners) listener(navigation);
+  };
+
+  const sampleActualGeometry = (markProgrammatic: boolean) => {
+    if (!scrollNode.isConnected) return;
+    const clientHeight = scrollNode.clientHeight;
+    if (clientHeight <= 0) return;
+    const actualTop = scrollNode.scrollTop;
+    const scrollHeight = scrollNode.scrollHeight;
+    if (markProgrammatic) {
+      lastProgrammaticTop = actualTop;
+    }
+    lastObservedTop = actualTop;
+    lastObservedHeight = scrollHeight;
+    lastObservedClientHeight = clientHeight;
+    hasObservedGeometry = true;
+    if (viewportHeight === 0) viewportHeight = clientHeight;
+  };
+
+  const contentScrollsUp = (): boolean => {
+    if (!scrollNode.isConnected || scrollNode.clientHeight <= 0) return false;
+    return scrollNode.scrollHeight - scrollNode.clientHeight > 1;
+  };
+
+  const handleWheel = (event: WheelEvent) => {
+    if (event.ctrlKey || event.metaKey || event.deltaY === 0) return;
+    if (!isTimelineScrollTarget(event.target, scrollNode, event.deltaY)) return;
+    emit({ source: 'wheel', direction: event.deltaY < 0 ? 'up' : 'down' });
+  };
+
+  const handleTouchStart = (event: TouchEvent) => {
+    lastTouchY = event.touches[0]?.clientY;
+  };
+
+  const handleTouchMove = (event: TouchEvent) => {
+    const nextY = event.touches[0]?.clientY;
+    if (lastTouchY !== undefined && nextY !== undefined && nextY !== lastTouchY) {
+      const direction: TimelineScrollDirection = nextY > lastTouchY ? 'up' : 'down';
+      const deltaY = direction === 'up' ? -1 : 1;
+      if (isTimelineScrollTarget(event.target, scrollNode, deltaY)) {
+        emit({ source: 'touch', direction });
+      }
+    }
+    lastTouchY = nextY;
+  };
+
+  const handleTouchEnd = () => {
+    lastTouchY = undefined;
+  };
+
+  const handlePointerDown = (event: PointerEvent) => {
+    const clientWidth = scrollNode.clientWidth;
+    const onScrollbar = clientWidth > 0
+      ? event.offsetX >= clientWidth - 20
+      : event.target === scrollNode;
+    lastPointerY = onScrollbar ? event.clientY : undefined;
+  };
+
+  const handlePointerMove = (event: PointerEvent) => {
+    if (lastPointerY === undefined || event.buttons === 0 || event.clientY === lastPointerY) return;
+    const direction: TimelineScrollDirection = event.clientY < lastPointerY ? 'up' : 'down';
+    lastPointerY = event.clientY;
+    emit({ source: 'pointer', direction, onScrollbar: true });
+  };
+
+  const handlePointerUp = () => {
+    lastPointerY = undefined;
+  };
+
+  const handleKeyDown = (event: KeyboardEvent) => {
+    if (
+      event.defaultPrevented ||
+      event.isComposing ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey ||
+      isEditableTarget(event.target)
+    ) {
+      return;
+    }
+    let direction: TimelineScrollDirection | null = null;
+    if (UP_KEYS.has(event.key)) {
+      direction = 'up';
+    } else if (DOWN_KEYS.has(event.key)) {
+      direction = 'down';
+    } else if (
+      event.key === ' ' &&
+      !(event.target instanceof Element && event.target.closest(INTERACTIVE_SPACE_SELECTOR) !== null)
+    ) {
+      direction = 'down';
+    }
+    if (direction === null) return;
+    if (!isTimelineScrollTarget(event.target, scrollNode, direction === 'up' ? -1 : 1)) return;
+    emit({ source: 'key', key: event.key, direction });
+  };
+
+  const handleScroll = () => {
+    if (!scrollNode.isConnected) return;
+    const clientHeight = scrollNode.clientHeight;
+    // Never sample a hidden/collapsed scroll box (content-visibility/display:none reports 0).
+    if (clientHeight <= 0) return;
+    const top = scrollNode.scrollTop;
+    const scrollHeight = scrollNode.scrollHeight;
+    const maxScroll = Math.max(0, scrollHeight - clientHeight);
+    const distanceFromEnd = Math.max(0, maxScroll - top);
+
+    const prevTop = hasObservedGeometry ? lastObservedTop : top;
+    const prevHeight = hasObservedGeometry ? lastObservedHeight : scrollHeight;
+    const prevClientHeight = hasObservedGeometry ? lastObservedClientHeight : clientHeight;
+    const prevMax = Math.max(0, prevHeight - prevClientHeight);
+
+    const matchedProgrammaticWrite =
+      lastProgrammaticTop !== null && Math.abs(top - lastProgrammaticTop) <= 1;
+    const programmatic = programmaticHolds > 0 || matchedProgrammaticWrite;
+    if (programmaticHolds === 0 && lastProgrammaticTop !== null) {
+      lastProgrammaticTop = null;
+    }
+
+    const clamped =
+      hasObservedGeometry &&
+      maxScroll < prevMax - 0.5 &&
+      top < prevTop - 0.5 &&
+      top >= maxScroll - TIMELINE_BOTTOM_LANDING_PX;
+
+    const contentGrew =
+      hasObservedGeometry &&
+      scrollHeight > prevHeight + 0.5 &&
+      Math.abs(top - prevTop) <= 1;
+
+    const viewportResized =
+      hasObservedGeometry &&
+      Math.abs(clientHeight - prevClientHeight) > 0.5 &&
+      Math.abs(top - prevTop) <= 1;
+
+    const direction: TimelineScrollDirection | 'none' =
+      top < prevTop - 1
+        ? 'up'
+        : top > prevTop + 0.5
+          ? 'down'
+          : 'none';
+
+    lastObservedTop = top;
+    lastObservedHeight = scrollHeight;
+    lastObservedClientHeight = clientHeight;
+    hasObservedGeometry = true;
+    if (viewportHeight === 0) viewportHeight = clientHeight;
+
+    emit({
+      source: 'scroll',
+      direction,
+      top,
+      prevTop,
+      scrollHeight,
+      clientHeight,
+      distanceFromEnd,
+      programmatic,
+      clamped,
+      contentGrew,
+      viewportResized,
+    });
+  };
+
+  const viewportObserver = typeof ResizeObserver === 'undefined'
+    ? undefined
+    : new ResizeObserver((entries) => {
+      if (disposed || !scrollNode.isConnected) return;
+      const entryHeight = Array.isArray(entries) ? entries[0]?.contentRect?.height : undefined;
+      const nextHeight = (entryHeight !== undefined && entryHeight > 0 ? entryHeight : undefined)
+        ?? scrollNode.clientHeight;
+      if (nextHeight <= 0) return;
+      if (viewportHeight === 0) {
+        viewportHeight = nextHeight;
+        lastObservedClientHeight = nextHeight;
+        lastObservedTop = scrollNode.scrollTop;
+        lastObservedHeight = scrollNode.scrollHeight;
+        hasObservedGeometry = true;
+        return;
+      }
+      if (Math.abs(nextHeight - viewportHeight) <= 0.5) return;
+      const prevHeight = viewportHeight;
+      viewportHeight = nextHeight;
+
+      const currentTop = scrollNode.scrollTop;
+      const currentScrollHeight = scrollNode.scrollHeight;
+      const prevMax = Math.max(0, (hasObservedGeometry ? lastObservedHeight : currentScrollHeight) - prevHeight);
+      const nextMax = Math.max(0, currentScrollHeight - nextHeight);
+      const isProg =
+        programmaticHolds > 0 ||
+        (lastProgrammaticTop !== null && Math.abs(currentTop - lastProgrammaticTop) <= 1);
+      const clamped =
+        nextMax < prevMax - 0.5 &&
+        currentTop < lastObservedTop - 0.5 &&
+        currentTop >= nextMax - TIMELINE_BOTTOM_LANDING_PX;
+      const movedManually =
+        !isProg &&
+        !clamped &&
+        hasObservedGeometry &&
+        (
+          Math.abs(currentTop - lastObservedTop) > 1 ||
+          lastObservedHeight - prevHeight - lastObservedTop > TIMELINE_END_BAND_PX
+        );
+
+      const payload: TimelineViewportResize = {
+        prevHeight,
+        nextHeight,
+        scrollTop: currentTop,
+        scrollHeight: currentScrollHeight,
+        movedManually,
+        clamped,
+      };
+      for (const listener of resizeListeners) listener(payload);
+
+      // Re-sample actual geometry after resize listeners (e.g. shrink re-pin) settle.
+      if (scrollNode.isConnected && scrollNode.clientHeight > 0) {
+        lastObservedTop = scrollNode.scrollTop;
+        lastObservedHeight = scrollNode.scrollHeight;
+        lastObservedClientHeight = scrollNode.clientHeight;
+        hasObservedGeometry = true;
+      }
+    });
+
+  scrollNode.addEventListener('wheel', handleWheel, { passive: true });
+  scrollNode.addEventListener('touchstart', handleTouchStart, { passive: true });
+  scrollNode.addEventListener('touchmove', handleTouchMove, { passive: true });
+  scrollNode.addEventListener('touchend', handleTouchEnd, { passive: true });
+  scrollNode.addEventListener('touchcancel', handleTouchEnd, { passive: true });
+  scrollNode.addEventListener('pointerdown', handlePointerDown);
+  scrollNode.addEventListener('pointermove', handlePointerMove);
+  scrollNode.addEventListener('pointerup', handlePointerUp);
+  scrollNode.addEventListener('pointercancel', handlePointerUp);
+  scrollNode.addEventListener('keydown', handleKeyDown);
+  scrollNode.addEventListener('scroll', handleScroll, { passive: true });
+  viewportObserver?.observe(scrollNode);
+
+  return {
+    scrollNode,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    subscribeResize: (listener) => {
+      resizeListeners.add(listener);
+      return () => { resizeListeners.delete(listener); };
+    },
+    navigate: ({ releasesFollow }) => {
+      emit({ source: 'command', releasesFollow });
+    },
+    holdProgrammaticScroll: () => {
+      programmaticHolds += 1;
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        programmaticHolds = Math.max(0, programmaticHolds - 1);
+        sampleActualGeometry(true);
+      };
+    },
+    recordProgrammaticWrite: () => {
+      sampleActualGeometry(true);
+    },
+    isProgrammaticScrollActive: () => programmaticHolds > 0,
+    contentScrollsUp,
+    followReleased: () => {
+      if (disposed) return;
+      for (const listener of followReleasedListeners) listener();
+    },
+    onFollowReleased: (listener) => {
+      followReleasedListeners.add(listener);
+      return () => { followReleasedListeners.delete(listener); };
+    },
+    dispose: () => {
+      if (disposed) return;
+      disposed = true;
+      listeners.clear();
+      resizeListeners.clear();
+      followReleasedListeners.clear();
+      viewportObserver?.disconnect();
+      scrollNode.removeEventListener('wheel', handleWheel);
+      scrollNode.removeEventListener('touchstart', handleTouchStart);
+      scrollNode.removeEventListener('touchmove', handleTouchMove);
+      scrollNode.removeEventListener('touchend', handleTouchEnd);
+      scrollNode.removeEventListener('touchcancel', handleTouchEnd);
+      scrollNode.removeEventListener('pointerdown', handlePointerDown);
+      scrollNode.removeEventListener('pointermove', handlePointerMove);
+      scrollNode.removeEventListener('pointerup', handlePointerUp);
+      scrollNode.removeEventListener('pointercancel', handlePointerUp);
+      scrollNode.removeEventListener('keydown', handleKeyDown);
+      scrollNode.removeEventListener('scroll', handleScroll);
+    },
+  };
+}

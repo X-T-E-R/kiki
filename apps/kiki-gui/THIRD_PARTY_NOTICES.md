@@ -20,7 +20,6 @@ This static notice covers the bundled sidecar and embedded mobile runtime bundle
 | [KaTeX](https://github.com/KaTeX/KaTeX) and [Mermaid](https://github.com/mermaid-js/mermaid) | Math typesetting and diagram rendering | MIT |
 | [xterm.js](https://github.com/xtermjs/xterm.js), addon-fit, and addon-web-links | Terminal rendering and integration | MIT |
 | [diff](https://github.com/kpdecker/jsdiff) | Unified diff processing | BSD-3-Clause |
-| [use-stick-to-bottom](https://github.com/stackblitz-labs/use-stick-to-bottom) | Conversation scroll behavior | MIT |
 | Fraunces, JetBrains Mono, and Space Grotesk Fontsource packages | Fonts bundled with the desktop UI | OFL-1.1 |
 
 ## Adapted source and interaction donors

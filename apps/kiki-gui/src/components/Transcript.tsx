@@ -4,9 +4,11 @@
  * bubbles, quiet italic thinking lines, tool steps as a compact timeline,
  * dark shell islands, and inline decision strips for approvals/questions.
  *
- * The variable-height block list is windowed with TanStack Virtual. Its
- * end-anchor is the single owner of append follow, streaming growth, prepend
- * anchoring, and full-measurement reset restoration. Runs of ≥2 consecutive
+ * The variable-height block list is windowed with TanStack Virtual under a
+ * single viewport/follow state machine (`timeline/timelineViewport.ts` +
+ * `timeline/useTimelineFollow.ts`) that owns append follow, streaming growth,
+ * prepend anchoring, older-history directional intent, and full-measurement
+ * reset restoration. Runs of ≥2 consecutive
  * tool blocks fold into a "Steps · N" group (aionui's
  * MessageToolGroupSummary, Apache-2.0; kiki auto-expands on error only, not
  * while running).
@@ -33,8 +35,7 @@ import {
 } from 'react';
 import { ensureStreamdownRuntime, getStreamdownRuntime } from './markdown/streamdown-runtime';
 import { isUndoAnchorOrigin, type TextPresentation, type ContentRef, parseDaemonFileRefFileId, parseMediaBlobRef } from '@kiki/transcript';
-import { defaultRangeExtractor, elementScroll, useVirtualizer, type Virtualizer } from '@tanstack/react-virtual';
-import { useStickToBottom } from 'use-stick-to-bottom';
+import { defaultRangeExtractor, useVirtualizer, type Virtualizer } from '@tanstack/react-virtual';
 
 import type { ApprovalDecision, QuestionAnswer, SessionInterruptedWork, SessionSeedMode } from '@kiki/protocol';
 import { getSubagentScaleConfig } from '../lib/subagentScaleConfig';
@@ -159,12 +160,12 @@ import {
   TRANSCRIPT_ESTIMATED_ROW_HEIGHT,
   TRANSCRIPT_ROW_GAP,
   TRANSCRIPT_TAIL_GAP,
-  installTranscriptAnchoring,
   measureTranscriptRow,
   observeRowMutations,
   reconcileMountedRows,
-  type TranscriptStickController,
 } from './transcriptVirtualizer';
+import { useTimelineFollow, type TimelineScrollOps } from './timeline/useTimelineFollow';
+import { useOlderHistoryPagination } from './timeline/useOlderHistoryPagination';
 import { useInteractionPlacement } from './interactionPlacementContext';
 import { AssistantOutputContent } from './output-layer/AssistantOutputContent';
 import { useOutputLayer } from './output-layer/outputLayerStore';
@@ -3050,16 +3051,6 @@ const EMPTY_HELD: ReadonlySet<string> = new Set();
 const EMPTY_PROMOTED: ReadonlySet<string> = new Set();
 const EMPTY_TURN_IDS: readonly string[] = [];
 const EMPTY_BLOCK_BY_ID: ReadonlyMap<string, Block> = new Map();
-const TRANSCRIPT_OLDER_INTENT_MS = 1000;
-const olderPrefetchDistance = (height: number) => Math.min(1600, height * 1.5);
-/**
- * Pages one older-history run goes on to load by itself after the page the
- * reader's gesture asked for, while the reader is still near the top. The run
- * after that needs the reader to scroll again.
- */
-const OLDER_CONTINUATION_PAGES = 4;
-/** Pause before asking again for an older page the server is still preparing. */
-const OLDER_PREPARING_RETRY_MS = 80;
 /** An older-history wait this long shows its elapsed time and a way to stop it. */
 const OLDER_WAIT_NOTICE_MS = 3_000;
 const EMPTY_TRANSCRIPT_ITEM_KEY = 'transcript-live-status';
@@ -3096,6 +3087,7 @@ async function settleRestoredAnchor(
   cancelled: () => boolean,
   virtualizer: Virtualizer<HTMLDivElement, HTMLDivElement>,
   settledFrames = 1,
+  scrollOps?: TimelineScrollOps,
 ): Promise<void> {
   let requestedIndex: number | undefined;
   let stableFrames = 0;
@@ -3112,7 +3104,8 @@ async function settleRestoredAnchor(
     if (row === null) {
       if (hit.index !== requestedIndex) {
         requestedIndex = hit.index;
-        virtualizer.scrollToIndex(requestedIndex, { align: 'start' });
+        if (scrollOps !== undefined) scrollOps.scrollToIndex(requestedIndex, { align: 'start' });
+        else virtualizer.scrollToIndex(requestedIndex, { align: 'start' });
       }
       continue;
     }
@@ -3130,7 +3123,8 @@ async function settleRestoredAnchor(
     stableFrames = 0;
     // Replace the estimate-based command as well as the DOM position, so its
     // pending reconcile cannot later undo an exact fold-member correction.
-    virtualizer.scrollToOffset(scroll.scrollTop + delta, { align: 'start' });
+    if (scrollOps !== undefined) scrollOps.scrollToOffset(scroll.scrollTop + delta, { align: 'start' });
+    else virtualizer.scrollToOffset(scroll.scrollTop + delta, { align: 'start' });
   }
   throw new Error('Reading anchor is not measured yet');
 }
@@ -3725,6 +3719,7 @@ const TranscriptRow = memo(
  */
 function JumpToBottom({
   virtualizer,
+  following,
   tailKey,
   streaming,
   failedTail,
@@ -3733,6 +3728,8 @@ function JumpToBottom({
   onJump,
 }: {
   virtualizer: Virtualizer<HTMLDivElement, HTMLDivElement>;
+  /** True while the follow FSM is actively pinned to the live end. */
+  following: boolean;
   /** Key of the newest row; a different one means a row arrived. */
   tailKey: string;
   /** A reply or its reasoning is still streaming in. */
@@ -3760,7 +3757,7 @@ function JumpToBottom({
     const unoccludedBottom = scrollRect.bottom - Math.max(0, seatHeight ?? 0);
     return tailRect.top < unoccludedBottom - 8 && tailRect.bottom > scrollRect.top;
   })();
-  if (virtualizer.isAtEnd(TRANSCRIPT_END_THRESHOLD)) {
+  if (following || virtualizer.isAtEnd(TRANSCRIPT_END_THRESHOLD)) {
     if (away !== null) setAway(null);
     return null;
   }
@@ -5007,376 +5004,33 @@ export const Transcript = memo(function Transcript({
     for (const index of pinnedIndexes) indexes.add(index);
     return [...indexes].toSorted((left, right) => left - right);
   }, [pinnedIndexes]);
-  const stickToBottom = useStickToBottom({
-    initial: 'instant',
-    resize: 'instant',
-    targetScrollTop: (_target, { scrollElement: el }) => Math.max(0, el.scrollHeight - el.clientHeight),
-  });
-  const stickToBottomRef = useRef(stickToBottom);
-  stickToBottomRef.current = stickToBottom;
-  const isFollowingBottom = useCallback((): boolean => {
-    const stick = stickToBottomRef.current.state;
-    return stick.isAtBottom && !stick.escapedFromLock;
-  }, []);
-  const handleScrollRef = useCallback((node: HTMLDivElement | null) => {
-    const previous = scrollRef.current;
-    scrollRef.current = node;
-    if (node !== null && node !== previous) {
-      // A freshly mounted scroll element always starts at scrollTop 0; re-arm
-      // initial bottom landing so it never inherits a stale done flag.
-      initialScrollDoneRef.current = false;
-      lastObservedScrollTopRef.current = node.scrollTop;
-      programmaticScrollTopRef.current = null;
-    }
-    stickToBottomRef.current.scrollRef(node);
-    setScrollElement((prev) => (prev === node ? prev : node));
-  }, []);
   const surfaceRef = useRef<HTMLDivElement>(null);
-  const olderIntentRef = useRef(false);
-  const olderIntentAtRef = useRef(0);
-  const olderInflightRef = useRef(false);
-  const underfillStartedRef = useRef(false);
-  useInsertionEffect(() => { underfillStartedRef.current = false; }, [agentId, state.transcriptResetVersion]);
   const readingIntentRef = useRef(0);
   const seekRequestRef = useRef<AbortController | null>(null);
-  const olderRequestRef = useRef<AbortController | null>(null);
   const loadOlderRef = useRef(onLoadOlder);
-  const olderSourceRef = useRef({ controller, agentId });
-  olderSourceRef.current = { controller, agentId };
-  // One older page for the reader's scroll (or the top button). With the
-  // controller at hand it asks for the result's kind, because `preparing` is
-  // not "nothing came back": the server is still building the window, or the
-  // read had to start a resync. The controller already waits out an empty
-  // preparing page and a 40923 inside the call; this result it returns
-  // without retrying, as the locate and restore paths below also find. So
-  // the demand stands and the page is asked for again after a short pause,
-  // until it lands, fails, runs out, or the reader stops it (the signal).
-  // Without a controller the owner's boolean is all there is to go on.
-  const readOlderPage = useCallback(async (signal: AbortSignal): Promise<boolean> => {
-    const { controller: source, agentId: target } = olderSourceRef.current;
-    if (source === undefined) return loadOlderRef.current(signal);
-    for (;;) {
-      const result = await source.loadOlderHistory(target, signal);
-      if (result.changed || result.kind !== 'preparing' || signal.aborted) return result.changed;
-      await new Promise<void>((resolve) => { setTimeout(resolve, OLDER_PREPARING_RETRY_MS); });
-      if (signal.aborted) return false;
-    }
-  }, []);
-  const loadOlderAtReadingAnchor = useCallback(async (signal: AbortSignal) => {
-    const instance = virtualizerRef.current;
-    const intent = readingIntentRef.current;
-    const firstKey = instance?.options.getItemKey(0);
-    const beforeBlocks = stateRef.current.blocks;
-    let anchor = instance === null ? undefined : captureTranscriptAnchor(instance, true, virtualNodesRef.current, isFollowingBottom());
-    const foldMember = (key: string | undefined) => {
-      for (const [id, hit] of locateIndexFor(virtualNodesRef.current).blocks) if (hit.foldId === key) return id;
-      return undefined;
-    };
-    let member = anchor?.key === undefined ? undefined : foldMember(anchor.key);
-    const scroll = scrollRef.current;
-    const capture = () => {
-      if (instance !== null && readingIntentRef.current === intent && stateRef.current.blocks === beforeBlocks && instance.options.getItemKey(0) === firstKey) {
-        const next = captureTranscriptAnchor(instance, true, virtualNodesRef.current, isFollowingBottom());
-        if (next.key !== anchor?.key) member = next.key === undefined ? undefined : foldMember(next.key);
-        anchor = next;
-      }
-    };
-    scroll?.addEventListener('scroll', capture, { passive: true });
-    let frame: number;
-    const captureFrame = () => {
-      capture();
-      frame = requestAnimationFrame(captureFrame);
-    };
-    frame = requestAnimationFrame(captureFrame);
-    let loaded = false;
-    try {
-      loaded = await readOlderPage(signal);
-    } catch {
-      loaded = false;
-    } finally {
-      scroll?.removeEventListener('scroll', capture);
-      cancelAnimationFrame(frame);
-    }
-    if (olderRequestRef.current?.signal === signal) olderInflightRef.current = false;
-    if (!signal.aborted && (olderRequestRef.current === null || olderRequestRef.current.signal === signal) &&
-        readingIntentRef.current === intent && loaded && instance !== null && anchor?.key !== undefined && !anchor.atEnd) {
-      const key = anchor.key;
-      try {
-        await settleRestoredAnchor(scrollRef.current, () => {
-          const index = nodeIndexesRef.current.get(key) ?? (member === undefined ? undefined : locateIndexFor(virtualNodesRef.current).blocks.get(member)?.index);
-          const currentKey = index === undefined ? undefined : instance.options.getItemKey(index);
-          return index === undefined || typeof currentKey !== 'string' ? undefined : { index, blockId: currentKey };
-        }, anchor.offset, () => signal.aborted || (olderRequestRef.current !== null && olderRequestRef.current.signal !== signal) || readingIntentRef.current !== intent || !visibleRef.current, instance, 4);
-      } catch {
-        return loaded;
-      }
-    }
-    return loaded;
-  }, [readOlderPage]);
-  const [olderBatchActive, setOlderBatchActive] = useState(false);
-  const requestOlderAtReadingAnchor = useCallback(async (underfill = false) => {
-    if (olderInflightRef.current) return false;
-    if (!stateRef.current.hasMoreHistory && stateRef.current.olderError === undefined) return false;
-    olderIntentRef.current = false;
-    olderInflightRef.current = true;
-    setOlderBatchActive(true);
-    const request = new AbortController();
-    olderRequestRef.current = request;
-    const intent = readingIntentRef.current;
-    try {
-      const loaded = await loadOlderAtReadingAnchor(request.signal);
-      // The rest of the run. A page that lands while the reader is still
-      // within the prefetch distance of the top, with more history above, has
-      // not given them enough to read, so the run goes on to the next page
-      // without waiting for another gesture — whether or not that page grew
-      // the visible list (it can fold into an existing fold, or carry only
-      // markers). It is the reader's own scroll carried on, so it is bounded
-      // to a few pages and ends on any opposite input (readingIntentRef), a
-      // hidden timeline, a failure, or the end of history. Each check runs
-      // after the page's own anchor restore (inside loadOlderAtReadingAnchor)
-      // has settled, so the distance is measured where the reader really is.
-      let continued = loaded;
-      const continuationPages = underfill ? OLDER_CONTINUATION_PAGES - 1 : OLDER_CONTINUATION_PAGES;
-      for (let page = 0; page < continuationPages && continued && !request.signal.aborted &&
-          readingIntentRef.current === intent && visibleRef.current; page += 1) {
-        if (underfill) await new Promise<void>((resolve) => { requestAnimationFrame(() => { requestAnimationFrame(() => { resolve(); }); }); });
-        const scroll = scrollRef.current;
-        const current = stateRef.current;
-        if (request.signal.aborted || readingIntentRef.current !== intent || !visibleRef.current ||
-            scroll === null || !current.hasMoreHistory || current.olderError !== undefined ||
-            (underfill ? scroll.clientHeight <= 0 || scroll.scrollHeight > scroll.clientHeight
-              : scroll.scrollTop >= olderPrefetchDistance(scroll.clientHeight))) break;
-        olderInflightRef.current = true;
-        continued = await loadOlderAtReadingAnchor(request.signal);
-      }
-      return loaded;
-    } finally {
-      if (olderRequestRef.current === request) {
-        olderRequestRef.current = null;
-        olderInflightRef.current = false;
-        setOlderBatchActive(false);
-      }
-    }
-  }, [loadOlderAtReadingAnchor]);
-  // The long-wait Cancel: ends the reader's older-history run the way a
-  // downward gesture does, and the next run needs a new upward one.
-  const cancelOlderRun = useCallback(() => {
-    underfillStartedRef.current = true;
-    readingIntentRef.current += 1;
-    olderRequestRef.current?.abort();
-    olderIntentRef.current = false;
-  }, []);
-  useEffect(() => {
-    const element = scrollRef.current;
-    if (element === null) return;
-    let touchY: number | undefined;
-    let pointerY: number | undefined;
-    const recordIntent = (upward: boolean) => {
-      seekRequestRef.current?.abort();
-      if (!upward) {
-        underfillStartedRef.current = true;
-        readingIntentRef.current += 1;
-        olderRequestRef.current?.abort();
-        olderIntentRef.current = false;
-        return;
-      }
-      // Upward scroll intent immediately disengages stick-to-bottom so streaming
-      // appends, row measurements, or viewport resizes cannot drag the reader
-      // back down before the async scroll event settles.
-      stickToBottomRef.current.stopScroll();
-      if (viewportAnchorRef.current.atEnd) {
-        viewportAnchorRef.current = { ...viewportAnchorRef.current, atEnd: false };
-      }
-      if (olderInflightRef.current || state.loadingOlder) {
-        olderIntentRef.current = false;
-        return;
-      }
-      readingIntentRef.current += 1;
-      olderIntentRef.current = true;
-      olderIntentAtRef.current = Date.now();
-    };
-    const loadAtTop = () => {
-      if (!visible || element.clientHeight === 0 || !olderIntentRef.current) return;
-      if (Date.now() - olderIntentAtRef.current > TRANSCRIPT_OLDER_INTENT_MS) {
-        olderIntentRef.current = false;
-        return;
-      }
-      if (olderInflightRef.current || state.loadingOlder ||
-          (!state.hasMoreHistory && state.olderError === undefined) ||
-          element.scrollTop > olderPrefetchDistance(element.clientHeight)) return;
-      void requestOlderAtReadingAnchor();
-    };
-    const onWheel = (event: WheelEvent) => {
-      // No vertical movement (a horizontal wheel or trackpad swipe) is not
-      // reading in either direction: it must neither cancel an older-history
-      // read in flight nor stand in for an upward gesture.
-      if (event.deltaY === 0) return;
-      recordIntent(event.deltaY < 0);
-      loadAtTop();
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.target instanceof HTMLElement && event.target.closest('input, textarea, [contenteditable="true"]')) return;
-      if (['ArrowUp', 'PageUp', 'Home'].includes(event.key)) recordIntent(true);
-      else if (['ArrowDown', 'PageDown', 'End'].includes(event.key)) recordIntent(false);
-      loadAtTop();
-    };
-    const onTouchStart = (event: TouchEvent) => { touchY = event.touches[0]?.clientY; };
-    const onTouchMove = (event: TouchEvent) => {
-      const next = event.touches[0]?.clientY;
-      if (touchY !== undefined && next !== undefined && next !== touchY) recordIntent(next > touchY);
-      touchY = next;
-      loadAtTop();
-    };
-    const onPointerDown = (event: PointerEvent) => {
-      pointerY = event.offsetX >= element.clientWidth - 20 ? event.clientY : undefined;
-    };
-    const onPointerMove = (event: PointerEvent) => {
-      if (pointerY === undefined || event.buttons === 0 || event.clientY === pointerY) return;
-      recordIntent(event.clientY < pointerY);
-      pointerY = event.clientY;
-      loadAtTop();
-    };
-    const onPointerUp = () => { pointerY = undefined; };
-    element.addEventListener('wheel', onWheel, { passive: true });
-    element.addEventListener('keydown', onKeyDown);
-    element.addEventListener('touchstart', onTouchStart, { passive: true });
-    element.addEventListener('touchmove', onTouchMove, { passive: true });
-    element.addEventListener('pointerdown', onPointerDown);
-    element.addEventListener('pointermove', onPointerMove);
-    element.addEventListener('pointerup', onPointerUp);
-    element.addEventListener('scroll', loadAtTop, { passive: true });
-    const frame = requestAnimationFrame(loadAtTop);
-    return () => {
-      cancelAnimationFrame(frame);
-      element.removeEventListener('wheel', onWheel);
-      element.removeEventListener('keydown', onKeyDown);
-      element.removeEventListener('touchstart', onTouchStart);
-      element.removeEventListener('touchmove', onTouchMove);
-      element.removeEventListener('pointerdown', onPointerDown);
-      element.removeEventListener('pointermove', onPointerMove);
-      element.removeEventListener('pointerup', onPointerUp);
-      element.removeEventListener('scroll', loadAtTop);
-    };
-  }, [scrollElement, state.loadingOlder, state.hasMoreHistory, state.olderError, loaded, loadError, visible, requestOlderAtReadingAnchor]);
-  useEffect(() => {
-    const scroll = scrollRef.current;
-    if (!loaded || !visible || scroll === null || underfillStartedRef.current) return;
-    let frame = 0;
-    const check = () => {
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(() => {
-        frame = requestAnimationFrame(() => {
-          const current = stateRef.current;
-          if (underfillStartedRef.current || !visibleRef.current || !current.hasMoreHistory ||
-              current.olderError !== undefined || current.loadingOlder || olderInflightRef.current ||
-              scroll.clientHeight <= 0 || scroll.scrollHeight > scroll.clientHeight) return;
-          underfillStartedRef.current = true;
-          void requestOlderAtReadingAnchor(true);
-        });
-      });
-    };
-    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(check) : null;
-    observer?.observe(scroll);
-    const content = scroll.querySelector('[data-transcript-virtual-content]');
-    if (content !== null) observer?.observe(content);
-    check();
-    return () => { cancelAnimationFrame(frame); observer?.disconnect(); };
-  }, [scrollElement, loaded, visible, state.blocks, state.hasMoreHistory, state.loadingOlder, state.olderError, state.transcriptResetVersion, requestOlderAtReadingAnchor]);
+  loadOlderRef.current = onLoadOlder;
   const viewportAnchorRef = useRef<TranscriptViewportAnchor>({
     atEnd: true,
     key: undefined,
     offset: 0,
   });
   const navViewportAnchorRef = useRef<TranscriptViewportAnchor | null>(null);
-  loadOlderRef.current = onLoadOlder;
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
-  const initialScrollDoneRef = useRef(false);
   const initialScrollFrameRef = useRef<number | null>(null);
   const measuredResetRef = useRef(state.transcriptResetVersion);
   const resetVersionRef = useRef(state.transcriptResetVersion);
   resetVersionRef.current = state.transcriptResetVersion;
   const pendingResetRestoreRef = useRef<PendingResetRestore | null>(null);
-  // Measurement + anchoring model: see transcriptVirtualizer.ts.
+  const rekeyedFoldAnchorRef = useRef<{ blockId: string; offset: number; intent: number; controller: AbortController; started: boolean } | null>(null);
+  const navVisitRef = useRef<string | null>(null);
+  const navRestoredVisitRef = useRef<string | null>(null);
+  const navRestorePendingRef = useRef(false);
+  // Measurement + anchoring model: see transcriptVirtualizer.ts and timeline/useTimelineFollow.ts.
   const virtualizerRef = useRef<Virtualizer<HTMLDivElement, HTMLDivElement> | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
-  const lastTotalSizeRef = useRef<number>(0);
-  const lastObservedScrollTopRef = useRef<number>(0);
-  const lastObservedScrollHeightRef = useRef<number>(0);
-  const programmaticScrollTopRef = useRef<number | null>(null);
-  const markProgrammaticScroll = useCallback((targetTop: number) => {
-    programmaticScrollTopRef.current = targetTop;
-    stickToBottomRef.current.state.ignoreScrollToTop = targetTop;
-    stickToBottomRef.current.state.lastScrollTop = targetTop;
-    lastObservedScrollTopRef.current = targetTop;
-    const el = scrollRef.current;
-    if (el !== null && el.isConnected && el.clientHeight > 0) {
-      lastObservedScrollHeightRef.current = el.scrollHeight;
-    }
-  }, []);
-  const prevVirtualNodesRef = useRef<readonly TranscriptVirtualNode[] | null>(null);
-  const pendingPrependAnchorRef = useRef<{
-    readonly key: string;
-    readonly turnId?: string;
-    readonly memberId?: string;
-    readonly offset: number;
-  } | null>(null);
-  const domAtEndBeforeRender =
-    scrollRef.current !== null && scrollRef.current.isConnected && scrollRef.current.clientHeight > 0
-      ? scrollRef.current.scrollHeight - scrollRef.current.clientHeight - scrollRef.current.scrollTop <= TRANSCRIPT_END_THRESHOLD
-      : true;
-  const followingEndNow =
-    viewportAnchorRef.current.atEnd &&
-    isFollowingBottom() &&
-    (!initialScrollDoneRef.current || domAtEndBeforeRender);
-  const wasAtEndBeforeRender =
-    initialScrollDoneRef.current ? followingEndNow : viewportAnchorRef.current.atEnd;
-  const prevVirtualNodes = prevVirtualNodesRef.current;
-  if (
-    prevVirtualNodes !== null &&
-    prevVirtualNodes !== virtualNodes &&
-    prevVirtualNodes.length > 0 &&
-    virtualNodes.length > 0 &&
-    virtualizerRef.current !== null &&
-    scrollRef.current !== null &&
-    scrollRef.current.isConnected &&
-    !followingEndNow &&
-    measuredResetRef.current === state.transcriptResetVersion &&
-    pendingResetRestoreRef.current === null
-  ) {
-    const prevInstance = virtualizerRef.current;
-    const currentOffset = prevInstance.scrollOffset ?? scrollRef.current.scrollTop;
-    const topItem = prevInstance.getVirtualItemForOffset(currentOffset);
-    if (topItem !== undefined && typeof topItem.key === 'string' && topItem.index < prevVirtualNodes.length) {
-      let prefixChanged = virtualNodes.length <= topItem.index;
-      if (!prefixChanged) {
-        for (let i = 0; i <= topItem.index; i += 1) {
-          if (virtualNodeKey(prevVirtualNodes[i]) !== virtualNodeKey(virtualNodes[i])) {
-            prefixChanged = true;
-            break;
-          }
-        }
-      }
-      if (prefixChanged) {
-        const identity = anchorIdentityForNode(prevVirtualNodes[topItem.index]);
-        pendingPrependAnchorRef.current = {
-          key: topItem.key,
-          turnId: identity.turnId,
-          memberId: identity.memberId,
-          offset: currentOffset - topItem.start,
-        };
-      }
-    }
-  }
-  prevVirtualNodesRef.current = virtualNodes;
-  const priorHistoryShapeRef = useRef({ resetVersion: state.transcriptResetVersion, length: virtualNodes.length });
-  useInsertionEffect(() => {
-    const prior = priorHistoryShapeRef.current;
-    if (prior.resetVersion !== state.transcriptResetVersion || virtualNodes.length < prior.length) {
-      olderIntentRef.current = false;
-    }
-    priorHistoryShapeRef.current = { resetVersion: state.transcriptResetVersion, length: virtualNodes.length };
-  }, [state.transcriptResetVersion, virtualNodes.length]);
+  const olderInflightPrependRef = useRef<() => boolean>(() => false);
+  const olderOwningPrependRef = useRef<() => boolean>(() => false);
   const seatHeight = useConversationSeatHeight();
   const supersededIncidents = useMemo(
     () => buildSupersededIncidentState(blocks, state.turnTerminals),
@@ -5435,6 +5089,113 @@ export const Transcript = memo(function Transcript({
   const baseSeatPaddingEnd = seatHeight > 0 ? Math.max(76, seatHeight + 36) : 60;
   const effectiveTailHeight = hasTailContent ? tailSlotHeight : 0;
   const seatPaddingEnd = baseSeatPaddingEnd + (effectiveTailHeight > 0 ? effectiveTailHeight + TRANSCRIPT_TAIL_GAP : 0);
+
+  const timelineFollow = useTimelineFollow({
+    scrollElement,
+    scrollRef,
+    contentRef,
+    virtualizerRef,
+    visible,
+    visibleRef,
+    loaded,
+    loadError,
+    visitKey: transcriptIdentityKey,
+    seatPaddingEnd,
+    isResetPending: () =>
+      measuredResetRef.current !== resetVersionRef.current || pendingResetRestoreRef.current !== null,
+    isOlderOwningPrepend: () => olderOwningPrependRef.current(),
+    isNavRestorePending: () => navRestorePendingRef.current,
+    isRekeyedFoldActive: () => rekeyedFoldAnchorRef.current !== null,
+    onAnchorChanged: (instance, following) => {
+      viewportAnchorRef.current = captureTranscriptAnchor(instance, false, virtualNodesRef.current, following);
+      if (scrollRef.current?.isConnected === true && instance.scrollElement === scrollRef.current) {
+        navViewportAnchorRef.current = captureTranscriptAnchor(instance, true, virtualNodesRef.current, following);
+      }
+    },
+  });
+  const {
+    isFollowing: isFollowingBottom,
+    landAtEnd,
+    releaseFollow,
+    scrollOps,
+    syncContentHeight,
+    scrollToOffset,
+    scrollToIndex,
+    holdProgrammaticScroll,
+    recordProgrammaticWrite,
+    initialScrollDoneRef,
+    onScrollElementChanged,
+  } = timelineFollow;
+  const handleScrollRef = useCallback((node: HTMLDivElement | null) => {
+    const previous = scrollRef.current;
+    scrollRef.current = node;
+    onScrollElementChanged(node, previous);
+    setScrollElement((prev) => (prev === node ? prev : node));
+  }, [onScrollElementChanged]);
+  const handleContentRef = useCallback((node: HTMLDivElement | null) => {
+    contentRef.current = node;
+  }, []);
+
+  const prevVirtualNodesRef = useRef<readonly TranscriptVirtualNode[] | null>(null);
+  const pendingPrependAnchorRef = useRef<{
+    readonly key: string;
+    readonly turnId?: string;
+    readonly memberId?: string;
+    readonly offset: number;
+  } | null>(null);
+  const domAtEndBeforeRender =
+    scrollRef.current !== null && scrollRef.current.isConnected && scrollRef.current.clientHeight > 0
+      ? scrollRef.current.scrollHeight - scrollRef.current.clientHeight - scrollRef.current.scrollTop <= TRANSCRIPT_END_THRESHOLD
+      : true;
+  const followingEndNow =
+    viewportAnchorRef.current.atEnd &&
+    isFollowingBottom() &&
+    (!initialScrollDoneRef.current || domAtEndBeforeRender);
+  const wasAtEndBeforeRender =
+    initialScrollDoneRef.current ? followingEndNow : viewportAnchorRef.current.atEnd;
+  // Detect prefix shifts BEFORE `useVirtualizer` updates `getItemKey` /
+  // `measurementsCache` to the new `virtualNodes`, so `prevInstance` still
+  // maps `currentOffset` to the previous render's top visible item.
+  const prevVirtualNodes = prevVirtualNodesRef.current;
+  if (
+    prevVirtualNodes !== null &&
+    prevVirtualNodes !== virtualNodes &&
+    prevVirtualNodes.length > 0 &&
+    virtualNodes.length > 0 &&
+    virtualizerRef.current !== null &&
+    scrollRef.current !== null &&
+    scrollRef.current.isConnected &&
+    !followingEndNow &&
+    !olderInflightPrependRef.current() &&
+    measuredResetRef.current === state.transcriptResetVersion &&
+    pendingResetRestoreRef.current === null
+  ) {
+    const prevInstance = virtualizerRef.current;
+    const currentOffset = prevInstance.scrollOffset ?? scrollRef.current.scrollTop;
+    const topItem = prevInstance.getVirtualItemForOffset(currentOffset);
+    if (topItem !== undefined && typeof topItem.key === 'string' && topItem.index < prevVirtualNodes.length) {
+      let prefixChanged = virtualNodes.length <= topItem.index;
+      if (!prefixChanged) {
+        for (let i = 0; i <= topItem.index; i += 1) {
+          if (virtualNodeKey(prevVirtualNodes[i]) !== virtualNodeKey(virtualNodes[i])) {
+            prefixChanged = true;
+            break;
+          }
+        }
+      }
+      if (prefixChanged) {
+        const identity = anchorIdentityForNode(prevVirtualNodes[topItem.index]);
+        pendingPrependAnchorRef.current = {
+          key: topItem.key,
+          turnId: identity.turnId,
+          memberId: identity.memberId,
+          offset: currentOffset - topItem.start,
+        };
+      }
+    }
+  }
+  prevVirtualNodesRef.current = virtualNodes;
+
   const virtualNodeKeys = useMemo(() => {
     const seen = new Map<string, number>();
     return virtualNodes.map((node) => {
@@ -5461,172 +5222,68 @@ export const Transcript = memo(function Transcript({
     useAnimationFrameWithResizeObserver: false,
     useFlushSync: false,
     directDomUpdates: false,
-    scrollToFn: (offset, options, instance) => {
-      const el = instance.scrollElement;
-      if (el !== null && options?.behavior !== 'smooth') {
-        markProgrammaticScroll(Math.max(0, offset + (options?.adjustments ?? 0)));
-      }
-      elementScroll(offset, options, instance);
-      if (el !== null && options?.behavior !== 'smooth') {
-        markProgrammaticScroll(el.scrollTop);
-      }
-    },
-    onChange: (instance) => {
-      const nextTotalSize = instance.getTotalSize();
-      // A hidden (display:none) box reports scrollTop 0 on every tick, and a
-      // pending transcript reset has not restored the pre-reset anchor yet.
-      if (
-        !visibleRef.current ||
-        measuredResetRef.current !== resetVersionRef.current ||
-        pendingResetRestoreRef.current !== null
-      ) {
-        const heightText = `${nextTotalSize}px`;
-        if (contentRef.current !== null && contentRef.current.style.height !== heightText) {
-          contentRef.current.style.height = heightText;
-        }
-        return;
-      }
-      const el = scrollRef.current;
-      const prevTotalSize = lastTotalSizeRef.current;
-      lastTotalSizeRef.current = nextTotalSize;
-      // Read scroll geometry BEFORE writing `contentRef.current.style.height`
-      // while layout is still clean, and sync user-initiated scroll changes
-      // BEFORE checking `isFollowingBottom()`.
-      if (el !== null && el.isConnected && el.clientHeight > 0) {
-        const stick = stickToBottomRef.current;
-        const currentTop = el.scrollTop;
-        const prevTop = lastObservedScrollTopRef.current;
-        const prevHeight = lastObservedScrollHeightRef.current;
-        const currentHeight = el.scrollHeight;
-        const progTarget = programmaticScrollTopRef.current;
-        const isProgrammatic =
-          (progTarget !== null && Math.abs(currentTop - progTarget) <= 0.5) ||
-          (stick.state.ignoreScrollToTop !== undefined &&
-            Math.abs(currentTop - stick.state.ignoreScrollToTop) <= 0.5);
-        if (!isProgrammatic && Math.abs(currentTop - prevTop) > 0.5) {
-          programmaticScrollTopRef.current = null;
-          const dist = currentHeight - el.clientHeight - currentTop;
-          const grewWhileAtBottom =
-            stick.state.isAtBottom &&
-            !stick.state.escapedFromLock &&
-            currentTop >= prevTop - 2 &&
-            currentHeight > prevHeight &&
-            prevHeight > 0 &&
-            prevHeight - el.clientHeight - prevTop <= TRANSCRIPT_END_THRESHOLD;
-          // `use-stick-to-bottom` clamps its internal target to `scrollHeight - 1 - clientHeight`
-          // and clears `ignoreScrollToTop` in its own scroll handler before ours runs. Ignore
-          // <=2px bottom-clamp jitter and never disengage bottom-follow solely because content
-          // grew below the viewport while pinned at the bottom.
-          if (!grewWhileAtBottom && (dist > TRANSCRIPT_END_THRESHOLD || (currentTop < prevTop - 2 && dist > 2))) {
-            if (stick.state.isAtBottom || !stick.state.escapedFromLock) {
-              stick.stopScroll();
-            }
-          } else if (dist <= TRANSCRIPT_END_THRESHOLD && (currentTop > prevTop + 0.5 || currentHeight <= el.clientHeight + 1)) {
-            stick.state.escapedFromLock = false;
-            stick.state.isAtBottom = true;
-          }
-        }
-        lastObservedScrollTopRef.current = currentTop;
-        lastObservedScrollHeightRef.current = currentHeight;
-      }
-      const heightText = `${nextTotalSize}px`;
-      if (contentRef.current !== null && contentRef.current.style.height !== heightText) {
-        contentRef.current.style.height = heightText;
-      }
-      const following = isFollowingBottom();
-      // `contentRef.current.style.height` has just been synced above; ONLY when
-      // content actually grew while genuinely following bottom (never on a user
-      // scroll up!), pin cleanly to the new bottom.
-      if (
-        following &&
-        nextTotalSize > prevTotalSize &&
-        initialScrollDoneRef.current &&
-        !olderInflightRef.current &&
-        !navRestorePendingRef.current &&
-        rekeyedFoldAnchorRef.current === null &&
-        el !== null &&
-        el.isConnected &&
-        el.clientHeight > 0 &&
-        el.scrollHeight - el.clientHeight - el.scrollTop > 0.5
-      ) {
-        const target = Math.max(0, el.scrollHeight - el.clientHeight);
-        markProgrammaticScroll(target);
-        el.scrollTop = target;
-        instance.scrollOffset = el.scrollTop;
-      }
-      viewportAnchorRef.current = captureTranscriptAnchor(instance, false, virtualNodesRef.current, following);
-      if (scrollRef.current?.isConnected === true && instance.scrollElement === scrollRef.current) {
-        navViewportAnchorRef.current = captureTranscriptAnchor(instance, true, virtualNodesRef.current, following);
-      }
-    },
+    scrollToFn: timelineFollow.scrollToFn,
+    onChange: timelineFollow.handleVirtualizerChange,
   });
   // The instance field (not an option), installed before ResizeObserver delivery.
   virtualizerRef.current = virtualizer;
   useEffect(() => {
     activeTranscriptMedia.updateVisibleRange(virtualizer.range);
   }, [activeTranscriptMedia.updateVisibleRange, virtualizer.range?.startIndex, virtualizer.range?.endIndex]);
-  const prevSeatPaddingEndRef = useRef(seatPaddingEnd);
-  useLayoutEffect(() => {
-    const prev = prevSeatPaddingEndRef.current;
-    prevSeatPaddingEndRef.current = seatPaddingEnd;
-    if (seatPaddingEnd <= prev) return;
-    if (
-      !visible ||
-      !initialScrollDoneRef.current ||
-      olderInflightRef.current ||
-      navRestorePendingRef.current ||
-      rekeyedFoldAnchorRef.current !== null ||
-      !isFollowingBottom()
-    ) {
-      return;
-    }
-    const el = scrollRef.current;
-    if (el === null || !el.isConnected || el.clientHeight <= 0) return;
-    const target = Math.max(0, el.scrollHeight - el.clientHeight);
-    if (target - el.scrollTop <= 0.5) return;
-    markProgrammaticScroll(target);
-    el.scrollTop = target;
-    virtualizer.scrollOffset = el.scrollTop;
-    lastObservedScrollTopRef.current = el.scrollTop;
-    lastTotalSizeRef.current = virtualizer.getTotalSize();
-  }, [seatPaddingEnd, visible, isFollowingBottom, markProgrammaticScroll, virtualizer]);
-  const landAtEnd = useCallback(() => {
-    const el = scrollRef.current;
-    const stick = stickToBottomRef.current;
-    stick.state.escapedFromLock = false;
-    stick.state.isAtBottom = true;
-    if (el !== null && el.isConnected) {
-      const target = Math.max(0, el.scrollHeight - el.clientHeight);
-      markProgrammaticScroll(target);
-      el.scrollTop = target;
-      virtualizer.scrollOffset = el.scrollTop;
-      lastObservedScrollTopRef.current = el.scrollTop;
-    }
-    void stick.scrollToBottom({ animation: 'instant' });
-    virtualizer.scrollToEnd();
-    reconcileMountedRows(virtualizer);
-    if (el !== null && el.isConnected) {
-      const settledTarget = Math.max(0, el.scrollHeight - el.clientHeight);
-      if (settledTarget > el.scrollTop + 0.5) {
-        markProgrammaticScroll(settledTarget);
-        el.scrollTop = settledTarget;
-      } else {
-        markProgrammaticScroll(el.scrollTop);
+
+  const olderPagination = useOlderHistoryPagination({
+    viewportRef: timelineFollow.viewportRef,
+    scrollElement,
+    scrollRef,
+    virtualizerRef,
+    controller,
+    agentId,
+    state,
+    stateRef,
+    visible,
+    visibleRef,
+    loaded,
+    loadError,
+    virtualNodesLength: virtualNodes.length,
+    readingIntentRef,
+    onLoadOlder,
+    captureMeasuredAnchor: (instance) =>
+      captureTranscriptAnchor(instance, true, virtualNodesRef.current, isFollowingBottom()),
+    resolveFoldMemberId: (key) => {
+      for (const [id, hit] of locateIndexFor(virtualNodesRef.current).blocks) {
+        if (hit.foldId === key) return id;
       }
-      virtualizer.scrollOffset = el.scrollTop;
-      lastObservedScrollTopRef.current = el.scrollTop;
-      lastTotalSizeRef.current = virtualizer.getTotalSize();
-    }
-  }, [virtualizer, markProgrammaticScroll]);
-  const stickController = useMemo<TranscriptStickController>(() => ({
-    isFollowing: isFollowingBottom,
-    stop: () => { stickToBottomRef.current.stopScroll(); },
-    landAtEnd,
-  }), [isFollowingBottom, landAtEnd]);
-  const handleContentRef = useCallback((node: HTMLDivElement | null) => {
-    contentRef.current = node;
-    stickToBottomRef.current.contentRef(node);
-  }, []);
+      return undefined;
+    },
+    resolveSettledRow: (key, member, instance) => {
+      const index =
+        nodeIndexesRef.current.get(key) ??
+        (member === undefined ? undefined : locateIndexFor(virtualNodesRef.current).blocks.get(member)?.index);
+      const currentKey = index === undefined ? undefined : instance.options.getItemKey(index);
+      return index === undefined || typeof currentKey !== 'string' ? undefined : { index, blockId: currentKey };
+    },
+    settleAnchor: (scroll, resolveAnchor, offset, cancelled, instance, settledFrames) =>
+      settleRestoredAnchor(scroll, resolveAnchor, offset, cancelled, instance, settledFrames, scrollOps),
+    holdProgrammaticScroll,
+    onUserDirection: (direction) => {
+      seekRequestRef.current?.abort();
+      if (direction === 'up' && viewportAnchorRef.current.atEnd && !isFollowingBottom()) {
+        viewportAnchorRef.current = { ...viewportAnchorRef.current, atEnd: false };
+      }
+    },
+  });
+  const {
+    olderBatchActive,
+    requestOlderAtReadingAnchor,
+    cancelOlderRun,
+    clearOlderIntent,
+    abortOlderRequest,
+    isOlderInflight,
+    isOwningPrepend,
+  } = olderPagination;
+  olderInflightPrependRef.current = isOlderInflight;
+  olderOwningPrependRef.current = isOwningPrepend;
+
   const virtualItems = virtualizer.getVirtualItems();
   const virtualTotalSize = virtualizer.getTotalSize();
   const firstVirtualItem = virtualItems[0];
@@ -5636,81 +5293,10 @@ export const Transcript = memo(function Transcript({
     virtualNodes.length === 0 ||
     (lastVirtualItem !== undefined && lastVirtualItem.index === virtualNodes.length - 1);
   const rangeKey = virtualizer.range === null ? 'empty' : `${virtualizer.range.startIndex}:${virtualizer.range.endIndex}`;
-  useLayoutEffect(() => {
-    const cleanup = installTranscriptAnchoring(virtualizer, stickController);
-    const baseShouldAdjust = virtualizer.shouldAdjustScrollPositionOnItemSizeChange;
-    virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, delta, instance) => {
-      if (
-        !visibleRef.current ||
-        measuredResetRef.current !== resetVersionRef.current ||
-        pendingResetRestoreRef.current !== null
-      ) {
-        return false;
-      }
-      if (!isFollowingBottom()) {
-        const scrollOffset = (instance.scrollOffset ?? 0) + instance.scrollAdjustments;
-        if (item.start + item.size <= scrollOffset) return true;
-        if (!instance.itemSizeCache.has(item.key) && item.start < scrollOffset) return true;
-      }
-      return baseShouldAdjust?.(item, delta, instance) ?? false;
-    };
-    return () => {
-      virtualizer.shouldAdjustScrollPositionOnItemSizeChange = baseShouldAdjust;
-      cleanup();
-    };
-  }, [scrollElement, loaded, loadError, virtualizer, stickController, isFollowingBottom]);
-  // Keep `useStickToBottom` synchronized synchronously on non-programmatic
-  // scroll events (wheel/scrollbar/keyboard or direct scrollTop moves) so no
-  // 1ms timer window can misclassify an upward scroll as still following bottom.
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (el === null) return;
-    lastObservedScrollTopRef.current = el.scrollTop;
-    const onScrollSync = () => {
-      if (!el.isConnected || el.clientHeight <= 0) return;
-      const stick = stickToBottomRef.current;
-      const current = el.scrollTop;
-      const progTarget = programmaticScrollTopRef.current;
-      if (progTarget !== null && Math.abs(current - progTarget) <= 0.5) {
-        programmaticScrollTopRef.current = null;
-        stick.state.ignoreScrollToTop = current;
-        stick.state.lastScrollTop = current;
-        lastObservedScrollTopRef.current = current;
-        return;
-      }
-      programmaticScrollTopRef.current = null;
-      if (stick.state.ignoreScrollToTop !== undefined && Math.abs(current - stick.state.ignoreScrollToTop) <= 0.5) {
-        lastObservedScrollTopRef.current = current;
-        return;
-      }
-      const prevTop = lastObservedScrollTopRef.current;
-      const prevHeight = lastObservedScrollHeightRef.current;
-      const currentHeight = el.scrollHeight;
-      const dist = currentHeight - el.clientHeight - current;
-      const grewWhileAtBottom =
-        stick.state.isAtBottom &&
-        !stick.state.escapedFromLock &&
-        current >= prevTop - 2 &&
-        currentHeight > prevHeight &&
-        prevHeight > 0 &&
-        prevHeight - el.clientHeight - prevTop <= TRANSCRIPT_END_THRESHOLD;
-      if (!grewWhileAtBottom && (dist > TRANSCRIPT_END_THRESHOLD || (current < prevTop - 2 && dist > 2))) {
-        if (stick.state.isAtBottom || !stick.state.escapedFromLock) {
-          stick.stopScroll();
-        }
-      } else if (dist <= TRANSCRIPT_END_THRESHOLD && (current > prevTop + 0.5 || currentHeight <= el.clientHeight + 1)) {
-        stick.state.escapedFromLock = false;
-        stick.state.isAtBottom = true;
-      }
-      lastObservedScrollTopRef.current = current;
-      lastObservedScrollHeightRef.current = currentHeight;
-    };
-    el.addEventListener('scroll', onScrollSync, { passive: true });
-    return () => { el.removeEventListener('scroll', onScrollSync); };
-  }, [scrollElement, loaded, loadError]);
   // Reconcile mounted row heights after window/node commits, apply prepend
-  // anchor preservation when scrolled into history, and keep bottom pinned
-  // synchronously while `use-stick-to-bottom` is locked to the end.
+  // anchor preservation when scrolled into history (unless older-history
+  // pagination already owns the measured correction), and keep bottom pinned
+  // synchronously while the follow FSM is in `following` mode.
   useLayoutEffect(() => {
     if (!loaded || loadError !== undefined || !visible || scrollRef.current === null) return;
     const scroll = scrollRef.current;
@@ -5719,6 +5305,7 @@ export const Transcript = memo(function Transcript({
     if (pendingPrepend !== null) {
       pendingPrependAnchorRef.current = null;
       if (
+        !isOlderInflight() &&
         !navRestorePendingRef.current &&
         pendingResetRestoreRef.current === null &&
         rekeyedFoldAnchorRef.current === null &&
@@ -5735,12 +5322,12 @@ export const Transcript = memo(function Transcript({
           if (nextIndex !== undefined) matchedByFallback = true;
         }
         if (nextIndex !== undefined) {
+          syncContentHeight(virtualizer);
           const nextStart = virtualizer.measurementsCache[nextIndex]?.start
             ?? virtualizer.getOffsetForIndex(nextIndex, 'start')?.[0];
           if (nextStart !== undefined) {
             const targetTop = Math.max(0, nextStart + (matchedByFallback ? Math.max(0, pendingPrepend.offset) : pendingPrepend.offset));
-            virtualizer.scrollToOffset(targetTop, { align: 'start' });
-            virtualizer.scrollOffset = scroll.scrollTop;
+            scrollToOffset(targetTop, { align: 'start' });
             viewportAnchorRef.current = captureTranscriptAnchor(virtualizer, false, virtualNodesRef.current, false);
             return;
           }
@@ -5748,7 +5335,7 @@ export const Transcript = memo(function Transcript({
       }
     }
     if (
-      !olderInflightRef.current &&
+      !isOwningPrepend() &&
       initialScrollDoneRef.current &&
       measuredResetRef.current === state.transcriptResetVersion &&
       wasAtEndBeforeRender &&
@@ -5757,12 +5344,13 @@ export const Transcript = memo(function Transcript({
       pendingResetRestoreRef.current === null &&
       rekeyedFoldAnchorRef.current === null
     ) {
+      syncContentHeight(virtualizer);
       if (scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop > 0.5) {
         landAtEnd();
       }
       viewportAnchorRef.current = captureTranscriptAnchor(virtualizer, false, virtualNodesRef.current, true);
     }
-  }, [loaded, loadError, visible, scrollElement, virtualizer, virtualNodes, rangeKey, state.transcriptResetVersion, wasAtEndBeforeRender, isFollowingBottom, landAtEnd]);
+  }, [loaded, loadError, visible, scrollElement, virtualizer, virtualNodes, rangeKey, state.transcriptResetVersion, wasAtEndBeforeRender, isFollowingBottom, landAtEnd, isOlderInflight, isOwningPrepend, syncContentHeight, scrollToOffset, initialScrollDoneRef]);
   // ---- incomplete turns read their own structure while they are in view ----
   // A turn the window cut (its step list does not reach back to its opening)
   // reads its structure as soon as any of its rows is in the virtual window,
@@ -5911,11 +5499,10 @@ export const Transcript = memo(function Transcript({
       }
     }
   }, [controller, agentId, state.sessionId, visible, cutStepsTurnKey]);
-  const rekeyedFoldAnchorRef =useRef<{ blockId: string; offset: number; intent: number; controller: AbortController; started: boolean } | null>(null);
   const departingRef = useRef(false);
   const captureRekeyedFold = useCallback((row: HTMLDivElement) => {
     const scroll = scrollRef.current;
-    if (departingRef.current || !visibleRef.current || navRestorePendingRef.current || olderInflightRef.current || scroll === null || !row.isConnected) return;
+    if (departingRef.current || !visibleRef.current || navRestorePendingRef.current || isOwningPrepend() || scroll === null || !row.isConnected) return;
     const fold = row.querySelector('[data-history-fold-open]')?.closest<HTMLElement>('[data-block-id]');
     const oldKey = fold?.dataset['blockId'];
     if (oldKey === undefined || nodeIndexesRef.current.has(oldKey)
@@ -5934,22 +5521,26 @@ export const Transcript = memo(function Transcript({
     rekeyedFoldAnchorRef.current?.controller.abort();
     rekeyedFoldAnchorRef.current = { blockId: member.dataset['blockId']!, offset: viewport.top - member.getBoundingClientRect().top,
       intent: readingIntentRef.current, controller: new AbortController(), started: false };
-  }, []);
+  }, [isOwningPrepend]);
   useLayoutEffect(() => {
     const anchor = rekeyedFoldAnchorRef.current;
     if (anchor === null || anchor.started) return;
     anchor.started = true;
+    const releaseHold = holdProgrammaticScroll();
     void settleRestoredAnchor(scrollRef.current, () => {
       const hit = locateIndexFor(virtualNodesRef.current).blocks.get(anchor.blockId);
       return hit === undefined ? undefined : { index: hit.index, blockId: anchor.blockId };
-    }, anchor.offset, () => anchor.controller.signal.aborted || readingIntentRef.current !== anchor.intent || !visibleRef.current, virtualizer, 4)
-      .catch(() => undefined).finally(() => { if (rekeyedFoldAnchorRef.current === anchor) rekeyedFoldAnchorRef.current = null; });
-  }, [virtualNodes, virtualizer]);
+    }, anchor.offset, () => anchor.controller.signal.aborted || readingIntentRef.current !== anchor.intent || !visibleRef.current, virtualizer, 4, scrollOps)
+      .catch(() => undefined).finally(() => {
+        releaseHold();
+        if (rekeyedFoldAnchorRef.current === anchor) rekeyedFoldAnchorRef.current = null;
+      });
+  }, [virtualNodes, virtualizer, holdProgrammaticScroll, scrollOps]);
   useEffect(() => () => { rekeyedFoldAnchorRef.current?.controller.abort(); }, []);
   /**
    * A click on a row's own disclosure is the reader choosing to read that row,
-   * not content arriving at the end. Immediately disengage `use-stick-to-bottom`
-   * so expanding the row grows below the clicked header instead of pulling the
+   * not content arriving at the end. Immediately release follow mode so
+   * expanding the row grows below the clicked header instead of pulling the
    * viewport to the bottom.
    */
   const handleDisclosureClick = useCallback((event: ReactMouseEvent<HTMLDivElement>) => {
@@ -5957,11 +5548,11 @@ export const Transcript = memo(function Transcript({
     if (!(target instanceof Element)) return;
     if (target.closest('[data-activity-toggle], button[aria-expanded]') === null) return;
     rekeyedFoldAnchorRef.current?.controller.abort();
-    stickToBottomRef.current.stopScroll();
+    releaseFollow();
     if (viewportAnchorRef.current.atEnd) {
       viewportAnchorRef.current = { ...viewportAnchorRef.current, atEnd: false };
     }
-  }, []);
+  }, [releaseFollow]);
   // Reconcile mounted rows on media decode/load completions.
   useEffect(() => {
     const element = scrollRef.current;
@@ -6094,7 +5685,7 @@ export const Transcript = memo(function Transcript({
     if (pending === null || pending.frame !== null) return;
     pending.frame = requestAnimationFrame(() => {
       if (pendingResetRestoreRef.current !== pending) return;
-      olderIntentRef.current = false;
+      clearOlderIntent();
       const { anchor } = pending;
       if (anchor.atEnd) {
         landAtEnd();
@@ -6104,14 +5695,13 @@ export const Transcript = memo(function Transcript({
       // Reader was scrolled away from the end: NEVER snap to bottom on reset.
       // Recover by exact key, surviving fold member, same turn, or stay at the
       // top of the current window while keeping `atEnd = false`.
-      stickToBottomRef.current.stopScroll();
+      releaseFollow();
       const survived = resolveSurvivingAnchor(anchor);
       if (survived !== undefined) {
+        syncContentHeight(virtualizer);
         const offset = virtualizer.getOffsetForIndex(survived.index, 'start')?.[0] ?? 0;
         const targetOffset = Math.max(0, offset + (survived.exactKey ? anchor.offset : 0));
-        virtualizer.scrollToOffset(targetOffset, { align: 'start' });
-        const scroll = scrollRef.current;
-        if (scroll !== null) virtualizer.scrollOffset = scroll.scrollTop;
+        scrollToOffset(targetOffset, { align: 'start' });
         const targetNode = virtualNodesRef.current[survived.index];
         viewportAnchorRef.current = {
           atEnd: false,
@@ -6122,7 +5712,7 @@ export const Transcript = memo(function Transcript({
       }
       pendingResetRestoreRef.current = null;
     });
-  }, [loadError, loaded, resolveSurvivingAnchor, state.transcriptResetVersion, virtualNodes.length, virtualizer]);
+  }, [loadError, loaded, resolveSurvivingAnchor, state.transcriptResetVersion, virtualNodes.length, virtualizer, landAtEnd, isFollowingBottom, initialScrollDoneRef, clearOlderIntent, releaseFollow, syncContentHeight, scrollToOffset]);
 
   // ---- visibility: a hidden tab keeps its reader's place ----
   // While hidden the scroll box has no layout, so its scroll events report a
@@ -6140,14 +5730,13 @@ export const Transcript = memo(function Transcript({
       landAtEnd();
       viewportAnchorRef.current = { atEnd: true, key: undefined, offset: 0 };
     } else {
-      stickToBottomRef.current.stopScroll();
+      releaseFollow();
       const survived = resolveSurvivingAnchor(anchor);
       if (survived !== undefined) {
+        syncContentHeight(virtualizer);
         const offset = virtualizer.getOffsetForIndex(survived.index, 'start')?.[0] ?? 0;
         const targetOffset = Math.max(0, offset + (survived.exactKey ? anchor.offset : 0));
-        virtualizer.scrollToOffset(targetOffset, { align: 'start' });
-        const scroll = scrollRef.current;
-        if (scroll !== null) virtualizer.scrollOffset = scroll.scrollTop;
+        scrollToOffset(targetOffset, { align: 'start' });
         const targetNode = virtualNodesRef.current[survived.index];
         viewportAnchorRef.current = {
           atEnd: false,
@@ -6158,7 +5747,7 @@ export const Transcript = memo(function Transcript({
       }
     }
     if (sessionIdForLocate !== undefined) timelineBecameVisible(sessionIdForLocate, agentId);
-  }, [visible, virtualizer, agentId, sessionIdForLocate, resolveSurvivingAnchor]);
+  }, [visible, virtualizer, agentId, sessionIdForLocate, resolveSurvivingAnchor, landAtEnd, initialScrollDoneRef, releaseFollow, syncContentHeight, scrollToOffset]);
 
   // ---- unified locate entry (see lib/timelineLocate.ts) ----
   const liveRef = useRef({ loaded, loadError, hasMore: state.hasMoreHistory, fetchedOlder: state.fetchedOlder, olderError: state.olderError, coverage: state.historyCoverageKind, visible });
@@ -6187,9 +5776,9 @@ export const Transcript = memo(function Transcript({
     options?: { quiet?: boolean; signal?: AbortSignal },
   ): Promise<LocateOutcome> => {
     const intent = ++readingIntentRef.current;
-    olderIntentRef.current = false;
+    clearOlderIntent();
     seekRequestRef.current?.abort();
-    olderRequestRef.current?.abort();
+    abortOlderRequest();
     const request = new AbortController();
     seekRequestRef.current = request;
     const signal = options?.signal === undefined ? request.signal : anySignal([request.signal, options.signal]);
@@ -6217,7 +5806,7 @@ export const Transcript = memo(function Transcript({
       locateTargetRef.current = { key: timelineTargetKey(target), anchor: { ...viewportAnchorRef.current } };
       return { status: 'found' };
     }
-    stickToBottomRef.current.stopScroll();
+    releaseFollow();
     const turnHintKey = target.kind === 'turn' && sessionIdForLocate !== undefined
       ? `${sessionIdForLocate}\0${agentId}\0${normalizeTurnId(target.turnId)}`
       : undefined;
@@ -6314,7 +5903,7 @@ export const Transcript = memo(function Transcript({
     hit = resolve();
     if (hit === undefined) return { status: 'not-found' };
     let requestedIndex = hit.index;
-    virtualizer.scrollToIndex(requestedIndex, { align: 'center' });
+    scrollToIndex(requestedIndex, { align: 'center' });
     let element: HTMLElement | null = null;
     for (let frame = 0; frame < 120 && element === null; frame += 1) {
       await nextFrame();
@@ -6327,7 +5916,7 @@ export const Transcript = memo(function Transcript({
       // index needs a new request, not a reset of its reconciliation each frame.
       if (hit.index !== requestedIndex) {
         requestedIndex = hit.index;
-        virtualizer.scrollToIndex(requestedIndex, { align: 'center' });
+        scrollToIndex(requestedIndex, { align: 'center' });
       }
       const row = scroll.querySelector<HTMLElement>(`[data-transcript-virtual-item][data-index="${hit.index}"]`);
       if (row === null) continue;
@@ -6347,7 +5936,13 @@ export const Transcript = memo(function Transcript({
     if (cancelled()) return cancelOutcome();
     if (turnHintKey !== undefined) turnLocateHints.delete(turnHintKey);
     if (options?.quiet === true) return { status: 'found' };
-    element.scrollIntoView?.({ block: 'center' });
+    const releaseScrollIntoViewHold = holdProgrammaticScroll();
+    try {
+      element.scrollIntoView?.({ block: 'center' });
+      recordProgrammaticWrite();
+    } finally {
+      releaseScrollIntoViewHold();
+    }
     viewportAnchorRef.current = captureTranscriptAnchor(virtualizer, false, virtualNodesRef.current, isFollowingBottom());
     if (target.kind === 'annotation') element.focus({ preventScroll: true });
     recordLocateTarget(target);
@@ -6355,7 +5950,7 @@ export const Transcript = memo(function Transcript({
     flashed.classList.add('settings-card-flash');
     window.setTimeout(() => { flashed.classList.remove('settings-card-flash'); }, 1800);
     return { status: 'found' };
-  }, [virtualizer, readSeekStructure, controller, agentId]);
+  }, [virtualizer, readSeekStructure, controller, agentId, isFollowingBottom, landAtEnd, initialScrollDoneRef, clearOlderIntent, abortOlderRequest, releaseFollow, scrollToIndex, holdProgrammaticScroll, recordProgrammaticWrite, nextFrame, recordLocateTarget, sessionIdForLocate]);
   const locateFloorBlock = useCallback(
     (blockId: string) => { void locate({ kind: 'block', blockId }); },
     [locate],
@@ -6386,9 +5981,6 @@ export const Transcript = memo(function Transcript({
   // The reader's place belongs to a visit, not to the page: coming back to an
   // earlier visit restores that visit's own anchor and folds, while a new visit
   // still starts at the latest message.
-  const navVisitRef = useRef<string | null>(null);
-  const navRestoredVisitRef = useRef<string | null>(null);
-  const navRestorePendingRef = useRef(false);
   const [readingRestoreFailed, setReadingRestoreFailed] = useState<string | null>(null);
   const departingReadingAnchorRef = useRef<TranscriptViewportAnchor | null>(null);
   const readingKey = sessionIdForLocate === undefined ? 'timeline:unsessioned' : timelineSnapshotKey(sessionIdForLocate, agentId);
@@ -6421,9 +6013,9 @@ export const Transcript = memo(function Transcript({
   const restoreReading = useCallback(async (snapshot: TimelineReadingSnapshot, restoreSignal: AbortSignal): Promise<void> => {
     setReadingRestoreFailed(null);
     const intent = ++readingIntentRef.current;
-    olderIntentRef.current = false;
+    clearOlderIntent();
     seekRequestRef.current?.abort();
-    olderRequestRef.current?.abort();
+    abortOlderRequest();
     const request = new AbortController();
     seekRequestRef.current = request;
     const signal = anySignal([request.signal, restoreSignal]);
@@ -6491,7 +6083,7 @@ export const Transcript = memo(function Transcript({
           landAtEnd();
           return;
         }
-        stickToBottomRef.current.stopScroll();
+        releaseFollow();
         const hit = anchor.key === undefined ? undefined : resolveAnchorRow(anchor.key, anchorFallback);
         if (hit === undefined) return;
         if (hit.foldId !== undefined) {
@@ -6505,9 +6097,15 @@ export const Transcript = memo(function Transcript({
         const resolve = () => anchor.key === undefined ? undefined : resolveAnchorRow(anchor.key, anchorFallback);
         const current = resolve();
         const restoredOffset = current?.exactKey === false ? 0 : anchor.offset;
-        const offset = current === undefined ? undefined : virtualizer.getOffsetForIndex(current.index, 'start')?.[0];
-        if (offset !== undefined) virtualizer.scrollToOffset(Math.max(0, offset + restoredOffset), { align: 'start' });
-        await settleRestoredAnchor(scrollRef.current, resolve, restoredOffset, cancelled, virtualizer);
+        const releaseRestoreHold = holdProgrammaticScroll();
+        try {
+          syncContentHeight(virtualizer);
+          const offset = current === undefined ? undefined : virtualizer.getOffsetForIndex(current.index, 'start')?.[0];
+          if (offset !== undefined) scrollToOffset(Math.max(0, offset + restoredOffset), { align: 'start' });
+          await settleRestoredAnchor(scrollRef.current, resolve, restoredOffset, cancelled, virtualizer, 1, scrollOps);
+        } finally {
+          releaseRestoreHold();
+        }
       },
       beginRestore: () => {
         navRestorePendingRef.current = true;
@@ -6538,11 +6136,9 @@ export const Transcript = memo(function Transcript({
       // History reached the beginning cleanly without a load error: settle at
       // the top of the available timeline instead of showing a false load-error
       // toast or a retry pill that cannot find a removed/rekeyed anchor.
-      stickToBottomRef.current.stopScroll();
+      releaseFollow();
       if (virtualNodesRef.current.length > 0) {
-        virtualizer.scrollToOffset(0, { align: 'start' });
-        const scroll = scrollRef.current;
-        if (scroll !== null) virtualizer.scrollOffset = scroll.scrollTop;
+        scrollToOffset(0, { align: 'start' });
         const firstNode = virtualNodesRef.current[0];
         viewportAnchorRef.current = {
           atEnd: false,
@@ -6556,7 +6152,7 @@ export const Transcript = memo(function Transcript({
     const failure = t('locate.failedLoad');
     setReadingRestoreFailed(failure);
     throw new Error(failure);
-  }, [nextFrame, resolveAnchorRow, state.transcriptResetVersion, t, virtualizer, readSeekStructure, controller, agentId]);
+  }, [nextFrame, resolveAnchorRow, state.transcriptResetVersion, t, virtualizer, readSeekStructure, controller, agentId, landAtEnd, initialScrollDoneRef, clearOlderIntent, abortOlderRequest, releaseFollow, holdProgrammaticScroll, syncContentHeight, scrollToOffset, scrollOps]);
   const reading = useNavSnapshotAdapter<TimelineReadingSnapshot>(readingKey, {
     // Reading a place back only makes sense once this transcript has rows: a
     // not-yet-loaded timeline would page history for an anchor it cannot see.
@@ -6610,10 +6206,10 @@ export const Transcript = memo(function Transcript({
   useInsertionEffect(() => () => {
     departingRef.current = true;
     readingIntentRef.current += 1;
-    olderIntentRef.current = false;
+    clearOlderIntent();
     departingReadingAnchorRef.current = visibleRef.current && scrollRef.current?.isConnected === true && virtualizer.scrollElement === scrollRef.current
       ? captureTranscriptAnchor(virtualizer, true, virtualNodesRef.current, isFollowingBottom()) : navViewportAnchorRef.current;
-  }, [reading.visitId, virtualizer]);
+  }, [reading.visitId, virtualizer, isFollowingBottom, clearOlderIntent]);
   useLayoutEffect(() => {
     departingRef.current = false;
     departingReadingAnchorRef.current = null;
@@ -6621,8 +6217,8 @@ export const Transcript = memo(function Transcript({
   useEffect(() => { setReadingRestoreFailed(null); }, [reading.visitId]);
   useEffect(() => () => {
     seekRequestRef.current?.abort();
-    olderRequestRef.current?.abort();
-  }, [reading.visitId, visible]);
+    abortOlderRequest();
+  }, [reading.visitId, visible, abortOlderRequest]);
   useTimelineVisitLocator(sessionIdForLocate, agentId);
 
   // ---- find in this conversation (Ctrl/⌘+F; lib/timelineFind.ts) ----
@@ -6770,11 +6366,17 @@ export const Transcript = memo(function Transcript({
     }
     const scroll = scrollRef.current;
     if (range === undefined || scroll === null) return false;
-    scrollRangeIntoView(range, scroll);
+    const releaseFindHold = holdProgrammaticScroll();
+    try {
+      scrollRangeIntoView(range, scroll);
+      recordProgrammaticWrite();
+    } finally {
+      releaseFindHold();
+    }
     viewportAnchorRef.current = captureTranscriptAnchor(virtualizer, false, virtualNodesRef.current, isFollowingBottom());
     paintFind();
     return true;
-  }, [findReveal, locate, findScope, paintFind, virtualizer]);
+  }, [findReveal, locate, findScope, paintFind, virtualizer, isFollowingBottom, holdProgrammaticScroll, recordProgrammaticWrite, nextFrame]);
   const handleFindClear = useCallback(() => {
     findLandTokenRef.current += 1;
     findCurrentRef.current = null;
@@ -7347,14 +6949,15 @@ export const Transcript = memo(function Transcript({
           onLocate={(rowKey) => {
             const index = nodeIndexes.get(rowKey);
             if (index === undefined) return;
-            stickToBottomRef.current.stopScroll();
-            virtualizer.scrollToIndex(index, { align: 'center' });
+            releaseFollow();
+            scrollToIndex(index, { align: 'center' });
           }}
           onDismiss={activeTranscriptMedia.dismissPaused}
         />
       ) : null}
       <JumpToBottom
         virtualizer={virtualizer}
+        following={timelineFollow.follow.mode === 'following'}
         tailKey={lastKey}
         streaming={streamingNow}
         failedTail={failedTailTurnId !== undefined}
