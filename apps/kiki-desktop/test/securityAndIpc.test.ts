@@ -75,6 +75,17 @@ describe('host path and URL safety', () => {
 
     expect(await validateHostPath('/C:/docs/readme.md', 'open', 'win32')).toBe('C:/docs/readme.md');
     expect(await validateHostPath('C:/tools/run.exe', 'reveal', 'win32')).toBe('C:/tools/run.exe');
+    expect(await validateHostPath('~/.kiki/recipes/', 'open', 'win32', 'C:/Users/demo')).toBe('C:/Users/demo/.kiki/recipes/');
+    expect(await validateHostPath('~\\.kiki\\config.toml', 'reveal', 'win32', 'C:/Users/demo')).toBe('C:/Users/demo/.kiki/config.toml');
+    expect(await validateHostPath('~', 'open', 'linux', '/home/demo')).toBe('/home/demo');
+    await expect(validateHostPath('~otheruser/secret.txt', 'open', 'linux', '/home/demo')).rejects.toThrow(/absolute/);
+
+    const dirHost = makeTempDir();
+    const dotJsDir = join(dirHost, 'folder.js');
+    await import('node:fs/promises').then((fs) => fs.mkdir(dotJsDir, { recursive: true }));
+    expect(await validateHostPath(dirHost, 'open', process.platform)).toBe(dirHost);
+    expect(await validateHostPath(dotJsDir, 'reveal', 'win32')).toBe(dotJsDir);
+    await expect(validateHostPath(dotJsDir, 'open', 'win32')).rejects.toThrow(/executable/);
   });
 
   it('blocks internal webview hosts, document origins, non-http(s)/mailto schemes, and control characters', () => {

@@ -7,13 +7,17 @@ import { FsErrors } from '#/workspace/workspaceFs/internal/errors';
 
 export const fsBrowseQuerySchema = z.object({
   path: z.string().min(1).optional(),
+  include_files: z.preprocess(
+    (value) => (value === 'true' || value === '1' || value === 1 || value === true ? true : value === 'false' || value === '0' || value === 0 || value === false ? false : value),
+    z.boolean().optional(),
+  ),
 });
 export type FsBrowseQuery = z.infer<typeof fsBrowseQuerySchema>;
 
 export const fsBrowseEntrySchema = z.object({
   name: z.string().min(1),
   path: z.string().min(1),
-  is_dir: z.literal(true),
+  is_dir: z.boolean(),
 });
 export type FsBrowseEntry = z.infer<typeof fsBrowseEntrySchema>;
 
@@ -21,8 +25,13 @@ export const fsBrowseResponseSchema = z.object({
   path: z.string().min(1),
   parent: z.string().min(1).nullable(),
   entries: z.array(fsBrowseEntrySchema),
+  truncated: z.boolean().optional(),
 });
 export type FsBrowseResponse = z.infer<typeof fsBrowseResponseSchema>;
+
+export interface FsBrowseOptions {
+  readonly includeFiles?: boolean;
+}
 
 export const fsHomeResponseSchema = z.object({
   home: z.string().min(1),
@@ -62,7 +71,7 @@ export class HostFolderPermissionError extends Error2 {
 export interface IHostFolderBrowser {
   readonly _serviceBrand: undefined;
 
-  browse(absPath?: string): Promise<FsBrowseResponse>;
+  browse(absPath?: string, options?: FsBrowseOptions): Promise<FsBrowseResponse>;
   home(): Promise<FsHomeResponse>;
 }
 
@@ -70,3 +79,5 @@ export const IHostFolderBrowser: ServiceIdentifier<IHostFolderBrowser> =
   createDecorator<IHostFolderBrowser>('hostFolderBrowser');
 
 export const RECENT_ROOTS_LIMIT = 8;
+export const HOST_FOLDER_BROWSE_LIMIT = 500;
+export const HOST_FOLDER_BROWSE_SYMLINK_LIMIT = 64;

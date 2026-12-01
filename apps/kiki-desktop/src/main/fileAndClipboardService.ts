@@ -10,6 +10,7 @@ import {
   writeFile,
   type FileHandle,
 } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { atomicWriteBytes, replaceFileNonDestructive } from '@kiki/kaos/atomic-fs';
 import { pastedMediaType } from '@kiki/session-core/composer';
@@ -69,8 +70,13 @@ const LINUX_EXECUTABLE_EXTENSIONS = new Set(['desktop']);
 const MAX_SAVE_CHUNK_BYTES = 64 * 1024;
 const MAX_SELECTED_TOKENS = 512;
 
-export function normalizeIncomingHostPath(rawPath: string): string {
-  return /^\/[A-Za-z]:[\\/]/.test(rawPath) ? rawPath.slice(1) : rawPath;
+export function normalizeIncomingHostPath(rawPath: string, homeDir: string = homedir()): string {
+  const unrooted = /^\/[A-Za-z]:[\\/]/.test(rawPath) ? rawPath.slice(1) : rawPath;
+  if (unrooted === '~') return homeDir;
+  if (unrooted.startsWith('~/') || unrooted.startsWith('~\\')) {
+    return join(homeDir, unrooted.slice(2));
+  }
+  return unrooted;
 }
 
 export function isRemoteOrDevicePath(rawPath: string): boolean {
@@ -101,8 +107,14 @@ export async function validateHostPath(
   rawPath: string,
   op: HostPathOp,
   platform: NodeJS.Platform = process.platform,
+  homeDir: string = homedir(),
 ): Promise<string> {
-  const target = normalizeIncomingHostPath(rawPath);
+  if (rawPath.trim() === '' || isRemoteOrDevicePath(rawPath)) {
+    throw new Error(
+      `Host path ${rawPath} must be a plain local drive path (no UNC, device, or verbatim prefix)`,
+    );
+  }
+  const target = normalizeIncomingHostPath(rawPath, homeDir);
   if (target.trim() === '' || isRemoteOrDevicePath(target)) {
     throw new Error(
       `Host path ${rawPath} must be a plain local drive path (no UNC, device, or verbatim prefix)`,

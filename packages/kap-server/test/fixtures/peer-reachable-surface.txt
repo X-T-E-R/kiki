@@ -101,6 +101,7 @@ REST worktree: GET /worktrees/{worktreeId}
 REST worktreeInspect: POST /worktrees/{worktreeId}:inspect
 REST fsSearch: POST /sessions/{sessionId}/fs:search
 REST fsRead: POST /sessions/{sessionId}/fs:read
+REST fsList: POST /sessions/{sessionId}/fs:list
 REST draftFsSearch: POST /workspace/fs:search
 REST htmlPreviewOpen: POST /fs:html-preview
 REST htmlPreviewClose: DELETE /fs:html-preview/{previewId}

@@ -185,6 +185,7 @@ export type { ProviderConfig } from '@kiki/agent-core-v2/kosong/provider/provide
 export type { AuthStatus } from '@kiki/agent-core-v2/app/auth/auth';
 export type { ExperimentalFeatureState } from '@kiki/agent-core-v2/app/flag/flag';
 export type {
+  FsBrowseOptions,
   FsBrowseResponse,
   FsHomeResponse,
 } from '@kiki/agent-core-v2/app/hostFolderBrowser/hostFolderBrowser';

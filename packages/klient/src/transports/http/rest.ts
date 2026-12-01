@@ -22,6 +22,8 @@ import type {
   ConfigResponse,
   CronRunResult,
   CronScriptExecution,
+  FsBrowseResponse,
+  FsListResponse,
   FsReadResponse,
   FsSearchResponse,
   GetCatalogProviderResponse,
@@ -384,6 +386,10 @@ export function createHttpRestFacade(transport: HttpRestTransport, validator?: H
       ),
       fsSearch: (sessionId: string, body, options) => transport.json<FsSearchResponse>(
         `/sessions/${encodeURIComponent(sessionId)}/fs:search`,
+        { method: 'POST', body, signal: options?.signal, timeoutMs: options?.timeoutMs },
+      ),
+      fsList: (sessionId: string, body = {}, options) => transport.json<FsListResponse>(
+        `/sessions/${encodeURIComponent(sessionId)}/fs:list`,
         { method: 'POST', body, signal: options?.signal, timeoutMs: options?.timeoutMs },
       ),
       fsRead: (sessionId: string, body, options) => transport.json<FsReadResponse>(
@@ -855,6 +861,14 @@ export function createHttpRestFacade(transport: HttpRestTransport, validator?: H
     },
 
     filesystem: {
+      browseHostFolder: (path, options) => transport.json<FsBrowseResponse>('/fs:browse', {
+        query: {
+          ...(path === undefined ? {} : { path }),
+          ...(options?.includeFiles === true ? { include_files: 'true' } : {}),
+        },
+        signal: options?.signal,
+        timeoutMs: options?.timeoutMs,
+      }),
       openHtmlPreview: (input: import('@kiki/protocol').HtmlPreviewRequest, options?: HttpRestRequestOptions) => transport.json<import('@kiki/protocol').HtmlPreviewResponse>('/fs:html-preview', { ...options, method: 'POST', body: input }),
       closeHtmlPreview: async (previewId: string, options?: HttpRestRequestOptions) => { await transport.json<null>(`/fs:html-preview/${encodeURIComponent(previewId)}`, { ...options, method: 'DELETE' }); },
       readHostFile: (path: string, options?: HttpRestRequestOptions) => transport.raw(

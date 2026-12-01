@@ -36,11 +36,13 @@ import type { ConversationShellSlots } from './ConversationShell';
 import { useMediaPreview } from './mediaPreviewContext';
 import { PreviewAttachmentView } from './preview/AttachmentTabView';
 import { BinaryTabView } from './preview/BinaryTabView';
+import { DirectoryTabView } from './preview/DirectoryTabView';
 import { DocumentTabView } from './preview/DocumentTabView';
 import { ImageTabView } from './preview/ImageTabView';
 import { AudioTabView, VideoTabView } from './preview/MediaTabView';
 import { TabContextMenu } from './preview/ResourceHeader';
 import {
+  canReadPreviewDirectory,
   clampPreviewWidth,
   computeFileWriteCounts,
   DEFAULT_PREVIEW_WIDTH,
@@ -49,6 +51,7 @@ import {
   isLocalKikiComputer,
   MAX_PREVIEW_WIDTH,
   measurePreviewMaxAvailableWidth,
+  PreviewReadFailureView,
   relativeToCwd,
   useFileOpeners,
   usePreviewReadingScroll,
@@ -308,7 +311,8 @@ export function PreviewWorkspace({
         current.originalReadable === state.originalReadable &&
         current.losslessUtf8 === state.losslessUtf8 &&
         current.truncated === state.truncated &&
-        current.failureReason === state.failureReason
+        current.failureReason === state.failureReason &&
+        current.isDirectory === state.isDirectory
       ) {
         return previous;
       }
@@ -755,6 +759,7 @@ function PreviewResourceTabView({
       externalReloadNonce={externalReloadNonce}
       onCloseTab={onCloseTab}
       onOpenImage={onOpenImage}
+      onOpenFile={onOpenCurrentFile}
       reportDirty={reportDirty}
       onReadStateChange={onReadStateChange}
       position={position}
@@ -774,6 +779,7 @@ function HostFileResourceTabView({
   externalReloadNonce,
   onCloseTab,
   onOpenImage,
+  onOpenFile,
   reportDirty,
   onReadStateChange,
   position,
@@ -789,6 +795,7 @@ function HostFileResourceTabView({
   readonly externalReloadNonce?: number;
   readonly onCloseTab?: () => void;
   readonly onOpenImage: (src: string, name?: string, sourcePath?: string) => void;
+  readonly onOpenFile?: (path: string) => void;
   readonly reportDirty: (path: string, dirty: boolean) => void;
   readonly onReadStateChange?: (state: PreviewReadState) => void;
   readonly position?: { readonly top: number; readonly left?: number };
@@ -802,7 +809,35 @@ function HostFileResourceTabView({
   const localKikiComputer = isLocalKikiComputer(connection);
   const openers = useFileOpeners();
   const { panelRef, onReadingReady } = usePreviewReadingScroll(visible, position, onScrollPosition, navigation);
-  const hasKnownExtension = basenameOf(filePath).includes('.');
+  const baseName = basenameOf(filePath);
+  const dotIndex = baseName.indexOf('.');
+  const hasKnownExtension = dotIndex > 0 && dotIndex < baseName.length - 1;
+  const explicitDir =
+    path.endsWith('/') || path.endsWith('\\') || navigation?.isDirectory === true;
+  const canBrowse = canReadPreviewDirectory(connection?.client, {
+    sessionId,
+    workspaceRoot,
+    localKikiComputer,
+    remoteBrokered: connection?.connectionSource === 'remote',
+  });
+  const [latchedDirPath, setLatchedDirPath] = useState<string | null>(() => (explicitDir ? filePath : null));
+  useEffect(() => {
+    if (explicitDir) setLatchedDirPath(filePath);
+  }, [explicitDir, filePath]);
+  const isDirectory = explicitDir || latchedDirPath === filePath;
+  const handleChildReadStateChange = useCallback(
+    (state: PreviewReadState) => {
+      if (canBrowse && state.status === 'failed' && state.failureReason === 'folder') {
+        setLatchedDirPath(filePath);
+        return;
+      }
+      onReadStateChange?.(state);
+    },
+    [canBrowse, filePath, onReadStateChange],
+  );
+  const handleDetectDirectory = useCallback(() => {
+    setLatchedDirPath(filePath);
+  }, [filePath]);
 
   return (
     <div
@@ -812,7 +847,25 @@ function HostFileResourceTabView({
       className={`min-h-0 flex-1 flex-col ${visible ? 'flex' : 'hidden'}`}
       data-preview-tabpanel={path}
     >
-      {resourceType === 'image' ? (
+      {canBrowse && isDirectory ? (
+        <DirectoryTabView
+          path={filePath}
+          sessionId={sessionId}
+          workspaceRoot={workspaceRoot}
+          visible={visible}
+          navigation={navigation}
+          externalReloadNonce={externalReloadNonce}
+          onCloseTab={onCloseTab}
+          onOpenFile={onOpenFile}
+          onReadStateChange={onReadStateChange}
+        />
+      ) : isDirectory && !canBrowse ? (
+        <PreviewReadFailureView
+          reason="folder"
+          path={filePath}
+          onCloseTab={onCloseTab}
+        />
+      ) : resourceType === 'image' ? (
         <ImageTabView
           path={filePath}
           sessionId={sessionId}
@@ -822,7 +875,7 @@ function HostFileResourceTabView({
           externalReloadNonce={externalReloadNonce}
           onOpenImage={onOpenImage}
           onCloseTab={onCloseTab}
-          onReadStateChange={onReadStateChange}
+          onReadStateChange={handleChildReadStateChange}
         />
       ) : resourceType === 'video' ? (
         <VideoTabView
@@ -834,7 +887,7 @@ function HostFileResourceTabView({
           fileWriteEpoch={fileWriteEpoch}
           externalReloadNonce={externalReloadNonce}
           onCloseTab={onCloseTab}
-          onReadStateChange={onReadStateChange}
+          onReadStateChange={handleChildReadStateChange}
         />
       ) : resourceType === 'audio' ? (
         <AudioTabView
@@ -846,7 +899,7 @@ function HostFileResourceTabView({
           fileWriteEpoch={fileWriteEpoch}
           externalReloadNonce={externalReloadNonce}
           onCloseTab={onCloseTab}
-          onReadStateChange={onReadStateChange}
+          onReadStateChange={handleChildReadStateChange}
         />
       ) : resourceType === 'pdf' || resourceType === 'office' ? (
         <DocumentTabView
@@ -886,6 +939,7 @@ function HostFileResourceTabView({
           sessionId={sessionId}
           workspaceRoot={workspaceRoot}
           visible={visible}
+          onDetectDirectory={canBrowse ? handleDetectDirectory : undefined}
         />
       ) : (
         <TextTabView
@@ -899,7 +953,7 @@ function HostFileResourceTabView({
           externalReloadNonce={externalReloadNonce}
           onCloseTab={onCloseTab}
           reportDirty={reportDirty}
-          onReadStateChange={onReadStateChange}
+          onReadStateChange={handleChildReadStateChange}
           onReadingReady={onReadingReady}
         />
       )}

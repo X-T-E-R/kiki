@@ -7,7 +7,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import type { HtmlPreviewNetworkMode } from '@kiki/protocol';
 import { mentionToken } from '@kiki/session-core/composer';
-import { basenameOf, resolveHostPath, type FileReference, type MediaRef } from '@kiki/session-core/composer/media';
+import { basenameOf, joinPath, resolveHostPath, type FileReference, type MediaRef } from '@kiki/session-core/composer/media';
 import type { SessionViewState } from '@kiki/session-core/session';
 import { errorToText } from '@kiki/session-core/util';
 import { useHost, type HostAdapter } from '#/host';
@@ -168,7 +168,7 @@ function decodeBase64ToBytes(encoded: string): Uint8Array {
   const binary = atob(encoded);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
+    bytes[i] = binary.codePointAt(i);
   }
   return bytes;
 }
@@ -397,6 +397,121 @@ function isSessionFsPathEscapeError(error: unknown): boolean {
   return message.includes('escapes') || message.includes('fs.path_escapes');
 }
 
+export interface DirectoryEntryItem {
+  readonly name: string;
+  readonly path: string;
+  readonly isDir: boolean;
+  readonly size?: number;
+}
+
+export interface DirectoryListingResult {
+  readonly path: string;
+  readonly parent: string | null;
+  readonly entries: readonly DirectoryEntryItem[];
+  readonly truncated: boolean;
+}
+
+export function canReadPreviewDirectory(
+  client: KikiClient | undefined,
+  scope: SessionWorkspaceReadScope,
+): boolean {
+  if (client === undefined) return false;
+  const hasHostBrowse = typeof (client as { browseHostFolder?: unknown }).browseHostFolder === 'function';
+  const hasSessionList =
+    scope.sessionId !== undefined && typeof (client as { fsList?: unknown }).fsList === 'function';
+  return hasHostBrowse || hasSessionList;
+}
+
+async function listWorkspaceDirectoryViaSession(
+  client: KikiClient,
+  sessionId: string,
+  path: string,
+  workspaceRoot: string | undefined,
+  options?: { readonly signal?: AbortSignal },
+): Promise<DirectoryListingResult> {
+  const relPath = toWorkspaceRelativePath(path, workspaceRoot);
+  if (relPath === undefined || workspaceRoot === undefined) throw makeRemoteUnreadableError();
+  const res = await client.fsList(
+    sessionId,
+    {
+      path: relPath,
+      depth: 1,
+      limit: 500,
+      show_hidden: true,
+      follow_gitignore: false,
+      sort: 'type_first',
+    },
+    { signal: options?.signal },
+  );
+  const cleanRoot = normalizeHostFilePath(workspaceRoot);
+  const normalizedPath = normalizeHostFilePath(path, workspaceRoot);
+  let parent: string | null = null;
+  if (relPath !== '.') {
+    const slash = relPath.lastIndexOf('/');
+    parent = slash === -1 ? cleanRoot : joinPath(cleanRoot, relPath.slice(0, slash));
+  }
+  const entries: DirectoryEntryItem[] = res.items.map((item) => ({
+    name: item.name,
+    path: joinPath(cleanRoot, item.path),
+    isDir: item.kind === 'directory',
+    size: item.size,
+  }));
+  return {
+    path: normalizedPath,
+    parent,
+    entries,
+    truncated: res.truncated,
+  };
+}
+
+export async function readPreviewDirectory(
+  client: KikiClient,
+  path: string,
+  scope: SessionWorkspaceReadScope,
+  options?: { readonly signal?: AbortSignal },
+): Promise<DirectoryListingResult> {
+  const hasHostBrowse = typeof (client as { browseHostFolder?: unknown }).browseHostFolder === 'function';
+  const canUseSessionFs =
+    scope.sessionId !== undefined && typeof (client as { fsList?: unknown }).fsList === 'function';
+  const listViaHost = async (): Promise<DirectoryListingResult> => {
+    const res = await client.browseHostFolder(path, { includeFiles: true, signal: options?.signal });
+    return {
+      path: res.path,
+      parent: res.parent,
+      entries: res.entries.map((entry) => ({
+        name: entry.name,
+        path: entry.path,
+        isDir: entry.is_dir,
+      })),
+      truncated: res.truncated === true,
+    };
+  };
+  if (scope.localKikiComputer === false && canUseSessionFs) {
+    try {
+      return await listWorkspaceDirectoryViaSession(client, scope.sessionId!, path, scope.workspaceRoot, options);
+    } catch (error) {
+      if (scope.remoteBrokered !== true && isSessionFsPathEscapeError(error) && hasHostBrowse) {
+        return listViaHost();
+      }
+      throw error;
+    }
+  }
+  if (hasHostBrowse) {
+    try {
+      return await listViaHost();
+    } catch (error) {
+      if (canUseSessionFs && isRemoteUnavailableError(error)) {
+        return listWorkspaceDirectoryViaSession(client, scope.sessionId!, path, scope.workspaceRoot, options);
+      }
+      throw error;
+    }
+  }
+  if (canUseSessionFs) {
+    return listWorkspaceDirectoryViaSession(client, scope.sessionId!, path, scope.workspaceRoot, options);
+  }
+  throw makeRemoteUnreadableError();
+}
+
 export async function readPreviewFileText(
   client: KikiClient,
   path: string,
@@ -589,6 +704,7 @@ export async function downloadHostFile(
 export function useFileOpeners(): {
   readonly reveal?: (path: string) => void;
   readonly open?: (path: string) => void;
+  readonly openFolder?: (path: string) => void;
 } | null {
   const host = useHost();
   const { t } = useI18n();
@@ -612,6 +728,25 @@ export function useFileOpeners(): {
           : (path: string) => {
               runToastAction(t('file.openDefaultApp'), () => openPath(resolveHostPath(path, cwd)));
             },
+      openFolder: (path: string) => {
+        runToastAction(t('preview.openInFileManager'), async () => {
+          const target = resolveHostPath(path, cwd);
+          if (openPath !== undefined && revealPath !== undefined) {
+            try {
+              await openPath(target);
+              return;
+            } catch {
+              await revealPath(target);
+              return;
+            }
+          }
+          if (openPath !== undefined) {
+            await openPath(target);
+            return;
+          }
+          await revealPath!(target);
+        });
+      },
     };
   }, [cwd, localComputer, revealPath, openPath, t]);
 }
@@ -739,6 +874,16 @@ export function PreviewReadFailureView({
             className={BODY_ACTION_CLASS}
           >
             {t('preview.closeTab')}
+          </button>
+        ) : null}
+        {reason === 'folder' && path !== undefined && openers?.open !== undefined ? (
+          <button
+            type="button"
+            data-open-in-file-manager
+            onClick={() => { openers.open!(path); }}
+            className={BODY_ACTION_CLASS}
+          >
+            {t('preview.openInFileManager')}
           </button>
         ) : null}
         {reason === 'folder' && path !== undefined && openers?.reveal !== undefined ? (

@@ -25,7 +25,8 @@ interface Envelope<T> {
 interface BrowseWire {
   path: string;
   parent: string | null;
-  entries: { name: string; path: string; is_dir: true }[];
+  entries: { name: string; path: string; is_dir: boolean }[];
+  truncated?: boolean;
 }
 
 interface HomeWire {
@@ -123,13 +124,15 @@ describe('server-v2 /api workspaceFs surfaces', () => {
       expect(rootRes.body.data.parent).toBeNull();
     });
 
-    it('lists only directories and sorts dot-directories after regular ones', async () => {
+    it('lists only directories by default and includes files sorted dirs-first when include_files=true', async () => {
       const root = await nextDir('browse');
       await Promise.all([
         mkdir(join(root, '.zeta')),
         mkdir(join(root, 'alpha')),
         mkdir(join(root, 'beta')),
+        writeFile(join(root, '.env'), 'K=1'),
         writeFile(join(root, 'README.md'), 'hi'),
+        writeFile(join(root, 'app.ts'), 'export {};'),
       ]);
       const resolved = await realpath(root);
       const { body } = await getJson<BrowseWire>(`/api/fs:browse?path=${encodeURIComponent(root)}`);
@@ -140,6 +143,28 @@ describe('server-v2 /api workspaceFs surfaces', () => {
         expect(entry.is_dir).toBe(true);
         expect(entry.path).toBe(join(resolved, entry.name));
       }
+
+      const withFiles = await client.rest!.filesystem.browseHostFolder(root, { includeFiles: true });
+      expect(withFiles.path).toBe(resolved);
+      expect(withFiles.entries.map((e) => [e.name, e.is_dir])).toEqual([
+        ['alpha', true],
+        ['beta', true],
+        ['.zeta', true],
+        ['app.ts', false],
+        ['README.md', false],
+        ['.env', false],
+      ]);
+      expect(withFiles.truncated).toBeUndefined();
+    });
+
+    it('caps include_files browse results at 500 entries and sets truncated=true', async () => {
+      const root = await nextDir('browse-cap');
+      await Promise.all(
+        Array.from({ length: 510 }, (_, i) => writeFile(join(root, `f-${String(i).padStart(3, '0')}.txt`), '')),
+      );
+      const res = await client.rest!.filesystem.browseHostFolder(root, { includeFiles: true });
+      expect(res.entries).toHaveLength(500);
+      expect(res.truncated).toBe(true);
     });
 
     it.each([

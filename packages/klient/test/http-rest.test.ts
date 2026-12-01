@@ -304,8 +304,8 @@ describe('HTTP REST domains', () => {
   it('downloads remote document preview assets through the binary broker', async () => {
     const bytes = new Uint8Array([137, 80, 78, 71]);
     const transport = createConnectionTransport({ endpoint: 'http://example.test', token: 'secret', connectionId: '11111111-1111-4111-8111-111111111111', fetch: (async (input, init) => {
-      expect(String(input)).toBe('http://example.test/api/remote-connections/11111111-1111-4111-8111-111111111111/download');
-      expect(JSON.parse(String(init?.body))).toMatchObject({ operation: 'documentPreviewAsset', params: { sessionId: 'session', assetId: 'page-1' } });
+      expect(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url).toBe('http://example.test/api/remote-connections/11111111-1111-4111-8111-111111111111/download');
+      expect(jsonRequestBody(init?.body)).toMatchObject({ operation: 'documentPreviewAsset', params: { sessionId: 'session', assetId: 'page-1' } });
       return new Response(bytes, { headers: { 'content-type': 'image/png' } });
     }) as typeof fetch });
     const response = await transport.fetch('http://remote.test/api/sessions/session/document-preview/assets/page-1');
@@ -454,7 +454,7 @@ describe('HTTP REST domains', () => {
       const pinned = await channel.rest.workspaces.updateCatalog(entry.id, { pinned: true });
       expect(renamed).toEqual(entry);
       expect(pinned).toEqual(entry);
-      expect(Object.keys(renamed).sort()).toEqual(['created_at', 'id', 'last_opened_at', 'name', 'pinned', 'root']);
+      expect(Object.keys(renamed).toSorted()).toEqual(['created_at', 'id', 'last_opened_at', 'name', 'pinned', 'root']);
       expect(renamed).not.toHaveProperty('session_count');
       expect(renamed).not.toHaveProperty('isGit');
       expect(await channel.rest.workspaces.rename(entry.id, 'Renamed')).toEqual(full);
@@ -1222,7 +1222,7 @@ describe('HTTP REST domains', () => {
       connectionId: '11111111-1111-4111-8111-111111111111',
       fetch: (async (input, init) => {
         calls.push({
-          url: String(input),
+          url: typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
           method: init?.method ?? 'GET',
           body: init?.body === undefined ? undefined : jsonRequestBody(init.body),
         });
@@ -1257,6 +1257,61 @@ describe('HTTP REST domains', () => {
       await expect(
         channel.rest.filesystem.previewHostFile('/tmp/secret.txt', 512_000),
       ).rejects.toThrow('Operation is not available to a remote space');
+      await expect(
+        channel.rest.filesystem.browseHostFolder('/tmp', { includeFiles: true }),
+      ).rejects.toThrow('Operation is not available to a remote space');
+    } finally {
+      await channel.close();
+    }
+  });
+
+  it('forwards session fsList through the remote-space broker', async () => {
+    const calls: { url: string; method: string; body: unknown }[] = [];
+    const listResult = {
+      items: [
+        { path: 'src/index.ts', name: 'index.ts', kind: 'file' as const, size: 20, modified_at: '2026-01-01T00:00:00.000Z' },
+      ],
+      truncated: false,
+    };
+    const transport = createConnectionTransport({
+      endpoint: 'http://local-broker.test',
+      token: 'local-owner-token',
+      connectionId: '11111111-1111-4111-8111-111111111111',
+      fetch: (async (input, init) => {
+        calls.push({
+          url: typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
+          method: init?.method ?? 'GET',
+          body: init?.body === undefined ? undefined : jsonRequestBody(init.body),
+        });
+        return envelope(listResult);
+      }) as typeof fetch,
+    });
+    const channel = new HttpChannel({
+      endpoint: 'http://remote.test',
+      fetch: transport.fetch,
+    });
+    try {
+      await expect(
+        channel.rest.sessions.fsList('session-one', {
+          path: 'src',
+          depth: 1,
+          limit: 500,
+          sort: 'type_first',
+        }),
+      ).resolves.toEqual(listResult);
+      expect(calls).toEqual([
+        {
+          url: 'http://local-broker.test/api/remote-connections/11111111-1111-4111-8111-111111111111/call',
+          method: 'POST',
+          body: {
+            operation: 'fsList',
+            params: { sessionId: 'session-one' },
+            query: {},
+            body: { path: 'src', depth: 1, limit: 500, sort: 'type_first' },
+            headers: { ifNoneMatch: undefined, range: undefined },
+          },
+        },
+      ]);
     } finally {
       await channel.close();
     }
@@ -1876,7 +1931,7 @@ describe('filesystem.previewHostFile (#31)', () => {
       expect(gbk.lossless).toBe(false);
       expect(gbk.truncated).toBe(true);
       expect(gbk.etag).toBe('"etag-gbk"');
-      expect(gbk.text).toContain('\ufffd');
+      expect(gbk.text).toContain('\uFFFD');
 
       const elf = await channel.rest.filesystem.previewHostFile('/work/bin', 512);
       expect(elf.lossless).toBe(false);

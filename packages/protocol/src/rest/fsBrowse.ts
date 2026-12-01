@@ -15,13 +15,17 @@ import { z } from 'zod';
 
 export const fsBrowseQuerySchema = /* @__PURE__ */ z.object({
   path: z.string().min(1).optional(),
+  include_files: z.preprocess(
+    (value) => (value === 'true' || value === '1' || value === 1 || value === true ? true : value === 'false' || value === '0' || value === 0 || value === false ? false : value),
+    z.boolean().optional(),
+  ),
 });
 export type FsBrowseQuery = z.infer<typeof fsBrowseQuerySchema>;
 
 export const fsBrowseEntrySchema = /* @__PURE__ */ z.object({
   name: z.string().min(1),
   path: z.string().min(1),
-  is_dir: z.literal(true),
+  is_dir: z.boolean(),
 });
 export type FsBrowseEntry = z.infer<typeof fsBrowseEntrySchema>;
 
@@ -29,6 +33,7 @@ export const fsBrowseResponseSchema = /* @__PURE__ */ z.object({
   path: z.string().min(1),
   parent: z.string().min(1).nullable(),
   entries: z.array(fsBrowseEntrySchema),
+  truncated: z.boolean().optional(),
 });
 export type FsBrowseResponse = z.infer<typeof fsBrowseResponseSchema>;
 

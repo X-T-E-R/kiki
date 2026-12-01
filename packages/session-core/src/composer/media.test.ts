@@ -4,12 +4,14 @@ import type { Message } from '@kiki/protocol';
 
 import {
   FILE_LINK_SENTINEL,
+  FILE_TEXT_REFERENCE_SENTINEL,
   documentPreviewFormatOf,
   extOf,
   extractToolOutputMedia,
   findFileReferences,
   formatBytes,
   isAppRouteHref,
+  isInlineCodeFileReference,
   isLocalFileLinkTarget,
   isNetworkHostTarget,
   joinPath,
@@ -20,6 +22,7 @@ import {
   resolveFileHref,
   resolveFileReference,
   resolveHostPath,
+  splitFilePosition,
   toolResultMedia,
   unwrapFileLinkTarget,
   wrapFileLinkTarget,
@@ -766,5 +769,179 @@ describe('URLs, domains, localhost/IPv4, URI schemes, and multi-space routes vs 
       'src/Foo.js',
       'Node.js:42',
     ]);
+  });
+});
+
+describe('extended line citations, directory paths, POSIX paths, file:// URIs, and inline code paths', () => {
+  it.each([
+    ['packages/kap-server/src/routes/fs.ts:880-900', '/work/packages/kap-server/src/routes/fs.ts', 880, undefined, 900],
+    ['packages/kap-server/src/routes/fs.ts:880–900', '/work/packages/kap-server/src/routes/fs.ts', 880, undefined, 900],
+    ['packages/kap-server/src/routes/fs.ts:L880-L900', '/work/packages/kap-server/src/routes/fs.ts', 880, undefined, 900],
+    ['packages/kap-server/src/routes/fs.ts:L880–L900', '/work/packages/kap-server/src/routes/fs.ts', 880, undefined, 900],
+    ['packages/kap-server/src/routes/fs.ts:L42', '/work/packages/kap-server/src/routes/fs.ts', 42, undefined, undefined],
+    ['packages/kap-server/src/routes/fs.ts:L42C5', '/work/packages/kap-server/src/routes/fs.ts', 42, 5, undefined],
+    ['packages/kap-server/src/routes/fs.ts:311,864', '/work/packages/kap-server/src/routes/fs.ts', 311, undefined, undefined],
+    ['C:/Programs/AI/fs.ts:880-900', 'C:/Programs/AI/fs.ts', 880, undefined, 900],
+    ['src/app.ts#L10–L20', '/work/src/app.ts', 10, undefined, 20],
+  ])('parses extended citation %s', (href, path, line, column, endLine) => {
+    const resolved = resolveFileReference(href, '/work', true);
+    expect(resolved?.path).toBe(path);
+    expect(resolved?.line).toBe(line);
+    expect(resolved?.column).toBe(column);
+    expect(resolved?.endLine).toBe(endLine);
+    expect(splitFilePosition(href).path).not.toContain(':880');
+  });
+
+  it('recognizes folder links (Windows, home, relative, POSIX, file://) and marks trailing-slash directories', () => {
+    expect(resolveFileReference('E:/nb-collector-vault', '/work', true)).toEqual({ path: 'E:/nb-collector-vault' });
+    expect(resolveFileReference('C:/Programs/AI/EasyAgent/systems/kiki/', '/work', true)).toEqual({
+      path: 'C:/Programs/AI/EasyAgent/systems/kiki/',
+      isDirectory: true,
+    });
+    expect(resolveFileReference('~/.agents/skills/example-skill', '/work', true)).toEqual({
+      path: '~/.agents/skills/example-skill',
+    });
+    expect(resolveFileReference('~/.kiki/recipes/', '/work', true)).toEqual({
+      path: '~/.kiki/recipes/',
+      isDirectory: true,
+    });
+    expect(resolveFileReference('packages/kap-server/src/routes/', '/work', true)).toEqual({
+      path: '/work/packages/kap-server/src/routes',
+      isDirectory: true,
+    });
+    expect(resolveFileReference('./apps/kiki-gui/', '/work')).toEqual({
+      path: '/work/apps/kiki-gui',
+      isDirectory: true,
+    });
+    expect(resolveFileReference('file:///C:/Projects/demo/kiki/', undefined, true)).toEqual({
+      path: 'C:/Projects/demo/kiki/',
+      isDirectory: true,
+    });
+    expect(resolveFileReference('file:///api/', undefined, false)).toEqual({
+      path: '/api/',
+      isDirectory: true,
+    });
+    expect(resolveFileReference('file:///', undefined, false)).toEqual({
+      path: '/',
+      isDirectory: true,
+    });
+    expect(resolveFileReference('a/My%20Docs/', '/work', false)).toEqual({
+      path: '/work/a/My Docs',
+      isDirectory: true,
+    });
+    expect(resolveFileReference('/Users/example/.kiki/config.toml', undefined, true)).toEqual({
+      path: '/Users/example/.kiki/config.toml',
+    });
+    expect(resolveFileReference('/Users/example/projects/demo/', undefined, true)).toEqual({
+      path: '/Users/example/projects/demo/',
+      isDirectory: true,
+    });
+    expect(resolveFileReference('/etc/nginx/site.yaml', undefined, true)).toEqual({
+      path: '/etc/nginx/site.yaml',
+    });
+    expect(resolveFileReference('file:///tmp/a.md?view=1', undefined)).toEqual({
+      path: '/tmp/a.md',
+    });
+    expect(resolveFileReference('file:///tmp/a.ts#section', undefined)).toEqual({
+      path: '/tmp/a.ts',
+    });
+    expect(resolveFileReference('file:///tmp/a.md#section', undefined)).toEqual({
+      path: '/tmp/a.md',
+      heading: 'section',
+    });
+  });
+
+  it('scans folders, POSIX paths, file:/// URIs, and line ranges in prose without false positives', () => {
+    const prose = [
+      '目录见 E:/demo-vault 和 C:/Projects/demo/kiki/ 以及 ~/.kiki/recipes/，',
+      '相对目录 packages/kap-server/src/routes/ 和 ./apps/kiki-gui/，',
+      '范围 packages/kap-server/src/routes/fs.ts:880-900 和 fs.ts:311,864，',
+      'POSIX /Users/example/.kiki/config.toml 与 /Users/example/repo/ 与 /etc/nginx/site.yaml，',
+      'URI file:///C:/Projects/demo/kiki/，',
+      '日期 2026/12/01 和比例 3/5 和路由 /api/fs:browse /v1/sessions /healthz /s/abc /settings/models /help 以及命令 /usr/bin/env node 与 ~/bin/tool subcommand 都不应误标。',
+    ].join(' ');
+    expect(findFileReferences(prose).map((r) => r.target)).toEqual([
+      'E:/demo-vault',
+      'C:/Projects/demo/kiki/',
+      '~/.kiki/recipes/',
+      'packages/kap-server/src/routes/',
+      './apps/kiki-gui/',
+      'packages/kap-server/src/routes/fs.ts:880-900',
+      'fs.ts:311,864',
+      '/Users/example/.kiki/config.toml',
+      '/Users/example/repo/',
+      '/etc/nginx/site.yaml',
+      'file:///C:/Projects/demo/kiki/',
+    ]);
+  });
+
+  it('classifies inline-code paths including spaced roots, well-known extensionless files, and POSIX paths while rejecting commands and routes', () => {
+    const accepted = [
+      'E:/demo-vault',
+      'C:/Program Files/Git',
+      'C:/Users/demo/My Folder/',
+      '~/.agents/skills/example-skill',
+      '~/.kiki/recipes/',
+      '~/My Folder/',
+      'packages/kap-server/src/routes/',
+      './src',
+      '../docs',
+      './.vscode',
+      'docs/',
+      'packages/kap-server/src/routes/fs.ts:880-900',
+      'packages/kap-server/src/routes/fs.ts:L880-L900',
+      'packages/kap-server/src/routes/fs.ts:880–900',
+      'packages/kap-server/src/routes/fs.ts:311,864',
+      '/Users/example/.kiki/config.toml',
+      '/Users/example/My Docs/report.pdf:10-20',
+      '/Users/example/projects/demo/',
+      '/Users/example/My Project/',
+      '/etc/nginx/site.yaml',
+      'file:///C:/Projects/demo/kiki/',
+      'Makefile',
+      'Dockerfile',
+      'LICENSE',
+      'README',
+      '.gitignore',
+      '.editorconfig',
+      'src/Makefile',
+    ];
+    for (const token of accepted) {
+      expect(isInlineCodeFileReference(token), token).toBe(true);
+      const wrapped = wrapFileLinkTarget(token, true);
+      expect(wrapped?.startsWith(FILE_TEXT_REFERENCE_SENTINEL), token).toBe(true);
+      expect(resolveFileReference(unwrapFileLinkTarget(wrapped!)!, '/work', true), token).toBeDefined();
+    }
+
+    const rejected = [
+      'cat src/example.ts',
+      './script.sh argument',
+      '/usr/bin/env node',
+      '~/bin/tool subcommand',
+      'npm run test',
+      'git status --short',
+      'foo && bar',
+      'FOO=bar',
+      '/api/fs:browse',
+      '/v1/sessions',
+      '/v2/sessions',
+      '/healthz',
+      '/settings/models',
+      '/s/sess_1',
+      '/usage',
+      '/rooms/alpha',
+      '/help',
+      '2026/12/01/',
+      '3/5',
+      'console.log',
+      'process.env',
+      'React.js',
+      'app.example.test',
+      'localhost:5173',
+      'https://example.test/a.ts',
+    ];
+    for (const token of rejected) {
+      expect(isInlineCodeFileReference(token), token).toBe(false);
+    }
   });
 });

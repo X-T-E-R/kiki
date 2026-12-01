@@ -2873,6 +2873,23 @@ export class KikiClient {
     return this.run(this.rest.sessions.fsSearch(sessionId, body, { signal }));
   }
 
+  /** Session-scoped workspace directory listing (admitted for paired devices and remote spaces). */
+  fsList(
+    sessionId: string,
+    body: Partial<import('@kiki/protocol').FsListRequest> = {},
+    options?: import('@kiki/klient').HttpRestRequestOptions,
+  ): Promise<import('@kiki/protocol').FsListResponse> {
+    return this.run(this.rest.sessions.fsList(sessionId, body, { ...this.readingOptions(), ...options }));
+  }
+
+  /** Browse a host folder (directories only by default; pass `includeFiles: true` for preview browsing). */
+  browseHostFolder(
+    path?: string,
+    options?: { readonly includeFiles?: boolean } & import('@kiki/klient').HttpRestRequestOptions,
+  ): Promise<import('@kiki/protocol').FsBrowseResponse> {
+    return this.run(this.rest.filesystem.browseHostFolder(path, { ...this.readingOptions(), ...options }));
+  }
+
   /** Session-scoped workspace file read (admitted for paired devices and remote spaces). */
   fsRead(
     sessionId: string,

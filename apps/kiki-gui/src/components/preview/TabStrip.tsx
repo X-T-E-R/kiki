@@ -22,23 +22,32 @@ import { ActionSheet } from '../overlays/ActionSheet';
 import type { PreviewWidthTier } from './PreviewHeaderSlot';
 import { mentionTokenFor, webUrlDisplayLabel } from './shared';
 
+function isDirectoryHostPath(path: string | undefined, readState: PreviewReadState | undefined): boolean {
+  if (readState?.isDirectory === true) return true;
+  return path !== undefined && (path.endsWith('/') || path.endsWith('\\'));
+}
+
 function tabDisplayInfo(
   tab: PreviewTabModel,
   agentForest: AgentForest | undefined,
   fallbackAttachmentLabel: string,
+  readState?: PreviewReadState,
 ): { readonly label: string; readonly icon: IconName; readonly isCopy: boolean } {
   if (tab.kind === 'resource') {
     const { resource } = tab;
     const { source } = resource;
+    const hostPath = source.kind === 'host-file' ? source.path : undefined;
+    const isDir = isDirectoryHostPath(hostPath, readState);
     const label =
-      resource.name ??
+      (resource.name !== undefined && resource.name !== '' ? resource.name : undefined) ??
       (source.kind === 'host-file'
-        ? basenameOf(source.path)
+        ? basenameOf(source.path) || source.path
         : source.kind === 'session-copy'
           ? basenameOf(source.fileId)
           : fallbackAttachmentLabel);
-    const icon: IconName =
-      resource.type === 'html'
+    const icon: IconName = isDir
+      ? 'folder'
+      : resource.type === 'html'
         ? 'web'
         : resource.type === 'markdown' || resource.type === 'pdf' || resource.type === 'office'
           ? 'read'
@@ -171,10 +180,16 @@ export function PreviewTabStrip({
 
   if (compactHead) {
     const activeTab = tabs.find((tab) => previewTabKey(tab, cwd) === active) ?? tabs[0];
+    const activeTabKey = activeTab === undefined ? undefined : previewTabKey(activeTab, cwd);
     const activeInfo =
       activeTab === undefined
         ? { label: t('preview.title'), icon: 'file' as const, isCopy: false }
-        : tabDisplayInfo(activeTab, agentForest, t('media.attachment'));
+        : tabDisplayInfo(
+            activeTab,
+            agentForest,
+            t('media.attachment'),
+            activeTabKey === undefined ? undefined : tabReadStates[activeTabKey],
+          );
     const activeHostPath =
       activeTab?.kind === 'resource' && activeTab.resource.source.kind === 'host-file'
         ? activeTab.resource.source.path
@@ -261,7 +276,7 @@ export function PreviewTabStrip({
             {tabs.map((tab) => {
               const key = previewTabKey(tab, cwd);
               const isTabActive = key === active;
-              const info = tabDisplayInfo(tab, agentForest, t('media.attachment'));
+              const info = tabDisplayInfo(tab, agentForest, t('media.attachment'), tabReadStates[key]);
               const hostPath =
                 tab.kind === 'resource' && tab.resource.source.kind === 'host-file'
                   ? tab.resource.source.path
@@ -373,6 +388,10 @@ export function PreviewTabStrip({
                 sessionId={sessionId}
                 dirtyPaths={dirtyPaths}
                 readFailed={readFailed}
+                isDirectory={isDirectoryHostPath(
+                  tab.resource.source.kind === 'host-file' ? tab.resource.source.path : undefined,
+                  tabReadState,
+                )}
                 active={isTabActive}
                 singleMode={singleHead}
                 showInlineMention={showInlineMention}
@@ -521,6 +540,7 @@ function PreviewResourceTabChip({
   sessionId,
   dirtyPaths,
   readFailed,
+  isDirectory = false,
   active,
   singleMode = false,
   showInlineMention = true,
@@ -536,6 +556,7 @@ function PreviewResourceTabChip({
   readonly sessionId?: string;
   readonly dirtyPaths: ReadonlySet<string>;
   readonly readFailed: boolean;
+  readonly isDirectory?: boolean;
   readonly active: boolean;
   readonly singleMode?: boolean;
   readonly showInlineMention?: boolean;
@@ -555,14 +576,15 @@ function PreviewResourceTabChip({
       ? resolveHostPath(resource.origin.path, cwd)
       : hostPath;
   const name =
-    resource.name ??
+    (resource.name !== undefined && resource.name !== '' ? resource.name : undefined) ??
     (hostPath !== undefined
-      ? basenameOf(hostPath)
+      ? basenameOf(hostPath) || hostPath
       : source.kind === 'session-copy'
         ? basenameOf(source.fileId)
         : t('media.attachment'));
-  const icon: IconName =
-    resource.type === 'html'
+  const icon: IconName = isDirectory
+    ? 'folder'
+    : resource.type === 'html'
       ? 'web'
       : resource.type === 'markdown' || resource.type === 'pdf' || resource.type === 'office'
         ? 'read'
@@ -623,7 +645,11 @@ function PreviewResourceTabChip({
             }`
       }
     >
-      {singleMode ? <Icon name={icon} size={14} className="shrink-0 text-ink-faint" /> : null}
+      {singleMode ? (
+        <Icon name={icon} size={14} className="shrink-0 text-ink-faint" />
+      ) : isDirectory ? (
+        <Icon name="folder" size={12} className="shrink-0 text-ink-faint" />
+      ) : null}
       {dirty ? (
         <span
           aria-label={t('preview.unsaved')}

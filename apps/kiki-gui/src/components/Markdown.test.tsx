@@ -176,7 +176,7 @@ describe('Markdown link menus', () => {
       expect(writeText).toHaveBeenLastCalledWith(path);
     }
     await act(async () => { link.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
-    expect(document.querySelector('[data-preview-tab]')?.getAttribute('data-preview-tab')).toBe(path);
+    expect(document.querySelector('[data-preview-tab]').dataset.previewTab).toBe(path);
   });
 
   it('keeps FilePathLink preview and copy but hides local openers in SSH scope', async () => {
@@ -1009,7 +1009,7 @@ describe('mobile reading & containment', () => {
       unwrapDomAnnotationMarks(subBody);
       expect(document.activeElement).toBe(document.body);
       expect(syncDomAnnotationMarks(subRoot, [{ id: 'ann-sub', quote: 'sharedVal', comment: null }])).toBe(true);
-      expect(document.activeElement?.getAttribute('data-annotation-ref')).toBe('ann-sub');
+      expect(document.activeElement.dataset.annotationRef).toBe('ann-sub');
     } finally {
       unregisterMain();
       unregisterSub();
@@ -1077,7 +1077,7 @@ describe('Markdown URL vs local path routing and user variant', () => {
     for (const href of externalHrefs) {
       const a = anchors.find((el) => el.getAttribute('href') === href);
       expect(a, `missing anchor for ${href}`).toBeDefined();
-      expect(a?.getAttribute('data-file-link')).toBeNull();
+      expect(a.dataset.fileLink).toBeNull();
       await act(async () => { a!.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); });
     }
     expect(openFile).not.toHaveBeenCalled();
@@ -1103,7 +1103,7 @@ describe('Markdown URL vs local path routing and user variant', () => {
     const links = [...probe.container.querySelectorAll('a')];
     expect(links.map((a) => a.getAttribute('href'))).toEqual(['/p/conn-1/s/session_abc', '/h/home-1/usage', '/spaces']);
     for (const link of links) {
-      expect(link.getAttribute('data-file-link')).toBeNull();
+      expect(link.dataset.fileLink).toBeNull();
       await act(async () => { link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); });
     }
     expect(openFile).not.toHaveBeenCalled();
@@ -1299,5 +1299,159 @@ describe('Markdown URL vs local path routing and user variant', () => {
     expect(fileLinks[0]!.getAttribute('title')).toBe('C:/work/README.md');
     const externalHrefs = links.filter((a) => a.getAttribute('target') === '_blank').map((a) => a.getAttribute('href'));
     expect(externalHrefs).toContain('http://[::1]:8080/test.md');
+  });
+
+  it('links inline-code and Markdown folders, POSIX absolute paths, line ranges, file:/// URIs, and well-known extensionless files', async () => {
+    const openFile = vi.fn();
+    const api = makePreviewApi(openFile);
+    const probe = makeRoot();
+    const sample = [
+      'Inspect `apps/kiki-gui/`, `~/.kiki/`, `C:\\Users\\me\\repo\\`, and `/Users/me/project/`.',
+      'See [routes](./apps/kiki-gui/) and [home](~/projects/).',
+      'Also check `/Users/me/app.ts`, `/etc/nginx/nginx.conf`, `/opt/tools/run.sh:42`, `src/app.ts:10-20`, `src/app.ts:10\u201320`, `src/app.ts:L10-L20`, `src/app.ts:L10C5`, `fs.ts:311,864`, `file:///C:/Users/me/My%20Docs/notes.md`, `Makefile`, `Dockerfile`, `README`, `src/Makefile`, and `.gitignore`.',
+      'Prose Windows dir C:\\Users\\me\\repo\\ and file C:\\Users\\me\\repo\\index.ts:12-20.',
+    ].join('\n\n');
+
+    await renderSettled(
+      probe.root,
+      <MemoryRouter>
+        <MediaPreviewContext.Provider value={api}>
+          <Markdown mode="static" text={sample} />
+        </MediaPreviewContext.Provider>
+      </MemoryRouter>,
+    );
+
+    const links = [...probe.container.querySelectorAll('a')];
+    const clickByText = async (text: string) => {
+      const target = links.find((a) => a.textContent === text);
+      expect(target, `expected clickable link for "${text}"`).toBeDefined();
+      await act(async () => {
+        target!.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      });
+    };
+
+    await clickByText('apps/kiki-gui/');
+    expect(openFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: 'C:/work/apps/kiki-gui', isDirectory: true }),
+    );
+
+    await clickByText('~/.kiki/');
+    expect(openFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: '~/.kiki/', isDirectory: true }),
+    );
+
+    await clickByText('C:\\Users\\me\\repo\\');
+    expect(openFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: 'C:\\Users\\me\\repo\\', isDirectory: true }),
+    );
+
+    await clickByText('/Users/me/project/');
+    expect(openFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: '/Users/me/project/', isDirectory: true }),
+    );
+
+    await clickByText('routes');
+    expect(openFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: 'C:/work/apps/kiki-gui', isDirectory: true }),
+    );
+
+    await clickByText('home');
+    expect(openFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: '~/projects/', isDirectory: true }),
+    );
+
+    await clickByText('/Users/me/app.ts');
+    expect(openFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: '/Users/me/app.ts' }),
+    );
+
+    await clickByText('/etc/nginx/nginx.conf');
+    expect(openFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: '/etc/nginx/nginx.conf' }),
+    );
+
+    await clickByText('/opt/tools/run.sh:42');
+    expect(openFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: '/opt/tools/run.sh', line: 42 }),
+    );
+
+    await clickByText('src/app.ts:10-20');
+    expect(openFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: 'C:/work/src/app.ts', line: 10 }),
+    );
+
+    await clickByText('src/app.ts:10\u201320');
+    expect(openFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: 'C:/work/src/app.ts', line: 10 }),
+    );
+
+    await clickByText('src/app.ts:L10-L20');
+    expect(openFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: 'C:/work/src/app.ts', line: 10 }),
+    );
+
+    await clickByText('src/app.ts:L10C5');
+    expect(openFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: 'C:/work/src/app.ts', line: 10, column: 5 }),
+    );
+
+    await clickByText('fs.ts:311,864');
+    expect(openFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: 'C:/work/fs.ts', line: 311 }),
+    );
+
+    await clickByText('file:///C:/Users/me/My%20Docs/notes.md');
+    expect(openFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: 'C:/Users/me/My Docs/notes.md' }),
+    );
+
+    await clickByText('Makefile');
+    expect(openFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: 'C:/work/Makefile' }),
+    );
+
+    await clickByText('Dockerfile');
+    expect(openFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: 'C:/work/Dockerfile' }),
+    );
+
+    await clickByText('README');
+    expect(openFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: 'C:/work/README' }),
+    );
+
+    await clickByText('src/Makefile');
+    expect(openFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: 'C:/work/src/Makefile' }),
+    );
+
+    await clickByText('.gitignore');
+    expect(openFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: 'C:/work/.gitignore' }),
+    );
+
+    await clickByText('C:\\Users\\me\\repo\\index.ts:12-20');
+    expect(openFile).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: 'C:\\Users\\me\\repo\\index.ts', line: 12 }),
+    );
+  });
+
+  it('keeps API endpoints, shell commands, flags, and ordinary identifiers unlinked inside inline code', async () => {
+    const openFile = vi.fn();
+    const api = makePreviewApi(openFile);
+    const probe = makeRoot();
+    await renderSettled(
+      probe.root,
+      <MemoryRouter>
+        <MediaPreviewContext.Provider value={api}>
+          <Markdown
+            mode="static"
+            text="Keep `/api/v1/sessions`, `/healthz`, `/v1/chat/completions`, `/metrics`, `/s/session_1`, `git status`, `npm run build`, `--flag`, `foo`, and `10:20` unlinked."
+          />
+        </MediaPreviewContext.Provider>
+      </MemoryRouter>,
+    );
+    expect(probe.container.querySelectorAll('a')).toHaveLength(0);
+    expect(openFile).not.toHaveBeenCalled();
   });
 });

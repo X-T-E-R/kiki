@@ -12,6 +12,9 @@ import type {
   CronScriptExecution,
   CronTrigger,
   CronTriggerCheck,
+  FsBrowseResponse,
+  FsListRequest,
+  FsListResponse,
   FsReadRequest,
   FsReadResponse,
   FsSearchResponse,
@@ -513,6 +516,11 @@ export interface HttpRestFacade {
       body: Partial<import('@kiki/protocol').FsSearchRequest> & { readonly query: string },
       options?: HttpRestRequestOptions,
     ): Promise<FsSearchResponse>;
+    fsList(
+      sessionId: string,
+      body?: Partial<FsListRequest>,
+      options?: HttpRestRequestOptions,
+    ): Promise<FsListResponse>;
     fsRead(
       sessionId: string,
       body: Partial<FsReadRequest> & { readonly path: string },
@@ -768,6 +776,10 @@ export interface HttpRestFacade {
   };
 
   readonly filesystem: {
+    browseHostFolder(
+      path?: string,
+      options?: { readonly includeFiles?: boolean } & HttpRestRequestOptions,
+    ): Promise<FsBrowseResponse>;
     openHtmlPreview(input: import('@kiki/protocol').HtmlPreviewRequest, options?: HttpRestRequestOptions): Promise<import('@kiki/protocol').HtmlPreviewResponse>;
     closeHtmlPreview(previewId: string, options?: HttpRestRequestOptions): Promise<void>;
     readHostFile(path: string, options?: HttpRestRequestOptions): Promise<string>;

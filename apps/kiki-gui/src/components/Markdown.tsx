@@ -22,6 +22,7 @@ import { sourceTextVersion, type TimelineAnnotation } from '@kiki/session-core/c
 import {
   resolveFileReference,
   findFileReferences,
+  isInlineCodeFileReference,
   isNetworkHostTarget,
   joinPath,
   normalizeNetworkHostHref,
@@ -178,10 +179,7 @@ function remarkLocalFileLinks(includeImages = true) {
         node.children = node.children.flatMap((child): MdastLike[] => {
           if (child.type === 'inlineCode' && child.value !== undefined) {
             const value = child.value;
-            const exact = findFileReferences(value).some((ref) => ref.start === 0 && ref.end === value.length);
-            const rooted = /^(?:[A-Za-z]:[\\/]|\.?\.?[\\/]|~[\\/])/.test(value) && !/[\n\r]|\s(?:--?|&&|\|)/.test(value)
-              && (!/\s/.test(value) || /\.[A-Za-z0-9]{1,10}(?::\d+(?::\d+)?|#.*)?$/.test(value));
-            const wrapped = (exact || rooted) ? wrapFileLinkTarget(value, true) : undefined;
+            const wrapped = isInlineCodeFileReference(value) ? wrapFileLinkTarget(value, true) : undefined;
             if (wrapped !== undefined) return [{ type: 'link', url: wrapped, children: [child] }];
           }
           if (child.type !== 'text' || child.value === undefined) { visit(child); return [child]; }
@@ -366,7 +364,7 @@ function lastParseablePrefix(url: string): number {
   let end = Math.min(url.length, MAX_AUTOLINK_PREFIX_SCAN);
   let probes = 0;
   while (end > 0 && probes < MAX_AUTOLINK_URL_PROBES) {
-    while (end > 0 && isSkippableAutolinkTailCode(url.charCodeAt(end - 1))) {
+    while (end > 0 && isSkippableAutolinkTailCode(url.codePointAt(end - 1))) {
       end -= 1;
     }
     if (end <= 0) break;
@@ -416,11 +414,13 @@ function MarkdownAnchor({ href, children, documentDirectory, documentPath, rootR
     : undefined;
   if (resolved === undefined && preview !== null && target !== undefined && /^\.\.?\//.test(target) && baseDirectory !== undefined && baseDirectory.trim() !== '') {
     const rawPathPart = target.split(/[?#]/, 1)[0]!;
-    if (rawPathPart !== '' && !rawPathPart.endsWith('/')) {
+    if (rawPathPart !== '') {
       let decodedPath = rawPathPart;
       try { decodedPath = decodeURIComponent(rawPathPart); } catch {}
       const cleanBase = /^\/[A-Za-z]:[\\/]/.test(baseDirectory) ? baseDirectory.slice(1) : baseDirectory;
-      resolved = { path: joinPath(cleanBase, decodedPath) };
+      resolved = rawPathPart.endsWith('/')
+        ? { path: joinPath(cleanBase, decodedPath), isDirectory: true }
+        : { path: joinPath(cleanBase, decodedPath) };
     }
   }
   const fileReference = sameDocument && resolved !== undefined ? { ...resolved, path: documentPath! } : resolved;

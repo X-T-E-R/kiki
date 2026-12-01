@@ -2,6 +2,8 @@
  * Unsupported / binary file preview fallback tab.
  */
 
+import { useEffect, useRef } from 'react';
+
 import { basenameOf } from '@kiki/session-core/composer/media';
 import { useHost } from '#/host';
 import { useI18n } from '#/i18n';
@@ -12,10 +14,12 @@ import { Icon } from '../icons';
 import { PreviewHeaderActionsPortal, usePreviewHeaderSlot } from './PreviewHeaderSlot';
 import { HeaderFileActions } from './ResourceHeader';
 import {
+  canReadPreviewDirectory,
   CAPTION_ACTION_CLASS,
   downloadHostFile,
   isLocalKikiComputer,
   PreviewReadFailureView,
+  readPreviewDirectory,
   useFileOpeners,
 } from './shared';
 
@@ -25,12 +29,14 @@ export function BinaryTabView({
   workspaceRoot,
   visible = true,
   reason = 'unsupported',
+  onDetectDirectory,
 }: {
   readonly path: string;
   readonly sessionId?: string;
   readonly workspaceRoot?: string;
   readonly visible?: boolean;
   readonly reason?: Extract<PreviewReadFailureReason, 'unsupported' | 'corrupted'>;
+  readonly onDetectDirectory?: () => void;
 }) {
   const host = useHost();
   const { t } = useI18n();
@@ -40,8 +46,30 @@ export function BinaryTabView({
   const compact = phoneMode || headerSlot.widthTier === 'compact';
   const connection = useOptionalConnection();
   const localKikiComputer = isLocalKikiComputer(connection);
+  const remoteBrokered = connection?.connectionSource === 'remote';
   const name = basenameOf(path);
   const openers = useFileOpeners();
+  const onDetectDirectoryRef = useRef(onDetectDirectory);
+  onDetectDirectoryRef.current = onDetectDirectory;
+
+  useEffect(() => {
+    const client = connection?.client;
+    if (!visible || reason !== 'unsupported' || onDetectDirectoryRef.current === undefined) return undefined;
+    const scope = { sessionId, workspaceRoot, localKikiComputer, remoteBrokered };
+    if (!canReadPreviewDirectory(client, scope)) return undefined;
+    const controller = new AbortController();
+    void readPreviewDirectory(client!, path, scope, { signal: controller.signal }).then(
+      () => {
+        if (!controller.signal.aborted) onDetectDirectoryRef.current?.();
+      },
+      () => {
+        // Not a directory (normal unsupported/binary file) — stay in BinaryTabView.
+      },
+    );
+    return () => {
+      controller.abort();
+    };
+  }, [connection?.client, localKikiComputer, path, reason, remoteBrokered, sessionId, visible, workspaceRoot]);
   const headerControls = compact ? (
     <HeaderFileActions
       path={path}

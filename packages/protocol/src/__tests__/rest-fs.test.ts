@@ -61,23 +61,32 @@ describe('files REST schemas (/api/files)', () => {
 });
 
 describe('fsBrowse & fsHome REST schemas', () => {
-  it('validates fsBrowseQuerySchema, dir-only entries, root parents, and recent_roots', () => {
+  it('validates fsBrowseQuerySchema, dir/file entries, truncated flag, root parents, and recent_roots', () => {
     expect(fsBrowseQuerySchema.parse({})).toEqual({});
     expect(fsBrowseQuerySchema.parse({ path: '/Users/foo' })).toEqual({ path: '/Users/foo' });
+    expect(fsBrowseQuerySchema.parse({ path: '/Users/foo', include_files: 'true' })).toEqual({ path: '/Users/foo', include_files: true });
+    expect(fsBrowseQuerySchema.parse({ path: '/Users/foo', include_files: '1' })).toEqual({ path: '/Users/foo', include_files: true });
+    expect(fsBrowseQuerySchema.parse({ path: '/Users/foo', include_files: 'false' })).toEqual({ path: '/Users/foo', include_files: false });
     expect(fsBrowseQuerySchema.safeParse({ path: '' }).success).toBe(false);
 
-    const entry = { name: 'src', path: '/Users/foo/code/src', is_dir: true as const };
-    expect(fsBrowseEntrySchema.parse(entry)).toEqual(entry);
-    expect(fsBrowseEntrySchema.safeParse({ name: 'README.md', path: '/Users/foo/code/README.md', is_dir: false }).success)
-      .toBe(false);
+    const dirEntry = { name: 'src', path: '/Users/foo/code/src', is_dir: true };
+    const fileEntry = { name: 'README.md', path: '/Users/foo/code/README.md', is_dir: false };
+    expect(fsBrowseEntrySchema.parse(dirEntry)).toEqual(dirEntry);
+    expect(fsBrowseEntrySchema.parse(fileEntry)).toEqual(fileEntry);
 
     expect(
       fsBrowseResponseSchema.parse({
         path: '/Users/foo/code',
         parent: '/Users/foo',
-        entries: [{ name: 'kimi-code', path: '/Users/foo/code/kimi-code', is_dir: true as const }],
-      }).entries,
-    ).toHaveLength(1);
+        entries: [dirEntry, fileEntry],
+        truncated: true,
+      }),
+    ).toEqual({
+      path: '/Users/foo/code',
+      parent: '/Users/foo',
+      entries: [dirEntry, fileEntry],
+      truncated: true,
+    });
     expect(fsBrowseResponseSchema.parse({ path: '/', parent: null, entries: [] }).parent).toBeNull();
 
     expect(fsHomeResponseSchema.parse({ home: '/Users/foo', recent_roots: [] }))

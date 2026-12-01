@@ -485,7 +485,11 @@ export function MediaPreviewProvider({
       }
       const resource = hostFileResource(raw.path, cwd);
       const resolvedPath = resource.source.kind === 'host-file' ? resource.source.path : resolveHostPath(raw.path, cwd);
-      openResource(resource, { ...raw, path: resolvedPath });
+      const isDirectory = raw.isDirectory ?? (/[\\/]$/.test(trimmedPath) ? true : undefined);
+      openResource(
+        resource,
+        isDirectory === true ? { ...raw, path: resolvedPath, isDirectory: true } : { ...raw, path: resolvedPath },
+      );
     },
     [cwd, openResource, openWeb],
   );

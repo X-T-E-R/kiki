@@ -55,7 +55,8 @@ export function registerWorkspaceFsRoutes(app: RouteHost, core: Scope): void {
     async (req, reply) => {
       try {
         const target = req.query.path === undefined ? undefined : expandHomePath(req.query.path);
-        const data = await core.accessor.get(IHostFolderBrowser).browse(target);
+        const browseOptions = req.query.include_files === true ? { includeFiles: true } : undefined;
+        const data = await core.accessor.get(IHostFolderBrowser).browse(target, browseOptions);
         reply.send(okEnvelope(data, req.id));
       } catch (error) {
         sendMappedError(reply, req.id, error);

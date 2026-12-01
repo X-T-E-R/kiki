@@ -5,7 +5,7 @@
  * from origin, environment, and read state.
  */
 
-import { basenameOf, joinPath } from '@kiki/session-core/composer/media';
+import { basenameOf, joinPath, splitFilePosition } from '@kiki/session-core/composer/media';
 
 export type PreviewResourceType =
   | 'text'
@@ -94,6 +94,7 @@ export interface PreviewReadState {
   readonly readableFromDevice?: boolean;
   readonly originalReadable?: boolean;
   readonly failureReason?: PreviewReadFailureReason;
+  readonly isDirectory?: boolean;
 }
 
 export type ResourceActionId =
@@ -232,23 +233,8 @@ function trustedOriginPath(resource: PreviewResource): string | undefined {
 }
 
 function stripFileCitationSuffix(value: string): string {
-  const colonMatch = /^(.*?):(\d+)(?::(\d+))?$/u.exec(value);
-  if (colonMatch !== null && colonMatch[1] !== '') {
-    return colonMatch[1]!;
-  }
-  const hashIndex = value.indexOf('#');
-  if (hashIndex === -1) return value;
-  const pathPart = value.slice(0, hashIndex);
-  const fragment = value.slice(hashIndex + 1);
-  if (pathPart === '') return value;
-  if (/^L\d+(?:C\d+|-L\d+)?$/u.test(fragment)) {
-    return pathPart;
-  }
-  const base = basenameOf(pathPart);
-  if (/\.(?:md|markdown|mdx)$/iu.test(base) && fragment !== '') {
-    return pathPart;
-  }
-  return value;
+  const split = splitFilePosition(value);
+  return split.path;
 }
 
 function parseFileUrlPath(value: string): string | undefined {

@@ -52,6 +52,7 @@ import type {
 } from '@kiki/agent-core-v2/app/auth/auth';
 import type { ExperimentalFeatureState } from '@kiki/agent-core-v2/app/flag/flag';
 import type {
+  FsBrowseOptions,
   FsBrowseResponse,
   FsHomeResponse,
 } from '@kiki/agent-core-v2/app/hostFolderBrowser/hostFolderBrowser';
@@ -404,7 +405,7 @@ export interface GlobalPluginsFacade {
 }
 
 export interface GlobalHostFsFacade {
-  browse(absPath?: string): Promise<FsBrowseResponse>;
+  browse(absPath?: string, options?: FsBrowseOptions): Promise<FsBrowseResponse>;
   home(): Promise<FsHomeResponse>;
 }
 
@@ -836,8 +837,8 @@ export function createGlobalFacade(scoped: ScopedCaller, scopedStream: ScopedStr
     },
 
     hostFs: {
-      browse: (absPath) =>
-        call('hostFolderBrowser', 'browse', [absPath]) as Promise<FsBrowseResponse>,
+      browse: (absPath, options) =>
+        call('hostFolderBrowser', 'browse', options === undefined ? [absPath] : [absPath, options]) as Promise<FsBrowseResponse>,
       home: () => call('hostFolderBrowser', 'home', []) as Promise<FsHomeResponse>,
     },
 
