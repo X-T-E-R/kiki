@@ -2650,7 +2650,7 @@ describe('Sidebar workspace groups', () => {
     expect(plusA.getAttribute('aria-label')).toBe('New session in alpha');
     expect(plusA.className).toContain('group-hover/ws:opacity-100');
     expect(plusA.className).toContain('group-focus-within/ws:opacity-100');
-    expect(plusA.className).toContain('[@media(hover:none)]:opacity-100');
+    expect(plusA.className).toContain('touch-input:opacity-100');
     expect(plusA.className).toContain('focus-visible:opacity-100');
     expect(container.querySelector('[data-session-group-new="pinned"]')).toBeNull();
     expect(container.querySelector(`[data-session-group-new="${WORKSPACE_UNGROUPED_KEY}"]`)).toBeNull();

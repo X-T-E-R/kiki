@@ -29,7 +29,7 @@ import { AddThreadMember } from './AddThreadMember';
 import { ROOM_MAX_MEMBERS, threadMemberFace, threadMemberName, type ThreadRoomMember } from './threadRooms';
 
 const MEMBER_ACTION_SLOT =
-  'mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 pl-9 opacity-100 transition-opacity duration-[var(--kiki-motion-quick)] [@media(hover:hover)_and_(pointer:fine)]:opacity-70 [@media(hover:hover)_and_(pointer:fine)]:group-hover/member:opacity-100 [@media(hover:hover)_and_(pointer:fine)]:group-focus-within/member:opacity-100';
+  'mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 pl-9 opacity-100 transition-opacity duration-[var(--kiki-motion-quick)] mouse-input:opacity-70 mouse-input:group-hover/member:opacity-100 mouse-input:group-focus-within/member:opacity-100';
 
 const MEMBER_LINK = `${INSPECTOR_LINK} text-[12px] leading-4 pointer-coarse:min-h-11`;
 

@@ -563,7 +563,7 @@ function EngineQuotaRow({
               className={
                 pStatus === 'expired'
                   ? 'relative inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-amber-card/70 text-amber-ink transition-colors hover:bg-amber-rule/15 focus-visible:outline-2 focus-visible:outline-selected-ink disabled:opacity-50 pointer-coarse:h-11 pointer-coarse:w-11'
-                  : `${QUOTA_ICON_BUTTON} transition-opacity ${keepActionsVisible ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100'}`
+                  : `${QUOTA_ICON_BUTTON} transition-opacity ${keepActionsVisible ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 touch-input:opacity-100'}`
               }
             >
               <Icon name="refresh" size={14} className={isRefreshingPlugin ? 'animate-spin' : undefined} />
@@ -582,7 +582,7 @@ function EngineQuotaRow({
               title={nativeRefreshTooltip}
               onClick={() => { void runNativeRefresh(); }}
               className={`${QUOTA_ICON_BUTTON} transition-opacity ${
-                keepActionsVisible ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100'
+                keepActionsVisible ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 touch-input:opacity-100'
               }`}
             >
               <Icon name="refresh" size={14} className={isRefreshingNative ? 'animate-spin' : undefined} />

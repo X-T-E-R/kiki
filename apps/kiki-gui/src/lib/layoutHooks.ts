@@ -99,23 +99,29 @@ export function useLayoutPreferences(): LayoutPreferences {
 /**
  * One-shot read of the same query `useCoarsePointer` tracks, for event
  * handlers and effects that only need the answer at the moment they run.
+ * This is the device's primary pointer, not the hand in use: a touchscreen
+ * laptop answers true under its mouse. Size targets and reveal hover controls
+ * with the `pointer-coarse:` / `touch-input:` / `mouse-input:` CSS variants,
+ * which follow `<html data-input>` (lib/inputModality.ts).
  */
 export function isCoarsePointer(): boolean {
   return typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
 }
 
-/** Touch-first devices (phones): IME Enter, hit targets and layer history follow the phone contract. */
+/** Device-level coarse primary pointer (phones, tablets, touchscreen laptops): IME Enter and layer history follow the touch-device contract. */
 export function useCoarsePointer(): boolean {
   return useMediaQuery('(pointer: coarse)');
 }
 
 /**
- * Phone mode: a touch screen that is also narrow. Touch alone (`useCoarsePointer`)
- * decides input behaviour — keyboard hints, hover-only controls, drag handles —
- * and width alone decides layout; this is the one name for "both", used where a
- * feature is left out, folded a level down or off by default on a phone. A
- * tablet, a phone held sideways, a touch laptop and a narrow desktop window
- * are all outside it. Keep in step with the `phone:` variant in index.css.
+ * Phone mode: a touch screen that is also narrow. The device's coarse pointer
+ * (`useCoarsePointer`) decides device behaviour such as layer history, the
+ * hand in use (`<html data-input>`) decides hit-target size and hover reveals,
+ * and width alone decides layout; this is the one name for "touch device and
+ * narrow", used where a feature is left out, folded a level down or off by
+ * default on a phone. A tablet, a phone held sideways, a touch laptop and a
+ * narrow desktop window are all outside it. Keep in step with the `phone:`
+ * variant in index.css.
  */
 export const PHONE_QUERY = '(pointer: coarse) and (max-width: 639px)';
 

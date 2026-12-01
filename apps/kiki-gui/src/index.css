@@ -136,8 +136,37 @@
  * is also what drives Streamdown's `dark:` classes onto shiki's github-dark
  * slot (`--shiki-dark*`), which is why the code plugin loads two themes. */
 @custom-variant dark (&:where([data-theme='dark'], [data-theme='dark'] *));
+/* Tailwind v4 gates `hover:` / `group-hover:` behind `@media (hover: hover)`.
+   A touch laptop or an attached touch screen makes Windows report
+   `hover: none` even while a mouse is in use, so every hover-revealed control
+   (session row actions, message actions) never appeared. Plain `:hover`
+   restores the v3 behaviour; touch-only layouts are handled by `touch-input:`. */
+@custom-variant hover (&:hover);
+/* The last pointer was a finger; see lib/inputModality.ts. Hover-only
+   controls use this instead of `@media (hover: none)`, which a touch laptop
+   with an external monitor reports wrongly for a mouse. */
+@custom-variant touch-input (&:where([data-input='touch'] *));
+/* Tailwind's own `pointer-coarse:` is `@media (pointer: coarse)`, a question
+   about the device: a touchscreen laptop answers yes for its mouse, so every
+   touch-sized hit target (h-11, min-h-11, w-10 …) rendered under the mouse.
+   Redefined to the same attribute as `touch-input:`, so the two names are one
+   variant and every existing call site follows the hand actually in use. Do
+   not add raw `@media (pointer: coarse)` / `(hover: none)` for sizing or
+   reveals; inputModality.test.ts keeps the remaining device queries listed. */
+@custom-variant pointer-coarse (&:where([data-input='touch'] *));
+/* The last pointer was a mouse, pen or touchpad (or none yet on a device with
+   a fine pointer). Hover-revealed controls hide behind this, not behind
+   `@media (hover: hover) and (pointer: fine)`, which a touchscreen laptop
+   fails for its mouse and so left every reveal permanently visible. */
+@custom-variant mouse-input (&:where(:root:not([data-input='touch']) *));
+/* The device's primary pointer is coarse, whatever hand is on it now. Only for
+   device facts that do not change with the hand: the software-keyboard
+   viewport (--kiki-visual-height) and the 16px floor that stops iOS zooming a
+   focused field. Never for hit-target size or hover reveals. */
+@custom-variant device-coarse (@media (pointer: coarse));
 /* Phone mode — touch and narrow together; same condition as PHONE_QUERY in
-   lib/layoutHooks.ts. `pointer-coarse:` stays the variant for touch alone. */
+   lib/layoutHooks.ts. Layout that only a phone needs stays on the device
+   query; sizing for a finger uses `pointer-coarse:` / `touch-input:`. */
 @custom-variant phone (@media (pointer: coarse) and (max-width: 639px));
 
 :root,
@@ -284,12 +313,12 @@ body {
 /* Touch has no hover, so a press is the only feedback a control can give:
  * rows take the hover wash while held, buttons dim. The browser's own tap
  * rectangle is switched off above in favour of these. In the base layer so a
- * control that sets its own opacity (a hidden reveal, a muted glyph) keeps it. */
+ * control that sets its own opacity (a hidden reveal, a muted glyph) keeps it.
+ * Keyed to the hand in use (`data-input`), not `hover: none`, which a
+ * touchscreen laptop also reports for its mouse; `:where` keeps specificity. */
 @layer base {
-  @media (hover: none) {
-    :where(button, [role='button'], [role='menuitem'], [role='option'], [role='tab'], summary):not(:disabled):active {
-      opacity: 0.7;
-    }
+  :where(html[data-input='touch']) :where(button, [role='button'], [role='menuitem'], [role='option'], [role='tab'], summary):not(:disabled):active {
+    opacity: 0.7;
   }
 }
 
@@ -924,16 +953,12 @@ body[data-pane-resizing='true'] [data-terminal-panel] {
     transition: background-color var(--kiki-motion-quick) ease-out, color var(--kiki-motion-quick) ease-out;
   }
 }
-@media (hover: hover) {
-  .row-interactive:not([aria-current]):hover {
-    background-color: color-mix(in srgb, var(--color-ink) 5%, transparent);
-  }
+.row-interactive:not([aria-current]):hover {
+  background-color: color-mix(in srgb, var(--color-ink) 5%, transparent);
 }
-@media (hover: none) {
-  .row-interactive:not([aria-current]):active {
-    background-color: color-mix(in srgb, var(--color-ink) 8%, transparent);
-    opacity: 1;
-  }
+:where(html[data-input='touch']) .row-interactive:not([aria-current]):active {
+  background-color: color-mix(in srgb, var(--color-ink) 8%, transparent);
+  opacity: 1;
 }
 .row-interactive[data-agent-peek]:not([aria-current]) {
   background-color: color-mix(in srgb, var(--color-ink) 5%, transparent);
@@ -982,14 +1007,8 @@ body[data-pane-resizing='true'] [data-terminal-panel] {
 
 /* Background-task Stop: shown while the row is hovered or holds focus, so
  * the list reads as work, not as a column of buttons. Touch keeps it. */
-@media (hover: hover) {
-  .rail-task-row .rail-task-stop {
-    opacity: 0;
-  }
-  .rail-task-row:hover .rail-task-stop,
-  .rail-task-row:focus-within .rail-task-stop {
-    opacity: 1;
-  }
+html:not([data-input='touch']) .rail-task-row:not(:hover, :focus-within) .rail-task-stop {
+  opacity: 0;
 }
 
 /* ---- conversation shell (/new + /s/:id layout route) ---- */
@@ -1771,26 +1790,16 @@ button.context-image:hover {
 .dock-more {
   display: none;
 }
-@media (hover: none) {
-  .dock-more {
-    display: inline-flex;
-  }
-  .dock-reveal:not([data-shown]) {
-    display: none;
-  }
+html[data-input='touch'] .dock-more {
+  display: inline-flex;
 }
-@media (hover: hover) {
-  .dock-reveal:not([data-shown]) {
-    width: 0;
-    overflow: hidden;
-    opacity: 0;
-  }
-  li:hover > .dock-reveal,
-  li:focus-within > .dock-reveal {
-    width: auto;
-    overflow: visible;
-    opacity: 1;
-  }
+html[data-input='touch'] .dock-reveal:not([data-shown]) {
+  display: none;
+}
+html:not([data-input='touch']) li:not(:hover, :focus-within) > .dock-reveal:not([data-shown]) {
+  width: 0;
+  overflow: hidden;
+  opacity: 0;
 }
 
 /* The composer card's border carries the input's focus state; the global
@@ -2001,7 +2010,7 @@ input[data-add-search]:focus-visible {
   }
 }
 
-@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+@media (prefers-reduced-motion: no-preference) {
   .hero-wordmark:hover .kiki-wordmark-dot {
     animation: kiki-hero-dot-drift 900ms ease-in-out;
   }
@@ -2045,6 +2054,7 @@ input[data-add-search]:focus-visible {
   line-height: 1.65;
   letter-spacing: normal;
 }
+/* Reading size is a device fact: a tap on a touchscreen laptop must not reflow the transcript. */
 @media (pointer: coarse) {
   .kiki-md,
   .kiki-prose,
@@ -2155,13 +2165,12 @@ input[data-add-search]:focus-visible {
   text-decoration-color: var(--color-hairline-strong);
   transition: color 150ms ease-out, text-decoration-color 150ms ease-out;
 }
-@media (pointer: coarse) {
-  .kiki-md a {
-    padding-block: 0.25em;
-    margin-block: -0.25em;
-    box-decoration-break: clone;
-    -webkit-box-decoration-break: clone;
-  }
+/* A finger needs a taller target than an underline; follows the hand in use. */
+:where(html[data-input='touch']) .kiki-md a {
+  padding-block: 0.25em;
+  margin-block: -0.25em;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
 }
 .kiki-md a:hover {
   color: var(--color-selected-ink);
@@ -2172,7 +2181,7 @@ input[data-add-search]:focus-visible {
 .kiki-md a[data-internal-link] {
   text-decoration: none;
 }
-@media (pointer: coarse) {
+:where(html[data-input='touch']) {
   .kiki-md a[data-thread-ref-chip],
   .kiki-md a[data-room-ref-chip],
   .kiki-md a[data-internal-link] {
@@ -2270,13 +2279,9 @@ input[data-add-search]:focus-visible {
 }
 .kiki-cb:hover .kiki-cb-tools,
 .kiki-cb:focus-within .kiki-cb-tools,
-.kiki-cb-tools[data-copied] {
+.kiki-cb-tools[data-copied],
+html[data-input='touch'] .kiki-cb-tools {
   opacity: 1;
-}
-@media (hover: none) {
-  .kiki-cb-tools {
-    opacity: 1;
-  }
 }
 .kiki-cb [data-streamdown='code-block'] {
   border: none;
@@ -2573,7 +2578,7 @@ input[data-add-search]:focus-visible {
 
 /* Suppress ugly native WebView/mobile scrollbar thumbs on inputs, composer
  * pills, completion menus, sheets, and horizontal strips on touch devices. */
-@media (pointer: coarse) {
+:where(html[data-input='touch']) {
   input,
   textarea,
   [contenteditable='true'],

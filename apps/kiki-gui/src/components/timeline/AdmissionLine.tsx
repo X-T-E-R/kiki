@@ -304,7 +304,7 @@ export function useAdmissionView(promptId: string | undefined): AdmissionView | 
 
 const LINK = 'min-h-6 rounded-sm px-1 font-normal text-ink-soft underline-offset-2 transition-colors duration-[var(--kiki-motion-quick)] hover:text-ink hover:underline focus-visible:outline-2 focus-visible:outline-selected-ink disabled:cursor-default disabled:no-underline disabled:opacity-60';
 /** Shown with the bubble's hover/focus, always on touch screens. */
-const ON_HOVER = 'opacity-0 transition-opacity duration-[var(--kiki-motion-quick)] group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 [@media(hover:none)]:opacity-100';
+const ON_HOVER = 'opacity-0 transition-opacity duration-[var(--kiki-motion-quick)] group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 touch-input:opacity-100';
 
 /** The admission line under a user bubble; nothing when the message has none. */
 export function AdmissionLine({ view }: { readonly view: AdmissionView }) {

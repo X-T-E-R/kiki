@@ -77,7 +77,7 @@ const CENTERED_OVERLAY_CLASS =
   'fixed inset-0 z-50 flex items-center justify-center bg-shell/20 p-4 pt-[max(1rem,var(--kiki-safe-top-inset))]';
 
 export const DIALOG_SHEET_OVERLAY_CLASS =
-  `${CENTERED_OVERLAY_CLASS} pointer-coarse:h-[var(--kiki-visual-height,100dvh)] max-md:items-end max-md:p-0 max-md:pt-[var(--kiki-safe-top-inset)]`;
+  `${CENTERED_OVERLAY_CLASS} device-coarse:h-[var(--kiki-visual-height,100dvh)] max-md:items-end max-md:p-0 max-md:pt-[var(--kiki-safe-top-inset)]`;
 
 export const DIALOG_DEFAULT_PANEL_CLASS =
   `${DIALOG_PANEL_BASE} ${DIALOG_PANEL_SIZES.sm} max-h-[calc(var(--kiki-visual-height,100dvh)-2rem-var(--kiki-safe-top-inset))] overflow-y-auto overscroll-y-contain max-md:max-w-none max-md:rounded-b-none max-md:border-x-0 max-md:border-b-0 max-md:pb-[calc(1.5rem+var(--kiki-safe-bottom-inset))]`;

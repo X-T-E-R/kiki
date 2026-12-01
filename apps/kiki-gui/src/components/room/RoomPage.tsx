@@ -859,7 +859,7 @@ function UserRoomRow({ entry, spaced }: { readonly entry: RoomMessage; readonly 
         <Markdown text={entry.text} mode="static" variant="user" />
       </div>
       <RoomAttachmentList attachments={entry.attachments} align="end" />
-      <span className="mt-1 text-[12px] text-ink-faint tabular-nums opacity-100 transition-opacity duration-[var(--kiki-motion-quick)] [@media(hover:hover)_and_(pointer:fine)]:opacity-0 [@media(hover:hover)_and_(pointer:fine)]:group-hover/msg:opacity-100 [@media(hover:hover)_and_(pointer:fine)]:group-focus-within/msg:opacity-100">
+      <span className="mt-1 text-[12px] text-ink-faint tabular-nums opacity-100 transition-opacity duration-[var(--kiki-motion-quick)] mouse-input:opacity-0 mouse-input:group-hover/msg:opacity-100 mouse-input:group-focus-within/msg:opacity-100">
         <RelativeTime at={entry.at} />
       </span>
     </div>

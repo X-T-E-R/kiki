@@ -42,7 +42,7 @@ export const MAX_ARCHIVE_RESTORE_CONCURRENCY = 4;
 
 /** Fine-hover reveal rule: visible on touch/keyboard/open-menu, quiet at rest on hover-capable desktops. */
 const ROW_ACTION_QUIET =
-  'opacity-100 [@media(hover:hover)_and_(pointer:fine)]:opacity-0 [@media(hover:hover)_and_(pointer:fine)]:group-hover/row:opacity-100 [@media(hover:hover)_and_(pointer:fine)]:group-focus-within/row:opacity-100 focus-visible:opacity-100';
+  'opacity-100 mouse-input:opacity-0 mouse-input:group-hover/row:opacity-100 mouse-input:group-focus-within/row:opacity-100 focus-visible:opacity-100';
 
 interface FailedEntry {
   readonly id: string;

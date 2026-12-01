@@ -981,7 +981,7 @@ export function SidebarPersonaSection({
                         <span className={`flex items-center gap-0.5 transition-opacity duration-[var(--kiki-motion-quick)] ${
                           menuOpenForRow
                             ? 'w-auto overflow-visible opacity-100'
-                            : 'w-auto overflow-visible opacity-100 [@media(hover:hover)_and_(pointer:fine)]:w-0 [@media(hover:hover)_and_(pointer:fine)]:overflow-hidden [@media(hover:hover)_and_(pointer:fine)]:opacity-0 [@media(hover:hover)_and_(pointer:fine)]:group-hover:w-auto [@media(hover:hover)_and_(pointer:fine)]:group-hover:overflow-visible [@media(hover:hover)_and_(pointer:fine)]:group-hover:opacity-100 [@media(hover:hover)_and_(pointer:fine)]:group-focus-within:w-auto [@media(hover:hover)_and_(pointer:fine)]:group-focus-within:overflow-visible [@media(hover:hover)_and_(pointer:fine)]:group-focus-within:opacity-100'
+                            : 'w-auto overflow-visible opacity-100 mouse-input:w-0 mouse-input:overflow-hidden mouse-input:opacity-0 mouse-input:group-hover:w-auto mouse-input:group-hover:overflow-visible mouse-input:group-hover:opacity-100 mouse-input:group-focus-within:w-auto mouse-input:group-focus-within:overflow-visible mouse-input:group-focus-within:opacity-100'
                         }`}>
                           <button
                             type="button"
@@ -1096,7 +1096,7 @@ export function SidebarPersonaSection({
                                     className={`flex h-6 w-6 shrink-0 items-center justify-center rounded text-ink-faint transition-opacity duration-[var(--kiki-motion-quick)] hover:bg-ink/[0.07] hover:text-ink focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-selected-ink pointer-coarse:h-11 pointer-coarse:w-11 ${
                                       subMenuOpen
                                         ? 'opacity-100'
-                                        : 'opacity-100 [@media(hover:hover)_and_(pointer:fine)]:opacity-0 [@media(hover:hover)_and_(pointer:fine)]:group-hover/sub:opacity-100 [@media(hover:hover)_and_(pointer:fine)]:group-focus-within/sub:opacity-100'
+                                        : 'opacity-100 mouse-input:opacity-0 mouse-input:group-hover/sub:opacity-100 mouse-input:group-focus-within/sub:opacity-100'
                                     }`}
                                   >
                                     <Icon name="more" size={12} />
