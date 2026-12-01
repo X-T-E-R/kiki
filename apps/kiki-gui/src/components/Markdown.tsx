@@ -7,9 +7,9 @@
  * Streamdown engine. Typography lives in `.kiki-md` (`index.css` + `markdown.css`).
  */
 
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode, type RefObject } from 'react';
 import { Link } from 'react-router-dom';
-import type { Components } from 'streamdown';
+import type { Components, Streamdown } from 'streamdown';
 
 import { useHost } from '../host';
 import { ExternalLink } from '../host/ExternalLink';
@@ -31,15 +31,18 @@ import {
   unwrapFileLinkTarget,
   wrapFileLinkTarget,
 } from '@kiki/session-core/composer/media';
-import { KikiMarkdownPre } from './markdown/KikiCodeBlock';
+import { KikiMarkdownPre, StreamingCodeIncompleteContext } from './markdown/KikiCodeBlock';
 import { KikiMarkdownTable } from './markdown/KikiMarkdownTable';
 import { MarkdownFileImage } from './markdown/MarkdownFileImage';
 import { findMarkdownHeading, indexMarkdownHeadings, slugifyMarkdownHeading } from './markdown/headingNavigation';
 import { projectTextWithAnnotationMarks } from './markdown/annotationMarks';
 import {
   annotationMarkSignature,
+  captureRootSelection,
+  restoreRootSelectionIfDisrupted,
   syncDomAnnotationMarks,
   unregisterMarkedRoot,
+  type CapturedRootSelection,
 } from './markdown/domAnnotationMarks';
 import {
   hasBareNetworkHostHint,
@@ -59,6 +62,11 @@ import { normalizeMarkdownMath } from './markdown/mathNormalize';
 import { useStreamdownRuntime, type LoadedStreamdownRuntime } from './markdown/streamdown-runtime';
 import { isPathologicalMarkdown } from './markdown/markdownSafety';
 import { StaticDocument } from './markdown/staticDocument';
+import {
+  projectStreamingDocument,
+  resolveBlockRefDefinitions,
+  type StreamingDocumentState,
+} from './markdown/streamingDocument';
 import { RenderErrorBoundary } from './RenderErrorBoundary';
 import './markdown/markdown.css';
 import { isOnKikiComputer } from './imageActions';
@@ -639,12 +647,88 @@ function getDerivedPluginLists(runtime: LoadedStreamdownRuntime): DerivedPluginL
 // stay stable, otherwise a text change schedules a second full-document parse.
 const NO_STREAMING_BLOCKS: string[] = [];
 const staticDocumentBlock = (): string[] => NO_STREAMING_BLOCKS;
-// Settled historical messages rendered in default streaming mode never mutate
-// after mount; returning the single block skips Streamdown's marked.lex pre-pass
-// until a subsequent update proves the block is actively streaming.
+// Each streaming block is already partitioned by `streamingDocument.ts`, so
+// Streamdown receives a 1-element tuple and skips its `marked.lex` pre-pass.
 const singleStreamingBlock = (markdown: string): string[] => [markdown];
 const LINK_SAFETY = { enabled: false };
 const CONTROLS = { table: false, code: false, mermaid: false };
+
+type StreamdownPluginConfig = NonNullable<ComponentProps<typeof Streamdown>['plugins']>;
+
+const StreamingMarkdownBlock = memo(function StreamingMarkdownBlock({
+  raw,
+  refDefinitions,
+  isMutableStreaming,
+  isLiveTail,
+  isOpenFence,
+  runtime,
+  pluginLists,
+  cjkPlugin,
+  codePlugin,
+  mathPlugin,
+  remarkPlugins,
+  renderers,
+}: {
+  readonly raw: string;
+  readonly refDefinitions: string;
+  readonly isMutableStreaming: boolean;
+  readonly isLiveTail: boolean;
+  readonly isOpenFence: boolean;
+  readonly runtime: LoadedStreamdownRuntime;
+  readonly pluginLists: DerivedPluginLists;
+  readonly cjkPlugin: StreamdownPluginConfig['cjk'];
+  readonly codePlugin: StreamdownPluginConfig['code'];
+  readonly mathPlugin: StreamdownPluginConfig['math'];
+  readonly remarkPlugins: unknown[];
+  readonly renderers: Components;
+}) {
+  const normalizedRaw = useMemo(() => normalizeMarkdownMath(raw), [raw]);
+  const content = refDefinitions === '' ? normalizedRaw : `${normalizedRaw}\n\n${refDefinitions}`;
+  const rehypePlugins = content.includes('<')
+    ? pluginLists.imageRehypePlugins
+    : pluginLists.imageRehypePluginsNoRaw;
+  const blockPlugins = useMemo<StreamdownPluginConfig>(() => {
+    const next: StreamdownPluginConfig = {};
+    if (cjkPlugin !== undefined) next.cjk = cjkPlugin;
+    if (codePlugin !== undefined) next.code = codePlugin;
+    if (mathPlugin !== undefined) next.math = mathPlugin;
+    return next;
+  }, [cjkPlugin, codePlugin, mathPlugin]);
+
+  const streamdownKey = `${mathPlugin === undefined ? '0' : 'm'}:${refDefinitions}`;
+
+  return (
+    <StreamingCodeIncompleteContext.Provider value={isOpenFence}>
+      <runtime.Streamdown
+        key={streamdownKey}
+        mode="streaming"
+        parseIncompleteMarkdown={isLiveTail}
+        parseMarkdownIntoBlocksFn={singleStreamingBlock}
+        isAnimating={isLiveTail}
+        plugins={blockPlugins}
+        remarkPlugins={remarkPlugins as never}
+        rehypePlugins={rehypePlugins as never}
+        components={renderers}
+        // Streamdown's link safety defaults to ON and blocks any href it
+        // cannot open, drawing it as a greyed "Blocked URL" chip that is not a
+        // link at all. It is a click-time "open this external page?" prompt,
+        // not a security boundary: the URI sanitizer already ran (javascript:
+        // and data: never survive), and Kiki routes every external click
+        // through `openExternalUrl` and every in-app one through the router.
+        // Leaving it on also swallowed a bare `127.0.0.1:63474` that a GFM
+        // autolink had absorbed a trailing `**` into, so a bold preview URL
+        // read as literal markdown next to a broken bold marker. The real
+        // boundaries — the sanitizer and our own anchor — stay on.
+        linkSafety={LINK_SAFETY}
+        // kiki draws its own chrome; streamdown's built-in action rows stay off.
+        controls={CONTROLS}
+        className={isMutableStreaming ? 'kiki-md-block kiki-md-block--mutable space-y-0' : 'kiki-md-block space-y-0'}
+      >
+        {content}
+      </runtime.Streamdown>
+    </StreamingCodeIncompleteContext.Provider>
+  );
+});
 
 const components: Components = {
   pre: KikiMarkdownPre as Components['pre'],
@@ -657,7 +741,8 @@ export type MarkdownVariant = 'default' | 'user' | 'compact' | 'inline';
 
 export const Markdown = memo(function Markdown({
   text,
-  mode = 'streaming',
+  mode,
+  streaming,
   variant = 'default',
   preserveLineBreaks,
   userRefs,
@@ -672,6 +757,8 @@ export const Markdown = memo(function Markdown({
 }: {
   text: string;
   mode?: 'streaming' | 'static';
+  /** Active streaming flag; overrides `mode` while preserving single-root DOM across `true -> false`. */
+  streaming?: boolean;
   variant?: MarkdownVariant;
   /** Render single `\n` (`Shift+Enter`) soft breaks inside paragraphs as `<br />`. Defaults to true for `variant="user"`. */
   preserveLineBreaks?: boolean;
@@ -700,9 +787,16 @@ export const Markdown = memo(function Markdown({
   headingResultRef.current = onHeadingResult;
   const effectivePreserveLineBreaks = preserveLineBreaks ?? variant === 'user';
   const enableUserTokens = userRefs !== undefined;
+  const explicitStreaming = streaming === true || (streaming === undefined && mode === 'streaming');
+  const isStreaming = streaming ?? (mode !== 'static');
+  const effectiveMode: 'streaming' | 'static' = isStreaming ? 'streaming' : 'static';
+  const wasStreamingRef = useRef(false);
+  if (explicitStreaming) {
+    wasStreamingRef.current = true;
+  }
   useEffect(() => {
     const root = rootRef.current;
-    if (root === null || (documentPath === undefined && mode !== 'static')) return;
+    if (root === null || (documentPath === undefined && effectiveMode !== 'static')) return;
     let applied = false;
     let frame = 0;
     const locate = () => {
@@ -720,15 +814,10 @@ export const Markdown = memo(function Markdown({
     const observer = new MutationObserver(locate);
     observer.observe(root, { childList: true, subtree: true });
     return () => { observer.disconnect(); cancelAnimationFrame(frame); };
-  }, [documentPath, headingNavigation, mode, text]);
-  const initialTextRef = useRef(text);
-  const hasStreamedRef = useRef(false);
-  if (text !== initialTextRef.current) {
-    hasStreamedRef.current = true;
-  }
+  }, [documentPath, headingNavigation, effectiveMode, text]);
   const pathological = useMemo(() => isPathologicalMarkdown(text), [text]);
   const plainParagraphs = useMemo<readonly string[] | null>(() => {
-    if (pathological) return null;
+    if (pathological || wasStreamingRef.current) return null;
     if (isPlainProse(text)) return [text];
     if (!text.includes('\n\n') || text.includes('\r')) return null;
     const parts = text.split(/\n{2,}/);
@@ -740,16 +829,36 @@ export const Markdown = memo(function Markdown({
   }, [pathological, text]);
   const plain =
     !pathological &&
+    !wasStreamingRef.current &&
     plainParagraphs !== null &&
     findFileReferences(text).length === 0 &&
     !hasBareNetworkHostHint(text) &&
     (!enableUserTokens || !hasUserInlineToken(text));
-  const normalizedText = useMemo(
-    () => (plain || pathological ? text : normalizeMarkdownMath(text)),
-    [plain, pathological, text],
-  );
+  if (isStreaming && !plain && !pathological) {
+    wasStreamingRef.current = true;
+  }
+  const useStreamingPipeline = variant !== 'inline' && !plain && !pathological && (isStreaming || wasStreamingRef.current);
   const runtime = useStreamdownRuntime(!plain && !pathological);
-  const plugins = useStreamdownPlugins(plain || pathological ? null : normalizedText, rootRef);
+  const streamDocRef = useRef<StreamingDocumentState | null>(null);
+  const streamDoc = useMemo<StreamingDocumentState | null>(() => {
+    if (!useStreamingPipeline || runtime === null) {
+      streamDocRef.current = null;
+      return null;
+    }
+    const next = projectStreamingDocument(
+      streamDocRef.current,
+      text,
+      isStreaming,
+      runtime.lexMarkdownTokens,
+    );
+    streamDocRef.current = next;
+    return next;
+  }, [useStreamingPipeline, text, isStreaming, runtime]);
+  const normalizedStaticText = useMemo(
+    () => (plain || pathological || useStreamingPipeline ? text : normalizeMarkdownMath(text)),
+    [plain, pathological, useStreamingPipeline, text],
+  );
+  const plugins = useStreamdownPlugins(plain || pathological ? null : (useStreamingPipeline ? text : normalizedStaticText), rootRef);
   const variantClass =
     variant === 'user'
       ? ' kiki-md--user'
@@ -768,6 +877,12 @@ export const Markdown = memo(function Markdown({
   annotationTargetsRef.current = annotationTargets;
   const domMarksAppliedRef = useRef(false);
   const remountNonceRef = useRef(0);
+  const preCommitSelectionRef = useRef<CapturedRootSelection | null>(null);
+  if (!plain && !pathological && rootRef.current !== null) {
+    preCommitSelectionRef.current = captureRootSelection(rootRef.current);
+  } else {
+    preCommitSelectionRef.current = null;
+  }
   const prevContentIdentityRef = useRef<{
     readonly text: string;
     readonly mode: 'streaming' | 'static';
@@ -776,30 +891,61 @@ export const Markdown = memo(function Markdown({
     readonly plugins: typeof plugins;
   } | null>(null);
   const prevIdentity = prevContentIdentityRef.current;
+  const streamingAppendPreservesFrozenMarks =
+    useStreamingPipeline &&
+    prevIdentity !== null &&
+    prevIdentity.mode === 'streaming' &&
+    text.startsWith(prevIdentity.text);
   if (
     prevIdentity !== null &&
     domMarksAppliedRef.current &&
-    (prevIdentity.text !== text ||
-      prevIdentity.mode !== mode ||
+    ((prevIdentity.text !== text && !streamingAppendPreservesFrozenMarks) ||
+      (!useStreamingPipeline && prevIdentity.mode !== effectiveMode) ||
       prevIdentity.documentDirectory !== documentDirectory ||
       prevIdentity.documentPath !== documentPath ||
-      prevIdentity.plugins !== plugins)
+      (!useStreamingPipeline && prevIdentity.plugins !== plugins))
   ) {
     // Remount the inner Streamdown wrapper in one container removeChild so
     // React never reconciles text nodes previously split by DOM marks.
     remountNonceRef.current += 1;
     domMarksAppliedRef.current = false;
   }
-  prevContentIdentityRef.current = { text, mode, documentDirectory, documentPath, plugins };
+  prevContentIdentityRef.current = { text, mode: effectiveMode, documentDirectory, documentPath, plugins };
   const remountNonce = remountNonceRef.current;
+
+  // During active streaming, DOM marks only touch frozen prefix blocks, so tail
+  // token appends do not re-run annotation syncing until a block freezes, a
+  // reference definition resolves, or streaming settles.
+  const annotationSyncTrigger =
+    useStreamingPipeline && explicitStreaming
+      ? (streamDoc === null
+          ? ''
+          : `${streamDoc.frozenCount}:${streamDoc.wholeDocument ? 'w' : 'p'}:${streamDoc.refDefMap.size}`)
+      : text;
+  const selectionCommitTrigger =
+    useStreamingPipeline && streamDoc !== null
+      ? `${streamDoc.wholeDocument ? 'w' : 'p'}:${streamDoc.refDefMap.size}:${explicitStreaming ? 's' : 'f'}:${streamDoc.blocks.length}`
+      : `${effectiveMode}:${remountNonce}`;
 
   useLayoutEffect(() => {
     const root = rootRef.current;
+    const fallbackSelection = preCommitSelectionRef.current;
+    preCommitSelectionRef.current = null;
     if (plain || pathological || root === null) return;
+    if (markSignature === '' && !domMarksAppliedRef.current) {
+      if (fallbackSelection !== null) {
+        restoreRootSelectionIfDisrupted(root, fallbackSelection);
+      }
+      return;
+    }
+    const skipMutableStreaming = useStreamingPipeline && explicitStreaming;
     let observer: MutationObserver | null = null;
-    const apply = () => {
+    const apply = (preCommit?: CapturedRootSelection | null) => {
       observer?.disconnect();
-      domMarksAppliedRef.current = syncDomAnnotationMarks(root, annotationTargetsRef.current);
+      domMarksAppliedRef.current = syncDomAnnotationMarks(root, annotationTargetsRef.current, {
+        skipMutableStreaming,
+        fallbackSelection: preCommit,
+      });
       if (observer !== null) {
         observer.takeRecords();
         observer.observe(root, { childList: true, subtree: true });
@@ -809,23 +955,27 @@ export const Markdown = memo(function Markdown({
       observer = new MutationObserver((records) => {
         const affectsProse = records.some((record) => {
           const target = record.target.nodeType === 1 ? record.target as Element : record.target.parentElement;
-          return target === null || target.closest('button, [data-source-ignore], .kiki-cb-tools, [data-streamdown="code-block-header"]') === null;
+          if (target === null) return true;
+          if (skipMutableStreaming && target.closest('.kiki-md-block--mutable') !== null) return false;
+          return target.closest('button, [data-source-ignore], .kiki-cb-tools, [data-streamdown="code-block-header"]') === null;
         });
-        if (affectsProse) apply();
+        if (affectsProse) apply(null);
       });
     }
-    apply();
+    apply(fallbackSelection);
     return () => {
       observer?.disconnect();
       unregisterMarkedRoot(root);
     };
-  }, [markSignature, plain, remountNonce, text, mode, documentDirectory, documentPath, plugins, runtime]);
+  }, [markSignature, plain, pathological, useStreamingPipeline, explicitStreaming, remountNonce, annotationSyncTrigger, selectionCommitTrigger, effectiveMode, documentDirectory, documentPath, plugins, runtime]);
 
   // Streamdown's memo omits components, and its MarkdownParagraph/Li/Heading
-  // wrappers memoize solely on AST node position (ignoring children). Remount
-  // once when `plugins.math` transitions from unloaded to loaded so inline
-  // `$...$` inside an already-mounted paragraph renders `.katex` immediately.
-  const renderKey = `${remountNonce}:${plugins.math === undefined ? '0' : 'm'}:${documentDirectory ?? ''}:${documentPath ?? ''}:${nonInteractiveLinks ? 'ni' : ''}:${variant === 'inline' ? 'in' : ''}`;
+  // wrappers memoize solely on AST node position (ignoring children). Static
+  // documents key on `plugins.math` so inline `$...$` renders `.katex` right
+  // away; streaming documents scope that key per math-bearing block instead so
+  // unrelated frozen prefix blocks never unmount when math loads.
+  const staticRenderKey = `${remountNonce}:${plugins.math === undefined ? '0' : 'm'}:${documentDirectory ?? ''}:${documentPath ?? ''}:${nonInteractiveLinks ? 'ni' : ''}:${variant === 'inline' ? 'in' : ''}`;
+  const streamingRenderKey = `${remountNonce}:${documentDirectory ?? ''}:${documentPath ?? ''}:${nonInteractiveLinks ? 'ni' : ''}:${effectivePreserveLineBreaks ? 'br' : ''}:${enableUserTokens ? 'ut' : ''}`;
   const renderers = useMemo<Components>(() => {
     const next: Components = {
       ...components,
@@ -915,66 +1065,83 @@ export const Markdown = memo(function Markdown({
     );
   }
   const pluginLists = getDerivedPluginLists(runtime);
-  const Renderer = mode === 'static' ? StaticDocument : runtime.Streamdown;
-  const parseBlocksFn = mode === 'static'
-    ? staticDocumentBlock
-    : hasStreamedRef.current
-      ? undefined
-      : singleStreamingBlock;
-  const rehypePlugins = (normalizedText.includes('<') ? pluginLists.imageRehypePlugins : pluginLists.imageRehypePluginsNoRaw) as never;
   const remarkPlugins = (
     enableUserTokens
       ? (effectivePreserveLineBreaks ? pluginLists.remarkUserBreaks : pluginLists.remarkUser)
       : (effectivePreserveLineBreaks ? pluginLists.remarkBreaks : pluginLists.remarkBase)
-  ) as never;
+  );
+  const staticRehypePlugins = (normalizedStaticText.includes('<') ? pluginLists.imageRehypePlugins : pluginLists.imageRehypePluginsNoRaw) as never;
   const inlineRemarkPlugins = [
     ...(runtime.cjk?.remarkPluginsBefore ?? []),
-    ...(remarkPlugins as unknown[]),
+    ...remarkPlugins,
     ...(plugins.math === undefined ? [] : [plugins.math.remarkPlugin]),
   ];
   const inlineRehypePlugins = [
-    ...(rehypePlugins as unknown[]),
+    ...(staticRehypePlugins as unknown[]),
     ...(plugins.math === undefined ? [] : [plugins.math.rehypePlugin]),
   ];
-  const rendered = variant === 'inline' ? (
-    <runtime.Block
-      key={renderKey}
-      content={normalizedText}
-      index={0}
-      isIncomplete={false}
-      shouldParseIncompleteMarkdown={false}
-      shouldNormalizeHtmlIndentation={false}
-      remarkPlugins={inlineRemarkPlugins as never}
-      rehypePlugins={inlineRehypePlugins as never}
-      components={renderers}
-    />
-  ) : (
-    <Renderer
-      key={renderKey}
-      mode={mode}
-      parseIncompleteMarkdown={mode === 'streaming'}
-      parseMarkdownIntoBlocksFn={parseBlocksFn}
-      plugins={plugins}
-      remarkPlugins={remarkPlugins}
-      rehypePlugins={rehypePlugins}
-      components={renderers}
-      // Streamdown's link safety defaults to ON and blocks any href it
-      // cannot open, drawing it as a greyed "Blocked URL" chip that is not a
-      // link at all. It is a click-time "open this external page?" prompt,
-      // not a security boundary: the URI sanitizer already ran (javascript:
-      // and data: never survive), and Kiki routes every external click
-      // through `openExternalUrl` and every in-app one through the router.
-      // Leaving it on also swallowed a bare `127.0.0.1:63474` that a GFM
-      // autolink had absorbed a trailing `**` into, so a bold preview URL
-      // read as literal markdown next to a broken bold marker. The real
-      // boundaries — the sanitizer and our own anchor — stay on.
-      linkSafety={LINK_SAFETY}
-      // kiki draws its own chrome; streamdown's built-in action rows stay off.
-      controls={CONTROLS}
-    >
-      {normalizedText}
-    </Renderer>
-  );
+  let rendered: ReactNode;
+  if (variant === 'inline') {
+    rendered = (
+      <runtime.Block
+        key={staticRenderKey}
+        content={normalizedStaticText}
+        index={0}
+        isIncomplete={false}
+        shouldParseIncompleteMarkdown={false}
+        shouldNormalizeHtmlIndentation={false}
+        remarkPlugins={inlineRemarkPlugins as never}
+        rehypePlugins={inlineRehypePlugins as never}
+        components={renderers}
+      />
+    );
+  } else if (useStreamingPipeline && streamDoc !== null) {
+    const visibleBlocks = streamDoc.blocks.filter((block) => block.raw.trim() !== '');
+    rendered = (
+      <div key={streamingRenderKey} className="kiki-md-blocks">
+        {visibleBlocks.map((block, index) => {
+          const isTail = !block.frozen && index === visibleBlocks.length - 1;
+          const isMutableStreaming = explicitStreaming && !block.frozen;
+          const isLiveTail = isStreaming && isTail;
+          const isOpenFence = isLiveTail && block.openFence !== undefined;
+          return (
+            <StreamingMarkdownBlock
+              key={block.key}
+              raw={block.raw}
+              refDefinitions={resolveBlockRefDefinitions(block, streamDoc.refDefMap)}
+              isMutableStreaming={isMutableStreaming}
+              isLiveTail={isLiveTail}
+              isOpenFence={isOpenFence}
+              runtime={runtime}
+              pluginLists={pluginLists}
+              cjkPlugin={plugins.cjk}
+              codePlugin={block.hasCode ? plugins.code : undefined}
+              mathPlugin={block.hasMath ? plugins.math : undefined}
+              remarkPlugins={remarkPlugins}
+              renderers={renderers}
+            />
+          );
+        })}
+      </div>
+    );
+  } else {
+    rendered = (
+      <StaticDocument
+        key={staticRenderKey}
+        mode="static"
+        parseIncompleteMarkdown={false}
+        parseMarkdownIntoBlocksFn={staticDocumentBlock}
+        plugins={plugins}
+        remarkPlugins={remarkPlugins as never}
+        rehypePlugins={staticRehypePlugins}
+        components={renderers}
+        linkSafety={LINK_SAFETY}
+        controls={CONTROLS}
+      >
+        {normalizedStaticText}
+      </StaticDocument>
+    );
+  }
   const body = userRefs === undefined
     ? rendered
     : <MarkdownUserRefsProvider text={text} options={userRefs}>{rendered}</MarkdownUserRefsProvider>;

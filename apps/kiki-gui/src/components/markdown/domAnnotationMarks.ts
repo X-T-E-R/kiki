@@ -272,16 +272,17 @@ interface CollectedDomText {
   readonly end: number;
 }
 
-function isIgnoredElement(element: Element): boolean {
+function isIgnoredElement(element: Element, skipMutableStreaming = false): boolean {
   const tag = element.tagName;
   if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'BUTTON') return true;
   if (element.hasAttribute('data-source-ignore')) return true;
   if (element.classList.contains('kiki-cb-tools')) return true;
+  if (skipMutableStreaming && element.classList.contains('kiki-md-block--mutable')) return true;
   if (element.getAttribute('data-streamdown') === 'code-block-header') return true;
   return false;
 }
 
-function collectDomTextNodes(root: HTMLElement): {
+function collectDomTextNodes(root: HTMLElement, skipMutableStreaming = false): {
   readonly texts: CollectedDomText[];
   readonly fullText: string;
 } {
@@ -303,7 +304,7 @@ function collectDomTextNodes(root: HTMLElement): {
       }
       if (nodeType === 1) {
         const element = child as Element;
-        if (isIgnoredElement(element)) continue;
+        if (isIgnoredElement(element, skipMutableStreaming)) continue;
         visit(element);
         const omittedRaw = element.getAttribute('data-source-omitted-canonical-chars');
         if (omittedRaw !== null) {
@@ -320,6 +321,338 @@ function collectDomTextNodes(root: HTMLElement): {
   return { texts, fullText: chunks.join('') };
 }
 
+interface CapturedSelectionEndpoint {
+  readonly inside: true;
+  readonly charOffset: number;
+}
+
+interface ExternalSelectionEndpoint {
+  readonly inside: false;
+  readonly node: Node;
+  readonly offset: number;
+}
+
+export interface CapturedRootSelection {
+  readonly anchor: CapturedSelectionEndpoint | ExternalSelectionEndpoint;
+  readonly focus: CapturedSelectionEndpoint | ExternalSelectionEndpoint;
+  readonly isBackward: boolean;
+  /** Raw `selection.toString()` (includes browser block-boundary newlines) for quick disruption checks. */
+  readonly text: string;
+  /** Separator-free text slice in `collectLiveSelectionText(root)` coordinates for cross-block realignment. */
+  readonly canonicalText: string;
+}
+
+export interface SyncDomAnnotationMarksOptions {
+  /** Skip actively streaming mutable tail blocks (`.kiki-md-block--mutable`) so only frozen prefix blocks receive marks before settle. */
+  readonly skipMutableStreaming?: boolean;
+  /** Selection captured before a React commit that may have rekeyed/replaced text nodes. */
+  readonly fallbackSelection?: CapturedRootSelection | null;
+}
+
+/**
+ * Measure the canonical character offset of `(targetNode, targetOffset)` across
+ * non-ignored DOM text nodes inside `root`, matching `collectDomTextNodes`
+ * (without synthetic omitted-char padding, since DOM selections only exist on
+ * live text nodes). Returns `null` when the target sits inside an ignored node.
+ */
+function measureRootCharOffset(root: HTMLElement, targetNode: Node, targetOffset: number): number | null {
+  let count = 0;
+  let found: number | null = null;
+  const visit = (node: Node): void => {
+    if (found !== null) return;
+    if (node === targetNode && node.nodeType === 3) {
+      const value = (node as Text).nodeValue ?? '';
+      found = count + Math.max(0, Math.min(targetOffset, value.length));
+      return;
+    }
+    if (node.nodeType === 3) {
+      count += ((node as Text).nodeValue ?? '').length;
+      return;
+    }
+    if (node.nodeType === 1) {
+      const element = node as Element;
+      if (element !== root && isIgnoredElement(element)) return;
+      let childIndex = 0;
+      for (let child = element.firstChild; child !== null; child = child.nextSibling) {
+        if (node === targetNode && childIndex === targetOffset) {
+          found = count;
+          return;
+        }
+        visit(child);
+        if (found !== null) return;
+        childIndex += 1;
+      }
+      if (node === targetNode) {
+        found = count;
+      }
+    }
+  };
+  visit(root);
+  return found;
+}
+
+export function captureRootSelection(root: HTMLElement): CapturedRootSelection | null {
+  const selection = root.ownerDocument.defaultView?.getSelection() ?? null;
+  if (selection === null || selection.rangeCount === 0 || selection.isCollapsed) return null;
+  const { anchorNode, focusNode, anchorOffset, focusOffset } = selection;
+  if (anchorNode === null || focusNode === null) return null;
+  const anchorInside = root.contains(anchorNode);
+  const focusInside = root.contains(focusNode);
+  if (!anchorInside && !focusInside) return null;
+
+  let anchor: CapturedSelectionEndpoint | ExternalSelectionEndpoint;
+  if (anchorInside) {
+    const charOffset = measureRootCharOffset(root, anchorNode, anchorOffset);
+    if (charOffset === null) return null;
+    anchor = { inside: true, charOffset };
+  } else {
+    anchor = { inside: false, node: anchorNode, offset: anchorOffset };
+  }
+
+  let focus: CapturedSelectionEndpoint | ExternalSelectionEndpoint;
+  if (focusInside) {
+    const charOffset = measureRootCharOffset(root, focusNode, focusOffset);
+    if (charOffset === null) return null;
+    focus = { inside: true, charOffset };
+  } else {
+    focus = { inside: false, node: focusNode, offset: focusOffset };
+  }
+
+  let isBackward = false;
+  if (anchorNode === focusNode) {
+    isBackward = anchorOffset > focusOffset;
+  } else {
+    isBackward = (anchorNode.compareDocumentPosition(focusNode) & Node.DOCUMENT_POSITION_PRECEDING) !== 0;
+  }
+
+  let canonicalText = '';
+  if (anchor.inside && focus.inside) {
+    const { fullText } = collectLiveSelectionText(root);
+    const startChar = Math.min(anchor.charOffset, focus.charOffset);
+    const endChar = Math.max(anchor.charOffset, focus.charOffset);
+    canonicalText = fullText.slice(startChar, endChar);
+  }
+
+  return { anchor, focus, isBackward, text: selection.toString(), canonicalText };
+}
+
+function collectLiveSelectionText(root: HTMLElement): {
+  readonly texts: Array<{ readonly node: Text; readonly offset: number; readonly end: number }>;
+  readonly fullText: string;
+} {
+  const texts: Array<{ readonly node: Text; readonly offset: number; readonly end: number }> = [];
+  const chunks: string[] = [];
+  let offset = 0;
+  const visit = (parent: Node): void => {
+    for (let child = parent.firstChild; child !== null; child = child.nextSibling) {
+      if (child.nodeType === 3) {
+        const textNode = child as Text;
+        const value = textNode.nodeValue ?? '';
+        if (value.length > 0) {
+          texts.push({ node: textNode, offset, end: offset + value.length });
+          chunks.push(value);
+          offset += value.length;
+        }
+      } else if (child.nodeType === 1) {
+        const element = child as Element;
+        if (isIgnoredElement(element)) continue;
+        visit(element);
+      }
+    }
+  };
+  visit(root);
+  return { texts, fullText: chunks.join('') };
+}
+
+function resolveTextPoint(
+  texts: readonly { readonly node: Text; readonly offset: number; readonly end: number }[],
+  charOffset: number,
+  bias: 'start' | 'end',
+): { readonly node: Text; readonly offset: number } | null {
+  if (texts.length === 0) return null;
+  const total = texts.at(-1)!.end;
+  const clamped = Math.max(0, Math.min(charOffset, total));
+  for (let i = 0; i < texts.length; i += 1) {
+    const entry = texts[i]!;
+    if (bias === 'start') {
+      if (clamped >= entry.offset && clamped < entry.end) {
+        return { node: entry.node, offset: clamped - entry.offset };
+      }
+    } else if (clamped > entry.offset && clamped <= entry.end) {
+      return { node: entry.node, offset: clamped - entry.offset };
+    }
+  }
+  const last = texts.at(-1)!;
+  if (clamped >= last.end) return { node: last.node, offset: last.end - last.offset };
+  const first = texts[0]!;
+  return { node: first.node, offset: 0 };
+}
+
+function findNearestSubstringOffset(haystack: string, needle: string, hintOffset: number): number {
+  if (needle === '') return -1;
+  const before = haystack.lastIndexOf(needle, hintOffset);
+  const after = haystack.indexOf(needle, Math.max(0, hintOffset));
+  if (before === -1) return after;
+  if (after === -1) return before;
+  return hintOffset - before <= after - hintOffset ? before : after;
+}
+
+export function restoreRootSelectionIfDisrupted(root: HTMLElement, captured: CapturedRootSelection | null): void {
+  if (captured === null) return;
+  const selection = root.ownerDocument.defaultView?.getSelection() ?? null;
+  if (selection === null) return;
+
+  // Leave selection untouched when DOM mutation did not disturb it.
+  if (
+    !selection.isCollapsed &&
+    selection.rangeCount > 0 &&
+    selection.anchorNode !== null &&
+    selection.focusNode !== null &&
+    selection.anchorNode.isConnected &&
+    selection.focusNode.isConnected &&
+    selection.toString() === captured.text
+  ) {
+    return;
+  }
+
+  const { isBackward } = captured;
+  const { texts, fullText } = collectLiveSelectionText(root);
+
+  let anchorChar = captured.anchor.inside ? captured.anchor.charOffset : -1;
+  let focusChar = captured.focus.inside ? captured.focus.charOffset : -1;
+
+  // If an inline rewrite (e.g. `[x]` -> `x` on late ref resolution) shifted
+  // character offsets within the root, realign in the separator-free coordinate
+  // space so selections spanning multiple blocks never lose their tail.
+  if (captured.anchor.inside && captured.focus.inside && captured.canonicalText !== '') {
+    const startChar = Math.min(anchorChar, focusChar);
+    const endChar = Math.max(anchorChar, focusChar);
+    if (fullText.slice(startChar, endChar) !== captured.canonicalText) {
+      const shiftedStart = findNearestSubstringOffset(fullText, captured.canonicalText, startChar);
+      if (shiftedStart === -1) return;
+      const shiftedEnd = shiftedStart + captured.canonicalText.length;
+      anchorChar = isBackward ? shiftedEnd : shiftedStart;
+      focusChar = isBackward ? shiftedStart : shiftedEnd;
+    }
+  }
+
+  const anchorPos = captured.anchor.inside
+    ? resolveTextPoint(texts, anchorChar, isBackward ? 'end' : 'start')
+    : captured.anchor.node.isConnected
+      ? { node: captured.anchor.node, offset: captured.anchor.offset }
+      : null;
+
+  const focusPos = captured.focus.inside
+    ? resolveTextPoint(texts, focusChar, isBackward ? 'start' : 'end')
+    : captured.focus.node.isConnected
+      ? { node: captured.focus.node, offset: captured.focus.offset }
+      : null;
+
+  if (anchorPos === null || focusPos === null) return;
+
+  if (typeof selection.setBaseAndExtent === 'function') {
+    selection.setBaseAndExtent(anchorPos.node, anchorPos.offset, focusPos.node, focusPos.offset);
+    return;
+  }
+
+  const range = root.ownerDocument.createRange();
+  if (isBackward) {
+    range.setStart(focusPos.node, focusPos.offset);
+    range.setEnd(anchorPos.node, anchorPos.offset);
+  } else {
+    range.setStart(anchorPos.node, anchorPos.offset);
+    range.setEnd(focusPos.node, focusPos.offset);
+  }
+  selection.removeAllRanges();
+  selection.addRange(range);
+}
+
+function domMarksAlreadyMatch(
+  root: HTMLElement,
+  texts: readonly CollectedDomText[],
+  ranges: readonly MarkRange[],
+): boolean {
+  const existingMarks = root.querySelectorAll<HTMLElement>(`mark[${DOM_MARK_ATTR}]`);
+  if (existingMarks.length === 0) return false;
+
+  const firstTextIndexByAnnotation = new Map<string, number>();
+  const lastTextIndexByAnnotation = new Map<string, number>();
+  const hitsByTextIndex = new Map<number, MarkRange[]>();
+
+  let rangeCursor = 0;
+  for (let textIndex = 0; textIndex < texts.length; textIndex += 1) {
+    const entry = texts[textIndex]!;
+    while (rangeCursor < ranges.length && ranges[rangeCursor]!.end <= entry.offset) {
+      rangeCursor += 1;
+    }
+    if (rangeCursor >= ranges.length) break;
+    if (entry.value.trim() === '') continue;
+
+    let r = rangeCursor;
+    let hits: MarkRange[] | undefined;
+    while (r < ranges.length && ranges[r]!.start < entry.end) {
+      const range = ranges[r]!;
+      if (hits === undefined) {
+        hits = [];
+        hitsByTextIndex.set(textIndex, hits);
+      }
+      hits.push(range);
+      if (!firstTextIndexByAnnotation.has(range.annotationId)) {
+        firstTextIndexByAnnotation.set(range.annotationId, textIndex);
+      }
+      lastTextIndexByAnnotation.set(range.annotationId, textIndex);
+      if (range.end <= entry.end) {
+        r += 1;
+      } else {
+        break;
+      }
+    }
+  }
+
+  if (hitsByTextIndex.size === 0 || existingMarks.length !== hitsByTextIndex.size) return false;
+
+  const seenMarks = new Set<HTMLElement>();
+  const seenBubbles = new Set<HTMLElement>();
+  for (let textIndex = 0; textIndex < texts.length; textIndex += 1) {
+    const entry = texts[textIndex]!;
+    const parent = entry.node.parentElement;
+    const isDomMark = parent !== null && parent.tagName === 'MARK' && parent.hasAttribute(DOM_MARK_ATTR);
+    const hits = hitsByTextIndex.get(textIndex);
+
+    if (hits === undefined) {
+      if (isDomMark) return false;
+      continue;
+    }
+    if (!isDomMark || hits.length !== 1 || parent.childNodes.length !== 1) return false;
+    const range = hits[0]!;
+    if (range.start > entry.offset || range.end < entry.end) return false;
+    if (parent.dataset['annotationRef'] !== range.annotationId) return false;
+    const expectedInteractive = firstTextIndexByAnnotation.get(range.annotationId) === textIndex;
+    if ((parent.getAttribute('tabindex') === '0') !== expectedInteractive) return false;
+    seenMarks.add(parent);
+
+    if (lastTextIndexByAnnotation.get(range.annotationId) === textIndex) {
+      const escapeTarget = domBubbleEscapeTarget(entry.node, root);
+      const anchor = escapeTarget ?? parent;
+      let cursor: Node | null = anchor.nextSibling;
+      let matchedBubble: HTMLElement | null = null;
+      while (cursor instanceof HTMLElement && cursor.hasAttribute(DOM_BUBBLE_ATTR)) {
+        if (cursor.dataset['annotationRef'] === range.annotationId) {
+          matchedBubble = cursor;
+          break;
+        }
+        cursor = cursor.nextSibling;
+      }
+      if (matchedBubble === null) return false;
+      seenBubbles.add(matchedBubble);
+    }
+  }
+
+  if (seenMarks.size !== existingMarks.length) return false;
+  const existingBubbles = root.querySelectorAll(`[${DOM_BUBBLE_ATTR}]`);
+  return existingBubbles.length === lastTextIndexByAnnotation.size && seenBubbles.size === existingBubbles.length;
+}
+
 /**
  * Reconcile DOM marks inside `root` for `targets`. Returns true when at least
  * one DOM mark is currently mounted inside `root`.
@@ -327,7 +660,9 @@ function collectDomTextNodes(root: HTMLElement): {
 export function syncDomAnnotationMarks(
   root: HTMLElement,
   targets: readonly TimelineAnnotation[] | undefined,
+  options?: SyncDomAnnotationMarksOptions,
 ): boolean {
+  const skipMutableStreaming = options?.skipMutableStreaming === true;
   const doc = root.ownerDocument;
   const active = doc.activeElement;
   const directFocusedId =
@@ -341,22 +676,45 @@ export function syncDomAnnotationMarks(
   const focusedAnnotationId = directFocusedId ?? pendingFocusedId;
   pendingRefocusByRoot.delete(root);
 
-  unwrapDomAnnotationMarks(root);
+  const capturedSelection = captureRootSelection(root) ?? options?.fallbackSelection ?? null;
+  if (targets !== undefined && targets.length > 0) {
+    const preCheck = collectDomTextNodes(root, skipMutableStreaming);
+    if (preCheck.texts.length > 0) {
+      const preRanges = resolveMarkRanges(preCheck.fullText, targets);
+      if (preRanges.length > 0 && domMarksAlreadyMatch(root, preCheck.texts, preRanges)) {
+        markedRoots.add(root);
+        if (options?.fallbackSelection !== undefined && options.fallbackSelection !== null) {
+          restoreRootSelectionIfDisrupted(root, capturedSelection);
+        }
+        return true;
+      }
+    }
+  }
+  const unwrapped = unwrapDomAnnotationMarks(root);
   pendingRefocusByRoot.delete(root);
   if (targets === undefined || targets.length === 0) {
     markedRoots.delete(root);
+    if (unwrapped || options?.fallbackSelection !== undefined) {
+      restoreRootSelectionIfDisrupted(root, capturedSelection);
+    }
     return false;
   }
 
-  const { texts, fullText } = collectDomTextNodes(root);
+  const { texts, fullText } = collectDomTextNodes(root, skipMutableStreaming);
   if (texts.length === 0) {
     markedRoots.delete(root);
+    if (unwrapped || options?.fallbackSelection !== undefined) {
+      restoreRootSelectionIfDisrupted(root, capturedSelection);
+    }
     return false;
   }
 
   const ranges = resolveMarkRanges(fullText, targets);
   if (ranges.length === 0) {
     markedRoots.delete(root);
+    if (unwrapped || options?.fallbackSelection !== undefined) {
+      restoreRootSelectionIfDisrupted(root, capturedSelection);
+    }
     return false;
   }
 
@@ -398,6 +756,7 @@ export function syncDomAnnotationMarks(
 
   if (hitsByTextIndex.size === 0) {
     markedRoots.delete(root);
+    if (unwrapped) restoreRootSelectionIfDisrupted(root, capturedSelection);
     return false;
   }
 
@@ -449,6 +808,7 @@ export function syncDomAnnotationMarks(
   }
 
   markedRoots.add(root);
+  restoreRootSelectionIfDisrupted(root, capturedSelection);
   if (focusedAnnotationId !== null) {
     const focusTarget = [...root.querySelectorAll<HTMLElement>(`mark[${DOM_MARK_ATTR}][tabindex="0"]`)].find(
       (mark) => mark.getAttribute('data-annotation-ref') === focusedAnnotationId,

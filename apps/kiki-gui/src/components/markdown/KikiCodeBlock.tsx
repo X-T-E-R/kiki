@@ -13,7 +13,7 @@
  * in full without a click.
  */
 
-import { useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type ReactElement, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type ReactElement, type ReactNode } from 'react';
 
 import { canonicalSelectionText } from '@kiki/session-core/composer';
 import { useI18n } from '../../i18n';
@@ -61,10 +61,15 @@ function extractCode(children: ReactNode): { code: string; language: string } {
   return { code: codeText(children).replace(/\n$/, ''), language: match?.[1] ?? 'text' };
 }
 
+/** Provided by streaming Markdown blocks while a top-level code fence is still open. */
+export const StreamingCodeIncompleteContext = createContext(false);
+
 type PreProps = ComponentProps<'pre'> & { isIncomplete?: boolean; node?: unknown };
 let nextDiagramId = 0;
 
 function KikiMermaidBlock({ children, isIncomplete }: PreProps) {
+  const streamingIncomplete = useContext(StreamingCodeIncompleteContext);
+  const effectiveIncomplete = isIncomplete ?? streamingIncomplete;
   const { code } = extractCode(children);
   const engine = useMermaidEngine();
   const [isDark, setIsDark] = useState(isDarkTheme);
@@ -86,7 +91,7 @@ function KikiMermaidBlock({ children, isIncomplete }: PreProps) {
   }, []);
 
   useEffect(() => {
-    if (engine === null || isIncomplete === true || code === '') return;
+    if (engine === null || effectiveIncomplete || code === '') return;
     let active = true;
     const theme = isDark ? 'dark' : 'default';
     const id = `kiki-mermaid-${theme}-${++nextDiagramId}`;
@@ -103,10 +108,10 @@ function KikiMermaidBlock({ children, isIncomplete }: PreProps) {
     return () => {
       active = false;
     };
-  }, [code, engine, isDark, isIncomplete]);
+  }, [code, engine, isDark, effectiveIncomplete]);
 
-  if (rendered?.source !== code || isIncomplete === true) {
-    return <KikiCodeBlock isIncomplete={isIncomplete}>{children}</KikiCodeBlock>;
+  if (rendered?.source !== code || effectiveIncomplete) {
+    return <KikiCodeBlock isIncomplete={effectiveIncomplete}>{children}</KikiCodeBlock>;
   }
   return (
     <div
@@ -125,6 +130,8 @@ export function KikiMarkdownPre(props: PreProps) {
 }
 
 export function KikiCodeBlock({ children, isIncomplete }: PreProps) {
+  const streamingIncomplete = useContext(StreamingCodeIncompleteContext);
+  const effectiveIncomplete = isIncomplete ?? streamingIncomplete;
   const { t } = useI18n();
   const runtime = useStreamdownRuntime(true);
   const isPhone = usePhoneMode();
@@ -135,14 +142,14 @@ export function KikiCodeBlock({ children, isIncomplete }: PreProps) {
   // grow), and once it settles it stays open rather than snapping shut under
   // the reader's eyes. Only a block that first renders settled (history, a
   // reload, a row scrolled back into view) starts collapsed.
-  const [expanded, setExpanded] = useState(isIncomplete === true);
+  const [expanded, setExpanded] = useState(effectiveIncomplete);
   const [copied, setCopied] = useState(false);
   const bodyRef = useRef<HTMLDivElement>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const { code, language } = extractCode(children);
   const lines = code === '' ? [] : code.split('\n');
   const totalLines = lines.length;
-  const canCollapse = isIncomplete !== true && totalLines > COLLAPSE_AFTER_LINES;
+  const canCollapse = !effectiveIncomplete && totalLines > COLLAPSE_AFTER_LINES;
   const collapsed = canCollapse && !expanded;
   const plainPhonePreview = collapsed && phoneMode;
   const previewCode = plainPhonePreview ? lines.slice(0, PREVIEW_LINES).join('\n') : code;
@@ -260,7 +267,7 @@ export function KikiCodeBlock({ children, isIncomplete }: PreProps) {
         ) : runtime === null ? (
           <div data-streamdown="code-block-body"><pre className="font-mono whitespace-pre"><code>{code}</code></pre></div>
         ) : (
-          <runtime.CodeBlock code={code} language={language as never} isIncomplete={isIncomplete ?? false} />
+          <runtime.CodeBlock code={code} language={language as never} isIncomplete={effectiveIncomplete} />
         )}
       </div>
 

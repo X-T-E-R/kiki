@@ -90,6 +90,7 @@
     "katex": "^0.16.47",
     "lru-cache": "^11.3.3",
     "lucide-react": "^1.76.0",
+    "marked": "17.0.6",
     "pdfjs-dist": "4.10.38",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",

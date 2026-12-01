@@ -7,7 +7,7 @@
  * from false-positive inline-math parsing.
  */
 
-const BARE_MATH_ENVS = new Set([
+export const BARE_MATH_ENVS = new Set([
   'equation',
   'equation*',
   'align',

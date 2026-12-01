@@ -10,6 +10,7 @@
  * `act` tests observe zero behavioral change.
  */
 
+import type { TokensList } from 'marked';
 import { useEffect, useSyncExternalStore } from 'react';
 
 type StreamdownModule = typeof import('streamdown');
@@ -22,6 +23,7 @@ export interface LoadedStreamdownRuntime {
   readonly defaultRemarkPlugins: StreamdownModule['defaultRemarkPlugins'];
   readonly defaultRehypePlugins: StreamdownModule['defaultRehypePlugins'];
   readonly parseMarkdownIntoBlocks: StreamdownModule['parseMarkdownIntoBlocks'];
+  readonly lexMarkdownTokens: (markdown: string) => TokensList;
   readonly cjk: CjkModule['cjk'];
 }
 
@@ -54,8 +56,8 @@ export function getStreamdownRuntime(): LoadedStreamdownRuntime | null {
 export function ensureStreamdownRuntime(): Promise<LoadedStreamdownRuntime | null> {
   if (loadedRuntime !== null) return Promise.resolve(loadedRuntime);
   if (runtimeFlight !== null) return runtimeFlight;
-  const flight = Promise.all([import('streamdown'), import('@streamdown/cjk')])
-    .then(([sd, cjkMod]) => {
+  const flight = Promise.all([import('streamdown'), import('@streamdown/cjk'), import('marked')])
+    .then(([sd, cjkMod, markedMod]) => {
       loadedRuntime = {
         Streamdown: sd.Streamdown,
         Block: sd.Block,
@@ -63,6 +65,7 @@ export function ensureStreamdownRuntime(): Promise<LoadedStreamdownRuntime | nul
         defaultRemarkPlugins: sd.defaultRemarkPlugins,
         defaultRehypePlugins: sd.defaultRehypePlugins,
         parseMarkdownIntoBlocks: sd.parseMarkdownIntoBlocks,
+        lexMarkdownTokens: (markdown: string) => markedMod.Lexer.lex(markdown, { gfm: true }),
         cjk: cjkMod.cjk,
       };
       emit();

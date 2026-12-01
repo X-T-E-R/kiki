@@ -18,11 +18,34 @@ const renderMermaid = vi.hoisted(() => vi.fn(async (_id: string, _code: string) 
   svg: '<svg xmlns="http://www.w3.org/2000/svg" />',
 })));
 const connectionMock = vi.hoisted(() => ({ activeClient: null as unknown, defaultClient: null as unknown }));
-const parseCounts = vi.hoisted(() => ({ documents: 0, blockLexes: 0 }));
+const parseCounts = vi.hoisted(() => ({
+  documents: 0,
+  blockLexes: 0,
+  parsedChars: 0,
+  suffixLexCalls: 0,
+  suffixLexChars: 0,
+}));
+vi.mock('marked', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('marked')>();
+  const originalLex = actual.Lexer.lex.bind(actual.Lexer);
+  return {
+    ...actual,
+    Lexer: Object.assign(actual.Lexer, {
+      lex: (src: string, options?: Parameters<typeof actual.Lexer.lex>[1]) => {
+        parseCounts.suffixLexCalls += 1;
+        parseCounts.suffixLexChars += src.length;
+        return originalLex(src, options);
+      },
+    }),
+  };
+});
 vi.mock('streamdown', async (importOriginal) => {
   const actual = await importOriginal<typeof import('streamdown')>();
   function observeDocumentParse() {
-    return () => { parseCounts.documents += 1; };
+    return (_tree: unknown, file?: { value?: unknown }) => {
+      parseCounts.documents += 1;
+      if (typeof file?.value === 'string') parseCounts.parsedChars += file.value.length;
+    };
   }
   return {
     ...actual,
@@ -83,6 +106,91 @@ it('renders complete GFM once while the code engine loads without repairing an u
   expect(container.querySelector('input[type="checkbox"]')).not.toBeNull();
   expect(container.querySelector('table')?.textContent).toContain('one');
   expect(container.textContent).toContain('const x = 1');
+});
+
+it('preserves exact DOM identity on frozen marked heading, prose, and <mark> when the first trailing $$ lazy-loads @streamdown/math', async () => {
+  const container = document.createElement('div');
+  document.body.append(container);
+  containers.push(container);
+  const root = createRoot(container);
+  roots.push(root);
+
+  const base = '# Heading\n\nSee the selected phrase.\n\n## One\n\n## Two\n\nTail';
+  const annotationTargets = [{ id: 'ta-frozen-math', quote: 'the selected', comment: 'stays mounted when math loads' }];
+  const draw = (text: string, streaming: boolean) => (
+    <MemoryRouter><I18nProvider>
+      <Markdown text={text} streaming={streaming} sourceBlockId="stream-math-lazy" annotationTargets={annotationTargets} />
+    </I18nProvider></MemoryRouter>
+  );
+
+  await act(async () => { root.render(draw(base, true)); });
+  const h1Before = container.querySelector('h1')!;
+  const pBefore = container.querySelector('p')!;
+  const markBefore = container.querySelector('mark[data-annotation-ref="ta-frozen-math"]')!;
+  expect(h1Before.textContent).toBe('Heading');
+  expect(markBefore.textContent).toBe('the selected');
+
+  // Append the first display math formula into the tail while streaming, triggering lazy @streamdown/math load.
+  const withMath = `${base}\n\n$$\nE = mc^2\n$$`;
+  await act(async () => { root.render(draw(withMath, true)); });
+  await act(async () => { await import('@streamdown/math'); });
+  await vi.waitFor(() => {
+    expect(container.querySelector('.katex')).not.toBeNull();
+  });
+
+  // Frozen prefix heading, prose, and annotation <mark> must keep exact === DOM node identity.
+  expect(container.querySelector('h1')).toBe(h1Before);
+  expect(container.querySelector('p')).toBe(pBefore);
+  expect(container.querySelector('mark[data-annotation-ref="ta-frozen-math"]')).toBe(markBefore);
+
+  // Settling also preserves frozen prefix identity.
+  await act(async () => { root.render(draw(withMath, false)); });
+  expect(container.querySelector('h1')).toBe(h1Before);
+  expect(container.querySelector('p')).toBe(pBefore);
+  expect(container.querySelector('mark[data-annotation-ref="ta-frozen-math"]')).toBe(markBefore);
+  expect(container.querySelector('.katex')).not.toBeNull();
+});
+
+it('preserves all frozen marks and escaped bubbles when two annotations share one link and $$ math streams in, and renders $$ {meta} display math without swallowing following prose', async () => {
+  const container = document.createElement('div');
+  document.body.append(container);
+  containers.push(container);
+  const root = createRoot(container);
+  roots.push(root);
+
+  const base = '# Heading\n\nSee [alpha beta](https://example.test/ab).\n\n## Next\n\nTail.';
+  const targets = [
+    { id: 'ta-a', quote: 'alpha', comment: 'first link mark' },
+    { id: 'ta-b', quote: 'beta', comment: 'second link mark' },
+  ];
+  const draw = (text: string, streaming: boolean) => (
+    <MemoryRouter><I18nProvider>
+      <Markdown text={text} streaming={streaming} sourceBlockId="stream-shared-link" annotationTargets={targets} />
+    </I18nProvider></MemoryRouter>
+  );
+
+  await act(async () => { root.render(draw(base, true)); });
+  const markA = container.querySelector('mark[data-annotation-ref="ta-a"]')!;
+  const markB = container.querySelector('mark[data-annotation-ref="ta-b"]')!;
+  const bubbleA = container.querySelector('span[data-annotation-bubble][data-annotation-ref="ta-a"]')!;
+  const bubbleB = container.querySelector('span[data-annotation-bubble][data-annotation-ref="ta-b"]')!;
+  expect(markA.textContent).toBe('alpha');
+  expect(markB.textContent).toBe('beta');
+
+  const withMetaMath = `${base}\n\n$$ {meta}\n\nx^2\n\n$$\n\nAfter.`;
+  await act(async () => { root.render(draw(withMetaMath, true)); });
+  await act(async () => { await import('@streamdown/math'); });
+  await vi.waitFor(() => {
+    expect(container.querySelectorAll('.katex')).toHaveLength(1);
+  });
+  expect(container.querySelector('mark[data-annotation-ref="ta-a"]')).toBe(markA);
+  expect(container.querySelector('mark[data-annotation-ref="ta-b"]')).toBe(markB);
+  expect(container.querySelector('span[data-annotation-bubble][data-annotation-ref="ta-a"]')).toBe(bubbleA);
+  expect(container.querySelector('span[data-annotation-bubble][data-annotation-ref="ta-b"]')).toBe(bubbleB);
+
+  await act(async () => { root.render(draw(withMetaMath, false)); });
+  expect(container.querySelectorAll('.katex')).toHaveLength(1);
+  expect([...container.querySelectorAll('p')].at(-1)?.textContent).toBe('After.');
 });
 
 it('loads math from the maintained Streamdown plugin', async () => {
@@ -596,4 +704,189 @@ it('waits for pending sections before reporting a missing heading and navigates 
     HTMLElement.prototype.scrollIntoView = original;
     tasks.restore();
   }
+});
+
+it('streams a 20 KiB multi-block document by reparsing only the trailing active block with zero prefix unmount on settle', async () => {
+  const container = document.createElement('div');
+  document.body.append(container);
+  containers.push(container);
+  const root = createRoot(container);
+  roots.push(root);
+
+  // Build >20 KiB of multi-block Markdown (headings, prose, fenced code, tables, math).
+  const sections = Array.from({ length: 24 }, (_, index) => {
+    const n = index + 1;
+    return [
+      `## Section ${n}`,
+      '',
+      `Section ${n} explains the zero-unmount streaming pipeline with realistic prose density. ${'details '.repeat(90)}`,
+      '',
+      '```ts',
+      `export const block_${n} = ${n};`,
+      '```',
+      '',
+      '| Block | Status |',
+      '| --- | --- |',
+      `| ${n} | frozen |`,
+      '',
+    ].join('\n');
+  });
+  const frozenPrefix = `${sections.join('\n')}\n$$\nE = mc^2\n$$\n\n`;
+  expect(frozenPrefix.length).toBeGreaterThan(20_000);
+
+  const draw = (text: string, streaming: boolean) => (
+    <MemoryRouter><I18nProvider>
+      <Markdown text={text} streaming={streaming} sourceBlockId="stream-20k" />
+    </I18nProvider></MemoryRouter>
+  );
+
+  // Pre-load math plugin so async math arrival does not skew per-token parse counts.
+  await act(async () => { await import('@streamdown/math'); });
+
+  parseCounts.documents = 0;
+  parseCounts.blockLexes = 0;
+  await act(async () => { root.render(draw(`${frozenPrefix}Tail token 0`, true)); });
+  expect(parseCounts.blockLexes).toBe(0);
+
+  const firstHeading = container.querySelector('h2')!;
+  const firstCode = container.querySelector('.kiki-cb')!;
+  const firstTable = container.querySelector('table')!;
+  const mathDisplay = container.querySelector('.katex-display')!;
+  expect(firstHeading.textContent).toBe('Section 1');
+  expect(mathDisplay).not.toBeNull();
+
+  // Appending 8 tokens to the tail block must only parse and lex the small mutable suffix.
+  let currentText = `${frozenPrefix}Tail token 0`;
+  for (let token = 1; token <= 8; token += 1) {
+    currentText += ` word${token}`;
+    const snapshot = currentText;
+    const before = parseCounts.documents;
+    const charsBefore = parseCounts.parsedChars;
+    const lexCharsBefore = parseCounts.suffixLexChars;
+    await act(async () => { root.render(draw(snapshot, true)); });
+    expect(parseCounts.documents - before).toBe(1);
+    expect(parseCounts.parsedChars - charsBefore).toBeLessThan(200);
+    expect(parseCounts.suffixLexChars - lexCharsBefore).toBeLessThan(300);
+    expect(parseCounts.blockLexes).toBe(0);
+    expect(container.querySelector('h2')).toBe(firstHeading);
+    expect(container.querySelector('.kiki-cb')).toBe(firstCode);
+    expect(container.querySelector('table')).toBe(firstTable);
+    expect(container.querySelector('.katex-display')).toBe(mathDisplay);
+  }
+
+  // Settling (streaming: true -> false) keeps every frozen prefix DOM node mounted with 0 prefix reparses.
+  const beforeSettle = parseCounts.documents;
+  await act(async () => { root.render(draw(currentText, false)); });
+  expect(parseCounts.documents - beforeSettle).toBeLessThanOrEqual(1);
+  expect(parseCounts.blockLexes).toBe(0);
+  expect(container.querySelector('h2')).toBe(firstHeading);
+  expect(container.querySelector('.kiki-cb')).toBe(firstCode);
+  expect(container.querySelector('table')).toBe(firstTable);
+  expect(container.querySelector('.katex-display')).toBe(mathDisplay);
+  expect(container.textContent).toContain('word8');
+});
+
+it('freezes alternating ATX headings and prose without blank lines and preserves fenced ~~~math rendering on streaming and settle', async () => {
+  const container = document.createElement('div');
+  document.body.append(container);
+  containers.push(container);
+  const root = createRoot(container);
+  roots.push(root);
+
+  await act(async () => { await import('@streamdown/math'); });
+
+  const compactSections = Array.from({ length: 40 }, (_, i) =>
+    `## Heading ${i + 1}\nCompact paragraph ${i + 1} without blank lines between sections. ${'word '.repeat(100)}`,
+  ).join('\n');
+  const mathFence = '\n~~~math\nx^2 + y^2 = z^2\n~~~\n';
+  const baseText = `${compactSections}${mathFence}Final line`;
+  expect(baseText.length).toBeGreaterThan(22_000);
+
+  const draw = (text: string, streaming: boolean) => (
+    <MemoryRouter><I18nProvider>
+      <Markdown text={text} streaming={streaming} />
+    </I18nProvider></MemoryRouter>
+  );
+
+  parseCounts.documents = 0;
+  parseCounts.parsedChars = 0;
+  await act(async () => { root.render(draw(baseText, true)); });
+  expect(container.querySelector('.katex')).not.toBeNull();
+  expect(container.querySelector('.kiki-cb')).toBeNull();
+
+  const h2First = container.querySelector('h2')!;
+  const beforeDocs = parseCounts.documents;
+  const beforeChars = parseCounts.parsedChars;
+  await act(async () => { root.render(draw(`${baseText} appended`, true)); });
+  expect(parseCounts.documents - beforeDocs).toBe(1);
+  expect(parseCounts.parsedChars - beforeChars).toBeLessThan(200);
+  expect(container.querySelector('h2')).toBe(h2First);
+
+  await act(async () => { root.render(draw(`${baseText} appended`, false)); });
+  expect(container.querySelector('h2')).toBe(h2First);
+  expect(container.querySelector('.katex')).not.toBeNull();
+  expect(container.querySelector('.kiki-cb')).toBeNull();
+});
+
+it('keeps O(suffix) incremental parsing and lexing on a 29 KiB streaming reply containing inline $$, inline-code [^n], escaped \\[, and list-marker / list-nested code fence [^n]:', async () => {
+  const container = document.createElement('div');
+  document.body.append(container);
+  containers.push(container);
+  const root = createRoot(container);
+  roots.push(root);
+
+  await act(async () => { await import('@streamdown/math'); });
+
+  const lead = [
+    'The cost is $$ per unit in this benchmark.',
+    '',
+    'Prose \\[as cited in books.',
+    '',
+    '> Quoted inline code `[^n]` and `$$` must never lock suffix freezing.',
+    '',
+    '- ```md',
+    '  [^n]: Example footnote inside a fence opened on the list-marker line',
+    '  ```',
+    '',
+    '- Example list item',
+    '',
+    '    ```md',
+    '    [^n]: Example footnote inside a list-nested code fence',
+    '    ```',
+    '',
+    '',
+  ].join('\n');
+  const sections = Array.from({ length: 38 }, (_, i) =>
+    `## Section ${i + 1}\n\nDetailed prose for section ${i + 1}. ${'metrics '.repeat(90)}\n\n`,
+  ).join('');
+  const baseText = `${lead}${sections}Trailing status`;
+  expect(baseText.length).toBeGreaterThan(29_000);
+
+  const draw = (text: string, streaming: boolean) => (
+    <MemoryRouter><I18nProvider>
+      <Markdown text={text} streaming={streaming} />
+    </I18nProvider></MemoryRouter>
+  );
+
+  parseCounts.documents = 0;
+  parseCounts.parsedChars = 0;
+  parseCounts.suffixLexChars = 0;
+  await act(async () => { root.render(draw(baseText, true)); });
+  const firstPara = container.querySelector('p')!;
+  expect(firstPara.textContent).toContain('cost is $$ per unit');
+  expect(container.querySelector('blockquote code')?.textContent).toBe('[^n]');
+
+  const beforeDocs = parseCounts.documents;
+  const beforeChars = parseCounts.parsedChars;
+  const beforeLexChars = parseCounts.suffixLexChars;
+  await act(async () => { root.render(draw(`${baseText} updated`, true)); });
+  expect(parseCounts.documents - beforeDocs).toBe(1);
+  expect(parseCounts.parsedChars - beforeChars).toBeLessThan(200);
+  // Only the 2 held-back trailing blocks (~750-char section 38 para + tail) are lexed, never the 29 KiB frozen prefix.
+  expect(parseCounts.suffixLexChars - beforeLexChars).toBeLessThan(1_000);
+  expect(container.querySelector('p')).toBe(firstPara);
+
+  await act(async () => { root.render(draw(`${baseText} updated`, false)); });
+  expect(container.querySelector('p')).toBe(firstPara);
+  expect(container.textContent).toContain('Trailing status updated');
 });

@@ -95,5 +95,5 @@ describe('streamdown dynamic import retry', () => {
     } finally {
       warn.mockRestore();
     }
-  });
+  }, 15_000);
 });

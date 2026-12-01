@@ -18,6 +18,32 @@
   max-width: 100%;
 }
 
+/* Single-root streaming block container: each block wrapper stays an unstyled
+ * flow box so CSS 2.1 margin collapsing across sibling blocks matches a single
+ * whole-document parse pixel-for-pixel. Unlayered rules restore code/mermaid
+ * block rhythm inside single-element wrappers while zeroing only the outer
+ * first/last document edges when `.kiki-md--edges` is absent. */
+.kiki-md-blocks > .kiki-md-block {
+  display: block;
+}
+
+.kiki-md-blocks > .kiki-md-block:empty {
+  display: none;
+}
+
+.kiki-md-blocks > .kiki-md-block > .kiki-cb,
+.kiki-md-blocks > .kiki-md-block > .kiki-md-mermaid {
+  margin-block: 0.75rem;
+}
+
+.kiki-md:not(.kiki-md--edges) > .kiki-md-blocks > .kiki-md-block:first-child > :first-child {
+  margin-top: 0;
+}
+
+.kiki-md:not(.kiki-md--edges) > .kiki-md-blocks > .kiki-md-block:last-child > :last-child {
+  margin-bottom: 0;
+}
+
 /* ---- user-bubble, compact & inline markdown variants ---- */
 .kiki-user-text .kiki-md,
 .kiki-md--user,

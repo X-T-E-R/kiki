@@ -19,7 +19,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { I18nProvider } from '../i18n';
 import { Markdown } from './Markdown';
 import { registerCodeBlockBody, syncDomAnnotationMarks, unwrapDomAnnotationMarks, unwrapDomMarksInCodeBlocks } from './markdown/domAnnotationMarks';
-import { canonicalSelectionText, sourceTextVersion } from '@kiki/session-core/composer';
+import { projectStreamingDocument, type StreamingDocumentState } from './markdown/streamingDocument';
+import { canonicalSelectionText, selectionSourceAnchor, sourceTextVersion } from '@kiki/session-core/composer';
 import { MediaArtifactList } from './media/MediaArtifactList';
 import { MediaPart } from './mediaParts';
 import { FilePathLink, MediaPreviewProvider } from './mediaPreview';
@@ -38,9 +39,10 @@ vi.mock('../host', () => ({
     : { kind: 'browser' },
 }));
 
+const STABLE_EMPTY_PLUGINS = {};
 vi.mock('./markdown/streamdown-plugins', async (importOriginal) => {
   const original = await importOriginal<typeof import('./markdown/streamdown-plugins')>();
-  return { ...original, useStreamdownPlugins: () => ({}) };
+  return { ...original, useStreamdownPlugins: () => STABLE_EMPTY_PLUGINS };
 });
 
 vi.mock('../state/connection', async (importOriginal) => {
@@ -1453,5 +1455,688 @@ describe('Markdown URL vs local path routing and user variant', () => {
     );
     expect(probe.container.querySelectorAll('a')).toHaveLength(0);
     expect(openFile).not.toHaveBeenCalled();
+  });
+});
+
+describe('zero-unmount streaming Markdown pipeline', () => {
+  const makePreviewApi = (openFile = vi.fn()): MediaPreviewApi => ({
+    cwd: 'C:/work',
+    sessionId: undefined,
+    openFile,
+    openImage: vi.fn(),
+    openAttachment: vi.fn(),
+    previewTabCount: 0,
+    previewPanelOpen: false,
+    togglePreviewPanel: vi.fn(),
+    openAgentPanel: vi.fn(),
+    openBuiltinSkill: vi.fn(),
+    activeAgentPanelId: undefined,
+  });
+
+  it('partitions via parseMarkdownIntoBlocks with a 2-block trailing holdback across fences, loose lists, display math, tables, HTML, inline $$, and ref-defs', () => {
+    let state: StreamingDocumentState | null = null;
+    const step = (text: string, streaming = true) => {
+      state = projectStreamingDocument(state, text, streaming);
+      expect(state.blocks.map((b) => b.raw).join('')).toBe(text);
+      return state;
+    };
+
+    // Unclosed backtick fence with blank line inside stays in one open block.
+    const s1 = step('Intro paragraph.\n\n```ts\nconst a = 1;\n\nconst b = 2;');
+    expect(s1.blocks).toHaveLength(2);
+    expect(s1.blocks[0]!.frozen).toBe(false);
+    expect(s1.blocks[1]!.frozen).toBe(false);
+    expect(s1.blocks[1]!.openFence).toEqual({ char: '`', length: 3 });
+
+    // O(suffix) open-fence append reuses preceding block reference verbatim without re-lexing.
+    const s2 = step('Intro paragraph.\n\n```ts\nconst a = 1;\n\nconst b = 2;\nconst c = 3;');
+    expect(s2.blocks[0]).toBe(s1.blocks[0]);
+    expect(s2.blocks[1]!.openFence).toEqual({ char: '`', length: 3 });
+
+    // Closing fence without trailing newline is NOT yet confirmed closed while streaming.
+    const s3 = step('Intro paragraph.\n\n```ts\nconst a = 1;\n\nconst b = 2;\nconst c = 3;\n```');
+    expect(s3.blocks[1]!.frozen).toBe(false);
+    expect(s3.blocks[1]!.openFence).toEqual({ char: '`', length: 3 });
+
+    // Once newline terminates the closing fence, openFence clears with the same key; a 3rd block freezes block 0.
+    const s4 = step('Intro paragraph.\n\n```ts\nconst a = 1;\n\nconst b = 2;\nconst c = 3;\n```\n');
+    expect(s4.blocks[0]).toBe(s1.blocks[0]);
+    expect(s4.blocks[1]!.key).toBe(s1.blocks[1]!.key);
+    expect(s4.blocks[1]!.openFence).toBeUndefined();
+
+    const s5 = step('Intro paragraph.\n\n```ts\nconst a = 1;\n\nconst b = 2;\nconst c = 3;\n```\n\nAfter fence.');
+    expect(s5.blocks).toHaveLength(3);
+    expect(s5.blocks[0]!.frozen).toBe(true);
+    expect(s5.blocks[1]!.key).toBe(s1.blocks[1]!.key);
+    expect(s5.blocks[2]!.raw).toBe('After fence.');
+
+    // Tilde fence spanning blank lines stays together and freezes once 2 trailing blocks follow.
+    const tilde = projectStreamingDocument(null, '~~~\nline 1\n\nline 2\n~~~\n\nAfter\n\nThird', true);
+    expect(tilde.blocks.map((b) => b.raw).join('')).toBe('~~~\nline 1\n\nline 2\n~~~\n\nAfter\n\nThird');
+    expect(tilde.blocks).toHaveLength(3);
+    expect(tilde.blocks[0]!.frozen).toBe(true);
+    expect(tilde.blocks[0]!.raw).toContain('line 1\n\nline 2');
+
+    // Display math ($$, $$ {meta}, \[, \begin{aligned}) across blank lines never splits prematurely.
+    for (const mathBlock of [
+      '$$\na = 1\n\nb = 2\n$$\n\nNext\n\nThird',
+      '$$ {meta}\n\nx^2\n\n$$\n\nNext\n\nThird',
+      '\\[\nx + y\n\n= z\n\\]\n\nNext\n\nThird',
+      '\\begin{aligned}\na &= 1 \\\\\n\nb &= 2\n\\end{aligned}\n\nNext\n\nThird',
+    ]) {
+      const m = projectStreamingDocument(null, mathBlock, true);
+      expect(m.blocks.map((b) => b.raw).join('')).toBe(mathBlock);
+      expect(m.blocks).toHaveLength(3);
+      expect(m.blocks[0]!.frozen).toBe(true);
+      expect(m.blocks[1]!.raw.trim()).toBe('Next');
+    }
+
+    // Inline literal `$$` in prose or inline code NEVER locks subsequent blocks from freezing.
+    const inlineDollarDoc = 'Cost is $$ per unit.\n\n$$ is the shell PID.\n\nUse `$$` here.\n\nFourth\n\nFifth';
+    const inlineDollarState = projectStreamingDocument(null, inlineDollarDoc, true);
+    expect(inlineDollarState.blocks.map((b) => b.raw).join('')).toBe(inlineDollarDoc);
+    expect(inlineDollarState.blocks).toHaveLength(5);
+    expect(inlineDollarState.frozenCount).toBe(3);
+
+    // Split-chunk multiword `$$ equation label` coalesces cleanly once its closing `$$` arrives.
+    const metaMathHalf = projectStreamingDocument(null, 'Intro.\n\n$$ equation label\n\nx^2\n\ny^2', true);
+    const metaMathFull = projectStreamingDocument(metaMathHalf, 'Intro.\n\n$$ equation label\n\nx^2\n\ny^2\n\n$$\n\nAfter.', false);
+    const metaMathOneShot = projectStreamingDocument(null, 'Intro.\n\n$$ equation label\n\nx^2\n\ny^2\n\n$$\n\nAfter.', false);
+    expect(metaMathFull.blocks.map((b) => b.raw)).toEqual(metaMathOneShot.blocks.map((b) => b.raw));
+    expect(metaMathFull.blocks).toHaveLength(3);
+    expect(metaMathFull.blocks[0]!.raw.trim()).toBe('Intro.');
+    expect(metaMathFull.blocks[1]!.raw).toContain('equation label');
+    expect(metaMathFull.blocks[1]!.raw).toContain('$$');
+    expect(metaMathFull.blocks[2]!.raw.trim()).toBe('After.');
+
+    // Loose list with indented heading stays ONE list block across blank lines.
+    const indentedHeadingList = projectStreamingDocument(null, '- first\n\n  ## detail\n\n- second', true);
+    expect(indentedHeadingList.blocks).toHaveLength(1);
+    expect(indentedHeadingList.blocks[0]!.raw).toBe('- first\n\n  ## detail\n\n- second');
+
+    // Retroactive merge: `Intro\n#` holds back `Intro\n` so `Intro\n#topic` collapses into 1 paragraph.
+    const partialHash = projectStreamingDocument(null, 'Intro\n#', true);
+    expect(partialHash.frozenCount).toBe(0);
+    const mergedHash = projectStreamingDocument(partialHash, 'Intro\n#topic', true);
+    expect(mergedHash.blocks).toHaveLength(1);
+    expect(mergedHash.blocks[0]!.raw).toBe('Intro\n#topic');
+
+    // Loose list across blank lines stays ONE block until non-list siblings follow.
+    const listOpen = projectStreamingDocument(null, '- first\n\n- second\n\n  nested para\n\n', true);
+    expect(listOpen.blocks).toHaveLength(1);
+    expect(listOpen.blocks[0]!.frozen).toBe(false);
+    const listClosed = projectStreamingDocument(listOpen, '- first\n\n- second\n\n  nested para\n\nAfter list.\n\nThird.', true);
+    expect(listClosed.blocks).toHaveLength(3);
+    expect(listClosed.blocks[0]!.frozen).toBe(true);
+    expect(listClosed.blocks[0]!.raw).toContain('- second');
+    expect(listClosed.blocks[1]!.raw.trim()).toBe('After list.');
+
+    // Multi-line HTML block stays intact across blank lines.
+    const html = projectStreamingDocument(null, '<details>\n\nHidden body\n\n</details>\n\nAfter\n\nThird', true);
+    expect(html.blocks).toHaveLength(3);
+    expect(html.blocks[0]!.frozen).toBe(true);
+    expect(html.blocks[0]!.raw).toContain('</details>');
+
+    // Growing table stays in one block until blank line + following blocks.
+    const tableGrow = projectStreamingDocument(null, '| A | B |\n| - | - |\n| 1 | 2 |\n| 3 | 4 |\n', true);
+    expect(tableGrow.blocks).toHaveLength(1);
+    const tableDone = projectStreamingDocument(tableGrow, '| A | B |\n| - | - |\n| 1 | 2 |\n| 3 | 4 |\n\nSummary.\n\nEnd.', true);
+    expect(tableDone.blocks).toHaveLength(3);
+    expect(tableDone.blocks[0]!.frozen).toBe(true);
+
+    // Footnote definition uses whole-document mode and bumps the block key when `[^1]:` arrives.
+    const fnBefore = projectStreamingDocument(null, 'Claim[^1].\n\nBody.', true);
+    expect(fnBefore.wholeDocument).toBe(true);
+    expect(fnBefore.blocks).toHaveLength(1);
+    const fnAfter = projectStreamingDocument(fnBefore, 'Claim[^1].\n\nBody.\n\n[^1]: Proof.', true);
+    expect(fnAfter.wholeDocument).toBe(true);
+    expect(fnAfter.blocks[0]!.key).not.toBe(fnBefore.blocks[0]!.key);
+    const fnContinued = projectStreamingDocument(fnAfter, 'Claim[^1].\n\nBody.\n\n[^1]: Proof extended.', true);
+    expect(fnContinued.blocks[0]!.key).toBe(fnAfter.blocks[0]!.key);
+
+    // Late EOF reference link definition without trailing newline publishes on settle (streaming: false).
+    const refStream = projectStreamingDocument(null, 'Read [guide][g].\n\n[g]: https://example.test/g', true);
+    expect(refStream.refDefMap.size).toBe(0);
+    expect(refStream.hasPendingRefDefAtEof).toBe(true);
+    const refSettled = projectStreamingDocument(refStream, 'Read [guide][g].\n\n[g]: https://example.test/g', false);
+    expect(refSettled.refDefMap.get('g')).toBe('[g]: https://example.test/g');
+
+    // Fence opened on a list-marker line (`- ```md`) containing `[^n]:` never locks wholeDocument or blocks freezing.
+    const markerFenceDoc = '- ```md\n  [^n]: Example\n  ```\n\nSecond block.\n\nThird block.\n\nFourth block.';
+    const markerFenceState = projectStreamingDocument(null, markerFenceDoc, true);
+    expect(markerFenceState.wholeDocument).toBe(false);
+    expect(markerFenceState.frozenEndOffset).toBeGreaterThan(0);
+    expect(markerFenceState.blocks.map((b) => b.raw).join('')).toBe(markerFenceDoc);
+
+    // Mid-line escaped `\[` prose never opens a multi-block display-math merge.
+    const escapedBracketDoc = 'Prose \\[as cited in books.\n\nSecond block.\n\nThird block.';
+    const escapedBracketState = projectStreamingDocument(null, escapedBracketDoc, true);
+    expect(escapedBracketState.blocks).toHaveLength(3);
+    expect(escapedBracketState.frozenCount).toBe(1);
+
+    // Dedent out of an unclosed indented list fence followed by top-level `[^n]:` updates the whole-doc signature.
+    const dedentBefore = projectStreamingDocument(null, 'Claim[^n].\n\n- item\n\n  ```text\n  literal\n\n', true);
+    expect(dedentBefore.wholeDocument).toBe(true);
+    const dedentAfter = projectStreamingDocument(
+      dedentBefore,
+      'Claim[^n].\n\n- item\n\n  ```text\n  literal\n\n[^n]: A proper footnote after the list.\n',
+      true,
+    );
+    expect(dedentAfter.wholeDocument).toBe(true);
+    expect(dedentAfter.blocks[0]!.key).not.toBe(dedentBefore.blocks[0]!.key);
+
+    // Projection before lazy runtime loads re-partitions cleanly once marked Lexer arrives.
+    const multiBlockText = 'First block.\n\nSecond block.\n\nThird block.';
+    const preLoad = projectStreamingDocument(null, multiBlockText, true, null);
+    expect(preLoad.wholeDocument).toBe(true);
+    expect(preLoad.awaitingParser).toBe(true);
+    const postLoad = projectStreamingDocument(preLoad, multiBlockText, true);
+    expect(postLoad.wholeDocument).toBe(false);
+    expect(postLoad.blocks).toHaveLength(3);
+    expect(postLoad.frozenCount).toBe(1);
+  });
+
+  it('preserves 100% of committed prefix DOM nodes and live selection across tail growth and streaming: true -> false', async () => {
+    const openFile = vi.fn();
+    const api = makePreviewApi(openFile);
+    const probe = makeRoot();
+    const prefix = [
+      '# Architecture Overview',
+      '',
+      'Inspect `apps/kiki-gui/src/components/Markdown.tsx:10-20` and `~/.kiki/` for details.',
+      '',
+      '```ts',
+      'const stableCode = 42;',
+      '```',
+      '',
+      '| Metric | Target |',
+      '| --- | --- |',
+      '| Unmounts | 0 |',
+      '',
+      '',
+    ].join('\n');
+
+    const draw = (text: string, streaming: boolean) => (
+      <MemoryRouter>
+        <MediaPreviewContext.Provider value={api}>
+          <Markdown text={text} streaming={streaming} sourceBlockId="msg-stream-1" />
+        </MediaPreviewContext.Provider>
+      </MemoryRouter>
+    );
+
+    await renderSettled(probe.root, draw(`${prefix}Streaming tail part 1`, true));
+
+    const rootEl = probe.container.querySelector<HTMLElement>('[data-source-block-id="msg-stream-1"]')!;
+    const h1Before = probe.container.querySelector('h1')!;
+    const proseBefore = probe.container.querySelector('p')!;
+    const fileLinkBefore = probe.container.querySelector('a')!;
+    const codeBlockBefore = probe.container.querySelector('.kiki-cb')!;
+    const tableBefore = probe.container.querySelector('table')!;
+
+    expect(rootEl).not.toBeNull();
+    expect(h1Before.textContent).toBe('Architecture Overview');
+    expect(fileLinkBefore.textContent).toBe('apps/kiki-gui/src/components/Markdown.tsx:10-20');
+    expect(codeBlockBefore.textContent).toContain('const stableCode = 42;');
+    expect(tableBefore.textContent).toContain('Unmounts');
+
+    // Establish a live DOM text selection inside the committed prefix prose.
+    const selection = window.getSelection()!;
+    const range = document.createRange();
+    const h1TextNode = h1Before.firstChild!;
+    range.setStart(h1TextNode, 0);
+    range.setEnd(h1TextNode, 'Architecture'.length);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    expect(selection.toString()).toBe('Architecture');
+
+    // Observe the frozen prefix nodes for any DOM mutation while tail grows and settles.
+    let prefixMutations = 0;
+    const observer = new MutationObserver((records) => { prefixMutations += records.length; });
+    observer.observe(h1Before, { childList: true, subtree: true, characterData: true });
+    observer.observe(proseBefore, { childList: true, subtree: true, characterData: true });
+    observer.observe(tableBefore, { childList: true, subtree: true, characterData: true });
+
+    try {
+      // Append multiple streaming chunks to the tail.
+      for (const tail of [
+        'Streaming tail part 1, adding **bold',
+        'Streaming tail part 1, adding **bold** text',
+        'Streaming tail part 1, adding **bold** text and final words.',
+      ]) {
+        await renderSettled(probe.root, draw(`${prefix}${tail}`, true));
+      }
+
+      // Transition streaming: true -> false (turn end).
+      await renderSettled(
+        probe.root,
+        draw(`${prefix}Streaming tail part 1, adding **bold** text and final words.`, false),
+      );
+
+      // Single root and EVERY committed prefix DOM node must keep exact identity (zero unmount).
+      expect(probe.container.querySelector('[data-source-block-id="msg-stream-1"]')).toBe(rootEl);
+      expect(probe.container.querySelector('h1')).toBe(h1Before);
+      expect(probe.container.querySelector('p')).toBe(proseBefore);
+      expect(probe.container.querySelector('a')).toBe(fileLinkBefore);
+      expect(probe.container.querySelector('.kiki-cb')).toBe(codeBlockBefore);
+      expect(probe.container.querySelector('table')).toBe(tableBefore);
+      expect(prefixMutations).toBe(0);
+
+      // Live selection on committed prefix survived both streaming appends and settle.
+      expect(selection.toString()).toBe('Architecture');
+      expect(selection.anchorNode).toBe(h1TextNode);
+      const captured = selectionSourceAnchor(selection);
+      expect(captured).not.toBeNull();
+      expect(captured?.blockId).toBe('msg-stream-1');
+
+      // Settled tail rendered formatted bold text cleanly.
+      expect(probe.container.querySelector('[data-streamdown="strong"]')?.textContent).toBe('bold');
+
+      // Slice-0 file links inside the frozen prefix remain interactive after settle.
+      await act(async () => {
+        fileLinkBefore.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      });
+      expect(openFile).toHaveBeenCalledWith(
+        expect.objectContaining({ path: 'C:/work/apps/kiki-gui/src/components/Markdown.tsx', line: 10 }),
+      );
+    } finally {
+      observer.disconnect();
+    }
+  });
+
+  it('preserves prefix DOM identity across mode="streaming" -> mode="static" transitions as well', async () => {
+    const probe = makeRoot();
+    const md = '## Section One\n\nParagraph before code.\n\n```js\nconsole.log(1);\n```\n\nFinal tail.';
+    await renderSettled(probe.root, <MemoryRouter><Markdown text={md} mode="streaming" /></MemoryRouter>);
+    const h2Before = probe.container.querySelector('h2')!;
+    const codeBefore = probe.container.querySelector('.kiki-cb')!;
+
+    await renderSettled(probe.root, <MemoryRouter><Markdown text={md} mode="static" /></MemoryRouter>);
+    expect(probe.container.querySelector('h2')).toBe(h2Before);
+    expect(probe.container.querySelector('.kiki-cb')).toBe(codeBefore);
+    expect(probe.container.textContent).toContain('Final tail.');
+  });
+
+  it('refreshes only blocks referencing a late [ref]: url while leaving inline-link headings and code blocks untouched', async () => {
+    const probe = makeRoot();
+    const part1 = [
+      '# [Inline Link](https://example.test/inline)',
+      '',
+      'Read [the manual][manual] for full setup.',
+      '',
+      '```ts',
+      'const unchangedCode = true;',
+      '```',
+      '',
+      'Wrapping up',
+    ].join('\n');
+
+    await renderSettled(probe.root, <MemoryRouter><Markdown text={part1} streaming={true} /></MemoryRouter>);
+    const h1Before = probe.container.querySelector('h1')!;
+    const inlineLinkBefore = h1Before.querySelector('a')!;
+    const codeBlockBefore = probe.container.querySelector('.kiki-cb')!;
+    expect(probe.container.querySelector('a[href="https://example.test/manual"]')).toBeNull();
+
+    const part2 = `${part1}.\n\n[manual]: https://example.test/manual`;
+    await renderSettled(probe.root, <MemoryRouter><Markdown text={part2} streaming={false} /></MemoryRouter>);
+
+    // The link in block 1 resolved cleanly once the late definition arrived.
+    const link = probe.container.querySelector<HTMLAnchorElement>('a[href="https://example.test/manual"]');
+    expect(link).not.toBeNull();
+    expect(link?.textContent).toBe('the manual');
+    // Unrelated frozen heading (with inline link) and code block stayed mounted with identical DOM identity.
+    expect(probe.container.querySelector('h1')).toBe(h1Before);
+    expect(probe.container.querySelector('h1 a')).toBe(inlineLinkBefore);
+    expect(probe.container.querySelector('.kiki-cb')).toBe(codeBlockBefore);
+  });
+
+  it('maintains CommonMark/GFM parity for headings+ref-defs, quoted/multiline defs, quoted footnotes, malformed defs, ambiguous EOF ordered lists, and HTML processing instructions', async () => {
+    const cases: Array<{ readonly label: string; readonly chunks: readonly string[]; readonly assert: (container: HTMLElement) => void }> = [
+      {
+        label: 'definition immediately after ATX heading',
+        chunks: ['# Heading\n[ref]: https://example.test/h\n\nSee [link][ref].'],
+        assert: (c) => {
+          expect(c.querySelector('a[href="https://example.test/h"]')?.textContent).toBe('link');
+        },
+      },
+      {
+        label: 'definition inside blockquote',
+        chunks: ['See [quoted][q].\n\n', 'See [quoted][q].\n\n> [q]: https://example.test/q'],
+        assert: (c) => {
+          expect(c.querySelector('a[href="https://example.test/q"]')?.textContent).toBe('quoted');
+        },
+      },
+      {
+        label: 'multiline reference label definition',
+        chunks: ['See [multi][my\nref].\n\n', 'See [multi][my\nref].\n\n[my\nref]: https://example.test/ml'],
+        assert: (c) => {
+          expect(c.querySelector('a[href="https://example.test/ml"]')?.textContent).toBe('multi');
+        },
+      },
+      {
+        label: 'quoted footnote definition',
+        chunks: ['Claim[^1].\n\n', 'Claim[^1].\n\n> [^1]: Quoted footnote body.'],
+        assert: (c) => {
+          expect(c.querySelector('[data-footnotes], section.footnotes')).not.toBeNull();
+          expect(c.textContent).toContain('Quoted footnote body.');
+        },
+      },
+      {
+        label: 'malformed definition preserves literal text',
+        chunks: ['Intro.\n\n[x]: not(a'],
+        assert: (c) => {
+          expect(c.textContent).toContain('[x]: not(a');
+        },
+      },
+      {
+        label: 'ambiguous EOF digit after ordered list stays one <ol>',
+        chunks: ['1. one\n\n2', '1. one\n\n2. two'],
+        assert: (c) => {
+          expect(c.querySelectorAll('ol')).toHaveLength(1);
+          expect(c.querySelectorAll('ol li')).toHaveLength(2);
+        },
+      },
+      {
+        label: 'HTML processing instruction spans blank lines without leaking inner markdown',
+        chunks: ['<?start\n\n**inside**', '<?start\n\n**inside**\n\n?>\n\nAfter'],
+        assert: (c) => {
+          expect(c.querySelector('strong, [data-streamdown="strong"]')).toBeNull();
+          expect(c.textContent).toContain('After');
+        },
+      },
+      {
+        label: 'loose list containing an indented ATX heading stays one <ul>',
+        chunks: ['- first\n\n  ## detail', '- first\n\n  ## detail\n\n- second'],
+        assert: (c) => {
+          expect(c.querySelectorAll('ul')).toHaveLength(1);
+          expect(c.querySelectorAll('ul > li')).toHaveLength(2);
+          expect(c.querySelector('ul > li h2')?.textContent).toBe('detail');
+        },
+      },
+      {
+        label: 'partial # after paragraph merges back into one paragraph when topic arrives',
+        chunks: ['Intro\n#', 'Intro\n#topic'],
+        assert: (c) => {
+          expect(c.querySelector('h1')).toBeNull();
+          expect(c.querySelectorAll('p')).toHaveLength(1);
+          expect(c.querySelector('p')?.textContent).toContain('Intro');
+          expect(c.querySelector('p')?.textContent).toContain('#topic');
+        },
+      },
+      {
+        label: 'late footnote definition upgrades earlier Claim[^n]. instead of serving stale memoized literal',
+        chunks: ['Claim[^n].\n\nMore prose.', 'Claim[^n].\n\nMore prose.\n\n[^n]: Note'],
+        assert: (c) => {
+          const firstPara = c.querySelector('p')!;
+          expect(firstPara.textContent).not.toContain('[^n]');
+          expect(firstPara.querySelector('sup a')).not.toBeNull();
+          expect(c.querySelector('[data-footnotes], section.footnotes')?.textContent).toContain('Note');
+        },
+      },
+      {
+        label: 'legitimate [x] shortcut reference link resolves outside task-list checkboxes',
+        chunks: [
+          '- [x] done\n\nRead [x] for details.\n\nAnother paragraph.\n\nTail',
+          '- [x] done\n\nRead [x] for details.\n\nAnother paragraph.\n\nTail\n\n[x]: https://example.test/x',
+        ],
+        assert: (c) => {
+          expect(c.querySelector('input[type="checkbox"]')).not.toBeNull();
+          const link = c.querySelector<HTMLAnchorElement>('a[href="https://example.test/x"]');
+          expect(link).not.toBeNull();
+          expect(link?.textContent).toBe('x');
+        },
+      },
+      {
+        label: 'reference link definition nested inside a loose list item resolves across blocks',
+        chunks: [
+          '- item\n\n  [nested]: https://example.test/nested\n\n',
+          '- item\n\n  [nested]: https://example.test/nested\n\nSee [nested].',
+        ],
+        assert: (c) => {
+          const link = c.querySelector<HTMLAnchorElement>('a[href="https://example.test/nested"]');
+          expect(link).not.toBeNull();
+          expect(link?.textContent).toBe('nested');
+        },
+      },
+      {
+        label: 'CRLF line endings preserve exact block boundaries without splitting words mid-token',
+        chunks: [
+          '# Heading\r\n\r\nParagraph\r\n\r\n## Next',
+          '# Heading\r\n\r\nParagraph\r\n\r\n## Next\r\n\r\nFinal',
+        ],
+        assert: (c) => {
+          expect(c.querySelector('h1')?.textContent).toBe('Heading');
+          expect(c.querySelector('h2')?.textContent).toBe('Next');
+          const paragraphs = [...c.querySelectorAll('p')].map((p) => p.textContent);
+          expect(paragraphs).toEqual(['Paragraph', 'Final']);
+        },
+      },
+      {
+        label: 'shortcut ref followed by colon (See [x]: why.) and inline-code label ([`foo`]) resolve late defs',
+        chunks: [
+          'See [x]: why. Also [`foo`] works.\n\nMiddle block.\n\nTail block.',
+          'See [x]: why. Also [`foo`] works.\n\nMiddle block.\n\nTail block.\n\n[x]: https://example.test/x\n[`foo`]: https://example.test/foo',
+        ],
+        assert: (c) => {
+          expect(c.querySelector('a[href="https://example.test/x"]')?.textContent).toBe('x');
+          const codeLink = c.querySelector('a[href="https://example.test/foo"]');
+          expect(codeLink?.querySelector('code')?.textContent).toBe('foo');
+        },
+      },
+      {
+        label: 'multiline quoted ref def completion inside a footnote document updates the rendered link',
+        chunks: [
+          'Claim[^n].\n\nSee [x].\n\n[^n]: Note\n\n> [x]:',
+          'Claim[^n].\n\nSee [x].\n\n[^n]: Note\n\n> [x]:\n> https://example.test/x',
+        ],
+        assert: (c) => {
+          expect(c.querySelector('sup a')).not.toBeNull();
+          expect(c.querySelector('a[href="https://example.test/x"]')?.textContent).toBe('x');
+        },
+      },
+      {
+        label: 'formatted shortcut label ([**API**]) and Unicode case-folded label ([Straße] vs [STRASSE]) resolve late defs in frozen blocks',
+        chunks: [
+          'See [**API**] and [Straße].\n\nMiddle block.\n\nTail block.',
+          'See [**API**] and [Straße].\n\nMiddle block.\n\nTail block.\n\n[**API**]: https://example.test/api\n[STRASSE]: https://example.test/strasse',
+        ],
+        assert: (c) => {
+          expect(c.querySelector('a[href="https://example.test/api"]')?.textContent).toBe('API');
+          expect(c.querySelector('a[href="https://example.test/strasse"]')?.textContent).toBe('Straße');
+        },
+      },
+      {
+        label: 'dedent out of an unclosed indented list fence recognizes a following top-level footnote definition',
+        chunks: [
+          'Claim[^n].\n\n- item\n\n  ```text\n  literal\n\n',
+          'Claim[^n].\n\n- item\n\n  ```text\n  literal\n\n[^n]: A proper footnote after the list.\n',
+        ],
+        assert: (c) => {
+          const firstPara = c.querySelector('p')!;
+          expect(firstPara.textContent).not.toContain('[^n]');
+          expect(firstPara.querySelector('sup a')).not.toBeNull();
+          expect(c.querySelector('[data-footnotes], section.footnotes')?.textContent).toContain('A proper footnote after the list.');
+        },
+      },
+    ];
+
+    for (const tc of cases) {
+      const probe = makeRoot();
+      for (const chunk of tc.chunks) {
+        await renderSettled(probe.root, <MemoryRouter><Markdown text={chunk} streaming={true} /></MemoryRouter>);
+      }
+      await renderSettled(
+        probe.root,
+        <MemoryRouter><Markdown text={tc.chunks.at(-1)!} streaming={false} /></MemoryRouter>,
+      );
+      tc.assert(probe.container);
+    }
+  });
+
+  it('marks frozen prefix blocks during streaming without settle remount and preserves active overlapping selection even when a late ref activates on settle', async () => {
+    const probe = makeRoot();
+    const md = [
+      '# Stable Heading',
+      '',
+      'Frozen prefix paragraph with frozen target phrase.',
+      '',
+      'See [x] and the selected phrase carefully.',
+      '',
+      '[x]: https://example.test/x',
+    ].join('\n');
+    const targets = [
+      { id: 'ta-frozen-prefix', quote: 'frozen target', comment: 'marks before settle so width never wraps at settle' },
+      { id: 'ta-tail-overlap', quote: 'the selected', comment: 'defers on mutable tail and preserves selection on settle' },
+    ];
+
+    await renderSettled(
+      probe.root,
+      <MemoryRouter><Markdown text={md} streaming={true} sourceBlockId="stream-mark-1" annotationTargets={targets} /></MemoryRouter>,
+    );
+    const h1Before = probe.container.querySelector('h1')!;
+    // Frozen prefix block already carries its mark during streaming (0px settle wrap shift).
+    expect(probe.container.querySelector('mark[data-annotation-ref="ta-frozen-prefix"]')?.textContent).toBe('frozen target');
+    // Mutable tail block defers its mark until settle.
+    expect(probe.container.querySelector('mark[data-annotation-ref="ta-tail-overlap"]')).toBeNull();
+    // EOF [x] definition has no trailing newline yet, so [x] is still literal while streaming.
+    expect(probe.container.querySelector('a[href="https://example.test/x"]')).toBeNull();
+
+    // Select "selected phrase" inside the mutable paragraph that ALSO contains `[x]` (which will activate and shrink `[x]` -> `x` on settle!).
+    const mutablePara = probe.container.querySelectorAll('p')[1]!;
+    const textNode = mutablePara.firstChild as Text;
+    const startIdx = textNode.data.indexOf('selected phrase');
+    const endIdx = startIdx + 'selected phrase'.length;
+    const selection = window.getSelection()!;
+    const range = document.createRange();
+    range.setStart(textNode, startIdx);
+    range.setEnd(textNode, endIdx);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    expect(selection.toString()).toBe('selected phrase');
+
+    await renderSettled(
+      probe.root,
+      <MemoryRouter><Markdown text={md} streaming={false} sourceBlockId="stream-mark-1" annotationTargets={targets} /></MemoryRouter>,
+    );
+    expect(probe.container.querySelector('h1')).toBe(h1Before);
+    expect(probe.container.querySelector('a[href="https://example.test/x"]')?.textContent).toBe('x');
+    expect(probe.container.querySelector('mark[data-annotation-ref="ta-tail-overlap"]')?.textContent).toBe('the selected');
+    expect(selection.isCollapsed).toBe(false);
+    expect(selection.toString()).toBe('selected phrase');
+
+    // Backward (right-to-left) selection across an annotation mark also survives mark replacement.
+    if (typeof selection.setBaseAndExtent === 'function') {
+      const updatedPara = probe.container.querySelectorAll('p')[1]!;
+      const markText = updatedPara.querySelector('mark[data-annotation-ref="ta-tail-overlap"]')!.firstChild as Text;
+      const tailText = updatedPara.lastChild as Text;
+      selection.setBaseAndExtent(tailText, ' phrase'.length, markText, 'the '.length);
+      expect(selection.toString()).toBe('selected phrase');
+      await renderSettled(
+        probe.root,
+        <MemoryRouter>
+          <Markdown
+            text={md}
+            streaming={false}
+            sourceBlockId="stream-mark-1"
+            annotationTargets={[{ id: 'ta-settle-updated', quote: 'selected phrase', comment: 'exact match' }]}
+          />
+        </MemoryRouter>,
+      );
+      expect(probe.container.querySelector('mark[data-annotation-ref="ta-settle-updated"]')?.textContent).toBe('selected phrase');
+      expect(selection.toString()).toBe('selected phrase');
+      if (selection.anchorNode === selection.focusNode) {
+        expect(selection.anchorOffset).toBeGreaterThan(selection.focusOffset);
+      }
+    }
+  });
+
+  it('keeps loose lists, growing tables, and blockquotes semantically coherent during streaming and after settle', async () => {
+    const probe = makeRoot();
+    const draw = (text: string, streaming: boolean) => (
+      <MemoryRouter><Markdown text={text} streaming={streaming} /></MemoryRouter>
+    );
+
+    await renderSettled(probe.root, draw('- first item\n\n', true));
+    await renderSettled(probe.root, draw('- first item\n\n- second item\n\n| K | V |\n| - | - |\n| a | 1 |\n', true));
+    await renderSettled(
+      probe.root,
+      draw('- first item\n\n- second item\n\n| K | V |\n| - | - |\n| a | 1 |\n| b | 2 |\n\n> quoted line 1\n>\n> quoted line 2', false),
+    );
+
+    expect(probe.container.querySelectorAll('ul')).toHaveLength(1);
+    expect(probe.container.querySelectorAll('ul li')).toHaveLength(2);
+    expect(probe.container.querySelectorAll('table')).toHaveLength(1);
+    expect(probe.container.querySelectorAll('tbody tr')).toHaveLength(2);
+    expect(probe.container.querySelectorAll('blockquote')).toHaveLength(1);
+  });
+
+  it('supports late annotations spanning frozen prefix and settled tail after streaming completes', async () => {
+    const probe = makeRoot();
+    const text = 'First **frozen** paragraph.\n\nSecond *settled* paragraph.';
+
+    await renderSettled(probe.root, <MemoryRouter><Markdown text="First **frozen** paragraph.\n\nSecond *set" streaming={true} sourceBlockId="stream-ann" /></MemoryRouter>);
+    await renderSettled(probe.root, <MemoryRouter><Markdown text={text} streaming={false} sourceBlockId="stream-ann" /></MemoryRouter>);
+
+    const rootEl = probe.container.querySelector('[data-source-block-id="stream-ann"]')!;
+    const selection = window.getSelection()!;
+    const range = document.createRange();
+    range.setStart(probe.container.querySelector('[data-streamdown="strong"]')!.firstChild!, 0);
+    range.setEnd(probe.container.querySelector('em')!.firstChild!, 'settled'.length);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    const source = selectionSourceAnchor(selection);
+    expect(source).not.toBeNull();
+
+    await renderSettled(
+      probe.root,
+      <MemoryRouter>
+        <Markdown
+          text={text}
+          streaming={false}
+          sourceBlockId="stream-ann"
+          annotationTargets={[{ id: 'ta-stream-cross', quote: selection.toString(), comment: 'cross-block', source }]}
+        />
+      </MemoryRouter>,
+    );
+
+    expect(probe.container.querySelector('[data-source-block-id="stream-ann"]')).toBe(rootEl);
+    const marks = [...probe.container.querySelectorAll('mark[data-annotation-ref="ta-stream-cross"]')];
+    expect(marks.map((m) => m.textContent).join('')).toBe('frozen paragraph.Second settled');
+    expect(probe.container.querySelectorAll('span[data-annotation-ref="ta-stream-cross"]')).toHaveLength(1);
+  });
+
+  it('preserves a backward selection spanning multiple blocks when settling injects a deferred annotation mark on the tail block', async () => {
+    const probe = makeRoot();
+    const text = '# Heading\n\nFirst paragraph.\n\nSecond annotated paragraph.';
+    const targets = [{ id: 'ta-cross-tail', quote: 'Second', comment: 'marks tail on settle' }];
+
+    await renderSettled(
+      probe.root,
+      <MemoryRouter><Markdown text={text} streaming={true} sourceBlockId="stream-cross-sel" annotationTargets={targets} /></MemoryRouter>,
+    );
+    expect(probe.container.querySelector('mark[data-annotation-ref="ta-cross-tail"]')).toBeNull();
+
+    const h1Text = probe.container.querySelector('h1')!.firstChild as Text;
+    const secondParaText = probe.container.querySelectorAll('p')[1]!.firstChild as Text;
+    const selection = window.getSelection()!;
+    if (typeof selection.setBaseAndExtent === 'function') {
+      selection.setBaseAndExtent(secondParaText, 'Second'.length, h1Text, 'He'.length);
+    } else {
+      const range = document.createRange();
+      range.setStart(h1Text, 'He'.length);
+      range.setEnd(secondParaText, 'Second'.length);
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+    const beforeSelected = selection.toString();
+    expect(beforeSelected).toContain('ading');
+    expect(beforeSelected).toContain('Second');
+
+    await renderSettled(
+      probe.root,
+      <MemoryRouter><Markdown text={text} streaming={false} sourceBlockId="stream-cross-sel" annotationTargets={targets} /></MemoryRouter>,
+    );
+    expect(probe.container.querySelector('mark[data-annotation-ref="ta-cross-tail"]')?.textContent).toBe('Second');
+    expect(selection.isCollapsed).toBe(false);
+    expect(selection.toString()).toBe(beforeSelected);
   });
 });
