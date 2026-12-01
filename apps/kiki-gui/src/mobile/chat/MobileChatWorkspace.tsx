@@ -1,6 +1,6 @@
 import { Drawer } from '@base-ui/react/drawer';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MemoryRouter, useInRouterContext } from 'react-router-dom';
 
 import type { DeferredAppendTiming, PermissionMode, PromptSkillActivation } from '@kiki/protocol';
@@ -429,10 +429,7 @@ function MobileChatWorkspaceBody({
             stream.controller?.loadTranscriptEntities(MAIN_AGENT_ID, kind) ?? Promise.resolve(false)}
         >
           <MessageViewContext.Provider value={messageViewContext}>
-            <div
-              className="flex min-h-0 flex-1 flex-col"
-              style={{ '--kiki-seat-height': '0px' } as CSSProperties}
-            >
+            <div className="flex min-h-0 flex-1 flex-col">
               {showGreeting ? (
                 <div
                   data-mobile-transcript=""
@@ -492,6 +489,7 @@ function MobileChatWorkspaceBody({
 
               <div
                 data-mobile-composer-dock=""
+                data-composer-seat=""
                 className="relative shrink-0 px-3 pt-1 pb-[calc(10px+var(--kiki-safe-bottom-inset))]"
               >
                 <div className="mx-auto w-full max-w-[var(--kiki-chat-content-width,760px)]">
@@ -590,10 +588,10 @@ function MobileChatWorkspaceBody({
                             if (typeof client.cancelTask !== 'function') return;
                             void client
                               .cancelTask(sessionId, taskId, ownerAgentId !== undefined ? { agent_id: ownerAgentId } : undefined)
-                              .catch((err: unknown) => {
+                              .catch((error: unknown) => {
                                 pushToast({
                                   tone: 'error',
-                                  text: err instanceof Error ? err.message : String(err),
+                                  text: error instanceof Error ? error.message : String(error),
                                 });
                               });
                           }}

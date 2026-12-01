@@ -182,14 +182,13 @@ vi.mock('@kiki/session-core/session', async (importOriginal) => {
 vi.mock('./ConversationShell', () => {
   // A real dock target so the tray portals somewhere the test can count.
   const dock = document.createElement('div');
-  dock.setAttribute('data-test-dock', '');
+  dock.dataset.testDock = '';
   document.body.append(dock);
   const slots = { header: null, dock, heroFooter: null, rail: null, footer: null, preview: null };
   return {
     EMPTY_SLOTS: { header: null, dock: null, heroFooter: null, rail: null, footer: null, preview: null },
     useConversationShell: () => ({ slots }),
     useOptionalConversationShell: () => ({ slots }),
-    useConversationSeatHeight: () => 0,
     useRegisterSeat: (next: { composer: unknown }) => { seat.composer = next.composer; },
   };
 });
@@ -339,7 +338,7 @@ describe('session selection annotations', () => {
     for (const key of ['offsetHeight', 'clientHeight', 'scrollHeight', 'offsetWidth']) {
       descriptors.set(key, Object.getOwnPropertyDescriptor(HTMLElement.prototype, key));
       Object.defineProperty(HTMLElement.prototype, key, { configurable: true, get(this: HTMLElement) {
-        return this.hasAttribute('data-transcript-scroll') ? key === 'offsetWidth' ? 760 : 4000 : 40;
+        return Object.hasOwn(this.dataset, "transcriptScroll") ? key === 'offsetWidth' ? 760 : 4000 : 40;
       } });
     }
     descriptors.set('scrollTo', Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollTo'));

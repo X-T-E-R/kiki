@@ -91,10 +91,8 @@ export interface UseTimelineFollowOptions {
   readonly virtualizerRef: RefObject<TranscriptVirtualizer | null>;
   readonly visible: boolean;
   readonly visibleRef: RefObject<boolean>;
-  readonly loaded: boolean;
-  readonly loadError: string | undefined;
   readonly visitKey: string;
-  readonly seatPaddingEnd: number;
+  readonly tailPaddingEnd: number;
   readonly isResetPending: () => boolean;
   readonly isOlderOwningPrepend: () => boolean;
   readonly isNavRestorePending: () => boolean;
@@ -143,10 +141,8 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
     virtualizerRef,
     visible,
     visibleRef,
-    loaded,
-    loadError,
     visitKey,
-    seatPaddingEnd,
+    tailPaddingEnd,
   } = options;
 
   const callbacksRef = useRef(options);
@@ -204,7 +200,13 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
       virtualizerRef.current?.cancelScroll();
       viewportRef.current?.followReleased();
     }
-  }, [followStore, virtualizerRef]);
+    if (before.mode !== after.mode) {
+      const instance = virtualizerRef.current;
+      if (instance !== null && visibleRef.current && !callbacksRef.current.isResetPending()) {
+        callbacksRef.current.onAnchorChanged?.(instance, after.mode === 'following');
+      }
+    }
+  }, [followStore, virtualizerRef, visibleRef]);
 
   const releaseFollow = useCallback(() => {
     const current = followStore.read(visitKeyRef.current);
@@ -354,6 +356,16 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
       const current = followStore.read(visitKeyRef.current);
       const next = applyNavigationToFollow(current, navigation, nextViewport.contentScrollsUp);
       applyFollowTransition(next);
+      if (
+        navigation.source === 'scroll' &&
+        navigation.clamped &&
+        next.mode === 'following' &&
+        navigation.distanceFromEnd > 0.5 &&
+        initialScrollDoneRef.current &&
+        !callbacksRef.current.isNavRestorePending()
+      ) {
+        landAtEnd();
+      }
     });
 
     const unsubResize = nextViewport.subscribeResize((resize) => {
@@ -365,7 +377,8 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
       }
       if (
         isFollowing() &&
-        resize.nextHeight < resize.prevHeight &&
+        initialScrollDoneRef.current &&
+        !callbacksRef.current.isNavRestorePending() &&
         resize.scrollHeight - resize.nextHeight - resize.scrollTop > 0.5
       ) {
         landAtEnd();
@@ -388,8 +401,6 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
     };
   }, [
     scrollElement,
-    loaded,
-    loadError,
     virtualizerRef,
     visibleRef,
     followStore,
@@ -406,9 +417,6 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
     if (!visibleRef.current || callbacksRef.current.isResetPending()) {
       return;
     }
-    const prevTotalSize = lastTotalSizeRef.current;
-    lastTotalSizeRef.current = nextTotalSize;
-
     // Apply any pending TA-F01 same-row prose inset shift synchronously now that
     // itemSizeCache and contentRef.style.height are updated (never nested in
     // shouldAdjustScrollPositionOnItemSizeChange).
@@ -416,26 +424,40 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
 
     const following = isFollowing();
     const el = scrollRef.current;
-    if (
-      following &&
-      nextTotalSize > prevTotalSize &&
+    const canTrackTotalSize =
       initialScrollDoneRef.current &&
       !callbacksRef.current.isOlderOwningPrepend() &&
       !callbacksRef.current.isNavRestorePending() &&
       !callbacksRef.current.isRekeyedFoldActive() &&
       el !== null &&
       el.isConnected &&
-      el.clientHeight > 0 &&
-      el.scrollHeight - el.clientHeight - el.scrollTop > 0.5
+      el.clientHeight > 0;
+    const prevTotalSize = lastTotalSizeRef.current;
+    if (canTrackTotalSize) {
+      lastTotalSizeRef.current = nextTotalSize;
+    }
+
+    if (
+      following &&
+      canTrackTotalSize &&
+      nextTotalSize !== prevTotalSize
     ) {
-      const releaseHold = viewportRef.current?.holdProgrammaticScroll('resize');
-      try {
-        const target = Math.max(0, el.scrollHeight - el.clientHeight);
-        el.scrollTop = target;
+      const target = Math.max(0, el.scrollHeight - el.clientHeight);
+      if (target - el.scrollTop > 0.5) {
+        const releaseHold = viewportRef.current?.holdProgrammaticScroll('resize');
+        try {
+          el.scrollTop = target;
+          viewportRef.current?.recordProgrammaticWrite('resize');
+          instance.scrollOffset = el.scrollTop;
+        } finally {
+          releaseHold?.();
+        }
+      } else if (nextTotalSize < prevTotalSize) {
+        // Content shrank and the browser clamped scrollTop to the new maxScroll;
+        // record the clamped offset so a queued async scroll event arriving after
+        // subsequent row measurements cannot look like a user scroll-up.
         viewportRef.current?.recordProgrammaticWrite('resize');
         instance.scrollOffset = el.scrollTop;
-      } finally {
-        releaseHold?.();
       }
     }
 
@@ -444,14 +466,15 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
     }
   }, [isFollowing, scrollRef, syncContentHeight, visibleRef]);
 
-  // Keep bottom pinned synchronously when Slice 1's floating composer seat or
-  // tail slot grows paddingEnd while following. Shrinking paddingEnd is handled
-  // safely by the viewport bus's clamp detection without releasing follow.
-  const prevSeatPaddingEndRef = useRef(seatPaddingEnd);
+  // Keep bottom pinned synchronously when the independent tail slot grows
+  // paddingEnd while following (e.g. active status line or expanded error card).
+  // Shrinking paddingEnd is handled safely by the viewport bus's clamp detection
+  // without releasing follow; flex-flow composer resizes go through subscribeResize.
+  const prevTailPaddingEndRef = useRef(tailPaddingEnd);
   useLayoutEffect(() => {
-    const prev = prevSeatPaddingEndRef.current;
-    prevSeatPaddingEndRef.current = seatPaddingEnd;
-    if (seatPaddingEnd <= prev) return;
+    const prev = prevTailPaddingEndRef.current;
+    prevTailPaddingEndRef.current = tailPaddingEnd;
+    if (tailPaddingEnd <= prev) return;
     if (
       !visible ||
       !initialScrollDoneRef.current ||
@@ -477,7 +500,7 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
     } finally {
       releaseHold?.();
     }
-  }, [seatPaddingEnd, visible, isFollowing, scrollRef, syncContentHeight, virtualizerRef]);
+  }, [tailPaddingEnd, visible, isFollowing, scrollRef, syncContentHeight, virtualizerRef]);
 
   const scrollOps = useMemo<TimelineScrollOps>(() => ({
     syncContentHeight,

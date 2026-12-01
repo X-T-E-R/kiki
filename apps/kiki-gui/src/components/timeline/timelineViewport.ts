@@ -256,9 +256,24 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
 
   let lastTouchY: number | undefined;
   let lastPointerY: number | undefined;
+  let lastResizeAt = -Infinity;
+  let lastUpwardGestureAt = -Infinity;
+
+  const markResizeActivity = () => {
+    lastResizeAt = performance.now();
+  };
 
   const emit = (navigation: TimelineNavigation) => {
     if (disposed) return;
+    if (
+      (navigation.source === 'wheel' ||
+        navigation.source === 'touch' ||
+        navigation.source === 'key' ||
+        (navigation.source === 'pointer' && navigation.onScrollbar)) &&
+      navigation.direction === 'up'
+    ) {
+      lastUpwardGestureAt = performance.now();
+    }
     for (const listener of listeners) listener(navigation);
   };
 
@@ -270,6 +285,7 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
     const scrollHeight = scrollNode.scrollHeight;
     if (markProgrammatic) {
       lastProgrammaticTop = actualTop;
+      markResizeActivity();
     }
     lastObservedTop = actualTop;
     lastObservedHeight = scrollHeight;
@@ -380,11 +396,26 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
       lastProgrammaticTop = null;
     }
 
-    const clamped =
+    const now = performance.now();
+    const viewportGrew = hasObservedGeometry && clientHeight > prevClientHeight + 0.5;
+    // A flex sibling (e.g. lazy composer editor swap) can shrink and re-grow in
+    // the same frame, clamping scrollTop down by a few pixels without firing RO.
+    const sameFrameLayoutClamp =
       hasObservedGeometry &&
-      maxScroll < prevMax - 0.5 &&
       top < prevTop - 0.5 &&
-      top >= maxScroll - TIMELINE_BOTTOM_LANDING_PX;
+      distanceFromEnd > 0 &&
+      distanceFromEnd <= TIMELINE_END_BAND_PX &&
+      prevTop >= prevMax - TIMELINE_BOTTOM_LANDING_PX &&
+      now - lastResizeAt <= 150 &&
+      lastUpwardGestureAt < lastResizeAt;
+    const clamped =
+      sameFrameLayoutClamp ||
+      (
+        hasObservedGeometry &&
+        maxScroll < prevMax - 0.5 &&
+        top < prevTop - 0.5 &&
+        top >= maxScroll - (viewportGrew ? TIMELINE_END_BAND_PX : TIMELINE_BOTTOM_LANDING_PX)
+      );
 
     const contentGrew =
       hasObservedGeometry &&
@@ -435,15 +466,34 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
       if (nextHeight <= 0) return;
       if (viewportHeight === 0) {
         viewportHeight = nextHeight;
+        const currentTop = scrollNode.scrollTop;
+        const currentScrollHeight = scrollNode.scrollHeight;
         lastObservedClientHeight = nextHeight;
-        lastObservedTop = scrollNode.scrollTop;
-        lastObservedHeight = scrollNode.scrollHeight;
+        lastObservedTop = currentTop;
+        lastObservedHeight = currentScrollHeight;
         hasObservedGeometry = true;
+        if (currentScrollHeight - nextHeight - currentTop > 0.5) {
+          const initialPayload: TimelineViewportResize = {
+            prevHeight: nextHeight,
+            nextHeight,
+            scrollTop: currentTop,
+            scrollHeight: currentScrollHeight,
+            movedManually: false,
+            clamped: false,
+          };
+          for (const listener of resizeListeners) listener(initialPayload);
+          if (scrollNode.isConnected && scrollNode.clientHeight > 0) {
+            lastObservedTop = scrollNode.scrollTop;
+            lastObservedHeight = scrollNode.scrollHeight;
+            lastObservedClientHeight = scrollNode.clientHeight;
+          }
+        }
         return;
       }
       if (Math.abs(nextHeight - viewportHeight) <= 0.5) return;
       const prevHeight = viewportHeight;
       viewportHeight = nextHeight;
+      markResizeActivity();
 
       const currentTop = scrollNode.scrollTop;
       const currentScrollHeight = scrollNode.scrollHeight;
@@ -452,18 +502,23 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
       const isProg =
         programmaticHolds > 0 ||
         (lastProgrammaticTop !== null && Math.abs(currentTop - lastProgrammaticTop) <= 1);
-      const clamped =
+      const scrollAlreadyObservedResize =
+        hasObservedGeometry && Math.abs(lastObservedClientHeight - nextHeight) <= 0.5;
+      const clampedByViewportGrow =
         nextMax < prevMax - 0.5 &&
+        currentTop >= nextMax - (nextHeight > prevHeight + 0.5 ? TIMELINE_END_BAND_PX : TIMELINE_BOTTOM_LANDING_PX) &&
+        (currentTop < lastObservedTop - 0.5 || scrollAlreadyObservedResize);
+      const clampedByContentShrink =
+        hasObservedGeometry &&
+        currentScrollHeight < lastObservedHeight - 0.5 &&
         currentTop < lastObservedTop - 0.5 &&
-        currentTop >= nextMax - TIMELINE_BOTTOM_LANDING_PX;
+        currentTop >= Math.max(0, currentScrollHeight - prevHeight) - TIMELINE_BOTTOM_LANDING_PX;
+      const clamped = clampedByViewportGrow || clampedByContentShrink;
       const movedManually =
         !isProg &&
         !clamped &&
         hasObservedGeometry &&
-        (
-          Math.abs(currentTop - lastObservedTop) > 1 ||
-          lastObservedHeight - prevHeight - lastObservedTop > TIMELINE_END_BAND_PX
-        );
+        Math.abs(currentTop - lastObservedTop) > 1;
 
       const payload: TimelineViewportResize = {
         prevHeight,

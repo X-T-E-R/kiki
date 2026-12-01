@@ -154,7 +154,6 @@ import {
 } from './timeline/transcriptAnnotationStore';
 import { QuoteChip } from './ContextChips';
 import { ModelDisplayProvider, useResolvedModelDisplay } from './timeline/ModelDisplayContext';
-import { useConversationSeatHeight } from './ConversationShell';
 import {
   TRANSCRIPT_END_THRESHOLD,
   TRANSCRIPT_ESTIMATED_ROW_HEIGHT,
@@ -3205,7 +3204,7 @@ function captureTranscriptAnchor(
   const key = typeof item?.key === 'string' ? item.key : undefined;
   const modelMeta = item !== undefined && virtualNodes !== undefined ? anchorIdentityForNode(virtualNodes[item.index]) : {};
   const modelAnchor: TranscriptViewportAnchor = {
-    atEnd: followingEnd && virtualizer.isAtEnd(TRANSCRIPT_END_THRESHOLD),
+    atEnd: followingEnd,
     key,
     offset: item === undefined ? 0 : scrollOffset - item.start,
     ...modelMeta,
@@ -3724,7 +3723,6 @@ function JumpToBottom({
   streaming,
   failedTail,
   tailSlotElement,
-  seatHeight,
   onJump,
 }: {
   virtualizer: Virtualizer<HTMLDivElement, HTMLDivElement>;
@@ -3738,8 +3736,6 @@ function JumpToBottom({
   failedTail?: boolean;
   /** Measured tail slot element so we never float the pill on top of visible tail actions. */
   tailSlotElement?: HTMLDivElement | null;
-  /** Measured composer seat height for unoccluded viewport clearance checks. */
-  seatHeight?: number;
   onJump: () => void;
 }) {
   const { t, locale } = useI18n();
@@ -3749,13 +3745,12 @@ function JumpToBottom({
   // reader is back at the end, whatever brought them there.
   const [away, setAway] = useState<{ tailKey: string; hasNew: boolean } | null>(null);
   const scrollEl = virtualizer.scrollElement;
-  const tailVisibleAboveSeat = (() => {
+  const tailVisibleInViewport = (() => {
     if (tailSlotElement === null || tailSlotElement === undefined || scrollEl === null) return false;
     const scrollRect = scrollEl.getBoundingClientRect();
     const tailRect = tailSlotElement.getBoundingClientRect();
     if (scrollRect.height <= 0 || tailRect.height <= 0) return false;
-    const unoccludedBottom = scrollRect.bottom - Math.max(0, seatHeight ?? 0);
-    return tailRect.top < unoccludedBottom - 8 && tailRect.bottom > scrollRect.top;
+    return tailRect.top < scrollRect.bottom - 8 && tailRect.bottom > scrollRect.top;
   })();
   if (following || virtualizer.isAtEnd(TRANSCRIPT_END_THRESHOLD)) {
     if (away !== null) setAway(null);
@@ -3765,7 +3760,7 @@ function JumpToBottom({
   if (away === null) setAway({ tailKey, hasNew });
   else if (hasNew !== away.hasNew) setAway({ tailKey: away.tailKey, hasNew });
   // Never float "Jump to latest" directly on top of an already-visible TurnTailLine.
-  if (tailVisibleAboveSeat) {
+  if (tailVisibleInViewport) {
     return null;
   }
   const showFailedCue = failedTail === true && !streaming;
@@ -3777,8 +3772,7 @@ function JumpToBottom({
       data-jump-failed={showFailedCue || undefined}
       aria-label={hasNew ? t('transcript.jumpToLatestNew') : undefined}
       onClick={onJump}
-      style={{ transform: 'translate(-50%, calc(-1 * max(20px, var(--kiki-seat-height, 148px) + 12px)))' }}
-      className="absolute bottom-0 left-1/2 z-10 flex min-h-8 pointer-coarse:min-h-11 items-center gap-1.5 rounded-full bg-panel px-3 text-[12px] font-normal text-ink-soft shadow-[0_1px_2px_rgb(var(--kiki-shadow-ink)/.06),0_8px_24px_-12px_rgb(var(--kiki-shadow-ink)/.18)] transition-colors duration-[var(--kiki-motion-quick)] hover:text-ink"
+      className="absolute bottom-3 left-1/2 z-10 flex min-h-8 -translate-x-1/2 pointer-coarse:min-h-11 items-center gap-1.5 rounded-full bg-panel px-3 text-[12px] font-normal text-ink-soft shadow-[0_1px_2px_rgb(var(--kiki-shadow-ink)/.06),0_8px_24px_-12px_rgb(var(--kiki-shadow-ink)/.18)] transition-colors duration-[var(--kiki-motion-quick)] hover:text-ink"
     >
       {showFailedCue ? (
         <>
@@ -5031,7 +5025,6 @@ export const Transcript = memo(function Transcript({
   const contentRef = useRef<HTMLDivElement | null>(null);
   const olderInflightPrependRef = useRef<() => boolean>(() => false);
   const olderOwningPrependRef = useRef<() => boolean>(() => false);
-  const seatHeight = useConversationSeatHeight();
   const supersededIncidents = useMemo(
     () => buildSupersededIncidentState(blocks, state.turnTerminals),
     [blocks, state.turnTerminals],
@@ -5086,9 +5079,12 @@ export const Transcript = memo(function Transcript({
     observer.observe(tailSlotElement);
     return () => { observer.disconnect(); };
   }, [hasTailContent, tailSlotElement]);
-  const baseSeatPaddingEnd = seatHeight > 0 ? Math.max(76, seatHeight + 36) : 60;
+  // Breathing room at the bottom of the scroll pane (clears the 20px scroll
+  // feather at full opacity), plus independent bottom reservation for the
+  // non-virtualized tail slot (status / error / recovery surface).
+  const TRANSCRIPT_END_GUTTER = 28;
   const effectiveTailHeight = hasTailContent ? tailSlotHeight : 0;
-  const seatPaddingEnd = baseSeatPaddingEnd + (effectiveTailHeight > 0 ? effectiveTailHeight + TRANSCRIPT_TAIL_GAP : 0);
+  const tailPaddingEnd = TRANSCRIPT_END_GUTTER + (effectiveTailHeight > 0 ? effectiveTailHeight + TRANSCRIPT_TAIL_GAP : 0);
 
   const timelineFollow = useTimelineFollow({
     scrollElement,
@@ -5097,10 +5093,8 @@ export const Transcript = memo(function Transcript({
     virtualizerRef,
     visible,
     visibleRef,
-    loaded,
-    loadError,
     visitKey: transcriptIdentityKey,
-    seatPaddingEnd,
+    tailPaddingEnd,
     isResetPending: () =>
       measuredResetRef.current !== resetVersionRef.current || pendingResetRestoreRef.current !== null,
     isOlderOwningPrepend: () => olderOwningPrependRef.current(),
@@ -5216,7 +5210,7 @@ export const Transcript = memo(function Transcript({
     overscan: TRANSCRIPT_OVERSCAN,
     rangeExtractor,
     paddingStart: 24,
-    paddingEnd: seatPaddingEnd,
+    paddingEnd: tailPaddingEnd,
     // The base gap; rowSpacing tightens or widens it per lane transition.
     gap: TRANSCRIPT_ROW_GAP,
     initialRect: { width: 760, height: 600 },
@@ -5638,7 +5632,7 @@ export const Transcript = memo(function Transcript({
   }, []);
 
   useLayoutEffect(() => {
-    if (!loaded || loadError !== undefined || scrollRef.current === null) return;
+    if (!loaded || loadError !== undefined || scrollElement === null || scrollRef.current === null) return;
     // A visit being restored owns the viewport: its saved anchor lands after
     // the folds are applied and the rows it needs are paged in, so the
     // initial landing must not claim the position first.
@@ -5655,9 +5649,7 @@ export const Transcript = memo(function Transcript({
         // First measurements keep the end pinned (following → compensate), so
         // a real distance past the threshold or an upward user gesture means
         // someone else moved it.
-        if (!isFollowingBottom()) return;
-        const scroll = scrollRef.current;
-        if (scroll !== null && scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop > TRANSCRIPT_END_THRESHOLD) return;
+        if (!isFollowingBottom() || navRestorePendingRef.current) return;
         landAtEnd();
         viewportAnchorRef.current = { atEnd: true, key: undefined, offset: 0 };
       });
@@ -5713,7 +5705,7 @@ export const Transcript = memo(function Transcript({
       }
       pendingResetRestoreRef.current = null;
     });
-  }, [loadError, loaded, resolveSurvivingAnchor, state.transcriptResetVersion, virtualNodes.length, virtualizer, landAtEnd, isFollowingBottom, initialScrollDoneRef, clearOlderIntent, releaseFollow, syncContentHeight, scrollToOffset]);
+  }, [loadError, loaded, scrollElement, resolveSurvivingAnchor, state.transcriptResetVersion, virtualNodes.length, virtualizer, landAtEnd, isFollowingBottom, initialScrollDoneRef, clearOlderIntent, releaseFollow, syncContentHeight, scrollToOffset]);
 
   // ---- visibility: a hidden tab keeps its reader's place ----
   // While hidden the scroll box has no layout, so its scroll events report a
@@ -6123,6 +6115,17 @@ export const Transcript = memo(function Transcript({
         navRestoredVisitRef.current = navVisitRef.current;
         initialScrollDoneRef.current = true;
         measuredResetRef.current = state.transcriptResetVersion;
+        const scroll = scrollRef.current;
+        if (
+          visibleRef.current &&
+          isFollowingBottom() &&
+          scroll !== null &&
+          scroll.isConnected &&
+          scroll.clientHeight > 0 &&
+          scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop > 0.5
+        ) {
+          landAtEnd();
+        }
       },
       isCancelled: cancelled,
     };
@@ -6639,7 +6642,7 @@ export const Transcript = memo(function Transcript({
         onScroll={handleAnnotationScroll}
       >
         {showEmptyWordmark ? (
-          <div className="flex h-full min-h-full flex-1 flex-col items-center justify-center gap-3 pb-[max(0px,calc(var(--kiki-seat-height,148px)-36px))] opacity-70">
+          <div className="flex h-full min-h-full flex-1 flex-col items-center justify-center gap-3 pb-4 opacity-70">
             <Wordmark size="lg" />
             {sessionRemainderPending ? null : state.historyCoverageKind === 'unknown' ? (
               <span role="img" data-history-unverified title={t('transcript.historyPartial')} aria-label={t('transcript.historyPartial')} className="inline-flex text-ink-faint">
@@ -6985,7 +6988,6 @@ export const Transcript = memo(function Transcript({
         streaming={streamingNow}
         failedTail={failedTailTurnId !== undefined}
         tailSlotElement={tailSlotElement}
-        seatHeight={seatHeight}
         onJump={() => { void locate({ kind: 'latest' }); }}
       />
       {findRequest !== null ? (

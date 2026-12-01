@@ -300,6 +300,116 @@ describe('attachTimelineViewport single DOM input bus', () => {
     expect(follow).toBe(FOLLOWING);
   });
 
+  it('preserves follow when scroll fires before ResizeObserver across >80px composer grow and shrink', () => {
+    const observers: (() => void)[] = [];
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(cb: () => void) { observers.push(cb); }
+      observe() {}
+      disconnect() {}
+    });
+
+    const t = makeScroller({ scrollHeight: 4000, clientHeight: 800, scrollTop: 3200 });
+    let follow: TimelineFollow = FOLLOWING;
+    const resizes: { movedManually: boolean; clamped: boolean; nextHeight: number }[] = [];
+    t.viewport.subscribe((nav) => {
+      follow = applyNavigationToFollow(follow, nav, t.viewport.contentScrollsUp);
+    });
+    t.viewport.subscribeResize((r) => {
+      resizes.push({ movedManually: r.movedManually, clamped: r.clamped, nextHeight: r.nextHeight });
+      if (r.movedManually) {
+        follow = transitionTimelineFollow(follow, { type: 'navigated' });
+        return;
+      }
+      if (follow.mode === 'following' && r.nextHeight < r.prevHeight && r.scrollHeight - r.nextHeight - r.scrollTop > 0.5) {
+        const release = t.viewport.holdProgrammaticScroll('resize');
+        t.scroll.scrollTop = r.scrollHeight - r.nextHeight;
+        t.viewport.recordProgrammaticWrite('resize');
+        release();
+      }
+    });
+
+    // Composer expands by 200px (viewport shrinks 800 -> 600); scroll fires before RO.
+    t.setClientHeight(600);
+    t.scroll.dispatchEvent(new Event('scroll'));
+    for (const cb of observers) cb();
+    expect(follow).toBe(FOLLOWING);
+    expect(t.scroll.scrollTop).toBe(3400);
+
+    // Composer shrinks back by 200px (viewport grows 600 -> 800); browser clamps 3400 -> 3200
+    // and fires scroll BEFORE ResizeObserver.
+    t.setClientHeight(800);
+    t.setRawScrollTop(3200);
+    t.scroll.dispatchEvent(new Event('scroll'));
+    for (const cb of observers) cb();
+    expect(resizes).toEqual([
+      { movedManually: false, clamped: false, nextHeight: 600 },
+      { movedManually: false, clamped: true, nextHeight: 800 },
+    ]);
+    expect(follow).toBe(FOLLOWING);
+  });
+
+  it('preserves follow across same-frame viewport grow-then-shrink bounce and simultaneous content-shrink clamp', () => {
+    const observers: (() => void)[] = [];
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(cb: () => void) { observers.push(cb); }
+      observe() {}
+      disconnect() {}
+    });
+
+    // Simulate mobile composer focus: viewport grows 636 -> 670 (clamping 829 -> 795)
+    // and send pill swaps +6px (670 -> 664, nextMax = 801) before RO/scroll deliver.
+    const t = makeScroller({ scrollHeight: 1465, clientHeight: 636, scrollTop: 829 });
+    let follow: TimelineFollow = FOLLOWING;
+    t.viewport.subscribe((nav) => {
+      follow = applyNavigationToFollow(follow, nav, t.viewport.contentScrollsUp);
+    });
+    t.viewport.subscribeResize((r) => {
+      if (r.movedManually) follow = transitionTimelineFollow(follow, { type: 'navigated' });
+    });
+
+    t.setClientHeight(664);
+    t.setRawScrollTop(795);
+    t.scroll.dispatchEvent(new Event('scroll'));
+    for (const cb of observers) cb();
+    expect(follow).toBe(FOLLOWING);
+
+    // Simultaneous content shrink (1668 -> 1299, clamping 967 -> 598) + viewport shrink (701 -> 636).
+    const t2 = makeScroller({ scrollHeight: 1668, clientHeight: 701, scrollTop: 967 });
+    let follow2: TimelineFollow = FOLLOWING;
+    const resizes2: { movedManually: boolean; clamped: boolean }[] = [];
+    t2.viewport.subscribeResize((r) => {
+      resizes2.push({ movedManually: r.movedManually, clamped: r.clamped });
+      if (r.movedManually) follow2 = transitionTimelineFollow(follow2, { type: 'navigated' });
+    });
+    t2.setScrollHeight(1299);
+    t2.setClientHeight(636);
+    t2.setRawScrollTop(598);
+    for (const cb of observers) cb();
+    expect(resizes2).toEqual([{ movedManually: false, clamped: true }]);
+    expect(follow2).toBe(FOLLOWING);
+
+    // Same-frame flex-seat height flicker after composer growth (e.g. lazy editor
+    // swap): scrollTop drops 10px without RO firing or any user gesture -> clamped,
+    // while an actual upward wheel event within the same window still releases follow.
+    const t3 = makeScroller({ scrollHeight: 1465, clientHeight: 570, scrollTop: 895 });
+    let follow3: TimelineFollow = FOLLOWING;
+    t3.viewport.subscribe((nav) => {
+      follow3 = applyNavigationToFollow(follow3, nav, t3.viewport.contentScrollsUp);
+    });
+    t3.viewport.recordProgrammaticWrite('resize');
+    t3.setRawScrollTop(885);
+    t3.scroll.dispatchEvent(new Event('scroll'));
+    expect(t3.events.at(-1)).toMatchObject({ source: 'scroll', clamped: true, distanceFromEnd: 10 });
+    expect(follow3).toBe(FOLLOWING);
+
+    t3.setRawScrollTop(895);
+    t3.viewport.recordProgrammaticWrite('resize');
+    t3.scroll.dispatchEvent(new WheelEvent('wheel', { deltaY: -10, bubbles: true }));
+    t3.setRawScrollTop(885);
+    t3.scroll.dispatchEvent(new Event('scroll'));
+    expect(follow3).toEqual({ mode: 'released', atEnd: true });
+  });
+
   it('keeps detached near-end TA-F01 prose anchor intact when image arrives right after wheel-up', () => {
     const scroll = document.createElement('div');
     const row = document.createElement('div');

@@ -4,8 +4,12 @@
  * transcript list:
  *   - overlap: consecutive virtual rows whose boxes have positive-area intersection;
  *   - tail-overlap: last virtual row intersecting `[data-transcript-tail-slot]`;
- *   - composer-overlap: last visible row or `[data-transcript-tail-slot]` extending
- *     behind the sticky bottom composer (`bottom > composer.top + 1`);
+ *   - composer-overlap: `[data-transcript-scroll]`, last visible row, or
+ *     `[data-transcript-tail-slot]` extending into the owning pane's
+ *     `[data-composer-seat]` (`bottom > composer.top + 1`) at any scroll position;
+ *   - blank-gap: unexpected unrendered blank void (`> 120px`) between adjacent
+ *     visible rendered rows, at the top of a scrolled viewport, at the bottom of
+ *     a viewport with content continuing below, or across an empty scrolled viewport;
  *   - escape: visible row content (respecting legitimate scroll clips) painting
  *     below its own row box;
  *   - hole: a gap between consecutive rows larger than the list's row gap (diagnostic).
@@ -15,6 +19,7 @@
  */
 
 const COMPOSER_OVERLAP_TOLERANCE_PX = 1;
+const VIEWPORT_BLANK_GAP_PX = 120;
 const DEFAULT_COLLAPSIBLE_SELECTOR = [
   '[data-collapsible-toggle]',
   '[data-history-fold] button',
@@ -26,6 +31,7 @@ const MONITOR = () => {
   const GAP = 16;
   const EPSILON = 0.5;
   const COMPOSER_EPSILON = 1;
+  const BLANK_GAP_PX = 120;
   const INTERSECTION_EPSILON = 0.01;
   const round2 = (value) => Number(value.toFixed(2));
   const getZoom = () => {
@@ -114,6 +120,41 @@ const MONITOR = () => {
     const overlapX = Math.min(a.right, b.right) - Math.max(a.left, b.left);
     const overlapY = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
     return { overlapX, overlapY, positiveArea: overlapX > INTERSECTION_EPSILON && overlapY > INTERSECTION_EPSILON };
+  };
+  const isElementVisible = (el) => {
+    if (el === null) return false;
+    const st = getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || Number.parseFloat(st.opacity) === 0) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.height > EPSILON && rect.width > EPSILON;
+  };
+  const findOwningComposerSeat = (scroll) => {
+    const middle = scroll.closest('.conversation-middle');
+    if (middle !== null) {
+      const seat = middle.querySelector(':scope > [data-composer-seat]');
+      return seat !== null && !scroll.contains(seat) && isElementVisible(seat) ? seat : null;
+    }
+    const pane = scroll.closest('[data-agent-tab-workspace], [data-preview-tabpanel]');
+    if (pane !== null) {
+      const seat = pane.querySelector('[data-composer-seat], [data-mobile-composer-dock]');
+      return seat !== null && !scroll.contains(seat) && seat.closest('[data-edit-editor]') === null && isElementVisible(seat)
+        ? seat
+        : null;
+    }
+    let parent = scroll.parentElement;
+    for (let depth = 0; parent !== null && depth < 4; depth += 1, parent = parent.parentElement) {
+      if (
+        parent === document.body
+        || parent.matches('.conversation-row, [data-preview-workspace], [data-session-rail]')
+      ) {
+        break;
+      }
+      const seat = parent.querySelector(':scope > [data-composer-seat], :scope > [data-mobile-composer-dock]');
+      if (seat !== null && !scroll.contains(seat) && seat.closest('[data-edit-editor]') === null && isElementVisible(seat)) {
+        return seat;
+      }
+    }
+    return null;
   };
   const packRect = (r) => ({
     top: round2(r.top),
@@ -217,31 +258,145 @@ const MONITOR = () => {
           }
         }
       }
-      const hostRoot = scroll.closest('[data-agent-workspace-target]');
-      const composer = hostRoot?.querySelector('[data-composer-card], [data-composer-variant]')
-        ?? document.querySelector('[data-composer-card], [data-composer-variant]');
-      if (composer !== null) {
-        const composerRect = composer.getBoundingClientRect();
+      const visibleItems = items.filter(
+        (item) => item.rect.height > EPSILON && item.rect.width > EPSILON
+          && item.rect.bottom > viewport.top + EPSILON && item.rect.top < viewport.bottom - EPSILON,
+      );
+      const hasVisibleTail = tailRect !== null && tailRect.height > EPSILON && tailRect.width > EPSILON
+        && tailRect.bottom > viewport.top + EPSILON && tailRect.top < viewport.bottom - EPSILON;
+      const scrollTop = scroll.scrollTop;
+      const remainingBelow = Math.max(0, scroll.scrollHeight - (scrollTop + scroll.clientHeight));
+
+      if (viewport.height > BLANK_GAP_PX) {
+        if (visibleItems.length === 0) {
+          if (!hasVisibleTail && (items.length > 0 || scroll.scrollHeight > scroll.clientHeight + BLANK_GAP_PX)) {
+            found.push({
+              kind: 'blank-gap',
+              signature: `${host}|blank-gap|full`,
+              detail: {
+                host,
+                edge: 'full',
+                px: round2(viewport.height),
+                zoom,
+                scrollTop: round2(scrollTop),
+                scrollHeight: round2(scroll.scrollHeight),
+                viewportRect: packRect(viewport),
+              },
+            });
+          }
+        } else {
+          const firstVisible = visibleItems[0];
+          const topVoid = firstVisible.rect.top - viewport.top;
+          if (topVoid > BLANK_GAP_PX && (scrollTop > EPSILON || firstVisible.index > 0)) {
+            found.push({
+              kind: 'blank-gap',
+              signature: `${host}|blank-gap|top|${firstVisible.index}`,
+              detail: {
+                host,
+                edge: 'top',
+                index: firstVisible.index,
+                row: describe(firstVisible.element),
+                px: round2(topVoid),
+                zoom,
+                scrollTop: round2(scrollTop),
+                viewportRect: packRect(viewport),
+                rowRect: packRect(firstVisible.rect),
+              },
+            });
+          }
+          for (let vi = 0; vi < visibleItems.length - 1; vi += 1) {
+            const cur = visibleItems[vi];
+            const next = visibleItems[vi + 1];
+            const gap = next.rect.top - cur.rect.bottom;
+            if (gap > BLANK_GAP_PX) {
+              found.push({
+                kind: 'blank-gap',
+                signature: `${host}|blank-gap|between|${cur.index}|${next.index}`,
+                detail: {
+                  host,
+                  edge: 'between',
+                  index: cur.index,
+                  nextIndex: next.index,
+                  row: describe(cur.element),
+                  nextRow: describe(next.element),
+                  px: round2(gap),
+                  zoom,
+                  rowRect: packRect(cur.rect),
+                  nextRect: packRect(next.rect),
+                },
+              });
+            }
+          }
+          if (remainingBelow > BLANK_GAP_PX) {
+            const lastVisible = visibleItems[visibleItems.length - 1];
+            const coveredBottom = hasVisibleTail
+              ? Math.max(lastVisible.rect.bottom, tailRect.bottom)
+              : lastVisible.rect.bottom;
+            const bottomVoid = viewport.bottom - coveredBottom;
+            if (bottomVoid > BLANK_GAP_PX) {
+              found.push({
+                kind: 'blank-gap',
+                signature: `${host}|blank-gap|bottom|${lastVisible.index}`,
+                detail: {
+                  host,
+                  edge: 'bottom',
+                  index: lastVisible.index,
+                  row: describe(lastVisible.element),
+                  px: round2(bottomVoid),
+                  zoom,
+                  remainingBelow: round2(remainingBelow),
+                  viewportRect: packRect(viewport),
+                  rowRect: packRect(lastVisible.rect),
+                },
+              });
+            }
+          }
+        }
+      }
+
+      const seat = findOwningComposerSeat(scroll);
+      if (seat !== null) {
+        const seatRect = seat.getBoundingClientRect();
+        const composerCard = seat.querySelector('[data-composer-card], [data-composer-variant]');
+        const cardRect = composerCard !== null && isElementVisible(composerCard)
+          ? composerCard.getBoundingClientRect()
+          : null;
+        const composerTop = cardRect !== null ? Math.min(seatRect.top, cardRect.top) : seatRect.top;
+        const composerRect = cardRect !== null && cardRect.top < seatRect.top ? cardRect : seatRect;
         const composerHorizWithViewport = Math.min(viewport.right, composerRect.right) - Math.max(viewport.left, composerRect.left);
         if (composerRect.height > EPSILON && composerRect.width > EPSILON && composerHorizWithViewport > INTERSECTION_EPSILON) {
           const scrollClipsY = isVerticalClip(scroll);
           const atBottom = scroll.scrollHeight <= 0 || scroll.scrollHeight - (scroll.scrollTop + scroll.clientHeight) <= 2;
-          const visibleItems = items.filter(
-            (item) => item.rect.height > EPSILON && item.rect.width > EPSILON
-              && item.rect.bottom > viewport.top + EPSILON && item.rect.top < viewport.bottom - EPSILON,
-          );
+          if (countSamples) state.composerPairSamples += 1;
+          const viewportComposerPx = viewport.bottom - composerTop;
+          if (viewportComposerPx > COMPOSER_EPSILON) {
+            found.push({
+              kind: 'composer-overlap',
+              signature: `${host}|composer-overlap|viewport`,
+              detail: {
+                host,
+                index: -1,
+                row: '[data-transcript-scroll]',
+                nextRow: '[data-composer-seat]',
+                px: round2(viewportComposerPx),
+                zoom,
+                atBottom,
+                viewportRect: packRect(viewport),
+                composerRect: packRect(composerRect),
+              },
+            });
+          }
           const lastVisible = visibleItems.length > 0
             ? visibleItems[visibleItems.length - 1]
             : (atBottom && items.length > 0 ? items[items.length - 1] : null);
           if (lastVisible !== null) {
             const horiz = Math.min(lastVisible.rect.right, composerRect.right) - Math.max(lastVisible.rect.left, composerRect.left);
             if (horiz > INTERSECTION_EPSILON) {
-              if (countSamples) state.composerPairSamples += 1;
               const paintedBottom = scrollClipsY ? Math.min(lastVisible.rect.bottom, viewport.bottom) : lastVisible.rect.bottom;
               const effectiveBottom = (atBottom && lastVisible === items[items.length - 1])
                 ? Math.max(paintedBottom, lastVisible.rect.bottom)
                 : paintedBottom;
-              const overlapPx = effectiveBottom - composerRect.top;
+              const overlapPx = effectiveBottom - composerTop;
               if (overlapPx > COMPOSER_EPSILON) {
                 found.push({
                   kind: 'composer-overlap',
@@ -250,7 +405,7 @@ const MONITOR = () => {
                     host,
                     index: lastVisible.index,
                     row: describe(lastVisible.element),
-                    nextRow: '[data-composer]',
+                    nextRow: '[data-composer-seat]',
                     px: round2(overlapPx),
                     zoom,
                     atBottom,
@@ -267,7 +422,7 @@ const MONITOR = () => {
             if (tailHoriz > INTERSECTION_EPSILON && (tailInView || atBottom)) {
               const paintedTailBottom = scrollClipsY ? Math.min(tailRect.bottom, viewport.bottom) : tailRect.bottom;
               const effectiveTailBottom = atBottom ? Math.max(paintedTailBottom, tailRect.bottom) : paintedTailBottom;
-              const tailComposerPx = effectiveTailBottom - composerRect.top;
+              const tailComposerPx = effectiveTailBottom - composerTop;
               if (tailComposerPx > COMPOSER_EPSILON) {
                 found.push({
                   kind: 'composer-overlap',
@@ -276,7 +431,7 @@ const MONITOR = () => {
                     host,
                     index: items.length > 0 ? items[items.length - 1].index : -1,
                     row: '[data-transcript-tail-slot]',
-                    nextRow: '[data-composer]',
+                    nextRow: '[data-composer-seat]',
                     px: round2(tailComposerPx),
                     zoom,
                     atBottom,
@@ -413,6 +568,8 @@ export function evaluateTimelineGeometry({
   composer = null,
   scrollClipsY = true,
   atBottom = true,
+  scrollTop = 0,
+  scrollHeight = null,
   requireNonEmpty = false,
   minVisibleRows = 0,
   expectedMarkers = [],
@@ -422,7 +579,8 @@ export function evaluateTimelineGeometry({
   const round2 = (v) => Number(v.toFixed(2));
   const sorted = [...rows].sort((a, b) => a.index - b.index);
   const violations = [];
-  const vp = viewport ?? { top: 0, bottom: Number.POSITIVE_INFINITY, left: 0, right: Number.POSITIVE_INFINITY };
+  const vp = viewport ?? { top: 0, bottom: Number.POSITIVE_INFINITY, left: 0, right: Number.POSITIVE_INFINITY, height: Number.POSITIVE_INFINITY };
+  const vpHeight = typeof vp.height === 'number' ? vp.height : vp.bottom - vp.top;
 
   for (let i = 0; i < sorted.length - 1; i += 1) {
     const cur = sorted[i];
@@ -466,8 +624,77 @@ export function evaluateTimelineGeometry({
     (item) => item.rect.height > EPSILON && item.rect.width > EPSILON
       && item.rect.bottom > vp.top + EPSILON && item.rect.top < vp.bottom - EPSILON,
   );
+  const hasVisibleTail = tailSlot !== null && tailSlot.height > EPSILON && tailSlot.width > EPSILON
+    && tailSlot.bottom > vp.top + EPSILON && tailSlot.top < vp.bottom - EPSILON;
+  const remainingBelow = scrollHeight !== null && Number.isFinite(vpHeight)
+    ? Math.max(0, scrollHeight - (scrollTop + vpHeight))
+    : 0;
+
+  if (Number.isFinite(vpHeight) && vpHeight > VIEWPORT_BLANK_GAP_PX) {
+    if (visibleRows.length === 0) {
+      if (!hasVisibleTail && (sorted.length > 0 || (scrollHeight !== null && scrollHeight > vpHeight + VIEWPORT_BLANK_GAP_PX))) {
+        violations.push({
+          kind: 'blank-gap',
+          edge: 'full',
+          px: round2(vpHeight),
+        });
+      }
+    } else {
+      const firstVisible = visibleRows[0];
+      const topVoid = firstVisible.rect.top - vp.top;
+      if (topVoid > VIEWPORT_BLANK_GAP_PX && (scrollTop > EPSILON || firstVisible.index > 0)) {
+        violations.push({
+          kind: 'blank-gap',
+          edge: 'top',
+          index: firstVisible.index,
+          px: round2(topVoid),
+        });
+      }
+      for (let i = 0; i < visibleRows.length - 1; i += 1) {
+        const cur = visibleRows[i];
+        const next = visibleRows[i + 1];
+        const gap = next.rect.top - cur.rect.bottom;
+        if (gap > VIEWPORT_BLANK_GAP_PX) {
+          violations.push({
+            kind: 'blank-gap',
+            edge: 'between',
+            index: cur.index,
+            nextIndex: next.index,
+            px: round2(gap),
+          });
+        }
+      }
+      if (remainingBelow > VIEWPORT_BLANK_GAP_PX) {
+        const lastVisible = visibleRows[visibleRows.length - 1];
+        const coveredBottom = hasVisibleTail
+          ? Math.max(lastVisible.rect.bottom, tailSlot.bottom)
+          : lastVisible.rect.bottom;
+        const bottomVoid = vp.bottom - coveredBottom;
+        if (bottomVoid > VIEWPORT_BLANK_GAP_PX) {
+          violations.push({
+            kind: 'blank-gap',
+            edge: 'bottom',
+            index: lastVisible.index,
+            px: round2(bottomVoid),
+          });
+        }
+      }
+    }
+  }
 
   if (composer && composer.height > EPSILON && composer.width > EPSILON) {
+    const composerHorizWithViewport = Math.min(vp.right, composer.right) - Math.max(vp.left, composer.left);
+    if (composerHorizWithViewport > INTERSECTION_EPSILON && Number.isFinite(vp.bottom)) {
+      const viewportOverlapPx = vp.bottom - composer.top;
+      if (viewportOverlapPx > COMPOSER_OVERLAP_TOLERANCE_PX) {
+        violations.push({
+          kind: 'composer-overlap',
+          row: '[data-transcript-scroll]',
+          px: round2(viewportOverlapPx),
+          atBottom,
+        });
+      }
+    }
     const lastVisible = visibleRows.length > 0
       ? visibleRows[visibleRows.length - 1]
       : (atBottom && sorted.length > 0 ? sorted[sorted.length - 1] : null);
@@ -636,7 +863,7 @@ export async function collectTimelineIntegrity(page, options = {}) {
       failures.push({ at: 'rest', ...violation });
     }
   }
-  for (const kind of ['overlap', 'escape', 'tail-overlap', 'composer-overlap']) {
+  for (const kind of ['overlap', 'escape', 'tail-overlap', 'composer-overlap', 'blank-gap']) {
     const worst = report.longest[kind];
     if (worst !== undefined && worst.frames > TIMELINE_MAX_TRANSIENT_FRAMES) {
       failures.push({ at: 'live', kind, ...worst });

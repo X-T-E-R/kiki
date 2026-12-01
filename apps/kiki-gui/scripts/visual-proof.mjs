@@ -515,6 +515,15 @@ async function selectSession(titleFragment) {
   if (narrow) await menu.waitFor({ state: 'visible', timeout: 10_000 });
   const row = page.locator('aside div.group', { hasText: titleFragment }).first();
   const rowButton = row.locator('button').first();
+  if ((await row.count()) === 0) {
+    // Fixture timestamps may fall past the 72h rolling cutoff into a folded
+    // group (e.g. "Older"); expand collapsed sidebar groups before waiting.
+    const foldedButtons = page.locator('aside [data-session-group-folded] button[data-session-group]');
+    const foldedCount = await foldedButtons.count();
+    for (let idx = 0; idx < foldedCount; idx += 1) {
+      await foldedButtons.nth(idx).click().catch(() => undefined);
+    }
+  }
   await row.waitFor({ timeout: 10_000 });
   const rowOnScreen = async () => {
     const box = await rowButton.boundingBox();

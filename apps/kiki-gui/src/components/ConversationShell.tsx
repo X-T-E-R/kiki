@@ -19,7 +19,8 @@
  *   settling — /s/:id still loading with no first-prompt hand-off: the seat
  *              stays mounted but invisible, so no wrong layout flashes before
  *              the transcript lands (dsh's rule)
- *   active   — composer docked at the bottom under a fixed 36px fade mask
+ *   active   — composer docked in normal flex flow below the transcript under
+ *              a subtle 20px scroll-edge feather
  *
  * An empty-but-loaded session is NOT a hero: it keeps the long-standing
  * in-transcript wordmark empty state with the composer docked (active).
@@ -117,12 +118,6 @@ interface ConversationShellContextValue {
 }
 
 const ConversationShellContext = createContext<ConversationShellContextValue | null>(null);
-export const ConversationSeatHeightContext = createContext<number>(0);
-
-/** Measured pixel height of the bottom-docked composer seat (0 in hero / outside shell). */
-export function useConversationSeatHeight(): number {
-  return useContext(ConversationSeatHeightContext);
-}
 
 /** Slot set with no targets — workspace chrome simply stays unportaled. */
 export const EMPTY_SLOTS: ConversationShellSlots = {
@@ -205,7 +200,7 @@ export function useRegisterSeat(seat: ConversationSeat): void {
  */
 function HeroGlow({ className }: { className?: string }) {
   // Stable filter id so multiple hero mounts do not collide in the DOM.
-  const glowFilterId = `kiki-hero-glow-${useId().replace(/:/g, '')}`;
+  const glowFilterId = `kiki-hero-glow-${useId().replaceAll(/:/g, '')}`;
   return (
     <svg className={className} viewBox="0 0 1051 468" fill="none" aria-hidden="true">
       <defs>
@@ -430,37 +425,8 @@ export function ConversationShell() {
   prevSessionIdRef.current = routeSessionId;
   const centerCovered = previewPresentation.maximized && preview !== null;
 
-  const middleRef = useRef<HTMLDivElement>(null);
-  const seatElementRef = useRef<HTMLDivElement>(null);
-  const [seatHeight, setSeatHeight] = useState(0);
-
-  useLayoutEffect(() => {
-    const middle = middleRef.current;
-    const seatEl = seatElementRef.current;
-    if (phase === 'hero' || seatEl === null) {
-      middle?.style.removeProperty('--kiki-seat-height');
-      setSeatHeight(0);
-      return;
-    }
-    const sync = () => {
-      const next = Math.ceil(seatEl.getBoundingClientRect().height);
-      if (next > 0) {
-        middle?.style.setProperty('--kiki-seat-height', `${next}px`);
-      } else {
-        middle?.style.removeProperty('--kiki-seat-height');
-      }
-      setSeatHeight((prev) => (prev === next ? prev : next));
-    };
-    sync();
-    if (typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(sync);
-    observer.observe(seatEl);
-    return () => { observer.disconnect(); };
-  }, [phase]);
-
   return (
     <ConversationShellContext.Provider value={contextValue}>
-      <ConversationSeatHeightContext.Provider value={seatHeight}>
       <div
         className="conversation-shell"
         data-phase={phase}
@@ -511,13 +477,13 @@ export function ConversationShell() {
             }}
           >
             <div ref={headerRef} className="conversation-header-slot" />
-            <div ref={middleRef} className="conversation-middle">
+            <div className="conversation-middle">
               {/* <main>: the route's primary content landmark (the burst
                   proof's mutation observer also binds here). */}
               <main className="conversation-body">
                 <MemoOutlet />
               </main>
-              <div ref={seatElementRef} className="conversation-seat" data-composer-seat="">
+              <div className="conversation-seat" data-composer-seat="">
                 {phase === 'hero' ? <HeroGlow className="hero-glow" /> : null}
                 <div ref={dockRef} className="conversation-dock-slot" />
                 <SeatFileDropContext.Provider value={seatFileDrop}>
@@ -548,7 +514,6 @@ export function ConversationShell() {
           <div ref={railRef} className="conversation-rail-slot" />
         </div>
       </div>
-      </ConversationSeatHeightContext.Provider>
     </ConversationShellContext.Provider>
   );
 }

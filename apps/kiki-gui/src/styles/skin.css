@@ -208,29 +208,6 @@
   -webkit-backdrop-filter: var(--kiki-surface-filter);
   backdrop-filter: var(--kiki-surface-filter);
 }
-/* The composer seat's fade band keeps scrolled text out from under the card.
- * Over a picture it covers only the reading column (where text scrolls), so
- * the sheet's canvas stays one layer edge to edge with no seam across it;
- * its side edges fade like the reading band's. */
-:root:is([data-kiki-bg='window'], [data-kiki-bg='main']) .conversation-shell[data-phase='active'] .conversation-seat,
-:root:is([data-kiki-bg='window'], [data-kiki-bg='main']) .conversation-shell[data-phase='settling'] .conversation-seat {
-  background: none;
-}
-:root:is([data-kiki-bg='window'], [data-kiki-bg='main']) .conversation-shell[data-phase='active'] .conversation-seat::before,
-:root:is([data-kiki-bg='window'], [data-kiki-bg='main']) .conversation-shell[data-phase='settling'] .conversation-seat::before {
-  content: '';
-  position: absolute;
-  inset: 0 auto auto 50%;
-  height: 36px;
-  z-index: -1;
-  width: calc(min(var(--kiki-chat-content-width, 760px), 100%) + 120px);
-  translate: -50% 0;
-  pointer-events: none;
-  background: linear-gradient(180deg, transparent 0px, var(--kiki-surface-paper) 36px);
-  -webkit-mask-image: linear-gradient(90deg, transparent, #000 64px, #000 calc(100% - 64px), transparent);
-  mask-image: linear-gradient(90deg, transparent, #000 64px, #000 calc(100% - 64px), transparent);
-}
-
 /* Composer and list chrome follow the panel wash over wallpaper. */
 :root:is([data-kiki-bg='window'], [data-kiki-bg='main']) .composer-card {
   background-color: var(--kiki-surface-panel);
@@ -305,10 +282,10 @@
   translate: -50% 0;
   pointer-events: none;
   background: var(--kiki-text-paper);
-  /* Soft sides; the bottom hands over to the composer seat's own fade. */
-  -webkit-mask-image: linear-gradient(90deg, transparent, #000 64px, #000 calc(100% - 64px), transparent), linear-gradient(180deg, #000 calc(100% - 36px), transparent);
+  /* Soft sides and a 20px bottom feather matching the transcript scroll edge. */
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 64px, #000 calc(100% - 64px), transparent), linear-gradient(180deg, #000 calc(100% - 20px), transparent);
   -webkit-mask-composite: source-in;
-  mask-image: linear-gradient(90deg, transparent, #000 64px, #000 calc(100% - 64px), transparent), linear-gradient(180deg, #000 calc(100% - 36px), transparent);
+  mask-image: linear-gradient(90deg, transparent, #000 64px, #000 calc(100% - 64px), transparent), linear-gradient(180deg, #000 calc(100% - 20px), transparent);
   mask-composite: intersect;
 }
 /* The composer card and the settings reading column. The session header is
@@ -623,9 +600,5 @@
   }
   :root[data-kiki-bg] [data-kiki-backdrop][data-scope='main'] {
     left: 0;
-  }
-  :root:is([data-kiki-bg='window'], [data-kiki-bg='main']) .conversation-shell[data-phase='active'] .conversation-seat::before,
-  :root:is([data-kiki-bg='window'], [data-kiki-bg='main']) .conversation-shell[data-phase='settling'] .conversation-seat::before {
-    display: none;
   }
 }

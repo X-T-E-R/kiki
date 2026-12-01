@@ -1446,9 +1446,10 @@ body[data-pane-resizing='true'] [data-terminal-panel] {
   min-height: 0;
 }
 
-/* Active: the outlet (transcript with its own stick-to-bottom scroller) fills
- * the middle; the seat docks below it. */
+/* Active: the outlet (transcript with its own scroll viewport) fills the
+ * available column height; the seat sits in normal flex flow directly below it. */
 .conversation-body {
+  position: relative;
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -1465,11 +1466,10 @@ body[data-pane-resizing='true'] [data-terminal-panel] {
 /* Toast anchor (Toasts.tsx): a zero-height line inset to the column's
  * gutters, so the stack rises from the conversation column's lower-right
  * corner and never reaches the rail beside it. Docked (active/settling), it
- * rides in the seat 8px above the composer card: the seat's 36px fade band is
- * its top padding, hence the -28px, and the tray lives inside the card, so an
- * open tray pushes the stack up with it instead of being covered. In the hero
- * the column's own bottom edge is the corner. Kept visible while a settling
- * seat is hidden, so a toast raised during a load still shows. */
+ * rises 8px above the top edge of the flex-flow seat, so an open tray or tall
+ * draft pushes the stack up with it instead of covering it. In the hero the
+ * column's own bottom edge is the corner. Kept visible while a settling seat
+ * is hidden, so a toast raised during a load still shows. */
 .toast-anchor {
   position: absolute;
   right: 16px;
@@ -1481,14 +1481,13 @@ body[data-pane-resizing='true'] [data-terminal-panel] {
   visibility: visible;
 }
 .conversation-seat > .toast-anchor {
-  bottom: calc(100% - 28px);
+  bottom: calc(100% + 8px);
 }
-/* The transcript's jump-to-latest pill sits in that same band (16px above
- * the transcript's bottom, which is 36px into the seat); while it shows, the
- * stack rises 8px clear of its 32px height so a narrow column never stacks
- * the two. */
+/* The transcript's jump-to-latest pill sits 12px above the transcript bottom
+ * edge (`bottom-3`, 32px tall); while it shows, the toast stack rises 8px
+ * clear above it so a narrow column never overlaps the two. */
 .conversation-middle:has([data-jump-to-latest]) > .conversation-seat > .toast-anchor {
-  bottom: calc(100% + 20px);
+  bottom: calc(100% + 52px);
 }
 
 /* The composer card: volume from a layered shadow and a faint ink ring, not a
@@ -1839,26 +1838,37 @@ input[data-add-search]:focus-visible {
   outline: none;
 }
 
-/* Active phase: the seat overlaps the transcript's bottom edge by a FIXED
- * 36px fade band (dsh's input mask — px stops, not %, so a growing draft only
- * widens the solid region and the fade never stretches). The 0px stop is
- * paper at zero alpha so the transcript fades into the page's own base.
- * Transcript content carries 60px of bottom clearance (24 + this 36) so the
- * last block always rests above the fade. */
+/* Active & settling phases: the seat sits in normal flex-none flow directly
+ * beneath `.conversation-body` on the shared paper/wallpaper ground — zero
+ * divider line, zero contrasting tray, and zero overlay occlusion. */
 .conversation-shell[data-phase='active'] .conversation-seat,
 .conversation-shell[data-phase='settling'] .conversation-seat {
-  position: absolute;
-  top: 100%;
-  right: 0;
-  left: 0;
   z-index: 7;
-  padding-top: 36px;
-  transform: translateY(-100%);
-  background: linear-gradient(
-    180deg,
-    color-mix(in srgb, var(--color-paper) 0%, transparent) 0px,
-    var(--color-paper) 36px
-  );
+  background: transparent;
+}
+
+/* Non-empty seated chrome (composer or dock) gets a 4px top cushion so the
+ * card's 1px ring never clips against the scroll pane, plus safe-area and IME
+ * bottom clearance in active phase. Empty seats on read-only/subagent routes
+ * collapse to 0px and consume no duplicate inset. */
+.conversation-shell[data-phase='active'] .conversation-seat:has(> :not(.toast-anchor):not(:empty)),
+.conversation-shell[data-phase='settling'] .conversation-seat:has(> :not(.toast-anchor):not(:empty)) {
+  padding-top: 4px;
+}
+
+.conversation-shell[data-phase='active'] .conversation-seat:has(> :not(.toast-anchor):not(:empty)) {
+  padding-bottom: max(var(--kiki-safe-bottom-inset), var(--kiki-ime-offset, 0px));
+}
+
+/* Calm 20px bottom-edge feather on the transcript scroll pane when a composer
+ * seat sits beneath it. Alpha masking preserves seamless continuity across
+ * light, dark, and translucent wallpaper surfaces without painting a band. */
+.conversation-shell:is([data-phase='active'], [data-phase='settling'])
+  .conversation-middle:has(> .conversation-seat > :not(.toast-anchor):not(:empty))
+  [data-transcript-scroll],
+div:has(> [data-mobile-composer-dock]) [data-transcript-scroll] {
+  -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 calc(100% - 20px), transparent 100%);
+  mask-image: linear-gradient(180deg, #000 0%, #000 calc(100% - 20px), transparent 100%);
 }
 
 /* Any open composer popover rises above the transcript's jump-to-latest pill
@@ -1871,12 +1881,6 @@ input[data-add-search]:focus-visible {
   [data-send-timing-menu]
 ) {
   z-index: 20;
-}
-
-/* Touch & notched displays (portrait phones, landscape phones, iPad): the seat
- * extends into the home-indicator strip without gating on max-width: 767px. */
-.conversation-shell[data-phase='active'] .conversation-seat {
-  padding-bottom: max(var(--kiki-safe-bottom-inset), var(--kiki-ime-offset, 0px));
 }
 
 /* Settling (cold /s/:id load, transcript still opening): keep the seat
