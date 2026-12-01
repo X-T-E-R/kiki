@@ -2954,7 +2954,15 @@ export function Sidebar({
       .map((session) => sessionStatusOf(session)));
   }, [multiSpaceSources, spaceScope, sessions, filters.archived, privateFilter]);
 
+  const listRef = useRef<HTMLDivElement>(null);
+  const foldAnchorRef = useRef<{ key: string; offset: number } | null>(null);
   const toggleGroupCollapsed = useCallback((key: string) => {
+    const list = listRef.current;
+    const header = list === null ? undefined : [...list.querySelectorAll<HTMLElement>('[data-session-group-block]')]
+      .find((node) => node.getAttribute('data-session-group-block') === key);
+    if (list !== null && header !== undefined) {
+      foldAnchorRef.current = { key, offset: header.getBoundingClientRect().top - list.getBoundingClientRect().top };
+    }
     setCollapsedGroups((current) => {
       const next = new Set(current);
       if (next.has(key)) next.delete(key);
@@ -2989,7 +2997,6 @@ export function Sidebar({
 
   // The list's scroll position is remembered with the folds: written after
   // scrolling settles, restored once each time the list mounts with rows.
-  const listRef = useRef<HTMLDivElement>(null);
   const scrollRestored = useRef(false);
   const scrollTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [listScrolled, setListScrolled] = useState(false);
@@ -3011,6 +3018,17 @@ export function Sidebar({
     scrollTopRef.current = 0;
     visibleAnchorRef.current = null;
   }, [search.active, scopeId]);
+  useLayoutEffect(() => {
+    const anchor = foldAnchorRef.current;
+    foldAnchorRef.current = null;
+    const list = listRef.current;
+    if (anchor === null || list === null) return;
+    const header = [...list.querySelectorAll<HTMLElement>('[data-session-group-block]')]
+      .find((node) => node.getAttribute('data-session-group-block') === anchor.key);
+    if (header === undefined) return;
+    const shift = header.getBoundingClientRect().top - list.getBoundingClientRect().top - anchor.offset;
+    if (shift !== 0) list.scrollTop += shift;
+  }, [collapsedGroups]);
 
   // Legacy host fallback tree (unused when server supports `sidebar_groups`).
   const sessionTree = useMemo(() => {
