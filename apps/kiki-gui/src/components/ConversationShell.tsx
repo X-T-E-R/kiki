@@ -200,7 +200,7 @@ export function useRegisterSeat(seat: ConversationSeat): void {
  */
 function HeroGlow({ className }: { className?: string }) {
   // Stable filter id so multiple hero mounts do not collide in the DOM.
-  const glowFilterId = `kiki-hero-glow-${useId().replaceAll(/:/g, '')}`;
+  const glowFilterId = `kiki-hero-glow-${useId().replace(/:/g, '')}`;
   return (
     <svg className={className} viewBox="0 0 1051 468" fill="none" aria-hidden="true">
       <defs>

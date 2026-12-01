@@ -588,10 +588,10 @@ function MobileChatWorkspaceBody({
                             if (typeof client.cancelTask !== 'function') return;
                             void client
                               .cancelTask(sessionId, taskId, ownerAgentId !== undefined ? { agent_id: ownerAgentId } : undefined)
-                              .catch((error: unknown) => {
+                              .catch((err: unknown) => {
                                 pushToast({
                                   tone: 'error',
-                                  text: error instanceof Error ? error.message : String(error),
+                                  text: err instanceof Error ? err.message : String(err),
                                 });
                               });
                           }}
