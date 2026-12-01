@@ -43,7 +43,7 @@ function turnOf(block: Block): string | undefined {
 export function blockFindText(block: Block, includeToolOutput = false): string {
   switch (block.kind) {
     case 'user': {
-      const typed = stripThreadRefContext(block.text);
+      const typed = stripThreadRefContext(block.text, block.presentation);
       const carry = parseSelectionCarryovers(typed);
       return carry.annotations.length > 0 || carry.quote !== null ? carry.body : typed;
     }

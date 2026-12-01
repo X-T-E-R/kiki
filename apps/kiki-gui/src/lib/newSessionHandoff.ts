@@ -18,6 +18,7 @@
  */
 
 import { stripThreadRefContext } from '@kiki/session-core/composer';
+import type { TextPresentation } from '@kiki/transcript';
 
 import { prefersReducedMotion } from './motion';
 
@@ -126,9 +127,10 @@ function clearHandoff(): void {
  * Navigate from /new into the created session with the hand-off motion.
  * `navigate` runs exactly once in every mode.
  */
-export function runNewSessionHandoff({ text, navigate }: {
+export function runNewSessionHandoff({ text, presentation, navigate }: {
   /** The first prompt as sent; empty or undefined skips the bubble flight. */
   readonly text?: string;
+  readonly presentation?: TextPresentation;
   readonly navigate: () => void;
 }): void {
   const mode = handoffMode();
@@ -144,7 +146,7 @@ export function runNewSessionHandoff({ text, navigate }: {
     return;
   }
 
-  const message = stripThreadRefContext(text ?? '').trim();
+  const message = stripThreadRefContext(text ?? '', presentation).trim();
   const source = message === '' ? null : document.querySelector<HTMLElement>('[data-composer]');
   source?.setAttribute(SOURCE_ATTR, '');
   root.setAttribute(HANDOFF_ATTR, 'morph');

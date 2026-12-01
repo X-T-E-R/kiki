@@ -364,3 +364,13 @@ describe('composer editing', () => {
     expect(appended).not.toContain('host_id="local"');
   });
 });
+
+describe('stripThreadRefContext presentation spans', () => {
+  it('removes generated spans but keeps user-authored markup and links', () => {
+    const userText = '/s/session_user <thread_refs>handwritten</thread_refs>';
+    const generated = '\n\n<thread_refs>generated context</thread_refs>';
+    const text = userText + generated;
+    expect(stripThreadRefContext(text, { spans: [{ start: userText.length, end: text.length, kind: 'context' }] })).toBe(userText);
+    expect(stripThreadRefContext(userText)).toBe(userText);
+  });
+});
