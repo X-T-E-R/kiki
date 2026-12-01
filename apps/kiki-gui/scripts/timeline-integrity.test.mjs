@@ -461,6 +461,41 @@ describe('timeline-integrity RSI-9 hardening', () => {
       monitorFn();
       const violations = globalThis.window.__kikiTimeline.scan();
       assert.deepEqual(violations, []);
+
+      // Subagent side pane ([data-agent-tab-workspace]) with BOTH an earlier inline
+      // [data-edit-editor] card AND a live docked [data-composer-seat] sibling:
+      // 1) clean flex seam (viewport 0..480, docked seat 480..600) passes;
+      // 2) overlapping viewport/row (viewport 0..540 > seat.top=480) is caught.
+      const subInlineCard = makeEl({ rect: makeRect(60, 80, 0, 520), matchesSet: new Set(['[data-composer-seat]']) });
+      const subInlineEditor = makeEl({ rect: makeRect(60, 80, 0, 520), matchesSet: new Set(['[data-edit-editor]']), children: [subInlineCard] });
+      const subRowRect = makeRect(220, 230, 0, 520);
+      const subRow = makeEl({ rect: subRowRect, attrs: { 'data-index': '0' }, matchesSet: new Set(['[data-transcript-virtual-item]']), children: [subInlineEditor] });
+      const subScrollRect = makeRect(0, 480, 0, 520);
+      const subScroll = makeEl({
+        rect: subScrollRect,
+        matchesSet: new Set(['[data-transcript-scroll]']),
+        children: [subRow],
+        scrollProps: { scrollTop: 0, scrollHeight: 480, clientHeight: 480 },
+      });
+      const subHost = makeEl({ rect: subScrollRect, attrs: { 'data-agent-workspace-target': 'child-docked' }, matchesSet: new Set(['[data-agent-workspace-target]']), children: [subScroll] });
+      const subDockedSeat = makeEl({ rect: makeRect(480, 120, 0, 520), matchesSet: new Set(['[data-composer-seat]']) });
+      makeEl({ rect: makeRect(0, 600, 0, 520), matchesSet: new Set(['[data-agent-tab-workspace]']), children: [subHost, subDockedSeat] });
+
+      globalThis.document.querySelectorAll = (sel) => (sel === '[data-transcript-scroll]' ? [subScroll] : []);
+      assert.deepEqual(globalThis.window.__kikiTimeline.scan(), []);
+
+      // Shift subScroll + subRow past subDockedSeat.top (480) to prove the docked seat is checked.
+      subScrollRect.height = 540;
+      subScrollRect.bottom = 540;
+      subScroll.clientHeight = 540;
+      subScroll.scrollHeight = 540;
+      subRowRect.height = 300;
+      subRowRect.bottom = 520;
+      const overlapViolations = globalThis.window.__kikiTimeline.scan();
+      assert.ok(
+        overlapViolations.some((v) => v.kind === 'composer-overlap' && v.host === 'child-docked'),
+        `expected composer-overlap on child-docked subagent pane, got ${JSON.stringify(overlapViolations)}`,
+      );
     } finally {
       globalThis.window = prevWindow;
       globalThis.document = prevDocument;

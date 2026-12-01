@@ -388,26 +388,48 @@ describe('attachTimelineViewport single DOM input bus', () => {
     expect(resizes2).toEqual([{ movedManually: false, clamped: true }]);
     expect(follow2).toBe(FOLLOWING);
 
-    // Same-frame flex-seat height flicker after composer growth (e.g. lazy editor
-    // swap): scrollTop drops 10px without RO firing or any user gesture -> clamped,
-    // while an actual upward wheel event within the same window still releases follow.
-    const t3 = makeScroller({ scrollHeight: 1465, clientHeight: 570, scrollTop: 895 });
+    // Gesture-less upward scroll (-40px, simulating native OS scrollbar click/drag
+    // with unchanged scrollHeight/clientHeight) 40ms after a resize/streaming pin
+    // MUST NOT be treated as clamped and MUST release follow immediately.
+    const t3 = makeScroller({ scrollHeight: 5834, clientHeight: 696, scrollTop: 5138 });
     let follow3: TimelineFollow = FOLLOWING;
     t3.viewport.subscribe((nav) => {
       follow3 = applyNavigationToFollow(follow3, nav, t3.viewport.contentScrollsUp);
     });
     t3.viewport.recordProgrammaticWrite('resize');
-    t3.setRawScrollTop(885);
+    t3.setRawScrollTop(5098);
     t3.scroll.dispatchEvent(new Event('scroll'));
-    expect(t3.events.at(-1)).toMatchObject({ source: 'scroll', clamped: true, distanceFromEnd: 10 });
-    expect(follow3).toBe(FOLLOWING);
-
-    t3.setRawScrollTop(895);
-    t3.viewport.recordProgrammaticWrite('resize');
-    t3.scroll.dispatchEvent(new WheelEvent('wheel', { deltaY: -10, bubbles: true }));
-    t3.setRawScrollTop(885);
-    t3.scroll.dispatchEvent(new Event('scroll'));
+    expect(t3.events.at(-1)).toMatchObject({ source: 'scroll', clamped: false, direction: 'up', distanceFromEnd: 40 });
     expect(follow3).toEqual({ mode: 'released', atEnd: true });
+    expect(t3.scroll.scrollTop).toBe(5098);
+
+    // Clicking the scrollbar hit zone while at bottom records scrollbar intent and
+    // releases follow immediately without waiting for pointermove.
+    const t4 = makeScroller({ scrollHeight: 4000, clientHeight: 600, scrollTop: 3400, clientWidth: 760 });
+    let follow4: TimelineFollow = FOLLOWING;
+    t4.viewport.subscribe((nav) => {
+      follow4 = applyNavigationToFollow(follow4, nav, t4.viewport.contentScrollsUp);
+    });
+    const down = new MouseEvent('pointerdown', { bubbles: true, clientY: 500 });
+    Object.defineProperty(down, 'offsetX', { value: 755 });
+    t4.scroll.dispatchEvent(down);
+    expect(follow4).toEqual({ mode: 'released', atEnd: true });
+    t4.scroll.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+
+    // Downward scrollTop movement observed during ResizeObserver MUST NOT set
+    // movedManually: true or detach follow.
+    const t5 = makeScroller({ scrollHeight: 4000, clientHeight: 600, scrollTop: 3300 });
+    let follow5: TimelineFollow = FOLLOWING;
+    const resizes5: { movedManually: boolean; clamped: boolean }[] = [];
+    t5.viewport.subscribeResize((r) => {
+      resizes5.push({ movedManually: r.movedManually, clamped: r.clamped });
+      if (r.movedManually) follow5 = transitionTimelineFollow(follow5, { type: 'navigated' });
+    });
+    t5.setClientHeight(500);
+    t5.setRawScrollTop(3450);
+    for (const cb of observers) cb();
+    expect(resizes5).toEqual([{ movedManually: false, clamped: false }]);
+    expect(follow5).toBe(FOLLOWING);
   });
 
   it('keeps detached near-end TA-F01 prose anchor intact when image arrives right after wheel-up', () => {

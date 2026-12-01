@@ -136,10 +136,12 @@ const MONITOR = () => {
     }
     const pane = scroll.closest('[data-agent-tab-workspace], [data-preview-tabpanel]');
     if (pane !== null) {
-      const seat = pane.querySelector('[data-composer-seat], [data-mobile-composer-dock]');
-      return seat !== null && !scroll.contains(seat) && seat.closest('[data-edit-editor]') === null && isElementVisible(seat)
-        ? seat
-        : null;
+      for (const candidate of pane.querySelectorAll('[data-composer-seat], [data-mobile-composer-dock]')) {
+        if (!scroll.contains(candidate) && candidate.closest('[data-edit-editor]') === null && isElementVisible(candidate)) {
+          return candidate;
+        }
+      }
+      return null;
     }
     let parent = scroll.parentElement;
     for (let depth = 0; parent !== null && depth < 4; depth += 1, parent = parent.parentElement) {

@@ -690,7 +690,7 @@ function AgentTabWorkspace({
           showBreadcrumb={false}
         />
       </div>
-      <div ref={setDockSlot} className="shrink-0" />
+      <div ref={setDockSlot} data-composer-seat="" className="shrink-0" />
     </div>
   );
 }

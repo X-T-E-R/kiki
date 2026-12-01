@@ -6158,7 +6158,7 @@ export const Transcript = memo(function Transcript({
     const failure = t('locate.failedLoad');
     setReadingRestoreFailed(failure);
     throw new Error(failure);
-  }, [nextFrame, resolveAnchorRow, state.transcriptResetVersion, t, virtualizer, readSeekStructure, controller, agentId, landAtEnd, initialScrollDoneRef, clearOlderIntent, abortOlderRequest, releaseFollow, captureProseAnchor, holdProgrammaticScroll, syncContentHeight, scrollToOffset, scrollOps]);
+  }, [nextFrame, resolveAnchorRow, state.transcriptResetVersion, t, virtualizer, readSeekStructure, controller, agentId, isFollowingBottom, landAtEnd, initialScrollDoneRef, clearOlderIntent, abortOlderRequest, releaseFollow, captureProseAnchor, holdProgrammaticScroll, syncContentHeight, scrollToOffset, scrollOps]);
   const reading = useNavSnapshotAdapter<TimelineReadingSnapshot>(readingKey, {
     // Reading a place back only makes sense once this transcript has rows: a
     // not-yet-loaded timeline would page history for an anchor it cannot see.

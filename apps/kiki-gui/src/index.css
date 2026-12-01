@@ -1484,10 +1484,15 @@ body[data-pane-resizing='true'] [data-terminal-panel] {
   bottom: calc(100% + 8px);
 }
 /* The transcript's jump-to-latest pill sits 12px above the transcript bottom
- * edge (`bottom-3`, 32px tall); while it shows, the toast stack rises 8px
- * clear above it so a narrow column never overlaps the two. */
+ * edge (`bottom-3`, 32px tall, or 44px on coarse pointers); while it shows, the
+ * toast stack rises 8px clear above it so a narrow column never overlaps it. */
 .conversation-middle:has([data-jump-to-latest]) > .conversation-seat > .toast-anchor {
   bottom: calc(100% + 52px);
+}
+@media (pointer: coarse) {
+  .conversation-middle:has([data-jump-to-latest]) > .conversation-seat > .toast-anchor {
+    bottom: calc(100% + 64px);
+  }
 }
 
 /* The composer card: volume from a layered shadow and a faint ink ring, not a
@@ -1802,7 +1807,13 @@ button.context-image:hover {
 
 .composer-input {
   width: 100%;
+  min-height: 28px;
   container-type: inline-size;
+}
+@media (pointer: coarse) {
+  .composer-input {
+    min-height: 30px;
+  }
 }
 .composer-input:has([aria-disabled='true']) {
   opacity: 0.6;
@@ -1866,6 +1877,7 @@ input[data-add-search]:focus-visible {
 .conversation-shell:is([data-phase='active'], [data-phase='settling'])
   .conversation-middle:has(> .conversation-seat > :not(.toast-anchor):not(:empty))
   [data-transcript-scroll],
+[data-agent-tab-workspace]:has(> [data-composer-seat]:not(:empty)) [data-transcript-scroll],
 div:has(> [data-mobile-composer-dock]) [data-transcript-scroll] {
   -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 calc(100% - 20px), transparent 100%);
   mask-image: linear-gradient(180deg, #000 0%, #000 calc(100% - 20px), transparent 100%);
