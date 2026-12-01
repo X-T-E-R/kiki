@@ -2,8 +2,9 @@ import { randomBytes } from 'node:crypto';
 import { sliceUtf16 } from '#/_base/text/utf16';
 import { createControlledPromise } from '@antfu/utils';
 import { join } from 'pathe';
+import type { ServiceIdentifier } from '#/_base/di/instantiation';
 import { LifecycleScope } from '#/app/scopes';
-import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
+import { ScopeActivation, registerScopedService, type IAgentScopeHandle } from '#/_base/di/scope';
 
 import type { ContentPart } from '#/kosong/contract/message';
 
@@ -39,6 +40,10 @@ import { MessageStepRequest, type StepRequestAdmission } from '#/agent/loop/step
 import { IAgentProfileService, type ProfileBindingSnapshot } from '#/agent/profile/profile';
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { IAgentLifecycleService } from '#/session/agentLifecycle/agentLifecycle';
+import {
+  AUTONOMOUS_RECEIPT_POLICY_LABEL,
+  isBranchReceiptOwner,
+} from '#/session/subagent/autonomousReceipt';
 import { IAgentStateService } from '#/agent/state/agentState';
 import { goalKey } from '#/agent/goal/goalOps';
 import { ITaskService, type ITaskHandle, TERMINAL_TASK_STATES } from '#/app/task/task';
@@ -84,6 +89,7 @@ import {
 import { resolveAgentTaskConfig } from './configSection';
 import { readCommittedAgentRunOutcomes } from './agentOutcome';
 import { AgentTaskPersistence } from './persist';
+import { inspectLiveChildWakeState } from './childWakeState';
 import { runningSubagentStatus } from './runningSubagentStatus';
 import { COLLABORATION_TASK_NAME_LABEL } from '#/session/agentCollaboration/registry';
 import {
@@ -104,6 +110,8 @@ interface ForegroundRelease {
   readonly promise: Promise<ForegroundTaskReleaseReason>;
   resolve(reason: ForegroundTaskReleaseReason): void;
 }
+
+type AgentContinuationKind = 'agent_send' | 'managed_task' | 'autonomous' | 'running_local';
 
 type AgentTaskNotification = Record<string, unknown> & {
   readonly id: string;
@@ -313,6 +321,7 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
   private outputCacheTrim: Promise<void> | undefined;
   private outputCacheTrimPending = false;
   private readonly buildingNotificationKeys = new Set<string>();
+  private readonly inFlightWakeNotifications = new Set<{ readonly taskId: string; readonly generation: number }>();
   private notificationUndoGeneration = 0;
   private readonly pendingNotificationRequests = new Map<string, TaskNotificationStepRequest>();
   private readonly pendingWaitDeliveries = new Map<string, {
@@ -1079,6 +1088,21 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
       this.list(true).some(info => info.lifetime !== 'service' && !this.hasPausedExecution(info));
   }
 
+  hasPendingWakeNotification(): boolean {
+    if (this.restoreDisposed || this.exitSuppressionArmed) return false;
+    if ((this.sessionMetadata?.isArchived?.() ?? this.sessionMetadata?.snapshot().archived) === true) return false;
+    for (const token of this.inFlightWakeNotifications) {
+      if (token.generation !== this.notificationUndoGeneration) continue;
+      if (this.deliveredNotificationKeys.has(token.taskId) || this.isTerminalNotificationSuppressed(token.taskId)) continue;
+      const info = this.getTask(token.taskId);
+      if (info !== undefined && this.notificationAdmission(info) === 'activeOrNewTurn') return true;
+    }
+    for (const request of this.pendingNotificationRequests.values()) {
+      if (!request.aborted && request.admission === 'activeOrNewTurn') return true;
+    }
+    return false;
+  }
+
   hasUnfinishedWork(includeRestoration = true): boolean {
     if (includeRestoration && this.restorePending && !this.restoreExhausted) return true;
     const notificationsEnabled = (this.sessionMetadata?.isArchived?.() ?? this.sessionMetadata?.snapshot().archived) !== true;
@@ -1113,6 +1137,7 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
   private async reconcileNotificationDeliveryAfterUndo(): Promise<void> {
     this.notificationUndoGeneration += 1;
     this.buildingNotificationKeys.clear();
+    this.inFlightWakeNotifications.clear();
     this.fireWorkChange();
     const restoredKeys = new Set(this.states.get(taskNotificationDeliveryKey).map(taskIdFromNotificationKey));
     for (const [key, request] of this.pendingNotificationRequests) {
@@ -2427,66 +2452,75 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
   private async notifyAgentTask(info: AgentTaskInfo): Promise<void> {
     if ((this.sessionMetadata?.isArchived?.() ?? this.sessionMetadata?.snapshot().archived) === true) return;
     const generation = this.notificationUndoGeneration;
-    const context = await this.buildAgentTaskNotificationContext(info);
-    if (generation !== this.notificationUndoGeneration || context === undefined) return;
-    let externalMain: boolean;
-    try { externalMain = await this.isExternalClientMain(); }
-    catch (error) { this.scheduledNotificationKeys.delete(notificationKey(context.origin)); throw error; }
-    if (generation !== this.notificationUndoGeneration) return;
-    const key = notificationKey(context.origin);
-    if (this.deliveredNotificationKeys.has(key) || this.isTerminalNotificationSuppressed(info.taskId)) {
-      this.scheduledNotificationKeys.delete(key);
-      return;
-    }
-    if (externalMain) {
-      this.markDeliveredNotification(context.origin);
-      this.fireNotificationHook(context.notification);
-      return;
-    }
-    const request = new TaskNotificationStepRequest(
-      {
-        role: 'user',
-        content: [...context.content],
-        toolCalls: [],
-        origin: context.origin,
-      },
-      () => this.fireNotificationHook(context.notification),
-      context.renderContent,
-      () => this.notificationAdmission(info),
-      context.verifiedTerminalReceipt,
-    );
-    this.pendingNotificationRequests.set(key, request);
-    this.fireWorkChange();
+    const wakeToken = this.notificationAdmission(info) === 'activeOrNewTurn'
+      ? { taskId: info.taskId, generation }
+      : undefined;
+    if (wakeToken !== undefined) this.inFlightWakeNotifications.add(wakeToken);
     try {
-      const receipt = this.loop.enqueue(request);
-      void receipt.assigned
-        .then(async ({ turn, step }) => {
-          await step.result;
-          if (!request.aborted) return;
-          const result = await (turn.durableResult ?? turn.result).catch(() => undefined);
-          if (generation !== this.notificationUndoGeneration || this.pendingNotificationRequests.get(key) !== request) return;
-          this.clearPendingNotification(key, request);
-          if (
-            (result?.type === 'completed' ||
-              result?.type === 'cancelled' ||
-              (result?.type === 'failed' && result.steps > 0)) &&
-            !this.restoreDisposed &&
-            !this.exitSuppressionArmed &&
-            !this.deliveredNotificationKeys.has(key) &&
-            !this.waitConsumingKeys.has(key)
-          ) {
-            await this.notifyAgentTask(info);
-          }
-        })
-        .catch((error) => {
-          this.clearPendingNotification(key, request);
-          if (!this.restoreDisposed && !this.exitSuppressionArmed) {
-            this.log.error('task notification admission failed', { taskId: info.taskId, error });
-          }
-        });
-    } catch (error) {
-      this.clearPendingNotification(key, request);
-      throw error;
+      const context = await this.buildAgentTaskNotificationContext(info);
+      if (generation !== this.notificationUndoGeneration || context === undefined) return;
+      let externalMain: boolean;
+      try { externalMain = await this.isExternalClientMain(); }
+      catch (error) { this.scheduledNotificationKeys.delete(notificationKey(context.origin)); throw error; }
+      if (generation !== this.notificationUndoGeneration) return;
+      const key = notificationKey(context.origin);
+      if (this.deliveredNotificationKeys.has(key) || this.isTerminalNotificationSuppressed(info.taskId)) {
+        this.scheduledNotificationKeys.delete(key);
+        return;
+      }
+      if (externalMain) {
+        context.renderContent({});
+        this.markDeliveredNotification(context.origin);
+        this.fireNotificationHook(context.notification);
+        return;
+      }
+      const request = new TaskNotificationStepRequest(
+        {
+          role: 'user',
+          content: [...context.content],
+          toolCalls: [],
+          origin: context.origin,
+        },
+        () => this.fireNotificationHook(context.notification),
+        context.renderContent,
+        () => this.notificationAdmission(info),
+        context.verifiedTerminalReceipt,
+      );
+      this.pendingNotificationRequests.set(key, request);
+      this.fireWorkChange();
+      try {
+        const receipt = this.loop.enqueue(request);
+        void receipt.assigned
+          .then(async ({ turn, step }) => {
+            await step.result;
+            if (!request.aborted) return;
+            const result = await (turn.durableResult ?? turn.result).catch(() => undefined);
+            if (generation !== this.notificationUndoGeneration || this.pendingNotificationRequests.get(key) !== request) return;
+            this.clearPendingNotification(key, request);
+            if (
+              (result?.type === 'completed' ||
+                result?.type === 'cancelled' ||
+                (result?.type === 'failed' && result.steps > 0)) &&
+              !this.restoreDisposed &&
+              !this.exitSuppressionArmed &&
+              !this.deliveredNotificationKeys.has(key) &&
+              !this.waitConsumingKeys.has(key)
+            ) {
+              await this.notifyAgentTask(info);
+            }
+          })
+          .catch((error) => {
+            this.clearPendingNotification(key, request);
+            if (!this.restoreDisposed && !this.exitSuppressionArmed) {
+              this.log.error('task notification admission failed', { taskId: info.taskId, error });
+            }
+          });
+      } catch (error) {
+        this.clearPendingNotification(key, request);
+        throw error;
+      }
+    } finally {
+      if (wakeToken !== undefined) this.inFlightWakeNotifications.delete(wakeToken);
     }
   }
 
@@ -2665,8 +2699,11 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
       if (this.deliveredNotificationKeys.has(key)) return undefined;
       if (this.hasDeliveredNotification(key)) return undefined;
       this.scheduledNotificationKeys.add(key);
-      const notification = buildAgentTaskNotification(info, output);
+      let latestNotification = buildAgentTaskNotification(info, output, this.childContinuationKind(info));
       const renderContent = (delivery: object): readonly ContentPart[] => {
+        const continuation = this.childContinuationKind(info);
+        const notification = buildAgentTaskNotification(info, output, continuation);
+        latestNotification = notification;
         const snapshot = budgetNotificationPreview(info, output, delivery, this.pendingNotificationRequests.size);
         const name = info.kind === 'agent'
           ? info.collaborationTaskName ?? (info.agentId === undefined ? undefined
@@ -2675,7 +2712,7 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
               : this.sessionMetadata?.snapshot().agents?.[info.agentId])?.labels?.[COLLABORATION_TASK_NAME_LABEL])
           : undefined;
         const remainingSubagents = info.kind === 'agent'
-          ? runningSubagentStatus(this, this.lifecycle, this.scopeContext.agentId, info.agentId, undefined, info.taskId)
+          ? runningSubagentStatus(this, this.lifecycle, this.scopeContext.agentId, info.agentId, undefined, info.taskId, name)
           : undefined;
         return [{
           type: 'text',
@@ -2686,20 +2723,51 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
             children: [
               ...(name === undefined ? [] : [`Name: ${escapeXmlTags(name)}`]),
               ...(agentTaskNotificationChildren(info, snapshot) ?? []),
-              ...agentRecoveryGuidance(info),
+              ...agentRecoveryGuidance(info, continuation),
               ...(remainingSubagents === undefined ? [] : [remainingSubagents]),
             ],
           }),
         }];
       };
-      return { content: renderContent({}), renderContent, origin, notification,
-        verifiedTerminalReceipt: TERMINAL_STATUSES.has(info.status) && info.receiptVerification === 'verified' };
+      return {
+        content: renderContent({}),
+        renderContent,
+        origin,
+        get notification() { return latestNotification; },
+        verifiedTerminalReceipt: TERMINAL_STATUSES.has(info.status) && info.receiptVerification === 'verified',
+      };
     } finally {
       if (generation === this.notificationUndoGeneration) {
         this.buildingNotificationKeys.delete(key);
         this.fireWorkChange();
       }
     }
+  }
+
+  private childContinuationKind(info: AgentTaskInfo): AgentContinuationKind | undefined {
+    if (info.kind !== 'agent') return undefined;
+    if (info.continued === true) return 'agent_send';
+    if (info.status === 'completed' || info.agentId === undefined || info.agentId === info.taskId) return undefined;
+    if (this.list(true).some((task) => task.kind === 'agent' && task.agentId === info.agentId && task.taskId !== info.taskId)) {
+      return 'managed_task';
+    }
+    const child = this.lifecycle.get(info.agentId);
+    if (child === undefined) return undefined;
+    const childScope = optionalFromHandle(child, IAgentScopeContext);
+    if (childScope?.parentAgentId !== undefined && childScope.parentAgentId !== this.scopeContext.agentId) {
+      return undefined;
+    }
+    const wake = inspectLiveChildWakeState(child);
+    if (wake.persistenceFailed || wake.stoppingOrUnavailable) return undefined;
+    const meta = this.sessionMetadata?.peekAgent !== undefined
+      ? this.sessionMetadata.peekAgent(info.agentId)
+      : this.sessionMetadata?.snapshot().agents?.[info.agentId];
+    const branch = isBranchReceiptOwner(meta);
+    const localOnly = !branch && meta?.labels?.[AUTONOMOUS_RECEIPT_POLICY_LABEL] === 'local';
+    if (wake.running || wake.pendingWake) {
+      return localOnly ? 'running_local' : 'autonomous';
+    }
+    return undefined;
   }
 
   private async notificationOutputSnapshot(
@@ -3044,7 +3112,15 @@ function taskOriginFromMessage(message: unknown): TaskNotificationOrigin | undef
   return isTaskOrigin(origin) ? origin : undefined;
 }
 
-function buildAgentTaskNotificationBody(info: AgentTaskInfo): string {
+function optionalFromHandle<T>(handle: IAgentScopeHandle, id: ServiceIdentifier<T>): T | undefined {
+  try {
+    return handle.accessor.get(id);
+  } catch {
+    return undefined;
+  }
+}
+
+function buildAgentTaskNotificationBody(info: AgentTaskInfo, continuation?: AgentContinuationKind): string {
   const baseLine =
     info.status === 'timed_out'
       ? `${info.description} timed out.`
@@ -3054,7 +3130,18 @@ function buildAgentTaskNotificationBody(info: AgentTaskInfo): string {
           ? `${info.description} ${info.status === 'killed' ? 'was stopped' : info.status}. Reason: ${info.stopReason}`
           : `${info.description} ${info.status}.`;
 
-  if (info.kind === 'agent' && info.continued === true) return `${baseLine} The child is continuing after AgentSend; no additional resume is needed.`;
+  if (info.kind === 'agent' && continuation === 'agent_send') {
+    return `${baseLine} The child is continuing after AgentSend; no additional resume is needed.`;
+  }
+  if (info.kind === 'agent' && continuation === 'managed_task') {
+    return `${baseLine} The child is already running in another tracked task; wait for that task's notification rather than resuming it.`;
+  }
+  if (info.kind === 'agent' && continuation === 'autonomous') {
+    return `${baseLine} The child has already continued running autonomously (for example from a queued task notification, prompt, or message); wait for its autonomous receipt rather than resuming it.`;
+  }
+  if (info.kind === 'agent' && continuation === 'running_local') {
+    return `${baseLine} The child is currently running a local turn and cannot be resumed concurrently.`;
+  }
   if (info.kind === 'process') {
     const elapsed = info.endedAt === null ? 'unknown' : String(Math.max(0, info.endedAt - info.startedAt));
     return `${baseLine} Exit code: ${info.exitCode ?? 'unavailable'}. Duration: ${elapsed} ms.`;
@@ -3062,8 +3149,23 @@ function buildAgentTaskNotificationBody(info: AgentTaskInfo): string {
   return baseLine;
 }
 
-function agentRecoveryGuidance(info: AgentTaskInfo): string[] {
+function agentRecoveryGuidance(
+  info: AgentTaskInfo,
+  continuation: AgentContinuationKind | undefined = info.kind === 'agent' && info.continued === true ? 'agent_send' : undefined,
+): string[] {
   if (info.kind !== 'agent' || info.status === 'completed') return [];
+  if (continuation === 'agent_send') {
+    return ['The child is already continuing after AgentSend. Do not resume it with AgentRun; use AgentSend if intervention is needed, and wait for its next completion receipt.'];
+  }
+  if (continuation === 'managed_task') {
+    return ['The child is already running in another tracked task. Do not resume it with AgentRun; check TaskList or AgentList for live status, use AgentSend if intervention is needed, and wait for that task\'s completion notification.'];
+  }
+  if (continuation === 'autonomous') {
+    return ['The child is already running an autonomous continuation turn (woken by a queued task notification, prompt, or message). Do not resume it with AgentRun; use AgentSend if intervention is needed, check AgentList for live status (active TaskList only tracks parent-launched tasks), and wait for its autonomous completion receipt.'];
+  }
+  if (continuation === 'running_local') {
+    return ['The child is currently running a local turn and cannot be resumed concurrently with AgentRun. Check AgentList for live status, or use AgentSend if intervention is needed.'];
+  }
   if (info.status === 'killed') return ['The execution was stopped. Do not resume automatically; first confirm that continuation is still authorized.'];
   const agentId = info.agentId;
   if (agentId === undefined || agentId === info.taskId) return [];
@@ -3077,8 +3179,22 @@ function agentRecoveryGuidance(info: AgentTaskInfo): string[] {
 function buildAgentTaskNotification(
   info: AgentTaskInfo,
   output: AgentTaskOutputSnapshot,
+  continuation: AgentContinuationKind | undefined = info.kind === 'agent' && info.continued === true ? 'agent_send' : undefined,
 ): AgentTaskNotification {
   const question = questionNotificationText(info, output);
+  const title = question?.title ?? (
+    info.kind === 'agent' && continuation === 'agent_send'
+      ? (info.status === 'completed'
+        ? 'Agent phase completed; child continuing after AgentSend'
+        : `Background agent ${info.status}; child continuing after AgentSend`)
+      : info.kind === 'agent' && continuation === 'managed_task'
+        ? `Background agent ${info.status}; child running in another task`
+        : info.kind === 'agent' && continuation === 'autonomous'
+          ? `Background agent ${info.status}; child continuing autonomously`
+          : info.kind === 'agent' && continuation === 'running_local'
+            ? `Background agent ${info.status}; child currently running`
+            : `Background ${info.kind} ${info.status}`
+  );
   return {
     id: taskNotificationId(info.taskId, info.status),
     category: 'task',
@@ -3086,10 +3202,9 @@ function buildAgentTaskNotification(
     source_kind: 'background_task',
     source_id: info.taskId,
     agent_id: info.kind === 'agent' ? info.agentId : undefined,
-    title: question?.title ?? (info.kind === 'agent' && info.continued === true
-      ? 'Agent phase completed; child continuing after AgentSend' : `Background ${info.kind} ${info.status}`),
+    title,
     severity: info.status === 'completed' ? 'info' : 'warning',
-    body: question?.body ?? buildAgentTaskNotificationBody(info),
+    body: question?.body ?? buildAgentTaskNotificationBody(info, continuation),
     children: agentTaskNotificationChildren(info, output),
   };
 }

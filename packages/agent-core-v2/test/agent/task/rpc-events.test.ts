@@ -11,6 +11,12 @@ import {
   type AgentTaskInfo,
   IAgentTaskService,
 } from '#/agent/task/task';
+import { runningSubagentStatus } from '#/agent/task/runningSubagentStatus';
+import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
+import { IAgentExecutionService } from '#/agent/execution/execution';
+import { IAgentStateService } from '#/agent/state/agentState';
+import { autonomousReceiptsKey } from '#/session/subagent/autonomousReceiptOps';
+import type { IAgentScopeHandle } from '#/_base/di/scope';
 import { TaskStopTool } from '#/agent/tools/task/task-stop/taskStopTool';
 import {
   SubagentTask,
@@ -1445,6 +1451,42 @@ describe('AgentTaskService — agent recovery notification bodies', () => {
     expect(text).not.toContain('AgentRun({ resume: "agent-8" })');
   }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
 
+  it.each(['failed', 'timed_out'] as const)(
+    'does not emit AgentRun resume instructions when a %s agent task has continued=true',
+    async (status) => {
+      const { agent, ctx, manager } = createAgentTaskService();
+      const taskId = manager.allocateTaskId!('agent');
+      await manager.recordCompletedTask(
+        {
+          kind: 'agent',
+          taskId,
+          agentId: 'agent-continued',
+          description: 'review patch',
+          status,
+          stopReason: status === 'failed' ? 'transient provider error' : undefined,
+          continued: true,
+          detached: true,
+          startedAt: 1,
+          endedAt: 2,
+        },
+        'partial output before AgentSend continuation',
+      );
+
+      await vi.waitFor(() => {
+        expect(notifiedCount(ctx)).toBe(1);
+      });
+      await drainNotifications(ctx);
+      const text = notificationMessageFor(agent, taskId).content[0]!.text;
+      expect(text).toContain(`type="task.${status}"`);
+      expect(text).toContain(`Background agent ${status}; child continuing after AgentSend`);
+      expect(text).not.toContain('Agent phase completed');
+      expect(text).not.toContain('AgentRun({ resume:');
+      expect(text).not.toContain('AgentRun(');
+      expect(text).toContain('AgentSend');
+    },
+    PARALLEL_WORKER_CONTENTION_TIMEOUT_MS,
+  );
+
   it('process task body never mentions resume', async () => {
     const { agent, ctx, manager } = createAgentTaskService();
     const taskId = registerProcess(manager, immediateProcess(1), 'false', 'shell');
@@ -1496,4 +1538,69 @@ describe('AgentTaskService — agent recovery notification bodies', () => {
       await cleanupSessionDir(sessionDir, fixture);
     }
   }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
+
+  it('keeps autonomously continuing and pre-wake children visible in runningSubagentStatus', () => {
+    const activeTasks: AgentTaskInfo[] = [{
+      taskId: 'agent-finisht1',
+      kind: 'agent',
+      agentId: 'child-reused',
+      description: 'reused worker',
+      status: 'running',
+      startedAt: 1,
+      endedAt: null,
+      detached: true,
+    }];
+    const autonomousHandle: IAgentScopeHandle = {
+      kind: 'agent',
+      id: 'child-reused',
+      accessor: {
+        get: (token) => {
+          if (token === IAgentScopeContext) return { agentId: 'child-reused', parentAgentId: 'main' } as never;
+          if (token === IAgentExecutionService) return { status: () => ({ state: 'running' }) } as never;
+          if (token === IAgentLoopService) return { status: () => ({ persistenceFailure: undefined }) } as never;
+          if (token === IAgentStateService) {
+            return {
+              has: (key: unknown) => key === autonomousReceiptsKey,
+              get: () => ({ active: { turnId: 1, startedAt: 10, summary: '' }, pending: {} }),
+            } as never;
+          }
+          return undefined as never;
+        },
+      },
+      dispose: () => {},
+    };
+    expect(runningSubagentStatus(
+      { list: () => [activeTasks[0]!] },
+      { list: () => [autonomousHandle] },
+      'main',
+      'child-reused',
+      'en',
+      'agent-finisht1',
+      'reused_worker',
+    )).toBe('1 subagent still running: reused_worker');
+
+    const preWakeHandle: IAgentScopeHandle = {
+      kind: 'agent',
+      id: 'child-reused',
+      accessor: {
+        get: (token) => {
+          if (token === IAgentScopeContext) return { agentId: 'child-reused', parentAgentId: 'main' } as never;
+          if (token === IAgentExecutionService) return { status: () => ({ state: 'idle' }) } as never;
+          if (token === IAgentLoopService) return { status: () => ({ state: 'idle', persistenceFailure: undefined }) } as never;
+          if (token === IAgentTaskService) return { hasPendingWakeNotification: () => true } as never;
+          return undefined as never;
+        },
+      },
+      dispose: () => {},
+    };
+    expect(runningSubagentStatus(
+      { list: () => [activeTasks[0]!] },
+      { list: () => [preWakeHandle] },
+      'main',
+      'child-reused',
+      'en',
+      'agent-finisht1',
+      'reused_worker',
+    )).toBe('1 subagent still running: reused_worker');
+  });
 });

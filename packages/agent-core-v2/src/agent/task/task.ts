@@ -135,6 +135,7 @@ export interface IAgentTaskService {
   count?(activeOnly?: boolean): number;
   hasUnfinishedWork(includeRestoration?: boolean): boolean;
   hasWorkPreventingPausedExit?(): boolean;
+  hasPendingWakeNotification?(): boolean;
   checkpointExecutionWait(taskId: string): Promise<void>;
   restoreExecutionWait(taskId: string): Promise<void>;
   persistOutput(taskId: string): void;

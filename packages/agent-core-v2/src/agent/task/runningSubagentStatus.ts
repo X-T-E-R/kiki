@@ -1,7 +1,7 @@
 import { IAgentExecutionService } from '#/agent/execution/execution';
-import { IAgentLoopService } from '#/agent/loop/loop';
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import type { IAgentTaskService } from '#/agent/task/task';
+import { inspectLiveChildWakeState } from '#/agent/task/childWakeState';
 import { escapeXmlTags } from '#/_base/utils/xml-escape';
 import type { IAgentLifecycleService } from '#/session/agentLifecycle/agentLifecycle';
 
@@ -30,6 +30,7 @@ export function runningSubagentStatus(
   excludedAgentId?: string,
   locale: Locale = environmentLocale(),
   excludedTaskId?: string,
+  excludedAgentName?: string,
 ): string | undefined {
   const running = new Map<string, string>();
   for (const task of tasks.list(true)) {
@@ -38,12 +39,26 @@ export function runningSubagentStatus(
     running.set(task.agentId, task.collaborationTaskName ?? task.agentId);
   }
   for (const handle of lifecycle.list()) {
-    if (handle.id === excludedAgentId && (excludedTaskId === undefined || !running.has(handle.id))) continue;
     if (handle.accessor.get(IAgentScopeContext).parentAgentId !== parentAgentId) continue;
+    if (handle.id === excludedAgentId && excludedTaskId === undefined) continue;
+    const wake = inspectLiveChildWakeState(handle);
+    const autonomousContinuation =
+      (handle.id !== excludedAgentId || excludedTaskId !== undefined) &&
+      (wake.autonomousActive || wake.pendingWake);
+    if (handle.id === excludedAgentId && !running.has(handle.id) && !autonomousContinuation) continue;
     const state = handle.accessor.get(IAgentExecutionService).status().state;
-    const savingFailed = handle.accessor.get(IAgentLoopService)?.status().persistenceFailure !== undefined;
-    if (savingFailed || state === 'idle' || state === 'broken' || state === 'closed') running.delete(handle.id);
-    else running.set(handle.id, running.get(handle.id) ?? handle.id);
+    if (
+      wake.persistenceFailed ||
+      state === 'broken' ||
+      state === 'closed' ||
+      (state === 'idle' && !wake.running && !autonomousContinuation) ||
+      (handle.id === excludedAgentId && autonomousContinuation && state === 'cancelling')
+    ) {
+      running.delete(handle.id);
+    } else {
+      const label = handle.id === excludedAgentId ? excludedAgentName : undefined;
+      running.set(handle.id, running.get(handle.id) ?? label ?? handle.id);
+    }
   }
   if (running.size === 0) return undefined;
 

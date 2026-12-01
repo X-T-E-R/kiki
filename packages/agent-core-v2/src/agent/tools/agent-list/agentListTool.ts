@@ -31,6 +31,7 @@ import {
   branchSealedKey,
   isBranchWorkCovered,
 } from '#/features/btw/branchOps';
+import { inspectLiveChildWakeState } from '#/agent/task/childWakeState';
 import { hasReceiptWork } from '#/session/subagent/autonomousReceipt';
 import { isUnknownCapability } from '#/kosong/contract/capability';
 import {
@@ -137,7 +138,9 @@ export class AgentListTool implements IAgentListTool {
               const outcome = task === undefined || (task.status === 'running' && task.taskId === meta.taskId)
                 ? meta.status
                 : undefined;
-              const active = execution?.state === 'starting' || execution?.state === 'running' || execution?.state === 'cancelling';
+              const wake = live === undefined ? undefined : inspectLiveChildWakeState(live);
+              const active = execution?.state === 'starting' || execution?.state === 'running' || execution?.state === 'cancelling' ||
+                wake?.running === true || wake?.pendingWake === true;
               fromOutcome = !active && (outcome === 'completed' || outcome === 'cancelled' || outcome === 'failed');
               status = active ? 'running'
                 : outcome === 'completed' ? 'completed'
