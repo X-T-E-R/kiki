@@ -217,7 +217,7 @@ export class ModelRequesterImpl implements ModelRequester {
     const canClampToWindow =
       maxContextTokens > 0 &&
       params?.usedContextTokensTrusted !== false &&
-      (params?.usedContextTokensTrusted === true || historyUnchanged);
+      historyUnchanged;
     const usedContextTokens = canClampToWindow ? params?.usedContextTokens : undefined;
     const available = canClampToWindow ? maxContextTokens - (usedContextTokens ?? 0) : Infinity;
     if (available <= 0) {
