@@ -34,6 +34,7 @@ import {
   FOLLOWING,
   TIMELINE_END_BAND_PX,
   transitionTimelineFollow,
+  type ProgrammaticScrollCause,
   type TimelineFollow,
   type TimelineFollowEvent,
   type TimelineNavigation,
@@ -119,8 +120,8 @@ export interface TimelineFollowHandle extends TimelineScrollOps {
   readonly viewportRef: RefObject<TimelineViewport | null>;
   /** Referentially stable scroll operations safe for effect/callback dependency arrays. */
   readonly scrollOps: TimelineScrollOps;
-  readonly holdProgrammaticScroll: () => () => void;
-  readonly recordProgrammaticWrite: () => void;
+  readonly holdProgrammaticScroll: (cause?: ProgrammaticScrollCause) => () => void;
+  readonly recordProgrammaticWrite: (cause?: ProgrammaticScrollCause) => void;
   readonly scrollToFn: (
     offset: number,
     options: { adjustments?: number; behavior?: ScrollBehavior },
@@ -189,12 +190,12 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
     return nextTotalSize;
   }, [contentRef, virtualizerRef]);
 
-  const holdProgrammaticScroll = useCallback((): () => void => {
-    return viewportRef.current?.holdProgrammaticScroll() ?? (() => {});
+  const holdProgrammaticScroll = useCallback((cause?: ProgrammaticScrollCause): () => void => {
+    return viewportRef.current?.holdProgrammaticScroll(cause) ?? (() => {});
   }, []);
 
-  const recordProgrammaticWrite = useCallback((): void => {
-    viewportRef.current?.recordProgrammaticWrite();
+  const recordProgrammaticWrite = useCallback((cause?: ProgrammaticScrollCause): void => {
+    viewportRef.current?.recordProgrammaticWrite(cause);
   }, []);
 
   const applyFollowTransition = useCallback((next: TimelineFollow) => {
@@ -222,11 +223,15 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
     syncContentHeight(instance);
     const el = instance.scrollElement;
     const isSync = scrollOptions?.behavior !== 'smooth';
-    const releaseHold = isSync ? viewportRef.current?.holdProgrammaticScroll() : undefined;
+    const cause: ProgrammaticScrollCause =
+      scrollOptions?.adjustments !== undefined && scrollOptions.adjustments !== 0
+        ? 'resize'
+        : 'navigation';
+    const releaseHold = isSync ? viewportRef.current?.holdProgrammaticScroll(cause) : undefined;
     try {
       elementScroll(offset, scrollOptions, instance);
       if (el !== null && el.isConnected && isSync) {
-        viewportRef.current?.recordProgrammaticWrite();
+        viewportRef.current?.recordProgrammaticWrite(cause);
       }
     } finally {
       releaseHold?.();
@@ -423,11 +428,11 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
       el.clientHeight > 0 &&
       el.scrollHeight - el.clientHeight - el.scrollTop > 0.5
     ) {
-      const releaseHold = viewportRef.current?.holdProgrammaticScroll();
+      const releaseHold = viewportRef.current?.holdProgrammaticScroll('resize');
       try {
         const target = Math.max(0, el.scrollHeight - el.clientHeight);
         el.scrollTop = target;
-        viewportRef.current?.recordProgrammaticWrite();
+        viewportRef.current?.recordProgrammaticWrite('resize');
         instance.scrollOffset = el.scrollTop;
       } finally {
         releaseHold?.();
@@ -463,10 +468,10 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
     syncContentHeight(instance);
     const target = Math.max(0, el.scrollHeight - el.clientHeight);
     if (target - el.scrollTop <= 0.5) return;
-    const releaseHold = viewportRef.current?.holdProgrammaticScroll();
+    const releaseHold = viewportRef.current?.holdProgrammaticScroll('resize');
     try {
       el.scrollTop = target;
-      viewportRef.current?.recordProgrammaticWrite();
+      viewportRef.current?.recordProgrammaticWrite('resize');
       instance.scrollOffset = el.scrollTop;
       lastTotalSizeRef.current = instance.getTotalSize();
     } finally {

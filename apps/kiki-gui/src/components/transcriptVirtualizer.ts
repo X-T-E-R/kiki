@@ -284,21 +284,15 @@ export function installTranscriptAnchoring(
     if (nav.source === 'scroll') {
       markTranscriptScrolling(scroll);
       if (nav.programmatic) {
-        // Keep the existing prose anchor synced when a preceding row resized
-        // programmatically in the same batch; resample when a programmatic
-        // reading restore, locate, or floor jump landed on a different row.
-        if (anchor !== undefined && scroll !== null && scroll.isConnected) {
-          const viewportRect = scroll.getBoundingClientRect();
-          const rowRect = anchor.row.isConnected ? anchor.row.getBoundingClientRect() : null;
-          const stillOnAnchoredRow =
-            rowRect !== null &&
-            anchor.prose.isConnected &&
-            rowRect.top <= viewportRect.top + 1 &&
-            rowRect.bottom > viewportRect.top;
-          if (stillOnAnchoredRow) {
+        // Explicit resize compensations (TanStack adjustment or TA-F01 inset
+        // correction) keep the existing prose anchor synced; programmatic
+        // navigations (reading restore, locate, Find, floor jump) always
+        // resample even when landing inside the same long prose row.
+        if (nav.programmaticCause === 'resize') {
+          if (anchor !== undefined && scroll !== null && scroll.isConnected) {
             anchor.scrollTop = scroll.scrollTop;
-            return;
           }
+          return;
         }
         if (!stick.isFollowing()) {
           captureProseAnchor();
@@ -398,10 +392,10 @@ export function installTranscriptAnchoring(
     const delta = inset - anchor.inset;
     anchor.inset = inset;
     if (Math.abs(delta) <= 0.5) return 0;
-    const releaseHold = viewport?.holdProgrammaticScroll();
+    const releaseHold = viewport?.holdProgrammaticScroll('resize');
     try {
       scroll.scrollTop = Math.max(0, scroll.scrollTop + delta);
-      viewport?.recordProgrammaticWrite();
+      viewport?.recordProgrammaticWrite('resize');
       instance.scrollOffset = scroll.scrollTop;
       anchor.scrollTop = scroll.scrollTop;
     } finally {

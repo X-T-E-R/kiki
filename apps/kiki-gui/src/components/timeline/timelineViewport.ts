@@ -22,6 +22,8 @@ export const TIMELINE_BOTTOM_LANDING_PX = 2;
 
 export type TimelineScrollDirection = 'up' | 'down';
 
+export type ProgrammaticScrollCause = 'navigation' | 'resize';
+
 export interface TimelineScrollNavigation {
   readonly source: 'scroll';
   readonly direction: TimelineScrollDirection | 'none';
@@ -31,6 +33,7 @@ export interface TimelineScrollNavigation {
   readonly clientHeight: number;
   readonly distanceFromEnd: number;
   readonly programmatic: boolean;
+  readonly programmaticCause?: ProgrammaticScrollCause;
   readonly clamped: boolean;
   readonly contentGrew: boolean;
   readonly viewportResized: boolean;
@@ -65,14 +68,14 @@ export interface TimelineViewport {
    * Ref-counted idempotent hold marking our own programmatic scrolling so
    * resulting `scroll` events are never misclassified as user movement.
    */
-  holdProgrammaticScroll(): () => void;
+  holdProgrammaticScroll(cause?: ProgrammaticScrollCause): () => void;
   /**
    * Capture actual post-write `scrollNode.scrollTop` and geometry.
    * Under fractional DPR, browsers may land a fraction of a pixel away from
    * the requested offset; recording the actual reached value ensures the
    * subsequent async `scroll` event matches it.
    */
-  recordProgrammaticWrite(): void;
+  recordProgrammaticWrite(cause?: ProgrammaticScrollCause): void;
   /** True while one or more programmatic scroll holds are active. */
   isProgrammaticScrollActive(): boolean;
   /** True when the scroll box currently has scrollable content overflowing the viewport. */
@@ -244,6 +247,7 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
   let disposed = false;
   let programmaticHolds = 0;
   let lastProgrammaticTop: number | null = null;
+  let lastProgrammaticCause: ProgrammaticScrollCause = 'navigation';
   let lastObservedTop = hasNativeRo ? 0 : scrollNode.scrollTop;
   let lastObservedHeight = hasNativeRo ? 0 : scrollNode.scrollHeight;
   let lastObservedClientHeight = hasNativeRo ? 0 : scrollNode.clientHeight;
@@ -371,6 +375,7 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
     const matchedProgrammaticWrite =
       lastProgrammaticTop !== null && Math.abs(top - lastProgrammaticTop) <= 1;
     const programmatic = programmaticHolds > 0 || matchedProgrammaticWrite;
+    const programmaticCause = programmatic ? lastProgrammaticCause : undefined;
     if (programmaticHolds === 0 && lastProgrammaticTop !== null) {
       lastProgrammaticTop = null;
     }
@@ -413,6 +418,7 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
       clientHeight,
       distanceFromEnd,
       programmatic,
+      programmaticCause,
       clamped,
       contentGrew,
       viewportResized,
@@ -504,8 +510,9 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
     navigate: ({ releasesFollow }) => {
       emit({ source: 'command', releasesFollow });
     },
-    holdProgrammaticScroll: () => {
+    holdProgrammaticScroll: (cause: ProgrammaticScrollCause = 'navigation') => {
       programmaticHolds += 1;
+      lastProgrammaticCause = cause;
       let released = false;
       return () => {
         if (released) return;
@@ -514,7 +521,8 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
         sampleActualGeometry(true);
       };
     },
-    recordProgrammaticWrite: () => {
+    recordProgrammaticWrite: (cause?: ProgrammaticScrollCause) => {
+      if (cause !== undefined) lastProgrammaticCause = cause;
       sampleActualGeometry(true);
     },
     isProgrammaticScrollActive: () => programmaticHolds > 0,

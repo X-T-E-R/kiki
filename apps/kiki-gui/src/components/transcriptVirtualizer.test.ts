@@ -549,4 +549,111 @@ describe('hydrated row measurement', () => {
       vi.restoreAllMocks();
     }
   });
+
+  it('TA-F01: resamples prose anchor on same-row programmatic Find jump while preserving anchor on preceding-row resize compensation', () => {
+    const rect = (top: number, height: number): DOMRect => ({
+      top,
+      bottom: top + height,
+      height,
+      left: 0,
+      right: 600,
+      width: 600,
+      x: 0,
+      y: top,
+      toJSON: () => ({}),
+    } as DOMRect);
+    const scroll = document.createElement('div');
+    document.body.appendChild(scroll);
+    let scrollTop = 1020;
+    Object.defineProperty(scroll, 'scrollTop', {
+      get: () => scrollTop,
+      set: (value: number) => { scrollTop = value; },
+      configurable: true,
+    });
+    Object.defineProperty(scroll, 'clientHeight', { value: 600, configurable: true });
+    Object.defineProperty(scroll, 'scrollHeight', { value: 3600, configurable: true });
+    vi.spyOn(scroll, 'getBoundingClientRect').mockImplementation(() => rect(0, 600));
+
+    const row = document.createElement('div');
+    row.dataset['index'] = '0';
+    const md = document.createElement('div');
+    md.className = 'kiki-md';
+    const firstParagraph = document.createElement('p');
+    firstParagraph.textContent = 'First paragraph near top of long prose row.';
+    const targetParagraph = document.createElement('p');
+    targetParagraph.textContent = 'Target Find match further down inside the same row.';
+    md.append(firstParagraph, targetParagraph);
+    row.append(md);
+    scroll.appendChild(row);
+
+    const firstInset = 80;
+    let targetInset = 920;
+    let rowHeight = 2400;
+    vi.spyOn(row, 'getBoundingClientRect').mockImplementation(() => rect(1000 - scrollTop, rowHeight));
+    vi.spyOn(firstParagraph, 'getBoundingClientRect').mockImplementation(() => rect(1000 + firstInset - scrollTop, 40));
+    vi.spyOn(targetParagraph, 'getBoundingClientRect').mockImplementation(() => rect(1000 + targetInset - scrollTop, 40));
+
+    let following = false;
+    const stick = {
+      isFollowing: () => following,
+      stop: () => { following = false; },
+      landAtEnd: () => { following = true; },
+    };
+    let handle: ReturnType<typeof installTranscriptAnchoring> | null = null;
+    const instance = new Virtualizer<HTMLDivElement, HTMLDivElement>({
+      count: 1,
+      getScrollElement: () => scroll,
+      estimateSize: () => rowHeight,
+      getItemKey: () => 'long-prose-row',
+      scrollToFn: () => {},
+      observeElementRect: () => {},
+      observeElementOffset: () => {},
+      onChange: () => { handle?.compensateProseAnchor(); },
+    });
+    instance.scrollElement = scroll;
+    instance._willUpdate();
+    instance.getVirtualItems();
+    instance.elementsCache.set('long-prose-row', row);
+    instance.itemSizeCache.set('long-prose-row', rowHeight);
+    instance.scrollOffset = scrollTop;
+
+    const viewport = attachTimelineViewport(scroll);
+    handle = installTranscriptAnchoring(instance, stick, { viewport });
+
+    try {
+      // Initial user scroll anchors on firstParagraph near top of row.
+      scroll.dispatchEvent(new Event('scroll'));
+
+      // Preceding-row resize compensation keeps existing anchor synced without clobbering it.
+      const releaseResize = viewport.holdProgrammaticScroll('resize');
+      scroll.scrollTop = 1040;
+      viewport.recordProgrammaticWrite('resize');
+      instance.scrollOffset = scroll.scrollTop;
+      scroll.dispatchEvent(new Event('scroll'));
+      releaseResize();
+
+      // Same-row programmatic Find jump scrolls down to targetParagraph (still inside long-prose-row).
+      const releaseFind = viewport.holdProgrammaticScroll('navigation');
+      scroll.scrollTop = 1880;
+      viewport.recordProgrammaticWrite('navigation');
+      instance.scrollOffset = scroll.scrollTop;
+      scroll.dispatchEvent(new Event('scroll'));
+      releaseFind();
+
+      // Late-loading image between firstParagraph and targetParagraph grows +160px.
+      const beforeTop = targetParagraph.getBoundingClientRect().top;
+      targetInset = 1080;
+      rowHeight = 2560;
+      instance.resizeItem(0, rowHeight);
+
+      const afterTop = targetParagraph.getBoundingClientRect().top;
+      expect(scrollTop).toBe(2040);
+      expect(Math.abs(afterTop - beforeTop)).toBeLessThanOrEqual(1);
+    } finally {
+      handle.dispose();
+      viewport.dispose();
+      scroll.remove();
+      vi.restoreAllMocks();
+    }
+  });
 });

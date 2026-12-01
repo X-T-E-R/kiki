@@ -5527,7 +5527,7 @@ export const Transcript = memo(function Transcript({
     const anchor = rekeyedFoldAnchorRef.current;
     if (anchor === null || anchor.started) return;
     anchor.started = true;
-    const releaseHold = holdProgrammaticScroll();
+    const releaseHold = holdProgrammaticScroll('resize');
     void settleRestoredAnchor(scrollRef.current, () => {
       const hit = locateIndexFor(virtualNodesRef.current).blocks.get(anchor.blockId);
       return hit === undefined ? undefined : { index: hit.index, blockId: anchor.blockId };
@@ -6369,17 +6369,18 @@ export const Transcript = memo(function Transcript({
     }
     const scroll = scrollRef.current;
     if (range === undefined || scroll === null) return false;
-    const releaseFindHold = holdProgrammaticScroll();
+    const releaseFindHold = holdProgrammaticScroll('navigation');
     try {
       scrollRangeIntoView(range, scroll);
-      recordProgrammaticWrite();
+      recordProgrammaticWrite('navigation');
     } finally {
       releaseFindHold();
     }
+    captureProseAnchor();
     viewportAnchorRef.current = captureTranscriptAnchor(virtualizer, false, virtualNodesRef.current, isFollowingBottom());
     paintFind();
     return true;
-  }, [findReveal, locate, findScope, paintFind, virtualizer, isFollowingBottom, holdProgrammaticScroll, recordProgrammaticWrite, nextFrame]);
+  }, [findReveal, locate, findScope, paintFind, virtualizer, isFollowingBottom, captureProseAnchor, holdProgrammaticScroll, recordProgrammaticWrite, nextFrame]);
   const handleFindClear = useCallback(() => {
     findLandTokenRef.current += 1;
     findCurrentRef.current = null;
