@@ -2267,7 +2267,7 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
           session.accessor.get(ISessionActivityView).state(),
           session.accessor.get(ISessionInteractionService).listPending('user_tool').length,
         ));
-      if (web.status().enabled || leaseRegistry.activeCount() > 0 || admission.activeCount() > 0 || remoteConnections.activeCount() > 0 || busy) {
+      if (web.status().enabled || leaseRegistry.activeCount() > 0 || admission.activeCount() > 0 || remoteConnections.activeCount() > 0 || wssKlient.activeLocalCount() > 0 || busy) {
         idleSince = Date.now();
         return;
       }

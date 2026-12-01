@@ -20,7 +20,7 @@ import {
   type ScopeRef,
 } from '@kiki/klient/host';
 import type { FastifyInstance } from 'fastify';
-import { WebSocketServer, type RawData, type WebSocket } from 'ws';
+import { WebSocket, WebSocketServer, type RawData } from 'ws';
 
 import { resolveWsPerMessageDeflate } from '../../middleware/wireCompression';
 import { TerminalHttpConnection } from './terminalHttp';
@@ -131,7 +131,7 @@ export function registerKlientHttp(
   app: FastifyInstance,
   scope: Scope,
   opts: RegisterKlientHttpOptions = {},
-): WebSocketServer & { readonly peerServer: WebSocketServer } {
+): WebSocketServer & { readonly peerServer: WebSocketServer; activeLocalCount(): number } {
   const dispatcher = createKlientDispatcher(scope);
   registerSessionViewHttp(app, scope, opts);
 
@@ -259,13 +259,16 @@ export function registerKlientHttp(
     perMessageDeflate,
   });
   const connections = new Set<KlientHttpConnection>();
+  const localConnections = new Set<KlientHttpConnection>();
   for (const server of [wss, peerServer]) server.on('connection', (socket, request) => {
     const connection = new KlientHttpConnection(socket, dispatcher, app, opts, scope, peerAudience(request), webPrincipal(request) !== undefined,
       opts.terminalTransportAllowed?.(request) !== false);
     connections.add(connection);
+    if (server === wss) localConnections.add(connection);
     const dispose = (): void => {
       connection.dispose();
       connections.delete(connection);
+      localConnections.delete(connection);
     };
     socket.on('close', dispose);
     socket.on('error', dispose);
@@ -273,9 +276,17 @@ export function registerKlientHttp(
   app.addHook('preClose', () => {
     for (const connection of connections) connection.dispose();
     connections.clear();
+    localConnections.clear();
     for (const server of [wss, peerServer]) { for (const socket of server.clients) socket.terminate(); server.close(); }
   });
-  return Object.assign(wss, { peerServer });
+  const activeLocalCount = (): number => {
+    let count = 0;
+    for (const connection of localConnections) {
+      if (connection.isOpen()) count += 1;
+    }
+    return count;
+  };
+  return Object.assign(wss, { peerServer, activeLocalCount });
 }
 
 class KlientHttpConnection {
@@ -507,6 +518,10 @@ class KlientHttpConnection {
     } catch {
       return false;
     }
+  }
+
+  isOpen(): boolean {
+    return !this.closed && this.socket.readyState === WebSocket.OPEN;
   }
 
   dispose(): void {

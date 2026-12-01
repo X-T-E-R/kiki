@@ -1,9 +1,11 @@
+import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { WebSocket } from 'ws';
 import { ISessionActivityView, ISessionInteractionService, ISessionManager, IWorkAdmissionService } from '@kiki/agent-core-v2';
 import { RuntimeStore } from '../src/runtime/runtimeStore';
 import { createServerLogger } from '../src/services/pinoLoggerService';
@@ -618,6 +620,97 @@ describe('startServer — instance registry wiring', () => {
     await sleep(150);
     expect((await fetch(`${base}/api/healthz`)).status).toBe(200);
     await running.closed;
+    servers.splice(servers.indexOf(running), 1);
+    expect(await listLiveServerInstances(home)).toHaveLength(0);
+  });
+
+  it('keeps an idle server alive while a local klient websocket is open without leases and closes after it disconnects', async () => {
+    home = mkdtempSync(join(tmpdir(), 'kimi-server-idle-klient-ws-'));
+    const running = await startServer({
+      hostIdentity: TEST_HOST_IDENTITY,
+      host: '127.0.0.1',
+      port: 0,
+      homeDir: home,
+      logLevel: 'silent',
+      idleExitMs: 200,
+    });
+    servers.push(running);
+    const base = `http://127.0.0.1:${running.port}`;
+    const ws = new WebSocket(`ws://127.0.0.1:${running.port}/api/klient/events`, {
+      headers: { authorization: `Bearer ${running.localOwnerToken}` },
+    });
+    let closedEarly = false;
+    void running.closed.then(() => { closedEarly = true; });
+    try {
+      await once(ws, 'open');
+      await sleep(450);
+      expect(closedEarly).toBe(false);
+      expect(ws.readyState).toBe(WebSocket.OPEN);
+      expect((await fetch(`${base}/api/healthz`, { headers: { connection: 'close' } })).status).toBe(200);
+      const wsClosed = once(ws, 'close');
+      ws.close();
+      await wsClosed;
+      await running.closed;
+      expect((await running.exitReceipt).exitReason).toBe('idle');
+      servers.splice(servers.indexOf(running), 1);
+      expect(await listLiveServerInstances(home)).toHaveLength(0);
+    } finally {
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+        ws.terminate();
+      }
+    }
+  });
+
+  it('does not extend idle exit when only read-only meta and desktop-lifecycle probes run', async () => {
+    home = mkdtempSync(join(tmpdir(), 'kimi-server-idle-readonly-probe-'));
+    const running = await startServer({
+      hostIdentity: TEST_HOST_IDENTITY,
+      host: '127.0.0.1',
+      port: 0,
+      homeDir: home,
+      logLevel: 'silent',
+      idleExitMs: 300,
+    });
+    servers.push(running);
+    const base = `http://127.0.0.1:${running.port}`;
+    const headers = authHeaders(running, { connection: 'close' });
+    const controller = new AbortController();
+    const startedAt = Date.now();
+    let idleCloseObservedAt: number | undefined;
+    let metaOk = 0;
+    let lifecycleOk = 0;
+    const closedPromise = running.closed.then(() => {
+      idleCloseObservedAt ??= Date.now();
+      controller.abort();
+    });
+    const probeLoop = (async () => {
+      while (!controller.signal.aborted && Date.now() - startedAt < 2_500) {
+        try {
+          const [metaRes, lifecycleRes] = await Promise.all([
+            fetch(`${base}/api/meta`, { headers, signal: controller.signal }),
+            fetch(`${base}/api/desktop-lifecycle`, { headers, signal: controller.signal }),
+          ]);
+          if (metaRes.status === 200) metaOk += 1;
+          if (lifecycleRes.status === 200) lifecycleOk += 1;
+        } catch {
+          idleCloseObservedAt ??= Date.now();
+          break;
+        }
+        await sleep(30);
+      }
+    })();
+    try {
+      await probeLoop;
+      expect(metaOk).toBeGreaterThanOrEqual(2);
+      expect(lifecycleOk).toBeGreaterThanOrEqual(2);
+      expect(idleCloseObservedAt).toBeDefined();
+      expect(idleCloseObservedAt! - startedAt).toBeLessThan(2_000);
+      await closedPromise;
+    } finally {
+      controller.abort();
+      await probeLoop;
+    }
+    expect((await running.exitReceipt).exitReason).toBe('idle');
     servers.splice(servers.indexOf(running), 1);
     expect(await listLiveServerInstances(home)).toHaveLength(0);
   });

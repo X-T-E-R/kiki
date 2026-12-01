@@ -55,6 +55,7 @@ const execFileAsync = promisify(execFile);
 const ENSURE_TIMEOUT_MS = 60_000;
 const ENSURE_LOCK_STALE_MS = 65_000;
 const ENSURE_LOCK_HARD_STALE_MS = 150_000;
+const OWNED_CHILD_PROBE_BACKOFF_MS = [20, 40, 80, 100] as const;
 const PROCESS_START_CACHE = new Map<number, { readonly value: string | undefined; readonly cachedAt: number }>();
 
 interface EnsureLockPayload {
@@ -243,8 +244,9 @@ export async function ensureServer(options: {
         // disappears. Only this ChildProcess is eligible for failure cleanup.
         await lease.transferTo(child.pid);
         const deadline = Date.now() + ENSURE_TIMEOUT_MS;
-        while (Date.now() < deadline) {
-          await sleep(250, undefined, { signal });
+        let attempt = 0;
+        for (;;) {
+          signal.throwIfAborted();
           if (spawnError !== undefined) throw spawnError;
           if (child.exitCode !== null || child.signalCode !== null) throw new Error('The server exited during startup');
           const token = await readLocalOwnerToken(homeDir);
@@ -256,6 +258,14 @@ export async function ensureServer(options: {
             child.unref();
             return connection;
           }
+          signal.throwIfAborted();
+          const remainingMs = deadline - Date.now();
+          if (remainingMs <= 0) break;
+          const delayMs = OWNED_CHILD_PROBE_BACKOFF_MS[Math.min(attempt, OWNED_CHILD_PROBE_BACKOFF_MS.length - 1)]!;
+          attempt += 1;
+          await sleep(Math.min(delayMs, remainingMs), undefined, { signal });
+          signal.throwIfAborted();
+          if (Date.now() >= deadline) break;
         }
         throw new Error([
           'Kiki server did not become ready before the startup deadline.',
