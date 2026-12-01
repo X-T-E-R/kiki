@@ -4,7 +4,7 @@ import { classify } from '../src/security/bindClassify';
 
 describe('classify', () => {
   describe('loopback', () => {
-    it.each([['127.0.0.1'], ['127.255.255.255'], ['::1'], ['localhost']])(
+    it.each([['127.0.0.1'], ['127.255.255.255'], ['::1'], ['0000::1'], ['0:0:0:0:0:0:0:1'], ['localhost']])(
       '%s → loopback',
       (host) => {
         expect(classify(host)).toBe('loopback');
@@ -60,6 +60,10 @@ describe('classify', () => {
 
     it(':: → lan when bindClass=lan', () => {
       expect(classify('::', { bindClass: 'lan' })).toBe('lan');
+    });
+
+    it('0:0:0:0:0:0:0:0 → lan when bindClass=lan', () => {
+      expect(classify('0:0:0:0:0:0:0:0', { bindClass: 'lan' })).toBe('lan');
     });
 
     it('empty string → public by default', () => {

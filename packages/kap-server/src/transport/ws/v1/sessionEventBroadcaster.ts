@@ -301,7 +301,25 @@ function adjustQueueLiveBytes(state: SessionState, delta: number): void {
   processQueuedLiveBytes = Math.max(0, processQueuedLiveBytes + delta);
 }
 
-async function disposeSessionState(state: SessionState): Promise<void> {
+function describeBroadcasterError(error: unknown): {
+  readonly errorName: string;
+  readonly errorCode?: string;
+  readonly errorKind?: 'disposed';
+} {
+  const errorName = error instanceof Error && error.name !== '' ? error.name : typeof error;
+  const rawCode = typeof error === 'object' && error !== null ? (error as { readonly code?: unknown }).code : undefined;
+  const errorCode = typeof rawCode === 'string' && rawCode !== '' ? rawCode : undefined;
+  const errorKind = error instanceof Error && error.message === 'InstantiationService has been disposed'
+    ? 'disposed' as const
+    : undefined;
+  return {
+    errorName,
+    ...(errorCode !== undefined ? { errorCode } : {}),
+    ...(errorKind !== undefined ? { errorKind } : {}),
+  };
+}
+
+async function disposeSessionState(state: SessionState, logger?: JournalLogger): Promise<void> {
   if (state.queuedLiveBytes > 0) {
     adjustQueueLiveBytes(state, -state.queuedLiveBytes);
   }
@@ -319,7 +337,12 @@ async function disposeSessionState(state: SessionState): Promise<void> {
   for (const rawTarget of Array.from(state.rawTargets)) {
     try {
       rawTarget.onEvicted?.({ epoch: state.journal.epoch, seq: state.journal.seq });
-    } catch {}
+    } catch (error: unknown) {
+      logger?.warn(
+        { sessionId: state.sessionId, epoch: state.journal.epoch, seq: state.journal.seq, ...describeBroadcasterError(error) },
+        'raw session target onEvicted callback failed',
+      );
+    }
   }
   state.rawTargets.clear();
   for (const d of state.lifecycleDisposables) await d.dispose();
@@ -719,7 +742,12 @@ export class SessionEventBroadcaster {
           hidden,
           reason: 'journal_gap',
         });
-      } catch {}
+      } catch (error: unknown) {
+        this.opts.logger?.warn(
+          { sessionId, epoch: this.globalRawEpoch, seq, reason: 'journal_gap', ...describeBroadcasterError(error) },
+          'global raw target onGap callback failed',
+        );
+      }
     }
   }
 
@@ -878,7 +906,12 @@ export class SessionEventBroadcaster {
       try {
         const ctx = live.accessor.get(ISessionContext);
         if (ctx?.workspaceId !== undefined) return ctx.workspaceId;
-      } catch {}
+      } catch (error: unknown) {
+        this.opts.logger?.warn(
+          { sessionId, ...describeBroadcasterError(error) },
+          'live session context lookup failed while resolving plugin workspace; falling back to session index',
+        );
+      }
     }
     const summary = await this.opts.core.accessor.get(ISessionIndex)?.get(sessionId);
     return summary?.workspaceId;
@@ -2212,7 +2245,7 @@ export class SessionEventBroadcaster {
     for (const [sessionId, state] of this.sessions) {
       await this.drainSessionQueue(state);
       this.clearSessionTail(state);
-      await disposeSessionState(state);
+      await disposeSessionState(state, this.opts.logger);
       this.opts.transcriptService?.dropSession(sessionId);
     }
     this.sessions.clear();
@@ -2243,7 +2276,7 @@ export class SessionEventBroadcaster {
     this.sessions.delete(sessionId);
     await this.drainSessionQueue(state);
     this.clearSessionTail(state);
-    await disposeSessionState(state);
+    await disposeSessionState(state, this.opts.logger);
     this.opts.transcriptService?.dropSession(sessionId);
   }
 
@@ -2318,7 +2351,7 @@ export class SessionEventBroadcaster {
     } catch (error) {
       this.sessions.delete(sessionId);
       this.clearSessionTail(state);
-      await disposeSessionState(state);
+      await disposeSessionState(state, this.opts.logger);
       if (error instanceof Error && error.message === 'InstantiationService has been disposed') return undefined;
       throw error;
     }
@@ -3543,7 +3576,12 @@ export class SessionEventBroadcaster {
       try {
         if (rawTarget.onGap !== undefined) rawTarget.onGap(info);
         else rawTarget.onEvicted?.(info);
-      } catch {}
+      } catch (error: unknown) {
+        this.opts.logger?.warn(
+          { sessionId: state.sessionId, epoch: info.epoch, seq, reason: info.reason, ...describeBroadcasterError(error) },
+          'raw session target gap notification failed',
+        );
+      }
     }
   }
 

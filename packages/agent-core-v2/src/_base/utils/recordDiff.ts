@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util';
+
 export interface RecordDiff {
   readonly added: readonly string[];
   readonly removed: readonly string[];
@@ -32,18 +34,65 @@ export function diffRecords<T>(
   return { added, removed, changed };
 }
 
-export function deepEqual(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) return true;
-  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false;
-  if (Array.isArray(a) !== Array.isArray(b)) return false;
-  const aKeys = Object.keys(a);
-  const bKeys = Object.keys(b);
-  if (aKeys.length !== bKeys.length) return false;
-  for (const key of aKeys) {
-    if (!Object.prototype.hasOwnProperty.call(b, key)) return false;
-    if (!deepEqual((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key])) {
-      return false;
+function hasNullProtoObject(value: unknown, seen: Set<object>): boolean {
+  if (typeof value !== 'object' || value === null) return false;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  const proto: unknown = Object.getPrototypeOf(value);
+  if (proto === null) return true;
+  if (Array.isArray(value) || proto === Object.prototype) {
+    for (const key of Reflect.ownKeys(value)) {
+      if (Array.isArray(value) && key === 'length') continue;
+      const desc = Object.getOwnPropertyDescriptor(value, key);
+      if (desc !== undefined && 'value' in desc && hasNullProtoObject(desc.value, seen)) {
+        return true;
+      }
     }
   }
-  return true;
+  return false;
+}
+
+function normalizeNullPrototypes(value: unknown, clones: WeakMap<object, unknown>): unknown {
+  if (typeof value !== 'object' || value === null) return value;
+  if (clones.has(value)) return clones.get(value);
+  const proto: unknown = Object.getPrototypeOf(value);
+  if (Array.isArray(value)) {
+    const copy = new Array<unknown>(value.length);
+    clones.set(value, copy);
+    for (const key of Reflect.ownKeys(value)) {
+      if (key === 'length') continue;
+      const desc = Object.getOwnPropertyDescriptor(value, key);
+      if (desc === undefined) continue;
+      if ('value' in desc) {
+        Object.defineProperty(copy, key, { ...desc, value: normalizeNullPrototypes(desc.value, clones) });
+      } else {
+        Object.defineProperty(copy, key, desc);
+      }
+    }
+    return copy;
+  }
+  if (proto === null || proto === Object.prototype) {
+    const copy: Record<PropertyKey, unknown> = {};
+    clones.set(value, copy);
+    for (const key of Reflect.ownKeys(value)) {
+      const desc = Object.getOwnPropertyDescriptor(value, key);
+      if (desc === undefined) continue;
+      if ('value' in desc) {
+        Object.defineProperty(copy, key, { ...desc, value: normalizeNullPrototypes(desc.value, clones) });
+      } else {
+        Object.defineProperty(copy, key, desc);
+      }
+    }
+    return copy;
+  }
+  return value;
+}
+
+export function deepEqual(a: unknown, b: unknown): boolean {
+  if (isDeepStrictEqual(a, b)) return true;
+  if (!hasNullProtoObject(a, new Set()) && !hasNullProtoObject(b, new Set())) return false;
+  return isDeepStrictEqual(
+    normalizeNullPrototypes(a, new WeakMap()),
+    normalizeNullPrototypes(b, new WeakMap()),
+  );
 }

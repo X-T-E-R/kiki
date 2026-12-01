@@ -40,7 +40,10 @@ import {
   IEventService,
   IModelCatalog,
   IModelService,
+  IPluginExtensionPortRegistry,
+  IPluginService,
   ISessionActivityView,
+  ISessionContext,
   ISessionInteractionService,
   ISessionMetadata,
   ISessionLifecycleService,
@@ -5427,6 +5430,149 @@ describe('SessionEventBroadcaster', () => {
       } finally {
         await boundedBc.close();
         await rm(boundedEventsDir, { recursive: true, force: true, maxRetries: 5 });
+      }
+    });
+
+    it('logs a privacy-safe structured warning through pino when a raw target onEvicted callback throws and still notifies remaining targets', async () => {
+      const { pino } = await import('pino');
+      const rawLines: string[] = [];
+      const logger = pino(
+        { level: 'warn', base: { name: 'kimi-server-v2' } },
+        { write: (chunk: string) => { rawLines.push(chunk); } },
+      );
+      const customDir = await mkdtemp(join(tmpdir(), 'kap-bc-evict-log-'));
+      const customBc = new SessionEventBroadcaster({
+        eventsDir: customDir,
+        core: makeCore(sessions, eventBus),
+        logger,
+      });
+      try {
+        const lc = new FakeLifecycle();
+        lc.addAgent('main');
+        sessions.set('s-evict-log', lc);
+
+        const evictedSecond: Array<{ epoch: string; seq: number }> = [];
+        const boom = Object.assign(new TypeError('secret-evict-payload'), {
+          code: 'ERR_EVICT_TEST',
+          path: '/private/secret/file.jsonl',
+        });
+        await customBc.attachRawSessionTarget('s-evict-log', {
+          wantsDeltas: false,
+          send: () => {},
+          onEvicted: () => { throw boom; },
+        });
+        await customBc.attachRawSessionTarget('s-evict-log', {
+          wantsDeltas: false,
+          send: () => {},
+          onEvicted: (info) => { evictedSecond.push(info); },
+        });
+
+        await customBc.close();
+
+        expect(evictedSecond).toHaveLength(1);
+        const joined = rawLines.join('\n');
+        expect(joined).not.toContain('secret-evict-payload');
+        expect(joined).not.toContain('/private/secret/file.jsonl');
+        const parsed = rawLines.map((line) => JSON.parse(line) as Record<string, unknown>);
+        expect(parsed).toContainEqual(expect.objectContaining({
+          sessionId: 's-evict-log',
+          errorName: 'TypeError',
+          errorCode: 'ERR_EVICT_TEST',
+          msg: 'raw session target onEvicted callback failed',
+        }));
+      } finally {
+        await rm(customDir, { recursive: true, force: true, maxRetries: 5 });
+      }
+    });
+
+    it('logs a privacy-safe structured warning through pino and falls back to ISessionIndex when live ISessionContext lookup throws during plugin topic publish', async () => {
+      const { pino } = await import('pino');
+      const rawLines: string[] = [];
+      const logger = pino(
+        { level: 'warn', base: { name: 'kimi-server-v2' } },
+        { write: (chunk: string) => { rawLines.push(chunk); } },
+      );
+      const customDir = await mkdtemp(join(tmpdir(), 'kap-bc-plugin-ctx-log-'));
+      const lc = new FakeLifecycle();
+      lc.addAgent('main');
+      sessions.set('s-plugin-ctx', lc);
+      const disposedError = new Error('InstantiationService has been disposed');
+      const baseCore = makeCore(sessions, eventBus);
+      const originalManager = baseCore.accessor.get(ISessionManager) as {
+        getLive?: (id: string) => ISessionScopeHandle | undefined;
+        get?: (id: string) => ISessionScopeHandle | undefined;
+      };
+      const wrapLive = (handle: ISessionScopeHandle | undefined): ISessionScopeHandle | undefined => {
+        if (handle === undefined) return undefined;
+        return {
+          ...handle,
+          accessor: {
+            get: (token: unknown) => {
+              if (token === ISessionContext) throw disposedError;
+              return handle.accessor.get(token as never);
+            },
+          },
+        } as unknown as ISessionScopeHandle;
+      };
+      const pluginPort = {
+        resolveWsTopic: (pluginId: string, topic: string) => (
+          pluginId === 'demo-plugin' && topic === 'updates'
+            ? { pluginId: 'demo-plugin', topic: 'updates', scopeAcl: 'session' as const }
+            : undefined
+        ),
+      };
+      const coreWithDisposedContext = {
+        accessor: {
+          get: (token: unknown) => {
+            if (token === ISessionManager) {
+              return {
+                ...originalManager,
+                getLive: (id: string) => wrapLive(originalManager.getLive?.(id)),
+                get: (id: string) => wrapLive(originalManager.get?.(id)),
+              };
+            }
+            if (token === ISessionIndex) {
+              return {
+                get: async (id: string) => (id === 's-plugin-ctx' ? { id, workspaceId: 'ws-fallback', updatedAt: 1 } : undefined),
+              };
+            }
+            if (token === IPluginExtensionPortRegistry) return pluginPort;
+            if (token === IPluginService) {
+              return {
+                listPlugins: async () => [{ id: 'demo-plugin', enabled: true, state: 'ok', scope: 'global' }],
+              };
+            }
+            return baseCore.accessor.get(token as never);
+          },
+        },
+      } as unknown as Scope;
+
+      const customBc = new SessionEventBroadcaster({
+        eventsDir: customDir,
+        core: coreWithDisposedContext,
+        logger,
+      });
+      try {
+        const view = collectingTarget();
+        await customBc.subscribe('s-plugin-ctx', view.target);
+        const published = await customBc.publishPluginTopicEvent({
+          pluginId: 'demo-plugin',
+          topic: 'updates',
+          sessionId: 's-plugin-ctx',
+          payload: { ok: true },
+        });
+        expect(published).toBe(true);
+        const parsed = rawLines.map((line) => JSON.parse(line) as Record<string, unknown>);
+        expect(parsed).toContainEqual(expect.objectContaining({
+          sessionId: 's-plugin-ctx',
+          errorName: 'Error',
+          errorKind: 'disposed',
+          msg: 'live session context lookup failed while resolving plugin workspace; falling back to session index',
+        }));
+        expect(view.envelopes.some((env) => env.type === 'event.plugin.topic')).toBe(true);
+      } finally {
+        await customBc.close();
+        await rm(customDir, { recursive: true, force: true, maxRetries: 5 });
       }
     });
   });

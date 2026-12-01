@@ -400,8 +400,6 @@ const RAW_STORAGE_ALLOWLIST = new Set<string>([
   // Global: `kiki.firstRun.autoExplained` (the once-per-device Auto mode
   // explanation on the first approval card).
   'apps/kiki-gui/src/components/Interactions.tsx',
-  // Global: `kiki.settingsIaPrototype` (which settings nav layout this device uses).
-  'apps/kiki-gui/src/lib/settingsIaPrototype.ts',
   // Excluded: `kiki.output-layer.results.v1`, whose physical key the module
   // itself suffixes with the active space (`<key>:<scopeKey>`).
   'apps/kiki-gui/src/components/output-layer/useOutputLayerClient.ts',

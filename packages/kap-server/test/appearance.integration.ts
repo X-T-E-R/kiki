@@ -205,8 +205,37 @@ describe('remote background import policy', () => {
     const fetchImpl = ok(PNG) as unknown as typeof fetch;
     await expect(fetchRemoteMedia('http://example.com/a.png', async () => ['93.184.216.34'], fetchImpl)).rejects.toThrow(/https/);
     await expect(fetchRemoteMedia('https://u:p@example.com/a.png', async () => ['93.184.216.34'], fetchImpl)).rejects.toThrow(/credentials/);
-    for (const address of ['127.0.0.1', '10.0.0.8', '192.168.1.2', '169.254.169.254', '::1', 'fd00::1', '100.64.0.1']) {
+    for (const address of [
+      '0.0.0.0',
+      '127.0.0.1',
+      '10.0.0.8',
+      '192.168.1.2',
+      '169.254.169.254',
+      '100.64.0.1',
+      '198.18.0.1',
+      '::',
+      '::1',
+      '0000::1',
+      '::ffff:127.0.0.1',
+      '::ffff:10.0.0.1',
+      '::ffff:169.254.169.254',
+      '0:0:0:0:0:ffff:127.0.0.1',
+      '0:0:0:0:0:ffff:169.254.169.254',
+      '::ffff:0:127.0.0.1',
+      '::127.0.0.1',
+      'fe80::1',
+      'febf::1',
+      'fec0::1',
+      'fc00::1',
+      'fd00::1',
+      '64:ff9b::127.0.0.1',
+      '2002:7f00:1::',
+    ]) {
       await expect(fetchRemoteMedia('https://example.com/a.png', async () => [address], fetchImpl), address).rejects.toThrow(/public/);
+    }
+    for (const allowed of ['93.184.216.34', '2606:4700:4700::1111', '::ffff:93.184.216.34']) {
+      const result = await fetchRemoteMedia('https://example.com/a.png', async () => [allowed], fetchImpl);
+      expect(result.mime).toBe('image/png');
     }
     const redirect = (async () => new Response(null, { status: 302, headers: { location: 'https://internal.example/a.png' } })) as unknown as typeof fetch;
     const resolve = async (host: string) => (host === 'internal.example' ? ['10.1.2.3'] : ['93.184.216.34']);

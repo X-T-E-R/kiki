@@ -6,7 +6,8 @@ import {
 } from '@decimalturn/toml-patch';
 import { parse as parseToml, stringify as stringifyToml } from 'smol-toml';
 
-import { deepEqual, isPlainObject, stripTomlBom } from './configPure';
+import { deepEqual } from '#/_base/utils/recordDiff';
+import { isPlainObject, stripTomlBom } from './configPure';
 
 type TomlCstBlock = TomlDocument['cst'][number];
 type TomlCstTable = Extract<TomlCstBlock, { readonly type: 'Table' }>;

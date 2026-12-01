@@ -1,10 +1,11 @@
 import { parse as parseToml, stringify as stringifyToml } from 'smol-toml';
 
+import { deepEqual } from '#/_base/utils/recordDiff';
 import { Error2, ErrorCodes } from '#/errors';
 import type { IAtomicTomlDocumentStore } from '#/persistence/interface/atomicDocumentStore';
 import type { StorageReadOptions } from '#/persistence/interface/storage';
 
-import { deepEqual, isPlainObject, stripTomlBom } from './configPure';
+import { isPlainObject, stripTomlBom } from './configPure';
 import { planConfigWriteback, type DomainUpdate } from './tomlWriteback';
 
 const CONFIG_SCOPE = '';

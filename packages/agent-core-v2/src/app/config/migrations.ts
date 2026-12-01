@@ -8,7 +8,8 @@ import { Error2, ErrorCodes } from '#/errors';
 
 import { readConfigDocumentSnapshot, writeConfigDocument } from './configDocument';
 import { mergeConfigCredentials, splitConfigCredentials } from './credentials';
-import { deepEqual, isPlainObject } from './configPure';
+import { deepEqual } from '#/_base/utils/recordDiff';
+import { isPlainObject } from './configPure';
 import { replaceThinkingEffortMax } from './tomlWriteback';
 
 const MIGRATIONS_FILE = 'migrations-effort.json';

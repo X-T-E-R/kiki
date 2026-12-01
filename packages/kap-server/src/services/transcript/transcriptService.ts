@@ -273,6 +273,24 @@ const PLAN_PREFIX_MAX = Math.max(
   ...PLAN_INTERACTION_PREFIXES.map(prefix => prefix.length),
   ...PLAN_SKIP_PREFIXES.map(prefix => prefix.length),
 );
+function describeWitnessError(error: unknown): {
+  readonly errorName: string;
+  readonly errorCode?: string;
+  readonly errorReason?: string;
+} {
+  const errorName = error instanceof Error && error.name !== '' ? error.name : typeof error;
+  const raw = typeof error === 'object' && error !== null
+    ? (error as { readonly code?: unknown; readonly details?: { readonly reason?: unknown } })
+    : undefined;
+  const errorCode = typeof raw?.code === 'string' && raw.code !== '' ? raw.code : undefined;
+  const errorReason = typeof raw?.details?.reason === 'string' && raw.details.reason !== '' ? raw.details.reason : undefined;
+  return {
+    errorName,
+    ...(errorCode !== undefined ? { errorCode } : {}),
+    ...(errorReason !== undefined ? { errorReason } : {}),
+  };
+}
+
 const COLD_PLAN_CACHE_MAX_ENTRIES = 64;
 const coldRecordBytesCache = new WeakMap<object, number>();
 
@@ -2122,7 +2140,15 @@ export class TranscriptService {
           const infoBefore = location === undefined ? undefined : await stat(location.wirePath).catch(() => undefined);
           const beforeWitness = location === undefined || infoBefore === undefined || infoBefore.size > FIRST_SCREEN_WINDOW_BYTES
             ? undefined
-            : await captureWirePrefixWitness(location.wirePath, infoBefore, controller.signal).catch(() => undefined);
+            : await captureWirePrefixWitness(location.wirePath, infoBefore, controller.signal).catch((error: unknown) => {
+              if (!controller.signal.aborted) {
+                this.deps.logger?.warn(
+                  { sessionId, agentId, phase: 'before_snapshot', ...describeWitnessError(error) },
+                  'transcript: failed to capture wire prefix witness before shared tail snapshot',
+                );
+              }
+              return undefined;
+            });
           const snapshot = await this.readScreenSnapshot(
             sessionId,
             agentId,
@@ -2150,7 +2176,15 @@ export class TranscriptService {
                   windowEntry?.visibilityCheckedTo ?? windowWitness.completeTailOffset,
                   FIRST_SCREEN_WINDOW_BYTES,
                   controller.signal,
-                ).catch(() => ({ valid: false as const }));
+                ).catch((error: unknown) => {
+                  if (!controller.signal.aborted) {
+                    this.deps.logger?.warn(
+                      { sessionId, agentId, phase: 'verify_window_witness', ...describeWitnessError(error) },
+                      'transcript: failed to verify window prefix witness for shared tail snapshot',
+                    );
+                  }
+                  return { valid: false as const };
+                });
                 if (checked.valid) {
                   witness = checked.witness ?? windowWitness;
                   visibilityCheckedTo = checked.visibilityCheckedTo ?? windowEntry?.visibilityCheckedTo ?? windowWitness.completeTailOffset;
@@ -2164,13 +2198,29 @@ export class TranscriptService {
                 beforeWitness.completeTailOffset,
                 FIRST_SCREEN_WINDOW_BYTES,
                 controller.signal,
-              ).catch(() => ({ valid: false as const }));
+              ).catch((error: unknown) => {
+                if (!controller.signal.aborted) {
+                  this.deps.logger?.warn(
+                    { sessionId, agentId, phase: 'verify_before_witness', ...describeWitnessError(error) },
+                    'transcript: failed to verify pre-snapshot prefix witness for shared tail snapshot',
+                  );
+                }
+                return { valid: false as const };
+              });
               if (checked.valid) {
                 witness = checked.witness ?? beforeWitness;
                 visibilityCheckedTo = checked.visibilityCheckedTo ?? beforeWitness.completeTailOffset;
               }
             } else {
-              witness = await captureWirePrefixWitness(location.wirePath, infoAfter, controller.signal).catch(() => undefined);
+              witness = await captureWirePrefixWitness(location.wirePath, infoAfter, controller.signal).catch((error: unknown) => {
+                if (!controller.signal.aborted) {
+                  this.deps.logger?.warn(
+                    { sessionId, agentId, phase: 'after_snapshot', ...describeWitnessError(error) },
+                    'transcript: failed to capture wire prefix witness after shared tail snapshot',
+                  );
+                }
+                return undefined;
+              });
               visibilityCheckedTo = witness?.completeTailOffset;
             }
           }

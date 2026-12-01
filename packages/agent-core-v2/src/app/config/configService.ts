@@ -30,7 +30,8 @@ import {
   IConfigRegistry,
   IConfigService,
 } from './config';
-import { deepEqual, deepMerge, describeUnknownError, isPlainObject } from './configPure';
+import { deepEqual } from '#/_base/utils/recordDiff';
+import { deepMerge, describeUnknownError, isPlainObject } from './configPure';
 import { readConfigDocumentSnapshot, writeConfigDocument } from './configDocument';
 import { leafOrigins, LOCAL_CONFIG_KEY, mergeConfigLayers, selectSpaceBaseConfig } from './configLayers';
 import { mergeConfigCredentials, splitConfigCredentials } from './credentials';

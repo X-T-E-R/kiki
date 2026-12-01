@@ -31,13 +31,13 @@ import {
 import { IBootstrapService, type Scope } from '@kiki/agent-core-v2';
 import { resolveSpaceInheritance } from '@kiki/agent-core-v2/app/bootstrap/spaceInheritance';
 import { readSpaceHome } from '@kiki/agent-core-v2/app/bootstrap/spaceHome';
+import { isBlockedIp } from '@kiki/agent-core-v2/app/plugin/networkSafety';
 import { z } from 'zod';
 
 import { buildStoredZip } from '../lib/storedZip';
 import { parseRangeHeader, pickHeader } from '../lib/httpRange';
 import { ZipReadError, readZipEntries, type ZipFileEntry } from '../lib/zipReader';
 import { defineRoute } from '../middleware/defineRoute';
-import { classify } from '../security/bindClassify';
 
 interface AppearanceRequest {
   readonly id: string;
@@ -203,17 +203,7 @@ export function validatePackArchive(buffer: Buffer): { pack: AppearancePack; fil
 }
 
 function isPublicAddress(address: string): boolean {
-  const family = net.isIP(address);
-  if (family === 0) return false;
-  if (classify(address) !== 'public') return false;
-  if (family === 4) {
-    const [a, b] = address.split('.').map(Number);
-    if (a === 0 || a === 100 && b !== undefined && b >= 64 && b <= 127 || a !== undefined && a >= 224) return false;
-    return true;
-  }
-  const lower = address.toLowerCase();
-  if (lower.startsWith('::ffff:')) return isPublicAddress(lower.slice(7));
-  return !(lower === '::' || lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('ff'));
+  return net.isIP(address) !== 0 && !isBlockedIp(address);
 }
 
 async function defaultResolveHost(host: string): Promise<readonly string[]> {

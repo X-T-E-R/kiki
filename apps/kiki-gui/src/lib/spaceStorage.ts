@@ -234,9 +234,6 @@ export const GLOBAL_STORAGE_KEYS = [
   // The once-per-device "this is Auto mode" line on the first approval card
   // (`components/Interactions.tsx`); same reason as `kiki.firstRun`.
   'kiki.firstRun.autoExplained',
-  // Which settings navigation layout (`lib/settingsIaPrototype.ts`) this device
-  // shows. It selects UI over generic buckets, never a home's own ids.
-  'kiki.settingsIaPrototype',
   // Device-level conversation read cursors and triage marks
   // (`@kiki/session-core/settings` sessionReadState.ts / sessionTriage.ts);
   // their keys inside the value are already space-qualified conversation refs.

@@ -9334,3 +9334,137 @@ it('preserves running state for a live active turn in readProjectedColdTurn with
     await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
   }
 }, 30_000);
+
+it('logs a structured warning when wire prefix witness capture fails during shared evicted-tail snapshot without breaking reads', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'kiki-transcript-witness-warn-'));
+  const wirePath = join(home, 'sessions', 'ws', 's-witness-warn', 'agents', 'main', 'wire.jsonl');
+  await mkdir(dirname(wirePath), { recursive: true });
+  const wireLines = [
+    JSON.stringify({ type: 'metadata', protocol_version: '1.1', time: 1_000 }),
+    JSON.stringify({ type: 'turn.prompt', turnId: 1, promptId: 'p1', input: [{ type: 'text', text: 'first turn' }], origin: { kind: 'user' }, time: 1_100 }),
+    JSON.stringify({ type: 'turn.ended', turnId: 1, reason: 'completed', time: 1_200 }),
+    JSON.stringify({ type: 'turn.prompt', turnId: 2, promptId: 'p2', input: [{ type: 'text', text: 'second turn' }], origin: { kind: 'user' }, time: 1_300 }),
+    JSON.stringify({ type: 'turn.ended', turnId: 2, reason: 'completed', time: 1_400 }),
+  ];
+  await writeFixtureFile(wirePath, `${wireLines.join('\n')}\n`);
+  const bus = new EventEmitter();
+  const agentAccessor = {
+    get: (token: unknown) => {
+      if (token === IEventBus) return { subscribe: (fn: (event: Event2) => void) => { bus.on('e', fn); return { dispose: () => bus.off('e', fn) }; } };
+      if (token === IAgentLoopService) return { status: () => ({ state: 'idle' }) };
+      if (token === IAgentActivityView) return { state: () => ({ turn: undefined }) };
+      if (token === IAgentTaskService) return { list: () => [] };
+      if (token === IAgentPromptService) return { list: () => ({ active: undefined, pending: [] }) };
+      return undefined;
+    },
+  };
+  const mainHandle = { id: 'main', accessor: agentAccessor };
+  const sessionScope = {
+    id: 's-witness-warn',
+    workspaceId: 'ws',
+    accessor: {
+      get: (token: unknown) => {
+        if (token === IAgentLifecycleService) {
+          return {
+            list: () => [mainHandle],
+            get: (id: string) => id === 'main' ? mainHandle : undefined,
+            onDidCreate: () => ({ dispose: () => {} }),
+            onDidDispose: () => ({ dispose: () => {} }),
+          };
+        }
+        if (token === ISessionMetadata) return { read: async () => ({ agents: {} }) };
+        if (token === ISessionInteractionService) {
+          return {
+            listPending: () => [],
+            onDidChangePending: () => ({ dispose: () => {} }),
+            onDidResolve: () => ({ dispose: () => {} }),
+          };
+        }
+        return undefined;
+      },
+    },
+  };
+  const core = {
+    accessor: {
+      get: (token: unknown) => {
+        if (token === ISessionIndex) {
+          return { get: async (id: string) => id === 's-witness-warn' ? { id, workspaceId: 'ws', updatedAt: 1 } : undefined };
+        }
+        if (token === ISessionLifecycleService) {
+          return {
+            get: (id: string) => id === 's-witness-warn' ? sessionScope : undefined,
+            onDidClose: () => ({ dispose: () => {} }),
+          };
+        }
+        if (token === ISessionManager) {
+          return {
+            get: (id: string) => id === 's-witness-warn' ? sessionScope : undefined,
+            list: () => [sessionScope],
+          };
+        }
+        return undefined;
+      },
+    },
+  } as unknown as Scope;
+  const rawLines: string[] = [];
+  const { pino } = await import('pino');
+  const logger = pino(
+    { level: 'warn', base: { name: 'kimi-server-v2' } },
+    { write: (chunk: string) => { rawLines.push(chunk); } },
+  );
+  const service = new TranscriptService({
+    homeDir: home,
+    core,
+    logger,
+  });
+  try {
+    const store = service.forSessionLive('s-witness-warn')!;
+    await service.whenReady('s-witness-warn');
+    const liveMain = store.getAgent('main')!;
+    liveMain.releaseDurableTurns([liveMain.getTurn('t2')!], { tailTurns: 0, maxBytes: 1 });
+    expect(liveMain.hasEvictedTail).toBe(true);
+
+    const corruptManifestPath = `${wirePath}.segments.json`;
+    await writeFile(corruptManifestPath, '{corrupt-json');
+
+    const internal = service as unknown as {
+      readScreenSnapshot: (...args: unknown[]) => Promise<AgentTranscriptSnapshot | undefined>;
+    };
+    const originalRead = internal.readScreenSnapshot.bind(service);
+    vi.spyOn(internal, 'readScreenSnapshot').mockImplementation(async (...args: unknown[]) => {
+      await rm(corruptManifestPath, { force: true });
+      const snapshot = await originalRead(...args);
+      await writeFile(corruptManifestPath, '{corrupt-json');
+      return snapshot;
+    });
+
+    const recovered = await service.ensureAgentHistory('s-witness-warn', 'main', { tailFirst: true });
+    expect(recovered?.getItems().filter((item) => item.kind === 'turn').map((item) => item.turnId)).toEqual(['t1', 't2']);
+
+    const joinedOutput = rawLines.join('\n');
+    expect(joinedOutput).not.toContain(home);
+    expect(joinedOutput).not.toContain('wire.jsonl');
+    const parsedLogs = rawLines.map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(parsedLogs).toContainEqual(expect.objectContaining({
+      sessionId: 's-witness-warn',
+      agentId: 'main',
+      phase: 'before_snapshot',
+      errorName: 'StorageError',
+      errorCode: 'storage.corrupted',
+      errorReason: 'manifest',
+      msg: 'transcript: failed to capture wire prefix witness before shared tail snapshot',
+    }));
+    expect(parsedLogs).toContainEqual(expect.objectContaining({
+      sessionId: 's-witness-warn',
+      agentId: 'main',
+      phase: 'after_snapshot',
+      errorName: 'StorageError',
+      errorCode: 'storage.corrupted',
+      errorReason: 'manifest',
+      msg: 'transcript: failed to capture wire prefix witness after shared tail snapshot',
+    }));
+  } finally {
+    service.dispose();
+    await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+  }
+}, 30_000);

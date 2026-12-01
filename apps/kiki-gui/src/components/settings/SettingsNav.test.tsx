@@ -11,7 +11,6 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { I18nProvider } from '../../i18n';
-import { writeIaPrototypeMode } from '../../lib/settingsIaPrototype';
 import { SettingsNav } from './SettingsNav';
 import { UnknownSettingsSection } from './UnknownSection';
 
@@ -76,7 +75,7 @@ const noop = () => {};
 
 describe('SettingsNav grouped tree', () => {
   it('ignores stored prototype mode, renders no picker, keeps the 8 groups, and uses real names for renamed leaves', async () => {
-    writeIaPrototypeMode('objects');
+    localStorage.setItem('kiki.settingsIaPrototype', 'objects');
     try {
       const container = await render(
         <SettingsNav active="connection" searchFocusToken={null} onNavigate={noop} onSearchHit={noop} />,
@@ -100,7 +99,7 @@ describe('SettingsNav grouped tree', () => {
       expect(leafText('browser-control')).toBe('Browser & computer');
       expect(leafText('developer')).toBe('Developer & labs');
     } finally {
-      writeIaPrototypeMode(null);
+      localStorage.removeItem('kiki.settingsIaPrototype');
     }
   });
 
