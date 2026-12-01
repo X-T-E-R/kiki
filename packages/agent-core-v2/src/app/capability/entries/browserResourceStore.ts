@@ -157,7 +157,7 @@ export async function updateBrowserChrome(home: string, report: BrowserResourceR
 
 export const CODEX_BRIDGE_DIRECTORY = 'codex-browser-bridge-1.11.1-kiki-no-resend-r1';
 export const CODEX_BRIDGE_VENDOR_DIR = 'apps/kimi-code/vendor/codex-browser-bridge/win32-x64';
-export const CODEX_BRIDGE_RELEASE_COMMIT = '0d160973e1421f34f3e50f16f690f22163b69352';
+export const CODEX_BRIDGE_RELEASE_COMMIT = '4c4c60606825ef50b8bc8668c0078c0bee334e8d';
 export const CODEX_BRIDGE_FILE_NAMES = ['codex-browser-bridge.exe', 'LICENSE', 'build.json', 'kiki-no-resend-r1.patch'] as const;
 export const CODEX_BRIDGE_FILE_SHA256: Readonly<Record<(typeof CODEX_BRIDGE_FILE_NAMES)[number], string>> = {
   'codex-browser-bridge.exe': '3cbb566b6671e846d945ffb230196278af17100124d284d8bf2a4e6037773c53',
