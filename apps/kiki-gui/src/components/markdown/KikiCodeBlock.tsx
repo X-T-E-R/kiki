@@ -25,6 +25,7 @@ import { pushToast } from '../../lib/toasts';
 import { Icon } from '../icons';
 import { registerCodeBlockBody, unwrapDomAnnotationMarks } from './domAnnotationMarks';
 import { useMermaidEngine } from './streamdown-plugins';
+import { toXmlSvg } from './mermaidSvg';
 import { useStreamdownRuntime } from './streamdown-runtime';
 
 /** A settled fence longer than this collapses behind "View more". */
@@ -97,7 +98,7 @@ function KikiMermaidBlock({ children, isIncomplete }: PreProps) {
     const id = `kiki-mermaid-${theme}-${++nextDiagramId}`;
     void engine.getMermaid({ theme }).render(id, code).then(({ svg }) => {
       if (!active) return;
-      const nextUrl = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }));
+      const nextUrl = URL.createObjectURL(new Blob([toXmlSvg(svg)], { type: 'image/svg+xml' }));
       const previousUrl = activeUrlRef.current;
       activeUrlRef.current = nextUrl;
       if (previousUrl !== undefined) URL.revokeObjectURL(previousUrl);
