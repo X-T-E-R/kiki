@@ -3542,7 +3542,7 @@ export function Sidebar({
   const hasLoaderRow = hasAnyMoreSessions || demandErrorPresent;
   const virtualCount = listWindowed ? flatSessionEntries.length + (hasLoaderRow ? 1 : 0) : 0;
 
-  const listVirtualizer = useVirtualizer({
+  const listVirtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>({
     count: virtualCount,
     getScrollElement: () => listRef.current,
     rangeExtractor: extractVirtualRange,
@@ -3562,7 +3562,7 @@ export function Sidebar({
     initialRect: { width: 260, height: 640 },
     measureElement: (element, _entry, instance) => {
       const height = Math.round(element.getBoundingClientRect().height);
-      return height > 0 ? height : instance.options.estimateSize(Number(element.dataset.index ?? 0));
+      return height > 0 ? height : instance.options.estimateSize(Number(element.dataset['index'] ?? 0));
     },
     observeElementRect: (instance, cb) => {
       const el = instance.scrollElement;
@@ -6364,7 +6364,7 @@ function SearchResults({
   }, [resultsWindowed, personas, local.workspaces, local.sessions, search.hits, t]);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const virtualizer = useVirtualizer({
+  const virtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>({
     count: resultsWindowed ? flatResults.length : 0,
     getScrollElement: () => scrollRef.current,
     estimateSize: (index) => {
@@ -6378,7 +6378,7 @@ function SearchResults({
     initialRect: { width: 260, height: 640 },
     measureElement: (element, _entry, instance) => {
       const height = Math.round(element.getBoundingClientRect().height);
-      return height > 0 ? height : instance.options.estimateSize(Number(element.dataset.index ?? 0));
+      return height > 0 ? height : instance.options.estimateSize(Number(element.dataset['index'] ?? 0));
     },
     observeElementRect: (instance, cb) => {
       const el = instance.scrollElement;

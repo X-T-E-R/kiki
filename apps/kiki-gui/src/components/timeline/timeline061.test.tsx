@@ -180,7 +180,7 @@ describe('0.6.1 failureText & TimelineErrorCallout (Release Gate 2)', () => {
     await act(async () => {
       copyBtn.click();
     });
-    expect(copyBtn.dataset.copyState).not.toBe('copied');
+    expect(copyBtn.dataset['copyState']).not.toBe('copied');
     expect(container.querySelector('[data-error-message]')?.className).toContain('select-text');
   });
 
@@ -543,9 +543,9 @@ describe('0.6.1 MobileTranscript parity (Reply & Message modes)', () => {
     const detailsToggle = container.querySelector<HTMLButtonElement>('[data-mobile-step-injections-toggle]');
     expect(detailsToggle).not.toBeNull();
     act(() => { detailsToggle?.click(); });
-    const items = [...container.querySelectorAll('[data-mobile-injection-item]')];
+    const items = [...container.querySelectorAll<HTMLElement>('[data-mobile-injection-item]')];
     expect(items.length).toBe(3);
-    expect(items.map((el) => el.dataset.mobileDetailKind)).toEqual([
+    expect(items.map((el) => el.dataset['mobileDetailKind'])).toEqual([
       'system:hook_result',
       'system:cron_job',
       'skill:web-craft',
@@ -644,7 +644,7 @@ describe('0.6.1 MobileTranscript parity (Reply & Message modes)', () => {
     const actionBtns = [...singlePrimaryTail.querySelectorAll<HTMLButtonElement>('[data-error-actions] [data-error-action]')];
     const primaryBtns = actionBtns.filter((btn) => btn.className.includes('bg-ink/[0.06]'));
     expect(primaryBtns).toHaveLength(1);
-    expect(primaryBtns[0].dataset.errorAction).toBe('switch-model');
+    expect(primaryBtns[0]!.dataset['errorAction']).toBe('switch-model');
 
     const steerBlock = {
       kind: 'user' as const,
