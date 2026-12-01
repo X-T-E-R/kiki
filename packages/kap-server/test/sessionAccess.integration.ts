@@ -3,7 +3,7 @@ import { writeFile } from 'node:fs/promises';
 import { createHash, randomBytes } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { request as httpRequest } from 'node:http';
-import { getLiveSessionById, IAgentLifecycleService, IAgentLoopService, IAgentProfileService, IModelService, IProviderService, ISessionAgentProfileCatalog, SessionAgentProfileCatalogService, AGENT_PROFILE_SOURCE_PRIORITY, ISessionMediaStore, ISessionContext, IBlobStore, IBootstrapService, agentScopeOf, sessionScopeOf, workspacePersistenceScope, IAgentExecutorRegistry, closeSessionById, IWorkAdmissionService, IFileSystemStorageService, IAgentContextMemoryService, IAgentTokenCountingService, ISessionApprovalService, ISessionInteractionService, ISessionQuestionService, IAgentFullCompactionService, IAgentConversationUndoService } from '@kiki/agent-core-v2';
+import { getLiveSessionById, IAgentLifecycleService, IAgentLoopService, IAgentProfileService, IConfigService, IModelService, IProviderService, ISessionAgentProfileCatalog, SessionAgentProfileCatalogService, AGENT_PROFILE_SOURCE_PRIORITY, ISessionMediaStore, ISessionMetadata, ISessionContext, IBlobStore, IBootstrapService, agentScopeOf, sessionScopeOf, workspacePersistenceScope, IAgentExecutorRegistry, closeSessionById, IWorkAdmissionService, IFileSystemStorageService, IAgentContextMemoryService, IAgentTokenCountingService, ISessionApprovalService, ISessionInteractionService, ISessionQuestionService, IAgentFullCompactionService, IAgentConversationUndoService } from '@kiki/agent-core-v2';
 import { describe, expect, it, vi } from 'vitest';
 import { startServer } from '../src/start';
 import { bearerToken } from './helpers/auth';
@@ -694,6 +694,9 @@ describe('server-v2 session access REST integration', () => {
       expect(preTurnModels.body.data.current).toMatchObject({
         model: 'stub',
         model_name: 'Stub Primary',
+        thinking: true,
+        thinking_effort: 'high',
+        permission_mode: 'auto',
         plan_mode: false,
       });
       expect(preTurnModels.body.data.models).toEqual(expect.arrayContaining([
@@ -734,7 +737,14 @@ describe('server-v2 session access REST integration', () => {
       const coldModels = await request<typeof preTurnModels.body.data>('GET', `/api/sessions/${sessionId}/models`, token);
       expect(coldModels.status).toBe(200);
       expect(coldModels.body.code).toBe(0);
-      expect(coldModels.body.data.current.model).toBe('stub');
+      expect(coldModels.body.data.current).toMatchObject({
+        model: 'stub',
+        model_name: 'Stub Primary',
+        thinking: true,
+        thinking_effort: 'high',
+        permission_mode: 'auto',
+        plan_mode: false,
+      });
       expect(JSON.stringify(coldModels.body.data)).not.toContain(secretApiKey);
       expect(JSON.stringify(coldModels.body.data)).not.toContain(privateBaseUrl);
       expect(getLiveSessionById(core.accessor, sessionId)).toBeUndefined();
@@ -997,5 +1007,218 @@ describe('server-v2 session access REST integration', () => {
     const rejected = await request('GET', `/api/sessions/${sessionId}`, token.token);
     expect(rejected.status).toBe(401);
     expect(rejected.body.code).toBe(40101);
+  });
+
+  it('resolves pre-turn effective thinking_effort and permission_mode across empty live, unbound main, cold, and external sessions', async () => {
+    const core = fixture.server!.core;
+    const models = core.accessor.get(IModelService);
+    await models.set('stub', {
+      ...models.get('stub'),
+      displayName: 'Stub High Default',
+      supportEfforts: ['low', 'medium', 'high', 'xhigh'],
+      defaultEffort: 'high',
+      capabilities: ['thinking', 'tool_use'],
+    });
+    await models.set('stub-plain', {
+      ...models.get('stub'),
+      displayName: 'Stub No Thinking',
+      supportEfforts: undefined,
+      defaultEffort: undefined,
+      capabilities: ['tool_use'],
+    });
+    await models.set('stub-nodefault', {
+      ...models.get('stub'),
+      displayName: 'Stub No Default Effort',
+      supportEfforts: ['low', 'high'],
+      defaultEffort: undefined,
+      capabilities: ['thinking', 'tool_use'],
+    });
+
+    const emptyLiveId = await fixture.createSession(fixture.home!, false);
+    const emptyLiveSession = getLiveSessionById(core.accessor, emptyLiveId)!;
+    const emptyLiveToken = await issueToken(emptyLiveId, ['read']);
+    const emptyLiveRes = await request<{
+      executor_id: string;
+      current: { model: string | null; thinking: boolean | null; thinking_effort: string | null; permission_mode: string | null; plan_mode: boolean };
+    }>('GET', `/api/sessions/${emptyLiveId}/models`, emptyLiveToken.token);
+    expect(emptyLiveRes.body.code, emptyLiveRes.body.msg).toBe(0);
+    expect(emptyLiveRes.body.data.current).toMatchObject({
+      model: 'stub',
+      thinking: true,
+      thinking_effort: 'high',
+      permission_mode: 'auto',
+      plan_mode: false,
+    });
+    expect(emptyLiveSession.accessor.get(IAgentLifecycleService).get('main')).toBeUndefined();
+
+    const config = core.accessor.get(IConfigService);
+    const prevThinking = config.get('thinking');
+    const prevDefaultPerm = config.get('defaultPermissionMode');
+    await config.replace('thinking', { enabled: false });
+    await config.replace('defaultPermissionMode', 'review');
+    try {
+      const disabledThinkingRes = await request<typeof emptyLiveRes.body.data>('GET', `/api/sessions/${emptyLiveId}/models`, emptyLiveToken.token);
+      expect(disabledThinkingRes.body.data.current).toMatchObject({
+        model: 'stub',
+        thinking: true,
+        thinking_effort: 'high',
+        permission_mode: 'review',
+      });
+    } finally {
+      await config.replace('thinking', prevThinking);
+      await config.replace('defaultPermissionMode', prevDefaultPerm);
+    }
+    expect(emptyLiveSession.accessor.get(IAgentLifecycleService).get('main')).toBeUndefined();
+
+    const catalog = emptyLiveSession.accessor.get(ISessionAgentProfileCatalog) as SessionAgentProfileCatalogService;
+    catalog.setContribution('model-profile-effort', {
+      profiles: [{
+        ...catalog.getDefault(),
+        modelProfiles: [{ alias: 'stub', thinkingEffort: 'xhigh' }],
+      }],
+    }, AGENT_PROFILE_SOURCE_PRIORITY.explicit);
+    const overriddenRes = await request<typeof emptyLiveRes.body.data>('GET', `/api/sessions/${emptyLiveId}/models`, emptyLiveToken.token);
+    expect(overriddenRes.body.data.current).toMatchObject({
+      model: 'stub',
+      thinking: true,
+      thinking_effort: 'xhigh',
+      permission_mode: 'auto',
+    });
+    catalog.removeContribution('model-profile-effort');
+    expect(emptyLiveSession.accessor.get(IAgentLifecycleService).get('main')).toBeUndefined();
+
+    await closeSessionById(core.accessor, emptyLiveId);
+    expect(getLiveSessionById(core.accessor, emptyLiveId)).toBeUndefined();
+    const coldEmptyRes = await request<typeof emptyLiveRes.body.data>('GET', `/api/sessions/${emptyLiveId}/models`, emptyLiveToken.token);
+    expect(coldEmptyRes.body.code, coldEmptyRes.body.msg).toBe(0);
+    expect(coldEmptyRes.body.data.current).toMatchObject({
+      model: 'stub',
+      thinking: true,
+      thinking_effort: 'high',
+      permission_mode: 'auto',
+      plan_mode: false,
+    });
+    expect(getLiveSessionById(core.accessor, emptyLiveId)).toBeUndefined();
+
+    const unboundMainId = await fixture.createSession(fixture.home!, true);
+    const unboundMainSession = getLiveSessionById(core.accessor, unboundMainId)!;
+    const main = unboundMainSession.accessor.get(IAgentLifecycleService).get('main')!;
+    expect(main.accessor.get(IAgentProfileService).getModel()).toBe('');
+    const unboundMainToken = await issueToken(unboundMainId, ['read']);
+    const unboundMainRes = await request<typeof emptyLiveRes.body.data>('GET', `/api/sessions/${unboundMainId}/models`, unboundMainToken.token);
+    expect(unboundMainRes.body.code, unboundMainRes.body.msg).toBe(0);
+    expect(unboundMainRes.body.data.current).toMatchObject({
+      model: 'stub',
+      thinking: true,
+      thinking_effort: 'high',
+      permission_mode: 'manual',
+    });
+    expect(main.accessor.get(IAgentProfileService).getModel()).toBe('');
+
+    const plainCatalog = unboundMainSession.accessor.get(ISessionAgentProfileCatalog) as SessionAgentProfileCatalogService;
+    plainCatalog.setContribution('plain-default', {
+      profiles: [{ ...plainCatalog.getDefault(), modelAlias: 'stub-plain' }],
+    }, AGENT_PROFILE_SOURCE_PRIORITY.explicit);
+    const plainRes = await request<typeof emptyLiveRes.body.data>('GET', `/api/sessions/${unboundMainId}/models`, unboundMainToken.token);
+    expect(plainRes.body.data.current).toMatchObject({
+      model: 'stub-plain',
+      thinking: false,
+      thinking_effort: 'off',
+      permission_mode: 'manual',
+    });
+    plainCatalog.setContribution('plain-default', {
+      profiles: [{ ...plainCatalog.getDefault(), modelAlias: 'stub-nodefault' }],
+    }, AGENT_PROFILE_SOURCE_PRIORITY.explicit);
+    const noDefaultRes = await request<typeof emptyLiveRes.body.data>('GET', `/api/sessions/${unboundMainId}/models`, unboundMainToken.token);
+    expect(noDefaultRes.body.data.current).toMatchObject({
+      model: 'stub-nodefault',
+      thinking: null,
+      thinking_effort: null,
+      permission_mode: 'manual',
+    });
+    plainCatalog.removeContribution('plain-default');
+
+    const externalOwnerId = await fixture.createSession(fixture.home!, true);
+    const externalOwnerSession = getLiveSessionById(core.accessor, externalOwnerId)!;
+    await externalOwnerSession.accessor.get(ISessionMetadata).update({
+      custom: {
+        externalClient: {
+          connectionId: 'fixture-ext-conn',
+          clientName: 'Fixture external client',
+          sessionRef: 'fixture-ext-ref',
+          driver: 'external',
+        },
+      },
+    });
+    const externalOwnerMain = externalOwnerSession.accessor.get(IAgentLifecycleService).get('main')!;
+    await externalOwnerMain.accessor.get(IAgentProfileService).bind({ driver: 'external' });
+    const externalOwnerToken = await issueToken(externalOwnerId, ['read']);
+    const externalOwnerLive = await request<typeof emptyLiveRes.body.data>('GET', `/api/sessions/${externalOwnerId}/models`, externalOwnerToken.token);
+    expect(externalOwnerLive.body.code, externalOwnerLive.body.msg).toBe(0);
+    expect(externalOwnerLive.body.data.current).toMatchObject({
+      model: null,
+      thinking: null,
+      thinking_effort: null,
+    });
+    await closeSessionById(core.accessor, externalOwnerId);
+    const externalOwnerCold = await request<typeof emptyLiveRes.body.data>('GET', `/api/sessions/${externalOwnerId}/models`, externalOwnerToken.token);
+    expect(externalOwnerCold.body.code, externalOwnerCold.body.msg).toBe(0);
+    expect(externalOwnerCold.body.data.current).toMatchObject({
+      model: null,
+      thinking: null,
+      thinking_effort: null,
+    });
+    expect(getLiveSessionById(core.accessor, externalOwnerId)).toBeUndefined();
+  });
+
+  it.each([
+    [undefined, undefined, null, null, null],
+    ['harness-id', 'high', 'harness-id', true, 'high'],
+    ['harness-id', 'off', 'harness-id', false, 'off'],
+  ] as const)('resolves pre-turn external executor thinking_effort without leaking native defaults (model: %s, effort: %s)', async (
+    declaredModel,
+    declaredEffort,
+    expectedModel,
+    expectedThinking,
+    expectedEffort,
+  ) => {
+    const core = fixture.server!.core;
+    const frontmatter = [
+      'executor: example-acp',
+      ...(declaredModel === undefined ? [] : [`model_alias: ${declaredModel}`]),
+      ...(declaredEffort === undefined ? [] : [`thinking_effort: ${declaredEffort}`]),
+    ].join('\n');
+    await writeFile(join(fixture.home!, 'SYSTEM.md'), `---\n${frontmatter}\n---\nExternal default profile`);
+    const sessionId = await fixture.createSession(fixture.home!, false);
+    const token = await issueToken(sessionId, ['read']);
+    const liveRes = await request<{
+      executor_id: string;
+      current: { model: string | null; thinking: boolean | null; thinking_effort: string | null; permission_mode: string | null };
+    }>('GET', `/api/sessions/${sessionId}/models`, token.token);
+    expect(liveRes.body.code, liveRes.body.msg).toBe(0);
+    expect(liveRes.body.data).toMatchObject({
+      executor_id: 'example-acp',
+      current: {
+        model: expectedModel,
+        thinking: expectedThinking,
+        thinking_effort: expectedEffort,
+        permission_mode: 'auto',
+      },
+    });
+    expect(getLiveSessionById(core.accessor, sessionId)!.accessor.get(IAgentLifecycleService).get('main')).toBeUndefined();
+
+    await closeSessionById(core.accessor, sessionId);
+    const coldRes = await request<typeof liveRes.body.data>('GET', `/api/sessions/${sessionId}/models`, token.token);
+    expect(coldRes.body.code, coldRes.body.msg).toBe(0);
+    expect(coldRes.body.data).toMatchObject({
+      executor_id: 'example-acp',
+      current: {
+        model: expectedModel,
+        thinking: expectedThinking,
+        thinking_effort: expectedEffort,
+        permission_mode: 'auto',
+      },
+    });
+    expect(getLiveSessionById(core.accessor, sessionId)).toBeUndefined();
   });
 });

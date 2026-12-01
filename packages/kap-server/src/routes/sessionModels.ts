@@ -10,20 +10,36 @@ import {
   IKosongConfigService,
   IModelCatalog,
   IModelService,
+  IProtocolAdapterRegistry,
   ISessionAgentProfileCatalog,
+  ISessionContext,
   ISessionIndex,
   ISessionLegacyService,
   ISessionManager,
+  ISessionMetadata,
   IWorkspaceService,
   MAIN_AGENT_ID,
   type Scope,
 } from '@kiki/agent-core-v2';
+import { resolveMainThinkingCandidate } from '@kiki/agent-core-v2/agent/profile/mainModelCandidate';
+import { resolveProfileThinkingDefault } from '@kiki/agent-core-v2/app/agentProfileCatalog/modelProfileOverlay';
+import { THINKING_SECTION } from '@kiki/agent-core-v2/app/kosongConfig/configSection';
+import { IPersonaStore } from '@kiki/agent-core-v2/app/persona/personaStore';
 import { resolveSessionModelBinding } from '@kiki/agent-core-v2/app/sessionLegacy/sessionLegacyService';
 import { resolveEffectiveSessionModel } from '@kiki/agent-core-v2/app/sessionLegacy/sessionModel';
+import { modelWithUsage } from '@kiki/agent-core-v2/kosong/model/parameters';
+import {
+  drivesThinkingThroughTraits,
+  requiresStrictThinkingValidation,
+  resolveForcedThinkingEffort,
+  resolveThinkingEffortForModel,
+  type ThinkingConfig,
+} from '@kiki/agent-core-v2/kosong/model/thinking';
 import {
   PERSISTED_AGENT_PROFILE_INLINE_BYTE_BUDGET,
   readPersistedAgentProfileSnapshot,
 } from '@kiki/agent-core-v2/session/agentProfileSnapshot';
+import { isExternalClientMain } from '@kiki/agent-core-v2/session/sessionMetadata/sessionMetadata';
 import { createUnscopedAgentProfileCatalog } from '@kiki/agent-core-v2/workspace/workspaceAgentProfileLoader/unscopedAgentProfileCatalog';
 import {
   ErrorCode,
@@ -43,6 +59,7 @@ import { readColdSessionMeta } from '../services/snapshot/coldSessionMeta';
 import type { ProviderQuotaService } from '../usage/quota/service';
 import { projectAgentModelMenu } from './agentModelMenu';
 import { resolveBoundPanelProfile, type PanelProfileDefinition } from './agentPanelProfileResolution';
+import { resolveSessionPersonaId } from './sessionPersona';
 import { trySendMappedError } from './_error';
 
 interface SessionModelsRouteHost {
@@ -130,6 +147,72 @@ async function resolveQuotaSummary(
   }
 }
 
+async function readPersonaThinkingEffort(
+  core: Scope,
+  personaId: string | undefined,
+): Promise<string | undefined> {
+  if (personaId === undefined) return undefined;
+  try {
+    return (await core.accessor.get(IPersonaStore).get(personaId))?.definition.thinkingEffort;
+  } catch {
+    return undefined;
+  }
+}
+
+function resolvePreTurnThinkingEffort(
+  core: Scope,
+  executorId: string,
+  currentModel: string | null,
+  profile: PanelProfileDefinition | undefined,
+  personaThinking: string | undefined,
+): string | null {
+  if (executorId !== 'native') {
+    const requested = resolveMainThinkingCandidate({
+      personaThinking,
+      profileThinking: resolveProfileThinkingDefault(profile, currentModel ?? '', (id) => id),
+    });
+    return requested ?? null;
+  }
+  if (currentModel === null || currentModel === '') return null;
+  const modelsSvc = core.accessor.get(IModelService);
+  const resolvedId = modelsSvc.resolveId(currentModel) ?? currentModel;
+  let rawModel;
+  try {
+    rawModel = core.accessor.get(IModelCatalog).get(resolvedId);
+  } catch {
+    return null;
+  }
+  const model = modelWithUsage(rawModel, 'main');
+  const thinkingConfig = core.accessor.get(IConfigService).get<ThinkingConfig>(THINKING_SECTION);
+  const requestedThinking = resolveMainThinkingCandidate({
+    personaThinking,
+    profileThinking: resolveProfileThinkingDefault(profile, resolvedId, (id) => modelsSvc.resolveId(id)),
+  });
+  const strictValidation = requiresStrictThinkingValidation(
+    core.accessor.get(IProtocolAdapterRegistry),
+    model.protocol,
+    model.providerType,
+  );
+  let base;
+  try {
+    base = resolveThinkingEffortForModel(
+      requestedThinking,
+      thinkingConfig,
+      model,
+      strictValidation,
+      true,
+      model.id,
+    );
+  } catch {
+    return null;
+  }
+  return resolveForcedThinkingEffort(
+    thinkingConfig?.forcedEffort,
+    base,
+    drivesThinkingThroughTraits(model.providerType),
+  ) ?? base;
+}
+
 async function resolveSessionModels(
   core: Scope,
   sessionId: string,
@@ -139,9 +222,12 @@ async function resolveSessionModels(
   const manager = core.accessor.get(ISessionManager);
   const live = manager.get(sessionId);
   let executorId = 'native';
+  let externallyDriven = false;
+  let explicitExternalModel: string | null = null;
   let profile: PanelProfileDefinition | undefined;
   let frozenProfile = false;
   let explicitThinkingLevel: string | undefined;
+  let personaThinking: string | undefined;
 
   if (live === undefined) {
     if (manager.isEphemeral(sessionId)) {
@@ -162,13 +248,14 @@ async function resolveSessionModels(
       signal,
       { inlineByteBudget: PERSISTED_AGENT_PROFILE_INLINE_BYTE_BUDGET, skipRequestAndMcp: true },
     );
+    externallyDriven = snapshot?.driver === 'external' || (saved !== undefined && isExternalClientMain(saved, MAIN_AGENT_ID));
     const workspaceRoot =
       saved?.worktree?.sourceRoot ??
       summary.worktree?.sourceRoot ??
       saved?.cwd ??
       summary.cwd ??
       (await core.accessor.get(IWorkspaceService).get(summary.workspaceId))?.root;
-    const preview = workspaceRoot === undefined
+    const preview = externallyDriven || workspaceRoot === undefined
       ? undefined
       : createUnscopedAgentProfileCatalog(
           core.accessor.get(IInstantiationService),
@@ -181,22 +268,50 @@ async function resolveSessionModels(
       const modelsSvc = core.accessor.get(IModelService);
       await modelsSvc.ready;
       const defaultProfile = preview?.catalog.getDefault();
-      const binding = resolveEffectiveSessionModel(modelsSvc, snapshot ?? {}, defaultProfile);
-      executorId = binding.executorId;
-      const profileName =
-        snapshot?.profileName ??
-        snapshot?.boundProfile?.name ??
-        snapshot?.execution?.selection.profile ??
-        defaultProfile?.name;
-      profile = preview === undefined
-        ? snapshot?.boundProfile
-        : resolveBoundPanelProfile(preview.catalog, profileName, snapshot?.profileDefinitionId, {
-            bound: snapshot?.boundProfile,
-            metadataMain: true,
-          }).profile ?? defaultProfile;
-      frozenProfile = snapshot?.boundProfile !== undefined && profile === snapshot.boundProfile;
-      if (snapshot?.thinkingLevel !== undefined && snapshot.thinkingLevel !== '') {
-        explicitThinkingLevel = snapshot.thinkingLevel;
+      if (externallyDriven) {
+        executorId = snapshot?.executorId ?? 'native';
+        explicitExternalModel = snapshot?.modelAlias && snapshot.modelAlias !== '' ? snapshot.modelAlias : null;
+        profile = snapshot?.boundProfile;
+        frozenProfile = snapshot?.boundProfile !== undefined;
+        if (snapshot?.thinkingEffortExplicit === true || snapshot?.execution?.effective.thinking !== undefined) {
+          const candidateEffort = snapshot.thinkingLevel || snapshot.execution?.effective.thinking;
+          if (candidateEffort !== undefined && candidateEffort !== '') {
+            explicitThinkingLevel = candidateEffort;
+          }
+        }
+      } else {
+        const binding = resolveEffectiveSessionModel(modelsSvc, snapshot ?? {}, defaultProfile);
+        executorId = binding.executorId;
+        const profileName =
+          snapshot?.profileName ??
+          snapshot?.boundProfile?.name ??
+          snapshot?.execution?.selection.profile ??
+          defaultProfile?.name;
+        profile = preview === undefined
+          ? snapshot?.boundProfile
+          : resolveBoundPanelProfile(preview.catalog, profileName, snapshot?.profileDefinitionId, {
+              bound: snapshot?.boundProfile,
+              metadataMain: true,
+            }).profile ?? defaultProfile;
+        frozenProfile = snapshot?.boundProfile !== undefined && profile === snapshot.boundProfile;
+        const hasBoundThinking = executorId !== 'native'
+          ? snapshot?.thinkingEffortExplicit === true || snapshot?.execution?.effective.thinking !== undefined
+          : snapshot?.modelAlias !== undefined && snapshot.modelAlias !== '';
+        if (hasBoundThinking) {
+          const candidateEffort = snapshot?.thinkingLevel || snapshot?.execution?.effective.thinking;
+          if (candidateEffort !== undefined && candidateEffort !== '') {
+            explicitThinkingLevel = candidateEffort;
+          }
+        } else {
+          const personaId = snapshot?.personaId ?? resolveSessionPersonaId(core, {
+            ...summary,
+            personaId: mainMetadata?.personaId ?? summary.personaId,
+            custom: saved?.custom ?? summary.custom,
+          });
+          personaThinking =
+            snapshot?.persona?.definition.thinkingEffort ??
+            await readPersonaThinkingEffort(core, personaId);
+        }
       }
     } finally {
       await preview?.dispose();
@@ -205,37 +320,91 @@ async function resolveSessionModels(
     const main = live.accessor.get(IAgentLifecycleService).get(MAIN_AGENT_ID);
     const catalog = live.accessor.get(ISessionAgentProfileCatalog);
     await catalog.ready;
-    const binding = await resolveSessionModelBinding(live);
-    executorId = binding.executorId;
-    if (main !== undefined) {
-      const data = main.accessor.get(IAgentProfileService).data();
-      profile = resolveBoundPanelProfile(catalog, data.profileName, data.profileDefinitionId, {
-        bound: data.boundProfile,
-        metadataMain: true,
-      }).profile ?? catalog.getDefault();
-      frozenProfile = data.boundProfile !== undefined && profile === data.boundProfile;
-      const candidateEffort = data.effectiveThinkingLevel ?? data.thinkingLevel;
-      if (candidateEffort !== undefined && candidateEffort !== '') {
-        explicitThinkingLevel = candidateEffort;
+    const liveMeta = await live.accessor.get(ISessionMetadata).read();
+    const mainData = main?.accessor.get(IAgentProfileService).data();
+    externallyDriven = mainData?.driver === 'external' || isExternalClientMain(liveMeta, MAIN_AGENT_ID);
+    if (externallyDriven) {
+      executorId = mainData?.executorId ?? liveMeta.agents?.[MAIN_AGENT_ID]?.executor ?? 'native';
+      explicitExternalModel = mainData?.modelAlias && mainData.modelAlias !== '' ? mainData.modelAlias : null;
+      profile = mainData === undefined
+        ? undefined
+        : resolveBoundPanelProfile(catalog, mainData.profileName, mainData.profileDefinitionId, {
+            bound: mainData.boundProfile,
+            metadataMain: true,
+          }).profile;
+      frozenProfile = mainData?.boundProfile !== undefined && profile === mainData.boundProfile;
+      if (mainData?.thinkingEffortExplicit === true || mainData?.execution?.effective.thinking !== undefined) {
+        const candidateEffort = mainData.effectiveThinkingLevel ?? mainData.thinkingLevel ?? mainData.execution?.effective.thinking;
+        if (candidateEffort !== undefined && candidateEffort !== '') {
+          explicitThinkingLevel = candidateEffort;
+        }
       }
     } else {
-      profile = catalog.getDefault();
+      const binding = await resolveSessionModelBinding(live);
+      executorId = binding.executorId;
+      let livePersonaId: string | undefined;
+      if (mainData !== undefined) {
+        profile = resolveBoundPanelProfile(catalog, mainData.profileName, mainData.profileDefinitionId, {
+          bound: mainData.boundProfile,
+          metadataMain: true,
+        }).profile ?? catalog.getDefault();
+        frozenProfile = mainData.boundProfile !== undefined && profile === mainData.boundProfile;
+        const hasBoundThinking = executorId !== 'native'
+          ? mainData.thinkingEffortExplicit === true || mainData.execution?.effective.thinking !== undefined
+          : mainData.modelAlias !== undefined && mainData.modelAlias !== '';
+        if (hasBoundThinking) {
+          const candidateEffort = mainData.effectiveThinkingLevel ?? mainData.thinkingLevel ?? mainData.execution?.effective.thinking;
+          if (candidateEffort !== undefined && candidateEffort !== '') {
+            explicitThinkingLevel = candidateEffort;
+          }
+        } else {
+          livePersonaId = mainData.personaId;
+          personaThinking = mainData.persona?.definition.thinkingEffort;
+        }
+      } else {
+        profile = catalog.getDefault();
+      }
+      if (explicitThinkingLevel === undefined && personaThinking === undefined) {
+        const personaId = livePersonaId ?? resolveSessionPersonaId(core, {
+          id: sessionId,
+          workspaceId: live.accessor.get(ISessionContext).workspaceId,
+          personaId: liveMeta.agents?.[MAIN_AGENT_ID]?.personaId,
+          createdAt: liveMeta.createdAt,
+          updatedAt: liveMeta.updatedAt,
+          archived: liveMeta.archived ?? false,
+          custom: liveMeta.custom,
+        });
+        personaThinking = await readPersonaThinkingEffort(core, personaId);
+      }
     }
   }
 
+  await core.accessor.get(IConfigService).ready;
+  if (!externallyDriven && executorId === 'native') {
+    await core.accessor.get(IKosongConfigService).ready;
+    await core.accessor.get(IModelService).ready;
+  }
+
   const status = await core.accessor.get(ISessionLegacyService).status(sessionId);
-  const currentModel = status.model ?? null;
-  const thinkingEffort = status.thinking_level !== '' ? status.thinking_level : (explicitThinkingLevel ?? null);
+  const currentModel = externallyDriven ? explicitExternalModel : (status.model ?? null);
+  const currentModelName = externallyDriven ? null : status.model_name;
+  const thinkingEffort = externallyDriven
+    ? (explicitThinkingLevel ?? null)
+    : status.thinking_level !== ''
+      ? status.thinking_level
+      : (explicitThinkingLevel ?? resolvePreTurnThinkingEffort(core, executorId, currentModel, profile, personaThinking));
   const thinking = thinkingEffort === null ? null : thinkingEffort !== 'off';
+  const permissionMode = status.permission !== ''
+    ? status.permission
+    : (core.accessor.get(IConfigService).get<string>('defaultPermissionMode') ?? 'auto');
 
   let models: SessionModelEntry[];
   let activeProviderId: string | undefined;
 
-  if (executorId === 'native') {
-    await core.accessor.get(IConfigService).ready;
-    await core.accessor.get(IKosongConfigService).ready;
+  if (externallyDriven) {
+    models = [];
+  } else if (executorId === 'native') {
     const modelsSvc = core.accessor.get(IModelService);
-    await modelsSvc.ready;
     const allModels = await core.accessor.get(IModelCatalog).listModels();
     const enabledModels = allModels.filter((item) => item.enabled !== false);
     let selectable = enabledModels;
@@ -286,10 +455,10 @@ async function resolveSessionModels(
     executor_id: executorId,
     current: {
       model: currentModel,
-      model_name: status.model_name,
+      model_name: currentModelName,
       thinking,
       thinking_effort: thinkingEffort,
-      permission_mode: status.permission !== '' ? status.permission : null,
+      permission_mode: permissionMode,
       plan_mode: status.plan_mode,
     },
     models,
