@@ -9,7 +9,7 @@ export const ErrorTelemetryConfigSchema = z.object({
   endpoint: z.url().optional(),
   connection: z.string().trim().min(1).optional(),
   flush_interval_ms: z.number().int().min(1000).max(300_000).default(5000),
-  max_batch_size: z.number().int().min(1).max(100).default(20),
+  max_batch_size: z.number().int().min(1).max(50).default(20),
 }).strict();
 
 export type ErrorTelemetryConfig = z.infer<typeof ErrorTelemetryConfigSchema>;

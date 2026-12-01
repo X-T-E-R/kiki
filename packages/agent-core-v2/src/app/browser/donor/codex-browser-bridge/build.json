@@ -9,7 +9,7 @@
   "marker": "kiki-no-resend-r1",
   "buildHost": "x86_64-pc-windows-msvc",
   "artifactName": "codex-browser-bridge.exe",
-  "artifactSha256": "677e62598e86e973419119811ca323ef85b6df46d593e8609d807d9b1695c87c",
+  "artifactSha256": "3cbb566b6671e846d945ffb230196278af17100124d284d8bf2a4e6037773c53",
   "artifactPath": "apps/kimi-code/vendor/codex-browser-bridge/win32-x64/codex-browser-bridge.exe",
   "artifactStatus": "pinned Windows x64 derivative. SHA-256 checks these bytes. Whether the installed program starts is a separate check. The raw GitHub URL names the commit that adds this directory and is not served until that commit is pushed.",
   "pinConsumer": "packages/agent-core-v2/src/app/capability/entries/browserResourceStore.ts",
@@ -20,7 +20,7 @@
     "Keep LICENSE, build.json and the patch beside every distributed derivative.",
     "cargo test --locked --lib client::unwritten_retry::retries_only_when_the_request_was_not_written -- --exact",
     "The duplex test response_channel_close_after_write_is_not_resent is cfg(not(windows)) because the donor's duplex factory is not compiled on Windows.",
-    "cargo build --locked --release",
+    "Build with path remapping and stripped symbols so no host user or workspace paths appear in the binary: pass -C debuginfo=0 -C strip=symbols and --remap-path-prefix for $USERPROFILE, $CARGO_HOME, $RUSTUP_HOME, and the isolated clone directory (both backslash and forward-slash forms on Windows) via CARGO_ENCODED_RUSTFLAGS, then run cargo build --locked --release.",
     "Distribute apps/kimi-code/vendor/codex-browser-bridge/win32-x64/codex-browser-bridge.exe. Its SHA-256 is artifactSha256. Do not point runtimeRoot at a .tmp build."
   ],
   "guarantee": "send_request_with_timeout retries only BridgeError::Connection whose message starts with \"writer is none\". A response-channel close, PipeIo error, or timeout is not sent again. The next call may still reconnect through ensure_alive. This is not exactly-once across a crash after a successful write."

@@ -77,8 +77,9 @@ export async function promoteResourcePath(staged: string, destination: string): 
   try { await rename(staged, destination); }
   catch (error) {
     if (replaced) {
+      const replaceError = error;
       try { await rename(previous, destination); }
-      catch (rollback) { throw new AggregateError([error, rollback], `Browser resource replacement failed; previous files remain at ${previous}`); }
+      catch (error) { throw new AggregateError([replaceError, error], `Browser resource replacement failed; previous files remain at ${previous}`, { cause: error }); }
     }
     throw error;
   }
@@ -159,9 +160,9 @@ export const CODEX_BRIDGE_VENDOR_DIR = 'apps/kimi-code/vendor/codex-browser-brid
 export const CODEX_BRIDGE_RELEASE_COMMIT = '0d160973e1421f34f3e50f16f690f22163b69352';
 export const CODEX_BRIDGE_FILE_NAMES = ['codex-browser-bridge.exe', 'LICENSE', 'build.json', 'kiki-no-resend-r1.patch'] as const;
 export const CODEX_BRIDGE_FILE_SHA256: Readonly<Record<(typeof CODEX_BRIDGE_FILE_NAMES)[number], string>> = {
-  'codex-browser-bridge.exe': '677e62598e86e973419119811ca323ef85b6df46d593e8609d807d9b1695c87c',
+  'codex-browser-bridge.exe': '3cbb566b6671e846d945ffb230196278af17100124d284d8bf2a4e6037773c53',
   LICENSE: 'a7e4df5a67f584d81676d54851b6b2165f3861655ab494f89d933799846b2e6e',
-  'build.json': '97255556a6e369c1ed5278f51b4ee807c1d5968e34d2a6f6f6421b5ad0fbbe61',
+  'build.json': 'ac6d1c81a1331647685477abdc24eb3348df91c31003e527350377e58cd56c73',
   'kiki-no-resend-r1.patch': 'f406329d24d9b670fc1e7c2c3fdc0d897cf4bb440f08f9df7dbeb70c15440d27',
 };
 

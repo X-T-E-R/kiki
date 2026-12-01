@@ -48,7 +48,7 @@ describe('codex bridge release bytes', () => {
     expect(await installedCodexBridge(home)).toBe(paths.binary);
     await writeFile(paths.binary, 'damaged');
     expect(await codexBridgeInstallState(home)).toBe('mismatch');
-    expect(CODEX_BRIDGE_FILE_SHA256['codex-browser-bridge.exe']).toBe('677e62598e86e973419119811ca323ef85b6df46d593e8609d807d9b1695c87c');
+    expect(CODEX_BRIDGE_FILE_SHA256['codex-browser-bridge.exe']).toBe('3cbb566b6671e846d945ffb230196278af17100124d284d8bf2a4e6037773c53');
   });
 
   it('downloads the pinned bytes and leaves the previous file in place when the download fails', async () => {

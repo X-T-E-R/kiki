@@ -43,6 +43,8 @@ describe('errorTelemetryConfig', () => {
     expect(parsed.endpoint).toBeUndefined();
     expect(parsed.flush_interval_ms).toBe(5000);
     expect(parsed.max_batch_size).toBe(20);
+    expect(ErrorTelemetryConfigSchema.safeParse({ max_batch_size: 50 }).success).toBe(true);
+    expect(ErrorTelemetryConfigSchema.safeParse({ max_batch_size: 51 }).success).toBe(false);
     expect(ERROR_TELEMETRY_SECTION).toBe('errorTelemetry');
 
     const portable = extractPortableConfigLayer({

@@ -1088,7 +1088,102 @@ const ALLOWED_USER_NAMES = new Set([
   'foo', 'bar', 'someone', 'me', 'name', 'you', 'yourname', 'username', 'owner',
   'admin', 'demo', 'jane', 'john', 'kiki', 'guest', 'shared', 'ci', 'build', 'app',
   'fixture', 'ada', 'sender', 'examplex', 'getlong', 'private',
+  'remap-home', 'remap-cargo', 'remap-rustup', 'remap-src', 'remap-repo',
 ]);
+const BINARY_HOST_PATH_EXTENSIONS = /\.(?:exe|dll|node|so|dylib|wasm)$/iu;
+const BINARY_HOST_PATH_STRIDES = [
+  {
+    stride: 1,
+    encoding: 'UTF-8',
+    textEnc: 'latin1',
+    winSeps: [
+      { sep: '/', needle: Buffer.from(':/', 'latin1') },
+      { sep: '\\', needle: Buffer.from(':\\', 'latin1') },
+    ],
+    posixRoots: [
+      { root: '/Users/', label: 'macOS user profile path', needle: Buffer.from('/Users/', 'latin1') },
+      { root: '/home/', label: 'Linux user home path', needle: Buffer.from('/home/', 'latin1') },
+    ],
+  },
+  {
+    stride: 2,
+    encoding: 'UTF-16LE',
+    textEnc: 'utf16le',
+    winSeps: [
+      { sep: '/', needle: Buffer.from(':/', 'utf16le') },
+      { sep: '\\', needle: Buffer.from(':\\', 'utf16le') },
+    ],
+    posixRoots: [
+      { root: '/Users/', label: 'macOS user profile path', needle: Buffer.from('/Users/', 'utf16le') },
+      { root: '/home/', label: 'Linux user home path', needle: Buffer.from('/home/', 'utf16le') },
+    ],
+  },
+];
+
+function isAsciiLetterUnit(unit) {
+  return (unit >= 0x41 && unit <= 0x5a) || (unit >= 0x61 && unit <= 0x7a);
+}
+
+function isPosixPathLeadUnit(unit) {
+  return (
+    isAsciiLetterUnit(unit) ||
+    (unit >= 0x30 && unit <= 0x39) ||
+    unit === 0x5f ||
+    unit === 0x2e ||
+    unit === 0x2f ||
+    unit === 0x2d
+  );
+}
+
+function isDisallowedUserUnit(unit) {
+  return (
+    unit < 0x20 ||
+    unit === 0x7f ||
+    unit === 0x22 ||
+    unit === 0x27 ||
+    unit === 0x3c ||
+    unit === 0x3e ||
+    unit === 0x7c ||
+    unit === 0x3a ||
+    unit === 0x2a ||
+    unit === 0x3f
+  );
+}
+
+function readBinaryCodeUnit(buf, offset, stride) {
+  return stride === 1 ? buf[offset] : buf.readUInt16LE(offset);
+}
+
+function matchAsciiLowerInBinary(buf, offset, stride, lowerWord) {
+  if (offset + lowerWord.length * stride > buf.length) return false;
+  for (let i = 0; i < lowerWord.length; i += 1) {
+    let unit = readBinaryCodeUnit(buf, offset + i * stride, stride);
+    if (unit >= 0x41 && unit <= 0x5a) unit += 32;
+    if (unit !== lowerWord.codePointAt(i)) return false;
+  }
+  return true;
+}
+
+function readBinaryHomeUser(buf, start, stride, allowBackslashTerm) {
+  const limit = Math.min(buf.length, start + 128 * stride);
+  let cursor = start;
+  let term = null;
+  while (cursor + stride <= limit) {
+    const unit = readBinaryCodeUnit(buf, cursor, stride);
+    if (unit === 0x00 || unit === 0x2f || (allowBackslashTerm && unit === 0x5c)) {
+      term = unit === 0x00 ? '' : String.fromCodePoint(unit);
+      break;
+    }
+    if (unit === 0x5c || isDisallowedUserUnit(unit)) return null;
+    cursor += stride;
+  }
+  if (term === null && cursor === buf.length) term = '';
+  if (term === null || cursor === start) return null;
+  const user = buf.subarray(start, cursor).toString(stride === 2 ? 'utf16le' : 'utf8');
+  if (!user.trim() || user.includes('\uFFFD')) return null;
+  if (ALLOWED_USER_NAMES.has(user.trim().toLowerCase())) return null;
+  return { user, term };
+}
 const WINDOWS_USER_PATH_RE = /\b[A-Za-z]:[/\\]Users[/\\]([A-Za-z0-9._-]{2,})[/\\]/gu;
 const MACOS_USER_PATH_RE = /(?:^|[\s"'`(])\/Users\/([A-Za-z0-9._-]{2,})\//gu;
 const NON_EXAMPLE_PRIVATE_LAN_RE = /\b192\.168\.(?!1\.(?:1|2|10|100)\b|0\.(?:0|1)\b)\d{1,3}\.\d{1,3}\b/gu;
@@ -1154,6 +1249,88 @@ function checkTrackedPiiAndInternalHosts(repoRoot, inventory, errors) {
   }
 }
 
+function recordBinaryHostPathHit(hits, encoding, label, prefix) {
+  const key = `${encoding}\0${label}\0${prefix}`;
+  const existing = hits.get(key);
+  if (existing === undefined) {
+    hits.set(key, { encoding, label, prefix, count: 1 });
+  } else {
+    existing.count += 1;
+  }
+}
+
+function checkTrackedBinaryHostPaths(repoRoot, inventory, errors) {
+  const candidateFiles =
+    inventory.trackedSet !== null
+      ? [...inventory.trackedSet].toSorted((a, b) => a.localeCompare(b))
+      : inventory.allFiles;
+  for (const rel of candidateFiles) {
+    if (!BINARY_HOST_PATH_EXTENSIONS.test(rel)) continue;
+    let buf;
+    try {
+      buf = readFileSync(join(repoRoot, rel));
+    } catch {
+      continue;
+    }
+    const hits = new Map();
+    for (const { stride, encoding, textEnc, winSeps, posixRoots } of BINARY_HOST_PATH_STRIDES) {
+      for (const { sep, needle } of winSeps) {
+        let pos = buf.indexOf(needle, 0);
+        while (pos !== -1) {
+          if (pos >= stride) {
+            const drivePos = pos - stride;
+            const drive = readBinaryCodeUnit(buf, drivePos, stride);
+            const beforeOk = drivePos < stride || !isAsciiLetterUnit(readBinaryCodeUnit(buf, drivePos - stride, stride));
+            const usersPos = pos + 2 * stride;
+            const sep2Pos = usersPos + 5 * stride;
+            if (
+              isAsciiLetterUnit(drive) &&
+              beforeOk &&
+              sep2Pos + stride <= buf.length &&
+              matchAsciiLowerInBinary(buf, usersPos, stride, 'users')
+            ) {
+              const sep2 = readBinaryCodeUnit(buf, sep2Pos, stride);
+              if (sep2 === 0x2f || sep2 === 0x5c) {
+                const parsed = readBinaryHomeUser(buf, sep2Pos + stride, stride, true);
+                if (parsed !== null) {
+                  const usersRaw = buf.subarray(usersPos, sep2Pos).toString(textEnc);
+                  const prefix = `${String.fromCodePoint(drive)}:${sep}${usersRaw}${String.fromCodePoint(sep2)}${parsed.user}${parsed.term}`;
+                  recordBinaryHostPathHit(hits, encoding, 'Windows user profile path', prefix);
+                }
+              }
+            }
+          }
+          pos = buf.indexOf(needle, pos + 1);
+        }
+      }
+      for (const { root, label, needle } of posixRoots) {
+        let pos = buf.indexOf(needle, 0);
+        while (pos !== -1) {
+          const beforeOk = pos < stride || !isPosixPathLeadUnit(readBinaryCodeUnit(buf, pos - stride, stride));
+          if (beforeOk) {
+            const parsed = readBinaryHomeUser(buf, pos + needle.length, stride, false);
+            if (parsed !== null) {
+              recordBinaryHostPathHit(hits, encoding, label, `${root}${parsed.user}${parsed.term}`);
+            }
+          }
+          pos = buf.indexOf(needle, pos + 1);
+        }
+      }
+    }
+    for (const { encoding, label, prefix, count } of hits.values()) {
+      const suffix = count > 1 ? ` (${count} occurrences)` : '';
+      addViolation(
+        errors,
+        'binary-host-path-leak',
+        rel,
+        1,
+        `Tracked binary contains non-placeholder ${label} in ${encoding} bytes ("${prefix}")${suffix}`,
+        'Rebuild the binary with --remap-path-prefix for $USERPROFILE/$CARGO_HOME/$RUSTUP_HOME/build dir and strip debug symbols (-C debuginfo=0 -C strip=symbols)',
+      );
+    }
+  }
+}
+
 function readMetaDiffText(repoRoot) {
   const probe = spawnSync('git', ['rev-parse', '--is-inside-work-tree'], {
     cwd: repoRoot,
@@ -1214,6 +1391,7 @@ export async function checkRepoMeta(root = DEFAULT_ROOT, options = {}) {
     checkGuiCssAndOverlayRatchet(repoRoot, inventory, errors);
   }
   checkTrackedPiiAndInternalHosts(repoRoot, inventory, errors);
+  checkTrackedBinaryHostPaths(repoRoot, inventory, errors);
   if (
     options.boundaries === undefined &&
     options.trackedFiles === undefined &&
@@ -1263,7 +1441,7 @@ export async function main() {
   const elapsedMs = Math.round(performance.now() - start);
 
   if (errors.length === 0) {
-    console.log(`check-repo-meta: OK (8 checks passed in ${elapsedMs}ms)`);
+    console.log(`check-repo-meta: OK (9 checks passed in ${elapsedMs}ms)`);
     return;
   }
 

@@ -443,3 +443,55 @@ void test('rule 9 [pii-and-internal-hosts] catches real user-profile paths and n
   assert.ok(!hits.some((e) => e.file === 'scripts/safe.mjs'));
   for (const hit of hits) assertFormattedWithFix(hit, 'pii-and-internal-hosts');
 });
+
+void test('rule 10 [binary-host-path-leak] catches UTF-8 and UTF-16LE user home paths in tracked binaries while allowing neutral placeholders and relative paths', async () => {
+  const { root, boundaries } = createCleanFixture();
+  write(
+    root,
+    'apps/cli/bin/leak-utf8.exe',
+    Buffer.concat([
+      Buffer.from([0x4d, 0x5a, 0x00]),
+      Buffer.from('C:\\Users\\realperson99\\.cargo\\registry\\src\\lib.rs\0', 'utf8'),
+      Buffer.from('C:/uSeRs/realbuildacct/src\0', 'utf8'),
+      Buffer.from('C:/Users/nulonlyacct\0', 'utf8'),
+      Buffer.from('C:\\Users\\张三\\src\\main.rs\0', 'utf8'),
+      Buffer.from('/Users/realmacuser/project/src/main.rs\0', 'utf8'),
+      Buffer.from('/home/q/src/lib.rs\0', 'utf8'),
+    ]),
+  );
+  write(
+    root,
+    'apps/cli/bin/leak-utf16.dll',
+    Buffer.concat([
+      Buffer.from([0x00]),
+      Buffer.from('C:\\Users\\wideuser42\\.rustup\\toolchains\\stable\0', 'utf16le'),
+      Buffer.from('C:/uSeRs/widecaseacct/src\0', 'utf16le'),
+      Buffer.from('C:/Users/José/work\0', 'utf16le'),
+      Buffer.from('/home/q/src\0', 'utf16le'),
+    ]),
+  );
+  write(
+    root,
+    'apps/cli/bin/safe.node',
+    Buffer.concat([
+      Buffer.from('C:\\Users\\example\\work\0/Users/runner/build\0/home/remap-home/src\0/home/user/app\0', 'utf8'),
+      Buffer.from('nested/Users/realacct/Users\0prefix/home/realacct/src\0', 'utf8'),
+      Buffer.from('C:\\Users\\remap-home\\.cargo\\src\0nested/Users/realacct/Users\0', 'utf16le'),
+    ]),
+  );
+
+  const errors = await checkRepoMeta(root, { boundaries, trackedFiles: null });
+  const hits = errors.filter((e) => e.rule === 'binary-host-path-leak');
+  assert.ok(hits.some((e) => e.file === 'apps/cli/bin/leak-utf8.exe' && e.message.includes('UTF-8') && e.message.includes('realperson99')));
+  assert.ok(hits.some((e) => e.file === 'apps/cli/bin/leak-utf8.exe' && e.message.includes('UTF-8') && e.message.includes('realbuildacct')));
+  assert.ok(hits.some((e) => e.file === 'apps/cli/bin/leak-utf8.exe' && e.message.includes('UTF-8') && e.message.includes('nulonlyacct')));
+  assert.ok(hits.some((e) => e.file === 'apps/cli/bin/leak-utf8.exe' && e.message.includes('UTF-8') && e.message.includes('张三')));
+  assert.ok(hits.some((e) => e.file === 'apps/cli/bin/leak-utf8.exe' && e.message.includes('UTF-8') && e.message.includes('realmacuser')));
+  assert.ok(hits.some((e) => e.file === 'apps/cli/bin/leak-utf8.exe' && e.message.includes('UTF-8') && e.message.includes('/home/q/')));
+  assert.ok(hits.some((e) => e.file === 'apps/cli/bin/leak-utf16.dll' && e.message.includes('UTF-16LE') && e.message.includes('wideuser42')));
+  assert.ok(hits.some((e) => e.file === 'apps/cli/bin/leak-utf16.dll' && e.message.includes('UTF-16LE') && e.message.includes('widecaseacct')));
+  assert.ok(hits.some((e) => e.file === 'apps/cli/bin/leak-utf16.dll' && e.message.includes('UTF-16LE') && e.message.includes('José')));
+  assert.ok(hits.some((e) => e.file === 'apps/cli/bin/leak-utf16.dll' && e.message.includes('UTF-16LE') && e.message.includes('/home/q/')));
+  assert.ok(!hits.some((e) => e.file === 'apps/cli/bin/safe.node'));
+  for (const hit of hits) assertFormattedWithFix(hit, 'binary-host-path-leak');
+});
