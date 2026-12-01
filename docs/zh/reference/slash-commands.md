@@ -76,19 +76,11 @@
 | `/goal resume` | 继续被暂停或被阻塞的目标 | 仅空闲时 |
 | `/goal cancel` | 移除当前目标 | 随时可用 |
 | `/goal replace <objective>` | 用新目标替换已保存的目标 | 仅空闲时 |
-| `/goal next <objective>` | 为当前会话安排一个后续目标。如果当前没有目标，则立即开始它。当前目标完成前，Agent 不会看到已排队的目标 | 随时可用 |
-| `/goal next manage` | 打开后续目标管理器。用 <kbd>↑</kbd> / <kbd>↓</kbd> 浏览，<kbd>Space</kbd> 选择一个目标以便移动，选中后用 <kbd>↑</kbd> / <kbd>↓</kbd> 调整顺序，<kbd>E</kbd> 编辑，<kbd>D</kbd> 删除，<kbd>Esc</kbd> 取消。编辑输入框中，用 <kbd>Shift-Enter</kbd> 或 <kbd>Ctrl-J</kbd> 添加新行，用 <kbd>Enter</kbd> 保存 | 随时可用 |
 
-`status`、`pause`、`resume`、`cancel`、`replace` 和 `next` 只有作为 `/goal` 后的第一个词时才是子命令。如果你的目标需要以这些词开头，请在目标前加 `--`：
+`status`、`pause`、`resume`、`cancel` 和 `replace` 只有作为 `/goal` 后的第一个词时才是子命令。如果你的目标需要以这些词开头，请在目标前加 `--`：
 
 ```sh
 /goal -- cancel 函数需要在订单失败时返回可重试错误，并补充测试
-```
-
-如果后续目标需要以 `manage` 开头，请在 `next` 后加 `--`：
-
-```sh
-/goal next -- manage 发布检查清单
 ```
 
 在非交互式 prompt 模式中，只有创建形式会启动目标模式：
@@ -97,7 +89,7 @@
 kiki -p "/goal 修复 checkout 测试失败"
 ```
 
-Prompt 模式在目标完成时以退出码 `0` 退出，在目标阻塞时以 `3` 退出，在目标暂停时以 `6` 退出。其它 `/goal` 子命令，包括 `next`，都是 TUI 控制命令，不由 `kiki -p` 处理。
+Prompt 模式在目标完成时以退出码 `0` 退出，在目标阻塞时以 `3` 退出，在目标暂停时以 `6` 退出。其它 `/goal` 子命令都是 TUI 控制命令，不由 `kiki -p` 处理。
 
 ## 信息与状态
 

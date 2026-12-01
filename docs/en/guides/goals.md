@@ -102,28 +102,6 @@ Leave a budget blank to remove its limit, or use Clear limits to remove all thre
 
 Use Resume to continue a paused or blocked goal, or Cancel to remove it. If a budget blocks the goal, raise or clear that limit, save, then select Resume to start the next goal turn. Cancellation requires confirmation because it cannot be resumed afterwards.
 
-## Queue upcoming goals
-
-When a goal finishes quickly and you already know what comes next, queue it instead of waiting:
-
-```sh
-/goal next Update the release notes after the tests pass
-```
-
-The agent does not see queued goals while the current one runs. Once the current goal completes, Kiki starts the first queued goal exactly as if you had typed `/goal <objective>`.
-
-If no goal is active, `/goal next <objective>` starts that objective immediately. It behaves like `/goal <objective>` and shows a status message before the goal starts.
-
-Manage upcoming goals interactively:
-
-```sh
-/goal next manage
-```
-
-In the manager, use <kbd>↑</kbd> / <kbd>↓</kbd> to browse, <kbd>Space</kbd> to select a goal for moving, <kbd>↑</kbd> / <kbd>↓</kbd> to reorder it, <kbd>E</kbd> to edit, <kbd>D</kbd> to delete, and <kbd>Esc</kbd> to cancel. When editing, use <kbd>Shift-Enter</kbd> or <kbd>Ctrl-J</kbd> to add a new line, and <kbd>Enter</kbd> to save.
-
-If the current goal is paused, canceled, or blocked, Kiki does not start the next upcoming goal. When a goal blocks and upcoming goals exist, the TUI reminds you that they wait for completion.
-
 ## Use goal mode carefully
 
 Goal mode is useful for work that can be checked with files, tests, command output, generated artifacts, or a clear written report. It is less useful for a one-off edit or a question that only needs one answer.
@@ -138,4 +116,4 @@ In non-interactive prompt mode (`kiki -p`, which runs one prompt and exits), onl
 kiki -p "/goal Fix the failing checkout test"
 ```
 
-Prompt mode communicates the result through its exit code (the status number a program returns to the caller, used by scripts to branch): `0` when the goal completes, `3` when it blocks, and `6` when it pauses. `/goal next` and other management commands are TUI controls.
+Prompt mode communicates the result through its exit code (the status number a program returns to the caller, used by scripts to branch): `0` when the goal completes, `3` when it blocks, and `6` when it pauses. Other `/goal` management commands are TUI controls.

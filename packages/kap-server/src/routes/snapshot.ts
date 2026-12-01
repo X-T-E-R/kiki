@@ -680,9 +680,9 @@ function snapshotSubagentOrdinal(subagent: SnapshotSubagent): number | undefined
   if (!id.startsWith('agent-') || id.length <= 6) return undefined;
   let value = 0;
   for (let index = 6; index < id.length; index += 1) {
-    const code = id.codePointAt(index) - 48;
-    if (code < 0 || code > 9) return undefined;
-    value = value * 10 + code;
+    const point = id.codePointAt(index);
+    if (point === undefined || point < 48 || point > 57) return undefined;
+    value = value * 10 + (point - 48);
   }
   return Number.isSafeInteger(value) ? value : undefined;
 }

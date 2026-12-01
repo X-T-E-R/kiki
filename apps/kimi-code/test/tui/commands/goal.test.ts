@@ -49,6 +49,21 @@ describe('parseGoalCommand', () => {
     });
   });
 
+  it('rejects retired /goal next syntax instead of creating a goal titled next', () => {
+    for (const raw of ['next', 'next manage', 'next Ship feature Y']) {
+      expect(parseGoalCommand(raw)).toEqual({
+        kind: 'error',
+        message:
+          '`/goal next` has been removed. Use `/goal <objective>` or `/goal replace <objective>` (prefix with `--` if your objective starts with `next`).',
+      });
+    }
+    expect(parseGoalCommand('-- next Ship feature Y')).toMatchObject({
+      kind: 'create',
+      objective: 'next Ship feature Y',
+      replace: false,
+    });
+  });
+
   it('rejects objectives longer than 4000 characters with a file-reference hint', () => {
     expect(parseGoalCommand('x'.repeat(4001))).toEqual({
       kind: 'error',

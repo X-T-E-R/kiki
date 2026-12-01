@@ -1668,6 +1668,19 @@ describe('DaemonTUI commands', () => {
     ]);
   });
 
+  it('rejects retired /goal next commands without mutating goal state', async () => {
+    const { internal } = driver();
+
+    await expect(internal.handleSlash('/goal next Ship feature Y')).rejects.toThrow(
+      '`/goal next` has been removed',
+    );
+    await expect(internal.handleSlash('/goal next manage')).rejects.toThrow(
+      '`/goal next` has been removed',
+    );
+
+    expect(internal.client.updateSessionProfile).not.toHaveBeenCalled();
+  });
+
   it.each([undefined, null])('reports an error when /btw branch prompt returns %s without forking a top-level session', async (result) => {
     const { internal, agentFacade, sessionFacade } = driver();
     agentFacade.prompt.mockResolvedValue(result as never);
@@ -4255,11 +4268,10 @@ it('ignores stale skill command responses after switching sessions', async () =>
     refreshSkillCommands(sessionId: string): Promise<void>;
   };
   let resolveSkills!: (value: { skills: Array<{ name: string; description: string }> }) => void;
-  internal.client.listSkills.mockImplementationOnce(
-    () =>
-      new Promise((resolve) => {
-        resolveSkills = resolve;
-      }),
+  internal.client.listSkills.mockReturnValueOnce(
+    new Promise((resolve) => {
+      resolveSkills = resolve;
+    }),
   );
 
   const pending = internal.refreshSkillCommands('session-1');

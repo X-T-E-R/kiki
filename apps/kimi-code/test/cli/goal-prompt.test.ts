@@ -52,6 +52,16 @@ describe('parseHeadlessGoalCreate', () => {
       'Goal objective is too long',
     );
   });
+
+  it('rejects retired /goal next prompts instead of creating a goal', () => {
+    expect(() => parseHeadlessGoalCreate('/goal next')).toThrow('`/goal next` has been removed');
+    expect(() => parseHeadlessGoalCreate('/goal next manage')).toThrow('`/goal next` has been removed');
+    expect(() => parseHeadlessGoalCreate('/goal next Ship feature Y')).toThrow('`/goal next` has been removed');
+    expect(parseHeadlessGoalCreate('/goal -- next Ship feature Y')).toEqual({
+      objective: 'next Ship feature Y',
+      replace: false,
+    });
+  });
 });
 
 describe('goal summary', () => {

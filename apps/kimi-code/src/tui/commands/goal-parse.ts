@@ -24,6 +24,13 @@ export function parseGoalCommand(rawArgs: string): ParsedGoalCommand {
 
   const tokens = args.split(/\s+/);
   const first = tokens[0];
+  if (first === 'next') {
+    return {
+      kind: 'error',
+      message:
+        '`/goal next` has been removed. Use `/goal <objective>` or `/goal replace <objective>` (prefix with `--` if your objective starts with `next`).',
+    };
+  }
   if (first !== undefined && CONTROL_SUBCOMMANDS.has(first) && tokens.length === 1) {
     return { kind: first as 'pause' | 'resume' | 'cancel' };
   }
