@@ -643,6 +643,11 @@ describe('SubagentToolInputSchema', () => {
     expect(properties).not.toHaveProperty('run_in_background');
   });
 
+  it('requires description for a new agent but not for resume', () => {
+    expect(SubagentToolInputSchema.safeParse({ prompt: 'Investigate' }).success).toBe(false);
+    expect(SubagentToolInputSchema.safeParse({ prompt: 'Continue', resume: 'agent-existing' }).success).toBe(true);
+  });
+
   it('describes background notification without requiring root to keep its turn open', () => {
     const properties = agentSchemaProperties<{ description?: string }>();
     expect(properties['background']?.description).toContain('automatic completion notification');
@@ -2735,7 +2740,9 @@ describe('AgentRun tool execution contract', () => {
       lifecycle,
       sessionService(
         ISessionMetadata,
-        sessionMetadataStub({ 'agent-existing': namedSubagentMeta('busy_child') }),
+        sessionMetadataStub({
+          'agent-existing': { ...namedSubagentMeta('busy_child'), userLabel: 'Investigate queued child' },
+        }),
       ),
     );
     lifecycle.addHandle('agent-existing', 'explore', childServices);
@@ -2758,7 +2765,6 @@ describe('AgentRun tool execution contract', () => {
       context,
       {
         prompt: 'Follow up',
-        description: 'Resume queued child',
         resume: 'agent-existing',
       },
       new AbortController().signal,
@@ -2768,6 +2774,7 @@ describe('AgentRun tool execution contract', () => {
     expect(result.isError).toBeFalsy();
     expect(result.output).toContain('agent_id: agent-existing');
     expect(result.output).toContain('status: queued');
+    expect(result.output).toContain('description: Investigate queued child');
     expect(result.output).toContain('automatic_notification: true');
     startGate.resolve();
     completionGate.resolve({ summary: 'done later' });
