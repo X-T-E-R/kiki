@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createServer, type Server } from 'node:http';
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -111,6 +112,33 @@ describe('browser components in isolated Kiki home', () => {
     expect(await entry.detect()).toMatchObject({ version: '0.38.2', steps: [{ id: 'driver', state: 'ok' }, { id: 'chrome', state: 'missing' }] });
     expect(spawnProbe).not.toHaveBeenCalled();
   }, 30_000);
+
+  it.skipIf(process.platform !== 'win32')('grants the Chrome sandbox read and execute access on install, update and first reuse only', async () => {
+    const paths = browserResourcePaths(home);
+    const aclFile = join(home, 'chrome-acl.txt');
+    const icacls = join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'icacls.exe');
+    const sandboxSid = '*S-1-15-2-1';
+    const sandboxRx = /\(A;[^;]*;(?:0x0*1200a9|GRGX);;;(?:AC|S-1-15-2-1)\)/i;
+    async function readExecutableAcl(): Promise<string> {
+      execFileSync(icacls, [paths.chrome, '/save', aclFile, '/Q']);
+      const acl = await readFile(aclFile, 'utf16le');
+      await rm(aclFile);
+      return acl;
+    }
+
+    await installBrowserChrome(home, () => {}, fetchSource);
+    expect(await readExecutableAcl()).toMatch(sandboxRx);
+    execFileSync(icacls, [paths.chromeDirectory, '/remove:g', sandboxSid, '/T', '/Q']);
+    expect(await readExecutableAcl()).not.toMatch(sandboxRx);
+    const noFetch: typeof fetch = async () => { throw new Error('An installed browser must not download again'); };
+    await installBrowserChrome(home, () => {}, noFetch);
+    expect(await readExecutableAcl()).not.toMatch(sandboxRx);
+    await rm(join(paths.chromeDirectory, '.sandbox-acl'));
+    await installBrowserChrome(home, () => {}, noFetch);
+    expect(await readExecutableAcl()).toMatch(sandboxRx);
+    await updateBrowserChrome(home, () => {}, fetchSource);
+    expect(await readExecutableAcl()).toMatch(sandboxRx);
+  });
 
   it('downloads/extracts synthetic Chrome, reports progress and detects later executable corruption', async () => {
     const report = vi.fn();
