@@ -140,6 +140,7 @@ export function ProviderConnectionExtras({ providerId, onSaved }: { providerId: 
   const query = useQuery({ queryKey: ['provider-entity', providerId], queryFn: () => client.getProviderEntity(providerId) });
   const entity = query.data;
   const [source, setSource] = useState<SourceChoice>('inherit');
+  const [storedSource, setStoredSource] = useState<SourceChoice>('inherit');
   const [headers, setHeaders] = useState<NamedEntry[]>([]);
   const [env, setEnv] = useState<NamedEntry[]>([]);
   const [revision, setRevision] = useState('');
@@ -147,20 +148,20 @@ export function ProviderConnectionExtras({ providerId, onSaved }: { providerId: 
   const [issueId, setIssueId] = useState<number | null>(null);
   const [feedback, setFeedback] = useState<Feedback>(null);
   const [justSaved, pingSaved] = useSavedTick();
-  const storedSource: SourceChoice = entity?.model_source ?? 'inherit';
-  const dirty = entity !== undefined && (source !== storedSource || entriesDirty(headers) || entriesDirty(env));
+  const dirty = revision !== '' && (source !== storedSource || entriesDirty(headers) || entriesDirty(env));
   useDirtyReporter(`provider-extras:${providerId}`, dirty);
 
   const reset = () => {
     if (entity === undefined) return;
     setSource(entity.model_source ?? 'inherit');
+    setStoredSource(entity.model_source ?? 'inherit');
     setHeaders(storedEntries(entity.custom_header_keys));
     setEnv(storedEntries(entity.env_keys));
     setRevision(entity.revision);
     setIssueId(null);
   };
   useEffect(() => {
-    if (entity === undefined || dirty || saving || entity.revision === revision) return;
+    if (entity === undefined || saving || dirty || entity.revision === revision) return;
     reset();
   // eslint-disable-next-line react-hooks/exhaustive-deps -- reset reads the same entity
   }, [entity, dirty, saving, revision]);
@@ -185,6 +186,7 @@ export function ProviderConnectionExtras({ providerId, onSaved }: { providerId: 
       const fresh = await query.refetch();
       if (fresh.data !== undefined) {
         setSource(fresh.data.model_source ?? 'inherit');
+        setStoredSource(fresh.data.model_source ?? 'inherit');
         setHeaders(storedEntries(fresh.data.custom_header_keys));
         setEnv(storedEntries(fresh.data.env_keys));
         setRevision(fresh.data.revision);
