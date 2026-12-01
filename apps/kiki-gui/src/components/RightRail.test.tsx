@@ -211,10 +211,10 @@ it('shows runtime activity instead of an idle child transcript and returns to id
     },
   };
   const running = await renderRail({ subagent, empty: true, agentForest: agentForest('running') });
-  expect(running.querySelector('[data-inspector-now]').dataset.inspectorNow).toBe('working');
+  expect(running.querySelector<HTMLElement>('[data-inspector-now]')?.dataset['inspectorNow']).toBe('working');
   expect(running.querySelector('[data-inspector-now]')?.textContent).toContain('Working');
   const settled = await renderRail({ subagent, empty: true, agentForest: agentForest('idle') });
-  expect(settled.querySelector('[data-inspector-now]').dataset.inspectorNow).toBe('idle');
+  expect(settled.querySelector<HTMLElement>('[data-inspector-now]')?.dataset['inspectorNow']).toBe('idle');
   expect(settled.querySelector('[data-inspector-now]')?.textContent).toContain('Idle');
 });
 
@@ -238,7 +238,7 @@ it('does not let stale parent activity resurrect a focused runtime-idle child', 
     agentForest,
     stateOverrides: { busy: true },
   });
-  expect(rail.querySelector('[data-inspector-now]').dataset.inspectorNow).toBe('idle');
+  expect(rail.querySelector<HTMLElement>('[data-inspector-now]')?.dataset['inspectorNow']).toBe('idle');
   expect(rail.querySelector('[data-inspector-now]')?.textContent).not.toContain('Working');
   expect(rail.querySelector('[data-inspector-now]')?.textContent).not.toContain('Status unknown');
 });
@@ -265,7 +265,7 @@ it('treats a historical running card as unknown when the session says nothing is
       session: { executing: false, metadata: { cwd: 'C:/tmp' } } as NonNullable<SessionViewState['session']>,
     },
   });
-  expect(rail.querySelector('[data-inspector-now]').dataset.inspectorNow).toBe('idle');
+  expect(rail.querySelector<HTMLElement>('[data-inspector-now]')?.dataset['inspectorNow']).toBe('idle');
   expect(rail.querySelector('[data-inspector-now]')?.textContent).not.toContain('Working');
   expect(rail.querySelector('[data-inspector-now]')?.textContent).not.toContain('Status unknown');
 });
@@ -358,8 +358,8 @@ describe('RightRail Run | Config tabs and decluttered layout', () => {
     expect(rail.querySelector('[data-rail-panel="config"]')).not.toBeNull();
     expect(rail.querySelector('[data-rail-config-topology]')).not.toBeNull();
     expect(rail.querySelector('[data-topology-connectors] svg, svg[data-topology-connectors]')).not.toBeNull();
-    expect(rail.querySelector('[data-topology-node="branch-a"]').dataset.topologyKind).toBe('branch');
-    expect(rail.querySelector('[data-topology-node="agent-1"]').dataset.topologyKind).toBe('subagent');
+    expect(rail.querySelector<HTMLElement>('[data-topology-node="branch-a"]')?.dataset['topologyKind']).toBe('branch');
+    expect(rail.querySelector<HTMLElement>('[data-topology-node="agent-1"]')?.dataset['topologyKind']).toBe('subagent');
     expect(rail.querySelector('[data-rail-section="cron"]')).not.toBeNull();
     expect(rail.querySelector('[data-rail-persona-settings]')).not.toBeNull();
     expect(rail.querySelector('[data-rail-config-foundation] [data-panel-props="hooks"]')).not.toBeNull();
@@ -531,7 +531,7 @@ describe('RightRail Run | Config tabs and decluttered layout', () => {
       await selectTab(rail, 'config');
       const cronNode = rail.querySelector<HTMLButtonElement>('[data-topology-node="cron"]');
       expect(cronNode).not.toBeNull();
-      expect(cronNode.dataset.topologyKind).toBe('cron');
+      expect(cronNode?.dataset['topologyKind']).toBe('cron');
       expect(cronNode?.textContent).toContain('Digest nightly logs');
       expect(rail.querySelector('[data-topology-summary]')?.textContent).toContain('1 scheduled');
 
@@ -598,7 +598,7 @@ describe('RightRail Run | Config tabs and decluttered layout', () => {
       await act(async () => {
         firstObserver.cb([{ isIntersecting: true } as IntersectionObserverEntry], firstObserver as unknown as IntersectionObserver);
       });
-      expect(rail.querySelector('[data-panel-props="overview"]').dataset.panelVisible).toBe('true');
+      expect(rail.querySelector<HTMLElement>('[data-panel-props="overview"]')?.dataset['panelVisible']).toBe('true');
 
       await selectTab(rail, 'config');
       expect(firstObserver.disconnected).toBe(true);
@@ -610,8 +610,8 @@ describe('RightRail Run | Config tabs and decluttered layout', () => {
       await act(async () => {
         secondObserver.cb([{ isIntersecting: true } as IntersectionObserverEntry], secondObserver as unknown as IntersectionObserver);
       });
-      expect(rail.querySelector('[data-panel-props="overview"]').dataset.panelVisible).toBe('true');
-      expect(rail.querySelector('[data-panel-props="notes"]').dataset.panelVisible).toBe('true');
+      expect(rail.querySelector<HTMLElement>('[data-panel-props="overview"]')?.dataset['panelVisible']).toBe('true');
+      expect(rail.querySelector<HTMLElement>('[data-panel-props="notes"]')?.dataset['panelVisible']).toBe('true');
     } finally {
       globalThis.IntersectionObserver = originalIO;
     }
@@ -690,11 +690,11 @@ describe('RightRail Run | Config tabs and decluttered layout', () => {
       .map((selector) => rail.querySelectorAll(selector).length);
     expect(shape(child)).toEqual([1, 1, 1, 1]);
     expect(shape(main)).toEqual(shape(child));
-    expect(main.querySelector('[data-session-rail]').dataset.inspectorAgent).toBe('main');
-    expect(child.querySelector('[data-session-rail]').dataset.inspectorAgent).toBe('agent-1');
+    expect(main.querySelector<HTMLElement>('[data-session-rail]')?.dataset['inspectorAgent']).toBe('main');
+    expect(child.querySelector<HTMLElement>('[data-session-rail]')?.dataset['inspectorAgent']).toBe('agent-1');
     for (const part of ['plan', 'notes', 'overview']) {
-      expect(main.querySelector(`[data-panel-props="${part}"]`).dataset.panelAgent).toBe('main');
-      expect(child.querySelector(`[data-panel-props="${part}"]`).dataset.panelAgent).toBe('agent-1');
+      expect(main.querySelector<HTMLElement>(`[data-panel-props="${part}"]`)?.dataset['panelAgent']).toBe('main');
+      expect(child.querySelector<HTMLElement>(`[data-panel-props="${part}"]`)?.dataset['panelAgent']).toBe('agent-1');
     }
     expect(main.querySelector('[data-rail-profile-head]')?.textContent).toBe('Main');
     expect(child.querySelector('[data-rail-profile-head]')?.textContent).toBe('Researcher');
@@ -753,14 +753,14 @@ describe('RightRail shared chapters', () => {
     const main = await renderRail();
     const child = await renderRail({ subagent: context, onInspectMain: vi.fn() });
 
-    const mainOwner = main.querySelector('[data-rail-owner]');
+    const mainOwner = main.querySelector<HTMLElement>('[data-rail-owner]');
     expect(mainOwner?.querySelector('[data-rail-owner-heading]')?.textContent).toBe('Overview');
     expect(main.querySelector('#rail-overview-title')?.textContent).toBe('Usage');
     expect(mainOwner?.querySelector('[data-inspect-main]')).toBeNull();
-    expect(mainOwner.dataset.railOwnerName).toBeNull();
+    expect(mainOwner?.dataset['railOwnerName']).toBeUndefined();
     // Peeking a subagent from main: "Main agent / Researcher", main a step back up.
-    const childOwner = child.querySelector('[data-rail-owner]');
-    expect(childOwner.dataset.railOwnerName).toBe('Researcher');
+    const childOwner = child.querySelector<HTMLElement>('[data-rail-owner]');
+    expect(childOwner?.dataset['railOwnerName']).toBe('Researcher');
     expect(childOwner?.querySelector('[aria-current="page"]')?.textContent).toContain('Researcher');
     expect(childOwner?.querySelector('[data-inspect-main]')?.textContent).toBe('Main agent');
     // The pinned h-12 bar leads the scroll content in both focus states.
@@ -866,8 +866,8 @@ describe('RightRail shared chapters', () => {
       expect(before === after || (before.compareDocumentPosition(after) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0).toBe(true);
     }
     // Every slice describes the focused agent.
-    for (const slice of child.querySelectorAll('[data-panel-props]')) {
-      expect(slice.dataset.panelAgent).toBe('agent-1');
+    for (const slice of child.querySelectorAll<HTMLElement>('[data-panel-props]')) {
+      expect(slice.dataset['panelAgent']).toBe('agent-1');
     }
   });
 
@@ -878,7 +878,7 @@ describe('RightRail shared chapters', () => {
     expect(back?.getAttribute('title')).toBe('Inspect the main agent');
     await act(async () => { back?.click(); });
     expect(onInspectMain).toHaveBeenCalledTimes(1);
-    expect(child.querySelector('[data-session-rail]').dataset.inspectorAgent).toBe('agent-1');
+    expect(child.querySelector<HTMLElement>('[data-session-rail]')?.dataset['inspectorAgent']).toBe('agent-1');
 
     const deep = buildAgentForest([], [
       { agentId: 'main', name: 'Main' },
@@ -984,7 +984,7 @@ describe('RightRail shared chapters', () => {
       })),
     ]);
     const rail = await renderRail({ agentForest: historical });
-    expect(rail.querySelector('[data-agent-id="parent"]').dataset.rosterBucket).toBe('unknown');
+    expect(rail.querySelector<HTMLElement>('[data-agent-id="parent"]')?.dataset['rosterBucket']).toBe('unknown');
     expect(rail.querySelector('[data-agent-id="old-0"]')).toBeNull();
     const unknown = rail.querySelector<HTMLButtonElement>('[data-roster-unknown-group]');
     expect(unknown?.textContent).toContain('4 status unknown');
@@ -997,11 +997,11 @@ describe('RightRail shared chapters', () => {
     expect(rail.querySelector('[data-roster-done-group]')?.getAttribute('aria-expanded')).toBe('false');
     expect(rail.querySelector('[data-agent-id="done-0"]')).toBeNull();
     await act(async () => { rail.querySelector<HTMLButtonElement>('[data-roster-toggle="parent"]')?.click(); });
-    expect(rail.querySelector('[data-agent-id="child"]').dataset.rosterBucket).toBe('running');
+    expect(rail.querySelector<HTMLElement>('[data-agent-id="child"]')?.dataset['rosterBucket']).toBe('running');
     await act(async () => { rail.querySelector<HTMLButtonElement>('[data-roster-filter="unknown"]')?.click(); });
     expect(rail.querySelector('[data-roster-unknown-group]')).toBeNull();
     expect(rail.querySelector('[data-agent-id="old-0"]')).not.toBeNull();
-    expect(rail.querySelector('[data-agent-id="parent"]').dataset.rosterBucket).toBe('unknown');
+    expect(rail.querySelector<HTMLElement>('[data-agent-id="parent"]')?.dataset['rosterBucket']).toBe('unknown');
     expect(rail.querySelector('[data-agent-id="child"]')).toBeNull();
   });
 
@@ -1145,7 +1145,7 @@ describe('opening a subagent: timeline card and rail are one entry', () => {
     }
     const target = () => container.querySelector<HTMLElement>(selector)!;
     await press(target());
-    const first = { opened: [...opened], rail: container.querySelector('[data-session-rail]').dataset.inspectorAgent };
+    const first = { opened: [...opened], rail: container.querySelector<HTMLElement>('[data-session-rail]')?.dataset['inspectorAgent'] };
     const focusOnBody = document.activeElement === document.body;
     // Pressing it again, where the turned page still shows it (a roster row
     // moves off: Worker's own page lists Worker's children, not Worker).
@@ -1689,8 +1689,8 @@ describe('RightRail Todos resilient baseline and fallback', () => {
 
     // Branches section renders compact single-line open rows and keeps merged history folded until opened:
     const branchesSection = rail.querySelector('[data-rail-section="branches"]')!;
-    expect(branchesSection.querySelector('[data-branch-row="branch-live"]').dataset.branchState).toBe('running');
-    expect(branchesSection.querySelector('[data-branch-row="branch-open"]').dataset.branchState).toBe('open');
+    expect(branchesSection.querySelector<HTMLElement>('[data-branch-row="branch-live"]')?.dataset['branchState']).toBe('running');
+    expect(branchesSection.querySelector<HTMLElement>('[data-branch-row="branch-open"]')?.dataset['branchState']).toBe('open');
     expect(branchesSection.querySelectorAll('[data-branch-state="merged"]')).toHaveLength(0);
 
     const mergedToggle = branchesSection.querySelector<HTMLButtonElement>('[data-branches-more]')!;
@@ -1798,7 +1798,7 @@ describe('RightRail sibling-aware resize clamp', () => {
         left: 264, right: 1592, top: 0, bottom: 900, width: 1328, height: 900, x: 264, y: 0, toJSON: () => ({}),
       });
       const previewStub = document.createElement('aside');
-      previewStub.dataset.previewWorkspace = '';
+      previewStub.dataset['previewWorkspace'] = '';
       vi.spyOn(previewStub, 'getBoundingClientRect').mockReturnValue({
         left: 864, right: 1284, top: 0, bottom: 900, width: 420, height: 900, x: 864, y: 0, toJSON: () => ({}),
       });
@@ -1971,9 +1971,9 @@ describe('RightRail plugin preview routing and branch-owned rail', () => {
     expect(container.querySelector('[data-rail-persona-settings]')).toBeNull();
 
     // Overview belongs to branch-281 (not main) in default mode
-    const overviewDefault = container.querySelector('[data-panel-props="overview"]')!;
-    expect(overviewDefault.dataset.panelAgent).toBe('branch-281');
-    expect(overviewDefault.dataset.panelScopeRoot).toBe('branch-281');
+    const overviewDefault = container.querySelector<HTMLElement>('[data-panel-props="overview"]')!;
+    expect(overviewDefault.dataset['panelAgent']).toBe('branch-281');
+    expect(overviewDefault.dataset['panelScopeRoot']).toBe('branch-281');
 
     // Subagent spawned by branch-281 appears live in branch-281's roster
     expect(container.querySelector('[data-inspector-agents]')).not.toBeNull();
@@ -2036,8 +2036,8 @@ describe('RightRail plugin preview routing and branch-owned rail', () => {
     });
     const agents = rail.querySelector('[data-inspector-agents]')!;
     expect(agents.textContent).toContain('208');
-    expect(agents.querySelector('[data-roster-filter="running"]').dataset.rosterCount).toBe('2');
-    expect(agents.querySelector('[data-roster-filter="ended"]').dataset.rosterCount).toBe('206');
+    expect(agents.querySelector<HTMLElement>('[data-roster-filter="running"]')?.dataset['rosterCount']).toBe('2');
+    expect(agents.querySelector<HTMLElement>('[data-roster-filter="ended"]')?.dataset['rosterCount']).toBe('206');
     expect(agents.querySelector('[data-agent-id="agent-205"]')).not.toBeNull();
     expect(agents.querySelector('[data-agent-id="agent-209"]')).not.toBeNull();
     expect(agents.querySelector('[data-agent-id="branch-open-2"]')).toBeNull();
@@ -2146,16 +2146,16 @@ describe('RightRail plugin preview routing and branch-owned rail', () => {
       container.querySelector<HTMLButtonElement>('[data-rail-tab="config"]')!.click();
     });
 
-    const control = container.querySelector('[data-rail-session-notifications]')!;
+    const control = container.querySelector<HTMLElement>('[data-rail-session-notifications]')!;
     expect(control).not.toBeNull();
-    expect(control.dataset.notificationMode).toBe('all');
+    expect(control.dataset['notificationMode']).toBe('all');
 
     const offBtn = control.querySelector<HTMLButtonElement>('[data-notification-option="off"]')!;
     await act(async () => { offBtn.click(); });
     expect(updateSessionProfile).toHaveBeenCalledWith('sess-1', {
       metadata: { cwd: '/tmp/patrol', 'kiki.pinned': true, plugin_import_job: 'job-99', 'kiki.notifications': 'off' },
     });
-    expect(control.dataset.notificationMode).toBe('off');
+    expect(control.dataset['notificationMode']).toBe('off');
     expect((queryClient.getQueryData(['session', 'sess-1']) as { metadata: Record<string, unknown> }).metadata['kiki.notifications']).toBe('off');
     const unitPages = queryClient.getQueryData<{ pages: Array<{ units: Array<{ row?: { notifications?: string } }> }> }>(['sessions', 'sidebar-units']);
     expect(unitPages?.pages[0]?.units[0]?.row?.notifications).toBe('off');
@@ -2163,14 +2163,14 @@ describe('RightRail plugin preview routing and branch-owned rail', () => {
     updateSessionProfile.mockRejectedValueOnce(new Error('network error'));
     const allBtn = control.querySelector<HTMLButtonElement>('[data-notification-option="all"]')!;
     await act(async () => { allBtn.click(); });
-    expect(control.dataset.notificationMode).toBe('off');
+    expect(control.dataset['notificationMode']).toBe('off');
     expect((queryClient.getQueryData(['session', 'sess-1']) as { metadata: Record<string, unknown> }).metadata['kiki.notifications']).toBe('off');
 
     await act(async () => { allBtn.click(); });
     expect(updateSessionProfile).toHaveBeenLastCalledWith('sess-1', {
       metadata: { cwd: '/tmp/patrol', 'kiki.pinned': true, plugin_import_job: 'job-99' },
     });
-    expect(control.dataset.notificationMode).toBe('all');
+    expect(control.dataset['notificationMode']).toBe('all');
     expect((queryClient.getQueryData(['session', 'sess-1']) as { metadata: Record<string, unknown> }).metadata['kiki.notifications']).toBeUndefined();
   });
 
@@ -2259,7 +2259,7 @@ describe('RightRail plugin preview routing and branch-owned rail', () => {
     const envSection = mainRail.querySelector('[data-rail-section="environment"]')!;
     expect(sessionSettings).not.toBeNull();
     expect(envSection).not.toBeNull();
-    expect(sessionSettings.querySelector('[data-rail-session-notifications]').dataset.notificationMode).toBe('urgent');
+    expect(sessionSettings.querySelector<HTMLElement>('[data-rail-session-notifications]')?.dataset['notificationMode']).toBe('urgent');
     expect(sessionSettings.querySelector('[data-rail-pin-switch]')).not.toBeNull();
     expect(sessionSettings.querySelector('[data-rail-private-switch]')).not.toBeNull();
     expect(sessionSettings.querySelector('[data-context-rebuild]')).not.toBeNull();
@@ -2275,7 +2275,7 @@ describe('RightRail plugin preview routing and branch-owned rail', () => {
       await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
     }
     expect(subRail.querySelector('[data-rail-session-settings] [data-rail-session-scope]')).not.toBeNull();
-    expect(subRail.querySelector('[data-rail-session-notifications]').dataset.notificationMode).toBe('urgent');
+    expect(subRail.querySelector<HTMLElement>('[data-rail-session-notifications]')?.dataset['notificationMode']).toBe('urgent');
     expect(subRail.querySelector('[data-rail-session-settings] [data-context-rebuild]')).not.toBeNull();
     assertNoComposerDuplicates(subRail);
   });

@@ -151,14 +151,14 @@ async function flush() {
 }
 
 function rowIds(container: HTMLElement): string[] {
-  return [...container.querySelectorAll('[data-sidebar-persona-row]')].map(
-    (row) => row.dataset.sidebarPersonaRow ?? '',
+  return [...container.querySelectorAll<HTMLElement>('[data-sidebar-persona-row]')].map(
+    (row) => row.dataset['sidebarPersonaRow'] ?? '',
   );
 }
 
 function subthreadIds(container: HTMLElement, personaId = 'xiao-you'): string[] {
-  return [...container.querySelectorAll(`[data-persona-subthreads="${personaId}"] [data-persona-subthread]`)].map(
-    (el) => el.dataset.personaSubthread ?? '',
+  return [...container.querySelectorAll<HTMLElement>(`[data-persona-subthreads="${personaId}"] [data-persona-subthread]`)].map(
+    (el) => el.dataset['personaSubthread'] ?? '',
   );
 }
 
@@ -187,7 +187,7 @@ describe('the sidebar persona group', () => {
 
     // Switching via sort popover to `'activity'` sorts descending by latest trigger/activity timestamp.
     const sortTrigger = container.querySelector<HTMLButtonElement>('[data-persona-sort-trigger]')!;
-    expect(sortTrigger.dataset.personaSortCurrent).toBe('name');
+    expect(sortTrigger.dataset['personaSortCurrent']).toBe('name');
     await act(async () => { sortTrigger.click(); });
     const activityOpt = document.body.querySelector<HTMLButtonElement>('[data-persona-sort-option="activity"]')!;
     expect(activityOpt).not.toBeNull();
@@ -398,7 +398,7 @@ describe('reliable persona conversation discovery and unified inline expansion',
     // Total conversations = home_you (1) + 4 non-home topics = 5; clicking plain chevron opens switcher popover.
     expect(SIDEBAR_PERSONA_INLINE_THREAD_LIMIT).toBe(3);
     const toggle = container.querySelector<HTMLButtonElement>('[data-persona-switcher-toggle="xiao-you"]')!;
-    expect(toggle.dataset.personaThreadCount).toBe('5');
+    expect(toggle.dataset['personaThreadCount']).toBe('5');
     // Plain chevron has no visible count badge pill — count stays in aria-label.
     expect(toggle.textContent?.trim()).toBe('');
 
@@ -485,7 +485,7 @@ describe('reliable persona conversation discovery and unified inline expansion',
     expect(hiddenContainer.querySelector('[data-persona-subthreads="xiao-you"]')).toBeNull();
     expect(hiddenContainer.textContent).not.toContain('绝密进行中标题');
     expect(hiddenContainer.textContent).not.toContain('绝密未读标题');
-    expect(hiddenContainer.querySelector('[data-persona-switcher-toggle="xiao-you"]').dataset.personaThreadCount).toBe('3');
+    expect(hiddenContainer.querySelector<HTMLElement>('[data-persona-switcher-toggle="xiao-you"]')?.dataset['personaThreadCount']).toBe('3');
 
     // 2. `filters.private: 'include'`: preserves unread status on cold and private serverItems without misclassifying seen/empty threads.
     writeLayoutPreferences({ filters: { status: [], workspaces: [], archived: 'hide', private: 'include' } });
@@ -518,7 +518,7 @@ describe('reliable persona conversation discovery and unified inline expansion',
     expect(includedContainer.querySelector('[data-persona-unread-count]')).toBeNull();
     expect(includedContainer.querySelector('[data-sidebar-persona-row="xiao-you"] [data-sidebar-signal="active"]')).not.toBeNull();
     expect(includedContainer.querySelector('[data-persona-subthreads="xiao-you"]')).toBeNull();
-    expect(includedContainer.querySelector('[data-persona-switcher-toggle="xiao-you"]').dataset.personaThreadCount).toBe('6');
+    expect(includedContainer.querySelector<HTMLElement>('[data-persona-switcher-toggle="xiao-you"]')?.dataset['personaThreadCount']).toBe('6');
 
     // 3. `filters.private: 'only'`: requests private_only: true, excludes public conversations,
     // and keeps the singleton filtered target one-click without [1 ▾] or a duplicate inline child.
@@ -690,7 +690,7 @@ describe('collapsible and count-bounded persona group', () => {
     // Only the currently selected non-daily subthread renders inline under its persona;
     // inactive/unread/idle personas never auto-expand inline children.
     const activeSubthreads = [...container.querySelectorAll<HTMLButtonElement>('[data-persona-subthreads="contest-coach"] [data-persona-subthread]')];
-    expect(activeSubthreads.map((item) => item.dataset.personaSubthread)).toEqual([
+    expect(activeSubthreads.map((item) => item.dataset['personaSubthread'])).toEqual([
       'session_radar',
     ]);
     expect(activeSubthreads[0]?.textContent).toContain('全域赛程梳理');
