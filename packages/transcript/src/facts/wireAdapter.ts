@@ -36,6 +36,14 @@ export interface TranscriptWireRecord {
   readonly [key: string]: unknown;
 }
 
+/** Live compaction states that remain active during replay finalization and must not become interrupted. */
+export interface TranscriptFinishPreservation {
+  readonly runningCompaction?: boolean;
+  readonly queuedCompaction?: boolean;
+  readonly runningBeginTimes?: readonly number[];
+  readonly queuedBeginTimes?: readonly number[];
+}
+
 export interface TranscriptWireAdapterLookups {
   readonly turn?: (turnId: string) => TurnHeader | undefined;
   readonly tool?: (toolCallId: string) =>
@@ -422,8 +430,16 @@ export class TranscriptWireAdapter {
     }
   }
 
-  finish(preserveOpenTurnIds?: ReadonlySet<string>): TranscriptFact[] {
-    const operations: TranscriptOperation[] = this.#compaction.finish();
+  finish(
+    preserveOpenTurnIds?: ReadonlySet<string>,
+    preserveCompaction?: TranscriptFinishPreservation,
+  ): TranscriptFact[] {
+    const operations: TranscriptOperation[] = this.#compaction.finish(
+      preserveCompaction?.runningCompaction === true,
+      preserveCompaction?.queuedCompaction === true,
+      preserveCompaction?.runningBeginTimes,
+      preserveCompaction?.queuedBeginTimes,
+    );
     const endedAt = isoOf(this.#lastRecordTime);
     for (const [toolCallId, hit] of this.#tools) {
       if (hit.frame.state !== 'running' || preserveOpenTurnIds?.has(hit.turnId)) continue;

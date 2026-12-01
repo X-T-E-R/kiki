@@ -317,9 +317,16 @@ export function bindSessionTranscript(
       event.type === 'subagent.completed' ||
       event.type === 'subagent.failed' ||
       event.type === 'subagent.suspended';
-    const identity = liveOwned ? undefined : transcriptWireFactId(event);
+    const normalizeWireRecord =
+      !liveOwned && (event.type.startsWith('full_compaction.') || event.type === 'context.apply_compaction');
+    const serializer = normalizeWireRecord ? event['serialize'] : undefined;
+    const wireRecord =
+      typeof serializer === 'function'
+        ? (serializer.call(event) as TranscriptWireRecord)
+        : event;
+    const identity = liveOwned ? undefined : transcriptWireFactId(wireRecord);
     if (identity !== undefined && reducerFor(agentId).hasAcceptedDurableFact(identity)) return;
-    const wireFacts = liveOwned ? [] : wireAdapterFor(agentId).add(event);
+    const wireFacts = liveOwned ? [] : wireAdapterFor(agentId).add(wireRecord);
     if (event.type === 'context.clear') {
       const ids = (store.getAgent(agentId)?.getItems() ?? []).flatMap((item) =>
         item.kind === 'turn' ? [item.turnId]
@@ -343,6 +350,7 @@ export function bindSessionTranscript(
     if (event.type === 'prompt.moved') seedPrompts(agentId);
     if (
       event.type.startsWith('compaction.') ||
+      event.type.startsWith('full_compaction.') ||
       event.type === 'task.started' ||
       event.type === 'task.terminated' ||
       (event.type === 'task.notified' && wireAdapterFor(agentId).hasTaskNotification(event)) ||

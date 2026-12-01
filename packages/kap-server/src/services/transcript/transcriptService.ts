@@ -9,6 +9,7 @@ import { abortable } from '@kiki/agent-core-v2/_base/utils/abort';
 import {
   AgentTaskPersistence,
   IAgentActivityView,
+  IAgentFullCompactionService,
   IAtomicDocumentStore,
   IFileSystemStorageService,
   isError2,
@@ -59,6 +60,7 @@ import {
   type TranscriptAttachment,
   type TranscriptChangeEvent,
   type TranscriptCursor,
+  type TranscriptFinishPreservation,
   type TranscriptInteraction,
   type TranscriptMarker,
   type TranscriptOperation,
@@ -1107,6 +1109,62 @@ interface ColdProjectionMeta {
   readonly unfinishedTurnIds: readonly string[];
   readonly hasUnownedRunningPrompt: boolean;
   readonly hasFinishMutations: boolean;
+  readonly hasUnfinishedCompaction: boolean;
+}
+
+function mergeBeginTimes(
+  first?: readonly number[],
+  second?: readonly number[],
+): readonly number[] | undefined {
+  if ((first === undefined || first.length === 0) && (second === undefined || second.length === 0)) return undefined;
+  const merged = new Set<number>();
+  if (first !== undefined) for (const time of first) merged.add(time);
+  if (second !== undefined) for (const time of second) merged.add(time);
+  return [...merged].toSorted((a, b) => a - b);
+}
+
+function mergeCompactionPreservation(
+  first?: TranscriptFinishPreservation,
+  second?: TranscriptFinishPreservation,
+): TranscriptFinishPreservation | undefined {
+  const runningCompaction = first?.runningCompaction === true || second?.runningCompaction === true;
+  const queuedCompaction = first?.queuedCompaction === true || second?.queuedCompaction === true;
+  if (!runningCompaction && !queuedCompaction) return undefined;
+  return {
+    runningCompaction,
+    queuedCompaction,
+    runningBeginTimes: mergeBeginTimes(first?.runningBeginTimes, second?.runningBeginTimes),
+    queuedBeginTimes: mergeBeginTimes(first?.queuedBeginTimes, second?.queuedBeginTimes),
+  };
+}
+
+function compactionPreservationKey(preservation?: TranscriptFinishPreservation): string {
+  return `${preservation?.runningCompaction === true ? '1' : '0'}:${preservation?.runningBeginTimes?.join(',') ?? ''}:${preservation?.queuedCompaction === true ? '1' : '0'}:${preservation?.queuedBeginTimes?.join(',') ?? ''}`;
+}
+
+function compactionPreservationForWindow(
+  window: ColdWireWindow,
+  requested?: TranscriptFinishPreservation,
+): TranscriptFinishPreservation | undefined {
+  if (requested === undefined) return undefined;
+  if (window.droppedTail !== true) return requested;
+  const runningCompaction = requested.runningCompaction === true && (requested.runningBeginTimes?.length ?? 0) > 0;
+  const queuedCompaction = requested.queuedCompaction === true && (requested.queuedBeginTimes?.length ?? 0) > 0;
+  if (!runningCompaction && !queuedCompaction) return undefined;
+  return {
+    runningCompaction,
+    queuedCompaction,
+    runningBeginTimes: runningCompaction ? requested.runningBeginTimes : undefined,
+    queuedBeginTimes: queuedCompaction ? requested.queuedBeginTimes : undefined,
+  };
+}
+
+function snapshotHasActiveCompaction(snapshot: AgentTranscriptSnapshot): boolean {
+  return snapshot.items.some((item) => {
+    if (item.kind !== 'marker' || item.marker !== 'compaction') return false;
+    const phase = (item.payload as { readonly phase?: unknown } | undefined)?.phase;
+    return phase === 'running' || phase === 'queued';
+  });
 }
 
 interface ColdWireWindow {
@@ -1132,6 +1190,7 @@ interface ColdWireWindow {
   unfinishedTurnIds?: readonly string[];
   hasUnownedRunningPrompt?: boolean;
   hasFinishMutations?: boolean;
+  hasUnfinishedCompaction?: boolean;
 }
 
 function completeColdWindowTurn(window: ColdWireWindow, turnId: string): TranscriptTurn | undefined {
@@ -2078,8 +2137,9 @@ export class TranscriptService {
   ): Promise<AgentTranscriptSnapshot | undefined> {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       signal?.throwIfAborted();
-      const flightKey = `${agentId}\0${tailFirst ? '1' : '0'}`;
-      const cached = entry.evictedTailBaselines.get(flightKey);
+      const initialCompaction = this.liveCompactionPreservation(sessionId, agentId);
+      const flightKey = `${agentId}\0${tailFirst ? '1' : '0'}\0${compactionPreservationKey(initialCompaction)}`;
+      const cached = initialCompaction === undefined ? entry.evictedTailBaselines.get(flightKey) : undefined;
       const currentProjectionRevision = entry.projectionRevisions.get(agentId) ?? 0;
       if (cached !== undefined && cached.witness !== undefined) {
         const cursorBeforeStat = this.getTranscriptCursor(sessionId, agentId);
@@ -2236,6 +2296,8 @@ export class TranscriptService {
           const cursorAfter = this.getTranscriptCursor(sessionId, agentId);
           if (
             witness !== undefined &&
+            initialCompaction === undefined &&
+            !snapshotHasActiveCompaction(snapshot) &&
             entry.residencyRevision === residencyRevision &&
             (entry.projectionRevisions.get(agentId) ?? 0) === projectionRevision &&
             cursorAfter.epoch === cursorBefore.epoch
@@ -2282,10 +2344,11 @@ export class TranscriptService {
   }
 
   private async establishPendingReplayTail(sessionId: string, agentId: string, entry: LiveEntry): Promise<void> {
+    const initialCompaction = this.liveCompactionPreservation(sessionId, agentId);
     let replayState: TranscriptReplayState | undefined;
     const snapshot = await this.readScreenSnapshot(sessionId, agentId,
       () => this.liveActiveTurnIds(sessionId, agentId, undefined), undefined,
-      (state) => { replayState = state; }, true).catch(() => undefined);
+      (state) => { replayState = state; }, true, initialCompaction).catch(() => undefined);
     if (snapshot === undefined || replayState === undefined || this.live.get(sessionId) !== entry) {
       if (entry.tailBackfills.get(agentId) !== undefined) entry.tailBackfills.delete(agentId);
       return;
@@ -2420,6 +2483,47 @@ export class TranscriptService {
     return [initialTurnId, currentTurnId];
   }
 
+  private liveCompactionPreservation(
+    sessionId: string,
+    agentId: string,
+  ): TranscriptFinishPreservation | undefined {
+    let session: ReturnType<typeof getLiveSessionById>;
+    try {
+      session = getLiveSessionById(this.deps.core.accessor, sessionId);
+    } catch {
+      return undefined;
+    }
+    const agent = session?.accessor.get(IAgentLifecycleService).get(agentId);
+    if (agent === undefined) return undefined;
+    let compaction: IAgentFullCompactionService | undefined;
+    try {
+      compaction = agent.accessor.get(IAgentFullCompactionService);
+    } catch {
+      return undefined;
+    }
+    if (compaction === undefined) return undefined;
+    const activeCompaction = compaction.compacting;
+    const runningCompaction = activeCompaction !== null || compaction.isCompacting();
+    const queuedCompaction = compaction.queuedManualCompaction === true;
+    if (!runningCompaction && !queuedCompaction) return undefined;
+    const runningBeginTime = runningCompaction ? activeCompaction?.beginTime : undefined;
+    const queuedBeginTime = queuedCompaction ? compaction.queuedManualBeginTime : undefined;
+    return {
+      runningCompaction,
+      queuedCompaction,
+      runningBeginTimes: runningBeginTime === undefined ? undefined : [runningBeginTime],
+      queuedBeginTimes: queuedBeginTime === undefined ? undefined : [queuedBeginTime],
+    };
+  }
+
+  private compactionPreservationProvider(
+    sessionId: string,
+    agentId: string,
+    initial?: TranscriptFinishPreservation,
+  ): () => TranscriptFinishPreservation | undefined {
+    return () => mergeCompactionPreservation(initial, this.liveCompactionPreservation(sessionId, agentId));
+  }
+
   private async backfillAgent(sessionId: string, store: TranscriptStore, agentId: string, tailFirst = false): Promise<void> {
     const entryAtStart = this.live.get(sessionId);
     if (entryAtStart?.store !== store) return;
@@ -2428,6 +2532,7 @@ export class TranscriptService {
     const transcript = store.ensureAgent(agentId);
     this.dispatchToolCallCount(sessionId, transcript, undefined, true);
     const initialActiveTurnId = this.liveActiveTurnId(sessionId, agentId);
+    const initialCompaction = this.liveCompactionPreservation(sessionId, agentId);
     let snapshot: AgentTranscriptSnapshot | undefined;
     let replayState: TranscriptReplayState | undefined;
     let failed = false;
@@ -2440,6 +2545,7 @@ export class TranscriptService {
         undefined,
         (state) => { replayState = state; },
         tailFirst,
+        initialCompaction,
       );
       if (!tailFirst && entryAtStart.tailFirstAgents.has(agentId)) return;
       if (snapshot === undefined || replayState === undefined) failed = true;
@@ -3527,12 +3633,17 @@ export class TranscriptService {
     signal?: AbortSignal,
     captureReplayState?: (state: TranscriptReplayState) => void,
     tailFirst = false,
+    seedCompaction?: TranscriptFinishPreservation,
   ): Promise<AgentTranscriptSnapshot | undefined> {
     signal?.throwIfAborted();
     await this.live.get(sessionId)?.pendingDisposals.get(agentId);
     signal?.throwIfAborted();
     this.assertReadableAgent(sessionId, agentId);
-    if (preserveOpenTurnIds !== undefined) {
+    const initialCompaction = mergeCompactionPreservation(
+      seedCompaction,
+      this.liveCompactionPreservation(sessionId, agentId),
+    );
+    if (preserveOpenTurnIds !== undefined || initialCompaction !== undefined) {
       const snapshot = await this.loadColdSnapshot(
         sessionId,
         agentId,
@@ -3542,6 +3653,7 @@ export class TranscriptService {
         undefined,
         captureReplayState,
         tailFirst,
+        initialCompaction,
       );
       this.assertReadableAgent(sessionId, agentId);
       return snapshot;
@@ -3599,6 +3711,8 @@ export class TranscriptService {
     const retained = this.retainedColdTurns.get(wirePath);
     if (retained !== undefined && retained.fingerprint !== fingerprint) this.deleteRetainedColdTurns(wirePath);
     const opened = signal ?? new AbortController().signal;
+    const initialCompaction = this.liveCompactionPreservation(sessionId, agentId);
+    const preserveCompaction = this.compactionPreservationProvider(sessionId, agentId, initialCompaction);
     if (!extendOlder && !preserveWindow) {
       const existing = this.coldWireWindows.get(wirePath);
       if (existing !== undefined && existing.fingerprint === fingerprint && (existing.droppedTail === true || existing.end < info.size)) {
@@ -3613,9 +3727,11 @@ export class TranscriptService {
       if (extended === undefined) {
         return this.readLegacyColdPageSnapshot(sessionId, agentId, project, signal, false);
       }
-      return this.publishColdWindow(sessionId, agentId, wirePath, extended.fingerprint, extended, project, opened);
+      let usedPreservation = false;
+      const view = await this.reuseColdWindowForCaller(agentId, extended, undefined, undefined, opened, preserveCompaction, () => { usedPreservation = true; });
+      return this.publishColdWindow(sessionId, agentId, wirePath, extended.fingerprint, view, project, opened, !usedPreservation);
     }
-    const cached = this.coldSnapshotCache.get(wirePath);
+    const cached = initialCompaction === undefined ? this.coldSnapshotCache.get(wirePath) : undefined;
     const cachedWindow = this.coldWireWindows.get(wirePath);
     const cachedWindowValid = cachedWindow !== undefined && await this.matchesAppendSafeWitness(wirePath, cachedWindow, info, opened);
     const windowCoversTail = cachedWindow !== undefined &&
@@ -3637,7 +3753,8 @@ export class TranscriptService {
     }
     if (cached !== undefined) this.deleteColdSnapshotCache(wirePath);
     const mode = !tailFirst ? 'headers' : preserveWindow ? 'records' : 'first-screen';
-    const window = await this.ensureColdWireWindow(sessionId, agentId, wirePath, info, fingerprint, opened, undefined, undefined, mode, preserveWindow);
+    let usedPreservation = false;
+    const window = await this.ensureColdWireWindow(sessionId, agentId, wirePath, info, fingerprint, opened, undefined, undefined, mode, preserveWindow, preserveCompaction, () => { usedPreservation = true; });
     if (window === undefined) {
       return this.readLegacyColdPageSnapshot(sessionId, agentId, project, signal, tailFirst || boundedPage);
     }
@@ -3655,18 +3772,19 @@ export class TranscriptService {
       return projected;
     }
     if (after.size > window.end) window.droppedTail = true;
-    return this.publishColdWindow(sessionId, agentId, wirePath, window.fingerprint, window, project, opened);
+    return this.publishColdWindow(sessionId, agentId, wirePath, window.fingerprint, window, project, opened, !usedPreservation);
   }
 
   private publishColdWindow(sessionId: string, agentId: string, wirePath: string, fingerprint: string,
     window: ColdWireWindow, project: (snapshot: AgentTranscriptSnapshot) => AgentTranscriptSnapshot, signal: AbortSignal,
+    allowCache = true,
   ): AgentTranscriptSnapshot {
     signal.throwIfAborted();
     this.assertReadableAgent(sessionId, agentId);
     this.retainColdTailTurns(wirePath, fingerprint, { ...window.snapshot,
       items: window.snapshot.items.filter(item => item.kind !== 'turn' || completeColdWindowTurn(window, item.turnId) !== undefined) });
     const unprojected = { ...partialColdWindowSnapshot(window), hasMoreOlder: window.start > 0 };
-    this.admitColdSnapshotCache(wirePath, fingerprint, unprojected, true);
+    if (allowCache && !snapshotHasActiveCompaction(unprojected)) this.admitColdSnapshotCache(wirePath, fingerprint, unprojected, true);
     const projected = project(unprojected);
     this.contiguousColdSnapshots.add(projected);
     return projected;
@@ -3675,24 +3793,30 @@ export class TranscriptService {
   private async readScreenSnapshot(sessionId: string, agentId: string,
     preserveOpenTurnIds?: () => readonly string[], signal?: AbortSignal,
     captureReplayState?: (state: TranscriptReplayState) => void, tailFirst = false,
+    seedCompaction?: TranscriptFinishPreservation,
   ): Promise<AgentTranscriptSnapshot | undefined> {
     signal?.throwIfAborted();
+    const initialCompaction = mergeCompactionPreservation(
+      seedCompaction,
+      this.liveCompactionPreservation(sessionId, agentId),
+    );
     const location = await this.historyWireLocation(sessionId, agentId);
-    if (location === undefined) return this.readColdSnapshot(sessionId, agentId, preserveOpenTurnIds, signal, captureReplayState);
+    if (location === undefined) return this.readColdSnapshot(sessionId, agentId, preserveOpenTurnIds, signal, captureReplayState, false, initialCompaction);
     const info = await stat(location.wirePath).catch((error: NodeJS.ErrnoException) => {
       if (error.code === 'ENOENT') return undefined;
       throw error;
     });
     signal?.throwIfAborted();
-    if (info === undefined) return this.readColdSnapshot(sessionId, agentId, preserveOpenTurnIds, signal, captureReplayState);
+    if (info === undefined) return this.readColdSnapshot(sessionId, agentId, preserveOpenTurnIds, signal, captureReplayState, false, initialCompaction);
     const fingerprint = `${fileIdentity(info)}:${fileFingerprint(info)}`;
     if (info.size <= (tailFirst ? FIRST_SCREEN_WINDOW_BYTES : FIRST_SCREEN_WINDOW_MAX_BYTES)) {
-      return this.readColdSnapshot(sessionId, agentId, preserveOpenTurnIds, signal, captureReplayState, tailFirst);
+      return this.readColdSnapshot(sessionId, agentId, preserveOpenTurnIds, signal, captureReplayState, tailFirst, initialCompaction);
     }
     const opened = signal ?? new AbortController().signal;
-    const window = await this.ensureColdWireWindow(sessionId, agentId, location.wirePath, info, fingerprint, opened, preserveOpenTurnIds, captureReplayState, tailFirst ? 'first-screen' : 'headers', false);
+    const preserveCompaction = this.compactionPreservationProvider(sessionId, agentId, initialCompaction);
+    const window = await this.ensureColdWireWindow(sessionId, agentId, location.wirePath, info, fingerprint, opened, preserveOpenTurnIds, captureReplayState, tailFirst ? 'first-screen' : 'headers', false, preserveCompaction);
     if (window === undefined) {
-      return this.readColdSnapshot(sessionId, agentId, preserveOpenTurnIds, signal, captureReplayState, tailFirst);
+      return this.readColdSnapshot(sessionId, agentId, preserveOpenTurnIds, signal, captureReplayState, tailFirst, initialCompaction);
     }
     if (tailFirst) {
       const after = await stat(location.wirePath, { bigint: true }).catch(() => undefined);
@@ -3760,7 +3884,8 @@ export class TranscriptService {
     const fingerprint = `${fileIdentity(info)}:${fileFingerprint(info)}`;
     const retained = this.retainedColdTurns.get(wirePath);
     if (retained !== undefined && retained.fingerprint !== fingerprint) this.deleteRetainedColdTurns(wirePath);
-    const cached = this.coldSnapshotCache.get(wirePath);
+    const initialCompaction = this.liveCompactionPreservation(sessionId, agentId);
+    const cached = initialCompaction === undefined ? this.coldSnapshotCache.get(wirePath) : undefined;
     if (cached !== undefined) {
       const fresh = cached.fingerprint === fingerprint && cached.expiresAt > Date.now();
       const reusable = fresh && (tailFirst || cached.pageOnly ||
@@ -3789,7 +3914,9 @@ export class TranscriptService {
     }
     this.retainColdTailTurns(wirePath, fingerprint, snapshot);
     const unprojected = this.completeColdReplays.has(snapshot) ? { ...snapshot, hasMoreOlder: false } : snapshot;
-    this.admitColdSnapshotCache(wirePath, fingerprint, unprojected, true);
+    if (initialCompaction === undefined && !snapshotHasActiveCompaction(unprojected)) {
+      this.admitColdSnapshotCache(wirePath, fingerprint, unprojected, true);
+    }
     const projected = project(unprojected);
     this.contiguousColdSnapshots.add(projected);
     return projected;
@@ -3863,6 +3990,7 @@ export class TranscriptService {
         window.unfinishedTurnIds = projectionMeta.unfinishedTurnIds;
         window.hasUnownedRunningPrompt = projectionMeta.hasUnownedRunningPrompt;
         window.hasFinishMutations = projectionMeta.hasFinishMutations;
+        window.hasUnfinishedCompaction = projectionMeta.hasUnfinishedCompaction;
       }
     }
   }
@@ -3908,16 +4036,27 @@ export class TranscriptService {
     preserveOpenTurnIds: (() => readonly string[]) | undefined,
     captureReplayState: ((state: TranscriptReplayState) => void) | undefined,
     signal: AbortSignal,
+    preserveCompaction?: () => TranscriptFinishPreservation | undefined,
+    onCompactionPreserved?: () => void,
   ): Promise<ColdWireWindow> {
-    if (preserveOpenTurnIds === undefined && captureReplayState === undefined) {
+    const requestedCompaction = compactionPreservationForWindow(window, preserveCompaction?.());
+    const needsCompactionPreservation =
+      requestedCompaction !== undefined && window.hasUnfinishedCompaction !== false;
+    if (preserveOpenTurnIds === undefined && captureReplayState === undefined && !needsCompactionPreservation) {
       return window;
     }
-    if (preserveOpenTurnIds === undefined && captureReplayState !== undefined && window.replayState !== undefined) {
+    if (
+      preserveOpenTurnIds === undefined &&
+      !needsCompactionPreservation &&
+      captureReplayState !== undefined &&
+      window.replayState !== undefined
+    ) {
       captureReplayState(structuredClone(window.replayState));
       return window;
     }
     if (
       preserveOpenTurnIds !== undefined &&
+      !needsCompactionPreservation &&
       window.unfinishedTurnIds !== undefined &&
       window.hasUnownedRunningPrompt === false &&
       (captureReplayState === undefined || window.replayState !== undefined)
@@ -3934,7 +4073,27 @@ export class TranscriptService {
         return window;
       }
     }
-    const snapshot = await this.projectColdRecords(agentId, window.records, window.entire, preserveOpenTurnIds, captureReplayState, window, signal);
+    const resolveWindowCompaction = preserveCompaction === undefined
+      ? undefined
+      : () => {
+          const active = compactionPreservationForWindow(
+            window,
+            mergeCompactionPreservation(requestedCompaction, preserveCompaction()),
+          );
+          if (active !== undefined) onCompactionPreserved?.();
+          return active;
+        };
+    const snapshot = await this.projectColdRecords(
+      agentId,
+      window.records,
+      window.entire,
+      preserveOpenTurnIds,
+      captureReplayState,
+      window,
+      signal,
+      undefined,
+      resolveWindowCompaction,
+    );
     return { ...window, snapshot };
   }
 
@@ -3943,6 +4102,8 @@ export class TranscriptService {
     fingerprint: string, signal: AbortSignal, preserveOpenTurnIds?: () => readonly string[],
     captureReplayState?: (state: TranscriptReplayState) => void, mode: 'headers' | 'records' | 'first-screen' = 'headers',
     allowDroppedTail = false,
+    preserveCompaction?: () => TranscriptFinishPreservation | undefined,
+    onCompactionPreserved?: () => void,
   ): Promise<ColdWireWindow | undefined> {
     const resolveHeaders = mode === 'headers';
     const existing = this.coldWireWindows.get(wirePath);
@@ -3959,7 +4120,7 @@ export class TranscriptService {
         this.rememberColdWindow(wirePath, existing);
         this.deleteColdSnapshotCache(wirePath);
       }
-      return this.reuseColdWindowForCaller(agentId, existing, preserveOpenTurnIds, captureReplayState, signal);
+      return this.reuseColdWindowForCaller(agentId, existing, preserveOpenTurnIds, captureReplayState, signal, preserveCompaction, onCompactionPreserved);
     }
     const canTryTailExtend =
       !allowDroppedTail &&
@@ -3980,7 +4141,7 @@ export class TranscriptService {
       this.coldReadsShared += 1;
       const shared = await this.awaitColdWindowFlight(flight, signal);
       if (shared !== undefined) {
-        return this.reuseColdWindowForCaller(agentId, shared, preserveOpenTurnIds, captureReplayState, signal);
+        return this.reuseColdWindowForCaller(agentId, shared, preserveOpenTurnIds, captureReplayState, signal, preserveCompaction, onCompactionPreserved);
       }
       return shared;
     }
@@ -4013,7 +4174,7 @@ export class TranscriptService {
     this.coldWindowFlights.set(flightKey, flight);
     const built = await this.awaitColdWindowFlight(flight, signal);
     if (built !== undefined) {
-      return this.reuseColdWindowForCaller(agentId, built, preserveOpenTurnIds, captureReplayState, signal);
+      return this.reuseColdWindowForCaller(agentId, built, preserveOpenTurnIds, captureReplayState, signal, preserveCompaction, onCompactionPreserved);
     }
     return built;
   }
@@ -4211,6 +4372,7 @@ export class TranscriptService {
     let unfinishedTurnIds = existing.unfinishedTurnIds;
     let hasUnownedRunningPrompt = existing.hasUnownedRunningPrompt;
     let hasFinishMutations = existing.hasFinishMutations;
+    let hasUnfinishedCompaction = existing.hasUnfinishedCompaction;
     let bytes = existing.bytes;
     if (scanned.allOpaque && entire === existing.entire) {
       snapshot = existing.snapshot;
@@ -4266,6 +4428,7 @@ export class TranscriptService {
           adapter: deltaAdapter.checkpoint(),
           acceptedDurableFacts: deltaReducer.checkpoint(),
         };
+        hasUnfinishedCompaction = false;
         bytes = existing.bytes + estimateColdSnapshotBytes(scanned.deltaRecords, FIRST_SCREEN_WINDOW_BYTES);
       }
     }
@@ -4286,6 +4449,7 @@ export class TranscriptService {
       unfinishedTurnIds = capturedMeta?.unfinishedTurnIds;
       hasUnownedRunningPrompt = capturedMeta?.hasUnownedRunningPrompt;
       hasFinishMutations = capturedMeta?.hasFinishMutations;
+      hasUnfinishedCompaction = capturedMeta?.hasUnfinishedCompaction;
       bytes = this.coldWindowBytes(snapshot, mergedRecords);
       const maxWindowBytes = Math.min(
         COLD_WIRE_WINDOWS_MAX_TOTAL_BYTES,
@@ -4314,6 +4478,7 @@ export class TranscriptService {
       unfinishedTurnIds,
       hasUnownedRunningPrompt,
       hasFinishMutations,
+      hasUnfinishedCompaction,
     };
     this.rememberColdWindow(wirePath, extended);
     this.deleteColdSnapshotCache(wirePath);
@@ -4406,6 +4571,7 @@ export class TranscriptService {
       unfinishedTurnIds: capturedProjectionMeta?.unfinishedTurnIds,
       hasUnownedRunningPrompt: capturedProjectionMeta?.hasUnownedRunningPrompt,
       hasFinishMutations: capturedProjectionMeta?.hasFinishMutations,
+      hasUnfinishedCompaction: capturedProjectionMeta?.hasUnfinishedCompaction,
     };
     if (!entire && resolveHeaders) {
       await this.resolveColdWindowHeaders(sessionId, agentId, wirePath, window, signal, preserveOpenTurnIds, captureReplayState);
@@ -4454,7 +4620,17 @@ export class TranscriptService {
       return undefined;
     }
     const entire = next === 0 && read.complete && window.droppedTail !== true && !(window.skippedTurnIds?.length);
-    const snapshot = await this.projectColdRecords(agentId, merged, entire, preserveOpenTurnIds, captureReplayState, entire ? undefined : window, signal);
+    let mergedMeta: ColdProjectionMeta | undefined;
+    const snapshot = await this.projectColdRecords(
+      agentId,
+      merged,
+      entire,
+      preserveOpenTurnIds,
+      captureReplayState,
+      entire ? undefined : window,
+      signal,
+      preserveOpenTurnIds === undefined ? (meta) => { mergedMeta = meta; } : undefined,
+    );
     const bytes = this.coldWindowBytes(snapshot, merged);
     let extended: ColdWireWindow;
     if (window.records.length > 0 && bytes > COLD_WIRE_WINDOW_MAX_BYTES && read.records.length > 0) {
@@ -4486,12 +4662,20 @@ export class TranscriptService {
       const skippedTurnIds = (window.skippedTurnIds ?? []).filter(turnId => turnId === '*' || retainedTurnIds.has(turnId));
       extended = { ...window, start: startAt, entire: false, records: fitted.records,
         snapshot: fitted.snapshot, bytes: fitted.bytes, droppedTail: fitted.droppedTail || window.droppedTail === true,
-        skippedTurnIds: skippedTurnIds.length > 0 ? skippedTurnIds : undefined };
+        skippedTurnIds: skippedTurnIds.length > 0 ? skippedTurnIds : undefined,
+        unfinishedTurnIds: fitted.projectionMeta?.unfinishedTurnIds,
+        hasUnownedRunningPrompt: fitted.projectionMeta?.hasUnownedRunningPrompt,
+        hasFinishMutations: fitted.projectionMeta?.hasFinishMutations,
+        hasUnfinishedCompaction: fitted.projectionMeta?.hasUnfinishedCompaction };
     } else {
       const retainedTurnIds = new Set(snapshot.items.flatMap(item => item.kind === 'turn' ? [item.turnId] : []));
       const skippedTurnIds = (window.skippedTurnIds ?? []).filter(turnId => turnId === '*' || retainedTurnIds.has(turnId));
       extended = { ...window, start: next, entire, records: merged, snapshot, bytes,
-        skippedTurnIds: skippedTurnIds.length > 0 ? skippedTurnIds : undefined };
+        skippedTurnIds: skippedTurnIds.length > 0 ? skippedTurnIds : undefined,
+        unfinishedTurnIds: mergedMeta?.unfinishedTurnIds,
+        hasUnownedRunningPrompt: mergedMeta?.hasUnownedRunningPrompt,
+        hasFinishMutations: mergedMeta?.hasFinishMutations,
+        hasUnfinishedCompaction: mergedMeta?.hasUnfinishedCompaction };
     }
     extended.payloadEvicted = false;
     if (!extended.entire && resolveHeaders) {
@@ -4505,7 +4689,7 @@ export class TranscriptService {
 
   private async fitOlderColdWindow(agentId: string, older: readonly ColdWireRecord[], window: ColdWireWindow,
     signal: AbortSignal, preserveOpenTurnIds?: () => readonly string[], captureReplayState?: (state: TranscriptReplayState) => void,
-  ): Promise<{ keepFrom: number; records: ColdWireRecord[]; snapshot: AgentTranscriptSnapshot; bytes: number; droppedTail: boolean }> {
+  ): Promise<{ keepFrom: number; records: ColdWireRecord[]; snapshot: AgentTranscriptSnapshot; bytes: number; droppedTail: boolean; projectionMeta?: ColdProjectionMeta }> {
     let yieldedAt = performance.now();
     const maybeYield = async () => {
       if (performance.now() - yieldedAt >= 4) {
@@ -4517,11 +4701,22 @@ export class TranscriptService {
     const projectFrom = async (keepFrom: number, oldCount: number) => {
       await maybeYield();
       const records = [...older.slice(keepFrom), ...window.records.slice(0, oldCount)];
-      const snapshot = await this.projectColdRecords(agentId, records, false, preserveOpenTurnIds, captureReplayState, window, signal);
+      let projectionMeta: ColdProjectionMeta | undefined;
+      const snapshot = await this.projectColdRecords(
+        agentId,
+        records,
+        false,
+        preserveOpenTurnIds,
+        captureReplayState,
+        window,
+        signal,
+        preserveOpenTurnIds === undefined ? (meta) => { projectionMeta = meta; } : undefined,
+      );
       await maybeYield();
       return {
         keepFrom, records, snapshot, bytes: this.coldWindowBytes(snapshot, records),
         droppedTail: oldCount < window.records.length,
+        projectionMeta,
       };
     };
     const allOld = window.records.length;
@@ -4752,6 +4947,7 @@ export class TranscriptService {
     preserveOpenTurnIds?: () => readonly string[], captureReplayState?: (state: TranscriptReplayState) => void,
     recovered?: Pick<ColdWireWindow, 'headers' | 'headerAttachments'>, signal?: AbortSignal,
     captureProjectionMeta?: (meta: ColdProjectionMeta) => void,
+    preserveCompaction?: () => TranscriptFinishPreservation | undefined,
   ): Promise<AgentTranscriptSnapshot> {
     const transcript = new AgentTranscriptDraft(agentId);
     const reducer = new TranscriptFactReducer(transcript);
@@ -4793,14 +4989,19 @@ export class TranscriptService {
       preservedTurnIds.add(turnId);
     }
     captureReplayState?.({ adapter: adapter.checkpoint(), acceptedDurableFacts: reducer.checkpoint() });
-    const finishFacts = adapter.finish(preservedTurnIds.size > 0 ? preservedTurnIds : undefined);
+    const finishFacts = adapter.finish(
+      preservedTurnIds.size > 0 ? preservedTurnIds : undefined,
+      preserveCompaction?.(),
+    );
     let unfinishedTurnIds: string[] | undefined;
+    let hasUnfinishedCompaction = false;
     if (captureProjectionMeta !== undefined) {
       const unfinished = new Set<string>();
       for (const fact of finishFacts) {
         for (const op of fact.operations) {
           if (op.op === 'turn.upsert') unfinished.add(op.turn.turnId);
           else if (op.op === 'step.upsert' || op.op === 'frame.upsert') unfinished.add(op.turnId);
+          else if (op.op === 'marker.upsert' && op.item.marker === 'compaction') hasUnfinishedCompaction = true;
         }
       }
       unfinishedTurnIds = [...unfinished];
@@ -4816,6 +5017,7 @@ export class TranscriptService {
         unfinishedTurnIds: unfinishedTurnIds ?? [],
         hasUnownedRunningPrompt,
         hasFinishMutations: finishFacts.length > 0,
+        hasUnfinishedCompaction,
       });
     }
     const snapshot = settleClosedColdPrompts(rawSnapshot, preserveOpenTurnIds !== undefined);
@@ -6745,7 +6947,12 @@ export class TranscriptService {
     stats?: ColdSnapshotStats,
     captureReplayState?: (state: TranscriptReplayState) => void,
     tailFirst = false,
+    initialCompaction?: TranscriptFinishPreservation,
   ): Promise<AgentTranscriptSnapshot | undefined> {
+    const startCompaction = mergeCompactionPreservation(
+      initialCompaction,
+      this.liveCompactionPreservation(sessionId, agentId),
+    );
     const summary = await this.deps.core.accessor.get(ISessionIndex).get(sessionId);
     if (summary === undefined) return undefined;
     if (!isPlainAgentId(agentId)) return unknownSnapshot();
@@ -6773,7 +6980,7 @@ export class TranscriptService {
     signal.throwIfAborted();
     const fingerprint = info === undefined ? undefined : fileIdentity(info);
     const cacheFingerprint = info === undefined ? undefined : `${fingerprint}:${fileFingerprint(info)}`;
-    if (verified && preserveOpenTurnIds === undefined) {
+    if (verified && preserveOpenTurnIds === undefined && startCompaction === undefined) {
       const cached = this.coldSnapshotCache.get(wirePath);
       if (cached !== undefined && !cached.pageOnly) {
         if (cached.fingerprint === cacheFingerprint && cached.expiresAt > Date.now()) return cached.snapshot;
@@ -6949,7 +7156,11 @@ export class TranscriptService {
         }
       }
       captureReplayState?.({ adapter: adapter.checkpoint(), acceptedDurableFacts: reducer.checkpoint() });
-      reducer.apply(adapter.finish(preservedTurnIds.size > 0 ? preservedTurnIds : undefined));
+      const activeCompaction = mergeCompactionPreservation(
+        startCompaction,
+        this.liveCompactionPreservation(sessionId, agentId),
+      );
+      reducer.apply(adapter.finish(preservedTurnIds.size > 0 ? preservedTurnIds : undefined, activeCompaction));
       for (const turn of preservedTurns) transcript.apply(snapshotTurnOps(turn));
       const snapshot = settleClosedColdPrompts(transcript.snapshot(), preserveOpenTurnIds !== undefined);
       const stillVerified = verified && (sealed
@@ -6969,7 +7180,7 @@ export class TranscriptService {
       if (complete) this.completeColdReplays.add(result);
       this.contiguousColdSnapshots.add(result);
       if (initOnlyReplay && unchanged) this.initOnlyProvenSnapshots.add(result);
-      if (proven && preserveOpenTurnIds === undefined && cacheFingerprint !== undefined && !signal.aborted) {
+      if (proven && preserveOpenTurnIds === undefined && activeCompaction === undefined && cacheFingerprint !== undefined && !signal.aborted) {
         try { this.admitColdSnapshotCache(wirePath, cacheFingerprint, result); }
         catch { this.deleteColdSnapshotCache(wirePath); }
       }
@@ -6998,6 +7209,7 @@ export class TranscriptService {
     entry.agentHistory.set(agentId, { status: 'pending' });
     this.dispatchToolCallCount(sessionId, transcript, undefined, true);
     const initialActiveTurnId = this.liveActiveTurnId(sessionId, agentId);
+    const initialCompaction = this.liveCompactionPreservation(sessionId, agentId);
     let snapshot: AgentTranscriptSnapshot | undefined;
     let replayState: TranscriptReplayState | undefined;
     entry.binding.beginReplay(agentId);
@@ -7008,6 +7220,8 @@ export class TranscriptService {
         () => this.liveActiveTurnIds(sessionId, agentId, initialActiveTurnId),
         undefined,
         (state) => { replayState = state; },
+        false,
+        initialCompaction,
       );
     } catch (error) {
       this.logTranscriptFailure(sessionId, agentId, error);
@@ -7355,6 +7569,8 @@ export class TranscriptService {
     this.assertReadableAgent(sessionId, agentId);
     const fileSize = info.size;
     const end = Math.min(fileSize, Math.max(0, seek.at));
+    const initialCompaction = this.liveCompactionPreservation(sessionId, agentId);
+    const preserveCompaction = this.compactionPreservationProvider(sessionId, agentId, initialCompaction);
     const cached = this.anchorWindows.get(wirePath);
     const current = this.coldWireWindows.get(wirePath);
     if (cached !== undefined && cached.at === end && current !== undefined && current.payloadEvicted !== true &&
@@ -7362,6 +7578,14 @@ export class TranscriptService {
         await this.matchesAppendSafeWitness(wirePath, cached, info, signal) &&
         await this.matchesAppendSafeWitness(wirePath, current, info, signal)) {
       if (fileSize > current.end) current.droppedTail = true;
+      if (compactionPreservationForWindow(current, initialCompaction) !== undefined && current.hasUnfinishedCompaction !== false) {
+        const opened = signal ?? new AbortController().signal;
+        const view = await this.reuseColdWindowForCaller(agentId, current, undefined, undefined, opened, preserveCompaction);
+        const reprojected = partialColdWindowSnapshot(view);
+        const state = this.anchorReads.get(cached.snapshot);
+        if (state !== undefined) this.anchorReads.set(reprojected, state);
+        return reprojected;
+      }
       return cached.snapshot;
     }
     const opened = signal ?? new AbortController().signal;
@@ -7448,23 +7672,44 @@ export class TranscriptService {
     const spanWitness = { ...afterWitness, sealStamp: stamp };
     await this.recordColdTurnSpansFromRecords(wirePath, spanFingerprint, window.records, start, readEnd, readEnd >= after.size, after.size, undefined, spanWitness, opened);
     this.recordColdToolTurnIdsFromRecords(wirePath, spanFingerprint, window.records, spanWitness, readEnd >= after.size ? spanWitness.completeTailOffset : readEnd);
-    const snapshot = await this.projectColdRecords(agentId, records, start === 0, undefined, undefined, undefined, opened);
+    let capturedProjectionMeta: ColdProjectionMeta | undefined;
+    const snapshot = await this.projectColdRecords(
+      agentId,
+      records,
+      start === 0,
+      undefined,
+      undefined,
+      undefined,
+      opened,
+      (meta) => { capturedProjectionMeta = meta; },
+    );
     opened.throwIfAborted();
     this.rememberAnchorSeek(key, { fingerprint: afterFingerprint, witness: afterWitness, visibilityCheckedTo: afterWitness.completeTailOffset, at: seek.at });
     const openingTurn = opening === undefined ? undefined : wireTurnId(window.records.at(-1)!.record);
     const headers = opening === undefined ? undefined : snapshot.items.flatMap(item => item.kind === 'turn' && item.turnId === openingTurn ? [{ ...item, steps: [] }] : []);
     const coldWindow: ColdWireWindow = { fingerprint: afterFingerprint, witness: afterWitness, visibilityCheckedTo: afterWitness.completeTailOffset, reachedTail: readEnd >= after.size, start, end: readEnd, entire: false, records: window.records,
       headers, headerAttachments: opening === undefined ? undefined : snapshot.attachments,
-      snapshot, bytes: 0, droppedTail: readEnd < after.size };
+      snapshot, bytes: 0, droppedTail: readEnd < after.size,
+      unfinishedTurnIds: capturedProjectionMeta?.unfinishedTurnIds,
+      hasUnownedRunningPrompt: capturedProjectionMeta?.hasUnownedRunningPrompt,
+      hasFinishMutations: capturedProjectionMeta?.hasFinishMutations,
+      hasUnfinishedCompaction: capturedProjectionMeta?.hasUnfinishedCompaction };
     if (start > 0) {
       await this.resolveColdWindowHeaders(sessionId, agentId, wirePath, coldWindow, opened);
     }
     coldWindow.bytes = this.coldWindowBytes(coldWindow.snapshot, window.records);
     const preview = partialColdWindowSnapshot(coldWindow);
-    this.anchorReads.set(preview, start === 0 ? 'window' : 'continues');
+    const anchorReadState = start === 0 ? 'window' : 'continues';
+    this.anchorReads.set(preview, anchorReadState);
     this.rememberAnchorWindow(wirePath, afterFingerprint, afterWitness, end, preview);
     this.rememberColdWindow(wirePath, coldWindow);
     this.deleteColdSnapshotCache(wirePath);
+    if (compactionPreservationForWindow(coldWindow, preserveCompaction()) !== undefined && coldWindow.hasUnfinishedCompaction !== false) {
+      const view = await this.reuseColdWindowForCaller(agentId, coldWindow, undefined, undefined, opened, preserveCompaction);
+      const reprojected = partialColdWindowSnapshot(view);
+      this.anchorReads.set(reprojected, anchorReadState);
+      return reprojected;
+    }
     return preview;
   }
 

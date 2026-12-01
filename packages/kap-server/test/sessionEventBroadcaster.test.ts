@@ -3408,7 +3408,10 @@ describe('SessionEventBroadcaster', () => {
         }),
       );
       main.bus.emit(agentEvent('turn.steer', { turnId: 0, input: [], origin: { kind: 'user' } }));
+      main.bus.emit(agentEvent('full_compaction.begin', { source: 'auto', time: 1_500 }));
       main.bus.emit(agentEvent('context.apply_compaction', { id: 'compact-1', time: 2_000 }));
+      main.bus.emit(agentEvent('full_compaction.complete', { time: 2_001 }));
+      main.bus.emit(agentEvent('full_compaction.cancel', { reason: 'cancelled', time: 2_002 }));
       main.bus.emit(agentEvent('context.undo', { count: 1, time: 3_000 }));
       main.bus.emit(agentEvent('context.clear', { time: 4_000 }));
 
@@ -3422,6 +3425,9 @@ describe('SessionEventBroadcaster', () => {
           [
             'turn.prompt',
             'turn.steer',
+            'full_compaction.begin',
+            'full_compaction.cancel',
+            'full_compaction.complete',
             'context.apply_compaction',
             'context.undo',
             'context.clear',

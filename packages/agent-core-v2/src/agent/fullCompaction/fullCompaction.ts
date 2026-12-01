@@ -17,6 +17,7 @@ export interface FullCompactionTask {
   readonly promise: Promise<CompactionResult>;
   readonly trigger: CompactionSource;
   readonly tokenCount: number;
+  readonly beginTime?: number;
   readonly traceId?: string;
   requestedStrategy?: 'summarize' | 'relay';
   /** Strategy recorded on the durable result. Absent until that result is committed. */
@@ -51,6 +52,7 @@ export interface IAgentFullCompactionService {
 
   readonly compacting: FullCompactionTask | null;
   readonly queuedManualCompaction: boolean;
+  readonly queuedManualBeginTime?: number;
   isCompacting(): boolean;
   begin(input: FullCompactionInput): boolean;
   cancel(): void;

@@ -189,6 +189,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
   private readonly strategy: CompactionStrategy;
   private _compacting: ActiveCompaction | null = null;
   private pendingManual: CompactionBeginData | null = null;
+  private pendingManualBeginTime: number | undefined;
   private compactedHistoryLength: number | null = null;
 
   constructor(
@@ -313,6 +314,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
   cancel(): void {
     if (this.pendingManual !== null) {
       this.pendingManual = null;
+      this.pendingManualBeginTime = undefined;
       void this.dispatcher.dispatch(new FullCompactionCancel({ queued: true }));
       void this.dispatcher.dispatch(new CompactionCancelled({ trigger: 'manual' }));
     }
@@ -472,6 +474,10 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
     return this.pendingManual !== null;
   }
 
+  get queuedManualBeginTime(): number | undefined {
+    return this.pendingManual === null ? undefined : this.pendingManualBeginTime;
+  }
+
   begin(input: FullCompactionInput): boolean {
     if (this._compacting?.persistBlocked) {
       this.resumePersist();
@@ -482,8 +488,10 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
       if (this.pendingManual !== null || this._compacting?.trigger === 'manual') return false;
       const quiescence = this._compacting === null ? this.loopService.tryAcquireQuiescence() : undefined;
       if (quiescence !== undefined) return this.startCompaction(data, quiescence);
+      const queuedBegin = new FullCompactionBegin({ ...data, queued: true });
       this.pendingManual = data;
-      void this.dispatcher.dispatch(new FullCompactionBegin({ ...data, queued: true }));
+      this.pendingManualBeginTime = queuedBegin.time;
+      void this.dispatcher.dispatch(queuedBegin);
       void this.runPendingWhenIdle(data);
       return true;
     }
@@ -509,6 +517,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
     if (this._compacting !== null) await this._compacting.promise.catch(() => undefined);
     if (this.pendingManual !== data) return;
     this.pendingManual = null;
+    this.pendingManualBeginTime = undefined;
     let started = false;
     try {
       started = this.startCompaction(data);
@@ -530,7 +539,8 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
         if (isPromiseLike(cleanup)) Promise.resolve(cleanup).catch(onUnexpectedError);
         return false;
       }
-      void this.dispatcher.dispatch(new FullCompactionBegin(data));
+      const beginEvent = new FullCompactionBegin(data);
+      void this.dispatcher.dispatch(beginEvent);
 
       const active = this.createActiveCompaction(
         data.source,
@@ -538,6 +548,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
         data.source === 'auto' ? this.activeTurnId : undefined,
         quiescence,
         data.strategy,
+        beginEvent.time,
       );
       this._compacting = active.task;
       active.task.abortController.signal.addEventListener(
@@ -581,6 +592,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
     originTurnId: number | undefined,
     quiescence: IDisposable | undefined,
     requestedStrategy?: 'summarize' | 'relay',
+    beginTime?: number,
   ): {
     readonly task: ActiveCompaction;
     readonly resolve: (result: CompactionResult) => void;
@@ -599,6 +611,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
         promise,
         trigger,
         tokenCount,
+        beginTime,
         originTurnId,
         quiescence,
         requestedStrategy,
@@ -615,6 +628,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
 
   override dispose(): void | Promise<void> {
     this.pendingManual = null;
+    this.pendingManualBeginTime = undefined;
     if (this._compacting !== null && !this._compacting.abortController.signal.aborted) {
       this._compacting.abortController.abort();
     }

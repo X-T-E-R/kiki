@@ -2275,7 +2275,7 @@ describe('FullCompaction', () => {
     await cancelled;
 
     const events = ctx.newEvents();
-    expect(countEvents(events, 'full_compaction.cancel')).toBe(1);
+    expect(countWireEvents(events, 'full_compaction.cancel')).toBe(1);
     expect(countEvents(events, 'compaction.started')).toBe(1);
     expect(countEvents(events, 'compaction.completed')).toBe(0);
     expect(ctx.llmCalls).toHaveLength(1);
@@ -2333,7 +2333,7 @@ describe('FullCompaction', () => {
       estimateTokensForMessages(call.history.slice(0, -1)),
     );
     expect(initialTokens).toBeGreaterThan(maxContextTokens);
-    expect(countEvents(events, 'full_compaction.complete')).toBe(1);
+    expect(countWireEvents(events, 'full_compaction.complete')).toBe(1);
     expect(countEvents(events, 'compaction.completed')).toBe(1);
     expect(compactedPrefixSizes).toHaveLength(1);
     expect(compactedPrefixSizes[0]).toBeLessThan(initialTokens);
@@ -2419,7 +2419,7 @@ describe('FullCompaction', () => {
     await completed;
 
     const events = ctx.newEvents();
-    expect(countEvents(events, 'full_compaction.complete')).toBe(1);
+    expect(countWireEvents(events, 'full_compaction.complete')).toBe(1);
     expect(countEvents(events, 'full_compaction.cancel')).toBe(0);
     expect(ctx.context.get().at(-1)?.origin).toEqual({
       kind: 'injection',
@@ -4343,6 +4343,14 @@ function countEvents(events: ReturnType<TestAgentContext['newEvents']>, type: st
   return events.filter((event) => {
     if (typeof event !== 'object' || event === null) return false;
     return (event as { readonly event?: unknown }).event === type;
+  }).length;
+}
+
+function countWireEvents(events: ReturnType<TestAgentContext['newEvents']>, type: string): number {
+  return events.filter((event) => {
+    if (typeof event !== 'object' || event === null) return false;
+    const candidate = event as { readonly type?: unknown; readonly event?: unknown };
+    return candidate.type === '[wire]' && candidate.event === type;
   }).length;
 }
 

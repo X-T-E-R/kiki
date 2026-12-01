@@ -43,6 +43,9 @@ import { DisposableStore } from '@kiki/agent-core-v2/_base/di/lifecycle';
 import { createServices } from '@kiki/agent-core-v2/_base/di/test';
 import { IAgentBlobService } from '@kiki/agent-core-v2/agent/blob/agentBlobService';
 import { PromptOutcomeCommitted } from '@kiki/agent-core-v2/agent/prompt/promptReplay';
+import { FullCompactionBegin, FullCompactionCancel, FullCompactionComplete } from '@kiki/agent-core-v2/agent/fullCompaction/compactionOps';
+import { ContextApplyCompaction } from '@kiki/agent-core-v2/agent/contextMemory/contextEvents';
+import { TurnEnded, TurnPrompt } from '@kiki/agent-core-v2/agent/loop/turnOps';
 import { EventBusService } from '@kiki/agent-core-v2/app/event/eventBusService';
 import { EventDispatcherService } from '@kiki/agent-core-v2/state/eventDispatcherService';
 import { eventSchema } from '@kiki/protocol';
@@ -138,6 +141,108 @@ describe('bindSessionTranscript', () => {
     expect(projectAgentTranscriptView(createViewState('compaction-session'), 'main', transcript.snapshot()).blocks).toEqual([
       expect.objectContaining({ compactionPhase: 'completed', i18n: { key: 'transcript.marker.compactionSummarize' } }),
     ]);
+    await binding.dispose();
+  });
+
+  it('projects live Event2 compaction instances with wire-identical markerId and deduplicates buffered replay records', async () => {
+    const agents = new FakeAgents();
+    const main = agents.add('main');
+    const store = new TranscriptStore('live-compaction-parity');
+    const binding = bindSessionTranscript(
+      store,
+      fakeSession(new SessionInteractionService(new TestSessionStateService()), agents),
+    );
+    const beginEvent = new FullCompactionBegin({ source: 'auto' }, 10_000);
+    const applyEvent = new ContextApplyCompaction(
+      { strategy: 'summarize', summary: 'live summary', compactedCount: 3, tokensBefore: 1000, tokensAfter: 200 },
+      11_000,
+    );
+    const completeEvent = new FullCompactionComplete({}, 11_001);
+
+    main.bus.emit(beginEvent);
+    const transcript = store.getAgent('main')!;
+    expect(transcript.getItems()).toEqual([
+      expect.objectContaining({
+        kind: 'marker',
+        marker: 'compaction',
+        markerId: 'wire:v2:compaction:t10000',
+        payload: expect.objectContaining({ phase: 'running', source: 'auto' }),
+      }),
+    ]);
+
+    const wireAdapter = new TranscriptWireAdapter('main');
+    const wireDraft = new AgentTranscript('main');
+    const wireReducer = new TranscriptFactReducer(wireDraft);
+    wireReducer.apply(wireAdapter.add(beginEvent.serialize()));
+    expect(wireDraft.getItems()[0]).toEqual(transcript.getItems()[0]);
+
+    main.bus.emit(applyEvent);
+    main.bus.emit(completeEvent);
+    expect(transcript.getItems()).toHaveLength(1);
+    expect(transcript.getItems()[0]).toMatchObject({
+      markerId: 'wire:v2:compaction:t10000',
+      payload: { phase: 'completed', summary: 'live summary', source: 'auto' },
+    });
+
+    const replayStore = new TranscriptStore('buffered-compaction-dedup');
+    const replayTranscript = replayStore.ensureAgent('main');
+    const replayAdapter = new TranscriptWireAdapter('main');
+    const replayReducer = new TranscriptFactReducer(replayTranscript);
+    replayReducer.apply(replayAdapter.add(beginEvent.serialize()));
+    replayReducer.apply(replayAdapter.add(applyEvent.serialize()));
+    const replayState = JSON.parse(JSON.stringify({
+      adapter: replayAdapter.checkpoint(),
+      acceptedDurableFacts: replayReducer.checkpoint(),
+    }));
+    const agents2 = new FakeAgents();
+    const main2 = agents2.add('main');
+    const binding2 = bindSessionTranscript(
+      replayStore,
+      fakeSession(new SessionInteractionService(new TestSessionStateService()), agents2),
+      undefined,
+      undefined,
+      true,
+    );
+    main2.bus.emit(beginEvent);
+    main2.bus.emit(applyEvent);
+    main2.bus.emit(completeEvent);
+    binding2.finishReplay('main', replayState);
+    expect(replayTranscript.getItems()).toHaveLength(1);
+    expect(replayTranscript.getItems()[0]).toMatchObject({
+      markerId: 'wire:v2:compaction:t10000',
+      payload: { phase: 'completed', summary: 'live summary', source: 'auto' },
+    });
+
+    const cancelBegin = new FullCompactionBegin({ source: 'manual' }, 20_000);
+    const cancelEvent = new FullCompactionCancel({ reason: 'user aborted' }, 21_000);
+    main.bus.emit(cancelBegin);
+    main.bus.emit(cancelEvent);
+    expect(transcript.getItems()).toHaveLength(2);
+    expect(transcript.getItems()[1]).toMatchObject({
+      markerId: 'wire:v2:compaction:t20000',
+      payload: { phase: 'failed', reason: 'user aborted' },
+    });
+
+    await binding2.dispose();
+    await binding.dispose();
+  });
+
+  it('preserves TurnEnded interruptReason cancellation classification on live Event2 instances', async () => {
+    const agents = new FakeAgents();
+    const main = agents.add('main');
+    const store = new TranscriptStore('turn-ended-interrupt-reason');
+    const binding = bindSessionTranscript(
+      store,
+      fakeSession(new SessionInteractionService(new TestSessionStateService()), agents),
+    );
+    main.bus.emit(new TurnPrompt({ turnId: 0, promptId: 'p0', input: [{ type: 'text', text: 'first' }], origin: { kind: 'user' } }, 1000));
+    main.bus.emit(new TurnEnded({ turnId: 0, reason: 'cancelled', interruptReason: 'user_cancelled' }, 1100));
+    main.bus.emit(new TurnPrompt({ turnId: 1, promptId: 'p1', input: [{ type: 'text', text: 'second' }], origin: { kind: 'user' } }, 2000));
+    main.bus.emit(new TurnEnded({ turnId: 1, reason: 'cancelled', interruptReason: 'aborted' }, 2100));
+
+    const transcript = store.getAgent('main')!;
+    expect(transcript.getTurn('t0')).toMatchObject({ state: 'cancelled', cancellation: 'user' });
+    expect(transcript.getTurn('t1')).toMatchObject({ state: 'cancelled', cancellation: 'aborted' });
     await binding.dispose();
   });
 

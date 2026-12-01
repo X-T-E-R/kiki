@@ -12,6 +12,7 @@ import * as logicalWire from '../../src/services/history/logicalWireRead';
 
 import {
   IAgentActivityView,
+  IAgentFullCompactionService,
   IAgentLifecycleService,
   IAgentLoopService,
   IAgentPromptService,
@@ -80,7 +81,9 @@ import { HistoryLocatorStore } from '../../src/services/history/historyLocatorSt
 import { CanonicalEntityPreparingError } from '../../src/services/history/historyCanonicalReader';
 import { HistoryResidentProof } from '../../src/services/history/historyResidentProof';
 import { registerTranscriptRoutes } from '../../src/routes/transcript';
-import { readColdSessionViewBaseline, readSessionViewCanonicalEntity, readSessionViewTranscriptContent, readSessionViewTranscriptDetail, readSessionViewTranscriptDetails, readSessionViewTranscriptPage } from '../../src/transport/klient/sessionViewReads';
+import { readColdSessionViewBaseline, readSessionViewCanonicalEntity, readSessionViewTranscriptContent, readSessionViewTranscriptDetail, readSessionViewTranscriptDetails, readSessionViewTranscriptPage, resolveFreshTailResetBaseline } from '../../src/transport/klient/sessionViewReads';
+import { FullCompactionBegin, FullCompactionComplete } from '@kiki/agent-core-v2/agent/fullCompaction/compactionOps';
+import { ContextApplyCompaction } from '@kiki/agent-core-v2/agent/contextMemory/contextEvents';
 import { TestInstantiationService } from '../../../agent-core-v2/src/_base/di/test';
 import { SyncDescriptor } from '../../../agent-core-v2/src/_base/di/descriptors';
 import { resetUnexpectedErrorHandler, setUnexpectedErrorHandler } from '../../../agent-core-v2/src/_base/errors/unexpectedError';
@@ -9463,6 +9466,439 @@ it('logs a structured warning when wire prefix witness capture fails during shar
       errorReason: 'manifest',
       msg: 'transcript: failed to capture wire prefix witness after shared tail snapshot',
     }));
+  } finally {
+    service.dispose();
+    await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+  }
+}, 30_000);
+
+function createLiveCompactionTestCore(sessionId: string, state: {
+  compacting: boolean;
+  queuedManualCompaction: boolean;
+  sessionLive: boolean;
+  runningBeginTime?: number;
+  queuedManualBeginTime?: number;
+}) {
+  const bus = new EventEmitter();
+  const closeHandlers = new Set<(event: { sessionId: string }) => void>();
+  const agentAccessor = {
+    get: (token: unknown) => {
+      if (token === IEventBus) {
+        return {
+          subscribe: (fn: (event: Event2) => void) => {
+            bus.on('e', fn);
+            return { dispose: () => bus.off('e', fn) };
+          },
+        };
+      }
+      if (token === IAgentLoopService) return { status: () => ({ state: 'idle' }) };
+      if (token === IAgentActivityView) return { state: () => ({ turn: undefined }) };
+      if (token === IAgentTaskService) return { list: () => [] };
+      if (token === IAgentPromptService) return { list: () => ({ active: undefined, pending: [] }) };
+      if (token === IAgentFullCompactionService) {
+        return {
+          get compacting() { return state.compacting ? { beginTime: state.runningBeginTime } : null; },
+          get queuedManualCompaction() { return state.queuedManualCompaction; },
+          get queuedManualBeginTime() { return state.queuedManualCompaction ? state.queuedManualBeginTime : undefined; },
+          isCompacting: () => state.compacting,
+        };
+      }
+      return undefined;
+    },
+  };
+  const mainHandle = { id: 'main', accessor: agentAccessor };
+  const sessionScope = {
+    id: sessionId,
+    workspaceId: 'ws',
+    accessor: {
+      get: (token: unknown) => {
+        if (token === IAgentLifecycleService) {
+          return {
+            list: () => [mainHandle],
+            get: (id: string) => id === 'main' ? mainHandle : undefined,
+            onDidCreate: () => ({ dispose: () => {} }),
+            onDidDispose: () => ({ dispose: () => {} }),
+          };
+        }
+        if (token === ISessionMetadata) return { ready: Promise.resolve(), snapshot: () => ({ agents: {} }), read: async () => ({ agents: {} }) };
+        if (token === ISessionInteractionService) {
+          return {
+            listPending: () => [],
+            onDidChangePending: () => ({ dispose: () => {} }),
+            onDidResolve: () => ({ dispose: () => {} }),
+          };
+        }
+        return undefined;
+      },
+    },
+  };
+  const sessionLifecycle = {
+    get: (id: string) => state.sessionLive && id === sessionId ? sessionScope : undefined,
+    onDidCloseSession: (cb: (event: { sessionId: string }) => void) => {
+      closeHandlers.add(cb);
+      return { dispose: () => closeHandlers.delete(cb) };
+    },
+    onDidArchiveSession: () => ({ dispose: () => {} }),
+  };
+  const core: Scope = Object.assign(Object.create(null), {
+    accessor: {
+      get: (token: unknown) => {
+        if (token === ISessionIndex) {
+          return { get: async (id: string) => id === sessionId ? { id, workspaceId: 'ws', updatedAt: 1 } : undefined };
+        }
+        if (token === ISessionLifecycleService) return sessionLifecycle;
+        if (token === ISessionManager) {
+          return {
+            get: (id: string) => state.sessionLive && id === sessionId ? sessionScope : undefined,
+            list: () => state.sessionLive ? [sessionScope] : [],
+          };
+        }
+        if (token === IWorkspaceInstanceManager) {
+          return {
+            list: () => [{ program: { accessor: { get: (t: unknown) => t === ISessionLifecycleService ? sessionLifecycle : undefined } } }],
+            onDidChange: () => ({ dispose: () => {} }),
+          };
+        }
+        return undefined;
+      },
+    },
+  });
+  return {
+    core,
+    bus,
+    closeSession: () => {
+      state.sessionLive = false;
+      for (const cb of closeHandlers) cb({ sessionId });
+    },
+  };
+}
+
+it('preserves live in-flight compaction across replay, tail, full-snapshot, and page reads without poisoning cold caches', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'kiki-transcript-live-compaction-'));
+  const wirePath = join(home, 'sessions', 'ws', 's-compact', 'agents', 'main', 'wire.jsonl');
+  await mkdir(dirname(wirePath), { recursive: true });
+  const padText = 'x'.repeat(260_000);
+  const beginEvent = new FullCompactionBegin({ source: 'auto' }, 50_000);
+  const wireLines = [
+    JSON.stringify({ type: 'metadata', protocol_version: '1.1', time: 1_000 }),
+    ...Array.from({ length: 5 }, (_, index) => [
+      JSON.stringify({ type: 'turn.prompt', turnId: index + 1, promptId: `p${index + 1}`, input: [{ type: 'text', text: `turn ${index + 1} ${padText}` }], origin: { kind: 'user' }, time: 10_000 + index * 1_000 }),
+      JSON.stringify({ type: 'turn.ended', turnId: index + 1, reason: 'completed', time: 10_500 + index * 1_000 }),
+    ]).flat(),
+    JSON.stringify(beginEvent.serialize()),
+  ];
+  await writeFile(wirePath, `${wireLines.join('\n')}\n`);
+
+  const state = { compacting: true, queuedManualCompaction: false, sessionLive: true, runningBeginTime: 50_000 };
+  const { core, bus, closeSession } = createLiveCompactionTestCore('s-compact', state);
+  const compactionMarkers = (items: readonly { kind: string; marker?: string; markerId?: string; payload?: unknown }[]) =>
+    items.filter((item) => item.kind === 'marker' && item.marker === 'compaction');
+
+  const service = new TranscriptService({ homeDir: home, core });
+  try {
+    const dispatchedCompactionPhases: unknown[] = [];
+    const store = service.forSessionLive('s-compact', { tailFirst: true })!;
+    service.onSessionOps('s-compact', ({ ops }) => {
+      for (const op of ops) {
+        if (op.op === 'marker.upsert' && op.item.marker === 'compaction') {
+          dispatchedCompactionPhases.push((op.item.payload as { phase?: unknown } | undefined)?.phase);
+        }
+      }
+    });
+    const established = await service.ensureAgentHistory('s-compact', 'main', { tailFirst: true });
+    expect(established).toBeDefined();
+    expect(dispatchedCompactionPhases).not.toContain('interrupted');
+    expect(compactionMarkers(established!.getItems())).toEqual([
+      expect.objectContaining({
+        markerId: 'wire:v2:compaction:t50000',
+        payload: expect.objectContaining({ phase: 'running', source: 'auto' }),
+      }),
+    ]);
+
+    const liveMain = store.getAgent('main')!;
+    const turn5 = liveMain.getTurn('t5');
+    if (turn5 !== undefined) {
+      liveMain.releaseDurableTurns([turn5], { tailTurns: 0, maxBytes: 1 });
+    }
+    expect(liveMain.hasEvictedTail).toBe(true);
+
+    const sharedTail = await service.ensureAgentHistory('s-compact', 'main', { tailFirst: true });
+    expect(compactionMarkers(sharedTail!.getItems())).toEqual([
+      expect.objectContaining({
+        markerId: 'wire:v2:compaction:t50000',
+        payload: expect.objectContaining({ phase: 'running', source: 'auto' }),
+      }),
+    ]);
+
+    const freshReset = await resolveFreshTailResetBaseline(service, 's-compact', 'main', liveMain);
+    expect(compactionMarkers(freshReset.transcript.getItems())).toEqual([
+      expect.objectContaining({
+        markerId: 'wire:v2:compaction:t50000',
+        payload: expect.objectContaining({ phase: 'running', source: 'auto' }),
+      }),
+    ]);
+
+    const fullSnapshot = await service.readFullAgentSnapshot('s-compact', 'main', liveMain);
+    expect(compactionMarkers(fullSnapshot!.items)).toEqual([
+      expect.objectContaining({
+        markerId: 'wire:v2:compaction:t50000',
+        payload: expect.objectContaining({ phase: 'running', source: 'auto' }),
+      }),
+    ]);
+
+    const livePage = await readSessionViewTranscriptPage(service, 's-compact', { agentId: 'main', pageSize: 20 });
+    expect(compactionMarkers(livePage!.items)).toEqual([
+      expect.objectContaining({
+        markerId: 'wire:v2:compaction:t50000',
+        payload: expect.objectContaining({ phase: 'running', source: 'auto' }),
+      }),
+    ]);
+
+    await service.reconcileAfterRewrite('s-compact', 'main');
+    expect(compactionMarkers(store.getAgent('main')!.getItems())).toEqual([
+      expect.objectContaining({
+        markerId: 'wire:v2:compaction:t50000',
+        payload: expect.objectContaining({ phase: 'running', source: 'auto' }),
+      }),
+    ]);
+
+    const applyEvent = new ContextApplyCompaction(
+      { strategy: 'summarize', summary: 'auto compacted summary', compactedCount: 4, tokensBefore: 120000, tokensAfter: 18000 },
+      55_000,
+    );
+    const completeEvent = new FullCompactionComplete({}, 55_001);
+    state.compacting = false;
+    bus.emit('e', applyEvent);
+    bus.emit('e', completeEvent);
+    expect(compactionMarkers(store.getAgent('main')!.getItems())).toEqual([
+      expect.objectContaining({
+        markerId: 'wire:v2:compaction:t50000',
+        payload: expect.objectContaining({ phase: 'completed', summary: 'auto compacted summary', source: 'auto' }),
+      }),
+    ]);
+
+    const liveAfterComplete = store.getAgent('main')!;
+    const turn5After = liveAfterComplete.getTurn('t5');
+    if (turn5After !== undefined) {
+      liveAfterComplete.releaseDurableTurns([turn5After], { tailTurns: 0, maxBytes: 1 });
+    }
+    const freshAfterComplete = await resolveFreshTailResetBaseline(service, 's-compact', 'main', liveAfterComplete);
+    expect(compactionMarkers(freshAfterComplete.transcript.getItems())).toEqual([
+      expect.objectContaining({
+        markerId: 'wire:v2:compaction:t50000',
+        payload: expect.objectContaining({ phase: 'completed', summary: 'auto compacted summary' }),
+      }),
+    ]);
+
+    closeSession();
+
+    const coldSnapshot = await service.readColdSnapshot('s-compact', 'main');
+    expect(compactionMarkers(coldSnapshot!.items)).toEqual([
+      expect.objectContaining({
+        markerId: 'wire:v2:compaction:t50000',
+        payload: expect.objectContaining({ phase: 'interrupted', source: 'auto' }),
+      }),
+    ]);
+
+    const coldPage = await readSessionViewTranscriptPage(service, 's-compact', { agentId: 'main', pageSize: 20 });
+    expect(compactionMarkers(coldPage!.items)).toEqual([
+      expect.objectContaining({
+        markerId: 'wire:v2:compaction:t50000',
+        payload: expect.objectContaining({ phase: 'interrupted', source: 'auto' }),
+      }),
+    ]);
+  } finally {
+    service.dispose();
+    await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+  }
+}, 30_000);
+
+it('preserves live compaction during backfillAgent and queued manual compaction without transient interrupted ops', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'kiki-transcript-live-backfill-compact-'));
+  const wirePath = join(home, 'sessions', 'ws', 's-backfill', 'agents', 'main', 'wire.jsonl');
+  await mkdir(dirname(wirePath), { recursive: true });
+  const wireLines = [
+    JSON.stringify({ type: 'metadata', protocol_version: '1.1', time: 1_000 }),
+    JSON.stringify({ type: 'full_compaction.begin', source: 'auto', time: 2_000 }),
+    JSON.stringify({ type: 'full_compaction.begin', source: 'manual', queued: true, time: 3_000 }),
+  ];
+  await writeFile(wirePath, `${wireLines.join('\n')}\n`);
+
+  const state = { compacting: true, queuedManualCompaction: true, sessionLive: true, runningBeginTime: 2_000, queuedManualBeginTime: 3_000 };
+  const { core, closeSession } = createLiveCompactionTestCore('s-backfill', state);
+
+  const service = new TranscriptService({ homeDir: home, core });
+  try {
+    const dispatchedPhases: unknown[] = [];
+    const store = service.forSessionLive('s-backfill')!;
+    service.onSessionOps('s-backfill', ({ ops }) => {
+      for (const op of ops) {
+        if (op.op === 'marker.upsert' && op.item.marker === 'compaction') {
+          dispatchedPhases.push((op.item.payload as { phase?: unknown } | undefined)?.phase);
+        }
+      }
+    });
+    await service.whenReady('s-backfill');
+    expect(dispatchedPhases).not.toContain('interrupted');
+    expect(store.getAgent('main')!.getItems()).toEqual([
+      expect.objectContaining({ markerId: 'wire:v2:compaction:t2000', payload: expect.objectContaining({ phase: 'running', source: 'auto' }) }),
+      expect.objectContaining({ markerId: 'wire:v2:compaction:t3000', payload: expect.objectContaining({ phase: 'queued', source: 'manual' }) }),
+    ]);
+
+    state.compacting = false;
+    state.queuedManualCompaction = false;
+    closeSession();
+
+    const cold = await service.readColdSnapshot('s-backfill', 'main');
+    expect(cold!.items).toEqual([
+      expect.objectContaining({ markerId: 'wire:v2:compaction:t2000', payload: expect.objectContaining({ phase: 'interrupted', source: 'auto' }) }),
+      expect.objectContaining({ markerId: 'wire:v2:compaction:t3000', payload: expect.objectContaining({ phase: 'interrupted', source: 'manual' }) }),
+    ]);
+  } finally {
+    service.dispose();
+    await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+  }
+}, 30_000);
+
+it('recomputes unfinished compaction metadata when extending an older cold window and matches preservation by beginTime', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'kiki-transcript-extend-compaction-'));
+  const wirePath = join(home, 'sessions', 'ws', 's-extend-compact', 'agents', 'main', 'wire.jsonl');
+  await mkdir(dirname(wirePath), { recursive: true });
+  const padText = 'y'.repeat(60_000);
+  const wireLines = [
+    JSON.stringify({ type: 'metadata', protocol_version: '1.1', time: 1_000 }),
+    JSON.stringify({ type: 'full_compaction.begin', source: 'manual', queued: true, time: 2_000 }),
+    ...Array.from({ length: 26 }, (_, index) => [
+      JSON.stringify({ type: 'turn.prompt', turnId: index + 1, promptId: `p${index + 1}`, input: [{ type: 'text', text: `turn ${index + 1} ${padText}` }], origin: { kind: 'user' }, time: 10_000 + index * 1_000 }),
+      JSON.stringify({ type: 'turn.ended', turnId: index + 1, reason: 'completed', time: 10_500 + index * 1_000 }),
+    ]).flat(),
+  ];
+  await writeFile(wirePath, `${wireLines.join('\n')}\n`);
+
+  const state = {
+    compacting: false,
+    queuedManualCompaction: true,
+    queuedManualBeginTime: 2_000,
+    sessionLive: true,
+  };
+  const { core, closeSession } = createLiveCompactionTestCore('s-extend-compact', state);
+  const compactionMarkers = (items: readonly { kind: string; marker?: string; markerId?: string; payload?: unknown }[]) =>
+    items.filter((item) => item.kind === 'marker' && item.marker === 'compaction');
+
+  const service = new TranscriptService({ homeDir: home, core });
+  try {
+    service.forSessionLive('s-extend-compact', { tailFirst: true });
+    await service.ensureAgentHistory('s-extend-compact', 'main', { tailFirst: true });
+
+    const initialTail = await service.readColdPageSnapshot(
+      's-extend-compact',
+      'main',
+      (snapshot) => snapshot,
+      undefined,
+      false,
+      undefined,
+      false,
+      true,
+    );
+    expect(initialTail!.hasMoreOlder).toBe(true);
+    expect(compactionMarkers(initialTail!.items)).toEqual([]);
+
+    let extendedLive = initialTail!;
+    for (let step = 0; step < 6 && extendedLive.hasMoreOlder === true; step += 1) {
+      extendedLive = (await service.readColdPageSnapshot(
+        's-extend-compact',
+        'main',
+        (snapshot) => snapshot,
+        undefined,
+        true,
+        1 << 20,
+        true,
+        true,
+      ))!;
+    }
+    expect(compactionMarkers(extendedLive.items)).toEqual([
+      expect.objectContaining({
+        markerId: 'wire:v2:compaction:t2000',
+        payload: expect.objectContaining({ phase: 'queued', source: 'manual' }),
+      }),
+    ]);
+
+    state.queuedManualBeginTime = 99_000;
+    const mismatchedLive = await service.readColdPageSnapshot(
+      's-extend-compact',
+      'main',
+      (snapshot) => snapshot,
+      undefined,
+      false,
+      undefined,
+      true,
+      true,
+    );
+    expect(compactionMarkers(mismatchedLive!.items)).toEqual([
+      expect.objectContaining({
+        markerId: 'wire:v2:compaction:t2000',
+        payload: expect.objectContaining({ phase: 'interrupted', source: 'manual' }),
+      }),
+    ]);
+
+    state.queuedManualCompaction = false;
+    closeSession();
+
+    const extendedCold = await service.readColdPageSnapshot(
+      's-extend-compact',
+      'main',
+      (snapshot) => snapshot,
+      undefined,
+      false,
+      undefined,
+      true,
+      true,
+    );
+    expect(compactionMarkers(extendedCold!.items)).toEqual([
+      expect.objectContaining({
+        markerId: 'wire:v2:compaction:t2000',
+        payload: expect.objectContaining({ phase: 'interrupted', source: 'manual' }),
+      }),
+    ]);
+  } finally {
+    service.dispose();
+    await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+  }
+}, 30_000);
+
+it('retains start-of-read compaction beginTime across a rollover to a newer compaction during readColdSnapshot', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'kiki-transcript-rollover-compaction-'));
+  const wirePath = join(home, 'sessions', 'ws', 's-rollover-compact', 'agents', 'main', 'wire.jsonl');
+  await mkdir(dirname(wirePath), { recursive: true });
+  await writeFile(
+    wirePath,
+    `${[
+      JSON.stringify({ type: 'metadata', protocol_version: '1.1', time: 1_000 }),
+      JSON.stringify({ type: 'full_compaction.begin', source: 'auto', time: 2_000 }),
+    ].join('\n')}\n`,
+  );
+
+  let compactingReads = 0;
+  const state = {
+    compacting: true,
+    queuedManualCompaction: false,
+    sessionLive: true,
+    get runningBeginTime(): number {
+      compactingReads += 1;
+      return compactingReads <= 1 ? 2_000 : 9_000;
+    },
+  };
+  const { core } = createLiveCompactionTestCore('s-rollover-compact', state);
+  const service = new TranscriptService({ homeDir: home, core });
+  try {
+    const snap = await service.readColdSnapshot('s-rollover-compact', 'main');
+    expect(compactingReads).toBeGreaterThanOrEqual(2);
+    expect(snap!.items).toEqual([
+      expect.objectContaining({
+        markerId: 'wire:v2:compaction:t2000',
+        payload: expect.objectContaining({ phase: 'running', source: 'auto' }),
+      }),
+    ]);
   } finally {
     service.dispose();
     await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });

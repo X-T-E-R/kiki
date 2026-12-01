@@ -18,6 +18,7 @@ const fullCompactionBeginSchema = z.custom<CompactionBeginData>();
 export class FullCompactionBegin extends Event2<z.infer<typeof fullCompactionBeginSchema>> {
   static override readonly type = 'full_compaction.begin';
   static override readonly durable = true;
+  static override readonly observable = true;
   static override readonly schema = fullCompactionBeginSchema;
 }
 export interface FullCompactionBegin extends z.infer<typeof fullCompactionBeginSchema> {}
@@ -27,6 +28,7 @@ const fullCompactionCancelSchema = z.object({ queued: z.boolean().optional(), re
 export class FullCompactionCancel extends Event2<z.infer<typeof fullCompactionCancelSchema>> {
   static override readonly type = 'full_compaction.cancel';
   static override readonly durable = true;
+  static override readonly observable = true;
   static override readonly schema = fullCompactionCancelSchema;
 }
 export interface FullCompactionCancel extends z.infer<typeof fullCompactionCancelSchema> {}
@@ -38,6 +40,7 @@ const fullCompactionCompleteSchema = z.object({
 export class FullCompactionComplete extends Event2<z.infer<typeof fullCompactionCompleteSchema>> {
   static override readonly type = 'full_compaction.complete';
   static override readonly durable = true;
+  static override readonly observable = true;
   static override readonly schema = fullCompactionCompleteSchema;
 }
 export interface FullCompactionComplete extends z.infer<typeof fullCompactionCompleteSchema> {}

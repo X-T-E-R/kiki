@@ -494,6 +494,7 @@ export async function resolveFreshTailResetBaseline(
     }
   }
   const liveTurnsById = new Map<string, TranscriptTurn>();
+  const liveNonTurnsByKey = new Map<string, TranscriptItem>();
   let hasOlderResidentTurn = false;
   for (const item of live.items) {
     if (item.kind === 'turn') {
@@ -531,7 +532,10 @@ export async function resolveFreshTailResetBaseline(
       }
     } else {
       const key = itemKey(item);
-      if (coldItemKeys.has(key)) continue;
+      if (coldItemKeys.has(key)) {
+        liveNonTurnsByKey.set(key, item);
+        continue;
+      }
       const ownerOrdinal = item.kind === 'taskref' ? liveTaskOwnerOrdinalById.get(item.taskId) : undefined;
       const ownerTurnId = ownerOrdinal !== undefined ? coldTurnIdByOrdinal.get(ownerOrdinal) : undefined;
       if (ownerTurnId !== undefined) {
@@ -567,7 +571,7 @@ export async function resolveFreshTailResetBaseline(
     } else {
       const key = itemKey(item);
       if (!seenItemKeys.has(key)) {
-        mergedItems.push(item);
+        mergedItems.push(liveNonTurnsByKey.get(key) ?? item);
         seenItemKeys.add(key);
       }
     }
@@ -1563,7 +1567,7 @@ async function extendColdPage(
 }
 
 function coldWindowCovers(items: readonly TranscriptItem[], beforeTurn: string): boolean {
-  const ordered = items.flatMap((item) => item.kind === 'turn' ? [item.turnId] : []).sort(compareTurnIds);
+  const ordered = items.flatMap((item) => item.kind === 'turn' ? [item.turnId] : []).toSorted(compareTurnIds);
   if (ordered.length === 0) return false;
   let start = ordered[0]!;
   for (let index = 1; index < ordered.length; index += 1) {

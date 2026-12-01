@@ -32,9 +32,28 @@ export class CompactionProjection {
     return [this.#running, this.#queued].flatMap((run) => run === undefined ? [] : [upsert(run)]);
   }
 
-  finish(): TranscriptOperation[] {
-    return [this.#running, this.#queued].flatMap((run) => run === undefined || run.payload['phase'] === 'completed'
-      ? [] : [upsert({ ...run, payload: { ...run.payload, phase: 'interrupted' } })]);
+  finish(
+    preserveRunning = false,
+    preserveQueued = false,
+    runningBeginTimes?: readonly number[],
+    queuedBeginTimes?: readonly number[],
+  ): TranscriptOperation[] {
+    const operations: TranscriptOperation[] = [];
+    if (
+      this.#running !== undefined &&
+      this.#running.payload['phase'] !== 'completed' &&
+      !matchesPreservedCompaction(this.#running, preserveRunning, runningBeginTimes)
+    ) {
+      operations.push(upsert({ ...this.#running, payload: { ...this.#running.payload, phase: 'interrupted' } }));
+    }
+    if (
+      this.#queued !== undefined &&
+      this.#queued.payload['phase'] !== 'completed' &&
+      !matchesPreservedCompaction(this.#queued, preserveQueued, queuedBeginTimes)
+    ) {
+      operations.push(upsert({ ...this.#queued, payload: { ...this.#queued.payload, phase: 'interrupted' } }));
+    }
+    return operations;
   }
 
   project(record: TranscriptWireRecord, ordinal: number): TranscriptOperation[] | undefined {
@@ -102,6 +121,19 @@ function compactionSource(value: unknown): 'auto' | 'manual' | undefined {
 function identity(record: TranscriptWireRecord, ordinal: number): string {
   return typeof record['id'] === 'string' ? record['id']
     : record.time === undefined ? `wire:v2:r${ordinal}:compaction` : `wire:v2:compaction:t${record.time}`;
+}
+
+function matchesPreservedCompaction(
+  run: CompactionRun,
+  preserve: boolean,
+  beginTimes?: readonly number[],
+): boolean {
+  if (!preserve) return false;
+  if (beginTimes === undefined || beginTimes.length === 0) return true;
+  return beginTimes.some((beginTime) => {
+    const expectedAt = new Date(beginTime).toISOString();
+    return run.at === expectedAt || run.markerId === `wire:v2:compaction:t${beginTime}`;
+  });
 }
 
 function upsert(run: CompactionRun): TranscriptOperation {

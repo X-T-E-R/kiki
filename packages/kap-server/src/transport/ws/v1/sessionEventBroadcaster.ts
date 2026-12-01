@@ -3672,6 +3672,9 @@ const TRANSCRIPT_ONLY_STATE_EVENT_TYPES: ReadonlySet<string> = new Set([
   'context.clear',
   'context.apply_compaction',
   'context.undo',
+  'full_compaction.begin',
+  'full_compaction.cancel',
+  'full_compaction.complete',
   'tools.update_store',
 ]);
 

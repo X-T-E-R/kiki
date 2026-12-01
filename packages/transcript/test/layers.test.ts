@@ -5405,12 +5405,12 @@ it('releases equal resident history regardless of object key order while preserv
   const snapshot = transcript.snapshot();
   const turn = snapshot.items[0];
   if (turn?.kind !== 'turn') throw new Error('missing turn');
-  const durable = { ...snapshot, items: [{ ...turn, steps: turn.steps.map(step => ({ ...step, frames: [...step.frames].reverse() })) }] };
+  const durable = { ...snapshot, items: [{ ...turn, steps: turn.steps.map(step => ({ ...step, frames: [...step.frames].toReversed() })) }] };
   expect(transcript.releaseDurableHistory(durable, { tailTurns: 0, maxBytes: 1 })).toEqual([]);
   const changed = { ...snapshot, items: [{ ...turn, prompt: 'different' }] };
   expect(transcript.releaseDurableHistory(changed, { tailTurns: 0, maxBytes: 1 })).toEqual([]);
   const reordered = JSON.parse(JSON.stringify(snapshot), (_key, value) => value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? Object.fromEntries(Object.entries(value).reverse()) : value) as AgentTranscriptSnapshot;
+    ? Object.fromEntries(Object.entries(value).toReversed()) : value) as AgentTranscriptSnapshot;
   expect(JSON.stringify(reordered.items[0])).not.toBe(JSON.stringify(turn));
   expect(transcript.releaseDurableHistory(reordered, { tailTurns: 0, maxBytes: 1 })).toEqual(['t1']);
 });
@@ -5968,5 +5968,76 @@ it('settles superseded running prompts when a distinct turn.prompt opens (includ
   reducer.apply(adapter.finish());
   expect(transcript.getTurn('t13')).toMatchObject({ state: 'cancelled', cancellation: 'recovery' });
   expect(transcript.getPrompts().get('p-batch-head')).toMatchObject({ status: 'running' });
+});
+
+it('preserves active live compaction on finish while interrupting unfinished compaction on cold replay', () => {
+  const liveTranscript = new AgentTranscript('main');
+  const liveReducer = new TranscriptFactReducer(liveTranscript);
+  const liveAdapter = new TranscriptWireAdapter('main');
+  liveReducer.apply(liveAdapter.add({ type: 'full_compaction.begin', source: 'auto', time: 1000 }));
+  liveReducer.apply(liveAdapter.add({ type: 'full_compaction.begin', source: 'manual', queued: true, time: 2000 }));
+  liveReducer.apply(liveAdapter.finish(undefined, { runningCompaction: true, queuedCompaction: false }));
+  expect(liveTranscript.getItems()).toEqual([
+    expect.objectContaining({ markerId: 'wire:v2:compaction:t1000', payload: expect.objectContaining({ phase: 'running', source: 'auto' }) }),
+    expect.objectContaining({ markerId: 'wire:v2:compaction:t2000', payload: expect.objectContaining({ phase: 'interrupted', source: 'manual' }) }),
+  ]);
+  liveReducer.apply(liveAdapter.add({ type: 'context.apply_compaction', strategy: 'summarize', summary: 'done', time: 3000 }));
+  liveReducer.apply(liveAdapter.add({ type: 'full_compaction.complete', time: 3001 }));
+  expect(liveTranscript.getItems()[0]).toMatchObject({
+    markerId: 'wire:v2:compaction:t1000',
+    payload: { phase: 'completed', summary: 'done', source: 'auto' },
+  });
+
+  const queuedTranscript = new AgentTranscript('main');
+  const queuedReducer = new TranscriptFactReducer(queuedTranscript);
+  const queuedAdapter = new TranscriptWireAdapter('main');
+  queuedReducer.apply(queuedAdapter.add({ type: 'full_compaction.begin', source: 'auto', time: 4000 }));
+  queuedReducer.apply(queuedAdapter.add({ type: 'full_compaction.begin', source: 'manual', queued: true, time: 5000 }));
+  queuedReducer.apply(queuedAdapter.finish(undefined, { runningCompaction: false, queuedCompaction: true }));
+  expect(queuedTranscript.getItems()).toEqual([
+    expect.objectContaining({ markerId: 'wire:v2:compaction:t4000', payload: expect.objectContaining({ phase: 'interrupted' }) }),
+    expect.objectContaining({ markerId: 'wire:v2:compaction:t5000', payload: expect.objectContaining({ phase: 'queued' }) }),
+  ]);
+
+  const coldTranscript = new AgentTranscript('main');
+  const coldReducer = new TranscriptFactReducer(coldTranscript);
+  const coldAdapter = new TranscriptWireAdapter('main');
+  coldReducer.apply(coldAdapter.add({ type: 'full_compaction.begin', source: 'auto', time: 6000 }));
+  coldReducer.apply(coldAdapter.finish());
+  expect(coldTranscript.getItems()).toEqual([
+    expect.objectContaining({ markerId: 'wire:v2:compaction:t6000', payload: expect.objectContaining({ phase: 'interrupted' }) }),
+  ]);
+
+  const mismatchedTranscript = new AgentTranscript('main');
+  const mismatchedReducer = new TranscriptFactReducer(mismatchedTranscript);
+  const mismatchedAdapter = new TranscriptWireAdapter('main');
+  mismatchedReducer.apply(mismatchedAdapter.add({ type: 'full_compaction.begin', source: 'auto', time: 7000 }));
+  mismatchedReducer.apply(mismatchedAdapter.add({ type: 'full_compaction.begin', source: 'manual', queued: true, time: 7500 }));
+  mismatchedReducer.apply(mismatchedAdapter.finish(undefined, {
+    runningCompaction: true,
+    runningBeginTimes: [9000],
+    queuedCompaction: true,
+    queuedBeginTimes: [9500],
+  }));
+  expect(mismatchedTranscript.getItems()).toEqual([
+    expect.objectContaining({ markerId: 'wire:v2:compaction:t7000', payload: expect.objectContaining({ phase: 'interrupted' }) }),
+    expect.objectContaining({ markerId: 'wire:v2:compaction:t7500', payload: expect.objectContaining({ phase: 'interrupted' }) }),
+  ]);
+
+  const matchedTranscript = new AgentTranscript('main');
+  const matchedReducer = new TranscriptFactReducer(matchedTranscript);
+  const matchedAdapter = new TranscriptWireAdapter('main');
+  matchedReducer.apply(matchedAdapter.add({ type: 'full_compaction.begin', source: 'auto', time: 9000 }));
+  matchedReducer.apply(matchedAdapter.add({ type: 'full_compaction.begin', source: 'manual', queued: true, time: 9500 }));
+  matchedReducer.apply(matchedAdapter.finish(undefined, {
+    runningCompaction: true,
+    runningBeginTimes: [9000, 12000],
+    queuedCompaction: true,
+    queuedBeginTimes: [9500, 12500],
+  }));
+  expect(matchedTranscript.getItems()).toEqual([
+    expect.objectContaining({ markerId: 'wire:v2:compaction:t9000', payload: expect.objectContaining({ phase: 'running' }) }),
+    expect.objectContaining({ markerId: 'wire:v2:compaction:t9500', payload: expect.objectContaining({ phase: 'queued' }) }),
+  ]);
 });
 
