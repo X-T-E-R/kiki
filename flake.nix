@@ -234,7 +234,7 @@
               inherit (finalAttrs) pname version src pnpmWorkspaces;
               inherit pnpm;
               fetcherVersion = 3;
-              hash = "sha256-PMyep+d8xQ3tWU7sjIPNealQVJZjfXcbOKHD5n4nng4=";
+              hash = "sha256-fHyf3dh+S54h3pClb6wQCMl91SwHPjBNGYdl6p7Aq3Y=";
             };
 
             cargoRoot = "packages/auth-native";
