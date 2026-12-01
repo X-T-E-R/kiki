@@ -288,6 +288,7 @@ function didCtx(
     readonly result?: ExecutableToolResult;
     readonly preflightRejected?: boolean;
     readonly accesses?: ToolAccessesType;
+    readonly signal?: AbortSignal;
   } = {},
 ): ToolDidExecuteContext {
   const toolCall: ToolCall = {
@@ -298,7 +299,7 @@ function didCtx(
   };
   return {
     turnId: 1,
-    signal: new AbortController().signal,
+    signal: options.signal ?? new AbortController().signal,
     toolCall,
     toolCalls: [toolCall],
     args,
@@ -2175,5 +2176,163 @@ describe('extractBashTargetDirs', () => {
     expect(targets('ls packages > out.txt')).toEqual([normalize(join(workDir, 'packages'))]);
     expect(targets('sudo ls packages')).toEqual([]);
     expect(targets('! ls packages')).toEqual([]);
+  });
+});
+
+describe('AgentsMdDiscoveryService bounded scan stability', () => {
+  it('returns within bounded retries without caching or poisoning singleflight when revisions keep advancing during scan', async () => {
+    const subDir = join(workDir, 'packages', 'volatile');
+    const agentsPath = normalize(join(subDir, 'AGENTS.md'));
+    let invalidateOnRead = true;
+    let readdirCalls = 0;
+    const discovery = new AgentsMdDiscoveryService(5_000);
+    const baseFs = new HostFileSystem();
+    const hostFs: IHostFileSystem = Object.assign(Object.create(Object.getPrototypeOf(baseFs)), baseFs, {
+      readdir: vi.fn(async (dir: string) => {
+        if (normalize(dir) === normalize(subDir)) {
+          readdirCalls += 1;
+          if (invalidateOnRead && readdirCalls <= 6) {
+            discovery.invalidate(runtime, subDir);
+          }
+          return [{ name: 'AGENTS.md', isFile: true, isDirectory: false, isSymbolicLink: false }];
+        }
+        return [];
+      }),
+      stat: vi.fn(async (path: string): Promise<HostFileStat> => {
+        if (normalize(path) === agentsPath) {
+          return { isFile: true, isDirectory: false, size: 32 };
+        }
+        throw new Error(`missing: ${path}`);
+      }),
+      realpath: async (path: string) => path,
+    });
+    const runtime = testRuntime(hostFs, {
+      _serviceBrand: undefined,
+      homeDir,
+      pathClass: 'posix',
+    } as IHostEnvironment);
+    const lease: RuntimeLease = {
+      runtime,
+      track: (resource) => resource,
+      dispose: () => {},
+    };
+
+    const [first, second] = await Promise.all([
+      discovery.discover(lease, subDir, subDir),
+      discovery.discover(lease, subDir, subDir),
+    ]);
+
+    expect(first).toEqual([agentsPath]);
+    expect(second).toEqual([agentsPath]);
+    expect(readdirCalls).toBe(4);
+    expect(discovery.directoryCacheState(runtime, subDir).fresh).toBe(false);
+
+    invalidateOnRead = false;
+    const settled = await discovery.discover(lease, subDir, subDir);
+    expect(settled).toEqual([agentsPath]);
+    expect(readdirCalls).toBe(5);
+    expect(discovery.directoryCacheState(runtime, subDir).fresh).toBe(true);
+  });
+});
+
+describe('agentsMdReminder hook cancellation and timeout resilience', () => {
+  it('skips afterTool and still calls next when ctx.signal is already aborted', async () => {
+    const discover = vi.fn(async () => []);
+    const h = createHarness({
+      discovery: {
+        _serviceBrand: undefined,
+        discover,
+        invalidate: () => {},
+      },
+    });
+    const controller = new AbortController();
+    controller.abort();
+    const nextReached = vi.fn();
+    h.events.didExecuteSlot.register('after-reminder', async (_ctx, next) => {
+      nextReached();
+      await next();
+    });
+
+    await h.events.didExecuteSlot.run(
+      didCtx('Read', { path: join(workDir, 'a.ts') }, { signal: controller.signal }),
+    );
+
+    expect(discover).not.toHaveBeenCalled();
+    expect(nextReached).toHaveBeenCalledTimes(1);
+  });
+
+  it('unblocks onDidExecuteTool immediately when ctx.signal aborts while afterTool is pending', async () => {
+    let releaseDiscover!: (paths: readonly string[]) => void;
+    const discoverStarted = new Promise<void>((resolve) => {
+      releaseDiscover = () => resolve();
+    });
+    let resolvePendingDiscover!: (paths: readonly string[]) => void;
+    const subAgentsMd = await writeAgentsMd(workDir);
+    const discovery: IAgentsMdDiscoveryService = {
+      _serviceBrand: undefined,
+      discover: vi.fn(
+        () =>
+          new Promise<readonly string[]>((resolve) => {
+            releaseDiscover([]);
+            resolvePendingDiscover = resolve;
+          }),
+      ),
+      invalidate: () => {},
+    };
+    const h = createHarness({ discovery });
+    const controller = new AbortController();
+    const nextReached = vi.fn();
+    h.events.didExecuteSlot.register('after-reminder', async (_ctx, next) => {
+      nextReached();
+      await next();
+    });
+
+    const runPromise = h.events.didExecuteSlot.run(
+      didCtx('Read', { path: join(workDir, 'packages', 'kap-server', 'index.ts') }, { signal: controller.signal }),
+    );
+    await discoverStarted;
+    controller.abort();
+    await runPromise;
+
+    expect(nextReached).toHaveBeenCalledTimes(1);
+    resolvePendingDiscover([subAgentsMd]);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await h.reminder.flushStepHead();
+    expect(h.reminders).toHaveLength(0);
+  });
+
+  it('unblocks onDidExecuteTool via bounded timeout when afterTool hangs without abort', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      let markStarted!: () => void;
+      const started = new Promise<void>((resolve) => {
+        markStarted = resolve;
+      });
+      const discovery: IAgentsMdDiscoveryService = {
+        _serviceBrand: undefined,
+        discover: vi.fn(() => {
+          markStarted();
+          return new Promise<readonly string[]>(() => {});
+        }),
+        invalidate: () => {},
+      };
+      const h = createHarness({ discovery });
+      const nextReached = vi.fn();
+      h.events.didExecuteSlot.register('after-reminder', async (_ctx, next) => {
+        nextReached();
+        await next();
+      });
+
+      const runPromise = h.events.didExecuteSlot.run(
+        didCtx('Read', { path: join(workDir, 'packages', 'kap-server', 'index.ts') }),
+      );
+      await started;
+      await vi.advanceTimersByTimeAsync(10_050);
+      await runPromise;
+
+      expect(nextReached).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

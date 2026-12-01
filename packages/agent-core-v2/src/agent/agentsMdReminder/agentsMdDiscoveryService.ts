@@ -12,6 +12,7 @@ import type { Runtime, RuntimeLease } from '#/runtime/runtime';
 
 const DISCOVERY_CACHE_TTL_MS = 5_000;
 const MAX_DIRECTORY_WATCHERS = 64;
+const MAX_STABLE_SCAN_ATTEMPTS = 4;
 const WATCHED_ENTRY_NAMES = new Set(['.kiki', ...AGENTS_MD_PLAIN_NAMES.map((name) => name.toLowerCase())]);
 
 interface DirectoryEntry {
@@ -185,16 +186,19 @@ export class AgentsMdDiscoveryService implements IAgentsMdDiscoveryService {
     directory: string,
     key: string,
   ): Promise<readonly string[]> {
-    for (;;) {
+    let scanned: readonly string[] = [];
+    for (let attempt = 0; attempt < MAX_STABLE_SCAN_ATTEMPTS; attempt += 1) {
       const revision = cache.revisions.get(key) ?? 0;
-      const scanned = await this.scanDirectory(lease, cache, directory, key);
-      if ((cache.revisions.get(key) ?? 0) !== revision) continue;
-      cache.directories.set(key, {
-        paths: scanned,
-        expiresAt: this.now() + this.ttlMs,
-      });
-      return scanned;
+      scanned = await this.scanDirectory(lease, cache, directory, key);
+      if ((cache.revisions.get(key) ?? 0) === revision) {
+        cache.directories.set(key, {
+          paths: scanned,
+          expiresAt: this.now() + this.ttlMs,
+        });
+        return scanned;
+      }
     }
+    return scanned;
   }
 
   private async scanDirectory(

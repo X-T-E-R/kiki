@@ -25,6 +25,7 @@ const TOOL_RESULT_PREVIEW_HEAD_CHARS = 6_000;
 const TOOL_RESULT_PREVIEW_TAIL_CHARS = 18_000;
 const TOOL_RESULT_MAX_LINE_CHARS = 2_000;
 const TRUNCATION_MARKER = '[...truncated]';
+const PREVIEW_ABORT_GRACE_MS = 2_000;
 
 const encoder = new TextEncoder();
 
@@ -91,10 +92,16 @@ export class ToolResultTruncationService implements IAgentToolResultTruncationSe
       return { ...rest, output: mergeSpillPointer(result.output, fallback), truncated: true } as T;
     }
 
-    const customPreview = await this.extensions?.current?.formatToolResultPreview({
-      toolName: input.toolName, toolCallId: input.toolCallId, rawText: retainedText,
-      maxChars: DEFAULT_TOOL_RESULT_MAX_CHARS, spillPath: saved.outputPath,
-    });
+    const customPreview = await this.formatCustomPreview(
+      {
+        toolName: input.toolName,
+        toolCallId: input.toolCallId,
+        rawText: retainedText,
+        maxChars: DEFAULT_TOOL_RESULT_MAX_CHARS,
+        spillPath: saved.outputPath,
+      },
+      input.signal,
+    );
     if (customPreview !== undefined) {
       const preview = sliceUtf16(customPreview, 0, DEFAULT_TOOL_RESULT_MAX_CHARS);
       const pointer = renderAppendedSpillPointer(saved.outputPath, saved.preservedChars, totalChars, suffix,
@@ -175,6 +182,57 @@ export class ToolResultTruncationService implements IAgentToolResultTruncationSe
 
   async preserveOriginal(input: ToolResultTruncationInput): Promise<string | undefined> {
     return (await this.saveToolResult(input.toolName, input.toolCallId, persistableToolResultText(input.result.output)))?.outputPath;
+  }
+
+  private async formatCustomPreview(
+    request: {
+      readonly toolName: string;
+      readonly toolCallId: string;
+      readonly rawText: string;
+      readonly maxChars: number;
+      readonly spillPath: string;
+    },
+    signal?: AbortSignal,
+  ): Promise<string | undefined> {
+    const extensions = this.extensions?.current;
+    if (extensions === undefined) return undefined;
+    if (signal === undefined) return extensions.formatToolResultPreview(request);
+    const graceController = new AbortController();
+    const previewPromise = extensions.formatToolResultPreview({ ...request, signal: graceController.signal });
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    let timedOut = false;
+    void previewPromise.catch(() => {});
+    const graceSentinel = new Promise<undefined>((resolve) => {
+      const armTimer = (): void => {
+        graceTimer = setTimeout(() => {
+          timedOut = true;
+          graceController.abort();
+          resolve(undefined);
+        }, PREVIEW_ABORT_GRACE_MS);
+        graceTimer.unref?.();
+      };
+      if (signal.aborted) {
+        armTimer();
+      } else {
+        onAbort = armTimer;
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+    });
+    try {
+      const result = await Promise.race([previewPromise, graceSentinel]);
+      if (timedOut) {
+        this.log.warn('Extension tool result preview timed out after abort', {
+          toolName: request.toolName,
+          toolCallId: request.toolCallId,
+          graceMs: PREVIEW_ABORT_GRACE_MS,
+        });
+      }
+      return result;
+    } finally {
+      if (graceTimer !== undefined) clearTimeout(graceTimer);
+      if (onAbort !== undefined) signal.removeEventListener('abort', onAbort);
+    }
   }
 
   private async saveToolResult(
@@ -388,8 +446,8 @@ function dropInlineSuffixLines(suffix: string, shapedText: string): string {
 
 function safeToolResultFileStem(toolName: string, toolCallId: string): string {
   const label = `${toolName}-${toolCallId}`
-    .replace(/[^a-zA-Z0-9._-]+/g, '_')
-    .replace(/^_+|_+$/g, '')
+    .replaceAll(/[^a-zA-Z0-9._-]+/g, '_')
+    .replaceAll(/^_+|_+$/g, '')
     .slice(0, 80);
   return label || 'tool-result';
 }

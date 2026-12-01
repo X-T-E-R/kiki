@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import type { FSWatcher, WatchListener } from 'node:fs';
+import { statSync, watch as realWatch, type FSWatcher, type WatchListener } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1149,5 +1149,178 @@ describe('WorkspacePathIndex demand start and coalesced mutations', () => {
 
     await rm(gitignorePath);
     expect(workspacePathEntry(root, secondFile)?.path).toBe('packages/app/src/second.log');
+  });
+
+  it('recovers and rebinds its watcher when the workspace root is deleted and recreated with a new inode, and bounds repeated replacements', async () => {
+    const root = await makeTempDir();
+    let currentIno = 500n;
+    let rootPresent = true;
+    const watchers: Array<{
+      closed: boolean;
+      emit: (eventType: 'rename' | 'change', filename: string | null) => void;
+    }> = [];
+    const watchStub = ((_path: unknown, _options: unknown, cb?: WatchListener<string>) => {
+      const emitter = new EventEmitter();
+      const record = {
+        closed: false,
+        emit: (eventType: 'rename' | 'change', filename: string | null) => {
+          cb?.(eventType, filename ?? '');
+        },
+      };
+      watchers.push(record);
+      const fake = Object.assign(emitter, {
+        close(): void {
+          record.closed = true;
+        },
+        ref() { return fake; },
+        unref() { return fake; },
+      });
+      return fake;
+    }) as typeof import('node:fs').watch;
+    const statStub = ((_path: unknown) => {
+      if (!rootPresent) {
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      }
+      return {
+        isDirectory: () => true,
+        dev: 1n,
+        ino: currentIno,
+      };
+    }) as typeof import('node:fs').statSync;
+    const cpu: ICpuWorkerService = {
+      _serviceBrand: undefined,
+      request: async <T>() => ({ overflow: false, entries: [] }) as T,
+    };
+    const index = new WorkspacePathIndex(root, cpu, undefined, {
+      watch: watchStub,
+      statSync: statStub,
+      reconcileDebounceMs: 10,
+    });
+    try {
+      await index.refresh();
+      expect(index.isWatching).toBe(true);
+      expect(watchers).toHaveLength(1);
+
+      currentIno = 501n;
+      for (let i = 0; i < 4; i += 1) {
+        watchers[0]!.emit('change', 'file.ts');
+      }
+      expect(watchers[0]!.closed).toBe(true);
+      expect(index.isWatching).toBe(false);
+
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(watchers).toHaveLength(2);
+      expect(index.isWatching).toBe(true);
+
+      for (let round = 0; round < 4; round += 1) {
+        currentIno += 1n;
+        const active = watchers.at(-1)!;
+        for (let i = 0; i < 4; i += 1) {
+          active.emit('change', 'spin.ts');
+        }
+        expect(active.closed).toBe(true);
+        await new Promise((resolve) => setTimeout(resolve, 60));
+      }
+      expect(watchers).toHaveLength(5);
+      expect(index.isWatching).toBe(false);
+      await index.refresh();
+      expect(index.snapshot()).toBeDefined();
+    } finally {
+      await index.dispose();
+    }
+
+    rootPresent = true;
+    currentIno = 900n;
+    watchers.length = 0;
+    const deletedIndex = new WorkspacePathIndex(root, cpu, undefined, {
+      watch: watchStub,
+      statSync: statStub,
+      reconcileDebounceMs: 10,
+    });
+    try {
+      await deletedIndex.refresh();
+      expect(deletedIndex.isWatching).toBe(true);
+      rootPresent = false;
+      for (let i = 0; i < 4; i += 1) {
+        watchers[0]!.emit('change', 'gone.ts');
+      }
+      expect(watchers[0]!.closed).toBe(true);
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(watchers).toHaveLength(1);
+      expect(deletedIndex.isWatching).toBe(false);
+    } finally {
+      await deletedIndex.dispose();
+    }
+  });
+
+  it('captures files written while the post-replacement inventory scan is in flight before publishing the first rebound snapshot', async () => {
+    const parent = await makeTempDir();
+    const root = join(parent, 'rebind-window');
+    await mkdir(root, { recursive: true });
+    let scanCount = 0;
+    let scan2EnteredResolve!: () => void;
+    const scan2Entered = new Promise<void>((resolve) => {
+      scan2EnteredResolve = resolve;
+    });
+    let releaseScan2!: () => void;
+    const scan2Gate = new Promise<void>((resolve) => {
+      releaseScan2 = resolve;
+    });
+    const listeners: Array<WatchListener<string>> = [];
+    const wrappedWatch = ((path: string, options?: { recursive?: boolean }, cb?: WatchListener<string>) => {
+      if (cb !== undefined) listeners.push(cb);
+      return realWatch(path, options, cb);
+    }) as typeof realWatch;
+    const cpu: ICpuWorkerService = {
+      _serviceBrand: undefined,
+      request: async <T>(operation: unknown) => {
+        const op = operation as { readonly type: string; readonly path?: string };
+        if (op.type === 'workspace.paths') {
+          scanCount += 1;
+          if (scanCount === 1) return { overflow: false, entries: [] } as T;
+          scan2EnteredResolve();
+          await scan2Gate;
+          return { overflow: false, entries: [] } as T;
+        }
+        if (op.type === 'workspace.path' && op.path !== undefined) {
+          return workspacePathEntry(root, op.path) as T;
+        }
+        return undefined as T;
+      },
+    };
+    const index = new WorkspacePathIndex(root, cpu, undefined, {
+      watch: wrappedWatch,
+      statSync,
+      reconcileDebounceMs: 60,
+      settleTimeoutMs: 500,
+    });
+    try {
+      await index.refresh();
+      expect(index.isWatching).toBe(true);
+      expect(listeners).toHaveLength(1);
+
+      await rm(root, { recursive: true, force: true });
+      await mkdir(root, { recursive: true });
+      if (index.isWatching) {
+        for (let i = 0; i < 4; i += 1) {
+          listeners[0]!('change', 'spin.txt');
+        }
+      }
+      expect(index.isWatching).toBe(false);
+
+      await scan2Entered;
+      expect(listeners).toHaveLength(2);
+      expect(index.isWatching).toBe(true);
+      await writeFile(join(root, 'created-while-blind.txt'), 'hello');
+      await new Promise((resolve) => setTimeout(resolve, 150));
+
+      releaseScan2();
+      await index.refresh();
+      expect(index.isWatching).toBe(true);
+      expect(index.snapshot()?.entries.map((entry) => entry.path)).toContain('created-while-blind.txt');
+    } finally {
+      releaseScan2();
+      await index.dispose();
+    }
   });
 });

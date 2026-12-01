@@ -109,6 +109,7 @@ export interface IPluginExtensionPortRegistryReader extends IPluginExtensionPort
     readonly rawText: string;
     readonly maxChars: number;
     readonly spillPath?: string;
+    readonly signal?: AbortSignal;
   }): Promise<string | undefined>;
   proposeSubagentDispatch(snapshot: SubagentDispatchSnapshot, signal: AbortSignal): Promise<SubagentDispatchProposal>;
   proposeSubagentReturn(context: {

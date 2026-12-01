@@ -1,5 +1,9 @@
-import { createDeletedRootSpinDetector, guardChokidarDeletedWatchSpin } from '#/_base/utils/fsWatchGuard';
-import { existsSync, watch as fsWatch, realpathSync } from 'node:fs';
+import {
+  createDeletedRootSpinDetector,
+  guardChokidarDeletedWatchSpin,
+  type FsWatchStat,
+} from '#/_base/utils/fsWatchGuard';
+import { existsSync, watch as fsWatch, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, win32 } from 'node:path';
 
@@ -44,6 +48,7 @@ interface HostFsWatchRuntime {
   readonly homeDir: string;
   readonly resolvePath?: (path: string) => string;
   readonly exists?: (path: string) => boolean;
+  readonly stat?: FsWatchStat;
   watchNative(
     root: string,
     listener: (eventType: string, filename: string | null) => void,
@@ -63,6 +68,7 @@ const NODE_HOST_FS_WATCH_RUNTIME: HostFsWatchRuntime = {
   homeDir: homedir(),
   resolvePath: (path) => process.platform === 'win32' && /~\d/.test(path) ? resolveLongWatchPath(path) : path,
   exists: existsSync,
+  stat: (path) => statSync(path, { bigint: true }),
   watchNative: (root, listener, onError, recursive = true) => {
     const watcher = fsWatch(root, { persistent: false, recursive });
     watcher.on('error', onError);
@@ -187,6 +193,8 @@ class SignalWatchHandle implements IHostFsWatchHandle {
   private chokidarLeg: IHostFsWatchHandle | undefined;
   private retry: IDisposable | undefined;
   private retryAttempts = 0;
+  private spinAttempts = 0;
+  private lastSpinAt = 0;
   private recovering = false;
   private recoveryInvalidated = false;
   private disposed = false;
@@ -229,12 +237,23 @@ class SignalWatchHandle implements IHostFsWatchHandle {
         }
         this.onNativeError(watcher, error);
       };
-      const isDeletedSpin = this.runtime.exists === undefined
+      const isDeletedSpin = this.runtime.exists === undefined && this.runtime.stat === undefined
         ? undefined
-        : createDeletedRootSpinDetector(this.root, this.runtime.exists);
+        : createDeletedRootSpinDetector(
+            this.root,
+            this.runtime.exists ?? existsSync,
+            this.runtime.stat,
+          );
       watcher = this.runtime.watchNative(this.root, (eventType, filename) => {
-        if (this.disposed) return;
+        if (this.disposed || watcher !== this.nativeWatcher) return;
         if (isDeletedSpin?.()) {
+          const now = Date.now();
+          if (now - this.lastSpinAt > NATIVE_RETRY_MAX_MS) {
+            this.spinAttempts = 0;
+          }
+          this.lastSpinAt = now;
+          this.spinAttempts += 1;
+          this.retryAttempts = Math.max(this.retryAttempts, this.spinAttempts - 1);
           this.onNativeError(
             watcher,
             Object.assign(new Error(`ENOENT: watched root removed: ${this.root}`), { code: 'ENOENT' }) as NodeJS.ErrnoException,

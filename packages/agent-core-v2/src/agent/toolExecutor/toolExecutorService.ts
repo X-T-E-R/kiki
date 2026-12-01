@@ -229,10 +229,34 @@ export class AgentToolExecutorService implements IAgentToolExecutorService {
     this.states.set(toolExecutorDupTypeTurnIdKey, value);
   }
 
-  async *execute(
+  execute(
     calls: ToolCall[],
     options: ToolExecutorExecuteOptions,
   ): AsyncIterable<ToolExecutionResult> {
+    const controller = new AbortController();
+    const inner = this.executeStream(calls, options, controller);
+    const iterator: AsyncIterableIterator<ToolExecutionResult> = {
+      [Symbol.asyncIterator]() {
+        return iterator;
+      },
+      next: () => inner.next(),
+      return: (value?: undefined) => {
+        controller.abort();
+        return inner.return(value);
+      },
+      throw: (error?: unknown) => {
+        controller.abort();
+        return inner.throw(error);
+      },
+    };
+    return iterator;
+  }
+
+  private async *executeStream(
+    calls: ToolCall[],
+    options: ToolExecutorExecuteOptions,
+    controller: AbortController,
+  ): AsyncGenerator<ToolExecutionResult, void, undefined> {
     if (calls.length === 0) return;
     if (options.turnId !== this.dupTypeTurnId) {
       this.dupTypeTurnId = options.turnId;
@@ -249,15 +273,17 @@ export class AgentToolExecutorService implements IAgentToolExecutorService {
         this.log,
       ),
     );
-    const controller = new AbortController();
     const batchOptions = { ...options, signal: AbortSignal.any([options.signal, controller.signal]) };
+    const finalizeAbortSignal = options.steerSignal === undefined
+      ? batchOptions.signal
+      : AbortSignal.any([batchOptions.signal, options.steerSignal]);
     const tasks = this.prepareToolCalls(preflighted, calls, batchOptions);
     const timedResults = this.executeBatch(tasks, batchOptions.signal)[Symbol.asyncIterator]();
     let nextTimed: Promise<IteratorResult<TimedToolResult>> | undefined = timedResults.next();
     let executionFailure: { reason: unknown } | undefined;
     const finalizations = new Set<ToolExecutionResultPromise>();
     const finalize = (timed: TimedToolResult): void => {
-      finalizations.add(this.finalizeTimedResult(timed.prepared, timed, options).then(
+      finalizations.add(this.finalizeTimedResult(timed.prepared, timed, options, finalizeAbortSignal).then(
         (value): SettledToolExecutionResult => ({ status: 'fulfilled', value }),
         (error): SettledToolExecutionResult => ({ status: 'rejected', reason: error }),
       ));
@@ -355,6 +381,7 @@ export class AgentToolExecutorService implements IAgentToolExecutorService {
     },
     timedResult: TimedToolResult,
     options: ToolExecutorExecuteOptions,
+    abortGraceSignal: AbortSignal = options.signal,
   ): Promise<ToolExecutionResult> {
     const { call } = prepared;
     const rawResult = timedResult.result;
@@ -367,18 +394,33 @@ export class AgentToolExecutorService implements IAgentToolExecutorService {
     let systemReminders: ToolExecutionResult['systemReminders'];
     if (extensions?.hasToolPostExecutePolicies === true && !options.signal.aborted) {
       try {
-        const proposal = await extensions.proposeToolPostExecute({
-          sessionId: this.session!.current!.sessionId, agentId: this.agent!.current!.agentId,
-          turnId: options.turnId, toolCallId: call.toolCall.id, toolName: call.toolName,
-          args: frozenExtensionSnapshot(call.args), result: frozenExtensionSnapshot(rawResult),
-          wasDenied: timedResult.outcome === 'vetoed', signal: options.signal,
-        });
-        const auditPath = proposal.preserveOriginalInAudit ? await this.resultTruncation.preserveOriginal?.({
-          toolName: call.toolName, toolCallId: call.toolCall.id, result: rawResult,
-        }) : undefined;
-        const note = [proposal.result.note, auditPath === undefined ? undefined : `Original result: ${auditPath}`].filter(Boolean).join('\n');
-        shaped = { ...rawResult, output: proposal.result.output, note: note || undefined };
-        systemReminders = proposal.reminders;
+        const graceController = new AbortController();
+        const policySignal = AbortSignal.any([options.signal, graceController.signal]);
+        const proposalOutcome = await runValueWithAbortGrace(
+          extensions.proposeToolPostExecute({
+            sessionId: this.session!.current!.sessionId, agentId: this.agent!.current!.agentId,
+            turnId: options.turnId, toolCallId: call.toolCall.id, toolName: call.toolName,
+            args: frozenExtensionSnapshot(call.args), result: frozenExtensionSnapshot(rawResult),
+            wasDenied: timedResult.outcome === 'vetoed', signal: policySignal,
+          }),
+          abortGraceSignal,
+          () => graceController.abort(),
+        );
+        if (!proposalOutcome.completed) {
+          this.log?.warn('Extension tool post-execution proposal timed out after abort', {
+            toolName: call.toolName,
+            toolCallId: call.toolCall.id,
+            graceMs: ABORT_GRACE_MS,
+          });
+        } else {
+          const proposal = proposalOutcome.value;
+          const auditPath = proposal.preserveOriginalInAudit ? await this.resultTruncation.preserveOriginal?.({
+            toolName: call.toolName, toolCallId: call.toolCall.id, result: rawResult,
+          }) : undefined;
+          const note = [proposal.result.note, auditPath === undefined ? undefined : `Original result: ${auditPath}`].filter(Boolean).join('\n');
+          shaped = { ...rawResult, output: proposal.result.output, note: note || undefined };
+          systemReminders = proposal.reminders;
+        }
       } catch (error) {
         this.log?.warn('Extension tool post-execution proposal failed', { toolName: call.toolName, toolCallId: call.toolCall.id, error });
       }
@@ -389,6 +431,7 @@ export class AgentToolExecutorService implements IAgentToolExecutorService {
       options,
       timedResult.outcome,
       prepared.resolvedAccesses,
+      abortGraceSignal,
     );
     this.logSlowToolPhase(call, 'finalize', finalizeStartedAt);
 
@@ -1108,6 +1151,7 @@ export class AgentToolExecutorService implements IAgentToolExecutorService {
     options: ToolExecutorExecuteOptions,
     outcome: ToolExecutionOutcome,
     resolvedAccesses?: ToolAccesses,
+    abortGraceSignal: AbortSignal = options.signal,
   ): Promise<ToolResult> {
     const didCtx: ToolDidExecuteContext = {
       turnId: options.turnId,
@@ -1124,9 +1168,18 @@ export class AgentToolExecutorService implements IAgentToolExecutorService {
     };
 
     try {
-      await this.hooks.onDidExecuteTool.run(didCtx, undefined, (hookId, durationMs) => {
+      const hookRun = this.hooks.onDidExecuteTool.run(didCtx, undefined, (hookId, durationMs) => {
         this.logToolPhaseDuration(call, 'finalize_hook', durationMs, { hook_id: hookId });
       });
+      const hookOutcome = await runValueWithAbortGrace(hookRun, abortGraceSignal);
+      if (!hookOutcome.completed) {
+        this.log?.error('onDidExecuteTool hook timed out after abort', {
+          toolName: call.toolName,
+          toolCallId: call.toolCall.id,
+          graceMs: ABORT_GRACE_MS,
+        });
+        didCtx.result = result;
+      }
     } catch (error) {
       this.log?.error('onDidExecuteTool hook failed after tool execution', {
         toolName: call.toolName,
@@ -1165,6 +1218,7 @@ export class AgentToolExecutorService implements IAgentToolExecutorService {
         cwd: stringArgument(call.args, 'cwd'),
         runtimeId: finalResult.runtimeId,
         activeRuntimeId: activeRuntimeId(this.runtime),
+        signal: abortGraceSignal,
         result: finalResult,
       });
     } finally {
@@ -1530,6 +1584,45 @@ async function raceWithAbortGrace<Result>(
       }
     }
   }
+}
+
+type AbortGraceOutcome<T> =
+  | { readonly completed: true; readonly value: T }
+  | { readonly completed: false };
+
+function runValueWithAbortGrace<T>(
+  operation: Promise<T>,
+  signal: AbortSignal,
+  onGraceTimeout?: () => void,
+): Promise<AbortGraceOutcome<T>> {
+  let graceTimer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+
+  void operation.catch(() => {});
+
+  const graceSentinel = new Promise<AbortGraceOutcome<T>>((resolve) => {
+    const armTimer = (): void => {
+      graceTimer = setTimeout(() => {
+        onGraceTimeout?.();
+        resolve({ completed: false });
+      }, ABORT_GRACE_MS);
+      graceTimer.unref?.();
+    };
+    if (signal.aborted) {
+      armTimer();
+    } else {
+      onAbort = armTimer;
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+
+  return Promise.race([
+    operation.then((value): AbortGraceOutcome<T> => ({ completed: true, value })),
+    graceSentinel,
+  ]).finally(() => {
+    if (graceTimer !== undefined) clearTimeout(graceTimer);
+    if (onAbort !== undefined) signal.removeEventListener('abort', onAbort);
+  });
 }
 
 function errorMessage(error: unknown): string {

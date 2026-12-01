@@ -11,6 +11,7 @@ export interface ToolResultTruncationInput<
   readonly cwd?: string;
   readonly runtimeId?: string;
   readonly activeRuntimeId?: string;
+  readonly signal?: AbortSignal;
   readonly result: T;
 }
 

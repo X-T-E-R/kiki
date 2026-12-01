@@ -2,6 +2,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, normalize } from 'pathe';
 import { Disposable } from '#/_base/di/lifecycle';
 import { onUnexpectedError } from '#/_base/errors/unexpectedError';
+import { ILogService } from '#/_base/log/log';
 import { LifecycleScope } from '#/app/scopes';
 import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
 import { defineState } from '#/state/state';
@@ -38,6 +39,8 @@ export const agentsMdReminderKnownKey = defineState<Set<string>>('agentsMdRemind
 export const agentsMdReminderCwdKey = defineState<string | undefined>('agentsMdReminder.cwd', () => undefined);
 export const agentsMdReminderSeededKey = defineState<boolean>('agentsMdReminder.seeded', () => false);
 
+const AFTER_TOOL_TIMEOUT_MS = 10_000;
+
 interface PendingInstruction {
   readonly file: InstructionFile;
   readonly sourcePath: string;
@@ -66,6 +69,7 @@ export class AgentAgentsMdReminderService extends Disposable implements IAgentAg
     @ITelemetryService private readonly telemetry: ITelemetryService,
     @IEventDispatcher dispatcher: IEventDispatcher,
     @IAgentContextMemoryService private readonly context: IAgentContextMemoryService,
+    @ILogService private readonly log?: ILogService,
   ) {
     super();
     this.states.contributeState(agentsMdReminderKnownKey);
@@ -96,10 +100,12 @@ export class AgentAgentsMdReminderService extends Disposable implements IAgentAg
       })());
     }));
     this._register(toolExecutor.hooks.onDidExecuteTool.register('agentsMdReminder', async (ctx, next) => {
-      try {
-        await this.afterTool(ctx);
-      } catch (error) {
-        onUnexpectedError(error);
+      if (!ctx.signal.aborted) {
+        try {
+          await this.runAfterToolBounded(ctx);
+        } catch (error) {
+          onUnexpectedError(error);
+        }
       }
       await next();
     }));
@@ -183,7 +189,7 @@ export class AgentAgentsMdReminderService extends Disposable implements IAgentAg
     const actions = new Map<string, DiscoveredChainAction<PendingInstruction>>();
     for (const [pathClass, items] of byClass) {
       const coverage = analyzeInstructionCoverage(history, pathClass, this.systemFilesFor(items, pathClass));
-      const sorted = [...items].sort((a, b) => a.file.scope.length - b.file.scope.length);
+      const sorted = [...items].toSorted((a, b) => a.file.scope.length - b.file.scope.length);
       for (const item of sorted) {
         const normScope = pathClass === 'win32' ? normalize(item.file.scope).toLowerCase() : normalize(item.file.scope);
         const chain = sorted.filter((anc) => {
@@ -367,8 +373,54 @@ export class AgentAgentsMdReminderService extends Disposable implements IAgentAg
     }
   }
 
-  private async afterTool(ctx: ToolDidExecuteContext): Promise<void> {
-    if (ctx.outcome !== 'executed') return;
+  private async runAfterToolBounded(ctx: ToolDidExecuteContext): Promise<void> {
+    const timeoutController = new AbortController();
+    const boundedSignal = AbortSignal.any([ctx.signal, timeoutController.signal]);
+    const work = this.afterTool(ctx, boundedSignal);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    let interrupted: 'aborted' | 'timeout' | undefined;
+    const guard = new Promise<void>((resolve) => {
+      timer = setTimeout(() => {
+        interrupted = 'timeout';
+        timeoutController.abort();
+        resolve();
+      }, AFTER_TOOL_TIMEOUT_MS);
+      timer.unref?.();
+      onAbort = () => {
+        interrupted = 'aborted';
+        resolve();
+      };
+      ctx.signal.addEventListener('abort', onAbort, { once: true });
+    });
+    void work.catch((error) => {
+      if (interrupted !== undefined) {
+        this.log?.warn('agentsMdReminder afterTool failed after interruption', {
+          toolName: ctx.toolCall.name,
+          toolCallId: ctx.toolCall.id,
+          reason: interrupted,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    });
+    try {
+      await Promise.race([work, guard]);
+      if (interrupted !== undefined) {
+        this.log?.warn('agentsMdReminder afterTool interrupted', {
+          toolName: ctx.toolCall.name,
+          toolCallId: ctx.toolCall.id,
+          reason: interrupted,
+          timeoutMs: AFTER_TOOL_TIMEOUT_MS,
+        });
+      }
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      if (onAbort !== undefined) ctx.signal.removeEventListener('abort', onAbort);
+    }
+  }
+
+  private async afterTool(ctx: ToolDidExecuteContext, signal: AbortSignal): Promise<void> {
+    if (ctx.outcome !== 'executed' || signal.aborted) return;
     const accesses = ctx.accesses ?? [];
     const mutatedAgentsMdDirs = accesses.flatMap((access) => {
       if (access.kind !== 'file' || access.workspaceRoot === true || basename(access.path).toLowerCase() !== 'agents.md') return [];
@@ -384,6 +436,7 @@ export class AgentAgentsMdReminderService extends Disposable implements IAgentAg
       } finally { lease.dispose(); }
     }
     let missing = await this.discoverFor(accesses, ctx.args);
+    if (signal.aborted) return;
     if (ctx.toolCall.name === 'Bash') {
       const lease = this.acquire(stringArg(ctx.args, 'host'));
       try {
@@ -405,6 +458,7 @@ export class AgentAgentsMdReminderService extends Disposable implements IAgentAg
         missing = [...missing, ...this.classifyChains(preferredInstructions(loaded)).map((action) => action.item)];
       } finally { lease.dispose(); }
     }
+    if (signal.aborted) return;
     this.queue(missing);
     const untracked = missing.filter((item) => !this.telemetryFired.has(instructionKey(item.file, item.pathClass)));
     if (untracked.length > 0) {

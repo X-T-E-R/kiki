@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { FSWatcher } from 'chokidar';
 
 import {
   resetUnexpectedErrorHandler,
@@ -633,5 +634,235 @@ describe('host filesystem change notifications', () => {
       { path: '/sessions/ws1/s1/session-meta/state.json', action: 'modified' },
       { path: '/sessions/ws1/s2', action: 'deleted' },
     ]);
+  });
+
+  it('detects replaced-directory inode swaps in createDeletedRootSpinDetector without false-positiving on unchanged or zero-inode directories', async () => {
+    let identity: { dev: bigint; ino: bigint } | undefined = { dev: 1n, ino: 100n };
+    let statError: NodeJS.ErrnoException | undefined;
+    const detector = createDeletedRootSpinDetector(
+      '/replaced/root',
+      () => true,
+      () => {
+        if (statError !== undefined) throw statError;
+        return identity;
+      },
+    );
+    for (let i = 0; i < 8; i += 1) {
+      expect(detector()).toBe(false);
+    }
+
+    identity = { dev: 1n, ino: 200n };
+    let triggered = false;
+    for (let i = 0; i < 4; i += 1) {
+      if (detector()) triggered = true;
+    }
+    expect(triggered).toBe(true);
+
+    identity = { dev: 1n, ino: 100n };
+    statError = Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    let missingTriggered = false;
+    for (let i = 0; i < 4; i += 1) {
+      if (detector()) missingTriggered = true;
+    }
+    expect(missingTriggered).toBe(true);
+
+    let zeroExists = true;
+    const zeroInoDetector = createDeletedRootSpinDetector(
+      '/fat/root',
+      () => zeroExists,
+      () => ({ dev: 1n, ino: 0n }),
+    );
+    for (let i = 0; i < 8; i += 1) {
+      expect(zeroInoDetector()).toBe(false);
+    }
+    zeroExists = false;
+    let zeroMissing = false;
+    for (let i = 0; i < 4; i += 1) {
+      if (zeroInoDetector()) zeroMissing = true;
+    }
+    expect(zeroMissing).toBe(true);
+
+    root = await mkdtemp(join(tmpdir(), 'hostfswatch-inode-swap-'));
+    const realDetector = createDeletedRootSpinDetector(root);
+    for (let i = 0; i < 8; i += 1) {
+      expect(realDetector()).toBe(false);
+    }
+    await rm(root, { recursive: true, force: true });
+    await mkdir(root, { recursive: true });
+    let realTriggered = false;
+    for (let i = 0; i < 4; i += 1) {
+      if (realDetector()) realTriggered = true;
+    }
+    expect(realTriggered).toBe(true);
+  });
+
+  it('unwatches replaced chokidar paths whose inode changes after observation or ready attachment', () => {
+    const emitter = new EventEmitter();
+    const unwatched: string[] = [];
+    const watchedMap: Record<string, string[]> = { '/ready/dir': [] };
+    const fakeWatcher = Object.assign(emitter, {
+      getWatched: () => watchedMap,
+      unwatch(path: string): Promise<void> {
+        unwatched.push(path);
+        return Promise.resolve();
+      },
+    });
+    const inodes = new Map<string, bigint>([
+      ['/ready/dir', 10n],
+      ['/observed/dir', 20n],
+      ['/steady/dir', 30n],
+    ]);
+    guardChokidarDeletedWatchSpin(
+      fakeWatcher,
+      () => true,
+      (path) => {
+        const ino = inodes.get(path);
+        return ino === undefined ? undefined : { dev: 1n, ino };
+      },
+    );
+
+    emitter.emit('ready');
+    emitter.emit('raw', 'change', '/observed/dir/a.png', { watchedPath: '/observed/dir' });
+    emitter.emit('raw', 'change', '/steady/dir/a.png', { watchedPath: '/steady/dir' });
+
+    for (let i = 0; i < 8; i += 1) {
+      emitter.emit('raw', 'change', '/steady/dir/a.png', { watchedPath: '/steady/dir' });
+    }
+    expect(unwatched).toEqual([]);
+
+    inodes.set('/ready/dir', 11n);
+    for (let i = 0; i < 4; i += 1) {
+      emitter.emit('raw', 'change', '/ready/dir', { watchedPath: '/ready/dir' });
+    }
+    expect(unwatched).toEqual(['/ready/dir']);
+
+    inodes.set('/observed/dir', 21n);
+    for (let i = 0; i < 4; i += 1) {
+      emitter.emit('raw', 'change', '/observed/dir', { watchedPath: '/observed/dir' });
+    }
+    expect(unwatched).toEqual(['/ready/dir', '/observed/dir']);
+  });
+
+  it('closes the real chokidar closer for a replaced nested directory on Windows and POSIX', async () => {
+    root = await mkdtemp(join(tmpdir(), 'hostfswatch-chokidar-nested-'));
+    const nested = join(root, 'nested');
+    await mkdir(nested, { recursive: true });
+    const watcher = new FSWatcher({
+      ignoreInitial: true,
+      persistent: false,
+      followSymlinks: false,
+    });
+    try {
+      guardChokidarDeletedWatchSpin(watcher);
+      const ready = new Promise<void>((resolve) => {
+        watcher.once('ready', () => resolve());
+      });
+      watcher.add(root);
+      await ready;
+
+      const normalizeKey = (value: string): string => {
+        const slash = value.replaceAll('\\', '/').replace(/\/+$/u, '');
+        return process.platform === 'win32' ? slash.toLowerCase() : slash;
+      };
+      const nestedKey = normalizeKey(nested);
+      expect(
+        [...watcher._closers.keys()].some((key) => normalizeKey(key) === nestedKey),
+      ).toBe(true);
+
+      await rm(nested, { recursive: true, force: true });
+      await mkdir(nested, { recursive: true });
+
+      for (let i = 0; i < 4; i += 1) {
+        watcher.emit('raw', 'change', nested, { watchedPath: nested });
+      }
+      expect(
+        [...watcher._closers.keys()].some((key) => normalizeKey(key) === nestedKey),
+      ).toBe(false);
+
+      let postCloseNestedEvents = 0;
+      watcher.on('raw', (_eventName, _path, details) => {
+        const watchedPath = typeof details === 'object' && details !== null && 'watchedPath' in details
+          ? (details as { readonly watchedPath?: unknown }).watchedPath
+          : undefined;
+        if (typeof watchedPath === 'string' && normalizeKey(watchedPath) === nestedKey) {
+          postCloseNestedEvents += 1;
+        }
+      });
+      await writeFile(join(nested, 'after-replace.txt'), 'fresh');
+      await wait(150);
+      expect(postCloseNestedEvents).toBe(0);
+    } finally {
+      await watcher.close();
+    }
+  });
+
+  it('closes a spinning SignalWatchHandle on directory replacement, rebinds to the new inode, and bounds repeated replacement loops', async () => {
+    let currentIno = 100n;
+    const attempts: Array<{
+      readonly watcher: TestNativeWatcher;
+      readonly emit: (eventType: string, filename: string | null) => void;
+    }> = [];
+    const retries: Array<{ readonly delayMs: number; readonly run: () => void }> = [];
+    const warnings: string[] = [];
+    const runtime: HostFsWatchRuntime = {
+      platform: 'win32',
+      homeDir: '/Users/example',
+      exists: () => true,
+      stat: () => ({ dev: 1n, ino: currentIno }),
+      watchNative: (_root, listener, onError) => {
+        const watcher = new TestNativeWatcher();
+        watcher.on('error', onError);
+        attempts.push({
+          watcher,
+          emit: (eventType, filename) => listener(eventType, filename),
+        });
+        return watcher;
+      },
+      watchFallback: () => {
+        throw new Error('unexpected fallback');
+      },
+      scheduleRetry: (callback, delayMs) => {
+        retries.push({ delayMs, run: callback });
+        return { dispose: () => {} };
+      },
+    };
+    const service = new HostFsWatchService(runtime, {
+      ...stubLog(),
+      warn: (message: string) => warnings.push(message),
+    });
+    const events: HostFsChange[] = [];
+    handle = service.watch('/ephemeral/render', { signal: true, recursive: false });
+    handle.onDidChange((event) => events.push(event));
+    await handle.ready;
+
+    currentIno = 200n;
+    for (let i = 0; i < 6; i += 1) {
+      attempts[0]!.emit('change', 'page_1.png');
+    }
+    expect(attempts[0]!.watcher.closed).toBe(true);
+    expect(retries).toHaveLength(1);
+    expect(retries[0]!.delayMs).toBe(1000);
+
+    retries[0]!.run();
+    expect(attempts).toHaveLength(2);
+    const eventsAfterRebind = events.length;
+    attempts[1]!.emit('change', 'page_2.png');
+    expect(events.length).toBe(eventsAfterRebind + 1);
+
+    for (let round = 1; round <= 4; round += 1) {
+      currentIno += 1n;
+      const active = attempts.at(-1)!;
+      for (let i = 0; i < 4; i += 1) {
+        active.emit('change', 'spin.png');
+      }
+      expect(active.watcher.closed).toBe(true);
+      if (round < 4) {
+        retries.at(-1)!.run();
+      }
+    }
+
+    expect(attempts).toHaveLength(5);
+    expect(retries.map((retry) => retry.delayMs)).toEqual([1000, 2000, 4000, 8000]);
+    expect(warnings).toEqual(['native recursive filesystem watch disabled after repeated errors']);
   });
 });

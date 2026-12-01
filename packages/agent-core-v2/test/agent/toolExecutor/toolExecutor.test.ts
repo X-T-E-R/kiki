@@ -2360,7 +2360,7 @@ describe('truncation pipeline', () => {
     await preEntered.promise;
     preSteer.abort(new Error('send now during pre-execute'));
     await preRun;
-    preSub.dispose();
+    void preSub.dispose();
     expect(preSignalAborted).toBe(true);
     expect(preTool.calls).toHaveLength(0);
     expect(preResults[0]?.isError).toBeFalsy();
@@ -2394,7 +2394,7 @@ describe('truncation pipeline', () => {
     await wrapRun;
     wrapRelease.resolve();
     await Promise.resolve();
-    wrapSub.dispose();
+    void wrapSub.dispose();
     expect(bodyStarted).not.toHaveBeenCalled();
     expect(wrappedTool.calls).toHaveLength(0);
     expect(wrapResults[0]?.isError).toBeFalsy();
@@ -2532,7 +2532,7 @@ describe('truncation pipeline', () => {
         expect(wrappedResults[0]?.isError).toBe(true);
         expect(wrappedResults[0]?.output).toContain('aborted');
       } finally {
-        wrapSub.dispose();
+        void wrapSub.dispose();
       }
     } finally {
       vi.useRealTimers();
@@ -2602,6 +2602,152 @@ describe('truncation pipeline', () => {
       expect(observedStartedAt).toHaveLength(2);
       expect(observedStartedAt[1]! - observedStartedAt[0]!).toBeGreaterThanOrEqual(75_000);
     } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['abort', 'steer', 'return-mid-next', 'return'] as const)('detaches from a wedged onDidExecuteTool hook within abort grace on %s and still dispatches tool.result', async (ending) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const hookEntered = deferred<void>();
+      registry.register(new TestTool('FastRead', {
+        accesses: ToolAccesses.none(),
+        result: { output: 'read ok' },
+      }));
+      executor.hooks.onDidExecuteTool.register('wedged-post-hook', async (ctx, next) => {
+        if (ctx.toolCall.id !== 'call-wedged-hook') {
+          await next();
+          return;
+        }
+        ctx.result = { output: 'partial hook rewrite', isError: true };
+        hookEntered.resolve();
+        await new Promise<void>(() => {});
+      });
+
+      const controller = new AbortController();
+      const steerController = new AbortController();
+      const calls = ending === 'return'
+        ? [toolCall('call-fast-first', 'FastRead', {}), toolCall('call-wedged-hook', 'FastRead', {})]
+        : [toolCall('call-wedged-hook', 'FastRead', {})];
+      const stream = executor.execute(calls, {
+        turnId: 12,
+        signal: controller.signal,
+        steerSignal: steerController.signal,
+      })[Symbol.asyncIterator]();
+
+      let nextResult: ReturnType<typeof stream.next> | undefined;
+      let finishPromise: Promise<unknown>;
+      if (ending === 'abort' || ending === 'steer') {
+        nextResult = stream.next();
+        await hookEntered.promise;
+        if (ending === 'abort') controller.abort(new Error('user_cancelled'));
+        else steerController.abort(new Error('send_now'));
+        finishPromise = nextResult;
+      } else if (ending === 'return-mid-next') {
+        nextResult = stream.next();
+        await hookEntered.promise;
+        finishPromise = Promise.all([nextResult, stream.return!()]);
+      } else {
+        const first = await stream.next();
+        expect(first.value?.toolCallId).toBe('call-fast-first');
+        finishPromise = stream.return!();
+        await hookEntered.promise;
+      }
+
+      await vi.advanceTimersByTimeAsync(2_100);
+      await finishPromise;
+      if (nextResult !== undefined) {
+        const first = await nextResult;
+        expect(first.done).toBe(false);
+        expect(first.value?.result.output).toBe('read ok');
+        expect(first.value?.result.isError).not.toBe(true);
+      }
+      const expectedIds = calls.map((call) => call.id);
+      expect(pairedToolCallIds().calls).toEqual(expectedIds);
+      expect(pairedToolCallIds().results).toEqual(expect.arrayContaining(expectedIds));
+      expect(pairedToolCallIds().results).toHaveLength(expectedIds.length);
+      expect(
+        protocolEvents.filter((event) => event.type === 'tool.result' && event.toolCallId === 'call-wedged-hook'),
+      ).toEqual([expect.objectContaining({ output: 'read ok', isError: undefined })]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('detaches from wedged post-execute plugin policies and custom preview formatters within abort grace while preserving results and spill files', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const postEntered = deferred<void>();
+    const previewEntered = deferred<void>();
+    const truncationContainer = disposables.add(new TestInstantiationService());
+    truncationContainer.stub(IBootstrapService, stubBootstrap(homeDir));
+    truncationContainer.stub(
+      IAgentScopeContext,
+      makeAgentScopeContext({
+        agentId: 'main',
+        agentScope: 'sessions/workspace/session/agents/main',
+      }),
+    );
+    truncationContainer.stub(IFileSystemStorageService, new FileStorageService(homeDir));
+    truncationContainer.stub(ILogService, ix.get(ILogService));
+    truncationContainer.stub(IPluginExtensionPortRegistryReader, extensions);
+    truncationContainer.set(
+      IAgentToolResultTruncationService,
+      new SyncDescriptor(ToolResultTruncationService),
+    );
+    const realTruncation = truncationContainer.get(IAgentToolResultTruncationService);
+    truncateForModel = (input) => realTruncation.truncateForModel(input);
+
+    ix.stub(ISessionContext, { sessionId: 'session-extension' });
+    const postSub = extensions.registerToolPostExecutePolicy('plugin-wedged-post', () => {
+      postEntered.resolve();
+      return new Promise(() => {});
+    });
+    const previewSub = extensions.registerToolResultBudget({
+      pluginId: 'plugin-wedged-preview',
+      toolNames: ['BigRead'],
+      formatPreview: () => {
+        previewEntered.resolve();
+        return new Promise<string | undefined>(() => {});
+      },
+    });
+    try {
+      const largeOutput = 'x'.repeat(60_000);
+      registry.register(new TestTool('BigRead', {
+        accesses: ToolAccesses.none(),
+        result: { output: largeOutput },
+      }));
+
+      const steerController = new AbortController();
+      const runPromise = (async () => {
+        const out: ToolResult[] = [];
+        for await (const item of executor.execute([toolCall('call-wedged-ext', 'BigRead', {})], {
+          turnId: 13,
+          signal: new AbortController().signal,
+          steerSignal: steerController.signal,
+        })) {
+          out.push(item.result);
+        }
+        return out;
+      })();
+
+      await postEntered.promise;
+      steerController.abort(new Error('send_now'));
+      await vi.advanceTimersByTimeAsync(2_100);
+      await previewEntered.promise;
+      await vi.advanceTimersByTimeAsync(2_100);
+
+      const results = await runPromise;
+      expect(results).toHaveLength(1);
+      expect(results[0]?.isError).not.toBe(true);
+      expect(results[0]?.truncated).toBe(true);
+      expect(typeof results[0]?.output === 'string' ? results[0].output : '').toContain('output_path:');
+      expect(pairedToolCallIds()).toEqual({
+        calls: ['call-wedged-ext'],
+        results: ['call-wedged-ext'],
+      });
+    } finally {
+      void postSub.dispose();
+      void previewSub.dispose();
       vi.useRealTimers();
     }
   });

@@ -59,6 +59,8 @@ const DEFAULT_SETTLE_TIMEOUT_MS = 250;
 const DEFAULT_MAX_SCAN_RETAINED_MUTATIONS = 4_096;
 const WATCHER_BURST_RECONCILE_THRESHOLD = 64;
 const MAX_CONCURRENT_WATCHER_UPDATES = 4;
+const WATCHER_REBIND_LIMIT = 5;
+const WATCHER_REBIND_WINDOW_MS = 30_000;
 
 /** Returns true when a workspace root targets a UNC or SMB network share (`\\server\share`, `//server/share`, `\\?\UNC\server\share`). */
 export function isUncRoot(path: string): boolean {
@@ -116,7 +118,7 @@ function pathIdentity(path: string): string { return process.platform === 'win32
 function characterMask(text: string, asciiOnly = false): number {
   let mask = 0;
   for (const char of text.toLowerCase()) {
-    const code = char.charCodeAt(0);
+    const code = char.codePointAt(0);
     if (code >= 97 && code <= 122) mask |= 1 << (code - 97);
     else if (code >= 48 && code <= 57) mask |= 1 << (26 + (code - 48) % 5);
     else if (!asciiOnly) mask |= 1 << 31;
@@ -275,6 +277,8 @@ export class WorkspacePathIndex {
   private watcherFailed = false;
   private overflowed = false;
   private rootDeleted = false;
+  private watcherRebindAttempts = 0;
+  private lastWatcherRebindAt = 0;
   private hadCommittedSnapshot = false;
   private reconcileQueued = false;
   readonly trigram?: WorkspaceTrigramIndex;
@@ -325,6 +329,31 @@ export class WorkspacePathIndex {
     }
   }
 
+  private isRootDirectoryPresent(): boolean {
+    const statFn = this.statSyncFn ?? statSync;
+    try {
+      return statFn(this.root).isDirectory();
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') return false;
+      return true;
+    }
+  }
+
+  private handleWatcherRootReplaced(): void {
+    const now = Date.now();
+    if (now - this.lastWatcherRebindAt > WATCHER_REBIND_WINDOW_MS) {
+      this.watcherRebindAttempts = 0;
+    }
+    this.lastWatcherRebindAt = now;
+    this.watcherRebindAttempts += 1;
+    this.closeWatcher();
+    if (this.watcherRebindAttempts >= WATCHER_REBIND_LIMIT) {
+      this.watcherFailed = true;
+    }
+    this.invalidate();
+  }
+
   private closeWatcher(): void {
     this.watching = false;
     this.watcher?.close();
@@ -350,21 +379,23 @@ export class WorkspacePathIndex {
     try {
       if (!this.watchRootIsDirectory()) {
         this.rootDeleted = true;
+        this.hadCommittedSnapshot = false;
+        this.reconcileQueued = false;
+        this.trigram?.reset();
         return;
       }
-      const isDeletedSpin = createDeletedRootSpinDetector(this.root);
-      this.watcher = this.watchFn(this.root, { recursive: true }, (_kind, filename) => {
+      const statFn = this.statSyncFn;
+      const isDeletedSpin = statFn === undefined
+        ? createDeletedRootSpinDetector(this.root)
+        : createDeletedRootSpinDetector(
+            this.root,
+            () => this.isRootDirectoryPresent(),
+            (path) => statFn(path, { bigint: true }),
+          );
+      const watcher = this.watchFn(this.root, { recursive: true }, (_kind, filename) => {
+        if (this.disposed || watcher !== this.watcher) return;
         if (isDeletedSpin()) {
-          this.rootDeleted = true;
-          this.hadCommittedSnapshot = false;
-          this.reconcileQueued = false;
-          this.activeScan = undefined;
-          this.refreshController?.abort();
-          this.refreshController = undefined;
-          this.closeWatcher();
-          this.clearPublishedState();
-          this.trigram?.reset();
-          this.emitMutation(undefined);
+          this.handleWatcherRootReplaced();
           return;
         }
         if (filename !== null && filename.split(/[\\/]/u).some(isAlwaysIgnoredPathSegment)) return;
@@ -377,8 +408,10 @@ export class WorkspacePathIndex {
           this.enqueueWatcherMutation(fullPath);
         }
       });
-      this.watcher.on('error', error => {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      this.watcher = watcher;
+      watcher.on('error', error => {
+        if (this.disposed || watcher !== this.watcher) return;
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT' && !this.isRootDirectoryPresent()) {
           this.rootDeleted = true;
         }
         this.error = error;
@@ -394,7 +427,7 @@ export class WorkspacePathIndex {
         }
         this.emitMutation(undefined);
       });
-      this.watcher.unref();
+      watcher.unref();
       this.watching = true;
       this.repair = setInterval(() => { this.scheduleReconcile(); }, 10 * 60_000);
       this.repair.unref();
@@ -745,6 +778,8 @@ export class WorkspacePathIndex {
       clearTimeout(this.timer);
       this.timer = undefined;
     }
+    this.ensureWatcher();
+    if (this.disposed || this.networkRoot || this.rootDeleted) return;
     const revision = this.revision;
     const scan: ActiveScan = {
       revision,
@@ -806,6 +841,14 @@ export class WorkspacePathIndex {
           await yieldToEventLoop();
         }
         if (this.disposed || revision !== this.revision || this.activeScan !== scan) return;
+        if (this.watcherPending.size > 0 || this.watcherDrain !== undefined) {
+          const settled = await this.whenSettled();
+          if (this.disposed || revision !== this.revision || this.activeScan !== scan) return;
+          if (!settled) {
+            this.loseScanFidelity(scan);
+            return;
+          }
+        }
         if (scan.fidelityLost) {
           this.overflowed = false;
           this.clearPublishedState();
@@ -861,7 +904,7 @@ export class WorkspacePathIndex {
         } else {
           this.trigram?.rebuild(this.current);
         }
-        this.error = undefined;
+        if (!this.watcherFailed) this.error = undefined;
         this.ensureWatcher();
       }, error => {
         if (!refreshController.signal.aborted) this.error = error;

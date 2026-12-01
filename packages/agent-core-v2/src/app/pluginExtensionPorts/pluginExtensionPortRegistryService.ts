@@ -573,7 +573,7 @@ export class PluginExtensionPortRegistryService extends Disposable implements IP
   async formatToolResultPreview(input: Parameters<IPluginExtensionPortRegistryReader['formatToolResultPreview']>[0]): Promise<string | undefined> {
     for (const entry of this.resultBudgets.list()) {
       if (entry.value.toolNames !== undefined && !entry.value.toolNames.includes(input.toolName)) continue;
-      const formatted = await this.resultBudgets.invoke(entry, contribution => contribution.formatPreview?.(input), undefined);
+      const formatted = await this.resultBudgets.invoke(entry, contribution => contribution.formatPreview?.(input), input.signal);
       if (formatted !== undefined) return formatted;
     }
     return undefined;
