@@ -152,7 +152,12 @@
   Push $2
   Push $3
   ClearErrors
-  IfFileExists "$INSTDIR\resources\runtime\node\node.exe" 0 kiki_drain_done_${ACTION}
+  IfFileExists "$INSTDIR\resources\runtime\node\node.exe" kiki_drain_run_${ACTION} 0
+  IfFileExists "$INSTDIR\kiki-desktop.exe" kiki_drain_run_${ACTION} 0
+  IfFileExists "$INSTDIR\kiki-server.exe" kiki_drain_run_${ACTION} 0
+  IfFileExists "$INSTDIR\kiki.exe" kiki_drain_run_${ACTION} kiki_drain_done_${ACTION}
+
+  kiki_drain_run_${ACTION}:
   InitPluginsDir
 
   StrCpy $1 "$PLUGINSDIR\kiki-drain-locks.ps1"
@@ -162,15 +167,19 @@
   FileWrite $0 "$$root = $$env:KIKI_DRAIN_INSTDIR$\r$\n"
   FileWrite $0 "if ([string]::IsNullOrWhiteSpace($$root)) { exit 0 }$\r$\n"
   FileWrite $0 "$$root = [System.IO.Path]::GetFullPath($$root).TrimEnd('\')$\r$\n"
-  FileWrite $0 "$$nodeExe = [System.IO.Path]::GetFullPath((Join-Path $$root 'resources\runtime\node\node.exe'))$\r$\n"
-  FileWrite $0 "$$deskExe = [System.IO.Path]::GetFullPath((Join-Path $$root 'kiki-desktop.exe'))$\r$\n"
-  FileWrite $0 "$$procs = @(Get-CimInstance Win32_Process -Filter $\"Name='node.exe' OR Name='kiki-desktop.exe'$\")$\r$\n"
+  FileWrite $0 "$$targets = @($\r$\n"
+  FileWrite $0 "  [System.IO.Path]::GetFullPath((Join-Path $$root 'resources\runtime\node\node.exe')),$\r$\n"
+  FileWrite $0 "  [System.IO.Path]::GetFullPath((Join-Path $$root 'kiki-desktop.exe')),$\r$\n"
+  FileWrite $0 "  [System.IO.Path]::GetFullPath((Join-Path $$root 'kiki-server.exe')),$\r$\n"
+  FileWrite $0 "  [System.IO.Path]::GetFullPath((Join-Path $$root 'kiki.exe'))$\r$\n"
+  FileWrite $0 ")$\r$\n"
+  FileWrite $0 "$$procs = @(Get-CimInstance Win32_Process -Filter $\"Name='node.exe' OR Name='kiki-desktop.exe' OR Name='kiki-server.exe' OR Name='kiki.exe'$\")$\r$\n"
   FileWrite $0 "$$matched = @()$\r$\n"
   FileWrite $0 "foreach ($$p in $$procs) {$\r$\n"
   FileWrite $0 "  if ([string]::IsNullOrWhiteSpace($$p.ExecutablePath)) { continue }$\r$\n"
   FileWrite $0 "  try { $$ep = [System.IO.Path]::GetFullPath($$p.ExecutablePath) } catch { continue }$\r$\n"
-  FileWrite $0 "  if ($$ep.Equals($$nodeExe, [System.StringComparison]::OrdinalIgnoreCase) -or $$ep.Equals($$deskExe, [System.StringComparison]::OrdinalIgnoreCase)) {$\r$\n"
-  FileWrite $0 "    $$matched += $$p$\r$\n"
+  FileWrite $0 "  foreach ($$t in $$targets) {$\r$\n"
+  FileWrite $0 "    if ($$ep.Equals($$t, [System.StringComparison]::OrdinalIgnoreCase)) { $$matched += $$p; break }$\r$\n"
   FileWrite $0 "  }$\r$\n"
   FileWrite $0 "}$\r$\n"
   FileWrite $0 "foreach ($$m in $$matched) {$\r$\n"

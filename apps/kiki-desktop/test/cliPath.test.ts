@@ -566,4 +566,18 @@ try {
       }
     },
   );
+
+  it('drains both Electron bundled-node and legacy Tauri executables scoped to $INSTDIR in KIKI_DRAIN_INSTALL_PROCESSES', () => {
+    const nshText = fs.readFileSync(NSH_PATH, 'utf8');
+    const drainStart = nshText.indexOf('!macro KIKI_DRAIN_INSTALL_PROCESSES');
+    const drainEnd = nshText.indexOf('!macro KIKI_REGISTER_URL_PROTOCOL');
+    expect(drainStart).toBeGreaterThan(0);
+    expect(drainEnd).toBeGreaterThan(drainStart);
+    const drainBlock = nshText.slice(drainStart, drainEnd);
+    for (const exe of ['resources\\runtime\\node\\node.exe', 'kiki-desktop.exe', 'kiki-server.exe', 'kiki.exe']) {
+      expect(drainBlock).toContain(exe);
+    }
+    expect(drainBlock).toContain("Name='kiki-server.exe'");
+    expect(drainBlock).toContain("Name='kiki.exe'");
+  });
 });
