@@ -1,11 +1,12 @@
 /**
  * The thinking effort a model switch preselects for its target. A hand-picked
- * effort carries over only when the target offers it; otherwise a supported
- * level stands in (the next lower one first, so a switch never quietly raises
- * cost, then the next higher, and the target's default when the effort has no
- * known rank). When the target offers no effort levels at all, a hand-picked
- * effort drops to undefined while recording `adjustedFrom` so the dialog can
- * note it. An automatic effort stays automatic without adjustment.
+ * effort carries over only when the target offers it; otherwise the target's
+ * own default stands in, so a switch follows the model it lands on instead of
+ * guessing a neighbouring level. Only a target without a usable default falls
+ * back to the next lower supported level (never quietly raising cost), then
+ * the next higher. When the target offers no effort levels at all, a
+ * hand-picked effort drops to undefined while recording `adjustedFrom` so the
+ * dialog can note it. An automatic effort stays automatic without adjustment.
  */
 
 const EFFORT_RANK = new Map([
@@ -25,13 +26,14 @@ export function resolveSwitchEffort(input: {
   readonly targetEfforts: readonly string[];
   /** The user's own effort pick; undefined when the effort is automatic. */
   readonly carried: string | undefined;
-  /** The target's default level, used for an unranked carried effort. */
+  /** The target's default level; a switch prefers it over a neighbouring level. */
   readonly targetDefault?: string;
 }): SwitchEffortSelection {
   const { targetEfforts, carried, targetDefault } = input;
   if (carried === undefined) return { effort: undefined };
   if (targetEfforts.length === 0) return { effort: undefined, adjustedFrom: carried };
   if (targetEfforts.includes(carried)) return { effort: carried };
+  if (targetDefault !== undefined && targetEfforts.includes(targetDefault)) return { effort: targetDefault, adjustedFrom: carried };
   const rank = EFFORT_RANK.get(carried);
   const ranked = targetEfforts.filter((level) => EFFORT_RANK.has(level));
   if (rank !== undefined && ranked.length > 0) {
@@ -41,6 +43,5 @@ export function resolveSwitchEffort(input: {
       .toSorted((a, b) => EFFORT_RANK.get(a)! - EFFORT_RANK.get(b)!)[0];
     return { effort: lower ?? higher, adjustedFrom: carried };
   }
-  const fallback = targetDefault !== undefined && targetEfforts.includes(targetDefault) ? targetDefault : targetEfforts[0];
-  return { effort: fallback, adjustedFrom: carried };
+  return { effort: targetEfforts[0], adjustedFrom: carried };
 }
