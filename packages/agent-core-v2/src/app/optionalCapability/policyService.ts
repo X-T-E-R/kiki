@@ -196,15 +196,19 @@ export class OptionalCapabilityPolicyService extends Service implements IOptiona
   retain(sessionId: string, agentId: string, context: AgentCapabilityContext): void {
     const key = this.agentKey(sessionId, agentId);
     const previous = this.agents.get(key);
-    this.releasedTrust.delete(key);
+    const hasTrustFacts = 'modelAlias' in context || 'parentAgentId' in context || context.trustTier !== undefined;
+    const released = previous === undefined && !hasTrustFacts ? this.releasedTrust.get(key) : undefined;
+    if (hasTrustFacts || previous !== undefined) {
+      this.releasedTrust.delete(key);
+    }
     this.agents.set(key, {
       ...previous,
       ...context,
       deliveryMode: context.deliveryMode ?? previous?.deliveryMode,
       sendMessageActive: context.sendMessageActive ?? previous?.sendMessageActive,
-      modelAlias: 'modelAlias' in context ? context.modelAlias : previous?.modelAlias,
-      parentAgentId: 'parentAgentId' in context ? context.parentAgentId : previous?.parentAgentId,
-      trustTier: context.trustTier ?? previous?.trustTier,
+      modelAlias: 'modelAlias' in context ? context.modelAlias : (previous?.modelAlias ?? released?.modelAlias),
+      parentAgentId: 'parentAgentId' in context ? context.parentAgentId : (previous?.parentAgentId ?? released?.parentAgentId),
+      trustTier: context.trustTier ?? previous?.trustTier ?? released?.trustTier,
     });
   }
 

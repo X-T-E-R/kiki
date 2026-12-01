@@ -94,6 +94,8 @@ interface RecipeResolutionContext {
   readonly targetUnits: Units;
 }
 
+const RECIPE_INSTALLATION_UNIT_PREFIX = encodeUnitId('recipes', ['installation', '']);
+
 function buildCaseInsensitiveRecipeIndexes(
   entities: readonly SelectableEntity[],
   targetUnits: Units,
@@ -103,6 +105,7 @@ function buildCaseInsensitiveRecipeIndexes(
   for (const entity of entities) {
     if (entity.domain !== 'recipes') continue;
     for (const memberId of entity.memberUnitIds) {
+      if (memberId.startsWith(RECIPE_INSTALLATION_UNIT_PREFIX)) continue;
       const lower = memberId.toLowerCase();
       if (!entityByLowerMemberUnitId.has(lower)) {
         entityByLowerMemberUnitId.set(lower, { entityId: entity.id, unitId: memberId });
@@ -111,7 +114,7 @@ function buildCaseInsensitiveRecipeIndexes(
   }
   const targetUnitIdByLower = new Map<string, string>();
   for (const [id, unit] of targetUnits) {
-    if (unit.domain !== 'recipes') continue;
+    if (unit.domain !== 'recipes' || unit.key[0] === 'installation') continue;
     const lower = id.toLowerCase();
     if (!targetUnitIdByLower.has(lower)) {
       targetUnitIdByLower.set(lower, id);
@@ -171,15 +174,15 @@ function resolveRecipeTargetEntityId(
 ): { readonly toId?: string; readonly liveSatisfied: boolean; readonly matched: boolean } {
   const cleaned = ref.trim().replaceAll('\\', '/').replace(/\/+$/u, '');
   const normalized = cleaned.replace(/^\.\//u, '');
-  const candidates: string[] = [];
-  const pushCandidate = (id: string) => {
-    if (!candidates.includes(id)) candidates.push(id);
+  const candidates: { readonly id: string; readonly caseInsensitive: boolean }[] = [];
+  const pushCandidate = (id: string, caseInsensitive: boolean) => {
+    if (!candidates.some((entry) => entry.id === id)) candidates.push({ id, caseInsensitive });
   };
   const pushRecipePathCandidates = (recipePath: string) => {
-    pushCandidate(encodeUnitId('recipes', [recipePath]));
+    pushCandidate(encodeUnitId('recipes', [recipePath]), true);
     if (!recipePath.toLowerCase().endsWith('.toml')) {
-      pushCandidate(encodeUnitId('recipes', [`${recipePath}/recipe.toml`]));
-      pushCandidate(encodeUnitId('recipes', [`${recipePath}.toml`]));
+      pushCandidate(encodeUnitId('recipes', [`${recipePath}/recipe.toml`]), true);
+      pushCandidate(encodeUnitId('recipes', [`${recipePath}.toml`]), true);
     }
   };
   const looksLikeFileRef =
@@ -190,27 +193,27 @@ function resolveRecipeTargetEntityId(
 
   if (normalized.startsWith('installation:')) {
     const installId = normalized.slice('installation:'.length).trim();
-    if (installId.length > 0) pushCandidate(encodeUnitId('recipes', ['installation', installId]));
+    if (installId.length > 0) pushCandidate(encodeUnitId('recipes', ['installation', installId]), false);
   } else if (!looksLikeFileRef) {
-    pushCandidate(encodeUnitId('recipes', ['installation', normalized]));
+    pushCandidate(encodeUnitId('recipes', ['installation', normalized]), false);
     pushRecipePathCandidates(`recipes/${normalized}`);
   } else {
     const resolvedPath = resolveHomeRelativeRecipePath(cleaned, baseDir);
     if (resolvedPath !== undefined) {
       pushRecipePathCandidates(resolvedPath);
     } else if (!isAbsoluteOrSchemePath(cleaned)) {
-      return { toId: encodeUnitId('recipes', [normalized]), liveSatisfied: false, matched: false };
+      return { toId: `invalid-recipe-ref:${normalized}`, liveSatisfied: false, matched: false };
     }
   }
 
-  for (const id of candidates) {
+  for (const { id, caseInsensitive } of candidates) {
     const ownerId = ctx.entityIdByMemberUnitId.get(id) ?? (ctx.entityById.has(id) ? id : undefined);
     if (ownerId !== undefined) {
       const liveMatched = ctx.targetUnits.has(id)
-        || ctx.targetUnitIdByLower?.has(id.toLowerCase()) === true;
+        || (caseInsensitive && ctx.targetUnitIdByLower?.has(id.toLowerCase()) === true);
       return { toId: ownerId, liveSatisfied: liveMatched, matched: true };
     }
-    if (ctx.entityByLowerMemberUnitId !== undefined) {
+    if (caseInsensitive && ctx.entityByLowerMemberUnitId !== undefined) {
       const ciMatch = ctx.entityByLowerMemberUnitId.get(id.toLowerCase());
       if (ciMatch !== undefined) {
         const liveMatched = ctx.targetUnits.has(ciMatch.unitId)
@@ -231,18 +234,18 @@ function resolveRecipeTargetEntityId(
     }
   }
 
-  for (const id of candidates) {
+  for (const { id, caseInsensitive } of candidates) {
     if (ctx.targetUnits.has(id)) {
       return { toId: id, liveSatisfied: true, matched: true };
     }
-    if (ctx.targetUnitIdByLower !== undefined) {
+    if (caseInsensitive && ctx.targetUnitIdByLower !== undefined) {
       const ciTargetId = ctx.targetUnitIdByLower.get(id.toLowerCase());
       if (ciTargetId !== undefined) {
         return { toId: ciTargetId, liveSatisfied: true, matched: true };
       }
     }
   }
-  return { toId: candidates[0], liveSatisfied: false, matched: false };
+  return { toId: candidates[0]?.id, liveSatisfied: false, matched: false };
 }
 
 function resolvePromptTargetId(

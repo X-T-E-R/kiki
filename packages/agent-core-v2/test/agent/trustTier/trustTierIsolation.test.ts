@@ -575,6 +575,21 @@ describe('Memory mute and full tool/AgentRun preservation', () => {
       admitted: false,
       reason: 'untrusted_tier',
     });
+    policy.retain('s1', 'paid-parent', {
+      workspaceId: 'w1',
+      agentKind: 'main',
+      toolsSource: 'builtin-default',
+      declaredTools: undefined,
+      taskTools: undefined,
+    });
+    expect(policy.admit('memory', { sessionId: 's1', workspaceId: 'w1', agentId: 'cached-trusted-child' })).toEqual({
+      admitted: false,
+      reason: 'untrusted_tier',
+    });
+    expect(policy.admit('memory', { sessionId: 's1', workspaceId: 'w1', agentId: 'paid-parent' })).toEqual({
+      admitted: false,
+      reason: 'untrusted_tier',
+    });
 
     policy.retain('s1', 'orphan-cached-child', {
       workspaceId: 'w1',

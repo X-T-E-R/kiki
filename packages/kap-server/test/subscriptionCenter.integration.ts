@@ -1259,6 +1259,30 @@ describe('Subscription Center v1 backend, protocol, klient & multi-source invari
     expect(existsSync(join(homeDir, 'recipes', 'case-rec', 'recipe.toml'))).toBe(caseInsensitiveHost);
     expect(existsSync(join(homeDir, 'recipes', 'escaped-rec', 'recipe.toml'))).toBe(false);
     expect(existsSync(join(homeDir, 'recipes', 'home-root-only', 'recipe.toml'))).toBe(false);
+
+    const { evaluateSubscriptionSelection } = await import('@kiki/protocol');
+    const blockerPack = new Map<string, Buffer>([
+      ['recipes/lab/recipe.toml', Buffer.from('schema_version = 1\nid = "lab"\nname = "Lab"\nversion = "1.0.0"\n', 'utf8')],
+      ['agents/broken.md', Buffer.from('---\nname: broken\ndescription: Wrong root ref\nrecipe: recipes/lab/recipe.toml\n---\nBody.\n', 'utf8')],
+      ['recipes/installations.toml', Buffer.from('[installations.MyInstall]\nsource = "recipes/lab/recipe.toml"\n', 'utf8')],
+      ['agents/wrong-case-install.md', Buffer.from('---\nname: wrong-case-install\ndescription: Wrong-case installation ref\nrecipe: installation:myinstall\n---\nBody.\n', 'utf8')],
+    ]);
+    routes.set('/profile-blocker-check.tgz', { body: packTarGz(blockerPack), etag: '"blocker-v1"' });
+    const blockerPreview = await klient.rest!.portableSpaces.previewSubscribe({
+      source: { kind: 'url', url: `${httpBaseUrl}/profile-blocker-check.tgz` },
+      linkToSpaceId: 'main',
+    });
+    const brokenItem = blockerPreview.items.find((item) => item.id === 'agents:agents/broken%2Emd');
+    expect(brokenItem?.blockedDependencyIds).toEqual(['invalid-recipe-ref:recipes/lab/recipe.toml']);
+    const wrongCaseItem = blockerPreview.items.find((item) => item.id === 'agents:agents/wrong-case-install%2Emd');
+    expect(wrongCaseItem?.dependsOnIds).toEqual([]);
+    expect(wrongCaseItem?.blockedDependencyIds).toContain('recipes:installation.myinstall');
+    const evaluated = evaluateSubscriptionSelection(
+      blockerPreview,
+      { version: 1, enabledScopes: ['agents_recipes'], excludedIds: [], includedIds: [], includeCredentials: false },
+    );
+    expect(evaluated.blockedByItemId.has('agents:agents/broken%2Emd')).toBe(true);
+    expect(evaluated.blockedByItemId.has('agents:agents/wrong-case-install%2Emd')).toBe(true);
   }, 60_000);
 
   it('marks multi-file recipe entities as will_write with a safeDiff when only an auxiliary file changes', async () => {
