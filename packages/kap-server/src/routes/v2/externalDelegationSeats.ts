@@ -1,36 +1,9 @@
 import { z } from 'zod';
 
 import { defineRoute } from '../../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../../middleware/routeHost';
 import { errEnvelope, okEnvelope, ErrorCode, type ExternalDelegationState } from '@kiki/protocol';
 import type { ExternalDelegationSeatManager } from '../../mcp/externalDelegationSeats';
-
-interface SeatRouteHost {
-  post(
-    path: string,
-    options: { schema?: Record<string, unknown> },
-    handler: (req: RouteRequest, reply: RouteReply) => Promise<void> | void,
-  ): unknown;
-  get(
-    path: string,
-    options: { schema?: Record<string, unknown> },
-    handler: (req: RouteRequest, reply: RouteReply) => Promise<void> | void,
-  ): unknown;
-  delete(
-    path: string,
-    options: { schema?: Record<string, unknown> },
-    handler: (req: RouteRequest, reply: RouteReply) => Promise<void> | void,
-  ): unknown;
-}
-
-interface RouteRequest {
-  readonly id: string;
-  readonly body: unknown;
-  readonly params: unknown;
-}
-
-interface RouteReply {
-  send(payload: unknown): void;
-}
 
 const modeSchema = z.enum(['manual', 'auto', 'review', 'yolo']);
 const seatCreateSchema = z.object({
@@ -57,7 +30,7 @@ const seatViewSchema = z.object({
 const seatCreateResponseSchema = seatViewSchema.extend({ delegationToken: z.string().min(1) });
 
 export function registerV2ExternalDelegationSeatRoutes(
-  app: SeatRouteHost,
+  app: RouteHost,
   manager: ExternalDelegationSeatManager,
   state: ExternalDelegationState,
 ): void {
@@ -76,7 +49,7 @@ export function registerV2ExternalDelegationSeatRoutes(
       reply.send(okEnvelope(seat, req.id));
     },
   );
-  app.post(createRoute.path, createRoute.options, createRoute.handler as never);
+  mountRoute(app, createRoute);
 
   const resolveRoute = defineRoute(
     {
@@ -92,7 +65,7 @@ export function registerV2ExternalDelegationSeatRoutes(
       reply.send(okEnvelope(await manager.find(req.body) ?? null, req.id));
     },
   );
-  app.post(resolveRoute.path, resolveRoute.options, resolveRoute.handler as never);
+  mountRoute(app, resolveRoute);
 
   const listRoute = defineRoute(
     {
@@ -107,7 +80,7 @@ export function registerV2ExternalDelegationSeatRoutes(
       reply.send(okEnvelope(await manager.list(), req.id));
     },
   );
-  app.get(listRoute.path, listRoute.options, listRoute.handler as never);
+  mountRoute(app, listRoute);
 
   const revokeRoute = defineRoute(
     {
@@ -128,11 +101,11 @@ export function registerV2ExternalDelegationSeatRoutes(
       reply.send(okEnvelope(seat, req.id));
     },
   );
-  app.delete(revokeRoute.path, revokeRoute.options, revokeRoute.handler as never);
+  mountRoute(app, revokeRoute);
 }
 
 function sendDisabled(
-  reply: RouteReply,
+  reply: { send(payload: unknown): unknown },
   requestId: string,
   state: ExternalDelegationState,
 ): boolean {

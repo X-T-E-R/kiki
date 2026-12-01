@@ -1,4 +1,3 @@
-import type { FastifyReply } from 'fastify';
 import {
   getLiveSessionById,
   ISessionIndex,
@@ -13,6 +12,7 @@ import {
 import { z } from 'zod';
 import { errEnvelope } from '../envelope';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import type { NotificationService } from '../services/notifications/notificationService';
 import { sessionAccessToken } from '../services/sessionAccess/access';
 import type {
@@ -22,19 +22,6 @@ import type {
 } from '../transport/ws/v1/sessionEventBroadcaster';
 import type { EventEnvelope } from '../transport/ws/v1/sessionEventJournal';
 import { encodeJsonValueBounded } from '../transport/ws/v1/boundedJsonEncoder';
-
-type RouteHandler = (
-  req: { id: string; params: unknown; query: unknown; headers?: Record<string, unknown> },
-  reply: { send(payload: unknown): unknown },
-) => Promise<void> | void;
-
-interface RawEventsRouteHost {
-  get(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: RouteHandler,
-  ): unknown;
-}
 
 const sessionIdParamSchema = z.object({
   session_id: z.string().min(1),
@@ -140,7 +127,7 @@ function allowedForGrade(envelope: EventEnvelope, grade: RawEventStreamGrade): b
 
 /** Register stateless R2 cursor event streams (`GET /sessions/{session_id}/events` and `GET /events`). */
 export function registerRawEventsRoutes(
-  app: RawEventsRouteHost,
+  app: RouteHost,
   core: Scope,
   broadcaster: SessionEventBroadcaster,
   notifications?: NotificationService,
@@ -180,11 +167,9 @@ export function registerRawEventsRoutes(
       tags: ['events'],
       operationId: 'streamSessionEvents',
     },
-    async (req, response) => {
-      const reply = response as FastifyReply;
+    async (req, reply) => {
       const { session_id } = req.params;
-      const headers = (req as unknown as { headers?: Record<string, unknown> }).headers;
-      const parsedCursor = parseAfterCursor(resolveCursorRaw(req.query.after, headers));
+      const parsedCursor = parseAfterCursor(resolveCursorRaw(req.query.after, req.headers));
       if (parsedCursor.kind === 'invalid') {
         reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, 'Invalid cursor in after / Last-Event-ID', req.id));
         return;
@@ -195,7 +180,7 @@ export function registerRawEventsRoutes(
         return;
       }
 
-      const ndjson = wantsNdjson(headers);
+      const ndjson = wantsNdjson(req.headers);
       const afterCursor = parsedCursor.kind === 'valid' ? parsedCursor.cursor : undefined;
       const grade: RawEventStreamGrade = req.query.grade;
 
@@ -375,7 +360,7 @@ export function registerRawEventsRoutes(
       }
     },
   );
-  app.get(sessionEventsRoute.path, sessionEventsRoute.options, sessionEventsRoute.handler as RouteHandler);
+  mountRoute(app, sessionEventsRoute);
 
   const globalEventsRoute = defineRoute(
     {
@@ -390,15 +375,13 @@ export function registerRawEventsRoutes(
       tags: ['events'],
       operationId: 'streamGlobalEvents',
     },
-    async (req, response) => {
-      const reply = response as FastifyReply;
-      const headers = (req as unknown as { headers?: Record<string, unknown> }).headers;
-      const parsedCursor = parseAfterCursor(resolveCursorRaw(req.query.after, headers));
+    async (req, reply) => {
+      const parsedCursor = parseAfterCursor(resolveCursorRaw(req.query.after, req.headers));
       if (parsedCursor.kind === 'invalid') {
         reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, 'Invalid cursor in after / Last-Event-ID', req.id));
         return;
       }
-      const ndjson = wantsNdjson(headers);
+      const ndjson = wantsNdjson(req.headers);
       const afterCursor = parsedCursor.kind === 'valid' ? parsedCursor.cursor : undefined;
       const accessToken = sessionAccessToken(req);
       if (accessToken !== undefined && accessToken.session_id === undefined) {
@@ -565,5 +548,5 @@ export function registerRawEventsRoutes(
       }
     },
   );
-  app.get(globalEventsRoute.path, globalEventsRoute.options, globalEventsRoute.handler as RouteHandler);
+  mountRoute(app, globalEventsRoute);
 }

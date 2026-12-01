@@ -1,6 +1,8 @@
+import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { Scope } from '@kiki/agent-core-v2';
 
 import { requestLog } from '../lib/requestLog';
+import type { RouteHost } from '../middleware/routeHost';
 import { okEnvelope, ErrorCode } from '@kiki/protocol';
 import type { ScopeKind } from './channel';
 import {
@@ -10,31 +12,6 @@ import {
 } from './channelRegistry';
 import { type ChannelLookup, dispatch } from './dispatcher';
 import { TimeoutError, mapError, validationEnvelope } from './errors';
-
-interface RpcRequest {
-  readonly id: string;
-  readonly method: string;
-  readonly body: unknown;
-  readonly query: unknown;
-  readonly params: unknown;
-  readonly headers: Record<string, unknown>;
-}
-
-interface RpcReply {
-  readonly raw: {
-    readonly writableFinished: boolean;
-    readonly destroyed: boolean;
-    once(event: 'close', listener: () => void): unknown;
-    off(event: 'close', listener: () => void): unknown;
-  };
-  status(code: number): { send(payload: unknown): unknown };
-  send(payload: unknown): unknown;
-}
-
-export interface RouteHost {
-  get(path: string, handler: (req: RpcRequest, reply: RpcReply) => Promise<unknown>): unknown;
-  post(path: string, handler: (req: RpcRequest, reply: RpcReply) => Promise<unknown>): unknown;
-}
 
 export interface ServiceDispatcherRouteOptions {
   /** Per-call deadline in ms. Default 30s. */
@@ -83,7 +60,7 @@ function makeHandler(
   scopeKind: ScopeKind,
   opts: ServiceDispatcherRouteOptions,
   lookup: ChannelLookup,
-): (req: RpcRequest, reply: RpcReply) => Promise<unknown> {
+): (req: FastifyRequest, reply: FastifyReply) => Promise<unknown> {
   return async (req, reply) => {
     const requestId = req.id;
 
@@ -143,7 +120,7 @@ function makeHandler(
         disconnected,
       ]);
       if (controller.signal.aborted) return;
-      return reply.send(okEnvelope(result, requestId));
+      return await reply.send(okEnvelope(result, requestId));
     } catch (error) {
       if (controller.signal.aborted) return;
       const envelope = mapError(error, requestId);
@@ -153,7 +130,7 @@ function makeHandler(
       } else {
         log?.warn({ err: error, service, method }, 'rpc dispatch failed');
       }
-      return reply.send(error instanceof TimeoutError
+      return await reply.send(error instanceof TimeoutError
         ? { ...envelope, msg: `${envelope.msg}; outcome unknown; the operation may still be running` }
         : envelope);
     } finally {

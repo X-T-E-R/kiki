@@ -16,6 +16,7 @@ import {
 } from '@kiki/protocol';
 import { errEnvelope, okEnvelope } from '../envelope';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { SpacePreferencesStore } from '../services/spacePreferences/store';
 
 function pathIdentity(value: string): string {
@@ -23,12 +24,7 @@ function pathIdentity(value: string): string {
   return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
 }
 
-interface Host {
-  get(path: string, options: { schema?: Record<string, unknown> }, handler: (...args: never[]) => unknown): unknown;
-  post(path: string, options: { schema?: Record<string, unknown> }, handler: (...args: never[]) => unknown): unknown;
-  addHook?(name: 'onClose', handler: () => Promise<void>): unknown;
-}
-export function registerSpacePreferenceRoutes(app: Host, scope: Scope): SpacePreferencesStore {
+export function registerSpacePreferenceRoutes(app: RouteHost, scope: Scope): SpacePreferencesStore {
   const bootstrap = scope.accessor.get(IBootstrapService);
   const main = bootstrap.baseHomeDir ?? bootstrap.homeDir;
   const config = scope.accessor.get(IConfigService);
@@ -48,7 +44,7 @@ export function registerSpacePreferenceRoutes(app: Host, scope: Scope): SpacePre
       log.error('space configuration runtime snapshot failed', { error });
     });
   });
-  app.addHook?.('onClose', async () => { configChanges.dispose(); await runtimeUpdates.catch(() => undefined); await store.close(); });
+  app.addHook('onClose', async () => { configChanges.dispose(); await runtimeUpdates.catch(() => undefined); await store.close(); });
   async function target(id: string, write: boolean): Promise<string> {
     if (bootstrap.spaceId !== undefined) {
       if (id === bootstrap.spaceId) {
@@ -79,34 +75,34 @@ export function registerSpacePreferenceRoutes(app: Host, scope: Scope): SpacePre
     try { await ready; reply.send(okEnvelope(await store.detail(await target(req.params.id, false), main), req.id)); }
     catch (error) { reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, String(error), req.id)); }
   });
-  app.get(detail.path, detail.options, detail.handler as never);
+  mountRoute(app, detail);
   const preview = defineRoute({ method: 'POST', path: '/homes/{id}/settings/preview', params: spaceDetailParamsSchema,
     body: spacePlanRequestSchema, success: { data: spacePreviewSchema }, errors: { [ErrorCode.VALIDATION_FAILED]: {} },
     description: 'Preview explicit follow, fixed, edit, exclusion or push-to-main without writing any files', tags: ['homes'] }, async (req, reply) => {
     try { await ready; reply.send(okEnvelope(await store.preview(await target(req.params.id, true), main, req.body), req.id)); }
     catch (error) { reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, String(error), req.id)); }
   });
-  app.post(preview.path, preview.options, preview.handler as never);
+  mountRoute(app, preview);
   const apply = defineRoute({ method: 'POST', path: '/homes/{id}/settings/apply', params: spaceDetailParamsSchema,
     body: spaceApplyRequestSchema, success: { data: spaceMutationResponseSchema }, errors: { [ErrorCode.VALIDATION_FAILED]: {} },
     description: 'Publish only selected preview rows after checking both spaces and required dependencies', tags: ['homes'] }, async (req, reply) => {
     try { await ready; reply.send(okEnvelope(await store.apply(await target(req.params.id, true), main, req.body.token, req.body.selected, await canPushToMain()), req.id)); }
     catch (error) { reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, String(error), req.id)); }
   });
-  app.post(apply.path, apply.options, apply.handler as never);
+  mountRoute(app, apply);
   const undo = defineRoute({ method: 'POST', path: '/homes/{id}/settings/undo', params: spaceDetailParamsSchema,
     body: spaceUndoRequestSchema, success: { data: spaceMutationResponseSchema }, errors: { [ErrorCode.VALIDATION_FAILED]: {} },
     description: 'Undo the most recent non-secret operation only while its written versions still match', tags: ['homes'] }, async (req, reply) => {
     try { await ready; reply.send(okEnvelope(await store.undo(await target(req.params.id, true), main, req.body.undo_id, await canPushToMain()), req.id)); }
     catch (error) { reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, String(error), req.id)); }
   });
-  app.post(undo.path, undo.options, undo.handler as never);
+  mountRoute(app, undo);
   const migrate = defineRoute({ method: 'POST', path: '/homes/{id}/settings/import-preferences', params: spaceDetailParamsSchema,
     body: spacePreferenceImportSchema, success: { data: spacePreferenceImportResponseSchema }, errors: { [ErrorCode.VALIDATION_FAILED]: {} },
     description: 'Import old device preferences only when space authority is absent; later caches cannot overwrite it', tags: ['homes'] }, async (req, reply) => {
     try { await ready; reply.send(okEnvelope(await store.importPreferences(await target(req.params.id, true), main, req.body), req.id)); }
     catch (error) { reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, String(error), req.id)); }
   });
-  app.post(migrate.path, migrate.options, migrate.handler as never);
+  mountRoute(app, migrate);
   return store;
 }

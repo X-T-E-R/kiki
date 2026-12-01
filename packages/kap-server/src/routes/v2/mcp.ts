@@ -1,5 +1,3 @@
-import type { ServerResponse } from 'node:http';
-
 import {
   ErrorCodes,
   IMcpManagementService,
@@ -13,43 +11,9 @@ import {
 import { z } from 'zod';
 
 import { defineRoute } from '../../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../../middleware/routeHost';
 import { okEnvelope, ErrorCode } from '@kiki/protocol';
 import { sendMappedError as dispatchMappedError, type MappedErrorSpec } from '../_error';
-
-interface V2McpRouteHost {
-  get(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; query: unknown; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-  post(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; body: unknown; query: unknown; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-  put(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; body: unknown; query: unknown; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-  delete(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; query: unknown; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-}
 
 const serverNameSchema = z.string().min(1);
 
@@ -218,7 +182,7 @@ function sendMappedError(
   dispatchMappedError(reply, requestId, err, V2_MCP_ERROR_SPEC);
 }
 
-export function registerV2McpRoutes(app: V2McpRouteHost, core: Scope): void {
+export function registerV2McpRoutes(app: RouteHost, core: Scope): void {
   const management = (): IMcpManagementService => core.accessor.get(IMcpManagementService);
 
   const listServersRoute = defineRoute(
@@ -236,16 +200,12 @@ export function registerV2McpRoutes(app: V2McpRouteHost, core: Scope): void {
       try {
         const servers = await management().listServers({ cwd: req.query.cwd });
         reply.send(okEnvelope(servers, req.id));
-      } catch (err) {
-        sendMappedError(reply, req.id, err);
+      } catch (error) {
+        sendMappedError(reply, req.id, error);
       }
     },
   );
-  app.get(
-    listServersRoute.path,
-    (listServersRoute.options),
-    listServersRoute.handler as Parameters<V2McpRouteHost['get']>[2],
-  );
+  mountRoute(app, listServersRoute);
 
   const getServerRoute = defineRoute(
     {
@@ -262,16 +222,12 @@ export function registerV2McpRoutes(app: V2McpRouteHost, core: Scope): void {
       try {
         const server = await management().getServer(req.params.name, { cwd: req.query.cwd });
         reply.send(okEnvelope(server, req.id));
-      } catch (err) {
-        sendMappedError(reply, req.id, err);
+      } catch (error) {
+        sendMappedError(reply, req.id, error);
       }
     },
   );
-  app.get(
-    getServerRoute.path,
-    (getServerRoute.options),
-    getServerRoute.handler as Parameters<V2McpRouteHost['get']>[2],
-  );
+  mountRoute(app, getServerRoute);
 
   const addServerRoute = defineRoute(
     {
@@ -289,16 +245,12 @@ export function registerV2McpRoutes(app: V2McpRouteHost, core: Scope): void {
       try {
         const servers = await management().addServer(req.body, { cwd: req.query.cwd });
         reply.send(okEnvelope(servers, req.id));
-      } catch (err) {
-        sendMappedError(reply, req.id, err);
+      } catch (error) {
+        sendMappedError(reply, req.id, error);
       }
     },
   );
-  app.post(
-    addServerRoute.path,
-    (addServerRoute.options),
-    addServerRoute.handler as Parameters<V2McpRouteHost['post']>[2],
-  );
+  mountRoute(app, addServerRoute);
 
   const updateServerRoute = defineRoute(
     {
@@ -320,16 +272,12 @@ export function registerV2McpRoutes(app: V2McpRouteHost, core: Scope): void {
           { cwd: req.query.cwd },
         );
         reply.send(okEnvelope(servers, req.id));
-      } catch (err) {
-        sendMappedError(reply, req.id, err);
+      } catch (error) {
+        sendMappedError(reply, req.id, error);
       }
     },
   );
-  app.put(
-    updateServerRoute.path,
-    (updateServerRoute.options),
-    updateServerRoute.handler as Parameters<V2McpRouteHost['put']>[2],
-  );
+  mountRoute(app, updateServerRoute);
 
   const removeServerRoute = defineRoute(
     {
@@ -347,16 +295,12 @@ export function registerV2McpRoutes(app: V2McpRouteHost, core: Scope): void {
       try {
         const servers = await management().removeServer(req.params.name, { cwd: req.query.cwd });
         reply.send(okEnvelope(servers, req.id));
-      } catch (err) {
-        sendMappedError(reply, req.id, err);
+      } catch (error) {
+        sendMappedError(reply, req.id, error);
       }
     },
   );
-  app.delete(
-    removeServerRoute.path,
-    (removeServerRoute.options),
-    removeServerRoute.handler as Parameters<V2McpRouteHost['delete']>[2],
-  );
+  mountRoute(app, removeServerRoute);
 
   const testServerRoute = defineRoute(
     {
@@ -373,16 +317,12 @@ export function registerV2McpRoutes(app: V2McpRouteHost, core: Scope): void {
       try {
         const result = await management().testServer(req.body);
         reply.send(okEnvelope(result, req.id));
-      } catch (err) {
-        sendMappedError(reply, req.id, err);
+      } catch (error) {
+        sendMappedError(reply, req.id, error);
       }
     },
   );
-  app.post(
-    testServerRoute.path,
-    (testServerRoute.options),
-    testServerRoute.handler as Parameters<V2McpRouteHost['post']>[2],
-  );
+  mountRoute(app, testServerRoute);
 
   const stopServerRoute = defineRoute(
     {
@@ -395,11 +335,10 @@ export function registerV2McpRoutes(app: V2McpRouteHost, core: Scope): void {
     },
     async (req, reply) => {
       try { reply.send(okEnvelope(await management().stopServer(req.body), req.id)); }
-      catch (err) { sendMappedError(reply, req.id, err); }
+      catch (error) { sendMappedError(reply, req.id, error); }
     },
   );
-  app.post(stopServerRoute.path, stopServerRoute.options,
-    stopServerRoute.handler as Parameters<V2McpRouteHost['post']>[2]);
+  mountRoute(app, stopServerRoute);
 
   const inspectServersRoute = defineRoute(
     {
@@ -418,16 +357,12 @@ export function registerV2McpRoutes(app: V2McpRouteHost, core: Scope): void {
           cwd: req.body.cwd,
         });
         reply.send(okEnvelope(inspections, req.id));
-      } catch (err) {
-        sendMappedError(reply, req.id, err);
+      } catch (error) {
+        sendMappedError(reply, req.id, error);
       }
     },
   );
-  app.post(
-    inspectServersRoute.path,
-    (inspectServersRoute.options),
-    inspectServersRoute.handler as Parameters<V2McpRouteHost['post']>[2],
-  );
+  mountRoute(app, inspectServersRoute);
 
   const authStatusesRoute = defineRoute(
     {
@@ -447,16 +382,12 @@ export function registerV2McpRoutes(app: V2McpRouteHost, core: Scope): void {
           verify: req.query.verify === undefined ? undefined : req.query.verify === 'true',
         });
         reply.send(okEnvelope(statuses, req.id));
-      } catch (err) {
-        sendMappedError(reply, req.id, err);
+      } catch (error) {
+        sendMappedError(reply, req.id, error);
       }
     },
   );
-  app.get(
-    authStatusesRoute.path,
-    (authStatusesRoute.options),
-    authStatusesRoute.handler as Parameters<V2McpRouteHost['get']>[2],
-  );
+  mountRoute(app, authStatusesRoute);
 
   const authBeginRoute = defineRoute(
     {
@@ -474,16 +405,12 @@ export function registerV2McpRoutes(app: V2McpRouteHost, core: Scope): void {
       try {
         const result = await management().beginServerAuth(req.body, { cwd: req.query.cwd });
         reply.send(okEnvelope(result, req.id));
-      } catch (err) {
-        sendMappedError(reply, req.id, err);
+      } catch (error) {
+        sendMappedError(reply, req.id, error);
       }
     },
   );
-  app.post(
-    authBeginRoute.path,
-    (authBeginRoute.options),
-    authBeginRoute.handler as Parameters<V2McpRouteHost['post']>[2],
-  );
+  mountRoute(app, authBeginRoute);
 
   const authCompleteRoute = defineRoute(
     {
@@ -497,7 +424,7 @@ export function registerV2McpRoutes(app: V2McpRouteHost, core: Scope): void {
       tags: ['v2-mcp'],
     },
     async (req, reply) => {
-      const { raw } = reply as unknown as { raw: ServerResponse };
+      const { raw } = reply;
       const disconnect = new AbortController();
       const onClose = (): void => {
         if (raw.writableFinished) return;
@@ -507,18 +434,14 @@ export function registerV2McpRoutes(app: V2McpRouteHost, core: Scope): void {
       try {
         await management().completeServerAuth(req.body, { signal: disconnect.signal });
         reply.send(okEnvelope(null, req.id));
-      } catch (err) {
-        sendMappedError(reply, req.id, err);
+      } catch (error) {
+        sendMappedError(reply, req.id, error);
       } finally {
         raw.off('close', onClose);
       }
     },
   );
-  app.post(
-    authCompleteRoute.path,
-    (authCompleteRoute.options),
-    authCompleteRoute.handler as Parameters<V2McpRouteHost['post']>[2],
-  );
+  mountRoute(app, authCompleteRoute);
 
   const authCancelRoute = defineRoute(
     {
@@ -534,16 +457,12 @@ export function registerV2McpRoutes(app: V2McpRouteHost, core: Scope): void {
       try {
         await management().cancelServerAuth(req.body);
         reply.send(okEnvelope(null, req.id));
-      } catch (err) {
-        sendMappedError(reply, req.id, err);
+      } catch (error) {
+        sendMappedError(reply, req.id, error);
       }
     },
   );
-  app.post(
-    authCancelRoute.path,
-    (authCancelRoute.options),
-    authCancelRoute.handler as Parameters<V2McpRouteHost['post']>[2],
-  );
+  mountRoute(app, authCancelRoute);
 
   const authResetRoute = defineRoute(
     {
@@ -561,16 +480,12 @@ export function registerV2McpRoutes(app: V2McpRouteHost, core: Scope): void {
       try {
         await management().resetServerAuth(req.body, { cwd: req.query.cwd }, req.body.expectedCanonicalUrl);
         reply.send(okEnvelope(null, req.id));
-      } catch (err) {
-        sendMappedError(reply, req.id, err);
+      } catch (error) {
+        sendMappedError(reply, req.id, error);
       }
     },
   );
-  app.post(
-    authResetRoute.path,
-    (authResetRoute.options),
-    authResetRoute.handler as Parameters<V2McpRouteHost['post']>[2],
-  );
+  mountRoute(app, authResetRoute);
 
   const storedOAuthRoute = defineRoute(
     {
@@ -584,16 +499,12 @@ export function registerV2McpRoutes(app: V2McpRouteHost, core: Scope): void {
     async (req, reply) => {
       try {
         reply.send(okEnvelope(await management().listStoredOAuthCredentials(), req.id));
-      } catch (err) {
-        sendMappedError(reply, req.id, err);
+      } catch (error) {
+        sendMappedError(reply, req.id, error);
       }
     },
   );
-  app.get(
-    storedOAuthRoute.path,
-    (storedOAuthRoute.options),
-    storedOAuthRoute.handler as Parameters<V2McpRouteHost['get']>[2],
-  );
+  mountRoute(app, storedOAuthRoute);
 
   const revealStoredOAuthRoute = defineRoute(
     {
@@ -608,16 +519,12 @@ export function registerV2McpRoutes(app: V2McpRouteHost, core: Scope): void {
     async (req, reply) => {
       try {
         reply.send(okEnvelope(await management().revealStoredOAuthCredential(req.body), req.id));
-      } catch (err) {
-        sendMappedError(reply, req.id, err);
+      } catch (error) {
+        sendMappedError(reply, req.id, error);
       }
     },
   );
-  app.post(
-    revealStoredOAuthRoute.path,
-    (revealStoredOAuthRoute.options),
-    revealStoredOAuthRoute.handler as Parameters<V2McpRouteHost['post']>[2],
-  );
+  mountRoute(app, revealStoredOAuthRoute);
 
   const revokeStoredOAuthRoute = defineRoute(
     {
@@ -633,14 +540,10 @@ export function registerV2McpRoutes(app: V2McpRouteHost, core: Scope): void {
       try {
         await management().revokeStoredOAuthCredential(req.body);
         reply.send(okEnvelope(null, req.id));
-      } catch (err) {
-        sendMappedError(reply, req.id, err);
+      } catch (error) {
+        sendMappedError(reply, req.id, error);
       }
     },
   );
-  app.post(
-    revokeStoredOAuthRoute.path,
-    (revokeStoredOAuthRoute.options),
-    revokeStoredOAuthRoute.handler as Parameters<V2McpRouteHost['post']>[2],
-  );
+  mountRoute(app, revokeStoredOAuthRoute);
 }

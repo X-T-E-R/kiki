@@ -1,9 +1,10 @@
-interface ReplyCloseSource {
+/** Minimal reply surface needed to observe client disconnects via `reply.raw`. */
+export interface ReplyCloseSource {
   readonly raw: {
     readonly writableFinished: boolean;
     readonly destroyed?: boolean;
-    once(event: 'close', listener: () => void): void;
-    off(event: 'close', listener: () => void): void;
+    once(event: 'close', listener: () => void): unknown;
+    off(event: 'close', listener: () => void): unknown;
   };
 }
 

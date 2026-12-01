@@ -22,6 +22,7 @@ import { z } from 'zod';
 
 import { errEnvelope, okEnvelope } from '../envelope';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { withReplyCloseSignal } from '../procedures/requestSignal';
 import {
   listPluginGuiSlotsResponseSchema,
@@ -74,38 +75,6 @@ export function resolvePluginExtensionBrokerPort(
   } catch {
     return undefined;
   }
-}
-
-interface PluginBrokerRouteHost {
-  get(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown>; bodyLimit?: number },
-    handler: (...args: never[]) => unknown,
-  ): unknown;
-  post(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown>; bodyLimit?: number },
-    handler: (...args: never[]) => unknown,
-  ): unknown;
-  put(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown>; bodyLimit?: number },
-    handler: (...args: never[]) => unknown,
-  ): unknown;
-  delete(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown>; bodyLimit?: number },
-    handler: (...args: never[]) => unknown,
-  ): unknown;
-}
-
-interface BrokerFastifyRequest {
-  readonly id: string;
-  readonly raw?: { readonly url?: string };
-  readonly params: { readonly pluginId: string; readonly '*': string };
-  readonly query?: Record<string, unknown>;
-  readonly headers: Record<string, unknown>;
-  readonly body?: unknown;
 }
 
 function readHeaderValue(headers: Record<string, unknown>, name: string): string | undefined {
@@ -281,7 +250,7 @@ async function filterAllowedGuiSlots(
 }
 
 /** Registers `GET /api/plugins/gui-slots` and `/api/plugins/:pluginId/routes/*` on the v1 `/api` router. */
-export function registerPluginBrokerRoutes(app: PluginBrokerRouteHost, core: Scope): void {
+export function registerPluginBrokerRoutes(app: RouteHost, core: Scope): void {
   const guiSlotsRoute = defineRoute(
     {
       method: 'GET',
@@ -321,7 +290,7 @@ export function registerPluginBrokerRoutes(app: PluginBrokerRouteHost, core: Sco
       }
     },
   );
-  app.get(guiSlotsRoute.path, guiSlotsRoute.options, guiSlotsRoute.handler as never);
+  mountRoute(app, guiSlotsRoute);
 
   const methods = ['GET', 'POST', 'PUT', 'DELETE'] as const;
   for (const method of methods) {
@@ -349,8 +318,7 @@ export function registerPluginBrokerRoutes(app: PluginBrokerRouteHost, core: Sco
         tags: ['plugins'],
         operationId: `invokePluginRoute${method[0]}${method.slice(1).toLowerCase()}`,
       },
-      async (rawReq, reply) => {
-        const req = rawReq as unknown as BrokerFastifyRequest;
+      async (req, reply) => {
         const { pluginId } = req.params;
         if (!PLUGIN_ID_PATTERN.test(pluginId)) {
           reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, 'invalid pluginId', req.id));
@@ -453,10 +421,9 @@ export function registerPluginBrokerRoutes(app: PluginBrokerRouteHost, core: Sco
           return;
         }
 
-        const connection = reply as unknown as Parameters<typeof withReplyCloseSignal>[0];
         try {
           const result = await withReplyCloseSignal(
-            connection,
+            reply,
             async (signal) => {
               const currentPort = resolvePluginExtensionBrokerPort(core);
               if (currentPort !== port) return undefined;
@@ -480,9 +447,9 @@ export function registerPluginBrokerRoutes(app: PluginBrokerRouteHost, core: Sco
               };
               return port.invokeHttpRoute(handlerCtx);
             },
-            rawReq,
+            req,
           );
-          if (connection.raw?.destroyed === true) return;
+          if (reply.raw.destroyed === true) return;
           if (result === undefined) {
             reply.send(errEnvelope(ErrorCode.PLUGIN_NOT_FOUND, `plugin route not found: ${pluginId} ${method} ${normalized.subpath}`, req.id));
             return;
@@ -500,7 +467,7 @@ export function registerPluginBrokerRoutes(app: PluginBrokerRouteHost, core: Sco
             ),
           );
         } catch (error) {
-          if (connection.raw?.destroyed === true) return;
+          if (reply.raw.destroyed === true) return;
           reply.send(
             errEnvelope(
               ErrorCode.INTERNAL_ERROR,
@@ -512,10 +479,6 @@ export function registerPluginBrokerRoutes(app: PluginBrokerRouteHost, core: Sco
       },
     );
 
-    const optionsWithLimit = { ...route.options, bodyLimit: MAX_ALLOWED_BODY_BYTES };
-    if (method === 'GET') app.get(route.path, optionsWithLimit, route.handler as never);
-    else if (method === 'POST') app.post(route.path, optionsWithLimit, route.handler as never);
-    else if (method === 'PUT') app.put(route.path, optionsWithLimit, route.handler as never);
-    else app.delete(route.path, optionsWithLimit, route.handler as never);
+    mountRoute(app, route, { bodyLimit: MAX_ALLOWED_BODY_BYTES });
   }
 }

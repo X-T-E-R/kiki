@@ -12,15 +12,8 @@ import {
 import { errEnvelope, okEnvelope } from '../envelope';
 import { requestLog } from '../lib/requestLog';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import type { NotificationService } from '../services/notifications/notificationService';
-
-interface SecretsRouteHost {
-  post(
-    path: string,
-    options: { schema?: Record<string, unknown> },
-    handler: (req: { id: string; body: unknown }, reply: { send(payload: unknown): void }) => Promise<void> | void,
-  ): unknown;
-}
 
 /** Environment fallback the Jev reviewer reads when no key is saved in Kiki. */
 export const REVIEWER_API_KEY_ENV = 'TYPESAFE_API_KEY';
@@ -34,7 +27,7 @@ class SecretNotFound extends Error {}
  * kind. Bulk reads, events and logs keep returning redacted projections.
  * OAuth tokens are sign-in state and are not addressable here.
  */
-export function registerSecretsRoutes(app: SecretsRouteHost, core: Scope, notifications: NotificationService): void {
+export function registerSecretsRoutes(app: RouteHost, core: Scope, notifications: NotificationService): void {
   const revealRoute = defineRoute({
     method: 'POST',
     path: '/secrets:reveal',
@@ -53,7 +46,7 @@ export function registerSecretsRoutes(app: SecretsRouteHost, core: Scope, notifi
         error instanceof SecretNotFound ? error.message : 'Secret could not be read; reload the settings and retry.', req.id));
     }
   });
-  app.post(revealRoute.path, revealRoute.options, revealRoute.handler as Parameters<SecretsRouteHost['post']>[2]);
+  mountRoute(app, revealRoute);
 }
 
 async function revealSecret(core: Scope, ref: SecretRef, notifications: NotificationService): Promise<RevealedSecret> {

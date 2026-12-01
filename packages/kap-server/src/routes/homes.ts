@@ -12,6 +12,7 @@ import { z } from 'zod';
 import { errEnvelope, okEnvelope } from '../envelope';
 import { listLiveServerInstances } from '../instanceRegistry';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import {
   ErrorCode,
   attachSpaceRequestSchema,
@@ -31,12 +32,6 @@ import { parseActionSuffix } from './action-suffix';
 import { registerSpacePreferenceRoutes } from './spacePreferences';
 
 type SpaceRecord = z.infer<typeof spaceRecordSchema>;
-interface HomesRouteHost {
-  get(path: string, options: { schema?: Record<string, unknown> }, handler: (req: { id: string }, reply: { send(payload: unknown): void }) => Promise<void>): unknown;
-  post(path: string, options: { schema?: Record<string, unknown> }, handler: (req: { id: string; body: unknown }, reply: { send(payload: unknown): void }) => Promise<void>): unknown;
-  patch(path: string, options: { schema?: Record<string, unknown> }, handler: (req: { id: string; params: unknown; body: unknown }, reply: { send(payload: unknown): void }) => Promise<void>): unknown;
-  delete(path: string, options: { schema?: Record<string, unknown> }, handler: (req: { id: string; params: unknown }, reply: { send(payload: unknown): void }) => Promise<void>): unknown;
-}
 
 function samePath(a: string, b: string): boolean {
   const left = normalize(resolve(a));
@@ -181,7 +176,7 @@ async function copySavedSsh(
   return copied;
 }
 
-export function registerHomesRoutes(app: HomesRouteHost, scope: Scope, credentialFactory: SshCredentialFactory = defaultCredentialFactory): void {
+export function registerHomesRoutes(app: RouteHost, scope: Scope, credentialFactory: SshCredentialFactory = defaultCredentialFactory): void {
   let writes: Promise<void> = Promise.resolve();
   function serialized<T>(work: () => Promise<T>): Promise<T> {
     const task = writes.then(work);
@@ -189,7 +184,7 @@ export function registerHomesRoutes(app: HomesRouteHost, scope: Scope, credentia
     return task;
   }
   const main = scope.accessor.get(IBootstrapService).baseHomeDir ?? scope.accessor.get(IBootstrapService).homeDir;
-  const preferences = registerSpacePreferenceRoutes(app as unknown as Parameters<typeof registerSpacePreferenceRoutes>[0], scope);
+  const preferences = registerSpacePreferenceRoutes(app, scope);
   const list = defineRoute({
     method: 'GET', path: '/homes', success: { data: spacesResponseSchema },
     errors: { [ErrorCode.VALIDATION_FAILED]: {} },
@@ -202,7 +197,7 @@ export function registerHomesRoutes(app: HomesRouteHost, scope: Scope, credentia
       reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, `Cannot read spaces: ${String(error)}`, req.id));
     }
   });
-  app.get(list.path, list.options, list.handler as Parameters<HomesRouteHost['get']>[2]);
+  mountRoute(app, list);
 
   const presets = defineRoute({
     method: 'GET', path: '/homes/presets', success: { data: spacePresetsResponseSchema },
@@ -210,7 +205,7 @@ export function registerHomesRoutes(app: HomesRouteHost, scope: Scope, credentia
   }, async (req, reply) => {
     reply.send(okEnvelope({ items: listSpacePresets() }, req.id));
   });
-  app.get(presets.path, presets.options, presets.handler as Parameters<HomesRouteHost['get']>[2]);
+  mountRoute(app, presets);
 
   const inspect = defineRoute({
     method: 'POST', path: '/homes::inspect', body: attachSpaceRequestSchema,
@@ -233,7 +228,7 @@ export function registerHomesRoutes(app: HomesRouteHost, scope: Scope, credentia
       reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, `Cannot inspect space location: ${String(error)}`, req.id));
     }
   });
-  app.post(inspect.path, inspect.options, inspect.handler as Parameters<HomesRouteHost['post']>[2]);
+  mountRoute(app, inspect);
 
   const create = defineRoute({
     method: 'POST', path: '/homes', body: createSpaceRequestSchema,
@@ -286,7 +281,7 @@ export function registerHomesRoutes(app: HomesRouteHost, scope: Scope, credentia
       reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, `Cannot create space: ${String(error)}`, req.id));
     }
   });
-  app.post(create.path, create.options, create.handler as Parameters<HomesRouteHost['post']>[2]);
+  mountRoute(app, create);
 
   const attach = defineRoute({
     method: 'POST', path: '/homes:attach', body: attachSpaceRequestSchema,
@@ -308,7 +303,7 @@ export function registerHomesRoutes(app: HomesRouteHost, scope: Scope, credentia
       reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, `Cannot attach space: ${String(error)}`, req.id));
     }
   });
-  app.post(attach.path, attach.options, attach.handler as Parameters<HomesRouteHost['post']>[2]);
+  mountRoute(app, attach);
 
   const candidates = defineRoute({
     method: 'GET', path: '/homes/{id}/ssh-copy-candidates', params: spaceIdParamsSchema,
@@ -326,7 +321,7 @@ export function registerHomesRoutes(app: HomesRouteHost, scope: Scope, credentia
       reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, `Cannot list SSH copy candidates: ${String(error)}`, req.id));
     }
   });
-  app.get(candidates.path, candidates.options, candidates.handler as Parameters<HomesRouteHost['get']>[2]);
+  mountRoute(app, candidates);
 
   const update = defineRoute({
     method: 'PATCH', path: '/homes/{id}', params: spaceIdParamsSchema,
@@ -382,7 +377,7 @@ export function registerHomesRoutes(app: HomesRouteHost, scope: Scope, credentia
       reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, `Cannot update space: ${String(error)}`, req.id));
     }
   });
-  app.patch(update.path, update.options, update.handler as Parameters<HomesRouteHost['patch']>[2]);
+  mountRoute(app, update);
 
   const erase = defineRoute({
     method: 'POST', path: '/homes/{tail}', params: deleteSpaceParamsSchema,
@@ -423,7 +418,7 @@ export function registerHomesRoutes(app: HomesRouteHost, scope: Scope, credentia
       reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, `Cannot delete space: ${String(error)}`, req.id));
     }
   });
-  app.post(erase.path, erase.options, erase.handler as Parameters<HomesRouteHost['post']>[2]);
+  mountRoute(app, erase);
 
   const remove = defineRoute({
     method: 'DELETE', path: '/homes/{id}', params: spaceIdParamsSchema,
@@ -444,5 +439,5 @@ export function registerHomesRoutes(app: HomesRouteHost, scope: Scope, credentia
       reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, `Cannot remove space: ${String(error)}`, req.id));
     }
   });
-  app.delete(remove.path, remove.options, remove.handler as Parameters<HomesRouteHost['delete']>[2]);
+  mountRoute(app, remove);
 }

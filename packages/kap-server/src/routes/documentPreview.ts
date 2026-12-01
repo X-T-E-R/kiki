@@ -2,7 +2,7 @@ import { constants } from 'node:fs';
 import { access, readdir, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import type { FastifyRequest } from 'fastify';
+import type { FastifyReply } from 'fastify';
 
 import {
   Error2,
@@ -41,6 +41,7 @@ import { isLoopbackPreviewClient } from '../lib/previewLocalClient';
 import { acquireSessionOperation } from '../lib/sessionOperationLease';
 import { authenticatedAuthorization } from '../middleware/auth';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { peerAudience } from '../services/connections/audience';
 import { withReplyCloseSignal } from '../procedures/requestSignal';
 import {
@@ -59,42 +60,6 @@ import {
   type OfficePreviewResult,
 } from '../services/documentPreview/documentPreviewService';
 
-interface DocumentPreviewRouteHost {
-  post(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (...args: never[]) => unknown,
-  ): unknown;
-  get(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (...args: never[]) => unknown,
-  ): unknown;
-}
-
-interface PreviewReply {
-  readonly raw: {
-    readonly writableFinished?: boolean;
-    once(event: 'close', listener: () => void): unknown;
-    off(event: 'close', listener: () => void): unknown;
-  };
-  type(mime: string): PreviewReply;
-  header(name: string, value: string | number): PreviewReply;
-  code(status: number): PreviewReply;
-  send(payload: unknown): unknown;
-}
-
-interface PreviewRequest {
-  readonly id: string;
-  readonly params: { readonly session_id: string; readonly asset_id?: string };
-  readonly body: DocumentPreviewRequest;
-}
-
-interface AssetRequest {
-  readonly id: string;
-  readonly params: { readonly session_id: string; readonly asset_id: string };
-}
-
 interface OpenedPreviewFile {
   readonly sessionExists: boolean;
   readonly file?: DocumentPreviewFile;
@@ -104,7 +69,7 @@ interface OpenedPreviewFile {
 const MAX_OFFICE_PNG_BYTES = 8 * 1024 * 1024;
 const PNG_MAGIC = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
-export function registerDocumentPreviewRoutes(app: DocumentPreviewRouteHost, core: Scope, allowExternalHostPaths = true, transcriptService?: TranscriptService): void {
+export function registerDocumentPreviewRoutes(app: RouteHost, core: Scope, allowExternalHostPaths = true, transcriptService?: TranscriptService): void {
   let pluginHost: IPluginHostService | undefined;
   try {
     pluginHost = core.accessor.get(IPluginHostService);
@@ -147,44 +112,41 @@ export function registerDocumentPreviewRoutes(app: DocumentPreviewRouteHost, cor
       operationId: 'documentPreview',
     },
     async (req, reply) => {
-      const typedReq = req as unknown as PreviewRequest;
-      const typedReply = reply as unknown as PreviewReply;
-      const request = req as unknown as FastifyRequest;
-      const allowHostPath = allowExternalHostPaths && isLoopbackPreviewClient(request) &&
-        authenticatedAuthorization(request) !== undefined && peerAudience(request) === undefined;
+      const allowHostPath = allowExternalHostPaths && isLoopbackPreviewClient(req) &&
+        authenticatedAuthorization(req) !== undefined && peerAudience(req) === undefined;
       let opened: OpenedPreviewFile | undefined;
       try {
-        opened = await openPreviewFile(core, typedReq.params.session_id, typedReq.body, allowHostPath, transcriptService);
+        opened = await openPreviewFile(core, req.params.session_id, req.body, allowHostPath, transcriptService);
         if (!opened.sessionExists) {
-          typedReply.code(404).send(errEnvelope(ErrorCode.SESSION_NOT_FOUND, 'session not found', typedReq.id));
+          reply.code(404).send(errEnvelope(ErrorCode.SESSION_NOT_FOUND, 'session not found', req.id));
           return;
         }
         const file = opened.file;
         if (file === undefined) {
-          typedReply.code(404).send(errEnvelope(ErrorCode.FILE_NOT_FOUND, 'file not found', typedReq.id));
+          reply.code(404).send(errEnvelope(ErrorCode.FILE_NOT_FOUND, 'file not found', req.id));
           return;
         }
-        const result = await withReplyCloseSignal(typedReply as unknown as Parameters<typeof withReplyCloseSignal>[0], (signal) => service.preview(
-          typedReq.params.session_id,
+        const result = await withReplyCloseSignal(reply, (signal) => service.preview(
+          req.params.session_id,
           file,
           {
-            page: typedReq.body.page,
-            sheet: typedReq.body.sheet,
-            range: typedReq.body.range,
-            offset: typedReq.body.offset,
-            maxBytes: typedReq.body.max_bytes,
+            page: req.body.page,
+            sheet: req.body.sheet,
+            range: req.body.range,
+            offset: req.body.offset,
+            maxBytes: req.body.max_bytes,
           },
           signal,
         ));
-        typedReply.send(okEnvelope(toWireResponse(result, typedReq.params.session_id), typedReq.id));
+        reply.send(okEnvelope(toWireResponse(result, req.params.session_id), req.id));
       } catch (error) {
-        sendPreviewError(typedReply, typedReq.id, opened?.file, error);
+        sendPreviewError(reply, req.id, opened?.file, error);
       } finally {
         await opened?.dispose();
       }
     },
   );
-  app.post(previewRoute.path, previewRoute.options, previewRoute.handler);
+  mountRoute(app, previewRoute);
 
   const assetRoute = defineRoute(
     {
@@ -198,14 +160,12 @@ export function registerDocumentPreviewRoutes(app: DocumentPreviewRouteHost, cor
       operationId: 'documentPreviewAsset',
     },
     async (req, reply) => {
-      const typedReq = req as unknown as AssetRequest;
-      const typedReply = reply as unknown as PreviewReply;
-      const asset = service.readAsset(typedReq.params.session_id, typedReq.params.asset_id);
+      const asset = service.readAsset(req.params.session_id, req.params.asset_id);
       if (asset === undefined) {
-        typedReply.code(404).send(errEnvelope(ErrorCode.FILE_NOT_FOUND, 'preview asset not found or expired', typedReq.id));
+        reply.code(404).send(errEnvelope(ErrorCode.FILE_NOT_FOUND, 'preview asset not found or expired', req.id));
         return;
       }
-      typedReply
+      reply
         .type(asset.mime)
         .header('content-length', asset.bytes.byteLength)
         .header('cache-control', 'private, max-age=600, immutable')
@@ -213,7 +173,7 @@ export function registerDocumentPreviewRoutes(app: DocumentPreviewRouteHost, cor
         .send(Buffer.from(asset.bytes));
     },
   );
-  app.get(assetRoute.path, assetRoute.options, assetRoute.handler);
+  mountRoute(app, assetRoute);
 }
 
 async function officePluginState(core: Scope): Promise<'not-installed' | 'disabled' | 'enabled'> {
@@ -358,7 +318,7 @@ function sheetRange(sheet: string | undefined, range: string | undefined): strin
 }
 
 function clip(value: string): string {
-  const text = value.replace(/\s+/gu, ' ').trim();
+  const text = value.replaceAll(/\s+/gu, ' ').trim();
   return text.length > 0 ? text.slice(0, 400) : 'The document page could not be rendered.';
 }
 
@@ -424,7 +384,7 @@ export function toWireResponse(value: DocumentPreviewEngineResponse, sessionId: 
   };
 }
 
-function sendPreviewError(reply: PreviewReply, requestId: string, file: DocumentPreviewFile | undefined, error: unknown): void {
+function sendPreviewError(reply: FastifyReply, requestId: string, file: DocumentPreviewFile | undefined, error: unknown): void {
   if (error instanceof DocumentPreviewDependencyError && file !== undefined) {
     reply.send(okEnvelope(toWireResponse({
       kind: 'missing_dependency', dependency: error.dependency,

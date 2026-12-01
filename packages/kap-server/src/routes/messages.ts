@@ -36,6 +36,7 @@ import { publishedInlineMediaReader } from '../services/publishedMedia';
 import { acquireSessionOperation, type SessionOperationLease } from '../lib/sessionOperationLease';
 import { withReplyCloseSignal } from '../procedures/requestSignal';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { parseActionSuffix } from './action-suffix';
 import {
   editAndResendMessage,
@@ -51,25 +52,6 @@ import {
   MessageNotFoundError,
   SessionNotFoundError,
 } from '../services/messages/messageHistory';
-
-interface MessageRouteHost {
-  get(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> } | undefined,
-    handler: (
-      req: { id: string; query: unknown; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-  post(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown>; bodyLimit?: number } | undefined,
-    handler: (
-      req: { id: string; body: unknown; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-}
 
 export interface MessageRouteDeps {
   readonly core: Scope;
@@ -107,7 +89,7 @@ const messageIdParamSchema = z.object({
 
 const detailsSchema = z.array(z.object({ path: z.string(), message: z.string() }));
 
-export function registerMessagesRoutes(app: MessageRouteHost, deps: MessageRouteDeps): void {
+export function registerMessagesRoutes(app: RouteHost, deps: MessageRouteDeps): void {
   const { core } = deps;
   const listRoute = defineRoute(
     {
@@ -123,23 +105,19 @@ export function registerMessagesRoutes(app: MessageRouteHost, deps: MessageRoute
       description: 'List messages for a session',
       tags: ['messages'],
     },
-    async (req, reply) => withReplyCloseSignal(reply as unknown as Parameters<typeof withReplyCloseSignal>[0], async (signal) => {
+    async (req, reply) => withReplyCloseSignal(reply, async (signal) => {
       try {
         const { session_id } = req.params;
         const page = await listMessages(core, session_id, req.query, signal);
         if (signal.aborted) return;
         reply.send(okEnvelope(page, req.id));
-      } catch (err) {
+      } catch (error) {
         if (signal.aborted) return;
-        sendMappedError(reply, req, err);
+        sendMappedError(reply, req, error);
       }
     }, req),
   );
-  app.get(
-    listRoute.path,
-    listRoute.options,
-    listRoute.handler as Parameters<MessageRouteHost['get']>[2],
-  );
+  mountRoute(app, listRoute);
 
   const getRoute = defineRoute(
     {
@@ -155,23 +133,19 @@ export function registerMessagesRoutes(app: MessageRouteHost, deps: MessageRoute
       description: 'Get a message by ID',
       tags: ['messages'],
     },
-    async (req, reply) => withReplyCloseSignal(reply as unknown as Parameters<typeof withReplyCloseSignal>[0], async (signal) => {
+    async (req, reply) => withReplyCloseSignal(reply, async (signal) => {
       try {
         const { session_id, message_id } = req.params;
         const message = await getMessage(core, session_id, message_id, signal);
         if (signal.aborted) return;
         reply.send(okEnvelope(message, req.id));
-      } catch (err) {
+      } catch (error) {
         if (signal.aborted) return;
-        sendMappedError(reply, req, err);
+        sendMappedError(reply, req, error);
       }
     }, req),
   );
-  app.get(
-    getRoute.path,
-    getRoute.options,
-    getRoute.handler as Parameters<MessageRouteHost['get']>[2],
-  );
+  mountRoute(app, getRoute);
 
   const actionRoute = defineRoute(
     {
@@ -228,7 +202,7 @@ export function registerMessagesRoutes(app: MessageRouteHost, deps: MessageRoute
           const sessionMedia = session.accessor.get(ISessionMediaStore);
           const files = sessionPromptFiles(core.accessor.get(IFileService), sessionMedia);
           await assertPromptFileRefs(body.content, files);
-          const editedContent = await withReplyCloseSignal(reply as unknown as Parameters<typeof withReplyCloseSignal>[0], (signal) => resolvePromptSessionMediaRefs(
+          const editedContent = await withReplyCloseSignal(reply, (signal) => resolvePromptSessionMediaRefs(
             body.content,
             sessionMedia,
             publishedInlineMediaReader(core, deps.transcriptService, session_id, signal),
@@ -279,19 +253,15 @@ export function registerMessagesRoutes(app: MessageRouteHost, deps: MessageRoute
           () => regenerateMessage(deps, session, agent, parsed.id, body),
         );
         reply.send(okEnvelope(projectPromptHandle(handle), req.id));
-      } catch (err) {
+      } catch (error) {
         if (!enqueued) await preparedMedia?.discard();
-        sendMappedError(reply, req, err);
+        sendMappedError(reply, req, error);
       } finally {
         await lease?.dispose();
       }
     },
   );
-  app.post(
-    actionRoute.path,
-    { ...actionRoute.options, bodyLimit: PROMPT_BODY_LIMIT_BYTES },
-    actionRoute.handler as Parameters<MessageRouteHost['post']>[2],
-  );
+  mountRoute(app, actionRoute, { bodyLimit: PROMPT_BODY_LIMIT_BYTES });
 }
 
 const MESSAGES_ERROR_SPEC: MappedErrorSpec = {

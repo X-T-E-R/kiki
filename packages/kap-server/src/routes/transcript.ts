@@ -26,6 +26,7 @@ import { z } from 'zod';
 import { errEnvelope, okEnvelope } from '../envelope';
 import { ErrorCode } from '@kiki/protocol';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { withReplyCloseSignal } from '../procedures/requestSignal';
 import { CanonicalEntityPreparingError } from '../services/history/historyCanonicalReader';
 import { projectTurnPlans, type PlanInfo } from '../services/transcript/planProjection';
@@ -39,27 +40,6 @@ import {
   readSessionViewTranscriptPage,
   TranscriptDetailCursorError,
 } from '../transport/klient/sessionViewReads';
-
-interface TranscriptRouteHost {
-  get(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> } | undefined,
-    handler: (
-      req: { id: string; query: unknown; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-}
-
-type ReplyCloseSource = Parameters<typeof withReplyCloseSignal>[0];
-
-interface RouteReply {
-  send(payload: unknown): unknown;
-}
-
-function replySignalSource(reply: RouteReply): ReplyCloseSource {
-  return reply as unknown as ReplyCloseSource;
-}
 
 const sessionIdParamSchema = z.object({
   session_id: z.string().min(1),
@@ -142,7 +122,7 @@ export interface TranscriptRouteDeps {
   readonly transcriptService: TranscriptService;
 }
 
-export function registerTranscriptRoutes(app: TranscriptRouteHost, deps: TranscriptRouteDeps): void {
+export function registerTranscriptRoutes(app: RouteHost, deps: TranscriptRouteDeps): void {
   const { transcriptService } = deps;
 
   const route = defineRoute(
@@ -170,7 +150,7 @@ export function registerTranscriptRoutes(app: TranscriptRouteHost, deps: Transcr
       }
       let data;
       try {
-        data = await withReplyCloseSignal(replySignalSource(reply), (signal) =>
+        data = await withReplyCloseSignal(reply, (signal) =>
           readSessionViewTranscriptPage(transcriptService, session_id, {
             agentId: query.agent_id, beforeTurn: query.before_turn, beforeItem: query.before_item,
             afterTurn: query.after_turn, afterItem: query.after_item, pageSize: query.page_size, signal,
@@ -192,7 +172,7 @@ export function registerTranscriptRoutes(app: TranscriptRouteHost, deps: Transcr
       reply.send(okEnvelope({ ...data, transcript_coverage_version: TRANSCRIPT_COVERAGE_VERSION }, req.id));
     },
   );
-  app.get(route.path, route.options, route.handler as Parameters<TranscriptRouteHost['get']>[2]);
+  mountRoute(app, route);
 
   const detailListRoute = defineRoute(
     {
@@ -214,7 +194,7 @@ export function registerTranscriptRoutes(app: TranscriptRouteHost, deps: Transcr
       const query = req.query;
       let data;
       try {
-        data = await withReplyCloseSignal(replySignalSource(reply), (signal) =>
+        data = await withReplyCloseSignal(reply, (signal) =>
           readSessionViewTranscriptDetails(transcriptService, session_id, {
             agentId: query.agent_id,
             kind: query.kind,
@@ -239,7 +219,7 @@ export function registerTranscriptRoutes(app: TranscriptRouteHost, deps: Transcr
       reply.send(okEnvelope(data, req.id));
     },
   );
-  app.get(detailListRoute.path, detailListRoute.options, detailListRoute.handler as Parameters<TranscriptRouteHost['get']>[2]);
+  mountRoute(app, detailListRoute);
 
   const detailRoute = defineRoute(
     {
@@ -259,7 +239,7 @@ export function registerTranscriptRoutes(app: TranscriptRouteHost, deps: Transcr
     async (req, reply) => {
       const { session_id } = req.params;
       const query = req.query;
-      const data = await withReplyCloseSignal(replySignalSource(reply), (signal) =>
+      const data = await withReplyCloseSignal(reply, (signal) =>
         readSessionViewTranscriptDetail(transcriptService, session_id, {
           agentId: query.agent_id,
           kind: query.kind,
@@ -275,7 +255,7 @@ export function registerTranscriptRoutes(app: TranscriptRouteHost, deps: Transcr
       reply.send(okEnvelope(data, req.id));
     },
   );
-  app.get(detailRoute.path, detailRoute.options, detailRoute.handler as Parameters<TranscriptRouteHost['get']>[2]);
+  mountRoute(app, detailRoute);
 
   const opsRoute = defineRoute(
     {
@@ -311,7 +291,7 @@ export function registerTranscriptRoutes(app: TranscriptRouteHost, deps: Transcr
       reply.send(okEnvelope({ ...data, transcript_coverage_version: TRANSCRIPT_COVERAGE_VERSION }, req.id));
     },
   );
-  app.get(opsRoute.path, opsRoute.options, opsRoute.handler as Parameters<TranscriptRouteHost['get']>[2]);
+  mountRoute(app, opsRoute);
 
   const userMessagesRoute = defineRoute(
     {
@@ -337,7 +317,7 @@ export function registerTranscriptRoutes(app: TranscriptRouteHost, deps: Transcr
       try {
         page = live
           ? await readUserMessageAgents(transcriptService, session_id, agent_id, cursor, undefined)
-          : await withReplyCloseSignal(replySignalSource(reply), (signal) => readUserMessageAgents(transcriptService, session_id, agent_id, cursor, signal));
+          : await withReplyCloseSignal(reply, (signal) => readUserMessageAgents(transcriptService, session_id, agent_id, cursor, signal));
       } catch (error) {
         if (error instanceof CanonicalEntityPreparingError) {
           reply.send({ code: 40923, msg: error.message, data: null, request_id: req.id });
@@ -354,11 +334,7 @@ export function registerTranscriptRoutes(app: TranscriptRouteHost, deps: Transcr
       reply.send(okEnvelope(page, req.id));
     },
   );
-  app.get(
-    userMessagesRoute.path,
-    userMessagesRoute.options,
-    userMessagesRoute.handler as Parameters<TranscriptRouteHost['get']>[2],
-  );
+  mountRoute(app, userMessagesRoute);
 
   const planRoute = defineRoute(
     {
@@ -390,7 +366,7 @@ export function registerTranscriptRoutes(app: TranscriptRouteHost, deps: Transcr
       try {
         result = transcriptService.forSessionLive(session_id) !== undefined
           ? await read()
-          : await withReplyCloseSignal(replySignalSource(reply), read);
+          : await withReplyCloseSignal(reply, read);
       } catch (error) {
         if (error instanceof CanonicalEntityPreparingError) {
           reply.send({ code: 40923, msg: error.message, data: null, request_id: req.id });
@@ -411,7 +387,7 @@ export function registerTranscriptRoutes(app: TranscriptRouteHost, deps: Transcr
       reply.send(okEnvelope({ agent_id, plans: result.plans, ...result.page }, req.id));
     },
   );
-  app.get(planRoute.path, planRoute.options, planRoute.handler as Parameters<TranscriptRouteHost['get']>[2]);
+  mountRoute(app, planRoute);
 }
 
 const LIST_PAGE_BYTES = 64 * 1024;

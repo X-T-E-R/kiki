@@ -30,6 +30,7 @@ import { errEnvelope, okEnvelope } from '../envelope';
 import { requestLog } from '../lib/requestLog';
 import { withSessionOperation } from '../lib/sessionOperationLease';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import {
   ErrorCode,
   cronTaskActionQuerySchema,
@@ -49,22 +50,6 @@ import { parseActionSuffix } from './action-suffix';
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const STALE_THRESHOLD_MS = 7 * MS_PER_DAY;
 const PROMPT_PREVIEW_BYTES = 200;
-
-type CronRouteRegistration = (
-  path: string,
-  options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-  handler: (
-    req: { id: string; params: unknown; query: unknown; body: unknown },
-    reply: { send(payload: unknown): unknown },
-  ) => Promise<void> | void,
-) => unknown;
-
-interface CronRouteHost {
-  get: CronRouteRegistration;
-  post: CronRouteRegistration;
-  patch: CronRouteRegistration;
-  delete: CronRouteRegistration;
-}
 
 interface LocatedCronTask {
   readonly workspaceId: string;
@@ -103,7 +88,7 @@ const actionParamsSchema = z.object({ tail: z.string().min(1) });
 const taskParamsSchema = z.object({ task_id: z.string().min(1) });
 const detailsSchema = z.array(z.object({ path: z.string(), message: z.string() }));
 
-export function registerCronRoutes(app: CronRouteHost, core: Scope): void {
+export function registerCronRoutes(app: RouteHost, core: Scope): void {
   const scriptRoute = defineRoute({
     method: 'GET', path: '/cron/scripts', querystring: cronScriptPreviewQuerySchema,
     success: { data: cronScriptPreviewResponseSchema },
@@ -118,7 +103,7 @@ export function registerCronRoutes(app: CronRouteHost, core: Scope): void {
     const execution = await lookupCronScript(core, req.query.script, req.query.session_id);
     reply.send(okEnvelope({ execution: execution ?? null }, req.id));
   });
-  app.get(scriptRoute.path, scriptRoute.options, scriptRoute.handler as Parameters<CronRouteHost['get']>[2]);
+  mountRoute(app, scriptRoute);
 
   const listRoute = defineRoute(
     {
@@ -150,7 +135,7 @@ export function registerCronRoutes(app: CronRouteHost, core: Scope): void {
       }, req.id));
     },
   );
-  app.get(listRoute.path, listRoute.options, listRoute.handler as Parameters<CronRouteHost['get']>[2]);
+  mountRoute(app, listRoute);
 
   const detailRoute = defineRoute(
     {
@@ -169,7 +154,7 @@ export function registerCronRoutes(app: CronRouteHost, core: Scope): void {
       reply.send(okEnvelope({ task: toWireDetail(resolved.task, await presentationContext(core)) }, req.id));
     },
   );
-  app.get(detailRoute.path, detailRoute.options, detailRoute.handler as Parameters<CronRouteHost['get']>[2]);
+  mountRoute(app, detailRoute);
 
   const createRoute = defineRoute(
     {
@@ -212,7 +197,7 @@ export function registerCronRoutes(app: CronRouteHost, core: Scope): void {
       });
     },
   );
-  app.post(createRoute.path, createRoute.options, createRoute.handler as Parameters<CronRouteHost['post']>[2]);
+  mountRoute(app, createRoute);
 
   const updateRoute = defineRoute(
     {
@@ -283,7 +268,7 @@ export function registerCronRoutes(app: CronRouteHost, core: Scope): void {
       });
     },
   );
-  app.patch(updateRoute.path, updateRoute.options, updateRoute.handler as Parameters<CronRouteHost['patch']>[2]);
+  mountRoute(app, updateRoute);
 
   const actionRoute = defineRoute(
     {
@@ -382,11 +367,7 @@ export function registerCronRoutes(app: CronRouteHost, core: Scope): void {
       reply.send(okEnvelope({ task: toWireTask(updated, context) }, req.id));
     },
   );
-  app.post(
-    actionRoute.path,
-    actionRoute.options,
-    actionRoute.handler as Parameters<CronRouteHost['post']>[2],
-  );
+  mountRoute(app, actionRoute);
 
   const deleteRoute = defineRoute(
     {
@@ -430,11 +411,7 @@ export function registerCronRoutes(app: CronRouteHost, core: Scope): void {
       reply.send(okEnvelope({ deleted: true as const }, req.id));
     },
   );
-  app.delete(
-    deleteRoute.path,
-    deleteRoute.options,
-    deleteRoute.handler as Parameters<CronRouteHost['delete']>[2],
-  );
+  mountRoute(app, deleteRoute);
 }
 
 function validateCron(cron: string, reply: { send(payload: unknown): unknown }, requestId: string): boolean {

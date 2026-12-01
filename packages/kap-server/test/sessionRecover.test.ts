@@ -1,4 +1,5 @@
-import { describe, expect, it, vi } from 'vitest';
+import Fastify from 'fastify';
+import { describe, expect, it } from 'vitest';
 
 import {
   IAgentExecutionService,
@@ -280,18 +281,16 @@ describe('POST /sessions/:session_id/recover', () => {
     ]);
     const core = { accessor: { get: (id: unknown) => coreServices.get(id) } } as unknown as Scope;
 
-    let handler: ((req: { id: string; params: unknown; body: unknown }, reply: { send(payload: unknown): unknown }) => Promise<void>) | undefined;
-    const app = {
-      post: (_path: string, _options: unknown, fn: typeof handler) => {
-        handler = fn;
-      },
-    };
+    const app = Fastify();
     registerSessionRecoverRoute(app, core);
     return {
       invoke: async (body: Record<string, unknown> = {}) => {
-        const send = vi.fn();
-        await handler!({ id: 'req-1', params: { session_id: 'session-1' }, body }, { send });
-        return send.mock.calls[0]?.[0] as { code: number; data: Record<string, unknown> };
+        const res = await app.inject({
+          method: 'POST',
+          url: '/sessions/session-1/recover',
+          payload: body,
+        });
+        return res.json<{ code: number; data: Record<string, unknown> }>();
       },
       enqueued,
       branchEnqueued,
@@ -344,7 +343,7 @@ describe('POST /sessions/:session_id/recover', () => {
   it('serializes concurrent recover calls for the same target so only one reminder is enqueued', async () => {
     const harness = setupRoute({ unfinishedTurn: true, lostTask: true, enqueueDelayMs: 25 });
     const [first, second] = await Promise.all([harness.invoke({}), harness.invoke({})]);
-    expect([first.data['status'], second.data['status']].sort()).toEqual(['already_running', 'recovered']);
+    expect([first.data['status'], second.data['status']].toSorted()).toEqual(['already_running', 'recovered']);
     expect(harness.enqueued).toHaveLength(1);
   });
 

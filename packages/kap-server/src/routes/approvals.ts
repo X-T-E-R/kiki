@@ -22,26 +22,8 @@ import { errEnvelope, okEnvelope } from '../envelope';
 import { withSessionOperation } from '../lib/sessionOperationLease';
 import { requestLog } from '../lib/requestLog';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { peerAudience } from '../services/connections/audience';
-
-interface ApprovalRouteHost {
-  get(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; query: unknown; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-  post(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; body: unknown; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-}
 
 const sessionIdParamSchema = z.object({
   session_id: z.string().min(1),
@@ -56,7 +38,7 @@ const detailsSchema = z.array(z.object({ path: z.string(), message: z.string() }
 
 const APPROVAL_EXPIRY_MS = 24 * 60 * 60 * 1000;
 
-export function registerApprovalsRoutes(app: ApprovalRouteHost, core: Scope): void {
+export function registerApprovalsRoutes(app: RouteHost, core: Scope): void {
   const listRoute = defineRoute(
     {
       method: 'GET',
@@ -93,7 +75,7 @@ export function registerApprovalsRoutes(app: ApprovalRouteHost, core: Scope): vo
       });
     },
   );
-  app.get(listRoute.path, listRoute.options, listRoute.handler as Parameters<ApprovalRouteHost['get']>[2]);
+  mountRoute(app, listRoute);
 
   const resolveRoute = defineRoute(
     {
@@ -140,7 +122,7 @@ export function registerApprovalsRoutes(app: ApprovalRouteHost, core: Scope): vo
           pendingApproval?.payload !== undefined &&
           (pendingApproval.payload as ApprovalRequest).requireHumanInteraction === true
         ) {
-          (reply as { code?: (status: number) => unknown }).code?.(403);
+          reply.code(403);
           reply.send(errEnvelope(40301, 'local_owner_required', req.id));
           return;
         }
@@ -180,11 +162,7 @@ export function registerApprovalsRoutes(app: ApprovalRouteHost, core: Scope): vo
       });
     },
   );
-  app.post(
-    resolveRoute.path,
-    resolveRoute.options,
-    resolveRoute.handler as Parameters<ApprovalRouteHost['post']>[2],
-  );
+  mountRoute(app, resolveRoute);
 }
 
 export function toWireApproval(interaction: Interaction, sessionId: string): {

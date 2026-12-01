@@ -1,11 +1,12 @@
 import { IDebugCascadeService, ISessionManager, IWorkspaceInstanceManager, type Scope } from '@kiki/agent-core-v2';
 
 import { okEnvelope } from '@kiki/protocol';
+import type { RouteHost } from '../middleware/routeHost';
 import { messageHistoryCacheReport } from '../services/messages/messageHistory';
 import type { TranscriptService } from '../services/transcript/transcriptService';
 import { registerBusinessSnapshotRoutes } from './businessSnapshotRoutes';
 import { describeAllChannels, resolveAnyScopedServiceId } from './channelRegistry';
-import { type RouteHost, registerServiceDispatcherRoutes } from './serviceDispatcherRoutes';
+import { registerServiceDispatcherRoutes } from './serviceDispatcherRoutes';
 
 export function registerDebugRoutes(
   app: RouteHost,

@@ -1,6 +1,6 @@
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { FastifyReply } from 'fastify';
+import type { FastifyReply, FastifyRequest } from 'fastify';
 
 import {
   agentScopeOf,
@@ -38,6 +38,7 @@ import { parseRangeHeader, pickHeader } from '../lib/httpRange';
 import { requestLog } from '../lib/requestLog';
 import { createDeferredCleanup, type SessionOperationLease } from '../lib/sessionOperationLease';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { openApiDocumentJsonSchema } from '../middleware/schema';
 import { ErrorCode, envelopeSchema, errEnvelope } from '@kiki/protocol';
 import { withReplyCloseSignal } from '../procedures/requestSignal';
@@ -50,35 +51,151 @@ import { openContentOriginal } from '../services/contentOriginal';
 import { CanonicalEntityPreparingError } from '../services/history/historyCanonicalReader';
 import { ContentChangedError } from '../transport/klient/boundedContent';
 
-interface SessionMediaRouteHost {
-  get(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (req: SessionMediaRequest, reply: SessionMediaReply) => unknown,
-  ): unknown;
-}
-
-interface SessionMediaRequest {
-  readonly id: string;
-  readonly body: unknown;
-  readonly params: { readonly session_id: string; readonly file_id: string };
-  readonly headers: Record<string, unknown>;
-}
-
-interface SessionMediaReply extends Pick<FastifyReply, 'then'> {
-  readonly raw: { readonly destroyed: boolean; once(event: 'finish' | 'close', listener: () => void): unknown };
-  type(mime: string): SessionMediaReply;
-  header(name: string, value: string | number): SessionMediaReply;
-  code(status: number): SessionMediaReply;
-  send(payload: unknown): unknown;
-}
-
 const sessionMediaParamSchema = z.object({
   session_id: z.string().min(1),
   file_id: z.string().min(1),
 });
 
-export function registerSessionMediaRoutes(app: SessionMediaRouteHost, core: Scope, transcriptService?: TranscriptService): void {
+const sessionMediaPreviewQuerySchema = z.object({
+  media_type: z.string().min(1).max(128).regex(/^[A-Za-z0-9!#$&^_.+-]+\/[A-Za-z0-9!#$&^_.+-]+$/u).optional(),
+});
+
+async function serveSessionMedia(
+  core: Scope,
+  req: FastifyRequest,
+  reply: FastifyReply,
+  params: { readonly session_id: string; readonly file_id: string },
+  transcriptService?: TranscriptService,
+): Promise<unknown> {
+  return withReplyCloseSignal(reply, async (signal) => {
+    const { session_id, file_id } = params;
+    let operation: SessionOperationLease | undefined;
+    let stream: Readable | undefined;
+    let responseCleanup: ReturnType<typeof createDeferredCleanup> | undefined;
+    try {
+      const opened = await openSessionMedia(core, session_id, file_id, transcriptService, signal);
+      signal.throwIfAborted();
+      operation = opened.operation;
+      if (!opened.sessionExists) {
+        reply.code(404).send(errEnvelope(ErrorCode.SESSION_NOT_FOUND, 'session not found', req.id));
+        return;
+      }
+      const file = opened.file;
+      if (file === undefined) {
+        return await reply.code(404).send(errEnvelope(ErrorCode.FILE_NOT_FOUND, 'file not found', req.id));
+      }
+
+      const etag = `"${session_id}-${file_id}-${file.size}"`;
+      reply.type(file.mediaType)
+        .header('content-disposition', buildContentDisposition(file.name, file.mediaType))
+        .header('accept-ranges', 'bytes')
+        .header('cache-control', opened.persistable ? 'private, max-age=31536000, immutable' : 'private, no-store')
+        .header('etag', etag);
+      const rawRange = pickHeader(req.headers, 'range');
+      if (rawRange === undefined && pickHeader(req.headers, 'if-none-match') === etag) {
+        return await reply.code(304).send(null);
+      }
+
+      const ifRange = pickHeader(req.headers, 'if-range');
+      const effectiveRange = ifRange === undefined || ifRange.trim() === etag ? rawRange : undefined;
+      const range = parseRangeHeader(effectiveRange, file.size);
+      if (range !== null) {
+        reply.header('content-range', `bytes ${range.start}-${range.end}/${file.size}`)
+          .header('content-length', range.length).code(206);
+      } else {
+        reply.header('content-length', file.size).code(200);
+      }
+      stream = Readable.from(file.stream(range === null ? undefined : { start: range.start, end: range.end }));
+      const downloadStream = stream;
+      responseCleanup = createDeferredCleanup(
+        () => operation?.dispose(),
+        (error) => {
+          requestLog(req)?.error({ session_id, file_id, err: error }, 'session media cleanup failed');
+          downloadStream.destroy(error instanceof Error ? error : new Error(String(error)));
+        },
+      );
+      downloadStream.on('error', (error: unknown) => {
+        requestLog(req)?.warn({ session_id, file_id, err: error }, 'session media stream error');
+        downloadStream.destroy();
+        responseCleanup?.release();
+      });
+      downloadStream.once('close', () => { responseCleanup?.release(); });
+      reply.raw.once('finish', () => { responseCleanup?.release(); });
+      reply.raw.once('close', () => { downloadStream.destroy(); responseCleanup?.release(); });
+      return await reply.send(downloadStream);
+    } catch (error) {
+      stream?.destroy();
+      responseCleanup?.release();
+      await responseCleanup?.wait();
+      throw error;
+    } finally {
+      if (stream === undefined) await operation?.dispose();
+    }
+  });
+}
+
+async function serveSessionMediaPreview(
+  core: Scope,
+  req: FastifyRequest,
+  reply: FastifyReply,
+  params: { readonly session_id: string; readonly file_id: string },
+  query: { readonly media_type?: string },
+  transcriptService?: TranscriptService,
+): Promise<unknown> {
+  const { session_id, file_id } = params;
+  return withReplyCloseSignal(reply, async (signal) => {
+    let operation: SessionOperationLease | undefined;
+    try {
+      const opened = await openSessionMedia(core, session_id, file_id, transcriptService, signal);
+      operation = opened.operation;
+      signal.throwIfAborted();
+      if (!opened.sessionExists) return await reply.code(404).send(errEnvelope(ErrorCode.SESSION_NOT_FOUND, 'session not found', req.id));
+      const file = opened.file;
+      if (file === undefined) return await reply.code(404).send(errEnvelope(ErrorCode.FILE_NOT_FOUND, 'file not found', req.id));
+      const etag = `"preview-v2-${session_id}-${file_id}-${file.size}-${query.media_type ?? file.mediaType}"`;
+      reply.header('etag', etag).header('accept-ranges', 'bytes');
+      if (!opened.persistable) {
+        reply.header('cache-control', 'private, no-store');
+      } else if (
+        !file_id.startsWith('raw:') &&
+        !file_id.startsWith('inline') &&
+        peerAudience(req) === undefined &&
+        !(typeof req.headers['authorization'] === 'string' && req.headers['authorization'].includes('ksa_'))
+      ) {
+        reply.header('cache-control', 'private, max-age=31536000, immutable');
+      }
+      if (pickHeader(req.headers, 'range') === undefined && pickHeader(req.headers, 'if-none-match') === etag) return await reply.code(304).send(undefined);
+      let homeDir = '';
+      if (opened.persistable) {
+        try {
+          homeDir = core.accessor?.get(IBootstrapService)?.homeDir ?? '';
+        } catch {
+          homeDir = '';
+        }
+      }
+      const cacheKey = opened.persistable ? `${homeDir}\0${etag}` : `\0${etag}`;
+      const result = await createMediaPreview(file, query.media_type, signal, cacheKey, {
+        persistToDisk: opened.persistable && homeDir.length > 0,
+      });
+      if (reply.raw.destroyed) return;
+      reply.type(result.mime).header('content-disposition', buildContentDisposition(file.name, result.mime));
+      const range = parseRangeHeader(pickHeader(req.headers, 'range'), result.bytes.byteLength);
+      const bytes = range === null ? result.bytes : result.bytes.subarray(range.start, range.end + 1);
+      if (range !== null) reply.code(206).header('content-range', `bytes ${range.start}-${range.end}/${result.bytes.byteLength}`);
+      else reply.code(200);
+      return await reply.header('content-length', bytes.byteLength).send(Buffer.from(bytes));
+    } catch (error) {
+      if (reply.raw.destroyed) return;
+      if (error instanceof CanonicalEntityPreparingError) return await reply.code(503).send(errEnvelope(ErrorCode.SESSION_BUSY, error.message, req.id));
+      if (!(error instanceof MediaPreviewUnavailableError)) throw error;
+      return await reply.type('application/json').code(415).send(errEnvelope(ErrorCode.VALIDATION_FAILED, error.message, req.id));
+    } finally {
+      await operation?.dispose();
+    }
+  });
+}
+
+export function registerSessionMediaRoutes(app: RouteHost, core: Scope, transcriptService?: TranscriptService): void {
   const errorResponse = openApiDocumentJsonSchema(envelopeSchema(z.null()), 'output');
   const route = defineRoute(
     {
@@ -94,79 +211,9 @@ export function registerSessionMediaRoutes(app: SessionMediaRouteHost, core: Sco
       description: 'Download session-canonical prompt media by file ID',
       tags: ['files'],
     },
-    async (req, reply) => withReplyCloseSignal(reply as unknown as Parameters<typeof withReplyCloseSignal>[0], async (signal) => {
-      const r = reply as unknown as SessionMediaReply;
-      const { session_id, file_id } = req.params;
-      let operation: SessionOperationLease | undefined;
-      let stream: Readable | undefined;
-      let responseCleanup: ReturnType<typeof createDeferredCleanup> | undefined;
-      try {
-        const opened = await openSessionMedia(core, session_id, file_id, transcriptService, signal);
-        signal.throwIfAborted();
-        operation = opened.operation;
-        if (!opened.sessionExists) {
-          r.code(404).send(errEnvelope(ErrorCode.SESSION_NOT_FOUND, 'session not found', req.id));
-          return;
-        }
-        const file = opened.file;
-        if (file === undefined) {
-          return r.code(404).send(errEnvelope(ErrorCode.FILE_NOT_FOUND, 'file not found', req.id)) as void;
-        }
-
-        const etag = `"${session_id}-${file_id}-${file.size}"`;
-        r.type(file.mediaType)
-          .header('content-disposition', buildContentDisposition(file.name, file.mediaType))
-          .header('accept-ranges', 'bytes')
-          .header('cache-control', opened.persistable ? 'private, max-age=31536000, immutable' : 'private, no-store')
-          .header('etag', etag);
-        const rawRange = pickHeader(req.headers, 'range');
-        if (rawRange === undefined && pickHeader(req.headers, 'if-none-match') === etag) {
-          return r.code(304).send(null) as void;
-        }
-
-        const ifRange = pickHeader(req.headers, 'if-range');
-        const effectiveRange = ifRange === undefined || ifRange.trim() === etag ? rawRange : undefined;
-        const range = parseRangeHeader(effectiveRange, file.size);
-        if (range !== null) {
-          r.header('content-range', `bytes ${range.start}-${range.end}/${file.size}`)
-            .header('content-length', range.length).code(206);
-        } else {
-          r.header('content-length', file.size).code(200);
-        }
-        stream = Readable.from(file.stream(range === null ? undefined : { start: range.start, end: range.end }));
-        const downloadStream = stream;
-        responseCleanup = createDeferredCleanup(
-          () => operation?.dispose(),
-          (error) => {
-            requestLog(req)?.error({ session_id, file_id, err: error }, 'session media cleanup failed');
-            downloadStream.destroy(error instanceof Error ? error : new Error(String(error)));
-          },
-        );
-        downloadStream.on('error', (error: unknown) => {
-          requestLog(req)?.warn({ session_id, file_id, err: error }, 'session media stream error');
-          downloadStream.destroy();
-          responseCleanup?.release();
-        });
-        downloadStream.once('close', () => { responseCleanup?.release(); });
-        r.raw.once('finish', () => { responseCleanup?.release(); });
-        r.raw.once('close', () => { downloadStream.destroy(); responseCleanup?.release(); });
-        return r.send(downloadStream) as void;
-      } catch (error) {
-        stream?.destroy();
-        responseCleanup?.release();
-        await responseCleanup?.wait();
-        throw error;
-      } finally {
-        if (stream === undefined) await operation?.dispose();
-      }
-    }),
-  );
-  app.get(
-    route.path,
-    route.options,
     async (req, reply) => {
       try {
-        await route.handler(req, reply);
+        await serveSessionMedia(core, req, reply, req.params, transcriptService);
       } catch (error) {
         if (reply.raw.destroyed) return;
         if (
@@ -187,70 +234,18 @@ export function registerSessionMediaRoutes(app: SessionMediaRouteHost, core: Sco
       }
     },
   );
+  mountRoute(app, route);
   const preview = defineRoute({
     method: 'GET', path: '/sessions/{session_id}/media/{file_id}/preview', params: sessionMediaParamSchema,
-    querystring: z.object({ media_type: z.string().min(1).max(128).regex(/^[A-Za-z0-9!#$&^_.+-]+\/[A-Za-z0-9!#$&^_.+-]+$/u).optional() }),
+    querystring: sessionMediaPreviewQuerySchema,
     rawResponse: { 200: { type: 'string', format: 'binary' }, 206: { type: 'string', format: 'binary' }, 304: { type: 'null' }, 404: errorResponse, 415: errorResponse },
     description: 'Small source-generated session media preview; media_type is a MIME hint, not file authorization', tags: ['files'],
-  }, async (req, reply) => {
-    const r = reply as unknown as SessionMediaReply;
-    const { session_id, file_id } = req.params;
-    return withReplyCloseSignal(reply as unknown as Parameters<typeof withReplyCloseSignal>[0], async (signal) => {
-      let operation: SessionOperationLease | undefined;
-      try {
-        const opened = await openSessionMedia(core, session_id, file_id, transcriptService, signal);
-        operation = opened.operation;
-        signal.throwIfAborted();
-        if (!opened.sessionExists) return r.code(404).send(errEnvelope(ErrorCode.SESSION_NOT_FOUND, 'session not found', req.id)) as void;
-        const file = opened.file;
-        if (file === undefined) return r.code(404).send(errEnvelope(ErrorCode.FILE_NOT_FOUND, 'file not found', req.id)) as void;
-        const etag = `"preview-v2-${session_id}-${file_id}-${file.size}-${req.query.media_type ?? file.mediaType}"`;
-        r.header('etag', etag).header('accept-ranges', 'bytes');
-        if (!opened.persistable) {
-          r.header('cache-control', 'private, no-store');
-        } else if (
-          !file_id.startsWith('raw:') &&
-          !file_id.startsWith('inline') &&
-          peerAudience(req as never) === undefined &&
-          !(typeof req.headers['authorization'] === 'string' && req.headers['authorization'].includes('ksa_'))
-        ) {
-          r.header('cache-control', 'private, max-age=31536000, immutable');
-        }
-        if (pickHeader(req.headers, 'range') === undefined && pickHeader(req.headers, 'if-none-match') === etag) return r.code(304).send(undefined) as void;
-        let homeDir = '';
-        if (opened.persistable) {
-          try {
-            homeDir = core.accessor?.get(IBootstrapService)?.homeDir ?? '';
-          } catch {
-            homeDir = '';
-          }
-        }
-        const cacheKey = opened.persistable ? `${homeDir}\0${etag}` : `\0${etag}`;
-        const result = await createMediaPreview(file, req.query.media_type, signal, cacheKey, {
-          persistToDisk: opened.persistable && homeDir.length > 0,
-        });
-        if (r.raw.destroyed) return;
-        r.type(result.mime).header('content-disposition', buildContentDisposition(file.name, result.mime));
-        const range = parseRangeHeader(pickHeader(req.headers, 'range'), result.bytes.byteLength);
-        const bytes = range === null ? result.bytes : result.bytes.subarray(range.start, range.end + 1);
-        if (range !== null) r.code(206).header('content-range', `bytes ${range.start}-${range.end}/${result.bytes.byteLength}`);
-        else r.code(200);
-        return r.header('content-length', bytes.byteLength).send(Buffer.from(bytes)) as void;
-      } catch (error) {
-        if (r.raw.destroyed) return;
-        if (error instanceof CanonicalEntityPreparingError) return r.code(503).send(errEnvelope(ErrorCode.SESSION_BUSY, error.message, req.id)) as void;
-        if (!(error instanceof MediaPreviewUnavailableError)) throw error;
-        return r.type('application/json').code(415).send(errEnvelope(ErrorCode.VALIDATION_FAILED, error.message, req.id)) as void;
-      } finally {
-        await operation?.dispose();
-      }
-    });
-  });
-  app.get(preview.path, preview.options, preview.handler as unknown as Parameters<SessionMediaRouteHost['get']>[2]);
+  }, (req, reply) => serveSessionMediaPreview(core, req, reply, req.params, req.query, transcriptService));
+  mountRoute(app, preview);
   const canonicalIdRoute = defineRoute({
     method: 'GET', path: '/sessions/{session_id}/media/*',
     params: z.object({ session_id: z.string().min(1), '*': z.string().min(1) }),
-    querystring: z.object({ media_type: z.string().min(1).max(128).regex(/^[A-Za-z0-9!#$&^_.+-]+\/[A-Za-z0-9!#$&^_.+-]+$/u).optional() }),
+    querystring: sessionMediaPreviewQuerySchema,
     rawResponse: { 200: { type: 'string', format: 'binary' }, 206: { type: 'string', format: 'binary' } },
     description: 'Canonical inline and original-content media IDs', tags: ['files'],
   }, async (req, reply) => {
@@ -258,16 +253,15 @@ export function registerSessionMediaRoutes(app: SessionMediaRouteHost, core: Sco
     const isPreview = wildcard.endsWith('/preview');
     const params = { session_id: req.params.session_id, file_id: isPreview ? wildcard.slice(0, -8) : wildcard };
     try {
-      const request = { id: req.id, body: req.body, headers: req.headers, params, query: req.query };
-      if (isPreview) await preview.handler(request, reply);
-      else await route.handler(request, reply);
+      if (isPreview) await serveSessionMediaPreview(core, req, reply, params, req.query, transcriptService);
+      else await serveSessionMedia(core, req, reply, params, transcriptService);
     } catch (error) {
-      if (error instanceof CanonicalEntityPreparingError) { (reply as unknown as SessionMediaReply).code(503).send(errEnvelope(ErrorCode.SESSION_BUSY, error.message, req.id)); return; }
-      if (error instanceof ContentChangedError) { (reply as unknown as SessionMediaReply).code(409).send(errEnvelope(ErrorCode.PAGE_TOKEN_MISMATCH, error.message, req.id)); return; }
+      if (error instanceof CanonicalEntityPreparingError) { reply.code(503).send(errEnvelope(ErrorCode.SESSION_BUSY, error.message, req.id)); return; }
+      if (error instanceof ContentChangedError) { reply.code(409).send(errEnvelope(ErrorCode.PAGE_TOKEN_MISMATCH, error.message, req.id)); return; }
       throw error;
     }
   });
-  app.get(canonicalIdRoute.path, canonicalIdRoute.options, canonicalIdRoute.handler as unknown as Parameters<SessionMediaRouteHost['get']>[2]);
+  mountRoute(app, canonicalIdRoute);
 }
 
 async function isSessionMediaPersistable(

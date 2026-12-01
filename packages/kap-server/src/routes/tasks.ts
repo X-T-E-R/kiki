@@ -37,28 +37,10 @@ import { z } from 'zod';
 import { errEnvelope, okEnvelope } from '../envelope';
 import { requestLog } from '../lib/requestLog';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { parseActionSuffix } from './action-suffix';
 
 const DEFAULT_TASK_OUTPUT_PREVIEW_BYTES = 32 * 1024;
-
-interface TasksRouteHost {
-  get(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> } | undefined,
-    handler: (
-      req: { id: string; query: unknown; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-  post(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; body: unknown; query: unknown; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-}
 
 const sessionIdParamSchema = z.object({
   session_id: z.string().min(1),
@@ -71,7 +53,7 @@ const sessionAndTaskIdParamSchema = z.object({
 
 const detailsSchema = z.array(z.object({ path: z.string(), message: z.string() }));
 
-export function registerTasksRoutes(app: TasksRouteHost, core: Scope): void {
+export function registerTasksRoutes(app: RouteHost, core: Scope): void {
   const agentTasksRoute = defineRoute({
     method: 'GET', path: '/sessions/{session_id}/agent-tasks',
     params: sessionIdParamSchema, querystring: listAgentTasksQuerySchema,
@@ -89,7 +71,7 @@ export function registerTasksRoutes(app: TasksRouteHost, core: Scope): void {
       reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, error.message, req.id));
     }
   });
-  app.get(agentTasksRoute.path, agentTasksRoute.options, agentTasksRoute.handler as Parameters<TasksRouteHost['get']>[2]);
+  mountRoute(app, agentTasksRoute);
 
   const listRoute = defineRoute(
     {
@@ -142,7 +124,7 @@ export function registerTasksRoutes(app: TasksRouteHost, core: Scope): void {
       }, req.id));
     },
   );
-  app.get(listRoute.path, listRoute.options, listRoute.handler as Parameters<TasksRouteHost['get']>[2]);
+  mountRoute(app, listRoute);
 
   const getRoute = defineRoute(
     {
@@ -199,7 +181,7 @@ export function registerTasksRoutes(app: TasksRouteHost, core: Scope): void {
       reply.send(okEnvelope(toWireTask(session_id, found, output), req.id));
     },
   );
-  app.get(getRoute.path, getRoute.options, getRoute.handler as Parameters<TasksRouteHost['get']>[2]);
+  mountRoute(app, getRoute);
 
   const cancelRoute = defineRoute(
     {
@@ -273,7 +255,7 @@ export function registerTasksRoutes(app: TasksRouteHost, core: Scope): void {
       reply.send(okEnvelope({ cancelled: true as const }, req.id));
     },
   );
-  app.post(cancelRoute.path, cancelRoute.options, cancelRoute.handler as Parameters<TasksRouteHost['post']>[2]);
+  mountRoute(app, cancelRoute);
 }
 
 const VALID_TASK_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*-[0-9a-z]{8}$/;

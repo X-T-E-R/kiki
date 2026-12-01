@@ -90,6 +90,7 @@ import { IHostFileSystem } from '@kiki/agent-core-v2/os/interface/hostFileSystem
 import { errEnvelope, okEnvelope } from '../envelope';
 import { peerAudience } from '../services/connections/audience';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { withReplyCloseSignal } from '../procedures/requestSignal';
 import { acquireDraftProfileListCatalog, acquireWorkspaceProfileCatalog, agentCapabilities } from './agentProfileCapabilities';
 import { previewExecutorPrompt } from './executorPromptPreview';
@@ -116,41 +117,6 @@ async function unscopedProfileCatalog(core: Scope) {
   }
   await preview.catalog.ready;
   return preview;
-}
-
-export interface AgentProfilesRouteHost {
-  get(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; query: { expand?: boolean; workspace_id?: string } },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-  post(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; body: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-  patch(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; body: unknown; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-  delete?(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; query: unknown; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
 }
 
 const detailsSchema = z.array(z.object({ path: z.string(), message: z.string() }));
@@ -189,7 +155,7 @@ function projectLocalSession(summary: LocalSessionSummary) {
  *  logical profiles across workspace registrations, exposes an expanded view, and projects builtin and
  *  named disable state; PATCH borrows the addressed workspace's validated common-field / raw-file
  *  writer and echoes the authoritative post-reload profile. */
-export function registerAgentProfilesRoute(app: AgentProfilesRouteHost, core: Scope): void {
+export function registerAgentProfilesRoute(app: RouteHost, core: Scope): void {
   registerAntigravityRoutes(app, core);
   const capabilitiesRoute = defineRoute({
     method: 'GET',
@@ -201,7 +167,7 @@ export function registerAgentProfilesRoute(app: AgentProfilesRouteHost, core: Sc
     tags: ['agents'],
   }, async (req, reply) => {
     await withReplyCloseSignal(
-      reply as unknown as Parameters<typeof withReplyCloseSignal>[0],
+      reply,
       async (signal) => {
         const result = await agentCapabilities(core, req.query, signal, peerAudience(req) === undefined);
         if (result === 'workspace-not-found') {
@@ -214,20 +180,18 @@ export function registerAgentProfilesRoute(app: AgentProfilesRouteHost, core: Sc
       },
     );
   });
-  app.get(capabilitiesRoute.path, capabilitiesRoute.options,
-    capabilitiesRoute.handler as Parameters<AgentProfilesRouteHost['get']>[2]);
+  mountRoute(app, capabilitiesRoute);
 
   const referencesRoute = defineRoute({
     method: 'GET', path: '/agents/references', querystring: agentReferenceCandidatesQuerySchema,
     success: { data: agentReferenceCandidatesResponseSchema },
     description: 'List caller-permitted profile and native engine message references', tags: ['agents'],
   }, async (req, reply) => {
-    await withReplyCloseSignal(reply as unknown as Parameters<typeof withReplyCloseSignal>[0], async signal => {
+    await withReplyCloseSignal(reply, async signal => {
       reply.send(okEnvelope(await agentReferenceCandidates(core, req.query, signal), req.id));
     });
   });
-  app.get(referencesRoute.path, referencesRoute.options,
-    referencesRoute.handler as Parameters<AgentProfilesRouteHost['get']>[2]);
+  mountRoute(app, referencesRoute);
 
   const executorsRoute = defineRoute({
     method: 'GET',
@@ -246,8 +210,7 @@ export function registerAgentProfilesRoute(app: AgentProfilesRouteHost, core: Sc
 
     reply.send(okEnvelope({ items }, req.id));
   });
-  app.get(executorsRoute.path, executorsRoute.options,
-    executorsRoute.handler as Parameters<AgentProfilesRouteHost['get']>[2]);
+  mountRoute(app, executorsRoute);
 
   const discoveryRoute = defineRoute({
     method: 'GET', path: '/executors/discovery', success: { data: executorDiscoveryResponseSchema },
@@ -259,8 +222,7 @@ export function registerAgentProfilesRoute(app: AgentProfilesRouteHost, core: Sc
       .map(descriptor => registry.discoverMetadata!(descriptor.id)));
     reply.send(okEnvelope({ items }, req.id));
   });
-  app.get(discoveryRoute.path, discoveryRoute.options,
-    discoveryRoute.handler as Parameters<AgentProfilesRouteHost['get']>[2]);
+  mountRoute(app, discoveryRoute);
 
   const executorParams = z.object({ id: z.string().min(1) });
   const accountSourcesRoute = defineRoute({
@@ -274,8 +236,7 @@ export function registerAgentProfilesRoute(app: AgentProfilesRouteHost, core: Sc
     reply.send(okEnvelope({ items: sources.filter((source) => source.engineIds.includes(req.params.id))
       .map(({ id, label }) => ({ id, label })) }, req.id));
   });
-  app.get(accountSourcesRoute.path, accountSourcesRoute.options,
-    accountSourcesRoute.handler as Parameters<AgentProfilesRouteHost['get']>[2]);
+  mountRoute(app, accountSourcesRoute);
 
   const accountsRoute = defineRoute({
     method: 'GET', path: '/executors/{id}/accounts', params: executorParams, querystring: executorAccountsQuerySchema,
@@ -287,13 +248,12 @@ export function registerAgentProfilesRoute(app: AgentProfilesRouteHost, core: Sc
       reply.send(okEnvelope({ items: [] }, req.id));
       return;
     }
-    await withReplyCloseSignal(reply as unknown as Parameters<typeof withReplyCloseSignal>[0], async signal => {
+    await withReplyCloseSignal(reply, async signal => {
       const accounts = await core.accessor.get(IPluginHostService).listHarnessAccounts(req.query.source, descriptor.id, signal);
       reply.send(okEnvelope({ items: accounts.map(({ id, label, status }) => ({ id, label, status })) }, req.id));
     });
   });
-  app.get(accountsRoute.path, accountsRoute.options,
-    accountsRoute.handler as Parameters<AgentProfilesRouteHost['get']>[2]);
+  mountRoute(app, accountsRoute);
   const executorDetailRoute = defineRoute({
     method: 'GET', path: '/executors/{id}', params: executorParams,
     success: { data: executorDetailResponseSchema },
@@ -312,8 +272,7 @@ export function registerAgentProfilesRoute(app: AgentProfilesRouteHost, core: Sc
     reply.send(okEnvelope(projectExecutor(descriptor, registry, check, core.accessor.get(IBootstrapService),
       savedKikiMcpInjection(config, descriptor.id)), req.id));
   });
-  app.get(executorDetailRoute.path, executorDetailRoute.options,
-    executorDetailRoute.handler as Parameters<AgentProfilesRouteHost['get']>[2]);
+  mountRoute(app, executorDetailRoute);
 
   const executorCheckRoute = defineRoute({
     method: 'POST', path: '/executors/{id}/check', params: executorParams,
@@ -338,8 +297,7 @@ export function registerAgentProfilesRoute(app: AgentProfilesRouteHost, core: Sc
         path: requirement.path, version: requirement.version, install_hint: requirement.installHint,
       })) }, req.id));
   });
-  app.post(executorCheckRoute.path, executorCheckRoute.options,
-    executorCheckRoute.handler as Parameters<AgentProfilesRouteHost['post']>[2]);
+  mountRoute(app, executorCheckRoute);
 
   const executorModelsRoute = defineRoute({
     method: 'GET', path: '/executors/{id}/models', params: executorParams,
@@ -360,8 +318,7 @@ export function registerAgentProfilesRoute(app: AgentProfilesRouteHost, core: Sc
       expectedVersion === undefined ? undefined : { version: expectedVersion });
     reply.send(okEnvelope(projectExecutorModelCatalog(catalog ?? unknownExecutorModelCatalog(descriptor)), req.id));
   });
-  app.get(executorModelsRoute.path, executorModelsRoute.options,
-    executorModelsRoute.handler as Parameters<AgentProfilesRouteHost['get']>[2]);
+  mountRoute(app, executorModelsRoute);
 
   const refreshExecutorModelsRoute = defineRoute({
     method: 'POST', path: '/executors/{id}/models:refresh', params: executorParams,
@@ -384,8 +341,7 @@ export function registerAgentProfilesRoute(app: AgentProfilesRouteHost, core: Sc
     await core.accessor.get(IAgentExecutorPreflightService).run([descriptor.id]);
     reply.send(okEnvelope(projectExecutorModelCatalog(catalog), req.id));
   });
-  app.post(refreshExecutorModelsRoute.path, refreshExecutorModelsRoute.options,
-    refreshExecutorModelsRoute.handler as Parameters<AgentProfilesRouteHost['post']>[2]);
+  mountRoute(app, refreshExecutorModelsRoute);
 
   const installationsRoute = defineRoute({
     method: 'GET', path: '/executors/installations',
@@ -395,8 +351,7 @@ export function registerAgentProfilesRoute(app: AgentProfilesRouteHost, core: Sc
     const items = await core.accessor.get(IManagedAdapterService).list();
     reply.send(okEnvelope({ items: items.map(projectManagedStatus) }, req.id));
   });
-  app.get(installationsRoute.path, installationsRoute.options,
-    installationsRoute.handler as Parameters<AgentProfilesRouteHost['get']>[2]);
+  mountRoute(app, installationsRoute);
 
   const installRoute = defineRoute({
     method: 'POST', path: '/executors/{id}/install', params: executorParams,
@@ -412,8 +367,7 @@ export function registerAgentProfilesRoute(app: AgentProfilesRouteHost, core: Sc
     const status = await service.install(req.params.id);
     reply.send(okEnvelope(projectManagedStatus(status), req.id));
   });
-  app.post(installRoute.path, installRoute.options,
-    installRoute.handler as Parameters<AgentProfilesRouteHost['post']>[2]);
+  mountRoute(app, installRoute);
 
   const rollbackRoute = defineRoute({
     method: 'POST', path: '/executors/{id}/rollback', params: executorParams,
@@ -429,8 +383,7 @@ export function registerAgentProfilesRoute(app: AgentProfilesRouteHost, core: Sc
     const status = await service.rollback(req.params.id);
     reply.send(okEnvelope(projectManagedStatus(status), req.id));
   });
-  app.post(rollbackRoute.path, rollbackRoute.options,
-    rollbackRoute.handler as Parameters<AgentProfilesRouteHost['post']>[2]);
+  mountRoute(app, rollbackRoute);
 
   const removeRegistrationRoute = defineRoute({
     method: 'POST', path: '/executors/{id}/registration:remove', params: executorParams,
@@ -461,8 +414,7 @@ export function registerAgentProfilesRoute(app: AgentProfilesRouteHost, core: Sc
       ...(removal.reason === undefined ? {} : { reason: removal.reason }),
     }, req.id));
   });
-  app.post(removeRegistrationRoute.path, removeRegistrationRoute.options,
-    removeRegistrationRoute.handler as Parameters<AgentProfilesRouteHost['post']>[2]);
+  mountRoute(app, removeRegistrationRoute);
 
   const localSessionsRoute = defineRoute({
     method: 'GET', path: '/executors/{id}/local-sessions', params: executorParams,
@@ -482,8 +434,7 @@ export function registerAgentProfilesRoute(app: AgentProfilesRouteHost, core: Sc
       unreadable_files: directory.unreadableFiles,
       resume_enabled: core.accessor.get(IFlagService).enabled(LOCAL_SESSION_RESUME_FLAG) }, req.id));
   });
-  app.get(localSessionsRoute.path, localSessionsRoute.options,
-    localSessionsRoute.handler as Parameters<AgentProfilesRouteHost['get']>[2]);
+  mountRoute(app, localSessionsRoute);
 
   const localSessionDetailRoute = defineRoute({
     method: 'GET', path: '/executors/{id}/local-sessions/{local_session_id}',
@@ -505,8 +456,7 @@ export function registerAgentProfilesRoute(app: AgentProfilesRouteHost, core: Sc
     reply.send(okEnvelope({ summary: projectLocalSession(detail.summary), messages: detail.messages,
       warnings: detail.warnings }, req.id));
   });
-  app.get(localSessionDetailRoute.path, localSessionDetailRoute.options,
-    localSessionDetailRoute.handler as Parameters<AgentProfilesRouteHost['get']>[2]);
+  mountRoute(app, localSessionDetailRoute);
 
   const resumeLocalRoute = defineRoute({
     method: 'POST', path: '/executors/{id}/local-sessions/{local_session_id}/resume',
@@ -534,8 +484,7 @@ export function registerAgentProfilesRoute(app: AgentProfilesRouteHost, core: Sc
       throw error;
     }
   });
-  app.post(resumeLocalRoute.path, resumeLocalRoute.options,
-    resumeLocalRoute.handler as Parameters<AgentProfilesRouteHost['post']>[2]);
+  mountRoute(app, resumeLocalRoute);
 
   const listRoute = defineRoute(
     {
@@ -599,11 +548,7 @@ export function registerAgentProfilesRoute(app: AgentProfilesRouteHost, core: Sc
       }
     },
   );
-  app.get(
-    listRoute.path,
-    listRoute.options,
-    listRoute.handler as Parameters<AgentProfilesRouteHost['get']>[2],
-  );
+  mountRoute(app, listRoute);
 
   const executorPromptPreviewRoute = defineRoute({
     method: 'POST',
@@ -657,8 +602,7 @@ export function registerAgentProfilesRoute(app: AgentProfilesRouteHost, core: Sc
       await workspace.dispose();
     }
   });
-  app.post(executorPromptPreviewRoute.path, executorPromptPreviewRoute.options,
-    executorPromptPreviewRoute.handler as Parameters<AgentProfilesRouteHost['post']>[2]);
+  mountRoute(app, executorPromptPreviewRoute);
 
   const modelMenuPreviewRoute = defineRoute({
     method: 'POST',
@@ -704,8 +648,7 @@ export function registerAgentProfilesRoute(app: AgentProfilesRouteHost, core: Sc
       await workspace.dispose();
     }
   });
-  app.post(modelMenuPreviewRoute.path, modelMenuPreviewRoute.options,
-    modelMenuPreviewRoute.handler as Parameters<AgentProfilesRouteHost['post']>[2]);
+  mountRoute(app, modelMenuPreviewRoute);
 
   const filePreviewRoute = defineRoute({
     method: 'POST',
@@ -747,8 +690,7 @@ export function registerAgentProfilesRoute(app: AgentProfilesRouteHost, core: Sc
       if (scoped) await preview.dispose();
     }
   });
-  app.post(filePreviewRoute.path, filePreviewRoute.options,
-    filePreviewRoute.handler as Parameters<AgentProfilesRouteHost['post']>[2]);
+  mountRoute(app, filePreviewRoute);
 
   const createRoute = defineRoute({
     method: 'POST',
@@ -809,8 +751,7 @@ export function registerAgentProfilesRoute(app: AgentProfilesRouteHost, core: Sc
       lease.dispose();
     }
   });
-  app.post(createRoute.path, createRoute.options,
-    createRoute.handler as Parameters<AgentProfilesRouteHost['post']>[2]);
+  mountRoute(app, createRoute);
 
   const updateRoute = defineRoute(
     {
@@ -947,11 +888,7 @@ export function registerAgentProfilesRoute(app: AgentProfilesRouteHost, core: Sc
       }
     },
   );
-  app.patch(
-    updateRoute.path,
-    updateRoute.options,
-    updateRoute.handler as Parameters<AgentProfilesRouteHost['patch']>[2],
-  );
+  mountRoute(app, updateRoute);
 
   const deleteQuerySchema = z.object({
     workspace_id: z.string().min(1),
@@ -1049,11 +986,7 @@ export function registerAgentProfilesRoute(app: AgentProfilesRouteHost, core: Sc
       }
     },
   );
-  app.delete?.(
-    deleteRoute.path,
-    deleteRoute.options,
-    deleteRoute.handler as Parameters<NonNullable<AgentProfilesRouteHost['delete']>>[2],
-  );
+  mountRoute(app, deleteRoute);
 }
 
 function indexRegistrationsByProfileName(

@@ -21,6 +21,7 @@ import { z } from 'zod';
 import { errEnvelope, okEnvelope } from '../envelope';
 import { requestLog } from '../lib/requestLog';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import {
   ErrorCode,
   createWorkspaceRequestSchema,
@@ -39,44 +40,9 @@ import {
   type Workspace as WorkspaceWire,
 } from '@kiki/protocol';
 
-interface WorkspaceRouteHost {
-  get(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> } | undefined,
-    handler: (
-      req: { id: string },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-  post(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; body: unknown; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-  patch(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; body: unknown; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-  delete(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> } | undefined,
-    handler: (
-      req: { id: string; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-}
-
 const detailsSchema = z.array(z.object({ path: z.string(), message: z.string() }));
 
-export function registerWorkspacesRoutes(app: WorkspaceRouteHost, core: Scope,
+export function registerWorkspacesRoutes(app: RouteHost, core: Scope,
   onWorkspaceRemoved?: (workspace: string) => void | Promise<void>): void {
   const listRoute = defineRoute(
     {
@@ -113,7 +79,7 @@ export function registerWorkspacesRoutes(app: WorkspaceRouteHost, core: Scope,
       reply.send(okEnvelope({ items: projected }, req.id));
     },
   );
-  app.get(listRoute.path, listRoute.options, listRoute.handler as Parameters<WorkspaceRouteHost['get']>[2]);
+  mountRoute(app, listRoute);
 
   const detailRoute = defineRoute(
     {
@@ -142,7 +108,7 @@ export function registerWorkspacesRoutes(app: WorkspaceRouteHost, core: Scope,
       reply.send(okEnvelope({ ...toWireCatalogEntry(ws), session_count, isGit }, req.id));
     },
   );
-  app.get(detailRoute.path, detailRoute.options, detailRoute.handler as Parameters<WorkspaceRouteHost['get']>[2]);
+  mountRoute(app, detailRoute);
 
   const inspectRoute = defineRoute(
     {
@@ -162,7 +128,7 @@ export function registerWorkspacesRoutes(app: WorkspaceRouteHost, core: Scope,
       reply.send(okEnvelope({ isGit: await isGitRoot(core, req.body.root) }, req.id));
     },
   );
-  app.post(inspectRoute.path, inspectRoute.options, inspectRoute.handler as Parameters<WorkspaceRouteHost['post']>[2]);
+  mountRoute(app, inspectRoute);
 
   const createRoute = defineRoute(
     {
@@ -205,11 +171,7 @@ export function registerWorkspacesRoutes(app: WorkspaceRouteHost, core: Scope,
       reply.send(okEnvelope(await toWireWorkspace(core, ws), req.id));
     },
   );
-  app.post(
-    createRoute.path,
-    createRoute.options,
-    createRoute.handler as Parameters<WorkspaceRouteHost['post']>[2],
-  );
+  mountRoute(app, createRoute);
 
   const updateRoute = defineRoute(
     {
@@ -247,11 +209,7 @@ export function registerWorkspacesRoutes(app: WorkspaceRouteHost, core: Scope,
       reply.send(okEnvelope(req.query.view === 'catalog' ? toWireCatalogEntry(ws) : await toWireWorkspace(core, ws), req.id));
     },
   );
-  app.patch(
-    updateRoute.path,
-    updateRoute.options,
-    updateRoute.handler as Parameters<WorkspaceRouteHost['patch']>[2],
-  );
+  mountRoute(app, updateRoute);
 
   const deleteRoute = defineRoute(
     {
@@ -283,11 +241,7 @@ export function registerWorkspacesRoutes(app: WorkspaceRouteHost, core: Scope,
       reply.send(okEnvelope({ deleted: true as const }, req.id));
     },
   );
-  app.delete(
-    deleteRoute.path,
-    deleteRoute.options,
-    deleteRoute.handler as Parameters<WorkspaceRouteHost['delete']>[2],
-  );
+  mountRoute(app, deleteRoute);
 
   const getTrustRoute = defineRoute(
     {
@@ -311,11 +265,7 @@ export function registerWorkspacesRoutes(app: WorkspaceRouteHost, core: Scope,
       reply.send(okEnvelope({ trusted }, req.id));
     },
   );
-  app.get(
-    getTrustRoute.path,
-    getTrustRoute.options,
-    getTrustRoute.handler as Parameters<WorkspaceRouteHost['get']>[2],
-  );
+  mountRoute(app, getTrustRoute);
 
   const trustRoute = defineRoute(
     {
@@ -336,11 +286,7 @@ export function registerWorkspacesRoutes(app: WorkspaceRouteHost, core: Scope,
       reply.send(okEnvelope({ trusted: true }, req.id));
     },
   );
-  app.post(
-    trustRoute.path,
-    trustRoute.options,
-    trustRoute.handler as Parameters<WorkspaceRouteHost['post']>[2],
-  );
+  mountRoute(app, trustRoute);
 
   const untrustRoute = defineRoute(
     {
@@ -361,11 +307,7 @@ export function registerWorkspacesRoutes(app: WorkspaceRouteHost, core: Scope,
       reply.send(okEnvelope({ trusted: false }, req.id));
     },
   );
-  app.post(
-    untrustRoute.path,
-    untrustRoute.options,
-    untrustRoute.handler as Parameters<WorkspaceRouteHost['post']>[2],
-  );
+  mountRoute(app, untrustRoute);
 }
 
 type TrustReply = { send(payload: unknown): unknown };

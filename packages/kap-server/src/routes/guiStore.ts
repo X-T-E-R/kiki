@@ -10,28 +10,10 @@ import { z } from 'zod';
 
 import { okEnvelope } from '../envelope';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { IGuiStoreService } from '../services/guiStore/guiStore';
 
-interface GuiStoreRouteHost {
-  get(
-    path: string,
-    options: { schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; query?: unknown },
-      reply: { send(payload: unknown): void },
-    ) => Promise<void> | void,
-  ): unknown;
-  post(
-    path: string,
-    options: { schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; body?: unknown },
-      reply: { send(payload: unknown): void },
-    ) => Promise<void> | void,
-  ): unknown;
-}
-
-export function registerGuiStoreRoutes(app: GuiStoreRouteHost, store: IGuiStoreService): void {
+export function registerGuiStoreRoutes(app: RouteHost, store: IGuiStoreService): void {
   const getItemRoute = defineRoute(
     {
       method: 'GET',
@@ -47,11 +29,7 @@ export function registerGuiStoreRoutes(app: GuiStoreRouteHost, store: IGuiStoreS
       reply.send(okEnvelope({ value }, req.id));
     },
   );
-  app.get(
-    getItemRoute.path,
-    getItemRoute.options,
-    getItemRoute.handler as Parameters<GuiStoreRouteHost['get']>[2],
-  );
+  mountRoute(app, getItemRoute);
 
   const setItemRoute = defineRoute(
     {
@@ -69,11 +47,7 @@ export function registerGuiStoreRoutes(app: GuiStoreRouteHost, store: IGuiStoreS
       reply.send(okEnvelope(null, req.id));
     },
   );
-  app.post(
-    setItemRoute.path,
-    setItemRoute.options,
-    setItemRoute.handler as Parameters<GuiStoreRouteHost['post']>[2],
-  );
+  mountRoute(app, setItemRoute);
 
   const removeItemRoute = defineRoute(
     {
@@ -90,11 +64,7 @@ export function registerGuiStoreRoutes(app: GuiStoreRouteHost, store: IGuiStoreS
       reply.send(okEnvelope(null, req.id));
     },
   );
-  app.post(
-    removeItemRoute.path,
-    removeItemRoute.options,
-    removeItemRoute.handler as Parameters<GuiStoreRouteHost['post']>[2],
-  );
+  mountRoute(app, removeItemRoute);
 
   const clearRoute = defineRoute(
     {
@@ -109,11 +79,7 @@ export function registerGuiStoreRoutes(app: GuiStoreRouteHost, store: IGuiStoreS
       reply.send(okEnvelope(null, _req.id));
     },
   );
-  app.post(
-    clearRoute.path,
-    clearRoute.options,
-    clearRoute.handler as Parameters<GuiStoreRouteHost['post']>[2],
-  );
+  mountRoute(app, clearRoute);
 
   const lengthRoute = defineRoute(
     {
@@ -128,9 +94,5 @@ export function registerGuiStoreRoutes(app: GuiStoreRouteHost, store: IGuiStoreS
       reply.send(okEnvelope({ length }, req.id));
     },
   );
-  app.get(
-    lengthRoute.path,
-    lengthRoute.options,
-    lengthRoute.handler as Parameters<GuiStoreRouteHost['get']>[2],
-  );
+  mountRoute(app, lengthRoute);
 }

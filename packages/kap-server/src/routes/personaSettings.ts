@@ -7,14 +7,10 @@ import { z } from 'zod';
 import { errEnvelope, okEnvelope } from '../envelope';
 import { withSessionOperation } from '../lib/sessionOperationLease';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { readColdSessionMeta } from '../services/snapshot/coldSessionMeta';
 import { ensureMainAgent } from '../transport/mainAgent';
 import { mapError } from '../transport/errors';
-
-interface RouteHost {
-  get(path: string, options: { preHandler: unknown[]; schema?: Record<string, unknown> }, handler: (req: { id: string; params: unknown }, reply: { send(payload: unknown): unknown }) => Promise<void>): unknown;
-  post(path: string, options: { preHandler: unknown[]; schema?: Record<string, unknown> }, handler: (req: { id: string; params: unknown; body: unknown }, reply: { send(payload: unknown): unknown }) => Promise<void>): unknown;
-}
 
 export function registerPersonaSettingsRoutes(app: RouteHost, core: Scope): void {
   const params = z.object({ session_id: z.string().min(1) });
@@ -44,7 +40,7 @@ export function registerPersonaSettingsRoutes(app: RouteHost, core: Scope): void
     const data = await read(req.params.session_id);
     reply.send(data === undefined ? errEnvelope(ErrorCode.SESSION_NOT_FOUND, 'Session not found', req.id) : okEnvelope(data, req.id));
   });
-  app.get(get.path, get.options, get.handler as Parameters<RouteHost['get']>[2]);
+  mountRoute(app, get);
   const apply = defineRoute({
     method: 'POST', path: '/sessions/{session_id}/persona-settings', params, body: applyPersonaSettingsRequestSchema,
     success: { data: sessionPersonaSettingsSchema }, errors: { [ErrorCode.SESSION_NOT_FOUND]: {}, [ErrorCode.VALIDATION_FAILED]: {} },
@@ -71,5 +67,5 @@ export function registerPersonaSettingsRoutes(app: RouteHost, core: Scope): void
       reply.send(mapError(error, req.id));
     }
   });
-  app.post(apply.path, apply.options, apply.handler as Parameters<RouteHost['post']>[2]);
+  mountRoute(app, apply);
 }

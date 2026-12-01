@@ -49,35 +49,8 @@ describe('parseGoalCommand', () => {
     });
   });
 
-  it('parses next as an upcoming-goal command', () => {
-    expect(parseGoalCommand('next Ship release notes')).toEqual({
-      kind: 'next-add',
-      objective: 'Ship release notes',
-    });
-    expect(parseGoalCommand('next manage')).toEqual({ kind: 'next-manage' });
-    expect(parseGoalCommand('next -- manage release notes')).toEqual({
-      kind: 'next-add',
-      objective: 'manage release notes',
-    });
-  });
-
-  it('shows a hint for /goal next without an objective', () => {
-    expect(parseGoalCommand('next')).toEqual({
-      kind: 'error',
-      severity: 'hint',
-      message:
-        'Provide an upcoming goal objective, e.g. `/goal next Ship feature X`, or use `/goal next manage`.',
-    });
-  });
-
   it('rejects objectives longer than 4000 characters with a file-reference hint', () => {
     expect(parseGoalCommand('x'.repeat(4001))).toEqual({
-      kind: 'error',
-      restoreInput: true,
-      message:
-        'Goal objective is too long (max 4000 characters). Put long content in a file and reference the file path.',
-    });
-    expect(parseGoalCommand(`next ${'x'.repeat(4001)}`)).toEqual({
       kind: 'error',
       restoreInput: true,
       message:

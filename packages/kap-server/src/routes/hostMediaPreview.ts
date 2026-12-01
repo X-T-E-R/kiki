@@ -158,7 +158,7 @@ function includesAscii(header: Uint8Array, text: string): boolean {
   for (let index = 0; index <= limit; index += 1) {
     let found = true;
     for (let offset = 0; offset < text.length; offset += 1) {
-      if (header[index + offset] !== text.charCodeAt(offset)) { found = false; break; }
+      if (header[index + offset] !== text.codePointAt(offset)) { found = false; break; }
     }
     if (found) return true;
   }
@@ -167,7 +167,7 @@ function includesAscii(header: Uint8Array, text: string): boolean {
 
 function fourcc(header: Uint8Array, offset: number): string {
   if (header.byteLength < offset + 4) return '';
-  return String.fromCharCode(header[offset]!, header[offset + 1]!, header[offset + 2]!, header[offset + 3]!);
+  return String.fromCodePoint(header[offset]!, header[offset + 1]!, header[offset + 2]!, header[offset + 3]!);
 }
 
 function audioMimeFromMagic(header: Uint8Array): string | undefined {
@@ -441,7 +441,7 @@ export function registerHostMediaPreviewRoutes(
     }
   });
   app.post('/api/sessions/:sessionId/media-playback', async (req, reply) => withReplyCloseSignal(
-    reply as unknown as Parameters<typeof withReplyCloseSignal>[0],
+    reply,
     async (signal) => {
       let opened: Awaited<ReturnType<typeof openSessionMedia>> | undefined;
       let sessionId = '';
@@ -496,7 +496,7 @@ export function registerHostMediaPreviewRoutes(
     req,
   ));
   app.post('/api/sessions/:sessionId/host-pinned-playback', async (req, reply) => withReplyCloseSignal(
-    reply as unknown as Parameters<typeof withReplyCloseSignal>[0],
+    reply,
     async (signal) => {
       try {
         requireLocalClient(req);
@@ -609,7 +609,7 @@ async function sendHost(
     const range = applyRange(reply, pickHeader(req.headers, 'range'), stat.size, 'private, no-store', pickHeader(req.headers, 'if-range'), etag);
     if (range === 'unsatisfiable') {
       releaseStream();
-      return reply.send('');
+      return await reply.send('');
     }
     const created = createReadStream(grant.path, range === null ? undefined : { start: range.start, end: range.end });
     stream = created;
@@ -617,7 +617,7 @@ async function sendHost(
     reply.raw.once('close', stop);
     reply.raw.once('finish', releaseStream);
     created.once('close', () => { reply.raw.off('close', stop); releaseStream(); });
-    return reply.send(created);
+    return await reply.send(created);
   } catch (error) {
     stream?.destroy();
     releaseStream();
@@ -633,7 +633,7 @@ async function sendSession(
   reply: FastifyReply,
   onStreamClosed: () => void,
 ): Promise<unknown> {
-  return withReplyCloseSignal(reply as unknown as Parameters<typeof withReplyCloseSignal>[0], async (signal) => {
+  return withReplyCloseSignal(reply, async (signal) => {
     grant.activeStreams += 1;
     let releasedStream = false;
     const releaseStream = (): void => {
@@ -724,7 +724,7 @@ async function sendHostPinned(
   reply: FastifyReply,
   onStreamClosed: () => void,
 ): Promise<unknown> {
-  return withReplyCloseSignal(reply as unknown as Parameters<typeof withReplyCloseSignal>[0], async (signal) => {
+  return withReplyCloseSignal(reply, async (signal) => {
     grant.activeStreams += 1;
     let releasedStream = false;
     const releaseStream = (): void => {

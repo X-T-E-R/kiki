@@ -1,11 +1,11 @@
 import { type Scope } from '@kiki/agent-core-v2';
 import { z } from 'zod';
-import type { FastifyReply } from 'fastify';
 
 import { errEnvelope, okEnvelope } from '../envelope';
 import { requestLog } from '../lib/requestLog';
 import { withReplyCloseSignal } from '../procedures/requestSignal';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import {
   ErrorCode,
   searchMessagesBodySchema,
@@ -15,18 +15,6 @@ import {
 } from '@kiki/protocol';
 import type { GlobalSearchPage, GlobalSearchQuery } from '../search/contract';
 import { GlobalSearchError, IGlobalSearchService } from '../search/searchService';
-
-interface SearchRouteHost {
-  get(path: string, options: { preHandler: unknown[] }, handler: (req: { id: string }, reply: { send(payload: unknown): unknown }) => Promise<void>): unknown;
-  post(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; body: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-}
 
 const detailsSchema = z.array(z.object({ path: z.string(), message: z.string() }));
 
@@ -81,7 +69,7 @@ function toWirePage(page: GlobalSearchPage): SearchMessagesResponse {
   };
 }
 
-export function registerSearchRoutes(app: SearchRouteHost, core: Scope): void {
+export function registerSearchRoutes(app: RouteHost, core: Scope): void {
   const route = defineRoute(
     {
       method: 'POST',
@@ -97,7 +85,7 @@ export function registerSearchRoutes(app: SearchRouteHost, core: Scope): void {
     },
     async (req, reply) => {
       try {
-        const page = await withReplyCloseSignal(reply as FastifyReply, (signal) =>
+        const page = await withReplyCloseSignal(reply, (signal) =>
           core.accessor.get(IGlobalSearchService).search({ ...toServiceQuery(req.body), signal }), req);
         reply.send(okEnvelope(toWirePage(page), req.id));
       } catch (error) {
@@ -120,7 +108,7 @@ export function registerSearchRoutes(app: SearchRouteHost, core: Scope): void {
       }
     },
   );
-  app.post(route.path, route.options, route.handler as Parameters<SearchRouteHost['post']>[2]);
+  mountRoute(app, route);
   app.get('/search/status', { preHandler: [] }, async (req, reply) => {
     const status = await core.accessor.get(IGlobalSearchService).status();
     const indexer = status.indexer;

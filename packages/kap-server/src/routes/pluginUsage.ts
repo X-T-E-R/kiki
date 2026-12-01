@@ -10,12 +10,9 @@ import {
   type PluginUsageOverride,
 } from '@kiki/protocol';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { errEnvelope, okEnvelope } from '../envelope';
 
-interface Host {
-  get(path: string, options: { schema?: Record<string, unknown> }, handler: (...args: never[]) => unknown): unknown;
-  post(path: string, options: { schema?: Record<string, unknown> }, handler: (...args: never[]) => unknown): unknown;
-}
 export async function resolvePluginUsageWorkspace(core: Scope, target: PluginUsageTarget): Promise<Workspace | undefined> {
   const workspaceId = 'workspace_id' in target ? target.workspace_id : (await core.accessor.get(ISessionIndex).get(target.session_id))?.workspaceId;
   return workspaceId === undefined ? undefined : core.accessor.get(IWorkspaceService).get(workspaceId);
@@ -44,7 +41,7 @@ export async function readPluginUsage(core: Scope, workspace: Workspace, session
   return { home_id: bootstrap.spaceId ?? 'main', target: { workspace_id: workspace.id, name: workspace.name, root: workspace.root, session_id: sessionId },
     revision: status.revision, apply_state: status.applyState, errors: [...status.errors], plugins: items };
 }
-export function registerPluginUsageRoutes(app: Host, core: Scope): void {
+export function registerPluginUsageRoutes(app: RouteHost, core: Scope): void {
   const errors = { [ErrorCode.VALIDATION_FAILED]: {}, [ErrorCode.PLUGIN_NOT_FOUND]: {}, [ErrorCode.CAPABILITY_UNSUPPORTED]: {} };
   const read = defineRoute({ method: 'GET', path: '/plugins/usage', querystring: pluginUsageTargetSchema, success: { data: pluginUsageResponseSchema }, errors,
     description: 'Read effective workspace or session plugin use without resuming sessions', tags: ['plugins'] }, async (req, reply) => {
@@ -56,7 +53,7 @@ export function registerPluginUsageRoutes(app: Host, core: Scope): void {
     if (workspace === undefined) { reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, 'Workspace was not found', req.id)); return; }
     reply.send(okEnvelope(await readPluginUsage(core, workspace, 'session_id' in req.query ? req.query.session_id : undefined), req.id));
   });
-  app.get(read.path, read.options, read.handler as never);
+  mountRoute(app, read);
   const set = defineRoute({ method: 'POST', path: '/plugins/usage', body: pluginUsageRequestSchema, success: { data: pluginUsageResponseSchema }, errors,
     description: 'Choose or restore workspace defaults or explicit session activation', tags: ['plugins'] }, async (req, reply) => {
     const usage = core.accessor.get(IPluginUsageService);
@@ -75,5 +72,5 @@ export function registerPluginUsageRoutes(app: Host, core: Scope): void {
     } else applied = await usage.set({ workspaceId: workspace.id, pluginId: req.body.plugin_id, override: req.body.override });
     reply.send(okEnvelope(await readPluginUsage(core, workspace, sessionId, applied), req.id));
   });
-  app.post(set.path, set.options, set.handler as never);
+  mountRoute(app, set);
 }

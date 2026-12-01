@@ -7,7 +7,6 @@ import {
   GoalCompletionMessageComponent,
   GoalSetMessageComponent,
   GoalStatusMessageComponent,
-  UpcomingGoalAddedMessageComponent,
   goalPanelTitle,
 } from '#/tui/components/messages/goal-panel';
 import { STATUS_BULLET } from '#/tui/constant/symbols';
@@ -120,30 +119,6 @@ describe('GoalSetMessageComponent', () => {
   it('keeps the lifecycle line within narrow widths', () => {
     for (const width of [39, 20, 10, 4]) {
       for (const line of new GoalSetMessageComponent().render(width)) {
-        expect(visibleWidth(line)).toBeLessThanOrEqual(width);
-      }
-    }
-  });
-});
-
-describe('UpcomingGoalAddedMessageComponent', () => {
-  it('renders the upcoming-goal confirmation like the goal-set lifecycle line', () => {
-    const rendered = new UpcomingGoalAddedMessageComponent().render(80);
-
-    expect(strip(rendered)).toBe(
-      '\n● Upcoming goal added. It will start after the current goal is complete.',
-    );
-    expect(rendered[1]).toBe(
-      chalk.hex(darkColors.primary).bold(STATUS_BULLET) +
-        chalk.hex(darkColors.primary).bold(
-          'Upcoming goal added. It will start after the current goal is complete.',
-        ),
-    );
-  });
-
-  it('wraps the upcoming-goal confirmation within narrow widths', () => {
-    for (const width of [39, 20, 10, 4]) {
-      for (const line of new UpcomingGoalAddedMessageComponent().render(width)) {
         expect(visibleWidth(line)).toBeLessThanOrEqual(width);
       }
     }

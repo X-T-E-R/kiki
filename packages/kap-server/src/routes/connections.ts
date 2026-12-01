@@ -1,21 +1,11 @@
 import { okEnvelope } from '../envelope';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { type IConnectionRegistry } from '../transport/ws/connectionRegistry';
 import { connectionsListResponseSchema } from '@kiki/protocol';
 
-interface ConnectionsRouteHost {
-  get(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-}
-
 export function registerConnectionsRoutes(
-  app: ConnectionsRouteHost,
+  app: RouteHost,
   registry: IConnectionRegistry,
 ): void {
   const listRoute = defineRoute(
@@ -36,13 +26,9 @@ export function registerConnectionsRoutes(
           has_client_hello: conn.hasClientHello,
           subscriptions: [...conn.subscriptionSessionIds],
         }))
-        .sort((a, b) => a.connected_at.localeCompare(b.connected_at));
+        .toSorted((a, b) => a.connected_at.localeCompare(b.connected_at));
       reply.send(okEnvelope({ connections }, req.id));
     },
   );
-  app.get(
-    listRoute.path,
-    listRoute.options,
-    listRoute.handler as Parameters<ConnectionsRouteHost['get']>[2],
-  );
+  mountRoute(app, listRoute);
 }

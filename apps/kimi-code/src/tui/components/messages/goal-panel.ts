@@ -62,17 +62,6 @@ export class GoalSetMessageComponent implements Component {
   }
 }
 
-export class UpcomingGoalAddedMessageComponent implements Component {
-  invalidate(): void {}
-
-  render(width: number): string[] {
-    return renderLifecycleLine(
-      'Upcoming goal added. It will start after the current goal is complete.',
-      width,
-    );
-  }
-}
-
 export class GoalCompletionMessageComponent implements Component {
   constructor(private readonly message: string) {}
 

@@ -6,6 +6,7 @@ import {
   type ExternalDispatchView,
   type ISessionExternalDelegationService as ExternalDelegationService,
 } from '@kiki/agent-core-v2';
+import Fastify, { type RouteHandlerMethod } from 'fastify';
 import { beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 
 import { registerV2ExternalDelegationRoutes } from '../src/routes/v2/externalDelegation';
@@ -13,27 +14,6 @@ import { registerV2ExternalDelegationRoutes } from '../src/routes/v2/externalDel
 const mainAgent = vi.hoisted(() => ({ ensure: vi.fn() }));
 
 vi.mock('../src/transport/mainAgent', () => ({ ensureMainAgent: mainAgent.ensure }));
-
-type Handler = (
-  req: {
-    readonly id: string;
-    readonly params: unknown;
-    readonly body?: unknown;
-    readonly headers: Record<string, string | string[] | undefined>;
-    readonly log: {
-      info(bindings: Record<string, unknown>, message: string): void;
-      warn(bindings: Record<string, unknown>, message: string): void;
-    };
-  },
-  reply: {
-    readonly raw: {
-      readonly writableFinished: boolean;
-      once(event: 'close', listener: () => void): void;
-      off(event: 'close', listener: () => void): void;
-    };
-    send(payload: unknown): unknown;
-  },
-) => Promise<void>;
 
 const authorityConfig = {
   principalId: 'example-principal',
@@ -59,7 +39,7 @@ const dispatchView: ExternalDispatchView = {
 };
 
 describe('external delegation route projection', () => {
-  let handlers: Map<string, Handler>;
+  let handlers: Map<string, RouteHandlerMethod>;
   let logger = {
     info: vi.fn<(bindings: Record<string, unknown>, message: string) => void>(),
     warn: vi.fn<(bindings: Record<string, unknown>, message: string) => void>(),
@@ -100,15 +80,11 @@ describe('external delegation route projection', () => {
     release.mockReset();
     acquire.mockResolvedValue({ handle: { accessor: { get: () => service } }, dispose: release });
     mainAgent.ensure.mockResolvedValue(undefined);
-    registerV2ExternalDelegationRoutes(
-      {
-        post: (path, _options, handler) => {
-          handlers.set(path, handler);
-        },
-      },
-      core,
-      authorityConfig,
-    );
+    const app = Fastify();
+    app.addHook('onRoute', (routeOptions) => {
+      handlers.set(routeOptions.url, routeOptions.handler);
+    });
+    registerV2ExternalDelegationRoutes(app, core, authorityConfig);
   });
 
   it('registers the twelve external delegation commands', () => {
@@ -130,12 +106,12 @@ describe('external delegation route projection', () => {
 
   it('returns an explicit disabled-edge response', async () => {
     handlers.clear();
+    const disabledApp = Fastify();
+    disabledApp.addHook('onRoute', (routeOptions) => {
+      handlers.set(routeOptions.url, routeOptions.handler);
+    });
     registerV2ExternalDelegationRoutes(
-      {
-        post: (path, _options, handler) => {
-          handlers.set(path, handler);
-        },
-      },
+      disabledApp,
       core,
       {
         ...authorityConfig,
@@ -535,7 +511,7 @@ describe('external delegation route projection', () => {
   }> {
     const handler = handlers.get(`/sessions/:session_id/external-delegation/${action}`);
     expect(handler).toBeDefined();
-    await handler!(
+    await Reflect.apply(handler!, undefined, [
       {
         id: `request-${action}`,
         params: { session_id: 'session-operator' },
@@ -544,7 +520,7 @@ describe('external delegation route projection', () => {
         log: logger,
       },
       routeReply.reply,
-    );
+    ]);
     return routeReply.payload() as {
       code: number;
       msg?: string;

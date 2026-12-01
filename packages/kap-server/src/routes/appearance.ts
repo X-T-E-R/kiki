@@ -34,43 +34,12 @@ import { readSpaceHome } from '@kiki/agent-core-v2/app/bootstrap/spaceHome';
 import { isBlockedIp } from '@kiki/agent-core-v2/app/plugin/networkSafety';
 import { z } from 'zod';
 
+import type { FastifyReply } from 'fastify';
 import { buildStoredZip } from '../lib/storedZip';
 import { parseRangeHeader, pickHeader } from '../lib/httpRange';
 import { ZipReadError, readZipEntries, type ZipFileEntry } from '../lib/zipReader';
 import { defineRoute } from '../middleware/defineRoute';
-
-interface AppearanceRequest {
-  readonly id: string;
-  readonly body: unknown;
-  readonly params: unknown;
-  readonly query: unknown;
-  readonly headers: Record<string, unknown>;
-}
-
-interface AppearanceReply {
-  type(mime: string): AppearanceReply;
-  header(name: string, value: string | number): AppearanceReply;
-  code(status: number): AppearanceReply;
-  send(payload: unknown): unknown;
-}
-
-type AppearanceHandler = (req: AppearanceRequest, reply: AppearanceReply) => unknown;
-type RouteOptions = { preHandler: unknown[]; schema?: Record<string, unknown>; bodyLimit?: number };
-
-interface AppearanceScopedHost {
-  get(path: string, options: RouteOptions, handler: AppearanceHandler): unknown;
-  post(path: string, options: RouteOptions, handler: AppearanceHandler): unknown;
-  delete(path: string, options: RouteOptions, handler: AppearanceHandler): unknown;
-  addContentTypeParser(
-    contentType: string | string[],
-    options: { parseAs: 'buffer'; bodyLimit: number },
-    parser: (req: unknown, body: Buffer, done: (err: Error | null, body?: unknown) => void) => void,
-  ): unknown;
-}
-
-interface AppearanceRouteHost {
-  register(plugin: (scoped: AppearanceScopedHost) => Promise<void>): unknown;
-}
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 
 /** Where appearance packs live: `<homeDir>/themes`, the directory skin files share. */
 export interface AppearanceRouteOptions {
@@ -451,7 +420,7 @@ async function installPack(themesDir: string, buffer: Buffer, replace: boolean):
   return { pack: summaryOf(pack, bytes), replaced: exists };
 }
 
-function sendError(reply: AppearanceReply, req: AppearanceRequest, error: unknown): void {
+function sendError(reply: FastifyReply, req: { readonly id: string }, error: unknown): void {
   if (error instanceof PackError) {
     reply.send(errEnvelope(error.code, error.message, req.id));
     return;
@@ -467,7 +436,7 @@ function sendError(reply: AppearanceReply, req: AppearanceRequest, error: unknow
  * parser is scoped to this plugin, so no other route starts accepting
  * archives.
  */
-export function registerAppearanceRoutes(app: AppearanceRouteHost, _core: Scope, opts: AppearanceRouteOptions): void {
+export function registerAppearanceRoutes(app: RouteHost, _core: Scope, opts: AppearanceRouteOptions): void {
   const { themesDir } = opts;
   let inheritedDirs = opts.inheritedThemesDirs;
   if (inheritedDirs === undefined) {
@@ -493,7 +462,7 @@ export function registerAppearanceRoutes(app: AppearanceRouteHost, _core: Scope,
         reply.send(okEnvelope(await listPacks(themesDir, inheritedDirs), req.id));
       },
     );
-    scoped.get(list.path, list.options, list.handler as unknown as AppearanceHandler);
+    mountRoute(scoped, list);
 
     const get = defineRoute(
       {
@@ -511,11 +480,11 @@ export function registerAppearanceRoutes(app: AppearanceRouteHost, _core: Scope,
           const { pack, bytes } = await readPackDir(await packDirFor(themesDir, inheritedDirs, packId));
           reply.send(okEnvelope({ pack, bytes }, req.id));
         } catch (error) {
-          sendError(reply as unknown as AppearanceReply, req as unknown as AppearanceRequest, error);
+          sendError(reply, req, error);
         }
       },
     );
-    scoped.get(get.path, get.options, get.handler as unknown as AppearanceHandler);
+    mountRoute(scoped, get);
 
     const file = defineRoute(
       {
@@ -527,7 +496,6 @@ export function registerAppearanceRoutes(app: AppearanceRouteHost, _core: Scope,
         tags: ['skins'],
       },
       async (req, reply) => {
-        const r = reply as unknown as AppearanceReply;
         const { pack_id: packId, file: name } = req.params;
         try {
           const dir = await packDirFor(themesDir, inheritedDirs, packId);
@@ -540,35 +508,35 @@ export function registerAppearanceRoutes(app: AppearanceRouteHost, _core: Scope,
           const info = await stat(path);
           const size = info.size;
           const etag = `"${packId}-${name}-${size}-${Math.floor(info.mtimeMs)}"`;
-          r.type(mime)
+          reply.type(mime)
             .header('accept-ranges', 'bytes')
             .header('etag', etag)
             .header('cache-control', 'private, max-age=3600')
             .header('x-content-type-options', 'nosniff')
             .header('content-security-policy', "default-src 'none'; sandbox");
           if (pickHeader(req.headers, 'range') === undefined && pickHeader(req.headers, 'if-none-match') === etag) {
-            r.code(304).send(null);
+            reply.code(304).send(null);
             return;
           }
           const range = parseRangeHeader(pickHeader(req.headers, 'range'), size);
           if (range !== null) {
             const slice = createReadStream(path, { start: range.start, end: range.end });
             slice.on('error', () => { slice.destroy(); });
-            return r.header('content-range', `bytes ${range.start}-${range.end}/${size}`)
+            return await reply.header('content-range', `bytes ${range.start}-${range.end}/${size}`)
               .header('content-length', range.length)
               .code(206)
-              .send(slice) as unknown as void;
+              .send(slice);
           }
           const stream = createReadStream(path);
           stream.on('error', () => { stream.destroy(); });
-          return r.header('content-length', size).code(200).send(stream) as unknown as void;
+          return await reply.header('content-length', size).code(200).send(stream);
         } catch (error) {
-          r.code(404);
-          sendError(r, req as unknown as AppearanceRequest, error);
+          reply.code(404);
+          sendError(reply, req, error);
         }
       },
     );
-    scoped.get(file.path, file.options, file.handler as unknown as AppearanceHandler);
+    mountRoute(scoped, file);
     const install = defineRoute(
       {
         method: 'POST',
@@ -581,20 +549,20 @@ export function registerAppearanceRoutes(app: AppearanceRouteHost, _core: Scope,
         tags: ['skins'],
       },
       async (req, reply) => {
-        const body = (req as unknown as AppearanceRequest).body;
+        const body = req.body;
         if (!Buffer.isBuffer(body)) {
           reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, 'send the pack as an application/zip body', req.id));
           return;
         }
         try {
-          const replace = (req as unknown as { query: { replace?: string } }).query.replace === 'true';
+          const replace = req.query.replace === 'true';
           reply.send(okEnvelope(await installPack(themesDir, body, replace), req.id));
         } catch (error) {
-          sendError(reply as unknown as AppearanceReply, req as unknown as AppearanceRequest, error);
+          sendError(reply, req, error);
         }
       },
     );
-    scoped.post(install.path, { ...install.options, bodyLimit: APPEARANCE_LIMITS.packBytes }, install.handler as unknown as AppearanceHandler);
+    mountRoute(scoped, install, { bodyLimit: APPEARANCE_LIMITS.packBytes });
 
     const remove = defineRoute(
       {
@@ -617,7 +585,7 @@ export function registerAppearanceRoutes(app: AppearanceRouteHost, _core: Scope,
         reply.send(okEnvelope({ removed: true }, req.id));
       },
     );
-    scoped.delete(remove.path, remove.options, remove.handler as unknown as AppearanceHandler);
+    mountRoute(scoped, remove);
 
     const exportRoute = defineRoute(
       {
@@ -629,24 +597,23 @@ export function registerAppearanceRoutes(app: AppearanceRouteHost, _core: Scope,
         tags: ['skins'],
       },
       async (req, reply) => {
-        const r = reply as unknown as AppearanceReply;
         const { pack_id: packId } = req.params;
         try {
           const dir = await packDirFor(themesDir, inheritedDirs, packId);
           const { pack } = await readPackDir(dir);
           const names = [APPEARANCE_PACK_MANIFEST, ...appearancePackFiles(pack)];
           const entries = await Promise.all(names.map(async (name) => ({ name, data: await readFile(join(dir, name)) })));
-          r.type('application/zip')
+          reply.type('application/zip')
             .header('content-disposition', `attachment; filename="${packId}.kiki-pack.zip"`)
             .code(200)
             .send(buildStoredZip(entries));
         } catch (error) {
-          r.code(404);
-          sendError(r, req as unknown as AppearanceRequest, error);
+          reply.code(404);
+          sendError(reply, req, error);
         }
       },
     );
-    scoped.get(exportRoute.path, exportRoute.options, exportRoute.handler as unknown as AppearanceHandler);
+    mountRoute(scoped, exportRoute);
 
     const fetchRoute = defineRoute(
       {
@@ -658,20 +625,19 @@ export function registerAppearanceRoutes(app: AppearanceRouteHost, _core: Scope,
         tags: ['skins'],
       },
       async (req, reply) => {
-        const r = reply as unknown as AppearanceReply;
         try {
           const { bytes, mime, name } = await fetchRemoteMedia(req.body.url, opts.resolveHost, opts.fetchImpl);
-          r.type(mime)
+          reply.type(mime)
             .header('x-kiki-media-name', encodeURIComponent(name))
             .header('x-content-type-options', 'nosniff')
             .code(200)
             .send(bytes);
         } catch (error) {
-          r.code(422);
-          sendError(r, req as unknown as AppearanceRequest, error);
+          reply.code(422);
+          sendError(reply, req, error);
         }
       },
     );
-    scoped.post(fetchRoute.path, fetchRoute.options, fetchRoute.handler as unknown as AppearanceHandler);
+    mountRoute(scoped, fetchRoute);
   });
 }

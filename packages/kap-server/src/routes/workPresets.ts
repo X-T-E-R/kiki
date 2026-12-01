@@ -12,15 +12,9 @@ import {
   ErrorCode,
 } from '@kiki/protocol';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { errEnvelope, okEnvelope } from '../envelope';
 import { WorkPresetManager, type PresetPluginSource } from '../services/workPresets/manager';
-
-interface Host {
-  get(path: string, options: { schema?: Record<string, unknown> }, handler: (...args: never[]) => unknown): unknown;
-  post(path: string, options: { schema?: Record<string, unknown> }, handler: (...args: never[]) => unknown): unknown;
-  patch(path: string, options: { schema?: Record<string, unknown> }, handler: (...args: never[]) => unknown): unknown;
-  delete(path: string, options: { schema?: Record<string, unknown> }, handler: (...args: never[]) => unknown): unknown;
-}
 
 interface WorkPresetRouteOptions {
   readonly marketplaceUrl?: () => string | undefined;
@@ -30,7 +24,7 @@ function presetSources(marketplace: PluginMarketplace): ReadonlyMap<string, Pres
   return new Map(marketplace.plugins.filter((entry) => entry.source !== '').map((entry) => [entry.id, { source: entry.source, sha256: entry.sha256 }]));
 }
 
-export function registerWorkPresetRoutes(app: Host, scope: Scope, options: WorkPresetRouteOptions = {}): void {
+export function registerWorkPresetRoutes(app: RouteHost, scope: Scope, options: WorkPresetRouteOptions = {}): void {
   const bootstrap = scope.accessor.get(IBootstrapService);
   let published: Promise<ReadonlyMap<string, PresetPluginSource>> | undefined;
   const sources = async (usePublished = false): Promise<ReadonlyMap<string, PresetPluginSource>> => {
@@ -71,7 +65,7 @@ export function registerWorkPresetRoutes(app: Host, scope: Scope, options: WorkP
     try { reply.send(okEnvelope(await manager.list(), req.id)); }
     catch (error) { reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, String(error), req.id)); }
   });
-  app.get(list.path, list.options, list.handler as never);
+  mountRoute(app, list);
   const enable = defineRoute({ method: 'POST', path: '/work-presets/{id}/enable', params: workPresetParamsSchema, body: enableWorkPresetRequestSchema,
     success: { data: workPresetMutationResponseSchema }, errors, description: 'Explicitly enable a work mode and install its missing packages with source consent', tags: ['work-presets'] }, async (req, reply) => {
     await scope.accessor.get(IConfigService).ready;
@@ -82,7 +76,7 @@ export function registerWorkPresetRoutes(app: Host, scope: Scope, options: WorkP
     try { reply.send(okEnvelope(await manager.enable(req.params.id, req.body.install_prerequisites), req.id)); }
     catch (error) { reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, String(error), req.id)); }
   });
-  app.post(enable.path, enable.options, enable.handler as never);
+  mountRoute(app, enable);
   const update = defineRoute({ method: 'PATCH', path: '/work-presets/{id}', params: workPresetParamsSchema, body: updateWorkPresetRequestSchema,
     success: { data: workPresetMutationResponseSchema }, errors, description: 'Customize or disable one mode without changing shared plugins or session bindings', tags: ['work-presets'] }, async (req, reply) => {
     await scope.accessor.get(IConfigService).ready;
@@ -93,7 +87,7 @@ export function registerWorkPresetRoutes(app: Host, scope: Scope, options: WorkP
     try { reply.send(okEnvelope(await manager.update(req.params.id, req.body), req.id)); }
     catch (error) { reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, String(error), req.id)); }
   });
-  app.patch(update.path, update.options, update.handler as never);
+  mountRoute(app, update);
   const remove = defineRoute({ method: 'DELETE', path: '/work-presets/{id}', params: workPresetParamsSchema,
     success: { data: workPresetMutationResponseSchema }, errors, description: 'Remove a mode while retaining all plugins, sessions and documents', tags: ['work-presets'] }, async (req, reply) => {
     await scope.accessor.get(IConfigService).ready;
@@ -104,5 +98,5 @@ export function registerWorkPresetRoutes(app: Host, scope: Scope, options: WorkP
     try { reply.send(okEnvelope(await manager.remove(req.params.id), req.id)); }
     catch (error) { reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, String(error), req.id)); }
   });
-  app.delete(remove.path, remove.options, remove.handler as never);
+  mountRoute(app, remove);
 }

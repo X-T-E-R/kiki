@@ -53,49 +53,11 @@ import {
 import { IMemorySelector } from '@kiki/agent-core-v2/app/memory/memorySelector';
 import { moveReviewerKeyToConnection } from '@kiki/agent-core-v2/app/kosongConfig/reviewerConnection';
 
+import type { FastifyReply } from 'fastify';
 import { errEnvelope, okEnvelope } from '../envelope';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { parseActionSuffix } from './action-suffix';
-
-interface ModelCatalogRouteHost {
-  get(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-  post(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; body: unknown; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-  patch(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; body: unknown; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-  delete(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-}
-
-interface StatusReply {
-  code(status: number): StatusReply;
-  send(payload?: unknown): unknown;
-}
 
 const providerIdParamSchema = z.object({
   provider_id: z.string().min(1),
@@ -147,12 +109,12 @@ async function loadOAuth(core: Scope): Promise<IOAuthService> {
   return core.accessor.get(IOAuthService);
 }
 
-export function registerModelCatalogRoutes(app: ModelCatalogRouteHost, core: Scope): void {
+export function registerModelCatalogRoutes(app: RouteHost, core: Scope): void {
   const decisionProbeRoute = defineRoute({ method: 'POST', path: '/decision/probe', body: decisionConnectionProbeInputSchema,
     success: { data: decisionConnectionProbeResultSchema }, tags: ['models'], operationId: 'probeDecisionConnection' }, async (req, reply) => {
     await loadCatalog(core);
     const controller = new AbortController();
-    const raw = (reply as unknown as { raw?: import('node:http').ServerResponse }).raw;
+    const raw = reply.raw;
     const onClose = () => { if (raw?.writableFinished !== true) controller.abort('aborted'); };
     raw?.once('close', onClose);
     const subscription = core.accessor.get(IConfigService).onDidChangeConfiguration((event) => {
@@ -169,7 +131,7 @@ export function registerModelCatalogRoutes(app: ModelCatalogRouteHost, core: Sco
       raw?.removeListener('close', onClose);
     }
   });
-  app.post(decisionProbeRoute.path, decisionProbeRoute.options, decisionProbeRoute.handler as Parameters<ModelCatalogRouteHost['post']>[2]);
+  mountRoute(app, decisionProbeRoute);
   const moveReviewerRoute = defineRoute({ method: 'POST', path: '/decision/move-reviewer-key', body: moveReviewerKeyInputSchema,
     success: { data: moveReviewerKeyResultSchema }, errors: { [ErrorCode.VALIDATION_FAILED]: {}, [ErrorCode.PROVIDER_ALREADY_EXISTS]: {} }, tags: ['models'], operationId: 'moveReviewerKey' }, async (req, reply) => {
     await enqueueWrite(async () => {
@@ -180,7 +142,7 @@ export function registerModelCatalogRoutes(app: ModelCatalogRouteHost, core: Sco
       } catch (error) { if (!sendMappedError(reply, req.id, error)) throw error; }
     });
   });
-  app.post(moveReviewerRoute.path, moveReviewerRoute.options, moveReviewerRoute.handler as Parameters<ModelCatalogRouteHost['post']>[2]);
+  mountRoute(app, moveReviewerRoute);
   const discoveredModelsRoute = defineRoute(
     {
       method: 'GET',
@@ -194,11 +156,7 @@ export function registerModelCatalogRoutes(app: ModelCatalogRouteHost, core: Sco
       reply.send(okEnvelope(await (await loadDiscovery(core)).listDiscoveredModels(), req.id));
     },
   );
-  app.get(
-    discoveredModelsRoute.path,
-    discoveredModelsRoute.options,
-    discoveredModelsRoute.handler as Parameters<ModelCatalogRouteHost['get']>[2],
-  );
+  mountRoute(app, discoveredModelsRoute);
 
   const listModelsRoute = defineRoute(
     {
@@ -214,11 +172,7 @@ export function registerModelCatalogRoutes(app: ModelCatalogRouteHost, core: Sco
       reply.send(okEnvelope({ items }, req.id));
     },
   );
-  app.get(
-    listModelsRoute.path,
-    listModelsRoute.options,
-    listModelsRoute.handler as Parameters<ModelCatalogRouteHost['get']>[2],
-  );
+  mountRoute(app, listModelsRoute);
 
   const getModelRoute = defineRoute(
     {
@@ -238,24 +192,20 @@ export function registerModelCatalogRoutes(app: ModelCatalogRouteHost, core: Sco
       try {
         const model = await (await loadMutation(core)).readModel(req.params.model_id);
         reply.send(okEnvelope(model, req.id));
-      } catch (err) {
-        if (isError2(err) && err.code === 'model.not_found') {
+      } catch (error) {
+        if (isError2(error) && error.code === 'model.not_found') {
           const pluginModel = await findPluginCatalogModel(core, req.params.model_id);
           if (pluginModel !== undefined) {
             reply.send(okEnvelope(toReadonlyPluginModelEntity(pluginModel), req.id));
             return;
           }
         }
-        if (sendMappedError(reply, req.id, err)) return;
-        throw err;
+        if (sendMappedError(reply, req.id, error)) return;
+        throw error;
       }
     },
   );
-  app.get(
-    getModelRoute.path,
-    getModelRoute.options,
-    getModelRoute.handler as Parameters<ModelCatalogRouteHost['get']>[2],
-  );
+  mountRoute(app, getModelRoute);
 
   const createModelRoute = defineRoute(
     {
@@ -277,19 +227,15 @@ export function registerModelCatalogRoutes(app: ModelCatalogRouteHost, core: Sco
       await enqueueWrite(async () => {
         try {
           const model = await (await loadMutation(core)).createModel(req.body);
-          (reply as unknown as StatusReply).code(201).send(okEnvelope(model, req.id));
-        } catch (err) {
-          if (sendMappedError(reply, req.id, err)) return;
-          throw err;
+          reply.code(201).send(okEnvelope(model, req.id));
+        } catch (error) {
+          if (sendMappedError(reply, req.id, error)) return;
+          throw error;
         }
       });
     },
   );
-  app.post(
-    createModelRoute.path,
-    createModelRoute.options,
-    createModelRoute.handler as Parameters<ModelCatalogRouteHost['post']>[2],
-  );
+  mountRoute(app, createModelRoute);
 
   const patchModelRoute = defineRoute(
     {
@@ -316,8 +262,8 @@ export function registerModelCatalogRoutes(app: ModelCatalogRouteHost, core: Sco
             req.body,
           );
           reply.send(okEnvelope(model, req.id));
-        } catch (err) {
-          if (isError2(err) && err.code === 'model.not_found') {
+        } catch (error) {
+          if (isError2(error) && error.code === 'model.not_found') {
             const pluginModel = await findPluginCatalogModel(core, req.params.model_id);
             if (pluginModel !== undefined) {
               reply.send(
@@ -330,17 +276,13 @@ export function registerModelCatalogRoutes(app: ModelCatalogRouteHost, core: Sco
               return;
             }
           }
-          if (sendMappedError(reply, req.id, err)) return;
-          throw err;
+          if (sendMappedError(reply, req.id, error)) return;
+          throw error;
         }
       });
     },
   );
-  app.patch(
-    patchModelRoute.path,
-    patchModelRoute.options,
-    patchModelRoute.handler as Parameters<ModelCatalogRouteHost['patch']>[2],
-  );
+  mountRoute(app, patchModelRoute);
 
   const deleteModelRoute = defineRoute(
     {
@@ -363,9 +305,9 @@ export function registerModelCatalogRoutes(app: ModelCatalogRouteHost, core: Sco
       await enqueueWrite(async () => {
         try {
           await (await loadMutation(core)).deleteModel(req.params.model_id);
-          (reply as unknown as StatusReply).code(204).send();
-        } catch (err) {
-          if (isError2(err) && err.code === 'model.not_found') {
+          reply.code(204).send();
+        } catch (error) {
+          if (isError2(error) && error.code === 'model.not_found') {
             const pluginModel = await findPluginCatalogModel(core, req.params.model_id);
             if (pluginModel !== undefined) {
               reply.send(
@@ -378,17 +320,13 @@ export function registerModelCatalogRoutes(app: ModelCatalogRouteHost, core: Sco
               return;
             }
           }
-          if (sendMappedError(reply, req.id, err)) return;
-          throw err;
+          if (sendMappedError(reply, req.id, error)) return;
+          throw error;
         }
       });
     },
   );
-  app.delete(
-    deleteModelRoute.path,
-    deleteModelRoute.options,
-    deleteModelRoute.handler as Parameters<ModelCatalogRouteHost['delete']>[2],
-  );
+  mountRoute(app, deleteModelRoute);
 
   const setDefaultModelRoute = defineRoute(
     {
@@ -420,17 +358,13 @@ export function registerModelCatalogRoutes(app: ModelCatalogRouteHost, core: Sco
         }
         const result = await (await loadCatalog(core)).setDefaultModel(parsed.id);
         reply.send(okEnvelope(result, req.id));
-      } catch (err) {
-        if (sendMappedError(reply, req.id, err)) return;
-        throw err;
+      } catch (error) {
+        if (sendMappedError(reply, req.id, error)) return;
+        throw error;
       }
     },
   );
-  app.post(
-    setDefaultModelRoute.path,
-    setDefaultModelRoute.options,
-    setDefaultModelRoute.handler as Parameters<ModelCatalogRouteHost['post']>[2],
-  );
+  mountRoute(app, setDefaultModelRoute);
 
   const listProvidersRoute = defineRoute(
     {
@@ -446,11 +380,7 @@ export function registerModelCatalogRoutes(app: ModelCatalogRouteHost, core: Sco
       reply.send(okEnvelope({ items }, req.id));
     },
   );
-  app.get(
-    listProvidersRoute.path,
-    listProvidersRoute.options,
-    listProvidersRoute.handler as Parameters<ModelCatalogRouteHost['get']>[2],
-  );
+  mountRoute(app, listProvidersRoute);
 
   const healthRoute = defineRoute({
     method: 'GET',
@@ -464,8 +394,7 @@ export function registerModelCatalogRoutes(app: ModelCatalogRouteHost, core: Sco
     const results = await Promise.all(providers.map((provider) => health.latest(provider.id).catch(() => undefined)));
     reply.send(okEnvelope({ items: results.filter((result) => result !== undefined) }, req.id));
   });
-  app.get(healthRoute.path, healthRoute.options,
-    healthRoute.handler as Parameters<ModelCatalogRouteHost['get']>[2]);
+  mountRoute(app, healthRoute);
 
   const createProviderRoute = defineRoute(
     {
@@ -486,19 +415,15 @@ export function registerModelCatalogRoutes(app: ModelCatalogRouteHost, core: Sco
       await enqueueWrite(async () => {
         try {
           const provider = await (await loadMutation(core)).createProvider(req.body);
-          (reply as unknown as StatusReply).code(201).send(okEnvelope(provider, req.id));
-        } catch (err) {
-          if (sendMappedError(reply, req.id, err)) return;
-          throw err;
+          reply.code(201).send(okEnvelope(provider, req.id));
+        } catch (error) {
+          if (sendMappedError(reply, req.id, error)) return;
+          throw error;
         }
       });
     },
   );
-  app.post(
-    createProviderRoute.path,
-    createProviderRoute.options,
-    createProviderRoute.handler as Parameters<ModelCatalogRouteHost['post']>[2],
-  );
+  mountRoute(app, createProviderRoute);
 
   const patchProviderRoute = defineRoute(
     {
@@ -528,18 +453,14 @@ export function registerModelCatalogRoutes(app: ModelCatalogRouteHost, core: Sco
           reply.send(
             okEnvelope({ provider: stripRevision(provider), revision: provider.revision }, req.id),
           );
-        } catch (err) {
-          if (sendMappedError(reply, req.id, err)) return;
-          throw err;
+        } catch (error) {
+          if (sendMappedError(reply, req.id, error)) return;
+          throw error;
         }
       });
     },
   );
-  app.patch(
-    patchProviderRoute.path,
-    patchProviderRoute.options,
-    patchProviderRoute.handler as Parameters<ModelCatalogRouteHost['patch']>[2],
-  );
+  mountRoute(app, patchProviderRoute);
 
   const probeProviderRoute = defineRoute(
     {
@@ -557,11 +478,7 @@ export function registerModelCatalogRoutes(app: ModelCatalogRouteHost, core: Sco
       reply.send(okEnvelope(result, req.id));
     },
   );
-  app.post(
-    probeProviderRoute.path,
-    probeProviderRoute.options,
-    probeProviderRoute.handler as Parameters<ModelCatalogRouteHost['post']>[2],
-  );
+  mountRoute(app, probeProviderRoute);
 
   const refreshProvidersRoute = defineRoute(
     {
@@ -613,11 +530,7 @@ export function registerModelCatalogRoutes(app: ModelCatalogRouteHost, core: Sco
       reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, `unsupported action: ${raw}`, req.id));
     },
   );
-  app.post(
-    refreshProvidersRoute.path,
-    refreshProvidersRoute.options,
-    refreshProvidersRoute.handler as Parameters<ModelCatalogRouteHost['post']>[2],
-  );
+  mountRoute(app, refreshProvidersRoute);
 
   const refreshProviderRoute = defineRoute(
     {
@@ -661,17 +574,13 @@ export function registerModelCatalogRoutes(app: ModelCatalogRouteHost, core: Sco
           apiKey: req.body?.api_key,
         });
         reply.send(okEnvelope(result, req.id));
-      } catch (err) {
-        if (sendMappedError(reply, req.id, err)) return;
-        throw err;
+      } catch (error) {
+        if (sendMappedError(reply, req.id, error)) return;
+        throw error;
       }
     },
   );
-  app.post(
-    refreshProviderRoute.path,
-    refreshProviderRoute.options,
-    refreshProviderRoute.handler as Parameters<ModelCatalogRouteHost['post']>[2],
-  );
+  mountRoute(app, refreshProviderRoute);
 
   const getProviderRoute = defineRoute(
     {
@@ -693,17 +602,13 @@ export function registerModelCatalogRoutes(app: ModelCatalogRouteHost, core: Sco
         const { provider_id } = req.params;
         const provider = await (await loadMutation(core)).readProvider(provider_id);
         reply.send(okEnvelope(provider, req.id));
-      } catch (err) {
-        if (sendMappedError(reply, req.id, err)) return;
-        throw err;
+      } catch (error) {
+        if (sendMappedError(reply, req.id, error)) return;
+        throw error;
       }
     },
   );
-  app.get(
-    getProviderRoute.path,
-    getProviderRoute.options,
-    getProviderRoute.handler as Parameters<ModelCatalogRouteHost['get']>[2],
-  );
+  mountRoute(app, getProviderRoute);
 
   const deleteProviderRoute = defineRoute(
     {
@@ -726,19 +631,15 @@ export function registerModelCatalogRoutes(app: ModelCatalogRouteHost, core: Sco
       await enqueueWrite(async () => {
         try {
           await (await loadMutation(core)).deleteProvider(req.params.provider_id);
-          (reply as unknown as StatusReply).code(204).send();
-        } catch (err) {
-          if (sendMappedError(reply, req.id, err)) return;
-          throw err;
+          reply.code(204).send();
+        } catch (error) {
+          if (sendMappedError(reply, req.id, error)) return;
+          throw error;
         }
       });
     },
   );
-  app.delete(
-    deleteProviderRoute.path,
-    deleteProviderRoute.options,
-    deleteProviderRoute.handler as Parameters<ModelCatalogRouteHost['delete']>[2],
-  );
+  mountRoute(app, deleteProviderRoute);
 
   const listCatalogProvidersRoute = defineRoute(
     {
@@ -755,17 +656,13 @@ export function registerModelCatalogRoutes(app: ModelCatalogRouteHost, core: Sco
       try {
         const items = await core.accessor.get(IModelsDevImportService).listModelsDevProviders();
         reply.send(okEnvelope({ items }, req.id));
-      } catch (err) {
-        if (sendModelsDevImportError(reply, req.id, err)) return;
-        throw err;
+      } catch (error) {
+        if (sendModelsDevImportError(reply, req.id, error)) return;
+        throw error;
       }
     },
   );
-  app.get(
-    listCatalogProvidersRoute.path,
-    listCatalogProvidersRoute.options,
-    listCatalogProvidersRoute.handler as Parameters<ModelCatalogRouteHost['get']>[2],
-  );
+  mountRoute(app, listCatalogProvidersRoute);
 
   const getCatalogProviderRoute = defineRoute(
     {
@@ -786,17 +683,13 @@ export function registerModelCatalogRoutes(app: ModelCatalogRouteHost, core: Sco
         const { catalog_id } = req.params;
         const item = await core.accessor.get(IModelsDevImportService).getModelsDevProvider(catalog_id);
         reply.send(okEnvelope(item, req.id));
-      } catch (err) {
-        if (sendModelsDevImportError(reply, req.id, err)) return;
-        throw err;
+      } catch (error) {
+        if (sendModelsDevImportError(reply, req.id, error)) return;
+        throw error;
       }
     },
   );
-  app.get(
-    getCatalogProviderRoute.path,
-    getCatalogProviderRoute.options,
-    getCatalogProviderRoute.handler as Parameters<ModelCatalogRouteHost['get']>[2],
-  );
+  mountRoute(app, getCatalogProviderRoute);
 }
 
 function stripRevision(provider: ProviderEntity): Record<string, unknown> {
@@ -879,7 +772,7 @@ function sendModelsDevImportError(
 
 async function handleImportCatalog(
   req: { id: string; body: ProviderCollectionActionBody | undefined },
-  reply: { send(payload: unknown): unknown },
+  reply: FastifyReply,
   core: Scope,
 ): Promise<void> {
   try {
@@ -901,7 +794,7 @@ async function handleImportCatalog(
       apiKey: body.api_key,
       baseUrl: body.base_url,
     });
-    (reply as unknown as StatusReply)
+    reply
       .code(201)
       .send(
         okEnvelope(
@@ -909,15 +802,15 @@ async function handleImportCatalog(
           req.id,
         ),
       );
-  } catch (err) {
-    if (sendModelsDevImportError(reply, req.id, err)) return;
-    throw err;
+  } catch (error) {
+    if (sendModelsDevImportError(reply, req.id, error)) return;
+    throw error;
   }
 }
 
 async function handleImportRegistry(
   req: { id: string; body: ProviderCollectionActionBody | undefined },
-  reply: { send(payload: unknown): unknown },
+  reply: FastifyReply,
   core: Scope,
 ): Promise<void> {
   try {
@@ -932,7 +825,7 @@ async function handleImportRegistry(
       url: body.url,
       apiKey: body.api_key,
     });
-    (reply as unknown as StatusReply)
+    reply
       .code(201)
       .send(
         okEnvelope(
@@ -940,9 +833,9 @@ async function handleImportRegistry(
           req.id,
         ),
       );
-  } catch (err) {
-    if (sendModelsDevImportError(reply, req.id, err)) return;
-    throw err;
+  } catch (error) {
+    if (sendModelsDevImportError(reply, req.id, error)) return;
+    throw error;
   }
 }
 

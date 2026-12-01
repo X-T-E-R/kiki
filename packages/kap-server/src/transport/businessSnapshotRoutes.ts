@@ -1,8 +1,8 @@
 import type { Scope } from '@kiki/agent-core-v2';
 
 import { okEnvelope } from '@kiki/protocol';
+import type { RouteHost } from '../middleware/routeHost';
 import { mapError, withTimeout } from './errors';
-import type { RouteHost } from './serviceDispatcherRoutes';
 import {
   agentRuntimeBindingSnapshot,
   sessionWorkspaceAssociation,

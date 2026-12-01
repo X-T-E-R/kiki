@@ -18,18 +18,8 @@ import { errEnvelope, okEnvelope } from '../envelope';
 import { contentToCoreParts } from '../lib/promptMedia';
 import { withSessionOperation } from '../lib/sessionOperationLease';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { parseActionSuffix } from './action-suffix';
-
-interface InteractionRouteHost {
-  post(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; body: unknown; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-}
 
 interface UserToolInteractionPayload {
   readonly turnId?: number;
@@ -66,7 +56,7 @@ function toExecutableOutput(result: string | MessageContent[]): ExecutableToolOu
 }
 
 /** Register stateless `POST /sessions/{session_id}/interactions/{interaction_id}:respond` route. */
-export function registerInteractionsRoutes(app: InteractionRouteHost, core: Scope): void {
+export function registerInteractionsRoutes(app: RouteHost, core: Scope): void {
   const respondRoute = defineRoute(
     {
       method: 'POST',
@@ -169,9 +159,5 @@ export function registerInteractionsRoutes(app: InteractionRouteHost, core: Scop
       });
     },
   );
-  app.post(
-    respondRoute.path,
-    respondRoute.options,
-    respondRoute.handler as Parameters<InteractionRouteHost['post']>[2],
-  );
+  mountRoute(app, respondRoute);
 }

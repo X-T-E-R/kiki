@@ -16,6 +16,7 @@ import {
 
 import { errEnvelope, okEnvelope } from '../envelope';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { ensureMainAgent } from '../transport/mainAgent';
 import {
   ErrorCode,
@@ -34,26 +35,7 @@ const MCP_NAME_SEPARATOR = '__';
 
 type McpEntry = ReturnType<IAgentMcpService['list']>[number];
 
-interface ToolsRouteHost {
-  get(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> } | undefined,
-    handler: (
-      req: { id: string; query: unknown; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-  post(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; body: unknown; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-}
-
-export function registerToolsRoutes(app: ToolsRouteHost, core: Scope): void {
+export function registerToolsRoutes(app: RouteHost, core: Scope): void {
   const listToolsRoute = defineRoute(
     {
       method: 'GET',
@@ -117,11 +99,7 @@ export function registerToolsRoutes(app: ToolsRouteHost, core: Scope): void {
       reply.send(okEnvelope({ tools }, req.id));
     },
   );
-  app.get(
-    listToolsRoute.path,
-    listToolsRoute.options,
-    listToolsRoute.handler as Parameters<ToolsRouteHost['get']>[2],
-  );
+  mountRoute(app, listToolsRoute);
 
   const listMcpServersRoute = defineRoute(
     {
@@ -152,11 +130,7 @@ export function registerToolsRoutes(app: ToolsRouteHost, core: Scope): void {
       reply.send(okEnvelope({ servers }, req.id));
     },
   );
-  app.get(
-    listMcpServersRoute.path,
-    listMcpServersRoute.options,
-    listMcpServersRoute.handler as Parameters<ToolsRouteHost['get']>[2],
-  );
+  mountRoute(app, listMcpServersRoute);
 
   const restartMcpServerRoute = defineRoute(
     {
@@ -216,11 +190,7 @@ export function registerToolsRoutes(app: ToolsRouteHost, core: Scope): void {
       }
     },
   );
-  app.post(
-    restartMcpServerRoute.path,
-    restartMcpServerRoute.options,
-    restartMcpServerRoute.handler as Parameters<ToolsRouteHost['post']>[2],
-  );
+  mountRoute(app, restartMcpServerRoute);
 }
 
 async function resolveEffectiveAgent(core: Scope, sessionId: string | undefined) {

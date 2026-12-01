@@ -14,6 +14,7 @@ import { requestLog } from '../lib/requestLog';
 import { peerAudience } from '../services/connections/audience';
 import { withSessionOperation } from '../lib/sessionOperationLease';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { ErrorCode } from '@kiki/protocol';
 import {
   closeTerminalResponseSchema,
@@ -26,25 +27,6 @@ import { sendMappedError as dispatchMappedError, type MappedErrorSpec } from './
 const createTerminalCompatRequestSchema = createTerminalRequestSchema.extend({
   runtime_id: z.string().min(1).optional(),
 });
-
-interface TerminalsRouteHost {
-  get(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> } | undefined,
-    handler: (
-      req: { id: string; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-  post(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; body: unknown; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-}
 
 const sessionIdParamSchema = z.object({
   session_id: z.string().min(1),
@@ -70,7 +52,7 @@ async function withTerminal<T>(core: Scope, sessionId: string, signal: AbortSign
   }, signal);
 }
 
-export function registerTerminalsRoutes(app: TerminalsRouteHost, core: Scope): void {
+export function registerTerminalsRoutes(app: RouteHost, core: Scope): void {
   const listRoute = defineRoute(
     {
       method: 'GET',
@@ -103,16 +85,12 @@ export function registerTerminalsRoutes(app: TerminalsRouteHost, core: Scope): v
         } finally {
           await lease.dispose();
         }
-      } catch (err) {
-        sendMappedError(reply, req.id, err);
+      } catch (error) {
+        sendMappedError(reply, req.id, error);
       }
     },
   );
-  app.get(
-    listRoute.path,
-    listRoute.options,
-    listRoute.handler as Parameters<TerminalsRouteHost['get']>[2],
-  );
+  mountRoute(app, listRoute);
 
   const createRoute = defineRoute(
     {
@@ -142,16 +120,12 @@ export function registerTerminalsRoutes(app: TerminalsRouteHost, core: Scope): v
           requestLog(req)?.info({ session_id, terminal_id: terminal.id }, 'terminal created');
           reply.send(okEnvelope(terminal, req.id));
         });
-      } catch (err) {
-        sendMappedError(reply, req.id, err);
+      } catch (error) {
+        sendMappedError(reply, req.id, error);
       }
     },
   );
-  app.post(
-    createRoute.path,
-    createRoute.options,
-    createRoute.handler as Parameters<TerminalsRouteHost['post']>[2],
-  );
+  mountRoute(app, createRoute);
 
   const getRoute = defineRoute(
     {
@@ -174,16 +148,12 @@ export function registerTerminalsRoutes(app: TerminalsRouteHost, core: Scope): v
           const terminal = await service.get(terminal_id);
           reply.send(okEnvelope(terminal, req.id));
         });
-      } catch (err) {
-        sendMappedError(reply, req.id, err);
+      } catch (error) {
+        sendMappedError(reply, req.id, error);
       }
     },
   );
-  app.get(
-    getRoute.path,
-    getRoute.options,
-    getRoute.handler as Parameters<TerminalsRouteHost['get']>[2],
-  );
+  mountRoute(app, getRoute);
 
   const closeRoute = defineRoute(
     {
@@ -219,16 +189,12 @@ export function registerTerminalsRoutes(app: TerminalsRouteHost, core: Scope): v
           requestLog(req)?.info({ session_id, terminal_id: parsed.id }, 'terminal closed');
           reply.send(okEnvelope(result, req.id));
         });
-      } catch (err) {
-        sendMappedError(reply, req.id, err);
+      } catch (error) {
+        sendMappedError(reply, req.id, error);
       }
     },
   );
-  app.post(
-    closeRoute.path,
-    closeRoute.options,
-    closeRoute.handler as Parameters<TerminalsRouteHost['post']>[2],
-  );
+  mountRoute(app, closeRoute);
 }
 
 const TERMINALS_ERROR_SPEC: MappedErrorSpec = {

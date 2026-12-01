@@ -9,41 +9,42 @@ import { ErrorCode, browserIdSchema, browserConnectionInputSchema, browserConnec
 import { z } from 'zod';
 
 import { okEnvelope, errEnvelope } from '../envelope';
-import { defineRoute } from '../middleware/defineRoute';
+import { defineRoute, type RouteDefinition } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { parseActionSuffix } from './action-suffix';
 
-type Handler = (req: { id: string; params: unknown; body: unknown }, reply: { send(value: unknown): unknown }) => void | Promise<void>;
-interface BrowserRouteHost {
-  get(path: string, options: { schema?: Record<string, unknown> }, handler: Handler): unknown;
-  put(path: string, options: { schema?: Record<string, unknown> }, handler: Handler): unknown;
-  post(path: string, options: { schema?: Record<string, unknown> }, handler: Handler): unknown;
-  delete(path: string, options: { schema?: Record<string, unknown> }, handler: Handler): unknown;
-}
 const browserRouteErrors = { [ErrorCode.VALIDATION_FAILED]: { detailsSchema: browserFailureSchema }, [ErrorCode.INTERNAL_ERROR]: { detailsSchema: browserFailureSchema } };
-function protect(handler: Handler): Handler {
-  return async (req, reply) => {
-    try { await handler(req, reply); }
-    catch (error) {
-      const failure = browserFailureSchema.safeParse(isError2(error) ? { code: error.code, reason: error.details?.['reason'] } : {});
-      const validation = failure.success && /^browser\.(?:invalid|not_found|disabled|busy|disconnected|target)$/.test(failure.data.code);
-      const message = validation && error instanceof Error ? error.message : 'Browser request failed; configuration was retained where the operation did not complete';
-      reply.send({ ...errEnvelope(validation ? ErrorCode.VALIDATION_FAILED : ErrorCode.INTERNAL_ERROR, message, req.id),
-        details: failure.success ? failure.data : { code: 'browser.execution_failed' } });
-    }
+function protect<
+  TBody extends z.ZodTypeAny | undefined,
+  TParams extends z.ZodTypeAny | undefined,
+  TQuery extends z.ZodTypeAny | undefined,
+>(route: RouteDefinition<TBody, TParams, TQuery>): RouteDefinition<TBody, TParams, TQuery> {
+  return {
+    ...route,
+    handler: async (req, reply) => {
+      try { await route.handler(req, reply); }
+      catch (error) {
+        const failure = browserFailureSchema.safeParse(isError2(error) ? { code: error.code, reason: error.details?.['reason'] } : {});
+        const validation = failure.success && /^browser\.(?:invalid|not_found|disabled|busy|disconnected|target)$/.test(failure.data.code);
+        const message = validation && error instanceof Error ? error.message : 'Browser request failed; configuration was retained where the operation did not complete';
+        reply.send({ ...errEnvelope(validation ? ErrorCode.VALIDATION_FAILED : ErrorCode.INTERNAL_ERROR, message, req.id),
+          details: failure.success ? failure.data : { code: 'browser.execution_failed' } });
+      }
+    },
   };
 }
-export function registerBrowserRoutes(app: BrowserRouteHost, core: Scope): void {
+export function registerBrowserRoutes(app: RouteHost, core: Scope): void {
   const control = () => core.accessor.get(IBrowserControlService);
   const store = () => core.accessor.get(IBrowserConnectionStore);
   const setup = () => core.accessor.get(IBrowserSetupService);
   const setupList = defineRoute({ method: 'GET', path: '/browser/setup', success: { data: browserSetupListSchema }, errors: browserRouteErrors, tags: ['browser'] }, async (req, reply) => {
     reply.send(okEnvelope(await setup().list(), req.id));
   });
-  app.get(setupList.path, setupList.options, protect(setupList.handler as Handler));
+  mountRoute(app, protect(setupList));
   const setupStatus = defineRoute({ method: 'GET', path: '/browser/setup/{preset}', params: z.object({ preset: browserPresetIdSchema }), success: { data: browserSetupStatusSchema }, errors: browserRouteErrors, tags: ['browser'] }, async (req, reply) => {
     reply.send(okEnvelope(await setup().status(req.params.preset), req.id));
   });
-  app.get(setupStatus.path, setupStatus.options, protect(setupStatus.handler as Handler));
+  mountRoute(app, protect(setupStatus));
   const setupAction = defineRoute({ method: 'POST', path: '/browser/setup/{tail}', params: z.object({ tail: z.string().min(1) }),
     body: z.union([browserSetupPrepareInputSchema, browserSetupConnectInputSchema, browserSetupOpenInputSchema, browserSetupUpdateInputSchema, browserSetupShortcutInputSchema]),
     success: { data: browserSetupStatusSchema }, errors: browserRouteErrors, tags: ['browser'] }, async (req, reply) => {
@@ -74,7 +75,7 @@ export function registerBrowserRoutes(app: BrowserRouteHost, core: Scope): void 
     } else result = await setup().cancel(preset.data);
     reply.send(okEnvelope(result, req.id));
   });
-  app.post(setupAction.path, setupAction.options, protect(setupAction.handler as Handler));
+  mountRoute(app, protect(setupAction));
   const params = z.object({ id: browserIdSchema });
   const list = defineRoute({ method: 'GET', path: '/browser/connections', success: { data: browserControlListSchema }, errors: browserRouteErrors, tags: ['browser'] }, async (req, reply) => {
     const listed = await control().list();
@@ -85,24 +86,24 @@ export function registerBrowserRoutes(app: BrowserRouteHost, core: Scope): void 
     }, listed.allowedBrowsers, listed.disabledSources);
     reply.send(okEnvelope({ ...listed, ...settings }, req.id));
   });
-  app.get(list.path, list.options, protect(list.handler as Handler));
+  mountRoute(app, protect(list));
   const defaults = defineRoute({ method: 'PUT', path: '/browser/default', body: browserDefaultInputSchema,
     success: { data: browserDefaultInputSchema }, errors: browserRouteErrors, tags: ['browser'] }, async (req, reply) => {
     await store().setDefault(req.body.browser);
     reply.send(okEnvelope(req.body, req.id));
   });
-  app.put(defaults.path, defaults.options, protect(defaults.handler as Handler));
+  mountRoute(app, protect(defaults));
   const upsert = defineRoute({ method: 'PUT', path: '/browser/connections/{id}', params, body: browserConnectionInputSchema,
     success: { data: browserConnectionResponseSchema }, errors: browserRouteErrors, tags: ['browser'] }, async (req, reply) => {
     reply.send(okEnvelope({ connection: await control().upsert(req.params.id, req.body) }, req.id));
   });
-  app.put(upsert.path, upsert.options, protect(upsert.handler as Handler));
+  mountRoute(app, protect(upsert));
   const remove = defineRoute({ method: 'DELETE', path: '/browser/connections/{id}', params,
     success: { data: z.object({ removed: z.literal(true) }) }, errors: browserRouteErrors, tags: ['browser'] }, async (req, reply) => {
     await control().remove(req.params.id);
     reply.send(okEnvelope({ removed: true }, req.id));
   });
-  app.delete(remove.path, remove.options, protect(remove.handler as Handler));
+  mountRoute(app, protect(remove));
   const actionParams = z.object({ tail: z.string().min(1) });
   const status = defineRoute({ method: 'GET', path: '/browser/connections/{tail}', params: actionParams, querystring: browserCatalogQuerySchema,
     description: 'Status reads memory/config only. Tabs reads the explicitly connected daemon and never attaches or launches. Catalog may initialize a managed MCP process and its isolated configuration to discover schemas, but never launches Chromium; schemas are opt-in.',
@@ -138,7 +139,7 @@ export function registerBrowserRoutes(app: BrowserRouteHost, core: Scope): void 
           inputSchema: req.query.includeSchema === 'true' ? tool.inputSchema : undefined })) }, req.id));
     } else reply.send(okEnvelope(await control().status(parsed.id), req.id));
   });
-  app.get(status.path, status.options, protect(status.handler as Handler));
+  mountRoute(app, protect(status));
   const action = defineRoute({ method: 'POST', path: '/browser/connections/{tail}', params: actionParams,
     body: z.object({}).strict(), success: { data: browserStatusSchema }, errors: browserRouteErrors, tags: ['browser'] }, async (req, reply) => {
     const parsed = parseActionSuffix({ tail: req.params.tail, allowedActions: ['check', 'connect', 'disconnect'], resourceLabel: 'browser connection' });
@@ -150,5 +151,5 @@ export function registerBrowserRoutes(app: BrowserRouteHost, core: Scope): void 
       : parsed.action === 'disconnect' ? await control().disconnect(parsed.id) : await control().check(parsed.id);
     reply.send(okEnvelope(result, req.id));
   });
-  app.post(action.path, action.options, protect(action.handler as Handler));
+  mountRoute(app, protect(action));
 }

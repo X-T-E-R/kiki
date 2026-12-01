@@ -820,7 +820,6 @@ export class CustomEditor extends Editor {
 
 /**
  * Return a copy of `line` with the first `/token` coloured using `hex`.
- * For `/goal next manage`, also colour the command-path tokens.
  * `line` may already contain SGR escapes (cursor inverse, etc.); we
  * locate `/` via visible-index math so ANSI pass-through survives.
  * Returns `undefined` if no token is found.
@@ -829,11 +828,7 @@ export function highlightFirstSlashToken(line: string, token: 'primary'): string
   const visible = stripSgr(line);
   const range = leadingSlashTokenRange(visible);
   if (range === null) return undefined;
-  const ranges = [range];
-  if (visible.slice(range.start, range.end) === '/goal') {
-    ranges.push(...goalCommandPathRanges(visible, range.end));
-  }
-  return highlightVisibleRanges(line, ranges, token);
+  return highlightVisibleRanges(line, [range], token);
 }
 
 function leadingSlashTokenRange(visible: string): { start: number; end: number } | null {
@@ -879,35 +874,6 @@ export function highlightInlineSkillTokens(
   );
   if (ranges.length === 0) return undefined;
   return highlightVisibleRanges(line, ranges, token);
-}
-
-function goalCommandPathRanges(
-  visible: string,
-  commandEnd: number,
-): Array<{ start: number; end: number }> {
-  const nextRange = readTokenRange(visible, commandEnd);
-  if (nextRange === null || visible.slice(nextRange.start, nextRange.end) !== 'next') {
-    return [];
-  }
-  const ranges = [nextRange];
-  const manageRange = readTokenRange(visible, nextRange.end);
-  if (manageRange !== null && visible.slice(manageRange.start, manageRange.end) === 'manage') {
-    ranges.push(manageRange);
-  }
-  return ranges;
-}
-
-function readTokenRange(visible: string, start: number): { start: number; end: number } | null {
-  let tokenStart = start;
-  while (tokenStart < visible.length && isTokenSpace(visible[tokenStart])) tokenStart++;
-  if (tokenStart >= visible.length) return null;
-  let tokenEnd = tokenStart;
-  while (tokenEnd < visible.length && !isTokenSpace(visible[tokenEnd])) tokenEnd++;
-  return { start: tokenStart, end: tokenEnd };
-}
-
-function isTokenSpace(ch: string | undefined): boolean {
-  return ch === ' ' || ch === '\t';
 }
 
 function highlightVisibleRanges(

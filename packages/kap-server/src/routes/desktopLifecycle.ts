@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { IBootstrapService, ISessionManager, ISessionActivityView, IAgentLifecycleService, IAgentActivityView, IAgentLoopService, IAgentPromptService, IAgentExecutionService, IAgentTaskService, ISessionExecutionControl, IWorkAdmissionService, type Scope } from '@kiki/agent-core-v2';
 import { desktopLifecycleRequestSchema, desktopLifecycleStateSchema, ErrorCode, type DesktopLifecycleState } from '@kiki/protocol';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { errEnvelope, okEnvelope } from '../envelope';
 import { writePrivateFile } from '../services/auth/privateFiles';
 
@@ -36,11 +37,11 @@ export function desktopPendingWork(core: Scope): string[] {
   }).map(session => session.id);
 }
 
-export function registerDesktopLifecycleRoutes(app: {
-  get: (path: string, options: object, handler: (...args: never[]) => unknown) => unknown;
-  post: (path: string, options: object, handler: (...args: never[]) => unknown) => unknown;
-  addHook: (name: 'onRequest' | 'preHandler', handler: (...args: never[]) => unknown) => unknown;
-}, core: Scope, opts: { serverId: string; onShutdown: (reason?: 'shutdown' | 'desktop-lifecycle') => void; pathPrefix?: string; explicitExitPath: string; pid: number; startedAt: number }): void {
+export function registerDesktopLifecycleRoutes(
+  app: RouteHost,
+  core: Scope,
+  opts: { serverId: string; onShutdown: (reason?: 'shutdown' | 'desktop-lifecycle') => void; pathPrefix?: string; explicitExitPath: string; pid: number; startedAt: number },
+): void {
   const bootstrap = core.accessor.get(IBootstrapService);
   const admission = core.accessor.get(IWorkAdmissionService);
   const prepareOperationId = `desktop-prepare:${opts.serverId}`;
@@ -49,8 +50,11 @@ export function registerDesktopLifecycleRoutes(app: {
   let ownedFence = false;
   const isManaged = () => bootstrap.getEnv('KIKI_DESKTOP_BUNDLED') === '1' || bootstrap.getEnv('KIKI_RUNTIME_MANAGED') === '1';
   const state = (): DesktopLifecycleState => ({ server_id: opts.serverId, home_id: bootstrap.spaceId ?? 'main', managed: isManaged(), draining, hot_switch_prepared: prepared, work_pending: desktopPendingWork(core), impact: 'all-windows-in-this-space' });
-  app.addHook('preHandler', ((req: { id: string; method: string; url: string; body?: { procedure?: { scope?: string; service?: string; method?: string } } }, reply: { send: (value: unknown) => unknown }, done: () => void) => {
-    const procedure = req.body?.procedure;
+  app.addHook('preHandler', (req, reply, done) => {
+    const body = typeof req.body === 'object' && req.body !== null
+      ? (req.body as { procedure?: { scope?: string; service?: string; method?: string } })
+      : undefined;
+    const procedure = body?.procedure;
     const pathname = req.url.split('?')[0] ?? '';
     if (prepared && req.method !== 'GET' && pathname !== '/api/desktop-lifecycle' && pathname !== '/api/runtime-switch' &&
       !PREPARED_PROMPT_SUBMIT_RE.test(pathname) && !PREPARED_CONTROL_RE.test(pathname) &&
@@ -60,13 +64,13 @@ export function registerDesktopLifecycleRoutes(app: {
       return;
     }
     done();
-  }) as never);
-  app.addHook('onRequest', ((req: { id: string; method: string }, reply: { send: (value: unknown) => unknown }, done: () => void) => {
+  });
+  app.addHook('onRequest', (req, reply, done) => {
     if (draining && req.method !== 'GET') { reply.send(errEnvelope(ErrorCode.CAPABILITY_UNSUPPORTED, 'This space is draining for a desktop restart, update or quit; wait for cleanup before reconnecting', req.id)); return; }
     done();
-  }) as never);
+  });
   const read = defineRoute({ method: 'GET', path: `${opts.pathPrefix ?? ''}/desktop-lifecycle`, success: { data: desktopLifecycleStateSchema }, description: 'Read desktop service ownership and the scope of an explicit restart, update or quit', tags: ['meta'] }, (req, reply) => { reply.send(okEnvelope(state(), req.id)); });
-  app.get(read.path, read.options, read.handler as never);
+  mountRoute(app, read);
   const mutate = defineRoute({ method: 'POST', path: `${opts.pathPrefix ?? ''}/desktop-lifecycle`, body: desktopLifecycleRequestSchema, success: { data: z.object({ ok: z.literal(true) }) }, errors: { [ErrorCode.CAPABILITY_UNSUPPORTED]: {}, [ErrorCode.VALIDATION_FAILED]: {} }, description: 'Consent to drain and stop exactly this desktop-managed service', tags: ['meta'] }, async (req, reply) => {
     const current = state();
     if (!current.managed) { reply.send(errEnvelope(ErrorCode.CAPABILITY_UNSUPPORTED, 'This service is externally managed; stop it through its owner', req.id)); return; }
@@ -106,5 +110,5 @@ export function registerDesktopLifecycleRoutes(app: {
     reply.send(okEnvelope({ ok: true }, req.id));
     setImmediate(() => opts.onShutdown('desktop-lifecycle'));
   });
-  app.post(mutate.path, mutate.options, mutate.handler as never);
+  mountRoute(app, mutate);
 }

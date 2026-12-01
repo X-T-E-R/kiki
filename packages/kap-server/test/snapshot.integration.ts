@@ -42,6 +42,7 @@ import {
   type ContextMessage,
 } from '@kiki/agent-core-v2';
 import { sessionSnapshotResponseSchema } from '@kiki/protocol';
+import Fastify from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { IModelPricingService } from '../src/pricing/modelPricingService';
@@ -366,58 +367,26 @@ describe('server-v2 snapshot route enrichment', () => {
       getMaterializedTranscriptToolCallCounts,
     };
 
-    let routeHandler:
-      | ((
-          req: {
-            id: string;
-            params: { session_id: string };
-            query: { mode?: 'transcript' };
-          },
-          reply: {
-            raw: {
-              writableFinished: boolean;
-              destroyed?: boolean;
-              once(event: 'close', listener: () => void): void;
-              off(event: 'close', listener: () => void): void;
-            };
-            send(payload: unknown): unknown;
-          },
-        ) => Promise<void> | void)
-      | undefined;
-    registerSnapshotRoutes(
-      {
-        get: (path, _options, handler) => {
-          if (path === '/sessions/:session_id/snapshot') routeHandler = handler;
-        },
-      },
-      {
-        core: core as never,
-        broadcaster: broadcaster as never,
-      },
-    );
+    const app = Fastify();
+    app.setValidatorCompiler(() => () => true);
+    app.setSerializerCompiler(() => (data) => JSON.stringify(data));
+    registerSnapshotRoutes(app, {
+      core: core as never,
+      broadcaster: broadcaster as never,
+    });
 
     const invoke = async (mode?: 'transcript') => {
-      let payload: unknown;
-      await routeHandler?.(
-        { id: 'req_snapshot', params: { session_id: sessionId }, query: { mode } },
-        {
-          raw: {
-            writableFinished: false,
-            destroyed: false,
-            once() {},
-            off() {},
-          },
-          send: (value) => {
-            payload = value;
-          },
-        },
-      );
-      const body = payload as { code: number; data: unknown };
+      const url = mode === undefined
+        ? `/sessions/${sessionId}/snapshot`
+        : `/sessions/${sessionId}/snapshot?mode=${mode}`;
+      const res = await app.inject({ method: 'GET', url });
+      const body = res.json<{ code: number; data: unknown }>();
       expect(body.code).toBe(0);
       return sessionSnapshotResponseSchema.parse(body.data);
     };
 
-    const compact = await invoke('transcript');
+    try {
+      const compact = await invoke('transcript');
     expect(compact.messages).toEqual({ items: [], has_more: false });
     expect(compact.session.message_count).toBe(1);
     expect(compact.in_flight_turn).toMatchObject({
@@ -477,10 +446,10 @@ describe('server-v2 snapshot route enrichment', () => {
         parent_agent_id: 'main',
         parent_tool_call_id: 'tc_child_1',
         label: 'Research API limits',
-        tool_call_count: undefined,
         run_in_background: false,
       }),
     ]);
+    expect(legacy.subagents?.[0]?.tool_call_count).toBeUndefined();
     expect(legacy.subagents?.[0]).toMatchObject({
       model: 'provider/metadata-model',
       thinking_effort: 'high',
@@ -509,6 +478,9 @@ describe('server-v2 snapshot route enrichment', () => {
     const stale = await invoke();
     expect(stale.subagents?.[0]?.status).toBe('running');
     expect(stale.subagents?.[0]?.tool_call_count).toBeUndefined();
+    } finally {
+      await app.close();
+    }
   });
 });
 

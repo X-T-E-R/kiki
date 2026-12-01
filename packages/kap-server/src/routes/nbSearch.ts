@@ -13,24 +13,9 @@ import { ManagedCredentialError } from '@kiki/agent-core-v2/app/nbSearch/managed
 
 import { errEnvelope, okEnvelope } from '../envelope';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 
-interface NbSearchRouteHost {
-  get(
-    path: string,
-    options: { schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string },
-      reply: { send(payload: unknown): void },
-    ) => Promise<void> | void,
-  ): unknown;
-  post(
-    path: string,
-    options: { schema?: Record<string, unknown> },
-    handler: (req: { id: string; body: unknown }, reply: { send(payload: unknown): void }) => Promise<void> | void,
-  ): unknown;
-}
-
-export function registerNbSearchRoutes(app: NbSearchRouteHost, core: Scope): void {
+export function registerNbSearchRoutes(app: RouteHost, core: Scope): void {
   const capabilitiesRoute = defineRoute(
     {
       method: 'GET',
@@ -44,11 +29,7 @@ export function registerNbSearchRoutes(app: NbSearchRouteHost, core: Scope): voi
       reply.send(okEnvelope(capabilities, req.id));
     },
   );
-  app.get(
-    capabilitiesRoute.path,
-    capabilitiesRoute.options,
-    capabilitiesRoute.handler as Parameters<NbSearchRouteHost['get']>[2],
-  );
+  mountRoute(app, capabilitiesRoute);
 
   const testRoute = defineRoute(
     {
@@ -63,11 +44,7 @@ export function registerNbSearchRoutes(app: NbSearchRouteHost, core: Scope): voi
       reply.send(okEnvelope(status, req.id));
     },
   );
-  app.get(
-    testRoute.path,
-    testRoute.options,
-    testRoute.handler as Parameters<NbSearchRouteHost['get']>[2],
-  );
+  mountRoute(app, testRoute);
 
   const usageRoute = defineRoute({
     method: 'POST', path: '/nb-search/keys/usage', body: nbSearchKeyUsageRequestSchema,
@@ -82,7 +59,7 @@ export function registerNbSearchRoutes(app: NbSearchRouteHost, core: Scope): voi
       reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, 'Key usage is unavailable for the selected instance; check configuration and retry.', req.id));
     }
   });
-  app.post(usageRoute.path, usageRoute.options, usageRoute.handler as Parameters<NbSearchRouteHost['post']>[2]);
+  mountRoute(app, usageRoute);
 
   const readRoute = defineRoute({
     method: 'POST', path: '/nb-search/credentials/read', body: nbSearchManagedCredentialReadSchema,
@@ -97,7 +74,7 @@ export function registerNbSearchRoutes(app: NbSearchRouteHost, core: Scope): voi
       reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, 'Managed nb-search credential is unavailable or its binding changed.', req.id));
     }
   });
-  app.post(readRoute.path, readRoute.options, readRoute.handler as Parameters<NbSearchRouteHost['post']>[2]);
+  mountRoute(app, readRoute);
 
   const writeRoute = defineRoute({
     method: 'POST', path: '/nb-search/credentials/write', body: nbSearchManagedCredentialWriteSchema,
@@ -114,5 +91,5 @@ export function registerNbSearchRoutes(app: NbSearchRouteHost, core: Scope): voi
         changed ? 'Managed nb-search credential changed; reload before saving.' : 'Managed nb-search credential could not be saved; check the configured slot and storage.', req.id));
     }
   });
-  app.post(writeRoute.path, writeRoute.options, writeRoute.handler as Parameters<NbSearchRouteHost['post']>[2]);
+  mountRoute(app, writeRoute);
 }

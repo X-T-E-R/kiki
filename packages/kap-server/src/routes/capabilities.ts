@@ -3,33 +3,15 @@ import { z } from 'zod';
 
 import { errEnvelope, okEnvelope } from '../envelope';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { ErrorCode, capabilityIdParamSchema, capabilityStatusSchema, listCapabilitiesResponseSchema } from '@kiki/protocol';
 import { parseActionSuffix } from './action-suffix';
-
-interface CapabilitiesRouteHost {
-  get(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-  post(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; body: unknown; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-}
 
 const capabilityTailParamsSchema = z.object({
   tail: z.string().min(1),
 });
 
-export function registerCapabilitiesRoutes(app: CapabilitiesRouteHost, core: Scope): void {
+export function registerCapabilitiesRoutes(app: RouteHost, core: Scope): void {
   const listRoute = defineRoute(
     {
       method: 'GET',
@@ -45,11 +27,7 @@ export function registerCapabilitiesRoutes(app: CapabilitiesRouteHost, core: Sco
       reply.send(okEnvelope({ capabilities }, req.id));
     },
   );
-  app.get(
-    listRoute.path,
-    listRoute.options,
-    listRoute.handler as Parameters<CapabilitiesRouteHost['get']>[2],
-  );
+  mountRoute(app, listRoute);
 
   const getRoute = defineRoute(
     {
@@ -75,11 +53,7 @@ export function registerCapabilitiesRoutes(app: CapabilitiesRouteHost, core: Sco
       }
     },
   );
-  app.get(
-    getRoute.path,
-    getRoute.options,
-    getRoute.handler as Parameters<CapabilitiesRouteHost['get']>[2],
-  );
+  mountRoute(app, getRoute);
 
   const installRoute = defineRoute(
     {
@@ -118,11 +92,7 @@ export function registerCapabilitiesRoutes(app: CapabilitiesRouteHost, core: Sco
       }
     },
   );
-  app.post(
-    installRoute.path,
-    installRoute.options,
-    installRoute.handler as Parameters<CapabilitiesRouteHost['post']>[2],
-  );
+  mountRoute(app, installRoute);
 }
 
 const CAPABILITY_ERROR_MAP: Readonly<Record<string, ErrorCode>> = {

@@ -2,18 +2,8 @@ import type { IncomingMessage } from 'node:http';
 import { okEnvelope } from '../envelope';
 import { peerAudience } from '../services/connections/audience';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { metaResponseSchema, type ExternalDelegationState, type MetaFeature, type MetaResponse } from '@kiki/protocol';
-
-interface RouteHost {
-  get(
-    path: string,
-    options: { schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; raw: IncomingMessage },
-      reply: { send(payload: unknown): void },
-    ) => Promise<void> | void,
-  ): unknown;
-}
 
 export interface MetaRouteOptions {
   readonly serverVersion: string;
@@ -96,8 +86,7 @@ export function registerMetaRoute(app: RouteHost, opts: MetaRouteOptions): void 
       const experimentalFlags = await opts.getExperimentalFlags();
       const features = await opts.getFeatures();
       const peer = peerAudience(req);
-      const { raw } = req as typeof req & { raw: IncomingMessage };
-      const terminal = opts.enableTerminals && opts.terminalTransportAllowed(raw) &&
+      const terminal = opts.enableTerminals && opts.terminalTransportAllowed(req.raw) &&
         (peer === undefined || peer.meshCapabilities?.includes('execute') === true);
       const data: MetaResponse = {
         ...staticData,
@@ -108,5 +97,5 @@ export function registerMetaRoute(app: RouteHost, opts: MetaRouteOptions): void 
       reply.send(okEnvelope(data, req.id));
     },
   );
-  app.get(route.path, route.options, route.handler as unknown as Parameters<RouteHost['get']>[2]);
+  mountRoute(app, route);
 }

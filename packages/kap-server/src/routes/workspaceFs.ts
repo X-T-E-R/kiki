@@ -29,48 +29,19 @@ import { classifyTextSample } from '@kiki/agent-core-v2/_base/text/encoding';
 import { z } from 'zod';
 import { sendMappedError as dispatchMappedError, type MappedErrorSpec } from './_error';
 
+import type { FastifyReply } from 'fastify';
 import { errEnvelope, okEnvelope } from '../envelope';
 import { parseRangeHeader, pickHeader } from '../lib/httpRange';
 import { requestLog } from '../lib/requestLog';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { validateQuery } from '../middleware/validate';
 import { openApiDocumentJsonSchema } from '../middleware/schema';
 import { envelopeSchema, ErrorCode } from '@kiki/protocol';
 import { withReplyCloseSignal } from '../procedures/requestSignal';
 import { createMediaPreview, MediaPreviewUnavailableError } from '../services/mediaPreview';
 
-interface FsContentReply {
-  readonly raw: {
-    readonly destroyed: boolean;
-    once?(event: 'close', listener: () => void): unknown;
-    off?(event: 'close', listener: () => void): unknown;
-  };
-  type(mime: string): FsContentReply;
-  header(name: string, value: string | number): FsContentReply;
-  code(status: number): FsContentReply;
-  send(payload: unknown): unknown;
-}
-
-interface WorkspaceFsRouteHost {
-  get(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> } | undefined,
-    handler: (
-      req: { id: string; query: { path?: string }; headers: Record<string, unknown> },
-      reply: FsContentReply,
-    ) => Promise<void> | void,
-  ): unknown;
-  post(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> } | undefined,
-    handler: (
-      req: { id: string; body: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-}
-
-export function registerWorkspaceFsRoutes(app: WorkspaceFsRouteHost, core: Scope): void {
+export function registerWorkspaceFsRoutes(app: RouteHost, core: Scope): void {
   const browseRoute = defineRoute(
     {
       method: 'GET',
@@ -86,16 +57,12 @@ export function registerWorkspaceFsRoutes(app: WorkspaceFsRouteHost, core: Scope
         const target = req.query.path === undefined ? undefined : expandHomePath(req.query.path);
         const data = await core.accessor.get(IHostFolderBrowser).browse(target);
         reply.send(okEnvelope(data, req.id));
-      } catch (err) {
-        sendMappedError(reply, req.id, err);
+      } catch (error) {
+        sendMappedError(reply, req.id, error);
       }
     },
   );
-  app.get(
-    browseRoute.path,
-    browseRoute.options,
-    browseRoute.handler as unknown as Parameters<WorkspaceFsRouteHost['get']>[2],
-  );
+  mountRoute(app, browseRoute);
 
   const homeRoute = defineRoute(
     {
@@ -110,16 +77,12 @@ export function registerWorkspaceFsRoutes(app: WorkspaceFsRouteHost, core: Scope
       try {
         const data = await core.accessor.get(IHostFolderBrowser).home();
         reply.send(okEnvelope(data, req.id));
-      } catch (err) {
-        sendMappedError(reply, req.id, err);
+      } catch (error) {
+        sendMappedError(reply, req.id, error);
       }
     },
   );
-  app.get(
-    homeRoute.path,
-    homeRoute.options,
-    homeRoute.handler as unknown as Parameters<WorkspaceFsRouteHost['get']>[2],
-  );
+  mountRoute(app, homeRoute);
 
   const contentErrorSchema = openApiDocumentJsonSchema(envelopeSchema(z.null()), 'output');
   const contentRoute = defineRoute(
@@ -143,13 +106,12 @@ export function registerWorkspaceFsRoutes(app: WorkspaceFsRouteHost, core: Scope
       operationId: 'fsContent',
     },
     async (req, reply) => {
-      const response = reply as unknown as FsContentReply;
       try {
-        await handleFsContent(core, req, response);
+        return await handleFsContent(core, req, reply);
       } catch (error) {
-        if (response.raw.destroyed) return;
+        if (reply.raw.destroyed) return;
         requestLog(req)?.error({ err: error }, 'fs content failed');
-        response.type('application/json').code(500).send(errEnvelope(
+        reply.type('application/json').code(500).send(errEnvelope(
           ErrorCode.INTERNAL_ERROR,
           error instanceof Error ? error.message : 'file download failed',
           req.id,
@@ -162,13 +124,13 @@ export function registerWorkspaceFsRoutes(app: WorkspaceFsRouteHost, core: Scope
     {
       ...contentRoute.options,
       preHandler: [
-        (req: { id: string; query?: unknown }, reply: FsContentReply, done: (err?: Error) => void) =>
+        (req, reply, done) =>
           validateQuery(fsContentQuerySchema)(req, {
             send: (payload) => reply.code(400).send(payload),
           }, done),
       ],
     },
-    contentRoute.handler as unknown as Parameters<WorkspaceFsRouteHost['get']>[2],
+    contentRoute.handler,
   );
 
   const mkdirRoute = defineRoute(
@@ -192,11 +154,7 @@ export function registerWorkspaceFsRoutes(app: WorkspaceFsRouteHost, core: Scope
       return handleFsMkdir(req, reply);
     },
   );
-  app.post(
-    mkdirRoute.path,
-    mkdirRoute.options,
-    mkdirRoute.handler as unknown as Parameters<WorkspaceFsRouteHost['post']>[2],
-  );
+  mountRoute(app, mkdirRoute);
 }
 
 const fsContentQuerySchema = z.object({
@@ -219,8 +177,8 @@ function expandHomePath(rawPath: string): string {
 async function handleFsContent(
   core: Scope,
   req: FsContentRequest,
-  reply: FsContentReply,
-): Promise<void> {
+  reply: FastifyReply,
+): Promise<unknown> {
   const requestId = req.id;
   const path = expandHomePath(req.query.path);
   if (!isAbsolute(path)) {
@@ -237,8 +195,8 @@ async function handleFsContent(
   try {
     abs = await hostFs.realpath(path);
     st = await hostFs.stat(abs);
-  } catch (err) {
-    sendOsFsError(reply, requestId, err, path);
+  } catch (error) {
+    sendOsFsError(reply, requestId, error, path);
     return;
   }
 
@@ -264,8 +222,8 @@ async function handleFsContent(
   if (ifNoneMatch !== undefined && ifNoneMatch === etag) {
     try {
       await hostFs.readBytes(abs, 0);
-    } catch (err) {
-      sendOsFsError(reply, requestId, err, path);
+    } catch (error) {
+      sendOsFsError(reply, requestId, error, path);
       return;
     }
     reply.code(304).header('etag', etag).send('');
@@ -279,8 +237,8 @@ async function handleFsContent(
       sampleSize === 0 ? new Uint8Array() : await hostFs.readBytes(abs, sampleSize);
     const classification = classifyTextSample(sample);
     isBinary = classification.isBinary || classification.encoding !== 'utf-8';
-  } catch (err) {
-    sendOsFsError(reply, requestId, err, path);
+  } catch (error) {
+    sendOsFsError(reply, requestId, error, path);
     return;
   }
 
@@ -289,7 +247,7 @@ async function handleFsContent(
   if (req.query.preview === 'media') {
     try {
       const homeDir = core.accessor.get(IBootstrapService)?.homeDir ?? '';
-      const result = await withReplyCloseSignal(reply as unknown as Parameters<typeof withReplyCloseSignal>[0], (signal) => createMediaPreview({
+      const result = await withReplyCloseSignal(reply, (signal) => createMediaPreview({
         name: abs, size: st.size, mediaType: guessMime(abs, isBinary),
         stream: (range) => createReadStream(abs, range),
       }, undefined, signal, `${homeDir}\0${abs}\0${etag}`));
@@ -332,13 +290,13 @@ async function handleFsContent(
       .header('content-range', `bytes ${range.start}-${range.end}/${st.size}`);
     const stream = createReadStream(abs, { start: range.start, end: range.end });
     bindStream(stream);
-    return reply.send(stream) as unknown as void;
+    return reply.send(stream);
   }
 
   reply.code(200).header('content-length', String(st.size));
   const stream = createReadStream(abs);
   bindStream(stream);
-  return reply.send(stream) as unknown as void;
+  return reply.send(stream);
 }
 
 const fsMkdirBodySchema = z.object({
@@ -369,8 +327,8 @@ async function handleFsMkdir(
 
   try {
     await mkdir(path);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
     switch (code) {
       case 'EEXIST':
         reply.send(
@@ -390,14 +348,14 @@ async function handleFsMkdir(
         );
         return;
     }
-    throw err;
+    throw error;
   }
 
   reply.send(okEnvelope({ path }, requestId));
 }
 
 function sendOsFsError(
-  reply: FsContentReply,
+  reply: FastifyReply,
   requestId: string,
   err: unknown,
   path: string,

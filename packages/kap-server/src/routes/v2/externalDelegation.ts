@@ -16,34 +16,7 @@ import {
   type ExternalDelegationSeatAuthority,
 } from '../../procedures/externalDelegationHost';
 import { withReplyCloseSignal } from '../../procedures/requestSignal';
-
-interface RouteRequest {
-  readonly id: string;
-  readonly params: unknown;
-  readonly body?: unknown;
-  readonly headers: Record<string, string | string[] | undefined>;
-  readonly log: {
-    info(bindings: Record<string, unknown>, message: string): void;
-    warn(bindings: Record<string, unknown>, message: string): void;
-  };
-}
-
-interface RouteReply {
-  readonly raw: {
-    readonly writableFinished: boolean;
-    once(event: 'close', listener: () => void): void;
-    off(event: 'close', listener: () => void): void;
-  };
-  send(payload: unknown): unknown;
-}
-
-interface ExternalDelegationRouteHost {
-  post(
-    path: string,
-    options: { schema?: Record<string, unknown> },
-    handler: (req: RouteRequest, reply: RouteReply) => Promise<void>,
-  ): unknown;
-}
+import type { RouteHost } from '../../middleware/routeHost';
 
 interface StaticExternalDelegationRouteConfig {
   readonly principalId: string;
@@ -69,7 +42,7 @@ type ExternalDelegationRouteConfig =
   | ExternalDelegationAuthoritySource;
 
 export function registerV2ExternalDelegationRoutes(
-  app: ExternalDelegationRouteHost,
+  app: RouteHost,
   core: Scope,
   authorityConfig: ExternalDelegationRouteConfig,
 ): void {

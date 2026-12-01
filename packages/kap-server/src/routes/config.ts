@@ -88,34 +88,16 @@ import {
 import { errEnvelope, okEnvelope } from '../envelope';
 import { requestLog } from '../lib/requestLog';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { configResponseSchema, patchConfigRequestSchema } from '../protocol/rest-config';
 import { REVIEWER_API_KEY_ENV } from './secrets';
 import type { ConfigResponse } from '../protocol/rest-config';
 
 type ProviderResponse = ConfigResponse['providers'][string];
 
-interface ConfigRouteHost {
-  get(
-    path: string,
-    options: { schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string },
-      reply: { send(payload: unknown): void },
-    ) => Promise<void> | void,
-  ): unknown;
-  post(
-    path: string,
-    options: { schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; body: unknown },
-      reply: { send(payload: unknown): void },
-    ) => Promise<void> | void,
-  ): unknown;
-}
-
 const configResponseWireSchema = configResponseSchema.passthrough();
 
-export function registerConfigRoutes(app: ConfigRouteHost, core: Scope): void {
+export function registerConfigRoutes(app: RouteHost, core: Scope): void {
   let nbSearchWrites: Promise<void> = Promise.resolve();
   const getRoute = defineRoute(
     {
@@ -131,7 +113,7 @@ export function registerConfigRoutes(app: ConfigRouteHost, core: Scope): void {
       reply.send(okEnvelope(toConfigResponse(config.getAll(), core.accessor.get(IBootstrapService).spaceId === undefined ? undefined : config, config.origins(COMPUTER_CONFIG_SECTION)['usagePreference'], controlProjection(core), capabilityWire(core), core.accessor.get(IModelCatalog)), req.id));
     },
   );
-  app.get(getRoute.path, getRoute.options, getRoute.handler as Parameters<ConfigRouteHost['get']>[2]);
+  mountRoute(app, getRoute);
 
   const setRoute = defineRoute(
     {
@@ -364,7 +346,7 @@ export function registerConfigRoutes(app: ConfigRouteHost, core: Scope): void {
       }
     },
   );
-  app.post(setRoute.path, setRoute.options, setRoute.handler as Parameters<ConfigRouteHost['post']>[2]);
+  mountRoute(app, setRoute);
 
   const removeOverrideRoute = defineRoute({
     method: 'POST',
@@ -391,7 +373,7 @@ export function registerConfigRoutes(app: ConfigRouteHost, core: Scope): void {
       reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, message, req.id));
     }
   });
-  app.post(removeOverrideRoute.path, removeOverrideRoute.options, removeOverrideRoute.handler as Parameters<ConfigRouteHost['post']>[2]);
+  mountRoute(app, removeOverrideRoute);
 
   const migrationPath = '/config/model-generation-migration';
   const previewRoute = defineRoute({
@@ -423,7 +405,7 @@ export function registerConfigRoutes(app: ConfigRouteHost, core: Scope): void {
           : 'Model generation migration preview found invalid configuration; inspect its format.', req.id));
     }
   });
-  app.get(previewRoute.path, previewRoute.options, previewRoute.handler as Parameters<ConfigRouteHost['get']>[2]);
+  mountRoute(app, previewRoute);
 
   const applyRoute = defineRoute({
     method: 'POST', path: `${migrationPath}/apply`,
@@ -441,7 +423,7 @@ export function registerConfigRoutes(app: ConfigRouteHost, core: Scope): void {
       sendMigrationFailure(req, reply, error, 'model_generation_apply');
     }
   });
-  app.post(applyRoute.path, applyRoute.options, applyRoute.handler as Parameters<ConfigRouteHost['post']>[2]);
+  mountRoute(app, applyRoute);
 
   const restoreRoute = defineRoute({
     method: 'POST', path: `${migrationPath}/restore`,
@@ -459,7 +441,7 @@ export function registerConfigRoutes(app: ConfigRouteHost, core: Scope): void {
       sendMigrationFailure(req, reply, error, 'model_generation_restore');
     }
   });
-  app.post(restoreRoute.path, restoreRoute.options, restoreRoute.handler as Parameters<ConfigRouteHost['post']>[2]);
+  mountRoute(app, restoreRoute);
 }
 
 function sendMigrationFailure(req: { id: string }, reply: { send(payload: unknown): void }, error: unknown, operation: string): void {

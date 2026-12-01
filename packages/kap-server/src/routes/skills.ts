@@ -60,6 +60,7 @@ import {
 import { requestLog } from '../lib/requestLog';
 import { acquireSessionOperation, type SessionOperationLease } from '../lib/sessionOperationLease';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { withReplyCloseSignal } from '../procedures/requestSignal';
 import { publishedInlineMediaReader } from '../services/publishedMedia';
 import type { TranscriptService } from '../services/transcript/transcriptService';
@@ -77,25 +78,6 @@ import {
 import { PERSISTED_AGENT_PROFILE_INLINE_BYTE_BUDGET, readPersistedAgentProfileSnapshot } from './agentProfileSnapshot';
 import { parseActionSuffix } from './action-suffix';
 import { HostSkillInstallConflict, installHostSkill, previewHostSkill, type HostSkillName } from './hostSkillInstall';
-
-interface SkillsRouteHost {
-  get(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-  post(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; body: unknown; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-}
 
 const sessionIdParamSchema = z.object({
   session_id: z.string().min(1),
@@ -241,7 +223,7 @@ function skillActivationFingerprint(
   return createHash('sha256').update(canonical).digest('hex');
 }
 
-export function registerSkillsRoutes(app: SkillsRouteHost, core: Scope, transcriptService?: TranscriptService): void {
+export function registerSkillsRoutes(app: RouteHost, core: Scope, transcriptService?: TranscriptService): void {
   const hostSkillRoute = defineRoute(
     {
       method: 'POST',
@@ -286,7 +268,7 @@ export function registerSkillsRoutes(app: SkillsRouteHost, core: Scope, transcri
       }
     },
   );
-  app.post(hostSkillRoute.path, hostSkillRoute.options, hostSkillRoute.handler as Parameters<SkillsRouteHost['post']>[2]);
+  mountRoute(app, hostSkillRoute);
 
   const builtinContentRoute = defineRoute(
     {
@@ -321,11 +303,7 @@ export function registerSkillsRoutes(app: SkillsRouteHost, core: Scope, transcri
       reply.send(okEnvelope({ name: skill.name, content: skill.content }, req.id));
     },
   );
-  app.get(
-    builtinContentRoute.path,
-    builtinContentRoute.options,
-    builtinContentRoute.handler as Parameters<SkillsRouteHost['get']>[2],
-  );
+  mountRoute(app, builtinContentRoute);
 
   const draftSkillsRoute = defineRoute(
     {
@@ -362,7 +340,7 @@ export function registerSkillsRoutes(app: SkillsRouteHost, core: Scope, transcri
       }
     },
   );
-  app.get(draftSkillsRoute.path, draftSkillsRoute.options, draftSkillsRoute.handler as Parameters<SkillsRouteHost['get']>[2]);
+  mountRoute(app, draftSkillsRoute);
 
   const listSkillsRoute = defineRoute(
     {
@@ -409,11 +387,7 @@ export function registerSkillsRoutes(app: SkillsRouteHost, core: Scope, transcri
       reply.send(okEnvelope({ skills }, req.id));
     },
   );
-  app.get(
-    listSkillsRoute.path,
-    listSkillsRoute.options,
-    listSkillsRoute.handler as Parameters<SkillsRouteHost['get']>[2],
-  );
+  mountRoute(app, listSkillsRoute);
 
   const listWorkspaceSkillsRoute = defineRoute(
     {
@@ -454,11 +428,7 @@ export function registerSkillsRoutes(app: SkillsRouteHost, core: Scope, transcri
       reply.send(okEnvelope({ skills }, req.id));
     },
   );
-  app.get(
-    listWorkspaceSkillsRoute.path,
-    listWorkspaceSkillsRoute.options,
-    listWorkspaceSkillsRoute.handler as Parameters<SkillsRouteHost['get']>[2],
-  );
+  mountRoute(app, listWorkspaceSkillsRoute);
 
   const activateSkillRoute = defineRoute(
     {
@@ -546,7 +516,7 @@ export function registerSkillsRoutes(app: SkillsRouteHost, core: Scope, transcri
             const files = sessionPromptFiles(core.accessor.get(IFileService), sessionMedia);
             await assertPromptFileRefs(attachments, files);
             const submittedAttachments = await withReplyCloseSignal<PromptSubmission['content']>(
-              reply as unknown as Parameters<typeof withReplyCloseSignal>[0],
+              reply,
               (signal) => resolvePromptSessionMediaRefs(
                 attachments,
                 sessionMedia,
@@ -594,19 +564,15 @@ export function registerSkillsRoutes(app: SkillsRouteHost, core: Scope, transcri
           skill_name: skillName,
           prompt_id: promptId,
         }, req.id));
-      } catch (err) {
+      } catch (error) {
         await preparedMedia?.discard();
-        sendMappedError(reply, req.id, err);
+        sendMappedError(reply, req.id, error);
       } finally {
         await resolved.lease.dispose();
       }
     },
   );
-  app.post(
-    activateSkillRoute.path,
-    activateSkillRoute.options,
-    activateSkillRoute.handler as Parameters<SkillsRouteHost['post']>[2],
-  );
+  mountRoute(app, activateSkillRoute);
 }
 
 async function listGlobalSkills(core: Scope): Promise<readonly SkillDefinition[]> {

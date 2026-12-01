@@ -1866,7 +1866,7 @@ export class DaemonTUI {
           preview: cached ?? 'Queued message…',
         });
       }
-      for (const id of [...this.queuedPreviewById.keys()]) {
+      for (const id of this.queuedPreviewById.keys()) {
         if (!queuedIds.includes(id)) this.queuedPreviewById.delete(id);
       }
     }
@@ -1896,7 +1896,7 @@ export class DaemonTUI {
         });
         cursor = currentNode?.parentAgentId;
       }
-      path.push({ id: 'main', label: 'main', kind: 'main' }, ...chain.reverse());
+      path.push({ id: 'main', label: 'main', kind: 'main' }, ...chain.toReversed());
     }
     let activePeerCount = 0;
     for (const [id, node] of Object.entries(byId)) {
@@ -3994,9 +3994,6 @@ export class DaemonTUI {
   private async handleGoalCommand(args: string): Promise<void> {
     const parsed = parseGoalCommand(args);
     if (parsed.kind === 'error') throw new Error(parsed.message);
-    if (parsed.kind === 'next-add' || parsed.kind === 'next-manage') {
-      throw new Error('Goal queue management is not available in the terminal UI.');
-    }
     const controller = await this.ensureSession();
     if (parsed.kind === 'status') {
       const goal = await this.client.getGoal(controller.sessionId);

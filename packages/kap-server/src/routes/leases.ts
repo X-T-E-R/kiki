@@ -1,19 +1,9 @@
 import { z } from 'zod';
 
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { okEnvelope } from '@kiki/protocol';
 import type { LeaseRegistry } from '../services/leaseRegistry';
-
-interface LeaseRouteHost {
-  post(
-    path: string,
-    options: { schema?: Record<string, unknown> },
-    handler: (
-      req: { readonly id: string; readonly body: z.infer<typeof leaseRequestSchema> },
-      reply: { send(payload: unknown): void },
-    ) => Promise<void> | void,
-  ): unknown;
-}
 
 const leaseRequestSchema = z.object({ lease_id: z.string().min(1).optional() }).strict();
 const leaseResponseSchema = z.object({
@@ -21,7 +11,7 @@ const leaseResponseSchema = z.object({
   expires_at: z.number().int().nonnegative(),
 });
 
-export function registerLeaseRoutes(app: LeaseRouteHost, registry: LeaseRegistry): void {
+export function registerLeaseRoutes(app: RouteHost, registry: LeaseRegistry): void {
   const route = defineRoute(
     {
       method: 'POST',
@@ -36,5 +26,5 @@ export function registerLeaseRoutes(app: LeaseRouteHost, registry: LeaseRegistry
       reply.send(okEnvelope({ lease_id: lease.leaseId, expires_at: lease.expiresAt }, req.id));
     },
   );
-  app.post(route.path, route.options, route.handler as Parameters<LeaseRouteHost['post']>[2]);
+  mountRoute(app, route);
 }

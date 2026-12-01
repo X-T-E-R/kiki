@@ -13,27 +13,9 @@ import {
 
 import { errEnvelope, okEnvelope } from '../envelope';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 
-interface ComputerExecutorRouteHost {
-  get(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-  post(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; body: { python: string; configPath: string; version: '0.8.8' } },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-}
-
-export function registerComputerExecutorRoutes(app: ComputerExecutorRouteHost, core: Scope): void {
+export function registerComputerExecutorRoutes(app: RouteHost, core: Scope): void {
   const describeRoute = defineRoute(
     {
       method: 'GET',
@@ -54,7 +36,7 @@ export function registerComputerExecutorRoutes(app: ComputerExecutorRouteHost, c
       }, req.id));
     },
   );
-  app.get(describeRoute.path, describeRoute.options, describeRoute.handler as Parameters<ComputerExecutorRouteHost['get']>[2]);
+  mountRoute(app, describeRoute);
 
   const registerRoute = defineRoute(
     {
@@ -95,5 +77,5 @@ export function registerComputerExecutorRoutes(app: ComputerExecutorRouteHost, c
       }
     },
   );
-  app.post(registerRoute.path, registerRoute.options, registerRoute.handler as Parameters<ComputerExecutorRouteHost['post']>[2]);
+  mountRoute(app, registerRoute);
 }

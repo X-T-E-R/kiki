@@ -6,18 +6,12 @@ import { constants as zlibConstants, createBrotliCompress, createGzip } from 'no
 
 import type { FastifyReply, FastifyRequest } from 'fastify';
 
+import type { RouteHost } from '../middleware/routeHost';
+
 const PRECOMPRESSIBLE_EXTENSIONS = new Set(['.js', '.mjs', '.css', '.html', '.svg', '.json', '.wasm']);
 
-interface WebAssetRouteHost {
-  get(
-    path: string,
-    options: { config: { webGui: true } },
-    handler: (req: FastifyRequest, reply: FastifyReply) => Promise<unknown>,
-  ): unknown;
-}
-
 export async function registerWebAssetRoutes(
-  app: WebAssetRouteHost,
+  app: RouteHost,
   assetsDir: string,
 ): Promise<void> {
   await assertWebAssets(assetsDir);

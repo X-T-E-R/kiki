@@ -21,18 +21,7 @@ import { z } from 'zod';
 
 import { errEnvelope, okEnvelope } from '../envelope';
 import { defineRoute } from '../middleware/defineRoute';
-
-type Handler = (
-  req: { id: string; params: unknown; body: unknown },
-  reply: { send(payload: unknown): unknown },
-) => Promise<void> | void;
-
-interface RequestIdentityRouteHost {
-  get(path: string, options: { schema?: Record<string, unknown> }, handler: Handler): unknown;
-  post(path: string, options: { schema?: Record<string, unknown> }, handler: Handler): unknown;
-  put(path: string, options: { schema?: Record<string, unknown> }, handler: Handler): unknown;
-  delete(path: string, options: { schema?: Record<string, unknown> }, handler: Handler): unknown;
-}
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 
 const ERRORS = {
   [ErrorCode.VALIDATION_FAILED]: {},
@@ -48,7 +37,7 @@ const trackParams = z.object({ track: requestIdentityTrackIdSchema });
  * and what recent requests sent. Every mutation answers with the full catalog so a client can
  * replace its copy in one step.
  */
-export function registerRequestIdentityRoutes(app: RequestIdentityRouteHost, core: Scope): void {
+export function registerRequestIdentityRoutes(app: RouteHost, core: Scope): void {
   const catalog = () => core.accessor.get(IRequestIdentityCatalog);
 
   const snapshot = async (): Promise<RequestIdentityCatalog> => {
@@ -76,7 +65,7 @@ export function registerRequestIdentityRoutes(app: RequestIdentityRouteHost, cor
   }, async (req, reply) => {
     reply.send(okEnvelope(await snapshot(), req.id));
   });
-  app.get(read.path, read.options, read.handler as Handler);
+  mountRoute(app, read);
 
   const preview = defineRoute({
     method: 'POST', path: '/request-identity/preview', body: requestIdentityPreviewRequestSchema,
@@ -89,7 +78,7 @@ export function registerRequestIdentityRoutes(app: RequestIdentityRouteHost, cor
       reply.send(errorEnvelope(error, req.id));
     }
   });
-  app.post(preview.path, preview.options, preview.handler as Handler);
+  mountRoute(app, preview);
 
   const create = defineRoute({
     method: 'POST', path: '/request-identity/profiles', body: requestIdentityCreateProfileSchema,
@@ -98,7 +87,7 @@ export function registerRequestIdentityRoutes(app: RequestIdentityRouteHost, cor
   }, async (req, reply) => {
     await run(req.id, reply, () => catalog().duplicateProfile(req.body.from, req.body.label));
   });
-  app.post(create.path, create.options, create.handler as Handler);
+  mountRoute(app, create);
 
   const update = defineRoute({
     method: 'PUT', path: '/request-identity/profiles/{id}', params: profileParams, body: requestIdentityProfileDraftSchema,
@@ -107,7 +96,7 @@ export function registerRequestIdentityRoutes(app: RequestIdentityRouteHost, cor
   }, async (req, reply) => {
     await run(req.id, reply, () => catalog().updateProfile(req.params.id, req.body));
   });
-  app.put(update.path, update.options, update.handler as Handler);
+  mountRoute(app, update);
 
   const remove = defineRoute({
     method: 'DELETE', path: '/request-identity/profiles/{id}', params: profileParams,
@@ -116,7 +105,7 @@ export function registerRequestIdentityRoutes(app: RequestIdentityRouteHost, cor
   }, async (req, reply) => {
     await run(req.id, reply, () => catalog().deleteProfile(req.params.id));
   });
-  app.delete(remove.path, remove.options, remove.handler as Handler);
+  mountRoute(app, remove);
 
   const check = defineRoute({
     method: 'POST', path: '/request-identity/tracks/{track}/check', params: trackParams, body: requestIdentityTrackCheckRequestSchema,
@@ -125,7 +114,7 @@ export function registerRequestIdentityRoutes(app: RequestIdentityRouteHost, cor
   }, async (req, reply) => {
     await run(req.id, reply, () => catalog().checkTrack(req.params.track, req.body.source));
   });
-  app.post(check.path, check.options, check.handler as Handler);
+  mountRoute(app, check);
 
   const apply = defineRoute({
     method: 'POST', path: '/request-identity/tracks/{track}/apply', params: trackParams, body: requestIdentityTrackApplyRequestSchema,
@@ -134,7 +123,7 @@ export function registerRequestIdentityRoutes(app: RequestIdentityRouteHost, cor
   }, async (req, reply) => {
     await run(req.id, reply, () => catalog().applyCandidate(req.params.track, req.body.version));
   });
-  app.post(apply.path, apply.options, apply.handler as Handler);
+  mountRoute(app, apply);
 
   const simple = [
     ['dismiss', 'Discard the staged candidate.', (track: z.infer<typeof requestIdentityTrackIdSchema>) => catalog().dismissCandidate(track)],
@@ -148,7 +137,7 @@ export function registerRequestIdentityRoutes(app: RequestIdentityRouteHost, cor
     }, async (req, reply) => {
       await run(req.id, reply, () => act(req.params.track));
     });
-    app.post(route.path, route.options, route.handler as Handler);
+    mountRoute(app, route);
   }
 
   const pin = defineRoute({
@@ -158,7 +147,7 @@ export function registerRequestIdentityRoutes(app: RequestIdentityRouteHost, cor
   }, async (req, reply) => {
     await run(req.id, reply, () => catalog().pinTrack(req.params.track, req.body.pinned));
   });
-  app.put(pin.path, pin.options, pin.handler as Handler);
+  mountRoute(app, pin);
 
   const manifest = defineRoute({
     method: 'PUT', path: '/request-identity/manifest', body: requestIdentityManifestRequestSchema,
@@ -167,7 +156,7 @@ export function registerRequestIdentityRoutes(app: RequestIdentityRouteHost, cor
   }, async (req, reply) => {
     await run(req.id, reply, () => catalog().setManifestUrl(req.body.url));
   });
-  app.put(manifest.path, manifest.options, manifest.handler as Handler);
+  mountRoute(app, manifest);
 }
 
 function errorEnvelope(error: unknown, requestId: string) {

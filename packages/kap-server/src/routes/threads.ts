@@ -1,4 +1,3 @@
-import type { ServerResponse } from 'node:http';
 import {
   IThreadCommunicationService,
   type Scope,
@@ -13,6 +12,7 @@ import {
 
 import { okEnvelope } from '../envelope';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import {
   ErrorCode,
   listThreadMessagesQuerySchema,
@@ -40,42 +40,6 @@ interface AbortEvents {
   readonly destroyed?: boolean;
 }
 
-interface ThreadsRequest {
-  readonly id: string;
-  readonly body: unknown;
-  readonly query: unknown;
-  readonly params: unknown;
-  readonly raw?: AbortEvents;
-}
-
-interface ThreadsReply {
-  readonly raw?: AbortEvents;
-  send(payload: unknown): unknown;
-}
-
-interface ThreadsRouteHost {
-  get(
-    path: string,
-    options: unknown,
-    handler: (req: ThreadsRequest, reply: ThreadsReply) => unknown,
-  ): unknown;
-  post(
-    path: string,
-    options: unknown,
-    handler: (req: ThreadsRequest, reply: ThreadsReply) => unknown,
-  ): unknown;
-  put(
-    path: string,
-    options: unknown,
-    handler: (req: ThreadsRequest, reply: ThreadsReply) => unknown,
-  ): unknown;
-  delete(
-    path: string,
-    options: unknown,
-    handler: (req: ThreadsRequest, reply: ThreadsReply) => unknown,
-  ): unknown;
-}
-
 const threadErrors = {
   [ErrorCode.VALIDATION_FAILED]: {},
   [ErrorCode.THREAD_NOT_FOUND]: {},
@@ -94,7 +58,7 @@ const threadErrors = {
  *  are ordinary request/response calls; wait is a bounded long poll that stops writing a response when
  *  the client disconnects, while durable mailbox state stays owned by the App-scoped core service. */
 export function registerThreadsRoutes(
-  app: ThreadsRouteHost,
+  app: RouteHost,
   core: Scope,
   shutdownSignal?: AbortSignal,
 ): void {
@@ -121,7 +85,7 @@ export function registerThreadsRoutes(
       })), next_cursor: page.nextCursor, incomplete: page.incomplete, history: page.history }, req.id));
     } catch (error) { reply.send(mapError(error, req.id)); }
   });
-  app.get(messages.path, messages.options, messages.handler as never);
+  mountRoute(app, messages);
 
   const list = defineRoute(
     {
@@ -237,11 +201,9 @@ export function registerThreadsRoutes(
       tags: ['threads'],
     },
     async (req, reply) => {
-      const abortableReq = req as typeof req & { readonly raw?: AbortEvents };
-      const abortableReply = reply as typeof reply & { readonly raw?: ServerResponse };
       const requestAbort = createRequestAbort(
-        abortableReq.raw,
-        abortableReply.raw,
+        req.raw,
+        reply.raw,
         shutdownSignal,
       );
       try {
@@ -271,7 +233,7 @@ export function registerThreadsRoutes(
         if (requestAbort.signal.aborted) return;
         reply.send(mapError(error, req.id));
       } finally {
-        if (requestAbort.signal.aborted) abortableReply.raw?.destroy();
+        if (requestAbort.signal.aborted) reply.raw.destroy();
         requestAbort.dispose();
       }
     },
@@ -333,20 +295,20 @@ export function registerThreadsRoutes(
     },
   );
 
-  app.get(list.path, list.options, list.handler as never);
-  app.post(read.path, read.options, read.handler as never);
-  app.post(send.path, send.options, send.handler as never);
-  app.post(wait.path, wait.options, wait.handler as never);
-  app.get(getOverride.path, getOverride.options, getOverride.handler as never);
-  app.put(setOverride.path, setOverride.options, setOverride.handler as never);
-  app.delete(clearOverride.path, clearOverride.options, clearOverride.handler as never);
+  mountRoute(app, list);
+  mountRoute(app, read);
+  mountRoute(app, send);
+  mountRoute(app, wait);
+  mountRoute(app, getOverride);
+  mountRoute(app, setOverride);
+  mountRoute(app, clearOverride);
 }
 
 async function sendOverrideSnapshot(
   service: IThreadCommunicationService,
   workspaceId: string,
   req: { readonly id: string },
-  reply: ThreadsReply,
+  reply: { send(payload: unknown): unknown },
 ): Promise<void> {
   try {
     const [override, effectiveEnabled] = await Promise.all([

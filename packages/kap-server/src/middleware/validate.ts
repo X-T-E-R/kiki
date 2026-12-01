@@ -12,7 +12,8 @@ interface ValidationReply {
   send(payload: unknown): unknown;
 }
 
-type PreHandlerHook = (
+/** Fastify preHandler hook emitted by {@link validateBody}, {@link validateQuery}, and {@link validateParams}. */
+export type PreHandlerHook = (
   req: ValidationRequest,
   reply: ValidationReply,
   done: (err?: Error) => void,

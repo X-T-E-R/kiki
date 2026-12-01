@@ -8,8 +8,6 @@ export type ParsedGoalCommand =
       readonly objective: string;
       readonly replace: boolean;
     }
-  | { readonly kind: 'next-add'; readonly objective: string }
-  | { readonly kind: 'next-manage' }
   | {
       readonly kind: 'error';
       readonly message: string;
@@ -26,7 +24,6 @@ export function parseGoalCommand(rawArgs: string): ParsedGoalCommand {
 
   const tokens = args.split(/\s+/);
   const first = tokens[0];
-  if (first === 'next') return parseNextGoalCommand(tokens);
   if (first !== undefined && CONTROL_SUBCOMMANDS.has(first) && tokens.length === 1) {
     return { kind: first as 'pause' | 'resume' | 'cancel' };
   }
@@ -55,27 +52,4 @@ export function parseGoalCommand(rawArgs: string): ParsedGoalCommand {
     };
   }
   return { kind: 'create', objective, replace };
-}
-
-function parseNextGoalCommand(tokens: readonly string[]): ParsedGoalCommand {
-  if (tokens.length === 2 && tokens[1] === 'manage') return { kind: 'next-manage' };
-  let index = 1;
-  if (tokens[index] === '--') index += 1;
-  const objective = tokens.slice(index).join(' ').trim();
-  if (objective.length === 0) {
-    return {
-      kind: 'error',
-      severity: 'hint',
-      message:
-        'Provide an upcoming goal objective, e.g. `/goal next Ship feature X`, or use `/goal next manage`.',
-    };
-  }
-  if (objective.length > MAX_GOAL_OBJECTIVE_LENGTH) {
-    return {
-      kind: 'error',
-      restoreInput: true,
-      message: `Goal objective is too long (max ${MAX_GOAL_OBJECTIVE_LENGTH} characters). Put long content in a file and reference the file path.`,
-    };
-  }
-  return { kind: 'next-add', objective };
 }

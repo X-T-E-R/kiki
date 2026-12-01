@@ -12,14 +12,8 @@ import { z } from 'zod';
 import type { FastifyReply } from 'fastify';
 import { errEnvelope, okEnvelope } from '../envelope';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 
-interface MemoryRouteHost {
-  get(path: string, options: { preHandler: unknown[]; schema?: Record<string, unknown> }, handler: (req: any, reply: { send(payload: unknown): unknown } & Pick<FastifyReply, 'then'>) => unknown): unknown;
-  put(path: string, options: { preHandler: unknown[]; schema?: Record<string, unknown> }, handler: (req: any, reply: { send(payload: unknown): unknown } & Pick<FastifyReply, 'then'>) => unknown): unknown;
-  patch(path: string, options: { preHandler: unknown[]; schema?: Record<string, unknown> }, handler: (req: any, reply: { send(payload: unknown): unknown } & Pick<FastifyReply, 'then'>) => unknown): unknown;
-  post(path: string, options: { preHandler: unknown[]; schema?: Record<string, unknown> }, handler: (req: any, reply: { send(payload: unknown): unknown } & Pick<FastifyReply, 'then'>) => unknown): unknown;
-  delete(path: string, options: { preHandler: unknown[]; schema?: Record<string, unknown> }, handler: (req: any, reply: { send(payload: unknown): unknown } & Pick<FastifyReply, 'then'>) => unknown): unknown;
-}
 const scopeParams = z.object({ scope: z.enum(['global', 'workspace', 'persona', 'persona_workspace']) });
 const entryParams = scopeParams.extend({ id: z.string().regex(/^m_[a-zA-Z0-9_]+$/) });
 const personaIdQuery = z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).optional();
@@ -29,16 +23,13 @@ const body = memoryPutBodySchema.extend({ action: z.enum(['create', 'update', 's
 const generic = z.any();
 const errors = { [ErrorCode.VALIDATION_FAILED]: {}, [ErrorCode.MEMORY_NOT_FOUND]: {}, [ErrorCode.WORKSPACE_NOT_FOUND]: {}, [ErrorCode.MEMORY_REVISION_CONFLICT]: {} };
 
-export function registerMemoryRoutes(app: MemoryRouteHost, core: Scope): void {
+export function registerMemoryRoutes(app: RouteHost, core: Scope): void {
   const config = core.accessor.get(IConfigService);
   const store = () => core.accessor.get(IMemoryStore);
   const authority = () => core.accessor.get(IMemoryAuthorityService);
   const currentHostId = (): string => {
     const bootstrap = core.accessor.get(IBootstrapService);
     return resolveMemoryHostId((name) => bootstrap.getEnv(name), bootstrap.homeDir);
-  };
-  const add = (method: keyof MemoryRouteHost, route: ReturnType<typeof defineRoute>): void => {
-    app[method](route.path, route.options, route.handler);
   };
   const settings = () => config.get<MemoryConfig>(MEMORY_SECTION);
   const resolve = async (
@@ -58,7 +49,7 @@ export function registerMemoryRoutes(app: MemoryRouteHost, core: Scope): void {
     }
     return { kind: 'workspace', workspaceId };
   };
-  const handle = async (requestId: string, reply: { send(payload: unknown): unknown } & Pick<FastifyReply, 'then'>, operation: () => Promise<unknown>): Promise<void> => {
+  const handle = async (requestId: string, reply: FastifyReply, operation: () => Promise<unknown>): Promise<void> => {
     try { reply.send(okEnvelope(await operation(), requestId)); }
     catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
@@ -67,34 +58,34 @@ export function registerMemoryRoutes(app: MemoryRouteHost, core: Scope): void {
     }
   };
 
-  add('get', defineRoute({ method: 'GET', path: '/memory/authority', success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
+  mountRoute(app, defineRoute({ method: 'GET', path: '/memory/authority', success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
     await handle(req.id, reply, () => authority().status());
   }));
-  add('post', defineRoute({ method: 'POST', path: '/memory/authority/migrate', body: z.object({ operation_id: z.string().uuid(), older_writers_stopped: z.literal(true).optional(), max_pages: z.number().int().min(1).max(64).optional() }).strict(), success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
+  mountRoute(app, defineRoute({ method: 'POST', path: '/memory/authority/migrate', body: z.object({ operation_id: z.string().uuid(), older_writers_stopped: z.literal(true).optional(), max_pages: z.number().int().min(1).max(64).optional() }).strict(), success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
     await handle(req.id, reply, () => authority().migrate({ operationId: req.body.operation_id, maxPages: req.body.max_pages }));
   }));
-  add('post', defineRoute({ method: 'POST', path: '/memory/authority/retry', body: z.object({ operation_id: z.string().uuid() }).strict(), success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
+  mountRoute(app, defineRoute({ method: 'POST', path: '/memory/authority/retry', body: z.object({ operation_id: z.string().uuid() }).strict(), success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
     await handle(req.id, reply, () => authority().retryMigration(req.body.operation_id));
   }));
-  add('post', defineRoute({ method: 'POST', path: '/memory/authority/cancel', body: z.object({ operation_id: z.string().uuid() }).strict(), success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
+  mountRoute(app, defineRoute({ method: 'POST', path: '/memory/authority/cancel', body: z.object({ operation_id: z.string().uuid() }).strict(), success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
     await handle(req.id, reply, () => authority().cancelMigration(req.body.operation_id));
   }));
-  add('post', defineRoute({ method: 'POST', path: '/memory/authority/recover-readonly', body: z.object({ confirm_readonly: z.literal(true) }).strict(), success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
+  mountRoute(app, defineRoute({ method: 'POST', path: '/memory/authority/recover-readonly', body: z.object({ confirm_readonly: z.literal(true) }).strict(), success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
     await handle(req.id, reply, () => authority().recoverReadOnly());
   }));
-  add('post', defineRoute({ method: 'POST', path: '/memory/authority/resume-editing', body: z.object({ recovery_id: z.string().uuid(), expected_epoch: z.number().int().nonnegative() }).strict(), success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
+  mountRoute(app, defineRoute({ method: 'POST', path: '/memory/authority/resume-editing', body: z.object({ recovery_id: z.string().uuid(), expected_epoch: z.number().int().nonnegative() }).strict(), success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
     await handle(req.id, reply, () => authority().resumeEditing(req.body.recovery_id, req.body.expected_epoch));
   }));
-  add('post', defineRoute({ method: 'POST', path: '/memory/{scope}/forget-preview', params: scopeParams, querystring: scopeQuery, body: z.object({ ids: z.array(entryParams.shape.id).min(1).max(1000) }).strict(), success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
+  mountRoute(app, defineRoute({ method: 'POST', path: '/memory/{scope}/forget-preview', params: scopeParams, querystring: scopeQuery, body: z.object({ ids: z.array(entryParams.shape.id).min(1).max(1000) }).strict(), success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
     await handle(req.id, reply, async () => authority().previewForget(await resolve(req.params.scope, req.query.workspace_id, req.query.persona_id), req.body.ids));
   }));
-  add('post', defineRoute({ method: 'POST', path: '/memory/{scope}/forget', params: scopeParams, querystring: scopeQuery, body: z.object({ operation_id: z.string().uuid(), confirm_irreversible: z.literal(true), targets: z.array(z.object({ id: entryParams.shape.id, expected_revision: z.string().min(1) }).strict()).min(1).max(1000) }).strict(), success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
+  mountRoute(app, defineRoute({ method: 'POST', path: '/memory/{scope}/forget', params: scopeParams, querystring: scopeQuery, body: z.object({ operation_id: z.string().uuid(), confirm_irreversible: z.literal(true), targets: z.array(z.object({ id: entryParams.shape.id, expected_revision: z.string().min(1) }).strict()).min(1).max(1000) }).strict(), success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
     await handle(req.id, reply, async () => {
       await authority().forget(await resolve(req.params.scope, req.query.workspace_id, req.query.persona_id), req.body.targets.map((target) => ({ id: target.id, expectedRevision: target.expected_revision })), req.body.operation_id);
       return { operation_id: req.body.operation_id, forgotten: req.body.targets.map((target) => target.id) };
     });
   }));
-  add('get', defineRoute({ method: 'GET', path: '/memory/{scope}/{id}/export', params: entryParams, querystring: scopeQuery, success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
+  mountRoute(app, defineRoute({ method: 'GET', path: '/memory/{scope}/{id}/export', params: entryParams, querystring: scopeQuery, success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
     await handle(req.id, reply, async () => {
       const scope = await resolve(req.params.scope, req.query.workspace_id, req.query.persona_id);
       const entry = await store().get(scope, req.params.id);
@@ -102,13 +93,13 @@ export function registerMemoryRoutes(app: MemoryRouteHost, core: Scope): void {
       return authority().exportMarkdown(scope, req.params.id);
     });
   }));
-  add('post', defineRoute({ method: 'POST', path: '/memory/{scope}/import-preview', params: scopeParams, querystring: scopeQuery, body: z.object({ markdown: z.string().max(65_536), source_locator: z.string().trim().min(1).max(2_000), reason: z.string().trim().min(1).max(500) }).strict(), success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
+  mountRoute(app, defineRoute({ method: 'POST', path: '/memory/{scope}/import-preview', params: scopeParams, querystring: scopeQuery, body: z.object({ markdown: z.string().max(65_536), source_locator: z.string().trim().min(1).max(2_000), reason: z.string().trim().min(1).max(500) }).strict(), success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
     await handle(req.id, reply, async () => authority().previewImport(await resolve(req.params.scope, req.query.workspace_id, req.query.persona_id), { markdown: req.body.markdown, sourceLocator: req.body.source_locator, reason: req.body.reason }));
   }));
-  add('post', defineRoute({ method: 'POST', path: '/memory/{scope}/import', params: scopeParams, querystring: scopeQuery, body: z.object({ preview_token: z.string().min(1).max(600_000), operation_id: z.string().uuid(), confirm_import: z.literal(true) }).strict(), success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
+  mountRoute(app, defineRoute({ method: 'POST', path: '/memory/{scope}/import', params: scopeParams, querystring: scopeQuery, body: z.object({ preview_token: z.string().min(1).max(600_000), operation_id: z.string().uuid(), confirm_import: z.literal(true) }).strict(), success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
     await handle(req.id, reply, async () => authority().applyImport(await resolve(req.params.scope, req.query.workspace_id, req.query.persona_id), req.body.preview_token, req.body.operation_id));
   }));
-  add('get', defineRoute({ method: 'GET', path: '/memory/{scope}/{id}/provenance', params: entryParams, querystring: scopeQuery, success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
+  mountRoute(app, defineRoute({ method: 'GET', path: '/memory/{scope}/{id}/provenance', params: entryParams, querystring: scopeQuery, success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
     await handle(req.id, reply, async () => {
       const scope = await resolve(req.params.scope, req.query.workspace_id, req.query.persona_id);
       const entry = await store().get(scope, req.params.id);
@@ -116,7 +107,7 @@ export function registerMemoryRoutes(app: MemoryRouteHost, core: Scope): void {
       return authority().provenance(scope, req.params.id);
     });
   }));
-  add('get', defineRoute({ method: 'GET', path: '/memory/{scope}/{id}/revisions/{revision}', params: entryParams.extend({ revision: z.string().min(1).max(300) }), querystring: scopeQuery, success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
+  mountRoute(app, defineRoute({ method: 'GET', path: '/memory/{scope}/{id}/revisions/{revision}', params: entryParams.extend({ revision: z.string().min(1).max(300) }), querystring: scopeQuery, success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
     await handle(req.id, reply, async () => {
       const hostId = currentHostId();
       const scope = await resolve(req.params.scope, req.query.workspace_id, req.query.persona_id);
@@ -141,10 +132,10 @@ export function registerMemoryRoutes(app: MemoryRouteHost, core: Scope): void {
     return { ...value, effective_enabled: memoryEnabled(value, workspaceId), advisor_status: status };
   };
   const settingsQuery = z.object({ workspace_id: z.string().optional() });
-  add('get', defineRoute({ method: 'GET', path: '/memory/settings', querystring: settingsQuery, success: { data: memorySettingsResponseSchema }, errors, tags: ['memory'] }, async (req, reply) => {
+  mountRoute(app, defineRoute({ method: 'GET', path: '/memory/settings', querystring: settingsQuery, success: { data: memorySettingsResponseSchema }, errors, tags: ['memory'] }, async (req, reply) => {
     await handle(req.id, reply, async () => settingsResponse(req.query.workspace_id));
   }));
-  add('patch', defineRoute({ method: 'PATCH', path: '/memory/settings', querystring: settingsQuery, body: memorySettingsPatchSchema, success: { data: memorySettingsResponseSchema }, errors, tags: ['memory'] }, async (req, reply) => {
+  mountRoute(app, defineRoute({ method: 'PATCH', path: '/memory/settings', querystring: settingsQuery, body: memorySettingsPatchSchema, success: { data: memorySettingsResponseSchema }, errors, tags: ['memory'] }, async (req, reply) => {
     await handle(req.id, reply, async () => {
       const patch = req.body;
       const current = settings();
@@ -157,29 +148,29 @@ export function registerMemoryRoutes(app: MemoryRouteHost, core: Scope): void {
       return settingsResponse(req.query.workspace_id);
     });
   }));
-  add('post', defineRoute({ method: 'POST', path: '/memory/advisor/probe', body: memoryAdvisorProbeInputSchema, success: { data: memoryAdvisorProbeResultSchema }, errors, tags: ['memory'] }, async (req, reply) => {
+  mountRoute(app, defineRoute({ method: 'POST', path: '/memory/advisor/probe', body: memoryAdvisorProbeInputSchema, success: { data: memoryAdvisorProbeResultSchema }, errors, tags: ['memory'] }, async (req, reply) => {
     const controller = new AbortController();
-    const raw = (reply as unknown as { raw?: import('node:http').ServerResponse }).raw;
+    const raw = reply.raw;
     const abort = () => controller.abort();
-    const onClose = () => { if (raw?.writableFinished !== true) abort(); };
-    raw?.once('close', onClose);
+    const onClose = () => { if (raw.writableFinished !== true) abort(); };
+    raw.once('close', onClose);
     const subscription = config.onDidChangeConfiguration((event) => { if ([MEMORY_SECTION, 'models', 'providers'].includes(event.domain)) abort(); });
     try { await handle(req.id, reply, async () => core.accessor.get(IMemorySelector).probe(settings().advisor, req.body.confirm_destination, controller.signal)); }
-    finally { subscription.dispose(); raw?.removeListener('close', onClose); }
+    finally { subscription.dispose(); raw.removeListener('close', onClose); }
   }));
-  add('get', defineRoute({ method: 'GET', path: '/memory/advisor/status', querystring: z.object({ session_id: z.string(), agent_id: z.string().default('main') }), success: { data: memoryAdvisorStatusSchema.nullable() }, errors, tags: ['memory'] }, (req, reply) => {
+  mountRoute(app, defineRoute({ method: 'GET', path: '/memory/advisor/status', querystring: z.object({ session_id: z.string(), agent_id: z.string().default('main') }), success: { data: memoryAdvisorStatusSchema.nullable() }, errors, tags: ['memory'] }, (req, reply) => {
     const session = core.accessor.get(ISessionManager).get(req.query.session_id);
     const agent = session?.accessor.get(IAgentLifecycleService).get(req.query.agent_id);
     reply.send(okEnvelope(agent?.accessor.get(IAgentMemoryAdvisor).status() ?? null, req.id));
   }));
-  add('get', defineRoute({ method: 'GET', path: '/memory/workspaces/{workspace_id}/settings', params: z.object({ workspace_id: z.string() }), success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
+  mountRoute(app, defineRoute({ method: 'GET', path: '/memory/workspaces/{workspace_id}/settings', params: z.object({ workspace_id: z.string() }), success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
     await handle(req.id, reply, async () => {
       await resolve('workspace', req.params.workspace_id);
       const value = settings();
       return { workspace_id: req.params.workspace_id, enabled: value.workspaces[req.params.workspace_id] ?? null, effective_enabled: memoryEnabled(value, req.params.workspace_id) };
     });
   }));
-  add('patch', defineRoute({ method: 'PATCH', path: '/memory/workspaces/{workspace_id}/settings', params: z.object({ workspace_id: z.string() }), body: z.object({ enabled: z.boolean().nullable() }), success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
+  mountRoute(app, defineRoute({ method: 'PATCH', path: '/memory/workspaces/{workspace_id}/settings', params: z.object({ workspace_id: z.string() }), body: z.object({ enabled: z.boolean().nullable() }), success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
     await handle(req.id, reply, async () => {
       await resolve('workspace', req.params.workspace_id);
       const workspaces = { ...settings().workspaces };
@@ -189,7 +180,7 @@ export function registerMemoryRoutes(app: MemoryRouteHost, core: Scope): void {
       return { workspace_id: req.params.workspace_id, enabled: req.body.enabled, effective_enabled: memoryEnabled(settings(), req.params.workspace_id) };
     });
   }));
-  add('get', defineRoute({ method: 'GET', path: '/memory/{scope}/inbox', params: scopeParams, querystring: scopeQuery.extend({ cursor: z.string().optional(), page_size: z.coerce.number().int().min(1).max(20).optional() }), success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
+  mountRoute(app, defineRoute({ method: 'GET', path: '/memory/{scope}/inbox', params: scopeParams, querystring: scopeQuery.extend({ cursor: z.string().optional(), page_size: z.coerce.number().int().min(1).max(20).optional() }), success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
     await handle(req.id, reply, async () => {
       const target = await resolve(req.params.scope, req.query.workspace_id, req.query.persona_id);
       if (req.query.cursor !== undefined && req.query.page_size !== undefined) throw new MemoryDomainError('cursor_invalidated', 'Continue with cursor alone', 'Restart Inbox to change its page size.');
@@ -198,7 +189,7 @@ export function registerMemoryRoutes(app: MemoryRouteHost, core: Scope): void {
       return page;
     });
   }));
-  add('get', defineRoute({ method: 'GET', path: '/memory/{scope}/journal', params: scopeParams, querystring: scopeQuery.extend({ id: z.string().optional() }), success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
+  mountRoute(app, defineRoute({ method: 'GET', path: '/memory/{scope}/journal', params: scopeParams, querystring: scopeQuery.extend({ id: z.string().optional() }), success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
     await handle(req.id, reply, async () => {
       const hostId = currentHostId();
       const scope = await resolve(req.params.scope, req.query.workspace_id, req.query.persona_id);
@@ -218,10 +209,10 @@ export function registerMemoryRoutes(app: MemoryRouteHost, core: Scope): void {
       return visible;
     });
   }));
-  add('post', defineRoute({ method: 'POST', path: '/memory/{scope}/undo', params: scopeParams, querystring: scopeQuery, body: z.object({ operation_id: z.string().uuid() }), success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
+  mountRoute(app, defineRoute({ method: 'POST', path: '/memory/{scope}/undo', params: scopeParams, querystring: scopeQuery, body: z.object({ operation_id: z.string().uuid() }), success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
     await handle(req.id, reply, async () => ({ entry: await store().undo(await resolve(req.params.scope, req.query.workspace_id, req.query.persona_id), req.body.operation_id) ?? null }));
   }));
-  add('get', defineRoute({ method: 'GET', path: '/memory/{scope}', params: scopeParams, querystring: scopeQuery.extend({
+  mountRoute(app, defineRoute({ method: 'GET', path: '/memory/{scope}', params: scopeParams, querystring: scopeQuery.extend({
     query: z.string().optional(), type: z.enum(['user', 'feedback', 'project', 'reference']).optional(), include_inactive: z.enum(['true', 'false']).transform((value) => value === 'true').optional(),
     mode: z.enum(['search', 'list']).optional(), page_size: z.coerce.number().int().min(1).max(20).optional(), cursor: z.string().optional(),
     statuses: z.string().transform((value) => value.split(',')).pipe(z.array(z.enum(['active', 'pending', 'superseded', 'archived'])).min(1).max(4)).optional(),
@@ -238,7 +229,7 @@ export function registerMemoryRoutes(app: MemoryRouteHost, core: Scope): void {
       });
     });
   }));
-  add('get', defineRoute({ method: 'GET', path: '/memory/{scope}/{id}', params: entryParams, querystring: scopeQuery, success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
+  mountRoute(app, defineRoute({ method: 'GET', path: '/memory/{scope}/{id}', params: entryParams, querystring: scopeQuery, success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
     await handle(req.id, reply, async () => {
       const scope = await resolve(req.params.scope, req.query.workspace_id, req.query.persona_id);
       const entry = await store().get(scope, req.params.id);
@@ -246,7 +237,7 @@ export function registerMemoryRoutes(app: MemoryRouteHost, core: Scope): void {
       return { ...entry, scope, target: { scope: scope.kind, id: entry.id, expected_revision: entry.revision }, applicability: memoryApplicability(entry), complete: true };
     });
   }));
-  add('put', defineRoute({ method: 'PUT', path: '/memory/{scope}/{id}', params: z.object({ scope: scopeParams.shape.scope, id: z.union([z.literal('new'), entryParams.shape.id]) }), querystring: scopeQuery, body, success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
+  mountRoute(app, defineRoute({ method: 'PUT', path: '/memory/{scope}/{id}', params: z.object({ scope: scopeParams.shape.scope, id: z.union([z.literal('new'), entryParams.shape.id]) }), querystring: scopeQuery, body, success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
     await handle(req.id, reply, async () => store().put({
       scope: await resolve(req.params.scope, req.query.workspace_id, req.query.persona_id),
       action: req.params.id === 'new' ? 'create' : req.body.action, id: req.params.id === 'new' ? undefined : req.params.id,
@@ -254,7 +245,7 @@ export function registerMemoryRoutes(app: MemoryRouteHost, core: Scope): void {
       expectedRevision: req.body.expected_revision, pinned: req.body.pinned, basis: req.body.basis, validity: req.body.validity, covered_by: req.body.covered_by, applicability: req.body.applicability, origin_host_id: req.body.origin_host_id, source: { writer: 'user' },
     }));
   }));
-  add('delete', defineRoute({ method: 'DELETE', path: '/memory/{scope}/{id}', params: entryParams, querystring: entryQuery, success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
+  mountRoute(app, defineRoute({ method: 'DELETE', path: '/memory/{scope}/{id}', params: entryParams, querystring: entryQuery, success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
     await handle(req.id, reply, async () => ({ operation_id: await store().delete(await resolve(req.params.scope, req.query.workspace_id, req.query.persona_id), req.params.id, req.query.expected_revision ?? '') }));
   }));
 }
@@ -282,10 +273,10 @@ function isJournalBeforeVisible(before: string | null, hostId: string): boolean 
   for (const rawLine of fm[1]!.split(/\r?\n/)) {
     const trimmed = rawLine.trim();
     if (trimmed.startsWith('applicability:')) {
-      const val = trimmed.slice('applicability:'.length).trim().replace(/^['"]|['"]$/g, '');
+      const val = trimmed.slice('applicability:'.length).trim().replaceAll(/^['"]|['"]$/g, '');
       if (val === 'portable' || val === 'machine-local') applicability = val;
     } else if (trimmed.startsWith('origin_host_id:')) {
-      const val = trimmed.slice('origin_host_id:'.length).trim().replace(/^['"]|['"]$/g, '');
+      const val = trimmed.slice('origin_host_id:'.length).trim().replaceAll(/^['"]|['"]$/g, '');
       if (val.length > 0) originHostId = val;
     }
   }

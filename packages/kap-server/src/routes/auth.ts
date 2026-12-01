@@ -3,17 +3,7 @@ import { authSummarySchema } from '@kiki/agent-core-v2/app/authLegacy/authLegacy
 
 import { okEnvelope } from '../envelope';
 import { defineRoute } from '../middleware/defineRoute';
-
-interface RouteHost {
-  get(
-    path: string,
-    options: { schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string },
-      reply: { send(payload: unknown): void },
-    ) => Promise<void> | void,
-  ): unknown;
-}
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 
 export function registerAuthRoute(app: RouteHost, core: Scope): void {
   const route = defineRoute(
@@ -29,5 +19,5 @@ export function registerAuthRoute(app: RouteHost, core: Scope): void {
       reply.send(okEnvelope(summary, req.id));
     },
   );
-  app.get(route.path, route.options, route.handler as Parameters<RouteHost['get']>[2]);
+  mountRoute(app, route);
 }

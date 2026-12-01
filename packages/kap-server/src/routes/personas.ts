@@ -40,9 +40,11 @@ import {
 } from '@kiki/agent-core-v2';
 import { z } from 'zod';
 
+import type { FastifyReply, FastifyRequest } from 'fastify';
 import { errEnvelope, okEnvelope } from '../envelope';
 import { buildContentDisposition } from '../lib/contentDisposition';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { boundedListPreview } from '../transport/klient/boundedContent';
 import { readSessionCursor, type SessionCursorReader } from '../lib/sessionObserver';
 import { withReplyCloseSignal } from '../procedures/requestSignal';
@@ -58,48 +60,6 @@ const PERSONA_SESSION_HEADS_CONCURRENCY = 12;
 
 type PersonaCursorReader = SessionCursorReader;
 
-interface PersonasRouteHost {
-  get(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (req: { id: string; params: unknown; query: unknown }, reply: PersonaReply) => Promise<void> | void,
-  ): unknown;
-  post(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (req: { id: string; params: unknown; body: unknown; file?: () => Promise<MultipartFileLike | undefined> }, reply: PersonaReply) => Promise<void> | void,
-  ): unknown;
-  put(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (req: { id: string; params: unknown; body: unknown; file?: () => Promise<MultipartFileLike | undefined> }, reply: PersonaReply) => Promise<void> | void,
-  ): unknown;
-  patch(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (req: { id: string; params: unknown; body: unknown }, reply: PersonaReply) => Promise<void> | void,
-  ): unknown;
-  delete(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (req: { id: string; params: unknown; query: unknown }, reply: PersonaReply) => Promise<void> | void,
-  ): unknown;
-}
-
-interface PersonaReply {
-  type(mime: string): PersonaReply;
-  header(name: string, value: string | number): PersonaReply;
-  code(status: number): PersonaReply;
-  send(payload: unknown): unknown;
-}
-
-interface MultipartFileLike {
-  file: NodeJS.ReadableStream;
-  filename: string;
-  mimetype: string;
-  fields: Record<string, unknown>;
-}
-
 interface PersonaRequestFile {
   readonly data: Uint8Array;
   readonly filename: string;
@@ -107,7 +67,7 @@ interface PersonaRequestFile {
   readonly fields: Record<string, unknown>;
 }
 
-export function registerPersonasRoutes(app: PersonasRouteHost, core: Scope, broadcaster?: PersonaCursorReader): void {
+export function registerPersonasRoutes(app: RouteHost, core: Scope, broadcaster?: PersonaCursorReader): void {
   const listRoute = defineRoute({
     method: 'GET',
     path: '/personas',
@@ -122,10 +82,10 @@ export function registerPersonasRoutes(app: PersonasRouteHost, core: Scope, broa
       const items = await core.accessor.get(IPersonaStore).list(req.query);
       reply.send(okEnvelope(items, req.id));
     } catch (error) {
-      sendPersonaError(reply as unknown as PersonaReply, req.id, error);
+      sendPersonaError(reply, req.id, error);
     }
   });
-  app.get(listRoute.path, listRoute.options, listRoute.handler as unknown as Parameters<PersonasRouteHost['get']>[2]);
+  mountRoute(app, listRoute);
 
   const sessionHeadsRoute = defineRoute({
     method: 'GET',
@@ -136,7 +96,7 @@ export function registerPersonasRoutes(app: PersonasRouteHost, core: Scope, broa
     description: 'List aggregated conversation counts and recent head sessions per persona in one index scan',
     tags: ['personas'],
     operationId: 'listPersonaSessionHeads',
-  }, async (req, reply) => withReplyCloseSignal(reply as unknown as Parameters<typeof withReplyCloseSignal>[0], async (signal) => {
+  }, async (req, reply) => withReplyCloseSignal(reply, async (signal) => {
     try {
       const perPersonaLimit = req.query.per_persona_limit;
       const privateOnly = req.query.private_only === true;
@@ -204,7 +164,7 @@ export function registerPersonasRoutes(app: PersonasRouteHost, core: Scope, broa
       }> = [];
       const itemSlots = new Map<string, Session[]>();
       for (const [personaId, bucket] of buckets) {
-        const slots = new Array<Session>(bucket.entries.length);
+        const slots = Array.from<Session>({ length: bucket.entries.length });
         itemSlots.set(personaId, slots);
         data[personaId] = { total: bucket.total, items: slots };
         for (let i = 0; i < bucket.entries.length; i += 1) {
@@ -261,10 +221,10 @@ export function registerPersonasRoutes(app: PersonasRouteHost, core: Scope, broa
       reply.send(okEnvelope(data, req.id));
     } catch (error) {
       if (signal.aborted) return;
-      sendPersonaError(reply as unknown as PersonaReply, req.id, error);
+      sendPersonaError(reply, req.id, error);
     }
   }));
-  app.get(sessionHeadsRoute.path, sessionHeadsRoute.options, sessionHeadsRoute.handler as unknown as Parameters<PersonasRouteHost['get']>[2]);
+  mountRoute(app, sessionHeadsRoute);
 
   const homeRoute = defineRoute({
     method: 'POST', path: '/personas/{id}/home', params: personaIdParamsSchema,
@@ -277,9 +237,9 @@ export function registerPersonasRoutes(app: PersonasRouteHost, core: Scope, broa
       }
       const home = await core.accessor.get(IBotService).ensureHomeSession(req.params.id);
       reply.send(okEnvelope({ homeSessionId: home.homeSessionId }, req.id));
-    } catch (error) { sendPersonaError(reply as unknown as PersonaReply, req.id, error); }
+    } catch (error) { sendPersonaError(reply, req.id, error); }
   });
-  app.post(homeRoute.path, homeRoute.options, homeRoute.handler as unknown as Parameters<PersonasRouteHost['post']>[2]);
+  mountRoute(app, homeRoute);
 
   const setHomeRoute = defineRoute({
     method: 'PUT', path: '/personas/{id}/home', params: personaIdParamsSchema, body: personaHomeInputSchema,
@@ -288,9 +248,9 @@ export function registerPersonasRoutes(app: PersonasRouteHost, core: Scope, broa
   }, async (req, reply) => {
     try {
       reply.send(okEnvelope(await core.accessor.get(IBotService).setHomeSession(req.params.id, req.body.sessionId), req.id));
-    } catch (error) { sendPersonaError(reply as unknown as PersonaReply, req.id, error); }
+    } catch (error) { sendPersonaError(reply, req.id, error); }
   });
-  app.put(setHomeRoute.path, setHomeRoute.options, setHomeRoute.handler as unknown as Parameters<PersonasRouteHost['put']>[2]);
+  mountRoute(app, setHomeRoute);
 
   const stateRoute = defineRoute({
     method: 'PATCH', path: '/personas/{id}/state', params: personaIdParamsSchema, body: personaStateUpdateSchema,
@@ -300,9 +260,9 @@ export function registerPersonasRoutes(app: PersonasRouteHost, core: Scope, broa
     try {
       await core.accessor.get(IBotService).update(req.params.id, req.body);
       reply.send(okEnvelope(await core.accessor.get(IPersonaStore).getState(req.params.id), req.id));
-    } catch (error) { sendPersonaError(reply as unknown as PersonaReply, req.id, error); }
+    } catch (error) { sendPersonaError(reply, req.id, error); }
   });
-  app.patch(stateRoute.path, stateRoute.options, stateRoute.handler as unknown as Parameters<PersonasRouteHost['patch']>[2]);
+  mountRoute(app, stateRoute);
 
   const previewImportRoute = defineRoute({
     method: 'POST',
@@ -315,7 +275,7 @@ export function registerPersonasRoutes(app: PersonasRouteHost, core: Scope, broa
     operationId: 'previewPersonaImport',
   }, async (req, reply) => {
     try {
-      const file = await readMultipartFile(req as unknown as { file?: () => Promise<MultipartFileLike | undefined> }, PERSONA_CARD_MAX_BYTES);
+      const file = await readMultipartFile(req, PERSONA_CARD_MAX_BYTES);
       const preview = await core.accessor.get(IPersonaStore).previewImport({
         data: file.data,
         format: resolveCardFormat(file.fields, file.filename, file.mimeType),
@@ -323,10 +283,10 @@ export function registerPersonasRoutes(app: PersonasRouteHost, core: Scope, broa
       });
       reply.send(okEnvelope(toWireImportPreview(preview), req.id));
     } catch (error) {
-      sendPersonaError(reply as unknown as PersonaReply, req.id, error);
+      sendPersonaError(reply, req.id, error);
     }
   });
-  app.post(previewImportRoute.path, previewImportRoute.options, previewImportRoute.handler as unknown as Parameters<PersonasRouteHost['post']>[2]);
+  mountRoute(app, previewImportRoute);
 
   const importRoute = defineRoute({
     method: 'POST',
@@ -339,7 +299,7 @@ export function registerPersonasRoutes(app: PersonasRouteHost, core: Scope, broa
     operationId: 'importPersonaCard',
   }, async (req, reply) => {
     try {
-      const file = await readMultipartFile(req as unknown as { file?: () => Promise<MultipartFileLike | undefined> }, PERSONA_CARD_MAX_BYTES);
+      const file = await readMultipartFile(req, PERSONA_CARD_MAX_BYTES);
       const fields = readImportFields(file.fields);
       let result = await core.accessor.get(IPersonaStore).importCard({
         data: file.data,
@@ -357,10 +317,10 @@ export function registerPersonasRoutes(app: PersonasRouteHost, core: Scope, broa
       }
       reply.send(okEnvelope({ snapshot, memory: result.memory }, req.id));
     } catch (error) {
-      sendPersonaError(reply as unknown as PersonaReply, req.id, error);
+      sendPersonaError(reply, req.id, error);
     }
   });
-  app.post(importRoute.path, importRoute.options, importRoute.handler as unknown as Parameters<PersonasRouteHost['post']>[2]);
+  mountRoute(app, importRoute);
 
   const exportRoute = defineRoute({
     method: 'GET',
@@ -378,16 +338,15 @@ export function registerPersonasRoutes(app: PersonasRouteHost, core: Scope, broa
         includeMemory: req.query.includeMemory,
       });
       const filename = `${req.params.id}.${exported.format}`;
-      const personaReply = reply as unknown as PersonaReply;
-      personaReply.type(exported.mimeType)
+      reply.type(exported.mimeType)
         .header('content-disposition', buildContentDisposition(filename, exported.mimeType))
         .header('content-length', exported.data.byteLength)
         .send(Buffer.from(exported.data));
     } catch (error) {
-      sendPersonaError(reply as unknown as PersonaReply, req.id, error);
+      sendPersonaError(reply, req.id, error);
     }
   });
-  app.get(exportRoute.path, exportRoute.options, exportRoute.handler as unknown as Parameters<PersonasRouteHost['get']>[2]);
+  mountRoute(app, exportRoute);
 
   const avatarRoute = defineRoute({
     method: 'GET',
@@ -401,19 +360,18 @@ export function registerPersonasRoutes(app: PersonasRouteHost, core: Scope, broa
   }, async (req, reply) => {
     try {
       const avatar = await core.accessor.get(IPersonaStore).getAvatar(req.params.id);
-      const personaReply = reply as unknown as PersonaReply;
       if (avatar === undefined) {
-        personaReply.code(404).send(errEnvelope(ErrorCode.PERSONA_NOT_FOUND, `persona ${req.params.id} has no avatar`, req.id));
+        reply.code(404).send(errEnvelope(ErrorCode.PERSONA_NOT_FOUND, `persona ${req.params.id} has no avatar`, req.id));
         return;
       }
-      personaReply.type(avatar.mimeType)
+      reply.type(avatar.mimeType)
         .header('content-length', avatar.data.byteLength)
         .send(Buffer.from(avatar.data));
     } catch (error) {
-      sendPersonaError(reply as unknown as PersonaReply, req.id, error);
+      sendPersonaError(reply, req.id, error);
     }
   });
-  app.get(avatarRoute.path, avatarRoute.options, avatarRoute.handler as unknown as Parameters<PersonasRouteHost['get']>[2]);
+  mountRoute(app, avatarRoute);
 
   const getRoute = defineRoute({
     method: 'GET',
@@ -433,10 +391,10 @@ export function registerPersonasRoutes(app: PersonasRouteHost, core: Scope, broa
       }
       reply.send(okEnvelope(snapshot, req.id));
     } catch (error) {
-      sendPersonaError(reply as unknown as PersonaReply, req.id, error);
+      sendPersonaError(reply, req.id, error);
     }
   });
-  app.get(getRoute.path, getRoute.options, getRoute.handler as unknown as Parameters<PersonasRouteHost['get']>[2]);
+  mountRoute(app, getRoute);
 
   const putRoute = defineRoute({
     method: 'PUT',
@@ -473,10 +431,10 @@ export function registerPersonasRoutes(app: PersonasRouteHost, core: Scope, broa
       );
       reply.send(okEnvelope(snapshot, req.id));
     } catch (error) {
-      sendPersonaError(reply as unknown as PersonaReply, req.id, error);
+      sendPersonaError(reply, req.id, error);
     }
   });
-  app.put(putRoute.path, putRoute.options, putRoute.handler as unknown as Parameters<PersonasRouteHost['put']>[2]);
+  mountRoute(app, putRoute);
 
   const duplicateRoute = defineRoute({
     method: 'POST',
@@ -493,10 +451,10 @@ export function registerPersonasRoutes(app: PersonasRouteHost, core: Scope, broa
       const snapshot = await core.accessor.get(IPersonaStore).duplicate(req.params.id, req.body);
       reply.send(okEnvelope(snapshot, req.id));
     } catch (error) {
-      sendPersonaError(reply as unknown as PersonaReply, req.id, error);
+      sendPersonaError(reply, req.id, error);
     }
   });
-  app.post(duplicateRoute.path, duplicateRoute.options, duplicateRoute.handler as unknown as Parameters<PersonasRouteHost['post']>[2]);
+  mountRoute(app, duplicateRoute);
 
   const archiveRoute = defineRoute({
     method: 'POST',
@@ -513,10 +471,10 @@ export function registerPersonasRoutes(app: PersonasRouteHost, core: Scope, broa
       const state = await core.accessor.get(IPersonaStore).archive(req.params.id, req.body.archived);
       reply.send(okEnvelope(state, req.id));
     } catch (error) {
-      sendPersonaError(reply as unknown as PersonaReply, req.id, error);
+      sendPersonaError(reply, req.id, error);
     }
   });
-  app.post(archiveRoute.path, archiveRoute.options, archiveRoute.handler as unknown as Parameters<PersonasRouteHost['post']>[2]);
+  mountRoute(app, archiveRoute);
 
   const deleteRoute = defineRoute({
     method: 'DELETE',
@@ -537,10 +495,10 @@ export function registerPersonasRoutes(app: PersonasRouteHost, core: Scope, broa
       }
       reply.send(okEnvelope({ deleted: true as const, memory: result.memory }, req.id));
     } catch (error) {
-      sendPersonaError(reply as unknown as PersonaReply, req.id, error);
+      sendPersonaError(reply, req.id, error);
     }
   });
-  app.delete(deleteRoute.path, deleteRoute.options, deleteRoute.handler as unknown as Parameters<PersonasRouteHost['delete']>[2]);
+  mountRoute(app, deleteRoute);
 
   const avatarUploadRoute = defineRoute({
     method: 'PUT',
@@ -554,10 +512,10 @@ export function registerPersonasRoutes(app: PersonasRouteHost, core: Scope, broa
     operationId: 'putPersonaAvatar',
   }, async (req, reply) => {
     try {
-      const file = await readMultipartFile(req as unknown as { file?: () => Promise<MultipartFileLike | undefined> }, PERSONA_AVATAR_MAX_BYTES);
+      const file = await readMultipartFile(req, PERSONA_AVATAR_MAX_BYTES);
       const mimeType = normalizeAvatarMime(file.mimeType);
       if (mimeType === undefined) {
-        (reply as unknown as PersonaReply).code(400).send(errEnvelope(ErrorCode.VALIDATION_FAILED, 'avatar must be PNG, JPEG, or WebP', req.id));
+        reply.code(400).send(errEnvelope(ErrorCode.VALIDATION_FAILED, 'avatar must be PNG, JPEG, or WebP', req.id));
         return;
       }
       const shape = personaAvatarShapeSchema.optional().safeParse(readMultipartField(file.fields['shape']));
@@ -572,10 +530,10 @@ export function registerPersonasRoutes(app: PersonasRouteHost, core: Scope, broa
       });
       reply.send(okEnvelope({ id: req.params.id, mimeType: avatar.mimeType, size: avatar.data.byteLength, shape: avatar.shape }, req.id));
     } catch (error) {
-      sendPersonaError(reply as unknown as PersonaReply, req.id, error);
+      sendPersonaError(reply, req.id, error);
     }
   });
-  app.put(avatarUploadRoute.path, avatarUploadRoute.options, avatarUploadRoute.handler as unknown as Parameters<PersonasRouteHost['put']>[2]);
+  mountRoute(app, avatarUploadRoute);
 
   const avatarDeleteRoute = defineRoute({
     method: 'DELETE',
@@ -591,19 +549,19 @@ export function registerPersonasRoutes(app: PersonasRouteHost, core: Scope, broa
       const deleted = await core.accessor.get(IPersonaStore).deleteAvatar(req.params.id);
       reply.send(okEnvelope({ id: req.params.id, deleted }, req.id));
     } catch (error) {
-      sendPersonaError(reply as unknown as PersonaReply, req.id, error);
+      sendPersonaError(reply, req.id, error);
     }
   });
-  app.delete(avatarDeleteRoute.path, avatarDeleteRoute.options, avatarDeleteRoute.handler as unknown as Parameters<PersonasRouteHost['delete']>[2]);
+  mountRoute(app, avatarDeleteRoute);
 }
 
 const PERSONA_CARD_MAX_BYTES = 16 * 1024 * 1024;
 
 async function readMultipartFile(
-  request: { file?: () => Promise<MultipartFileLike | undefined> },
+  request: FastifyRequest,
   maxBytes: number,
 ): Promise<PersonaRequestFile> {
-  if (request.file === undefined) throw new Error('multipart file support is unavailable');
+  if (typeof request.file !== 'function') throw new Error('multipart file support is unavailable');
   const part = await request.file();
   if (part === undefined) throw new Error('missing `file` field');
   const chunks: Buffer[] = [];
@@ -671,7 +629,7 @@ function toWireImportPreview(preview: PersonaImportPreview) {
   };
 }
 
-function sendPersonaError(reply: PersonaReply, requestId: string, error: unknown): void {
+function sendPersonaError(reply: FastifyReply, requestId: string, error: unknown): void {
   if (error instanceof AdmissionError) {
     reply.code(error.status).send(errEnvelope(40301, error.reason, requestId));
     return;

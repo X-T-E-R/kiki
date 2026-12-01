@@ -10,26 +10,8 @@ import { listShippedAgentProfilesResponseSchema, shippedAgentProfileSchema, Erro
 
 import { errEnvelope, okEnvelope } from '../envelope';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { parseActionSuffix } from './action-suffix';
-
-interface ShippedAgentProfilesRouteHost {
-  get(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-  post(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-}
 
 const actionParamsSchema = z.object({ tail: z.string().min(1) });
 
@@ -37,7 +19,7 @@ const actionParamsSchema = z.object({ tail: z.string().min(1) });
  *  agent profile templates: per-template on-disk status from the engine's shipped-profile
  *  manager, plus the restore-original action that resets a managed copy to the bundled
  *  original (the previous bytes are backed up by the manager first). */
-export function registerShippedAgentProfilesRoute(app: ShippedAgentProfilesRouteHost, core: Scope): void {
+export function registerShippedAgentProfilesRoute(app: RouteHost, core: Scope): void {
   const listRoute = defineRoute(
     {
       method: 'GET',
@@ -55,7 +37,7 @@ export function registerShippedAgentProfilesRoute(app: ShippedAgentProfilesRoute
       );
     },
   );
-  app.get(listRoute.path, listRoute.options, listRoute.handler as Parameters<ShippedAgentProfilesRouteHost['get']>[2]);
+  mountRoute(app, listRoute);
 
   const restoreRoute = defineRoute(
     {
@@ -103,7 +85,7 @@ export function registerShippedAgentProfilesRoute(app: ShippedAgentProfilesRoute
       }
     },
   );
-  app.post(restoreRoute.path, restoreRoute.options, restoreRoute.handler as Parameters<ShippedAgentProfilesRouteHost['post']>[2]);
+  mountRoute(app, restoreRoute);
 }
 
 function toWireShippedAgentProfile(

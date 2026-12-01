@@ -200,25 +200,7 @@ import {
 import { AdmissionError } from '../services/connections/admission';
 import { peerAudience } from '../services/connections/audience';
 import { webPrincipal } from '../services/webAccess';
-
-interface SessionRouteHost {
-  post(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; body: unknown; params: unknown; headers: Record<string, unknown> },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-  get(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> } | undefined,
-    handler: (
-      req: { id: string; query: unknown; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-}
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 
 const booleanQueryParam = z.preprocess((value) => {
   if (value === 'true' || value === '1' || value === 1 || value === true) return true;
@@ -397,7 +379,7 @@ async function removeUnusedAutoWorkspace(
 }
 
 export function registerSessionsRoutes(
-  app: SessionRouteHost,
+  app: RouteHost,
   core: Scope,
   broadcaster: SessionEventBroadcaster | undefined,
   onWorkspaceServed: ((workspace: string) => void | Promise<void>) | undefined,
@@ -421,7 +403,7 @@ export function registerSessionsRoutes(
       reply.send(okEnvelope(await createReceipts.status(connectionScope, req.params.creation_id), req.id));
     } catch (error) { reply.send(mapSessionError(req, error)); }
   });
-  app.get(creationStatusRoute.path, creationStatusRoute.options, creationStatusRoute.handler as Parameters<SessionRouteHost['get']>[2]);
+  mountRoute(app, creationStatusRoute);
   const log = core.accessor.get(ILogService);
   const trackOverlayCleanup = (result: void | Promise<void>): void => {
     if (!(result instanceof Promise)) return;
@@ -765,7 +747,7 @@ export function registerSessionsRoutes(
       let cancelled = false;
       try {
         const session = await withReplyCloseSignal(
-          reply as unknown as Parameters<typeof withReplyCloseSignal>[0],
+          reply,
           async (signal) => {
             try {
               const result = await createReceipts.run(
@@ -794,15 +776,11 @@ export function registerSessionsRoutes(
         if (!cancelled && session !== undefined) reply.send(okEnvelope(session, req.id));
       } catch (error) {
         if (cancelled) return;
-        sendMappedError(reply as Parameters<typeof sendMappedError>[0], req, error);
+        sendMappedError(reply, req, error);
       }
     },
   );
-  app.post(
-    createRoute.path,
-    createRoute.options,
-    createRoute.handler as Parameters<SessionRouteHost['post']>[2],
-  );
+  mountRoute(app, createRoute);
 
   const listRoute = defineRoute(
     {
@@ -818,7 +796,7 @@ export function registerSessionsRoutes(
       description: 'List sessions',
       tags: ['sessions'],
     },
-    async (req, reply) => withReplyCloseSignal(reply as unknown as Parameters<typeof withReplyCloseSignal>[0], async (signal) => {
+    async (req, reply) => withReplyCloseSignal(reply, async (signal) => {
       const raw = req.query;
       let before = raw.before_id;
       let after = raw.after_id;
@@ -930,7 +908,7 @@ export function registerSessionsRoutes(
               (workspaceSet === undefined || workspaceSet.has(summary.workspaceId)) &&
               (includeArchived || !summary.archived),
             )
-            .sort((a, b) => (b.updatedAt !== a.updatedAt ? b.updatedAt - a.updatedAt : b.id > a.id ? 1 : b.id < a.id ? -1 : 0));
+            .toSorted((a, b) => (b.updatedAt !== a.updatedAt ? b.updatedAt - a.updatedAt : b.id > a.id ? 1 : b.id < a.id ? -1 : 0));
           for (const summary of candidates) {
             signal.throwIfAborted();
             if (
@@ -1020,11 +998,7 @@ export function registerSessionsRoutes(
       reply.send(okEnvelope({ items, has_more: more, next_cursor: nextCursor, busy_count: busyCount, ephemeral: ephemeral?.items, ephemeral_has_more: ephemeral?.has_more, ephemeral_next_cursor: ephemeral?.next_cursor }, req.id));
     }),
   );
-  app.get(
-    listRoute.path,
-    listRoute.options,
-    listRoute.handler as Parameters<SessionRouteHost['get']>[2],
-  );
+  mountRoute(app, listRoute);
 
   const ephemeralListRoute = defineRoute(
     {
@@ -1055,7 +1029,7 @@ export function registerSessionsRoutes(
       reply.send(okEnvelope(await ephemeralSessions(req.query), req.id));
     },
   );
-  app.get(ephemeralListRoute.path, ephemeralListRoute.options, ephemeralListRoute.handler as Parameters<SessionRouteHost['get']>[2]);
+  mountRoute(app, ephemeralListRoute);
 
   const getRoute = defineRoute(
     {
@@ -1110,7 +1084,7 @@ export function registerSessionsRoutes(
         return;
       }
       let [facts, cursor] = await withReplyCloseSignal(
-        reply as unknown as Parameters<typeof withReplyCloseSignal>[0],
+        reply,
         (signal) => Promise.all([
           resolveSessionBindingFacts(core, session_id, summary.workspaceId, summary.usage, undefined, signal),
           readSessionCursor(core, broadcaster, session_id, signal, true),
@@ -1140,11 +1114,7 @@ export function registerSessionsRoutes(
       );
     },
   );
-  app.get(
-    getRoute.path,
-    getRoute.options,
-    getRoute.handler as Parameters<SessionRouteHost['get']>[2],
-  );
+  mountRoute(app, getRoute);
 
   const getProfileRoute = defineRoute(
     {
@@ -1221,11 +1191,7 @@ export function registerSessionsRoutes(
       );
     },
   );
-  app.get(
-    getProfileRoute.path,
-    getProfileRoute.options,
-    getProfileRoute.handler as Parameters<SessionRouteHost['get']>[2],
-  );
+  mountRoute(app, getProfileRoute);
 
   const updateProfileRoute = defineRoute(
     {
@@ -1304,7 +1270,7 @@ export function registerSessionsRoutes(
           return;
         }
         await withReplyCloseSignal(
-          reply as unknown as Parameters<typeof withReplyCloseSignal>[0],
+          reply,
           (signal) => withSessionOperation(core, session_id, async (handle) => {
             signal.throwIfAborted();
             if (handle === undefined) throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `session ${session_id} does not exist`);
@@ -1323,11 +1289,7 @@ export function registerSessionsRoutes(
       }
     },
   );
-  app.post(
-    updateProfileRoute.path,
-    updateProfileRoute.options,
-    updateProfileRoute.handler as Parameters<SessionRouteHost['post']>[2],
-  );
+  mountRoute(app, updateProfileRoute);
 
   const generateTitleRoute = defineRoute(
     {
@@ -1375,11 +1337,7 @@ export function registerSessionsRoutes(
       }
     },
   );
-  app.post(
-    generateTitleRoute.path,
-    generateTitleRoute.options,
-    generateTitleRoute.handler as Parameters<SessionRouteHost['post']>[2],
-  );
+  mountRoute(app, generateTitleRoute);
 
   for (const action of ['end', 'save'] as const) {
     const route = defineRoute(
@@ -1427,7 +1385,7 @@ export function registerSessionsRoutes(
         }
       },
     );
-    app.post(route.path, route.options, route.handler as Parameters<SessionRouteHost['post']>[2]);
+    mountRoute(app, route);
   }
 
   const deleteAllArchivedRoute = defineRoute(
@@ -1451,7 +1409,7 @@ export function registerSessionsRoutes(
       }
     },
   );
-  app.post(deleteAllArchivedRoute.path, deleteAllArchivedRoute.options, deleteAllArchivedRoute.handler as Parameters<SessionRouteHost['post']>[2]);
+  mountRoute(app, deleteAllArchivedRoute);
 
   const sessionActionRoute = defineRoute(
     {
@@ -1591,7 +1549,7 @@ export function registerSessionsRoutes(
         if (parsed.action === 'compact') {
           const body = compactSessionRequestSchema.parse(req.body);
           await withReplyCloseSignal(
-            reply as unknown as Parameters<typeof withReplyCloseSignal>[0],
+            reply,
             (signal) => withMainAgent(core, parsed.id, async (agent) => {
               signal.throwIfAborted();
               const compaction = agent.accessor.get(IAgentFullCompactionService);
@@ -1608,7 +1566,7 @@ export function registerSessionsRoutes(
         if (parsed.action === 'undo') {
           const body = undoSessionRequestSchema.parse(req.body);
           await withReplyCloseSignal(
-            reply as unknown as Parameters<typeof withReplyCloseSignal>[0],
+            reply,
             (signal) => withMainAgent(core, parsed.id, async (agent) => {
               signal.throwIfAborted();
               await agent.accessor.get(IAgentConversationUndoService).undo(body.count);
@@ -1629,7 +1587,7 @@ export function registerSessionsRoutes(
         }
 
         if (parsed.action === 'abort') {
-          await withReplyCloseSignal(reply as unknown as Parameters<typeof withReplyCloseSignal>[0], (signal) => withSessionOperation(core, parsed.id, async (session) => {
+          await withReplyCloseSignal(reply, (signal) => withSessionOperation(core, parsed.id, async (session) => {
             signal.throwIfAborted();
             if (session === undefined) throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `session ${parsed.id} does not exist`);
             const agent = await ensureSessionAgent(core, session, req.body.agent_id ?? req.query.agent_id ?? MAIN_AGENT_ID);
@@ -1655,7 +1613,7 @@ export function registerSessionsRoutes(
 
         if (parsed.action === 'branch') {
           const body = createSessionBranchRequestSchema.parse(req.body);
-          await withReplyCloseSignal(reply as unknown as Parameters<typeof withReplyCloseSignal>[0], (signal) => withSessionOperation(core, parsed.id, async (session) => {
+          await withReplyCloseSignal(reply, (signal) => withSessionOperation(core, parsed.id, async (session) => {
             signal.throwIfAborted();
             if (session === undefined) throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `session ${parsed.id} does not exist`);
             const parent = await ensureSessionAgent(core, session, body.parent_agent_id ?? MAIN_AGENT_ID);
@@ -1825,11 +1783,7 @@ export function registerSessionsRoutes(
       }
     },
   );
-  app.post(
-    sessionActionRoute.path,
-    sessionActionRoute.options,
-    sessionActionRoute.handler as Parameters<SessionRouteHost['post']>[2],
-  );
+  mountRoute(app, sessionActionRoute);
 
   const listChildrenRoute = defineRoute(
     {
@@ -1889,11 +1843,7 @@ export function registerSessionsRoutes(
       }
     },
   );
-  app.get(
-    listChildrenRoute.path,
-    listChildrenRoute.options,
-    listChildrenRoute.handler as Parameters<SessionRouteHost['get']>[2],
-  );
+  mountRoute(app, listChildrenRoute);
 
   const createChildRoute = defineRoute(
     {
@@ -1945,11 +1895,7 @@ export function registerSessionsRoutes(
       }
     },
   );
-  app.post(
-    createChildRoute.path,
-    createChildRoute.options,
-    createChildRoute.handler as Parameters<SessionRouteHost['post']>[2],
-  );
+  mountRoute(app, createChildRoute);
 
   const statusRoute = defineRoute(
     {
@@ -1997,11 +1943,7 @@ export function registerSessionsRoutes(
       }
     },
   );
-  app.get(
-    statusRoute.path,
-    statusRoute.options,
-    statusRoute.handler as Parameters<SessionRouteHost['get']>[2],
-  );
+  mountRoute(app, statusRoute);
 
   const sourceOverlayRoute = defineRoute(
     {
@@ -2097,11 +2039,7 @@ export function registerSessionsRoutes(
       }
     },
   );
-  app.post(
-    sourceOverlayRoute.path,
-    sourceOverlayRoute.options,
-    sourceOverlayRoute.handler as Parameters<SessionRouteHost['post']>[2],
-  );
+  mountRoute(app, sourceOverlayRoute);
 
   const goalRoute = defineRoute(
     {
@@ -2143,11 +2081,7 @@ export function registerSessionsRoutes(
       }
     },
   );
-  app.get(
-    goalRoute.path,
-    goalRoute.options,
-    goalRoute.handler as Parameters<SessionRouteHost['get']>[2],
-  );
+  mountRoute(app, goalRoute);
 
   const sessionWarningsRoute = defineRoute(
     {
@@ -2199,11 +2133,7 @@ export function registerSessionsRoutes(
       }
     },
   );
-  app.get(
-    sessionWarningsRoute.path,
-    sessionWarningsRoute.options,
-    sessionWarningsRoute.handler as Parameters<SessionRouteHost['get']>[2],
-  );
+  mountRoute(app, sessionWarningsRoute);
 }
 
 export interface SessionWireFields {
@@ -3164,7 +3094,8 @@ function mapSessionError(req: { id: string }, err: unknown): SessionErrorEnvelop
     return errEnvelope(ErrorCode.VALIDATION_FAILED, err.message, requestId, err.stack);
   }
   if (isError2(err)) {
-    switch (err.code as unknown as string) {
+    const code: string = err.code;
+    switch (code) {
       case 'session.not_found':
       case 'agent.not_found':
         return errEnvelope(ErrorCode.SESSION_NOT_FOUND, err.message, requestId, err.stack);

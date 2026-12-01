@@ -14,26 +14,15 @@ import { errEnvelope, okEnvelope } from '../envelope';
 import { withSessionOperation } from '../lib/sessionOperationLease';
 import { readSessionObserver } from '../lib/sessionObserver';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { ensureMainAgent } from '../transport/mainAgent';
 import { parseActionSuffix } from './action-suffix';
-
-type SshHandler = (
-  req: { id: string; params: unknown; query: unknown; body: unknown },
-  reply: { send(payload: unknown): unknown },
-) => Promise<void> | void;
-
-interface SshRouteHost {
-  get(path: string, options: { schema?: Record<string, unknown> }, handler: SshHandler): unknown;
-  put(path: string, options: { schema?: Record<string, unknown> }, handler: SshHandler): unknown;
-  post(path: string, options: { schema?: Record<string, unknown> }, handler: SshHandler): unknown;
-  delete(path: string, options: { schema?: Record<string, unknown> }, handler: SshHandler): unknown;
-}
 
 const hostId = z.string().min(1).regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/);
 const params = z.object({ id: hostId });
 const querystring = z.object({ workspace_id: z.string().min(1).optional() });
 
-export function registerSshRoutes(app: SshRouteHost, core: Scope): void {
+export function registerSshRoutes(app: RouteHost, core: Scope): void {
   const hosts = () => core.accessor.get(ISshHostService);
   const sessions = core.accessor.get(ISessionManager);
   sessions.onWillCloseSession?.((event) => {
@@ -53,7 +42,7 @@ export function registerSshRoutes(app: SshRouteHost, core: Scope): void {
     const statuses = Object.fromEntries(entries.map((entry) => [entry.id, hosts().status(entry.id, req.query.workspace_id)]));
     reply.send(okEnvelope({ hosts: entries, statuses }, req.id));
   });
-  app.get(list.path, list.options, list.handler as SshHandler);
+  mountRoute(app, list);
 
   const discover = defineRoute({
     method: 'GET', path: '/ssh/hosts::discover',
@@ -61,7 +50,7 @@ export function registerSshRoutes(app: SshRouteHost, core: Scope): void {
   }, async (req, reply) => {
     reply.send(okEnvelope({ hosts: await hosts().discover() }, req.id));
   });
-  app.get(discover.path, discover.options, discover.handler as SshHandler);
+  mountRoute(app, discover);
 
   const upsert = defineRoute({
     method: 'PUT', path: '/ssh/hosts/{id}', params, querystring,
@@ -82,7 +71,7 @@ export function registerSshRoutes(app: SshRouteHost, core: Scope): void {
       throw error;
     }
   });
-  app.put(upsert.path, upsert.options, upsert.handler as SshHandler);
+  mountRoute(app, upsert);
 
   const remove = defineRoute({
     method: 'DELETE', path: '/ssh/hosts/{id}', params, querystring,
@@ -91,7 +80,7 @@ export function registerSshRoutes(app: SshRouteHost, core: Scope): void {
     await hosts().remove(req.params.id, req.query.workspace_id);
     reply.send(okEnvelope({ removed: true }, req.id));
   });
-  app.delete(remove.path, remove.options, remove.handler as SshHandler);
+  mountRoute(app, remove);
 
   const syncStatus = defineRoute({
     method: 'GET', path: '/ssh/config-sync',
@@ -99,7 +88,7 @@ export function registerSshRoutes(app: SshRouteHost, core: Scope): void {
   }, async (req, reply) => {
     reply.send(okEnvelope(await hosts().configSync(), req.id));
   });
-  app.get(syncStatus.path, syncStatus.options, syncStatus.handler as SshHandler);
+  mountRoute(app, syncStatus);
 
   const sync = defineRoute({
     method: 'PUT', path: '/ssh/config-sync',
@@ -109,7 +98,7 @@ export function registerSshRoutes(app: SshRouteHost, core: Scope): void {
     await hosts().setSyncSshConfig(req.body.enabled);
     reply.send(okEnvelope(await hosts().configSync(), req.id));
   });
-  app.put(sync.path, sync.options, sync.handler as SshHandler);
+  mountRoute(app, sync);
 
   const approvalStatus = defineRoute({
     method: 'GET', path: '/ssh/connection-approval',
@@ -117,7 +106,7 @@ export function registerSshRoutes(app: SshRouteHost, core: Scope): void {
   }, async (req, reply) => {
     reply.send(okEnvelope({ enabled: await hosts().connectionApprovalEnabled() }, req.id));
   });
-  app.get(approvalStatus.path, approvalStatus.options, approvalStatus.handler as SshHandler);
+  mountRoute(app, approvalStatus);
 
   const approvalUpdate = defineRoute({
     method: 'PUT', path: '/ssh/connection-approval',
@@ -127,7 +116,7 @@ export function registerSshRoutes(app: SshRouteHost, core: Scope): void {
     await hosts().setConnectionApproval(req.body.enabled);
     reply.send(okEnvelope({ enabled: req.body.enabled }, req.id));
   });
-  app.put(approvalUpdate.path, approvalUpdate.options, approvalUpdate.handler as SshHandler);
+  mountRoute(app, approvalUpdate);
 
   const copyCredentials = defineRoute({
     method: 'POST', path: '/ssh/credentials:copy-to-isolated',
@@ -145,7 +134,7 @@ export function registerSshRoutes(app: SshRouteHost, core: Scope): void {
       throw error;
     }
   });
-  app.post(copyCredentials.path, copyCredentials.options, copyCredentials.handler as SshHandler);
+  mountRoute(app, copyCredentials);
 
   const actionParams = z.object({ tail: z.string().min(1) });
   const status = defineRoute({
@@ -166,7 +155,7 @@ export function registerSshRoutes(app: SshRouteHost, core: Scope): void {
       ? await hosts().hostKeys(action.id, req.query.workspace_id)
       : hosts().status(action.id, req.query.workspace_id), req.id));
   });
-  app.get(status.path, status.options, status.handler as SshHandler);
+  mountRoute(app, status);
 
   const action = defineRoute({
     method: 'POST', path: '/ssh/hosts/{tail}', params: actionParams, querystring,
@@ -201,7 +190,7 @@ export function registerSshRoutes(app: SshRouteHost, core: Scope): void {
       } else throw error;
     }
   });
-  app.post(action.path, action.options, action.handler as SshHandler);
+  mountRoute(app, action);
 
   const sessionParams = z.object({ session_id: z.string().min(1) });
   const sessionHostParams = sessionParams.extend({
@@ -223,7 +212,7 @@ export function registerSshRoutes(app: SshRouteHost, core: Scope): void {
     reply.send(okEnvelope({ hosts: configured.filter((host) => joined[host.id] !== undefined)
       .map((host) => ({ host, status: hosts().status(host.id, workspaceId) })) }, req.id));
   });
-  app.get(sessionList.path, sessionList.options, sessionList.handler as SshHandler);
+  mountRoute(app, sessionList);
 
   const sessionAdd = defineRoute({
     method: 'PUT', path: '/sessions/{session_id}/ssh/hosts/{host_id}', params: sessionHostParams,
@@ -246,7 +235,7 @@ export function registerSshRoutes(app: SshRouteHost, core: Scope): void {
       reply.send(okEnvelope({ host }, req.id));
     });
   });
-  app.put(sessionAdd.path, sessionAdd.options, sessionAdd.handler as SshHandler);
+  mountRoute(app, sessionAdd);
 
   const sessionRemove = defineRoute({
     method: 'DELETE', path: '/sessions/{session_id}/ssh/hosts/{host_id}', params: sessionHostParams,
@@ -263,7 +252,7 @@ export function registerSshRoutes(app: SshRouteHost, core: Scope): void {
       reply.send(okEnvelope({ removed: true }, req.id));
     });
   });
-  app.delete(sessionRemove.path, sessionRemove.options, sessionRemove.handler as SshHandler);
+  mountRoute(app, sessionRemove);
 
   const submitApproval = defineRoute({
     method: 'POST', path: '/sessions/{session_id}/ssh/approvals/{approval_id}',
@@ -295,7 +284,7 @@ export function registerSshRoutes(app: SshRouteHost, core: Scope): void {
       reply.send(okEnvelope({ resolved: true }, req.id));
     });
   });
-  app.post(submitApproval.path, submitApproval.options, submitApproval.handler as SshHandler);
+  mountRoute(app, submitApproval);
 }
 
 async function withSessionSsh<T>(

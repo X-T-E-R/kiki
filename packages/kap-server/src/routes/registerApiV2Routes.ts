@@ -6,6 +6,7 @@ import { EXTERNAL_DELEGATION_FLAG_ID } from '@kiki/agent-core-v2/session/externa
 
 import type { ExternalDelegationSeatManager } from '../mcp/externalDelegationSeats';
 import type { ExternalDelegationState } from '@kiki/protocol';
+import type { RouteHost } from '../middleware/routeHost';
 import { registerV2ExternalDelegationRoutes } from './v2/externalDelegation';
 import { registerV2ExternalDelegationSeatRoutes } from './v2/externalDelegationSeats';
 import { registerV2McpRoutes } from './v2/mcp';
@@ -23,7 +24,7 @@ export interface RegisterApiV2RoutesOptions {
 }
 
 export async function registerApiV2RouteSet(
-  api: unknown,
+  api: RouteHost,
   core: Scope,
   opts: RegisterApiV2RoutesOptions = {},
 ): Promise<void> {
@@ -33,17 +34,13 @@ export async function registerApiV2RouteSet(
   const legacyEnabled = seatManager === undefined || state === undefined
     ? await legacyExternalDelegationEnabled(core)
     : false;
-  registerV2SessionsRoutes(api as Parameters<typeof registerV2SessionsRoutes>[0], core);
-  registerV2McpRoutes(api as Parameters<typeof registerV2McpRoutes>[0], core);
-  registerV2UsageRoutes(api as Parameters<typeof registerV2UsageRoutes>[0], core);
+  registerV2SessionsRoutes(api, core);
+  registerV2McpRoutes(api, core);
+  registerV2UsageRoutes(api, core);
   if (seatManager !== undefined && state !== undefined) {
-    registerV2ExternalDelegationSeatRoutes(
-      api as Parameters<typeof registerV2ExternalDelegationSeatRoutes>[0],
-      seatManager,
-      state,
-    );
+    registerV2ExternalDelegationSeatRoutes(api, seatManager, state);
     registerV2ExternalDelegationRoutes(
-      api as Parameters<typeof registerV2ExternalDelegationRoutes>[0],
+      api,
       core,
       {
         state,
@@ -68,7 +65,7 @@ export async function registerApiV2RouteSet(
     );
   } else if (legacyEnabled && externalDelegation !== undefined) {
     registerV2ExternalDelegationRoutes(
-      api as Parameters<typeof registerV2ExternalDelegationRoutes>[0],
+      api,
       core,
       { ...externalDelegation, state: { state: 'active' } },
     );

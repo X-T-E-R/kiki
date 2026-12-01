@@ -27,15 +27,8 @@ import { errEnvelope, okEnvelope } from '../envelope';
 import { ensureSessionAgent } from '../lib/sessionAgent';
 import { withSessionOperation } from '../lib/sessionOperationLease';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { mapError } from '../transport/errors';
-
-interface RecoverRouteHost {
-  post(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (req: { id: string; params: unknown; body: unknown }, reply: { send(payload: unknown): unknown }) => Promise<void>,
-  ): unknown;
-}
 
 /** Projects persisted or cold-boot-stale interruption metadata onto the wire `Session.interrupted_work` field without scanning wire logs. */
 export function toWireInterruptedWork(
@@ -122,7 +115,7 @@ function mergeRecoveredLostTaskIds(
 }
 
 /** Registers `POST /sessions/{session_id}/recover` to wake interrupted turns, lost subagent tasks, or unsealed branches idempotently without duplicating user prompts. */
-export function registerSessionRecoverRoute(app: RecoverRouteHost, core: Scope): void {
+export function registerSessionRecoverRoute(app: RouteHost, core: Scope): void {
   const params = z.object({ session_id: z.string().min(1) });
   const recoverRoute = defineRoute({
     method: 'POST',
@@ -521,5 +514,5 @@ export function registerSessionRecoverRoute(app: RecoverRouteHost, core: Scope):
       if (set !== undefined && set.size === 0) activeRecoverBySession.delete(sessionId);
     }
   });
-  app.post(recoverRoute.path, recoverRoute.options, recoverRoute.handler as Parameters<RecoverRouteHost['post']>[2]);
+  mountRoute(app, recoverRoute);
 }

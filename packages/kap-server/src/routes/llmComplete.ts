@@ -1,5 +1,4 @@
 import { Readable } from 'node:stream';
-import type { FastifyReply } from 'fastify';
 import {
   ErrorCodes,
   getLiveSessionById,
@@ -24,23 +23,11 @@ import {
 } from '@kiki/protocol';
 import { errEnvelope, okEnvelope } from '../envelope';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { IModelPricingService } from '../pricing/modelPricingService';
 import { sessionAccessStore, sessionAccessToken } from '../services/sessionAccess/access';
 import type { SessionEventBroadcaster } from '../transport/ws/v1/sessionEventBroadcaster';
 import { sendMappedError } from './_error';
-
-type RouteHandler = (
-  req: { id: string; body: unknown; headers?: Record<string, unknown> },
-  reply: { send(payload: unknown): unknown },
-) => Promise<void> | void;
-
-interface LlmCompleteRouteHost {
-  post(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: RouteHandler,
-  ): unknown;
-}
 
 function wantsNdjson(headers?: Record<string, unknown>): boolean {
   const accept = headers?.['accept'];
@@ -78,7 +65,7 @@ function resolveModelNameForPricing(core: Scope, requestedModel?: string): strin
 
 /** Register stateless governed completion route `POST /llm:complete`. */
 export function registerLlmCompleteRoutes(
-  app: LlmCompleteRouteHost,
+  app: RouteHost,
   core: Scope,
   broadcaster?: SessionEventBroadcaster,
 ): void {
@@ -98,8 +85,7 @@ export function registerLlmCompleteRoutes(
       tags: ['llm'],
       operationId: 'llmComplete',
     },
-    async (req, response) => {
-      const reply = response as FastifyReply;
+    async (req, reply) => {
       const token = sessionAccessToken(req);
       const accessStore = sessionAccessStore(req);
       if (token !== undefined && req.body.context_from !== undefined) {
@@ -241,7 +227,7 @@ export function registerLlmCompleteRoutes(
           const controller = new AbortController();
           const onClose = () => controller.abort();
           reply.raw.once('close', onClose);
-          const ndjson = wantsNdjson((req as unknown as { headers?: Record<string, unknown> }).headers);
+          const ndjson = wantsNdjson(req.headers);
           const source = service.completeStream(req.body, controller.signal, runOptions);
           const encode = async function* (): AsyncIterable<string> {
             try {
@@ -294,5 +280,5 @@ export function registerLlmCompleteRoutes(
       }
     },
   );
-  app.post(route.path, route.options, route.handler as RouteHandler);
+  mountRoute(app, route);
 }

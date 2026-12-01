@@ -80,7 +80,7 @@ export function classifyHtmlDependencies(bytes: Buffer): { readonly hasExternal:
   }
   const text = (bytes.byteLength > MAX_DEPENDENCY_SCAN_BYTES ? bytes.subarray(0, MAX_DEPENDENCY_SCAN_BYTES) : bytes)
     .toString('utf8')
-    .replace(/<!--[\s\S]*?-->/gu, '');
+    .replaceAll(/<!--[\s\S]*?-->/gu, '');
   let hasExternal = false;
   let hasLocalRelative = false;
   const record = (kind: 'external' | 'local' | 'ignore'): void => {
@@ -310,7 +310,7 @@ export function registerHtmlPreviewRoutes(app: FastifyInstance, core: Scope, man
         if (!opened.sessionExists || opened.file === undefined) {
           throw new AdmissionError(404, 'preview_resource_not_found');
         }
-        const rawName = (input.name ?? opened.file.name ?? 'index.html').replace(/[\\/]/gu, '_').trim();
+        const rawName = (input.name ?? opened.file.name ?? 'index.html').replaceAll(/[\\/]/gu, '_').trim();
         let entryPath = /\.(html?|xhtml)$/iu.test(rawName) ? rawName : `${rawName || 'index'}.html`;
         const chunks: Uint8Array[] = [];
         let total = 0;
@@ -567,7 +567,7 @@ export function registerHtmlPreviewRoutes(app: FastifyInstance, core: Scope, man
     try {
       if (peerAudience(req) !== undefined) throw new AdmissionError(403, 'html_preview_target_owner_grant_required');
       requireLocalClient(req);
-      return await withReplyCloseSignal(reply as unknown as Parameters<typeof withReplyCloseSignal>[0], async (signal) =>
+      return await withReplyCloseSignal(reply, async (signal) =>
         reply.send(okEnvelope(await open(req.body, signal), req.id)),
       );
     } catch (error) { return sendError(error, reply); }

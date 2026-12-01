@@ -11,6 +11,7 @@ import { RuntimeError } from '@kiki/agent-core-v2/runtime/runtimeRegistry';
 import { errEnvelope, okEnvelope } from '../envelope';
 import { withSessionOperation } from '../lib/sessionOperationLease';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import {
   ErrorCode,
   runtimeBindingResponseSchema,
@@ -22,26 +23,7 @@ import { readPersistedAgentRuntimeFacts } from '@kiki/agent-core-v2/session/agen
 import { readSessionObserver } from '../lib/sessionObserver';
 import { ensureMainAgent } from '../transport/mainAgent';
 
-interface RuntimeRouteHost {
-  get(
-    path: string,
-    options: { schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; params: unknown },
-      reply: { send(payload: unknown): void },
-    ) => Promise<void> | void,
-  ): unknown;
-  post(
-    path: string,
-    options: { schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; params: unknown; body: unknown },
-      reply: { send(payload: unknown): void },
-    ) => Promise<void> | void,
-  ): unknown;
-}
-
-export function registerRuntimeRoutes(app: RuntimeRouteHost, core: Scope): void {
+export function registerRuntimeRoutes(app: RouteHost, core: Scope): void {
   const getRoute = defineRoute(
     {
       method: 'GET',
@@ -64,7 +46,7 @@ export function registerRuntimeRoutes(app: RuntimeRouteHost, core: Scope): void 
       reply.send(okEnvelope(toResponse(binding), req.id));
     },
   );
-  app.get(getRoute.path, getRoute.options, getRoute.handler as Parameters<RuntimeRouteHost['get']>[2]);
+  mountRoute(app, getRoute);
 
   const switchRoute = defineRoute(
     {
@@ -99,7 +81,7 @@ export function registerRuntimeRoutes(app: RuntimeRouteHost, core: Scope): void 
       }
     },
   );
-  app.post(switchRoute.path, switchRoute.options, switchRoute.handler as Parameters<RuntimeRouteHost['post']>[2]);
+  mountRoute(app, switchRoute);
 }
 
 async function withRuntime<T>(core: Scope, sessionId: string, work: (service: IAgentRuntimeBindingService) => Promise<T>): Promise<T> {

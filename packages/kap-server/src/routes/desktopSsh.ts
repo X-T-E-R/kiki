@@ -16,6 +16,7 @@ import {
 } from '@kiki/protocol';
 import { errEnvelope, okEnvelope } from '../envelope';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { DesktopSshProfileError, type DesktopSshProfileStore } from '../services/desktopSsh/profileStore';
 import { DesktopSshTunnelError, type DesktopSshTunnelManager } from '../services/desktopSsh/tunnelManager';
 
@@ -23,13 +24,6 @@ export interface DesktopSshRouteContext {
   readonly profiles: DesktopSshProfileStore;
   readonly tunnels: DesktopSshTunnelManager;
   readonly homeId: string;
-}
-
-interface DesktopSshRouteHost {
-  get(path: string, options: object, handler: (...args: never[]) => unknown): unknown;
-  put(path: string, options: object, handler: (...args: never[]) => unknown): unknown;
-  post(path: string, options: object, handler: (...args: never[]) => unknown): unknown;
-  delete(path: string, options: object, handler: (...args: never[]) => unknown): unknown;
 }
 
 function profileError(error: unknown): { message: string; validation: boolean } {
@@ -45,7 +39,7 @@ function tunnelError(error: unknown): string {
   return 'SSH tunnel operation failed';
 }
 
-export function registerDesktopSshRoutes(app: DesktopSshRouteHost, context: DesktopSshRouteContext): void {
+export function registerDesktopSshRoutes(app: RouteHost, context: DesktopSshRouteContext): void {
   const list = defineRoute({
     method: 'GET', path: '/desktop/ssh/profiles',
     success: { data: desktopSshProfilesResponseSchema }, tags: ['desktop'],
@@ -58,7 +52,7 @@ export function registerDesktopSshRoutes(app: DesktopSshRouteHost, context: Desk
       reply.send(errEnvelope(failure.validation ? ErrorCode.VALIDATION_FAILED : ErrorCode.CAPABILITY_UNSUPPORTED, failure.message, req.id));
     }
   });
-  app.get(list.path, list.options, list.handler as never);
+  mountRoute(app, list);
 
   const put = defineRoute({
     method: 'PUT', path: '/desktop/ssh/profiles', body: desktopSshProfilePutSchema,
@@ -73,7 +67,7 @@ export function registerDesktopSshRoutes(app: DesktopSshRouteHost, context: Desk
       reply.send(errEnvelope(failure.validation ? ErrorCode.VALIDATION_FAILED : ErrorCode.CAPABILITY_UNSUPPORTED, failure.message, req.id));
     }
   });
-  app.put(put.path, put.options, put.handler as never);
+  mountRoute(app, put);
 
   const remove = defineRoute({
     method: 'DELETE', path: '/desktop/ssh/profiles/{id}', params: desktopSshProfileParamsSchema,
@@ -88,7 +82,7 @@ export function registerDesktopSshRoutes(app: DesktopSshRouteHost, context: Desk
       reply.send(errEnvelope(failure.validation ? ErrorCode.VALIDATION_FAILED : ErrorCode.CAPABILITY_UNSUPPORTED, failure.message, req.id));
     }
   });
-  app.delete(remove.path, remove.options, remove.handler as never);
+  mountRoute(app, remove);
 
   const connect = defineRoute({
     method: 'POST', path: '/desktop/ssh/connect', body: desktopSshConnectSchema,
@@ -115,7 +109,7 @@ export function registerDesktopSshRoutes(app: DesktopSshRouteHost, context: Desk
       reply.send(errEnvelope(ErrorCode.CAPABILITY_UNSUPPORTED, tunnelError(error), req.id));
     }
   });
-  app.post(connect.path, connect.options, connect.handler as never);
+  mountRoute(app, connect);
 
   const resume = defineRoute({
     method: 'POST', path: '/desktop/ssh/resume', body: desktopSshResumeSchema,
@@ -140,7 +134,7 @@ export function registerDesktopSshRoutes(app: DesktopSshRouteHost, context: Desk
       reply.send(errEnvelope(validation ? ErrorCode.VALIDATION_FAILED : ErrorCode.CAPABILITY_UNSUPPORTED, tunnelError(error), req.id));
     }
   });
-  app.post(resume.path, resume.options, resume.handler as never);
+  mountRoute(app, resume);
 
   const commit = defineRoute({
     method: 'POST', path: '/desktop/ssh/commit', body: desktopSshCommitSchema,
@@ -166,7 +160,7 @@ export function registerDesktopSshRoutes(app: DesktopSshRouteHost, context: Desk
       reply.send(errEnvelope(validation ? ErrorCode.VALIDATION_FAILED : ErrorCode.CAPABILITY_UNSUPPORTED, tunnelError(error), req.id));
     }
   });
-  app.post(commit.path, commit.options, commit.handler as never);
+  mountRoute(app, commit);
 
   const running = defineRoute({
     method: 'GET', path: '/desktop/ssh/tunnels/{id}/{tunnelId}', params: desktopSshTunnelParamsSchema,
@@ -175,7 +169,7 @@ export function registerDesktopSshRoutes(app: DesktopSshRouteHost, context: Desk
   }, async (req, reply) => {
     reply.send(okEnvelope({ running: context.tunnels.isRunning(req.params.id, req.params.tunnelId) }, req.id));
   });
-  app.get(running.path, running.options, running.handler as never);
+  mountRoute(app, running);
 
   const disconnect = defineRoute({
     method: 'DELETE', path: '/desktop/ssh/tunnels/{id}/{tunnelId}', params: desktopSshTunnelParamsSchema,
@@ -185,6 +179,6 @@ export function registerDesktopSshRoutes(app: DesktopSshRouteHost, context: Desk
     context.tunnels.disconnect(req.params.id, req.params.tunnelId);
     reply.send(okEnvelope({ disconnected: true as const }, req.id));
   });
-  app.delete(disconnect.path, disconnect.options, disconnect.handler as never);
+  mountRoute(app, disconnect);
 }
 

@@ -31,6 +31,7 @@ import { resolveSnapshotRosterLimits, resolveSubagentSearchLimit } from '@kiki/a
 import { errEnvelope, okEnvelope } from '../envelope';
 import { acquireSessionOperation, type SessionOperationLease } from '../lib/sessionOperationLease';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { withReplyCloseSignal } from '../procedures/requestSignal';
 import {
   toRestContextBreakdown,
@@ -80,28 +81,12 @@ const snapshotQuerySchema = z.object({
   mode: z.literal('transcript').optional(),
 });
 
-interface SnapshotRouteHost {
-  readonly log?: SessionViewTimingContext['logger'];
-  get(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> } | undefined,
-    handler: (
-      req: {
-        id: string;
-        params: { session_id: string };
-        query: Record<string, unknown>;
-      },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-}
-
 export interface SnapshotRouteDeps {
   readonly core: Scope;
   readonly broadcaster: SessionEventBroadcaster;
 }
 
-export function registerSnapshotRoutes(app: SnapshotRouteHost, deps: SnapshotRouteDeps): void {
+export function registerSnapshotRoutes(app: RouteHost, deps: SnapshotRouteDeps): void {
   const { core, broadcaster } = deps;
 
   const route = defineRoute(
@@ -119,23 +104,23 @@ export function registerSnapshotRoutes(app: SnapshotRouteHost, deps: SnapshotRou
         'Atomic session snapshot for client rebuild: state + as_of_seq watermark + epoch',
       tags: ['sessions'],
     },
-    async (req, reply) => withReplyCloseSignal(reply as unknown as Parameters<typeof withReplyCloseSignal>[0], async (signal) => {
+    async (req, reply) => withReplyCloseSignal(reply, async (signal) => {
       const { session_id } = req.params;
       try {
         const data = await assembleSnapshot(core, broadcaster, session_id, req.query.mode, signal, { logger: app.log, requestId: req.id });
         if (signal.aborted) return;
         reply.send(okEnvelope(data, req.id));
-      } catch (err) {
+      } catch (error) {
         if (signal.aborted) return;
-        if (err instanceof SnapshotNotFoundError) {
-          reply.send(errEnvelope(ErrorCode.SESSION_NOT_FOUND, err.message, req.id, err.stack));
+        if (error instanceof SnapshotNotFoundError) {
+          reply.send(errEnvelope(ErrorCode.SESSION_NOT_FOUND, error.message, req.id, error.stack));
           return;
         }
-        throw err;
+        throw error;
       }
     }, req),
   );
-  app.get(route.path, route.options, route.handler as Parameters<SnapshotRouteHost['get']>[2]);
+  mountRoute(app, route);
 
   const subagentsRoute = defineRoute(
     {
@@ -151,23 +136,23 @@ export function registerSnapshotRoutes(app: SnapshotRouteHost, deps: SnapshotRou
       description: 'On-demand subagent search and lookup over ordered session roster without resuming cold sessions',
       tags: ['sessions'],
     },
-    async (req, reply) => withReplyCloseSignal(reply as unknown as Parameters<typeof withReplyCloseSignal>[0], async (signal) => {
+    async (req, reply) => withReplyCloseSignal(reply, async (signal) => {
       const { session_id } = req.params;
       try {
         const data = await searchSessionSubagents(core, broadcaster, session_id, req.query, { logger: app.log, requestId: req.id, signal });
         if (signal.aborted) return;
         reply.send(okEnvelope(data, req.id));
-      } catch (err) {
+      } catch (error) {
         if (signal.aborted) return;
-        if (err instanceof SnapshotNotFoundError) {
-          reply.send(errEnvelope(ErrorCode.SESSION_NOT_FOUND, err.message, req.id, err.stack));
+        if (error instanceof SnapshotNotFoundError) {
+          reply.send(errEnvelope(ErrorCode.SESSION_NOT_FOUND, error.message, req.id, error.stack));
           return;
         }
-        throw err;
+        throw error;
       }
     }, req),
   );
-  app.get(subagentsRoute.path, subagentsRoute.options, subagentsRoute.handler as Parameters<SnapshotRouteHost['get']>[2]);
+  mountRoute(app, subagentsRoute);
 }
 
 function optionalConfig(core: Scope): IConfigService | undefined {
@@ -695,7 +680,7 @@ function snapshotSubagentOrdinal(subagent: SnapshotSubagent): number | undefined
   if (!id.startsWith('agent-') || id.length <= 6) return undefined;
   let value = 0;
   for (let index = 6; index < id.length; index += 1) {
-    const code = id.charCodeAt(index) - 48;
+    const code = id.codePointAt(index) - 48;
     if (code < 0 || code > 9) return undefined;
     value = value * 10 + code;
   }

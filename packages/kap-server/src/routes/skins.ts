@@ -20,17 +20,7 @@ import {
 
 import { errEnvelope, okEnvelope } from '../envelope';
 import { defineRoute } from '../middleware/defineRoute';
-
-interface SkinsRouteHost {
-  get(
-    path: string,
-    options: { schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; params?: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-}
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 
 export interface SkinsRouteOptions {
   /** Absolute themes directory; `<homeDir>/themes` in production. */
@@ -129,7 +119,7 @@ function pluginSkinSummary(skin: PluginSkin): SkinSummary {
 }
 
 export function registerSkinsRoutes(
-  app: SkinsRouteHost,
+  app: RouteHost,
   core: Scope,
   opts: SkinsRouteOptions,
 ): void {
@@ -158,7 +148,7 @@ export function registerSkinsRoutes(
         const directory = await readdir(root, { withFileTypes: true }).catch(() => []);
         for (const entry of directory) if (entry.isFile() && entry.name.endsWith('.json') && !entries.has(entry.name)) entries.set(entry.name, root);
       }
-      for (const [file, root] of [...entries].sort(([a], [b]) => a.localeCompare(b))) {
+      for (const [file, root] of [...entries].toSorted(([a], [b]) => a.localeCompare(b))) {
         const id = file.slice(0, -'.json'.length);
         if (!SKIN_ID_PATTERN.test(id)) {
           skipped.push({ file, reason: 'filename is not a valid skin id' });
@@ -191,7 +181,7 @@ export function registerSkinsRoutes(
       reply.send(okEnvelope(data, req.id));
     },
   );
-  app.get(listRoute.path, listRoute.options, listRoute.handler as Parameters<SkinsRouteHost['get']>[2]);
+  mountRoute(app, listRoute);
 
   const getRoute = defineRoute(
     {
@@ -255,5 +245,5 @@ export function registerSkinsRoutes(
       reply.send(okEnvelope({ skin: parsed.skin, warnings: [...parsed.warnings] }, req.id));
     },
   );
-  app.get(getRoute.path, getRoute.options, getRoute.handler as Parameters<SkinsRouteHost['get']>[2]);
+  mountRoute(app, getRoute);
 }

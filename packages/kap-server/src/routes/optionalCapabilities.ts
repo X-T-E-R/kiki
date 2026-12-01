@@ -5,18 +5,14 @@ import { z } from 'zod';
 import { withSessionOperation } from '../lib/sessionOperationLease';
 import { readSessionObserver } from '../lib/sessionObserver';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { errEnvelope, okEnvelope } from '../envelope';
-
-interface Host {
-  get(path: string, options: { schema?: Record<string, unknown> }, handler: (...args: never[]) => unknown): unknown;
-  post(path: string, options: { schema?: Record<string, unknown> }, handler: (...args: never[]) => unknown): unknown;
-}
 
 const sessionIdParamSchema = z.object({
   session_id: z.string().min(1),
 });
 
-export function registerOptionalCapabilityRoutes(app: Host, core: Parameters<typeof withSessionOperation>[0]): void {
+export function registerOptionalCapabilityRoutes(app: RouteHost, core: Parameters<typeof withSessionOperation>[0]): void {
   const errors = { [ErrorCode.VALIDATION_FAILED]: {}, [ErrorCode.CAPABILITY_UNSUPPORTED]: {} };
   const read = defineRoute({
     method: 'GET',
@@ -37,7 +33,7 @@ export function registerOptionalCapabilityRoutes(app: Host, core: Parameters<typ
       : await core.accessor.get(IOptionalCapabilityPolicy).readSession(req.params.session_id, session.summary.workspaceId, session.metadata?.delivery);
     reply.send(okEnvelope(wire(result), req.id));
   });
-  app.get(read.path, read.options, read.handler as never);
+  mountRoute(app, read);
   const set = defineRoute({
     method: 'POST',
     path: '/sessions/{session_id}/optional-capabilities',
@@ -67,7 +63,7 @@ export function registerOptionalCapabilityRoutes(app: Host, core: Parameters<typ
       throw error;
     }
   });
-  app.post(set.path, set.options, set.handler as never);
+  mountRoute(app, set);
 }
 
 function wire(view: { revision: number; hostId: string; rows: readonly { id: string; choice: string; effective: boolean; source: string; reason: string; allowed: boolean; hostLocked: boolean; defaultOn: boolean; unresolved: boolean; applies: string }[] }) {

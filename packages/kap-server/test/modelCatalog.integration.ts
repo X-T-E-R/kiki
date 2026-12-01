@@ -13,6 +13,7 @@ import {
   type IProviderDiscoveryService as IProviderDiscoveryServiceType,
   type ScopeSeed,
 } from '@kiki/agent-core-v2';
+import Fastify from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { registerModelCatalogRoutes } from '../src/routes/modelCatalog';
@@ -252,62 +253,44 @@ describe('server-v2 /api model/provider catalog', () => {
         },
       },
     };
-    type RouteHandler = (
-      req: { id: string; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void;
-    const handlers = new Map<string, RouteHandler>();
-    const app = {
-      get(path: string, _options: unknown, handler: RouteHandler): void {
-        handlers.set(`GET ${path}`, handler);
-      },
-      post(): void {},
-      patch(): void {},
-      delete(): void {},
-    };
+    const app = Fastify();
+    app.setValidatorCompiler(() => () => true);
+    app.setSerializerCompiler(() => (data) => JSON.stringify(data));
     registerModelCatalogRoutes(app, core as never);
+    try {
+      let modelsSettled = false;
+      let providersSettled = false;
+      const modelsPending = app.inject({ method: 'GET', url: '/models' }).then((res) => {
+        modelsSettled = true;
+        return res;
+      });
+      const providersPending = app.inject({ method: 'GET', url: '/providers' }).then((res) => {
+        providersSettled = true;
+        return res;
+      });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(modelsSettled).toBe(false);
+      expect(providersSettled).toBe(false);
+      expect(catalog.listModels).not.toHaveBeenCalled();
+      expect(catalog.listProviders).not.toHaveBeenCalled();
 
-    const modelsReply = { send: vi.fn() };
-    const providersReply = { send: vi.fn() };
-    const modelsRequest = handlers.get('GET /models');
-    const providersRequest = handlers.get('GET /providers');
-    if (modelsRequest === undefined || providersRequest === undefined) {
-      throw new Error('catalog list routes were not registered');
+      releaseHydration();
+      const [modelsResponse, providersResponse] = await Promise.all([modelsPending, providersPending]);
+      expect(catalog.listModels).toHaveBeenCalledOnce();
+      expect(catalog.listProviders).toHaveBeenCalledOnce();
+      expect(modelsResponse.json()).toMatchObject({
+        code: 0,
+        msg: 'success',
+        data: { items: models },
+      });
+      expect(providersResponse.json()).toMatchObject({
+        code: 0,
+        msg: 'success',
+        data: { items: providers },
+      });
+    } finally {
+      await app.close();
     }
-    let modelsSettled = false;
-    let providersSettled = false;
-    const modelsPending = Promise.resolve(
-      modelsRequest({ id: 'models', params: {} }, modelsReply),
-    ).then(() => {
-      modelsSettled = true;
-    });
-    const providersPending = Promise.resolve(
-      providersRequest({ id: 'providers', params: {} }, providersReply),
-    ).then(() => {
-      providersSettled = true;
-    });
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(modelsSettled).toBe(false);
-    expect(providersSettled).toBe(false);
-    expect(catalog.listModels).not.toHaveBeenCalled();
-    expect(catalog.listProviders).not.toHaveBeenCalled();
-
-    releaseHydration();
-    await Promise.all([modelsPending, providersPending]);
-    expect(catalog.listModels).toHaveBeenCalledOnce();
-    expect(catalog.listProviders).toHaveBeenCalledOnce();
-    expect(modelsReply.send).toHaveBeenCalledWith({
-      code: 0,
-      msg: 'success',
-      data: { items: models },
-      request_id: 'models',
-    });
-    expect(providersReply.send).toHaveBeenCalledWith({
-      code: 0,
-      msg: 'success',
-      data: { items: providers },
-      request_id: 'providers',
-    });
   });
 
   it('tests a saved provider and reads only the latest sanitized persisted result', async () => {

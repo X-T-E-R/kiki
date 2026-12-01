@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import type { IncomingMessage } from 'node:http';
 import {
   CREATED_BY_SESSION_ID_KEY,
   Error2,
@@ -36,6 +35,7 @@ import { z } from 'zod';
 import { errEnvelope, okEnvelope } from '../envelope';
 import { readSessionCursor } from '../lib/sessionObserver';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import type { SessionEventBroadcaster } from '../transport/ws/v1/sessionEventBroadcaster';
 import { toAttentionCursor } from '../transport/ws/v1/sessionEventJournal';
 import { resolveSessionPersonaId } from './sessionPersona';
@@ -70,25 +70,6 @@ const memberCursorPayloadSchema = z.object({
   ownUpdatedAt: z.number().int().nonnegative(),
   id: z.string().min(1),
 });
-
-interface SidebarRouteHost {
-  get(
-    path: string,
-    options: { schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; query: unknown; params: unknown; raw?: IncomingMessage },
-      reply: { send(payload: unknown): void },
-    ) => Promise<void> | void,
-  ): unknown;
-  post(
-    path: string,
-    options: { schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; body: unknown; params: unknown; raw?: IncomingMessage },
-      reply: { send(payload: unknown): void },
-    ) => Promise<void> | void,
-  ): unknown;
-}
 
 export interface SidebarRoutesOptions {
   readonly serverHomeId?: string;
@@ -187,7 +168,7 @@ function normalizedFilterFingerprintPayload(
     || (query.include_private === undefined && query.persona !== undefined);
   return {
     homeKey,
-    workspaceIds: workspaceIds === undefined ? undefined : [...workspaceIds].sort(),
+    workspaceIds: workspaceIds === undefined ? undefined : [...workspaceIds].toSorted(),
     persona: query.persona,
     busy: query.busy,
     includeArchive: query.archived_only === true ? true : query.include_archive === true,
@@ -488,7 +469,7 @@ async function resolveWorkspaceScope(
 
 /** Register dedicated sidebar unit pagination, group expansion, and batch unit resolution routes. */
 export function registerSidebarRoutes(
-  app: SidebarRouteHost,
+  app: RouteHost,
   core: Scope,
   broadcaster: SessionEventBroadcaster | undefined,
   opts?: SidebarRoutesOptions,
@@ -510,7 +491,7 @@ export function registerSidebarRoutes(
       description: 'List sidebar session and group units with stable keyset pagination',
       tags: ['sessions', 'sidebar'],
     },
-    async (req, reply) => withReplyCloseSignal(reply as unknown as Parameters<typeof withReplyCloseSignal>[0], async (signal) => {
+    async (req, reply) => withReplyCloseSignal(reply, async (signal) => {
       try {
         const raw = req.query;
         const { roots, workspaceIds, notFound } = await resolveWorkspaceScope(core, raw.workspace_id);
@@ -643,15 +624,11 @@ export function registerSidebarRoutes(
           busy_count: busyCount,
         }, req.id));
       } catch (error) {
-        sendSessionError(reply as Parameters<typeof sendSessionError>[0], req, error);
+        sendSessionError(reply, req, error);
       }
     }),
   );
-  app.get(
-    listUnitsRoute.path,
-    listUnitsRoute.options,
-    listUnitsRoute.handler as Parameters<SidebarRouteHost['get']>[2],
-  );
+  mountRoute(app, listUnitsRoute);
 
   const listGroupMembersRoute = defineRoute(
     {
@@ -669,7 +646,7 @@ export function registerSidebarRoutes(
       description: 'Page eligible members of one sidebar session group',
       tags: ['sessions', 'sidebar'],
     },
-    async (req, reply) => withReplyCloseSignal(reply as unknown as Parameters<typeof withReplyCloseSignal>[0], async (signal) => {
+    async (req, reply) => withReplyCloseSignal(reply, async (signal) => {
       try {
         const raw = req.query;
         const groupId = req.params.group_id;
@@ -752,15 +729,11 @@ export function registerSidebarRoutes(
           ...(nextCursor !== undefined ? { next_cursor: nextCursor } : {}),
         }, req.id));
       } catch (error) {
-        sendSessionError(reply as Parameters<typeof sendSessionError>[0], req, error);
+        sendSessionError(reply, req, error);
       }
     }),
   );
-  app.get(
-    listGroupMembersRoute.path,
-    listGroupMembersRoute.options,
-    listGroupMembersRoute.handler as Parameters<SidebarRouteHost['get']>[2],
-  );
+  mountRoute(app, listGroupMembersRoute);
 
   const resolveUnitsRoute = defineRoute(
     {
@@ -776,7 +749,7 @@ export function registerSidebarRoutes(
       description: 'Resolve affected sidebar session or group units in one snapshot',
       tags: ['sessions', 'sidebar'],
     },
-    async (req, reply) => withReplyCloseSignal(reply as unknown as Parameters<typeof withReplyCloseSignal>[0], async (signal) => {
+    async (req, reply) => withReplyCloseSignal(reply, async (signal) => {
       try {
         const body = req.body;
         const { roots, workspaceIds, notFound } = await resolveWorkspaceScope(core, body.workspace_id);
@@ -870,13 +843,9 @@ export function registerSidebarRoutes(
           missing_group_ids: [...resolved.missingGroupIds],
         }, req.id));
       } catch (error) {
-        sendSessionError(reply as Parameters<typeof sendSessionError>[0], req, error);
+        sendSessionError(reply, req, error);
       }
     }),
   );
-  app.post(
-    resolveUnitsRoute.path,
-    resolveUnitsRoute.options,
-    resolveUnitsRoute.handler as Parameters<SidebarRouteHost['post']>[2],
-  );
+  mountRoute(app, resolveUnitsRoute);
 }

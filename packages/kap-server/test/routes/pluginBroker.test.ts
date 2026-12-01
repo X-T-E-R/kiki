@@ -271,7 +271,7 @@ describe('plugin HTTP/WS broker routes and topic ACL', () => {
     await app.ready();
 
     cleanups.push(async () => {
-      port?.dispose();
+      await port?.dispose();
       await usage.dispose();
       await container.dispose();
       await app.close();
@@ -561,7 +561,7 @@ describe('plugin HTTP/WS broker routes and topic ACL', () => {
     });
     expect(handler).toHaveBeenCalledTimes(1);
 
-    reg.dispose();
+    await reg.dispose();
     const afterDisposeRes = await app.inject({
       method: 'POST',
       url: '/api/plugins/alpha/routes/tasks/run?session_id=sess-a',
@@ -594,7 +594,7 @@ describe('plugin HTTP/WS broker routes and topic ACL', () => {
     );
 
     getSessionIndex.mockImplementationOnce(async () => {
-      oldReg.dispose();
+      await oldReg.dispose();
       port!.registerHttpRoute(
         {
           pluginId: 'alpha',
@@ -651,16 +651,12 @@ describe('plugin HTTP/WS broker routes and topic ACL', () => {
     cleanups.push(async () => {
       await hostApp.close();
     });
-    const routes = new Map<string, (req: unknown, reply: unknown) => Promise<void>>();
+    const routes = new Map<string, (...args: never[]) => unknown>();
+    hostApp.addHook('onRoute', (routeOptions) => {
+      routes.set(`${String(routeOptions.method)}:${routeOptions.url}`, routeOptions.handler);
+    });
     registerPluginBrokerRoutes(
-      {
-        get: (path, _opts, handler) => {
-          routes.set(`GET:${path}`, handler as (req: unknown, reply: unknown) => Promise<void>);
-        },
-        post: () => undefined,
-        put: () => undefined,
-        delete: () => undefined,
-      },
+      hostApp,
       {
         accessor: {
           get: (token: unknown) => {
@@ -674,21 +670,22 @@ describe('plugin HTTP/WS broker routes and topic ACL', () => {
 
     const getHandler = routes.get('GET:/plugins/:pluginId/routes/*')!;
     const sent: unknown[] = [];
-    const callPromise = getHandler(
-      {
-        id: 'req-abort-1',
-        raw: rawReq,
-        params: { pluginId: 'alpha', '*': 'slow' },
-        query: {},
-        headers: {},
-      },
-      {
-        raw: rawReply,
-        send: (payload: unknown) => {
-          sent.push(payload);
+    const callPromise = Promise.resolve(
+      Reflect.apply(getHandler, hostApp, [
+        {
+          id: 'req-abort-1',
+          raw: rawReq,
+          params: { pluginId: 'alpha', '*': 'slow' },
+          query: {},
+          headers: {},
         },
-        then: (resolve: () => void) => resolve(),
-      },
+        {
+          raw: rawReply,
+          send: (payload: unknown) => {
+            sent.push(payload);
+          },
+        },
+      ]),
     );
 
     await vi.waitFor(() => {
@@ -841,7 +838,7 @@ describe('plugin HTTP/WS broker routes and topic ACL', () => {
     await new Promise((resolve) => setTimeout(resolve, 25));
     expect(receivedB.filter((e) => e.type === 'event.plugin.topic')).toHaveLength(0);
 
-    sessionTopic.dispose();
+    await sessionTopic.dispose();
     mainHarness.port!.publishWsTopicEvent({
       pluginId: 'alpha',
       topic: 'diagnostics',
@@ -958,7 +955,7 @@ describe('plugin HTTP/WS broker routes and topic ACL', () => {
 
     cleanups.push(async () => {
       await scopedHost.app.accessor.get(IPluginHostService).stopAll();
-      port.dispose();
+      await port.dispose();
       await scopedHost.dispose();
       await app.close();
       await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

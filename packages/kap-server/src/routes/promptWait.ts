@@ -182,7 +182,7 @@ export async function awaitPromptLookupResult(
   if (cached !== undefined) return cached;
   const inflight = inflightWaitByPromptService.get(promptService)?.get(promptId);
   if (inflight !== undefined) {
-    return options.signal === undefined ? await inflight : await abortable(inflight, options.signal);
+    return options.signal === undefined ? inflight : abortable(inflight, options.signal);
   }
   const readTerminal = (): PromptTurnResult | undefined => {
     const memo = settledReceiptsByPromptService.get(promptService)?.get(promptId);
@@ -192,7 +192,7 @@ export async function awaitPromptLookupResult(
     const state = info.terminal.state === 'completed' || info.terminal.state === 'cancelled'
       ? info.terminal.state
       : 'failed';
-    const rawTerminal = info.terminal as unknown as { readonly error?: unknown };
+    const rawTerminal: { readonly state: unknown; readonly error?: unknown } = info.terminal;
     const error = typeof rawTerminal.error === 'string'
       ? rawTerminal.error
       : rawTerminal.error instanceof Error
@@ -303,25 +303,33 @@ export function createPromptWaitObserver(
   });
 
   const sub = events.subscribe((event) => {
-    const raw = event as unknown as Record<string, unknown>;
+    const raw: {
+      readonly type: string;
+      readonly promptId?: unknown;
+      readonly turnId?: unknown;
+      readonly delta?: unknown;
+      readonly text?: unknown;
+      readonly reason?: unknown;
+      readonly error?: unknown;
+    } = event;
     if (event.type === 'turn.started') {
-      const pid = typeof raw['promptId'] === 'string' ? raw['promptId'] : undefined;
-      const tid = typeof raw['turnId'] === 'number' ? raw['turnId'] : undefined;
+      const pid = typeof raw.promptId === 'string' ? raw.promptId : undefined;
+      const tid = typeof raw.turnId === 'number' ? raw.turnId : undefined;
       if (targetPromptId !== undefined && pid === targetPromptId && tid !== undefined) {
         targetTurnId = tid;
       }
       return;
     }
-    const eventTurnId = typeof raw['turnId'] === 'number' ? raw['turnId'] : undefined;
+    const eventTurnId = typeof raw.turnId === 'number' ? raw.turnId : undefined;
     if (eventTurnId === undefined) return;
     if (includeThinking && event.type === 'thinking.delta') {
-      const delta = typeof raw['delta'] === 'string' ? raw['delta'] : typeof raw['text'] === 'string' ? raw['text'] : '';
+      const delta = typeof raw.delta === 'string' ? raw.delta : typeof raw.text === 'string' ? raw.text : '';
       if (delta.length > 0) {
         thinkingByTurnId.set(eventTurnId, (thinkingByTurnId.get(eventTurnId) ?? '') + delta);
       }
     } else if (event.type === 'turn.ended') {
-      if (typeof raw['reason'] === 'string') stopReasonByTurnId.set(eventTurnId, raw['reason']);
-      if (typeof raw['error'] === 'string') errorByTurnId.set(eventTurnId, raw['error']);
+      if (typeof raw.reason === 'string') stopReasonByTurnId.set(eventTurnId, raw.reason);
+      if (typeof raw.error === 'string') errorByTurnId.set(eventTurnId, raw.error);
     }
   });
 

@@ -19,15 +19,10 @@ import {
 } from '@kiki/protocol';
 import { z } from 'zod';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { okEnvelope, errEnvelope } from '../envelope';
 import { requestLog } from '../lib/requestLog';
 import type { IGuiStoreService } from '../services/guiStore/guiStore';
-
-interface ShortcutRouteHost {
-  get(path: string, options: { schema?: Record<string, unknown> }, handler: unknown): unknown;
-  put(path: string, options: { schema?: Record<string, unknown> }, handler: unknown): unknown;
-  post(path: string, options: { schema?: Record<string, unknown> }, handler: unknown): unknown;
-}
 
 const STORE_KEY = 'shortcuts.v1';
 const shortcutChordListSchema = z.array(shortcutChordSchema).max(4);
@@ -39,8 +34,8 @@ function parseStoredShortcuts(
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
-  } catch (err) {
-    log?.warn({ err }, 'persisted shortcut preferences JSON is corrupt; falling back to defaults');
+  } catch (error) {
+    log?.warn({ error }, 'persisted shortcut preferences JSON is corrupt; falling back to defaults');
     return shortcutPreferencesSchema.parse(DEFAULT_SHORTCUT_PREFERENCES);
   }
   const strict = shortcutPreferencesSchema.safeParse(parsed);
@@ -78,7 +73,7 @@ function parseStoredShortcuts(
   return { version: 1, overrides };
 }
 
-export function registerShortcutRoutes(app: ShortcutRouteHost, store: IGuiStoreService): void {
+export function registerShortcutRoutes(app: RouteHost, store: IGuiStoreService): void {
   let queue: Promise<unknown> = Promise.resolve();
   const read = async (req?: { id: string }): Promise<ShortcutPreferences> => {
     const raw = await store.getItem(STORE_KEY);
@@ -96,7 +91,7 @@ export function registerShortcutRoutes(app: ShortcutRouteHost, store: IGuiStoreS
     await queue;
     reply.send(okEnvelope(response(await read(req), req.query.platform), req.id));
   });
-  app.get(get.path, get.options, get.handler);
+  mountRoute(app, get);
   const put = defineRoute({
     method: 'PUT', path: '/gui/shortcuts', querystring: shortcutReadQuerySchema, body: shortcutWriteSchema,
     success: { data: shortcutResponseSchema }, errors: { [ErrorCode.VALIDATION_FAILED]: {} },
@@ -113,7 +108,7 @@ export function registerShortcutRoutes(app: ShortcutRouteHost, store: IGuiStoreS
     await run;
     reply.send(okEnvelope(response(preferences, req.query.platform), req.id));
   });
-  app.put(put.path, put.options, put.handler);
+  mountRoute(app, put);
   const reset = defineRoute({
     method: 'POST', path: '/gui/shortcuts/reset', querystring: shortcutReadQuerySchema, body: shortcutResetSchema,
     success: { data: shortcutResponseSchema }, errors: { [ErrorCode.VALIDATION_FAILED]: {} },
@@ -134,5 +129,5 @@ export function registerShortcutRoutes(app: ShortcutRouteHost, store: IGuiStoreS
     }
     reply.send(okEnvelope(response(preferences, req.query.platform), req.id));
   });
-  app.post(reset.path, reset.options, reset.handler);
+  mountRoute(app, reset);
 }

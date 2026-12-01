@@ -1,13 +1,21 @@
-import type { FastifyReply } from 'fastify';
+import type {
+  FastifyReply,
+  FastifyRequest,
+  FastifySchema,
+  RawReplyDefaultExpression,
+  RawRequestDefaultExpression,
+  RawServerDefault,
+  RouteShorthandOptions,
+} from 'fastify';
 import { z } from 'zod';
 import { withRestoreLifetime } from '@kiki/agent-core-v2/session/agentLifecycle/restoreTiming';
 import { sessionAccessSignal } from '../services/sessionAccess/access';
 
 import { jsonSchema, openApiDocumentJsonSchema } from './schema';
-import { validateBody, validateParams, validateQuery } from './validate';
+import { validateBody, validateParams, validateQuery, type PreHandlerHook } from './validate';
 
 function toFastifyPath(openApiPath: string): string {
-  return openApiPath.replace(/\{([^}]+)\}/g, ':$1');
+  return openApiPath.replaceAll(/\{([^}]+)\}/g, ':$1');
 }
 
 function buildErrorEnvelopeSchema(
@@ -49,7 +57,7 @@ function buildUnifiedResponseSchema(
 ): Record<string, unknown> {
   const errorEntries = Object.entries(errors)
     .map(([code, cfg]) => [Number(code), cfg] as const)
-    .sort((a, b) => a[0] - b[0]);
+    .toSorted((a, b) => a[0] - b[0]);
 
   if (errorEntries.length === 0) {
     return openApiDocumentJsonSchema(
@@ -83,6 +91,46 @@ type InferZod<T extends z.ZodTypeAny | undefined> = T extends z.ZodTypeAny
   ? z.infer<T>
   : unknown;
 
+/** HTTP verbs accepted by {@link defineRoute}. */
+export type RouteHttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD' | 'OPTIONS';
+
+/** Fastify route generic derived from a route's Zod request schemas. */
+export type DefinedRouteGeneric<
+  TBody extends z.ZodTypeAny | undefined = undefined,
+  TParams extends z.ZodTypeAny | undefined = undefined,
+  TQuery extends z.ZodTypeAny | undefined = undefined,
+> = {
+  Body: InferZod<TBody>;
+  Params: InferZod<TParams>;
+  Querystring: InferZod<TQuery>;
+};
+
+/** Fastify shorthand options specialized to a route's Zod request schemas. */
+export type DefinedRouteOptions<
+  TBody extends z.ZodTypeAny | undefined = undefined,
+  TParams extends z.ZodTypeAny | undefined = undefined,
+  TQuery extends z.ZodTypeAny | undefined = undefined,
+> = RouteShorthandOptions<
+  RawServerDefault,
+  RawRequestDefaultExpression,
+  RawReplyDefaultExpression,
+  DefinedRouteGeneric<TBody, TParams, TQuery>
+>;
+
+/** Fastify request specialized to a route's Zod request schemas. */
+export type DefinedRequest<
+  TBody extends z.ZodTypeAny | undefined = undefined,
+  TParams extends z.ZodTypeAny | undefined = undefined,
+  TQuery extends z.ZodTypeAny | undefined = undefined,
+> = FastifyRequest<DefinedRouteGeneric<TBody, TParams, TQuery>>;
+
+/** Fastify reply specialized to a route's Zod request schemas. */
+export type DefinedReply<
+  TBody extends z.ZodTypeAny | undefined = undefined,
+  TParams extends z.ZodTypeAny | undefined = undefined,
+  TQuery extends z.ZodTypeAny | undefined = undefined,
+> = FastifyReply<DefinedRouteGeneric<TBody, TParams, TQuery>>;
+
 export interface DefineRouteOptions<
   TBody extends z.ZodTypeAny | undefined,
   TParams extends z.ZodTypeAny | undefined,
@@ -90,7 +138,7 @@ export interface DefineRouteOptions<
   TSuccessData extends z.ZodTypeAny | undefined,
 > {
   /** HTTP method (used by the consumer for registration bookkeeping). */
-  method: string;
+  method: RouteHttpMethod;
   /** Route path with OpenAPI `{param}` syntax. */
   path: string;
   /** Request-body Zod schema. */
@@ -127,26 +175,21 @@ export interface DefineRouteOptions<
 }
 
 export interface RouteDefinition<
-  TBody extends z.ZodTypeAny | undefined,
-  TParams extends z.ZodTypeAny | undefined,
-  TQuery extends z.ZodTypeAny | undefined,
+  TBody extends z.ZodTypeAny | undefined = undefined,
+  TParams extends z.ZodTypeAny | undefined = undefined,
+  TQuery extends z.ZodTypeAny | undefined = undefined,
 > {
-  method: string;
+  method: RouteHttpMethod;
   /** Fastify-style path (`:param`). */
   path: string;
-  options: {
-    preHandler: unknown[];
-    schema: Record<string, unknown>;
+  options: DefinedRouteOptions<TBody, TParams, TQuery> & {
+    preHandler: PreHandlerHook[];
+    schema: FastifySchema & Record<string, unknown>;
   };
   handler: (
-    req: {
-      id: string;
-      body: InferZod<TBody>;
-      params: InferZod<TParams>;
-      headers: Record<string, unknown>;
-    } & (TQuery extends z.ZodTypeAny ? { query: InferZod<TQuery> } : {}),
-    reply: { send(payload: unknown): unknown } & Pick<FastifyReply, 'then'>,
-  ) => Promise<void> | void;
+    req: DefinedRequest<TBody, TParams, TQuery>,
+    reply: DefinedReply<TBody, TParams, TQuery>,
+  ) => Promise<void>;
 }
 
 /**
@@ -157,19 +200,21 @@ export interface RouteDefinition<
  *   - `options`   – `preHandler` (runtime validation) + `schema` (Swagger)
  *   - `handler`   – typed request / reply callback
  *
- * The caller is responsible for registering the definition on the correct
- * app verb, e.g. `app.post(route.path, route.options, route.handler)`.
+ * Mount the returned definition onto a `RouteHost` with `mountRoute(app, route)`.
  */
 export function defineRoute<
-  TBody extends z.ZodTypeAny | undefined,
-  TParams extends z.ZodTypeAny | undefined,
-  TQuery extends z.ZodTypeAny | undefined,
-  TSuccessData extends z.ZodTypeAny | undefined,
+  TBody extends z.ZodTypeAny | undefined = undefined,
+  TParams extends z.ZodTypeAny | undefined = undefined,
+  TQuery extends z.ZodTypeAny | undefined = undefined,
+  TSuccessData extends z.ZodTypeAny | undefined = undefined,
 >(
   options: DefineRouteOptions<TBody, TParams, TQuery, TSuccessData>,
-  handler: RouteDefinition<TBody, TParams, TQuery>['handler'],
+  handler: (
+    req: DefinedRequest<TBody, TParams, TQuery>,
+    reply: DefinedReply<TBody, TParams, TQuery>,
+  ) => unknown,
 ): RouteDefinition<TBody, TParams, TQuery> {
-  const preHandler: unknown[] = [];
+  const preHandler: PreHandlerHook[] = [];
 
   if (options.params) {
     preHandler.push(validateParams(options.params));

@@ -1,8 +1,8 @@
 import { createReadStream, type ReadStream } from 'node:fs';
 import { mkdtemp, rm, stat } from 'node:fs/promises';
-import type { ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { FastifyReply } from 'fastify';
 
 import {
   ErrorCodes,
@@ -13,26 +13,12 @@ import {
 import type { KimiHostIdentity } from '@kiki/oauth';
 
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { ErrorCode, exportSessionParamsSchema, exportSessionRequestSchema } from '@kiki/protocol';
 import { sendMappedError as dispatchMappedError, type MappedErrorSpec } from './_error';
 
-interface SessionExportRouteHost {
-  post(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (req: unknown, reply: SessionExportReply) => unknown,
-  ): unknown;
-}
-
-interface SessionExportReply {
-  readonly raw: ServerResponse;
-  type(mime: string): SessionExportReply;
-  header(name: string, value: string | number): SessionExportReply;
-  send(payload: unknown): unknown;
-}
-
 export function registerSessionExportRoute(
-  app: SessionExportRouteHost,
+  app: RouteHost,
   core: Scope,
   options: { readonly hostIdentity: KimiHostIdentity },
 ): void {
@@ -55,7 +41,6 @@ export function registerSessionExportRoute(
       tags: ['sessions'],
     },
     async (req, reply) => {
-      const response = reply as unknown as SessionExportReply;
       let aborted = false;
       let responseStream: ReadStream | undefined;
       let streaming = false;
@@ -64,12 +49,12 @@ export function registerSessionExportRoute(
       const exportAbort = new AbortController();
 
       const onResponseClose = (): void => {
-        if (response.raw.writableFinished) return;
+        if (reply.raw.writableFinished) return;
         aborted = true;
         exportAbort.abort();
         responseStream?.destroy();
       };
-      response.raw.once('close', onResponseClose);
+      reply.raw.once('close', onResponseClose);
 
       const cleanup = async (): Promise<void> => {
         if (tempDir === undefined) return;
@@ -127,11 +112,11 @@ export function registerSessionExportRoute(
 
         responseStream = createReadStream(outputPath);
         responseStream.once('close', () => {
-          response.raw.off('close', onResponseClose);
+          reply.raw.off('close', onResponseClose);
           void cleanup();
         });
 
-        const sent = response
+        const sent = reply
           .type('application/zip')
           .header(
             'content-disposition',
@@ -141,7 +126,7 @@ export function registerSessionExportRoute(
           .header('cache-control', 'no-store')
           .send(responseStream);
         streaming = true;
-        return sent as void;
+        return await sent;
       } catch (error) {
         const stream = responseStream;
         if (stream !== undefined && !stream.closed) {
@@ -154,18 +139,14 @@ export function registerSessionExportRoute(
           stream?.destroy();
         }
         await cleanup();
-        if (!aborted) sendMappedError(response, req, error);
+        if (!aborted) sendMappedError(reply, req, error);
       } finally {
-        if (!streaming) response.raw.off('close', onResponseClose);
+        if (!streaming) reply.raw.off('close', onResponseClose);
       }
     },
   );
 
-  app.post(
-    route.path,
-    route.options,
-    route.handler as unknown as Parameters<SessionExportRouteHost['post']>[2],
-  );
+  mountRoute(app, route);
 }
 
 function sanitizeSessionId(sessionId: string): string {
@@ -184,6 +165,6 @@ const SESSION_EXPORT_ERROR_SPEC: MappedErrorSpec = {
   },
 };
 
-function sendMappedError(reply: SessionExportReply, req: { id: string }, error: unknown): void {
+function sendMappedError(reply: FastifyReply, req: { id: string }, error: unknown): void {
   dispatchMappedError(reply, req, error, SESSION_EXPORT_ERROR_SPEC);
 }

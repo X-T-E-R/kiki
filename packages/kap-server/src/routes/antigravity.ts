@@ -15,8 +15,8 @@ import {
 import { z } from 'zod';
 
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { okEnvelope } from '../envelope';
-import type { AgentProfilesRouteHost } from './agentProfiles';
 
 function projectProfile(profile: AntigravityProfileStatus | undefined) {
   if (profile === undefined) return undefined;
@@ -41,7 +41,7 @@ function projectProfile(profile: AntigravityProfileStatus | undefined) {
   };
 }
 
-export function registerAntigravityRoutes(app: AgentProfilesRouteHost, core: Scope): void {
+export function registerAntigravityRoutes(app: RouteHost, core: Scope): void {
   const service = () => core.accessor.get(IAntigravityService);
   const root = '/executors/antigravity-acp';
   const project = (value: Awaited<ReturnType<IAntigravityService['status']>>) => ({
@@ -81,7 +81,7 @@ export function registerAntigravityRoutes(app: AgentProfilesRouteHost, core: Sco
       refreshModels: req.query.refresh_models,
     })), req.id));
   });
-  app.get(status.path, status.options, status.handler as Parameters<AgentProfilesRouteHost['get']>[2]);
+  mountRoute(app, status);
 
   const install = defineRoute({
     method: 'POST',
@@ -94,7 +94,7 @@ export function registerAntigravityRoutes(app: AgentProfilesRouteHost, core: Sco
       instanceId: req.body.instance_id,
     })), req.id));
   });
-  app.post(install.path, install.options, install.handler as Parameters<AgentProfilesRouteHost['post']>[2]);
+  mountRoute(app, install);
 
   const activate = defineRoute({
     method: 'POST',
@@ -107,7 +107,7 @@ export function registerAntigravityRoutes(app: AgentProfilesRouteHost, core: Sco
       instanceId: req.body.instance_id,
     })), req.id));
   });
-  app.post(activate.path, activate.options, activate.handler as Parameters<AgentProfilesRouteHost['post']>[2]);
+  mountRoute(app, activate);
 
   const start = defineRoute({
     method: 'POST',
@@ -141,7 +141,7 @@ export function registerAntigravityRoutes(app: AgentProfilesRouteHost, core: Sco
         expires_in_secs: value.expiresInSecs,
       }, req.id));
   });
-  app.post(start.path, start.options, start.handler as Parameters<AgentProfilesRouteHost['post']>[2]);
+  mountRoute(app, start);
 
   const complete = defineRoute({
     method: 'POST',
@@ -163,7 +163,7 @@ export function registerAntigravityRoutes(app: AgentProfilesRouteHost, core: Sco
       profile: projectProfile(value.profile),
     }, req.id));
   });
-  app.post(complete.path, complete.options, complete.handler as Parameters<AgentProfilesRouteHost['post']>[2]);
+  mountRoute(app, complete);
 
   const cancel = defineRoute({
     method: 'POST',
@@ -175,7 +175,7 @@ export function registerAntigravityRoutes(app: AgentProfilesRouteHost, core: Sco
     await service().cancelLogin(req.body.handle, req.body.instance_id);
     reply.send(okEnvelope({ cancelled: true as const }, req.id));
   });
-  app.post(cancel.path, cancel.options, cancel.handler as Parameters<AgentProfilesRouteHost['post']>[2]);
+  mountRoute(app, cancel);
 
   const logout = defineRoute({
     method: 'POST',
@@ -187,5 +187,5 @@ export function registerAntigravityRoutes(app: AgentProfilesRouteHost, core: Sco
     await service().logout(req.body.instance_id);
     reply.send(okEnvelope({ signed_out: true as const }, req.id));
   });
-  app.post(logout.path, logout.options, logout.handler as Parameters<AgentProfilesRouteHost['post']>[2]);
+  mountRoute(app, logout);
 }

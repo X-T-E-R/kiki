@@ -132,31 +132,13 @@ import { observeRestore, timeRestorePhase, withRestoreDeadline } from '@kiki/age
 import { defineRoute } from '../middleware/defineRoute';
 import { MAIN_AGENT_ID } from '../transport/mainAgent';
 import { ensureSessionAgent } from '../lib/sessionAgent';
+import type { FastifyReply, FastifyRequest } from 'fastify';
 import { parseActionSuffix } from './action-suffix';
 import { KLIENT_CALL_BODY_LIMIT_BYTES } from '../transport/klient/registerKlientHttp';
 import { PromptIngress, type PromptIngressExecution, type PromptIngressResult } from '../services/promptIngress';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 
 export const PROMPT_BODY_LIMIT_BYTES = KLIENT_CALL_BODY_LIMIT_BYTES;
-
-interface PromptRouteHost {
-  addHook?(name: 'preClose' | 'onListen', hook: () => Promise<void>): unknown;
-  get(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-  post(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown>; bodyLimit?: number },
-    handler: (
-      req: { id: string; body: unknown; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-}
 
 const sessionIdParamSchema = z.object({
   session_id: z.string().min(1),
@@ -425,7 +407,7 @@ async function validateProfileSelection(
   );
 }
 
-export function registerPromptsRoutes(app: PromptRouteHost, core: Scope, transcriptService?: TranscriptService): void {
+export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptService?: TranscriptService): void {
   const ingress = new PromptIngress(core, {
     projectDelivery: (sessionId, agentId, result) => {
       if (result.delivery_state !== 'accepted') return result;
@@ -468,8 +450,8 @@ export function registerPromptsRoutes(app: PromptRouteHost, core: Scope, transcr
   const readColdModelSwitches = async (
     session_id: string,
     agent_id: string,
-    req: unknown,
-    reply: unknown,
+    req: FastifyRequest,
+    reply: FastifyReply,
   ) => {
     const live = core.accessor.get(ISessionManager).get(session_id);
     const summary = live === undefined ? await core.accessor.get(ISessionIndex).get(session_id) : undefined;
@@ -501,7 +483,7 @@ export function registerPromptsRoutes(app: PromptRouteHost, core: Scope, transcr
       session_id,
     );
     return withReplyCloseSignal(
-      reply as unknown as Parameters<typeof withReplyCloseSignal>[0],
+      reply,
       async (signal) => {
         if (transcriptService !== undefined && typeof transcriptService.hasColdWireMarker === 'function') {
           const hasSwitch = await transcriptService.hasColdWireMarker(session_id, agent_id, 'prompt.model_switch', signal);
@@ -509,7 +491,7 @@ export function registerPromptsRoutes(app: PromptRouteHost, core: Scope, transcr
         }
         return modelSwitchReader!.readReady(agentScopeOf(sessionScope, agent_id), signal);
       },
-      req as unknown as Parameters<typeof withReplyCloseSignal>[2],
+      req,
     );
   };
   const switchList = defineRoute({ method: 'GET', path: switchPath, params: switchParams,
@@ -527,13 +509,13 @@ export function registerPromptsRoutes(app: PromptRouteHost, core: Scope, transcr
       reply.send(okEnvelope(items, req.id));
     } catch (error) { sendMappedError(reply, req, error); }
   });
-  app.get(switchList.path, switchList.options, switchList.handler as Parameters<PromptRouteHost['get']>[2]);
+  mountRoute(app, switchList);
   const switchSubmit = defineRoute({ method: 'POST', path: switchPath, params: switchParams, body: modelSwitchInputSchema,
     success: { data: modelSwitchReceiptSchema }, errors: { [ErrorCode.SESSION_NOT_FOUND]: {}, [ErrorCode.VALIDATION_FAILED]: {}, [ErrorCode.WORK_ADMISSION_FENCED]: {} },
     description: 'Queue a native model and context switch before the next model request', tags: ['prompts'], operationId: 'switchModel' }, async (req, reply) => {
     try {
       await withReplyCloseSignal(
-        reply as unknown as Parameters<typeof withReplyCloseSignal>[0],
+        reply,
         (signal) => withSessionOperation(core, req.params.session_id, async (handle) => {
           signal.throwIfAborted();
           const session = requireSession(handle, req.params.session_id);
@@ -548,11 +530,11 @@ export function registerPromptsRoutes(app: PromptRouteHost, core: Scope, transcr
           const resolved = await resolvePromptFromSession(core, session, agent_id);
           reply.send(okEnvelope(await resolved.prompt.switchModel(req.body), req.id));
         }, signal),
-        req as unknown as Parameters<typeof withReplyCloseSignal>[2],
+        req,
       );
     } catch (error) { sendMappedError(reply, req, error); }
   });
-  app.post(switchSubmit.path, switchSubmit.options, switchSubmit.handler as Parameters<PromptRouteHost['post']>[2]);
+  mountRoute(app, switchSubmit);
   const switchRead = defineRoute({ method: 'GET', path: `${switchPath}/{operation_id}`, params: operationParams,
     success: { data: modelSwitchReceiptSchema.nullable() }, errors: { [ErrorCode.SESSION_NOT_FOUND]: {}, [ErrorCode.VALIDATION_FAILED]: {} },
     description: 'Read a model switch by its idempotent operation ID', tags: ['prompts'], operationId: 'getModelSwitch' }, async (req, reply) => {
@@ -569,7 +551,7 @@ export function registerPromptsRoutes(app: PromptRouteHost, core: Scope, transcr
       reply.send(okEnvelope(matched?.receipt ?? null, req.id));
     } catch (error) { sendMappedError(reply, req, error); }
   });
-  app.get(switchRead.path, switchRead.options, switchRead.handler as Parameters<PromptRouteHost['get']>[2]);
+  mountRoute(app, switchRead);
   const switchAction = defineRoute({ method: 'POST', path: `${switchPath}/{operation_id}`, params: operationParams, body: modelSwitchActionSchema,
     success: { data: modelSwitchReceiptSchema }, errors: { [ErrorCode.SESSION_NOT_FOUND]: {}, [ErrorCode.VALIDATION_FAILED]: {}, [ErrorCode.WORK_ADMISSION_FENCED]: {} },
     description: 'Edit, cancel, reorder, hold or recover a model switch operation', tags: ['prompts'], operationId: 'recoverModelSwitch' }, async (req, reply) => {
@@ -591,7 +573,7 @@ export function registerPromptsRoutes(app: PromptRouteHost, core: Scope, transcr
       });
     } catch (error) { sendMappedError(reply, req, error); }
   });
-  app.post(switchAction.path, switchAction.options, switchAction.handler as Parameters<PromptRouteHost['post']>[2]);
+  mountRoute(app, switchAction);
   const listRoute = defineRoute(
     {
       method: 'GET',
@@ -636,7 +618,7 @@ export function registerPromptsRoutes(app: PromptRouteHost, core: Scope, transcr
       }
     },
   );
-  app.get(listRoute.path, listRoute.options, listRoute.handler as Parameters<PromptRouteHost['get']>[2]);
+  mountRoute(app, listRoute);
   const ingressRead = defineRoute({ method: 'GET', path: '/sessions/{session_id}/prompts/{prompt_id}',
     params: sessionIdParamSchema.extend({ prompt_id: z.string().min(1).max(256) }),
     querystring: z.object({ admission: z.literal('durable'), agent_id: z.string().min(1).optional() }),
@@ -649,7 +631,7 @@ export function registerPromptsRoutes(app: PromptRouteHost, core: Scope, transcr
     }
     catch (error) { sendMappedError(reply, req, error); }
   });
-  app.get(ingressRead.path, ingressRead.options, ingressRead.handler as Parameters<PromptRouteHost['get']>[2]);
+  mountRoute(app, ingressRead);
 
   const promptSubmissionErrors = {
     [ErrorCode.VALIDATION_FAILED]: { detailsSchema: validationDetailsSchema },
@@ -677,11 +659,11 @@ export function registerPromptsRoutes(app: PromptRouteHost, core: Scope, transcr
       tags: ['prompts'],
       operationId: 'submitPrompt',
     },
-    (req, reply) => withReplyCloseSignal(reply as unknown as Parameters<typeof withReplyCloseSignal>[0], signal => executeSubmit(req, reply, undefined, signal)),
+    (req, reply) => withReplyCloseSignal(reply, signal => executeSubmit(req, reply, undefined, signal)),
   );
   async function executeSubmit(
     req: { id: string; params: { session_id: string }; body: z.infer<typeof promptSubmissionSchema>; query: { receipt?: 'true' } },
-    reply: { send(payload: unknown): unknown },
+    reply: { code?(status: number): { send(payload: unknown): unknown }; send(payload: unknown): unknown },
     ingressExecution?: PromptIngressExecution,
     requestSignal?: AbortSignal,
   ): Promise<void> {
@@ -712,7 +694,7 @@ export function registerPromptsRoutes(app: PromptRouteHost, core: Scope, transcr
 
   async function executeSubmitAdmitted(
     req: { id: string; params: { session_id: string }; body: z.infer<typeof promptSubmissionSchema>; query: { receipt?: 'true' } },
-    reply: { send(payload: unknown): unknown },
+    reply: { code?(status: number): { send(payload: unknown): unknown }; send(payload: unknown): unknown },
     ingressExecution?: PromptIngressExecution,
     requestSignal?: AbortSignal,
   ): Promise<void> {
@@ -782,11 +764,10 @@ export function registerPromptsRoutes(app: PromptRouteHost, core: Scope, transcr
           const estimatedTokens = Math.max(1, Math.ceil(JSON.stringify(req.body.content).length / 4));
           const budget = accessStore.admitBudget(accessToken, estimatedTokens);
           if (!budget.ok) {
-            const fastifyReply = reply as unknown as { code?(status: number): { send(payload: unknown): unknown }; send(payload: unknown): unknown };
-            if (fastifyReply.code !== undefined) {
-              fastifyReply.code(429).send(errEnvelope(ErrorCode.RATE_LIMITED, budget.reason, req.id));
+            if (reply.code !== undefined) {
+              reply.code(429).send(errEnvelope(ErrorCode.RATE_LIMITED, budget.reason, req.id));
             } else {
-              fastifyReply.send(errEnvelope(ErrorCode.RATE_LIMITED, budget.reason, req.id));
+              reply.send(errEnvelope(ErrorCode.RATE_LIMITED, budget.reason, req.id));
             }
             return;
           }
@@ -839,13 +820,11 @@ export function registerPromptsRoutes(app: PromptRouteHost, core: Scope, transcr
           if (req.body.skills !== undefined) await assertActivatableSkills(session.accessor.get(ISessionSkillCatalog), req.body.skills);
           if (isPlainTextOnly) return req.body.content;
           await assertPromptFileRefs(req.body.content, files!);
-          const resolveContent = (signal: AbortSignal) => resolvePromptSessionMediaRefs(req.body.content,
+          const resolveContent = (abortSignal?: AbortSignal) => resolvePromptSessionMediaRefs(req.body.content,
             sessionMedia!,
-            transcriptService === undefined ? undefined : publishedInlineMediaReader(core, transcriptService, session_id, signal),
+            transcriptService === undefined ? undefined : publishedInlineMediaReader(core, transcriptService, session_id, abortSignal),
             files!);
-          return ingressExecution === undefined
-            ? withReplyCloseSignal(reply as unknown as Parameters<typeof withReplyCloseSignal>[0], resolveContent)
-            : resolveContent(ingressExecution.signal);
+          return resolveContent(signal);
         });
         await subphase('auth_ready', () => ensurePromptAuthReady(session, resolved.accessor, req.body));
 
@@ -1091,7 +1070,7 @@ export function registerPromptsRoutes(app: PromptRouteHost, core: Scope, transcr
                     includeThinking: req.body.include_thinking === true,
                   }),
                 );
-                return signal === undefined ? await tracked : await abortable(tracked, signal);
+                return signal === undefined ? tracked : abortable(tracked, signal);
               })()
             : await awaitPromptLookupResult(resolved.prompt, resolved.events, contextMemory, result.prompt_id, {
                 outputSchema: req.body.output_schema,
@@ -1114,11 +1093,7 @@ export function registerPromptsRoutes(app: PromptRouteHost, core: Scope, transcr
         await lease?.dispose();
       }
   }
-  app.post(
-    submitRoute.path,
-    { ...submitRoute.options, bodyLimit: PROMPT_BODY_LIMIT_BYTES },
-    submitRoute.handler as Parameters<PromptRouteHost['post']>[2],
-  );
+  mountRoute(app, submitRoute, { bodyLimit: PROMPT_BODY_LIMIT_BYTES });
 
   const steerManyRoute = defineRoute(
     {
@@ -1137,7 +1112,7 @@ export function registerPromptsRoutes(app: PromptRouteHost, core: Scope, transcr
       if ('content' in req.body) {
         const submission = req as typeof req & { body: z.infer<typeof promptSubmissionSchema> };
         submission.body = { ...req.body, delivery_mode: 'steer' };
-        await withReplyCloseSignal(reply as unknown as Parameters<typeof withReplyCloseSignal>[0], signal => executeSubmit(submission, reply, undefined, signal));
+        await withReplyCloseSignal(reply, signal => executeSubmit(submission, reply, undefined, signal));
         return;
       }
       try {
@@ -1152,7 +1127,7 @@ export function registerPromptsRoutes(app: PromptRouteHost, core: Scope, transcr
       }
     },
   );
-  app.post(steerManyRoute.path, { ...steerManyRoute.options, bodyLimit: PROMPT_BODY_LIMIT_BYTES }, steerManyRoute.handler as Parameters<PromptRouteHost['post']>[2]);
+  mountRoute(app, steerManyRoute, { bodyLimit: PROMPT_BODY_LIMIT_BYTES });
 
   const actionRoute = defineRoute(
     {
@@ -1234,7 +1209,7 @@ export function registerPromptsRoutes(app: PromptRouteHost, core: Scope, transcr
           const sessionMedia = session.accessor.get(ISessionMediaStore);
           const files = sessionPromptFiles(core.accessor.get(IFileService), sessionMedia);
           await assertPromptFileRefs(replacement.data.content, files);
-          const replacementContent = await withReplyCloseSignal(reply as unknown as Parameters<typeof withReplyCloseSignal>[0], (signal) => resolvePromptSessionMediaRefs(
+          const replacementContent = await withReplyCloseSignal(reply, (signal) => resolvePromptSessionMediaRefs(
             replacement.data.content,
             sessionMedia,
             transcriptService === undefined ? undefined : publishedInlineMediaReader(core, transcriptService, session_id, signal),
@@ -1342,11 +1317,7 @@ export function registerPromptsRoutes(app: PromptRouteHost, core: Scope, transcr
       }
     },
   );
-  app.post(
-    actionRoute.path,
-    { ...actionRoute.options, bodyLimit: PROMPT_BODY_LIMIT_BYTES },
-    actionRoute.handler as Parameters<PromptRouteHost['post']>[2],
-  );
+  mountRoute(app, actionRoute, { bodyLimit: PROMPT_BODY_LIMIT_BYTES });
 
   const abortTurnRoute = defineRoute(
     {
@@ -1382,7 +1353,7 @@ export function registerPromptsRoutes(app: PromptRouteHost, core: Scope, transcr
       }
     },
   );
-  app.post(abortTurnRoute.path, abortTurnRoute.options, abortTurnRoute.handler as Parameters<PromptRouteHost['post']>[2]);
+  mountRoute(app, abortTurnRoute);
 }
 
 function preemptLiveDurableSteer(

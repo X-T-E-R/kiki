@@ -48,7 +48,7 @@ import type { ImSessionBridge } from '../services/imSession/bridge';
 import { registerOAuthRoutes } from './oauth';
 import { registerPluginsRoutes } from './plugins';
 import { registerPluginPanelDocuments, type MintPluginPanelDocument } from './pluginPanelDocuments';
-import type { FastifyInstance } from 'fastify';
+import type { RouteHost } from '../middleware/routeHost';
 import { registerPluginBrokerRoutes } from './pluginBroker';
 import { registerHarnessQuotaRoutes } from './harnessQuota';
 import { registerPluginUsageRoutes } from './pluginUsage';
@@ -94,21 +94,6 @@ import { registerWorkspaceFsRoutes } from './workspaceFs';
 import { registerWorkspacesRoutes } from './workspaces';
 import { registerWorktreeRoutes } from './worktrees';
 import { registerApiV2RouteSet, type RegisterApiV2RoutesOptions } from './registerApiV2Routes';
-
-interface ApiV1AppHost {
-  register(
-    plugin: (apiV1: ApiV1RouteHost) => Promise<void> | void,
-    opts: { prefix: string },
-  ): unknown;
-}
-
-interface ApiV1RouteHost {
-  get(
-    path: string,
-    options: { schema?: Record<string, unknown> },
-    handler: (req: { id: string; raw: IncomingMessage }, reply: { send(payload: unknown): unknown }) => unknown,
-  ): unknown;
-}
 
 export interface RegisterApiV1RoutesOptions {
   readonly serverVersion: string;
@@ -164,13 +149,13 @@ export interface RegisterApiV1RoutesOptions {
 }
 
 export async function registerApiV1Routes(
-  app: ApiV1AppHost,
+  app: RouteHost,
   core: Scope,
   opts: RegisterApiV1RoutesOptions,
 ): Promise<MintPluginPanelDocument> {
-  const mintPanelDocument = registerPluginPanelDocuments(app as unknown as FastifyInstance);
+  const mintPanelDocument = registerPluginPanelDocuments(app);
   if (opts.enableShutdown !== false) {
-    registerDesktopLifecycleRoutes(app as unknown as Parameters<typeof registerDesktopLifecycleRoutes>[0], core,
+    registerDesktopLifecycleRoutes(app, core,
       { serverId: opts.serverId, onShutdown: opts.onShutdown, pathPrefix: '/api', explicitExitPath: opts.explicitExitPath, pid: opts.pid, startedAt: Date.parse(opts.startedAt) });
   }
   const desktopBootstrap = core.accessor.get(IBootstrapService);
@@ -184,21 +169,21 @@ export async function registerApiV1Routes(
   });
   desktopFocusPoller.start();
   opts.shutdownSignal?.addEventListener('abort', () => { void desktopTunnels.shutdown().catch(() => undefined); }, { once: true });
-  (app as unknown as FastifyInstance).addHook('onClose', async () => {
+  app.addHook('onClose', async () => {
     await desktopFocusPoller.stop().catch(() => undefined);
     await desktopTunnels.shutdown().catch(() => undefined);
   });
-  registerLocalHomesRoutes(app as unknown as FastifyInstance, core);
+  registerLocalHomesRoutes(app, core);
   await app.register(
     async (apiV1) => {
       registerHealthRoute(apiV1);
 
-      registerDesktopSshRoutes(apiV1 as unknown as Parameters<typeof registerDesktopSshRoutes>[0], {
+      registerDesktopSshRoutes(apiV1, {
         profiles: new DesktopSshProfileStore({ filePath: defaultDesktopSshProfilePath(desktopMainHome) }),
         tunnels: desktopTunnels,
         homeId: desktopBootstrap.spaceId ?? 'main',
       });
-      registerDesktopSpacesRoutes(apiV1 as unknown as Parameters<typeof registerDesktopSpacesRoutes>[0], {
+      registerDesktopSpacesRoutes(apiV1, {
         spaces: new LocalSpacesService({
           mainHomeDir: desktopMainHome,
           currentSpaceId: desktopBootstrap.spaceId ?? 'main',
@@ -225,11 +210,7 @@ export async function registerApiV1Routes(
       });
 
       if (opts.debugEndpoints === true) {
-        registerDebugRoutes(
-          apiV1 as unknown as Parameters<typeof registerDebugRoutes>[0],
-          core,
-          opts.transcriptService,
-        );
+        registerDebugRoutes(apiV1, core, opts.transcriptService);
       }
 
       registerMetaRoute(apiV1, {
@@ -261,197 +242,123 @@ export async function registerApiV1Routes(
             })),
       });
 
-      registerAuthRoute(apiV1 as unknown as Parameters<typeof registerAuthRoute>[0], core);
-      registerLeaseRoutes(apiV1 as unknown as Parameters<typeof registerLeaseRoutes>[0], opts.leaseRegistry);
-      registerAgentProfilesRoute(
-        apiV1 as unknown as Parameters<typeof registerAgentProfilesRoute>[0],
-        core,
-      );
-      registerShippedAgentProfilesRoute(
-        apiV1 as unknown as Parameters<typeof registerShippedAgentProfilesRoute>[0],
-        core,
-      );
-      registerOAuthRoutes(apiV1 as unknown as Parameters<typeof registerOAuthRoutes>[0], core);
-      registerConfigRoutes(apiV1 as unknown as Parameters<typeof registerConfigRoutes>[0], core);
-      registerHomesRoutes(apiV1 as unknown as Parameters<typeof registerHomesRoutes>[0], core);
-      registerWorkPresetRoutes(apiV1 as unknown as Parameters<typeof registerWorkPresetRoutes>[0], core, { marketplaceUrl: opts.pluginMarketplaceUrl });
-      registerNbSearchRoutes(apiV1 as unknown as Parameters<typeof registerNbSearchRoutes>[0], core);
-      registerRequestIdentityRoutes(apiV1 as unknown as Parameters<typeof registerRequestIdentityRoutes>[0], core);
-      registerSecretsRoutes(apiV1 as unknown as Parameters<typeof registerSecretsRoutes>[0], core, opts.notifications);
-      registerNotificationRoutes(apiV1 as unknown as Parameters<typeof registerNotificationRoutes>[0], opts.notifications);
-      if (opts.imSessions !== undefined) registerImSessionRoutes(apiV1 as unknown as Parameters<typeof registerImSessionRoutes>[0], opts.imSessions);
-      registerModelCatalogRoutes(
-        apiV1 as unknown as Parameters<typeof registerModelCatalogRoutes>[0],
-        core,
-      );
+      registerAuthRoute(apiV1, core);
+      registerLeaseRoutes(apiV1, opts.leaseRegistry);
+      registerAgentProfilesRoute(apiV1, core);
+      registerShippedAgentProfilesRoute(apiV1, core);
+      registerOAuthRoutes(apiV1, core);
+      registerConfigRoutes(apiV1, core);
+      registerHomesRoutes(apiV1, core);
+      registerWorkPresetRoutes(apiV1, core, { marketplaceUrl: opts.pluginMarketplaceUrl });
+      registerNbSearchRoutes(apiV1, core);
+      registerRequestIdentityRoutes(apiV1, core);
+      registerSecretsRoutes(apiV1, core, opts.notifications);
+      registerNotificationRoutes(apiV1, opts.notifications);
+      if (opts.imSessions !== undefined) registerImSessionRoutes(apiV1, opts.imSessions);
+      registerModelCatalogRoutes(apiV1, core);
       registerSessionsRoutes(
-        apiV1 as unknown as Parameters<typeof registerSessionsRoutes>[0],
+        apiV1,
         core,
         opts.broadcaster,
         opts.onWorkspaceServed,
         opts.leaseRegistry,
         opts.externalClients,
       );
-      registerSessionModelsRoutes(
-        apiV1 as unknown as Parameters<typeof registerSessionModelsRoutes>[0],
-        core,
-        opts.providerQuota,
-      );
-      registerSidebarRoutes(
-        apiV1 as unknown as Parameters<typeof registerSidebarRoutes>[0],
-        core,
-        opts.broadcaster,
-        { serverHomeId: opts.serverHomeId },
-      );
-      registerAutoCompactRoutes(apiV1 as unknown as Parameters<typeof registerAutoCompactRoutes>[0], core);
-      registerContextStrategyRoutes(apiV1 as unknown as Parameters<typeof registerContextStrategyRoutes>[0], core);
-      registerAgentHooksRoutes(apiV1 as unknown as Parameters<typeof registerAgentHooksRoutes>[0], core);
+      registerSessionModelsRoutes(apiV1, core, opts.providerQuota);
+      registerSidebarRoutes(apiV1, core, opts.broadcaster, { serverHomeId: opts.serverHomeId });
+      registerAutoCompactRoutes(apiV1, core);
+      registerContextStrategyRoutes(apiV1, core);
+      registerAgentHooksRoutes(apiV1, core);
       registerAgentPromoteRoutes(
-        apiV1 as unknown as Parameters<typeof registerAgentPromoteRoutes>[0],
+        apiV1,
         core,
         (handle) => liveWireSession(core, handle, opts.broadcaster),
         sendSessionError,
       );
-      registerRuntimeRoutes(apiV1 as unknown as Parameters<typeof registerRuntimeRoutes>[0], core);
-      registerSessionExportRoute(
-        apiV1 as unknown as Parameters<typeof registerSessionExportRoute>[0],
-        core,
-        { hostIdentity: opts.hostIdentity },
-      );
-      registerSkillsRoutes(apiV1 as unknown as Parameters<typeof registerSkillsRoutes>[0], core, opts.transcriptService);
-      registerSkinsRoutes(
-        apiV1 as unknown as Parameters<typeof registerSkinsRoutes>[0],
-        core,
-        { themesDir: opts.themesDir },
-      );
-      registerAppearanceRoutes(apiV1 as unknown as Parameters<typeof registerAppearanceRoutes>[0], core, { themesDir: opts.themesDir });
-      registerCapabilitiesRoutes(
-        apiV1 as unknown as Parameters<typeof registerCapabilitiesRoutes>[0],
-        core,
-      );
-      registerComputerExecutorRoutes(
-        apiV1 as unknown as Parameters<typeof registerComputerExecutorRoutes>[0],
-        core,
-      );
-      registerOutputLayerRoutes(apiV1 as unknown as Parameters<typeof registerOutputLayerRoutes>[0], core);
-      registerLlmCompleteRoutes(
-        apiV1 as unknown as Parameters<typeof registerLlmCompleteRoutes>[0],
-        core,
-        opts.broadcaster,
-      );
-      registerInteractionsRoutes(apiV1 as unknown as Parameters<typeof registerInteractionsRoutes>[0], core);
+      registerRuntimeRoutes(apiV1, core);
+      registerSessionExportRoute(apiV1, core, { hostIdentity: opts.hostIdentity });
+      registerSkillsRoutes(apiV1, core, opts.transcriptService);
+      registerSkinsRoutes(apiV1, core, { themesDir: opts.themesDir });
+      registerAppearanceRoutes(apiV1, core, { themesDir: opts.themesDir });
+      registerCapabilitiesRoutes(apiV1, core);
+      registerComputerExecutorRoutes(apiV1, core);
+      registerOutputLayerRoutes(apiV1, core);
+      registerLlmCompleteRoutes(apiV1, core, opts.broadcaster);
+      registerInteractionsRoutes(apiV1, core);
       registerRawEventsRoutes(
-        apiV1 as unknown as Parameters<typeof registerRawEventsRoutes>[0],
+        apiV1,
         core,
         opts.broadcaster,
         opts.notifications,
         opts.shutdownSignal,
       );
-      registerPluginsRoutes(apiV1 as unknown as Parameters<typeof registerPluginsRoutes>[0], core, {
+      registerPluginsRoutes(apiV1, core, {
         marketplaceUrl: opts.pluginMarketplaceUrl,
         serverToken: opts.pluginBridgeServerToken,
         mintPanelDocument,
       });
-      registerPluginBrokerRoutes(apiV1 as unknown as Parameters<typeof registerPluginBrokerRoutes>[0], core);
-      registerHarnessQuotaRoutes(apiV1 as unknown as Parameters<typeof registerHarnessQuotaRoutes>[0], core);
-      registerPluginUsageRoutes(apiV1 as unknown as Parameters<typeof registerPluginUsageRoutes>[0], core);
-      registerOptionalCapabilityRoutes(apiV1 as unknown as Parameters<typeof registerOptionalCapabilityRoutes>[0], core);
-      registerMessagesRoutes(
-        apiV1 as unknown as Parameters<typeof registerMessagesRoutes>[0],
-        {
-          core,
-          broadcaster: opts.broadcaster,
-          transcriptService: opts.transcriptService,
-        },
-      );
-      registerSearchRoutes(apiV1 as unknown as Parameters<typeof registerSearchRoutes>[0], core);
-      registerSshRoutes(apiV1 as unknown as Parameters<typeof registerSshRoutes>[0], core);
-      registerBrowserRoutes(apiV1 as unknown as Parameters<typeof registerBrowserRoutes>[0], core);
-      registerMemoryRoutes(apiV1 as unknown as Parameters<typeof registerMemoryRoutes>[0], core);
-      registerCronRoutes(apiV1 as unknown as Parameters<typeof registerCronRoutes>[0], core);
-      registerTasksRoutes(apiV1 as unknown as Parameters<typeof registerTasksRoutes>[0], core);
-      registerApprovalsRoutes(
-        apiV1 as unknown as Parameters<typeof registerApprovalsRoutes>[0],
+      registerPluginBrokerRoutes(apiV1, core);
+      registerHarnessQuotaRoutes(apiV1, core);
+      registerPluginUsageRoutes(apiV1, core);
+      registerOptionalCapabilityRoutes(apiV1, core);
+      registerMessagesRoutes(apiV1, {
         core,
-      );
-      registerQuestionsRoutes(
-        apiV1 as unknown as Parameters<typeof registerQuestionsRoutes>[0],
-        core,
-      );
-      registerPromptsRoutes(
-        apiV1 as unknown as Parameters<typeof registerPromptsRoutes>[0],
-        core,
-        opts.transcriptService,
-      );
-      registerWorkspacesRoutes(
-        apiV1 as unknown as Parameters<typeof registerWorkspacesRoutes>[0],
-        core,
-        opts.onWorkspaceRemoved,
-      );
-      registerWorktreeRoutes(apiV1 as unknown as Parameters<typeof registerWorktreeRoutes>[0], core);
-      registerWorkspaceFsRoutes(
-        apiV1 as unknown as Parameters<typeof registerWorkspaceFsRoutes>[0],
-        core,
-      );
-      registerFilesRoutes(apiV1 as unknown as Parameters<typeof registerFilesRoutes>[0], core);
-      registerPersonasRoutes(
-        apiV1 as unknown as Parameters<typeof registerPersonasRoutes>[0],
-        core,
-        opts.broadcaster,
-      );
-      registerRecipesRoutes(apiV1 as unknown as Parameters<typeof registerRecipesRoutes>[0], core);
-      registerBotRoomRoutes(apiV1 as unknown as Parameters<typeof registerBotRoomRoutes>[0], core);
-      registerSessionMediaRoutes(
-        apiV1 as unknown as Parameters<typeof registerSessionMediaRoutes>[0],
-        core,
-        opts.transcriptService,
-      );
+        broadcaster: opts.broadcaster,
+        transcriptService: opts.transcriptService,
+      });
+      registerSearchRoutes(apiV1, core);
+      registerSshRoutes(apiV1, core);
+      registerBrowserRoutes(apiV1, core);
+      registerMemoryRoutes(apiV1, core);
+      registerCronRoutes(apiV1, core);
+      registerTasksRoutes(apiV1, core);
+      registerApprovalsRoutes(apiV1, core);
+      registerQuestionsRoutes(apiV1, core);
+      registerPromptsRoutes(apiV1, core, opts.transcriptService);
+      registerWorkspacesRoutes(apiV1, core, opts.onWorkspaceRemoved);
+      registerWorktreeRoutes(apiV1, core);
+      registerWorkspaceFsRoutes(apiV1, core);
+      registerFilesRoutes(apiV1, core);
+      registerPersonasRoutes(apiV1, core, opts.broadcaster);
+      registerRecipesRoutes(apiV1, core);
+      registerBotRoomRoutes(apiV1, core);
+      registerSessionMediaRoutes(apiV1, core, opts.transcriptService);
       registerDocumentPreviewRoutes(
-        apiV1 as unknown as Parameters<typeof registerDocumentPreviewRoutes>[0],
+        apiV1,
         core,
         opts.allowExternalHostDocumentPaths === true,
         opts.transcriptService,
       );
-      registerFsRoutes(apiV1 as unknown as Parameters<typeof registerFsRoutes>[0], core);
-      registerGuiStoreRoutes(apiV1 as unknown as Parameters<typeof registerGuiStoreRoutes>[0], opts.guiStore);
-      registerShortcutRoutes(apiV1 as unknown as Parameters<typeof registerShortcutRoutes>[0], opts.guiStore);
-      registerToolsRoutes(apiV1 as unknown as Parameters<typeof registerToolsRoutes>[0], core);
+      registerFsRoutes(apiV1, core);
+      registerGuiStoreRoutes(apiV1, opts.guiStore);
+      registerShortcutRoutes(apiV1, opts.guiStore);
+      registerToolsRoutes(apiV1, core);
       if (opts.enableTerminals !== false) {
-        registerTerminalsRoutes(
-          apiV1 as unknown as Parameters<typeof registerTerminalsRoutes>[0],
-          core,
-        );
+        registerTerminalsRoutes(apiV1, core);
       }
-      registerConnectionsRoutes(
-        apiV1 as unknown as Parameters<typeof registerConnectionsRoutes>[0],
-        opts.connectionRegistry,
-      );
-      registerSnapshotRoutes(apiV1 as unknown as Parameters<typeof registerSnapshotRoutes>[0], {
+      registerConnectionsRoutes(apiV1, opts.connectionRegistry);
+      registerSnapshotRoutes(apiV1, {
         core,
         broadcaster: opts.broadcaster,
       });
-      registerTranscriptRoutes(apiV1 as unknown as Parameters<typeof registerTranscriptRoutes>[0], {
+      registerTranscriptRoutes(apiV1, {
         core,
         transcriptService: opts.transcriptService,
       });
-      registerThreadsRoutes(
-        apiV1 as unknown as Parameters<typeof registerThreadsRoutes>[0],
-        core,
-        opts.shutdownSignal,
-      );
+      registerThreadsRoutes(apiV1, core, opts.shutdownSignal);
       if (opts.enableShutdown !== false) {
-        registerShutdownRoutes(apiV1 as unknown as Parameters<typeof registerShutdownRoutes>[0], {
+        registerShutdownRoutes(apiV1, {
           onShutdown: opts.onShutdown,
         });
       }
-      await registerApiV2RouteSet(apiV1 as unknown, core, opts.apiV2);
+      await registerApiV2RouteSet(apiV1, core, opts.apiV2);
     },
     { prefix: '/api' },
   );
   return mintPanelDocument;
 }
 
-function registerHealthRoute(apiV1: ApiV1RouteHost): void {
+function registerHealthRoute(apiV1: RouteHost): void {
   apiV1.get(
     '/healthz',
     {

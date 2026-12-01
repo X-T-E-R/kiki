@@ -1,6 +1,5 @@
-import { IncomingMessage } from 'node:http';
-import { Socket } from 'node:net';
-import { describe, expect, it, vi } from 'vitest';
+import Fastify from 'fastify';
+import { describe, expect, it } from 'vitest';
 import { registerMetaRoute } from '../src/routes/meta';
 import { metaResponseSchema } from '@kiki/protocol';
 
@@ -15,17 +14,18 @@ const base = {
 
 describe('meta current registry space identity', () => {
   it.each(['main', 'h-remote'])('reports %s without replacing the UUID home identity', async (currentSpaceId) => {
-    const get = vi.fn<Parameters<typeof registerMetaRoute>[0]['get']>();
-    registerMetaRoute({ get }, { ...base, currentSpaceId });
-    const [path, , handler] = get.mock.calls[0]!;
-    expect(path).toBe('/meta');
-    const send = vi.fn();
-    await handler({ id: 'request-1', raw: new IncomingMessage(new Socket()) }, { send });
-    const payload = send.mock.calls[0]![0] as { data: unknown };
-    expect(metaResponseSchema.parse(payload.data)).toMatchObject({
-      server_id: 'server-a', server_home_id: base.serverHomeId,
-      current_space_id: currentSpaceId,
-    });
+    const app = Fastify();
+    try {
+      registerMetaRoute(app, { ...base, currentSpaceId });
+      const res = await app.inject({ method: 'GET', url: '/meta' });
+      const payload = res.json<{ data: unknown }>();
+      expect(metaResponseSchema.parse(payload.data)).toMatchObject({
+        server_id: 'server-a', server_home_id: base.serverHomeId,
+        current_space_id: currentSpaceId,
+      });
+    } finally {
+      await app.close();
+    }
   });
 
   it('does not invent a current space for an older metadata payload', () => {

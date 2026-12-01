@@ -30,26 +30,8 @@ import { errEnvelope, okEnvelope } from '../envelope';
 import { withSessionOperation } from '../lib/sessionOperationLease';
 import { requestLog } from '../lib/requestLog';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { parseActionSuffix } from './action-suffix';
-
-interface QuestionRouteHost {
-  get(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; query: unknown; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-  post(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; body: unknown; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-}
 
 const sessionIdParamSchema = z.object({
   session_id: z.string().min(1),
@@ -62,7 +44,7 @@ const tailParamsSchema = z.object({
 
 const detailsSchema = z.array(z.object({ path: z.string(), message: z.string() }));
 
-export function registerQuestionsRoutes(app: QuestionRouteHost, core: Scope): void {
+export function registerQuestionsRoutes(app: RouteHost, core: Scope): void {
   const listRoute = defineRoute(
     {
       method: 'GET',
@@ -99,7 +81,7 @@ export function registerQuestionsRoutes(app: QuestionRouteHost, core: Scope): vo
       });
     },
   );
-  app.get(listRoute.path, listRoute.options, listRoute.handler as Parameters<QuestionRouteHost['get']>[2]);
+  mountRoute(app, listRoute);
 
   const resolveRoute = defineRoute(
     {
@@ -242,11 +224,7 @@ export function registerQuestionsRoutes(app: QuestionRouteHost, core: Scope): vo
       });
     },
   );
-  app.post(
-    resolveRoute.path,
-    resolveRoute.options,
-    resolveRoute.handler as Parameters<QuestionRouteHost['post']>[2],
-  );
+  mountRoute(app, resolveRoute);
 }
 
 function buildOption(opt: QuestionOption, itemIdx: number, optIdx: number): ProtocolQuestionOption {

@@ -1,6 +1,7 @@
 import { Readable } from 'node:stream';
 
-import multipart from '@fastify/multipart';
+import multipart, { type MultipartFile } from '@fastify/multipart';
+import type { FastifyReply } from 'fastify';
 
 import {
   ErrorCodes,
@@ -13,6 +14,7 @@ import { z } from 'zod';
 import { requestLog } from '../lib/requestLog';
 import { buildContentDisposition } from '../lib/contentDisposition';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { sendMappedError as dispatchMappedError, type MappedErrorSpec } from './_error';
 import { ErrorCode, errEnvelope, okEnvelope } from '@kiki/protocol';
 import {
@@ -21,61 +23,6 @@ import {
   getFileParamSchema,
   uploadFileResponseSchema,
 } from '../protocol/rest-file';
-
-interface FilesRouteHost {
-  register(plugin: unknown, opts?: unknown): unknown;
-  post(
-    path: string,
-    options: { schema?: Record<string, unknown> },
-    handler: (req: FastifyRequestLike, reply: FilesReply) => unknown,
-  ): unknown;
-  get(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (req: FastifyRequestLike, reply: FilesReply) => unknown,
-  ): unknown;
-  delete(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (req: FastifyRequestLike, reply: FilesReply) => unknown,
-  ): unknown;
-}
-
-interface FastifyRequestLike {
-  id: string;
-  params: unknown;
-  headers: Record<string, string | string[] | undefined>;
-  parts?: () => AsyncIterableIterator<MultipartPartLike>;
-}
-
-interface MultipartFieldLike {
-  readonly type: 'field';
-  readonly fieldname: string;
-  readonly value: unknown;
-}
-
-interface MultipartFileLike {
-  readonly type: 'file';
-  readonly file: Readable;
-  readonly fieldname: string;
-  readonly filename: string;
-  readonly mimetype: string;
-  readonly fields: Record<string, unknown>;
-}
-
-type MultipartPartLike = MultipartFieldLike | MultipartFileLike;
-
-interface FilesReply {
-  readonly raw?: {
-    readonly destroyed?: boolean;
-    once(event: 'close', listener: () => void): unknown;
-    off?(event: 'close', listener: () => void): unknown;
-  };
-  type(mime: string): FilesReply;
-  header(name: string, value: string | number): FilesReply;
-  code(status: number): FilesReply;
-  send(payload: unknown): unknown;
-}
 
 const DEFAULT_UPLOAD_MAX_CONCURRENCY = 8;
 const DEFAULT_UPLOAD_MAX_QUEUE = 64;
@@ -101,7 +48,7 @@ class UploadConcurrencyGate {
   private active = 0;
   private readonly waiters: Array<{ readonly enter: () => void; readonly cancel: () => void }> = [];
 
-  acquire(reply: FilesReply): Promise<(() => void) | 'rejected' | 'aborted'> {
+  acquire(reply: FastifyReply): Promise<(() => void) | 'rejected' | 'aborted'> {
     if (reply.raw?.destroyed === true) return Promise.resolve('aborted');
     const maxConcurrency = configuredUploadMaxConcurrency();
     const release = () => {
@@ -149,7 +96,7 @@ class UploadConcurrencyGate {
   }
 }
 
-export function registerFilesRoutes(app: FilesRouteHost, core: Scope): void {
+export function registerFilesRoutes(app: RouteHost, core: Scope): void {
   const uploadGate = new UploadConcurrencyGate();
   app.register(multipart, {
     limits: {
@@ -168,22 +115,20 @@ export function registerFilesRoutes(app: FilesRouteHost, core: Scope): void {
       tags: ['files'],
     },
     async (req, reply) => {
-      const filesReply = reply as unknown as FilesReply;
-      const lease = await uploadGate.acquire(filesReply);
+      const lease = await uploadGate.acquire(reply);
       if (lease === 'aborted') return;
       if (lease === 'rejected') {
-        filesReply.code(429).send(errEnvelope(42901, 'too_many_uploads', req.id));
+        reply.code(429).send(errEnvelope(42901, 'too_many_uploads', req.id));
         return;
       }
       let activeFileStream: Readable | undefined;
       try {
-        const fastifyReq = req as unknown as FastifyRequestLike;
-        const parts = fastifyReq.parts?.();
+        const parts = typeof req.parts === 'function' ? req.parts() : undefined;
         if (parts === undefined) {
           reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, 'multipart not initialized', req.id));
           return;
         }
-        let part: MultipartFileLike | undefined;
+        let part: MultipartFile | undefined;
         while (part === undefined) {
           const next = await parts.next();
           if (next.done) break;
@@ -220,21 +165,17 @@ export function registerFilesRoutes(app: FilesRouteHost, core: Scope): void {
           reply.send(okEnvelope(meta, req.id));
         } catch (error) {
           if (!filePart.file.destroyed) filePart.file.destroy();
-          sendMappedError(filesReply, req, error);
+          sendMappedError(reply, req, error);
         }
       } catch (error) {
         if (activeFileStream !== undefined && !activeFileStream.destroyed) activeFileStream.destroy();
-        sendMappedError(filesReply, req, error);
+        sendMappedError(reply, req, error);
       } finally {
         lease();
       }
     },
   );
-  app.post(
-    uploadRoute.path,
-    uploadRoute.options,
-    uploadRoute.handler as unknown as Parameters<FilesRouteHost['post']>[2],
-  );
+  mountRoute(app, uploadRoute);
 
   const downloadRoute = defineRoute(
     {
@@ -255,38 +196,33 @@ export function registerFilesRoutes(app: FilesRouteHost, core: Scope): void {
         const { file_id } = req.params;
         const store = core.accessor.get(IFileService);
         const file = await store.get(file_id);
-        const r = reply as unknown as FilesReply;
         const { meta } = file;
         const size = meta.size;
-        r.type(meta.media_type)
+        reply.type(meta.media_type)
           .header('content-disposition', buildContentDisposition(meta.name, meta.media_type))
           .header('accept-ranges', 'bytes')
           .header('etag', `"${meta.id}-${size}"`);
 
         const range = parseRange(
-          readRangeHeader((req as unknown as FastifyRequestLike).headers['range']),
+          readRangeHeader(req.headers['range']),
           size,
         );
         if (range) {
-          r.header('content-range', `bytes ${range.start}-${range.end}/${size}`)
+          reply.header('content-range', `bytes ${range.start}-${range.end}/${size}`)
             .header('content-length', range.end - range.start + 1)
             .code(206);
-          return r.send(file.stream(range)) as unknown as void;
+          return await reply.send(file.stream(range));
         }
 
-        r.header('content-length', size).code(200);
-        return r.send(file.stream()) as unknown as void;
+        reply.header('content-length', size).code(200);
+        return await reply.send(file.stream());
       } catch (error) {
-        sendMappedError(reply as unknown as FilesReply, req, error);
+        sendMappedError(reply, req, error);
         return;
       }
     },
   );
-  app.get(
-    downloadRoute.path,
-    downloadRoute.options,
-    downloadRoute.handler as unknown as Parameters<FilesRouteHost['get']>[2],
-  );
+  mountRoute(app, downloadRoute);
 
   const deleteRoute = defineRoute(
     {
@@ -305,15 +241,11 @@ export function registerFilesRoutes(app: FilesRouteHost, core: Scope): void {
         requestLog(req)?.info({ file_id }, 'file deleted');
         reply.send(okEnvelope({ deleted: true as const }, req.id));
       } catch (error) {
-        sendMappedError(reply as unknown as FilesReply, req, error);
+        sendMappedError(reply, req, error);
       }
     },
   );
-  app.delete(
-    deleteRoute.path,
-    deleteRoute.options,
-    deleteRoute.handler as unknown as Parameters<FilesRouteHost['delete']>[2],
-  );
+  mountRoute(app, deleteRoute);
 }
 
 const FILES_ERROR_SPEC: MappedErrorSpec = {
@@ -332,7 +264,7 @@ const FILES_ERROR_SPEC: MappedErrorSpec = {
   },
 };
 
-function sendMappedError(reply: FilesReply, req: { id: string }, err: unknown): void {
+function sendMappedError(reply: FastifyReply, req: { id: string }, err: unknown): void {
   dispatchMappedError(reply, req, err, FILES_ERROR_SPEC);
 }
 

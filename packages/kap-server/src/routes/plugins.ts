@@ -1,6 +1,5 @@
 import { stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
-import type { FastifyReply, FastifyRequest } from 'fastify';
 
 import {
   computeUpdateStatus,
@@ -61,6 +60,7 @@ import {
 import { errEnvelope, okEnvelope } from '../envelope';
 import { withReplyCloseSignal } from '../procedures/requestSignal';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { authenticatedForwardHeaders } from '../middleware/auth';
 import type { MintPluginPanelDocument } from './pluginPanelDocuments';
 import { parseActionSuffix } from './action-suffix';
@@ -74,26 +74,6 @@ export async function pluginContextWorkspace(core: Scope, query: { workspace_id?
   const workspace = await resolvePluginUsageWorkspace(core, target);
   if (workspace === undefined) throw new Error2(DomainErrorCodes.REQUEST_INVALID, 'Plugin workspace target was not found');
   return workspace.id;
-}
-
-interface PluginsRouteHost {
-  get(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-  post(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; body: unknown; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-  inject(input: { method: 'POST'; url: string; headers: Record<string, string>; payload: unknown }): Promise<{ json(): unknown }>;
 }
 
 const PLUGIN_ACTIONS = ['enable', 'disable', 'remove', 'rollback', 'reload', 'install-prerequisite', 'dismiss-recommendation'] as const;
@@ -118,7 +98,7 @@ export interface PluginsRouteOptions {
 }
 
 export function registerPluginsRoutes(
-  app: PluginsRouteHost,
+  app: RouteHost,
   core: Scope,
   opts: PluginsRouteOptions,
 ): void {
@@ -126,7 +106,7 @@ export function registerPluginsRoutes(
     description: 'Read the latest live-session focus request from an App plugin', tags: ['plugins'] }, (req, reply) => {
       reply.send(okEnvelope({ request: core.accessor.get(IPluginHostService).navigation() }, req.id));
     });
-  app.get(navigationRoute.path, navigationRoute.options, navigationRoute.handler as Parameters<PluginsRouteHost['get']>[2]);
+  mountRoute(app, navigationRoute);
   const marketplaceRoute = defineRoute(
     {
       method: 'GET',
@@ -212,11 +192,7 @@ export function registerPluginsRoutes(
       reply.send(okEnvelope({ configured: true, source: marketplace.source, entries }, req.id));
     },
   );
-  app.get(
-    marketplaceRoute.path,
-    marketplaceRoute.options,
-    marketplaceRoute.handler as Parameters<PluginsRouteHost['get']>[2],
-  );
+  mountRoute(app, marketplaceRoute);
 
   const recommendationsRoute = defineRoute(
     {
@@ -246,7 +222,7 @@ export function registerPluginsRoutes(
       } catch (error) { reply.send(mapPluginError(error, req.id)); }
     },
   );
-  app.post(recommendationsRoute.path, recommendationsRoute.options, recommendationsRoute.handler as Parameters<PluginsRouteHost['post']>[2]);
+  mountRoute(app, recommendationsRoute);
 
   const projectRecommendationsRoute = defineRoute(
     {
@@ -286,7 +262,7 @@ export function registerPluginsRoutes(
       } catch (error) { reply.send(mapPluginError(error, req.id)); }
     },
   );
-  app.get(projectRecommendationsRoute.path, projectRecommendationsRoute.options, projectRecommendationsRoute.handler as Parameters<PluginsRouteHost['get']>[2]);
+  mountRoute(app, projectRecommendationsRoute);
 
   const listRoute = defineRoute(
     {
@@ -303,11 +279,7 @@ export function registerPluginsRoutes(
       reply.send(okEnvelope({ plugins }, req.id));
     },
   );
-  app.get(
-    listRoute.path,
-    listRoute.options,
-    listRoute.handler as Parameters<PluginsRouteHost['get']>[2],
-  );
+  mountRoute(app, listRoute);
 
   const modelCatalogRoute = defineRoute(
     {
@@ -322,7 +294,7 @@ export function registerPluginsRoutes(
       } catch (error) { reply.send(mapPluginError(error, req.id)); }
     },
   );
-  app.get(modelCatalogRoute.path, modelCatalogRoute.options, modelCatalogRoute.handler as Parameters<PluginsRouteHost['get']>[2]);
+  mountRoute(app, modelCatalogRoute);
 
   const panelListRoute = defineRoute(
     {
@@ -347,7 +319,7 @@ export function registerPluginsRoutes(
       } catch (error) { reply.send(mapPluginError(error, req.id)); }
     },
   );
-  app.get(panelListRoute.path, panelListRoute.options, panelListRoute.handler as Parameters<PluginsRouteHost['get']>[2]);
+  mountRoute(app, panelListRoute);
 
   const commandsRoute = defineRoute(
     {
@@ -365,7 +337,7 @@ export function registerPluginsRoutes(
       } catch (error) { reply.send(mapPluginError(error, req.id)); }
     },
   );
-  app.get(commandsRoute.path, commandsRoute.options, commandsRoute.handler as Parameters<PluginsRouteHost['get']>[2]);
+  mountRoute(app, commandsRoute);
 
   const infoRoute = defineRoute(
     {
@@ -391,11 +363,7 @@ export function registerPluginsRoutes(
       }
     },
   );
-  app.get(
-    infoRoute.path,
-    infoRoute.options,
-    infoRoute.handler as Parameters<PluginsRouteHost['get']>[2],
-  );
+  mountRoute(app, infoRoute);
 
   const panelParams = z.object({ plugin_id: z.string().min(1), panel_id: z.string().min(1) });
   const panelDocRoute = defineRoute(
@@ -420,12 +388,12 @@ export function registerPluginsRoutes(
           }
         }
         const html = await panelDocument(info.root, panel);
-        const url = await opts.mintPanelDocument(html, req as unknown as FastifyRequest);
-        (reply as FastifyReply).header('cache-control', 'no-store').send(okEnvelope({ html, url, sandbox: 'allow-scripts' as const }, req.id));
+        const url = await opts.mintPanelDocument(html, req);
+        reply.header('cache-control', 'no-store').send(okEnvelope({ html, url, sandbox: 'allow-scripts' as const }, req.id));
       } catch (error) { reply.send(mapPluginError(error, req.id)); }
     },
   );
-  app.get(panelDocRoute.path, panelDocRoute.options, panelDocRoute.handler as Parameters<PluginsRouteHost['get']>[2]);
+  mountRoute(app, panelDocRoute);
 
   const panelBridgeRoute = defineRoute(
     {
@@ -456,9 +424,8 @@ export function registerPluginsRoutes(
         }
         if (req.body.method === 'plugin.call') {
           const { action, args } = req.body;
-          const connection = reply as unknown as Parameters<typeof withReplyCloseSignal>[0];
-          const result = await withReplyCloseSignal(connection, (signal) => core.accessor.get(IPluginHostService).requestPanel(info.id, req.params.panel_id, action, args, signal), req);
-          if (!connection.raw.destroyed) reply.send(okEnvelope({ result }, req.id));
+          const result = await withReplyCloseSignal(reply, (signal) => core.accessor.get(IPluginHostService).requestPanel(info.id, req.params.panel_id, action, args, signal), req);
+          if (!reply.raw.destroyed) reply.send(okEnvelope({ result }, req.id));
           return;
         }
         if (req.body.method === 'plugin.settings.get') {
@@ -505,12 +472,11 @@ export function registerPluginsRoutes(
           return;
         }
       } catch (error) {
-        const connection = reply as unknown as Parameters<typeof withReplyCloseSignal>[0];
-        if (!connection.raw.destroyed) reply.send(mapPluginError(error, req.id));
+        if (!reply.raw.destroyed) reply.send(mapPluginError(error, req.id));
       }
     },
   );
-  app.post(panelBridgeRoute.path, panelBridgeRoute.options, panelBridgeRoute.handler as Parameters<PluginsRouteHost['post']>[2]);
+  mountRoute(app, panelBridgeRoute);
 
   const settingsGetRoute = defineRoute(
     {
@@ -527,7 +493,7 @@ export function registerPluginsRoutes(
       } catch (error) { reply.send(mapPluginError(error, req.id)); }
     },
   );
-  app.get(settingsGetRoute.path, settingsGetRoute.options, settingsGetRoute.handler as Parameters<PluginsRouteHost['get']>[2]);
+  mountRoute(app, settingsGetRoute);
 
   const settingsPatchRoute = defineRoute(
     {
@@ -544,7 +510,7 @@ export function registerPluginsRoutes(
       } catch (error) { reply.send(mapPluginError(error, req.id)); }
     },
   );
-  app.post(settingsPatchRoute.path, settingsPatchRoute.options, settingsPatchRoute.handler as Parameters<PluginsRouteHost['post']>[2]);
+  mountRoute(app, settingsPatchRoute);
 
   const previewRoute = defineRoute(
     {
@@ -558,16 +524,15 @@ export function registerPluginsRoutes(
       operationId: 'previewPlugin',
     },
     async (req, reply) => {
-      const connection = reply as unknown as Parameters<typeof withReplyCloseSignal>[0];
       try {
-        const plan = await withReplyCloseSignal(connection, (signal) => core.accessor.get(IPluginService).previewPlugin(req.body, signal), req);
-        if (!connection.raw.destroyed) reply.send(okEnvelope(plan, req.id));
+        const plan = await withReplyCloseSignal(reply, (signal) => core.accessor.get(IPluginService).previewPlugin(req.body, signal), req);
+        if (!reply.raw.destroyed) reply.send(okEnvelope(plan, req.id));
       } catch (error) {
-        if (!connection.raw.destroyed) reply.send(mapPluginError(error, req.id));
+        if (!reply.raw.destroyed) reply.send(mapPluginError(error, req.id));
       }
     },
   );
-  app.post(previewRoute.path, previewRoute.options, previewRoute.handler as Parameters<PluginsRouteHost['post']>[2]);
+  mountRoute(app, previewRoute);
 
   const installRoute = defineRoute(
     {
@@ -592,11 +557,7 @@ export function registerPluginsRoutes(
       }
     },
   );
-  app.post(
-    installRoute.path,
-    installRoute.options,
-    installRoute.handler as Parameters<PluginsRouteHost['post']>[2],
-  );
+  mountRoute(app, installRoute);
 
   const actionRoute = defineRoute(
     {
@@ -664,11 +625,7 @@ export function registerPluginsRoutes(
       }
     },
   );
-  app.post(
-    actionRoute.path,
-    actionRoute.options,
-    actionRoute.handler as Parameters<PluginsRouteHost['post']>[2],
-  );
+  mountRoute(app, actionRoute);
 }
 
 const PLUGIN_ERROR_MAP: Readonly<Record<string, ErrorCode>> = {

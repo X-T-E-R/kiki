@@ -2,6 +2,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import Fastify from 'fastify';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { IConfigService, type Scope } from '@kiki/agent-core-v2';
 import { modelGenerationMigrationApplyResponseSchema, modelGenerationMigrationPreviewSchema, ErrorCode } from '@kiki/protocol';
@@ -145,22 +146,21 @@ describe('explicit model generation migration REST', () => {
 
 describe('model migration preview failure classification', () => {
   it('distinguishes an unavailable preview capability from an unreadable config', async () => {
-    type RouteHost = Parameters<typeof registerConfigRoutes>[0];
-    type GetHandler = Parameters<RouteHost['get']>[2];
     const invoke = async (config: object): Promise<Envelope<unknown>> => {
-      const routes = new Map<string, GetHandler>();
-      const host = {
-        get: (path: string, _options: unknown, handler: GetHandler) => { routes.set(path, handler); },
-        post: () => {},
-      } as RouteHost;
-      const core = { accessor: { get: (key: unknown) => {
-        if (key === IConfigService) return config;
-        throw new Error('unexpected service');
-      } } } as unknown as Scope;
-      registerConfigRoutes(host, core);
-      let result: unknown;
-      await routes.get('/config/model-generation-migration')!({ id: 'preview-id' }, { send: (payload) => { result = payload; } });
-      return result as Envelope<unknown>;
+      const app = Fastify();
+      app.setValidatorCompiler(() => () => true);
+      app.setSerializerCompiler(() => (data) => JSON.stringify(data));
+      try {
+        const core = { accessor: { get: (key: unknown) => {
+          if (key === IConfigService) return config;
+          throw new Error('unexpected service');
+        } } } as unknown as Scope;
+        registerConfigRoutes(app, core);
+        const res = await app.inject({ method: 'GET', url: '/config/model-generation-migration' });
+        return res.json<Envelope<unknown>>();
+      } finally {
+        await app.close();
+      }
     };
     expect(await invoke({})).toMatchObject({ code: ErrorCode.INTERNAL_ERROR, msg: expect.stringContaining('unavailable') });
     expect(await invoke({ previewModelGenerationMigration: async () => { throw new Error('invalid config with SECRET_VALUE'); } }))

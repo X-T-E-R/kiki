@@ -20,13 +20,9 @@ import { errEnvelope, okEnvelope } from '../envelope';
 import { withSessionOperation } from '../lib/sessionOperationLease';
 import { readAgentObserver } from '../lib/sessionObserver';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { ensureSessionAgent } from '../lib/sessionAgent';
 import { readPersistedAutoCompact } from './persistedCompactionSettings';
-
-interface RouteHost {
-  get(path: string, options: { preHandler: unknown[]; schema?: Record<string, unknown> }, handler: (req: { id: string; params: unknown }, reply: { send(payload: unknown): unknown }) => Promise<void>): unknown;
-  patch(path: string, options: { preHandler: unknown[]; schema?: Record<string, unknown> }, handler: (req: { id: string; params: unknown; body: unknown }, reply: { send(payload: unknown): unknown }) => Promise<void>): unknown;
-}
 
 const params = z.object({ session_id: z.string().min(1), agent_id: z.string().min(1) });
 const path = '/sessions/{session_id}/agents/{agent_id}/auto-compact';
@@ -98,7 +94,7 @@ export function registerAutoCompactRoutes(app: RouteHost, core: Scope): void {
       }
     }, undefined, { priority: 'background' });
   });
-  app.get(read.path, read.options, read.handler as Parameters<RouteHost['get']>[2]);
+  mountRoute(app, read);
 
   const write = defineRoute({
     method: 'PATCH', path, params, body: autoCompactWriteSchema,
@@ -173,5 +169,5 @@ export function registerAutoCompactRoutes(app: RouteHost, core: Scope): void {
       reply.send(okEnvelope({ effective: compact.getAutoCompact(), default: defaultStatus, overrideCleared, savedAs }, req.id));
     });
   });
-  app.patch(write.path, write.options, write.handler as Parameters<RouteHost['patch']>[2]);
+  mountRoute(app, write);
 }

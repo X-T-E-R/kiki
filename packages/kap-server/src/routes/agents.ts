@@ -17,13 +17,9 @@ import { z } from 'zod';
 import { errEnvelope, okEnvelope } from '../envelope';
 import { withSessionOperation } from '../lib/sessionOperationLease';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { readColdSessionMeta } from '../services/snapshot/coldSessionMeta';
 import { parseActionSuffix } from './action-suffix';
-
-interface RouteHost {
-  get(path: string, options: { preHandler: unknown[]; schema?: Record<string, unknown> }, handler: (req: { id: string; params: unknown }, reply: { send(payload: unknown): unknown }) => Promise<void>): unknown;
-  post?(path: string, options: { preHandler: unknown[]; schema?: Record<string, unknown> }, handler: (req: { id: string; params: unknown; body: unknown }, reply: { send(payload: unknown): unknown }) => Promise<void>): unknown;
-}
 
 /** Registers `POST /sessions/{session_id}/agents/{agent_id}:promote` — open a subagent as its own thread. */
 export function registerAgentPromoteRoutes(
@@ -61,7 +57,7 @@ export function registerAgentPromoteRoutes(
       sendError(reply, req, error);
     }
   });
-  app.post?.(route.path, route.options, route.handler as Parameters<NonNullable<RouteHost['post']>>[2]);
+  mountRoute(app, route);
 }
 
 const PERSISTED_HOOK_CACHE_MAX_ENTRIES = 128;
@@ -285,5 +281,5 @@ export function registerAgentHooksRoutes(app: RouteHost, core: Scope): void {
     ]);
     finish(rulesSnapshot, persisted);
   });
-  app.get(route.path, route.options, route.handler as Parameters<RouteHost['get']>[2]);
+  mountRoute(app, route);
 }

@@ -54,6 +54,7 @@ import {
 import { z } from 'zod';
 import { errEnvelope, okEnvelope } from '../envelope';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { sessionAccessSignal } from '../services/sessionAccess/access';
 import { readColdSessionMeta } from '../services/snapshot/coldSessionMeta';
 import type { ProviderQuotaService } from '../usage/quota/service';
@@ -61,17 +62,6 @@ import { projectAgentModelMenu } from './agentModelMenu';
 import { resolveBoundPanelProfile, type PanelProfileDefinition } from './agentPanelProfileResolution';
 import { resolveSessionPersonaId } from './sessionPersona';
 import { trySendMappedError } from './_error';
-
-interface SessionModelsRouteHost {
-  get(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-}
 
 const sessionIdParamSchema = z.object({
   session_id: z.string().min(1),
@@ -468,7 +458,7 @@ async function resolveSessionModels(
 
 /** Register cold-safe `GET /sessions/{session_id}/models` returning sanitized selectable models and quota summary. */
 export function registerSessionModelsRoutes(
-  app: SessionModelsRouteHost,
+  app: RouteHost,
   core: Scope,
   providerQuota?: ProviderQuotaService,
 ): void {
@@ -500,5 +490,5 @@ export function registerSessionModelsRoutes(
       }
     },
   );
-  app.get(route.path, route.options, route.handler as Parameters<SessionModelsRouteHost['get']>[2]);
+  mountRoute(app, route);
 }

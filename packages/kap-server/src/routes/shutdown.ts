@@ -3,24 +3,14 @@ import { z } from 'zod';
 import { okEnvelope } from '../envelope';
 import { requestLog } from '../lib/requestLog';
 import { defineRoute } from '../middleware/defineRoute';
-
-interface ShutdownRouteHost {
-  post(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-}
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 
 export interface ShutdownRouteOptions {
   readonly onShutdown: () => void;
 }
 
 export function registerShutdownRoutes(
-  app: ShutdownRouteHost,
+  app: RouteHost,
   opts: ShutdownRouteOptions,
 ): void {
   const route = defineRoute(
@@ -33,16 +23,12 @@ export function registerShutdownRoutes(
     },
     (req, reply) => {
       requestLog(req)?.info(
-        { remoteAddress: (req as unknown as { ip?: string }).ip },
+        { remoteAddress: req.ip },
         'shutdown requested',
       );
       reply.send(okEnvelope({ ok: true }, req.id));
       setImmediate(() => opts.onShutdown());
     },
   );
-  app.post(
-    route.path,
-    route.options,
-    route.handler as Parameters<ShutdownRouteHost['post']>[2],
-  );
+  mountRoute(app, route);
 }

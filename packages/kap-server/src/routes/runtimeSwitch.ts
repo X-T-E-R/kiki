@@ -3,6 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { okEnvelope } from '../envelope';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { desktopPendingWork } from './desktopLifecycle';
 import { managedWriterSchema, type ManagedWriter } from '../runtime/runtimeStore';
 
@@ -47,13 +48,7 @@ export function createUnmanagedRuntimeSwitchOwner(identity: {
   };
 }
 
-interface RuntimeRouteHost {
-  get(path: string, options: object, handler: (...args: never[]) => unknown): unknown;
-  post(path: string, options: object, handler: (...args: never[]) => unknown): unknown;
-  log: { error(data: object, message: string): unknown };
-}
-
-export function registerRuntimeSwitchRoutes(app: RuntimeRouteHost, core: Scope, owner: RuntimeSwitchOwner, shutdown: () => void, signal: AbortSignal): void {
+export function registerRuntimeSwitchRoutes(app: RouteHost, core: Scope, owner: RuntimeSwitchOwner, shutdown: () => void, signal: AbortSignal): void {
   const admission = core.accessor.get(IWorkAdmissionService);
   let autoShutdown = true;
   const snapshot = () => ({ writer: owner.state(), admission: admission.state(), workPending: desktopPendingWork(core) });
@@ -62,7 +57,7 @@ export function registerRuntimeSwitchRoutes(app: RuntimeRouteHost, core: Scope, 
   const read = defineRoute({ method: 'GET', path: '/api/runtime-switch', success: { data: response } }, (req, reply) => {
     reply.send(okEnvelope(snapshot(), req.id));
   });
-  app.get(read.path, read.options, read.handler as never);
+  mountRoute(app, read);
 
   async function drain(operationId: string): Promise<void> {
     while (!signal.aborted && owner.state().operationId === operationId && owner.state().phase === 'draining') {
@@ -108,5 +103,5 @@ export function registerRuntimeSwitchRoutes(app: RuntimeRouteHost, core: Scope, 
     }
     reply.send(okEnvelope(snapshot(), req.id));
   });
-  app.post(mutate.path, mutate.options, mutate.handler as never);
+  mountRoute(app, mutate);
 }

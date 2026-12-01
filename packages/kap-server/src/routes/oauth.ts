@@ -15,38 +15,12 @@ import { z } from 'zod';
 import { okEnvelope } from '../envelope';
 import { requestLog } from '../lib/requestLog';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import {
   oauthLoginQuerySchema,
   oauthLoginStartRequestSchema,
   oauthLogoutRequestSchema,
 } from '@kiki/protocol';
-
-interface RouteHost {
-  get(
-    path: string,
-    options: { preHandler?: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; query: unknown },
-      reply: { send(payload: unknown): void },
-    ) => Promise<void> | void,
-  ): unknown;
-  post(
-    path: string,
-    options: { preHandler?: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; body: unknown },
-      reply: { send(payload: unknown): void },
-    ) => Promise<void> | void,
-  ): unknown;
-  delete(
-    path: string,
-    options: { preHandler?: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; query: unknown },
-      reply: { send(payload: unknown): void },
-    ) => Promise<void> | void,
-  ): unknown;
-}
 
 const oauthFlowSnapshotOrNullSchema = z.union([
   oauthFlowSnapshotSchema,
@@ -71,11 +45,7 @@ export function registerOAuthRoutes(app: RouteHost, core: Scope): void {
       reply.send(okEnvelope(result, req.id));
     },
   );
-  app.post(
-    loginStartRoute.path,
-    loginStartRoute.options,
-    loginStartRoute.handler as Parameters<RouteHost['post']>[2],
-  );
+  mountRoute(app, loginStartRoute);
 
   const loginPollRoute = defineRoute(
     {
@@ -91,11 +61,7 @@ export function registerOAuthRoutes(app: RouteHost, core: Scope): void {
       reply.send(okEnvelope(snapshot ?? null, req.id));
     },
   );
-  app.get(
-    loginPollRoute.path,
-    loginPollRoute.options,
-    loginPollRoute.handler as Parameters<RouteHost['get']>[2],
-  );
+  mountRoute(app, loginPollRoute);
 
   const loginCancelRoute = defineRoute(
     {
@@ -115,11 +81,7 @@ export function registerOAuthRoutes(app: RouteHost, core: Scope): void {
       reply.send(okEnvelope(result, req.id));
     },
   );
-  app.delete(
-    loginCancelRoute.path,
-    loginCancelRoute.options,
-    loginCancelRoute.handler as Parameters<RouteHost['delete']>[2],
-  );
+  mountRoute(app, loginCancelRoute);
 
   const logoutRoute = defineRoute(
     {
@@ -136,11 +98,7 @@ export function registerOAuthRoutes(app: RouteHost, core: Scope): void {
       reply.send(okEnvelope(result, req.id));
     },
   );
-  app.post(
-    logoutRoute.path,
-    logoutRoute.options,
-    logoutRoute.handler as Parameters<RouteHost['post']>[2],
-  );
+  mountRoute(app, logoutRoute);
 
   const usageRoute = defineRoute(
     {
@@ -156,11 +114,7 @@ export function registerOAuthRoutes(app: RouteHost, core: Scope): void {
       reply.send(okEnvelope(toWireUsage(result), req.id));
     },
   );
-  app.get(
-    usageRoute.path,
-    usageRoute.options,
-    usageRoute.handler as Parameters<RouteHost['get']>[2],
-  );
+  mountRoute(app, usageRoute);
 
   const userInfoRoute = defineRoute(
     {
@@ -176,11 +130,7 @@ export function registerOAuthRoutes(app: RouteHost, core: Scope): void {
       reply.send(okEnvelope(result, req.id));
     },
   );
-  app.get(
-    userInfoRoute.path,
-    userInfoRoute.options,
-    userInfoRoute.handler as Parameters<RouteHost['get']>[2],
-  );
+  mountRoute(app, userInfoRoute);
 
   const regionRoute = defineRoute(
     {
@@ -195,11 +145,7 @@ export function registerOAuthRoutes(app: RouteHost, core: Scope): void {
       reply.send(okEnvelope({ region }, req.id));
     },
   );
-  app.get(
-    regionRoute.path,
-    regionRoute.options,
-    regionRoute.handler as Parameters<RouteHost['get']>[2],
-  );
+  mountRoute(app, regionRoute);
 }
 
 function toWireUsage(result: ManagedUsageDomainResult): ManagedUsageResult {

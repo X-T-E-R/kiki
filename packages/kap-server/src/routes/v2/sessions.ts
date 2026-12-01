@@ -16,29 +16,11 @@ import { IGitService, type FsPullRequest } from '@kiki/agent-core-v2/app/git/git
 import { z } from 'zod';
 
 import { defineRoute } from '../../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../../middleware/routeHost';
 import { withReplyCloseSignal } from '../../procedures/requestSignal';
 import { errEnvelope, okEnvelope, ErrorCode } from '@kiki/protocol';
 import { resolveSessionFacts, type SessionFacts } from '../sessions';
 import { resolveSessionPersonaId } from '../sessionPersona';
-
-interface V2SessionsRouteHost {
-  get(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> } | undefined,
-    handler: (
-      req: { id: string; query: unknown; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-  post(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; body: unknown; params: unknown; headers: Record<string, unknown> },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-}
 
 export const v2ActivityStatusSchema = z.enum([
   'running',
@@ -506,7 +488,7 @@ async function runBatchArchive(
     okEnvelope({ results, succeeded, failed: results.length - succeeded }, requestId),
   );
 }
-export function registerV2SessionsRoutes(app: V2SessionsRouteHost, core: Scope): void {
+export function registerV2SessionsRoutes(app: RouteHost, core: Scope): void {
   const gitResolver = new GitDomainResolver(core);
 
   const listRoute = defineRoute(
@@ -524,7 +506,7 @@ export function registerV2SessionsRoutes(app: V2SessionsRouteHost, core: Scope):
         "List sessions with domain-grouped metadata (workspace / meta / activity; git via include=git). Paginate with the opaque page_token (binds the first page’s query conditions) or with the stateless 1-based page parameter; every page carries total. fields=id,archived trims each item to the lightweight ids projection (select-all-matching flows; page_size ceiling relaxed to 10000).",
       tags: ['v2-sessions'],
     },
-    async (req, reply) => withReplyCloseSignal(reply as unknown as Parameters<typeof withReplyCloseSignal>[0], async (signal) => {
+    async (req, reply) => withReplyCloseSignal(reply, async (signal) => {
       try {
       const raw = req.query;
 
@@ -705,11 +687,7 @@ export function registerV2SessionsRoutes(app: V2SessionsRouteHost, core: Scope):
     }, req),
   );
 
-  app.get(
-    listRoute.path,
-    listRoute.options,
-    listRoute.handler as Parameters<V2SessionsRouteHost['get']>[2],
-  );
+  mountRoute(app, listRoute);
 
   for (const action of ['archive', 'restore'] as const) {
     const batchRoute = defineRoute(
@@ -737,10 +715,6 @@ export function registerV2SessionsRoutes(app: V2SessionsRouteHost, core: Scope):
         }
       },
     );
-    app.post(
-      batchRoute.path,
-      batchRoute.options,
-      batchRoute.handler as Parameters<V2SessionsRouteHost['post']>[2],
-    );
+    mountRoute(app, batchRoute);
   }
 }

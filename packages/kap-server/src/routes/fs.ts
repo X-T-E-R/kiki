@@ -63,39 +63,13 @@ import { parseRangeHeader, pickHeader } from '../lib/httpRange';
 import { requestLog } from '../lib/requestLog';
 import { acquireSessionOperation, createDeferredCleanup, type SessionOperationLease } from '../lib/sessionOperationLease';
 import { defineRoute } from '../middleware/defineRoute';
+import { mountRoute, type RouteHost } from '../middleware/routeHost';
 import { withReplyCloseSignal } from '../procedures/requestSignal';
 import { ErrorCode, fsOpenInRequestSchema, fsOpenRequestSchema, fsRevealRequestSchema } from '@kiki/protocol';
 
 const noRuntimeWorktrees = {
   forPath: async () => undefined,
 } as unknown as IWorktreeService;
-
-interface FsRouteHost {
-  post(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; body: unknown; params: unknown },
-      reply: { send(payload: unknown): unknown },
-    ) => Promise<void> | void,
-  ): unknown;
-  get(
-    path: string,
-    options: { preHandler: unknown[]; schema?: Record<string, unknown> },
-    handler: (
-      req: { id: string; params: unknown; query: unknown; headers: Record<string, unknown> },
-      reply: FsDownloadReply,
-    ) => unknown,
-  ): unknown;
-}
-
-interface FsDownloadReply {
-  readonly raw: { once(event: 'finish' | 'close', listener: () => void): unknown };
-  type(mime: string): FsDownloadReply;
-  header(name: string, value: string | number): FsDownloadReply;
-  code(status: number): FsDownloadReply;
-  send(payload: unknown): unknown;
-}
 
 const sessionIdAndTailParamSchema = z.object({
   session_id: z.string().min(1),
@@ -356,7 +330,7 @@ async function resolveWorkspaceFs(
   return createRuntimeFs(core, ws.id, { workDir: ws.root }, runtimeId, required);
 }
 
-export function registerFsRoutes(app: FsRouteHost, core: Scope): void {
+export function registerFsRoutes(app: RouteHost, core: Scope): void {
   const fsActionRoute = defineRoute(
     {
       method: 'POST',
@@ -380,7 +354,7 @@ export function registerFsRoutes(app: FsRouteHost, core: Scope): void {
       tags: ['fs'],
       operationId: 'fsAction',
     },
-    async (req, reply) => withReplyCloseSignal(reply as unknown as Parameters<typeof withReplyCloseSignal>[0], async (signal) => {
+    async (req, reply) => withReplyCloseSignal(reply, async (signal) => {
       const { session_id, tail } = req.params as { session_id: string; tail: string };
 
       if (!tail.startsWith(FS_TAIL_PREFIX)) {
@@ -504,11 +478,7 @@ export function registerFsRoutes(app: FsRouteHost, core: Scope): void {
       }
     }),
   );
-  app.post(
-    fsActionRoute.path,
-    fsActionRoute.options,
-    fsActionRoute.handler as unknown as Parameters<FsRouteHost['post']>[2],
-  );
+  mountRoute(app, fsActionRoute);
 
   const workspaceSearchRoute = defineRoute(
     {
@@ -526,7 +496,7 @@ export function registerFsRoutes(app: FsRouteHost, core: Scope): void {
       tags: ['fs'],
       operationId: 'workspaceFsSearch',
     },
-    async (req, reply) => withReplyCloseSignal(reply as unknown as Parameters<typeof withReplyCloseSignal>[0], async (signal) => {
+    async (req, reply) => withReplyCloseSignal(reply, async (signal) => {
       const { workspace, runtime_id, ...searchRequest } = req.body;
       let runtimeFs: RuntimeFsScope | undefined;
       try {
@@ -554,11 +524,7 @@ export function registerFsRoutes(app: FsRouteHost, core: Scope): void {
       }
     }),
   );
-  app.post(
-    workspaceSearchRoute.path,
-    workspaceSearchRoute.options,
-    workspaceSearchRoute.handler as unknown as Parameters<FsRouteHost['post']>[2],
-  );
+  mountRoute(app, workspaceSearchRoute);
 
   const workspaceSuggestRoute = defineRoute(
     {
@@ -575,7 +541,7 @@ export function registerFsRoutes(app: FsRouteHost, core: Scope): void {
       tags: ['fs'],
       operationId: 'workspaceFsSuggest',
     },
-    async (req, reply) => withReplyCloseSignal(reply as unknown as Parameters<typeof withReplyCloseSignal>[0], async (signal) => {
+    async (req, reply) => withReplyCloseSignal(reply, async (signal) => {
       const { workspace, runtime_id, ...suggestRequest } = req.body;
       let runtimeFs: RuntimeFsScope | undefined;
       try {
@@ -603,11 +569,7 @@ export function registerFsRoutes(app: FsRouteHost, core: Scope): void {
       }
     }, req),
   );
-  app.post(
-    workspaceSuggestRoute.path,
-    workspaceSuggestRoute.options,
-    workspaceSuggestRoute.handler as unknown as Parameters<FsRouteHost['post']>[2],
-  );
+  mountRoute(app, workspaceSuggestRoute);
 
   const downloadRoute = defineRoute(
     {
@@ -672,25 +634,24 @@ export function registerFsRoutes(app: FsRouteHost, core: Scope): void {
           return;
         }
         const resolved = await runtimeFs.fs.resolveDownload(relPath);
-        const r = reply as unknown as FsDownloadReply;
         const ifNoneMatch = pickHeader(req.headers, 'if-none-match');
         if (ifNoneMatch !== undefined && ifNoneMatch === resolved.etag) {
-          r.code(304).header('etag', resolved.etag).send('');
+          reply.code(304).header('etag', resolved.etag).send('');
           return;
         }
 
-        r.header('etag', resolved.etag);
-        r.header('last-modified', resolved.modifiedAt.toUTCString());
+        reply.header('etag', resolved.etag);
+        reply.header('last-modified', resolved.modifiedAt.toUTCString());
         const filename = resolved.relative.split('/').at(-1) ?? resolved.relative;
-        r.header('content-disposition', buildContentDisposition(filename, resolved.mime));
-        r.type(resolved.mime);
+        reply.header('content-disposition', buildContentDisposition(filename, resolved.mime));
+        reply.type(resolved.mime);
         const range = parseRangeHeader(pickHeader(req.headers, 'range'), resolved.size);
         if (range !== null) {
-          r.code(206)
+          reply.code(206)
             .header('content-length', String(range.length))
             .header('content-range', `bytes ${range.start}-${range.end}/${resolved.size}`);
         } else {
-          r.code(200).header('content-length', String(resolved.size));
+          reply.code(200).header('content-length', String(resolved.size));
         }
         stream = createRuntimeReadStream(runtimeFs, resolved.absolute, range?.start ?? 0, range?.length ?? resolved.size);
         const downloadStream = stream;
@@ -705,13 +666,13 @@ export function registerFsRoutes(app: FsRouteHost, core: Scope): void {
             downloadStream.destroy(error instanceof Error ? error : new Error(String(error)));
           },
         );
-        r.raw.once('finish', () => { responseCleanup?.release(); });
-        r.raw.once('close', () => { downloadStream.destroy(); responseCleanup?.release(); });
+        reply.raw.once('finish', () => { responseCleanup?.release(); });
+        reply.raw.once('close', () => { downloadStream.destroy(); responseCleanup?.release(); });
         downloadStream.on('error', (error: unknown) => {
           requestLog(req)?.warn({ session_id, path: relPath, err: error }, 'fs download stream error');
           downloadStream.destroy();
         });
-        return r.send(downloadStream) as unknown as void;
+        return await reply.send(downloadStream);
       } catch (error) {
         if (stream !== undefined) {
           stream.destroy();
@@ -732,11 +693,7 @@ export function registerFsRoutes(app: FsRouteHost, core: Scope): void {
       }
     },
   );
-  app.get(
-    downloadRoute.path,
-    downloadRoute.options,
-    downloadRoute.handler as unknown as Parameters<FsRouteHost['get']>[2],
-  );
+  mountRoute(app, downloadRoute);
 }
 
 function createRuntimeReadStream(
