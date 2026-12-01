@@ -280,7 +280,8 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
   };
 
   const handleWheel = (event: WheelEvent) => {
-    if (event.ctrlKey || event.metaKey || event.deltaY === 0) return;
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.deltaY === 0) return;
+    if (Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
     if (!isTimelineScrollTarget(event.target, scrollNode, event.deltaY)) return;
     emit({ source: 'wheel', direction: event.deltaY < 0 ? 'up' : 'down' });
   };

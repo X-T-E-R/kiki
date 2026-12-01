@@ -32,6 +32,7 @@ import {
   applyNavigationToFollow,
   attachTimelineViewport,
   FOLLOWING,
+  TIMELINE_END_BAND_PX,
   transitionTimelineFollow,
   type TimelineFollow,
   type TimelineFollowEvent,
@@ -128,6 +129,7 @@ export interface TimelineFollowHandle extends TimelineScrollOps {
   readonly handleVirtualizerChange: (instance: TranscriptVirtualizer) => void;
   readonly landAtEnd: () => void;
   readonly releaseFollow: () => void;
+  readonly captureProseAnchor: () => void;
   readonly initialScrollDoneRef: MutableRefObject<boolean>;
   readonly onScrollElementChanged: (node: HTMLDivElement | null, previous: HTMLDivElement | null) => void;
 }
@@ -231,6 +233,19 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
     }
   }, [syncContentHeight]);
 
+  const captureProseAnchor = useCallback(() => {
+    anchoringRef.current?.captureProseAnchor();
+  }, []);
+
+  const syncReleasedPositionAfterJump = useCallback((el: HTMLDivElement | null) => {
+    if (el === null || !el.isConnected || el.clientHeight <= 0 || isFollowing()) return;
+    const distanceFromEnd = Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop);
+    if (distanceFromEnd > TIMELINE_END_BAND_PX) {
+      followStore.dispatch(visitKeyRef.current, { type: 'leftEnd' });
+    }
+    anchoringRef.current?.captureProseAnchor();
+  }, [followStore, isFollowing]);
+
   const scrollToOffset = useCallback((
     offset: number,
     scrollOptions?: { align?: 'start' | 'center' | 'end' | 'auto'; behavior?: ScrollBehavior },
@@ -247,11 +262,12 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
       if (el !== null && el.isConnected && isSync) {
         viewportRef.current?.recordProgrammaticWrite();
         instance.scrollOffset = el.scrollTop;
+        syncReleasedPositionAfterJump(el);
       }
     } finally {
       releaseHold?.();
     }
-  }, [scrollRef, syncContentHeight, virtualizerRef]);
+  }, [scrollRef, syncContentHeight, syncReleasedPositionAfterJump, virtualizerRef]);
 
   const scrollToIndex = useCallback((
     index: number,
@@ -269,11 +285,12 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
       if (el !== null && el.isConnected && isSync) {
         viewportRef.current?.recordProgrammaticWrite();
         instance.scrollOffset = el.scrollTop;
+        syncReleasedPositionAfterJump(el);
       }
     } finally {
       releaseHold?.();
     }
-  }, [scrollRef, syncContentHeight, virtualizerRef]);
+  }, [scrollRef, syncContentHeight, syncReleasedPositionAfterJump, virtualizerRef]);
 
   const landAtEnd = useCallback(() => {
     const instance = virtualizerRef.current;
@@ -477,6 +494,7 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
     scrollToIndex,
     landAtEnd,
     releaseFollow,
+    captureProseAnchor,
     initialScrollDoneRef,
     onScrollElementChanged,
   }), [
@@ -492,6 +510,7 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
     scrollToIndex,
     landAtEnd,
     releaseFollow,
+    captureProseAnchor,
     onScrollElementChanged,
   ]);
 }

@@ -5117,6 +5117,7 @@ export const Transcript = memo(function Transcript({
     isFollowing: isFollowingBottom,
     landAtEnd,
     releaseFollow,
+    captureProseAnchor,
     scrollOps,
     syncContentHeight,
     scrollToOffset,
@@ -5943,6 +5944,7 @@ export const Transcript = memo(function Transcript({
     } finally {
       releaseScrollIntoViewHold();
     }
+    captureProseAnchor();
     viewportAnchorRef.current = captureTranscriptAnchor(virtualizer, false, virtualNodesRef.current, isFollowingBottom());
     if (target.kind === 'annotation') element.focus({ preventScroll: true });
     recordLocateTarget(target);
@@ -5950,7 +5952,7 @@ export const Transcript = memo(function Transcript({
     flashed.classList.add('settings-card-flash');
     window.setTimeout(() => { flashed.classList.remove('settings-card-flash'); }, 1800);
     return { status: 'found' };
-  }, [virtualizer, readSeekStructure, controller, agentId, isFollowingBottom, landAtEnd, initialScrollDoneRef, clearOlderIntent, abortOlderRequest, releaseFollow, scrollToIndex, holdProgrammaticScroll, recordProgrammaticWrite, nextFrame, recordLocateTarget, sessionIdForLocate]);
+  }, [virtualizer, readSeekStructure, controller, agentId, isFollowingBottom, landAtEnd, initialScrollDoneRef, clearOlderIntent, abortOlderRequest, releaseFollow, captureProseAnchor, scrollToIndex, holdProgrammaticScroll, recordProgrammaticWrite, nextFrame, recordLocateTarget, sessionIdForLocate]);
   const locateFloorBlock = useCallback(
     (blockId: string) => { void locate({ kind: 'block', blockId }); },
     [locate],
@@ -6106,6 +6108,7 @@ export const Transcript = memo(function Transcript({
         } finally {
           releaseRestoreHold();
         }
+        captureProseAnchor();
       },
       beginRestore: () => {
         navRestorePendingRef.current = true;
@@ -6152,7 +6155,7 @@ export const Transcript = memo(function Transcript({
     const failure = t('locate.failedLoad');
     setReadingRestoreFailed(failure);
     throw new Error(failure);
-  }, [nextFrame, resolveAnchorRow, state.transcriptResetVersion, t, virtualizer, readSeekStructure, controller, agentId, landAtEnd, initialScrollDoneRef, clearOlderIntent, abortOlderRequest, releaseFollow, holdProgrammaticScroll, syncContentHeight, scrollToOffset, scrollOps]);
+  }, [nextFrame, resolveAnchorRow, state.transcriptResetVersion, t, virtualizer, readSeekStructure, controller, agentId, landAtEnd, initialScrollDoneRef, clearOlderIntent, abortOlderRequest, releaseFollow, captureProseAnchor, holdProgrammaticScroll, syncContentHeight, scrollToOffset, scrollOps]);
   const reading = useNavSnapshotAdapter<TimelineReadingSnapshot>(readingKey, {
     // Reading a place back only makes sense once this transcript has rows: a
     // not-yet-loaded timeline would page history for an anchor it cannot see.
@@ -6513,6 +6516,25 @@ export const Transcript = memo(function Transcript({
     emptyAutoLoadDoneKey,
     requestOlderAtReadingAnchor,
   ]);
+
+  const floorRailVirtualizer = useMemo(
+    () => new Proxy(virtualizer, {
+      get(target, prop, receiver) {
+        if (prop === 'scrollToIndex') {
+          return (
+            index: number,
+            options?: { align?: 'start' | 'center' | 'end' | 'auto'; behavior?: ScrollBehavior },
+          ) => {
+            releaseFollow();
+            scrollToIndex(index, options);
+          };
+        }
+        const value: unknown = Reflect.get(target, prop, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    }),
+    [virtualizer, releaseFollow, scrollToIndex],
+  );
 
   const pendingThreadMessageIds = useMemo(() => {
     const ids: string[] = [];
@@ -6937,7 +6959,7 @@ export const Transcript = memo(function Transcript({
           nodeIndexes={nodeIndexes}
           resolveBlockLocation={resolveFloorBlockLocation}
           scrollRef={scrollRef}
-          virtualizer={virtualizer}
+          virtualizer={floorRailVirtualizer}
           onLocateBlock={locateFloorBlock}
         />
       ) : null}

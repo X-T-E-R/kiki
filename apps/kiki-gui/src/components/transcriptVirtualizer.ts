@@ -285,9 +285,24 @@ export function installTranscriptAnchoring(
       markTranscriptScrolling(scroll);
       if (nav.programmatic) {
         // Keep the existing prose anchor synced when a preceding row resized
-        // programmatically in the same batch; never discard a live anchor.
+        // programmatically in the same batch; resample when a programmatic
+        // reading restore, locate, or floor jump landed on a different row.
         if (anchor !== undefined && scroll !== null && scroll.isConnected) {
-          anchor.scrollTop = scroll.scrollTop;
+          const viewportRect = scroll.getBoundingClientRect();
+          const rowRect = anchor.row.isConnected ? anchor.row.getBoundingClientRect() : null;
+          const stillOnAnchoredRow =
+            rowRect !== null &&
+            anchor.prose.isConnected &&
+            rowRect.top <= viewportRect.top + 1 &&
+            rowRect.bottom > viewportRect.top;
+          if (stillOnAnchoredRow) {
+            anchor.scrollTop = scroll.scrollTop;
+            return;
+          }
+        }
+        if (!stick.isFollowing()) {
+          captureProseAnchor();
+          scheduleFallbackAnchorCapture();
         }
         return;
       }

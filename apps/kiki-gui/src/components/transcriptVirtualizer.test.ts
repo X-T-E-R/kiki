@@ -3,6 +3,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Virtualizer, type VirtualItem } from '@tanstack/react-virtual';
 
+import { attachTimelineViewport } from './timeline/timelineViewport';
 import {
   installTranscriptAnchoring,
   measureTranscriptRow,
@@ -84,7 +85,7 @@ describe('stick-to-bottom + shouldAdjustScrollPositionOnItemSizeChange integrati
     for (let i = 0; i < 4; i += 1) {
       instance.itemSizeCache.set(`k${i}`, 300);
       const row = document.createElement('div');
-      row.dataset.transcriptVirtualItem = '';
+      row.dataset['transcriptVirtualItem'] = '';
       row.dataset['index'] = String(i);
       row.dataset['rowKey'] = `k${i}`;
       scroll.append(row);
@@ -456,6 +457,94 @@ describe('hydrated row measurement', () => {
       expect(resize).not.toHaveBeenCalled();
     } finally {
       document.documentElement.style.zoom = previousZoom;
+      scroll.remove();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('resamples TA-F01 prose anchor after a programmatic reading restore lands on a new row', () => {
+    const scroll = document.createElement('div');
+    const rowA = document.createElement('div');
+    rowA.dataset['index'] = '0';
+    rowA.innerHTML = '<div class="kiki-md"><p>Earlier reply</p></div>';
+    const rowB = document.createElement('div');
+    rowB.dataset['index'] = '1';
+    rowB.innerHTML = '<div class="kiki-md"><p>Restored target paragraph</p></div>';
+    scroll.append(rowA, rowB);
+    document.body.append(scroll);
+
+    let scrollTop = 0;
+    const scrollHeight = 5000;
+    Object.defineProperties(scroll, {
+      clientHeight: { value: 500, configurable: true },
+      scrollHeight: { get: () => scrollHeight, configurable: true },
+      scrollTop: {
+        get: () => scrollTop,
+        set: (value: number) => {
+          scrollTop = Math.max(0, Math.min(value, scrollHeight - 500));
+        },
+        configurable: true,
+      },
+    });
+    const rect = (top: number, height: number) => ({
+      x: 0, y: top, top, bottom: top + height, left: 0, right: 760, width: 760, height, toJSON: () => ({}),
+    });
+    let rowBInset = 120;
+    vi.spyOn(scroll, 'getBoundingClientRect').mockImplementation(() => rect(0, 500));
+    vi.spyOn(rowA, 'getBoundingClientRect').mockImplementation(() => rect(0 - scrollTop, 1000));
+    vi.spyOn(rowA.querySelector('p')!, 'getBoundingClientRect').mockImplementation(() => rect(80 - scrollTop, 40));
+    vi.spyOn(rowB, 'getBoundingClientRect').mockImplementation(() => rect(1000 - scrollTop, 1600));
+    vi.spyOn(rowB.querySelector('p')!, 'getBoundingClientRect').mockImplementation(() => rect(1000 + rowBInset - scrollTop, 40));
+
+    let following = false;
+    const stick = {
+      isFollowing: () => following,
+      stop: () => { following = false; },
+      landAtEnd: () => { following = true; },
+    };
+    let handle: ReturnType<typeof installTranscriptAnchoring> | null = null;
+    const instance = new Virtualizer<HTMLDivElement, HTMLDivElement>({
+      count: 2,
+      getScrollElement: () => scroll,
+      estimateSize: (index) => (index === 0 ? 1000 : 1600),
+      getItemKey: (index) => (index === 0 ? 'row-a' : 'row-b'),
+      scrollToFn: () => {},
+      observeElementRect: () => {},
+      observeElementOffset: () => {},
+      onChange: () => { handle?.compensateProseAnchor(); },
+    });
+    instance.scrollElement = scroll;
+    instance._willUpdate();
+    instance.getVirtualItems();
+    instance.elementsCache.set('row-a', rowA);
+    instance.elementsCache.set('row-b', rowB);
+    instance.itemSizeCache.set('row-a', 1000);
+    instance.itemSizeCache.set('row-b', 1600);
+    instance.scrollOffset = scrollTop;
+
+    const viewport = attachTimelineViewport(scroll);
+    handle = installTranscriptAnchoring(instance, stick, { viewport });
+
+    try {
+      // Programmatic reading restore lands mid-way inside row-b with ZERO manual scroll.
+      const release = viewport.holdProgrammaticScroll();
+      scroll.scrollTop = 1050;
+      viewport.recordProgrammaticWrite();
+      instance.scrollOffset = scroll.scrollTop;
+      scroll.dispatchEvent(new Event('scroll'));
+      release();
+
+      const beforeTop = rowB.querySelector('p')!.getBoundingClientRect().top;
+      // Late-loading image grows +160px above the visible paragraph inside row-b.
+      rowBInset = 280;
+      instance.resizeItem(1, 1760);
+
+      const afterTop = rowB.querySelector('p')!.getBoundingClientRect().top;
+      expect(scrollTop).toBe(1210);
+      expect(Math.abs(afterTop - beforeTop)).toBeLessThanOrEqual(1);
+    } finally {
+      handle.dispose();
+      viewport.dispose();
       scroll.remove();
       vi.restoreAllMocks();
     }

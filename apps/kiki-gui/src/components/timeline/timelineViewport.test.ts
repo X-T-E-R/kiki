@@ -210,8 +210,10 @@ describe('attachTimelineViewport single DOM input bus', () => {
   it('ignores horizontal wheel, zoom wheel, editable/consumed keys, and nested scrollers', () => {
     const t = makeScroller({ scrollHeight: 2000, clientHeight: 600, scrollTop: 1400 });
 
-    // Horizontal wheel & pinch-zoom wheel.
+    // Horizontal wheel, Shift+wheel, horizontal-dominant swipe, & pinch-zoom wheel.
     t.scroll.dispatchEvent(new WheelEvent('wheel', { deltaX: 120, deltaY: 0, bubbles: true }));
+    t.scroll.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, shiftKey: true, bubbles: true }));
+    t.scroll.dispatchEvent(new WheelEvent('wheel', { deltaX: 80, deltaY: -10, bubbles: true }));
     t.scroll.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, ctrlKey: true, bubbles: true }));
     t.scroll.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, metaKey: true, bubbles: true }));
     expect(t.events).toEqual([]);
