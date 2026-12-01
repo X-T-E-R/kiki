@@ -644,7 +644,7 @@ export function SettingsPage({ onToggleSidebar }: { onToggleSidebar: () => void 
             <div ref={scrollRef} data-settings-scroll className="relative min-h-0 flex-1 overflow-y-auto px-4 pb-[var(--settings-scroll-pb)] pt-[var(--settings-scroll-pt)] [--settings-scroll-pb:4rem] [--settings-scroll-pt:1.5rem] has-[[data-detail-split=open]]:[--settings-scroll-pb:0px] lg:px-10 lg:[--settings-scroll-pt:2rem]">
               {/* An open in-page detail (overlays/DetailSplit) takes a wider
                   column: rail + editor need the room a reading column does not. */}
-              <div className="mx-auto max-w-[720px] transition-[max-width] duration-[var(--kiki-motion-base)] ease-[var(--kiki-ease-out)] has-[[data-detail-split=open]]:max-w-[1180px]">
+              <div className="mx-auto max-w-[max(720px,var(--kiki-chat-content-width,760px))] transition-[max-width] duration-[var(--kiki-motion-base)] ease-[var(--kiki-ease-out)] has-[[data-detail-split=open]]:max-w-[max(1180px,var(--kiki-chat-content-width,760px))]">
                 <SpaceBand />
                 {hiddenInRemoteSpace ? null : (
                   <SectionIntro section={active} workspaceName={workspaceScopeName} remoteAddress={remoteAddress} dirty={dirty} hidePurpose={activePluginId !== null || isSessionsImport} />
