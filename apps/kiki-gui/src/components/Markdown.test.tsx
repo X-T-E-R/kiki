@@ -176,7 +176,7 @@ describe('Markdown link menus', () => {
       expect(writeText).toHaveBeenLastCalledWith(path);
     }
     await act(async () => { link.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
-    expect(document.querySelector('[data-preview-tab]').dataset.previewTab).toBe(path);
+    expect(document.querySelector<HTMLElement>('[data-preview-tab]')?.dataset['previewTab']).toBe(path);
   });
 
   it('keeps FilePathLink preview and copy but hides local openers in SSH scope', async () => {
@@ -1009,7 +1009,7 @@ describe('mobile reading & containment', () => {
       unwrapDomAnnotationMarks(subBody);
       expect(document.activeElement).toBe(document.body);
       expect(syncDomAnnotationMarks(subRoot, [{ id: 'ann-sub', quote: 'sharedVal', comment: null }])).toBe(true);
-      expect(document.activeElement.dataset.annotationRef).toBe('ann-sub');
+      expect((document.activeElement as HTMLElement | null)?.dataset['annotationRef']).toBe('ann-sub');
     } finally {
       unregisterMain();
       unregisterSub();
@@ -1077,7 +1077,7 @@ describe('Markdown URL vs local path routing and user variant', () => {
     for (const href of externalHrefs) {
       const a = anchors.find((el) => el.getAttribute('href') === href);
       expect(a, `missing anchor for ${href}`).toBeDefined();
-      expect(a.dataset.fileLink).toBeNull();
+      expect(a!.dataset['fileLink']).toBeUndefined();
       await act(async () => { a!.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); });
     }
     expect(openFile).not.toHaveBeenCalled();
@@ -1103,7 +1103,7 @@ describe('Markdown URL vs local path routing and user variant', () => {
     const links = [...probe.container.querySelectorAll('a')];
     expect(links.map((a) => a.getAttribute('href'))).toEqual(['/p/conn-1/s/session_abc', '/h/home-1/usage', '/spaces']);
     for (const link of links) {
-      expect(link.dataset.fileLink).toBeNull();
+      expect(link.dataset['fileLink']).toBeUndefined();
       await act(async () => { link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); });
     }
     expect(openFile).not.toHaveBeenCalled();

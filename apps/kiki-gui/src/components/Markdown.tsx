@@ -355,9 +355,9 @@ function parsesAsUrl(url: string): boolean {
 const MAX_AUTOLINK_PREFIX_SCAN = 2048;
 const MAX_AUTOLINK_URL_PROBES = 64;
 
-function isSkippableAutolinkTailCode(code: number): boolean {
+function isSkippableAutolinkTailCode(code: number | undefined): boolean {
   // Non-ASCII (e.g. CJK punctuation/prose), whitespace, control chars, or emphasis `*`/`_`.
-  return code <= 0x20 || code >= 0x7f || code === 0x2a || code === 0x5f;
+  return code !== undefined && (code <= 0x20 || code >= 0x7f || code === 0x2a || code === 0x5f);
 }
 
 function lastParseablePrefix(url: string): number {

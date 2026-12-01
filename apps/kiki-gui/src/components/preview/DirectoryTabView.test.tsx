@@ -95,7 +95,7 @@ function Harness({
 
 beforeAll(async () => {
   await Promise.all([LazyPreviewWorkspace.preload(), LazyMediaLightbox.preload()]);
-});
+}, 30_000);
 
 beforeEach(() => {
   (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -242,7 +242,7 @@ describe('DirectoryTabView in PreviewWorkspace', () => {
     });
     await settle();
     const filteredEntries = [...probe.container.querySelectorAll<HTMLElement>('[data-dir-entry]')];
-    expect(filteredEntries.map((el) => el.dataset.dirEntry)).toEqual([
+    expect(filteredEntries.map((el) => el.dataset['dirEntry'])).toEqual([
       '/work/apps/kiki-gui/file-12.ts',
     ]);
 
