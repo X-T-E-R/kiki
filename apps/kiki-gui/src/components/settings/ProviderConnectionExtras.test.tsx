@@ -43,13 +43,12 @@ afterAll(() => {
   vi.unstubAllGlobals();
 });
 
-async function render(): Promise<HTMLDivElement> {
+async function render(queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })): Promise<HTMLDivElement> {
   const container = document.createElement('div');
   document.body.append(container);
   containers.push(container);
   const root = createRoot(container);
   roots.push(root);
-  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   await act(async () => {
     root.render(<QueryClientProvider client={queryClient}><I18nProvider><ProviderConnectionExtras providerId="gw" /></I18nProvider></QueryClientProvider>);
   });
@@ -80,6 +79,33 @@ describe('ProviderConnectionExtras', () => {
     }
     expect(container.querySelector('[data-provider-oauth="keyring"]')?.textContent).toContain('system keyring');
     expect(button(container, 'Save')?.disabled ?? true).toBe(true);
+  });
+
+  it('reads a stored model source into the draft instead of reporting an unsaved change', async () => {
+    // A connection whose model list is pinned arrives with a source the form's
+    // own default does not have. Reading it is not an edit: an editor that
+    // called it one would keep the whole settings page flagged as unsaved from
+    // its first paint, with nothing on screen to save.
+    let arrive!: (entity: typeof ENTITY & { model_source: string }) => void;
+    getProviderEntity.mockReturnValue(new Promise((resolve) => { arrive = resolve; }));
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const container = await render(queryClient);
+    const source = () => container.querySelector('[data-provider-model-source]');
+    expect(source()).toBeNull();
+    await act(async () => { arrive({ ...ENTITY, model_source: 'static' }); });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(source()?.textContent).toContain('Configured only');
+    expect(container.querySelector('[data-settings-draft="provider-extras-gw"]')?.getAttribute('data-dirty')).toBeNull();
+    expect(button(container, 'Save')?.disabled ?? true).toBe(true);
+
+    await pickValue(source()!, 'data-provider-model-source', 'discover');
+    await act(async () => {
+      queryClient.setQueryData(['provider-entity', 'gw'], { ...ENTITY, revision: 'rev-2', model_source: 'static' });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(button(container, 'Save').disabled).toBe(false);
+    await click(button(container, 'Save'));
+    expect(updateProvider).toHaveBeenCalledWith('gw', { base_revision: 'rev-1', model_source: 'discover' });
   });
 
   it('sends only replaced, added and removed names plus the model source', async () => {
