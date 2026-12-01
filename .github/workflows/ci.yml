@@ -319,6 +319,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: pnpm/action-setup@v6
 
@@ -328,7 +330,9 @@ jobs:
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
-      - run: pnpm run lint
+      - env:
+          KIKI_DIFF_BASE: ${{ github.base_ref && format('origin/{0}', github.base_ref) || '' }}
+        run: pnpm run lint
       - run: pnpm run sherif
 
   typecheck:
