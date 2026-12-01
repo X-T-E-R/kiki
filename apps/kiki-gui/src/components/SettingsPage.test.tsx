@@ -537,7 +537,6 @@ describe('SettingsPage panel scopes', () => {
       const general = await renderSettings('/settings/general');
       await flush();
       expect(general.querySelector('#st-card-composer')).not.toBeNull();
-      expect(general.querySelector('#st-card-settings-transfer')).toBeNull();
 
       const appearance = await renderSettings('/settings/appearance');
       await flush();
@@ -838,7 +837,7 @@ describe('SettingsPage memory advisor', () => {
     const container = await renderSettings('/settings/memory?workspace=ws-beta');
     expect(card(container)).not.toBeNull();
     expect(container.querySelector<HTMLInputElement>('#memory-advisor-enabled')!.checked).toBe(true);
-    expect(card(container).querySelector('[data-memory-advisor-status]')?.getAttribute('data-memory-advisor-status')).toBe('unconfigured');
+    expect(card(container).querySelector<HTMLElement>('[data-memory-advisor-status]')?.dataset['memoryAdvisorStatus']).toBe('unconfigured');
     expect(card(container).textContent).toContain('Needs a source');
     expect(card(container).querySelector('[data-memory-advisor-test]')).toBeNull();
     // Engine tuning sits in the card's own 高级 fold.
@@ -1028,8 +1027,8 @@ describe('SettingsPage memory advisor', () => {
     await click(runtime().querySelector('[data-memory-advisor-runtime-read]')!);
     await flush();
     expect(client.getMemoryAdvisorStatus).toHaveBeenLastCalledWith('ses-1', 'main');
-    const result = runtime().querySelector('[data-memory-advisor-runtime-result]')!;
-    expect(result.getAttribute('data-memory-advisor-runtime-result')).toBe('failed');
+    const result = runtime().querySelector<HTMLElement>('[data-memory-advisor-runtime-result]')!;
+    expect(result.dataset['memoryAdvisorRuntimeResult']).toBe('failed');
     expect(result.textContent).toContain('Not working, keyword match in use');
     expect(result.textContent).toContain('The model did not answer in time.');
     expect(result.textContent).toContain('Requests3');
@@ -1042,7 +1041,7 @@ describe('SettingsPage memory advisor', () => {
     await click(runtime().querySelector('[data-memory-advisor-runtime-read]')!);
     await flush();
     expect(client.getMemoryAdvisorStatus).toHaveBeenLastCalledWith('ses-2', 'main');
-    expect(runtime().querySelector('[data-memory-advisor-runtime-result]')?.getAttribute('data-memory-advisor-runtime-result')).toBe('none');
+    expect(runtime().querySelector<HTMLElement>('[data-memory-advisor-runtime-result]')?.dataset['memoryAdvisorRuntimeResult']).toBe('none');
     expect(runtime().textContent).toContain('No running status yet.');
   });
 
@@ -1129,7 +1128,7 @@ describe('SettingsPage batch-3 leaves', () => {
     await click(card.querySelector('[data-conn-edit]')!);
     const urlInput = card.querySelector<HTMLInputElement>('#st-conn-url')!;
     await setInput(urlInput, 'http://127.0.0.1:9090');
-    expect(card.querySelector('[data-settings-draft="connection-endpoint"]')?.getAttribute('data-dirty')).toBe('true');
+    expect(card.querySelector<HTMLElement>('[data-settings-draft="connection-endpoint"]')?.dataset['dirty']).toBe('true');
     await click(card.querySelector('[data-settings-discard="connection-endpoint"]')!);
     expect(card.querySelector('form')).toBeNull();
     expect(card.querySelector('[data-conn-url]')?.textContent).toBe('http://127.0.0.1:8080');
@@ -1382,8 +1381,8 @@ describe('SettingsPage batch-3 leaves', () => {
     expect(developer.querySelector('#st-card-memory-advisor-tuning')).toBeNull();
     // Cron is a read-only readout here, not a form.
     expect(developer.querySelector('#st-card-cron [data-settings-diagnostics]')).not.toBeNull();
-    const diagnosticsScope = developer.querySelector('#st-card-cron [data-settings-panel-scope]');
-    expect(diagnosticsScope?.getAttribute('data-settings-panel-scope')).toBe('readOnly');
+    const diagnosticsScope = developer.querySelector<HTMLElement>('#st-card-cron [data-settings-panel-scope]');
+    expect(diagnosticsScope?.dataset['settingsPanelScope']).toBe('readOnly');
     expect(diagnosticsScope?.textContent).toBe('diagnostic view');
     expect(developer.querySelector('#st-card-cron input, #st-card-cron [role="switch"]')).toBeNull();
 
@@ -1453,7 +1452,7 @@ describe('SettingsPage batch-3 leaves', () => {
     for (const [path, flags] of homes) {
       const page = await renderSettings(path);
       await flush();
-      const rows = [...page.querySelectorAll('[data-experimental-row]')].map((row) => row.getAttribute('data-experimental-row'));
+      const rows = [...page.querySelectorAll<HTMLElement>('[data-experimental-row]')].map((row) => row.dataset['experimentalRow']);
       expect(rows, path).toEqual(flags);
       for (const row of page.querySelectorAll('[data-experimental-row]')) {
         expect(row.querySelector('[data-experimental-tag]')?.textContent).toBe('Experimental');
@@ -1796,7 +1795,7 @@ describe('SettingsPage search ownership', () => {
     expect(permissions.querySelector('#st-card-permission-defaults')).not.toBeNull();
     expect(sessions.querySelector('#st-card-archived')).not.toBeNull();
     expect(labs.querySelector('#st-card-labs')).not.toBeNull();
-    const dir = dirname(fileURLToPath(import.meta.url));
+    const dir = import.meta.dirname;
     const rendered = new Set(
       readdirSync(dir, { recursive: true })
         .map((name) => String(name).replaceAll('\\', '/'))
@@ -1879,7 +1878,7 @@ describe('SettingsPage search locating', () => {
     // a same-page hit must be started from: the hit locates the mounted card
     // instead of navigating.
     const container = await renderSettings('/settings/agents?tab=dispatch', { guarded: true });
-    const visitKey = container.querySelector('[data-test-location]')?.getAttribute('data-test-location-key');
+    const visitKey = container.querySelector<HTMLElement>('[data-test-location]')?.dataset['testLocationKey'];
     const scrollIntoView = vi.spyOn(Element.prototype, 'scrollIntoView');
     try {
       for (let hit = 1; hit <= 2; hit++) {
@@ -1889,7 +1888,7 @@ describe('SettingsPage search locating', () => {
         await flush();
         expect(scrollIntoView).toHaveBeenCalledTimes(hit);
         expect(container.querySelector('#st-card-subagent-default-target')?.className).toContain('settings-card-flash');
-        expect(container.querySelector('[data-test-location]')?.getAttribute('data-test-location-key')).toBe(visitKey);
+        expect(container.querySelector<HTMLElement>('[data-test-location]')?.dataset['testLocationKey']).toBe(visitKey);
       }
     } finally {
       scrollIntoView.mockRestore();
@@ -1903,7 +1902,7 @@ describe('SettingsPage search locating', () => {
     try {
       expect(container.querySelector('#st-card-catalog-refresh')).toBeNull();
       for (let hit = 1; hit <= 2; hit++) {
-        const visitKey = container.querySelector('[data-test-location]')?.getAttribute('data-test-location-key');
+        const visitKey = container.querySelector<HTMLElement>('[data-test-location]')?.dataset['testLocationKey'];
         const search = container.querySelector<HTMLInputElement>('[data-settings-search]')!;
         await setInput(search, 'catalog refresh');
         await click(search.parentElement!.querySelector('[role="option"]')!);
@@ -1916,7 +1915,7 @@ describe('SettingsPage search locating', () => {
         expect(card?.className).toContain('settings-card-flash');
         expect(scrollIntoView).toHaveBeenCalledTimes(hit);
         expect(scrollIntoView.mock.instances[hit - 1]).toBe(card);
-        if (hit === 2) expect(container.querySelector('[data-test-location]')?.getAttribute('data-test-location-key')).toBe(visitKey);
+        if (hit === 2) expect(container.querySelector<HTMLElement>('[data-test-location]')?.dataset['testLocationKey']).toBe(visitKey);
       }
     } finally {
       scrollIntoView.mockRestore();
@@ -2025,10 +2024,10 @@ describe('SettingsPage search locating', () => {
     try {
       const container = await renderSettings('/settings/agents#st-card-exp-agents', { guarded: true });
       expect(container.querySelector('#st-card-exp-agents')).toBeNull();
-      const visitKey = container.querySelector('[data-test-location]')?.getAttribute('data-test-location-key');
+      const visitKey = container.querySelector<HTMLElement>('[data-test-location]')?.dataset['testLocationKey'];
       await click(container.querySelector('[data-settings-nav-leaf="agents"]')!);
       expect(container.querySelector('[data-test-location]')?.textContent).toBe('/settings/agents');
-      expect(container.querySelector('[data-test-location]')?.getAttribute('data-test-location-key')).not.toBe(visitKey);
+      expect(container.querySelector<HTMLElement>('[data-test-location]')?.dataset['testLocationKey']).not.toBe(visitKey);
       gate.resolve({ experimental_flags: { 'agent-profile-routes': false } });
       await flush();
       await flush();
@@ -2170,10 +2169,10 @@ describe('SettingsPage search locating', () => {
       try {
         await click(copy);
         expect(copySpy).toHaveBeenCalledWith('boom in settings pane');
-        expect(copy.getAttribute('data-copied')).toBeNull();
+        expect(copy.dataset['copied']).toBeUndefined();
         expect(container.querySelector('[data-settings-pane-copy-error]')?.textContent).toContain('clipboard denied');
         await click(copy);
-        expect(copy.getAttribute('data-copied')).toBe('true');
+        expect(copy.dataset['copied']).toBe('true');
         expect(container.querySelector('[data-settings-pane-copy-error]')).toBeNull();
       } finally { copySpy.mockRestore(); }
 
@@ -2279,27 +2278,27 @@ describe('SettingsPage narrow list → section', () => {
     const header = container.querySelector('header [data-settings-search]') as HTMLInputElement;
     expect(header).not.toBeNull();
     expect(container.querySelector('h1')?.className).toContain('max-lg:hidden');
-    await setInput(header, 'settings transfer');
+    await setInput(header, 'send shortcut');
     await click(header.parentElement!.querySelector('[role="option"]')!);
     for (let attempt = 0; attempt < 3; attempt++) await flush();
-    expect(container.querySelector('[data-test-location]')?.textContent).toBe('/settings/general#st-card-settings-transfer');
+    expect(container.querySelector('[data-test-location]')?.textContent).toBe('/settings/general#st-card-composer');
     expect(container.querySelector('[data-settings-header-search]')).toBeNull();
   });
 
   it('opens a search hit from the list on its own section, and a card link on bare /settings is not the list', async () => {
     const container = await renderSettings('/settings', { guarded: true });
     const search = container.querySelector<HTMLInputElement>('[data-settings-index] [data-settings-search]')!;
-    await setInput(search, 'settings transfer');
+    await setInput(search, 'send shortcut');
     const option = Array.from(search.parentElement?.querySelectorAll<HTMLButtonElement>('[role="option"]') ?? [])
       .find((candidate) => candidate.textContent?.includes('General'));
     await click(option!);
     for (let attempt = 0; attempt < 3; attempt++) await flush();
-    expect(container.querySelector('[data-test-location]')?.textContent).toBe('/settings/general#st-card-settings-transfer');
+    expect(container.querySelector('[data-test-location]')?.textContent).toBe('/settings/general#st-card-composer');
     expect(container.querySelector('[data-settings-index]')).toBeNull();
 
-    const linked = await renderSettings('/settings#st-card-settings-transfer');
+    const linked = await renderSettings('/settings#st-card-composer');
     expect(linked.querySelector('[data-settings-index]')).toBeNull();
-    expect(linked.querySelector('#st-card-settings-transfer')).not.toBeNull();
+    expect(linked.querySelector('#st-card-composer')).not.toBeNull();
   });
 });
 

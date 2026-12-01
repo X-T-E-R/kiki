@@ -3,7 +3,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { MemoryRouter, useLocation } from 'react-router-dom';
+import { MemoryRouter } from 'react-router-dom';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type {
@@ -20,8 +20,7 @@ import { HostProvider, type HostAdapter } from '../../../host';
 import { I18nProvider } from '../../../i18n';
 import * as clipboard from '../../../lib/clipboard';
 import { KikiClient } from '../../../lib/client';
-import { buildColabCommand, endpointCliArg, portableSpacesApi, type PortableSpacesApi } from '../../../lib/portableSpaces';
-import { SettingsTransferCard } from '../settingsTransfer/SettingsTransferCard';
+import { buildRemoteApplyCommand, endpointCliArg, portableSpacesApi, type PortableSpacesApi } from '../../../lib/portableSpaces';
 import { PortableSpacesCard } from './PortableSpacesCard';
 
 const DEVICE_KEY = 'age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p';
@@ -387,28 +386,36 @@ describe('PortableSpaces REST client', () => {
     await httpClient.dispose();
   });
 
-  it('generates Colab commands with --override, zero --yes, secret comment on single & stacked, and git subpath #HEAD', () => {
+  it('generates remote setup commands without --override by default, warns on local paths, and supports explicit override opt-in', () => {
     expect(endpointCliArg({ kind: 'git', repo: 'https://github.com/example/dots.git', subpath: 'spaces/work' }))
       .toBe('https://github.com/example/dots.git#HEAD//spaces/work');
 
-    const single = buildColabCommand({ source: SOURCE_AGE_A.endpoint });
-    expect(single.split('\n')).toHaveLength(5);
-    expect(single).toContain('# Set KIKI_AGE_PASSPHRASE (or KIKI_AGE_KEY) in Colab Secrets if encrypted');
-    expect(single).toContain('curl -fsSL https://raw.githubusercontent.com/X-T-E-R/kiki/kiki/scripts/install.sh | sh -s --');
-    expect(single).toContain('--channel beta \\');
-    expect(single).toContain("--apply '/backups/workstation-a.kiki.age'");
-    expect(single).toContain('--override');
-    expect(single).not.toContain('--yes');
-    expect(single).not.toContain('passphrase=');
+    const remoteOnly = buildRemoteApplyCommand({ source: SOURCE_GIT.endpoint });
+    expect(remoteOnly).toContain('# Set KIKI_AGE_PASSPHRASE (or KIKI_AGE_KEY) in the target environment (e.g. Colab Secrets) if encrypted');
+    expect(remoteOnly).not.toContain('local paths');
+    expect(remoteOnly).toContain('curl -fsSL https://raw.githubusercontent.com/X-T-E-R/kiki/kiki/scripts/install.sh | sh -s -- \\');
+    expect(remoteOnly).toContain('--channel beta \\');
+    expect(remoteOnly).toContain("--apply 'https://github.com/example/kiki-dotfiles.git#main'");
+    expect(remoteOnly).not.toContain('--override');
+    expect(remoteOnly).not.toContain('--yes');
+    expect(remoteOnly).not.toContain('passphrase=');
 
-    const stacked = buildColabCommand({ source: SOURCE_GIT.endpoint, overlay: SOURCE_AGE_B.endpoint });
-    expect(stacked.split('\n')).toHaveLength(6);
-    expect(stacked).toContain('# Set KIKI_AGE_PASSPHRASE (or KIKI_AGE_KEY) in Colab Secrets if encrypted');
-    expect(stacked).toContain('--channel beta \\');
-    expect(stacked).toContain("--apply 'https://github.com/example/kiki-dotfiles.git#main'");
-    expect(stacked).toContain("--apply '/backups/colab-overlay.kiki.age'");
-    expect(stacked).toContain('--override');
-    expect(stacked).not.toContain('--yes');
+    const localSingle = buildRemoteApplyCommand({ source: SOURCE_AGE_A.endpoint });
+    expect(localSingle).toContain('local paths must be copied to the target machine or published to a URL/Git repo first');
+    expect(localSingle).toContain("--apply '/backups/workstation-a.kiki.age'");
+    expect(localSingle).not.toContain('--override');
+
+    const stackedWithOverride = buildRemoteApplyCommand({
+      source: SOURCE_GIT.endpoint,
+      overlay: SOURCE_AGE_B.endpoint,
+      override: true,
+    });
+    expect(stackedWithOverride).toContain('local paths must be copied to the target machine or published to a URL/Git repo first');
+    expect(stackedWithOverride).toContain('--channel beta \\');
+    expect(stackedWithOverride).toContain("--apply 'https://github.com/example/kiki-dotfiles.git#main' \\");
+    expect(stackedWithOverride).toContain("--apply '/backups/colab-overlay.kiki.age' \\");
+    expect(stackedWithOverride).toContain('--override');
+    expect(stackedWithOverride).not.toContain('--yes');
   });
 });
 
@@ -431,7 +438,6 @@ describe('PortableSpacesCard & workflows', () => {
     apiMocks.listSources.mockResolvedValueOnce({ deviceRecipient: DEVICE_KEY, knownRecipients: [], items: [], orderRevision: '1' });
     await renderNode(<PortableSpacesCard client={fakeClient} spaces={SPACES} mainPath="/home/me/.kiki" />);
     expect(document.querySelector('[data-portable-empty]')?.textContent).toContain('.kiki.age');
-    expect(document.querySelector('[data-settings-transfer-notices]')).toBeNull();
   });
 
   it('exports a passphrase-protected .kiki.age bundle with recent:5 sessions', async () => {
@@ -569,8 +575,8 @@ describe('PortableSpacesCard & workflows', () => {
     );
     expect(document.querySelector('[data-portable-diff-blocked="mcp:blocked"]')?.textContent).toBe('Local path differs on target');
     expect(document.querySelector('[data-portable-unchanged-toggle]')?.textContent).toContain('4 unchanged');
-    expect(document.querySelector('[data-portable-diff-row="config:default_model"] [data-portable-diff-direction]')?.getAttribute('data-portable-diff-direction')).toBe('conflict');
-    expect(document.querySelector('[data-portable-diff-row="agents:local-only"] [data-portable-diff-direction]')?.getAttribute('data-portable-diff-direction')).toBe('to_left');
+    expect(document.querySelector<HTMLElement>('[data-portable-diff-row="config:default_model"] [data-portable-diff-direction]')?.dataset['portableDiffDirection']).toBe('conflict');
+    expect(document.querySelector<HTMLElement>('[data-portable-diff-row="agents:local-only"] [data-portable-diff-direction]')?.dataset['portableDiffDirection']).toBe('to_left');
 
     // Resolve conflict inline to keep right side.
     await click('[data-portable-conflict-resolve="config:default_model"] [data-portable-conflict-side="right"]');
@@ -613,17 +619,23 @@ describe('PortableSpacesCard & workflows', () => {
     );
   });
 
-  it('renders Colab & keys tab, copies Colab command, and rekeys an archive', async () => {
+  it('renders Another machine tab with local-path warning, opt-in --override, copy command, and archive rekey', async () => {
     await renderNode(<PortableSpacesCard client={fakeClient} spaces={SPACES} mainPath="/home/me/.kiki" />);
     await click('[data-detail-trigger="src-age-a"]');
     await click('[data-portable-tab="colab"]');
 
     expect(document.querySelector('[data-portable-device-recipient]')?.textContent).toBe(DEVICE_KEY);
+    expect(document.querySelector('[data-portable-local-path-warning]')).not.toBeNull();
     const command = document.querySelector('[data-portable-colab-command]')?.textContent ?? '';
     expect(command).toContain('curl -fsSL https://raw.githubusercontent.com/X-T-E-R/kiki/kiki/scripts/install.sh | sh -s --');
     expect(command).toContain('--channel beta \\');
+    expect(command).not.toContain('--override');
     await click('[data-portable-copy-colab]');
     expect(clipboard.copyTextToClipboard).toHaveBeenCalledWith(command);
+
+    await click('[data-portable-command-override]');
+    const overrideCommand = document.querySelector('[data-portable-colab-command]')?.textContent ?? '';
+    expect(overrideCommand).toContain('--override');
 
     await click('[data-portable-rekey-mode="passphrase"]');
     await type('[data-portable-rekey-passphrase]', 'new-secret-pass');
@@ -798,19 +810,5 @@ describe('PortableSpacesCard & workflows', () => {
       { force: false, createBackup: true },
       { view: 'center-v1' },
     );
-  });
-});
-
-describe('SettingsTransferCard navigation replacement', () => {
-  function LocationEcho() {
-    const location = useLocation();
-    return <output data-location>{location.pathname}{location.hash}</output>;
-  }
-
-  it('preserves #st-card-settings-transfer and navigates directly to /settings/subscriptions#st-card-portable-spaces', async () => {
-    await renderNode(<><SettingsTransferCard /><LocationEcho /></>, ['/settings/general']);
-    expect(document.querySelector('#st-card-settings-transfer')).not.toBeNull();
-    await click('[data-settings-transfer-open]');
-    expect(document.querySelector('[data-location]')?.textContent).toBe('/settings/subscriptions#st-card-portable-spaces');
   });
 });

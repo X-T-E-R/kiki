@@ -141,7 +141,7 @@ function resolveRecipeTargetEntityId(
   for (const id of candidates) {
     const ownerId = ctx.entityIdByMemberUnitId.get(id) ?? (ctx.entityById.has(id) ? id : undefined);
     if (ownerId !== undefined) {
-      return { toId: ownerId, liveSatisfied: ctx.targetUnits.has(id) || ctx.targetUnits.has(ownerId) };
+      return { toId: ownerId, liveSatisfied: ctx.targetUnits.has(id) };
     }
   }
 
@@ -150,7 +150,7 @@ function resolveRecipeTargetEntityId(
     if (byManifest !== undefined) {
       return {
         toId: byManifest.entityId,
-        liveSatisfied: ctx.targetUnits.has(byManifest.unitId) || ctx.targetUnits.has(byManifest.entityId),
+        liveSatisfied: ctx.targetUnits.has(byManifest.unitId),
       };
     }
   }
@@ -261,8 +261,90 @@ function addEdge(
   edges: PortableSpaceDependencyEdge[],
   edge: PortableSpaceDependencyEdge,
 ): void {
-  const existing = edges.find((entry) => entry.toId === edge.toId && entry.kind === edge.kind && entry.via === edge.via);
-  if (existing === undefined) edges.push(edge);
+  const index = edges.findIndex((entry) => entry.toId === edge.toId && entry.kind === edge.kind && entry.via === edge.via);
+  if (index === -1) {
+    edges.push(edge);
+  } else if (edges[index]!.liveSatisfied && !edge.liveSatisfied) {
+    edges[index] = { ...edges[index]!, liveSatisfied: false };
+  }
+}
+
+function buildRecipeManifestIndex(
+  entities: readonly SelectableEntity[],
+  units: Units,
+): Map<string, { readonly entityId: string; readonly unitId: string }> {
+  const recipeEntryByManifestId = new Map<string, { readonly entityId: string; readonly unitId: string }>();
+  for (const entity of entities) {
+    if (entity.domain !== 'recipes') continue;
+    for (const memberId of entity.memberUnitIds) {
+      const memberUnit = units.get(memberId);
+      if (memberUnit === undefined || !Buffer.isBuffer(memberUnit.value) || !memberUnit.path.endsWith('.toml')) continue;
+      try {
+        const parsed = recipeManifestSchema.safeParse(parseToml(memberUnit.value));
+        if (parsed.success && !recipeEntryByManifestId.has(parsed.data.id)) {
+          recipeEntryByManifestId.set(parsed.data.id, { entityId: entity.id, unitId: memberId });
+        }
+      } catch {
+      }
+    }
+  }
+  return recipeEntryByManifestId;
+}
+
+/** Collects all recipe unit IDs (including sibling package members) referenced by surviving units. */
+export function collectRequiredRecipeUnitIds(
+  allUnits: Units,
+  survivingIds: ReadonlySet<string>,
+): Set<string> {
+  const { entities, entityIdByMemberUnitId } = groupUnitsIntoSelectableEntities(allUnits);
+  const entityById = new Map<string, SelectableEntity>(entities.map((entity) => [entity.id, entity]));
+  const recipeEntryByManifestId = buildRecipeManifestIndex(entities, allUnits);
+  const recipeCtx: RecipeResolutionContext = {
+    entityById,
+    entityIdByMemberUnitId,
+    recipeEntryByManifestId,
+    targetUnits: allUnits,
+  };
+  const required = new Set<string>();
+  const markRecipeRef = (ref: string, baseDir?: string) => {
+    const resolved = resolveRecipeTargetEntityId(ref, recipeCtx, baseDir);
+    if (resolved.toId === undefined) return;
+    const entity = entityById.get(resolved.toId);
+    if (entity !== undefined) {
+      for (const memberId of entity.memberUnitIds) required.add(memberId);
+    } else {
+      required.add(resolved.toId);
+    }
+  };
+
+  for (const unitId of survivingIds) {
+    const unit = allUnits.get(unitId);
+    if (unit === undefined) continue;
+    if (unit.domain === 'config' && unit.key[0] === 'models') {
+      const ref = extractRecipeRef(object(unit.value)['recipe']);
+      if (ref !== undefined) markRecipeRef(ref);
+    } else if (unit.domain === 'agents' && Buffer.isBuffer(unit.value)) {
+      try {
+        const parsed = parseAgentFileText({
+          path: unit.path,
+          source: 'user',
+          text: unit.value.toString('utf8'),
+        });
+        const ref = extractRecipeRef(parsed.recipe);
+        if (ref !== undefined) markRecipeRef(ref);
+      } catch {
+      }
+    } else if (unit.domain === 'recipes' && Buffer.isBuffer(unit.value) && unit.path.endsWith('.toml')) {
+      try {
+        const parsed = recipeManifestSchema.safeParse(parseToml(unit.value));
+        if (parsed.success && parsed.data.extends !== undefined && !/^https?:\/\//i.test(parsed.data.extends.source)) {
+          markRecipeRef(parsed.data.extends.source, posixPath.dirname(unit.path));
+        }
+      } catch {
+      }
+    }
+  }
+  return required;
 }
 
 function collectAgentProfileSlots(
@@ -499,21 +581,7 @@ export function buildSubscriptionDependencyGraph(
     }
   }
 
-  const recipeEntryByManifestId = new Map<string, { readonly entityId: string; readonly unitId: string }>();
-  for (const entity of entities) {
-    if (entity.domain !== 'recipes') continue;
-    for (const memberId of entity.memberUnitIds) {
-      const memberUnit = packUnits.get(memberId);
-      if (memberUnit === undefined || !Buffer.isBuffer(memberUnit.value) || !memberUnit.path.endsWith('.toml')) continue;
-      try {
-        const parsed = recipeManifestSchema.safeParse(parseToml(memberUnit.value));
-        if (parsed.success && !recipeEntryByManifestId.has(parsed.data.id)) {
-          recipeEntryByManifestId.set(parsed.data.id, { entityId: entity.id, unitId: memberId });
-        }
-      } catch {
-      }
-    }
-  }
+  const recipeEntryByManifestId = buildRecipeManifestIndex(entities, packUnits);
   const recipeCtx: RecipeResolutionContext = {
     entityById,
     entityIdByMemberUnitId,

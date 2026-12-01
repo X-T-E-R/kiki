@@ -48,7 +48,7 @@ import {
   writeLive,
   type OfficialPluginReconcileError,
 } from './liveSpace';
-import { sameUnit, unitHash, unitHashes, type VerifiedBase } from './mergeEngine';
+import { sameUnit, unitHash, type VerifiedBase } from './mergeEngine';
 import { missing, readBounded, writeFileAtomic } from './spaceFiles';
 import {
   portableNotFound,
@@ -133,7 +133,7 @@ function sha256Hex(payload: string): string {
 }
 
 function normalizeLabel(raw: string | undefined, fallback: string): string {
-  const cleaned = (raw ?? fallback).replace(/[\x00-\x1f\x7f]/gu, '').trim().slice(0, 120);
+  const cleaned = (raw ?? fallback).replaceAll(/[\u0000-\u001F\u007F]/gu, '').trim().slice(0, 120);
   return cleaned.length > 0 ? cleaned : fallback.slice(0, 120);
 }
 
@@ -154,7 +154,7 @@ function buildSafeDiff(incoming: SpaceUnit, current: SpaceUnit | undefined): { r
     if (unit === undefined) return '';
     if (Buffer.isBuffer(unit.value)) {
       const str = unit.value.toString('utf8');
-      if (str.includes('\0') || str.includes('\ufffd')) return undefined;
+      if (str.includes('\0') || str.includes('\uFFFD')) return undefined;
       return str;
     }
     return JSON.stringify(unit.value, null, 2);
@@ -179,6 +179,27 @@ function buildSafeDiff(incoming: SpaceUnit, current: SpaceUnit | undefined): { r
     text: `${header}${body}`.slice(0, PORTABLE_SPACE_DIFF_PREVIEW_MAX_CHARS),
     ...(left.truncated || right.truncated ? { truncated: true } : {}),
   };
+}
+
+function buildEntitySafeDiff(
+  entity: { readonly id: string; readonly anchorUnit: SpaceUnit; readonly memberUnitIds: readonly string[] },
+  packUnits: Units,
+  targetUnits: Units,
+): { readonly text?: string; readonly truncated?: boolean } {
+  const anchorCurrent = targetUnits.get(entity.id);
+  if (!sameUnit(entity.anchorUnit, anchorCurrent)) {
+    return buildSafeDiff(entity.anchorUnit, anchorCurrent);
+  }
+  for (const memberId of entity.memberUnitIds) {
+    if (memberId === entity.id) continue;
+    const incomingMember = packUnits.get(memberId);
+    if (incomingMember === undefined) continue;
+    const currentMember = targetUnits.get(memberId);
+    if (!sameUnit(incomingMember, currentMember)) {
+      return buildSafeDiff(incomingMember, currentMember);
+    }
+  }
+  return {};
 }
 
 /** Coordinates the Subscription Center ledger, preview manifest builder, guarded commits, priority ordering, and reviewed removal. */
@@ -248,7 +269,7 @@ export class SubscriptionCenterCoordinator {
   }
 
   private computeTargetRevision(targetUnits: Units, hashKey: string | undefined): string {
-    const sortedIds = [...targetUnits.keys()].sort();
+    const sortedIds = [...targetUnits.keys()].toSorted();
     const parts: string[] = [];
     for (const id of sortedIds) {
       const unit = targetUnits.get(id)!;
@@ -427,22 +448,31 @@ export class SubscriptionCenterCoordinator {
     const rawItems: PortableSpaceSubscribePreviewItem[] = graph.entities.map((entity) => {
       const meta = graph.metadataByEntityId.get(entity.id)!;
       const selectable = meta.blockedReason === undefined;
-      const currentUnit = input.targetUnits.get(entity.id);
-      const ownerId = winnerIndex.currentOwnerByUnitId.get(entity.id);
+      const anchorOwnerId = winnerIndex.currentOwnerByUnitId.get(entity.id);
+      const ownerId = anchorOwnerId !== undefined && anchorOwnerId !== input.existingSourceId
+        ? anchorOwnerId
+        : entity.memberUnitIds
+            .map((memberId) => winnerIndex.currentOwnerByUnitId.get(memberId))
+            .find((id) => id !== undefined && id !== input.existingSourceId);
       const ownedByOther = ownerId !== undefined && ownerId !== input.existingSourceId;
       const ownerPeer = ownedByOther ? peerById.get(ownerId) : undefined;
+      const allMembersUnchanged = entity.memberUnitIds.every((memberId) => {
+        const incomingMember = input.packUnits.get(memberId);
+        const currentMember = input.targetUnits.get(memberId);
+        return incomingMember !== undefined && currentMember !== undefined && sameUnit(incomingMember, currentMember);
+      });
 
       let status: PortableSpaceSubscribePreviewItem['status'];
       if (!selectable) status = 'blocked';
       else if (ownedByOther) status = 'owned_by_other';
       else if (newScopesSet.has(entity.scope)) status = 'new_scope';
-      else if (currentUnit !== undefined && sameUnit(entity.anchorUnit, currentUnit)) status = 'unchanged';
+      else if (allMembersUnchanged) status = 'unchanged';
       else status = 'will_write';
 
       let safeDiff: string | undefined;
       let safeDiffTruncated: boolean | undefined;
       if (selectable && status !== 'unchanged' && diffBytesRemaining > 0) {
-        const diff = buildSafeDiff(entity.anchorUnit, currentUnit);
+        const diff = buildEntitySafeDiff(entity, input.packUnits, input.targetUnits);
         if (diff.text !== undefined) {
           const byteLen = Buffer.byteLength(diff.text, 'utf8');
           if (byteLen <= diffBytesRemaining) {
@@ -470,7 +500,7 @@ export class SubscriptionCenterCoordinator {
         label: entity.label,
         path: entity.path,
         memberUnitIds: [...entity.memberUnitIds],
-        dependsOnIds: [...new Set([...meta.hardDependsOnIds, ...meta.softDependsOnIds])].sort(),
+        dependsOnIds: [...new Set([...meta.hardDependsOnIds, ...meta.softDependsOnIds])].toSorted(),
         softDependsOnIds: meta.softDependsOnIds,
         referencedByIds: [...(graph.referencedByIds.get(entity.id) ?? [])],
         dependencyEdges: meta.dependencyEdges,
@@ -860,7 +890,7 @@ export class SubscriptionCenterCoordinator {
       this.host.endpoints.home,
       'backups',
       'portable-spaces',
-      `${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}.kiki.tgz`,
+      `${new Date().toISOString().replaceAll(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}.kiki.tgz`,
     );
     const { recipient } = await this.host.endpoints.sync.ensureDeviceKeypair();
     await this.host.endpoints.write(backupPath, liveTree, {
@@ -1073,12 +1103,12 @@ export class SubscriptionCenterCoordinator {
           )
         : plan.nextAppliedExpectedHashes;
 
-      const nextSeenScopes = [...new Set([...(priorEntry?.seenScopes ?? []), ...snapshot.presentScopes])];
+      const nextSeenScopes = new Set([...(priorEntry?.seenScopes ?? []), ...snapshot.presentScopes]);
       ledger.sources[recordId] = {
         enabled: selfState.enabled,
         syncPolicy: input.syncPolicy,
         selection: input.selection,
-        seenScopes: PORTABLE_SUBSCRIPTION_SCOPES.filter((scope) => nextSeenScopes.includes(scope)),
+        seenScopes: PORTABLE_SUBSCRIPTION_SCOPES.filter((scope) => nextSeenScopes.has(scope)),
         revision: randomUUID(),
         needsReconcile: false,
         bindingChoices,
@@ -1086,8 +1116,8 @@ export class SubscriptionCenterCoordinator {
         declaredUnitIds: plan.nextDeclaredUnitIds,
         baseGeneration: nextGeneration,
         pendingTransfers: [],
-        preservedLocalIds: [...new Set([...selfState.preservedLocalIds, ...plan.newlyPreservedLocalIds])].sort(),
-        installedPluginIds: [...installedPluginIdsOut].sort(),
+        preservedLocalIds: [...new Set([...selfState.preservedLocalIds, ...plan.newlyPreservedLocalIds])].toSorted(),
+        installedPluginIds: [...installedPluginIdsOut].toSorted(),
         pendingPluginReviewIds: [],
       };
       this.applyPeerLedgerUpdates(ledger, plan.peerExpectedHashUpdates, plan.pendingTransfersToRecord);
@@ -1245,10 +1275,10 @@ export class SubscriptionCenterCoordinator {
               hashKey,
             )
           : plan.nextAppliedExpectedHashes;
-        const nextSeenScopes = [...new Set([...(entry.seenScopes ?? []), ...snapshot.presentScopes])];
+        const nextSeenScopes = new Set([...(entry.seenScopes ?? []), ...snapshot.presentScopes]);
         ledger.sources[id] = {
           ...entry,
-          seenScopes: PORTABLE_SUBSCRIPTION_SCOPES.filter((scope) => nextSeenScopes.includes(scope)),
+          seenScopes: PORTABLE_SUBSCRIPTION_SCOPES.filter((scope) => nextSeenScopes.has(scope)),
           revision: randomUUID(),
           needsReconcile: false,
           bindingChoices,
@@ -1256,8 +1286,8 @@ export class SubscriptionCenterCoordinator {
           declaredUnitIds: plan.nextDeclaredUnitIds,
           baseGeneration: nextGeneration,
           pendingTransfers: [],
-          preservedLocalIds: [...new Set([...entry.preservedLocalIds, ...plan.newlyPreservedLocalIds])].sort(),
-          installedPluginIds: [...installedPluginIdsOut].sort(),
+          preservedLocalIds: [...new Set([...entry.preservedLocalIds, ...plan.newlyPreservedLocalIds])].toSorted(),
+          installedPluginIds: [...installedPluginIdsOut].toSorted(),
           pendingPluginReviewIds: [],
         };
         this.applyPeerLedgerUpdates(ledger, plan.peerExpectedHashUpdates, plan.pendingTransfersToRecord);
@@ -1453,7 +1483,7 @@ export class SubscriptionCenterCoordinator {
         if (res.errors.length > 0) pluginErrors.push(...res.errors);
       }
 
-      const heldPluginIds = [...heldPluginIdsOut].sort();
+      const heldPluginIds = [...heldPluginIdsOut].toSorted();
       if (!backgroundAutoSync) {
         const nextManagedPlugins = pluginIdsFromUnitIds(plan.nextManagedIds);
         const droppedOwnedPlugins = [...installedPluginIdsOut].filter((pluginId) => !nextManagedPlugins.has(pluginId));
@@ -1497,18 +1527,18 @@ export class SubscriptionCenterCoordinator {
           )
         : plan.nextAppliedExpectedHashes;
       const presentScopes = presentScopesInUnits(packUnits);
-      const nextSeenScopes = [...new Set([...(entry.seenScopes ?? []), ...presentScopes])];
+      const nextSeenScopes = new Set([...(entry.seenScopes ?? []), ...presentScopes]);
       ledger.sources[id] = {
         ...entry,
-        seenScopes: PORTABLE_SUBSCRIPTION_SCOPES.filter((scope) => nextSeenScopes.includes(scope)),
+        seenScopes: PORTABLE_SUBSCRIPTION_SCOPES.filter((scope) => nextSeenScopes.has(scope)),
         revision: randomUUID(),
         needsReconcile: heldPluginIds.length > 0,
         appliedExpectedHashes: nextAppliedExpectedHashes,
         declaredUnitIds: plan.nextDeclaredUnitIds,
         baseGeneration: nextGeneration,
         pendingTransfers: [],
-        preservedLocalIds: [...new Set([...entry.preservedLocalIds, ...plan.newlyPreservedLocalIds])].sort(),
-        installedPluginIds: [...installedPluginIdsOut].sort(),
+        preservedLocalIds: [...new Set([...entry.preservedLocalIds, ...plan.newlyPreservedLocalIds])].toSorted(),
+        installedPluginIds: [...installedPluginIdsOut].toSorted(),
         pendingPluginReviewIds: heldPluginIds,
       };
       this.applyPeerLedgerUpdates(ledger, plan.peerExpectedHashUpdates, plan.pendingTransfersToRecord);
@@ -1732,11 +1762,11 @@ export class SubscriptionCenterCoordinator {
             hashKey,
           )
         : plan.nextAppliedExpectedHashes;
-      const nextSeenScopes = [...new Set([...(entry.seenScopes ?? []), ...snapshot.presentScopes])];
+      const nextSeenScopes = new Set([...(entry.seenScopes ?? []), ...snapshot.presentScopes]);
       ledger.sources[id] = {
         ...entry,
         selection: input.selection,
-        seenScopes: PORTABLE_SUBSCRIPTION_SCOPES.filter((scope) => nextSeenScopes.includes(scope)),
+        seenScopes: PORTABLE_SUBSCRIPTION_SCOPES.filter((scope) => nextSeenScopes.has(scope)),
         revision: randomUUID(),
         needsReconcile: false,
         bindingChoices,
@@ -1744,8 +1774,8 @@ export class SubscriptionCenterCoordinator {
         declaredUnitIds: plan.nextDeclaredUnitIds,
         baseGeneration: nextGeneration,
         pendingTransfers: [],
-        preservedLocalIds: [...new Set([...entry.preservedLocalIds, ...plan.newlyPreservedLocalIds])].sort(),
-        installedPluginIds: [...installedPluginIdsOut].sort(),
+        preservedLocalIds: [...new Set([...entry.preservedLocalIds, ...plan.newlyPreservedLocalIds])].toSorted(),
+        installedPluginIds: [...installedPluginIdsOut].toSorted(),
         pendingPluginReviewIds: [],
       };
       this.applyPeerLedgerUpdates(ledger, plan.peerExpectedHashUpdates, plan.pendingTransfersToRecord);
@@ -1973,7 +2003,7 @@ export class SubscriptionCenterCoordinator {
               candidateOwnedPlugins.includes(pluginId),
             );
             if (handedOff.length > 0) {
-              peerLedger.installedPluginIds = [...new Set([...(peerLedger.installedPluginIds ?? []), ...handedOff])].sort();
+              peerLedger.installedPluginIds = [...new Set([...(peerLedger.installedPluginIds ?? []), ...handedOff])].toSorted();
             }
           }
           await uninstallPortableOwnedPlugins(this.host.endpoints.live, candidateOwnedPlugins, peerProtected);
@@ -2036,22 +2066,22 @@ export class SubscriptionCenterCoordinator {
       if (unit !== undefined) appliedExpectedHashes[unitId] = unitHash(unit, input.hashKey);
     }
     const presentScopes = presentScopesInUnits(input.rawBaseUnits);
-    const seenScopes = [...new Set([...(existing.seenScopes ?? []), ...presentScopes])];
+    const seenScopes = new Set([...(existing.seenScopes ?? []), ...presentScopes]);
     const nextInstalledPlugins = [
       ...new Set([
         ...(existing.installedPluginIds ?? []),
         ...(input.installedPluginIds ?? []),
       ]),
-    ].sort();
+    ].toSorted();
     const pendingReview = input.pendingPluginReviewIds ?? [];
     ledger.sources[input.record.id] = {
       ...existing,
       syncPolicy: input.record.autoSync === false ? 'manual' : 'auto',
-      seenScopes: PORTABLE_SUBSCRIPTION_SCOPES.filter((scope) => seenScopes.includes(scope)),
+      seenScopes: PORTABLE_SUBSCRIPTION_SCOPES.filter((scope) => seenScopes.has(scope)),
       revision: randomUUID(),
       needsReconcile: existing.needsReconcile || pendingReview.length > 0,
       appliedExpectedHashes,
-      declaredUnitIds: [...input.rawBaseUnits.keys()].sort(),
+      declaredUnitIds: [...input.rawBaseUnits.keys()].toSorted(),
       baseGeneration: existing.baseGeneration + 1,
       installedPluginIds: nextInstalledPlugins,
       pendingPluginReviewIds: [...pendingReview],
@@ -2121,7 +2151,7 @@ function applyPeerManagedUpdate(
 ): PortableSpaceSourceRecord {
   const nextManaged = peerManagedUpdates.get(record.id);
   if (nextManaged === undefined) return record;
-  return { ...record, managedIds: [...nextManaged].sort() };
+  return { ...record, managedIds: [...nextManaged].toSorted() };
 }
 
 function collectPeerOwnedPluginIds(

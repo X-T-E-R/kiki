@@ -69,7 +69,6 @@ import { OptionalCapabilityPolicyService } from '#/app/optionalCapability/policy
 import { IPluginExtensionPortRegistryReader } from '#/app/pluginExtensionPorts/pluginExtensionPortRegistry';
 import { PluginExtensionPortRegistryService } from '#/app/pluginExtensionPorts/pluginExtensionPortRegistryService';
 import { ISessionIndexMirror } from '#/app/sessionIndex/sessionIndex';
-import { projectConfig } from '#/app/settingsTransfer/transferData';
 import type { SshHostRecord } from '#/app/ssh/sshHosts';
 import { ISshHostService } from '#/app/ssh/sshService';
 import { ITelemetryService } from '#/app/telemetry/telemetry';
@@ -1227,7 +1226,7 @@ describe('Honest model-switch notice and cross-source trust_tier isolation', () 
     expect(setModelUntrusted.notice).toBe(UNTRUSTED_MODEL_SWITCH_NOTICE);
   });
 
-  it('classifies providers.*.trust_tier as machine-local and strips it from portable layers and settingsTransfer', () => {
+  it('classifies providers.*.trust_tier as machine-local and strips it from portable layers', () => {
     expect(classifyConfigSyncScope('providers', ['wool', 'trust_tier'])).toBe('machine');
     expect(classifyConfigSyncScope('providers', ['wool', 'trustTier'])).toBe('machine');
     expect(classifyConfigSyncScope('providers', ['wool', 'base_url'])).toBe('portable');
@@ -1252,27 +1251,5 @@ describe('Honest model-switch notice and cross-source trust_tier isolation', () 
     expect((machineLocal['providers'] as Record<string, Record<string, unknown>>)['wool']).toEqual({
       trust_tier: 'untrusted_ephemeral',
     });
-
-    const notices = new Set<import('@kiki/protocol').SettingsTransferNotice>();
-    const transferred = projectConfig(
-      'providers',
-      {
-        wool: {
-          type: 'openai',
-          baseUrl: 'https://wool.example.test/v1',
-          trustTier: 'trusted_paid',
-          trust_tier: 'trusted_paid',
-        },
-      },
-      false,
-      notices,
-    ) as Record<string, Record<string, unknown>>;
-
-    expect(transferred['wool']).toEqual({
-      type: 'openai',
-      baseUrl: 'https://wool.example.test/v1',
-    });
-    expect(transferred['wool']).not.toHaveProperty('trustTier');
-    expect(transferred['wool']).not.toHaveProperty('trust_tier');
   });
 });

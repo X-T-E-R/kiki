@@ -1042,4 +1042,173 @@ describe('Subscription Center v1 backend, protocol, klient & multi-source invari
     expect(blockedSelected.selectedUnits.has('config:models.neon')).toBe(true);
     expect(blockedSelected.selectedUnits.has('recipes:recipes/neon/neon%2Etoml')).toBe(true);
   });
+
+  it('distinguishes exact referenced manifest files from sibling manifests in the same recipe directory for liveSatisfied', async () => {
+    const { toUnits } = await import('../src/services/portableSpace/treeProjection');
+    const { groupUnitsIntoSelectableEntities } = await import('../src/services/portableSpace/subscriptionScopes');
+    const { buildSubscriptionDependencyGraph } = await import('../src/services/portableSpace/subscriptionGraph');
+    const { selectPhysicalUnitsForSelection } = await import('../src/services/portableSpace/subscriptionPlanner');
+
+    const lunaToml = 'schema_version = 1\nid = "luna"\nname = "Luna Recipe"\nversion = "1.0.0"\n';
+    const solToml = 'schema_version = 1\nid = "sol"\nname = "Sol Recipe"\nversion = "1.0.0"\n';
+    const packFiles = new Map<string, Buffer>([
+      ['config.toml', Buffer.from([
+        '[providers.axon]',
+        'type = "openai_responses"',
+        'base_url = "https://api.example.test/v1"',
+        '',
+        '[models.luna]',
+        'provider = "axon"',
+        'model = "gpt-6-luna"',
+        'max_context_size = 128000',
+        'recipe = "recipes/sol-luna/luna.toml"',
+        '',
+        '[models.sol]',
+        'provider = "axon"',
+        'model = "gpt-6.2-sol"',
+        'max_context_size = 128000',
+        'recipe = "recipes/sol-luna/sol.toml"',
+        '',
+        '[models.sol-by-id]',
+        'provider = "axon"',
+        'model = "gpt-6.2-sol-id"',
+        'max_context_size = 128000',
+        'recipe = "sol"',
+      ].join('\n') + '\n', 'utf8')],
+      ['recipes/sol-luna/luna.toml', Buffer.from(lunaToml, 'utf8')],
+      ['recipes/sol-luna/sol.toml', Buffer.from(solToml, 'utf8')],
+    ]);
+    const packUnits = toUnits(packFiles);
+    const { entities } = groupUnitsIntoSelectableEntities(packUnits);
+    const solLunaEntity = entities.find((entity) => entity.packageName === 'sol-luna');
+    expect(solLunaEntity?.id).toBe('recipes:recipes/sol-luna/luna%2Etoml');
+
+    const targetWithOnlyLuna = toUnits(new Map<string, Buffer>([
+      ['recipes/sol-luna/luna.toml', Buffer.from(lunaToml, 'utf8')],
+    ]));
+    const graphOnlyLuna = buildSubscriptionDependencyGraph(packUnits, targetWithOnlyLuna);
+    expect(graphOnlyLuna.metadataByEntityId.get('config:models.luna')?.dependencyEdges.find((edge) => edge.via === 'recipe')).toMatchObject({
+      toId: solLunaEntity!.id,
+      liveSatisfied: true,
+    });
+    expect(graphOnlyLuna.metadataByEntityId.get('config:models.sol')?.dependencyEdges.find((edge) => edge.via === 'recipe')).toMatchObject({
+      toId: solLunaEntity!.id,
+      liveSatisfied: false,
+    });
+    expect(graphOnlyLuna.metadataByEntityId.get('config:models.sol-by-id')?.dependencyEdges.find((edge) => edge.via === 'recipe')).toMatchObject({
+      toId: solLunaEntity!.id,
+      liveSatisfied: false,
+    });
+
+    const selected = selectPhysicalUnitsForSelection(
+      packUnits,
+      graphOnlyLuna,
+      { version: 1, enabledScopes: ['models_providers'], excludedIds: [], includedIds: [], includeCredentials: true },
+      {},
+    );
+    expect(selected.selectedUnits.has('recipes:recipes/sol-luna/sol%2Etoml')).toBe(true);
+
+    const targetWithBoth = toUnits(new Map<string, Buffer>([
+      ['recipes/sol-luna/luna.toml', Buffer.from(lunaToml, 'utf8')],
+      ['recipes/sol-luna/sol.toml', Buffer.from(solToml, 'utf8')],
+    ]));
+    const graphBoth = buildSubscriptionDependencyGraph(packUnits, targetWithBoth);
+    expect(graphBoth.metadataByEntityId.get('config:models.sol')?.dependencyEdges.find((edge) => edge.via === 'recipe')?.liveSatisfied).toBe(true);
+    expect(graphBoth.metadataByEntityId.get('config:models.sol-by-id')?.dependencyEdges.find((edge) => edge.via === 'recipe')?.liveSatisfied).toBe(true);
+  });
+
+  it('preserves subscribed recipes and transitive extends referenced by surviving local models on purge while deleting unreferenced recipes', async () => {
+    const { homeDir, klient } = await bootIsolatedServer(true);
+    const packFiles = new Map<string, Buffer>([
+      ['recipes/base-pack/recipe.toml', Buffer.from('schema_version = 1\nid = "base-pack"\nname = "Base Pack"\nversion = "1.0.0"\n', 'utf8')],
+      ['recipes/child-pack/recipe.toml', Buffer.from('schema_version = 1\nid = "child-pack"\nname = "Child Pack"\nversion = "1.0.0"\n\n[extends]\nsource = "../base-pack/recipe.toml"\n\n[prompts]\nsystem = { file = "system.md" }\n', 'utf8')],
+      ['recipes/child-pack/system.md', Buffer.from('# Child prompt\n', 'utf8')],
+      ['recipes/unused-pack/recipe.toml', Buffer.from('schema_version = 1\nid = "unused-pack"\nname = "Unused Pack"\nversion = "1.0.0"\n', 'utf8')],
+    ]);
+    routes.set('/recipe-relinq.tgz', { body: packTarGz(packFiles), etag: '"recipe-relinq-v1"' });
+    const url = `${httpBaseUrl}/recipe-relinq.tgz`;
+
+    const preview = await klient.rest!.portableSpaces.previewSubscribe({
+      source: { kind: 'url', url },
+      linkToSpaceId: 'main',
+    });
+    const commit = await klient.rest!.portableSpaces.subscribe({
+      previewToken: preview.previewToken,
+      syncPolicy: 'manual',
+      selection: { version: 1, enabledScopes: ['agents_recipes'], excludedIds: [], includedIds: [], includeCredentials: false },
+      createBackup: false,
+    });
+    expect(commit.kind).toBe('subscription');
+    if (commit.kind !== 'subscription') throw new Error('Expected subscription commit');
+
+    await klient.global.config.replaceSections({
+      sections: {
+        models: {
+          'local-alpha': { provider: 'local', model: 'local-alpha-id', maxContextSize: 128000, recipe: 'recipes/child-pack/recipe.toml' },
+          'local-beta': { provider: 'local', model: 'local-beta-id', maxContextSize: 128000 },
+        },
+      },
+    });
+
+    const removePreview = await klient.rest!.portableSpaces.previewRemoveSource(commit.source.id);
+    expect(removePreview.impact.preservedDependencyIds).toContain('recipes:recipes/child-pack/recipe%2Etoml');
+    expect(removePreview.impact.preservedDependencyIds).toContain('recipes:recipes/child-pack/system%2Emd');
+    expect(removePreview.impact.preservedDependencyIds).toContain('recipes:recipes/base-pack/recipe%2Etoml');
+    expect(removePreview.impact.deletedIds).toContain('recipes:recipes/unused-pack/recipe%2Etoml');
+
+    const removed = await klient.rest!.portableSpaces.removeReviewedSource(commit.source.id, {
+      previewToken: removePreview.previewToken,
+      purgeManaged: true,
+      impactDigest: removePreview.impactDigest,
+      createBackup: false,
+    });
+    expect(removed.impact.preservedDependencyIds).toContain('recipes:recipes/child-pack/recipe%2Etoml');
+    expect(removed.impact.preservedDependencyIds).toContain('recipes:recipes/child-pack/system%2Emd');
+    expect(removed.impact.preservedDependencyIds).toContain('recipes:recipes/base-pack/recipe%2Etoml');
+    expect(removed.impact.deletedIds).toContain('recipes:recipes/unused-pack/recipe%2Etoml');
+
+    expect(existsSync(join(homeDir, 'recipes', 'child-pack', 'recipe.toml'))).toBe(true);
+    expect(existsSync(join(homeDir, 'recipes', 'child-pack', 'system.md'))).toBe(true);
+    expect(existsSync(join(homeDir, 'recipes', 'base-pack', 'recipe.toml'))).toBe(true);
+    expect(existsSync(join(homeDir, 'recipes', 'unused-pack', 'recipe.toml'))).toBe(false);
+  }, 60_000);
+
+  it('marks multi-file recipe entities as will_write with a safeDiff when only an auxiliary file changes', async () => {
+    const { klient } = await bootIsolatedServer(true);
+    const recipeToml = 'schema_version = 1\nid = "aux-pack"\nname = "Aux Pack"\nversion = "1.0.0"\n\n[prompts]\nsystem = { file = "prompts/system.md" }\n';
+    const v1Files = new Map<string, Buffer>([
+      ['recipes/aux-pack/recipe.toml', Buffer.from(recipeToml, 'utf8')],
+      ['recipes/aux-pack/prompts/system.md', Buffer.from('# Aux v1 instructions\n', 'utf8')],
+    ]);
+    routes.set('/recipe-aux.tgz', { body: packTarGz(v1Files), etag: '"recipe-aux-v1"' });
+    const url = `${httpBaseUrl}/recipe-aux.tgz`;
+
+    const initialPreview = await klient.rest!.portableSpaces.previewSubscribe({
+      source: { kind: 'url', url },
+      linkToSpaceId: 'main',
+    });
+    const commit = await klient.rest!.portableSpaces.subscribe({
+      previewToken: initialPreview.previewToken,
+      syncPolicy: 'manual',
+      selection: { version: 1, enabledScopes: ['agents_recipes'], excludedIds: [], includedIds: [], includeCredentials: false },
+      createBackup: false,
+    });
+    expect(commit.kind).toBe('subscription');
+    if (commit.kind !== 'subscription') throw new Error('Expected subscription commit');
+
+    const unchangedPreview = await klient.rest!.portableSpaces.previewSource(commit.source.id);
+    const unchangedItem = unchangedPreview.items.find((item) => item.id === 'recipes:recipes/aux-pack/recipe%2Etoml');
+    expect(unchangedItem?.status).toBe('unchanged');
+
+    const v2Files = new Map<string, Buffer>([
+      ['recipes/aux-pack/recipe.toml', Buffer.from(recipeToml, 'utf8')],
+      ['recipes/aux-pack/prompts/system.md', Buffer.from('# Aux v2 updated instructions\n', 'utf8')],
+    ]);
+    routes.set('/recipe-aux.tgz', { body: packTarGz(v2Files), etag: '"recipe-aux-v2"' });
+
+    const changedPreview = await klient.rest!.portableSpaces.previewSource(commit.source.id);
+    const changedItem = changedPreview.items.find((item) => item.id === 'recipes:recipes/aux-pack/recipe%2Etoml');
+    expect(changedItem?.status).toBe('will_write');
+    expect(changedItem?.safeDiff).toContain('Aux v2 updated instructions');
+  }, 60_000);
 });

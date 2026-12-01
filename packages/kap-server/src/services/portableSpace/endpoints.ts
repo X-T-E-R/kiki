@@ -6,7 +6,7 @@ import { mergeConfigCredentials } from '@kiki/agent-core-v2/app/config/credentia
 import { LEGACY_CREDENTIALS_KEY } from '@kiki/agent-core-v2/app/config/migrations';
 import { z } from 'zod';
 import { applySectionToToml } from '@kiki/agent-core-v2/app/config/toml';
-import { spaceRecordSchema, settingsTransferPackageSchema, type PortableSpaceEncryption, type PortableSpaceDomain, type PortableSpaceEndpoint, type PortableSpaceExportReceipt, type PortableSpaceFormat, type PortableSpaceInspectResult, type PortableSpaceSecretMode, type PortableSpaceSessionSelection, type PortableSpaceUnlock } from '@kiki/protocol';
+import { spacePreferenceValuesSchema, spaceRecordSchema, settingsTransferPackageSchema, type PortableSpaceEncryption, type PortableSpaceDomain, type PortableSpaceEndpoint, type PortableSpaceExcludedItem, type PortableSpaceExportReceipt, type PortableSpaceFormat, type PortableSpaceInspectResult, type PortableSpaceSecretMode, type PortableSpaceSessionSelection, type PortableSpaceUnlock } from '@kiki/protocol';
 import type { SyncService } from '../sync/syncService';
 import { decodeAge, encodeAge, formatRecipients, parseRecipients } from './ageCodec';
 import { readLive, type LiveServices } from './liveSpace';
@@ -19,6 +19,7 @@ import { defaultLabelForSubscriptionUrl, fetchSubscriptionArchive, sanitizeRemot
 
 export const NO_SESSIONS = { mode: 'none' } as const;
 const REMOTE_ARCHIVE_LIMITS = { maxExpandedBytes: 32 * 1024 * 1024, maxFiles: 1024 } as const;
+const SPACE_PREFERENCE_KEYS = new Set<string>(Object.keys(spacePreferenceValuesSchema.shape));
 export interface LoadOptions {
   unlock?: PortableSpaceUnlock;
   sessions?: PortableSpaceSessionSelection;
@@ -91,7 +92,7 @@ export function endpointForPath(path: string, format = pathFormat(path)): Portab
 }
 
 export function resealOptions(tree: LoadedSpaceTree, encryption?: PortableSpaceEncryption): WriteOptions {
-  if (tree.encryptionMode === 'x25519' && !tree.recipients.length && encryption === undefined) throw new Error('This archive has no recipient roster; supply recipients before resealing');
+  if (tree.encryptionMode === 'x25519' && tree.recipients.length === 0 && encryption === undefined) throw new Error('This archive has no recipient roster; supply recipients before resealing');
   return { format: tree.format, secretMode: tree.secretMode, replaceManaged: true, encryption: encryption ?? (tree.encryptionMode === 'passphrase' ? { mode: 'passphrase', passphrase: tree.matchedPassphrase } : undefined) };
 }
 
@@ -182,16 +183,46 @@ export class SpaceEndpoints {
     return parseRecipients((await missing(readBounded(this.recipientsFile)))?.toString('utf8') ?? '');
   }
 
-  private legacy(bytes: Buffer): Map<string, Buffer> {
+  private legacy(bytes: Buffer): { files: Map<string, Buffer>; excluded: PortableSpaceExcludedItem[] } {
     const bundle = settingsTransferPackageSchema.parse(JSON.parse(bytes.toString('utf8')));
     const config = {};
     for (const [key, value] of Object.entries(bundle.config)) applySectionToToml(config, key, value, this.live.registry);
     const files = new Map([['config.toml', encodeToml(config)]]);
+    const excluded: PortableSpaceExcludedItem[] = [];
     const mcp = Object.fromEntries(bundle.resources.flatMap((resource) => resource.kind === 'mcp' ? [[resource.key, resource.value] as const] : []));
-    if (Object.keys(mcp).length) files.set('mcp.json', Buffer.from(JSON.stringify({ mcpServers: mcp })));
+    if (Object.keys(mcp).length > 0) files.set('mcp.json', Buffer.from(JSON.stringify({ mcpServers: mcp })));
     for (const resource of bundle.resources) if (resource.kind === 'profile') files.set(safePortablePath(resource.key), Buffer.from(resource.text));
-    if (bundle.preferences?.settings) files.set('space-preferences.json', Buffer.from(JSON.stringify({ schema: 2, preferences: bundle.preferences.settings })));
-    return files;
+    if (bundle.preferences?.settings) {
+      const projected: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(bundle.preferences.settings)) {
+        if (value === undefined) continue;
+        if (SPACE_PREFERENCE_KEYS.has(key)) {
+          projected[key] = value;
+        } else {
+          excluded.push({
+            id: `appearance:legacy.settings.${key}`,
+            domain: 'appearance',
+            path: 'space-preferences.json',
+            reason: `Legacy device-local setting "${key}" is not part of space preferences`,
+          });
+        }
+      }
+      if (Object.keys(projected).length > 0) {
+        const parsed = spacePreferenceValuesSchema.partial().parse(projected);
+        files.set('space-preferences.json', Buffer.from(JSON.stringify({ schema: 2, preferences: parsed })));
+      }
+    }
+    for (const section of ['layout', 'desktop', 'locale'] as const) {
+      if (bundle.preferences?.[section] !== undefined) {
+        excluded.push({
+          id: `appearance:legacy.${section}`,
+          domain: 'appearance',
+          path: 'space-preferences.json',
+          reason: `Legacy device-local "${section}" preferences are not imported into space preferences`,
+        });
+      }
+    }
+    return { files, excluded };
   }
 
   private async decodeArchiveBytes(
@@ -202,6 +233,7 @@ export class SpaceEndpoints {
     readOnly = false,
   ): Promise<{
     files: Map<string, Buffer>;
+    excluded: PortableSpaceExcludedItem[];
     format: PortableSpaceFormat;
     encryptionMode: PortableSpaceTree['encryptionMode'];
     matchedPassphrase?: string;
@@ -215,6 +247,7 @@ export class SpaceEndpoints {
       : 'tgz';
     const unpackOptions = untrusted ? REMOTE_ARCHIVE_LIMITS : undefined;
     let files: Map<string, Buffer>;
+    let excluded: PortableSpaceExcludedItem[] = [];
     if (format === 'age') {
       const decoded = await decodeAge(bytes, unlock, this.sync, undefined, readOnly);
       encryptionMode = decoded.mode;
@@ -223,9 +256,11 @@ export class SpaceEndpoints {
     } else if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
       files = unpackTarGz(bytes, unpackOptions);
     } else {
-      files = this.legacy(bytes);
+      const legacy = this.legacy(bytes);
+      files = legacy.files;
+      excluded = legacy.excluded;
     }
-    return { files, format, encryptionMode, matchedPassphrase };
+    return { files, excluded, format, encryptionMode, matchedPassphrase };
   }
 
   private async buildLoadedTree(
@@ -238,6 +273,7 @@ export class SpaceEndpoints {
     untrusted = false,
     etag?: string,
     subscriptionOrigin?: string,
+    preExcluded: readonly PortableSpaceExcludedItem[] = [],
   ): Promise<LoadedSpaceTree> {
     const files = new Map(rawFiles);
     let effectiveEncryption = encryptionMode;
@@ -257,7 +293,7 @@ export class SpaceEndpoints {
     }
     const sanitized = untrusted ? sanitizeRemoteSubscriptionFiles(files, subscriptionOrigin) : { files, excluded: [] };
     const { units, excluded: projectedExcluded } = toUnitsWithExcluded(sanitized.files, this.live.registry);
-    const excluded = [...sanitized.excluded, ...projectedExcluded];
+    const excluded = [...preExcluded, ...sanitized.excluded, ...projectedExcluded];
     for (const [id, item] of units) if (item.domain === 'memories' && options.includeMemories === false || item.domain === 'credentials' && options.includeCredentials === false) units.delete(id);
     const overlay = parseToml(sanitized.files.get('overlay.toml'));
     const unset = overlay['unset'] ?? [];
@@ -265,7 +301,7 @@ export class SpaceEndpoints {
     const recipients = parseRecipients(sanitized.files.get(RECIPIENTS)?.toString('utf8') ?? '');
     return {
       units,
-      excluded: excluded.length ? excluded : undefined,
+      excluded: excluded.length > 0 ? excluded : undefined,
       unset: new Set(unset as string[]),
       overlay: overlay['mode'] === 'overlay',
       recipients,
@@ -306,6 +342,7 @@ export class SpaceEndpoints {
       true,
       fetched.etag,
       fetched.finalOrigin,
+      decoded.excluded,
     );
     return { status: 'ok', tree, etag: fetched.etag, finalOrigin: fetched.finalOrigin };
   }
@@ -317,6 +354,7 @@ export class SpaceEndpoints {
       return result.tree;
     }
     let files: Map<string, Buffer>;
+    let preExcluded: PortableSpaceExcludedItem[] = [];
     let format: PortableSpaceFormat = 'dir';
     let encryptionMode: PortableSpaceTree['encryptionMode'] = 'none';
     let matchedPassphrase: string | undefined;
@@ -347,13 +385,14 @@ export class SpaceEndpoints {
         const bytes = await readBounded(endpoint.path);
         const decoded = await this.decodeArchiveBytes(bytes, endpoint.path, options.unlock, options.untrustedArchive === true, options.readOnly === true);
         files = decoded.files;
+        preExcluded = decoded.excluded;
         format = decoded.format;
         encryptionMode = decoded.encryptionMode;
         matchedPassphrase = decoded.matchedPassphrase;
         break;
       }
     }
-    return this.buildLoadedTree(files, format, encryptionMode, matchedPassphrase, label, options, options.untrustedArchive === true);
+    return this.buildLoadedTree(files, format, encryptionMode, matchedPassphrase, label, options, options.untrustedArchive === true, undefined, undefined, preExcluded);
   }
 
   async destination(input: string): Promise<PortableSpaceEndpoint> {
@@ -392,14 +431,14 @@ export class SpaceEndpoints {
     if (tree.overlay) files.set('overlay.toml', encodeToml({ schema: 1, mode: 'overlay', unset: [...tree.unset] }));
     if (tree.fork) files.set(FORK, Buffer.from(`${JSON.stringify(tree.fork, null, 2)}\n`));
     let encryptionMode: PortableSpaceTree['encryptionMode'] = 'none';
-    const known = tree.recipients.length ? tree.recipients : await this.knownRecipients();
+    const known = tree.recipients.length > 0 ? tree.recipients : await this.knownRecipients();
     const roster = [...known];
-    if (!tree.recipients.length && (format === 'age' || secretMode === 'sealed' && plain) && options.encryption?.mode !== 'passphrase' && !options.encryption?.recipients?.length) {
+    if (tree.recipients.length === 0 && (format === 'age' || secretMode === 'sealed' && plain) && options.encryption?.mode !== 'passphrase' && !options.encryption?.recipients?.length) {
       const { recipient } = await this.sync.ensureDeviceKeypair();
       if (!roster.some((entry) => entry.recipient === recipient)) roster.unshift({ recipient });
     }
     const attachRoster = (recipients: string[]) => {
-      if (recipients.length) {
+      if (recipients.length > 0) {
         const labels = new Map(roster.map((entry) => [entry.recipient, entry]));
         files.set(RECIPIENTS, Buffer.from(`${formatRecipients(recipients.map((recipient) => labels.get(recipient) ?? recipient))}\n`));
       }
@@ -408,7 +447,7 @@ export class SpaceEndpoints {
     if (format === 'age') {
       let encryption = options.encryption;
       if (encryption?.mode !== 'passphrase') {
-        const recipientValues = encryption?.recipients?.length ? encryption.recipients : roster.length ? roster.map((entry) => entry.recipient) : [(await this.sync.ensureDeviceKeypair()).recipient];
+        const recipientValues = encryption?.recipients?.length ? encryption.recipients : roster.length > 0 ? roster.map((entry) => entry.recipient) : [(await this.sync.ensureDeviceKeypair()).recipient];
         attachRoster(recipientValues);
         encryption = { mode: 'x25519', recipients: recipientValues };
       }
@@ -423,7 +462,7 @@ export class SpaceEndpoints {
         files.set(SEALED, result.bytes);
         attachRoster(result.recipients);
         encryptionMode = result.mode;
-      } else if (tree.recipients.length) attachRoster(tree.recipients.map((entry) => entry.recipient));
+      } else if (tree.recipients.length > 0) attachRoster(tree.recipients.map((entry) => entry.recipient));
       if (format === 'dir') {
         bytes = [...files.values()].reduce((total, file) => total + file.length, 0);
         await this.assertPortableDirectory(destination);

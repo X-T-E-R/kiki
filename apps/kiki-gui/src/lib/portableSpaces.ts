@@ -178,7 +178,7 @@ export function extractPortableErrorCode(error: unknown): number | undefined {
   if (typeof error === 'object' && error !== null && typeof (error as { code?: unknown }).code === 'number') {
     return (error as { code: number }).code;
   }
-  const text = error instanceof Error ? error.message : String(error ?? '');
+  const text = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
   const match = /\(code (-?\d+)\)\s*$/u.exec(text);
   return match !== null ? Number(match[1]) : undefined;
 }
@@ -367,26 +367,44 @@ export function endpointCliArg(endpoint: PortableSpaceEndpoint): string {
   }
 }
 
+export function isLocalOnlyEndpoint(endpoint: PortableSpaceEndpoint): boolean {
+  return endpoint.kind === 'dir' || endpoint.kind === 'archive' || endpoint.kind === 'live';
+}
+
 /**
- * Generates a clean Colab quickstart shell snippet. Never embeds passphrases or
- * secret keys; encrypted sources read KIKI_AGE_PASSPHRASE (or KIKI_AGE_KEY)
- * from Colab Secrets / environment at runtime. `install.sh` passes `--yes`
- * internally to `kiki space apply`.
+ * Generates a quickstart shell snippet to apply a portable source on another
+ * machine or cloud host (such as Colab). Never embeds passphrases or secret
+ * keys; encrypted sources read KIKI_AGE_PASSPHRASE (or KIKI_AGE_KEY) from the
+ * target environment at runtime. Omits `--override` by default so an existing
+ * non-empty home is never silently overwritten unless explicitly requested.
  */
-export function buildColabCommand(options: {
+export function buildRemoteApplyCommand(options: {
   readonly source: PortableSpaceEndpoint;
   readonly overlay?: PortableSpaceEndpoint;
+  readonly override?: boolean;
 }): string {
   const lines = [
-    '# Set KIKI_AGE_PASSPHRASE (or KIKI_AGE_KEY) in Colab Secrets if encrypted',
-    'curl -fsSL https://raw.githubusercontent.com/X-T-E-R/kiki/kiki/scripts/install.sh | sh -s -- \\',
-    '  --channel beta \\',
-    `  --apply ${shellSingleQuote(endpointCliArg(options.source))} \\`,
+    '# Set KIKI_AGE_PASSPHRASE (or KIKI_AGE_KEY) in the target environment (e.g. Colab Secrets) if encrypted',
+  ];
+  const hasLocalPath = isLocalOnlyEndpoint(options.source)
+    || (options.overlay !== undefined && isLocalOnlyEndpoint(options.overlay));
+  if (hasLocalPath) {
+    lines.push('# Note: local paths must be copied to the target machine or published to a URL/Git repo first');
+  }
+  const flags = [
+    '--channel beta',
+    `--apply ${shellSingleQuote(endpointCliArg(options.source))}`,
   ];
   if (options.overlay !== undefined) {
-    lines.push(`  --apply ${shellSingleQuote(endpointCliArg(options.overlay))} \\`);
+    flags.push(`--apply ${shellSingleQuote(endpointCliArg(options.overlay))}`);
   }
-  lines.push('  --override');
+  if (options.override === true) {
+    flags.push('--override');
+  }
+  lines.push('curl -fsSL https://raw.githubusercontent.com/X-T-E-R/kiki/kiki/scripts/install.sh | sh -s -- \\');
+  flags.forEach((flag, index) => {
+    lines.push(`  ${flag}${index < flags.length - 1 ? ' \\' : ''}`);
+  });
   return lines.join('\n');
 }
 
@@ -399,8 +417,8 @@ export function suggestExportDestination(mainPath: string, label: string, format
     .trim()
     .toLowerCase()
     .normalize('NFKD')
-    .replace(/[^\p{Letter}\p{Number}]+/gu, '-')
-    .replace(/^-+|-+$/gu, '') || 'space';
+    .replaceAll(/[^\p{Letter}\p{Number}]+/gu, '-')
+    .replaceAll(/^-+|-+$/gu, '') || 'space';
   const ext = format === 'age' ? '.kiki.age' : format === 'tgz' ? '.kiki.tgz' : '';
   return `${root}${sep}kiki-exports${sep}${slug}${ext}`;
 }

@@ -20,10 +20,6 @@ import {
   writeLayoutPreferences,
   writeShownPinnedNavItems,
 } from './layoutPrefs';
-import {
-  applyLocalSettingsTransferPreferences,
-  readLocalSettingsTransferPreferences,
-} from './settingsTransfer';
 
 class MemoryStorage implements Storage {
   readonly #items = new Map<string, string>();
@@ -268,30 +264,24 @@ describe('pinned tools on a phone', () => {
     expect(shownPinnedNavItems(readLayoutPreferences(), false)).toEqual([]);
   });
 
-  it('respects a tool list that arrived through a settings import', async () => {
+  it('persists explicit pinned nav items and personaSortBy across storage reloads', () => {
     resetLayoutPreferencesForTests();
-    const result = await applyLocalSettingsTransferPreferences({ layout: { pinnedNavItems: ['cron'] } }, 'overwrite');
-    expect(result.status).toBe('complete');
+    writeLayoutPreferences({ pinnedNavItems: ['cron'] });
     resetLayoutPreferencesForTests();
     expect(shownPinnedNavItems(readLayoutPreferences(), true)).toEqual(['cron']);
 
-    // An import that carries no tool list leaves the phone default in place,
-    // and an export only carries a list this device actually saved.
     ls().clear();
     resetLayoutPreferencesForTests();
-    await applyLocalSettingsTransferPreferences({ layout: { sidebarWidth: 300 } }, 'overwrite');
+    writeLayoutPreferences({ sidebarWidth: 300 });
     resetLayoutPreferencesForTests();
     expect(shownPinnedNavItems(readLayoutPreferences(), true)).toEqual([]);
-    // personaSortBy defaults to undefined (treated as 'name') and round-trips through storage and settings transfer.
+
     expect(readLayoutPreferences().personaSortBy).toBeUndefined();
     setPersonaSortBy('activity');
     expect(readLayoutPreferences().personaSortBy).toBe('activity');
-    expect(readLocalSettingsTransferPreferences()?.layout?.personaSortBy).toBe('activity');
-    setPersonaSortBy('name');
-    expect(readLayoutPreferences().personaSortBy).toBe('name');
-    resetLayoutPreferencesForTests();
-    await applyLocalSettingsTransferPreferences({ layout: { personaSortBy: 'activity' } }, 'overwrite');
     resetLayoutPreferencesForTests();
     expect(readLayoutPreferences().personaSortBy).toBe('activity');
+    setPersonaSortBy('name');
+    expect(readLayoutPreferences().personaSortBy).toBe('name');
   });
 });

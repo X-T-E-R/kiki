@@ -1,10 +1,9 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { tsImport } from 'tsx/esm/api';
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const rootDir = resolve(__dirname, '..');
+const rootDir = resolve(import.meta.dirname, '..');
 const i18nDir = join(rootDir, 'packages', 'session-core', 'src', 'i18n');
 
 const DOMAIN_RULES = [
@@ -96,7 +95,7 @@ const DOMAIN_RULES = [
   {
     name: 'st-governance',
     exportBase: 'stGovernance',
-    match: (key) => /^st\.(identity|decision|settingsTransfer|permissions|permission|security|governance|experimental|flags)\./.test(key),
+    match: (key) => /^st\.(identity|decision|permissions|permission|security|governance|experimental|flags)\./.test(key),
   },
   {
     name: 'st-core',
@@ -112,7 +111,7 @@ const DOMAIN_RULES = [
 
 function classifyKey(key) {
   for (const rule of DOMAIN_RULES) {
-    if (rule.match(key)) return rule.name;
+    if (key.test(rule)) return rule.name;
   }
   return 'common';
 }
@@ -128,7 +127,7 @@ function quoteSingle(str) {
 }
 
 function renderDomainFile(exportName, entries, asConst) {
-  const sorted = [...entries].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  const sorted = [...entries].toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   const lines = [`export const ${exportName} = {`];
   for (const [k, v] of sorted) {
     lines.push(`  ${quoteSingle(k)}: ${quoteSingle(v)},`);
@@ -172,7 +171,7 @@ for (const rule of DOMAIN_RULES) {
   writeFileSync(join(zhDir, `${rule.name}.ts`), renderDomainFile(`${rule.exportBase}Zh`, zhEntries, false), 'utf8');
 }
 
-const sortedRules = [...DOMAIN_RULES].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+const sortedRules = [...DOMAIN_RULES].toSorted((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
 const enEntryLines = [
   '/**',

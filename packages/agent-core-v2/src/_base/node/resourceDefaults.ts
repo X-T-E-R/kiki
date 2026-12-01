@@ -61,7 +61,7 @@ function parseMobileMemoryBudgetMb(
   return Number.isSafeInteger(parsed) && parsed >= 64 ? parsed : undefined;
 }
 
-export { computeMainHeapMb, parseExplicitMainHeapMb } from './workerHeapPolicy';
+export { computeMainHeapMb, parseExplicitMainHeapMb } from '#/_base/node/workerHeapPolicy';
 
 export function resourceDefaults(hardware: ResourceHardware = { parallelism: availableParallelism(), memoryBytes: totalmem() }) {
   const memoryMiB = Math.floor(hardware.memoryBytes / 1024 / 1024);

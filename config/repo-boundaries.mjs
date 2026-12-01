@@ -98,7 +98,6 @@ export const BOUNDARY_RULES = [
       'packages/session-core/src/settings/onboarding.ts',
       'packages/session-core/src/settings/sessionReadState.ts',
       'packages/session-core/src/settings/settings.ts',
-      'packages/session-core/src/settings/settingsTransfer.ts',
       'packages/session-core/src/settings/terminalPrefs.ts',
       'packages/session-core/src/storage/spaceStorage.ts',
     ]),

@@ -1,7 +1,7 @@
 /**
  * Bridges `react-resizable-panels` persistence to Kiki's existing
  * `kiki.layout` preferences (`@kiki/session-core/settings`) so saved widths
- * remain compatible with SettingsTransfer and pre-existing user profiles.
+ * remain compatible with pre-existing user profiles.
  */
 
 import type { LayoutStorage } from 'react-resizable-panels';

@@ -25,7 +25,6 @@ import { isDesktopHost } from '../../host/host';
 import { useI18n } from '../../i18n';
 import { useCoarsePointer, usePhoneMode } from '../../lib/layoutHooks';
 import { persistUpdatePreference } from '../../lib/desktopUpdates';
-import { useOptionalConnection } from '../../state/connection';
 import { ConfirmDialog } from '../ConfirmDialog';
 import { FeedbackLine, Toggle } from '../controls';
 import { SECONDARY_BUTTON } from '../ui';
@@ -34,7 +33,6 @@ import { SettingField, SettingsBox } from './fields';
 import { SettingsSegmented, SettingsSelect } from './SettingsPrimitives';
 import { AppendTimingField } from './CommunicationSection';
 import { SpacePrefOrigin } from './spaces/SpacePrefOrigin';
-import { SettingsTransferCard } from './settingsTransfer/SettingsTransferCard';
 
 /**
  * General: preferences of this device only. Every control writes the local
@@ -45,8 +43,6 @@ import { SettingsTransferCard } from './settingsTransfer/SettingsTransferCard';
 export function GeneralSection() {
   const host = useHost();
   const { t, locale, setLocale } = useI18n();
-  const connectionId = useOptionalConnection()?.connectionId;
-  const inPairedSpace = typeof connectionId === 'string' && connectionId !== '';
   const settings = useSyncExternalStore(subscribeSettings, settingsSnapshot, settingsServerSnapshot);
   const [desktopPrefs, setDesktopPrefs] = useState(readDesktopPrefs);
   const [desktopError, setDesktopError] = useState<string | null>(null);
@@ -387,7 +383,6 @@ export function GeneralSection() {
         </SectionCard>
       ) : null}
 
-      {inPairedSpace ? null : <SettingsTransferCard />}
       {confirmClearDrafts ? (
         <ConfirmDialog
           open

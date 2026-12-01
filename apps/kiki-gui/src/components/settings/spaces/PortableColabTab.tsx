@@ -11,7 +11,7 @@ import { errorText } from '@kiki/session-core/i18n';
 import { useI18n } from '../../../i18n';
 import type { KikiClient } from '../../../lib/client';
 import { copyTextToClipboard } from '../../../lib/clipboard';
-import { buildColabCommand, portableSpacesApi } from '../../../lib/portableSpaces';
+import { buildRemoteApplyCommand, isLocalOnlyEndpoint, portableSpacesApi } from '../../../lib/portableSpaces';
 import { pushToast } from '../../../lib/toasts';
 import { FeedbackLine, type Feedback } from '../../controls';
 import { Icon } from '../../icons';
@@ -33,7 +33,7 @@ export interface PortableColabTabProps {
 
 export function PortableColabTab({
   client,
-  token,
+  token: _token,
   source,
   inspect,
   deviceRecipient,
@@ -51,6 +51,7 @@ export function PortableColabTab({
     [portableSources, source.id],
   );
   const [overlayId, setOverlayId] = useState('');
+  const [includeOverride, setIncludeOverride] = useState(false);
   const [rekeyMode, setRekeyMode] = useState<RekeyMode>(
     (inspect?.encryptionMode ?? source.encryptionMode) === 'passphrase' ? 'passphrase' : 'x25519',
   );
@@ -71,9 +72,15 @@ export function PortableColabTab({
   const [feedback, setFeedback] = useState<Feedback>(null);
 
   const selectedOverlay = overlayCandidates.find((item) => item.id === overlayId);
-  const colabCommand = useMemo(
-    () => buildColabCommand({ source: source.endpoint, overlay: selectedOverlay?.endpoint }),
-    [source.endpoint, selectedOverlay?.endpoint],
+  const hasLocalPath = isLocalOnlyEndpoint(source.endpoint)
+    || (selectedOverlay !== undefined && isLocalOnlyEndpoint(selectedOverlay.endpoint));
+  const remoteCommand = useMemo(
+    () => buildRemoteApplyCommand({
+      source: source.endpoint,
+      overlay: selectedOverlay?.endpoint,
+      override: includeOverride,
+    }),
+    [source.endpoint, selectedOverlay?.endpoint, includeOverride],
   );
 
   const targetPath = source.endpoint.kind === 'archive' || source.endpoint.kind === 'dir' ? source.endpoint.path : null;
@@ -89,9 +96,9 @@ export function PortableColabTab({
     }
   };
 
-  const copyColab = async () => {
+  const copyRemoteCommand = async () => {
     try {
-      await copyTextToClipboard(colabCommand);
+      await copyTextToClipboard(remoteCommand);
       pushToast({ tone: 'success', text: t('st.portable.colabCopied') });
     } catch (error) {
       setFeedback({ tone: 'error', text: errorText(locale, error) });
@@ -134,7 +141,10 @@ export function PortableColabTab({
     <div className="space-y-6" data-portable-colab-tab>
       <div className="space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h4 className="text-[13px] font-normal text-ink">{t('st.portable.colabTitle')}</h4>
+          <div>
+            <h4 className="text-[13px] font-normal text-ink">{t('st.portable.colabTitle')}</h4>
+            <p className="mt-0.5 text-[12px] text-ink-soft">{t('st.portable.remoteHint')}</p>
+          </div>
           {overlayCandidates.length > 0 ? (
             <div className="flex items-center gap-2">
               <span className="text-[12px] text-ink-faint">{t('st.portable.colabOverlay')}</span>
@@ -151,23 +161,42 @@ export function PortableColabTab({
             </div>
           ) : null}
         </div>
+        {hasLocalPath ? (
+          <p
+            data-portable-local-path-warning
+            className="rounded-md border border-amber-rule/50 bg-amber-card px-3 py-2 text-[12px] leading-5 text-amber-ink"
+          >
+            {t('st.portable.remoteLocalPathWarning')}
+          </p>
+        ) : null}
         <pre
           data-portable-colab-command
           className="overflow-x-auto whitespace-pre rounded-lg border border-hairline bg-paper px-3.5 py-3 font-mono text-[12px] leading-5 text-ink"
         >
-          <code>{colabCommand}</code>
+          <code>{remoteCommand}</code>
         </pre>
-        <div>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <label className="inline-flex cursor-pointer items-center gap-2 text-[12px] text-ink-soft">
+            <input
+              type="checkbox"
+              data-portable-command-override
+              checked={includeOverride}
+              onChange={(event) => { setIncludeOverride(event.target.checked); }}
+              className="h-3.5 w-3.5 rounded border-hairline accent-selected-ink"
+            />
+            <span>{t('st.portable.remoteOverride')}</span>
+          </label>
           <button
             type="button"
             data-portable-copy-colab
             className={`${PRIMARY_BUTTON} inline-flex items-center gap-1.5`}
-            onClick={() => { void copyColab(); }}
+            onClick={() => { void copyRemoteCommand(); }}
           >
             <Icon name="copy" size={12} />
             {t('st.portable.colabCopy')}
           </button>
         </div>
+        <p className="text-[11.5px] text-ink-faint">{t('st.portable.remoteOverrideHint')}</p>
       </div>
 
       {deviceRecipient !== undefined ? (

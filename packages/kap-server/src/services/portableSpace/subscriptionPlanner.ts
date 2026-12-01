@@ -11,6 +11,7 @@ import {
 import { modelDependencies, sameUnit, unitHash, type VerifiedBase } from './mergeEngine';
 import {
   buildSubscriptionDependencyGraph,
+  collectRequiredRecipeUnitIds,
   projectModelBindingsForSelection,
   type SubscriptionDependencyGraph,
 } from './subscriptionGraph';
@@ -351,6 +352,7 @@ export function planRelinquishment(input: {
   }
 
   const processed = new Set<string>();
+  const deleteCandidates: string[][] = [];
   const sortedRelinquish = [...relinquishSet].toSorted();
 
   for (const seedId of sortedRelinquish) {
@@ -507,19 +509,40 @@ export function planRelinquishment(input: {
       continue;
     }
 
-    const groupSet = new Set(groupIds);
-    const anyDepRequired = groupIds.some((id) => isRequiredBySurvivingUnits(id, groupSet, nextUnits));
-    if (anyDepRequired) {
-      for (const id of groupIds) {
-        preservedDependency.add(id);
-      }
-      continue;
-    }
+    deleteCandidates.push(groupIds);
+  }
 
-    for (const id of groupIds) {
-      nextUnits.delete(id);
-      deleted.add(id);
+  const pendingDeleteSet = new Set<string>(deleteCandidates.flat());
+  let remainingCandidates = deleteCandidates;
+  let changed = true;
+  while (changed && remainingCandidates.length > 0) {
+    changed = false;
+    const survivingIds = new Set<string>();
+    for (const id of nextUnits.keys()) {
+      if (!pendingDeleteSet.has(id)) survivingIds.add(id);
     }
+    const requiredRecipeUnitIds = collectRequiredRecipeUnitIds(nextUnits, survivingIds);
+    const nextRemaining: string[][] = [];
+    for (const groupIds of remainingCandidates) {
+      const anyDepRequired = groupIds.some(
+        (id) => requiredRecipeUnitIds.has(id) || isRequiredBySurvivingUnits(id, pendingDeleteSet, nextUnits),
+      );
+      if (anyDepRequired) {
+        for (const id of groupIds) {
+          pendingDeleteSet.delete(id);
+          preservedDependency.add(id);
+        }
+        changed = true;
+      } else {
+        nextRemaining.push(groupIds);
+      }
+    }
+    remainingCandidates = nextRemaining;
+  }
+
+  for (const id of pendingDeleteSet) {
+    nextUnits.delete(id);
+    deleted.add(id);
   }
 
   return {

@@ -17,7 +17,7 @@ import { useI18n } from '../../../i18n';
 import type { KikiClient } from '../../../lib/client';
 import { copyTextToClipboard } from '../../../lib/clipboard';
 import {
-  buildColabCommand,
+  buildRemoteApplyCommand,
   endpointSubtitle,
   isPortableHostUnsupportedError,
   isSupportedPortableArchivePath,
@@ -180,7 +180,7 @@ export function PortableSpacesCard({
     const urlRows = rawItems
       .filter((item) => item.endpoint.kind === 'url')
       .slice()
-      .sort((a, b) => (a.priority ?? Number.MAX_SAFE_INTEGER) - (b.priority ?? Number.MAX_SAFE_INTEGER));
+      .toSorted((a, b) => (a.priority ?? Number.MAX_SAFE_INTEGER) - (b.priority ?? Number.MAX_SAFE_INTEGER));
     const otherRows = rawItems.filter((item) => item.endpoint.kind !== 'url');
     return [...urlRows, ...otherRows];
   }, [rawItems]);
@@ -232,8 +232,8 @@ export function PortableSpacesCard({
       });
   };
 
-  const copyColab = (source: PortableSpaceSourceRecord) => {
-    const command = buildColabCommand({ source: source.endpoint });
+  const copyRemoteSetup = (source: PortableSpaceSourceRecord) => {
+    const command = buildRemoteApplyCommand({ source: source.endpoint });
     void copyTextToClipboard(command)
       .then(() => { pushToast({ tone: 'success', text: t('st.portable.colabCopied') }); })
       .catch((error: unknown) => { setFeedback({ tone: 'error', text: errorText(locale, error) }); });
@@ -458,7 +458,7 @@ export function PortableSpacesCard({
         {
           key: 'copy-colab',
           label: t('st.portable.copyColabMenu'),
-          run: () => { copyColab(source); },
+          run: () => { copyRemoteSetup(source); },
         },
         {
           key: 'unsubscribe',
@@ -491,7 +491,7 @@ export function PortableSpacesCard({
       {
         key: 'copy-colab',
         label: t('st.portable.copyColabMenu'),
-        run: () => { copyColab(source); },
+        run: () => { copyRemoteSetup(source); },
       },
       {
         key: 'remove',
