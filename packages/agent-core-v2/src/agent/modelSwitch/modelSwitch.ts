@@ -43,6 +43,7 @@ export interface ModelSwitchReceipt {
   readonly binding?: { readonly model: string; readonly thinking: string };
   readonly windowEpoch?: number;
   readonly summaryGenerated?: boolean;
+  readonly notice?: string;
   readonly error?: { readonly code: string; readonly message: string };
 }
 

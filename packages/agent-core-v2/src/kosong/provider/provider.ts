@@ -6,6 +6,11 @@ import type { Event, IWaitUntil } from '#/_base/event';
 import type { RequestIdentityPolicy } from '#/kosong/requestIdentity/requestIdentityPolicy';
 import type { ImagePolicyConfig } from '#/kosong/provider/providerImagePolicy';
 import type { GenerationParameters } from '#/kosong/contract/generationParameters';
+import {
+  DEFAULT_PROVIDER_TRUST_TIER,
+  PROVIDER_TRUST_TIERS,
+  type ProviderTrustTier,
+} from '#/kosong/provider/trustTier';
 import type {
   AnthropicMessageThreadsLayer,
   ProviderTransportDefaults,
@@ -13,9 +18,11 @@ import type {
   ResponsesWebSocketLayer,
 } from '#/kosong/provider/requestCompression';
 
+export { DEFAULT_PROVIDER_TRUST_TIER, PROVIDER_TRUST_TIERS };
 export type {
   AnthropicMessageThreadsLayer,
   ProviderTransportDefaults,
+  ProviderTrustTier,
   RequestCompressionLayer,
   ResponsesWebSocketLayer,
 };
@@ -43,6 +50,7 @@ export type ProviderDecisionConfig = Partial<Record<DecisionProtocol, ProviderDe
 export interface ProviderConfig {
   modelSource?: ModelSource;
   enabled?: boolean;
+  trustTier?: ProviderTrustTier;
 
   baseUrl?: string;
   decisionEndpoint?: string;

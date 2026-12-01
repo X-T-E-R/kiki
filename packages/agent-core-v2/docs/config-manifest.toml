@@ -935,6 +935,7 @@ enter_approval_timeout_ms = 60000
 # [providers."<name>"]
   # model_source: "static" | "discover" | "oauth-catalog"
   # enabled: boolean
+  # trust_tier: "trusted_paid" | "shared_lab" | "untrusted_ephemeral"
   # base_url: string
   # decision_endpoint: string
   # decision: object

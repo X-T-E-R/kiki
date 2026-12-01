@@ -346,6 +346,8 @@ export class AgentToolPolicyService extends Disposable implements IAgentToolPoli
       taskTools: profile.toolOverride?.tools === undefined ? undefined : [...profile.toolOverride.tools],
       deliveryMode: this.delivery.current?.effectiveMode() ?? 'reply',
       sendMessageActive,
+      modelAlias: profile.modelAlias,
+      parentAgentId: this.scope.parentAgentId,
     });
     if (this.noted) return;
     this.noted = true;

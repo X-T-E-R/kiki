@@ -210,6 +210,11 @@ export interface WorkspaceStateSnapshot {
       readonly scope: string;
       readonly runtimeId: string;
     }[];
+    readonly agentsMdEntries?: readonly /* LoadedAgentsMdEntry — packages/agent-core-v2/src/agent/profile/context.ts */ {
+      readonly path: string;
+      readonly content: string;
+      readonly isGlobal: boolean;
+    }[];
   };
   // src/workspace/workspaceSkillCatalog/workspaceSkillCatalogService.ts
   'workspaceSkillCatalog.contributions': Map<string, {
@@ -3455,6 +3460,7 @@ export interface AgentStateSnapshot {
         readonly purpose: 'connectivity_probe';
       });
       readonly retry?: 'never';
+      readonly streamIdleTimeoutMs?: number;
       readonly unmarkedOpaquePolicy?: 'retain' | 'omit';
     };
     readonly systemPrompt: string;
@@ -4261,6 +4267,7 @@ export interface AgentStateSnapshot {
     readonly providerConfig: /* ProviderConfig — packages/agent-core-v2/src/kosong/provider/provider.ts */ {
       modelSource?: 'static' | 'discover' | 'oauth-catalog';
       enabled?: boolean;
+      trustTier?: 'trusted_paid' | 'shared_lab' | 'untrusted_ephemeral';
       baseUrl?: string;
       decisionEndpoint?: string;
       decision?: Partial<Record<'system_one' | 'pair_score' | 'openai_decisions', /* ProviderDecisionCapability — packages/agent-core-v2/src/kosong/provider/provider.ts */ {
@@ -4531,6 +4538,7 @@ export interface AgentStateSnapshot {
       };
       readonly windowEpoch?: number;
       readonly summaryGenerated?: boolean;
+      readonly notice?: string;
       readonly error?: {
         readonly code: string;
         readonly message: string;
@@ -8807,6 +8815,7 @@ export interface AgentStateSnapshot {
       };
       readonly windowEpoch?: number;
       readonly summaryGenerated?: boolean;
+      readonly notice?: string;
       readonly error?: {
         readonly code: string;
         readonly message: string;

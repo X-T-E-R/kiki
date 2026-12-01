@@ -28,7 +28,7 @@ import type {
 } from '#/kosong/model/model';
 import type { GenerationParameters } from '#/kosong/model/parameters';
 import type { ThinkingConfig } from '#/kosong/model/thinking';
-import { ENV_MODEL_PROVIDER_KEY, type OAuthRef, type ProviderConfig, type ProviderDecisionCapability, type ProviderDecisionConfig, type ProvidersSection } from '#/kosong/provider/provider';
+import { ENV_MODEL_PROVIDER_KEY, PROVIDER_TRUST_TIERS, type OAuthRef, type ProviderConfig, type ProviderDecisionCapability, type ProviderDecisionConfig, type ProvidersSection } from '#/kosong/provider/provider';
 import type { ImagePolicyConfig } from '#/kosong/provider/providerImagePolicy';
 import { ProtocolSchema } from '#/kosong/protocol/protocol';
 import { RequestIdentityPolicySchema } from '#/kosong/requestIdentity/requestIdentityPolicy';
@@ -52,6 +52,8 @@ export const ProviderTypeSchema = z.string();
 export { OAuthRefSchema };
 
 export const ModelSourceSchema = z.enum(['static', 'discover', 'oauth-catalog']);
+
+export const ProviderTrustTierSchema = z.enum(PROVIDER_TRUST_TIERS);
 
 const ImageMimeSchema = z.preprocess(
   (value) => {
@@ -125,6 +127,7 @@ type _AssertProviderDecisionConfig = AssertExact<Equal<z.infer<typeof ProviderDe
 const ProviderConfigObjectSchema = z.object({
   modelSource: ModelSourceSchema.optional(),
   enabled: z.boolean().optional(),
+  trustTier: ProviderTrustTierSchema.optional(),
 
   baseUrl: z.string().optional(),
   decisionEndpoint: z.string().optional(),
@@ -514,7 +517,7 @@ function collectOverrideRoutingDiagnostics(rawModels: unknown): ConfigDiagnostic
   const diagnostics: ConfigDiagnostic[] = [];
   for (const [alias, entry] of Object.entries(rawModels)) {
     if (!isPlainObject(entry) || !isPlainObject(entry['overrides'])) continue;
-    const rejected = Object.keys(entry['overrides']).filter((key) => OVERRIDE_ROUTING_KEYS.has(key)).sort();
+    const rejected = Object.keys(entry['overrides']).filter((key) => OVERRIDE_ROUTING_KEYS.has(key)).toSorted();
     if (rejected.length === 0) continue;
     diagnostics.push({
       domain: MODELS_SECTION,

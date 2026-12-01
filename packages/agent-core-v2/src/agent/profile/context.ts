@@ -30,6 +30,7 @@ export interface PrepareSystemPromptContextOptions {
   readonly additionalDirs?: readonly string[];
   readonly preloadedAgentsMd?: LoadedAgentsMd;
   readonly inheritance?: AgentsMdInheritance;
+  readonly excludeGlobal?: boolean;
   readonly cwdListing?: string;
   readonly additionalDirsInfo?: string;
 }
@@ -45,7 +46,10 @@ export async function prepareSystemPromptContext(
     options?.cwdListing ?? listDirectory(deps, workDir),
     options?.preloadedAgentsMd !== undefined
       ? Promise.resolve(options.preloadedAgentsMd)
-      : loadAgentsMdForRoots(deps, brandHome, [workDir], { inheritance: options?.inheritance }),
+      : loadAgentsMdForRoots(deps, brandHome, [workDir], {
+          inheritance: options?.inheritance,
+          excludeGlobal: options?.excludeGlobal,
+        }),
     options?.additionalDirsInfo ?? loadAdditionalDirsInfo(deps, additionalDirs),
   ]);
   return {
@@ -77,11 +81,18 @@ export async function loadAgentsMdDetailed(
   return loadAgentsMdForRoots(deps, brandHome, [workDir], options);
 }
 
+export interface LoadedAgentsMdEntry {
+  readonly path: string;
+  readonly content: string;
+  readonly isGlobal: boolean;
+}
+
 export interface LoadedAgentsMd {
   readonly content: string;
   readonly warning: string | undefined;
   readonly paths: readonly string[];
   readonly files?: readonly InstructionFile[];
+  readonly entries?: readonly LoadedAgentsMdEntry[];
 }
 
 export const AGENTS_MD_PLAIN_NAMES = ['AGENTS.md', 'agents.md'] as const;
@@ -138,6 +149,7 @@ export interface AgentsMdInheritance {
 
 export interface LoadAgentsMdOptions {
   readonly inheritance?: AgentsMdInheritance;
+  readonly excludeGlobal?: boolean;
 }
 
 export async function loadAgentsMdForRoots(
@@ -153,8 +165,8 @@ export async function loadAgentsMdForRoots(
     loadWarnings.push(message);
   };
 
-  const collect = async (path: string): Promise<boolean> => {
-    const file = await readAgentFile(deps, path, warnLoad);
+  const collect = async (path: string, isGlobal: boolean): Promise<boolean> => {
+    const file = await readAgentFile(deps, path, warnLoad, isGlobal);
     if (file === undefined) return false;
     const key = normalize(file.path);
     if (seen.has(key)) return false;
@@ -194,29 +206,29 @@ export async function loadAgentsMdForRoots(
       ),
     )
   ).some(Boolean);
-  if (!hasWorkspaceOverride) {
+  if (!hasWorkspaceOverride && options.excludeGlobal !== true) {
     const userFile = await findAgentsMdPath(deps, brandDir);
     if (stack && baseDir !== undefined) {
       const baseFile = await findAgentsMdPath(deps, baseDir);
-      if (baseFile !== undefined) await collect(baseFile);
+      if (baseFile !== undefined) await collect(baseFile, true);
     }
-    if (userFile !== undefined) await collect(userFile);
+    if (userFile !== undefined) await collect(userFile, true);
     if (!stack && userFile === undefined && baseDir !== undefined) {
       const baseFile = await findAgentsMdPath(deps, baseDir);
-      if (baseFile !== undefined) await collect(baseFile);
+      if (baseFile !== undefined) await collect(baseFile, true);
     }
   }
 
   for (const { dotKiki, plain } of workspaceFiles) {
-    if (dotKiki !== undefined) await collect(dotKiki);
-    if (plain !== undefined) await collect(plain);
+    if (dotKiki !== undefined) await collect(dotKiki, false);
+    if (plain !== undefined) await collect(plain, false);
   }
 
   for (const directory of nestedDirectories) {
     const dotKiki = await findAgentsMdPath(deps, join(directory, '.kiki'));
     const plain = await findAgentsMdPath(deps, directory);
-    if (dotKiki !== undefined) await collect(dotKiki);
-    if (plain !== undefined) await collect(plain);
+    if (dotKiki !== undefined) await collect(dotKiki, false);
+    if (plain !== undefined) await collect(plain, false);
   }
 
   const content = renderAgentFiles(discovered);
@@ -232,7 +244,64 @@ export async function loadAgentsMdForRoots(
   const paths = discovered.map((file) => normalize(file.path));
   const files = await Promise.all(discovered.map(async (file) => ({ path: normalize(await deps.fs.realpath(file.path)), version: instructionVersion(file.content),
     scope: basename(dirname(file.path)).toLowerCase() === '.kiki' ? dirname(dirname(file.path)) : dirname(file.path), runtimeId: 'local' })));
-  return { content, warning, paths, files };
+  return { content, warning, paths, files, entries: discovered };
+}
+
+/** Strips user-global home-level `AGENTS.md` entries while retaining project and workspace instructions. */
+export function filterGlobalAgentsMd(
+  loaded: LoadedAgentsMd,
+  globalDirs: readonly (string | undefined)[] = [],
+): LoadedAgentsMd {
+  if (loaded.entries !== undefined) {
+    const keptEntries = loaded.entries.filter((entry) => !entry.isGlobal);
+    const content = renderAgentFiles(keptEntries);
+    const paths = keptEntries.map((entry) => normalize(entry.path));
+    const files = loaded.files === undefined
+      ? undefined
+      : loaded.files.filter((_, index) => loaded.entries![index]?.isGlobal !== true);
+    return {
+      content,
+      warning: keptEntries.length === 0 ? undefined : loaded.warning,
+      paths,
+      files,
+      entries: keptEntries,
+    };
+  }
+  const normalizedGlobals = new Set(
+    globalDirs
+      .filter((dir): dir is string => typeof dir === 'string' && dir.trim().length > 0)
+      .map((dir) => normalizeDirKey(dir)),
+  );
+  if (normalizedGlobals.size === 0) return loaded;
+  const isGlobalPath = (filePath: string): boolean => normalizedGlobals.has(normalizeDirKey(dirname(normalize(filePath))));
+  const headerRe = /^<!-- From: (.+) -->$/gm;
+  const matches = [...loaded.content.matchAll(headerRe)];
+  let content = loaded.content;
+  if (matches.length > 0) {
+    const keptBlocks: string[] = [];
+    for (let i = 0; i < matches.length; i += 1) {
+      const start = matches[i]!.index;
+      const end = i + 1 < matches.length ? matches[i + 1]!.index : loaded.content.length;
+      const sourcePath = matches[i]![1]!;
+      if (isGlobalPath(sourcePath)) continue;
+      const block = loaded.content.slice(start, end).trim();
+      if (block.length > 0) keptBlocks.push(block);
+    }
+    content = keptBlocks.join('\n\n');
+  }
+  const paths = loaded.paths.filter((path) => !isGlobalPath(path));
+  const files = loaded.files?.filter((file) => !isGlobalPath(file.path));
+  return {
+    content,
+    warning: paths.length === 0 ? undefined : loaded.warning,
+    paths,
+    files,
+  };
+}
+
+function normalizeDirKey(dir: string): string {
+  const normalized = normalize(dir).replace(/\/+$/, '');
+  return normalized.toLowerCase();
 }
 
 export interface AgentsMdWatchRoot {
@@ -304,12 +373,14 @@ export function instructionDirectories(root: string, target: string, pathClass: 
 interface AgentFile {
   readonly path: string;
   readonly content: string;
+  readonly isGlobal: boolean;
 }
 
 async function readAgentFile(
   deps: ProfileContextDeps,
   path: string,
   warn: (message: string) => void,
+  isGlobal: boolean,
 ): Promise<AgentFile | undefined> {
   if (!(await isFile(deps, path))) {
     if (await entryExists(deps, path)) {
@@ -325,7 +396,7 @@ async function readAgentFile(
     return undefined;
   }
   if (content.length === 0) return undefined;
-  return { path, content };
+  return { path, content, isGlobal };
 }
 
 async function pathExists(deps: { readonly fs: IHostFileSystem }, path: string): Promise<boolean> {

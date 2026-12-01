@@ -192,6 +192,7 @@ interface AgentModelSwitchPayload {
   context?: readonly ContextMessage[];
   contextTokens?: number;
   previousMessageCount: number;
+  notice?: string;
 }
 
 /**
@@ -1213,6 +1214,7 @@ interface PromptModelSwitchQueuedPayload {
       };
       windowEpoch?: number;
       summaryGenerated?: boolean;
+      notice?: string;
       error?: {
         code: string;
         message: string;
@@ -1249,6 +1251,7 @@ interface PromptModelSwitchStatusPayload {
     };
     windowEpoch?: number;
     summaryGenerated?: boolean;
+    notice?: string;
     error?: {
       code: string;
       message: string;

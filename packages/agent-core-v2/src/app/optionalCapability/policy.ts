@@ -1,6 +1,7 @@
 import { createDecorator, type ServiceIdentifier } from '#/_base/di/instantiation';
 import type { Event } from '#/_base/event';
 import type { ConfigOrigin } from '#/app/config/config';
+import type { ProviderTrustTier } from '#/kosong/provider/trustTier';
 
 import type {
   CapabilityAdmission,
@@ -37,6 +38,9 @@ export interface AgentCapabilityContext {
   readonly taskTools?: readonly string[];
   readonly deliveryMode?: 'reply' | 'message';
   readonly sendMessageActive?: boolean;
+  readonly modelAlias?: string;
+  readonly parentAgentId?: string;
+  readonly trustTier?: ProviderTrustTier;
 }
 
 export interface CapabilityAdmitRequest {

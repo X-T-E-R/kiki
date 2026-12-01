@@ -15,6 +15,14 @@ import { Error2, ErrorCodes } from '#/errors';
 import { IComputerAdmissionService, isComputerMcpConfig, setComputerConnectionSelection } from '#/mcpCore/computer';
 import type { McpServerConfig } from '#/mcpCore/config-schema';
 import { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
+import { IModelService } from '#/kosong/model/model';
+import { IProviderService } from '#/kosong/provider/provider';
+import {
+  DEFAULT_PROVIDER_TRUST_TIER,
+  moreRestrictiveTrustTier,
+  resolveTrustTier,
+  type ProviderTrustTier,
+} from '#/kosong/provider/trustTier';
 
 import {
   admitOptionalCapability,
@@ -74,6 +82,8 @@ export class OptionalCapabilityPolicyService extends Service implements IOptiona
     @IAtomicDocumentStore private readonly store: IAtomicDocumentStore,
     @IBootstrapService private readonly bootstrap?: IBootstrapService,
     @ref(IComputerAdmissionService) private readonly computerAdmission?: LiveRef<IComputerAdmissionService>,
+    @ref(IModelService) private readonly models?: LiveRef<IModelService>,
+    @ref(IProviderService) private readonly providers?: LiveRef<IProviderService>,
   ) {
     super();
     this.publishComputerSelection();
@@ -183,11 +193,38 @@ export class OptionalCapabilityPolicyService extends Service implements IOptiona
       ...context,
       deliveryMode: context.deliveryMode ?? previous?.deliveryMode,
       sendMessageActive: context.sendMessageActive ?? previous?.sendMessageActive,
+      modelAlias: 'modelAlias' in context ? context.modelAlias : previous?.modelAlias,
+      parentAgentId: 'parentAgentId' in context ? context.parentAgentId : previous?.parentAgentId,
+      trustTier: 'trustTier' in context ? context.trustTier : previous?.trustTier,
     });
   }
 
   release(sessionId: string, agentId: string): void {
     this.agents.delete(this.agentKey(sessionId, agentId));
+  }
+
+  private effectiveTrustTier(sessionId: string, agentId: string | undefined): ProviderTrustTier {
+    if (agentId === undefined) return DEFAULT_PROVIDER_TRUST_TIER;
+    let effective: ProviderTrustTier = DEFAULT_PROVIDER_TRUST_TIER;
+    const visited = new Set<string>();
+    let cursor: string | undefined = agentId;
+    while (cursor !== undefined && cursor.length > 0 && !visited.has(cursor)) {
+      visited.add(cursor);
+      const record = this.agents.get(this.agentKey(sessionId, cursor));
+      if (record === undefined) break;
+      if (record.trustTier !== undefined) {
+        effective = moreRestrictiveTrustTier(effective, record.trustTier);
+      }
+      if (record.modelAlias !== undefined && this.models?.current !== undefined && this.providers?.current !== undefined) {
+        effective = moreRestrictiveTrustTier(
+          effective,
+          resolveTrustTier(record.modelAlias, this.models.current, this.providers.current),
+        );
+      }
+      if (effective === 'untrusted_ephemeral') break;
+      cursor = record.parentAgentId;
+    }
+    return effective;
   }
 
   admit(id: OptionalCapabilityId, request: CapabilityAdmitRequest): ReturnType<IOptionalCapabilityPolicy['admit']> {
@@ -210,6 +247,7 @@ export class OptionalCapabilityPolicyService extends Service implements IOptiona
       taskTools: agent?.taskTools,
       computerServers: this.computerServers,
       platformDefaultOff: this.isPlatformDefaultOff(id, state),
+      trustTier: id === 'memory' ? this.effectiveTrustTier(request.sessionId, request.agentId) : undefined,
     });
   }
 

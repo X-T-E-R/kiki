@@ -17,11 +17,12 @@ export interface ModelSwitchCompletion {
 export const modelSwitchCompletionsKey = defineState('modelSwitch.completions', (): Map<string, ModelSwitchCompletion> => new Map())
   .replayable({ schema: z.custom<Map<string, ModelSwitchCompletion>>() })
   .on(AgentModelSwitch, (s, e) => {
-    s.set(e.operationId, { input: e.input, receipt: {
+    const base: ModelSwitchReceipt = {
       operationId: e.operationId, agentId: e.agentId, state: 'completed', fromModel: e.fromModel,
       toModel: e.toModel, mode: e.mode, binding: { model: e.toModel, thinking: e.thinking },
       windowEpoch: e.newEpoch, summaryGenerated: e.summaryGenerated,
-    } });
+    };
+    s.set(e.operationId, { input: e.input, receipt: e.notice === undefined ? base : { ...base, notice: e.notice } });
   });
 
 export interface ModelSwitchInputReference {

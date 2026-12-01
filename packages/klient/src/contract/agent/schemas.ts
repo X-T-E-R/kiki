@@ -152,6 +152,7 @@ export const setModelPayloadSchema = /* @__PURE__ */ z.object({
 export const setModelResultSchema = /* @__PURE__ */ z.object({
   model: z.string(),
   providerName: z.string().optional(),
+  notice: z.string().optional(),
 });
 
 export const setEffortPayloadSchema = /* @__PURE__ */ z.object({

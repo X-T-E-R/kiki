@@ -78,6 +78,7 @@ export class WorkspaceInstructionsService
         agentsMdWarning: result.warning,
         agentsMdPaths: result.paths,
         agentsMdFiles: result.files,
+        agentsMdEntries: result.entries,
       };
       const changed =
         next.agentsMd !== this.current.agentsMd ||
@@ -96,6 +97,7 @@ export class WorkspaceInstructionsService
     const currentWarning = (): string | undefined => this.current.agentsMdWarning;
     const currentPaths = (): readonly string[] | undefined => this.current.agentsMdPaths;
     const currentFiles = () => this.current.agentsMdFiles;
+    const currentEntries = () => this.current.agentsMdEntries;
     return {
       _serviceBrand: undefined,
       ready: this.ready,
@@ -111,6 +113,9 @@ export class WorkspaceInstructionsService
       },
       get agentsMdFiles() {
         return currentFiles();
+      },
+      get agentsMdEntries() {
+        return currentEntries();
       },
     };
   }

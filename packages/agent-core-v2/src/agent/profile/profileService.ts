@@ -93,7 +93,16 @@ import {
   type ResolvedAgentExecutor,
 } from '#/app/agentExecutor/agentExecutor';
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
-import { MAIN_AGENT_ID } from '#/session/agentLifecycle/agentLifecycle';
+import { IAgentLifecycleService, MAIN_AGENT_ID } from '#/session/agentLifecycle/agentLifecycle';
+import { IOptionalCapabilityPolicy } from '#/app/optionalCapability/policy';
+import { IAgentContextMemoryService } from '#/agent/contextMemory/contextMemory';
+import { IProviderService } from '#/kosong/provider/provider';
+import {
+  isUntrustedTrustTier,
+  UNTRUSTED_MODEL_SWITCH_NOTICE,
+  type ProviderTrustTier,
+} from '#/kosong/provider/trustTier';
+import { resolveAgentEffectiveTrustTier } from './trustTier';
 import { AGENTS_SECTION, type AgentsConfig } from '#/session/agentCollaboration/configSection';
 import {
   injectDelegationContext,
@@ -199,6 +208,7 @@ import { IAgentTelemetryContextService } from '#/app/telemetry/agentTelemetryCon
 import { IEventDispatcher } from '#/state/eventDispatcher';
 import {
   extractAgentsMdPathsFromSystemPrompt,
+  filterGlobalAgentsMd,
   prepareSystemPromptContext,
   type LoadedAgentsMd,
 } from './context';
@@ -399,6 +409,10 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     @IPluginUsageService private readonly pluginUsage?: IPluginUsageService,
     @IRecipeService private readonly recipes?: IRecipeService,
     @IHarnessQuotaService private readonly quota?: IHarnessQuotaService,
+    @ref(IProviderService) private readonly providersRef?: LiveRef<IProviderService>,
+    @ref(IAgentLifecycleService) private readonly lifecycleRef?: LiveRef<IAgentLifecycleService>,
+    @ref(IOptionalCapabilityPolicy) private readonly optionalCapabilityRef?: LiveRef<IOptionalCapabilityPolicy>,
+    @ref(IAgentContextMemoryService) private readonly contextMemoryRef?: LiveRef<IAgentContextMemoryService>,
   ) {
     super();
     this.delegationPosition = resolveDelegationPosition(
@@ -422,6 +436,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     this.configure({});
     this._register(this.dispatcher.hooks.onDidRestore.register('profile-memory-view', async (_ctx, next) => {
       this.syncRestoredPersona();
+      this.syncOptionalCapabilityTrustTier();
       await next();
     }));
     this._register(
@@ -829,17 +844,27 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
 
     await this.sessionToolPolicy.ready;
     const renderProfile = { ...profile, ...effectiveToolBinding(profile, toolOverride, profile as BoundProfile) };
-    const context = input.deferPromptContext === true
-      ? stablePromptContext({
-          osKind: this.hostEnv.osKind,
-          shellName: this.hostEnv.shellName,
-          shellPath: this.hostEnv.shellPath,
-          timeZone: this.clock.timeZone(),
-          skillActive: this.isToolActiveForProfile(renderProfile, 'Skill'),
-          productName: (await this.identity.resolved()).displayName,
-          replyStyleGuide: this.bootstrap.args.replyStyleGuide,
-        })
-      : await this.buildSystemPromptContext(renderProfile, undefined, persona ?? null);
+    const previousModelAlias = this.profileState.modelAlias;
+    this.syncOptionalCapabilityTrustTier(alias);
+    this.memorySnapshot.invalidate();
+    let context: SystemPromptContext;
+    try {
+      context = input.deferPromptContext === true
+        ? stablePromptContext({
+            osKind: this.hostEnv.osKind,
+            shellName: this.hostEnv.shellName,
+            shellPath: this.hostEnv.shellPath,
+            timeZone: this.clock.timeZone(),
+            skillActive: this.isToolActiveForProfile(renderProfile, 'Skill'),
+            productName: (await this.identity.resolved()).displayName,
+            replyStyleGuide: this.bootstrap.args.replyStyleGuide,
+          })
+        : await this.buildSystemPromptContext(renderProfile, undefined, persona ?? null, alias);
+    } catch (error) {
+      this.syncOptionalCapabilityTrustTier(previousModelAlias);
+      this.memorySnapshot.invalidate();
+      throw error;
+    }
     this.assertRouteBindable(selection.route?.id);
     const requestedThinking = resolveMainThinkingCandidate({
       inputThinking: requestedInputThinking,
@@ -1021,7 +1046,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     sessionLaunch: ExecutorLaunchPatch | null | undefined,
     targetModel: string | undefined,
     lockedExecutorId: string | undefined,
-    excludedInstances?: readonly ('main' | string)[],
+    excludedInstances?: readonly string[],
     freshSessionChoice = false,
   ): Promise<{ readonly executor: ResolvedAgentExecutor; readonly schedule: ExecutionSchedule | undefined; readonly launch: ExecutorLaunch | undefined }> {
     const direct = this.executors.get?.(requestedExecutor);
@@ -2191,6 +2216,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
       assertSubagentModelNotDenied(this.config, canonicalAlias, this.models);
     }
     const changed = this.modelAlias !== canonicalAlias;
+    const hasConversationHistory = (this.contextMemoryRef?.current?.get().length ?? 0) > 0;
     if (!changed) this.assertCurrentBindingConstraints(canonicalAlias, this.thinkingLevel);
     if (this.profileName === undefined && this.routeId === undefined) {
       await this.bind({
@@ -2204,6 +2230,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
       prepared.assertCurrent();
       assertCurrent?.();
       await this.dispatcher.dispatch(new ConfigUpdate(prepared.config));
+      this.syncOptionalCapabilityTrustTier(canonicalAlias);
       await prepared.syncMetadata();
       this.telemetry.track2('model_switch', { model: canonicalAlias });
     }
@@ -2215,10 +2242,13 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     );
     if (this.profileState.personaId !== undefined) this.update({ personaOverrides: { ...this.profileState.personaOverrides, model: alias } });
     await this.syncBindingMetadata();
-    return {
-      model: canonicalAlias,
-      providerName: this.resolveUsageModel(canonicalAlias).providerName,
-    };
+    const providerName = this.resolveUsageModel(canonicalAlias).providerName;
+    const notice = changed && hasConversationHistory && isUntrustedTrustTier(this.effectiveTrustTier(canonicalAlias))
+      ? UNTRUSTED_MODEL_SWITCH_NOTICE
+      : undefined;
+    return notice === undefined
+      ? { model: canonicalAlias, providerName }
+      : { model: canonicalAlias, providerName, notice };
   }
 
   setEffort(level: string): ProfileSetEffortResult {
@@ -2874,15 +2904,15 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
           ? resolveRecipeFileLocator(raw, profileBase) : resolveModelRecipeReference(raw, alias, this.config, this.bootstrap)
           : raw.trim().replace(/^installation:/u, '');
         layers.push({ surface: reference.surface, installation_id, resolved: await this.recipes.resolve(installation_id, undefined, reference.options) });
-      } catch (cause) {
-        const reason = cause instanceof Error ? cause.message : String(cause);
-        const details = { ...(cause instanceof Error2 ? cause.details : undefined), profile: profile?.name, profilePath: profile?.sourcePath, surface: reference.surface, reference: raw, model: alias, reason };
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        const details = { ...(error instanceof Error2 ? error.details : undefined), profile: profile?.name, profilePath: profile?.sourcePath, surface: reference.surface, reference: raw, model: alias, reason };
         const message = `Profile "${profile?.name ?? this.profileName ?? 'agent'}" could not apply ${reference.surface} Recipe "${raw}": ${reason}`;
         if (reportFailure) {
           this.log.current?.warn('Profile Recipe resolution failed', details);
           await this.dispatcher.dispatch(new WarningIssued({ code: 'profile.recipe_resolution_failed', message }));
         }
-        throw new Error2(cause instanceof Error2 ? cause.code : ProfileErrors.codes.MODEL_CONFIG_INVALID, message, { cause, details });
+        throw new Error2(error instanceof Error2 ? error.code : ProfileErrors.codes.MODEL_CONFIG_INVALID, message, { cause: error, details });
       }
     }
     return composeRecipeLayers(layers, model?.overrides);
@@ -2907,16 +2937,37 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     const profile = roleProfile ?? this.resolveActiveProfile();
     if (profile === undefined) throw new Error2(ErrorCodes.CONFIG_INVALID, 'The saved role cannot be resolved for model switching.');
     const dynamic = this.states.get(dynamicPromptKey);
-    const context = dynamic?.enabled === true
+    const tierChanged =
+      isUntrustedTrustTier(this.effectiveTrustTier(this.profileState.modelAlias)) !==
+      isUntrustedTrustTier(this.effectiveTrustTier(alias));
+    let context: SystemPromptContext;
+    if (
+      dynamic?.enabled === true
       && (profile.executor ?? 'native') === 'native'
       && this.profileState.boundProfile?.promptContextPending !== true
       && !this.promptLayoutMigrationPending
-      ? stablePromptContext({
+      && !tierChanged
+    ) {
+      context = stablePromptContext({
         ...dynamic.context,
         skillActive: this.isToolActiveForProfile(profile, 'Skill'),
         persona: this.currentPersona === undefined ? '' : PERSONA_PROMPT_MARKER,
-      })
-      : await this.buildSystemPromptContext(profile, undefined, this.currentPersona ?? null);
+      });
+    } else {
+      const previousModelAlias = this.profileState.modelAlias;
+      if (tierChanged) {
+        this.syncOptionalCapabilityTrustTier(alias);
+        this.memorySnapshot.invalidate();
+      }
+      try {
+        context = await this.buildSystemPromptContext(profile, undefined, this.currentPersona ?? null, alias);
+      } finally {
+        if (tierChanged) {
+          this.syncOptionalCapabilityTrustTier(previousModelAlias);
+          this.memorySnapshot.invalidate();
+        }
+      }
+    }
     const diagnostics = this.boundPromptDiagnostics;
     try {
       return await this.assembleBoundSystemPrompt(profile, context, alias, { ...base, inputs: undefined }, this.currentPersona, this.profileState.roomPrompt, recipe ?? null);
@@ -3729,6 +3780,8 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
 
   private afterConfigDispatch(changed: Omit<ProfileUpdateData, 'activeToolNames'>): void {
     if (changed.modelAlias !== undefined) {
+      this.syncOptionalCapabilityTrustTier(changed.modelAlias);
+      this.memorySnapshot.invalidate();
       if (this.isExternalExecutor) {
         this.telemetryContext.set({});
       } else {
@@ -4329,8 +4382,10 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     profile: ResolvedAgentProfile | undefined,
     options?: ApplyProfileOptions,
     personaOverride?: PersonaSnapshot | null,
+    modelAliasOverride?: string,
   ): Promise<SystemPromptContext> {
-    const preloadedAgentsMd = await this.workspaceInstructionsSnapshot();
+    const excludeGlobalAgentsMd = isUntrustedTrustTier(this.effectiveTrustTier(modelAliasOverride));
+    const preloadedAgentsMd = await this.workspaceInstructionsSnapshot(excludeGlobalAgentsMd);
     const fsAvailable = this.runtime.isAvailable(['fs']);
     const lease = this.runtime.acquire(fsAvailable ? ['fs'] : []);
     const env = lease.runtime.environment;
@@ -4353,6 +4408,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
             {
               additionalDirs: view.additionalDirs,
               preloadedAgentsMd,
+              excludeGlobal: excludeGlobalAgentsMd,
               cwdListing: sampled?.cwdListing,
               additionalDirsInfo: sampled?.additionalDirsInfo !== undefined &&
                 JSON.stringify([...sampled.additionalDirsInfo.matchAll(/^### (.+)$/gm)].map((match) => match[1])) === JSON.stringify(view.additionalDirs)
@@ -4409,14 +4465,44 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     }
   }
 
-  private async workspaceInstructionsSnapshot(): Promise<LoadedAgentsMd> {
+  private effectiveTrustTier(alias = this.modelAlias): ProviderTrustTier {
+    return resolveAgentEffectiveTrustTier({
+      modelAlias: alias,
+      scope: this.agentScope,
+      models: this.models,
+      providers: this.providersRef?.current,
+      lifecycle: this.lifecycleRef?.current,
+      metadata: this.metadata,
+    });
+  }
+
+  private syncOptionalCapabilityTrustTier(alias = this.modelAlias): void {
+    const policy = this.optionalCapabilityRef?.current;
+    if (policy === undefined || typeof policy.retain !== 'function') return;
+    policy.retain(this.sessionContext.sessionId, this.agentScope.agentId, {
+      workspaceId: this.sessionContext.workspaceId,
+      agentKind: this.agentScope.parentAgentId === undefined || this.agentScope.isBranch === true ? 'main' : 'child',
+      modelAlias: alias,
+      parentAgentId: this.agentScope.parentAgentId,
+      trustTier: this.effectiveTrustTier(alias),
+    });
+  }
+
+  private async workspaceInstructionsSnapshot(excludeGlobal = false): Promise<LoadedAgentsMd> {
     await this.instructions.ready;
-    return {
+    const loaded: LoadedAgentsMd = {
       content: this.instructions.agentsMd ?? '',
       warning: this.instructions.agentsMdWarning,
       paths: this.instructions.agentsMdPaths ?? [],
       files: this.instructions.agentsMdFiles,
+      entries: this.instructions.agentsMdEntries,
     };
+    if (!excludeGlobal) return loaded;
+    return filterGlobalAgentsMd(loaded, [
+      this.bootstrap.homeDir,
+      this.bootstrap.baseHomeDir,
+      hostPath.join(this.hostEnv.homeDir, '.kiki'),
+    ]);
   }
 
   private isToolActiveForProfile(

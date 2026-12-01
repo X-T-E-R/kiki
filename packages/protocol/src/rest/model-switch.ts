@@ -20,6 +20,7 @@ export const modelSwitchReceiptSchema = /* @__PURE__ */ z.object({
   binding: z.object({ model: z.string(), thinking: z.string() }).optional(),
   windowEpoch: z.number().int().nonnegative().optional(),
   summaryGenerated: z.boolean().optional(),
+  notice: z.string().optional(),
   error: z.object({ code: z.string(), message: z.string() }).optional(),
 });
 

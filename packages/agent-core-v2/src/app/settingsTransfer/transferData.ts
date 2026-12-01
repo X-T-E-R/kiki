@@ -117,7 +117,10 @@ export function projectConfig(domain: string, value: unknown, credentials: boole
   if (domain === 'notifications') record['credential_values'] ??= {};
   if (domain === 'providers') {
     for (const entry of Object.values(record)) {
-      if (isPlainObject(entry) && entry['oauth'] !== undefined) {
+      if (!isPlainObject(entry)) continue;
+      delete entry['trustTier'];
+      delete entry['trust_tier'];
+      if (entry['oauth'] !== undefined) {
         delete entry['oauth'];
         notices.add('externalLogins');
       }

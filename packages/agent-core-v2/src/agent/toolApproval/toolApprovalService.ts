@@ -124,7 +124,7 @@ export class AgentToolApprovalService extends Service implements IAgentToolAppro
     origin: string,
     approvalId?: string,
   ): Promise<BeforeExecuteDecision | undefined> {
-    const yolo = this.modeService.mode === 'yolo';
+    const yolo = this.modeService.mode === 'yolo' && origin !== 'untrusted-tier-guard';
     const name = context.toolCall.name;
     const action = context.execution.description ?? `Approve ${name}`;
     const display =

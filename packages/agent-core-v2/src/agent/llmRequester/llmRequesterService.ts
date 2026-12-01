@@ -27,7 +27,9 @@ import { IAgentTokenCountingService } from '#/agent/tokenCounting/tokenCounting'
 import { wrapSystemReminder } from '#/agent/systemReminder/systemReminder';
 import { IAgentCognitionAnchorService } from '#/agent/cognition/cognitionAnchor';
 import { IAgentProfileService, type ProfileModelContext } from '#/agent/profile/profile';
+import { resolveAgentEffectiveTrustTier } from '#/agent/profile/trustTier';
 import { injectDelegationContext } from '#/agent/profile/delegationContext';
+import { IAgentLifecycleService } from '#/session/agentLifecycle/agentLifecycle';
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { IAgentStateService } from '#/agent/state/agentState';
 import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
@@ -426,6 +428,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
     @ref(IPluginExtensionPortRegistryReader) private readonly extensions?: LiveRef<IPluginExtensionPortRegistryReader>,
     @ref(IAgentPluginStateService) private readonly pluginStates?: LiveRef<IAgentPluginStateService>,
     @ref(IProtocolAdapterRegistry) private readonly protocolAdapters?: LiveRef<IProtocolAdapterRegistry>,
+    @ref(IAgentLifecycleService) private readonly agentLifecycle?: LiveRef<IAgentLifecycleService>,
   ) {
     super();
     this._register(toDisposable(() => {
@@ -2011,6 +2014,14 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
     const sections = await this.extensions?.current?.renderPromptSections({
       sessionId: this.sessionContext.sessionId, agentId: this.agentContext.agentId, workspaceId: this.sessionContext.workspaceId,
       profileName: this.profile.data().profileName, modelAlias: resolved.modelAlias, workspaceRoot: this.sessionContext.cwd,
+      trustTier: resolveAgentEffectiveTrustTier({
+        modelAlias: resolved.modelAlias,
+        scope: this.agentContext,
+        models: this.modelService,
+        providers: this.providers,
+        lifecycle: this.agentLifecycle?.current,
+        metadata: this.sessionMetadata,
+      }),
     });
     const windowKey = JSON.stringify([
       this.states.get(contextWindowEpochKey),

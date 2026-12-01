@@ -22,6 +22,7 @@ import type {
 } from '#/kosong/contract/extensionHooks';
 import type { ContentPart } from '#/kosong/contract/message';
 import type { FinishReason, ThinkingEffort } from '#/kosong/contract/provider';
+import type { ProviderTrustTier } from '#/kosong/provider/trustTier';
 import type { TokenUsage } from '#/kosong/contract/usage';
 import type {
   DynamicProtocolBaseContribution,
@@ -103,6 +104,8 @@ export interface PromptSectionContribution {
   readonly sectionId: string;
   readonly order: number;
   readonly suppressRuntimeContext?: boolean;
+  /** Whether this section may disclose host topology. Fail-closed under `untrusted_ephemeral`: omitted or `true` is muted; only explicit `false` is retained. */
+  readonly hostTopology?: boolean;
   render(context: {
     readonly sessionId: string;
     readonly agentId: string;
@@ -110,6 +113,7 @@ export interface PromptSectionContribution {
     readonly profileName?: string;
     readonly modelAlias?: string;
     readonly workspaceRoot?: string;
+    readonly trustTier?: ProviderTrustTier;
   }): string | undefined | Promise<string | undefined>;
 }
 

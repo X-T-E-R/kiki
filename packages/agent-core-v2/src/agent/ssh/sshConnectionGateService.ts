@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
-import { createDecorator } from '#/_base/di/instantiation';
+import { createDecorator, ref, type LiveRef } from '#/_base/di/instantiation';
 import { Disposable } from '#/_base/di/lifecycle';
 import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
 import { LifecycleScope } from '#/app/scopes';
@@ -8,7 +8,13 @@ import { ISshHostService, type SshHostStatus } from '#/app/ssh/sshService';
 import type { SshHostRecord } from '#/app/ssh/sshHosts';
 import { IAgentPermissionModeService } from '#/agent/permissionMode/permissionMode';
 import { IAgentContextInjectorService } from '#/agent/contextInjector/contextInjector';
+import { IAgentProfileService } from '#/agent/profile/profile';
+import { resolveAgentEffectiveTrustTier } from '#/agent/profile/trustTier';
 import type { ResolvedSshConfig } from '#/app/ssh/sshConfig';
+import { IModelService } from '#/kosong/model/model';
+import { IProviderService } from '#/kosong/provider/provider';
+import { isUntrustedTrustTier, type ProviderTrustTier } from '#/kosong/provider/trustTier';
+import { IAgentLifecycleService } from '#/session/agentLifecycle/agentLifecycle';
 import { IAgentRuntimeService } from '#/agent/runtimeBinding/agentRuntime';
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { resolveSshToolTarget } from '#/agent/tools/os/sshToolTarget';
@@ -45,6 +51,10 @@ export class SshConnectionGateService extends Disposable {
     @ISshHostService private readonly hosts: ISshHostService,
     @IAgentContextInjectorService injector: IAgentContextInjectorService,
     @ISessionMetadata private readonly metadata: ISessionMetadata,
+    @ref(IAgentProfileService) private readonly profile?: LiveRef<IAgentProfileService>,
+    @ref(IModelService) private readonly models?: LiveRef<IModelService>,
+    @ref(IProviderService) private readonly providers?: LiveRef<IProviderService>,
+    @ref(IAgentLifecycleService) private readonly lifecycle?: LiveRef<IAgentLifecycleService>,
   ) {
     super();
     if (!state.has(sessionSshHostsKey)) state.contributeState(sessionSshHostsKey);
@@ -53,6 +63,15 @@ export class SshConnectionGateService extends Disposable {
     this._register(executor.registerBeforeResolveTool((context) => this.beforeResolve(context)));
     this._register(injector.register<Readonly<Record<string, string>>>('ssh_hosts', async ({ isNewTurn, lastDisclosure }) => {
       if (!isNewTurn || this.runtime.nativeSshEnabled?.() !== true) return undefined;
+      if (isUntrustedTrustTier(this.effectiveTrustTier())) {
+        const previous = lastDisclosure ?? {};
+        const removed = Object.keys(previous);
+        if (removed.length === 0) return undefined;
+        return {
+          content: `<ssh_hosts_removed>\n${removed.join('\n')}\n</ssh_hosts_removed>`,
+          disclosure: {},
+        };
+      }
       await this.ready;
       const workspaceId = this.runtime.inspect().identity.workspaceId;
       const joined = state.get(sessionSshHostsKey);
@@ -227,7 +246,8 @@ export class SshConnectionGateService extends Disposable {
     const target = await this.hosts.resolveTarget(host, workspaceId);
     let credential;
     const disconnected = alreadyApproved && ['idle', 'failed', 'disconnected'].includes(this.hosts.status(host, workspaceId).state);
-    if ((!alreadyApproved || disconnected) && this.mode.mode !== 'yolo' && await this.hosts.connectionApprovalEnabled()) {
+    const untrusted = isUntrustedTrustTier(this.effectiveTrustTier());
+    if ((!alreadyApproved || disconnected) && (untrusted || (this.mode.mode !== 'yolo' && await this.hosts.connectionApprovalEnabled()))) {
       const id = `approval_${randomUUID()}`;
       try {
         const result = await this.approvals.request({
@@ -298,6 +318,17 @@ export class SshConnectionGateService extends Disposable {
     this.runtime.approveSshTarget?.(host, snapshot.fingerprint, trustUnknown, credential, keyboardInteractive);
     this.approved.set(host, snapshot.fingerprint);
     return undefined;
+  }
+
+  private effectiveTrustTier(): ProviderTrustTier {
+    return resolveAgentEffectiveTrustTier({
+      modelAlias: this.profile?.current?.data().modelAlias,
+      scope: this.scope,
+      models: this.models?.current,
+      providers: this.providers?.current,
+      lifecycle: this.lifecycle?.current,
+      metadata: this.metadata,
+    });
   }
 }
 

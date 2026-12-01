@@ -22,6 +22,7 @@ const modelSwitchSchema = z.object({
   context: z.custom<readonly ContextMessage[]>().optional(),
   contextTokens: z.number().nonnegative().optional(),
   previousMessageCount: z.number().int().nonnegative(),
+  notice: z.string().optional(),
 }).superRefine((event, ctx) => {
   const direct = event.mode === 'direct';
   if (event.input.operationId !== event.operationId || event.input.mode !== event.mode

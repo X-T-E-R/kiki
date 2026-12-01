@@ -249,6 +249,7 @@ export interface ProfileModelContext {
 export interface ProfileSetModelResult {
   readonly model: string;
   readonly providerName?: string | undefined;
+  readonly notice?: string;
 }
 
 export interface ProfileSetEffortResult {
@@ -359,7 +360,7 @@ export interface IAgentProfileService {
   getRuntimeRequester(alias?: string, settings?: Record<string, unknown>): import('#/kosong/model/modelRequester').ModelRequester;
   useProfile(profile: ResolvedAgentProfile, context: SystemPromptContext): void;
   applyProfile(profile: ResolvedAgentProfile, options?: ApplyProfileOptions): Promise<void>;
-  refreshSystemPrompt(): Promise<void>;
+  refreshSystemPrompt(adoptPromptInputs?: boolean): Promise<void>;
   refreshMemorySnapshot(): Promise<void>;
   reconcileMemorySnapshot(): Promise<void>;
   reconcileSpaceSnapshot?(): Promise<void>;

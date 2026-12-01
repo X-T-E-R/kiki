@@ -287,6 +287,7 @@ interface ModelConfigForConfig {
 
 interface ProviderConfigForConfig {
   readonly type: ProviderConfig['type'];
+  readonly trustTier?: ProviderConfig['trustTier'];
   readonly requestIdentity?: ProviderConfig['requestIdentity'];
   readonly apiKey?: string;
   readonly baseUrl?: string;

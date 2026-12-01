@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import type { PluginGuiSlotContribution, PluginHttpRouteDescriptor, PluginWsTopicDescriptor } from '@kiki/protocol';
+import { ref, type LiveRef } from '#/_base/di/instantiation';
 import { Disposable, toDisposable, type IDisposable } from '#/_base/di/lifecycle';
 import { Emitter } from '#/_base/event';
 import { LifecycleScope } from '#/app/scopes';
@@ -26,6 +27,9 @@ import { IPluginExtensionPortRegistry } from '#/app/plugin/extensionSlots';
 import type { AgentExecutorContext, AgentExecutorProtocol, AgentExecutorSession } from '#/app/agentExecutor/agentExecutor';
 import type { FrozenLLMRequestSnapshot, LLMStreamTapObserver, PreBaselineRequestPatch, SettledLLMResponseSnapshot } from '#/kosong/contract/extensionHooks';
 import type { DynamicProtocolBaseContribution, DynamicProviderContribution, IDynamicProtocolExtensionRegistry } from '#/kosong/protocol/extensionRegistry';
+import { IModelService } from '#/kosong/model/model';
+import { IProviderService } from '#/kosong/provider/provider';
+import { isUntrustedTrustTier, resolveEffectiveTrustTier } from '#/kosong/provider/trustTier';
 import { IProtocolAdapterRegistry } from '#/kosong/protocol/protocol';
 import type { ExecutableToolResult } from '#/tool/toolContract';
 import type {
@@ -196,6 +200,8 @@ export class PluginExtensionPortRegistryService extends Disposable implements IP
 
   constructor(
     @IProtocolAdapterRegistry private readonly protocolAdapters: IProtocolAdapterRegistry & Partial<IDynamicProtocolExtensionRegistry>,
+    @ref(IModelService) private readonly modelService?: LiveRef<IModelService>,
+    @ref(IProviderService) private readonly providerService?: LiveRef<IProviderService>,
   ) {
     super();
   }
@@ -426,9 +432,17 @@ export class PluginExtensionPortRegistryService extends Disposable implements IP
   }
 
   async renderPromptSections(context: Parameters<PromptSectionContribution['render']>[0]): Promise<{ readonly text: string; readonly suppressRuntimeContext: boolean }> {
+    const effectiveTier = resolveEffectiveTrustTier({
+      modelAlias: context.modelAlias,
+      models: this.modelService?.current,
+      providers: this.providerService?.current,
+      parentTier: context.trustTier,
+    });
+    const untrusted = isUntrustedTrustTier(effectiveTier);
     const sections: string[] = [];
     let suppressRuntimeContext = false;
     for (const entry of this.promptSections.list()) {
+      if (untrusted && entry.value.hostTopology !== false) continue;
       const text = await this.promptSections.invoke(entry, contribution => contribution.render(context), undefined);
       if (text === undefined || text.trim().length === 0) continue;
       sections.push(text.trim());

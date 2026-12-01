@@ -2,6 +2,7 @@ import picomatch from 'picomatch';
 import { DEFAULT_AGENT_PROFILE_NAME } from '@kiki/agent-profiles/agentProfile';
 import { isBrowserOperationToolName } from '@kiki/agent-profiles/toolPolicy';
 import { qualifyMcpToolName, sanitizeMcpNamePart } from '#/mcpCore/tool-naming';
+import { isUntrustedTrustTier, type ProviderTrustTier } from '#/kosong/provider/trustTier';
 
 export const OPTIONAL_CAPABILITY_IDS = ['browser', 'computer', 'memory', 'thread', 'branch', 'web', 'send_message'] as const;
 export type OptionalCapabilityId = typeof OPTIONAL_CAPABILITY_IDS[number];
@@ -34,6 +35,7 @@ export interface CapabilityAdmissionInput {
   readonly unresolved: boolean;
   readonly computerServers?: readonly string[];
   readonly platformDefaultOff?: boolean;
+  readonly trustTier?: ProviderTrustTier;
 }
 
 export type CapabilityDenyReason =
@@ -43,6 +45,7 @@ export type CapabilityDenyReason =
   | 'session_off'
   | 'default_off'
   | 'origin_unreadable'
+  | 'untrusted_tier'
   | 'unbound';
 
 export interface CapabilityAdmission {
@@ -130,6 +133,7 @@ export function namesOptionalCapability(
 
 export function admitOptionalCapability(id: OptionalCapabilityId, input: CapabilityAdmissionInput): CapabilityAdmission {
   if (input.unresolved) return { admitted: false, reason: 'origin_unreadable' };
+  if (id === 'memory' && isUntrustedTrustTier(input.trustTier)) return { admitted: false, reason: 'untrusted_tier' };
   if (input.hostLocked && !input.allowed) return { admitted: false, reason: 'host_locked' };
   if (!input.allowed && !input.platformDefaultOff) return { admitted: false, reason: 'allowed_off' };
   if (input.workspaceHardOff) return { admitted: false, reason: 'workspace_off' };

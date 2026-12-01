@@ -25,11 +25,14 @@ const stringRecordSchema = /* @__PURE__ */ z.record(z.string(), z.string());
 
 const modelSourceSchema = /* @__PURE__ */ z.enum(['static', 'discover', 'oauth-catalog']);
 
+const providerTrustTierSchema = /* @__PURE__ */ z.enum(['trusted_paid', 'shared_lab', 'untrusted_ephemeral']);
+
 export const requestIdentityPolicySchema = RequestIdentityPolicySchema;
 
 const providerConfigObjectSchema = /* @__PURE__ */ z.object({
   modelSource: modelSourceSchema.optional(),
   enabled: z.boolean().optional(),
+  trustTier: providerTrustTierSchema.optional(),
 
   baseUrl: z.string().optional(),
   customHeaders: stringRecordSchema.optional(),

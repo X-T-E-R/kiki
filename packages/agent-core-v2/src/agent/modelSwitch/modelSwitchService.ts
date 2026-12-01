@@ -1,3 +1,4 @@
+import { ref, type LiveRef } from '#/_base/di/instantiation';
 import { Disposable } from '#/_base/di/lifecycle';
 import { registerScopedService, ScopeActivation } from '#/_base/di/scope';
 import type { IDisposable } from '#/_base/di/lifecycle';
@@ -10,6 +11,11 @@ import { IAgentStateService } from '#/agent/state/agentState';
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { IAgentLoopService } from '#/agent/loop/loop';
 import { IAgentProfileService, type PreparedModelSwitchBinding } from '#/agent/profile/profile';
+import { resolveAgentEffectiveTrustTier } from '#/agent/profile/trustTier';
+import { IModelService } from '#/kosong/model/model';
+import { IProviderService } from '#/kosong/provider/provider';
+import { isUntrustedTrustTier, UNTRUSTED_MODEL_SWITCH_NOTICE } from '#/kosong/provider/trustTier';
+import { IAgentLifecycleService } from '#/session/agentLifecycle/agentLifecycle';
 import { IAgentContextMemoryService } from '#/agent/contextMemory/contextMemory';
 import { contextRevisionKey } from '#/agent/contextMemory/contextOps';
 import { ContextSpliced } from '#/agent/contextMemory/contextEvents';
@@ -74,6 +80,9 @@ export class AgentModelSwitchService extends Disposable implements IAgentModelSw
     @ISessionContext private readonly session: ISessionContext,
     @ISessionMetadata private readonly metadata: ISessionMetadata,
     @ILogService private readonly log: ILogService,
+    @ref(IModelService) private readonly models?: LiveRef<IModelService>,
+    @ref(IProviderService) private readonly providers?: LiveRef<IProviderService>,
+    @ref(IAgentLifecycleService) private readonly lifecycle?: LiveRef<IAgentLifecycleService>,
   ) {
     super();
     this.states.contributeState(modelSwitchCompletionsKey);
@@ -89,11 +98,11 @@ export class AgentModelSwitchService extends Disposable implements IAgentModelSw
 
   async execute(input: ModelSwitchInput, options: ModelSwitchExecuteOptions = {}): Promise<ModelSwitchReceipt> {
     if (!input.operationId.trim() || !input.model.trim() || !['direct', 'compact', 'fresh'].includes(input.mode)) {
-      return Promise.reject(new Error2(ErrorCodes.REQUEST_INVALID, 'Model switch requires operationId, model and an explicit direct/compact/fresh mode.'));
+      throw new Error2(ErrorCodes.REQUEST_INVALID, 'Model switch requires operationId, model and an explicit direct/compact/fresh mode.');
     }
     if (this.active !== undefined) {
       if (this.active.input.operationId !== input.operationId) {
-        return Promise.reject(new Error2(ErrorCodes.TURN_AGENT_BUSY, 'The agent is preparing or recovering another model switch.'));
+        throw new Error2(ErrorCodes.TURN_AGENT_BUSY, 'The agent is preparing or recovering another model switch.');
       }
       this.assertSameInput(this.active.input, input);
       if (this.active.promise !== undefined) return this.active.promise;
@@ -109,7 +118,7 @@ export class AgentModelSwitchService extends Disposable implements IAgentModelSw
     const quiescence = this.compaction.isCompacting() ? undefined : options.quiescence === undefined
       ? this.loop.tryAcquireQuiescence({ pendingSteps: 'preserve', boundary: options.boundary })
       : options.quiescence();
-    if (quiescence === undefined) return Promise.reject(new Error2(ErrorCodes.TURN_AGENT_BUSY, 'Model switching requires an idle agent.'));
+    if (quiescence === undefined) throw new Error2(ErrorCodes.TURN_AGENT_BUSY, 'Model switching requires an idle agent.');
     const receipt: ModelSwitchReceipt = completed === undefined
       ? { operationId: input.operationId, agentId: this.scope.agentId, state: 'preparing', fromModel: this.profile.getModel(), toModel: input.model, mode: input.mode }
       : { ...completed.receipt, state: 'preparing' };
@@ -197,10 +206,21 @@ export class AgentModelSwitchService extends Disposable implements IAgentModelSw
       if (revision !== this.states.get(contextRevisionKey) || history !== this.context.get()) {
         throw new Error2(ErrorCodes.REQUEST_INVALID, 'The active context changed during model switch preparation. Retry against its current context.');
       }
+      const targetTier = resolveAgentEffectiveTrustTier({
+        modelAlias: binding.model,
+        scope: this.scope,
+        models: this.models?.current,
+        providers: this.providers?.current,
+        lifecycle: this.lifecycle?.current,
+        metadata: this.metadata,
+      });
+      const notice = active.input.mode === 'direct' && history.length > 0 && isUntrustedTrustTier(targetTier)
+        ? UNTRUSTED_MODEL_SWITCH_NOTICE
+        : undefined;
       active.event = new AgentModelSwitch({ operationId: active.input.operationId, input: active.input, agentId: this.scope.agentId,
         fromModel: active.receipt.fromModel, toModel: binding.model, thinking: binding.thinking, mode: active.input.mode,
         config: binding.config, contextRevision: revision, oldEpoch, newEpoch: messages === undefined ? oldEpoch : oldEpoch + 1,
-        summaryGenerated: summary !== undefined, context: messages, contextTokens, previousMessageCount: history.length });
+        summaryGenerated: summary !== undefined, context: messages, contextTokens, previousMessageCount: history.length, notice });
       if (!AgentModelSwitch.schema.safeParse(active.event.serialize()).success) {
         throw new Error2(ErrorCodes.REQUEST_INVALID, 'The prepared model switch binding and context are inconsistent.');
       }
