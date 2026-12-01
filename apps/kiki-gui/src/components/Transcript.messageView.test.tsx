@@ -206,9 +206,9 @@ describe('message view (Bot mode)', () => {
       user('u2', '第二问', 't2'), assistant('a2', '好的。', 't2'),
     ];
     const { container } = await render(timeline(blocks, 'message'));
-    const rows = [...container.querySelectorAll('[data-message-view-row="message"]')]
+    const rows = [...container.querySelectorAll<HTMLElement>('[data-message-view-row="message"]')]
       .filter((row) => row.querySelector('[data-message-origin="ordinary_final"]') !== null)
-      .map((row) => row.dataset.blockId);
+      .map((row) => row.dataset['blockId']);
     expect(rows).toEqual(['ordinary-final-a1', 'ordinary-final-a2']);
     expect(container.textContent?.match(/好的。/gu)).toHaveLength(2);
   });
@@ -242,7 +242,7 @@ describe('message view (Bot mode)', () => {
       },
     }));
     expect(container.querySelectorAll('[data-turn-tail-gap]')).toHaveLength(1);
-    expect(container.querySelector('[data-turn-tail] [data-turn-tail-gap]').dataset.turnTailGap).toBe('unknown');
+    expect(container.querySelector<HTMLElement>('[data-turn-tail] [data-turn-tail-gap]')!.dataset['turnTailGap']).toBe('unknown');
     // The message view's own no-reply line belongs to a turn that wrote text
     // and stopped; an empty completion is not doubled up here.
     expect(container.querySelector('[data-message-outcome="no-reply"]')).toBeNull();
@@ -959,7 +959,7 @@ describe('message view (Bot mode)', () => {
     expect(processView.container.querySelector('[data-process-send-message]')).toBeNull();
     const procMsg1 = processView.container.querySelector('[data-message-row="sm-ok"]');
     const procMsg2 = processView.container.querySelector('[data-message-row="sm-ok-2"]');
-    const procMsgFail = processView.container.querySelector('[data-message-row="sm-err"]');
+    const procMsgFail = processView.container.querySelector<HTMLElement>('[data-message-row="sm-err"]');
     expect(procMsg1).not.toBeNull();
     expect(procMsg1?.closest('[data-history-fold]')).toBeNull();
     expect(procMsg1?.querySelector('[data-message-sender]')?.textContent).toBe('小柚');
@@ -967,7 +967,7 @@ describe('message view (Bot mode)', () => {
     expect(procMsg1?.textContent).toContain('0.7.0 签名与侧栏已同步至飞书研发群。');
     expect(procMsg2).not.toBeNull();
     expect(procMsg2?.querySelector('[data-message-sender]')).toBeNull();
-    expect(procMsgFail.dataset.messageStatus).toBe('failed');
+    expect(procMsgFail!.dataset['messageStatus']).toBe('failed');
     expect(procMsgFail?.querySelector('button[disabled]')).not.toBeNull();
 
     // Expanding peer outbound ThreadSend renders Markdown body along hairline spine.
