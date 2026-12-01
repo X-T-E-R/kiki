@@ -1,28 +1,48 @@
 # Contributing to Kiki
 
 This guide covers what Kiki expects from a pull request, how to set up the
-repo, and which checks run before merge.
+repo, and which checks run before merge. Before writing code, read
+[PHILOSOPHY.md](PHILOSOPHY.md) to align on product scope, core vs. extension
+boundaries, and maintenance tradeoffs.
 
 ## Before You Start
 
-Kiki already has opinions on CLI/TUI behavior, agent workflows, and public APIs. If your change shifts that direction, open an issue first so we can align before you invest time in a PR.
+Kiki has strong opinions on CLI/TUI behavior, GUI simplicity, agent workflows,
+and public contracts. If your change shifts that direction, open an issue or
+discussion first so we can align before you invest time in a PR.
 
-**You should understand what you submit** — what changed, how it behaves at the edges, and why it fits this codebase. This applies to AI-assisted contributions too; if you cannot explain the change, the PR is not ready for review.
+**Discuss first** — open an issue or discussion before coding. Unaligned PRs
+without prior discussion may be closed without review:
 
-We only merge PRs aligned with the roadmap. Drive-by refactors without context are unlikely to land.
+- New capabilities or user-visible features
+- Changes to public protocols, SDK contracts, or compatibility guarantees
+- Default behavior changes or substantial UI/interaction flow changes
+- Structural refactors, or bug fixes where the root cause or design direction is still unclear
 
-**Discuss first** — open an issue before coding. PRs without prior discussion may be closed without review:
-
-- New features or user-visible behavior changes (regardless of size)
-- Refactors or other changes larger than ~100 lines
-- Public API or compatibility changes
-- Bug fixes where the cause or fix approach is still unclear
-
-**Can open a PR directly** — link an existing issue when there is one:
+**Direct PR welcome** — link an existing issue when there is one:
 
 - Clear, reproducible bug fixes with a focused diff
-- Typos, documentation-only changes, and small CI/build fixes
-- Small changes that clearly match an existing issue or maintainer request
+- Documentation corrections, typos, and small CI or build fixes
+- Community README translations under `docs/i18n/`
+- Small changes that clearly match an agreed issue or maintainer request
+
+### AI-Assisted Contributions
+
+AI coding tools are welcome here, and AI-assisted PRs are held to the same
+review standard as hand-written code.
+
+- **Human accountability**: You must understand every part of your diff, verify
+  it locally, and be able to explain edge cases and tradeoffs during review.
+  Unattended or automated batch PR submissions are not accepted.
+- **Brief, human communication**: English and Chinese are both welcome in
+  issues and PRs. Write your own reasoning first before translating or
+  polishing, keep descriptions concise and factual, and do not post unverified
+  AI summaries or automated review replies.
+- **No agent attribution**: Do not add tool attribution, agent identity,
+  `Co-authored-by:`, or `Assisted-by:` trailers to commits, PRs, or public
+  prose (see [AGENTS.md](AGENTS.md)). We do not require an AI-assistance
+  disclosure tier; optional notes that help explain how a change was verified
+  are welcome.
 
 ## Project Layout
 
@@ -82,7 +102,7 @@ All commits and PR titles must follow [Conventional Commits](https://www.convent
 | perf     | Performance improvement                     | perf(session): batch event flushes        |
 | style    | Formatting only (no logic)                  | style: apply oxlint --fix                 |
 
-PR titles are enforced by the `pr-title-checker` workflow — a non-conforming title will block merge.
+The `pr-title-checker` workflow checks PR titles against the repository's configured pattern (see `.github/pr-title-checker-config.json`).
 
 ## Changesets
 
@@ -95,15 +115,34 @@ This repo uses [changesets](https://github.com/changesets/changesets) to manage 
 
 ## Pull Requests
 
-Use the [PR template](.github/pull_request_template.md) when opening a feature pull request.
-
-PR titles must follow [Conventional Commits](#commit-convention); CI runs `pnpm lint`, `pnpm typecheck`, and `pnpm test` on every PR.
-
-If your change alters behavior a reader can observe — a command, a setting, a
-protocol, a default — say so in the PR's documentation impact checklist so the
-matching doc lands in the same change. The PR template explains the
-categories; [the documentation lifecycle](docs/AGENTS.md#documentation-lifecycle)
-has the full rule.
+- **One PR, one concern**: Keep each PR focused on a single problem or agreed
+  change. Avoid bundling unrelated fixes across areas, and avoid splitting
+  closely related minor tweaks into a burst of tiny PRs.
+- **Open PR concurrency**: First-time external contributors are encouraged to
+  start with **1** focused PR to get familiar with the review flow. External
+  contributors without repository write access should keep at most **3** open
+  non-draft PRs at a time.
+  - If a larger change genuinely requires a coordinated series of PRs, align on
+    the sequence, review checkpoints, and any concurrency exception with
+    maintainers in an issue first; keep dependent follow-up PRs in Draft until
+    earlier ones land unless agreed otherwise.
+  - Draft PRs do not count toward the review queue, but they still trigger main
+    CI (`.github/workflows/ci.yml`), so please open drafts sparingly.
+- **Template and verification**: Fill out the [PR template](.github/pull_request_template.md)
+  for every pull request and record concrete verification evidence (commands
+  run, results observed, and any unverified boundaries). For user-visible GUI
+  changes, attach before/after screenshots or a short recording; non-visual
+  changes do not require screenshots.
+- **Checks**: PR titles must follow [Commit Convention](#commit-convention);
+  CI runs build, lint, typecheck, docs-governance checks, and test suites on
+  pull requests.
+- **Documentation lifecycle**: If your change alters generated manifests,
+  maintainer contracts, or reader-visible behavior (commands, settings,
+  protocols, defaults), record every affected category in the PR template and
+  follow [the documentation lifecycle](docs/AGENTS.md#documentation-lifecycle)
+  — `Generated` projections must be updated in the same PR, while named
+  `Maintainer` or `User` views may be completed in the PR or explicitly
+  deferred with target paths, an owner, and a delivery boundary.
 
 ## Code Style
 
