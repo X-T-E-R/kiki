@@ -27,7 +27,6 @@ Kiki 建立在很多人的工作之上。这一页列出 Kiki 复用了代码的
 - **[Tauri](https://github.com/tauri-apps/tauri)**（Apache-2.0 OR MIT）。`0.6.x` 及更早版本的桌面外壳、安装包、原生对话框、通知与带签名的 Windows 自动更新基于 Tauri 及其插件；`0.7` 起桌面壳迁移至 Electron，过渡期签名更新清单机制保留兼容。
 - **[xterm.js](https://github.com/xtermjs/xterm.js)**（MIT）。桌面应用的终端面板。
 - **[CodeMirror](https://github.com/codemirror)**（MIT）。桌面应用里的文本与代码编辑。
-- **[use-stick-to-bottom](https://github.com/stackblitz-labs/use-stick-to-bottom)**（MIT）。流式输出时让对话停在最新一条消息。
 
 ## 仅设计参考
 

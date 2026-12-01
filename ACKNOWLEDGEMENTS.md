@@ -27,7 +27,6 @@ These projects are forked, vendored, ported, adapted, or depended on directly.
 - **[Tauri](https://github.com/tauri-apps/tauri)** (Apache-2.0 OR MIT). Through `0.6.x`, the desktop shell, installers, native dialogs, notifications, and the signed Windows updater were built with Tauri and its plugins; `0.7` moved the desktop shell to Electron while retaining compatibility with the signed updater manifest during upgrades.
 - **[xterm.js](https://github.com/xtermjs/xterm.js)** (MIT). The desktop app's terminal panel.
 - **[CodeMirror](https://github.com/codemirror)** (MIT). Text and code editing in the desktop app.
-- **[use-stick-to-bottom](https://github.com/stackblitz-labs/use-stick-to-bottom)** (MIT). Keeps the conversation pinned to the latest message while it streams.
 
 ## Design reference only
 
