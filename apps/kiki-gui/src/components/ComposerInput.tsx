@@ -138,7 +138,7 @@ export function ComposerInput(props: ComposerInputProps) {
   };
 
   return (
-    <div className="composer-input text-[length:var(--kiki-prose-font-size,14.5px)] pointer-coarse:text-[length:max(16px,var(--kiki-prose-font-size,14.5px))]">
+    <div className="composer-input text-[length:var(--kiki-prose-font-size,14.5px)] device-coarse:text-[length:max(16px,var(--kiki-prose-font-size,14.5px))]">
       <textarea
         ref={textareaRef}
         rows={1}

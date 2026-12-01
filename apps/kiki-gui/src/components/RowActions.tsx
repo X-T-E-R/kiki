@@ -3,7 +3,7 @@
  * RowActions.tsx pattern): copy and copy-link on every message row, edit-resend on settled
  * user messages, regenerate on the latest completed turn's final assistant
  * reply, fork on either anchor. Buttons hide until the row is hovered or
- * focused-within; on touch layouts (`hover: none`) a tap on the row's quiet
+ * focused-within; with touch input a tap on the row's quiet
  * surface summons them (`useMessageRowTapActions`).
  *
  * The strip is an overlay, not a flow row: it hangs under the answer (flush
@@ -65,12 +65,10 @@ export function messageLinkHref(sessionId: string, agentId: string, blockId: str
 }
 
 /**
- * Touch summon for a message row's action strip. Coarse pointers have no
- * hover, so a tap on the row's quiet surface (its text, its padding — never a
- * link, a button, an annotation mark, media, or an active selection) toggles
- * `data-actions-open` on the row, and a tap anywhere outside the row closes
- * it. Fine pointers never reach this: hover reveals the strip, and the
- * `(hover: none)` check keeps desktop clicks inert.
+ * Touch summon for a message row's action strip. A tap on the row's quiet
+ * surface (its text or padding, never a control or active selection) toggles
+ * `data-actions-open`. A tap outside the row closes it. Check actual input
+ * modality so connecting a touch screen does not change mouse clicks.
  */
 export function useMessageRowTapActions<T extends HTMLElement>() {
   const [open, setOpen] = useState(false);
@@ -93,7 +91,7 @@ export function useMessageRowTapActions<T extends HTMLElement>() {
 
   const onClick = (event: ReactMouseEvent<HTMLElement>) => {
     if (event.defaultPrevented) return;
-    if (typeof window.matchMedia !== 'function' || !window.matchMedia('(hover: none)').matches) return;
+    if (document.documentElement.dataset['input'] !== 'touch') return;
     if (!(event.target instanceof Element)) return;
     if (
       event.target.closest(

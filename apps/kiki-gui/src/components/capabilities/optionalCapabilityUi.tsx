@@ -295,7 +295,7 @@ export function OptionalCapabilityRows({ sessionId }: { sessionId?: string }) {
               choose(row.id, nextChoice);
             }}
             className={`flex min-h-7 pointer-coarse:min-h-11 items-center justify-between gap-2.5 border-t border-hairline py-1 first:border-t-0 ${
-              blocked ? 'pointer-coarse:cursor-not-allowed' : 'pointer-coarse:cursor-pointer'
+              blocked ? 'device-coarse:cursor-not-allowed' : 'device-coarse:cursor-pointer'
             }`}
           >
             <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5">

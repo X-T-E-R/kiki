@@ -651,7 +651,7 @@ function InstalledRow({
       ) : null}
 
       {(onOpenSettings !== undefined || onReload !== undefined) ? (
-        <span className="hidden items-center gap-0.5 opacity-100 transition-opacity duration-[var(--kiki-motion-quick)] min-[640px]:flex [@media(hover:hover)_and_(pointer:fine)]:opacity-0 [@media(hover:hover)_and_(pointer:fine)]:group-hover:opacity-100 [@media(hover:hover)_and_(pointer:fine)]:group-focus-within:opacity-100">
+        <span className="hidden items-center gap-0.5 opacity-100 transition-opacity duration-[var(--kiki-motion-quick)] min-[640px]:flex mouse-input:opacity-0 mouse-input:group-hover:opacity-100 mouse-input:group-focus-within:opacity-100">
           {onOpenSettings !== undefined ? (
             <button
               type="button"

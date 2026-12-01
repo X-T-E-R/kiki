@@ -419,7 +419,7 @@ export function ComposerCodeMirror(props: ComposerInputProps) {
   return (
     <div
       ref={containerRef}
-      className="composer-input text-[length:var(--kiki-prose-font-size,14.5px)] pointer-coarse:text-[length:max(16px,var(--kiki-prose-font-size,14.5px))]"
+      className="composer-input text-[length:var(--kiki-prose-font-size,14.5px)] device-coarse:text-[length:max(16px,var(--kiki-prose-font-size,14.5px))]"
     />
   );
 }

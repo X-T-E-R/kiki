@@ -434,7 +434,7 @@ function ProviderDialCard({
           className={`flex shrink-0 items-center gap-0.5 transition-opacity ${
             keepActionsVisible
               ? 'opacity-100'
-              : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100'
+              : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 touch-input:opacity-100'
           }`}
         >
           {canRefresh ? (

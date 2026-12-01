@@ -11,7 +11,7 @@ import { useI18n } from '../i18n';
 import { agentUnavailableReason, type AgentCandidateGroup } from '../lib/agentMentionCandidates';
 import { isExecutorActionAvailable, mapExecutorCapabilities } from '../lib/executorCapabilities';
 import type { FsSearchFeedView } from '../lib/fsSearchFeed';
-import { useCoarsePointer } from '../lib/layoutHooks';
+import { usePhoneMode } from '../lib/layoutHooks';
 import { lazyComponent } from '../lib/lazyComponent';
 import { useModelPickerMemory } from '#/lib/modelPickerMemory';
 import { useOptionalConnection } from '#/state/connection';
@@ -65,7 +65,7 @@ export function SlashMenuBody({
   onHoverRow: (index: number) => void;
 }) {
   const { t } = useI18n();
-  const coarsePointer = useCoarsePointer();
+  const phoneMode = usePhoneMode();
   const pickerScale = getPickerScaleConfig();
   const rootRef = useRef<HTMLDivElement>(null);
   const [scrollEl, setScrollEl] = useState<HTMLElement | null>(null);
@@ -247,7 +247,7 @@ export function SlashMenuBody({
       )}
       {items.length === 0 ? (
         <p className="px-3 py-2 text-[13px] text-ink-faint">
-          {t(coarsePointer ? 'composer.slash.emptyTouch' : 'composer.slash.empty')}
+          {t(phoneMode ? 'composer.slash.emptyTouch' : 'composer.slash.empty')}
         </p>
       ) : null}
       {skillsFailed && hasSession ? (

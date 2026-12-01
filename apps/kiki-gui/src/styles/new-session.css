@@ -41,10 +41,9 @@
 [data-hero-target] > div > p {
   padding-left: 0;
 }
-@media (pointer: fine) {
-  [data-hero-target] > div > label {
-    min-height: 2rem;
-  }
+/* Compact label height for a mouse; follows the hand in use (lib/inputModality.ts). */
+:where(:root:not([data-input='touch'])) [data-hero-target] > div > label {
+  min-height: 2rem;
 }
 
 /* Starters hang off the composer card (8px under it), so on /new they take
@@ -220,10 +219,8 @@
   pointer-events: none;
   transition: opacity var(--kiki-motion-quick) var(--kiki-ease-out);
 }
-@media (pointer: coarse) {
-  .kiki-handoff-ghost {
-    font-size: var(--kiki-prose-font-size, 15.5px);
-  }
+:where(html[data-input='touch']) .kiki-handoff-ghost {
+  font-size: var(--kiki-prose-font-size, 15.5px);
 }
 .kiki-handoff-ghost[data-retiring] {
   opacity: 0;

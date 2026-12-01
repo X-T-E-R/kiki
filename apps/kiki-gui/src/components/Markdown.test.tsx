@@ -856,13 +856,15 @@ describe('mobile reading & containment', () => {
     expect(openImage).toHaveBeenCalledOnce();
   });
 
-  it('extends .kiki-md link tap area into the line leading on coarse pointers without altering line-height', () => {
+  it('extends .kiki-md link tap area into the line leading for a finger without altering line-height', () => {
     const css = readFileSync(resolve(import.meta.dirname, '../index.css'), 'utf8');
-    const coarseBlock = css.match(/@media \(pointer: coarse\) \{\s*\.kiki-md a \{[\s\S]*?\}\s*\}/);
-    expect(coarseBlock).not.toBeNull();
-    expect(coarseBlock![0]).toContain('padding-block: 0.25em;');
-    expect(coarseBlock![0]).toContain('margin-block: -0.25em;');
-    expect(coarseBlock![0]).not.toContain('line-height');
+    // Keyed to the hand in use (`<html data-input>`), not `@media (pointer: coarse)`,
+    // which a touchscreen laptop also matches under its mouse.
+    const touchBlock = css.match(/:where\(html\[data-input='touch'\]\) \.kiki-md a \{[\s\S]*?\}/);
+    expect(touchBlock).not.toBeNull();
+    expect(touchBlock![0]).toContain('padding-block: 0.25em;');
+    expect(touchBlock![0]).toContain('margin-block: -0.25em;');
+    expect(touchBlock![0]).not.toContain('line-height');
   });
 
   it('preserves unencoded CJK #heading links and scrolls matching headings in-container without documentPath', async () => {

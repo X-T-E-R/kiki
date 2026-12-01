@@ -422,7 +422,7 @@ export function ListEmpty({ kind, title, body, action, onClear, standalone = fal
 export function RowCheck({ checked, onChange, label, quiet = false }: { checked: boolean; onChange: () => void; label: string; quiet?: boolean }) {
   return (
     <label className={`flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-md hover:bg-ink/[0.04] pointer-coarse:h-11 pointer-coarse:w-11 ${
-      quiet && !checked ? 'opacity-0 transition-opacity group-hover/row:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100' : ''
+      quiet && !checked ? 'opacity-0 transition-opacity group-hover/row:opacity-100 focus-within:opacity-100 touch-input:opacity-100' : ''
     }`}>
       <input type="checkbox" checked={checked} onChange={onChange} aria-label={label}
         className="h-3.5 w-3.5 cursor-pointer accent-[var(--color-ink)]" />

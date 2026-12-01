@@ -7,6 +7,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { pushInputHistory, readInputHistory, resetInputHistoryForTests, type ComposerAttachment, type ExecutionChoice } from '@kiki/session-core/composer';
+import { PHONE_QUERY } from '../lib/layoutHooks';
 import { translate } from '@kiki/session-core/i18n';
 import { resolveSelectedEffort, writeSettings } from '@kiki/session-core/settings';
 import { AgentTranscript, TranscriptFactReducer, TranscriptWireAdapter } from '@kiki/transcript';
@@ -4423,15 +4424,15 @@ describe('Composer queue edit mode', () => {
     expect(onEditAttachments).not.toHaveBeenCalled();
   });
 
-  it('submits history edits verbatim without activating commands and keeps Ctrl+Enter semantics', async () => {
+  it('submits history edits verbatim without activating commands and follows the default send shortcut', async () => {
     const onSend = vi.fn();
     const onActivateSkill = vi.fn();
     const image: ComposerAttachment = { kind: 'retained', name: 'original.png', content: { type: 'image', source: { kind: 'url', url: 'https://example.test/original.png' } } };
     const { container } = await renderComposer({ value: '/goal edited', messageEditing: true, attachments: [image], onSend, onActivateSkill });
     const area = composerInput(container);
-    await pressKey(area, { key: 'Enter' });
+    await pressKey(area, { key: 'Enter', shiftKey: true });
     expect(onSend).not.toHaveBeenCalled();
-    await pressKey(area, { key: 'Enter', ctrlKey: true });
+    await pressKey(area, { key: 'Enter' });
     expect(onSend).toHaveBeenCalledExactlyOnceWith('/goal edited', [image], { presentation: undefined });
     expect(onActivateSkill).not.toHaveBeenCalled();
   });
@@ -4662,16 +4663,16 @@ describe('Composer projected profile model menu', () => {
   });
 });
 
-describe('Composer on coarse pointers (phone contract)', () => {
-  // jsdom has no matchMedia; `(pointer: coarse)` is the only query the
-  // composer asks about. Stubbed per test so the desktop suites keep running
-  // without the API at all.
+describe('Composer touch keyboard and saved shortcuts', () => {
+  // jsdom has no matchMedia; the phone contract asks for a coarse pointer
+  // together with the narrow viewport. Stub it per test so desktop suites
+  // keep running without the API at all.
   const mediaWindow = window as unknown as Record<string, unknown>;
   let originalMatchMedia: unknown;
 
-  function stubCoarsePointer(): void {
+  function stubTouch(phone: boolean): void {
     mediaWindow['matchMedia'] = (query: string) => ({
-      matches: query === '(pointer: coarse)',
+      matches: query === '(pointer: coarse)' || (phone && query === PHONE_QUERY),
       media: query,
       onchange: null,
       addEventListener: () => {},
@@ -4692,7 +4693,7 @@ describe('Composer on coarse pointers (phone contract)', () => {
   });
 
   it('turns the software-keyboard Enter into a newline; sending belongs to the button', async () => {
-    stubCoarsePointer();
+    stubTouch(true);
     const onSend = vi.fn();
     const { container } = await renderComposer({ value: 'mobile draft', onSend });
     const textarea = composerInput(container);
@@ -4703,8 +4704,16 @@ describe('Composer on coarse pointers (phone contract)', () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
+  it('uses the normal Enter shortcut on a wide screen even when the primary pointer is coarse', async () => {
+    stubTouch(false);
+    const onSend = vi.fn();
+    const { container } = await renderComposer({ value: 'laptop draft', onSend });
+    await pressKey(composerInput(container), { key: 'Enter' });
+    expect(onSend).toHaveBeenCalledOnce();
+  });
+
   it('still sends from a hardware keyboard: Ctrl/Cmd+Enter steers the running turn', async () => {
-    stubCoarsePointer();
+    stubTouch(true);
     const onSend = vi.fn();
     const onSendNow = vi.fn();
     const { container } = await renderComposer({ value: 'steer this', busy: true, onSend, onSendNow });

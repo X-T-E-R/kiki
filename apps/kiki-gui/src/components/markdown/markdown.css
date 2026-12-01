@@ -254,9 +254,11 @@
   mask-image: linear-gradient(to bottom, #000 calc(100% - 26px), rgba(0, 0, 0, 0.12) 100%);
 }
 
-/* On touch or narrow phone widths, lift language + copy into a quiet header
- * strip so it never covers line 1 of code, and give controls thumb height. */
-@media (hover: none), (pointer: coarse), (max-width: 639px) {
+/* On a touch-only device (every pointer coarse) or a narrow phone width, lift
+ * language + copy into a quiet header strip so it never covers line 1 of code,
+ * and give controls thumb height. A touchscreen laptop also has a touchpad or
+ * mouse (`any-pointer: fine`), so it keeps the hover overlay. */
+@media (pointer: coarse) and (not (any-pointer: fine)), (max-width: 639px) {
   .kiki-cb-tools {
     position: static;
     opacity: 1;
@@ -370,20 +372,16 @@
   }
 }
 
-/* ---- coarse-pointer menu & retry targets ---- */
-@media (pointer: coarse) {
-  .kiki-md-img-retry {
-    min-height: 38px;
-    padding-inline: 12px;
-  }
+/* ---- touch-sized menu & retry targets (follow the hand: lib/inputModality.ts) ---- */
+:where(html[data-input='touch']) .kiki-md-img-retry {
+  min-height: 38px;
+  padding-inline: 12px;
+}
 
-  [data-link-menu] [data-menu-item],
-  [data-file-link-menu] [data-menu-item],
-  [data-message-image-menu] [data-menu-item] {
-    min-height: 40px;
-    padding-block: 8px;
-    font-size: 13px;
-  }
+:where(html[data-input='touch']) :is([data-link-menu], [data-file-link-menu], [data-message-image-menu]) [data-menu-item] {
+  min-height: 40px;
+  padding-block: 8px;
+  font-size: 13px;
 }
 
 @media (prefers-reduced-motion: reduce) {

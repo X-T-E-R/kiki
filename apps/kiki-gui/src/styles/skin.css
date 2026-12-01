@@ -587,14 +587,14 @@
   :root:is([data-kiki-bg='window'], [data-kiki-bg='main']) [data-preview-tab][aria-selected='true'] {
     background-color: var(--kiki-surface-paper);
   }
-  @media (hover: hover) {
-    :root:is([data-kiki-bg='window'], [data-kiki-bg='sidebar']) .app-sidebar [data-new-session]:hover {
-      background-color: var(--kiki-surface-panel);
-    }
-    :root:is([data-kiki-bg='window'], [data-kiki-bg='main']) :is([data-preview-toggle], [data-rail-toggle]):not([aria-expanded='true']):hover,
-    :root:is([data-kiki-bg='window'], [data-kiki-bg='main']) [data-preview-toggle-rail]:not([aria-expanded='true']):hover {
-      background-color: var(--kiki-surface-panel);
-    }
+  /* Plain :hover, like the app's `hover:` variant (index.css): `hover: hover`
+     is false on a touchscreen laptop even under its mouse. */
+  :root:is([data-kiki-bg='window'], [data-kiki-bg='sidebar']) .app-sidebar [data-new-session]:hover {
+    background-color: var(--kiki-surface-panel);
+  }
+  :root:is([data-kiki-bg='window'], [data-kiki-bg='main']) :is([data-preview-toggle], [data-rail-toggle]):not([aria-expanded='true']):hover,
+  :root:is([data-kiki-bg='window'], [data-kiki-bg='main']) [data-preview-toggle-rail]:not([aria-expanded='true']):hover {
+    background-color: var(--kiki-surface-panel);
   }
 }
 

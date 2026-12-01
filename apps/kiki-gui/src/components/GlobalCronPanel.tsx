@@ -224,7 +224,7 @@ const CHIP_BASE =
 
 /** Fine-hover reveal rule: visible on touch and keyboard focus, quiet at rest on hover-capable desktops. */
 const ROW_ACTION_QUIET =
-  'opacity-100 [@media(hover:hover)_and_(pointer:fine)]:opacity-0 [@media(hover:hover)_and_(pointer:fine)]:group-hover:opacity-100 [@media(hover:hover)_and_(pointer:fine)]:group-focus-within:opacity-100 focus-visible:opacity-100';
+  'opacity-100 mouse-input:opacity-0 mouse-input:group-hover:opacity-100 mouse-input:group-focus-within:opacity-100 focus-visible:opacity-100';
 
 /**
  * The delivery mode a row advertises. Absent on an older host, and on a task
