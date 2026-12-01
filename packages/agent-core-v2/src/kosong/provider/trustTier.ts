@@ -77,7 +77,8 @@ export function resolveTrustTier(
     if (providerId === undefined || providerId.trim().length === 0) return FAIL_CLOSED_TRUST_TIER;
     const provider = lookupProvider(providers, providerId);
     if (provider === undefined) return FAIL_CLOSED_TRUST_TIER;
-    return provider.trustTier ?? DEFAULT_PROVIDER_TRUST_TIER;
+    if (provider.trustTier === undefined) return DEFAULT_PROVIDER_TRUST_TIER;
+    return isProviderTrustTier(provider.trustTier) ? provider.trustTier : FAIL_CLOSED_TRUST_TIER;
   } catch {
     return FAIL_CLOSED_TRUST_TIER;
   }
@@ -116,6 +117,14 @@ export function resolveEffectiveTrustTier(input: {
   return effective;
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isProviderTrustTier(value: unknown): value is ProviderTrustTier {
+  return typeof value === 'string' && (PROVIDER_TRUST_TIERS as readonly string[]).includes(value);
+}
+
 function hasModelGetter(
   source: TrustTierModelSource,
 ): source is { get(id: string): Pick<ModelRecord, 'providerId' | 'provider'> | undefined; resolveId?(id: string): string | undefined } {
@@ -128,9 +137,15 @@ function lookupModel(
 ): Pick<ModelRecord, 'providerId' | 'provider'> | undefined {
   if (hasModelGetter(source)) {
     const canonical = source.resolveId?.(alias) ?? alias;
-    return source.get(canonical) ?? (canonical === alias ? undefined : source.get(alias));
+    const primary = source.get(canonical);
+    if (isPlainRecord(primary)) return primary;
+    if (canonical === alias) return undefined;
+    const fallback = source.get(alias);
+    return isPlainRecord(fallback) ? fallback : undefined;
   }
-  return source[alias];
+  if (!Object.hasOwn(source, alias)) return undefined;
+  const record = source[alias];
+  return isPlainRecord(record) ? record : undefined;
 }
 
 function hasProviderGetter(
@@ -143,6 +158,11 @@ function lookupProvider(
   source: TrustTierProviderSource,
   providerId: string,
 ): Pick<ProviderConfig, 'trustTier'> | undefined {
-  if (hasProviderGetter(source)) return source.get(providerId);
-  return source[providerId];
+  if (hasProviderGetter(source)) {
+    const provider = source.get(providerId);
+    return isPlainRecord(provider) ? provider : undefined;
+  }
+  if (!Object.hasOwn(source, providerId)) return undefined;
+  const provider = source[providerId];
+  return isPlainRecord(provider) ? provider : undefined;
 }

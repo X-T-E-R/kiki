@@ -104,6 +104,10 @@ describe('default profile capability admission', () => {
       parentAgentId: 'main',
       toolOverride: { tools: ['MemoryRead'] },
     });
+    child.capabilities.retain('session-default', 'main', {
+      workspaceId: 'workspace-default',
+      agentKind: 'main',
+    });
     await child.capabilities.setChoice('session-default', 'memory', 'off');
     expect(child.policy.isToolActive('MemoryRead')).toBe(true);
     const parent = setup(bound as ProfileData['boundProfile'], ['MemoryRead']);

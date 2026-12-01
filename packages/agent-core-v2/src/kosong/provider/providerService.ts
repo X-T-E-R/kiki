@@ -46,7 +46,7 @@ export class ProviderService extends Disposable implements IProviderService {
   readonly onDidChangeTransportDefaults: Event<void> = this._onDidChangeTransportDefaults.event;
 
   get(name: string): ProviderConfig | undefined {
-    return this.providers[name];
+    return Object.hasOwn(this.providers, name) ? this.providers[name] : undefined;
   }
 
   list(): Readonly<Record<string, ProviderConfig>> {
@@ -79,7 +79,7 @@ export class ProviderService extends Disposable implements IProviderService {
 
   async delete(name: string): Promise<void> {
     await this.ready;
-    if (!(name in this.providers)) return;
+    if (!Object.hasOwn(this.providers, name)) return;
     const { [name]: _removed, ...rest } = this.providers;
     await this.applyRecords(rest);
     if (this.defaultProvider === name) {

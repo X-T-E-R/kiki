@@ -74,9 +74,11 @@ import { ISshHostService } from '#/app/ssh/sshService';
 import { ITelemetryService } from '#/app/telemetry/telemetry';
 import { IModelCatalog } from '#/kosong/model/catalog';
 import { IModelService, type ModelRecord } from '#/kosong/model/model';
+import { ModelService } from '#/kosong/model/modelService';
 import { IRequestAdmission } from '#/kosong/model/requestAdmission';
 import { IProtocolAdapterRegistry } from '#/kosong/protocol/protocol';
 import { IProviderService, type ProviderConfig } from '#/kosong/provider/provider';
+import { ProviderService } from '#/kosong/provider/providerService';
 import {
   isUntrustedTrustTier,
   resolveEffectiveTrustTier,
@@ -385,6 +387,32 @@ describe('Provider trust_tier schema and pure resolution', () => {
         providers: providerService,
       }),
     ).toBe('untrusted_ephemeral');
+
+    expect(resolveTrustTier('toString', modelsMap, providersMap)).toBe('untrusted_ephemeral');
+    expect(resolveTrustTier('constructor', modelsMap, providersMap)).toBe('untrusted_ephemeral');
+    expect(
+      resolveTrustTier(
+        'protoProviderModel',
+        { protoProviderModel: { providerId: 'toString' } },
+        providersMap,
+      ),
+    ).toBe('untrusted_ephemeral');
+    expect(
+      resolveTrustTier(
+        'protoProviderModel',
+        { protoProviderModel: { providerId: 'constructor' } },
+        providersMap,
+      ),
+    ).toBe('untrusted_ephemeral');
+
+    const store = new DisposableStore();
+    stores.push(store);
+    const realModels = store.add(new ModelService());
+    const realProviders = store.add(new ProviderService());
+    realModels.loadAll({ protoModel: { providerId: 'toString' } }, undefined);
+    realProviders.loadAll({}, undefined);
+    expect(resolveTrustTier('protoModel', realModels, realProviders)).toBe('untrusted_ephemeral');
+    expect(resolveTrustTier('toString', realModels, realProviders)).toBe('untrusted_ephemeral');
   });
 });
 
@@ -522,6 +550,50 @@ describe('Memory mute and full tool/AgentRun preservation', () => {
       trustTier: undefined,
     });
     expect(policy.admit('memory', { sessionId: 's1', workspaceId: 'w1', agentId: 'main' })).toEqual({
+      admitted: false,
+      reason: 'untrusted_tier',
+    });
+
+    policy.retain('s1', 'paid-parent', {
+      workspaceId: 'w1',
+      agentKind: 'main',
+      modelAlias: 'woolModel',
+    });
+    policy.retain('s1', 'cached-trusted-child', {
+      workspaceId: 'w1',
+      agentKind: 'child',
+      modelAlias: 'paidModel',
+      parentAgentId: 'paid-parent',
+      trustTier: 'trusted_paid',
+    });
+    expect(policy.admit('memory', { sessionId: 's1', workspaceId: 'w1', agentId: 'cached-trusted-child' })).toEqual({
+      admitted: false,
+      reason: 'untrusted_tier',
+    });
+    policy.release('s1', 'paid-parent');
+    expect(policy.admit('memory', { sessionId: 's1', workspaceId: 'w1', agentId: 'cached-trusted-child' })).toEqual({
+      admitted: false,
+      reason: 'untrusted_tier',
+    });
+
+    policy.retain('s1', 'orphan-cached-child', {
+      workspaceId: 'w1',
+      agentKind: 'child',
+      modelAlias: 'paidModel',
+      parentAgentId: 'never-retained-parent',
+      trustTier: 'trusted_paid',
+    });
+    expect(policy.admit('memory', { sessionId: 's1', workspaceId: 'w1', agentId: 'orphan-cached-child' })).toEqual({
+      admitted: false,
+      reason: 'untrusted_tier',
+    });
+
+    policy.retain('s1', 'orphan-unbound-child', {
+      workspaceId: 'w1',
+      agentKind: 'child',
+      parentAgentId: 'never-retained-parent',
+    });
+    expect(policy.admit('memory', { sessionId: 's1', workspaceId: 'w1', agentId: 'orphan-unbound-child' })).toEqual({
       admitted: false,
       reason: 'untrusted_tier',
     });

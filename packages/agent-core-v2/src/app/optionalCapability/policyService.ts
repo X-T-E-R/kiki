@@ -53,6 +53,13 @@ interface StoredCapabilityDocument {
   readonly overrides: Partial<Record<OptionalCapabilityId, 'on' | 'off'>>;
 }
 
+interface ReleasedAgentTrustContext {
+  readonly modelAlias?: string;
+  readonly parentAgentId?: string;
+  readonly trustTier?: ProviderTrustTier;
+}
+
+const MAX_RELEASED_TRUST_RECORDS = 4096;
 const USER_OFF = new Set<ConfigOrigin>(['home', 'memory', 'preset', 'base', 'env']);
 const APPLIES: Record<OptionalCapabilityId, CapabilityApplies> = {
   browser: 'next-model-request',
@@ -74,6 +81,7 @@ export class OptionalCapabilityPolicyService extends Service implements IOptiona
   private readonly failed = new Set<string>();
   private readonly queues = new Map<string, Promise<unknown>>();
   private readonly agents = new Map<string, AgentCapabilityContext>();
+  private readonly releasedTrust = new Map<string, ReleasedAgentTrustContext>();
   private computerServers: readonly string[] = [];
 
   constructor(
@@ -188,6 +196,7 @@ export class OptionalCapabilityPolicyService extends Service implements IOptiona
   retain(sessionId: string, agentId: string, context: AgentCapabilityContext): void {
     const key = this.agentKey(sessionId, agentId);
     const previous = this.agents.get(key);
+    this.releasedTrust.delete(key);
     this.agents.set(key, {
       ...previous,
       ...context,
@@ -200,7 +209,24 @@ export class OptionalCapabilityPolicyService extends Service implements IOptiona
   }
 
   release(sessionId: string, agentId: string): void {
-    this.agents.delete(this.agentKey(sessionId, agentId));
+    const key = this.agentKey(sessionId, agentId);
+    const existing = this.agents.get(key);
+    if (existing !== undefined) {
+      const effectiveTier = this.effectiveTrustTier(sessionId, agentId);
+      this.releasedTrust.delete(key);
+      if (this.releasedTrust.size >= MAX_RELEASED_TRUST_RECORDS) {
+        const oldest = this.releasedTrust.keys().next().value;
+        if (oldest !== undefined) this.releasedTrust.delete(oldest);
+      }
+      this.releasedTrust.set(key, {
+        modelAlias: existing.modelAlias,
+        parentAgentId: existing.parentAgentId,
+        trustTier: existing.trustTier === undefined
+          ? effectiveTier
+          : moreRestrictiveTrustTier(existing.trustTier, effectiveTier),
+      });
+    }
+    this.agents.delete(key);
   }
 
   private effectiveTrustTier(sessionId: string, agentId: string | undefined): ProviderTrustTier {
@@ -208,21 +234,15 @@ export class OptionalCapabilityPolicyService extends Service implements IOptiona
     let effective: ProviderTrustTier = DEFAULT_PROVIDER_TRUST_TIER;
     const visited = new Set<string>();
     let cursor: string | undefined = agentId;
-    let selfHadVerifiedTrustTier = false;
-    let selfHadBoundModel = false;
     while (cursor !== undefined && cursor.trim().length > 0) {
       if (visited.has(cursor)) return 'untrusted_ephemeral';
       visited.add(cursor);
-      const record = this.agents.get(this.agentKey(sessionId, cursor));
+      const key = this.agentKey(sessionId, cursor);
+      const record: ReleasedAgentTrustContext | undefined = this.agents.get(key)
+        ?? (cursor !== agentId ? this.releasedTrust.get(key) : undefined);
       if (record === undefined) {
-        if (cursor !== agentId && selfHadBoundModel && !selfHadVerifiedTrustTier) {
-          return 'untrusted_ephemeral';
-        }
+        if (cursor !== agentId) return 'untrusted_ephemeral';
         break;
-      }
-      if (cursor === agentId) {
-        selfHadVerifiedTrustTier = record.trustTier !== undefined;
-        selfHadBoundModel = record.modelAlias !== undefined && record.modelAlias.trim().length > 0;
       }
       if (record.trustTier !== undefined) {
         effective = moreRestrictiveTrustTier(effective, record.trustTier);

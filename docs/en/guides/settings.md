@@ -32,13 +32,13 @@ The Settings navigation has twenty entries across seven groups: **App**, **Model
 
 ## Import and export settings
 
-Open **Settings → Spaces & devices → Spaces** to export a space or import settings into the current space.
+Open **Settings → Spaces & devices → Spaces** to export a space or import settings into a target space.
 
 To export, choose **Export** on the **Portable spaces** card and pick the source space, output format (`.kiki.age` encrypted archive, `.kiki.tgz` archive, or a plain folder), and credential policy (**No secrets**, **Encrypted** with a passphrase or device key, or **Plaintext**). External account sign-ins are not exported; enable credentials only when you intend to transfer stored API keys privately.
 
-To import or subscribe, choose **Subscribe / Import** and pick one of the source tabs:
+To import or subscribe, choose **Subscribe / Import**, confirm the target space (new imports default to **Main space** when multiple spaces exist), and pick one of the source tabs:
 
-- **Subscription URL**: paste a remote `.kiki.tgz` or `.kiki.age` URL to preview scopes, bind missing local models, and subscribe (**Auto-sync**, **Manual**, or **One-time import**).
+- **Subscription URL**: paste a remote `.kiki.tgz` or `.kiki.age` URL to preview scopes, bind missing local models, and subscribe (**Auto-sync**, **Manual**, or **One-time import**; passphrase-protected URL archives support **Manual** and **One-time import** only).
 - **Local archive**: drop, browse, or enter a local `.kiki.tgz`, `.kiki.age`, or legacy `kiki-settings-*.json` (`kiki.settings` v1) file for a previewed **One-time import**. Legacy JSON files import explicit settings, user Profiles, user MCP definitions, and space-scoped appearance preferences while skipping device-local layout and locale fields.
 - **Folder / Git**: link a local folder or Git repository to inspect, compare, or sync changes selectively.
 

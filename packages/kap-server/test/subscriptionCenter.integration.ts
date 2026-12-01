@@ -1180,7 +1180,9 @@ describe('Subscription Center v1 backend, protocol, klient & multi-source invari
       ['recipes/profile-rec/recipe.toml', Buffer.from('schema_version = 1\nid = "profile-rec"\nname = "Profile Recipe"\nversion = "1.0.0"\n\n[extends]\nsource = "../base-shared/recipe.toml"\n\n[prompts]\nsystem = { file = "system.md" }\n', 'utf8')],
       ['recipes/profile-rec/system.md', Buffer.from('# Profile recipe prompt\n', 'utf8')],
       ['recipes/nested-rec/recipe.toml', Buffer.from('schema_version = 1\nid = "nested-rec"\nname = "Nested Recipe"\nversion = "1.0.0"\n', 'utf8')],
+      ['recipes/case-rec/recipe.toml', Buffer.from('schema_version = 1\nid = "case-rec"\nname = "Case Recipe"\nversion = "1.0.0"\n', 'utf8')],
       ['recipes/escaped-rec/recipe.toml', Buffer.from('schema_version = 1\nid = "escaped-rec"\nname = "Escaped Recipe"\nversion = "1.0.0"\n', 'utf8')],
+      ['recipes/home-root-only/recipe.toml', Buffer.from('schema_version = 1\nid = "home-root-only"\nname = "Home Root Only"\nversion = "1.0.0"\n', 'utf8')],
     ]);
     routes.set('/profile-recipe-relinq.tgz', { body: packTarGz(packFiles), etag: '"profile-rec-v1"' });
     const url = `${httpBaseUrl}/profile-recipe-relinq.tgz`;
@@ -1210,17 +1212,32 @@ describe('Subscription Center v1 backend, protocol, klient & multi-source invari
       'utf8',
     );
     await writeFile(
+      join(homeDir, 'agents', 'case-custom.md'),
+      '---\nname: case-custom\ndescription: Local profile using case-variant relative recipe\nrecipe: ../recipes/Case-Rec/recipe.toml\n---\nCase body.\n',
+      'utf8',
+    );
+    await writeFile(
       join(homeDir, 'agents', 'escaped-custom.md'),
       '---\nname: escaped-custom\ndescription: Profile referencing path outside home\nrecipe: ../../recipes/escaped-rec/recipe.toml\n---\nEscaped body.\n',
       'utf8',
     );
+    await writeFile(
+      join(homeDir, 'agents', 'wrong-root-custom.md'),
+      '---\nname: wrong-root-custom\ndescription: Profile referencing home-root spelling relative to agents/\nrecipe: recipes/home-root-only/recipe.toml\n---\nWrong root body.\n',
+      'utf8',
+    );
 
+    const caseInsensitiveHost = process.platform === 'win32' || process.platform === 'darwin';
     const removePreview = await klient.rest!.portableSpaces.previewRemoveSource(commit.source.id);
     expect(removePreview.impact.preservedDependencyIds).toContain('recipes:recipes/profile-rec/recipe%2Etoml');
     expect(removePreview.impact.preservedDependencyIds).toContain('recipes:recipes/profile-rec/system%2Emd');
     expect(removePreview.impact.preservedDependencyIds).toContain('recipes:recipes/base-shared/recipe%2Etoml');
     expect(removePreview.impact.preservedDependencyIds).toContain('recipes:recipes/nested-rec/recipe%2Etoml');
     expect(removePreview.impact.deletedIds).toContain('recipes:recipes/escaped-rec/recipe%2Etoml');
+    expect(removePreview.impact.deletedIds).toContain('recipes:recipes/home-root-only/recipe%2Etoml');
+    if (caseInsensitiveHost) {
+      expect(removePreview.impact.preservedDependencyIds).toContain('recipes:recipes/case-rec/recipe%2Etoml');
+    }
 
     const removed = await klient.rest!.portableSpaces.removeReviewedSource(commit.source.id, {
       previewToken: removePreview.previewToken,
@@ -1233,12 +1250,15 @@ describe('Subscription Center v1 backend, protocol, klient & multi-source invari
     expect(removed.impact.preservedDependencyIds).toContain('recipes:recipes/base-shared/recipe%2Etoml');
     expect(removed.impact.preservedDependencyIds).toContain('recipes:recipes/nested-rec/recipe%2Etoml');
     expect(removed.impact.deletedIds).toContain('recipes:recipes/escaped-rec/recipe%2Etoml');
+    expect(removed.impact.deletedIds).toContain('recipes:recipes/home-root-only/recipe%2Etoml');
 
     expect(existsSync(join(homeDir, 'recipes', 'profile-rec', 'recipe.toml'))).toBe(true);
     expect(existsSync(join(homeDir, 'recipes', 'profile-rec', 'system.md'))).toBe(true);
     expect(existsSync(join(homeDir, 'recipes', 'base-shared', 'recipe.toml'))).toBe(true);
     expect(existsSync(join(homeDir, 'recipes', 'nested-rec', 'recipe.toml'))).toBe(true);
+    expect(existsSync(join(homeDir, 'recipes', 'case-rec', 'recipe.toml'))).toBe(caseInsensitiveHost);
     expect(existsSync(join(homeDir, 'recipes', 'escaped-rec', 'recipe.toml'))).toBe(false);
+    expect(existsSync(join(homeDir, 'recipes', 'home-root-only', 'recipe.toml'))).toBe(false);
   }, 60_000);
 
   it('marks multi-file recipe entities as will_write with a safeDiff when only an auxiliary file changes', async () => {

@@ -102,11 +102,11 @@ export class ModelService extends Disposable implements IModelService {
   }
 
   get(id: string): ModelRecord | undefined {
-    return this.models[id];
+    return Object.hasOwn(this.models, id) ? this.models[id] : undefined;
   }
 
   getEffective(id: string): ModelRecord | undefined {
-    const configured = this.models[id];
+    const configured = Object.hasOwn(this.models, id) ? this.models[id] : undefined;
     const pluginLookup = this.pluginLlm?.current?.getModel(id);
     if (pluginLookup === undefined) return configured;
     const base = pluginLookupToModelRecord(pluginLookup);

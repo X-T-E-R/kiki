@@ -55,7 +55,9 @@ export function resolveAgentEffectiveTrustTier(input: {
     } catch {
       return FAIL_CLOSED_TRUST_TIER;
     }
-    const meta: AgentMeta | undefined = agents?.[currentId];
+    const meta: AgentMeta | undefined = agents !== undefined && Object.hasOwn(agents, currentId)
+      ? agents[currentId]
+      : undefined;
     let liveModel: string | undefined;
     let liveParent: string | undefined;
     let hasLiveProfile = false;
