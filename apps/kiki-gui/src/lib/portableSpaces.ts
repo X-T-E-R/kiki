@@ -318,7 +318,7 @@ export function extractSubscriptionOrigin(rawUrl: string): string {
   }
 }
 
-const ARCHIVE_EXTENSION_RE = /\.(?:kiki\.)?(?:tgz|tar\.gz|age)$/iu;
+const ARCHIVE_EXTENSION_RE = /\.(?:kiki\.)?(?:tgz|tar\.gz|age|json)$/iu;
 
 export function isSupportedPortableArchivePath(filePath: string): boolean {
   const trimmed = filePath.trim();

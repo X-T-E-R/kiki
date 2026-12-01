@@ -195,7 +195,7 @@ export class OptionalCapabilityPolicyService extends Service implements IOptiona
       sendMessageActive: context.sendMessageActive ?? previous?.sendMessageActive,
       modelAlias: 'modelAlias' in context ? context.modelAlias : previous?.modelAlias,
       parentAgentId: 'parentAgentId' in context ? context.parentAgentId : previous?.parentAgentId,
-      trustTier: 'trustTier' in context ? context.trustTier : previous?.trustTier,
+      trustTier: context.trustTier ?? previous?.trustTier,
     });
   }
 
@@ -208,17 +208,29 @@ export class OptionalCapabilityPolicyService extends Service implements IOptiona
     let effective: ProviderTrustTier = DEFAULT_PROVIDER_TRUST_TIER;
     const visited = new Set<string>();
     let cursor: string | undefined = agentId;
-    while (cursor !== undefined && cursor.length > 0 && !visited.has(cursor)) {
+    let selfHadVerifiedTrustTier = false;
+    let selfHadBoundModel = false;
+    while (cursor !== undefined && cursor.trim().length > 0) {
+      if (visited.has(cursor)) return 'untrusted_ephemeral';
       visited.add(cursor);
       const record = this.agents.get(this.agentKey(sessionId, cursor));
-      if (record === undefined) break;
+      if (record === undefined) {
+        if (cursor !== agentId && selfHadBoundModel && !selfHadVerifiedTrustTier) {
+          return 'untrusted_ephemeral';
+        }
+        break;
+      }
+      if (cursor === agentId) {
+        selfHadVerifiedTrustTier = record.trustTier !== undefined;
+        selfHadBoundModel = record.modelAlias !== undefined && record.modelAlias.trim().length > 0;
+      }
       if (record.trustTier !== undefined) {
         effective = moreRestrictiveTrustTier(effective, record.trustTier);
       }
-      if (record.modelAlias !== undefined && this.models?.current !== undefined && this.providers?.current !== undefined) {
+      if (record.modelAlias !== undefined && record.modelAlias.trim().length > 0) {
         effective = moreRestrictiveTrustTier(
           effective,
-          resolveTrustTier(record.modelAlias, this.models.current, this.providers.current),
+          resolveTrustTier(record.modelAlias, this.models?.current, this.providers?.current),
         );
       }
       if (effective === 'untrusted_ephemeral') break;

@@ -19,7 +19,7 @@ import { IBashParserService } from '#/app/bashParser/bashParser';
 import { IGitService } from '#/app/git/git';
 import { IModelService } from '#/kosong/model/model';
 import { IProviderService } from '#/kosong/provider/provider';
-import { isUntrustedTrustTier } from '#/kosong/provider/trustTier';
+import { isUntrustedTrustTier, type ProviderTrustTier } from '#/kosong/provider/trustTier';
 import { IAgentLifecycleService } from '#/session/agentLifecycle/agentLifecycle';
 import { ISessionMetadata } from '#/session/sessionMetadata/sessionMetadata';
 import { ISessionStateService } from '#/session/state/sessionState';
@@ -56,14 +56,19 @@ export class UntrustedTierGuardPermissionPolicyService implements PermissionPoli
   async evaluate(
     context: ResolvedToolExecutionHookContext,
   ): Promise<PermissionPolicyResult | undefined> {
-    const tier = resolveAgentEffectiveTrustTier({
-      modelAlias: this.profile.current?.data().modelAlias,
-      scope: this.scope.current,
-      models: this.models.current,
-      providers: this.providers.current,
-      lifecycle: this.lifecycle.current,
-      metadata: this.metadata.current,
-    });
+    let tier: ProviderTrustTier;
+    try {
+      tier = resolveAgentEffectiveTrustTier({
+        modelAlias: this.profile.current?.data().modelAlias,
+        scope: this.scope.current,
+        models: this.models.current,
+        providers: this.providers.current,
+        lifecycle: this.lifecycle.current,
+        metadata: this.metadata.current,
+      });
+    } catch {
+      tier = 'untrusted_ephemeral';
+    }
     if (!isUntrustedTrustTier(tier)) return undefined;
 
     const gitTargets = context.permissionAuthority === 'owner'

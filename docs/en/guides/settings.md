@@ -14,7 +14,7 @@ The Settings navigation has twenty entries across seven groups: **App**, **Model
 | Agent list, dispatch defaults, and shared prompt fields | **Models & agents → [Agents](#agents)** |
 | Low-frequency long-term memory reminders | [`loop_control.continuity_cadence.memory_maintenance`](../configuration/config-files.md#continuity-reminder-settings) in `config.toml` |
 | Whether input drafts are remembered | **App → General** |
-| Move selected settings to another home or device | **App → General → Settings transfer** |
+| Move or subscribe to settings across spaces and devices | **Spaces & devices → Spaces** ([Import and export settings](#import-and-export-settings)) |
 | Background-task limits and other engine internals | **Advanced → Developer & labs → [Engine parameters](#engine-parameters)** |
 | Scheduled-task runtime diagnostics | **Advanced → Developer & labs** |
 | Search and retrieval configuration source | **Capabilities → Search & retrieval** |
@@ -32,15 +32,17 @@ The Settings navigation has twenty entries across seven groups: **App**, **Model
 
 ## Import and export settings
 
-Open **Settings → App → General → Settings transfer**, then **Import or export**. Export lets you select several categories, with item counts: models and providers, agents and prompts, permissions and sessions, tools/MCP/plugins, browser and computer, notifications/IM, and appearance/device preferences. **Include credentials** is off by default. Turn it on only when the downloaded JSON file will stay private; the file contains the stored credentials, not masked placeholders. External account sign-ins are not transferred.
+Open **Settings → Spaces & devices → Spaces** to export a space or import settings into the current space.
 
-On the target, choose **Import** and select a `kiki.settings` JSON file up to 8 MiB. Check the target home and space, select the categories, then review the new, conflicting and skipped counts. **Keep existing**, the default, preserves existing IDs, keys and resources, including explicit inherited restrictions. **Replace selected** replaces only keys and resources present in the selected categories, retaining everything else. Importing without credentials also retains the target's existing credentials. **Cancel** writes nothing.
+To export, choose **Export** on the **Portable spaces** card and pick the source space, output format (`.kiki.age` encrypted archive, `.kiki.tgz` archive, or a plain folder), and credential policy (**No secrets**, **Encrypted** with a passphrase or device key, or **Plaintext**). External account sign-ins are not exported; enable credentials only when you intend to transfer stored API keys privately.
 
-The package contains explicit settings from the source home, valid user Profiles and `SYSTEM.md`, referenced prompt TOML files, user MCP definitions, and saved device preferences. It does not copy inherited defaults, project or system-wide profile directories, chat history, caches, installed plugin/Recipe packages, or skin assets. Install required components separately and check machine-specific paths and commands on the target. A missing or unsafe referenced prompt file prevents the package from being exported or applied.
+To import or subscribe, choose **Subscribe / Import** and pick one of the source tabs:
 
-**Include credentials** also transfers search API keys saved in Kiki, checked against their provider, slot and endpoint bindings. Environment-variable names in settings are retained, but keys from process environment variables or another app's login or credential files are not copied. MCP definitions with inline header or token arguments are omitted when credentials are not selected.
+- **Subscription URL**: paste a remote `.kiki.tgz` or `.kiki.age` URL to preview scopes, bind missing local models, and subscribe (**Auto-sync**, **Manual**, or **One-time import**).
+- **Local archive**: drop, browse, or enter a local `.kiki.tgz`, `.kiki.age`, or legacy `kiki-settings-*.json` (`kiki.settings` v1) file for a previewed **One-time import**. Legacy JSON files import explicit settings, user Profiles, user MCP definitions, and space-scoped appearance preferences while skipping device-local layout and locale fields.
+- **Folder / Git**: link a local folder or Git repository to inspect, compare, or sync changes selectively.
 
-After **Apply**, Kiki reads the saved values back and reports each changed item's status. A partial result means some items were saved; review the statuses and preview again before retrying. Configuration is reloaded after saving. Profile changes and settings that apply only to new sessions take effect in a new session; an existing conversation keeps its bound prompt sources until you [rebuild its context](../customization/agents-and-subagents.md#rebuilding-a-session-context).
+Preview shows every item that will be written, skipped, or blocked before anything changes on disk. Configuration reloads after applying; profile changes and settings that apply only to new sessions take effect in a new session, while an existing conversation keeps its bound prompt sources until you [rebuild its context](../customization/agents-and-subagents.md#rebuilding-a-session-context).
 
 ## Connections
 

@@ -12,7 +12,7 @@ import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { IAgentToolActivationService } from '#/agent/toolActivation/toolActivation';
 import { IModelService } from '#/kosong/model/model';
 import { IProviderService } from '#/kosong/provider/provider';
-import { isUntrustedTrustTier } from '#/kosong/provider/trustTier';
+import { isUntrustedTrustTier, type ProviderTrustTier } from '#/kosong/provider/trustTier';
 import { IAgentLifecycleService } from '#/session/agentLifecycle/agentLifecycle';
 import { ISessionContext } from '#/session/sessionContext/sessionContext';
 import { ISessionDeliveryService } from '#/session/delivery/delivery';
@@ -80,46 +80,75 @@ export class AgentCapabilityRebuildService extends Service implements IAgentCapa
     let providers: IProviderService | undefined;
     let lifecycle: IAgentLifecycleService | undefined;
     let metadata: ISessionMetadata | undefined;
+    let modelsLookupFailed = false;
+    let providersLookupFailed = false;
+    let lifecycleLookupFailed = false;
+    let metadataLookupFailed = false;
     try {
       instantiation.invokeFunction((accessor) => {
         const found = accessor.get(IOptionalCapabilityPolicy);
         if (found !== undefined && typeof found.admit === 'function' && typeof found.load === 'function') policy = found;
         scope = accessor.get(IAgentScopeContext);
         deliveryMode = accessor.get(ISessionDeliveryService)?.effectiveMode() ?? 'reply';
-        try { models = accessor.get(IModelService); } catch {}
-        try { providers = accessor.get(IProviderService); } catch {}
-        try { lifecycle = accessor.get(IAgentLifecycleService); } catch {}
-        try { metadata = accessor.get(ISessionMetadata); } catch {}
+        try { models = accessor.get(IModelService); } catch { modelsLookupFailed = true; }
+        try { providers = accessor.get(IProviderService); } catch { providersLookupFailed = true; }
+        try { lifecycle = accessor.get(IAgentLifecycleService); } catch { lifecycleLookupFailed = true; }
+        try { metadata = accessor.get(ISessionMetadata); } catch { metadataLookupFailed = true; }
       });
     } catch {
       return undefined;
     }
     if (policy === undefined) return undefined;
-    const modelAlias = profile.data().modelAlias;
-    const trustTier = resolveAgentEffectiveTrustTier({
-      modelAlias,
-      scope,
-      models,
-      providers,
-      lifecycle,
-      metadata,
-    });
+    const hasProfileData = typeof profile.data === 'function';
+    let modelAlias: string | undefined;
+    let profileLookupFailed = false;
+    if (hasProfileData) {
+      try {
+        modelAlias = profile.data()?.modelAlias;
+      } catch {
+        profileLookupFailed = true;
+      }
+    }
+    const hasParent = scope?.parentAgentId !== undefined && scope.parentAgentId.trim().length > 0;
+    const hasModel = modelAlias !== undefined && modelAlias.trim().length > 0;
+    const trustLookupBroken =
+      profileLookupFailed
+      || (hasModel && (modelsLookupFailed || providersLookupFailed))
+      || (hasParent && (lifecycleLookupFailed || metadataLookupFailed));
+    let trustTier: ProviderTrustTier | undefined;
+    if (trustLookupBroken) {
+      trustTier = 'untrusted_ephemeral';
+    } else if (hasProfileData || hasParent) {
+      trustTier = resolveAgentEffectiveTrustTier({
+        modelAlias,
+        scope,
+        models,
+        providers,
+        lifecycle,
+        metadata,
+      });
+    }
     if (scope !== undefined && typeof policy.retain === 'function') {
-      policy.retain(session.sessionId, scope.agentId, {
+      const retained = {
         workspaceId: session.workspaceId,
         agentKind: scope.parentAgentId === undefined || scope.isBranch === true ? 'main' : 'child',
-        modelAlias,
         parentAgentId: scope.parentAgentId,
         trustTier,
-      });
+      } as const;
+      policy.retain(
+        session.sessionId,
+        scope.agentId,
+        hasProfileData ? { ...retained, modelAlias } : retained,
+      );
     }
     await policy.load(session.sessionId).catch(() => undefined);
     const request = { sessionId: session.sessionId, workspaceId: session.workspaceId, agentId: scope?.agentId };
+    const memoryDecision = policy.admit('memory', request);
     return {
-      memory: policy.admit('memory', request).admitted,
+      memory: memoryDecision.admitted,
       thread: policy.admit('thread', request).admitted,
       sendMessage: admitSendMessageCapability(policy, request, deliveryMode).admitted,
-      untrusted: isUntrustedTrustTier(trustTier),
+      untrusted: isUntrustedTrustTier(trustTier) || memoryDecision.reason === 'untrusted_tier',
     };
   }
 }

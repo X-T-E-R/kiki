@@ -1173,6 +1173,74 @@ describe('Subscription Center v1 backend, protocol, klient & multi-source invari
     expect(existsSync(join(homeDir, 'recipes', 'unused-pack', 'recipe.toml'))).toBe(false);
   }, 60_000);
 
+  it('preserves subscribed recipes referenced via profile-relative paths from surviving local profiles on purge while rejecting home escapes', async () => {
+    const { homeDir, klient } = await bootIsolatedServer(true);
+    const packFiles = new Map<string, Buffer>([
+      ['recipes/base-shared/recipe.toml', Buffer.from('schema_version = 1\nid = "base-shared"\nname = "Base Shared"\nversion = "1.0.0"\n', 'utf8')],
+      ['recipes/profile-rec/recipe.toml', Buffer.from('schema_version = 1\nid = "profile-rec"\nname = "Profile Recipe"\nversion = "1.0.0"\n\n[extends]\nsource = "../base-shared/recipe.toml"\n\n[prompts]\nsystem = { file = "system.md" }\n', 'utf8')],
+      ['recipes/profile-rec/system.md', Buffer.from('# Profile recipe prompt\n', 'utf8')],
+      ['recipes/nested-rec/recipe.toml', Buffer.from('schema_version = 1\nid = "nested-rec"\nname = "Nested Recipe"\nversion = "1.0.0"\n', 'utf8')],
+      ['recipes/escaped-rec/recipe.toml', Buffer.from('schema_version = 1\nid = "escaped-rec"\nname = "Escaped Recipe"\nversion = "1.0.0"\n', 'utf8')],
+    ]);
+    routes.set('/profile-recipe-relinq.tgz', { body: packTarGz(packFiles), etag: '"profile-rec-v1"' });
+    const url = `${httpBaseUrl}/profile-recipe-relinq.tgz`;
+
+    const preview = await klient.rest!.portableSpaces.previewSubscribe({
+      source: { kind: 'url', url },
+      linkToSpaceId: 'main',
+    });
+    const commit = await klient.rest!.portableSpaces.subscribe({
+      previewToken: preview.previewToken,
+      syncPolicy: 'manual',
+      selection: { version: 1, enabledScopes: ['agents_recipes'], excludedIds: [], includedIds: [], includeCredentials: false },
+      createBackup: false,
+    });
+    expect(commit.kind).toBe('subscription');
+    if (commit.kind !== 'subscription') throw new Error('Expected subscription commit');
+
+    await mkdir(join(homeDir, 'agents', 'nested-custom'), { recursive: true });
+    await writeFile(
+      join(homeDir, 'agents', 'local-custom.md'),
+      '---\nname: local-custom\ndescription: Local profile using relative recipe\nrecipe: ../recipes/profile-rec/recipe.toml\n---\nBody.\n',
+      'utf8',
+    );
+    await writeFile(
+      join(homeDir, 'agents', 'nested-custom', 'AGENT.md'),
+      '---\nname: nested-custom\ndescription: Nested profile using relative recipe\nrecipe: ../../recipes/nested-rec/recipe.toml\n---\nNested body.\n',
+      'utf8',
+    );
+    await writeFile(
+      join(homeDir, 'agents', 'escaped-custom.md'),
+      '---\nname: escaped-custom\ndescription: Profile referencing path outside home\nrecipe: ../../recipes/escaped-rec/recipe.toml\n---\nEscaped body.\n',
+      'utf8',
+    );
+
+    const removePreview = await klient.rest!.portableSpaces.previewRemoveSource(commit.source.id);
+    expect(removePreview.impact.preservedDependencyIds).toContain('recipes:recipes/profile-rec/recipe%2Etoml');
+    expect(removePreview.impact.preservedDependencyIds).toContain('recipes:recipes/profile-rec/system%2Emd');
+    expect(removePreview.impact.preservedDependencyIds).toContain('recipes:recipes/base-shared/recipe%2Etoml');
+    expect(removePreview.impact.preservedDependencyIds).toContain('recipes:recipes/nested-rec/recipe%2Etoml');
+    expect(removePreview.impact.deletedIds).toContain('recipes:recipes/escaped-rec/recipe%2Etoml');
+
+    const removed = await klient.rest!.portableSpaces.removeReviewedSource(commit.source.id, {
+      previewToken: removePreview.previewToken,
+      purgeManaged: true,
+      impactDigest: removePreview.impactDigest,
+      createBackup: false,
+    });
+    expect(removed.impact.preservedDependencyIds).toContain('recipes:recipes/profile-rec/recipe%2Etoml');
+    expect(removed.impact.preservedDependencyIds).toContain('recipes:recipes/profile-rec/system%2Emd');
+    expect(removed.impact.preservedDependencyIds).toContain('recipes:recipes/base-shared/recipe%2Etoml');
+    expect(removed.impact.preservedDependencyIds).toContain('recipes:recipes/nested-rec/recipe%2Etoml');
+    expect(removed.impact.deletedIds).toContain('recipes:recipes/escaped-rec/recipe%2Etoml');
+
+    expect(existsSync(join(homeDir, 'recipes', 'profile-rec', 'recipe.toml'))).toBe(true);
+    expect(existsSync(join(homeDir, 'recipes', 'profile-rec', 'system.md'))).toBe(true);
+    expect(existsSync(join(homeDir, 'recipes', 'base-shared', 'recipe.toml'))).toBe(true);
+    expect(existsSync(join(homeDir, 'recipes', 'nested-rec', 'recipe.toml'))).toBe(true);
+    expect(existsSync(join(homeDir, 'recipes', 'escaped-rec', 'recipe.toml'))).toBe(false);
+  }, 60_000);
+
   it('marks multi-file recipe entities as will_write with a safeDiff when only an auxiliary file changes', async () => {
     const { klient } = await bootIsolatedServer(true);
     const recipeToml = 'schema_version = 1\nid = "aux-pack"\nname = "Aux Pack"\nversion = "1.0.0"\n\n[prompts]\nsystem = { file = "prompts/system.md" }\n';

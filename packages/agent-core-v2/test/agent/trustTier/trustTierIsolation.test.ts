@@ -275,6 +275,117 @@ describe('Provider trust_tier schema and pure resolution', () => {
     });
     expect(grandchildEffective).toBe('untrusted_ephemeral');
   });
+
+  it('fails closed on missing services, deleted model or provider aliases, missing parents, and thrown lookup errors while keeping omitted trust_tier trusted_paid', () => {
+    const modelsMap: Record<string, ModelRecord> = {
+      paidOmitted: { providerId: 'paidOmittedProvider' },
+      danglingProvider: { providerId: 'missingProvider' },
+      noProvider: {},
+    };
+    const providersMap: Record<string, ProviderConfig> = {
+      paidOmittedProvider: {},
+    };
+    const { modelService, providerService } = createModelAndProviderPartials(modelsMap, providersMap);
+
+    expect(resolveTrustTier('paidOmitted', modelService, providerService)).toBe('trusted_paid');
+    expect(resolveTrustTier(undefined, undefined, undefined)).toBe('trusted_paid');
+    expect(resolveTrustTier('', undefined, undefined)).toBe('trusted_paid');
+
+    expect(resolveTrustTier('paidOmitted', undefined, providerService)).toBe('untrusted_ephemeral');
+    expect(resolveTrustTier('paidOmitted', modelService, undefined)).toBe('untrusted_ephemeral');
+    expect(resolveTrustTier('deletedAlias', modelService, providerService)).toBe('untrusted_ephemeral');
+    expect(resolveTrustTier('danglingProvider', modelService, providerService)).toBe('untrusted_ephemeral');
+    expect(resolveTrustTier('noProvider', modelService, providerService)).toBe('untrusted_ephemeral');
+    expect(
+      resolveTrustTier(
+        'paidOmitted',
+        { get: () => { throw new Error('model lookup failed'); } },
+        providerService,
+      ),
+    ).toBe('untrusted_ephemeral');
+    expect(
+      resolveTrustTier(
+        'paidOmitted',
+        modelService,
+        { get: () => { throw new Error('provider lookup failed'); } },
+      ),
+    ).toBe('untrusted_ephemeral');
+
+    expect(
+      resolveEffectiveTrustTier({
+        modelAlias: 'paidOmitted',
+        models: modelService,
+        providers: providerService,
+        ancestorModelAliases: ['deletedParentAlias'],
+      }),
+    ).toBe('untrusted_ephemeral');
+
+    const childScope = makeAgentScopeContext({ agentId: 'child-1', agentScope: 'agents/child-1', parentAgentId: 'main' });
+
+    expect(
+      resolveAgentEffectiveTrustTier({
+        modelAlias: 'paidOmitted',
+        scope: childScope,
+        models: modelService,
+        providers: providerService,
+        metadata: {
+          snapshot: () => {
+            throw new Error('metadata unreadable');
+          },
+        },
+      }),
+    ).toBe('untrusted_ephemeral');
+
+    const throwingParentHandle = {
+      id: 'main',
+      kind: 'agent' as const,
+      dispose: async () => {},
+      accessor: {
+        get: (): never => {
+          throw new Error('di accessor failed');
+        },
+      },
+    };
+    expect(
+      resolveAgentEffectiveTrustTier({
+        modelAlias: 'paidOmitted',
+        scope: childScope,
+        models: modelService,
+        providers: providerService,
+        lifecycle: {
+          get: () => throwingParentHandle,
+        },
+      }),
+    ).toBe('untrusted_ephemeral');
+
+    expect(
+      resolveAgentEffectiveTrustTier({
+        modelAlias: 'paidOmitted',
+        scope: childScope,
+        models: modelService,
+        providers: providerService,
+        lifecycle: { get: () => undefined },
+        metadata: {
+          snapshot: () => ({
+            id: 's1',
+            createdAt: 0,
+            updatedAt: 0,
+            archived: false,
+            agents: {},
+          }),
+        },
+      }),
+    ).toBe('untrusted_ephemeral');
+
+    expect(
+      resolveAgentEffectiveTrustTier({
+        modelAlias: 'paidOmitted',
+        scope: undefined,
+        models: modelService,
+        providers: providerService,
+      }),
+    ).toBe('untrusted_ephemeral');
+  });
 });
 
 describe('Memory mute and full tool/AgentRun preservation', () => {
@@ -393,6 +504,69 @@ describe('Memory mute and full tool/AgentRun preservation', () => {
       reason: 'untrusted_tier',
     });
     expect(policy.admit('memory', { sessionId: 's1', workspaceId: 'w1', agentId: 'main' }).admitted).toBe(true);
+
+    policy.retain('s1', 'main', {
+      workspaceId: 'w1',
+      agentKind: 'main',
+      modelAlias: 'deletedWoolModel',
+      trustTier: 'untrusted_ephemeral',
+    });
+    expect(policy.admit('memory', { sessionId: 's1', workspaceId: 'w1', agentId: 'trusted-child' })).toEqual({
+      admitted: false,
+      reason: 'untrusted_tier',
+    });
+
+    policy.retain('s1', 'main', {
+      workspaceId: 'w1',
+      agentKind: 'main',
+      trustTier: undefined,
+    });
+    expect(policy.admit('memory', { sessionId: 's1', workspaceId: 'w1', agentId: 'main' })).toEqual({
+      admitted: false,
+      reason: 'untrusted_tier',
+    });
+
+    const storeNoModels = new DisposableStore();
+    stores.push(storeNoModels);
+    const ixNoModels = createServices(storeNoModels, {
+      strict: true,
+      additionalServices: (reg) => {
+        reg.definePartialInstance(IConfigService, {
+          get: (() => ({})) as IConfigService['get'],
+          origins: () => ({}),
+          onDidSectionChange: () => ({ dispose: () => {} }),
+        });
+        reg.definePartialInstance(IFlagService, {
+          explain: () => ({
+            id: 'native_browser',
+            title: 'Native browser',
+            description: '',
+            surface: 'core',
+            env: 'KIKI_EXPERIMENTAL_NATIVE_BROWSER',
+            defaultEnabled: false,
+            enabled: false,
+            source: 'default',
+          }),
+        });
+        reg.definePartialInstance(IAtomicDocumentStore, {
+          get: async () => undefined,
+          set: async () => undefined,
+        });
+        reg.definePartialInstance(IBootstrapService, {});
+        reg.define(IOptionalCapabilityPolicy, OptionalCapabilityPolicyService);
+      },
+    });
+    const policyNoModels = ixNoModels.get(IOptionalCapabilityPolicy);
+    await policyNoModels.load('s-no-models');
+    policyNoModels.retain('s-no-models', 'main', {
+      workspaceId: 'w1',
+      agentKind: 'main',
+      modelAlias: 'paidModel',
+    });
+    expect(policyNoModels.admit('memory', { sessionId: 's-no-models', workspaceId: 'w1', agentId: 'main' })).toEqual({
+      admitted: false,
+      reason: 'untrusted_tier',
+    });
   });
 
   it('preserves all workspace tools and AgentRun while hiding memory tools under untrusted_ephemeral', async () => {
@@ -1082,6 +1256,26 @@ describe('untrusted-tier-guard permission policy and yolo approval closure', () 
     const floorEval = await policy.evaluate(sshKeyRead);
     expect(floorEval?.policyName).toBe('untrusted-tier-guard');
     expect(floorEval?.result).toEqual({ kind: 'ask', reason: { untrusted_tier: 'sensitive_file' } });
+  });
+
+  it('retains untrusted-tier-guard under yolo when a paid child has a parent whose untrusted model alias was deleted', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'kiki-trust-perm-deleted-parent-'));
+    tempDirs.push(workDir);
+    const { policy } = setupPolicyChain({
+      mode: 'yolo',
+      modelAlias: 'paidModel',
+      parentModelAlias: 'deletedWoolAlias',
+      workDir,
+    });
+
+    const envRead = makeContext({
+      toolName: 'Read',
+      args: { path: join(workDir, '.env') },
+      accesses: ToolAccesses.readFile(join(workDir, '.env')),
+    });
+    const evaluation = await policy.evaluate(envRead);
+    expect(evaluation?.policyName).toBe('untrusted-tier-guard');
+    expect(evaluation?.result).toEqual({ kind: 'ask', reason: { untrusted_tier: 'sensitive_file' } });
   });
 
   it('does not trigger untrusted-tier-guard for trusted_paid or shared_lab models', async () => {

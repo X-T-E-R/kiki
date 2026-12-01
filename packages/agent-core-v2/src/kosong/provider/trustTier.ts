@@ -15,6 +15,8 @@ export type ProviderTrustTier = (typeof PROVIDER_TRUST_TIERS)[number];
 /** Default trust tier applied when a provider omits `trust_tier`. */
 export const DEFAULT_PROVIDER_TRUST_TIER: ProviderTrustTier = 'trusted_paid';
 
+const FAIL_CLOSED_TRUST_TIER: ProviderTrustTier = 'untrusted_ephemeral';
+
 /** Honest notice emitted when switching an active conversation in place to an untrusted tier. */
 export const UNTRUSTED_MODEL_SWITCH_NOTICE =
   'Switched to an untrusted_ephemeral model; earlier messages in this session remain in context. Start a new session or branch for full isolation.';
@@ -54,26 +56,34 @@ export function moreRestrictiveTrustTier(
   return TRUST_TIER_RISK[left] >= TRUST_TIER_RISK[right] ? left : right;
 }
 
-/** Resolves a model alias to its provider's declared `trust_tier`, defaulting to `'trusted_paid'`. */
+/** Resolves a model alias to its provider's declared `trust_tier`, defaulting to `'trusted_paid'` when omitted and failing closed to `'untrusted_ephemeral'` when a non-empty alias cannot be resolved. */
 export function resolveTrustTier(
   modelAlias: string | undefined,
   models: TrustTierModelSource | undefined,
   providers: TrustTierProviderSource | undefined,
   defaultProvider?: string,
 ): ProviderTrustTier {
-  if (modelAlias === undefined || modelAlias.length === 0 || models === undefined || providers === undefined) {
+  if (modelAlias === undefined || modelAlias.trim().length === 0) {
     return DEFAULT_PROVIDER_TRUST_TIER;
   }
-  const record = lookupModel(models, modelAlias);
-  if (record === undefined) return DEFAULT_PROVIDER_TRUST_TIER;
-  const resolvedDefaultProvider = defaultProvider ?? (hasProviderGetter(providers) ? providers.getDefaultProvider?.() : undefined);
-  const providerId = resolveModelProviderId(record, resolvedDefaultProvider);
-  if (providerId === undefined || providerId.length === 0) return DEFAULT_PROVIDER_TRUST_TIER;
-  const provider = lookupProvider(providers, providerId);
-  return provider?.trustTier ?? DEFAULT_PROVIDER_TRUST_TIER;
+  if (models === undefined || providers === undefined) {
+    return FAIL_CLOSED_TRUST_TIER;
+  }
+  try {
+    const record = lookupModel(models, modelAlias);
+    if (record === undefined) return FAIL_CLOSED_TRUST_TIER;
+    const resolvedDefaultProvider = defaultProvider ?? (hasProviderGetter(providers) ? providers.getDefaultProvider?.() : undefined);
+    const providerId = resolveModelProviderId(record, resolvedDefaultProvider);
+    if (providerId === undefined || providerId.trim().length === 0) return FAIL_CLOSED_TRUST_TIER;
+    const provider = lookupProvider(providers, providerId);
+    if (provider === undefined) return FAIL_CLOSED_TRUST_TIER;
+    return provider.trustTier ?? DEFAULT_PROVIDER_TRUST_TIER;
+  } catch {
+    return FAIL_CLOSED_TRUST_TIER;
+  }
 }
 
-/** Resolves an agent's effective trust tier with downward ancestor floor inheritance. */
+/** Resolves an agent's effective trust tier with downward ancestor floor inheritance and fail-closed lookup semantics. */
 export function resolveEffectiveTrustTier(input: {
   readonly modelAlias?: string;
   readonly models?: TrustTierModelSource;

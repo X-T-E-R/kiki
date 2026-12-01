@@ -102,12 +102,41 @@ function extractRecipeRef(rawRecipe: unknown): string | undefined {
   return raw;
 }
 
+function isAbsoluteOrSchemePath(cleaned: string): boolean {
+  return cleaned.startsWith('/')
+    || cleaned === '~'
+    || cleaned.startsWith('~/')
+    || /^[a-z]:\//iu.test(cleaned)
+    || /^[a-z][a-z0-9+.-]*:/iu.test(cleaned);
+}
+
+function resolveHomeRelativeRecipePath(cleaned: string, baseDir = ''): string | undefined {
+  if (isAbsoluteOrSchemePath(cleaned)) return undefined;
+  const stack: string[] = [];
+  for (const part of baseDir.split('/')) {
+    if (part.length === 0 || part === '.') continue;
+    if (part === '..') return undefined;
+    stack.push(part);
+  }
+  for (const part of cleaned.split('/')) {
+    if (part.length === 0 || part === '.') continue;
+    if (part === '..') {
+      if (stack.length === 0) return undefined;
+      stack.pop();
+      continue;
+    }
+    stack.push(part);
+  }
+  const joined = stack.join('/');
+  return joined.startsWith('recipes/') ? joined : undefined;
+}
+
 function resolveRecipeTargetEntityId(
   ref: string,
   ctx: RecipeResolutionContext,
   baseDir?: string,
 ): { readonly toId?: string; readonly liveSatisfied: boolean } {
-  const cleaned = ref.replaceAll('\\', '/').replace(/\/+$/u, '');
+  const cleaned = ref.trim().replaceAll('\\', '/').replace(/\/+$/u, '');
   const normalized = cleaned.replace(/^\.\//u, '');
   const candidates: string[] = [];
   const pushCandidate = (id: string) => {
@@ -120,22 +149,25 @@ function resolveRecipeTargetEntityId(
       pushCandidate(encodeUnitId('recipes', [`${recipePath}.toml`]));
     }
   };
+  const looksLikeFileRef =
+    cleaned.startsWith('.')
+    || cleaned.includes('/')
+    || cleaned.toLowerCase().endsWith('.toml')
+    || isAbsoluteOrSchemePath(cleaned);
 
   if (normalized.startsWith('installation:')) {
     const installId = normalized.slice('installation:'.length).trim();
     if (installId.length > 0) pushCandidate(encodeUnitId('recipes', ['installation', installId]));
-  } else if (normalized.startsWith('recipes/')) {
-    pushRecipePathCandidates(normalized);
-  } else if (baseDir !== undefined && (cleaned.startsWith('./') || cleaned.startsWith('../') || normalized.includes('/') || normalized.endsWith('.toml'))) {
-    const joined = posixPath.normalize(posixPath.join(baseDir, cleaned));
-    if (joined.startsWith('recipes/')) {
-      pushRecipePathCandidates(joined);
-    }
-  } else if (!normalized.includes('/') && !normalized.endsWith('.toml')) {
+  } else if (!looksLikeFileRef) {
     pushCandidate(encodeUnitId('recipes', ['installation', normalized]));
     pushRecipePathCandidates(`recipes/${normalized}`);
   } else {
-    pushCandidate(encodeUnitId('recipes', [normalized]));
+    const resolvedPath = resolveHomeRelativeRecipePath(cleaned, baseDir);
+    if (resolvedPath !== undefined) {
+      pushRecipePathCandidates(resolvedPath);
+    } else if (!isAbsoluteOrSchemePath(cleaned)) {
+      pushCandidate(encodeUnitId('recipes', [normalized]));
+    }
   }
 
   for (const id of candidates) {
@@ -312,7 +344,7 @@ export function collectRequiredRecipeUnitIds(
     const entity = entityById.get(resolved.toId);
     if (entity !== undefined) {
       for (const memberId of entity.memberUnitIds) required.add(memberId);
-    } else {
+    } else if (allUnits.has(resolved.toId)) {
       required.add(resolved.toId);
     }
   };
@@ -331,7 +363,7 @@ export function collectRequiredRecipeUnitIds(
           text: unit.value.toString('utf8'),
         });
         const ref = extractRecipeRef(parsed.recipe);
-        if (ref !== undefined) markRecipeRef(ref);
+        if (ref !== undefined) markRecipeRef(ref, posixPath.dirname(unit.path));
       } catch {
       }
     } else if (unit.domain === 'recipes' && Buffer.isBuffer(unit.value) && unit.path.endsWith('.toml')) {
@@ -653,7 +685,7 @@ export function buildSubscriptionDependencyGraph(
         }
         const recipeRef = extractRecipeRef(parsed.recipe);
         if (recipeRef !== undefined) {
-          const resolved = resolveRecipeTargetEntityId(recipeRef, recipeCtx);
+          const resolved = resolveRecipeTargetEntityId(recipeRef, recipeCtx, posixPath.dirname(unit.path));
           if (resolved.toId !== undefined) {
             addEdge(edges, { toId: resolved.toId, kind: 'hard', via: 'recipe', liveSatisfied: resolved.liveSatisfied });
             if (!entityById.has(resolved.toId) && !resolved.liveSatisfied) blockedDependencyIds.push(resolved.toId);

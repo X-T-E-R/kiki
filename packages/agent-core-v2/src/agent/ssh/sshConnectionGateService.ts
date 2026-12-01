@@ -321,14 +321,18 @@ export class SshConnectionGateService extends Disposable {
   }
 
   private effectiveTrustTier(): ProviderTrustTier {
-    return resolveAgentEffectiveTrustTier({
-      modelAlias: this.profile?.current?.data().modelAlias,
-      scope: this.scope,
-      models: this.models?.current,
-      providers: this.providers?.current,
-      lifecycle: this.lifecycle?.current,
-      metadata: this.metadata,
-    });
+    try {
+      return resolveAgentEffectiveTrustTier({
+        modelAlias: this.profile?.current?.data().modelAlias,
+        scope: this.scope,
+        models: this.models?.current,
+        providers: this.providers?.current,
+        lifecycle: this.lifecycle?.current,
+        metadata: this.metadata,
+      });
+    } catch {
+      return 'untrusted_ephemeral';
+    }
   }
 }
 

@@ -24,6 +24,7 @@ import { HostProvider, type HostAdapter, type HostSubscribeIntent } from '../../
 import { I18nProvider } from '../../../i18n';
 import { ApiError, type KikiClient } from '../../../lib/client';
 import {
+  isSupportedPortableArchivePath,
   maskSubscriptionUrl,
   portableSpaceKeys,
   type PortableSpacesApi,
@@ -678,6 +679,48 @@ describe('SubscribeModal: 6 scopes, tri-state, ModelPicker binding + explicit de
     expect(document.querySelector<HTMLButtonElement>('[data-portable-policy-choice="auto"]')?.disabled).toBe(true);
     expect(document.querySelector<HTMLButtonElement>('[data-portable-policy-choice="manual"]')?.getAttribute('aria-pressed')).toBe('true');
   });
+
+  it('admits legacy kiki-settings-*.json files through typed path and native file picker into previewSubscribe', async () => {
+    expect(isSupportedPortableArchivePath('/exports/kiki-settings-2026-11-30.json')).toBe(true);
+    expect(isSupportedPortableArchivePath('C:\\Users\\demo\\legacy-export.kiki.json')).toBe(true);
+    expect(isSupportedPortableArchivePath('/exports/readme.txt')).toBe(false);
+
+    apiMocks.previewSubscribe.mockResolvedValue(makeRichManifest({
+      format: 'tgz',
+      allowedPolicies: ['once'],
+      bindingSlots: [],
+    }));
+    const pickFilePath = vi.fn<() => Promise<string | null>>(
+      async () => '/exports/kiki-settings-2026-11-30.json',
+    );
+
+    await renderNode(
+      <SubscribeModal
+        client={fakeClient}
+        spaces={SPACES}
+        mode={{ kind: 'new' }}
+        onClose={vi.fn()}
+        onDone={vi.fn()}
+      />,
+      { host: { pickFilePath } },
+    );
+
+    await click('[data-portable-source-tab="archive"]');
+    await click('[data-portable-archive-pick]');
+    expect(pickFilePath).toHaveBeenCalledTimes(1);
+    expect(document.querySelector<HTMLInputElement>('[data-portable-archive-input]')?.value).toBe(
+      '/exports/kiki-settings-2026-11-30.json',
+    );
+
+    await click('[data-portable-fetch-preview]');
+    expect(apiMocks.previewSubscribe).toHaveBeenCalledWith(
+      expect.objectContaining({
+        source: { kind: 'archive', path: '/exports/kiki-settings-2026-11-30.json' },
+        linkToSpaceId: 'main',
+      }),
+      { signal: expect.any(AbortSignal) },
+    );
+  });
 });
 
 describe('PortableSpacesCard: sole primary CTA, priority reorder, manual review, edit cleanup, unsubscribe dialog, and error isolation', () => {
@@ -893,7 +936,7 @@ describe('1,000-item preindexed client reducer benchmark', () => {
     samples.sort((a, b) => a - b);
     const p50 = samples[Math.floor(samples.length * 0.5)]!;
     const p95 = samples[Math.floor(samples.length * 0.95)]!;
-    const max = samples[samples.length - 1]!;
+    const max = samples.at(-1)!;
     // Log exact measured telemetry for receipt verification.
     console.log(
       `[bench:subscription-reducer] items=1000 samples=${samples.length} p50=${p50.toFixed(3)}ms p95=${p95.toFixed(3)}ms max=${max.toFixed(3)}ms`,
