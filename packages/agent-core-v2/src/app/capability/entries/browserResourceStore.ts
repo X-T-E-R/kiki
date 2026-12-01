@@ -1,10 +1,16 @@
+import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 
 import { downloadToFile, type FetchLike } from '#/app/capability/host';
 import { extractBinaryZip } from '#/os/backends/node-local/binaryArchive';
+
+const execFileAsync = promisify(execFile);
+const CHROME_SANDBOX_ACE = '*S-1-15-2-1:(OI)(CI)RX';
+const CHROME_SANDBOX_MARKER = '.sandbox-acl';
 
 export const BROWSER_DRIVER_VERSION = '0.38.2';
 const RELEASE = 'https://raw.githubusercontent.com/X-T-E-R/kiki/4c64f17a9dbc5ded7b08157204468995d3931566/';
@@ -18,6 +24,24 @@ export const BROWSER_DRIVER_FILES: Readonly<Record<string, { url: string; sha256
 };
 export const CHROME_METADATA_URL = 'https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json';
 export type BrowserResourceReporter = (step: string, percent?: number) => void;
+
+async function grantChromeSandboxAccess(directory: string, signal?: AbortSignal): Promise<void> {
+  if (process.platform !== 'win32') return;
+  const icacls = join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'icacls.exe');
+  await execFileAsync(icacls, [directory, '/grant', CHROME_SANDBOX_ACE, '/T', '/L', '/Q'], {
+    windowsHide: true, signal, timeout: 30_000,
+  });
+  await writeFile(join(directory, CHROME_SANDBOX_MARKER), '');
+}
+
+async function repairChromeSandboxAccess(directory: string, signal?: AbortSignal): Promise<void> {
+  if (process.platform !== 'win32') return;
+  try {
+    await lstat(join(directory, CHROME_SANDBOX_MARKER));
+    return;
+  } catch { /* marker missing: installed before the grant existed */ }
+  try { await grantChromeSandboxAccess(directory, signal); } catch { /* best effort; retried on the next reuse */ }
+}
 
 export function browserResourcePaths(home: string) {
   const root = join(home, 'browser', 'resources');
@@ -143,11 +167,15 @@ async function downloadAndInstallChrome(home: string, report: BrowserResourceRep
     await writeFile(join(extracted, 'installed.json'), JSON.stringify({ version, files }));
     signal?.throwIfAborted();
     await promoteResourcePath(extracted, paths.chromeDirectory);
+    await grantChromeSandboxAccess(paths.chromeDirectory, signal);
   } finally { await rm(staging, { recursive: true, force: true }); }
 }
 
 export async function installBrowserChrome(home: string, report: BrowserResourceReporter, fetchImpl: typeof fetch = fetch, signal?: AbortSignal): Promise<void> {
-  if (await installedBrowserChrome(home) !== undefined) return;
+  if (await installedBrowserChrome(home) !== undefined) {
+    await repairChromeSandboxAccess(browserResourcePaths(home).chromeDirectory, signal);
+    return;
+  }
   await downloadAndInstallChrome(home, report, fetchImpl, signal);
 }
 
