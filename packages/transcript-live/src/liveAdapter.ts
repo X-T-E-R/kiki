@@ -750,16 +750,20 @@ export class AgentTranscriptLiveAdapter {
     const turnId = `t${event.turnId}`;
     const stepId = event.stepId ?? `${turnId}.${event.step}`;
     const prev = this.currentStep?.stepId === stepId ? this.currentStep : undefined;
+    const persisted = this.lookups?.turnDetails?.(turnId)?.steps.find((step) => step.stepId === stepId);
     this.currentStep = {
       kind: 'step',
       stepId,
       turnId,
       ordinal: event.step,
       state: 'interrupted',
-      startedAt: prev?.startedAt,
-      endedAt: nowIso(),
-      endReason: event.reason,
-      endMessage: event.message,
+      startedAt: persisted?.startedAt ?? prev?.startedAt,
+      endedAt: persisted?.endedAt ?? nowIso(),
+      usage: persisted?.usage ?? prev?.usage,
+      finishReason: persisted?.finishReason ?? prev?.finishReason,
+      timing: persisted?.timing ?? prev?.timing,
+      endReason: persisted?.endReason ?? event.reason,
+      endMessage: event.message ?? persisted?.endMessage,
     };
     ops.push({ op: 'step.upsert', turnId, step: this.currentStep });
     return ops;
@@ -785,15 +789,33 @@ export class AgentTranscriptLiveAdapter {
   }): TranscriptOperation[] {
     const ops: TranscriptOperation[] = [];
     const turnId = `t${event.turnId}`;
-    const stepId = event.stepId ?? `${turnId}.${event.step}`;
-    const prev = this.currentStep?.stepId === stepId ? this.currentStep : undefined;
+    const steps = this.lookups?.turnDetails?.(turnId)?.steps;
+    const persisted =
+      (event.stepId === undefined ? undefined : steps?.find((step) => step.stepId === event.stepId)) ??
+      steps?.findLast((step) => step.ordinal === event.step);
+    const matchingCurrent =
+      this.currentStep !== undefined &&
+      this.currentStep.turnId === turnId &&
+      (event.stepId !== undefined ? this.currentStep.stepId === event.stepId : this.currentStep.ordinal === event.step)
+        ? this.currentStep
+        : undefined;
+    const stepId = event.stepId ?? persisted?.stepId ?? matchingCurrent?.stepId ?? `${turnId}.${event.step}`;
+    const prev = matchingCurrent?.stepId === stepId ? matchingCurrent : undefined;
+    let persistedHeader: StepHeader | undefined;
+    if (persisted !== undefined) {
+      const { frames: _frames, ...header } = persisted;
+      void _frames;
+      persistedHeader = header;
+    }
     this.currentStep = {
+      ...persistedHeader,
+      ...prev,
       kind: 'step',
       stepId,
       turnId,
       ordinal: event.step,
       state: 'running',
-      startedAt: prev?.startedAt,
+      startedAt: persisted?.startedAt ?? prev?.startedAt,
       retry: {
         failedAttempt: event.failedAttempt,
         nextAttempt: event.nextAttempt,
@@ -812,7 +834,7 @@ export class AgentTranscriptLiveAdapter {
     const turnId = `t${event.turnId}`;
     const frameIds = new Set(event.partIds);
     for (const toolCallId of event.toolCallIds) {
-      const hit = this.toolFrames.get(toolCallId) ?? this.adoptToolFrame(toolCallId);
+      const hit = this.adoptToolFrame(toolCallId) ?? this.toolFrames.get(toolCallId);
       if (hit === undefined || hit.turnId !== turnId || hit.stepId !== event.stepId) continue;
       frameIds.add(hit.frame.frameId);
       this.toolFrames.delete(toolCallId);
@@ -1485,7 +1507,7 @@ export class AgentTranscriptLiveAdapter {
     const hit =
       parentToolCallId === undefined
         ? undefined
-        : this.toolFrames.get(parentToolCallId) ?? this.adoptToolFrame(parentToolCallId);
+        : this.adoptToolFrame(parentToolCallId) ?? this.toolFrames.get(parentToolCallId);
     const inferredOwnerTurnId =
       turnOrdinalOf(hit?.turnId) ??
       (this.currentTurn?.state === 'running' ? this.currentTurn.ordinal : undefined);
@@ -2162,7 +2184,7 @@ export class AgentTranscriptLiveAdapter {
     ];
     const toolCallId = record.toolCallId;
     if (toolCallId !== undefined) {
-      const hit = this.toolFrames.get(toolCallId) ?? this.adoptToolFrame(toolCallId);
+      const hit = this.adoptToolFrame(toolCallId) ?? this.toolFrames.get(toolCallId);
       if (hit !== undefined) {
         const toolFrame: ToolCallFrame = { ...hit.frame, approvalId: id };
         this.toolFrames.set(toolCallId, { ...hit, frame: toolFrame });

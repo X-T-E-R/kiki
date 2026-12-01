@@ -24,6 +24,7 @@ export function registerEventLoopDiagnostics(
       const p99Ms = histogram.percentile(99) / 1e6;
       const maxMs = histogram.max / 1e6;
       if (histogram.count > 0 && (p99Ms >= P99_WARN_MS || maxMs >= MAX_WARN_MS)) {
+        const memory = process.memoryUsage();
         logger.warn('server event loop delayed', {
           event_type: 'server_event_loop_delay',
           window_ms: Math.round(now - windowStart),
@@ -33,6 +34,10 @@ export function registerEventLoopDiagnostics(
           p99_ms: Math.round(p99Ms),
           max_ms: Math.round(maxMs),
           event_loop_utilization: Math.round(elapsedUtilization.utilization * 1000) / 1000,
+          rss_mb: Math.round(memory.rss / 1_048_576),
+          heap_used_mb: Math.round(memory.heapUsed / 1_048_576),
+          heap_total_mb: Math.round(memory.heapTotal / 1_048_576),
+          external_mb: Math.round(memory.external / 1_048_576),
         });
       }
       histogram.reset();

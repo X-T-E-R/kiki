@@ -1557,6 +1557,160 @@ describe('TranscriptService live integration', () => {
     }
   }, 30_000);
 
+  it('proves and releases live turns with AgentRun subagent spawns, step retries/interruptions, and promptId-less task wakes after streaming ordinal drift', async () => {
+    const home = await seedWireHome(undefined, true);
+    const path = join(home, 'sessions/ws/s1/agents/main/wire.jsonl');
+    let releaseFlush!: () => void;
+    const flushing = new Promise<void>((resolve) => { releaseFlush = resolve; });
+    const agents = new FakeAgents();
+    const main = agents.add('main', {
+      wire: {
+        ...stubAgentWire(),
+        flush: async () => flushing,
+        verifyTranscriptLiveEpoch: async () => false,
+        isTranscriptLiveEpochVerified: () => false,
+      },
+    });
+    const warn = vi.fn();
+    const service = new TranscriptService({
+      homeDir: home,
+      logger: { warn },
+      core: fakeCoreWithAgents(new SessionInteractionService(new TestSessionStateService()), agents),
+      residentLimits: { tailTurns: 0, maxBytes: 1 },
+    });
+    const database = HistoryNavigationDb.lazy(join(home, 'navigation.sqlite'));
+    const navigation = new HistoryLocatorStore(database, service);
+    service.setHistoryLocatorReader(() => navigation);
+
+    const durableRecords: Record<string, unknown>[] = [
+      { type: 'turn.prompt', turnId: 1, promptId: 'p1', input: [{ type: 'text', text: 'Delegate work' }], origin: { kind: 'user' }, time: 20_000 },
+      { type: 'context.append_loop_event', event: { type: 'step.begin', uuid: 'step-1a', turnId: '1', step: 1 }, time: 20_010 },
+      { type: 'context.append_loop_event', event: { type: 'step.end', uuid: 'step-1a', turnId: '1', step: 1, finishReason: 'error' }, time: 20_020 },
+      {
+        type: 'turn.step.retrying',
+        turnId: 1,
+        step: 1,
+        failedAttempt: 1,
+        nextAttempt: 2,
+        maxAttempts: 4,
+        delayMs: 1000,
+        errorName: 'APIStatusError',
+        errorMessage: '503 overloaded',
+        statusCode: 503,
+        time: 20_025,
+      },
+      { type: 'context.append_loop_event', event: { type: 'step.begin', uuid: 'step-1b', turnId: '1', step: 2 }, time: 20_030 },
+      { type: 'context.append_loop_event', event: { type: 'tool.call', uuid: 'call-agent-uuid', stepUuid: 'step-1b', turnId: '1', step: 2, toolCallId: 'call-agent', name: 'AgentRun', args: { description: 'check' } }, time: 20_040 },
+      { type: 'subagent.spawned', subagentId: 'agent-1', subagentName: 'explore', parentToolCallId: 'call-agent', runInBackground: true, taskId: 'task-1', time: 20_045 },
+      { type: 'context.append_loop_event', event: { type: 'tool.result', parentUuid: 'call-agent-uuid', toolCallId: 'call-agent', result: { output: 'spawned', isError: false } }, time: 20_050 },
+      {
+        type: 'context.append_loop_event',
+        event: {
+          type: 'step.end',
+          uuid: 'step-1b',
+          turnId: '1',
+          step: 2,
+          finishReason: 'end_turn',
+          messageId: 'msg_002',
+          usage: { inputOther: 5, output: 10, inputCacheRead: 0, inputCacheCreation: 0 },
+        },
+        time: 20_060,
+      },
+      { type: 'turn.ended', turnId: 1, reason: 'completed', durationMs: 60, time: 20_070 },
+      { type: 'turn.prompt', turnId: 2, input: [{ type: 'text', text: 'Task finished' }], origin: { kind: 'task', taskId: 'task-1' }, time: 21_000 },
+      { type: 'context.append_loop_event', event: { type: 'step.begin', uuid: 'step-2a', turnId: '2', step: 1 }, time: 21_010 },
+      { type: 'context.append_loop_event', event: { type: 'content.part', uuid: 'text-2a', stepUuid: 'step-2a', turnId: '2', part: { type: 'text', text: 'Done' } }, time: 21_020 },
+      {
+        type: 'context.append_loop_event',
+        event: {
+          type: 'step.end',
+          uuid: 'step-2a',
+          turnId: '2',
+          step: 1,
+          finishReason: 'end_turn',
+          messageId: 'msg_003',
+          usage: { inputOther: 8, output: 4, inputCacheRead: 0, inputCacheCreation: 0 },
+        },
+        time: 21_030,
+      },
+      { type: 'turn.ended', turnId: 2, reason: 'completed', durationMs: 30, time: 21_040 },
+    ];
+
+    const liveEvents: Record<string, unknown>[] = [
+      durableRecords[0]!,
+      { type: 'turn.started', turnId: 1, origin: { kind: 'user' }, promptId: 'p1' },
+      { type: 'turn.step.started', turnId: 1, step: 1, stepId: 'step-1a', time: 20_005 },
+      durableRecords[1]!,
+      durableRecords[2]!,
+      { type: 'turn.step.interrupted', turnId: 1, step: 1, stepId: 'step-1a', reason: 'error' },
+      durableRecords[3]!,
+      { type: 'turn.step.started', turnId: 1, step: 2, stepId: 'step-1b', time: 20_028 },
+      durableRecords[4]!,
+      { type: 'tool.call.delta', turnId: 1, step: 2, stepId: 'step-1b', toolCallId: 'call-agent', name: 'AgentRun', argumentsPart: '{"description":"check"}' },
+      { type: 'tool.call.started', turnId: 1, toolCallId: 'call-agent', name: 'AgentRun', args: { description: 'check' }, display: { title: 'AgentRun' }, time: 20_038 },
+      durableRecords[5]!,
+      durableRecords[6]!,
+      { type: 'tool.result', turnId: 1, toolCallId: 'call-agent', output: 'spawned', isError: false, time: 20_048 },
+      durableRecords[7]!,
+      durableRecords[8]!,
+      { type: 'turn.step.completed', turnId: 1, step: 2, stepId: 'step-1b', finishReason: 'end_turn', providerMessageId: 'msg_002', usage: { inputOther: 5, output: 10, inputCacheRead: 0, inputCacheCreation: 0 } },
+      durableRecords[9]!,
+      durableRecords[10]!,
+      { type: 'turn.started', turnId: 2, origin: { kind: 'task', taskId: 'task-1' } },
+      { type: 'turn.step.started', turnId: 2, step: 1, stepId: 'step-2a', time: 21_005 },
+      durableRecords[11]!,
+      { type: 'assistant.delta', turnId: 2, step: 1, stepId: 'step-2a', partId: 'text-2a', delta: 'Done' },
+      durableRecords[12]!,
+      durableRecords[13]!,
+      { type: 'turn.step.completed', turnId: 2, step: 1, stepId: 'step-2a', finishReason: 'end_turn', providerMessageId: 'msg_003', usage: { inputOther: 8, output: 4, inputCacheRead: 0, inputCacheCreation: 0 } },
+      durableRecords[14]!,
+    ];
+
+    try {
+      const store = service.forSessionLive('s1')!;
+      await service.whenReady('s1');
+      await appendFixtureFile(path, durableRecords.map((record) => JSON.stringify(record)).join('\n') + '\n');
+      for (const event of liveEvents) main.bus.emit(ev(event));
+
+      const turn1 = store.getAgent('main')?.getTurn('t1');
+      const turn2 = store.getAgent('main')?.getTurn('t2');
+      expect(turn1).toBeDefined();
+      expect(turn2).toBeDefined();
+      expect(turn1!.steps.map((step) => step.stepId)).toEqual(['step-1a', 'step-1b']);
+      const agentFrame = turn1!.steps[1]?.frames.find((frame) => frame.kind === 'tool' && frame.toolCallId === 'call-agent');
+      expect(agentFrame?.kind === 'tool' && agentFrame.part?.partId).toBe('call-agent-uuid');
+
+      const proof = await navigation.prepareResidentProof('s1', 'main', new AbortController().signal);
+      expect(proof).toBeDefined();
+      expect((await proof!.prove(turn1!, new AbortController().signal)).status).toBe('found');
+      expect((await proof!.prove(turn2!, new AbortController().signal)).status).toBe('found');
+
+      const tamperedTurn1Message: TranscriptTurn = {
+        ...turn1!,
+        message: turn1!.message === undefined ? undefined : { ...turn1!.message, messageId: 'p1-tampered' },
+      };
+      expect((await proof!.prove(tamperedTurn1Message, new AbortController().signal)).status).toBe('mismatch');
+
+      const tamperedTurn2Prompt: TranscriptTurn = {
+        ...turn2!,
+        prompt: 'tampered task prompt',
+      };
+      expect((await proof!.prove(tamperedTurn2Prompt, new AbortController().signal)).status).toBe('mismatch');
+
+      releaseFlush();
+      await vi.waitFor(() => {
+        expect(store.getAgent('main')?.getTurn('t1')).toBeUndefined();
+        expect(store.getAgent('main')?.getTurn('t2')).toBeUndefined();
+      }, { timeout: 15_000 });
+      expect(warn).not.toHaveBeenCalledWith(expect.objectContaining({ mismatch: expect.any(Number) }), 'transcript: retaining turns without matching bounded durable proof');
+    } finally {
+      releaseFlush();
+      service.dispose();
+      await database.close();
+      await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    }
+  }, 30_000);
+
   it('continues a live preview from its resident turn when durable history has not proven it', async () => {
     const home = await seedWireHome(undefined, true);
     const path = join(home, 'sessions/ws/s1/agents/main/wire.jsonl');

@@ -402,6 +402,7 @@ async function runServeForeground(
     exitCode = 1;
     diagnostics.record('close_failed', { error: error instanceof Error ? error.message : String(error) });
   } finally {
+    diagnostics.stopHeartbeat();
     process.off('SIGINT', interrupt);
     process.off('SIGTERM', terminate);
   }

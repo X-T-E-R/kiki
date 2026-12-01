@@ -272,3 +272,31 @@ it.each(['exit', 'exception', 'rejection', 'oom'] as const)('preserves %s diagno
     }));
   }
 }, 30_000);
+
+it('records periodic memory heartbeats without keeping the process alive', async () => {
+  const homeDir = await home();
+  const diagnostics = pathToFileURL(resolve(import.meta.dirname, '../../src/kiki/server-diagnostics.ts')).href;
+  const child = spawnSync(process.execPath, [
+    '--input-type=module', '-e',
+    `import {installServerDiagnostics} from ${JSON.stringify(diagnostics)};const d = installServerDiagnostics(${JSON.stringify(homeDir)}, 20);setTimeout(() => { d.stopHeartbeat(); }, 75);`,
+  ], {
+    env: { ...process.env, NODE_OPTIONS: '' },
+    encoding: 'utf8',
+    timeout: 20_000,
+  });
+  expect(child.error).toBeUndefined();
+  expect(child.status).toBe(0);
+  const records = (await readFile(join(homeDir, 'logs/server-runtime.log'), 'utf8'))
+    .trim().split('\n').map((line) => JSON.parse(line));
+  expect(records[0]).toMatchObject({ event: 'starting' });
+  expect(records).toContainEqual(expect.objectContaining({
+    event: 'heartbeat',
+    rss: expect.any(Number),
+    heapUsed: expect.any(Number),
+    mallocedMemory: expect.any(Number),
+    totalAvailableSize: expect.any(Number),
+    numberOfNativeContexts: expect.any(Number),
+    activeResourceCounts: expect.any(Object),
+  }));
+  expect(records.at(-1)).toMatchObject({ event: 'exit', code: 0 });
+}, 30_000);

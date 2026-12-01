@@ -40,6 +40,10 @@
     "./model-pricing-runtime": {
       "types": "./src/pricing/runtime.ts",
       "default": "./src/pricing/runtime.ts"
+    },
+    "./stdio-guard": {
+      "types": "./src/lib/stdioGuard.ts",
+      "default": "./src/lib/stdioGuard.ts"
     }
   },
   "scripts": {

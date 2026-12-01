@@ -65,6 +65,10 @@ describe('event loop diagnostics', () => {
       p99_ms: p99 / 1e6,
       max_ms: max / 1e6,
       event_loop_utilization: expect.any(Number),
+      rss_mb: expect.any(Number),
+      heap_used_mb: expect.any(Number),
+      heap_total_mb: expect.any(Number),
+      external_mb: expect.any(Number),
     });
     histogram.count = 0;
     vi.advanceTimersByTime(30_000);

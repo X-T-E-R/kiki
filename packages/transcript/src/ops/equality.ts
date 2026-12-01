@@ -27,6 +27,10 @@ export function transcriptResidentTurnEquals(
       if (!timestampEquivalent(left[key], right[key])) return false;
       continue;
     }
+    if (key === 'message') {
+      if (!residentMessageEquals(left[key], right[key])) return false;
+      continue;
+    }
     if (key === 'steps') {
       if (!Array.isArray(resident.steps) || !Array.isArray(durable.steps) || resident.steps.length !== durable.steps.length) {
         return false;
@@ -147,6 +151,80 @@ function toolOutputEquals(
     if (!Object.hasOwn(right, key) || !toolOutputEquals(left[key], right[key], options, key)) return false;
   }
   return true;
+}
+
+const SYNTHESIZED_LEGACY_MESSAGE_ID_RE = /^legacy:v1:(?:r\d+|b\d+):message$/;
+
+function residentMessageEquals(leftValue: unknown, rightValue: unknown): boolean {
+  if (equals(leftValue, rightValue, true)) return true;
+  if (
+    leftValue === null ||
+    rightValue === null ||
+    typeof leftValue !== 'object' ||
+    typeof rightValue !== 'object' ||
+    Array.isArray(leftValue) ||
+    Array.isArray(rightValue)
+  ) {
+    return false;
+  }
+  const left = leftValue as Readonly<Record<string, unknown>>;
+  const right = rightValue as Readonly<Record<string, unknown>>;
+  const keys = definedKeysUnion(left, right);
+  for (const key of keys) {
+    if (key === 'messageId') {
+      if (
+        typeof left[key] === 'string' &&
+        typeof right[key] === 'string' &&
+        SYNTHESIZED_LEGACY_MESSAGE_ID_RE.test(left[key]) &&
+        SYNTHESIZED_LEGACY_MESSAGE_ID_RE.test(right[key])
+      ) {
+        continue;
+      }
+      if (!equals(left[key], right[key], true)) return false;
+      continue;
+    }
+    if (key === 'provenance') {
+      if (positionalLegacyProvenanceEquals(left[key], right[key])) continue;
+      if (!equals(left[key], right[key], true)) return false;
+      continue;
+    }
+    if (!equals(left[key], right[key], true)) return false;
+  }
+  return true;
+}
+
+function positionalLegacyProvenanceEquals(leftValue: unknown, rightValue: unknown): boolean {
+  if (
+    leftValue === null ||
+    rightValue === null ||
+    typeof leftValue !== 'object' ||
+    typeof rightValue !== 'object' ||
+    Array.isArray(leftValue) ||
+    Array.isArray(rightValue)
+  ) {
+    return false;
+  }
+  const left = leftValue as Readonly<Record<string, unknown>>;
+  const right = rightValue as Readonly<Record<string, unknown>>;
+  if (left['source'] !== 'legacy-wire' || right['source'] !== 'legacy-wire') return false;
+  for (const key of definedKeysUnion(left, right)) {
+    if (key === 'source' || key === 'recordOrdinal' || key === 'recordSpan') continue;
+    if (!equals(left[key], right[key], true)) return false;
+  }
+  return hasLegacyPosition(left) && hasLegacyPosition(right);
+}
+
+function hasLegacyPosition(provenance: Readonly<Record<string, unknown>>): boolean {
+  if (typeof provenance['recordOrdinal'] === 'number' && Number.isSafeInteger(provenance['recordOrdinal'])) {
+    return true;
+  }
+  const span = provenance['recordSpan'];
+  if (span === null || typeof span !== 'object' || Array.isArray(span)) return false;
+  const recordSpan = span as Readonly<Record<string, unknown>>;
+  return (
+    typeof recordSpan['startByteOffset'] === 'number' &&
+    typeof recordSpan['endByteOffset'] === 'number'
+  );
 }
 
 function timestampEquivalent(left: unknown, right: unknown): boolean {

@@ -357,6 +357,7 @@ export function bindSessionTranscript(
       event.type === 'interaction.request' ||
       event.type === 'interaction.resolved' ||
       event.type === 'permission.set_mode' ||
+      event.type === 'turn.step.retrying' ||
       event.type === 'turn.cancel' ||
       event.type === 'branch.base' ||
       event.type === 'agent_message.delivered' ||

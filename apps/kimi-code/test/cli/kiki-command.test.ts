@@ -116,7 +116,7 @@ describe('kiki command helpers', () => {
     const root = await mkdtemp(join(tmpdir(), 'kiki-serve-diagnostics-')); roots.push(root);
     await writeFile(join(root, 'config.toml'), '[search]\nenabled = false\n');
     const record = vi.fn();
-    const diagnostics = vi.spyOn(serverDiagnostics, 'installServerDiagnostics').mockReturnValue({ record });
+    const diagnostics = vi.spyOn(serverDiagnostics, 'installServerDiagnostics').mockReturnValue({ record, stopHeartbeat: vi.fn(), dispose: vi.fn() });
     const assets = vi.spyOn(webAssets, 'findServerWebAssetsDir').mockReturnValue(undefined);
     const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
     const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
@@ -142,7 +142,7 @@ describe('kiki command helpers', () => {
     const root = await mkdtemp(join(tmpdir(), 'kiki-serve-failed-')); roots.push(root);
     await writeFile(join(root, 'server.local-owner'), 'x'.repeat(43));
     const record = vi.fn();
-    const diagnostics = vi.spyOn(serverDiagnostics, 'installServerDiagnostics').mockReturnValue({ record });
+    const diagnostics = vi.spyOn(serverDiagnostics, 'installServerDiagnostics').mockReturnValue({ record, stopHeartbeat: vi.fn(), dispose: vi.fn() });
     const started = vi.spyOn(kapServer, 'startServer').mockResolvedValue({
       closed: Promise.resolve(), exitReceipt: Promise.resolve({ ...receipt, errorMessage: 'fixture cleanup failed' }),
       serverId: 'fixture-server', port: 1,
@@ -510,7 +510,7 @@ describe('kiki delegation CLI', () => {
       expect(command.description().trim()).not.toBe('');
       for (const option of command.options) expect(option.description.trim()).not.toBe('');
     }
-    const helpFor = (name: string) => program.commands.find((command) => command.name() === name)!.helpInformation().replace(/\s+/gu, ' ');
+    const helpFor = (name: string) => program.commands.find((command) => command.name() === name)!.helpInformation().replaceAll(/\s+/gu, ' ');
     expect(helpFor('list')).toContain('children and continuations owned by the CLI seat');
     expect(helpFor('send')).toContain('next run boundary');
     expect(helpFor('continue')).toContain('terminal main-agent or named-child');
