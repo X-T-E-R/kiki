@@ -46,6 +46,7 @@ export interface ResolvedBlockContinuationMeta {
   readonly note?: string;
   readonly rangeSuffix?: string;
   readonly continuationStatus?: ToolContinuationStatus;
+  readonly hasPendingDetail?: boolean;
 }
 
 interface RangeFetchState {
@@ -62,6 +63,9 @@ export class DaemonContentContinuationManager {
   private controller: ContentContinuationController | undefined;
   private agentId = 'main';
   private expanded = false;
+  private localExpandedBlockIds: ReadonlySet<string> = new Set();
+  private lastBlocks: readonly Block[] = [];
+  private lastDetailLoads: SessionViewState['detailLoads'] = {};
   private readonly leases = new Map<string, { release(): void; retry(): void }>();
   private readonly requestedLookups = new Set<string>();
   private readonly requestedTaskDetails = new Set<string>();
@@ -82,6 +86,9 @@ export class DaemonContentContinuationManager {
     this.releaseExpansionLeases();
     this.requestedLookups.clear();
     this.requestedTaskDetails.clear();
+    this.localExpandedBlockIds = new Set();
+    this.lastBlocks = [];
+    this.lastDetailLoads = {};
     this.controller = controller;
     this.agentId = agentId;
   }
@@ -89,21 +96,47 @@ export class DaemonContentContinuationManager {
   setExpanded(expanded: boolean): void {
     if (this.expanded === expanded) return;
     this.expanded = expanded;
-    if (!expanded) {
+    if (!expanded && this.localExpandedBlockIds.size === 0) {
       this.releaseExpansionLeases();
+    }
+  }
+
+  setLocallyExpandedBlockIds(ids: ReadonlySet<string>): void {
+    if (
+      ids.size === this.localExpandedBlockIds.size &&
+      [...ids].every((id) => this.localExpandedBlockIds.has(id))
+    ) {
+      return;
+    }
+    this.localExpandedBlockIds = new Set(ids);
+    if (!this.expanded && this.localExpandedBlockIds.size === 0) {
+      this.releaseExpansionLeases();
+      return;
+    }
+    if (this.lastBlocks.length > 0) {
+      this.syncBlocks(this.lastBlocks, this.lastDetailLoads);
     }
   }
 
   dispose(): void {
     this.releaseExpansionLeases();
     this.requestedLookups.clear();
+    this.localExpandedBlockIds = new Set();
+    this.lastBlocks = [];
+    this.lastDetailLoads = {};
     this.controller = undefined;
+  }
+
+  private isBlockExpanded(blockId: string): boolean {
+    return this.expanded || this.localExpandedBlockIds.has(blockId);
   }
 
   syncBlocks(
     blocks: readonly Block[],
     detailLoads: SessionViewState['detailLoads'] = {},
   ): void {
+    this.lastBlocks = blocks;
+    this.lastDetailLoads = detailLoads;
     const controller = this.controller;
     if (controller === undefined) return;
     const agentId = this.agentId;
@@ -132,7 +165,7 @@ export class DaemonContentContinuationManager {
       }
     }
 
-    if (!this.expanded) {
+    if (!this.expanded && this.localExpandedBlockIds.size === 0) {
       if (this.leases.size > 0 || this.rangeStates.size > 0 || this.requestedTaskDetails.size > 0) {
         this.releaseExpansionLeases();
       }
@@ -143,6 +176,7 @@ export class DaemonContentContinuationManager {
     const retainRanges = new Set<string>();
 
     for (const block of blocks) {
+      if (!this.isBlockExpanded(block.id)) continue;
       if (block.kind === 'tool' && block.frameId !== undefined) {
         const source = frameSource(block.frameId, block.turnId, block.stepId);
         const key = sourceLeaseKey(agentId, source, 'tool');
@@ -237,8 +271,17 @@ export class DaemonContentContinuationManager {
     const detail = controller.getToolCallDetail(agentId, toolCallId);
     const note = detail?.status === 'found' ? detail.frame?.note : undefined;
 
-    if (!this.expanded) {
-      return note === undefined ? undefined : { note };
+    const hasPendingDetail =
+      (block.kind === 'shell' && block.outputDetail !== undefined) ||
+      (block.frameId !== undefined &&
+        controller
+          .contentRefsFor(agentId, frameSource(block.frameId, block.turnId, block.stepId))
+          .some((ref) => ref.path[0] === 'output' || ref.path[0] === 'error' || ref.path[0] === 'note'));
+
+    if (!this.isBlockExpanded(block.id)) {
+      return note === undefined && !hasPendingDetail
+        ? undefined
+        : { note, hasPendingDetail: hasPendingDetail ? true : undefined };
     }
 
     let rangeSuffix: string | undefined;

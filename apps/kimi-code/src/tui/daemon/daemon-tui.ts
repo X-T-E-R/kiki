@@ -5384,6 +5384,7 @@ export class DaemonTUI {
   }
 
   private renderTranscript(view: SessionViewState): void {
+    this.contentContinuations.setLocallyExpandedBlockIds(this.renderer.getLocallyExpandedBlockIds());
     this.contentContinuations.syncBlocks(view.blocks, view.detailLoads);
     this.renderer.sync(view.blocks, {
       liveTurnId: view.busy ? latestTurnId(view.blocks) : undefined,
@@ -5393,6 +5394,10 @@ export class DaemonTUI {
       ingress: this.focusedAgentId === 'main' ? view.durableIngress : undefined,
       toolMetaRevision: this.contentContinuations.getRevision(),
       resolveBlockMeta: (block) => this.contentContinuations.resolveBlockMeta(block, view.detailLoads),
+      onLocalExpandChanged: (expandedIds) => {
+        this.contentContinuations.setLocallyExpandedBlockIds(expandedIds);
+        this.refreshFocusedTranscript();
+      },
     });
   }
 

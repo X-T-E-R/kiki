@@ -1,6 +1,7 @@
 import type { Component } from '@kiki/pi-tui';
-import { Container, Text } from '@kiki/pi-tui';
+import { Container, Text, truncateToWidth } from '@kiki/pi-tui';
 
+import { SHELL_ERROR_PREVIEW_LINES } from '#/tui/constant/rendering';
 import { currentTheme } from '#/tui/theme';
 import type { ToolCallBlockData, ToolResultBlockData } from '#/tui/types';
 import { isRenderCacheEnabled } from '#/tui/utils/render-cache';
@@ -8,6 +9,57 @@ import { isRenderCacheEnabled } from '#/tui/utils/render-cache';
 import type { ResultRenderer } from './tool-renderers/types';
 import { PREVIEW_LINES } from './tool-renderers/types';
 import { TruncatedOutputComponent } from './tool-renderers/truncated';
+
+const COMMAND_INDENT = 2;
+
+class WrappedCommandPreviewComponent implements Component {
+  private readonly textComponent: Text;
+  private cache: { width: number; source: string[]; lines: string[] } | undefined;
+
+  constructor(
+    command: string,
+    private readonly maxLines: number | undefined,
+  ) {
+    const formatted = command
+      .split('\n')
+      .map((line, i) =>
+        i === 0
+          ? currentTheme.fg('shellMode', '$ ') + currentTheme.dim(line)
+          : `  ${currentTheme.dim(line)}`,
+      )
+      .join('\n');
+    this.textComponent = new Text(formatted, COMMAND_INDENT, 0);
+  }
+
+  invalidate(): void {
+    this.textComponent.invalidate();
+    this.cache = undefined;
+  }
+
+  render(width: number): string[] {
+    const safeWidth = Math.max(1, width);
+    const visualLines = this.textComponent.render(safeWidth);
+    if (this.maxLines === undefined || visualLines.length <= this.maxLines) {
+      return visualLines;
+    }
+    const cached = this.cache;
+    if (isRenderCacheEnabled() && cached?.width === safeWidth && cached.source === visualLines) {
+      return cached.lines;
+    }
+    const remaining = visualLines.length - this.maxLines;
+    const noun = remaining === 1 ? 'line' : 'lines';
+    const indentWidth = Math.min(COMMAND_INDENT, safeWidth);
+    const hintText = `... (+${String(remaining)} more ${noun}, Ctrl+O to expand)`;
+    const hintRow =
+      ' '.repeat(indentWidth) +
+      currentTheme.dim(truncateToWidth(hintText, Math.max(0, safeWidth - indentWidth), '…'));
+    const lines = [...visualLines.slice(0, this.maxLines), hintRow];
+    if (isRenderCacheEnabled()) {
+      this.cache = { width: safeWidth, source: visualLines, lines };
+    }
+    return lines;
+  }
+}
 
 export interface ShellExecutionOptions {
   readonly command?: string;
@@ -67,19 +119,7 @@ export class ShellExecutionComponent extends Container {
 
   private addCommandPreview(command: string, previewLines: number | undefined): void {
     if (command.length === 0) return;
-    const allLines = command.split('\n');
-    const lines = previewLines === undefined ? allLines : allLines.slice(0, previewLines);
-    for (const [i, line] of lines.entries()) {
-      // Distinguish the command (input) from the result (output): the `$`
-      // prompt uses the dedicated shell-mode hue, the command body uses
-      // `textDim`, and the result below is rendered one step dimmer in
-      // `textMuted` so the two stay separable without a connecting glyph.
-      const text =
-        i === 0
-          ? currentTheme.fg('shellMode', '$ ') + currentTheme.dim(line)
-          : `  ${currentTheme.dim(line)}`;
-      this.addChild(new Text(text, 2, 0));
-    }
+    this.addChild(new WrappedCommandPreviewComponent(command, previewLines));
   }
 
   private addResultPreview(
@@ -115,5 +155,7 @@ export const shellExecutionResultRenderer: ResultRenderer = (
   new ShellExecutionComponent({
     result,
     expanded: ctx.expanded,
+    resultPreviewLines: result.is_error === true ? SHELL_ERROR_PREVIEW_LINES : undefined,
+    tailOutput: result.is_error === true,
   }),
 ];

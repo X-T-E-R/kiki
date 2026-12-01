@@ -55,7 +55,9 @@ import {
 } from '#/tui/components/messages/live-subagent-rows';
 import { ThinkingComponent } from '#/tui/components/messages/thinking';
 import { ToolCallComponent } from '#/tui/components/messages/tool-call';
+import { TruncatedOutputComponent } from '#/tui/components/messages/tool-renderers/truncated';
 import { UserMessageComponent } from '#/tui/components/messages/user-message';
+import { RESULT_PREVIEW_LINES, SHELL_ERROR_PREVIEW_LINES } from '#/tui/constant/rendering';
 import { FOLD_COLLAPSED_MARK, FOLD_EXPANDED_MARK } from '#/tui/constant/symbols';
 import { currentTheme } from '#/tui/theme';
 import type { ToolCallBlockData, ToolResultBlockData } from '#/tui/types';
@@ -298,7 +300,8 @@ export class DaemonTranscriptRenderer {
         component instanceof ToolCallComponent ||
         component instanceof DaemonUserMessageComponent ||
         component instanceof ThinkingComponent ||
-        component instanceof ProcessDetail
+        component instanceof ProcessDetail ||
+        component instanceof DaemonShellBlockComponent
       ) {
         component.setExpanded(expanded);
       }
@@ -772,7 +775,11 @@ export class DaemonTranscriptRenderer {
       if (mounted.component instanceof ThinkingComponent) {
         mounted.component.setDurationMs(this.getThinkingDurationMs(block as ThinkingBlock));
         if (forceExpandInner) mounted.component.setExpanded(true);
-      } else if (mounted.component instanceof ProcessDetail && forceExpandInner) {
+      } else if (
+        (mounted.component instanceof ProcessDetail ||
+          mounted.component instanceof DaemonShellBlockComponent) &&
+        forceExpandInner
+      ) {
         mounted.component.setExpanded(true);
       }
       return mounted;
@@ -796,6 +803,7 @@ export class DaemonTranscriptRenderer {
       if (
         mounted.component instanceof ThinkingComponent ||
         mounted.component instanceof ProcessDetail ||
+        mounted.component instanceof DaemonShellBlockComponent ||
         mounted.component instanceof ToolCallComponent
       ) {
         mounted.component.setExpanded(effectiveExpanded);
@@ -826,7 +834,7 @@ export class DaemonTranscriptRenderer {
     } else if (component instanceof ToolCallComponent) {
       component.setExpanded(effectiveExpanded);
       component.setOnToggleExpanded((nextExpanded) => this.setBlockExpanded(block.id, nextExpanded));
-    } else if (component instanceof ProcessDetail) {
+    } else if (component instanceof ProcessDetail || component instanceof DaemonShellBlockComponent) {
       component.setExpanded(effectiveExpanded);
       component.setOnToggleExpanded((nextExpanded) => this.setBlockExpanded(block.id, nextExpanded));
     } else if (component instanceof DaemonUserMessageComponent) {
@@ -1607,9 +1615,242 @@ function serializeMetaKey(
   if (meta === undefined) return undefined;
   return JSON.stringify([
     meta.note,
+    meta.hasPendingDetail === true,
     expanded ? meta.rangeSuffix : undefined,
     expanded ? meta.continuationStatus : undefined,
   ]);
+}
+
+interface ShellBlockViewData {
+  readonly done: boolean;
+  readonly isError: boolean;
+  readonly hasCommand: boolean;
+  readonly hasPendingDetail: boolean;
+  readonly commandText: string;
+  readonly outputText: string;
+  readonly actionableLines: readonly string[];
+  readonly expandedExtraLines: readonly string[];
+}
+
+function formatCollapsedShellHeaderLine(
+  data: ShellBlockViewData,
+  width: number,
+  hasHiddenOutput: boolean,
+): { readonly line: string; readonly expandable: boolean } {
+  const safeWidth = Math.max(1, width);
+  const commandLines = data.commandText.replace(/(?:\r?\n)+$/u, '').split(/\r?\n/u);
+  const firstLine = commandLines[0] ?? '';
+  const hiddenLines = Math.max(0, commandLines.length - 1);
+  const promptGlyph = data.done ? '$' : '…';
+  const tone = data.isError ? 'error' : 'text';
+  const inlineSummaryNote =
+    data.done && !data.isError && data.actionableLines.length > 0
+      ? ` · ${data.actionableLines[0]}`
+      : '';
+  const hasCollapsedBody =
+    hiddenLines > 0 ||
+    hasHiddenOutput ||
+    data.hasPendingDetail ||
+    data.expandedExtraLines.length > 0 ||
+    (data.done && !data.isError && data.actionableLines.length > 1);
+  const baseHeaderPlain = `${promptGlyph} ${firstLine}${inlineSummaryNote}`;
+  const overflowsSingleRow = visibleWidth(`  ${baseHeaderPlain}`) > safeWidth;
+  const expandable = hasCollapsedBody || overflowsSingleRow;
+  const markerPrefix = expandable
+    ? `  ${currentTheme.fg('textMuted', FOLD_COLLAPSED_MARK)} `
+    : '  ';
+  const prefixWidth = visibleWidth(markerPrefix) + visibleWidth(`${promptGlyph} `);
+  const noteSuffix = inlineSummaryNote.length > 0 ? currentTheme.dim(inlineSummaryNote) : '';
+  const noteWidth = visibleWidth(inlineSummaryNote);
+
+  if (hiddenLines > 0) {
+    const noun = hiddenLines === 1 ? 'line' : 'lines';
+    const compactCount = ` (+${String(hiddenLines)} ${noun})`;
+    const spacedCount = ` … (+${String(hiddenLines)} ${noun})`;
+    const fullBudget = safeWidth - prefixWidth - visibleWidth(spacedCount) - noteWidth;
+    if (fullBudget >= visibleWidth(firstLine)) {
+      const styled =
+        markerPrefix +
+        currentTheme.fg(tone, `${promptGlyph} ${firstLine}`) +
+        currentTheme.dim(spacedCount) +
+        noteSuffix;
+      return { line: truncateToWidth(styled, safeWidth, '…'), expandable };
+    }
+    const truncatedBudget = safeWidth - prefixWidth - visibleWidth(compactCount) - noteWidth;
+    if (truncatedBudget >= 2) {
+      const truncatedFirst = truncateToWidth(firstLine, truncatedBudget, '…');
+      const styled =
+        markerPrefix +
+        currentTheme.fg(tone, `${promptGlyph} ${truncatedFirst}`) +
+        currentTheme.dim(compactCount) +
+        noteSuffix;
+      return { line: truncateToWidth(styled, safeWidth, '…'), expandable };
+    }
+    const compactStyled =
+      markerPrefix +
+      currentTheme.fg(tone, promptGlyph) +
+      currentTheme.dim(compactCount) +
+      noteSuffix;
+    if (visibleWidth(compactStyled) <= safeWidth) {
+      return { line: compactStyled, expandable };
+    }
+    const tightStyled =
+      `${currentTheme.fg('textMuted', FOLD_COLLAPSED_MARK)} ` +
+      currentTheme.fg(tone, promptGlyph) +
+      currentTheme.dim(compactCount);
+    return { line: truncateToWidth(tightStyled, safeWidth, '…'), expandable };
+  }
+
+  const styled =
+    markerPrefix +
+    currentTheme.fg(tone, `${promptGlyph} ${firstLine}`) +
+    noteSuffix;
+  return { line: truncateToWidth(styled, safeWidth, '…'), expandable };
+}
+
+class DaemonShellBlockComponent implements Component, MouseRoutable {
+  private expanded: boolean;
+  private onToggleExpanded: ((expanded: boolean) => void) | undefined;
+  private renderCache:
+    | {
+        width: number;
+        expanded: boolean;
+        lines: string[];
+        headerRows: number;
+        expandHintRow: number | undefined;
+        expandable: boolean;
+      }
+    | undefined;
+  private lastHeaderRows = 1;
+  private lastExpandHintRow: number | undefined;
+  private lastExpandable = false;
+
+  constructor(
+    private readonly data: ShellBlockViewData,
+    expanded = false,
+    private readonly ui?: TUI,
+  ) {
+    this.expanded = expanded;
+  }
+
+  setOnToggleExpanded(listener: ((expanded: boolean) => void) | undefined): void {
+    this.onToggleExpanded = listener;
+  }
+
+  setExpanded(expanded: boolean): void {
+    if (this.expanded === expanded) return;
+    this.expanded = expanded;
+    this.renderCache = undefined;
+  }
+
+  invalidate(): void {
+    this.renderCache = undefined;
+  }
+
+  routeMouse(event: SgrMouseEvent, line: number, _col: number): boolean {
+    if (!event.leftClick || !this.lastExpandable) return false;
+    const isHeaderRow = line >= 0 && line < this.lastHeaderRows;
+    const isExpandHintRow = this.lastExpandHintRow !== undefined && line === this.lastExpandHintRow;
+    if (!isHeaderRow && !isExpandHintRow) return false;
+    this.setExpanded(!this.expanded);
+    this.onToggleExpanded?.(this.expanded);
+    this.ui?.requestRender();
+    return true;
+  }
+
+  render(width: number): string[] {
+    const safeWidth = Math.max(1, width);
+    const cache = this.renderCache;
+    if (isRenderCacheEnabled() && cache?.width === safeWidth && cache.expanded === this.expanded) {
+      this.lastHeaderRows = cache.headerRows;
+      this.lastExpandHintRow = cache.expandHintRow;
+      this.lastExpandable = cache.expandable;
+      return cache.lines;
+    }
+
+    const isDoneSuccess = this.data.done && !this.data.isError;
+    const previewMaxLines = this.data.isError ? SHELL_ERROR_PREVIEW_LINES : RESULT_PREVIEW_LINES;
+    const commandlessOverflows =
+      !this.data.hasCommand &&
+      (this.data.commandText.includes('\n') ||
+        visibleWidth(`  ${this.data.done ? '$' : '…'} ${this.data.commandText}`) > safeWidth);
+    const outputPreviewText = isDoneSuccess
+      ? ''
+      : this.data.hasCommand
+        ? this.data.outputText
+        : commandlessOverflows
+          ? this.data.commandText
+          : '';
+    const previewLines =
+      outputPreviewText.length > 0
+        ? new TruncatedOutputComponent(outputPreviewText, {
+            expanded: false,
+            isError: this.data.isError,
+            maxLines: previewMaxLines,
+            tail: true,
+            expandHint: true,
+            color: 'textDim',
+          }).render(safeWidth)
+        : [];
+    const previewTruncated = previewLines.length > previewMaxLines;
+    const hasHiddenOutput = isDoneSuccess
+      ? this.data.hasCommand && this.data.outputText.length > 0
+      : previewTruncated;
+    const collapsedHeader = formatCollapsedShellHeaderLine(this.data, safeWidth, hasHiddenOutput);
+    const lines: string[] = [];
+    let headerRows = 1;
+    let expandHintRow: number | undefined;
+
+    if (this.expanded) {
+      const tone = this.data.isError ? 'error' : 'text';
+      const promptGlyph = this.data.done ? '$' : '…';
+      const commandPrefix = collapsedHeader.expandable
+        ? `${currentTheme.fg('primary', FOLD_EXPANDED_MARK)} `
+        : '';
+      const commandLines = new Text(
+        `${commandPrefix}${currentTheme.fg(tone, `${promptGlyph} ${this.data.commandText}`)}`,
+        2,
+        0,
+      ).render(safeWidth);
+      headerRows = this.data.hasCommand ? Math.max(1, commandLines.length) : 1;
+      lines.push(...commandLines);
+      if (this.data.hasCommand && this.data.outputText.length > 0) {
+        lines.push(...new Text(currentTheme.fg(tone, this.data.outputText), 2, 0).render(safeWidth));
+      }
+      for (const note of this.data.actionableLines) {
+        lines.push(...new Text(currentTheme.fg(this.data.isError ? 'error' : 'warning', note), 2, 0).render(safeWidth));
+      }
+      for (const extra of this.data.expandedExtraLines) {
+        lines.push(...new Text(currentTheme.dim(extra), 2, 0).render(safeWidth));
+      }
+    } else if (isDoneSuccess) {
+      lines.push(collapsedHeader.line);
+    } else {
+      lines.push(collapsedHeader.line);
+      if (previewTruncated) {
+        expandHintRow = lines.length;
+      }
+      lines.push(...previewLines);
+      for (const note of this.data.actionableLines) {
+        lines.push(...new Text(currentTheme.fg('warning', note), 2, 0).render(safeWidth));
+      }
+    }
+
+    this.lastHeaderRows = headerRows;
+    this.lastExpandHintRow = expandHintRow;
+    this.lastExpandable = collapsedHeader.expandable;
+    if (isRenderCacheEnabled()) {
+      this.renderCache = {
+        width: safeWidth,
+        expanded: this.expanded,
+        lines,
+        headerRows,
+        expandHintRow,
+        expandable: collapsedHeader.expandable,
+      };
+    }
+    return lines;
+  }
 }
 
 function renderShellBlockComponent(
@@ -1619,30 +1860,34 @@ function renderShellBlockComponent(
   ui?: TUI,
 ): Component {
   const fullOutput = sanitizeShellOutput(`${block.output}${meta?.rangeSuffix ?? ''}`);
-  const command = block.command === undefined ? fullOutput : sanitizeShellOutput(block.command);
-  const output = block.command === undefined || fullOutput === '' ? '' : `\n${fullOutput}`;
+  const hasCommand = block.command !== undefined;
+  const commandText = hasCommand ? sanitizeShellOutput(block.command) : fullOutput;
+  const outputText = hasCommand ? fullOutput : '';
   const noteInfo = parseToolSideChannelNote(meta?.note);
-  const extraLines: string[] = noteInfo.actionableLines.map(sanitizeShellOutput);
-  if (expanded) {
-    extraLines.push(...noteInfo.systemLines.map(sanitizeShellOutput));
-    const status = meta?.continuationStatus;
-    if (status?.state === 'loading') {
-      extraLines.push('Loading full output…');
-    } else if (status?.state === 'error') {
-      extraLines.push(`Could not load full output: ${sanitizeShellOutput(status.message)} (toggle Ctrl+O to retry)`);
-    } else if (status?.state === 'partial') {
-      extraLines.push(`Showing ${String(status.loaded)} of ${String(status.total)} characters`);
-    }
+  const actionableLines = noteInfo.actionableLines.map(sanitizeShellOutput);
+  const expandedExtraLines: string[] = [...noteInfo.systemLines.map(sanitizeShellOutput)];
+  const status = meta?.continuationStatus;
+  if (status?.state === 'loading') {
+    expandedExtraLines.push('Loading full output…');
+  } else if (status?.state === 'error') {
+    expandedExtraLines.push(`Could not load full output: ${sanitizeShellOutput(status.message)} (toggle Ctrl+O to retry)`);
+  } else if (status?.state === 'partial') {
+    expandedExtraLines.push(`Showing ${String(status.loaded)} of ${String(status.total)} characters`);
   }
-  const suffix = extraLines.length === 0 ? '' : `\n${extraLines.join('\n')}`;
-  const body = `${block.done ? '$' : '…'} ${command}${output}${suffix}`;
-  if (!block.done || block.isError) {
-    return new Text(currentTheme.fg(block.isError ? 'error' : 'text', body), 2, 0);
-  }
-  const firstLine = command.split(/\r?\n/u, 1)[0] ?? '';
-  const summaryNote =
-    extraLines.length > 0 && noteInfo.actionableLines.length > 0 ? ` · ${extraLines[0]}` : '';
-  return new ProcessDetail(`$ ${firstLine}${summaryNote}`, body, 'text', ui);
+  return new DaemonShellBlockComponent(
+    {
+      done: block.done,
+      isError: block.isError === true,
+      hasCommand,
+      hasPendingDetail: block.outputDetail !== undefined || meta?.hasPendingDetail === true,
+      commandText,
+      outputText,
+      actionableLines,
+      expandedExtraLines,
+    },
+    expanded,
+    ui,
+  );
 }
 
 function mediaKey(media: readonly MediaRef[] | undefined): string {

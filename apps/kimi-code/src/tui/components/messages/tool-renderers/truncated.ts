@@ -98,16 +98,16 @@ export class TruncatedOutputComponent implements Component {
 
   private truncate(contentLines: string[], width: number): string[] {
     const remaining = contentLines.length - this.maxLines;
+    const noun = remaining === 1 ? 'line' : 'lines';
     if (this.tail) {
       const shown = contentLines.slice(contentLines.length - this.maxLines);
-      return [
-        this.renderHint(width, `... (${String(remaining)} earlier lines)`),
-        ...shown,
-      ];
+      const hint = this.expandHint
+        ? `... (${String(remaining)} earlier ${noun}, Ctrl+O to expand)`
+        : `... (${String(remaining)} earlier ${noun})`;
+      return [this.renderHint(width, hint), ...shown];
     }
 
     const shown = contentLines.slice(0, this.maxLines);
-    const noun = remaining === 1 ? 'line' : 'lines';
     const hint = this.expandHint
       ? `... (${String(remaining)} more ${noun}, Ctrl+O to expand)`
       : `... (${String(remaining)} more ${noun})`;

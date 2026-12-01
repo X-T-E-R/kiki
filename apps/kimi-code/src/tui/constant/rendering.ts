@@ -18,6 +18,9 @@ export const CHROME_GUTTER = 1;
 
 // Shared preview caps used by thinking, tool results, and shell snippets.
 export const RESULT_PREVIEW_LINES = 3;
+// Collapsed tail row cap for a failed Bash/shell block's error output so the
+// trailing error and exit code stay visible without flooding the viewport.
+export const SHELL_ERROR_PREVIEW_LINES = 6;
 // Collapsed row cap for a finished `!` shell command's output card.
 export const SHELL_OUTPUT_PREVIEW_LINES = 10;
 export const THINKING_PREVIEW_LINES = 2;

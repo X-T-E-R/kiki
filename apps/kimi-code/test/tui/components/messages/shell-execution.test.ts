@@ -63,6 +63,37 @@ describe('ShellExecutionComponent', () => {
     const output = component.render(100).map(strip).join('\n');
     expect(output).toContain('$ step1');
     expect(output).toContain('step20');
+    expect(output).not.toContain('Ctrl+O to expand');
+  });
+
+  it('shows remaining command line count when command preview is capped', () => {
+    const cmd = Array.from({ length: 20 }, (_, i) => `step${String(i + 1)}`).join('\n');
+    const component = new ShellExecutionComponent({
+      command: cmd,
+      showCommand: true,
+      commandPreviewLines: 10,
+    });
+
+    const output = component.render(100).map(strip).join('\n');
+    expect(output).toContain('$ step1');
+    expect(output).toContain('step10');
+    expect(output).not.toContain('step11');
+    expect(output).toContain('... (+10 more lines, Ctrl+O to expand)');
+  });
+
+  it('caps a long single-line command by wrapped visual rows at narrow width', () => {
+    const component = new ShellExecutionComponent({
+      command: `echo ${'x'.repeat(1000)}`,
+      showCommand: true,
+      commandPreviewLines: 10,
+    });
+
+    const lines = component.render(32);
+    expect(lines.length).toBe(11);
+    expect(strip(lines[10] ?? '')).toContain('(+27 more lines');
+    const wideLines = component.render(80);
+    expect(wideLines.length).toBe(11);
+    expect(strip(wideLines[10] ?? '')).toContain('Ctrl+O to expand');
   });
 
   it('does not count trailing empty lines toward the preview cap', () => {
@@ -160,6 +191,36 @@ describe('ShellExecutionComponent', () => {
       expect(rendered).not.toContain('$ echo');
       expect(rendered).toContain('line4');
       expect(rendered).toContain('line5');
+    });
+
+    it('keeps trailing error lines and exit code when a Bash result fails', () => {
+      const errorOutput = [
+        ...Array.from({ length: 15 }, (_, i) => `stdout ${String(i + 1)}`),
+        'ERROR: column t.status does not exist',
+        'Command failed with exit code: 3.',
+      ].join('\n');
+      const components = shellExecutionResultRenderer(
+        {
+          id: 'call_err',
+          name: 'Bash',
+          args: { command: longCmd },
+        },
+        {
+          tool_call_id: 'call_err',
+          output: errorOutput,
+          is_error: true,
+        },
+        { expanded: false },
+      );
+
+      const rendered = components
+        .flatMap((c) => c.render(100))
+        .map(strip)
+        .join('\n');
+      expect(rendered).toContain('ERROR: column t.status does not exist');
+      expect(rendered).toContain('Command failed with exit code: 3.');
+      expect(rendered).not.toContain('stdout 1\n');
+      expect(rendered).toContain('earlier lines, Ctrl+O to expand');
     });
   });
 });

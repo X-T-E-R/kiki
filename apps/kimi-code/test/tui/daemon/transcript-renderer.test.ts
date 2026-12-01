@@ -1477,4 +1477,318 @@ describe('DaemonTranscriptRenderer', () => {
     expect(clean).toContain('line2');
     expect(clean).toContain('notice safe');
   });
+
+  it('collapses multi-line heredoc shell commands and long stderr in running, failed, and done states while preserving expand', () => {
+    const container = new Container();
+    const renderer = new DaemonTranscriptRenderer(container);
+    const heredocCommand = [
+      `ssh -o ConnectTimeout=10 root@example.test 'docker exec -i db psql -v ON_ERROR_STOP=1' <<'SQL'`,
+      'BEGIN TRANSACTION READ ONLY;',
+      ...Array.from({ length: 28 }, (_, i) => `SELECT * FROM audit_table_${String(i + 1)} WHERE id = '${String(i + 1)}';`),
+      'COMMIT;',
+      'SQL',
+    ].join('\n');
+    const longStderr = [
+      ...Array.from({ length: 20 }, (_, i) => `stdout row ${String(i + 1)}`),
+      'ERROR: column t.status does not exist',
+      'LINE 1: ... team_kind, t.status ...',
+      'Command failed with exit code: 3.',
+    ].join('\n');
+
+    renderer.sync([
+      {
+        kind: 'shell',
+        id: 'shell-running',
+        commandId: 'cmd-running',
+        turnId: 't1',
+        command: heredocCommand,
+        output: Array.from({ length: 12 }, (_, i) => `stream line ${String(i + 1)}`).join('\n'),
+        done: false,
+        isError: false,
+      },
+      {
+        kind: 'shell',
+        id: 'shell-failed',
+        commandId: 'cmd-failed',
+        turnId: 't1',
+        command: heredocCommand,
+        output: longStderr,
+        done: true,
+        isError: true,
+      },
+      {
+        kind: 'shell',
+        id: 'shell-done',
+        commandId: 'cmd-done',
+        turnId: 't1',
+        command: heredocCommand,
+        output: 'ok',
+        done: true,
+        isError: false,
+      },
+    ], { liveTurnId: 't1' });
+
+    for (const width of [72, 110]) {
+      const lines = container.render(width);
+      for (const line of lines) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+      }
+      const collapsed = strip(lines.join('\n'));
+      expect(collapsed).toContain('(+31 lines)');
+      expect(collapsed).not.toContain('BEGIN TRANSACTION READ ONLY;');
+      expect(collapsed).not.toContain('audit_table_28');
+      expect(collapsed).toContain('stream line 12');
+      expect(collapsed).not.toContain('stream line 1\n');
+      expect(collapsed).toContain('ERROR: column t.status does not exist');
+      expect(collapsed).toContain('Command failed with exit code: 3.');
+      expect(collapsed).not.toContain('stdout row 1\n');
+      expect(collapsed).toContain('Ctrl+O to expand');
+      expect(lines.length).toBeLessThan(22);
+    }
+
+    const failedComp = container.children[1] as {
+      routeMouse?: (event: { leftClick: boolean }, line: number, col: number) => boolean;
+    };
+    expect(failedComp.routeMouse?.({ leftClick: true } as never, 0, 4)).toBe(true);
+    const localExpanded = strip(container.render(110).join('\n'));
+    expect(localExpanded).toContain('BEGIN TRANSACTION READ ONLY;');
+    expect(localExpanded).toContain('audit_table_28');
+    expect(localExpanded).toContain('stdout row 1');
+
+    renderer.setExpanded(true);
+    const allExpanded = strip(container.render(110).join('\n'));
+    expect(allExpanded).toContain('stream line 1');
+    expect(allExpanded).toContain('stdout row 1');
+    expect(allExpanded).toContain('audit_table_28');
+    expect(allExpanded).toContain('COMMIT;');
+
+    renderer.setExpanded(false);
+    const recollapsed = strip(container.render(110).join('\n'));
+    expect(recollapsed).not.toContain('BEGIN TRANSACTION READ ONLY;');
+    expect(recollapsed).not.toContain('stdout row 1\n');
+  });
+
+  it('preserves disclosure count at 16 cols, routes clicks structurally on truncated hints, tails commandless failed output, and triggers local continuation reads on click', () => {
+    const released: string[] = [];
+    let contentRevision = 1;
+    let shellOutput = `BEGIN_LOCAL\n${'a'.repeat(100)}`;
+    const shellFrameSource = { kind: 'frame' as const, id: 'f-local-shell', turnId: 't1', stepId: 's1' };
+    let shellRefs = [
+      {
+        source: shellFrameSource,
+        revision: 'rev-local-1',
+        path: ['output'],
+        kind: 'text' as const,
+        direction: 'forward' as const,
+        offset: 112,
+        total: 512,
+      },
+    ];
+    const controller: ContentContinuationController = {
+      beginContentRead(agentId, source, roots) {
+        const key = `${agentId}:${source.kind}:${source.id}:${roots.join(',')}`;
+        shellOutput = `${shellOutput}\nEND_LOCAL_CONTINUATION`;
+        shellRefs = [];
+        contentRevision += 1;
+        return {
+          release() {
+            released.push(key);
+          },
+          retry() {},
+        };
+      },
+      contentRefsFor(_agentId, source) {
+        return source.kind === 'frame' && source.id === 'f-local-shell' ? shellRefs : [];
+      },
+      isContentRange() {
+        return false;
+      },
+      async readContentRange() {
+        return '';
+      },
+      async loadTranscriptDetail() {
+        return true;
+      },
+      async lookupToolCall() {
+        return { status: 'found', frame: {} };
+      },
+      getToolCallDetail() {
+        return undefined;
+      },
+      getContentRevision() {
+        return contentRevision;
+      },
+    };
+
+    const manager = new DaemonContentContinuationManager();
+    manager.setTarget(controller, 'main');
+    const container = new Container();
+    const renderer = new DaemonTranscriptRenderer(container);
+
+    const blocks = (): Block[] => [
+      {
+        kind: 'shell',
+        id: 'shell-local-click',
+        frameId: 'f-local-shell',
+        stepId: 's1',
+        turnId: 't1',
+        commandId: 'cmd-local-click',
+        command: [
+          'echo header line for narrow test',
+          ...Array.from({ length: 12 }, (_, i) => `echo body ${String(i + 1)}`),
+        ].join('\n'),
+        output: [
+          ...Array.from({ length: 12 }, (_, i) => `err line ${String(i + 1)}`),
+          'literal output saying Ctrl+O to expand here',
+          shellOutput,
+        ].join('\n'),
+        done: true,
+        isError: true,
+      },
+      {
+        kind: 'shell',
+        id: 'shell-commandless-long',
+        commandId: 'cmd-commandless',
+        turnId: 't1',
+        command: undefined,
+        output: `${'prefix '.repeat(60)}FATAL_TAIL_EXIT_3`,
+        done: true,
+        isError: true,
+      },
+    ];
+
+    const syncView = () => {
+      const current = blocks();
+      manager.setLocallyExpandedBlockIds(renderer.getLocallyExpandedBlockIds());
+      manager.syncBlocks(current);
+      renderer.sync(current, {
+        liveTurnId: 't1',
+        toolMetaRevision: manager.getRevision(),
+        resolveBlockMeta: (block) => manager.resolveBlockMeta(block),
+        onLocalExpandChanged: (ids) => {
+          manager.setLocallyExpandedBlockIds(ids);
+          syncView();
+        },
+      });
+    };
+
+    syncView();
+
+    const narrow16 = container.children[0]!.render(16).map(strip);
+    expect(narrow16[0]).toContain('(+12 lines)');
+    for (const line of narrow16) {
+      expect(visibleWidth(line)).toBeLessThanOrEqual(16);
+    }
+
+    const commandlessLines = container.children[1]!.render(40).map(strip);
+    expect(commandlessLines.join('\n')).toContain('FATAL_TAIL_EXIT_3');
+
+    const narrow28 = container.children[0]!.render(28).map(strip);
+    expect(narrow28[1]).not.toContain('Ctrl+O to expand');
+    const shellComp = container.children[0] as {
+      routeMouse?: (event: { leftClick: boolean }, line: number, col: number) => boolean;
+    };
+    const fakeHintRow = narrow28.findIndex((line, index) => index > 1 && line.includes('Ctrl+O to expand'));
+    if (fakeHintRow >= 0) {
+      expect(shellComp.routeMouse?.({ leftClick: true } as never, fakeHintRow, 4)).toBe(false);
+    }
+
+    expect(strip(container.render(100).join('\n'))).not.toContain('END_LOCAL_CONTINUATION');
+    expect(shellComp.routeMouse?.({ leftClick: true } as never, 1, 4)).toBe(true);
+    expect(strip(container.render(100).join('\n'))).toContain('END_LOCAL_CONTINUATION');
+
+    const expandedComp = container.children[0] as {
+      routeMouse?: (event: { leftClick: boolean }, line: number, col: number) => boolean;
+    };
+    expect(expandedComp.routeMouse?.({ leftClick: true } as never, 0, 4)).toBe(true);
+    expect(released).toEqual(['main:frame:f-local-shell:output,error,note']);
+    renderer.dispose();
+    manager.dispose();
+  });
+
+  it('keeps short collapsed shell blocks with pending outputDetail clickable and confines commandless collapse clicks to row 0', () => {
+    const container = new Container();
+    const renderer = new DaemonTranscriptRenderer(container);
+    const manager = new DaemonContentContinuationManager();
+    const loadedTasks: string[] = [];
+    const controller: ContentContinuationController = {
+      beginContentRead: () => ({ release: () => {}, retry: () => {} }),
+      contentRefsFor: () => [],
+      isContentRange: () => false,
+      readContentRange: async () => '',
+      loadTranscriptDetail: async (agentId, kind, id) => {
+        loadedTasks.push(`${agentId}:${kind}:${id}`);
+        return true;
+      },
+      lookupToolCall: async () => ({ status: 'not_found' }),
+      getToolCallDetail: () => undefined,
+      getContentRevision: () => 1,
+    };
+    manager.setTarget(controller, 'main');
+
+    const blocks: Block[] = [
+      {
+        kind: 'shell',
+        id: 'shell-short-detail',
+        commandId: 'cmd-short-detail',
+        turnId: 't1',
+        command: 'false',
+        output: 'failed',
+        done: true,
+        isError: true,
+        outputDetail: { agentId: 'main', taskId: 'task-short-detail' },
+      },
+      {
+        kind: 'shell',
+        id: 'shell-commandless-body',
+        commandId: 'cmd-commandless-body',
+        turnId: 't1',
+        command: undefined,
+        output: 'first\nsecond\nthird',
+        done: true,
+        isError: true,
+      },
+    ];
+
+    const syncView = () => {
+      manager.setLocallyExpandedBlockIds(renderer.getLocallyExpandedBlockIds());
+      manager.syncBlocks(blocks);
+      renderer.sync(blocks, {
+        liveTurnId: 't1',
+        toolMetaRevision: manager.getRevision(),
+        resolveBlockMeta: (block) => manager.resolveBlockMeta(block),
+        onLocalExpandChanged: (ids) => {
+          manager.setLocallyExpandedBlockIds(ids);
+          syncView();
+        },
+      });
+    };
+
+    syncView();
+
+    const shortShell = container.children[0] as {
+      render: (width: number) => string[];
+      routeMouse?: (event: { leftClick: boolean }, line: number, col: number) => boolean;
+    };
+    shortShell.render(80);
+    expect(shortShell.routeMouse?.({ leftClick: true } as never, 0, 2)).toBe(true);
+    expect(loadedTasks).toEqual(['main:task:task-short-detail']);
+
+    const commandlessShell = container.children[1] as {
+      render: (width: number) => string[];
+      routeMouse?: (event: { leftClick: boolean }, line: number, col: number) => boolean;
+    };
+    commandlessShell.render(80);
+    expect(commandlessShell.routeMouse?.({ leftClick: true } as never, 0, 2)).toBe(true);
+    const expandedCommandless = container.children[1] as {
+      render: (width: number) => string[];
+      routeMouse?: (event: { leftClick: boolean }, line: number, col: number) => boolean;
+    };
+    expect(expandedCommandless.render(80).map((line) => strip(line).trimEnd())).toContain('  second');
+    expect(expandedCommandless.routeMouse?.({ leftClick: true } as never, 1, 2)).toBe(false);
+    expect(expandedCommandless.routeMouse?.({ leftClick: true } as never, 0, 2)).toBe(true);
+
+    renderer.dispose();
+    manager.dispose();
+  });
 });

@@ -1768,7 +1768,7 @@ export class ToolCallComponent extends Container implements MouseRoutable {
         expanded: this.expanded,
         resultPreviewLines: RESULT_PREVIEW_LINES,
         tailOutput: true,
-        expandHint: false,
+        expandHint: true,
       }),
     );
   }
