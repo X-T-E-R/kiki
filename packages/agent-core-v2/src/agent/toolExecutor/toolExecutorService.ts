@@ -426,8 +426,11 @@ export class AgentToolExecutorService implements IAgentToolExecutorService {
     };
     if (result.isError === true) {
       properties['error_type'] = toolTelemetryErrorType(outcome);
-      const errorMessage = extractRedactedErrorSummary(toolOutputText(result.output), 240);
-      if (errorMessage !== undefined) properties['error_message'] = errorMessage;
+      const errorMessage =
+        extractRedactedErrorSummary(toolOutputText(result.output), 240) ??
+        (result.note === undefined ? undefined : extractRedactedErrorSummary(result.note, 240)) ??
+        `${call.toolName}: ${outcome}`;
+      properties['error_message'] = errorMessage;
     }
     this.telemetry.track2('tool_call', properties);
   }

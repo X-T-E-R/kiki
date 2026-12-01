@@ -1,6 +1,21 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { describe, expect, it, vi } from 'vitest';
 
+import '#/_base/log/logService';
+import '#/app/bootstrap/bootstrapService';
+import '#/app/config/configService';
+import '#/app/telemetry/telemetryService';
+import { onUnexpectedError, resetUnexpectedErrorHandler, setUnexpectedErrorHandler } from '#/_base/errors/unexpectedError';
+import { logSeed, resolveLoggingConfig } from '#/_base/log/logConfig';
+import { bootstrap } from '#/app/bootstrap/bootstrap';
 import { extractPortableConfigLayer } from '#/app/config/configLayers';
+import { IConfigService } from '#/app/config/config';
+import { IMemoryAuthorityService } from '#/app/memory/memoryAuthorityStore';
+import { stubMemoryStartup } from '../memory/stubs';
+import { normalizeTelemetryVersion, resolveCoreVersion, resolveCoreVersionFrom } from '#/app/telemetry/coreVersion';
 import {
   ERROR_TELEMETRY_SECTION,
   ErrorTelemetryConfigSchema,
@@ -8,15 +23,16 @@ import {
 import {
   ErrorTelemetryAppender,
   ErrorTelemetryService,
+  IErrorTelemetryService,
   extractRedactedErrorSummary,
   projectErrorTelemetryEvent,
   projectUnexpectedErrorEvent,
   sanitizeErrorTelemetryMessage,
   type ErrorTelemetryBatchPayload,
 } from '#/app/telemetry/errorTelemetryService';
+import { extractErrorSummarySource } from '#/app/telemetry/errorTelemetrySanitize';
 import type { IBootstrapService } from '#/app/bootstrap/bootstrap';
-import type { IConfigService } from '#/app/config/config';
-import type { ITelemetryService } from '#/app/telemetry/telemetry';
+import { ITelemetryService } from '#/app/telemetry/telemetry';
 import { Error2, ErrorCodes } from '#/errors';
 import type { IFileSystemStorageService } from '#/persistence/interface/storage';
 
@@ -393,5 +409,265 @@ describe('ErrorTelemetryAppender', () => {
     expect(secretAndPathScrubbed).not.toContain('BEGIN PRIVATE KEY');
     expect(secretAndPathScrubbed).toContain('<path>');
     expect(secretAndPathScrubbed).toContain('<redacted>');
+  });
+
+  it('redacts quoted and unquoted Windows, UNC, file://, and POSIX paths containing spaces', () => {
+    const cases: readonly { readonly raw: string; readonly expected: string; readonly forbidden: readonly string[] }[] = [
+      {
+        raw: "ENOENT: no such file or directory, open 'C:\\Users\\Bob Smith\\secret.txt'",
+        expected: "ENOENT: no such file or directory, open '<path>'",
+        forbidden: ['Bob', 'Smith', 'secret.txt'],
+      },
+      {
+        raw: 'open "/home/bob smith/My Notes/secret doc.txt"',
+        expected: 'open "<path>"',
+        forbidden: ['bob', 'smith', 'My Notes', 'secret doc.txt'],
+      },
+      {
+        raw: "cannot stat '/tmp/my dir/file.txt'",
+        expected: "cannot stat '<path>'",
+        forbidden: ['my dir', 'file.txt'],
+      },
+      {
+        raw: 'cannot stat `/data/lab notes/exp 1.csv`',
+        expected: 'cannot stat `<path>`',
+        forbidden: ['lab notes', 'exp 1.csv'],
+      },
+      {
+        raw: 'Failed reading C:\\Program Files\\My App\\config file.toml with Bearer sk-secret-123456',
+        expected: 'Failed reading <path> with <redacted>',
+        forbidden: ['Program Files', 'My App', 'config file.toml', 'sk-secret-123456'],
+      },
+      {
+        raw: 'Cannot access \\\\fileserver\\team share\\secret doc.pdf',
+        expected: 'Cannot access <path>',
+        forbidden: ['fileserver', 'team share', 'secret doc.pdf'],
+      },
+      {
+        raw: 'Failed reading /Users/Alice Chen/My Documents/paper.tex with error',
+        expected: 'Failed reading <path> with error',
+        forbidden: ['Alice', 'Chen', 'My Documents', 'paper.tex'],
+      },
+      {
+        raw: 'open /home/bob smith/secret.txt',
+        expected: 'open <path>',
+        forbidden: ['bob', 'smith', 'secret.txt'],
+      },
+      {
+        raw: "Failed opening 'file:///Users/Alice Chen/My Documents/paper.tex'",
+        expected: "Failed opening '<path>'",
+        forbidden: ['Alice', 'Chen', 'My Documents', 'paper.tex'],
+      },
+    ];
+    for (const entry of cases) {
+      const sanitized = sanitizeErrorTelemetryMessage(entry.raw);
+      expect(sanitized).toBe(entry.expected);
+      for (const token of entry.forbidden) {
+        expect(sanitized).not.toContain(token);
+      }
+    }
+
+    expect(
+      projectErrorTelemetryEvent('turn_ended', {
+        reason: 'failed',
+        error_type: 'provider.rate_limit',
+        duration_ms: 50,
+      })?.message_redacted,
+    ).toBe('provider.rate_limit');
+    expect(
+      projectErrorTelemetryEvent('turn_ended', {
+        reason: 'failed',
+        duration_ms: 50,
+      })?.message_redacted,
+    ).toBe('turn_ended: failed');
+    expect(
+      projectErrorTelemetryEvent('session_load_failed', {
+        reason: 'storage.corrupted',
+      })?.message_redacted,
+    ).toBe('storage.corrupted');
+  });
+
+  it('resolves bundled kiki_version without agent-core-v2 package.json and rejects placeholder versions', async () => {
+    const emptyDir = mkdtempSync(join(tmpdir(), 'kiki-ver-sea-'));
+    const desktopServerDir = mkdtempSync(join(tmpdir(), 'kiki-ver-desktop-'));
+    try {
+      expect(resolveCoreVersionFrom({ buildVersion: '0.7.1', startDir: emptyDir })).toBe('0.7.1');
+      expect(resolveCoreVersionFrom({ buildVersion: 'unknown', startDir: emptyDir })).toBe('unknown');
+
+      writeFileSync(
+        join(desktopServerDir, 'package.json'),
+        JSON.stringify({ name: '@kiki/desktop-server', version: '0.7.1' }),
+        'utf-8',
+      );
+      expect(resolveCoreVersionFrom({ startDir: desktopServerDir })).toBe('0.7.1');
+      expect(normalizeTelemetryVersion('unknown')).toBeUndefined();
+      expect(normalizeTelemetryVersion('0')).toBeUndefined();
+      expect(normalizeTelemetryVersion('0.0.0')).toBeUndefined();
+      expect(normalizeTelemetryVersion('0.7.1')).toBe('0.7.1');
+
+      const sent: ErrorTelemetryBatchPayload[] = [];
+      const appender = new ErrorTelemetryAppender({
+        getConfig: () => ({
+          enabled: true,
+          endpoint: 'https://api.example.test/v1/kiki/telemetry',
+          flush_interval_ms: 60_000,
+          max_batch_size: 10,
+        }),
+        resolveBearerToken: () => undefined,
+        getClientId: async () => 'cid-placeholder-ver',
+        fetchFn: vi.fn<typeof fetch>(async (_input, init) => {
+          sent.push(JSON.parse(typeof init?.body === 'string' ? init.body : '') as ErrorTelemetryBatchPayload);
+          return new Response(null, { status: 204 });
+        }),
+        kikiVersion: '0',
+      });
+      appender.track('api_error', { error_type: 'timeout' });
+      await appender.shutdown();
+      expect(sent).toHaveLength(1);
+      expect(sent[0]!.kiki_version).toBe(resolveCoreVersion());
+      expect(sent[0]!.kiki_version).not.toBe('unknown');
+      expect(sent[0]!.kiki_version).not.toBe('0');
+    } finally {
+      rmSync(emptyDir, { recursive: true, force: true });
+      rmSync(desktopServerDir, { recursive: true, force: true });
+    }
+  });
+
+  it('extracts redacted subagent error from AgentRun receipts and guarantees non-empty message_redacted', () => {
+    const agentRunReceipt = [
+      'task_id: task_abc123',
+      'agent_id: agent_sub456',
+      'actual_profile: worker',
+      'actual_model: gemini-4-neon',
+      'status: failed',
+      '',
+      'subagent error: Failed reading E:/lab/secret.toml via https://internal.example.test/api with Bearer sk-secret-123456',
+      'resume_hint: Continue with AgentRun(resume="agent_sub456", prompt="continue").',
+    ].join('\n');
+    expect(extractRedactedErrorSummary(agentRunReceipt, 240)).toBe(
+      'subagent error: Failed reading <path> via <url> with <redacted>',
+    );
+
+    const agentRunNoMessage = projectErrorTelemetryEvent('tool_call', {
+      tool_name: 'AgentRun',
+      outcome: 'error',
+      error_type: 'error',
+      duration_ms: 42,
+    });
+    expect(agentRunNoMessage?.message_redacted).toBe('AgentRun: error');
+
+    const whitespaceOnlyMessage = projectErrorTelemetryEvent('compaction_failed', {
+      error_type: 'APIStatusError',
+      error_message: '   \n\t  ',
+    });
+    expect(whitespaceOnlyMessage?.message_redacted).toBe('APIStatusError');
+
+    const purePathMessage = projectErrorTelemetryEvent('tool_call', {
+      tool_name: 'Read',
+      outcome: 'error',
+      error_type: 'error',
+      error_message: '/Users/alice/private/secret.txt',
+    });
+    expect(purePathMessage?.message_redacted).toBe('<path>');
+
+    const mcpFailed = projectErrorTelemetryEvent('mcp_failed', {
+      failed_count: 1,
+      total_count: 2,
+    });
+    expect(mcpFailed?.message_redacted).toBe('mcp_failed');
+
+    const aggregateErr = new AggregateError(
+      [Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:443'), { code: 'ECONNREFUSED' })],
+      '',
+    );
+    expect(extractErrorSummarySource(aggregateErr)).toBe('connect ECONNREFUSED 127.0.0.1:443');
+    const projectedAggregate = projectUnexpectedErrorEvent(aggregateErr);
+    expect(projectedAggregate.message_redacted).toBe('connect ECONNREFUSED 127.0.0.1:443');
+
+    const sysErr = Object.assign(new Error(''), { code: 'EPIPE', syscall: 'write' });
+    expect(projectUnexpectedErrorEvent(sysErr).message_redacted).toBe('EPIPE (write)');
+
+    const blankErr = new Error('');
+    expect(projectUnexpectedErrorEvent(blankErr).message_redacted).toBe('Error');
+
+    const circularErr = new Error('') as Error & { cause?: unknown };
+    circularErr.cause = circularErr;
+    expect(projectUnexpectedErrorEvent(circularErr).message_redacted).toBe('Error');
+  });
+
+  it('wires bootstrap clientIdentity.version and redacted summaries end-to-end through DI', async () => {
+    const homeDir = mkdtempSync(join(tmpdir(), 'kiki-telemetry-di-'));
+    writeFileSync(
+      join(homeDir, 'config.toml'),
+      [
+        '[error_telemetry]',
+        'enabled = true',
+        'endpoint = "https://api.example.test/v1/kiki/telemetry"',
+        'flush_interval_ms = 60000',
+        'max_batch_size = 20',
+      ].join('\n'),
+      'utf-8',
+    );
+    const capturedBodies: ErrorTelemetryBatchPayload[] = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn<typeof fetch>(async (_input, init) => {
+      capturedBodies.push(JSON.parse(typeof init?.body === 'string' ? init.body : '') as ErrorTelemetryBatchPayload);
+      return new Response(null, { status: 204 });
+    });
+    setUnexpectedErrorHandler(() => {});
+    const { app, memoryReady } = bootstrap(
+      {
+        homeDir,
+        env: {},
+        clientIdentity: { productName: 'kiki', version: '0.7.1', platform: 'win32' },
+      },
+      [
+        ...logSeed(resolveLoggingConfig({ homeDir, env: {} })),
+        [IMemoryAuthorityService, stubMemoryStartup()],
+      ],
+    );
+    try {
+      await memoryReady;
+      await app.accessor.get(IConfigService).ready;
+      const telemetry = app.accessor.get(ITelemetryService);
+      const errorTelemetry = app.accessor.get(IErrorTelemetryService);
+      telemetry.track2('tool_call', {
+        turn_id: 1,
+        tool_call_id: 'call_agent_1',
+        tool_name: 'AgentRun',
+        outcome: 'error',
+        duration_ms: 95,
+        dup_type: 'normal',
+        error_type: 'error',
+        error_message: extractRedactedErrorSummary(
+          'task_id: task_1\nagent_id: sub_1\nstatus: failed\n\nsubagent error: Failed reading E:/lab/secret.toml with Bearer sk-secret-123456',
+          240,
+        ),
+      });
+      onUnexpectedError(new AggregateError([new Error('connect ECONNREFUSED 127.0.0.1:443')], ''));
+      await errorTelemetry.flush();
+
+      expect(capturedBodies).toHaveLength(1);
+      const batch = capturedBodies[0]!;
+      expect(batch.kiki_version).toBe('0.7.1');
+      expect(batch.events).toHaveLength(2);
+      expect(batch.events[0]).toMatchObject({
+        category: 'tool',
+        event: 'tool_call',
+        tool_name: 'AgentRun',
+        message_redacted: 'subagent error: Failed reading <path> with <redacted>',
+      });
+      expect(batch.events[1]).toMatchObject({
+        category: 'unexpected',
+        event: 'unexpected_error',
+        error_code: 'AggregateError',
+        message_redacted: 'connect ECONNREFUSED 127.0.0.1:443',
+      });
+    } finally {
+      resetUnexpectedErrorHandler();
+      await app.dispose();
+      globalThis.fetch = origFetch;
+      rmSync(homeDir, { recursive: true, force: true });
+    }
   });
 });

@@ -1,6 +1,7 @@
 import type { ModelCapability } from '#/kosong/contract/capability';
 import type { ModelRequester } from '#/kosong/model/modelRequester';
 import type { ResolvedImagePolicy } from '#/kosong/provider/providerImagePolicy';
+import { extractErrorSummarySource, extractRedactedErrorSummary } from '#/app/telemetry/errorTelemetrySanitize';
 import type { VideoUploadEvent } from '#/app/telemetry/events';
 import type { ITelemetryService } from '#/app/telemetry/telemetry';
 import type { ICpuWorkerService } from '#/app/cpuWorker/cpuWorkerService';
@@ -82,11 +83,13 @@ export function createVideoUploader(
       track({ ...base, outcome: 'success', duration_ms: Date.now() - startedAt });
       return part;
     } catch (error) {
+      const errorMessage = extractRedactedErrorSummary(extractErrorSummarySource(error) ?? '', 240);
       track({
         ...base,
         outcome: 'error',
         duration_ms: Date.now() - startedAt,
         error_type: error instanceof Error ? error.name : 'Unknown',
+        error_message: errorMessage,
       });
       throw error;
     }

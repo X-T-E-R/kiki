@@ -56,6 +56,7 @@ import {
 import { IAgentContextMemoryService } from '#/agent/contextMemory/contextMemory';
 import { IAgentSystemReminderService } from '#/agent/systemReminder/systemReminder';
 import { IConfigService } from '#/app/config/config';
+import { extractRedactedErrorSummary } from '#/app/telemetry/errorTelemetrySanitize';
 import { ISessionContext } from '#/session/sessionContext/sessionContext';
 import { ISessionExecutionControl } from '#/session/executionControl/executionControl';
 import { ISessionMetadata, isExternalClientMain } from '#/session/sessionMetadata/sessionMetadata';
@@ -1455,7 +1456,7 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
       timeoutMs > 0 && entry.options.detachTimeoutMode === 'total_budget'
         ? timeoutMs - Math.max(0, Date.now() - entry.startedAt)
         : timeoutMs;
-    entry.options = { ...entry.options, timeoutMs: effectiveTimeoutMs > 0 ? effectiveTimeoutMs : 0 };
+    entry.options = { ...entry.options, timeoutMs: Math.max(effectiveTimeoutMs, 0) };
     if (entry.timeoutHandle !== undefined) {
       clearTimeout(entry.timeoutHandle);
       entry.timeoutHandle = undefined;
@@ -2412,11 +2413,14 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
 
   private recordTaskTerminated(info: AgentTaskInfo, outputTail?: string): void {
     void this.dispatcher.dispatch(new TaskTerminated({ info, outputTail }));
+    const errorMessage =
+      info.stopReason === undefined ? undefined : extractRedactedErrorSummary(info.stopReason, 240);
     this.telemetry.track2('background_task_completed', {
       task_id: info.taskId,
       kind: info.kind,
       duration_ms: info.endedAt !== null ? info.endedAt - info.startedAt : null,
       status: info.status,
+      ...(errorMessage === undefined ? {} : { error_message: errorMessage }),
     });
   }
 

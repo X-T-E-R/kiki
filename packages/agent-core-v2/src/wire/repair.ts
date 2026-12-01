@@ -1,4 +1,5 @@
 import type { ILogService } from '#/_base/log/log';
+import { extractErrorSummarySource, extractRedactedErrorSummary } from '#/app/telemetry/errorTelemetrySanitize';
 import type { ITelemetryService } from '#/app/telemetry/telemetry';
 import { openPinnedLogicalRead } from '#/persistence/coldSegmentLog';
 import type {
@@ -274,11 +275,16 @@ export async function repairWireJournal(
     error: repairError instanceof Error ? repairError.message : undefined,
     pruneError: pruneError instanceof Error ? pruneError.message : undefined,
   });
+  const errorMessage =
+    outcome === 'failed' && repairError !== undefined
+      ? extractRedactedErrorSummary(extractErrorSummarySource(repairError) ?? '', 240)
+      : undefined;
   telemetry.track2('wire_repair', {
     kind: truncation.reason,
     outcome,
     dropped_count: droppedCount,
     backup_created: backupCreated,
+    ...(errorMessage === undefined ? {} : { error_message: errorMessage }),
   });
   return outcome;
 }

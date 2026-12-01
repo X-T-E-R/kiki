@@ -132,7 +132,7 @@ import {
   projectRequestIdentity,
   type RequestIdentityProjection,
 } from '#/kosong/requestIdentity/requestIdentityProjector';
-import { extractRedactedErrorSummary } from '#/app/telemetry/errorTelemetrySanitize';
+import { extractErrorSummarySource, extractRedactedErrorSummary } from '#/app/telemetry/errorTelemetrySanitize';
 import type { ApiErrorEvent } from '#/app/telemetry/events';
 import { ITelemetryService } from '#/app/telemetry/telemetry';
 import {
@@ -714,7 +714,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
     const traceId = requestTraceId ?? apiTraceId(error);
     const unwrapped = unwrapErrorCause(error);
     const classification = classifyApiError(unwrapped);
-    const rawErrorMessage = unwrapped instanceof Error ? unwrapped.message : error instanceof Error ? error.message : undefined;
+    const rawErrorMessage = extractErrorSummarySource(unwrapped) ?? extractErrorSummarySource(error);
     const errorMessage = rawErrorMessage === undefined ? undefined : extractRedactedErrorSummary(rawErrorMessage, 240);
     const properties: ApiErrorEvent = {
       error_type: classification.kind,

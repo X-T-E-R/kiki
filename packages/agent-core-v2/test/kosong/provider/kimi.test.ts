@@ -53,7 +53,7 @@ describe('kimiOpenAITrait.convertTool', () => {
       function: {
         name: 'read_file',
         description: 'read',
-        parameters: { properties: { path: { type: 'string' } } },
+        parameters: { type: 'object', properties: { path: { type: 'string' } } },
       },
     });
   });

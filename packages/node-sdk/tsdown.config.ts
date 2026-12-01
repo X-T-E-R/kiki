@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { cp } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -7,6 +8,10 @@ import { defineConfig } from 'tsdown';
 import { rawTextPlugin } from '../../build/raw-text-plugin.mjs';
 import { buildWindowsProcessHelper } from '../agent-core-v2/scripts/build-windows-process-helper.mjs';
 
+const packageJson = JSON.parse(
+  readFileSync(new URL('./package.json', import.meta.url), 'utf-8'),
+) as { version: string };
+
 export default defineConfig({
   entry: ['./src/index.ts'],
   format: ['esm'],
@@ -14,6 +19,9 @@ export default defineConfig({
   outDir: 'dist',
   clean: true,
   plugins: [rawTextPlugin()],
+  define: {
+    __KIKI_VERSION__: JSON.stringify(packageJson.version),
+  },
   onSuccess: async ({ outDir }) => {
     await cp(resolve(import.meta.dirname, '../agent-core-v2/src/app/pluginImport/builtin'), resolve(outDir, 'builtin'), { recursive: true });
     await cp(resolve(import.meta.dirname, '../agent-core-v2/src/app/plugin/hostRunner.mjs'), resolve(outDir, 'hostRunner.mjs'));

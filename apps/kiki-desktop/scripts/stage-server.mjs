@@ -291,7 +291,7 @@ export async function stageDesktopServer({ skipGuiBuild = false, env = process.e
       },
       define: {
         [BUILT_IN_CATALOG_DEFINE]: builtInCatalogDefine(),
-        __KIKI_VERSION__: JSON.stringify(desktopPkg.version || kimiPkg.version),
+        __KIKI_VERSION__: JSON.stringify(appVersion),
         __KIKI_CHANNEL__: JSON.stringify(channel),
         __KIKI_COMMIT__: JSON.stringify(commit),
         __KIKI_BUILD_TARGET__: JSON.stringify(target),

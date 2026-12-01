@@ -13,9 +13,13 @@ import { Error2 } from '#/errors';
 import type { ProvidersSection } from '#/kosong/provider/provider';
 import { IFileSystemStorageService } from '#/persistence/interface/storage';
 
-import { resolveCoreVersion } from './coreVersion';
+import { normalizeTelemetryVersion, resolveCoreVersion } from './coreVersion';
 import { ERROR_TELEMETRY_SECTION, type ErrorTelemetryConfig } from './errorTelemetryConfig';
-import { extractRedactedErrorSummary, sanitizeErrorTelemetryMessage } from './errorTelemetrySanitize';
+import {
+  extractErrorSummarySource,
+  extractRedactedErrorSummary,
+  sanitizeErrorTelemetryMessage,
+} from './errorTelemetrySanitize';
 import { ITelemetryService, type ITelemetryAppender, type TelemetryProperties } from './telemetry';
 
 export { extractRedactedErrorSummary, sanitizeErrorTelemetryMessage };
@@ -53,40 +57,36 @@ export interface ErrorTelemetryBatchPayload {
   readonly events: readonly SanitizedErrorTelemetryEvent[];
 }
 
-function extractRawErrorMessage(err: unknown): string | undefined {
-  if (typeof err === 'string') {
-    const trimmed = err.trim();
-    return trimmed.length > 0 ? trimmed : undefined;
-  }
-  if (err instanceof Error) {
-    if (err.message.trim().length > 0) return err.message;
-    if (err.cause !== undefined && err.cause !== err) {
-      return extractRawErrorMessage(err.cause);
-    }
-    return undefined;
-  }
-  if (err !== null && typeof err === 'object') {
-    const rec = err as Record<string, unknown>;
-    for (const key of ['message', 'error_message', 'reason']) {
-      const value = rec[key];
-      if (typeof value === 'string' && value.trim().length > 0) return value;
-    }
-    const nested = rec['error'];
-    if (typeof nested === 'string' && nested.trim().length > 0) return nested;
-    if (nested !== null && typeof nested === 'object') {
-      const nestedMsg = (nested as Record<string, unknown>)['message'];
-      if (typeof nestedMsg === 'string' && nestedMsg.trim().length > 0) return nestedMsg;
-    }
-  }
-  return undefined;
+function resolveTelemetryVersion(explicitVersion: string | undefined): string {
+  return normalizeTelemetryVersion(explicitVersion) ?? resolveCoreVersion();
 }
 
-function resolveTelemetryVersion(explicitVersion: string | undefined): string {
-  if (typeof explicitVersion === 'string') {
-    const trimmed = explicitVersion.trim();
-    if (trimmed.length > 0 && trimmed.toLowerCase() !== 'unknown') return trimmed;
+function buildFallbackErrorSummary(input: {
+  readonly event: string;
+  readonly errorCode?: string;
+  readonly statusCode?: number;
+  readonly toolName?: string;
+  readonly stateDetail?: string;
+}): string {
+  if (input.toolName !== undefined && input.errorCode !== undefined) {
+    return `${input.toolName}: ${input.errorCode}`;
   }
-  return resolveCoreVersion();
+  if (input.errorCode !== undefined && input.statusCode !== undefined) {
+    return `${input.errorCode} (HTTP ${input.statusCode})`;
+  }
+  if (input.errorCode !== undefined) {
+    return input.errorCode;
+  }
+  if (input.statusCode !== undefined) {
+    return `${input.event} (HTTP ${input.statusCode})`;
+  }
+  if (input.toolName !== undefined) {
+    return `${input.toolName}: ${input.event}`;
+  }
+  if (input.stateDetail !== undefined) {
+    return `${input.event}: ${input.stateDetail}`;
+  }
+  return input.event;
 }
 
 function sanitizeTelemetryIdentifier(raw: string | undefined): string | undefined {
@@ -149,9 +149,24 @@ export function projectErrorTelemetryEvent(
   const providerId = sanitizeTelemetryIdentifier(stringProp(properties, 'provider_id', 'provider_type'));
   const toolName = sanitizeTelemetryIdentifier(stringProp(properties, 'tool_name'));
   const durationMs = numberProp(properties, 'duration_ms');
-  const rawMessage = stringProp(properties, 'message_redacted', 'error_message', 'message', 'error_detail', 'error', 'reason');
-  const messageRedacted = rawMessage === undefined ? undefined : extractRedactedErrorSummary(rawMessage);
+  const explicitMessage = stringProp(properties, 'message_redacted', 'error_message', 'message', 'error_detail', 'error');
+  const reasonValue = stringProp(properties, 'reason');
+  const rawMessage =
+    explicitMessage ??
+    (reasonValue !== undefined && reasonValue.toLowerCase() !== 'failed' && reasonValue.toLowerCase() !== 'error'
+      ? reasonValue
+      : undefined);
   const safeEvent = sanitizeTelemetryIdentifier(event) ?? 'error';
+  const stateDetail = sanitizeTelemetryIdentifier(stringProp(properties, 'status', 'outcome', 'interrupt_reason', 'reason'));
+  const messageRedacted =
+    (rawMessage === undefined ? undefined : extractRedactedErrorSummary(rawMessage)) ??
+    buildFallbackErrorSummary({
+      event: safeEvent,
+      errorCode,
+      statusCode,
+      toolName,
+      stateDetail,
+    });
   return {
     ts: now.toISOString(),
     category: inferCategory(event, properties),
@@ -162,7 +177,7 @@ export function projectErrorTelemetryEvent(
     ...(providerId === undefined ? {} : { provider_id: providerId }),
     ...(toolName === undefined ? {} : { tool_name: toolName }),
     ...(durationMs === undefined ? {} : { duration_ms: durationMs }),
-    ...(messageRedacted === undefined ? {} : { message_redacted: messageRedacted }),
+    message_redacted: messageRedacted,
   };
 }
 
@@ -184,15 +199,21 @@ export function projectUnexpectedErrorEvent(err: unknown, now = new Date()): San
           : undefined;
   const rawCode = codeField ?? (isError && err.name ? err.name : 'UnexpectedError');
   const errorCode = sanitizeTelemetryIdentifier(rawCode) ?? 'UnexpectedError';
-  const rawMessage = extractRawErrorMessage(err);
-  const messageRedacted = rawMessage === undefined ? undefined : extractRedactedErrorSummary(rawMessage);
+  const rawMessage = extractErrorSummarySource(err);
+  const messageRedacted =
+    (rawMessage === undefined ? undefined : extractRedactedErrorSummary(rawMessage)) ??
+    buildFallbackErrorSummary({
+      event: 'unexpected_error',
+      errorCode,
+      statusCode: statusField,
+    });
   return {
     ts: now.toISOString(),
     category: 'unexpected',
     event: 'unexpected_error',
     error_code: errorCode,
     ...(statusField === undefined ? {} : { status_code: statusField }),
-    ...(messageRedacted === undefined ? {} : { message_redacted: messageRedacted }),
+    message_redacted: messageRedacted,
   };
 }
 

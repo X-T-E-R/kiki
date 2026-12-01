@@ -62,6 +62,8 @@ export interface TurnInterruptedEvent {
   provider_type?: string;
   protocol?: string;
   thinking_effort?: string;
+  error_type?: string;
+  error_message?: string;
   trace_id?: string;
 }
 
@@ -73,6 +75,8 @@ export interface TurnEndedEvent {
   provider_type?: string;
   protocol?: string;
   thinking_effort?: string;
+  error_type?: string;
+  error_message?: string;
   trace_id?: string;
 }
 
@@ -219,6 +223,7 @@ export interface CompactionFailedEvent {
   retry_count: number;
   thinking_effort: string;
   error_type: string;
+  error_message?: string;
   trace_id?: string;
   strategy?: 'summarize' | 'relay';
   reason_codes?: string[];
@@ -247,6 +252,7 @@ export interface BackgroundTaskCompletedEvent {
   kind: 'agent' | 'process' | 'question' | 'media';
   duration_ms: number | null;
   status: 'running' | 'completed' | 'failed' | 'timed_out' | 'killed' | 'lost';
+  error_message?: string;
 }
 
 export interface TaskWaitCompletedEvent {
@@ -452,6 +458,7 @@ export interface VideoUploadEvent {
   outcome: 'success' | 'error';
   duration_ms: number;
   error_type?: string;
+  error_message?: string;
 }
 
 export interface SessionStartedEvent {
@@ -467,6 +474,7 @@ export interface WireRepairEvent {
   outcome: 'repaired' | 'failed';
   dropped_count: number;
   backup_created: boolean;
+  error_message?: string;
 }
 
 export interface FirstLaunchEvent {}
@@ -498,6 +506,8 @@ export const telemetryEventDefinitions = {
       provider_type: 'Provider protocol type',
       protocol: 'Request protocol',
       thinking_effort: 'Effective thinking effort the turn ran with',
+      error_type: 'Error code when the turn failed',
+      error_message: 'Redacted single-line error summary when the turn failed',
       trace_id:
         'Trace id of the most recent LLM request in this turn (the failed request when the turn errored); absent for non-Kimi protocols',
     },
@@ -513,6 +523,8 @@ export const telemetryEventDefinitions = {
       provider_type: 'Provider protocol type',
       protocol: 'Request protocol',
       thinking_effort: 'Effective thinking effort the turn ran with',
+      error_type: 'Error code when the turn failed',
+      error_message: 'Redacted single-line error summary when the turn failed',
       trace_id:
         'Trace id of the most recent LLM request in this turn; absent for non-Kimi protocols',
     },
@@ -699,6 +711,7 @@ export const telemetryEventDefinitions = {
       retry_count: 'Number of retries attempted',
       thinking_effort: 'Thinking effort level in effect',
       error_type: 'Error class name',
+      error_message: 'Redacted single-line error summary when compaction failed',
       trace_id:
         'Trace id of the failed compaction request, from its response headers or its error response; absent when the failure happened before any request or before response headers arrived (network errors), and for non-Kimi protocols',
       strategy: 'Attempted compaction strategy',
@@ -737,6 +750,7 @@ export const telemetryEventDefinitions = {
       kind: 'Task kind',
       duration_ms: 'Task wall-clock time in milliseconds, null when unknown',
       status: 'Terminal task status',
+      error_message: 'Redacted single-line failure summary when the task terminated with a stop reason',
     },
   }),
   task_wait_completed: defineAgentTelemetryEvent<TaskWaitCompletedEvent>({
@@ -1006,6 +1020,7 @@ export const telemetryEventDefinitions = {
       outcome: 'Upload outcome',
       duration_ms: 'Upload wall-clock time in milliseconds',
       error_type: 'Error class name when the upload failed',
+      error_message: 'Redacted single-line error summary when the upload failed',
     },
   }),
   session_started: defineTelemetryEvent<SessionStartedEvent>({
@@ -1026,6 +1041,7 @@ export const telemetryEventDefinitions = {
       outcome: 'Whether the on-disk repair succeeded',
       dropped_count: 'Journal lines dropped from the corrupted tail',
       backup_created: 'Whether a numbered backup of the corrupted file was created for this repair',
+      error_message: 'Redacted single-line error summary when the repair failed',
     },
   }),
   first_launch: defineTelemetryEvent<FirstLaunchEvent>({

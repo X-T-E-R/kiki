@@ -1697,6 +1697,7 @@ describe('WireService corruption repair', () => {
           outcome: 'failed',
           dropped_count: 1,
           backup_created: true,
+          error_message: 'disk full',
         },
       },
     ]);
@@ -1734,6 +1735,7 @@ describe('WireService corruption repair', () => {
           outcome: 'failed',
           dropped_count: 1,
           backup_created: true,
+          error_message: 'disk full',
         },
       },
       {
@@ -1780,6 +1782,7 @@ describe('WireService corruption repair', () => {
             outcome: 'failed',
             dropped_count: 1,
             backup_created: true,
+            error_message: 'disk full',
           },
         },
         {
@@ -1789,6 +1792,7 @@ describe('WireService corruption repair', () => {
             outcome: 'failed',
             dropped_count: 1,
             backup_created: false,
+            error_message: 'disk full',
           },
         },
       ]);
@@ -1860,6 +1864,7 @@ describe('WireService corruption repair', () => {
             outcome: 'failed',
             dropped_count: 1,
             backup_created: false,
+            error_message: 'disk full',
           },
         },
         {
@@ -1869,6 +1874,7 @@ describe('WireService corruption repair', () => {
             outcome: 'failed',
             dropped_count: 1,
             backup_created: false,
+            error_message: 'disk full',
           },
         },
       ]);

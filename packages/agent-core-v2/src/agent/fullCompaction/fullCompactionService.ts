@@ -46,6 +46,7 @@ import { IAgentMemorySnapshot, memoryEntryReference } from '#/app/memory/memoryS
 import { renderMemoryHandoffReferences } from '#/app/memory/memoryProjection';
 import { ISessionContext } from '#/session/sessionContext/sessionContext';
 import { IConfigService } from '#/app/config/config';
+import { extractErrorSummarySource, extractRedactedErrorSummary } from '#/app/telemetry/errorTelemetrySanitize';
 import { type LoopControl } from '#/agent/loop/configSection';
 import { contextWindowEpochKey } from './windowEpoch';
 import { ContextStrategyOverrideChanged, contextStrategyOverrideKey } from './contextStrategyOps';
@@ -1082,10 +1083,13 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
       return this.postProcessSummary(attempt.summary, relayInput);
     } catch (error) {
       if (!isAbortError(error)) {
+        const errorMessage = extractRedactedErrorSummary(extractErrorSummarySource(error) ?? '', 240);
         this.telemetry.track2('compaction_failed', {
           source: 'manual', tokens_before: tokensBefore,
           duration_ms: Date.now() - startedAt, round: 1, retry_count: retryCount,
-          thinking_effort: model.thinkingLevel, error_type: error instanceof Error ? error.name : 'Unknown', strategy: 'summarize',
+          thinking_effort: model.thinkingLevel, error_type: error instanceof Error ? error.name : 'Unknown',
+          ...(errorMessage === undefined ? {} : { error_message: errorMessage }),
+          strategy: 'summarize',
         });
       }
       throw error;
@@ -1618,16 +1622,19 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
         return active.committedResult;
       }
       if (error instanceof CompactionPersistError || active.persistBlocked) {
+        const errorMessage = extractRedactedErrorSummary(extractErrorSummarySource(error) ?? '', 240);
         const properties: CompactionFailedEvent = {
           turn_id: active.originTurnId, source: data.source, tokens_before: tokensBefore,
           duration_ms: Date.now() - startedAt, round: 1, retry_count: retryCount,
           thinking_effort: thinkingEffort, error_type: 'CompactionPersistError',
+          error_message: errorMessage,
           trace_id: active.traceId, strategy: attemptedStrategy, reason_codes: failureReasons,
         };
         this.telemetry.track2('compaction_failed', properties);
         throw error;
       }
       if (isAbortError(error)) throw error;
+      const errorMessage = extractRedactedErrorSummary(extractErrorSummarySource(error) ?? '', 240);
       const properties: CompactionFailedEvent = {
         turn_id: active.originTurnId,
         source: data.source,
@@ -1637,6 +1644,7 @@ export class AgentFullCompactionService extends Service implements IAgentFullCom
         retry_count: retryCount,
         thinking_effort: thinkingEffort,
         error_type: error instanceof Error ? error.name : 'Unknown',
+        error_message: errorMessage,
         trace_id: findAPIStatusError(error)?.traceId ?? active.traceId,
         strategy: attemptedStrategy,
         reason_codes: failureReasons,

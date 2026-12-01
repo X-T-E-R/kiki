@@ -40,6 +40,7 @@ import {
   parseToolCallArguments,
 } from '#/tool/tool-args-parse';
 import { IConfigService } from '#/app/config/config';
+import { extractRedactedErrorSummary } from '#/app/telemetry/errorTelemetrySanitize';
 import { AgentErrorEvent } from '#/agent/mcp/mcpEvents';
 import { type FinishReason } from '#/kosong/contract/provider';
 import {
@@ -971,6 +972,7 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
           if (result !== undefined) {
             const error = result.type === 'failed'
               ? { ...toKimiErrorPayload(result.error), message: toErrorDisplayMessage(result.error) } : undefined;
+            const errorMessage = error === undefined ? undefined : extractRedactedErrorSummary(error.message, 240);
             const interruptReason =
               result.type === 'completed' ? undefined : interruptReasonFor(result);
             const durationMs = Date.now() - startedAt;
@@ -985,11 +987,16 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
                 provider_type,
                 protocol,
                 thinking_effort: thinkingEffort,
+                error_type: error?.code,
+                error_message: errorMessage,
                 trace_id: traceId,
               };
               turnTelemetry.track2('turn_interrupted', interrupted);
             }
           }
+          const endedError = this.finalization?.event.error;
+          const endedErrorMessage =
+            endedError === undefined ? undefined : extractRedactedErrorSummary(endedError.message, 240);
           const ended: TurnEndedTelemetryEvent = {
             turn_id: turn.id,
             reason: result?.type ?? 'failed',
@@ -998,6 +1005,8 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
             provider_type,
             protocol,
             thinking_effort: thinkingEffort,
+            error_type: endedError?.code,
+            error_message: endedErrorMessage,
             trace_id: traceId,
           };
           turnTelemetry.track2('turn_ended', ended);
