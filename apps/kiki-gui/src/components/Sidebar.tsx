@@ -2814,7 +2814,7 @@ export function Sidebar({
   // once the query is gone.
   const { directory: personaDirectory } = usePersonaDirectory({ sessions: personaSessions ?? sessions, seen });
   const matchingPersonas = useMemo(() => {
-    if (!search.active) return [];
+    if (!search.active || search.scopeBlocked) return [];
     const term = search.parsed.text.trim().toLowerCase();
     if (term === '') return [];
     return personaDirectory.filter((item) =>
@@ -2823,7 +2823,7 @@ export function Sidebar({
         || item.id.toLowerCase().includes(term)
         || (item.title?.toLowerCase().includes(term) ?? false)),
     );
-  }, [personaDirectory, search.active, search.parsed.text]);
+  }, [personaDirectory, search.active, search.scopeBlocked, search.parsed.text]);
 
   const results = useMemo(() => {
     const items: { key: string; open: () => void }[] = [];
@@ -6419,7 +6419,7 @@ function SearchResults({
     if (index >= 0) virtualizer.scrollToIndex(index, { align: 'auto' });
   }, [resultsWindowed, activeKey, flatResults, virtualizer]);
 
-  const messagesFooter = (
+  const messagesFooter = search.scopeBlocked ? null : (
     <>
       {!isSearchable(parsed.text) && parsed.text.trim() !== '' ? (
         <p className="px-2 pt-2 text-[12px] text-ink-faint">{t('sidebar.results.typeMore')}</p>
@@ -6694,7 +6694,11 @@ function SearchResults({
         </>
       )}
 
-      {nothingLocal && (contentSettledEmpty || !isSearchable(parsed.text)) && search.contentInitialError === null && !search.contentPending ? (
+      {search.scopeBlocked ? (
+        <p role="status" data-search-scope-blocked className="px-2 pt-3 text-[12.5px] text-ink-soft">
+          {t('sidebar.searchWorkspaceConflict')}
+        </p>
+      ) : nothingLocal && (contentSettledEmpty || !isSearchable(parsed.text)) && search.contentInitialError === null && !search.contentPending ? (
         <p data-search-empty className="px-2 pt-3 text-[12.5px] text-ink-faint">
           {t('sidebar.results.none', { query: search.parsed.text.trim() || searchQueryDisplay(search) })}
         </p>

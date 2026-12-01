@@ -54,6 +54,8 @@ Changing **Include tool output** updates matches and counts without mixing pages
 
 The sidebar and quick switcher distinguish a failed or unavailable content search from no matches. Use **Retry** when offered; local title matches and your query stay in place.
 
+When the workspace named by `in:` in your query is outside the workspaces selected in the sidebar filters, search says so instead of showing an empty result; adjust the filter or the query to continue.
+
 ## Starting and resuming sessions
 
 On the **New session** page in the desktop app or browser you can pick an existing workspace, type an absolute project directory, or choose **Automatically create a workspace** (the default when nothing is registered yet). With the automatic option, your first send creates a directory under `$KIKI_HOME/workspaces/` (default: `~/.kiki/workspaces/`), registers it, and opens the session there. If you picked a workspace explicitly and it was deleted since, it stays invalid until you choose another one or switch to automatic — Kiki will not quietly open a different workspace. [Data locations](../configuration/data-locations.md#directory-layout) has the layout and what cleanup touches.

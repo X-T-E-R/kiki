@@ -253,6 +253,7 @@ export const sidebarEn = {
   'sidebar.searchLoadMore': 'Load more results',
   'sidebar.searchOpen': 'Search',
   'sidebar.searchPlaceholder': 'Search sessions…',
+  'sidebar.searchWorkspaceConflict': 'The workspace in your query is outside the current filters.',
   'sidebar.searching': 'Searching…',
   'sidebar.sessionActionsFor': 'Session actions for {title}',
   'sidebar.settings': 'Settings',

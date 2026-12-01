@@ -59,6 +59,8 @@ export interface SessionSearchState {
   readonly parsed: ParsedSearchQuery;
   /** Raw input is non-empty (the results surface replaces the list). */
   readonly active: boolean;
+  /** The resolved `in:` workspace is outside the current workspace filter. */
+  readonly scopeBlocked: boolean;
   readonly local: {
     readonly workspaces: readonly LocalWorkspaceMatch[];
     readonly sessions: readonly LocalSessionMatch<LocalSession>[];
@@ -107,9 +109,12 @@ export function useSessionSearch(input: {
     [parsed.workspaceTerm, input.workspaces],
   );
   const scope = useMemo(
-    () => (inWorkspace !== undefined ? [inWorkspace.id] : [...(input.workspaceScope ?? [])]),
+    () => inWorkspace !== undefined ? [inWorkspace.id] : [...new Set(input.workspaceScope ?? [])].sort(),
     [inWorkspace, input.workspaceScope],
   );
+  const workspaceScope = input.workspaceScope;
+  const scopeBlocked = inWorkspace !== undefined && workspaceScope !== undefined && workspaceScope.length > 0
+    && !workspaceScope.includes(inWorkspace.id);
   const scopeKey = scope.join(',');
 
   const resolveTitle = useThreadTitleResolver(input.sessions.map((session) =>
@@ -131,7 +136,7 @@ export function useSessionSearch(input: {
     [input.sessions, input.untitled, resolveTitle],
   );
   const local = useMemo(() => {
-    const scoped = scope.length === 0
+    const scoped = scopeBlocked ? [] : scope.length === 0
       ? localSessions
       : localSessions.filter((session) => scope.includes(session.workspace_id));
     return searchLocal({
@@ -139,7 +144,7 @@ export function useSessionSearch(input: {
       sessions: scoped,
       workspaces: parsed.workspaceTerm === undefined ? input.workspaces : [],
     });
-  }, [localSessions, input.workspaces, parsed.text, parsed.workspaceTerm, scope]);
+  }, [localSessions, input.workspaces, parsed.text, parsed.workspaceTerm, scope, scopeBlocked]);
 
   // Debounced content layer: the text AND its scope settle together.
   const [debounced, setDebounced] = useState({ text: '', role: undefined as ParsedSearchQuery['role'], scopeKey: '' });
@@ -149,7 +154,7 @@ export function useSessionSearch(input: {
     }, CONTENT_SEARCH_DEBOUNCE_MS);
     return () => { clearTimeout(timer); };
   }, [parsed.text, parsed.role, scopeKey]);
-  const contentActive = isSearchable(debounced.text);
+  const contentActive = !scopeBlocked && isSearchable(debounced.text);
   const debouncedScope = debounced.scopeKey === '' ? [] : debounced.scopeKey.split(',');
 
   const includeToolOutput = input.includeToolOutput === true;
@@ -196,16 +201,17 @@ export function useSessionSearch(input: {
   return {
     parsed,
     active: input.text.trim() !== '',
+    scopeBlocked,
     local,
     contentActive,
     contentQuery: debounced.text,
     hits: contentActive ? hits : [],
-    contentPending: typedContent && (waitingDebounce || (contentActive && query.isPending)),
-    contentInitialError: query.isError && query.data === undefined ? (query.error) : null,
-    contentAppendError: query.isFetchNextPageError,
-    building,
-    unavailable,
-    incomplete,
+    contentPending: !scopeBlocked && typedContent && (waitingDebounce || (contentActive && query.isPending)),
+    contentInitialError: !scopeBlocked && query.isError && query.data === undefined ? (query.error) : null,
+    contentAppendError: !scopeBlocked && query.isFetchNextPageError,
+    building: scopeBlocked ? undefined : building,
+    unavailable: scopeBlocked ? undefined : unavailable,
+    incomplete: !scopeBlocked && incomplete,
     hasNextPage: contentActive && query.hasNextPage,
     isFetchingNextPage: query.isFetchingNextPage,
     isFetching: query.isFetching,

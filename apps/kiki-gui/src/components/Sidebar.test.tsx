@@ -572,6 +572,29 @@ describe('Sidebar thread-link titles', () => {
 });
 
 describe('Sidebar global search pagination', () => {
+  it('explains a workspace conflict for a full query without running content search', async () => {
+    const { container } = await mount({
+      filters: { status: [], workspaces: ['ws_b'], archived: 'hide' },
+      workspaceOptions: [{ id: 'ws_a', name: 'Alpha', root: '/a', created_at: '', last_opened_at: '', pinned: false }],
+    });
+    await typeQuery(container, 'in:Alpha needle');
+    await waitForText(container, 'The workspace in your query is outside the current filters.');
+    expect(searchMessages).not.toHaveBeenCalled();
+  });
+
+  it('searches the named workspace once it is inside the current filters', async () => {
+    searchMessages.mockResolvedValue(page([], false));
+    const { container } = await mount({
+      filters: { status: [], workspaces: ['ws_a', 'ws_b'], archived: 'hide' },
+      workspaceOptions: [{ id: 'ws_a', name: 'Alpha', root: '/a', created_at: '', last_opened_at: '', pinned: false }],
+    });
+    await typeQuery(container, 'in:Alpha needle');
+    await waitForText(container, 'Nothing matches');
+    expect(searchMessages).toHaveBeenCalledTimes(1);
+    expect(searchMessages.mock.calls[0]![0]).toMatchObject({ query: 'needle', workspace_id: 'ws_a' });
+    expect(container.querySelector('[data-search-scope-blocked]')).toBeNull();
+  });
+
   it('keeps the tool-output toggle out of the sidebar search and uses the default text search', async () => {
     searchMessages.mockImplementation(async (body: { include_tool_output?: boolean; page_token?: string }) =>
       body.page_token === 'body-next' ? page([A2], false) : page([A1], true, 'body-next'));
