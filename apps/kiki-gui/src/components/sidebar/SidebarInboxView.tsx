@@ -4,9 +4,8 @@
  * Layout:
  *   - Top: unheaded FLIP-animated active stream (`needsYou` oldest-first →
  *     `failed`/`cancelled` newest-first → `done`/woken newest-first).
- *   - Empty active stream: generous calm whitespace with a single hairline
- *     check mark + `全部清空` / `All clear`.
- *   - Bottom (`mt-auto`): collapsible `工作中 [N]`, `稍后 [N]`, and subdued
+ *   - Empty active stream: compact `全部清空` / `All clear` mark.
+ *   - Directly below the stream (no bottom pinning): collapsible `工作中 [N]`, `稍后 [N]`, and subdued
  *     `已归档` drawers (rendered only when populated).
  *   - Scoped keyboard triage (`↑`/`↓`/`Enter`/`e`/`a`/`u`/`Esc`) when active,
  *     not inert, outside editable elements, and with no overlay open.
@@ -212,7 +211,7 @@ export function SidebarInboxView({
       ) : (
         <div
           data-inbox-all-clear
-          className="flex flex-1 flex-col items-center justify-center gap-2.5 px-4 py-12 text-center"
+          className="flex flex-col items-center justify-center gap-2 px-4 py-6 text-center"
         >
           <span
             aria-hidden
@@ -227,7 +226,7 @@ export function SidebarInboxView({
       {hasDrawers ? (
         <div
           data-inbox-drawers
-          className="mt-auto flex flex-col gap-1 border-t border-hairline/60 pt-2.5"
+          className="mt-2 flex flex-col gap-1 border-t border-hairline/60 pt-2.5"
         >
           {inbox.working.length > 0 ? (
             <div data-inbox-drawer="working">

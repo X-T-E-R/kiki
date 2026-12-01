@@ -11,6 +11,19 @@ const actEnvironment = globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONM
 beforeAll(() => { actEnvironment.IS_REACT_ACT_ENVIRONMENT = true; });
 afterAll(() => { actEnvironment.IS_REACT_ACT_ENVIRONMENT = false; });
 
+it('shows a short sidebar timestamp with the complete relative time in the tooltip', async () => {
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  try {
+    const fiveMinutesAgo = new Date(Date.now() - 5 * 60_000 - 15_000).toISOString();
+    await act(async () => { root.render(<I18nProvider><RelativeTime at={fiveMinutesAgo} compact /></I18nProvider>); });
+    expect(container.textContent).toBe('5m');
+    expect(container.querySelector('span')?.title).toBe('5m ago');
+  } finally {
+    await act(async () => { root.unmount(); });
+  }
+});
+
 it('subscribes old sidebar-style rows only to the minute clock, retaining seconds for recent rows', async () => {
   const intervals = vi.spyOn(globalThis, 'setInterval');
   const container = document.createElement('div');

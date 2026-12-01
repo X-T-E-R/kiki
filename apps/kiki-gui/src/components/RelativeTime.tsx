@@ -89,7 +89,11 @@ export function useElapsedSince(anchor: number | undefined): number | undefined 
  * at the value computed on first render. Timestamps older than a week render a
  * fixed calendar date and need no timer subscription.
  */
-export function RelativeTime({ at, className }: { readonly at: string; readonly className?: string }) {
+export function RelativeTime({ at, className, compact = false }: {
+  readonly at: string;
+  readonly className?: string;
+  readonly compact?: boolean;
+}) {
   const { time } = useI18n();
   const ageMs = Date.now() - Date.parse(at);
   const recent = ageMs < 60_000;
@@ -99,5 +103,6 @@ export function RelativeTime({ at, className }: { readonly at: string; readonly 
     staticDate ? idleSnapshot : recent ? secondsSnapshot : minutesSnapshot,
     staticDate ? idleSnapshot : recent ? secondsSnapshot : minutesSnapshot,
   );
-  return <span className={className}>{time.relativeTime(at)}</span>;
+  const full = time.relativeTime(at);
+  return <span className={className} title={compact ? full : undefined}>{compact ? time.relativeTimeCompact(at) : full}</span>;
 }

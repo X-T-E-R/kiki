@@ -822,6 +822,52 @@ body[data-pane-resizing='true'] [data-terminal-panel] {
   overscroll-behavior-y: contain;
 }
 
+[data-session-list],
+[data-search-results] {
+  scrollbar-gutter: stable;
+}
+
+[data-sidebar-compact-row] {
+  --sidebar-row-end-cover: 58px;
+}
+
+[data-sidebar-compact-row='single'] {
+  --sidebar-row-end-cover: 30px;
+}
+
+[data-sidebar-row-actions] {
+  opacity: 0;
+  pointer-events: none;
+}
+
+[data-sidebar-compact-row]:is(:hover, :focus-within, [data-sidebar-actions-open]) > [data-sidebar-row-actions],
+html[data-input='touch'] [data-sidebar-row-actions] {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+html[data-input='touch'] [data-sidebar-compact-row] {
+  --sidebar-row-end-cover: 42px;
+}
+
+[data-inbox-row][data-sidebar-compact-row] {
+  --sidebar-row-end-cover: calc(var(--sidebar-row-action-count, 1) * 28px + 4px);
+}
+
+html[data-input='touch'] [data-inbox-row][data-sidebar-compact-row] {
+  --sidebar-row-end-cover: calc(var(--sidebar-row-action-count, 1) * 40px + 4px);
+}
+
+[data-sidebar-compact-row]:is(:hover, :focus-within, [data-sidebar-actions-open]) .sidebar-row-title,
+html[data-input='touch'] [data-sidebar-compact-row] .sidebar-row-title {
+  mask-image: linear-gradient(to left, transparent var(--sidebar-row-end-cover), black calc(var(--sidebar-row-end-cover) + 10px));
+}
+
+[data-sidebar-compact-row]:is(:hover, :focus-within, [data-sidebar-actions-open]) .sidebar-row-time,
+html[data-input='touch'] [data-sidebar-compact-row] .sidebar-row-time {
+  visibility: hidden;
+}
+
 @media (max-width: 767px) {
   .app-sidebar {
     position: fixed;
