@@ -253,6 +253,7 @@ export const sidebarZh = {
   'sidebar.searchLoadMore': '加载更多结果',
   'sidebar.searchOpen': '搜索',
   'sidebar.searchPlaceholder': '搜索会话…',
+  'sidebar.searchWorkspaceConflict': '查询指定的工作区不在当前筛选范围内。',
   'sidebar.searching': '正在搜索…',
   'sidebar.sessionActionsFor': '会话操作：{title}',
   'sidebar.settings': '设置',
