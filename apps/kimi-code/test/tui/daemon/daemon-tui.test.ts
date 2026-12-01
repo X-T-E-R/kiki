@@ -3429,6 +3429,51 @@ describe('DaemonTUI commands', () => {
     expect(controller.resync).toHaveBeenCalledTimes(2);
   });
 
+  it('resyncs past an interaction the session already dropped', async () => {
+    const { internal, controller } = driver();
+    const approval = {
+      kind: 'approval',
+      id: 'approval-gone',
+      request: {
+        approval_id: 'approval-gone',
+        session_id: 'session-1',
+        tool_call_id: 'tool-1',
+        tool_name: 'Bash',
+        action: 'run command',
+        tool_input_display: { kind: 'generic' },
+        created_at: '2026-01-01T00:00:00.000Z',
+        expires_at: '2026-01-01T00:01:00.000Z',
+      },
+      resolution: undefined,
+    };
+    const question = {
+      kind: 'question',
+      id: 'question-gone',
+      request: {
+        question_id: 'question-gone',
+        session_id: 'session-1',
+        questions: [
+          { id: 'q1', question: 'Choose?', options: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }] },
+        ],
+        created_at: '2026-01-01T00:00:00.000Z',
+      },
+      outcome: undefined,
+    };
+    // A turn that ended already cancelled these requests; answering now answers "not found".
+    internal.client.resolveApproval.mockRejectedValueOnce(
+      new ApiError({ code: API_CODES.APPROVAL_NOT_FOUND, msg: 'approval not found', data: null }),
+    );
+    internal.client.resolveQuestion.mockRejectedValueOnce(
+      new ApiError({ code: API_CODES.QUESTION_NOT_FOUND, msg: 'question not found', data: null }),
+    );
+
+    await expect(internal.respondApproval(approval, { response: 'approved' })).resolves.toBeUndefined();
+    await expect(internal.respondQuestion(question, { answers: ['A'], method: 'enter' })).resolves.toBeUndefined();
+
+    expect(internal.showStatus).not.toHaveBeenCalled();
+    expect(controller.resync).toHaveBeenCalledTimes(2);
+  });
+
   describe('TUI activity and status presentation (TUI01/02 & AF1/AF2/AF3/AF4)', () => {
     it('clears activityContainer when transitioning from busy to idle without leaving a completed tag', () => {
       const { tui, internal, controllerState } = driver();
