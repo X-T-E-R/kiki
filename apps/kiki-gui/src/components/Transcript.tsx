@@ -50,6 +50,7 @@ import {
   EMPTY_STRING_ARRAY,
   EMPTY_STRING_SET,
   EMPTY_CUT_STEPS,
+  EMPTY_TRANSCRIPT_ITEM_KEY,
   TranscriptEditingProvider,
   USER_MESSAGE_DETAILS_ROOTS,
   USER_MESSAGE_ROOTS,
@@ -153,7 +154,6 @@ import {
   type LocateOutcome,
   type TimelineTarget,
 } from '../lib/timelineLocate';
-import { registerNavHistoryReset } from '../lib/navHistory';
 import { timelineSnapshotKey, type TimelineReadingSnapshot } from '../lib/navViewState';
 import { restoreTimelineReading, type TimelineReadingAdapter } from '../lib/timelineReading';
 import { useNavSnapshotAdapter } from '../lib/useNavSnapshot';
@@ -177,15 +177,31 @@ import {
 } from './timeline/transcriptAnnotationStore';
 import { QuoteChip } from './ContextChips';
 import { ModelDisplayProvider, useResolvedModelDisplay } from './timeline/ModelDisplayContext';
+import { useOptionalConnection } from '../state/connection';
 import {
   TRANSCRIPT_END_THRESHOLD,
-  TRANSCRIPT_ESTIMATED_ROW_HEIGHT,
   TRANSCRIPT_ROW_GAP,
   TRANSCRIPT_TAIL_GAP,
+  captureMeasuredItemSizes,
+  estimateTranscriptRowHeight,
   measureTranscriptRow,
   observeRowMutations,
   reconcileMountedRows,
 } from './transcriptVirtualizer';
+import {
+  DEFAULT_TRANSCRIPT_VIEWPORT_WIDTH,
+} from './timeline/rowHeightEstimate';
+import {
+  TRANSCRIPT_CACHE_WIDTH_TOLERANCE_PX,
+  buildInitialMeasurementsCache,
+  getTranscriptSessionCache,
+  invalidateTranscriptSessionMeasurements,
+  isTranscriptMeasurementCacheValid,
+  peekTranscriptSessionCache,
+  setTranscriptSessionCache,
+  transcriptSessionCacheKey,
+  type TranscriptSessionCacheEntry,
+} from './timeline/transcriptSessionCache';
 import { useTimelineFollow, type TimelineScrollOps } from './timeline/useTimelineFollow';
 import { useOlderHistoryPagination } from './timeline/useOlderHistoryPagination';
 import { useInteractionPlacement } from './interactionPlacementContext';
@@ -1445,10 +1461,7 @@ interface TurnLocateHint {
   readonly query?: string;
 }
 const turnLocateHints = new Map<string, TurnLocateHint>();
-const lastReadingSnapshotByScope = new Map<string, TimelineReadingSnapshot>();
-registerNavHistoryReset(() => {
-  lastReadingSnapshotByScope.clear();
-});
+const EXCLUDED_SESSION_CACHE_ROW_KEYS: ReadonlySet<string> = new Set([EMPTY_TRANSCRIPT_ITEM_KEY]);
 
 /**
  * Attach optional `step` / `q` precision to a `?turn=` deep-link jump without
@@ -3333,45 +3346,7 @@ function TranscriptAnnotationPopover({
   );
 }
 
-export const Transcript = memo(function Transcript({
-  state,
-  agentId = 'main',
-  onLoadOlder,
-  onResolveApproval,
-  onAnswerQuestion,
-  onDismissQuestion,
-  onCancelQueued,
-  onRetryPending,
-  onRetryLoad,
-  readOnly = false,
-  forest,
-  onOpenAgent,
-  rowActions,
-  offshootsByBlockId,
-  onOpenForkSession,
-  onOpenBranchAgent,
-  visible = true,
-  connected,
-  view = 'process',
-  draftAnnotations,
-  draftAnnotationStore,
-  onSaveDraftAnnotation,
-  onRemoveDraftAnnotation,
-  showQueuedPrompts = false,
-  onContinueFailedTurn,
-  onRetryFailedTurn,
-  onRetryCompaction,
-  interruptedWork,
-  onRecoverInterruption,
-  recoveringInterruption = false,
-  suppressQueueOnlyRecovery = false,
-  modelCatalog,
-  modelCatalogScope,
-  externalExecutor = false,
-  onOpenModelPicker,
-  onOpenProviderSettings,
-  onCompactContext,
-}: {
+export interface TranscriptProps {
   state: SessionViewState;
   agentId?: string;
   /**
@@ -3383,8 +3358,9 @@ export const Transcript = memo(function Transcript({
   view?: TimelineView;
   /**
    * False while the timeline sits in a hidden tab or collapsed panel: its
-   * viewport anchor is frozen, and showing it again restores the reader's
-   * place (or the latest message) instead of whatever the hidden box kept.
+   * presentation snapshot and viewport anchor are frozen (zero streaming
+   * projection/Markdown/virtualizer work while hidden), and showing it again
+   * immediately flushes to live state and restores the reader's place.
    */
   visible?: boolean;
   /**
@@ -3440,9 +3416,116 @@ export const Transcript = memo(function Transcript({
   onOpenModelPicker?: () => void;
   onOpenProviderSettings?: () => void;
   onCompactContext?: () => void;
-}) {
+}
+
+/**
+ * Paseo-style hidden-tab stream pause comparator: while a transcript stays
+ * hidden (`visible === false`) for the same `(sessionId, agentId, view)`, skip
+ * all intermediate streaming re-renders (`0` row projections, `0` Markdown
+ * parses, `0` virtualizer updates). When `visible` is `true` (default), uses
+ * standard shallow prop equality with zero extra renders or latency.
+ */
+function areTranscriptOuterPropsEqual(prev: TranscriptProps, next: TranscriptProps): boolean {
+  if (
+    prev.visible === false &&
+    next.visible === false &&
+    prev.state.sessionId === next.state.sessionId &&
+    (prev.agentId ?? 'main') === (next.agentId ?? 'main') &&
+    (prev.view ?? 'process') === (next.view ?? 'process')
+  ) {
+    return true;
+  }
+  const prevKeys = Object.keys(prev) as (keyof TranscriptProps)[];
+  const nextKeys = Object.keys(next) as (keyof TranscriptProps)[];
+  if (prevKeys.length !== nextKeys.length) return false;
+  for (const key of prevKeys) {
+    if (!Object.is(prev[key], next[key])) return false;
+  }
+  return true;
+}
+
+export const Transcript = memo(function Transcript(props: TranscriptProps) {
+  const visible = props.visible ?? true;
+  const identityKey = `${props.state.sessionId}\0${props.agentId ?? 'main'}\0${props.view ?? 'process'}`;
+  const frozenRef = useRef<{
+    readonly key: string;
+    readonly state: SessionViewState;
+    readonly forest: AgentForest | undefined;
+  } | null>(null);
+  let presentedState = props.state;
+  let presentedForest = props.forest;
+  if (visible) {
+    frozenRef.current = { key: identityKey, state: props.state, forest: props.forest };
+  } else if (frozenRef.current !== null && frozenRef.current.key === identityKey) {
+    presentedState = frozenRef.current.state;
+    presentedForest = frozenRef.current.forest;
+  } else {
+    frozenRef.current = { key: identityKey, state: props.state, forest: props.forest };
+  }
+  return (
+    <TranscriptBody
+      {...props}
+      state={presentedState}
+      forest={presentedForest}
+      visible={visible}
+    />
+  );
+}, areTranscriptOuterPropsEqual);
+
+const TranscriptBody = memo(function TranscriptBody({
+  state,
+  agentId = 'main',
+  onLoadOlder,
+  onResolveApproval,
+  onAnswerQuestion,
+  onDismissQuestion,
+  onCancelQueued,
+  onRetryPending,
+  onRetryLoad,
+  readOnly = false,
+  forest,
+  onOpenAgent,
+  rowActions,
+  offshootsByBlockId,
+  onOpenForkSession,
+  onOpenBranchAgent,
+  visible = true,
+  connected,
+  view = 'process',
+  draftAnnotations,
+  draftAnnotationStore,
+  onSaveDraftAnnotation,
+  onRemoveDraftAnnotation,
+  showQueuedPrompts = false,
+  onContinueFailedTurn,
+  onRetryFailedTurn,
+  onRetryCompaction,
+  interruptedWork,
+  onRecoverInterruption,
+  recoveringInterruption = false,
+  suppressQueueOnlyRecovery = false,
+  modelCatalog,
+  modelCatalogScope,
+  externalExecutor = false,
+  onOpenModelPicker,
+  onOpenProviderSettings,
+  onCompactContext,
+}: TranscriptProps) {
   const { t } = useI18n();
   const controller = useTranscriptController();
+  const connection = useOptionalConnection();
+  const sessionCacheKey = state.sessionId === ''
+    ? null
+    : transcriptSessionCacheKey(connection?.scopeId, state.sessionId, agentId, view);
+  const sessionCacheKeyRef = useRef(sessionCacheKey);
+  sessionCacheKeyRef.current = sessionCacheKey;
+  const [initialCacheHydration] = useState<{
+    readonly key: string | null;
+    readonly entry: TranscriptSessionCacheEntry | undefined;
+  }>(() => ({
+    key: sessionCacheKey,
+    entry: sessionCacheKey === null ? undefined : getTranscriptSessionCache(sessionCacheKey),
+  }));
   const stateRef = useRef(state);
   stateRef.current = state;
   const readSeekStructure = useCallback(async (signal: AbortSignal): Promise<boolean | undefined> => {
@@ -3608,7 +3691,81 @@ export const Transcript = memo(function Transcript({
   } = desktopSettings;
   const quietSettledErrors = timelineSettledErrors === 'quiet';
   const crossThreadBubble = timelineCrossThread === 'bubble';
-  const [openFolds, setOpenFolds] = useState<ReadonlySet<string>>(() => new Set());
+  const [openFolds, setOpenFolds] = useState<ReadonlySet<string>>(
+    () => new Set(initialCacheHydration.entry?.openFolds ?? []),
+  );
+  const [cardForms, setCardForms] = useState<ReadonlyMap<string, SubagentCardForm>>(
+    () => new Map(initialCacheHydration.entry?.cardForms ?? []),
+  );
+  // While `!loaded`, `state.transcriptResetVersion` is still the initial pre-load
+  // placeholder (0) before the first snapshot/reset arrives. Seed cached heights
+  // optimistically when `!loaded`, then validate `transcriptResetVersion` and
+  // actual viewport width synchronously once `loaded === true` before first paint.
+  const initialMeasurementsValid =
+    initialCacheHydration.entry !== undefined &&
+    initialCacheHydration.entry.measurementsByKey.size > 0 &&
+    (!loaded || isTranscriptMeasurementCacheValid(
+      initialCacheHydration.entry,
+      undefined,
+      state.transcriptResetVersion,
+    ));
+  const [initialMeasurementsCache] = useState(() =>
+    initialMeasurementsValid
+      ? buildInitialMeasurementsCache(initialCacheHydration.entry?.measurementsByKey)
+      : [],
+  );
+  const activeCachedMeasurementsRef = useRef(
+    initialMeasurementsValid ? (initialCacheHydration.entry?.measurementsByKey ?? null) : null,
+  );
+  const seededCacheMetaRef = useRef(
+    initialMeasurementsValid && initialCacheHydration.key !== null && initialCacheHydration.entry !== undefined
+      ? {
+          key: initialCacheHydration.key,
+          viewportWidth: initialCacheHydration.entry.viewportWidth,
+          transcriptResetVersion: initialCacheHydration.entry.transcriptResetVersion,
+        }
+      : null,
+  );
+  const pendingCacheAnchorRef = useRef(
+    initialCacheHydration.entry !== undefined && !initialCacheHydration.entry.scrollAnchor.atEnd
+      ? initialCacheHydration.entry.scrollAnchor
+      : null,
+  );
+  const viewportWidthRef = useRef(
+    initialCacheHydration.entry !== undefined && initialCacheHydration.entry.viewportWidth > 0
+      ? initialCacheHydration.entry.viewportWidth
+      : DEFAULT_TRANSCRIPT_VIEWPORT_WIDTH,
+  );
+  const lastLaidOutViewportWidthRef = useRef(initialCacheHydration.entry?.viewportWidth ?? 0);
+  const lastLaidOutScrollTopRef = useRef(initialCacheHydration.entry?.scrollAnchor.scrollTop);
+  const inPlaceCacheSwapRef = useRef<{
+    readonly key: string | null;
+    readonly measurementsByKey: ReadonlyMap<string, number> | null;
+  } | null>(null);
+  const [hydratedCacheKey, setHydratedCacheKey] = useState(sessionCacheKey);
+  if (hydratedCacheKey !== sessionCacheKey) {
+    setHydratedCacheKey(sessionCacheKey);
+    const nextEntry = sessionCacheKey === null ? undefined : getTranscriptSessionCache(sessionCacheKey);
+    setOpenFolds(new Set(nextEntry?.openFolds ?? []));
+    setCardForms(new Map(nextEntry?.cardForms ?? []));
+    const knownWidth = lastLaidOutViewportWidthRef.current > 0 ? lastLaidOutViewportWidthRef.current : undefined;
+    const nextValid = isTranscriptMeasurementCacheValid(nextEntry, knownWidth, state.transcriptResetVersion);
+    activeCachedMeasurementsRef.current = nextValid ? (nextEntry?.measurementsByKey ?? null) : null;
+    seededCacheMetaRef.current =
+      nextValid && sessionCacheKey !== null && nextEntry !== undefined
+        ? {
+            key: sessionCacheKey,
+            viewportWidth: nextEntry.viewportWidth,
+            transcriptResetVersion: nextEntry.transcriptResetVersion,
+          }
+        : null;
+    pendingCacheAnchorRef.current =
+      nextEntry !== undefined && !nextEntry.scrollAnchor.atEnd ? nextEntry.scrollAnchor : null;
+    inPlaceCacheSwapRef.current = {
+      key: sessionCacheKey,
+      measurementsByKey: nextValid ? (nextEntry?.measurementsByKey ?? null) : null,
+    };
+  }
   const handleToggleFold = useCallback((foldId: string) => {
     setOpenFolds((previous) => {
       const next = new Set(previous);
@@ -3681,11 +3838,32 @@ export const Transcript = memo(function Transcript({
     setOpenFolds,
     onRetryCompaction,
   });
-  // Manual subagent card form overrides (G-4): once the user expands or
-  // collapses a card by hand the automatic active→full / terminal→compact
-  // rule no longer touches that agent's card. Keyed by subagentId so the
-  // choice survives block identity churn across publishes.
-  const [cardForms, setCardForms] = useState<ReadonlyMap<string, SubagentCardForm>>(new Map());
+  // Snapshot of the last committed render's cache metadata, updated strictly in
+  // `useLayoutEffect` so `useInsertionEffect` cleanup on unmount, hide, or
+  // in-place cache-key swap always persists the outgoing render's exact state.
+  const committedCacheStateRef = useRef<{
+    readonly key: string | null;
+    readonly loaded: boolean;
+    readonly loadError: string | undefined;
+    readonly readingRestoreFailed: string | null;
+    readonly resetVersion: number;
+    readonly openFolds: ReadonlySet<string>;
+    readonly cardForms: ReadonlyMap<string, SubagentCardForm>;
+    readonly virtualNodes: readonly TranscriptVirtualNode[];
+  }>({
+    key: sessionCacheKey,
+    loaded: false,
+    loadError: undefined,
+    readingRestoreFailed: null,
+    resetVersion: state.transcriptResetVersion,
+    openFolds: effectiveOpenFolds,
+    cardForms,
+    virtualNodes,
+  });
+  const effectiveOpenFoldsRef = useRef(effectiveOpenFolds);
+  effectiveOpenFoldsRef.current = effectiveOpenFolds;
+  const cardFormsRef = useRef(cardForms);
+  cardFormsRef.current = cardForms;
   // Nested agents settled at first sight fold for this view only; the store
   // lives as long as this Transcript (keyed per session and agent).
   const nestedFolds = useMemo(() => new NestedFoldStore(), [state.sessionId, agentId, visible]);
@@ -3790,6 +3968,10 @@ export const Transcript = memo(function Transcript({
   // turn index against them when a rare action asks for it.
   const virtualNodesRef = useRef(virtualNodes);
   virtualNodesRef.current = virtualNodes;
+  const virtualNodeKeysRef = useRef(virtualNodeKeys);
+  virtualNodeKeysRef.current = virtualNodeKeys;
+  const placementInTrayRef = useRef(placement.inTray);
+  placementInTrayRef.current = placement.inTray;
   const resolveFloorBlockLocation = useCallback(
     (blockId: string) => locateIndexFor(virtualNodesRef.current).blocks.get(blockId),
     [],
@@ -3863,11 +4045,21 @@ export const Transcript = memo(function Transcript({
   const seekRequestRef = useRef<AbortController | null>(null);
   const loadOlderRef = useRef(onLoadOlder);
   loadOlderRef.current = onLoadOlder;
-  const viewportAnchorRef = useRef<TranscriptViewportAnchor>({
-    atEnd: true,
-    key: undefined,
-    offset: 0,
-  });
+  const viewportAnchorRef = useRef<TranscriptViewportAnchor>(
+    pendingCacheAnchorRef.current !== null
+      ? {
+          atEnd: false,
+          key: pendingCacheAnchorRef.current.key,
+          offset: pendingCacheAnchorRef.current.offset,
+          memberId: pendingCacheAnchorRef.current.memberId,
+          turnId: pendingCacheAnchorRef.current.turnId,
+        }
+      : {
+          atEnd: true,
+          key: undefined,
+          offset: 0,
+        },
+  );
   const navViewportAnchorRef = useRef<TranscriptViewportAnchor | null>(null);
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
@@ -3950,7 +4142,27 @@ export const Transcript = memo(function Transcript({
   const tailPaddingEnd = TRANSCRIPT_END_GUTTER + (effectiveTailHeight > 0 ? effectiveTailHeight + TRANSCRIPT_TAIL_GAP : 0);
 
   const disclosureHoldRef = useRef<DisclosureHoldHandle | null>(null);
-  const handleViewportWidthResize = useCallback(() => {
+  const handleViewportWidthResize = useCallback((resize: { readonly nextWidth: number }) => {
+    if (resize.nextWidth > 0) {
+      viewportWidthRef.current = resize.nextWidth;
+      if (visibleRef.current) lastLaidOutViewportWidthRef.current = resize.nextWidth;
+      const seeded = seededCacheMetaRef.current;
+      if (
+        seeded !== null &&
+        seeded.viewportWidth > 0 &&
+        Math.abs(resize.nextWidth - seeded.viewportWidth) > TRANSCRIPT_CACHE_WIDTH_TOLERANCE_PX
+      ) {
+        activeCachedMeasurementsRef.current = null;
+        seededCacheMetaRef.current = null;
+        if (sessionCacheKeyRef.current !== null) {
+          invalidateTranscriptSessionMeasurements(
+            sessionCacheKeyRef.current,
+            resize.nextWidth,
+            resetVersionRef.current,
+          );
+        }
+      }
+    }
     const instance = virtualizerRef.current;
     if (instance === null) return;
     const scroll = scrollRef.current;
@@ -4006,8 +4218,16 @@ export const Transcript = memo(function Transcript({
     onViewportWidthResize: handleViewportWidthResize,
     onAnchorChanged: (instance, following) => {
       viewportAnchorRef.current = captureTranscriptAnchor(instance, false, virtualNodesRef.current, following);
-      if (scrollRef.current?.isConnected === true && instance.scrollElement === scrollRef.current) {
+      const el = scrollRef.current;
+      if (el !== null && el.isConnected && instance.scrollElement === el) {
         navViewportAnchorRef.current = captureTranscriptAnchor(instance, true, virtualNodesRef.current, following);
+        if (el.clientHeight > 0) {
+          lastLaidOutScrollTopRef.current = el.scrollTop;
+          if (el.clientWidth > 0) {
+            viewportWidthRef.current = el.clientWidth;
+            lastLaidOutViewportWidthRef.current = el.clientWidth;
+          }
+        }
       }
     },
   });
@@ -4105,11 +4325,42 @@ export const Transcript = memo(function Transcript({
   }
   prevVirtualNodesRef.current = virtualNodes;
 
+  const observeTimelineScrollRect = timelineFollow.observeScrollRect;
+  const observeScrollRect = useCallback(
+    (
+      instance: Virtualizer<HTMLDivElement, HTMLDivElement>,
+      cb: (rect: { width: number; height: number }) => void,
+    ) =>
+      observeTimelineScrollRect(instance, (rect) => {
+        if (rect.width > 0) {
+          viewportWidthRef.current = rect.width;
+          if (visibleRef.current) lastLaidOutViewportWidthRef.current = rect.width;
+        }
+        cb(rect);
+      }),
+    [observeTimelineScrollRect],
+  );
+  const estimateRowSize = useCallback((index: number): number => {
+    const key = virtualNodeKeysRef.current[index];
+    if (key !== undefined) {
+      const cachedHeight = activeCachedMeasurementsRef.current?.get(key);
+      if (cachedHeight !== undefined && cachedHeight > 0) {
+        return cachedHeight;
+      }
+    }
+    return estimateTranscriptRowHeight(
+      virtualNodesRef.current[index],
+      viewportWidthRef.current,
+      { inTray: placementInTrayRef.current },
+    );
+  }, []);
+
   const virtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>({
     count: virtualNodes.length,
     getScrollElement: () => scrollRef.current,
-    observeElementRect: timelineFollow.observeScrollRect,
-    estimateSize: () => TRANSCRIPT_ESTIMATED_ROW_HEIGHT,
+    observeElementRect: observeScrollRect,
+    estimateSize: estimateRowSize,
+    initialMeasurementsCache,
     measureElement: measureTranscriptRow,
     getItemKey: (index) => virtualNodeKeys[index] ?? virtualNodeKey(virtualNodes[index]),
     scrollEndThreshold: TRANSCRIPT_END_THRESHOLD,
@@ -4128,6 +4379,14 @@ export const Transcript = memo(function Transcript({
   });
   // The instance field (not an option), installed before ResizeObserver delivery.
   virtualizerRef.current = virtualizer;
+  const flushVirtualRange = useCallback(() => {
+    const prevStart = virtualizer.range?.startIndex ?? null;
+    const prevEnd = virtualizer.range?.endIndex ?? null;
+    const next = virtualizer.calculateRange();
+    if ((next?.startIndex ?? null) !== prevStart || (next?.endIndex ?? null) !== prevEnd) {
+      virtualizer.options.onChange?.(virtualizer, false);
+    }
+  }, [virtualizer]);
   useEffect(() => {
     activeTranscriptMedia.updateVisibleRange(virtualizer.range);
   }, [activeTranscriptMedia.updateVisibleRange, virtualizer.range?.startIndex, virtualizer.range?.endIndex]);
@@ -4437,16 +4696,209 @@ export const Transcript = memo(function Transcript({
     return virtualNodesRef.current.length > 0 ? { index: 0, exactKey: false } : undefined;
   }, []);
 
+  // A saved row key may no longer be a row: a raw process row that was current
+  // when the reader left can be folded into a settled-turn history fold while
+  // the turn keeps streaming. The block still exists, so the anchor resolves
+  // through the existing locate index (and opens that fold) instead of reading
+  // as a deleted position.
+  const resolveAnchorRow = useCallback((
+    key: string,
+    fallback?: { readonly memberId?: string; readonly turnId?: string },
+  ): { index: number; foldId?: string; blockId?: string; exactKey: boolean } | undefined => {
+    const rowIndex = nodeIndexesRef.current.get(key);
+    if (rowIndex !== undefined) return { index: rowIndex, exactKey: true };
+    const { blocks, turns } = locateIndexFor(virtualNodesRef.current);
+    const hit = blocks.get(key);
+    if (hit !== undefined) return { ...hit, blockId: key, exactKey: true };
+    if (fallback?.memberId !== undefined && fallback.memberId !== key) {
+      const memberIndex = nodeIndexesRef.current.get(fallback.memberId);
+      if (memberIndex !== undefined) return { index: memberIndex, exactKey: false };
+      const memberHit = blocks.get(fallback.memberId);
+      if (memberHit !== undefined) return { ...memberHit, blockId: fallback.memberId, exactKey: false };
+    }
+    if (fallback?.turnId !== undefined) {
+      const turnIndex = turns.get(fallback.turnId);
+      if (turnIndex !== undefined) return { index: turnIndex, exactKey: false };
+    }
+    return undefined;
+  }, []);
+  const restoreReadingRef = useRef<((snapshot: TimelineReadingSnapshot, signal: AbortSignal) => Promise<void>) | null>(null);
+  const cachePagingRestoreAbortRef = useRef<AbortController | null>(null);
+
   useLayoutEffect(() => {
-    if (!loaded || loadError !== undefined || scrollElement === null || scrollRef.current === null) return;
+    if (!loaded || loadError !== undefined || !visible || scrollElement === null || scrollRef.current === null) return;
+    const scroll = scrollRef.current;
+    const actualWidth = scroll.clientWidth;
+    if (actualWidth > 0) {
+      viewportWidthRef.current = actualWidth;
+      lastLaidOutViewportWidthRef.current = actualWidth;
+    }
+
+    // Handle an in-place cache-key switch (e.g. Process <-> Message view toggle
+    // on the same mounted Transcript): clear outgoing view's measured sizes and
+    // re-seed any valid cached sizes for the incoming key.
+    const swap = inPlaceCacheSwapRef.current;
+    if (swap !== null && swap.key === sessionCacheKey) {
+      inPlaceCacheSwapRef.current = null;
+      virtualizer.measure();
+      if (swap.measurementsByKey !== null) {
+        for (const [key, size] of swap.measurementsByKey) {
+          virtualizer.itemSizeCache.set(key, size);
+        }
+      }
+      if (pendingProcessTarget.current === null) {
+        initialScrollDoneRef.current = false;
+      }
+    }
+
+    // Guard seeded cached measurements against width shifts (>8px) or transcript
+    // resets: invalidate cached heights ONLY while keeping openFolds & scrollAnchor.
+    const seeded = seededCacheMetaRef.current;
+    if (seeded !== null) {
+      const resetMismatch = seeded.transcriptResetVersion !== state.transcriptResetVersion;
+      const widthMismatch =
+        actualWidth > 0 &&
+        seeded.viewportWidth > 0 &&
+        Math.abs(actualWidth - seeded.viewportWidth) > TRANSCRIPT_CACHE_WIDTH_TOLERANCE_PX;
+      if (resetMismatch || widthMismatch) {
+        activeCachedMeasurementsRef.current = null;
+        seededCacheMetaRef.current = null;
+        if (sessionCacheKey !== null) {
+          invalidateTranscriptSessionMeasurements(
+            sessionCacheKey,
+            actualWidth > 0 ? actualWidth : undefined,
+            state.transcriptResetVersion,
+          );
+        }
+        virtualizer.measure();
+      }
+    }
+
     // A visit being restored owns the viewport: its saved anchor lands after
     // the folds are applied and the rows it needs are paged in, so the
     // initial landing must not claim the position first.
-    if (navRestorePendingRef.current) return;
+    if (navRestorePendingRef.current) {
+      pendingCacheAnchorRef.current = null;
+      return;
+    }
     if (!initialScrollDoneRef.current) {
       initialScrollDoneRef.current = true;
       measuredResetRef.current = state.transcriptResetVersion;
+      const cachedAnchor = pendingCacheAnchorRef.current;
+      pendingCacheAnchorRef.current = null;
+      if (cachedAnchor !== null && !cachedAnchor.atEnd) {
+        releaseFollow();
+        const fallback = { memberId: cachedAnchor.memberId, turnId: cachedAnchor.turnId };
+        const hit = cachedAnchor.key !== undefined ? resolveAnchorRow(cachedAnchor.key, fallback) : undefined;
+        if (hit !== undefined) {
+          if (hit.foldId !== undefined) {
+            const foldId = hit.foldId;
+            setOpenFolds((previous) => (previous.has(foldId) ? previous : new Set(previous).add(foldId)));
+          }
+          syncContentHeight(virtualizer);
+          const rowStart =
+            virtualizer.measurementsCache[hit.index]?.start ??
+            virtualizer.getOffsetForIndex(hit.index, 'start')?.[0];
+          const restoredOffset = hit.exactKey ? cachedAnchor.offset : 0;
+          if (rowStart !== undefined) {
+            const estimatedTarget = Math.max(0, rowStart + restoredOffset);
+            // `captureTranscriptAnchor` measures `offset` relative to the inner `[data-block-id]`
+            // element, which may carry negative `rowSpacing` margin (e.g. `-mt-4`) relative to
+            // the outer virtual row `start`. When cached heights are valid and the saved
+            // `scrollTop` agrees within that margin band, start directly on `scrollTop` for
+            // zero-jitter frame-0 placement; the rAF pass below verifies exact block geometry.
+            const frame0Target =
+              hit.exactKey &&
+              activeCachedMeasurementsRef.current !== undefined &&
+              cachedAnchor.scrollTop !== undefined &&
+              Math.abs(estimatedTarget - cachedAnchor.scrollTop) <= 32
+                ? Math.max(0, cachedAnchor.scrollTop)
+                : estimatedTarget;
+            scrollToOffset(frame0Target, { align: 'start' });
+          }
+          const targetNode = virtualNodesRef.current[hit.index];
+          const restoredAnchor: TranscriptViewportAnchor = {
+            atEnd: false,
+            key: hit.blockId ?? virtualNodeKey(targetNode),
+            offset: restoredOffset,
+            ...anchorIdentityForNode(targetNode),
+          };
+          viewportAnchorRef.current = restoredAnchor;
+          navViewportAnchorRef.current = restoredAnchor;
+          const restoreIntent = readingIntentRef.current;
+          if (typeof requestAnimationFrame === 'function') {
+            if (initialScrollFrameRef.current !== null) cancelAnimationFrame(initialScrollFrameRef.current);
+            const verifyCachedAnchor = () => {
+              initialScrollFrameRef.current = null;
+              if (
+                readingIntentRef.current !== restoreIntent ||
+                isFollowingBottom() ||
+                navRestorePendingRef.current ||
+                !visibleRef.current ||
+                scrollRef.current === null ||
+                !scrollRef.current.isConnected
+              ) {
+                return;
+              }
+              const currentHit = cachedAnchor.key !== undefined ? resolveAnchorRow(cachedAnchor.key, fallback) : undefined;
+              if (currentHit === undefined) return;
+              const liveScroll = scrollRef.current;
+              const row = liveScroll.querySelector<HTMLElement>(`[data-transcript-virtual-item][data-index="${currentHit.index}"]`);
+              if (row !== null) {
+                const targetBlockId = currentHit.blockId ?? (currentHit.exactKey ? cachedAnchor.key : undefined);
+                const block = targetBlockId === undefined
+                  ? undefined
+                  : [...row.querySelectorAll<HTMLElement>('[data-block-id]')]
+                      .find((candidate) => candidate.dataset['blockId'] === targetBlockId);
+                const el = block ?? row;
+                const expectedOffset = currentHit.exactKey ? cachedAnchor.offset : 0;
+                const delta = el.getBoundingClientRect().top - liveScroll.getBoundingClientRect().top + expectedOffset;
+                if (Math.abs(delta) >= 1) {
+                  scrollToOffset(Math.max(0, liveScroll.scrollTop + delta), { align: 'start' });
+                }
+              }
+              captureProseAnchor();
+            };
+            // Wait one full animation frame so the browser's post-rAF ResizeObserver
+            // step delivers initial row measurements and TanStack Virtual applies its
+            // own `applyScrollAdjustment` first, preventing double-compensation.
+            initialScrollFrameRef.current = requestAnimationFrame(() => {
+              initialScrollFrameRef.current = requestAnimationFrame(verifyCachedAnchor);
+            });
+          } else {
+            captureProseAnchor();
+          }
+          return;
+        }
+        if (cachedAnchor.key !== undefined && state.hasMoreHistory && restoreReadingRef.current !== null) {
+          cachePagingRestoreAbortRef.current?.abort();
+          const ac = new AbortController();
+          cachePagingRestoreAbortRef.current = ac;
+          void restoreReadingRef.current(
+            {
+              anchor: {
+                atEnd: false,
+                key: cachedAnchor.key,
+                offset: cachedAnchor.offset,
+                memberId: cachedAnchor.memberId,
+                turnId: cachedAnchor.turnId,
+              },
+              openFolds: [...effectiveOpenFoldsRef.current],
+              cardForms: Object.fromEntries(cardFormsRef.current),
+            },
+            ac.signal,
+          ).catch(() => undefined);
+          return;
+        }
+        if (cachedAnchor.scrollTop !== undefined) {
+          syncContentHeight(virtualizer);
+          scrollToOffset(Math.max(0, cachedAnchor.scrollTop), { align: 'start' });
+          viewportAnchorRef.current = captureTranscriptAnchor(virtualizer, false, virtualNodesRef.current, false);
+          return;
+        }
+      }
       landAtEnd();
+      flushVirtualRange();
       // One more landing after the first measured frame, unless something
       // moved the viewport off the end in between (a floor jump, a reader
       // scroll) — that intent wins over the initial placement.
@@ -4511,7 +4963,7 @@ export const Transcript = memo(function Transcript({
       }
       pendingResetRestoreRef.current = null;
     });
-  }, [loadError, loaded, scrollElement, resolveSurvivingAnchor, state.transcriptResetVersion, virtualNodes.length, virtualizer, landAtEnd, isFollowingBottom, initialScrollDoneRef, clearOlderIntent, releaseFollow, syncContentHeight, scrollToOffset]);
+  }, [loadError, loaded, visible, scrollElement, sessionCacheKey, state.hasMoreHistory, resolveAnchorRow, resolveSurvivingAnchor, state.transcriptResetVersion, virtualNodes.length, virtualizer, landAtEnd, flushVirtualRange, isFollowingBottom, initialScrollDoneRef, clearOlderIntent, releaseFollow, captureProseAnchor, syncContentHeight, scrollToOffset]);
 
   // ---- visibility: a hidden tab keeps its reader's place ----
   // While hidden the scroll box has no layout, so its scroll events report a
@@ -4527,7 +4979,19 @@ export const Transcript = memo(function Transcript({
     reconcileMountedRows(virtualizer);
     if (anchor.atEnd) {
       landAtEnd();
+      // Recompute the visible virtual range synchronously before first paint so
+      // revealing a hidden tab that grew while paused never flashes a 1-frame blank gap.
+      flushVirtualRange();
       viewportAnchorRef.current = { atEnd: true, key: undefined, offset: 0 };
+      if (typeof requestAnimationFrame === 'function') {
+        if (initialScrollFrameRef.current !== null) cancelAnimationFrame(initialScrollFrameRef.current);
+        initialScrollFrameRef.current = requestAnimationFrame(() => {
+          initialScrollFrameRef.current = null;
+          if (!visibleRef.current || !isFollowingBottom() || navRestorePendingRef.current) return;
+          landAtEnd();
+          viewportAnchorRef.current = { atEnd: true, key: undefined, offset: 0 };
+        });
+      }
     } else {
       releaseFollow();
       const survived = resolveSurvivingAnchor(anchor);
@@ -4536,6 +5000,7 @@ export const Transcript = memo(function Transcript({
         const offset = virtualizer.getOffsetForIndex(survived.index, 'start')?.[0] ?? 0;
         const targetOffset = Math.max(0, offset + (survived.exactKey ? anchor.offset : 0));
         scrollToOffset(targetOffset, { align: 'start' });
+        flushVirtualRange();
         const targetNode = virtualNodesRef.current[survived.index];
         viewportAnchorRef.current = {
           atEnd: false,
@@ -4546,7 +5011,7 @@ export const Transcript = memo(function Transcript({
       }
     }
     if (sessionIdForLocate !== undefined) timelineBecameVisible(sessionIdForLocate, agentId);
-  }, [visible, virtualizer, agentId, sessionIdForLocate, resolveSurvivingAnchor, landAtEnd, initialScrollDoneRef, releaseFollow, syncContentHeight, scrollToOffset]);
+  }, [visible, virtualizer, agentId, sessionIdForLocate, resolveSurvivingAnchor, landAtEnd, flushVirtualRange, isFollowingBottom, initialScrollDoneRef, releaseFollow, syncContentHeight, scrollToOffset]);
 
   // ---- unified locate entry (see lib/timelineLocate.ts) ----
   const liveRef = useRef({ loaded, loadError, hasMore: state.hasMoreHistory, fetchedOlder: state.fetchedOlder, olderError: state.olderError, coverage: state.historyCoverageKind, visible });
@@ -4784,32 +5249,6 @@ export const Transcript = memo(function Transcript({
   const [readingRestoreFailed, setReadingRestoreFailed] = useState<string | null>(null);
   const departingReadingAnchorRef = useRef<TranscriptViewportAnchor | null>(null);
   const readingKey = sessionIdForLocate === undefined ? 'timeline:unsessioned' : timelineSnapshotKey(sessionIdForLocate, agentId);
-  // A saved row key may no longer be a row: a raw process row that was current
-  // when the reader left can be folded into a settled-turn history fold while
-  // the turn keeps streaming. The block still exists, so the anchor resolves
-  // through the existing locate index (and opens that fold) instead of reading
-  // as a deleted position.
-  const resolveAnchorRow = useCallback((
-    key: string,
-    fallback?: { readonly memberId?: string; readonly turnId?: string },
-  ): { index: number; foldId?: string; blockId?: string; exactKey: boolean } | undefined => {
-    const rowIndex = nodeIndexesRef.current.get(key);
-    if (rowIndex !== undefined) return { index: rowIndex, exactKey: true };
-    const { blocks, turns } = locateIndexFor(virtualNodesRef.current);
-    const hit = blocks.get(key);
-    if (hit !== undefined) return { ...hit, blockId: key, exactKey: true };
-    if (fallback?.memberId !== undefined && fallback.memberId !== key) {
-      const memberIndex = nodeIndexesRef.current.get(fallback.memberId);
-      if (memberIndex !== undefined) return { index: memberIndex, exactKey: false };
-      const memberHit = blocks.get(fallback.memberId);
-      if (memberHit !== undefined) return { ...memberHit, blockId: fallback.memberId, exactKey: false };
-    }
-    if (fallback?.turnId !== undefined) {
-      const turnIndex = turns.get(fallback.turnId);
-      if (turnIndex !== undefined) return { index: turnIndex, exactKey: false };
-    }
-    return undefined;
-  }, []);
   const restoreReading = useCallback(async (snapshot: TimelineReadingSnapshot, restoreSignal: AbortSignal): Promise<void> => {
     setReadingRestoreFailed(null);
     const intent = ++readingIntentRef.current;
@@ -4965,54 +5404,105 @@ export const Transcript = memo(function Transcript({
     setReadingRestoreFailed(failure);
     throw new Error(failure);
   }, [nextFrame, resolveAnchorRow, state.transcriptResetVersion, t, virtualizer, readSeekStructure, controller, agentId, isFollowingBottom, landAtEnd, initialScrollDoneRef, clearOlderIntent, abortOlderRequest, releaseFollow, captureProseAnchor, holdProgrammaticScroll, syncContentHeight, scrollToOffset, scrollOps]);
+  restoreReadingRef.current = restoreReading;
   const reading = useNavSnapshotAdapter<TimelineReadingSnapshot>(readingKey, {
     // Reading a place back only makes sense once this transcript has rows: a
     // not-yet-loaded timeline would page history for an anchor it cannot see.
     ready: loaded && loadError === undefined && visible,
-    capture: () => {
-      const captured: TimelineReadingSnapshot = {
-        anchor: departingReadingAnchorRef.current ?? (visibleRef.current && scrollRef.current?.isConnected === true && virtualizer.scrollElement === scrollRef.current
-          ? captureTranscriptAnchor(virtualizer, true, virtualNodesRef.current, isFollowingBottom()) : { ...(navViewportAnchorRef.current ?? viewportAnchorRef.current) }),
-        openFolds: [...openFolds],
-        cardForms: Object.fromEntries(cardForms),
-      };
-      if (sessionIdForLocate !== undefined) {
-        const scopeKey = `${sessionIdForLocate}\0${agentId}`;
-        if (captured.anchor.atEnd) lastReadingSnapshotByScope.delete(scopeKey);
-        else lastReadingSnapshotByScope.set(scopeKey, captured);
-      }
-      return captured;
-    },
+    capture: () => ({
+      anchor: departingReadingAnchorRef.current ?? (visibleRef.current && scrollRef.current?.isConnected === true && virtualizer.scrollElement === scrollRef.current
+        ? captureTranscriptAnchor(virtualizer, true, virtualNodesRef.current, isFollowingBottom()) : { ...(navViewportAnchorRef.current ?? viewportAnchorRef.current) }),
+      openFolds: [...openFolds],
+      cardForms: Object.fromEntries(cardForms),
+    }),
     restore: (snapshot, signal) => restoreReading(snapshot, signal),
     onRestoreError: () => { setReadingRestoreFailed((previous) => previous ?? t('locate.failedLoad')); },
   });
-  const fallbackRestoredRef = useRef<string | null>(null);
-  const pendingFallbackRestore = useMemo(() => {
-    if (reading.hasSnapshot || sessionIdForLocate === undefined) return false;
-    const scopeKey = `${sessionIdForLocate}\0${agentId}`;
-    const restoreKey = `${reading.visitId ?? 'none'}\0${scopeKey}`;
-    if (fallbackRestoredRef.current === restoreKey) return false;
-    const saved = lastReadingSnapshotByScope.get(scopeKey);
-    return saved !== undefined && !saved.anchor.atEnd;
-  }, [reading.hasSnapshot, reading.visitId, sessionIdForLocate, agentId]);
-  useEffect(() => {
-    if (!loaded || loadError !== undefined || !visible || sessionIdForLocate === undefined) return;
-    if (reading.hasSnapshot) return;
-    const scopeKey = `${sessionIdForLocate}\0${agentId}`;
-    const restoreKey = `${reading.visitId ?? 'none'}\0${scopeKey}`;
-    if (fallbackRestoredRef.current === restoreKey) return;
-    const saved = lastReadingSnapshotByScope.get(scopeKey);
-    if (saved === undefined || saved.anchor.atEnd) return;
-    fallbackRestoredRef.current = restoreKey;
-    lastReadingSnapshotByScope.delete(scopeKey);
-    const ac = new AbortController();
-    void restoreReading(saved, ac.signal).catch(() => undefined);
-    return () => { ac.abort(); };
-  }, [loaded, loadError, visible, sessionIdForLocate, agentId, reading.hasSnapshot, reading.visitId, restoreReading]);
   navVisitRef.current = reading.visitId;
+  // A fresh visit with no saved snapshot is already settled for this visitId;
+  // mark it restored so capturing a snapshot later (e.g. when a PreviewWorkspace
+  // tab hides and reveals on the same visitId) never traps navRestorePendingRef=true.
+  if (reading.visitId !== null && !reading.hasSnapshot && loaded && loadError === undefined && visible) {
+    navRestoredVisitRef.current = reading.visitId;
+  }
   navRestorePendingRef.current =
-    (reading.hasSnapshot && navRestoredVisitRef.current !== reading.visitId) ||
-    pendingFallbackRestore;
+    reading.hasSnapshot && navRestoredVisitRef.current !== reading.visitId;
+
+  useLayoutEffect(() => {
+    committedCacheStateRef.current = {
+      key: sessionCacheKey,
+      loaded,
+      loadError,
+      readingRestoreFailed,
+      resetVersion: state.transcriptResetVersion,
+      openFolds: effectiveOpenFolds,
+      cardForms,
+      virtualNodes,
+    };
+  }, [sessionCacheKey, loaded, loadError, readingRestoreFailed, state.transcriptResetVersion, effectiveOpenFolds, cardForms, virtualNodes]);
+
+  const persistSessionCache = useCallback((targetKey: string | null) => {
+    if (targetKey === null) return;
+    const committed = committedCacheStateRef.current;
+    if (
+      committed.key !== targetKey ||
+      !committed.loaded ||
+      committed.loadError !== undefined ||
+      committed.readingRestoreFailed !== null
+    ) {
+      return;
+    }
+    const instance = virtualizerRef.current;
+    const scroll = scrollRef.current;
+    const sameLiveKey = sessionCacheKeyRef.current === targetKey;
+    const hasLiveBox =
+      sameLiveKey &&
+      scroll !== null &&
+      scroll.isConnected &&
+      scroll.clientHeight > 0 &&
+      instance !== null &&
+      instance.scrollElement === scroll;
+    const existing = peekTranscriptSessionCache(targetKey);
+    const measured = instance !== null
+      ? captureMeasuredItemSizes(instance, EXCLUDED_SESSION_CACHE_ROW_KEYS)
+      : new Map<string, number>();
+    const viewportWidth =
+      hasLiveBox && scroll.clientWidth > 0
+        ? scroll.clientWidth
+        : lastLaidOutViewportWidthRef.current > 0
+          ? lastLaidOutViewportWidthRef.current
+          : (existing?.viewportWidth ?? 0);
+    const measurementsByKey =
+      measured.size > 0
+        ? measured
+        : existing !== undefined && existing.transcriptResetVersion === committed.resetVersion
+          ? existing.measurementsByKey
+          : measured;
+    const capturedAnchor: TranscriptViewportAnchor =
+      hasLiveBox
+        ? captureTranscriptAnchor(instance, true, committed.virtualNodes, isFollowingBottom())
+        : (departingReadingAnchorRef.current ?? navViewportAnchorRef.current ?? viewportAnchorRef.current);
+    const scrollTop =
+      hasLiveBox
+        ? scroll.scrollTop
+        : (lastLaidOutScrollTopRef.current ?? existing?.scrollAnchor.scrollTop);
+    setTranscriptSessionCache(targetKey, {
+      measurementsByKey,
+      viewportWidth,
+      transcriptResetVersion: committed.resetVersion,
+      openFolds: new Set(committed.openFolds),
+      cardForms: new Map(committed.cardForms),
+      scrollAnchor: {
+        atEnd: capturedAnchor.atEnd,
+        key: capturedAnchor.key,
+        memberId: capturedAnchor.memberId,
+        turnId: capturedAnchor.turnId,
+        offset: capturedAnchor.offset,
+        scrollTop,
+      },
+    });
+  }, [isFollowingBottom]);
+
   // Freeze source geometry before the virtualizer's layout cleanup detaches
   // its scroll element and publishes a temporary end anchor.
   useInsertionEffect(() => () => {
@@ -5021,12 +5511,21 @@ export const Transcript = memo(function Transcript({
     departingReadingAnchorRef.current = visibleRef.current && scrollRef.current?.isConnected === true && virtualizer.scrollElement === scrollRef.current
       ? captureTranscriptAnchor(virtualizer, true, virtualNodesRef.current, isFollowingBottom()) : navViewportAnchorRef.current;
   }, [reading.visitId, virtualizer, isFollowingBottom, clearOlderIntent]);
+  // Persist the 16-session LRU cache entry before unmount, cache-key change,
+  // or hiding (`visible: true -> false`), while the scroll box still has live layout.
+  useInsertionEffect(() => {
+    if (!visible || sessionCacheKey === null) return undefined;
+    return () => {
+      persistSessionCache(sessionCacheKey);
+    };
+  }, [sessionCacheKey, visible, persistSessionCache]);
   useLayoutEffect(() => {
     departingReadingAnchorRef.current = null;
   }, [reading.visitId]);
   useEffect(() => { setReadingRestoreFailed(null); }, [reading.visitId]);
   useEffect(() => () => {
     seekRequestRef.current?.abort();
+    cachePagingRestoreAbortRef.current?.abort();
     abortOlderRequest();
   }, [reading.visitId, visible, abortOlderRequest]);
   useTimelineVisitLocator(sessionIdForLocate, agentId);

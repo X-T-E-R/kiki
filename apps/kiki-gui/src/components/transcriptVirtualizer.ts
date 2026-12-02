@@ -38,6 +38,12 @@ export const TRANSCRIPT_ROW_GAP = 16;
 export const TRANSCRIPT_TAIL_GAP = 12;
 export const TRANSCRIPT_END_THRESHOLD = TIMELINE_END_BAND_PX;
 
+export {
+  estimateTranscriptRowHeight,
+  effectiveTranscriptColumnWidth,
+  type TranscriptRowEstimateOptions,
+} from './timeline/rowHeightEstimate';
+
 /** Bridge from the single timeline follow controller (or a test stub) into virtualizer anchoring. */
 export interface TranscriptStickController {
   /** True only while the follow FSM is in `following` mode. */
@@ -94,6 +100,25 @@ function getProvisionalSet(instance: TranscriptVirtualizer): Set<VirtualItem['ke
     provisionalRowKeys.set(instance, set);
   }
   return set;
+}
+
+/**
+ * Snapshot truly measured row sizes keyed by stable string row key, excluding
+ * provisional unmeasured estimates, non-positive sizes, and optional placeholder keys.
+ */
+export function captureMeasuredItemSizes(
+  instance: TranscriptVirtualizer,
+  excludeKeys?: ReadonlySet<string>,
+): Map<string, number> {
+  const provisional = provisionalRowKeys.get(instance);
+  const snapshot = new Map<string, number>();
+  for (const [key, size] of instance.itemSizeCache) {
+    if (typeof key !== 'string' || key === '' || !Number.isFinite(size) || size <= 0) continue;
+    if (excludeKeys?.has(key) === true) continue;
+    if (provisional?.has(key) === true) continue;
+    snapshot.set(key, size);
+  }
+  return snapshot;
 }
 
 function readRowHeight(element: HTMLElement, entry?: ResizeObserverEntry): number {

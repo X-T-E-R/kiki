@@ -118,6 +118,7 @@ import {
   type TranscriptRowDispatcherSharedProps,
   type TranscriptRowRenderers,
 } from './timeline/TranscriptRowDispatcher';
+import { clearTranscriptSessionCache } from './timeline/transcriptSessionCache';
 
 vi.mock('./markdown/streamdown-plugins', async (importOriginal) => {
   const original = await importOriginal<typeof import('./markdown/streamdown-plugins')>();
@@ -304,6 +305,7 @@ afterEach(async () => {
     });
   }
   for (const container of containers.splice(0)) container.remove();
+  clearTranscriptSessionCache();
 });
 
 afterAll(async () => {
@@ -12976,7 +12978,7 @@ describe('virtualizer scroll row-measurement guards and compact assistant row ac
     await settleVirtualizer();
 
     // Scroll until the HistoryFold row is mounted near the middle of the viewport.
-    await setTranscriptScroll(scroll, 26 * 120);
+    await setTranscriptScroll(scroll, Math.round(scroll.scrollHeight * 0.45));
     await settleVirtualizer();
     const foldRow = container.querySelector<HTMLElement>('[data-history-fold]')?.closest<HTMLElement>('[data-transcript-virtual-item]');
     expect(foldRow).not.toBeNull();
