@@ -265,7 +265,8 @@ describe('message view (Bot mode)', () => {
   it('leaves a turn the transcript reports as failed unsaid, and says once that it failed', async () => {
     // The fact comes from the loaded turn state, so it holds for an older turn
     // whose prompt record is not on the page: no speech, one readable failure
-    // line that opens the process holding the text.
+    // line that opens the process holding the text — without repeating synonym
+    // body text or rendering an empty Copy button when no diagnostic reason exists.
     const blocks: Block[] = [user('u1', '再试一次', 't1'), assistant('a1', '这次也差一点', 't1')];
     const { container } = await render(timeline(blocks, 'message', { failedTurnIds: ['t1'] }));
     expect(container.querySelector('[data-message-origin="ordinary_final"]')).toBeNull();
@@ -273,12 +274,14 @@ describe('message view (Bot mode)', () => {
     const outcome = [...container.querySelectorAll('[data-message-outcome="danger"]')];
     expect(outcome).toHaveLength(1);
     expect(outcome[0]?.querySelector('[data-timeline-error-callout]')).not.toBeNull();
-    expect(outcome[0]?.querySelector('[data-copy-state]')).not.toBeNull();
+    expect(outcome[0]?.querySelector('[data-error-superseded="true"]')).toBeNull();
+    expect(outcome[0]?.querySelector('[data-error-message]')).toBeNull();
+    expect(outcome[0]?.querySelector('[data-copy-state]')).toBeNull();
     expect(outcome[0]?.querySelector('[data-message-outcome-action]')?.textContent).toBe('查看过程');
-    expect(outcome[0]?.textContent).toContain('轮次失败');
+    expect(outcome[0]?.querySelector('[data-error-title]')?.textContent).toBe('本轮失败');
   });
 
-  it('keeps an older failed turn readable as failed after a later turn answers, from the production projection', async () => {
+  it('keeps an older failed turn readable as a calm superseded row after a later turn answers, from the production projection', async () => {
     // Two loaded turns and no prompt records at all: the shape of a cold window
     // of an old session. The turn states are the only failure evidence, so this
     // walks the real projection the way the GUI receives it.
@@ -305,25 +308,81 @@ describe('message view (Bot mode)', () => {
     expect(projected.failedTurnIds).toEqual(['t7']);
     const blocks = [...projected.blocks];
 
-    const message = await render(timeline(blocks, 'message', { failedTurnIds: projected.failedTurnIds }));
+    const message = await render(timeline(blocks, 'message', {
+      failedTurnIds: projected.failedTurnIds,
+      turnTerminals: projected.turnTerminals,
+    }));
     const spoken = [...message.container.querySelectorAll('[data-message-origin="ordinary_final"]')];
     expect(spoken.map((row) => row.textContent)).toEqual([expect.stringContaining('发布清单在这里。')]);
     expect(message.container.querySelector('[data-message-outcome="no-reply"]')).toBeNull();
     expect(message.container.querySelector('[data-prompt-outcome]')).toBeNull();
-    // Exactly one callout for the failed turn, with Copy and View process still reachable.
+    // Demoted to a calm borderless superseded row with real diagnostic preview, Copy, and View process still reachable.
     const outcomes = [...message.container.querySelectorAll('[data-message-outcome="danger"]')];
     expect(outcomes).toHaveLength(1);
-    expect(outcomes[0]?.querySelector('[data-timeline-error-callout]')).not.toBeNull();
+    const callout = outcomes[0]?.querySelector<HTMLElement>('[data-timeline-error-callout]');
+    expect(callout).not.toBeNull();
+    expect(callout?.dataset['errorSuperseded']).toBe('true');
+    expect(callout?.className).not.toContain('border');
     expect(outcomes[0]?.querySelector('[data-copy-state]')).not.toBeNull();
     expect(outcomes[0]?.querySelector('[data-message-outcome-action]')?.textContent).toBe('查看过程');
-    expect(outcomes[0]?.textContent).toContain('轮次失败');
+    expect(outcomes[0]?.textContent).toContain('provider filtered the response');
 
     // The cut-off text is readable where it belongs, still marked as not the reply.
-    const process = await render(timeline(blocks, 'process', { failedTurnIds: projected.failedTurnIds }));
+    const process = await render(timeline(blocks, 'process', {
+      failedTurnIds: projected.failedTurnIds,
+      turnTerminals: projected.turnTerminals,
+    }));
     expect(process.container.textContent).toContain('这次也只写了一半');
     expect(process.container.textContent).toContain('发布清单在这里。');
     expect(process.container.querySelector('[data-assistant-internal]')?.textContent).toContain('内部');
     expect(process.container.querySelector('[data-assistant-prose]')?.textContent).toContain('这次也只写了一半');
+  });
+
+  it('demotes consecutive failed turns in Message View to calm borderless rows while keeping only the unresolved tail prominent', async () => {
+    const failedTurn = (ordinal: number, error?: string): TranscriptTurn => ({
+      kind: 'turn',
+      turnId: `t${ordinal}`,
+      ordinal,
+      state: 'failed',
+      error,
+      origin: { kind: 'user', payload: { promptId: `p${ordinal}`, userMessageId: `p${ordinal}` } },
+      prompt: `尝试 ${ordinal}`,
+      startedAt: `2026-10-01T09:0${ordinal}:00.000Z`,
+      endedAt: `2026-10-01T09:0${ordinal}:05.000Z`,
+      steps: [{
+        kind: 'step', stepId: `t${ordinal}.1`, turnId: `t${ordinal}`, ordinal: 1, state: 'failed',
+        startedAt: `2026-10-01T09:0${ordinal}:00.000Z`, endedAt: `2026-10-01T09:0${ordinal}:05.000Z`,
+        frames: [{ kind: 'thinking', frameId: `th-${ordinal}`, text: `思考 ${ordinal}` }],
+      }],
+    });
+    const projected = projectAgentTranscriptView(createViewState('session_bot'), 'main', {
+      items: [
+        failedTurn(1),
+        failedTurn(2, 'Upstream 502 Bad Gateway (request_id: req_502_mv)'),
+        failedTurn(3),
+        { kind: 'marker', markerId: 'mk-c', marker: 'compaction', at: '2026-10-01T09:04:00.000Z', payload: { phase: 'completed', strategy: 'fresh' } },
+        failedTurn(4, 'No capacity available for model model-pro (503)'),
+      ],
+      tasks: [], interactions: [], attachments: [], todos: [], prompts: [], meta: {}, hasMoreOlder: false,
+    });
+    const { container } = await render(timeline([...projected.blocks], 'message', {
+      failedTurnIds: projected.failedTurnIds,
+      turnTerminals: projected.turnTerminals,
+      turnTail: projected.turnTail,
+    }));
+    const activeCallouts = [...container.querySelectorAll('[data-timeline-error-callout]:not([data-error-superseded="true"])')];
+    const supersededCallouts = [...container.querySelectorAll('[data-timeline-error-callout][data-error-superseded="true"]')];
+    expect(activeCallouts).toHaveLength(1);
+    expect(supersededCallouts).toHaveLength(3);
+    expect(activeCallouts[0]?.textContent).toContain('No capacity available');
+    expect(activeCallouts[0]?.querySelector('[data-message-outcome-action]')?.textContent).toBe('查看过程');
+    for (const row of supersededCallouts) {
+      expect(row.className).not.toContain('border');
+    }
+    // Bare historical failures omit useless Copy; real HTTP 502 failure retains Copy.
+    expect(supersededCallouts[0]?.querySelector('[data-copy-state]')).toBeNull();
+    expect(supersededCallouts[1]?.querySelector('[data-copy-state]')).not.toBeNull();
+    expect(supersededCallouts[2]?.querySelector('[data-copy-state]')).toBeNull();
   });
 
   it('keeps the running turn’s text out of the message view until that turn ends', async () => {

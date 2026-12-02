@@ -1586,15 +1586,27 @@ export function useTimelineRows({
         busy: turnBusy,
         liveTurnId: runningTurnId,
         failedTurnIds,
+        turnTerminals: state.turnTerminals,
         personaName,
         forest: stableForest,
         tasks: state.tasks,
         timelineCrossThread,
         timelineRoomMessage,
       })
-        .filter((node) => node.kind !== 'activity-summary' || !isSilentActivity(node))
+        .filter((node) => {
+          if (node.kind === 'activity-summary' && isSilentActivity(node)) return false;
+          if (
+            failedTailTurnId !== undefined &&
+            node.kind === 'notice' &&
+            sameTurn(node.turnId, failedTailTurnId) &&
+            (node.reasonCodes?.includes('message.turn_failed') === true || isTurnFailureNotice(node, state.turnTail))
+          ) {
+            return false;
+          }
+          return true;
+        })
       : []),
-    [view, timelineBlocks, turnBusy, runningTurnId, failedTurnIds, personaName, stableForest, state.tasks, timelineCrossThread, timelineRoomMessage],
+    [view, timelineBlocks, turnBusy, runningTurnId, failedTurnIds, state.turnTerminals, failedTailTurnId, state.turnTail, personaName, stableForest, state.tasks, timelineCrossThread, timelineRoomMessage],
   );
   const messageNodes = useMemo<readonly MessageTimelineNode[]>(
     () => (view === 'message'

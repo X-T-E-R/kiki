@@ -10,7 +10,6 @@ import {
 import type { I18nKey } from '@kiki/session-core/i18n';
 import { useI18n } from '../../i18n';
 import { decodeFullDiagnostic } from '../agent-panel/failureText';
-import { Icon } from '../icons';
 import { RelativeTime } from '../RelativeTime';
 import { ActivityRow } from './ActivityRow';
 import { TimelineErrorCallout, type TimelineErrorAction } from './TimelineErrorCallout';
@@ -47,6 +46,7 @@ export interface TurnTailSurfaceProps {
   readonly onCompactContext?: () => void;
   readonly onResumeStopped?: () => void;
   readonly onRecoverInterruption?: () => void;
+  readonly onOpenProcess?: () => void;
   readonly errorOpen?: boolean;
   readonly onToggleErrorOpen?: () => void;
   readonly announceNew?: boolean;
@@ -83,6 +83,7 @@ export const TurnTailSurface = memo(function TurnTailSurface({
   onCompactContext,
   onResumeStopped,
   onRecoverInterruption,
+  onOpenProcess,
   errorOpen,
   onToggleErrorOpen,
   announceNew = false,
@@ -218,6 +219,16 @@ export const TurnTailSurface = memo(function TurnTailSurface({
         disabled: resumeDisabled || recoveringInterruption,
         busy: recoveringInterruption,
         dataAttr: 'data-interruption-recover',
+      });
+    }
+
+    if (onOpenProcess !== undefined) {
+      actions.push({
+        id: 'open-process',
+        label: t('room.openProcess'),
+        onClick: onOpenProcess,
+        dataAttr: 'data-message-outcome-action',
+        navigation: true,
       });
     }
 

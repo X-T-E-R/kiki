@@ -2266,7 +2266,7 @@ const MessageViewRow = memo(function MessageViewRow({
           ? <EarlierPromptOutcomesRow block={node} />
           : node.compactionPhase !== undefined || placement === 'epoch' || placement === 'visible-activity'
             ? <Notice block={node} superseded={superseded} />
-            : <OutcomeLine notice={node} onOpenProcess={onOpenProcess === undefined ? undefined : () => { onOpenProcess(turnId, node.id); }} />;
+            : <OutcomeLine notice={node} superseded={superseded} onOpenProcess={onOpenProcess === undefined ? undefined : () => { onOpenProcess(turnId, node.id); }} />;
   } else {
     const readerTurnIds = node.turnIds ?? (node.turnId === undefined ? [] : [node.turnId]);
     body = (
@@ -3032,7 +3032,7 @@ function JumpToBottom({
       data-jump-failed={showFailedCue || undefined}
       aria-label={hasNew ? t('transcript.jumpToLatestNew') : undefined}
       onClick={onJump}
-      className="absolute bottom-3 left-1/2 z-10 flex min-h-8 -translate-x-1/2 pointer-coarse:min-h-11 items-center gap-1.5 rounded-full bg-panel px-3 text-[12px] font-normal text-ink-soft shadow-[0_1px_2px_rgb(var(--kiki-shadow-ink)/.06),0_8px_24px_-12px_rgb(var(--kiki-shadow-ink)/.18)] transition-colors duration-[var(--kiki-motion-quick)] hover:text-ink"
+      className="absolute bottom-3.5 left-1/2 z-10 flex min-h-8 -translate-x-1/2 pointer-coarse:min-h-11 items-center gap-1.5 rounded-full border border-hairline bg-panel/95 px-3 text-[12px] font-normal text-ink-soft shadow-[0_2px_6px_rgb(var(--kiki-shadow-ink)/.08),0_10px_24px_-12px_rgb(var(--kiki-shadow-ink)/.22)] backdrop-blur-sm transition-colors duration-[var(--kiki-motion-quick)] hover:border-hairline-strong hover:text-ink"
     >
       {showFailedCue ? (
         <>
@@ -4077,8 +4077,8 @@ const TranscriptBody = memo(function TranscriptBody({
   const olderInflightPrependRef = useRef<() => boolean>(() => false);
   const olderOwningPrependRef = useRef<() => boolean>(() => false);
   const supersededIncidents = useMemo(
-    () => buildSupersededIncidentState(blocks, state.turnTerminals),
-    [blocks, state.turnTerminals],
+    () => buildSupersededIncidentState(blocks, state.turnTerminals, state.turnTail),
+    [blocks, state.turnTerminals, state.turnTail],
   );
   const effectivePromptQueueHold = suppressQueueOnlyRecovery ? undefined : state.promptQueueHold;
   const hasTailSurface = hasTurnTailSurfaceContent({
@@ -6184,6 +6184,9 @@ const TranscriptBody = memo(function TranscriptBody({
                       onCompactContext={!readOnly ? onCompactContext : undefined}
                       onResumeStopped={!readOnly ? resumeStopped : undefined}
                       onRecoverInterruption={!readOnly ? onRecoverInterruption : undefined}
+                      onOpenProcess={view === 'message' && failedTailTurnId !== undefined && openProcessAt !== undefined
+                        ? () => { openProcessAt(failedTailTurnId); }
+                        : undefined}
                       errorOpen={tailErrorOpen}
                       onToggleErrorOpen={handleToggleTailErrorOpen}
                     />

@@ -171,14 +171,68 @@ describe('0.6.1 timelinePlacement (18 dispositions & domain supersession)', () =
     expect(hasSubsequentModelSwitchResolution(switchBlocks, 'sw-fail')).toBe(true);
     expect(hasSubsequentModelSwitchResolution([switchBlocks[0]!], 'sw-fail')).toBe(false);
 
+    const precomputedTurns = buildSupersededIncidentState(blocks, terminalsDone);
+    expect(precomputedTurns.isTurnSuperseded('t1')).toBe(true);
+    expect(precomputedTurns.isTurnSuperseded('t2')).toBe(false);
+
     const precomputed = buildSupersededIncidentState(
       [...blocks, ...compactResolved, ...switchBlocks],
       terminalsDone,
     );
     expect(precomputed.isTurnSuperseded('t1')).toBe(true);
-    expect(precomputed.isTurnSuperseded('t2')).toBe(false);
+    expect(precomputed.isTurnSuperseded('t2')).toBe(true);
+    expect(precomputed.isTurnSuperseded('t3')).toBe(true);
     expect(precomputed.isCompactionSuperseded('c-int')).toBe(true);
     expect(precomputed.isModelSwitchSuperseded('sw-fail')).toBe(true);
+  });
+
+  it('supersedes consecutive failed turns, pre-epoch failures, and compaction interruptions followed by later turns while keeping only the unresolved tail active', () => {
+    const multiFailBlocks: Block[] = [
+      { kind: 'user', id: 'u1', text: 'attempt 1', turnId: 't1', createdAt: '2026-11-25T00:00:00Z' },
+      notice('err1', { turnId: 't1', tone: 'danger', text: '轮次失败' }),
+      { kind: 'user', id: 'u2', text: 'attempt 2', turnId: 't2', createdAt: '2026-11-25T00:01:00Z' },
+      notice('err2', { turnId: 't2', tone: 'danger', text: '502 Bad Gateway' }),
+      { kind: 'user', id: 'u3', text: 'attempt 3', turnId: 't3', createdAt: '2026-11-25T00:02:00Z' },
+      notice('err3', { turnId: 't3', tone: 'danger', text: '429 Rate limit' }),
+      notice('c-ok', { markerKind: 'compaction', compactionPhase: 'completed' }),
+      notice('c-int', { markerKind: 'compaction', compactionPhase: 'interrupted' }),
+      { kind: 'user', id: 'u4', text: 'attempt 4', turnId: 't4', createdAt: '2026-11-25T00:03:00Z' },
+      notice('err4', { turnId: 't4', tone: 'danger', text: '503 No capacity' }),
+    ];
+    const allFailedTerminals: Record<string, TurnTailInfo> = {
+      t1: { turnId: 't1', state: 'failed', endedAt: '2026-11-25T00:00:10Z', durationMs: undefined, ttftMs: undefined, usage: undefined, tokensPerSecond: undefined, error: undefined },
+      t2: { turnId: 't2', state: 'failed', endedAt: '2026-11-25T00:01:10Z', durationMs: undefined, ttftMs: undefined, usage: undefined, tokensPerSecond: undefined, error: '502 Bad Gateway' },
+      t3: { turnId: 't3', state: 'failed', endedAt: '2026-11-25T00:02:10Z', durationMs: undefined, ttftMs: undefined, usage: undefined, tokensPerSecond: undefined, error: '429 Rate limit' },
+      t4: { turnId: 't4', state: 'failed', endedAt: '2026-11-25T00:03:10Z', durationMs: undefined, ttftMs: undefined, usage: undefined, tokensPerSecond: undefined, error: '503 No capacity' },
+    };
+    const state = buildSupersededIncidentState(multiFailBlocks, allFailedTerminals);
+    expect(state.isTurnSuperseded('t1')).toBe(true);
+    expect(state.isTurnSuperseded('t2')).toBe(true);
+    expect(state.isTurnSuperseded('t3')).toBe(true);
+    expect(state.isCompactionSuperseded('c-int')).toBe(true);
+    expect(state.isTurnSuperseded('t4')).toBe(false);
+
+    // A failed turn followed only by a compaction epoch divider is also superseded.
+    const postCompaction = buildSupersededIncidentState(
+      [
+        { kind: 'user', id: 'u1', text: 'attempt 1', turnId: 't1', createdAt: '2026-11-25T00:00:00Z' },
+        notice('err1', { turnId: 't1', tone: 'danger', text: '轮次失败' }),
+        notice('c-ok', { markerKind: 'compaction', compactionPhase: 'completed' }),
+      ],
+      { t1: allFailedTerminals['t1']! },
+    );
+    expect(postCompaction.isTurnSuperseded('t1')).toBe(true);
+
+    // A lone tail compaction interruption with nothing after it stays active.
+    const activeCompactionInt = buildSupersededIncidentState(
+      [
+        { kind: 'user', id: 'u1', text: 'hi', turnId: 't1', createdAt: '2026-11-25T00:00:00Z' },
+        { kind: 'assistant', id: 'a1', text: 'done', streaming: false, turnId: 't1', createdAt: '2026-11-25T00:00:05Z' },
+        notice('c-int-tail', { markerKind: 'compaction', compactionPhase: 'interrupted' }),
+      ],
+      undefined,
+    );
+    expect(activeCompactionInt.isCompactionSuperseded('c-int-tail')).toBe(false);
   });
 
   it('distinguishes genuinely recoverable restart work from stale empty objects', () => {

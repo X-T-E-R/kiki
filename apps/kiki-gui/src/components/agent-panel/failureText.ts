@@ -1,3 +1,5 @@
+import type { I18nKey } from '@kiki/session-core/i18n';
+
 const MESSAGE_KEYS = ['message', 'error_message', 'detail', 'reason', 'error', 'title'] as const;
 const MAX_LENGTH = 160;
 
@@ -191,7 +193,7 @@ function extractMetaFromText(text: string, meta: ExtractedMeta): void {
 }
 
 function stripRequestIdsForClassification(text: string, requestId?: string): string {
-  let cleaned = text.replace(/\b(?:request[_ -]?id|trace[_ -]?id|x-request-id)\s*[:=]\s*[A-Za-z0-9._:-]+/gi, '');
+  let cleaned = text.replaceAll(/\b(?:request[_ -]?id|trace[_ -]?id|x-request-id)\s*[:=]\s*[A-Za-z0-9._:-]+/gi, '');
   if (requestId !== undefined && requestId !== '') {
     cleaned = cleaned.split(requestId).join('');
   }
@@ -379,6 +381,61 @@ export function buildDiagnosticClipboardText(
   }
 
   return sections.join('\n\n');
+}
+
+export const DIAGNOSTIC_CATEGORY_TITLE_KEY: Readonly<Record<DiagnosticCategory, I18nKey | undefined>> = {
+  capacity: 'transcript.error.capacity',
+  rate_limit: 'transcript.error.rateLimit',
+  quota: 'transcript.error.quota',
+  service: 'transcript.error.service',
+  auth: 'transcript.error.auth',
+  permission: 'transcript.error.permission',
+  context_limit: 'transcript.error.contextLimit',
+  thinking_truncated: 'transcript.error.thinkingTruncated',
+  empty_response: 'transcript.error.emptyResponse',
+  unknown: undefined,
+};
+
+const GENERIC_FAILURE_LABELS = new Set([
+  '本轮失败',
+  '轮次失败',
+  '请求失败',
+  'turn failed',
+  'prompt failed',
+  'request failed',
+]);
+
+function normalizeFailureLabel(value: string): string {
+  return value.trim().replace(/[:：.。!！]+$/, '').trim().toLowerCase();
+}
+
+/**
+ * Strip a leading prefix that merely repeats the title (e.g. `轮次失败: ...`
+ * under `本轮失败`) and return `''` when the remaining body adds no diagnostic
+ * signal beyond the title or generic `noReason` fallback.
+ */
+export function resolveDistinctErrorBody(
+  body: string | undefined,
+  title: string,
+  noReasonText?: string,
+): string {
+  const raw = body?.trim() ?? '';
+  if (raw === '') return '';
+  const normTitle = normalizeFailureLabel(title);
+  let candidate = raw;
+  const prefixed = /^([^:\n：]{1,32})\s*[:：]\s*(.+)$/s.exec(candidate);
+  if (prefixed !== null) {
+    const prefixNorm = normalizeFailureLabel(prefixed[1]!);
+    if (prefixNorm === normTitle || GENERIC_FAILURE_LABELS.has(prefixNorm)) {
+      candidate = prefixed[2]!.trim();
+    }
+  }
+  const normCandidate = normalizeFailureLabel(candidate);
+  if (normCandidate === '') return '';
+  if (normCandidate === normTitle) return '';
+  if (noReasonText !== undefined && normCandidate === normalizeFailureLabel(noReasonText)) return '';
+  if (GENERIC_FAILURE_LABELS.has(normCandidate) && GENERIC_FAILURE_LABELS.has(normTitle)) return '';
+  return candidate;
 }
 
 export function plainFailure(raw: string | undefined): string | undefined {

@@ -131,6 +131,7 @@ export interface SupersededIncidentLookup {
   isCompactionSuperseded(id: string): boolean;
   isModelSwitchSuperseded(id: string): boolean;
   isTurnSuperseded(normalizedTurnId: string | undefined): boolean;
+  isBlockSuperseded?(id: string): boolean;
 }
 
 export interface TranscriptRowDispatcherSharedProps<TRowActions> {
@@ -631,7 +632,9 @@ export function TranscriptRowDispatcher<TRowActions>({
             ? supersededIncidents.isModelSwitchSuperseded(innerNode.id)
             : innerNode.kind === 'tool' || innerNode.kind === 'media-run'
               ? (virtualItem.index < lastWorkOrReplyVirtualIndex || supersededIncidents.isTurnSuperseded(normalizedTurnId))
-              : supersededIncidents.isTurnSuperseded(normalizedTurnId);
+              : normalizedTurnId !== undefined
+                ? supersededIncidents.isTurnSuperseded(normalizedTurnId)
+                : (supersededIncidents.isBlockSuperseded?.(innerNode.id) ?? false);
     const foldOpen = node?.kind === 'history-fold' && shared.openFolds.has(node.id);
     const foldIncomplete =
       node?.kind === 'history-fold' &&

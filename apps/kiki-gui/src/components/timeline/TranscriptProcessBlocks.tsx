@@ -25,7 +25,13 @@ import { firstSentence, plainInline } from '@kiki/session-core/util';
 import { useI18n } from '../../i18n';
 import { lazyComponent } from '../../lib/lazyComponent';
 import { getSubagentScaleConfig } from '../../lib/subagentScaleConfig';
-import { plainFailure } from '../agent-panel/failureText';
+import {
+  buildDiagnosticClipboardText,
+  decodeFullDiagnostic,
+  DIAGNOSTIC_CATEGORY_TITLE_KEY,
+  plainFailure,
+  resolveDistinctErrorBody,
+} from '../agent-panel/failureText';
 import { useAgentRefResolution } from '../AgentRefChip';
 import {
   ContentContinuation,
@@ -943,7 +949,7 @@ const SYSTEM_MESSAGE_ROOTS: readonly string[] = [...MESSAGE_TEXT_ROOTS, 'content
 
 function injectionSummary(text: string): string {
   for (const raw of text.split('\n')) {
-    const line = raw.replace(/<\/?[a-z][\w-]*(?:\s[^>]*)?>/gi, '').trim();
+    const line = raw.replaceAll(/<\/?[a-z][\w-]*(?:\s[^>]*)?>/gi, '').trim();
     if (line !== '') return line;
   }
   return '';
@@ -1021,7 +1027,7 @@ function isFailedTaskNotificationText(text: string): boolean {
 
 function systemHeadline(text: string): string | undefined {
   for (const raw of text.split('\n')) {
-    const line = raw.replace(/<\/?notification[^>]*>/g, '').replace(/^Title:\s*/, '').trim();
+    const line = raw.replaceAll(/<\/?notification[^>]*>/g, '').replace(/^Title:\s*/, '').trim();
     if (line !== '') return line;
   }
   return undefined;
@@ -1236,26 +1242,51 @@ export const Notice = memo(function Notice({ block, superseded = false }: { bloc
         ? fullText
         : undefined;
     if (effectiveSuperseded) {
-      const hasErrorBody = block.errorDetails !== undefined && block.errorDetails !== '';
+      const diagnostic = decodeFullDiagnostic(rawMsg, block.errorDetails);
+      const categoryKey = DIAGNOSTIC_CATEGORY_TITLE_KEY[diagnostic.category];
+      const label = title ?? (categoryKey !== undefined ? t(categoryKey) : t('notice.turnFailed'));
+      const distinctBody = resolveDistinctErrorBody(diagnostic.decodedMessage, label, t('transcript.error.noReason'));
+      const rawDetailsText = block.errorDetails?.trim() ?? '';
+      const hasDistinctDetails = rawDetailsText !== '' && rawDetailsText !== distinctBody;
+      const hasDiagnosticContent =
+        distinctBody !== '' ||
+        diagnostic.code !== undefined ||
+        diagnostic.status !== undefined ||
+        diagnostic.requestId !== undefined ||
+        diagnostic.rawEnvelope !== undefined ||
+        rawDetailsText !== '';
+      const hasExpandableBody = distinctBody !== '' || rawDetailsText !== '';
+      const clipboardText = buildDiagnosticClipboardText(diagnostic, label);
       return (
         <ActivityRow
           glyph={<Icon name="warning" size={12} />}
           tone="plain"
-          label={title ?? rawMsg}
-          detail={title !== undefined && rawMsg !== title ? rawMsg : undefined}
+          label={label}
+          detail={distinctBody !== '' ? distinctBody : undefined}
           title={time.absoluteTime(block.createdAt)}
-          aside={<CopyButton text={block.errorDetails ?? rawMsg} label={title ?? rawMsg} />}
-          expanded={hasErrorBody ? open : undefined}
-          onToggle={hasErrorBody ? () => { setOpen((value) => !value); } : undefined}
+          aside={hasDiagnosticContent ? (
+            <CopyButton
+              text={clipboardText}
+              label={label}
+              className="opacity-0 transition-opacity group-hover/act:opacity-100 hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
+            />
+          ) : undefined}
+          expanded={hasExpandableBody ? open : undefined}
+          onToggle={hasExpandableBody ? () => { setOpen((value) => !value); } : undefined}
           attrs={{
             'data-notice-tone': 'neutral',
             'data-notice-superseded': 'true',
             'data-notice-key': block.i18n?.key,
           }}
         >
-          {open && hasErrorBody ? (
-            <div id={detailsId} className="flex items-start gap-2 border-l border-hairline pl-3 text-[12px] leading-[16px] text-ink-faint">
-              <p className="min-w-0 flex-1 select-text font-mono whitespace-pre-wrap [overflow-wrap:anywhere]">{block.errorDetails}</p>
+          {open && hasExpandableBody ? (
+            <div id={detailsId} className="space-y-1 border-l border-hairline pl-3 text-[12px] leading-[16px] text-ink-faint">
+              {distinctBody !== '' ? (
+                <p className="select-text whitespace-pre-wrap [overflow-wrap:anywhere] text-ink-soft">{distinctBody}</p>
+              ) : null}
+              {hasDistinctDetails ? (
+                <p className="select-text font-mono whitespace-pre-wrap [overflow-wrap:anywhere]">{rawDetailsText}</p>
+              ) : null}
             </div>
           ) : undefined}
         </ActivityRow>
@@ -1287,7 +1318,7 @@ export const Notice = memo(function Notice({ block, superseded = false }: { bloc
         message={rawMsg}
         errorDetails={block.errorDetails}
         createdAt={block.createdAt}
-        superseded={false}
+        superseded={effectiveSuperseded}
         actions={actions}
         attrs={{
           'data-notice-tone': 'danger',

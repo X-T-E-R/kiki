@@ -10,24 +10,14 @@ import { memo, useEffect, useState, type ReactNode } from 'react';
 
 import type { ActivitySummary, ActivitySummaryMember, NoticeBlock } from '@kiki/session-core/session';
 
-import { lazyComponent } from '../../lib/lazyComponent';
 import { useI18n } from '../../i18n';
 import { plainFailure } from '../agent-panel/failureText';
 import { LifeMark } from '../LifeMark';
 import { DisclosureChevron, Icon, Spinner, type IconName } from '../icons';
 import { Markdown } from '../Markdown';
 import { useFindReveal } from '../timeline/findReveal';
-import type { TimelineErrorAction } from '../timeline/TimelineErrorCallout';
+import { TimelineErrorCallout, type TimelineErrorAction } from '../timeline/TimelineErrorCallout';
 import { MESSAGE_FACE } from './MessageRow';
-
-const TimelineErrorCallout = lazyComponent(() =>
-  import('../timeline/TimelineErrorCallout').then((m) => m.TimelineErrorCallout),
-);
-
-if (import.meta.env.MODE === 'test') {
-  await TimelineErrorCallout.preload();
-}
-
 import { inlinePlainPreview } from './messageSource';
 import { activitySteps, isSilentActivity } from './messageTimeline';
 
@@ -318,7 +308,7 @@ export function OutcomeLine({
   const danger = notice.tone === 'danger';
   const noReply = notice.reasonCodes?.includes('message.no_reply') === true;
 
-  if (danger && !superseded) {
+  if (danger) {
     const actions: TimelineErrorAction[] = onOpenProcess === undefined ? [] : [{
       id: 'open-process',
       label: t('room.openProcess'),

@@ -308,68 +308,182 @@ export function hasSubsequentCompactionResolution(
   return false;
 }
 
+function blockTurnId(block: Block): string | undefined {
+  if (block.kind === 'subagent') return block.parentTurnId;
+  if (block.kind === 'approval' || block.kind === 'question') {
+    return block.request.turn_id === undefined ? undefined : `t${block.request.turn_id}`;
+  }
+  return block.turnId;
+}
+
+function isEpochBoundaryBlock(block: Block): boolean {
+  if (block.kind === 'system' && block.variant === 'compaction_summary') return true;
+  if (block.kind !== 'notice') return false;
+  return classifyNoticePlacement(block) === 'epoch';
+}
+
+function isSupersedingProgressBlock(block: Block): boolean {
+  if (isEpochBoundaryBlock(block)) return true;
+  if (block.kind === 'user') return block.promptStatus !== 'queued';
+  if (block.kind === 'assistant' || block.kind === 'message') return true;
+  return false;
+}
+
+function isSubstantiveTurnBlock(block: Block): boolean {
+  switch (block.kind) {
+    case 'user':
+      return block.promptStatus !== 'queued';
+    case 'assistant':
+    case 'message':
+    case 'thinking':
+    case 'tool':
+    case 'shell':
+    case 'subagent':
+      return true;
+    case 'notice': {
+      const placement = classifyNoticePlacement(block);
+      return (
+        placement === 'error' ||
+        isEpochBoundaryBlock(block) ||
+        block.markerKind === 'interruption' ||
+        block.i18n?.key === 'transcript.marker.interruption' ||
+        block.i18n?.key === 'notice.turnCancelledDetail'
+      );
+    }
+    default:
+      return false;
+  }
+}
+
 export interface SupersededIncidentState {
   readonly isTurnSuperseded: (turnId: string | undefined) => boolean;
   readonly isCompactionSuperseded: (blockId: string) => boolean;
   readonly isModelSwitchSuperseded: (blockId: string) => boolean;
+  readonly isBlockSuperseded: (blockId: string) => boolean;
 }
 
 export function buildSupersededIncidentState(
   blocks: readonly Block[],
   turnTerminals: Readonly<Record<string, TurnTailInfo>> | undefined,
+  turnTail?: TurnTailInfo,
 ): SupersededIncidentState {
   const supersededTurns = new Set<string>();
-  if (turnTerminals !== undefined) {
-    const ordered = collectOrderedTurnIds(blocks, turnTerminals);
-    const completedSet = new Set<string>();
-    let maxCompletedOrdinal: number | undefined;
-    for (const [rawId, info] of Object.entries(turnTerminals)) {
-      if (info.state !== 'completed') continue;
+  const effectiveTerminals =
+    turnTail !== undefined && (turnTerminals === undefined || turnTerminals[turnTail.turnId] === undefined)
+      ? { ...turnTerminals, [turnTail.turnId]: turnTail }
+      : turnTerminals;
+  const substantiveTurns = new Set<string>();
+  for (const block of blocks) {
+    if (!isSubstantiveTurnBlock(block)) continue;
+    const key = canonicalTurnKey(blockTurnId(block));
+    if (key !== undefined) substantiveTurns.add(key);
+  }
+  if (effectiveTerminals !== undefined) {
+    for (const rawId of Object.keys(effectiveTerminals)) {
       const key = canonicalTurnKey(rawId);
-      if (key === undefined) continue;
-      completedSet.add(key);
-      const ord = numericTurnOrdinal(key);
-      if (ord !== undefined && (maxCompletedOrdinal === undefined || ord > maxCompletedOrdinal)) {
-        maxCompletedOrdinal = ord;
-      }
+      if (key !== undefined) substantiveTurns.add(key);
     }
-    if (completedSet.size > 0) {
-      let seenLaterCompletedInOrder = false;
-      for (let i = ordered.length - 1; i >= 0; i -= 1) {
-        const key = ordered[i]!;
-        const ord = numericTurnOrdinal(key);
-        const supersededByOrdinal =
-          ord !== undefined && maxCompletedOrdinal !== undefined && maxCompletedOrdinal > ord;
-        const supersededByOrder =
-          (ord === undefined || maxCompletedOrdinal === undefined) && seenLaterCompletedInOrder;
-        if (supersededByOrdinal || supersededByOrder) {
-          supersededTurns.add(key);
-        }
-        if (completedSet.has(key)) {
-          seenLaterCompletedInOrder = true;
-        }
+  }
+  const ordered = collectOrderedTurnIds(blocks, effectiveTerminals).filter((key) => substantiveTurns.has(key));
+
+  let maxTurnOrdinal: number | undefined;
+  for (const key of ordered) {
+    const ord = numericTurnOrdinal(key);
+    if (ord !== undefined && (maxTurnOrdinal === undefined || ord > maxTurnOrdinal)) {
+      maxTurnOrdinal = ord;
+    }
+  }
+  const lastTurnIndex = ordered.length - 1;
+  for (let i = 0; i < ordered.length; i += 1) {
+    const key = ordered[i]!;
+    const ord = numericTurnOrdinal(key);
+    const supersededByOrdinal =
+      ord !== undefined && maxTurnOrdinal !== undefined && maxTurnOrdinal > ord;
+    const supersededByOrder =
+      (ord === undefined || maxTurnOrdinal === undefined) && i < lastTurnIndex;
+    if (supersededByOrdinal || supersededByOrder) {
+      supersededTurns.add(key);
+    }
+  }
+
+  const lastIndexByTurn = new Map<string, number>();
+  let lastEpochIndex = -1;
+  let lastTurnlessUserIndex = -1;
+  for (let i = 0; i < blocks.length; i += 1) {
+    const block = blocks[i]!;
+    const turnKey = canonicalTurnKey(blockTurnId(block));
+    if (turnKey !== undefined) {
+      lastIndexByTurn.set(turnKey, i);
+    } else if (block.kind === 'user' && block.promptStatus !== 'queued') {
+      lastTurnlessUserIndex = i;
+    }
+    if (isEpochBoundaryBlock(block)) {
+      lastEpochIndex = i;
+    }
+  }
+  const postTurnBoundaryIndex = Math.max(lastEpochIndex, lastTurnlessUserIndex);
+  if (postTurnBoundaryIndex >= 0) {
+    for (const [turnKey, lastIdx] of lastIndexByTurn) {
+      if (lastIdx < postTurnBoundaryIndex) {
+        supersededTurns.add(turnKey);
       }
     }
   }
 
   const supersededCompactionIds = new Set<string>();
   const supersededModelSwitchIds = new Set<string>();
-  let seenCompactionCompleted = false;
-  let seenModelSwitchCompleted = false;
+  const supersededBlockIds = new Set<string>();
+  let seenLaterCompactionActivity = false;
+  let seenLaterModelSwitchActivity = false;
+  let seenLaterProgressOrError = false;
+
   for (let i = blocks.length - 1; i >= 0; i -= 1) {
-    const block = blocks[i];
-    if (block?.kind !== 'notice') continue;
-    if (seenCompactionCompleted && (block.compactionPhase === 'failed' || block.compactionPhase === 'interrupted' || block.compactionFailure !== undefined)) {
-      supersededCompactionIds.add(block.id);
+    const block = blocks[i]!;
+    if (seenLaterProgressOrError) {
+      supersededBlockIds.add(block.id);
     }
-    if (block.compactionPhase === 'completed') {
-      seenCompactionCompleted = true;
+
+    const isProgress = isSupersedingProgressBlock(block);
+    const hasSubstantiveTurn = isSubstantiveTurnBlock(block) && canonicalTurnKey(blockTurnId(block)) !== undefined;
+
+    if (block.kind === 'notice') {
+      const isCompactionErr =
+        block.compactionPhase === 'failed' ||
+        block.compactionPhase === 'interrupted' ||
+        block.compactionFailure !== undefined;
+      if (isCompactionErr) {
+        if (seenLaterCompactionActivity) {
+          supersededCompactionIds.add(block.id);
+        }
+        seenLaterCompactionActivity = true;
+      } else if (
+        block.compactionPhase === 'completed' ||
+        block.compactionPhase === 'running' ||
+        block.compactionPhase === 'queued'
+      ) {
+        seenLaterCompactionActivity = true;
+      }
+
+      if (block.modelSwitch?.state === 'failed') {
+        if (seenLaterModelSwitchActivity) {
+          supersededModelSwitchIds.add(block.id);
+        }
+        seenLaterModelSwitchActivity = true;
+      } else if (block.modelSwitch?.state === 'completed') {
+        seenLaterModelSwitchActivity = true;
+      }
+
+      if (classifyNoticePlacement(block) === 'error') {
+        seenLaterProgressOrError = true;
+      }
     }
-    if (seenModelSwitchCompleted && block.modelSwitch?.state === 'failed') {
-      supersededModelSwitchIds.add(block.id);
-    }
-    if (block.modelSwitch?.state === 'completed') {
-      seenModelSwitchCompleted = true;
+
+    if (isProgress) {
+      seenLaterCompactionActivity = true;
+      seenLaterModelSwitchActivity = true;
+      seenLaterProgressOrError = true;
+    } else if (hasSubstantiveTurn) {
+      seenLaterProgressOrError = true;
     }
   }
 
@@ -382,6 +496,7 @@ export function buildSupersededIncidentState(
     },
     isCompactionSuperseded: (blockId) => supersededCompactionIds.has(blockId),
     isModelSwitchSuperseded: (blockId) => supersededModelSwitchIds.has(blockId),
+    isBlockSuperseded: (blockId) => supersededBlockIds.has(blockId),
   };
 }
 

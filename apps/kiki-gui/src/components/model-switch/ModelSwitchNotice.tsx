@@ -1,4 +1,4 @@
-import { createContext, memo, useContext, useState } from 'react';
+import { memo, useContext, useState } from 'react';
 
 import type { I18nKey } from '@kiki/session-core/i18n';
 import type { NoticeBlock } from '@kiki/session-core/session';
@@ -149,7 +149,7 @@ export const ModelSwitchNotice = memo(function ModelSwitchNotice({
           message={info.error?.message}
           errorDetails={rawDetailText}
           createdAt={block.createdAt}
-          superseded={false}
+          superseded={superseded}
           actions={errorActions}
           attrs={{ 'data-notice-key': 'transcript.marker.modelSwitch' }}
         />

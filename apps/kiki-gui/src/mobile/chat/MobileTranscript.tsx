@@ -39,6 +39,12 @@ import {
 } from '@kiki/session-core/session';
 
 import { useCollapsibleOverflow } from '../../lib/collapsibleOverflow';
+import {
+  buildDiagnosticClipboardText,
+  decodeFullDiagnostic,
+  DIAGNOSTIC_CATEGORY_TITLE_KEY,
+  resolveDistinctErrorBody,
+} from '../../components/agent-panel/failureText';
 import { DisclosureChevron, Icon } from '../../components/icons';
 import { Markdown } from '../../components/Markdown';
 import { MessageRow } from '../../components/message/MessageRow';
@@ -328,19 +334,28 @@ function MobileNoticeRow({
   if (placement === 'error') {
     const superseded = isCompactionError
       ? supersededIncidents.isCompactionSuperseded(block.id)
-      : supersededIncidents.isTurnSuperseded(block.turnId);
+      : block.turnId !== undefined
+        ? supersededIncidents.isTurnSuperseded(block.turnId)
+        : supersededIncidents.isBlockSuperseded(block.id);
     const isInterrupted = block.compactionPhase === 'interrupted';
     const rawMsg = isCompactionError
       ? (block.compactionFailure ?? (isInterrupted ? t('transcript.error.compactionInterruptedDefault') : fullText))
       : (block.text !== '' && block.text !== 'compaction' ? block.text : fullText);
     if (superseded) {
-      const hasBody = block.errorDetails !== undefined && block.errorDetails !== '';
+      const diagnostic = decodeFullDiagnostic(rawMsg, block.errorDetails);
+      const categoryKey = DIAGNOSTIC_CATEGORY_TITLE_KEY[diagnostic.category];
+      const label = isCompactionError ? fullText : (categoryKey !== undefined ? t(categoryKey) : t('notice.turnFailed'));
+      const distinctBody = resolveDistinctErrorBody(diagnostic.decodedMessage, label, t('transcript.error.noReason'));
+      const rawDetailsText = block.errorDetails?.trim() ?? '';
+      const hasDistinctDetails = rawDetailsText !== '' && rawDetailsText !== distinctBody;
+      const hasBody = distinctBody !== '' || rawDetailsText !== '';
+      const clipboardText = buildDiagnosticClipboardText(diagnostic, label);
       return (
         <ActivityRow
           glyph={<Icon name="warning" size={12} />}
           tone="plain"
-          label={isCompactionError ? fullText : rawMsg}
-          detail={isCompactionError && rawMsg !== fullText ? rawMsg : undefined}
+          label={label}
+          detail={distinctBody !== '' ? distinctBody : undefined}
           meta={block.createdAt !== undefined ? <RelativeTime at={block.createdAt} /> : undefined}
           expanded={hasBody ? open : undefined}
           onToggle={hasBody ? () => { setOpen((value) => !value); } : undefined}
@@ -348,8 +363,15 @@ function MobileNoticeRow({
         >
           {open && hasBody ? (
             <div id={detailsId} className="flex items-start gap-2 border-l border-hairline pl-3 text-[12px] leading-[16px] text-ink-faint">
-              <p className="min-w-0 flex-1 select-text font-mono whitespace-pre-wrap [overflow-wrap:anywhere]">{block.errorDetails}</p>
-              <CopyButton text={block.errorDetails!} label={fullText} />
+              <div className="min-w-0 flex-1 space-y-1">
+                {distinctBody !== '' ? (
+                  <p className="select-text whitespace-pre-wrap [overflow-wrap:anywhere] text-ink-soft">{distinctBody}</p>
+                ) : null}
+                {hasDistinctDetails ? (
+                  <p className="select-text font-mono whitespace-pre-wrap [overflow-wrap:anywhere]">{rawDetailsText}</p>
+                ) : null}
+              </div>
+              <CopyButton text={clipboardText} label={label} />
             </div>
           ) : undefined}
         </ActivityRow>
@@ -381,7 +403,7 @@ function MobileNoticeRow({
         message={rawMsg}
         errorDetails={block.errorDetails}
         createdAt={block.createdAt}
-        superseded={false}
+        superseded={superseded}
         actions={actions}
         attrs={{ 'data-notice-key': block.i18n?.key }}
       />
@@ -790,8 +812,8 @@ export function MobileTranscript({
   const turnTail = state?.turnTail;
   const turnTerminals = state?.turnTerminals;
   const supersededIncidents = useMemo(
-    () => buildSupersededIncidentState(blocks, turnTerminals),
-    [blocks, turnTerminals],
+    () => buildSupersededIncidentState(blocks, turnTerminals, turnTail),
+    [blocks, turnTerminals, turnTail],
   );
   const replyGap = useMemo(
     () => (state === undefined ? undefined : turnReplyGap(state, { connected })),
@@ -841,7 +863,9 @@ export function MobileTranscript({
       if (isRoom || (isInboundCommUserBlock(block) && timelineCrossThread === 'line')) {
         return <InboundCommRow key={block.id} block={block} />;
       }
-      const superseded = supersededIncidents.isTurnSuperseded(block.turnId);
+      const superseded = block.turnId !== undefined
+        ? supersededIncidents.isTurnSuperseded(block.turnId)
+        : supersededIncidents.isBlockSuperseded(block.id);
       const isDeliveredFailedTailDuplicate =
         failedTailTurnId !== undefined &&
         normTurn(block.turnId) === failedTailTurnId &&

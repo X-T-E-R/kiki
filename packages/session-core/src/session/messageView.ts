@@ -18,7 +18,7 @@ import {
 } from './transcript/timelinePlacement';
 import type {
   ActivitySummary, ActivitySummaryMember, AssistantBlock, Block, EndingTask, MessageAttachment, MessageBlock,
-  MessageChannelDelivery, MessageReach, NoticeBlock, SubagentBlock, ToolBlock, UserBlock,
+  MessageChannelDelivery, MessageReach, NoticeBlock, SubagentBlock, ToolBlock, TurnTailInfo, UserBlock,
 } from './transcript/types';
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -183,6 +183,8 @@ export interface MessageViewOptions {
    * not carry: a failed turn never speaks its partial text as the reply.
    */
   readonly failedTurnIds?: readonly string[];
+  /** Per-turn terminal metadata used to surface real diagnostic details on failed turns. */
+  readonly turnTerminals?: Readonly<Record<string, TurnTailInfo>>;
   readonly personaName?: string;
   /**
    * Live agent roster/tree state used to settle subagent cards whose frozen
@@ -197,10 +199,30 @@ export interface MessageViewOptions {
   readonly timelineRoomMessage?: TimelineRoomMessageDisplay;
 }
 
+function isTurnFailureNoticeBlock(block: Block): block is NoticeBlock {
+  if (block.kind !== 'notice') return false;
+  if (
+    block.compactionPhase !== undefined ||
+    block.compactionFailure !== undefined ||
+    block.modelSwitch !== undefined ||
+    block.taskRef !== undefined ||
+    block.executor !== undefined ||
+    block.externalText !== undefined
+  ) {
+    return false;
+  }
+  return (
+    block.tone === 'danger' ||
+    block.i18n?.key === 'notice.turnFailedDetail' ||
+    block.i18n?.key === 'notice.turnFailed' ||
+    block.i18n?.key === 'notice.promptFailed'
+  );
+}
+
 /** A turn that did not complete: its partial text stays in the process. */
 function failedTurn(block: Block): string | undefined {
   if (block.kind === 'user') return block.promptOutcome?.status === 'failed' ? block.turnId : undefined;
-  if (block.kind === 'notice' && block.i18n?.key === 'notice.turnFailedDetail') return block.turnId;
+  if (isTurnFailureNoticeBlock(block)) return block.turnId;
   return undefined;
 }
 
@@ -568,8 +590,8 @@ export function projectMessageView(blocks: readonly Block[], options: MessageVie
     if (block.kind === 'user' && block.promptOutcome?.status === 'failed' && block.turnId !== undefined) {
       failureShown.add(block.turnId);
     }
-    // A turn that already wrote its own failure line keeps that one line.
-    if (block.kind === 'notice' && block.i18n?.key === 'notice.turnFailedDetail' && block.turnId !== undefined) {
+    // A turn that already wrote its own failure notice keeps that one line.
+    if (isTurnFailureNoticeBlock(block) && block.turnId !== undefined) {
       failureShown.add(block.turnId);
     }
     if (turn !== undefined && !seen.has(turn)) {
@@ -594,6 +616,11 @@ export function projectMessageView(blocks: readonly Block[], options: MessageVie
     promoted.set(turn, replySpeech(reply, turn));
     speechIds.add(reply.id);
   }
+  const terminalForTurn = (turn: string | undefined): TurnTailInfo | undefined => {
+    if (turn === undefined || options.turnTerminals === undefined) return undefined;
+    return options.turnTerminals[turn]
+      ?? (turn.startsWith('t') ? options.turnTerminals[turn.slice(1)] : options.turnTerminals[`t${turn}`]);
+  };
   /** What a finished turn leaves on the page: its speech, or the reason there is none. */
   const endTurnNode = (turn: string | undefined): Block | undefined => {
     if (turn === undefined || !completed.has(turn)) return undefined;
@@ -605,10 +632,19 @@ export function projectMessageView(blocks: readonly Block[], options: MessageVie
     // "did not reply".
     if (failed.has(turn)) {
       if (!failureShown.has(turn)) {
+        const terminal = terminalForTurn(turn);
+        const errorText = terminal?.error?.trim();
+        const hasErrorText = errorText !== undefined && errorText !== '';
+        const createdAt = terminal?.endedAt !== undefined && terminal.endedAt !== '' ? terminal.endedAt : undefined;
         return {
-          kind: 'notice', id: `message-turn-failed-${turn}`, turnId: turn,
-          text: '轮次失败', tone: 'danger',
-          i18n: { key: 'notice.turnFailedDetail', params: { detail: '' } },
+          kind: 'notice',
+          id: `message-turn-failed-${turn}`,
+          turnId: turn,
+          createdAt,
+          text: hasErrorText ? errorText : '轮次失败',
+          tone: 'danger',
+          errorDetails: terminal?.errorDetails,
+          i18n: { key: 'notice.turnFailedDetail', params: { detail: hasErrorText ? `: ${errorText}` : '' } },
           reasonCodes: ['message.turn_failed'],
         } satisfies NoticeBlock;
       }
@@ -649,12 +685,19 @@ export function projectMessageView(blocks: readonly Block[], options: MessageVie
   const { blocks: projected, absorbedDurationByBlockId } = dedupeActivityBlocks(withEndings);
   for (const block of projected) {
     const turn = turnId(block);
-    if (turn !== undefined && lastTurn !== undefined && turn !== lastTurn) {
+    const isEpochDivider =
+      block.kind === 'notice' &&
+      classifyNoticePlacement(block, placementContext) === 'epoch';
+    if (
+      lastTurn !== undefined &&
+      ((turn !== undefined && turn !== lastTurn) || isEpochDivider)
+    ) {
       const closing = endTurnNode(lastTurn);
       if (closing !== undefined) {
         flush();
         nodes.push(closing);
       }
+      if (isEpochDivider) lastTurn = undefined;
     }
     if (turn !== undefined) lastTurn = turn;
     // The reply is speech now, not a step of the work that produced it.
@@ -687,6 +730,15 @@ export function projectMessageView(blocks: readonly Block[], options: MessageVie
       || (block.kind === 'notice' && isVisibleNoticeInMessageView(block, unresolvedCompactionFailureId, placementContext)));
     if (visible) {
       flush();
+      if (isTurnFailureNoticeBlock(block) && (block.errorDetails === undefined || block.createdAt === undefined)) {
+        const terminal = terminalForTurn(block.turnId);
+        const enrichedDetails = block.errorDetails ?? terminal?.errorDetails;
+        const enrichedAt = block.createdAt ?? (terminal?.endedAt !== undefined && terminal.endedAt !== '' ? terminal.endedAt : undefined);
+        if (enrichedDetails !== block.errorDetails || enrichedAt !== block.createdAt) {
+          nodes.push({ ...block, errorDetails: enrichedDetails, createdAt: enrichedAt });
+          continue;
+        }
+      }
       nodes.push(block);
     } else {
       if (pendingTurn === undefined && turn !== undefined) pendingTurn = turn;

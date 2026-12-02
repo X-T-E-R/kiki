@@ -422,13 +422,58 @@ describe('message view', () => {
     expect(both.map((node) => node.kind)).toEqual(['user', 'activity-summary', 'notice', 'user', 'activity-summary', 'notice']);
     expect(both.flatMap((node) => (node.kind === 'notice' ? [node.id] : []))).toEqual(['message-turn-failed-t1', 'message-turn-failed-t2']);
 
-    // A failure line the transcript already wrote is the one the reader keeps.
+    // A failure line the transcript already wrote is the one the reader keeps,
+    // even when it came from a raw error notice frame without i18n keys.
     const reported: Block = { kind: 'notice', id: 'agent-turn-outcome-t1', turnId: 't1',
       text: 'provider filtered the response', tone: 'danger',
       i18n: { key: 'notice.turnFailedDetail', params: { detail: ': provider filtered the response' } } };
     const once = projectMessageView([user('t1', false), reply('a1', 'partial', 't1'), reported],
       { completedTurnIds: ['t1'], failedTurnIds: ['t1'] });
     expect(once.filter((node) => node.kind === 'notice').map((node) => node.id)).toEqual(['agent-turn-outcome-t1']);
+
+    const rawFrameNotice: Block = { kind: 'notice', id: 'agent-frame-err-t1', turnId: 't1', text: '502 Bad Gateway', tone: 'danger' };
+    const dedupedRaw = projectMessageView([user('t1', false), reply('a1', 'partial', 't1'), rawFrameNotice], {
+      completedTurnIds: ['t1'],
+      failedTurnIds: ['t1'],
+      turnTerminals: {
+        t1: {
+          turnId: 't1',
+          state: 'failed',
+          endedAt: '2026-01-01T00:00:05Z',
+          durationMs: undefined,
+          ttftMs: undefined,
+          usage: undefined,
+          tokensPerSecond: undefined,
+          error: '502 Bad Gateway',
+          errorDetails: '{"status":502,"request_id":"req_502_mv"}',
+        },
+      },
+    });
+    const dedupedNotices = dedupedRaw.filter((node) => node.kind === 'notice');
+    expect(dedupedNotices).toHaveLength(1);
+    expect(dedupedNotices[0]).toMatchObject({
+      id: 'agent-frame-err-t1',
+      errorDetails: '{"status":502,"request_id":"req_502_mv"}',
+      createdAt: '2026-01-01T00:00:05Z',
+    });
+
+    // A failed turn before a compaction epoch divider flushes its outcome before the divider.
+    const compactionEpoch: Block = {
+      kind: 'notice',
+      id: 'mk-compact',
+      text: 'compaction',
+      tone: 'neutral',
+      markerKind: 'compaction',
+      compactionPhase: 'completed',
+    };
+    const beforeEpoch = projectMessageView([user('t1', false), reply('a1', 'partial', 't1'), compactionEpoch], {
+      completedTurnIds: ['t1'],
+      failedTurnIds: ['t1'],
+    });
+    const failIdx = beforeEpoch.findIndex((node) => node.kind === 'notice' && node.id === 'message-turn-failed-t1');
+    const epochIdx = beforeEpoch.findIndex((node) => node.kind === 'notice' && node.id === 'mk-compact');
+    expect(failIdx).toBeGreaterThan(-1);
+    expect(epochIdx).toBeGreaterThan(failIdx);
 
     // A turn that failed after it did deliver: the delivered words stay speech,
     // and the turn still says once that it failed.

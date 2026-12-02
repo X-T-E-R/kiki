@@ -13,6 +13,7 @@ import {
   type EndingTask,
   type MessageBlock,
   type MessageViewNode,
+  type TurnTailInfo,
   type UserBlock,
 } from '@kiki/session-core/session';
 
@@ -64,6 +65,7 @@ export function buildMessageNodes(
     readonly busy: boolean;
     readonly liveTurnId?: string;
     readonly failedTurnIds?: readonly string[];
+    readonly turnTerminals?: Readonly<Record<string, TurnTailInfo>>;
     readonly personaName?: string;
     readonly forest?: AgentForest;
     readonly tasks?: readonly EndingTask[];
@@ -74,6 +76,7 @@ export function buildMessageNodes(
   return projectMessageView(blocks, {
     completedTurnIds: completedTurnIds(blocks, { busy: options.busy, liveTurnId: options.liveTurnId }),
     failedTurnIds: options.failedTurnIds,
+    turnTerminals: options.turnTerminals,
     personaName: options.personaName,
     forest: options.forest,
     tasks: options.tasks,

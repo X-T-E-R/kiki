@@ -240,9 +240,9 @@ beforeAll(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   installElementProperty('offsetHeight', {
     get(this: HTMLElement) {
-      if (this.hasAttribute('data-transcript-scroll')) return 320;
+      if (Object.hasOwn(this.dataset, "transcriptScroll")) return 320;
       if (this.parentElement?.hasAttribute('data-content-range-text')) return 240;
-      if (this.hasAttribute('data-transcript-virtual-item')) {
+      if (Object.hasOwn(this.dataset, "transcriptVirtualItem")) {
         const blockId = this.querySelector<HTMLElement>('[data-block-id]')?.dataset['blockId'];
         return elementHeights.get(this) ?? (blockId === undefined ? undefined : blockHeights.get(blockId)) ?? 96;
       }
@@ -251,19 +251,19 @@ beforeAll(() => {
   });
   installElementProperty('offsetWidth', {
     get(this: HTMLElement) {
-      return this.hasAttribute('data-transcript-scroll') ? 760 : 0;
+      return Object.hasOwn(this.dataset, "transcriptScroll") ? 760 : 0;
     },
   });
   installElementProperty('clientHeight', {
     get(this: HTMLElement) {
-      if (this.hasAttribute('data-transcript-scroll')) return 320;
+      if (Object.hasOwn(this.dataset, "transcriptScroll")) return 320;
       if (this.parentElement?.hasAttribute('data-content-range-text')) return 240;
       return 0;
     },
   });
   installElementProperty('scrollHeight', {
     get(this: HTMLElement) {
-      if (!this.hasAttribute('data-transcript-scroll')) return 0;
+      if (!Object.hasOwn(this.dataset, "transcriptScroll")) return 0;
       const content = this.querySelector<HTMLElement>('[data-transcript-virtual-content]');
       let height = Math.max(320, Number.parseFloat(content?.style.height ?? '0'));
       for (const item of this.querySelectorAll<HTMLElement>('[data-transcript-virtual-item]')) {
@@ -348,8 +348,8 @@ describe('AssistantMessage single-root zero-unmount streaming cutover', () => {
 
     const prose = container.querySelector<HTMLElement>('[data-block-id="a-stream-1"] [data-assistant-prose]')!;
     expect(prose).not.toBeNull();
-    expect(prose.getAttribute('data-streaming')).toBe('true');
-    expect(prose.getAttribute('data-streaming-caret')).toBe('native');
+    expect(prose.dataset.streaming).toBe('true');
+    expect(prose.dataset.streamingCaret).toBe('native');
     expect(prose.querySelector('.kiki-prose-tail')).toBeNull();
     expect(prose.querySelector('.kiki-md-segments')).toBeNull();
 
@@ -374,8 +374,8 @@ describe('AssistantMessage single-root zero-unmount streaming cutover', () => {
 
     await renderSettled(root, draw(`${prefix}Streaming tail part 1, adding **bold** text and final sentence.`, false));
 
-    expect(prose.getAttribute('data-streaming')).toBeNull();
-    expect(prose.getAttribute('data-streaming-caret')).toBeNull();
+    expect(prose.dataset.streaming).toBeNull();
+    expect(prose.dataset.streamingCaret).toBeNull();
     expect(prose.querySelector('[data-source-block-id="a-stream-1"]')).toBe(mdRootBefore);
     expect(prose.querySelector('h1')).toBe(h1Before);
     expect(prose.querySelector('p')).toBe(pBefore);
@@ -393,7 +393,7 @@ describe('AssistantMessage single-root zero-unmount streaming cutover', () => {
     const observedScrollTargets: Node[] = [];
     class SpyMutationObserver extends NativeMutationObserver {
       override observe(target: Node, options?: MutationObserverInit): void {
-        if (target instanceof HTMLElement && target.hasAttribute('data-transcript-scroll')) {
+        if (target instanceof HTMLElement && Object.hasOwn(target.dataset, "transcriptScroll")) {
           observedScrollTargets.push(target);
         }
         super.observe(target, options);
@@ -1138,7 +1138,7 @@ async function renderedImageTargets(text: string): Promise<string[]> {
       <RenderedTargetProbe />
     </RenderedImageScope>,
   );
-  const raw = container.querySelector('[data-rendered-image-targets]')?.getAttribute('data-rendered-image-targets') ?? '[]';
+  const raw = container.querySelector('[data-rendered-image-targets]').dataset.renderedImageTargets ?? '[]';
   return JSON.parse(raw) as string[];
 }
 
@@ -1454,13 +1454,13 @@ function assistantBlock(
  */
 function rowActionButtons(row: Element): string[] {
   return [...row.querySelectorAll('[data-row-action]')].map(
-    (el) => el.getAttribute('data-row-action') ?? '',
+    (el) => el.dataset.rowAction ?? '',
   );
 }
 
 function rowMenuItems(row: Element): string[] {
   return [...row.querySelectorAll('[data-row-action-menu]')].map(
-    (el) => el.getAttribute('data-row-action-menu') ?? '',
+    (el) => el.dataset.rowActionMenu ?? '',
   );
 }
 
@@ -1745,7 +1745,7 @@ describe('timeline annotations', () => {
     ]);
     const mark = container.querySelector<HTMLElement>('mark')!;
     expect(container.querySelectorAll('mark')).toHaveLength(1);
-    expect(mark.closest('[data-source-block-id]')?.getAttribute('data-source-block-id')).toBe('older-source');
+    expect(mark.closest('[data-source-block-id]').dataset.sourceBlockId).toBe('older-source');
     expect(mark.previousSibling?.textContent).toBe('same ');
     await act(async () => { click(mark); });
     expect(document.body.querySelector<HTMLTextAreaElement>('[data-annotation-panel-input]')?.value).toBe('second occurrence');
@@ -2041,7 +2041,7 @@ describe('live and event chrome', () => {
     expect(hidden.textContent).not.toContain('queued for the child');
 
     const container = await renderTranscript([running, queued, reply], undefined, undefined, { showQueuedPrompts: true });
-    const rows = [...container.querySelectorAll('[data-block-id]')].map((row) => row.getAttribute('data-block-id'));
+    const rows = [...container.querySelectorAll('[data-block-id]')].map((row) => row.dataset.blockId);
     expect(rows.indexOf('child-queued')).toBeGreaterThan(rows.indexOf('child-reply'));
     const queuedRow = container.querySelector('[data-block-id="child-queued"]');
     expect(queuedRow?.textContent).toContain('queued for the child');
@@ -2160,7 +2160,7 @@ describe('live and event chrome', () => {
     );
     const tail = container.querySelector('[data-turn-tail]');
     expect(tail).not.toBeNull();
-    expect(tail?.getAttribute('data-turn-tail-state')).toBe('failed');
+    expect(tail.dataset.turnTailState).toBe('failed');
     expect(tail?.querySelector('[data-timeline-error-callout]')).not.toBeNull();
     expect(tail?.querySelector('[data-error-title]')?.textContent).toContain('Quota exhausted');
     expect(tail?.querySelector('[data-error-message]')?.textContent).toContain('Provider token quota exceeded');
@@ -2183,7 +2183,7 @@ describe('live and event chrome', () => {
     );
     const lines = [...container.querySelectorAll('[data-prompt-outcome]')];
     expect(lines).toHaveLength(1);
-    expect(lines[0]!.closest('[data-block-id]')?.getAttribute('data-block-id')).toBe('user-old');
+    expect(lines[0]!.closest('[data-block-id]').dataset.blockId).toBe('user-old');
     const retry = container.querySelector<HTMLButtonElement>('[data-turn-tail] [data-turn-tail-retry]');
     expect(retry?.textContent).toBe('Restore to draft');
     await act(async () => { retry!.click(); });
@@ -2750,7 +2750,7 @@ describe('live and event chrome', () => {
     const container = await renderTranscript([...state.blocks]);
     expect(container.querySelectorAll('[data-timeline-divider][data-notice-key="transcript.marker.goal"]')).toHaveLength(0);
     const rows = [...container.querySelectorAll('[data-activity-row][data-goal-change]')];
-    expect(rows.map((row) => row.getAttribute('data-goal-change'))).toEqual(['created', 'paused', 'resumed']);
+    expect(rows.map((row) => row.dataset.goalChange)).toEqual(['created', 'paused', 'resumed']);
     expect(rows[0]?.textContent).toContain('Goal set');
     expect(rows[1]?.textContent).toContain('Goal paused');
     expect(rows[1]?.textContent).toContain('waiting for the reader');
@@ -3379,7 +3379,7 @@ describe('message row actions', () => {
     expect(pendingBubble?.className).toContain('border-dashed');
     expect(pendingBubble?.className).not.toContain('!border-transparent');
     expect(pendingBubble?.className).not.toContain('bg-bubble-user');
-    expect(row.querySelector('[data-steer-line]')?.getAttribute('data-steer-line')).toBe(phase);
+    expect(row.querySelector('[data-steer-line]').dataset.steerLine).toBe(phase);
     const statusLine = row.querySelector('[data-steer-line]')?.textContent;
     expect(statusLine).toContain(phase === 'waiting' ? 'Accepted' : 'Accepting');
     if (phase === 'waiting') expect(statusLine).toContain('Waiting for the next step');
@@ -3971,7 +3971,7 @@ describe('message row actions', () => {
     const rect = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
       // The trigger hugs the bottom edge (jsdom's window is 768px tall) and has
       // more room above than below, which is the flip condition.
-      if (this.hasAttribute('data-row-more')) {
+      if (Object.hasOwn(this.dataset, "rowMore")) {
         return { x: 0, y: 720, top: 720, bottom: 748, left: 0, right: 28, width: 28, height: 28, toJSON: () => undefined } as DOMRect;
       }
       return original.call(this);
@@ -4013,8 +4013,8 @@ describe('message row actions', () => {
     // in the row's top-right corner, over whatever the text happens to paint.
     expect(userStrip.previousElementSibling?.querySelector('[data-source-block-id="user-m1"]')).not.toBeNull();
     expect(assistantStrip.previousElementSibling?.hasAttribute('data-assistant-prose')).toBe(true);
-    expect(userStrip.getAttribute('data-row-actions-align')).toBe('right');
-    expect(assistantStrip.getAttribute('data-row-actions-align')).toBe('left');
+    expect(userStrip.dataset.rowActionsAlign).toBe('right');
+    expect(assistantStrip.dataset.rowActionsAlign).toBe('left');
     for (const strip of [userStrip, assistantStrip]) {
       // An overlay off the row's bottom edge: no reserved height, so an idle
       // row carries no placeholder and a revealed strip never moves the text…
@@ -4171,7 +4171,7 @@ describe('message row actions', () => {
     const seedMenu = userRow.querySelector('[data-row-fork-menu]');
     expect(seedMenu).not.toBeNull();
     const seedButtons = [...seedMenu!.querySelectorAll<HTMLButtonElement>('[data-row-fork-seed]')];
-    expect(seedButtons.map((btn) => btn.getAttribute('data-row-fork-seed'))).toEqual(['verbatim', 'fresh', 'compact']);
+    expect(seedButtons.map((btn) => btn.dataset.rowForkSeed)).toEqual(['verbatim', 'fresh', 'compact']);
     await act(async () => { click(seedButtons[1]!); });
     expect(onFork).toHaveBeenCalledWith(expect.objectContaining({ id: 'user-m1' }), 'fresh');
   });
@@ -4255,7 +4255,7 @@ describe('user message body sizing', () => {
     const ellipsis = container.querySelector<HTMLButtonElement>('[data-user-ellipsis]')!;
     expect(ellipsis).not.toBeNull();
     expect(ellipsis.textContent).toBe('……');
-    expect(ellipsis.hasAttribute('data-collapsible-toggle')).toBe(true);
+    expect(Object.hasOwn(ellipsis.dataset, "collapsibleToggle")).toBe(true);
 
     await act(async () => {
       ellipsis.click();
@@ -4412,7 +4412,7 @@ describe('user message body sizing', () => {
     const ellipsis = container.querySelector<HTMLButtonElement>('[data-user-ellipsis]')!;
     expect(ellipsis).not.toBeNull();
     expect(ellipsis.textContent).toBe('……');
-    expect(ellipsis.hasAttribute('data-content-continuation-action')).toBe(true);
+    expect(Object.hasOwn(ellipsis.dataset, "contentContinuationAction")).toBe(true);
 
     await act(async () => {
       ellipsis.click();
@@ -4452,7 +4452,7 @@ describe('user message body sizing', () => {
     );
     const ellipsis = container.querySelector<HTMLButtonElement>('[data-user-ellipsis]')!;
     expect(ellipsis).not.toBeNull();
-    expect(ellipsis.parentElement?.getAttribute('data-content-continuation')).toBe('error');
+    expect(ellipsis.parentElement.dataset.contentContinuation).toBe('error');
     expect(ellipsis.textContent).toBe('… ↺');
     expect(ellipsis.getAttribute('aria-label')).toBe('Try again');
     expect(ellipsis.disabled).toBe(false);
@@ -4730,7 +4730,7 @@ function currentVirtualAnchor(container: HTMLDivElement): { blockId: string; off
   const items = [...container.querySelectorAll<HTMLElement>('[data-transcript-virtual-item]')];
   const item = items
     .filter((candidate) => virtualItemStart(candidate) <= scroll.scrollTop)
-    .sort((left, right) => virtualItemStart(right) - virtualItemStart(left))[0] ?? items[0]!;
+    .toSorted((left, right) => virtualItemStart(right) - virtualItemStart(left))[0] ?? items[0]!;
   return {
     blockId: item.querySelector<HTMLElement>('[data-block-id]')!.dataset['blockId']!,
     offset: virtualItemStart(item) - scroll.scrollTop,
@@ -4839,7 +4839,7 @@ describe('virtualized transcript scrolling', () => {
     expect(container.querySelectorAll('[data-prompt-failed-entry]')).toHaveLength(0);
     const toggle = row.querySelector('button[aria-expanded]') as HTMLButtonElement;
     await act(async () => { toggle.click(); });
-    expect([...container.querySelectorAll('[data-prompt-failed-entry]')].map((el) => el.getAttribute('data-prompt-failed-entry')))
+    expect([...container.querySelectorAll('[data-prompt-failed-entry]')].map((el) => el.dataset.promptFailedEntry))
       .toEqual(['failed', 'failed', 'aborted']);
   });
 
@@ -5903,7 +5903,7 @@ describe('virtualized transcript scrolling', () => {
       const scroll = this.closest<HTMLElement>('[data-transcript-scroll]');
       const row = this.closest<HTMLElement>('[data-transcript-virtual-item]');
       if (scroll === null) return original.call(this);
-      const inset = this.hasAttribute('data-block-id') ? row?.dataset['index'] === '0' ? topEdgeInset : postPrependInset : 0;
+      const inset = Object.hasOwn(this.dataset, "blockId") ? row?.dataset['index'] === '0' ? topEdgeInset : postPrependInset : 0;
       const top = row === null ? 0 : virtualItemStart(row) - scroll.scrollTop + inset;
       const height = row === null ? scroll.clientHeight : row.offsetHeight;
       return { x: 0, y: top, top, bottom: top + height, left: 0, right: 760, width: 760, height, toJSON: () => ({}) };
@@ -5946,7 +5946,7 @@ describe('virtualized transcript scrolling', () => {
       const scroll = this.closest<HTMLElement>('[data-transcript-scroll]');
       const row = this.closest<HTMLElement>('[data-transcript-virtual-item]');
       if (scroll === null) return original.call(this);
-      const top = row === null ? 0 : virtualItemStart(row) - scroll.scrollTop + (this.hasAttribute('data-block-id') ? inset : 0);
+      const top = row === null ? 0 : virtualItemStart(row) - scroll.scrollTop + (Object.hasOwn(this.dataset, "blockId") ? inset : 0);
       const height = row === null ? scroll.clientHeight : row.offsetHeight;
       return { x: 0, y: top, top, bottom: top + height, left: 0, right: 760, width: 760, height, toJSON: () => ({}) };
     });
@@ -7007,7 +7007,7 @@ describe('canonical mount and key stability', () => {
     await renderSettled(root, transcriptTree(controller));
     const after = container.querySelector(`[data-block-id="agent-frame-${ASSISTANT_FRAME_ID}"]`);
     expect(after).not.toBeNull();
-    expect(after?.getAttribute('data-block-id')).toBe(before?.getAttribute('data-block-id'));
+    expect(after.dataset.blockId).toBe(before.dataset.blockId);
     controller.close();
   });
 
@@ -7067,7 +7067,7 @@ describe('canonical mount and key stability', () => {
       </>,
     );
     expect(container.querySelector<HTMLTextAreaElement>('[data-composer]') === document.activeElement
-      || document.activeElement?.getAttribute('data-composer') === '').toBe(true);
+      || document.activeElement.dataset.composer === '').toBe(true);
     controller.close();
   });
 
@@ -7125,13 +7125,13 @@ describe('external executor badge', () => {
     const badges = [...container.querySelectorAll('[data-turn-execution]')];
     expect(badges).toHaveLength(1);
     const badge = badges[0]!;
-    expect(badge.parentElement?.getAttribute('data-block-id')).toBe('user-t1');
+    expect(badge.parentElement.dataset.blockId).toBe('user-t1');
     expect(badge.textContent).toContain('Grok · ACP');
     // A quiet "Partial record" note: loss codes stay machine data, the
     // tooltip reads each loss in words.
     const degraded = badge.querySelector('[data-turn-degraded]');
     expect(degraded?.textContent).toContain('Partial record');
-    expect(degraded?.getAttribute('data-loss-codes')).toBe('acp_no_step_boundaries tool_output_summary_only');
+    expect(degraded.dataset.lossCodes).toBe('acp_no_step_boundaries tool_output_summary_only');
     expect(badge.textContent).not.toContain('acp_no_step_boundaries');
     expect(degraded?.getAttribute('title')).toContain('step boundaries');
   });
@@ -7444,7 +7444,7 @@ describe('subagent timeline dual form (G-4)', () => {
     expect(container.querySelectorAll('[data-subagent-id="agent-1"]')).toHaveLength(1);
     expect(container.querySelector('[data-tool-id="call-agent-1"]')).toBeNull();
     // A delivery carries its own message, so it stays; restated states go.
-    const events = [...container.querySelectorAll('[data-subagent-event]')].map((row) => row.getAttribute('data-agent-event'));
+    const events = [...container.querySelectorAll('[data-subagent-event]')].map((row) => row.dataset.agentEvent);
     expect(events).toEqual(['sent']);
     const card = container.querySelector('[data-subagent-id="agent-1"]');
     expect(card?.textContent).toContain('Researcher');
@@ -7603,7 +7603,7 @@ describe('subagent timeline dual form (G-4)', () => {
       opened,
     );
     const card = container.querySelector('[data-subagent-id="agent-done"]');
-    expect(card?.getAttribute('data-card-form')).toBe('compact');
+    expect(card.dataset.cardForm).toBe('compact');
     expect(card?.textContent).toContain('Mapped the whole protocol surface.');
     expect(card?.textContent).toContain('1m 30s');
     expect(card?.textContent).toContain('3 tool');
@@ -7632,7 +7632,7 @@ describe('subagent timeline dual form (G-4)', () => {
       [],
     );
     const card = () => container.querySelector('[data-subagent-id="agent-live"]');
-    expect(card()?.getAttribute('data-card-form')).toBe('full');
+    expect(card().dataset.cardForm).toBe('full');
     // The card-form control leads the card (its own diagonal-arrows mark);
     // the invocation-details chevron trails — never two chevrons side by side.
     const collapseButton = card()!.querySelector('[data-card-collapse]')!;
@@ -7645,12 +7645,12 @@ describe('subagent timeline dual form (G-4)', () => {
     await act(async () => {
       flushSync(() => { click(collapseButton); });
     });
-    expect(card()?.getAttribute('data-card-form')).toBe('compact');
+    expect(card().dataset.cardForm).toBe('compact');
     // Manual override wins over the auto rule: still compact after republish.
     await act(async () => {
       flushSync(() => { click(card()!.querySelector('[data-card-expand]')!); });
     });
-    expect(card()?.getAttribute('data-card-form')).toBe('full');
+    expect(card().dataset.cardForm).toBe('full');
   });
 
   it('lets the user expand a terminal card and keeps it expanded', async () => {
@@ -7659,7 +7659,7 @@ describe('subagent timeline dual form (G-4)', () => {
       [],
     );
     const card = () => container.querySelector('[data-subagent-id="agent-done"]');
-    expect(card()?.getAttribute('data-card-form')).toBe('compact');
+    expect(card().dataset.cardForm).toBe('compact');
     // Same reading order as the full card: the form control (expand mark)
     // comes before the invocation-details toggle.
     const expandButton = card()!.querySelector('[data-card-expand]')!;
@@ -7671,7 +7671,7 @@ describe('subagent timeline dual form (G-4)', () => {
     await act(async () => {
       flushSync(() => { click(expandButton); });
     });
-    expect(card()?.getAttribute('data-card-form')).toBe('full');
+    expect(card().dataset.cardForm).toBe('full');
     expect(card()?.textContent).toContain('the task brief');
   });
 
@@ -7745,17 +7745,17 @@ describe('subagent timeline dual form (G-4)', () => {
     it('folds a nested agent that had already finished to one summary line', async () => {
       const container = await renderWithAgents([leadBlock], [], tree({ done: 'completed' }));
       const row = card(container, 'done')!;
-      expect(row.getAttribute('data-card-form')).toBe('compact');
-      expect(row.getAttribute('data-nested-folded')).toBe('true');
+      expect(row.dataset.cardForm).toBe('compact');
+      expect(row.dataset.nestedFolded).toBe('true');
       expect(row.textContent).toContain('done result.');
       expect(row.textContent).not.toContain('More detail');
-      expect(card(container, 'lead')?.getAttribute('data-card-form')).toBe('full');
+      expect(card(container, 'lead').dataset.cardForm).toBe('full');
     });
 
     it('never folds a nested agent that is running, waiting on you or failed', async () => {
       const container = await renderWithAgents([leadBlock], [], tree({ live: 'running', asks: 'suspended', broke: 'failed' }));
       for (const id of ['live', 'asks', 'broke']) {
-        expect(card(container, id)?.getAttribute('data-card-form')).toBe('full');
+        expect(card(container, id).dataset.cardForm).toBe('full');
         expect(card(container, id)?.hasAttribute('data-nested-folded')).toBe(false);
       }
     });
@@ -7767,9 +7767,9 @@ describe('subagent timeline dual form (G-4)', () => {
         transcriptEl(transcriptState([leadBlock]), { forest: tree({ worker: status }), onOpenAgent: () => {} }),
       );
       await render('running');
-      expect(card(container, 'worker')?.getAttribute('data-card-form')).toBe('full');
+      expect(card(container, 'worker').dataset.cardForm).toBe('full');
       await render('completed');
-      expect(card(container, 'worker')?.getAttribute('data-card-form')).toBe('full');
+      expect(card(container, 'worker').dataset.cardForm).toBe('full');
     });
 
     it('tracks running agents even before their collapsed parent mounts them', async () => {
@@ -7779,8 +7779,8 @@ describe('subagent timeline dual form (G-4)', () => {
       expect(card(container, 'worker')).toBeNull();
       await render('completed');
       await act(async () => { click(container.querySelector('[data-card-expand="lead"]')!); });
-      await act(async () => { click([...container.querySelectorAll('button')].find((button) => button.getAttribute('data-subagent-children') === 'lead')!); });
-      expect(card(container, 'worker')?.getAttribute('data-card-form')).toBe('full');
+      await act(async () => { click([...container.querySelectorAll('button')].find((button) => button.dataset.subagentChildren === 'lead')!); });
+      expect(card(container, 'worker').dataset.cardForm).toBe('full');
     });
 
     it('folds direct children in a child timeline only after leaving and returning', async () => {
@@ -7788,12 +7788,12 @@ describe('subagent timeline dual form (G-4)', () => {
       const render = (status: 'running' | 'completed', visible = true) => renderSettled(root, <Transcript agentId="lead" visible={visible} state={transcriptState([lifecycleSubagentBlock('worker', { parentAgentId: 'lead', status, summary: 'Result.' })])} onLoadOlder={() => Promise.resolve(false)} onResolveApproval={noopActions} onAnswerQuestion={noopActions} onDismissQuestion={noopActions} />);
       await render('running');
       await render('completed');
-      expect(card(container, 'worker')?.getAttribute('data-card-form')).toBe('full');
+      expect(card(container, 'worker').dataset.cardForm).toBe('full');
       await render('completed', false);
       await render('completed');
-      expect(card(container, 'worker')?.getAttribute('data-nested-folded')).toBe('true');
+      expect(card(container, 'worker').dataset.nestedFolded).toBe('true');
       await act(async () => { click(container.querySelector('[data-card-expand="worker"]')!); });
-      expect(card(container, 'worker')?.getAttribute('data-card-form')).toBe('full');
+      expect(card(container, 'worker').dataset.cardForm).toBe('full');
     });
 
     it('opens a folded nested agent on click and keeps it open', async () => {
@@ -7802,8 +7802,8 @@ describe('subagent timeline dual form (G-4)', () => {
       expect(toggle.textContent).toBe('1 child');
       await act(async () => { container.querySelector<HTMLButtonElement>('[data-card-expand="done"]')!.click(); });
       const expandedChild = card(container, 'done')!;
-      expect(expandedChild.getAttribute('data-card-form')).toBe('full');
-      expect(expandedChild.getAttribute('data-agent-depth')).toBe('1');
+      expect(expandedChild.dataset.cardForm).toBe('full');
+      expect(expandedChild.dataset.agentDepth).toBe('1');
       expect(expandedChild.querySelector('.bg-panel')).toBeNull();
       expect(card(container, 'lead')?.querySelector('.bg-panel')).not.toBeNull();
     });
@@ -7843,7 +7843,7 @@ describe('a dispatch card lays out only the descendants it provably created', ()
       expect(card(container, 'agent-3')).not.toBeNull();
       expect(card(container, 'agent-1')).toBeNull();
       const folded = group(container)!;
-      expect(folded.getAttribute('data-other-descendants')).toBe('1');
+      expect(folded.dataset.otherDescendants).toBe('1');
       expect(folded.textContent).toContain('Other subagents');
       expect(groupToggle(container).getAttribute('aria-expanded')).toBe('false');
     });
@@ -7908,7 +7908,7 @@ describe('a dispatch card lays out only the descendants it provably created', ()
       ));
       expect(card(container, 'agent-1')).toBeNull();
       expect(card(container, 'agent-3')).toBeNull();
-      expect(group(container)?.getAttribute('data-other-descendants')).toBe('2');
+      expect(group(container).dataset.otherDescendants).toBe('2');
       await act(async () => { groupToggle(container).click(); });
       expect(card(container, 'agent-1')).not.toBeNull();
       expect(card(container, 'agent-3')).not.toBeNull();
@@ -7937,7 +7937,7 @@ describe('a dispatch card lays out only the descendants it provably created', ()
       );
       expect(card(container, 'agent-1')).toBeNull();
       expect(card(container, 'agent-3')).toBeNull();
-      expect(group(container)?.getAttribute('data-other-descendants')).toBe('2');
+      expect(group(container).dataset.otherDescendants).toBe('2');
     });
 
     it('keeps two dispatch cards for one agent independent, so opening one group opens only that one', async () => {
@@ -7973,7 +7973,7 @@ describe('a dispatch card lays out only the descendants it provably created', ()
       // Both cards fold the same historical descendant, so both groups exist.
       const groups = page_groups(container);
       expect(groups.length).toBe(2);
-      expect(groups.every((row) => row.getAttribute('data-other-descendants') === '1')).toBe(true);
+      expect(groups.every((row) => row.dataset.otherDescendants === '1')).toBe(true);
 
       // Opening the first group's group must not open the second's.
       await act(async () => {
@@ -7998,7 +7998,7 @@ describe('a dispatch card lays out only the descendants it provably created', ()
           { agentId: 'agent-5', parentAgentId: 'agent-3', status: 'completed' },
         ]),
       );
-      expect(group(container)?.getAttribute('data-other-descendants')).toBe('1');
+      expect(group(container).dataset.otherDescendants).toBe('1');
       expect(card(container, 'agent-1')).toBeNull();
       expect(card(container, 'agent-4')).toBeNull();
       expect(card(container, 'agent-3')).not.toBeNull();
@@ -8029,7 +8029,7 @@ describe('a dispatch card lays out only the descendants it provably created', ()
       const render = () => renderSettled(root, transcriptEl(transcriptState([leadBlock]), { forest: tree(), onOpenAgent: () => {} }));
       await render();
       await act(async () => { groupToggle(container).click(); });
-      expect(group(container)?.getAttribute('data-other-descendants-open')).toBe('true');
+      expect(group(container).dataset.otherDescendantsOpen).toBe('true');
       expect(card(container, 'agent-1')).not.toBeNull();
 
       // A status update must not reopen what the reader closed.
@@ -8061,9 +8061,9 @@ describe('a dispatch card lays out only the descendants it provably created', ()
     );
     // Neither suspension nor an active grandchild inflates a card.
     const cards = [...container.querySelectorAll('[data-card-form]')];
-    const byId = new Map(cards.map((card) => [card.getAttribute('data-subagent-id'), card]));
-    expect(byId.get('agent-suspended')?.getAttribute('data-card-form')).toBe('compact');
-    expect(byId.get('agent-parent')?.getAttribute('data-card-form')).toBe('compact');
+    const byId = new Map(cards.map((card) => [card.dataset.subagentId, card]));
+    expect(byId.get('agent-suspended').dataset.cardForm).toBe('compact');
+    expect(byId.get('agent-parent').dataset.cardForm).toBe('compact');
   });
 
   it('keeps every settled card visible in order and marks the failed one', async () => {
@@ -8082,7 +8082,7 @@ describe('a dispatch card lays out only the descendants it provably created', ()
     // All three stay on the timeline in time order — no counter swallows the
     // two that happened to succeed.
     const visible = [...container.querySelectorAll('[data-card-form]')];
-    expect(visible.map((card) => card.getAttribute('data-subagent-id'))).toEqual([
+    expect(visible.map((card) => card.dataset.subagentId)).toEqual([
       'agent-a',
       'agent-b',
       'agent-c',
@@ -8106,7 +8106,7 @@ describe('a dispatch card lays out only the descendants it provably created', ()
       [],
     );
     const card = container.querySelector('[data-subagent-id="agent-live"]');
-    expect(card?.getAttribute('data-card-form')).toBe('full');
+    expect(card.dataset.cardForm).toBe('full');
     expect(card?.textContent).not.toContain('Not reported');
     expect(card?.textContent).not.toContain('0 tool');
   });
@@ -8180,7 +8180,7 @@ describe('a dispatch card lays out only the descendants it provably created', ()
       forest,
     );
     const card = container.querySelector('[data-subagent-id="agent-live"]');
-    expect(card?.getAttribute('data-card-form')).toBe('full');
+    expect(card.dataset.cardForm).toBe('full');
     expect(card?.textContent).toContain('new-route/k3-256k');
     expect(card?.textContent).not.toContain('old-route/k3');
     expect(card?.textContent).not.toContain('stale quota error');
@@ -8382,7 +8382,7 @@ describe('a dispatch card lays out only the descendants it provably created', ()
     await renderSettled(root, transcriptEl(state, { forest: makeForest('running') }));
     const liveGroup = container.querySelector('[data-subagent-group="5"]')!;
     expect(liveGroup).not.toBeNull();
-    expect(liveGroup.getAttribute('data-subagent-group-done')).toBe('4');
+    expect(liveGroup.dataset.subagentGroupDone).toBe('4');
     const allRowsWhileRunning = [...container.querySelectorAll('[data-transcript-virtual-item]')];
     const groupRowIndex = allRowsWhileRunning.findIndex((row) => row.contains(liveGroup));
     const turn2329RowIndex = allRowsWhileRunning.findIndex((row) => row.textContent?.includes('Continue on next topic'));
@@ -8392,8 +8392,8 @@ describe('a dispatch card lays out only the descendants it provably created', ()
     await renderSettled(root, transcriptEl(state, { forest: makeForest('lost') }));
     const settledGroup = container.querySelector('[data-subagent-group="5"]')!;
     expect(settledGroup).not.toBeNull();
-    expect(settledGroup.getAttribute('data-subagent-group-done')).toBe('5');
-    expect(settledGroup.hasAttribute('data-subagent-group-settled')).toBe(true);
+    expect(settledGroup.dataset.subagentGroupDone).toBe('5');
+    expect(Object.hasOwn(settledGroup.dataset, "subagentGroupSettled")).toBe(true);
     expect(settledGroup.querySelector('[data-subagent-group-status] [role="img"]')).toBeNull();
     expect(settledGroup.textContent).toContain('5/5 done');
     expect(settledGroup.textContent).toContain('2 failed');
@@ -8771,8 +8771,8 @@ describe('background task notification folding (TUI-01)', () => {
       (node) => node.closest('[data-agent-event="sent"]')!,
     );
     expect(deliveredRows).toHaveLength(2);
-    expect(deliveredRows[0]?.getAttribute('data-agent-message-id')).toBe('msg-web-1');
-    expect(deliveredRows[1]?.getAttribute('data-agent-message-id')).toBe('msg-web-2');
+    expect(deliveredRows[0].dataset.agentMessageId).toBe('msg-web-1');
+    expect(deliveredRows[1].dataset.agentMessageId).toBe('msg-web-2');
     const toggleBtn = (deliveredRows[0]!.querySelector('[data-invocation-toggle]') ??
       deliveredRows[0]!.querySelector('[data-activity-toggle]')) as HTMLElement;
     await act(async () => { click(toggleBtn); });
@@ -8908,11 +8908,12 @@ describe('terminal pile-up folding (timeline tail)', () => {
       { turnTail: stoppedTail },
     );
 
-    // Every one of the four failures is countable ON SCREEN rather than as a
-    // number in a summary the reader has to trust and then open.
+    // Every one of the four historical failures stays countable inline as a
+    // quiet superseded row rather than shouting as 4 stacked danger cards.
     expect(container.querySelector('[data-history-run]')).toBeNull();
-    expect(container.querySelectorAll('[data-notice-tone="danger"]')).toHaveLength(4);
-    expect(container.textContent).toContain('Prompt failed');
+    expect(container.querySelectorAll('[data-notice-superseded="true"]')).toHaveLength(4);
+    expect(container.querySelector('[data-timeline-error-callout]')).toBeNull();
+    expect(container.textContent).toContain('Turn failed');
     expect(container.textContent).toContain('Prompt aborted');
     expect(container.textContent).toContain('You stopped this turn');
     // The stopped tail still owns the latest outcome line.
@@ -8963,43 +8964,36 @@ describe('terminal pile-up folding (timeline tail)', () => {
     expect(container.querySelector('[data-turn-tail-state="failed"]')).not.toBeNull();
   });
 
-  it('quiets historical failure callouts ONLY after a strictly later committed completed turn', async () => {
-    const withoutCommit = await renderTranscript([
+  it('keeps a lone unresolved tail failure prominent and quiets earlier failures once a subsequent turn or retry follows', async () => {
+    const detailedFailNotice: Block = {
+      kind: 'notice',
+      id: 'notice-failed-old-fail',
+      text: 'Upstream 502 Bad Gateway',
+      tone: 'danger',
+      errorDetails: '{"status":502,"request_id":"req_502_tr"}',
+      i18n: { key: 'notice.promptFailed' },
+      turnId: 't1',
+    };
+
+    const activeTail = await renderTranscript([
       userBlock({ id: 'u1', text: 'turn 1', turnId: 't1' }),
-      failedNoticeBlock('old-fail', 't1'),
+      detailedFailNotice,
+    ]);
+    expect(activeTail.querySelectorAll('[data-notice-tone="danger"]')).toHaveLength(1);
+    expect(activeTail.querySelector('[data-timeline-error-callout]')).not.toBeNull();
+    expect(activeTail.querySelector('[data-notice-superseded="true"]')).toBeNull();
+    expect(activeTail.querySelector('[data-timeline-divider][data-notice-tone]')).toBeNull();
+
+    const supersededByNextTurn = await renderTranscript([
+      userBlock({ id: 'u1', text: 'turn 1', turnId: 't1' }),
+      detailedFailNotice,
       userBlock({ id: 'u2', text: '继续', turnId: 't2' }),
     ]);
-    expect(withoutCommit.querySelectorAll('[data-notice-tone="danger"]')).toHaveLength(1);
-    expect(withoutCommit.querySelector('[data-error-superseded="true"]')).toBeNull();
-    expect(withoutCommit.querySelector('[data-timeline-divider][data-notice-tone]')).toBeNull();
-
-    const withCommit = await renderTranscript(
-      [
-        userBlock({ id: 'u1', text: 'turn 1', turnId: 't1' }),
-        failedNoticeBlock('old-fail', 't1'),
-        userBlock({ id: 'u2', text: 'turn 2', turnId: 't2' }),
-        { ...assistantBlock('a2', 'recovered reply'), turnId: 't2' },
-      ],
-      undefined,
-      {
-        turnTerminals: {
-          t2: {
-            turnId: 't2',
-            state: 'completed',
-            endedAt: '2026-01-01T00:00:05.000Z',
-            durationMs: 1200,
-            ttftMs: 400,
-            usage: undefined,
-            tokensPerSecond: 12,
-          },
-        },
-      },
-    );
-    expect(withCommit.querySelectorAll('[data-notice-tone="danger"]')).toHaveLength(0);
-    const quietNotice = withCommit.querySelector<HTMLElement>('[data-notice-superseded="true"]');
+    expect(supersededByNextTurn.querySelectorAll('[data-notice-tone="danger"]')).toHaveLength(0);
+    const quietNotice = supersededByNextTurn.querySelector<HTMLElement>('[data-notice-superseded="true"]');
     expect(quietNotice).not.toBeNull();
     expect(quietNotice?.hasAttribute('data-activity-row')).toBe(true);
-    expect(withCommit.querySelector('[data-timeline-error-callout]')).toBeNull();
+    expect(supersededByNextTurn.querySelector('[data-timeline-error-callout]')).toBeNull();
     expect(quietNotice?.querySelector('[data-copy-state]')).not.toBeNull();
   });
 
@@ -9022,7 +9016,7 @@ describe('terminal pile-up folding (timeline tail)', () => {
     // The pending question is still the current turn, so it keeps the full
     // card in the conversation lane; the answered one became a settled record.
     const lane = (blockId: string) =>
-      container.querySelector(`[data-block-id="${blockId}"]`)?.getAttribute('data-timeline-lane');
+      container.querySelector(`[data-block-id="${blockId}"]`).dataset.timelineLane;
     expect(lane('question-pending')).toBe('conversation');
     expect(lane('question-q1')).toBe('activity');
     expect(container.textContent).toContain('Pick one');
@@ -9147,13 +9141,13 @@ describe('read-run folding (fold-steps)', () => {
     await withFold(true, async () => {
       const container = await renderTranscript(reads());
       const run = container.querySelector('[data-read-run]');
-      expect(run?.getAttribute('data-read-run')).toBe('3');
+      expect(run.dataset.readRun).toBe('3');
       expect(run?.textContent).toContain('read plan.ts, notes.ts');
       expect(run?.textContent).toContain('searched TODO');
       expect(container.querySelectorAll('[data-tool-id]')).toHaveLength(0);
       // Expand: the members hang in original order on the nested spine.
       await act(async () => { click(run!.querySelector('button')!); });
-      const order = [...container.querySelectorAll('[data-tool-id]')].map((el) => el.getAttribute('data-tool-id'));
+      const order = [...container.querySelectorAll('[data-tool-id]')].map((el) => el.dataset.toolId);
       expect(order).toEqual(['plan', 'notes', 'grep']);
       const nestedShell = container.querySelector('[data-tool-id="plan"] [data-activity-toggle]')!;
       expect(nestedShell.className).toContain('-ml-[17px]');
@@ -9172,7 +9166,7 @@ describe('read-run folding (fold-steps)', () => {
       const fold = container.querySelector('[data-history-fold]')!;
       const run = container.querySelector('[data-read-run]')!;
       expect(fold).not.toBeNull();
-      expect(run.getAttribute('data-read-run')).toBe('3');
+      expect(run.dataset.readRun).toBe('3');
       expect(run.querySelector('.spinner')).not.toBeNull();
       expect(fold.querySelector('.spinner')).toBeNull();
       await act(async () => { click(fold.querySelector('button')!); });
@@ -9395,7 +9389,7 @@ describe('settled history folds and the unified locate entry', () => {
     const rect = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
       const scroll = this.closest<HTMLElement>('[data-transcript-scroll]');
       const row = this.closest<HTMLElement>('[data-transcript-virtual-item]');
-      const memberInset = this.dataset['blockId'] === 'th1' && this.hasAttribute('data-fold-member') ? 0 : 0;
+      const memberInset = this.dataset['blockId'] === 'th1' && Object.hasOwn(this.dataset, "foldMember") ? 0 : 0;
       const top = row === null ? 0 : virtualItemStart(row) + memberInset - (scroll?.scrollTop ?? 0);
       return { x: 0, y: top, top, bottom: top + this.offsetHeight, left: 0, right: 760, width: 760, height: this.offsetHeight, toJSON: () => ({}) };
     });
@@ -9505,25 +9499,25 @@ describe('settled history folds and the unified locate entry', () => {
         const fold = () => container.querySelector<HTMLElement>('[data-history-fold]')!;
         const originalKey = fold().closest<HTMLElement>('[data-block-id]')!.dataset['blockId'];
         await act(async () => { click(fold().querySelector('[data-activity-toggle]')!); });
-        expect(fold().hasAttribute('data-history-fold-open')).toBe(true);
+        expect(Object.hasOwn(fold().dataset, "historyFoldOpen")).toBe(true);
         expect(begin).toHaveBeenCalledWith('main', { kind: 'turn', id: 't1' }, ['steps']);
         const readers = begin.mock.calls.length;
         await render(['canonical-prefix']);
         expect(fold().closest<HTMLElement>('[data-block-id]')!.dataset['blockId']).not.toBe(originalKey);
-        expect(fold().hasAttribute('data-history-fold-open')).toBe(true);
+        expect(Object.hasOwn(fold().dataset, "historyFoldOpen")).toBe(true);
         const rekeyedFoldId = fold().closest<HTMLElement>('[data-block-id]')!.dataset['blockId'];
         expect(container.querySelectorAll(`[data-fold-member][data-fold-parent="${rekeyedFoldId}"]`).length).toBeGreaterThan(0);
         expect(container.querySelectorAll('[data-history-fold-open]')).toHaveLength(1);
         expect(begin).toHaveBeenCalledTimes(readers);
         expect(release).not.toHaveBeenCalled();
         await render(['earlier-prefix', 'canonical-prefix']);
-        expect(fold().hasAttribute('data-history-fold-open')).toBe(true);
+        expect(Object.hasOwn(fold().dataset, "historyFoldOpen")).toBe(true);
         expect(release).not.toHaveBeenCalled();
         await act(async () => { click(fold().querySelector('[data-activity-toggle]')!); });
-        expect(fold().hasAttribute('data-history-fold-open')).toBe(false);
+        expect(Object.hasOwn(fold().dataset, "historyFoldOpen")).toBe(false);
         expect(release).toHaveBeenCalledTimes(1);
         await render(['earliest-prefix', 'earlier-prefix', 'canonical-prefix']);
-        expect(fold().hasAttribute('data-history-fold-open')).toBe(false);
+        expect(Object.hasOwn(fold().dataset, "historyFoldOpen")).toBe(false);
         expect(begin).toHaveBeenCalledTimes(readers);
       } finally { begin.mockRestore(); controller.close(); }
     } finally { writeSettings({ foldSteps: false }); }
@@ -9749,7 +9743,7 @@ describe('settled history folds and the unified locate entry', () => {
       expect(transcriptDistanceFromEnd(scroll)).toBeLessThanOrEqual(1);
 
       const items = [...container.querySelectorAll<HTMLElement>('[data-transcript-virtual-item]')]
-        .sort((left, right) => Number(left.dataset['index']) - Number(right.dataset['index']));
+        .toSorted((left, right) => Number(left.dataset['index']) - Number(right.dataset['index']));
       for (let i = 1; i < items.length; i += 1) {
         const prevEnd = virtualItemStart(items[i - 1]!) + items[i - 1]!.offsetHeight;
         expect(virtualItemStart(items[i]!)).toBeGreaterThanOrEqual(prevEnd);
@@ -10058,7 +10052,7 @@ describe('settled history folds and the unified locate entry', () => {
       const startRowIds = [...container.querySelectorAll<HTMLElement>('[data-transcript-virtual-item] > div > [data-transcript-lane] > [data-block-id]')]
         .map((el) => el.dataset['blockId']);
       expect(startRowIds).toEqual(['u-start', 'turn-gap-t1', 'a-start']);
-      expect(container.querySelector('[data-turn-gap="start"]')?.getAttribute('data-turn-gap-reason')).toBe('partial');
+      expect(container.querySelector('[data-turn-gap="start"]').dataset.turnGapReason).toBe('partial');
       expect(container.querySelector('[data-block-id="turn-gap-t0"]')).toBeNull();
       expect(container.querySelector('[data-history-preview]')).toBeNull();
       expect(previewReleases.get('t1')?.length).toBeGreaterThan(0);
@@ -10192,7 +10186,7 @@ describe('settled history folds and the unified locate entry', () => {
       expect(container.querySelector('[data-block-id="a1"]')).not.toBeNull();
       const staleRow = container.querySelector('[data-turn-gap-reason="stale"]');
       expect(staleRow).not.toBeNull();
-      expect(staleRow?.getAttribute('data-turn-structure')).toBe('loading');
+      expect(staleRow.dataset.turnStructure).toBe('loading');
       expect(staleRow?.textContent).toContain('Updated while you were away');
       expect(container.querySelector('[data-transcript-refreshing]')?.textContent).toContain('Catching up');
 
@@ -10823,7 +10817,7 @@ describe('folding the live turn and what the agent looked at (FOLDING.md)', () =
     const render = (blocks: Block[]) => renderSettled(root, virtualTranscript(transcriptState(blocks, { busy: true })));
     await render([user, step('s1'), step('s2'), look('m1'), look('m2')]);
     const latest = container.querySelector('[data-media-run]');
-    expect(latest?.getAttribute('data-media-run')).toBe('2');
+    expect(latest.dataset.mediaRun).toBe('2');
     expect(latest?.hasAttribute('data-media-run-latest')).toBe(true);
     expect(latest?.textContent).toContain('Viewed images');
     await act(async () => { latest?.querySelectorAll<HTMLButtonElement>('[data-media-thumb] button').forEach((button) => button.click()); });
@@ -10851,13 +10845,13 @@ describe('folding the live turn and what the agent looked at (FOLDING.md)', () =
     };
     await render([user, step('s1'), attached]);
     const attachedRun = container.querySelector('[data-media-run]');
-    expect(attachedRun?.getAttribute('data-media-run')).toBe('1');
+    expect(attachedRun.dataset.mediaRun).toBe('1');
     expect(attachedRun?.querySelector('[data-media-thumb]')?.getAttribute('title')).toBe('answer.png');
     // The same file, now reported twice (content part and reference): one slot.
     const described: Block = { ...look('a2'), media: [{ kind: 'image', url: 'data:image/png;base64,iVBORw0KGgo=', name: 'a2.png', mime: 'image/png' }] };
     await render([user, step('s1'), described]);
     const deduped = container.querySelector('[data-media-run]');
-    expect(deduped?.getAttribute('data-media-run')).toBe('1');
+    expect(deduped.dataset.mediaRun).toBe('1');
     expect(deduped?.querySelectorAll('[data-media-thumb]')).toHaveLength(1);
     // The wire adapter aligns attachment IDs to output media parts by index.
     // One image may have a canonical session file ID and an inline output URL,
@@ -10917,7 +10911,7 @@ describe('folding the live turn and what the agent looked at (FOLDING.md)', () =
     for (const busy of [true, false]) {
       await renderSettled(root, virtualTranscript(transcriptState(blocks, { busy })));
       const run = container.querySelector('[data-media-run]');
-      expect(run?.getAttribute('data-media-run')).toBe('2');
+      expect(run.dataset.mediaRun).toBe('2');
       expect(run?.textContent).toContain('3 images');
       expect(run?.querySelectorAll('[data-media-thumb]')).toHaveLength(3);
       expect(run?.querySelector('[data-outcome="failed"]')).not.toBeNull();
@@ -11462,7 +11456,7 @@ describe('semantic tool cards', () => {
       target: { scope: 'persona', id: 'm_persona', expected_revision: '1' },
       status: 'active', revision: '1', operation_id: 'op_persona',
     })));
-    expect(container.querySelector('[data-memory-tool-scope]')?.getAttribute('data-memory-scope-kind')).toBe('persona');
+    expect(container.querySelector('[data-memory-tool-scope]').dataset.memoryScopeKind).toBe('persona');
     expect(container.querySelector('[data-memory-tool-scope]')?.textContent).toContain('Persona');
   });
 
@@ -11581,14 +11575,14 @@ describe('Kiki hook injections', () => {
     expect(container.querySelector('[data-kiki-hook="claude:SessionStart"]')).toBeNull();
     await act(async () => { click(container.querySelector('[data-history-fold] [data-activity-toggle]')!); });
     const row = container.querySelector('[data-kiki-hook="claude:SessionStart"]')!;
-    expect(row.getAttribute('data-hook-outcome')).toBe('injected');
+    expect(row.dataset.hookOutcome).toBe('injected');
     expect(row.textContent).toContain('Kiki added context for Claude Code');
     expect(row.textContent).toContain('Session start');
     expect(row.textContent).toContain('Memory, Goal');
     expect(row.textContent).not.toContain('Prefers pnpm');
     expect(row.querySelector('[data-hook-prepared]')).toBeNull();
     await act(async () => { click(row.querySelector('button')!); });
-    const parts = [...row.querySelectorAll('[data-kiki-hook-part]')].map((part) => part.getAttribute('data-kiki-hook-part'));
+    const parts = [...row.querySelectorAll('[data-kiki-hook-part]')].map((part) => part.dataset.kikiHookPart);
     expect(parts).toEqual(['memory', 'goal_state']);
     expect(row.textContent).toContain('Prefers pnpm over npm.');
     expect(row.textContent).not.toContain('[Kiki memory]');
@@ -11600,7 +11594,7 @@ describe('Kiki hook injections', () => {
     expect(container.querySelector('[data-kiki-hook="codex:PreCompact"]')).toBeNull();
     await act(async () => { click(container.querySelector('[data-history-fold] [data-activity-toggle]')!); });
     const row = container.querySelector('[data-kiki-hook="codex:PreCompact"]')!;
-    expect(row.getAttribute('data-hook-outcome')).toBe('prepared');
+    expect(row.dataset.hookOutcome).toBe('prepared');
     expect(row.querySelector('[data-hook-prepared]')?.textContent).toBe('Prepared, not injected');
     expect(row.textContent).toContain('Kiki prepared a handoff for Codex');
     expect(row.textContent).not.toContain('added context');
@@ -12280,7 +12274,7 @@ describe('virtualizer scroll row-measurement guards and compact assistant row ac
     await settleVirtualizer();
 
     const rows = [...container.querySelectorAll<HTMLElement>('[data-transcript-virtual-item]')];
-    const lastRow = rows[rows.length - 1]!;
+    const lastRow = rows.at(-1)!;
     const lastItemEnd = virtualItemStart(lastRow) + lastRow.offsetHeight;
 
     const initialTailHeight = 148;
@@ -12511,7 +12505,7 @@ describe('virtualizer scroll row-measurement guards and compact assistant row ac
     const turn140Users = [...container.querySelectorAll('[data-turn-id="t140"]')]
       .filter((el) => el.textContent?.includes('TURN_MARKER_000140'));
     expect(turn140Users).toHaveLength(1);
-    expect(turn140Users[0]?.getAttribute('data-block-id')).toBe('user-msg-user-140');
+    expect(turn140Users[0].dataset.blockId).toBe('user-msg-user-140');
 
     // Orphan t151 header recovery: synthetic user-prompt-151 carrying promptId='prompt-151'
     // collapses with recovered canonical user-msg-user-151 in the same turnId.
@@ -12532,7 +12526,7 @@ describe('virtualizer scroll row-measurement guards and compact assistant row ac
     const turn151Users = [...recoveryContainer.querySelectorAll('[data-turn-id="t151"]')]
       .filter((el) => el.textContent?.includes('TURN_MARKER_000151'));
     expect(turn151Users).toHaveLength(1);
-    expect(turn151Users[0]?.getAttribute('data-block-id')).toBe('user-msg-user-151');
+    expect(turn151Users[0].dataset.blockId).toBe('user-msg-user-151');
 
     // Cold wire pair (t142): turn.prompt carries userMessageId='msg-user-142' + promptId='prompt-142',
     // while context.append_message projects id='user-msg-user-142' with userMessageId=undefined.
@@ -12553,11 +12547,11 @@ describe('virtualizer scroll row-measurement guards and compact assistant row ac
     const turn142PairUsers = [...wirePairContainer.querySelectorAll('[data-turn-id="t142"]')]
       .filter((el) => el.textContent?.includes('TURN_MARKER_000142'));
     expect(turn142PairUsers).toHaveLength(1);
-    expect(turn142PairUsers[0]?.getAttribute('data-block-id')).toBe('user-msg-user-142');
+    expect(turn142PairUsers[0].dataset.blockId).toBe('user-msg-user-142');
 
     // Distinct batched steers, distinct promptIds, and non-adjacent repeat after assistant reply stay separate.
     const turn141Users = [...container.querySelectorAll('[data-turn-id="t141"]')]
-      .filter((el) => el.getAttribute('data-block-id')?.startsWith('user-') === true);
+      .filter((el) => el.dataset.blockId?.startsWith('user-') === true);
     expect(turn141Users).toHaveLength(5);
 
     // Attachment-only (empty-text) messages never merge.
@@ -12566,7 +12560,7 @@ describe('virtualizer scroll row-measurement guards and compact assistant row ac
       userBlock({ id: 'user-prompt-142', turnId: 't142', text: '' }),
     ]);
     const turn142Users = [...attachContainer.querySelectorAll('[data-turn-id="t142"]')]
-      .filter((el) => el.getAttribute('data-block-id')?.startsWith('user-') === true);
+      .filter((el) => el.dataset.blockId?.startsWith('user-') === true);
     expect(turn142Users).toHaveLength(2);
 
     // Superseded failed ToolCard keeps quiet header and expands to full input/output inspection body.

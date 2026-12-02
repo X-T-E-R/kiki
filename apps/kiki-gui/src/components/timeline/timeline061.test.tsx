@@ -220,6 +220,55 @@ describe('0.6.1 failureText & TimelineErrorCallout (Release Gate 2)', () => {
     expect(steerEnded.querySelector('[data-error-message]')?.textContent).toContain('上一轮在插入前刚好结束');
     expect(steerEnded.querySelector('[data-error-meta]')).toBeNull();
   });
+
+  it('suppresses title/body synonym stutter, omits useless Copy on bare failures, keeps body-less active callout single-row, and renders superseded rows borderless', () => {
+    const onOpenProcess = vi.fn();
+    const bareActive = mount(
+      <TimelineErrorCallout
+        incidentId="inc-bare-active"
+        message="轮次失败"
+        actions={[{ id: 'open-process', label: '查看过程', onClick: onOpenProcess, navigation: true }]}
+      />,
+    );
+    expect(bareActive.querySelector('[data-error-title]')?.textContent).toBe('本轮失败');
+    expect(bareActive.querySelector('[data-error-message]')).toBeNull();
+    expect(bareActive.querySelector('[data-copy-state]')).toBeNull();
+    expect(bareActive.querySelector('[data-error-action="open-process"]')?.textContent).toBe('查看过程');
+
+    const bareSuperseded = mount(
+      <TimelineErrorCallout
+        incidentId="inc-bare-sup"
+        message="轮次失败"
+        superseded
+        actions={[{ id: 'open-process', label: '查看过程', onClick: onOpenProcess, navigation: true }]}
+      />,
+    );
+    const bareSupRoot = bareSuperseded.querySelector<HTMLElement>('[data-timeline-error-callout="inc-bare-sup"]')!;
+    expect(bareSupRoot.dataset['errorSuperseded']).toBe('true');
+    expect(bareSupRoot.className).not.toContain('border');
+    expect(bareSupRoot.className).not.toContain('bg-surface-subtle');
+    expect(bareSuperseded.querySelector('[data-copy-state]')).toBeNull();
+    expect(bareSuperseded.querySelector('[data-error-expand]')).toBeNull();
+    expect(bareSuperseded.querySelector('[data-error-action="open-process"]')?.textContent).toBe('查看过程');
+
+    const detailedSuperseded = mount(
+      <TimelineErrorCallout
+        incidentId="inc-detail-sup"
+        message="轮次失败: Upstream 502 Bad Gateway (request_id: req_502_clean)"
+        superseded
+        actions={[{ id: 'open-process', label: '查看过程', onClick: onOpenProcess, navigation: true }]}
+      />,
+    );
+    const detailRoot = detailedSuperseded.querySelector<HTMLElement>('[data-timeline-error-callout="inc-detail-sup"]')!;
+    expect(detailRoot.className).not.toContain('border');
+    expect(detailedSuperseded.querySelector('[data-error-summary]')?.textContent).toContain('Upstream 502 Bad Gateway');
+    expect(detailedSuperseded.querySelector('[data-error-summary]')?.textContent).not.toContain('轮次失败:');
+    expect(detailedSuperseded.querySelector('[data-copy-state]')).not.toBeNull();
+    const expandBtn = detailedSuperseded.querySelector<HTMLButtonElement>('[data-error-expand]')!;
+    act(() => { expandBtn.click(); });
+    expect(detailedSuperseded.querySelector('[data-error-message]')?.textContent).toContain('Upstream 502 Bad Gateway');
+    expect(detailedSuperseded.querySelector('[data-error-meta]')?.textContent).toContain('req_502_clean');
+  });
 });
 
 describe('0.6.1 TurnFootnote & TurnTailSurface (Release Gate 3)', () => {
@@ -303,8 +352,9 @@ describe('0.6.1 MobileTranscript parity (Reply & Message modes)', () => {
       { kind: 'system-reminder', id: 'r1', text: 'Follow strict review.', variant: 'model_steering', turnId: 't1', createdAt: '2026-11-25T00:00:01Z' },
       { kind: 'system-reminder', id: 'r2', text: 'Host runtime snapshot rev 1340.', variant: 'runtime_snapshot', turnId: 't1', createdAt: '2026-11-25T00:00:02Z' },
       { kind: 'notice', id: 'n-clear', text: 'cleared', tone: 'neutral', markerKind: 'context.clear', i18n: { key: 'transcript.marker.contextClear' }, createdAt: '2026-11-25T00:00:03Z' },
-      { kind: 'notice', id: 'n-int', text: 'compaction', tone: 'neutral', markerKind: 'compaction', compactionPhase: 'interrupted', i18n: { key: 'transcript.marker.compactionInterrupted' }, createdAt: '2026-11-25T00:00:04Z' },
+      { kind: 'notice', id: 'n-int-old', text: 'compaction', tone: 'neutral', markerKind: 'compaction', compactionPhase: 'interrupted', i18n: { key: 'transcript.marker.compactionInterrupted' }, createdAt: '2026-11-25T00:00:04Z' },
       { kind: 'assistant', id: 'a1', text: 'Done.', streaming: false, turnId: 't1', createdAt: '2026-11-25T00:00:05Z' },
+      { kind: 'notice', id: 'n-int', text: 'compaction', tone: 'neutral', markerKind: 'compaction', compactionPhase: 'interrupted', i18n: { key: 'transcript.marker.compactionInterrupted' }, createdAt: '2026-11-25T00:00:06Z' },
     ];
     const turnTail: TurnTailInfo = {
       turnId: 't1',
@@ -343,6 +393,7 @@ describe('0.6.1 MobileTranscript parity (Reply & Message modes)', () => {
       />,
     );
     expect(replyContainer.querySelector('[data-timeline-divider][data-notice-key="transcript.marker.contextClear"]')).not.toBeNull();
+    expect(replyContainer.querySelector('[data-notice-superseded="true"][data-notice-key="transcript.marker.compactionInterrupted"]')).not.toBeNull();
     const intCallout = replyContainer.querySelector('[data-timeline-error-callout][data-notice-key="transcript.marker.compactionInterrupted"]');
     expect(intCallout).not.toBeNull();
     expect(intCallout?.querySelector('[data-copy-state]')).not.toBeNull();
