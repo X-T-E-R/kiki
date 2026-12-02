@@ -36,6 +36,7 @@ import { errEnvelope, okEnvelope } from '../envelope';
 import { readSessionCursor } from '../lib/sessionObserver';
 import { defineRoute } from '../middleware/defineRoute';
 import { mountRoute, type RouteHost } from '../middleware/routeHost';
+import { boundedListPreview } from '../transport/klient/boundedContent';
 import type { SessionEventBroadcaster } from '../transport/ws/v1/sessionEventBroadcaster';
 import { toAttentionCursor } from '../transport/ws/v1/sessionEventJournal';
 import { resolveSessionPersonaId } from './sessionPersona';
@@ -394,11 +395,15 @@ async function projectSidebarRow(
   const childSessionKind = stringField(summary.custom, 'child_session_kind');
   const externalClient = extractExternalClient(summary.custom);
   const notifications = extractNotificationMode(summary.custom);
+  const lastPrompt = summary.lastPrompt !== undefined && summary.lastPrompt.trim() !== ''
+    ? boundedListPreview({ last_prompt: summary.lastPrompt }).last_prompt
+    : undefined;
   return {
     id: summary.id,
     workspace_id: summary.workspaceId,
     ...(cwd !== undefined ? { cwd } : {}),
     title: summary.title ?? '',
+    ...(lastPrompt !== undefined ? { last_prompt: lastPrompt } : {}),
     created_at: new Date(summary.createdAt).toISOString(),
     updated_at: new Date(updatedAt).toISOString(),
     own_updated_at: new Date(ownUpdatedAt).toISOString(),

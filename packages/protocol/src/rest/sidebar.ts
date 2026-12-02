@@ -102,6 +102,7 @@ export const sidebarRowSchema = /* @__PURE__ */ z.object({
   workspace_id: workspaceIdSchema,
   cwd: z.string().optional(),
   title: z.string(),
+  last_prompt: z.string().optional(),
   created_at: isoDateTimeSchema,
   updated_at: isoDateTimeSchema,
   own_updated_at: isoDateTimeSchema,

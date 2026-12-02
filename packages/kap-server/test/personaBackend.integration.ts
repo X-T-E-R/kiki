@@ -478,7 +478,7 @@ describe('persona backend contracts', () => {
     expect(heads.data['nia-fast']?.items[0]?.id).toBe(liveSession.id);
     expect(heads.data['nia-director']?.total).toBe(1);
     expect(heads.data['nia-director']?.items.map((item) => item.id)).toEqual(['cold-director']);
-    expect(Object.keys(heads.data).sort()).toEqual(['nia-director', 'nia-fast']);
+    expect(Object.keys(heads.data).toSorted()).toEqual(['nia-director', 'nia-fast']);
 
     await liveHandle.accessor.get(ISessionMetadata).update({ private: true });
     const publicHeads = await request<Record<string, { total: number; items: Session[] }>>('/personas/session-heads?per_persona_limit=10');
@@ -530,7 +530,43 @@ describe('persona backend contracts', () => {
       expect(applied.data.hasUpdate).toBe(false);
       expect(metaEvents.some((entry) => entry.sessionId === session.id)).toBe(true);
     } finally {
-      sub.dispose();
+      void sub.dispose();
     }
+  });
+
+  it('omits archived or deleted homeSessionId from GET /personas and botService, and lets ensureHome or persona_home claim a fresh daily session', async () => {
+    await persona('archived-home');
+    const firstHome = await create({ persona: 'archived-home', persona_home: true, metadata: { cwd: home } });
+    const bots = server.core.accessor.get(IBotService);
+
+    const beforeList = await request<PersonaSummary[]>('/personas');
+    expect(beforeList.data.find((item) => item.id === 'archived-home')?.homeSessionId).toBe(firstHome.id);
+    expect((await bots.list()).find((item) => item.personaId === 'archived-home')?.homeSessionId).toBe(firstHome.id);
+
+    const archiveRes = await request(`/sessions/${firstHome.id}:archive`, 'POST', {});
+    expect(archiveRes.code, archiveRes.msg).toBe(0);
+
+    const afterArchiveList = await request<PersonaSummary[]>('/personas');
+    const archivedEntry = afterArchiveList.data.find((item) => item.id === 'archived-home');
+    expect(archivedEntry).toBeDefined();
+    expect(archivedEntry).not.toHaveProperty('homeSessionId');
+    expect((await bots.list()).find((item) => item.personaId === 'archived-home')).toBeUndefined();
+    expect((await bots.resolve('archived-home'))?.homeSessionId).toBeUndefined();
+
+    const claimedAfterArchive = await create({ persona: 'archived-home', persona_home: true, metadata: { cwd: home } });
+    expect(claimedAfterArchive.id).not.toBe(firstHome.id);
+    const afterClaimList = await request<PersonaSummary[]>('/personas');
+    expect(afterClaimList.data.find((item) => item.id === 'archived-home')?.homeSessionId).toBe(claimedAfterArchive.id);
+
+    await server.core.accessor.get(ISessionManager).delete(claimedAfterArchive.id);
+    const afterDeleteList = await request<PersonaSummary[]>('/personas');
+    expect(afterDeleteList.data.find((item) => item.id === 'archived-home')).not.toHaveProperty('homeSessionId');
+
+    const ensured = await request<{ homeSessionId: string }>('/personas/archived-home/home', 'POST');
+    expect(ensured.code, ensured.msg).toBe(0);
+    expect(ensured.data.homeSessionId).not.toBe(claimedAfterArchive.id);
+    expect(ensured.data.homeSessionId).not.toBe(firstHome.id);
+    const afterEnsureList = await request<PersonaSummary[]>('/personas');
+    expect(afterEnsureList.data.find((item) => item.id === 'archived-home')?.homeSessionId).toBe(ensured.data.homeSessionId);
   });
 });

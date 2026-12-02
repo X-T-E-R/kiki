@@ -90,12 +90,13 @@ export class BotService extends Disposable implements IBotService {
     const bots: BotSummary[] = [];
     for (const summary of summaries) {
       const bot = await this.personas.getState(summary.id);
-      if (bot.homeSessionId === undefined) continue;
+      const activeHomeSessionId = await this.resolveActiveHomeSessionId(bot.homeSessionId);
+      if (activeHomeSessionId === undefined) continue;
       bots.push({
         personaId: summary.id,
         name: summary.name,
         title: summary.title,
-        homeSessionId: bot.homeSessionId,
+        homeSessionId: activeHomeSessionId,
         pinned: bot.pinned === true,
         hidden: bot.hidden === true,
       });
@@ -110,7 +111,13 @@ export class BotService extends Disposable implements IBotService {
     const matches = exactId === undefined ? personas.filter((persona) => persona.name === normalized) : [exactId];
     if (matches.length > 1) throw new Error2(ErrorCodes.REQUEST_INVALID, `Persona name "${normalized}" is ambiguous.`);
     const match = matches[0];
-    return match === undefined ? undefined : this.summary(match.id, match.name, match.title, await this.personas.getState(match.id));
+    if (match === undefined) return undefined;
+    const state = await this.personas.getState(match.id);
+    const activeHomeSessionId = await this.resolveActiveHomeSessionId(state.homeSessionId);
+    return this.summary(match.id, match.name, match.title, {
+      ...state,
+      homeSessionId: activeHomeSessionId,
+    });
   }
 
   async enable(personaId: string): Promise<BotSummary> {
@@ -160,7 +167,15 @@ export class BotService extends Disposable implements IBotService {
 
   async claimHomeSession(personaId: string, sessionId: string): Promise<PersonaState> {
     await this.validateHomeSession(personaId, sessionId);
-    return this.personas.claimHomeSession(personaId, sessionId);
+    const current = await this.personas.getState(personaId);
+    if (current.homeSessionId === undefined) {
+      return this.personas.claimHomeSession(personaId, sessionId);
+    }
+    const existing = await this.sessionIndex.get(current.homeSessionId);
+    if (existing === undefined || existing.archived) {
+      return this.personas.claimHomeSession(personaId, sessionId, current.homeSessionId);
+    }
+    return current;
   }
 
   async setHomeSession(personaId: string, sessionId: string): Promise<PersonaState> {
@@ -260,7 +275,7 @@ export class BotService extends Disposable implements IBotService {
     if (prior.archived) throw new Error2(ErrorCodes.REQUEST_INVALID, 'Restore the archived persona before opening its daily chat.');
     if (prior.homeSessionId !== undefined) {
       const session = await this.sessionIndex.get(prior.homeSessionId);
-      if (session !== undefined) {
+      if (session !== undefined && !session.archived) {
         if (!(await this.sessionBelongsToPersona(session, personaId)) || session.custom?.['room_member_of'] !== undefined) {
           throw new Error2(ErrorCodes.REQUEST_INVALID, 'Daily chat pointer does not belong to this persona. Choose another conversation.');
         }
@@ -312,6 +327,17 @@ export class BotService extends Disposable implements IBotService {
   private assertEnabled(): void {
     if (!this.config.get<BotConfig>(BOT_SECTION).enabled) {
       throw new Error2(ErrorCodes.REQUEST_INVALID, 'Bot mode is disabled. Enable [bot].enabled first.');
+    }
+  }
+
+  private async resolveActiveHomeSessionId(homeSessionId: string | undefined): Promise<string | undefined> {
+    if (homeSessionId === undefined) return undefined;
+    try {
+      const session = await this.sessionIndex.get(homeSessionId);
+      if (session === undefined || session.archived) return undefined;
+      return homeSessionId;
+    } catch {
+      return homeSessionId;
     }
   }
 

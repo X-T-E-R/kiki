@@ -71,6 +71,7 @@ export function sidebarRowToSession(row: SidebarRow): Session {
     id: row.id,
     workspace_id: row.workspace_id,
     title: row.title,
+    ...(row.last_prompt !== undefined ? { last_prompt: row.last_prompt } : {}),
     created_at: row.created_at,
     updated_at: row.updated_at,
     own_updated_at: row.own_updated_at,

@@ -79,7 +79,21 @@ export function registerPersonasRoutes(app: RouteHost, core: Scope, broadcaster?
     operationId: 'listPersonas',
   }, async (req, reply) => {
     try {
-      const items = await core.accessor.get(IPersonaStore).list(req.query);
+      const rawItems = await core.accessor.get(IPersonaStore).list(req.query);
+      const index = core.accessor.get(ISessionIndex);
+      const items = await Promise.all(rawItems.map(async (item) => {
+        if (item.homeSessionId === undefined) return item;
+        try {
+          const home = await index.get(item.homeSessionId);
+          if (home === undefined || home.archived) {
+            const { homeSessionId: _dropped, ...rest } = item;
+            return rest;
+          }
+          return item;
+        } catch {
+          return item;
+        }
+      }));
       reply.send(okEnvelope(items, req.id));
     } catch (error) {
       sendPersonaError(reply, req.id, error);
