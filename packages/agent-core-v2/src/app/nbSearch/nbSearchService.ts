@@ -1,5 +1,6 @@
 import {
   captureFetchFileIdentity,
+  listProviderMetadata,
   stableFingerprint,
   type FetchRunSyncEnvelope,
   type NbSearchRuntime,
@@ -8,7 +9,16 @@ import {
 } from '@nb-corp/nb-search';
 
 import { createHostedCapturedNbSearchRuntime as createNbSearchRuntime } from './runtimeLauncher';
-import { nbSearchConfigurationViewSchema, nbSearchKeyUsageViewSchema, type NbSearchConfigSourceStatus, type NbSearchConfigurationView, type NbSearchKeyUsageView } from '@kiki/protocol';
+import {
+  nbSearchConfigurationViewSchema,
+  nbSearchKeyUsageViewSchema,
+  type NbSearchConfigSourceStatus,
+  type NbSearchConfigWarning,
+  type NbSearchConfigurationView,
+  type NbSearchKeyUsageView,
+  type NbSearchProbeRequest,
+  type NbSearchProbeResult,
+} from '@kiki/protocol';
 
 import { registerScopedService, ScopeActivation } from '#/_base/di/scope';
 import { IConfigService } from '#/app/config/config';
@@ -18,9 +28,10 @@ import { LifecycleScope } from '#/app/scopes';
 import { Error2, ErrorCodes } from '#/errors';
 
 import { NB_SEARCH_SECTION, NB_SEARCH_SOURCE_SECTION, type NbSearchConfig, type NbSearchSourceConfig } from './configSection';
-import { nbSearchConfigIssues, nbSearchConfigRevision, resolveNbSearchCapturedConfig } from './donorConfig';
+import { nbSearchConfigIssues, nbSearchConfigRevision, resolveNbSearchCapturedConfig, type NbSearchCompatMode } from './donorConfig';
 import { resolve, relative, isAbsolute, sep } from 'node:path';
 import { INbSearchService, type NbSearchCapabilities, type NbSearchReadiness, type NbSearchTestStatus } from './nbSearch';
+import { runNbSearchProbe } from './nbSearchProbe';
 import { INbSearchSourceStore, type NbSearchSource } from './sourceStore';
 import { fetchRawGatewayKeyUsage, isNbSearchBalanceSupported, parseRawGatewayRoute } from './rawGatewayQuota';
 import { describeCapabilities, formatManagedCredentialMismatchHint } from './toolDescriptions';
@@ -120,11 +131,23 @@ export class NbSearchService implements INbSearchService {
     const { runtime, status, configuration } = await this.#currentRuntime();
     if (runtime === undefined) return unavailableCapabilities(status);
     const capabilities = await runtime.capabilities({}, context);
+    const warnings = collectRuntimeWarnings(status.warnings, configuration, capabilities);
+    const statusWithWarnings = warnings.length > 0 ? { ...status, warnings } : status;
     const inherited = await this.sources.withSource(status.reuse_local_config, undefined, (source) => {
       if (source.status.availability === 'unavailable') return undefined;
       return configurationView(capturedSource(source, undefined).config);
     }).catch(() => undefined);
-    return { ...capabilities, config_source: status, configuration, inherited_configuration: inherited };
+    return {
+      ...capabilities,
+      providers: {
+        ...capabilities.providers,
+        metadata: serializeProviderMetadata(),
+      },
+      config_source: statusWithWarnings,
+      configuration,
+      inherited_configuration: inherited,
+      ...(warnings.length > 0 ? { warnings } : {}),
+    };
   }
 
   async test(context?: OperationContext): Promise<NbSearchTestStatus> {
@@ -140,8 +163,18 @@ export class NbSearchService implements INbSearchService {
     };
   }
 
+  async probe(input: NbSearchProbeRequest, context?: OperationContext): Promise<NbSearchProbeResult> {
+    await this.config.ready;
+    const config = this.config.get<NbSearchConfig | undefined>(NB_SEARCH_SECTION);
+    const reuse = this.config.get<NbSearchSourceConfig | undefined>(NB_SEARCH_SOURCE_SECTION)?.reuse_local_config ?? true;
+    return this.sources.withSource(reuse, config, (source) => {
+      if (source.status.availability === 'unavailable') throw configurationError(source.status);
+      return runNbSearchProbe(input, source, config, context);
+    });
+  }
+
   async validateConfiguration(config: NbSearchConfig, reuseLocalConfig: boolean): Promise<void> {
-    const { runtime, status } = await this.#createRuntime(config, reuseLocalConfig);
+    const { runtime, status } = await this.#createRuntime(config, reuseLocalConfig, undefined, 'strict');
     if (runtime === undefined) throw configurationError(status);
   }
 
@@ -159,13 +192,14 @@ export class NbSearchService implements INbSearchService {
         const rawKeys = slot === undefined ? [] : (source.env[slot.env] ?? '').split(',').map((key) => key.trim()).filter((key) => key !== '');
         const hasCredential = slot === undefined || rawKeys.length > 0;
         const explicitlyConfigured = Object.hasOwn(localInstances, id) || Object.hasOwn(kikiInstances, id) || source.resolved !== undefined;
+        const effectiveBaseUrl = instance.base_url ?? instance.search_base_url ?? instance.fetch_base_url;
         return {
           id,
           provider_id: instance.provider_id,
           enabled: instance.enabled && (explicitlyConfigured || hasCredential),
           revision: stableFingerprint([instance, slot === undefined ? null : source.env[slot.env] ?? null]),
-          ...(instance.base_url !== undefined ? { base_url: instance.base_url } : {}),
-          balance_supported: isNbSearchBalanceSupported(instance.provider_id, instance.base_url, rawKeys),
+          ...(effectiveBaseUrl !== undefined ? { base_url: effectiveBaseUrl } : {}),
+          balance_supported: isNbSearchBalanceSupported(instance.provider_id, effectiveBaseUrl, rawKeys),
         };
       });
     });
@@ -180,7 +214,8 @@ export class NbSearchService implements INbSearchService {
       const effective = capturedSource(source, config).config;
       const instance = effective.provider_instances[instanceId];
       if (instance === undefined) throw new Error2(ErrorCodes.REQUEST_INVALID, 'Unknown nb-search provider instance.');
-      const balanceSupported = isNbSearchBalanceSupported(instance.provider_id, instance.base_url);
+      const effectiveBaseUrl = instance.base_url ?? instance.search_base_url ?? instance.fetch_base_url;
+      const balanceSupported = isNbSearchBalanceSupported(instance.provider_id, effectiveBaseUrl);
       if (!instance.enabled) return { provider_instance_id: instanceId, provider_id: instance.provider_id, balance_supported: balanceSupported, keys: [] };
       const slot = instance.credential_slot_id === undefined ? undefined : effective.credential_slots[instance.credential_slot_id];
       const rawKeys = slot === undefined ? [] : (source.env[slot.env] ?? '').split(',').map((key) => key.trim()).filter((key) => key !== '');
@@ -193,7 +228,7 @@ export class NbSearchService implements INbSearchService {
           keys: Array.from({ length: count }, (_, index) => ({ key_index: index + 1, state: 'unknown' })),
         });
       }
-      const rawGatewayRoute = parseRawGatewayRoute(instance.base_url);
+      const rawGatewayRoute = parseRawGatewayRoute(effectiveBaseUrl);
       if (rawGatewayRoute !== undefined) {
         return fetchRawGatewayKeyUsage({
           instanceId,
@@ -256,7 +291,7 @@ export class NbSearchService implements INbSearchService {
     );
   }
 
-  async #createRuntime(config: NbSearchConfig | undefined, reuseLocalConfig: boolean, admission?: FetchFileAdmission): Promise<{
+  async #createRuntime(config: NbSearchConfig | undefined, reuseLocalConfig: boolean, admission?: FetchFileAdmission, compat: NbSearchCompatMode = 'auto'): Promise<{
     runtime?: NbSearchRuntime;
     status: NbSearchConfigSourceStatus;
     configuration?: NbSearchConfigurationView;
@@ -270,10 +305,12 @@ export class NbSearchService implements INbSearchService {
       }
       try {
         const mismatch = () => ({ status: { ...status, availability: 'unavailable' as const, local_credentials: 'rejected' as const, issues: ['LOCAL_CONFIG_RESOLVER_MISMATCH'] } });
-        const captured = capturedSource(source, config);
+        const captured = capturedSource(source, config, compat);
         const effective = captured.config;
         if (admission === undefined) {
-          const runtime = await this.#sharedRuntime(source, config, generation);
+          const runtime = compat === 'strict'
+            ? await this.#strictRuntime(captured, source)
+            : await this.#sharedRuntime(source, config, generation);
           return runtime === undefined ? mismatch() : { runtime, status, configuration: configurationView(effective) };
         }
         if (fetchFilePath(effective, admission.source) !== admission.path) throw new Error2(ErrorCodes.REQUEST_INVALID, 'FETCH_FILE_BLOCKED: configured scope changed after file admission.');
@@ -300,7 +337,13 @@ export class NbSearchService implements INbSearchService {
           },
         };
       }
-    });
+    }, compat);
+  }
+
+  async #strictRuntime(resolved: import('@nb-corp/nb-search').ResolvedConfiguration, source: NbSearchSource): Promise<NbSearchRuntime | undefined> {
+    const created = createNbSearchRuntime(resolved, source.env);
+    if (source.expectedRevision !== undefined && (await created.capabilities({})).revision !== source.expectedRevision) return undefined;
+    return created;
   }
 
   async #sharedRuntime(source: NbSearchSource, config: NbSearchConfig | undefined, generation: number): Promise<NbSearchRuntime | undefined> {
@@ -314,7 +357,7 @@ export class NbSearchService implements INbSearchService {
       reuse_local_config: source.status.reuse_local_config,
       fingerprint: resolved.config_fingerprint,
       revision: source.expectedRevision,
-      environment: Object.fromEntries([...names].sort().map((name) => [name, source.env[name] ?? null])),
+      environment: Object.fromEntries([...names].toSorted().map((name) => [name, source.env[name] ?? null])),
     });
     const previous = generation === this.#generation ? this.#runtimeCache : undefined;
     if (previous?.signature === signature) return previous.runtime;
@@ -342,8 +385,57 @@ interface FetchFileAdmission {
   readonly identity?: import('./nbSearch').FetchFileIdentity;
 }
 
-function capturedSource(source: NbSearchSource, config: NbSearchConfig | undefined) {
-  return source.resolved ?? resolveNbSearchCapturedConfig(source.env, source.config, config);
+function capturedSource(source: NbSearchSource, config: NbSearchConfig | undefined, compat: NbSearchCompatMode = 'auto') {
+  return source.resolved ?? resolveNbSearchCapturedConfig(source.env, source.config, config, compat);
+}
+
+function collectRuntimeWarnings(
+  sourceWarnings: readonly NbSearchConfigWarning[] | undefined,
+  configuration: NbSearchConfigurationView | undefined,
+  capabilities: import('@nb-corp/nb-search').CapabilityEnvelope,
+): NbSearchConfigWarning[] {
+  const warnings: NbSearchConfigWarning[] = [];
+  const seen = new Set<string>();
+  const add = (warning: NbSearchConfigWarning) => {
+    const key = `${warning.code}|${warning.path}|${warning.target ?? ''}|${warning.fallback ?? ''}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    warnings.push(warning);
+  };
+  for (const warning of sourceWarnings ?? []) add(warning);
+  for (const instance of capabilities.providers.instances) {
+    if (instance.issues.some((issue) => issue.code === 'PROVIDER_NOT_REGISTERED')) {
+      add({
+        code: 'UNKNOWN_PROVIDER',
+        path: `provider_instances.${instance.id}`,
+        target: instance.provider_id,
+        message: `Provider "${instance.provider_id}" on instance "${instance.id}" is not registered.`,
+      });
+    }
+  }
+  const configuredDefault = configuration?.default_search_lane;
+  const activeDefault = capabilities.search.default_lane;
+  if (activeDefault !== undefined) {
+    const unknownDefault = warnings.find((warning) => warning.code === 'UNKNOWN_LANE' && warning.path === 'defaults.search_lane');
+    if (unknownDefault !== undefined) {
+      add({
+        code: 'FALLBACK_SELECTED',
+        path: 'defaults.search_lane',
+        target: unknownDefault.target,
+        fallback: activeDefault,
+        message: `Fell back from "${unknownDefault.target ?? '<unset>'}" to ready lane "${activeDefault}".`,
+      });
+    } else if (configuredDefault !== undefined && configuredDefault !== activeDefault) {
+      add({
+        code: 'FALLBACK_SELECTED',
+        path: 'defaults.search_lane',
+        target: configuredDefault,
+        fallback: activeDefault,
+        message: `Fell back from "${configuredDefault}" to ready lane "${activeDefault}".`,
+      });
+    }
+  }
+  return warnings;
 }
 
 function configurationView(config: import('@nb-corp/nb-search').CanonicalConfig): NbSearchConfigurationView {
@@ -351,6 +443,7 @@ function configurationView(config: import('@nb-corp/nb-search').CanonicalConfig)
     lanes: config.lanes, presets: config.presets,
     provider_instance_ids: Object.keys(config.provider_instances),
     default_search_lane: config.defaults.search_lane,
+    ...(config.defaults.search_lane_fallbacks === undefined ? {} : { default_search_lane_fallbacks: [...config.defaults.search_lane_fallbacks] }),
     fetch_chains: config.defaults.fetch_chain ?? [],
     routing: config.fetch.routing,
     file_scopes: config.fetch.file_scopes.map((scope) => ({ id: scope.id, root: scope.root, media_types: scope.media_types })),
@@ -413,12 +506,20 @@ function configurationError(status: NbSearchConfigSourceStatus): Error2 {
   return new Error2(ErrorCodes.CONFIG_INVALID, `nb-search configuration unavailable (${status.issues.join(', ')}). Check the selected configuration source and retry.`);
 }
 
+function serializeProviderMetadata(): NonNullable<NbSearchCapabilities['providers']['metadata']> {
+  return listProviderMetadata().map((entry) => ({
+    ...entry,
+    supported_auth_modes: [...entry.supported_auth_modes],
+  }));
+}
+
 function unavailableCapabilities(status: NbSearchConfigSourceStatus): NbSearchCapabilities {
   return {
     config_source: status,
     schema_version: '3.0',
     revision: 'unavailable',
-    providers: { descriptors: [], instances: [] },
+    providers: { descriptors: [], instances: [], metadata: serializeProviderMetadata() },
+    ...(status.warnings !== undefined && status.warnings.length > 0 ? { warnings: status.warnings } : {}),
     search: { lanes: [], presets: [], limits: { max_queries: 0, max_results: 0, max_timeout_ms: 0, max_inline_bytes: 0 } },
     fetch: {
       default_representation: 'markdown', inputs: [], chains: [], pipelines: [],

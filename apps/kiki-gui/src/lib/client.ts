@@ -15,6 +15,8 @@ import {
   type DocumentPreviewResponse,
   type NbSearchKeyUsageView,
   type NbSearchManagedCredentialView,
+  type NbSearchProbeRequest,
+  type NbSearchProbeResult,
   type PromptSkillActivation,
   type RelayPolicyPatchInput,
   type RelayStatus,
@@ -1565,6 +1567,11 @@ export class KikiClient {
   /** `GET /api/nb-search/test` — on-demand readiness check; callers pass a signal so the panel can cancel. */
   testNbSearch(signal?: AbortSignal): Promise<NbSearchTestStatus> {
     return this.run(this.rest.nbSearch.test({ signal })) as Promise<NbSearchTestStatus>;
+  }
+
+  /** `POST /api/nb-search/probe` — one-click bounded connectivity probe for saved or draft instances. */
+  probeNbSearch(input: NbSearchProbeRequest, signal?: AbortSignal): Promise<NbSearchProbeResult> {
+    return this.run(this.rest.nbSearch.probe(input, { signal })) as Promise<NbSearchProbeResult>;
   }
 
   /**

@@ -2,11 +2,11 @@ import { homedir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 
 import type { NbSearchConfigSourceStatus } from '@kiki/protocol';
-import { bindCapturedConfiguration, parseConfigPatch, type CanonicalConfigPatch, type ResolvedConfiguration } from '@nb-corp/nb-search';
+import { bindCapturedConfiguration, parseConfigPatch, type CanonicalConfigPatch, type ConfigCompatMode, type ConfigurationWarning, type ResolvedConfiguration } from '@nb-corp/nb-search';
 
 import { NbSearchCredentialFileStore, NbSearchLocalFileError } from './credentialFileStore';
 import { Error2, ErrorCodes } from '#/errors';
-import { nbSearchConfigIssues, nbSearchConfigRevision, nbSearchPaths, pinnedNbSearchConfig, resolveNbSearchCapturedConfig, resolveNbSearchConfig } from './donorConfig';
+import { nbSearchConfigIssues, nbSearchConfigRevision, nbSearchPaths, pinnedNbSearchConfig, resolveNbSearchCapturedConfig, resolveNbSearchConfig, type NbSearchCompatMode } from './donorConfig';
 import { applyLocalCredentials, LocalCredentialError, localSecretSchema } from './localCredentials';
 import { copyNbSearchEnvironment, nbSearchEnvironmentName } from './environment';
 import { NbSearchManagedCredentials, ManagedCredentialError, managedBinding, managedBindingVersion, managedEntryMatches } from './managedCredentials';
@@ -17,7 +17,7 @@ import { IConfigService } from '#/app/config/config';
 import { LifecycleScope } from '#/app/scopes';
 import { IHostFileSystem } from '#/os/interface/hostFileSystem';
 import { IFileSystemStorageService } from '#/persistence/interface/storage';
-import { nbSearchOriginOf, resolveInheritedNbSearchKey } from './providerInheritance';
+import { nbSearchInstanceOrigin, resolveInheritedNbSearchKey } from './providerInheritance';
 
 export interface NbSearchSource {
   readonly env: NodeJS.ProcessEnv;
@@ -44,7 +44,7 @@ export interface ManagedCredentialView {
 
 export interface INbSearchSourceStore {
   readonly _serviceBrand: undefined;
-  withSource<T>(reuseLocalConfig: boolean, config: CanonicalConfigPatch | undefined, use: (source: NbSearchSource) => T | Promise<T>): Promise<T>;
+  withSource<T>(reuseLocalConfig: boolean, config: CanonicalConfigPatch | undefined, use: (source: NbSearchSource) => T | Promise<T>, compat?: NbSearchCompatMode): Promise<T>;
   readManaged(source: NbSearchSource, instanceId: string, reveal: boolean): Promise<ManagedCredentialView>;
   writeManaged(source: NbSearchSource, currentConfig: () => { config: CanonicalConfigPatch | undefined; reuseLocalConfig: boolean; generation: number }, instanceId: string, value: string | null, expectedVersion: string, expectedBinding: string): Promise<ManagedCredentialView>;
 }
@@ -85,9 +85,9 @@ export class NbSearchSourceStore implements INbSearchSourceStore {
     this.#managed = new NbSearchManagedCredentials(storage);
   }
 
-  async withSource<T>(reuseLocalConfig: boolean, config: CanonicalConfigPatch | undefined, use: (source: NbSearchSource) => T | Promise<T>): Promise<T> {
+  async withSource<T>(reuseLocalConfig: boolean, config: CanonicalConfigPatch | undefined, use: (source: NbSearchSource) => T | Promise<T>, compat: NbSearchCompatMode = 'auto'): Promise<T> {
     if (typeof use !== 'function') throw new Error2(ErrorCodes.REQUEST_INVALID, 'nb-search source access requires an in-process consumer.');
-    return use(await this.#resolve(reuseLocalConfig, config));
+    return use(await this.#resolve(reuseLocalConfig, config, compat));
   }
 
   async readManaged(source: NbSearchSource, instanceId: string, reveal: boolean): Promise<ManagedCredentialView> {
@@ -164,7 +164,7 @@ export class NbSearchSourceStore implements INbSearchSourceStore {
     return { config, slotId };
   }
 
-  async #resolve(reuseLocalConfig: boolean, config?: CanonicalConfigPatch): Promise<NbSearchSource> {
+  async #resolve(reuseLocalConfig: boolean, config?: CanonicalConfigPatch, compat: NbSearchCompatMode = 'auto'): Promise<NbSearchSource> {
     const env = copyNbSearchEnvironment(process.env);
     const status: NbSearchConfigSourceStatus = {
       reuse_local_config: reuseLocalConfig,
@@ -183,10 +183,11 @@ export class NbSearchSourceStore implements INbSearchSourceStore {
       env['NB_SEARCH_JOBS_ROOT'] = resolve(dirname(path), 'jobs');
       let effective;
       try {
-        effective = resolveNbSearchCapturedConfig(env, undefined, config);
+        effective = resolveNbSearchCapturedConfig(env, undefined, config, compat);
       } catch (error) {
         return this.unavailable(env, status, nbSearchConfigIssues(error, config));
       }
+      if (effective.warnings.length > 0) status.warnings = effective.warnings.map((warning) => ({ ...warning }));
       return this.#readyWithCapturedConfig(env, status, effective);
     }
     const home = resolve(nonempty(env['NB_SEARCH_HOME']) ?? resolve(homedir(), '.nb-search'));
@@ -204,27 +205,44 @@ export class NbSearchSourceStore implements INbSearchSourceStore {
         return this.unavailable(env, status, 'LOCAL_CONFIG_UNREADABLE');
       }
     }
-    return this.#withLocalCredentials(env, status, config);
+    return this.#withLocalCredentials(env, status, config, compat);
   }
 
-  async #withLocalCredentials(env: NodeJS.ProcessEnv, status: NbSearchConfigSourceStatus, config: CanonicalConfigPatch | undefined): Promise<NbSearchSource> {
+  async #withLocalCredentials(env: NodeJS.ProcessEnv, status: NbSearchConfigSourceStatus, config: CanonicalConfigPatch | undefined, compat: NbSearchCompatMode): Promise<NbSearchSource> {
     const paths = nbSearchPaths(env);
     try {
       await this.#credentialFiles.assertUnlocked(paths.home);
       const canonicalRaw = await this.#credentialFiles.read(paths.canonical);
       if (canonicalRaw === undefined && status.local_config === 'present') return this.unavailable(env, status, 'LOCAL_CONFIG_CHANGED');
+      const parseWarnings: ConfigurationWarning[] = [];
       let canonical: CanonicalConfigPatch | undefined;
       try {
-        canonical = canonicalRaw === undefined ? undefined : parseConfigPatch(JSON.parse(canonicalRaw), 'local nb-search configuration');
+        if (canonicalRaw !== undefined) {
+          const rawJson: unknown = JSON.parse(canonicalRaw);
+          if (compat === 'strict' || compat === 'tolerant') {
+            canonical = parseConfigPatch(rawJson, 'local nb-search configuration', { compat, warnings: parseWarnings });
+          } else {
+            try {
+              canonical = parseConfigPatch(rawJson, 'local nb-search configuration', { compat: 'strict' });
+            } catch {
+              canonical = parseConfigPatch(rawJson, 'local nb-search configuration', { compat: 'tolerant', warnings: parseWarnings });
+            }
+          }
+        }
       } catch (error) {
-        return await this.#withoutInvalidLocalConfig(env, status, config, error);
+        return await this.#withoutInvalidLocalConfig(env, status, config, error, compat);
       }
       let effective;
       try {
-        effective = resolveNbSearchCapturedConfig(env, canonical, config);
+        effective = resolveNbSearchCapturedConfig(env, canonical, config, compat);
       } catch (error) {
-        if (canonical !== undefined) return await this.#withoutInvalidLocalConfig(env, status, config, error);
+        if (canonical !== undefined) return await this.#withoutInvalidLocalConfig(env, status, config, error, compat);
         return this.unavailable(env, status, nbSearchConfigIssues(error, config));
+      }
+      const mergedWarnings = [...parseWarnings, ...effective.warnings];
+      if (mergedWarnings.length > 0) {
+        status.warnings = mergedWarnings.map((warning) => ({ ...warning }));
+        effective = { ...effective, warnings: mergedWarnings };
       }
       let raw: string | undefined;
       try {
@@ -244,7 +262,7 @@ export class NbSearchSourceStore implements INbSearchSourceStore {
       } catch {
         return await this.#withoutLocalCredentials(env, status, effective, 'invalid', 'LOCAL_CREDENTIALS_INVALID');
       }
-      const prepared = applyLocalCredentials(env, secrets, canonical, config);
+      const prepared = applyLocalCredentials(env, secrets, canonical, config, effective.compat);
       if (Object.values(prepared.config.credential_slots).some((slot) => nbSearchEnvironmentName(prepared.env, slot.env) === nbSearchEnvironmentName(prepared.env, 'NB_SEARCH_CONFIG'))) {
         return this.unavailable(env, status, 'LOCAL_CREDENTIAL_CONFIG_OVERRIDE');
       }
@@ -274,10 +292,10 @@ export class NbSearchSourceStore implements INbSearchSourceStore {
     return this.#readyWithCapturedConfig(env, status, config, true);
   }
 
-  async #withoutInvalidLocalConfig(env: NodeJS.ProcessEnv, status: NbSearchConfigSourceStatus, config: CanonicalConfigPatch | undefined, localError: unknown): Promise<NbSearchSource> {
+  async #withoutInvalidLocalConfig(env: NodeJS.ProcessEnv, status: NbSearchConfigSourceStatus, config: CanonicalConfigPatch | undefined, localError: unknown, compat: NbSearchCompatMode): Promise<NbSearchSource> {
     let effective;
     try {
-      effective = resolveNbSearchCapturedConfig(env, undefined, config);
+      effective = resolveNbSearchCapturedConfig(env, undefined, config, compat);
     } catch (error) {
       return this.unavailable(env, status, nbSearchConfigIssues(error, config));
     }
@@ -288,15 +306,16 @@ export class NbSearchSourceStore implements INbSearchSourceStore {
       'LOCAL_CONFIG_INVALID_IGNORED',
       ...nbSearchConfigIssues(localError).filter((issue) => issue !== 'EFFECTIVE_CONFIG_INVALID'),
     ])];
+    if (effective.warnings.length > 0) status.warnings = effective.warnings.map((warning) => ({ ...warning }));
     return this.#readyWithCapturedConfig(env, status, effective);
   }
 
   async #readyWithCapturedConfig(env: NodeJS.ProcessEnv, status: NbSearchConfigSourceStatus, captured: ResolvedConfiguration, suppressManaged = false): Promise<NbSearchSource> {
-    const managed: NbSearchSource = suppressManaged ? { env, status, managedSlots: [] } : await this.#withManaged(env, status, captured.config);
+    const managed: NbSearchSource = suppressManaged ? { env, status, managedSlots: [] } : await this.#withManaged(env, status, captured.config, captured.compat);
     return { ...managed, config: captured.config, resolved: bindCapturedConfiguration(captured, managed.env), expectedRevision: captured.config_revision };
   }
 
-  async #withManaged(env: NodeJS.ProcessEnv, status: NbSearchConfigSourceStatus, config: ReturnType<typeof resolveNbSearchConfig>): Promise<NbSearchSource> {
+  async #withManaged(env: NodeJS.ProcessEnv, status: NbSearchConfigSourceStatus, config: ReturnType<typeof resolveNbSearchConfig>, compat: ConfigCompatMode): Promise<NbSearchSource> {
     const records = await this.#managed.all().catch(() => undefined);
     if (records === undefined) {
       status.issues = [...new Set([...status.issues, 'MANAGED_CREDENTIALS_UNAVAILABLE'])];
@@ -333,7 +352,7 @@ export class NbSearchSourceStore implements INbSearchSourceStore {
         if (['NB_SEARCH_CONFIG', 'NB_SEARCH_HOME', 'NB_SEARCH_JOBS_ROOT', 'NB_SEARCH_RETENTION_HOURS', 'NB_SEARCH_LOG_LEVEL'].includes(name.toUpperCase())) continue;
         const existingVal = nonempty(copy[slot.env]);
         if (existingVal !== undefined) continue;
-        const targetOrigin = nbSearchOriginOf(instance.base_url);
+        const targetOrigin = nbSearchInstanceOrigin(instance);
         if (targetOrigin === undefined) continue;
         const allSharingSameOrigin = Object.values(config.provider_instances).every((other) => {
           const otherSlotId = other.credential_slot_id;
@@ -341,7 +360,7 @@ export class NbSearchSourceStore implements INbSearchSourceStore {
           const otherSlot = config.credential_slots[otherSlotId];
           if (otherSlot === undefined) return true;
           if (nbSearchEnvironmentName(env, otherSlot.env) !== name) return true;
-          return nbSearchOriginOf(other.base_url) === targetOrigin;
+          return nbSearchInstanceOrigin(other) === targetOrigin;
         });
         if (!allSharingSameOrigin) continue;
         const inherited = resolveInheritedNbSearchKey(instanceId, instance, kikiConfig);
@@ -359,7 +378,7 @@ export class NbSearchSourceStore implements INbSearchSourceStore {
       status.issues = [...new Set([...status.issues, ...[...mismatchedSlots].map((slotId) => `MANAGED_CREDENTIALS_MISMATCH:${slotId}`)])];
     }
     if (injected.length > 0 && (nbSearchPaths(copy).canonical !== nbSearchPaths(env).canonical
-      || nbSearchConfigRevision(resolveNbSearchConfig(copy, pinnedNbSearchConfig(config), undefined)) !== nbSearchConfigRevision(config))) {
+      || nbSearchConfigRevision(resolveNbSearchConfig(copy, pinnedNbSearchConfig(config), undefined, compat)) !== nbSearchConfigRevision(config))) {
       status.issues = [...new Set([...status.issues, 'MANAGED_CREDENTIALS_UNAVAILABLE'])];
       return { env, status, managedSlots: [], inheritedSlots: [] };
     }

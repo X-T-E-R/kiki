@@ -12,8 +12,9 @@
  */
 
 import { useMemo, useState } from 'react';
-import type { NbSearchCapabilities } from '@kiki/protocol';
+import type { NbSearchCapabilities, NbSearchProbeRequest, NbSearchProbeResult } from '@kiki/protocol';
 import {
+  createCustomHttpSource,
   nbSearchOptInProviders,
   provisionOptInNbSearchProvider,
   resolveEffectiveDefaultLane,
@@ -21,20 +22,41 @@ import {
 
 import { useI18n } from '../../../i18n';
 import { Icon } from '../../icons';
-import { Hint } from '../../controls';
+import { Hint, Toggle } from '../../controls';
 import { PRIMARY_BUTTON, SECONDARY_BUTTON } from '../../ui';
 import { SectionCard } from '../SectionCard';
-import { AdvancedDetails } from '../fields';
+import { AdvancedDetails, SettingField } from '../fields';
+import { FieldIssue } from '../SettingsPrimitives';
 import { ListEmpty, ListToolbar, useListView } from '../list';
-import { operationWord, providerLabelKey, serviceTitle, type ServiceCard } from './types';
+import {
+  operationWord,
+  providerCategoryLabelKey,
+  providerDisplayName,
+  providerMetadata,
+  serviceTitle,
+  type ProviderCategoryFilter,
+  type ServiceCard,
+} from './types';
 import type { KeyDraft } from './NbSearchMultiKeyEditor';
 import { NbSearchServiceCard } from './NbSearchServiceCard';
 import { NbSearchLaneComposer } from './NbSearchLaneComposer';
-import { addLaneService, addPipelineService, cardProviderInfo, clearDefaultLane, engineLaneProfiles, laneProfiles, makeDefaultLane, removeService } from './serviceCards';
+import { DEFAULT_FETCH_PAIR, addLaneService, addPipelineService, cardProviderInfo, clearDefaultLane, engineLaneProfiles, laneProfiles, makeDefaultLane, removeService } from './serviceCards';
 import type { NbSearchAdvancedBinding } from './advancedSupport';
 
 type ReadCredential = (instanceId: string, reveal: boolean) => Promise<import('@kiki/protocol').NbSearchManagedCredentialView>;
 type ReadKeyUsage = (instanceId: string, refresh: boolean) => Promise<import('@kiki/protocol').NbSearchKeyUsageView>;
+type ProbeProvider = (input: NbSearchProbeRequest, signal?: AbortSignal) => Promise<NbSearchProbeResult>;
+
+const DIRECTORY_CATEGORIES: readonly ProviderCategoryFilter[] = [
+  'all',
+  'search',
+  'fetch',
+  'hybrid',
+  'synthesis',
+  'research',
+  'local',
+  'custom',
+];
 
 export function NbSearchLanesTab({
   capabilities,
@@ -44,6 +66,7 @@ export function NbSearchLanesTab({
   onKeyDraftChange,
   readCredential,
   readKeyUsage,
+  probeProvider,
 }: {
   capabilities: NbSearchCapabilities;
   saving?: boolean;
@@ -52,6 +75,7 @@ export function NbSearchLanesTab({
   onKeyDraftChange: (instanceId: string, draft: KeyDraft) => void;
   readCredential: ReadCredential;
   readKeyUsage: ReadKeyUsage;
+  probeProvider?: ProbeProvider;
 }) {
   const { t } = useI18n();
   const draft = advanced.draft;
@@ -59,10 +83,18 @@ export function NbSearchLanesTab({
   const boundInstanceId = (card: ServiceCard) => cardProviderInfo(capabilities, draft, profiles, 'lane', card.id)?.instanceId;
   const bindingConfig = advanced.config;
   const [directoryOpen, setDirectoryOpen] = useState(false);
-  const labelOf = (providerId: string) => {
-    const key = providerLabelKey(providerId);
-    return key === undefined ? providerId : t(key);
-  };
+  const [directoryCategory, setDirectoryCategory] = useState<ProviderCategoryFilter>('all');
+  const [customHttpCreatorOpen, setCustomHttpCreatorOpen] = useState(false);
+  const [customHttpId, setCustomHttpId] = useState('');
+  const [customHttpBaseUrl, setCustomHttpBaseUrl] = useState('');
+  const [customHttpEnv, setCustomHttpEnv] = useState('');
+  const [customHttpSearch, setCustomHttpSearch] = useState(true);
+  const [customHttpFetch, setCustomHttpFetch] = useState(false);
+  const [customHttpError, setCustomHttpError] = useState<string | null>(null);
+  const hasCustomHttpDescriptor = capabilities.providers.descriptors.some(
+    (descriptor) => descriptor.provider_id === 'custom-http',
+  );
+  const labelOf = (providerId: string) => providerDisplayName(t, capabilities, providerId);
   const [methodsOpen, setMethodsOpen] = useState(
     () => draft.defaultSearchLane === '' || Object.keys(draft.advanced?.presets ?? {}).length > 0,
   );
@@ -218,7 +250,7 @@ export function NbSearchLanesTab({
         return pipelineProvider === providerId;
       });
       const fetches = (descriptor?.fetch_operations.length ?? 0) > 0 || pipelineOf !== undefined;
-      if (fetches) return;
+      if (fetches && providerId !== 'custom-http') return;
       const searches = (descriptor?.query_operations.length ?? 0) > 0;
       const word = searches ? t('st.nbSearch.operation.search') : t('st.nbSearch.role.service');
       cards.push({
@@ -282,12 +314,82 @@ export function NbSearchLanesTab({
   const defaultLaneId = draft.defaultSearchLane === '' ? effective.laneId : draft.defaultSearchLane;
   const inheritedDefault = draft.defaultSearchLane === '' && effective.laneId !== undefined;
 
+  const directoryCardsByCategory = useMemo(() => {
+    if (directoryCategory === 'all') return directoryCards;
+    return directoryCards.filter((card) => {
+      if (card.providerId === undefined) return false;
+      return providerMetadata(capabilities, card.providerId)?.category === directoryCategory;
+    });
+  }, [directoryCards, directoryCategory, capabilities]);
+
+  const availableCategories = useMemo(() => {
+    const present = new Set<ProviderCategoryFilter>(['all']);
+    for (const card of directoryCards) {
+      if (card.providerId === undefined) continue;
+      const category = providerMetadata(capabilities, card.providerId)?.category;
+      if (category !== undefined) present.add(category);
+    }
+    return DIRECTORY_CATEGORIES.filter((category) => present.has(category));
+  }, [directoryCards, capabilities]);
+
   const directoryView = useListView({
     listId: 'nb-search-service-directory',
-    items: directoryCards,
+    items: directoryCardsByCategory,
     keyOf: (card) => card.id,
-    textOf: (card) => [card.title, card.subtitle, card.id],
+    textOf: (card) => [card.title, card.subtitle, card.id, card.providerId ?? ''],
   });
+
+  const submitCustomHttpSource = () => {
+    setCustomHttpError(null);
+    const trimmedId = customHttpId.trim();
+    const trimmedUrl = customHttpBaseUrl.trim();
+    const trimmedEnv = customHttpEnv.trim();
+    try {
+      const next = createCustomHttpSource(draft, capabilities, {
+        instanceId: trimmedId,
+        baseUrl: trimmedUrl === '' ? undefined : trimmedUrl,
+        credentialEnv: trimmedEnv === '' ? undefined : trimmedEnv,
+        options: {
+          auth: trimmedEnv === '' ? { mode: 'none' } : { mode: 'bearer' },
+          ...(customHttpSearch
+            ? {
+                search: {
+                  method: 'GET',
+                  path: '/search',
+                  query: { q: '{{query}}' },
+                  response: { results_path: 'items', url_path: 'url', title_path: 'title', snippet_path: 'snippet' },
+                },
+              }
+            : {}),
+          ...(customHttpFetch
+            ? {
+                fetch: {
+                  method: 'POST',
+                  path: '/fetch',
+                  body: { url: '{{url}}' },
+                  response_format: 'json',
+                  response: { content_path: 'content', title_path: 'title' },
+                },
+              }
+            : {}),
+        },
+        createSearchLane: customHttpSearch,
+        createFetchLane: customHttpFetch,
+      });
+      const withFetchChain = customHttpFetch
+        ? addPipelineService(next, capabilities, `${trimmedId}.fetch`, [DEFAULT_FETCH_PAIR])
+        : next;
+      advanced.onChange(withFetchChain);
+      setCustomHttpCreatorOpen(false);
+      setDirectoryOpen(false);
+      setCustomHttpId('');
+      setCustomHttpBaseUrl('');
+      setCustomHttpEnv('');
+      setOpenCardId(customHttpSearch ? `${trimmedId}.search` : `instance:${trimmedId}`);
+    } catch (error) {
+      setCustomHttpError(error instanceof Error ? error.message : String(error));
+    }
+  };
 
   return (
     <SectionCard
@@ -324,10 +426,123 @@ export function NbSearchLanesTab({
       <div className="space-y-4" data-nb-search-services-tab>
         {directoryOpen ? (
           <div className="space-y-2" data-nb-search-directory>
-            <Hint>{t('st.nbSearch.services.directoryHint')}</Hint>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Hint>{t('st.nbSearch.services.directoryHint')}</Hint>
+              {hasCustomHttpDescriptor ? (
+                <button
+                  type="button"
+                  className={`${SECONDARY_BUTTON} shrink-0`}
+                  disabled={saving}
+                  data-nb-search-add-custom-http
+                  onClick={() => {
+                    setCustomHttpCreatorOpen((current) => !current);
+                    setCustomHttpError(null);
+                  }}
+                >
+                  <span className="inline-flex items-center gap-1">
+                    <Icon name="plus" size={12} />
+                    {t('st.nbSearch.customHttp.addButton')}
+                  </span>
+                </button>
+              ) : null}
+            </div>
+            {customHttpCreatorOpen ? (
+              <div className="space-y-2.5 rounded-lg border border-hairline bg-panel p-3" data-nb-search-custom-http-creator>
+                <p className="text-[12px] font-medium text-ink">{t('st.nbSearch.customHttp.createTitle')}</p>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <SettingField layout="stack" label={t('st.nbSearch.customHttp.instanceId')} htmlFor="nb-search-ch-id">
+                    <input
+                      id="nb-search-ch-id"
+                      className="w-full rounded-lg border border-hairline bg-paper px-3 py-1.5 font-mono text-[12px] text-ink outline-none focus:border-selected-ink"
+                      value={customHttpId}
+                      placeholder={t('st.nbSearch.customHttp.instanceIdPlaceholder')}
+                      disabled={saving}
+                      data-nb-search-custom-http-new-id
+                      onChange={(event) => { setCustomHttpId(event.target.value); }}
+                    />
+                  </SettingField>
+                  <SettingField layout="stack" label={t('st.nbSearch.baseUrlLabel')} htmlFor="nb-search-ch-url">
+                    <input
+                      id="nb-search-ch-url"
+                      className="w-full rounded-lg border border-hairline bg-paper px-3 py-1.5 font-mono text-[12px] text-ink outline-none focus:border-selected-ink"
+                      value={customHttpBaseUrl}
+                      placeholder="https://search-api.example.test"
+                      disabled={saving}
+                      data-nb-search-custom-http-new-url
+                      onChange={(event) => { setCustomHttpBaseUrl(event.target.value); }}
+                    />
+                  </SettingField>
+                </div>
+                <SettingField layout="stack" label={t('st.nbSearch.credentialEnvLabel')} htmlFor="nb-search-ch-env">
+                  <input
+                    id="nb-search-ch-env"
+                    className="w-full rounded-lg border border-hairline bg-paper px-3 py-1.5 font-mono text-[12px] text-ink outline-none focus:border-selected-ink"
+                    value={customHttpEnv}
+                    placeholder="MY_SEARCH_API_KEY"
+                    disabled={saving}
+                    data-nb-search-custom-http-new-env
+                    onChange={(event) => { setCustomHttpEnv(event.target.value); }}
+                  />
+                </SettingField>
+                <div className="flex flex-wrap items-center gap-4">
+                  <Toggle
+                    label={t('st.nbSearch.customHttp.enableSearch')}
+                    checked={customHttpSearch}
+                    disabled={saving}
+                    onChange={setCustomHttpSearch}
+                  />
+                  <Toggle
+                    label={t('st.nbSearch.customHttp.enableFetch')}
+                    checked={customHttpFetch}
+                    disabled={saving}
+                    onChange={setCustomHttpFetch}
+                  />
+                </div>
+                <FieldIssue id="nb-search-ch-create-error" text={customHttpError} />
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    className={PRIMARY_BUTTON}
+                    disabled={saving || customHttpId.trim() === ''}
+                    data-nb-search-custom-http-create-submit
+                    onClick={submitCustomHttpSource}
+                  >
+                    {t('st.nbSearch.services.addOne')}
+                  </button>
+                  <button
+                    type="button"
+                    className={SECONDARY_BUTTON}
+                    disabled={saving}
+                    onClick={() => { setCustomHttpCreatorOpen(false); }}
+                  >
+                    {t('st.nbSearch.cancel')}
+                  </button>
+                </div>
+              </div>
+            ) : null}
+            {availableCategories.length > 2 ? (
+              <div className="flex flex-wrap items-center gap-1.5" data-nb-search-directory-categories>
+                {availableCategories.map((category) => (
+                  <button
+                    key={category}
+                    type="button"
+                    data-nb-search-category={category}
+                    aria-pressed={directoryCategory === category}
+                    onClick={() => { setDirectoryCategory(category); }}
+                    className={`rounded-full px-2.5 py-0.5 text-[11px] transition-colors ${
+                      directoryCategory === category
+                        ? 'bg-selected text-selected-ink'
+                        : 'bg-ink/[0.04] text-ink-soft hover:bg-ink/[0.08] hover:text-ink'
+                    }`}
+                  >
+                    {t(providerCategoryLabelKey(category))}
+                  </button>
+                ))}
+              </div>
+            ) : null}
             <ListToolbar
               view={directoryView}
-              total={directoryCards.length}
+              total={directoryCardsByCategory.length}
               searchLabel={t('st.nbSearch.services.directoryTitle')}
               searchPlaceholder={t('st.nbSearch.services.searchPlaceholder')}
               showDensity={false}
@@ -406,6 +621,7 @@ export function NbSearchLanesTab({
                 }}
                 readCredential={readCredential}
                 readKeyUsage={readKeyUsage}
+                probeProvider={probeProvider}
                 saving={saving}
                 open={isOpen(card.id)}
                 onOpenChange={(next) => { selectOpen(card.id, next); }}
@@ -443,6 +659,7 @@ export function NbSearchLanesTab({
                   onKeyDraftChange={(next) => { onKeyDraftChange(instanceId, next); }}
                   readCredential={readCredential}
                   readKeyUsage={readKeyUsage}
+                  probeProvider={probeProvider}
                   saving={saving}
                   open={isOpen(card.id)}
                   onOpenChange={(next) => { selectOpen(card.id, next); }}

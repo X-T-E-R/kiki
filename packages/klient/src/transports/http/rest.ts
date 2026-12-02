@@ -714,6 +714,12 @@ export function createHttpRestFacade(transport: HttpRestTransport, validator?: H
         signal: options?.signal,
         timeoutMs: options?.timeoutMs,
       }),
+      probe: (input, options) => transport.json('/nb-search/probe', {
+        method: 'POST',
+        body: input,
+        signal: options?.signal,
+        timeoutMs: options?.timeoutMs,
+      }),
       readCredential: (instanceId, reveal) => transport.json('/nb-search/credentials/read', {
         method: 'POST', body: { instance_id: instanceId, reveal },
       }),

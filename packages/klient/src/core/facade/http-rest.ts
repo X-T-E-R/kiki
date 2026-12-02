@@ -660,6 +660,7 @@ export interface HttpRestFacade {
   readonly nbSearch: {
     capabilities(): Promise<import('@kiki/protocol').NbSearchCapabilities>;
     test(options?: HttpRestRequestOptions): Promise<import('@kiki/protocol').NbSearchTestStatus>;
+    probe(input: import('@kiki/protocol').NbSearchProbeRequest, options?: HttpRestRequestOptions): Promise<import('@kiki/protocol').NbSearchProbeResult>;
     /** User-requested only; cold/expired caches may make remote usage calls. Never needed to save settings. */
     keyUsage(instanceId: string, refresh?: boolean, options?: HttpRestRequestOptions): Promise<import('@kiki/protocol').NbSearchKeyUsageView>;
     readCredential(instanceId: string, reveal: boolean): Promise<import('@kiki/protocol').NbSearchManagedCredentialView>;

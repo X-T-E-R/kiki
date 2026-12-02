@@ -50,13 +50,26 @@ function namedProviderSuffix(instanceId: string): string | undefined {
   return tail.length > 0 ? tail : undefined;
 }
 
+/** Extracts the single shared HTTP(S) origin across configured instance endpoints, or undefined when missing or split across origins. */
+export function nbSearchInstanceOrigin(instance: Pick<ProviderInstance, 'base_url' | 'search_base_url' | 'fetch_base_url'>): string | undefined {
+  const candidates = [instance.base_url, instance.search_base_url, instance.fetch_base_url].filter((value): value is string => value !== undefined);
+  if (candidates.length === 0) return undefined;
+  const origins = new Set<string>();
+  for (const candidate of candidates) {
+    const origin = nbSearchOriginOf(candidate);
+    if (origin === undefined) return undefined;
+    origins.add(origin);
+  }
+  return origins.size === 1 ? [...origins][0] : undefined;
+}
+
 /** Resolves an inherited API key for an nb-search instance strictly from a same-origin Kiki provider entry. */
 export function resolveInheritedNbSearchKey(
   instanceId: string,
   instance: ProviderInstance,
   kikiConfig: IConfigService,
 ): string | undefined {
-  const targetOrigin = nbSearchOriginOf(instance.base_url);
+  const targetOrigin = nbSearchInstanceOrigin(instance);
   if (targetOrigin === undefined) return undefined;
   const providers = kikiConfig.get<ProvidersSection | undefined>(PROVIDERS_SECTION);
   if (providers === undefined) return undefined;

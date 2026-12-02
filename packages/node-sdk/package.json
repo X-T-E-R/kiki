@@ -104,7 +104,7 @@
     "@kiki/auth-native": "workspace:*",
     "@kiki/transcript": "workspace:^",
     "@kiki/transcript-live": "workspace:^",
-    "@nb-corp/nb-search": "^0.5.2",
+    "@nb-corp/nb-search": "^0.6.0",
     "own-work": "^0.1.2",
     "pathe": "^2.0.3",
     "smol-toml": "^1.9.0",

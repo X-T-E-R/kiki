@@ -255,6 +255,7 @@ function stubService(overrides: Partial<INbSearchService> = {}): INbSearchServic
     captureFetchFileIdentity: vi.fn().mockResolvedValue({ dev: '1', ino: '1' }),
     toolDescription: () => 'Fixture capability snapshot',
     test: vi.fn().mockResolvedValue(testStatus()),
+    probe: vi.fn().mockResolvedValue({ ok: true, operation: 'search', provider_id: 'exa', latency_ms: 1, status: 'succeeded', result_count: 1 }),
     keyUsage: vi.fn().mockResolvedValue({ provider_instance_id: 'exa.default', provider_id: 'exa', balance_supported: false, keys: [] }),
     validateConfiguration: vi.fn().mockResolvedValue(undefined),
     quotaSources: vi.fn().mockResolvedValue([]),

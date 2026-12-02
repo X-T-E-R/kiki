@@ -104,7 +104,14 @@ function managedEnvAliases(config: CanonicalConfig, slotId: string, env: NodeJS.
     if (otherSlotId === undefined || otherSlotId === slotId) return [];
     const otherSlot = config.credential_slots[otherSlotId];
     return otherSlot !== undefined && nbSearchEnvironmentName(env, otherSlot.env) === name
-      ? [{ id, slot_id: otherSlotId, provider_id: otherSlot.provider_id, base_url: instance.base_url ?? null }]
+      ? [{
+          id,
+          slot_id: otherSlotId,
+          provider_id: otherSlot.provider_id,
+          base_url: instance.base_url ?? null,
+          ...(instance.search_base_url === undefined ? {} : { search_base_url: instance.search_base_url }),
+          ...(instance.fetch_base_url === undefined ? {} : { fetch_base_url: instance.fetch_base_url }),
+        }]
       : [];
   }).toSorted((a, b) => a.id.localeCompare(b.id));
 }
@@ -112,7 +119,13 @@ function managedEnvAliases(config: CanonicalConfig, slotId: string, env: NodeJS.
 export function managedBindingVersion(config: CanonicalConfig, slotId: string, env: NodeJS.ProcessEnv): string {
   const consumers = Object.entries(config.provider_instances).flatMap(([id, instance]) =>
     instance.credential_slot_id === slotId
-      ? [{ id, provider_id: instance.provider_id, base_url: instance.base_url ?? null }]
+      ? [{
+          id,
+          provider_id: instance.provider_id,
+          base_url: instance.base_url ?? null,
+          ...(instance.search_base_url === undefined ? {} : { search_base_url: instance.search_base_url }),
+          ...(instance.fetch_base_url === undefined ? {} : { fetch_base_url: instance.fetch_base_url }),
+        }]
       : [],
   ).toSorted((a, b) => a.id.localeCompare(b.id));
   const slot = config.credential_slots[slotId];

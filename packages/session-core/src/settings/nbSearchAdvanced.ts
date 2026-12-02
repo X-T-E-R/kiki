@@ -216,9 +216,78 @@ export function createNbSearchProviderInstance(
   if (draft.credentialSlots?.[instanceId] !== undefined) throw new Error('Credential slot ID is already used.');
   return {
     ...draft,
-    providers: { ...draft.providers, [instanceId]: { providerId, enabled: true, baseUrl: '', credentialSlotId: instanceId, credentialSlotExplicit: requiresKey, optionsJson: '', isNew: true } },
+    providers: {
+      ...draft.providers,
+      [instanceId]: {
+        providerId,
+        enabled: true,
+        baseUrl: '',
+        credentialSlotId: instanceId,
+        credentialSlotExplicit: requiresKey || Boolean(credentialEnv),
+        optionsJson: '',
+        isNew: true,
+      },
+    },
     credentialSlots: credentialEnv ? { ...draft.credentialSlots, [instanceId]: { provider_id: providerId, env: credentialEnv } } : draft.credentialSlots,
   };
+}
+
+export interface CreateCustomHttpSourceInput {
+  readonly instanceId: string;
+  readonly baseUrl?: string;
+  readonly credentialEnv?: string;
+  readonly options?: Record<string, unknown>;
+  readonly createSearchLane?: boolean;
+  readonly createFetchLane?: boolean;
+}
+
+/** Create a custom-http provider instance along with its requested search/fetch lanes. */
+export function createCustomHttpSource(
+  draft: NbSearchDraft,
+  capabilities: NbSearchCapabilities,
+  input: CreateCustomHttpSourceInput,
+): NbSearchDraft {
+  const withInstance = createNbSearchProviderInstance(
+    draft,
+    capabilities,
+    'custom-http',
+    input.instanceId,
+    input.credentialEnv,
+  );
+  const created = withInstance.providers[input.instanceId]!;
+  const optionsJson = input.options !== undefined && Object.keys(input.options).length > 0
+    ? JSON.stringify(input.options, null, 2)
+    : '';
+  let next: NbSearchDraft = {
+    ...withInstance,
+    providers: {
+      ...withInstance.providers,
+      [input.instanceId]: {
+        ...created,
+        baseUrl: input.baseUrl?.trim() ?? '',
+        optionsJson,
+      },
+    },
+  };
+  if (next.advanced !== undefined) {
+    if (input.createSearchLane !== false) {
+      next = setNbSearchLane(next, `${input.instanceId}.search`, {
+        provider_instance_id: input.instanceId,
+        operation_id: 'search',
+        latency: 'medium',
+        cost: 'cheap',
+      });
+    }
+    if (input.createFetchLane === true) {
+      next = setNbSearchLane(next, `${input.instanceId}.fetch`, {
+        provider_instance_id: input.instanceId,
+        operation_id: 'fetch',
+        latency: 'medium',
+        cost: 'cheap',
+      });
+    }
+  }
+  return next;
 }
 
 /** Gate new/changed references and dependents of deleted/rebound objects, not unrelated persisted catalog gaps. */

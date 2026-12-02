@@ -7,6 +7,8 @@ import {
   nbSearchManagedCredentialViewSchema,
   nbSearchKeyUsageRequestSchema,
   nbSearchKeyUsageViewSchema,
+  nbSearchProbeRequestSchema,
+  nbSearchProbeResultSchema,
   ErrorCode,
 } from '@kiki/protocol';
 import { ManagedCredentialError } from '@kiki/agent-core-v2/app/nbSearch/managedCredentials';
@@ -14,6 +16,7 @@ import { ManagedCredentialError } from '@kiki/agent-core-v2/app/nbSearch/managed
 import { errEnvelope, okEnvelope } from '../envelope';
 import { defineRoute } from '../middleware/defineRoute';
 import { mountRoute, type RouteHost } from '../middleware/routeHost';
+import { withReplyCloseSignal } from '../procedures/requestSignal';
 
 export function registerNbSearchRoutes(app: RouteHost, core: Scope): void {
   const capabilitiesRoute = defineRoute(
@@ -92,4 +95,24 @@ export function registerNbSearchRoutes(app: RouteHost, core: Scope): void {
     }
   });
   mountRoute(app, writeRoute);
+
+  const probeRoute = defineRoute({
+    method: 'POST', path: '/nb-search/probe', body: nbSearchProbeRequestSchema,
+    success: { data: nbSearchProbeResultSchema },
+    errors: { [ErrorCode.VALIDATION_FAILED]: {} },
+    description: 'Run one bounded secret-free connectivity probe against a saved or draft nb-search provider instance.',
+    tags: ['nb-search'],
+  }, async (req, reply) => {
+    try {
+      const result = await withReplyCloseSignal(
+        reply,
+        (signal) => core.accessor.get(INbSearchService).probe(req.body, { signal }),
+        req,
+      );
+      reply.send(okEnvelope(result, req.id));
+    } catch {
+      reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, 'Connectivity probe could not run for the selected provider; check configuration and retry.', req.id));
+    }
+  });
+  mountRoute(app, probeRoute);
 }

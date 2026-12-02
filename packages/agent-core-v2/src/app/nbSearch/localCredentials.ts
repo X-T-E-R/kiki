@@ -3,11 +3,19 @@ import { resolve } from 'node:path';
 import { stableFingerprint, type CanonicalConfig, type CanonicalConfigPatch } from '@nb-corp/nb-search';
 import { z } from 'zod';
 
-import { nbSearchPaths, resolveNbSearchConfig } from './donorConfig';
+import { nbSearchPaths, resolveNbSearchConfig, type NbSearchCompatMode } from './donorConfig';
 import { copyNbSearchEnvironment, nbSearchEnvironmentName } from './environment';
 
 const envName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/);
-const bindingSchema = z.object({ instance: z.string(), provider: z.string(), slot: z.string(), env: envName, base_url: z.string().nullable() }).strict();
+const bindingSchema = z.object({
+  instance: z.string(),
+  provider: z.string(),
+  slot: z.string(),
+  env: envName,
+  base_url: z.string().nullable(),
+  search_base_url: z.string().nullable().optional(),
+  fetch_base_url: z.string().nullable().optional(),
+}).strict();
 
 /** nb-search CLI secrets schema; values never leave the server-side source adapter. */
 export const localSecretSchema = z.object({
@@ -35,12 +43,13 @@ export function applyLocalCredentials(
   secrets: LocalSecretFile,
   canonical: CanonicalConfigPatch | undefined,
   kiki: CanonicalConfigPatch | undefined,
+  compat: NbSearchCompatMode = 'auto',
 ): { env: NodeJS.ProcessEnv; config: CanonicalConfig; usedLocalCredentials: boolean } {
   env = copyNbSearchEnvironment(env);
   assertDistinctEnvironmentNames(env, secrets.values);
   assertDistinctEnvironmentNames(env, secrets.bindings ?? {});
-  const original = resolveNbSearchConfig(env, canonical, undefined);
-  const effective = resolveNbSearchConfig(env, canonical, kiki);
+  const original = resolveNbSearchConfig(env, canonical, undefined, compat);
+  const effective = resolveNbSearchConfig(env, canonical, kiki, compat);
   const allowed = new Set(Object.values(original.credential_slots).map((slot) => nbSearchEnvironmentName(env, slot.env)));
   const copy = copyNbSearchEnvironment(env);
   const injected: string[] = [];
@@ -55,8 +64,8 @@ export function applyLocalCredentials(
   }
   let withCredentials: CanonicalConfig;
   try {
-    const originalWithCredentials = resolveNbSearchConfig(copy, canonical, undefined);
-    withCredentials = resolveNbSearchConfig(copy, canonical, kiki);
+    const originalWithCredentials = resolveNbSearchConfig(copy, canonical, undefined, compat);
+    withCredentials = resolveNbSearchConfig(copy, canonical, kiki, compat);
     if (stableFingerprint(originalWithCredentials) !== stableFingerprint(original)
       || stableFingerprint(withCredentials) !== stableFingerprint(effective)) {
       throw new LocalCredentialError('LOCAL_CREDENTIAL_CONFIG_OVERRIDE');
@@ -87,7 +96,15 @@ function bindings(config: CanonicalConfig, name: string, env: NodeJS.ProcessEnv)
     const slot = instance.credential_slot_id;
     const binding = slot === undefined ? undefined : config.credential_slots[slot];
     return binding !== undefined && slot !== undefined && nbSearchEnvironmentName(env, binding.env) === normalized
-      ? [{ instance: id, provider: instance.provider_id, slot, env: binding.env, base_url: instance.base_url ?? null }]
+      ? [{
+          instance: id,
+          provider: instance.provider_id,
+          slot,
+          env: binding.env,
+          base_url: instance.base_url ?? null,
+          ...(instance.search_base_url !== undefined ? { search_base_url: instance.search_base_url } : {}),
+          ...(instance.fetch_base_url !== undefined ? { fetch_base_url: instance.fetch_base_url } : {}),
+        }]
       : [];
   });
 }

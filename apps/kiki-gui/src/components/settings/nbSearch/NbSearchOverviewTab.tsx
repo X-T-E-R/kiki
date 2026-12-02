@@ -7,7 +7,7 @@ import type { NbSearchCapabilities, NbSearchTestStatus } from '@kiki/protocol';
 import { SectionCard } from '../SectionCard';
 import { useI18n } from '../../../i18n';
 import { SECONDARY_BUTTON } from '../../ui';
-import { fetchUrlState, operationWord, providerLabelKey, serviceTitle, webSearchState } from './types';
+import { fetchUrlState, operationWord, providerDisplayName, serviceTitle, webSearchState } from './types';
 import { engineLaneProfiles } from './serviceCards';
 import { NbSearchReadinessRow } from './NbSearchReadinessRow';
 
@@ -32,8 +32,7 @@ export function NbSearchOverviewTab({
   const selectionLabel = (id: string): string => {
     const profile = engineProfiles[id];
     if (profile !== undefined) {
-      const labelKey = providerLabelKey(profile.provider_id);
-      const provider = labelKey === undefined ? profile.provider_id : t(labelKey);
+      const provider = providerDisplayName(t, capabilities, profile.provider_id);
       const lane = capabilities.search.lanes.find((candidate) => candidate.id === id);
       if (lane !== undefined) return serviceTitle(provider, operationWord(t, lane, profile.operation_id, profile.provider_id));
       return provider;
@@ -41,11 +40,11 @@ export function NbSearchOverviewTab({
     const pipeline = capabilities.fetch.pipelines.find((candidate) => candidate.id === id);
     const stageProvider = pipeline?.stages[0]?.id;
     if (stageProvider !== undefined) {
-      const labelKey = providerLabelKey(stageProvider);
-      return labelKey === undefined ? stageProvider : t(labelKey);
+      return providerDisplayName(t, capabilities, stageProvider);
     }
     return id;
   };
+  const warnings = capabilities.warnings ?? capabilities.config_source?.warnings ?? [];
   const searchState = webSearchState(readiness.search);
   const fetchState = fetchUrlState(readiness.fetch);
   // A row earns its fix link when the tool is not quietly working: unconfigured
@@ -106,6 +105,25 @@ export function NbSearchOverviewTab({
             >
               {t('st.nbSearch.gotoServices')}
             </button>
+          </div>
+        ) : null}
+
+        {warnings.length > 0 ? (
+          <div
+            className="space-y-1.5 rounded-lg border border-amber-rule/50 bg-amber-card/70 p-3 text-[11.5px] text-amber-ink"
+            data-nb-search-compat-warnings
+          >
+            <p className="font-medium">{t('st.nbSearch.warnings.title', { count: String(warnings.length) })}</p>
+            <p className="text-[11px] text-amber-ink/90">{t('st.nbSearch.warnings.hint')}</p>
+            <ul className="space-y-1 pt-0.5 font-mono text-[11px]">
+              {warnings.map((warning, index) => (
+                <li key={`${warning.code}:${warning.path ?? ''}:${index}`} className="break-words">
+                  <span>{warning.code}</span>
+                  {warning.path ? <span> · {warning.path}</span> : null}
+                  <span> — {warning.message}</span>
+                </li>
+              ))}
+            </ul>
           </div>
         ) : null}
       </div>

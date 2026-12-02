@@ -13,7 +13,7 @@ import type { FetchRouteRule, FetchRoutingCapability, NbSearchCapabilities, NbSe
 import type { I18nKey } from '@kiki/session-core/i18n';
 import type { NbSearchDraft, NbSearchReferenceIssue } from '@kiki/session-core/settings';
 
-import { providerLabelKey } from './types';
+import { providerDisplayName } from './types';
 
 /** The routing domain the draft writes, in the exact shape the config carries. */
 export type NbSearchRoutingDraft = NonNullable<NonNullable<NbSearchConfigPatch['fetch']>['routing']>;
@@ -151,8 +151,7 @@ export function nbSearchSourceBadgeKey(source: NbSearchItemSource): I18nKey {
 }
 
 export function nbSearchProviderLabel(t: (key: I18nKey) => string, providerId: string): string {
-  const key = providerLabelKey(providerId);
-  return key === undefined ? providerId : t(key);
+  return providerDisplayName(t, undefined, providerId);
 }
 
 export function nbSearchInstanceProviderId(

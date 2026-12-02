@@ -1,4 +1,10 @@
-import type { NbSearchCapabilities, NbSearchConfigPatch, NbSearchTestStatus } from '@kiki/protocol';
+import {
+  PROVIDER_METADATA_CATALOG,
+  type NbSearchCapabilities,
+  type NbSearchConfigPatch,
+  type NbSearchProviderMetadata,
+  type NbSearchTestStatus,
+} from '@kiki/protocol';
 import type { I18nKey } from '@kiki/session-core/i18n';
 import type { NbSearchDraft } from '@kiki/session-core/settings';
 
@@ -164,10 +170,61 @@ export function providerLabelKey(providerId: string): I18nKey | undefined {
   return PROVIDER_LABEL_KEYS[providerId];
 }
 
+export function providerMetadataMap(
+  capabilities?: NbSearchCapabilities,
+): ReadonlyMap<string, NbSearchProviderMetadata> {
+  const entries = new Map<string, NbSearchProviderMetadata>();
+  for (const item of PROVIDER_METADATA_CATALOG) {
+    entries.set(item.provider_id, { ...item, supported_auth_modes: [...item.supported_auth_modes] });
+  }
+  for (const item of capabilities?.providers.metadata ?? []) {
+    entries.set(item.provider_id, item);
+  }
+  return entries;
+}
+
+export function providerMetadata(
+  capabilities: NbSearchCapabilities | undefined,
+  providerId: string,
+): NbSearchProviderMetadata | undefined {
+  const fromServer = capabilities?.providers.metadata?.find((entry) => entry.provider_id === providerId);
+  if (fromServer !== undefined) return fromServer;
+  const fromCatalog = PROVIDER_METADATA_CATALOG.find((entry) => entry.provider_id === providerId);
+  return fromCatalog === undefined
+    ? undefined
+    : { ...fromCatalog, supported_auth_modes: [...fromCatalog.supported_auth_modes] };
+}
+
+export function providerDisplayName(
+  t: (key: I18nKey, params?: Record<string, string>) => string,
+  capabilities: NbSearchCapabilities | undefined,
+  providerId: string,
+): string {
+  const key = providerLabelKey(providerId);
+  if (key !== undefined) return t(key);
+  return providerMetadata(capabilities, providerId)?.display_name ?? providerId;
+}
+
+export type ProviderCategoryFilter = 'all' | NbSearchProviderMetadata['category'];
+
+const PROVIDER_CATEGORY_LABEL_KEYS: Readonly<Record<ProviderCategoryFilter, I18nKey>> = {
+  all: 'st.nbSearch.category.all',
+  search: 'st.nbSearch.category.search',
+  fetch: 'st.nbSearch.category.fetch',
+  hybrid: 'st.nbSearch.category.hybrid',
+  synthesis: 'st.nbSearch.category.synthesis',
+  research: 'st.nbSearch.category.research',
+  local: 'st.nbSearch.category.local',
+  custom: 'st.nbSearch.category.custom',
+};
+
+export function providerCategoryLabelKey(category: ProviderCategoryFilter): I18nKey {
+  return PROVIDER_CATEGORY_LABEL_KEYS[category];
+}
+
 /**
- * Where a person signs up for the provider's API key. The descriptor contract
- * carries no URL, so this map is the client-side companion to the provider
- * list above. A provider the map does not know simply skips the guidance.
+ * Where a person signs up for the provider's API key. Direct dashboard URLs
+ * take precedence; all other built-in providers fall back to metadata docs_url.
  */
 const PROVIDER_KEY_URLS: Readonly<Record<string, string>> = {
   brave: 'https://brave.com/search/api/',
@@ -178,8 +235,8 @@ const PROVIDER_KEY_URLS: Readonly<Record<string, string>> = {
   zhihu: 'https://developer.zhihu.com',
 };
 
-export function providerKeyUrl(providerId: string): string | undefined {
-  return PROVIDER_KEY_URLS[providerId];
+export function providerKeyUrl(providerId: string, capabilities?: NbSearchCapabilities): string | undefined {
+  return PROVIDER_KEY_URLS[providerId] ?? providerMetadata(capabilities, providerId)?.docs_url;
 }
 
 /**
@@ -249,12 +306,14 @@ function laneCard(
   const lane = capabilities.search.lanes.find((candidate) => candidate.id === laneId);
   const profile = lanes[laneId];
   if (profile === undefined) return null;
-  const providerLabel = t(providerLabelKey(profile.provider_id) ?? 'st.nbSearch.providerFallback');
+  const providerLabel = providerDisplayName(t, capabilities, profile.provider_id);
   const operationLabel = operationWord(t, lane, profile.operation_id, profile.provider_id);
   return {
     id: laneId,
     title: serviceTitle(providerLabel, operationLabel),
     subtitle: operationLabel,
+    providerId: profile.provider_id,
+    operationId: profile.operation_id,
     latency: lane?.latency,
     cost: lane?.cost,
   };
@@ -270,11 +329,12 @@ function pipelineCard(
   const profile = lanes[pipelineId];
   const providerId = profile?.provider_id ?? pipeline?.stages[0]?.id;
   if (providerId === undefined) return null;
-  const providerLabel = t(providerLabelKey(providerId) ?? 'st.nbSearch.providerFallback');
+  const providerLabel = providerDisplayName(t, capabilities, providerId);
   return {
     id: pipelineId,
     title: providerLabel,
     subtitle: t('st.nbSearch.role.fetchShort'),
+    providerId,
     latency: pipeline?.latency,
     cost: pipeline?.cost,
   };

@@ -38,6 +38,14 @@ exports[`API surface snapshot > matches the documented v2 route table and meta e
     ],
     [
       "DELETE",
+      "/api/desktop/ssh/profiles/{id}",
+    ],
+    [
+      "DELETE",
+      "/api/desktop/ssh/tunnels/{id}/{tunnelId}",
+    ],
+    [
+      "DELETE",
       "/api/external-clients/{id}",
     ],
     [
@@ -71,6 +79,10 @@ exports[`API surface snapshot > matches the documented v2 route table and meta e
     [
       "DELETE",
       "/api/im/sessions/targets/{id}/notify/{channelId}",
+    ],
+    [
+      "DELETE",
+      "/api/local-homes/{homeId}/{*}",
     ],
     [
       "DELETE",
@@ -322,6 +334,22 @@ exports[`API surface snapshot > matches the documented v2 route table and meta e
     ],
     [
       "GET",
+      "/api/desktop/plugin-focus",
+    ],
+    [
+      "GET",
+      "/api/desktop/spaces",
+    ],
+    [
+      "GET",
+      "/api/desktop/ssh/profiles",
+    ],
+    [
+      "GET",
+      "/api/desktop/ssh/tunnels/{id}/{tunnelId}",
+    ],
+    [
+      "GET",
       "/api/discovered-models",
     ],
     [
@@ -487,6 +515,14 @@ exports[`API surface snapshot > matches the documented v2 route table and meta e
     [
       "GET",
       "/api/klient/session-view/{sessionId}/transcript/catch-up",
+    ],
+    [
+      "GET",
+      "/api/local-homes/{homeId}/{*}",
+    ],
+    [
+      "GET",
+      "/api/local-homes/statuses",
     ],
     [
       "GET",
@@ -862,6 +898,10 @@ exports[`API surface snapshot > matches the documented v2 route table and meta e
     ],
     [
       "GET",
+      "/api/sessions/{session_id}/models",
+    ],
+    [
+      "GET",
       "/api/sessions/{session_id}/optional-capabilities",
     ],
     [
@@ -1142,6 +1182,10 @@ exports[`API surface snapshot > matches the documented v2 route table and meta e
     ],
     [
       "GET",
+      "/local-homes/{homeId}/media-preview/{previewId}",
+    ],
+    [
+      "GET",
       "/media-preview/{previewId}",
     ],
     [
@@ -1151,6 +1195,14 @@ exports[`API surface snapshot > matches the documented v2 route table and meta e
     [
       "GET",
       "/plugin-panel/{grantId}",
+    ],
+    [
+      "HEAD",
+      "/api/local-homes/{homeId}/{*}",
+    ],
+    [
+      "HEAD",
+      "/local-homes/{homeId}/media-preview/{previewId}",
     ],
     [
       "PATCH",
@@ -1186,6 +1238,10 @@ exports[`API surface snapshot > matches the documented v2 route table and meta e
     ],
     [
       "PATCH",
+      "/api/local-homes/{homeId}/{*}",
+    ],
+    [
+      "PATCH",
       "/api/memory/settings",
     ],
     [
@@ -1206,11 +1262,19 @@ exports[`API surface snapshot > matches the documented v2 route table and meta e
     ],
     [
       "PATCH",
+      "/api/remote-connections/{connectionId}/policy",
+    ],
+    [
+      "PATCH",
       "/api/remote-connections/inbound/grants/{grantId}/trust",
     ],
     [
       "PATCH",
       "/api/remote-connections/relays/nodes/{nodeId}",
+    ],
+    [
+      "PATCH",
+      "/api/remote-connections/relays/policy",
     ],
     [
       "PATCH",
@@ -1223,6 +1287,10 @@ exports[`API surface snapshot > matches the documented v2 route table and meta e
     [
       "PATCH",
       "/api/sessions/{session_id}/agents/{agent_id}/context-strategy",
+    ],
+    [
+      "PATCH",
+      "/api/spaces/portable/sources/{id}",
     ],
     [
       "PATCH",
@@ -1331,6 +1399,26 @@ exports[`API surface snapshot > matches the documented v2 route table and meta e
     [
       "POST",
       "/api/desktop-lifecycle",
+    ],
+    [
+      "POST",
+      "/api/desktop/plugin-focus/ack",
+    ],
+    [
+      "POST",
+      "/api/desktop/plugin-focus/remember",
+    ],
+    [
+      "POST",
+      "/api/desktop/ssh/commit",
+    ],
+    [
+      "POST",
+      "/api/desktop/ssh/connect",
+    ],
+    [
+      "POST",
+      "/api/desktop/ssh/resume",
     ],
     [
       "POST",
@@ -1558,6 +1646,10 @@ exports[`API surface snapshot > matches the documented v2 route table and meta e
     ],
     [
       "POST",
+      "/api/local-homes/{homeId}/{*}",
+    ],
+    [
+      "POST",
       "/api/mcp/auth:begin",
     ],
     [
@@ -1726,6 +1818,10 @@ exports[`API surface snapshot > matches the documented v2 route table and meta e
     ],
     [
       "POST",
+      "/api/nb-search/probe",
+    ],
+    [
+      "POST",
       "/api/notifications/channels/{id}:{test}",
     ],
     [
@@ -1890,6 +1986,10 @@ exports[`API surface snapshot > matches the documented v2 route table and meta e
     ],
     [
       "POST",
+      "/api/remote-connections/p2p/signal",
+    ],
+    [
+      "POST",
       "/api/remote-connections/pair",
     ],
     [
@@ -1910,7 +2010,15 @@ exports[`API surface snapshot > matches the documented v2 route table and meta e
     ],
     [
       "POST",
+      "/api/remote-connections/relays/nodes/{nodeId}/reconnect",
+    ],
+    [
+      "POST",
       "/api/remote-connections/relays/probe",
+    ],
+    [
+      "POST",
+      "/api/remote-connections/relays/reprobe",
     ],
     [
       "POST",
@@ -2154,6 +2262,10 @@ exports[`API surface snapshot > matches the documented v2 route table and meta e
     ],
     [
       "POST",
+      "/api/sessions/{session_id}/recover",
+    ],
+    [
+      "POST",
       "/api/sessions/{session_id}/runtime",
     ],
     [
@@ -2187,6 +2299,10 @@ exports[`API surface snapshot > matches the documented v2 route table and meta e
     [
       "POST",
       "/api/sessions/{session_id}/turns/{tail}",
+    ],
+    [
+      "POST",
+      "/api/sessions/{sessionId}/host-pinned-playback",
     ],
     [
       "POST",
@@ -2250,6 +2366,30 @@ exports[`API surface snapshot > matches the documented v2 route table and meta e
     ],
     [
       "POST",
+      "/api/spaces/portable/sources/{id}/preview",
+    ],
+    [
+      "POST",
+      "/api/spaces/portable/sources/{id}/remove-preview",
+    ],
+    [
+      "POST",
+      "/api/spaces/portable/sources/{id}/sync",
+    ],
+    [
+      "POST",
+      "/api/spaces/portable/sources/reorder",
+    ],
+    [
+      "POST",
+      "/api/spaces/portable/subscribe",
+    ],
+    [
+      "POST",
+      "/api/spaces/portable/subscribe/preview",
+    ],
+    [
+      "POST",
       "/api/spaces/portable/unpack",
     ],
     [
@@ -2278,6 +2418,22 @@ exports[`API surface snapshot > matches the documented v2 route table and meta e
     ],
     [
       "POST",
+      "/api/sync/files:export",
+    ],
+    [
+      "POST",
+      "/api/sync/files:import",
+    ],
+    [
+      "POST",
+      "/api/sync/peers/{peerId}/files:pull",
+    ],
+    [
+      "POST",
+      "/api/sync/peers/{peerId}/files:push",
+    ],
+    [
+      "POST",
       "/api/sync/peers/{peerId}/pull",
     ],
     [
@@ -2287,6 +2443,14 @@ exports[`API surface snapshot > matches the documented v2 route table and meta e
     [
       "POST",
       "/api/sync/project-identity/resolve",
+    ],
+    [
+      "POST",
+      "/api/sync/sessions/export",
+    ],
+    [
+      "POST",
+      "/api/sync/sessions/import",
     ],
     [
       "POST",
@@ -2494,6 +2658,10 @@ exports[`API surface snapshot > matches the documented v2 route table and meta e
     ],
     [
       "PUT",
+      "/api/desktop/ssh/profiles",
+    ],
+    [
+      "PUT",
       "/api/external-clients/listener",
     ],
     [
@@ -2511,6 +2679,10 @@ exports[`API surface snapshot > matches the documented v2 route table and meta e
     [
       "PUT",
       "/api/im/sessions/targets/{id}/notify/{channelId}",
+    ],
+    [
+      "PUT",
+      "/api/local-homes/{homeId}/{*}",
     ],
     [
       "PUT",

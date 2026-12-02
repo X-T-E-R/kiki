@@ -27,9 +27,10 @@ const testNbSearch = vi.fn();
 const readNbSearchCredential = vi.fn();
 const writeNbSearchCredential = vi.fn();
 const readNbSearchKeyUsage = vi.fn();
+const probeNbSearch = vi.fn();
 
 vi.mock('../../state/connection', () => ({
-  useConnection: () => ({ scopeId: 'fixture-connection', client: { getConfig, patchConfig, getNbSearchCapabilities, testNbSearch, readNbSearchCredential, writeNbSearchCredential, readNbSearchKeyUsage } }),
+  useConnection: () => ({ scopeId: 'fixture-connection', client: { getConfig, patchConfig, getNbSearchCapabilities, testNbSearch, probeNbSearch, readNbSearchCredential, writeNbSearchCredential, readNbSearchKeyUsage } }),
 }));
 vi.mock('../../host', () => ({
   useHost: () => ({ kind: 'browser' }),
@@ -219,6 +220,15 @@ beforeEach(() => {
     provider_id: 'exa',
     balance_supported: false,
     keys: [{ key_index: 1, state: 'unknown' }, { key_index: 2, state: 'unknown' }],
+  });
+  probeNbSearch.mockReset().mockResolvedValue({
+    ok: true,
+    operation: 'search',
+    provider_id: 'exa',
+    latency_ms: 42,
+    status: 'succeeded',
+    result_count: 3,
+    preview: 'Example Search Result',
   });
   testNbSearch.mockReset().mockResolvedValue({
     revision: 'config-fixture',
@@ -2266,7 +2276,7 @@ describe('NbSearchSection S2 mounted surfaces', () => {
         credential_slots: Record<string, Record<string, unknown>>;
       };
     };
-    expect(Object.keys(patch.nb_search.provider_instances).sort()).toEqual(['exa.custom', 'exa.default']);
+    expect(Object.keys(patch.nb_search.provider_instances).toSorted()).toEqual(['exa.custom', 'exa.default']);
     expect(patch.nb_search.provider_instances['exa.custom']).toMatchObject({
       provider_id: 'exa',
       enabled: true,
@@ -2323,5 +2333,206 @@ describe('NbSearchSection S2 mounted surfaces', () => {
     await openServiceDetail(container, 'exa.default');
     await flush();
     expect(readNbSearchKeyUsage).not.toHaveBeenCalled();
+  });
+});
+
+describe('NbSearchSection 0.6.0 features', () => {
+  it('renders non-fatal compatibility warnings in Overview without blocking readiness', async () => {
+    getNbSearchCapabilities.mockResolvedValueOnce({
+      ...PROJECTED_CAPABILITIES,
+      warnings: [
+        {
+          code: 'UNKNOWN_PROVIDER_SKIPPED',
+          path: 'provider_instances.future_provider',
+          message: 'Skipped unregistered provider "future-search".',
+        },
+      ],
+    });
+    const container = await renderSection('/settings/search?tab=overview');
+    const warnings = container.querySelector('[data-nb-search-compat-warnings]');
+    expect(warnings).not.toBeNull();
+    expect(warnings!.textContent).toContain('UNKNOWN_PROVIDER_SKIPPED');
+    expect(warnings!.textContent).toContain('future-search');
+  });
+
+  it('edits split URLs, auth modes, and runs Test Connection probe with draft overrides', async () => {
+    const capsWithSplit: NbSearchCapabilities = {
+      ...PROJECTED_CAPABILITIES,
+      providers: {
+        ...PROJECTED_CAPABILITIES.providers,
+        metadata: [
+          {
+            provider_id: 'exa',
+            display_name: 'Exa',
+            category: 'hybrid',
+            supports_split_base_urls: true,
+            native_auth: 'x-api-key',
+            supported_auth_modes: ['auto', 'x-api-key', 'bearer'],
+            default_search_base_url: 'https://search.exa.example.test',
+            default_fetch_base_url: 'https://fetch.exa.example.test',
+            default_env_key: 'NB_SEARCH_EXA_API_KEY',
+          },
+        ],
+      },
+    };
+    getNbSearchCapabilities.mockReset().mockResolvedValue(capsWithSplit);
+    getConfig.mockResolvedValueOnce(CONFIGURED_EXA);
+    const container = await renderSection('/settings/search?tab=search');
+
+    const row = container.querySelector('[data-nb-search-service-card="exa.search"]')!;
+    await openServiceDetail(container, 'exa.default');
+    const searchUrlInput = row.querySelector<HTMLInputElement>('[data-nb-search-search-base-url]')!;
+    const fetchUrlInput = row.querySelector<HTMLInputElement>('[data-nb-search-fetch-base-url]')!;
+    expect(searchUrlInput).not.toBeNull();
+    expect(fetchUrlInput).not.toBeNull();
+
+    await setInputValue(searchUrlInput, 'https://custom-search.example.test/v1');
+    await setInputValue(fetchUrlInput, 'https://custom-fetch.example.test/v1');
+    await choose(row as HTMLElement, 'data-nb-search-auth-mode', 'bearer');
+
+    const probeBtn = row.querySelector<HTMLButtonElement>('[data-nb-search-probe-btn="exa.search"]')!;
+    expect(probeBtn).not.toBeNull();
+    await click(probeBtn);
+    await flush();
+
+    expect(probeNbSearch).toHaveBeenCalledTimes(1);
+    expect(probeNbSearch.mock.calls[0]![0]).toMatchObject({
+      instance_id: 'exa.default',
+      provider_id: 'exa',
+      operation: 'search',
+      search_base_url: 'https://custom-search.example.test/v1',
+      fetch_base_url: 'https://custom-fetch.example.test/v1',
+    });
+    const probeResult = row.querySelector('[data-nb-search-probe-result="exa.search"]')!;
+    expect(probeResult).not.toBeNull();
+    expect(probeResult.getAttribute('data-nb-search-probe-ok')).toBe('true');
+    expect(probeResult.textContent).toContain('42ms');
+    expect(probeResult.textContent).toContain('Example Search Result');
+
+    await click(saveButtonOf(container)!);
+    await flush();
+    const patch = patchConfig.mock.calls.at(-1)![0] as {
+      nb_search: { provider_instances: Record<string, Record<string, unknown>> };
+    };
+    expect(patch.nb_search.provider_instances['exa.default']).toMatchObject({
+      search_base_url: 'https://custom-search.example.test/v1',
+      fetch_base_url: 'https://custom-fetch.example.test/v1',
+      auth_mode: 'bearer',
+    });
+  });
+
+  it('creates a custom-http source zero-code, edits its template, and saves valid custom-http config', async () => {
+    const capsWithCustomHttp: NbSearchCapabilities = {
+      ...PROJECTED_CAPABILITIES,
+      providers: {
+        ...PROJECTED_CAPABILITIES.providers,
+        descriptors: [
+          ...PROJECTED_CAPABILITIES.providers.descriptors,
+          {
+            provider_id: 'custom-http',
+            adapter_version: '1',
+            query_operations: [
+              { operation_id: 'search', output: { channel: 'results', schema_id: 'nb-search.results@1' }, built_in_async: false },
+            ],
+            fetch_operations: [
+              { operation_id: 'fetch', input_kinds: ['url'], representations: ['markdown', 'text'] },
+            ],
+            activation: { credential: 'none', endpoint: 'optional' },
+            option_keys: ['auth', 'headers', 'allow_private_network', 'follow_redirects', 'search', 'fetch'],
+          },
+        ],
+      },
+    };
+    getNbSearchCapabilities.mockReset().mockResolvedValue(capsWithCustomHttp);
+    getConfig.mockResolvedValueOnce(CONFIGURED_EXA);
+    const container = await renderSection('/settings/search?tab=search');
+
+    await click(container.querySelector('[data-nb-search-add-service]')!);
+    await click(container.querySelector('[data-nb-search-add-custom-http]')!);
+    await setInputValue(container.querySelector<HTMLInputElement>('[data-nb-search-custom-http-new-id]')!, 'corp-wiki');
+    await setInputValue(container.querySelector<HTMLInputElement>('[data-nb-search-custom-http-new-url]')!, 'https://wiki-api.example.test');
+    await click(container.querySelector('[data-nb-search-custom-http-create-submit]')!);
+    await flush();
+
+    const editor = container.querySelector('[data-nb-search-custom-http-editor="corp-wiki"]');
+    expect(editor).not.toBeNull();
+    const pathInput = editor!.querySelector<HTMLInputElement>('[data-nb-search-custom-http-search-path]')!;
+    await setInputValue(pathInput, '/v2/search');
+
+    await click(saveButtonOf(container)!);
+    await flush();
+    const patch = patchConfig.mock.calls.at(-1)![0] as {
+      nb_search: {
+        provider_instances: Record<string, Record<string, unknown>>;
+        lanes: Record<string, Record<string, unknown>>;
+      };
+    };
+    expect(patch.nb_search.provider_instances['corp-wiki']).toMatchObject({
+      provider_id: 'custom-http',
+      base_url: 'https://wiki-api.example.test',
+      options: expect.objectContaining({
+        search: expect.objectContaining({ path: '/v2/search' }),
+      }),
+    });
+    expect(patch.nb_search.lanes['corp-wiki.search']).toMatchObject({
+      provider_instance_id: 'corp-wiki',
+      operation_id: 'search',
+    });
+  });
+
+  it('displays 34-provider metadata catalog names and filters the directory by category', async () => {
+    const capsWithNewProvider: NbSearchCapabilities = {
+      ...PROJECTED_CAPABILITIES,
+      providers: {
+        ...PROJECTED_CAPABILITIES.providers,
+        descriptors: [
+          ...PROJECTED_CAPABILITIES.providers.descriptors,
+          {
+            provider_id: 'perplexity',
+            adapter_version: '1',
+            query_operations: [
+              { operation_id: 'search', output: { channel: 'results', schema_id: 'nb-search.results@1' }, built_in_async: false },
+            ],
+            fetch_operations: [],
+            activation: { credential: 'required', endpoint: 'optional' },
+            option_keys: [],
+          },
+        ],
+        instances: [
+          ...PROJECTED_CAPABILITIES.providers.instances,
+          {
+            id: 'perplexity.default',
+            provider_id: 'perplexity',
+            enabled: true,
+            availability: 'unavailable',
+            issues: [{ code: 'CREDENTIAL_NOT_CONFIGURED' }],
+            credential: { requirement: 'required', configured: false, slot_id: 'perplexity.default' },
+            endpoint: { requirement: 'optional', configured: false },
+          },
+        ],
+      },
+      search: {
+        ...PROJECTED_CAPABILITIES.search,
+        lanes: [
+          ...PROJECTED_CAPABILITIES.search.lanes,
+          { id: 'perplexity.search', output: { channel: 'results', schema_id: 'nb-search.results@1' }, execution_modes: ['sync'], availability: 'unavailable', issues: [], latency: 'medium', cost: 'cheap' },
+        ],
+      },
+      configuration: {
+        ...PROJECTED_CAPABILITIES.configuration!,
+        lanes: {
+          ...PROJECTED_CAPABILITIES.configuration!.lanes,
+          'perplexity.search': { provider_instance_id: 'perplexity.default', operation_id: 'search', latency: 'medium', cost: 'cheap' },
+        },
+      },
+    };
+    getNbSearchCapabilities.mockReset().mockResolvedValue(capsWithNewProvider);
+    getConfig.mockResolvedValueOnce(CONFIGURED_EXA);
+    const container = await renderSection('/settings/search?tab=search');
+
+    await click(container.querySelector('[data-nb-search-add-service]')!);
+    const row = container.querySelector('[data-nb-search-directory-row="perplexity.search"]');
+    expect(row).not.toBeNull();
+    expect(row!.textContent).toContain('Perplexity');
   });
 });
