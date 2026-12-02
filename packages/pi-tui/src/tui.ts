@@ -701,12 +701,16 @@ export abstract class TuiBase extends Container implements TUI {
 		for (const overlay of this.overlayStack) overlay.component.invalidate();
 	}
 
+	protected handleTerminalResize(): void {
+		this.requestRender();
+	}
+
 	start(): void {
 		this.stopped = false;
 		this.beforeTerminalStart();
 		this.terminal.start(
 			(data) => this.handleTerminalInput(data),
-			() => this.requestRender(),
+			() => this.handleTerminalResize(),
 		);
 		this.afterTerminalStart();
 		this.terminal.hideCursor();

@@ -456,14 +456,58 @@ describe("TUI resize handling", () => {
 
 		const initialRedraws = tui.fullRedraws;
 
-		// Resize width
+		// Resize width (debounced by 75ms)
 		terminal.resize(60, 10);
+		await new Promise((resolve) => setTimeout(resolve, 95));
 		await terminal.waitForRender();
 
 		// Should have triggered a full redraw
 		assert.ok(tui.fullRedraws > initialRedraws, "Width change should trigger full redraw");
 
 		tui.stop();
+	});
+
+	it("debounces rapid width resizes into a single full redraw", async () => {
+		const terminal = new VirtualTerminal(120, 20);
+		const tui = new TuiMainScreen(terminal);
+		const component = new TestComponent();
+		component.lines = ["Line 0", "Line 1", "Line 2"];
+		tui.addChild(component);
+
+		tui.start();
+		await terminal.waitForRender();
+		const initialRedraws = tui.fullRedraws;
+
+		terminal.resize(100, 20);
+		terminal.resize(80, 20);
+		terminal.resize(58, 20);
+		// Immediately after burst, debounce should have prevented intermediate full redraws
+		assert.strictEqual(tui.fullRedraws, initialRedraws, "Rapid width changes should be debounced");
+
+		await new Promise((resolve) => setTimeout(resolve, 110));
+		await terminal.waitForRender();
+
+		assert.strictEqual(tui.fullRedraws, initialRedraws + 1, "Rapid width burst should coalesce into one full redraw");
+		tui.stop();
+	});
+
+	it("cancels pending debounced width resize on stop", async () => {
+		const terminal = new LoggingVirtualTerminal(100, 20);
+		const tui = new TuiMainScreen(terminal);
+		const component = new TestComponent();
+		component.lines = ["Alpha", "Beta"];
+		tui.addChild(component);
+
+		tui.start();
+		await terminal.waitForRender();
+		terminal.clearWrites();
+
+		terminal.resize(60, 20);
+		tui.stop();
+		terminal.clearWrites();
+
+		await new Promise((resolve) => setTimeout(resolve, 110));
+		assert.strictEqual(terminal.getWrites(), "", "Stopped TUI must not flush a debounced resize");
 	});
 });
 
@@ -973,6 +1017,7 @@ describe("TUI steady-frame processed-line reuse", () => {
 		terminal.clearWrites();
 
 		terminal.resize(30, 10);
+		await new Promise((resolve) => setTimeout(resolve, 95));
 		await terminal.waitForRender();
 
 		const writes = terminal.getWrites();

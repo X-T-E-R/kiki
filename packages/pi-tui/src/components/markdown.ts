@@ -239,6 +239,9 @@ const MAX_MARKDOWN_PARSE_BYTES = 64 * 1024;
 const MAX_BLOCKQUOTE_DEPTH = 8;
 const MIN_BLOCKQUOTE_CONTENT_WIDTH = 8;
 const MAX_LIST_DEPTH = 16;
+const NARROW_TABLE_CARD_THRESHOLD_WIDTH = 72;
+const MIN_READABLE_TABLE_COLUMN_WIDTH = 10;
+const MIN_NARROW_TABLE_WORD_COLUMN_WIDTH = 18;
 const PRINTABLE_ASCII_REGEX = /^[\x20-\x7e]*$/;
 
 function wrapPlainAsciiLine(line: string, contentWidth: number): string[] {
@@ -1328,8 +1331,50 @@ export class Markdown implements Component {
 	}
 
 	/**
+	 * Render a multi-column table as stacked key-value cards when the viewport is
+	 * too narrow for tabular columns to remain readable without shredding words or URLs.
+	 */
+	private renderTableCards(
+		headerTexts: readonly string[],
+		renderedRows: readonly (readonly string[])[],
+		availableWidth: number,
+		nextTokenType?: string,
+	): string[] {
+		const lines: string[] = [];
+		const ruleWidth = Math.max(1, Math.min(availableWidth, 32));
+		const separator = this.theme.hr("─".repeat(ruleWidth));
+
+		for (let rowIndex = 0; rowIndex < renderedRows.length; rowIndex++) {
+			const row = renderedRows[rowIndex]!;
+			for (let colIndex = 0; colIndex < headerTexts.length; colIndex++) {
+				const headerText = headerTexts[colIndex] ?? "";
+				const cellText = row[colIndex] ?? "";
+				if (headerText.length === 0 && cellText.length === 0) {
+					continue;
+				}
+				if (headerText.length === 0) {
+					lines.push(cellText);
+				} else if (cellText.length === 0) {
+					lines.push(`${this.theme.bold(headerText)}:`);
+				} else {
+					lines.push(`${this.theme.bold(headerText)}: ${cellText}`);
+				}
+			}
+			if (rowIndex < renderedRows.length - 1) {
+				lines.push(separator);
+			}
+		}
+
+		if (nextTokenType && nextTokenType !== "space") {
+			lines.push("");
+		}
+		return lines;
+	}
+
+	/**
 	 * Render a table with width-aware cell wrapping.
-	 * Cells that don't fit are wrapped to multiple lines.
+	 * Cells that don't fit are wrapped to multiple lines; narrow multi-column
+	 * tables whose columns would be shredded fall back to stacked cards.
 	 */
 	private renderTable(
 		token: Tokens.Table,
@@ -1344,11 +1389,22 @@ export class Markdown implements Component {
 			return lines;
 		}
 
+		const headerTexts: string[] = [];
+		for (let i = 0; i < numCols; i++) {
+			headerTexts.push(this.renderInlineTokens(token.header[i]!.tokens || [], styleContext));
+		}
+		const renderedRows: string[][] = token.rows.map((row) =>
+			Array.from({ length: numCols }, (_, i) => this.renderInlineTokens(row[i]?.tokens || [], styleContext)),
+		);
+
 		// Calculate border overhead: "│ " + (n-1) * " │ " + " │"
 		// = 2 + (n-1) * 3 + 2 = 3n + 1
 		const borderOverhead = 3 * numCols + 1;
 		const availableForCells = availableWidth - borderOverhead;
 		if (availableForCells < numCols) {
+			if (numCols >= 2 && renderedRows.length > 0) {
+				return this.renderTableCards(headerTexts, renderedRows, availableWidth, nextTokenType);
+			}
 			// Too narrow to render a stable table. Fall back to raw markdown.
 			const fallbackLines = token.raw ? wrapTextWithAnsi(token.raw, availableWidth) : [];
 			if (nextTokenType && nextTokenType !== "space") {
@@ -1363,13 +1419,13 @@ export class Markdown implements Component {
 		const naturalWidths: number[] = [];
 		const minWordWidths: number[] = [];
 		for (let i = 0; i < numCols; i++) {
-			const headerText = this.renderInlineTokens(token.header[i]!.tokens || [], styleContext);
+			const headerText = headerTexts[i]!;
 			naturalWidths[i] = visibleWidth(headerText);
 			minWordWidths[i] = Math.max(1, this.getLongestWordWidth(headerText, maxUnbrokenWordWidth));
 		}
-		for (const row of token.rows) {
-			for (let i = 0; i < row.length; i++) {
-				const cellText = this.renderInlineTokens(row[i]!.tokens || [], styleContext);
+		for (const row of renderedRows) {
+			for (let i = 0; i < numCols; i++) {
+				const cellText = row[i]!;
 				naturalWidths[i] = Math.max(naturalWidths[i] || 0, visibleWidth(cellText));
 				minWordWidths[i] = Math.max(
 					minWordWidths[i] || 1,
@@ -1448,13 +1504,30 @@ export class Markdown implements Component {
 			}
 		}
 
+		// Switch squeezed multi-column tables to stacked key-value cards when columns
+		// cannot fit their words without shredding identifiers, URLs, or headers.
+		if (numCols >= 2 && totalNaturalWidth > availableWidth && renderedRows.length > 0) {
+			const wordShredded = columnWidths.some((colWidth, i) => {
+				const minWord = minWordWidths[i] ?? 0;
+				return colWidth < minWord && colWidth < MIN_NARROW_TABLE_WORD_COLUMN_WIDTH;
+			});
+			const columnCrushed =
+				availableWidth < NARROW_TABLE_CARD_THRESHOLD_WIDTH &&
+				columnWidths.some((colWidth, i) => {
+					const minWord = Math.min(minWordWidths[i] ?? 0, MIN_READABLE_TABLE_COLUMN_WIDTH);
+					return minWord > 0 && colWidth < minWord;
+				});
+			if (wordShredded || columnCrushed) {
+				return this.renderTableCards(headerTexts, renderedRows, availableWidth, nextTokenType);
+			}
+		}
+
 		// Render top border
 		const topBorderCells = columnWidths.map((w) => "─".repeat(w));
 		lines.push(`┌─${topBorderCells.join("─┬─")}─┐`);
 
 		// Render header with wrapping
-		const headerCellLines: string[][] = token.header.map((cell, i) => {
-			const text = this.renderInlineTokens(cell.tokens || [], styleContext);
+		const headerCellLines: string[][] = headerTexts.map((text, i) => {
 			return this.wrapCellText(text, columnWidths[i]!);
 		});
 		const headerLineCount = Math.max(...headerCellLines.map((c) => c.length));
@@ -1474,10 +1547,9 @@ export class Markdown implements Component {
 		lines.push(separatorLine);
 
 		// Render rows with wrapping
-		for (let rowIndex = 0; rowIndex < token.rows.length; rowIndex++) {
-			const row = token.rows[rowIndex]!;
-			const rowCellLines: string[][] = row.map((cell, i) => {
-				const text = this.renderInlineTokens(cell.tokens || [], styleContext);
+		for (let rowIndex = 0; rowIndex < renderedRows.length; rowIndex++) {
+			const row = renderedRows[rowIndex]!;
+			const rowCellLines: string[][] = row.map((text, i) => {
 				return this.wrapCellText(text, columnWidths[i]!);
 			});
 			const rowLineCount = Math.max(...rowCellLines.map((c) => c.length));
@@ -1490,7 +1562,7 @@ export class Markdown implements Component {
 				lines.push(`│ ${rowParts.join(" │ ")} │`);
 			}
 
-			if (rowIndex < token.rows.length - 1) {
+			if (rowIndex < renderedRows.length - 1) {
 				lines.push(separatorLine);
 			}
 		}

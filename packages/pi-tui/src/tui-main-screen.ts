@@ -25,6 +25,9 @@ const OSC133_ZONE_SEQ = /\x1b\]133;[ABC](?:\x07|\x1b\\)/g;
 /** Shared empty id list for non-image lines in the per-line image-id cache. */
 const EMPTY_IMAGE_IDS: readonly number[] = [];
 
+/** Default width-resize reflow debounce (matches Codex CLI `TRANSCRIPT_REFLOW_DEBOUNCE`). */
+export const TRANSCRIPT_REFLOW_DEBOUNCE_MS = 75;
+
 interface KittyImageHeader {
 	ids: number[];
 	rows: number;
@@ -73,6 +76,8 @@ export interface TuiMainScreenOptions {
 	mouse?: boolean;
 	/** Handle secondary-button press for clipboard paste on Windows. */
 	onRightClickPaste?: () => void;
+	/** Debounce window in milliseconds for width-changing terminal resizes. Defaults to 75ms. */
+	widthResizeDebounceMs?: number;
 }
 
 /** TUI implementation that renders into the terminal's main screen and scrollback. */
@@ -99,6 +104,8 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	private mouseEnabled: boolean;
 	private mouseTrackingActive = false;
 	private readonly onRightClickPaste?: () => void;
+	private readonly widthResizeDebounceMs: number;
+	private widthResizeTimer: NodeJS.Timeout | undefined;
 
 	constructor(
 		terminal: import("./terminal.ts").Terminal,
@@ -109,6 +116,31 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		super(terminal, showHardwareCursor, logDirectory);
 		this.mouseEnabled = options.mouse ?? false;
 		this.onRightClickPaste = options.onRightClickPaste;
+		this.widthResizeDebounceMs = Math.max(0, options.widthResizeDebounceMs ?? TRANSCRIPT_REFLOW_DEBOUNCE_MS);
+	}
+
+	private cancelWidthResizeTimer(): void {
+		if (!this.widthResizeTimer) return;
+		clearTimeout(this.widthResizeTimer);
+		this.widthResizeTimer = undefined;
+	}
+
+	protected override handleTerminalResize(): void {
+		if (this.stopped) return;
+		const widthChanged = this.previousWidth > 0 && this.terminal.columns !== this.previousWidth;
+		if (!widthChanged || this.widthResizeDebounceMs === 0) {
+			this.cancelWidthResizeTimer();
+			this.requestRender();
+			return;
+		}
+		this.cancelWidthResizeTimer();
+		this.widthResizeTimer = setTimeout(() => {
+			this.widthResizeTimer = undefined;
+			if (!this.stopped) {
+				this.requestRender();
+			}
+		}, this.widthResizeDebounceMs);
+		this.widthResizeTimer.unref?.();
 	}
 
 	override getMouseReporting(): boolean {
@@ -174,6 +206,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	}
 
 	protected override beforeTerminalStop(options: TuiStopOptions): void {
+		this.cancelWidthResizeTimer();
 		if (this.mouseTrackingActive) {
 			this.terminal.write(MOUSE_TRACKING_OFF);
 			this.mouseTrackingActive = false;
@@ -343,6 +376,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 
 	protected doRender(): void {
 		if (this.stopped) return;
+		this.cancelWidthResizeTimer();
 		const width = this.terminal.columns;
 		const height = this.terminal.rows;
 		const widthChanged = this.previousWidth !== 0 && this.previousWidth !== width;

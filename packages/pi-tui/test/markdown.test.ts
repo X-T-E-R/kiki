@@ -6,6 +6,7 @@ import { Markdown } from "../src/components/markdown.ts";
 import { resetCapabilitiesCache, setCapabilities } from "../src/terminal-image.ts";
 import type { Component, TUI } from "../src/tui.ts";
 import { TuiMainScreen } from "../src/tui-main-screen.ts";
+import { visibleWidth } from "../src/utils.ts";
 import { defaultMarkdownTheme } from "./test-themes.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
 
@@ -658,6 +659,42 @@ describe("Markdown component", () => {
 				plainLines.at(-1),
 				"",
 				`Expected table to end without a blank line: ${JSON.stringify(plainLines)}`,
+			);
+		});
+
+		it("falls back to stacked cards for narrow multi-column tables while keeping URLs readable and widths within bounds", () => {
+			setCapabilities({ images: null, trueColor: false, hyperlinks: false });
+			const markdown = new Markdown(
+				`| 服务模块 | 测试入口 URL | 状态码 | 备注说明 |
+| --- | --- | --- | --- |
+| Controller Health | http://192.168.89.180:18790/healthz | 200 OK | 含 DB 迁移与 WS 重连认证 |
+| Version Probe | https://webapp-test.hostbee.app/version.json | 200 OK | \`git-48b2a6f85\` |`,
+				0,
+				0,
+				defaultMarkdownTheme,
+			);
+
+			const narrowLines = markdown.render(56);
+			const wideLines = markdown.render(118);
+			resetCapabilitiesCache();
+
+			const narrowPlain = narrowLines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, "").trimEnd());
+			for (const line of narrowPlain) {
+				assert.ok(visibleWidth(line) <= 56, `Narrow table card line exceeds width 56: "${line}"`);
+			}
+			assert.ok(
+				narrowPlain.every((line) => !line.includes("│")),
+				`Expected stacked cards instead of shredded borders at width 56: ${JSON.stringify(narrowPlain)}`,
+			);
+			const narrowJoined = narrowPlain.join("\n");
+			assert.ok(narrowJoined.includes("http://192.168.89.180:18790/healthz"), "Expected intact URL on narrow card");
+			assert.ok(narrowJoined.includes("状态码: 200 OK"), "Expected unshredded CJK header: value line");
+			assert.ok(narrowPlain.some((line) => line.includes("─")), "Expected separator rule between cards");
+
+			const widePlain = wideLines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, "").trimEnd());
+			assert.ok(
+				widePlain.some((line) => line.includes("│")),
+				"Expected wide table to keep tabular box borders",
 			);
 		});
 	});
