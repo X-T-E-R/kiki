@@ -1636,7 +1636,7 @@ export async function authorizePeerRequestBridgeRequest(admission: ConnectionAdm
 
 export async function registerSpaceThreadBridge(app: FastifyInstance, core: Scope, admission: ConnectionAdmission, connections: RemoteConnectionManager, transcript: TranscriptService, shutdownSignal?: AbortSignal, peerBridges?: PeerBridgeRegistry): Promise<SpaceThreadBridge> {
   const bridge = new SpaceThreadBridge(core, admission, connections, transcript, peerBridges); await bridge.ready();
-  const hook = admission.onDidChange((change) => {
+  const hook = admission.onDidChange(function reconcileThreadBridge(change) {
     if (change.kind === 'revoked' || change.reason === 'state_changed' || change.reason === undefined) {
       return bridge.onAdmissionChange(change);
     }

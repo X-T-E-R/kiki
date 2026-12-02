@@ -557,9 +557,9 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
     ? opts.localOwnerToken.trim()
     : await loadOrCreateLocalOwnerToken(homeDir);
   const connectionIdentity = { homeId: serverHomeId, hostId: createKimiDeviceId(homeDir), protocol: CONNECTION_PROTOCOL } as const;
-  const admission = new ConnectionAdmission(homeDir, connectionIdentity, opts.disableAuth === true ? 'dangerous_auth_bypass' : undefined);
   const serverVersion = opts.serverVersion ?? getServerVersion();
   const logger = opts.logger ?? createServerLogger({ level: opts.logLevel ?? 'info', async: true });
+  const admission = new ConnectionAdmission(homeDir, connectionIdentity, opts.disableAuth === true ? 'dangerous_auth_bypass' : undefined, logger);
   const sshRemote = opts.sshRemoteConnector ?? new SshRemoteConnector({ serverVersion });
   const ccpTunnel = opts.ccpTunnelConnector ?? new CcpTunnelConnector(
     new SystemCcpTunnelRunner({
@@ -2171,7 +2171,7 @@ async function startServerRuntime(opts: ServerStartOptions, continuation?: { rea
     const preferredPeerPort = resolvePreferredPeerPort(port, boundPort, opts.env);
     peerListeners = new PeerListeners(app, preferredPeerPort, peerRequests, true, peerTls, opts.env?.['KIKI_DISABLE_LAN_PEER_LISTENERS'] === '1');
   }
-  peerAdmissionHook = admission.onDidChange((change) => {
+  peerAdmissionHook = admission.onDidChange(function reconcilePeerListeners(change) {
     if (change.kind === 'revoked' && change.grantId !== undefined) {
       p2pCoordinator.revokeGrant(change.grantId);
     }
