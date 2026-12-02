@@ -15,6 +15,11 @@ const openSchema = z.object({
   workspace_id: z.string().min(1).max(4096).optional(),
 });
 
+function textOf(data: RawData): string {
+  if (Array.isArray(data)) return Buffer.concat(data).toString('utf8');
+  return (Buffer.isBuffer(data) ? data : Buffer.from(data)).toString('utf8');
+}
+
 export function createPluginPanelStreamServer(core: Scope): { server: WebSocketServer; closeStream(ws: WebSocket, code: number, reason: string): void } {
   const server = new WebSocketServer({ noServer: true, handleProtocols: selectWsBearerProtocol, maxPayload: MAX_BYTES, perMessageDeflate: false });
   const closers = new WeakMap<WebSocket, (code: number, reason: string) => void>();
@@ -51,7 +56,7 @@ export function createPluginPanelStreamServer(core: Scope): { server: WebSocketS
       let admitted = false;
       try {
         if (isBinary) throw new Error('Expected a text open frame');
-        const message = openSchema.parse(JSON.parse(data.toString()));
+        const message = openSchema.parse(JSON.parse(textOf(data)));
         const match = PLUGIN_PANEL_STREAM_PATH.exec(request.url ?? '')!;
         const pluginId = decodeURIComponent(match[1]!);
         const panelId = decodeURIComponent(match[2]!);
@@ -89,7 +94,7 @@ export function createPluginPanelStreamServer(core: Scope): { server: WebSocketS
       if (state === 'waiting') { state = 'opening'; void open(data, isBinary); }
       else if (state === 'ready') {
         if (isBinary) stream!.sendBinary(Array.isArray(data) ? Buffer.concat(data) : data instanceof ArrayBuffer ? new Uint8Array(data) : data);
-        else stream!.sendText(data.toString());
+        else stream!.sendText(textOf(data));
       } else if (state === 'opening') close(1008, 'Wait for the stream ready frame');
     });
     ws.on('error', () => close(1011, 'Plugin stream connection failed'));

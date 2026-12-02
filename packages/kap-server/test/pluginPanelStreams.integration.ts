@@ -128,22 +128,31 @@ describe('plugin panel binary WebSocket', () => {
     }
   });
 
-  it('passes result/context and streams raw binary/text in both directions, then aborts on client close', async () => {
+  it('accepts a fragmented open and echoes fragmented Unicode text and binary bytes over WebSocket', async () => {
     const frames = await connect();
     const closedPath = join(home, 'client-closed.json');
-    frames.ws.send(JSON.stringify({ type: 'open', stream: 'video', args: { closedPath }, session_id: sessionId, workspace_id: workspaceId }));
+    const open = JSON.stringify({ type: 'open', stream: 'video', args: { closedPath }, session_id: sessionId, workspace_id: workspaceId });
+    frames.ws.send(open.slice(0, 9), { binary: false, fin: false });
+    frames.ws.send(open.slice(9, 24), { binary: false, fin: false });
+    frames.ws.send(open.slice(24), { binary: false, fin: true });
     expect(await frames.json()).toEqual({ type: 'ready', ok: true, result: { protocol: 'h264-scrcpy-v1', width: 1080, height: 1920, panelId: 'screen', sessionId, workspaceId } });
     const initial = await frames.next();
     expect(initial.binary).toBe(true);
     expect(initial.data).toEqual(Buffer.from([0, 255, 2, 3]));
     expect(await frames.json()).toEqual({ hello: 'video' });
     const payload = Buffer.alloc(512 * 1024, 0x9a);
-    frames.ws.send(payload, { binary: true });
-    frames.ws.send('touch 世界', { binary: false });
+    frames.ws.send(payload.subarray(0, 256 * 1024), { binary: true, fin: false });
+    frames.ws.send(payload.subarray(256 * 1024), { binary: true, fin: true });
+    const text = Buffer.from('touch 世界');
+    frames.ws.send(text.subarray(0, 7), { binary: false, fin: false });
+    frames.ws.send(text.subarray(7, 10), { binary: false, fin: false });
+    frames.ws.send(text.subarray(10), { binary: false, fin: true });
     const echoed = await frames.next();
     expect(echoed.binary).toBe(true);
     expect(echoed.data).toEqual(payload);
-    expect((await frames.next()).data.toString()).toBe('touch 世界');
+    const echoedText = await frames.next();
+    expect(echoedText.binary).toBe(false);
+    expect(echoedText.data).toEqual(text);
     const ended = once(frames.ws, 'close');
     frames.ws.close();
     await ended;
