@@ -1,3 +1,5 @@
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import type { Klient } from '@kiki/klient';
 import { createRebindableKlient, type HttpSocketDiagnostic } from '@kiki/klient/http';
 import type {
@@ -112,11 +114,13 @@ export class DaemonClient implements SessionTransport {
   private token: string;
   private readonly rebindKlient?: (connection: { endpoint: string; token: string }) => void;
   private readonly fetchImpl: typeof fetch;
+  private readonly hasCustomFetch: boolean;
 
   constructor(options: DaemonClientOptions) {
     this.url = options.url.replace(/\/$/u, '');
     this.token = options.token;
     this.fetchImpl = options.fetch ?? fetch;
+    this.hasCustomFetch = options.fetch !== undefined;
     if (options.klient !== undefined) {
       this.klient = options.klient;
     } else {
@@ -316,40 +320,117 @@ export class DaemonClient implements SessionTransport {
     const controller = new AbortController();
     let markReady!: () => void;
     let rejectReady!: (error: unknown) => void;
+    let readySettled = false;
     const ready = new Promise<void>((resolve, reject) => {
-      markReady = resolve;
-      rejectReady = reject;
+      markReady = () => {
+        if (readySettled) return;
+        readySettled = true;
+        resolve();
+      };
+      rejectReady = (error: unknown) => {
+        if (readySettled) return;
+        readySettled = true;
+        reject(error);
+      };
     });
-    const closed = (async () => {
-      const response = await this.fetchImpl(`${this.url}/api/session-access/holders/${encodeURIComponent(holderId)}/presence`, {
-        headers: { Accept: 'text/event-stream', Authorization: `Bearer ${this.token}` },
-        signal: controller.signal,
-      });
-      if (!response.ok) {
-        const envelope = await response.json() as Envelope<unknown>;
-        throw new ApiError({ ...envelope, reason: response.status === 403 ? envelope.msg : undefined });
+    const endpoint = `${this.url}/api/session-access/holders/${encodeURIComponent(holderId)}/presence`;
+    const headers = { Accept: 'text/event-stream', Authorization: `Bearer ${this.token}` };
+    const consumeSseChunk = (buffer: string, chunk: string): string => {
+      let next = buffer + chunk.replaceAll('\r\n', '\n');
+      let end: number;
+      while ((end = next.indexOf('\n\n')) !== -1) {
+        const event = next.slice(0, end);
+        next = next.slice(end + 2);
+        const lines = event.split('\n').filter((line) => line.length > 0 && !line.startsWith(':'));
+        if (lines.includes('event: ready')) markReady();
       }
-      if (response.body === null) throw new Error('Session hand-off presence refused');
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
-      try {
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true }).replaceAll('\r\n', '\n');
-          let end: number;
-          while ((end = buffer.indexOf('\n\n')) !== -1) {
-            const event = buffer.slice(0, end);
-            buffer = buffer.slice(end + 2);
-            if (event.split('\n').includes('event: ready')) markReady();
+      return next;
+    };
+
+    const closed = (this.hasCustomFetch
+      ? (async () => {
+          const response = await this.fetchImpl(endpoint, { headers, signal: controller.signal });
+          if (!response.ok) {
+            const envelope = await response.json() as Envelope<unknown>;
+            throw new ApiError({ ...envelope, reason: response.status === 403 ? envelope.msg : undefined });
           }
-        }
-        throw new Error('Session hand-off presence closed');
-      } finally {
-        reader.releaseLock();
-      }
-    })().catch((error: unknown) => { rejectReady(error); });
+          if (response.body === null) throw new Error('Session hand-off presence refused');
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
+          try {
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              buffer = consumeSseChunk(buffer, decoder.decode(value, { stream: true }));
+            }
+            throw new Error('Session hand-off presence closed');
+          } finally {
+            reader.releaseLock();
+          }
+        })()
+      : new Promise<void>((resolve, reject) => {
+          const target = new URL(endpoint);
+          const requestFn = target.protocol === 'https:' ? httpsRequest : httpRequest;
+          const req = requestFn(target, { method: 'GET', headers });
+          req.setTimeout(0);
+          let settled = false;
+          const finish = (error?: unknown) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(headersTimer);
+            controller.signal.removeEventListener('abort', onAbort);
+            if (error === undefined) resolve();
+            else reject(error);
+          };
+          const headersTimer = setTimeout(() => {
+            req.destroy(new Error('Session hand-off presence headers timeout'));
+          }, 30_000);
+          headersTimer.unref();
+          const onAbort = () => {
+            req.destroy();
+            finish(new DOMException('The operation was aborted.', 'AbortError'));
+          };
+          if (controller.signal.aborted) {
+            onAbort();
+            return;
+          }
+          controller.signal.addEventListener('abort', onAbort, { once: true });
+          req.on('error', (error) => finish(error));
+          req.on('response', (res) => {
+            clearTimeout(headersTimer);
+            res.setTimeout(0);
+            const status = res.statusCode ?? 0;
+            if (status < 200 || status >= 300) {
+              const chunks: Buffer[] = [];
+              res.on('data', (chunk: Buffer | string) => {
+                chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+              });
+              res.on('error', (error) => finish(error));
+              res.on('end', () => {
+                const raw = Buffer.concat(chunks).toString('utf8');
+                try {
+                  const envelope = JSON.parse(raw) as Envelope<unknown>;
+                  finish(new ApiError({ ...envelope, reason: status === 403 ? envelope.msg : undefined }));
+                } catch {
+                  finish(new Error(`Session hand-off presence failed with status ${String(status)}`));
+                }
+              });
+              return;
+            }
+            const decoder = new TextDecoder();
+            let buffer = '';
+            res.on('data', (chunk: Buffer | string) => {
+              const text = typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });
+              buffer = consumeSseChunk(buffer, text);
+            });
+            res.on('error', (error) => finish(error));
+            res.on('end', () => finish(new Error('Session hand-off presence closed')));
+            res.on('close', () => finish(new Error('Session hand-off presence closed')));
+          });
+          req.end();
+        })
+    ).catch((error: unknown) => { rejectReady(error); });
     return { ready, closed, close: () => controller.abort() };
   }
 

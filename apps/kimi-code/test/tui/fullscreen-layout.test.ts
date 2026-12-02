@@ -7,7 +7,7 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 
-import { Spacer, type Terminal, TuiAltScreen } from '@kiki/pi-tui';
+import { Container, Spacer, type Terminal, TuiAltScreen } from '@kiki/pi-tui';
 import { VirtualTerminal } from '@kiki/pi-tui/testing';
 
 import { ActivityLineComponent } from '#/tui/components/chrome/activity-line';
@@ -16,6 +16,7 @@ import { AssistantMessageComponent } from '#/tui/components/messages/assistant-m
 import { StatusMessageComponent } from '#/tui/components/messages/status-message';
 import { UserMessageComponent } from '#/tui/components/messages/user-message';
 import { CHROME_GUTTER } from '#/tui/constant/rendering';
+import { ScreenController } from '#/tui/screen-controller';
 import { createTUIState } from '#/tui/tui-state';
 import type { AppState, KimiTUIOptions } from '#/tui/types';
 
@@ -53,7 +54,7 @@ function fakeInitialAppState(): AppState {
 
 function stripAnsi(s: string): string {
   // eslint-disable-next-line no-control-regex
-  return s.replace(/\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07/g, '');
+  return s.replaceAll(/\x1B\[[0-9;?]*[a-zA-Z]|\x1B\][^\x07]*\x07/g, '');
 }
 
 const LONG_MARKDOWN = Array.from(
@@ -154,18 +155,53 @@ describe('fullscreen layout', () => {
     // Zones anchor every user/assistant message, so the nearest previous zone
     // below the fold is the current turn's assistant message, then the user
     // message that started the turn.
-    vt.sendInput('\x1b[1;6A'); // ctrl+shift+up = previous prompt
+    vt.sendInput('\x1B[1;6A'); // ctrl+shift+up = previous prompt
     await vt.waitForRender();
     expect(topRows()[1]).toContain('回答二');
 
-    vt.sendInput('\x1b[1;6A');
+    vt.sendInput('\x1B[1;6A');
     await vt.waitForRender();
     expect(topRows()[1]).toContain('第二轮提问');
 
-    vt.sendInput('\x1b[1;6B'); // ctrl+shift+down = next prompt
+    vt.sendInput('\x1B[1;6B'); // ctrl+shift+down = next prompt
     await vt.waitForRender();
     expect(topRows()[1]).toContain('回答二');
 
     state.ui.stop();
+  });
+
+  it('anchors at the bottom of a long transcript when ScreenController switches from main to alt', async () => {
+    const vt = new VirtualTerminal(58, 24);
+    const transcriptContainer = new Container();
+    const controller = new ScreenController({
+      terminal: vt,
+      initialMode: 'main',
+      savedMousePreference: false,
+      containers: {
+        breadcrumbContainer: new Container(),
+        transcriptContainer,
+        activityContainer: new Container(),
+        todoPanelContainer: new Container(),
+        queueContainer: new Container(),
+        btwPanelContainer: new Container(),
+        editorContainer: new Container(),
+      },
+    });
+    const assistant = new AssistantMessageComponent();
+    transcriptContainer.addChild(assistant);
+    assistant.updateContent(`${LONG_MARKDOWN}\n\nFINAL_TAIL_ANCHOR_MARKER`);
+    controller.ui.start();
+    await vt.waitForRender();
+
+    const switched = await controller.switchScreen('alt');
+    expect(switched.switched).toBe(true);
+    expect(switched.mode).toBe('alt');
+    await vt.waitForRender();
+
+    const viewport = vt.getViewport().map(stripAnsi).join('\n');
+    expect(viewport).toContain('FINAL_TAIL_ANCHOR_MARKER');
+    expect(viewport).not.toContain('Section 1\n');
+
+    controller.ui.stop();
   });
 });

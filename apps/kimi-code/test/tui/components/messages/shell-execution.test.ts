@@ -89,8 +89,8 @@ describe('ShellExecutionComponent', () => {
     });
 
     const lines = component.render(32);
-    expect(lines.length).toBe(11);
-    expect(strip(lines[10] ?? '')).toContain('(+27 more lines');
+    expect(lines.length).toBe(4);
+    expect(strip(lines[3] ?? '')).toContain('(+34 more lines');
     const wideLines = component.render(80);
     expect(wideLines.length).toBe(11);
     expect(strip(wideLines[10] ?? '')).toContain('Ctrl+O to expand');
@@ -193,10 +193,11 @@ describe('ShellExecutionComponent', () => {
       expect(rendered).toContain('line5');
     });
 
-    it('keeps trailing error lines and exit code when a Bash result fails', () => {
+    it('keeps trailing error lines and exit code in a 4-line preview when a Bash result fails', () => {
       const errorOutput = [
         ...Array.from({ length: 15 }, (_, i) => `stdout ${String(i + 1)}`),
         'ERROR: column t.status does not exist',
+        'LINE 1: SELECT t.status FROM teams t',
         'Command failed with exit code: 3.',
       ].join('\n');
       const components = shellExecutionResultRenderer(
@@ -221,6 +222,23 @@ describe('ShellExecutionComponent', () => {
       expect(rendered).toContain('Command failed with exit code: 3.');
       expect(rendered).not.toContain('stdout 1\n');
       expect(rendered).toContain('earlier lines, Ctrl+O to expand');
+    });
+
+    it('tightens command preview to 3 lines on narrow (<72 col) viewports', () => {
+      const heredoc = Array.from({ length: 8 }, (_, i) => `echo line-${String(i + 1)}`).join('\n');
+      const comp = new ShellExecutionComponent({
+        command: heredoc,
+        showCommand: true,
+        commandPreviewLines: 5,
+      });
+
+      const desktop = comp.render(100).map(strip);
+      expect(desktop).toHaveLength(6); // 5 lines + hint
+      expect(desktop[5]).toContain('+3 more lines');
+
+      const mobile = comp.render(58).map(strip);
+      expect(mobile).toHaveLength(4); // 3 lines + hint
+      expect(mobile[3]).toContain('+5 more lines');
     });
   });
 });

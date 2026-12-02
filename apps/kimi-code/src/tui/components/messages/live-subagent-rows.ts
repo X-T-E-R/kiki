@@ -32,6 +32,12 @@ interface HitRegion {
 
 const INSPECT_BADGE = '[inspect →]';
 
+function hasDistinctActivity(status: string, activity: string | undefined): activity is string {
+  if (activity === undefined) return false;
+  const trimmed = activity.trim();
+  return trimmed.length > 0 && trimmed.toLowerCase() !== status.trim().toLowerCase();
+}
+
 function statusBadge(status: string, isLive: boolean): string {
   if (status === 'failed' || status === 'lost' || status === 'cancelled') {
     return currentTheme.fg('error', `✗ ${status}`);
@@ -112,7 +118,7 @@ export class LiveSubagentCardComponent implements Component, MouseRoutable {
     if (this.data.error !== undefined && this.data.error.length > 0) {
       const errFirst = this.data.error.split(/\r?\n/u, 1)[0] ?? this.data.error;
       lines.push(truncateToWidth(`      ${currentTheme.fg('error', `Error: ${errFirst}`)}`, safeWidth, '…'));
-    } else if (this.data.activity !== undefined && this.data.activity.length > 0) {
+    } else if (hasDistinctActivity(this.data.status, this.data.activity)) {
       lines.push(truncateToWidth(`      ${currentTheme.dim(this.data.activity)}`, safeWidth, '…'));
     }
 
@@ -253,7 +259,7 @@ export class LiveSubagentGroupComponent implements Component, MouseRoutable {
         lines.push(
           truncateToWidth(`  ${currentTheme.dim(cont)}  ${currentTheme.fg('error', `Error: ${firstErr}`)}`, safeWidth, '…'),
         );
-      } else if (row.isLive && row.activity !== undefined && row.activity.length > 0) {
+      } else if (row.isLive && hasDistinctActivity(row.status, row.activity)) {
         lines.push(
           truncateToWidth(`  ${currentTheme.dim(cont)}  ${currentTheme.dim(row.activity)}`, safeWidth, '…'),
         );

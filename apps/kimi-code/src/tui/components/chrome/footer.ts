@@ -37,6 +37,7 @@ import {
 const DEFAULT_STATUS_LINE_ITEMS = ['mode', 'goal', 'model', 'tasks', 'cwd', 'git'] as const;
 
 const GOAL_TIMER_INTERVAL_MS = 1_000;
+const NARROW_FOOTER_MOUSE_HIDE_WIDTH = 72;
 
 // Toolbar tips — rotates every 10s. Most tips are short and pair up (two
 // joined by " | ") when space allows; tips flagged `solo` are long or
@@ -153,12 +154,60 @@ function modelDisplayName(state: AppState): string {
  * back to the precomputed ratio. Counts use the shared 1024-based
  * formatter.
  */
-function formatContextStatus(usage: number, tokens?: number, maxTokens?: number): string {
+function formatContextStatus(
+  usage: number,
+  tokens?: number,
+  maxTokens?: number,
+  style: 'full' | 'short' | 'pct' = 'full',
+): string {
+  const pct =
+    maxTokens !== undefined && maxTokens > 0 && tokens !== undefined
+      ? String(usagePercent(tokens, maxTokens))
+      : String(usagePercentFromRatio(usage));
+  if (style === 'pct') return `${pct}%`;
+  if (style === 'short') return `ctx ${pct}%`;
   if (maxTokens !== undefined && maxTokens > 0 && tokens !== undefined) {
-    const pct = String(usagePercent(tokens, maxTokens));
     return `context: ${pct}% (${formatTokenCount(tokens)}/${formatTokenCount(maxTokens)})`;
   }
-  return `context: ${String(usagePercentFromRatio(usage))}%`;
+  return `context: ${pct}%`;
+}
+
+interface BuildSlotOptions {
+  readonly hideMouseBadge?: boolean;
+  readonly compactTasks?: boolean;
+  readonly includeThinking?: boolean;
+}
+
+function composeLeftPieces(
+  pieces: readonly FooterPiece[],
+  width: number,
+): { readonly text: string; readonly width: number; readonly spans: HitSpan[] } {
+  const spans: HitSpan[] = [];
+  let colCursor = 0;
+  const texts: string[] = [];
+  for (const [idx, piece] of pieces.entries()) {
+    if (idx > 0) colCursor += 2;
+    const pieceW = visibleWidth(piece.text);
+    if (piece.subSpans !== undefined) {
+      for (const sub of piece.subSpans) {
+        const startCol = Math.min(width, colCursor + sub.startOffset);
+        const endCol = Math.min(width, colCursor + sub.endOffset);
+        if (endCol > startCol) {
+          spans.push({ startCol, endCol, action: sub.action });
+        }
+      }
+    } else if (piece.action !== undefined) {
+      const startCol = Math.min(width, colCursor);
+      const endCol = Math.min(width, colCursor + pieceW);
+      if (endCol > startCol) {
+        spans.push({ startCol, endCol, action: piece.action });
+      }
+    }
+    colCursor += pieceW;
+    texts.push(piece.text);
+  }
+  const text = texts.join('  ');
+  return { text, width: visibleWidth(text), spans };
 }
 
 export function formatFooterGitBadge(status: GitStatus, colors: ColorPalette): string {
@@ -345,8 +394,11 @@ export class FooterComponent implements Component, MouseRoutable {
       // status_line.command: the first stdout line takes over line 1.
       line1 = chalk.hex(colors.text)(customLine);
     } else {
-      const slots = this.buildSlots(colors);
       const configured = this.state.statusLine?.items ?? null;
+      if (configured === null && !hint) {
+        return this.renderSingleLineDefault(width, colors);
+      }
+      const slots = this.buildSlots(colors, { hideMouseBadge: width < NARROW_FOOTER_MOUSE_HIDE_WIDTH });
       const order: readonly string[] = configured ?? DEFAULT_STATUS_LINE_ITEMS;
       const leftPieces: FooterPiece[] = [];
       for (const slot of order) {
@@ -354,59 +406,12 @@ export class FooterComponent implements Component, MouseRoutable {
         if (pieces !== undefined) leftPieces.push(...pieces);
       }
 
-      let colCursor = 0;
-      const leftTexts: string[] = [];
-      for (const [idx, piece] of leftPieces.entries()) {
-        if (idx > 0) colCursor += 2;
-        const pieceW = visibleWidth(piece.text);
-        if (piece.subSpans !== undefined) {
-          for (const sub of piece.subSpans) {
-            const startCol = Math.min(width, colCursor + sub.startOffset);
-            const endCol = Math.min(width, colCursor + sub.endOffset);
-            if (endCol > startCol) {
-              line0Spans.push({ startCol, endCol, action: sub.action });
-            }
-          }
-        } else if (piece.action !== undefined) {
-          const startCol = Math.min(width, colCursor);
-          const endCol = Math.min(width, colCursor + pieceW);
-          if (endCol > startCol) {
-            line0Spans.push({ startCol, endCol, action: piece.action });
-          }
-        }
-        colCursor += pieceW;
-        leftTexts.push(piece.text);
-      }
-
-      const leftLine = leftTexts.join('  ');
-      const leftWidth = visibleWidth(leftLine);
+      const composed = composeLeftPieces(leftPieces, width);
+      line0Spans.push(...composed.spans);
+      const leftLine = composed.text;
+      const leftWidth = composed.width;
       const tipsInline = order.includes('tips');
       const showTips = !tipsInline && (configured === null || configured.includes('tips'));
-
-      if (configured === null && !hint && width >= 100 && leftWidth + 2 + contextWidth <= width) {
-        let tipText = '';
-        if (showTips) {
-          const { primary, pair } = tipsForIndex(this.tipIndex);
-          const tipBudget = width - leftWidth - contextWidth - 4;
-          if (pair && visibleWidth(pair) <= tipBudget) {
-            tipText = pair;
-          } else if (primary && visibleWidth(primary) <= tipBudget) {
-            tipText = primary;
-          }
-        }
-        const rightText = tipText
-          ? `${chalk.hex(colors.textMuted)(tipText)}  ${chalk.hex(colors.text)(contextText)}`
-          : chalk.hex(colors.text)(contextText);
-        const rightWidth = (tipText ? visibleWidth(tipText) + 2 : 0) + contextWidth;
-        const pad = Math.max(2, width - leftWidth - rightWidth);
-        line1 = leftLine + ' '.repeat(pad) + rightText;
-        const ctxStart = Math.min(width, Math.max(0, width - contextWidth));
-        if (width > ctxStart) {
-          line0Spans.push({ startCol: ctxStart, endCol: width, action: 'usage' });
-        }
-        this.lineHitSpans = [line0Spans, []];
-        return [truncateToWidth(line1, width)];
-      }
 
       // Rotating hint tips stay on the right unless they were given an
       // inline slot in items (rendered above at their configured position)
@@ -463,11 +468,110 @@ export class FooterComponent implements Component, MouseRoutable {
   }
 
   /**
+   * Default single-line footer with priority-based slot shedding so narrow
+   * screens (58–80 cols) keep mode + model + tasks + context% on one clean row
+   * without spilling to a second line or chopping mid-bracket (`[…`).
+   */
+  private renderSingleLineDefault(width: number, colors: ColorPalette): string[] {
+    const safeWidth = Math.max(1, width);
+    const state = this.state;
+    const hideMouseBadge = safeWidth < NARROW_FOOTER_MOUSE_HIDE_WIDTH;
+    const contextFull = formatContextStatus(state.contextUsage, state.contextTokens, state.maxContextTokens, 'full');
+    const contextShort = formatContextStatus(state.contextUsage, state.contextTokens, state.maxContextTokens, 'short');
+    const contextPct = formatContextStatus(state.contextUsage, state.contextTokens, state.maxContextTokens, 'pct');
+
+    const fullSlots = this.buildSlots(colors, { hideMouseBadge, compactTasks: false, includeThinking: true });
+    const compactTaskSlots = this.buildSlots(colors, { hideMouseBadge, compactTasks: true, includeThinking: true });
+    const noEffortSlots = this.buildSlots(colors, { hideMouseBadge, compactTasks: true, includeThinking: false });
+
+    const candidates: ReadonlyArray<{
+      readonly slots: Record<string, FooterPiece[]>;
+      readonly order: readonly string[];
+      readonly contextText: string;
+      readonly allowTips: boolean;
+    }> = [
+      { slots: fullSlots, order: DEFAULT_STATUS_LINE_ITEMS, contextText: contextFull, allowTips: true },
+      { slots: fullSlots, order: ['mode', 'goal', 'model', 'tasks', 'cwd'], contextText: contextFull, allowTips: false },
+      { slots: fullSlots, order: ['mode', 'goal', 'model', 'tasks'], contextText: contextFull, allowTips: false },
+      { slots: compactTaskSlots, order: ['mode', 'goal', 'model', 'tasks'], contextText: contextFull, allowTips: false },
+      { slots: compactTaskSlots, order: ['mode', 'goal', 'model', 'tasks'], contextText: contextShort, allowTips: false },
+      { slots: compactTaskSlots, order: ['mode', 'goal', 'model', 'tasks'], contextText: contextPct, allowTips: false },
+      { slots: noEffortSlots, order: ['mode', 'goal', 'model', 'tasks'], contextText: contextShort, allowTips: false },
+      { slots: noEffortSlots, order: ['mode', 'goal', 'model', 'tasks'], contextText: contextPct, allowTips: false },
+      { slots: noEffortSlots, order: ['mode', 'model', 'tasks'], contextText: contextPct, allowTips: false },
+      { slots: noEffortSlots, order: ['mode', 'model'], contextText: contextPct, allowTips: false },
+      { slots: noEffortSlots, order: ['model'], contextText: contextPct, allowTips: false },
+    ];
+
+    for (const candidate of candidates) {
+      const pieces: FooterPiece[] = [];
+      for (const slot of candidate.order) {
+        const list = candidate.slots[slot];
+        if (list !== undefined) pieces.push(...list);
+      }
+      const composed = composeLeftPieces(pieces, safeWidth);
+      const ctxW = visibleWidth(candidate.contextText);
+      const minGap = composed.width > 0 ? (safeWidth < 40 ? 1 : 2) : 0;
+      if (composed.width + minGap + ctxW > safeWidth) continue;
+
+      let tipText = '';
+      if (candidate.allowTips) {
+        const { primary, pair } = tipsForIndex(this.tipIndex);
+        const tipBudget = safeWidth - composed.width - ctxW - 4;
+        if (pair && visibleWidth(pair) <= tipBudget) {
+          tipText = pair;
+        } else if (primary && visibleWidth(primary) <= tipBudget) {
+          tipText = primary;
+        }
+      }
+      const rightText = tipText
+        ? `${chalk.hex(colors.textMuted)(tipText)}  ${chalk.hex(colors.text)(candidate.contextText)}`
+        : chalk.hex(colors.text)(candidate.contextText);
+      const rightW = (tipText ? visibleWidth(tipText) + 2 : 0) + ctxW;
+      const pad = Math.max(minGap, safeWidth - composed.width - rightW);
+      const line1 = composed.text + ' '.repeat(pad) + rightText;
+      const spans = [...composed.spans];
+      const ctxStart = Math.min(safeWidth, Math.max(0, safeWidth - ctxW));
+      if (safeWidth > ctxStart) {
+        spans.push({ startCol: ctxStart, endCol: safeWidth, action: 'usage' });
+      }
+      this.lineHitSpans = [spans, []];
+      return [truncateToWidth(line1, safeWidth)];
+    }
+
+    // Extreme narrow fallback: reserve right-aligned compact percent and
+    // truncate only the non-bracketed model/mode text (never a bracketed badge).
+    const ctxW = visibleWidth(contextPct);
+    const fallbackPieces: FooterPiece[] = [...(noEffortSlots['mode'] ?? []), ...(noEffortSlots['model'] ?? [])];
+    const composed = composeLeftPieces(fallbackPieces, safeWidth);
+    if (safeWidth > ctxW + 2) {
+      const leftBudget = safeWidth - ctxW - 1;
+      const clippedLeft = truncateToWidth(composed.text, leftBudget, '…');
+      const clippedW = visibleWidth(clippedLeft);
+      const pad = Math.max(1, safeWidth - clippedW - ctxW);
+      const spans = composed.spans
+        .filter((s) => s.startCol < clippedW)
+        .map((s) => ({ ...s, endCol: Math.min(s.endCol, clippedW) }));
+      const ctxStart = Math.min(safeWidth, safeWidth - ctxW);
+      spans.push({ startCol: ctxStart, endCol: safeWidth, action: 'usage' });
+      this.lineHitSpans = [spans, []];
+      return [truncateToWidth(`${clippedLeft}${' '.repeat(pad)}${chalk.hex(colors.text)(contextPct)}`, safeWidth)];
+    }
+
+    const clipped = truncateToWidth(chalk.hex(colors.text)(contextPct), safeWidth, '…');
+    this.lineHitSpans = [[{ startCol: 0, endCol: safeWidth, action: 'usage' }], []];
+    return [clipped];
+  }
+
+  /**
    * Rendered pieces per status-line slot. Empty-content slots (e.g. no goal,
    * outside a git repo) yield an empty list so composition just skips them.
    */
-  private buildSlots(colors: ColorPalette): Record<string, FooterPiece[]> {
+  private buildSlots(colors: ColorPalette, options: BuildSlotOptions = {}): Record<string, FooterPiece[]> {
     const state = this.state;
+    const hideMouseBadge = options.hideMouseBadge === true;
+    const compactTasks = options.compactTasks === true;
+    const includeThinking = options.includeThinking ?? true;
     const slots: Record<string, FooterPiece[]> = {
       mode: [],
       goal: [],
@@ -494,7 +598,7 @@ export class FooterComponent implements Component, MouseRoutable {
     if (state.planMode) {
       modeParts.push({ text: chalk.hex(colors.primary).bold('plan'), action: 'plan' });
     }
-    if (state.screenMode === 'alt' && state.mouse === false) {
+    if (!hideMouseBadge && state.screenMode === 'alt' && state.mouse === false) {
       modeParts.push({ text: chalk.hex(colors.textMuted)('[mouse:off]'), action: 'mouse' });
     }
     if (modeParts.length > 0) {
@@ -524,7 +628,7 @@ export class FooterComponent implements Component, MouseRoutable {
       // concrete effort; legacy boolean models keep the plain "thinking" suffix.
       const hasEfforts = (currentModel?.supportEfforts?.length ?? 0) > 0;
       const thinkingLabel =
-        effort !== 'off'
+        includeThinking && effort !== 'off'
           ? hasEfforts && effort !== 'on'
             ? ` thinking: ${effort}`
             : ' thinking'
@@ -553,21 +657,49 @@ export class FooterComponent implements Component, MouseRoutable {
 
     // Background-task badges. `bash-*` tasks (shell processes) and `agent-*`
     // tasks (background subagents) stay separate so the user can tell them
-    // apart at a glance.
+    // apart at a glance; narrow widths compact them into `[Nt Ma]` while
+    // preserving independent click targets.
     const taskBadges: FooterPiece[] = [];
-    if (this.backgroundBashTaskCount > 0) {
-      const noun = this.backgroundBashTaskCount === 1 ? 'task' : 'tasks';
-      taskBadges.push({
-        text: chalk.hex(colors.primary)(`[${String(this.backgroundBashTaskCount)} ${noun} running]`),
-        action: 'tasks',
-      });
-    }
-    if (this.backgroundAgentCount > 0) {
-      const noun = this.backgroundAgentCount === 1 ? 'agent' : 'agents';
-      taskBadges.push({
-        text: chalk.hex(colors.primary)(`[${String(this.backgroundAgentCount)} ${noun} running]`),
-        action: 'agents',
-      });
+    if (compactTasks) {
+      const hasTasks = this.backgroundBashTaskCount > 0;
+      const hasAgents = this.backgroundAgentCount > 0;
+      if (hasTasks && hasAgents) {
+        const tLabel = `${String(this.backgroundBashTaskCount)}t`;
+        const aLabel = `${String(this.backgroundAgentCount)}a`;
+        const badge = `[${tLabel} ${aLabel}]`;
+        taskBadges.push({
+          text: chalk.hex(colors.primary)(badge),
+          subSpans: [
+            { startOffset: 0, endOffset: 1 + tLabel.length, action: 'tasks' },
+            { startOffset: 2 + tLabel.length, endOffset: badge.length, action: 'agents' },
+          ],
+        });
+      } else if (hasTasks) {
+        taskBadges.push({
+          text: chalk.hex(colors.primary)(`[${String(this.backgroundBashTaskCount)}t]`),
+          action: 'tasks',
+        });
+      } else if (hasAgents) {
+        taskBadges.push({
+          text: chalk.hex(colors.primary)(`[${String(this.backgroundAgentCount)}a]`),
+          action: 'agents',
+        });
+      }
+    } else {
+      if (this.backgroundBashTaskCount > 0) {
+        const noun = this.backgroundBashTaskCount === 1 ? 'task' : 'tasks';
+        taskBadges.push({
+          text: chalk.hex(colors.primary)(`[${String(this.backgroundBashTaskCount)} ${noun} running]`),
+          action: 'tasks',
+        });
+      }
+      if (this.backgroundAgentCount > 0) {
+        const noun = this.backgroundAgentCount === 1 ? 'agent' : 'agents';
+        taskBadges.push({
+          text: chalk.hex(colors.primary)(`[${String(this.backgroundAgentCount)} ${noun} running]`),
+          action: 'agents',
+        });
+      }
     }
     slots['tasks'] = taskBadges;
 

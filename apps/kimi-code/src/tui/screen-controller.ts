@@ -84,6 +84,7 @@ export class ScreenController {
   private mainRenderState: TuiMainScreenRenderState | undefined;
   private currentRenderer: TuiMainScreen | TuiAltScreen;
   private dockContainer: VStack | undefined;
+  private altScrollView: ScrollView | undefined;
   private readonly externalInputListeners = new Set<TuiInputListener>();
   private readonly externalColorSchemeListeners = new Set<(scheme: TerminalColorScheme) => void>();
   private readonly takeoverStack: TakeoverFrame[] = [];
@@ -427,21 +428,20 @@ export class ScreenController {
       if (wasStarted) {
         nextRenderer.start();
       }
-      if (
-        target === 'alt' &&
-        nextRenderer instanceof TuiAltScreen &&
-        options.scrollUpPages !== undefined &&
-        options.scrollUpPages > 0
-      ) {
-        // Measure the real layout & content height before scrolling so the very
-        // first PageUp immediately moves up instead of clamping against 0.
-        if (wasStarted) {
-          nextRenderer.renderNow(true);
-        }
-        const page = Math.max(1, this.terminal.rows - 6);
-        nextRenderer.scrollBy(-page * options.scrollUpPages);
-        if (wasStarted) {
-          nextRenderer.renderNow();
+      if (target === 'alt' && nextRenderer instanceof TuiAltScreen) {
+        if (options.scrollUpPages !== undefined && options.scrollUpPages > 0) {
+          // Measure the real layout & content height before scrolling so the very
+          // first PageUp immediately moves up instead of clamping against 0.
+          if (wasStarted) {
+            nextRenderer.renderNow(true);
+          }
+          const page = Math.max(1, this.terminal.rows - 6);
+          nextRenderer.scrollBy(-page * options.scrollUpPages);
+          if (wasStarted) {
+            nextRenderer.renderNow();
+          }
+        } else {
+          this.altScrollView?.scrollToEnd();
         }
       }
       return {
@@ -515,7 +515,7 @@ export class ScreenController {
             .getText()
             .then((text) => {
               if (!text || this.ui.getFocusedComponent() !== target) return;
-              target.handleInput?.(`\x1b[200~${text}\x1b[201~`);
+              target.handleInput?.(`\x1B[200~${text}\x1B[201~`);
               this.ui.requestRender();
             })
             .catch(() => {});
@@ -549,11 +549,13 @@ export class ScreenController {
       root.addChild(scrollView, { basis: 0, grow: 1, shrink: 1, minSize: 1 });
       root.addChild(dock, { basis: 'auto', grow: 0, shrink: 1, minSize: 1 });
       renderer.setLayoutRoot(root);
+      this.altScrollView = scrollView;
       this.dockContainer = dock;
       this.onDockChanged?.(dock);
       return;
     }
 
+    this.altScrollView = undefined;
     this.dockContainer = undefined;
     this.onDockChanged?.(undefined);
     renderer.clear();
@@ -570,35 +572,34 @@ export class ScreenController {
   }
 
   private createProxy(): TUI {
-    const controller = this;
     const target = {} as TUI;
     return new Proxy(target, {
-      get(proxyTarget, prop, receiver) {
+      get: (proxyTarget, prop, receiver) => {
         if (Object.prototype.hasOwnProperty.call(proxyTarget, prop)) {
           return Reflect.get(proxyTarget, prop, receiver);
         }
         if (prop === 'addInputListener') {
           return (listener: TuiInputListener): (() => void) => {
-            controller.externalInputListeners.add(listener);
-            controller.currentRenderer.addInputListener(listener);
+            this.externalInputListeners.add(listener);
+            this.currentRenderer.addInputListener(listener);
             return () => {
-              controller.externalInputListeners.delete(listener);
-              controller.currentRenderer.removeInputListener(listener);
+              this.externalInputListeners.delete(listener);
+              this.currentRenderer.removeInputListener(listener);
             };
           };
         }
         if (prop === 'removeInputListener') {
           return (listener: TuiInputListener): void => {
-            controller.externalInputListeners.delete(listener);
-            controller.currentRenderer.removeInputListener(listener);
+            this.externalInputListeners.delete(listener);
+            this.currentRenderer.removeInputListener(listener);
           };
         }
         if (prop === 'onTerminalColorSchemeChange') {
           return (listener: (scheme: TerminalColorScheme) => void): (() => void) => {
-            controller.externalColorSchemeListeners.add(listener);
-            let activeDispose = controller.currentRenderer.onTerminalColorSchemeChange(listener);
+            this.externalColorSchemeListeners.add(listener);
+            let activeDispose = this.currentRenderer.onTerminalColorSchemeChange(listener);
             return () => {
-              controller.externalColorSchemeListeners.delete(listener);
+              this.externalColorSchemeListeners.delete(listener);
               activeDispose();
               // No-op if renderer swapped; externalColorSchemeListeners no longer has it.
               activeDispose = () => {};
@@ -607,56 +608,56 @@ export class ScreenController {
         }
         if (prop === 'start') {
           return (): void => {
-            controller.started = true;
-            controller.currentRenderer.start();
+            this.started = true;
+            this.currentRenderer.start();
           };
         }
         if (prop === 'stop') {
           return (options?: Parameters<TUI['stop']>[0]): void => {
-            controller.started = false;
-            controller.currentRenderer.stop(options);
+            this.started = false;
+            this.currentRenderer.stop(options);
           };
         }
-        const active = controller.currentRenderer as unknown as Record<PropertyKey, unknown>;
+        const active = this.currentRenderer as unknown as Record<PropertyKey, unknown>;
         const value = Reflect.get(active, prop, active);
         if (typeof value === 'function') {
           return (...args: unknown[]) => {
-            const latest = controller.currentRenderer as unknown as Record<PropertyKey, unknown>;
+            const latest = this.currentRenderer as unknown as Record<PropertyKey, unknown>;
             const fn = Reflect.get(latest, prop, latest) as (...a: unknown[]) => unknown;
             return fn.apply(latest, args);
           };
         }
         return value;
       },
-      set(proxyTarget, prop, value) {
+      set: (proxyTarget, prop, value) => {
         if (Object.prototype.hasOwnProperty.call(proxyTarget, prop)) {
           return Reflect.set(proxyTarget, prop, value);
         }
-        return Reflect.set(controller.currentRenderer as unknown as object, prop, value);
+        return Reflect.set(this.currentRenderer as unknown as object, prop, value);
       },
-      defineProperty(proxyTarget, prop, descriptor) {
+      defineProperty: (proxyTarget, prop, descriptor) => {
         return Reflect.defineProperty(proxyTarget, prop, descriptor);
       },
-      deleteProperty(proxyTarget, prop) {
+      deleteProperty: (proxyTarget, prop) => {
         if (Object.prototype.hasOwnProperty.call(proxyTarget, prop)) {
           return Reflect.deleteProperty(proxyTarget, prop);
         }
-        return Reflect.deleteProperty(controller.currentRenderer as unknown as object, prop);
+        return Reflect.deleteProperty(this.currentRenderer as unknown as object, prop);
       },
-      getOwnPropertyDescriptor(proxyTarget, prop) {
+      getOwnPropertyDescriptor: (proxyTarget, prop) => {
         return (
           Reflect.getOwnPropertyDescriptor(proxyTarget, prop) ??
-          Reflect.getOwnPropertyDescriptor(controller.currentRenderer as unknown as object, prop)
+          Reflect.getOwnPropertyDescriptor(this.currentRenderer as unknown as object, prop)
         );
       },
-      has(proxyTarget, prop) {
+      has: (proxyTarget, prop) => {
         return (
           Reflect.has(proxyTarget, prop) ||
-          Reflect.has(controller.currentRenderer as unknown as object, prop)
+          Reflect.has(this.currentRenderer as unknown as object, prop)
         );
       },
-      getPrototypeOf() {
-        return Object.getPrototypeOf(controller.currentRenderer);
+      getPrototypeOf: () => {
+        return Object.getPrototypeOf(this.currentRenderer);
       },
     });
   }

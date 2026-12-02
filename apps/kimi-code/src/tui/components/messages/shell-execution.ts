@@ -1,7 +1,11 @@
 import type { Component } from '@kiki/pi-tui';
 import { Container, Text, truncateToWidth } from '@kiki/pi-tui';
 
-import { SHELL_ERROR_PREVIEW_LINES } from '#/tui/constant/rendering';
+import {
+  NARROW_COMMAND_PREVIEW_LINES,
+  NARROW_VIEWPORT_WIDTH,
+  SHELL_ERROR_PREVIEW_LINES,
+} from '#/tui/constant/rendering';
 import { currentTheme } from '#/tui/theme';
 import type { ToolCallBlockData, ToolResultBlockData } from '#/tui/types';
 import { isRenderCacheEnabled } from '#/tui/utils/render-cache';
@@ -39,21 +43,27 @@ class WrappedCommandPreviewComponent implements Component {
   render(width: number): string[] {
     const safeWidth = Math.max(1, width);
     const visualLines = this.textComponent.render(safeWidth);
-    if (this.maxLines === undefined || visualLines.length <= this.maxLines) {
+    const effectiveMaxLines =
+      this.maxLines === undefined
+        ? undefined
+        : safeWidth < NARROW_VIEWPORT_WIDTH
+          ? Math.min(this.maxLines, NARROW_COMMAND_PREVIEW_LINES)
+          : this.maxLines;
+    if (effectiveMaxLines === undefined || visualLines.length <= effectiveMaxLines) {
       return visualLines;
     }
     const cached = this.cache;
     if (isRenderCacheEnabled() && cached?.width === safeWidth && cached.source === visualLines) {
       return cached.lines;
     }
-    const remaining = visualLines.length - this.maxLines;
+    const remaining = visualLines.length - effectiveMaxLines;
     const noun = remaining === 1 ? 'line' : 'lines';
     const indentWidth = Math.min(COMMAND_INDENT, safeWidth);
     const hintText = `... (+${String(remaining)} more ${noun}, Ctrl+O to expand)`;
     const hintRow =
       ' '.repeat(indentWidth) +
       currentTheme.dim(truncateToWidth(hintText, Math.max(0, safeWidth - indentWidth), '…'));
-    const lines = [...visualLines.slice(0, this.maxLines), hintRow];
+    const lines = [...visualLines.slice(0, effectiveMaxLines), hintRow];
     if (isRenderCacheEnabled()) {
       this.cache = { width: safeWidth, source: visualLines, lines };
     }

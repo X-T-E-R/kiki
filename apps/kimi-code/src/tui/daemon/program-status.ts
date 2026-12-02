@@ -17,6 +17,7 @@ export class DaemonProgramStatus {
   private configRequest = 0;
   private presence: SessionAccessPresence | undefined;
   private presenceUsed = false;
+  private presenceHadReady = false;
   private presenceRetry: ReturnType<typeof setTimeout> | undefined;
   private presenceFailures = 0;
   private sessionId: string | undefined;
@@ -122,6 +123,7 @@ export class DaemonProgramStatus {
 
   private async finishDispose(): Promise<void> {
     this.stopped = true;
+    this.presenceHadReady = false;
     clearTimeout(this.presenceRetry);
     this.presenceRetry = undefined;
     if (this.presenceUsed) {
@@ -157,7 +159,7 @@ export class DaemonProgramStatus {
       && this.view?.sessionId === this.sessionId && this.view.loaded && !this.ephemeral(this.sessionId) && this.view.session?.ephemeral !== true;
   }
 
-  private report(): void {
+  private report(force = false): void {
     if (this.pendingSwitches > 0) return;
     const view = this.view;
     const approval = view?.blocks.find((block) => block.kind === 'approval' && block.resolution === undefined);
@@ -185,7 +187,7 @@ export class DaemonProgramStatus {
         port: this.port!,
         server: this.config!.server_id,
       } : undefined,
-    });
+    }, force);
   }
 
   private closePresence(): void {
@@ -202,7 +204,13 @@ export class DaemonProgramStatus {
     this.presenceUsed = true;
     const presence = this.client.openSessionAccessPresence(holderId);
     this.presence = presence;
-    void presence.ready.then(() => { this.presenceFailures = 0; }, (error) => {
+    void presence.ready.then(() => {
+      if (this.presence !== presence || this.stopped) return;
+      const reconnected = this.presenceHadReady;
+      this.presenceHadReady = true;
+      this.presenceFailures = 0;
+      if (reconnected) this.report(true);
+    }, (error) => {
       if (this.presence === presence && error instanceof ApiError && error.reason === 'session_access_disabled') void this.refreshConfig();
     });
     void presence.closed.then(() => {

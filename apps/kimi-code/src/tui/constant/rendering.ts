@@ -6,9 +6,9 @@ export const MESSAGE_INDENT = '  ';
 // transcript messages. The fullscreen renderer strips them at paint and uses
 // the A marker for previous/next-prompt navigation (Ctrl-Shift-Up/Down); in
 // regular mode they pass through to native scrollback invisibly.
-export const OSC133_ZONE_START = '\x1b]133;A\x07';
-export const OSC133_ZONE_END = '\x1b]133;B\x07';
-export const OSC133_ZONE_FINAL = '\x1b]133;C\x07';
+export const OSC133_ZONE_START = '\x1B]133;A\x07';
+export const OSC133_ZONE_END = '\x1B]133;B\x07';
+export const OSC133_ZONE_FINAL = '\x1B]133;C\x07';
 
 // Outer left/right padding applied to the transcript, panels, and the
 // statusline so the chrome's left edge lines up with the input box's
@@ -19,12 +19,14 @@ export const CHROME_GUTTER = 1;
 // Shared preview caps used by thinking, tool results, and shell snippets.
 export const RESULT_PREVIEW_LINES = 3;
 // Collapsed tail row cap for a failed Bash/shell block's error output so the
-// trailing error and exit code stay visible without flooding the viewport.
-export const SHELL_ERROR_PREVIEW_LINES = 6;
+// trailing error headline and exit code stay visible without flooding the viewport.
+export const SHELL_ERROR_PREVIEW_LINES = 4;
 // Collapsed row cap for a finished `!` shell command's output card.
 export const SHELL_OUTPUT_PREVIEW_LINES = 10;
 export const THINKING_PREVIEW_LINES = 2;
-export const COMMAND_PREVIEW_LINES = 10;
+export const COMMAND_PREVIEW_LINES = 5;
+export const NARROW_COMMAND_PREVIEW_LINES = 3;
+export const NARROW_VIEWPORT_WIDTH = 72;
 
 // Cap on the step-retry detail line under the waiting spinner, so huge
 // provider error bodies (occasionally whole HTML error pages) can't flood

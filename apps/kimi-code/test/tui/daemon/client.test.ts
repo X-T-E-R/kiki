@@ -1,3 +1,4 @@
+import { createServer } from 'node:http';
 import { describe, expect, it, vi } from 'vitest';
 import { createKlient } from '@kiki/klient/http';
 
@@ -343,6 +344,40 @@ describe('DaemonClient', () => {
     await expect(presence.ready).rejects.toMatchObject({ code: 40101, reason: 'session_access_disabled' });
     await presence.closed;
     await client.close();
+  });
+
+  it('streams session-access presence over node:http with zero body timeout and ignores SSE ping comments', async () => {
+    const fake = fakeKlient();
+    const server = createServer((req, res) => {
+      if (req.url === '/api/session-access/holders/h-ok/presence') {
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
+        res.write(': ping\n\n');
+        setTimeout(() => {
+          res.write('event: ready\ndata: {}\n\n');
+          res.write(': ping\n\n');
+        }, 10);
+        return;
+      }
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ code: 40101, msg: 'session_access_disabled', data: null }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address();
+    const port = typeof address === 'object' && address !== null ? address.port : 0;
+    const client = new DaemonClient({ url: `http://127.0.0.1:${String(port)}`, token: 'secret', klient: fake.klient as never });
+    try {
+      const okPresence = client.openSessionAccessPresence('h-ok');
+      await expect(okPresence.ready).resolves.toBeUndefined();
+      okPresence.close();
+      await okPresence.closed;
+
+      const refused = client.openSessionAccessPresence('h-denied');
+      await expect(refused.ready).rejects.toMatchObject({ code: 40101, reason: 'session_access_disabled' });
+      await refused.closed;
+    } finally {
+      await client.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   it('loads transcript snapshots through the authenticated Klient view', async () => {

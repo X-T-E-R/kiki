@@ -5,7 +5,7 @@ import { DaemonProgramStatus } from '#/tui/daemon/program-status';
 import { createViewState, type SessionViewState } from '@kiki/session-core/session/transcript/types';
 import { ApiError } from '@kiki/session-core/transport';
 
-const osc = (body: string, end = '\x1b\\') => `\x1b]7501;${body}${end}`;
+const osc = (body: string, end = '\u001b\\') => `\x1B]7501;${body}${end}`;
 const challenge = (char = 'a') => char.repeat(43);
 const loadedViewState = (sessionId: string) => ({ ...createViewState(sessionId), loaded: true, transcriptReady: true });
 const flush = async () => { for (let i = 0; i < 8; i += 1) await Promise.resolve(); };
@@ -16,7 +16,7 @@ const fields = (report: string) => Object.fromEntries(report.slice(7, -2).split(
 
 describe('OSC 7501 serialization', () => {
   it('encodes text, strips controls, and preserves delimiters inside base64 text', () => {
-    const report = fields(encodeProgramStatus({ state: 'blocked', kind: 'question', title: '会话:一;二\x1b\n', msg: 'Choose:\nA;B\t\x07\x7f\x85' }));
+    const report = fields(encodeProgramStatus({ state: 'blocked', kind: 'question', title: '会话:一;二\x1B\n', msg: 'Choose:\nA;B\t\x07\x7F\x85' }));
     expect(report['state']).toBe('blocked');
     expect(report['kind']).toBe('question');
     expect(report['app']).toBe('kiki');
@@ -63,8 +63,8 @@ describe('OSC 7501 negotiation and coalescing', () => {
     const reporter = new ProgramStatusReporter((data) => writes.push(data), async () => undefined);
     reporter.start();
     reporter.update({ state: 'working', title: 'Session' });
-    expect(writes).toEqual([`${osc('?')}\x1b[c`]);
-    reporter.handleInput(osc('?version=0.4', '\x07'));
+    expect(writes).toEqual([`${osc('?')}\x1B[c`]);
+    reporter.handleInput(osc('?version=0.4', '\u0007'));
     expect(fields(writes[1]!)).toMatchObject({ state: 'working', title: Buffer.from('Session').toString('base64') });
     reporter.update({ state: 'working', title: 'Session' });
     expect(writes).toHaveLength(2);
@@ -81,11 +81,11 @@ describe('OSC 7501 negotiation and coalescing', () => {
     const writes: string[] = [];
     const reporter = new ProgramStatusReporter((data) => {
       writes.push(data);
-      if (!data.endsWith('\x1b[c')) return;
+      if (!data.endsWith('\u001b[c')) return;
       input.emit('data', 'x');
-      input.emit('data', '\x1b');
-      input.emit('data', ']7501;?version=0.4\x1b\\');
-      input.emit('data', '\x1b[?62c');
+      input.emit('data', '\x1B');
+      input.emit('data', ']7501;?version=0.4\x1B\\');
+      input.emit('data', '\x1B[?62c');
     }, async () => undefined);
     await reporter.probe(input as unknown as NodeJS.ReadStream);
     expect(reporter.supported).toBe(true);
@@ -93,7 +93,7 @@ describe('OSC 7501 negotiation and coalescing', () => {
     expect(input.setRawMode.mock.calls).toEqual([[true], [false]]);
     expect(input.listenerCount('data')).toBe(0);
     reporter.start();
-    expect(writes.filter((data) => data.endsWith('\x1b[c'))).toHaveLength(1);
+    expect(writes.filter((data) => data.endsWith('\x1B[c'))).toHaveLength(1);
     input.destroy();
   });
 
@@ -101,13 +101,13 @@ describe('OSC 7501 negotiation and coalescing', () => {
     const input = Object.assign(new PassThrough(), { isRaw: false, setRawMode: vi.fn() });
     let completed = false;
     const reporter = new ProgramStatusReporter((data) => {
-      if (!data.endsWith('\x1b[c')) return;
+      if (!data.endsWith('\x1B[c')) return;
       input.emit('data', osc('?version=1'));
       setImmediate(() => {
         expect(completed).toBe(false);
         expect(input.setRawMode).toHaveBeenLastCalledWith(true);
         expect(input.listenerCount('data')).toBe(1);
-        input.emit('data', '\x1b[?62;');
+        input.emit('data', '\u001b[?62;');
         setImmediate(() => { input.emit('data', 'c'); });
       });
     }, async () => undefined);
@@ -125,23 +125,23 @@ describe('OSC 7501 negotiation and coalescing', () => {
     const reporter = new ProgramStatusReporter((data) => writes.push(data), request);
     reporter.start();
     reporter.handleInput(osc(`?ticket=${challenge()}`));
-    reporter.handleInput('\x1b[?62c');
+    reporter.handleInput('\x1B[?62c');
     reporter.handleInput(osc('?version=0.4'));
     reporter.update({ state: 'working' });
     reporter.clear();
     await flush();
     expect(request).not.toHaveBeenCalled();
-    expect(writes).toEqual([`${osc('?')}\x1b[c`]);
+    expect(writes).toEqual([`${osc('?')}\x1B[c`]);
   });
 
   it('consumes fragmented responses and strips replies from bracketed paste', () => {
     const reporter = new ProgramStatusReporter(() => {}, async () => undefined);
-    expect(reporter.handleInput('\x1b]750')).toEqual({ consume: true });
+    expect(reporter.handleInput('\x1B]750')).toEqual({ consume: true });
     expect(reporter.handleInput('1;?ver')).toEqual({ consume: true });
-    expect(reporter.handleInput('sion=0.4\x1b')).toEqual({ consume: true });
+    expect(reporter.handleInput('sion=0.4\x1B')).toEqual({ consume: true });
     expect(reporter.handleInput('\\')).toEqual({ consume: true });
     expect(reporter.supported).toBe(true);
-    expect(reporter.handleInput(`\x1b[200~before${osc(`?ticket=${challenge()}`)}after\x1b[201~`)).toEqual({ data: '\x1b[200~beforeafter\x1b[201~' });
+    expect(reporter.handleInput(`\x1B[200~before${osc(`?ticket=${challenge()}`)}after\x1B[201~`)).toEqual({ data: '\x1B[200~beforeafter\x1B[201~' });
   });
 });
 
@@ -339,25 +339,25 @@ describe('OSC 7501 input and revocation regressions', () => {
   it('does not swallow Alt+], prefix mismatches, expired fragments or exit keys', () => {
     let now = 0;
     const reporter = new ProgramStatusReporter(() => {}, async () => undefined, () => now);
-    for (const input of ['\x1b]', 'ordinary text', '\x03', '\x04']) expect(reporter.handleInput(input)).toBeUndefined();
-    reporter.handleInput('\x1b]750');
-    expect(reporter.handleInput('oops')).toEqual({ data: '\x1b]750oops' });
-    reporter.handleInput('\x1b]7501;?');
+    for (const input of ['\x1B]', 'ordinary text', '\u0003', '\u0004']) expect(reporter.handleInput(input)).toBeUndefined();
+    reporter.handleInput('\x1B]750');
+    expect(reporter.handleInput('oops')).toEqual({ data: '\u001b]750oops' });
+    reporter.handleInput('\x1B]7501;?');
     now = 201;
     expect(reporter.handleInput('normal')).toBeUndefined();
-    reporter.handleInput('\x1b]7501;?');
-    expect(reporter.handleInput('\x03')).toBeUndefined();
-    reporter.handleInput('\x1b]7501;?');
-    expect(reporter.handleInput('\x04')).toBeUndefined();
+    reporter.handleInput('\x1B]7501;?');
+    expect(reporter.handleInput('\u0003')).toBeUndefined();
+    reporter.handleInput('\x1B]7501;?');
+    expect(reporter.handleInput('\u0004')).toBeUndefined();
   });
 
   it('strips OSC-shaped pasted text without negotiating or requesting a ticket', async () => {
     const request = vi.fn(async () => challenge('t'));
     const reporter = new ProgramStatusReporter(() => {}, request);
-    expect(reporter.handleInput(`\x1b[200~${osc('?')}\x1b[201~`)).toEqual({ data: '\x1b[200~\x1b[201~' });
+    expect(reporter.handleInput(`\u001b[200~${osc('?')}\x1B[201~`)).toEqual({ data: '\x1B[200~\x1B[201~' });
     expect(reporter.supported).toBe(false);
     reporter.handleInput(osc('?'));
-    reporter.handleInput(`\x1b[200~${osc(`?ticket=${challenge()}`)}\x1b[201~`);
+    reporter.handleInput(`\x1B[200~${osc(`?ticket=${challenge()}`)}\x1B[201~`);
     await flush();
     expect(request).not.toHaveBeenCalled();
   });
@@ -450,9 +450,9 @@ describe('OSC 7501 input and revocation regressions', () => {
   });
 });
 
-it('retries an unexpectedly closed presence stream while the event socket stays healthy', async () => {
+it('retries an unexpectedly closed presence stream while the event socket stays healthy and forces OSC 7501 re-emit on reconnect', async () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-  const { status, client, markReady, presence } = handoffFixture();
+  const { status, client, markReady, presence, writes } = handoffFixture();
   try {
     client.openSessionAccessPresence.mockReturnValueOnce(presence).mockReturnValue({ ready: Promise.resolve(), closed: new Promise<void>(() => {}), close: vi.fn() });
     await status.refreshConfig();
@@ -461,11 +461,15 @@ it('retries an unexpectedly closed presence stream while the event socket stays 
     markReady();
     status.input(osc(`?ticket=${challenge()}`));
     await flush();
+    const writesBeforeDrop = writes.length;
     presence.close();
     await flush();
     expect(client.openSessionAccessPresence).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(250);
+    await flush();
     expect(client.openSessionAccessPresence).toHaveBeenCalledTimes(2);
+    expect(writes.length).toBeGreaterThan(writesBeforeDrop);
+    expect(fields(writes.at(-1)!)['session']).toBe('first');
     await status.dispose();
   } finally {
     vi.useRealTimers();

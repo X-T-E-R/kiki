@@ -80,6 +80,8 @@ interface DisclosureScopeState {
   readonly expandedBlocks: Set<string>;
   readonly collapsedLiveGroups: Set<string>;
   readonly thinkingTimings: Map<string, { readonly firstLiveAt: number; settledAt?: number }>;
+  roundFoldArmed: boolean;
+  openRoundTurnId: string | undefined;
 }
 
 function createDisclosureScope(): DisclosureScopeState {
@@ -89,7 +91,62 @@ function createDisclosureScope(): DisclosureScopeState {
     expandedBlocks: new Set<string>(),
     collapsedLiveGroups: new Set<string>(),
     thinkingTimings: new Map(),
+    roundFoldArmed: false,
+    openRoundTurnId: undefined,
   };
+}
+
+function normalizeTurnId(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function isTurnAdvancing(previous: string | undefined, next: string | undefined): boolean {
+  if (previous === undefined || next === undefined || previous === next) return false;
+  const prevMatch = /^t?(\d+)$/u.exec(previous);
+  const nextMatch = /^t?(\d+)$/u.exec(next);
+  if (prevMatch !== null && nextMatch !== null) {
+    return Number(nextMatch[1]) > Number(prevMatch[1]);
+  }
+  return true;
+}
+
+function latestBlockTurnId(blocks: readonly Block[]): string | undefined {
+  for (let i = blocks.length - 1; i >= 0; i -= 1) {
+    const block = blocks[i]!;
+    const turnId = normalizeTurnId(
+      block.kind === 'subagent' ? (block.parentTurnId ?? block.turnId) : block.turnId,
+    );
+    if (turnId !== undefined) return turnId;
+  }
+  return undefined;
+}
+
+function hasPendingNewUserTail(blocks: readonly Block[]): boolean {
+  for (let i = blocks.length - 1; i >= 0; i -= 1) {
+    const block = blocks[i]!;
+    if (block.kind === 'user') {
+      if (
+        block.promptStatus === 'queued' ||
+        block.promptStatus === 'launching' ||
+        block.promptStatus === 'restoring'
+      ) {
+        return true;
+      }
+      return normalizeTurnId(block.turnId) === undefined;
+    }
+    if (block.kind === 'notice' || block.kind === 'system') continue;
+    return false;
+  }
+  return false;
+}
+
+function sanitizeSingleLine(text: string): string {
+  return sanitizeShellOutput(text)
+    .replaceAll(/[\r\n\t]+/gu, ' ')
+    .replaceAll(/ {2,}/gu, ' ')
+    .trim();
 }
 
 export class DaemonTranscriptRenderer {
@@ -203,6 +260,7 @@ export class DaemonTranscriptRenderer {
       blocks === this.lastSourceBlocks &&
       ingress === this.lastIngress &&
       context.liveTurnId === this.context.liveTurnId &&
+      context.keepOpenTurnId === this.context.keepOpenTurnId &&
       context.turnTail === this.context.turnTail &&
       context.tasks === this.context.tasks &&
       context.forest === this.context.forest &&
@@ -213,6 +271,7 @@ export class DaemonTranscriptRenderer {
     this.lastSourceBlocks = blocks;
     this.lastIngress = ingress;
     this.context = context;
+    this.advanceRoundFoldEpoch(blocks, context.liveTurnId);
     const tail = context.turnTail;
     const promptlessTailFailure: NoticeBlock | undefined =
       tail?.state === 'failed' &&
@@ -421,6 +480,43 @@ export class DaemonTranscriptRenderer {
     this.container.clear();
   }
 
+  private advanceRoundFoldEpoch(blocks: readonly Block[], liveTurnId: string | undefined): void {
+    const running = normalizeTurnId(liveTurnId);
+    const latest = latestBlockTurnId(blocks);
+    const pendingUserTail = hasPendingNewUserTail(blocks);
+    if (running !== undefined) {
+      this.scopeState.roundFoldArmed = true;
+      this.scopeState.openRoundTurnId = running;
+      return;
+    }
+    if (!this.scopeState.roundFoldArmed) return;
+    if (pendingUserTail) {
+      this.scopeState.openRoundTurnId = undefined;
+      return;
+    }
+    if (latest === undefined) {
+      this.scopeState.roundFoldArmed = false;
+      this.scopeState.openRoundTurnId = undefined;
+      return;
+    }
+    if (this.scopeState.openRoundTurnId === undefined) {
+      this.scopeState.openRoundTurnId = latest;
+      return;
+    }
+    if (latest !== this.scopeState.openRoundTurnId) {
+      if (isTurnAdvancing(this.scopeState.openRoundTurnId, latest)) {
+        this.scopeState.openRoundTurnId = latest;
+      } else {
+        this.scopeState.roundFoldArmed = false;
+        this.scopeState.openRoundTurnId = undefined;
+      }
+    }
+  }
+
+  private effectiveKeepOpenTurnId(): string | undefined {
+    return normalizeTurnId(this.context.keepOpenTurnId) ?? this.scopeState.openRoundTurnId;
+  }
+
   private buildProtectedBlockIds(
     blocks: readonly Block[],
     latestCardIdByAgent: ReadonlyMap<string, string>,
@@ -435,7 +531,7 @@ export class DaemonTranscriptRenderer {
         }
       }
     }
-    const liveTurnId = this.context.liveTurnId;
+    const activeTurnId = normalizeTurnId(this.context.liveTurnId) ?? this.effectiveKeepOpenTurnId();
     for (const block of blocks) {
       if (block.kind === 'thinking') {
         if (block.streaming || this.scopeState.expandedBlocks.has(block.id)) {
@@ -446,7 +542,7 @@ export class DaemonTranscriptRenderer {
       if (block.kind === 'tool') {
         const matchesPendingApproval = pendingApprovalToolCallIds.has(block.toolCallId);
         const isLiveMutating =
-          liveTurnId !== undefined && block.turnId === liveTurnId && !isReadStep(block);
+          activeTurnId !== undefined && normalizeTurnId(block.turnId) === activeTurnId && !isReadStep(block);
         if (
           block.status === 'running' ||
           matchesPendingApproval ||
@@ -458,7 +554,7 @@ export class DaemonTranscriptRenderer {
         continue;
       }
       if (block.kind === 'shell') {
-        const isLiveShell = liveTurnId !== undefined && block.turnId === liveTurnId;
+        const isLiveShell = activeTurnId !== undefined && normalizeTurnId(block.turnId) === activeTurnId;
         if (!block.done || isLiveShell || this.scopeState.expandedBlocks.has(block.id)) {
           protectedIds.add(block.id);
         }
@@ -469,6 +565,14 @@ export class DaemonTranscriptRenderer {
         if (isLiveSubagentStatus(status)) {
           protectedIds.add(block.id);
         }
+        continue;
+      }
+      if (block.kind === 'system-reminder' && block.variant === 'steer') {
+        protectedIds.add(block.id);
+        continue;
+      }
+      if (block.kind === 'system' && classifySystemBlock(block).kind === 'recipe') {
+        protectedIds.add(block.id);
       }
     }
     return protectedIds;
@@ -482,9 +586,11 @@ export class DaemonTranscriptRenderer {
     const isLatestRun = latestCardIdByAgent.get(block.subagentId) === block.id;
     const forestNode = isLatestRun ? this.context.forest?.byId[block.subagentId] : undefined;
     const error = forestNode?.error ?? block.error;
-    const activity = isLiveSubagentStatus(status)
-      ? (forestNode?.status ?? status)
-      : undefined;
+    const rawActivity = isLiveSubagentStatus(status) ? forestNode?.status : undefined;
+    const activity =
+      rawActivity !== undefined && rawActivity.trim().toLowerCase() !== status.trim().toLowerCase()
+        ? rawActivity
+        : undefined;
     return {
       blockId: block.id,
       subagentId: block.subagentId,
@@ -523,6 +629,7 @@ export class DaemonTranscriptRenderer {
     const protectedBlockIds = this.expanded
       ? undefined
       : this.buildProtectedBlockIds(blocks, latestCardIdByAgent);
+    const keepOpenTurnId = this.effectiveKeepOpenTurnId();
     const nodes = this.expanded
       ? blocks
       : foldHistory(
@@ -533,7 +640,7 @@ export class DaemonTranscriptRenderer {
           this.context.liveTurnId,
           {
             forest: this.context.forest,
-            foldSingleProcess: true,
+            keepOpenTurnId,
             protectedBlockIds,
           },
         );
@@ -560,7 +667,11 @@ export class DaemonTranscriptRenderer {
       components.push(mounted.component);
       appendNotes(new Set([block.id]));
     };
-    const mountSummary = (node: DisplayNode, expanded: boolean): void => {
+    const mountSummary = (
+      node: DisplayNode,
+      expanded: boolean,
+      excludeIds?: ReadonlySet<string>,
+    ): void => {
       summaries.add(node.id);
       const leafIds = memberIds(node);
       let summary = this.summaries.get(node.id);
@@ -571,8 +682,12 @@ export class DaemonTranscriptRenderer {
         summary.setOnToggle(() => this.toggleFold(node.id, leafIds));
       }
       summary.setSummary(
-        summarizeNode(node, this.context.forest, latestCardIdByAgent, (b) =>
-          this.getThinkingDurationMs(b),
+        summarizeNode(
+          node,
+          this.context.forest,
+          latestCardIdByAgent,
+          (b) => this.getThinkingDurationMs(b),
+          excludeIds,
         ),
         expanded,
       );
@@ -611,8 +726,8 @@ export class DaemonTranscriptRenderer {
         for (const block of surfaced) mountLeaf(block);
         return;
       }
-      mountSummary(node, false);
       const surfacedIds = new Set(surfaced.map((block) => block.id));
+      mountSummary(node, false, surfacedIds);
       const hiddenIds = new Set(leafIds.filter((id) => !surfacedIds.has(id)));
       appendNotes(hiddenIds);
       for (const block of surfaced) mountLeaf(block);
@@ -950,6 +1065,7 @@ export function createBlockComponent(
 
 export interface TranscriptContext {
   readonly liveTurnId?: string;
+  readonly keepOpenTurnId?: string;
   readonly turnTail?: TurnTailInfo;
   readonly forest?: AgentForest;
   readonly tasks?: readonly EndingTask[];
@@ -994,18 +1110,19 @@ class TranscriptSummary implements Component, MouseRoutable {
     const marker = this.expanded
       ? currentTheme.fg('primary', FOLD_EXPANDED_MARK)
       : currentTheme.fg('textMuted', FOLD_COLLAPSED_MARK);
-    const cleanLead = sanitizeShellOutput(this.display.lead);
+    const cleanLead = sanitizeSingleLine(this.display.lead);
     const lead = this.display.errorTone
       ? currentTheme.fg('error', cleanLead)
       : currentTheme.dim(cleanLead);
+    const cleanBadge =
+      this.display.errorBadge === undefined ? '' : sanitizeSingleLine(this.display.errorBadge);
     const badge =
-      this.display.errorBadge === undefined
+      cleanBadge.length === 0
         ? ''
-        : `${currentTheme.dim(' · ')}${currentTheme.fg('error', sanitizeShellOutput(this.display.errorBadge))}`;
-    const detail =
-      this.display.detail === undefined || this.display.detail.length === 0
-        ? ''
-        : currentTheme.dim(` · ${sanitizeShellOutput(this.display.detail)}`);
+        : `${currentTheme.dim(' · ')}${currentTheme.fg('error', cleanBadge)}`;
+    const cleanDetail =
+      this.display.detail === undefined ? '' : sanitizeSingleLine(this.display.detail);
+    const detail = cleanDetail.length === 0 ? '' : currentTheme.dim(` · ${cleanDetail}`);
     return [truncateToWidth(`  ${marker} ${lead}${badge}${detail}`, width, '…')];
   }
 }
@@ -1030,32 +1147,40 @@ function memberIds(node: DisplayNode): string[] {
   return [node.kind === 'subagent-ended' ? node.note.id : node.id];
 }
 
-function summarizeFoldActions(fold: HistoryFold, maxTargets = 3): string | undefined {
+function summarizeFoldActions(
+  fold: HistoryFold,
+  maxTargets = 3,
+  excludeIds?: ReadonlySet<string>,
+): string | undefined {
   const parts: { verb: string; targets: string[]; more: number }[] = [];
   const push = (verb: string, target: string | undefined) => {
+    const singleLine = target?.split(/\r?\n/u, 1)[0]?.trim();
     let part = parts.at(-1);
     if (part?.verb !== verb) {
       part = { verb, targets: [], more: 0 };
       parts.push(part);
     }
-    if (target === undefined || target.length === 0 || part.targets.includes(target)) return;
-    if (part.targets.length < maxTargets) part.targets.push(target);
+    if (singleLine === undefined || singleLine.length === 0 || part.targets.includes(singleLine)) return;
+    if (part.targets.length < maxTargets) part.targets.push(singleLine);
     else part.more += 1;
   };
   const visit = (node: DisplayNode) => {
     if (node.kind === 'tool-group') {
       for (const tool of node.tools) {
+        if (excludeIds?.has(tool.id)) continue;
         const obj = stepObject(tool);
         push(obj.verb, obj.target);
       }
       return;
     }
     if (node.kind === 'tool') {
+      if (excludeIds?.has(node.id)) return;
       const obj = stepObject(node);
       push(obj.verb, obj.target);
       return;
     }
     if (node.kind === 'shell') {
+      if (excludeIds?.has(node.id)) return;
       const firstLine = (node.command ?? '').split(/\r?\n/u, 1)[0]?.trim();
       push('run', firstLine && firstLine.length > 0 ? firstLine : undefined);
     }
@@ -1135,6 +1260,7 @@ function summarizeNode(
   forest?: AgentForest,
   latestCardIdByAgent?: ReadonlyMap<string, string>,
   resolveThinkingDurationMs?: (block: ThinkingBlock) => number | undefined,
+  excludeIds?: ReadonlySet<string>,
 ): SummaryDisplay {
   if (node.kind === 'history-fold') {
     const sentCount = node.sentMessages?.reduce((sum, item) => sum + item.count, 0) ?? 0;
@@ -1174,7 +1300,7 @@ function summarizeNode(
       parts.push(`messaged ${names}`);
     }
     if (node.notes > 0) parts.push(`${node.notes} ${node.notes === 1 ? 'note' : 'notes'}`);
-    const actionDetail = summarizeFoldActions(node);
+    const actionDetail = summarizeFoldActions(node, 3, excludeIds);
     const thoughtInfo =
       node.thoughts > 0 ? latestThoughtSummary(node, resolveThinkingDurationMs, true) : undefined;
     const thoughtDetail =
@@ -1865,7 +1991,7 @@ function renderShellBlockComponent(
   const outputText = hasCommand ? fullOutput : '';
   const noteInfo = parseToolSideChannelNote(meta?.note);
   const actionableLines = noteInfo.actionableLines.map(sanitizeShellOutput);
-  const expandedExtraLines: string[] = [...noteInfo.systemLines.map(sanitizeShellOutput)];
+  const expandedExtraLines: string[] = noteInfo.systemLines.map(sanitizeShellOutput);
   const status = meta?.continuationStatus;
   if (status?.state === 'loading') {
     expandedExtraLines.push('Loading full output…');

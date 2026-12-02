@@ -275,20 +275,26 @@ describe('FooterComponent line-2 hints', () => {
     }
   });
 
-  it('keeps context: inline on line 1 on wide terminals without hints and falls back to 2 lines when narrow', () => {
+  it('keeps default footer on 1 line across wide and narrow viewports via priority shedding, falling back to 2 lines only with hints', () => {
     const state: AppState = {
       ...appState,
+      permissionMode: 'yolo',
+      screenMode: 'alt',
+      mouse: false,
       contextUsage: 0.58,
       contextTokens: 155_648,
       maxContextTokens: 262_144,
     };
     const footer = new FooterComponent(state);
+    footer.setBackgroundCounts({ bashTasks: 1, agentTasks: 2 });
     const actions: string[] = [];
     footer.setOnAction((action) => actions.push(action));
 
     const wide = footer.render(120).map(stripAnsi);
     expect(wide).toHaveLength(1);
     expect(wide[0]).toContain('kimi-k2');
+    expect(wide[0]).toContain('[1 task running]');
+    expect(wide[0]).toContain('[2 agents running]');
     expect(wide[0]).toContain('context: 60% (152k/256k)');
 
     const ctxCol = wide[0]!.indexOf('context:');
@@ -296,8 +302,53 @@ describe('FooterComponent line-2 hints', () => {
     expect(footer.routeMouse(click, 0, ctxCol + 2)).toBe(true);
     expect(actions).toEqual(['usage']);
 
-    const narrow = footer.render(72).map(stripAnsi);
-    expect(narrow).toHaveLength(2);
-    expect(narrow[1]).toContain('context: 60% (152k/256k)');
+    // 72 cols stays 1 line with full context by shedding cwd/tips.
+    const medium = footer.render(72).map(stripAnsi);
+    expect(medium).toHaveLength(1);
+    expect(medium[0]).toContain('60%');
+    expect(medium[0]).not.toMatch(/\[[^\]]*…/u);
+
+    // 58 cols (mobile) hides [mouse:off], compacts tasks to [1t 2a], keeps ctx 60%, zero broken brackets.
+    const mobile = footer.render(58).map(stripAnsi);
+    expect(mobile).toHaveLength(1);
+    expect(mobile[0]).not.toContain('[mouse:off]');
+    expect(mobile[0]).toContain('[1t 2a]');
+    expect(mobile[0]).toContain('60%');
+    expect(mobile[0]).not.toMatch(/\[[^\]]*…/u);
+
+    // Clicking [1t] vs [2a] inside the compact badge still routes to distinct actions.
+    actions.length = 0;
+    const tCol = mobile[0]!.indexOf('1t');
+    const aCol = mobile[0]!.indexOf('2a');
+    expect(footer.routeMouse(parseSgrMouse(`\u001B[<0;${String(tCol + 1)};1M`)!, 0, tCol)).toBe(true);
+    expect(footer.routeMouse(parseSgrMouse(`\u001B[<0;${String(aCol + 1)};1M`)!, 0, aCol)).toBe(true);
+    expect(actions).toEqual(['tasks', 'agents']);
+
+    // Width where bare `60%` fits with thinking retained while `ctx 60%` would not:
+    // `yolo  kimi-k2 thinking  [1t 2a]` (31) + gap (2) + `60%` (3) = 36 cols (`ctx 60%` needs 40).
+    const thinkingWithPctFooter = new FooterComponent({
+      ...state,
+      thinkingEffort: 'on',
+    });
+    thinkingWithPctFooter.setBackgroundCounts({ bashTasks: 1, agentTasks: 2 });
+    const barePctLine = thinkingWithPctFooter.render(38).map(stripAnsi);
+    expect(barePctLine).toHaveLength(1);
+    expect(barePctLine[0]).toContain('thinking');
+    expect(barePctLine[0]).toContain('[1t 2a]');
+    expect(barePctLine[0]).toContain('60%');
+    expect(barePctLine[0]).not.toContain('ctx 60%');
+
+    // 32 cols sheds tasks rather than chopping mid-bracket and still shows %.
+    const ultraNarrow = footer.render(32).map(stripAnsi);
+    expect(ultraNarrow).toHaveLength(1);
+    expect(ultraNarrow[0]).toContain('60%');
+    expect(ultraNarrow[0]).not.toMatch(/\[[^\]]*…/u);
+
+    // Active transient hint still uses line 2 cleanly.
+    footer.setTransientHint('Press Ctrl+C again to exit');
+    const withHint = footer.render(80).map(stripAnsi);
+    expect(withHint).toHaveLength(2);
+    expect(withHint[1]).toContain('Press Ctrl+C again to exit');
+    expect(withHint[1]).toContain('context: 60% (152k/256k)');
   });
 });

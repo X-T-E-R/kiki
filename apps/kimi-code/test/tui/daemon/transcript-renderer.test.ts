@@ -1175,7 +1175,7 @@ describe('DaemonTranscriptRenderer', () => {
     renderer.dispose();
   });
 
-  it('auto-folds single settled thinking and single settled tool blocks, supports individual MouseRoutable fold toggle, and surfaces only failures without leaking completed thinking', () => {
+  it('keeps single settled steps inline (GUI S6 restraint), supports click toggle on thinking and folds, and excludes surfaced failures from summary detail', () => {
     const container = new Container();
     const renderer = new DaemonTranscriptRenderer(container);
     const frame = (width = 100) => strip(container.render(width).join('\n'));
@@ -1216,27 +1216,184 @@ describe('DaemonTranscriptRenderer', () => {
     const compact = frame();
     expect(compact).toContain('▸ Thought: Secret chain of thought line 1');
     expect(compact).not.toContain('Secret line 2');
-    expect(compact).toContain('▸ Worked · 1 step · read alpha.txt');
-    expect(compact).not.toContain('content-of-alpha.txt');
-    expect(compact).toContain('▸ Worked · 3 steps · 1 thought · 1 failed');
+    // Single settled tool stays inline rather than wrapping in `▸ Worked · 1 step`.
+    expect(compact).not.toContain('▸ Worked · 1 step');
+    expect(compact).toContain('alpha.txt');
+    // Multi-step turn folds, surfaces the failure below, and omits the surfaced failure from the summary detail.
+    const workedLine = compact.split('\n').find((line) => line.includes('▸ Worked · 3 steps')) ?? '';
+    expect(workedLine).toContain('▸ Worked · 3 steps · 1 thought · 1 failed');
+    expect(workedLine).toContain('alpha.txt');
+    expect(workedLine).not.toContain('missing.txt');
     expect(compact).toContain('missing.txt does not exist');
     expect(compact).not.toContain('Used Read (beta.txt)');
 
-    // Clicking only the first fold (▸ Thought) expands just turn 1 without affecting turn 2 or turn 3.
-    const thoughtSummary = container.children.find((child) => strip(child.render(100).join('\n')).includes('▸ Thought')) as {
+    // Clicking the single ThinkingComponent expands just turn 1 without affecting turn 3.
+    const thoughtComponent = container.children.find((child) => strip(child.render(100).join('\n')).includes('▸ Thought')) as {
       routeMouse?: (event: { leftClick: boolean }, line: number, col: number) => boolean;
     };
-    expect(typeof thoughtSummary?.routeMouse).toBe('function');
-    expect(thoughtSummary.routeMouse!({ leftClick: true }, 0, 4)).toBe(true);
+    expect(typeof thoughtComponent?.routeMouse).toBe('function');
+    expect(thoughtComponent.routeMouse!({ leftClick: true }, 1, 4)).toBe(true);
     const afterClick = frame();
     expect(afterClick).toContain('▾ Thought: Secret chain of thought line 1');
     expect(afterClick).toContain('Secret line 2');
-    expect(afterClick).toContain('▸ Worked · 1 step · read alpha.txt');
 
     // Clicking the same header collapses turn 1 back cleanly.
-    expect(thoughtSummary.routeMouse!({ leftClick: true }, 0, 4)).toBe(true);
+    expect(thoughtComponent.routeMouse!({ leftClick: true }, 1, 4)).toBe(true);
     expect(frame()).toContain('▸ Thought: Secret chain of thought line 1');
     expect(frame()).not.toContain('Secret line 2');
+  });
+
+  it('defers folding a just-settled live turn until a newer turn begins and disarms on undo with production t-prefixed turn IDs', () => {
+    const container = new Container();
+    const renderer = new DaemonTranscriptRenderer(container);
+    const frame = () => strip(container.render(100).join('\n'));
+    const mkBash = (id: string, cmd: string, turnId: string): Block => ({
+      kind: 'tool',
+      id,
+      toolCallId: id,
+      name: 'Bash',
+      turnId,
+      args: { command: cmd },
+      argsText: '',
+      display: undefined,
+      description: undefined,
+      status: 'done',
+      output: 'ok',
+      isError: false,
+      durationMs: 12,
+      progressText: undefined,
+    });
+
+    const turn4Blocks: Block[] = [
+      { kind: 'user', id: 'u4', turnId: 't4', text: 'Check logs', createdAt: '' },
+      mkBash('b1', 'echo step-one', 't4'),
+      mkBash('b2', 'echo step-two', 't4'),
+      { kind: 'assistant', id: 'a4', turnId: 't4', text: 'Done checking.', streaming: false, createdAt: undefined },
+    ];
+
+    // Live turn t4 arms the round epoch.
+    renderer.sync(turn4Blocks, { liveTurnId: 't4' });
+    expect(frame()).not.toContain('▸ Worked');
+    expect(frame()).toContain('echo step-one');
+    expect(frame()).toContain('echo step-two');
+
+    // Settling turn t4 keeps its process open (prevents sudden scrollback collapse).
+    renderer.sync([...turn4Blocks], { liveTurnId: undefined });
+    expect(frame()).not.toContain('▸ Worked');
+    expect(frame()).toContain('echo step-one');
+    expect(frame()).toContain('echo step-two');
+
+    // Starting turn t5 folds turn t4 cleanly and keeps t5 open.
+    const withTurn5: Block[] = [
+      ...turn4Blocks,
+      { kind: 'user', id: 'u5', turnId: 't5', text: 'Next check', createdAt: '' },
+      mkBash('b3', 'echo step-three', 't5'),
+      mkBash('b4', 'echo step-four', 't5'),
+      { kind: 'assistant', id: 'a5', turnId: 't5', text: 'All good.', streaming: false, createdAt: undefined },
+    ];
+    renderer.sync(withTurn5, { liveTurnId: 't5' });
+    expect(frame()).toContain('▸ Worked · 2 steps');
+    expect(frame()).toContain('echo step-three');
+    renderer.sync([...withTurn5], { liveTurnId: undefined });
+    expect(frame()).toContain('echo step-three');
+
+    // Undoing t5 back to t4 moves backward -> disarms the epoch so historical t4 stays folded.
+    renderer.sync([...turn4Blocks], { liveTurnId: undefined });
+    expect(frame()).toContain('▸ Worked · 2 steps');
+    expect(frame()).not.toContain('$ echo step-two');
+  });
+
+  it('sanitizes multiline Bash targets to a single summary line without orphan ellipsis and suppresses duplicate subagent status activity', () => {
+    const container = new Container();
+    const renderer = new DaemonTranscriptRenderer(container);
+    const multiCmd = 'set -euo pipefail\ndocker compose restart controller\ncurl -sSf http://example.test/healthz';
+    renderer.sync([
+      { kind: 'user', id: 'u1', turnId: '1', text: 'Restart', createdAt: '' },
+      {
+        kind: 'tool',
+        id: 't-fail',
+        toolCallId: 't-fail',
+        name: 'Bash',
+        turnId: '1',
+        args: { command: 'ssh root@example.test "psql -c select 1"\nSELECT * FROM users;' },
+        argsText: '',
+        display: undefined,
+        description: undefined,
+        status: 'error',
+        output: 'ERROR: column t.status does not exist\nCommand failed with exit code: 3.',
+        isError: true,
+        durationMs: 10,
+        progressText: undefined,
+      },
+      {
+        kind: 'tool',
+        id: 't-ok',
+        toolCallId: 't-ok',
+        name: 'Bash',
+        turnId: '1',
+        args: { command: multiCmd },
+        argsText: '',
+        display: undefined,
+        description: undefined,
+        status: 'done',
+        output: 'ok',
+        isError: false,
+        durationMs: 10,
+        progressText: undefined,
+      },
+      { kind: 'assistant', id: 'a1', turnId: '1', text: 'Recovered.', streaming: false, createdAt: undefined },
+    ]);
+
+    const summaryChild = container.children.find((child) => strip(child.render(120).join('\n')).includes('▸ Worked'))!;
+    const summaryLines = summaryChild.render(120).map(strip);
+    expect(summaryLines).toHaveLength(1);
+    expect(summaryLines[0]).not.toContain('\n');
+    expect(summaryLines[0]).toContain('set -euo pipefail');
+    expect(summaryLines[0]).not.toContain('ssh root@example.test');
+    expect(summaryLines[0]).not.toContain('docker compose');
+
+    // Live subagents whose activity equals their status must not emit a duplicate bare `running` line.
+    renderer.sync(
+      [
+        {
+          kind: 'subagent',
+          id: 'sub-1',
+          subagentId: 'a1',
+          parentAgentId: 'main',
+          parentToolCallId: 'c1',
+          parentTurnId: '2',
+          name: 'auditor_one',
+          description: 'Audit push channel',
+          model: undefined,
+          thinkingEffort: undefined,
+          status: 'running',
+          summary: undefined,
+          error: undefined,
+          endedAt: undefined,
+          createdAt: undefined,
+        },
+        {
+          kind: 'subagent',
+          id: 'sub-2',
+          subagentId: 'a2',
+          parentAgentId: 'main',
+          parentToolCallId: 'c2',
+          parentTurnId: '2',
+          name: 'auditor_two',
+          description: 'Audit modal',
+          model: undefined,
+          thinkingEffort: undefined,
+          status: 'running',
+          summary: undefined,
+          error: undefined,
+          endedAt: undefined,
+          createdAt: undefined,
+        },
+      ],
+      { liveTurnId: '2' },
+    );
+    const subLines = container.render(120).map((line) => strip(line).trim());
+    expect(subLines.filter((line) => line === 'running')).toEqual([]);
   });
 
   it('summarizes live subagent-group and historical media-run cleanly and supports click expand', () => {
