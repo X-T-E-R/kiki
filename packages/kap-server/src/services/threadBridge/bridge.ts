@@ -85,6 +85,26 @@ const peerRequestBridgeGrants = new WeakMap<FastifyRequest, string>();
 const SAME_OPERATIONS = (a: readonly BridgeOperation[], b: readonly BridgeOperation[]): boolean => a.length === b.length && a.every((op, index) => op === b[index]);
 const REMOTE_TOOLS_LIST_TIMEOUT_MS = 2_000;
 const REMOTE_TOOLS_LIST_FAILURE_COOLDOWN_MS = 15_000;
+const MIN_REMOTE_TOOLS_CALL_WAIT_MS = 120_000;
+const MAX_REMOTE_TOOLS_CALL_WAIT_MS = 600_000;
+
+export function resolveToolsCallWaitMs(body: unknown): number {
+  if (body === null || typeof body !== 'object') return MIN_REMOTE_TOOLS_CALL_WAIT_MS;
+  const args = (body as { arguments?: unknown }).arguments;
+  if (args === null || typeof args !== 'object' || Array.isArray(args)) return MIN_REMOTE_TOOLS_CALL_WAIT_MS;
+  const record = args as Record<string, unknown>;
+  const rawMs = typeof record['timeoutMs'] === 'number' && Number.isFinite(record['timeoutMs'])
+    ? record['timeoutMs']
+    : typeof record['timeout_ms'] === 'number' && Number.isFinite(record['timeout_ms'])
+      ? record['timeout_ms']
+      : typeof record['waitSeconds'] === 'number' && Number.isFinite(record['waitSeconds'])
+        ? record['waitSeconds'] * 1000
+        : typeof record['wait_seconds'] === 'number' && Number.isFinite(record['wait_seconds'])
+          ? record['wait_seconds'] * 1000
+          : undefined;
+  if (rawMs === undefined) return MIN_REMOTE_TOOLS_CALL_WAIT_MS;
+  return Math.min(MAX_REMOTE_TOOLS_CALL_WAIT_MS, Math.max(MIN_REMOTE_TOOLS_CALL_WAIT_MS, Math.ceil(rawMs)));
+}
 
 function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (signal === undefined) return promise;
@@ -1538,7 +1558,11 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
     const descriptor = this.connections.resolveTransport(link.connectionId);
     if (!sameIdentity(descriptor.target, link.grant.target)) denied('bridge_identity_mismatch');
     const controller = new AbortController();
-    const waitMs = operation === 'wait' ? bridgeWaitSchema.parse(body).timeoutMs ?? 30000 : operation === 'tools_call' ? 120000 : 0;
+    const waitMs = operation === 'wait'
+      ? bridgeWaitSchema.parse(body).timeoutMs ?? 30000
+      : operation === 'tools_call'
+        ? resolveToolsCallWaitMs(body)
+        : 0;
     const timeoutMs = operation === 'tools_list' ? REMOTE_TOOLS_LIST_TIMEOUT_MS : Math.max(15000, waitMs + 5000);
     const lease = this.connections.lease(link.connectionId, AbortSignal.any([this.lifetime.signal, controller.signal, parent ?? this.lifetime.signal, AbortSignal.timeout(timeoutMs)]), 'bridge');
     const controllers = this.outgoing.get(link.grant.id) ?? new Set<AbortController>(); controllers.add(controller); this.outgoing.set(link.grant.id, controllers);
@@ -1581,6 +1605,7 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
           {
             method: 'POST',
             signal: lease.signal,
+            headersTimeoutMs: timeoutMs,
             headers: { authorization: `Bearer ${credential}`, 'content-type': 'application/json' },
             body: serializedBody,
           },

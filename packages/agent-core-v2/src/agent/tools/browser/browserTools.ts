@@ -69,8 +69,8 @@ export type BrowserEgoRunInput = z.infer<typeof BrowserEgoRunInputSchema>;
 const selectionDropped = 'The previously selected tab is not in the current list. It was not replaced. Select a listed target before the next page action.';
 const registeredNamesNote = 'loaded lists registered names only. When SelectTools is available, the next step announces those names, SelectTools loads an exact registered name, and its schema arrives on the following step; a direct call before that selection stays unavailable, and the names stay off the top-level tool list. When SelectTools is unavailable, a registered name joins the top-level tool list the next time that list is built for a user turn. Unload drops the registration.';
 
-export function egoRunExecution(script: string, runtime: Runtime, execute: (ctx: ExecutableToolContext) => Promise<ExecutableToolResult>): ToolExecution {
-  return { display: { kind: 'command', command: script, language: 'bash' }, approvalRule: toolApprovalRule('browser__ego_run', script, runtime), execute };
+export function egoRunExecution(script: string, runtime: Runtime, execute: (ctx: ExecutableToolContext) => Promise<ExecutableToolResult>, sshHost?: string): ToolExecution {
+  return { display: { kind: 'command', command: script, language: 'bash' }, approvalRule: toolApprovalRule('browser__ego_run', script, runtime, sshHost), execute };
 }
 
 interface Selection { tab: string; generation: number; frame?: string; observed?: boolean; owned?: boolean }
@@ -308,6 +308,7 @@ export class AgentBrowserService extends Disposable implements IAgentBrowserServ
         else this.loadedCatalog.set(browser, { backend: toolBackend, tools: [...retained.values()] });
         this.refreshLoaded();
         return this.json({ browser, backend, namespace: backend, backendToolCount: tools.length,
+          ...(conn?.sshHost !== undefined ? { sshHost: conn.sshHost } : {}),
           nativeTool: backend === 'ego-lite' ? 'browser__ego_run' : undefined,
           executionMode: backend === 'ego-lite' ? 'native-script' : undefined,
           contextIsolation: conn?.type === 'webbridge-command'
@@ -408,10 +409,24 @@ export class AgentBrowserService extends Disposable implements IAgentBrowserServ
   async egoExecution(input: BrowserEgoRunInput): Promise<ToolExecution> {
     const args = BrowserEgoRunInputSchema.parse(input);
     const inspected = this.runtime.inspect();
-    if (inspected.identity.runtimeId.startsWith('ssh:')) {
+    let targetSshHost: string | undefined;
+    if (this.store !== undefined) {
+      const targetId = args.browser ?? this.selected ?? (this.initialized ? undefined : await this.defaults?.ready);
+      if (targetId !== undefined) {
+        try {
+          const resolved = await this.store.resolve(targetId);
+          if (resolved.type === 'ego-lite' && resolved.sshHost !== undefined) {
+            targetSshHost = resolved.sshHost;
+          }
+        } catch {
+          targetSshHost = undefined;
+        }
+      }
+    }
+    if (inspected.identity.runtimeId.startsWith('ssh:') && targetSshHost === undefined) {
       return { isError: true, output: 'Ego Lite runs on the computer where Kiki is running, not through an SSH workspace.' };
     }
-    return egoRunExecution(args.script, inspected, (ctx) => this.egoRun(args, ctx.signal, ctx));
+    return egoRunExecution(args.script, inspected, (ctx) => this.egoRun(args, ctx.signal, ctx), targetSshHost);
   }
 
   async egoRun(input: BrowserEgoRunInput, signal?: AbortSignal, ctx?: ExecutableToolContext): Promise<ExecutableToolResult> {

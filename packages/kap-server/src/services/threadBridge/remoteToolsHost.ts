@@ -1,5 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import {
+  IAgentIdentity,
+  IBootstrapService,
+  IConfigService,
+  IHostEnvironment,
+  IHostProcessService,
+  IInstantiationService,
+  ILogService,
+  IMcpOAuthService,
+  IMcpRegistryService,
   IPluginHostService,
   IPluginUsageService,
   IWorkspaceInstanceManager,
@@ -10,9 +19,17 @@ import type { ServiceIdentifier } from '@kiki/agent-core-v2/_base/di/instantiati
 import { parseImageDataUrl } from '@kiki/agent-core-v2/agent/media/image-format-policy';
 import type { ISessionMediaStore, SessionMediaMaterializeInput } from '@kiki/agent-core-v2/agent/media/sessionMediaStore';
 import { mcpResultToExecutableOutput } from '@kiki/agent-core-v2/agent/mcp/output';
+import { kikiChildDefaults } from '@kiki/agent-core-v2/app/bootstrap/childEnvironment';
+import { MCP_SECTION, type McpSection } from '@kiki/agent-core-v2/app/mcpConfig/configSection';
 import type { ContentPart } from '@kiki/agent-core-v2/kosong/contract/message';
+import { IComputerAdmissionService } from '@kiki/agent-core-v2/mcpCore/computer';
+import type { McpServerConfig } from '@kiki/agent-core-v2/mcpCore/config-schema';
+import { McpConnectionManager } from '@kiki/agent-core-v2/mcpCore/connection-manager';
 import { qualifyMcpToolName } from '@kiki/agent-core-v2/mcpCore/tool-naming';
+import { LocalRuntime } from '@kiki/agent-core-v2/runtime/localRuntime';
+import { RuntimeRegistry } from '@kiki/agent-core-v2/runtime/runtimeRegistry';
 import type { ExecutableToolOutput } from '@kiki/agent-core-v2/tool/toolContract';
+import type { IRuntimeResolver } from '@kiki/agent-core-v2/workspace/workspaceInstance/workspaceInstanceManager';
 import type {
   BridgeToolsCall,
   BridgeToolsCallResult,
@@ -22,10 +39,12 @@ import type {
 } from '@kiki/protocol';
 import { AdmissionError } from '../connections/admission';
 import { currentSpacePlatform, machineLabel } from '../connections/pairing';
+import { callRemoteBrowserTool, listRemoteBrowserTools } from './remoteBrowserTools';
 
 const MAX_EXPORTED_TOOLS = 512;
 const MAX_REMOTE_MEDIA_BYTES = 11 * 1024 * 1024;
 const MAX_REMOTE_MEDIA_ATTACHMENTS = 32;
+const GLOBAL_MCP_LIST_WAIT_MS = 900;
 
 function optionalService<T>(core: Scope, id: ServiceIdentifier<T>): T | undefined {
   try {
@@ -45,7 +64,7 @@ interface CollectedMediaEntry {
   readonly mimeType: string;
 }
 
-class RemoteAttachmentCollector {
+export class RemoteAttachmentCollector {
   private totalBytes = 0;
   readonly attachments: RemoteToolMediaAttachment[] = [];
   private readonly byId = new Map<string, CollectedMediaEntry>();
@@ -159,7 +178,7 @@ async function resolveRemoteWorkspace(
   }
   const list = await workspaces.list();
   if (list.length === 0) return undefined;
-  const sorted = [...list].sort(
+  const sorted = [...list].toSorted(
     (a, b) => (Number(b.pinned) - Number(a.pinned)) || (b.lastOpenedAt - a.lastOpenedAt) || a.id.localeCompare(b.id),
   );
   return { id: sorted[0]!.id, root: sorted[0]!.root };
@@ -256,6 +275,275 @@ export async function listExportedTools(
   return attachExportedToolsWaiter(flights, key, entry, signal);
 }
 
+interface GlobalMcpHost {
+  readonly manager: McpConnectionManager;
+  syncFlight?: Promise<void>;
+  fingerprint?: string;
+}
+
+const globalMcpHosts = new WeakMap<Scope, GlobalMcpHost>();
+
+function waitBounded(promise: Promise<void>, budgetMs: number | undefined, signal: AbortSignal): Promise<void> {
+  if (budgetMs === undefined) {
+    return new Promise<void>((resolve, reject) => {
+      if (signal.aborted) {
+        reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+        return;
+      }
+      const onAbort = (): void => { reject(signal.reason ?? new DOMException('Aborted', 'AbortError')); };
+      signal.addEventListener('abort', onAbort, { once: true });
+      void promise.then(
+        () => { signal.removeEventListener('abort', onAbort); resolve(); },
+        (error) => { signal.removeEventListener('abort', onAbort); reject(error); },
+      );
+    });
+  }
+  return new Promise<void>((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    let settled = false;
+    const done = (): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    };
+    const onAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+    };
+    const timer = setTimeout(done, budgetMs);
+    timer.unref();
+    signal.addEventListener('abort', onAbort, { once: true });
+    void promise.then(done, done);
+  });
+}
+
+function collectEnabledGlobalMcpConfigs(
+  entries: readonly { readonly name: string; readonly config: McpServerConfig }[],
+): Record<string, McpServerConfig> {
+  const configs: Record<string, McpServerConfig> = {};
+  for (const entry of entries) {
+    if (Object.hasOwn(configs, entry.name)) continue;
+    if (entry.config.enabled === false) continue;
+    configs[entry.name] = entry.config;
+  }
+  return configs;
+}
+
+async function resolveGlobalMcpManager(
+  core: Scope,
+  materializeCold: boolean,
+  signal: AbortSignal,
+  waitBudgetMs?: number,
+): Promise<McpConnectionManager | undefined> {
+  signal.throwIfAborted();
+  const existing = globalMcpHosts.get(core);
+  const registry = optionalService(core, IMcpRegistryService);
+  if (registry === undefined) return existing?.manager;
+  let entries;
+  try {
+    entries = await registry.list();
+  } catch {
+    return existing?.manager;
+  }
+  signal.throwIfAborted();
+  const configs = collectEnabledGlobalMcpConfigs(entries);
+  const names = Object.keys(configs);
+  if (existing === undefined && (!materializeCold || names.length === 0)) {
+    return undefined;
+  }
+  let host = existing;
+  if (host === undefined) {
+    const bootstrap = optionalService(core, IBootstrapService);
+    const log = optionalService(core, ILogService);
+    const oauthService = optionalService(core, IMcpOAuthService);
+    const identity = optionalService(core, IAgentIdentity);
+    const configService = optionalService(core, IConfigService);
+    const computerAdmission = optionalService(core, IComputerAdmissionService);
+    const hostEnvironment = optionalService(core, IHostEnvironment);
+    const hostProcess = optionalService(core, IHostProcessService);
+    if (bootstrap === undefined || log === undefined || oauthService === undefined) return undefined;
+    let runtimeRegistry: RuntimeRegistry | undefined;
+    let runtimeResolver: IRuntimeResolver | undefined;
+    let workspaceId: string | undefined;
+    if (hostEnvironment !== undefined && hostProcess !== undefined) {
+      await hostEnvironment.ready;
+      signal.throwIfAborted();
+      workspaceId = `remote-global-mcp-${randomUUID()}`;
+      runtimeRegistry = new RuntimeRegistry(workspaceId);
+      runtimeRegistry.register(
+        new LocalRuntime(
+          workspaceId,
+          hostEnvironment,
+          undefined,
+          hostProcess,
+          undefined,
+          undefined,
+        ),
+      );
+      const registryRef = runtimeRegistry;
+      runtimeResolver = {
+        _serviceBrand: undefined,
+        inspect: (binding) => registryRef.inspect(binding),
+        acquire: (binding, required) => registryRef.acquire(binding, required),
+      };
+    }
+    const manager = new McpConnectionManager({
+      childDefaults: kikiChildDefaults(bootstrap.homeDir),
+      log,
+      oauthService,
+      stdioCwd: bootstrap.homeDir,
+      runtimeResolver,
+      workspaceId,
+      runtimeId: workspaceId === undefined ? undefined : 'local',
+      resolveClientName: () => identity?.current().slug,
+      resolveDefaultTimeouts: () => {
+        const section = configService?.get<McpSection>(MCP_SECTION);
+        return {
+          startupTimeoutMs: section?.startupTimeoutMs,
+          toolTimeoutMs: section?.toolTimeoutMs,
+        };
+      },
+      computerAdmission,
+    });
+    host = { manager };
+    globalMcpHosts.set(core, host);
+    const instantiation = optionalService(core, IInstantiationService);
+    instantiation?.onWillDispose(() => {
+      globalMcpHosts.delete(core);
+      void manager.shutdown().finally(() => {
+        if (runtimeRegistry !== undefined) void runtimeRegistry.dispose();
+      });
+    });
+  }
+  if (!materializeCold) {
+    return host.manager;
+  }
+  const fingerprint = JSON.stringify(configs);
+  const connectedNames = new Set(host.manager.list().filter((entry) => entry.status === 'connected').map((entry) => entry.name));
+  const needsSync = host.fingerprint !== fingerprint || names.some((name) => !connectedNames.has(name));
+  if (needsSync && host.syncFlight === undefined) {
+    const syncWork = (async () => {
+      const currentNames = new Set(host.manager.list().map((entry) => entry.name));
+      for (const stale of currentNames) {
+        if (!Object.hasOwn(configs, stale)) {
+          await host.manager.remove(stale);
+        }
+      }
+      await Promise.allSettled(
+        Object.entries(configs).map(([name, cfg]) => host.manager.connect(name, cfg)),
+      );
+      host.fingerprint = fingerprint;
+    })();
+    host.syncFlight = syncWork.finally(() => {
+      if (host.syncFlight === syncWork) host.syncFlight = undefined;
+    });
+  }
+  if (host.syncFlight !== undefined) {
+    await waitBounded(host.syncFlight, waitBudgetMs, signal);
+  }
+  signal.throwIfAborted();
+  return host.manager;
+}
+
+function appendManagerTools(
+  manager: McpConnectionManager,
+  tools: RemoteExportedTool[],
+  seenNames: Set<string>,
+): void {
+  for (const serverEntry of manager.list()) {
+    if (tools.length >= MAX_EXPORTED_TOOLS) break;
+    if (serverEntry.status !== 'connected') continue;
+    const resolved = manager.resolved(serverEntry.name);
+    if (resolved === undefined) continue;
+    for (const tool of resolved.tools) {
+      if (tools.length >= MAX_EXPORTED_TOOLS) break;
+      if (!resolved.enabledNames.has(tool.name)) continue;
+      const remoteName = qualifyMcpToolName(serverEntry.name, tool.name);
+      if (seenNames.has(remoteName)) continue;
+      seenNames.add(remoteName);
+      tools.push({
+        remoteName,
+        kind: 'mcp',
+        serverName: serverEntry.name,
+        toolName: tool.name,
+        description: tool.description.slice(0, 16384),
+        parameters: (tool.parameters ?? { type: 'object', properties: {} }) as Record<string, unknown>,
+      });
+    }
+  }
+}
+
+async function callToolOnManager(
+  manager: McpConnectionManager,
+  input: BridgeToolsCall,
+  signal: AbortSignal,
+): Promise<BridgeToolsCallResult | undefined> {
+  for (const serverEntry of manager.list()) {
+    if (serverEntry.status !== 'connected') continue;
+    const resolved = manager.resolved(serverEntry.name);
+    if (resolved === undefined) continue;
+    for (const tool of resolved.tools) {
+      if (!resolved.enabledNames.has(tool.name)) continue;
+      if (qualifyMcpToolName(serverEntry.name, tool.name) !== input.remoteName) continue;
+      const callLease = await resolved.admitCall?.();
+      if (resolved.admitCall !== undefined && callLease === undefined) {
+        throw new AdmissionError(409, 'remote_tool_unavailable');
+      }
+      try {
+        const mcpResult = await resolved.client.callTool(tool.name, input.arguments, signal);
+        const collector = new RemoteAttachmentCollector();
+        const execResult = await mcpResultToExecutableOutput(mcpResult, input.remoteName, {
+          signal,
+          attachmentStore: collector.store,
+        });
+        const shaped = shapeOutputWithMedia(execResult.output, collector);
+        return execResult.isError === true ? { ...shaped, isError: true } : shaped;
+      } finally {
+        callLease?.release();
+      }
+    }
+  }
+  return undefined;
+}
+
+function candidateMcpWorkspaces(
+  core: Scope,
+  workspaceInstances: IWorkspaceInstanceManager,
+  requestedWorkspaceId: string | undefined,
+  targetWorkspace: { id: string; root: string } | undefined,
+  materializeCold: boolean,
+): readonly { readonly id: string; readonly root?: string }[] {
+  if (requestedWorkspaceId !== undefined) {
+    const id = targetWorkspace?.id ?? requestedWorkspaceId;
+    if (!materializeCold && workspaceInstances.get(id) === undefined) return [];
+    return [{ id, root: targetWorkspace?.root }];
+  }
+  const out: { id: string; root?: string }[] = [];
+  const seen = new Set<string>();
+  const live = [...workspaceInstances.list()].toSorted((a, b) => a.id.localeCompare(b.id));
+  for (const inst of live) {
+    if (seen.has(inst.id)) continue;
+    seen.add(inst.id);
+    out.push({ id: inst.id });
+  }
+  if (targetWorkspace !== undefined && !seen.has(targetWorkspace.id) && (materializeCold || workspaceInstances.get(targetWorkspace.id) !== undefined)) {
+    seen.add(targetWorkspace.id);
+    out.push({ id: targetWorkspace.id, root: targetWorkspace.root });
+  }
+  if (out.length === 0 && optionalService(core, IWorkspaceService) === undefined) {
+    const first = live[0];
+    if (first !== undefined) out.push({ id: first.id });
+  }
+  return out;
+}
+
 async function listExportedToolsUncached(
   core: Scope,
   workspaceId: string | undefined,
@@ -302,55 +590,54 @@ async function listExportedToolsUncached(
     }
   }
 
+  if (tools.length < MAX_EXPORTED_TOOLS) {
+    const browserTools = await listRemoteBrowserTools(core, {
+      materializeCold,
+      signal,
+      maxTools: MAX_EXPORTED_TOOLS - tools.length,
+      seenNames,
+    });
+    tools.push(...browserTools);
+  }
+
   const workspaceInstances = optionalService(core, IWorkspaceInstanceManager);
+  let inspectedAnyWorkspaceMcp = false;
   if (workspaceInstances !== undefined && tools.length < MAX_EXPORTED_TOOLS) {
-    const refWorkspaceId = targetWorkspace?.id ?? workspaceId ?? (optionalService(core, IWorkspaceService) === undefined ? workspaceInstances.list()[0]?.id : undefined);
-    if (refWorkspaceId !== undefined && (materializeCold || workspaceInstances.get(refWorkspaceId) !== undefined)) {
+    const candidates = candidateMcpWorkspaces(core, workspaceInstances, workspaceId, targetWorkspace, materializeCold);
+    for (const candidate of candidates) {
+      if (tools.length >= MAX_EXPORTED_TOOLS) break;
       let lease;
       try {
-        lease = await workspaceInstances.acquire({ workspaceId: refWorkspaceId, root: targetWorkspace?.root });
+        lease = await workspaceInstances.acquire({ workspaceId: candidate.id, root: candidate.root });
       } catch {
         lease = undefined;
       }
-      if (lease !== undefined) {
+      if (lease === undefined) continue;
+      inspectedAnyWorkspaceMcp = true;
+      try {
+        signal?.throwIfAborted();
+        let manager;
         try {
+          const mcp = lease.instance.program.mcp;
+          await mcp.ready;
           signal?.throwIfAborted();
-          let manager;
-          try {
-            const mcp = lease.instance.program.mcp;
-            await mcp.ready;
-            signal?.throwIfAborted();
-            manager = mcp.connectionManager();
-          } catch {
-            manager = undefined;
-          }
-          if (manager !== undefined) {
-            for (const serverEntry of manager.list()) {
-              if (tools.length >= MAX_EXPORTED_TOOLS) break;
-              if (serverEntry.status !== 'connected') continue;
-              const resolved = manager.resolved(serverEntry.name);
-              if (resolved === undefined) continue;
-              for (const tool of resolved.tools) {
-                if (tools.length >= MAX_EXPORTED_TOOLS) break;
-                if (!resolved.enabledNames.has(tool.name)) continue;
-                const remoteName = qualifyMcpToolName(serverEntry.name, tool.name);
-                if (seenNames.has(remoteName)) continue;
-                seenNames.add(remoteName);
-                tools.push({
-                  remoteName,
-                  kind: 'mcp',
-                  serverName: serverEntry.name,
-                  toolName: tool.name,
-                  description: tool.description.slice(0, 16384),
-                  parameters: (tool.parameters ?? { type: 'object', properties: {} }) as Record<string, unknown>,
-                });
-              }
-            }
-          }
-        } finally {
-          lease.dispose();
+          manager = mcp.connectionManager();
+        } catch {
+          manager = undefined;
         }
+        if (manager !== undefined) {
+          appendManagerTools(manager, tools, seenNames);
+        }
+      } finally {
+        lease.dispose();
       }
+    }
+  }
+
+  if (!inspectedAnyWorkspaceMcp && workspaceId === undefined && tools.length < MAX_EXPORTED_TOOLS) {
+    const globalManager = await resolveGlobalMcpManager(core, materializeCold, signal, GLOBAL_MCP_LIST_WAIT_MS);
+    if (globalManager !== undefined) {
+      appendManagerTools(globalManager, tools, seenNames);
     }
   }
 
@@ -372,6 +659,10 @@ export async function callExportedTool(
   const targetWorkspace = await resolveRemoteWorkspace(core, requestedWorkspaceId, requestedWorkspaceId !== undefined);
   signal.throwIfAborted();
   const effectiveWorkspaceId = targetWorkspace?.id ?? requestedWorkspaceId;
+
+  const browserCollector = new RemoteAttachmentCollector();
+  const browserResult = await callRemoteBrowserTool(core, input, signal, browserCollector, shapeOutputWithMedia);
+  if (browserResult !== undefined) return browserResult;
 
   const pluginHosts = optionalService(core, IPluginHostService);
   const pluginUsage = optionalService(core, IPluginUsageService);
@@ -405,58 +696,44 @@ export async function callExportedTool(
   }
 
   const workspaceInstances = optionalService(core, IWorkspaceInstanceManager);
+  let searchedWorkspaceMcp = false;
   if (workspaceInstances !== undefined) {
-    const refWorkspaceId = targetWorkspace?.id ?? requestedWorkspaceId ?? (optionalService(core, IWorkspaceService) === undefined ? workspaceInstances.list()[0]?.id : undefined);
-    if (refWorkspaceId !== undefined) {
+    const candidates = candidateMcpWorkspaces(core, workspaceInstances, requestedWorkspaceId, targetWorkspace, true);
+    for (const candidate of candidates) {
       let lease;
       try {
-        lease = await workspaceInstances.acquire({ workspaceId: refWorkspaceId, root: targetWorkspace?.root });
+        lease = await workspaceInstances.acquire({ workspaceId: candidate.id, root: candidate.root });
       } catch {
         lease = undefined;
       }
-      if (lease !== undefined) {
+      if (lease === undefined) continue;
+      searchedWorkspaceMcp = true;
+      try {
+        signal.throwIfAborted();
+        let manager;
         try {
+          const mcp = lease.instance.program.mcp;
+          await mcp.ready;
           signal.throwIfAborted();
-          let manager;
-          try {
-            const mcp = lease.instance.program.mcp;
-            await mcp.ready;
-            signal.throwIfAborted();
-            manager = mcp.connectionManager();
-          } catch {
-            manager = undefined;
-          }
-          if (manager !== undefined) {
-            for (const serverEntry of manager.list()) {
-              if (serverEntry.status !== 'connected') continue;
-              const resolved = manager.resolved(serverEntry.name);
-              if (resolved === undefined) continue;
-              for (const tool of resolved.tools) {
-                if (!resolved.enabledNames.has(tool.name)) continue;
-                if (qualifyMcpToolName(serverEntry.name, tool.name) !== input.remoteName) continue;
-                const callLease = await resolved.admitCall?.();
-                if (resolved.admitCall !== undefined && callLease === undefined) {
-                  throw new AdmissionError(409, 'remote_tool_unavailable');
-                }
-                try {
-                  const mcpResult = await resolved.client.callTool(tool.name, input.arguments, signal);
-                  const collector = new RemoteAttachmentCollector();
-                  const execResult = await mcpResultToExecutableOutput(mcpResult, input.remoteName, {
-                    signal,
-                    attachmentStore: collector.store,
-                  });
-                  const shaped = shapeOutputWithMedia(execResult.output, collector);
-                  return execResult.isError === true ? { ...shaped, isError: true } : shaped;
-                } finally {
-                  callLease?.release();
-                }
-              }
-            }
-          }
-        } finally {
-          lease.dispose();
+          manager = mcp.connectionManager();
+        } catch {
+          manager = undefined;
         }
+        if (manager !== undefined) {
+          const called = await callToolOnManager(manager, input, signal);
+          if (called !== undefined) return called;
+        }
+      } finally {
+        lease.dispose();
       }
+    }
+  }
+
+  if (!searchedWorkspaceMcp && requestedWorkspaceId === undefined) {
+    const globalManager = await resolveGlobalMcpManager(core, true, signal);
+    if (globalManager !== undefined) {
+      const called = await callToolOnManager(globalManager, input, signal);
+      if (called !== undefined) return called;
     }
   }
 

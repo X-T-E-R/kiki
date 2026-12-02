@@ -3,6 +3,7 @@ import { z } from 'zod';
 export const TOOL_GROUP_IDS = [
   'agent',
   'board',
+  'browser',
   'cron',
   'fsRead',
   'fsWrite',

@@ -38,6 +38,7 @@ export interface BrowserDraft {
   readonly cliPath: string;
   readonly profileId: string;
   readonly serverName: string;
+  readonly sshHost: string;
 }
 
 export interface BrowserDraftIssues {
@@ -48,13 +49,14 @@ export interface BrowserDraftIssues {
   readonly executablePath?: I18nKey;
   readonly endpoint?: I18nKey;
   readonly cliPath?: I18nKey;
+  readonly sshHost?: I18nKey;
 }
 
 export function newBrowserDraft(): BrowserDraft {
   return {
     id: '', original: undefined, name: '', enabled: true, type: 'agent-browser-profile',
     driverPath: '', profilePath: '', executablePath: '', headed: false, endpoint: KEEP_SECRET,
-    cliPath: '', profileId: '', serverName: '',
+    cliPath: '', profileId: '', serverName: '', sshHost: '',
   };
 }
 
@@ -73,6 +75,7 @@ export function draftOf(connection: BrowserConnection): BrowserDraft {
     cliPath: connection.cliPath ?? '',
     profileId: connection.profileId ?? '',
     serverName: connection.serverName ?? '',
+    sshHost: connection.sshHost ?? '',
   };
 }
 
@@ -95,7 +98,7 @@ function isAbsolutePath(text: string): boolean {
 
 /** The first thing wrong with this draft, per field, in the page's own words. */
 export function draftIssues(draft: BrowserDraft, takenIds: readonly string[]): BrowserDraftIssues {
-  const issues: { id?: I18nKey; name?: I18nKey; driverPath?: I18nKey; profilePath?: I18nKey; executablePath?: I18nKey; endpoint?: I18nKey; cliPath?: I18nKey } = {};
+  const issues: { id?: I18nKey; name?: I18nKey; driverPath?: I18nKey; profilePath?: I18nKey; executablePath?: I18nKey; endpoint?: I18nKey; cliPath?: I18nKey; sshHost?: I18nKey } = {};
   if (isNewDraft(draft)) {
     const id = draft.id.trim();
     if (id === '') issues.id = 'st.browser.idRequired';
@@ -118,7 +121,9 @@ export function draftIssues(draft: BrowserDraft, takenIds: readonly string[]): B
     issues.endpoint = 'st.browser.endpointRequired';
   } else if (draft.type === 'ego-lite') {
     const cliPath = draft.cliPath.trim();
+    const sshHost = draft.sshHost.trim();
     if (cliPath !== '' && !isAbsolutePath(cliPath)) issues.cliPath = 'st.browser.pathInvalid';
+    if (sshHost.length > 128 || /[\r\n\0]/.test(sshHost)) issues.sshHost = 'st.browser.sshHostInvalid';
     if (draft.profileId.trim().length > 256 || draft.serverName.trim().length > 256) issues.name = issues.name ?? 'st.browser.nameTooLong';
   }
   return issues;
@@ -155,11 +160,13 @@ export function browserConnectionInput(draft: BrowserDraft): BrowserConnectionIn
     const cliPath = draft.cliPath.trim();
     const profileId = draft.profileId.trim();
     const serverName = draft.serverName.trim();
+    const sshHost = draft.sshHost.trim();
     return {
       type: 'ego-lite', name, enabled: draft.enabled,
       ...(cliPath === '' ? {} : { cliPath }),
       ...(profileId === '' ? {} : { profileId }),
       ...(serverName === '' ? {} : { serverName }),
+      ...(sshHost === '' ? {} : { sshHost }),
     };
   }
   if (draft.type === 'kimi-webbridge') {

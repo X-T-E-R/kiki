@@ -136,6 +136,9 @@ function typeChoices(
     { value: 'agent-browser-profile', label: t('st.browser.type.profileLong'), hint: t('st.browser.type.profileHint') },
     { value: 'agent-browser-cdp', label: t('st.browser.type.cdpLong'), hint: t('st.browser.type.cdpHint') },
     { value: 'kimi-webbridge', label: t('st.browser.type.kimi-webbridge'), hint: t('st.browser.type.webbridgeHint') },
+    ...(original === undefined
+      ? [{ value: 'ego-lite' as const, label: t('st.browser.type.egoLiteLong'), hint: t('st.browser.type.egoLiteHint') }]
+      : []),
   ];
 }
 
@@ -175,7 +178,13 @@ function deleteConsequenceKey(type: BrowserConnectionType): I18nKey {
  */
 function locationLabel(t: ReturnType<typeof useI18n>['t'], row: BrowserConnectionRow): string {
   if (row.type === 'codex-extension') return row.browserId ?? t('st.browser.location.unknown');
-  if (row.type === 'ego-lite') return row.cliPath ?? t('st.browser.type.ego-lite');
+  if (row.type === 'ego-lite') {
+    if (row.sshHost !== undefined && row.sshHost !== '') {
+      const hostLabel = t('st.browser.location.sshEgo', { host: row.sshHost });
+      return row.cliPath !== undefined ? `${hostLabel} · ${row.cliPath}` : hostLabel;
+    }
+    return row.cliPath ?? t('st.browser.type.ego-lite');
+  }
   if (row.type === 'agent-browser-profile') return t('st.browser.location.server');
   if (row.type === 'kimi-webbridge' || row.type === 'webbridge-command') return t('st.browser.location.webbridge');
   return endpointHost(row.endpointDisplay) ?? t('st.browser.location.unknown');
@@ -186,7 +195,7 @@ function locationLabel(t: ReturnType<typeof useI18n>['t'], row: BrowserConnectio
  * help line. `aria-invalid` / `aria-describedby` are wired here so an error is
  * announced with the field it is about.
  */
-function DraftField({ id, label, value, onChange, issue, hint, placeholder, mono = false, dataAttr }: {
+function DraftField({ id, label, value, onChange, issue, hint, placeholder, mono = false, dataAttr, list }: {
   readonly id: string;
   readonly label: string;
   readonly value: string;
@@ -196,12 +205,13 @@ function DraftField({ id, label, value, onChange, issue, hint, placeholder, mono
   readonly placeholder?: string;
   readonly mono?: boolean;
   readonly dataAttr: string;
+  readonly list?: string;
 }) {
   const issueId = `${id}-issue`;
   return (
     <div className="space-y-1.5">
       <label className={FORM_LABEL} htmlFor={id}>{label}</label>
-      <input id={id} className={`${INPUT} ${mono ? 'font-mono' : ''} ${issue === null ? '' : 'border-danger'}`}
+      <input id={id} list={list} className={`${INPUT} ${mono ? 'font-mono' : ''} ${issue === null ? '' : 'border-danger'}`}
         value={value} spellCheck={false} autoComplete="off" placeholder={placeholder}
         aria-invalid={issue !== null} aria-describedby={issue === null ? undefined : issueId}
         {...{ [dataAttr]: '' }}
@@ -271,6 +281,9 @@ function BrowserRow({ row, card }: { readonly row: BrowserConnectionRow; readonl
       name={row.name}
       marks={(
         <span className="flex shrink-0 items-center gap-1.5">
+          {row.type === 'ego-lite' && row.sshHost !== undefined && row.sshHost !== '' ? (
+            <span data-browser-ssh-host={row.sshHost}><Tag>{t('st.browser.sshHostTag', { host: row.sshHost })}</Tag></span>
+          ) : null}
           {row.status.currentCall === undefined ? null : <Tag tone="accent">{t('st.browser.currentControl')}</Tag>}
           {authUnknown ? <span data-browser-status-tag="auth_unknown"><Tag tone="warn">{t('st.browser.status.authUnknown')}</Tag></span> : null}
           <BrowserStateMark state={row.enabled ? row.status.state : 'disabled'} />
@@ -378,6 +391,20 @@ export function BrowserConnectionCard({ adding, onAddingChange }: {
     queryFn: () => browserApi(client).setupPresets(),
     staleTime: 5_000,
   });
+  const sshHostsQuery = useQuery({
+    queryKey: ['browser', 'ssh-hosts', scopeId] as const,
+    queryFn: async () => {
+      const sshRest = client.klient.rest?.ssh;
+      if (sshRest === undefined) return [] as readonly { readonly id: string; readonly name: string }[];
+      try {
+        return (await sshRest.list()).hosts.map((host) => ({ id: host.id, name: host.name }));
+      } catch {
+        return [] as readonly { readonly id: string; readonly name: string }[];
+      }
+    },
+    staleTime: 15_000,
+  });
+  const sshHosts = sshHostsQuery.data ?? [];
   const presets = presetsQuery.data?.presets ?? [];
   const codexPending = new Set(presets
     .filter((item) => item.preset === 'codex-browser' && item.reason === 'approval_unproven' && item.browserId !== undefined)
@@ -682,20 +709,36 @@ export function BrowserConnectionCard({ adding, onAddingChange }: {
               <dt className={FORM_LABEL}>{t('st.browser.browserId')}</dt><dd className="break-all font-mono text-ink-soft">{draft.original?.browserId}</dd>
             </dl>
           ) : draft.type === 'ego-lite' ? (
-            <AdvancedDetails summary={t('st.browser.advanced')} data-browser-advanced>
-              <div className="space-y-3">
-                <DraftField id="browser-cli-path" label={t('st.browser.fieldCliPath')} mono dataAttr="data-browser-cli-input"
-                  value={draft.cliPath} issue={issueText('cliPath', draft.cliPath.trim() !== '')}
-                  hint={t('st.browser.fieldCliPathHint')}
-                  onChange={(cliPath) => { setDraft({ ...draft, cliPath }); }} />
-                <DraftField id="browser-profile-id" label={t('st.browser.fieldProfileId')} dataAttr="data-browser-profile-id-input"
-                  value={draft.profileId} issue={null} hint={t('st.browser.fieldProfileIdHint')}
-                  onChange={(profileId) => { setDraft({ ...draft, profileId }); }} />
-                <DraftField id="browser-server-name" label={t('st.browser.fieldServerName')} dataAttr="data-browser-server-name-input"
-                  value={draft.serverName} issue={null} hint={t('st.browser.fieldServerNameHint')}
-                  onChange={(serverName) => { setDraft({ ...draft, serverName }); }} />
-              </div>
-            </AdvancedDetails>
+            <div className="space-y-4">
+              <DraftField id="browser-ssh-host" label={t('st.browser.fieldSshHost')} mono
+                dataAttr="data-browser-ssh-host-input"
+                list={sshHosts.length > 0 ? 'browser-ssh-hosts-list' : undefined}
+                placeholder={t('st.browser.fieldSshHostPlaceholder')}
+                value={draft.sshHost} issue={issueText('sshHost', draft.sshHost.trim() !== '')}
+                hint={t('st.browser.fieldSshHostHint')}
+                onChange={(sshHost) => { setDraft({ ...draft, sshHost }); }} />
+              {sshHosts.length > 0 ? (
+                <datalist id="browser-ssh-hosts-list">
+                  {sshHosts.map((host) => (
+                    <option key={host.id} value={host.id}>{host.name}</option>
+                  ))}
+                </datalist>
+              ) : null}
+              <AdvancedDetails summary={t('st.browser.advanced')} data-browser-advanced>
+                <div className="space-y-3">
+                  <DraftField id="browser-cli-path" label={t('st.browser.fieldCliPath')} mono dataAttr="data-browser-cli-input"
+                    value={draft.cliPath} issue={issueText('cliPath', draft.cliPath.trim() !== '')}
+                    hint={t('st.browser.fieldCliPathHint')}
+                    onChange={(cliPath) => { setDraft({ ...draft, cliPath }); }} />
+                  <DraftField id="browser-profile-id" label={t('st.browser.fieldProfileId')} dataAttr="data-browser-profile-id-input"
+                    value={draft.profileId} issue={null} hint={t('st.browser.fieldProfileIdHint')}
+                    onChange={(profileId) => { setDraft({ ...draft, profileId }); }} />
+                  <DraftField id="browser-server-name" label={t('st.browser.fieldServerName')} dataAttr="data-browser-server-name-input"
+                    value={draft.serverName} issue={null} hint={t('st.browser.fieldServerNameHint')}
+                    onChange={(serverName) => { setDraft({ ...draft, serverName }); }} />
+                </div>
+              </AdvancedDetails>
+            </div>
           ) : draft.type === 'agent-browser-profile' ? (
             <div className="space-y-4">
               <div className="space-y-1" data-browser-headed>

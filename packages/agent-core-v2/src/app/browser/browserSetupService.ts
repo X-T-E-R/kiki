@@ -597,6 +597,7 @@ export class BrowserSetupService extends Disposable implements IBrowserSetupServ
         cliPath: found,
         ...(saved?.profileId !== undefined && saved.profileId !== '' ? { profileId: saved.profileId } : {}),
         ...(saved?.serverName !== undefined && saved.serverName !== '' ? { serverName: saved.serverName } : {}),
+        ...(saved?.sshHost !== undefined && saved.sshHost !== '' ? { sshHost: saved.sshHost } : {}),
       });
     }
     if (probed.kind === 'ready' && found !== undefined) {

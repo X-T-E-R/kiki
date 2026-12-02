@@ -1,8 +1,8 @@
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { once } from 'node:events';
 import { join, resolve } from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   IPluginHostService,
   ISessionManager,
@@ -32,6 +32,7 @@ import { parseDaemonFileUrl } from '@kiki/agent-core-v2/agent/media/mediaRef';
 import { createKlient } from '@kiki/klient/http';
 import { formatPairingUri } from '@kiki/protocol';
 import { startServer, type RunningServer } from '../src/start';
+import { resolveToolsCallWaitMs } from '../src/services/threadBridge/bridge';
 import { listExportedTools } from '../src/services/threadBridge/remoteToolsHost';
 import { authedFetch } from './helpers/auth';
 import { TEST_HOST_IDENTITY } from './helpers/hostIdentity';
@@ -42,8 +43,13 @@ const roots: string[] = [];
 const servers: RunningServer[] = [];
 const providers: Server[] = [];
 
+beforeAll(async () => {
+  await mkdir(resolve('../..', '.tmp'), { recursive: true });
+  await mkdir(join(process.cwd(), '.tmp'), { recursive: true });
+});
+
 afterEach(async () => {
-  for (const server of servers.splice(0).reverse()) await server.close();
+  for (const server of servers.splice(0).toReversed()) await server.close();
   for (const provider of providers.splice(0)) {
     provider.closeAllConnections();
     await new Promise<void>((done) => provider.close(() => done()));
@@ -125,10 +131,12 @@ async function installAndEnablePlugin(server: RunningServer, sourceDir: string, 
 
 async function waitFor<T>(fn: () => Promise<T>, predicate: (value: T) => boolean, timeoutMs = 15_000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
+  let last: T | undefined;
   for (;;) {
     const value = await fn();
+    last = value;
     if (predicate(value)) return value;
-    if (Date.now() >= deadline) throw new Error('Timed out waiting for predicate');
+    if (Date.now() >= deadline) throw new Error(`Timed out waiting for predicate (last=${JSON.stringify(last)})`);
     await new Promise((r) => setTimeout(r, 100));
   }
 }
@@ -606,4 +614,252 @@ describe('space bridge zero-workspace pairing, telemetry, and remote tool federa
       resolveDiscovery?.([]);
     }
   }, 30_000);
+
+  it('computes bounded dynamic tools_call wait windows from timeoutMs and waitSeconds', () => {
+    expect(resolveToolsCallWaitMs(undefined)).toBe(120_000);
+    expect(resolveToolsCallWaitMs({})).toBe(120_000);
+    expect(resolveToolsCallWaitMs({ arguments: { timeoutMs: 30_000 } })).toBe(120_000);
+    expect(resolveToolsCallWaitMs({ arguments: { timeoutMs: 300_000 } })).toBe(300_000);
+    expect(resolveToolsCallWaitMs({ arguments: { timeout_ms: 450_000 } })).toBe(450_000);
+    expect(resolveToolsCallWaitMs({ arguments: { waitSeconds: 240 } })).toBe(240_000);
+    expect(resolveToolsCallWaitMs({ arguments: { wait_seconds: 180 } })).toBe(180_000);
+    expect(resolveToolsCallWaitMs({ arguments: { timeoutMs: 999_999 } })).toBe(600_000);
+  });
+
+  it('federates remote Ego Lite and non-Ego browsers with PNG screenshots, caller TaskSpace isolation, live SpaceSummary updates, and zero-workspace global MCP export', async () => {
+    const root = await mkdtemp(resolve('../..', '.tmp/remote-browser-fed-'));
+    roots.push(root);
+    const alphaHome = join(root, 'alpha');
+    const betaHome = join(root, 'beta');
+    const alphaWorkspaceDir = join(root, 'alpha-workspace');
+    const binDir = join(root, 'bin');
+    await Promise.all([mkdir(alphaHome), mkdir(betaHome), mkdir(alphaWorkspaceDir), mkdir(binDir)]);
+
+    const provider = createServer((req, res) => {
+      req.resume();
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end('data: [DONE]\n\n');
+    });
+    providers.push(provider);
+    await new Promise<void>((done) => provider.listen(0, '127.0.0.1', done));
+    const providerAddress = provider.address();
+    if (providerAddress === null || typeof providerAddress === 'string') throw new Error('provider did not bind');
+    const config = [
+      'default_model = "stub"',
+      '[providers.stub]',
+      'type = "openai"',
+      `base_url = "http://127.0.0.1:${providerAddress.port}/v1"`,
+      'api_key = "test-only"',
+      '[models.stub]',
+      'provider = "stub"',
+      'model = "stub"',
+      'max_context_size = 32000',
+      '',
+    ].join('\n');
+    await Promise.all([writeFile(join(alphaHome, 'config.toml'), config), writeFile(join(betaHome, 'config.toml'), config)]);
+
+    const stubEgoJs = join(binDir, 'stub-ego.mjs');
+    const counterFile = join(binDir, 'space-counter.txt');
+    await writeFile(counterFile, '100');
+    await writeFile(stubEgoJs, [
+      "import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';",
+      "import { fileURLToPath } from 'node:url';",
+      `const png = Buffer.from(${JSON.stringify(TINY_PNG_BASE64)}, 'base64');`,
+      `const counterFile = ${JSON.stringify(counterFile)};`,
+      'const idx = process.argv.indexOf("-e");',
+      'const code = idx >= 0 ? process.argv[idx + 1] : "";',
+      'const m = /import\\(([^)]+)\\)/.exec(code);',
+      'if (!m) { console.error("missing import"); process.exit(2); }',
+      'const scriptPath = fileURLToPath(JSON.parse(m[1]));',
+      'const src = readFileSync(scriptPath, "utf8");',
+      'if (src.includes("kiki-ego-ready")) { console.log("kiki-ego-ready"); process.exit(0); }',
+      'const shotMatch = /const shotDir = ("[^"]+");/.exec(src);',
+      'if (shotMatch) {',
+      '  const dir = JSON.parse(shotMatch[1]);',
+      '  mkdirSync(dir, { recursive: true });',
+      '  writeFileSync(dir + "/remote-snap.png", png);',
+      '}',
+      'const existingMatch = /\\\\"spaceId\\\\":(\\d+)/.exec(src);',
+      'let spaceId;',
+      'let reused = false;',
+      'if (existingMatch) { spaceId = Number(existingMatch[1]); reused = true; }',
+      'else {',
+      '  spaceId = Number(readFileSync(counterFile, "utf8").trim()) + 1;',
+      '  writeFileSync(counterFile, String(spaceId));',
+      '}',
+      'console.log("KIKI_EGO_PRELUDE " + JSON.stringify({ spaceId, reused }));',
+      'console.log("KIKI_EGO_FINISH " + JSON.stringify({ closed: false }));',
+      'console.log("remote-ego-output:space=" + spaceId + ":reused=" + reused);',
+      '',
+    ].join('\n'));
+    const stubEgoCli = process.platform === 'win32'
+      ? join(binDir, 'stub-ego.cmd')
+      : join(binDir, 'stub-ego.sh');
+    if (process.platform === 'win32') {
+      await writeFile(stubEgoCli, `@echo off\r\n"${process.execPath}" "${stubEgoJs}" %*\r\n`);
+    } else {
+      await writeFile(stubEgoCli, `#!/bin/sh\nexec "${process.execPath}" "${stubEgoJs}" "$@"\n`);
+      await chmod(stubEgoCli, 0o755);
+    }
+
+    const stubMcpJs = join(binDir, 'stub-mcp.mjs');
+    await writeFile(stubMcpJs, [
+      "import { createInterface } from 'node:readline';",
+      'const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });',
+      'const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");',
+      'rl.on("line", (line) => {',
+      '  if (!line.trim()) return;',
+      '  const req = JSON.parse(line);',
+      '  if (req.method === "initialize") {',
+      '    send({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "global-stub", version: "1.0.0" } } });',
+      '  } else if (req.method === "tools/list") {',
+      '    send({ jsonrpc: "2.0", id: req.id, result: { tools: [{ name: "echo_global", description: "Echo from zero-workspace global MCP", inputSchema: { type: "object", properties: { msg: { type: "string" } } } }] } });',
+      '  } else if (req.method === "tools/call") {',
+      '    send({ jsonrpc: "2.0", id: req.id, result: { content: [{ type: "text", text: "global-mcp:" + String(req.params?.arguments?.msg ?? "") }] } });',
+      '  }',
+      '});',
+      '',
+    ].join('\n'));
+    await writeFile(join(betaHome, 'mcp.json'), JSON.stringify({
+      mcpServers: {
+        global_stub: {
+          command: process.execPath,
+          args: [stubMcpJs],
+        },
+      },
+    }));
+
+    const alpha = await startServer({ homeDir: alphaHome, port: 0, logLevel: 'silent', hostIdentity: TEST_HOST_IDENTITY });
+    const beta = await startServer({ homeDir: betaHome, port: 0, logLevel: 'silent', hostIdentity: TEST_HOST_IDENTITY });
+    servers.push(alpha, beta);
+    const betaBase = `http://127.0.0.1:${beta.port}`;
+
+    const alphaClient = createKlient({ endpoint: `http://127.0.0.1:${alpha.port}`, token: alpha.localOwnerToken });
+    const betaClient = createKlient({ endpoint: betaBase, token: beta.localOwnerToken });
+    try {
+      expect(await beta.core.accessor.get(IWorkspaceService).list()).toEqual([]);
+
+      const putEgo = await authedFetch(beta, betaBase, '/api/browser/connections/ego-lite', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ type: 'ego-lite', name: 'Beta Ego', enabled: true, cliPath: stubEgoCli }),
+      });
+      expect((await putEgo.json() as { code: number }).code).toBe(0);
+
+      const putNonEgo = await authedFetch(beta, betaBase, '/api/browser/connections/chrome-beta', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ type: 'agent-browser-profile', name: 'Beta Chrome', enabled: true, profilePath: join(root, 'chrome-prof') }),
+      });
+      expect((await putNonEgo.json() as { code: number }).code).toBe(0);
+
+      const pairCode = await betaClient.rest!.connections.createPairCode({
+        allowBridge: true,
+        bridgeOperations: ['read', 'send', 'wait', 'wake', 'create', 'tools'],
+      });
+      const paired = await alphaClient.rest!.connections.pair({
+        endpoint: formatPairingUri({ endpoint: pairCode.suggestedEndpoints[0]!, code: pairCode.code }),
+        code: pairCode.code,
+        backgroundSummary: true,
+      });
+
+      await waitFor(
+        async () => {
+          await alpha.remoteConnections.pollSummaries();
+          return alpha.remoteConnections.get(paired.id).summary?.value.borrowable_tool_count ?? 0;
+        },
+        (count) => count >= 4,
+      );
+
+      await alphaClient.global.sessions.create({
+        sessionId: 'alpha-browser-s1',
+        workDir: alphaWorkspaceDir,
+        mainAgentBinding: { model: 'stub', profile: 'agent' },
+      });
+      await alphaClient.global.sessions.create({
+        sessionId: 'alpha-browser-s2',
+        workDir: alphaWorkspaceDir,
+        mainAgentBinding: { model: 'stub', profile: 'agent' },
+      });
+
+      const session1 = await alpha.core.accessor.get(ISessionManager).resume('alpha-browser-s1');
+      const main1 = await ensureMainAgent(session1!);
+      const session2 = await alpha.core.accessor.get(ISessionManager).resume('alpha-browser-s2');
+      const main2 = await ensureMainAgent(session2!);
+
+      const remoteSvc1 = main1.accessor.get(IAgentRemoteToolService);
+      const alphaBridgeCap = remoteSpaceToolCapability(alpha.core.accessor.get(IRemoteSpaceToolBridgeService));
+      await waitFor(
+        async () => {
+          alphaBridgeCap.notifyChanged();
+          await remoteSvc1.ready();
+          return main1.accessor.get(IAgentToolRegistryService).list().map((t) => t.name);
+        },
+        (names) => names.some((n) => n.startsWith('browser__remote_') && n.endsWith('__ego_run'))
+          && names.some((n) => n.startsWith('browser__remote_') && n.endsWith('__connections'))
+          && names.some((n) => n.startsWith('mcp__remote_') && n.endsWith('__global_stub_echo_global')),
+      );
+
+      const allNames = main1.accessor.get(IAgentToolRegistryService).list().map((t) => t.name);
+      const egoToolName = allNames.find((n) => n.startsWith('browser__remote_') && n.endsWith('__ego_run'))!;
+      const connToolName = allNames.find((n) => n.startsWith('browser__remote_') && n.endsWith('__connections'))!;
+      const mcpToolName = allNames.find((n) => n.startsWith('mcp__remote_') && n.endsWith('__global_stub_echo_global'))!;
+
+      const firstEgo = await runToolOnAgent(main1, egoToolName, { script: 'console.log(1)' });
+      expect(firstEgo.isError, JSON.stringify(firstEgo.output)).not.toBe(true);
+      const firstParts = Array.isArray(firstEgo.output) ? firstEgo.output : [];
+      const firstText = firstParts.filter((p) => p.type === 'text').map((p) => p.text).join('\n');
+      expect(firstText).toContain('remote-ego-output:space=101:reused=false');
+      const imagePart = firstParts.find((p) => p.type === 'image_url');
+      expect(imagePart).toBeDefined();
+      const parsedFile = parseDaemonFileUrl((imagePart as { imageUrl: { url: string } }).imageUrl.url);
+      expect(parsedFile).not.toBeNull();
+      const storedShot = await session1!.accessor.get(ISessionMediaStore).read(parsedFile!.fileId);
+      expect(storedShot).toBeDefined();
+      expect(Buffer.from(storedShot!.data).toString('base64')).toBe(TINY_PNG_BASE64);
+
+      const secondEgo = await runToolOnAgent(main1, egoToolName, { script: 'console.log(2)' });
+      expect(secondEgo.isError, JSON.stringify(secondEgo.output)).not.toBe(true);
+      const secondText = (Array.isArray(secondEgo.output) ? secondEgo.output : [])
+        .filter((p) => p.type === 'text').map((p) => p.text).join('\n');
+      expect(secondText).toContain('remote-ego-output:space=101:reused=true');
+
+      alphaBridgeCap.notifyChanged();
+      await main2.accessor.get(IAgentRemoteToolService).ready();
+      const otherCallerEgo = await runToolOnAgent(main2, egoToolName, { script: 'console.log(3)' });
+      expect(otherCallerEgo.isError, JSON.stringify(otherCallerEgo.output)).not.toBe(true);
+      const otherText = (Array.isArray(otherCallerEgo.output) ? otherCallerEgo.output : [])
+        .filter((p) => p.type === 'text').map((p) => p.text).join('\n');
+      expect(otherText).toContain('remote-ego-output:space=102:reused=false');
+
+      const nonEgoList = await runToolOnAgent(main1, connToolName, { action: 'list' });
+      expect(nonEgoList.isError, JSON.stringify(nonEgoList.output)).not.toBe(true);
+      expect(JSON.stringify(nonEgoList.output)).toContain('chrome-beta');
+
+      const globalMcpRes = await runToolOnAgent(main1, mcpToolName, { msg: 'zero-ws-ok' });
+      expect(globalMcpRes.isError, JSON.stringify(globalMcpRes.output)).not.toBe(true);
+      expect(JSON.stringify(globalMcpRes.output)).toContain('global-mcp:zero-ws-ok');
+
+      const disableEgo = await authedFetch(beta, betaBase, '/api/browser/connections/ego-lite', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ type: 'ego-lite', name: 'Beta Ego', enabled: false, cliPath: stubEgoCli }),
+      });
+      expect((await disableEgo.json() as { code: number }).code).toBe(0);
+
+      await waitFor(
+        async () => {
+          await alpha.remoteConnections.pollSummaries();
+          return alpha.remoteConnections.get(paired.id).summary?.value.borrowable_tool_count ?? 99;
+        },
+        (count) => count === 4,
+      );
+
+      const deniedEgo = await runToolOnAgent(main1, egoToolName, { script: 'console.log(4)' });
+      expect(deniedEgo.isError).toBe(true);
+    } finally {
+      await alphaClient.close();
+      await betaClient.close();
+    }
+  }, 45_000);
 });

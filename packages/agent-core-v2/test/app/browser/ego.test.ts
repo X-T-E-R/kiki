@@ -11,8 +11,11 @@ import { IBrowserConnectionStore } from '#/app/browser/browserConnectionStore';
 import { IBrowserControlService } from '#/app/browser/browser';
 import { BrowserControlService } from '#/app/browser/browserControlService';
 import { IBrowserBackendFactory } from '#/app/browser/browserBackend';
-import { browserConnectionRecord, type BrowserResolvedConnection } from '#/app/browser/browserConfig';
+import { BrowserConnectionInputSchema, BrowserStoredConnectionSchema, browserConnectionRecord, type BrowserResolvedConnection } from '#/app/browser/browserConfig';
 import { BrowserError } from '#/app/browser/errors';
+import { ISshHostService } from '#/app/ssh/sshService';
+import { KaosFileNotFoundError, type SSHKaos } from '@kiki/kaos/ssh';
+import { egoFileUrl } from '#/app/browser/ego/remoteSsh';
 import type { BrowserRequestContext } from '#/app/browser/codexBrowser';
 import { IHostFileSystem } from '#/os/interface/hostFileSystem';
 import { HostFsError } from '#/os/interface/hostFsErrors';
@@ -2031,5 +2034,447 @@ describe('Ego Lite concurrent multi-session execution', () => {
       probe.mockRestore();
       await ix.dispose();
     }
+  });
+});
+
+function createFakeSshKaos(options: {
+  readonly osKind: 'macOS' | 'Windows';
+  readonly homeDir: string;
+  readonly files?: Record<string, Buffer | string>;
+  readonly symlinks?: Record<string, string>;
+  readonly onExec: (
+    argv: readonly string[],
+    remoteFiles: Map<string, Buffer>,
+    remoteDirs: Set<string>,
+  ) => { readonly code?: number; readonly stdout?: string; readonly stderr?: string; readonly hang?: boolean };
+}) {
+  const remoteFiles = new Map<string, Buffer>();
+  const remoteDirs = new Set<string>([options.homeDir.replaceAll('\\', '/')]);
+  const addParents = (target: string): void => {
+    const norm = target.replaceAll('\\', '/').replace(/\/+$/, '');
+    const parts = norm.split('/');
+    for (let i = 1; i < parts.length; i += 1) {
+      const dir = parts.slice(0, i).join('/') || '/';
+      remoteDirs.add(dir);
+    }
+  };
+  for (const [path, data] of Object.entries(options.files ?? {})) {
+    const norm = path.replaceAll('\\', '/');
+    remoteFiles.set(norm, typeof data === 'string' ? Buffer.from(data, 'utf8') : data);
+    addParents(norm);
+  }
+  const symlinks = new Map(Object.entries(options.symlinks ?? {}).map(([k, v]) => [k.replaceAll('\\', '/'), v.replaceAll('\\', '/')]));
+  const normPath = (p: string): string => p.replaceAll('\\', '/').replace(/\/+$/, '') || '/';
+  const osEnv = options.osKind === 'Windows'
+    ? { osKind: 'Windows', osArch: 'AMD64', osVersion: '10.0', shellName: 'powershell', shellPath: 'C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe', pathClass: 'win32' as const, homeDir: options.homeDir }
+    : { osKind: 'macOS', osArch: 'arm64', osVersion: '24.0', shellName: 'sh', shellPath: '/bin/sh', pathClass: 'posix' as const, homeDir: options.homeDir };
+  const execCalls: string[][] = [];
+  const kills: ReturnType<typeof vi.fn>[] = [];
+  const ssh = {
+    osEnv,
+    probeEnvironment: async () => osEnv,
+    gethome: () => options.homeDir,
+    getcwd: () => options.homeDir,
+    withCwd: () => ssh,
+    stat: async (p: string) => {
+      const key = normPath(p);
+      const file = remoteFiles.get(key);
+      if (file !== undefined) {
+        return { stMode: 0o100644, stSize: file.byteLength, stMtime: 1, stIno: 1, stUid: 0 };
+      }
+      if (remoteDirs.has(key)) {
+        return { stMode: 0o040755, stSize: 0, stMtime: 1, stIno: 2, stUid: 0 };
+      }
+      throw new KaosFileNotFoundError(`missing ${key}`);
+    },
+    realpath: async (p: string) => {
+      const key = normPath(p);
+      return symlinks.get(key) ?? key;
+    },
+    readdir: async (p: string) => {
+      const base = normPath(p);
+      if (!remoteDirs.has(base)) throw new KaosFileNotFoundError(`missing dir ${base}`);
+      const prefix = base === '/' ? '/' : `${base}/`;
+      const entries = new Map<string, number>();
+      for (const fileKey of remoteFiles.keys()) {
+        if (!fileKey.startsWith(prefix)) continue;
+        const rest = fileKey.slice(prefix.length);
+        const slash = rest.indexOf('/');
+        if (slash === -1) entries.set(rest, 0o100644);
+        else entries.set(rest.slice(0, slash), 0o040755);
+      }
+      for (const dirKey of remoteDirs) {
+        if (!dirKey.startsWith(prefix)) continue;
+        const rest = dirKey.slice(prefix.length);
+        if (rest === '') continue;
+        const slash = rest.indexOf('/');
+        entries.set(slash === -1 ? rest : rest.slice(0, slash), 0o040755);
+      }
+      return [...entries.entries()].map(([name, mode]) => ({ name, mode }));
+    },
+    mkdir: async (p: string) => {
+      const key = normPath(p);
+      addParents(`${key}/_`);
+      remoteDirs.add(key);
+    },
+    writeText: async (p: string, data: string) => {
+      const key = normPath(p);
+      addParents(key);
+      remoteFiles.set(key, Buffer.from(data, 'utf8'));
+    },
+    writeBytes: async (p: string, data: Buffer) => {
+      const key = normPath(p);
+      addParents(key);
+      remoteFiles.set(key, Buffer.from(data));
+    },
+    readBytes: async (p: string) => {
+      const key = normPath(p);
+      const data = remoteFiles.get(key);
+      if (data === undefined) throw new KaosFileNotFoundError(`missing ${key}`);
+      return data;
+    },
+    remove: async (p: string) => {
+      const key = normPath(p);
+      if (remoteFiles.delete(key)) return;
+      if (remoteDirs.has(key)) {
+        const prefix = `${key}/`;
+        const hasChild = [...remoteFiles.keys()].some((k) => k.startsWith(prefix))
+          || [...remoteDirs].some((d) => d !== key && d.startsWith(prefix));
+        if (hasChild) throw new Error(`ENOTEMPTY: ${key}`);
+        remoteDirs.delete(key);
+        return;
+      }
+      throw new KaosFileNotFoundError(`missing ${key}`);
+    },
+    execWithEnv: async (argv: readonly string[]) => {
+      execCalls.push([...argv]);
+      const plan = options.onExec(argv, remoteFiles, remoteDirs);
+      let resolveWait!: (code: number) => void;
+      const kill = vi.fn(async () => { resolveWait?.(1); });
+      kills.push(kill);
+      const wait = plan.hang === true
+        ? new Promise<number>((resolve) => { resolveWait = resolve; })
+        : Promise.resolve(plan.code ?? 0);
+      return {
+        pid: 42,
+        exitCode: null,
+        stdin: Readable.from([]),
+        stdout: Readable.from([plan.stdout ?? '']),
+        stderr: Readable.from([plan.stderr ?? '']),
+        wait: () => wait,
+        kill,
+        dispose: async () => undefined,
+      };
+    },
+  };
+  return { ssh: ssh as unknown as SSHKaos, remoteFiles, remoteDirs, execCalls, kills };
+}
+
+describe('Remote SSH Ego Lite (Topology 1)', () => {
+  it('validates sshHost and cross-OS cliPath in browserConfig schemas', () => {
+    expect(BrowserConnectionInputSchema.parse({
+      type: 'ego-lite',
+      name: 'MacBook Ego',
+      sshHost: 'macbook-air',
+      cliPath: '/Applications/ego lite.app/Contents/MacOS/ego-browser',
+    })).toMatchObject({
+      type: 'ego-lite',
+      sshHost: 'macbook-air',
+      cliPath: '/Applications/ego lite.app/Contents/MacOS/ego-browser',
+    });
+    expect(BrowserStoredConnectionSchema.parse({
+      type: 'ego-lite',
+      name: 'Win Ego',
+      sshHost: 'win-box',
+      cliPath: 'C:\\Users\\demo\\AppData\\Local\\Citro Labs\\ego lite\\ego-browser.exe',
+    })).toMatchObject({ sshHost: 'win-box' });
+    expect(BrowserConnectionInputSchema.safeParse({ type: 'ego-lite', name: 'Bad', sshHost: 'bad\nhost' }).success).toBe(false);
+    expect(BrowserConnectionInputSchema.safeParse({ type: 'ego-lite', name: 'Bad', sshHost: 'x'.repeat(129) }).success).toBe(false);
+    expect(BrowserConnectionInputSchema.safeParse({ type: 'ego-lite', name: 'Bad', cliPath: 'relative/ego-browser' }).success).toBe(false);
+    expect(browserConnectionRecord({
+      id: 'ego-mac',
+      type: 'ego-lite',
+      name: 'MacBook Ego',
+      enabled: true,
+      sshHost: 'macbook-air',
+    })).toMatchObject({ id: 'ego-mac', sshHost: 'macbook-air' });
+  });
+
+  it('builds cross-OS file:// URLs with proper URI encoding regardless of local host OS', () => {
+    expect(egoFileUrl('/Users/alice/my scripts/a#1.mjs', 'darwin')).toBe('file:///Users/alice/my%20scripts/a%231.mjs');
+    expect(egoFileUrl('C:\\Users\\alice\\dir#2\\run.mjs', 'win32')).toBe('file:///C:/Users/alice/dir%232/run.mjs');
+    expect(egoFileUrl('C:/Users/alice/.kiki/tmp/remote-ego/r1/scripts/x.mjs', 'win32')).toBe('file:///C:/Users/alice/.kiki/tmp/remote-ego/r1/scripts/x.mjs');
+    expect(egoFileUrl('\\\\filesrv\\share\\run script.mjs', 'win32')).toBe('file://filesrv/share/run%20script.mjs');
+  });
+
+  it('runs remote POSIX (macOS) Ego Lite over SSH: discovers CLI with symlink dedup, copies PNG shots locally, reuses local lease, cleans up remote temp dir, and cleans up agent space', async () => {
+    const macCli = '/Applications/ego lite.app/Contents/MacOS/ego-browser';
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+    const writtenScripts: string[] = [];
+    const fakeMac = createFakeSshKaos({
+      osKind: 'macOS',
+      homeDir: '/Users/alice',
+      files: {
+        [macCli]: 'binary',
+        '/usr/local/bin/ego-browser': 'symlink',
+      },
+      symlinks: {
+        '/usr/local/bin/ego-browser': macCli,
+      },
+      onExec: (argv, remoteFiles, remoteDirs) => {
+        if (argv[0] === 'sh') {
+          return { code: 0, stdout: '/usr/local/bin/ego-browser\n' };
+        }
+        const evalArg = argv[argv.indexOf('-e') + 1] ?? '';
+        const match = /await import\("file:\/\/(\/[^"]+)"\)/.exec(evalArg);
+        expect(match).not.toBeNull();
+        const remoteScriptPath = decodeURIComponent(match![1]!);
+        const source = remoteFiles.get(remoteScriptPath)?.toString('utf8') ?? '';
+        writtenScripts.push(source);
+        if (source.includes('kiki-ego-ready')) {
+          return { code: 0, stdout: 'kiki-ego-ready\n' };
+        }
+        if (source.includes('__kikiSpaces')) {
+          return { code: 0, stdout: 'KIKI_EGO_OWNED {"spaceIds":[]}\nKIKI_EGO_FINISH {"closed":true}\n' };
+        }
+        const shotDirMatch = /const shotDir = ("[^"]+");/.exec(source);
+        if (shotDirMatch !== null) {
+          const remoteShotDir = JSON.parse(shotDirMatch[1]!) as string;
+          remoteDirs.add(remoteShotDir);
+          remoteFiles.set(`${remoteShotDir}/mac-shot.png`, pngBytes);
+        }
+        return { code: 0, stdout: `${marked('77', false, 'mac-ok\n')}` };
+      },
+    });
+
+    const localFiles = new Map<string, Uint8Array>();
+    const localFs = {
+      readText: async (p: string) => {
+        const data = localFiles.get(p);
+        if (data === undefined) throw new HostFsError('os.fs.not_found', `missing ${p}`);
+        return Buffer.from(data).toString('utf8');
+      },
+      writeText: async (p: string, data: string) => { localFiles.set(p, Buffer.from(data, 'utf8')); },
+      replaceText: async (p: string, data: string) => { localFiles.set(p, Buffer.from(data, 'utf8')); },
+      readBytes: async (p: string) => {
+        const data = localFiles.get(p);
+        if (data === undefined) throw new HostFsError('os.fs.not_found', `missing ${p}`);
+        return data;
+      },
+      writeBytes: async (p: string, data: Uint8Array) => { localFiles.set(p, Buffer.from(data)); },
+      stat: async (p: string) => ({ isFile: localFiles.has(p), isDirectory: false, size: localFiles.get(p)?.byteLength ?? 0 }),
+      readdir: async () => [],
+      mkdir: async () => undefined,
+      remove: async (p: string) => { localFiles.delete(p); },
+    } as unknown as IHostFileSystem;
+
+    const remoteConn: BrowserResolvedConnection = {
+      id: 'ego-mac',
+      type: 'ego-lite',
+      name: 'MacBook Ego',
+      enabled: true,
+      sshHost: 'macbook-air',
+    };
+    const ix = new TestInstantiationService();
+    ix.stub(IBrowserConnectionStore, {
+      list: async () => ({ connections: [browserConnectionRecord(remoteConn)] }),
+      resolve: async () => remoteConn,
+    });
+    ix.stub(IBrowserBackendFactory, { open: vi.fn() });
+    ix.stub(IFlagService, { enabled: () => true });
+    ix.stub(IHostProcessService, { spawn: vi.fn() });
+    ix.stub(IHostFileSystem, localFs);
+    const sshConnect = vi.fn(async (id: string) => {
+      expect(id).toBe('macbook-air');
+      return fakeMac.ssh;
+    });
+    ix.stub(ISshHostService, { connect: sshConnect } as unknown as ISshHostService);
+    const control = ix.createInstance(BrowserControlService);
+    const ctx: BrowserRequestContext = {
+      caller: { sessionId: 's-mac', agentId: 'sub-1' },
+      sessionDir: 'C:/local-sessions/s-mac',
+      turnId: 1,
+      toolCallId: 'tc-1',
+      elicit: async () => ({ action: 'decline' }),
+    };
+
+    try {
+      expect(await control.status('ego-mac')).toMatchObject({ executionHost: 'ssh:macbook-air', state: 'idle' });
+      const connected = await control.connect('ego-mac');
+      expect(connected).toMatchObject({ state: 'ready', executionHost: 'ssh:macbook-air' });
+
+      const first = await control.invoke({
+        browser: 'ego-mac',
+        tool: 'browser__ego_run',
+        args: { script: 'console.log(await task.name)' },
+        caller: ctx.caller,
+        requestContext: ctx,
+      });
+      expect(first.executionHost).toBe('ssh:macbook-air');
+      expect(first.runtimeSession).toBe('77');
+      const shots = (first.result.structuredContent as { response: { data: { shots: string[] } } }).response.data.shots;
+      expect(shots).toHaveLength(1);
+      expect(shots[0]).toContain('mac-shot.png');
+      expect(Buffer.from(localFiles.get(shots[0]!)!)).toEqual(pngBytes);
+
+      const spaceFileText = Buffer.from(localFiles.get(join(ctx.sessionDir!, 'browser-ego-spaces.json'))!).toString('utf8');
+      expect(JSON.parse(spaceFileText)['sub-1']).toMatchObject({ connectionId: 'ego-mac', spaceId: '77' });
+
+      await control.invoke({
+        browser: 'ego-mac',
+        tool: 'browser__ego_run',
+        args: { script: 'console.log(await task.name)' },
+        caller: ctx.caller,
+        requestContext: ctx,
+      });
+      expect(writtenScripts.at(-1)).toContain('\\"spaceId\\":77');
+
+      const leftoverRemote = [...fakeMac.remoteFiles.keys()].filter((p) => p.includes('.kiki/tmp/remote-ego'));
+      expect(leftoverRemote).toEqual([]);
+
+      await control.releaseAgent(ctx.caller, ctx.sessionDir);
+      const afterCleanup = Buffer.from(localFiles.get(join(ctx.sessionDir!, 'browser-ego-spaces.json'))!).toString('utf8');
+      expect(JSON.parse(afterCleanup)['sub-1']).toBeUndefined();
+    } finally {
+      await ix.dispose();
+    }
+  });
+
+  it('runs remote Windows Ego Lite over SSH: discovers CLI, uses file:///C:/ URL, copies shots, and aborts cleanly with remote cleanup', async () => {
+    const winCli = 'C:/Users/alice/.local/share/ego/active_version_dir/ego-browser.exe';
+    const jpgBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 5, 6, 7]);
+    let hangNext = false;
+    const fakeWin = createFakeSshKaos({
+      osKind: 'Windows',
+      homeDir: 'C:/Users/alice',
+      files: { [winCli]: 'exe' },
+      onExec: (argv, remoteFiles, remoteDirs) => {
+        if (argv[0] === 'where') {
+          return { code: 0, stdout: `${winCli}\r\n` };
+        }
+        if (argv[0]?.toLowerCase().endsWith('reg.exe')) {
+          return { code: 1, stdout: '' };
+        }
+        if (hangNext) {
+          return { hang: true };
+        }
+        const evalArg = argv[argv.indexOf('-e') + 1] ?? '';
+        const match = /await import\("file:\/\/\/([A-Za-z]:\/[^"]+)"\)/.exec(evalArg);
+        expect(match).not.toBeNull();
+        const remoteScriptPath = decodeURIComponent(match![1]!);
+        const source = remoteFiles.get(remoteScriptPath)?.toString('utf8') ?? '';
+        if (source.includes('kiki-ego-ready')) return { code: 0, stdout: 'kiki-ego-ready\r\n' };
+        const shotDirMatch = /const shotDir = ("[^"]+");/.exec(source);
+        if (shotDirMatch !== null) {
+          const remoteShotDir = JSON.parse(shotDirMatch[1]!) as string;
+          remoteDirs.add(remoteShotDir);
+          remoteFiles.set(`${remoteShotDir}/win.jpg`, jpgBytes);
+        }
+        return { code: 0, stdout: marked('88', false, 'win-ok\n') };
+      },
+    });
+
+    const localFiles = new Map<string, Uint8Array>();
+    const localFs = {
+      readText: async (p: string) => {
+        const data = localFiles.get(p);
+        if (data === undefined) throw new HostFsError('os.fs.not_found', `missing ${p}`);
+        return Buffer.from(data).toString('utf8');
+      },
+      writeText: async (p: string, data: string) => { localFiles.set(p, Buffer.from(data, 'utf8')); },
+      replaceText: async (p: string, data: string) => { localFiles.set(p, Buffer.from(data, 'utf8')); },
+      readBytes: async (p: string) => {
+        const data = localFiles.get(p);
+        if (data === undefined) throw new HostFsError('os.fs.not_found', `missing ${p}`);
+        return data;
+      },
+      writeBytes: async (p: string, data: Uint8Array) => { localFiles.set(p, Buffer.from(data)); },
+      stat: async (p: string) => ({ isFile: localFiles.has(p), isDirectory: false, size: localFiles.get(p)?.byteLength ?? 0 }),
+      readdir: async () => [],
+      mkdir: async () => undefined,
+      remove: async (p: string) => { localFiles.delete(p); },
+    } as unknown as IHostFileSystem;
+
+    const remoteConn: BrowserResolvedConnection = {
+      id: 'ego-win',
+      type: 'ego-lite',
+      name: 'Win Ego',
+      enabled: true,
+      sshHost: 'win-box',
+    };
+    const ix = new TestInstantiationService();
+    ix.stub(IBrowserConnectionStore, {
+      list: async () => ({ connections: [browserConnectionRecord(remoteConn)] }),
+      resolve: async () => remoteConn,
+    });
+    ix.stub(IBrowserBackendFactory, { open: vi.fn() });
+    ix.stub(IFlagService, { enabled: () => true });
+    ix.stub(IHostProcessService, { spawn: vi.fn() });
+    ix.stub(IHostFileSystem, localFs);
+    ix.stub(ISshHostService, { connect: async () => fakeWin.ssh } as unknown as ISshHostService);
+    const control = ix.createInstance(BrowserControlService);
+    const ctx: BrowserRequestContext = {
+      caller: { sessionId: 's-win', agentId: 'main' },
+      sessionDir: '/local-sessions/s-win',
+      turnId: 1,
+      toolCallId: 'tc-win',
+      elicit: async () => ({ action: 'decline' }),
+    };
+
+    try {
+      expect(await control.connect('ego-win')).toMatchObject({ state: 'ready', executionHost: 'ssh:win-box' });
+      const res = await control.invoke({
+        browser: 'ego-win',
+        tool: 'browser__ego_run',
+        args: { script: 'console.log(await task.name)' },
+        caller: ctx.caller,
+        requestContext: ctx,
+      });
+      const shots = (res.result.structuredContent as { response: { data: { shots: string[] } } }).response.data.shots;
+      expect(shots).toHaveLength(1);
+      expect(Buffer.from(localFiles.get(shots[0]!)!)).toEqual(jpgBytes);
+
+      hangNext = true;
+      const ac = new AbortController();
+      const pending = control.invoke({
+        browser: 'ego-win',
+        tool: 'browser__ego_run',
+        args: { script: 'console.log(await task.name)' },
+        caller: ctx.caller,
+        requestContext: ctx,
+      }, ac.signal);
+      await vi.waitFor(() => expect(fakeWin.kills.length).toBeGreaterThan(0));
+      ac.abort(new Error('abort-remote'));
+      await expect(pending).rejects.toThrow('abort-remote');
+
+      const leftover = [...fakeWin.remoteFiles.keys()].filter((p) => p.includes('.kiki/tmp/remote-ego'));
+      expect(leftover).toEqual([]);
+    } finally {
+      await ix.dispose();
+    }
+  });
+
+  it('allows AgentBrowserService.egoExecution on an SSH workspace when targeting a remote sshHost Ego connection', async () => {
+    const remoteConn: BrowserResolvedConnection = {
+      id: 'ego-mac',
+      type: 'ego-lite',
+      name: 'MacBook Ego',
+      enabled: true,
+      sshHost: 'macbook-air',
+    };
+    const runtime = { identity: { runtimeId: 'ssh:macbook-air' } } as Runtime;
+    const service = Object.create(AgentBrowserService.prototype) as AgentBrowserService;
+    Object.assign(service, {
+      runtime: { inspect: () => runtime },
+      store: { resolve: async (id: string) => id === 'ego-mac' ? remoteConn : { ...connection, id } },
+      initialized: true,
+    });
+    const allowed = await service.egoExecution({ browser: 'ego-mac', script: 'console.log(1)' });
+    expect('execute' in allowed).toBe(true);
+    if ('approvalRule' in allowed) {
+      expect(allowed.approvalRule).toBe(toolApprovalRule('browser__ego_run', 'console.log(1)', runtime, 'macbook-air'));
+    }
+    const denied = await service.egoExecution({ browser: 'ego-lite', script: 'console.log(1)' });
+    expect(denied.isError).toBe(true);
   });
 });

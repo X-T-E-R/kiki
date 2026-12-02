@@ -26,17 +26,21 @@ export function isBrowserOperationToolName(name: string): boolean {
   return /^browser__(?:agent_browser_[a-z0-9_]+|codex_[a-z0-9_]+)$/.test(name);
 }
 
+export function isRemoteBrowserToolName(name: string): boolean {
+  return /^browser__remote_[a-z0-9_]+__[a-z0-9_]+$/.test(name);
+}
+
 export function isEgoHostScriptToolName(name: string): boolean {
   return name === 'browser__ego_run';
 }
 
 export function browserWildcardDenies(patterns: readonly string[] | undefined, name: string): boolean {
   return patterns !== undefined && patterns.includes('browser__*')
-    && (isBrowserOperationToolName(name) || isEgoHostScriptToolName(name));
+    && (isBrowserOperationToolName(name) || isEgoHostScriptToolName(name) || isRemoteBrowserToolName(name));
 }
 
 export function isToolExplicitlyNamed(tools: readonly string[] | undefined, name: string, source: ToolSource = 'builtin'): boolean {
-  return tools !== undefined && ((source === 'builtin' && tools.includes('browser__*') && isBrowserOperationToolName(name)) || tools.includes(name) ||
+  return tools !== undefined && ((source === 'builtin' && tools.includes('browser__*') && (isBrowserOperationToolName(name) || isRemoteBrowserToolName(name))) || tools.includes(name) ||
     (canonicalToolName(name) !== undefined && tools.includes(canonicalToolName(name)!)) ||
     legacyToolNames(name).some((legacy) => tools.includes(legacy)));
 }
