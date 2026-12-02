@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { guardedWaterfall } from '../src/waterfall';
 
 import { createAdmissionGate, createCordisRuntime, Schema, scopeTarget } from '../src/index.ts';
 import type { CordisFiberHandle, CordisPluginContext } from '../src/index.ts';
@@ -371,6 +372,77 @@ describe('Cordis runtime lifecycle and scope boundaries', () => {
 });
 
 describe('guarded waterfall counterexamples', () => {
+  it('preserves receivers for listener and admission callbacks', async () => {
+    const runtime = makeRuntime();
+    const mounted = runtime.mount(runtime.ctx, 'receiver', (ctx: CordisPluginContext) => {
+      ctx.on<number, number>('runtime.receiver', (value, next) => next?.() ?? value);
+    });
+    await mounted.ready;
+    const events = runtime.rawContext.events;
+    const original = events._route!;
+    events._route = (source, target, name) => {
+      const route = original(source, target, name);
+      const receiver = {
+        route,
+        targetAdmitted() { return this.route.targetAdmitted(); },
+        listenerAdmitted(listener: Parameters<typeof route.listenerAdmitted>[0]) { return this.route.listenerAdmitted(listener); },
+      };
+      return receiver;
+    };
+    const target = scopeTarget({}, runtime.appKey);
+    expect(await runtime.ctx.waterfall({ eventName: 'runtime.receiver', initialValue: 1, target })).toMatchObject({
+      value: 1, touchedByPlugins: ['receiver'], violations: [],
+    });
+    expect(await events.waterfall(target, 'runtime.receiver', 1, () => 1)).toBe(1);
+  });
+
+  it('removes both abort listeners after a timed-out listener’s downstream releases', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const signal = new AbortController().signal;
+    const removed = vi.spyOn(signal, 'removeEventListener');
+    const release = deferred();
+    const started = deferred();
+    try {
+      const result = guardedWaterfall({ eventName: 'runtime.timer', initialValue: 1, signal, asyncTimeoutMs: 20 }, [
+        { pluginId: 'timed', admitted: () => true, call: () => new Promise(() => {}) },
+        { pluginId: 'downstream', admitted: () => true, call: async (_value, next) => {
+          started.resolve();
+          await release.promise;
+          return next();
+        } },
+      ], () => true);
+      await vi.advanceTimersByTimeAsync(20);
+      await started.promise;
+      expect(removed).not.toHaveBeenCalled();
+      release.resolve();
+      await expect(result).resolves.toMatchObject({ value: 1, violations: [{ pluginId: 'timed', kind: 'async_timeout' }] });
+      expect(removed).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      release.resolve();
+      removed.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('propagates downstream rejection without retrying the branch or leaking its timer', async () => {
+    const signal = new AbortController().signal;
+    const removed = vi.spyOn(signal, 'removeEventListener');
+    const cloneError = new Error('downstream clone failed');
+    let clones = 0;
+    const result = guardedWaterfall({ eventName: 'runtime.rejection', initialValue: 1, signal,
+      cloneValue: value => { if (++clones === 2) throw cloneError; return value; },
+    }, [
+      { pluginId: 'rejected', admitted: () => true, call: (_value, next) => next() },
+      { pluginId: 'downstream', admitted: () => true, call: (_value, next) => next() },
+    ], () => true);
+    try {
+      await expect(result).rejects.toBe(cloneError);
+      expect(clones).toBe(2);
+      expect(removed).toHaveBeenCalledTimes(1);
+    } finally { removed.mockRestore(); }
+  });
+
   it('reports a double continuation while preserving the first downstream run', async () => {
     const runtime = makeRuntime();
     let duplicateFailure: unknown;

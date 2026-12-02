@@ -177,7 +177,7 @@ export class EventsService {
     const internal = name.startsWith('internal/')
     if (!internal && this._route && !explicitThis && args.length === 2) thisArg = args.pop()
     const route = !internal ? this._route?.(this.ctx, thisArg, name) : undefined
-    if (route) useAdmission?.(route.targetAdmitted)
+    if (route) useAdmission?.(() => route.targetAdmitted())
     if (!internal && (!route || route.targetAdmitted())) this.emit('internal/dispatch', type, name, args, thisArg)
     const filter = thisArg?.[Context.filter]
     const hooks = this._hooks[name] ?? []
@@ -251,12 +251,12 @@ export class EventsService {
     if (args.length === 1 && typeof options?.eventName === 'string') {
       const hooks = this._hooks[options.eventName] ?? []
       const route = this._route?.(this.ctx, options.target, options.eventName)
-      const admit = route?.listenerAdmitted ?? (() => true)
+      const admit = route ? (ctx: Context) => route.listenerAdmitted(ctx) : () => true
       return guardedWaterfall(options, hooks.filter(hook => admit(hook.ctx)).map(hook => ({
         pluginId: hook.ctx.fiber.pluginId,
         admitted: () => hooks.includes(hook) && admit(hook.ctx),
         call: (value, next) => hook.callback.call(options.target, value, next),
-      })), route?.targetAdmitted ?? (() => true), this._onViolation)
+      })), route ? () => route.targetAdmitted() : () => true, this._onViolation)
     }
     let admitted: (() => boolean) | undefined
     const cbs = this.dispatch('waterfall', args, check => { admitted = check })
