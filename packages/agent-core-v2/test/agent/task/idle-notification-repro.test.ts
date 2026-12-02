@@ -1839,6 +1839,146 @@ describe('autonomous child receipt return', () => {
       await dispose();
     }
   }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
+
+  it('keeps AgentList and task.failed synchronized during commitTerminal output persistence before fireTerminalEffects starts', async () => {
+    const { parent, child, parentHandle, metadata, dispose } = await receiptPair();
+    const grandchild = createControlledPromise<{ result: string }>();
+    const taskRegistered = createControlledPromise<void>();
+    const commitHeld = createControlledPromise<void>();
+    const releaseCommit = createControlledPromise<void>();
+    let grandchildTaskId: string | undefined;
+
+    const childTasks = child.get(IAgentTaskService);
+    const childStorage = child.get(IFileSystemStorageService);
+    const originalWrite = childStorage.write.bind(childStorage);
+    let heldOnce = false;
+    const writeSpy = vi.spyOn(childStorage, 'write').mockImplementation(async (scope, key, data, options) => {
+      if (!heldOnce && grandchildTaskId !== undefined && scope.endsWith(`/tasks/${grandchildTaskId}`) && key === 'output.log') {
+        heldOnce = true;
+        commitHeld.resolve();
+        await releaseCommit;
+      }
+      return originalWrite(scope, key, data, options);
+    });
+
+    const requester = child.get(IAgentLLMRequesterService);
+    const originalStart = requester.start.bind(requester);
+    let llmCallIndex = 0;
+    const requesterSpy = vi.spyOn(requester, 'start').mockImplementation((overrides, onPart, signal) => {
+      llmCallIndex += 1;
+      if (llmCallIndex === 2 && grandchildTaskId !== undefined) {
+        const result = (async (): Promise<AgentLLMRequestFinish> => {
+          await taskRegistered;
+          grandchild.resolve({ result: 'Grandchild settled while commitTerminal output write is pending.' });
+          await commitHeld;
+          throw new ChatProviderError('upstream unavailable', 'provider.api_error');
+        })();
+        return { trace: { traceId: undefined }, result };
+      }
+      return originalStart(overrides, onPart, signal);
+    });
+    try {
+      await child.get(IConfigService).set(LOOP_CONTROL_SECTION, { maxAttemptsPerStep: 1 });
+      await metadata.updateAgent('agent-child', (meta) => ({
+        ...meta,
+        labels: { ...meta.labels, taskName: 'commit_prewake_worker' },
+      }));
+      child.mockNextResponse({
+        type: 'function',
+        id: 'call-commit-step1',
+        name: 'TodoList',
+        arguments: '{}',
+      });
+      child.mockNextResponse({
+        type: 'text',
+        text: 'Autonomous Turn 1 completed after commitTerminal pre-wake.',
+      });
+      parent.mockNextResponse({ type: 'text', text: 'Acknowledged commitTerminal pre-wake failure.' });
+      parent.mockNextResponse({ type: 'text', text: 'Acknowledged commitTerminal autonomous completion.' });
+
+      grandchildTaskId = childTasks.registerTask(
+        new SubagentTask(
+          { agentId: 'agent-grandchild', profileName: 'example-worker', completion: grandchild },
+          'grandchild commit work',
+          new AbortController(),
+        ),
+        { detached: true },
+      );
+
+      const running = await parent.get(ISessionSubagentService).run(
+        'agent-child',
+        { kind: 'prompt', prompt: 'Start work.' },
+        { signal: new AbortController().signal },
+      );
+      const parentTasks = parent.get(IAgentTaskService);
+      let failedTaskId = '';
+      failedTaskId = parentTasks.registerTask(
+        new SubagentTask(
+          {
+            agentId: 'agent-child',
+            profileName: 'example-worker',
+            completion: mirrorAgentRun(parentHandle, running, {
+              profileName: 'example-worker',
+              signal: new AbortController().signal,
+              deferStarted: true,
+              resolveTaskId: () => failedTaskId,
+            }).then((result) => ({ result: result.summary, usage: result.usage, continued: result.continued })),
+          },
+          'Commit pre-wake review',
+          new AbortController(),
+          { taskName: 'commit_prewake_worker', agentType: 'example-worker' },
+        ),
+      );
+      taskRegistered.resolve();
+
+      await commitHeld;
+      await vi.waitFor(() => expect(notifiedCount(parent)).toBe(1));
+      await parent.get(IAgentLoopService).settled();
+
+      const failedNotification = parent.context.get().find(
+        (message) => message.origin?.kind === 'task' && message.origin.taskId === failedTaskId,
+      );
+      const failedText = failedNotification?.content
+        .filter((part): part is Extract<(typeof part), { type: 'text' }> => part.type === 'text')
+        .map((part) => part.text)
+        .join('') ?? '';
+      expect(failedText).toContain('continuing autonomously');
+      expect(failedText).not.toContain('AgentRun(');
+
+      const listExec = await parent.get(IAgentListTool).resolveExecution({ include_finished: false });
+      expect('execute' in listExec).toBe(true);
+      const listed = 'execute' in listExec
+        ? await listExec.execute({
+            turnId: 0,
+            toolCallId: 'call-agent-list-commit-prewake',
+            signal: new AbortController().signal,
+          })
+        : listExec;
+      expect(listed.isError).not.toBe(true);
+      expect(JSON.parse(typeof listed.output === 'string' ? listed.output : '')).toMatchObject({
+        agents: [expect.objectContaining({ agent_id: 'agent-child', status: 'running' })],
+      });
+
+      releaseCommit.resolve();
+      await vi.waitFor(() => expect(notifiedCount(parent)).toBe(2));
+      await child.get(IAgentLoopService).settled();
+      await parent.get(IAgentLoopService).settled();
+      const autonomousTask = parentTasks.list(false).find((task) => task.taskId !== failedTaskId);
+      expect(autonomousTask).toMatchObject({ status: 'completed', agentId: 'agent-child' });
+      expect(await parentTasks.readOutput(autonomousTask!.taskId)).toBe(
+        'Autonomous Turn 1 completed after commitTerminal pre-wake.',
+      );
+    } finally {
+      writeSpy.mockRestore();
+      requesterSpy.mockRestore();
+      taskRegistered.resolve();
+      grandchild.resolve({ result: 'cleanup' });
+      releaseCommit.resolve();
+      await childTasks.suppressAllTerminalNotifications();
+      await parent.get(IAgentTaskService).suppressAllTerminalNotifications();
+      await dispose();
+    }
+  }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
 });
 
 describe('task notification dispatch capacity', () => {

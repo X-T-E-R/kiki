@@ -321,7 +321,11 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
   private outputCacheTrim: Promise<void> | undefined;
   private outputCacheTrimPending = false;
   private readonly buildingNotificationKeys = new Set<string>();
-  private readonly inFlightWakeNotifications = new Set<{ readonly taskId: string; readonly generation: number }>();
+  private readonly inFlightWakeNotifications = new Set<{
+    readonly taskId: string;
+    readonly generation: number;
+    readonly info?: AgentTaskInfo;
+  }>();
   private notificationUndoGeneration = 0;
   private readonly pendingNotificationRequests = new Map<string, TaskNotificationStepRequest>();
   private readonly pendingNotificationTurns = new WeakMap<TaskNotificationStepRequest, Turn>();
@@ -734,20 +738,28 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
   async recordCompletedTask(info: AgentTaskInfo & { readonly status: Exclude<AgentTaskStatus, 'running'> }, finalOutput: string): Promise<void> {
     const terminal = { ...info, detached: true,
       terminalNotificationSuppressed: info.terminalNotificationSuppressed || undefined };
-    const existing = this.ghosts.get(info.taskId) ?? await this.persistence.readTask(info.taskId);
-    const committed = existing?.status === info.status && existing.receiptVerification === 'verified'
-      ? existing : { ...terminal, receipt: await this.persistence.commitTerminalTask(terminal, finalOutput), receiptVerification: 'verified' as const };
-    this.ghosts.set(info.taskId, committed);
-    this.localTaskIds.add(info.taskId);
-    const currentStatus = this.states.get(taskKey).get(info.taskId)?.status;
-    if (currentStatus === undefined || !isAgentTaskTerminal(currentStatus)) {
-      this.recordTaskTerminated(committed, Buffer.from(finalOutput, 'utf-8').subarray(-TERMINAL_OUTPUT_TAIL_BYTES).toString('utf-8'));
-    }
+    const wakeToken = terminal.lifetime !== 'service' && terminal.terminalNotificationSuppressed !== true
+      ? { taskId: terminal.taskId, generation: this.notificationUndoGeneration, info: terminal }
+      : undefined;
+    if (wakeToken !== undefined) this.inFlightWakeNotifications.add(wakeToken);
     try {
-      await this.dispatcher.flush();
-      await this.notifyAgentTask(committed);
+      const existing = this.ghosts.get(info.taskId) ?? await this.persistence.readTask(info.taskId);
+      const committed = existing?.status === info.status && existing.receiptVerification === 'verified'
+        ? existing : { ...terminal, receipt: await this.persistence.commitTerminalTask(terminal, finalOutput), receiptVerification: 'verified' as const };
+      this.ghosts.set(info.taskId, committed);
+      this.localTaskIds.add(info.taskId);
+      const currentStatus = this.states.get(taskKey).get(info.taskId)?.status;
+      if (currentStatus === undefined || !isAgentTaskTerminal(currentStatus)) {
+        this.recordTaskTerminated(committed, Buffer.from(finalOutput, 'utf-8').subarray(-TERMINAL_OUTPUT_TAIL_BYTES).toString('utf-8'));
+      }
+      try {
+        await this.dispatcher.flush();
+        await this.notifyAgentTask(committed);
+      } finally {
+        this.eventBus.publish(new TaskSettlementReady({ info: committed }));
+      }
     } finally {
-      this.eventBus.publish(new TaskSettlementReady({ info: committed }));
+      if (wakeToken !== undefined) this.inFlightWakeNotifications.delete(wakeToken);
     }
   }
 
@@ -766,10 +778,15 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
       this.recordTaskStarted(this.toInfo(entry));
     }
     if (TERMINAL_STATUSES.has(entry.status)) {
+      const wakeToken = this.createPendingWakeToken(entry);
       void this.commitTerminal(entry).then(() => {
-        this.fireTerminalEffects(entry);
+        if (!this.restoreDisposed && entry.cleanupFailure === undefined) {
+          this.fireTerminalEffects(entry);
+        }
+        if (wakeToken !== undefined) this.inFlightWakeNotifications.delete(wakeToken);
         return this.archiveTask(entry);
       }).catch((error) => {
+        if (wakeToken !== undefined) this.inFlightWakeNotifications.delete(wakeToken);
         this.log.error('task archival failed; retaining execution record', { taskId, error });
       });
     }
@@ -1091,7 +1108,7 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
 
   hasPendingWakeNotification(): boolean {
     if (this.restoreDisposed || this.exitSuppressionArmed) return false;
-    if ((this.sessionMetadata?.isArchived?.() ?? this.sessionMetadata?.snapshot().archived) === true) return false;
+    if (this.isSessionArchivedSafe()) return false;
     for (const token of this.inFlightWakeNotifications) {
       if (token.generation !== this.notificationUndoGeneration) continue;
       if (
@@ -1101,8 +1118,14 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
       ) {
         continue;
       }
-      const info = this.getTask(token.taskId);
-      if (info !== undefined && this.notificationAdmission(info) === 'activeOrNewTurn') return true;
+      const info = this.getTask(token.taskId) ?? token.info;
+      if (
+        info !== undefined &&
+        info.terminalNotificationSuppressed !== true &&
+        this.notificationAdmission(info) === 'activeOrNewTurn'
+      ) {
+        return true;
+      }
     }
     for (const [key, request] of this.pendingNotificationRequests) {
       if (
@@ -1690,14 +1713,19 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
         entry.terminalNotificationSuppressed = true;
         this.fireWorkChange();
       }
-      if (entry.visible && (this.isDetached(entry) || entry.outputPersistStarted ||
-        (entry.finalOutput !== undefined && Buffer.byteLength(entry.finalOutput, 'utf-8') > MAX_OUTPUT_BYTES))) {
-        await this.commitTerminal(entry);
+      const wakeToken = this.createPendingWakeToken(entry);
+      try {
+        if (entry.visible && (this.isDetached(entry) || entry.outputPersistStarted ||
+          (entry.finalOutput !== undefined && Buffer.byteLength(entry.finalOutput, 'utf-8') > MAX_OUTPUT_BYTES))) {
+          await this.commitTerminal(entry);
+        }
+        if (entry.cleanupFailure !== undefined) {
+          throw entry.cleanupFailure instanceof Error ? entry.cleanupFailure : new Error(errorMessage(entry.cleanupFailure), { cause: entry.cleanupFailure });
+        }
+        this.fireTerminalEffects(entry);
+      } finally {
+        if (wakeToken !== undefined) this.inFlightWakeNotifications.delete(wakeToken);
       }
-      if (entry.cleanupFailure !== undefined) {
-        throw entry.cleanupFailure instanceof Error ? entry.cleanupFailure : new Error(errorMessage(entry.cleanupFailure), { cause: entry.cleanupFailure });
-      }
-      this.fireTerminalEffects(entry);
       foregroundRelease?.resolve('terminal');
       this.resolveWaiters(entry);
       void this.archiveTask(entry).catch((error) => {
@@ -2355,24 +2383,29 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
       settlement.stopReason ?? (settlement.status === 'killed' ? entry.stopReason : undefined);
     entry.foregroundSignalCleanup?.();
     entry.foregroundSignalCleanup = undefined;
-    this.fireWorkChange();
-    await entry.handleSubscription?.dispose();
-    entry.handleSubscription = undefined;
-    if (entry.timeoutHandle !== undefined) {
-      clearTimeout(entry.timeoutHandle);
-      entry.timeoutHandle = undefined;
-    }
+    const wakeToken = this.createPendingWakeToken(entry);
     const foregroundRelease = entry.foregroundRelease;
-    if (this.marksTerminalNotificationSuppressed(entry)) {
-      entry.terminalNotificationSuppressed = true;
+    try {
       this.fireWorkChange();
+      await entry.handleSubscription?.dispose();
+      entry.handleSubscription = undefined;
+      if (entry.timeoutHandle !== undefined) {
+        clearTimeout(entry.timeoutHandle);
+        entry.timeoutHandle = undefined;
+      }
+      if (this.marksTerminalNotificationSuppressed(entry)) {
+        entry.terminalNotificationSuppressed = true;
+        this.fireWorkChange();
+      }
+      if (entry.visible && (this.isDetached(entry) || entry.outputPersistStarted ||
+        (entry.finalOutput !== undefined && Buffer.byteLength(entry.finalOutput, 'utf-8') > MAX_OUTPUT_BYTES))) {
+        await this.commitTerminal(entry);
+      }
+      if (this.restoreDisposed || entry.cleanupFailure !== undefined) return false;
+      this.fireTerminalEffects(entry);
+    } finally {
+      if (wakeToken !== undefined) this.inFlightWakeNotifications.delete(wakeToken);
     }
-    if (entry.visible && (this.isDetached(entry) || entry.outputPersistStarted ||
-      (entry.finalOutput !== undefined && Buffer.byteLength(entry.finalOutput, 'utf-8') > MAX_OUTPUT_BYTES))) {
-      await this.commitTerminal(entry);
-    }
-    if (this.restoreDisposed || entry.cleanupFailure !== undefined) return false;
-    this.fireTerminalEffects(entry);
     foregroundRelease?.resolve('terminal');
     this.resolveWaiters(entry);
     void this.archiveTask(entry).catch((error) => {
@@ -2381,16 +2414,31 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
     return true;
   }
 
+  private createPendingWakeToken(
+    entry: ManagedTask,
+  ): { readonly taskId: string; readonly generation: number } | undefined {
+    if (
+      entry.terminalFired ||
+      !entry.visible ||
+      !this.isDetached(entry) ||
+      entry.options.lifetime === 'service' ||
+      entry.terminalNotificationSuppressed === true ||
+      this.marksTerminalNotificationSuppressed(entry)
+    ) {
+      return undefined;
+    }
+    const token = { taskId: entry.taskId, generation: this.notificationUndoGeneration };
+    this.inFlightWakeNotifications.add(token);
+    return token;
+  }
+
   private fireTerminalEffects(entry: ManagedTask): void {
     if (entry.terminalFired || !entry.visible) return;
     if (!this.isDetached(entry)) return;
+    const wakeToken = this.createPendingWakeToken(entry);
     entry.terminalFired = true;
     const info = this.toInfo(entry);
     const tail = this.retainedOutputTail(entry);
-    const wakeToken = this.notificationAdmission(info) === 'activeOrNewTurn'
-      ? { taskId: info.taskId, generation: this.notificationUndoGeneration }
-      : undefined;
-    if (wakeToken !== undefined) this.inFlightWakeNotifications.add(wakeToken);
     entry.notificationPromise = (async () => {
       try {
         let outputTail = tail;
@@ -2575,11 +2623,20 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
     return isExternalClientMain(await this.sessionMetadata.read(), this.scopeContext.agentId);
   }
 
+  private isSessionArchivedSafe(): boolean {
+    if (this.sessionMetadata === undefined) return false;
+    try {
+      return (this.sessionMetadata.isArchived?.() ?? this.sessionMetadata.snapshot().archived) === true;
+    } catch {
+      return false;
+    }
+  }
+
   private notificationAdmission(info: AgentTaskInfo): StepRequestAdmission {
     const goal = this.currentGoal();
     const ownerCancelled = info.ownerTurnId !== undefined && this.states.has(turnKey) &&
       this.states.get(turnKey).heldCancelledTurns[info.ownerTurnId] === true;
-    if ((this.sessionMetadata?.isArchived?.() ?? this.sessionMetadata?.snapshot().archived) === true ||
+    if (this.isSessionArchivedSafe() ||
       (info.status === 'lost' && !this.isInterruptedBackgroundSubagent(info)) ||
       ownerCancelled) {
       return 'activeOrNextTurn';

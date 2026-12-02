@@ -1324,7 +1324,27 @@ sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
       { url: '/api/sub/lab-token.tgz', version: '0.7.3', userAgent: 'Kiki/0.7.3' },
     ]);
 
-    for (const invalidVersion of ['unknown', '0.0.0', '   ', '0.7.3\r\nx-injected: 1']) {
+    const prereleaseIdx = observedVersionHeaders.length;
+    const prereleaseRes = await fetchSubscriptionArchive(`${subBaseUrl}/api/sub/lab-token.tgz`, {
+      allowLoopback: true,
+      kikiVersion: '0.7.3-beta.1+build.42',
+    });
+    expect(prereleaseRes.status).toBe('ok');
+    expect(observedVersionHeaders[prereleaseIdx]).toEqual({
+      url: '/api/sub/lab-token.tgz',
+      version: '0.7.3-beta.1+build.42',
+      userAgent: 'Kiki/0.7.3-beta.1+build.42',
+    });
+
+    for (const invalidVersion of [
+      'unknown',
+      '0.0.0',
+      '   ',
+      '0.7.3\r\nx-injected: 1',
+      '0.7.3 😀',
+      '0.7.3 beta',
+      'a'.repeat(129),
+    ]) {
       const unknownIdx = observedVersionHeaders.length;
       const res = await fetchSubscriptionArchive(`${subBaseUrl}/api/sub/lab-token.tgz`, {
         allowLoopback: true,

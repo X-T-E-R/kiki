@@ -548,9 +548,11 @@ function throwIfAborted(signal: AbortSignal): void {
   }
 }
 
+const SAFE_HEADER_VERSION_RE = /^[0-9A-Za-z._+-]{1,128}$/;
+
 function normalizeHeaderVersion(value: string | undefined): string | undefined {
   const normalized = normalizeTelemetryVersion(value);
-  if (normalized === undefined || /[\r\n\0]/.test(normalized)) return undefined;
+  if (normalized === undefined || !SAFE_HEADER_VERSION_RE.test(normalized)) return undefined;
   return normalized;
 }
 
