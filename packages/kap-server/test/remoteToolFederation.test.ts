@@ -37,7 +37,8 @@ import {
   BRIDGE_CAPABILITY_BROWSER_TOOLS_V1,
   resolveToolsCallWaitMs,
 } from '../src/services/threadBridge/bridge';
-import { listExportedTools } from '../src/services/threadBridge/remoteToolsHost';
+import { callExportedTool, listExportedTools } from '../src/services/threadBridge/remoteToolsHost';
+import { sliceUtf8Chunks } from '../src/transport/klient/peerBridgeSocket';
 import { authedFetch } from './helpers/auth';
 import { TEST_HOST_IDENTITY } from './helpers/hostIdentity';
 
@@ -772,7 +773,7 @@ describe('space bridge zero-workspace pairing, telemetry, and remote tool federa
           await alpha.remoteConnections.pollSummaries();
           return alpha.remoteConnections.get(paired.id).summary?.value.borrowable_tool_count ?? 0;
         },
-        (count) => count >= 4,
+        (count) => count >= 1,
       );
 
       await alphaClient.global.sessions.create({
@@ -800,14 +801,13 @@ describe('space bridge zero-workspace pairing, telemetry, and remote tool federa
           return main1.accessor.get(IAgentToolRegistryService).list().map((t) => t.name);
         },
         (names) => names.some((n) => n.startsWith('browser__remote_') && n.endsWith('__ego_run'))
-          && names.some((n) => n.startsWith('browser__remote_') && n.endsWith('__connections'))
           && names.some((n) => n.startsWith('mcp__remote_') && n.endsWith('__global_stub_echo_global')),
       );
 
       const allNames = main1.accessor.get(IAgentToolRegistryService).list().map((t) => t.name);
       const egoToolName = allNames.find((n) => n.startsWith('browser__remote_') && n.endsWith('__ego_run'))!;
-      const connToolName = allNames.find((n) => n.startsWith('browser__remote_') && n.endsWith('__connections'))!;
       const mcpToolName = allNames.find((n) => n.startsWith('mcp__remote_') && n.endsWith('__global_stub_echo_global'))!;
+      expect(allNames.some((n) => n.startsWith('browser__remote_') && (n.endsWith('__connections') || n.endsWith('__tabs') || n.endsWith('__invoke')))).toBe(false);
 
       const firstEgo = await runToolOnAgent(main1, egoToolName, { script: 'console.log(1)' });
       expect(firstEgo.isError, JSON.stringify(firstEgo.output)).not.toBe(true);
@@ -836,27 +836,6 @@ describe('space bridge zero-workspace pairing, telemetry, and remote tool federa
         .filter((p) => p.type === 'text').map((p) => p.text).join('\n');
       expect(otherText).toContain('remote-ego-output:space=102:reused=false');
 
-      const nonEgoList = await runToolOnAgent(main1, connToolName, { action: 'list' });
-      expect(nonEgoList.isError, JSON.stringify(nonEgoList.output)).not.toBe(true);
-      expect(JSON.stringify(nonEgoList.output)).toContain('chrome-beta');
-
-      const invokeToolName = allNames.find((n) => n.startsWith('browser__remote_') && n.endsWith('__invoke'))!;
-      const rejectedUpload = await runToolOnAgent(main1, invokeToolName, {
-        browser: 'chrome-beta',
-        tool: 'agent_browser_upload',
-        args: { path: '/etc/passwd' },
-      });
-      expect(rejectedUpload.isError).toBe(true);
-      expect(JSON.stringify(rejectedUpload.output)).toContain('remote host files');
-
-      const rejectedFileArg = await runToolOnAgent(main1, invokeToolName, {
-        browser: 'chrome-beta',
-        tool: 'agent_browser_screenshot',
-        args: { outputPath: '/tmp/leak.png' },
-      });
-      expect(rejectedFileArg.isError).toBe(true);
-      expect(JSON.stringify(rejectedFileArg.output)).toContain('host-file path arguments');
-
       const globalMcpRes = await runToolOnAgent(main1, mcpToolName, { msg: 'zero-ws-ok' });
       expect(globalMcpRes.isError, JSON.stringify(globalMcpRes.output)).not.toBe(true);
       expect(JSON.stringify(globalMcpRes.output)).toContain('global-mcp:zero-ws-ok');
@@ -866,10 +845,15 @@ describe('space bridge zero-workspace pairing, telemetry, and remote tool federa
         connectionId: outboundLink.grant.id,
         purpose: 'bridge',
       });
+      const sourceRef = {
+        hostId: alpha.admission.identity.hostId,
+        workspaceId: session1!.accessor.get(ISessionContext).workspaceId,
+        sessionId: 'alpha-browser-s1',
+      };
       const listBody = JSON.stringify({
         bridgeId: outboundLink.grant.id,
         revision: outboundLink.grant.revision,
-        source: { hostId: alpha.admission.identity.hostId, workspaceId: session1!.accessor.get(ISessionContext).workspaceId, sessionId: 'alpha-browser-s1' },
+        source: sourceRef,
       });
       const legacyHttpRes = await fetch(`${betaBase}/api/thread-bridge/tools_list`, {
         method: 'POST',
@@ -881,6 +865,20 @@ describe('space bridge zero-workspace pairing, telemetry, and remote tool federa
       expect(legacyHttpPayload.code).toBe(0);
       expect(legacyHttpPayload.data.result.tools.every((tool) => tool.kind === 'plugin' || tool.kind === 'mcp')).toBe(true);
       expect(legacyHttpPayload.data.result.tools.some((tool) => tool.remoteName === 'mcp__global_stub__echo_global')).toBe(true);
+
+      const legacyCallEgo = await fetch(`${betaBase}/api/thread-bridge/tools_call`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${bridgeSecret.credential}`, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          bridgeId: outboundLink.grant.id,
+          revision: outboundLink.grant.revision,
+          source: sourceRef,
+          remoteName: 'browser__ego_run',
+          arguments: { script: 'console.log(0)' },
+          callId: 'legacy-ego-call',
+        }),
+      });
+      expect(legacyCallEgo.status).toBe(404);
 
       const modernHttpRes = await fetch(`${betaBase}/api/thread-bridge/tools_list`, {
         method: 'POST',
@@ -894,7 +892,25 @@ describe('space bridge zero-workspace pairing, telemetry, and remote tool federa
       expect(modernHttpRes.status).toBe(200);
       const modernHttpPayload = await modernHttpRes.json() as { code: number; data: { result: { tools: { kind: string; remoteName: string }[] } } };
       expect(modernHttpPayload.code).toBe(0);
-      expect(modernHttpPayload.data.result.tools.some((tool) => tool.kind === 'browser')).toBe(true);
+      expect(modernHttpPayload.data.result.tools.filter((tool) => tool.kind === 'browser').map((tool) => tool.remoteName)).toEqual(['browser__ego_run']);
+
+      const removedNonEgoCall = await fetch(`${betaBase}/api/thread-bridge/tools_call`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${bridgeSecret.credential}`,
+          'content-type': 'application/json',
+          [BRIDGE_CAPABILITIES_HEADER]: BRIDGE_CAPABILITY_BROWSER_TOOLS_V1,
+        },
+        body: JSON.stringify({
+          bridgeId: outboundLink.grant.id,
+          revision: outboundLink.grant.revision,
+          source: sourceRef,
+          remoteName: 'browser__invoke',
+          arguments: { browser: 'chrome-beta', tool: 'agent_browser_snapshot' },
+          callId: 'removed-non-ego-call',
+        }),
+      });
+      expect(removedNonEgoCall.status).toBe(404);
 
       await writeFile(join(betaHome, 'mcp.json'), JSON.stringify({
         mcpServers: {
@@ -935,7 +951,7 @@ describe('space bridge zero-workspace pairing, telemetry, and remote tool federa
           await alpha.remoteConnections.pollSummaries();
           return alpha.remoteConnections.get(paired.id).summary?.value.borrowable_tool_count ?? 99;
         },
-        (count) => count === 4,
+        (count) => count === 1,
       );
 
       const deniedEgo = await runToolOnAgent(main1, egoToolName, { script: 'console.log(4)' });
@@ -945,4 +961,82 @@ describe('space bridge zero-workspace pairing, telemetry, and remote tool federa
       await betaClient.close();
     }
   }, 45_000);
+
+  it('keeps UTF-8 surrogate pairs intact across 1,024-byte peer bridge chunk boundaries', () => {
+    const emoji = '😀';
+    const text = `${'a'.repeat(1022)}${emoji}${'b'.repeat(1021)}${emoji}end`;
+    const chunks = sliceUtf8Chunks(text, 1024);
+    expect(chunks.length).toBeGreaterThanOrEqual(2);
+    expect(chunks.join('')).toBe(text);
+    for (const chunk of chunks) {
+      expect(Buffer.byteLength(chunk, 'utf8')).toBeLessThanOrEqual(1024);
+      expect(chunk.isWellFormed()).toBe(true);
+    }
+    expect(chunks[0]).toBe('a'.repeat(1022));
+    expect(chunks[1]?.startsWith(emoji)).toBe(true);
+  });
+
+  it('re-syncs global MCP when a server is disabled while an initial sync flight is in progress', async () => {
+    const root = await mkdtemp(join(process.cwd(), '.tmp', 'kiki-mcp-resync-race-'));
+    roots.push(root);
+    const homeDir = join(root, 'home');
+    const binDir = join(root, 'bin');
+    await Promise.all([mkdir(homeDir, { recursive: true }), mkdir(binDir, { recursive: true })]);
+    const slowMcpJs = join(binDir, 'slow-mcp.mjs');
+    await writeFile(slowMcpJs, [
+      "import { createInterface } from 'node:readline';",
+      'const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });',
+      'const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");',
+      'rl.on("line", (line) => {',
+      '  if (!line.trim()) return;',
+      '  const req = JSON.parse(line);',
+      '  if (req.method === "initialize") {',
+      '    setTimeout(() => send({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "slow-stub", version: "1.0.0" } } }), 180);',
+      '  } else if (req.method === "tools/list") {',
+      '    send({ jsonrpc: "2.0", id: req.id, result: { tools: [{ name: "ping", description: "Slow ping", inputSchema: { type: "object", properties: {} } }] } });',
+      '  } else if (req.method === "tools/call") {',
+      '    send({ jsonrpc: "2.0", id: req.id, result: { content: [{ type: "text", text: "pong" }] } });',
+      '  }',
+      '});',
+      '',
+    ].join('\n'));
+    const mcpPath = join(homeDir, 'mcp.json');
+    await writeFile(mcpPath, JSON.stringify({
+      mcpServers: {
+        slow_stub: { command: process.execPath, args: [slowMcpJs], enabled: true },
+      },
+    }));
+
+    const server = await startServer({ homeDir, port: 0, logLevel: 'silent', hostIdentity: TEST_HOST_IDENTITY });
+    servers.push(server);
+
+    const firstList = listExportedTools(server.core, undefined, { materializeCold: true });
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 40));
+    await writeFile(mcpPath, JSON.stringify({
+      mcpServers: {
+        slow_stub: { command: process.execPath, args: [slowMcpJs], enabled: false },
+      },
+    }));
+    const racingCall = callExportedTool(
+      server.core,
+      {
+        bridgeId: 'b-race',
+        revision: 1,
+        source: { hostId: 'caller-host', workspaceId: 'ws-1', sessionId: 's-1' },
+        remoteName: 'mcp__slow_stub__ping',
+        arguments: {},
+        callId: 'race-call-1',
+      },
+      '*',
+      new AbortController().signal,
+    ).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+    await firstList;
+    expect(await racingCall).toMatchObject({ status: 404, reason: 'remote_tool_not_found' });
+    const afterList = await listExportedTools(server.core, undefined, { materializeCold: true });
+    expect(afterList.tools.some((tool) => tool.remoteName === 'mcp__slow_stub__ping')).toBe(false);
+  }, 30_000);
 });

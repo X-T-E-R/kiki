@@ -42,14 +42,12 @@ export interface EgoSpaceBinding {
 }
 
 export function egoTargetKey(connection: BrowserResolvedConnection): string | undefined {
-  if (connection.type !== 'ego-lite' || connection.sshHost === undefined || connection.sshHost.trim() === '') {
-    return undefined;
-  }
-  const host = `ssh:${connection.sshHost.trim()}`;
-  const serverName = connection.serverName !== undefined && connection.serverName.trim() !== ''
-    ? connection.serverName.trim()
-    : '';
-  return serverName === '' ? host : `${host}\0${serverName}`;
+  if (connection.type !== 'ego-lite') return undefined;
+  const sshHost = connection.sshHost?.trim() ?? '';
+  const serverName = connection.serverName?.trim() ?? '';
+  if (sshHost !== '') return `ssh:${sshHost}\0${serverName}`;
+  if (serverName !== '') return `local\0${serverName}`;
+  return undefined;
 }
 
 export interface EgoRunResult {
@@ -504,7 +502,12 @@ export class EgoBrowserRuntime {
     (child.stdin as { end?: () => void } | undefined)?.end?.();
     let cleanup: Promise<void> | undefined;
     let stop: (() => void) | undefined;
+    let exited = false;
     const waitPromise = child.wait();
+    const waitTracked = waitPromise.then(
+      () => { exited = true; },
+      () => { exited = true; },
+    );
     const work = Promise.all([waitPromise, stdoutPromise, stderrPromise]);
     stdoutPromise.catch(() => {});
     stderrPromise.catch(() => {});
@@ -519,7 +522,7 @@ export class EgoBrowserRuntime {
           if (exitTracker !== undefined) {
             let timer: ReturnType<typeof setTimeout> | undefined;
             const settled = await Promise.race([
-              waitPromise.then(() => true, () => true),
+              waitTracked.then(() => true),
               new Promise<boolean>((resolve) => {
                 timer = setTimeout(() => resolve(false), EGO_KILL_WAIT_GRACE_MS);
                 timer.unref?.();
@@ -551,6 +554,9 @@ export class EgoBrowserRuntime {
       if (stop !== undefined) signal?.removeEventListener('abort', stop);
       if (cleanup !== undefined) await cleanup;
       else await child.dispose();
+      if (exitTracker !== undefined && !exited) {
+        exitTracker.exitConfirmed = false;
+      }
     }
   }
 
@@ -580,9 +586,14 @@ export class EgoBrowserRuntime {
     removeScript = detectionOutput !== undefined,
     capturedOutput?: EgoDetectionOutput,
   ): Promise<EgoRunResult> {
+    const exitTracker = target.exitTracker ?? (target.remote ? { exitConfirmed: true } : undefined);
     const scriptPath = await this.writeProgramOn(target.files, directory, source, target.scriptSubdir);
     const cleanupScript = async (): Promise<void> => {
       if (!removeScript) return;
+      if (target.remote && exitTracker?.exitConfirmed === false) {
+        this.log?.warn('Skipped remote Ego script cleanup because remote process did not confirm exit', { path: scriptPath });
+        return;
+      }
       try {
         await target.files.remove(scriptPath);
       } catch {
@@ -593,9 +604,9 @@ export class EgoBrowserRuntime {
       const sdk = target.remote ? undefined : await this.sdkPath();
       const serverName = connection.type === 'ego-lite' ? connection.serverName : undefined;
       const targetPlatform = target.remote ? target.platform : undefined;
-      const execute = async (args: readonly string[]) => detectionOutput !== undefined
+      const execute = async (args: readonly string[]) => detectionOutput !== undefined && !target.remote
         ? { ...await runEgoDetectionCommand(target.processes, cli, args, signal, detectionOutput), aborted: false }
-        : this.spawnOn(target.processes, target.platform, cli, args, signal, capturedOutput, target.exitTracker);
+        : this.spawnOn(target.processes, target.platform, cli, args, signal, detectionOutput ?? capturedOutput, exitTracker);
       let argv = egoArgv(serverName, scriptPath, sdk, targetPlatform);
       let outcome = await execute(argv);
       const first = `${outcome.stdout}\n${outcome.stderr}`;
@@ -661,9 +672,10 @@ export class EgoBrowserRuntime {
         signal.throwIfAborted();
         if (resolution.kind !== 'found') return { resolution, output: '', kind: resolution.kind };
         const remoteRunDir = remoteEgoJoin(host.homeDir, '.kiki', 'tmp', 'remote-ego', randomUUID());
+        const exitTracker = { exitConfirmed: true };
         try {
           const result = await this.runOn(
-            { files: host.files, processes: host.processes, platform: host.platform, remote: true, scriptSubdir: 'scripts' },
+            { files: host.files, processes: host.processes, platform: host.platform, remote: true, scriptSubdir: 'scripts', exitTracker },
             resolution.path,
             connection,
             remoteRunDir,
@@ -677,7 +689,11 @@ export class EgoBrowserRuntime {
           if (result.aborted) throw callerSignal?.reason ?? deadline.signal.reason ?? new BrowserError('browser.execution_failed', 'Ego Lite check was cancelled');
           return { resolution, output, kind: classifyEgoCheck(output) };
         } finally {
-          await removeRemoteTree(host.files, remoteRunDir);
+          if (exitTracker.exitConfirmed) {
+            await removeRemoteTree(host.files, remoteRunDir);
+          } else {
+            this.log?.warn('Skipped remote Ego probe scratch cleanup because remote process did not confirm exit', { sshHost: host.sshHost, path: remoteRunDir });
+          }
         }
       }
       const resolution = await this.resolve(connection, signal);

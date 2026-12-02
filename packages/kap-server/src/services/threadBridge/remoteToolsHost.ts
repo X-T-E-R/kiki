@@ -286,6 +286,7 @@ interface GlobalMcpHost {
 interface GlobalMcpSlot {
   host?: GlobalMcpHost;
   initPromise?: Promise<GlobalMcpHost | undefined>;
+  syncDirty: boolean;
   disposed: boolean;
 }
 
@@ -349,7 +350,7 @@ function collectEnabledGlobalMcpConfigs(
 function getOrCreateGlobalMcpSlot(core: Scope): GlobalMcpSlot {
   let slot = globalMcpSlots.get(core);
   if (slot !== undefined) return slot;
-  slot = { disposed: false };
+  slot = { syncDirty: false, disposed: false };
   globalMcpSlots.set(core, slot);
   const instantiation = optionalService(core, IInstantiationService);
   instantiation?.onWillDispose(() => {
@@ -435,6 +436,61 @@ async function createGlobalMcpHost(core: Scope, slot: GlobalMcpSlot): Promise<Gl
   return created;
 }
 
+function syncGlobalMcp(
+  slot: GlobalMcpSlot,
+  host: GlobalMcpHost,
+  registry: IMcpRegistryService,
+  initialConfigs: Record<string, McpServerConfig>,
+  initialFingerprint: string,
+): Promise<void> {
+  let flight!: Promise<void>;
+  flight = (async () => {
+    let firstPass = true;
+    do {
+      slot.syncDirty = false;
+      let configs: Record<string, McpServerConfig>;
+      let fingerprint: string;
+      if (firstPass) {
+        firstPass = false;
+        configs = initialConfigs;
+        fingerprint = initialFingerprint;
+      } else {
+        let entries;
+        try {
+          entries = await registry.list();
+        } catch {
+          break;
+        }
+        if (slot.disposed) return;
+        configs = collectEnabledGlobalMcpConfigs(entries);
+        fingerprint = JSON.stringify(configs);
+        const connectedNames = new Set(
+          host.manager.list().filter((entry) => entry.status === 'connected').map((entry) => entry.name),
+        );
+        const stillNeedsSync = host.fingerprint !== fingerprint
+          || Object.keys(configs).some((name) => !connectedNames.has(name));
+        if (!stillNeedsSync) continue;
+      }
+      const currentNames = new Set(host.manager.list().map((entry) => entry.name));
+      for (const stale of currentNames) {
+        if (!Object.hasOwn(configs, stale)) {
+          await host.manager.remove(stale);
+        }
+      }
+      if (slot.disposed) return;
+      await Promise.allSettled(
+        Object.entries(configs).map(([name, cfg]) => host.manager.connect(name, cfg)),
+      );
+      if (!slot.disposed) {
+        host.fingerprint = fingerprint;
+      }
+    } while (slot.syncDirty && !slot.disposed);
+  })().finally(() => {
+    if (host.syncFlight === flight) host.syncFlight = undefined;
+  });
+  return flight;
+}
+
 async function resolveGlobalMcpManager(
   core: Scope,
   materializeCold: boolean,
@@ -478,24 +534,10 @@ async function resolveGlobalMcpManager(
   const fingerprint = JSON.stringify(configs);
   const connectedNames = new Set(host.manager.list().filter((entry) => entry.status === 'connected').map((entry) => entry.name));
   const needsSync = host.fingerprint !== fingerprint || names.some((name) => !connectedNames.has(name));
-  if (needsSync && host.syncFlight === undefined) {
-    const activeHost = host;
-    let flight!: Promise<void>;
-    flight = (async () => {
-      const currentNames = new Set(activeHost.manager.list().map((entry) => entry.name));
-      for (const stale of currentNames) {
-        if (!Object.hasOwn(configs, stale)) {
-          await activeHost.manager.remove(stale);
-        }
-      }
-      await Promise.allSettled(
-        Object.entries(configs).map(([name, cfg]) => activeHost.manager.connect(name, cfg)),
-      );
-      activeHost.fingerprint = fingerprint;
-    })().finally(() => {
-      if (activeHost.syncFlight === flight) activeHost.syncFlight = undefined;
-    });
-    activeHost.syncFlight = flight;
+  if (host.syncFlight !== undefined) {
+    slot.syncDirty = true;
+  } else if (needsSync) {
+    host.syncFlight = syncGlobalMcp(slot, host, registry, configs, fingerprint);
   }
   if (host.syncFlight !== undefined) {
     await waitBounded(host.syncFlight, waitBudgetMs, signal);
@@ -706,6 +748,7 @@ export async function callExportedTool(
   input: BridgeToolsCall,
   targetWorkspaceScope: string,
   signal: AbortSignal,
+  options?: { readonly includeBrowserTools?: boolean },
 ): Promise<BridgeToolsCallResult> {
   signal.throwIfAborted();
   const requestedWorkspaceId = targetWorkspaceScope === '*' ? input.workspaceId : targetWorkspaceScope;
@@ -713,9 +756,11 @@ export async function callExportedTool(
   signal.throwIfAborted();
   const effectiveWorkspaceId = targetWorkspace?.id ?? requestedWorkspaceId;
 
-  const browserCollector = new RemoteAttachmentCollector();
-  const browserResult = await callRemoteBrowserTool(core, input, signal, browserCollector, shapeOutputWithMedia);
-  if (browserResult !== undefined) return browserResult;
+  if (options?.includeBrowserTools !== false) {
+    const browserCollector = new RemoteAttachmentCollector();
+    const browserResult = await callRemoteBrowserTool(core, input, signal, browserCollector);
+    if (browserResult !== undefined) return browserResult;
+  }
 
   const pluginHosts = optionalService(core, IPluginHostService);
   const pluginUsage = optionalService(core, IPluginUsageService);

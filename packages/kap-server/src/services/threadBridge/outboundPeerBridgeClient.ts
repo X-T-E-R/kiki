@@ -576,7 +576,9 @@ export class OutboundPeerBridgeClient {
           : operation === 'tools_list' ? await this.bridge.inboundToolsList(grant, bridgeToolsListSchema.parse(body), signal, {
             includeBrowserTools: hasBridgeCapability(data['capabilities'], BRIDGE_CAPABILITY_BROWSER_TOOLS_V1),
           })
-          : operation === 'tools_call' ? await this.bridge.inboundToolsCall(grant, bridgeToolsCallSchema.parse(body), signal)
+          : operation === 'tools_call' ? await this.bridge.inboundToolsCall(grant, bridgeToolsCallSchema.parse(body), signal, {
+            includeBrowserTools: hasBridgeCapability(data['capabilities'], BRIDGE_CAPABILITY_BROWSER_TOOLS_V1),
+          })
           : await this.bridge.inboundWait(grant, bridgeWaitSchema.parse(body), signal);
         signal.throwIfAborted();
         sendBridgeResponse(

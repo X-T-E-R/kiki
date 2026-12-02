@@ -115,7 +115,8 @@ export function sliceUtf8Chunks(text: string, maxChunkBytes: number): string[] {
     let bytes = 0;
     let end = start;
     while (end < text.length) {
-      const code = text.codePointAt(end);
+      // oxlint-disable-next-line unicorn/prefer-code-point
+      const code = text.charCodeAt(end);
       let charBytes: number;
       let step = 1;
       if (code < 0x80) {
@@ -123,7 +124,8 @@ export function sliceUtf8Chunks(text: string, maxChunkBytes: number): string[] {
       } else if (code < 0x800) {
         charBytes = 2;
       } else if (code >= 0xd800 && code <= 0xdbff && end + 1 < text.length) {
-        const next = text.codePointAt(end + 1);
+        // oxlint-disable-next-line unicorn/prefer-code-point
+        const next = text.charCodeAt(end + 1);
         if (next >= 0xdc00 && next <= 0xdfff) {
           charBytes = 4;
           step = 2;

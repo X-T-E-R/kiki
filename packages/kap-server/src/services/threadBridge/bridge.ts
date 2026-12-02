@@ -934,10 +934,17 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
       includeBrowserTools: options?.includeBrowserTools === true,
     });
   }
-  async inboundToolsCall(grant: BridgeGrant, input: BridgeToolsCall, signal: AbortSignal): Promise<BridgeToolsCallResult> {
+  async inboundToolsCall(
+    grant: BridgeGrant,
+    input: BridgeToolsCall,
+    signal: AbortSignal,
+    options?: { readonly includeBrowserTools?: boolean },
+  ): Promise<BridgeToolsCallResult> {
     this.checkInbound(grant, input, 'tools');
     if (grant.targetScope.workspaceId !== '*' && input.workspaceId !== undefined && input.workspaceId !== grant.targetScope.workspaceId) denied('bridge_target_scope');
-    return callExportedTool(this.core, input, grant.targetScope.workspaceId, signal);
+    return callExportedTool(this.core, input, grant.targetScope.workspaceId, signal, {
+      includeBrowserTools: options?.includeBrowserTools === true,
+    });
   }
   private async resolveInboundTarget(rawTarget: { readonly hostId?: string; readonly workspaceId?: string; readonly sessionId: string }): Promise<ThreadRef> {
     const hostId = rawTarget.hostId === undefined || rawTarget.hostId === '' ? this.admission.identity.hostId : rawTarget.hostId;
@@ -1588,7 +1595,9 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
     const controllers = this.outgoing.get(link.grant.id) ?? new Set<AbortController>(); controllers.add(controller); this.outgoing.set(link.grant.id, controllers);
     try {
       const { credential } = await this.connections.secrets.read<{ credential: string }>({ connectionId: link.grant.id, purpose: 'bridge' });
-      const capabilities = operation === 'tools_list' ? [BRIDGE_CAPABILITY_BROWSER_TOOLS_V1] : undefined;
+      const capabilities = operation === 'tools_list' || operation === 'tools_call'
+        ? [BRIDGE_CAPABILITY_BROWSER_TOOLS_V1]
+        : undefined;
       const sendOverReverseSocket = async (grantId: string): Promise<T> => {
         if (this.peerBridges === undefined) throw new AdmissionError(503, 'peer_bridge_offline');
         const reply = await this.peerBridges.forward(grantId, operation, credential, body, lease.signal, capabilities);
@@ -1808,7 +1817,9 @@ export async function registerSpaceThreadBridge(app: FastifyInstance, core: Scop
         : operation === 'tools_list' ? await bridge.inboundToolsList(grant, bridgeToolsListSchema.parse(req.body), signal, {
           includeBrowserTools: hasBridgeCapability(req.headers[BRIDGE_CAPABILITIES_HEADER], BRIDGE_CAPABILITY_BROWSER_TOOLS_V1),
         })
-        : operation === 'tools_call' ? await bridge.inboundToolsCall(grant, bridgeToolsCallSchema.parse(req.body), signal)
+        : operation === 'tools_call' ? await bridge.inboundToolsCall(grant, bridgeToolsCallSchema.parse(req.body), signal, {
+          includeBrowserTools: hasBridgeCapability(req.headers[BRIDGE_CAPABILITIES_HEADER], BRIDGE_CAPABILITY_BROWSER_TOOLS_V1),
+        })
         : await bridge.inboundWait(grant, bridgeWaitSchema.parse(req.body), signal);
       signal.throwIfAborted(); return { identity: admission.identity, result };
     } finally { detach(); req.raw.off('aborted', stop); reply.raw.off('close', stop); }

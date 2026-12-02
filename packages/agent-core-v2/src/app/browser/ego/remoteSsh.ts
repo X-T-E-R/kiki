@@ -127,6 +127,10 @@ export async function removeRemoteTree(files: IHostFileSystem, dir: string, dept
   }
 }
 
+function withAbort<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  return signal === undefined ? work : abortable(work, signal);
+}
+
 export async function copyRemoteShots(
   remoteFiles: IHostFileSystem,
   remoteShotDir: string,
@@ -137,15 +141,17 @@ export async function copyRemoteShots(
   signal?.throwIfAborted();
   let dirStat;
   try {
-    dirStat = await remoteFiles.lstat(remoteShotDir);
-  } catch {
+    dirStat = await withAbort(remoteFiles.lstat(remoteShotDir), signal);
+  } catch (error) {
+    if (signal?.aborted === true) throw error;
     return [];
   }
   if (!dirStat.isDirectory || dirStat.isSymbolicLink === true) return [];
   let entries: readonly { readonly name: string; readonly isFile: boolean; readonly isSymbolicLink?: boolean }[];
   try {
-    entries = await remoteFiles.readdir(remoteShotDir);
-  } catch {
+    entries = await withAbort(remoteFiles.readdir(remoteShotDir), signal);
+  } catch (error) {
+    if (signal?.aborted === true) throw error;
     return [];
   }
   const copied: string[] = [];
@@ -153,22 +159,31 @@ export async function copyRemoteShots(
   for (const entry of entries) {
     signal?.throwIfAborted();
     if (copied.length >= MAX_REMOTE_EGO_SHOT_FILES) break;
+    const remainingBudget = MAX_REMOTE_EGO_SHOT_BYTES - totalBytes;
+    if (remainingBudget <= 0) break;
     if (!entry.isFile || entry.isSymbolicLink === true) continue;
     if (!isSafeLeafName(entry.name) || !/\.(?:png|jpe?g)$/i.test(entry.name)) continue;
     const remotePath = remoteEgoJoin(remoteShotDir, entry.name);
     let fileStat;
     try {
-      fileStat = await remoteFiles.lstat(remotePath);
-    } catch {
+      fileStat = await withAbort(remoteFiles.lstat(remotePath), signal);
+    } catch (error) {
+      if (signal?.aborted === true) throw error;
       continue;
     }
     if (!fileStat.isFile || fileStat.isSymbolicLink === true) continue;
-    if (fileStat.size <= 0 || fileStat.size > MAX_REMOTE_EGO_SHOT_BYTES || totalBytes + fileStat.size > MAX_REMOTE_EGO_SHOT_BYTES) {
+    if (fileStat.size <= 0 || fileStat.size > remainingBudget) {
       continue;
     }
-    const bytes = await remoteFiles.readBytes(remotePath);
+    let bytes: Uint8Array;
+    try {
+      bytes = await withAbort(remoteFiles.readBytes(remotePath, remainingBudget + 1), signal);
+    } catch (error) {
+      if (signal?.aborted === true) throw error;
+      continue;
+    }
     signal?.throwIfAborted();
-    if (bytes.byteLength <= 0 || bytes.byteLength > MAX_REMOTE_EGO_SHOT_BYTES || totalBytes + bytes.byteLength > MAX_REMOTE_EGO_SHOT_BYTES) {
+    if (bytes.byteLength <= 0 || bytes.byteLength > remainingBudget) {
       continue;
     }
     totalBytes += bytes.byteLength;

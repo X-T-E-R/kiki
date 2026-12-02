@@ -29,7 +29,7 @@ import {
 } from '#/app/browser/ego/resolveCli';
 import {
   EGO_RUN_TIMEOUT_MS, EgoBrowserRuntime, EgoProbeTimeoutError, EgoRunTimeoutError,
-  egoArgv, egoImportArg, egoNumericSpaceId, egoPrelude, egoProgram, egoReadyScript, egoTabBody,
+  egoArgv, egoImportArg, egoNumericSpaceId, egoPrelude, egoProgram, egoReadyScript, egoTabBody, egoTargetKey,
 } from '#/app/browser/ego/runtime';
 import { analyzeEgoScriptBindings } from '#/app/browser/ego/scriptBindings';
 import { runEgoDetectionCommand } from '#/app/browser/ego/process';
@@ -357,9 +357,10 @@ describe('Ego Lite runtime', () => {
     expect(user.calls).toHaveLength(1);
     const spaceFile = join(sessionDir, 'browser-ego-spaces.json');
     const agent = egoSpaceName('s', 'a');
-    files.set(spaceFile, `${JSON.stringify({ a: { connectionId: 'ego-lite', name: agent, spaceId: 'old' } })}\n`);
+    const targetKey = egoTargetKey(connection);
+    files.set(spaceFile, `${JSON.stringify({ a: { connectionId: 'ego-lite', targetKey, name: agent, spaceId: 'old' } })}\n`);
     const newer = scripted(() => {
-      files.set(spaceFile, `${JSON.stringify({ a: { connectionId: 'ego-lite', name: agent, spaceId: 'newer' } })}\n`);
+      files.set(spaceFile, `${JSON.stringify({ a: { connectionId: 'ego-lite', targetKey, name: agent, spaceId: 'newer' } })}\n`);
       return { code: 0, stdout: marked('parsed', true) };
     });
     const newerRuntime = new EgoBrowserRuntime(newer.service, fs, { PATH: '' }, 'linux');
@@ -373,7 +374,7 @@ describe('Ego Lite runtime', () => {
     const sessionDir = 'C:/session';
     const spaceFile = join(sessionDir, 'browser-ego-spaces.json');
     const agent = egoSpaceName('s', 'a');
-    files.set(spaceFile, `${JSON.stringify({ a: { connectionId: 'ego-lite', name: agent, spaceId: 'old' } })}\n`);
+    files.set(spaceFile, `${JSON.stringify({ a: { connectionId: 'ego-lite', targetKey: egoTargetKey(connection), name: agent, spaceId: 'old' } })}\n`);
     const proc = scripted(() => ({ code: 0, stdout: marked('old', true) }));
     const runtime = new EgoBrowserRuntime(proc.service, fs, { PATH: '' }, 'linux');
     await runtime.runAgent({ connection, sessionDir, sessionId: 's', agentId: 'a', body: 'x' });
@@ -1174,7 +1175,7 @@ describe('Ego Lite numeric spaceId liveness and zombie-window prevention', () =>
       { id: 153, name: 'other-user-space', profileId: 'Profile 6', ownership: 'agentDelegatedToUser', closed: false, tabs: [{ targetId: 't-153', url: 'https://example.test', openedBy: 'unknown' }] },
     ]);
     const { files, fs } = memoryFs([versioned]);
-    files.set(spaceFile, `${JSON.stringify({ a: { connectionId: 'ego-lite', name: expectedName, spaceId: '177' } })}\n`);
+    files.set(spaceFile, `${JSON.stringify({ a: { connectionId: 'ego-lite', targetKey: egoTargetKey(profileConnection), name: expectedName, spaceId: '177' } })}\n`);
     const runtime = new EgoBrowserRuntime(simulatedProcessService(files, sim), fs, { PATH: '' }, 'linux');
 
     const attached = await runtime.runAgent({
@@ -1199,7 +1200,7 @@ describe('Ego Lite numeric spaceId liveness and zombie-window prevention', () =>
     expect([...sim.spaces.values()].some((space) => space.name === '177')).toBe(false);
     expect(recreated.binding.spaceId).toBe('201');
     expect(JSON.parse(files.get(spaceFile) ?? '{}')).toEqual({
-      a: { connectionId: 'ego-lite', name: expectedName, spaceId: '201' },
+      a: { connectionId: 'ego-lite', targetKey: 'local\0desk', name: expectedName, spaceId: '201' },
     });
   });
 
@@ -1602,6 +1603,7 @@ describe('Ego Lite lazy script binding and subagent disposal cleanup', () => {
       const savedAfterDelegated = JSON.parse(files.get(join(sessionDir, 'browser-ego-spaces.json')) ?? '{}') as Record<string, unknown>;
       expect(savedAfterDelegated['agent-10']).toEqual({
         connectionId: 'ego-lite',
+        targetKey: 'local\0desk',
         name: egoSpaceName('s', 'agent-10'),
         spaceId: String(delegatedPrimary.id),
       });
@@ -2130,11 +2132,11 @@ function createFakeSshKaos(options: {
       addParents(key);
       remoteFiles.set(key, Buffer.from(data));
     },
-    readBytes: async (p: string) => {
+    readBytes: async (p: string, n?: number) => {
       const key = normPath(p);
       const data = remoteFiles.get(key);
       if (data === undefined) throw new KaosFileNotFoundError(`missing ${key}`);
-      return data;
+      return n === undefined ? data : data.subarray(0, n);
     },
     remove: async (p: string) => {
       const key = normPath(p);
@@ -2293,7 +2295,8 @@ describe('Remote SSH Ego Lite (Topology 1)', () => {
       return fakeMac.ssh;
     });
     ix.stub(ISshHostService, { connect: sshConnect } as unknown as ISshHostService);
-    const control = ix.createInstance(BrowserControlService);
+    ix.set(IBrowserControlService, new SyncDescriptor(BrowserControlService));
+    const control = ix.get(IBrowserControlService);
     const ctx: BrowserRequestContext = {
       caller: { sessionId: 's-mac', agentId: 'sub-1' },
       sessionDir: 'C:/local-sessions/s-mac',
@@ -2416,7 +2419,8 @@ describe('Remote SSH Ego Lite (Topology 1)', () => {
     ix.stub(IHostProcessService, { spawn: vi.fn() });
     ix.stub(IHostFileSystem, localFs);
     ix.stub(ISshHostService, { connect: async () => fakeWin.ssh } as unknown as ISshHostService);
-    const control = ix.createInstance(BrowserControlService);
+    ix.set(IBrowserControlService, new SyncDescriptor(BrowserControlService));
+    const control = ix.get(IBrowserControlService);
     const ctx: BrowserRequestContext = {
       caller: { sessionId: 's-win', agentId: 'main' },
       sessionDir: '/local-sessions/s-win',
@@ -2482,8 +2486,11 @@ describe('Remote SSH Ego Lite (Topology 1)', () => {
     expect(denied.isError).toBe(true);
   });
 
-  it('enforces lstat, safe filenames, and byte/file caps in copyRemoteShots and refuses symlink roots in removeRemoteTree', async () => {
-    const readSpy = vi.fn(async (p: string) => Buffer.from(`data:${p}`, 'utf8'));
+  it('enforces lstat, safe filenames, bounded readBytes budgets, abort handling, and refuses symlink roots in removeRemoteTree', async () => {
+    const readSpy = vi.fn(async (p: string, n?: number) => {
+      if (p.endsWith('/growing.png')) return Buffer.alloc(n ?? MAX_REMOTE_EGO_SHOT_BYTES + 1, 7);
+      return Buffer.from(`data:${p}`, 'utf8');
+    });
     const removeSpy = vi.fn(async () => undefined);
     const remoteFs = {
       lstat: async (p: string) => {
@@ -2495,6 +2502,7 @@ describe('Remote SSH Ego Lite (Topology 1)', () => {
       },
       readdir: async () => [
         { name: 'ok.png', isFile: true, isDirectory: false, isSymbolicLink: false },
+        { name: 'growing.png', isFile: true, isDirectory: false, isSymbolicLink: false },
         { name: 'link.png', isFile: true, isDirectory: false, isSymbolicLink: true },
         { name: '../escape.png', isFile: true, isDirectory: false, isSymbolicLink: false },
         { name: 'huge.png', isFile: true, isDirectory: false, isSymbolicLink: false },
@@ -2510,11 +2518,78 @@ describe('Remote SSH Ego Lite (Topology 1)', () => {
     const copied = await copyRemoteShots(remoteFs, '/remote/shots', localFs, '/local/shots');
     expect(copied).toHaveLength(1);
     expect(copied[0]).toContain('ok.png');
-    expect(readSpy).toHaveBeenCalledTimes(1);
-    expect(readSpy).toHaveBeenCalledWith('/remote/shots/ok.png');
+    expect(readSpy).toHaveBeenCalledTimes(2);
+    expect(readSpy).toHaveBeenNthCalledWith(1, '/remote/shots/ok.png', MAX_REMOTE_EGO_SHOT_BYTES + 1);
+    const okBytes = Buffer.byteLength('data:/remote/shots/ok.png', 'utf8');
+    expect(readSpy).toHaveBeenNthCalledWith(2, '/remote/shots/growing.png', MAX_REMOTE_EGO_SHOT_BYTES - okBytes + 1);
+
+    const ac = new AbortController();
+    const slowFs = {
+      lstat: () => new Promise<never>(() => {}),
+    } as unknown as IHostFileSystem;
+    const abortedCopy = copyRemoteShots(slowFs, '/remote/shots', localFs, '/local/shots', ac.signal);
+    ac.abort(new Error('copy-aborted'));
+    await expect(abortedCopy).rejects.toThrow('copy-aborted');
 
     await removeRemoteTree(remoteFs, '/remote/symlink-root');
     expect(removeSpy).not.toHaveBeenCalled();
+  });
+
+  it('skips remote probe script and scratch deletion when remote process does not confirm exit', async () => {
+    vi.useFakeTimers();
+    const macCli = '/Applications/ego lite.app/Contents/MacOS/ego-browser';
+    const remoteFiles = new Map<string, Buffer>([[macCli, Buffer.from('bin')]]);
+    const remoteDirs = new Set<string>(['/Users/alice', '/Applications/ego lite.app/Contents/MacOS']);
+    const removeSpy = vi.fn(async () => undefined);
+    const remoteHost = {
+      sshHost: 'mac-hung',
+      platform: 'darwin' as const,
+      homeDir: '/Users/alice',
+      files: {
+        stat: async (p: string) => ({ isFile: remoteFiles.has(p), isDirectory: remoteDirs.has(p), size: remoteFiles.get(p)?.byteLength ?? 0 }),
+        lstat: async (p: string) => ({ isFile: remoteFiles.has(p), isDirectory: remoteDirs.has(p), isSymbolicLink: false, size: remoteFiles.get(p)?.byteLength ?? 0 }),
+        readdir: async () => [],
+        mkdir: async (p: string) => { remoteDirs.add(p); },
+        writeText: async (p: string, data: string) => { remoteFiles.set(p, Buffer.from(data, 'utf8')); },
+        remove: removeSpy,
+      } as unknown as IHostFileSystem,
+      processes: {
+        spawn: vi.fn(async () => ({
+          pid: 99,
+          exitCode: null,
+          stdin: Readable.from([]),
+          stdout: new PassThrough(),
+          stderr: new PassThrough(),
+          wait: () => new Promise<number>(() => {}),
+          kill: vi.fn(async () => undefined),
+          dispose: vi.fn(async () => undefined),
+        })),
+      } as unknown as IHostProcessService,
+    };
+    const warn = vi.fn();
+    const runtime = new EgoBrowserRuntime(
+      { spawn: vi.fn() } as unknown as IHostProcessService,
+      memoryFs([]).fs,
+      { PATH: '' },
+      'linux',
+      { warn },
+      async () => remoteHost,
+    );
+    const ac = new AbortController();
+    const probed = runtime.probe(
+      { id: 'ego-mac', type: 'ego-lite', name: 'Hung Mac', enabled: true, sshHost: 'mac-hung', cliPath: macCli },
+      ac.signal,
+    ).catch((error: unknown) => error);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      ac.abort(new Error('probe-cancel'));
+      await vi.advanceTimersByTimeAsync(3_500);
+      expect(await probed).toEqual(new Error('probe-cancel'));
+      expect(removeSpy).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('isolates Ego leases by targetKey when a connection is retargeted and rejects mid-approval target drift', async () => {
@@ -2575,7 +2650,8 @@ describe('Remote SSH Ego Lite (Topology 1)', () => {
     ix.stub(IHostProcessService, { spawn: vi.fn() });
     ix.stub(IHostFileSystem, localFs);
     ix.stub(ISshHostService, { connect: async (id: string) => id === 'host-a' ? hostA.ssh : hostB.ssh } as unknown as ISshHostService);
-    const control = ix.createInstance(BrowserControlService);
+    ix.set(IBrowserControlService, new SyncDescriptor(BrowserControlService));
+    const control = ix.get(IBrowserControlService);
     const ctx: BrowserRequestContext = {
       caller: { sessionId: 's-retarget', agentId: 'sub-retarget' },
       sessionDir: '/local-sessions/s-retarget',
@@ -2593,6 +2669,20 @@ describe('Remote SSH Ego Lite (Topology 1)', () => {
       await control.invoke({ browser: 'ego-shared', tool: 'browser__ego_run', args: { script: '2' }, caller: ctx.caller, requestContext: ctx });
       const hostBScript = seenScripts.find((entry) => entry.host === 'host-b' && !entry.src.includes('kiki-ego-ready'))?.src ?? '';
       expect(hostBScript).not.toContain('\\"spaceId\\":41');
+
+      expect(egoTargetKey({ id: 'ego-local', type: 'ego-lite', name: 'Local', enabled: true })).toBeUndefined();
+      expect(egoTargetKey({ id: 'ego-local', type: 'ego-lite', name: 'Local', enabled: true, serverName: 'srv-a' })).toBe('local\0srv-a');
+      expect(egoTargetKey({ id: 'ego-ssh', type: 'ego-lite', name: 'SSH', enabled: true, sshHost: 'host-a' })).toBe('ssh:host-a\0');
+      expect(egoTargetKey({ id: 'ego-ssh', type: 'ego-lite', name: 'SSH', enabled: true, sshHost: 'host-a', serverName: 'srv-a' })).toBe('ssh:host-a\0srv-a');
+
+      await expect(control.invoke({
+        browser: 'ego-shared',
+        tool: 'browser__ego_run',
+        args: { script: '3' },
+        caller: ctx.caller,
+        requestContext: ctx,
+        expectedTarget: { sshHost: 'host-a' },
+      })).rejects.toMatchObject({ code: 'browser.requires_action' });
 
       const runtime = { identity: { runtimeId: 'local' } } as Runtime;
       let driftConn: BrowserResolvedConnection = { id: 'ego-shared', type: 'ego-lite', name: 'Shared Ego', enabled: true, sshHost: 'host-a' };

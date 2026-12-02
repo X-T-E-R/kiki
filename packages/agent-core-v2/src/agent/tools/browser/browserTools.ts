@@ -441,9 +441,16 @@ export class AgentBrowserService extends Disposable implements IAgentBrowserServ
       const browser = await this.choose(input.browser ?? pinnedTarget?.id, 'operate');
       const connection = await this.store.resolve(browser);
       if (connection.type !== 'ego-lite') throw new BrowserError('browser.unsupported', 'browser__ego_run runs on an Ego Lite connection');
+      const expectedTarget = pinnedTarget === undefined
+        ? undefined
+        : { sshHost: pinnedTarget.sshHost, serverName: pinnedTarget.serverName };
+      const actualSshHost = connection.sshHost?.trim() || undefined;
+      const actualServerName = connection.serverName?.trim() || undefined;
+      const pinnedSshHost = pinnedTarget?.sshHost?.trim() || undefined;
+      const pinnedServerName = pinnedTarget?.serverName?.trim() || undefined;
       if (
         pinnedTarget !== undefined
-        && (connection.id !== pinnedTarget.id || connection.sshHost !== pinnedTarget.sshHost || connection.serverName !== pinnedTarget.serverName)
+        && (connection.id !== pinnedTarget.id || actualSshHost !== pinnedSshHost || actualServerName !== pinnedServerName)
       ) {
         throw new BrowserError('browser.requires_action', 'Ego Lite connection target changed after approval; retry the call to re-approve against the updated target.');
       }
@@ -452,6 +459,7 @@ export class AgentBrowserService extends Disposable implements IAgentBrowserServ
       const result = await this.control.invoke({
         browser, caller, requestContext: this.requestContext(ctx), tool: 'browser__ego_run', args,
         tab: this.selections.get(browser)?.tab,
+        expectedTarget,
       }, signal);
       return await this.output(result, ctx);
     } catch (error) { return this.error(error); }

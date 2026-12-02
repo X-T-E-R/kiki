@@ -1107,6 +1107,15 @@ export class BrowserControlService implements IBrowserControlService {
     await this.assertAdmission(live);
     input.assertToolAllowed?.();
     signal?.throwIfAborted();
+    if (input.expectedTarget !== undefined) {
+      const actualSshHost = live.connection.type === 'ego-lite' ? (live.connection.sshHost?.trim() || undefined) : undefined;
+      const actualServerName = live.connection.type === 'ego-lite' ? (live.connection.serverName?.trim() || undefined) : undefined;
+      const expectedSshHost = input.expectedTarget.sshHost?.trim() || undefined;
+      const expectedServerName = input.expectedTarget.serverName?.trim() || undefined;
+      if (actualSshHost !== expectedSshHost || actualServerName !== expectedServerName) {
+        throw new BrowserError('browser.requires_action', 'Ego Lite connection target changed after approval; retry the call to re-approve against the updated target.');
+      }
+    }
     if (input.tool === 'agent_browser_window_new' || /^agent_browser_(?:window_|frame_)/.test(input.tool)) {
       throw new BrowserError('browser.unsupported', 'The Ego Lite Page API has no window or frame method');
     }
