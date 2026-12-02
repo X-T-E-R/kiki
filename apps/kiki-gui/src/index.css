@@ -2092,15 +2092,48 @@ div:has(> [data-mobile-composer-dock]) [data-transcript-scroll] {
 .kiki-md:not(.kiki-md--edges) > *:last-child {
   margin-bottom: 0;
 }
-/* Streaming-prefix chunks (splitPrefixSegments in Transcript.tsx) render as
- * sibling plain-block `.kiki-md--edges` wrappers with their natural edge
- * margins PRESERVED: the wrappers are unstyled block boxes (no padding,
- * border, or BFC), so the margins of adjacent chunks' edge blocks collapse
- * through them exactly as they would between blocks of a single parsed
- * document (CSS 2.1 margin collapsing — no fixed-gap approximation to
- * maintain). This works because these typography rules are unlayered and
- * therefore win over Streamdown's structural utilities (space-y / first-
- * last-child edge zeroing) wherever an element has a kiki margin. */
+/* Single-root streaming Markdown blocks (`.kiki-md-blocks` in Markdown.tsx)
+ * and any `.kiki-md--edges` wrapper preserve natural block margins so adjacent
+ * blocks collapse cleanly via CSS 2.1 margin collapsing without layout shift
+ * when streaming settles.
+ * Scoped to `[data-streaming-caret='native']` so Output Layer chunks never get
+ * a duplicate caret, and painted with zero inline advance (`width: 0; margin: 0`
+ * + `transform: translateX(1px)`) so removing `data-streaming` never wraps or
+ * shifts the last line by even a subpixel. */
+[data-assistant-prose][data-streaming='true'][data-streaming-caret='native'] :where(
+  .kiki-md > p:last-child,
+  .kiki-md-blocks > .kiki-md-block:last-child > :is(p, h1, h2, h3, h4, h5, h6):last-child,
+  .kiki-md-blocks > .kiki-md-block:last-child > blockquote:last-child > :is(p, h1, h2, h3, h4, h5, h6):last-child,
+  .kiki-md-blocks > .kiki-md-block:last-child > :is(ul, ol):last-child :is(li:last-child:not(:has(p, ul, ol))):not(li:not(:last-child) *),
+  .kiki-md-blocks > .kiki-md-block:last-child > :is(ul, ol):last-child :is(li:last-child:not(:has(ul, ol)) > p:last-child):not(li:not(:last-child) *),
+  .kiki-md-blocks > .kiki-md-block:last-child > .kiki-cb:last-child [data-streamdown='code-block-body'] pre > code:not(:has(> span)),
+  .kiki-md-blocks > .kiki-md-block:last-child > .kiki-cb:last-child [data-streamdown='code-block-body'] pre > code > span:last-child,
+  .kiki-md-blocks > .kiki-md-block:last-child > .kiki-md-table-wrap:last-child table > tbody > tr:last-child > td:last-child,
+  .kiki-md-blocks > .kiki-md-block:last-child > .kiki-md-table-wrap:last-child table:not(:has(tbody tr)) > thead > tr:last-child > th:last-child
+)::after {
+  content: '▍';
+  display: inline-block;
+  width: 0;
+  height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  overflow: visible;
+  line-height: 0;
+  vertical-align: baseline;
+  transform: translateX(1px);
+  font-family: var(--font-mono);
+  color: var(--color-accent);
+  animation: kiki-caret-breath var(--kiki-motion-caret, 1100ms) var(--kiki-ease-loop, ease-in-out) infinite;
+  pointer-events: none;
+  user-select: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-assistant-prose][data-streaming='true'][data-streaming-caret='native'] *::after {
+    animation: none;
+    opacity: 1;
+  }
+}
 .kiki-md p {
   margin: 0.55em 0;
 }

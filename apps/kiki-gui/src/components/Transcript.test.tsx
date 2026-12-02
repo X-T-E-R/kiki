@@ -101,8 +101,6 @@ import { FloorNavRail, resolveVirtualFloorId } from './FloorNavRail';
 import {
   filterMediaNotRenderedInText,
   mergeSubagentRows,
-  splitPrefixSegments,
-  splitStreamingText,
   subagentAutoForm,
   Transcript,
   TranscriptLoading,
@@ -114,6 +112,12 @@ import { composerInput, setComposerInputValue } from './composerInputTestUtils';
 import { ConversationShell } from './ConversationShell';
 import { SessionRouteView } from './SessionView';
 import { displayUserMessageText, editableUserMessageText } from './message/messageSource';
+import { MessageViewContext } from './message/messageViewContext';
+import {
+  TranscriptRowDispatcher,
+  type TranscriptRowDispatcherSharedProps,
+  type TranscriptRowRenderers,
+} from './timeline/TranscriptRowDispatcher';
 
 vi.mock('./markdown/streamdown-plugins', async (importOriginal) => {
   const original = await importOriginal<typeof import('./markdown/streamdown-plugins')>();
@@ -229,90 +233,6 @@ async function renderSettled(root: Root, node: ReactNode, connected = false, ini
   else await paint(node);
 }
 
-/**
- * Serialize the block-level markdown content of every `.kiki-md` in the
- * container, joined in document order. Streamdown wraps its blocks in an
- * inner structural div (`space-y-4 …`); chunking legitimately produces one
- * such wrapper per chunk, so the comparison unwraps it and compares the
- * concatenation of the actual block trees. The plain-prose fast path has no
- * inner wrapper (a bare `<p>`), which is kept as-is.
- */
-function blocksHtml(container: HTMLDivElement): string {
-  return [...container.querySelectorAll('.kiki-md')]
-    .map((element) => {
-      const inner = element.firstElementChild;
-      return inner instanceof HTMLDivElement && element.childElementCount === 1
-        ? inner.innerHTML
-        : element.innerHTML;
-    })
-    .join('');
-}
-
-/** Whole-document reference render. */
-async function fullHtml(root: Root, container: HTMLDivElement, prefix: string): Promise<string> {
-  await renderSettled(root, <Markdown text={prefix} />);
-  return blocksHtml(container);
-}
-
-/** Chunked render, structured exactly like AssistantMessage. */
-async function segmentedHtml(root: Root, container: HTMLDivElement, prefix: string): Promise<string> {
-  const segments = splitPrefixSegments(prefix);
-  await renderSettled(
-    root,
-    <div className="kiki-md-segments">
-      {segments.map((segment, index) => (
-        <Markdown key={index} text={segment} preserveEdgeMargins />
-      ))}
-    </div>,
-  );
-  return blocksHtml(container);
-}
-
-/** Deterministic irregular append sizes, so deltas cross boundaries at
- * many different offsets within tokens. */
-const STEP_SIZES = [1, 3, 7, 2, 11, 5, 13, 4];
-
-/**
- * Replay the stream append-by-append; at every step where the settled
- * prefix advanced, the chunked render must equal the whole-document render.
- *
- * Each comparison uses FRESH roots: what is being verified is the semantic
- * property "for any settled prefix, chunk-local parsing produces the same
- * block tree as whole-document parsing". Reusing roots across steps would
- * additionally race Streamdown's internal `startTransition` block commits
- * (which lag by several macrotasks and are briefly stale by design in
- * production too) — eventually consistent, but not step-wise comparable.
- */
-async function expectStreamingEquivalence(fullText: string): Promise<void> {
-  let cursor = 0;
-  let step = 0;
-  let previousPrefix = '';
-  let comparisons = 0;
-  while (cursor < fullText.length) {
-    cursor = Math.min(fullText.length, cursor + STEP_SIZES[step % STEP_SIZES.length]!);
-    step += 1;
-    const { prefix } = splitStreamingText(fullText.slice(0, cursor));
-    if (prefix === previousPrefix) continue;
-    previousPrefix = prefix;
-    const full = makeRoot();
-    const segmented = makeRoot();
-    const expected = await fullHtml(full.root, full.container, prefix);
-    const actual = await segmentedHtml(segmented.root, segmented.container, prefix);
-    comparisons += 1;
-    expect(
-      actual,
-      `chunked render diverged at prefix length ${prefix.length}:\n--- prefix ---\n${prefix}\n--- whole-document ---\n${expected}`,
-    ).toBe(expected);
-  }
-  expect(comparisons).toBeGreaterThan(0);
-}
-
-function repeatTo(unit: string, minLength: number): string {
-  let text = '';
-  while (text.length < minLength) text += unit;
-  return text;
-}
-
 beforeAll(() => {
   localStorage.setItem('kiki.locale', 'en');
   vi.stubGlobal('__KIKI_PROXY_TARGET__', 'http://127.0.0.1:58627');
@@ -393,63 +313,397 @@ afterAll(async () => {
   vi.unstubAllGlobals();
 });
 
-describe('splitPrefixSegments streaming differential', () => {
-  it('keeps a >2KiB tilde fence with blank lines as one code block', { timeout: 60_000 }, async () => {
-    const body = repeatTo('const answer = 42; // filler line inside the fence\n\n', 2600);
-    const text = `Intro paragraph.\n\n~~~text\n${body}~~~\n\nClosing paragraph with **bold** text.`;
-    // Guard the reviewer's reproduction directly: exactly one fence chrome.
-    await expectStreamingEquivalence(text);
-    const probe = makeRoot();
-    await renderSettled(probe.root, <Markdown text={splitStreamingText(text).prefix} />);
-    expect(probe.container.querySelectorAll('.kiki-cb')).toHaveLength(1);
+describe('AssistantMessage single-root zero-unmount streaming cutover', () => {
+  it('preserves committed prefix DOM node identity across streaming appends and streaming: true -> false inside Transcript', async () => {
+    const prefix = [
+      '# Live Stream Heading',
+      '',
+      'Committed intro paragraph before code.',
+      '',
+      '```ts',
+      'export const stable = 42;',
+      '```',
+      '',
+      '| Metric | Value |',
+      '| --- | --- |',
+      '| Unmounts | 0 |',
+      '',
+      '',
+    ].join('\n');
+
+    const { root, container } = makeRoot();
+    const draw = (text: string, streaming: boolean) =>
+      virtualTranscript({
+        ...transcriptState([
+          userBlock({ id: 'u-stream-1', text: 'Explain the cutover', turnId: 't1' }),
+          assistantBlock('a-stream-1', text, { streaming, turnId: 't1' }),
+        ]),
+        busy: streaming,
+      });
+
+    await renderSettled(root, draw(`${prefix}Streaming tail part 1`, true));
+    await settleVirtualizer();
+
+    const prose = container.querySelector<HTMLElement>('[data-block-id="a-stream-1"] [data-assistant-prose]')!;
+    expect(prose).not.toBeNull();
+    expect(prose.getAttribute('data-streaming')).toBe('true');
+    expect(prose.getAttribute('data-streaming-caret')).toBe('native');
+    expect(prose.querySelector('.kiki-prose-tail')).toBeNull();
+    expect(prose.querySelector('.kiki-md-segments')).toBeNull();
+
+    const mdRootBefore = prose.querySelector<HTMLElement>('[data-source-block-id="a-stream-1"]')!;
+    const h1Before = prose.querySelector('h1')!;
+    const pBefore = prose.querySelector('p')!;
+    const codeBefore = prose.querySelector('.kiki-cb')!;
+    const tableBefore = prose.querySelector('table')!;
+    expect(mdRootBefore).not.toBeNull();
+    expect(h1Before.textContent).toBe('Live Stream Heading');
+    expect(pBefore.textContent).toBe('Committed intro paragraph before code.');
+    expect(codeBefore.textContent).toContain('export const stable = 42;');
+    expect(tableBefore.textContent).toContain('Unmounts');
+
+    for (const tail of [
+      'Streaming tail part 1, adding **bold',
+      'Streaming tail part 1, adding **bold** text',
+      'Streaming tail part 1, adding **bold** text and final sentence.',
+    ]) {
+      await renderSettled(root, draw(`${prefix}${tail}`, true));
+    }
+
+    await renderSettled(root, draw(`${prefix}Streaming tail part 1, adding **bold** text and final sentence.`, false));
+
+    expect(prose.getAttribute('data-streaming')).toBeNull();
+    expect(prose.getAttribute('data-streaming-caret')).toBeNull();
+    expect(prose.querySelector('[data-source-block-id="a-stream-1"]')).toBe(mdRootBefore);
+    expect(prose.querySelector('h1')).toBe(h1Before);
+    expect(prose.querySelector('p')).toBe(pBefore);
+    expect(prose.querySelector('.kiki-cb')).toBe(codeBefore);
+    expect(prose.querySelector('table')).toBe(tableBefore);
+    expect(prose.querySelector('[data-streamdown="strong"]')?.textContent).toBe('bold');
   });
 
-  it('keeps a >2KiB backtick fence with blank lines as one code block', { timeout: 60_000 }, async () => {
-    const body = repeatTo('line of generated output that pads the fence\n\n', 2600);
-    const text = `Before the fence.\n\n\`\`\`log\n${body}\`\`\`\n\nAfter the fence.`;
-    await expectStreamingEquivalence(text);
-    const probe = makeRoot();
-    await renderSettled(probe.root, <Markdown text={splitStreamingText(text).prefix} />);
-    expect(probe.container.querySelectorAll('.kiki-cb')).toHaveLength(1);
+  it('attaches zero scroll-root MutationObservers during normal streaming when Find is closed and ResizeObserver is live', async () => {
+    const NativeMutationObserver = globalThis.MutationObserver;
+    const NativeResizeObserver = globalThis.ResizeObserver;
+    const uaSpy = vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue(
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36',
+    );
+    const observedScrollTargets: Node[] = [];
+    class SpyMutationObserver extends NativeMutationObserver {
+      override observe(target: Node, options?: MutationObserverInit): void {
+        if (target instanceof HTMLElement && target.hasAttribute('data-transcript-scroll')) {
+          observedScrollTargets.push(target);
+        }
+        super.observe(target, options);
+      }
+    }
+    vi.stubGlobal('MutationObserver', SpyMutationObserver);
+    vi.stubGlobal('ResizeObserver', class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    });
+
+    try {
+      const { root } = makeRoot();
+      const draw = (text: string, streaming: boolean) =>
+        virtualTranscript({
+          ...transcriptState([
+            userBlock({ id: 'u-mo-1', text: 'Stream cleanly', turnId: 't1' }),
+            assistantBlock('a-mo-1', text, { streaming, turnId: 't1' }),
+          ]),
+          busy: streaming,
+        });
+
+      await renderSettled(root, draw('First chunk.', true));
+      await renderSettled(root, draw('First chunk.\n\nSecond chunk **streaming**.', true));
+      await renderSettled(root, draw('First chunk.\n\nSecond chunk **streaming**.', false));
+
+      expect(observedScrollTargets).toHaveLength(0);
+    } finally {
+      uaSpy.mockRestore();
+      vi.stubGlobal('MutationObserver', NativeMutationObserver);
+      vi.stubGlobal('ResizeObserver', NativeResizeObserver);
+    }
   });
 
-  it('renders a >2KiB loose list identically across chunk boundaries', { timeout: 60_000 }, async () => {
-    const items = repeatTo('- List item with enough prose to fill out the row nicely.\n\n', 2400);
-    const text = `Lead-in.\n\n${items}Trailing paragraph.`;
-    await expectStreamingEquivalence(text);
+  it('updates mounted question speaker head on MessageViewContext persona change and refreshes Row 0 TopEdge onLoadOlder callback', async () => {
+    const questionBlock: Block = {
+      kind: 'question',
+      id: 'q-persona-live',
+      request: {
+        question_id: 'q-persona-live',
+        session_id: 'session-test',
+        created_at: '2026-01-01T00:00:00.000Z',
+        questions: [{ id: 'q1', question: 'Proceed with rollout?', header: 'Rollout', options: [{ id: 'yes', label: 'Yes', description: 'Continue' }], multi_select: false }],
+      },
+      outcome: undefined,
+    };
+    const state = transcriptState([questionBlock], { hasMoreHistory: true });
+    const firstLoad = vi.fn(async () => false);
+    const secondLoad = vi.fn(async () => false);
+
+    const { root, container } = makeRoot();
+    const renderWith = (personaName: string, onLoadOlder: () => Promise<boolean>) =>
+      renderSettled(
+        root,
+        <I18nProvider>
+          <MessageViewContext.Provider
+            value={{
+              persona: { id: 'p-live', name: personaName },
+              internalProse: false,
+            }}
+          >
+            <Transcript
+              state={state}
+              agentId="main"
+              view="message"
+              onLoadOlder={onLoadOlder}
+              onResolveApproval={async () => undefined}
+              onAnswerQuestion={async () => undefined}
+              onDismissQuestion={async () => undefined}
+            />
+          </MessageViewContext.Provider>
+        </I18nProvider>,
+      );
+
+    await renderWith('Nia Alpha', firstLoad);
+    await settleVirtualizer();
+    expect(container.textContent).toContain('Nia Alpha');
+
+    // Clear any initial auto-load call, then update ONLY persona in context and
+    // onLoadOlder callback while keeping `state` identical.
+    firstLoad.mockClear();
+    await renderWith('Nia Beta', secondLoad);
+    expect(container.textContent).toContain('Nia Beta');
+    expect(container.textContent).not.toContain('Nia Alpha');
+
+    const loadOlderBtn = container.querySelector<HTMLButtonElement>('[data-mobile-load-older]');
+    expect(loadOlderBtn).not.toBeNull();
+    await act(async () => { click(loadOlderBtn!); });
+    expect(firstLoad).not.toHaveBeenCalled();
+    expect(secondLoad).toHaveBeenCalledTimes(1);
   });
 
-  it('renders blockquote runs with blank lines identically', { timeout: 60_000 }, async () => {
-    const quotes = repeatTo('> A quoted line that carries some prose weight.\n\n', 2400);
-    const text = `Before the quotes.\n\n${quotes}After the quotes.`;
-    await expectStreamingEquivalence(text);
-  });
+  it('skips untouched committed row renders on tail streaming deltas in both Process View and Message View while updating changed quotes', async () => {
+    const processCounts = new Map<string, number>();
+    const messageCounts = new Map<string, number>();
+    const lastQuotedText = new Map<string, string | undefined>();
+    const noopAsync = async () => undefined;
+    const noop = () => undefined;
+    const emptyMap = new Map<string, never>();
+    const emptySet = new Set<string>();
+    const supersededLookup = {
+      isCompactionSuperseded: () => false,
+      isModelSwitchSuperseded: () => false,
+      isTurnSuperseded: () => false,
+    };
+    const fakeVirtualizer = {
+      measureElement: () => undefined,
+    } as unknown as import('@tanstack/react-virtual').Virtualizer<HTMLDivElement, HTMLDivElement>;
 
-  it('falls back to single-document parsing when reference definitions exist', { timeout: 60_000 }, async () => {
-    const text =
-      'See [the first link][ref-a] early on.\n\n' +
-      `${repeatTo('An intervening paragraph of prose.\n\n', 1200)}\n` +
-      '[ref-a]: https://example.test/first\n' +
-      '[ref-b]: https://example.test/second\n\n' +
-      'Later text uses [the second link][ref-b] and a bare <https://example.test>.';
-    // The fallback must actually engage for this fixture…
-    expect(splitPrefixSegments(text)).toHaveLength(1);
-    // …and the prefix built from every append step still matches the
-    // whole-document render (trivially true in fallback, so this pins the
-    // fallback itself against regressions).
-    await expectStreamingEquivalence(text);
-  });
+    const renderers: TranscriptRowRenderers<TranscriptRowActions> = {
+      ProcessRow: ({ node }) => {
+        processCounts.set(node.id, (processCounts.get(node.id) ?? 0) + 1);
+        return <div data-spy-process={node.id}>{node.id}</div>;
+      },
+      MessageRow: ({ node, quotedBlock }) => {
+        messageCounts.set(node.id, (messageCounts.get(node.id) ?? 0) + 1);
+        lastQuotedText.set(node.id, quotedBlock?.kind === 'user' ? quotedBlock.text : quotedBlock?.kind === 'message' ? quotedBlock.text : undefined);
+        return <div data-spy-message={node.id}>{node.id}</div>;
+      },
+      QuestionSpeakerHead: () => <div />,
+      renderTopEdge: () => null,
+      renderTurnPreviewLease: () => null,
+      renderTurnStepsContinuation: () => null,
+      renderOffshootRail: () => null,
+    };
 
-  it('renders mixed prose (headings, lists, table, hr, inline code) identically', { timeout: 60_000 }, async () => {
-    const section =
-      '## Section heading\n\n' +
-      'A paragraph with **bold**, *italic*, `inline code`, and a [link](https://example.test).\n\n' +
-      '- tight item one\n- tight item two\n\n' +
-      '| col a | col b |\n| --- | --- |\n| 1 | 2 |\n\n' +
-      '---\n\n' +
-      '> a short quote\n\n';
-    const text = repeatTo(section, 2600);
-    await expectStreamingEquivalence(text);
+    const makeShared = (view: 'process' | 'message'): TranscriptRowDispatcherSharedProps<TranscriptRowActions> => ({
+      agentId: 'main',
+      view,
+      visible: true,
+      readOnly: false,
+      crossThreadBubble: true,
+      quietSettledErrors: false,
+      approvalShortcutHints: false,
+      agentNames: emptyMap,
+      senderIdentities: emptyMap,
+      childBlocks: emptyMap,
+      forest: undefined,
+      rowActions: undefined,
+      latestFinalAssistantId: undefined,
+      stoppedTailTurnId: undefined,
+      failedTailTurnId: undefined,
+      subagentFormOverrides: emptyMap,
+      onToggleSubagentForm: noop,
+      openFolds: emptySet,
+      onToggleFold: noop,
+      onResolveApproval: noopAsync,
+      onAnswerQuestion: noopAsync,
+      onDismissQuestion: noopAsync,
+      onCancelQueued: undefined,
+      onRetryPending: undefined,
+      onOpenAgent: undefined,
+      onLocateDispatch: noop,
+      onOpenProcess: undefined,
+      onOpenForkSession: undefined,
+      onOpenBranchAgent: undefined,
+      blockOrder: emptyMap,
+      promotedReplyIds: emptySet,
+      forkableAssistantIds: emptySet,
+    });
+
+    const onLoadOlder = async () => false;
+    const makeTopEdge = () => ({
+      state: {
+        hasMoreHistory: false,
+        loadingOlder: false,
+        olderError: undefined,
+        fetchedOlder: false,
+        historyCoverageKind: 'full' as const,
+        firstBlockId: 'u-p1',
+        topAlreadyEpoch: false,
+      },
+      readingRestoreFailed: null,
+      onLoadOlder,
+    });
+    const topEdge = makeTopEdge();
+    const noticeCtx = { planModeActive: false, hasCompaction: false } as unknown as Parameters<typeof TranscriptRowDispatcher>[0]['noticePlacementContext'];
+    const makeItems = (nodes: readonly { id: string }[]) =>
+      nodes.map((node, index) => ({
+        key: node.id,
+        index,
+        start: index * 60,
+        end: (index + 1) * 60,
+        size: 60,
+        lane: 0,
+      }));
+
+    // 1. Process View: streaming delta on tail assistant skips committed rows (including Row 0 with freshly created TopEdge props).
+    const committedUser = userBlock({ id: 'u-p1', text: 'First turn', turnId: 't1' });
+    const committedAsst = assistantBlock('a-p1', 'Committed reply', { turnId: 't1' });
+    const sharedProcess = makeShared('process');
+    const { root: pRoot } = makeRoot();
+    const renderProcess = (tailText: string) => {
+      const tail = assistantBlock('a-p2', tailText, { streaming: true, turnId: 't2' });
+      const nodes = [committedUser, committedAsst, tail] as const;
+      return renderSettled(
+        pRoot,
+        <TranscriptRowDispatcher
+          virtualItems={makeItems(nodes)}
+          virtualNodes={nodes}
+          virtualizer={fakeVirtualizer}
+          previousLastIndex={2}
+          onDetach={noop}
+          topEdge={makeTopEdge()}
+          blockById={emptyMap}
+          detailLoads={{}}
+          supersededIncidents={supersededLookup}
+          lastWorkOrReplyVirtualIndex={2}
+          executionBadges={emptyMap}
+          incompleteTurns={emptySet}
+          closedFoldTurns={emptySet}
+          nonUserTurns={emptySet}
+          noticePlacementContext={noticeCtx}
+          offshootsByBlockId={undefined}
+          shared={sharedProcess}
+          renderers={renderers}
+        />,
+      );
+    };
+
+    await renderProcess('Hello');
+    await renderProcess('Hello world');
+    expect(processCounts.get('u-p1')).toBe(1);
+    expect(processCounts.get('a-p1')).toBe(1);
+    expect(processCounts.get('a-p2')).toBe(2);
+
+    // 2. Message View: rebuilt MessageBlock/ActivitySummary wrappers & rebuilt blockById
+    //    skip untouched history rows on tail deltas, while updating quote consumers when the quote changes.
+    const quotedUserV1 = userBlock({ id: 'u-m1', userMessageId: 'um-1', text: 'Original quote', turnId: 't1' });
+    const quotedUserV2 = userBlock({ id: 'u-m1', userMessageId: 'um-1', text: 'Edited quote', turnId: 't1' });
+    const committedSource = assistantBlock('a-m1', 'Earlier delivered message', { turnId: 't1' });
+    const sharedMessage = makeShared('message');
+    const { root: mRoot } = makeRoot();
+    const renderMessage = (tailText: string, quotedUser: Block) => {
+      // Fresh wrapper objects every render — mirrors buildMessageNodes() output.
+      const msg1: Block = {
+        kind: 'message',
+        id: 'msg-1',
+        origin: 'ordinary_final',
+        status: 'sent',
+        text: 'Earlier delivered message',
+        replyTo: 'um-1',
+        attachments: [],
+        deliveredTo: [],
+        turnId: 't1',
+        sourceBlock: committedSource,
+      };
+      const act1 = {
+        kind: 'activity-summary' as const,
+        id: 'act-1',
+        turnId: 't1',
+        turnIds: ['t1'],
+        members: [committedSource],
+        counts: { tools: 1, reads: 1, commands: 0, thinking: 0, subagents: 0, memories: 0 },
+        running: false,
+        failed: 0,
+      };
+      const tailMsg: Block = {
+        kind: 'message',
+        id: 'msg-tail',
+        origin: 'send_message',
+        status: 'sending',
+        text: tailText,
+        attachments: [],
+        deliveredTo: [],
+        turnId: 't2',
+      };
+      const nodes = [act1, msg1, tailMsg] as const;
+      const freshBlockById = new Map<string, Block>([
+        [quotedUser.id, quotedUser],
+        [committedSource.id, committedSource],
+        [tailMsg.id, tailMsg],
+      ]);
+      return renderSettled(
+        mRoot,
+        <TranscriptRowDispatcher
+          virtualItems={makeItems(nodes)}
+          virtualNodes={nodes}
+          virtualizer={fakeVirtualizer}
+          previousLastIndex={2}
+          onDetach={noop}
+          topEdge={topEdge}
+          blockById={freshBlockById}
+          detailLoads={{}}
+          supersededIncidents={supersededLookup}
+          lastWorkOrReplyVirtualIndex={2}
+          executionBadges={emptyMap}
+          incompleteTurns={emptySet}
+          closedFoldTurns={emptySet}
+          nonUserTurns={emptySet}
+          noticePlacementContext={noticeCtx}
+          offshootsByBlockId={undefined}
+          shared={sharedMessage}
+          renderers={renderers}
+        />,
+      );
+    };
+
+    await renderMessage('Streaming delta 1', quotedUserV1);
+    await renderMessage('Streaming delta 1 + delta 2', quotedUserV1);
+    expect(messageCounts.get('act-1')).toBe(1);
+    expect(messageCounts.get('msg-1')).toBe(1);
+    expect(messageCounts.get('msg-tail')).toBe(2);
+    expect(lastQuotedText.get('msg-1')).toBe('Original quote');
+
+    // Now change ONLY the quoted block: msg-1 must re-render with the new quote while act-1 stays untouched.
+    await renderMessage('Streaming delta 1 + delta 2', quotedUserV2);
+    expect(messageCounts.get('act-1')).toBe(1);
+    expect(messageCounts.get('msg-1')).toBe(2);
+    expect(messageCounts.get('msg-tail')).toBe(2);
+    expect(lastQuotedText.get('msg-1')).toBe('Edited quote');
   });
 
   it('parses GFM constructs (table, strikethrough, task list) as elements', async () => {
@@ -487,16 +741,6 @@ describe('splitPrefixSegments streaming differential', () => {
     expect(usage?.getAttribute('target')).toBeNull();
     expect(docs?.getAttribute('target')).toBe('_blank');
     expect(docs?.getAttribute('rel')).toContain('noopener');
-  });
-
-  it('chunks join back to the exact source and respect the size target', () => {
-    const text = repeatTo('Paragraph number with prose.\n\n', 6000);
-    const chunks = splitPrefixSegments(text);
-    expect(chunks.join('')).toBe(text);
-    expect(chunks.length).toBeGreaterThan(2);
-    for (const chunk of chunks.slice(0, -1)) {
-      expect(chunk.length).toBeLessThanOrEqual(2200); // target + one block
-    }
   });
 
   const tailBase = (overrides: Record<string, unknown> = {}) => ({
@@ -1019,16 +1263,27 @@ describe('media part deduplication', () => {
     expect(container.querySelector('video')).not.toBeNull();
   });
 
-  it('keeps one attachment when a reference-style image remains literal', async () => {
-    const container = await renderTranscript([
-      assistantBlock('asst-ref', 'See ![board][fig]\n\n[fig]: https://example.test/board.png?v=1#crop', {
+  it('resolves a defined reference-style image once and keeps one attachment when a reference-style image remains literal', async () => {
+    const resolved = await renderTranscript([
+      assistantBlock('asst-ref-defined', 'See ![board][fig]\n\n[fig]: https://example.test/board.png?v=1#crop', {
         media: [{ kind: 'image', url: 'https://example.test/board.png?v=1#crop' }],
       }),
     ]);
-    const prose = container.querySelector('[data-block-id="asst-ref"] [data-assistant-prose]');
-    expect(prose?.textContent).toContain('![board][fig]');
+    const resolvedProse = resolved.querySelector('[data-block-id="asst-ref-defined"] [data-assistant-prose]');
+    expect(resolvedProse?.querySelectorAll('[data-markdown-remote-image]')).toHaveLength(1);
+    expect(resolvedProse?.querySelectorAll(':scope > div.flex.flex-wrap')).toHaveLength(0);
+    await showRemoteImages(resolved);
+    expect(resolvedProse?.querySelectorAll('img[src="https://example.test/board.png?v=1#crop"]')).toHaveLength(1);
+
+    const unresolved = await renderTranscript([
+      assistantBlock('asst-ref', 'See ![board][missing-fig]', {
+        media: [{ kind: 'image', url: 'https://example.test/board.png?v=1#crop' }],
+      }),
+    ]);
+    const prose = unresolved.querySelector('[data-block-id="asst-ref"] [data-assistant-prose]');
+    expect(prose?.textContent).toContain('![board][missing-fig]');
     expect(prose?.querySelectorAll('[data-markdown-remote-image]')).toHaveLength(1);
-    await showRemoteImages(container);
+    await showRemoteImages(unresolved);
     expect(prose?.querySelectorAll('img[src="https://example.test/board.png?v=1#crop"]')).toHaveLength(1);
   });
 

@@ -516,4 +516,51 @@ describe('attachTimelineViewport single DOM input bus', () => {
     // Must stay released (never re-arm follow from programmatic TA-F01 compensation).
     expect(follow).toEqual({ mode: 'released', atEnd: true });
   });
+
+  it('clears scrollbarPointerActive on window pointerup/pointercancel outside scrollNode and removes listeners on dispose', () => {
+    const observers: (() => void)[] = [];
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(cb: () => void) { observers.push(cb); }
+      observe() {}
+      disconnect() {}
+    });
+
+    const runReleaseCase = (releaseEventType: 'pointerup' | 'pointercancel') => {
+      const t = makeScroller({ scrollHeight: 4000, clientHeight: 600, scrollTop: 3400, clientWidth: 760 });
+      const resizes: { movedManually: boolean; clamped: boolean }[] = [];
+      t.viewport.subscribeResize((r) => {
+        resizes.push({ movedManually: r.movedManually, clamped: r.clamped });
+      });
+
+      // Start dragging the scrollbar hit zone inside scrollNode.
+      const down = new MouseEvent('pointerdown', { bubbles: true, clientY: 500 });
+      Object.defineProperty(down, 'offsetX', { value: 755 });
+      t.scroll.dispatchEvent(down);
+
+      // Release outside scrollNode (dispatched directly on window, not scrollNode).
+      window.dispatchEvent(new MouseEvent(releaseEventType));
+
+      // Subsequent viewport growth clamp MUST recognize `clamped: true` (not suppressed by stale scrollbarPointerActive),
+      // both on the scroll event and on the ResizeObserver callback.
+      t.setClientHeight(800);
+      t.setRawScrollTop(3200);
+      t.scroll.dispatchEvent(new Event('scroll'));
+      for (const cb of observers) cb();
+
+      expect(t.events.at(-1)).toMatchObject({ source: 'scroll', clamped: true });
+      expect(resizes).toEqual([{ movedManually: false, clamped: true }]);
+      t.viewport.dispose();
+    };
+
+    runReleaseCase('pointerup');
+    runReleaseCase('pointercancel');
+
+    // Verify dispose() unregisters both window listeners cleanly.
+    const removeSpy = vi.spyOn(window, 'removeEventListener');
+    const tCleanup = makeScroller({ scrollHeight: 2000, clientHeight: 600, scrollTop: 1400 });
+    tCleanup.viewport.dispose();
+    expect(removeSpy).toHaveBeenCalledWith('pointerup', expect.any(Function));
+    expect(removeSpy).toHaveBeenCalledWith('pointercancel', expect.any(Function));
+    removeSpy.mockRestore();
+  });
 });

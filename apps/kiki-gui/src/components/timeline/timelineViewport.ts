@@ -523,6 +523,8 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
       }
     });
 
+  const ownerWindow = scrollNode.ownerDocument.defaultView;
+
   scrollNode.addEventListener('wheel', handleWheel, { passive: true });
   scrollNode.addEventListener('touchstart', handleTouchStart, { passive: true });
   scrollNode.addEventListener('touchmove', handleTouchMove, { passive: true });
@@ -532,6 +534,8 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
   scrollNode.addEventListener('pointermove', handlePointerMove);
   scrollNode.addEventListener('pointerup', handlePointerUp);
   scrollNode.addEventListener('pointercancel', handlePointerUp);
+  ownerWindow?.addEventListener('pointerup', handlePointerUp);
+  ownerWindow?.addEventListener('pointercancel', handlePointerUp);
   scrollNode.addEventListener('keydown', handleKeyDown);
   scrollNode.addEventListener('scroll', handleScroll, { passive: true });
   viewportObserver?.observe(scrollNode);
@@ -590,6 +594,8 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
       scrollNode.removeEventListener('pointermove', handlePointerMove);
       scrollNode.removeEventListener('pointerup', handlePointerUp);
       scrollNode.removeEventListener('pointercancel', handlePointerUp);
+      ownerWindow?.removeEventListener('pointerup', handlePointerUp);
+      ownerWindow?.removeEventListener('pointercancel', handlePointerUp);
       scrollNode.removeEventListener('keydown', handleKeyDown);
       scrollNode.removeEventListener('scroll', handleScroll);
     },

@@ -33,7 +33,48 @@ import {
   type ReactNode,
   type UIEvent as ReactUIEvent,
 } from 'react';
-import { ensureStreamdownRuntime, getStreamdownRuntime } from './markdown/streamdown-runtime';
+import {
+  TranscriptRowDispatcher,
+  type TopEdgeViewState,
+  type TranscriptRowDispatcherSharedProps,
+  type TranscriptRowRenderers,
+  type TranscriptTopEdgeProps,
+} from './timeline/TranscriptRowDispatcher';
+import {
+  AGENT_LANE,
+  EMPTY_HELD,
+  EMPTY_STRING_ARRAY,
+  EMPTY_STRING_SET,
+  EMPTY_CUT_STEPS,
+  TranscriptEditingProvider,
+  USER_MESSAGE_DETAILS_ROOTS,
+  USER_MESSAGE_ROOTS,
+  anchorIdentityForNode,
+  collectDisplayNodeTurnIds,
+  dedupeBoundaryUserBlocks,
+  displayNodeTurnId,
+  displayNodesEqual,
+  locateIndexFor,
+  mergeSubagentRows,
+  messageSpeakerKey,
+  nodeKey,
+  nodeMatchesStepId,
+  queuedPromptsLast,
+  sameTurn,
+  timelineLane,
+  useEditingBlockPins,
+  useStableCutStepsEntries,
+  useStableForest,
+  useStableStringArray,
+  useTimelineRows,
+  virtualNodeKey,
+  type CutStepsTurnEntry,
+  type RenderHistoryFold,
+  type RenderNode,
+  type SenderIdentity,
+  type TimelineNode,
+  type TranscriptVirtualNode,
+} from './timeline/useTimelineRows';
 import { isUndoAnchorOrigin, type TextPresentation, type ContentRef, parseDaemonFileRefFileId, parseMediaBlobRef } from '@kiki/transcript';
 import { defaultRangeExtractor, useVirtualizer, type Virtualizer } from '@tanstack/react-virtual';
 
@@ -64,11 +105,8 @@ import {
 import {
   agentRefsOfBlock,
   assistantMessageIdFromBlock,
-  buildNoticePlacementContext,
   buildSupersededIncidentState,
   classifyNoticePlacement,
-  foldHistory,
-  groupBlocks,
   groupHasError,
   groupHasRunning,
   groupSummary,
@@ -76,21 +114,10 @@ import {
   isInternalHarnessBoilerplate,
   isMediaTool,
   isRoomUserBlock,
-  isStandaloneCommTool,
-  latestFinalAssistantBlockId,
-  latestUnresolvedCompactionId,
-  settledFinalAssistantBlockIds,
-  latestTurnId,
   MAIN_AGENT_ID,
-  readSubagentEndings,
-  snapshotSubagentAgentId,
-  stabilizeAgentForest,
-  turnReplyGap,
   type AgentForest,
   type AssistantBlock,
   type Block,
-  type DisplayNode,
-  type HistoryFold,
   type MediaRun,
   type NoticeBlock,
   type TimelinePlacement,
@@ -98,7 +125,6 @@ import {
   type SessionController,
   type SessionViewState,
   type SubagentBlock,
-  type SubagentEventBlock,
   type SystemBlock,
   type ThinkingBlock,
   type ToolBlock,
@@ -111,8 +137,6 @@ import {
   type UserBlock,
   type ActivitySummary,
   type MessageBlock,
-  type MessageViewNode,
-  projectMessageView,
 } from '@kiki/session-core/session';
 import { plainInline } from '@kiki/session-core/util';
 import { useI18n } from '../i18n';
@@ -133,11 +157,7 @@ import { useNavSnapshotAdapter } from '../lib/useNavSnapshot';
 import { useTimelineVisitLocator } from '../lib/useTimelineNavigation';
 import { useCollapsibleOverflow } from '../lib/collapsibleOverflow';
 import { usePhoneMode } from '../lib/layoutHooks';
-import {
-  HistoryLine,
-  isAbortedPromptNotice,
-  isInterruptionNotice,
-} from './ActivityHistory';
+import { HistoryLine } from './ActivityHistory';
 import {
   ActivityRow,
   ACTIVITY_GUTTER,
@@ -192,7 +212,6 @@ import {
 } from './timeline/PromptOutcome';
 import { AdmissionLine, useAdmissionView } from './timeline/AdmissionLine';
 import { Markdown } from './Markdown';
-import { RenderErrorBoundary } from './RenderErrorBoundary';
 import { AgentRefResolutionProvider } from './AgentRefChip';
 import { RenderedImageScope, useRenderedImageTargets } from './markdown/renderedImages';
 import { MediaPart, MediaPartList, useActiveDraftKey, type MediaFailureKind } from './mediaParts';
@@ -231,10 +250,11 @@ import { useSessionRemainderPending } from './SessionRemainder';
 import { ContentContinuation, ContentOriginalDownload, ContinuationRow, frameContentSource, MESSAGE_TEXT_ROOTS, TURN_STEP_ARRAY_PATHS, TURN_STEP_ROOTS } from './ContentContinuation';
 import { ContentRangeText } from './ContentRangeText';
 import { displayUserMessageText, isInboundCommUserBlock, stripLeadingPeerPrefix } from './message/messageSource';
-import { buildMessageNodes, completedTurnIds, isInboundHandoff, isSilentActivity, presenceOf, speakerKey, speakerOf } from './message/messageTimeline';
+import { speakerOf } from './message/messageTimeline';
 import { writeTimelineView, type TimelineView } from './message/messageViewMode';
 
 export { subagentAutoForm, type SubagentCardForm } from './timeline/subagentShared';
+export { mergeSubagentRows, queuedPromptsLast, useStableForest, type SenderIdentity } from './timeline/useTimelineRows';
 
 const AnnotationPopover = lazyComponent(() => import('./AnnotationPopover').then((m) => m.AnnotationPopover));
 const SentAnnotationsBubble = lazyComponent(() => import('./SentAnnotationsBubble').then((m) => m.SentAnnotationsBubble));
@@ -322,78 +342,6 @@ if (import.meta.env.MODE === 'test') {
 import { useMessageViewContext } from './message/messageViewContext';
 
 /**
- * Split streaming assistant text into a settled prefix (safe to parse as
- * markdown — ends at a blank-line boundary with balanced code fences) and a
- * hot tail. The prefix re-parses only when it grows past another boundary;
- * the tail renders as plain text until a step/turn boundary settles the block
- * and the whole text upgrades to full markdown. This keeps live rendering off
- * the O(full-text) re-parse path the lexer benchmarks showed dominating
- * long streams.
- */
-export function splitStreamingText(text: string): { prefix: string; tail: string } {
-  let cut = text.lastIndexOf('\n\n');
-  while (cut > 0) {
-    const prefix = text.slice(0, cut);
-    if ((prefix.match(/```/g) ?? []).length % 2 === 0) {
-      return { prefix, tail: text.slice(cut + 2) };
-    }
-    cut = text.lastIndexOf('\n\n', cut - 1);
-  }
-  return { prefix: '', tail: text };
-}
-
-/**
- * Reference/footnote definitions (`[label]: target`) register document-level
- * symbols: a definition in one block rewrites inline links in every other
- * block, so block-local parsing is unsafe when one is present. Same rule as
- * pi-tui's markdown block cache (packages/pi-tui/src/components/markdown.ts).
- * Rare in assistant output — the prefix then stays one document.
- */
-const REFERENCE_DEFINITION_LINE = /^ {0,3}\[[^\n]*\]:/m;
-
-/** Chunks up to this size keep per-delta memo-skip reconciliation short. */
-const STREAMING_SEGMENT_TARGET = 2000;
-
-/**
- * Split a settled streaming prefix into independently parseable chunks.
- *
- * Boundaries come from `parseMarkdownIntoBlocks` (marked's top-level token
- * boundaries — the same splitter Streamdown itself uses), NOT from character
- * scanning: a fence (``` or ~~~), a loose list, or a blockquote that spans
- * blank lines is a single token and therefore never split. Blocks are exact
- * source slices (they join back to the input verbatim), so small blocks are
- * coalesced into chunks of up to ~2k chars by plain concatenation, and a
- * growing stream only ever extends the final chunk — earlier chunk strings
- * stay referentially stable, which is what makes the per-chunk Markdown
- * memo effective.
- *
- * Reference definitions are the one cross-block construct tokenization
- * cannot isolate; when present, the whole prefix stays a single chunk (the
- * pre-segmentation behavior — correct, just slower for that rare stream).
- */
-export function splitPrefixSegments(prefix: string): string[] {
-  if (REFERENCE_DEFINITION_LINE.test(prefix)) return [prefix];
-  const runtime = getStreamdownRuntime();
-  if (runtime === null) {
-    void ensureStreamdownRuntime();
-    return [prefix];
-  }
-  const blocks = runtime.parseMarkdownIntoBlocks(prefix);
-  if (blocks.length <= 1) return blocks;
-  const chunks: string[] = [];
-  let chunk = '';
-  for (const block of blocks) {
-    if (chunk !== '' && chunk.length + block.length > STREAMING_SEGMENT_TARGET) {
-      chunks.push(chunk);
-      chunk = '';
-    }
-    chunk += block;
-  }
-  if (chunk !== '') chunks.push(chunk);
-  return chunks;
-}
-
-/**
  * Decorate `@subagent` tokens in user prose as accent chips
  * (deepseek-harness's projectUserText, MIT — token shape only, no
  * lexicon). Presentation-only: every slice comes from the original string at
@@ -447,22 +395,6 @@ export interface TranscriptRowActions {
   onResumeStopped?: (block: AssistantBlock) => void;
 }
 
-/**
- * The role profile and model an injected message's sender agent runs under,
- * read from the session's subagent roster (`snapshot.subagents`). The wire
- * prompt origin carries only `senderAgentId`/`senderTaskName`, so the label
- * joins the roster by agent id and degrades to the name alone when the
- * roster has no row for that sender yet.
- */
-export interface SenderIdentity {
-  readonly title?: string;
-  readonly profile?: string;
-  readonly model?: string;
-}
-
-const USER_MESSAGE_DETAILS_ROOTS: readonly string[] = ['content', 'presentation', 'origin', 'attachmentIds', 'payload'];
-const USER_MESSAGE_ROOTS: readonly string[] = [...MESSAGE_TEXT_ROOTS, ...USER_MESSAGE_DETAILS_ROOTS];
-
 function sliceClampedTextPresentation(
   presentation: TextPresentation | undefined,
   offset: number,
@@ -479,21 +411,6 @@ function sliceClampedTextPresentation(
     })
     .filter((span) => span.end > span.start);
   return spans.length > 0 ? { spans } : undefined;
-}
-
-function isUserBlockContentIncomplete(user: UserBlock, contentRefs: readonly ContentRef[] | undefined): boolean {
-  if (user.contentPending === true) return true;
-  const source = user.contentSource;
-  if (source === undefined || contentRefs === undefined) return false;
-  return contentRefs.some(
-    (ref) =>
-      ref.source.kind === source.kind &&
-      ref.source.id === source.id &&
-      ref.source.turnId === source.turnId &&
-      ref.source.stepId === source.stepId &&
-      ref.path.length > 0 &&
-      USER_MESSAGE_ROOTS.includes(String(ref.path[0])),
-  );
 }
 
 function canChangeUserRow(block: UserBlock): boolean {
@@ -1310,14 +1227,6 @@ const AssistantMessage = memo(function AssistantMessage({
   }, [isOutputLayerActive, block.text]);
   const internalProse = useMessageViewContext().internalProse && block.text !== '' && !deliveredReply;
   const streaming = block.streaming && block.text !== '';
-  const { prefix, tail } = useMemo(
-    () => (streaming ? splitStreamingText(block.text) : { prefix: '', tail: '' }),
-    [streaming, block.text],
-  );
-  const segments = useMemo(
-    () => (streaming && prefix !== '' ? splitPrefixSegments(prefix) : []),
-    [streaming, prefix],
-  );
   const showActions =
     !block.streaming &&
     (block.text !== '' || (rowActions !== undefined && (isLatestFinal || canForkReply)));
@@ -1338,7 +1247,12 @@ const AssistantMessage = memo(function AssistantMessage({
       ) : null}
       {/* No leading marker: the right-aligned user bubble already carries
           the turn boundary, so the answer sits on the page as prose. */}
-      <div data-assistant-prose className="kiki-prose min-w-0 [&_.kiki-md:not(.kiki-md--edges)>*:first-child]:!mt-0 [&_.kiki-md:not(.kiki-md--edges)>*:last-child]:!mb-0 [&_.kiki-md:not(.kiki-md--edges)>div>*:first-child]:!mt-0 [&_.kiki-md:not(.kiki-md--edges)>div>*:last-child]:!mb-0">
+      <div
+        data-assistant-prose
+        data-streaming={streaming ? 'true' : undefined}
+        data-streaming-caret={streaming && !isOutputLayerActive ? 'native' : undefined}
+        className="kiki-prose min-w-0 [&_.kiki-md:not(.kiki-md--edges)>*:first-child]:!mt-0 [&_.kiki-md:not(.kiki-md--edges)>*:last-child]:!mb-0 [&_.kiki-md:not(.kiki-md--edges)>div>*:first-child]:!mt-0 [&_.kiki-md:not(.kiki-md--edges)>div>*:last-child]:!mb-0"
+      >
         <RenderedImageScope>
         {isOutputLayerActive && block.text !== '' ? (
           <AssistantOutputContent
@@ -1349,29 +1263,14 @@ const AssistantMessage = memo(function AssistantMessage({
             annotations={effectiveAnnotations}
             onReadingTextChange={setReadingText}
           />
-        ) : streaming ? (
-          <>
-            {segments.length > 0 ? (
-              <div className="kiki-md-segments">
-                {segments.map((segment, index) => (
-                  <Markdown key={index} text={segment} preserveEdgeMargins />
-                ))}
-              </div>
-            ) : null}
-            <div className="kiki-prose-tail break-words whitespace-pre-wrap text-ink">
-              {tail}
-              <span className="stream-caret font-mono">▍</span>
-            </div>
-          </>
-        ) : (
-          block.text !== '' ? (
-            <Markdown
-              text={block.text}
-              sourceBlockId={block.id}
-              annotationTargets={effectiveAnnotations}
-            />
-          ) : null
-        )}
+        ) : block.text !== '' ? (
+          <Markdown
+            text={block.text}
+            streaming={streaming}
+            sourceBlockId={block.id}
+            annotationTargets={effectiveAnnotations}
+          />
+        ) : null}
         <DedupedAssistantMedia media={block.media} />
         </RenderedImageScope>
         {/* The turn tail's "Stopped by you" divider already states the stop
@@ -1469,13 +1368,6 @@ const SystemMessage = memo(function SystemMessage({ block, superseded = false }:
  * A complete turn can still have cut step frames; those sit behind the turn's
  * folds, so they read only while their steps are on screen (`autoRead`).
  */
-interface TurnGapNode {
-  readonly kind: 'turn-gap';
-  readonly id: string;
-  readonly turnId: string;
-  readonly gap: TurnGap;
-}
-
 /**
  * A gap row placed where a turn's content is missing (`start`, `between`, or
  * `turn`). An incomplete turn is read by the transcript itself while any of its
@@ -1676,54 +1568,6 @@ function humanizeTimelineError(raw: string | undefined, locale: string): string 
   return plain;
 }
 
-function matchesTailErrorText(
-  noticeText: string,
-  noticeDetails?: string,
-  tailError?: string,
-  tailErrorDetails?: string,
-): boolean {
-  const notice = noticeText.trim();
-  if (notice === '') return false;
-  const combinedTail = [tailError?.trim(), tailErrorDetails?.trim()]
-    .filter((part): part is string => part !== undefined && part !== '')
-    .join('\n');
-  if (combinedTail === '') return false;
-  if (!(combinedTail === notice || combinedTail.includes(notice))) return false;
-  const details = noticeDetails?.trim();
-  if (details !== undefined && details !== '' && !combinedTail.includes(details)) return false;
-  return true;
-}
-
-function isTurnFailureNotice(
-  block: NoticeBlock,
-  tail?: { readonly error?: string; readonly errorDetails?: string },
-): boolean {
-  if (
-    block.compactionPhase !== undefined ||
-    block.compactionFailure !== undefined ||
-    block.i18n?.key === 'transcript.marker.compactionFailed' ||
-    block.taskRef !== undefined ||
-    block.modelSwitch !== undefined ||
-    block.executor !== undefined ||
-    block.externalText !== undefined
-  ) {
-    return false;
-  }
-  if (
-    block.i18n?.key === 'notice.turnFailedDetail' ||
-    block.i18n?.key === 'notice.turnFailed' ||
-    block.i18n?.key === 'notice.promptFailed'
-  ) {
-    const details = block.errorDetails?.trim();
-    if (details !== undefined && details !== '') {
-      const combinedTail = [tail?.error?.trim(), tail?.errorDetails?.trim()].filter(Boolean).join('\n');
-      if (!combinedTail.includes(details)) return false;
-    }
-    return true;
-  }
-  return block.tone === 'danger' && matchesTailErrorText(block.text, block.errorDetails, tail?.error, tail?.errorDetails);
-}
-
 /**
  * Folded read run (opt-in, `foldSteps`): ≥3 consecutive pure reads collapse
  * into one line that still names every object it looked at — "read plan.ts,
@@ -1913,10 +1757,6 @@ function EndedRow({
  * the outcome column the way a read run marks one (success stays silent);
  * the failed row itself carries the warning once opened.
  */
-type FoldMemberNode = HistoryFold['members'][number] | TurnGapNode;
-type RenderHistoryFold = Omit<HistoryFold, 'members'> & { readonly members: readonly FoldMemberNode[] };
-type RenderNode = Exclude<DisplayNode, HistoryFold> | RenderHistoryFold | TurnGapNode;
-
 function HistoryFoldRow({
   fold,
   expanded,
@@ -2312,36 +2152,16 @@ function ProcessMessage({ block }: { block: MessageBlock }) {
   );
 }
 
-/** A timeline row: the process view's display nodes plus the message view's activity summaries. */
-type TimelineNode = RenderNode | ActivitySummary;
-type MessageTimelineNode = MessageViewNode | TurnGapNode;
-
-/**
- * Rows the message view draws itself; everything else (your bubbles, open
- * question and approval cards, dividers, gap rows) keeps the process view's row.
- */
-function isPersonaHandoffUser(node: UserBlock): boolean {
-  return node.peerThread?.personaId !== undefined && node.peerThread.senderName !== undefined;
-}
-
-function isMessageViewOwnRow(
-  node: TimelineNode,
-  crossThreadBubble = true,
-): node is MessageBlock | ActivitySummary | NoticeBlock | UserBlock | ToolBlock {
-  if (node.kind === 'message' || node.kind === 'activity-summary') return true;
-  if (node.kind === 'tool') return isStandaloneCommTool(node);
-  if (node.kind === 'notice') return node.executor === undefined && node.externalText === undefined;
-  if (node.kind === 'user') {
-    if (crossThreadBubble && isCrossThreadUserBlock(node) && !isPersonaHandoffUser(node)) return false;
-    return isInboundHandoff(node);
-  }
-  return false;
+function QuestionSpeakerHead() {
+  const { t } = useI18n();
+  const { persona } = useMessageViewContext();
+  return <SpeakerHead persona={persona ?? { id: 'kiki-agent', name: t('agentMessage.agent') }} />;
 }
 
 const MessageViewRow = memo(function MessageViewRow({
   node,
-  previous,
-  blockById,
+  previousSpeakerKey,
+  quotedBlock,
   agentId,
   agentNames,
   senderIdentities,
@@ -2358,8 +2178,8 @@ const MessageViewRow = memo(function MessageViewRow({
   quietSettledErrors = false,
 }: {
   node: MessageBlock | ActivitySummary | NoticeBlock | UserBlock | ToolBlock;
-  previous: TimelineNode | undefined;
-  blockById: ReadonlyMap<string, Block>;
+  previousSpeakerKey?: string;
+  quotedBlock?: Block;
   agentId: string;
   agentNames: ReadonlyMap<string, string>;
   senderIdentities?: ReadonlyMap<string, SenderIdentity>;
@@ -2406,15 +2226,13 @@ const MessageViewRow = memo(function MessageViewRow({
         />
       );
     } else {
-      const quoted = node.replyTo === undefined ? undefined : blockById.get(node.replyTo) ?? [...blockById.values()].find(
-        (block) => (block.kind === 'user' && block.userMessageId === node.replyTo) || (block.kind === 'message' && block.messageId === node.replyTo),
-      );
-      const replyToText = quoted?.kind === 'user' ? displayUserMessageText(quoted).text : quoted?.kind === 'message' ? quoted.text : undefined;
+      const replyToText = quotedBlock?.kind === 'user' ? displayUserMessageText(quotedBlock).text : quotedBlock?.kind === 'message' ? quotedBlock.text : undefined;
+      const currentSpeakerKey = messageSpeakerKey(node);
       body = (
         <MessageRow
           block={node}
           speaker={speaker}
-          continued={messageSpeakerKey(previous) === messageSpeakerKey(node) && messageSpeakerKey(node) !== undefined}
+          continued={previousSpeakerKey !== undefined && previousSpeakerKey === currentSpeakerKey}
           replyToText={replyToText}
           currentSessionId={context.sessionId ?? preview?.sessionId}
           onOpenProcess={onOpenProcess === undefined ? undefined : () => { onOpenProcess(turnId, node.id); }}
@@ -2569,494 +2387,12 @@ function SubagentEventLine({ block, onOpen }: { block: SubagentBlock; onOpen?: (
   );
 }
 
-function messageSpeakerKey(node: TimelineNode | undefined): string | undefined {
-  return node === undefined || node.kind === 'turn-gap' ? undefined : speakerKey(node as MessageViewNode);
-}
-
-function nodeKey(node: TimelineNode): string {
-  return node.id;
-}
-
-/**
- * Vertical rhythm by lane transition — the grouping is expressed by space
- * alone, no frame or rule. Consecutive activity rows sit 2px apart so a run
- * of settled work reads as one quiet column (§3.2 S0); a change of lane keeps
- * the base 16px (S5); a new user turn opens with 24px (S6), the largest break
- * on the page, so turns read as chapters.
- *
- * A margin on the row content, on top of the virtualizer's uniform 16px gap.
- * Each normal-flow row box (`flow-root` flex item) establishes a BFC so margins
- * never collapse across rows, and its measured height moves by the exact same
- * amount as its content inside the `16px` row-gap virtual window: positions,
- * anchoring and the overlap gate all see one consistent geometry.
- */
-function isDialogUserNode(node: TimelineNode, crossThreadBubble: boolean): boolean {
-  if (node.kind !== 'user') return false;
-  return !isInboundCommUserBlock(node) || (crossThreadBubble && isCrossThreadUserBlock(node));
-}
-
-function rowSpacing(
-  previous: TranscriptVirtualNode,
-  node: TranscriptVirtualNode,
-  view: 'process' | 'message' = 'process',
-  crossThreadBubble = true,
-): string {
-  if (previous === undefined || node === undefined) return '';
-  if (view === 'message') {
-    // One-line status rows (a work summary, "no reply", a failed send) hang
-    // off the message above them: 8px instead of the 16px between speakers.
-    if (isMessageViewStatusRow(node, crossThreadBubble)) return '-mt-2';
-    // A speaker's consecutive messages read as one run: 8px.
-    const speaker = messageSpeakerKey(node);
-    if (speaker !== undefined && messageSpeakerKey(previous) === speaker) return '-mt-2';
-  } else if (node.kind === 'message') {
-    const speaker = messageSpeakerKey(node);
-    if (speaker !== undefined && messageSpeakerKey(previous) === speaker) return '-mt-2';
-  }
-  if (isDialogUserNode(node, crossThreadBubble)) return 'mt-1';
-  const lane = timelineLane(node, undefined, crossThreadBubble);
-  const previousLane = timelineLane(previous, undefined, crossThreadBubble);
-  if (lane === 'activity' && previousLane === 'activity') return '-mt-3';
-  if ((lane === 'activity' && previous.kind === 'assistant') || (node.kind === 'assistant' && previousLane === 'activity')) {
-    return '-mt-0.5';
-  }
-  return '';
-}
-
-/** Message-view rows that are a single status line rather than speech. */
-function isMessageViewStatusRow(node: TimelineNode, crossThreadBubble = true): boolean {
-  if (node.kind === 'activity-summary' || node.kind === 'turn-gap') return true;
-  if (node.kind === 'tool') return isStandaloneCommTool(node);
-  if (node.kind === 'user') {
-    return !(crossThreadBubble && isCrossThreadUserBlock(node) && !isPersonaHandoffUser(node)) && isInboundHandoff(node);
-  }
-  if (node.kind === 'notice') return node.executor === undefined && node.externalText === undefined;
-  return node.kind === 'message' && (node.status === 'failed' || node.status === 'cancelled' || node.handoff !== undefined);
-}
-
-/** Lifecycle entries a subagent card already states through its own status. */
-const CARD_ABSORBED_EVENTS: ReadonlySet<SubagentEventBlock['event']> = new Set([
-  'spawned',
-  'completed',
-  'failed',
-  'cancelled',
-]);
-
-/**
- * One subagent, one timeline line. With the agent's card on the page, the
- * lifecycle entries that only restate its status and the tool call that
- * dispatched it are dropped; a failed dispatch call stays, because its error
- * is not on the card. Returns the input array when nothing merges, so row
- * memos keep their identity.
- */
-  export function mergeSubagentRows(nodes: readonly DisplayNode[]): readonly DisplayNode[] {
-  const cards = new Set<string>();
-  const cardTaskIds = new Set<string>();
-  const cardCountByAgent = new Map<string, number>();
-  const dispatchCalls = new Set<string>();
-  const sentCalls = new Set<string>();
-  const questionCalls = new Set<string>();
-  for (const node of nodes) {
-    if (node.kind === 'question' && node.request.tool_call_id !== undefined && node.request.tool_call_id !== '') {
-      questionCalls.add(node.request.tool_call_id);
-    }
-    if (node.kind === 'subagent-event' && node.event === 'sent' && node.anchorToolCallId !== undefined) {
-      sentCalls.add(node.anchorToolCallId);
-    }
-    if (node.kind !== 'subagent') continue;
-    cards.add(node.subagentId);
-    cardCountByAgent.set(node.subagentId, (cardCountByAgent.get(node.subagentId) ?? 0) + 1);
-    if (node.taskId !== undefined && node.taskId !== '') cardTaskIds.add(node.taskId);
-    if (node.parentToolCallId !== undefined && node.parentToolCallId !== '') dispatchCalls.add(node.parentToolCallId);
-  }
-  if (cards.size === 0 && sentCalls.size === 0 && questionCalls.size === 0) return nodes;
-  const absorbed = (node: DisplayNode): boolean => {
-    if (node.kind === 'subagent-event') {
-      if (node.event === 'resumed' && node.anchorToolCallId !== undefined && dispatchCalls.has(node.anchorToolCallId)) {
-        return true;
-      }
-      if (!cards.has(node.subagentId) || !CARD_ABSORBED_EVENTS.has(node.event)) return false;
-      const prefix = `subagent-event-${node.subagentId}-${node.event}-`;
-      if (node.id.startsWith(prefix)) {
-        const eventTaskId = node.id.slice(prefix.length);
-        if (eventTaskId !== '' && cardTaskIds.size > 0 && (cardCountByAgent.get(node.subagentId) ?? 0) > 1) {
-          return cardTaskIds.has(eventTaskId);
-        }
-      }
-      return true;
-    }
-    if (node.kind !== 'tool' || node.status === 'error' || node.isError === true) return false;
-    if (dispatchCalls.has(node.toolCallId)) return true;
-    if (node.status === 'done' && sentCalls.has(node.toolCallId)) return true;
-    if (questionCalls.has(node.toolCallId)) return true;
-    const refs = node.agentRefs ?? [];
-    return refs.length > 0 && refs.every((ref) => cards.has(ref.agentId) && (cardCountByAgent.get(ref.agentId) ?? 0) <= 1);
-  };
-  const merged = nodes.filter((node) => !absorbed(node));
-  return merged.length === nodes.length ? nodes : merged;
-}
-
-/** Turn a display node belongs to (tool groups take their first tool's). */
-function displayNodeTurnId(node: TimelineNode): string | undefined {
-  if (node.kind === 'tool-group') return node.tools[0]?.turnId;
-  if (node.kind === 'subagent') return node.parentTurnId;
-  return 'turnId' in node ? node.turnId : undefined;
-}
-
-/** Every turn ID represented by a display node, including members inside folds and grouped rows. */
-function collectDisplayNodeTurnIds(node: TimelineNode, out: string[]): void {
-  const direct = displayNodeTurnId(node);
-  if (direct !== undefined) out.push(direct);
-  switch (node.kind) {
-    case 'tool-group':
-      for (const tool of node.tools) {
-        if (tool.turnId !== undefined) out.push(tool.turnId);
-      }
-      return;
-    case 'media-run':
-    case 'subagent-group':
-    case 'history-fold':
-    case 'activity-summary':
-      for (const member of node.members) {
-        collectDisplayNodeTurnIds(member, out);
-      }
-      return;
-    default:
-      return;
-  }
-}
-
-/**
- * Which lane a display node belongs to — the element taxonomy in one place.
- *
- * `conversation`: what was said. Owns the full content column, gets the widest
- *   vertical rhythm, and is what the eye lands on first (user bubble, assistant
- *   prose, and a pending approval/question, because an unanswered question IS
- *   the conversation's current turn).
- * `activity`: what was done. Inset to the shared glyph column, one line each
- *   until opened (tools, step groups, shell, file writes, dispatches, agent
- *   reports, plan/todo, background tasks, memory, settled decisions, skills).
- * `divider`: a boundary between regions rather than an event inside one
- *   (compaction, markers, stop notices, system injections) — spans the column.
- */
-function timelineLane(
-  node: TimelineNode,
-  noticePlacement?: TimelinePlacement,
-  crossThreadBubble = true,
-): 'conversation' | 'activity' | 'divider' {
-  switch (node.kind) {
-    case 'user':
-      return isDialogUserNode(node, crossThreadBubble) ? 'conversation' : 'activity';
-    case 'assistant':
-      return 'conversation';
-    case 'message':
-      return node.handoff !== undefined || node.status === 'failed' || node.status === 'cancelled'
-        ? 'activity'
-        : 'conversation';
-    case 'approval':
-      return node.resolution === undefined ? 'conversation' : 'activity';
-    case 'question':
-      return node.outcome === undefined ? 'conversation' : 'activity';
-    case 'notice': {
-      if (node.externalText !== undefined) return 'activity';
-      const placement = noticePlacement ?? classifyNoticePlacement(node);
-      if (placement === 'epoch') return 'divider';
-      if (placement === 'error') return 'conversation';
-      return 'activity';
-    }
-    case 'system':
-      return node.variant === 'compaction_summary' ? 'divider' : 'activity';
-    default:
-      return 'activity';
-  }
-}
-
-/** Turn ids arrive as `3` or `t3` depending on the source; compare normalized. */
-function sameTurn(left: string | undefined, right: string | undefined): boolean {
-  if (left === undefined || right === undefined) return false;
-  const norm = (value: string) => (value.startsWith('t') ? value : `t${value}`);
-  return norm(left) === norm(right);
-}
-
-/**
- * Derived-map identity stabilization: the maps Transcript passes to every
- * row (childBlocks, agentNames) are rebuilt from a fresh scan each render —
- * cheap, since the reducer structurally shares unchanged blocks — but the
- * PREVIOUS map object is returned while every entry is identical, so
- * memoized rows see referentially stable props across streaming deltas and
- * only the touched block re-renders. (Render-phase identity cache — the
- * "latest equal value" pattern; safe here because the transcript subtree is
- * never rendered concurrently with a conflicting cache writer.)
- */
-const EMPTY_SENDER_IDENTITIES: ReadonlyMap<string, SenderIdentity> = new Map();
-
-function useStableMap<K, V>(build: () => Map<K, V>, deps: readonly unknown[]): ReadonlyMap<K, V> {
-  const ref = useRef<ReadonlyMap<K, V> | null>(null);
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  return useMemo(() => {
-    const next = build();
-    const prev = ref.current;
-    if (prev !== null && prev.size === next.size) {
-      let identical = true;
-      for (const [key, value] of next) {
-        if (prev.get(key) !== value) {
-          identical = false;
-          break;
-        }
-      }
-      if (identical) return prev;
-    }
-    ref.current = next;
-    return next;
-  }, deps);
-}
-
-/**
- * Content-level identity stabilization for the forest prop. SessionView
- * rebuilds the agent forest from the whole session state on every publish;
- * structurally sharing unchanged branches keeps historical roster rows and
- * transcript cards memo-stable even when a different agent changes.
- */
-export function useStableForest<T extends AgentForest | undefined>(forest: T): T {
-  const ref = useRef<AgentForest | undefined>(undefined);
-  if (forest === undefined) {
-    ref.current = undefined;
-    return forest;
-  }
-  const stable = stabilizeAgentForest(ref.current, forest);
-  ref.current = stable;
-  return stable as T;
-}
-
-function inheritOpenHistoryFolds(previous: readonly RenderNode[], current: readonly RenderNode[], open: ReadonlySet<string>): ReadonlySet<string> {
-  if (open.size === 0) return open;
-  const memberIds = (fold: RenderHistoryFold) => fold.members.flatMap(member =>
-    member.kind === 'turn-gap' ? [] : member.kind === 'tool-group'
-      ? [member.id, ...member.members.map(item => item.id)] : [member.id]);
-  const previousByMember = new Map<string, string>();
-  for (const node of previous) if (node.kind === 'history-fold' && open.has(node.id))
-    for (const id of memberIds(node)) previousByMember.set(id, node.id);
-  const currentIds = new Set(current.filter(node => node.kind === 'history-fold').map(node => node.id));
-  let next: Set<string> | undefined;
-  for (const node of current) if (node.kind === 'history-fold') {
-    for (const id of memberIds(node)) {
-      const predecessor = previousByMember.get(id);
-      if (predecessor === undefined || predecessor === node.id) continue;
-      next ??= new Set(open);
-      next.add(node.id);
-      if (!currentIds.has(predecessor)) next.delete(predecessor);
-    }
-  }
-  return next ?? open;
-}
-
-function displayNodesEqual(a: RenderNode, b: RenderNode): boolean {
-  if (a === b) return true;
-  if (a.kind === 'turn-gap' && b.kind === 'turn-gap') {
-    return a.id === b.id && a.turnId === b.turnId &&
-      a.gap.at === b.gap.at && a.gap.afterStepId === b.gap.afterStepId && a.gap.reason === b.gap.reason;
-  }
-  // groupBlocks rebuilds the ToolGroup wrapper per publish while the step
-  // blocks inside keep identity — compare every ordered member element-wise
-  // (same rule as ToolGroupRow's own memo comparator): the tool list alone
-  // would miss a shell turning failed or a thinking block's streaming text.
-  if (a.kind === 'tool-group' && b.kind === 'tool-group') {
-    return (
-      a.id === b.id &&
-      a.members.length === b.members.length &&
-      a.members.every((member, index) => member === b.members[index])
-    );
-  }
-  if ((a.kind === 'media-run' && b.kind === 'media-run') || (a.kind === 'subagent-group' && b.kind === 'subagent-group')) {
-    return (
-      a.id === b.id &&
-      (a.kind !== 'media-run' || a.latest === (b as MediaRun).latest) &&
-      a.members.length === b.members.length &&
-      a.members.every((member, index) => member === b.members[index])
-    );
-  }
-  if (a.kind === 'subagent-ended' && b.kind === 'subagent-ended') {
-    return a.id === b.id && a.note === b.note && a.task === b.task && a.outcome === b.outcome &&
-      a.dispatchOnPage === b.dispatchOnPage && a.dispatchCardId === b.dispatchCardId;
-  }
-  if (a.kind === 'history-fold' && b.kind === 'history-fold') {
-    return (
-      a.id === b.id &&
-      a.members.length === b.members.length &&
-      a.members.every((member, index) => displayNodesEqual(member, b.members[index]!))
-    );
-  }
-  return false;
-}
-
-function nodeMatchesStepId(node: TimelineNode, stepId: string): boolean {
-  switch (node.kind) {
-    case 'assistant':
-    case 'thinking':
-    case 'tool':
-    case 'shell':
-      return node.stepId === stepId;
-    case 'message':
-      return node.sourceTool?.stepId === stepId || node.sourceBlock?.stepId === stepId;
-    case 'tool-group':
-    case 'media-run':
-    case 'subagent-group':
-      return node.members.some((member) => nodeMatchesStepId(member, stepId));
-    case 'history-fold':
-      return node.members.some((member) => member.kind !== 'turn-gap' && nodeMatchesStepId(member, stepId));
-    case 'activity-summary':
-      return node.members.some((member) => nodeMatchesStepId(member, stepId));
-    default:
-      return 'contentSource' in node && node.contentSource?.kind === 'frame' && node.contentSource.stepId === stepId;
-  }
-}
-
-function isTurnOpeningRow(node: TimelineNode): boolean {
-  if (node.kind === 'user') return node.contentSource?.kind !== 'frame';
-  if (node.kind === 'system' || node.kind === 'system-reminder' || node.kind === 'skill') {
-    return node.contentSource?.kind !== 'frame';
-  }
-  return false;
-}
-
-function nodeContainsTurnGap(node: TimelineNode): boolean {
-  if (node.kind === 'turn-gap') return true;
-  return node.kind === 'history-fold' && node.members.some((member) => member.kind === 'turn-gap');
-}
-
-function resolveVisibleTurnGaps(
-  state: SessionViewState,
-  liveTurnId: string | undefined,
-): ReadonlyMap<string, TurnGap> {
-  const rawGaps = state.turnGaps;
-  const hasRawGaps = rawGaps !== undefined && Object.keys(rawGaps).length > 0;
-  if (!hasRawGaps && state.incompleteTurnIds.length === 0) return EMPTY_TURN_GAPS;
-  const map = new Map<string, TurnGap>();
-  const explicitKeys = new Set<string>();
-  if (rawGaps !== undefined) {
-    for (const [turnId, gap] of Object.entries(rawGaps)) {
-      const key = normalizeTurnId(turnId);
-      explicitKeys.add(key);
-      if (gap.reason === 'stale' && state.busy && sameTurn(turnId, liveTurnId)) continue;
-      map.set(key, gap);
-    }
-  }
-  for (const turnId of state.incompleteTurnIds) {
-    const key = normalizeTurnId(turnId);
-    if (!explicitKeys.has(key) && !map.has(key)) map.set(key, { at: 'turn', reason: 'partial' });
-  }
-  return map;
-}
-
-const EMPTY_TURN_GAPS: ReadonlyMap<string, TurnGap> = new Map();
-
-function placeTurnGapNodes<T extends TimelineNode>(
-  nodes: readonly T[],
-  turnGaps: ReadonlyMap<string, TurnGap>,
-): readonly (T | RenderHistoryFold | TurnGapNode)[] {
-  if (turnGaps.size === 0 || nodes.length === 0) return nodes;
-  const turnFirstIndex = new Map<string, number>();
-  const turnLastIndex = new Map<string, number>();
-  const turnOpeningEndIndex = new Map<string, number>();
-  const turnPastOpening = new Set<string>();
-  nodes.forEach((node, index) => {
-    const rawTurnId = displayNodeTurnId(node);
-    if (rawTurnId === undefined) return;
-    const key = normalizeTurnId(rawTurnId);
-    if (!turnGaps.has(key)) return;
-    if (!turnFirstIndex.has(key)) turnFirstIndex.set(key, index);
-    turnLastIndex.set(key, index);
-    if (!turnPastOpening.has(key)) {
-      if (isTurnOpeningRow(node)) turnOpeningEndIndex.set(key, index);
-      else turnPastOpening.add(key);
-    }
-  });
-  if (turnFirstIndex.size === 0) return nodes;
-
-  const beforeAt = new Map<number, TurnGapNode[]>();
-  const afterAt = new Map<number, TurnGapNode[]>();
-  const foldReplacements = new Map<number, RenderHistoryFold>();
-  const push = (bucket: Map<number, TurnGapNode[]>, index: number, gapNode: TurnGapNode) => {
-    const list = bucket.get(index);
-    if (list === undefined) bucket.set(index, [gapNode]);
-    else list.push(gapNode);
-  };
-
-  for (const [turnKey, firstIndex] of turnFirstIndex) {
-    const gap = turnGaps.get(turnKey);
-    if (gap === undefined) continue;
-    const lastIndex = turnLastIndex.get(turnKey)!;
-    const canonicalTurnId = displayNodeTurnId(nodes[firstIndex]!) ?? turnKey;
-    const gapNode: TurnGapNode = { kind: 'turn-gap', id: `turn-gap-${canonicalTurnId}`, turnId: canonicalTurnId, gap };
-    if (gap.at === 'start') {
-      const openingEnd = turnOpeningEndIndex.get(turnKey);
-      if (openingEnd !== undefined) push(afterAt, openingEnd, gapNode);
-      else push(beforeAt, firstIndex, gapNode);
-      continue;
-    }
-    if (gap.at === 'between' && gap.afterStepId !== undefined) {
-      let anchorIndex: number | undefined;
-      for (let index = firstIndex; index <= lastIndex; index += 1) {
-        const candidate = nodes[index]!;
-        const candidateTurn = displayNodeTurnId(candidate);
-        if (candidateTurn !== undefined && normalizeTurnId(candidateTurn) === turnKey && nodeMatchesStepId(candidate, gap.afterStepId)) {
-          anchorIndex = index;
-        }
-      }
-      if (anchorIndex !== undefined) {
-        const anchorNode = nodes[anchorIndex]!;
-        if (anchorNode.kind === 'history-fold') {
-          let memberAnchor: number | undefined;
-          anchorNode.members.forEach((member, memberIndex) => {
-            if (member.kind !== 'turn-gap' && nodeMatchesStepId(member, gap.afterStepId!)) memberAnchor = memberIndex;
-          });
-          if (memberAnchor !== undefined && memberAnchor < anchorNode.members.length - 1) {
-            const existing = foldReplacements.get(anchorIndex) ?? anchorNode;
-            const nextMembers = [...existing.members];
-            nextMembers.splice(memberAnchor + 1, 0, gapNode);
-            foldReplacements.set(anchorIndex, { ...existing, members: nextMembers });
-            continue;
-          }
-        }
-        push(afterAt, anchorIndex, gapNode);
-        continue;
-      }
-    }
-    push(afterAt, lastIndex, gapNode);
-  }
-
-  const out: (T | RenderHistoryFold | TurnGapNode)[] = [];
-  for (let index = 0; index < nodes.length; index += 1) {
-    const before = beforeAt.get(index);
-    if (before !== undefined) out.push(...before);
-    out.push(foldReplacements.get(index) ?? nodes[index]!);
-    const after = afterAt.get(index);
-    if (after !== undefined) out.push(...after);
-  }
-  return out;
-}
-
-/**
- * The agent's lane: every row the agent produces (prose, thinking, tools,
- * folds, cards, notices, dividers) ends on one right edge, set by the
- * agent's reading measure rather than by the user's bubbles, which keep the
- * full row and sit on the right on their own.
- */
-const AGENT_LANE = 'w-full max-w-[var(--kiki-agent-column,640px)]';
-
 const TRANSCRIPT_OVERSCAN = 6;
-const EMPTY_HELD: ReadonlySet<string> = new Set();
-/** No turn reply is delivered speech: the default when the process view has nothing to excuse. */
-const EMPTY_PROMOTED: ReadonlySet<string> = new Set();
-const EMPTY_TURN_IDS: readonly string[] = [];
-const EMPTY_BLOCK_BY_ID: ReadonlyMap<string, Block> = new Map();
 /** An older-history wait this long shows its elapsed time and a way to stop it. */
 const OLDER_WAIT_NOTICE_MS = 3_000;
-const EMPTY_TRANSCRIPT_ITEM_KEY = 'transcript-live-status';
 /** Row-offset tolerance for "the reader is still at that locate target". */
 const TRANSCRIPT_ANCHOR_SLACK_PX = 24;
 
-type TranscriptVirtualNode = TimelineNode | undefined;
 type TranscriptViewportAnchor = {
   atEnd: boolean;
   key: string | undefined;
@@ -3128,70 +2464,6 @@ async function settleRestoredAnchor(
   throw new Error('Reading anchor is not measured yet');
 }
 
-function virtualNodeKey(node: TranscriptVirtualNode): string {
-  return node === undefined ? EMPTY_TRANSCRIPT_ITEM_KEY : nodeKey(node);
-}
-
-type TranscriptLocateIndex = {
-  blocks: Map<string, { index: number; foldId?: string }>;
-  turns: Map<string, number>;
-  subagents: Map<string, { index: number; foldId?: string }>;
-};
-
-const locateIndexes = new WeakMap<readonly TranscriptVirtualNode[], TranscriptLocateIndex>();
-
-/**
- * Every block id and turn id on the page → the virtual row that shows it (a
- * block inside a history fold or read run resolves to that row, plus the fold
- * that must open). The locate entry resolves targets through this. Only rare
- * actions read it (locate, find, restoring a place, a fold re-keyed under the
- * reader) while the row list is rebuilt on every streamed frame, so it is
- * built on first use for a row list and kept as long as that list is.
- */
-function locateIndexFor(virtualNodes: readonly TranscriptVirtualNode[]): TranscriptLocateIndex {
-  const cached = locateIndexes.get(virtualNodes);
-  if (cached !== undefined) return cached;
-  const blocks = new Map<string, { index: number; foldId?: string }>();
-  const turns = new Map<string, number>();
-  const subagents = new Map<string, { index: number; foldId?: string }>();
-  const visit = (node: TimelineNode, index: number, foldId: string | undefined) => {
-    blocks.set(node.id, { index, foldId });
-    if (node.kind === 'thinking') {
-      for (const fragment of node.fragments ?? []) blocks.set(fragment.id, { index, foldId });
-    }
-    if (node.kind === 'subagent' && !subagents.has(node.subagentId)) subagents.set(node.subagentId, { index, foldId });
-    if (node.kind === 'history-fold') {
-      for (const member of node.members) visit(member, index, node.id);
-    } else if (node.kind === 'subagent-group' || node.kind === 'media-run') {
-      for (const member of node.members) visit(member, index, foldId);
-    } else if (node.kind === 'activity-summary') {
-      for (const member of node.members) visit(member, index, foldId);
-    } else if (node.kind === 'tool-group') {
-      for (const member of node.members) blocks.set(member.id, { index, foldId });
-    }
-    const turnId = displayNodeTurnId(node);
-    if (turnId !== undefined) {
-      const key = normalizeTurnId(turnId);
-      if (!turns.has(key)) turns.set(key, index);
-    }
-  };
-  virtualNodes.forEach((node, index) => { if (node !== undefined) visit(node, index, undefined); });
-  const located = { blocks, turns, subagents };
-  locateIndexes.set(virtualNodes, located);
-  return located;
-}
-
-function anchorIdentityForNode(node: TranscriptVirtualNode): { memberId?: string; turnId?: string } {
-  if (node === undefined) return {};
-  const rawTurnId = displayNodeTurnId(node);
-  const turnId = rawTurnId === undefined ? undefined : normalizeTurnId(rawTurnId);
-  if (node.kind === 'history-fold' || node.kind === 'tool-group' || node.kind === 'subagent-group' || node.kind === 'media-run' || node.kind === 'activity-summary') {
-    const firstMember = node.members.find((m) => m.kind !== 'turn-gap');
-    return { memberId: firstMember?.id, turnId };
-  }
-  return { memberId: node.id, turnId };
-}
-
 function captureTranscriptAnchor(
   virtualizer: Virtualizer<HTMLDivElement, HTMLDivElement>,
   measured = false,
@@ -3238,63 +2510,6 @@ function captureTranscriptAnchor(
     offset: top - (block ?? row).getBoundingClientRect().top,
     ...rowMeta,
   };
-}
-
-function MeasuredTranscriptRow({ index, rowKey, virtualizer, onDetach, arriving, children }: {
-  index: number;
-  rowKey: string;
-  virtualizer: Virtualizer<HTMLDivElement, HTMLDivElement>;
-  onDetach: (element: HTMLDivElement) => void;
-  /** The row was appended after the previous commit's last row. Read once, at mount. */
-  arriving: boolean;
-  children: ReactNode;
-}) {
-  const rowRef = useRef<HTMLDivElement | null>(null);
-  const [entering] = useState(arriving);
-  const measure = useCallback((element: HTMLDivElement | null) => {
-    if (element === null && rowRef.current !== null) onDetach(rowRef.current);
-    if (element !== null && !entering) {
-      element.querySelectorAll<HTMLElement>('.anim-enter').forEach((entrance) => { entrance.style.animation = 'none'; });
-    }
-    rowRef.current = element;
-    virtualizer.measureElement(element);
-  }, [onDetach, virtualizer, entering]);
-  return (
-    <div
-      ref={measure}
-      data-index={index}
-      data-row-key={rowKey}
-      data-transcript-virtual-item
-      onAnimationEnd={(event) => {
-        if (
-          event.target instanceof HTMLElement
-          && event.target.classList.contains('anim-enter')
-          && event.target.closest('[data-row-actions]') === null
-        ) {
-          event.target.style.animation = 'none';
-        }
-      }}
-      className="relative flow-root w-full pb-px hover:z-20 focus-within:z-20 has-[[data-actions-open]]:z-20 has-[[data-row-menu-open]]:z-20"
-    >
-      <RenderErrorBoundary
-        resetKey={rowKey}
-        scope="transcript-row"
-        fallback={(error) => (
-          <div
-            role="alert"
-            data-transcript-row-fallback="error"
-            className="mx-auto max-w-[var(--kiki-chat-content-width,760px)] px-6 py-2"
-          >
-            <pre className="overflow-x-auto whitespace-pre-wrap break-words rounded-lg border border-hairline bg-panel px-3 py-2 font-mono text-[12px] leading-relaxed text-ink-soft">
-              {error.message.trim() || error.name}
-            </pre>
-          </div>
-        )}
-      >
-        {children}
-      </RenderErrorBoundary>
-    </div>
-  );
 }
 
 type TranscriptRowProps = {
@@ -3851,7 +3066,7 @@ function OlderLoadingStatus({ onCancel }: { onCancel?: () => void }) {
 }
 
 function TopEdge({ state, onLoadOlder, onCancel, reserveFeedback = false }: {
-  state: SessionViewState;
+  state: TopEdgeViewState;
   onLoadOlder: (signal?: AbortSignal) => Promise<boolean>;
   /** Stops the reader's own older-history run; undefined when the wait is not theirs to stop. */
   onCancel?: () => void;
@@ -3875,7 +3090,7 @@ function TopEdge({ state, onLoadOlder, onCancel, reserveFeedback = false }: {
 
   // Keyed by the oldest loaded block: a page that lands changes it (a live
   // reply arriving at the other end does not), restarting the wait's clock.
-  if (state.loadingOlder) return <OlderLoadingStatus key={state.blocks[0]?.id} onCancel={onCancel} />;
+  if (state.loadingOlder) return <OlderLoadingStatus key={state.firstBlockId} onCancel={onCancel} />;
   if (state.olderError !== undefined) {
     return (
       <div role="alert" data-top-edge="error" className="flex flex-col items-center justify-center gap-1.5 text-center">
@@ -3891,13 +3106,7 @@ function TopEdge({ state, onLoadOlder, onCancel, reserveFeedback = false }: {
       </div>
     );
   }
-  const firstBlock = state.blocks[0];
-  const topAlreadyEpoch = firstBlock?.kind === 'notice' && (
-    firstBlock.markerKind === 'context.clear' ||
-    firstBlock.markerKind === 'branch.base' ||
-    firstBlock.branchBase !== undefined
-  );
-  if (!state.hasMoreHistory && state.fetchedOlder && !topAlreadyEpoch) {
+  if (!state.hasMoreHistory && state.fetchedOlder && !state.topAlreadyEpoch) {
     return (
       <TimelineDivider attrs={{ role: 'status', 'data-top-edge': 'beginning' }}>
         {t('transcript.beginning')}
@@ -4036,101 +3245,6 @@ export function TranscriptLoading({ rootRef }: { rootRef?: React.Ref<HTMLDivElem
         : t('transcript.opening')}</span>
     </div>
   );
-}
-
-/** Queued prompts wait behind everything already running, in queue order. */
-export function queuedPromptsLast(blocks: readonly Block[]): readonly Block[] {
-  const isQueued = (block: Block) => block.kind === 'user' && block.promptStatus === 'queued';
-  if (!blocks.some(isQueued)) return blocks;
-  return [...blocks.filter((block) => !isQueued(block)), ...blocks.filter(isQueued)];
-}
-
-/**
- * Memoized at the boundary: the session view above re-renders for reasons the
- * timeline has no stake in (every composer keystroke, the working line's
- * clock), and one pass through this component walks the whole loaded
- * transcript several times over. Its props are kept referentially stable by
- * the owner for exactly this reason.
- */
-function dedupeBoundaryUserBlocks(blocks: readonly Block[]): readonly Block[] {
-  let result: Block[] | null = null;
-  const isCandidate = (block: Block): block is UserBlock =>
-    block.kind === 'user' &&
-    block.turnId !== undefined &&
-    block.turnId !== '' &&
-    block.promptStatus !== 'queued' &&
-    block.agentMessage === undefined &&
-    block.branchFold === undefined;
-  const isCanonicalUser = (block: UserBlock): boolean =>
-    block.id.startsWith('user-msg-') || block.userMessageId !== undefined;
-  const isAdjacentBoundaryEcho = (prev: UserBlock, next: UserBlock): boolean => {
-    const turn = normalizeTurnId(prev.turnId!);
-    if (turn !== normalizeTurnId(next.turnId!)) return false;
-    const prevText = prev.text.trim();
-    const nextText = next.text.trim();
-    // Never merge attachment-only (empty-text) messages.
-    if (prevText === '' || prevText !== nextText) return false;
-    if (prev.userMessageId !== undefined && next.userMessageId !== undefined && prev.userMessageId !== next.userMessageId) {
-      return false;
-    }
-    if (prev.clientRequestId !== undefined && next.clientRequestId !== undefined && prev.clientRequestId !== next.clientRequestId) {
-      return false;
-    }
-    if (prev.promptId !== undefined && next.promptId !== undefined && prev.promptId !== next.promptId) {
-      return false;
-    }
-    if ((prev.media?.length ?? 0) > 0 && (next.media?.length ?? 0) > 0) return false;
-    const sameIdentity =
-      prev.id === next.id ||
-      (prev.userMessageId !== undefined && (prev.userMessageId === next.userMessageId || next.id === `user-${prev.userMessageId}`)) ||
-      (next.userMessageId !== undefined && prev.id === `user-${next.userMessageId}`) ||
-      (prev.clientRequestId !== undefined && prev.clientRequestId === next.clientRequestId) ||
-      (prev.promptId !== undefined && prev.promptId === next.promptId);
-    if (sameIdentity) return true;
-    // Positive boundary-echo check: one canonical `user-msg-*` paired with the
-    // exact same turn's synthetic `user-prompt-<ordinal>` echo (no conflicting distinct promptId).
-    const turnOrdinal = turn.startsWith('t') ? turn.slice(1) : turn;
-    const syntheticTurnId = `user-prompt-${turnOrdinal}`;
-    const syntheticPromptId = `prompt-${turnOrdinal}`;
-    const isSyntheticTurnPrompt = (block: UserBlock): boolean =>
-      block.id === syntheticTurnId &&
-      (block.promptId === undefined || block.promptId === syntheticPromptId);
-    return (
-      (prev.id.startsWith('user-msg-') && isSyntheticTurnPrompt(next)) ||
-      (next.id.startsWith('user-msg-') && isSyntheticTurnPrompt(prev)) ||
-      (isCanonicalUser(prev) && isSyntheticTurnPrompt(next)) ||
-      (isCanonicalUser(next) && isSyntheticTurnPrompt(prev))
-    );
-  };
-  const mergeUser = (primary: UserBlock, secondary: UserBlock): UserBlock => ({
-    ...secondary,
-    ...primary,
-    createdAt: primary.createdAt ?? secondary.createdAt,
-    media: primary.media !== undefined && primary.media.length > 0 ? primary.media : secondary.media,
-    promptId: primary.promptId ?? secondary.promptId,
-    promptOutcome: primary.promptOutcome ?? secondary.promptOutcome,
-    presentation: primary.presentation ?? secondary.presentation,
-    userMessageId: primary.userMessageId ?? secondary.userMessageId,
-    clientRequestId: primary.clientRequestId ?? secondary.clientRequestId,
-  });
-  for (let i = 0; i < blocks.length; i += 1) {
-    const block = blocks[i]!;
-    const prevIndex = result === null ? i - 1 : result.length - 1;
-    const prev = prevIndex >= 0 ? (result === null ? blocks[prevIndex] : result[prevIndex]) : undefined;
-    if (prev !== undefined && isCandidate(prev) && isCandidate(block) && isAdjacentBoundaryEcho(prev, block)) {
-      if (result === null) result = blocks.slice(0, i);
-      const primary =
-        (block.id.startsWith('user-msg-') && !prev.id.startsWith('user-msg-')) ||
-        (isCanonicalUser(block) && !isCanonicalUser(prev))
-          ? block
-          : prev;
-      const secondary = primary === block ? prev : block;
-      result[prevIndex] = mergeUser(primary, secondary);
-      continue;
-    }
-    if (result !== null) result.push(block);
-  }
-  return result ?? blocks;
 }
 
 function TranscriptAnnotationPopover({
@@ -4424,13 +3538,6 @@ export const Transcript = memo(function Transcript({
   } = desktopSettings;
   const quietSettledErrors = timelineSettledErrors === 'quiet';
   const crossThreadBubble = timelineCrossThread === 'bubble';
-  // The fold preference is part of the grouping input: off renders the raw
-  // step blocks (no groups at all), on folds runs of ≥2, and toggling it
-  // re-groups on the next render — the switch applies instantly.
-  const nodes = useMemo(
-    () => (foldSteps ? groupBlocks(timelineBlocks) : timelineBlocks),
-    [foldSteps, timelineBlocks],
-  );
   const [openFolds, setOpenFolds] = useState<ReadonlySet<string>>(() => new Set());
   const handleToggleFold = useCallback((foldId: string) => {
     setOpenFolds((previous) => {
@@ -4440,9 +3547,73 @@ export const Transcript = memo(function Transcript({
       return next;
     });
   }, []);
-  // The forest prop is rebuilt per publish upstream; stabilize it by content
-  // so row memos survive unrelated deltas (Finding: forest identity).
-  const stableForest = useStableForest(forest);
+  const [heldRows, setHeldRows] = useState<ReadonlySet<string>>(EMPTY_HELD);
+  const messageContext = useMessageViewContext();
+  const phoneMode = usePhoneMode();
+  const placement = useInteractionPlacement();
+  const {
+    stableForest,
+    turnBusy,
+    stoppedTailTurnId,
+    failedTailTurnId,
+    liveTurnId,
+    nonUserTurns,
+    baseProcessNodes,
+    baseMessageNodes,
+    groupedNodes,
+    mergedPendingLeadId,
+    expandedTurnIds,
+    closedFoldTurns,
+    promotedReplyIds,
+    blockById,
+    presence,
+    childBlocks,
+    agentNames,
+    senderIdentities,
+    blockOrder,
+    hasUnresolvedApproval,
+    streamingNow,
+    showTurnStatus,
+    latestFinalAssistantId,
+    forkableAssistantIds,
+    executionBadges,
+    virtualNodes,
+    virtualNodeKeys,
+    lastWorkOrReplyVirtualIndex,
+    nodeIndexes,
+    lastKey,
+    incompleteTurnCandidates,
+    turnsWithUserBlock,
+    failedTurnUserBlock,
+    failedTurnHasWork,
+    failedTailText,
+    replyGap,
+    gapTailText,
+    latestUnresolvedCompactionFailureId,
+    noticePlacementContext,
+    knownAgentIds,
+  } = useTimelineRows({
+    state,
+    blocks,
+    timelineBlocks,
+    agentId,
+    view,
+    readOnly,
+    connected,
+    foldSteps,
+    timelineCrossThread,
+    timelineRoomMessage,
+    timelineMidTurnProse,
+    forest,
+    phoneMode,
+    placementInTray: placement.inTray,
+    personaName: messageContext.persona?.name,
+    internalProse: messageContext.internalProse,
+    openFolds,
+    setOpenFolds,
+    heldRows,
+    onRetryCompaction,
+  });
   // Manual subagent card form overrides (G-4): once the user expands or
   // collapses a card by hand the automatic active→full / terminal→compact
   // rule no longer touches that agent's card. Keyed by subagentId so the
@@ -4470,99 +3641,6 @@ export const Transcript = memo(function Transcript({
       return next;
     });
   }, []);
-  // The session names its running turn; a turn whose text already settled is
-  // still running until that turn ends. Background tasks/subagents can keep
-  // session-level `state.busy` true even after `main`'s own turn has ended:
-  // only a genuinely active turn on this agent should hold the last process
-  // row open or keep `TurnStatusLine` / `PresenceLine` dangling at the bottom.
-  // Child views track their own turn via `state.busy` and ignore `main_turn_active`.
-  const runningTurnId = state.abortableTurnId === undefined ? undefined : `t${state.abortableTurnId}`;
-  const mainIdleWithBackgroundWork =
-    agentId === MAIN_AGENT_ID &&
-    runningTurnId === undefined &&
-    state.activePromptId === undefined &&
-    (state.session?.main_turn_active === false ||
-      state.turnTail !== undefined ||
-      state.tasks.some((task) => task.status === 'running'));
-  const turnBusy = state.busy && !mainIdleWithBackgroundWork;
-  const visibleTailTurnId = turnBusy ? undefined : state.turnTail?.turnId;
-  // A user stop reads as ONE line: the tail's "Stopped by you · Resume". The
-  // same turn's "Prompt aborted" / interruption notices would repeat it.
-  const stoppedTailTurnId =
-    visibleTailTurnId !== undefined && state.turnTail?.state === 'cancelled' ? visibleTailTurnId : undefined;
-  // Same rule for a failure: the tail's "Turn failed" line owns it, so the
-  // bubble of that turn drops its own failed line (and send-again moves to
-  // the tail). Bubbles without a tail — a prompt that never started, or an
-  // older turn — keep theirs.
-  const failedTailTurnId =
-    visibleTailTurnId !== undefined && state.turnTail?.state === 'failed' ? visibleTailTurnId : undefined;
-  const tailNodes = useMemo(() => {
-    if (stoppedTailTurnId === undefined && failedTailTurnId === undefined) return nodes;
-    // Live abort/failure notices can lack a turn id; anything after the last
-    // user row belongs to the stopped/failed tail turn too.
-    const lastUserIndex = nodes.findLastIndex((node) => node.kind === 'user');
-    return nodes
-      .filter((node, index) => {
-        if (node.kind !== 'notice') return true;
-        if (
-          stoppedTailTurnId !== undefined &&
-          (isAbortedPromptNotice(node) || isInterruptionNotice(node)) &&
-          (sameTurn(node.turnId, stoppedTailTurnId) || (node.turnId === undefined && index > lastUserIndex))
-        ) {
-          return false;
-        }
-        if (
-          failedTailTurnId !== undefined &&
-          isTurnFailureNotice(node, state.turnTail) &&
-          (sameTurn(node.turnId, failedTailTurnId) || node.turnId === undefined)
-        ) {
-          return false;
-        }
-        return true;
-      })
-      .map((node) =>
-        node.kind === 'user' &&
-        ((node.promptOutcome?.status === 'aborted' && sameTurn(node.turnId, stoppedTailTurnId)) ||
-          (node.promptOutcome?.status === 'failed' && sameTurn(node.turnId, failedTailTurnId)))
-          ? { ...node, promptOutcome: undefined }
-          : node,
-      );
-  }, [nodes, stoppedTailTurnId, failedTailTurnId, state.turnTail]);
-  // The failed turn's message & work status, for 1-click Continue / Retry.
-  const failedTurnUserBlock = useMemo(() => {
-    if (failedTailTurnId === undefined) return undefined;
-    return blocks.findLast(
-      (block): block is UserBlock => block.kind === 'user' && sameTurn(block.turnId, failedTailTurnId),
-    );
-  }, [blocks, failedTailTurnId]);
-  const failedTurnHasWork = useMemo(() => (
-    failedTailTurnId !== undefined &&
-    blocks.some((block) =>
-      sameTurn(displayNodeTurnId(block), failedTailTurnId) &&
-      (block.kind === 'tool' || block.kind === 'shell' || block.kind === 'subagent'),
-    )
-  ), [blocks, failedTailTurnId]);
-  const failedTailText = useMemo(() => {
-    const user = failedTurnUserBlock;
-    return user === undefined || user.text.trim() === '' || isUserBlockContentIncomplete(user, state.contentRefs)
-      ? undefined
-      : user.text;
-  }, [failedTurnUserBlock, state.contentRefs]);
-  const latestUnresolvedCompactionFailureId = useMemo(() => {
-    if (readOnly || state.busy || onRetryCompaction === undefined) return undefined;
-    return latestUnresolvedCompactionId(blocks);
-  }, [blocks, readOnly, state.busy, onRetryCompaction]);
-  const noticePlacementContext = useMemo(
-    () => buildNoticePlacementContext(blocks, { planModeActive: state.planMode }),
-    [blocks, state.planMode],
-  );
-  const knownAgentIds = useMemo(() => {
-    const ids = new Set<string>();
-    if (forest !== undefined) {
-      for (const id of Object.keys(forest.byId)) ids.add(id);
-    }
-    return ids;
-  }, [forest]);
   const noticePlacementValue = useMemo(
     () => ({
       placement: noticePlacementContext,
@@ -4579,188 +3657,18 @@ export const Transcript = memo(function Transcript({
     }),
     [latestUnresolvedCompactionFailureId, readOnly, state.busy, onRetryCompaction],
   );
-  // A turn that ended with nothing to read: main only, because this page owns
-  // the session's own last turn. The facts come from the published state, so
-  // switching sessions never shows another session's ending.
-  const replyGap = useMemo(
-    () => (agentId === MAIN_AGENT_ID ? turnReplyGap(state, { connected }) : undefined),
-    [agentId, state, connected],
-  );
-  // Send-again for that turn puts its message back in the composer; it never
-  // dispatches. Only an idle session offers it — unknown background work is
-  // not proof that sending again is safe.
-  const gapTailText = useMemo(() => {
-    if (replyGap === undefined) return undefined;
-    const user = blocks.findLast(
-      (block): block is UserBlock => block.kind === 'user' && sameTurn(block.turnId, replyGap.turnId),
-    );
-    return user === undefined || user.text.trim() === '' || isUserBlockContentIncomplete(user, state.contentRefs)
-      ? undefined
-      : user.text;
-  }, [blocks, replyGap, state.contentRefs]);
-  // Settled entries are NOT folded behind a counter: they stay in place at
-  // their own timestamp, one quiet activity line each. One subagent is ONE
-  // line, though: when its card is on the page, the card absorbs the
-  // lifecycle entries (spawned / completed / failed / cancelled) and the
-  // dispatching tool call — all three said the same thing three times.
-  // Deliveries (sent / resumed) carry their own message and stay.
-  // A subagent's task notification is read as that agent's end: dropped
-  // when its card is in the same turn (the card says it), a row of its own
-  // with a way back to the card when it ended in a later turn.
-  // The task list is rebuilt per publish; only the fields endings read count.
-  // Serialized once per list, not on every render (a scroll crossing a row).
-  const endingTasksKey = useMemo(() => JSON.stringify(state.tasks.map((task) => [
-    task.id, task.agent_id, task.status, task.stop_reason,
-    task.started_at, task.completed_at, task.output_preview, task.model, task.thinking_effort,
-  ])), [state.tasks]);
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed by content, see above
-  const endingTasks = useMemo(() => state.tasks, [endingTasksKey]);
-  const mergedNodes = useMemo(
-    () => readSubagentEndings(mergeSubagentRows(tailNodes), endingTasks),
-    [tailNodes, endingTasks],
-  );
-  // Settled process folds (FOLDING.md): finished turns fold whole, and the
-  // latest turn folds everything but its newest process row, which stays in
-  // view until the next one arrives. Rows the reader is looking at while
-  // scrolled up (`heldRows`) are left in place until they return.
-  const liveTurnId = runningTurnId ?? (turnBusy ? latestTurnId(mergedNodes) : undefined);
-  const [heldRows, setHeldRows] = useState<ReadonlySet<string>>(EMPTY_HELD);
-  // Message view: the same blocks through the delivery projection — speech,
-  // your cards, one activity line per stretch, outcomes. Nothing is dropped:
-  // every block stays inside a summary's members, except the turn's own reply
-  // which becomes speech itself.
-  const messageContext = useMessageViewContext();
-  // Every loaded turn the transcript reports as failed: its partial text is not
-  // a reply the reader received, and it says on its own bubble why it stopped.
-  const failedTurnIds = state.failedTurnIds ?? EMPTY_TURN_IDS;
-  const nonUserTurns = useMemo(
-    () => new Set((state.nonUserTurnIds ?? EMPTY_TURN_IDS).map(normalizeTurnId)),
-    [state.nonUserTurnIds],
-  );
-  const visibleTurnGaps = useMemo(
-    () => resolveVisibleTurnGaps(state, runningTurnId ?? liveTurnId),
-    [state, runningTurnId, liveTurnId],
-  );
-  const baseProcessNodes = useMemo(
-    () => foldHistory(mergedNodes, liveTurnId, {
-      keepOpen: heldRows,
-      forest: stableForest,
-      timelineCrossThread,
-      timelineRoomMessage,
-      timelineMidTurnProse,
-    }),
-    [mergedNodes, liveTurnId, heldRows, stableForest, timelineCrossThread, timelineRoomMessage, timelineMidTurnProse],
-  );
-  const processNodes = useMemo(
-    () => placeTurnGapNodes(baseProcessNodes, visibleTurnGaps) as readonly RenderNode[],
-    [baseProcessNodes, visibleTurnGaps],
-  );
-  const [previousFoldNodes, setPreviousFoldNodes] = useState(processNodes);
-  if (previousFoldNodes !== processNodes) {
-    setPreviousFoldNodes(processNodes);
-    const inherited = inheritOpenHistoryFolds(previousFoldNodes, processNodes, openFolds);
-    if (inherited !== openFolds) setOpenFolds(inherited);
-  }
-  const baseMessageNodes = useMemo<readonly MessageViewNode[]>(
-    () => (view === 'message'
-      // A silent stretch draws nothing; as a virtual row it would still
-      // take a gap, so it is not a row at all.
-      ? buildMessageNodes(timelineBlocks, {
-        busy: turnBusy,
-        liveTurnId: runningTurnId,
-        failedTurnIds,
-        personaName: messageContext.persona?.name,
-        forest: stableForest,
-        tasks: state.tasks,
-        timelineCrossThread,
-        timelineRoomMessage,
-      })
-        .filter((node) => node.kind !== 'activity-summary' || !isSilentActivity(node))
-      : []),
-    [view, timelineBlocks, turnBusy, runningTurnId, failedTurnIds, messageContext.persona?.name, stableForest, state.tasks, timelineCrossThread, timelineRoomMessage],
-  );
-  const messageNodes = useMemo<readonly MessageTimelineNode[]>(
-    () => (view === 'message'
-      ? placeTurnGapNodes(baseMessageNodes, visibleTurnGaps) as readonly MessageTimelineNode[]
-      : []),
-    [view, baseMessageNodes, visibleTurnGaps],
-  );
-  const rawGroupedNodes: readonly TimelineNode[] = view === 'message' ? messageNodes : processNodes;
-  const phoneMode = usePhoneMode();
-  const placement = useInteractionPlacement();
-  const { groupedNodes, mergedPendingLeadId } = useMemo(() => {
-    const isPendingInteractionNode = (node: TimelineNode): string | undefined => {
-      if (node.kind === 'approval' && node.resolution === undefined) return node.request.approval_id;
-      if (node.kind === 'question' && node.outcome === undefined) return node.request.question_id;
-      return undefined;
-    };
-    if (!phoneMode || !placement.inTray || readOnly) {
-      return { groupedNodes: rawGroupedNodes, mergedPendingLeadId: undefined };
-    }
-    let leadId: string | undefined;
-    for (const block of timelineBlocks) {
-      if (block.kind === 'approval' && block.resolution === undefined) {
-        leadId = block.request.approval_id;
-        break;
-      }
-      if (block.kind === 'question' && block.outcome === undefined) {
-        leadId = block.request.question_id;
-        break;
-      }
-    }
-    if (leadId === undefined) {
-      return { groupedNodes: rawGroupedNodes, mergedPendingLeadId: undefined };
-    }
-    const filtered = rawGroupedNodes.filter((node) => {
-      const pendingId = isPendingInteractionNode(node);
-      return pendingId === undefined || pendingId === leadId;
-    });
-    return { groupedNodes: filtered, mergedPendingLeadId: leadId };
-  }, [rawGroupedNodes, phoneMode, placement.inTray, readOnly, timelineBlocks]);
   const expandedStructureReads = useRef(new Map<string, ReturnType<SessionController['beginContentRead']>>());
-  // Keyed by its inputs, so a render that only moves the window (a scroll
-  // crossing a row) skips both passes over every fold member.
-  const { expandedTurns, closedFoldKey } = useMemo(() => {
-    const foldTurns = (open: boolean) => [...new Set(groupedNodes.flatMap(node => node.kind === 'history-fold' && openFolds.has(node.id) === open
-      ? [
-        ...(node.turnIds ?? (node.turnId === undefined ? [] : [node.turnId])),
-        ...node.members.flatMap(member => { const turn = displayNodeTurnId(member); return turn === undefined ? [] : [turn]; }),
-      ] : []))].toSorted();
-    return { expandedTurns: JSON.stringify(foldTurns(true)), closedFoldKey: JSON.stringify(foldTurns(false)) };
-  }, [groupedNodes, openFolds]);
-  const closedFoldTurns = useMemo(() => new Set(JSON.parse(closedFoldKey) as string[]), [closedFoldKey]);
   useEffect(() => {
     const reads = expandedStructureReads.current;
     return () => { for (const lease of reads.values()) lease.release(); reads.clear(); };
   }, [controller, agentId, state.sessionId]);
   useEffect(() => {
     const reads = expandedStructureReads.current;
-    const wanted = new Set<string>(visible && controller !== undefined ? JSON.parse(expandedTurns) as string[] : []);
+    const wanted = visible && controller !== undefined ? expandedTurnIds : EMPTY_STRING_SET;
     for (const [turnId, lease] of reads) if (!wanted.has(turnId)) { lease.release(); reads.delete(turnId); }
     if (controller !== undefined) for (const turnId of wanted) if (!reads.has(turnId))
       reads.set(turnId, controller.beginContentRead(agentId, { kind: 'turn', id: turnId }, ['steps']));
-  }, [controller, agentId, state.sessionId, visible, expandedTurns]);
-  // The reply the message view promotes is what the reader was told, so the
-  // process view must not label that same block "internal prose". Only a
-  // message-delivering session's process view asks, and only completed turns
-  // qualify — a running turn's text is not speech yet.
-  const promotedReplyIds = useMemo<ReadonlySet<string>>(() => {
-    if (view !== 'process' || !messageContext.internalProse) return EMPTY_PROMOTED;
-    return new Set(projectMessageView(timelineBlocks, {
-      completedTurnIds: completedTurnIds(timelineBlocks, { busy: turnBusy, liveTurnId: runningTurnId }),
-      failedTurnIds,
-    }).flatMap((node) => (node.kind === 'message' && node.sourceBlock !== undefined ? [node.sourceBlock.id] : [])));
-  }, [view, messageContext.internalProse, timelineBlocks, turnBusy, runningTurnId, failedTurnIds]);
-  // Populate the block index for Message View or whenever Process View holds a
-  // SendMessage reply quote, avoiding rebuilds on ordinary streaming frames.
-  const needsBlockIndex = useMemo(
-    () => view === 'message' || timelineBlocks.some((block) => block.kind === 'message' && block.replyTo !== undefined),
-    [view, timelineBlocks],
-  );
-  const blockById = useMemo<ReadonlyMap<string, Block>>(
-    () => (needsBlockIndex ? new Map(timelineBlocks.map((block) => [block.id, block] as const)) : EMPTY_BLOCK_BY_ID),
-    [needsBlockIndex, timelineBlocks],
-  );
+  }, [controller, agentId, state.sessionId, visible, expandedTurnIds]);
   // "查看过程" / "在过程中查看": flip this session to the process view, then
   // let the process timeline (same locator key) scroll to the turn.
   const pendingProcessTarget = useRef<{ turnId?: string; blockId?: string } | null>(null);
@@ -4769,102 +3677,6 @@ export const Transcript = memo(function Transcript({
     pendingProcessTarget.current = { turnId, blockId };
     writeTimelineView(sessionIdForLocate, 'process');
   }, [sessionIdForLocate]);
-  const presence = useMemo(() => (view === 'message' ? presenceOf(baseMessageNodes, turnBusy) : undefined), [view, baseMessageNodes, turnBusy]);
-  const childBlocks = useStableMap(() => {
-    const map = new Map<string, SubagentBlock>();
-    for (const block of blocks) {
-      if (block.kind === 'subagent') {
-        map.set(block.id, block);
-        map.set(block.subagentId, block);
-      }
-    }
-    return map;
-  }, [blocks]);
-  const agentNames = useStableMap(() => {
-    const map = new Map<string, string>();
-    for (const block of blocks) {
-      if (block.kind === 'subagent') map.set(block.subagentId, block.name);
-    }
-    if (stableForest !== undefined) {
-      for (const key in stableForest.byId) {
-        const node = stableForest.byId[key];
-        if (node !== undefined && !map.has(node.agentId)) map.set(node.agentId, node.label);
-      }
-    }
-    return map;
-  }, [blocks, stableForest]);
-  // Sender identities for injected bubbles: scan only the small set of sender
-  // IDs actually referenced by visible user blocks instead of iterating 10,000
-  // snapshotSubagents / agentNames on cold open.
-  const referencedSenderIds = useMemo(() => {
-    let ids: Set<string> | undefined;
-    for (const block of blocks) {
-      if (block.kind !== 'user') continue;
-      const senderId = block.agentMessage?.senderAgentId;
-      if (senderId !== undefined && senderId !== '') {
-        ids ??= new Set();
-        ids.add(senderId);
-      }
-      const branchId = block.branchFold?.branchId;
-      if (branchId !== undefined && branchId !== '') {
-        ids ??= new Set();
-        ids.add(branchId);
-      }
-    }
-    return ids;
-  }, [blocks]);
-  const senderIdentities = useMemo(() => {
-    if (referencedSenderIds === undefined || referencedSenderIds.size === 0) return EMPTY_SENDER_IDENTITIES;
-    const map = new Map<string, SenderIdentity>();
-    for (const agentId of referencedSenderIds) {
-      const name = agentNames.get(agentId);
-      if (name !== undefined && name !== agentId) map.set(agentId, { title: name });
-    }
-    for (const row of state.snapshotSubagents) {
-      const agentId = snapshotSubagentAgentId(row);
-      if (!referencedSenderIds.has(agentId)) continue;
-      const profile = row.profile?.trim() || undefined;
-      const model = row.model?.trim() || undefined;
-      const title = row.label?.trim() || row.description?.trim() || map.get(agentId)?.title;
-      map.set(agentId, { title, profile, model });
-    }
-    return map;
-  }, [referencedSenderIds, state.snapshotSubagents, agentNames]);
-  // The gallery's one ordering source: a block's place in the session's own
-  // blocks. Built here (not from the display nodes) so a block keeps that
-  // place inside a fold or a merged run, and stable across deltas that do not
-  // change the block list, which the rows' memo boundaries rely on. The blocks
-  // array itself is new on every streamed delta (one block inside it changed),
-  // so the stability has to come from comparing entries, not from its identity.
-  const blockOrder = useStableMap(() => {
-    const map = new Map<string, number>();
-    state.blocks.forEach((block, index) => { if (!map.has(block.id)) map.set(block.id, index); });
-    return map;
-  }, [state.blocks]);
-  // y/n acts on the focused card, else the topmost visible pending card
-  // (SessionView's resolver); every pending card advertises that shortcut.
-  const hasUnresolvedApproval = useMemo(
-    () => blocks.some((b) => b.kind === 'approval' && b.resolution === undefined),
-    [blocks],
-  );
-  // The turn-level status line fills the no-token gaps (first-token wait,
-  // tool execution); while text streams the stream-caret is the signal.
-  const streamingNow = blocks.some(
-    (b) => (b.kind === 'assistant' || b.kind === 'thinking') && b.streaming,
-  );
-  const showTurnStatus = turnBusy && !streamingNow;
-  // Regenerate/fork anchor: the latest completed turn's final assistant reply.
-  // Changes only at turn boundaries, so the page memos survive token deltas.
-  const latestFinalAssistantId = useMemo(() => latestFinalAssistantBlockId(blocks, {
-    busy: turnBusy,
-    liveTurnId: runningTurnId,
-    incompleteTurnIds: state.incompleteTurnIds,
-  }), [blocks, turnBusy, runningTurnId, state.incompleteTurnIds]);
-  const forkableAssistantIds = useMemo(() => settledFinalAssistantBlockIds(blocks, {
-    busy: turnBusy,
-    liveTurnId: runningTurnId,
-    incompleteTurnIds: state.incompleteTurnIds,
-  }), [blocks, turnBusy, runningTurnId, state.incompleteTurnIds]);
   // Resume = regenerate the stopped turn's reply; offered only when that reply
   // exists and the session is writable.
   const stoppedAssistant = useMemo(
@@ -4902,51 +3714,9 @@ export const Transcript = memo(function Transcript({
   // One send-again control per tail: the failure's own line first, then an
   // empty turn that has nothing left running.
   const tailRetry = state.turnTail?.state === 'failed' ? retryFailed : retryGap;
-  // External-executor badges: first display node of each turn that carries
-  // `execution` provenance. Entry identity is stabilized upstream (the
-  // projection reuses unchanged TurnExecutionInfo objects), so the map — and
-  // thus every row prop — survives unrelated deltas.
-  const executionBadges = useStableMap(() => {
-    const map = new Map<string, TurnExecutionInfo>();
-    const seenTurns = new Set<string>();
-    for (const node of groupedNodes) {
-      const turnId = displayNodeTurnId(node);
-      if (turnId === undefined || seenTurns.has(turnId)) continue;
-      seenTurns.add(turnId);
-      const execution = state.turnExecutions[turnId];
-      if (execution !== undefined) map.set(nodeKey(node), execution);
-    }
-    return map;
-  }, [groupedNodes, state.turnExecutions]);
   // A blank transcript is only blank when the session has nothing left
   // unloaded: the snapshot's own structures count as pending reading here.
   const sessionRemainderPending = useSessionRemainderPending();
-  const virtualNodes = useMemo<readonly TranscriptVirtualNode[]>(
-    () => groupedNodes.length === 0 ? [undefined] : groupedNodes,
-    [groupedNodes],
-  );
-  const { lastWorkOrReplyVirtualIndex } = useMemo(() => {
-    let lastWorkOrReply = -1;
-    for (let i = 0; i < virtualNodes.length; i += 1) {
-      const candidate = virtualNodes[i];
-      if (candidate === undefined) continue;
-      if (
-        candidate.kind === 'user' ||
-        candidate.kind === 'assistant' ||
-        candidate.kind === 'tool' ||
-        candidate.kind === 'media-run' ||
-        candidate.kind === 'message'
-      ) {
-        lastWorkOrReply = i;
-      }
-    }
-    return { lastWorkOrReplyVirtualIndex: lastWorkOrReply };
-  }, [virtualNodes]);
-  const nodeIndexes = useMemo(() => {
-    const map = new Map<string, number>();
-    virtualNodes.forEach((node, index) => { map.set(virtualNodeKey(node), index); });
-    return map;
-  }, [virtualNodes]);
   const nodeIndexesRef = useRef(nodeIndexes);
   nodeIndexesRef.current = nodeIndexes;
   // The rows the latest render laid out; `locateIndexFor` reads the block and
@@ -4962,9 +3732,8 @@ export const Transcript = memo(function Transcript({
   // or the session is being opened, and does not play an entrance.
   const previousLastKeyRef = useRef<string | undefined>(undefined);
   const previousLastIndex = previousLastKeyRef.current === undefined ? undefined : nodeIndexes.get(previousLastKeyRef.current);
-  const lastKey = virtualNodeKey(virtualNodes.at(-1));
   useLayoutEffect(() => { previousLastKeyRef.current = loaded ? lastKey : undefined; });
-  const [editingBlockIds, setEditingBlockIds] = useState<readonly string[]>([]);
+  const { editingBlockIds, registerEditingBlock } = useEditingBlockPins();
   const scrollRef = useRef<HTMLDivElement>(null);
   const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null);
   const activeTranscriptMedia = useActiveTranscriptMedia({
@@ -4983,7 +3752,7 @@ export const Transcript = memo(function Transcript({
       }
     });
     for (const blockId of editingBlockIds) {
-      const index = nodeIndexes.get(blockId);
+      const index = nodeIndexes.get(blockId) ?? locateIndexFor(virtualNodes).blocks.get(blockId)?.index;
       if (index !== undefined) indexes.add(index);
     }
     for (const rowKey of activeTranscriptMedia.pinnedRowKeys) {
@@ -5191,15 +3960,6 @@ export const Transcript = memo(function Transcript({
   }
   prevVirtualNodesRef.current = virtualNodes;
 
-  const virtualNodeKeys = useMemo(() => {
-    const seen = new Map<string, number>();
-    return virtualNodes.map((node) => {
-      const base = virtualNodeKey(node);
-      const count = seen.get(base) ?? 0;
-      seen.set(base, count + 1);
-      return count === 0 ? base : `${base}#${count}`;
-    });
-  }, [virtualNodes]);
   const virtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>({
     count: virtualNodes.length,
     getScrollElement: () => scrollRef.current,
@@ -5368,34 +4128,16 @@ export const Transcript = memo(function Transcript({
   }
   // The one place the timeline asks which turns are incomplete: the published
   // set plus any explicit gap in `turnGaps`, narrowed to the turns in the
-  // window and keyed by value so a scroll that keeps the same incomplete turns
-  // in view does not restart their reads.
-  const incompleteTurnCandidates = useMemo(() => {
-    const seen = new Set<string>();
-    const ordered: string[] = [];
-    for (const turnId of state.incompleteTurnIds) {
-      const key = normalizeTurnId(turnId);
-      if (visibleTurnGaps.has(key) && !seen.has(key)) {
-        seen.add(key);
-        ordered.push(turnId);
-      }
-    }
-    if (state.turnGaps !== undefined) {
-      for (const turnId of Object.keys(state.turnGaps)) {
-        const key = normalizeTurnId(turnId);
-        if (visibleTurnGaps.has(key) && !seen.has(key)) {
-          seen.add(key);
-          ordered.push(turnId);
-        }
-      }
-    }
-    return ordered;
-  }, [state.incompleteTurnIds, state.turnGaps, visibleTurnGaps]);
-  const incompleteTurnKey = controller === undefined ? '[]'
-    : JSON.stringify(incompleteTurnCandidates.filter((turnId) => windowTurnIds.has(normalizeTurnId(turnId))));
+  // window and stabilized structurally so scrolling within the same incomplete
+  // turns never restarts their reads or allocates JSON keys.
+  const visibleIncompleteTurnIds = useStableStringArray(
+    controller === undefined
+      ? EMPTY_STRING_ARRAY
+      : incompleteTurnCandidates.filter((turnId) => windowTurnIds.has(normalizeTurnId(turnId))),
+  );
   const incompleteTurns = useMemo(
-    () => new Set((JSON.parse(incompleteTurnKey) as string[]).map(normalizeTurnId)),
-    [incompleteTurnKey],
+    () => (visibleIncompleteTurnIds.length === 0 ? EMPTY_STRING_SET : new Set(visibleIncompleteTurnIds.map(normalizeTurnId))),
+    [visibleIncompleteTurnIds],
   );
   const incompleteStructureReads = useRef(new Map<string, ReturnType<SessionController['beginContentRead']>>());
   useEffect(() => {
@@ -5404,11 +4146,11 @@ export const Transcript = memo(function Transcript({
   }, [controller, agentId, state.sessionId]);
   useEffect(() => {
     const reads = incompleteStructureReads.current;
-    const wanted = new Set<string>(visible && controller !== undefined ? JSON.parse(incompleteTurnKey) as string[] : []);
+    const wanted = new Set<string>(visible && controller !== undefined ? visibleIncompleteTurnIds : EMPTY_STRING_ARRAY);
     for (const [turnId, lease] of reads) if (!wanted.has(turnId)) { lease.release(); reads.delete(turnId); }
     if (controller !== undefined) for (const turnId of wanted) if (!reads.has(turnId))
       reads.set(turnId, controller.beginContentRead(agentId, { kind: 'turn', id: turnId }, ['steps']));
-  }, [controller, agentId, state.sessionId, visible, incompleteTurnKey]);
+  }, [controller, agentId, state.sessionId, visible, visibleIncompleteTurnIds]);
   // Bounded turns with >8 steps arrive with a turn-level `['steps']` ContentRef
   // (without `stepsPartial: true`), and steps whose tail frame slice excluded an
   // earlier user frame arrive with a `['steps', i, 'frames']` ContentRef.
@@ -5416,22 +4158,13 @@ export const Transcript = memo(function Transcript({
   // frame cuts gated behind fold expansion UNLESS the visible turn currently
   // has no rendered user block yet — so user messages never stay hidden behind
   // a closed `Worked` fold on cold open.
-  const turnsWithUserBlock = useMemo(() => {
-    const ids = new Set<string>();
-    for (const block of blocks) {
-      if (block.kind === 'user' && block.turnId !== undefined) {
-        ids.add(normalizeTurnId(block.turnId));
-      }
-    }
-    return ids;
-  }, [blocks]);
   const isTurnStepsCut = (ref: ContentRef): boolean =>
     ref.path.length === 1 && ref.path[0] === 'steps';
   const isStepFramesCut = (ref: ContentRef): boolean =>
     ref.path.length === 3 && ref.path[0] === 'steps' && ref.path[2] === 'frames';
-  const cutStepsTurnCandidates: { turnId: string; includeFrames: boolean }[] = [];
-  {
-    const candidatesByKey = new Map<string, { turnId: string; includeFrames: boolean }>();
+  const cutStepsTurnCandidates: CutStepsTurnEntry[] = [];
+  if (controller !== undefined) {
+    const candidatesByKey = new Map<string, CutStepsTurnEntry>();
     const considerRef = (ref: ContentRef, rawTurnId: string) => {
       const key = normalizeTurnId(rawTurnId);
       if (!windowTurnIds.has(key) || incompleteTurns.has(key)) return;
@@ -5441,7 +4174,7 @@ export const Transcript = memo(function Transcript({
       if (!matchFull && !matchSteps) return;
       const existing = candidatesByKey.get(key);
       if (existing === undefined) {
-        const entry = { turnId: rawTurnId, includeFrames: matchFull };
+        const entry: CutStepsTurnEntry = { turnId: rawTurnId, includeFrames: matchFull };
         candidatesByKey.set(key, entry);
         cutStepsTurnCandidates.push(entry);
       } else if (matchFull && !existing.includeFrames) {
@@ -5452,21 +4185,21 @@ export const Transcript = memo(function Transcript({
       if (ref.source.kind !== 'turn') continue;
       considerRef(ref, ref.source.id);
     }
-    if (controller !== undefined) {
-      for (const [key, rawTurnId] of windowRawTurnIds) {
-        if (incompleteTurns.has(key)) continue;
-        for (const ref of controller.contentRefsFor(agentId, { kind: 'turn', id: rawTurnId })) {
+    for (const [key, rawTurnId] of windowRawTurnIds) {
+      if (incompleteTurns.has(key)) continue;
+      for (const ref of controller.contentRefsFor(agentId, { kind: 'turn', id: rawTurnId })) {
+        considerRef(ref, rawTurnId);
+      }
+      if (rawTurnId !== key) {
+        for (const ref of controller.contentRefsFor(agentId, { kind: 'turn', id: key })) {
           considerRef(ref, rawTurnId);
-        }
-        if (rawTurnId !== key) {
-          for (const ref of controller.contentRefsFor(agentId, { kind: 'turn', id: key })) {
-            considerRef(ref, rawTurnId);
-          }
         }
       }
     }
   }
-  const cutStepsTurnKey = controller === undefined ? '[]' : JSON.stringify(cutStepsTurnCandidates);
+  const visibleCutStepsEntries = useStableCutStepsEntries(
+    controller === undefined ? EMPTY_CUT_STEPS : cutStepsTurnCandidates,
+  );
   const cutStepsReads = useRef(new Map<string, ReturnType<SessionController['beginContentRead']>>());
   useEffect(() => {
     const reads = cutStepsReads.current;
@@ -5474,10 +4207,8 @@ export const Transcript = memo(function Transcript({
   }, [controller, agentId, state.sessionId]);
   useEffect(() => {
     const reads = cutStepsReads.current;
-    const entries = visible && controller !== undefined
-      ? JSON.parse(cutStepsTurnKey) as { turnId: string; includeFrames: boolean }[]
-      : [];
-    const wanted = new Map<string, { turnId: string; includeFrames: boolean }>(
+    const entries = visible && controller !== undefined ? visibleCutStepsEntries : EMPTY_CUT_STEPS;
+    const wanted = new Map<string, CutStepsTurnEntry>(
       entries.map((entry) => [`${entry.turnId}:${entry.includeFrames ? 'full' : 'steps'}`, entry]),
     );
     for (const [key, lease] of reads) if (!wanted.has(key)) { lease.release(); reads.delete(key); }
@@ -5493,7 +4224,7 @@ export const Transcript = memo(function Transcript({
         }
       }
     }
-  }, [controller, agentId, state.sessionId, visible, cutStepsTurnKey]);
+  }, [controller, agentId, state.sessionId, visible, visibleCutStepsEntries]);
   const departingRef = useRef(false);
   const captureRekeyedFold = useCallback((row: HTMLDivElement) => {
     const scroll = scrollRef.current;
@@ -5576,45 +4307,6 @@ export const Transcript = memo(function Transcript({
     if (!loaded || loadError !== undefined) return;
     return observeRowMutations(scrollRef.current, virtualizer);
   }, [scrollElement, loadError, loaded, virtualizer]);
-
-  useLayoutEffect(() => {
-    if (!loaded || loadError !== undefined) return;
-    const scroll = scrollRef.current;
-    if (scroll === null) return;
-    let hasEditing = false;
-    const updateEditingRows = () => {
-      const blockIds = [...scroll.querySelectorAll<HTMLElement>('[data-edit-editor]')]
-        .map((editor) => editor.closest<HTMLElement>('[data-block-id]')?.dataset['blockId'])
-        .filter((blockId): blockId is string => blockId !== undefined)
-        .toSorted();
-      hasEditing = blockIds.length > 0;
-      setEditingBlockIds((previous) =>
-        previous.length === blockIds.length && previous.every((blockId, index) => blockId === blockIds[index])
-          ? previous
-          : blockIds,
-      );
-    };
-    const nodeMayTouchEditor = (node: Node): boolean => {
-      if (!(node instanceof Element)) return false;
-      return (node instanceof HTMLElement && Object.hasOwn(node.dataset, 'editEditor')) || node.querySelector('[data-edit-editor]') !== null;
-    };
-    updateEditingRows();
-    const observer = new MutationObserver((records) => {
-      if (!hasEditing) {
-        let sawEditor = false;
-        for (const record of records) {
-          for (const node of record.addedNodes) {
-            if (nodeMayTouchEditor(node)) { sawEditor = true; break; }
-          }
-          if (sawEditor) break;
-        }
-        if (!sawEditor) return;
-      }
-      updateEditingRows();
-    });
-    observer.observe(scroll, { childList: true, subtree: true });
-    return () => { observer.disconnect(); };
-  }, [loadError, loaded, virtualNodes.length]);
 
   const resolveSurvivingAnchor = useCallback((anchor: TranscriptViewportAnchor): { index: number; exactKey: boolean } | undefined => {
     const exact = anchor.key === undefined ? undefined : nodeIndexesRef.current.get(anchor.key);
@@ -6229,6 +4921,7 @@ export const Transcript = memo(function Transcript({
 
   // ---- find in this conversation (Ctrl/⌘+F; lib/timelineFind.ts) ----
   const [findRequest, setFindRequest] = useState<{ prefill?: string; nonce: number } | null>(null);
+  const [findHighlightActive, setFindHighlightActive] = useState(false);
   const [findIncludeToolOutput, setFindIncludeToolOutput] = useState(false);
   const findReturnFocusRef = useRef<HTMLElement | null>(null);
   const findStepRef = useRef<((direction: 1 | -1) => void) | null>(null);
@@ -6289,6 +4982,7 @@ export const Transcript = memo(function Transcript({
   const clearFindPaint = useCallback(() => { paintFindHighlights(findOwner, [], undefined); }, [findOwner]);
   const closeFind = useCallback(() => {
     setFindRequest(null);
+    setFindHighlightActive(false);
     setFindIncludeToolOutput(false);
     findStepRef.current = null;
     clearFindPaint();
@@ -6346,6 +5040,7 @@ export const Transcript = memo(function Transcript({
     const token = findLandTokenRef.current + 1;
     findLandTokenRef.current = token;
     findCurrentRef.current = { match: contentRange === undefined ? match : { ...match, occurrence: 0 }, pattern, rangeKey: contentRange === undefined ? undefined : JSON.stringify([contentRange.ref.source, contentRange.ref.path, contentRange.ref.revision]) };
+    setFindHighlightActive(true);
     findReveal.set(match.item.reveal);
     const outcome = await locate({ kind: 'block', blockId: match.item.blockId }, { quiet: true });
     if (findLandTokenRef.current !== token) return false;
@@ -6387,6 +5082,7 @@ export const Transcript = memo(function Transcript({
   const handleFindClear = useCallback(() => {
     findLandTokenRef.current += 1;
     findCurrentRef.current = null;
+    setFindHighlightActive(false);
     clearFindPaint();
   }, [clearFindPaint]);
   // Start from the first match at or below the top of what the reader sees.
@@ -6402,8 +5098,10 @@ export const Transcript = memo(function Transcript({
   }, [locate]);
   const findLoadOlder = useCallback(() => loadOlderRef.current(), []);
   // Rows mount and unmount as the reader scrolls: repaint what is on screen.
+  // Strictly dormant when Find is closed or has no active query/match so normal
+  // streaming runs with zero transcript-wide MutationObservers.
   useEffect(() => {
-    if (!findOpen) return undefined;
+    if (!findOpen || !findHighlightActive) return undefined;
     const content = scrollRef.current;
     if (content === null) return undefined;
     let frame: number | null = null;
@@ -6420,7 +5118,7 @@ export const Transcript = memo(function Transcript({
       observer.disconnect();
       if (frame !== null) cancelAnimationFrame(frame);
     };
-  }, [findOpen, paintFind]);
+  }, [findOpen, findHighlightActive, paintFind]);
   // Esc with focus back in the timeline (after clicking a result) closes too.
   const handleFindKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (!findOpen || event.key !== 'Escape' || event.defaultPrevented) return;
@@ -6550,6 +5248,155 @@ export const Transcript = memo(function Transcript({
     return ids;
   }, [state.blocks]);
 
+  const shouldAutoLoadEmptyHistory =
+    loaded &&
+    loadError === undefined &&
+    visible &&
+    readingRestoreFailed === null &&
+    timelineBlocks.length === 0 &&
+    state.hasMoreHistory &&
+    !state.loadingOlder &&
+    state.olderError === undefined &&
+    emptyAutoLoadDoneKey !== emptyAutoLoadKey;
+  const firstStateBlock = state.blocks[0];
+  const topEdgeFirstBlockId = firstStateBlock?.id;
+  const topEdgeAlreadyEpoch = firstStateBlock?.kind === 'notice' && (
+    firstStateBlock.markerKind === 'context.clear' ||
+    firstStateBlock.markerKind === 'branch.base' ||
+    firstStateBlock.branchBase !== undefined
+  );
+  const topEdgeLoadingOlder =
+    state.loadingOlder ||
+    ((olderBatchActive || shouldAutoLoadEmptyHistory) && state.olderError === undefined && state.hasMoreHistory);
+  const topEdgeState = useMemo<TopEdgeViewState>(
+    () => ({
+      hasMoreHistory: state.hasMoreHistory,
+      loadingOlder: topEdgeLoadingOlder,
+      olderError: state.olderError,
+      fetchedOlder: state.fetchedOlder,
+      historyCoverageKind: state.historyCoverageKind,
+      firstBlockId: topEdgeFirstBlockId,
+      topAlreadyEpoch: topEdgeAlreadyEpoch,
+    }),
+    [
+      state.hasMoreHistory,
+      topEdgeLoadingOlder,
+      state.olderError,
+      state.fetchedOlder,
+      state.historyCoverageKind,
+      topEdgeFirstBlockId,
+      topEdgeAlreadyEpoch,
+    ],
+  );
+  const retryRestore = reading.retryRestore;
+  const handleTopEdgeLoadOlder = useCallback(async () => {
+    if (readingRestoreFailed !== null) {
+      retryRestore();
+      return false;
+    }
+    return requestOlderAtReadingAnchor();
+  }, [readingRestoreFailed, retryRestore, requestOlderAtReadingAnchor]);
+  const topEdgeProps = useMemo<TranscriptTopEdgeProps>(() => ({
+    state: topEdgeState,
+    readingRestoreFailed,
+    onLoadOlder: handleTopEdgeLoadOlder,
+  }), [topEdgeState, readingRestoreFailed, handleTopEdgeLoadOlder]);
+
+  const rowRenderers = useMemo<TranscriptRowRenderers<TranscriptRowActions>>(() => ({
+    ProcessRow: TranscriptRow,
+    MessageRow: MessageViewRow,
+    QuestionSpeakerHead,
+    renderTopEdge: (topEdge) => (
+      <TopEdge
+        state={topEdge.state}
+        reserveFeedback
+        onLoadOlder={topEdge.onLoadOlder}
+      />
+    ),
+    renderTurnPreviewLease: (currentAgentId, turnId) => (
+      <TurnPreviewLease agentId={currentAgentId} turnId={turnId} />
+    ),
+    renderTurnStepsContinuation: (turnId, currentVisible, foldOpen) => (
+      <TurnStepsContinuation turnId={turnId} visible={currentVisible} foldOpen={foldOpen} />
+    ),
+    renderOffshootRail: (items, align, onOpenFork, onOpenBranch) => (
+      <TimelineOffshootRail
+        items={items}
+        align={align}
+        onOpenFork={onOpenFork}
+        onOpenBranch={onOpenBranch}
+      />
+    ),
+  }), []);
+
+  const sharedRowProps = useMemo<TranscriptRowDispatcherSharedProps<TranscriptRowActions>>(() => ({
+    agentId,
+    view,
+    visible,
+    readOnly,
+    crossThreadBubble,
+    quietSettledErrors,
+    approvalShortcutHints: hasUnresolvedApproval,
+    agentNames,
+    senderIdentities,
+    childBlocks,
+    forest: stableForest,
+    rowActions,
+    latestFinalAssistantId,
+    stoppedTailTurnId,
+    failedTailTurnId,
+    subagentFormOverrides: cardForms,
+    onToggleSubagentForm: handleToggleSubagentForm,
+    openFolds,
+    onToggleFold: handleToggleFold,
+    onResolveApproval,
+    onAnswerQuestion,
+    onDismissQuestion,
+    onCancelQueued,
+    onRetryPending,
+    onOpenAgent,
+    onLocateDispatch: handleLocateDispatch,
+    onOpenProcess: openProcessAt,
+    onOpenForkSession,
+    onOpenBranchAgent,
+    blockOrder,
+    promotedReplyIds,
+    forkableAssistantIds,
+  }), [
+    agentId,
+    view,
+    visible,
+    readOnly,
+    crossThreadBubble,
+    quietSettledErrors,
+    hasUnresolvedApproval,
+    agentNames,
+    senderIdentities,
+    childBlocks,
+    stableForest,
+    rowActions,
+    latestFinalAssistantId,
+    stoppedTailTurnId,
+    failedTailTurnId,
+    cardForms,
+    handleToggleSubagentForm,
+    openFolds,
+    handleToggleFold,
+    onResolveApproval,
+    onAnswerQuestion,
+    onDismissQuestion,
+    onCancelQueued,
+    onRetryPending,
+    onOpenAgent,
+    handleLocateDispatch,
+    openProcessAt,
+    onOpenForkSession,
+    onOpenBranchAgent,
+    blockOrder,
+    promotedReplyIds,
+    forkableAssistantIds,
+  ]);
+
   if (loadError !== undefined && (!loaded || timelineBlocks.length === 0)) {
     return (
       <div ref={surfaceRef} role="alert" data-mobile-load-error="" className="flex flex-1 flex-col items-center justify-center gap-4 px-6">
@@ -6575,19 +5422,6 @@ export const Transcript = memo(function Transcript({
     return <TranscriptLoading rootRef={surfaceRef} />;
   }
 
-  const shouldAutoLoadEmptyHistory =
-    loaded &&
-    loadError === undefined &&
-    visible &&
-    readingRestoreFailed === null &&
-    timelineBlocks.length === 0 &&
-    state.hasMoreHistory &&
-    !state.loadingOlder &&
-    state.olderError === undefined &&
-    emptyAutoLoadDoneKey !== emptyAutoLoadKey;
-  const topEdgeState = (olderBatchActive || shouldAutoLoadEmptyHistory) && !state.loadingOlder && state.olderError === undefined && state.hasMoreHistory
-    ? { ...state, loadingOlder: true }
-    : state;
   // An unknown cold read whose initial older probe returned empty and a failed
   // anchor restore keep their Retry action in the blank shell. Known tail
   // coverage, an in-flight older read (including initial empty-timeline
@@ -6600,6 +5434,7 @@ export const Transcript = memo(function Transcript({
     timelineBlocks.length === 0 && !state.busy && replyGap === undefined && !showTopEdgeForEmptyHistory;
 
   return (
+    <TranscriptEditingProvider register={registerEditingBlock}>
     <TranscriptAnnotationsContext.Provider value={annotationStore}>
     <AgentRefResolutionProvider value={agentRefResolution}>
     <TranscriptDeliveryProvider
@@ -6699,180 +5534,26 @@ export const Transcript = memo(function Transcript({
               rowGap: `${TRANSCRIPT_ROW_GAP}px`,
             }}
           >
-          {(() => {
-            const rendered: ReactNode[] = [];
-            for (let itemPos = 0; itemPos < virtualItems.length; itemPos += 1) {
-              const virtualItem = virtualItems[itemPos]!;
-              if (itemPos > 0) {
-                const prevVirtualItem = virtualItems[itemPos - 1]!;
-                if (virtualItem.index > prevVirtualItem.index + 1) {
-                  const gapHeight = Math.max(0, virtualItem.start - prevVirtualItem.end - TRANSCRIPT_ROW_GAP * 2);
-                  rendered.push(
-                    <div
-                      key={`__virtual-gap-${prevVirtualItem.index}-${virtualItem.index}`}
-                      data-transcript-virtual-gap
-                      aria-hidden="true"
-                      className="w-full shrink-0"
-                      style={{ height: `${gapHeight}px` }}
-                    />,
-                  );
-                }
-              }
-              const node = virtualNodes[virtualItem.index];
-              const first = virtualItem.index === 0;
-              const spacing = first ? '' : rowSpacing(virtualNodes[virtualItem.index - 1], node, view, crossThreadBubble);
-              // The turn's own tail: the last row that still belongs to this
-              // turn. The turn's structure can be cut by the window (its step
-              // list, or one step's frames), and that outlet belongs here rather
-              // than at the end of the whole page.
-              const turnTailId = node === undefined ? undefined : displayNodeTurnId(node);
-              const normalizedTurnId = turnTailId === undefined ? undefined : normalizeTurnId(turnTailId);
-              const nextNode = virtualNodes[virtualItem.index + 1];
-              const isTurnTail =
-                turnTailId !== undefined &&
-                (nextNode === undefined || displayNodeTurnId(nextNode) !== turnTailId);
-              const gapLoadStatus = turnTailId === undefined
-                ? undefined
-                : state.detailLoads[`structure:${turnTailId}`]?.status ?? (normalizedTurnId === undefined ? undefined : state.detailLoads[`structure:${normalizedTurnId}`]?.status);
-              const gapReadStatus: 'idle' | 'loading' | 'error' | undefined =
-                node !== undefined && nodeContainsTurnGap(node)
-                  ? gapLoadStatus === 'error' ? 'error' : gapLoadStatus === 'loading' ? 'loading' : 'idle'
-                  : undefined;
-              const nodeSuperseded =
-                node === undefined
-                  ? false
-                  : node.kind === 'notice' && (node.compactionPhase === 'failed' || node.compactionPhase === 'interrupted' || node.compactionFailure !== undefined)
-                    ? supersededIncidents.isCompactionSuperseded(node.id)
-                    : node.kind === 'notice' && node.modelSwitch?.state === 'failed'
-                      ? supersededIncidents.isModelSwitchSuperseded(node.id)
-                      : node.kind === 'tool' || node.kind === 'media-run'
-                        ? (virtualItem.index < lastWorkOrReplyVirtualIndex || supersededIncidents.isTurnSuperseded(normalizedTurnId))
-                        : supersededIncidents.isTurnSuperseded(normalizedTurnId);
-              rendered.push(
-                <MeasuredTranscriptRow
-                  key={virtualItem.key}
-                  rowKey={String(virtualItem.key)}
-                  virtualizer={virtualizer}
-                  index={virtualItem.index}
-                  arriving={previousLastIndex !== undefined && virtualItem.index > previousLastIndex}
-                  onDetach={captureRekeyedFold}
-                >
-                  <div className={`mx-auto flex max-w-[var(--kiki-chat-content-width,760px)] flex-col gap-4 px-6 ${spacing}`}>
-                    {first ? <TopEdge state={topEdgeState} reserveFeedback onLoadOlder={readingRestoreFailed ? async () => { reading.retryRestore(); return false; } : () => requestOlderAtReadingAnchor()} /> : null}
-                    {visible && turnTailId !== undefined ? <TurnPreviewLease agentId={agentId} turnId={turnTailId} /> : null}
-                    {node === undefined ? null : (view === 'message' && isMessageViewOwnRow(node, crossThreadBubble)) || node.kind === 'message' ? (
-                      <div
-                        data-transcript-lane="agent"
-                        data-mobile-msg={node.kind === 'message' && node.handoff === undefined ? 'assistant' : undefined}
-                        className={AGENT_LANE}
-                      >
-                        <MessageViewRow
-                          node={node}
-                          previous={virtualNodes[virtualItem.index - 1] as TimelineNode | undefined}
-                          blockById={blockById}
-                          agentId={agentId}
-                          agentNames={agentNames}
-                          senderIdentities={senderIdentities}
-                          childBlocks={childBlocks}
-                          forest={stableForest}
-                          onOpenAgent={onOpenAgent}
-                          onLocateDispatch={handleLocateDispatch}
-                          onOpenProcess={view === 'message' ? openProcessAt : undefined}
-                          blockOrder={blockOrder}
-                          rowActions={readOnly ? undefined : rowActions}
-                          latestFinalAssistantId={latestFinalAssistantId}
-                          forkableAssistantIds={forkableAssistantIds}
-                          superseded={nodeSuperseded}
-                          quietSettledErrors={quietSettledErrors}
-                        />
-                      </div>
-                    ) : (() => {
-                      const isDialogUser = isDialogUserNode(node, crossThreadBubble);
-                      return (
-                      <div
-                        data-transcript-lane={isDialogUser ? 'user' : 'agent'}
-                        data-mobile-msg={
-                          isDialogUser
-                            ? 'user'
-                            : node.kind === 'assistant'
-                              ? 'assistant'
-                              : undefined
-                        }
-                        className={isDialogUser ? undefined : AGENT_LANE}
-                      >
-                        {view === 'message' && node.kind === 'question'
-                          && messageSpeakerKey(virtualNodes[virtualItem.index - 1]) !== 'bot:self' ? (
-                            // A question in Bot mode is the Bot talking: its face
-                            // and name lead the card (design §4.6).
-                            <SpeakerHead persona={messageContext.persona ?? { id: 'kiki-agent', name: t('agentMessage.agent') }} />
-                          ) : null}
-                        <TranscriptRow
-                          node={node as RenderNode}
-                          agentId={agentId}
-                          readOnly={readOnly}
-                          approvalShortcutHints={hasUnresolvedApproval}
-                          agentNames={agentNames}
-                          senderIdentities={senderIdentities}
-                          childBlocks={childBlocks}
-                          forest={stableForest}
-                          rowActions={rowActions}
-                          latestFinalAssistantId={latestFinalAssistantId}
-                          executionBadge={executionBadges.get(virtualNodeKey(node))}
-                          stoppedTailTurnId={node.kind === 'assistant' ? stoppedTailTurnId : undefined}
-                          superseded={nodeSuperseded}
-                          failedTailTurnId={failedTailTurnId}
-                          subagentFormOverrides={cardForms}
-                          onToggleSubagentForm={handleToggleSubagentForm}
-                          openFolds={openFolds}
-                          foldIncomplete={
-                            node.kind === 'history-fold' &&
-                            (
-                              (normalizedTurnId !== undefined && incompleteTurns.has(normalizedTurnId)) ||
-                              node.turnIds?.some((id) => incompleteTurns.has(id)) === true
-                            )
-                          }
-                          gapReadStatus={gapReadStatus}
-                          onToggleFold={handleToggleFold}
-                          onResolveApproval={onResolveApproval}
-                          onAnswerQuestion={onAnswerQuestion}
-                          onDismissQuestion={onDismissQuestion}
-                          onCancelQueued={onCancelQueued}
-                          onRetryPending={onRetryPending}
-                          onOpenAgent={onOpenAgent}
-                          onLocateDispatch={handleLocateDispatch}
-                          blockOrder={blockOrder}
-                          promotedReplyIds={promotedReplyIds}
-                          forkableAssistantIds={forkableAssistantIds}
-                          nonUserTurn={normalizedTurnId !== undefined && nonUserTurns.has(normalizedTurnId)}
-                          noticePlacement={node.kind === 'notice' ? classifyNoticePlacement(node, noticePlacementContext) : undefined}
-                          quietSettledErrors={quietSettledErrors}
-                          crossThreadBubble={crossThreadBubble}
-                        />
-                        {(node.kind === 'user' || node.kind === 'assistant') && offshootsByBlockId?.has(node.id) === true ? (
-                          <TimelineOffshootRail
-                            items={offshootsByBlockId.get(node.id)}
-                            align={isDialogUser ? 'right' : 'left'}
-                            onOpenFork={(forkSessionId) => { onOpenForkSession?.(forkSessionId); }}
-                            onOpenBranch={(branchAgentId) => { (onOpenBranchAgent ?? onOpenAgent)?.(branchAgentId); }}
-                          />
-                        ) : null}
-                      </div>
-                      );
-                    })()}
-                    {isTurnTail && turnTailId !== undefined && (normalizedTurnId === undefined || !incompleteTurns.has(normalizedTurnId)) ? (
-                      <TurnStepsContinuation turnId={turnTailId} visible={visible} foldOpen={!closedFoldTurns.has(turnTailId)} />
-                    ) : null}
-                    {/* The session's own remainder moved to the composer's footer,
-                        which is where a reader looking at the input sees it and
-                        where it does not perturb this cell's measurement: it used
-                        to be rendered here, after the last row, and that is no
-                        longer part of what this cell measures. */}
-                  </div>
-                </MeasuredTranscriptRow>,
-              );
-            }
-            return rendered;
-          })()}
+          <TranscriptRowDispatcher
+            virtualItems={virtualItems}
+            virtualNodes={virtualNodes}
+            virtualizer={virtualizer}
+            previousLastIndex={previousLastIndex}
+            onDetach={captureRekeyedFold}
+            topEdge={topEdgeProps}
+            blockById={blockById}
+            detailLoads={state.detailLoads}
+            supersededIncidents={supersededIncidents}
+            lastWorkOrReplyVirtualIndex={lastWorkOrReplyVirtualIndex}
+            executionBadges={executionBadges}
+            incompleteTurns={incompleteTurns}
+            closedFoldTurns={closedFoldTurns}
+            nonUserTurns={nonUserTurns}
+            noticePlacementContext={noticePlacementContext}
+            offshootsByBlockId={offshootsByBlockId}
+            shared={sharedRowProps}
+            renderers={rowRenderers}
+          />
           {hasTailContent && endIsMounted ? (
             <div
               ref={handleTailSlotRef}
@@ -7022,5 +5703,6 @@ export const Transcript = memo(function Transcript({
     </TranscriptDeliveryProvider>
     </AgentRefResolutionProvider>
     </TranscriptAnnotationsContext.Provider>
+    </TranscriptEditingProvider>
   );
 });

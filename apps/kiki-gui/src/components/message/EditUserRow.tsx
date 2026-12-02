@@ -15,10 +15,12 @@ import { useThreadRefDirectory } from '../../lib/threadRefs';
 import { Composer } from '../Composer';
 import { mergeLoadedAttachments } from '../RowActions';
 import type { TranscriptRowActions } from '../Transcript';
+import { useRegisterEditingBlock } from '../timeline/useTimelineRows';
 import { useTranscriptTarget } from '../transcriptDetail';
 import { displayUserMessageText, editableUserMessageText } from './messageSource';
 
 export function EditUserRow({ block, rowActions, onClose }: { block: UserBlock; rowActions: Pick<TranscriptRowActions, 'onEditMessage' | 'loadEditAttachments'>; onClose: () => void }) {
+  useRegisterEditingBlock(block.id);
   const display = useMemo(() => displayUserMessageText(block), [block]);
   const carry = useMemo(() => parseSelectionCarryovers(display.text, display.presentation), [display.text, display.presentation]);
   const bodyText = carry.body;
