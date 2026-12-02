@@ -32,6 +32,10 @@ export interface BrowserTab {
   readonly label?: string;
 }
 export interface BrowserCaller { readonly sessionId: string; readonly agentId: string }
+export interface BrowserExpectedTarget {
+  readonly sshHost?: string;
+  readonly serverName?: string;
+}
 export interface BrowserInvocation {
   readonly browser: string;
   readonly tool: string;
@@ -42,6 +46,7 @@ export interface BrowserInvocation {
   readonly requestContext?: BrowserRequestContext;
   readonly assertToolAllowed?: () => void;
   readonly generation?: number;
+  readonly expectedTarget?: BrowserExpectedTarget;
 }
 export interface BrowserInvocationResult {
   readonly browser: string;

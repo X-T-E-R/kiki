@@ -1,5 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import {
+  IBrowserConnectionStore,
+  IBrowserControlService,
+  IMcpConfigStore,
+  IMcpRegistryService,
   IPluginHostService,
   IPluginService,
   IPluginUsageService,
@@ -34,6 +38,7 @@ export class SpaceSummaryProjection {
   private borrowableToolCount: number | undefined;
   private refreshTimer: ReturnType<typeof setInterval> | undefined;
   private refreshFlight: Promise<void> | undefined;
+  private refreshDirty = false;
   private disposed = false;
 
   constructor(private readonly core: Scope) {
@@ -44,10 +49,14 @@ export class SpaceSummaryProjection {
     const archived = manager.onDidArchiveSession?.(({ sessionId }) => this.unwatch(sessionId));
     const plugins = optionalService(core, IPluginService);
     const pluginUsage = optionalService(core, IPluginUsageService);
+    const browserStore = optionalService(core, IBrowserConnectionStore);
+    const mcpConfigStore = optionalService(core, IMcpConfigStore);
     const pluginReloaded = plugins?.onDidReload?.(() => { void this.refreshCounts(); });
     const pluginUsageChanged = pluginUsage?.onDidChange?.(() => { void this.refreshCounts(); });
     const pluginUsageApplied = pluginUsage?.onDidApply?.(() => { void this.refreshCounts(); });
-    for (const listener of [created, closed, archived, pluginReloaded, pluginUsageChanged, pluginUsageApplied]) {
+    const browserStoreChanged = browserStore?.onDidChange?.(() => { void this.refreshCounts(); });
+    const mcpConfigChanged = mcpConfigStore?.onDidWrite?.(() => { void this.refreshCounts(); });
+    for (const listener of [created, closed, archived, pluginReloaded, pluginUsageChanged, pluginUsageApplied, browserStoreChanged, mcpConfigChanged]) {
       if (listener !== undefined) this.listeners.push(listener);
     }
     this.refreshTimer = setInterval(() => { void this.refreshCounts(); }, 30_000);
@@ -93,25 +102,40 @@ export class SpaceSummaryProjection {
 
   private refreshCounts(): Promise<void> {
     if (this.disposed) return Promise.resolve();
-    if (this.refreshFlight !== undefined) return this.refreshFlight;
+    if (this.refreshFlight !== undefined) {
+      this.refreshDirty = true;
+      return this.refreshFlight;
+    }
     const work = (async () => {
       try {
         const workspaces = optionalService(this.core, IWorkspaceService);
         if (workspaces !== undefined) {
           const list = await workspaces.list();
-          if (!this.disposed) this.workspaceCount = list.length;
+          if (!this.disposed && this.workspaceCount !== list.length) {
+            this.workspaceCount = list.length;
+            this.revision += 1;
+          }
         }
       } catch {}
       try {
         const hasToolSources = optionalService(this.core, IPluginHostService) !== undefined
-          || optionalService(this.core, IWorkspaceInstanceManager) !== undefined;
+          || optionalService(this.core, IWorkspaceInstanceManager) !== undefined
+          || optionalService(this.core, IBrowserControlService) !== undefined
+          || optionalService(this.core, IMcpRegistryService) !== undefined;
         if (hasToolSources) {
           const exported = await listExportedTools(this.core, undefined, { materializeCold: false });
-          if (!this.disposed) this.borrowableToolCount = exported.tools.length;
+          if (!this.disposed && this.borrowableToolCount !== exported.tools.length) {
+            this.borrowableToolCount = exported.tools.length;
+            this.revision += 1;
+          }
         }
       } catch {}
     })().finally(() => {
       if (this.refreshFlight === work) this.refreshFlight = undefined;
+      if (this.refreshDirty && !this.disposed) {
+        this.refreshDirty = false;
+        void this.refreshCounts();
+      }
     });
     this.refreshFlight = work;
     return work;

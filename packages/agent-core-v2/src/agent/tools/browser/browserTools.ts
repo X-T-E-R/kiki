@@ -69,8 +69,8 @@ export type BrowserEgoRunInput = z.infer<typeof BrowserEgoRunInputSchema>;
 const selectionDropped = 'The previously selected tab is not in the current list. It was not replaced. Select a listed target before the next page action.';
 const registeredNamesNote = 'loaded lists registered names only. When SelectTools is available, the next step announces those names, SelectTools loads an exact registered name, and its schema arrives on the following step; a direct call before that selection stays unavailable, and the names stay off the top-level tool list. When SelectTools is unavailable, a registered name joins the top-level tool list the next time that list is built for a user turn. Unload drops the registration.';
 
-export function egoRunExecution(script: string, runtime: Runtime, execute: (ctx: ExecutableToolContext) => Promise<ExecutableToolResult>): ToolExecution {
-  return { display: { kind: 'command', command: script, language: 'bash' }, approvalRule: toolApprovalRule('browser__ego_run', script, runtime), execute };
+export function egoRunExecution(script: string, runtime: Runtime, execute: (ctx: ExecutableToolContext) => Promise<ExecutableToolResult>, sshHost?: string): ToolExecution {
+  return { display: { kind: 'command', command: script, language: 'bash' }, approvalRule: toolApprovalRule('browser__ego_run', script, runtime, sshHost), execute };
 }
 
 interface Selection { tab: string; generation: number; frame?: string; observed?: boolean; owned?: boolean }
@@ -308,6 +308,7 @@ export class AgentBrowserService extends Disposable implements IAgentBrowserServ
         else this.loadedCatalog.set(browser, { backend: toolBackend, tools: [...retained.values()] });
         this.refreshLoaded();
         return this.json({ browser, backend, namespace: backend, backendToolCount: tools.length,
+          ...(conn?.sshHost !== undefined ? { sshHost: conn.sshHost } : {}),
           nativeTool: backend === 'ego-lite' ? 'browser__ego_run' : undefined,
           executionMode: backend === 'ego-lite' ? 'native-script' : undefined,
           contextIsolation: conn?.type === 'webbridge-command'
@@ -408,23 +409,57 @@ export class AgentBrowserService extends Disposable implements IAgentBrowserServ
   async egoExecution(input: BrowserEgoRunInput): Promise<ToolExecution> {
     const args = BrowserEgoRunInputSchema.parse(input);
     const inspected = this.runtime.inspect();
-    if (inspected.identity.runtimeId.startsWith('ssh:')) {
+    let pinnedTarget: { readonly id: string; readonly sshHost?: string; readonly serverName?: string } | undefined;
+    if (this.store !== undefined) {
+      const targetId = args.browser ?? this.selected ?? (this.initialized ? undefined : await this.defaults?.ready);
+      if (targetId !== undefined) {
+        try {
+          const resolved = await this.store.resolve(targetId);
+          if (resolved.type === 'ego-lite') {
+            pinnedTarget = { id: resolved.id, sshHost: resolved.sshHost, serverName: resolved.serverName };
+          }
+        } catch {
+          pinnedTarget = undefined;
+        }
+      }
+    }
+    const targetSshHost = pinnedTarget?.sshHost;
+    if (inspected.identity.runtimeId.startsWith('ssh:') && targetSshHost === undefined) {
       return { isError: true, output: 'Ego Lite runs on the computer where Kiki is running, not through an SSH workspace.' };
     }
-    return egoRunExecution(args.script, inspected, (ctx) => this.egoRun(args, ctx.signal, ctx));
+    return egoRunExecution(args.script, inspected, (ctx) => this.egoRun(args, ctx.signal, ctx, pinnedTarget), targetSshHost);
   }
 
-  async egoRun(input: BrowserEgoRunInput, signal?: AbortSignal, ctx?: ExecutableToolContext): Promise<ExecutableToolResult> {
+  async egoRun(
+    input: BrowserEgoRunInput,
+    signal?: AbortSignal,
+    ctx?: ExecutableToolContext,
+    pinnedTarget?: { readonly id: string; readonly sshHost?: string; readonly serverName?: string },
+  ): Promise<ExecutableToolResult> {
     try {
       signal?.throwIfAborted();
-      const browser = await this.choose(input.browser, 'operate');
+      const browser = await this.choose(input.browser ?? pinnedTarget?.id, 'operate');
       const connection = await this.store.resolve(browser);
       if (connection.type !== 'ego-lite') throw new BrowserError('browser.unsupported', 'browser__ego_run runs on an Ego Lite connection');
+      const expectedTarget = pinnedTarget === undefined
+        ? undefined
+        : { sshHost: pinnedTarget.sshHost, serverName: pinnedTarget.serverName };
+      const actualSshHost = connection.sshHost?.trim() || undefined;
+      const actualServerName = connection.serverName?.trim() || undefined;
+      const pinnedSshHost = pinnedTarget?.sshHost?.trim() || undefined;
+      const pinnedServerName = pinnedTarget?.serverName?.trim() || undefined;
+      if (
+        pinnedTarget !== undefined
+        && (connection.id !== pinnedTarget.id || actualSshHost !== pinnedSshHost || actualServerName !== pinnedServerName)
+      ) {
+        throw new BrowserError('browser.requires_action', 'Ego Lite connection target changed after approval; retry the call to re-approve against the updated target.');
+      }
       const caller = { sessionId: this.session.sessionId, agentId: this.agent.agentId };
       const args = input.timeoutMs === undefined ? { script: input.script } : { script: input.script, timeoutMs: input.timeoutMs };
       const result = await this.control.invoke({
         browser, caller, requestContext: this.requestContext(ctx), tool: 'browser__ego_run', args,
         tab: this.selections.get(browser)?.tab,
+        expectedTarget,
       }, signal);
       return await this.output(result, ctx);
     } catch (error) { return this.error(error); }

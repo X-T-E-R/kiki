@@ -20,6 +20,7 @@ export const browserConnectionInputSchema = /* @__PURE__ */ z.discriminatedUnion
   z.object({
     name: common.name, enabled: common.enabled, type: z.literal('ego-lite'),
     cliPath: path.optional(), profileId: z.string().trim().min(1).max(256).optional(), serverName: z.string().trim().min(1).max(256).optional(),
+    sshHost: z.string().trim().min(1).max(128).refine((value) => !/[\r\n\0]/.test(value)).optional(),
   }).strict(),
 ]);
 export type BrowserConnectionInput = z.infer<typeof browserConnectionInputSchema>;
@@ -29,6 +30,7 @@ export const browserConnectionSchema = /* @__PURE__ */ z.object({
   profilePath: path.optional(), executablePath: path.optional(), headed: z.boolean().optional(),
   endpointDisplay: z.string().optional(), endpointConfigured: z.boolean().optional(),
   cliPath: path.optional(), profileId: z.string().min(1).max(256).optional(), serverName: z.string().min(1).max(256).optional(),
+  sshHost: z.string().min(1).max(128).optional(),
 }).strict();
 export type BrowserConnection = z.infer<typeof browserConnectionSchema>;
 export const controlSettingSourceSchema = /* @__PURE__ */ z.enum(['default', 'preset', 'base', 'home', 'local', 'env', 'memory']);

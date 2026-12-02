@@ -6,6 +6,7 @@ import {
   browserConnectionSchema,
   browserIdSchema,
 } from '../rest/browser';
+import { remoteExportedToolSchema } from '../rest/thread-bridge';
 import {
   browserPresetIdSchema,
   browserSetupConnectInputSchema,
@@ -51,6 +52,11 @@ describe('browser REST schemas', () => {
       { type: 'ego-lite', name: 'Ego Lite', enabled: true, cliPath: 'C:/Ego/ego-browser.exe', profileId: 'p', serverName: 'desk' },
     ],
     [
+      'ego-lite with sshHost and POSIX cliPath',
+      { type: 'ego-lite', name: 'MacBook Ego', cliPath: '/Applications/ego lite.app/Contents/MacOS/ego-browser', sshHost: 'macbook-air' },
+      { type: 'ego-lite', name: 'MacBook Ego', enabled: true, cliPath: '/Applications/ego lite.app/Contents/MacOS/ego-browser', sshHost: 'macbook-air' },
+    ],
+    [
       'kimi-webbridge',
       { type: 'kimi-webbridge', name: 'edge-kimi', enabled: true },
       { type: 'kimi-webbridge', name: 'edge-kimi', enabled: true },
@@ -77,6 +83,8 @@ describe('browser REST schemas', () => {
 
   it.each([
     ['ego-lite with endpoint', { type: 'ego-lite', name: 'Ego Lite', endpoint: 'http://127.0.0.1:1' }],
+    ['ego-lite with multiline sshHost', { type: 'ego-lite', name: 'Ego Lite', sshHost: 'macbook\nair' }],
+    ['ego-lite with overlong sshHost', { type: 'ego-lite', name: 'Ego Lite', sshHost: 'a'.repeat(129) }],
     ['kimi-webbridge with endpoint', { type: 'kimi-webbridge', name: 'edge-kimi', endpoint: { action: 'keep' } }],
     ['webbridge-command with endpoint', { type: 'webbridge-command', name: 'Kimi', endpoint: { action: 'set', value: 'http://127.0.0.1:10086/command' } }],
     ['webbridge-command with driverPath', { type: 'webbridge-command', name: 'Kimi', driverPath: 'C:/driver.exe' }],
@@ -87,6 +95,7 @@ describe('browser REST schemas', () => {
 
   it.each([
     { id: 'ego-lite', name: 'Ego Lite', enabled: true, type: 'ego-lite', cliPath: 'C:/Ego/ego-browser.exe' },
+    { id: 'ego-mac', name: 'MacBook Ego', enabled: true, type: 'ego-lite', sshHost: 'macbook-air' },
     { id: 'kimi-webbridge', name: 'edge-kimi', enabled: true, type: 'kimi-webbridge' },
     { id: 'kimi-webbridge', name: 'Existing CDP', enabled: true, type: 'agent-browser-cdp', endpointDisplay: 'http://127.0.0.1', endpointConfigured: true },
     { id: 'webbridge-command', name: 'Kimi browser extension', enabled: true, type: 'webbridge-command' },
@@ -159,5 +168,18 @@ describe('browser setup contracts', () => {
     expect(browserSetupStatusSchema.safeParse({ ...codexSetupStatus, browserId: slashId }).success).toBe(true);
     expect(browserSetupStatusSchema.safeParse({ ...codexSetupStatus, candidates: [{ browserId: 'first-pipe' }] }).success).toBe(false);
     expect(browserSetupStatusSchema.safeParse({ ...codexSetupStatus, connectionId: slashId }).success).toBe(false);
+  });
+
+  it('accepts kind=browser with browserId on remoteExportedToolSchema', () => {
+    const parsed = remoteExportedToolSchema.parse({
+      remoteName: 'browser__ego_run',
+      kind: 'browser',
+      browserId: 'ego-lite',
+      toolName: 'ego_run',
+      description: 'Run script in remote Ego Lite',
+      parameters: { type: 'object', properties: { script: { type: 'string' } }, required: ['script'] },
+    });
+    expect(parsed.kind).toBe('browser');
+    expect(parsed.browserId).toBe('ego-lite');
   });
 });

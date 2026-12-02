@@ -1,6 +1,6 @@
 import picomatch from 'picomatch';
 import { DEFAULT_AGENT_PROFILE_NAME } from '@kiki/agent-profiles/agentProfile';
-import { isBrowserOperationToolName } from '@kiki/agent-profiles/toolPolicy';
+import { isBrowserOperationToolName, isRemoteBrowserToolName } from '@kiki/agent-profiles/toolPolicy';
 import { qualifyMcpToolName, sanitizeMcpNamePart } from '#/mcpCore/tool-naming';
 import { isUntrustedTrustTier, type ProviderTrustTier } from '#/kosong/provider/trustTier';
 
@@ -89,6 +89,7 @@ export function isOptionalCapabilityId(value: string): value is OptionalCapabili
 
 export function optionalCapabilityForTool(name: string, computerServers: readonly string[] = []): OptionalCapabilityId | undefined {
   if (SEND_MESSAGE_TOOLS.has(name)) return 'send_message';
+  if (isRemoteBrowserToolName(name)) return undefined;
   if (name === 'BrowserConnections' || name === 'BrowserTabs' || name === 'browser__*' || isBrowserOperationToolName(name) || name.startsWith('browser__')) return 'browser';
   if (namesComputer(name, computerServers)) return 'computer';
   if (MEMORY_TOOLS.has(name)) return 'memory';

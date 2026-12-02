@@ -65,9 +65,10 @@ export interface BridgeCreateResult {
 }
 export const remoteExportedToolSchema = /* @__PURE__ */ z.object({
   remoteName: z.string().min(1).max(256),
-  kind: z.enum(['plugin', 'mcp']),
+  kind: z.enum(['plugin', 'mcp', 'browser']),
   pluginId: z.string().min(1).max(128).optional(),
   serverName: z.string().min(1).max(128).optional(),
+  browserId: z.string().min(1).max(128).optional(),
   toolName: z.string().min(1).max(128),
   description: z.string().max(16384),
   parameters: z.record(z.string(), z.unknown()).optional(),

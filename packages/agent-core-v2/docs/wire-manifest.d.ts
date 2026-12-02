@@ -1626,7 +1626,7 @@ interface ToolsPolicyRefreshedPayload {
   source: 'declared' | 'inherited-default' | 'builtin-default';
   disallowedTools: string[];
   toolAllowPolicies: string[][];
-  disabledToolGroups: 'agent' | 'board' | 'cron' | 'fsRead' | 'fsWrite' | 'goal' | 'history' | 'memory' | 'message' | 'plan' | 'question' | 'shell' | 'skill' | 'task' | 'thread' | 'toolSelect' | 'web'[];
+  disabledToolGroups: 'agent' | 'board' | 'browser' | 'cron' | 'fsRead' | 'fsWrite' | 'goal' | 'history' | 'memory' | 'message' | 'plan' | 'question' | 'shell' | 'skill' | 'task' | 'thread' | 'toolSelect' | 'web'[];
 }
 
 /**

@@ -465,6 +465,27 @@ export class BrowserSetupService extends Disposable implements IBrowserSetupServ
     }
     const saved = listed.connections.find((item) => item.id === EGO_LITE_CONNECTION_ID && item.type === 'ego-lite');
     const resolved = saved === undefined ? undefined : await this.connections.resolve(saved.id);
+    if (resolved?.type === 'ego-lite' && resolved.sshHost !== undefined) {
+      const live = await this.control.status(resolved.id);
+      const state: BrowserSetupStatus['state'] = live.state === 'ready' || live.state === 'running'
+        ? 'connected'
+        : live.state === 'failed'
+          ? 'failed'
+          : 'needs_user_action';
+      return {
+        preset: 'ego-lite',
+        displayName: 'Ego Lite',
+        controlSurface: 'external-app',
+        state,
+        supported: true,
+        executionHost: live.executionHost ?? `ssh:${resolved.sshHost}`,
+        steps: [],
+        actions: [{ id: 'connect' }],
+        sourceUrl: EGO_LITE_DOWNLOAD_URL,
+        connectionId: resolved.id,
+        error: live.state === 'failed' ? live.error : undefined,
+      };
+    }
     const recent = this.egoLast !== undefined && Date.now() - Date.parse(this.egoLast.checkedAt) < EGO_DETECTION_FRESH_MS ? this.egoLast : undefined;
     const key = JSON.stringify([resolved, recent]);
     const snapshot = this.egoSnapshot;
@@ -568,6 +589,38 @@ export class BrowserSetupService extends Disposable implements IBrowserSetupServ
     const existing = listed.connections.find((item) => item.id === EGO_LITE_CONNECTION_ID);
     const resolved = existing?.type === 'ego-lite' ? await this.connections.resolve(EGO_LITE_CONNECTION_ID) : undefined;
     const saved = resolved?.type === 'ego-lite' ? resolved : undefined;
+    if (saved?.sshHost !== undefined) {
+      try {
+        const connected = await this.control.connect(saved.id);
+        return {
+          preset: 'ego-lite',
+          displayName: 'Ego Lite',
+          controlSurface: 'external-app',
+          state: connected.state === 'ready' || connected.state === 'running' ? 'connected' : 'failed',
+          supported: true,
+          executionHost: connected.executionHost ?? `ssh:${saved.sshHost}`,
+          steps: [],
+          actions: [{ id: 'connect' }],
+          sourceUrl: EGO_LITE_DOWNLOAD_URL,
+          connectionId: saved.id,
+          error: connected.state === 'failed' ? connected.error : undefined,
+        };
+      } catch (error) {
+        return {
+          preset: 'ego-lite',
+          displayName: 'Ego Lite',
+          controlSurface: 'external-app',
+          state: 'failed',
+          supported: true,
+          executionHost: `ssh:${saved.sshHost}`,
+          steps: [],
+          actions: [{ id: 'connect' }],
+          sourceUrl: EGO_LITE_DOWNLOAD_URL,
+          connectionId: saved.id,
+          error: error instanceof Error ? error.message : 'Ego Lite check failed',
+        };
+      }
+    }
     const base = saved ?? { id: EGO_LITE_CONNECTION_ID, type: 'ego-lite' as const, name: input.name ?? 'Ego Lite', enabled: true };
     const requested = input.cliPath?.trim();
     let probed: Awaited<ReturnType<EgoBrowserRuntime['probe']>>;
@@ -597,6 +650,7 @@ export class BrowserSetupService extends Disposable implements IBrowserSetupServ
         cliPath: found,
         ...(saved?.profileId !== undefined && saved.profileId !== '' ? { profileId: saved.profileId } : {}),
         ...(saved?.serverName !== undefined && saved.serverName !== '' ? { serverName: saved.serverName } : {}),
+        ...(saved?.sshHost !== undefined && saved.sshHost !== '' ? { sshHost: saved.sshHost } : {}),
       });
     }
     if (probed.kind === 'ready' && found !== undefined) {

@@ -5,10 +5,13 @@ import { registerConfigSection } from '#/app/config/configSectionContributions';
 import type { ConfigOrigin } from '#/app/config/config';
 import { NATIVE_BROWSER_FLAG_ID } from './flag';
 import type { IFlagService } from '#/app/flag/flag';
+import { isCrossOsAbsolutePath } from './ego/remoteSsh';
 
 export const BROWSER_CONFIG_SECTION = 'browserControl';
 export const BrowserIdSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/);
 const absolutePath = z.string().min(1).refine((value) => isAbsolute(value) && !value.includes('\0'), 'Expected an absolute server path');
+const crossOsAbsolutePath = z.string().min(1).refine((value) => (isAbsolute(value) || isCrossOsAbsolutePath(value)) && !value.includes('\0'), 'Expected an absolute path');
+const sshHostId = z.string().trim().min(1).max(128).refine((value) => !/[\r\n\0]/.test(value), 'Expected a valid SSH host id');
 const common = { name: z.string().trim().min(1).max(256), enabled: z.boolean().default(true), driverPath: absolutePath.optional() };
 const official = { name: common.name, enabled: common.enabled, type: z.literal('codex-extension'), runtimeRoot: absolutePath, browserId: z.string().min(1).max(512) };
 const endpoint = z.string().max(8192).refine((value) => {
@@ -18,7 +21,8 @@ const endpoint = z.string().max(8192).refine((value) => {
 
 const egoLite = {
   name: common.name, enabled: common.enabled, type: z.literal('ego-lite'),
-  cliPath: absolutePath.optional(), profileId: z.string().trim().min(1).max(256).optional(), serverName: z.string().trim().min(1).max(256).optional(),
+  cliPath: crossOsAbsolutePath.optional(), profileId: z.string().trim().min(1).max(256).optional(), serverName: z.string().trim().min(1).max(256).optional(),
+  sshHost: sshHostId.optional(),
 };
 const webbridgeCommand = { name: common.name, enabled: common.enabled, type: z.literal('webbridge-command') };
 export const KIMI_WEBBRIDGE_PRESET_ID = 'kimi-webbridge';
@@ -136,12 +140,13 @@ export interface BrowserConnectionRecord {
   readonly cliPath?: string;
   readonly profileId?: string;
   readonly serverName?: string;
+  readonly sshHost?: string;
 }
 
 export function browserConnectionRecord(connection: BrowserResolvedConnection): BrowserConnectionRecord {
   if (connection.type === 'ego-lite') {
     return { id: connection.id, name: connection.name, enabled: connection.enabled, type: connection.type,
-      cliPath: connection.cliPath, profileId: connection.profileId, serverName: connection.serverName };
+      cliPath: connection.cliPath, profileId: connection.profileId, serverName: connection.serverName, sshHost: connection.sshHost };
   }
   if (connection.type !== 'agent-browser-cdp') return { ...connection };
   const endpoint = new URL(connection.endpointSecret);

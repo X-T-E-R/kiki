@@ -631,8 +631,8 @@ function dialSingleDirectCandidate(
     let parsed: URL;
     try {
       parsed = new URL(endpointUrl);
-    } catch (err) {
-      reject(err instanceof Error ? err : new Error('Invalid direct endpoint'));
+    } catch (error) {
+      reject(error instanceof Error ? error : new Error('Invalid direct endpoint'));
       return;
     }
     const rawHost = parsed.hostname.replaceAll(/^\[|\]$/g, '');
@@ -948,8 +948,8 @@ function dialSingleP2pCandidate(
           });
         });
       });
-    }, (err) => {
-      fail(err instanceof Error ? err : new Error(String(err)));
+    }, (error) => {
+      fail(error instanceof Error ? error : new Error(String(error)));
     });
   });
 }
@@ -1139,7 +1139,7 @@ function attachVerifiedConnection(
             const directSignal = AbortSignal.any([raceSignal, AbortSignal.timeout(DIRECT_CONNECT_TIMEOUT_MS)]);
             void dialSingleDirectCandidate(directUrl, fingerprint, keepAlive, directSignal, activeHandshakes).then(
               (winner) => onCandidateSuccess(directUrl, 'direct', winner, Math.max(1, Date.now() - startedAt)),
-              (err) => onCandidateFailure(directUrl, err),
+              (error) => onCandidateFailure(directUrl, error),
             );
           }
           if (remainingRelay.length > 0) {
@@ -1205,7 +1205,7 @@ function attachVerifiedConnection(
           const relaySignal = AbortSignal.any([raceSignal, AbortSignal.timeout(timeoutMs)]);
           void dialSingleRelayCandidate(relayUrl, fingerprint!, relaySignal, activeHandshakes).then(
             (winner) => onCandidateSuccess(relayUrl, 'relay', winner, Math.max(1, Date.now() - startedAt)),
-            (err) => onCandidateFailure(relayUrl, err),
+            (error) => onCandidateFailure(relayUrl, error),
           );
           if (nextRelayIndex < remainingRelay.length) {
             scheduleNextRelayAfter(HAPPY_EYEBALLS_STAGGER_MS);
@@ -1219,14 +1219,14 @@ function attachVerifiedConnection(
             const winnerSignal = AbortSignal.any([raceSignal, AbortSignal.timeout(DIRECT_CONNECT_TIMEOUT_MS)]);
             void dialSingleDirectCandidate(activeWinner.url, fingerprint, keepAlive, winnerSignal, activeHandshakes).then(
               (winner) => onCandidateSuccess(activeWinner.url, 'direct', winner, Math.max(1, Date.now() - startedAt)),
-              (err) => onCandidateFailure(activeWinner.url, err),
+              (error) => onCandidateFailure(activeWinner.url, error),
             );
           } else {
             const timeoutMs = isRelayTransitUrl(activeWinner.url) ? TRANSIT_CONNECT_TIMEOUT_MS : RELAY_CONNECT_TIMEOUT_MS;
             const winnerSignal = AbortSignal.any([raceSignal, AbortSignal.timeout(timeoutMs)]);
             void dialSingleRelayCandidate(activeWinner.url, fingerprint!, winnerSignal, activeHandshakes).then(
               (winner) => onCandidateSuccess(activeWinner.url, 'relay', winner, Math.max(1, Date.now() - startedAt)),
-              (err) => onCandidateFailure(activeWinner.url, err),
+              (error) => onCandidateFailure(activeWinner.url, error),
             );
           }
           if (remainingDirect.length + remainingRelay.length > 0) {
@@ -1244,7 +1244,7 @@ function attachVerifiedConnection(
             const directSignal = AbortSignal.any([raceSignal, AbortSignal.timeout(DIRECT_CONNECT_TIMEOUT_MS)]);
             void dialSingleDirectCandidate(directUrl, fingerprint, keepAlive, directSignal, activeHandshakes).then(
               (winner) => onCandidateSuccess(directUrl, 'direct', winner, Math.max(1, Date.now() - startedAt)),
-              (err) => onCandidateFailure(directUrl, err),
+              (error) => onCandidateFailure(directUrl, error),
             );
           }
           if (remainingRelay.length > 0) {
@@ -1345,13 +1345,13 @@ function attachVerifiedConnection(
           observed?.(winner.actualFingerprint);
           callback!(null, winner.socket);
         },
-        (err) => {
-          if (err instanceof AdmissionError && err.reason === 'identity_changed') {
-            callback!(err, undefined as unknown as TLSSocket);
+        (error) => {
+          if (error instanceof AdmissionError && error.reason === 'identity_changed') {
+            callback!(error, undefined as unknown as TLSSocket);
             return;
           }
           if (explicitP2pDialer !== undefined || deadline.aborted) {
-            callback!(err instanceof Error ? err : new Error(String(err)), undefined as unknown as TLSSocket);
+            callback!(error instanceof Error ? error : new Error(String(error)), undefined as unknown as TLSSocket);
             return;
           }
           if (routeCacheKey !== undefined && activeP2pRoutes.get(routeCacheKey)?.attemptId === p2pDialer.attemptId) {
@@ -1611,6 +1611,7 @@ function dispatchPinnedRequest(
         method: init.method,
         headers: Object.fromEntries(outboundHeaders),
         agent,
+        ...(init.headersTimeoutMs !== undefined && init.headersTimeoutMs > 0 ? { timeout: init.headersTimeoutMs } : {}),
         [REQUEST_SIGNAL]: handshakeController?.signal,
       } as Parameters<typeof request>[1],
       (res) => {

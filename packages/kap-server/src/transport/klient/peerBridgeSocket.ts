@@ -115,6 +115,7 @@ export function sliceUtf8Chunks(text: string, maxChunkBytes: number): string[] {
     let bytes = 0;
     let end = start;
     while (end < text.length) {
+      // oxlint-disable-next-line unicorn/prefer-code-point
       const code = text.charCodeAt(end);
       let charBytes: number;
       let step = 1;
@@ -123,6 +124,7 @@ export function sliceUtf8Chunks(text: string, maxChunkBytes: number): string[] {
       } else if (code < 0x800) {
         charBytes = 2;
       } else if (code >= 0xd800 && code <= 0xdbff && end + 1 < text.length) {
+        // oxlint-disable-next-line unicorn/prefer-code-point
         const next = text.charCodeAt(end + 1);
         if (next >= 0xdc00 && next <= 0xdfff) {
           charBytes = 4;
@@ -213,10 +215,17 @@ export class PeerBridgeRegistry {
     return this.select(grantId, operation)?.supportsCapability(capability) === true;
   }
 
-  forward(grantId: string, operation: PeerBridgeOperation, credential: string, body: unknown, signal: AbortSignal): Promise<PeerBridgeReply> {
+  forward(
+    grantId: string,
+    operation: PeerBridgeOperation,
+    credential: string,
+    body: unknown,
+    signal: AbortSignal,
+    capabilities?: readonly string[],
+  ): Promise<PeerBridgeReply> {
     const active = this.select(grantId, operation);
     if (active === undefined) return Promise.reject(new AdmissionError(503, 'peer_bridge_offline'));
-    return active.forward(operation, credential, body, signal);
+    return active.forward(operation, credential, body, signal, capabilities);
   }
 
   private select(grantId: string, operation?: PeerBridgeOperation): PeerBridgeConnection | undefined {
@@ -293,7 +302,13 @@ export class PeerBridgeConnection {
     return false;
   }
 
-  forward(operation: PeerBridgeOperation, credential: string, body: unknown, signal: AbortSignal): Promise<PeerBridgeReply> {
+  forward(
+    operation: PeerBridgeOperation,
+    credential: string,
+    body: unknown,
+    signal: AbortSignal,
+    capabilities?: readonly string[],
+  ): Promise<PeerBridgeReply> {
     if (!this.isAttached(operation)) return Promise.reject(new AdmissionError(503, 'peer_bridge_offline'));
     if (signal.aborted) return Promise.reject(signal.reason ?? new AdmissionError(499, 'request_aborted'));
     const id = randomUUID();
@@ -319,7 +334,12 @@ export class PeerBridgeConnection {
       const sent = this.send({
         type: 'bridge_request',
         id,
-        data: { operation, authorization: `Bearer ${credential}`, body },
+        data: {
+          operation,
+          authorization: `Bearer ${credential}`,
+          body,
+          ...(capabilities !== undefined && capabilities.length > 0 ? { capabilities } : {}),
+        },
       });
       if (!sent) settle({ error: new AdmissionError(503, 'peer_bridge_offline') });
     });

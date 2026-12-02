@@ -6,6 +6,7 @@ import {
   isToolActiveComposed,
   literalToolNames,
 } from '#/agent/toolPolicy/evaluate';
+import { optionalCapabilityForTool } from '#/app/optionalCapability/admit';
 
 describe('research-readonly ceiling', () => {
   it('intersects builtin research tools with every existing policy layer', () => {
@@ -288,5 +289,67 @@ describe('browser__ego_run host execution', () => {
       subagent: { allowedTools: [name] },
       subagentDefault: 'opt-in',
     }, name)).toBe(true);
+  });
+
+  it('denies browser__ego_run when disabledToolGroups includes browser unless named explicitly', () => {
+    expect(isToolActive({ tools: ['*'], disabledToolGroups: ['browser' as const] }, name)).toBe(false);
+    expect(isToolActiveComposed({ profile: { tools: ['*'], disabledToolGroups: ['browser' as const] } }, name)).toBe(false);
+    expect(isToolActiveComposed({ profile: { tools: [name], disabledToolGroups: ['browser' as const] } }, name)).toBe(true);
+  });
+});
+
+describe('remote borrowed browser tool policy', () => {
+  const remoteEgo = 'browser__remote_macbook_air__ego_run';
+  const remoteEgoCustom = 'browser__remote_macbook_air__ego_run_work';
+  const remoteInvoke = 'browser__remote_macbook_air__invoke';
+
+  it('allows main agents and operator subagents with browser__* while denying explore, default subagents, research-readonly, and disabled browser groups', () => {
+    expect(isToolActive({ tools: ['*'] }, remoteEgo, 'builtin')).toBe(true);
+    expect(isToolActive({ tools: ['*'] }, remoteEgoCustom, 'builtin')).toBe(true);
+    expect(isToolActiveComposed({ profile: { tools: ['*'] } }, remoteEgo, 'builtin')).toBe(true);
+    expect(isToolActiveComposed({ profile: { tools: ['*'] } }, remoteInvoke, 'builtin')).toBe(true);
+
+    expect(isToolActive({ tools: ['browser__*'] }, remoteEgo, 'builtin')).toBe(false);
+    expect(isToolActive({ tools: ['browser__*'] }, remoteEgoCustom, 'builtin')).toBe(false);
+    expect(isToolActive({ tools: ['browser__*'] }, remoteInvoke, 'builtin')).toBe(true);
+    expect(isToolActive({ tools: ['*', 'browser__*'], disallowedTools: ['Bash'] }, remoteEgo, 'builtin')).toBe(false);
+    expect(isToolActiveComposed({
+      profile: { tools: ['*', 'browser__*'], disallowedTools: ['Bash'] },
+    }, remoteEgo, 'builtin')).toBe(false);
+    expect(isToolActiveComposed({
+      profile: { tools: ['*', 'BrowserConnections', 'BrowserTabs', 'browser__*'], disallowedTools: ['Bash'] },
+      subagent: { allowedTools: ['*', 'BrowserConnections', 'BrowserTabs', 'browser__*'] },
+    }, remoteEgo, 'builtin')).toBe(false);
+    expect(isToolActive({ tools: [remoteEgo] }, remoteEgo, 'builtin')).toBe(true);
+    expect(isToolActiveComposed({ profile: { tools: [remoteEgo] } }, remoteEgo, 'builtin')).toBe(true);
+
+    expect(isToolActiveComposed({
+      profile: { tools: ['*', 'BrowserConnections', 'BrowserTabs', 'browser__*'] },
+      subagent: { allowedTools: ['*', 'BrowserConnections', 'BrowserTabs', 'browser__*'] },
+    }, remoteEgo, 'builtin')).toBe(true);
+
+    expect(isToolActiveComposed({
+      profile: { tools: ['Read', 'Glob', 'Grep'] },
+      subagent: { allowedTools: ['Read', 'Glob', 'Grep'] },
+    }, remoteEgo, 'builtin')).toBe(false);
+
+    expect(isToolActiveComposed({
+      profile: { tools: ['*'] },
+      subagent: { allowedTools: ['*'] },
+    }, remoteEgo, 'builtin')).toBe(false);
+
+    expect(isToolActive({ tools: ['*', 'browser__*'], executionRestriction: 'research-readonly' }, remoteEgo, 'builtin')).toBe(false);
+    expect(isToolActiveComposed({ profile: { tools: ['*'], executionRestriction: 'research-readonly' } }, remoteEgo, 'builtin')).toBe(false);
+
+    expect(isToolActive({ tools: ['*'], disabledToolGroups: ['browser' as const] }, remoteEgo, 'builtin')).toBe(false);
+    expect(isToolActiveComposed({ profile: { tools: ['*'], disabledToolGroups: ['browser' as const] } }, remoteEgo, 'builtin')).toBe(false);
+    expect(isToolActiveComposed({ profile: { tools: ['*'], disabledToolGroups: ['browser' as const] } }, remoteInvoke, 'builtin')).toBe(false);
+
+    expect(isToolActive({ tools: ['*'], disallowedTools: ['browser__*'] }, remoteEgo, 'builtin')).toBe(false);
+    expect(isToolActiveComposed({ profile: { tools: ['*'] }, sessionDisabledTools: ['browser__*'] }, remoteEgo, 'builtin')).toBe(false);
+
+    expect(optionalCapabilityForTool(remoteEgo)).toBeUndefined();
+    expect(optionalCapabilityForTool(remoteInvoke)).toBeUndefined();
+    expect(optionalCapabilityForTool('browser__ego_run')).toBe('browser');
   });
 });

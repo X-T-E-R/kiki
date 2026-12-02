@@ -167,7 +167,7 @@ export class AgentRemoteToolService extends Service implements IAgentRemoteToolS
       if (this.registry.resolve(name) !== undefined) continue;
       const tool = this.buildExecutableTool(target);
       const disposable = this.registry.register(tool, {
-        source: target.tool.kind,
+        source: target.tool.kind === 'browser' ? 'builtin' : target.tool.kind,
         disclosure: 'deferred',
       });
       this.registrations.set(name, { disposable, signature: target.signature });
@@ -367,6 +367,9 @@ function buildBaseSpaceSlug(spaceLabel: string): string {
 
 function buildToolSlug(tool: RemoteExportedTool): string {
   const toolPart = sanitizeSlugPart(tool.toolName);
+  if (tool.kind === 'browser') {
+    return toolPart.length > 0 ? toolPart : 'ego_run';
+  }
   if (tool.kind === 'plugin') {
     const pluginPart = tool.pluginId === undefined ? '' : sanitizeSlugPart(tool.pluginId);
     if (pluginPart.length === 0) return toolPart || 'tool';
@@ -386,7 +389,7 @@ function allocateRemoteToolName(
   tool: RemoteExportedTool,
   existing: ReadonlyMap<string, WantedRemoteTool>,
 ): string {
-  const prefix = tool.kind === 'plugin' ? 'plugin__' : 'mcp__';
+  const prefix = tool.kind === 'browser' ? 'browser__' : tool.kind === 'plugin' ? 'plugin__' : 'mcp__';
   const head = `${prefix}remote_${spaceSlug}__`;
   const toolSlug = buildToolSlug(tool);
   const fullKey = `${catalog.bridgeId}:${catalog.connectionId}:${tool.kind}:${tool.remoteName}`;

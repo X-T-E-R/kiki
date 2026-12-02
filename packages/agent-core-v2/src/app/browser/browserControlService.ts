@@ -1,11 +1,12 @@
 import { hostname } from 'node:os';
 
-import { IInstantiationService } from '#/_base/di/instantiation';
+import { IInstantiationService, ref, type LiveRef } from '#/_base/di/instantiation';
 import { ILogService } from '#/_base/log/log';
 import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
 import { sliceUtf16 } from '#/_base/text/utf16';
 import { IOptionalCapabilityPolicy } from '#/app/optionalCapability/policy';
 import { LifecycleScope } from '#/app/scopes';
+import { ISshHostService } from '#/app/ssh/sshService';
 import type { MCPToolDefinition, MCPToolResult } from '#/mcpCore/types';
 
 import { IBrowserControlService, type BrowserCaller, type BrowserInvocation, type BrowserInvocationResult, type BrowserStatus, type BrowserTab } from './browser';
@@ -20,6 +21,7 @@ import type { BrowserRequestContext } from './codexBrowser';
 import { IHostFileSystem } from '#/os/interface/hostFileSystem';
 import { IHostProcessService } from '#/os/interface/hostProcess';
 import { EgoBrowserRuntime, egoTabBody, egoUserOutput } from './ego/runtime';
+import { connectRemoteEgoHost } from './ego/remoteSsh';
 import { EGO_LITE_CONNECTION_ID, egoNotReadyMessage, type EgoCliResolution } from './ego/resolveCli';
 
 interface LiveBrowser {
@@ -156,8 +158,39 @@ export class BrowserControlService implements IBrowserControlService {
     @IHostProcessService processes: IHostProcessService,
     @IHostFileSystem files: IHostFileSystem,
     @IInstantiationService private readonly instantiation?: IInstantiationService,
+    @ref(ISshHostService) private readonly sshHostsRef?: LiveRef<ISshHostService>,
   ) {
-    this.ego = new EgoBrowserRuntime(processes, files, process.env, process.platform, { warn: (message, payload) => this.warn(message, payload) });
+    this.ego = new EgoBrowserRuntime(
+      processes,
+      files,
+      process.env,
+      process.platform,
+      { warn: (message, payload) => this.warn(message, payload) },
+      async (sshHost, signal) => {
+        const sshHosts = this.sshHosts();
+        if (sshHosts === undefined) {
+          throw new BrowserError('browser.unsupported', 'Remote SSH Ego Lite requires the SSH host service');
+        }
+        return connectRemoteEgoHost(sshHosts, sshHost, signal);
+      },
+    );
+  }
+
+  private sshHosts(): ISshHostService | undefined {
+    const existing = this.sshHostsRef?.current;
+    if (existing !== undefined) return existing;
+    try {
+      return this.instantiation?.invokeFunction((accessor) => accessor.get(ISshHostService));
+    } catch {
+      return undefined;
+    }
+  }
+
+  private executionHostOf(connection: BrowserResolvedConnection): string {
+    if (connection.type === 'ego-lite' && connection.sshHost !== undefined && connection.sshHost.trim() !== '') {
+      return `ssh:${connection.sshHost.trim()}`;
+    }
+    return hostname();
   }
 
   private warn(message: string, payload: unknown): void {
@@ -263,7 +296,7 @@ export class BrowserControlService implements IBrowserControlService {
   async status(id: string): Promise<BrowserStatus> {
     const connection = await this.store.resolve(id);
     const live = this.connections.get(id);
-    return live === undefined ? { browser: id, state: 'idle', executionHost: hostname(), generation: 0,
+    return live === undefined ? { browser: id, state: 'idle', executionHost: this.executionHostOf(connection), generation: 0,
       ownership: connection.type === 'agent-browser-profile' ? 'managed-profile' : 'external-browser' } : { ...live.status };
   }
 
@@ -571,13 +604,13 @@ export class BrowserControlService implements IBrowserControlService {
         if (live.backend !== undefined || !['idle', 'disconnected', 'failed'].includes(live.status.state)) {
           throw new BrowserError('browser.busy', 'Browser configuration changed outside this control service; disconnect the old session before using the new endpoint');
         }
-        live.status = { browser: id, state: 'idle', executionHost: hostname(), generation: live.status.generation,
+        live.status = { browser: id, state: 'idle', executionHost: this.executionHostOf(connection), generation: live.status.generation,
           ownership: connection.type === 'agent-browser-profile' ? 'managed-profile' : 'external-browser' };
       }
       live.connection = connection;
     }
     if (live === undefined) {
-      live = { connection, status: { browser: id, state: 'idle', executionHost: hostname(), generation: 0,
+      live = { connection, status: { browser: id, state: 'idle', executionHost: this.executionHostOf(connection), generation: 0,
         ownership: connection.type === 'agent-browser-profile' ? 'managed-profile' : 'external-browser' }, tail: Promise.resolve(), admitting: false };
       this.connections.set(id, live);
     }
@@ -1074,6 +1107,15 @@ export class BrowserControlService implements IBrowserControlService {
     await this.assertAdmission(live);
     input.assertToolAllowed?.();
     signal?.throwIfAborted();
+    if (input.expectedTarget !== undefined) {
+      const actualSshHost = live.connection.type === 'ego-lite' ? (live.connection.sshHost?.trim() || undefined) : undefined;
+      const actualServerName = live.connection.type === 'ego-lite' ? (live.connection.serverName?.trim() || undefined) : undefined;
+      const expectedSshHost = input.expectedTarget.sshHost?.trim() || undefined;
+      const expectedServerName = input.expectedTarget.serverName?.trim() || undefined;
+      if (actualSshHost !== expectedSshHost || actualServerName !== expectedServerName) {
+        throw new BrowserError('browser.requires_action', 'Ego Lite connection target changed after approval; retry the call to re-approve against the updated target.');
+      }
+    }
     if (input.tool === 'agent_browser_window_new' || /^agent_browser_(?:window_|frame_)/.test(input.tool)) {
       throw new BrowserError('browser.unsupported', 'The Ego Lite Page API has no window or frame method');
     }

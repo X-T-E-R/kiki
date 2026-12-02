@@ -1,4 +1,5 @@
 import type { ToolGroupId } from '@kiki/agent-profiles/toolGroups';
+import { isBrowserOperationToolName, isEgoHostScriptToolName, isRemoteBrowserToolName } from '@kiki/agent-profiles/toolPolicy';
 
 const TOOL_GROUP_BY_NAME: Readonly<Record<string, ToolGroupId>> = {
   AgentList: 'agent',
@@ -9,6 +10,8 @@ const TOOL_GROUP_BY_NAME: Readonly<Record<string, ToolGroupId>> = {
   Merge: 'agent',
   AskUserQuestion: 'question',
   Bash: 'shell',
+  BrowserConnections: 'browser',
+  BrowserTabs: 'browser',
   CallTool: 'toolSelect',
   CreateGoal: 'goal',
   Cron: 'cron',
@@ -53,7 +56,12 @@ const TOOL_GROUP_BY_NAME: Readonly<Record<string, ToolGroupId>> = {
 };
 
 export function toolGroupForName(name: string): ToolGroupId | undefined {
-  return TOOL_GROUP_BY_NAME[name];
+  const direct = TOOL_GROUP_BY_NAME[name];
+  if (direct !== undefined) return direct;
+  if (isBrowserOperationToolName(name) || isEgoHostScriptToolName(name) || isRemoteBrowserToolName(name)) {
+    return 'browser';
+  }
+  return undefined;
 }
 
 export function toolNamesForGroup(group: ToolGroupId): readonly string[] {

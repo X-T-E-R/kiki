@@ -1,5 +1,7 @@
 import { createDecorator } from '#/_base/di/instantiation';
+import { Disposable } from '#/_base/di/lifecycle';
 import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
+import { Emitter, type Event } from '#/_base/event';
 import { ConfigTarget, IConfigService } from '#/app/config/config';
 import { LifecycleScope } from '#/app/scopes';
 
@@ -12,6 +14,7 @@ import {
 
 export interface IBrowserConnectionStore {
   readonly _serviceBrand: undefined;
+  readonly onDidChange?: Event<void>;
   list(): Promise<{ readonly connections: readonly BrowserConnectionRecord[]; readonly defaultBrowser?: string; readonly allowedBrowsers?: readonly string[]; readonly disabledSources?: readonly BrowserSourceId[]; readonly webbridgePresetRoute?: boolean }>;
   resolve(id: string): Promise<BrowserResolvedConnection>;
   upsert(id: string, input: BrowserConnectionInput): Promise<BrowserConnectionRecord>;
@@ -24,16 +27,25 @@ export interface IBrowserConnectionStore {
 }
 export const IBrowserConnectionStore = createDecorator<IBrowserConnectionStore>('browserConnectionStore');
 
-export class BrowserConnectionStore implements IBrowserConnectionStore {
+export class BrowserConnectionStore extends Disposable implements IBrowserConnectionStore {
   declare readonly _serviceBrand: undefined;
   private tail: Promise<unknown> = Promise.resolve();
+  private readonly _onDidChange = this._register(new Emitter<void>());
+  readonly onDidChange: Event<void> = this._onDidChange.event;
 
-  constructor(@IConfigService private readonly config: IConfigService) {}
+  constructor(@IConfigService private readonly config: IConfigService) {
+    super();
+    if (config.onDidSectionChange !== undefined) {
+      this._register(config.onDidSectionChange((event) => {
+        if (event.domain === BROWSER_CONFIG_SECTION) this._onDidChange.fire();
+      }));
+    }
+  }
 
   async list(): Promise<{ readonly connections: readonly BrowserConnectionRecord[]; readonly defaultBrowser?: string; readonly allowedBrowsers?: readonly string[]; readonly disabledSources?: readonly BrowserSourceId[]; readonly webbridgePresetRoute?: boolean }> {
     const current = await this.read();
     return { connections: Object.entries(current.connections).map(([id, entry]) => browserConnectionRecord({ ...entry, id }))
-      .sort((a, b) => a.id.localeCompare(b.id)), defaultBrowser: current.defaultBrowser,
+      .toSorted((a, b) => a.id.localeCompare(b.id)), defaultBrowser: current.defaultBrowser,
       ...(current.allowedBrowsers !== undefined ? { allowedBrowsers: current.allowedBrowsers } : {}),
       ...(current.disabledSources !== undefined ? { disabledSources: current.disabledSources } : {}),
       ...(current.webbridgePresetRoute !== undefined ? { webbridgePresetRoute: current.webbridgePresetRoute } : {}) };
@@ -140,6 +152,7 @@ export class BrowserConnectionStore implements IBrowserConnectionStore {
       const expected = stored === undefined ? undefined : JSON.parse(JSON.stringify(stored));
       const next = JSON.parse(JSON.stringify(update(previous)));
       await this.config.replaceSections({ [BROWSER_CONFIG_SECTION]: next }, ConfigTarget.User, { [BROWSER_CONFIG_SECTION]: expected });
+      this._onDidChange.fire();
     });
     this.tail = result.catch(() => undefined);
     return result;

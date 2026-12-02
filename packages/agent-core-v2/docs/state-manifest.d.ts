@@ -879,6 +879,7 @@ export interface SessionStateSnapshot {
       readonly displayName?: string;
       readonly userLabel?: string;
       readonly model?: string;
+      readonly modelName?: string;
       readonly thinkingEffort?: string;
       readonly thinkingEffortExplicit?: boolean;
       readonly parentSteering?: string | null;
@@ -3460,6 +3461,7 @@ export interface AgentStateSnapshot {
         readonly purpose: 'connectivity_probe';
       });
       readonly retry?: 'never';
+      readonly preDispatchAbortSignal?: AbortSignal;
       readonly streamIdleTimeoutMs?: number;
       readonly unmarkedOpaquePolicy?: 'retain' | 'omit';
     };
@@ -4960,7 +4962,7 @@ export interface AgentStateSnapshot {
     readonly renderGeneration: number;
     readonly agentsMdPaths?: readonly string[];
     readonly disallowedTools?: readonly string[];
-    readonly disabledToolGroups?: readonly ('agent' | 'message' | 'question' | 'memory' | 'board' | 'cron' | 'history' | 'task' | 'fsRead' | 'fsWrite' | 'goal' | 'plan' | 'shell' | 'skill' | 'thread' | 'toolSelect' | 'web')[];
+    readonly disabledToolGroups?: readonly ('agent' | 'message' | 'question' | 'memory' | 'board' | 'cron' | 'history' | 'task' | 'browser' | 'fsRead' | 'fsWrite' | 'goal' | 'plan' | 'shell' | 'skill' | 'thread' | 'toolSelect' | 'web')[];
     readonly subagentPolicy?: 'strict' | 'advisory';
     readonly subagentDeclaration?: {
       readonly kind: 'inherit';
@@ -5409,7 +5411,7 @@ export interface AgentStateSnapshot {
         readonly main?: boolean;
         readonly tools?: readonly string[];
         readonly disallowedTools?: readonly string[];
-        readonly disabledToolGroups?: readonly ('agent' | 'message' | 'question' | 'memory' | 'board' | 'cron' | 'history' | 'task' | 'fsRead' | 'fsWrite' | 'goal' | 'plan' | 'shell' | 'skill' | 'thread' | 'toolSelect' | 'web')[];
+        readonly disabledToolGroups?: readonly ('agent' | 'message' | 'question' | 'memory' | 'board' | 'cron' | 'history' | 'task' | 'browser' | 'fsRead' | 'fsWrite' | 'goal' | 'plan' | 'shell' | 'skill' | 'thread' | 'toolSelect' | 'web')[];
         readonly subagentPolicy?: 'strict' | 'advisory';
         readonly subagentDeclaration?: {
           readonly kind: 'inherit';
@@ -5731,7 +5733,7 @@ export interface AgentStateSnapshot {
       readonly toolsSource?: 'declared' | 'inherited-default' | 'builtin-default';
       readonly toolAllowPolicies?: readonly (readonly string[])[];
       readonly disallowedTools?: readonly string[];
-      readonly disabledToolGroups?: readonly ('agent' | 'message' | 'question' | 'memory' | 'board' | 'cron' | 'history' | 'task' | 'fsRead' | 'fsWrite' | 'goal' | 'plan' | 'shell' | 'skill' | 'thread' | 'toolSelect' | 'web')[];
+      readonly disabledToolGroups?: readonly ('agent' | 'message' | 'question' | 'memory' | 'board' | 'cron' | 'history' | 'task' | 'browser' | 'fsRead' | 'fsWrite' | 'goal' | 'plan' | 'shell' | 'skill' | 'thread' | 'toolSelect' | 'web')[];
       readonly subagentPolicy?: 'strict' | 'advisory';
       readonly subagentDeclaration?: {
         readonly kind: 'inherit';
@@ -6240,7 +6242,7 @@ export interface AgentStateSnapshot {
           readonly main?: boolean;
           readonly tools?: readonly string[];
           readonly disallowedTools?: readonly string[];
-          readonly disabledToolGroups?: readonly ('agent' | 'message' | 'question' | 'memory' | 'board' | 'cron' | 'history' | 'task' | 'fsRead' | 'fsWrite' | 'goal' | 'plan' | 'shell' | 'skill' | 'thread' | 'toolSelect' | 'web')[];
+          readonly disabledToolGroups?: readonly ('agent' | 'message' | 'question' | 'memory' | 'board' | 'cron' | 'history' | 'task' | 'browser' | 'fsRead' | 'fsWrite' | 'goal' | 'plan' | 'shell' | 'skill' | 'thread' | 'toolSelect' | 'web')[];
           readonly subagentPolicy?: 'strict' | 'advisory';
           readonly subagentDeclaration?: {
             readonly kind: 'inherit';
@@ -6767,7 +6769,7 @@ export interface AgentStateSnapshot {
           readonly activeToolNames?: readonly string[];
           readonly toolAllowPolicies?: readonly (readonly string[])[];
           readonly disallowedTools?: readonly string[];
-          readonly disabledToolGroups?: readonly ('agent' | 'message' | 'question' | 'memory' | 'board' | 'cron' | 'history' | 'task' | 'fsRead' | 'fsWrite' | 'goal' | 'plan' | 'shell' | 'skill' | 'thread' | 'toolSelect' | 'web')[];
+          readonly disabledToolGroups?: readonly ('agent' | 'message' | 'question' | 'memory' | 'board' | 'cron' | 'history' | 'task' | 'browser' | 'fsRead' | 'fsWrite' | 'goal' | 'plan' | 'shell' | 'skill' | 'thread' | 'toolSelect' | 'web')[];
           readonly subagentPolicy?: 'strict' | 'advisory';
           readonly subagentDeclaration?: {
             readonly kind: 'inherit';
@@ -7240,7 +7242,7 @@ export interface AgentStateSnapshot {
             readonly main?: boolean;
             readonly tools?: readonly string[];
             readonly disallowedTools?: readonly string[];
-            readonly disabledToolGroups?: readonly ('agent' | 'message' | 'question' | 'memory' | 'board' | 'cron' | 'history' | 'task' | 'fsRead' | 'fsWrite' | 'goal' | 'plan' | 'shell' | 'skill' | 'thread' | 'toolSelect' | 'web')[];
+            readonly disabledToolGroups?: readonly ('agent' | 'message' | 'question' | 'memory' | 'board' | 'cron' | 'history' | 'task' | 'browser' | 'fsRead' | 'fsWrite' | 'goal' | 'plan' | 'shell' | 'skill' | 'thread' | 'toolSelect' | 'web')[];
             readonly subagentPolicy?: 'strict' | 'advisory';
             readonly subagentDeclaration?: {
               readonly kind: 'inherit';
@@ -7566,7 +7568,7 @@ export interface AgentStateSnapshot {
           readonly main?: boolean;
           readonly tools?: readonly string[];
           readonly disallowedTools?: readonly string[];
-          readonly disabledToolGroups?: readonly ('agent' | 'message' | 'question' | 'memory' | 'board' | 'cron' | 'history' | 'task' | 'fsRead' | 'fsWrite' | 'goal' | 'plan' | 'shell' | 'skill' | 'thread' | 'toolSelect' | 'web')[];
+          readonly disabledToolGroups?: readonly ('agent' | 'message' | 'question' | 'memory' | 'board' | 'cron' | 'history' | 'task' | 'browser' | 'fsRead' | 'fsWrite' | 'goal' | 'plan' | 'shell' | 'skill' | 'thread' | 'toolSelect' | 'web')[];
           readonly subagentPolicy?: 'strict' | 'advisory';
           readonly subagentDeclaration?: {
             readonly kind: 'inherit';

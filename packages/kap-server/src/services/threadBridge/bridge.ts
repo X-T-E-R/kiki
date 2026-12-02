@@ -85,6 +85,38 @@ const peerRequestBridgeGrants = new WeakMap<FastifyRequest, string>();
 const SAME_OPERATIONS = (a: readonly BridgeOperation[], b: readonly BridgeOperation[]): boolean => a.length === b.length && a.every((op, index) => op === b[index]);
 const REMOTE_TOOLS_LIST_TIMEOUT_MS = 2_000;
 const REMOTE_TOOLS_LIST_FAILURE_COOLDOWN_MS = 15_000;
+const MIN_REMOTE_TOOLS_CALL_WAIT_MS = 120_000;
+const MAX_REMOTE_TOOLS_CALL_WAIT_MS = 600_000;
+export const BRIDGE_CAPABILITIES_HEADER = 'x-kiki-bridge-capabilities';
+export const BRIDGE_CAPABILITY_BROWSER_TOOLS_V1 = 'browser_tools_v1';
+
+export function hasBridgeCapability(raw: unknown, capability: string): boolean {
+  if (typeof raw === 'string') {
+    return raw.split(/[,\s]+/).some((token) => token.trim() === capability);
+  }
+  if (Array.isArray(raw)) {
+    return raw.some((item) => hasBridgeCapability(item, capability));
+  }
+  return false;
+}
+
+export function resolveToolsCallWaitMs(body: unknown): number {
+  if (body === null || typeof body !== 'object') return MIN_REMOTE_TOOLS_CALL_WAIT_MS;
+  const args = (body as { arguments?: unknown }).arguments;
+  if (args === null || typeof args !== 'object' || Array.isArray(args)) return MIN_REMOTE_TOOLS_CALL_WAIT_MS;
+  const record = args as Record<string, unknown>;
+  const rawMs = typeof record['timeoutMs'] === 'number' && Number.isFinite(record['timeoutMs'])
+    ? record['timeoutMs']
+    : typeof record['timeout_ms'] === 'number' && Number.isFinite(record['timeout_ms'])
+      ? record['timeout_ms']
+      : typeof record['waitSeconds'] === 'number' && Number.isFinite(record['waitSeconds'])
+        ? record['waitSeconds'] * 1000
+        : typeof record['wait_seconds'] === 'number' && Number.isFinite(record['wait_seconds'])
+          ? record['wait_seconds'] * 1000
+          : undefined;
+  if (rawMs === undefined) return MIN_REMOTE_TOOLS_CALL_WAIT_MS;
+  return Math.min(MAX_REMOTE_TOOLS_CALL_WAIT_MS, Math.max(MIN_REMOTE_TOOLS_CALL_WAIT_MS, Math.ceil(rawMs)));
+}
 
 function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (signal === undefined) return promise;
@@ -888,16 +920,31 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
     }
     return this.threads.listThreads({ workspaceId: targetWorkspaceId, cursor: input.cursor, limit: input.limit });
   }
-  async inboundToolsList(grant: BridgeGrant, input: BridgeToolsList, signal?: AbortSignal): Promise<BridgeToolsListResult> {
+  async inboundToolsList(
+    grant: BridgeGrant,
+    input: BridgeToolsList,
+    signal?: AbortSignal,
+    options?: { readonly includeBrowserTools?: boolean },
+  ): Promise<BridgeToolsListResult> {
     this.checkInbound(grant, input, 'tools');
     if (grant.targetScope.workspaceId !== '*' && input.workspaceId !== undefined && input.workspaceId !== grant.targetScope.workspaceId) denied('bridge_target_scope');
     const effectiveWorkspaceId = grant.targetScope.workspaceId === '*' ? input.workspaceId : grant.targetScope.workspaceId;
-    return listExportedTools(this.core, effectiveWorkspaceId, { signal });
+    return listExportedTools(this.core, effectiveWorkspaceId, {
+      signal,
+      includeBrowserTools: options?.includeBrowserTools === true,
+    });
   }
-  async inboundToolsCall(grant: BridgeGrant, input: BridgeToolsCall, signal: AbortSignal): Promise<BridgeToolsCallResult> {
+  async inboundToolsCall(
+    grant: BridgeGrant,
+    input: BridgeToolsCall,
+    signal: AbortSignal,
+    options?: { readonly includeBrowserTools?: boolean },
+  ): Promise<BridgeToolsCallResult> {
     this.checkInbound(grant, input, 'tools');
     if (grant.targetScope.workspaceId !== '*' && input.workspaceId !== undefined && input.workspaceId !== grant.targetScope.workspaceId) denied('bridge_target_scope');
-    return callExportedTool(this.core, input, grant.targetScope.workspaceId, signal);
+    return callExportedTool(this.core, input, grant.targetScope.workspaceId, signal, {
+      includeBrowserTools: options?.includeBrowserTools === true,
+    });
   }
   private async resolveInboundTarget(rawTarget: { readonly hostId?: string; readonly workspaceId?: string; readonly sessionId: string }): Promise<ThreadRef> {
     const hostId = rawTarget.hostId === undefined || rawTarget.hostId === '' ? this.admission.identity.hostId : rawTarget.hostId;
@@ -1538,15 +1585,22 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
     const descriptor = this.connections.resolveTransport(link.connectionId);
     if (!sameIdentity(descriptor.target, link.grant.target)) denied('bridge_identity_mismatch');
     const controller = new AbortController();
-    const waitMs = operation === 'wait' ? bridgeWaitSchema.parse(body).timeoutMs ?? 30000 : operation === 'tools_call' ? 120000 : 0;
+    const waitMs = operation === 'wait'
+      ? bridgeWaitSchema.parse(body).timeoutMs ?? 30000
+      : operation === 'tools_call'
+        ? resolveToolsCallWaitMs(body)
+        : 0;
     const timeoutMs = operation === 'tools_list' ? REMOTE_TOOLS_LIST_TIMEOUT_MS : Math.max(15000, waitMs + 5000);
     const lease = this.connections.lease(link.connectionId, AbortSignal.any([this.lifetime.signal, controller.signal, parent ?? this.lifetime.signal, AbortSignal.timeout(timeoutMs)]), 'bridge');
     const controllers = this.outgoing.get(link.grant.id) ?? new Set<AbortController>(); controllers.add(controller); this.outgoing.set(link.grant.id, controllers);
     try {
       const { credential } = await this.connections.secrets.read<{ credential: string }>({ connectionId: link.grant.id, purpose: 'bridge' });
+      const capabilities = operation === 'tools_list' || operation === 'tools_call'
+        ? [BRIDGE_CAPABILITY_BROWSER_TOOLS_V1]
+        : undefined;
       const sendOverReverseSocket = async (grantId: string): Promise<T> => {
         if (this.peerBridges === undefined) throw new AdmissionError(503, 'peer_bridge_offline');
-        const reply = await this.peerBridges.forward(grantId, operation, credential, body, lease.signal);
+        const reply = await this.peerBridges.forward(grantId, operation, credential, body, lease.signal, capabilities);
         const envelope = reply.envelope as RemoteEnvelope<T>;
         if (reply.status < 200 || reply.status >= 300 || envelope.code !== 0) {
           throwBridgeEnvelopeError(reply.status >= 200 && reply.status < 300 ? 409 : reply.status, envelope);
@@ -1581,7 +1635,12 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
           {
             method: 'POST',
             signal: lease.signal,
-            headers: { authorization: `Bearer ${credential}`, 'content-type': 'application/json' },
+            headersTimeoutMs: timeoutMs,
+            headers: {
+              authorization: `Bearer ${credential}`,
+              'content-type': 'application/json',
+              ...(capabilities !== undefined ? { [BRIDGE_CAPABILITIES_HEADER]: capabilities.join(',') } : {}),
+            },
             body: serializedBody,
           },
           record.pinnedFingerprint,
@@ -1755,8 +1814,12 @@ export async function registerSpaceThreadBridge(app: FastifyInstance, core: Scop
         : operation === 'read' ? await bridge.inboundRead(grant, bridgeReadSchema.parse(req.body), signal)
         : operation === 'send' ? await bridge.inboundSend(grant, bridgeSendSchema.parse(req.body), signal)
         : operation === 'create' ? await bridge.inboundCreate(grant, bridgeCreateSchema.parse(req.body))
-        : operation === 'tools_list' ? await bridge.inboundToolsList(grant, bridgeToolsListSchema.parse(req.body), signal)
-        : operation === 'tools_call' ? await bridge.inboundToolsCall(grant, bridgeToolsCallSchema.parse(req.body), signal)
+        : operation === 'tools_list' ? await bridge.inboundToolsList(grant, bridgeToolsListSchema.parse(req.body), signal, {
+          includeBrowserTools: hasBridgeCapability(req.headers[BRIDGE_CAPABILITIES_HEADER], BRIDGE_CAPABILITY_BROWSER_TOOLS_V1),
+        })
+        : operation === 'tools_call' ? await bridge.inboundToolsCall(grant, bridgeToolsCallSchema.parse(req.body), signal, {
+          includeBrowserTools: hasBridgeCapability(req.headers[BRIDGE_CAPABILITIES_HEADER], BRIDGE_CAPABILITY_BROWSER_TOOLS_V1),
+        })
         : await bridge.inboundWait(grant, bridgeWaitSchema.parse(req.body), signal);
       signal.throwIfAborted(); return { identity: admission.identity, result };
     } finally { detach(); req.raw.off('aborted', stop); reply.raw.off('close', stop); }

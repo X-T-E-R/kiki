@@ -80,6 +80,7 @@ const computerEnv = vi.fn(async () => ({ platform: 'win32', arch: 'x64' }));
 const computerMcpList = vi.fn(async () => [] as readonly unknown[]);
 
 vi.mock('../../state/connection', () => ({
+  useOptionalConnection: () => null,
   useConnection: () => ({
     client: {
       getCapability,
@@ -2666,6 +2667,54 @@ describe('BrowserControlSection', () => {
       expect(query('[data-browser-verdict="allowed"]')?.textContent).toContain('Allowed browsers: 1');
       expect(allowBox('work-browser')?.checked).toBe(true);
       expect(allowBox('lab-browser')?.checked).toBe(false);
+    });
+  });
+
+  describe('Remote SSH Ego Lite settings', () => {
+    it('renders the SSH host badge on an ego-lite row and edits sshHost in the form', async () => {
+      const egoRow: BrowserConnection & { status: BrowserStatus } = {
+        id: 'ego-mac',
+        type: 'ego-lite',
+        name: 'MacBook Ego',
+        enabled: true,
+        sshHost: 'macbook-air',
+        cliPath: '/Applications/ego lite.app/Contents/MacOS/ego-browser',
+        status: browserStatus({ browser: 'ego-mac', executionHost: 'ssh:macbook-air', ownership: 'external-browser' }),
+      };
+      list.mockResolvedValue({
+        enabled: true,
+        enabledSource: 'default',
+        allowedBrowsers: ['ego-mac'],
+        allowedBrowsersConfigured: true,
+        allowedBrowsersSource: 'home',
+        connections: [egoRow],
+      });
+      upsert.mockImplementation(async (_id, input) => ({
+        connection: { id: 'ego-mac', ...(input as Record<string, unknown>) } as BrowserConnection,
+      }));
+
+      await render();
+      await settleUntil('[data-browser-row="ego-mac"]');
+
+      expect(query('[data-browser-row="ego-mac"] [data-browser-ssh-host="macbook-air"]')?.textContent).toContain('macbook-air');
+
+      const toggleBtn = query<HTMLButtonElement>('[data-browser-row="ego-mac"] button[aria-expanded]');
+      expect(toggleBtn).not.toBeNull();
+      await act(async () => { toggleBtn?.click(); });
+      await settleUntil('[data-browser-ssh-host-input]');
+
+      const sshInput = query<HTMLInputElement>('[data-browser-ssh-host-input]');
+      expect(sshInput?.value).toBe('macbook-air');
+
+      setInput('[data-browser-ssh-host-input]', 'lab-mac');
+      await settle();
+      await save();
+
+      expect(upsert).toHaveBeenCalledWith('ego-mac', expect.objectContaining({
+        type: 'ego-lite',
+        sshHost: 'lab-mac',
+        cliPath: '/Applications/ego lite.app/Contents/MacOS/ego-browser',
+      }));
     });
   });
 });

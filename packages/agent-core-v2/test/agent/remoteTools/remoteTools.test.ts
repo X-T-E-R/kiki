@@ -258,7 +258,7 @@ describe('AgentRemoteToolService & progressive disclosure integration', () => {
     const bridge = ctx.get(IRemoteSpaceToolBridgeService);
     const capability = remoteSpaceToolCapability(bridge);
     const callSpy = vi.fn(async (input: CallRemoteSpaceToolInput) => ({
-      output: `result:${input.remoteName}:${String(input.arguments['q'] ?? '')}`,
+      output: `result:${input.remoteName}:${typeof input.arguments['q'] === 'string' ? input.arguments['q'] : ''}`,
     }));
 
     let activeCatalogs: readonly RemoteBorrowedSpaceCatalog[] = [
@@ -512,7 +512,7 @@ describe('AgentRemoteToolService & progressive disclosure integration', () => {
       expect(fallbackEntry).toBeDefined();
       expect(fallbackEntry!.name).toBe('plugin__remote_space__util_ping');
     } finally {
-      localDisposable.dispose();
+      await localDisposable.dispose();
     }
   });
 
@@ -680,6 +680,79 @@ describe('AgentRemoteToolService & progressive disclosure integration', () => {
       }
     } finally {
       await noStoreCtx.dispose();
+    }
+  });
+
+  it('registers kind=browser tools under browser__remote_<space>__<tool> as deferred builtin tools discoverable via SelectTools with PNG materialization', async () => {
+    const bridge = ctx.get(IRemoteSpaceToolBridgeService);
+    const capability = remoteSpaceToolCapability(bridge);
+    capability[REMOTE_SPACE_TOOL_ROUTER]({
+      listBorrowedTools: async () => [
+        {
+          bridgeId: 'b-ego',
+          connectionId: 'c-ego',
+          spaceLabel: 'MacBook Air',
+          platform: 'darwin',
+          tools: [
+            {
+              remoteName: 'browser__ego_run',
+              kind: 'browser',
+              browserId: 'ego-lite',
+              toolName: 'ego_run',
+              description: 'Run script in remote Ego Lite.',
+              parameters: {
+                type: 'object',
+                properties: { script: { type: 'string' } },
+                required: ['script'],
+                additionalProperties: false,
+              },
+            },
+          ],
+        },
+      ],
+      callBorrowedTool: async () => ({
+        output: [
+          { type: 'text', text: 'remote-ego-title' },
+          { type: 'image_url', imageUrl: { url: 'kimi-file://shot-1', name: 'shot.png', mimeType: 'image/png' } },
+        ],
+        media: [
+          {
+            id: 'shot-1',
+            mimeType: 'image/png',
+            filename: 'shot.png',
+            dataBase64: TINY_PNG_BYTES.toString('base64'),
+          },
+        ],
+      }),
+    });
+    await ctx.get(IAgentRemoteToolService).ready();
+
+    const expectedName = 'browser__remote_macbook_air__ego_run';
+    const info = ctx.get(IAgentToolRegistryService).list().find((entry) => entry.name === expectedName);
+    expect(info).toBeDefined();
+    expect(info!.source).toBe('builtin');
+    expect(info!.disclosure).toBe('deferred');
+    expect(info!.description).toBe('[Remote space: MacBook Air (macOS)] Run script in remote Ego Lite.');
+
+    const tool = ctx.get(IAgentToolRegistryService).resolve(expectedName)!;
+    const execution = await tool.resolveExecution({ script: 'console.log(1)' });
+    if ('isError' in execution && execution.isError) throw new Error('expected runnable execution');
+    const result = await execution.execute({
+      turnId: 1,
+      toolCallId: 'tc-remote-ego',
+      signal: new AbortController().signal,
+    });
+    expect(result.isError).toBeUndefined();
+    expect(Array.isArray(result.output)).toBe(true);
+    if (Array.isArray(result.output)) {
+      const img = result.output.find((part) => part.type === 'image_url');
+      expect(img?.type).toBe('image_url');
+      if (img?.type === 'image_url') {
+        const ref = parseDaemonFileUrl(img.imageUrl.url);
+        expect(ref?.fileId).toMatch(/^f_remote_/);
+        const stored = await ctx.get(ISessionMediaStore).read(ref!.fileId);
+        expect(Buffer.from(stored!.data)).toEqual(TINY_PNG_BYTES);
+      }
     }
   });
 });
