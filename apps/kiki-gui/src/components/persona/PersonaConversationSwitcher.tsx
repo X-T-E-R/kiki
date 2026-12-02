@@ -24,7 +24,9 @@ import { sessionRowState } from '@kiki/session-core/sessions';
 import type { SessionSeenMap } from '@kiki/session-core/settings';
 
 import { useI18n } from '../../i18n';
+import { placeRoutePrefix as resolvePlaceRoutePrefix } from '../../lib/placeRoutes';
 import { sanitizeDisplayTitle } from '../../lib/threadTitles';
+import { useOptionalConnection } from '../../state/connection';
 import { useGuardedNavigate } from '../dirtyGuard';
 import { Icon } from '../icons';
 import { SidebarRowDot, sidebarDotKindFromLife } from '../sidebar/SidebarRowSignal';
@@ -32,7 +34,7 @@ import { AnchoredPopover } from '../overlays';
 import { RelativeTime } from '../RelativeTime';
 import { useSessionContextMenu } from '../sessionContextMenu';
 import { PersonaAvatar, personaAvatarOf, type PersonaAvatarData } from './PersonaAvatar';
-import { personaNewConversationUrl } from './personaNavigation';
+import { personaDailyUrl, personaNewConversationUrl } from './personaNavigation';
 import { dedupeSessionsById } from './personaSessionUtils';
 import type { PersonaDirectoryEntry } from './usePersonaDirectory';
 
@@ -73,6 +75,8 @@ export interface PersonaConversationSwitcherProps {
   readonly seen?: SessionSeenMap;
   /** Room names, when the opener already has them; ids resolve to titles otherwise. */
   readonly roomNames?: ReadonlyMap<string, string>;
+  /** True when the caller's active privacy filter excludes this persona's daily home. */
+  readonly hideDaily?: boolean;
   readonly onClose: () => void;
 }
 
@@ -112,10 +116,12 @@ export function PersonaConversationSwitcher({
   workspaceOptions = [],
   seen = {},
   roomNames,
+  hideDaily = false,
   onClose,
 }: PersonaConversationSwitcherProps) {
   const { t } = useI18n();
   const navigate = useGuardedNavigate();
+  const placePrefix = resolvePlaceRoutePrefix(useOptionalConnection()?.scopeId);
   const [query, setQuery] = useState('');
   const sessionMenu = useSessionContextMenu({ activeSessionId, portal: true });
   // The callers hand over a measured element, not a ref; the popover tier
@@ -140,7 +146,7 @@ export function PersonaConversationSwitcher({
     const dailyLabel = t('persona.dailyTitle');
     const rawHomeTitle = home !== undefined ? sessionTitle(home, untitled).trim() : '';
     const dailyHasDistinctTitle = rawHomeTitle !== '' && rawHomeTitle !== persona.name.trim() && rawHomeTitle !== untitled && rawHomeTitle !== dailyLabel;
-    const list: ItemEntry[] = [{
+    const list: ItemEntry[] = hideDaily ? [] : [{
       id: persona.homeSessionId ?? 'daily-draft',
       kind: 'daily',
       title: dailyHasDistinctTitle ? rawHomeTitle : dailyLabel,
@@ -149,9 +155,9 @@ export function PersonaConversationSwitcher({
       life: home === undefined ? 'idle' : lifeOf(sessionRowState(home, seen)),
       isCurrent: persona.homeSessionId !== undefined && activeSessionId === persona.homeSessionId,
       needsYou: home !== undefined && sessionRowState(home, seen) === 'needs-me',
-      targetUrl: persona.homeSessionId === undefined
-        ? `/p/${encodeURIComponent(persona.id)}/daily`
-        : `/s/${encodeURIComponent(persona.homeSessionId)}`,
+      targetUrl: home === undefined
+        ? personaDailyUrl(persona.id, placePrefix)
+        : `${placePrefix}/s/${encodeURIComponent(home.id)}`,
       session: home,
     }];
 
@@ -174,7 +180,7 @@ export function PersonaConversationSwitcher({
           isCurrent: session.id === activeSessionId,
           needsYou: state === 'needs-me',
           // A room member session is a seat in a room; the room is the address.
-          targetUrl: roomId === undefined ? `/s/${encodeURIComponent(session.id)}` : `/rooms/${encodeURIComponent(roomId)}`,
+          targetUrl: roomId === undefined ? `${placePrefix}/s/${encodeURIComponent(session.id)}` : `${placePrefix}/rooms/${encodeURIComponent(roomId)}`,
           session,
         };
       })
@@ -194,7 +200,7 @@ export function PersonaConversationSwitcher({
       return [...list, ...others.filter(matches)];
     }
     return [...list, ...others];
-  }, [activeSessionId, persona, query, roomNames, seen, sessions, t, workspaceMap]);
+  }, [activeSessionId, hideDaily, persona, placePrefix, query, roomNames, seen, sessions, t, workspaceMap]);
 
   const conversationCount = useMemo(
     () => sessions.filter((session) => !session.archived && session.id !== persona.homeSessionId).length,
@@ -251,7 +257,7 @@ export function PersonaConversationSwitcher({
           data-persona-switcher-settings
           onClick={() => {
             onClose();
-            void navigate(`/personas?persona=${encodeURIComponent(persona.id)}&view=settings`);
+            void navigate(`${placePrefix}/personas?persona=${encodeURIComponent(persona.id)}&view=settings`);
           }}
           className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-ink-faint transition-colors hover:bg-ink/[0.05] hover:text-ink focus-visible:outline-2 focus-visible:outline-selected-ink"
           title={t('persona.settingsTitle')}
@@ -363,7 +369,7 @@ export function PersonaConversationSwitcher({
             onClose();
             // A new topic started from a project conversation stays in that
             // project; the daily pointer is untouched either way.
-            void navigate(personaNewConversationUrl(persona.id, currentWorkspaceId));
+            void navigate(personaNewConversationUrl(persona.id, currentWorkspaceId, placePrefix));
           }}
           className="flex items-center gap-1.5 rounded-md px-2 py-1 text-ink-soft transition-colors hover:bg-ink/[0.05] hover:text-ink focus-visible:outline-2 focus-visible:outline-selected-ink"
         >
@@ -375,7 +381,7 @@ export function PersonaConversationSwitcher({
           data-persona-switcher-all
           onClick={() => {
             onClose();
-            void navigate(`/personas?persona=${encodeURIComponent(persona.id)}&view=conversations`);
+            void navigate(`${placePrefix}/personas?persona=${encodeURIComponent(persona.id)}&view=conversations`);
           }}
           className="flex items-center gap-1 rounded-md px-2 py-1 text-ink-faint transition-colors hover:bg-ink/[0.05] hover:text-ink focus-visible:outline-2 focus-visible:outline-selected-ink"
         >

@@ -123,6 +123,7 @@ async function render(
   initialPath = '/',
   seen: Record<string, number> = {},
   customQueryClient?: QueryClient,
+  scopeOverride?: string,
 ) {
   const container = document.createElement('div');
   document.body.append(container);
@@ -131,9 +132,12 @@ async function render(
   const queryClient = customQueryClient ?? new QueryClient({ defaultOptions: { queries: { retry: false } } });
   queryClient.setQueryData([...PERSONAS_QUERY_KEY, { includeArchived: false }], directory.entries);
   queryClient.setQueryData(BOTS_QUERY_KEY, []);
+  const connectionValue = scopeOverride === undefined
+    ? testConnection
+    : ({ ...testConnection, scopeId: scopeOverride, spaceKey: scopeOverride } as unknown as ConnectionValue);
   await act(async () => {
     root.render(createElement(QueryClientProvider, { client: queryClient },
-      createElement(ConnectionContext.Provider, { value: testConnection },
+      createElement(ConnectionContext.Provider, { value: connectionValue },
         createElement(DirtyGuardContext.Provider, { value: testDirtyGuard },
           createElement(I18nProvider, null,
             createElement(MemoryRouter, { initialEntries: [initialPath] },
@@ -854,5 +858,124 @@ describe('collapsible and count-bounded persona group', () => {
     const waitingKey = encodeConversationRef({ spaceKey: 'local:test', kind: 'session', id: 'topic_waiting' });
     expect(conversationSeenSnapshot()[unreadKey]?.seq).toBe(6);
     expect(conversationSeenSnapshot()[waitingKey]).toBeUndefined();
+  });
+
+  it('navigates to daily instead of no-oping when clicking a persona while viewing its current extra subthread (with or without home)', async () => {
+    directory.entries = [
+      persona({ id: 'research-lead', name: '科研总管', homeSessionId: 'home_sci' }),
+      persona({ id: 'story-muse', name: '灵感搭子', homeSessionId: undefined }),
+    ];
+    const container = await render([
+      hers({ id: 'home_sci', title: '科研主线', updated_at: '2026-11-16T08:00:00Z', last_seq: 3 }, 'research-lead'),
+      hers({ id: 'topic_sci', title: '文献综述', updated_at: '2026-11-18T10:00:00Z', last_seq: 3 }, 'research-lead'),
+      hers({ id: 'topic_muse', title: '脚本草稿', updated_at: '2026-11-18T11:00:00Z', last_seq: 3 }, 'story-muse'),
+    ], 'topic_sci', '/s/topic_sci');
+    await flush();
+
+    // Viewing topic_sci -> clicking persona row switches to daily instead of repeating /s/topic_sci.
+    await act(async () => { container.querySelector<HTMLButtonElement>('[data-persona-primary="research-lead"]')!.click(); });
+    expect(navigate).toHaveBeenCalledWith('/p/research-lead/daily');
+
+    // Viewing topic_muse (no homeSessionId) -> clicking persona row opens daily draft instead of repeating /s/topic_muse.
+    navigate.mockReset();
+    const museContainer = await render([
+      hers({ id: 'topic_muse', title: '脚本草稿', updated_at: '2026-11-18T11:00:00Z', last_seq: 3 }, 'story-muse'),
+    ], 'topic_muse', '/s/topic_muse');
+    await flush();
+    await act(async () => { museContainer.querySelector<HTMLButtonElement>('[data-persona-primary="story-muse"]')!.click(); });
+    expect(navigate).toHaveBeenCalledWith('/p/story-muse/daily');
+  });
+
+  it('excludes known archived homes from thread counts and enforces the privacy filter on clicks, row menu, and switcher', async () => {
+    directory.entries = [
+      persona({ id: 'archived-home-role', name: '旧日常角色', homeSessionId: 'archived_home_id' }),
+      persona({ id: 'private-home-role', name: '私密日常角色', homeSessionId: 'private_home_id' }),
+    ];
+    const archivedHome = hers({ id: 'archived_home_id', title: '已归档日常', archived: true, updated_at: '2026-11-10T10:00:00Z', last_seq: 2 }, 'archived-home-role');
+    const activeExtra = hers({ id: 'active_topic_1', title: '活跃话题', updated_at: '2026-11-18T10:00:00Z', last_seq: 2 }, 'archived-home-role');
+    const privateHome = hers({ id: 'private_home_id', title: '私密日常', private: true, updated_at: '2026-11-19T10:00:00Z', last_seq: 3 }, 'private-home-role');
+    const publicTopic = hers({ id: 'public_topic_1', title: '公开话题', updated_at: '2026-11-18T10:00:00Z', last_seq: 2 }, 'private-home-role');
+    listPersonaSessionHeads.mockResolvedValue({
+      'archived-home-role': { total: 1, items: [activeExtra] },
+      'private-home-role': { total: 1, items: [publicTopic] },
+    });
+    const container = await render([archivedHome, activeExtra, privateHome, publicTopic], 'public_topic_1', '/s/public_topic_1');
+    await flush();
+
+    // Known archived home is excluded from switcher count and clicking opens the active extra.
+    expect(container.querySelector('[data-persona-switcher-toggle="archived-home-role"]')).toBeNull();
+    await act(async () => { container.querySelector<HTMLButtonElement>('[data-persona-primary="archived-home-role"]')!.click(); });
+    expect(navigate).toHaveBeenCalledWith('/s/active_topic_1');
+
+    // Privacy filter ('hide') excludes private_home_id on click (even when public_topic_1 is current) and in the row menu.
+    navigate.mockReset();
+    await act(async () => { container.querySelector<HTMLButtonElement>('[data-persona-primary="private-home-role"]')!.click(); });
+    expect(navigate).toHaveBeenCalledWith('/s/public_topic_1');
+
+    await act(async () => { container.querySelector<HTMLButtonElement>('[data-persona-menu-toggle="private-home-role"]')!.click(); });
+    const rowMenu = document.body.querySelector('[data-persona-row-menu]')!;
+    expect(rowMenu.querySelector('[data-menu-item="daily"]')).toBeNull();
+  });
+
+  it('keeps remote computer and local child-space persona clicks, daily drafts, + button, and row menu inside the active place prefix', async () => {
+    directory.entries = [
+      persona({ id: 'rp-empty', name: '零会话角色', homeSessionId: undefined }),
+      persona({ id: 'active-role', name: '科研总管', homeSessionId: 'home_remote' }),
+    ];
+    const remoteHome = hers({ id: 'home_remote', title: '远端日常', updated_at: '2026-11-18T10:00:00Z', last_seq: 2 }, 'active-role');
+    const container = await render([remoteHome], 'home_remote', '/p/conn-1/p/rp-empty/daily', {}, undefined, 'remote:conn-1');
+    await flush();
+
+    // Clicking a zero-thread persona in a remote place opens its scoped daily draft, never the /personas settings page.
+    await act(async () => { container.querySelector<HTMLButtonElement>('[data-persona-primary="rp-empty"]')!.click(); });
+    expect(navigate).toHaveBeenCalledWith('/p/conn-1/p/rp-empty/daily');
+
+    // Inline + button preserves the remote prefix.
+    navigate.mockReset();
+    await act(async () => { container.querySelector<HTMLButtonElement>('[data-persona-new-thread="active-role"]')!.click(); });
+    expect(navigate).toHaveBeenCalledWith('/p/conn-1/new?persona=active-role&workspace=ws_a');
+
+    // Row menu actions (new-topic, daily, memory) preserve the remote prefix.
+    navigate.mockReset();
+    await act(async () => { container.querySelector<HTMLButtonElement>('[data-persona-menu-toggle="active-role"]')!.click(); });
+    await act(async () => { document.body.querySelector<HTMLButtonElement>('[data-persona-row-menu] [data-menu-item="daily"]')!.click(); });
+    expect(navigate).toHaveBeenCalledWith('/p/conn-1/p/active-role/daily');
+
+    navigate.mockReset();
+    await act(async () => { container.querySelector<HTMLButtonElement>('[data-persona-menu-toggle="active-role"]')!.click(); });
+    await act(async () => { document.body.querySelector<HTMLButtonElement>('[data-persona-row-menu] [data-menu-item="memory"]')!.click(); });
+    expect(navigate).toHaveBeenCalledWith('/p/conn-1/memory?persona=active-role');
+
+    // Local child space (/h/child-1) behaves identically.
+    navigate.mockReset();
+    const childContainer = await render([], undefined, '/h/child-1/new', {}, undefined, 'local:child-1');
+    await flush();
+    await act(async () => { childContainer.querySelector<HTMLButtonElement>('[data-persona-primary="rp-empty"]')!.click(); });
+    expect(navigate).toHaveBeenCalledWith('/h/child-1/p/rp-empty/daily');
+  });
+
+  it('stretches the primary row button across full height/left edge and limits draggable to the primary button only', async () => {
+    directory.entries = [persona({ id: 'xiao-you', name: '小柚', homeSessionId: 'home_1' })];
+    const container = await render([
+      hers({ id: 'home_1', updated_at: '2026-11-18T08:00:00Z', last_seq: 2 }),
+      hers({ id: 'topic_1', title: '话题一', updated_at: '2026-11-18T09:00:00Z', last_seq: 2 }),
+    ], 'topic_1', '/s/topic_1');
+    const row = container.querySelector<HTMLLIElement>('[data-sidebar-persona-row="xiao-you"]')!;
+    const primary = container.querySelector<HTMLButtonElement>('[data-persona-primary="xiao-you"]')!;
+    expect(primary.className).toContain('self-stretch');
+    expect(primary.className).toContain('min-h-8');
+    expect(primary.className).toContain('pl-2');
+
+    // Only the primary persona button is draggable; action buttons and subthreads have no draggable ancestor.
+    expect(row.draggable).toBe(false);
+    expect(primary.draggable).toBe(true);
+    const newBtn = container.querySelector<HTMLButtonElement>('[data-persona-new-thread="xiao-you"]')!;
+    const menuBtn = container.querySelector<HTMLButtonElement>('[data-persona-menu-toggle="xiao-you"]')!;
+    const switcherBtn = container.querySelector<HTMLButtonElement>('[data-persona-switcher-toggle="xiao-you"]')!;
+    const subBtn = container.querySelector<HTMLButtonElement>('[data-persona-subthread="topic_1"]')!;
+    expect(newBtn.closest('[draggable="true"]')).toBeNull();
+    expect(menuBtn.closest('[draggable="true"]')).toBeNull();
+    expect(switcherBtn.closest('[draggable="true"]')).toBeNull();
+    expect(subBtn.closest('[draggable="true"]')).toBeNull();
   });
 });

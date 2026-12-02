@@ -28,17 +28,23 @@ const GENERIC_PERSONA_HOME_TITLES = new Set(['日常', 'Daily']);
  * True only for an untouched, auto-created persona home draft that has zero
  * real conversation activity and no user-visible title beyond empty / default.
  * Cold `SidebarRow` projections set `message_count: 0` while preserving
- * `last_seq`, `title`, and `busy`, so any row with `last_seq > 0`, `busy`,
- * non-empty `last_prompt`, or a real title is treated as non-blank.
+ * `last_seq`, `last_prompt`, `last_turn_reason`, `title`, and live activity
+ * flags, so any row with conversation activity or a real title stays visible.
  */
 export function isBlankPersonaHomeDraft(
   session: Session,
   persona?: Pick<PersonaSummary, 'id' | 'name'>,
 ): boolean {
-  if (session.busy === true) return false;
+  if (session.busy === true || session.main_turn_active === true) return false;
+  if (session.pending_interaction !== undefined && session.pending_interaction !== 'none') return false;
+  if (session.execution_phase !== undefined) return false;
   if ((session.message_count ?? 0) > 0) return false;
   if ((session.last_seq ?? 0) > 0) return false;
   if ((session.last_prompt ?? '').trim() !== '') return false;
+  if (session.last_turn_reason !== undefined) return false;
+  if (typeof session.metadata?.['created_by_session_id'] === 'string' && session.metadata['created_by_session_id'] !== '') {
+    return false;
+  }
   const title = (session.title ?? '').trim();
   if (title === '') return true;
   if (GENERIC_PERSONA_HOME_TITLES.has(title)) return true;

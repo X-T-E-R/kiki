@@ -1772,6 +1772,14 @@ function NormalApp() {
                 element={<NewSessionPage onToggleSidebar={() => { setSidebarOpen((value) => !value); }} />}
               />
               <Route
+                path="p/:personaId/daily"
+                element={
+                  <SpaceViewState>
+                    <PersonaDailyRoute onToggleSidebar={() => { setSidebarOpen((value) => !value); }} />
+                  </SpaceViewState>
+                }
+              />
+              <Route
                 path="s/:id/*"
                 element={
                   <SpaceViewState>
@@ -1871,6 +1879,14 @@ function NormalApp() {
               <Route
                 path="new"
                 element={<NewSessionPage onToggleSidebar={() => { setSidebarOpen((value) => !value); }} />}
+              />
+              <Route
+                path="p/:personaId/daily"
+                element={
+                  <SpaceViewState>
+                    <PersonaDailyRoute onToggleSidebar={() => { setSidebarOpen((value) => !value); }} />
+                  </SpaceViewState>
+                }
               />
               <Route
                 path="s/:id/*"

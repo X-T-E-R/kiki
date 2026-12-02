@@ -9,7 +9,9 @@ import { I18nProvider } from '../../i18n';
 import type { PersonaSummary } from '@kiki/protocol';
 import { PersonaDailyRoute } from './PersonaDailyRoute';
 import { useNewSessionDraft } from '../NewSessionDraft';
-import { personaDailyDraftKey, personaDailySettingsKey, personaNewConversationUrl, resolvePersonaDailyRoute } from './personaNavigation';
+import { isConversationPathname, parsePlaceRoute, placeHrefForSpaceKey, stripPlacePrefix } from '../../lib/placeRoutes';
+import { isSpaceViewRoute } from '../../lib/spaceViewState';
+import { personaDailyDraftKey, personaDailySettingsKey, personaDailyUrl, personaNewConversationUrl, resolvePersonaDailyRoute } from './personaNavigation';
 
 const { scope, client, navigate, route, draftPage } = vi.hoisted(() => ({
   scope: { id: 'local', label: null as string | null },
@@ -120,6 +122,29 @@ describe('persona navigation contract', () => {
   it('opens the unchanged old Bot home for A and a separate daily draft for B', () => {
     expect(resolvePersonaDailyRoute({ personaId: 'a', directory, isLoading: false, isError: false })).toEqual({ kind: 'home', personaId: 'a', sessionId: 'old-bot-home', href: '/s/old-bot-home' });
     expect(resolvePersonaDailyRoute({ personaId: 'b', directory, isLoading: false, isError: false })).toEqual({ kind: 'draft', personaId: 'b' });
+    expect(resolvePersonaDailyRoute({ personaId: 'a', directory, isLoading: false, isError: false, placePrefix: '/p/conn-1' })).toEqual({ kind: 'home', personaId: 'a', sessionId: 'old-bot-home', href: '/p/conn-1/s/old-bot-home' });
+    expect(resolvePersonaDailyRoute({ personaId: 'a', directory, isLoading: false, isError: false, placePrefix: '/h/child-1' })).toEqual({ kind: 'home', personaId: 'a', sessionId: 'old-bot-home', href: '/h/child-1/s/old-bot-home' });
+    expect(personaDailyUrl('a')).toBe('/p/a/daily');
+    expect(personaDailyUrl('a', '/p/conn-1')).toBe('/p/conn-1/p/a/daily');
+    expect(personaDailyUrl('a', '/h/child-1')).toBe('/h/child-1/p/a/daily');
+  });
+
+  it('recognizes root, paired-remote, and child-home persona daily routes consistently across placeRoutes and spaceViewState', () => {
+    expect(parsePlaceRoute('/p/research-lead/daily')).toBeUndefined();
+    expect(stripPlacePrefix('/p/research-lead/daily')).toBe('/p/research-lead/daily');
+    expect(isConversationPathname('/p/research-lead/daily')).toBe(true);
+    expect(isSpaceViewRoute('/p/research-lead/daily')).toBe(true);
+
+    expect(parsePlaceRoute('/p/conn-1/p/research-lead/daily')).toMatchObject({ kind: 'remote', connectionId: 'conn-1', prefix: '/p/conn-1' });
+    expect(stripPlacePrefix('/p/conn-1/p/research-lead/daily')).toBe('/p/research-lead/daily');
+    expect(isConversationPathname('/p/conn-1/p/research-lead/daily')).toBe(true);
+    expect(isSpaceViewRoute('/p/conn-1/p/research-lead/daily')).toBe(true);
+    expect(placeHrefForSpaceKey('remote:conn-1', '/p/research-lead/daily')).toBe('/p/conn-1/p/research-lead/daily');
+
+    expect(parsePlaceRoute('/h/child-1/p/research-lead/daily')).toMatchObject({ kind: 'local-home', homeId: 'child-1', prefix: '/h/child-1' });
+    expect(stripPlacePrefix('/h/child-1/p/research-lead/daily')).toBe('/p/research-lead/daily');
+    expect(isConversationPathname('/h/child-1/p/research-lead/daily')).toBe(true);
+    expect(isSpaceViewRoute('/h/child-1/p/research-lead/daily')).toBe(true);
   });
 
   it('keeps text and target settings keyed independently by persona and connection without migrating ambiguous remote drafts', () => {
@@ -141,11 +166,17 @@ describe('persona navigation contract', () => {
 
 
 describe('daily route rendering boundary', () => {
-  async function mountRoute() {
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  async function mountRoute(sharedClient?: QueryClient) {
+    const queryClient = sharedClient ?? new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const container = document.createElement('div'); document.body.append(container);
     const root = createRoot(container); mounted.push({ root, container, queryClient });
-    await act(async () => { root.render(createElement(QueryClientProvider, { client: queryClient }, createElement(I18nProvider, null, createElement(PersonaDailyRoute)))); });
+    const render = async () => {
+      await act(async () => {
+        root.render(createElement(QueryClientProvider, { client: queryClient }, createElement(I18nProvider, null, createElement(PersonaDailyRoute))));
+      });
+    };
+    await render();
+    return { queryClient, render, unmount: async () => { await act(async () => { root.unmount(); }); container.remove(); } };
   }
 
   it.each(['loading', 'error', 'missing'] as const)('does not publish a daily draft while the directory is %s', async (status) => {
@@ -156,6 +187,71 @@ describe('daily route rendering boundary', () => {
   it('opens old home rather than rendering another draft and uses replace navigation', async () => {
     route.data = [{ id: 'a', name: 'A', revision: 'revision-1', archived: false, homeSessionId: 'old-bot-home' }];
     await mountRoute(); expect(draftPage).not.toHaveBeenCalled(); expect(navigate).toHaveBeenCalledWith('/s/old-bot-home', { replace: true });
+  });
+
+  it('re-verifies home per visit on the same QueryClient, seeds SpaceViewState target cache with a visitId, and never unmounts an active draft mid-send', async () => {
+    const getSession = vi.fn();
+    (client as Record<string, unknown>)['getSession'] = getSession;
+    const sharedQueryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    try {
+      // 1. Active home on a remote place verifies, seeds SpaceViewState cache, and redirects with a one-shot visitId.
+      scope.id = 'remote:conn-1';
+      route.data = [{ id: 'a', name: 'A', revision: 'revision-1', archived: false, homeSessionId: 'home-1' }];
+      getSession.mockResolvedValueOnce({ id: 'home-1', archived: false });
+      const firstVisit = await mountRoute(sharedQueryClient);
+      for (let i = 0; i < 6; i += 1) await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+      expect(draftPage).not.toHaveBeenCalled();
+      expect(sharedQueryClient.getQueryData(['space-view-target', 'remote:conn-1', 'session', 'home-1'])).toBe(true);
+      expect(navigate).toHaveBeenCalledWith('/p/conn-1/s/home-1', {
+        replace: true,
+        state: {
+          kikiNav: {
+            visitId: expect.stringMatching(/^daily:home-1:\d+$/),
+            verifiedSession: { id: 'home-1', scopeId: 'remote:conn-1' },
+          },
+        },
+      });
+      await firstVisit.unmount();
+
+      // 2. Archive that same home and reopen Daily on the SAME QueryClient: cached active result must NOT trigger a stale redirect.
+      draftPage.mockReset();
+      navigate.mockReset();
+      getSession.mockResolvedValueOnce({ id: 'home-1', archived: true });
+      const secondVisit = await mountRoute(sharedQueryClient);
+      for (let i = 0; i < 6; i += 1) await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+      expect(draftPage).toHaveBeenCalledWith(expect.objectContaining({ dailyPersonaId: 'a' }));
+      expect(navigate).not.toHaveBeenCalled();
+      await secondVisit.unmount();
+
+      // 3. Deleted home on the same QueryClient falls back to draft.
+      draftPage.mockReset();
+      navigate.mockReset();
+      getSession.mockRejectedValueOnce(new Error('Session not found'));
+      const thirdVisit = await mountRoute(sharedQueryClient);
+      for (let i = 0; i < 6; i += 1) await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+      expect(draftPage).toHaveBeenCalledWith(expect.objectContaining({ dailyPersonaId: 'a' }));
+      expect(navigate).not.toHaveBeenCalled();
+      await thirdVisit.unmount();
+
+      // 4. Draft visit: a mid-send directory refresh setting homeSessionId must NOT unmount NewSessionPage or auto-redirect.
+      draftPage.mockReset();
+      navigate.mockReset();
+      getSession.mockClear();
+      route.data = [{ id: 'a', name: 'A', revision: 'revision-1', archived: false, homeSessionId: undefined }];
+      const draftVisit = await mountRoute(sharedQueryClient);
+      expect(draftPage).toHaveBeenCalledWith(expect.objectContaining({ dailyPersonaId: 'a' }));
+      expect(navigate).not.toHaveBeenCalled();
+
+      route.data = [{ id: 'a', name: 'A', revision: 'revision-2', archived: false, homeSessionId: 'newly-claimed-home' }];
+      await draftVisit.render();
+      for (let i = 0; i < 6; i += 1) await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+      expect(getSession).not.toHaveBeenCalled();
+      expect(navigate).not.toHaveBeenCalled();
+      expect(draftPage).toHaveBeenLastCalledWith(expect.objectContaining({ dailyPersonaId: 'a' }));
+    } finally {
+      delete (client as Record<string, unknown>)['getSession'];
+      sharedQueryClient.clear();
+    }
   });
 });
 

@@ -23,6 +23,7 @@ import { errorText } from '@kiki/session-core/i18n';
 
 import { useI18n } from '../../i18n';
 import { invalidatePersonaSessionLists } from '../../lib/personaFreshness';
+import { placeRoutePrefix as resolvePlaceRoutePrefix } from '../../lib/placeRoutes';
 import { pushToast, pushUndoToast } from '../../lib/toasts';
 import { ROOM_ITEMS_QUERY_KEY } from '../../lib/useConversationList';
 import { useConnection } from '../../state/connection';
@@ -59,7 +60,8 @@ export function PersonaConversationsSection({
   const { t, locale } = useI18n();
   const navigate = useGuardedNavigate();
   const queryClient = useQueryClient();
-  const { client } = useConnection();
+  const { client, scopeId } = useConnection();
+  const placePrefix = resolvePlaceRoutePrefix(scopeId);
   const sessionMenu = useSessionContextMenu({ portal: true });
 
   const [workspaceFilter, setWorkspaceFilter] = useState('');
@@ -136,7 +138,7 @@ export function PersonaConversationsSection({
     const matched = needle === ''
       ? items
       : items.filter((session) => (session.title ?? session.last_prompt ?? '').toLocaleLowerCase().includes(needle));
-    return matched.sort((a, b) => {
+    return matched.toSorted((a, b) => {
       // The daily conversation stays the first thing you see; the rest is
       // recency, which is also how the sidebar orders them.
       if (a.id === persona.homeSessionId) return -1;
@@ -225,7 +227,7 @@ export function PersonaConversationsSection({
           type="button"
           data-persona-new-conversation
           onClick={() => {
-            void navigate(personaNewConversationUrl(persona.id, workspaceFilter === '' ? undefined : workspaceFilter));
+            void navigate(personaNewConversationUrl(persona.id, workspaceFilter === '' ? undefined : workspaceFilter, placePrefix));
           }}
           className="flex h-8 shrink-0 items-center gap-1.5 rounded-md px-3 text-[12px] leading-4 font-normal text-ink transition-colors hover:bg-ink/[0.05] focus-visible:outline-2 focus-visible:outline-selected-ink pointer-coarse:min-h-11"
         >
@@ -305,7 +307,7 @@ export function PersonaConversationsSection({
                 : [];
               sessionMenu.openSessionMenu(session, x, y, {
                 title,
-                copyLinkHref: roomId === undefined ? `/s/${encodeURIComponent(session.id)}` : `/rooms/${encodeURIComponent(roomId)}`,
+                copyLinkHref: roomId === undefined ? `${placePrefix}/s/${encodeURIComponent(session.id)}` : `${placePrefix}/rooms/${encodeURIComponent(roomId)}`,
                 extraTopEntries,
               });
             };
@@ -323,7 +325,7 @@ export function PersonaConversationsSection({
                 <button
                   type="button"
                   data-persona-conversation-row={session.id}
-                  onClick={() => { void navigate(roomId === undefined ? `/s/${encodeURIComponent(session.id)}` : `/rooms/${encodeURIComponent(roomId)}`); }}
+                  onClick={() => { void navigate(roomId === undefined ? `${placePrefix}/s/${encodeURIComponent(session.id)}` : `${placePrefix}/rooms/${encodeURIComponent(roomId)}`); }}
                   className="flex min-w-0 items-start gap-2.5 rounded-md py-0.5 text-left focus-visible:outline-2 focus-visible:outline-selected-ink"
                 >
                   <span className="flex h-[19px] w-[7px] shrink-0 items-center">

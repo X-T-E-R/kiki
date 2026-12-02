@@ -20,10 +20,12 @@ export function isSpaceViewRoute(route: unknown): route is string {
       /^\/work$/.test(url.pathname) ||
       /^\/settings(?:\/[^/]+)?$/.test(url.pathname) ||
       /^\/s\/[^/]+(?:\/.*)?$/.test(url.pathname) ||
+      /^\/p\/[^/]+\/daily$/.test(url.pathname) ||
       /^\/(?:rooms|r)\/[^/]+$/.test(url.pathname) ||
       /^\/(?:p|h)\/[^/]+\/(?:new|usage|activity|cron|memory|personas|capabilities|archived)$/.test(url.pathname) ||
       /^\/(?:p|h)\/[^/]+\/settings(?:\/[^/]+)?$/.test(url.pathname) ||
       /^\/(?:p|h)\/[^/]+\/s\/[^/]+(?:\/.*)?$/.test(url.pathname) ||
+      /^\/(?:p|h)\/[^/]+\/p\/[^/]+\/daily$/.test(url.pathname) ||
       /^\/(?:p|h)\/[^/]+\/(?:rooms|r)\/[^/]+$/.test(url.pathname);
   } catch {
     return false;

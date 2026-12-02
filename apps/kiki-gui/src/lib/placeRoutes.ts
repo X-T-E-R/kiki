@@ -13,7 +13,7 @@
 import { MAIN_SPACE_ID, currentSpaceId } from './spaces';
 
 const PLACE_SURFACE_LOOKAHEAD =
-  '(?=\\/(?:new|s|rooms|r|activity|usage|capabilities|cron|memory|personas|archived|settings)(?:\\/|$))';
+  '(?=\\/(?:new|s|rooms|r|activity|usage|capabilities|cron|memory|personas|archived|settings|p\\/[^/]+\\/daily)(?:\\/|$))';
 
 const REMOTE_PLACE_PREFIX_RE = new RegExp(`^\\/p\\/([^/]+)${PLACE_SURFACE_LOOKAHEAD}`);
 const LOCAL_HOME_PLACE_PREFIX_RE = new RegExp(`^\\/h\\/([^/]+)${PLACE_SURFACE_LOOKAHEAD}`);
@@ -134,11 +134,11 @@ export function stripPlacePrefix(pathname: string): string {
   return pathname;
 }
 
-/** True only for real conversation routes (`/new`, `/s/...` excluding `/tasks`?, wait: `/s/...` subroutes included per contract, `/rooms/...`, `/r/...`, `/p/:personaId/daily`). */
+/** True only for real conversation routes (`/new`, `/s/...`, `/rooms/...`, `/r/...`, `/p/:personaId/daily`, including `/p/:connectionId/...` and `/h/:homeId/...` prefixes). */
 export function isConversationPathname(pathname: string): boolean {
-  if (/^\/p\/[^/]+\/daily$/.test(pathname)) return true;
   const clean = stripPlacePrefix(pathname);
   return (
+    /^\/p\/[^/]+\/daily$/.test(clean) ||
     clean === '/new' ||
     /^\/s\/[^/]+(?:\/.*)?$/.test(clean) ||
     /^\/(?:rooms|r)\/[^/]+$/.test(clean)
@@ -185,10 +185,10 @@ export function placeHrefForSpaceKey(spaceKey: string, localHref: string): strin
   return `/h/${encodeURIComponent(rawHome)}${normalizedHref}`;
 }
 
-const WORKSPACE_SCOPED_ROUTES: readonly string[] = ['/cron', '/memory'];
+const WORKSPACE_SCOPED_ROUTES: ReadonlySet<string> = new Set(['/cron', '/memory']);
 
 /** Workspace-scoped pages open pre-filtered to the active session's workspace; the page's own switcher widens to all workspaces. */
 export function scopedRoute(route: string, workspaceId: string | undefined): string {
-  if (workspaceId === undefined || !WORKSPACE_SCOPED_ROUTES.includes(route)) return route;
+  if (workspaceId === undefined || !WORKSPACE_SCOPED_ROUTES.has(route)) return route;
   return `${route}?workspace=${encodeURIComponent(workspaceId)}`;
 }

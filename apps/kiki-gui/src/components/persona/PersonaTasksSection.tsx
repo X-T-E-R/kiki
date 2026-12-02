@@ -26,6 +26,7 @@ import { cronScheduleLabel } from '@kiki/session-core/util';
 
 import { useI18n } from '../../i18n';
 import type { CronTask } from '../../lib/client';
+import { placeRoutePrefix as resolvePlaceRoutePrefix } from '../../lib/placeRoutes';
 import { pushToast } from '../../lib/toasts';
 import { ROOMS_QUERY_KEY } from '../../lib/botRooms';
 import { useConnection } from '../../state/connection';
@@ -36,6 +37,7 @@ import { useGuardedNavigate } from '../dirtyGuard';
 import { useNow } from '../RelativeTime';
 import { CreateRoomDialog } from '../room/CreateRoomDialog';
 import { useSavedTick } from '../settings/useSavedTick';
+import { personaDailyUrl } from './personaNavigation';
 
 /** Pages of conversations read for attribution; 100 per page. */
 const SESSION_PAGE_SIZE = 100;
@@ -82,7 +84,8 @@ function usePersonaConversations(personaId: string, enabled: boolean) {
 
 export function PersonaTasksSection({ persona }: PersonaTasksSectionProps) {
   const { t, locale } = useI18n();
-  const { client } = useConnection();
+  const { client, scopeId } = useConnection();
+  const placePrefix = resolvePlaceRoutePrefix(scopeId);
   const navigate = useGuardedNavigate();
   const queryClient = useQueryClient();
 
@@ -127,7 +130,7 @@ export function PersonaTasksSection({ persona }: PersonaTasksSectionProps) {
       }
     }
     // Paused tasks sit together at the end, like the scheduled-tasks page.
-    return rows.sort((a, b) => Number(a.task.paused) - Number(b.task.paused));
+    return rows.toSorted((a, b) => Number(a.task.paused) - Number(b.task.paused));
   }, [tasksQuery.data, byId]);
 
   const rooms = useMemo(
@@ -157,7 +160,7 @@ export function PersonaTasksSection({ persona }: PersonaTasksSectionProps) {
     ? `${pauseResume.variables?.task.id}:${pauseResume.variables?.task.session_id ?? ''}`
     : undefined;
 
-  const openDaily = () => { void navigate(`/p/${encodeURIComponent(persona.id)}/daily`); };
+  const openDaily = () => { void navigate(personaDailyUrl(persona.id, placePrefix)); };
 
   return (
     <div data-persona-tasks className="space-y-8">

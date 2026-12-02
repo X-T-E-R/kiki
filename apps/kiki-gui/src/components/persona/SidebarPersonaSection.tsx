@@ -26,7 +26,7 @@ import {
 
 import { useI18n } from '../../i18n';
 import { BOTS_QUERY_KEY } from '../../lib/botRooms';
-import { placeRoutePrefix as resolvePlaceRoutePrefix } from '../../lib/placeRoutes';
+import { placeRoutePrefix as resolvePlaceRoutePrefix, stripPlacePrefix } from '../../lib/placeRoutes';
 import { useLayoutPreferences } from '../../lib/layoutHooks';
 import { invalidatePersonaSessionLists } from '../../lib/personaFreshness';
 import { pushToast } from '../../lib/toasts';
@@ -40,7 +40,7 @@ import { sanitizeDisplayTitle } from '../../lib/threadTitles';
 import { CreateRoomDialog } from '../room/CreateRoomDialog';
 import { PersonaAvatar, personaAvatarOf } from './PersonaAvatar';
 import { PersonaConversationSwitcher } from './PersonaConversationSwitcher';
-import { personaNewConversationUrl } from './personaNavigation';
+import { personaDailyUrl, personaNewConversationUrl } from './personaNavigation';
 import {
   orderPersonasByMode,
   PersonaSortPopover,
@@ -99,11 +99,12 @@ const HOVER_ICON_BUTTON =
   'flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-ink-faint transition-colors hover:bg-ink/[0.07] hover:text-ink focus-visible:outline-2 focus-visible:outline-selected-ink pointer-coarse:h-11 pointer-coarse:w-11';
 
 function activeRoutePersonaId(pathname: string, search: string): string | undefined {
-  const dailyMatch = /^\/p\/([^/]+)\/daily(?:\/|$)/.exec(pathname);
+  const cleanPathname = stripPlacePrefix(pathname);
+  const dailyMatch = /^\/p\/([^/]+)\/daily(?:\/|$)/.exec(cleanPathname);
   if (dailyMatch?.[1] !== undefined) {
     try { return decodeURIComponent(dailyMatch[1]); } catch { return dailyMatch[1]; }
   }
-  if (pathname === '/personas' || pathname === '/new') {
+  if (cleanPathname === '/personas' || cleanPathname === '/new') {
     const param = new URLSearchParams(search).get('persona')?.trim();
     if (param !== undefined && param !== '') return param;
   }
@@ -286,6 +287,7 @@ export function SidebarPersonaSection({
       readonly life: PersonaDirectoryEntry['life'];
       readonly latestActivityAt: number;
       readonly primaryTargetUrl: string;
+      readonly homeFilteredOut: boolean;
     }>();
     if (nonHiddenPersonas.length === 0) return map;
     const untitled = t('sidebar.untitled');
@@ -309,12 +311,7 @@ export function SidebarPersonaSection({
       });
       const baseUnreadCount = hasFilteredOutOwned ? allowedUnreadSeed.length : persona.unreadCount;
       const directoryUnreadIds = new Set(allowedUnreadSeed);
-      const dailyUrl =
-        placeRoutePrefix !== ''
-          ? (persona.homeSessionId !== undefined
-              ? `${placeRoutePrefix}/s/${encodeURIComponent(persona.homeSessionId)}`
-              : `${personasBasePath}?persona=${encodeURIComponent(persona.id)}`)
-          : `/p/${encodeURIComponent(persona.id)}/daily`;
+      const dailyUrl = personaDailyUrl(persona.id, placeRoutePrefix);
       let dailyThread: InlinePersonaThread | undefined;
       const extraThreads: InlinePersonaThread[] = [];
       const computedUnreadIds: string[] = [...allowedUnreadSeed];
@@ -403,8 +400,14 @@ export function SidebarPersonaSection({
       const knownHome = persona.homeSessionId === undefined
         ? undefined
         : rawSessionsById.get(persona.homeSessionId) ?? headBucket?.items.find((item) => item.id === persona.homeSessionId);
+      const homeFilteredOut = persona.homeSessionId !== undefined && (
+        knownHome !== undefined
+          ? !knownHome.archived && !sessionMatchesPrivateFilter(knownHome, privateFilter)
+          : privateFilter === 'only'
+      );
       const homeAllowed = persona.homeSessionId !== undefined
-        && (knownHome !== undefined ? !knownHome.archived && sessionMatchesPrivateFilter(knownHome, privateFilter) : privateFilter !== 'only');
+        && !homeFilteredOut
+        && (knownHome === undefined || !knownHome.archived);
       const hasHomeSlot = homeAllowed ? 1 : 0;
 
       if (dailyThread === undefined && homeAllowed && persona.homeSessionId !== undefined) {
@@ -432,12 +435,20 @@ export function SidebarPersonaSection({
 
       const primaryTargetUrl = (() => {
         const topExtra = extraThreads[0];
+        if (homeFilteredOut) {
+          if (topExtra !== undefined) return topExtra.targetUrl;
+          return personaNewConversationUrl(persona.id, currentWorkspaceId, placeRoutePrefix);
+        }
         if (topExtra === undefined) return dailyUrl;
-        if (!homeAllowed) return topExtra.targetUrl;
+        if (!homeAllowed) {
+          if (topExtra.isCurrent) return dailyUrl;
+          return topExtra.targetUrl;
+        }
         if (knownHome !== undefined) {
           const homeState = sessionRowState(knownHome, seen);
           if (homeState === 'needs-me' && !topExtra.needsYou) return dailyUrl;
-          if (topExtra.needsYou || topExtra.life === 'working' || topExtra.isCurrent) return topExtra.targetUrl;
+          if (topExtra.isCurrent) return dailyUrl;
+          if (topExtra.needsYou || topExtra.life === 'working') return topExtra.targetUrl;
           if (knownHome.id === activeSessionId || homeState === 'running') return dailyUrl;
           const homeTs = Date.parse(knownHome.updated_at ?? '');
           const extraTs = Date.parse(topExtra.updatedAt ?? '');
@@ -446,7 +457,7 @@ export function SidebarPersonaSection({
           }
           return topExtra.targetUrl;
         }
-        if (persona.homeSessionId === activeSessionId) return dailyUrl;
+        if (persona.homeSessionId === activeSessionId || topExtra.isCurrent) return dailyUrl;
         return topExtra.targetUrl;
       })();
 
@@ -499,10 +510,11 @@ export function SidebarPersonaSection({
         life,
         latestActivityAt,
         primaryTargetUrl,
+        homeFilteredOut,
       });
     }
     return map;
-  }, [activeSessionId, filteredSessions, globalSessionIds, headsQuery.data, nonHiddenPersonas, personasBasePath, placeRoutePrefix, privateFilter, rawSessionsById, roomNames, seen, serverSessionsByPersona, sessions, t]);
+  }, [activeSessionId, currentWorkspaceId, filteredSessions, globalSessionIds, headsQuery.data, nonHiddenPersonas, placeRoutePrefix, privateFilter, rawSessionsById, roomNames, seen, serverSessionsByPersona, sessions, t]);
 
   const visiblePersonas = useMemo(
     () => orderSidebarPersonas(directory, savedOrder, { sortBy: personaSortBy, activePersonaId, statsById: personaThreadStats }),
@@ -603,7 +615,7 @@ export function SidebarPersonaSection({
       : [];
     sessionMenu.openSessionMenu(session, x, y, {
       title: thread.fullTitle,
-      copyLinkHref: thread.kind === 'room' ? thread.targetUrl : `/s/${encodeURIComponent(session.id)}`,
+      copyLinkHref: thread.kind === 'room' ? thread.targetUrl : `${placeRoutePrefix}/s/${encodeURIComponent(session.id)}`,
       extraTopEntries,
     });
   };
@@ -655,13 +667,13 @@ export function SidebarPersonaSection({
         {
           key: 'new-topic',
           label: t('persona.newTopic'),
-          run: () => { void navigate(personaNewConversationUrl(rowMenu.persona.id, currentWorkspaceId)); },
+          run: () => { void navigate(personaNewConversationUrl(rowMenu.persona.id, currentWorkspaceId, placeRoutePrefix)); },
         },
-        ...(rowMenu.persona.homeSessionId !== undefined
+        ...(rowMenu.persona.homeSessionId !== undefined && !(rowMenuStats?.homeFilteredOut ?? false)
           ? [{
               key: 'daily',
               label: t('sidebar.persona.dailyConversation'),
-              run: () => { void navigate(`/p/${encodeURIComponent(rowMenu.persona.id)}/daily`); },
+              run: () => { void navigate(personaDailyUrl(rowMenu.persona.id, placeRoutePrefix)); },
             }]
           : []),
         {
@@ -672,7 +684,7 @@ export function SidebarPersonaSection({
         {
           key: 'memory',
           label: t('persona.menu.memory'),
-          run: () => { void navigate(`/memory?persona=${encodeURIComponent(rowMenu.persona.id)}`); },
+          run: () => { void navigate(`${placeRoutePrefix}/memory?persona=${encodeURIComponent(rowMenu.persona.id)}`); },
         },
         ...(!rowMenu.persona.archived && !rowMenu.persona.hidden
           ? [{
@@ -827,7 +839,7 @@ export function SidebarPersonaSection({
                 const hasMultiThreads = totalConversations >= 2;
                 const unreadCount = stats?.unreadCount ?? persona.unreadCount;
                 const effectiveLife = stats?.life ?? persona.life;
-                const primaryTargetUrl = stats?.primaryTargetUrl ?? `/p/${encodeURIComponent(persona.id)}/daily`;
+                const primaryTargetUrl = stats?.primaryTargetUrl ?? personaDailyUrl(persona.id, placeRoutePrefix);
 
                 const activeSubthread = extraThreads.find((item) => item.isCurrent);
                 const inlineSubthreadActive = activeSubthread !== undefined;
@@ -870,7 +882,6 @@ export function SidebarPersonaSection({
                 return (
                   <li
                     key={persona.id}
-                    draggable
                     className={`group relative transition-opacity ${isDragging ? 'opacity-55' : ''}`}
                     data-sidebar-persona-row={persona.id}
                     data-persona-dragging={isDragging || undefined}
@@ -950,12 +961,13 @@ export function SidebarPersonaSection({
                     ) : null}
 
                     <div
-                      className={`row-interactive flex min-h-8 items-center gap-1 pr-1 pl-2 pointer-coarse:min-h-11 ${
+                      className={`group/persona-row row-interactive relative flex min-h-8 items-center gap-1 pr-1 pointer-coarse:min-h-11 ${
                         isSelectedPersona && !inlineSubthreadActive ? 'bg-ink/[0.04]' : ''
                       }`}
                     >
                       <button
                         type="button"
+                        draggable
                         data-persona-primary={persona.id}
                         aria-current={atDaily ? 'page' : undefined}
                         aria-label={t('persona.openDaily', { name: persona.name })}
@@ -963,7 +975,7 @@ export function SidebarPersonaSection({
                         onClick={() => {
                           void navigate(primaryTargetUrl);
                         }}
-                        className="flex h-full min-w-0 flex-1 items-center gap-2 text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink"
+                        className="flex min-h-8 min-w-0 flex-1 items-center gap-2 self-stretch py-1 pl-2 text-left pointer-coarse:min-h-11 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink"
                       >
                         <SidebarRowDot signal={hasSignal} kind={sidebarDotKindFromLife(effectiveLife) ?? 'unread'} />
                         <PersonaAvatar persona={personaAvatarOf(persona)} size={20} decorative />
@@ -978,11 +990,11 @@ export function SidebarPersonaSection({
                       </button>
 
                       <div className="flex shrink-0 items-center gap-0.5">
-                        <span className={`flex items-center gap-0.5 transition-opacity duration-[var(--kiki-motion-quick)] ${
+                        <span className={`flex items-center gap-0.5 transition-opacity duration-[var(--kiki-motion-quick)] [@media(hover:hover)_and_(pointer:fine)]:absolute [@media(hover:hover)_and_(pointer:fine)]:top-1/2 [@media(hover:hover)_and_(pointer:fine)]:-translate-y-1/2 [@media(hover:hover)_and_(pointer:fine)]:rounded-md [@media(hover:hover)_and_(pointer:fine)]:bg-sidebar/95 [@media(hover:hover)_and_(pointer:fine)]:pl-1 ${
                           menuOpenForRow
-                            ? 'w-auto overflow-visible opacity-100'
-                            : 'w-auto overflow-visible opacity-100 [@media(hover:hover)_and_(pointer:fine)]:w-0 [@media(hover:hover)_and_(pointer:fine)]:overflow-hidden [@media(hover:hover)_and_(pointer:fine)]:opacity-0 [@media(hover:hover)_and_(pointer:fine)]:group-hover:w-auto [@media(hover:hover)_and_(pointer:fine)]:group-hover:overflow-visible [@media(hover:hover)_and_(pointer:fine)]:group-hover:opacity-100 [@media(hover:hover)_and_(pointer:fine)]:group-focus-within:w-auto [@media(hover:hover)_and_(pointer:fine)]:group-focus-within:overflow-visible [@media(hover:hover)_and_(pointer:fine)]:group-focus-within:opacity-100'
-                        }`}>
+                            ? 'pointer-events-auto opacity-100'
+                            : 'opacity-100 [@media(hover:hover)_and_(pointer:fine)]:pointer-events-none [@media(hover:hover)_and_(pointer:fine)]:opacity-0 [@media(hover:hover)_and_(pointer:fine)]:group-hover/persona-row:pointer-events-auto [@media(hover:hover)_and_(pointer:fine)]:group-hover/persona-row:opacity-100 [@media(hover:hover)_and_(pointer:fine)]:group-focus-within/persona-row:pointer-events-auto [@media(hover:hover)_and_(pointer:fine)]:group-focus-within/persona-row:opacity-100'
+                        } ${hasMultiThreads ? '[@media(hover:hover)_and_(pointer:fine)]:right-8' : '[@media(hover:hover)_and_(pointer:fine)]:right-1'}`}>
                           <button
                             type="button"
                             data-persona-new-thread={persona.id}
@@ -990,7 +1002,7 @@ export function SidebarPersonaSection({
                             title={t('persona.newTopic')}
                             onClick={(event) => {
                               event.stopPropagation();
-                              void navigate(personaNewConversationUrl(persona.id, currentWorkspaceId));
+                              void navigate(personaNewConversationUrl(persona.id, currentWorkspaceId, placeRoutePrefix));
                             }}
                             className={HOVER_ICON_BUTTON}
                           >
@@ -1058,7 +1070,7 @@ export function SidebarPersonaSection({
                                 openSubthreadMenu(persona, thread, event.clientX, event.clientY);
                               }}
                             >
-                              <div className={`row-interactive flex min-h-8 w-full items-center gap-1 pr-1 pl-2 pointer-coarse:min-h-11 ${thread.isCurrent ? 'bg-ink/[0.04]' : ''}`}>
+                              <div className={`row-interactive flex min-h-8 w-full items-center gap-1 pr-1 pointer-coarse:min-h-11 ${thread.isCurrent ? 'bg-ink/[0.04]' : ''}`}>
                                 <button
                                   type="button"
                                   data-persona-subthread={thread.id}
@@ -1066,7 +1078,7 @@ export function SidebarPersonaSection({
                                   aria-current={thread.isCurrent ? 'page' : undefined}
                                   title={thread.fullTitle}
                                   onClick={() => { void navigate(thread.targetUrl); }}
-                                  className="flex h-full min-w-0 flex-1 items-center gap-2 text-left text-[13px] leading-5 font-normal focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink"
+                                  className="flex min-h-8 min-w-0 flex-1 items-center gap-2 self-stretch py-1 pl-2 text-left text-[13px] leading-5 font-normal pointer-coarse:min-h-11 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink"
                                 >
                                   <SidebarRowDot signal={subSignal} kind={sidebarDotKindFromLife(thread.life, { needsYou: thread.needsYou })} />
                                   {thread.kind === 'room' ? (
@@ -1178,6 +1190,7 @@ export function SidebarPersonaSection({
           workspaceOptions={workspaceOptions}
           seen={seen}
           roomNames={roomNames}
+          hideDaily={personaThreadStats.get(switcherState.persona.id)?.homeFilteredOut}
           onClose={() => { setSwitcherState(null); }}
         />
       ) : null}

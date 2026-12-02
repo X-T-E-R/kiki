@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { emptySessionUsage, type Session } from '@kiki/protocol';
+import { emptySessionUsage, type Session, type SidebarRow } from '@kiki/protocol';
+import { sidebarRowToSession } from '@kiki/session-core/sessions';
 import {
   canSetPersonaHome,
   isBotOrRoomSession,
@@ -74,12 +75,55 @@ describe('persona session attribution', () => {
   });
 
   it('hides only room members and blank untouched persona home drafts while keeping active persona homes visible in Sessions', () => {
-    const blankHome = session({ id: 'home-alpha', title: '', message_count: 0, last_seq: 0, metadata: { cwd: '/fixture/alpha', bot_persona_id: 'alpha', persona_home_managed: true } });
-    const blankNamedHome = session({ id: 'home-secret', title: 'Secret', message_count: 0, last_seq: 0, metadata: { cwd: '/fixture/secret', bot_persona_id: 'secret', persona_home_managed: true } });
+    const blankHome = session({ id: 'home-alpha', title: '', created_at: '2026-10-01T00:00:00Z', updated_at: '2026-10-01T00:00:00Z', message_count: 0, last_seq: 0, metadata: { cwd: '/fixture/alpha', bot_persona_id: 'alpha', persona_home_managed: true } });
+    const blankMetadataUpdatedHome = session({
+      id: 'home-secret',
+      title: 'Secret',
+      created_at: '2026-10-01T00:00:00.000Z',
+      updated_at: '2026-10-01T00:00:00.050Z',
+      own_updated_at: '2026-10-01T00:00:00.050Z',
+      message_count: 0,
+      last_seq: 0,
+      metadata: { cwd: '/fixture/secret', bot_persona_id: 'secret', persona_home_managed: true },
+    });
     const activeNamedHome = session({ id: 'home-alpha', title: '微信消息梳理与待办分派', message_count: 0, last_seq: 0, metadata: { cwd: '/fixture/alpha', bot_persona_id: 'alpha', persona_home_managed: true } });
     const coldActiveHome = session({ id: 'home-alpha', title: 'Alpha', message_count: 0, last_seq: 4, metadata: { cwd: '/fixture/alpha', bot_persona_id: 'alpha', persona_home_managed: true } });
+    const coldPrunedJournalCompletedHome = session({
+      id: 'home-secret',
+      title: 'Secret',
+      created_at: '2026-10-01T00:00:00Z',
+      updated_at: '2026-10-02T05:00:00Z',
+      message_count: 0,
+      last_seq: 0,
+      last_turn_reason: 'completed',
+      metadata: { cwd: '/fixture/secret', bot_persona_id: 'secret', persona_home_managed: true },
+    });
+    const coldSidebarRowWithPrompt: SidebarRow = {
+      id: 'home-secret',
+      workspace_id: 'ws-1',
+      title: 'Secret',
+      last_prompt: '总结今天实验数据',
+      created_at: '2026-10-01T00:00:00Z',
+      updated_at: '2026-10-02T05:00:00Z',
+      own_updated_at: '2026-10-02T05:00:00Z',
+      busy: false,
+      persona_id: 'secret',
+      bot_persona_id: 'secret',
+      last_seq: 0,
+    };
+    const projectedColdPromptHome = sidebarRowToSession(coldSidebarRowWithPrompt);
+    const threadCreatedHome = session({
+      id: 'home-alpha',
+      title: '',
+      created_at: '2026-10-01T00:00:00Z',
+      updated_at: '2026-10-01T00:00:00Z',
+      message_count: 0,
+      last_seq: 0,
+      metadata: { cwd: '/fixture/alpha', created_by_session_id: 'parent-session' },
+      agent_config: { model: '', persona: { id: 'alpha', name: 'Alpha' } },
+    });
     const replacedHome = session({ id: 'old-alpha', title: '', metadata: { cwd: '/fixture/alpha', bot_persona_id: 'alpha' } });
-    const brandNewPersonaHome = session({ id: 'home-fast', title: '', metadata: { cwd: '/fixture/fast', bot_persona_id: 'fast-helper', persona_home_managed: true } });
+    const brandNewPersonaHome = session({ id: 'home-fast', title: '', created_at: '2026-10-01T00:00:00Z', updated_at: '2026-10-01T00:00:00Z', metadata: { cwd: '/fixture/fast', bot_persona_id: 'fast-helper', persona_home_managed: true } });
     const roomMember = session({ id: 'room-1', metadata: { cwd: '/fixture/room', room_persona_id: 'alpha', room_member_of: 'room-alpha' } });
 
     // Before personasQuery resolves (directory === undefined): only room members hide; persona threads remain visible.
@@ -93,9 +137,12 @@ describe('persona session attribution', () => {
       { id: 'secret', name: 'Secret', homeSessionId: 'home-secret' },
     ];
     expect(shouldHideFromSessionGroups(blankHome, directory)).toBe(true);
-    expect(shouldHideFromSessionGroups(blankNamedHome, directory)).toBe(true);
+    expect(shouldHideFromSessionGroups(blankMetadataUpdatedHome, directory)).toBe(true);
     expect(shouldHideFromSessionGroups(activeNamedHome, directory)).toBe(false);
     expect(shouldHideFromSessionGroups(coldActiveHome, directory)).toBe(false);
+    expect(shouldHideFromSessionGroups(coldPrunedJournalCompletedHome, directory)).toBe(false);
+    expect(shouldHideFromSessionGroups(projectedColdPromptHome, directory)).toBe(false);
+    expect(shouldHideFromSessionGroups(threadCreatedHome, directory)).toBe(false);
     expect(shouldHideFromSessionGroups(replacedHome, directory)).toBe(false);
     expect(shouldHideFromSessionGroups(brandNewPersonaHome, directory)).toBe(false);
     expect(shouldHideFromSessionGroups({ ...blankHome, archived: true }, directory)).toBe(false);

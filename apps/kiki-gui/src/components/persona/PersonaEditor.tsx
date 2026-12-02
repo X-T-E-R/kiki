@@ -32,6 +32,7 @@ import { resolveCatalogModel, sortThinkingEffortsForDisplay } from '@kiki/sessio
 import { useHost } from '../../host';
 import { useI18n } from '../../i18n';
 import { ApiError, PERSONA_ALREADY_EXISTS, PERSONA_REVISION_CONFLICT } from '../../lib/client';
+import { placeRoutePrefix as resolvePlaceRoutePrefix } from '../../lib/placeRoutes';
 import { pushToast, pushUndoToast } from '../../lib/toasts';
 import { floatingSurfaceZIndex, registerOverlay } from '../../lib/uiBusy';
 import { useConnection } from '../../state/connection';
@@ -51,6 +52,7 @@ import { INPUT, PRIMARY_BUTTON } from '../ui';
 import type { AvatarCropResult } from './AvatarCropDialog';
 import { personaAvatarOf, personaAvatarQueryKey } from './PersonaAvatar';
 import { PersonaAvatarControl } from './PersonaAvatarControl';
+import { personaDailyUrl } from './personaNavigation';
 import { PersonaTasksSection } from './PersonaTasksSection';
 import { PersonaVisibilitySection } from './PersonaVisibilitySection';
 import {
@@ -175,7 +177,8 @@ function PersonaForm({
   readonly onClosed: () => void;
 }) {
   const { t, locale } = useI18n();
-  const { client } = useConnection();
+  const { client, scopeId } = useConnection();
+  const placePrefix = resolvePlaceRoutePrefix(scopeId);
   const queryClient = useQueryClient();
   const navigate = useGuardedNavigate();
   const formId = useId();
@@ -333,7 +336,7 @@ function PersonaForm({
     || (snapshot !== undefined && listedPersonas?.find((item) => item.id === snapshot.definition.id)?.archived === true);
   const startChat = () => {
     if (snapshot === undefined || archived) return;
-    void navigate(`/p/${encodeURIComponent(snapshot.definition.id)}/daily`);
+    void navigate(personaDailyUrl(snapshot.definition.id, placePrefix));
   };
 
   const identity = personaAvatarOf({
@@ -375,7 +378,7 @@ function PersonaForm({
               {draft.name.trim() === '' ? t('persona.newTitle') : draft.name}
             </h2>
             <p className="mt-0.5 truncate text-[13px] text-ink-soft">
-              {[draft.title.trim(), draft.job.trim()].filter((part) => part !== '').join(' · ') || '\u00a0'}
+              {[draft.title.trim(), draft.job.trim()].filter((part) => part !== '').join(' · ') || '\u00A0'}
             </p>
             {snapshot !== undefined ? (
               <div data-persona-masthead-meta className="mt-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[12px] text-ink-faint">
@@ -391,7 +394,7 @@ function PersonaForm({
                 <button
                   type="button"
                   data-persona-masthead-memory
-                  onClick={() => { void navigate(`/memory?persona=${encodeURIComponent(snapshot.definition.id)}`); }}
+                  onClick={() => { void navigate(`${placePrefix}/memory?persona=${encodeURIComponent(snapshot.definition.id)}`); }}
                   className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-ink-soft underline-offset-2 transition-colors hover:text-ink hover:underline focus-visible:outline-2 focus-visible:outline-selected-ink"
                 >
                   <span aria-hidden className="text-ink-faint/60">·</span>
@@ -570,7 +573,7 @@ function PersonaForm({
             <button
               type="button"
               data-persona-memory-open
-              onClick={() => { void navigate(`/memory?persona=${encodeURIComponent(snapshot.definition.id)}`); }}
+              onClick={() => { void navigate(`${placePrefix}/memory?persona=${encodeURIComponent(snapshot.definition.id)}`); }}
               className="ml-auto inline-flex items-center gap-1 text-[12px] font-normal text-ink-soft underline-offset-2 transition-colors hover:text-ink hover:underline focus-visible:outline-2 focus-visible:outline-selected-ink"
             >
               {t('persona.memoryOpen')}

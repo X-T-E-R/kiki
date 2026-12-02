@@ -85,6 +85,7 @@ async function render(overrides: {
       workspaceOptions: workspaces,
       seen: {},
       roomNames: overrides.roomNames,
+      hideDaily: overrides.hideDaily,
       onClose,
     }))));
   });
@@ -255,5 +256,25 @@ describe('the honest tests', () => {
     });
     expect(rendered.container.textContent).not.toContain('没有匹配的对话');
     expect(rendered.container.querySelector('[data-conversation-item="home_lin"]')?.textContent).toContain('每日复盘');
+  });
+
+  it('routes the daily item through /p/:id/daily when the home session is absent from active sessions', async () => {
+    const rendered = await render({
+      persona: persona({ homeSessionId: 'stale_home' }),
+      sessions: [session({ id: 'topic_1', title: '活跃支线' })],
+    });
+    await act(async () => { menuItems(rendered.container)[0]?.click(); });
+    expect(navigate).toHaveBeenCalledWith('/p/xiao-you/daily');
+  });
+
+  it('omits the daily item when hideDaily is set by an active privacy filter', async () => {
+    const filtered = await render({
+      persona: persona({ homeSessionId: 'private_home' }),
+      sessions: [session({ id: 'topic_1', title: '公开支线' })],
+      hideDaily: true,
+    });
+    const items = menuItems(filtered.container);
+    expect(items).toHaveLength(1);
+    expect(items[0]?.dataset['conversationItem']).toBe('topic_1');
   });
 });
