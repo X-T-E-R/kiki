@@ -592,6 +592,7 @@ export const transcriptZh = {
   'transcript.fold.thoughts.one': '{count} 次思考',
   'transcript.fold.thoughts.other': '{count} 次思考',
   'transcript.fold.worked': '已处理',
+  'transcript.fold.workedBeforeSteer': '插话前已处理',
   'transcript.fork': '复刻',
   'transcript.forkTitle': '从此消息复刻出新会话',
   'transcript.historyPartial': '早期记录未核对',

@@ -127,9 +127,9 @@ function settled(status: string): boolean {
 }
 
 /**
- * Subagents dispatched together while some still run: "Dispatched 4
- * subagents · 2/4 done", each agent on its own compact line beneath. Once
- * they all settle the group dissolves into the surrounding fold.
+ * Subagents dispatched together in a turn: "Dispatched 4 subagents · 2/4 done",
+ * each agent on its own compact line beneath. Stays grouped as a calm,
+ * collapsible milestone even after every member settles.
  */
 export function SubagentGroupRow({
   group,
@@ -144,10 +144,13 @@ export function SubagentGroupRow({
 }) {
   const { t, tp, locale } = useI18n();
   const batchLimit = getSubagentScaleConfig().inlineBatchPreviewLimit;
+  const [open, setOpen] = useState(true);
   const [visibleLimit, setVisibleLimit] = useState(batchLimit);
+  useFindReveal(group.id, open, setOpen);
   const total = group.members.length;
-  const { done, groupIcon, orderedMembers } = useMemo(() => {
+  const { done, failed, groupIcon, orderedMembers } = useMemo(() => {
     let doneCount = 0;
+    let failedCount = 0;
     let sharedIcon: ReturnType<typeof resolveProfileIcon> | undefined;
     let mixedIcon = false;
     const liveOrFailed: SubagentBlock[] = [];
@@ -155,7 +158,12 @@ export function SubagentGroupRow({
     for (const member of group.members) {
       const status = liveStatus(member, forest, childBlocks);
       const isSettled = settled(status);
+      const latestCard = childBlocks?.get(member.subagentId);
+      const isLatestRun = latestCard === undefined || latestCard.id === member.id;
+      const error = isLatestRun ? (forest?.byId[member.subagentId]?.error ?? member.error) : member.error;
+      const isFailed = isSettled && (status === 'failed' || status === 'lost' || (error !== undefined && error !== ''));
       if (isSettled) doneCount += 1;
+      if (isFailed) failedCount += 1;
       if (!mixedIcon) {
         const icon = resolveProfileIcon({
           profile: member.label ?? member.name,
@@ -167,55 +175,74 @@ export function SubagentGroupRow({
         else if (sharedIcon !== icon) mixedIcon = true;
       }
       if (total > batchLimit) {
-        if (!isSettled || status === 'failed') liveOrFailed.push(member);
+        if (!isSettled || isFailed) liveOrFailed.push(member);
         else settledRest.push(member);
       }
     }
     return {
       done: doneCount,
+      failed: failedCount,
       groupIcon: !mixedIcon && sharedIcon !== undefined ? sharedIcon : 'agent' as const,
       orderedMembers: total > batchLimit ? [...liveOrFailed, ...settledRest] : group.members,
     };
   }, [group.members, forest, childBlocks, total, batchLimit]);
   const shownMembers = total > visibleLimit ? orderedMembers.slice(0, visibleLimit) : orderedMembers;
   const remaining = total - shownMembers.length;
+  const allSettled = done === total;
   return (
     <ActivityRow
-      attrs={{ 'data-subagent-group': total, 'data-subagent-group-done': done }}
+      attrs={{
+        'data-subagent-group': total,
+        'data-subagent-group-done': done,
+        'data-subagent-group-settled': allSettled || undefined,
+      }}
       glyph={<Icon name={groupIcon} />}
       label={tp('transcript.agents.dispatched', total)}
-      detail={<span className="text-ink-faint tabular-nums">{t('transcript.agents.progress', { done, total })}</span>}
+      detail={
+        <span className="text-ink-faint tabular-nums">
+          {t('transcript.agents.progress', { done, total })}
+          {allSettled && failed > 0 ? (
+            <span data-subagent-group-failed className="text-danger"> · {t('transcript.fold.failed', { count: failed })}</span>
+          ) : null}
+        </span>
+      }
+      expanded={open}
+      onToggle={() => { setOpen((value) => !value); }}
       // The live mark sits in the members' 28px disclosure column, so it
-      // lines up with their chevrons instead of floating left of them.
+      // lines up with their chevrons instead of floating left of them. When
+      // settled, omit the empty aside so the group's own chevron aligns flush
+      // with the right-edge member chevrons.
       aside={
-        <span data-subagent-group-status className="flex h-7 w-7 shrink-0 items-center justify-center">
-          {done < total ? (
+        allSettled ? undefined : (
+          <span data-subagent-group-status className="flex h-7 w-7 shrink-0 items-center justify-center">
             <OutcomeMark
               state="running"
               labels={{ running: t('transcript.runningAria'), failed: t('transcript.failedAria'), stopped: t('transcript.stoppedAria'), done: t('transcript.doneAria') }}
             />
-          ) : null}
-        </span>
+          </span>
+        )
       }
     >
-      <div className="ml-[8.5px] flex flex-col gap-0.5 border-l border-hairline pl-[17.5px]">
-        {shownMembers.map((member) => (
-          <div key={member.id} data-block-id={member.id} data-subagent-group-member>
-            {renderMember(member)}
-          </div>
-        ))}
-        {remaining > 0 ? (
-          <div data-subagent-group-more className="flex items-center gap-2 py-1 pl-1 text-[12px] leading-4 text-ink-faint">
-            <button
-              type="button"
-              onClick={() => { setVisibleLimit((limit) => limit + batchLimit); }}
-              className="cursor-pointer rounded px-1.5 py-0.5 text-ink-soft transition-colors hover:bg-ink/[0.04] hover:text-ink"
-            >
-              {locale === 'zh' ? `显示更多（剩余 ${remaining} 项）` : `Show more (${remaining} remaining)`}
-            </button>
-          </div>
-        ) : null}
-      </div>
+      {open ? (
+        <div className="ml-[8.5px] flex flex-col gap-0.5 border-l border-hairline pl-[17.5px]">
+          {shownMembers.map((member) => (
+            <div key={member.id} data-block-id={member.id} data-subagent-group-member>
+              {renderMember(member)}
+            </div>
+          ))}
+          {remaining > 0 ? (
+            <div data-subagent-group-more className="flex items-center gap-2 py-1 pl-1 text-[12px] leading-4 text-ink-faint">
+              <button
+                type="button"
+                onClick={() => { setVisibleLimit((limit) => limit + batchLimit); }}
+                className="cursor-pointer rounded px-1.5 py-0.5 text-ink-soft transition-colors hover:bg-ink/[0.04] hover:text-ink"
+              >
+                {locale === 'zh' ? `显示更多（剩余 ${remaining} 项）` : `Show more (${remaining} remaining)`}
+              </button>
+            </div>
+          ) : null}
+        </div>
+      ) : undefined}
     </ActivityRow>
   );
 }

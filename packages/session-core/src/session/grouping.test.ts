@@ -294,7 +294,7 @@ describe('folding the live turn, subagents, images and ends (FOLDING.md)', () =>
     expect(nodes[2]).toBe(blocks[4]);
   });
 
-  it('folds memory reads, searches and writes with ordinary process, counts failures, and keeps live and user rows out', () => {
+  it('folds memory reads and searches with ordinary process, keeps MemoryWrite standalone, and folds pre-steer work before a same-turn user message', () => {
     const memoryRead = inTurn(tool('MemoryRead'), 't1');
     const memorySearch = inTurn(tool('MemorySearch', 'error', { args: { query: 'notes' } }), 't1');
     const openQuestion: QuestionBlock = {
@@ -318,25 +318,26 @@ describe('folding the live turn, subagents, images and ends (FOLDING.md)', () =>
     const user = inTurn(text('user'), 't1');
     const running = inTurn(tool('MemoryRead', 'running'), 't1');
     const nodes = foldHistory([memoryRead, memorySearch, openQuestion, memoryWrite, ordinary, user, running], 't9');
-    expect(nodes.map((node) => node.kind)).toEqual(['history-fold', 'question', 'history-fold', 'user', 'tool']);
-    expect(nodes[0]).toMatchObject({ steps: 2, failed: 1, members: [memoryRead, memorySearch] });
+    expect(nodes.map((node) => node.kind)).toEqual(['history-fold', 'question', 'tool', 'history-fold', 'user', 'tool']);
+    expect(nodes[0]).toMatchObject({ steps: 2, failed: 1, members: [memoryRead, memorySearch], reason: 'steer' });
     expect(nodes[1]).toBe(openQuestion);
-    expect(nodes[2]).toMatchObject({ steps: 2, failed: 0, members: [memoryWrite, ordinary] });
-    expect(nodes[3]).toBe(user);
-    expect(nodes[4]).toBe(running);
+    expect(nodes[2]).toBe(memoryWrite);
+    expect(nodes[3]).toMatchObject({ steps: 1, failed: 0, members: [ordinary], reason: 'steer' });
+    expect(nodes[4]).toBe(user);
+    expect(nodes[5]).toBe(running);
   });
 
-  it('folds ordinary memory into the same process run and leaves a running memory row out', () => {
+  it('keeps MemoryWrite standalone while folding surrounding process and leaving running memory reads out', () => {
     const memory = inTurn(tool('MemoryWrite'), 't1');
     const thought = inTurn(thinking(), 't1');
     const command = inTurn(shell(), 't1');
     const running = inTurn(tool('MemoryRead', 'running'), 't1');
     const nodes = foldHistory([memory, thought, command, running], 't9');
-    expect(nodes.map((node) => node.kind)).toEqual(['history-fold', 'tool']);
-    const fold = nodes[0] as HistoryFold;
-    expect(fold.members).toEqual([memory, thought, command]);
-    expect(fold.members[0]).toBe(memory);
-    expect(nodes[1]).toBe(running);
+    expect(nodes.map((node) => node.kind)).toEqual(['tool', 'history-fold', 'tool']);
+    expect(nodes[0]).toBe(memory);
+    const fold = nodes[1] as HistoryFold;
+    expect(fold.members).toEqual([thought, command]);
+    expect(nodes[2]).toBe(running);
   });
 
   it('keeps a completed shell foldable on its own and with the process beside it', () => {
@@ -370,11 +371,12 @@ describe('folding the live turn, subagents, images and ends (FOLDING.md)', () =>
     expect(nodes.map((node) => node.kind)).toEqual(['thinking', 'tool', 'shell', 'tool']);
   });
 
-  it('folds settled subagents into the line, counting them, and keeps a live set as a group', () => {
+  it('keeps settled and live consecutive subagents grouped as SubagentGroup instead of swallowing them into HistoryFold', () => {
     const settled = [inTurn(read('/w/a'), 't1'), agent('a1', 'completed', 't1'), agent('a2', 'failed', 't1'), inTurn(shell(), 't1'), inTurn(text('assistant'), 't1')];
     const folded = foldHistory(settled, 't9');
-    expect(folded.map((node) => node.kind)).toEqual(['history-fold', 'assistant']);
-    expect(folded[0]).toMatchObject({ steps: 2, agents: 2, failed: 1 });
+    expect(folded.map((node) => node.kind)).toEqual(['tool', 'subagent-group', 'history-fold', 'assistant']);
+    expect((folded[1] as SubagentGroup).members.map((member) => member.subagentId)).toEqual(['a1', 'a2']);
+    expect(folded[2]).toMatchObject({ steps: 1, agents: 0 });
     const live = [inTurn(read('/w/a'), 't2'), inTurn(shell(), 't2'), agent('b1', 'completed'), agent('b2', 'running'), inTurn(thinking(), 't2')];
     const nodes = foldHistory(live, 't2');
     expect(nodes.map((node) => node.kind)).toEqual(['history-fold', 'subagent-group', 'thinking']);
@@ -649,7 +651,7 @@ describe('folding the live turn, subagents, images and ends (FOLDING.md)', () =>
     expect(secondFold?.kind === 'history-fold' ? secondFold.failed : 0).toBe(1);
   });
 
-  it('fuses live forest status so completed, idle, and lost subagents dissolve SubagentGroup and fold into HistoryFold without polluting older runs', () => {
+  it('keeps settled parallel subagent batches grouped as SubagentGroup and single settled subagents standalone across turns', () => {
     const batch: SubagentBlock[] = [
       { ...agent('agent-carbon', 'completed', 't1'), id: 'subagent-carbon', name: 'dsh_microkernel_eval_carbon' },
       { ...agent('agent-opus', 'running', 't1'), id: 'subagent-opus', name: 'dsh_microkernel_eval_opus', error: 'AGY terminal status ERROR' },
@@ -660,6 +662,7 @@ describe('folding the live turn, subagents, images and ends (FOLDING.md)', () =>
     const blocks: Block[] = [
       inTurn(text('user'), 't1'),
       inTurn(read('/w/spec.ts'), 't1'),
+      inTurn(tool('Edit', 'done'), 't1'),
       ...batch,
       inTurn(text('assistant'), 't1'),
       inTurn(text('user'), 't2'),
@@ -677,14 +680,14 @@ describe('folding the live turn, subagents, images and ends (FOLDING.md)', () =>
       { agentId: 'agent-rev', parentAgentId: 'main', status: 'lost', toolCallCount: 1 },
     ]);
     const withForest = foldHistory(blocks, 't2', { forest });
-    expect(withForest.some((node) => node.kind === 'subagent-group')).toBe(false);
-    expect(withForest.map((node) => node.kind)).toEqual(['user', 'history-fold', 'assistant', 'user', 'assistant']);
-    const fold = withForest[1] as HistoryFold;
-    expect(fold).toMatchObject({ turnId: 't1', agents: 5, steps: 1, failed: 2 });
+    expect(withForest.map((node) => node.kind)).toEqual(['user', 'history-fold', 'subagent-group', 'assistant', 'user', 'assistant']);
+    expect((withForest[1] as HistoryFold)).toMatchObject({ turnId: 't1', steps: 2, agents: 0 });
+    expect((withForest[2] as SubagentGroup).members).toHaveLength(5);
 
     const resumedBlocks: Block[] = [
       inTurn(text('user'), 't1'),
       inTurn(read('/w/old.ts'), 't1'),
+      inTurn(tool('Bash', 'done'), 't1'),
       { ...agent('agent-reuse', 'completed', 't1'), id: 'subagent-reuse-1', taskId: 'run-1' },
       inTurn(text('assistant'), 't1'),
       inTurn(text('user'), 't2'),
@@ -695,8 +698,9 @@ describe('folding the live turn, subagents, images and ends (FOLDING.md)', () =>
       { agentId: 'agent-reuse', parentAgentId: 'main', status: 'running', toolCallCount: 2 },
     ]);
     const resumedNodes = foldHistory(resumedBlocks, 't2', { forest: resumedForest });
-    expect(resumedNodes.map((node) => node.kind)).toEqual(['user', 'history-fold', 'assistant', 'user', 'subagent']);
-    expect((resumedNodes[1] as HistoryFold).agents).toBe(1);
+    expect(resumedNodes.map((node) => node.kind)).toEqual(['user', 'history-fold', 'subagent', 'assistant', 'user', 'subagent']);
+    expect((resumedNodes[1] as HistoryFold).agents).toBe(0);
+    expect(resumedNodes[2]).toMatchObject({ kind: 'subagent', id: 'subagent-reuse-1' });
   });
 
   it('keeps a live subagent active and unfolded when forest transiently reports unstarted idle or unknown', () => {
@@ -1100,5 +1104,195 @@ describe('folding the live turn, subagents, images and ends (FOLDING.md)', () =>
 
     const folded = foldHistory(groupBlocks(turnBlocks), 't2', { foldSingleProcess: true, timelineCrossThread: 'fold' });
     expect(folded.map((n) => n.kind)).toEqual(['user', 'history-fold', 'assistant']);
+  });
+
+  it('keeps armed round steps unfolded via keepOpenTurnId while folding boilerplate and prior turns', () => {
+    const boilerplate: SystemBlock = {
+      kind: 'system',
+      id: 'sys-steer-cue',
+      turnId: 't2',
+      variant: 'injection',
+      originVariant: 'model_steering',
+      text: 'Internal cue',
+      createdAt: undefined,
+    };
+    const blocks: Block[] = [
+      inTurn(text('user'), 't1'),
+      inTurn(read('/w/a.ts'), 't1'),
+      inTurn(tool('Edit', 'done'), 't1'),
+      inTurn(text('assistant'), 't1'),
+      inTurn(text('user'), 't2'),
+      boilerplate,
+      inTurn(thinking(), 't2'),
+      inTurn(read('/w/b.ts'), 't2'),
+      inTurn(tool('Edit', 'done'), 't2'),
+      inTurn(shell(), 't2'),
+      inTurn(text('assistant'), 't2'),
+    ];
+    // Armed round t2 stays unfolded (both while running and after settling),
+    // while prior turn t1 folds and t2 boilerplate still folds immediately.
+    const armed = foldHistory(blocks, undefined, { keepOpenTurnId: 't2' });
+    expect(armed.map((n) => n.kind)).toEqual([
+      'user',
+      'history-fold',
+      'assistant',
+      'user',
+      'history-fold',
+      'thinking',
+      'tool',
+      'tool',
+      'shell',
+      'assistant',
+    ]);
+    expect((armed[4] as HistoryFold).members).toEqual([boilerplate]);
+
+    // Cold open (no keepOpenTurnId) folds both t1 and t2 calmly.
+    const cold = foldHistory(blocks, undefined);
+    expect(cold.map((n) => n.kind)).toEqual(['user', 'history-fold', 'assistant', 'user', 'history-fold', 'assistant']);
+  });
+
+  it('exempts business milestones (approvals, subagents, commitment tools) from HistoryFold while folding read-only queries', () => {
+    const resolvedApproval: Block = {
+      kind: 'approval',
+      id: 'approval-1',
+      request: {
+        approval_id: 'a1',
+        session_id: 'session_test',
+        tool_call_id: 'tc-a1',
+        turn_id: 1,
+        tool_name: 'Bash',
+        action: 'Bash',
+        tool_input_display: { kind: 'command', command: 'pnpm test' },
+        created_at: '2026-01-01T00:00:00Z',
+        expires_at: '2026-01-01T00:05:00Z',
+      },
+      resolution: { decision: 'approved', resolvedAt: '2026-01-01T00:00:02Z' },
+    };
+    const cronCreate = inTurn(tool('Cron', 'done', { id: 'cron-create', args: { action: 'create', cron: '0 9 * * *' } }), 't1');
+    const cronDelete = inTurn(tool('Cron', 'done', { id: 'cron-delete', args: { action: 'delete', id: 'j1' } }), 't1');
+    const cronList = inTurn(tool('Cron', 'done', { id: 'cron-list', args: { action: 'list' } }), 't1');
+    const goalCreate = inTurn(tool('Goal', 'done', { id: 'goal-create', args: { action: 'create', objective: 'Ship' } }), 't1');
+    const goalUpdate = inTurn(tool('Goal', 'done', { id: 'goal-update', args: { action: 'update', status: 'paused' } }), 't1');
+    const goalBudget = inTurn(tool('Goal', 'done', { id: 'goal-budget', args: { action: 'set_budget', maxTurns: 5 } }), 't1');
+    const goalGet = inTurn(tool('Goal', 'done', { id: 'goal-get', args: { action: 'get' } }), 't1');
+    const boardWrite = inTurn(tool('BoardWrite', 'done', { id: 'board-w' }), 't1');
+    const enterPlan = inTurn(tool('EnterPlanMode', 'done', { id: 'plan-in' }), 't1');
+    const exitPlan = inTurn(tool('ExitPlanMode', 'done', { id: 'plan-out' }), 't1');
+    const threadCreate = inTurn(tool('ThreadCreate', 'done', { id: 'thread-new' }), 't1');
+    const memWrite = inTurn(tool('MemoryWrite', 'done', { id: 'mem-w' }), 't1');
+    const memRead = inTurn(tool('MemoryRead', 'done', { id: 'mem-r' }), 't1');
+    const agentList = inTurn(tool('AgentList', 'done', { id: 'ag-list' }), 't1');
+    const taskList = inTurn(tool('TaskList', 'done', { id: 'tk-list' }), 't1');
+
+    const blocks: Block[] = [
+      inTurn(text('user'), 't1'),
+      cronList,
+      goalGet,
+      memRead,
+      agentList,
+      taskList,
+      resolvedApproval,
+      memWrite,
+      cronCreate,
+      cronDelete,
+      goalCreate,
+      goalUpdate,
+      goalBudget,
+      boardWrite,
+      enterPlan,
+      exitPlan,
+      threadCreate,
+      inTurn(read('/w/a.ts'), 't1'),
+      inTurn(tool('Edit', 'done'), 't1'),
+      inTurn(text('assistant'), 't1'),
+    ];
+    const nodes = foldHistory(blocks, undefined);
+    expect(nodes.map((n) => (n.kind === 'tool' ? n.id : n.kind))).toEqual([
+      'user',
+      'history-fold',
+      'approval',
+      'mem-w',
+      'cron-create',
+      'cron-delete',
+      'goal-create',
+      'goal-update',
+      'goal-budget',
+      'board-w',
+      'plan-in',
+      'plan-out',
+      'thread-new',
+      'history-fold',
+      'assistant',
+    ]);
+    expect((nodes[1] as HistoryFold).members.map((m) => m.id)).toEqual([
+      'cron-list',
+      'goal-get',
+      'mem-r',
+      'ag-list',
+      'tk-list',
+    ]);
+  });
+
+  it('folds superseded pre-steer work with reason="steer" even inside an open round while keeping post-steer work open', () => {
+    const blocks: Block[] = [
+      inTurn(text('user'), 't1'),
+      inTurn(read('/w/a.ts'), 't1'),
+      inTurn(tool('Edit', 'done', { id: 'edit-before' }), 't1'),
+      inTurn(tool('Bash', 'done', { id: 'bash-before' }), 't1'),
+      { ...inTurn(text('user'), 't1'), id: 'user-steer', text: 'Switch to approach B' },
+      inTurn(read('/w/b.ts'), 't1'),
+      inTurn(tool('Edit', 'done', { id: 'edit-after' }), 't1'),
+    ];
+    const nodes = foldHistory(blocks, 't1', { keepOpenTurnId: 't1' });
+    expect(nodes.map((n) => (n.kind === 'history-fold' ? `fold:${n.reason ?? 'plain'}` : n.kind))).toEqual([
+      'user',
+      'fold:steer',
+      'user',
+      'tool',
+      'tool',
+    ]);
+    const steerFold = nodes[1] as HistoryFold;
+    expect(steerFold.reason).toBe('steer');
+    expect(steerFold.steps).toBe(3);
+    expect(steerFold.members.map((m) => m.id)).toEqual([blocks[1]!.id, 'edit-before', 'bash-before']);
+    // Waiting / queued steer does NOT fold pre-steer steps yet.
+    const waitingBlocks: Block[] = [
+      inTurn(text('user'), 't1'),
+      inTurn(read('/w/a.ts'), 't1'),
+      inTurn(tool('Edit', 'done', { id: 'edit-wait' }), 't1'),
+      { ...(inTurn(text('user'), 't1') as UserBlock), id: 'user-waiting', text: 'Hold on', steerStatus: 'waiting' },
+    ];
+    const waitingNodes = foldHistory(waitingBlocks, 't1', { keepOpenTurnId: 't1' });
+    expect(waitingNodes.some((n) => n.kind === 'history-fold')).toBe(false);
+
+    // Delivered steer whose turn later aborted/failed (inHistory/delivered: true) preserves reason="steer".
+    const abortedAfterSteerBlocks: Block[] = [
+      inTurn(text('user'), 't1'),
+      inTurn(tool('Edit', 'done', { id: 'edit-pre-abort' }), 't1'),
+      {
+        ...(inTurn(text('user'), 't1') as UserBlock),
+        id: 'user-steer-aborted',
+        text: 'Stop and switch',
+        promptOutcome: { status: 'aborted', delivered: true },
+      },
+      inTurn(tool('Edit', 'done', { id: 'edit-post-abort' }), 't1'),
+    ];
+    const abortedNodes = foldHistory(abortedAfterSteerBlocks, undefined);
+    expect(abortedNodes[1]?.kind).toBe('history-fold');
+    expect((abortedNodes[1] as HistoryFold).reason).toBe('steer');
+
+    // Undelivered failed prompt (delivered: false) does NOT trigger a steer fold.
+    const undeliveredBlocks: Block[] = [
+      inTurn(text('user'), 't1'),
+      inTurn(tool('Edit', 'done', { id: 'edit-only' }), 't1'),
+      {
+        ...(inTurn(text('user'), 't1') as UserBlock),
+        id: 'user-undelivered',
+        text: 'Never reached model',
+        promptOutcome: { status: 'failed', delivered: false },
+      },
+    ];
+    const undeliveredNodes = foldHistory(undeliveredBlocks, undefined);
+    expect(undeliveredNodes.some((n) => n.kind === 'history-fold' && n.reason === 'steer')).toBe(false);
   });
 });

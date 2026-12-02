@@ -27,6 +27,7 @@ import {
   foldHistory,
   groupBlocks,
   isCrossThreadUserBlock,
+  isRoomUserBlock,
   isStandaloneCommTool,
   latestFinalAssistantBlockId,
   latestTurnId,
@@ -90,12 +91,214 @@ export interface TurnGapNode {
   readonly gap: TurnGap;
 }
 
+export interface HistoryFoldMemberNode {
+  readonly kind: 'history-fold-member';
+  /** Stable key from the underlying member so canonical fold rekeying keeps visible members mounted. */
+  readonly id: string;
+  readonly foldId: string;
+  readonly turnId: string | undefined;
+  readonly member: FoldMemberNode;
+  readonly memberIndex: number;
+  readonly totalMembers: number;
+}
+
 export type FoldMemberNode = HistoryFold['members'][number] | TurnGapNode;
 export type RenderHistoryFold = Omit<HistoryFold, 'members'> & { readonly members: readonly FoldMemberNode[] };
 export type RenderNode = Exclude<DisplayNode, HistoryFold> | RenderHistoryFold | TurnGapNode;
 export type TimelineNode = RenderNode | ActivitySummary;
 export type MessageTimelineNode = MessageViewNode | TurnGapNode;
-export type TranscriptVirtualNode = TimelineNode | undefined;
+export type TranscriptVirtualNode = TimelineNode | HistoryFoldMemberNode | undefined;
+
+export interface RoundFoldEpochState {
+  readonly scopeKey: string;
+  readonly armed: boolean;
+  readonly openRoundTurnId: string | undefined;
+  readonly wasBusy: boolean;
+}
+
+export interface RoundFoldEpochInput {
+  readonly scopeKey: string;
+  readonly turnBusy: boolean;
+  readonly runningTurnId: string | undefined;
+  readonly latestTurnId: string | undefined;
+  readonly hasPendingNewUserTail: boolean;
+}
+
+function normalizeOptionalTurn(turnId: string | undefined): string | undefined {
+  return turnId === undefined || turnId === '' ? undefined : normalizeTurnId(turnId);
+}
+
+function isTurnAdvancing(prevTurnId: string | undefined, nextTurnId: string | undefined): boolean {
+  if (nextTurnId === undefined) return false;
+  if (prevTurnId === undefined) return true;
+  if (prevTurnId === nextTurnId) return false;
+  const prevMatch = /^t(\d+)$/.exec(prevTurnId);
+  const nextMatch = /^t(\d+)$/.exec(nextTurnId);
+  if (prevMatch !== null && nextMatch !== null) {
+    return Number(nextMatch[1]) > Number(prevMatch[1]);
+  }
+  return true;
+}
+
+/**
+ * Pure armed round-epoch transition (adapted from Codeg `ReplyFoldState`):
+ * - Cold-opened idle sessions stay unarmed (`keepOpenTurnId = undefined`), so
+ *   prior settled turns start calmly folded.
+ * - Observing a live turn arms the view on that turn; settling keeps the round
+ *   open (`0px` jump, 0 steps collapsed) until a newer turn starts or the view
+ *   switches scope.
+ * - Undoing back to an earlier turn disarms so historical turns stay folded.
+ */
+export function advanceRoundFoldEpoch(
+  prev: RoundFoldEpochState,
+  input: RoundFoldEpochInput,
+): RoundFoldEpochState {
+  const explicitRunning = normalizeOptionalTurn(input.runningTurnId);
+  const latest = normalizeOptionalTurn(input.latestTurnId);
+  const activeNow = input.turnBusy || explicitRunning !== undefined;
+
+  if (prev.scopeKey !== input.scopeKey) {
+    return activeNow
+      ? {
+          scopeKey: input.scopeKey,
+          armed: true,
+          openRoundTurnId: explicitRunning ?? (input.hasPendingNewUserTail ? undefined : latest),
+          wasBusy: input.turnBusy,
+        }
+      : {
+          scopeKey: input.scopeKey,
+          armed: false,
+          openRoundTurnId: undefined,
+          wasBusy: false,
+        };
+  }
+
+  if (activeNow) {
+    let nextOpen = prev.openRoundTurnId;
+    if (explicitRunning !== undefined) {
+      nextOpen = explicitRunning;
+    } else if (input.hasPendingNewUserTail) {
+      nextOpen = undefined;
+    } else if (!prev.armed || prev.openRoundTurnId === undefined || isTurnAdvancing(prev.openRoundTurnId, latest)) {
+      nextOpen = latest;
+    }
+    if (prev.armed && prev.openRoundTurnId === nextOpen && prev.wasBusy === input.turnBusy) {
+      return prev;
+    }
+    return {
+      scopeKey: prev.scopeKey,
+      armed: true,
+      openRoundTurnId: nextOpen,
+      wasBusy: input.turnBusy,
+    };
+  }
+
+  if (!prev.armed) {
+    return prev.wasBusy ? { ...prev, wasBusy: false } : prev;
+  }
+
+  if (input.hasPendingNewUserTail) {
+    if (prev.openRoundTurnId === undefined && !prev.wasBusy) return prev;
+    return {
+      scopeKey: prev.scopeKey,
+      armed: true,
+      openRoundTurnId: undefined,
+      wasBusy: false,
+    };
+  }
+
+  if (latest !== undefined && prev.openRoundTurnId === undefined) {
+    return {
+      scopeKey: prev.scopeKey,
+      armed: true,
+      openRoundTurnId: latest,
+      wasBusy: false,
+    };
+  }
+
+  if (latest !== undefined && prev.openRoundTurnId !== undefined && latest !== prev.openRoundTurnId) {
+    if (isTurnAdvancing(prev.openRoundTurnId, latest)) {
+      return {
+        scopeKey: prev.scopeKey,
+        armed: true,
+        openRoundTurnId: latest,
+        wasBusy: false,
+      };
+    }
+    // Latest turn moved backward (e.g. Undo last turn): disarm so older history stays folded.
+    return {
+      scopeKey: prev.scopeKey,
+      armed: false,
+      openRoundTurnId: undefined,
+      wasBusy: false,
+    };
+  }
+
+  return prev.wasBusy ? { ...prev, wasBusy: false } : prev;
+}
+
+function hasPendingNewUserTailInNodes(nodes: readonly DisplayNode[]): boolean {
+  for (let index = nodes.length - 1; index >= 0; index -= 1) {
+    const node = nodes[index]!;
+    if (node.kind === 'user') {
+      if (
+        node.promptStatus === 'queued' ||
+        node.branchFold !== undefined ||
+        isCrossThreadUserBlock(node) ||
+        isRoomUserBlock(node)
+      ) {
+        continue;
+      }
+      return (
+        node.turnId === undefined &&
+        (node.optimisticStatus !== undefined || node.promptStatus === 'running')
+      );
+    }
+    if (displayNodeTurnId(node) !== undefined) return false;
+  }
+  return false;
+}
+
+/**
+ * Project expanded `HistoryFold` members directly into the outer primary
+ * virtualizer item list so large folds stay virtualized with zero nested
+ * scrollbars or `Show more` batch walls.
+ */
+export function flattenExpandedFolds(
+  nodes: readonly TimelineNode[],
+  openFolds: ReadonlySet<string>,
+): readonly TranscriptVirtualNode[] {
+  if (nodes.length === 0) return [undefined];
+  if (openFolds.size === 0) return nodes;
+  let hasExpanded = false;
+  for (const node of nodes) {
+    if (node.kind === 'history-fold' && openFolds.has(node.id) && node.members.length > 0) {
+      hasExpanded = true;
+      break;
+    }
+  }
+  if (!hasExpanded) return nodes;
+  const flat: TranscriptVirtualNode[] = [];
+  for (const node of nodes) {
+    flat.push(node);
+    if (node.kind === 'history-fold' && openFolds.has(node.id)) {
+      const totalMembers = node.members.length;
+      for (let memberIndex = 0; memberIndex < totalMembers; memberIndex += 1) {
+        const member = node.members[memberIndex]!;
+        flat.push({
+          kind: 'history-fold-member',
+          id: member.id,
+          foldId: node.id,
+          turnId: displayNodeTurnId(member) ?? node.turnId,
+          member,
+          memberIndex,
+          totalMembers,
+        });
+      }
+    }
+  }
+  return flat;
+}
 
 export interface TranscriptLocateIndex {
   readonly blocks: Map<string, { index: number; foldId?: string }>;
@@ -116,7 +319,6 @@ export interface CutStepsTurnEntry {
  */
 export const AGENT_LANE = 'w-full max-w-[var(--kiki-agent-column,640px)]';
 export const EMPTY_TRANSCRIPT_ITEM_KEY = 'transcript-live-status';
-export const EMPTY_HELD: ReadonlySet<string> = new Set();
 export const EMPTY_PROMOTED: ReadonlySet<string> = new Set();
 export const EMPTY_TURN_IDS: readonly string[] = [];
 export const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
@@ -283,9 +485,10 @@ export function isPersonaHandoffUser(node: UserBlock): boolean {
 }
 
 export function isMessageViewOwnRow(
-  node: TimelineNode,
+  node: TimelineNode | HistoryFoldMemberNode,
   crossThreadBubble = true,
 ): node is MessageBlock | ActivitySummary | NoticeBlock | UserBlock | ToolBlock {
+  if (node.kind === 'history-fold-member') return false;
   if (node.kind === 'message' || node.kind === 'activity-summary') return true;
   if (node.kind === 'tool') return isStandaloneCommTool(node);
   if (node.kind === 'notice') return node.executor === undefined && node.externalText === undefined;
@@ -296,11 +499,13 @@ export function isMessageViewOwnRow(
   return false;
 }
 
-export function messageSpeakerKey(node: TimelineNode | undefined): string | undefined {
-  return node === undefined || node.kind === 'turn-gap' ? undefined : speakerKey(node as MessageViewNode);
+export function messageSpeakerKey(node: TranscriptVirtualNode): string | undefined {
+  return node === undefined || node.kind === 'turn-gap' || node.kind === 'history-fold-member'
+    ? undefined
+    : speakerKey(node as MessageViewNode);
 }
 
-export function nodeKey(node: TimelineNode): string {
+export function nodeKey(node: TimelineNode | HistoryFoldMemberNode): string {
   return node.id;
 }
 
@@ -308,12 +513,13 @@ export function virtualNodeKey(node: TranscriptVirtualNode): string {
   return node === undefined ? EMPTY_TRANSCRIPT_ITEM_KEY : nodeKey(node);
 }
 
-export function isDialogUserNode(node: TimelineNode, crossThreadBubble: boolean): boolean {
+export function isDialogUserNode(node: TimelineNode | HistoryFoldMemberNode, crossThreadBubble: boolean): boolean {
   if (node.kind !== 'user') return false;
   return !isInboundCommUserBlock(node) || (crossThreadBubble && isCrossThreadUserBlock(node));
 }
 
-function isMessageViewStatusRow(node: TimelineNode, crossThreadBubble = true): boolean {
+function isMessageViewStatusRow(node: TimelineNode | HistoryFoldMemberNode, crossThreadBubble = true): boolean {
+  if (node.kind === 'history-fold-member') return false;
   if (node.kind === 'activity-summary' || node.kind === 'turn-gap') return true;
   if (node.kind === 'tool') return isStandaloneCommTool(node);
   if (node.kind === 'user') {
@@ -330,6 +536,10 @@ export function rowSpacing(
   crossThreadBubble = true,
 ): string {
   if (previous === undefined || node === undefined) return '';
+  if (node.kind === 'history-fold-member') {
+    if (previous.kind === 'history-fold' && previous.id === node.foldId) return '-mt-[13px]';
+    if (previous.kind === 'history-fold-member' && previous.foldId === node.foldId) return '-mt-[17px]';
+  }
   if (view === 'message') {
     if (isMessageViewStatusRow(node, crossThreadBubble)) return '-mt-2';
     const speaker = messageSpeakerKey(node);
@@ -403,17 +613,21 @@ export function mergeSubagentRows(nodes: readonly DisplayNode[]): readonly Displ
 }
 
 /** Turn a display node belongs to (tool groups take their first tool's). */
-export function displayNodeTurnId(node: TimelineNode): string | undefined {
+export function displayNodeTurnId(node: TimelineNode | HistoryFoldMemberNode): string | undefined {
+  if (node.kind === 'history-fold-member') return node.turnId;
   if (node.kind === 'tool-group') return node.tools[0]?.turnId;
   if (node.kind === 'subagent') return node.parentTurnId;
   return 'turnId' in node ? node.turnId : undefined;
 }
 
 /** Every turn ID represented by a display node, including members inside folds and grouped rows. */
-export function collectDisplayNodeTurnIds(node: TimelineNode, out: string[]): void {
+export function collectDisplayNodeTurnIds(node: TimelineNode | HistoryFoldMemberNode, out: string[]): void {
   const direct = displayNodeTurnId(node);
   if (direct !== undefined) out.push(direct);
   switch (node.kind) {
+    case 'history-fold-member':
+      collectDisplayNodeTurnIds(node.member, out);
+      return;
     case 'tool-group':
       for (const tool of node.tools) {
         if (tool.turnId !== undefined) out.push(tool.turnId);
@@ -433,10 +647,11 @@ export function collectDisplayNodeTurnIds(node: TimelineNode, out: string[]): vo
 }
 
 export function timelineLane(
-  node: TimelineNode,
+  node: TimelineNode | HistoryFoldMemberNode,
   noticePlacement?: TimelinePlacement,
   crossThreadBubble = true,
 ): 'conversation' | 'activity' | 'divider' {
+  if (node.kind === 'history-fold-member') return 'activity';
   switch (node.kind) {
     case 'user':
       return isDialogUserNode(node, crossThreadBubble) ? 'conversation' : 'activity';
@@ -806,6 +1021,7 @@ export function displayNodesEqual(a: RenderNode, b: RenderNode): boolean {
   if (a.kind === 'history-fold' && b.kind === 'history-fold') {
     return (
       a.id === b.id &&
+      a.reason === b.reason &&
       a.members.length === b.members.length &&
       a.members.every((member, index) => displayNodesEqual(member, b.members[index]!))
     );
@@ -816,6 +1032,17 @@ export function displayNodesEqual(a: RenderNode, b: RenderNode): boolean {
 export function timelineNodesEqual(a: TranscriptVirtualNode, b: TranscriptVirtualNode): boolean {
   if (a === b) return true;
   if (a === undefined || b === undefined) return false;
+  if (a.kind === 'history-fold-member' && b.kind === 'history-fold-member') {
+    return (
+      a.id === b.id &&
+      a.foldId === b.foldId &&
+      a.turnId === b.turnId &&
+      a.memberIndex === b.memberIndex &&
+      a.totalMembers === b.totalMembers &&
+      displayNodesEqual(a.member, b.member)
+    );
+  }
+  if (a.kind === 'history-fold-member' || b.kind === 'history-fold-member') return false;
   if (a.kind === 'activity-summary' && b.kind === 'activity-summary') {
     return activitySummariesEqual(a, b);
   }
@@ -853,8 +1080,9 @@ function isTurnOpeningRow(node: TimelineNode): boolean {
   return false;
 }
 
-export function nodeContainsTurnGap(node: TimelineNode): boolean {
+export function nodeContainsTurnGap(node: TimelineNode | HistoryFoldMemberNode): boolean {
   if (node.kind === 'turn-gap') return true;
+  if (node.kind === 'history-fold-member') return node.member.kind === 'turn-gap';
   return node.kind === 'history-fold' && node.members.some((member) => member.kind === 'turn-gap');
 }
 
@@ -976,14 +1204,22 @@ export function locateIndexFor(virtualNodes: readonly TranscriptVirtualNode[]): 
   const blocks = new Map<string, { index: number; foldId?: string }>();
   const turns = new Map<string, number>();
   const subagents = new Map<string, { index: number; foldId?: string }>();
-  const visit = (node: TimelineNode, index: number, foldId: string | undefined) => {
+  const visit = (node: TimelineNode | HistoryFoldMemberNode, index: number, foldId: string | undefined) => {
+    if (node.kind === 'history-fold-member') {
+      visit(node.member, index, undefined);
+      return;
+    }
     blocks.set(node.id, { index, foldId });
     if (node.kind === 'thinking') {
       for (const fragment of node.fragments ?? []) blocks.set(fragment.id, { index, foldId });
     }
     if (node.kind === 'subagent' && !subagents.has(node.subagentId)) subagents.set(node.subagentId, { index, foldId });
     if (node.kind === 'history-fold') {
-      for (const member of node.members) visit(member, index, node.id);
+      const next = virtualNodes[index + 1];
+      const isFlattened = next?.kind === 'history-fold-member' && next.foldId === node.id;
+      if (!isFlattened) {
+        for (const member of node.members) visit(member, index, node.id);
+      }
     } else if (node.kind === 'subagent-group' || node.kind === 'media-run') {
       for (const member of node.members) visit(member, index, foldId);
     } else if (node.kind === 'activity-summary') {
@@ -1005,6 +1241,7 @@ export function locateIndexFor(virtualNodes: readonly TranscriptVirtualNode[]): 
 
 export function anchorIdentityForNode(node: TranscriptVirtualNode): { memberId?: string; turnId?: string } {
   if (node === undefined) return {};
+  if (node.kind === 'history-fold-member') return anchorIdentityForNode(node.member);
   const rawTurnId = displayNodeTurnId(node);
   const turnId = rawTurnId === undefined ? undefined : normalizeTurnId(rawTurnId);
   if (
@@ -1105,7 +1342,6 @@ export interface UseTimelineRowsInput {
   readonly internalProse: boolean;
   readonly openFolds: ReadonlySet<string>;
   readonly setOpenFolds: Dispatch<SetStateAction<ReadonlySet<string>>>;
-  readonly heldRows: ReadonlySet<string>;
   readonly onRetryCompaction: ((strategy: 'summarize' | 'relay') => void) | undefined;
 }
 
@@ -1127,6 +1363,7 @@ export interface TimelineRowsResult {
   readonly mergedPendingLeadId: string | undefined;
   readonly expandedTurnIds: ReadonlySet<string>;
   readonly closedFoldTurns: ReadonlySet<string>;
+  readonly effectiveOpenFolds: ReadonlySet<string>;
   readonly promotedReplyIds: ReadonlySet<string>;
   readonly blockById: ReadonlyMap<string, Block>;
   readonly presence: ReturnType<typeof presenceOf>;
@@ -1176,7 +1413,6 @@ export function useTimelineRows({
   internalProse,
   openFolds,
   setOpenFolds,
-  heldRows,
   onRetryCompaction,
 }: UseTimelineRowsInput): TimelineRowsResult {
   const nodes = useMemo(
@@ -1285,6 +1521,32 @@ export function useTimelineRows({
     [tailNodes, endingTasks],
   );
   const liveTurnId = runningTurnId ?? (turnBusy ? latestTurnId(mergedNodes) : undefined);
+  const latestObservedTurnId = latestTurnId(mergedNodes);
+  const scopeKey = `${state.sessionId}\0${agentId}`;
+  const hasPendingNewUserTail = useMemo(() => hasPendingNewUserTailInNodes(mergedNodes), [mergedNodes]);
+  const [roundFoldEpoch, setRoundFoldEpoch] = useState<RoundFoldEpochState>(() =>
+    advanceRoundFoldEpoch(
+      { scopeKey: '', armed: false, openRoundTurnId: undefined, wasBusy: false },
+      {
+        scopeKey,
+        turnBusy,
+        runningTurnId,
+        latestTurnId: latestObservedTurnId,
+        hasPendingNewUserTail,
+      },
+    ),
+  );
+  const nextRoundFoldEpoch = advanceRoundFoldEpoch(roundFoldEpoch, {
+    scopeKey,
+    turnBusy,
+    runningTurnId,
+    latestTurnId: latestObservedTurnId,
+    hasPendingNewUserTail,
+  });
+  if (nextRoundFoldEpoch !== roundFoldEpoch) {
+    setRoundFoldEpoch(nextRoundFoldEpoch);
+  }
+  const keepOpenTurnId = nextRoundFoldEpoch.armed ? nextRoundFoldEpoch.openRoundTurnId : undefined;
   const failedTurnIds = state.failedTurnIds ?? EMPTY_TURN_IDS;
   const nonUserTurns = useMemo(
     () => new Set((state.nonUserTurnIds ?? EMPTY_TURN_IDS).map(normalizeTurnId)),
@@ -1296,23 +1558,27 @@ export function useTimelineRows({
   );
   const baseProcessNodes = useMemo(
     () => foldHistory(mergedNodes, liveTurnId, {
-      keepOpen: heldRows,
+      keepOpenTurnId,
       forest: stableForest,
       timelineCrossThread,
       timelineRoomMessage,
       timelineMidTurnProse,
     }),
-    [mergedNodes, liveTurnId, heldRows, stableForest, timelineCrossThread, timelineRoomMessage, timelineMidTurnProse],
+    [mergedNodes, liveTurnId, keepOpenTurnId, stableForest, timelineCrossThread, timelineRoomMessage, timelineMidTurnProse],
   );
   const processNodes = useMemo(
     () => placeTurnGapNodes(baseProcessNodes, visibleTurnGaps) as readonly RenderNode[],
     [baseProcessNodes, visibleTurnGaps],
   );
   const [previousFoldNodes, setPreviousFoldNodes] = useState(processNodes);
+  let effectiveOpenFolds = openFolds;
   if (previousFoldNodes !== processNodes) {
     setPreviousFoldNodes(processNodes);
     const inherited = inheritOpenHistoryFolds(previousFoldNodes, processNodes, openFolds);
-    if (inherited !== openFolds) setOpenFolds(inherited);
+    if (inherited !== openFolds) {
+      effectiveOpenFolds = inherited;
+      setOpenFolds(inherited);
+    }
   }
   const baseMessageNodes = useMemo<readonly MessageViewNode[]>(
     () => (view === 'message'
@@ -1376,7 +1642,7 @@ export function useTimelineRows({
     const closed = new Set<string>();
     for (const node of groupedNodes) {
       if (node.kind !== 'history-fold') continue;
-      const target = openFolds.has(node.id) ? expanded : closed;
+      const target = effectiveOpenFolds.has(node.id) ? expanded : closed;
       if (node.turnIds !== undefined) {
         for (const id of node.turnIds) target.add(id);
       } else if (node.turnId !== undefined) {
@@ -1400,7 +1666,7 @@ export function useTimelineRows({
         : closed;
     closedFoldTurnsRef.current = nextClosed;
     return { expandedTurnIds: nextExpanded, closedFoldTurns: nextClosed };
-  }, [groupedNodes, openFolds]);
+  }, [groupedNodes, effectiveOpenFolds]);
 
   const promotedReplyIds = useStableStringSet(() => {
     if (view !== 'process' || !internalProse) return EMPTY_PROMOTED;
@@ -1544,8 +1810,8 @@ export function useTimelineRows({
   }, [groupedNodes, state.turnExecutions]);
 
   const virtualNodes = useMemo<readonly TranscriptVirtualNode[]>(
-    () => (groupedNodes.length === 0 ? [undefined] : groupedNodes),
-    [groupedNodes],
+    () => flattenExpandedFolds(groupedNodes, effectiveOpenFolds),
+    [groupedNodes, effectiveOpenFolds],
   );
   const virtualNodeKeys = useMemo(() => {
     const seen = new Map<string, number>();
@@ -1559,8 +1825,9 @@ export function useTimelineRows({
   const lastWorkOrReplyVirtualIndex = useMemo(() => {
     let lastWorkOrReply = -1;
     for (let i = 0; i < virtualNodes.length; i += 1) {
-      const candidate = virtualNodes[i];
-      if (candidate === undefined) continue;
+      const raw = virtualNodes[i];
+      if (raw === undefined) continue;
+      const candidate = raw.kind === 'history-fold-member' ? raw.member : raw;
       if (
         candidate.kind === 'user' ||
         candidate.kind === 'assistant' ||
@@ -1630,6 +1897,7 @@ export function useTimelineRows({
     mergedPendingLeadId,
     expandedTurnIds,
     closedFoldTurns,
+    effectiveOpenFolds,
     promotedReplyIds,
     blockById,
     presence,

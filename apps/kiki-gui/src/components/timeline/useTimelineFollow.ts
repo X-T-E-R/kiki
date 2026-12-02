@@ -98,7 +98,7 @@ export interface UseTimelineFollowOptions {
   readonly isResetPending: () => boolean;
   readonly isOlderOwningPrepend: () => boolean;
   readonly isNavRestorePending: () => boolean;
-  readonly isRekeyedFoldActive: () => boolean;
+  readonly isRekeyedFoldActive?: () => boolean;
   readonly isDisclosureHoldActive?: () => boolean;
   readonly onDisclosureReconcile?: () => void;
   readonly onViewportWidthResize?: (resize: TimelineViewportResize) => void;
@@ -476,7 +476,7 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
       initialScrollDoneRef.current &&
       !callbacksRef.current.isOlderOwningPrepend() &&
       !callbacksRef.current.isNavRestorePending() &&
-      !callbacksRef.current.isRekeyedFoldActive() &&
+      !(callbacksRef.current.isRekeyedFoldActive?.() === true) &&
       el !== null &&
       el.isConnected &&
       el.clientHeight > 0;
@@ -528,7 +528,7 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
       !initialScrollDoneRef.current ||
       callbacksRef.current.isOlderOwningPrepend() ||
       callbacksRef.current.isNavRestorePending() ||
-      callbacksRef.current.isRekeyedFoldActive() ||
+      callbacksRef.current.isRekeyedFoldActive?.() === true ||
       !isFollowing()
     ) {
       return;

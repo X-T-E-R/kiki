@@ -47,7 +47,6 @@ import {
 } from './timeline/useDisclosureHold';
 import {
   AGENT_LANE,
-  EMPTY_HELD,
   EMPTY_STRING_ARRAY,
   EMPTY_STRING_SET,
   EMPTY_CUT_STEPS,
@@ -58,7 +57,6 @@ import {
   collectDisplayNodeTurnIds,
   dedupeBoundaryUserBlocks,
   displayNodeTurnId,
-  displayNodesEqual,
   locateIndexFor,
   mergeSubagentRows,
   messageSpeakerKey,
@@ -67,6 +65,7 @@ import {
   queuedPromptsLast,
   sameTurn,
   timelineLane,
+  timelineNodesEqual,
   useEditingBlockPins,
   useStableCutStepsEntries,
   useStableForest,
@@ -74,6 +73,7 @@ import {
   useTimelineRows,
   virtualNodeKey,
   type CutStepsTurnEntry,
+  type HistoryFoldMemberNode,
   type RenderHistoryFold,
   type RenderNode,
   type SenderIdentity,
@@ -84,7 +84,6 @@ import { isUndoAnchorOrigin, type TextPresentation, type ContentRef, parseDaemon
 import { defaultRangeExtractor, useVirtualizer, type Virtualizer } from '@tanstack/react-virtual';
 
 import type { ApprovalDecision, QuestionAnswer, SessionInterruptedWork, SessionSeedMode } from '@kiki/protocol';
-import { getSubagentScaleConfig } from '../lib/subagentScaleConfig';
 import { cssZoomFactor } from '../lib/uiZoom';
 import type { TimelineOffshootItem } from './fork/forkLineageModel';
 import { useActiveTranscriptMedia } from './ActiveTranscriptMediaPill';
@@ -116,7 +115,6 @@ import {
   groupHasRunning,
   groupSummary,
   isCrossThreadUserBlock,
-  isInternalHarnessBoilerplate,
   isMediaTool,
   isRoomUserBlock,
   MAIN_AGENT_ID,
@@ -1505,13 +1503,20 @@ function findTurnHintMatch(
   let userQueryMatch: { index: number; foldId?: string; blockId?: string } | undefined;
 
   const inspect = (
-    node: TimelineNode,
+    node: TimelineNode | HistoryFoldMemberNode,
     index: number,
     foldId: string | undefined,
   ): { index: number; foldId?: string; blockId?: string } | undefined => {
+    if (node.kind === 'history-fold-member') {
+      return inspect(node.member, index, undefined);
+    }
     const turnId = displayNodeTurnId(node);
     const inTurn = turnId !== undefined && normalizeTurnId(turnId) === normalizedTurnId;
     if (node.kind === 'history-fold') {
+      const next = virtualNodes[index + 1];
+      if (next?.kind === 'history-fold-member' && next.foldId === node.id) {
+        return undefined;
+      }
       for (const member of node.members) {
         const hit = inspect(member, index, node.id);
         if (hit !== undefined) return hit;
@@ -1754,13 +1759,13 @@ function EndedRow({
 }
 
 /**
- * Folded history (codeg's settled-turn fold, Apache-2.0): a finished turn's
- * stretch of process rows between two messages reads as one quiet line that
- * still counts what happened ("Worked · 8 steps · 2 thoughts · 1 failed").
- * Opening it lays the original rows back on a hairline spine in their own
- * order. A failure is counted in the line's neutral summary and marked in
- * the outcome column the way a read run marks one (success stays silent);
- * the failed row itself carries the warning once opened.
+ * Folded history header (adapted from Codeg's settled-turn fold & T3 Code's
+ * steer attempt fold without card chrome): a finished stretch of process rows
+ * reads as one quiet, borderless hairline `ActivityRow` ("Worked · 8 steps ·
+ * 2 thoughts" or "Worked before steer · 3 steps"). Expanding it projects each
+ * member directly into the outer primary virtualizer on a continuous left
+ * hairline spine so even 120-step folds stay virtualized with zero nested
+ * scrollbars.
  */
 function HistoryFoldRow({
   fold,
@@ -1768,7 +1773,6 @@ function HistoryFoldRow({
   incomplete,
   quietSettledErrors = false,
   onToggle,
-  renderMember,
 }: {
   fold: RenderHistoryFold;
   expanded: boolean;
@@ -1780,11 +1784,8 @@ function HistoryFoldRow({
   /** Suppress the red failure count on the collapsed fold summary line. */
   quietSettledErrors?: boolean;
   onToggle: (id: string) => void;
-  renderMember: (member: RenderNode) => ReactNode;
 }) {
-  const { t, tp, time, locale } = useI18n();
-  const batchLimit = getSubagentScaleConfig().inlineBatchPreviewLimit;
-  const [visibleLimit, setVisibleLimit] = useState(batchLimit);
+  const { t, tp, time } = useI18n();
   const sentParts = (fold.sentMessages ?? []).map((item) =>
     t('transcript.fold.sentTo', { name: item.name, count: item.count }),
   );
@@ -1806,16 +1807,20 @@ function HistoryFoldRow({
       member.kind === 'subagent-ended' ||
       member.kind === 'subagent-event',
   );
+  const label = fold.reason === 'steer'
+    ? t('transcript.fold.workedBeforeSteer')
+    : t('transcript.fold.worked');
   return (
     <ActivityRow
       attrs={{
         'data-history-fold': fold.members.length,
         'data-history-fold-open': expanded || undefined,
         'data-history-fold-origin': hasSystemOriginMember ? 'system' : undefined,
+        'data-history-fold-reason': fold.reason,
       }}
       glyph={<DisclosureChevron open={expanded} className="text-ink-faint" />}
       chevronInGlyph
-      label={t('transcript.fold.worked')}
+      label={label}
       detail={
         <>
           <span className="text-ink-faint">{summary}</span>
@@ -1835,30 +1840,7 @@ function HistoryFoldRow({
       expanded={expanded}
       onToggle={() => { onToggle(fold.id); }}
       ariaLabel={t('transcript.fold.aria', { summary: incompleteNote === undefined ? summary : `${summary} · ${incompleteNote}` })}
-    >
-      {expanded ? (
-        <div data-history-fold-members className="ml-[8.5px] flex flex-col gap-0.5 border-l border-hairline pl-[17.5px]">
-          {(fold.members.length > visibleLimit ? fold.members.slice(0, visibleLimit) : fold.members).map((member) => (
-            <div key={member.id} data-block-id={member.id} data-fold-member>
-              {renderMember(member)}
-            </div>
-          ))}
-          {fold.members.length > visibleLimit ? (
-            <div data-history-fold-more className="py-1 pl-1">
-              <button
-                type="button"
-                onClick={() => { setVisibleLimit((limit) => limit + batchLimit); }}
-                className="cursor-pointer rounded px-1.5 py-0.5 text-[11.5px] text-ink-soft transition-colors hover:bg-ink/[0.04] hover:text-ink"
-              >
-                {locale === 'zh'
-                  ? `显示更多（剩余 ${fold.members.length - visibleLimit} 项）`
-                  : `Show more (${fold.members.length - visibleLimit} remaining)`}
-              </button>
-            </div>
-          ) : null}
-        </div>
-      ) : undefined}
-    </ActivityRow>
+    />
   );
 }
 
@@ -2518,7 +2500,7 @@ function captureTranscriptAnchor(
 }
 
 type TranscriptRowProps = {
-  node: RenderNode;
+  node: RenderNode | HistoryFoldMemberNode;
   agentId: string;
   readOnly: boolean;
   approvalShortcutHints: boolean;
@@ -2576,7 +2558,8 @@ type TranscriptRowProps = {
   crossThreadBubble?: boolean;
 };
 
-function nodeUsesAgentNames(node: RenderNode): boolean {
+function nodeUsesAgentNames(node: RenderNode | HistoryFoldMemberNode): boolean {
+  if (node.kind === 'history-fold-member') return nodeUsesAgentNames(node.member);
   return (
     node.kind === 'history-fold' ||
     node.kind === 'approval' ||
@@ -2587,15 +2570,14 @@ function nodeUsesAgentNames(node: RenderNode): boolean {
 }
 
 function subagentBranchEqual(
-  node: RenderNode,
+  node: RenderNode | HistoryFoldMemberNode,
   previousForest: AgentForest | undefined,
   nextForest: AgentForest | undefined,
 ): boolean {
-  // Cards now also sit inside folds and live groups; each must repaint with
-  // its own agent's node.
-  if (node.kind === 'history-fold') {
-    return node.members.every((member) => member.kind === 'tool-group' || member.kind === 'turn-gap' || subagentBranchEqual(member, previousForest, nextForest));
+  if (node.kind === 'history-fold-member') {
+    return subagentBranchEqual(node.member, previousForest, nextForest);
   }
+  if (node.kind === 'history-fold') return true;
   if (node.kind === 'subagent-group') {
     return node.members.every((member) => subagentBranchEqual(member, previousForest, nextForest));
   }
@@ -2606,11 +2588,11 @@ function subagentBranchEqual(
   return previousForest?.byId[node.subagentId] === nextForest?.byId[node.subagentId];
 }
 
-/** Assistant block ids a row draws, including the ones inside its folds. */
-function assistantIdsOf(node: RenderNode): string[] {
+/** Assistant block ids a row draws. */
+function assistantIdsOf(node: RenderNode | HistoryFoldMemberNode): string[] {
+  if (node.kind === 'history-fold-member') return assistantIdsOf(node.member);
   if (node.kind === 'assistant') return [node.id];
-  if (node.kind !== 'history-fold') return [];
-  return node.members.flatMap((member) => assistantIdsOf(member));
+  return [];
 }
 
 /**
@@ -2806,7 +2788,6 @@ const TranscriptRow = memo(
           incomplete={foldIncomplete}
           quietSettledErrors={quietSettledErrors}
           onToggle={onToggleFold}
-          renderMember={(nestedMember) => renderNode(nestedMember, undefined, true)}
         />
       ) : member.kind === 'subagent-ended' ? (
         withGalleryOrder(member.note.id, agentId, blockOrder, (
@@ -2880,6 +2861,29 @@ const TranscriptRow = memo(
     // inset into the shared activity lane, so a scan follows one glyph axis.
     // Dividers span the column by design and are therefore not inset.
     const lane = timelineLane(node, noticePlacement, crossThreadBubble);
+    if (node.kind === 'history-fold-member') {
+      const memberPadding =
+        node.memberIndex === 0 && node.totalMembers === 1
+          ? 'pt-0.5 pb-1.5'
+          : node.memberIndex === 0
+            ? 'pt-0.5 pb-[1px]'
+            : node.memberIndex === node.totalMembers - 1
+              ? 'pt-[1px] pb-1.5'
+              : 'py-[1px]';
+      return (
+        <div
+          data-block-id={node.member.id}
+          data-turn-id={rowTurnId}
+          data-turn-origin={nonUserTurn ? 'non-user' : undefined}
+          data-timeline-lane={lane}
+          data-fold-member=""
+          data-fold-parent={node.foldId}
+          className={`${ACTIVITY_GUTTER} ml-[8.5px] min-h-[26px] border-l border-hairline pl-[17.5px] ${memberPadding}`}
+        >
+          {renderNode(node.member, undefined, true)}
+        </div>
+      );
+    }
     return (
       <div
         data-block-id={nodeKey(node)}
@@ -2894,7 +2898,7 @@ const TranscriptRow = memo(
     );
   },
   (prev, next) =>
-    displayNodesEqual(prev.node, next.node) &&
+    timelineNodesEqual(prev.node, next.node) &&
     prev.agentId === next.agentId &&
     prev.readOnly === next.readOnly &&
     prev.approvalShortcutHints === next.approvalShortcutHints &&
@@ -3575,7 +3579,6 @@ export const Transcript = memo(function Transcript({
       return next;
     });
   }, []);
-  const [heldRows, setHeldRows] = useState<ReadonlySet<string>>(EMPTY_HELD);
   const messageContext = useMessageViewContext();
   const phoneMode = usePhoneMode();
   const placement = useInteractionPlacement();
@@ -3584,14 +3587,13 @@ export const Transcript = memo(function Transcript({
     turnBusy,
     stoppedTailTurnId,
     failedTailTurnId,
-    liveTurnId,
     nonUserTurns,
     baseProcessNodes,
     baseMessageNodes,
-    groupedNodes,
     mergedPendingLeadId,
     expandedTurnIds,
     closedFoldTurns,
+    effectiveOpenFolds,
     promotedReplyIds,
     blockById,
     presence,
@@ -3639,7 +3641,6 @@ export const Transcript = memo(function Transcript({
     internalProse: messageContext.internalProse,
     openFolds,
     setOpenFolds,
-    heldRows,
     onRetryCompaction,
   });
   // Manual subagent card form overrides (G-4): once the user expands or
@@ -3788,7 +3789,8 @@ export const Transcript = memo(function Transcript({
   }, [cancelResizePinFrames]);
   const pinnedIndexes = useMemo(() => {
     const indexes = new Set<number>();
-    virtualNodes.forEach((node, index) => {
+    virtualNodes.forEach((rawNode, index) => {
+      const node = rawNode?.kind === 'history-fold-member' ? rawNode.member : rawNode;
       if (
         (node?.kind === 'approval' && node.resolution === undefined) ||
         (node?.kind === 'question' && node.outcome === undefined)
@@ -3834,7 +3836,6 @@ export const Transcript = memo(function Transcript({
   const resetVersionRef = useRef(state.transcriptResetVersion);
   resetVersionRef.current = state.transcriptResetVersion;
   const pendingResetRestoreRef = useRef<PendingResetRestore | null>(null);
-  const rekeyedFoldAnchorRef = useRef<{ blockId: string; offset: number; intent: number; controller: AbortController; started: boolean } | null>(null);
   const navVisitRef = useRef<string | null>(null);
   const navRestoredVisitRef = useRef<string | null>(null);
   const navRestorePendingRef = useRef(false);
@@ -3954,7 +3955,6 @@ export const Transcript = memo(function Transcript({
       measuredResetRef.current !== resetVersionRef.current || pendingResetRestoreRef.current !== null,
     isOlderOwningPrepend: () => olderOwningPrependRef.current(),
     isNavRestorePending: () => navRestorePendingRef.current,
-    isRekeyedFoldActive: () => rekeyedFoldAnchorRef.current !== null,
     isDisclosureHoldActive: () => disclosureHoldRef.current?.isActive() === true,
     onDisclosureReconcile: () => {
       disclosureHoldRef.current?.reconcile();
@@ -4107,6 +4107,13 @@ export const Transcript = memo(function Transcript({
     captureMeasuredAnchor: (instance) =>
       captureTranscriptAnchor(instance, true, virtualNodesRef.current, isFollowingBottom()),
     resolveFoldMemberId: (key) => {
+      const directIndex = nodeIndexesRef.current.get(key);
+      if (directIndex !== undefined) {
+        const directNode = virtualNodesRef.current[directIndex];
+        if (directNode?.kind === 'history-fold') {
+          return anchorIdentityForNode(directNode).memberId;
+        }
+      }
       for (const [id, hit] of locateIndexFor(virtualNodesRef.current).blocks) {
         if (hit.foldId === key) return id;
       }
@@ -4165,7 +4172,7 @@ export const Transcript = memo(function Transcript({
         !isOlderInflight() &&
         !navRestorePendingRef.current &&
         pendingResetRestoreRef.current === null &&
-        rekeyedFoldAnchorRef.current === null &&
+        !(disclosureHoldRef.current?.isActive() === true) &&
         !isFollowingBottom()
       ) {
         let nextIndex = nodeIndexesRef.current.get(pendingPrepend.key);
@@ -4198,8 +4205,7 @@ export const Transcript = memo(function Transcript({
       wasAtEndBeforeRender &&
       isFollowingBottom() &&
       !navRestorePendingRef.current &&
-      pendingResetRestoreRef.current === null &&
-      rekeyedFoldAnchorRef.current === null
+      pendingResetRestoreRef.current === null
     ) {
       syncContentHeight(virtualizer);
       if (scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop > 0.5) {
@@ -4327,44 +4333,6 @@ export const Transcript = memo(function Transcript({
       }
     }
   }, [controller, agentId, state.sessionId, visible, visibleCutStepsEntries]);
-  const departingRef = useRef(false);
-  const captureRekeyedFold = useCallback((row: HTMLDivElement) => {
-    const scroll = scrollRef.current;
-    if (departingRef.current || !visibleRef.current || navRestorePendingRef.current || isOwningPrepend() || scroll === null || !row.isConnected) return;
-    const fold = row.querySelector('[data-history-fold-open]')?.closest<HTMLElement>('[data-block-id]');
-    const oldKey = fold?.dataset['blockId'];
-    if (oldKey === undefined || nodeIndexesRef.current.has(oldKey)
-      || scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= TRANSCRIPT_END_THRESHOLD) return;
-    const viewport = scroll.getBoundingClientRect();
-    const firstVisible = [...scroll.querySelectorAll<HTMLElement>('[data-transcript-virtual-item]')]
-      .filter(element => element.getBoundingClientRect().bottom > viewport.top)
-      .toSorted((left, right) => left.getBoundingClientRect().top - right.getBoundingClientRect().top)[0];
-    if (firstVisible !== row) return;
-    const member = [...row.querySelectorAll<HTMLElement>('[data-fold-member], [data-fold-member] [data-block-id]')].find(element => {
-      const id = element.dataset['blockId'];
-      const box = element.getBoundingClientRect();
-      return id !== undefined && locateIndexFor(virtualNodesRef.current).blocks.has(id) && box.bottom > viewport.top && box.top < viewport.bottom;
-    });
-    if (member === undefined) return;
-    rekeyedFoldAnchorRef.current?.controller.abort();
-    rekeyedFoldAnchorRef.current = { blockId: member.dataset['blockId']!, offset: viewport.top - member.getBoundingClientRect().top,
-      intent: readingIntentRef.current, controller: new AbortController(), started: false };
-  }, [isOwningPrepend]);
-  useLayoutEffect(() => {
-    const anchor = rekeyedFoldAnchorRef.current;
-    if (anchor === null || anchor.started) return;
-    anchor.started = true;
-    const releaseHold = holdProgrammaticScroll('resize');
-    void settleRestoredAnchor(scrollRef.current, () => {
-      const hit = locateIndexFor(virtualNodesRef.current).blocks.get(anchor.blockId);
-      return hit === undefined ? undefined : { index: hit.index, blockId: anchor.blockId };
-    }, anchor.offset, () => anchor.controller.signal.aborted || readingIntentRef.current !== anchor.intent || !visibleRef.current, virtualizer, 4, scrollOps)
-      .catch(() => undefined).finally(() => {
-        releaseHold();
-        if (rekeyedFoldAnchorRef.current === anchor) rekeyedFoldAnchorRef.current = null;
-      });
-  }, [virtualNodes, virtualizer, holdProgrammaticScroll, scrollOps]);
-  useEffect(() => () => { rekeyedFoldAnchorRef.current?.controller.abort(); }, []);
   /**
    * A click on a row's own disclosure is the reader choosing to read that row,
    * not content arriving at the end. Immediately release follow mode and lock
@@ -4375,7 +4343,6 @@ export const Transcript = memo(function Transcript({
   const handleDisclosureClick = useCallback((event: ReactMouseEvent<HTMLDivElement>) => {
     const trigger = findDisclosureTrigger(event.target, scrollRef.current);
     if (trigger === null) return;
-    rekeyedFoldAnchorRef.current?.controller.abort();
     releaseFollow();
     if (viewportAnchorRef.current.atEnd) {
       viewportAnchorRef.current = { ...viewportAnchorRef.current, atEnd: false };
@@ -5005,14 +4972,12 @@ export const Transcript = memo(function Transcript({
   // Freeze source geometry before the virtualizer's layout cleanup detaches
   // its scroll element and publishes a temporary end anchor.
   useInsertionEffect(() => () => {
-    departingRef.current = true;
     readingIntentRef.current += 1;
     clearOlderIntent();
     departingReadingAnchorRef.current = visibleRef.current && scrollRef.current?.isConnected === true && virtualizer.scrollElement === scrollRef.current
       ? captureTranscriptAnchor(virtualizer, true, virtualNodesRef.current, isFollowingBottom()) : navViewportAnchorRef.current;
   }, [reading.visitId, virtualizer, isFollowingBottom, clearOlderIntent]);
   useLayoutEffect(() => {
-    departingRef.current = false;
     departingReadingAnchorRef.current = null;
   }, [reading.visitId]);
   useEffect(() => { setReadingRestoreFailed(null); }, [reading.visitId]);
@@ -5231,42 +5196,6 @@ export const Transcript = memo(function Transcript({
     closeFind();
   }, [findOpen, closeFind]);
 
-  // ---- reading hold: an auto-fold never pulls rows from under the reader ----
-  // Scrolled up (off the end) in the live turn, the rows on screen keep their
-  // place: they are held out of the fold until the reader is back at the end,
-  // then fold together. A fold forming above the viewport is absorbed by the
-  // virtualizer's anchor (keys and offsets survive), so it does not move them.
-  const liveProcessKeys = useMemo(() => {
-    const keys = new Set<string>();
-    if (liveTurnId === undefined) return keys;
-    for (const node of groupedNodes) {
-      if (
-        node.kind === 'history-fold' ||
-        node.kind === 'user' ||
-        node.kind === 'assistant' ||
-        node.kind === 'turn-gap' ||
-        isInternalHarnessBoilerplate(node)
-      ) {
-        continue;
-      }
-      if (normalizeTurnId(displayNodeTurnId(node) ?? '') === liveTurnId) keys.add(node.id);
-    }
-    return keys;
-  }, [groupedNodes, liveTurnId]);
-  useLayoutEffect(() => {
-    const anchor = viewportAnchorRef.current;
-    if (anchor.atEnd) {
-      if (heldRows.size > 0) setHeldRows(EMPTY_HELD);
-      return;
-    }
-    const onScreen = virtualizer.getVirtualItems()
-      .map((item) => virtualNodes[item.index])
-      .filter((node): node is TimelineNode => node !== undefined && liveProcessKeys.has(node.id))
-      .map((node) => node.id);
-    const missing = onScreen.filter((id) => !heldRows.has(id));
-    if (missing.length > 0) setHeldRows((previous) => new Set([...previous, ...missing]));
-  });
-
   // The message view asked to see a turn's process: once the process rows
   // are on the page, land on the exact block (or the turn when it has none).
   useEffect(() => {
@@ -5450,7 +5379,7 @@ export const Transcript = memo(function Transcript({
     failedTailTurnId,
     subagentFormOverrides: cardForms,
     onToggleSubagentForm: handleToggleSubagentForm,
-    openFolds,
+    openFolds: effectiveOpenFolds,
     onToggleFold: handleToggleFold,
     onResolveApproval,
     onAnswerQuestion,
@@ -5483,7 +5412,7 @@ export const Transcript = memo(function Transcript({
     failedTailTurnId,
     cardForms,
     handleToggleSubagentForm,
-    openFolds,
+    effectiveOpenFolds,
     handleToggleFold,
     onResolveApproval,
     onAnswerQuestion,
@@ -5642,7 +5571,6 @@ export const Transcript = memo(function Transcript({
             virtualNodes={virtualNodes}
             virtualizer={virtualizer}
             previousLastIndex={previousLastIndex}
-            onDetach={captureRekeyedFold}
             topEdge={topEdgeProps}
             blockById={blockById}
             detailLoads={state.detailLoads}

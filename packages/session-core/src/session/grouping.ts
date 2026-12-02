@@ -22,6 +22,7 @@ import type {
 import type { AgentForest } from './agentTree';
 import {
   effectiveSubagentStatus,
+  isCommitmentTool,
   isCrossThreadUserBlock,
   isLiveSubagentStatus,
   isPeerThreadSendTool,
@@ -50,6 +51,7 @@ import type {
 
 export {
   effectiveSubagentStatus,
+  isCommitmentTool,
   isCrossThreadUserBlock,
   isLiveSubagentStatus,
   isPeerThreadSendTool,
@@ -89,9 +91,9 @@ export interface ToolGroup {
 export type DisplayNode = Block | ToolGroup | HistoryFold | SubagentGroup | MediaRun | SubagentEnding;
 
 /**
- * Two or more subagents dispatched together while at least one still runs:
- * one head line ("Dispatched 4 subagents · 2/4 done") with a row per agent.
- * Once all settle, the members join the surrounding fold like any process.
+ * Two or more consecutive subagents dispatched in the same turn: one head line
+ * ("Dispatched 4 subagents · 2/4 done") with a row per agent. Stays grouped as
+ * a compact milestone even after every member settles.
  */
 export interface SubagentGroup {
   readonly kind: 'subagent-group';
@@ -143,6 +145,8 @@ export interface HistoryFold {
   readonly durationMs: number | undefined;
   /** Delivered AgentSend messages folded in this contiguous process stretch, grouped by target agent. */
   readonly sentMessages?: readonly { readonly subagentId: string; readonly name: string; readonly count: number }[];
+  /** Set to `'steer'` when this fold captures superseded pre-steer process steps. */
+  readonly reason?: 'steer';
 }
 
 /** What a fold can hold. */
@@ -279,6 +283,7 @@ function foldable(
     case 'tool-group':
       return !groupHasRunning(node);
     case 'tool':
+      if (isCommitmentTool(node)) return false;
       if (isStandaloneCommTool(node)) return isFoldableCommTool(node, options);
       return node.status !== 'running';
     case 'user':
@@ -292,7 +297,7 @@ function foldable(
     case 'thinking':
       return !node.streaming;
     case 'subagent':
-      return !subagentLive(node, forest, latestCardIdByAgent);
+      return false;
     case 'system-reminder':
     case 'skill':
       return true;
@@ -303,7 +308,7 @@ function foldable(
     case 'notice':
       return classifyNoticePlacement(node, noticePlacementContext) === 'foldable';
     case 'approval':
-      return node.resolution !== undefined;
+      return false;
     case 'question':
       return false;
     default:
@@ -330,6 +335,7 @@ function buildFold(
   forest?: AgentForest,
   latestCardIdByAgent?: ReadonlyMap<string, string>,
   explicitTurnIds?: readonly string[],
+  reason?: HistoryFold['reason'],
 ): HistoryFold {
   let steps = 0;
   let thoughts = 0;
@@ -387,6 +393,7 @@ function buildFold(
     turnIds: turnIds.length > 1 ? turnIds : undefined,
     members: run,
     steps, thoughts, agents, agentsDone, notes, failed, durationMs: duration, sentMessages,
+    reason,
   };
 }
 
@@ -689,6 +696,12 @@ export interface FoldOptions {
   readonly timelineRoomMessage?: TimelineRoomMessageDisplay;
   /** User preference for settled mid-turn assistant prose (`fold` folds non-final interim prose into `HistoryFold`). */
   readonly timelineMidTurnProse?: TimelineMidTurnProseDisplay;
+  /**
+   * Armed round turn ID whose real process steps stay unfolded while running
+   * and after settling until the next turn advances the epoch. Internal harness
+   * boilerplate and superseded pre-steer stretches still fold immediately.
+   */
+  readonly keepOpenTurnId?: string;
 }
 
 function latestSubagentCardIds(nodes: readonly DisplayNode[]): ReadonlyMap<string, string> {
@@ -772,7 +785,7 @@ function gatherRows(
         members.push(next);
         index += 1;
       }
-      if (members.length >= 2 && members.some((member) => subagentLive(member, forest, latestCardIdByAgent))) {
+      if (members.length >= 2) {
         out.push({ kind: 'subagent-group', id: `agents-${members[0]!.id}`, turnId: turn, members });
       } else {
         out.push(...members);
@@ -811,15 +824,28 @@ export function isInternalHarnessBoilerplate(node: {
   return false;
 }
 
+function isDeliveredMidTurnSteerUser(node: DisplayNode): boolean {
+  return (
+    node.kind === 'user' &&
+    node.promptStatus === undefined &&
+    node.steerStatus === undefined &&
+    node.optimisticStatus === undefined &&
+    (node.promptOutcome === undefined || (node.promptOutcome.inHistory ?? node.promptOutcome.delivered) === true) &&
+    node.branchFold === undefined &&
+    !isCrossThreadUserBlock(node) &&
+    !isRoomUserBlock(node)
+  );
+}
+
 /**
- * Fold settled process: each run of ≥2 consecutive process rows of one turn
- * (tools, including ordinary memory tools, read runs, shell, thinking,
- * settled subagents, reminders, settled decisions, engine notes), or a single
- * completed shell, becomes one `HistoryFold`. In the latest turn
- * (`liveTurnId`) the newest process row stays out, as does anything still
- * running or held by `keepOpen`; the next row to arrive folds it in. A run
- * breaks at anything the user reads: messages, dividers, image rows, live
- * subagent groups, and an interaction that is still open.
+ * Fold settled process: each run of ≥2 consecutive mechanical process rows of
+ * one turn (tools, read runs, shell, thinking, reminders, engine notes), or a
+ * single completed shell, becomes one `HistoryFold`. Business milestones
+ * (`subagent` / `subagent-group`, `approval`, `question`, commitment tools)
+ * always stay visible inline. When `keepOpenTurnId` is set (armed round epoch),
+ * that round's real process steps remain open until a newer turn starts, while
+ * internal harness boilerplate and superseded pre-steer stretches (`reason:
+ * 'steer'`) still fold immediately.
  */
 export function foldHistory(
   nodes: readonly DisplayNode[],
@@ -827,6 +853,7 @@ export function foldHistory(
   options: FoldOptions = {},
 ): DisplayNode[] {
   const live = normTurn(liveTurnId);
+  const keepOpenTurn = normTurn(options.keepOpenTurnId);
   const forest = options.forest;
   const protectedBlockIds =
     options.protectedBlockIds !== undefined && options.protectedBlockIds.size > 0
@@ -837,6 +864,27 @@ export function foldHistory(
     nodes.filter((node): node is Block => node.kind !== 'tool-group' && node.kind !== 'history-fold' && node.kind !== 'subagent-group' && node.kind !== 'media-run' && node.kind !== 'subagent-ended'),
   );
   const rows = gatherRows(nodes, live, forest, latestCardIdByAgent, protectedBlockIds);
+  // Detect mid-turn delivered user steers: any delivered human user block that
+  // lands within the same turn AFTER earlier non-boilerplate work supersedes
+  // the pre-steer process stretch of that turn.
+  const seenWorkByTurn = new Set<string>();
+  const lastMidTurnSteerIndexByTurn = new Map<string, number>();
+  for (let index = 0; index < rows.length; index += 1) {
+    const node = rows[index]!;
+    const turn = node.kind === 'history-fold'
+      ? normTurn(node.turnIds?.at(-1) ?? node.turnId)
+      : normTurn(foldTurnId(node));
+    if (turn === undefined) continue;
+    if (isDeliveredMidTurnSteerUser(node)) {
+      if (seenWorkByTurn.has(turn)) {
+        lastMidTurnSteerIndexByTurn.set(turn, index);
+      }
+      continue;
+    }
+    if (node.kind !== 'user' && !isInternalHarnessBoilerplate(node)) {
+      seenWorkByTurn.add(turn);
+    }
+  }
   let midTurnAssistantIds: ReadonlySet<string> | undefined;
   if (options.timelineMidTurnProse === 'fold') {
     const ids = new Set<string>();
@@ -887,24 +935,32 @@ export function foldHistory(
     node.kind === 'thinking' ||
     node.kind === 'tool' ||
     node.kind === 'tool-group' ||
-    node.kind === 'subagent' ||
     node.kind === 'assistant' ||
     isFoldedCommRow(node, options);
   const out: DisplayNode[] = [];
   let run: Row[] = [];
   let runTurn: string | undefined;
+  let runReason: HistoryFold['reason'];
   const flush = () => {
+    const hasRealProcess = run.some(isSingleFoldableProcess);
     const shouldFold =
       run.length >= HISTORY_FOLD_MIN ||
       run.some((node) => node.kind === 'shell' || node.kind === 'assistant' || isFoldedCommRow(node, options)) ||
       (run.length === 1 && isInternalHarnessBoilerplate(run[0]!)) ||
+      (runReason === 'steer' && hasRealProcess) ||
       (foldSingleProcess && run.length === 1 && isSingleFoldableProcess(run[0]!));
-    if (shouldFold) out.push(buildFold(run, runTurn, forest, latestCardIdByAgent));
-    else out.push(...run);
+    if (shouldFold) {
+      const effectiveReason = runReason === 'steer' && hasRealProcess ? 'steer' : undefined;
+      out.push(buildFold(run, runTurn, forest, latestCardIdByAgent, undefined, effectiveReason));
+    } else {
+      out.push(...run);
+    }
     run = [];
     runTurn = undefined;
+    runReason = undefined;
   };
-  for (const node of rows) {
+  for (let index = 0; index < rows.length; index += 1) {
+    const node = rows[index]!;
     if (node.kind === 'history-fold' || node.kind === 'subagent-group' || node.kind === 'media-run') {
       flush();
       out.push(node);
@@ -917,16 +973,27 @@ export function foldHistory(
     }
     const turn = normTurn(foldTurnId(node));
     const boilerplate = isInternalHarnessBoilerplate(node);
+    const steerCutIndex = turn === undefined ? undefined : lastMidTurnSteerIndexByTurn.get(turn);
+    const beforeSteer = steerCutIndex !== undefined && index < steerCutIndex;
+    const heldByOpenRound = keepOpenTurn !== undefined && turn === keepOpenTurn && !boilerplate && !beforeSteer;
     const heldByNewest =
       node.id === newest &&
       !boilerplate &&
+      !beforeSteer &&
       !(foldSingleProcess && node.kind === 'thinking' && !node.streaming);
-    const held = turn === live && !boilerplate && (heldByNewest || keepOpen?.has(node.id) === true);
+    const heldByLive =
+      turn === live &&
+      !boilerplate &&
+      !beforeSteer &&
+      (heldByNewest || keepOpen?.has(node.id) === true);
+    const held = heldByOpenRound || heldByLive;
     const eligible = (turn !== undefined || boilerplate) && !held && foldable(node, forest, latestCardIdByAgent, noticePlacementContext, options, midTurnAssistantIds);
-    if (!eligible || (run.length > 0 && turn !== runTurn)) flush();
+    const nextReason: HistoryFold['reason'] = beforeSteer ? 'steer' : undefined;
+    if (!eligible || (run.length > 0 && (turn !== runTurn || nextReason !== runReason))) flush();
     if (eligible) {
       run.push(node);
       runTurn = turn;
+      runReason = nextReason;
     } else {
       out.push(node);
     }
@@ -935,7 +1002,7 @@ export function foldHistory(
   const coalesced: DisplayNode[] = [];
   for (const node of out) {
     const prev = coalesced.at(-1);
-    if (prev?.kind === 'history-fold' && node.kind === 'history-fold') {
+    if (prev?.kind === 'history-fold' && node.kind === 'history-fold' && prev.reason === node.reason) {
       const mergedTurnIds = [
         ...(prev.turnIds ?? (prev.turnId === undefined ? [] : [prev.turnId])),
         ...(node.turnIds ?? (node.turnId === undefined ? [] : [node.turnId])),
@@ -946,6 +1013,7 @@ export function foldHistory(
         forest,
         latestCardIdByAgent,
         mergedTurnIds,
+        prev.reason,
       );
       continue;
     }
@@ -1064,7 +1132,7 @@ export function stepObject(block: ToolBlock): StepObject {
 
 /** A pure read: a settled tool call that only looks at the world. */
 export function isReadStep(block: Block): block is ToolBlock {
-  if (block.kind !== 'tool' || isStandaloneCommTool(block)) return false;
+  if (block.kind !== 'tool' || isStandaloneCommTool(block) || isCommitmentTool(block)) return false;
   // An image the agent looked at is its own row (see `MediaRun`), not a read.
   return READ_VERBS.has(stepObject(block).verb) && !isMediaTool(block);
 }

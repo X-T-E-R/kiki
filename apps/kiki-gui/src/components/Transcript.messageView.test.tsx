@@ -1059,8 +1059,8 @@ describe('message view (Bot mode)', () => {
         view.container.querySelector<HTMLButtonElement>('[data-history-fold] [data-activity-toggle]')!.click();
       });
       expect(view.container.querySelector('[data-fold-mid-turn-prose="a-mid"]')?.textContent).toContain('我先查配置文件并联系测试机。');
-      expect(view.container.querySelector('[data-history-fold-members] [data-block-id="u-peer"]')).not.toBeNull();
-      expect(view.container.querySelector('[data-history-fold-members] [data-block-id="b-err"]')).not.toBeNull();
+      expect(view.container.querySelector('[data-fold-member][data-block-id="u-peer"]')).not.toBeNull();
+      expect(view.container.querySelector('[data-fold-member][data-block-id="b-err"]')).not.toBeNull();
 
       // Message View also respects quietSettledErrors and folded cross-thread/room rows.
       const msgView = await render(timeline(blocks, 'message'));

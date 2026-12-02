@@ -42,13 +42,14 @@ import {
   rowSpacing,
   timelineNodesEqual,
   virtualNodeKey,
+  type HistoryFoldMemberNode,
   type RenderNode,
   type SenderIdentity,
   type TranscriptVirtualNode,
 } from './useTimelineRows';
 
 export interface TranscriptProcessRowProps {
-  node: RenderNode;
+  node: RenderNode | HistoryFoldMemberNode;
   agentId: string;
   readOnly: boolean;
   approvalShortcutHints: boolean;
@@ -198,7 +199,7 @@ export function MeasuredTranscriptRow({
   index: number;
   rowKey: string;
   virtualizer: Virtualizer<HTMLDivElement, HTMLDivElement>;
-  onDetach: (element: HTMLDivElement) => void;
+  onDetach?: (element: HTMLDivElement) => void;
   /** The row was appended after the previous commit's last row. Read once, at mount. */
   arriving: boolean;
   children: ReactNode;
@@ -206,7 +207,7 @@ export function MeasuredTranscriptRow({
   const rowRef = useRef<HTMLDivElement | null>(null);
   const [entering] = useState(arriving);
   const measure = useCallback((element: HTMLDivElement | null) => {
-    if (element === null && rowRef.current !== null) onDetach(rowRef.current);
+    if (element === null && rowRef.current !== null) onDetach?.(rowRef.current);
     if (element !== null && !entering) {
       element.querySelectorAll<HTMLElement>('.anim-enter').forEach((entrance) => { entrance.style.animation = 'none'; });
     }
@@ -255,7 +256,7 @@ interface DispatchedRowProps<TRowActions> {
   readonly index: number;
   readonly rowKey: string;
   readonly virtualizer: Virtualizer<HTMLDivElement, HTMLDivElement>;
-  readonly onDetach: (element: HTMLDivElement) => void;
+  readonly onDetach?: (element: HTMLDivElement) => void;
   readonly arriving: boolean;
   readonly first: boolean;
   readonly topEdge: TranscriptTopEdgeProps | undefined;
@@ -450,7 +451,7 @@ function DispatchedTranscriptRowInner<TRowActions>({
               ? <QuestionSpeakerHead />
               : null}
             <ProcessRow
-              node={node as RenderNode}
+              node={node as RenderNode | HistoryFoldMemberNode}
               agentId={shared.agentId}
               readOnly={shared.readOnly}
               approvalShortcutHints={shared.approvalShortcutHints}
@@ -461,7 +462,11 @@ function DispatchedTranscriptRowInner<TRowActions>({
               rowActions={shared.rowActions}
               latestFinalAssistantId={shared.latestFinalAssistantId}
               executionBadge={executionBadge}
-              stoppedTailTurnId={node.kind === 'assistant' ? shared.stoppedTailTurnId : undefined}
+              stoppedTailTurnId={
+                (node.kind === 'assistant' || (node.kind === 'history-fold-member' && node.member.kind === 'assistant'))
+                  ? shared.stoppedTailTurnId
+                  : undefined
+              }
               superseded={nodeSuperseded}
               failedTailTurnId={shared.failedTailTurnId}
               subagentFormOverrides={shared.subagentFormOverrides}
@@ -557,7 +562,7 @@ export function TranscriptRowDispatcher<TRowActions>({
   readonly virtualNodes: readonly TranscriptVirtualNode[];
   readonly virtualizer: Virtualizer<HTMLDivElement, HTMLDivElement>;
   readonly previousLastIndex: number | undefined;
-  readonly onDetach: (element: HTMLDivElement) => void;
+  readonly onDetach?: (element: HTMLDivElement) => void;
   readonly topEdge: TranscriptTopEdgeProps;
   readonly blockById: ReadonlyMap<string, Block>;
   readonly detailLoads: SessionViewState['detailLoads'];
@@ -616,14 +621,15 @@ export function TranscriptRowDispatcher<TRowActions>({
       node !== undefined && nodeContainsTurnGap(node)
         ? gapLoadStatus === 'error' ? 'error' : gapLoadStatus === 'loading' ? 'loading' : 'idle'
         : undefined;
+    const innerNode = node?.kind === 'history-fold-member' ? node.member : node;
     const nodeSuperseded =
-      node === undefined
+      innerNode === undefined
         ? false
-        : node.kind === 'notice' && (node.compactionPhase === 'failed' || node.compactionPhase === 'interrupted' || node.compactionFailure !== undefined)
-          ? supersededIncidents.isCompactionSuperseded(node.id)
-          : node.kind === 'notice' && node.modelSwitch?.state === 'failed'
-            ? supersededIncidents.isModelSwitchSuperseded(node.id)
-            : node.kind === 'tool' || node.kind === 'media-run'
+        : innerNode.kind === 'notice' && (innerNode.compactionPhase === 'failed' || innerNode.compactionPhase === 'interrupted' || innerNode.compactionFailure !== undefined)
+          ? supersededIncidents.isCompactionSuperseded(innerNode.id)
+          : innerNode.kind === 'notice' && innerNode.modelSwitch?.state === 'failed'
+            ? supersededIncidents.isModelSwitchSuperseded(innerNode.id)
+            : innerNode.kind === 'tool' || innerNode.kind === 'media-run'
               ? (virtualItem.index < lastWorkOrReplyVirtualIndex || supersededIncidents.isTurnSuperseded(normalizedTurnId))
               : supersededIncidents.isTurnSuperseded(normalizedTurnId);
     const foldOpen = node?.kind === 'history-fold' && shared.openFolds.has(node.id);
@@ -633,7 +639,7 @@ export function TranscriptRowDispatcher<TRowActions>({
         (normalizedTurnId !== undefined && incompleteTurns.has(normalizedTurnId)) ||
         node.turnIds?.some((id) => incompleteTurns.has(id)) === true
       );
-    const noticePlacement = node?.kind === 'notice' ? classifyNoticePlacement(node, noticePlacementContext) : undefined;
+    const noticePlacement = innerNode?.kind === 'notice' ? classifyNoticePlacement(innerNode, noticePlacementContext) : undefined;
     const offshoots =
       node !== undefined && (node.kind === 'user' || node.kind === 'assistant')
         ? offshootsByBlockId?.get(node.id)

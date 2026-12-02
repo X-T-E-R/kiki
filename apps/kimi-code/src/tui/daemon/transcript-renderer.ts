@@ -1164,7 +1164,7 @@ function summarizeNode(
         lead: leadParts.join(' · '),
       };
     }
-    const parts = ['Worked'];
+    const parts = [node.reason === 'steer' ? 'Worked before steer' : 'Worked'];
     if (node.steps > 0) parts.push(`${node.steps} ${node.steps === 1 ? 'step' : 'steps'}`);
     if (node.thoughts > 0) parts.push(`${node.thoughts} ${node.thoughts === 1 ? 'thought' : 'thoughts'}`);
     if (node.agents > 0) parts.push(`${node.agents} ${node.agents === 1 ? 'agent' : 'agents'}`);

@@ -1376,15 +1376,15 @@ describe('DaemonTranscriptRenderer', () => {
     );
 
     const output = frame();
-    expect(output).toContain('▸ Worked · 3 agents');
+    expect(output).toContain('▸ Agents · 3/3 done · explore, reviewer, worker');
     expect(output).not.toContain('Initial run succeeded');
     expect(output).toContain('Resumed run failed');
     expect(output).toContain('✗');
 
-    const workedSummary = container.children.find((child) => strip(child.render(100).join('\n')).includes('▸ Worked ·')) as {
+    const agentsSummary = container.children.find((child) => strip(child.render(100).join('\n')).includes('▸ Agents ·')) as {
       routeMouse?: (event: { leftClick: boolean }, line: number, col: number) => boolean;
     };
-    expect(workedSummary.routeMouse!({ leftClick: true }, 0, 4)).toBe(true);
+    expect(agentsSummary.routeMouse!({ leftClick: true }, 0, 4)).toBe(true);
     const expanded = frame();
     expect(expanded).toContain('✓ worker · Initial run succeeded');
     expect(expanded).toContain('▸ ✗ worker · Resumed run failed');

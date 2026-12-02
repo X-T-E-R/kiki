@@ -47,6 +47,49 @@ function commArgsRecord(value: unknown): Record<string, unknown> | undefined {
 }
 
 /**
+ * Commitment / state-mutating tools stay visible inline as business milestones
+ * rather than disappearing into `HistoryFold`:
+ * - `MemoryWrite` (carries inline Undo; `MemoryRead`/`MemorySearch` remain foldable)
+ * - `Cron` mutations (`action: 'create' | 'delete'`; `action: 'list'` remains foldable)
+ * - `Goal` mutations (`action: 'create' | 'update' | 'set_budget'`; `action: 'get'` remains foldable)
+ * - `BoardWrite`, `EnterPlanMode`, `ExitPlanMode`, `ThreadCreate`
+ */
+const ALWAYS_COMMITMENT_TOOLS: ReadonlySet<string> = new Set([
+  'MemoryWrite',
+  'BoardWrite',
+  'EnterPlanMode',
+  'ExitPlanMode',
+  'ThreadCreate',
+  'CronCreate',
+  'CronDelete',
+  'CreateGoal',
+  'UpdateGoal',
+  'SetGoalBudget',
+]);
+
+export function isCommitmentTool(block: ToolBlock): boolean {
+  if (block.toolCallId.startsWith('external:')) return false;
+  let toolName = block.name;
+  let args = commArgsRecord(block.args) ?? commArgsRecord(block.argsText);
+  if (toolName === 'CallTool') {
+    const wrapped = args?.['name'];
+    if (typeof wrapped !== 'string') return false;
+    toolName = wrapped;
+    args = commArgsRecord(args?.['arguments']) ?? commArgsRecord(args?.['args']);
+  }
+  if (ALWAYS_COMMITMENT_TOOLS.has(toolName)) return true;
+  if (toolName === 'Cron') {
+    const action = args?.['action'];
+    return action === 'create' || action === 'delete';
+  }
+  if (toolName === 'Goal') {
+    const action = args?.['action'];
+    return action === 'create' || action === 'update' || action === 'set_budget';
+  }
+  return false;
+}
+
+/**
  * Outbound cross-thread, room, or parent-notify sends (`ThreadSend`,
  * `AgentNotify`) stay visible as calm standalone communication rows unless the
  * user chooses to fold them.

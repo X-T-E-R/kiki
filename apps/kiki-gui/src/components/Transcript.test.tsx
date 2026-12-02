@@ -3004,7 +3004,7 @@ describe('live and event chrome', () => {
     const fold = container.querySelector('[data-history-fold]')!;
     expect(fold).not.toBeNull();
     await act(async () => { click(fold.querySelector('button')!); });
-    const shell = fold.querySelector('[data-shell]')!;
+    const shell = container.querySelector('[data-fold-member] [data-shell]')!;
     expect(shell.textContent).toContain('$ true');
     await act(async () => { click(shell.querySelector('button')!); });
     expect(shell.querySelector('pre')).toBeNull();
@@ -8388,10 +8388,15 @@ describe('a dispatch card lays out only the descendants it provably created', ()
     expect(groupRowIndex).toBeLessThan(turn2329RowIndex);
 
     await renderSettled(root, transcriptEl(state, { forest: makeForest('lost') }));
-    expect(container.querySelector('[data-subagent-group]')).toBeNull();
-    const fold = container.querySelector('[data-history-fold]');
-    expect(fold).not.toBeNull();
-    expect(fold?.textContent).toContain('5 subagents');
+    const settledGroup = container.querySelector('[data-subagent-group="5"]')!;
+    expect(settledGroup).not.toBeNull();
+    expect(settledGroup.getAttribute('data-subagent-group-done')).toBe('5');
+    expect(settledGroup.hasAttribute('data-subagent-group-settled')).toBe(true);
+    expect(settledGroup.querySelector('[data-subagent-group-status] [role="img"]')).toBeNull();
+    expect(settledGroup.textContent).toContain('5/5 done');
+    expect(settledGroup.textContent).toContain('2 failed');
+    // Settled subagents stay in their own calm milestone group rather than being swallowed into Worked.
+    expect(container.querySelector('[data-history-fold]')?.textContent ?? '').not.toContain('5 subagents');
   });
 });
 
@@ -8727,7 +8732,7 @@ describe('background task notification folding (TUI-01)', () => {
     const bashFailRow = taskRows.find((row) => row.textContent?.includes('Background command failed'));
     expect(bashFailRow).toBeDefined();
     expect(bashFailRow?.textContent).toContain('Build production bundle · exit 2');
-    expect(bashFailRow?.closest('[data-history-fold]')).not.toBeNull();
+    expect(bashFailRow?.closest('[data-fold-member]')).not.toBeNull();
     const unprovenRow = taskRows.find((row) => row.textContent?.includes('Task notification'));
     expect(unprovenRow).toBeDefined();
 
@@ -8755,7 +8760,10 @@ describe('background task notification folding (TUI-01)', () => {
 
     // Expanding the fold reveals the 2 delivered messages with individual message_id expandable details
     for (const fold of folds) {
-      await act(async () => { click(fold.querySelector('button')!); });
+      const toggle = fold.querySelector<HTMLElement>('[data-activity-toggle]') ?? fold.querySelector<HTMLElement>('button');
+      if (toggle !== null && toggle.getAttribute('aria-expanded') !== 'true') {
+        await act(async () => { click(toggle); });
+      }
     }
     const deliveredRows = [...container.querySelectorAll('[data-agent-message-delivery="delivered"]')].map(
       (node) => node.closest('[data-agent-event="sent"]')!,
@@ -9166,9 +9174,9 @@ describe('read-run folding (fold-steps)', () => {
       expect(run.querySelector('.spinner')).not.toBeNull();
       expect(fold.querySelector('.spinner')).toBeNull();
       await act(async () => { click(fold.querySelector('button')!); });
-      expect(fold.querySelector('[data-tool-id="memory-old"]')).not.toBeNull();
-      expect(fold.querySelector('[data-tool-id="search-old"]')).not.toBeNull();
-      expect(fold.querySelector('[data-tool-id="plan"]')).toBeNull();
+      expect(container.querySelector('[data-fold-member] [data-tool-id="memory-old"]')).not.toBeNull();
+      expect(container.querySelector('[data-fold-member] [data-tool-id="search-old"]')).not.toBeNull();
+      expect(container.querySelector('[data-fold-member] [data-tool-id="plan"]')).toBeNull();
       expect(run.querySelector('[data-tool-id="memory-old"]')).toBeNull();
     });
   });
@@ -9385,7 +9393,7 @@ describe('settled history folds and the unified locate entry', () => {
     const rect = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
       const scroll = this.closest<HTMLElement>('[data-transcript-scroll]');
       const row = this.closest<HTMLElement>('[data-transcript-virtual-item]');
-      const memberInset = this.dataset['blockId'] === 'th1' && this.closest('[data-history-fold-members]') !== null ? 64 : 0;
+      const memberInset = this.dataset['blockId'] === 'th1' && this.hasAttribute('data-fold-member') ? 0 : 0;
       const top = row === null ? 0 : virtualItemStart(row) + memberInset - (scroll?.scrollTop ?? 0);
       return { x: 0, y: top, top, bottom: top + this.offsetHeight, left: 0, right: 760, width: 760, height: this.offsetHeight, toJSON: () => ({}) };
     });
@@ -9419,7 +9427,7 @@ describe('settled history folds and the unified locate entry', () => {
       settled = true;
       await act(async () => { await router.navigate(-1); });
       await settleReadingFrames();
-      const target = probe.container.querySelector<HTMLElement>('[data-history-fold-members] [data-block-id="th1"]');
+      const target = probe.container.querySelector<HTMLElement>('[data-fold-member][data-block-id="th1"]');
       expect(target).not.toBeNull();
       expect(probe.container.querySelector('[data-reading-restore-retry]')).toBeNull();
       expect(target!.getBoundingClientRect().top).toBeCloseTo(-17, 0);
@@ -9472,7 +9480,7 @@ describe('settled history folds and the unified locate entry', () => {
     expect(container.querySelector('[data-block-id="tool1a"]')).toBeNull();
     expect(container.querySelector('[data-block-id="tool2a"]')).toBeNull();
     await act(async () => { click(folds[0]!.querySelector('[data-activity-toggle]')!); });
-    expect(container.querySelector('[data-history-fold-members] [data-block-id="tool1a"]')).not.toBeNull();
+    expect(container.querySelector('[data-fold-member][data-block-id="tool1a"]')).not.toBeNull();
   });
 
   it.each(['tools', 'read-group'] as const)('inherits an expanded %s fold and its reader across canonical prefixes until explicitly collapsed', async (kind) => {
@@ -9501,7 +9509,8 @@ describe('settled history folds and the unified locate entry', () => {
         await render(['canonical-prefix']);
         expect(fold().closest<HTMLElement>('[data-block-id]')!.dataset['blockId']).not.toBe(originalKey);
         expect(fold().hasAttribute('data-history-fold-open')).toBe(true);
-        expect(fold().querySelectorAll('[data-fold-member]').length).toBeGreaterThan(0);
+        const rekeyedFoldId = fold().closest<HTMLElement>('[data-block-id]')!.dataset['blockId'];
+        expect(container.querySelectorAll(`[data-fold-member][data-fold-parent="${rekeyedFoldId}"]`).length).toBeGreaterThan(0);
         expect(container.querySelectorAll('[data-history-fold-open]')).toHaveLength(1);
         expect(begin).toHaveBeenCalledTimes(readers);
         expect(release).not.toHaveBeenCalled();
@@ -9858,7 +9867,8 @@ describe('settled history folds and the unified locate entry', () => {
       outcome = await locateInTimeline({ kind: 'block', blockId: 'tool5a' }, { sessionId: 'session_locate', agentId, notify: false });
     });
     expect(outcome).toEqual({ status: 'found' });
-    expect(container.querySelector('[data-history-fold-open] [data-block-id="tool5a"]')).not.toBeNull();
+    expect(container.querySelector('[data-history-fold-open]')).not.toBeNull();
+    expect(container.querySelector('[data-fold-member][data-block-id="tool5a"]')).not.toBeNull();
     expect(onLoadOlder).not.toHaveBeenCalled();
 
     await act(async () => {
@@ -10099,10 +10109,10 @@ describe('settled history folds and the unified locate entry', () => {
       expect(fold.querySelector('[data-history-fold-incomplete]')).not.toBeNull();
       expect(container.querySelector('[data-turn-gap="between"]')).toBeNull();
       await act(async () => { click(fold.querySelector('[data-activity-toggle]')!); });
-      const memberIds = [...container.querySelectorAll<HTMLElement>('[data-history-fold-members] > [data-fold-member]')]
+      const memberIds = [...container.querySelectorAll<HTMLElement>('[data-fold-member]')]
         .map((el) => el.dataset['blockId']);
       expect(memberIds).toEqual(['tool-head', 'turn-gap-t4', 'tool-tail']);
-      expect(container.querySelector('[data-history-fold-members] [data-turn-gap="between"]')).not.toBeNull();
+      expect(container.querySelector('[data-fold-member] [data-turn-gap="between"]')).not.toBeNull();
     } finally {
       const releases = [...previewReleases.values()].flat();
       await act(async () => { root.render(null); });
@@ -10758,34 +10768,51 @@ describe('folding the live turn and what the agent looked at (FOLDING.md)', () =
   });
   const user = { ...userBlock({ id: 'u1', text: 'go' }), turnId: 't1' } as Block;
 
-  it('folds the live turn’s settled work behind one line and keeps its newest row out', async () => {
-    const container = await renderTranscript([user, step('s1'), step('s2'), step('s3')], undefined, { busy: true });
+  it('keeps the live round unfolded while running and after settling, then folds it once the next turn starts', async () => {
+    const { root, container } = makeRoot();
+    await renderSettled(root, virtualTranscript(transcriptState([user, step('s1'), step('s2'), step('s3')], { busy: true })));
+    // Mid-turn: no musical-chairs folding.
+    expect(container.querySelector('[data-history-fold]')).toBeNull();
+    expect(container.querySelector('[data-block-id="s1"]')).not.toBeNull();
+    expect(container.querySelector('[data-block-id="s2"]')).not.toBeNull();
+    expect(container.querySelector('[data-block-id="s3"]')).not.toBeNull();
+
+    // Settled: stays open without snap-collapsing.
+    await renderSettled(root, virtualTranscript(transcriptState([user, step('s1'), step('s2'), step('s3'), assistantBlock('a1', 'Done', { turnId: 't1' })], { busy: false })));
+    expect(container.querySelector('[data-history-fold]')).toBeNull();
+    expect(container.querySelector('[data-block-id="s1"]')).not.toBeNull();
+
+    // Next turn starts: prior completed round folds cleanly.
+    const nextUser = { ...userBlock({ id: 'u2', text: 'next' }), turnId: 't2' } as Block;
+    await renderSettled(root, virtualTranscript(transcriptState([user, step('s1'), step('s2'), step('s3'), assistantBlock('a1', 'Done', { turnId: 't1' }), nextUser, step('s4', 't2')], { busy: true })));
     const fold = container.querySelector('[data-history-fold]');
-    expect(fold?.textContent).toContain('2 steps');
-    expect(container.querySelector('[data-history-fold] [data-block-id="s1"]')).toBeNull();
-    // The newest row stays in view until the next one arrives.
-    expect(container.querySelector('[data-block-id="s3"]')?.closest('[data-history-fold]')).toBeNull();
+    expect(fold?.textContent).toContain('3 steps');
+    expect(container.querySelector('[data-block-id="s1"]')).toBeNull();
+    expect(container.querySelector('[data-block-id="s4"]')).not.toBeNull();
   });
 
   it('reports a fold holding a failure in the summary text without painting a trailing failed outcome glyph', async () => {
     const failed: Block = { ...step('s2'), status: 'error', isError: true } as Block;
-    const bad = await renderTranscript([user, step('s1'), failed, step('s3')], undefined, { busy: true });
+    const bad = await renderTranscript([user, step('s1'), failed, step('s3')], undefined, { busy: false });
     expect(bad.querySelector('[data-history-fold]')?.textContent).toContain('1 failed');
     expect(bad.querySelector('[data-history-fold] [data-outcome]')).toBeNull();
-    const clean = await renderTranscript([user, step('s1'), step('s2'), step('s3')], undefined, { busy: true });
+    const clean = await renderTranscript([user, step('s1'), step('s2'), step('s3')], undefined, { busy: false });
     expect(clean.querySelector('[data-history-fold] [data-outcome]')).toBeNull();
   });
 
-  it('never closes a fold the reader opened when the turn moves on', async () => {
+  it('never closes a historical fold the reader opened when a later turn moves on', async () => {
     const { root, container } = makeRoot();
+    const nextUser = { ...userBlock({ id: 'u2', text: 'next' }), turnId: 't2' } as Block;
     const render = (blocks: Block[]) => renderSettled(root, virtualTranscript(transcriptState(blocks, { busy: true })));
-    await render([user, step('s1'), step('s2'), step('s3')]);
+    await render([user, step('s1'), step('s2'), assistantBlock('a1', 'Done', { turnId: 't1' }), nextUser, step('s3', 't2')]);
     const toggle = container.querySelector<HTMLElement>('[data-history-fold] [data-activity-toggle]')!;
     await act(async () => { click(toggle); });
-    expect(container.querySelector('[data-history-fold-open] [data-block-id="s2"]')).not.toBeNull();
-    // s3 joins the same fold (its id is s1's); the fold stays open.
-    await render([user, step('s1'), step('s2'), step('s3'), step('s4')]);
-    expect(container.querySelector('[data-history-fold-open] [data-block-id="s3"]')).not.toBeNull();
+    expect(container.querySelector('[data-history-fold-open]')).not.toBeNull();
+    expect(container.querySelector('[data-fold-member][data-block-id="s2"]')).not.toBeNull();
+    // Moving turn t2 forward keeps t1's opened fold open.
+    await render([user, step('s1'), step('s2'), assistantBlock('a1', 'Done', { turnId: 't1' }), nextUser, step('s3', 't2'), step('s4', 't2')]);
+    expect(container.querySelector('[data-history-fold-open]')).not.toBeNull();
+    expect(container.querySelector('[data-fold-member][data-block-id="s2"]')).not.toBeNull();
     expect(container.querySelectorAll('[data-history-fold]')).toHaveLength(1);
   });
 
@@ -10800,13 +10827,14 @@ describe('folding the live turn and what the agent looked at (FOLDING.md)', () =
     await act(async () => { latest?.querySelectorAll<HTMLButtonElement>('[data-media-thumb] button').forEach((button) => button.click()); });
     expect(latest?.querySelectorAll('[data-media-thumb] img')).toHaveLength(2);
     expect(latest?.querySelector('img')?.className).toContain('h-[120px]');
-    // Never inside a fold: the fold before it stops there.
+    // Never inside a fold.
     expect(latest?.closest('[data-history-fold]')).toBeNull();
     await render([user, step('s1'), step('s2'), look('m1'), look('m2'), step('s3'), step('s4')]);
     const settled = container.querySelector('[data-media-run]');
     expect(settled?.hasAttribute('data-media-run-latest')).toBe(false);
     expect(settled?.querySelector('img')?.className).toContain('h-9');
-    expect(container.querySelectorAll('[data-history-fold]')).toHaveLength(1);
+    // Armed live round stays unfolded while running.
+    expect(container.querySelectorAll('[data-history-fold]')).toHaveLength(0);
   });
 
   it('shows an image the result reports as its own attachment, and only once beside its content part', async () => {

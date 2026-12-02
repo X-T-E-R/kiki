@@ -592,6 +592,7 @@ export const transcriptEn = {
   'transcript.fold.thoughts.one': '{count} thought',
   'transcript.fold.thoughts.other': '{count} thoughts',
   'transcript.fold.worked': 'Worked',
+  'transcript.fold.workedBeforeSteer': 'Worked before steer',
   'transcript.fork': 'fork',
   'transcript.forkTitle': 'Fork the session from this message',
   'transcript.historyPartial': 'Earlier history unverified',
