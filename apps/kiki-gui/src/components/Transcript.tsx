@@ -4809,7 +4809,7 @@ const TranscriptBody = memo(function TranscriptBody({
             // zero-jitter frame-0 placement; the rAF pass below verifies exact block geometry.
             const frame0Target =
               hit.exactKey &&
-              activeCachedMeasurementsRef.current !== undefined &&
+              activeCachedMeasurementsRef.current !== null &&
               cachedAnchor.scrollTop !== undefined &&
               Math.abs(estimatedTarget - cachedAnchor.scrollTop) <= 32
                 ? Math.max(0, cachedAnchor.scrollTop)

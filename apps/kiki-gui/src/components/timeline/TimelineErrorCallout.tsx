@@ -253,7 +253,7 @@ export const TimelineErrorCallout = memo(function TimelineErrorCallout({
     );
   }
 
-  const renderActionButtons = (compact = false) =>
+  const renderActionButtons = () =>
     visibleActions.map((action) => (
       <button
         key={action.id}
@@ -272,9 +272,7 @@ export const TimelineErrorCallout = memo(function TimelineErrorCallout({
           setConfirmActionId(null);
           action.onClick();
         }}
-        className={compact
-          ? (action.primary === true ? ACTION_PRIMARY : ACTION_SECONDARY)
-          : (action.primary === true ? ACTION_PRIMARY : ACTION_SECONDARY)}
+        className={action.primary === true ? ACTION_PRIMARY : ACTION_SECONDARY}
       >
         {action.label}
       </button>
@@ -369,7 +367,7 @@ export const TimelineErrorCallout = memo(function TimelineErrorCallout({
 
           {visibleActions.length > 0 || showRawDisclosure ? (
             <div data-error-actions className="flex flex-wrap items-center gap-2 pt-0.5">
-              {renderActionButtons(true)}
+              {renderActionButtons()}
               {showRawDisclosure ? (
                 <button
                   type="button"
@@ -428,7 +426,7 @@ export const TimelineErrorCallout = memo(function TimelineErrorCallout({
           ) : null}
           {visibleActions.length > 0 || hasDiagnosticContent ? (
             <span data-error-actions className="ml-auto flex shrink-0 flex-wrap items-center gap-1.5">
-              {renderActionButtons(true)}
+              {renderActionButtons()}
               {hasDiagnosticContent ? (
                 <CopyButton
                   text={clipboardText}
