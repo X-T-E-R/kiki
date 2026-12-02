@@ -7,6 +7,7 @@ import {
   IHostProcessService,
   IInstantiationService,
   ILogService,
+  IMcpConfigStore,
   IMcpOAuthService,
   IMcpRegistryService,
   IPluginHostService,
@@ -352,9 +353,15 @@ function getOrCreateGlobalMcpSlot(core: Scope): GlobalMcpSlot {
   if (slot !== undefined) return slot;
   slot = { syncDirty: false, disposed: false };
   globalMcpSlots.set(core, slot);
+  const mcpConfigStore = optionalService(core, IMcpConfigStore);
+  const onConfigWrite = mcpConfigStore?.onDidWrite?.(() => {
+    slot!.syncDirty = true;
+    if (slot!.host !== undefined) slot!.host.fingerprint = undefined;
+  });
   const instantiation = optionalService(core, IInstantiationService);
   instantiation?.onWillDispose(() => {
     slot.disposed = true;
+    onConfigWrite?.dispose();
     globalMcpSlots.delete(core);
     const active = slot.host;
     slot.host = undefined;
@@ -528,10 +535,13 @@ async function resolveGlobalMcpManager(
     signal.throwIfAborted();
     if (host === undefined || slot.disposed) return undefined;
   }
+  const fingerprint = JSON.stringify(configs);
   if (!materializeCold) {
+    if (host.syncFlight !== undefined && host.fingerprint !== fingerprint) {
+      slot.syncDirty = true;
+    }
     return host.manager;
   }
-  const fingerprint = JSON.stringify(configs);
   const connectedNames = new Set(host.manager.list().filter((entry) => entry.status === 'connected').map((entry) => entry.name));
   const needsSync = host.fingerprint !== fingerprint || names.some((name) => !connectedNames.has(name));
   if (host.syncFlight !== undefined) {

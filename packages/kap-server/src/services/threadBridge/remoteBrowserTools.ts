@@ -76,9 +76,19 @@ interface EgoToolDescriptor {
   readonly toolName: string;
 }
 
+const MAX_EGO_TOOL_NAME_LEN = 128;
+const EGO_TOOL_PREFIX = 'ego_run_';
+const EGO_REMOTE_PREFIX = 'browser__ego_run__';
+
 function assignEgoToolNames(connections: readonly BrowserConnectionRecord[]): readonly EgoToolDescriptor[] {
-  const used = new Set<string>();
   const sorted = [...connections].toSorted((a, b) => a.id.localeCompare(b.id));
+  const slugCounts = new Map<string, number>();
+  for (const conn of sorted) {
+    if (conn.id === EGO_LITE_CONNECTION_ID) continue;
+    const slug = sanitizeBrowserId(conn.id);
+    slugCounts.set(slug, (slugCounts.get(slug) ?? 0) + 1);
+  }
+  const used = new Set<string>();
   const out: EgoToolDescriptor[] = [];
   for (const conn of sorted) {
     if (conn.id === EGO_LITE_CONNECTION_ID) {
@@ -87,12 +97,25 @@ function assignEgoToolNames(connections: readonly BrowserConnectionRecord[]): re
       continue;
     }
     const base = sanitizeBrowserId(conn.id);
-    let remoteName = `browser__ego_run__${base}`;
-    let toolName = `ego_run_${base}`;
+    const maxPlainBase = MAX_EGO_TOOL_NAME_LEN - EGO_TOOL_PREFIX.length;
+    const needsHash = base.length > maxPlainBase || (slugCounts.get(base) ?? 0) > 1;
+    let suffix: string;
+    if (!needsHash) {
+      suffix = base;
+    } else {
+      const hash = createHash('sha256').update(conn.id).digest('hex').slice(0, 8);
+      const maxHashedBase = MAX_EGO_TOOL_NAME_LEN - EGO_TOOL_PREFIX.length - 1 - hash.length;
+      const trimmed = base.slice(0, Math.max(1, maxHashedBase)).replaceAll(/_+$/g, '') || 'b';
+      suffix = `${trimmed}_${hash}`;
+    }
+    let remoteName = `${EGO_REMOTE_PREFIX}${suffix}`;
+    let toolName = `${EGO_TOOL_PREFIX}${suffix}`;
     if (used.has(remoteName)) {
-      const hash = createHash('sha256').update(conn.id).digest('hex').slice(0, 6);
-      remoteName = `browser__ego_run__${base}_${hash}`;
-      toolName = `ego_run_${base}_${hash}`;
+      const hash12 = createHash('sha256').update(`dup:${conn.id}`).digest('hex').slice(0, 12);
+      const maxHashedBase = MAX_EGO_TOOL_NAME_LEN - EGO_TOOL_PREFIX.length - 1 - hash12.length;
+      const trimmed = base.slice(0, Math.max(1, maxHashedBase)).replaceAll(/_+$/g, '') || 'b';
+      remoteName = `${EGO_REMOTE_PREFIX}${trimmed}_${hash12}`;
+      toolName = `${EGO_TOOL_PREFIX}${trimmed}_${hash12}`;
     }
     used.add(remoteName);
     out.push({ connectionId: conn.id, remoteName, toolName });
