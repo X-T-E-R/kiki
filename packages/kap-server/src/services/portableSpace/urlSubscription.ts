@@ -5,6 +5,7 @@ import { isIP } from 'node:net';
 import { mergeConfigCredentials } from '@kiki/agent-core-v2/app/config/credentials';
 import { readBundledPluginCatalog } from '@kiki/agent-core-v2/app/plugin/defaultCatalog';
 import { isBlockedIp, isExplicitLoopbackHost, isFakeIpAddress, stripHostBrackets } from '@kiki/agent-core-v2/app/plugin/networkSafety';
+import { normalizeTelemetryVersion, resolveCoreVersion } from '@kiki/agent-core-v2/app/telemetry/coreVersion';
 import type { PortableSpaceDomain, PortableSpaceExcludedItem } from '@kiki/protocol';
 import { sameUnit, type VerifiedBase } from './mergeEngine';
 import { encodeToml, domainForFile, hasBundledPluginManifest, isPortablePluginId, object, parseToml, PLAIN, type Data, type Units } from './treeProjection';
@@ -81,6 +82,7 @@ export interface PinnedHttpResponse {
 export interface UrlFetchOptions extends UrlSafetyOptions {
   readonly ifNoneMatch?: string;
   readonly ifNoneMatchOrigin?: string;
+  readonly kikiVersion?: string;
   readonly fetchFn?: typeof fetch;
   readonly pinnedFetchFn?: (
     target: { readonly url: URL; readonly address: string; readonly family: 4 | 6 },
@@ -546,6 +548,12 @@ function throwIfAborted(signal: AbortSignal): void {
   }
 }
 
+function normalizeHeaderVersion(value: string | undefined): string | undefined {
+  const normalized = normalizeTelemetryVersion(value);
+  if (normalized === undefined || /[\r\n\0]/.test(normalized)) return undefined;
+  return normalized;
+}
+
 /** Fetches a remote subscription archive with DNS-pinned SSRF checks, single overall 30s deadline, redirect validation, size bounds, and origin-bound If-None-Match 304 support. */
 export async function fetchSubscriptionArchive(rawUrl: string, options: UrlFetchOptions = {}): Promise<UrlFetchResult> {
   const signal = overallSignal(options.signal);
@@ -556,11 +564,20 @@ export async function fetchSubscriptionArchive(rawUrl: string, options: UrlFetch
   let currentTarget = initialTarget;
   const normalizedIfNoneMatch = sanitizeEtag(options.ifNoneMatch);
   const expectedEtagOrigin = (options.ifNoneMatchOrigin ?? initialTarget.url.origin).toLowerCase();
+  const resolvedVersion = normalizeHeaderVersion(
+    options.kikiVersion !== undefined ? options.kikiVersion : resolveCoreVersion(),
+  );
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     throwIfAborted(signal);
     const currentOrigin = currentTarget.url.origin.toLowerCase();
-    const headers: Record<string, string> = { accept: 'application/gzip, application/octet-stream, */*' };
+    const headers: Record<string, string> = {
+      accept: 'application/gzip, application/octet-stream, */*',
+      'user-agent': resolvedVersion !== undefined ? `Kiki/${resolvedVersion}` : 'Kiki',
+    };
+    if (resolvedVersion !== undefined) {
+      headers['x-kiki-version'] = resolvedVersion;
+    }
     const sentIfNoneMatch = normalizedIfNoneMatch !== undefined && currentOrigin === expectedEtagOrigin;
     if (sentIfNoneMatch) {
       headers['if-none-match'] = normalizedIfNoneMatch;

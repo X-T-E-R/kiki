@@ -34,7 +34,7 @@ import { IAgentConversationUndoParticipantRegistry } from '#/agent/contextMemory
 import { IEventDispatcher } from '#/state/eventDispatcher';
 import type { ContextMessage, TaskOrigin } from '#/agent/contextMemory/types';
 import { IAgentContextInjectorService } from '#/agent/contextInjector/contextInjector';
-import { IAgentLoopService } from '#/agent/loop/loop';
+import { IAgentLoopService, type Turn } from '#/agent/loop/loop';
 import { turnKey } from '#/agent/loop/turnOps';
 import { MessageStepRequest, type StepRequestAdmission } from '#/agent/loop/stepRequest';
 import { IAgentProfileService, type ProfileBindingSnapshot } from '#/agent/profile/profile';
@@ -324,6 +324,7 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
   private readonly inFlightWakeNotifications = new Set<{ readonly taskId: string; readonly generation: number }>();
   private notificationUndoGeneration = 0;
   private readonly pendingNotificationRequests = new Map<string, TaskNotificationStepRequest>();
+  private readonly pendingNotificationTurns = new WeakMap<TaskNotificationStepRequest, Turn>();
   private readonly pendingWaitDeliveries = new Map<string, {
     tasks: readonly AgentTaskWaitDelivery[];
     cleanup: () => void;
@@ -1093,12 +1094,35 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
     if ((this.sessionMetadata?.isArchived?.() ?? this.sessionMetadata?.snapshot().archived) === true) return false;
     for (const token of this.inFlightWakeNotifications) {
       if (token.generation !== this.notificationUndoGeneration) continue;
-      if (this.deliveredNotificationKeys.has(token.taskId) || this.isTerminalNotificationSuppressed(token.taskId)) continue;
+      if (
+        this.deliveredNotificationKeys.has(token.taskId) ||
+        this.waitConsumingKeys.has(token.taskId) ||
+        this.isTerminalNotificationSuppressed(token.taskId)
+      ) {
+        continue;
+      }
       const info = this.getTask(token.taskId);
       if (info !== undefined && this.notificationAdmission(info) === 'activeOrNewTurn') return true;
     }
-    for (const request of this.pendingNotificationRequests.values()) {
-      if (!request.aborted && request.admission === 'activeOrNewTurn') return true;
+    for (const [key, request] of this.pendingNotificationRequests) {
+      if (
+        this.deliveredNotificationKeys.has(key) ||
+        this.waitConsumingKeys.has(key) ||
+        this.isTerminalNotificationSuppressed(key)
+      ) {
+        continue;
+      }
+      if (request.admission !== 'activeOrNewTurn') continue;
+      if (!request.aborted) return true;
+      const assignedTurn = this.pendingNotificationTurns.get(request);
+      if (
+        assignedTurn === undefined ||
+        assignedTurn.state === 'completed' ||
+        assignedTurn.state === 'cancelled' ||
+        (assignedTurn.state === 'failed' && (assignedTurn.steps ?? 0) > 0)
+      ) {
+        return true;
+      }
     }
     return false;
   }
@@ -2363,20 +2387,28 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
     entry.terminalFired = true;
     const info = this.toInfo(entry);
     const tail = this.retainedOutputTail(entry);
+    const wakeToken = this.notificationAdmission(info) === 'activeOrNewTurn'
+      ? { taskId: info.taskId, generation: this.notificationUndoGeneration }
+      : undefined;
+    if (wakeToken !== undefined) this.inFlightWakeNotifications.add(wakeToken);
     entry.notificationPromise = (async () => {
-      let outputTail = tail;
-      if (Buffer.byteLength(outputTail ?? '', 'utf-8') < Math.min(entry.outputSizeBytes, TERMINAL_OUTPUT_TAIL_BYTES)) {
-        try {
-          outputTail = (await this.getOutputSnapshot(info.taskId, TERMINAL_OUTPUT_TAIL_BYTES)).preview;
-        } catch {}
-      }
-      if (this.restoreDisposed) return;
-      this.recordTaskTerminated(info, outputTail);
       try {
-        await this.dispatcher.flush();
-        await this.notifyAgentTask(info);
+        let outputTail = tail;
+        if (Buffer.byteLength(outputTail ?? '', 'utf-8') < Math.min(entry.outputSizeBytes, TERMINAL_OUTPUT_TAIL_BYTES)) {
+          try {
+            outputTail = (await this.getOutputSnapshot(info.taskId, TERMINAL_OUTPUT_TAIL_BYTES)).preview;
+          } catch {}
+        }
+        if (this.restoreDisposed) return;
+        this.recordTaskTerminated(info, outputTail);
+        try {
+          await this.dispatcher.flush();
+          await this.notifyAgentTask(info);
+        } finally {
+          this.eventBus.publish(new TaskSettlementReady({ info }));
+        }
       } finally {
-        this.eventBus.publish(new TaskSettlementReady({ info }));
+        if (wakeToken !== undefined) this.inFlightWakeNotifications.delete(wakeToken);
       }
     })().catch((error) => {
       this.log.error('task notification delivery failed', { taskId: info.taskId, error });
@@ -2492,21 +2524,31 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
         const receipt = this.loop.enqueue(request);
         void receipt.assigned
           .then(async ({ turn, step }) => {
+            this.pendingNotificationTurns.set(request, turn);
             await step.result;
             if (!request.aborted) return;
             const result = await (turn.durableResult ?? turn.result).catch(() => undefined);
             if (generation !== this.notificationUndoGeneration || this.pendingNotificationRequests.get(key) !== request) return;
-            this.clearPendingNotification(key, request);
-            if (
+            const willRequeue =
               (result?.type === 'completed' ||
                 result?.type === 'cancelled' ||
                 (result?.type === 'failed' && result.steps > 0)) &&
               !this.restoreDisposed &&
               !this.exitSuppressionArmed &&
               !this.deliveredNotificationKeys.has(key) &&
-              !this.waitConsumingKeys.has(key)
-            ) {
-              await this.notifyAgentTask(info);
+              !this.waitConsumingKeys.has(key) &&
+              !this.isTerminalNotificationSuppressed(info.taskId);
+            const requeueToken = willRequeue && this.notificationAdmission(info) === 'activeOrNewTurn'
+              ? { taskId: info.taskId, generation }
+              : undefined;
+            if (requeueToken !== undefined) this.inFlightWakeNotifications.add(requeueToken);
+            try {
+              this.clearPendingNotification(key, request);
+              if (willRequeue) {
+                await this.notifyAgentTask(info);
+              }
+            } finally {
+              if (requeueToken !== undefined) this.inFlightWakeNotifications.delete(requeueToken);
             }
           })
           .catch((error) => {

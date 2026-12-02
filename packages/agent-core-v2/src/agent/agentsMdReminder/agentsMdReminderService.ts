@@ -302,24 +302,52 @@ export class AgentAgentsMdReminderService extends Disposable implements IAgentAg
     }
   }
 
-  private async discoverDir(lease: RuntimeLease, directory: string): Promise<readonly string[]> {
+  private async withAbortableLease<T>(
+    host: string | undefined,
+    signal: AbortSignal | undefined,
+    fn: (lease: RuntimeLease) => Promise<T>,
+  ): Promise<T> {
+    const lease = this.acquire(host);
+    const onAbort = () => {
+      lease.dispose();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) lease.dispose();
+    try {
+      return await fn(lease);
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+      lease.dispose();
+    }
+  }
+
+  private async discoverDir(
+    lease: RuntimeLease,
+    directory: string,
+    signal?: AbortSignal,
+  ): Promise<readonly string[]> {
+    if (signal?.aborted) return [];
     let target = stripTrailingSlash(normalize(directory));
     try {
       target = stripTrailingSlash(this.discovery.resolveRealPath !== undefined
         ? await this.discovery.resolveRealPath(lease, target)
         : normalize(await lease.runtime.fs!.realpath(target)));
     } catch {}
+    if (signal?.aborted) return [];
     const pathClass = lease.runtime.environment.pathClass;
     const admittedRoots = await this.admittedRootsFor(lease);
+    if (signal?.aborted) return [];
     const matchedRoot = matchAdmittedRoot(target, admittedRoots, pathClass);
     if (matchedRoot !== undefined) {
       return this.discovery.discover(lease, target, matchedRoot);
     }
     if (!await this.isTrustedExternalPath(lease, target, true)) return [];
+    if (signal?.aborted) return [];
     const discovered = await this.discovery.discover(lease, target, undefined);
-    if (discovered.length === 0) return discovered;
+    if (signal?.aborted || discovered.length === 0) return [];
     const trusted: string[] = [];
     for (const filePath of discovered) {
+      if (signal?.aborted) return [];
       const parentDir = dirname(filePath);
       const scopeDir = basename(parentDir).toLowerCase() === '.kiki' ? dirname(parentDir) : parentDir;
       const scopeOk = await this.isTrustedExternalPath(lease, scopeDir, true);
@@ -331,20 +359,30 @@ export class AgentAgentsMdReminderService extends Disposable implements IAgentAg
     return trusted;
   }
 
-  private async discoverActionsFor(accesses: readonly import('#/tool/toolContract').ToolResourceAccess[], args: unknown): Promise<DiscoveredChainAction<PendingInstruction>[]> {
+  private async discoverActionsFor(
+    accesses: readonly import('#/tool/toolContract').ToolResourceAccess[],
+    args: unknown,
+    signal?: AbortSignal,
+  ): Promise<DiscoveredChainAction<PendingInstruction>[]> {
+    if (signal?.aborted) return [];
     const dirs = [...new Set(accesses.flatMap((access) => access.kind === 'file' && access.workspaceRoot !== true ? [access.operation === 'search' || access.recursive ? access.path : dirname(access.path)] : []))];
     if (dirs.length === 0) return [];
     const host = stringArg(args, 'host');
-    const lease = this.acquire(host);
-    try {
-      const paths = [...new Set((await Promise.all(dirs.map((dir) => this.discoverDir(lease, dir)))).flat())];
+    return this.withAbortableLease(host, signal, async (lease) => {
+      const paths = [...new Set((await Promise.all(dirs.map((dir) => this.discoverDir(lease, dir, signal)))).flat())];
+      if (signal?.aborted) return [];
       const loaded = await Promise.all(paths.map((path) => this.load(lease, path)));
+      if (signal?.aborted) return [];
       return this.classifyChains(preferredInstructions(loaded));
-    } finally { lease.dispose(); }
+    });
   }
 
-  private async discoverFor(accesses: readonly import('#/tool/toolContract').ToolResourceAccess[], args: unknown): Promise<PendingInstruction[]> {
-    return (await this.discoverActionsFor(accesses, args)).map((action) => action.item);
+  private async discoverFor(
+    accesses: readonly import('#/tool/toolContract').ToolResourceAccess[],
+    args: unknown,
+    signal?: AbortSignal,
+  ): Promise<PendingInstruction[]> {
+    return (await this.discoverActionsFor(accesses, args, signal)).map((action) => action.item);
   }
 
   private async recordSelfMutatingScopes(accesses: readonly import('#/tool/toolContract').ToolResourceAccess[], args: unknown): Promise<void> {
@@ -381,6 +419,11 @@ export class AgentAgentsMdReminderService extends Disposable implements IAgentAg
     let onAbort: (() => void) | undefined;
     let interrupted: 'aborted' | 'timeout' | undefined;
     const guard = new Promise<void>((resolve) => {
+      if (ctx.signal.aborted) {
+        interrupted = 'aborted';
+        resolve();
+        return;
+      }
       timer = setTimeout(() => {
         interrupted = 'timeout';
         timeoutController.abort();
@@ -435,11 +478,10 @@ export class AgentAgentsMdReminderService extends Disposable implements IAgentAg
         this.loaded.clear();
       } finally { lease.dispose(); }
     }
-    let missing = await this.discoverFor(accesses, ctx.args);
+    let missing = await this.discoverFor(accesses, ctx.args, signal);
     if (signal.aborted) return;
     if (ctx.toolCall.name === 'Bash') {
-      const lease = this.acquire(stringArg(ctx.args, 'host'));
-      try {
+      await this.withAbortableLease(stringArg(ctx.args, 'host'), signal, async (lease) => {
         const env = lease.runtime.environment;
         const shellPath = (path: string) => env.pathClass === 'win32' ? translateShellDrivePath(path) : path;
         const agentWorkDir = inspectAgentWorkspaceRoots(this.runtime, {
@@ -453,10 +495,12 @@ export class AgentAgentsMdReminderService extends Disposable implements IAgentAg
         if (!parsed.ok && command.length <= 512) parsed = this.bashParser.parse(command, { timeoutMs: Number.POSITIVE_INFINITY, maxNodes: 10_000 });
         const dirs = parsed.ok && !parsed.hasError ? extractBashTargetDirs(parsed.root, cwd, env.homeDir) : [];
         if (stringArg(ctx.args, 'cwd') !== undefined && !dirs.includes(cwd)) dirs.unshift(cwd);
-        const paths = [...new Set((await Promise.all(dirs.map((dir) => this.discoverDir(lease, shellPath(dir))))).flat())];
+        const paths = [...new Set((await Promise.all(dirs.map((dir) => this.discoverDir(lease, shellPath(dir), signal)))).flat())];
+        if (signal.aborted) return;
         const loaded = await Promise.all(paths.map((path) => this.load(lease, path)));
+        if (signal.aborted) return;
         missing = [...missing, ...this.classifyChains(preferredInstructions(loaded)).map((action) => action.item)];
-      } finally { lease.dispose(); }
+      });
     }
     if (signal.aborted) return;
     this.queue(missing);

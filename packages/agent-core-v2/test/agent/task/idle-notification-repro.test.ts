@@ -1602,6 +1602,243 @@ describe('autonomous child receipt return', () => {
       await dispose();
     }
   }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
+
+  it('keeps hasPendingWakeNotification true across the aborted-request requeue window when Turn 0 fails with steps > 0', async () => {
+    const { parent, child, dispose } = await receiptPair();
+    const grandchild = createControlledPromise<{ result: string }>();
+    const childTasks = child.get(IAgentTaskService);
+    const childLoop = child.get(IAgentLoopService);
+    const requester = child.get(IAgentLLMRequesterService);
+    const originalStart = requester.start.bind(requester);
+    let grandchildTaskId: string | undefined;
+    let llmCallIndex = 0;
+    let wakeAtTurnResult: boolean | undefined;
+    let dippedToFalseDuringRequeue = false;
+    let turn0Done = false;
+    let turn1Started = false;
+
+    const workSub = childTasks.onDidChangeWork?.(() => {
+      if (turn0Done && !turn1Started && childLoop.status().state === 'idle' && !childTasks.hasPendingWakeNotification?.()) {
+        dippedToFalseDuringRequeue = true;
+      }
+    });
+    const requesterSpy = vi.spyOn(requester, 'start').mockImplementation((overrides, onPart, signal) => {
+      llmCallIndex += 1;
+      if (llmCallIndex === 2 && grandchildTaskId !== undefined) {
+        const result = (async (): Promise<AgentLLMRequestFinish> => {
+          const origEnqueue = childLoop.enqueue.bind(childLoop);
+          const queued = createControlledPromise<void>();
+          const enqueueSpy = vi.spyOn(childLoop, 'enqueue').mockImplementation((request, options) => {
+            if (request.kind === 'task_notification') queued.resolve();
+            return origEnqueue(request, options);
+          });
+          try {
+            grandchild.resolve({ result: 'Grandchild finished while Turn 0 was in step 2.' });
+            await childTasks.wait(grandchildTaskId!);
+            await queued;
+          } finally {
+            enqueueSpy.mockRestore();
+          }
+          throw new ChatProviderError('upstream unavailable', 'provider.api_error');
+        })();
+        return { trace: { traceId: undefined }, result };
+      }
+      if (llmCallIndex === 3) {
+        turn1Started = true;
+      }
+      return originalStart(overrides, onPart, signal);
+    });
+    try {
+      await child.get(IConfigService).set(LOOP_CONTROL_SECTION, { maxAttemptsPerStep: 1 });
+      child.mockNextResponse({
+        type: 'function',
+        id: 'call-requeue-step1',
+        name: 'TodoList',
+        arguments: '{}',
+      });
+      child.mockNextResponse({
+        type: 'text',
+        text: 'Autonomous Turn 1 finished after requeue.',
+      });
+      parent.mockNextResponse({ type: 'text', text: 'Noted autonomous completion.' });
+
+      grandchildTaskId = childTasks.registerTask(
+        new SubagentTask(
+          { agentId: 'agent-grandchild', profileName: 'example-worker', completion: grandchild },
+          'grandchild work',
+          new AbortController(),
+        ),
+        { detached: true },
+      );
+
+      const promptHandle = await child.get(IAgentPromptService).enqueue({
+        message: { role: 'user', content: [{ type: 'text', text: 'Start work.' }], toolCalls: [] },
+        parentReceiptManaged: true,
+      });
+      const turn = await promptHandle.launched;
+      expect(turn).toBeDefined();
+      const observedAtSettlement = (turn!.durableResult ?? turn!.result).then(() => {
+        turn0Done = true;
+        wakeAtTurnResult = childTasks.hasPendingWakeNotification?.();
+      });
+
+      await observedAtSettlement;
+      expect(wakeAtTurnResult).toBe(true);
+
+      await vi.waitFor(() => expect(notifiedCount(parent)).toBe(1));
+      await childLoop.settled();
+      await parent.get(IAgentLoopService).settled();
+      expect(dippedToFalseDuringRequeue).toBe(false);
+    } finally {
+      workSub?.dispose();
+      requesterSpy.mockRestore();
+      grandchild.resolve({ result: 'cleanup' });
+      await childTasks.suppressAllTerminalNotifications();
+      await parent.get(IAgentTaskService).suppressAllTerminalNotifications();
+      await dispose();
+    }
+  }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
+
+  it('keeps AgentList and task.failed synchronized during the fireTerminalEffects flush window before notifyAgentTask starts', async () => {
+    const { parent, child, parentHandle, metadata, dispose } = await receiptPair();
+    const grandchild = createControlledPromise<{ result: string }>();
+    const taskRegistered = createControlledPromise<void>();
+    const flushHeld = createControlledPromise<void>();
+    const releaseFlush = createControlledPromise<void>();
+    let grandchildTaskId: string | undefined;
+    let holdNextFlush = false;
+
+    const childTasks = child.get(IAgentTaskService);
+    const childDispatcher = child.get(IEventDispatcher);
+    const originalFlush = childDispatcher.flush.bind(childDispatcher);
+    const flushSpy = vi.spyOn(childDispatcher, 'flush').mockImplementation(async () => {
+      if (holdNextFlush) {
+        holdNextFlush = false;
+        flushHeld.resolve();
+        await releaseFlush;
+      }
+      return originalFlush();
+    });
+
+    const requester = child.get(IAgentLLMRequesterService);
+    const originalStart = requester.start.bind(requester);
+    let llmCallIndex = 0;
+    const requesterSpy = vi.spyOn(requester, 'start').mockImplementation((overrides, onPart, signal) => {
+      llmCallIndex += 1;
+      if (llmCallIndex === 2 && grandchildTaskId !== undefined) {
+        const result = (async (): Promise<AgentLLMRequestFinish> => {
+          await taskRegistered;
+          holdNextFlush = true;
+          grandchild.resolve({ result: 'Grandchild settled during Turn 0 failure flush.' });
+          await flushHeld;
+          throw new ChatProviderError('upstream unavailable', 'provider.api_error');
+        })();
+        return { trace: { traceId: undefined }, result };
+      }
+      return originalStart(overrides, onPart, signal);
+    });
+    try {
+      await child.get(IConfigService).set(LOOP_CONTROL_SECTION, { maxAttemptsPerStep: 1 });
+      await metadata.updateAgent('agent-child', (meta) => ({
+        ...meta,
+        labels: { ...meta.labels, taskName: 'flush_prewake_worker' },
+      }));
+      child.mockNextResponse({
+        type: 'function',
+        id: 'call-flush-step1',
+        name: 'TodoList',
+        arguments: '{}',
+      });
+      child.mockNextResponse({
+        type: 'text',
+        text: 'Autonomous Turn 1 completed after flush pre-wake.',
+      });
+      parent.mockNextResponse({ type: 'text', text: 'Acknowledged flush pre-wake failure.' });
+      parent.mockNextResponse({ type: 'text', text: 'Acknowledged flush autonomous completion.' });
+
+      grandchildTaskId = childTasks.registerTask(
+        new SubagentTask(
+          { agentId: 'agent-grandchild', profileName: 'example-worker', completion: grandchild },
+          'grandchild flush work',
+          new AbortController(),
+        ),
+        { detached: true },
+      );
+
+      const running = await parent.get(ISessionSubagentService).run(
+        'agent-child',
+        { kind: 'prompt', prompt: 'Start work.' },
+        { signal: new AbortController().signal },
+      );
+      const parentTasks = parent.get(IAgentTaskService);
+      let failedTaskId = '';
+      failedTaskId = parentTasks.registerTask(
+        new SubagentTask(
+          {
+            agentId: 'agent-child',
+            profileName: 'example-worker',
+            completion: mirrorAgentRun(parentHandle, running, {
+              profileName: 'example-worker',
+              signal: new AbortController().signal,
+              deferStarted: true,
+              resolveTaskId: () => failedTaskId,
+            }).then((result) => ({ result: result.summary, usage: result.usage, continued: result.continued })),
+          },
+          'Flush pre-wake review',
+          new AbortController(),
+          { taskName: 'flush_prewake_worker', agentType: 'example-worker' },
+        ),
+      );
+      taskRegistered.resolve();
+
+      await flushHeld;
+      await vi.waitFor(() => expect(notifiedCount(parent)).toBe(1));
+      await parent.get(IAgentLoopService).settled();
+
+      const failedNotification = parent.context.get().find(
+        (message) => message.origin?.kind === 'task' && message.origin.taskId === failedTaskId,
+      );
+      const failedText = failedNotification?.content
+        .filter((part): part is Extract<(typeof part), { type: 'text' }> => part.type === 'text')
+        .map((part) => part.text)
+        .join('') ?? '';
+      expect(failedText).toContain('continuing autonomously');
+      expect(failedText).not.toContain('AgentRun(');
+
+      const listExec = await parent.get(IAgentListTool).resolveExecution({ include_finished: false });
+      expect('execute' in listExec).toBe(true);
+      const listed = 'execute' in listExec
+        ? await listExec.execute({
+            turnId: 0,
+            toolCallId: 'call-agent-list-flush-prewake',
+            signal: new AbortController().signal,
+          })
+        : listExec;
+      expect(listed.isError).not.toBe(true);
+      expect(JSON.parse(typeof listed.output === 'string' ? listed.output : '')).toMatchObject({
+        agents: [expect.objectContaining({ agent_id: 'agent-child', status: 'running' })],
+      });
+
+      releaseFlush.resolve();
+      await vi.waitFor(() => expect(notifiedCount(parent)).toBe(2));
+      await child.get(IAgentLoopService).settled();
+      await parent.get(IAgentLoopService).settled();
+      const autonomousTask = parentTasks.list(false).find((task) => task.taskId !== failedTaskId);
+      expect(autonomousTask).toMatchObject({ status: 'completed', agentId: 'agent-child' });
+      expect(await parentTasks.readOutput(autonomousTask!.taskId)).toBe(
+        'Autonomous Turn 1 completed after flush pre-wake.',
+      );
+    } finally {
+      flushSpy.mockRestore();
+      requesterSpy.mockRestore();
+      taskRegistered.resolve();
+      grandchild.resolve({ result: 'cleanup' });
+      releaseFlush.resolve();
+      await childTasks.suppressAllTerminalNotifications();
+      await parent.get(IAgentTaskService).suppressAllTerminalNotifications();
+      await dispose();
+    }
+  }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
 });
 
 describe('task notification dispatch capacity', () => {

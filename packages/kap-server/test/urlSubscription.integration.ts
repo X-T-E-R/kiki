@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { parseAgentFileText } from '@kiki/agent-core-v2';
 import { ConfigTarget, IConfigService } from '@kiki/agent-core-v2/app/config/config';
+import { resolveCoreVersion } from '@kiki/agent-core-v2/app/telemetry/coreVersion';
 import { ERROR_TELEMETRY_SECTION, type ErrorTelemetryConfig } from '@kiki/agent-core-v2/app/telemetry/errorTelemetryConfig';
 import { INbSearchService } from '@kiki/agent-core-v2/app/nbSearch/nbSearch';
 import { IPersonaStore } from '@kiki/agent-core-v2/app/persona/personaStore';
@@ -179,6 +180,7 @@ describe('URL subscription, SSRF/RCE guards, ETag 304, and managed_overwrite', (
   let failSubscription = false;
   let expectedDomain = 'https://api.example.test';
   const observedIfNoneMatch: (string | undefined)[] = [];
+  const observedVersionHeaders: Array<{ readonly url: string; readonly version: string | undefined; readonly userAgent: string | undefined }> = [];
 
   beforeAll(async () => {
     scratchRoot = await mkdtemp(join(tmpdir(), 'url-sub-it-'));
@@ -261,6 +263,14 @@ sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
     ]));
 
     subHttp = createServer((req, res) => {
+      const versionHeader = typeof req.headers['x-kiki-version'] === 'string' ? req.headers['x-kiki-version'] : undefined;
+      const userAgentHeader = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : undefined;
+      observedVersionHeaders.push({ url: req.url ?? '', version: versionHeader, userAgent: userAgentHeader });
+      if (req.url === '/api/sub/redirect-to-pack.tgz') {
+        res.writeHead(302, { location: '/api/sub/lab-token.tgz' });
+        res.end();
+        return;
+      }
       if (req.url === '/api/sub/evil.tgz') {
         res.writeHead(200, { 'content-type': 'application/gzip', etag: '"evil-v1"' });
         res.end(evilArchive);
@@ -1272,5 +1282,139 @@ sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
     const laterSyncWithClearedArray = reconcileSubscriptionUnits(upstreamUnits, firstLaunchPlaceholders, [], undefined, false);
     expect(laterSyncWithClearedArray.skippedIds).toContain('config:disabled_named_profiles');
     expect(laterSyncWithClearedArray.nextUnits.get('config:disabled_named_profiles')?.value).toEqual([]);
+  });
+
+  it('sends x-kiki-version and Kiki user-agent on direct fetches, redirects, and omits x-kiki-version when unknown', async () => {
+    const expectedCoreVersion = resolveCoreVersion();
+    expect(expectedCoreVersion).not.toBe('unknown');
+
+    const inspectIdx = observedVersionHeaders.length;
+    await postApi(
+      server,
+      serverBase,
+      '/api/spaces/portable/inspect',
+      { endpoint: { kind: 'url', url: `${subBaseUrl}/api/sub/lab-token.tgz` } },
+      portableSpaceInspectResultSchema,
+    );
+    expect(observedVersionHeaders[inspectIdx]).toEqual({
+      url: '/api/sub/lab-token.tgz',
+      version: expectedCoreVersion,
+      userAgent: `Kiki/${expectedCoreVersion}`,
+    });
+
+    const startIdx = observedVersionHeaders.length;
+    const directRes = await fetchSubscriptionArchive(`${subBaseUrl}/api/sub/lab-token.tgz`, {
+      allowLoopback: true,
+    });
+    expect(directRes.status).toBe('ok');
+    expect(observedVersionHeaders[startIdx]).toEqual({
+      url: '/api/sub/lab-token.tgz',
+      version: expectedCoreVersion,
+      userAgent: `Kiki/${expectedCoreVersion}`,
+    });
+
+    const redirectIdx = observedVersionHeaders.length;
+    const redirectRes = await fetchSubscriptionArchive(`${subBaseUrl}/api/sub/redirect-to-pack.tgz`, {
+      allowLoopback: true,
+      kikiVersion: '0.7.3',
+    });
+    expect(redirectRes.status).toBe('ok');
+    expect(observedVersionHeaders.slice(redirectIdx)).toEqual([
+      { url: '/api/sub/redirect-to-pack.tgz', version: '0.7.3', userAgent: 'Kiki/0.7.3' },
+      { url: '/api/sub/lab-token.tgz', version: '0.7.3', userAgent: 'Kiki/0.7.3' },
+    ]);
+
+    for (const invalidVersion of ['unknown', '0.0.0', '   ', '0.7.3\r\nx-injected: 1']) {
+      const unknownIdx = observedVersionHeaders.length;
+      const res = await fetchSubscriptionArchive(`${subBaseUrl}/api/sub/lab-token.tgz`, {
+        allowLoopback: true,
+        kikiVersion: invalidVersion,
+      });
+      expect(res.status).toBe('ok');
+      expect(observedVersionHeaders[unknownIdx]).toEqual({
+        url: '/api/sub/lab-token.tgz',
+        version: undefined,
+        userAgent: 'Kiki',
+      });
+    }
+
+    const fetchFnHeaders: Record<string, string>[] = [];
+    const customFetchRes = await fetchSubscriptionArchive('https://packs.example.test/start.tgz', {
+      kikiVersion: '0.7.3',
+      lookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
+      fetchFn: async (input, init) => {
+        const hdrs = init?.headers as Record<string, string>;
+        fetchFnHeaders.push({ ...hdrs });
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.endsWith('/start.tgz')) {
+          return new Response(null, { status: 302, headers: { location: 'https://cdn.example.test/final.tgz' } });
+        }
+        return new Response(new Uint8Array(currentArchive), { status: 200 });
+      },
+    });
+    expect(customFetchRes.status).toBe('ok');
+    expect(fetchFnHeaders).toHaveLength(2);
+    for (const hdrs of fetchFnHeaders) {
+      expect(hdrs['x-kiki-version']).toBe('0.7.3');
+      expect(hdrs['user-agent']).toBe('Kiki/0.7.3');
+    }
+  });
+
+  it('preserves unknown nb_search provider IDs and fields in PortableSpace preview/reconciliation without hard-rejecting', async () => {
+    const { buildSubscriptionDependencyGraph } = await import('../src/services/portableSpace/subscriptionGraph');
+    const { toUnits } = await import('../src/services/portableSpace/treeProjection');
+    const futureNbSearchToml = `
+[nb_search.defaults]
+search_lane = "future_engine.search"
+
+[nb_search.credential_slots."future.slot"]
+provider_id = "future_engine"
+env = "NB_SEARCH_FUTURE_API_KEY"
+custom_slot_flag = true
+
+[nb_search.provider_instances."future.main"]
+provider_id = "future_engine"
+enabled = true
+base_url = "https://search.example.test/v2"
+credential_slot_id = "future.slot"
+future_provider_field = "v2-alpha"
+options = { future_opt = 42, allow_paid = true }
+
+[nb_search.lanes."future_engine.search"]
+provider_instance_id = "future.main"
+operation_id = "future_op"
+latency = "fast"
+cost = "cheap"
+`;
+    const rawFiles = new Map([['config.toml', Buffer.from(futureNbSearchToml, 'utf8')]]);
+    const sanitized = sanitizeRemoteSubscriptionFiles(rawFiles);
+    expect(sanitized.excluded).toEqual([]);
+    const units = toUnits(sanitized.files);
+    const nbSearchUnit = units.get('config:nb_search');
+    expect(nbSearchUnit).toBeDefined();
+    expect(nbSearchUnit?.value).toMatchObject({
+      defaults: { search_lane: 'future_engine.search' },
+      provider_instances: {
+        'future.main': {
+          provider_id: 'future_engine',
+          future_provider_field: 'v2-alpha',
+          options: { future_opt: 42, allow_paid: true },
+        },
+      },
+      lanes: {
+        'future_engine.search': {
+          provider_instance_id: 'future.main',
+          operation_id: 'future_op',
+        },
+      },
+    });
+
+    const graph = buildSubscriptionDependencyGraph(units, new Map());
+    expect(graph.excluded).toEqual([]);
+    expect(graph.entities.some((entity) => entity.memberUnitIds.includes('config:nb_search'))).toBe(true);
+
+    const merged = reconcileSubscriptionUnits(units, new Map(), [], undefined, true);
+    expect(merged.appliedIds).toContain('config:nb_search');
+    expect(merged.nextUnits.get('config:nb_search')?.value).toEqual(nbSearchUnit?.value);
   });
 });

@@ -713,6 +713,7 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
     for (const step of job.steps.values()) step.cancel(cancellation);
     job.controller.abort(cancellation);
     job.turn.state = 'cancelled';
+    job.turn.steps = 0;
     job.ready.reject(cancellation instanceof Error ? cancellation : abortError('Turn cancelled'));
     job.result.resolve({ type: 'cancelled', steps: 0, reason: cancellation });
     job.durableResult.resolve({ type: 'cancelled', steps: 0, reason: cancellation });
@@ -1110,6 +1111,7 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
 
   private releaseActiveTurn(turn: Turn, result: TurnResult | undefined): void {
     (turn as MutableTurn).state = result?.type ?? 'failed';
+    (turn as MutableTurn).steps = result?.steps ?? 0;
     const job = this.activeTurnJob?.turn === turn ? this.activeTurnJob : undefined;
     if (job === undefined) return;
     const reason = result?.type === 'cancelled' ? result.reason : abortError('Turn ended');

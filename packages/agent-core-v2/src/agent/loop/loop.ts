@@ -132,6 +132,7 @@ export interface Step {
 export interface Turn {
   readonly id: number;
   readonly state?: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+  readonly steps?: number;
   readonly signal: AbortSignal;
   readonly ready: Promise<void>;
   readonly result: Promise<LoopRunResult>;

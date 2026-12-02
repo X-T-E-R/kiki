@@ -107,6 +107,7 @@ interface Harness {
   readonly telemetryEvents: TelemetryRecord[];
   readonly reminders: CapturedReminder[];
   readonly history: ContextMessage[];
+  readonly getActiveLeaseCount: () => number;
 }
 
 function createHarness(
@@ -130,6 +131,7 @@ function createHarness(
   const telemetryEvents: TelemetryRecord[] = [];
   const reminders: CapturedReminder[] = [];
   const history: ContextMessage[] = [];
+  let activeLeases = 0;
   const events = stubToolExecutorEvents();
   const loop = stubLoopWithHooks();
   const eventEmitters = new Map<string, Emitter<unknown>>();
@@ -221,11 +223,19 @@ function createHarness(
         onDidChange: () => ({ dispose: () => {} }),
         isAvailable: () => true,
         inspect: () => runtime,
-        acquire: (): RuntimeLease => ({
-          runtime,
-          track: (resource) => resource,
-          dispose: () => {},
-        }),
+        acquire: (): RuntimeLease => {
+          activeLeases += 1;
+          let disposed = false;
+          return {
+            runtime,
+            track: (resource) => resource,
+            dispose: () => {
+              if (disposed) return;
+              disposed = true;
+              activeLeases -= 1;
+            },
+          };
+        },
       } satisfies IAgentRuntimeService);
       reg.defineInstance(IBashParserService, options.bashParser ?? new BashParserService());
       reg.defineInstance(
@@ -249,7 +259,17 @@ function createHarness(
   const reminder = ix.get(IAgentAgentsMdReminderService);
   ix.get(IAgentAgentsMdReminderStepBridge);
   const dispatcher = ix.get(IEventDispatcher);
-  return { ix, events, loop, reminder, dispatcher, telemetryEvents, reminders, history };
+  return {
+    ix,
+    events,
+    loop,
+    reminder,
+    dispatcher,
+    telemetryEvents,
+    reminders,
+    history,
+    getActiveLeaseCount: () => activeLeases,
+  };
 }
 
 function testRuntime(
@@ -317,7 +337,7 @@ function testAccesses(name: string, args: unknown): ToolAccessesType | undefined
   if (typeof args !== 'object' || args === null) return undefined;
   const path = (args as Record<string, unknown>)['path'];
   if (typeof path === 'string') {
-    if (name === 'Read') return ToolAccesses.readFile(path);
+    if (name === 'Read' || name === 'ReadMediaFile') return ToolAccesses.readFile(path);
     if (name === 'Edit') return ToolAccesses.readWriteFile(path);
     if (name === 'Write') return ToolAccesses.writeFile(path);
   }
@@ -2331,6 +2351,175 @@ describe('agentsMdReminder hook cancellation and timeout resilience', () => {
       await runPromise;
 
       expect(nextReached).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('settles 8 concurrent ReadMediaFile executions in the same directory through real executor and discovery with single-flight dedup and zero leaked leases', async () => {
+    const mediaDir = join(workDir, 'media');
+    await mkdir(mediaDir, { recursive: true });
+    await writeAgentsMd(mediaDir, 'Use lossless captions for media assets.');
+    const mediaPaths: string[] = [];
+    for (let i = 0; i < 8; i++) {
+      const p = join(mediaDir, `shot-${i}.png`);
+      await writeFile(p, `fake-png-${i}`);
+      mediaPaths.push(p);
+    }
+
+    const baseFs = new HostFileSystem();
+    const originalReaddir = baseFs.readdir.bind(baseFs);
+    let mediaDirReaddirs = 0;
+    const normalizedMediaDir = normalize(mediaDir);
+    vi.spyOn(baseFs, 'readdir').mockImplementation(async (path) => {
+      if (normalize(path) === normalizedMediaDir) {
+        mediaDirReaddirs += 1;
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      return originalReaddir(path);
+    });
+
+    const h = createHarness({ withRealExecutor: true, hostFs: baseFs });
+    const registry = h.ix.get(IAgentToolRegistryService);
+    const executor = h.ix.get(IAgentToolExecutorService);
+    const readMediaTool: ExecutableTool<{ readonly path: string }> = {
+      name: 'ReadMediaFile',
+      foregroundPolicy: 'bounded_io',
+      description: 'Read media file',
+      parameters: { type: 'object', additionalProperties: true },
+      resolveExecution: (args): ToolExecution => ({
+        accesses: ToolAccesses.readFile(args.path),
+        approvalRule: 'ReadMediaFile',
+        execute: async (): Promise<ExecutableToolResult> => ({
+          isError: false,
+          output: `loaded ${basename(args.path)}`,
+        }),
+      }),
+    };
+    registry.register(readMediaTool);
+    executor.onBeforeExecuteTool((event) => { event.allow(); });
+
+    const calls: ToolCall[] = mediaPaths.map((path, index) => ({
+      type: 'function',
+      id: `tc-media-${index}`,
+      name: 'ReadMediaFile',
+      arguments: JSON.stringify({ path }),
+    }));
+    const results = [];
+    for await (const result of executor.execute(calls, {
+      signal: new AbortController().signal,
+      turnId: 1,
+    })) {
+      results.push(result);
+    }
+
+    expect(results).toHaveLength(8);
+    expect(results.every((r) => !r.result.isError)).toBe(true);
+    expect(mediaDirReaddirs).toBe(1);
+    expect(h.getActiveLeaseCount()).toBe(0);
+
+    await h.reminder.flushStepHead();
+    expect(h.reminders).toHaveLength(1);
+    expect(h.reminders[0]!.content).toContain('Use lossless captions for media assets.');
+  });
+
+  it('releases all runtime leases immediately and suppresses late loads when 8 concurrent ReadMediaFile hooks abort', async () => {
+    const mediaDir = join(workDir, 'media-abort');
+    await mkdir(mediaDir, { recursive: true });
+    const agentsPath = await writeAgentsMd(mediaDir, 'Should never load after abort.');
+
+    let startedCount = 0;
+    let resolveAllStarted!: () => void;
+    const allStarted = new Promise<void>((resolve) => {
+      resolveAllStarted = resolve;
+    });
+    const pendingResolvers: Array<(paths: readonly string[]) => void> = [];
+    const discovery: IAgentsMdDiscoveryService = {
+      _serviceBrand: undefined,
+      discover: vi.fn(
+        () =>
+          new Promise<readonly string[]>((resolve) => {
+            pendingResolvers.push(resolve);
+            startedCount += 1;
+            if (startedCount === 8) resolveAllStarted();
+          }),
+      ),
+      invalidate: () => {},
+    };
+
+    const baseFs = new HostFileSystem();
+    const readTextSpy = vi.spyOn(baseFs, 'readText');
+
+    const h = createHarness({ discovery, hostFs: baseFs });
+    const controller = new AbortController();
+    const runs = Array.from({ length: 8 }, (_, index) =>
+      h.events.didExecuteSlot.run(
+        didCtx('ReadMediaFile', { path: join(mediaDir, `shot-${index}.png`) }, { signal: controller.signal }),
+      ),
+    );
+
+    await allStarted;
+    expect(h.getActiveLeaseCount()).toBe(8);
+    controller.abort();
+    await Promise.all(runs);
+
+    expect(h.getActiveLeaseCount()).toBe(0);
+
+    for (const resolve of pendingResolvers) resolve([agentsPath]);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(readTextSpy).not.toHaveBeenCalled();
+    await h.reminder.flushStepHead();
+    expect(h.reminders).toHaveLength(0);
+  });
+
+  it('releases all runtime leases immediately and suppresses late loads when 8 concurrent ReadMediaFile hooks time out', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const mediaDir = join(workDir, 'media-timeout');
+      await mkdir(mediaDir, { recursive: true });
+      const agentsPath = await writeAgentsMd(mediaDir, 'Should never load after timeout.');
+
+      let startedCount = 0;
+      let resolveAllStarted!: () => void;
+      const allStarted = new Promise<void>((resolve) => {
+        resolveAllStarted = resolve;
+      });
+      const pendingResolvers: Array<(paths: readonly string[]) => void> = [];
+      const discovery: IAgentsMdDiscoveryService = {
+        _serviceBrand: undefined,
+        discover: vi.fn(
+          () =>
+            new Promise<readonly string[]>((resolve) => {
+              pendingResolvers.push(resolve);
+              startedCount += 1;
+              if (startedCount === 8) resolveAllStarted();
+            }),
+        ),
+        invalidate: () => {},
+      };
+
+      const baseFs = new HostFileSystem();
+      const readTextSpy = vi.spyOn(baseFs, 'readText');
+
+      const h = createHarness({ discovery, hostFs: baseFs });
+      const runs = Array.from({ length: 8 }, (_, index) =>
+        h.events.didExecuteSlot.run(
+          didCtx('ReadMediaFile', { path: join(mediaDir, `shot-${index}.png`) }),
+        ),
+      );
+
+      await allStarted;
+      expect(h.getActiveLeaseCount()).toBe(8);
+      await vi.advanceTimersByTimeAsync(10_050);
+      await Promise.all(runs);
+
+      expect(h.getActiveLeaseCount()).toBe(0);
+
+      for (const resolve of pendingResolvers) resolve([agentsPath]);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(readTextSpy).not.toHaveBeenCalled();
+      await h.reminder.flushStepHead();
+      expect(h.reminders).toHaveLength(0);
     } finally {
       vi.useRealTimers();
     }
