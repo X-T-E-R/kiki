@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { readFile, rm } from 'node:fs/promises';
+import { lstat, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import {
@@ -34,6 +34,36 @@ import { AdmissionError } from '../connections/admission';
 import type { RemoteAttachmentCollector } from './remoteToolsHost';
 
 const REMOTE_EGO_DISCOVERY_TIMEOUT_MS = 900;
+const MAX_REMOTE_SHOT_FILES = 32;
+const MAX_REMOTE_SHOT_BYTES = 11 * 1024 * 1024;
+const FORBIDDEN_REMOTE_BROWSER_TOOL_RE = /(?:^|_)(?:set_input_files|upload|download|save|pdf|trace|storage_state)(?:$|_)/i;
+const FORBIDDEN_REMOTE_BROWSER_ARG_KEYS = new Set([
+  'path',
+  'filepath',
+  'file',
+  'files',
+  'inputfiles',
+  'downloadpath',
+  'outputpath',
+  'savepath',
+  'destination',
+  'dest',
+  'targetpath',
+  'dir',
+  'directory',
+]);
+
+function hasForbiddenHostFileArg(value: unknown, depth = 0): boolean {
+  if (depth > 8 || value === null || typeof value !== 'object') return false;
+  if (Array.isArray(value)) {
+    return value.some((item) => hasForbiddenHostFileArg(item, depth + 1));
+  }
+  for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
+    if (FORBIDDEN_REMOTE_BROWSER_ARG_KEYS.has(key.toLowerCase())) return true;
+    if (hasForbiddenHostFileArg(nested, depth + 1)) return true;
+  }
+  return false;
+}
 
 const EGO_RUN_PARAMETERS: Record<string, unknown> = {
   type: 'object',
@@ -285,7 +315,7 @@ function remoteCallerIdentity(core: Scope, input: BridgeToolsCall): {
   readonly sessionDir: string;
 } {
   const hash = createHash('sha256')
-    .update(`${input.bridgeId}\0${input.source.hostId}\0${input.source.workspaceId}\0${input.source.sessionId}`)
+    .update(JSON.stringify([input.bridgeId, input.source.hostId, input.source.workspaceId, input.source.sessionId]))
     .digest('hex')
     .slice(0, 24);
   const homeDir = optionalService(core, IBootstrapService)?.homeDir ?? tmpdir();
@@ -449,13 +479,34 @@ export async function callRemoteBrowserTool(
       if (text.length > 0) {
         parts.push({ type: 'text', text });
       }
+      let totalShotBytes = 0;
+      let collectedShots = 0;
       for (const shot of rawShots) {
+        signal.throwIfAborted();
+        if (collectedShots >= MAX_REMOTE_SHOT_FILES) break;
         if (typeof shot !== 'string' || shot.length === 0) continue;
+        if (!isWithinDirectory(shot, shotsRoot)) continue;
         const shotParent = dirname(shot);
         if (isWithinDirectory(shotParent, shotsRoot)) {
           shotDirsToClean.add(shotParent);
         }
+        let st;
+        try {
+          st = await lstat(shot);
+        } catch {
+          continue;
+        }
+        if (!st.isFile() || st.isSymbolicLink()) continue;
+        if (st.size <= 0 || st.size > MAX_REMOTE_SHOT_BYTES || totalShotBytes + st.size > MAX_REMOTE_SHOT_BYTES) {
+          continue;
+        }
         const bytes = await readFile(shot);
+        signal.throwIfAborted();
+        if (bytes.byteLength <= 0 || bytes.byteLength > MAX_REMOTE_SHOT_BYTES || totalShotBytes + bytes.byteLength > MAX_REMOTE_SHOT_BYTES) {
+          continue;
+        }
+        totalShotBytes += bytes.byteLength;
+        collectedShots += 1;
         const id = randomUUID();
         const mimeType = mimeTypeForImagePath(shot);
         const filename = basename(shot);
@@ -500,7 +551,7 @@ export async function callRemoteBrowserTool(
       if (action === 'connect') return { output: JSON.stringify(await browserControl.connect(targetId, signal), null, 2) };
       if (action === 'disconnect') return { output: JSON.stringify(await browserControl.disconnect(targetId, signal), null, 2) };
       if (action === 'catalog') {
-        const tools = (await browserControl.catalog(targetId, signal)).filter((tool) => isBrowserOperation(tool.name));
+        const tools = (await browserControl.catalog(targetId, signal)).filter((tool) => isBrowserOperation(tool.name) && !FORBIDDEN_REMOTE_BROWSER_TOOL_RE.test(tool.name));
         return { output: JSON.stringify({ browser: targetId, operations: tools.map((tool) => ({ name: tool.name, description: tool.description, inputSchema: tool.inputSchema })) }, null, 2) };
       }
       return { isError: true, output: `Unsupported browser__connections action: ${String(action)}` };
@@ -536,6 +587,10 @@ export async function callRemoteBrowserTool(
         if (typeof target !== 'string' || target.length === 0) {
           return { isError: true, output: 'target is required for select/close' };
         }
+        const liveTabs = await browserControl.tabs(targetId, signal, requestContext);
+        if (!liveTabs.some((entry) => entry.tabId === target || entry.targetId === target)) {
+          return { isError: true, output: `Tab "${target}" does not belong to browser "${targetId}"` };
+        }
         const invoked = await browserControl.invoke({
           browser: targetId,
           tool: action === 'select' ? 'agent_browser_tab_switch' : 'agent_browser_tab_close',
@@ -555,22 +610,40 @@ export async function callRemoteBrowserTool(
     if (typeof tool !== 'string' || !isBrowserOperation(tool)) {
       return { isError: true, output: `Tool "${String(tool)}" is not an allowed browser operation` };
     }
+    if (FORBIDDEN_REMOTE_BROWSER_TOOL_RE.test(tool)) {
+      return { isError: true, output: `Remote browser operation "${tool}" is not allowed over Space Bridge because it accesses remote host files` };
+    }
     const targetId = await resolveAllowedNonEgoId(listed, requested);
     const rawArgs = input.arguments['args'];
     const args = rawArgs !== null && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
       ? rawArgs as Record<string, unknown>
       : {};
+    if (hasForbiddenHostFileArg(args)) {
+      return { isError: true, output: `Remote browser operation "${tool}" rejected host-file path arguments over Space Bridge` };
+    }
+    const liveCatalog = await browserControl.catalog(targetId, signal);
+    if (!liveCatalog.some((entry) => entry.name === tool)) {
+      return { isError: true, output: `Tool "${tool}" is not available in browser "${targetId}" catalog` };
+    }
     if (tool.startsWith('agent_browser_')) {
       validateBrowserValues(args);
+    }
+    const requestContext = remoteRequestContext(caller, input.callId);
+    const requestedTab = typeof input.arguments['tab'] === 'string' ? input.arguments['tab'] : undefined;
+    if (requestedTab !== undefined) {
+      const liveTabs = await browserControl.tabs(targetId, signal, requestContext);
+      if (!liveTabs.some((entry) => entry.tabId === requestedTab || entry.targetId === requestedTab)) {
+        return { isError: true, output: `Tab "${requestedTab}" does not belong to browser "${targetId}"` };
+      }
     }
     const invoked = await browserControl.invoke({
       browser: targetId,
       tool,
       args,
-      tab: typeof input.arguments['tab'] === 'string' ? input.arguments['tab'] : undefined,
+      tab: requestedTab,
       frame: typeof input.arguments['frame'] === 'string' ? input.arguments['frame'] : undefined,
       caller: { sessionId: caller.sessionId, agentId: caller.agentId },
-      requestContext: remoteRequestContext(caller, input.callId),
+      requestContext,
     }, signal);
     const execResult = await mcpResultToExecutableOutput(invoked.result, `browser__${tool}`, { signal, attachmentStore: collector.store });
     const shaped = shapeOutput(execResult.output, collector);

@@ -300,12 +300,28 @@ describe('browser__ego_run host execution', () => {
 
 describe('remote borrowed browser tool policy', () => {
   const remoteEgo = 'browser__remote_macbook_air__ego_run';
+  const remoteEgoCustom = 'browser__remote_macbook_air__ego_run_work';
   const remoteInvoke = 'browser__remote_macbook_air__invoke';
 
   it('allows main agents and operator subagents with browser__* while denying explore, default subagents, research-readonly, and disabled browser groups', () => {
     expect(isToolActive({ tools: ['*'] }, remoteEgo, 'builtin')).toBe(true);
+    expect(isToolActive({ tools: ['*'] }, remoteEgoCustom, 'builtin')).toBe(true);
     expect(isToolActiveComposed({ profile: { tools: ['*'] } }, remoteEgo, 'builtin')).toBe(true);
     expect(isToolActiveComposed({ profile: { tools: ['*'] } }, remoteInvoke, 'builtin')).toBe(true);
+
+    expect(isToolActive({ tools: ['browser__*'] }, remoteEgo, 'builtin')).toBe(false);
+    expect(isToolActive({ tools: ['browser__*'] }, remoteEgoCustom, 'builtin')).toBe(false);
+    expect(isToolActive({ tools: ['browser__*'] }, remoteInvoke, 'builtin')).toBe(true);
+    expect(isToolActive({ tools: ['*', 'browser__*'], disallowedTools: ['Bash'] }, remoteEgo, 'builtin')).toBe(false);
+    expect(isToolActiveComposed({
+      profile: { tools: ['*', 'browser__*'], disallowedTools: ['Bash'] },
+    }, remoteEgo, 'builtin')).toBe(false);
+    expect(isToolActiveComposed({
+      profile: { tools: ['*', 'BrowserConnections', 'BrowserTabs', 'browser__*'], disallowedTools: ['Bash'] },
+      subagent: { allowedTools: ['*', 'BrowserConnections', 'BrowserTabs', 'browser__*'] },
+    }, remoteEgo, 'builtin')).toBe(false);
+    expect(isToolActive({ tools: [remoteEgo] }, remoteEgo, 'builtin')).toBe(true);
+    expect(isToolActiveComposed({ profile: { tools: [remoteEgo] } }, remoteEgo, 'builtin')).toBe(true);
 
     expect(isToolActiveComposed({
       profile: { tools: ['*', 'BrowserConnections', 'BrowserTabs', 'browser__*'] },

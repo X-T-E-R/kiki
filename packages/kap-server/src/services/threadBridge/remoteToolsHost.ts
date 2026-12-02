@@ -247,24 +247,25 @@ function attachExportedToolsWaiter(
 export async function listExportedTools(
   core: Scope,
   workspaceId?: string,
-  options?: { signal?: AbortSignal; materializeCold?: boolean },
+  options?: { signal?: AbortSignal; materializeCold?: boolean; includeBrowserTools?: boolean },
 ): Promise<BridgeToolsListResult> {
   const signal = options?.signal;
   signal?.throwIfAborted();
   const materializeCold = options?.materializeCold !== false;
+  const includeBrowserTools = options?.includeBrowserTools !== false;
   let flights = exportedToolsInFlight.get(core);
   if (flights === undefined) {
     flights = new Map();
     exportedToolsInFlight.set(core, flights);
   }
-  const key = `${workspaceId ?? ''}\0${materializeCold ? '1' : '0'}`;
+  const key = `${workspaceId ?? ''}\0${materializeCold ? '1' : '0'}\0${includeBrowserTools ? '1' : '0'}`;
   const existing = flights.get(key);
   if (existing !== undefined && !existing.state.settled && !existing.controller.signal.aborted) {
     return attachExportedToolsWaiter(flights, key, existing, signal);
   }
   const controller = new AbortController();
   const state = { waiters: 0, settled: false };
-  const promise = listExportedToolsUncached(core, workspaceId, materializeCold, controller.signal).finally(() => {
+  const promise = listExportedToolsUncached(core, workspaceId, materializeCold, includeBrowserTools, controller.signal).finally(() => {
     state.settled = true;
     const current = flights.get(key);
     if (current?.controller === controller) flights.delete(key);
@@ -277,11 +278,18 @@ export async function listExportedTools(
 
 interface GlobalMcpHost {
   readonly manager: McpConnectionManager;
+  readonly runtimeRegistry?: RuntimeRegistry;
   syncFlight?: Promise<void>;
   fingerprint?: string;
 }
 
-const globalMcpHosts = new WeakMap<Scope, GlobalMcpHost>();
+interface GlobalMcpSlot {
+  host?: GlobalMcpHost;
+  initPromise?: Promise<GlobalMcpHost | undefined>;
+  disposed: boolean;
+}
+
+const globalMcpSlots = new WeakMap<Scope, GlobalMcpSlot>();
 
 function waitBounded(promise: Promise<void>, budgetMs: number | undefined, signal: AbortSignal): Promise<void> {
   if (budgetMs === undefined) {
@@ -328,12 +336,103 @@ function collectEnabledGlobalMcpConfigs(
   entries: readonly { readonly name: string; readonly config: McpServerConfig }[],
 ): Record<string, McpServerConfig> {
   const configs: Record<string, McpServerConfig> = {};
+  const claimed = new Set<string>();
   for (const entry of entries) {
-    if (Object.hasOwn(configs, entry.name)) continue;
+    if (claimed.has(entry.name)) continue;
+    claimed.add(entry.name);
     if (entry.config.enabled === false) continue;
     configs[entry.name] = entry.config;
   }
   return configs;
+}
+
+function getOrCreateGlobalMcpSlot(core: Scope): GlobalMcpSlot {
+  let slot = globalMcpSlots.get(core);
+  if (slot !== undefined) return slot;
+  slot = { disposed: false };
+  globalMcpSlots.set(core, slot);
+  const instantiation = optionalService(core, IInstantiationService);
+  instantiation?.onWillDispose(() => {
+    slot.disposed = true;
+    globalMcpSlots.delete(core);
+    const active = slot.host;
+    slot.host = undefined;
+    if (active !== undefined) {
+      void active.manager.shutdown().finally(() => {
+        if (active.runtimeRegistry !== undefined) void active.runtimeRegistry.dispose();
+      });
+    }
+  });
+  return slot;
+}
+
+async function createGlobalMcpHost(core: Scope, slot: GlobalMcpSlot): Promise<GlobalMcpHost | undefined> {
+  if (slot.disposed) return undefined;
+  const bootstrap = optionalService(core, IBootstrapService);
+  const log = optionalService(core, ILogService);
+  const oauthService = optionalService(core, IMcpOAuthService);
+  const identity = optionalService(core, IAgentIdentity);
+  const configService = optionalService(core, IConfigService);
+  const computerAdmission = optionalService(core, IComputerAdmissionService);
+  const hostEnvironment = optionalService(core, IHostEnvironment);
+  const hostProcess = optionalService(core, IHostProcessService);
+  if (bootstrap === undefined || log === undefined || oauthService === undefined) return undefined;
+  let runtimeRegistry: RuntimeRegistry | undefined;
+  let runtimeResolver: IRuntimeResolver | undefined;
+  let workspaceId: string | undefined;
+  if (hostEnvironment !== undefined && hostProcess !== undefined) {
+    await hostEnvironment.ready;
+    if (slot.disposed) return undefined;
+    workspaceId = `remote-global-mcp-${randomUUID()}`;
+    runtimeRegistry = new RuntimeRegistry(workspaceId);
+    runtimeRegistry.register(
+      new LocalRuntime(
+        workspaceId,
+        hostEnvironment,
+        undefined,
+        hostProcess,
+        undefined,
+        undefined,
+      ),
+    );
+    const registryRef = runtimeRegistry;
+    runtimeResolver = {
+      _serviceBrand: undefined,
+      inspect: (binding) => registryRef.inspect(binding),
+      acquire: (binding, required) => registryRef.acquire(binding, required),
+    };
+  }
+  if (slot.disposed) {
+    if (runtimeRegistry !== undefined) void runtimeRegistry.dispose();
+    return undefined;
+  }
+  const manager = new McpConnectionManager({
+    childDefaults: kikiChildDefaults(bootstrap.homeDir),
+    log,
+    oauthService,
+    stdioCwd: bootstrap.homeDir,
+    runtimeResolver,
+    workspaceId,
+    runtimeId: workspaceId === undefined ? undefined : 'local',
+    resolveClientName: () => identity?.current().slug,
+    resolveDefaultTimeouts: () => {
+      const section = configService?.get<McpSection>(MCP_SECTION);
+      return {
+        startupTimeoutMs: section?.startupTimeoutMs,
+        toolTimeoutMs: section?.toolTimeoutMs,
+      };
+    },
+    computerAdmission,
+  });
+  const created: GlobalMcpHost = { manager, runtimeRegistry };
+  if (slot.disposed) {
+    void manager.shutdown().finally(() => {
+      if (runtimeRegistry !== undefined) void runtimeRegistry.dispose();
+    });
+    return undefined;
+  }
+  slot.host = created;
+  return created;
 }
 
 async function resolveGlobalMcpManager(
@@ -343,84 +442,35 @@ async function resolveGlobalMcpManager(
   waitBudgetMs?: number,
 ): Promise<McpConnectionManager | undefined> {
   signal.throwIfAborted();
-  const existing = globalMcpHosts.get(core);
+  const slot = getOrCreateGlobalMcpSlot(core);
+  if (slot.disposed) return undefined;
   const registry = optionalService(core, IMcpRegistryService);
-  if (registry === undefined) return existing?.manager;
+  if (registry === undefined) return slot.host?.manager;
   let entries;
   try {
     entries = await registry.list();
   } catch {
-    return existing?.manager;
+    return slot.host?.manager;
   }
   signal.throwIfAborted();
+  if (slot.disposed) return undefined;
   const configs = collectEnabledGlobalMcpConfigs(entries);
   const names = Object.keys(configs);
-  if (existing === undefined && (!materializeCold || names.length === 0)) {
+  if (slot.host === undefined && slot.initPromise === undefined && (!materializeCold || names.length === 0)) {
     return undefined;
   }
-  let host = existing;
+  let host = slot.host;
   if (host === undefined) {
-    const bootstrap = optionalService(core, IBootstrapService);
-    const log = optionalService(core, ILogService);
-    const oauthService = optionalService(core, IMcpOAuthService);
-    const identity = optionalService(core, IAgentIdentity);
-    const configService = optionalService(core, IConfigService);
-    const computerAdmission = optionalService(core, IComputerAdmissionService);
-    const hostEnvironment = optionalService(core, IHostEnvironment);
-    const hostProcess = optionalService(core, IHostProcessService);
-    if (bootstrap === undefined || log === undefined || oauthService === undefined) return undefined;
-    let runtimeRegistry: RuntimeRegistry | undefined;
-    let runtimeResolver: IRuntimeResolver | undefined;
-    let workspaceId: string | undefined;
-    if (hostEnvironment !== undefined && hostProcess !== undefined) {
-      await hostEnvironment.ready;
-      signal.throwIfAborted();
-      workspaceId = `remote-global-mcp-${randomUUID()}`;
-      runtimeRegistry = new RuntimeRegistry(workspaceId);
-      runtimeRegistry.register(
-        new LocalRuntime(
-          workspaceId,
-          hostEnvironment,
-          undefined,
-          hostProcess,
-          undefined,
-          undefined,
-        ),
-      );
-      const registryRef = runtimeRegistry;
-      runtimeResolver = {
-        _serviceBrand: undefined,
-        inspect: (binding) => registryRef.inspect(binding),
-        acquire: (binding, required) => registryRef.acquire(binding, required),
-      };
-    }
-    const manager = new McpConnectionManager({
-      childDefaults: kikiChildDefaults(bootstrap.homeDir),
-      log,
-      oauthService,
-      stdioCwd: bootstrap.homeDir,
-      runtimeResolver,
-      workspaceId,
-      runtimeId: workspaceId === undefined ? undefined : 'local',
-      resolveClientName: () => identity?.current().slug,
-      resolveDefaultTimeouts: () => {
-        const section = configService?.get<McpSection>(MCP_SECTION);
-        return {
-          startupTimeoutMs: section?.startupTimeoutMs,
-          toolTimeoutMs: section?.toolTimeoutMs,
-        };
-      },
-      computerAdmission,
-    });
-    host = { manager };
-    globalMcpHosts.set(core, host);
-    const instantiation = optionalService(core, IInstantiationService);
-    instantiation?.onWillDispose(() => {
-      globalMcpHosts.delete(core);
-      void manager.shutdown().finally(() => {
-        if (runtimeRegistry !== undefined) void runtimeRegistry.dispose();
+    if (slot.initPromise === undefined) {
+      let init!: Promise<GlobalMcpHost | undefined>;
+      init = createGlobalMcpHost(core, slot).finally(() => {
+        if (slot.initPromise === init) slot.initPromise = undefined;
       });
-    });
+      slot.initPromise = init;
+    }
+    host = await slot.initPromise;
+    signal.throwIfAborted();
+    if (host === undefined || slot.disposed) return undefined;
   }
   if (!materializeCold) {
     return host.manager;
@@ -429,27 +479,29 @@ async function resolveGlobalMcpManager(
   const connectedNames = new Set(host.manager.list().filter((entry) => entry.status === 'connected').map((entry) => entry.name));
   const needsSync = host.fingerprint !== fingerprint || names.some((name) => !connectedNames.has(name));
   if (needsSync && host.syncFlight === undefined) {
-    const syncWork = (async () => {
-      const currentNames = new Set(host.manager.list().map((entry) => entry.name));
+    const activeHost = host;
+    let flight!: Promise<void>;
+    flight = (async () => {
+      const currentNames = new Set(activeHost.manager.list().map((entry) => entry.name));
       for (const stale of currentNames) {
         if (!Object.hasOwn(configs, stale)) {
-          await host.manager.remove(stale);
+          await activeHost.manager.remove(stale);
         }
       }
       await Promise.allSettled(
-        Object.entries(configs).map(([name, cfg]) => host.manager.connect(name, cfg)),
+        Object.entries(configs).map(([name, cfg]) => activeHost.manager.connect(name, cfg)),
       );
-      host.fingerprint = fingerprint;
-    })();
-    host.syncFlight = syncWork.finally(() => {
-      if (host.syncFlight === syncWork) host.syncFlight = undefined;
+      activeHost.fingerprint = fingerprint;
+    })().finally(() => {
+      if (activeHost.syncFlight === flight) activeHost.syncFlight = undefined;
     });
+    activeHost.syncFlight = flight;
   }
   if (host.syncFlight !== undefined) {
     await waitBounded(host.syncFlight, waitBudgetMs, signal);
   }
   signal.throwIfAborted();
-  return host.manager;
+  return slot.disposed ? undefined : host.manager;
 }
 
 function appendManagerTools(
@@ -548,6 +600,7 @@ async function listExportedToolsUncached(
   core: Scope,
   workspaceId: string | undefined,
   materializeCold: boolean,
+  includeBrowserTools: boolean,
   signal: AbortSignal,
 ): Promise<BridgeToolsListResult> {
   signal.throwIfAborted();
@@ -590,7 +643,7 @@ async function listExportedToolsUncached(
     }
   }
 
-  if (tools.length < MAX_EXPORTED_TOOLS) {
+  if (includeBrowserTools && tools.length < MAX_EXPORTED_TOOLS) {
     const browserTools = await listRemoteBrowserTools(core, {
       materializeCold,
       signal,

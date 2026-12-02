@@ -32,7 +32,11 @@ import { parseDaemonFileUrl } from '@kiki/agent-core-v2/agent/media/mediaRef';
 import { createKlient } from '@kiki/klient/http';
 import { formatPairingUri } from '@kiki/protocol';
 import { startServer, type RunningServer } from '../src/start';
-import { resolveToolsCallWaitMs } from '../src/services/threadBridge/bridge';
+import {
+  BRIDGE_CAPABILITIES_HEADER,
+  BRIDGE_CAPABILITY_BROWSER_TOOLS_V1,
+  resolveToolsCallWaitMs,
+} from '../src/services/threadBridge/bridge';
 import { listExportedTools } from '../src/services/threadBridge/remoteToolsHost';
 import { authedFetch } from './helpers/auth';
 import { TEST_HOST_IDENTITY } from './helpers/hostIdentity';
@@ -668,9 +672,9 @@ describe('space bridge zero-workspace pairing, telemetry, and remote tool federa
       `const counterFile = ${JSON.stringify(counterFile)};`,
       'const idx = process.argv.indexOf("-e");',
       'const code = idx >= 0 ? process.argv[idx + 1] : "";',
-      'const m = /import\\(([^)]+)\\)/.exec(code);',
+      'const m = /import\\(([\'"])(.*)\\1\\)/.exec(code);',
       'if (!m) { console.error("missing import"); process.exit(2); }',
-      'const scriptPath = fileURLToPath(JSON.parse(m[1]));',
+      'const scriptPath = fileURLToPath(m[2].replaceAll("\\\\\'", "\'").replaceAll("\\\\\\\\", "\\\\"));',
       'const src = readFileSync(scriptPath, "utf8");',
       'if (src.includes("kiki-ego-ready")) { console.log("kiki-ego-ready"); process.exit(0); }',
       'const shotMatch = /const shotDir = ("[^"]+");/.exec(src);',
@@ -836,9 +840,88 @@ describe('space bridge zero-workspace pairing, telemetry, and remote tool federa
       expect(nonEgoList.isError, JSON.stringify(nonEgoList.output)).not.toBe(true);
       expect(JSON.stringify(nonEgoList.output)).toContain('chrome-beta');
 
+      const invokeToolName = allNames.find((n) => n.startsWith('browser__remote_') && n.endsWith('__invoke'))!;
+      const rejectedUpload = await runToolOnAgent(main1, invokeToolName, {
+        browser: 'chrome-beta',
+        tool: 'agent_browser_upload',
+        args: { path: '/etc/passwd' },
+      });
+      expect(rejectedUpload.isError).toBe(true);
+      expect(JSON.stringify(rejectedUpload.output)).toContain('remote host files');
+
+      const rejectedFileArg = await runToolOnAgent(main1, invokeToolName, {
+        browser: 'chrome-beta',
+        tool: 'agent_browser_screenshot',
+        args: { outputPath: '/tmp/leak.png' },
+      });
+      expect(rejectedFileArg.isError).toBe(true);
+      expect(JSON.stringify(rejectedFileArg.output)).toContain('host-file path arguments');
+
       const globalMcpRes = await runToolOnAgent(main1, mcpToolName, { msg: 'zero-ws-ok' });
       expect(globalMcpRes.isError, JSON.stringify(globalMcpRes.output)).not.toBe(true);
       expect(JSON.stringify(globalMcpRes.output)).toContain('global-mcp:zero-ws-ok');
+
+      const outboundLink = (await alphaClient.rest!.threadBridges.status()).outbound.find((l) => l.connectionId === paired.id && !l.grant.revoked)!;
+      const bridgeSecret = await alpha.remoteConnections.secrets.read<{ credential: string }>({
+        connectionId: outboundLink.grant.id,
+        purpose: 'bridge',
+      });
+      const listBody = JSON.stringify({
+        bridgeId: outboundLink.grant.id,
+        revision: outboundLink.grant.revision,
+        source: { hostId: alpha.admission.identity.hostId, workspaceId: session1!.accessor.get(ISessionContext).workspaceId, sessionId: 'alpha-browser-s1' },
+      });
+      const legacyHttpRes = await fetch(`${betaBase}/api/thread-bridge/tools_list`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${bridgeSecret.credential}`, 'content-type': 'application/json' },
+        body: listBody,
+      });
+      expect(legacyHttpRes.status).toBe(200);
+      const legacyHttpPayload = await legacyHttpRes.json() as { code: number; data: { result: { tools: { kind: string; remoteName: string }[] } } };
+      expect(legacyHttpPayload.code).toBe(0);
+      expect(legacyHttpPayload.data.result.tools.every((tool) => tool.kind === 'plugin' || tool.kind === 'mcp')).toBe(true);
+      expect(legacyHttpPayload.data.result.tools.some((tool) => tool.remoteName === 'mcp__global_stub__echo_global')).toBe(true);
+
+      const modernHttpRes = await fetch(`${betaBase}/api/thread-bridge/tools_list`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${bridgeSecret.credential}`,
+          'content-type': 'application/json',
+          [BRIDGE_CAPABILITIES_HEADER]: BRIDGE_CAPABILITY_BROWSER_TOOLS_V1,
+        },
+        body: listBody,
+      });
+      expect(modernHttpRes.status).toBe(200);
+      const modernHttpPayload = await modernHttpRes.json() as { code: number; data: { result: { tools: { kind: string; remoteName: string }[] } } };
+      expect(modernHttpPayload.code).toBe(0);
+      expect(modernHttpPayload.data.result.tools.some((tool) => tool.kind === 'browser')).toBe(true);
+
+      await writeFile(join(betaHome, 'mcp.json'), JSON.stringify({
+        mcpServers: {
+          global_stub: {
+            command: process.execPath,
+            args: [stubMcpJs],
+            enabled: false,
+          },
+        },
+      }));
+      const afterDisableMcp = await listExportedTools(beta.core, undefined, { materializeCold: true });
+      expect(afterDisableMcp.tools.some((tool) => tool.remoteName === 'mcp__global_stub__echo_global')).toBe(false);
+
+      await writeFile(join(betaHome, 'mcp.json'), JSON.stringify({
+        mcpServers: {
+          global_stub: {
+            command: process.execPath,
+            args: [stubMcpJs],
+            enabled: true,
+          },
+        },
+      }));
+      const afterReenableMcp = await waitFor(
+        () => listExportedTools(beta.core, undefined, { materializeCold: true }),
+        (res) => res.tools.some((tool) => tool.remoteName === 'mcp__global_stub__echo_global'),
+      );
+      expect(afterReenableMcp.tools.some((tool) => tool.remoteName === 'mcp__global_stub__echo_global')).toBe(true);
 
       const disableEgo = await authedFetch(beta, betaBase, '/api/browser/connections/ego-lite', {
         method: 'PUT',

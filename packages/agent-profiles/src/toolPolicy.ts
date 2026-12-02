@@ -30,8 +30,12 @@ export function isRemoteBrowserToolName(name: string): boolean {
   return /^browser__remote_[a-z0-9_]+__[a-z0-9_]+$/.test(name);
 }
 
+export function isRemoteEgoHostScriptToolName(name: string): boolean {
+  return /^browser__remote_[a-z0-9_]+__ego_run(?:_[a-z0-9_]+)?$/.test(name);
+}
+
 export function isEgoHostScriptToolName(name: string): boolean {
-  return name === 'browser__ego_run';
+  return name === 'browser__ego_run' || isRemoteEgoHostScriptToolName(name);
 }
 
 export function browserWildcardDenies(patterns: readonly string[] | undefined, name: string): boolean {
@@ -67,16 +71,16 @@ function allowListsPass(policy: ToolActivationPolicy, name: string, source: Tool
   return true;
 }
 
-export function egoHostScriptDenied(patterns: readonly string[] | undefined): boolean {
-  return patterns !== undefined && nonMcpDenied(patterns, 'browser__ego_run');
+export function egoHostScriptDenied(patterns: readonly string[] | undefined, name = 'browser__ego_run'): boolean {
+  return patterns !== undefined && nonMcpDenied(patterns, name);
 }
 
-export function egoHostScriptExplicitlyGranted(policy: ToolActivationPolicy): boolean {
+export function egoHostScriptExplicitlyGranted(policy: ToolActivationPolicy, name = 'browser__ego_run'): boolean {
   const lists = [policy.tools, ...(policy.toolAllowPolicies ?? [])].filter(
     (candidate): candidate is readonly string[] => candidate !== undefined,
   );
-  if (!lists.some((list) => list.includes('browser__ego_run'))) return false;
-  return lists.every((list) => list.includes('*') || list.includes('browser__ego_run'));
+  if (!lists.some((list) => list.includes(name))) return false;
+  return lists.every((list) => list.includes('*') || list.includes(name));
 }
 
 export function isToolActive(
@@ -85,8 +89,8 @@ export function isToolActive(
   source: ToolSource = 'builtin',
 ): boolean {
   if (source === 'builtin' && isEgoHostScriptToolName(name)) {
-    if (egoHostScriptDenied(policy.disallowedTools)) return false;
-    if (egoHostScriptExplicitlyGranted(policy)) return true;
+    if (egoHostScriptDenied(policy.disallowedTools, name)) return false;
+    if (egoHostScriptExplicitlyGranted(policy, name)) return true;
     return isToolActive(policy, 'Bash', 'builtin');
   }
   if (!allowListsPass(policy, name, source)) return false;

@@ -1,4 +1,4 @@
-import { join } from 'pathe';
+import { basename, join } from 'pathe';
 
 import { abortable } from '#/_base/utils/abort';
 import type { ISshHostService } from '#/app/ssh/sshService';
@@ -9,6 +9,9 @@ import { SshHostFileSystem, SshHostProcessService } from '#/os/backends/ssh/sshH
 import { egoChildNames, egoFileExists, readEgoUninstallRecords } from './hints';
 import { runEgoDetectionCommand } from './process';
 import { EGO_BROWSER_EXE, type EgoCliResolution } from './resolveCli';
+
+export const MAX_REMOTE_EGO_SHOT_FILES = 32;
+export const MAX_REMOTE_EGO_SHOT_BYTES = 11 * 1024 * 1024;
 
 export interface RemoteEgoHost {
   readonly sshHost: string;
@@ -54,11 +57,26 @@ export function remoteEgoJoin(...parts: readonly string[]): string {
   return join(...parts);
 }
 
-export async function removeRemoteTree(files: IHostFileSystem, dir: string): Promise<void> {
-  let entries: readonly { readonly name: string; readonly isDirectory: boolean }[];
+function isSafeLeafName(name: string): boolean {
+  return name.length > 0
+    && name !== '.'
+    && name !== '..'
+    && !name.includes('/')
+    && !name.includes('\\')
+    && !name.includes('\0')
+    && basename(name) === name;
+}
+
+export async function removeRemoteTree(files: IHostFileSystem, dir: string, depth = 0): Promise<void> {
+  if (depth > 16) return;
+  let rootStat;
   try {
-    entries = await files.readdir(dir);
+    rootStat = await files.lstat(dir);
   } catch {
+    return;
+  }
+  if (rootStat.isSymbolicLink === true) {
+    if (depth === 0) return;
     try {
       await files.remove(dir);
     } catch {
@@ -66,10 +84,34 @@ export async function removeRemoteTree(files: IHostFileSystem, dir: string): Pro
     }
     return;
   }
+  if (!rootStat.isDirectory) {
+    if (depth === 0) return;
+    try {
+      await files.remove(dir);
+    } catch {
+      return;
+    }
+    return;
+  }
+  let entries: readonly { readonly name: string; readonly isDirectory: boolean; readonly isSymbolicLink?: boolean }[];
+  try {
+    entries = await files.readdir(dir);
+  } catch {
+    return;
+  }
   for (const entry of entries) {
+    if (!isSafeLeafName(entry.name)) continue;
     const child = remoteEgoJoin(dir, entry.name);
+    if (entry.isSymbolicLink === true) {
+      try {
+        await files.remove(child);
+      } catch {
+        continue;
+      }
+      continue;
+    }
     if (entry.isDirectory) {
-      await removeRemoteTree(files, child);
+      await removeRemoteTree(files, child, depth + 1);
     } else {
       try {
         await files.remove(child);
@@ -90,19 +132,47 @@ export async function copyRemoteShots(
   remoteShotDir: string,
   localFiles: IHostFileSystem,
   localShotDir: string,
+  signal?: AbortSignal,
 ): Promise<readonly string[]> {
-  let entries: readonly { readonly name: string; readonly isFile: boolean }[];
+  signal?.throwIfAborted();
+  let dirStat;
+  try {
+    dirStat = await remoteFiles.lstat(remoteShotDir);
+  } catch {
+    return [];
+  }
+  if (!dirStat.isDirectory || dirStat.isSymbolicLink === true) return [];
+  let entries: readonly { readonly name: string; readonly isFile: boolean; readonly isSymbolicLink?: boolean }[];
   try {
     entries = await remoteFiles.readdir(remoteShotDir);
   } catch {
     return [];
   }
   const copied: string[] = [];
+  let totalBytes = 0;
   for (const entry of entries) {
-    if (!entry.isFile || !/\.(?:png|jpe?g)$/i.test(entry.name)) continue;
+    signal?.throwIfAborted();
+    if (copied.length >= MAX_REMOTE_EGO_SHOT_FILES) break;
+    if (!entry.isFile || entry.isSymbolicLink === true) continue;
+    if (!isSafeLeafName(entry.name) || !/\.(?:png|jpe?g)$/i.test(entry.name)) continue;
     const remotePath = remoteEgoJoin(remoteShotDir, entry.name);
-    const localPath = join(localShotDir, entry.name);
+    let fileStat;
+    try {
+      fileStat = await remoteFiles.lstat(remotePath);
+    } catch {
+      continue;
+    }
+    if (!fileStat.isFile || fileStat.isSymbolicLink === true) continue;
+    if (fileStat.size <= 0 || fileStat.size > MAX_REMOTE_EGO_SHOT_BYTES || totalBytes + fileStat.size > MAX_REMOTE_EGO_SHOT_BYTES) {
+      continue;
+    }
     const bytes = await remoteFiles.readBytes(remotePath);
+    signal?.throwIfAborted();
+    if (bytes.byteLength <= 0 || bytes.byteLength > MAX_REMOTE_EGO_SHOT_BYTES || totalBytes + bytes.byteLength > MAX_REMOTE_EGO_SHOT_BYTES) {
+      continue;
+    }
+    totalBytes += bytes.byteLength;
+    const localPath = join(localShotDir, entry.name);
     await localFiles.writeBytes(localPath, bytes);
     copied.push(localPath);
   }
@@ -140,7 +210,7 @@ async function probeRemotePathCandidates(
   signal?.throwIfAborted();
   try {
     const result = host.platform === 'win32'
-      ? await runEgoDetectionCommand(host.processes, 'where', ['ego-browser'], signal)
+      ? await runEgoDetectionCommand(host.processes, 'where.exe', ['ego-browser'], signal)
       : await runEgoDetectionCommand(host.processes, 'sh', ['-lc', 'command -v ego-browser 2>/dev/null || true'], signal);
     if (result.code !== 0) return [];
     return result.stdout

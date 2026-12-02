@@ -35,9 +35,21 @@ export {
 
 export interface EgoSpaceBinding {
   readonly connectionId: string;
+  readonly targetKey?: string;
   readonly spaceId?: string;
   readonly name: string;
   readonly ownedSpaceIds?: readonly number[];
+}
+
+export function egoTargetKey(connection: BrowserResolvedConnection): string | undefined {
+  if (connection.type !== 'ego-lite' || connection.sshHost === undefined || connection.sshHost.trim() === '') {
+    return undefined;
+  }
+  const host = `ssh:${connection.sshHost.trim()}`;
+  const serverName = connection.serverName !== undefined && connection.serverName.trim() !== ''
+    ? connection.serverName.trim()
+    : '';
+  return serverName === '' ? host : `${host}\0${serverName}`;
 }
 
 export interface EgoRunResult {
@@ -51,6 +63,7 @@ export interface EgoRunResult {
 
 const EGO_PROBE_TIMEOUT_MS = 5_000;
 const EGO_REMOTE_PROBE_TIMEOUT_MS = 15_000;
+const EGO_KILL_WAIT_GRACE_MS = 3_000;
 
 export class EgoProbeTimeoutError extends BrowserError {
   constructor(message: string) {
@@ -80,7 +93,8 @@ export function egoReadyScript(): string {
 
 export function egoImportArg(file: string, platform?: NodeJS.Platform): string {
   const url = platform === undefined ? pathToFileURL(file).href : egoFileUrl(file, platform);
-  return `await import(${JSON.stringify(url)})`;
+  const escaped = url.replaceAll('\\', '\\\\').replaceAll("'", "\\'");
+  return `await import('${escaped}')`;
 }
 
 export function egoArgv(serverName: string | undefined, file: string, sdkPath?: string, platform?: NodeJS.Platform): string[] {
@@ -158,7 +172,8 @@ function normalizeSpaces(parsed: unknown): Record<string, EgoSpaceBinding> | und
       ? entry['ownedSpaceIds'].map((id) => egoNumericSpaceId(id)).filter((id): id is number => id !== undefined)
       : [];
     const ownedSpaceIds = ownedRaw.length > 0 ? [...new Set(ownedRaw)] : undefined;
-    normalized[key] = { connectionId: entry['connectionId'], name: entry['name'], spaceId, ownedSpaceIds };
+    const targetKey = typeof entry['targetKey'] === 'string' && entry['targetKey'] !== '' ? entry['targetKey'] : undefined;
+    normalized[key] = { connectionId: entry['connectionId'], targetKey, name: entry['name'], spaceId, ownedSpaceIds };
   }
   return normalized;
 }
@@ -211,8 +226,15 @@ async function writeSpaces(files: IHostFileSystem, sessionDir: string, value: Re
   await replace(spaceFile(sessionDir), `${JSON.stringify(value)}\n`);
 }
 
+function normalizedTargetKey(binding: Pick<EgoSpaceBinding, 'targetKey'> | undefined): string {
+  return binding?.targetKey ?? 'local';
+}
+
 function sameLease(current: EgoSpaceBinding | undefined, started: EgoSpaceBinding): current is EgoSpaceBinding {
-  return current !== undefined && current.connectionId === started.connectionId && current.name === started.name
+  return current !== undefined
+    && current.connectionId === started.connectionId
+    && normalizedTargetKey(current) === normalizedTargetKey(started)
+    && current.name === started.name
     && (current.spaceId ?? undefined) === (started.spaceId ?? undefined);
 }
 
@@ -374,15 +396,20 @@ export class EgoBrowserRuntime {
     await withFile(spaceFile(sessionDir), async () => {
       const all = await readSpaces(this.files, sessionDir, this.log);
       const current = all[agentId];
+      const retargeted = current !== undefined
+        && started.spaceId === undefined
+        && (current.connectionId !== started.connectionId || normalizedTargetKey(current) !== normalizedTargetKey(started));
       if (current === undefined) {
         if (started.spaceId !== undefined) return;
-      } else if (!sameLease(current, started)) return;
-      const nextSpaceId = spaceId ?? current?.spaceId;
-      const mergedOwned = [...new Set([...(current?.ownedSpaceIds ?? []), ...createdOwned])];
+      } else if (!retargeted && !sameLease(current, started)) return;
+      const nextSpaceId = spaceId ?? (retargeted ? undefined : current?.spaceId);
+      const baseOwned = retargeted ? [] : (current?.ownedSpaceIds ?? []);
+      const mergedOwned = [...new Set([...baseOwned, ...createdOwned])];
       const ownedSpaceIds = mergedOwned.length > 0 ? mergedOwned : undefined;
       if (nextSpaceId === undefined && ownedSpaceIds === undefined) return;
       all[agentId] = {
-        connectionId: current?.connectionId ?? connectionId,
+        connectionId: retargeted ? connectionId : (current?.connectionId ?? connectionId),
+        ...(started.targetKey === undefined ? {} : { targetKey: started.targetKey }),
         name: started.name,
         spaceId: nextSpaceId,
         ownedSpaceIds,
@@ -396,13 +423,16 @@ export class EgoBrowserRuntime {
       const all = await readSpaces(this.files, sessionDir, this.log);
       const current = all[agentId];
       const expected = writtenSpaceId ?? started.spaceId;
-      const owned = current !== undefined && current.connectionId === started.connectionId && current.name === started.name
+      const owned = current !== undefined
+        && current.connectionId === started.connectionId
+        && normalizedTargetKey(current) === normalizedTargetKey(started)
+        && current.name === started.name
         && (current.spaceId ?? undefined) === (expected ?? undefined);
       if (!owned) return;
       const closedNumeric = egoNumericSpaceId(expected);
       const remaining = (current.ownedSpaceIds ?? []).filter((id) => id !== closedNumeric);
       if (remaining.length > 0) {
-        all[agentId] = { connectionId: current.connectionId, name: current.name, ownedSpaceIds: remaining };
+        all[agentId] = { connectionId: current.connectionId, targetKey: current.targetKey, name: current.name, ownedSpaceIds: remaining };
       } else {
         delete all[agentId];
       }
@@ -430,6 +460,7 @@ export class EgoBrowserRuntime {
       } else {
         all[agentId] = {
           connectionId: current.connectionId,
+          targetKey: current.targetKey,
           name: current.name,
           spaceId: nextPrimary,
           ownedSpaceIds,
@@ -459,6 +490,7 @@ export class EgoBrowserRuntime {
     args: readonly string[],
     signal?: AbortSignal,
     output: EgoDetectionOutput = { stdout: [], stderr: [] },
+    exitTracker?: { exitConfirmed: boolean },
   ): Promise<{ readonly code: number; readonly stdout: string; readonly stderr: string; readonly aborted: boolean }> {
     signal?.throwIfAborted();
     const child = await processes.spawn(cli, args, {
@@ -472,13 +504,32 @@ export class EgoBrowserRuntime {
     (child.stdin as { end?: () => void } | undefined)?.end?.();
     let cleanup: Promise<void> | undefined;
     let stop: (() => void) | undefined;
-    const work = Promise.all([child.wait(), stdoutPromise, stderrPromise]);
+    const waitPromise = child.wait();
+    const work = Promise.all([waitPromise, stdoutPromise, stderrPromise]);
     stdoutPromise.catch(() => {});
     stderrPromise.catch(() => {});
+    waitPromise.catch(() => {});
     work.catch(() => {});
     const cancelled = signal === undefined ? undefined : new Promise<never>((_resolve, reject) => {
       stop = () => {
-        cleanup ??= child.kill().then(async () => { await child.dispose(); });
+        cleanup ??= (async () => {
+          try {
+            await child.kill();
+          } catch {}
+          if (exitTracker !== undefined) {
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const settled = await Promise.race([
+              waitPromise.then(() => true, () => true),
+              new Promise<boolean>((resolve) => {
+                timer = setTimeout(() => resolve(false), EGO_KILL_WAIT_GRACE_MS);
+                timer.unref?.();
+              }),
+            ]);
+            if (timer !== undefined) clearTimeout(timer);
+            if (!settled) exitTracker.exitConfirmed = false;
+          }
+          await child.dispose();
+        })();
         void cleanup.then(() => {
           reject(signal.reason ?? new BrowserError('browser.execution_failed', 'Ego Lite script was cancelled'));
         }, reject);
@@ -518,6 +569,7 @@ export class EgoBrowserRuntime {
       readonly platform: NodeJS.Platform;
       readonly remote: boolean;
       readonly scriptSubdir?: string;
+      readonly exitTracker?: { exitConfirmed: boolean };
     },
     cli: string,
     connection: BrowserResolvedConnection,
@@ -543,7 +595,7 @@ export class EgoBrowserRuntime {
       const targetPlatform = target.remote ? target.platform : undefined;
       const execute = async (args: readonly string[]) => detectionOutput !== undefined
         ? { ...await runEgoDetectionCommand(target.processes, cli, args, signal, detectionOutput), aborted: false }
-        : this.spawnOn(target.processes, target.platform, cli, args, signal, capturedOutput);
+        : this.spawnOn(target.processes, target.platform, cli, args, signal, capturedOutput, target.exitTracker);
       let argv = egoArgv(serverName, scriptPath, sdk, targetPlatform);
       let outcome = await execute(argv);
       const first = `${outcome.stdout}\n${outcome.stderr}`;
@@ -667,13 +719,20 @@ export class EgoBrowserRuntime {
     if (resolution.kind === 'missing') throw new BrowserError('browser.disconnected', 'Ego Lite is not installed');
     if (resolution.kind === 'choose') throw new BrowserError('browser.requires_action', 'Choose one Ego Lite CLI path');
     const name = egoSpaceName(input.sessionId, input.agentId);
+    const targetKey = egoTargetKey(input.connection);
     const stop = this.agentStop(input.connection.id);
     const key = `${input.connection.id}\0${input.sessionDir}\0${input.agentId}`;
     return this.lock(key, async () => {
       input.signal?.throwIfAborted();
       if (stop.aborted) throw stop.reason ?? new BrowserError('browser.disconnected', 'Ego Lite connection is disconnected');
-      const started = (await this.readBinding(input.sessionDir, input.agentId)) ?? { connectionId: input.connection.id, name };
-      return this.lock(`${input.connection.id}\0space\0${started.spaceId ?? started.name}`, async () => {
+      const existing = await this.readBinding(input.sessionDir, input.agentId);
+      const expectedTarget = targetKey ?? 'local';
+      const started: EgoSpaceBinding = existing !== undefined
+        && existing.connectionId === input.connection.id
+        && normalizedTargetKey(existing) === expectedTarget
+        ? (targetKey === undefined ? existing : { ...existing, targetKey })
+        : { connectionId: input.connection.id, ...(targetKey === undefined ? {} : { targetKey }), name };
+      return this.lock(`${input.connection.id}\0${expectedTarget}\0space\0${started.spaceId ?? started.name}`, async () => {
         input.signal?.throwIfAborted();
         if (stop.aborted) throw stop.reason ?? new BrowserError('browser.disconnected', 'Ego Lite connection is disconnected');
         const numericSpaceId = egoNumericSpaceId(started.spaceId);
@@ -701,12 +760,13 @@ export class EgoBrowserRuntime {
         const timer = setTimeout(() => deadline.abort(timeoutError), timeoutMs);
         timer.unref?.();
         const execSignal = mergeSignals(input.signal, stop, deadline.signal);
+        const exitTracker = { exitConfirmed: true };
         let result: EgoRunResult;
         let shots: readonly string[] = [];
         try {
           result = remoteHost !== undefined && remoteRunDir !== undefined
             ? await this.runOn(
-              { files: remoteHost.files, processes: remoteHost.processes, platform: remoteHost.platform, remote: true, scriptSubdir: 'scripts' },
+              { files: remoteHost.files, processes: remoteHost.processes, platform: remoteHost.platform, remote: true, scriptSubdir: 'scripts', exitTracker },
               resolution.path,
               input.connection,
               remoteRunDir,
@@ -727,7 +787,7 @@ export class EgoBrowserRuntime {
               captured,
             );
           if (remoteHost !== undefined && remoteShotDir !== undefined && !result.aborted) {
-            shots = await copyRemoteShots(remoteHost.files, remoteShotDir, this.files, localShotDir);
+            shots = await copyRemoteShots(remoteHost.files, remoteShotDir, this.files, localShotDir, execSignal);
           }
         } catch (error) {
           if (error === timeoutError) {
@@ -738,7 +798,11 @@ export class EgoBrowserRuntime {
         } finally {
           clearTimeout(timer);
           if (remoteHost !== undefined && remoteRunDir !== undefined) {
-            await removeRemoteTree(remoteHost.files, remoteRunDir);
+            if (exitTracker.exitConfirmed) {
+              await removeRemoteTree(remoteHost.files, remoteRunDir);
+            } else {
+              this.log?.warn('Skipped remote Ego scratch cleanup because remote process did not confirm exit', { sshHost: remoteHost.sshHost, path: remoteRunDir });
+            }
           }
         }
         const output = `${result.stdout}\n${result.stderr}`;
@@ -780,10 +844,12 @@ export class EgoBrowserRuntime {
     readonly timeoutMs?: number;
   }): Promise<boolean> {
     if (input.agentId === 'main' || input.agentId === '') return false;
+    const targetKey = egoTargetKey(input.connection);
+    const expectedTarget = targetKey ?? 'local';
     const key = `${input.connection.id}\0${input.sessionDir}\0${input.agentId}`;
     return this.lock(key, async () => {
       const started = await this.readBinding(input.sessionDir, input.agentId);
-      if (started === undefined || started.connectionId !== input.connection.id) return false;
+      if (started === undefined || started.connectionId !== input.connection.id || normalizedTargetKey(started) !== expectedTarget) return false;
       const stop = this.agentStops.get(input.connection.id)?.signal;
       if (stop?.aborted === true) return false;
       const sshHost = this.remoteSshHost(input.connection);
@@ -792,7 +858,7 @@ export class EgoBrowserRuntime {
         ? await this.resolve(input.connection, input.signal)
         : await resolveRemoteEgoCli(remoteHost, input.connection.type === 'ego-lite' ? input.connection.cliPath : undefined, input.signal);
       if (resolution.kind !== 'found') return false;
-      return this.lock(`${input.connection.id}\0space\0${started.spaceId ?? started.name}`, async () => {
+      return this.lock(`${input.connection.id}\0${expectedTarget}\0space\0${started.spaceId ?? started.name}`, async () => {
         const current = await this.readBinding(input.sessionDir, input.agentId);
         if (!sameLease(current, started)) return false;
         const spaceIds = [...new Set([
@@ -808,10 +874,11 @@ export class EgoBrowserRuntime {
         timer.unref?.();
         const execSignal = mergeSignals(input.signal, stop, deadline.signal);
         const remoteRunDir = remoteHost === undefined ? undefined : remoteEgoJoin(remoteHost.homeDir, '.kiki', 'tmp', 'remote-ego', randomUUID());
+        const exitTracker = { exitConfirmed: true };
         try {
           const result = remoteHost !== undefined && remoteRunDir !== undefined
             ? await this.runOn(
-              { files: remoteHost.files, processes: remoteHost.processes, platform: remoteHost.platform, remote: true, scriptSubdir: 'scripts' },
+              { files: remoteHost.files, processes: remoteHost.processes, platform: remoteHost.platform, remote: true, scriptSubdir: 'scripts', exitTracker },
               resolution.path,
               input.connection,
               remoteRunDir,
@@ -840,7 +907,11 @@ export class EgoBrowserRuntime {
         } finally {
           clearTimeout(timer);
           if (remoteHost !== undefined && remoteRunDir !== undefined) {
-            await removeRemoteTree(remoteHost.files, remoteRunDir);
+            if (exitTracker.exitConfirmed) {
+              await removeRemoteTree(remoteHost.files, remoteRunDir);
+            } else {
+              this.log?.warn('Skipped remote Ego cleanup scratch deletion because remote process did not confirm exit', { sshHost: remoteHost.sshHost, path: remoteRunDir });
+            }
           }
         }
       });

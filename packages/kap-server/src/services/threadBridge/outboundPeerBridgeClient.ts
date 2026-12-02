@@ -31,7 +31,11 @@ import {
   type PeerBridgeAdvertisement,
 } from '../../transport/klient/peerBridgeSocket';
 import { WS_BEARER_PROTOCOL_PREFIX } from '../../transport/ws/bearerProtocol';
-import type { SpaceThreadBridge } from './bridge';
+import {
+  BRIDGE_CAPABILITY_BROWSER_TOOLS_V1,
+  hasBridgeCapability,
+  type SpaceThreadBridge,
+} from './bridge';
 
 const guiForwardBodySchema = z.object({
   method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']),
@@ -569,7 +573,9 @@ export class OutboundPeerBridgeClient {
           : operation === 'read' ? await this.bridge.inboundRead(grant, bridgeReadSchema.parse(body), signal)
           : operation === 'send' ? await this.bridge.inboundSend(grant, bridgeSendSchema.parse(body), signal)
           : operation === 'create' ? await this.bridge.inboundCreate(grant, bridgeCreateSchema.parse(body))
-          : operation === 'tools_list' ? await this.bridge.inboundToolsList(grant, bridgeToolsListSchema.parse(body), signal)
+          : operation === 'tools_list' ? await this.bridge.inboundToolsList(grant, bridgeToolsListSchema.parse(body), signal, {
+            includeBrowserTools: hasBridgeCapability(data['capabilities'], BRIDGE_CAPABILITY_BROWSER_TOOLS_V1),
+          })
           : operation === 'tools_call' ? await this.bridge.inboundToolsCall(grant, bridgeToolsCallSchema.parse(body), signal)
           : await this.bridge.inboundWait(grant, bridgeWaitSchema.parse(body), signal);
         signal.throwIfAborted();

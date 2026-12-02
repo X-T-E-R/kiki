@@ -24,7 +24,7 @@ export function isToolActive(
     return false;
   }
   if (!isProfileToolActive(policy, name, source)) return false;
-  if (source === 'builtin' && isEgoHostScriptToolName(name) && !egoHostScriptExplicitlyGranted(policy)) {
+  if (source === 'builtin' && isEgoHostScriptToolName(name) && !egoHostScriptExplicitlyGranted(policy, name)) {
     if (policy.disabledToolGroups?.includes('browser') === true) return false;
     return isToolActive(policy, 'Bash', 'builtin');
   }
@@ -89,8 +89,8 @@ export function isToolActiveComposed(
   if (source === 'builtin' && isEgoHostScriptToolName(name)) {
     if (layers.subagent !== undefined && !isSubagentToolAllowed(subagentLayer(layers), name, source, layers.subagentDefault)) return false;
     if (layers.profile.executionRestriction === 'research-readonly' && !allowsResearchTool(name, source)) return false;
-    if (egoHostScriptDenied(layers.workspaceDisabledTools) || egoHostScriptDenied(layers.profile.disallowedTools)
-      || egoHostScriptDenied(layers.global?.disabled) || egoHostScriptDenied(layers.sessionDisabledTools)) return false;
+    if (egoHostScriptDenied(layers.workspaceDisabledTools, name) || egoHostScriptDenied(layers.profile.disallowedTools, name)
+      || egoHostScriptDenied(layers.global?.disabled, name) || egoHostScriptDenied(layers.sessionDisabledTools, name)) return false;
     if (layers.profile.disabledToolGroups?.includes('browser') === true && layers.profile.tools?.includes(name) !== true) return false;
     const globalAllow = layers.global?.enabled?.length ? layers.global.enabled : undefined;
     if (egoHostScriptExplicitlyGranted({
@@ -99,7 +99,7 @@ export function isToolActiveComposed(
         ...(layers.profile.toolAllowPolicies ?? []),
         ...(globalAllow !== undefined ? [globalAllow] : []),
       ],
-    })) return true;
+    }, name)) return true;
     return isToolActiveComposed({ ...layers, subagent: undefined, subagentDefault: undefined }, 'Bash', 'builtin');
   }
   return (
