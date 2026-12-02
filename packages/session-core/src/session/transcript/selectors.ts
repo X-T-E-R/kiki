@@ -241,23 +241,29 @@ export function setSessionRecord(state: SessionViewState, session: Session): Ses
         context_limit: incomingUsage.context_limit > 0 ? incomingUsage.context_limit : prevUsage.context_limit,
         turn_count: incomingUsage.turn_count > 0 ? incomingUsage.turn_count : prevUsage.turn_count,
       };
+  const model = state.transcriptModel ?? (agentConfig.model || state.model);
+  const syncedAgentConfig = state.transcriptModel !== undefined && agentConfig.model !== state.transcriptModel
+    ? { ...agentConfig, model: state.transcriptModel }
+    : agentConfig;
   const nextSession: Session = {
     ...session,
     last_seq: lastSeq,
     executor_id: session.executor_id ?? previous?.executor_id,
     allow_kiki_subagents: session.allow_kiki_subagents ?? previous?.allow_kiki_subagents,
-    agent_config: agentConfig,
+    agent_config: syncedAgentConfig,
     usage,
   };
-  const model = agentConfig.model || state.model;
+  const thinkingEffort = state.transcriptModel !== undefined
+    ? state.thinkingEffort
+    : (syncedAgentConfig.execution?.effective.thinking ?? state.thinkingEffort);
   return bump(state, {
     session: nextSession,
     model,
-    thinkingEffort: agentConfig.execution?.effective.thinking ?? state.thinkingEffort,
+    thinkingEffort,
     maxContextTokens: model === state.model ? state.maxContextTokens : undefined,
-    profile: agentConfig.profile ?? state.profile,
-    permissionMode: agentConfig.permission_mode ?? state.permissionMode,
-    planMode: agentConfig.plan_mode ?? state.planMode,
+    profile: syncedAgentConfig.profile ?? state.profile,
+    permissionMode: syncedAgentConfig.permission_mode ?? state.permissionMode,
+    planMode: syncedAgentConfig.plan_mode ?? state.planMode,
   });
 }
 

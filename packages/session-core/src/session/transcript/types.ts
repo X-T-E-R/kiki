@@ -914,8 +914,12 @@ export interface SessionViewState {
   /** Server-owned durable ingress records retained while cold-session admission recovers. */
   readonly durableIngress?: readonly DurableIngressItem[];
   readonly model: string | undefined;
+  /** Model alias last projected from the canonical transcript (`meta.agent.model`). */
+  readonly transcriptModel?: string;
   readonly profile: string | undefined;
   readonly thinkingEffort: string | undefined;
+  /** Thinking effort last projected from the canonical transcript (`meta.agent.thinkingEffort`). */
+  readonly transcriptThinkingEffort?: string;
   readonly permissionMode: PermissionMode | undefined;
   readonly planMode: boolean;
   readonly goal: GoalSnapshot | null | undefined;

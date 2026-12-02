@@ -5924,7 +5924,9 @@ export function projectAgentTranscriptView(
     busy: options.cold !== true && agentBusyFromMeta(source) === true,
     turnStartedAt: options.cold === true || Number.isNaN(parsedTurnStartedAt) ? undefined : parsedTurnStartedAt,
     model: meta?.model ?? previous.model,
+    transcriptModel: meta?.model ?? previous.transcriptModel,
     thinkingEffort: meta?.thinkingEffort,
+    transcriptThinkingEffort: meta?.thinkingEffort,
     contextTokens: meta?.contextTokens ?? previous.contextTokens,
     maxContextTokens: meta?.maxContextTokens
       ?? (meta?.model !== undefined && previous.model !== undefined && meta.model !== previous.model ? undefined : previous.maxContextTokens),
@@ -6018,15 +6020,19 @@ export function applyTranscriptShell(
       : base.transcriptReady && (base.abortableTurnId === undefined || inFlight.turn_id === base.abortableTurnId)
         ? (inFlight.current_prompt_id ?? base.abortablePromptId)
         : inFlight.current_prompt_id;
+  const authoritativeModel = base.transcriptModel ?? (snapshot.session.agent_config.model !== '' ? snapshot.session.agent_config.model : base.model);
+  const syncedSession = base.transcriptModel !== undefined && session.agent_config.model !== base.transcriptModel
+    ? { ...session, agent_config: { ...session.agent_config, model: base.transcriptModel } }
+    : session;
   return {
     ...base,
     version: base.version + 1,
-    session,
+    session: syncedSession,
     cursor,
     busy,
     abortablePromptId,
     abortableTurnId,
-    model: snapshot.session.agent_config.model !== '' ? snapshot.session.agent_config.model : base.model,
+    model: authoritativeModel,
     profile: snapshot.session.agent_config.profile ?? base.profile,
     permissionMode: snapshot.session.agent_config.permission_mode ?? base.permissionMode,
     planMode: snapshot.session.agent_config.plan_mode ?? base.planMode,

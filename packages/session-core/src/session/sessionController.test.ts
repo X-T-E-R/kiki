@@ -116,6 +116,51 @@ it('publishes resumed model and effort facts to the child state and subscribed f
   } finally { controller.close(); }
 });
 
+it('keeps main live model switch (carbon->neon xhigh) across stale handleSessionRecord polls and refreshes session while idle', async () => {
+  const staleCarbonSession = {
+    ...session,
+    updated_at: '2026-12-02T13:00:00.000Z',
+    agent_config: { model: 'axon-message/gemini-4-carbon' },
+  };
+  const refreshedNeonSession = {
+    ...staleCarbonSession,
+    agent_config: { model: 'axon-message/gemini-4-neon' },
+  };
+  const getSession = vi.fn(async () => refreshedNeonSession);
+  const client = {
+    snapshot: vi.fn(async () => snapshot({ session: staleCarbonSession })),
+    getSession,
+  };
+  const { scheduler, flushAll } = manualScheduler();
+  const controller = new SessionController(client as unknown as KikiClient, fakeView(client, {}), 'session_test', { scheduler });
+  try {
+    await controller.open();
+    controller.handleTranscript(resetEvent('main', emptySnapshot({
+      meta: { agent: { model: 'axon-message/gemini-4-carbon', thinkingEffort: 'high', phase: { kind: 'idle' } } },
+    }), 1));
+    controller.flushFrames();
+    flushAll();
+    expect(controller.getState()).toMatchObject({ model: 'axon-message/gemini-4-carbon', thinkingEffort: 'high' });
+    getSession.mockClear();
+
+    // Idle fresh model switch commits neon + xhigh via transcript meta.merge.
+    controller.handleTranscript(opsEvent('main', [{
+      op: 'meta.merge', meta: { agent: { model: 'axon-message/gemini-4-neon', thinkingEffort: 'xhigh' } },
+    }], 2));
+    controller.flushFrames();
+    flushAll();
+    expect(controller.getState()).toMatchObject({ model: 'axon-message/gemini-4-neon', thinkingEffort: 'xhigh' });
+    expect(controller.getState().session?.agent_config.model).toBe('axon-message/gemini-4-neon');
+    expect(getSession).toHaveBeenCalledWith('session_test');
+
+    // A stale sidebar/list poll carrying pre-switch carbon with the same updated_at MUST NOT roll back model to carbon.
+    controller.handleSessionRecord({ ...staleCarbonSession, title: 'Updated sidebar title' });
+    expect(controller.getState()).toMatchObject({ model: 'axon-message/gemini-4-neon', thinkingEffort: 'xhigh' });
+    expect(controller.getState().session?.agent_config.model).toBe('axon-message/gemini-4-neon');
+    expect(controller.getState().session?.title).toBe('Updated sidebar title');
+  } finally { controller.close(); }
+});
+
 function visibilityDocument(initial: 'hidden' | 'visible') {
   const target = new EventTarget() as EventTarget & { readonly visibilityState: string };
   let visibilityState = initial;

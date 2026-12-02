@@ -9544,6 +9544,71 @@ describe('terminal-facing transcript facts', () => {
     expect(merged.planMode).toBe(true);
   });
 
+  it('never rolls back a live transcript model switch (carbon->neon xhigh or neon->carbon high) when a stale Session record or shell arrives', () => {
+    const initial = setSessionRecord(createViewState(session.id), {
+      ...session,
+      agent_config: { model: 'axon-message/gemini-4-carbon' },
+    });
+    const switchedToNeon = projectAgentTranscriptView(initial, 'main', emptySnapshot({
+      meta: { agent: { model: 'axon-message/gemini-4-neon', thinkingEffort: 'xhigh' } },
+    }));
+    expect(switchedToNeon.model).toBe('axon-message/gemini-4-neon');
+    expect(switchedToNeon.thinkingEffort).toBe('xhigh');
+
+    // Stale sidebar/list Session record still reporting pre-switch carbon (with execution=undefined)
+    // must NEVER roll state.model back to carbon while keeping thinkingEffort=xhigh.
+    const afterStaleRecord = setSessionRecord(switchedToNeon, {
+      ...session,
+      title: 'Refreshed title',
+      agent_config: { model: 'axon-message/gemini-4-carbon' },
+    });
+    expect(afterStaleRecord.model).toBe('axon-message/gemini-4-neon');
+    expect(afterStaleRecord.thinkingEffort).toBe('xhigh');
+    expect(afterStaleRecord.session?.agent_config.model).toBe('axon-message/gemini-4-neon');
+    expect(afterStaleRecord.session?.title).toBe('Refreshed title');
+
+    // Stale snapshot shell arriving after live transcript switch must also keep neon.
+    const afterStaleShell = applyTranscriptShell(session.id, {
+      session: { ...session, agent_config: { model: 'axon-message/gemini-4-carbon' } },
+      as_of_seq: 5,
+      epoch: 'live',
+      messages: { items: [], has_more: false },
+      pending_approvals: [],
+      pending_questions: [],
+      in_flight_turn: null,
+    }, afterStaleRecord);
+    expect(afterStaleShell.model).toBe('axon-message/gemini-4-neon');
+    expect(afterStaleShell.thinkingEffort).toBe('xhigh');
+    expect(afterStaleShell.session?.agent_config.model).toBe('axon-message/gemini-4-neon');
+
+    // Reverse direction (neon xhigh -> carbon high) also rejects stale execution.effective.thinking='xhigh'.
+    const switchedToCarbon = projectAgentTranscriptView(afterStaleShell, 'main', emptySnapshot({
+      meta: { agent: { model: 'axon-message/gemini-4-carbon', thinkingEffort: 'high' } },
+    }));
+    const afterReverseStale = setSessionRecord(switchedToCarbon, {
+      ...session,
+      agent_config: {
+        model: 'axon-message/gemini-4-neon',
+        execution: {
+          version: 1,
+          selection: { executor: 'native' },
+          effective: {
+            model: 'axon-message/gemini-4-neon',
+            thinking: 'xhigh',
+            permission_mode: 'manual',
+            kiki_context: [],
+            allow_kiki_subagents: true,
+          },
+          sources: {},
+          generation: 1,
+        },
+      },
+    });
+    expect(afterReverseStale.model).toBe('axon-message/gemini-4-carbon');
+    expect(afterReverseStale.thinkingEffort).toBe('high');
+    expect(afterReverseStale.session?.agent_config.model).toBe('axon-message/gemini-4-carbon');
+  });
+
   it('preserves checkpoint-projected planMode across partial cold transcript resets while clearing on live exits', () => {
     const coldShell = applyTranscriptShell(session.id, {
       session: {

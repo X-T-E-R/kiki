@@ -332,6 +332,9 @@ export function useModelSwitchFlow({
         if (needsListReconcile) {
           modelSwitches.refresh();
         }
+        if (receipt.state === 'completed') {
+          void queryClient.invalidateQueries({ queryKey: ['sessions'] });
+        }
         if (optimisticSeq !== undefined) {
           const seq = optimisticSeq;
           setPendingSettingState((current) => (current?.seq === seq ? { ...current, settled: true } : current));
@@ -430,6 +433,9 @@ export function useModelSwitchFlow({
         if (needsListReconcile) {
           modelSwitches.refresh();
         }
+        if (receipt.state === 'completed') {
+          void queryClient.invalidateQueries({ queryKey: ['sessions'] });
+        }
         setPendingSettingState((current) => (current?.seq === seq ? { ...current, settled: true } : current));
         return true;
       } catch (error) {
@@ -443,7 +449,7 @@ export function useModelSwitchFlow({
         return false;
       }
     },
-    [agentId, carriedThinking, client, modelSwitches, sessionId, t],
+    [agentId, carriedThinking, client, modelSwitches, queryClient, sessionId, t],
   );
 
   const runModelSwitchAction = useCallback(

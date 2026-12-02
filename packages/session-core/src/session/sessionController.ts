@@ -5338,16 +5338,43 @@ export class SessionController {
     const steersChanged = this.adoptAcceptedSteers(agentId, withCoverage);
     // A projection of main's timeline also means the session has loaded: the
     // first reset may arrive before the session snapshot does.
-    if (agentId === MAIN_AGENT_ID && (!this.shell.loaded || this.shell.loadError !== undefined)) {
-      this.setShell({ ...this.shell, version: this.shell.version + 1, loaded: true, loadError: undefined }, false);
+    if (agentId === MAIN_AGENT_ID) {
+      const needsLoadClear = !this.shell.loaded || this.shell.loadError !== undefined;
+      const syncedShellSession =
+        this.shell.session !== undefined &&
+        withCoverage.transcriptModel !== undefined &&
+        this.shell.session.agent_config.model !== withCoverage.transcriptModel
+          ? {
+              ...this.shell.session,
+              agent_config: { ...this.shell.session.agent_config, model: withCoverage.transcriptModel },
+            }
+          : undefined;
+      if (needsLoadClear || syncedShellSession !== undefined) {
+        this.setShell({
+          ...this.shell,
+          version: this.shell.version + 1,
+          loaded: true,
+          loadError: undefined,
+          ...(syncedShellSession !== undefined ? { session: syncedShellSession } : {}),
+        }, false);
+      }
     }
     if (steersChanged && withCoverage === this.viewOf(agentId)) {
       this.republishSteers(agentId);
     } else {
       this.publishView(agentId, withCoverage);
     }
-    if (agentId === MAIN_AGENT_ID && (previous.transcriptReady || previous.busy) && !next.busy && next.turnTail !== undefined
-        && (previous.busy || next.turnTail.turnId !== previous.turnTail?.turnId)) void this.refreshSession();
+    const bindingChanged =
+      agentId === MAIN_AGENT_ID &&
+      previous.transcriptReady &&
+      (withCoverage.model !== previous.model || withCoverage.thinkingEffort !== previous.thinkingEffort);
+    if (
+      bindingChanged ||
+      (agentId === MAIN_AGENT_ID && (previous.transcriptReady || previous.busy) && !next.busy && next.turnTail !== undefined
+        && (previous.busy || next.turnTail.turnId !== previous.turnTail?.turnId))
+    ) {
+      void this.refreshSession();
+    }
     if (this.contentReaders.size > 0) void this.pumpContentReads();
     // The forest is session-level: a change another agent's projection made
     // is published with the shell, which `subscribe` listeners hear (main's
