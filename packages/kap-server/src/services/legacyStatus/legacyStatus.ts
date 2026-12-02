@@ -22,6 +22,7 @@ export interface LegacyStatusSnapshot {
   readonly maxContextTokens?: number;
   readonly contextBreakdown?: ContextBreakdown;
   readonly model: string;
+  readonly modelName?: string;
 }
 
 export interface ReadLegacyStatusOptions {
@@ -54,6 +55,7 @@ export function readLegacyStatus(
     maxContextTokens = defaultModelContextTokens(agent) ?? 0;
   }
   const model = profile.getModel();
+  const modelName = profile.getModelDisplayName?.();
   return {
     usage,
     contextTokens,
@@ -61,6 +63,7 @@ export function readLegacyStatus(
     contextBreakdown:
       options?.contextBreakdown === true ? readContextBreakdown(agent, contextTokens) : undefined,
     model,
+    ...(modelName !== undefined ? { modelName } : {}),
   };
 }
 

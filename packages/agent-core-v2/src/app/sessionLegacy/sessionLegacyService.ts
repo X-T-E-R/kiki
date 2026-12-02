@@ -13,7 +13,7 @@ import { PERSISTED_AGENT_PROFILE_INLINE_BYTE_BUDGET, readPersistedAgentProfileSn
 import { createUnscopedAgentProfileCatalog } from '#/workspace/workspaceAgentProfileLoader/unscopedAgentProfileCatalog';
 import { TOKEN_COUNTING_SECTION, type TokenCountingConfig } from '#/agent/tokenCounting/configSection';
 import { mergeModelParameters, resolveModelProfileEntry } from '#/app/agentProfileCatalog/modelProfileOverlay';
-import { resolveEffectiveSessionModel } from './sessionModel';
+import { resolveEffectiveSessionModel, resolveModelDisplayName } from './sessionModel';
 import { modelWithUsage } from '#/kosong/model/parameters';
 import { drivesThinkingThroughTraits, requiresStrictThinkingValidation, resolveForcedThinkingEffort, resolveThinkingEffortForModel, type ThinkingConfig } from '#/kosong/model/thinking';
 import { THINKING_SECTION } from '#/app/kosongConfig/configSection';
@@ -101,7 +101,7 @@ export class SessionLegacyService implements ISessionLegacyService {
           const cognition = boundProfile?.promptBase?.inputs?.cognition;
           const settings = cognition?.modelAlias === binding.model ? cognition.modelSettings ?? cognition.recipe?.resolved.model : undefined;
           const model = modelWithUsage(this.services.get(IModelCatalog).get(binding.model, settings), cognition?.position ?? 'main');
-          modelName = model.displayName ?? null;
+          modelName = resolveModelDisplayName(models, binding.model, model);
           maxTokens = model.capabilities.max_input_tokens ?? model.capabilities.max_context_tokens;
           if (profile?.modelAlias) {
             const thinking = config.get<ThinkingConfig>(THINKING_SECTION);
@@ -114,7 +114,11 @@ export class SessionLegacyService implements ISessionLegacyService {
           const entry = resolveModelProfileEntry(boundProfile?.modelProfiles, model.id, id => models.resolveId(id));
           const budget = mergeModelParameters(model, mergeModelParameters(boundProfile ?? {}, entry)).contextBudget;
           if (budget !== undefined) maxTokens = Math.min(maxTokens, budget);
-        } catch { modelName = null; }
+        } catch { modelName = resolveModelDisplayName(models, binding.model); }
+        if (modelName === null) {
+          const savedMain = metadata?.agents?.['main'];
+          if (savedMain?.model === binding.model && savedMain.modelName) modelName = savedMain.modelName;
+        }
       }
       const strategy = config.get<TokenCountingConfig>(TOKEN_COUNTING_SECTION)?.strategy ?? 'measured+estimated';
       const tokens = projection.contextTokens[strategy];
@@ -139,15 +143,16 @@ export class SessionLegacyService implements ISessionLegacyService {
     let modelName: string | null = null;
     let maxTokens = 0;
     if (executorId === 'native' && model !== undefined) {
+      const models = session.accessor.get(IModelService);
       try {
         const configured = session.accessor.get(IModelCatalog).get(model);
-        modelName = configured.displayName ?? null;
+        modelName = resolveModelDisplayName(models, model, configured);
         const unboundModel = modelWithUsage(configured, 'main');
         const capabilities = profile?.getModel() ? profile.getModelCapabilities() : unboundModel.capabilities;
         maxTokens = capabilities.max_input_tokens ?? capabilities.max_context_tokens;
         if (!profile?.getModel() && unboundModel.contextBudget !== undefined) maxTokens = Math.min(maxTokens, unboundModel.contextBudget);
       } catch {
-        modelName = null;
+        modelName = resolveModelDisplayName(models, model);
       }
     }
     const tokens = agent?.accessor.get(IAgentTokenCountingService).statusSize() ?? 0;

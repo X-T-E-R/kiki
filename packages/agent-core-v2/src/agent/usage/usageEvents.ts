@@ -8,6 +8,7 @@ export interface AgentStatusUpdatedPayload {
   usage?: UsageStatus;
   planMode?: boolean;
   model?: string;
+  modelName?: string;
   thinkingEffort?: string;
   /** Current effective input window; 0 clears an unknown native model limit, omission leaves other status slices unchanged. */
   maxContextTokens?: number;

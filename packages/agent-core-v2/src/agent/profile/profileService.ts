@@ -1,3 +1,4 @@
+import { resolveModelDisplayName } from '#/app/sessionLegacy/sessionModel';
 import { adhocEndpointModelId } from '@kiki/protocol';
 import { IAdhocEndpointVault } from '#/session/adhocEndpoint/adhocEndpointVault';
 import { materializeAdhocModel, materializeAdhocRequester } from '#/session/adhocEndpoint/adhocEndpointRuntime';
@@ -1387,7 +1388,9 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     await this.metadata.updateAgent(this.agentScope.agentId, (current) => {
       found = true;
       const next: AgentMeta = {
-        ...current, endpoint: binding.endpoint, execution: binding.execution, personaId: binding.personaId, model: binding.modelAlias, thinkingEffort: binding.thinkingLevel,
+        ...current, endpoint: binding.endpoint, execution: binding.execution, personaId: binding.personaId, model: binding.modelAlias,
+        modelName: this.getModelDisplayName(),
+        thinkingEffort: binding.thinkingLevel,
         thinkingEffortExplicit: binding.thinkingEffortExplicit, parentSteering,
         executor, executorProtocol: binding.executorProtocol,
         negotiated: (current.executor ?? 'native') === executor ? current.negotiated : undefined,
@@ -2356,6 +2359,19 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
 
   getModel(): string {
     return this.modelAlias ?? '';
+  }
+
+  getModelDisplayName(): string | undefined {
+    if (this.isExternalExecutor) return undefined;
+    const alias = this.modelAlias;
+    if (alias === undefined || alias === '') return undefined;
+    let configured;
+    try {
+      configured = this.modelCatalog.get(alias);
+    } catch {
+      configured = undefined;
+    }
+    return resolveModelDisplayName(this.models, alias, configured) ?? undefined;
   }
 
   useProfile(profile: ResolvedAgentProfile, context: SystemPromptContext): void {
@@ -3849,6 +3865,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     void this.dispatcher.dispatch(
       new AgentStatusUpdated({
         model: modelAlias,
+        modelName: this.getModelDisplayName(),
         thinkingEffort: includeThinkingEffort
           ? this.isExternalExecutor
             ? this.profileState.thinkingLevel as ThinkingEffort

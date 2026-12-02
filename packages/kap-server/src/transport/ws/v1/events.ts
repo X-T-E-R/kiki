@@ -24,6 +24,7 @@ export type { PluginWsTopicEvent, PortableSpacesChangedEvent, RemoteConnectionsC
 export interface AgentStatusUpdatedEvent {
   readonly type: 'agent.status.updated';
   readonly model?: string;
+  readonly modelName?: string;
   readonly thinkingEffort?: string;
   readonly contextTokens?: number;
   readonly maxContextTokens?: number;

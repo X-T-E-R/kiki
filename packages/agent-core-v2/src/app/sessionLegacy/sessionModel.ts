@@ -1,5 +1,6 @@
 import type { ExecutionBinding } from '@kiki/protocol';
 import type { IModelService } from '#/kosong/model/model';
+import { effectiveModelConfig } from '#/kosong/model/modelAuth';
 
 export function resolveEffectiveSessionModel(
   models: IModelService,
@@ -18,4 +19,41 @@ export function resolveEffectiveSessionModel(
   const alias = binding.modelAlias || ((selected?.executor ?? 'native') === executorId ? selected?.modelAlias : undefined);
   if (executorId !== 'native') return { model: alias || undefined, executorId };
   return { model: alias ? models.resolveId(alias) ?? alias : models.getDefaultModel(), executorId };
+}
+
+function nonEmptyDisplayName(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/** Resolves a human-friendly display name for a native model using overrides, catalog, and effective model config fallbacks. */
+export function resolveModelDisplayName(
+  models: Pick<IModelService, 'resolveId' | 'get' | 'getEffective'> | undefined,
+  modelAlias: string | undefined,
+  configured?: {
+    readonly displayName?: string;
+    readonly name?: string;
+    readonly providerType?: string;
+    readonly overrides?: { readonly displayName?: string };
+  },
+): string | null {
+  const fromConfigured =
+    nonEmptyDisplayName(configured?.overrides?.displayName) ??
+    nonEmptyDisplayName(configured?.displayName);
+  if (fromConfigured !== undefined) return fromConfigured;
+  if (modelAlias !== undefined && modelAlias.length > 0 && models !== undefined) {
+    const resolvedId = models.resolveId?.(modelAlias) ?? modelAlias;
+    const record = models.getEffective?.(resolvedId) ?? models.get?.(resolvedId);
+    if (record !== undefined) {
+      const effective = effectiveModelConfig(record, configured?.providerType);
+      const fromEffective =
+        nonEmptyDisplayName(effective.displayName) ??
+        nonEmptyDisplayName(configured?.name) ??
+        nonEmptyDisplayName(effective.name) ??
+        nonEmptyDisplayName(effective.model);
+      if (fromEffective !== undefined) return fromEffective;
+    }
+  }
+  return nonEmptyDisplayName(configured?.name) ?? null;
 }

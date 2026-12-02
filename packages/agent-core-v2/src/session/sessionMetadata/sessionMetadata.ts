@@ -20,6 +20,7 @@ export interface AgentMeta {
   readonly displayName?: string;
   readonly userLabel?: string;
   readonly model?: string;
+  readonly modelName?: string;
   readonly thinkingEffort?: string;
   readonly thinkingEffortExplicit?: boolean;
   readonly parentSteering?: string | null;

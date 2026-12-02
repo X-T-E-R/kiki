@@ -738,6 +738,29 @@ describe('SessionEventBroadcaster', () => {
     expect(() => agentStatusUpdatedEventSchema.parse(status)).not.toThrow();
   });
 
+  it('includes resolved modelName on agent.status.updated and preserves it through agentStatusUpdatedEventSchema', async () => {
+    const lc = new FakeLifecycle();
+    const main = lc.addAgent('main');
+    main.set(IAgentTokenCountingService, { statusSize: () => 512 });
+    main.set(IAgentProfileService, {
+      getModel: () => 'axon-message/gemini-4-neon',
+      getModelDisplayName: () => 'Gemini 4 Neon',
+      getModelCapabilities: () => ({ max_context_tokens: 1_000_000 }),
+    });
+    main.set(IAgentUsageService, { status: () => ({}) });
+    sessions.set('s1', lc);
+    const { target, envelopes } = collectingTarget();
+    await bc.subscribe('s1', target);
+
+    main.bus.emit(agentEvent('agent.status.updated', {}));
+    await bc.getCursor('s1');
+
+    const status = envelopes.find((envelope) => envelope.type === 'agent.status.updated')?.payload;
+    const parsed = agentStatusUpdatedEventSchema.parse(status);
+    expect(parsed.model).toBe('axon-message/gemini-4-neon');
+    expect(parsed.modelName).toBe('Gemini 4 Neon');
+  });
+
   it('folds the legacy status snapshot into subagent status events too', async () => {
     const lc = new FakeLifecycle();
     lc.addAgent('main');

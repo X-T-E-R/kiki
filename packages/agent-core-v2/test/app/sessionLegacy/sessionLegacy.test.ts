@@ -22,6 +22,7 @@ import { IModelCatalog } from '#/kosong/model/catalog';
 import { IModelService } from '#/kosong/model/model';
 import { ISessionLegacyService } from '#/app/sessionLegacy/sessionLegacy';
 import { SessionLegacyService } from '#/app/sessionLegacy/sessionLegacyService';
+import { resolveModelDisplayName } from '#/app/sessionLegacy/sessionModel';
 import { ISessionIndex, ISessionIndexMirror } from '#/app/sessionIndex/sessionIndex';
 import { ISessionManager } from '#/app/sessionManager/sessionManager';
 import { ISessionLifecycleService } from '#/workspace/sessionLifecycle/sessionLifecycle';
@@ -684,5 +685,37 @@ describe('Session legacy reads (best-effort runtime state)', () => {
       tokensUsed: 125,
       turnsUsed: 2,
     });
+  });
+
+  it('resolves model display names from overrides, catalog, and effective model config while keeping unknown models null', () => {
+    const models = {
+      resolveId: (alias: string) => alias === 'neon' ? 'axon-message/gemini-4-neon' : alias,
+      get: (id: string) => id === 'axon-message/gemini-4-neon'
+        ? {
+            id,
+            provider: 'axon-message',
+            model: 'gemini-4-neon',
+            displayName: 'Gemini 4 Neon',
+            baseUrl: 'https://example.test/v1',
+          }
+        : undefined,
+      getEffective: (id: string) => id === 'axon-message/gemini-4-neon'
+        ? {
+            id,
+            provider: 'axon-message',
+            model: 'gemini-4-neon',
+            displayName: 'Gemini 4 Neon',
+            baseUrl: 'https://example.test/v1',
+          }
+        : undefined,
+    };
+
+    expect(resolveModelDisplayName(models as never, 'neon', {
+      displayName: 'Catalog Name',
+      overrides: { displayName: 'Override Name' },
+    })).toBe('Override Name');
+    expect(resolveModelDisplayName(models as never, 'neon')).toBe('Gemini 4 Neon');
+    expect(resolveModelDisplayName(models as never, 'neon', { name: 'Configured Fallback' })).toBe('Gemini 4 Neon');
+    expect(resolveModelDisplayName(models as never, 'unknown-removed-model')).toBeNull();
   });
 });

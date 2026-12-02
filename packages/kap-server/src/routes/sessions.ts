@@ -27,7 +27,7 @@ import type { AgentMeta, SessionForkedFrom, SessionInterruptedWork, SessionMeta,
 import type { NegotiatedExecutorCapabilities } from '@kiki/agent-core-v2/app/agentExecutor/capabilities';
 import { PERSISTED_AGENT_PROFILE_INLINE_BYTE_BUDGET, readPersistedAgentProfileSnapshot } from '@kiki/agent-core-v2/session/agentProfileSnapshot';
 import { ISessionDeliveryService } from '@kiki/agent-core-v2/session/delivery/delivery';
-import { resolveEffectiveSessionModel } from '@kiki/agent-core-v2/app/sessionLegacy/sessionModel';
+import { resolveEffectiveSessionModel, resolveModelDisplayName } from '@kiki/agent-core-v2/app/sessionLegacy/sessionModel';
 import { loadAgentsMdDetailed } from '@kiki/agent-core-v2/agent/profile/context';
 import { resolveSpaceInheritance } from '@kiki/agent-core-v2/app/bootstrap/spaceInheritance';
 import { ISessionInstructionsProvider } from '@kiki/agent-core-v2/session/sessionInstructions/instructionsProvider';
@@ -2516,7 +2516,7 @@ async function readBoundedGiantColdSessionStatus(
         const cognition = boundProfile?.promptBase?.inputs?.cognition;
         const settings = cognition?.modelAlias === binding.model ? cognition.modelSettings ?? cognition.recipe?.resolved.model : undefined;
         const model = modelWithUsage(core.accessor.get(IModelCatalog).get(binding.model, settings), cognition?.position ?? 'main');
-        modelName = model.displayName ?? null;
+        modelName = resolveModelDisplayName(models, binding.model, model);
         maxTokens = model.capabilities.max_input_tokens ?? model.capabilities.max_context_tokens;
         if (profile?.modelAlias) {
           const thinking = config.get<ThinkingConfig>(THINKING_SECTION);
@@ -2530,7 +2530,10 @@ async function readBoundedGiantColdSessionStatus(
         const entry = resolveModelProfileEntry(boundProfile?.modelProfiles, model.id, (id) => models.resolveId(id));
         const budget = mergeModelParameters(model, mergeModelParameters(boundProfile ?? {}, entry)).contextBudget;
         if (budget !== undefined) maxTokens = Math.min(maxTokens, budget);
-      } catch { modelName = null; }
+      } catch { modelName = resolveModelDisplayName(models, binding.model); }
+      if (modelName === null && mainMetadata?.model === binding.model && mainMetadata.modelName) {
+        modelName = mainMetadata.modelName;
+      }
     }
     const tokens = strategy === 'measured'
       ? (runtime.measuredTokens ?? runtime.contextTokens ?? 0)

@@ -510,7 +510,8 @@ export class AgentLifecycleService extends Disposable implements IAgentLifecycle
       const restoreFellBack = await phase('agent_binding', () => this.bindBootstrap(handle, opts));
       const binding = profileService.data();
       const boundParentSteering = profileService.getParentSteering() ?? null;
-      if (writesBinding) bootstrapBinding = { execution: binding.execution, personaId: binding.personaId, model: binding.modelAlias, thinkingEffort: binding.thinkingLevel,
+      const boundModelName = profileService.getModelDisplayName?.();
+      if (writesBinding) bootstrapBinding = { execution: binding.execution, personaId: binding.personaId, model: binding.modelAlias, modelName: boundModelName, thinkingEffort: binding.thinkingLevel,
         thinkingEffortExplicit: binding.thinkingEffortExplicit, parentSteering: boundParentSteering, executor: binding.executorId ?? 'native', executorProtocol: binding.executorProtocol,
         negotiated: priorAgentMeta?.executor === binding.executorId ? priorAgentMeta?.negotiated : undefined,
         allowKikiSubagents: binding.allowKikiSubagents };
@@ -557,7 +558,7 @@ export class AgentLifecycleService extends Disposable implements IAgentLifecycle
           forkedFrom: opts.forkedFrom, labels: current.labels === undefined && requestedLabels === undefined ? undefined : labels,
           displayName: current.displayName ?? profile.routeId ?? profile.profileName,
           userLabel: opts.userLabel ?? current.userLabel,
-          execution: profile.execution, personaId: profile.personaId, model: profile.modelAlias, thinkingEffort: profile.effectiveThinkingLevel ?? profile.thinkingLevel,
+          execution: profile.execution, personaId: profile.personaId, model: profile.modelAlias, modelName: profileService.getModelDisplayName?.(), thinkingEffort: profile.effectiveThinkingLevel ?? profile.thinkingLevel,
           thinkingEffortExplicit: profile.thinkingEffortExplicit,
           parentSteering: boundParentSteering,
           executor: profile.executorId ?? 'native', executorProtocol: profile.executorProtocol,
@@ -591,7 +592,7 @@ export class AgentLifecycleService extends Disposable implements IAgentLifecycle
         const written = appliedAgentMeta ?? bootstrapBinding!;
         await this.sessionMetadata.updateAgent(agentId, (current) => {
           const next = { ...current };
-          const bindingKeys = ['execution', 'personaId', 'model', 'thinkingEffort', 'thinkingEffortExplicit', 'parentSteering', 'executor', 'executorProtocol', 'negotiated', 'allowKikiSubagents'] as const;
+          const bindingKeys = ['execution', 'personaId', 'model', 'modelName', 'thinkingEffort', 'thinkingEffortExplicit', 'parentSteering', 'executor', 'executorProtocol', 'negotiated', 'allowKikiSubagents'] as const;
           const keys = appliedAgentMeta === undefined ? bindingKeys
             : [...bindingKeys, 'homedir', 'type', 'parentAgentId', 'delegator', 'forkedFrom', 'displayName', 'userLabel'] as const;
           for (const key of keys) {
@@ -882,6 +883,7 @@ export class AgentLifecycleService extends Disposable implements IAgentLifecycle
         execution: bound.execution,
         personaId: bound.personaId,
         model: bound.modelAlias,
+        modelName: childProfile.getModelDisplayName?.(),
         thinkingEffort: bound.effectiveThinkingLevel ?? bound.thinkingLevel,
         thinkingEffortExplicit: bound.thinkingEffortExplicit,
         executor: bound.executorId ?? 'native',

@@ -356,6 +356,7 @@ export interface IAgentProfileService {
   inspectToolPolicy(): Promise<ProfileToolPolicyStatus>;
   refreshToolPolicy(revision: string): Promise<ProfileToolPolicyStatus>;
   getModel(): string;
+  getModelDisplayName?(): string | undefined;
   getRuntimeModel(alias?: string, settings?: Record<string, unknown>): import('#/kosong/model/catalog').Model;
   getRuntimeRequester(alias?: string, settings?: Record<string, unknown>): import('#/kosong/model/modelRequester').ModelRequester;
   useProfile(profile: ResolvedAgentProfile, context: SystemPromptContext): void;

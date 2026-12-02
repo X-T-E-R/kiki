@@ -29,8 +29,10 @@ function disabled(request: FastifyRequest, reply: FastifyReply) {
 export function registerSessionAccessHandoffRoutes(app: FastifyInstance, deps: {
   core: Scope; store: SessionAccessStore; handoff: SessionAccessHandoff;
   server_id: string; server_version: string; canExchange: (request: IncomingMessage) => boolean;
+  presenceKeepaliveMs?: number;
 }): void {
   const { core, store, handoff, server_id, server_version, canExchange } = deps;
+  const keepaliveMs = deps.presenceKeepaliveMs ?? 25_000;
   const path = '/api/session-access';
   const enabled = () => { const config = store.config(); return config.enabled && config.terminalHandoff; };
   app.post(`${path}/tickets`, async (request, reply) => {
@@ -51,9 +53,39 @@ export function registerSessionAccessHandoffRoutes(app: FastifyInstance, deps: {
     const parsed = holderId.safeParse(request.params.holder_id);
     if (!parsed.success) return reply.send(errEnvelope(40001, 'Invalid holder_id', request.id));
     reply.hijack();
-    reply.raw.once('close', handoff.attach(parsed.data, () => reply.raw.end()));
+    let cleaned = false;
+    let keepalive: ReturnType<typeof setInterval> | undefined;
+    const stopKeepalive = () => {
+      if (keepalive !== undefined) {
+        clearInterval(keepalive);
+        keepalive = undefined;
+      }
+    };
+    const detach = handoff.attach(parsed.data, () => {
+      stopKeepalive();
+      reply.raw.end();
+    });
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      stopKeepalive();
+      detach();
+    };
+    reply.raw.once('close', cleanup);
+    reply.raw.once('error', cleanup);
+    reply.raw.once('finish', cleanup);
     reply.raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
     reply.raw.write('event: ready\ndata: {}\n\n');
+    if (keepaliveMs > 0) {
+      keepalive = setInterval(() => {
+        if (reply.raw.writableEnded || reply.raw.destroyed) {
+          cleanup();
+          return;
+        }
+        reply.raw.write(': ping\n\n');
+      }, keepaliveMs);
+      keepalive.unref();
+    }
   });
   app.post(`${path}/release`, (request, reply) => {
     if (!store.config().enabled) return disabled(request, reply);

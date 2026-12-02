@@ -4,10 +4,13 @@ import { request as httpRequest } from 'node:http';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import Fastify from 'fastify';
 import { IConfigService, ISessionManager } from '@kiki/agent-core-v2';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { ExternalClientStore } from '../src/externalClients/store';
+import { registerSessionAccessHandoffRoutes } from '../src/routes/sessionAccessHandoff';
+import { SessionAccessHandoff } from '../src/services/sessionAccess/handoff';
 import { startServer, type RunningServer } from '../src/start';
 import { TEST_HOST_IDENTITY } from './helpers/hostIdentity';
 
@@ -548,5 +551,50 @@ describe('session access terminal hand-off over the real server', () => {
       headers: { cookie: web.cookie, origin: web.origin },
     });
     expect(ownerThroughWeb.status).toBe(403);
+  });
+
+  it('emits periodic SSE keepalive comments on presence streams and cleans up on disconnect', async () => {
+    const app = Fastify();
+    const store = { config: () => ({ enabled: true, terminalHandoff: true, terminalControl: true }), revokeWhere: () => 0 };
+    const handoff = new SessionAccessHandoff(server.core, store as never, 200);
+    registerSessionAccessHandoffRoutes(app, {
+      core: server.core,
+      store: store as never,
+      handoff,
+      server_id: 'srv-test',
+      server_version: '0.0.0-test',
+      canExchange: () => true,
+      presenceKeepaliveMs: 25,
+    });
+    const address = await app.listen({ host: '127.0.0.1', port: 0 });
+    const holderId = newHolderId();
+    try {
+      const received = await new Promise<string>((resolve, reject) => {
+        let buffer = '';
+        const req = httpRequest(`${address}/api/session-access/holders/${holderId}/presence`, (res) => {
+          res.setEncoding('utf8');
+          res.on('data', (chunk: string) => {
+            buffer += chunk;
+            if (buffer.includes('event: ready') && buffer.includes(': ping\n\n')) {
+              req.destroy();
+              resolve(buffer);
+            }
+          });
+          res.on('error', () => {
+            if (buffer.includes(': ping\n\n')) resolve(buffer);
+          });
+        });
+        req.on('error', (err) => {
+          if (!buffer.includes(': ping\n\n')) reject(err);
+        });
+        req.end();
+      });
+      expect(received).toContain('event: ready\ndata: {}\n\n');
+      expect(received).toContain(': ping\n\n');
+      await delay(30);
+    } finally {
+      handoff.close();
+      await app.close();
+    }
   });
 });
