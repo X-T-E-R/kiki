@@ -114,7 +114,7 @@ describe('sessionActions retry-idempotent creation_id', () => {
   it('rotates creation_id on server-returned 50001 and prevents late completion from clearing a newer creation_id', async () => {
     const firstDeferred = Promise.withResolvers<Session>();
     let call = 0;
-    const promoteAgent = vi.fn(async () => {
+    const promoteAgent = vi.fn(async (_sessionId: string, _agentId: string, _options?: { readonly creation_id?: string }) => {
       call += 1;
       if (call === 1) return firstDeferred.promise;
       if (call === 2) throw new ApiError({ code: 50001, msg: 'disk full', data: null, source: 'server' });
@@ -124,19 +124,21 @@ describe('sessionActions retry-idempotent creation_id', () => {
     const { ctx } = makeContext({ promoteAgent });
 
     const slowFirst = promoteAgentToThread(ctx, 'sess-1', 'agent-1');
-    const firstId = (promoteAgent.mock.calls[0]![2] as { creation_id: string }).creation_id;
+    const firstId = promoteAgent.mock.calls[0]![2]?.creation_id;
+    expect(firstId).toBeTruthy();
 
     await expect(promoteAgentToThread(ctx, 'sess-1', 'agent-1')).rejects.toThrow('disk full');
-    expect((promoteAgent.mock.calls[1]![2] as { creation_id: string }).creation_id).toBe(firstId);
+    expect(promoteAgent.mock.calls[1]![2]?.creation_id).toBe(firstId);
 
     await expect(promoteAgentToThread(ctx, 'sess-1', 'agent-1')).rejects.toThrow('timeout');
-    const secondId = (promoteAgent.mock.calls[2]![2] as { creation_id: string }).creation_id;
+    const secondId = promoteAgent.mock.calls[2]![2]?.creation_id;
+    expect(secondId).toBeTruthy();
     expect(secondId).not.toBe(firstId);
 
     firstDeferred.resolve(makeSession('promoted-late'));
     await slowFirst;
 
     await promoteAgentToThread(ctx, 'sess-1', 'agent-1');
-    expect((promoteAgent.mock.calls[3]![2] as { creation_id: string }).creation_id).toBe(secondId);
+    expect(promoteAgent.mock.calls[3]![2]?.creation_id).toBe(secondId);
   });
 });

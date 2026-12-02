@@ -53,6 +53,7 @@
     "unicorn/throw-new-error": "warn",
     "unicorn/catch-error-name": "warn",
     "unicorn/prefer-add-event-listener": "off",
+    "unicorn/prefer-dom-node-dataset": "off",
     "node/no-new-require": "warn",
     "node/no-path-concat": "warn",
 

@@ -61,6 +61,7 @@ async function render(overrides: {
   readonly status?: { readonly loading?: boolean; readonly error?: string };
   readonly activeSessionId?: string;
   readonly roomNames?: ReadonlyMap<string, string>;
+  readonly hideDaily?: boolean;
 } = {}): Promise<Rendered> {
   // One switcher at a time: a second render first unmounts the earlier roots,
   // whose portaled panels would otherwise linger in the body.

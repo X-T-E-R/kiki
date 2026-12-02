@@ -120,9 +120,12 @@ describe('estimateTranscriptRowHeight', () => {
       id: 'fold-1',
       turnId: 't1',
       members: [tool, thinking],
-      counts: { tools: 1, reads: 1, commands: 0, thinking: 1, subagents: 0, memories: 0 },
+      steps: 1,
+      thoughts: 1,
+      agents: 0,
+      agentsDone: 0,
+      notes: 0,
       failed: 0,
-      stopped: false,
       durationMs: undefined,
     };
     const foldMember: HistoryFoldMemberNode = {
@@ -335,12 +338,12 @@ describe('estimateTranscriptRowHeight', () => {
       streaming: false,
       createdAt: undefined,
     };
-    const userShort: UserBlock = { kind: 'user', id: 'u-short', text: 'Hi', createdAt: undefined };
+    const userShort: UserBlock = { kind: 'user', id: 'u-short', text: 'Hi', createdAt: '2026-01-01T00:00:00.000Z' };
     const userWithMedia: UserBlock = {
       kind: 'user',
       id: 'u-media',
       text: 'See attached',
-      createdAt: undefined,
+      createdAt: '2026-01-01T00:00:00.000Z',
       media: [{ kind: 'image', url: 'https://example.test/a.png' }],
     };
     const messageBlock: MessageBlock = {
@@ -350,6 +353,7 @@ describe('estimateTranscriptRowHeight', () => {
       messageId: 'm-1',
       origin: 'send_message',
       status: 'sent',
+      deliveredTo: ['main'],
       text: longParagraph,
       attachments: [],
     };

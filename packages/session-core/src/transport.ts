@@ -216,6 +216,7 @@ export interface KikiForkSessionRequest {
   readonly carry?: SessionSeedCarry;
   readonly through_message_id?: string;
   readonly expected_cursor?: SessionCursor;
+  readonly creation_id?: string;
 }
 
 export interface RuntimeConfigProjection {

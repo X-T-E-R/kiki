@@ -2455,7 +2455,7 @@ describe('Composer IME & typing hot-path performance', () => {
     for (let i = 0; i < 4; i += 1) await settle();
 
     const inputA = composerInput(container);
-    expect(inputA.dataset.composerSession).toBe('session_concurrent_A');
+    expect(inputA.getAttribute('data-composer-session')).toBe('session_concurrent_A');
     onChangeA.mockClear();
     onChangeB.mockClear();
 
@@ -2471,7 +2471,7 @@ describe('Composer IME & typing hot-path performance', () => {
       triggerOwnerSwitch!();
     });
     expect(composerInput(container)).toBe(inputA);
-    expect(inputA.dataset.composerSession).toBe('session_concurrent_A');
+    expect(inputA.getAttribute('data-composer-session')).toBe('session_concurrent_A');
 
     // Continuing preedit and finishing composition on still-mounted owner A MUST stay bound to owner A!
     await act(async () => {
@@ -2498,7 +2498,7 @@ describe('Composer IME & typing hot-path performance', () => {
       await gatePromise;
     });
     await settle();
-    expect(composerInput(container).dataset.composerSession).toBe('session_concurrent_B');
+    expect(composerInput(container).getAttribute('data-composer-session')).toBe('session_concurrent_B');
     expect(composerInput(container).value).toBe('owner-B-draft');
   });
 

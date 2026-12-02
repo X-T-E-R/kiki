@@ -182,7 +182,7 @@ vi.mock('@kiki/session-core/session', async (importOriginal) => {
 vi.mock('./ConversationShell', () => {
   // A real dock target so the tray portals somewhere the test can count.
   const dock = document.createElement('div');
-  dock.dataset.testDock = '';
+  dock.setAttribute('data-test-dock', '');
   document.body.append(dock);
   const slots = { header: null, dock, heroFooter: null, rail: null, footer: null, preview: null };
   return {
