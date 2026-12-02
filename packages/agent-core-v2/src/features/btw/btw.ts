@@ -110,7 +110,7 @@ export const ISessionBranchService: ServiceIdentifier<ISessionBranchService> =
 export interface ISessionBtwService {
   readonly _serviceBrand: undefined;
 
-  start(): Promise<string>;
+  start(signal?: AbortSignal): Promise<string>;
 }
 
 export const ISessionBtwService: ServiceIdentifier<ISessionBtwService> =

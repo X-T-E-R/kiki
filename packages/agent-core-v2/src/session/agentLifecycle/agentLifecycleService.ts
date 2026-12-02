@@ -109,13 +109,13 @@ export function setAgentExitDrainTimeoutForTesting(timeoutMs: number): number {
   return previous;
 }
 
-async function runWithinDeadline<T>(
+function runWithinDeadline<T>(
   operation: () => T | Promise<T>,
   deadlineAt: number,
   onTimeout: () => Error,
 ): Promise<T> {
   const remainingMs = Math.max(0, deadlineAt - Date.now());
-  return await new Promise<T>((resolve, reject) => {
+  return new Promise<T>((resolve, reject) => {
     let settled = false;
     const timer = setTimeout(() => {
       if (settled) return;
@@ -873,7 +873,7 @@ export class AgentLifecycleService extends Disposable implements IAgentLifecycle
         child.accessor.get(IAgentMediaToolsRegistrar).refresh();
         await child.accessor.get(IAgentToolActivationService).activate();
         await child.accessor.get(IAgentPluginToolService).ready();
-        await child.accessor.get(IAgentRemoteToolService).ready();
+        await waitBriefly(child.accessor.get(IAgentRemoteToolService).ready(), AGENT_REMOTE_TOOLS_CREATE_WAIT_MS);
       }
       const bound = childProfile.data();
       await this.sessionMetadata.updateAgent(child.id, (current) => ({

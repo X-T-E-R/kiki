@@ -1,5 +1,6 @@
 import {
   appendFile,
+  copyFile as nodeCopyFile,
   lstat,
   open,
   readFile,
@@ -250,6 +251,14 @@ export class HostFileSystem implements IHostFileSystem {
       return await nodeRealpath(path);
     } catch (error) {
       throw toHostFsError(error, { path, op: 'realpath' });
+    }
+  }
+
+  async copyFile(src: string, dest: string): Promise<void> {
+    try {
+      await nodeCopyFile(src, dest);
+    } catch (error) {
+      throw toHostFsError(error, { path: dest, op: 'copyFile' });
     }
   }
 }

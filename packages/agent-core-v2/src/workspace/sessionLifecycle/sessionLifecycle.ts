@@ -59,6 +59,7 @@ export interface ForkSessionOptions {
   readonly externalMaterialOnly?: boolean;
   readonly seed?: SessionSeedMode;
   readonly carry?: SessionSeedCarry;
+  readonly signal?: AbortSignal;
 }
 
 export interface ResumeSessionOptions {
@@ -82,6 +83,7 @@ export interface CreateChildSessionOptions {
   readonly title?: string;
   readonly metadata?: Record<string, unknown>;
   readonly groupId?: string;
+  readonly signal?: AbortSignal;
 }
 
 /**
@@ -102,6 +104,7 @@ export interface PromoteAgentOptions {
   readonly metadata?: Record<string, unknown>;
   readonly groupId?: string;
   readonly initialCustom?: Record<string, unknown>;
+  readonly signal?: AbortSignal;
 }
 
 export interface SessionCreatedEvent {

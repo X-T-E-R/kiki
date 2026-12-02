@@ -553,7 +553,7 @@ export class AppendLogStore extends Disposable implements IAppendLogStore {
   }
 
   async rewrite<R>(scope: string, key: string, records: readonly R[]): Promise<void> {
-    for (const record of records) JSON.stringify(record);
+    const encodedChunks = [...encodeJsonLines(records)];
     const state = this.state(scope, key);
     state.cutoverEpoch++;
     const prior = state.flushPromise ?? state.ready;
@@ -581,7 +581,7 @@ export class AppendLogStore extends Disposable implements IAppendLogStore {
             let offset = 0;
             let boundary: Uint8Array = new Uint8Array(0);
             const source = async function* () {
-              for (const chunk of encodeJsonLines(records)) {
+              for (const chunk of encodedChunks) {
                 offset += chunk.byteLength;
                 boundary = appendBoundaryWindow(boundary, chunk);
                 yield chunk;

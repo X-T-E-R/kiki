@@ -501,6 +501,9 @@ async function tryRecoverSessionMetaFromWire(
   return rebuilt;
 }
 
+/** Marker file placed inside a target session directory while fork/promotion staging is in progress. */
+export const SESSION_STAGING_MARKER_KEY = '.staging';
+
 export async function readSessionMetadataResult(
   docs: IAtomicDocumentStore,
   sessionsScope: string,
@@ -510,6 +513,9 @@ export async function readSessionMetadataResult(
   storage?: IFileSystemStorageService,
 ): Promise<SessionMetadataReadResult> {
   const base = `${sessionsScope}/${workspaceId}/${sessionId}`;
+  if (storage !== undefined && typeof storage.size === 'function' && (await storage.size(base, SESSION_STAGING_MARKER_KEY)) !== undefined) {
+    return { kind: 'missing' };
+  }
   const directPath = `${base}/${META_KEY}`;
   let current: unknown;
   try {

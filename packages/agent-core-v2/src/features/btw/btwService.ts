@@ -637,7 +637,8 @@ export class SessionBtwService extends Service implements ISessionBtwService {
     super();
   }
 
-  async start(): Promise<string> {
+  async start(signal?: AbortSignal): Promise<string> {
+    signal?.throwIfAborted();
     if (this.branches !== undefined) {
       const created = await this.branches.createBranch({
         parentAgentId: MAIN_AGENT_ID,
@@ -645,11 +646,13 @@ export class SessionBtwService extends Service implements ISessionBtwService {
         seed: 'verbatim',
         title: 'BTW',
         toolsLocked: true,
+        signal,
       });
       return created.branchId;
     }
 
     const child = await this.lifecycle.fork(MAIN_AGENT_ID);
+    signal?.throwIfAborted();
     const meta = child.accessor.get(ISessionMetadata);
     await meta?.updateAgent(child.id, (current) => ({
       ...current,

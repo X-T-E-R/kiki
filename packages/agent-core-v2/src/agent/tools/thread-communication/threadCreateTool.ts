@@ -20,7 +20,7 @@ import { IThreadCommunicationService } from '#/app/threadCommunication/threadCom
 import { Error2, ErrorCodes } from '#/errors';
 import { IAgentLifecycleService } from '#/session/agentLifecycle/agentLifecycle';
 import { ensureMainAgent } from '#/session/agentLifecycle/mainAgent';
-import { subagentParentAgentId } from '#/session/agentLifecycle/subagentMetadata';
+import { ownedAgentParentId } from '#/workspace/sessionLifecycle/internal/promoteAgent';
 import { normalizeSubagentBindingValue } from '#/session/subagent/configSection';
 import { ISessionContext } from '#/session/sessionContext/sessionContext';
 import { ISessionAgentProfileCatalog } from '#/session/sessionAgentProfileCatalog/sessionAgentProfileCatalog';
@@ -173,6 +173,7 @@ export class ThreadCreateTool implements IThreadCreateTool {
               model,
               thinking,
               initialCustom,
+              signal,
             )
           : await this.sessions.create({
               workDir: input.cwd ?? this.session.cwd,
@@ -311,9 +312,10 @@ export class ThreadCreateTool implements IThreadCreateTool {
     model: string | undefined,
     thinking: string | undefined,
     initialCustom: Record<string, unknown>,
+    signal?: AbortSignal,
   ): Promise<ISessionScopeHandle> {
     const meta = (await this.metadata.read()).agents?.[agentId];
-    if (meta === undefined || subagentParentAgentId(meta) !== this.caller.agentId) {
+    if (meta === undefined || ownedAgentParentId(meta) !== this.caller.agentId) {
       throw new Error2(
         ErrorCodes.AGENT_NOT_FOUND,
         `"${agentId}" is not a subagent started by this agent. Use AgentList to find the agent id.`,
@@ -331,6 +333,7 @@ export class ThreadCreateTool implements IThreadCreateTool {
       model,
       thinking,
       initialCustom,
+      signal,
     });
   }
 }

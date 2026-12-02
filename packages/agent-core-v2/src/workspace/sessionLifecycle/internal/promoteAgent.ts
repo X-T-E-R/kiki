@@ -100,6 +100,11 @@ const DROPPED_PREFIXES: readonly string[] = [
 const BLOBREF_PATTERN = /blobref:([A-Za-z0-9][A-Za-z0-9_-]{0,255})[/:]([0-9a-f]{64})/gu;
 const FILE_ID_PATTERN = /\bf_[A-Za-z0-9][A-Za-z0-9_-]*/gu;
 
+/** Returns the owning parent agent ID for a subagent or branch, including legacy branches identified via `forkedFrom`. */
+export function ownedAgentParentId(meta: AgentMeta): string | undefined {
+  return subagentParentAgentId(meta) ?? (meta.labels?.['branch'] === 'true' ? meta.forkedFrom : undefined);
+}
+
 /** Collects all transitive child subagents and branches owned by `rootAgentId`, reparenting direct children to `main`. */
 export function collectPromotedDescendantIds(
   agents: Readonly<Record<string, AgentMeta>> | undefined,
@@ -114,9 +119,7 @@ export function collectPromotedDescendantIds(
     const parentInSource = queue.shift()!;
     for (const [agentId, agentMeta] of entries) {
       if (visited.has(agentId) || agentMeta.delegator?.kind === 'external') continue;
-      const owner = subagentParentAgentId(agentMeta) ??
-        (agentMeta.labels?.['branch'] === 'true' ? agentMeta.forkedFrom : undefined);
-      if (owner !== parentInSource) continue;
+      if (ownedAgentParentId(agentMeta) !== parentInSource) continue;
       visited.add(agentId);
       const parentAgentId = parentInSource === rootAgentId ? 'main' : parentInSource;
       out.push({ agentId, parentAgentId, agentMeta });
@@ -191,6 +194,7 @@ export function sliceSettledAgentRecords(records: readonly WireRecord[]): Settle
  */
 export function filterPromotedRecords(records: readonly WireRecord[]): readonly WireRecord[] {
   return records.filter((record) => !isSessionScopedApprovedGrant(record) &&
+    !isBtwInjectionMessage(record) &&
     !MAIN_DROPPED_TYPES.has(record.type) &&
     !DROPPED_PREFIXES.some((prefix) => record.type.startsWith(prefix)));
 }
@@ -550,11 +554,32 @@ export function retargetPromotedRecords(
   const preserved = options?.preservedAgentIds;
   const foreign = new Map<string, { agentId: string; hash: string }>();
   const fileIds = new Set<string>();
-  const homeVariants = [
-    ...pathVariants(sourceAgentHome, targetAgentHome),
-    ...(options?.extraPathMappings ?? []).flatMap(([from, to]) => pathVariants(from, to)),
-    ...sourceMediaDirs.flatMap((sourceMediaDir) => pathVariants(sourceMediaDir, targetMediaDir)),
-  ];
+  const variantMap = new Map<string, string>();
+  const addVariants = (pairs: readonly (readonly [string, string])[]): void => {
+    for (const [from, to] of pairs) {
+      if (from.length === 0 || from === to || variantMap.has(from)) continue;
+      variantMap.set(from, to);
+    }
+  };
+  addVariants(pathVariants(sourceAgentHome, targetAgentHome));
+  for (const [from, to] of options?.extraPathMappings ?? []) addVariants(pathVariants(from, to));
+  for (const sourceMediaDir of sourceMediaDirs) addVariants(pathVariants(sourceMediaDir, targetMediaDir));
+  const variantKeys = [...variantMap.keys()].toSorted((a, b) => b.length - a.length);
+  const pathPattern = variantKeys.length === 0
+    ? undefined
+    : new RegExp(`(?:${variantKeys.map(escapeRegExp).join('|')})(?=[/\\\\"])`, 'gu');
+  const forwardKeys: string[] = [];
+  const escapedBackKeys: string[] = [];
+  for (const key of variantKeys) {
+    if (key.includes('\\\\')) escapedBackKeys.push(key);
+    else forwardKeys.push(key);
+  }
+  const forwardLcp = longestCommonPrefix(forwardKeys);
+  const escapedBackLcp = longestCommonPrefix(escapedBackKeys);
+  const canUseLcpGate =
+    (forwardKeys.length === 0 || forwardLcp.length >= 4) &&
+    (escapedBackKeys.length === 0 || escapedBackLcp.length >= 4);
+
   const retargeted = records.map((record) => {
     let text = JSON.stringify(record);
     let changed = false;
@@ -577,18 +602,47 @@ export function retargetPromotedRecords(
         return `blobref:${targetOwner}:${hash}`;
       });
     }
-    for (const [from, to] of homeVariants) {
-      if (!text.includes(from)) continue;
-      const next = text.replace(new RegExp(`${escapeRegExp(from)}(?=[/\\\\"])`, 'gu'), to);
+    if (
+      pathPattern !== undefined &&
+      (!canUseLcpGate ||
+        (forwardLcp.length > 0 && text.includes(forwardLcp)) ||
+        (escapedBackLcp.length > 0 && text.includes(escapedBackLcp)))
+    ) {
+      const next = text.replace(pathPattern, (matched) => variantMap.get(matched) ?? matched);
       if (next !== text) {
         text = next;
         changed = true;
       }
     }
-    for (const match of text.matchAll(FILE_ID_PATTERN)) fileIds.add(match[0]);
+    if (text.includes('f_')) {
+      for (const match of text.matchAll(FILE_ID_PATTERN)) fileIds.add(match[0]);
+    }
     return changed ? JSON.parse(text) as WireRecord : record;
   });
   return { records: retargeted, foreignBlobs: [...foreign.values()], fileIds };
+}
+
+function isBtwInjectionMessage(record: WireRecord): boolean {
+  if (record.type !== 'context.append_message') return false;
+  const message = record['message'];
+  if (!isPlainObject(message)) return false;
+  const origin = message['origin'];
+  return isPlainObject(origin) && origin['kind'] === 'injection' && origin['variant'] === 'btw';
+}
+
+function longestCommonPrefix(values: readonly string[]): string {
+  if (values.length === 0) return '';
+  let prefix = values[0]!;
+  for (let index = 1; index < values.length && prefix.length > 0; index += 1) {
+    const candidate = values[index]!;
+    const limit = Math.min(prefix.length, candidate.length);
+    let match = 0;
+    while (match < limit && prefix.codePointAt(match) === candidate.codePointAt(match)) {
+      match += 1;
+    }
+    prefix = prefix.slice(0, match);
+  }
+  return prefix;
 }
 
 function isSessionScopedApprovedGrant(record: WireRecord): boolean {
@@ -651,7 +705,7 @@ function pathVariants(from: string, to: string): readonly (readonly [string, str
 }
 
 function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+  return value.replaceAll(/[.*+?^${}()|[\]\\]/gu, '\\$&');
 }
 
 function loopEvent(record: WireRecord): Record<string, unknown> | undefined {

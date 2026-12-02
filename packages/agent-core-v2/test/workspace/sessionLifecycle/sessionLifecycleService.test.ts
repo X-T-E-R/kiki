@@ -1,4 +1,9 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'pathe';
 import { describe, expect, it, vi } from 'vitest';
+import { FileStorageService } from '#/persistence/backends/node-fs/fileStorageService';
+import { JsonAtomicDocumentStore } from '#/persistence/backends/node-fs/atomicDocumentStore';
 
 import { resetUnexpectedErrorHandler, setUnexpectedErrorHandler } from '#/_base/errors/unexpectedError';
 import { CordisRuntimeService } from '#/app/cordisRuntime/cordisRuntimeService';
@@ -33,6 +38,7 @@ import { FakeRuntime } from '#/runtime/fakeRuntime';
 import { IAgentLifecycleService } from '#/session/agentLifecycle/agentLifecycle';
 import { ISessionActivityView } from '#/session/sessionActivity/sessionActivity';
 import { IAgentActivityView } from '#/agent/activityView/activityView';
+import { IAgentProfileService } from '#/agent/profile/profile';
 import { ISessionContext, makeSessionContext } from '#/session/sessionContext/sessionContext';
 import { ISessionMetadata } from '#/session/sessionMetadata/sessionMetadata';
 import { ISessionAgentProfileCatalog } from '#/session/sessionAgentProfileCatalog/sessionAgentProfileCatalog';
@@ -42,6 +48,7 @@ import { SessionStateService } from '#/session/state/sessionStateService';
 import { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
 import { IUsageFactStore } from '#/app/usageFacts/usageFactStore';
 import { ISessionIndex, ISessionIndexMirror } from '#/app/sessionIndex/sessionIndex';
+import { readSessionMetadataResult, SESSION_STAGING_MARKER_KEY } from '#/app/sessionIndex/sessionIndexSource';
 import { ILogService } from '#/_base/log/log';
 import { stubLog } from '../../_base/log/stubs';
 import { stubSessionIndexMirror } from '../../app/sessionIndex/stubs';
@@ -1463,7 +1470,8 @@ describe('SessionLifecycleService fork cron ownership', () => {
     try {
       await fx.service.fork({ sourceSessionId: 'session-1', newSessionId: target.id });
       expect(registerAgent).toHaveBeenCalledWith('child', { ...child, homedir: '/home/workspace-1/idle-fork/agents/child' });
-      expect(create).toHaveBeenCalledTimes(2);
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(create).toHaveBeenCalledWith(expect.objectContaining({ agentId: 'main' }));
       const saved = writes.get('/home/workspace-1/idle-fork/agents/main/tasks/saved-task.json');
       expect(JSON.parse(new TextDecoder().decode(saved))).toMatchObject({ taskId: task.taskId, status: status === 'running' ? 'killed' : 'completed', terminalNotificationSuppressed: true });
     } finally {
@@ -2774,6 +2782,256 @@ describe('SessionLifecycleService subagent promotion', () => {
         .rejects.toMatchObject({ code: ErrorCodes.AGENT_NOT_FOUND });
       expect(p.rewrite).not.toHaveBeenCalled();
     } finally {
+      p.materialize.mockRestore();
+      p.announce.mockRestore();
+      await p.fx.service.dispose();
+    }
+  });
+
+  it('materializes state.json before writing promoted wires, strips /btw reminders, and preserves external executor model', async () => {
+    const events: string[] = [];
+    const p = promotionFixture({
+      main: { type: 'main' },
+      'agent-3': {
+        ...agentMeta,
+        executor: 'codex',
+        model: 'external-opaque-model-v9',
+        thinkingEffort: 'high',
+        labels: {
+          parentAgentId: 'main',
+          profileName: 'codex-main',
+          branch: 'true',
+          toolsLocked: 'true',
+        },
+      },
+    });
+    p.sourceRecords.push(
+      {
+        type: 'context.append_message',
+        time: 9,
+        message: {
+          id: 'btw-reminder',
+          role: 'user',
+          content: [{ type: 'text', text: 'Tool calls are disabled for side questions.' }],
+          toolCalls: [],
+          origin: { kind: 'injection', variant: 'btw' },
+        },
+      },
+      {
+        type: 'context.append_message',
+        time: 10,
+        message: {
+          id: 'other-reminder',
+          role: 'user',
+          content: [{ type: 'text', text: 'Keep non-btw injection.' }],
+          toolCalls: [],
+          origin: { kind: 'injection', variant: 'agents_md' },
+        },
+      },
+    );
+    const originalMaterialize = p.materialize.getMockImplementation();
+    const targetWithExternalCatalog = {
+      id: 'promoted',
+      dispose: vi.fn(),
+      accessor: accessor([
+        [ISessionContext, { sessionId: 'promoted' }],
+        [ISessionMetadata, { drain: async () => {}, registerAgent: p.registerAgent, update: p.update }],
+        [IAgentLifecycleService, { list: () => [], create: p.createAgent }],
+        [ISessionAgentProfileCatalog, {
+          ready: Promise.resolve(),
+          get: (name: string) => name === 'codex-main' ? { name: 'codex-main', main: true, executor: 'codex' } : undefined,
+          getDefault: () => ({ name: 'default', main: true }),
+        }],
+      ]),
+    } as unknown as ISessionScopeHandle;
+    p.materialize.mockImplementation(async () => {
+      events.push('materialize');
+      return targetWithExternalCatalog;
+    });
+    p.rewrite.mockImplementation(async (scope: string) => {
+      events.push(`rewrite:${scope}`);
+    });
+    p.update.mockImplementation(async () => {
+      events.push('meta.update');
+    });
+    p.announce.mockImplementation(async () => {
+      events.push('announce');
+    });
+    p.createAgent.mockResolvedValue({
+      id: 'main',
+      accessor: accessor([
+        [IAgentProfileService, { data: () => ({ executorId: 'codex', executorDescriptorRevision: 'r1' }) }],
+        [IEventDispatcher, { dispatch: async () => {} }],
+      ]),
+    });
+    const stagingState = new Set<string>();
+    Object.assign(p.fx.service, {
+      models: { ready: Promise.resolve(), resolveId: () => undefined },
+      storage: {
+        acquireLock: async () => ({ release: async () => {} }),
+        read: async () => new Uint8Array([1]),
+        write: async (scope: string, key: string) => {
+          p.writes.push({ scope, key });
+          if (key === SESSION_STAGING_MARKER_KEY) {
+            stagingState.add(`${scope}/${key}`);
+            events.push(`stage.begin:${scope}`);
+          }
+        },
+        delete: async (scope: string, key: string) => {
+          if (key === SESSION_STAGING_MARKER_KEY) {
+            stagingState.delete(`${scope}/${key}`);
+            events.push(`stage.end:${scope}`);
+          }
+        },
+        size: async (scope: string, key: string) => (stagingState.has(`${scope}/${key}`) ? 1 : undefined),
+        list: async () => [],
+      },
+    });
+    const stagingTempDir = await mkdtemp(join(tmpdir(), 'kiki-staging-'));
+    try {
+      const source = await p.fx.service.readPromotionSource({ sourceSessionId: 'session-1', agentId: 'agent-3' });
+      await p.fx.service.materializePromotion(source, {
+        sourceSessionId: 'session-1',
+        agentId: 'agent-3',
+        newSessionId: 'promoted',
+      });
+      expect(events).toEqual([
+        'stage.begin:workspace-1/promoted',
+        'rewrite:workspace-1/promoted/agents/main',
+        'materialize',
+        'meta.update',
+        'stage.end:workspace-1/promoted',
+        'announce',
+      ]);
+      const realStorage = new FileStorageService(stagingTempDir);
+      const realDocs = new JsonAtomicDocumentStore(realStorage);
+      try {
+        await realStorage.write('sessions/workspace-1/promoted', SESSION_STAGING_MARKER_KEY, new Uint8Array([49]), { atomic: false });
+        await realStorage.write('sessions/workspace-1/promoted/agents/main', 'wire.jsonl', new TextEncoder().encode('{"type":"metadata","created_at":1}\n'), { atomic: false });
+        const hiddenWhileStaging = await readSessionMetadataResult(
+          realDocs,
+          'sessions',
+          'workspace-1',
+          'promoted',
+          undefined,
+          realStorage,
+        );
+        expect(hiddenWhileStaging).toEqual({ kind: 'missing' });
+        expect(await realDocs.get('sessions/workspace-1/promoted', 'state.json')).toBeUndefined();
+        await realStorage.delete('sessions/workspace-1/promoted', SESSION_STAGING_MARKER_KEY);
+        await realDocs.set('sessions/workspace-1/promoted', 'state.json', { version: 2, id: 'promoted', createdAt: 1, updatedAt: 1, archived: false, agents: { main: { type: 'main' } } });
+        const visibleAfterCommit = await readSessionMetadataResult(
+          realDocs,
+          'sessions',
+          'workspace-1',
+          'promoted',
+          undefined,
+          realStorage,
+        );
+        expect(visibleAfterCommit.kind).toBe('found');
+      } finally {
+        await realStorage.close();
+      }
+      const written = p.rewrite.mock.calls[0]![2] as Array<Record<string, unknown>>;
+      expect(written.some((record) => (record['message'] as { id?: string } | undefined)?.id === 'btw-reminder')).toBe(false);
+      expect(written.some((record) => (record['message'] as { id?: string } | undefined)?.id === 'other-reminder')).toBe(true);
+      expect(p.createAgent).toHaveBeenCalledWith({
+        agentId: 'main',
+        copiedIdentity: true,
+        binding: expect.objectContaining({
+          profile: 'codex-main',
+          model: 'external-opaque-model-v9',
+          thinking: 'high',
+        }),
+      });
+    } finally {
+      if (originalMaterialize !== undefined) p.materialize.mockImplementation(originalMaterialize);
+      p.materialize.mockRestore();
+      p.announce.mockRestore();
+      await p.fx.service.dispose();
+      await rm(stagingTempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('aborts and rolls back materializePromotion when caller signal fires before commit boundary', async () => {
+    const p = promotionFixture({ main: { type: 'main' }, 'agent-3': agentMeta });
+    const controller = new AbortController();
+    p.update.mockImplementation(async () => {
+      controller.abort(new Error('client disconnected'));
+    });
+    try {
+      const source = await p.fx.service.readPromotionSource({ sourceSessionId: 'session-1', agentId: 'agent-3' });
+      await expect(p.fx.service.materializePromotion(source, {
+        sourceSessionId: 'session-1',
+        agentId: 'agent-3',
+        newSessionId: 'promoted-aborted',
+        signal: controller.signal,
+      })).rejects.toThrow('client disconnected');
+      expect(p.announce).not.toHaveBeenCalled();
+    } finally {
+      p.materialize.mockRestore();
+      p.announce.mockRestore();
+      await p.fx.service.dispose();
+    }
+  });
+
+  it('drains started copy workers before rolling back and releasing the target lock on mid-copy failure', async () => {
+    const p = promotionFixture({ main: { type: 'main' }, 'agent-3': agentMeta });
+    const order: string[] = [];
+    let releaseSlowWorker!: () => void;
+    const slowWorkerGate = new Promise<void>((resolve) => { releaseSlowWorker = resolve; });
+    const lockReleased = vi.fn(async () => { order.push('lock.release'); });
+    const removeDir = vi.fn(async () => { order.push('rollback.remove'); });
+    Object.assign(p.fx.service, {
+      hostFs: {
+        stat: async (path: string) => {
+          if (path.replaceAll('\\', '/') === '/repo/feature') return { isDirectory: true };
+          throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+        },
+        readdir: async (path: string) => {
+          if (path.replaceAll('\\', '/').endsWith('/blobs')) {
+            return [
+              { name: 'fail.bin', isFile: true, isDirectory: false },
+              { name: 'slow.bin', isFile: true, isDirectory: false },
+            ];
+          }
+          throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+        },
+        mkdir: async () => {},
+        copyFile: async (src: string) => {
+          if (src.endsWith('fail.bin')) {
+            order.push('fail.start');
+            throw new Error('injected copy failure');
+          }
+          order.push('slow.start');
+          await slowWorkerGate;
+          order.push('slow.end');
+        },
+        remove: removeDir,
+      },
+      storage: {
+        acquireLock: async () => ({ release: lockReleased }),
+        read: async () => new Uint8Array([1]),
+        write: async () => {},
+        list: async () => [],
+      },
+    });
+    try {
+      const source = await p.fx.service.readPromotionSource({ sourceSessionId: 'session-1', agentId: 'agent-3' });
+      const pending = p.fx.service.materializePromotion(source, {
+        sourceSessionId: 'session-1',
+        agentId: 'agent-3',
+        newSessionId: 'promoted-copy-fail',
+      });
+      await vi.waitFor(() => expect(order).toContain('slow.start'));
+      expect(order).not.toContain('rollback.remove');
+      expect(order).not.toContain('lock.release');
+      releaseSlowWorker();
+      await expect(pending).rejects.toThrow('injected copy failure');
+      expect(order.indexOf('slow.end')).toBeLessThan(order.indexOf('rollback.remove'));
+      expect(order.indexOf('rollback.remove')).toBeLessThan(order.indexOf('lock.release'));
+    } finally {
+      releaseSlowWorker();
       p.materialize.mockRestore();
       p.announce.mockRestore();
       await p.fx.service.dispose();

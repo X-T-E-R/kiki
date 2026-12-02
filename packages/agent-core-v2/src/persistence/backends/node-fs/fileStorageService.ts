@@ -1,6 +1,6 @@
 import '#/_base/utils/fsWatchGuard';
 import { createReadStream, mkdirSync, statSync } from 'node:fs';
-import { mkdir, open, readFile, readdir, rename, stat, unlink, type FileHandle } from 'node:fs/promises';
+import { mkdir, open, readFile, readdir, rename, stat, unlink, writeFile as nodeWriteFile, type FileHandle } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { FSWatcher } from 'chokidar';
 import { guardChokidarDeletedWatchSpin } from '#/_base/utils/fsWatchGuard';
@@ -287,11 +287,17 @@ export class FileStorageService implements IFileSystemStorageService {
   ): Promise<void> {
     const filePath = this.pathFor(scope, key);
     const dir = dirname(filePath);
+    const atomic = options.atomic !== false;
     try {
       if (!this.syncedDirs.has(dir)) {
         await mkdir(dir, { recursive: true, mode: this.dirMode });
       }
-      try {
+      const performWrite = async (): Promise<void> => {
+        if (!atomic) {
+          options.signal?.throwIfAborted();
+          await nodeWriteFile(filePath, data, { mode: this.fileMode, signal: options.signal });
+          return;
+        }
         await atomicWrite(
           filePath,
           data,
@@ -300,20 +306,16 @@ export class FileStorageService implements IFileSystemStorageService {
           options.signal,
           options.preserveDestinationOnError === true,
         );
+      };
+      try {
+        await performWrite();
       } catch (error) {
         if (!isEnoent(error)) throw error;
         this.syncedDirs.delete(dir);
         await mkdir(dir, { recursive: true, mode: this.dirMode });
-        await atomicWrite(
-          filePath,
-          data,
-          undefined,
-          this.fileMode,
-          options.signal,
-          options.preserveDestinationOnError === true,
-        );
+        await performWrite();
       }
-      await this.syncDirOnce(dir);
+      if (atomic) await this.syncDirOnce(dir);
     } catch (error) {
       options.signal?.throwIfAborted();
       throw toStorageIoError(error, { path: filePath, op: 'write' });
@@ -328,9 +330,45 @@ export class FileStorageService implements IFileSystemStorageService {
   ): Promise<void> {
     const filePath = this.pathFor(scope, key);
     const dir = dirname(filePath);
+    const atomic = options.atomic !== false;
     try {
       if (!this.syncedDirs.has(dir)) {
         await mkdir(dir, { recursive: true, mode: this.dirMode });
+      }
+      if (!atomic) {
+        options.signal?.throwIfAborted();
+        let fh: FileHandle;
+        try {
+          fh = await open(filePath, 'w', this.fileMode);
+        } catch (error) {
+          if (!isEnoent(error)) throw error;
+          this.syncedDirs.delete(dir);
+          await mkdir(dir, { recursive: true, mode: this.dirMode });
+          fh = await open(filePath, 'w', this.fileMode);
+        }
+        let succeeded = false;
+        try {
+          for await (const chunk of source) {
+            options.signal?.throwIfAborted();
+            let offset = 0;
+            while (offset < chunk.byteLength) {
+              options.signal?.throwIfAborted();
+              const { bytesWritten } = await fh.write(chunk, offset, chunk.byteLength - offset);
+              if (bytesWritten <= 0) throw new Error(`Short write returned ${bytesWritten} bytes`);
+              offset += bytesWritten;
+            }
+          }
+          succeeded = true;
+        } finally {
+          try {
+            await fh.close();
+          } finally {
+            if (!succeeded && options.preserveDestinationOnError !== true) {
+              await unlink(filePath).catch(() => undefined);
+            }
+          }
+        }
+        return;
       }
       await atomicWriteStream(
         filePath,

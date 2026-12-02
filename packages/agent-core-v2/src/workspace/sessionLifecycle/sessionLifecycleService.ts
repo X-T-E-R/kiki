@@ -137,11 +137,56 @@ import { IWorkspaceInstructionsService } from '#/workspace/workspaceInstructions
 import { IWorkspaceMcpService } from '#/workspace/workspaceMcp/workspaceMcp';
 import { PLUGIN_SKILL_SOURCE_ID } from '#/app/skillCatalog/skillSource';
 import { IPluginService } from '#/app/plugin/plugin';
+import { IPersonaStore, type PersonaSnapshot } from '#/app/persona/personaStore';
+import { SESSION_STAGING_MARKER_KEY } from '#/app/sessionIndex/sessionIndexSource';
 
 import { agentScopeOf, sessionDirOf, sessionScopeOf } from './internal/addressing';
 
 const REPLAY_CHECKPOINT_CONCURRENCY = 8;
 const EXIT_REPLAY_CHECKPOINT_TIMEOUT_MS = 500;
+const COPY_CONCURRENCY = 16;
+const AGENT_IO_CONCURRENCY = 4;
+const STAGING_MARKER_BYTES = new Uint8Array([49]);
+
+async function runWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+  signal?: AbortSignal,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = Array.from<R>({ length: items.length });
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+  let cursor = 0;
+  let failed = false;
+  let firstError: unknown;
+  const run = async (): Promise<void> => {
+    while (!failed) {
+      if (signal?.aborted === true) {
+        if (!failed) {
+          failed = true;
+          firstError = signal.reason ?? new Error('Aborted');
+        }
+        return;
+      }
+      const index = cursor;
+      cursor += 1;
+      if (index >= items.length) return;
+      try {
+        results[index] = await worker(items[index]!, index);
+      } catch (error) {
+        if (!failed) {
+          failed = true;
+          firstError = error;
+        }
+        return;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: workerCount }, () => run()));
+  if (failed) throw firstError;
+  return results;
+}
 
 function raceBooleanWithSignal(promise: Promise<boolean>, signal?: AbortSignal): Promise<boolean> {
   if (signal === undefined) return promise;
@@ -376,7 +421,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
   }
 
   override async dispose(): Promise<void> {
-    const sessions = [...this.sessions].reverse();
+    const sessions = [...this.sessions].toReversed();
     for (const [, handle] of sessions) this.revokePrePersistence(handle);
     this.sessions.clear();
     for (const timer of this.checkpointTimers.values()) clearTimeout(timer);
@@ -1321,7 +1366,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
 
   private async drainPrePersistence(handle: ISessionScopeHandle): Promise<void> {
     this.revokePrePersistence(handle);
-    for (const participant of [...this.prePersistence.get(handle) ?? []].reverse()) await participant.entry.dispose();
+    for (const participant of [...this.prePersistence.get(handle) ?? []].toReversed()) await participant.entry.dispose();
   }
 
   private async announceWillClose(event: SessionWillCloseEvent): Promise<void> {
@@ -1507,6 +1552,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
         );
       }
 
+      opts.signal?.throwIfAborted();
       await this.acquireSessionLock(targetId);
       try {
         await this.assertNewSession(targetId, generatedTargetId);
@@ -1514,15 +1560,19 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
         await this.releaseSessionLock(targetId);
         throw error;
       }
+      const targetScope = sessionScopeOf(this.handlerScope, targetId);
       const sourceSessionDir = sessionDirOf(this.bootstrap.homeDir, this.handlerScope, sourceId);
       targetSessionDir = sessionDirOf(this.bootstrap.homeDir, this.handlerScope, targetId);
+      await this.markSessionStaging(targetScope, opts.signal);
       await this.copySessionFiles(
         sourceSessionDir,
         targetSessionDir,
+        opts.signal,
       );
       if (opts.externalMaterialOnly === true) {
         await this.pruneExternalMaterialForkFiles(targetSessionDir);
       }
+      opts.signal?.throwIfAborted();
 
       target = await this.materializeSession({
         sessionId: targetId,
@@ -1545,6 +1595,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
       const isAcpExecutor = (id: string) =>
         this.instantiation.invokeFunction((accessor) => accessor.get(IAgentExecutorRegistry).get(id)?.protocol === 'acp-v1');
 
+      opts.signal?.throwIfAborted();
       const mainSourceRecords = await this.readSourceWireRecords(sourceHandle, sourceId, MAIN_AGENT_ID, repairSource);
       const turnSlice =
         opts.turnIndex === undefined
@@ -1558,29 +1609,30 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
             );
 
       const rawRecordsByAgent = new Map<string, readonly WireRecord[]>();
+      const nonMainAgentIds = agentIds.filter((id) => id !== MAIN_AGENT_ID);
+      const nonMainRecordsList = await runWithConcurrency(
+        nonMainAgentIds,
+        AGENT_IO_CONCURRENCY,
+        async (agentId) => {
+          const loaded = await this.readSourceWireRecords(sourceHandle, sourceId, agentId, repairSource);
+          return turnSlice === undefined ? loaded : sliceSubagentRecordsAtTime(loaded, turnSlice.cutoffTime);
+        },
+        opts.signal,
+      );
+      const nonMainRecordsById = new Map<string, readonly WireRecord[]>();
+      for (let index = 0; index < nonMainAgentIds.length; index += 1) {
+        nonMainRecordsById.set(nonMainAgentIds[index]!, nonMainRecordsList[index]!);
+      }
       for (const agentId of agentIds) {
-        if (turnSlice !== undefined) {
-          if (agentId === MAIN_AGENT_ID) {
-            rawRecordsByAgent.set(agentId, turnSlice.records);
-            retainedAgentIds.push(agentId);
-          } else {
-            const subagentRecords = sliceSubagentRecordsAtTime(
-              await this.readSourceWireRecords(sourceHandle, sourceId, agentId, repairSource),
-              turnSlice.cutoffTime,
-            );
-            if (subagentRecords.length === 0) continue;
-            rawRecordsByAgent.set(agentId, subagentRecords);
-            retainedAgentIds.push(agentId);
-          }
-        } else {
-          rawRecordsByAgent.set(
-            agentId,
-            agentId === MAIN_AGENT_ID
-              ? mainSourceRecords
-              : await this.readSourceWireRecords(sourceHandle, sourceId, agentId, repairSource),
-          );
+        if (agentId === MAIN_AGENT_ID) {
+          rawRecordsByAgent.set(agentId, turnSlice === undefined ? mainSourceRecords : turnSlice.records);
           retainedAgentIds.push(agentId);
+          continue;
         }
+        const subagentRecords = nonMainRecordsById.get(agentId) ?? [];
+        if (turnSlice !== undefined && subagentRecords.length === 0) continue;
+        rawRecordsByAgent.set(agentId, subagentRecords);
+        retainedAgentIds.push(agentId);
       }
 
       if (hasActiveTurnOnSession(sourceHandle, opts.externalMaterialOnly === true)) anyActiveTurn = true;
@@ -1588,8 +1640,15 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
       const descendantIdSet = new Set(retainedAgentIds.filter((id) => id !== MAIN_AGENT_ID));
       const taskDocsByAgent = new Map<string, ReadonlyMap<string, PromotedTaskDocument>>();
       if (turnSlice === undefined && opts.externalMaterialOnly !== true && (anyActiveTurn || sourceHandle !== undefined)) {
-        for (const agentId of retainedAgentIds) {
-          const docs = await this.readPromotedTaskDocuments(join(sourceSessionDir, 'agents', agentId), agentId, descendantIdSet);
+        const docsList = await runWithConcurrency(
+          retainedAgentIds,
+          AGENT_IO_CONCURRENCY,
+          (agentId) => this.readPromotedTaskDocuments(join(sourceSessionDir, 'agents', agentId), agentId, descendantIdSet),
+          opts.signal,
+        );
+        for (let index = 0; index < retainedAgentIds.length; index += 1) {
+          const agentId = retainedAgentIds[index]!;
+          const docs = docsList[index]!;
           taskDocsByAgent.set(agentId, docs);
           if (!anyActiveTurn && hasUnsettledTaskDocuments(docs)) {
             anyActiveTurn = true;
@@ -1603,33 +1662,52 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
         anyActiveTurn = true;
       }
       await releaseSourceQuiescence();
+      opts.signal?.throwIfAborted();
+
+      const coldDescendantRecords: (readonly WireRecord[])[] = [];
+      const coldDescendantMetas: AgentMeta[] = [];
+      let settledMainRecords: readonly WireRecord[] | undefined;
 
       if (!anyActiveTurn) {
-        for (const agentId of retainedAgentIds) {
-          const agentRecords = rawRecordsByAgent.get(agentId) ?? [];
-          await this.copyAgentWire({
-            sourceHandle,
-            sourceSessionId: sourceId,
-            agentId,
-            targetSessionId: targetCtx.sessionId,
-            records: detachForkExecutorSessionRefs(
+        await runWithConcurrency(
+          retainedAgentIds,
+          AGENT_IO_CONCURRENCY,
+          async (agentId) => {
+            const agentRecords = rawRecordsByAgent.get(agentId) ?? [];
+            const writtenRecords = detachForkExecutorSessionRefs(
               opts.externalMaterialOnly === true && agentId === MAIN_AGENT_ID
                 ? externalMaterialForkRecords(agentRecords)
                 : agentRecords,
               isAcpExecutor,
               agentId === MAIN_AGENT_ID && opts.throughUserMessage === true,
-            ),
-          });
-        }
+            );
+            await this.copyAgentWire({
+              sourceHandle,
+              sourceSessionId: sourceId,
+              agentId,
+              targetSessionId: targetCtx.sessionId,
+              records: writtenRecords,
+            });
+          },
+          opts.signal,
+        );
 
-        for (const agentId of retainedAgentIds) {
-          if (agentId === MAIN_AGENT_ID) continue;
-          const sourceAgent = sourceAgents[agentId]!;
-          await targetMeta.registerAgent(agentId, {
-            ...sourceAgent,
-            homedir: join(targetSessionDir, 'agents', agentId),
-          });
-        }
+        const descendantIds = retainedAgentIds.filter((id) => id !== MAIN_AGENT_ID);
+        await runWithConcurrency(
+          descendantIds,
+          AGENT_IO_CONCURRENCY,
+          async (agentId) => {
+            const sourceAgent = sourceAgents[agentId]!;
+            const nextMeta: AgentMeta = {
+              ...sourceAgent,
+              homedir: join(targetSessionDir!, 'agents', agentId),
+            };
+            await targetMeta.registerAgent(agentId, nextMeta);
+            coldDescendantRecords.push(rawRecordsByAgent.get(agentId) ?? []);
+            coldDescendantMetas.push(nextMeta);
+          },
+          opts.signal,
+        );
         if (turnSlice !== undefined) {
           await this.pruneTruncatedForkFiles(targetSessionDir, agentIds, retainedAgentIds);
         }
@@ -1645,9 +1723,11 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
         const pendingDescendants: {
           readonly descendant: PromotedDescendantSource;
           readonly settleTime: number;
+          readonly settledRecords: readonly WireRecord[];
         }[] = [];
 
         for (const agentId of orderedAgentIds) {
+          opts.signal?.throwIfAborted();
           const rawRecords = rawRecordsByAgent.get(agentId) ?? [];
           const sourceAgentDir = join(sourceSessionDir, 'agents', agentId);
           const targetAgentDir = join(targetSessionDir, 'agents', agentId);
@@ -1689,6 +1769,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
               targetSessionId: targetCtx.sessionId,
               records: settled.records,
             });
+            settledMainRecords = settled.records;
           } else {
             const sourceAgent: AgentMeta = sourceAgents[agentId] ?? { type: 'sub' };
             const sliced = sliceSettledAgentRecords(rawRecords);
@@ -1729,11 +1810,12 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
                 wasOpen: sliced.wasOpen,
               },
               settleTime: settled.settleTime,
+              settledRecords: settled.records,
             });
           }
         }
 
-        for (const { descendant, settleTime } of pendingDescendants) {
+        for (const { descendant, settleTime, settledRecords } of pendingDescendants) {
           const outcome = agentOutcomes.get(descendant.agentId);
           const normalized = normalizePromotedDescendantMeta(descendant, {
             sourceRootAgentId: MAIN_AGENT_ID,
@@ -1744,25 +1826,34 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
               : undefined,
           });
           await targetMeta.registerAgent(descendant.agentId, normalized);
+          coldDescendantRecords.push(settledRecords);
+          coldDescendantMetas.push(normalized);
         }
       }
 
-      for (const agentId of retainedAgentIds) {
-        const agentDir = join(targetSessionDir, 'agents', agentId);
-        const tasks = await this.readPromotedTaskDocuments(agentDir, agentId);
-        const quiet = new Map([...tasks].map(([taskId, task]) => [taskId, {
-          ...task,
-          info: normalizePromotedTaskDocument(task.info, MAIN_AGENT_ID, Date.now())!,
-        }]));
-        await this.copyPromotedTaskOutputs(agentDir, agentDir, quiet);
-      }
+      await runWithConcurrency(
+        retainedAgentIds,
+        AGENT_IO_CONCURRENCY,
+        async (agentId) => {
+          const agentDir = join(targetSessionDir!, 'agents', agentId);
+          const tasks = await this.readPromotedTaskDocuments(agentDir, agentId);
+          if (tasks.size === 0) return;
+          const quiet = new Map([...tasks].map(([taskId, task]) => [taskId, {
+            ...task,
+            info: normalizePromotedTaskDocument(task.info, MAIN_AGENT_ID, Date.now())!,
+          }]));
+          await this.copyPromotedTaskOutputs(agentDir, agentDir, quiet);
+        },
+        opts.signal,
+      );
 
       const title = opts.title ?? `Fork: ${sourceMeta?.title || sourceId}`;
 
-      for (const agentId of retainedAgentIds) {
-        const sourceAgent = sourceAgents[agentId] ?? { type: 'main' as const };
+      opts.signal?.throwIfAborted();
+      if (retainedAgentIds.includes(MAIN_AGENT_ID)) {
+        const sourceAgent = sourceAgents[MAIN_AGENT_ID] ?? { type: 'main' as const };
         await target.accessor.get(IAgentLifecycleService).create({
-          agentId,
+          agentId: MAIN_AGENT_ID,
           copiedIdentity: true,
           forkedFrom: sourceAgent.forkedFrom,
           labels: labelsFromAgentMeta(sourceAgent),
@@ -1791,7 +1882,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
             estimateText: (text) => tokenCounting.estimateText(text),
             summarize: opts.seed === 'compact'
               ? async (settled, compactCount) => {
-                  const signal = new AbortController().signal;
+                  const signal = opts.signal ?? new AbortController().signal;
                   const canTrySourceHot =
                     opts.turnIndex === undefined &&
                     !anyActiveTurn &&
@@ -1874,7 +1965,9 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
         if (Object.keys(forkedCustom).length === 0) forkedCustom = undefined;
       }
       const resolvedGroupId = opts.groupId;
-      const totalVisibleTurns = opts.turnIndex === undefined ? countVisibleUserTurns(mainSourceRecords) : undefined;
+      const totalVisibleTurns = opts.turnIndex === undefined
+        ? countVisibleUserTurns(settledMainRecords ?? mainSourceRecords)
+        : undefined;
       const resolvedTurnIndex =
         opts.turnIndex !== undefined
           ? opts.turnIndex
@@ -1899,7 +1992,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
         updatedAt: toEpochMs(sourceMeta?.updatedAt) || Date.now(),
         lastPrompt: turnSlice === undefined ? sourceMeta?.lastPrompt : turnSlice.lastPrompt,
         lastTurnReason: anyActiveTurn ? settledMainLastTurnReason : sourceMeta?.lastTurnReason,
-        usage: aggregateSessionUsage(target),
+        usage: aggregateSessionUsage(target, coldDescendantRecords, coldDescendantMetas),
         custom: {
           ...forkedCustom,
           [FORKED_FROM_KEY]: forkedFrom,
@@ -1907,6 +2000,8 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
         },
       }, { allowReservedGroupWrite: resolvedGroupId !== undefined });
 
+      opts.signal?.throwIfAborted();
+      await this.clearSessionStaging(targetScope);
       await this.appendSessionIndexEntry(targetId, this.workspaceContext.cwd);
       this._onDidForkSession.fire({
         sourceSessionId: sourceId,
@@ -1939,6 +2034,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
       title,
       metadata,
       groupId: opts.groupId,
+      signal: opts.signal,
     });
   }
 
@@ -1952,6 +2048,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
 
   /** Source half of a subagent promotion: validates the subagent and reads its settled journal without touching the source. */
   async readPromotionSource(opts: PromoteAgentOptions): Promise<PromotionSource> {
+    opts.signal?.throwIfAborted();
     const sourceId = opts.sourceSessionId;
     if (opts.agentId === MAIN_AGENT_ID) {
       throw new Error2(ErrorCodes.REQUEST_INVALID, 'The main agent is already a thread; fork the session instead.');
@@ -1990,23 +2087,28 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
       throw new Error2(ErrorCodes.REQUEST_INVALID, `Agent "${opts.agentId}" is owned by an external delegation and cannot become a thread.`);
     }
     const sourceContext = sourceHandle?.accessor.get(ISessionContext);
+    opts.signal?.throwIfAborted();
     const settled = sliceSettledAgentRecords(await this.readSourceWireRecords(sourceHandle, sourceId, opts.agentId, false));
     const descendantNodes = collectPromotedDescendantIds(sourceMeta?.agents, opts.agentId);
-    const descendants: PromotedDescendantSource[] = [];
-    for (const node of descendantNodes) {
-      const hydratedDescendantMeta = (await hydratePromotionAgent(node.agentId, node.agentMeta)) ?? node.agentMeta;
-      const descendantSettled = sliceSettledAgentRecords(
-        await this.readSourceWireRecords(sourceHandle, sourceId, node.agentId, false),
-      );
-      descendants.push({
-        agentId: node.agentId,
-        parentAgentId: node.parentAgentId,
-        agentMeta: hydratedDescendantMeta,
-        records: descendantSettled.records,
-        lastTurnReason: descendantSettled.lastTurnReason,
-        wasOpen: descendantSettled.wasOpen,
-      });
-    }
+    const descendants = await runWithConcurrency(
+      descendantNodes,
+      AGENT_IO_CONCURRENCY,
+      async (node): Promise<PromotedDescendantSource> => {
+        const hydratedDescendantMeta = (await hydratePromotionAgent(node.agentId, node.agentMeta)) ?? node.agentMeta;
+        const descendantSettled = sliceSettledAgentRecords(
+          await this.readSourceWireRecords(sourceHandle, sourceId, node.agentId, false),
+        );
+        return {
+          agentId: node.agentId,
+          parentAgentId: node.parentAgentId,
+          agentMeta: hydratedDescendantMeta,
+          records: descendantSettled.records,
+          lastTurnReason: descendantSettled.lastTurnReason,
+          wasOpen: descendantSettled.wasOpen,
+        };
+      },
+      opts.signal,
+    );
     const sessionCwd = sourceContext?.cwd ?? indexSummary?.cwd ?? sourceMeta?.cwd ?? this.workspaceContext.cwd;
     const sourceSessionDir = sourceContext?.sessionDir ?? sessionDirOf(this.bootstrap.homeDir, this.handlerScope, sourceId);
     const ephemeralSessionDir = join(
@@ -2045,6 +2147,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
    * media, then binds a main agent with no delegator while registering settled descendant subagents.
    */
   async materializePromotion(source: PromotionSource, opts: PromoteAgentOptions): Promise<ISessionScopeHandle> {
+    opts.signal?.throwIfAborted();
     const generatedTargetId = opts.newSessionId === undefined;
     const targetId = opts.newSessionId ?? createSessionId();
     if (!generatedTargetId && this.sessions.has(targetId)) {
@@ -2061,6 +2164,8 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
     const targetSessionDir = sessionDirOf(this.bootstrap.homeDir, this.handlerScope, targetId);
     let target: ISessionScopeHandle | undefined;
     try {
+      opts.signal?.throwIfAborted();
+      await this.markSessionStaging(targetScope, opts.signal);
       const descendants = source.descendants ?? [];
       const descendantIdSet = new Set(descendants.map((item) => item.agentId));
       const sourceAgentDir = join(source.sourceSessionDir, 'agents', source.agentId);
@@ -2072,7 +2177,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
         join(targetSessionDir, 'agents', item.agentId),
       ] as const);
 
-      await this.copyPromotedAgentDirs(sourceAgentDir, targetAgentDir, MAIN_AGENT_ID);
+      await this.copyPromotedAgentDirs(sourceAgentDir, targetAgentDir, MAIN_AGENT_ID, opts.signal);
       const settledMain = settlePromotedWireRecords(filterPromotedRecords(source.records), {
         sourceRootAgentId: source.agentId,
         targetAgentId: MAIN_AGENT_ID,
@@ -2089,90 +2194,105 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
         targetMediaDir,
         { extraPathMappings: descendantPathMappings },
       );
+      const allFileIds = new Set<string>(retargetedMain.fileIds);
+      const foreignBlobJobs: { readonly targetAgentId: string; readonly agentId: string; readonly hash: string }[] =
+        retargetedMain.foreignBlobs.map((blob) => ({ targetAgentId: MAIN_AGENT_ID, agentId: blob.agentId, hash: blob.hash }));
+
+      const preparedDescendants = await runWithConcurrency(
+        descendants,
+        AGENT_IO_CONCURRENCY,
+        async (descendant) => {
+          const sourceDescDir = join(source.sourceSessionDir, 'agents', descendant.agentId);
+          const sourceDescHome = descendant.agentMeta.homedir ?? sourceDescDir;
+          const targetDescDir = join(targetSessionDir, 'agents', descendant.agentId);
+          await this.copyPromotedAgentDirs(sourceDescDir, targetDescDir, descendant.agentId, opts.signal);
+          const fallbackTime = Math.max(
+            settledMain.settleTime,
+            descendant.agentMeta.createdAt ?? 0,
+            descendant.agentMeta.completedAt ?? 0,
+          );
+          const settledDesc = settlePromotedWireRecords(filterPromotedDescendantRecords(descendant.records), {
+            sourceRootAgentId: source.agentId,
+            targetAgentId: descendant.agentId,
+            isDescendant: true,
+            fallbackTime,
+            taskDocuments: await this.readPromotedTaskDocuments(sourceDescDir, descendant.agentId, descendantIdSet),
+          });
+          await this.copyPromotedTaskOutputs(sourceDescDir, targetDescDir, settledDesc.tasks);
+          const extraPathMappings: (readonly [string, string])[] = [
+            [sourceMainHome, targetAgentDir],
+            ...descendantPathMappings.filter(([from]) => from !== sourceDescHome),
+          ];
+          const retargetedDesc = retargetPromotedRecords(
+            settledDesc.records,
+            source.agentId,
+            sourceDescHome,
+            targetDescDir,
+            source.sourceMediaDirs,
+            targetMediaDir,
+            {
+              targetOwnerAgentId: descendant.agentId,
+              preservedAgentIds: descendantIdSet,
+              extraPathMappings,
+            },
+          );
+          return { descendant, settledDesc, retargetedDesc, targetDescDir };
+        },
+        opts.signal,
+      );
+
+      for (const { descendant, settledDesc, retargetedDesc } of preparedDescendants) {
+        for (const [agentId, outcome] of settledDesc.agentOutcomes) {
+          if ((agentOutcomes.get(agentId)?.completedAt ?? 0) <= outcome.completedAt) agentOutcomes.set(agentId, outcome);
+        }
+        for (const fileId of retargetedDesc.fileIds) allFileIds.add(fileId);
+        for (const blob of retargetedDesc.foreignBlobs) {
+          foreignBlobJobs.push({ targetAgentId: descendant.agentId, agentId: blob.agentId, hash: blob.hash });
+        }
+      }
+
       await this.copyPromotedForeignBlobs(
         source.sourceSessionId,
         source.sourceSessionScope,
         targetScope,
-        MAIN_AGENT_ID,
-        retargetedMain.foreignBlobs,
+        foreignBlobJobs,
+        opts.signal,
       );
-      const allFileIds = new Set<string>(retargetedMain.fileIds);
-      await this.copyAgentWire({
-        sourceHandle: undefined,
-        sourceSessionId: source.sourceSessionId,
-        agentId: MAIN_AGENT_ID,
-        targetSessionId: targetId,
-        records: [...retargetedMain.records],
-      });
 
-      const normalizedDescendants: { readonly agentId: string; readonly meta: AgentMeta; readonly records: readonly WireRecord[] }[] = [];
-      for (const descendant of descendants) {
-        const sourceDescDir = join(source.sourceSessionDir, 'agents', descendant.agentId);
-        const sourceDescHome = descendant.agentMeta.homedir ?? sourceDescDir;
-        const targetDescDir = join(targetSessionDir, 'agents', descendant.agentId);
-        await this.copyPromotedAgentDirs(sourceDescDir, targetDescDir, descendant.agentId);
-        const fallbackTime = Math.max(
-          settledMain.settleTime,
-          descendant.agentMeta.createdAt ?? 0,
-          descendant.agentMeta.completedAt ?? 0,
-        );
-        const settledDesc = settlePromotedWireRecords(filterPromotedDescendantRecords(descendant.records), {
+      const normalizedDescendants = preparedDescendants.map(({ descendant, settledDesc, retargetedDesc, targetDescDir }) => ({
+        agentId: descendant.agentId,
+        meta: normalizePromotedDescendantMeta(descendant, {
           sourceRootAgentId: source.agentId,
-          targetAgentId: descendant.agentId,
-          isDescendant: true,
-          fallbackTime,
-          taskDocuments: await this.readPromotedTaskDocuments(sourceDescDir, descendant.agentId, descendantIdSet),
-        });
-        await this.copyPromotedTaskOutputs(sourceDescDir, targetDescDir, settledDesc.tasks);
-        for (const [agentId, outcome] of settledDesc.agentOutcomes) {
-          if ((agentOutcomes.get(agentId)?.completedAt ?? 0) <= outcome.completedAt) agentOutcomes.set(agentId, outcome);
-        }
-        const extraPathMappings: (readonly [string, string])[] = [
-          [sourceMainHome, targetAgentDir],
-          ...descendantPathMappings.filter(([from]) => from !== sourceDescHome),
-        ];
-        const retargetedDesc = retargetPromotedRecords(
-          settledDesc.records,
-          source.agentId,
-          sourceDescHome,
-          targetDescDir,
-          source.sourceMediaDirs,
-          targetMediaDir,
-          {
-            targetOwnerAgentId: descendant.agentId,
-            preservedAgentIds: descendantIdSet,
-            extraPathMappings,
-          },
-        );
-        await this.copyPromotedForeignBlobs(
-          source.sourceSessionId,
-          source.sourceSessionScope,
-          targetScope,
-          descendant.agentId,
-          retargetedDesc.foreignBlobs,
-        );
-        for (const fileId of retargetedDesc.fileIds) allFileIds.add(fileId);
-        await this.copyAgentWire({
-          sourceHandle: undefined,
-          sourceSessionId: source.sourceSessionId,
-          agentId: descendant.agentId,
-          targetSessionId: targetId,
-          records: [...retargetedDesc.records],
-        });
-        normalizedDescendants.push({
-          agentId: descendant.agentId,
-          meta: normalizePromotedDescendantMeta(descendant, {
-            sourceRootAgentId: source.agentId,
-            targetAgentHome: targetDescDir,
-            settleTime: settledDesc.settleTime,
-            outcome: agentOutcomes.get(descendant.agentId)?.taskId === descendant.agentMeta.taskId || descendant.agentMeta.taskId === undefined
-              ? agentOutcomes.get(descendant.agentId) : undefined,
-          }),
-          records: retargetedDesc.records,
-        });
-      }
+          targetAgentHome: targetDescDir,
+          settleTime: settledDesc.settleTime,
+          outcome: agentOutcomes.get(descendant.agentId)?.taskId === descendant.agentMeta.taskId || descendant.agentMeta.taskId === undefined
+            ? agentOutcomes.get(descendant.agentId) : undefined,
+        }),
+        records: retargetedDesc.records,
+      }));
 
-      await this.copyPromotedMedia(source.sourceSessionScope, targetScope, allFileIds);
+      await this.copyPromotedMedia(source.sourceSessionScope, targetScope, allFileIds, opts.signal);
+      opts.signal?.throwIfAborted();
+
+      const wireCopies: { readonly agentId: string; readonly records: readonly WireRecord[] }[] = [
+        { agentId: MAIN_AGENT_ID, records: retargetedMain.records },
+        ...normalizedDescendants.map((item) => ({ agentId: item.agentId, records: item.records })),
+      ];
+      await runWithConcurrency(
+        wireCopies,
+        AGENT_IO_CONCURRENCY,
+        async (item) => {
+          await this.copyAgentWire({
+            sourceHandle: undefined,
+            sourceSessionId: source.sourceSessionId,
+            agentId: item.agentId,
+            targetSessionId: targetId,
+            records: [...item.records],
+          });
+        },
+        opts.signal,
+      );
+      opts.signal?.throwIfAborted();
 
       target = await this.materializeSession({
         sessionId: targetId,
@@ -2180,21 +2300,37 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
         private: opts.private ?? source.private,
         additionalDirs: source.additionalDirs,
       });
+
       const catalog = target.accessor.get(ISessionAgentProfileCatalog);
       await catalog.ready;
+      const personaSnapshot = opts.profile === undefined
+        ? await this.resolvePromotedPersona(source.agentMeta.personaId)
+        : undefined;
       const sourceProfileName = subagentProfileName(source.agentMeta) ??
-        (source.records.findLast((record) => record.type === 'profile.bind')?.['profileName'] as string | undefined);
+        (source.records.findLast((record) => record.type === 'profile.bind')?.['profileName'] as string | undefined) ??
+        personaSnapshot?.definition.profile;
       const profile = this.resolvePromotedProfile(catalog, opts.profile, sourceProfileName);
-      const sameExecutor = (source.agentMeta.executor ?? 'native') === (profile.executor ?? 'native');
+      const targetExecutor = profile.executor ?? 'native';
+      const sameExecutor = (source.agentMeta.executor ?? 'native') === targetExecutor;
       const carriedModel = sameExecutor ? source.agentMeta.model : undefined;
-      const model = opts.model ?? (carriedModel !== undefined && this.models.resolveId(carriedModel) !== undefined ? carriedModel : undefined);
+      const model = opts.model ?? (
+        carriedModel !== undefined && (targetExecutor !== 'native' || this.models.resolveId(carriedModel) !== undefined)
+          ? carriedModel
+          : undefined
+      );
       const thinking = opts.thinking ?? (sameExecutor ? source.agentMeta.thinkingEffort : undefined);
       const main = await target.accessor.get(IAgentLifecycleService).create({
         agentId: MAIN_AGENT_ID,
         copiedIdentity: true,
-        binding: { profile: profile.name, model, thinking, strictThinking: opts.thinking !== undefined },
+        binding: {
+          profile: profile.name,
+          ...(personaSnapshot === undefined ? {} : { persona: personaSnapshot.definition.id, personaSnapshot }),
+          model,
+          thinking,
+          strictThinking: opts.thinking !== undefined,
+        },
       });
-      if (sameExecutor && (profile.executor ?? 'native') !== 'native') {
+      if (sameExecutor && targetExecutor !== 'native') {
         const continuation = promotedExecutorSession(retargetedMain.records, source.agentMeta, main.accessor.get(IAgentProfileService).data());
         if (continuation !== undefined) await main.accessor.get(IEventDispatcher).dispatch(continuation);
       }
@@ -2232,6 +2368,8 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
           ...(resolvedGroupId !== undefined ? { [SESSION_GROUP_ID_KEY]: resolvedGroupId } : {}),
         },
       }, { allowReservedGroupWrite: resolvedGroupId !== undefined });
+      opts.signal?.throwIfAborted();
+      await this.clearSessionStaging(targetScope);
       await this.appendSessionIndexEntry(targetId, source.workDir);
       await this.announceCreated({ sessionId: targetId, handle: target, source: 'fork' });
       return target;
@@ -2266,23 +2404,72 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
     throw new Error2(ErrorCodes.PROFILE_UNKNOWN, 'No enabled main-agent profile is available for the promoted thread.');
   }
 
-  private async copyPromotedMedia(sourceScope: string, targetScope: string, fileIds: ReadonlySet<string>): Promise<void> {
-    if (fileIds.size === 0) return;
-    const sourceMedia = `${sourceScope}/${SESSION_MEDIA_DIR}`;
-    const targetMedia = `${targetScope}/${SESSION_MEDIA_DIR}`;
-    for (const fileId of fileIds) {
-      if (!isFileId(fileId)) continue;
-      const keys = (await this.storage.list(sourceMedia, fileId)).filter((key) =>
-        (key === fileId || key.startsWith(`${fileId}.`)) && !key.includes('.tmp.'));
-      for (const key of [...keys, `meta/${fileId}.json`]) {
-        const data = await this.storage.read(sourceMedia, key);
-        if (data !== undefined) await this.storage.write(targetMedia, key, data, { atomic: true });
-      }
+  private async resolvePromotedPersona(personaId: string | undefined): Promise<PersonaSnapshot | undefined> {
+    if (personaId === undefined || typeof this.instantiation.invokeFunction !== 'function') return undefined;
+    let store: IPersonaStore | undefined;
+    try {
+      store = this.instantiation.invokeFunction((accessor) => accessor.get(IPersonaStore));
+    } catch {
+      return undefined;
+    }
+    return store.get(personaId);
+  }
+
+  private async markSessionStaging(targetScope: string, signal?: AbortSignal): Promise<void> {
+    if (typeof this.storage.write !== 'function') return;
+    await this.storage.write(targetScope, SESSION_STAGING_MARKER_KEY, STAGING_MARKER_BYTES, { atomic: false, signal });
+  }
+
+  private async clearSessionStaging(targetScope: string): Promise<void> {
+    if (typeof this.storage.delete !== 'function') return;
+    try {
+      await this.storage.delete(targetScope, SESSION_STAGING_MARKER_KEY);
+    } catch (error) {
+      if (isStorageError(error, StorageErrors.codes.STORAGE_NOT_FOUND) || isMissingFileError(error)) return;
+      throw error;
     }
   }
 
-  private async copyPromotedAgentDirs(sourceAgentDir: string, targetAgentDir: string, targetAgentId: string): Promise<void> {
+  private async copyPromotedMedia(
+    sourceScope: string,
+    targetScope: string,
+    fileIds: ReadonlySet<string>,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (fileIds.size === 0) return;
+    const sourceMedia = `${sourceScope}/${SESSION_MEDIA_DIR}`;
+    const targetMedia = `${targetScope}/${SESSION_MEDIA_DIR}`;
+    const validIds = [...fileIds].filter((fileId) => isFileId(fileId));
+    const keyBatches = await runWithConcurrency(
+      validIds,
+      COPY_CONCURRENCY,
+      async (fileId) => {
+        const keys = (await this.storage.list(sourceMedia, fileId)).filter((key) =>
+          (key === fileId || key.startsWith(`${fileId}.`)) && !key.includes('.tmp.'));
+        return [...keys, `meta/${fileId}.json`];
+      },
+      signal,
+    );
+    const allKeys = [...new Set(keyBatches.flat())];
+    await runWithConcurrency(
+      allKeys,
+      COPY_CONCURRENCY,
+      async (key) => {
+        const data = await this.storage.read(sourceMedia, key);
+        if (data !== undefined) await this.storage.write(targetMedia, key, data, { atomic: false, signal });
+      },
+      signal,
+    );
+  }
+
+  private async copyPromotedAgentDirs(
+    sourceAgentDir: string,
+    targetAgentDir: string,
+    targetAgentId: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
     for (const name of ['blobs', 'tool-results']) {
+      signal?.throwIfAborted();
       let children: readonly HostDirEntry[];
       try {
         children = await this.hostFs.readdir(join(sourceAgentDir, name));
@@ -2296,6 +2483,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
         join(targetAgentDir, name),
         children,
         `agents/${targetAgentId}/${name}`,
+        signal,
       );
     }
   }
@@ -2304,20 +2492,30 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
     sourceSessionId: string,
     sourceSessionScope: string,
     targetScope: string,
-    targetAgentId: string,
-    foreignBlobs: readonly { readonly agentId: string; readonly hash: string }[],
+    foreignBlobs: readonly { readonly targetAgentId: string; readonly agentId: string; readonly hash: string }[],
+    signal?: AbortSignal,
   ): Promise<void> {
-    for (const blob of foreignBlobs) {
-      const data = await this.storage.read(`${sourceSessionScope}/agents/${blob.agentId}/blobs`, blob.hash);
-      if (data === undefined) {
-        throw new Error2(
-          ErrorCodes.FS_PATH_NOT_FOUND,
-          `Shared blob "${blob.hash}" from agent "${blob.agentId}" is missing; the source thread was not changed.`,
-          { details: { sessionId: sourceSessionId, agentId: blob.agentId, hash: blob.hash } },
-        );
-      }
-      await this.storage.write(`${targetScope}/agents/${targetAgentId}/blobs`, blob.hash, data, { atomic: true });
-    }
+    if (foreignBlobs.length === 0) return;
+    const writtenKeys = new Set<string>();
+    await runWithConcurrency(
+      foreignBlobs,
+      COPY_CONCURRENCY,
+      async (blob) => {
+        const data = await this.storage.read(`${sourceSessionScope}/agents/${blob.agentId}/blobs`, blob.hash);
+        if (data === undefined) {
+          throw new Error2(
+            ErrorCodes.FS_PATH_NOT_FOUND,
+            `Shared blob "${blob.hash}" from agent "${blob.agentId}" is missing; the source thread was not changed.`,
+            { details: { sessionId: sourceSessionId, agentId: blob.agentId, hash: blob.hash } },
+          );
+        }
+        const writeKey = `${blob.targetAgentId}\0${blob.hash}`;
+        if (writtenKeys.has(writeKey)) return;
+        writtenKeys.add(writeKey);
+        await this.storage.write(`${targetScope}/agents/${blob.targetAgentId}/blobs`, blob.hash, data, { atomic: false, signal });
+      },
+      signal,
+    );
   }
 
   private async readPromotedTaskDocuments(
@@ -2508,7 +2706,8 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
     await Promise.all(removals);
   }
 
-  private async copySessionFiles(sourceDir: string, targetDir: string): Promise<void> {
+  private async copySessionFiles(sourceDir: string, targetDir: string, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
     let entries: readonly HostDirEntry[];
     try {
       entries = await this.hostFs.readdir(sourceDir);
@@ -2516,7 +2715,7 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
       if (isMissingFileError(error)) return;
       throw error;
     }
-    await this.copySessionDirEntries(sourceDir, targetDir, entries, '');
+    await this.copySessionDirEntries(sourceDir, targetDir, entries, '', signal);
   }
 
   private async copySessionDirEntries(
@@ -2524,49 +2723,79 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
     targetDir: string,
     entries: readonly HostDirEntry[],
     relBase: string,
+    signal?: AbortSignal,
   ): Promise<void> {
-    for (const entry of entries) {
-      const rel = relBase === '' ? entry.name : `${relBase}/${entry.name}`;
-      if (
-        rel === 'state.json' ||
-        rel === 'logs' ||
-        rel === 'external-delegation' ||
-        rel === 'upcoming-goals.json' ||
-        rel === 'execution-control.json' ||
-        entry.name === 'prompt-ingress' ||
-        entry.name === 'replay-checkpoints' ||
-        entry.name === 'autonomous-receipts-v1' ||
-        (/^agents\/[^/]+$/.test(relBase) && entry.name === 'cron') ||
-        entry.name === AGENT_WIRE_RECORD_KEY ||
-        entry.name === WIRE_TRANSCRIPT_RECEIPT_KEY
-      ) {
-        continue;
-      }
-      if (entry.isSymbolicLink === true) continue;
-      if (/^agents\/[^/]+$/.test(relBase)) {
-        const coldLock = `${AGENT_WIRE_RECORD_KEY}.cold.lock`;
-        if (entry.isDirectory && entry.name === `${AGENT_WIRE_RECORD_KEY}.readers`) continue;
-        if (entry.isFile && (entry.name === coldLock || entry.name.startsWith(`${coldLock}.tmp-`) ||
-          entry.name.startsWith(`${coldLock}.watch-`) || entry.name.startsWith(`${coldLock}.bid-`))) continue;
-      }
-      const sourcePath = join(sourceDir, entry.name);
-      const targetPath = join(targetDir, entry.name);
-      if (entry.isDirectory) {
-        let children: readonly HostDirEntry[];
-        try {
-          children = await this.hostFs.readdir(sourcePath);
-        } catch (error) {
-          if (isMissingFileError(error)) continue;
-          throw error;
+    const targetDirs = new Set<string>();
+    const files: { readonly sourcePath: string; readonly targetPath: string }[] = [];
+    const stack: {
+      readonly src: string;
+      readonly dst: string;
+      readonly rel: string;
+      readonly entries: readonly HostDirEntry[];
+    }[] = [{ src: sourceDir, dst: targetDir, rel: relBase, entries }];
+    while (stack.length > 0) {
+      signal?.throwIfAborted();
+      const current = stack.pop()!;
+      for (const entry of current.entries) {
+        const rel = current.rel === '' ? entry.name : `${current.rel}/${entry.name}`;
+        if (
+          rel === 'state.json' ||
+          rel === SESSION_STAGING_MARKER_KEY ||
+          rel === 'logs' ||
+          rel === 'external-delegation' ||
+          rel === 'upcoming-goals.json' ||
+          rel === 'execution-control.json' ||
+          entry.name === 'prompt-ingress' ||
+          entry.name === 'replay-checkpoints' ||
+          entry.name === 'autonomous-receipts-v1' ||
+          (/^agents\/[^/]+$/.test(current.rel) && entry.name === 'cron') ||
+          entry.name === AGENT_WIRE_RECORD_KEY ||
+          entry.name === WIRE_TRANSCRIPT_RECEIPT_KEY
+        ) {
+          continue;
         }
-        await this.hostFs.mkdir(targetPath, { recursive: true });
-        await this.copySessionDirEntries(sourcePath, targetPath, children, rel);
-      } else if (entry.isFile) {
-        const data = await this.hostFs.readBytes(sourcePath);
-        await this.hostFs.mkdir(targetDir, { recursive: true });
-        await this.hostFs.writeBytes(targetPath, data);
+        if (entry.isSymbolicLink === true) continue;
+        if (/^agents\/[^/]+$/.test(current.rel)) {
+          const coldLock = `${AGENT_WIRE_RECORD_KEY}.cold.lock`;
+          if (entry.isDirectory && entry.name === `${AGENT_WIRE_RECORD_KEY}.readers`) continue;
+          if (entry.isFile && (entry.name === coldLock || entry.name.startsWith(`${coldLock}.tmp-`) ||
+            entry.name.startsWith(`${coldLock}.watch-`) || entry.name.startsWith(`${coldLock}.bid-`))) continue;
+        }
+        const sourcePath = join(current.src, entry.name);
+        const targetPath = join(current.dst, entry.name);
+        if (entry.isDirectory) {
+          let children: readonly HostDirEntry[];
+          try {
+            children = await this.hostFs.readdir(sourcePath);
+          } catch (error) {
+            if (isMissingFileError(error)) continue;
+            throw error;
+          }
+          targetDirs.add(targetPath);
+          stack.push({ src: sourcePath, dst: targetPath, rel, entries: children });
+        } else if (entry.isFile) {
+          targetDirs.add(current.dst);
+          files.push({ sourcePath, targetPath });
+        }
       }
     }
+    for (const dir of targetDirs) {
+      signal?.throwIfAborted();
+      await this.hostFs.mkdir(dir, { recursive: true });
+    }
+    await runWithConcurrency(
+      files,
+      COPY_CONCURRENCY,
+      async ({ sourcePath, targetPath }) => {
+        if (typeof this.hostFs.copyFile === 'function') {
+          await this.hostFs.copyFile(sourcePath, targetPath);
+          return;
+        }
+        const data = await this.hostFs.readBytes(sourcePath);
+        await this.hostFs.writeBytes(targetPath, data);
+      },
+      signal,
+    );
   }
 
   private async readOrRecoverSessionMeta(sessionId: string, fallbackCwd?: string): Promise<SessionMeta | undefined> {

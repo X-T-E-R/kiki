@@ -32,6 +32,8 @@ export interface IHostFileSystem {
   appendText(path: string, data: string): Promise<void>;
   readBytes(path: string, n?: number, offset?: number): Promise<Uint8Array>;
   writeBytes(path: string, data: Uint8Array): Promise<void>;
+  /** Copy a file directly without buffering its full contents in memory when supported by the host filesystem. */
+  copyFile?(src: string, dest: string): Promise<void>;
   readLines(
     path: string,
     options?: { encoding?: BufferEncoding; errors?: TextDecodeErrors; signal?: AbortSignal },
