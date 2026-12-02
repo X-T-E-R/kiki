@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { API_CODES, ApiError } from '@kiki/session-core/transport';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -107,5 +108,58 @@ describe('error toast chrome and deduplication', () => {
     expect(card.querySelectorAll('[data-icon="cross"]')).toHaveLength(0);
     expect(card.querySelectorAll('[data-icon="warning"]')).toHaveLength(1);
     expect(card.querySelectorAll('[data-icon="close"]')).toHaveLength(1);
+  });
+});
+
+describe('timeout toast details', () => {
+  it.each([
+    ['/prompts', '/prompts'],
+    ['/messages/private-message:edit', '/messages/:id:edit'],
+  ])('shows only allowlisted request fields for %s after expanding details', (suffix, routeSuffix) => {
+    const requestId = '01ARZ3NDEKTSV4RRFFQ69G5FAV';
+    const localPath = 'C:/Users/example/private.txt';
+    const error = new ApiError({
+      code: 50001,
+      msg: `call timed out at ${localPath}`,
+      data: null,
+      source: 'transport',
+      reason: 'transport.timeout',
+      request_id: requestId,
+      details: {
+        method: 'POST',
+        path: `/api/sessions/${encodeURIComponent('session_example:' + localPath)}${suffix}?token=YOUR_API_KEY&host=example.test`,
+        phase: 'body',
+        elapsedMs: 250,
+        privateData: localPath,
+      },
+    });
+    render(false);
+    act(() => { pushToast({ tone: 'error', text: error.message, error, detail: error.stack, requestId }); });
+    const card = container.querySelector<HTMLElement>('[data-toast="error"]')!;
+    expect(card.textContent).toContain('Request timed out');
+    expect(card.textContent).not.toContain(requestId);
+    expect(card.querySelector('pre')).toBeNull();
+    const toggle = [...card.querySelectorAll('button')].find((button) => button.textContent === 'Details')!;
+    act(() => { toggle.click(); });
+    const detail = card.querySelector('pre')?.textContent;
+    expect(detail).toContain(`POST /api/sessions/:id${routeSuffix}`);
+    expect(detail).toContain('Response body');
+    expect(detail).toContain(requestId);
+    expect(detail).toContain('250 ms');
+    expect(card.innerHTML).not.toMatch(/session_example|YOUR_API_KEY|example\.test|private\.txt|private-message|token=/);
+  });
+
+  it.each([
+    undefined,
+    { method: 'YOUR_API_KEY', path: 'https://example.test/api/sessions/session_example/prompts', phase: 'unknown', request_id: 'session_example', elapsedMs: -3 },
+    { path: '/api/files/C:/Users/example/private.txt' },
+  ])('falls back to the generic timeout when no safe fields are available (%j)', (details) => {
+    const error = new ApiError({ code: API_CODES.TIMEOUT, msg: 'opaque error', data: null, details });
+    render(false);
+    act(() => { pushToast({ tone: 'error', text: error.message, error, detail: error.stack }); });
+    const card = container.querySelector<HTMLElement>('[data-toast="error"]')!;
+    expect(card.textContent).toContain('Request timed out');
+    expect(card.textContent).not.toContain('Details');
+    expect(card.textContent).not.toContain('opaque error');
   });
 });

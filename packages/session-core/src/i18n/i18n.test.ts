@@ -69,6 +69,22 @@ describe('translate', () => {
     expect(translate('zh', 'st.im.asr.connectionSetting', { setting: 'model_path' })).toBe('连接设置：model_path');
   });
 
+  it('defines timeout notification keys in both locales without relying on fallback', () => {
+    const keys = [
+      'common.requestTimedOut',
+      'toast.timeout.elapsed',
+      'toast.timeout.phase',
+      'toast.timeout.phase.body',
+      'toast.timeout.phase.headers',
+      'toast.timeout.request',
+      'toast.timeout.requestId',
+    ] as const;
+    for (const key of keys) {
+      expect(en[key]).toBeTruthy();
+      expect(zh[key]).toBeTruthy();
+    }
+  });
+
   it('interpolates {params} and leaves unknown placeholders intact', () => {
     expect(translate('en', 'sidebar.noMatches', { query: 'persimmon' })).toBe(
       'No matches for “persimmon”.',

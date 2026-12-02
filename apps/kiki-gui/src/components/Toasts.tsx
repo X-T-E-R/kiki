@@ -51,6 +51,17 @@ function ToastCard({
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
   const duration = toast.durationMs ?? TOAST_AUTO_DISMISS_MS;
+  const timeout = toast.timeout;
+  const text = timeout === undefined ? toast.text : t('common.requestTimedOut');
+  const request = [timeout?.method, timeout?.route].filter(Boolean).join(' ');
+  const phase = timeout?.phase;
+  const detail = timeout === undefined ? toast.detail : [
+    request === '' ? undefined : t('toast.timeout.request', { request }),
+    phase === undefined ? undefined : t('toast.timeout.phase', { phase: t(`toast.timeout.phase.${phase}`) }),
+    timeout.requestId === undefined ? undefined : t('toast.timeout.requestId', { id: timeout.requestId }),
+    timeout.elapsedMs === undefined ? undefined : t('toast.timeout.elapsed', { ms: timeout.elapsedMs }),
+  ].filter(Boolean).join('\n');
+
 
   const metaLine = [
     toast.code !== undefined ? `code ${toast.code}` : undefined,
@@ -60,9 +71,9 @@ function ToastCard({
     .join(' · ');
 
   const copyPayload = [
-    toast.text,
+    text,
     metaLine !== '' ? metaLine : undefined,
-    toast.detail !== undefined ? toast.detail : undefined,
+    detail,
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -88,7 +99,7 @@ function ToastCard({
           </span>
         ) : null}
         <div className="min-w-0 flex-1">
-          <Toast.Title className="text-[12px] leading-snug break-words">{toast.text}</Toast.Title>
+          <Toast.Title className="text-[12px] leading-snug break-words">{text}</Toast.Title>
           {metaLine !== '' ? (
             <p className="mt-0.5 font-mono text-[10px] opacity-75">{metaLine}</p>
           ) : null}
@@ -99,7 +110,7 @@ function ToastCard({
               type="button"
               onClick={handleCopy}
               className="inline-flex items-center gap-1 rounded-md bg-danger/10 px-2 py-0.5 text-[11px] font-normal text-danger transition-colors hover:bg-danger/15 focus-visible:outline-2 focus-visible:outline-selected-ink"
-              title={copyPayload}
+              title={timeout === undefined ? copyPayload : text}
             >
               {copied ? <Icon name="check" size={12} /> : null}
               {copied ? t('connect.desktopCopied') : t('contextMenu.copy')}
@@ -164,7 +175,7 @@ function ToastCard({
         <span aria-hidden data-toast-countdown className="toast-countdown absolute inset-x-0 bottom-0 h-[2px] origin-left bg-selected-ink/35"
           style={{ animationDuration: `${duration}ms`, animationPlayState: paused ? 'paused' : 'running' }} />
       ) : null}
-      {toast.detail !== undefined && toast.detail !== '' ? (
+      {detail !== undefined && detail !== '' ? (
         <div className="mt-1.5 pt-1 border-t border-hairline/50">
           <button
             type="button"
@@ -175,7 +186,7 @@ function ToastCard({
           </button>
           {expanded ? (
             <pre className="mt-1 max-h-32 overflow-y-auto whitespace-pre-wrap rounded bg-paper/60 p-1.5 font-mono text-[10px] text-ink-soft">
-              {toast.detail}
+              {detail}
             </pre>
           ) : null}
         </div>
