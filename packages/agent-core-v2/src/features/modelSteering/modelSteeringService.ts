@@ -170,6 +170,7 @@ export class AgentModelSteeringService extends Disposable implements IAgentModel
 
   private async reminder({
     isNewTurn,
+    isCompactionRearm,
     lastInjectedAt,
     lastDisclosure,
   }: ContextInjectionContext<ModelSteeringDisclosure>): Promise<ContextInjectionResult<ModelSteeringDisclosure> | undefined> {
@@ -217,11 +218,21 @@ export class AgentModelSteeringService extends Disposable implements IAgentModel
       const isFirstFire = lastInjectedAt === null;
       const isBindingChanged = lastDisclosure !== undefined && lastDisclosure.bindingKey !== bindingKey;
       const isProvenanceSwitch = lastDisclosure !== undefined && !lastDisclosure.sources.includes(source);
+      const isReceiptTurnSource =
+        source === 'task' ||
+        source === 'agent' ||
+        (source === 'thread' && setting !== undefined && setting.mode !== 'off');
+      const isNewReceiptTurn =
+        isReceiptTurnSource &&
+        isNewTurn &&
+        onTurn &&
+        isCompactionRearm !== true &&
+        inputSources.has(source);
 
       let shouldFire = false;
       if (intervalOnly) {
         shouldFire = hasIntervalTrigger;
-      } else if (isFirstFire || isBindingChanged || isProvenanceSwitch) {
+      } else if (isFirstFire || isBindingChanged || isProvenanceSwitch || isNewReceiptTurn) {
         shouldFire = hasTurnOrInputTrigger || (this.inStep && interval > 0);
       } else {
         const cooldown = interval > 0 ? interval : DEFAULT_SAME_SOURCE_STEER_STEPS;

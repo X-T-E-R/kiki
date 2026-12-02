@@ -13,6 +13,7 @@ import type { ContextMessage } from '#/agent/contextMemory/types';
 import { IAgentLoopService } from '#/agent/loop/loop';
 import { TurnStarted } from '#/agent/loop/turnEvents';
 import { IEventBus } from '#/app/event/eventBus';
+import { ContextSpliced } from '#/agent/contextMemory/contextEvents';
 import { ContinuationStepRequest } from '#/agent/loop/stepRequest';
 import { IAgentPromptService } from '#/agent/prompt/prompt';
 import { IAgentProfileService } from '#/agent/profile/profile';
@@ -757,5 +758,157 @@ describe('AgentModelSteeringService', () => {
     await runWillBeginStepHooks(loop, false);
     expect(steeringMessages(memory)).toHaveLength(3);
     expect(steeringMessages(memory).at(-1)!.content).toEqual([{ type: 'text', text: wrapSystemReminder('CLASSIFY THEN ACT') }]);
+  });
+
+  it('injects once per consecutive task/agent/configured-thread receipt turn with steering_interval_steps=0 without repeating intra-turn tool steps', async () => {
+    ctx = createTestAgent(homeDirServices(homeDir));
+    await bindModel(true, {
+      steeringIntervalSteps: 0,
+      steeringSources: {
+        task: { mode: 'custom', custom: { steering: { text: 'TASK RECEIPT CUE' }, steering_interval_steps: 0 } },
+        agent: { mode: 'custom', custom: { steering: { text: 'AGENT RECEIPT CUE' }, steering_interval_steps: 0 } },
+        thread: { mode: 'custom', custom: { steering: { text: 'THREAD RECEIPT CUE' }, steering_interval_steps: 0 } },
+      },
+    });
+    const memory = ctx.get(IAgentContextMemoryService);
+    const loop = ctx.get(IAgentLoopService);
+
+    memory.append({
+      role: 'user',
+      content: [{ type: 'text', text: 'First child receipt' }],
+      toolCalls: [],
+      origin: { kind: 'task', taskId: 'task-1', notificationId: 'n-1', status: 'completed' },
+    });
+    await runWillBeginStepHooks(loop, true);
+    expect(steeringMessages(memory)).toHaveLength(1);
+    expect(steeringMessages(memory)[0]!.content).toEqual([{ type: 'text', text: wrapSystemReminder('TASK RECEIPT CUE') }]);
+
+    appendCompletedSteps(memory, 2);
+    await runWillBeginStepHooks(loop, false);
+    expect(steeringMessages(memory)).toHaveLength(1);
+
+    memory.append({
+      role: 'user',
+      content: [{ type: 'text', text: 'Second child receipt' }],
+      toolCalls: [],
+      origin: { kind: 'task', taskId: 'task-2', notificationId: 'n-2', status: 'completed' },
+    });
+    await runWillBeginStepHooks(loop, true);
+    expect(steeringMessages(memory)).toHaveLength(2);
+    expect(steeringMessages(memory)[1]!.content).toEqual([{ type: 'text', text: wrapSystemReminder('TASK RECEIPT CUE') }]);
+
+    appendCompletedSteps(memory, 1);
+    await runWillBeginStepHooks(loop, false);
+    expect(steeringMessages(memory)).toHaveLength(2);
+
+    memory.append({
+      role: 'user',
+      content: [{ type: 'text', text: 'Agent message 1' }],
+      toolCalls: [],
+      origin: { kind: 'agent_message', messageId: 'm-1', senderAgentId: 'child-1', senderTaskName: 'c1' },
+    });
+    await runWillBeginStepHooks(loop, true);
+    expect(steeringMessages(memory)).toHaveLength(3);
+
+    appendCompletedSteps(memory, 1);
+    memory.append({
+      role: 'user',
+      content: [{ type: 'text', text: 'Agent message 2' }],
+      toolCalls: [],
+      origin: { kind: 'agent_message', messageId: 'm-2', senderAgentId: 'child-2', senderTaskName: 'c2' },
+    });
+    await runWillBeginStepHooks(loop, true);
+    expect(steeringMessages(memory)).toHaveLength(4);
+
+    appendCompletedSteps(memory, 1);
+    memory.append({
+      role: 'user',
+      content: [{ type: 'text', text: 'Peer thread 1' }],
+      toolCalls: [],
+      origin: { kind: 'peer_thread', source: { hostId: 'example-host', workspaceId: 'example-workspace', sessionId: 's-1' }, messageId: 'p-1', acceptedAt: 1 },
+    });
+    await runWillBeginStepHooks(loop, true);
+    expect(steeringMessages(memory)).toHaveLength(5);
+
+    appendCompletedSteps(memory, 1);
+    memory.append({
+      role: 'user',
+      content: [{ type: 'text', text: 'Peer thread 2' }],
+      toolCalls: [],
+      origin: { kind: 'peer_thread', source: { hostId: 'example-host', workspaceId: 'example-workspace', sessionId: 's-1' }, messageId: 'p-2', acceptedAt: 2 },
+    });
+    await runWillBeginStepHooks(loop, true);
+    expect(steeringMessages(memory)).toHaveLength(6);
+  });
+
+  it('keeps rapid user->user, cron_job/cron_missed patrols, and post-compaction recovery replay excluded from receipt-turn cooldown bypass', async () => {
+    ctx = createTestAgent(homeDirServices(homeDir));
+    await bindModel(true, {
+      steeringIntervalSteps: 0,
+      steeringSources: {
+        task: { mode: 'inherit' },
+        cron: { mode: 'custom', custom: { steering: { text: 'CRON CUE' }, steering_interval_steps: 0 } },
+      },
+    });
+    const memory = ctx.get(IAgentContextMemoryService);
+    const loop = ctx.get(IAgentLoopService);
+
+    memory.append({ role: 'user', content: [{ type: 'text', text: 'Human 1' }], toolCalls: [], origin: { kind: 'user' } });
+    await runWillBeginStepHooks(loop, true);
+    expect(steeringMessages(memory)).toHaveLength(1);
+    appendCompletedSteps(memory, 2);
+    memory.append({ role: 'user', content: [{ type: 'text', text: 'Human 2 rapid' }], toolCalls: [], origin: { kind: 'user' } });
+    await runWillBeginStepHooks(loop, true);
+    expect(steeringMessages(memory)).toHaveLength(1);
+
+    memory.append({
+      role: 'user',
+      content: [{ type: 'text', text: 'Cron patrol 1' }],
+      toolCalls: [],
+      origin: { kind: 'cron_job', jobId: 'patrol', cron: '*/5 * * * *', recurring: true, coalescedCount: 1, stale: false },
+    });
+    await runWillBeginStepHooks(loop, true);
+    expect(steeringMessages(memory)).toHaveLength(2);
+    appendCompletedSteps(memory, 2);
+    memory.append({
+      role: 'user',
+      content: [{ type: 'text', text: 'Cron missed patrol 2' }],
+      toolCalls: [],
+      origin: { kind: 'cron_missed', jobId: 'patrol', cron: '*/5 * * * *', missedCount: 1, latestScheduledAt: 2 },
+    });
+    await runWillBeginStepHooks(loop, true);
+    expect(steeringMessages(memory)).toHaveLength(2);
+
+    memory.append({
+      role: 'user',
+      content: [{ type: 'text', text: 'Task receipt 1' }],
+      toolCalls: [],
+      origin: { kind: 'task', taskId: 'task-c1', notificationId: 'nc-1', status: 'completed' },
+    });
+    await runWillBeginStepHooks(loop, true);
+    expect(steeringMessages(memory)).toHaveLength(3);
+
+    memory.append({
+      role: 'user',
+      content: [{ type: 'text', text: 'Same-turn task receipt 2' }],
+      toolCalls: [],
+      origin: { kind: 'task', taskId: 'task-c2', notificationId: 'nc-2', status: 'completed' },
+    });
+    await runWillBeginStepHooks(loop, false);
+    expect(steeringMessages(memory)).toHaveLength(3);
+
+    memory.append({
+      role: 'user',
+      content: [{ type: 'text', text: 'Retained task receipt before compaction replay' }],
+      toolCalls: [],
+      origin: { kind: 'task', taskId: 'task-c3', notificationId: 'nc-3', status: 'completed' },
+    });
+    ctx.get(IEventBus).publish(new ContextSpliced({
+      start: 0,
+      deleteCount: 1,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'Compaction summary' }], toolCalls: [], origin: { kind: 'compaction_summary' } }],
+    }));
+    await runWillBeginStepHooks(loop, false);
+    expect(steeringMessages(memory)).toHaveLength(3);
   });
 });
