@@ -2773,6 +2773,59 @@ describe('AgentRun tool execution contract', () => {
     completionGate.resolve({ summary: 'done later' });
   });
 
+  it.each([
+    { unavailable: IAgentPromptService, throwsMissing: false },
+    { unavailable: IEventBus, throwsMissing: true },
+    { unavailable: IWireService, throwsMissing: false },
+    { unavailable: undefined, throwsMissing: false },
+  ])('handles queued-resume watcher lookup for $unavailable', async ({ unavailable, throwsMissing }) => {
+    const completion = deferred<{ readonly summary: string }>();
+    const lifecycle = createAgentLifecycleStub({ runCompletion: () => completion.promise });
+    const context = createAgentToolContext(
+      lifecycle,
+      sessionService(ISessionMetadata, sessionMetadataStub({ 'agent-existing': subagentMeta() })),
+    );
+    const list = vi.fn(() => ({ pending: [] }));
+    const subscribe = vi.fn(noopDisposable);
+    const flush = vi.fn(async () => {});
+    const services = new Map<unknown, unknown>([
+      [IAgentPromptService, { list }], [IEventBus, { subscribe }], [IWireService, { flush }],
+    ]);
+    lifecycle.addHandle('agent-existing', 'explore', services);
+    const accessor = lifecycle.get('agent-existing')!.accessor;
+    const get = accessor.get.bind(accessor);
+    vi.spyOn(accessor, 'get').mockImplementation((id) => {
+      if (unavailable === undefined && id === IAgentPromptService) throw new Error('Child prompt initialization failed');
+      if (id !== unavailable) return get(id);
+      if (throwsMissing) throw new Error(`[invokeFunction] unknown service '${String(id)}'`);
+      return undefined as never;
+    });
+
+    try {
+      const result = await executeAgentTool(context, {
+        prompt: 'Continue', description: 'Continue work', resume: 'agent-existing', background: true,
+      });
+      const tasks = context.get(IAgentTaskService);
+      if (unavailable === undefined) {
+        expect(result).toMatchObject({ isError: true, output: expect.stringContaining('Child prompt initialization failed') });
+        expect(tasks.list(false)).toHaveLength(0);
+      } else {
+        expect(result.isError).toBeFalsy();
+        expect(result.output).toContain('agent_id: agent-existing');
+        expect(result.output).toContain('status: running');
+        if (typeof result.output !== 'string') throw new Error('Expected a text receipt');
+        const taskId = /^task_id: (.+)$/m.exec(result.output)?.[1];
+        expect(taskId).toBeTruthy();
+        expect(tasks.getTask(taskId!)).toMatchObject({ kind: 'agent', agentId: 'agent-existing', status: 'running' });
+      }
+      expect(list).not.toHaveBeenCalled();
+      expect(subscribe).not.toHaveBeenCalled();
+      expect(flush).not.toHaveBeenCalled();
+    } finally {
+      completion.resolve({ summary: 'done later' });
+    }
+  });
+
   it('stamps the requested name on the new subagent', async () => {
     const lifecycle = createAgentLifecycleStub({ createAgentIds: ['agent-child'] });
     const context = createAgentToolContext(lifecycle);
