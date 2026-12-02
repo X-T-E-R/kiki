@@ -1,6 +1,6 @@
 {
   "name": "@kiki/desktop",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "private": true,
   "description": "Kiki Electron 44 desktop shell with detached kiki-server daemon supervisor",
   "author": "Kiki Maintainers <maintainers@kiki.dev>",

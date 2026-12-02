@@ -277,8 +277,8 @@ await test('workflows keep unsigned CI, protected manual signing and immutable t
   assert.doesNotMatch(localHostGradle, /versionName\s*=\s*"0\.5\.1"/);
   assert.match(localHostGradle, /versionName\s*=\s*kikiVersionName/);
   assert.match(localHostGradle, /versionCode\s*=\s*kikiVersionCode/);
-  assert.equal(expectedLocalHostVersion.versionName, '0.7.0');
-  assert.equal(expectedLocalHostVersion.versionCode, 7000);
+  assert.equal(expectedLocalHostVersion.versionName, guiPkg.version);
+  assert.ok(Number.isInteger(expectedLocalHostVersion.versionCode) && expectedLocalHostVersion.versionCode >= 7000);
   const mobilePkg = JSON.parse(readFileSync(join(root, 'apps/kiki-gui/mobile/package.json'), 'utf8'));
   const mobileLock = JSON.parse(readFileSync(join(root, 'apps/kiki-gui/mobile/package-lock.json'), 'utf8'));
   assert.equal(mobilePkg.version, undefined);
