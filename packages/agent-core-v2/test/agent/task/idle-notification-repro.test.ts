@@ -2023,19 +2023,20 @@ describe('autonomous child receipt return', () => {
         new AbortController(),
       );
       const originalToInfo = throwingTask.toInfo.bind(throwingTask);
-      let toInfoCalls = 0;
+      let threwInFireTerminalEffects = false;
       throwingTask.toInfo = (base) => {
-        toInfoCalls += 1;
-        if (toInfoCalls === 3) {
+        if (!threwInFireTerminalEffects && base.receiptVerification === 'verified') {
+          threwInFireTerminalEffects = true;
           throw new Error('one-shot toInfo boom inside fireTerminalEffects');
         }
         return originalToInfo(base);
       };
-      tasks.registerTask(throwingTask, { detached: true });
+      const throwingId = tasks.registerTask(throwingTask, { detached: true });
       throwingDone.resolve({ result: 'boom' });
-      await vi.waitFor(() => expect(toInfoCalls).toBeGreaterThanOrEqual(3));
-      await new Promise((resolve) => setTimeout(resolve, 40));
-      expect(tasks.hasPendingWakeNotification()).toBe(false);
+      await vi.waitFor(() => expect(threwInFireTerminalEffects).toBe(true));
+      await vi.waitFor(() => expect(tasks.hasPendingWakeNotification()).toBe(false));
+      await ctx.get(IAgentLoopService).settled();
+      expect(tasks.list(false).find((item) => item.taskId === throwingId)?.status).toBe('completed');
     } finally {
       flushSpy.mockRestore();
       releaseFlush.resolve();
