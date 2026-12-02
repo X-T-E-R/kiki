@@ -5,15 +5,75 @@
  * kap-server `routes/sessionExport.ts`.
  */
 
-import { compactSessionResponseSchema, type CompactSessionResponse, type Session, type SessionSeedMode } from '@kiki/protocol';
+import { compactSessionResponseSchema, ErrorCode, type CompactSessionResponse, type Session, type SessionSeedMode } from '@kiki/protocol';
 
 import { translate, type I18nKey, type Locale } from '../i18n/locale';
-import { API_CODES, ApiError } from '../transport';
+import { API_CODES, ApiError, isUnconfirmedTransportError } from '../transport';
+import { randomUuid } from '../util/randomUuid';
+
+const retainedActionCreationIds = new WeakMap<object, Map<string, string>>();
+
+function acquireActionCreationId(client: object, key: string): string {
+  let byKey = retainedActionCreationIds.get(client);
+  if (byKey === undefined) {
+    byKey = new Map();
+    retainedActionCreationIds.set(client, byKey);
+  }
+  let creationId = byKey.get(key);
+  if (creationId === undefined) {
+    creationId = randomUuid().toLowerCase();
+    byKey.set(key, creationId);
+  }
+  return creationId;
+}
+
+function clearActionCreationId(client: object, key: string, expectedId: string): void {
+  const byKey = retainedActionCreationIds.get(client);
+  if (byKey === undefined || byKey.get(key) !== expectedId) return;
+  byKey.delete(key);
+  if (byKey.size === 0) retainedActionCreationIds.delete(client);
+}
+
+export function isUncertainCreationError(error: unknown): boolean {
+  if (isUnconfirmedTransportError(error)) return true;
+  if (error instanceof ApiError) {
+    return (
+      error.code === API_CODES.TIMEOUT ||
+      error.code === ErrorCode.SESSION_CREATE_OUTCOME_UNKNOWN
+    );
+  }
+  return true;
+}
+
+/**
+ * Runs a session-creating action with a stable retry-idempotent `creation_id`.
+ * Retains the ID across unconfirmed transport/timeout errors and rotates it on
+ * success or deterministic server-returned failures, comparing the stored ID
+ * before clearing so a late completion cannot erase a newer intent's ID.
+ */
+export async function runWithActionCreationId<T>(
+  client: object,
+  key: string,
+  operation: (creationId: string) => Promise<T>,
+  explicitCreationId?: string,
+): Promise<T> {
+  const creationId = explicitCreationId ?? acquireActionCreationId(client, key);
+  try {
+    const result = await operation(creationId);
+    if (explicitCreationId === undefined) clearActionCreationId(client, key, creationId);
+    return result;
+  } catch (error) {
+    if (explicitCreationId === undefined && !isUncertainCreationError(error)) {
+      clearActionCreationId(client, key, creationId);
+    }
+    throw error;
+  }
+}
 
 export interface SessionActionClient {
-  forkSession(sessionId: string, body: { readonly seed?: SessionSeedMode }): Promise<Session>;
+  forkSession(sessionId: string, body: { readonly seed?: SessionSeedMode; readonly creation_id?: string }): Promise<Session>;
   /** Optional: transports without the promote route leave it out and the action stays hidden. */
-  promoteAgent?(sessionId: string, agentId: string): Promise<Session>;
+  promoteAgent?(sessionId: string, agentId: string, body?: { readonly title?: string; readonly profile?: string; readonly creation_id?: string }): Promise<Session>;
   undoSession(sessionId: string, body: { readonly count: number }): Promise<unknown>;
   compactSession(sessionId: string, body: Record<string, never>): Promise<unknown>;
   exportSession(sessionId: string): Promise<{ blob: Blob; filename: string }>;
@@ -44,9 +104,18 @@ export function notifySessionRewritten(sessionId: string): void {
 export async function forkSession(
   ctx: SessionActionContext,
   session: Session,
-  options?: { readonly seed?: SessionSeedMode },
+  options?: { readonly seed?: SessionSeedMode; readonly creationId?: string },
 ): Promise<void> {
-  const fork = await ctx.client.forkSession(session.id, options?.seed === undefined ? {} : { seed: options.seed });
+  const key = JSON.stringify(['fork', session.id, options?.seed ?? null]);
+  const fork = await runWithActionCreationId(
+    ctx.client,
+    key,
+    (creationId) => ctx.client.forkSession(
+      session.id,
+      options?.seed === undefined ? { creation_id: creationId } : { seed: options.seed, creation_id: creationId },
+    ),
+    options?.creationId,
+  );
   ctx.refreshSessions();
   ctx.navigate(`/s/${fork.id}`);
 }
@@ -55,9 +124,24 @@ export async function forkSession(
  * Open a subagent as its own thread → navigate to it. The source session keeps
  * the subagent and its card; the new thread continues the conversation as main.
  */
-export async function promoteAgentToThread(ctx: SessionActionContext, sessionId: string, agentId: string): Promise<Session> {
+export async function promoteAgentToThread(
+  ctx: SessionActionContext,
+  sessionId: string,
+  agentId: string,
+  options?: { readonly title?: string; readonly profile?: string; readonly creationId?: string },
+): Promise<Session> {
   if (ctx.client.promoteAgent === undefined) throw new Error('promoteAgent is unavailable on this transport');
-  const thread = await ctx.client.promoteAgent(sessionId, agentId);
+  const key = JSON.stringify(['promote', sessionId, agentId, options?.title ?? null, options?.profile ?? null]);
+  const thread = await runWithActionCreationId(
+    ctx.client,
+    key,
+    (creationId) => ctx.client.promoteAgent!(sessionId, agentId, {
+      ...(options?.title === undefined ? {} : { title: options.title }),
+      ...(options?.profile === undefined ? {} : { profile: options.profile }),
+      creation_id: creationId,
+    }),
+    options?.creationId,
+  );
   ctx.refreshSessions();
   ctx.navigate(`/s/${thread.id}`);
   return thread;

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { createKlient } from '@kiki/klient/http';
+import { ErrorCode } from '@kiki/protocol';
 import {
   IAgentLoopService,
   IAgentProfileRegistry,
@@ -772,6 +773,160 @@ it('preserves an earlier cold-parent receipt while cancelling a newer open desce
     await server.close();
     provider.closeAllConnections();
     await new Promise<void>((resolve) => provider.close(() => resolve()));
+    await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+  }
+}, 60_000);
+
+it('promotes a 40-descendant branch quickly without state.json recovery race and enforces creation_id idempotency on promote and fork', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'promote-scale-idemp-'));
+  const workDir = join(home, 'workspace');
+  await mkdir(workDir);
+  await writeFile(join(home, 'config.toml'), 'default_model = "fixture"\n[search]\nenabled = false\n[providers.fixture]\ntype = "openai"\nbase_url = "http://127.0.0.1:1/v1"\napi_key = "fixture"\n[models.fixture]\nprovider = "fixture"\nmodel = "fixture"\nmax_context_size = 100000\n');
+  const server = await startServer({ homeDir: home, port: 0, logLevel: 'silent', hostIdentity: TEST_HOST_IDENTITY });
+  const client = createKlient({ endpoint: `http://127.0.0.1:${server.port}`, token: server.localOwnerToken });
+  try {
+    const manager = server.core.accessor.get(ISessionManager);
+    const source = await manager.create({ workDir, mainAgentBinding: { profile: 'agent', model: 'fixture' } });
+    const sourceContext = source.accessor.get(ISessionContext);
+    const sourceMeta = source.accessor.get(ISessionMetadata);
+    const storage = server.core.accessor.get(IFileSystemStorageService);
+    const appendLog = server.core.accessor.get(IAppendLogStore);
+
+    const sharedHash = 'e'.repeat(64);
+    await storage.write(sourceContext.scope('agents/main/blobs'), sharedHash, new Uint8Array([1, 2, 3, 4]));
+    const rootId = 'agent-branch-root';
+    await sourceMeta.registerAgent(rootId, {
+      type: 'sub',
+      parentAgentId: 'main',
+      forkedFrom: 'main',
+      delegator: { kind: 'agent', agentId: 'main' },
+      displayName: 'Large Branch',
+      homedir: join(sourceContext.sessionDir, 'agents', rootId),
+      model: 'fixture',
+      status: 'completed',
+      labels: { parentAgentId: 'main', branch: 'true', profileName: 'agent', toolsLocked: 'true' },
+    });
+    const payload = 'x'.repeat(2048);
+    await appendLog.rewrite(sourceContext.scope(`agents/${rootId}`), 'wire.jsonl', [
+      { type: 'metadata', protocol_version: '1.5', created_at: 1 },
+      { type: 'agent.tool_lock_changed', locked: true, time: 2 },
+      {
+        type: 'context.append_message',
+        time: 3,
+        message: {
+          id: 'btw-msg',
+          role: 'user',
+          content: [{ type: 'text', text: 'Tool calls are disabled for side questions.' }],
+          toolCalls: [],
+          origin: { kind: 'injection', variant: 'btw' },
+        },
+      },
+      {
+        type: 'context.append_message',
+        time: 4,
+        message: {
+          id: 'root-msg',
+          role: 'user',
+          content: [
+            { type: 'text', text: `Check ${join(sourceContext.sessionDir, 'agents', rootId, 'tool-results', 'out.txt')} ${payload}` },
+            { type: 'image_url', imageUrl: { url: `blobref:main:${sharedHash}` } },
+          ],
+          toolCalls: [],
+        },
+      },
+      { type: 'turn.ended', turnId: 0, reason: 'completed', time: 5 },
+    ]);
+
+    const descendantCount = 40;
+    for (let index = 0; index < descendantCount; index += 1) {
+      const descId = `agent-desc-${index}`;
+      const descHome = join(sourceContext.sessionDir, 'agents', descId);
+      await sourceMeta.registerAgent(descId, {
+        type: 'sub',
+        parentAgentId: rootId,
+        delegator: { kind: 'agent', agentId: rootId },
+        userLabel: `Desc ${index}`,
+        homedir: descHome,
+        model: 'fixture',
+        status: 'completed',
+        labels: { parentAgentId: rootId, profileName: 'agent' },
+      });
+      await storage.write(sourceContext.scope(`agents/${descId}/tool-results`), 'r.txt', new TextEncoder().encode(`result-${index}`));
+      const records: WireRecord[] = [
+        { type: 'metadata', protocol_version: '1.5', created_at: 10 + index },
+        ...Array.from({ length: 15 }, (_, step) => ({
+          type: 'context.append_message',
+          time: 20 + step,
+          message: {
+            id: `d-${index}-${step}`,
+            role: 'user',
+            content: [{ type: 'text', text: step === 0 ? `${descHome}/tool-results/r.txt ${payload}` : payload }],
+            toolCalls: [],
+          },
+        })),
+        { type: 'turn.ended', turnId: 0, reason: 'completed', time: 100 + index },
+      ];
+      await appendLog.rewrite(sourceContext.scope(`agents/${descId}`), 'wire.jsonl', records);
+    }
+
+    const promoteCreationId = '11111111-2222-4333-8444-555555555555';
+    const startedAt = Date.now();
+    const promoted = await client.session(source.id).commands.promoteAgent(rootId, {
+      title: 'Promoted Large Branch',
+      creation_id: promoteCreationId,
+    });
+    const elapsedMs = Date.now() - startedAt;
+    expect(elapsedMs).toBeLessThan(15_000);
+    expect(promoted.id).toBe(`session_${promoteCreationId}`);
+    expect(promoted.title).toBe('Promoted Large Branch');
+
+    const replayed = await client.session(source.id).commands.promoteAgent(rootId, {
+      title: 'Promoted Large Branch',
+      creation_id: promoteCreationId,
+    });
+    expect(replayed.id).toBe(promoted.id);
+
+    await expect(
+      client.session(source.id).commands.promoteAgent(rootId, {
+        title: 'Different Title',
+        creation_id: promoteCreationId,
+      }),
+    ).rejects.toMatchObject({ code: ErrorCode.SESSION_CREATE_IDEMPOTENCY_CONFLICT });
+
+    const targetHandle = manager.get(promoted.id)!;
+    const targetMeta = await targetHandle.accessor.get(ISessionMetadata).read();
+    expect(Object.keys(targetMeta.agents ?? {})).toHaveLength(descendantCount + 1);
+    const targetMainWire: WireRecord[] = [];
+    for await (const record of appendLog.read<WireRecord>(targetHandle.accessor.get(ISessionContext).scope('agents/main'), 'wire.jsonl')) {
+      targetMainWire.push(record);
+    }
+    expect(targetMainWire.some((record) => (record['message'] as { id?: string } | undefined)?.id === 'btw-msg')).toBe(false);
+    expect(JSON.stringify(targetMainWire)).toContain(`blobref:main:${sharedHash}`);
+    expect(await storage.read(targetHandle.accessor.get(ISessionContext).scope('agents/main/blobs'), sharedHash)).toBeDefined();
+
+    const forkCreationId = '66666666-7777-4888-8999-aaaaaaaaaaaa';
+    const forked = await client.session(promoted.id).commands.fork({
+      title: 'Forked Large Thread',
+      creation_id: forkCreationId,
+    });
+    expect(forked.id).toBe(`session_${forkCreationId}`);
+    expect(manager.get(forked.id)!.accessor.get(IAgentLifecycleService).list().map((agent) => agent.id)).toEqual(['main']);
+
+    const replayedFork = await client.session(promoted.id).commands.fork({
+      title: 'Forked Large Thread',
+      creation_id: forkCreationId,
+    });
+    expect(replayedFork.id).toBe(forked.id);
+
+    await expect(
+      client.session(promoted.id).commands.fork({
+        title: 'Conflicting Fork Title',
+        creation_id: forkCreationId,
+      }),
+    ).rejects.toMatchObject({ code: ErrorCode.SESSION_CREATE_IDEMPOTENCY_CONFLICT });
+  } finally {
+    await client.close();
+    await server.close();
     await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
   }
 }, 60_000);

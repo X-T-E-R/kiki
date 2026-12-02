@@ -2523,7 +2523,9 @@ it('opens a child as its own thread from the header menu', async () => {
   expect(item?.textContent).toBe(translate('en', 'agent.promote'));
   expect(document.body.querySelector('[data-agent-fresh-context]')).toBeNull();
   await act(async () => { item?.click(); });
-  expect(harness.promoteAgent).toHaveBeenCalledExactlyOnceWith('session', 'child');
+  expect(harness.promoteAgent).toHaveBeenCalledExactlyOnceWith('session', 'child', {
+    creation_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
+  });
 });
 
 it.each(['menu-to-rail', 'rail-to-menu'] as const)(
@@ -2620,7 +2622,9 @@ it.each(['menu-to-rail', 'rail-to-menu'] as const)(
         });
       }
 
-      expect(harness.promoteAgent).toHaveBeenCalledExactlyOnceWith('session', 'child');
+      expect(harness.promoteAgent).toHaveBeenCalledExactlyOnceWith('session', 'child', {
+        creation_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      });
       expect(navigations).toEqual(['/s/session/agent/child']);
 
       await act(async () => { resolvePromote({ id: 'promoted-thread' }); });
@@ -3627,7 +3631,9 @@ it('keeps a merged branch chat live and offers to split it into its own thread',
   const promote = sealedBar?.querySelector<HTMLButtonElement>('[data-promote-branch-action]');
   expect(promote?.textContent).toBe(translate('en', 'transcript.branch.promote'));
   await act(async () => { promote?.click(); });
-  expect(harness.promoteAgent).toHaveBeenCalledExactlyOnceWith('session', 'branch-merged');
+  expect(harness.promoteAgent).toHaveBeenCalledExactlyOnceWith('session', 'branch-merged', {
+    creation_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
+  });
 
   await typeText(textarea, 'Pick this back up');
   await act(async () => {

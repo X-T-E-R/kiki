@@ -421,6 +421,7 @@ export const sessionBranchToolsLockSchema = /* @__PURE__ */ z.object({
 export type SessionBranchToolsLock = z.infer<typeof sessionBranchToolsLockSchema>;
 
 export const sessionForkSchema = /* @__PURE__ */ z.object({
+  creation_id: z.string().uuid().transform((value) => value.toLowerCase()).optional(),
   title: z.string().min(1).optional(),
   metadata: z.record(z.string(), z.unknown()).optional(),
   seed: sessionSeedModeSchema.optional(),
@@ -433,6 +434,7 @@ export type SessionFork = z.infer<typeof sessionForkSchema>;
 
 /** Body of `POST /sessions/{id}/agents/{agent_id}:promote`. */
 export const sessionAgentPromoteSchema = /* @__PURE__ */ z.object({
+  creation_id: z.string().uuid().transform((value) => value.toLowerCase()).optional(),
   title: z.string().trim().min(1).optional(),
   profile: z.string().trim().min(1).optional(),
 });

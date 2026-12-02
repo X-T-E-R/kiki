@@ -1,4 +1,4 @@
-import { Error2, ErrorCodes, IAgentLifecycleService, IAppendLogStore, IAtomicDocumentStore, IEventService, IFileSystemStorageService, IInstantiationService, IModelService, IPluginUsageService, IProviderService, ISessionContext, ISessionIndex, ISessionManager, ISessionMetadata, IWorkspaceInstanceManager, loadWorkspaceHookRules, projectHookInspection, projectHookRules, readPersistedHookInspection, SessionCreated, sessionScopeOf, workspacePersistenceScope, type ISessionScopeHandle, type Scope } from '@kiki/agent-core-v2';
+import { Error2, ErrorCodes, IAgentLifecycleService, IAppendLogStore, IAtomicDocumentStore, IEventService, IFileSystemStorageService, IInstantiationService, IModelService, IPluginUsageService, IProviderService, ISessionContext, ISessionIndex, ISessionManager, ISessionMetadata, IWorkspaceInstanceManager, isError2, loadWorkspaceHookRules, projectHookInspection, projectHookRules, readPersistedHookInspection, SessionCreated, sessionScopeOf, workspacePersistenceScope, type ISessionScopeHandle, type Scope } from '@kiki/agent-core-v2';
 import { effectiveModelConfig, resolveModelProviderId } from '@kiki/agent-core-v2/kosong/model/modelAuth';
 import type { AgentMeta, SessionMeta } from '@kiki/agent-core-v2/session/sessionMetadata/sessionMetadata';
 import { IHookRulesRegistry } from '@kiki/agent-core-v2/features/externalHooks/app/hookRules';
@@ -18,6 +18,14 @@ import { errEnvelope, okEnvelope } from '../envelope';
 import { withSessionOperation } from '../lib/sessionOperationLease';
 import { defineRoute } from '../middleware/defineRoute';
 import { mountRoute, type RouteHost } from '../middleware/routeHost';
+import { withReplyCloseSignal } from '../procedures/requestSignal';
+import { peerAudience } from '../services/connections/audience';
+import { webPrincipal } from '../services/webAccess';
+import {
+  sessionCreateConnectionScope,
+  SessionCreateReceiptError,
+  type SessionCreateReceiptStore,
+} from '../services/sessionCreateReceipt';
 import { readColdSessionMeta } from '../services/snapshot/coldSessionMeta';
 import { parseActionSuffix } from './action-suffix';
 
@@ -27,33 +35,114 @@ export function registerAgentPromoteRoutes(
   core: Scope,
   toSession: (handle: ISessionScopeHandle) => Promise<Session>,
   sendError: (reply: { send(payload: unknown): unknown }, req: { id: string }, error: unknown) => void,
+  options?: {
+    readonly createReceipts?: SessionCreateReceiptStore;
+    readonly mapError?: (req: { id: string }, error: unknown) => { readonly code: number; readonly msg: string; readonly details?: unknown };
+  },
 ): void {
   const route = defineRoute({ method: 'POST', path: '/sessions/{session_id}/agents/{agent_id}',
     params: z.object({ session_id: z.string().min(1), agent_id: z.string().min(1) }),
     body: promoteAgentRequestSchema,
     success: { data: sessionSchema },
-    errors: { [ErrorCode.VALIDATION_FAILED]: {}, [ErrorCode.SESSION_NOT_FOUND]: {}, [ErrorCode.SESSION_LOCKED]: {} },
+    errors: {
+      [ErrorCode.VALIDATION_FAILED]: {},
+      [ErrorCode.SESSION_NOT_FOUND]: {},
+      [ErrorCode.SESSION_LOCKED]: {},
+      [ErrorCode.SESSION_CREATE_IDEMPOTENCY_CONFLICT]: {},
+      [ErrorCode.SESSION_CREATE_OUTCOME_UNKNOWN]: {},
+    },
     description: 'Open a subagent as an independent top-level thread; the source session is left unchanged', tags: ['sessions'],
     operationId: 'promoteSessionAgent',
   }, async (req, reply) => {
-    try {
-      const parsed = parseActionSuffix({ tail: req.params.agent_id, allowedActions: ['promote'] as const, resourceLabel: 'agent' });
-      if (parsed.kind !== 'action') {
-        reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, parsed.kind === 'invalid' ? parsed.reason : `unsupported action: ${req.params.agent_id}`, req.id));
-        return;
-      }
-      const manager = core.accessor.get(ISessionManager);
+    const parsed = parseActionSuffix({ tail: req.params.agent_id, allowedActions: ['promote'] as const, resourceLabel: 'agent' });
+    if (parsed.kind !== 'action') {
+      reply.send(errEnvelope(ErrorCode.VALIDATION_FAILED, parsed.kind === 'invalid' ? parsed.reason : `unsupported action: ${req.params.agent_id}`, req.id));
+      return;
+    }
+    const manager = core.accessor.get(ISessionManager);
+    const hasKnownSession = async (sessionId: string, signal?: AbortSignal): Promise<boolean> => {
+      if (manager.get(sessionId) !== undefined) return true;
+      return (await core.accessor.get(ISessionIndex).get(sessionId, undefined, signal)) !== undefined;
+    };
+    const runPromote = async (forcedSessionId?: string, signal?: AbortSignal): Promise<Session> => {
       if (manager.promoteAgent === undefined) throw new Error2(ErrorCodes.REQUEST_INVALID, 'Opening a subagent as a thread is unavailable');
-      const handle = await manager.promoteAgent({
-        sourceSessionId: req.params.session_id,
-        agentId: parsed.id,
-        title: req.body.title,
-        profile: req.body.profile,
-      });
+      if (forcedSessionId !== undefined && await hasKnownSession(forcedSessionId)) {
+        throw new SessionCreateReceiptError(
+          ErrorCode.SESSION_CREATE_IDEMPOTENCY_CONFLICT,
+          `The reserved session id ${forcedSessionId} already exists.`,
+          { creation_id: req.body.creation_id, reason: 'session_id_exists' },
+        );
+      }
+      let handle: ISessionScopeHandle;
+      try {
+        handle = await manager.promoteAgent({
+          sourceSessionId: req.params.session_id,
+          agentId: parsed.id,
+          newSessionId: forcedSessionId,
+          title: req.body.title,
+          profile: req.body.profile,
+          signal,
+        });
+      } catch (error) {
+        if (forcedSessionId !== undefined && isError2(error) && error.code === ErrorCodes.SESSION_ALREADY_EXISTS) {
+          throw new SessionCreateReceiptError(
+            ErrorCode.SESSION_CREATE_IDEMPOTENCY_CONFLICT,
+            `The reserved session id ${forcedSessionId} already exists.`,
+            { creation_id: req.body.creation_id, reason: 'session_id_exists' },
+          );
+        }
+        throw error;
+      }
       const session = await toSession(handle);
       core.accessor.get(IEventService).publish(new SessionCreated({ payload: { agentId: 'main', sessionId: session.id, session } }));
-      reply.send(okEnvelope(session, req.id));
+      return session;
+    };
+
+    const creationId = req.body.creation_id;
+    let cancelled = false;
+    try {
+      const session = await withReplyCloseSignal(
+        reply,
+        async (signal) => {
+          try {
+            const result = creationId !== undefined && options?.createReceipts !== undefined
+              ? await options.createReceipts.runForAction(
+                  sessionCreateConnectionScope({ peer: peerAudience(req)?.grantId, web: webPrincipal(req)?.sessionId }),
+                  creationId,
+                  {
+                    action: 'promote',
+                    source_session_id: req.params.session_id,
+                    agent_id: parsed.id,
+                    title: req.body.title,
+                    profile: req.body.profile,
+                    creation_id: creationId,
+                  },
+                  (forcedSessionId) => runPromote(forcedSessionId),
+                  (error) => {
+                    const mapped = options.mapError?.(req, error);
+                    return mapped === undefined
+                      ? { code: ErrorCode.INTERNAL_ERROR, message: error instanceof Error ? error.message : String(error) }
+                      : { code: mapped.code, message: mapped.msg, details: mapped.details };
+                  },
+                  async (sessionId) => (await hasKnownSession(sessionId, signal)) ? 'present' : 'absent',
+                  signal,
+                )
+              : await runPromote(undefined, signal);
+            if (signal.aborted) {
+              cancelled = true;
+              return undefined;
+            }
+            return result;
+          } catch (error) {
+            if (signal.aborted) cancelled = true;
+            throw error;
+          }
+        },
+        req,
+      );
+      if (!cancelled && session !== undefined) reply.send(okEnvelope(session, req.id));
     } catch (error) {
+      if (cancelled) return;
       sendError(reply, req, error);
     }
   });

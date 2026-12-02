@@ -2056,7 +2056,10 @@ describe('Sidebar session menu location & link group', () => {
       menu2.querySelector<HTMLButtonElement>('[data-menu-item="fork-fresh"]')!.click();
     });
     await settle();
-    expect(forkSessionMock).toHaveBeenCalledWith('one', { seed: 'fresh' });
+    expect(forkSessionMock).toHaveBeenCalledWith('one', {
+      seed: 'fresh',
+      creation_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
+    });
   });
 
   it('offers rooms only while thread communication is on', async () => {
@@ -3409,7 +3412,10 @@ describe('sidebar on a phone', () => {
       .toEqual(['seed-back', 'fork-verbatim', 'fork-fresh', 'fork-compact']);
     await act(async () => { sheet!.querySelector<HTMLButtonElement>('[data-menu-item="fork-compact"]')!.click(); });
     await settle();
-    expect(forkSessionMock).toHaveBeenCalledWith('other', { seed: 'compact' });
+    expect(forkSessionMock).toHaveBeenCalledWith('other', {
+      seed: 'compact',
+      creation_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
+    });
   });
 
   it('keeps a choice saved before, even when it is the desktop default', async () => {

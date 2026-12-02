@@ -44,6 +44,8 @@ import type { SessionViewTranscriptDetail } from '@kiki/klient/session-view';
 import { OlderLoadCoordinator, type OlderLoadResult } from './olderLoadCoordinator';
 import { readInHistoryLane, type HistoryReadPriority } from './historyReadLane';
 
+import { isUncertainCreationError } from '../commands/sessionActions';
+import { randomUuid } from '../util/randomUuid';
 import {
   API_CODES,
   ApiError,
@@ -143,7 +145,7 @@ export function markInteractiveInputActive(windowMs = 160): void {
 /** Remaining ms in the active interactive-typing yield window (0 when idle). */
 export function interactiveInputRemainingMs(): number {
   const remaining = interactiveInputUntilMs - Date.now();
-  return remaining > 0 ? remaining : 0;
+  return Math.max(remaining, 0);
 }
 /**
  * Roster reads one agent id may cost before its row is given up on: one
@@ -3561,7 +3563,7 @@ export class SessionController {
     if (source.kind === 'frame') {
       const keys = this.toolDetailKeysByFrame.get(`${agentId}\u0000${source.id}`);
       if (keys !== undefined) {
-        for (const key of [...keys]) {
+        for (const key of Array.from(keys)) {
           const cached = this.toolDetails.get(key);
           if (cached?.status !== 'found' || cached.frame.frameId !== source.id || cached.turnId !== source.turnId || cached.stepId !== source.stepId) continue;
           const lookup = await this.lookupToolCallForCopy(agentId, cached.frame.toolCallId, signal, source.turnId);
@@ -3845,7 +3847,7 @@ export class SessionController {
       if (restored !== undefined && store !== undefined && transcriptContentEntity(store, candidate.source) !== undefined) replaceAgentContentEntity(store, candidate.source, restored);
       const toolKeys = this.toolDetailKeysByFrame.get(`${candidate.agentId}\u0000${candidate.source.id}`);
       if (toolKeys !== undefined) {
-        for (const toolKey of [...toolKeys]) this.deleteToolDetail(toolKey);
+        for (const toolKey of Array.from(toolKeys)) this.deleteToolDetail(toolKey);
       }
       this.deleteContentBody(candidateKey);
       this.pendingTranscriptAgents.add(candidate.agentId);
@@ -4358,7 +4360,7 @@ export class SessionController {
           if (ref.source.kind === 'frame') {
             const lookupKeys = this.toolDetailKeysByFrame.get(`${agentId}\u0000${ref.source.id}`);
             if (lookupKeys !== undefined) {
-              for (const lookupKey of [...lookupKeys]) {
+              for (const lookupKey of Array.from(lookupKeys)) {
                 const lookup = this.toolDetails.get(lookupKey);
                 if (lookup?.status !== 'found' || lookup.frame.frameId !== ref.source.id || lookup.turnId !== ref.source.turnId || lookup.stepId !== ref.source.stepId) continue;
                 const frame = applyContentSegment(lookup.frame, segment);
@@ -4924,7 +4926,7 @@ export class SessionController {
     }
     void this.pumpContentReads();
     for (const [key, flight] of this.toolDetailReads) if (key.startsWith(`${agentId}/`)) { this.toolDetailReads.delete(key); flight.controller.abort(); }
-    for (const key of [...this.toolDetails.keys()]) if (key.startsWith(`${agentId}/`)) this.deleteToolDetail(key);
+    for (const key of Array.from(this.toolDetails.keys())) if (key.startsWith(`${agentId}/`)) this.deleteToolDetail(key);
     for (const [controller, owner] of this.rangeControllers) if (owner === agentId) controller.abort();
     this.contentRanges.clear(); this.contentRangeBytes = 0;
     this.cancelHistoryRead(agentId);
@@ -5631,18 +5633,41 @@ export class SessionController {
     }
   }
 
+  private readonly messageForks = new Map<string, {
+    readonly creationId: string;
+    readonly expectedCursor?: SessionCursor;
+  }>();
+
   /**
    * Fork the session at a message (`POST …:fork` with `through_message_id` and
    * optional `seed`). Returns the new session record; the caller navigates.
    * Open-tail semantics: no prompt runs in the fork until the user sends one.
    */
   async forkFromMessage(messageId: string, seed?: SessionSeedMode): Promise<Session> {
-    const fork = await this.client.forkSession(this.sessionId, {
-      through_message_id: messageId,
-      expected_cursor: this.expectedCursor(),
-      seed,
-    });
-    return fork;
+    const key = JSON.stringify([messageId, seed ?? null]);
+    let retained = this.messageForks.get(key);
+    if (retained === undefined) {
+      retained = {
+        creationId: randomUuid().toLowerCase(),
+        expectedCursor: this.expectedCursor(),
+      };
+      this.messageForks.set(key, retained);
+    }
+    try {
+      const fork = await this.client.forkSession(this.sessionId, {
+        through_message_id: messageId,
+        expected_cursor: retained.expectedCursor,
+        seed,
+        creation_id: retained.creationId,
+      });
+      if (this.messageForks.get(key) === retained) this.messageForks.delete(key);
+      return fork;
+    } catch (error) {
+      if (!isUncertainCreationError(error) && this.messageForks.get(key) === retained) {
+        this.messageForks.delete(key);
+      }
+      throw error;
+    }
   }
 
   async abortActive(): Promise<void> {

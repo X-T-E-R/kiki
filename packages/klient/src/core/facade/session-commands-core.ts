@@ -16,14 +16,14 @@ export interface SessionCommandsFacade {
   submit(body: PromptSubmission): Promise<PromptSubmitResult>;
   edit(messageId: string, body: EditMessageRequest): Promise<PromptSubmitResult>;
   regenerate(messageId: string, body: RegenerateMessageRequest): Promise<PromptSubmitResult>;
-  fork(body?: ForkSessionRequest): Promise<Session>;
-  btw(): Promise<StartBtwSessionResponse>;
-  branch(body?: CreateSessionBranchRequest): Promise<CreateSessionBranchResponse>;
-  foldBranch(body: FoldSessionBranchRequest): Promise<FoldSessionBranchResponse>;
+  fork(body?: ForkSessionRequest, options?: CallOptions): Promise<Session>;
+  btw(options?: CallOptions): Promise<StartBtwSessionResponse>;
+  branch(body?: CreateSessionBranchRequest, options?: CallOptions): Promise<CreateSessionBranchResponse>;
+  foldBranch(body: FoldSessionBranchRequest, options?: CallOptions): Promise<FoldSessionBranchResponse>;
   discardBranch(body: DiscardSessionBranchRequest): Promise<DiscardSessionBranchResponse>;
   setBranchToolsLock(body: SetSessionBranchToolsLockRequest): Promise<SetSessionBranchToolsLockResponse>;
   /** Copies a subagent's conversation into a new top-level thread; the source session is untouched. */
-  promoteAgent(agentId: string, body?: PromoteAgentRequest): Promise<Session>;
+  promoteAgent(agentId: string, body?: PromoteAgentRequest, options?: CallOptions): Promise<Session>;
   abort(promptId: string, agentId?: string, queuedOnly?: boolean): Promise<PromptAbortResponse>;
   abortTurn(turnId: number): Promise<TurnAbortResponse>;
   move(promptId: string, body: PromptMoveRequest): Promise<PromptMoveResult>;
@@ -64,13 +64,13 @@ export function createSessionCommandsFacadeCore(
     submit: (body) => invoke('submit', { body }),
     edit: (target, body) => invoke('edit', { target, body }),
     regenerate: (target, body) => invoke('regenerate', { target, body }),
-    fork: (body = {}) => invoke('fork', { body }),
-    btw: () => invoke('btw', {}),
-    branch: (body = {}) => invoke('branch', { body }),
-    foldBranch: (body) => invoke('foldBranch', { body }),
+    fork: (body = {}, options) => invoke('fork', { body }, options),
+    btw: (options) => invoke('btw', {}, options),
+    branch: (body = {}, options) => invoke('branch', { body }, options),
+    foldBranch: (body, options) => invoke('foldBranch', { body }, options),
     discardBranch: (body) => invoke('discardBranch', { body }),
     setBranchToolsLock: (body) => invoke('setBranchToolsLock', { body }),
-    promoteAgent: (target, body = {}) => invoke('promoteAgent', { target, body }),
+    promoteAgent: (target, body = {}, options) => invoke('promoteAgent', { target, body }, options),
     abort: (target, agentId, queuedOnly) => invoke('abort', queuedOnly ? { target, query: { agent_id: agentId === 'main' ? undefined : agentId, queued_only: 'true' } } : agentScoped(target, agentId)),
     abortTurn: (turnId) => invoke('abortTurn', { target: String(turnId) }),
     move: (target, body) => invoke('move', { target, body }),

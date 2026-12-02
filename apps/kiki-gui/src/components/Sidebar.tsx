@@ -2514,17 +2514,29 @@ export function Sidebar({
     return () => { clearTimeout(timer); };
   }, [actionNotice]);
 
+  const splitInFlightRef = useRef<Set<string>>(new Set());
+
   const runForkSession = (session: Session, seed: SessionSeedMode = 'verbatim') => {
     setMenu(null);
+    const key = `fork:${session.id}`;
+    if (splitInFlightRef.current.has(key)) return;
+    splitInFlightRef.current.add(key);
     setActionError(null);
     setActionNotice(null);
-    void forkSession(actionContext, session, { seed }).catch((error: unknown) => {
-      setActionError(t('action.forkFailed', { detail: sessionActionErrorText(locale, error) }));
-    });
+    void forkSession(actionContext, session, { seed })
+      .catch((error: unknown) => {
+        setActionError(t('action.forkFailed', { detail: sessionActionErrorText(locale, error) }));
+      })
+      .finally(() => {
+        splitInFlightRef.current.delete(key);
+      });
   };
 
   const runCreateBranch = (session: Session, seed: SessionSeedMode = 'fresh') => {
     setMenu(null);
+    const key = `branch:${session.id}`;
+    if (splitInFlightRef.current.has(key)) return;
+    splitInFlightRef.current.add(key);
     setActionError(null);
     setActionNotice(null);
     void client
@@ -2535,6 +2547,9 @@ export function Sidebar({
       })
       .catch((error: unknown) => {
         setActionError(t('branch.failed', { detail: sessionActionErrorText(locale, error) }));
+      })
+      .finally(() => {
+        splitInFlightRef.current.delete(key);
       });
   };
 

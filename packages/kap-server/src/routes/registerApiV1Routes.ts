@@ -68,7 +68,8 @@ import { registerSessionModelsRoutes } from './sessionModels';
 import type { ProviderQuotaService } from '../usage/quota/service';
 import { registerDocumentPreviewRoutes } from './documentPreview';
 import { registerSessionExportRoute } from './sessionExport';
-import { liveWireSession, registerSessionsRoutes, sendSessionError } from './sessions';
+import { liveWireSession, mapSessionError, registerSessionsRoutes, sendSessionError } from './sessions';
+import { SessionCreateReceiptStore } from '../services/sessionCreateReceipt';
 import { registerSidebarRoutes } from './sidebar';
 import { registerShippedAgentProfilesRoute } from './shippedAgentProfiles';
 import { registerShutdownRoutes } from './shutdown';
@@ -256,6 +257,7 @@ export async function registerApiV1Routes(
       registerNotificationRoutes(apiV1, opts.notifications);
       if (opts.imSessions !== undefined) registerImSessionRoutes(apiV1, opts.imSessions);
       registerModelCatalogRoutes(apiV1, core);
+      const createReceipts = new SessionCreateReceiptStore(core);
       registerSessionsRoutes(
         apiV1,
         core,
@@ -263,6 +265,7 @@ export async function registerApiV1Routes(
         opts.onWorkspaceServed,
         opts.leaseRegistry,
         opts.externalClients,
+        createReceipts,
       );
       registerSessionModelsRoutes(apiV1, core, opts.providerQuota);
       registerSidebarRoutes(apiV1, core, opts.broadcaster, { serverHomeId: opts.serverHomeId });
@@ -274,6 +277,7 @@ export async function registerApiV1Routes(
         core,
         (handle) => liveWireSession(core, handle, opts.broadcaster),
         sendSessionError,
+        { createReceipts, mapError: mapSessionError },
       );
       registerRuntimeRoutes(apiV1, core);
       registerSessionExportRoute(apiV1, core, { hostIdentity: opts.hostIdentity });

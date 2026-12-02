@@ -97,7 +97,7 @@ export function usePromoteAgent(sessionId: string | undefined, agentId: string |
       navigate: (path) => { void navigate(path); },
     }, sessionId, agentId)
       .catch((error: unknown) => {
-        pushToast({ tone: 'error', text: t('agent.promoteFailed', { detail: sessionActionErrorText(locale, error) }) });
+        pushToast({ tone: 'error', error, text: t('agent.promoteFailed', { detail: sessionActionErrorText(locale, error) }) });
       })
       .finally(() => {
         endPromotion(client, targetKey);

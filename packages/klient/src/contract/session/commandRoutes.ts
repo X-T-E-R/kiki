@@ -7,18 +7,20 @@ export interface SessionCommandRouteSpec {
   readonly timeoutMs?: number;
 }
 
+export const SESSION_SPLIT_COMMAND_TIMEOUT_MS = 180_000;
+
 export const sessionCommandRoutes = {
   read: { method: 'GET', suffix: '', okCodes: [0] },
   submit: { method: 'POST', suffix: '/prompts', okCodes: [0], timeoutMs: 0 },
   edit: { method: 'POST', suffix: '/messages/{target}:edit', okCodes: [0] },
   regenerate: { method: 'POST', suffix: '/messages/{target}:regenerate', okCodes: [0] },
-  fork: { method: 'POST', suffix: ':fork', okCodes: [0] },
-  btw: { method: 'POST', suffix: ':btw', okCodes: [0] },
-  branch: { method: 'POST', suffix: ':branch', okCodes: [0] },
-  foldBranch: { method: 'POST', suffix: ':fold', okCodes: [0] },
+  fork: { method: 'POST', suffix: ':fork', okCodes: [0], timeoutMs: SESSION_SPLIT_COMMAND_TIMEOUT_MS },
+  btw: { method: 'POST', suffix: ':btw', okCodes: [0], timeoutMs: SESSION_SPLIT_COMMAND_TIMEOUT_MS },
+  branch: { method: 'POST', suffix: ':branch', okCodes: [0], timeoutMs: SESSION_SPLIT_COMMAND_TIMEOUT_MS },
+  foldBranch: { method: 'POST', suffix: ':fold', okCodes: [0], timeoutMs: SESSION_SPLIT_COMMAND_TIMEOUT_MS },
   discardBranch: { method: 'POST', suffix: ':discard', okCodes: [0] },
   setBranchToolsLock: { method: 'POST', suffix: ':tools-lock', okCodes: [0] },
-  promoteAgent: { method: 'POST', suffix: '/agents/{target}:promote', okCodes: [0] },
+  promoteAgent: { method: 'POST', suffix: '/agents/{target}:promote', okCodes: [0], timeoutMs: SESSION_SPLIT_COMMAND_TIMEOUT_MS },
   abort: { method: 'POST', suffix: '/prompts/{target}:abort', okCodes: [0, 40903] },
   abortTurn: { method: 'POST', suffix: '/turns/{target}:abort', okCodes: [0] },
   move: { method: 'POST', suffix: '/prompts/{target}:move', okCodes: [0] },

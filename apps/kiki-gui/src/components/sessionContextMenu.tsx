@@ -757,8 +757,8 @@ export function SessionRenameDialog({
     try {
       await onSubmit(next);
       onClose();
-    } catch (cause: unknown) {
-      setError(errorText(locale, cause));
+    } catch (error: unknown) {
+      setError(errorText(locale, error));
     } finally {
       setBusy(false);
     }
@@ -852,6 +852,8 @@ export function useSessionContextMenu(options: {
   const [roomDraft, setRoomDraft] = useState<readonly Session[] | null>(null);
   const [archivingId, setArchivingId] = useState<string | null>(null);
   const [privateBusyId, setPrivateBusyId] = useState<string | null>(null);
+  const [forkBusyId, setForkBusyId] = useState<string | null>(null);
+  const [branchBusyId, setBranchBusyId] = useState<string | null>(null);
   const [deletingArchived, setDeletingArchived] = useState(false);
 
   const refreshAll = useCallback(() => {
@@ -958,7 +960,8 @@ export function useSessionContextMenu(options: {
   const handleCreateBranch = (session: Session, seed: SessionSeedMode) => {
     const afterAction = menu?.afterAction;
     setMenu(null);
-    if (client === undefined || typeof client.createBranch !== 'function') return;
+    if (client === undefined || typeof client.createBranch !== 'function' || branchBusyId === session.id) return;
+    setBranchBusyId(session.id);
     void client
       .createBranch(session.id, { seed, tools_locked: false })
       .then((created) => {
@@ -967,18 +970,25 @@ export function useSessionContextMenu(options: {
         void navigate(`/s/${session.id}/agent/${encodeURIComponent(created.agent_id)}`);
       })
       .catch((error: unknown) => {
-        pushToast({ tone: 'error', text: t('branch.failed', { detail: sessionActionErrorText(locale, error) }) });
+        pushToast({ tone: 'error', error, text: t('branch.failed', { detail: sessionActionErrorText(locale, error) }) });
+      })
+      .finally(() => {
+        setBranchBusyId((current) => (current === session.id ? null : current));
       });
   };
 
   const handleForkSession = (session: Session, seed: SessionSeedMode) => {
     const afterAction = menu?.afterAction;
     setMenu(null);
-    if (actionContext === undefined) return;
+    if (actionContext === undefined || forkBusyId === session.id) return;
+    setForkBusyId(session.id);
     void forkSession(actionContext, session, { seed })
       .then(() => { afterAction?.(); })
       .catch((error: unknown) => {
-        pushToast({ tone: 'error', text: t('action.forkFailed', { detail: sessionActionErrorText(locale, error) }) });
+        pushToast({ tone: 'error', error, text: t('action.forkFailed', { detail: sessionActionErrorText(locale, error) }) });
+      })
+      .finally(() => {
+        setForkBusyId((current) => (current === session.id ? null : current));
       });
   };
 

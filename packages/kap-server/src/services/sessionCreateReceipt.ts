@@ -11,7 +11,6 @@ import {
 import { z } from 'zod';
 
 import {
-  sessionCreateSchema,
   sessionSchema,
   ErrorCode,
   type SessionCreate,
@@ -44,7 +43,7 @@ interface SessionCreateReceipt {
   readonly creation_id: string;
   readonly session_id: string;
   readonly fingerprint: string;
-  readonly body: SessionCreate;
+  readonly body: Record<string, unknown>;
   readonly status: 'pending' | 'completed' | 'failed' | 'unknown';
   readonly result?: Session;
   readonly failure?: SessionCreateFailure;
@@ -56,7 +55,7 @@ const receiptSchema = z.object({
   creation_id: z.string().uuid(),
   session_id: z.string().min(1),
   fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
-  body: sessionCreateSchema,
+  body: z.record(z.string(), z.unknown()),
   status: z.enum(['pending', 'completed', 'failed', 'unknown']),
   result: sessionSchema.optional(),
   failure: z.object({
@@ -95,14 +94,34 @@ export class SessionCreateReceiptStore {
   ): Promise<Session> {
     const creationId = body.creation_id;
     if (creationId === undefined) throw new Error('Session creation receipts require creation_id.');
+    return this.runForAction(
+      connectionScope,
+      creationId,
+      body as Record<string, unknown>,
+      operation,
+      mapError,
+      probe,
+      signal,
+    );
+  }
+
+  runForAction(
+    connectionScope: string,
+    creationId: string,
+    body: Record<string, unknown>,
+    operation: SessionCreateReceiptOperation,
+    mapError: SessionCreateReceiptErrorMapper,
+    probe: SessionCreateReceiptSessionProbe,
+    signal?: AbortSignal,
+  ): Promise<Session> {
     const receiptKey = this.key(connectionScope, creationId);
     const fingerprint = sessionCreateReceiptFingerprint(body);
     const existing = this.flights.get(receiptKey);
     if (existing !== undefined) {
-      if (existing.fingerprint !== fingerprint) throw this.conflict(body);
+      if (existing.fingerprint !== fingerprint) throw this.conflict(creationId);
       return this.wait(existing.promise, signal);
     }
-    return this.startOrJoin(receiptKey, connectionScope, body, fingerprint, operation, mapError, probe, signal);
+    return this.startOrJoin(receiptKey, connectionScope, creationId, body, fingerprint, operation, mapError, probe, signal);
   }
 
   async status(connectionScope: string, creationId: string): Promise<import('@kiki/protocol').SessionCreationStatus> {
@@ -122,7 +141,8 @@ export class SessionCreateReceiptStore {
   private async startOrJoin(
     receiptKey: string,
     connectionScope: string,
-    body: SessionCreate,
+    creationId: string,
+    body: Record<string, unknown>,
     fingerprint: string,
     operation: SessionCreateReceiptOperation,
     mapError: SessionCreateReceiptErrorMapper,
@@ -131,20 +151,20 @@ export class SessionCreateReceiptStore {
   ): Promise<Session> {
     for (;;) {
       signal?.throwIfAborted();
-      const current = await this.read(connectionScope, body.creation_id!);
+      const current = await this.read(connectionScope, creationId);
       if (current !== undefined) {
-        this.assertBinding(current, connectionScope, body, fingerprint);
+        this.assertBinding(current, connectionScope, creationId, fingerprint);
         if (current.status !== 'pending') return this.replay(current);
         const flight = this.flights.get(receiptKey);
         if (flight !== undefined) {
-          if (flight.fingerprint !== fingerprint) throw this.conflict(body);
+          if (flight.fingerprint !== fingerprint) throw this.conflict(creationId);
           return this.wait(flight.promise, signal);
         }
       }
 
       let lock: { release(): Promise<void> } | undefined;
       try {
-        lock = await this.lock(connectionScope, body.creation_id!);
+        lock = await this.lock(connectionScope, creationId);
       } catch (error) {
         if (!isError2(error) || error.code !== ErrorCodes.STORAGE_LOCKED) throw error;
         await this.pause(signal);
@@ -152,30 +172,30 @@ export class SessionCreateReceiptStore {
       }
 
       try {
-        const raced = await this.read(connectionScope, body.creation_id!);
+        const raced = await this.read(connectionScope, creationId);
         if (raced !== undefined) {
-          this.assertBinding(raced, connectionScope, body, fingerprint);
+          this.assertBinding(raced, connectionScope, creationId, fingerprint);
           if (raced.status !== 'pending') return this.replay(raced);
           const flight = this.flights.get(receiptKey);
           if (flight !== undefined) {
-            if (flight.fingerprint !== fingerprint) throw this.conflict(body);
+            if (flight.fingerprint !== fingerprint) throw this.conflict(creationId);
             return await this.wait(flight.promise, signal);
           }
           const recovered = await this.recoverPending(raced, probe);
-          await this.write(connectionScope, body.creation_id!, recovered);
+          await this.write(connectionScope, creationId, recovered);
           return this.replay(recovered);
         }
 
         const pending: SessionCreateReceipt = {
           version: 1,
           scope: this.identity(connectionScope),
-          creation_id: body.creation_id!,
-          session_id: `session_${body.creation_id}`,
+          creation_id: creationId,
+          session_id: `session_${creationId}`,
           fingerprint,
           body,
           status: 'pending',
         };
-        await this.write(connectionScope, body.creation_id!, pending);
+        await this.write(connectionScope, creationId, pending);
         const flight = this.execute(
           receiptKey,
           connectionScope,
@@ -303,23 +323,23 @@ export class SessionCreateReceiptStore {
   private assertBinding(
     receipt: SessionCreateReceipt,
     connectionScope: string,
-    body: SessionCreate,
+    creationId: string,
     fingerprint: string,
   ): void {
     if (receipt.scope !== this.identity(connectionScope)) {
       throw new SessionCreateReceiptError(ErrorCode.PERSISTENCE_FAILURE, 'The session creation receipt belongs to another scope.');
     }
-    if (receipt.creation_id !== body.creation_id || receipt.fingerprint !== fingerprint) throw this.conflict(body);
-    if (receipt.session_id !== `session_${body.creation_id}`) {
+    if (receipt.creation_id !== creationId || receipt.fingerprint !== fingerprint) throw this.conflict(creationId);
+    if (receipt.session_id !== `session_${creationId}`) {
       throw new SessionCreateReceiptError(ErrorCode.PERSISTENCE_FAILURE, 'The session creation receipt has an invalid reserved session id.');
     }
   }
 
-  private conflict(body: SessionCreate): SessionCreateReceiptError {
+  private conflict(creationId: string): SessionCreateReceiptError {
     return new SessionCreateReceiptError(
       ErrorCode.SESSION_CREATE_IDEMPOTENCY_CONFLICT,
       'This creation_id was already used with a different session request body.',
-      { creation_id: body.creation_id, reason: 'body_mismatch' },
+      { creation_id: creationId, reason: 'body_mismatch' },
     );
   }
 
@@ -436,7 +456,7 @@ export function sessionCreateReceiptStorageScope(
   return `${storeScope}/session-create/${hashScope(sessionCreateReceiptIdentity(homeScope, connectionScope))}`;
 }
 
-export function sessionCreateReceiptFingerprint(body: SessionCreate): string {
+export function sessionCreateReceiptFingerprint(body: SessionCreate | Record<string, unknown>): string {
   return digest(canonicalJson(body));
 }
 

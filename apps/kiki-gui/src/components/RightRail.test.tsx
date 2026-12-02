@@ -713,7 +713,9 @@ describe('RightRail Run | Config tabs and decluttered layout', () => {
     const action = child.querySelector<HTMLButtonElement>('[data-rail-promote]');
     expect(action?.textContent).toBe('Open as thread');
     await act(async () => { action?.click(); });
-    expect(promoteAgent).toHaveBeenCalledExactlyOnceWith('sess-1', 'agent-1');
+    expect(promoteAgent).toHaveBeenCalledExactlyOnceWith('sess-1', 'agent-1', {
+      creation_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
+    });
   });
 });
 

@@ -2185,6 +2185,7 @@ describe('SessionController message closure', () => {
       through_message_id: 'm-user',
       expected_cursor: { seq: 10, epoch: 'epoch-1' },
       seed: undefined,
+      creation_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
     });
     expect(fork.id).toBe('session_fork');
 
@@ -2193,6 +2194,20 @@ describe('SessionController message closure', () => {
       through_message_id: 'm-user',
       expected_cursor: { seq: 10, epoch: 'epoch-1' },
       seed: 'fresh',
+      creation_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
+    });
+
+    client.forkSession.mockRejectedValueOnce(new ApiError({ code: 50001, msg: 'timeout', data: null, source: 'transport' }));
+    await expect(controller.forkFromMessage('m-user', 'compact')).rejects.toThrow('timeout');
+    const retryBody = client.forkSession.mock.calls.at(-1)![1] as { creation_id: string; expected_cursor: { seq: number; epoch: string } };
+    expect(retryBody.expected_cursor).toEqual({ seq: 10, epoch: 'epoch-1' });
+    (controller as unknown as { lastSeq: number }).lastSeq = 25;
+    await controller.forkFromMessage('m-user', 'compact');
+    expect(client.forkSession).toHaveBeenLastCalledWith('session_test', {
+      through_message_id: 'm-user',
+      expected_cursor: { seq: 10, epoch: 'epoch-1' },
+      seed: 'compact',
+      creation_id: retryBody.creation_id,
     });
     controller.close();
   });

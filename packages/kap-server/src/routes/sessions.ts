@@ -295,6 +295,7 @@ const sessionActionTailParamSchema = z.object({
 const sessionActionRequestSchema = z.preprocess(
   (value) => (value === undefined ? {} : value),
   z.object({
+    creation_id: z.string().uuid().transform((value) => value.toLowerCase()).optional(),
     title: z.string().min(1).optional(),
     metadata: z.record(z.string(), z.unknown()).optional(),
     seed: z.enum(['fresh', 'compact', 'verbatim']).optional(),
@@ -385,12 +386,13 @@ export function registerSessionsRoutes(
   onWorkspaceServed: ((workspace: string) => void | Promise<void>) | undefined,
   leaseRegistry: LeaseRegistry,
   externalClients?: import('../externalClients/host').ExternalClientHost,
+  sharedCreateReceipts?: SessionCreateReceiptStore,
 ): void {
   registerPersonaSettingsRoutes(app, core);
   registerSessionRecoverRoute(app, core);
   const overlayResourcesBySession = new Map<string, Set<string>>();
   const pendingOverlayCleanups = new Set<Promise<void>>();
-  const createReceipts = new SessionCreateReceiptStore(core);
+  const createReceipts = sharedCreateReceipts ?? new SessionCreateReceiptStore(core);
   const creationStatusRoute = defineRoute({
     method: 'GET', path: '/sessions/creation/:creation_id',
     params: z.object({ creation_id: z.string().uuid().transform((value) => value.toLowerCase()) }),
@@ -1443,6 +1445,8 @@ export function registerSessionsRoutes(
         [ErrorCode.SESSION_UNDO_UNAVAILABLE]: {},
         [ErrorCode.MESSAGE_ACTION_UNAVAILABLE]: {},
         [ErrorCode.SESSION_CURSOR_MISMATCH]: {},
+        [ErrorCode.SESSION_CREATE_IDEMPOTENCY_CONFLICT]: {},
+        [ErrorCode.SESSION_CREATE_OUTCOME_UNKNOWN]: {},
       },
       description: 'Run a session action',
       tags: ['sessions'],
@@ -1487,62 +1491,143 @@ export function registerSessionsRoutes(
 
         if (parsed.action === 'fork') {
           const body = forkSessionRequestSchema.parse(req.body);
-          const forkHandler = await programForSession(core.accessor, parsed.id);
-          if (forkHandler === undefined) {
-            throw new Error2(
-              ErrorCodes.SESSION_NOT_FOUND,
-              `session ${parsed.id} does not exist`,
-            );
-          }
-          const carry = body.carry;
-          let handle: ISessionScopeHandle;
-          if (body.through_message_id === undefined) {
-            handle = await core.accessor.get(ISessionManager).fork({
-              sourceSessionId: parsed.id,
-              title: body.title,
-              metadata: body.metadata,
-              seed: body.seed,
-              carry,
-            });
-          } else {
-            const throughMessageId = body.through_message_id;
-            handle = await withSessionOperation(core, parsed.id, async (source) => {
-              if (source === undefined) throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `session ${parsed.id} does not exist`);
-              const mutation = await source.accessor.get(ISessionHistoryMutationService).acquire();
-              try {
-                if (body.expected_cursor !== undefined && broadcaster !== undefined) await assertCursor(broadcaster, parsed.id, body.expected_cursor);
-                const entries = await loadMessageHistoryEntries(core, parsed.id);
-                const boundary = resolveForkMessageBoundary(entries, throughMessageId);
-                return await core.accessor.get(ISessionManager).fork({
-                  sourceSessionId: parsed.id, title: body.title, metadata: body.metadata, seed: body.seed, carry,
-                  throughMessageId, turnIndex: boundary.turnIndex, throughUserMessage: boundary.throughUserMessage,
+          const manager = core.accessor.get(ISessionManager);
+          const hasKnownForkTarget = async (sessionId: string, signal?: AbortSignal): Promise<boolean> => {
+            if (manager.get(sessionId) !== undefined) return true;
+            return (await core.accessor.get(ISessionIndex).get(sessionId, undefined, signal)) !== undefined;
+          };
+          const executeFork = async (forcedSessionId?: string, signal?: AbortSignal): Promise<Session> => {
+            if (forcedSessionId !== undefined && await hasKnownForkTarget(forcedSessionId)) {
+              throw new SessionCreateReceiptError(
+                ErrorCode.SESSION_CREATE_IDEMPOTENCY_CONFLICT,
+                `The reserved session id ${forcedSessionId} already exists.`,
+                { creation_id: body.creation_id, reason: 'session_id_exists' },
+              );
+            }
+            const forkHandler = await programForSession(core.accessor, parsed.id);
+            if (forkHandler === undefined) {
+              throw new Error2(
+                ErrorCodes.SESSION_NOT_FOUND,
+                `session ${parsed.id} does not exist`,
+              );
+            }
+            const carry = body.carry;
+            let handle: ISessionScopeHandle;
+            try {
+              if (body.through_message_id === undefined) {
+                handle = await manager.fork({
+                  sourceSessionId: parsed.id,
+                  newSessionId: forcedSessionId,
+                  title: body.title,
+                  metadata: body.metadata,
+                  seed: body.seed,
+                  carry,
+                  signal,
                 });
-              } finally {
-                mutation.dispose();
+              } else {
+                const throughMessageId = body.through_message_id;
+                handle = await withSessionOperation(core, parsed.id, async (source) => {
+                  signal?.throwIfAborted();
+                  if (source === undefined) throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `session ${parsed.id} does not exist`);
+                  const mutation = await source.accessor.get(ISessionHistoryMutationService).acquire();
+                  try {
+                    if (body.expected_cursor !== undefined && broadcaster !== undefined) await assertCursor(broadcaster, parsed.id, body.expected_cursor);
+                    const entries = await loadMessageHistoryEntries(core, parsed.id);
+                    const boundary = resolveForkMessageBoundary(entries, throughMessageId);
+                    return await manager.fork({
+                      sourceSessionId: parsed.id,
+                      newSessionId: forcedSessionId,
+                      title: body.title,
+                      metadata: body.metadata,
+                      seed: body.seed,
+                      carry,
+                      throughMessageId,
+                      turnIndex: boundary.turnIndex,
+                      throughUserMessage: boundary.throughUserMessage,
+                      signal,
+                    });
+                  } finally {
+                    mutation.dispose();
+                  }
+                }, signal);
               }
-            });
-          }
-          const meta = await handle.accessor.get(ISessionMetadata).read();
-          const ctx = handle.accessor.get(ISessionContext);
-          const session = toWireSession(
-            { ...meta, workspaceId: ctx.workspaceId },
-            ctx.cwd,
-            resolveSessionFacts(core, meta.id),
-          );
-          core.accessor.get(IEventService).publish(
-            new SessionCreated({ payload: { agentId: 'main', sessionId: session.id, session } }),
-          );
-          const cursor = await broadcaster?.getCursor(meta.id);
-          requestLog(req)?.info(
-            { session_id: parsed.id, action: 'fork', new_session_id: session.id },
-            'session action completed',
-          );
-          reply.send(okEnvelope(
-            cursor === undefined
+            } catch (error) {
+              if (forcedSessionId !== undefined && isError2(error) && error.code === ErrorCodes.SESSION_ALREADY_EXISTS) {
+                throw new SessionCreateReceiptError(
+                  ErrorCode.SESSION_CREATE_IDEMPOTENCY_CONFLICT,
+                  `The reserved session id ${forcedSessionId} already exists.`,
+                  { creation_id: body.creation_id, reason: 'session_id_exists' },
+                );
+              }
+              throw error;
+            }
+            const meta = await handle.accessor.get(ISessionMetadata).read();
+            const ctx = handle.accessor.get(ISessionContext);
+            const session = toWireSession(
+              { ...meta, workspaceId: ctx.workspaceId },
+              ctx.cwd,
+              resolveSessionFacts(core, meta.id),
+            );
+            core.accessor.get(IEventService).publish(
+              new SessionCreated({ payload: { agentId: 'main', sessionId: session.id, session } }),
+            );
+            const cursor = await broadcaster?.getCursor(meta.id).catch(() => undefined);
+            requestLog(req)?.info(
+              { session_id: parsed.id, action: 'fork', new_session_id: session.id },
+              'session action completed',
+            );
+            return cursor === undefined
               ? session
-              : { ...session, last_seq: cursor.seq, attention_cursor: toAttentionCursor(cursor) },
-            req.id,
-          ));
+              : { ...session, last_seq: cursor.seq, attention_cursor: toAttentionCursor(cursor) };
+          };
+
+          let cancelled = false;
+          try {
+            const result = await withReplyCloseSignal(
+              reply,
+              async (signal) => {
+                try {
+                  const forked = body.creation_id !== undefined
+                    ? await createReceipts.runForAction(
+                        sessionCreateConnectionScope({ peer: peerAudience(req)?.grantId, web: webPrincipal(req)?.sessionId }),
+                        body.creation_id,
+                        {
+                          action: 'fork',
+                          source_session_id: parsed.id,
+                          title: body.title,
+                          metadata: body.metadata,
+                          seed: body.seed,
+                          carry: body.carry,
+                          through_message_id: body.through_message_id,
+                          expected_cursor: body.expected_cursor,
+                          creation_id: body.creation_id,
+                        },
+                        (forcedSessionId) => executeFork(forcedSessionId),
+                        (error) => {
+                          const mapped = mapSessionError(req, error);
+                          return { code: mapped.code, message: mapped.msg, details: mapped.details };
+                        },
+                        async (sessionId) => (await hasKnownForkTarget(sessionId, signal)) ? 'present' : 'absent',
+                        signal,
+                      )
+                    : await executeFork(undefined, signal);
+                  if (signal.aborted) {
+                    cancelled = true;
+                    return undefined;
+                  }
+                  return forked;
+                } catch (error) {
+                  if (signal.aborted) cancelled = true;
+                  throw error;
+                }
+              },
+              req,
+            );
+            if (!cancelled && result !== undefined) reply.send(okEnvelope(result, req.id));
+          } catch (error) {
+            if (cancelled) return;
+            throw error;
+          }
           return;
         }
 
@@ -1601,13 +1686,15 @@ export function registerSessionsRoutes(
         }
 
         if (parsed.action === 'btw') {
-          await withSessionOperation(core, parsed.id, async (session) => {
+          await withReplyCloseSignal(reply, (signal) => withSessionOperation(core, parsed.id, async (session) => {
+            signal.throwIfAborted();
             if (session === undefined) throw new Error2(ErrorCodes.SESSION_NOT_FOUND, `session ${parsed.id} does not exist`);
             const main = await ensureMainAgent(session);
+            signal.throwIfAborted();
             await ensurePromptAuthReady(session, main.accessor);
-            const agentId = await session.accessor.get(ISessionBtwService).start();
-            reply.send(okEnvelope({ agent_id: agentId }, req.id));
-          });
+            const agentId = await session.accessor.get(ISessionBtwService).start(signal);
+            if (!signal.aborted) reply.send(okEnvelope({ agent_id: agentId }, req.id));
+          }, signal), req);
           return;
         }
 
@@ -3204,10 +3291,10 @@ export async function liveWireSession(
   const meta = await handle.accessor.get(ISessionMetadata).read();
   const ctx = handle.accessor.get(ISessionContext);
   const session = toWireSession({ ...meta, workspaceId: ctx.workspaceId }, ctx.cwd, resolveSessionFacts(core, meta.id));
-  const cursor = await broadcaster?.getCursor(meta.id);
+  const cursor = await broadcaster?.getCursor(meta.id).catch(() => undefined);
   return cursor === undefined
     ? session
     : { ...session, last_seq: cursor.seq, attention_cursor: toAttentionCursor(cursor) };
 }
 
-export { sendMappedError as sendSessionError };
+export { mapSessionError, sendMappedError as sendSessionError };
