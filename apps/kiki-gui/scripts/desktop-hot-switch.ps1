@@ -66,7 +66,17 @@ function Read-OwnerToken([string]$SpaceHome, [switch]$AllowMissing) {
     return $rawToken
 }
 
-function Call-Local([object]$Server, [string]$Path, [object]$Body = $null, [int]$TimeoutSeconds = 60, [string]$Token = $null) {
+function Get-HttpStatusCodeFromError([object]$ErrorRecord) {
+    if ($null -eq $ErrorRecord -or $null -eq $ErrorRecord.Exception) { return 0 }
+    $responseProperty = $ErrorRecord.Exception.PSObject.Properties['Response']
+    $response = if ($null -ne $responseProperty) { $responseProperty.Value } else { $null }
+    if ($null -eq $response) { return 0 }
+    try { return [int]$response.StatusCode } catch {
+        try { return [int]$response.StatusCode.value__ } catch { return 0 }
+    }
+}
+
+function Call-Local([object]$Server, [string]$Path, [object]$Body = $null, [int]$TimeoutSeconds = 60, [string]$Token = $null, [switch]$RetryTransient) {
     $effectiveToken = $Token
     if ([string]::IsNullOrWhiteSpace($effectiveToken) -and $null -ne $Server) {
         $tokProp = $Server.PSObject.Properties['ownerToken']
@@ -77,22 +87,45 @@ function Call-Local([object]$Server, [string]$Path, [object]$Body = $null, [int]
     if ([string]::IsNullOrWhiteSpace($effectiveToken)) { $effectiveToken = $ownerToken }
     $headers = @{ Authorization = 'Bearer ' + $effectiveToken }
     $url = 'http://127.0.0.1:{0}/api/{1}' -f $Server.port, $Path
-    if ($null -eq $Body) {
-        $reply = Invoke-RestMethod -Uri $url -Headers $headers -MaximumRedirection 0 -TimeoutSec 10
-    } else {
-        $reply = Invoke-RestMethod -Uri $url -Headers $headers -MaximumRedirection 0 -TimeoutSec $TimeoutSeconds -Method Post `
-            -ContentType 'application/json' -Body ($Body | ConvertTo-Json -Depth 6 -Compress)
+    $shouldRetry = ($null -eq $Body) -or [bool]$RetryTransient
+    $maxAttempts = if ($shouldRetry) { 3 } else { 1 }
+    $delaysMs = @(200, 400)
+    $reply = $null
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        try {
+            if ($null -eq $Body) {
+                $reply = Invoke-RestMethod -Uri $url -Headers $headers -MaximumRedirection 0 -TimeoutSec 10
+            } else {
+                $reply = Invoke-RestMethod -Uri $url -Headers $headers -MaximumRedirection 0 -TimeoutSec $TimeoutSeconds -Method Post `
+                    -ContentType 'application/json' -Body ($Body | ConvertTo-Json -Depth 6 -Compress)
+            }
+            break
+        } catch {
+            $respProp = $_.Exception.PSObject.Properties['Response']
+            $respVal = if ($null -ne $respProp) { $respProp.Value } else { $null }
+            $statusCode = if ($null -ne $respVal) {
+                try { [int]$respVal.StatusCode } catch { try { [int]$respVal.StatusCode.value__ } catch { 0 } }
+            } else { 0 }
+            $isNetworkEx = ($_.Exception -is [System.Net.WebException]) -or ($_.Exception.GetType().FullName -like '*HttpRequestException*')
+            $isTransientHttp = ($isNetworkEx -and ($statusCode -eq 0 -or $statusCode -in @(502, 503, 504)))
+            if ((-not $shouldRetry) -or (-not $isTransientHttp) -or ($attempt -ge $maxAttempts)) {
+                throw
+            }
+            Start-Sleep -Milliseconds $delaysMs[[Math]::Min($attempt - 1, $delaysMs.Count - 1)]
+        }
     }
+    if ($null -eq $reply) { throw ('{0}: empty response' -f $Path) }
     if ($reply.code -ne 0) { throw ('{0}: {1} ({2})' -f $Path, $reply.msg, $reply.code) }
     return $reply.data
 }
 
 function Execution([object]$Server, [string]$Id, [string]$Method, [object[]]$Arguments = @()) {
     $timeout = if ($Method -in @('resume', 'cancelPause')) { 120 } else { 60 }
+    $isIdempotent = $Method -in @('read', 'pause', 'resume', 'cancelPause')
     Call-Local $Server 'klient/call' @{
         procedure = @{ scope = 'session'; sessionId = $Id; service = 'sessionExecutionControl'; method = $Method }
         params = $Arguments
-    } $timeout
+    } $timeout -RetryTransient:$isIdempotent
 }
 
 function Lifecycle([object]$Server, [string]$Action, [bool]$InterruptWork = $false) {
@@ -480,27 +513,48 @@ function Get-RuntimeServerBinaryInfo([string]$BinaryPath, [string]$CommandLine =
     return $null
 }
 
-function Find-Server([string]$SpaceHome = $homePath, [string]$SpaceToken = $null, [switch]$AllowHeadless) {
+function Find-Server([string]$SpaceHome = $homePath, [string]$SpaceToken = $null, [switch]$AllowHeadless, [switch]$TolerateTransientProbe) {
     $spaceInstances = Join-Path $SpaceHome 'server\instances'
     $effectiveToken = if (-not [string]::IsNullOrWhiteSpace($SpaceToken)) { $SpaceToken } else { $ownerToken }
     if ([string]::IsNullOrWhiteSpace($effectiveToken)) { return $null }
     $matches = @(
         foreach ($file in Get-ChildItem -LiteralPath $spaceInstances -Filter '*.json' -File -ErrorAction SilentlyContinue) {
-            $instance = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json
-            $instHost = [string](Get-ObjectProperty $instance 'host')
-            $instPort = [int](Get-ObjectProperty $instance 'port')
-            if ($instHost -notin @('127.0.0.1', 'localhost') -or $instPort -le 0) { continue }
-            $instPid = [int](Get-ObjectProperty $instance 'pid')
-            $instServerId = [string](Get-ObjectProperty $instance 'server_id')
-            $process = Get-Process -Id $instPid -ErrorAction SilentlyContinue
-            if ($null -eq $process -or $file.BaseName -cne $instServerId) { continue }
-            $startedAt = ([DateTimeOffset]$process.StartTime).ToUnixTimeMilliseconds()
-            if ([Math]::Abs($startedAt - [long](Get-ObjectProperty $instance 'started_at')) -gt 60000) { continue }
-            $binary = Get-ProcessPathSafe $process
-            $binaryInfo = Get-RuntimeServerBinaryInfo $binary
-            if ($null -eq $binaryInfo) { continue }
+            $instance = $null
+            $process = $null
+            $binaryInfo = $null
+            $instServerId = ''
+            try {
+                $rawJson = Get-Content -LiteralPath $file.FullName -Raw -ErrorAction Stop
+                if ([string]::IsNullOrWhiteSpace($rawJson)) { continue }
+                $instance = $rawJson | ConvertFrom-Json
+                $instHost = [string](Get-ObjectProperty $instance 'host')
+                $instPort = [int](Get-ObjectProperty $instance 'port')
+                if ($instHost -notin @('127.0.0.1', 'localhost') -or $instPort -le 0) { continue }
+                $instPid = [int](Get-ObjectProperty $instance 'pid')
+                $instServerId = [string](Get-ObjectProperty $instance 'server_id')
+                $process = Get-Process -Id $instPid -ErrorAction SilentlyContinue
+                if ($null -eq $process -or $process.HasExited -or $file.BaseName -cne $instServerId) { continue }
+                $startedAt = ([DateTimeOffset]$process.StartTime).ToUnixTimeMilliseconds()
+                if ([Math]::Abs($startedAt - [long](Get-ObjectProperty $instance 'started_at')) -gt 60000) { continue }
+                $binary = Get-ProcessPathSafe $process
+                $binaryInfo = Get-RuntimeServerBinaryInfo $binary
+                if ($null -eq $binaryInfo) { continue }
+            } catch {
+                Write-Verbose ("Skipping unreadable or exited server registration {0}: {1}" -f $file.Name, $_.Exception.Message)
+                continue
+            }
             $instance | Add-Member -NotePropertyName ownerToken -NotePropertyValue $effectiveToken -Force
-            $meta = Call-Local $instance 'meta' $null 10 $effectiveToken
+            $meta = $null
+            try {
+                $meta = Call-Local $instance 'meta' $null 10 $effectiveToken
+            } catch {
+                $statusCode = Get-HttpStatusCodeFromError $_
+                if ($TolerateTransientProbe -and ($statusCode -notin @(401, 403))) {
+                    Write-Verbose ("Skipping transient /api/meta probe failure for {0}: {1}" -f $file.Name, $_.Exception.Message)
+                    continue
+                }
+                throw
+            }
             $metaServerId = [string](Get-ObjectProperty $meta 'server_id')
             $metaDesktopManaged = [bool](Get-ObjectProperty $meta 'desktop_managed')
             $metaBypassAuth = [bool](Get-ObjectProperty $meta 'dangerous_bypass_auth')
@@ -508,8 +562,12 @@ function Find-Server([string]$SpaceHome = $homePath, [string]$SpaceToken = $null
             $instBuildId = [string](Get-ObjectProperty $instance 'build_id')
             if ($metaServerId -cne $instServerId -or ((-not $AllowHeadless) -and (-not $metaDesktopManaged)) -or $metaBypassAuth `
                 -or $metaBuildId -cne $instBuildId) { throw 'The local service identity does not match its registration.' }
-            $process.EnableRaisingEvents = $true
-            $null = $process.Handle
+            try {
+                $process.EnableRaisingEvents = $true
+                $null = $process.Handle
+            } catch {
+                continue
+            }
             [pscustomobject]@{
                 kikiHome = $SpaceHome
                 ownerToken = $effectiveToken
@@ -911,6 +969,10 @@ function Get-RecordedSpaces([object]$StateObj) {
 }
 
 function Stop-SpaceServerGracefully([object]$ServerInfo, [bool]$InterruptWork = $false, [object]$LastLifecycle = $null) {
+    if ($null -ne $ServerInfo -and $null -ne $ServerInfo.process) {
+        try { $ServerInfo.process.Refresh() } catch {}
+        if ($ServerInfo.process.HasExited) { return }
+    }
     $isLifecycleManaged = [bool](Get-ObjectProperty $ServerInfo.meta 'desktop_managed') -or [bool](Get-ObjectProperty $LastLifecycle 'managed')
     if ($isLifecycleManaged) {
         if ($InterruptWork) {
@@ -923,19 +985,36 @@ function Stop-SpaceServerGracefully([object]$ServerInfo, [bool]$InterruptWork = 
                 Write-Warning ("Lifecycle 'update' (interrupt_work=true) failed ({0}): {1}. Proceeding to bounded shutdown." -f $ServerInfo.kikiHome, $_.Exception.Message)
             }
         } else {
-            Lifecycle $ServerInfo.instance 'update' | Out-Null
+            try {
+                Lifecycle $ServerInfo.instance 'update' | Out-Null
+            } catch {
+                $statusCode = Get-HttpStatusCodeFromError $_
+                if ($statusCode -eq 0 -and $null -ne $ServerInfo.process) {
+                    try { $null = $ServerInfo.process.WaitForExit(1000); $ServerInfo.process.Refresh() } catch {}
+                    if ($ServerInfo.process.HasExited) {
+                        Write-Warning ("Managed service ({0}) exited while requesting graceful update; continuing." -f $ServerInfo.kikiHome)
+                        return
+                    }
+                }
+                throw
+            }
         }
         return
     }
     try {
         Call-Local $ServerInfo.instance 'shutdown' @{} 15 $ServerInfo.ownerToken | Out-Null
     } catch {
-        $responseProperty = $_.Exception.PSObject.Properties['Response']
-        $response = if ($null -ne $responseProperty) { $responseProperty.Value } else { $null }
-        $statusCode = if ($null -ne $response) { try { [int]$response.StatusCode } catch { 0 } } else { 0 }
+        $statusCode = Get-HttpStatusCodeFromError $_
         if ($statusCode -eq 404) {
             Lifecycle $ServerInfo.instance 'update' $InterruptWork | Out-Null
             return
+        }
+        if ($statusCode -eq 0 -and $null -ne $ServerInfo.process) {
+            try { $null = $ServerInfo.process.WaitForExit(1000); $ServerInfo.process.Refresh() } catch {}
+            if ($ServerInfo.process.HasExited) {
+                Write-Warning ("Headless service ({0}) exited while requesting shutdown; continuing." -f $ServerInfo.kikiHome)
+                return
+            }
         }
         if ($InterruptWork) {
             Write-Warning ("Headless shutdown failed ({0}): {1}. Proceeding to bounded shutdown." -f $ServerInfo.kikiHome, $_.Exception.Message)
@@ -1383,7 +1462,12 @@ function Wait-ForAllExits([object[]]$SpacePlans) {
     foreach ($plan in $SpacePlans) {
         $null = $plannedHomeKeys.Add(([string]$plan.kikiHome).ToLowerInvariant())
         foreach ($sh in @($plan.shells)) {
-            if ($null -ne $sh) { $null = $plannedShellPids.Add([int]$sh.Id) }
+            if ($null -ne $sh) {
+                $null = $plannedShellPids.Add([int]$sh.Id)
+                foreach ($shellTreePid in @(Get-ProcessTreePids @([int]$sh.Id))) {
+                    if ($shellTreePid -ne [int]$sh.Id) { $null = $ownedWorkerPids.Add($shellTreePid) }
+                }
+            }
         }
         $oldServer = $plan.server
         $null = $serverPidSet.Add([int]$oldServer.process.Id)
@@ -1478,7 +1562,14 @@ function Wait-ForAllExits([object[]]$SpacePlans) {
         try { $entry.process.EnableRaisingEvents = $true; $null = $entry.process.Handle } catch {}
         Close-DesktopShell $entry.process $entry.kikiHome
     }
-    $otherActive = @(Get-OtherActiveServerPids @())
+    # Allow dying Chromium subprocesses / active server handles a short bounded drain before checking remaining active processes.
+    $activeDrainDeadline = [DateTime]::UtcNow.AddSeconds(5)
+    $otherActive = @()
+    while ($true) {
+        $otherActive = @(Get-OtherActiveServerPids @())
+        if ($otherActive.Count -eq 0 -or [DateTime]::UtcNow -ge $activeDrainDeadline) { break }
+        Start-Sleep -Milliseconds 200
+    }
     if ($otherActive.Count -gt 0) {
         throw ("Another Kiki home/instance is holding active\kiki-server.exe (PIDs: {0}); cannot sync active runtime." -f ($otherActive -join ', '))
     }
@@ -1536,7 +1627,7 @@ function Await-AllReleases([object[]]$SpaceStates, [string]$ReleaseId, [string]$
             if ($readyByKey.ContainsKey($key)) { continue }
             $spaceToken = $TokensByHome[$key]
             $isHeadlessSpace = -not [bool]$spaceState.hadDesktop
-            $new = Find-Server $spaceState.kikiHome $spaceToken -AllowHeadless:$isHeadlessSpace
+            $new = Find-Server $spaceState.kikiHome $spaceToken -AllowHeadless:$isHeadlessSpace -TolerateTransientProbe
             if ($null -ne $new) {
                 $newServerId = [string](Get-ObjectProperty $new.meta 'server_id')
                 $newHomeId = [string](Get-ObjectProperty $new.meta 'server_home_id')
@@ -1783,46 +1874,84 @@ function Release-OurPauses([object]$Target, [bool]$AllowCancel, [object[]]$Sessi
     $failureRecords = @()
     foreach ($item in $sessionList) {
         if ($null -eq $item) { continue }
-        try {
-            $actual = Execution $Target.instance $item.id 'read'
-            if ((Get-ObjectProperty $actual 'pauseOperationId') -cne $item.pauseId) { continue }
-            $action = switch ($actual.phase) {
-                'running' { continue }
-                'idle' { if ($AllowCancel) { continue } else { throw "Session $($item.id) needs inspection: $($actual.phase)." } }
-                'paused' { 'resume' }
-                'pausing' { if ($AllowCancel) { 'cancelPause' } else { throw "Session $($item.id) is still pausing." } }
-                'failed' {
-                    if ($null -ne (Get-ObjectProperty $actual 'pausedAt')) { 'resume' }
-                    elseif ($AllowCancel) { 'cancelPause' }
-                    else { throw "Session $($item.id) needs inspection: $($actual.phase)." }
-                }
-                default { throw "Session $($item.id) needs inspection: $($actual.phase)." }
-            }
-            if (!$action) { continue }
-            $result = Execution $Target.instance $item.id $action @(@{ operationId = "$($item.pauseId):$action"; pauseOperationId = $item.pauseId })
-            if ($result.phase -ne 'running' -and (-not ($AllowCancel -and $result.phase -eq 'idle'))) {
-                throw "Session $($item.id) did not return to running."
-            }
-            $resumed += [string]$item.id
-            Write-Host "Continued $($item.id)"
-        } catch {
-            $msg = $_.Exception.Message
-            $recoveredConcurrently = $false
+        $maxReleaseAttempts = 4
+        $releasedItem = $false
+        $lastErrMsg = ''
+        for ($attempt = 1; $attempt -le $maxReleaseAttempts; $attempt++) {
             try {
-                $recheck = Execution $Target.instance $item.id 'read'
-                if ($recheck.phase -eq 'running' -or ($AllowCancel -and $recheck.phase -eq 'idle')) {
-                    $recoveredConcurrently = $true
+                $actual = Execution $Target.instance $item.id 'read'
+                if ((Get-ObjectProperty $actual 'pauseOperationId') -cne $item.pauseId) {
+                    $releasedItem = $true
+                    break
                 }
-            } catch {}
-            if ($recoveredConcurrently) {
+                $action = switch ($actual.phase) {
+                    'running' { $releasedItem = $true; $null }
+                    'idle' { if ($AllowCancel) { $releasedItem = $true; $null } else { throw "Session $($item.id) needs inspection: $($actual.phase)." } }
+                    'paused' { 'resume' }
+                    'pausing' {
+                        if ($AllowCancel) { 'cancelPause' }
+                        elseif ($attempt -lt $maxReleaseAttempts) { '__retry__' }
+                        else { throw "Session $($item.id) is still pausing." }
+                    }
+                    'resuming' {
+                        if ($attempt -lt $maxReleaseAttempts) { '__retry__' }
+                        else { throw "Session $($item.id) needs inspection: $($actual.phase)." }
+                    }
+                    'failed' {
+                        if ($null -ne (Get-ObjectProperty $actual 'pausedAt')) { 'resume' }
+                        elseif ($AllowCancel) { 'cancelPause' }
+                        else { throw "Session $($item.id) needs inspection: $($actual.phase)." }
+                    }
+                    default { throw "Session $($item.id) needs inspection: $($actual.phase)." }
+                }
+                if ($action -eq '__retry__') {
+                    Start-Sleep -Milliseconds 750
+                    continue
+                }
+                if ($releasedItem -or !$action) { break }
+                $result = Execution $Target.instance $item.id $action @(@{ operationId = "$($item.pauseId):$action"; pauseOperationId = $item.pauseId })
+                if ($result.phase -ne 'running' -and (-not ($AllowCancel -and $result.phase -eq 'idle'))) {
+                    throw "Session $($item.id) did not return to running."
+                }
                 $resumed += [string]$item.id
-                Write-Host "Continued $($item.id) (already active after concurrent recovery)"
-                continue
+                $releasedItem = $true
+                Write-Host "Continued $($item.id)"
+                break
+            } catch {
+                $lastErrMsg = $_.Exception.Message
+                $recoveredConcurrently = $false
+                try {
+                    $recheck = Execution $Target.instance $item.id 'read'
+                    if ($recheck.phase -eq 'running' -or ($AllowCancel -and $recheck.phase -eq 'idle')) {
+                        $recoveredConcurrently = $true
+                    }
+                } catch {}
+                if ($recoveredConcurrently) {
+                    $resumed += [string]$item.id
+                    $releasedItem = $true
+                    Write-Host "Continued $($item.id) (already active after concurrent recovery)"
+                    break
+                }
+                $respProp = $_.Exception.PSObject.Properties['Response']
+                $respVal = if ($null -ne $respProp) { $respProp.Value } else { $null }
+                $statusCode = if ($null -ne $respVal) {
+                    try { [int]$respVal.StatusCode } catch { try { [int]$respVal.StatusCode.value__ } catch { 0 } }
+                } else { 0 }
+                $isNetworkEx = ($_.Exception -is [System.Net.WebException]) -or ($_.Exception.GetType().FullName -like '*HttpRequestException*')
+                $isTransient = ($isNetworkEx -and ($statusCode -eq 0 -or $statusCode -in @(502, 503, 504)))
+                if ($isTransient -and $attempt -lt $maxReleaseAttempts) {
+                    Write-Verbose ("Retrying pause release for {0} (attempt {1}/{2}): {3}" -f $item.id, $attempt, $maxReleaseAttempts, $lastErrMsg)
+                    Start-Sleep -Milliseconds 1000
+                    continue
+                }
+                break
             }
-            Write-Warning "Failed to release pause on $($item.id): $msg"
-            $failures += "$($item.id): $msg"
+        }
+        if (-not $releasedItem) {
+            Write-Warning "Failed to release pause on $($item.id): $lastErrMsg"
+            $failures += "$($item.id): $lastErrMsg"
             $spaceHomeVal = Get-ObjectProperty $Target 'kikiHome'
-            $failureRecords += [ordered]@{ sessionId = [string]$item.id; kikiHome = $spaceHomeVal; error = $msg }
+            $failureRecords += [ordered]@{ sessionId = [string]$item.id; kikiHome = $spaceHomeVal; error = $lastErrMsg }
         }
     }
     if ($ReturnResult) {
@@ -2256,8 +2385,22 @@ if (-not $Detach -and -not $Recover) {
     Assert-NotForegroundSelfTermination
 }
 
+function Open-HotSwitchLock([string]$LockFilePath, [int]$WaitSeconds = 15) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($WaitSeconds)
+    while ($true) {
+        try {
+            return [IO.File]::Open($LockFilePath, 'OpenOrCreate', 'ReadWrite', 'None')
+        } catch {
+            if ([DateTime]::UtcNow -ge $deadline) {
+                throw ("Could not acquire hot-switch lock ({0}) within {1}s: {2}" -f $LockFilePath, $WaitSeconds, $_.Exception.Message)
+            }
+            Start-Sleep -Milliseconds 150
+        }
+    }
+}
+
 [IO.Directory]::CreateDirectory($runtime) | Out-Null
-$lock = [IO.File]::Open((Join-Path $runtime 'hot-switch.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+$lock = Open-HotSwitchLock (Join-Path $runtime 'hot-switch.lock') 15
 $pauseOwnersByHome = @{}
 $script:report = $null
 try {
@@ -2690,22 +2833,36 @@ try {
         if ($NoInterruptAfterSettle -or (-not $InterruptAfterSettle)) { $invokeArgs += '-NoInterruptAfterSettle' }
         $runnerBody = @(
             "`$ErrorActionPreference = 'Stop'",
-            "foreach (`$staleKey in @('KIKI_BUILD_ID','KIKI_BUILD_CHANNEL','KIKI_DESKTOP_BUNDLED','KIKI_DESKTOP_OAUTH_HOME','KIKI_RUNTIME_MANAGED','KIKI_NO_RELEASE_REDIRECT','KIKI_SQLITE_INDEXER_SEA','KIKI_SQLITE_QUERY_WORKER_PATH','KIKI_HISTORY_NAVIGATION_WORKER_ENTRY','KIKI_HISTORY_IMPORT_ENTRY','KIKI_PLUGIN_HOST_RUNNER','KIKI_SOURCE_OWNED_ADAPTER_ROOT','KIKI_WINDOWS_PROCESS_HELPER','KIKI_CLI','ELECTRON_RUN_AS_NODE')) { [Environment]::SetEnvironmentVariable(`$staleKey, `$null, 'Process') }",
+            "foreach (`$staleKey in @('KIKI_BUILD_ID','KIKI_BUILD_CHANNEL','KIKI_DESKTOP_BUNDLED','KIKI_DESKTOP_OAUTH_HOME','KIKI_RUNTIME_MANAGED','KIKI_NO_RELEASE_REDIRECT','KIKI_SQLITE_INDEXER_SEA','KIKI_SQLITE_QUERY_WORKER_PATH','KIKI_HISTORY_NAVIGATION_WORKER_ENTRY','KIKI_HISTORY_IMPORT_ENTRY','KIKI_PLUGIN_HOST_RUNNER','KIKI_SOURCE_OWNED_ADAPTER_ROOT','KIKI_WINDOWS_PROCESS_HELPER','KIKI_CLI','ELECTRON_RUN_AS_NODE','NODE_OPTIONS')) { [Environment]::SetEnvironmentVariable(`$staleKey, `$null, 'Process') }",
             "`$env:KIKI_HOME = $(& $esc $homePath)",
             "`$logPath = $(& $esc $logPath)",
-            "[IO.File]::WriteAllText(`$logPath, '', (New-Object Text.UTF8Encoding(`$false)))",
+            "`$reportPath = $(& $esc $reportPath)",
+            "[IO.File]::WriteAllText(`$logPath, ('[{0}] detached hot-switch worker started (pid={1}, delay={2}s, target={3})' -f [DateTime]::UtcNow.ToString('o'), `$PID, $DetachDelaySeconds, $(& $esc $targetRelease)) + `"`r`n`", (New-Object Text.UTF8Encoding(`$false)))",
             "Start-Sleep -Seconds $DetachDelaySeconds",
             "`$failed = `$false",
+            "`$detachError = `$null",
             "& {",
+            "    Write-Host ('[{0}] invoking hot-switch worker...' -f [DateTime]::UtcNow.ToString('o'))",
             "    try {",
             "        & $(& $esc $entryScript) $($invokeArgs -join ' ')",
+            "        Write-Host ('[{0}] hot-switch worker finished cleanly.' -f [DateTime]::UtcNow.ToString('o'))",
             "    } catch {",
             "        `$script:failed = `$true",
+            "        `$script:detachError = `$_.Exception.Message",
             "        `$posMsg = if (`$null -ne `$_.InvocationInfo) { `$_.InvocationInfo.PositionMessage } else { '' }",
             "        Write-Error (`"{0}``n{1}``n{2}`" -f `$_.Exception.Message, `$posMsg, `$_.ScriptStackTrace) -ErrorAction Continue",
             "    }",
             "} *>&1 | Out-File -LiteralPath `$logPath -Encoding utf8 -Append -Width 4096",
-            "if (`$failed) { exit 1 }"
+            "if (`$failed) {",
+            "    try {",
+            "        `$rep = if (Test-Path -LiteralPath `$reportPath -PathType Leaf) { Get-Content -LiteralPath `$reportPath -Raw | ConvertFrom-Json } else { `$null }",
+            "        if (`$null -eq `$rep -or `$rep.outcome -eq 'in_progress') {",
+            "            `$fallbackReport = [ordered]@{ schemaVersion = 1; finishedAtUtc = [DateTime]::UtcNow.ToString('o'); outcome = 'detach_failed'; runtimeRoot = $(& $esc $runtime); kikiHome = $(& $esc $homePath); targetReleaseId = $(& $esc $targetRelease); error = `$detachError }",
+            "            [IO.File]::WriteAllText(`$reportPath, (`$fallbackReport | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding(`$false)))",
+            "        }",
+            "    } catch {}",
+            "    exit 1",
+            "}"
         ) -join "`r`n"
         [IO.File]::WriteAllText($runnerPs1, $runnerBody + "`r`n", (New-Object Text.UTF8Encoding($false)))
         $vbsCmd = '""{0}"" -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ""{1}""' -f $psExe, $runnerPs1
@@ -2815,24 +2972,28 @@ try {
             $plan.lastLifecycle = $lifecycle
             foreach ($id in @($lifecycle.work_pending)) {
                 $noteKey = '{0}|{1}' -f $plan.key, $id
-                $control = Execution $plan.server.instance $id 'read'
-                if ($control.phase -eq 'running') {
-                    $item = [pscustomobject]@{ id = $id; pauseId = 'hot-switch:' + [guid]::NewGuid().ToString('N') }
-                    $spState.sessions = @($spState.sessions | Where-Object id -CNE $id) + @($item)
-                    if ($plan.isPrimary) { $state.sessions = @($spState.sessions) }
-                    Save-State
-                    Execution $plan.server.instance $id 'pause' @(@{ operationId = $item.pauseId }) | Out-Null
-                    Write-Host "Pausing $id"
-                } elseif ($control.phase -in @('failed', 'idle')) {
-                    if ($notedPhases[$noteKey] -cne $control.phase) {
-                        $notedPhases[$noteKey] = $control.phase
-                        Write-Host "Session $id is $($control.phase); no pause needed."
+                try {
+                    $control = Execution $plan.server.instance $id 'read'
+                    if ($control.phase -eq 'running') {
+                        $item = [pscustomobject]@{ id = $id; pauseId = 'hot-switch:' + [guid]::NewGuid().ToString('N') }
+                        $spState.sessions = @($spState.sessions | Where-Object id -CNE $id) + @($item)
+                        if ($plan.isPrimary) { $state.sessions = @($spState.sessions) }
+                        Save-State
+                        Execution $plan.server.instance $id 'pause' @(@{ operationId = $item.pauseId }) | Out-Null
+                        Write-Host "Pausing $id"
+                    } elseif ($control.phase -in @('failed', 'idle')) {
+                        if ($notedPhases[$noteKey] -cne $control.phase) {
+                            $notedPhases[$noteKey] = $control.phase
+                            Write-Host "Session $id is $($control.phase); no pause needed."
+                        }
+                    } elseif ($control.phase -eq 'resuming') {
+                        if ($notedPhases[$noteKey] -cne 'resuming') {
+                            $notedPhases[$noteKey] = 'resuming'
+                            Write-Host "Session $id is resuming; waiting up to settle deadline."
+                        }
                     }
-                } elseif ($control.phase -eq 'resuming') {
-                    if ($notedPhases[$noteKey] -cne 'resuming') {
-                        $notedPhases[$noteKey] = 'resuming'
-                        Write-Host "Session $id is resuming; waiting up to settle deadline."
-                    }
+                } catch {
+                    Write-Warning ("Transient settle probe error for session {0} ({1}): {2}; will re-check on next poll." -f $id, $plan.kikiHome, $_.Exception.Message)
                 }
             }
             $spacePending = @($lifecycle.work_pending)
@@ -2894,20 +3055,59 @@ try {
 
     # Persist 'stopping' BEFORE closing shells or sending the first 'update' request so any partial shutdown failure stays recoverable and never falls back to 'pausing' cleanup.
     $state.phase = 'stopping'; Save-State
-    foreach ($plan in $spacePlans) {
-        foreach ($shell in @($plan.shells)) {
-            Close-DesktopShell $shell $plan.kikiHome
-        }
-    }
-    foreach ($plan in $spacePlans) {
-        Stop-SpaceServerGracefully $plan.server ([bool]$plan.interruptedAfterSettle) $plan.lastLifecycle
-    }
-
-    Wait-ForAllExits $spacePlans
-    $state.phase = 'starting'; Save-State
-
     $recordedSpaces = @(Get-RecordedSpaces $state)
     $allHomes = @($recordedSpaces | ForEach-Object { [string]$_.kikiHome })
+    try {
+        foreach ($plan in $spacePlans) {
+            foreach ($shell in @($plan.shells)) {
+                Close-DesktopShell $shell $plan.kikiHome
+            }
+        }
+        foreach ($plan in $spacePlans) {
+            Stop-SpaceServerGracefully $plan.server ([bool]$plan.interruptedAfterSettle) $plan.lastLifecycle
+        }
+        Wait-ForAllExits $spacePlans
+    } catch {
+        $stopFailure = $_
+        Write-Warning ("Stopping old release {0} failed: {1}. Attempting automatic recovery to keep Kiki available." -f $state.oldReleaseId, $stopFailure.Exception.Message)
+        try {
+            $survivingByHome = @{}
+            foreach ($spState in $recordedSpaces) {
+                $k = ([string]$spState.kikiHome).ToLowerInvariant()
+                $srv = Find-Server ([string]$spState.kikiHome) $tokensByHome[$k] -AllowHeadless:(-not [bool]$spState.hadDesktop)
+                if ($null -ne $srv) { $survivingByHome[$k] = $srv }
+            }
+            if ($survivingByHome.Count -eq $recordedSpaces.Count) {
+                Clear-SwitchControlsForAllSpaces $survivingByHome $recordedSpaces $true
+                foreach ($spState in $recordedSpaces) {
+                    if ([bool]$spState.hadDesktop) {
+                        $k = ([string]$spState.kikiHome).ToLowerInvariant()
+                        $hasShellNow = (@(Find-ShellEntries | Where-Object { $_.kikiHome.ToLowerInvariant() -ceq $k }).Count -gt 0)
+                        if (-not $hasShellNow) {
+                            $null = Invoke-Launch $runtime ([string]$spState.kikiHome) -Background:$Background -PassHomeArg:([bool](Get-ObjectProperty $spState 'passHomeArg'))
+                        }
+                    }
+                }
+                $state.phase = 'complete'; Save-State
+                $script:report.outcome = 'rolled_back'
+                $script:report.postServerMeta = Format-ServerMetaReport $survivingByHome[$homePath.ToLowerInvariant()]
+            } elseif ($survivingByHome.Count -eq 0) {
+                Restore-OriginalRelease -RequireActiveSync
+                $rollbackLaunchers = Start-AllSpaces $recordedSpaces
+                $restoredByHome = Await-AllReleases $recordedSpaces $state.oldReleaseId $state.oldBuildId $rollbackLaunchers $tokensByHome
+                Clear-SwitchControlsForAllSpaces $restoredByHome $recordedSpaces $true
+                $null = Ensure-TrayHostRunning $recordedSpaces
+                $state.phase = 'complete'; Save-State
+                $script:report.outcome = 'rolled_back'
+                $script:report.postServerMeta = Format-ServerMetaReport $restoredByHome[$homePath.ToLowerInvariant()]
+            }
+        } catch {
+            Write-Warning ("Automatic recovery after stopping failure did not complete: {0}" -f $_.Exception.Message)
+        }
+        throw $stopFailure
+    }
+    $state.phase = 'starting'; Save-State
+
     $launchers = @{}
     $targetsByHome = @{}
     try {

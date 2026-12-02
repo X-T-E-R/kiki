@@ -30,6 +30,25 @@ function Get-FullPath([string]$Path) {
     return [IO.Path]::GetFullPath($Path)
 }
 
+function Invoke-FsOperationWithRetry([scriptblock]$Operation, [string]$Label = 'Filesystem operation', [int]$MaxAttempts = 6) {
+    $delaysMs = @(100, 200, 350, 500, 750, 1000)
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        try {
+            return & $Operation
+        }
+        catch {
+            $ex = $_.Exception
+            $isTransient = ($ex -is [System.IO.IOException]) -or ($ex -is [System.UnauthorizedAccessException])
+            if (-not $isTransient -or $attempt -ge $MaxAttempts) {
+                throw
+            }
+            $delayMs = $delaysMs[[Math]::Min($attempt - 1, $delaysMs.Count - 1)]
+            Write-Verbose ("{0} transient lock on attempt {1}/{2}: {3}; retrying in {4}ms." -f $Label, $attempt, $MaxAttempts, $ex.Message, $delayMs)
+            Start-Sleep -Milliseconds $delayMs
+        }
+    }
+}
+
 function Write-AtomicUtf8Json([string]$Path, [object]$Value) {
     $parent = Split-Path -Parent $Path
     [IO.Directory]::CreateDirectory($parent) | Out-Null
@@ -39,19 +58,19 @@ function Write-AtomicUtf8Json([string]$Path, [object]$Value) {
     [IO.File]::WriteAllText($temporary, $json, (New-Object Text.UTF8Encoding($false)))
     try {
         if (Test-Path -LiteralPath $Path -PathType Leaf) {
-            [IO.File]::Replace($temporary, $Path, $backup)
-            Remove-Item -LiteralPath $backup -Force
+            Invoke-FsOperationWithRetry { [IO.File]::Replace($temporary, $Path, $backup) } ("Replace $Path")
+            Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
         }
         else {
-            [IO.File]::Move($temporary, $Path)
+            Invoke-FsOperationWithRetry { [IO.File]::Move($temporary, $Path) } ("Move $Path")
         }
     }
     finally {
         if (Test-Path -LiteralPath $temporary) {
-            Remove-Item -LiteralPath $temporary -Force
+            Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
         }
         if (Test-Path -LiteralPath $backup) {
-            Remove-Item -LiteralPath $backup -Force
+            Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
         }
     }
 }
@@ -477,7 +496,8 @@ function Copy-DirectoryTreeStrict([string]$SourceDir, [string]$DestinationDir, [
         if (([IO.File]::GetAttributes($file) -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
             throw "Refusing to copy symlink or junction inside release payload: $file"
         }
-        [IO.File]::Copy($file, [IO.Path]::Combine($longDstDir, $name), $true)
+        $destFile = [IO.Path]::Combine($longDstDir, $name)
+        Invoke-FsOperationWithRetry { [IO.File]::Copy($file, $destFile, $true) } ("Copy $name")
     }
 }
 
@@ -493,7 +513,8 @@ function Sync-ActiveReleaseCore(
     [object]$NativeAddonsInfo = $null,
     [object]$V2Layout = $null,
     [object]$BundledNodeInfo = $null,
-    [string]$NodeRelativePath = ''
+    [string]$NodeRelativePath = '',
+    [int]$LockWaitSeconds = 10
 ) {
     $activePath = Get-ActivePath $RootPath
     $releasePath = Get-ReleasePath $RootPath $ReleaseId
@@ -573,8 +594,11 @@ function Sync-ActiveReleaseCore(
         }
     }
 
-    $running = @(Get-ActiveRuntimeProcesses $RootPath)
-    if ($running.Count -gt 0) {
+    $effectiveLockWaitSeconds = if ($SkipIfLocked) { 0 } else { [Math]::Max(0, $LockWaitSeconds) }
+    $lockDeadline = [DateTime]::UtcNow.AddSeconds($effectiveLockWaitSeconds)
+    while ($true) {
+        $running = @(Get-ActiveRuntimeProcesses $RootPath)
+        if ($running.Count -eq 0) { break }
         $pids = @($running | ForEach-Object { [int]$_.Id })
         if ($SkipIfLocked) {
             return [pscustomobject]@{
@@ -586,7 +610,11 @@ function Sync-ActiveReleaseCore(
                 LockingPids = $pids
             }
         }
-        throw ("Cannot sync active runtime at {0} while process(es) are running from it (PIDs: {1})." -f $activePath, ($pids -join ', '))
+        if ([DateTime]::UtcNow -ge $lockDeadline) {
+            $procDesc = @($running | ForEach-Object { '{0}({1})' -f $_.ProcessName, $_.Id }) -join ', '
+            throw ("Cannot sync active runtime at {0} while process(es) are running from it (PIDs: {1}; processes: {2})." -f $activePath, ($pids -join ', '), $procDesc)
+        }
+        Start-Sleep -Milliseconds 250
     }
 
     $lockCheckPaths = New-Object System.Collections.Generic.List[string]
@@ -609,21 +637,33 @@ function Sync-ActiveReleaseCore(
     $lockCheckPaths.Add($activeBuildInfo)
     $lockCheckPaths.Add($activeManifestPath)
     $checkedSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $uniqueLockCheckPaths = New-Object System.Collections.Generic.List[string]
     foreach ($checkPath in $lockCheckPaths) {
-        if (-not $checkedSet.Add($checkPath)) { continue }
-        if (-not (Test-FileExclusiveWritable $checkPath)) {
-            if ($SkipIfLocked) {
-                return [pscustomobject]@{
-                    Synced = $false
-                    AlreadyCurrent = $false
-                    Locked = $true
-                    ActivePath = $activePath
-                    ReleaseId = $ReleaseId
-                    LockingPids = @()
-                }
+        if ($checkedSet.Add($checkPath)) { $uniqueLockCheckPaths.Add($checkPath) }
+    }
+    while ($true) {
+        $lockedFile = $null
+        foreach ($checkPath in $uniqueLockCheckPaths) {
+            if (-not (Test-FileExclusiveWritable $checkPath)) {
+                $lockedFile = $checkPath
+                break
             }
-            throw "Cannot sync active runtime at $activePath because an active runtime file is locked."
         }
+        if ($null -eq $lockedFile) { break }
+        if ($SkipIfLocked) {
+            return [pscustomobject]@{
+                Synced = $false
+                AlreadyCurrent = $false
+                Locked = $true
+                ActivePath = $activePath
+                ReleaseId = $ReleaseId
+                LockingPids = @()
+            }
+        }
+        if ([DateTime]::UtcNow -ge $lockDeadline) {
+            throw "Cannot sync active runtime at $activePath because an active runtime file is locked ($lockedFile)."
+        }
+        Start-Sleep -Milliseconds 250
     }
 
     [IO.Directory]::CreateDirectory($activePath) | Out-Null
@@ -660,22 +700,22 @@ function Sync-ActiveReleaseCore(
                     }
                     $backupTarget = Join-Path $backupDir $existingEntry.Name
                     if ($existingEntry.PSIsContainer) {
-                        [IO.Directory]::Move($existingEntry.FullName, $backupTarget)
+                        Invoke-FsOperationWithRetry { [IO.Directory]::Move($existingEntry.FullName, $backupTarget) } ("Backup dir $($existingEntry.Name)")
                         $rollbackMoves.Add(@{ Kind = 'dir-backup'; Original = $existingEntry.FullName; Backup = $backupTarget })
                     }
                     else {
-                        [IO.File]::Move($existingEntry.FullName, $backupTarget)
+                        Invoke-FsOperationWithRetry { [IO.File]::Move($existingEntry.FullName, $backupTarget) } ("Backup file $($existingEntry.Name)")
                         $rollbackMoves.Add(@{ Kind = 'file-backup'; Original = $existingEntry.FullName; Backup = $backupTarget })
                     }
                 }
                 foreach ($stagedEntry in @(Get-ChildItem -LiteralPath $stageDir -Force)) {
                     $destTarget = Join-Path $activePath $stagedEntry.Name
                     if ($stagedEntry.PSIsContainer) {
-                        [IO.Directory]::Move($stagedEntry.FullName, $destTarget)
+                        Invoke-FsOperationWithRetry { [IO.Directory]::Move($stagedEntry.FullName, $destTarget) } ("Install dir $($stagedEntry.Name)")
                         $rollbackMoves.Add(@{ Kind = 'dir-installed'; Dest = $destTarget })
                     }
                     else {
-                        [IO.File]::Move($stagedEntry.FullName, $destTarget)
+                        Invoke-FsOperationWithRetry { [IO.File]::Move($stagedEntry.FullName, $destTarget) } ("Install file $($stagedEntry.Name)")
                         $rollbackMoves.Add(@{ Kind = 'file-installed'; Dest = $destTarget })
                     }
                 }
@@ -717,12 +757,12 @@ function Sync-ActiveReleaseCore(
                             }
                             'dir-backup' {
                                 if (Test-Path -LiteralPath $mv.Backup -PathType Container) {
-                                    [IO.Directory]::Move($mv.Backup, $mv.Original)
+                                    Invoke-FsOperationWithRetry { [IO.Directory]::Move($mv.Backup, $mv.Original) } 'Rollback dir'
                                 }
                             }
                             'file-backup' {
                                 if (Test-Path -LiteralPath $mv.Backup -PathType Leaf) {
-                                    [IO.File]::Move($mv.Backup, $mv.Original)
+                                    Invoke-FsOperationWithRetry { [IO.File]::Move($mv.Backup, $mv.Original) } 'Rollback file'
                                 }
                             }
                         }
@@ -795,8 +835,8 @@ function Sync-ActiveReleaseCore(
 
         try {
             foreach ($step in $replacePlan) {
-                if ($step.Had) { [IO.File]::Replace($step.Staged, $step.Dest, $step.Backup) }
-                else { [IO.File]::Move($step.Staged, $step.Dest) }
+                if ($step.Had) { Invoke-FsOperationWithRetry { [IO.File]::Replace($step.Staged, $step.Dest, $step.Backup) } ("Replace $($step.Dest)") }
+                else { Invoke-FsOperationWithRetry { [IO.File]::Move($step.Staged, $step.Dest) } ("Move $($step.Dest)") }
                 $rollbackItems.Add(@{ Kind = 'replace'; Had = $step.Had; Dest = $step.Dest; Backup = $step.Backup })
             }
             $allowedV1Names = @('kiki-desktop.exe', 'kiki-server.exe', 'build-info.txt', 'active-release.json')

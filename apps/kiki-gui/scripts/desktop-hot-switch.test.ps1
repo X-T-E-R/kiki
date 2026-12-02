@@ -1534,8 +1534,10 @@ public sealed class DesktopHotSwitchTestWebResponse : WebResponse
     Assert-Equal $goodCommit ([string]$detachedServer.meta.build_id) 'Detached controller hot-switch did not switch to the settings.json candidate.'
     $detachWaitDeadline = [DateTime]::UtcNow.AddSeconds(10)
     while ([DateTime]::UtcNow -lt $detachWaitDeadline) {
-        $detachState = Get-Content -LiteralPath $switchStatePath -Raw | ConvertFrom-Json
-        if ([string]$detachState.phase -eq 'complete') { break }
+        try {
+            $detachState = Get-Content -LiteralPath $switchStatePath -Raw | ConvertFrom-Json
+            if ([string]$detachState.phase -eq 'complete') { break }
+        } catch {}
         Start-Sleep -Milliseconds 200
     }
     Assert-Equal 'complete' ([string](Get-Content -LiteralPath $switchStatePath -Raw | ConvertFrom-Json).phase) 'Detached hot-switch did not complete its state record.'
