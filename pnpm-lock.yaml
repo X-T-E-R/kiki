@@ -39,7 +39,7 @@ overrides:
   serialize-javascript@>=6 <7.0.5: 7.0.5
   '@vue/server-renderer@>=3.5.0 <3.5.42': 3.5.42
   vue@>=3.5.0 <3.5.42: 3.5.42
-  '@nb-corp/nb-search': file:C:/Programs/AI/Search/systems/nb-search/.release-check/run-mx6jh58b-1ydg-DFZTSj/pack/nb-corp-nb-search-0.6.0.tgz
+  '@nb-corp/nb-search': https://github.com/NB-Corp/nb-search/releases/download/v0.6.0/nb-corp-nb-search-0.6.0.tgz
 
 patchedDependencies:
   '@google/genai@2.29.1':
@@ -581,8 +581,8 @@ importers:
         specifier: ^0.1.0
         version: 0.1.0
       '@nb-corp/nb-search':
-        specifier: file:C:/Programs/AI/Search/systems/nb-search/.release-check/run-mx6jh58b-1ydg-DFZTSj/pack/nb-corp-nb-search-0.6.0.tgz
-        version: file:C:/Programs/AI/Search/systems/nb-search/.release-check/run-mx6jh58b-1ydg-DFZTSj/pack/nb-corp-nb-search-0.6.0.tgz(playwright@1.60.0)
+        specifier: https://github.com/NB-Corp/nb-search/releases/download/v0.6.0/nb-corp-nb-search-0.6.0.tgz
+        version: https://github.com/NB-Corp/nb-search/releases/download/v0.6.0/nb-corp-nb-search-0.6.0.tgz(playwright@1.60.0)
       age-encryption:
         specifier: 0.3.1
         version: 0.3.1
@@ -914,8 +914,8 @@ importers:
         specifier: workspace:^
         version: link:../transcript-live
       '@nb-corp/nb-search':
-        specifier: file:C:/Programs/AI/Search/systems/nb-search/.release-check/run-mx6jh58b-1ydg-DFZTSj/pack/nb-corp-nb-search-0.6.0.tgz
-        version: file:C:/Programs/AI/Search/systems/nb-search/.release-check/run-mx6jh58b-1ydg-DFZTSj/pack/nb-corp-nb-search-0.6.0.tgz(playwright@1.60.0)
+        specifier: https://github.com/NB-Corp/nb-search/releases/download/v0.6.0/nb-corp-nb-search-0.6.0.tgz
+        version: https://github.com/NB-Corp/nb-search/releases/download/v0.6.0/nb-corp-nb-search-0.6.0.tgz(playwright@1.60.0)
       own-work:
         specifier: ^0.1.2
         version: 0.1.2
@@ -1017,8 +1017,8 @@ importers:
         specifier: ^0.1.0
         version: 0.1.0
       '@nb-corp/nb-search':
-        specifier: file:C:/Programs/AI/Search/systems/nb-search/.release-check/run-mx6jh58b-1ydg-DFZTSj/pack/nb-corp-nb-search-0.6.0.tgz
-        version: file:C:/Programs/AI/Search/systems/nb-search/.release-check/run-mx6jh58b-1ydg-DFZTSj/pack/nb-corp-nb-search-0.6.0.tgz(playwright@1.60.0)
+        specifier: https://github.com/NB-Corp/nb-search/releases/download/v0.6.0/nb-corp-nb-search-0.6.0.tgz
+        version: https://github.com/NB-Corp/nb-search/releases/download/v0.6.0/nb-corp-nb-search-0.6.0.tgz(playwright@1.60.0)
       ulid:
         specifier: ^3.0.1
         version: 3.0.2
@@ -2812,8 +2812,8 @@ packages:
     resolution: {integrity: sha512-CuX+R0kllESmACNOq2UYSokaBZKNA+bFN+yG0LUksCDVVnWzYgosE0efNZ+XMRa1BpCNplcooX080zSuYSwCKA==}
     engines: {node: '>=24.15.0'}
 
-  '@nb-corp/nb-search@file:C:/Programs/AI/Search/systems/nb-search/.release-check/run-mx6jh58b-1ydg-DFZTSj/pack/nb-corp-nb-search-0.6.0.tgz':
-    resolution: {integrity: sha512-0r+3qz3sk5zEUmIpyowNtY9ii62YVT1qsL87xnUENaXooPjKzWEI6srPpyDk0/YxcPPldYK4TEumLttmM5rHdQ==, tarball: file:C:/Programs/AI/Search/systems/nb-search/.release-check/run-mx6jh58b-1ydg-DFZTSj/pack/nb-corp-nb-search-0.6.0.tgz}
+  '@nb-corp/nb-search@https://github.com/NB-Corp/nb-search/releases/download/v0.6.0/nb-corp-nb-search-0.6.0.tgz':
+    resolution: {integrity: sha512-0r+3qz3sk5zEUmIpyowNtY9ii62YVT1qsL87xnUENaXooPjKzWEI6srPpyDk0/YxcPPldYK4TEumLttmM5rHdQ==, tarball: https://github.com/NB-Corp/nb-search/releases/download/v0.6.0/nb-corp-nb-search-0.6.0.tgz}
     version: 0.6.0
     engines: {node: '>=24.15.0'}
     hasBin: true
@@ -11680,7 +11680,7 @@ snapshots:
       - supports-color
       - utf-8-validate
 
-  '@nb-corp/nb-search@file:C:/Programs/AI/Search/systems/nb-search/.release-check/run-mx6jh58b-1ydg-DFZTSj/pack/nb-corp-nb-search-0.6.0.tgz(playwright@1.60.0)':
+  '@nb-corp/nb-search@https://github.com/NB-Corp/nb-search/releases/download/v0.6.0/nb-corp-nb-search-0.6.0.tgz(playwright@1.60.0)':
     dependencies:
       '@modelcontextprotocol/sdk': 1.32.0(zod@4.3.6)
       defuddle: 0.19.3
@@ -13004,7 +13004,7 @@ snapshots:
       obug: 2.1.1
       std-env: 4.0.0
       tinyrainbow: 3.1.0
-      vitest: 4.1.4(@types/node@22.19.17)(@vitest/coverage-v8@4.1.4)(jsdom@25.0.1)(msw@2.15.0(@types/node@22.19.17)(typescript@6.0.2))(vite@8.1.6(@types/node@22.19.17)(esbuild@0.27.7)(jiti@2.6.1)(tsx@4.21.0)(yaml@2.8.3))
+      vitest: 4.1.4(@types/node@24.19.4)(@vitest/coverage-v8@4.1.4)(jsdom@25.0.1)(msw@2.15.0(@types/node@24.19.4)(typescript@6.0.2))(vite@6.4.4(@types/node@24.19.4)(jiti@2.6.1)(lightningcss@1.32.0)(tsx@4.21.0)(yaml@2.8.3))
 
   '@vitest/expect@4.1.4':
     dependencies:
