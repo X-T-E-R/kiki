@@ -161,6 +161,22 @@ describe('history archive', () => {
     expect(readColdSnapshotBounded).not.toHaveBeenCalled();
   });
 
+  it('handles index unavailability during the workspace privacy filter without hiding other errors', async () => {
+    const { GlobalSearchError } = await import('../src/search/contract');
+    const { transcript } = fixture(false);
+    const search = vi.fn(async () => ({ items: [{ sessionId: 'example' }], hasMore: false, indexState: { state: 'ready' }, source: 'index' }));
+    const lookup = vi.fn<() => Promise<never>>()
+      .mockRejectedValueOnce(new GlobalSearchError('index_unavailable', 'workspace index unavailable'))
+      .mockRejectedValueOnce(new Error('unexpected filter failure'));
+    const core = { accessor: { get: (id: unknown) => id === ISessionIndex ? { get: lookup } : { search } } } as unknown as Scope;
+    const archive = historyArchiveSeed(() => core, () => transcript)[0]![1] as {
+      search(input: unknown): Promise<HistorySearchPage>;
+    };
+    const input = { query: 'needle', mode: 'terms', workspaceId: 'ws-a', pageSize: 5 };
+    await expect(archive.search(input)).resolves.toMatchObject({ items: [], incomplete: 'index_unavailable', coverage: { complete: false } });
+    await expect(archive.search(input)).rejects.toThrow('unexpected filter failure');
+  });
+
   it('reports unavailable workspace coverage without silently narrowing to the current session', async () => {
     const { archive, readColdSnapshotBounded } = fixture(false, true);
     const page = await archive.search({ query: '原话', mode: 'terms', workspaceId: 'ws-a', pageSize: 8 }) as HistorySearchPage;
