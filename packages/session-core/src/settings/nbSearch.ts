@@ -1,8 +1,10 @@
-import type {
-  NbSearchCapabilities,
-  NbSearchConfigPatch,
-  NbSearchSourceConfig,
-  NbSearchTestStatus,
+import {
+  customHttpOptionsSchema,
+  type NbSearchCapabilities,
+  type NbSearchConfigPatch,
+  type NbSearchProviderAuthMode,
+  type NbSearchSourceConfig,
+  type NbSearchTestStatus,
 } from '@kiki/protocol';
 
 import { LocalizedError } from '../i18n/locale';
@@ -152,10 +154,19 @@ export interface NbSearchExecutionDraft {
   readonly fetchMaxRedirects: string;
 }
 
+function asAuthMode(value: unknown): NbSearchProviderAuthMode | undefined {
+  return value === 'auto' || value === 'x-api-key' || value === 'bearer' ? value : undefined;
+}
+
 export interface NbSearchProviderDraft {
   readonly providerId?: string;
   readonly enabled: boolean;
   readonly baseUrl: string;
+  readonly searchBaseUrl?: string;
+  readonly fetchBaseUrl?: string;
+  readonly authMode?: NbSearchProviderAuthMode;
+  readonly searchAuthMode?: NbSearchProviderAuthMode;
+  readonly fetchAuthMode?: NbSearchProviderAuthMode;
   readonly credentialSlotId: string;
   readonly credentialSlotExplicit: boolean;
   readonly optionsJson: string;
@@ -261,9 +272,19 @@ export function nbSearchDraftFromConfig(
     const options = Object.fromEntries(
       Object.entries(asRecord(override['options'])).filter(([key]) => allowedOptionKeys.has(key)),
     );
+    const searchBaseUrl = asString(override['search_base_url']);
+    const fetchBaseUrl = asString(override['fetch_base_url']);
+    const authMode = asAuthMode(override['auth_mode']);
+    const searchAuthMode = asAuthMode(override['search_auth_mode']);
+    const fetchAuthMode = asAuthMode(override['fetch_auth_mode']);
     providers[instance.id] = {
       enabled: typeof override['enabled'] === 'boolean' ? override['enabled'] : instance.enabled,
       baseUrl: asString(override['base_url']),
+      ...(searchBaseUrl !== '' ? { searchBaseUrl } : {}),
+      ...(fetchBaseUrl !== '' ? { fetchBaseUrl } : {}),
+      ...(authMode !== undefined ? { authMode } : {}),
+      ...(searchAuthMode !== undefined ? { searchAuthMode } : {}),
+      ...(fetchAuthMode !== undefined ? { fetchAuthMode } : {}),
       credentialSlotId,
       credentialSlotExplicit: configuredSlotId !== '',
       optionsJson: Object.keys(options).length > 0 ? JSON.stringify(options, null, 2) : '',
@@ -354,6 +375,9 @@ export function nbSearchConfigPatch(
       if (Object.keys(options).some((key) => !allowedOptionKeys.has(key))) {
         throw new LocalizedError({ key: 'st.nbSearch.invalidOptions', params: { id: instance.id } });
       }
+      if (instance.provider_id === 'custom-http' && !customHttpOptionsSchema.safeParse(options).success) {
+        throw new LocalizedError({ key: 'st.nbSearch.invalidOptions', params: { id: instance.id } });
+      }
     }
     const balanceTtlMs = parsePositiveInt(providerDraft.balanceTtlMs ?? '');
     if (balanceTtlMs !== undefined && (balanceTtlMs < 60_000 || balanceTtlMs > 86_400_000)) {
@@ -362,6 +386,11 @@ export function nbSearchConfigPatch(
     const providerChanged =
       providerDraft.enabled !== baselineProvider.enabled
       || providerDraft.baseUrl !== baselineProvider.baseUrl
+      || (providerDraft.searchBaseUrl ?? '') !== (baselineProvider.searchBaseUrl ?? '')
+      || (providerDraft.fetchBaseUrl ?? '') !== (baselineProvider.fetchBaseUrl ?? '')
+      || providerDraft.authMode !== baselineProvider.authMode
+      || providerDraft.searchAuthMode !== baselineProvider.searchAuthMode
+      || providerDraft.fetchAuthMode !== baselineProvider.fetchAuthMode
       || providerDraft.credentialSlotId !== baselineProvider.credentialSlotId
       || providerDraft.credentialSlotExplicit !== baselineProvider.credentialSlotExplicit
       || providerDraft.optionsJson !== baselineProvider.optionsJson
@@ -375,6 +404,16 @@ export function nbSearchConfigPatch(
       Object.entries(asRecord(savedInstance['options'])).filter(([key]) => !allowedOptionKeys.has(key)),
     );
     const mergedOptions = { ...hiddenOptions, ...options };
+    const trimmedSearchBaseUrl = (providerDraft.searchBaseUrl ?? '').trim();
+    const trimmedFetchBaseUrl = (providerDraft.fetchBaseUrl ?? '').trim();
+    const preserveNull = <T>(
+      draftVal: T | undefined,
+      baseVal: T | undefined,
+      savedKey: string,
+      resolvedVal: T | undefined,
+    ): T | null | undefined => (
+      draftVal === baseVal && savedInstance[savedKey] === null ? null : resolvedVal
+    );
     const nextInstance = {
       ...savedInstance,
       provider_id: instance.provider_id,
@@ -382,7 +421,37 @@ export function nbSearchConfigPatch(
       credential_slot_id: providerDraft.credentialSlotExplicit
         ? providerDraft.credentialSlotId
         : undefined,
-      base_url: providerDraft.baseUrl.trim() === '' ? undefined : providerDraft.baseUrl.trim(),
+      base_url: preserveNull(
+        providerDraft.baseUrl,
+        baselineProvider.baseUrl,
+        'base_url',
+        providerDraft.baseUrl.trim() === '' ? undefined : providerDraft.baseUrl.trim(),
+      ),
+      search_base_url: preserveNull(
+        providerDraft.searchBaseUrl ?? '',
+        baselineProvider.searchBaseUrl ?? '',
+        'search_base_url',
+        trimmedSearchBaseUrl === '' ? undefined : trimmedSearchBaseUrl,
+      ),
+      fetch_base_url: preserveNull(
+        providerDraft.fetchBaseUrl ?? '',
+        baselineProvider.fetchBaseUrl ?? '',
+        'fetch_base_url',
+        trimmedFetchBaseUrl === '' ? undefined : trimmedFetchBaseUrl,
+      ),
+      auth_mode: preserveNull(providerDraft.authMode, baselineProvider.authMode, 'auth_mode', providerDraft.authMode),
+      search_auth_mode: preserveNull(
+        providerDraft.searchAuthMode,
+        baselineProvider.searchAuthMode,
+        'search_auth_mode',
+        providerDraft.searchAuthMode,
+      ),
+      fetch_auth_mode: preserveNull(
+        providerDraft.fetchAuthMode,
+        baselineProvider.fetchAuthMode,
+        'fetch_auth_mode',
+        providerDraft.fetchAuthMode,
+      ),
       key_strategy: providerDraft.keyStrategy,
       balance_ttl_ms: balanceTtlMs,
       options: !providerDraft.isNew && providerDraft.optionsJson === baselineProvider.optionsJson ? savedInstance['options'] : mergedOptions,
@@ -390,6 +459,11 @@ export function nbSearchConfigPatch(
     const inherited =
       providerDraft.enabled === instance.enabled
       && nextInstance.base_url === undefined
+      && nextInstance.search_base_url === undefined
+      && nextInstance.fetch_base_url === undefined
+      && nextInstance.auth_mode === undefined
+      && nextInstance.search_auth_mode === undefined
+      && nextInstance.fetch_auth_mode === undefined
       && !providerDraft.credentialSlotExplicit
       && nextInstance.key_strategy === undefined
       && nextInstance.balance_ttl_ms === undefined
@@ -397,7 +471,18 @@ export function nbSearchConfigPatch(
       && !providerDraft.isNew
       && instance.id === `${instance.provider_id}.default`
       && Object.keys(savedInstance).every((key) => [
-        'provider_id', 'enabled', 'credential_slot_id', 'base_url', 'key_strategy', 'balance_ttl_ms', 'options',
+        'provider_id',
+        'enabled',
+        'credential_slot_id',
+        'base_url',
+        'search_base_url',
+        'fetch_base_url',
+        'auth_mode',
+        'search_auth_mode',
+        'fetch_auth_mode',
+        'key_strategy',
+        'balance_ttl_ms',
+        'options',
       ].includes(key));
     if (inherited) delete instances[instance.id];
     else instances[instance.id] = nextInstance;

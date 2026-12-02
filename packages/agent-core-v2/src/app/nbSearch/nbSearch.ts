@@ -5,17 +5,29 @@ import type {
   SearchRunSyncEnvelope,
 } from '@nb-corp/nb-search';
 
-import type { NbSearchConfigSourceStatus, NbSearchConfigurationView, NbSearchKeyUsageView } from '@kiki/protocol';
+import type {
+  NbSearchConfigSourceStatus,
+  NbSearchConfigWarning,
+  NbSearchConfigurationView,
+  NbSearchKeyUsageView,
+  NbSearchProbeRequest,
+  NbSearchProbeResult,
+  NbSearchProviderMetadata,
+} from '@kiki/protocol';
 
 import { createDecorator, type ServiceIdentifier } from '#/_base/di/instantiation';
 
 import type { NbSearchConfig } from './configSection';
 import type { ManagedCredentialView } from './sourceStore';
 
-export type NbSearchCapabilities = CapabilityEnvelope & {
+export type NbSearchCapabilities = Omit<CapabilityEnvelope, 'providers'> & {
+  providers: CapabilityEnvelope['providers'] & {
+    metadata?: readonly NbSearchProviderMetadata[];
+  };
   config_source?: NbSearchConfigSourceStatus;
   configuration?: NbSearchConfigurationView;
   inherited_configuration?: NbSearchConfigurationView;
+  warnings?: readonly NbSearchConfigWarning[];
 };
 
 export interface NbSearchReadiness {
@@ -46,6 +58,7 @@ export interface INbSearchService {
   toolDescription(tool: 'WebSearch' | 'FetchURL'): string;
   capabilities(context?: OperationContext): Promise<NbSearchCapabilities>;
   test(context?: OperationContext): Promise<NbSearchTestStatus>;
+  probe(input: NbSearchProbeRequest, context?: OperationContext): Promise<NbSearchProbeResult>;
   quotaSources(): Promise<readonly { id: string; provider_id: string; enabled: boolean; revision: string; base_url?: string; balance_supported?: boolean }[]>;
   keyUsage(instanceId: string, refresh: boolean): Promise<NbSearchKeyUsageView>;
   validateConfiguration(config: NbSearchConfig, reuseLocalConfig: boolean): Promise<void>;

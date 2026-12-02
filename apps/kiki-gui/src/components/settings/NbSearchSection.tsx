@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import type { NbSearchCapabilities } from '@kiki/protocol';
+import type { NbSearchCapabilities, NbSearchProbeRequest } from '@kiki/protocol';
 
 import { errorText } from '@kiki/session-core/i18n';
 import {
@@ -54,6 +54,7 @@ export function NbSearchSection() {
   const readCredential = useCallback((id: string, reveal: boolean) => client.readNbSearchCredential(id, reveal), [client]);
   const readKeyUsage = useCallback((id: string, refresh: boolean) => client.readNbSearchKeyUsage(id, refresh), [client]);
   const writeCredential = useCallback((id: string, value: string | null, version: string, binding: string) => client.writeNbSearchCredential(id, value, version, binding), [client]);
+  const probeProvider = useCallback((input: NbSearchProbeRequest, signal?: AbortSignal) => client.probeNbSearch(input, signal), [client]);
   const { t, tp, locale } = useI18n();
   const queryClient = useQueryClient();
   const location = useLocation();
@@ -524,6 +525,7 @@ export function NbSearchSection() {
           onKeyDraftChange={updateKeyDraft}
           readCredential={readCredential}
           readKeyUsage={readKeyUsage}
+          probeProvider={probeProvider}
         />
       </div>
 
@@ -542,6 +544,7 @@ export function NbSearchSection() {
           onKeyDraftChange={updateKeyDraft}
           readCredential={readCredential}
           readKeyUsage={readKeyUsage}
+          probeProvider={probeProvider}
         />
       </div>
 

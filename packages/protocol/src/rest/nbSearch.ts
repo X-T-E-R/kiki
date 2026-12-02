@@ -1,14 +1,52 @@
 import { z } from 'zod';
 import { fetchRoutingConfigSchema, fetchRoutingCapabilitySchema } from '@nb-corp/nb-search/contracts';
 
-export { fetchRoutingConfigSchema, fetchRoutingCapabilitySchema, fetchRouteRuleSchema, fetchRouteDecisionSchema, selectFetchRoute, canonicalFetchUrl, pathMatchesGlob, BUILTIN_FETCH_ROUTE_RULES, FETCH_ROUTING_PACKAGE } from '@nb-corp/nb-search/contracts';
-export type { FetchRoutingConfig, FetchRouteRule, FetchRouteDecision, FetchRoutingCapability } from '@nb-corp/nb-search/contracts';
+export {
+  fetchRoutingConfigSchema,
+  fetchRoutingCapabilitySchema,
+  fetchRouteRuleSchema,
+  fetchRouteDecisionSchema,
+  selectFetchRoute,
+  canonicalFetchUrl,
+  pathMatchesGlob,
+  BUILTIN_FETCH_ROUTE_RULES,
+  FETCH_ROUTING_PACKAGE,
+  PROVIDER_METADATA_CATALOG,
+  listProviderMetadata,
+  getProviderMetadata,
+  customHttpOptionsSchema,
+  getCustomHttpOptionsJsonSchema,
+} from '@nb-corp/nb-search/contracts';
+export type {
+  FetchRoutingConfig,
+  FetchRouteRule,
+  FetchRouteDecision,
+  FetchRoutingCapability,
+  ProviderMetadataEntry,
+  ProviderMetadataCategory,
+  ProviderNativeAuth,
+  CustomHttpAuthConfig,
+  CustomHttpOptions,
+  CustomHttpOptionsInput,
+  CustomHttpSearchOperationConfig,
+  CustomHttpFetchOperationConfig,
+} from '@nb-corp/nb-search/contracts';
 
 export const nbSearchSourceConfigSchema = /* @__PURE__ */ z.object({
   reuse_local_config: z.boolean().default(true),
 }).strict();
 
 export type NbSearchSourceConfig = z.infer<typeof nbSearchSourceConfigSchema>;
+
+export const nbSearchConfigWarningSchema = /* @__PURE__ */ z.object({
+  code: z.enum(['UNKNOWN_PROVIDER', 'UNKNOWN_LANE', 'UNKNOWN_PIPELINE', 'UNKNOWN_CONFIG_FIELD', 'FALLBACK_SELECTED']),
+  path: z.string(),
+  target: z.string().optional(),
+  fallback: z.string().optional(),
+  message: z.string(),
+}).strict();
+
+export type NbSearchConfigWarning = z.infer<typeof nbSearchConfigWarningSchema>;
 
 export const nbSearchConfigSourceStatusSchema = /* @__PURE__ */ z.object({
   reuse_local_config: z.boolean(),
@@ -18,6 +56,7 @@ export const nbSearchConfigSourceStatusSchema = /* @__PURE__ */ z.object({
   credential_source: z.enum(['environment', 'environment+local', 'environment+managed', 'environment+local+managed']).optional(),
   availability: z.enum(['ready', 'unavailable']),
   issues: z.array(z.string()),
+  warnings: z.array(nbSearchConfigWarningSchema).optional(),
 }).strict();
 
 export type NbSearchConfigSourceStatus = z.infer<typeof nbSearchConfigSourceStatusSchema>;
@@ -86,14 +125,101 @@ const executionModeSchema = /* @__PURE__ */ z.enum(['sync', 'async']);
 const latencySchema = /* @__PURE__ */ z.enum(['fast', 'medium', 'slow']);
 const costSchema = /* @__PURE__ */ z.enum(['free', 'cheap', 'expensive']);
 
+export const nbSearchProviderAuthModeSchema = /* @__PURE__ */ z.enum(['auto', 'x-api-key', 'bearer']);
+export type NbSearchProviderAuthMode = z.infer<typeof nbSearchProviderAuthModeSchema>;
+
+export const nbSearchProviderMetadataCategorySchema = /* @__PURE__ */ z.enum([
+  'search',
+  'fetch',
+  'hybrid',
+  'synthesis',
+  'research',
+  'local',
+  'custom',
+]);
+export type NbSearchProviderMetadataCategory = z.infer<typeof nbSearchProviderMetadataCategorySchema>;
+
+export const nbSearchProviderNativeAuthSchema = /* @__PURE__ */ z.enum([
+  'none',
+  'bearer',
+  'x-api-key',
+  'x-subscription-token',
+  'bot',
+  'custom',
+]);
+export type NbSearchProviderNativeAuth = z.infer<typeof nbSearchProviderNativeAuthSchema>;
+
+export const nbSearchProviderMetadataSchema = /* @__PURE__ */ z.object({
+  provider_id: z.string(),
+  display_name: z.string(),
+  category: nbSearchProviderMetadataCategorySchema,
+  supports_split_base_urls: z.boolean(),
+  default_search_base_url: z.string().optional(),
+  default_fetch_base_url: z.string().optional(),
+  native_auth: nbSearchProviderNativeAuthSchema,
+  supported_auth_modes: z.array(nbSearchProviderAuthModeSchema),
+  default_env_key: z.string().optional(),
+  docs_url: z.string().optional(),
+  option_json_schema: z.record(z.string(), z.unknown()).optional(),
+}).passthrough();
+export type NbSearchProviderMetadata = z.infer<typeof nbSearchProviderMetadataSchema>;
+
+const httpUrlSchema = /* @__PURE__ */ z.string().url().max(2048).refine(
+  (value) => {
+    const protocol = new URL(value).protocol;
+    return protocol === 'http:' || protocol === 'https:';
+  },
+  'URL must use http or https',
+);
+
+export const nbSearchProbeRequestSchema = /* @__PURE__ */ z.object({
+  instance_id: z.string().trim().min(1).max(256).optional(),
+  provider_id: z.string().trim().min(1).max(128).optional(),
+  base_url: httpUrlSchema.nullable().optional(),
+  search_base_url: httpUrlSchema.nullable().optional(),
+  fetch_base_url: httpUrlSchema.nullable().optional(),
+  auth_mode: nbSearchProviderAuthModeSchema.nullable().optional(),
+  search_auth_mode: nbSearchProviderAuthModeSchema.nullable().optional(),
+  fetch_auth_mode: nbSearchProviderAuthModeSchema.nullable().optional(),
+  credential_slot_id: z.string().trim().min(1).max(256).optional(),
+  inline_api_key: z.string().trim().min(1).max(8192).nullable().optional(),
+  options: z.record(z.string(), z.unknown()).nullable().optional(),
+  operation: z.enum(['search', 'fetch']).optional(),
+  query: z.string().trim().min(1).max(512).optional(),
+  url: httpUrlSchema.optional(),
+  timeout_ms: z.number().int().min(500).max(30_000).optional(),
+}).strict().refine(
+  (value) => value.instance_id !== undefined || value.provider_id !== undefined,
+  'Either instance_id or provider_id is required.',
+);
+export type NbSearchProbeRequest = z.infer<typeof nbSearchProbeRequestSchema>;
+
+export const nbSearchProbeResultSchema = /* @__PURE__ */ z.object({
+  ok: z.boolean(),
+  operation: z.enum(['search', 'fetch']),
+  provider_id: z.string(),
+  latency_ms: z.number().int().min(0),
+  status: z.enum(['succeeded', 'partial', 'failed']),
+  result_count: z.number().int().min(0).optional(),
+  preview: z.string().max(500).optional(),
+  error_code: z.string().optional(),
+  message: z.string().max(1000).optional(),
+}).strict();
+export type NbSearchProbeResult = z.infer<typeof nbSearchProbeResultSchema>;
+
 const providerInstancePatchSchema = /* @__PURE__ */ z
   .object({
     provider_id: z.string().trim().min(1).max(128).optional(),
     enabled: z.boolean().optional(),
-    credential_slot_id: z.string().trim().min(1).max(256).optional(),
-    base_url: z.string().url().optional(),
-    key_strategy: z.enum(['round-robin', 'priority']).optional(),
-    balance_ttl_ms: z.number().int().min(60_000).max(86_400_000).optional(),
+    credential_slot_id: z.string().trim().min(1).max(256).nullable().optional(),
+    base_url: z.string().url().nullable().optional(),
+    search_base_url: z.string().url().nullable().optional(),
+    fetch_base_url: z.string().url().nullable().optional(),
+    auth_mode: nbSearchProviderAuthModeSchema.nullable().optional(),
+    search_auth_mode: nbSearchProviderAuthModeSchema.nullable().optional(),
+    fetch_auth_mode: nbSearchProviderAuthModeSchema.nullable().optional(),
+    key_strategy: z.enum(['round-robin', 'priority']).nullable().optional(),
+    balance_ttl_ms: z.number().int().min(60_000).max(86_400_000).nullable().optional(),
     options: z.record(z.string(), z.unknown()).nullable().optional(),
   })
   .strict();
@@ -140,6 +266,7 @@ export const nbSearchConfigurationViewSchema = /* @__PURE__ */ z.object({
   presets: z.record(z.string(), presetConfigSchema),
   provider_instance_ids: z.array(z.string()),
   default_search_lane: z.string().optional(),
+  default_search_lane_fallbacks: z.array(z.string()).optional(),
   fetch_chains: z.array(fetchChainConfigSchema),
   routing: fetchRoutingConfigSchema.optional(),
   file_scopes: z.array(fileScopeSchema),
@@ -194,6 +321,7 @@ export const nbSearchConfigPatchSchema = /* @__PURE__ */ z
     defaults: z
       .object({
         search_lane: z.string().min(1).nullable().optional(),
+        search_lane_fallbacks: z.array(z.string().trim().min(1).max(256)).min(1).max(32).nullable().optional(),
         fetch_chain: z.array(fetchChainConfigSchema).min(1).nullable().optional(),
       })
       .strict()
@@ -314,12 +442,14 @@ export const nbSearchCapabilitiesSchema = /* @__PURE__ */ z
     config_source: nbSearchConfigSourceStatusSchema.optional(),
     configuration: nbSearchConfigurationViewSchema.optional(),
     inherited_configuration: nbSearchConfigurationViewSchema.optional(),
+    warnings: z.array(nbSearchConfigWarningSchema).optional(),
     schema_version: z.literal('3.0'),
     revision: z.string(),
     providers: z
       .object({
         descriptors: z.array(providerDescriptorSchema),
         instances: z.array(providerInstanceCapabilitySchema),
+        metadata: z.array(nbSearchProviderMetadataSchema).optional(),
       })
       .passthrough(),
     search: z

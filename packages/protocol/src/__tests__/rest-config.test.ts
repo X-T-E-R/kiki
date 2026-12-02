@@ -10,6 +10,8 @@ import {
   findUnknownNbSearchProviderOptions,
   nbSearchCapabilitiesSchema,
   nbSearchConfigPatchSchema,
+  nbSearchProbeRequestSchema,
+  nbSearchProbeResultSchema,
 } from '../rest/nbSearch';
 
 describe('config REST protocol', () => {
@@ -243,6 +245,38 @@ describe('nb-search REST protocol', () => {
         [{ provider_id: 'exa', option_keys: ['search_path'] }],
       ),
     ).toEqual([{ provider_instance_id: 'unknown', provider_id: 'unknown-provider' }]);
+
+    expect(
+      nbSearchConfigPatchSchema.safeParse({
+        defaults: {
+          search_lane: 'exa.search',
+          search_lane_fallbacks: ['keenable.search', 'duckduckgo.search'],
+        },
+        provider_instances: {
+          'exa.default': {
+            provider_id: 'exa',
+            search_base_url: 'https://search.example.test',
+            fetch_base_url: 'https://fetch.example.test',
+            auth_mode: 'auto',
+            search_auth_mode: 'x-api-key',
+            fetch_auth_mode: 'bearer',
+          },
+        },
+      }).success,
+    ).toBe(true);
+
+    expect(nbSearchProbeRequestSchema.safeParse({ instance_id: 'exa.default', operation: 'search', query: 'example' }).success).toBe(true);
+    expect(nbSearchProbeRequestSchema.safeParse({ operation: 'search' }).success).toBe(false);
+    expect(nbSearchProbeRequestSchema.safeParse({ provider_id: 'custom-http', url: 'ftp://example.test' }).success).toBe(false);
+    expect(nbSearchProbeResultSchema.safeParse({
+      ok: true,
+      operation: 'search',
+      provider_id: 'exa',
+      latency_ms: 42,
+      status: 'succeeded',
+      result_count: 3,
+      preview: 'Example result',
+    }).success).toBe(true);
   });
 });
 

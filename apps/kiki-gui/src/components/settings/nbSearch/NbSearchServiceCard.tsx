@@ -12,8 +12,15 @@
  * credential reads the key editor already owns.
  */
 
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import type { NbSearchCapabilities, NbSearchKeyUsageView, NbSearchManagedCredentialView } from '@kiki/protocol';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import type {
+  NbSearchCapabilities,
+  NbSearchKeyUsageView,
+  NbSearchManagedCredentialView,
+  NbSearchProbeRequest,
+  NbSearchProbeResult,
+  NbSearchProviderAuthMode,
+} from '@kiki/protocol';
 import { setNbSearchCredentialEnv, type NbSearchDraft } from '@kiki/session-core/settings';
 
 import { useI18n } from '../../../i18n';
@@ -24,9 +31,10 @@ import { AdvancedDetails, SettingField } from '../fields';
 import { FieldIssue, SettingsSelect, TEXT_BUTTON } from '../SettingsPrimitives';
 import { RowFrame } from '../RowFrame';
 import { Tag } from '../../capabilities/primitives';
-import { NbSearchMultiKeyEditor, type KeyDraft } from './NbSearchMultiKeyEditor';
+import { NbSearchMultiKeyEditor, pendingKeyValue, type KeyDraft } from './NbSearchMultiKeyEditor';
 import { NbSearchKeyUsagePanel } from './NbSearchKeyUsagePanel';
-import { costLabelKey, latencyLabelKey, providerKeyUrl, type ServiceCard } from './types';
+import { NbSearchCustomHttpEditor } from './NbSearchCustomHttpEditor';
+import { costLabelKey, latencyLabelKey, providerKeyUrl, providerMetadata, type ServiceCard } from './types';
 import {
   balanceTtlIssue,
   baseUrlIssue,
@@ -76,7 +84,15 @@ function instanceInfo(
 type ProviderInstance = NbSearchCapabilities['providers']['instances'][number];
 type ReadCredential = (instanceId: string, reveal: boolean) => Promise<NbSearchManagedCredentialView>;
 type ReadKeyUsage = (instanceId: string, refresh: boolean) => Promise<NbSearchKeyUsageView>;
+type ProbeProvider = (input: NbSearchProbeRequest, signal?: AbortSignal) => Promise<NbSearchProbeResult>;
 type KeyStrategyChoice = 'default' | 'round-robin' | 'priority';
+type AuthModeChoice = 'default' | NbSearchProviderAuthMode;
+
+type ProbeState =
+  | { readonly status: 'idle' }
+  | { readonly status: 'running' }
+  | { readonly status: 'done'; readonly result: NbSearchProbeResult }
+  | { readonly status: 'error'; readonly message: string };
 
 export interface NbSearchServiceCardProps {
   card: ServiceCard;
@@ -91,6 +107,7 @@ export interface NbSearchServiceCardProps {
   onKeyDraftChange: (draft: KeyDraft) => void;
   readCredential: ReadCredential;
   readKeyUsage: ReadKeyUsage;
+  probeProvider?: ProbeProvider;
   saving: boolean;
   /** Whether this card's lane is the default search method, when applicable. */
   defaultState?: 'default' | 'inherit' | 'none';
@@ -139,6 +156,7 @@ export function NbSearchServiceCard({
   onKeyDraftChange,
   readCredential,
   readKeyUsage,
+  probeProvider,
   saving,
   defaultState = 'none',
   onMakeDefault,
@@ -215,13 +233,59 @@ export function NbSearchServiceCard({
   ]);
 
   const state = serviceCardState(info, instance);
+  const metadata = useMemo(
+    () => (info === null ? undefined : providerMetadata(capabilities, info.providerId)),
+    [capabilities, info],
+  );
+  const isCustomHttp = info?.providerId === 'custom-http';
+  const customHttpNeedsKey = useMemo(() => {
+    if (!isCustomHttp) return false;
+    try {
+      const parsed = providerDraft?.optionsJson ? JSON.parse(providerDraft.optionsJson) : undefined;
+      return parsed?.auth?.mode !== undefined && parsed.auth.mode !== 'none';
+    } catch {
+      return false;
+    }
+  }, [isCustomHttp, providerDraft?.optionsJson]);
+  const showCredentialControls = info !== null && editableInstanceId !== undefined
+    && (info.credentialRequirement !== 'none' || customHttpNeedsKey);
+  const supportsSplitUrls = metadata?.supports_split_base_urls === true;
+  const authModeChoices = useMemo(() => {
+    const supported = metadata?.supported_auth_modes ?? [];
+    if (supported.length === 0) return [];
+    const labelFor = (mode: NbSearchProviderAuthMode) => (
+      mode === 'bearer'
+        ? t('st.nbSearch.service.authModeBearer')
+        : mode === 'x-api-key'
+          ? t('st.nbSearch.service.authModeXApiKey')
+          : t('st.nbSearch.service.authModeAuto')
+    );
+    return [
+      { value: 'default' as const, label: t('st.nbSearch.service.keyStrategyInherit') },
+      ...supported.map((mode) => ({ value: mode as AuthModeChoice, label: labelFor(mode) })),
+    ];
+  }, [metadata?.supported_auth_modes, t]);
+
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [envTouched, setEnvTouched] = useState(false);
   const [keyFocusToken, setKeyFocusToken] = useState(0);
+  const [probeState, setProbeState] = useState<ProbeState>({ status: 'idle' });
+  const editedFieldsRef = useRef(new Set<string>());
+  useEffect(() => { editedFieldsRef.current.clear(); }, [capabilities.revision, editableInstanceId]);
+  const probeAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => { probeAbortRef.current?.abort(); }, []);
 
   const baseUrlProblem = useMemo(
     () => baseUrlIssue(t, providerDraft?.baseUrl ?? ''),
     [t, providerDraft?.baseUrl],
+  );
+  const searchBaseUrlProblem = useMemo(
+    () => baseUrlIssue(t, providerDraft?.searchBaseUrl ?? ''),
+    [t, providerDraft?.searchBaseUrl],
+  );
+  const fetchBaseUrlProblem = useMemo(
+    () => baseUrlIssue(t, providerDraft?.fetchBaseUrl ?? ''),
+    [t, providerDraft?.fetchBaseUrl],
   );
   const ttlProblem = useMemo(
     () => balanceTtlIssue(t, providerDraft?.balanceTtlMs ?? ''),
@@ -237,10 +301,11 @@ export function NbSearchServiceCard({
     : null;
   const credentialPlaceholder = info === null
     ? ''
-    : `NB_SEARCH_${info.providerId.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_API_KEY`;
+    : (metadata?.default_env_key ?? `NB_SEARCH_${info.providerId.toUpperCase().replaceAll(/[^A-Z0-9]+/g, '_')}_API_KEY`);
 
   const patchProvider = (patch: Partial<NonNullable<typeof providerDraft>>) => {
     if (editableInstanceId === undefined || info === null) return;
+    for (const key of Object.keys(patch)) editedFieldsRef.current.add(key);
     const current = draft.providers[editableInstanceId] ?? {
       providerId: info.providerId,
       enabled: true,
@@ -265,36 +330,164 @@ export function NbSearchServiceCard({
     costKey === undefined ? card.cost : t(costKey),
   ].filter((part): part is string => part !== undefined);
 
+  const runProbe = async () => {
+    if (probeProvider === undefined || info === null) return;
+    probeAbortRef.current?.abort();
+    const controller = new AbortController();
+    probeAbortRef.current = controller;
+    setProbeState({ status: 'running' });
+    const edited = editedFieldsRef.current;
+    const isNewDraft = instance === undefined;
+    let parsedOptions: Record<string, unknown> | undefined;
+    const shouldSendOptions = isNewDraft || edited.has('optionsJson');
+    if (providerDraft !== undefined && (shouldSendOptions || providerDraft.optionsJson.trim() !== '')) {
+      if (providerDraft.optionsJson.trim() === '') {
+        if (shouldSendOptions) parsedOptions = {};
+      } else {
+        try {
+          const parsed = JSON.parse(providerDraft.optionsJson);
+          if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            parsedOptions = parsed as Record<string, unknown>;
+          }
+        } catch {
+          // Let options validation surface syntax issues
+        }
+      }
+    }
+    const pendingKey = keyDraft.mode === 'keep' ? undefined : pendingKeyValue(keyDraft);
+    const trimmedBaseUrl = providerDraft?.baseUrl.trim() ?? '';
+    const trimmedSearchBaseUrl = providerDraft?.searchBaseUrl?.trim() ?? '';
+    const trimmedFetchBaseUrl = providerDraft?.fetchBaseUrl?.trim() ?? '';
+    const descriptor = capabilities.providers.descriptors.find((candidate) => candidate.provider_id === info.providerId);
+    const probeOperation: 'search' | 'fetch' = kind === 'pipeline'
+      ? 'fetch'
+      : isCustomHttp
+        ? (parsedOptions?.['search'] === undefined && parsedOptions?.['fetch'] !== undefined ? 'fetch' : 'search')
+        : (descriptor !== undefined && descriptor.query_operations.length === 0 && descriptor.fetch_operations.length > 0 ? 'fetch' : 'search');
+    const urlField = (field: string, value: string): string | null | undefined => {
+      if (value !== '') return value;
+      return edited.has(field) ? null : undefined;
+    };
+    const authField = (field: string, value: NbSearchProviderAuthMode | undefined): NbSearchProviderAuthMode | null | undefined => {
+      if (value !== undefined) return value;
+      return edited.has(field) ? null : undefined;
+    };
+    const baseUrlPayload = urlField('baseUrl', trimmedBaseUrl);
+    const searchBaseUrlPayload = urlField('searchBaseUrl', trimmedSearchBaseUrl);
+    const fetchBaseUrlPayload = urlField('fetchBaseUrl', trimmedFetchBaseUrl);
+    const authModePayload = authField('authMode', providerDraft?.authMode);
+    const searchAuthModePayload = authField('searchAuthMode', providerDraft?.searchAuthMode);
+    const fetchAuthModePayload = authField('fetchAuthMode', providerDraft?.fetchAuthMode);
+    const payload: NbSearchProbeRequest = {
+      ...(instance !== undefined && editableInstanceId !== undefined ? { instance_id: editableInstanceId } : {}),
+      provider_id: info.providerId,
+      operation: probeOperation,
+      ...(baseUrlPayload !== undefined ? { base_url: baseUrlPayload } : {}),
+      ...(searchBaseUrlPayload !== undefined ? { search_base_url: searchBaseUrlPayload } : {}),
+      ...(fetchBaseUrlPayload !== undefined ? { fetch_base_url: fetchBaseUrlPayload } : {}),
+      ...(authModePayload !== undefined ? { auth_mode: authModePayload } : {}),
+      ...(searchAuthModePayload !== undefined ? { search_auth_mode: searchAuthModePayload } : {}),
+      ...(fetchAuthModePayload !== undefined ? { fetch_auth_mode: fetchAuthModePayload } : {}),
+      ...(shouldSendOptions && parsedOptions !== undefined ? { options: parsedOptions } : {}),
+      ...(pendingKey === null
+        ? { inline_api_key: null }
+        : typeof pendingKey === 'string' && pendingKey.trim() !== ''
+          ? { inline_api_key: pendingKey.trim() }
+          : {}),
+    };
+    try {
+      const result = await probeProvider(payload, controller.signal);
+      if (!controller.signal.aborted) setProbeState({ status: 'done', result });
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        const message = error instanceof Error ? error.message : String(error);
+        setProbeState({ status: 'error', message });
+      }
+    } finally {
+      if (probeAbortRef.current === controller) probeAbortRef.current = null;
+    }
+  };
+
   const showMakeDefault = onMakeDefault !== undefined && defaultState === 'none';
-  const footer = showMakeDefault || onRemoveService !== undefined ? (
-    <div className="flex flex-wrap items-center gap-x-4 gap-y-1" data-nb-search-service-footer>
-      {showMakeDefault ? (
-        <button
-          type="button"
-          className="text-[12px] font-normal text-selected-ink transition-colors hover:underline disabled:cursor-not-allowed disabled:opacity-50"
-          disabled={saving}
-          data-nb-search-service-make-default={card.id}
-          onClick={onMakeDefault}
+  const showProbe = probeProvider !== undefined && info !== null;
+  const footer = showMakeDefault || showProbe || onRemoveService !== undefined ? (
+    <div className="space-y-2" data-nb-search-service-footer>
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+        {showProbe ? (
+          <button
+            type="button"
+            className="text-[12px] font-normal text-selected-ink transition-colors hover:underline disabled:cursor-not-allowed disabled:opacity-50"
+            disabled={saving || probeState.status === 'running'}
+            data-nb-search-probe-btn={card.id}
+            onClick={() => { void runProbe(); }}
+          >
+            {probeState.status === 'running' ? t('st.nbSearch.probe.running') : t('st.nbSearch.probe.button')}
+          </button>
+        ) : null}
+        {showMakeDefault ? (
+          <button
+            type="button"
+            className="text-[12px] font-normal text-selected-ink transition-colors hover:underline disabled:cursor-not-allowed disabled:opacity-50"
+            disabled={saving}
+            data-nb-search-service-make-default={card.id}
+            onClick={onMakeDefault}
+          >
+            {t('st.nbSearch.services.makeDefault')}
+          </button>
+        ) : null}
+        {onRemoveService !== undefined ? (
+          <button
+            type="button"
+            className="text-[12px] font-normal text-danger transition-colors hover:underline disabled:cursor-not-allowed disabled:opacity-50"
+            disabled={saving}
+            data-nb-search-service-remove
+            onClick={() => { setConfirmRemove(true); }}
+          >
+            {t('st.nbSearch.services.removeService')}
+          </button>
+        ) : null}
+      </div>
+      {probeState.status === 'done' ? (
+        <div
+          className={`rounded-md border px-2.5 py-1.5 text-[11.5px] ${
+            probeState.result.ok
+              ? 'border-hairline bg-panel text-ink-soft'
+              : 'border-danger/30 bg-danger/5 text-danger'
+          }`}
+          data-nb-search-probe-result={card.id}
+          data-nb-search-probe-ok={String(probeState.result.ok)}
         >
-          {t('st.nbSearch.services.makeDefault')}
-        </button>
-      ) : null}
-      {onRemoveService !== undefined ? (
-        <button
-          type="button"
-          className="text-[12px] font-normal text-danger transition-colors hover:underline disabled:cursor-not-allowed disabled:opacity-50"
-          disabled={saving}
-          data-nb-search-service-remove
-          onClick={() => { setConfirmRemove(true); }}
+          <p>
+            {probeState.result.ok
+              ? (probeState.result.result_count !== undefined
+                ? t('st.nbSearch.probe.passed', {
+                    latency: String(probeState.result.latency_ms),
+                    count: String(probeState.result.result_count),
+                  })
+                : t('st.nbSearch.probe.passedNoCount', { latency: String(probeState.result.latency_ms) }))
+              : t('st.nbSearch.probe.failed', {
+                  latency: String(probeState.result.latency_ms),
+                  message: probeState.result.message ?? probeState.result.error_code ?? 'failed',
+                })}
+          </p>
+          {probeState.result.ok && probeState.result.preview ? (
+            <p className="mt-0.5 truncate font-mono text-[11px] text-ink-faint">{probeState.result.preview}</p>
+          ) : null}
+        </div>
+      ) : probeState.status === 'error' ? (
+        <div
+          className="rounded-md border border-danger/30 bg-danger/5 px-2.5 py-1.5 text-[11.5px] text-danger"
+          data-nb-search-probe-result={card.id}
+          data-nb-search-probe-ok="false"
         >
-          {t('st.nbSearch.services.removeService')}
-        </button>
+          {probeState.message}
+        </div>
       ) : null}
     </div>
   ) : null;
 
   const keyUrl = info !== null && info.credentialRequirement !== 'none'
-    ? providerKeyUrl(info.providerId)
+    ? providerKeyUrl(info.providerId, capabilities)
     : undefined;
 
   const body = open ? (
@@ -307,10 +500,10 @@ export function NbSearchServiceCard({
           </ExternalLink>
         </p>
       ) : null}
-      {info !== null && editableInstanceId !== undefined && info.credentialRequirement !== 'none' ? (
+      {showCredentialControls ? (
         <div className="space-y-2">
           <NbSearchMultiKeyEditor
-            instanceId={editableInstanceId}
+            instanceId={editableInstanceId!}
             source={credentialSource.source}
             envName={envTrimmed === '' ? credentialSource.envName : envTrimmed}
             draft={keyDraft}
@@ -322,10 +515,19 @@ export function NbSearchServiceCard({
         </div>
       ) : null}
 
+      {isCustomHttp && editableInstanceId !== undefined ? (
+        <NbSearchCustomHttpEditor
+          instanceId={editableInstanceId}
+          optionsJson={providerDraft?.optionsJson ?? ''}
+          disabled={saving}
+          onChangeOptionsJson={(optionsJson) => { patchProvider({ optionsJson }); }}
+        />
+      ) : null}
+
       {info !== null && editableInstanceId !== undefined ? (
         <AdvancedDetails summary={t('st.nbSearch.service.advancedSummary')} data-nb-search-service-advanced>
           <div className="space-y-3">
-            {info.credentialRequirement !== 'none' ? (
+            {showCredentialControls ? (
               <div data-nb-search-credential-env-section>
                 <SettingField
                   layout="stack"
@@ -360,7 +562,7 @@ export function NbSearchServiceCard({
               />
             ) : null}
 
-            {info.needsEndpoint ? (
+            {info.needsEndpoint || supportsSplitUrls ? (
               <SettingField
                 layout="stack"
                 label={t('st.nbSearch.baseUrlLabel')}
@@ -381,6 +583,94 @@ export function NbSearchServiceCard({
                 />
                 <FieldIssue id={`${editableInstanceId}-base-url-issue`} text={baseUrlProblem} />
               </SettingField>
+            ) : null}
+
+            {supportsSplitUrls ? (
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2" data-nb-search-split-urls>
+                <SettingField
+                  layout="stack"
+                  label={t('st.nbSearch.service.searchBaseUrl')}
+                  htmlFor={`${editableInstanceId}-search-base-url`}
+                >
+                  <input
+                    id={`${editableInstanceId}-search-base-url`}
+                    className="w-full rounded-lg border border-hairline bg-paper px-3 py-2 font-mono text-[12px] text-ink outline-none transition-colors placeholder:font-sans placeholder:text-ink-faint focus:border-selected-ink disabled:cursor-not-allowed disabled:opacity-50"
+                    value={providerDraft?.searchBaseUrl ?? ''}
+                    placeholder={metadata?.default_search_base_url ?? t('st.nbSearch.service.baseUrlDefault')}
+                    spellCheck={false}
+                    autoComplete="off"
+                    disabled={saving}
+                    data-nb-search-search-base-url
+                    aria-invalid={searchBaseUrlProblem !== null}
+                    onChange={(event) => { patchProvider({ searchBaseUrl: event.target.value }); }}
+                  />
+                  <FieldIssue id={`${editableInstanceId}-search-base-url-issue`} text={searchBaseUrlProblem} />
+                </SettingField>
+                <SettingField
+                  layout="stack"
+                  label={t('st.nbSearch.service.fetchBaseUrl')}
+                  htmlFor={`${editableInstanceId}-fetch-base-url`}
+                >
+                  <input
+                    id={`${editableInstanceId}-fetch-base-url`}
+                    className="w-full rounded-lg border border-hairline bg-paper px-3 py-2 font-mono text-[12px] text-ink outline-none transition-colors placeholder:font-sans placeholder:text-ink-faint focus:border-selected-ink disabled:cursor-not-allowed disabled:opacity-50"
+                    value={providerDraft?.fetchBaseUrl ?? ''}
+                    placeholder={metadata?.default_fetch_base_url ?? t('st.nbSearch.service.baseUrlDefault')}
+                    spellCheck={false}
+                    autoComplete="off"
+                    disabled={saving}
+                    data-nb-search-fetch-base-url
+                    aria-invalid={fetchBaseUrlProblem !== null}
+                    onChange={(event) => { patchProvider({ fetchBaseUrl: event.target.value }); }}
+                  />
+                  <FieldIssue id={`${editableInstanceId}-fetch-base-url-issue`} text={fetchBaseUrlProblem} />
+                </SettingField>
+              </div>
+            ) : null}
+
+            {authModeChoices.length > 0 ? (
+              <div className="space-y-2" data-nb-search-auth-modes>
+                <SettingField label={t('st.nbSearch.service.authMode')} layout="row">
+                  <SettingsSelect<AuthModeChoice>
+                    ariaLabel={t('st.nbSearch.service.authMode')}
+                    dataAttr="data-nb-search-auth-mode"
+                    value={providerDraft?.authMode ?? 'default'}
+                    disabled={saving}
+                    choices={authModeChoices}
+                    onChange={(next) => {
+                      patchProvider({ authMode: next === 'default' ? undefined : next });
+                    }}
+                  />
+                </SettingField>
+                {supportsSplitUrls ? (
+                  <>
+                    <SettingField label={t('st.nbSearch.service.searchAuthMode')} layout="row">
+                      <SettingsSelect<AuthModeChoice>
+                        ariaLabel={t('st.nbSearch.service.searchAuthMode')}
+                        dataAttr="data-nb-search-search-auth-mode"
+                        value={providerDraft?.searchAuthMode ?? 'default'}
+                        disabled={saving}
+                        choices={authModeChoices}
+                        onChange={(next) => {
+                          patchProvider({ searchAuthMode: next === 'default' ? undefined : next });
+                        }}
+                      />
+                    </SettingField>
+                    <SettingField label={t('st.nbSearch.service.fetchAuthMode')} layout="row">
+                      <SettingsSelect<AuthModeChoice>
+                        ariaLabel={t('st.nbSearch.service.fetchAuthMode')}
+                        dataAttr="data-nb-search-fetch-auth-mode"
+                        value={providerDraft?.fetchAuthMode ?? 'default'}
+                        disabled={saving}
+                        choices={authModeChoices}
+                        onChange={(next) => {
+                          patchProvider({ fetchAuthMode: next === 'default' ? undefined : next });
+                        }}
+                      />
+                    </SettingField>
+                  </>
+                ) : null}
+              </div>
             ) : null}
 
             <SettingField label={t('st.nbSearch.service.keyStrategy')} layout="row" help={t('st.nbSearch.service.keyStrategyHint')}>
@@ -450,7 +740,7 @@ export function NbSearchServiceCard({
     </div>
   ) : null;
 
-  const cardBodyId = `nb-search-service-body-${card.id.replace(/[^A-Za-z0-9_-]+/g, '-')}`;
+  const cardBodyId = `nb-search-service-body-${card.id.replaceAll(/[^A-Za-z0-9_-]+/g, '-')}`;
 
   return (
     <>

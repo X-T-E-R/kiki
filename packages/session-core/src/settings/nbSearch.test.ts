@@ -1134,3 +1134,137 @@ describe('standard fetch routing consumers', () => {
     expect(() => nbSearchConfigPatch(undefined, invalid, CAPABILITIES)).toThrow('fetch.routing.rules.docs');
   });
 });
+
+describe('nb-search 0.6.0 split URLs, auth modes and custom-http drafts', () => {
+  it('round-trips split base URLs and auth modes and clears overrides back to inheritance', () => {
+    const config: NbSearchConfigPatch = {
+      provider_instances: {
+        'exa.default': {
+          provider_id: 'exa',
+          enabled: true,
+          search_base_url: 'https://search.example.test/v1',
+          fetch_base_url: 'https://fetch.example.test/v1',
+          auth_mode: 'bearer',
+          search_auth_mode: 'x-api-key',
+          fetch_auth_mode: 'auto',
+        },
+      },
+    };
+    const draft = nbSearchDraftFromConfig(config, CAPABILITIES);
+    expect(draft.providers['exa.default']).toMatchObject({
+      searchBaseUrl: 'https://search.example.test/v1',
+      fetchBaseUrl: 'https://fetch.example.test/v1',
+      authMode: 'bearer',
+      searchAuthMode: 'x-api-key',
+      fetchAuthMode: 'auto',
+    });
+
+    const edited = {
+      ...draft,
+      providers: {
+        ...draft.providers,
+        'exa.default': {
+          ...draft.providers['exa.default']!,
+          searchBaseUrl: 'https://search-v2.example.test/v1',
+          fetchAuthMode: 'bearer' as const,
+        },
+      },
+    };
+    const patch = nbSearchConfigPatch(config, edited, CAPABILITIES);
+    expect(patch.nb_search.provider_instances?.['exa.default']).toMatchObject({
+      search_base_url: 'https://search-v2.example.test/v1',
+      fetch_base_url: 'https://fetch.example.test/v1',
+      auth_mode: 'bearer',
+      search_auth_mode: 'x-api-key',
+      fetch_auth_mode: 'bearer',
+    });
+
+    const cleared = {
+      ...draft,
+      providers: {
+        ...draft.providers,
+        'exa.default': {
+          ...draft.providers['exa.default']!,
+          searchBaseUrl: '',
+          fetchBaseUrl: '',
+          authMode: undefined,
+          searchAuthMode: undefined,
+          fetchAuthMode: undefined,
+        },
+      },
+    };
+    expect(nbSearchConfigPatch(config, cleared, CAPABILITIES).nb_search.provider_instances).toBeUndefined();
+  });
+
+  it('creates custom-http sources with lanes and validates custom-http options schema', async () => {
+    const { createCustomHttpSource } = await import('./nbSearch');
+    const capsWithCustomHttp: NbSearchCapabilities = {
+      ...CAPABILITIES,
+      providers: {
+        ...CAPABILITIES.providers,
+        descriptors: [
+          ...CAPABILITIES.providers.descriptors,
+          {
+            provider_id: 'custom-http',
+            adapter_version: '1',
+            query_operations: [
+              { operation_id: 'search', output: { channel: 'results', schema_id: 'nb-search.results@1' }, built_in_async: false },
+            ],
+            fetch_operations: [
+              {
+                operation_id: 'fetch',
+                input_kinds: ['url'],
+                representations: ['markdown', 'text'],
+              },
+            ],
+            activation: { credential: 'none', endpoint: 'optional' },
+            option_keys: ['auth', 'headers', 'allow_private_network', 'follow_redirects', 'search', 'fetch'],
+          },
+        ],
+      },
+    };
+    const base = nbSearchDraftFromConfig(undefined, capsWithCustomHttp);
+    const created = createCustomHttpSource(base, capsWithCustomHttp, {
+      instanceId: 'corp-docs',
+      baseUrl: 'https://docs-api.example.test',
+      credentialEnv: 'CORP_DOCS_API_KEY',
+      options: {
+        auth: { mode: 'bearer' },
+        search: {
+          method: 'GET',
+          path: '/search',
+          query: { q: '{{query}}' },
+          response: { results_path: 'items', url_path: 'url', title_path: 'title' },
+        },
+      },
+      createSearchLane: true,
+      createFetchLane: false,
+    });
+    const patch = nbSearchConfigPatch(undefined, created, capsWithCustomHttp);
+    expect(patch.nb_search.provider_instances?.['corp-docs']).toMatchObject({
+      provider_id: 'custom-http',
+      base_url: 'https://docs-api.example.test',
+      credential_slot_id: 'corp-docs',
+    });
+    expect(patch.nb_search.credential_slots?.['corp-docs']).toEqual({
+      provider_id: 'custom-http',
+      env: 'CORP_DOCS_API_KEY',
+    });
+    expect(patch.nb_search.lanes?.['corp-docs.search']).toMatchObject({
+      provider_instance_id: 'corp-docs',
+      operation_id: 'search',
+    });
+
+    const invalidCustom = {
+      ...created,
+      providers: {
+        ...created.providers,
+        'corp-docs': {
+          ...created.providers['corp-docs']!,
+          optionsJson: JSON.stringify({ auth: { mode: 'bearer' }, follow_redirects: true }),
+        },
+      },
+    };
+    expect(() => nbSearchConfigPatch(undefined, invalidCustom, capsWithCustomHttp)).toThrow();
+  });
+});

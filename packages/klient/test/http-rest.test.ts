@@ -343,6 +343,20 @@ describe('HTTP REST domains', () => {
       expect(calls).toEqual([{ instance_id: 'account-two', refresh: false }, { instance_id: 'account-two', refresh: true }]);
     } finally { await channel.close(); }
   });
+  it('posts nb-search connectivity probes through authenticated POST /api/nb-search/probe', async () => {
+    const result = { ok: true, operation: 'search' as const, provider_id: 'exa', latency_ms: 45, status: 'succeeded' as const, result_count: 1, preview: 'Hit' };
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      expect(new URL(String(input)).pathname).toBe('/api/nb-search/probe');
+      expect(init?.method).toBe('POST');
+      expect(init?.headers).toMatchObject({ authorization: 'Bearer secret' });
+      expect(jsonRequestBody(init?.body)).toEqual({ instance_id: 'exa.default', operation: 'search', query: 'example' });
+      return envelope(result);
+    });
+    const channel = new HttpChannel({ endpoint: 'http://example.test', token: 'secret', fetch: fetchMock as typeof fetch });
+    try {
+      await expect(channel.rest.nbSearch.probe({ instance_id: 'exa.default', operation: 'search', query: 'example' })).resolves.toEqual(result);
+    } finally { await channel.close(); }
+  });
   it('reads and explicitly applies persona settings through typed authenticated session routes', async () => {
     const calls: { path: string; method: string; body: unknown }[] = [];
     const projected = { personaId: 'example', boundRevision: 'old', latestRevision: 'new', hasUpdate: true, overrides: { model: 'chosen' } };

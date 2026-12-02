@@ -118,9 +118,7 @@ export function cardProviderInfo(
   const providerId = providerOf(profiles, capabilities, kind, id);
   if (providerId === undefined) return null;
   const descriptor = capabilities.providers.descriptors.find((candidate) => candidate.provider_id === providerId);
-  const config = kind === 'lane'
-    ? laneConfig(capabilities, draft, id)
-    : undefined;
+  const config = laneConfig(capabilities, draft, id);
   // The lane names its instance; without a name, the provider's instances are
   // all candidates — prefer one that really exists over guessing `.default`.
   const namedInstance = config?.provider_instance_id;
@@ -209,7 +207,7 @@ export function cardInstance(
 ): NbSearchCapabilities['providers']['instances'][number] | undefined {
   const providerId = providerOf(profiles, capabilities, kind, id);
   if (providerId === undefined) return undefined;
-  const namedInstance = kind === 'lane' ? laneConfig(capabilities, draft, id)?.provider_instance_id : undefined;
+  const namedInstance = laneConfig(capabilities, draft, id)?.provider_instance_id;
   const instances = capabilities.providers.instances.filter((instance) => instance.provider_id === providerId);
   return namedInstance === undefined ? instances[0] : instances.find((instance) => instance.id === namedInstance);
 }
@@ -227,6 +225,7 @@ export function setServiceEnabled(
     providers: {
       ...draft.providers,
       [instanceId]: {
+        ...current,
         providerId,
         enabled,
         baseUrl: current?.baseUrl ?? '',

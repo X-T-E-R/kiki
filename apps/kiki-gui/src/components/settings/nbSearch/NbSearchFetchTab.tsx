@@ -9,7 +9,7 @@
  */
 
 import { useMemo, useState } from 'react';
-import type { NbSearchCapabilities } from '@kiki/protocol';
+import type { NbSearchCapabilities, NbSearchProbeRequest, NbSearchProbeResult } from '@kiki/protocol';
 import {
   setNbSearchFetchChain,
   type NbSearchInputKind,
@@ -46,6 +46,7 @@ import {
 
 type ReadCredential = (instanceId: string, reveal: boolean) => Promise<import('@kiki/protocol').NbSearchManagedCredentialView>;
 type ReadKeyUsage = (instanceId: string, refresh: boolean) => Promise<import('@kiki/protocol').NbSearchKeyUsageView>;
+type ProbeProvider = (input: NbSearchProbeRequest, signal?: AbortSignal) => Promise<NbSearchProbeResult>;
 
 const REPRESENTATIONS: readonly NbSearchRepresentation[] = ['markdown', 'text'];
 
@@ -57,6 +58,7 @@ export function NbSearchFetchTab({
   onKeyDraftChange,
   readCredential,
   readKeyUsage,
+  probeProvider,
 }: {
   capabilities: NbSearchCapabilities;
   saving?: boolean;
@@ -65,6 +67,7 @@ export function NbSearchFetchTab({
   onKeyDraftChange: (instanceId: string, draft: KeyDraft) => void;
   readCredential: ReadCredential;
   readKeyUsage: ReadKeyUsage;
+  probeProvider?: ProbeProvider;
 }) {
   const { t } = useI18n();
   const draft = advanced.draft;
@@ -117,6 +120,7 @@ export function NbSearchFetchTab({
                     }}
                     readCredential={readCredential}
                     readKeyUsage={readKeyUsage}
+                    probeProvider={probeProvider}
                     saving={saving}
                     chain={{
                       position: index,
