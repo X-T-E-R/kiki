@@ -101,6 +101,7 @@ import {
 } from '#/session/subagent/genericProfile';
 import {
   BACKGROUND_AGENT_UNAVAILABLE,
+  DESCRIPTION_REQUIRED,
   ISubagentTool,
   INHERIT_MODEL_ALIAS_UNAVAILABLE,
   normalizeSubagentEndpointInput,
@@ -504,7 +505,7 @@ export class SubagentTool implements ISubagentTool {
       } finally { lease.dispose(); }
     }
     return {
-      description: `${prefix} ${profileNameForDisplay} agent: ${args.description}`,
+      description: `${prefix} ${profileNameForDisplay} agent${args.description?.trim() ? `: ${args.description}` : ''}`,
       accesses: [
         ...(filePath === undefined ? [] : ToolAccesses.readFile(filePath)),
         ...rootAccesses,
@@ -638,6 +639,7 @@ export class SubagentTool implements ISubagentTool {
 
   private async launch(
     args: SubagentToolInput,
+    runLabel: string,
     toolCallId: string,
     parentTurnId: number,
     controller: AbortController,
@@ -703,7 +705,7 @@ export class SubagentTool implements ISubagentTool {
             selectionOrigin: prepared.defaultTarget?.selectionOrigin,
             snapshot: prepared.fileTarget?.snapshot ?? snapshot,
             message: args.prompt,
-            description: args.description,
+            description: runLabel,
             selectorCall: { turnId: parentTurnId, toolCallId },
             name: args.name?.trim(),
             endpoint: normalizeEndpointLayer(args as unknown as Record<string, unknown>),
@@ -718,7 +720,7 @@ export class SubagentTool implements ISubagentTool {
             workDir: prepared.effectiveRoots.workDir,
             workspaceRoots,
             signal: controller.signal,
-            userLabel: args.description,
+            userLabel: runLabel,
             parentTurnId,
           })
         : this.dispatch.runOnExisting(
@@ -729,7 +731,7 @@ export class SubagentTool implements ISubagentTool {
               endpointSecretRef: this.endpointVault?.claim(this.callerAgentId, toolCallId),
               signal: controller.signal, requesterAgentId: this.callerAgentId, capturedLaunchPolicy: prepared.policy,
               allowParentNotify: args.allow_parent_notify,
-              description: args.description,
+              description: runLabel,
               selectorCall: { turnId: parentTurnId, toolCallId },
               sourceRef: args.source_ref,
               toolOverride: { tools: args.tools, disallowedTools: args.disallowed_tools },
@@ -934,7 +936,7 @@ export class SubagentTool implements ISubagentTool {
     const callStartedAt = context.foregroundStartedAt ?? Date.now();
     try {
       signal.throwIfAborted();
-      const runLabel = args.description;
+      let runLabel = args.description;
       const requestedProfileName = args.profile?.length ? args.profile : undefined;
       const requestedRoute = args.route?.trim();
       const resumeAgentId = args.resume?.trim();
@@ -957,11 +959,13 @@ export class SubagentTool implements ISubagentTool {
       if (resumeOperationId !== undefined) {
         const child = await this.dispatch.resolveOwnedChild({ kind: 'agent', agentId: this.callerAgentId }, resumeAgentId!);
         resolvedExistingChild = child;
+        runLabel ??= [child.meta?.userLabel, child.meta?.displayName, child.name]
+          .map((label) => label?.trim()).find(Boolean) ?? child.profileName;
         const saved = readResumeRecord((await this.metadata.read()).agents?.[child.agentId], resumeOperationId);
         if (saved !== undefined) {
           assertResumeFingerprint(saved.fingerprint, resumeFingerprint({ kind: 'prompt', prompt: args.prompt }, {
             signal, requesterAgentId: this.callerAgentId, allowParentNotify: args.allow_parent_notify, sourceRef: args.source_ref,
-            description: args.description,
+            description: runLabel,
             endpoint: args.endpoint,
             toolOverride: { tools: args.tools, disallowedTools: args.disallowed_tools },
             bindingOverride: { modelAlias: args.model_alias, thinkingEffort: args.effort,
@@ -975,6 +979,7 @@ export class SubagentTool implements ISubagentTool {
           }
         }
       }
+      if (runLabel === undefined) return { output: DESCRIPTION_REQUIRED, isError: true };
       const needsFs = args.profile_file !== undefined || admittedRootValidation !== undefined;
       const runtimeLease = this.runtime.acquire(needsFs ? ['process', 'fs'] : ['process']);
       if (admittedRootValidation !== undefined) {
@@ -1025,7 +1030,7 @@ export class SubagentTool implements ISubagentTool {
       let resolveRunTask!: (taskId: string | undefined) => void;
       const runTask = new Promise<string | undefined>((resolve) => { resolveRunTask = resolve; });
       try {
-        handle = await this.launch(args, toolCallId, turnId, controller, runtimeLease.runtime, snapshot, capturedLaunchPolicy, runTask, workspaceRoots, resolvedExistingChild);
+        handle = await this.launch(args, runLabel, toolCallId, turnId, controller, runtimeLease.runtime, snapshot, capturedLaunchPolicy, runTask, workspaceRoots, resolvedExistingChild);
       } catch (error) {
         resolveRunTask(undefined);
         signal.removeEventListener('abort', abortBeforeRegister);

@@ -6,6 +6,7 @@ import { agentNameIssue } from '#/session/agentCollaboration/directChildren';
 import { type AgentTool } from '#/tool/toolContract';
 
 export const RESUMED_LABEL = 'subagent';
+export const DESCRIPTION_REQUIRED = 'AgentRun requires description (a short 3-5 word label) when starting a new agent. Omit it only when resuming an existing child.';
 export const INHERIT_MODEL_ALIAS_UNAVAILABLE =
   'AgentRun does not accept model_alias: "inherit". Specify a concrete model name, or omit model_alias to use the target default model.';
 
@@ -40,7 +41,7 @@ export const SubagentToolInputSchema = z.preprocess(
   },
   z.object({
     prompt: z.string().describe('Self-contained assignment with the outcome, usable inputs, authority and write boundary, dependencies, and observable finish; the child owns local choices and affected checks. Include constraints that change how the child works, not model, route or tool choices you apply through other parameters. On resume, give the new input for that same assignment.'),
-    description: z.string().describe('Short task description (3-5 words) for UI display'),
+    description: z.string().optional().describe('Short task description (3-5 words) for UI display. Required for a new agent; on resume, omit it to reuse the previous label.'),
     workDir: z.string().trim().min(1).optional().describe('Admitted absolute working directory for this child. Omit to inherit the parent workspace directory. New-agent only; resume preserves its original roots.'),
     additionalDirs: z.array(z.string().trim().min(1)).optional().describe('Admitted additional workspace directories for this child. Omit to inherit the parent workspace directories. New-agent only; resume preserves its original roots.'),
     profile: z
@@ -122,6 +123,9 @@ export const SubagentToolInputSchema = z.preprocess(
       args: z.array(z.string()).nullable().optional(),
     }).strict().optional().describe('Launch patch for a new agent, applied after the selected instance. Null clears one field. env merges by key. args replaces extra arguments. Resume keeps the saved launch.'),
   }).superRefine((args, ctx) => {
+    if (args.description === undefined && !args.resume?.trim()) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: DESCRIPTION_REQUIRED, path: ['description'] });
+    }
     if (args.endpoint !== undefined && args.model_alias !== undefined) ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'model_alias cannot be combined with an endpoint override.' });
     if (args.model_alias === 'inherit') {
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: INHERIT_MODEL_ALIAS_UNAVAILABLE, path: ['model_alias'] });
