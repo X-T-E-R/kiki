@@ -816,6 +816,70 @@ describe('stepRetry plugin', () => {
     expect(rpcEvents('turn.step.retrying')).toEqual([]);
   });
 
+  it.each([
+    { mode: 400, expectedStatus: 400, attempts: 1 },
+    { mode: 401, expectedStatus: 401, attempts: 1 },
+    { mode: 403, expectedStatus: 403, attempts: 1 },
+    { mode: 404, expectedStatus: 404, attempts: 1 },
+    { mode: 422, expectedStatus: 422, attempts: 1 },
+    { mode: 'invalid_encrypted_content', expectedStatus: 400, attempts: 1 },
+    { mode: 'invalid_request_error', expectedStatus: 400, attempts: 1 },
+    { mode: 429, expectedStatus: 429, attempts: 3 },
+    { mode: 503, expectedStatus: 503, attempts: 3 },
+    { mode: 'network', expectedStatus: undefined, attempts: 3 },
+  ])('applies the configured retry boundary to SDK Responses failure $mode', async ({ mode, expectedStatus, attempts }) => {
+    let calls = 0;
+    const server = createServer((request, response) => {
+      calls += 1;
+      if (mode === 'network') {
+        request.socket.destroy();
+      } else if (typeof mode === 'number') {
+        response.writeHead(mode, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ error: { message: 'Fixture request rejected' } }));
+      } else {
+        const error = mode === 'invalid_encrypted_content'
+          ? { code: mode, message: 'Fixture request rejected' }
+          : { code: 'invalid_parameter', type: mode, message: 'Fixture request rejected' };
+        response.writeHead(200, { 'content-type': 'text/event-stream' });
+        response.end(`event: error
+data: ${JSON.stringify({ error })}
+
+`);
+      }
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const address = server.address();
+      if (address === null || typeof address === 'string') throw new Error('Missing fixture address');
+      const provider = new OpenAIResponsesChatProvider({
+        model: 'fixture', apiKey: 'YOUR_API_KEY', baseUrl: `http://127.0.0.1:${address.port}/v1`,
+      });
+      class FixtureRegistry extends ProtocolAdapterRegistry {
+        override createChatProvider() { return provider; }
+      }
+      ctx = createRetryTestAgent(appService(IProtocolAdapterRegistry, new FixtureRegistry()), {
+        initialConfig: {
+          retry: { policies: [{ match: '.*', retry: true, maxAttempts: 3, backoff: 0 }] },
+          responses_web_socket: { targets: [] },
+        },
+      });
+      void ctx.dispatcher.dispatch(new TurnStarted({ turnId: 1, origin: { kind: 'user' } }));
+      const loop = ctx.get(IAgentLoopService);
+      loop.enqueue(new ContinuationStepRequest());
+      const result = await loop.run({ turnId: 1 });
+
+      expect(result.type).toBe('failed');
+      if (result.type !== 'failed') throw new Error('Expected the turn to fail');
+      if (expectedStatus === undefined) expect(result.error).toBeInstanceOf(APIConnectionError);
+      else expect(result.error).toMatchObject({ statusCode: expectedStatus });
+      expect(calls).toBe(attempts);
+      expect(rpcEvents('turn.step.retrying')).toHaveLength(attempts - 1);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
   it('honors the retry section attempt budget when no policy matches', async () => {
     vi.useFakeTimers();
     let calls = 0;
