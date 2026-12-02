@@ -94,13 +94,16 @@ try {
   // The answer the reader did receive, and only that one.
   check(message.rows.some((text) => text.includes(ANSWER)), 'the completed turn’s answer is missing from the message view');
   check(!message.rows.some((text) => text.includes(PARTIAL)), 'the failed turn’s partial text is spoken as a message');
-  check(message.outcomes.filter((outcome) => outcome.kind === 'danger').map((outcome) => outcome.text).join('|') === '轮次失败 · 查看过程',
-    `the failed turn has no single failure line: ${JSON.stringify(message.outcomes)}`);
+  const dangerOutcomes = message.outcomes.filter((outcome) => outcome.kind === 'danger');
+  check(
+    dangerOutcomes.length === 1 && dangerOutcomes[0].text.includes('本轮失败') && dangerOutcomes[0].text.includes('查看过程'),
+    `the failed turn has no single failure line: ${JSON.stringify(message.outcomes)}`,
+  );
   check(!message.outcomes.some((outcome) => outcome.kind === 'no-reply'), 'the failed turn is read as “没有回复”');
   await shot(page, '01-message-view-1440');
 
   // The line opens the process that holds the cut-off text.
-  await page.locator('[data-message-outcome="danger"] button').click();
+  await page.locator('[data-message-outcome="danger"] [data-message-outcome-action]').click();
   await page.waitForSelector('[data-assistant-prose]', { timeout: STEP_TIMEOUT });
   await page.waitForFunction((marker) => [...document.querySelectorAll('[data-assistant-prose]')].some((node) => (node.textContent ?? '').includes(marker)), PARTIAL, { timeout: STEP_TIMEOUT }).catch(() => undefined);
   const process = await page.evaluate((marker) => {
