@@ -718,6 +718,164 @@ describe('OpenAI Responses quota-exhausted conversion', () => {
   });
 });
 
+describe.each(['failed', 'error'] as const)('Responses permanent request errors (%s)', shape => {
+  function failedEvents(error: Record<string, unknown>) {
+    return streamEvents([shape === 'failed'
+      ? { type: 'response.failed', request_id: 'request-fixture', response: { id: 'failed', status: 'failed', output: [], error } }
+      : { type: 'error', request_id: 'request-fixture', error }]);
+  }
+
+  it.each([
+    { code: 'invalid_encrypted_content', type: undefined },
+    { code: 'invalid_encrypted_content', type: 'invalid_request_error' },
+    { code: 'invalid_parameter', type: 'invalid_request_error' },
+  ])('rejects $code with type $type as a permanent bad request', async ({ code, type }) => {
+    const source = failedEvents({ code, type, message: 'Request rejected.' });
+    const failure = await consume(new OpenAIResponsesStreamedMessage(source, true)).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(APIStatusError);
+    expect(failure).toMatchObject({ statusCode: 400 });
+    expect(isRetryableGenerateError(failure)).toBe(false);
+    expect(isRetryableRequestInterruption(failure)).toBe(false);
+    expect(toErrorPayload(failure)).toMatchObject({
+      code: 'provider.api_error',
+      message: expect.stringContaining('Request rejected.'),
+      details: {
+        statusCode: 400, errorSource: 'provider_event', upstreamErrorCode: code,
+        upstreamErrorType: type ?? null, requestId: 'request-fixture',
+        responsesTransport: { transport: 'sse', webSocketCapabilities: false },
+      },
+    });
+    expect(fromErrorPayload(toErrorPayload(failure)).details).toEqual(toErrorPayload(failure).details);
+  });
+
+  it('retains explicit upstream retry denial on a permanent request error', async () => {
+    const failure = await consume(new OpenAIResponsesStreamedMessage(failedEvents({
+      code: 'invalid_encrypted_content', type: 'invalid_request_error', message: 'Request rejected.', retryable: false,
+    }), true)).catch((error: unknown) => error);
+    expect(toErrorPayload(failure).details).toMatchObject({ statusCode: 400, upstream_retryable: false });
+    expect(sameRequestRetryProhibition(toErrorPayload(failure).details)).toBe('upstream');
+  });
+
+  it('preserves a custom conversion veto for a permanent request error', async () => {
+    const veto = attachErrorDetails(new ChatProviderError('Custom rejection.'), { retry: false });
+    const failure = await consume(new OpenAIResponsesStreamedMessage(failedEvents({
+      code: 'invalid_encrypted_content', type: 'invalid_request_error', message: 'Request rejected.',
+    }), true, () => veto)).catch((error: unknown) => error);
+    expect(failure).toBe(veto);
+    expect(toErrorPayload(failure).details).toMatchObject({
+      retry: false, upstreamErrorCode: 'invalid_encrypted_content', upstreamErrorType: 'invalid_request_error',
+    });
+    expect(isRetryableGenerateError(failure)).toBe(false);
+  });
+
+  it('retains observed execution when a permanent error follows output', async () => {
+    const source = (async function* () {
+      yield { type: 'response.output_text.delta', delta: 'Observed output', output_index: 0, content_index: 0 };
+      yield* failedEvents({ code: 'invalid_encrypted_content', message: 'Request rejected.' });
+    })();
+    const failure = await consume(new OpenAIResponsesStreamedMessage(source, true)).catch((error: unknown) => error);
+    expect(toErrorPayload(failure).details).toMatchObject({ statusCode: 400, request_delivery: 'executed', request_output: 'observed' });
+    expect(isRetryableGenerateError(failure)).toBe(false);
+  });
+
+  it.each([
+    { code: 'rate_limit_exceeded', type: 'rate_limit_error', name: 'APIProviderRateLimitError' },
+    { code: 'server_error', type: 'server_error', name: 'APIStatusError', statusCode: 500 },
+    { code: 'websocket_connection_limit_reached', type: undefined, name: 'APIConnectionError' },
+    { code: 'invalid_request', type: 'invalid_request_error', name: 'ChatProviderError' },
+    { code: 'unknown', type: undefined, name: 'ChatProviderError' },
+  ])('keeps $code retryable without treating signature wording as a classification', async ({ code, type, name, statusCode }) => {
+    const failure = await consume(new OpenAIResponsesStreamedMessage(failedEvents({
+      code, type, message: 'invalid_encrypted_content invalid_request_error signature rejected',
+    }), true)).catch((error: unknown) => error);
+    expect(failure).toMatchObject({ name });
+    if (statusCode !== undefined) expect(failure).toHaveProperty('statusCode', statusCode);
+    expect(isRetryableGenerateError(failure)).toBe(true);
+  });
+});
+
+describe.each(['failed', 'error', 'sdk'] as const)('Responses classification precedence (%s)', shape => {
+  function source(error: Record<string, unknown>) {
+    if (shape === 'sdk') return OpenAIStream.fromSSEResponse(new Response(
+      `event: error\ndata: ${JSON.stringify({ error })}\n\n`,
+      { headers: { 'content-type': 'text/event-stream' } },
+    ), new AbortController());
+    return streamEvents([shape === 'failed'
+      ? { type: 'response.failed', response: { id: 'failed', status: 'failed', output: [], error } }
+      : { type: 'error', error }]);
+  }
+
+  it('keeps an explicit rate_limit_exceeded code retryable despite invalid_request_error type', async () => {
+    const failure = await consume(new OpenAIResponsesStreamedMessage(source({
+      code: 'rate_limit_exceeded', type: 'invalid_request_error', message: 'Too many requests.',
+    }), true)).catch((error: unknown) => error);
+    expect(isRetryableGenerateError(failure)).toBe(true);
+    if (shape !== 'sdk') expect(failure).toMatchObject({ name: 'APIProviderRateLimitError', statusCode: 429 });
+    else expect(failure).toMatchObject({ name: 'ChatProviderError' });
+  });
+
+  it('does not let embedded status_code=429 override invalid_encrypted_content', async () => {
+    const failure = await consume(new OpenAIResponsesStreamedMessage(source({
+      code: 'invalid_encrypted_content', message: 'Request rejected: status_code=429',
+    }), true)).catch((error: unknown) => error);
+    expect(failure).toMatchObject({ name: 'APIStatusError', statusCode: 400 });
+    expect(isRetryableGenerateError(failure)).toBe(false);
+  });
+
+  it.each([
+    { code: 'invalid_encrypted_content', type: undefined },
+    { code: 'invalid_parameter', type: 'invalid_request_error' },
+  ])('keeps $code permanent when a conversion hook returns a retryable error', async providerError => {
+    const hooked = attachErrorDetails(new ChatProviderError('Custom classification.'), { retry: true });
+    const stream = new OpenAIResponsesStreamedMessage(source({ ...providerError, message: 'Request rejected.' }), true, () => hooked);
+    const failure = await consume(stream).catch((error: unknown) => error);
+    expect(failure).toBe(hooked);
+    expect(isRetryableGenerateError(failure)).toBe(false);
+    expect(isRetryableRequestInterruption(failure)).toBe(false);
+    expect(toErrorPayload(failure).details).toMatchObject({ retry: false, upstreamErrorCode: providerError.code });
+  });
+});
+
+describe('Responses SDK permanent stream errors', () => {
+  it.each([
+    { code: 'invalid_encrypted_content', type: undefined, retryable: undefined },
+    { code: 'invalid_encrypted_content', type: undefined, retryable: false },
+    { code: 'invalid_parameter', type: 'invalid_request_error', retryable: undefined },
+  ])('rejects the SDK SSE $code error with retryable $retryable', async ({ code, type, retryable }) => {
+    const source = OpenAIStream.fromSSEResponse(new Response(`event: error\ndata: ${JSON.stringify({ error: {
+      code, type, message: 'Request rejected.', retryable,
+    } })}\n\n`, {
+      headers: { 'content-type': 'text/event-stream', 'x-request-id': 'request-fixture', 'x-trace-id': 'trace-fixture' },
+    }), new AbortController());
+    const failure = await consume(new OpenAIResponsesStreamedMessage(source, true)).catch((error: unknown) => error);
+    expect(failure).toMatchObject({ name: 'APIStatusError', statusCode: 400 });
+    expect(isRetryableGenerateError(failure)).toBe(false);
+    expect(toErrorPayload(failure).details).toMatchObject({
+      errorSource: 'provider_event', upstreamErrorCode: code, upstreamErrorType: type ?? null,
+      requestId: 'request-fixture', traceId: 'trace-fixture',
+      responsesTransport: { transport: 'sse' },
+    });
+    if (retryable === false) expect(toErrorPayload(failure).details).toHaveProperty('upstream_retryable', false);
+    else expect(toErrorPayload(failure).details).not.toHaveProperty('upstream_retryable');
+  });
+});
+
+describe('Responses flat permanent error events', () => {
+  it.each(['sse', 'ws'] as const)('rejects invalid_encrypted_content without an error type over %s', async transport => {
+    const failure = await consume(new OpenAIResponsesStreamedMessage(streamEvents([{
+      type: 'error', code: 'invalid_encrypted_content', message: 'Request rejected.', param: 'input',
+    }]), true, undefined, undefined, () => ({
+      transport, webSocketCapabilities: false, webSocketCapabilityVersion: null, webSocketConnectionAgeMs: null,
+    }))).catch((error: unknown) => error);
+    expect(failure).toMatchObject({ name: 'APIStatusError', statusCode: 400,
+      message: 'OpenAI Responses stream error: invalid_encrypted_content: Request rejected. (param: input)' });
+    expect(toErrorPayload(failure).details).toMatchObject({
+      upstreamErrorCode: 'invalid_encrypted_content', upstreamErrorType: 'error', responsesTransport: { transport },
+    });
+    expect(isRetryableGenerateError(failure)).toBe(false);
+  });
+});
+
 describe('Responses forwarded WebSocket close errors', () => {
   it.each(['sdk', 'failed'] as const)('preserves a custom error conversion veto for %s', async shape => {
     const error = { type: 'websocket_close_error', code: '1012', message: 'Service restarting.' };
@@ -790,7 +948,9 @@ describe('Responses forwarded WebSocket close errors', () => {
       type, code: '1012', message: 'websocket closed before terminal event (code 1012)',
     } })}\n\n`), new AbortController());
     const failure = await consume(new OpenAIResponsesStreamedMessage(source, true)).catch((error: unknown) => error);
-    expect(toErrorPayload(failure)).toMatchObject({ name: 'ChatProviderError', code: 'provider.api_error' });
+    expect(toErrorPayload(failure)).toMatchObject(type === 'invalid_request_error'
+      ? { name: 'APIStatusError', code: 'provider.api_error', details: { statusCode: 400 } }
+      : { name: 'ChatProviderError', code: 'provider.api_error' });
     expect(isRetryableRequestInterruption(failure)).toBe(false);
   });
 
