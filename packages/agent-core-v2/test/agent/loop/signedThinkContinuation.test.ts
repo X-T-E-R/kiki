@@ -12,7 +12,9 @@ import type { ChatProvider } from '#/kosong/contract/provider';
 import { AnthropicChatProvider } from '#/kosong/provider/bases/anthropic/anthropic';
 import { ProtocolAdapterRegistry } from '#/kosong/provider/protocolAdapterRegistry';
 import { IProtocolAdapterRegistry } from '#/kosong/protocol/protocol';
+import { IRequestAdmission } from '#/kosong/model/requestAdmission';
 
+import { createControlledPromise } from '@antfu/utils';
 import { appService, createTestAgent, permissionModeServices, type TestAgentContext, type TestAgentOptions } from '../../harness';
 
 const THINKING = 'deliberate signed thought';
@@ -552,6 +554,151 @@ describe('thinking-only continuation', () => {
         await local.expectResumeMatches();
       } finally { await local.dispose(); }
     });
+  });
+
+  it('yields a clean-slate discarded retry immediately to a queued Send Now steer instead of retrying the stale prompt', async () => {
+    const attempt1Started = createControlledPromise<void>();
+    const releaseAttempt1Failure = createControlledPromise<void>();
+    const bodies: unknown[] = [];
+    const malformedAfterWait = async function* () {
+      yield { type: 'message_start', message: { id: 'malformed-steer', usage: { input_tokens: 6, output_tokens: 0 } } };
+      yield { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } };
+      yield { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'stale plan' } };
+      yield { type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'sig-stale' } };
+      yield { type: 'content_block_stop', index: 0 };
+      attempt1Started.resolve();
+      await releaseAttempt1Failure;
+      yield { type: 'error', error: { type: 'api_error', code: 'antigravity_malformed_function_call', retryable: true, message: 'malformed function call' } };
+    };
+    const create = vi.fn((body: unknown) => {
+      bodies.push(body);
+      return Promise.resolve(bodies.length === 1 ? malformedAfterWait() : textStream('Served Send Now immediately.')());
+    });
+    const local = anthropicAgent(create, {
+      permission: 'yolo',
+      initialConfig: { retry: { maxAttempts: 4, policies: [{ match: '.*', retry: true, backoff: 5_000 }] } },
+    });
+    try {
+      const prompts = local.get(IAgentPromptService);
+      const handle = await prompt(local);
+      await attempt1Started;
+      const steerPrompt = await prompts.enqueue({
+        message: { role: 'user', content: [{ type: 'text', text: 'URGENT SEND NOW OVERRIDE' }], toolCalls: [], origin: { kind: 'user' } },
+      });
+      const steerAccepted = prompts.acceptSteer([steerPrompt.id]);
+      await steerAccepted;
+      const startedYieldAt = Date.now();
+      releaseAttempt1Failure.resolve();
+      const terminal = await handle.completion;
+      const elapsedMs = Date.now() - startedYieldAt;
+      await local.get(IAgentLoopService).settled();
+      expect(terminal.state).toBe('completed');
+      expect(elapsedMs).toBeLessThan(2_000);
+      expect(create).toHaveBeenCalledTimes(2);
+      expect(JSON.stringify(bodies[1])).toContain('URGENT SEND NOW OVERRIDE');
+      expect(JSON.stringify(bodies[1])).not.toContain('malformed tool/function call');
+      expect(storedThinking(local)).toEqual([]);
+      expect((await local.persistedWireRecords()).some((record) => record.type === 'turn.step.retrying')).toBe(false);
+    } finally {
+      await local.dispose();
+    }
+  });
+
+  it('wakes retry backoff sleep immediately when a Send Now steer arrives mid-backoff', async () => {
+    const attempt1Failed = createControlledPromise<void>();
+    const bodies: unknown[] = [];
+    const malformedImmediate = async function* () {
+      yield { type: 'message_start', message: { id: 'malformed-backoff', usage: { input_tokens: 6, output_tokens: 0 } } };
+      yield { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } };
+      yield { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'discarded' } };
+      yield { type: 'content_block_stop', index: 0 };
+      attempt1Failed.resolve();
+      yield { type: 'error', error: { type: 'api_error', code: 'antigravity_malformed_function_call', retryable: true, message: 'malformed function call' } };
+    };
+    const create = vi.fn((body: unknown) => {
+      bodies.push(body);
+      return Promise.resolve(bodies.length === 1 ? malformedImmediate() : textStream('Woke from backoff.')());
+    });
+    const local = anthropicAgent(create, {
+      permission: 'yolo',
+      initialConfig: { retry: { maxAttempts: 4, policies: [{ match: '.*', retry: true, backoff: 10_000 }] } },
+    });
+    try {
+      const prompts = local.get(IAgentPromptService);
+      const handle = await prompt(local);
+      await attempt1Failed;
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      const steerStartedAt = Date.now();
+      const steerPrompt = await prompts.enqueue({
+        message: { role: 'user', content: [{ type: 'text', text: 'MID-BACKOFF SEND NOW' }], toolCalls: [], origin: { kind: 'user' } },
+      });
+      await prompts.acceptSteer([steerPrompt.id]);
+      const terminal = await handle.completion;
+      const elapsedMs = Date.now() - steerStartedAt;
+      await local.get(IAgentLoopService).settled();
+      expect(terminal.state).toBe('completed');
+      expect(elapsedMs).toBeLessThan(2_000);
+      expect(create).toHaveBeenCalledTimes(2);
+      expect(JSON.stringify(bodies[1])).toContain('MID-BACKOFF SEND NOW');
+      expect(JSON.stringify(bodies[1])).not.toContain('malformed tool/function call');
+    } finally {
+      await local.dispose();
+    }
+  });
+
+  it('yields a clean-slate retry waiting in request admission when Send Now arrives before dispatch', async () => {
+    const attempt2EnteredAdmission = createControlledPromise<void>();
+    const bodies: unknown[] = [];
+    const malformedImmediate = async function* () {
+      yield { type: 'message_start', message: { id: 'malformed-admission', usage: { input_tokens: 6, output_tokens: 0 } } };
+      yield { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } };
+      yield { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'discarded' } };
+      yield { type: 'content_block_stop', index: 0 };
+      yield { type: 'error', error: { type: 'api_error', code: 'antigravity_malformed_function_call', retryable: true, message: 'malformed function call' } };
+    };
+    const create = vi.fn((body: unknown) => {
+      bodies.push(body);
+      return Promise.resolve(bodies.length === 1 ? malformedImmediate() : textStream('Served after admission yield.')());
+    });
+    let acquireCalls = 0;
+    const local = anthropicAgent(create, {
+      permission: 'yolo',
+      initialConfig: { retry: { maxAttempts: 4, policies: [{ match: '.*', retry: true, backoff: 1 }] } },
+    });
+    const admission = local.get(IRequestAdmission);
+    const originalAcquire = admission.acquire.bind(admission);
+    admission.acquire = async (attribution, signal) => {
+      acquireCalls += 1;
+      if (acquireCalls === 2) {
+        attempt2EnteredAdmission.resolve();
+        await new Promise<void>((_, reject) => {
+          if (signal?.aborted) {
+            reject(signal.reason);
+            return;
+          }
+          signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+      }
+      return originalAcquire(attribution, signal);
+    };
+    try {
+      const prompts = local.get(IAgentPromptService);
+      const handle = await prompt(local);
+      await attempt2EnteredAdmission;
+      const steerPrompt = await prompts.enqueue({
+        message: { role: 'user', content: [{ type: 'text', text: 'ADMISSION WAIT SEND NOW' }], toolCalls: [], origin: { kind: 'user' } },
+      });
+      await prompts.acceptSteer([steerPrompt.id]);
+      const terminal = await handle.completion;
+      await local.get(IAgentLoopService).settled();
+      expect(terminal.state).toBe('completed');
+      expect(acquireCalls).toBe(3);
+      expect(create).toHaveBeenCalledTimes(2);
+      expect(JSON.stringify(bodies[1])).toContain('ADMISSION WAIT SEND NOW');
+      expect(JSON.stringify(bodies[1])).not.toContain('malformed tool/function call');
+    } finally {
+      await local.dispose();
+    }
   });
 
   it.each(['normal', 'classified'] as const)('does not obtain a third call after a second %s thinking-only response', async (second) => {

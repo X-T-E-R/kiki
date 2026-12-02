@@ -24,6 +24,19 @@ import type { Model } from './catalog';
 import type { RequestAttribution } from './requestAdmission';
 import type { OptionalParameter } from './parameters';
 
+/** Raised when a model request yields before provider dispatch because preDispatchAbortSignal fired. */
+export class ModelRequestPreDispatchYieldError extends Error {
+  constructor(cause?: unknown) {
+    super('Model request yielded before provider dispatch', { cause });
+    this.name = 'ModelRequestPreDispatchYieldError';
+  }
+}
+
+/** Type guard for ModelRequestPreDispatchYieldError. */
+export function isModelRequestPreDispatchYieldError(error: unknown): error is ModelRequestPreDispatchYieldError {
+  return error instanceof ModelRequestPreDispatchYieldError;
+}
+
 export interface ModelRequestInput {
   readonly systemPrompt: string;
   readonly tools: readonly Tool[];
@@ -88,6 +101,8 @@ export interface ModelRequestParams {
   readonly onProviderCacheEvidence?: (evidence: ProviderCacheEvidence) => void;
   readonly attribution?: RequestAttribution;
   readonly retry?: 'never';
+  /** Optional abort signal honored only before the provider request is dispatched (e.g. during auth or admission wait). */
+  readonly preDispatchAbortSignal?: AbortSignal;
   readonly streamIdleTimeoutMs?: number;
   readonly unmarkedOpaquePolicy?: import('./reasoningOrigin').UnmarkedOpaqueReasoningPolicy;
 }

@@ -34,6 +34,7 @@ import {
 } from '#/agent/llmRequester/llmRequesterService';
 import {
   IAgentLLMRequesterService,
+  isLLMRetryYieldedError,
   type AgentLLMRequestSource,
 } from '#/agent/llmRequester/llmRequester';
 import { IAgentTokenCountingService } from '#/agent/tokenCounting/tokenCounting';
@@ -2563,6 +2564,116 @@ describe('AgentLLMRequesterService interrupted response retry', () => {
     expect(noCallbackCalls.value).toBe(1);
   });
 
+  it('does not yield to retryYieldSignal after an earlier Google attempt already retained partial output', async () => {
+    vi.useFakeTimers();
+    const calls = { value: 0 };
+    const yieldController = new AbortController();
+    const base = createRequester(calls, null);
+    const baseRequest = base.request.bind(base);
+    const requester: ModelRequester = {
+      ...base,
+      model: { ...base.model, protocol: 'google-genai' },
+      async *request(input, signal, params) {
+        if (calls.value === 0) {
+          calls.value++;
+          yield { type: 'part', part: { type: 'text', text: 'Retained prefix.' } };
+          throw new APIConnectionError('stream drop after partial text');
+        }
+        if (calls.value === 1) {
+          calls.value++;
+          yieldController.abort(new DOMException('Steered by new input', 'AbortError'));
+          throw new APIConnectionError('connection drop before emitting new text');
+        }
+        yield* baseRequest(input, signal, params);
+      },
+    };
+    const { service } = createService(requester, undefined);
+    const onAttemptRetry = vi.fn();
+    const pending = service.request({
+      source: { type: 'turn', turnId: 1, step: 1 },
+      onAttemptRetry,
+      retryYieldSignal: yieldController.signal,
+    });
+    await vi.runAllTimersAsync();
+    const finish = await pending;
+    expect(finish.message.content).toEqual([{ type: 'text', text: 'ok' }]);
+    expect(calls.value).toBe(3);
+    expect(onAttemptRetry.mock.calls).toEqual([['retain'], ['retain']]);
+  });
+
+  it('yields cleanly on retry during stalled auth refresh and during OAuth 401 replay without cancelling the turn', async () => {
+    const authEntered = createControlledPromise<void>();
+    const authRelease = createControlledPromise<{ readonly apiKey: string }>();
+    let authCalls = 0;
+    let providerCalls = 0;
+    const yieldController = new AbortController();
+    const provider: import('#/kosong/contract/provider').ChatProvider = {
+      name: 'mock',
+      modelName: 'mock-model',
+      async generate() {
+        providerCalls += 1;
+        if (providerCalls === 1) {
+          throw new APIConnectionError('transient disconnect');
+        }
+        if (providerCalls === 2) {
+          throw new APIStatusError(401, 'token expired');
+        }
+        throw new Error('provider should not be called a third time after yield');
+      },
+    };
+    const model: Model = {
+      id: 'mock-model',
+      name: 'mock-model',
+      providerName: 'mock',
+      protocol: 'openai-responses',
+      providerType: 'openai',
+      baseUrl: 'https://api.example.test',
+      authProvider: {
+        canRefresh: true,
+        async getAuth(options) {
+          authCalls += 1;
+          if (options?.force === true) {
+            authEntered.resolve();
+            return authRelease;
+          }
+          return { apiKey: 'tok-1' };
+        },
+      },
+      capabilities: new Set(),
+      maxContextSize: 8192,
+    };
+    const protocolRegistry: IProtocolAdapterRegistry = {
+      _serviceBrand: undefined,
+      get: () => { throw new Error('unused'); },
+      createChatProvider: () => provider,
+      buildRequestOptions: () => ({}),
+      register: () => ({ dispose() {} }),
+      list: () => [],
+    };
+    const requester = new ModelRequesterImpl(model, protocolRegistry);
+    const { service } = createService(requester, undefined, {
+      retryConfig: { maxAttempts: 4, policies: [{ match: '.*', retry: true, backoff: 1 }] },
+    });
+
+    const pending = service.request({
+      source: { type: 'turn', turnId: 1, step: 1 },
+      onAttemptRetry: vi.fn(),
+      retryYieldSignal: yieldController.signal,
+    });
+    await authEntered;
+    yieldController.abort(new DOMException('Steered during 401 refresh', 'AbortError'));
+    let caught: unknown;
+    try {
+      await pending;
+    } catch (error) {
+      caught = error;
+    }
+    expect(isLLMRetryYieldedError(caught)).toBe(true);
+    expect(providerCalls).toBe(2);
+    expect(authCalls).toBe(3);
+    authRelease.resolve({ apiKey: 'tok-2' });
+  });
+
   it.each(['signature', 'thinking', 'text', 'tool', 'discarded-text', 'discarded-tool'] as const)('retracts and retries antigravity_missing_terminal with onAttemptRetry across streamed part kinds: %s', async (kind) => {
     vi.useFakeTimers();
     const calls = { value: 0 };
@@ -3267,7 +3378,7 @@ describe('AgentLLMRequesterService 400 INVALID_MEDIA self-heal', () => {
       return buf;
     };
     const validMp4Bytes = Buffer.concat([
-      mp4Box('ftyp', Buffer.from('isom\x00\x00\x02\x00isommp41', 'latin1')),
+      mp4Box('ftyp', Buffer.from('isom\u0000\u0000\u0002\u0000isommp41', 'latin1')),
       mp4Box('mdat', Buffer.alloc(16, 0xaa)),
       mp4Box('moov', Buffer.alloc(8, 0xbb)),
     ]);
@@ -4200,7 +4311,7 @@ describe.each(['anthropic', 'google-genai'] as const)('%s malformed function-cal
         expect((await pending).message).toMatchObject({ content: [{ type: 'text', text: 'recovered' }], toolCalls: [] });
         expect(visible).toEqual([expect.objectContaining({ type: 'text', text: 'recovered' })]);
       } else {
-        const error = await pending.catch((failure: unknown) => failure);
+        const error = await pending.catch((error: unknown) => error);
         const details = toErrorPayload(error).details;
         if (mode === 'exhaust') expect(details).toMatchObject({ retry: false, retry_exhausted: true, retry_attempts: 4, retry_max_attempts: 4 });
         else expect(details?.['retry_exhausted']).toBeUndefined();
@@ -4570,7 +4681,7 @@ it.each(['1012', 'direct-1012', 'empty-message-1012', 'empty-reasoning-1012', 't
     }
     const pending = service.request({ source: { type: 'turn', turnId: mode === 'reused-limit' ? 2 : 1, step: 1 }, onAttemptRetry }, part => { parts.push(part); }, AbortSignal.timeout(2000));
     if (mode === '1002' || mode === '1008' || mode === 'safety-lookalike' || mode === 'refusal-close-1012' || mode === 'hosted-tool-close-1012') {
-      const error = await pending.catch((failure: unknown) => failure);
+      const error = await pending.catch((error: unknown) => error);
       expect(error).toBe(failures[0]);
       expect(calls).toBe(1);
       expect(onAttemptRetry).not.toHaveBeenCalled();
@@ -4653,7 +4764,7 @@ it('rejects an unsupported WebSocket control locally without entering either ret
   const onAttemptRetry = vi.fn();
   try {
     const error = await service.request({ source: { type: 'turn', turnId: 1, step: 1 }, onAttemptRetry }, undefined, AbortSignal.timeout(2000))
-      .catch((failure: unknown) => failure);
+      .catch((error: unknown) => error);
     expect(toErrorPayload(error)).toMatchObject({ code: 'provider.api_error', details: { nativeCode: 'unsupported_control', retry: false } });
     expect(isRetryableGenerateError(error)).toBe(false);
     expect(onAttemptRetry).not.toHaveBeenCalled();
@@ -4762,7 +4873,7 @@ describe('Agent requester exact thinking-only provider failure', () => {
     const requester = new ModelRequesterImpl(model, { createChatProvider: () => provider } as unknown as IProtocolAdapterRegistry);
     const { service, usageRecords } = createService(requester, undefined, { env: { [KIKI_INFINITE_RETRY_ENV]: '1' } });
     try {
-      const error = await service.request({ source: { type: 'turn', turnId: 1, step: 1 } }, undefined, AbortSignal.timeout(2_000)).catch((failure: unknown) => failure);
+      const error = await service.request({ source: { type: 'turn', turnId: 1, step: 1 } }, undefined, AbortSignal.timeout(2_000)).catch((error: unknown) => error);
       expect(toErrorPayload(error).details).toMatchObject({ errorSource: 'provider_event', upstreamErrorCode: code });
       const facts = readGenerateFailureFacts(error);
       expect(facts?.message.content).toContainEqual(expect.objectContaining({ type: 'think', think: thought }));

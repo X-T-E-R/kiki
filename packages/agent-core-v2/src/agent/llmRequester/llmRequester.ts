@@ -63,6 +63,19 @@ export interface AgentLLMRequestFinish {
 export type AgentLLMRequestPartHandler = (part: StreamedMessagePart, responseInstanceId?: string) => void | Promise<void>;
 export type AgentLLMAttemptRetryMode = 'discard' | 'retain' | 'continue';
 
+/** Raised when a clean-slate LLM step retry yields to pending steer/Send Now input instead of retrying a stale prompt. */
+export class LLMRetryYieldedError extends Error {
+  constructor(cause?: unknown) {
+    super('LLM retry yielded to pending input', { cause });
+    this.name = 'LLMRetryYieldedError';
+  }
+}
+
+/** Type guard for LLMRetryYieldedError. */
+export function isLLMRetryYieldedError(error: unknown): error is LLMRetryYieldedError {
+  return error instanceof LLMRetryYieldedError;
+}
+
 export interface AgentLLMRequestOverrides {
   messages?: readonly Message[];
   tools?: readonly Tool[];
@@ -73,6 +86,7 @@ export interface AgentLLMRequestOverrides {
   toolChoice?: ToolChoice;
   responseFormat?: ResponseFormat;
   retry?: 'never';
+  retryYieldSignal?: AbortSignal;
   cacheInheritance?: LLMRequestCacheInheritanceOptions;
   onAttemptRetry?: (mode: AgentLLMAttemptRetryMode) => void;
   onRequestAttempt?: () => void;

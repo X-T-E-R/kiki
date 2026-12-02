@@ -86,6 +86,7 @@ import { ILogService, type LogContext } from '#/_base/log/log';
 import { type Model } from '#/kosong/model/catalog';
 import {
   effectiveMaxCompletionTokens,
+  isModelRequestPreDispatchYieldError,
   stripKikiReservedRequestParams,
   type ModelRequestEvent,
   type ModelRequestParams,
@@ -159,6 +160,8 @@ import { AnthropicResponseCapture, DeferredResponseCapture, type AnthropicRespon
 
 import {
   IAgentLLMRequesterService,
+  isLLMRetryYieldedError,
+  LLMRetryYieldedError,
   type AgentLLMAttemptRetryMode,
   type AgentLLMRequestFinish,
   type AgentLLMRequestLogFields,
@@ -678,8 +681,10 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
         overrides.onAttemptRetry,
         overrides.retry,
         overrides.onRequestAttempt,
+        overrides.retryYieldSignal,
       );
     } catch (error) {
+      if (isLLMRetryYieldedError(error)) throw error;
       this.logRequestFailure(error, overrides, signal);
       trace.set(this.trackApiError(error, startedAt, signal, overrides.source, trace.traceId));
       throw error;
@@ -758,6 +763,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
     onAttemptRetry: ((mode: AgentLLMAttemptRetryMode) => void) | undefined,
     retry: 'never' | undefined,
     onRequestAttempt: (() => void) | undefined,
+    retryYieldSignal: AbortSignal | undefined,
   ): Promise<AgentLLMRequestFinish> {
     const source = request.source;
     const purpose = source?.type === 'operation' ? source.requestKind ?? 'operation' : source?.type ?? 'system';
@@ -794,6 +800,19 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
     let lastAttemptMediaAttachments: readonly SentMediaAttachment[] = [];
     let poisonedMediaRetryCount = 0;
     let lastNonDegradedProjected: readonly Message[] | undefined;
+    let hasRetainedPartialOutput = false;
+    let isRetryAttempt = false;
+    let lastRetryError: unknown;
+    const yieldRetryIfPendingInput = (
+      error: unknown,
+      logMessage: string,
+      logDetails: LogContext,
+    ): void => {
+      if (hasRetainedPartialOutput || retryYieldSignal?.aborted !== true || signal?.aborted === true) return;
+      if (this.retryAttribution?.value === attribution) this.retryAttribution = undefined;
+      this.log.info(logMessage, logDetails);
+      throw new LLMRetryYieldedError(error);
+    };
     const run = async (
       policy: ProjectionPolicy | undefined,
       params: ModelRequestParams,
@@ -1018,6 +1037,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
             isUnchangedModelHistory(request.messages, input.messages),
           onTraceId: setTraceId,
           onRequestAttempt,
+          preDispatchAbortSignal: isRetryAttempt && !hasRetainedPartialOutput ? retryYieldSignal : undefined,
           rawResponseObserver,
           toolCallIngress: isReadonlyCompaction
             ? undefined
@@ -1029,6 +1049,13 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
           attribution,
           retry,
         };
+        if (isRetryAttempt && !hasRetainedPartialOutput) {
+          yieldRetryIfPendingInput(lastRetryError, 'retry pre-dispatch skipped; yielding to pending input', {
+            ...request.logFields,
+            model: request.modelAlias,
+            attempt: interruptionAttempt,
+          });
+        }
         for await (const event of request.requester.request(input, signal, requestParams)) {
           signal?.throwIfAborted();
           switch (event.type) {
@@ -1036,6 +1063,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
               responseRedacted = true;
               this.endpointVault.discard(this.agentContext.agentId, []);
               attemptObservedOutput = false;
+              hasRetainedPartialOutput = false;
               toolCallIds.rollback();
               toolCallIds = this.toolCallIdNormalizer.beginResponse();
               onAttemptRetry?.('discard');
@@ -1211,12 +1239,40 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
         requestIdentity: projection.wire ?? params.requestIdentity,
       };
     };
+    const sleepRetryOrYield = async (
+      delayMs: number,
+      error: unknown,
+      allowYield: boolean,
+      logDetails: LogContext,
+    ): Promise<void> => {
+      if (!allowYield || hasRetainedPartialOutput || retryYieldSignal === undefined) {
+        await sleepForRetry(delayMs, signal);
+        return;
+      }
+      yieldRetryIfPendingInput(error, 'retry backoff skipped; yielding to pending input', logDetails);
+      const sleepSignal = signal === undefined ? retryYieldSignal : AbortSignal.any([signal, retryYieldSignal]);
+      try {
+        await sleepForRetry(delayMs, sleepSignal);
+      } catch (sleepError) {
+        yieldRetryIfPendingInput(error, 'retry backoff interrupted; yielding to pending input', logDetails);
+        throw sleepError;
+      }
+      yieldRetryIfPendingInput(error, 'retry backoff completed; yielding to pending input', logDetails);
+    };
     for (;;) {
       try {
         const result = await run(policy, params);
         if (this.retryAttribution?.value === attribution) this.retryAttribution = undefined;
         return result;
       } catch (error) {
+        if (isModelRequestPreDispatchYieldError(error)) {
+          yieldRetryIfPendingInput(lastRetryError ?? error, 'retry pre-dispatch interrupted; yielding to pending input', {
+            ...request.logFields,
+            model: request.modelAlias,
+            attempt: interruptionAttempt,
+          });
+          throw error;
+        }
         const retryConfig = this.config.get<RetryConfig>(RETRY_SECTION);
         const raw = unwrapErrorCause(error);
         const retryPolicy = findRetryPolicy(retryConfig?.policies, raw, {
@@ -1288,6 +1344,11 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
             : params.googleContinuationToken === undefined ? 'retain' : 'continue';
           const discardedPartialOutput = partialOutput && retryMode === 'discard';
           const retainedPartialOutput = partialOutput && retryMode !== 'discard';
+          if (retryMode === 'discard') {
+            hasRetainedPartialOutput = false;
+          } else if (retainedPartialOutput) {
+            hasRetainedPartialOutput = true;
+          }
           const action = retryMode === 'discard'
             ? 'retrying and discarding partial output'
             : retryMode === 'continue' ? 'continuing with partial output retained' : 'retrying with partial output retained';
@@ -1295,11 +1356,15 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
           this.trackApiError(error, attemptStartedAt, signal, source, attemptTraceId);
           const delayMs = resolveRetryDelay(error, interruptionAttempt - 1, retryPolicy?.backoff);
           const fields = retryErrorFields(raw);
-          const errorMessage = `${malformedFunctionCall ? 'Malformed function call' : 'Upstream interrupted'}; ${action}. ${fields.errorMessage}`;
-          this.log.warn(`upstream interrupted; ${action}`, {
+          const retryLogDetails: LogContext = {
             ...request.logFields, model: request.modelAlias, attempt: interruptionAttempt,
             maxAttempts, delayMs, discardedPartialOutput, retainedPartialOutput, ...fields, ...responseTransportLogFields(error),
-          });
+          };
+          if (!retainedPartialOutput && !hasRetainedPartialOutput) {
+            yieldRetryIfPendingInput(error, 'upstream interrupted; yielding retry to pending input', retryLogDetails);
+          }
+          const errorMessage = `${malformedFunctionCall ? 'Malformed function call' : 'Upstream interrupted'}; ${action}. ${fields.errorMessage}`;
+          this.log.warn(`upstream interrupted; ${action}`, retryLogDetails);
           if (source?.type === 'turn') {
             void this.dispatcher.dispatch(new TurnStepRetrying({
               turnId: source.turnId, step: source.step ?? 1,
@@ -1308,8 +1373,13 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
             }));
           }
           interruptionAttempt++;
-          await sleepForRetry(delayMs, signal);
+          isRetryAttempt = true;
+          lastRetryError = error;
+          await sleepRetryOrYield(delayMs, error, !retainedPartialOutput && !hasRetainedPartialOutput, retryLogDetails);
           await refreshIdentityParams();
+          if (!retainedPartialOutput && !hasRetainedPartialOutput) {
+            yieldRetryIfPendingInput(error, 'retry identity refresh completed; yielding to pending input', retryLogDetails);
+          }
           continue;
           }
         }
@@ -1317,14 +1387,20 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
         if (canSelfHealInvalidMedia) {
           poisonedMediaRetryCount += 1;
           this.mediaResolver.markMediaPoisoned?.(poisonedMediaUrls);
-          this.log.warn('provider rejected media payload as invalid; poisoning media and retrying', {
+          const selfHealDetails: LogContext = {
             model: request.model.name,
             mediaCount: poisonedMediaUrls.length,
             retryCount: poisonedMediaRetryCount,
             ...request.logFields,
-          });
+          };
+          this.log.warn('provider rejected media payload as invalid; poisoning media and retrying', selfHealDetails);
+          hasRetainedPartialOutput = false;
           onAttemptRetry?.('discard');
+          yieldRetryIfPendingInput(error, 'invalid media retry yielded to pending input', selfHealDetails);
+          isRetryAttempt = true;
+          lastRetryError = error;
           await refreshIdentityParams();
+          yieldRetryIfPendingInput(error, 'invalid media retry yielded after identity refresh', selfHealDetails);
           continue;
         }
         if ((requestDeliveryProvenance(error) !== undefined && !isRetryableGenerateError(error) && !uncommittedOverload && !canDegradeOrStripMedia) ||
@@ -1337,8 +1413,17 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
           captureMediaStripPolicy,
         );
         if (nextPolicy !== undefined) {
+          hasRetainedPartialOutput = false;
           onAttemptRetry?.('discard');
+          const projectionDetails: LogContext = {
+            model: request.model.name,
+            ...request.logFields,
+          };
+          yieldRetryIfPendingInput(error, 'projection policy retry yielded to pending input', projectionDetails);
+          isRetryAttempt = true;
+          lastRetryError = error;
           await refreshIdentityParams();
+          yieldRetryIfPendingInput(error, 'projection policy retry yielded after identity refresh', projectionDetails);
           policy = nextPolicy;
           continue;
         }
@@ -1353,17 +1438,23 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
         }
         infiniteRetryAttempt += 1;
         const delayMs = resolveRetryDelay(error, infiniteRetryAttempt - 1, retryPolicy?.backoff, 500);
-        this.log.warn('llm request failed; retrying indefinitely (KIKI_INFINITE_RETRY)', {
+        const infiniteRetryDetails: LogContext = {
           model: request.model.name,
           ...request.logFields,
           attempt: infiniteRetryAttempt,
           delayMs,
           ...retryErrorFields(error),
           ...responseTransportLogFields(error),
-        });
+        };
+        hasRetainedPartialOutput = false;
         onAttemptRetry?.('discard');
+        yieldRetryIfPendingInput(error, 'infinite retry yielded to pending input', infiniteRetryDetails);
+        this.log.warn('llm request failed; retrying indefinitely (KIKI_INFINITE_RETRY)', infiniteRetryDetails);
+        isRetryAttempt = true;
+        lastRetryError = error;
+        await sleepRetryOrYield(delayMs, error, true, infiniteRetryDetails);
         await refreshIdentityParams();
-        await sleepForRetry(delayMs, signal);
+        yieldRetryIfPendingInput(error, 'infinite retry yielded after identity refresh', infiniteRetryDetails);
       }
     }
   }

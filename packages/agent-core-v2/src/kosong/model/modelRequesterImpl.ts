@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { RequestAdmissionPort, RequestAttribution } from './requestAdmission';
 import { AsyncEventQueue } from '#/_base/asyncEventQueue';
 import { Error2 } from '#/_base/errors/errors';
+import { abortable } from '#/_base/utils/abort';
 import {
   APIStatusError,
   CONFIG_INVALID_ERROR_CODE,
@@ -26,6 +27,8 @@ import type { IProtocolAdapterRegistry } from '#/kosong/protocol/protocol';
 
 import type { AuthProvider, Model } from './catalog';
 import {
+  isModelRequestPreDispatchYieldError,
+  ModelRequestPreDispatchYieldError,
   stripKikiReservedRequestParams,
   type ModelRequestEvent,
   type ModelRequestInput,
@@ -301,16 +304,29 @@ export class ModelRequesterImpl implements ModelRequester {
     const attribution = params.attribution;
     let attemptId: string | undefined;
     let result: GenerateResult;
+    const preDispatchAbortSignal = params.preDispatchAbortSignal;
+    const preDispatchSignal = preDispatchAbortSignal === undefined
+      ? signal
+      : signal === undefined
+        ? preDispatchAbortSignal
+        : AbortSignal.any([signal, preDispatchAbortSignal]);
     try {
       result = await this.runWithAuthRefresh(
         async (auth, requestSignal) => {
           const responseInstanceId = randomUUID();
           attemptId = responseInstanceId;
-          const permit = await this.admission?.acquire({
-            ...attribution, attemptId: responseInstanceId, modelId: this.model.id, providerId: this.model.providerName,
-          }, requestSignal);
+          throwIfPreDispatchYielded(requestSignal, preDispatchAbortSignal);
+          let permit;
           try {
-            requestSignal?.throwIfAborted();
+            permit = await this.admission?.acquire({
+              ...attribution, attemptId: responseInstanceId, modelId: this.model.id, providerId: this.model.providerName,
+            }, preDispatchSignal);
+          } catch (error) {
+            throwIfPreDispatchYielded(requestSignal, preDispatchAbortSignal);
+            throw error;
+          }
+          try {
+            throwIfPreDispatchYielded(requestSignal, preDispatchAbortSignal);
             const selection = params.resolveResponsesTransport?.();
             const responsesTransport = params.resolveResponsesTransport === undefined ? params.responsesTransport : selection?.transport;
             params.onRequestAttempt?.();
@@ -363,13 +379,14 @@ export class ModelRequesterImpl implements ModelRequester {
           if (attemptId !== undefined) queue.push({ type: 'attempt.discarded', responseInstanceId: attemptId });
         },
         params.retry,
+        preDispatchAbortSignal,
       );
     } catch (error) {
       const failureFacts = readGenerateFailureFacts(error);
       if (failureFacts !== undefined) {
         stampMessageReasoningOriginInPlace(failureFacts.message, reasoningOrigin);
       }
-      if (isAbortError(error) || signal?.aborted === true) throw error;
+      if (isModelRequestPreDispatchYieldError(error) || isAbortError(error) || signal?.aborted === true) throw error;
       throw translateProviderError(error);
     }
 
@@ -404,22 +421,27 @@ export class ModelRequesterImpl implements ModelRequester {
     signal?: AbortSignal,
     onAttemptDiscarded?: () => void,
     retry?: 'never',
+    preDispatchAbortSignal?: AbortSignal,
   ): Promise<T> {
-    const auth = await this.authProvider.getAuth();
-    signal?.throwIfAborted();
+    const auth = await awaitAuthOrYield(() => this.authProvider.getAuth(), signal, preDispatchAbortSignal);
     try {
       return await run(auth, signal);
     } catch (error) {
+      if (isModelRequestPreDispatchYieldError(error)) throw error;
       signal?.throwIfAborted();
       if (retry === 'never' || !this.shouldForceRefresh(error)) throw error;
     }
 
     onAttemptDiscarded?.();
-    const refreshedAuth = await this.authProvider.getAuth({ force: true });
-    signal?.throwIfAborted();
+    const refreshedAuth = await awaitAuthOrYield(
+      () => this.authProvider.getAuth({ force: true }),
+      signal,
+      preDispatchAbortSignal,
+    );
     try {
       return await run(refreshedAuth, signal);
     } catch (error) {
+      if (isModelRequestPreDispatchYieldError(error)) throw error;
       if (isUnauthorizedStatusError(error)) throw translateProviderError(error);
       throw error;
     }
@@ -436,6 +458,40 @@ export class ModelRequesterImpl implements ModelRequester {
 
 function isUnauthorizedStatusError(error: unknown): error is APIStatusError {
   return error instanceof APIStatusError && error.statusCode === 401;
+}
+
+function throwIfPreDispatchYielded(
+  signal: AbortSignal | undefined,
+  preDispatchAbortSignal: AbortSignal | undefined,
+): void {
+  signal?.throwIfAborted();
+  if (preDispatchAbortSignal?.aborted === true) {
+    throw new ModelRequestPreDispatchYieldError(preDispatchAbortSignal.reason);
+  }
+}
+
+async function awaitAuthOrYield(
+  getAuth: () => Promise<ProviderRequestAuth | undefined>,
+  signal: AbortSignal | undefined,
+  preDispatchAbortSignal: AbortSignal | undefined,
+): Promise<ProviderRequestAuth | undefined> {
+  throwIfPreDispatchYielded(signal, preDispatchAbortSignal);
+  const authPromise = getAuth();
+  const raceSignal = preDispatchAbortSignal === undefined
+    ? signal
+    : signal === undefined
+      ? preDispatchAbortSignal
+      : AbortSignal.any([signal, preDispatchAbortSignal]);
+  if (raceSignal === undefined) return authPromise;
+  void authPromise.catch(() => undefined);
+  try {
+    const auth = await abortable(authPromise, raceSignal);
+    throwIfPreDispatchYielded(signal, preDispatchAbortSignal);
+    return auth;
+  } catch (error) {
+    throwIfPreDispatchYielded(signal, preDispatchAbortSignal);
+    throw error;
+  }
 }
 
 type MutableModelRequestTiming = { -readonly [K in keyof ModelRequestTiming]: ModelRequestTiming[K] };

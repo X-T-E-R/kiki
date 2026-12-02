@@ -32,7 +32,7 @@ import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
 import { defineState } from '#/state/state';
 import { abortable, abortError, isAbortError, isUserCancellation, userCancellationReason } from '#/_base/utils/abort';
 import { toErrorDisplayMessage, toErrorMessage } from '#/_base/errors/errorMessage';
-import { IAgentLLMRequesterService, type AgentLLMAttemptRetryMode, type AgentLLMRequestFinish } from '#/agent/llmRequester/llmRequester';
+import { IAgentLLMRequesterService, isLLMRetryYieldedError, type AgentLLMAttemptRetryMode, type AgentLLMRequestFinish } from '#/agent/llmRequester/llmRequester';
 import type { LLMRequestTrace } from '#/kosong/contract/requestTrace';
 import { IAgentToolExecutorService } from '#/agent/toolExecutor/toolExecutor';
 import {
@@ -1280,7 +1280,8 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
       runtime.job.steerController = new AbortController();
       if (
         this.boundaryRequests.some((request) => request.turnId === runtime.turnId && request.preemptForeground) ||
-        (this.steerPreemptHolds.get(runtime.turnId)?.size ?? 0) > 0
+        (this.steerPreemptHolds.get(runtime.turnId)?.size ?? 0) > 0 ||
+        runtime.queue.pendingKinds().includes('steer')
       ) {
         runtime.job.steerController.abort(abortError('New input awaiting a model boundary'));
       }
@@ -1621,6 +1622,7 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
       const request = this.llmRequester.start(
         {
           retry: thinkingOnlyFollowup ? 'never' : undefined,
+          retryYieldSignal: steerSignal,
           thinkingEffort,
           responseFormat: continuationBudget.job?.seed.responseFormat,
           source: { type: 'turn', turnId, step: currentStep },
@@ -1638,6 +1640,22 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
         response = await request.result;
         signal.throwIfAborted();
       } catch (error) {
+        if (isLLMRetryYieldedError(error) && !signal.aborted && !turnSignal.aborted) {
+          markStepStarted();
+          this.appendStepEnd({
+            type: 'step.end',
+            uuid: stepUuid,
+            turnId: String(turnId),
+            step: currentStep,
+            finishReason: 'other',
+          });
+          stepEndAppended = true;
+          await this.runBoundaryRequests(turnId, signal);
+          if (!continuationBudget.queue.hasPendingRequests()) {
+            this.enqueue(new ContinuationStepRequest({ admission: 'activeTurnOnly' }));
+          }
+          return { stopReason: 'other', hookStopTurn: false };
+        }
         continuationBudget.requestFailure = { error };
         const retained = this.appendInterruptedStreamContent(turnId, currentStep, stepUuid, streamParts);
         if (retained.hasOutput) {
