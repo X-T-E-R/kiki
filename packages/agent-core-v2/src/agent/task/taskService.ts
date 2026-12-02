@@ -738,11 +738,10 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
   async recordCompletedTask(info: AgentTaskInfo & { readonly status: Exclude<AgentTaskStatus, 'running'> }, finalOutput: string): Promise<void> {
     const terminal = { ...info, detached: true,
       terminalNotificationSuppressed: info.terminalNotificationSuppressed || undefined };
-    const wakeToken = terminal.lifetime !== 'service' && terminal.terminalNotificationSuppressed !== true
+    const wakeToken = terminal.terminalNotificationSuppressed !== true
       ? { taskId: terminal.taskId, generation: this.notificationUndoGeneration, info: terminal }
       : undefined;
-    if (wakeToken !== undefined) this.inFlightWakeNotifications.add(wakeToken);
-    try {
+    await this.runWithWakeToken(wakeToken, async () => {
       const existing = this.ghosts.get(info.taskId) ?? await this.persistence.readTask(info.taskId);
       const committed = existing?.status === info.status && existing.receiptVerification === 'verified'
         ? existing : { ...terminal, receipt: await this.persistence.commitTerminalTask(terminal, finalOutput), receiptVerification: 'verified' as const };
@@ -758,9 +757,7 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
       } finally {
         this.eventBus.publish(new TaskSettlementReady({ info: committed }));
       }
-    } finally {
-      if (wakeToken !== undefined) this.inFlightWakeNotifications.delete(wakeToken);
-    }
+    });
   }
 
   allocateTaskId(idPrefix: string): string {
@@ -778,15 +775,13 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
       this.recordTaskStarted(this.toInfo(entry));
     }
     if (TERMINAL_STATUSES.has(entry.status)) {
-      const wakeToken = this.createPendingWakeToken(entry);
-      void this.commitTerminal(entry).then(() => {
+      const wakeToken = this.pendingWakeTokenFor(entry);
+      void this.runWithWakeToken(wakeToken, async () => {
+        await this.commitTerminal(entry);
         if (!this.restoreDisposed && entry.cleanupFailure === undefined) {
           this.fireTerminalEffects(entry);
         }
-        if (wakeToken !== undefined) this.inFlightWakeNotifications.delete(wakeToken);
-        return this.archiveTask(entry);
-      }).catch((error) => {
-        if (wakeToken !== undefined) this.inFlightWakeNotifications.delete(wakeToken);
+      }).then(() => this.archiveTask(entry)).catch((error) => {
         this.log.error('task archival failed; retaining execution record', { taskId, error });
       });
     }
@@ -1713,8 +1708,7 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
         entry.terminalNotificationSuppressed = true;
         this.fireWorkChange();
       }
-      const wakeToken = this.createPendingWakeToken(entry);
-      try {
+      await this.runWithWakeToken(this.pendingWakeTokenFor(entry), async () => {
         if (entry.visible && (this.isDetached(entry) || entry.outputPersistStarted ||
           (entry.finalOutput !== undefined && Buffer.byteLength(entry.finalOutput, 'utf-8') > MAX_OUTPUT_BYTES))) {
           await this.commitTerminal(entry);
@@ -1723,9 +1717,7 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
           throw entry.cleanupFailure instanceof Error ? entry.cleanupFailure : new Error(errorMessage(entry.cleanupFailure), { cause: entry.cleanupFailure });
         }
         this.fireTerminalEffects(entry);
-      } finally {
-        if (wakeToken !== undefined) this.inFlightWakeNotifications.delete(wakeToken);
-      }
+      });
       foregroundRelease?.resolve('terminal');
       this.resolveWaiters(entry);
       void this.archiveTask(entry).catch((error) => {
@@ -2383,9 +2375,8 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
       settlement.stopReason ?? (settlement.status === 'killed' ? entry.stopReason : undefined);
     entry.foregroundSignalCleanup?.();
     entry.foregroundSignalCleanup = undefined;
-    const wakeToken = this.createPendingWakeToken(entry);
     const foregroundRelease = entry.foregroundRelease;
-    try {
+    const completed = await this.runWithWakeToken(this.pendingWakeTokenFor(entry), async () => {
       this.fireWorkChange();
       await entry.handleSubscription?.dispose();
       entry.handleSubscription = undefined;
@@ -2403,9 +2394,9 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
       }
       if (this.restoreDisposed || entry.cleanupFailure !== undefined) return false;
       this.fireTerminalEffects(entry);
-    } finally {
-      if (wakeToken !== undefined) this.inFlightWakeNotifications.delete(wakeToken);
-    }
+      return true;
+    });
+    if (!completed) return false;
     foregroundRelease?.resolve('terminal');
     this.resolveWaiters(entry);
     void this.archiveTask(entry).catch((error) => {
@@ -2414,51 +2405,62 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
     return true;
   }
 
-  private createPendingWakeToken(
+  private pendingWakeTokenFor(
     entry: ManagedTask,
   ): { readonly taskId: string; readonly generation: number } | undefined {
     if (
       entry.terminalFired ||
       !entry.visible ||
       !this.isDetached(entry) ||
-      entry.options.lifetime === 'service' ||
       entry.terminalNotificationSuppressed === true ||
       this.marksTerminalNotificationSuppressed(entry)
     ) {
       return undefined;
     }
-    const token = { taskId: entry.taskId, generation: this.notificationUndoGeneration };
+    return { taskId: entry.taskId, generation: this.notificationUndoGeneration };
+  }
+
+  private runWithWakeToken<T>(
+    token: { readonly taskId: string; readonly generation: number; readonly info?: AgentTaskInfo } | undefined,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    if (token === undefined) return work();
     this.inFlightWakeNotifications.add(token);
-    return token;
+    let promise: Promise<T>;
+    try {
+      promise = work();
+    } catch (error) {
+      this.inFlightWakeNotifications.delete(token);
+      throw error;
+    }
+    return promise.finally(() => {
+      this.inFlightWakeNotifications.delete(token);
+    });
   }
 
   private fireTerminalEffects(entry: ManagedTask): void {
     if (entry.terminalFired || !entry.visible) return;
     if (!this.isDetached(entry)) return;
-    const wakeToken = this.createPendingWakeToken(entry);
-    entry.terminalFired = true;
     const info = this.toInfo(entry);
     const tail = this.retainedOutputTail(entry);
-    entry.notificationPromise = (async () => {
-      try {
-        let outputTail = tail;
-        if (Buffer.byteLength(outputTail ?? '', 'utf-8') < Math.min(entry.outputSizeBytes, TERMINAL_OUTPUT_TAIL_BYTES)) {
-          try {
-            outputTail = (await this.getOutputSnapshot(info.taskId, TERMINAL_OUTPUT_TAIL_BYTES)).preview;
-          } catch {}
-        }
-        if (this.restoreDisposed) return;
-        this.recordTaskTerminated(info, outputTail);
+    const wakeToken = this.pendingWakeTokenFor(entry);
+    entry.terminalFired = true;
+    entry.notificationPromise = this.runWithWakeToken(wakeToken, async () => {
+      let outputTail = tail;
+      if (Buffer.byteLength(outputTail ?? '', 'utf-8') < Math.min(entry.outputSizeBytes, TERMINAL_OUTPUT_TAIL_BYTES)) {
         try {
-          await this.dispatcher.flush();
-          await this.notifyAgentTask(info);
-        } finally {
-          this.eventBus.publish(new TaskSettlementReady({ info }));
-        }
-      } finally {
-        if (wakeToken !== undefined) this.inFlightWakeNotifications.delete(wakeToken);
+          outputTail = (await this.getOutputSnapshot(info.taskId, TERMINAL_OUTPUT_TAIL_BYTES)).preview;
+        } catch {}
       }
-    })().catch((error) => {
+      if (this.restoreDisposed) return;
+      this.recordTaskTerminated(info, outputTail);
+      try {
+        await this.dispatcher.flush();
+        await this.notifyAgentTask(info);
+      } finally {
+        this.eventBus.publish(new TaskSettlementReady({ info }));
+      }
+    }).catch((error) => {
       this.log.error('task notification delivery failed', { taskId: info.taskId, error });
     });
   }
@@ -2535,8 +2537,7 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
     const wakeToken = this.notificationAdmission(info) === 'activeOrNewTurn'
       ? { taskId: info.taskId, generation }
       : undefined;
-    if (wakeToken !== undefined) this.inFlightWakeNotifications.add(wakeToken);
-    try {
+    await this.runWithWakeToken(wakeToken, async () => {
       const context = await this.buildAgentTaskNotificationContext(info);
       if (generation !== this.notificationUndoGeneration || context === undefined) return;
       let externalMain: boolean;
@@ -2589,15 +2590,12 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
             const requeueToken = willRequeue && this.notificationAdmission(info) === 'activeOrNewTurn'
               ? { taskId: info.taskId, generation }
               : undefined;
-            if (requeueToken !== undefined) this.inFlightWakeNotifications.add(requeueToken);
-            try {
+            await this.runWithWakeToken(requeueToken, async () => {
               this.clearPendingNotification(key, request);
               if (willRequeue) {
                 await this.notifyAgentTask(info);
               }
-            } finally {
-              if (requeueToken !== undefined) this.inFlightWakeNotifications.delete(requeueToken);
-            }
+            });
           })
           .catch((error) => {
             this.clearPendingNotification(key, request);
@@ -2609,9 +2607,7 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
         this.clearPendingNotification(key, request);
         throw error;
       }
-    } finally {
-      if (wakeToken !== undefined) this.inFlightWakeNotifications.delete(wakeToken);
-    }
+    });
   }
 
   private currentGoal(): ReturnType<typeof goalKey.initial> {

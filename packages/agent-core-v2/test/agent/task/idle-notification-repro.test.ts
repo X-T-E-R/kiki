@@ -1979,6 +1979,70 @@ describe('autonomous child receipt return', () => {
       await dispose();
     }
   }, PARALLEL_WORKER_CONTENTION_TIMEOUT_MS);
+
+  it('tracks pending wake for terminating service-lifetime tasks and never leaks wake tokens on synchronous toInfo failure', async () => {
+    const ctx = createTestAgent();
+    const tasks = ctx.get(IAgentTaskService) as TaskServiceTestManager;
+    const dispatcher = ctx.get(IEventDispatcher);
+    const flushHeld = createControlledPromise<void>();
+    const releaseFlush = createControlledPromise<void>();
+    const originalFlush = dispatcher.flush.bind(dispatcher);
+    let holdNextFlush = false;
+    const flushSpy = vi.spyOn(dispatcher, 'flush').mockImplementation(async () => {
+      if (holdNextFlush) {
+        holdNextFlush = false;
+        flushHeld.resolve();
+        await releaseFlush;
+      }
+      return originalFlush();
+    });
+
+    try {
+      ctx.mockNextResponse({ type: 'text', text: 'Handled service task exit.' });
+      const serviceDone = createControlledPromise<{ result: string }>();
+      const serviceTask = new SubagentTask(
+        { agentId: 'agent-service-exit', profileName: 'example-worker', completion: serviceDone },
+        'service lifetime daemon',
+        new AbortController(),
+      );
+      tasks.registerTask(serviceTask, { detached: true, lifetime: 'service' });
+
+      holdNextFlush = true;
+      serviceDone.resolve({ result: 'service exited cleanly' });
+      await flushHeld;
+      expect(tasks.hasPendingWakeNotification()).toBe(true);
+
+      releaseFlush.resolve();
+      await vi.waitFor(() => expect(tasks.hasPendingWakeNotification()).toBe(false));
+      await ctx.get(IAgentLoopService).settled();
+
+      const throwingDone = createControlledPromise<{ result: string }>();
+      const throwingTask = new SubagentTask(
+        { agentId: 'agent-toinfo-boom', profileName: 'example-worker', completion: throwingDone },
+        'sync-throw toInfo task',
+        new AbortController(),
+      );
+      const originalToInfo = throwingTask.toInfo.bind(throwingTask);
+      let toInfoCalls = 0;
+      throwingTask.toInfo = (base) => {
+        toInfoCalls += 1;
+        if (toInfoCalls === 3) {
+          throw new Error('one-shot toInfo boom inside fireTerminalEffects');
+        }
+        return originalToInfo(base);
+      };
+      tasks.registerTask(throwingTask, { detached: true });
+      throwingDone.resolve({ result: 'boom' });
+      await vi.waitFor(() => expect(toInfoCalls).toBeGreaterThanOrEqual(3));
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(tasks.hasPendingWakeNotification()).toBe(false);
+    } finally {
+      flushSpy.mockRestore();
+      releaseFlush.resolve();
+      await tasks.suppressAllTerminalNotifications();
+      await ctx.dispose();
+    }
+  });
 });
 
 describe('task notification dispatch capacity', () => {
