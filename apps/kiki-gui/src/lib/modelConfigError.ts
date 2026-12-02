@@ -32,5 +32,5 @@ export function pushActionableModelOrErrorToast(
     });
     return;
   }
-  pushToast({ tone: 'error', text: rawMessage });
+  pushToast({ tone: 'error', text: rawMessage, error });
 }

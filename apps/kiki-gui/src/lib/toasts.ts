@@ -11,6 +11,8 @@
 import { Toast } from '@base-ui/react/toast';
 import { errorToText } from '@kiki/session-core/util';
 
+import { timeoutDiagnostics, type TimeoutDiagnostics } from './timeoutDiagnostics';
+
 export type ToastTone = 'success' | 'info' | 'error';
 
 export interface ToastRetry {
@@ -57,6 +59,7 @@ export interface ToastUndo {
 
 export interface ToastItem extends ToastInput {
   readonly id: number;
+  readonly timeout?: TimeoutDiagnostics;
 }
 
 /** Success/info toasts self-dismiss after this long; errors stay sticky. */
@@ -112,7 +115,7 @@ export function subscribeToasts(listener: Listener): () => void {
   };
 }
 
-function toastDedupKey(input: ToastInput): string | null {
+function toastDedupKey(input: Omit<ToastItem, 'id'>): string | null {
   // Undo toasts carry distinct inverse callbacks and must remain separate.
   if (input.undo !== undefined) return null;
   return JSON.stringify([
@@ -121,10 +124,23 @@ function toastDedupKey(input: ToastInput): string | null {
     input.detail ?? '',
     input.code ?? '',
     input.requestId ?? '',
+    input.timeout,
   ]);
 }
 
-export function pushToast(input: ToastInput): number {
+export function pushToast({ error, ...input }: ToastInput & { readonly error?: unknown }): number {
+  const timeout = input.tone === 'error' ? timeoutDiagnostics(error) : undefined;
+  return storeToast(timeout === undefined ? input : {
+    ...input,
+    text: '',
+    code: undefined,
+    detail: undefined,
+    requestId: undefined,
+    timeout,
+  });
+}
+
+function storeToast(input: Omit<ToastItem, 'id'>): number {
   const dedupKey = toastDedupKey(input);
   if (dedupKey !== null) {
     const existingIndex = toasts.findIndex((candidate) => toastDedupKey(candidate) === dedupKey);
@@ -180,7 +196,7 @@ export function pushUndoToast(input: { readonly text: string; readonly undo: () 
         try {
           await input.undo();
         } catch (error) {
-          pushToast({ tone: 'error', text: input.undoFailedText === undefined ? actionErrorMessage(error) : `${input.undoFailedText}: ${actionErrorMessage(error)}` });
+          pushToast({ tone: 'error', error, text: input.undoFailedText === undefined ? actionErrorMessage(error) : `${input.undoFailedText}: ${actionErrorMessage(error)}` });
         }
       },
     },
@@ -196,6 +212,7 @@ export function runToastAction(label: string, action: () => void | Promise<void>
   const reportFailure = (error: unknown): void => {
     pushToast({
       tone: 'error',
+      error,
       text: `${label}: ${actionErrorMessage(error)}`,
       retry: { run: () => { runToastAction(label, action); } },
     });

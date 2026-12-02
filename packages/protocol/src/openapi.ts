@@ -14,6 +14,16 @@ import {
 } from './rest/rawEvents';
 import { sessionSchema } from './session';
 
+export const RAW_SUBSTRATE_ROUTES = {
+  createSession: '/api/sessions',
+  submitPrompt: '/api/sessions/{session_id}/prompts',
+  sessionSnapshot: '/api/sessions/{session_id}/snapshot',
+  sessionEvents: '/api/sessions/{session_id}/events',
+  globalEvents: '/api/events',
+  llmComplete: '/api/llm:complete',
+  respondInteraction: '/api/sessions/{session_id}/interactions/{interaction_id}:respond',
+} as const;
+
 export interface RawSubstrateOpenApiOptions {
   readonly title?: string;
   readonly version?: string;
@@ -192,7 +202,7 @@ export function buildRawSubstrateOpenApi(options: RawSubstrateOpenApiOptions = {
       },
     },
     paths: {
-      '/api/sessions': {
+      [RAW_SUBSTRATE_ROUTES.createSession]: {
         post: {
           operationId: 'createSession',
           tags: ['R1'],
@@ -217,7 +227,7 @@ export function buildRawSubstrateOpenApi(options: RawSubstrateOpenApiOptions = {
           },
         },
       },
-      '/api/sessions/{session_id}/prompts': {
+      [RAW_SUBSTRATE_ROUTES.submitPrompt]: {
         post: {
           operationId: 'submitPrompt',
           tags: ['R1'],
@@ -245,7 +255,7 @@ export function buildRawSubstrateOpenApi(options: RawSubstrateOpenApiOptions = {
           },
         },
       },
-      '/api/sessions/{session_id}/snapshot': {
+      [RAW_SUBSTRATE_ROUTES.sessionSnapshot]: {
         get: {
           operationId: 'getSessionSnapshot',
           tags: ['R2', 'R4c'],
@@ -265,7 +275,7 @@ export function buildRawSubstrateOpenApi(options: RawSubstrateOpenApiOptions = {
           },
         },
       },
-      '/api/sessions/{session_id}/events': {
+      [RAW_SUBSTRATE_ROUTES.sessionEvents]: {
         get: {
           operationId: 'streamSessionEvents',
           tags: ['R2', 'R5'],
@@ -294,7 +304,7 @@ export function buildRawSubstrateOpenApi(options: RawSubstrateOpenApiOptions = {
           },
         },
       },
-      '/api/events': {
+      [RAW_SUBSTRATE_ROUTES.globalEvents]: {
         get: {
           operationId: 'streamGlobalEvents',
           tags: ['R2'],
@@ -321,7 +331,7 @@ export function buildRawSubstrateOpenApi(options: RawSubstrateOpenApiOptions = {
           },
         },
       },
-      '/api/llm:complete': {
+      [RAW_SUBSTRATE_ROUTES.llmComplete]: {
         post: {
           operationId: 'llmComplete',
           tags: ['R3'],
@@ -352,7 +362,7 @@ export function buildRawSubstrateOpenApi(options: RawSubstrateOpenApiOptions = {
           },
         },
       },
-      '/api/sessions/{session_id}/interactions/{interaction_id}:respond': {
+      [RAW_SUBSTRATE_ROUTES.respondInteraction]: {
         post: {
           operationId: 'respondInteraction',
           tags: ['R4c'],

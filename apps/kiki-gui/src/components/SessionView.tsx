@@ -4242,7 +4242,7 @@ export function SessionView({
                   ? t('sv.skillReference', { name })
                   : error instanceof Error ? error.message : String(error);
             pushToast({
-              tone: 'error', text,
+              tone: 'error', text, error,
               code: isApi ? error.code : undefined,
               requestId: isApi ? error.requestId : undefined,
               detail: error instanceof Error ? error.stack : undefined,
@@ -4498,7 +4498,7 @@ boundExecution,
       void forkSession(actionContext, record, { seed })
         .catch((error: unknown) => {
           pushToast({
-            tone: 'error',
+            tone: 'error', error,
             text: t('action.forkFailed', { detail: sessionActionErrorText(locale, error) }),
           });
         })
@@ -4532,7 +4532,7 @@ boundExecution,
           })
           .catch((error: unknown) => {
             pushToast({
-              tone: 'error',
+              tone: 'error', error,
               text: t('action.exportFailed', { detail: sessionActionErrorText(locale, error) }),
             });
           });
@@ -4540,7 +4540,7 @@ boundExecution,
         void Promise.resolve(actions.send(formatExternalCompactPrompt(), []))
           .catch((error: unknown) => {
             pushToast({
-              tone: 'error',
+              tone: 'error', error,
               text: t('action.compactFailed', { detail: sessionActionErrorText(locale, error) }),
             });
           });
@@ -4555,7 +4555,7 @@ boundExecution,
           })
           .catch((error: unknown) => {
             pushToast({
-              tone: 'error',
+              tone: 'error', error,
               text: t('action.compactFailed', { detail: sessionActionErrorText(locale, error) }),
             });
           });
@@ -4572,7 +4572,7 @@ boundExecution,
       .then(() => { pushToast({ tone: 'success', text: t('action.undoDoneSession') }); })
       .catch((error: unknown) => {
         pushToast({
-          tone: 'error',
+          tone: 'error', error,
           text: t('action.undoFailed', { detail: sessionActionErrorText(locale, error) }),
         });
       });
@@ -4676,7 +4676,7 @@ boundExecution,
         await controller.editMessage(block.userMessageId, { text, content });
       } catch (error: unknown) {
         pushToast({
-          tone: 'error',
+          tone: 'error', error,
           text: t('action.editFailed', { detail: sessionActionErrorText(locale, error) }),
         });
         throw error;
@@ -4708,7 +4708,7 @@ boundExecution,
         await controller.regenerateMessage(messageId);
       })().catch((error: unknown) => {
         pushToast({
-          tone: 'error',
+          tone: 'error', error,
           text: t('action.regenerateFailed', { detail: sessionActionErrorText(locale, error) }),
         });
       });
@@ -4755,7 +4755,7 @@ boundExecution,
         }
       })().catch((error: unknown) => {
         pushToast({
-          tone: 'error',
+          tone: 'error', error,
           text: t('action.regenerateFailed', { detail: sessionActionErrorText(locale, error) }),
         });
       });
@@ -4788,7 +4788,7 @@ boundExecution,
       })()
         .catch((error: unknown) => {
           pushToast({
-            tone: 'error',
+            tone: 'error', error,
             text: t('action.forkFailed', { detail: sessionActionErrorText(locale, error) }),
           });
         })
@@ -4902,7 +4902,7 @@ boundExecution,
       try {
         await client.sendAgentMessage(sessionId, agentId, text, undefined, `btw-${agentId}-${seq}`);
       } catch (error) {
-        pushToast({ tone: 'error', text: t('btw.failed', { detail: sessionActionErrorText(locale, error) }) });
+        pushToast({ tone: 'error', error, text: t('btw.failed', { detail: sessionActionErrorText(locale, error) }) });
         throw error;
       }
     },
@@ -4931,7 +4931,7 @@ boundExecution,
         }
         void controller?.resync();
       } catch (error) {
-        pushToast({ tone: 'error', text: t('btw.failed', { detail: sessionActionErrorText(locale, error) }) });
+        pushToast({ tone: 'error', error, text: t('btw.failed', { detail: sessionActionErrorText(locale, error) }) });
       } finally {
         if (createdAgentId !== undefined) {
           setActiveBtw((current) =>
@@ -4972,7 +4972,7 @@ boundExecution,
             void navigateVisits(agentDetailPath(sessionId, created.agent_id, scopeId));
           }
         } catch (error) {
-          pushToast({ tone: 'error', text: t('branch.failed', { detail: sessionActionErrorText(locale, error) }) });
+          pushToast({ tone: 'error', error, text: t('branch.failed', { detail: sessionActionErrorText(locale, error) }) });
         } finally {
           setBranchPending(false);
         }
@@ -5529,7 +5529,7 @@ boundExecution,
       })
       .catch((error: unknown) => {
         pushToast({
-          tone: 'error',
+          tone: 'error', error,
           text: t('action.compactFailed', { detail: sessionActionErrorText(locale, error) }),
         });
       });
@@ -5570,7 +5570,7 @@ boundExecution,
     if (failedUserBlock.userMessageId !== undefined && controller !== null) {
       void controller.regenerateMessage(failedUserBlock.userMessageId).catch((error: unknown) => {
         pushToast({
-          tone: 'error',
+          tone: 'error', error,
           text: t('action.regenerateFailed', { detail: sessionActionErrorText(locale, error) }),
         });
       });

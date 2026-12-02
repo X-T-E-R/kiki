@@ -775,7 +775,7 @@ describe('KikiClient transport error mapping', () => {
     expect((failure as ApiError).code).toBe(API_CODES.TIMEOUT);
     expect((failure as ApiError).source).toBe('transport');
     expect((failure as ApiError).reason).toBe('transport.timeout');
-    expect((failure as ApiError).message).toContain('Request timed out after 5ms');
+    expect((failure as ApiError).message).toContain('Request timed out');
     const requestId = new Headers(fetchMock.mock.calls[0]?.[1]?.headers).get('x-request-id');
     expect(requestId).toMatch(/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/);
     expect((failure as ApiError).requestId).toBe(requestId);

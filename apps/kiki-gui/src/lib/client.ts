@@ -978,7 +978,7 @@ export class KikiClient {
         const timedOut = error.reason === HTTP_TRANSPORT_TIMEOUT_REASON;
         throw new ApiError({
           code: timedOut ? API_CODES.TIMEOUT : error.code,
-          msg: timedOut ? error.message.replace('call timed out', translate('en', 'common.requestTimedOut')) : error.message,
+          msg: timedOut ? translate('en', 'common.requestTimedOut') : error.message,
           data: error.data ?? null,
           details: error.details,
           request_id: error.requestId,
