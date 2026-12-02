@@ -6349,6 +6349,13 @@ export class SessionController {
         this.markApprovalInViews(approvalId, { decision: 'expired', resolvedAt });
         return;
       }
+      // The engine cancels a pending approval when its turn ends and forgets it a minute later, so
+      // a card left on screen answers "not found". That card is already dead; retiring it as
+      // cancelled is what the turn-end cancellation would have shown.
+      if (error instanceof ApiError && error.code === API_CODES.APPROVAL_NOT_FOUND) {
+        this.markApprovalInViews(approvalId, { decision: 'cancelled', resolvedAt });
+        return;
+      }
       throw error;
     }
   }
@@ -6381,12 +6388,12 @@ export class SessionController {
     }
   }
 
-  private async reconcileQuestionOutcome(questionId: string, fallback: QuestionOutcome): Promise<void> {
+  private async reconcileQuestionOutcome(questionId: string, fallback: QuestionOutcome, attachment: number): Promise<void> {
     const block = this.questionBlock(questionId);
     this.setQuestionOutcome(questionId, fallback);
     try {
       const page = await this.view.transcript.page({ agentId: block?.originAgentId ?? MAIN_AGENT_ID, pageSize: 1 });
-      if (this.closed) return;
+      if (this.closed || attachment !== this.viewAttachment) return;
       const interaction = page.interactions?.find((entry) => entry.interactionId === questionId);
       const outcome = interaction === undefined ? undefined : interactionToBlock(interaction, page.agent_id);
       if (outcome?.kind === 'question' && outcome.outcome !== undefined) {
@@ -6397,46 +6404,56 @@ export class SessionController {
     }
   }
 
-  private async handleQuestionError(questionId: string, error: unknown): Promise<boolean> {
-    if (!(error instanceof ApiError)) return false;
+  private async handleQuestionError(questionId: string, error: unknown, attachment: number): Promise<boolean> {
+    if (!(error instanceof ApiError) || error.source !== 'server') return false;
     const at = new Date().toISOString();
-    if (error.code === API_CODES.APPROVAL_ALREADY_RESOLVED) {
-      await this.reconcileQuestionOutcome(questionId, { kind: 'resolvedElsewhere', at });
-      return true;
+    let outcome: QuestionOutcome;
+    switch (error.code) {
+      case API_CODES.APPROVAL_ALREADY_RESOLVED:
+        outcome = { kind: 'resolvedElsewhere', at };
+        break;
+      case API_CODES.QUESTION_NOT_FOUND:
+      case API_CODES.SESSION_NOT_FOUND:
+        outcome = { kind: 'unavailable', at };
+        break;
+      case API_CODES.QUESTION_EXPIRED:
+        outcome = { kind: 'expired' };
+        break;
+      default:
+        return false;
     }
-    if (error.code === API_CODES.QUESTION_NOT_FOUND || error.code === API_CODES.SESSION_NOT_FOUND) {
-      await this.reconcileQuestionOutcome(questionId, { kind: 'unavailable', at });
-      return true;
+    if (!this.closed && attachment === this.viewAttachment) {
+      await this.reconcileQuestionOutcome(questionId, outcome, attachment);
     }
-    if (error.code === API_CODES.QUESTION_EXPIRED) {
-      await this.reconcileQuestionOutcome(questionId, { kind: 'expired' });
-      return true;
-    }
-    return false;
+    return true;
   }
 
   async answerQuestion(questionId: string, answers: QuestionResponse['answers']): Promise<void> {
     const block = this.questionBlock(questionId);
     if (block?.outcome !== undefined) return;
+    const attachment = this.viewAttachment;
     const at = new Date().toISOString();
     try {
       await this.client.resolveQuestion(this.sessionId, questionId, { answers, method: 'click' });
+      if (this.closed || attachment !== this.viewAttachment) return;
       const texts = block === undefined ? undefined : questionAnswerTexts(block.request.questions, answers);
       this.setQuestionOutcome(questionId, { kind: 'answered', at, answers: texts });
     } catch (error) {
-      if (!await this.handleQuestionError(questionId, error)) throw error;
+      if (!await this.handleQuestionError(questionId, error, attachment)) throw error;
     }
   }
 
   async dismissQuestion(questionId: string): Promise<void> {
     const block = this.questionBlock(questionId);
     if (block?.outcome !== undefined) return;
+    const attachment = this.viewAttachment;
     const at = new Date().toISOString();
     try {
       await this.client.dismissQuestion(this.sessionId, questionId);
+      if (this.closed || attachment !== this.viewAttachment) return;
       this.setQuestionOutcome(questionId, { kind: 'dismissed', at });
     } catch (error) {
-      if (!await this.handleQuestionError(questionId, error)) throw error;
+      if (!await this.handleQuestionError(questionId, error, attachment)) throw error;
     }
   }
 

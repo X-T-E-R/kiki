@@ -3024,6 +3024,39 @@ describe('SessionController transcript authority', () => {
     } finally { controller.close(); }
   });
 
+  it.each([
+    [API_CODES.APPROVAL_NOT_FOUND, 'cancelled'],
+    [API_CODES.APPROVAL_EXPIRED, 'expired'],
+  ] as const)('clears a stale approval card when the server answers %s', async (code, decision) => {
+    const { controller, client } = await openTranscriptController();
+    try {
+      Object.assign(client, { resolveApproval: vi.fn(async () => { throw new ApiError({ code, msg: 'Approval ended', data: null }); }) });
+      controller.handleTranscript(resetEvent('main', {
+        ...userTurnSnapshot({ streaming: true }),
+        interactions: [{ interactionId: 'apr-stale', interactionKind: 'approval', state: 'pending' }],
+      }, 2));
+      expect(controller.getState().pendingInteraction).toBe('approval');
+      // A decision the engine no longer knows about is a stale card, not a failure to retry.
+      await controller.resolveApproval('apr-stale', 'approved');
+      expect(controller.getState().blocks.find((block) => block.id === 'approval-apr-stale'))
+        .toMatchObject({ resolution: { decision } });
+      expect(controller.getState().pendingInteraction).toBe('none');
+    } finally { controller.close(); }
+  });
+
+  it('still surfaces an approval failure that is not a stale card', async () => {
+    const { controller, client } = await openTranscriptController();
+    try {
+      Object.assign(client, { resolveApproval: vi.fn(async () => { throw new ApiError({ code: API_CODES.SESSION_BUSY, msg: 'boom', data: null }); }) });
+      controller.handleTranscript(resetEvent('main', {
+        ...userTurnSnapshot({ streaming: true }),
+        interactions: [{ interactionId: 'apr-live', interactionKind: 'approval', state: 'pending' }],
+      }, 2));
+      await expect(controller.resolveApproval('apr-live', 'approved')).rejects.toThrow('boom');
+      expect(controller.getState().pendingInteraction).toBe('approval');
+    } finally { controller.close(); }
+  });
+
   it.each(['main', 'child-1'])('clears %s\'s own older-history error on resync', async (agentId) => {
     const { controller, client } = await openTranscriptController();
     try {
@@ -6541,19 +6574,46 @@ describe('question terminal REST reconciliation', () => {
     } finally { controller.close(); }
   });
 
-  it('retains a recoverable failure and sends the selected answer on retry to its source session', async () => {
+  it.each([
+    new ApiError({ code: API_CODES.QUESTION_NOT_FOUND, msg: 'Transport failure', data: null, source: 'transport' }),
+    new ApiError({ code: API_CODES.SESSION_BUSY, msg: 'Business failure', data: null }),
+  ])('retains a recoverable failure and retries in the source session: %s', async (error) => {
     const { controller, client, flushAll } = await openController();
-    const resolveQuestion = vi.fn().mockRejectedValueOnce(new Error('Connection lost')).mockResolvedValueOnce(undefined);
+    const resolveQuestion = vi.fn().mockRejectedValueOnce(error).mockResolvedValueOnce(undefined);
     Object.assign(client, { resolveQuestion });
     try {
       controller.handleTranscript(resetEvent('main', emptySnapshot({ interactions: [pending] }), 1));
       flushAll();
-      await expect(controller.answerQuestion('q-reply', answers)).rejects.toThrow('Connection lost');
+      await expect(controller.answerQuestion('q-reply', answers)).rejects.toBe(error);
       expect(controller.getState().blocks.find((block) => block.kind === 'question')).toMatchObject({ outcome: undefined });
       await controller.answerQuestion('q-reply', answers);
       expect(resolveQuestion).toHaveBeenLastCalledWith('session_test', 'q-reply', { answers, method: 'click' });
       expect(controller.getState().blocks.find((block) => block.kind === 'question')).toMatchObject({ outcome: { kind: 'answered', answers: { q_0: 'Yes' } } });
     } finally { controller.close(); }
+  });
+
+  it('ignores a late question-not-found response after switching sessions', async () => {
+    const old = await openController();
+    const next = await openController();
+    const reply = deferred<never>();
+    Object.assign(old.client, { resolveQuestion: vi.fn(() => reply.promise) });
+    try {
+      old.controller.handleTranscript(resetEvent('main', emptySnapshot({ interactions: [pending] }), 1));
+      old.flushAll();
+      const answer = old.controller.answerQuestion('q-reply', answers);
+      old.controller.suspend();
+      next.controller.handleTranscript(resetEvent('main', emptySnapshot({ interactions: [pending] }), 1));
+      next.flushAll();
+      old.client.getAgentTranscript.mockClear();
+      reply.reject(new ApiError({ code: API_CODES.QUESTION_NOT_FOUND, msg: 'Not found', data: null }));
+      await answer;
+      expect(old.client.getAgentTranscript).not.toHaveBeenCalled();
+      expect(old.controller.getState().pendingInteraction).toBe('question');
+      expect(next.controller.getState().pendingInteraction).toBe('question');
+    } finally {
+      old.controller.close();
+      next.controller.close();
+    }
   });
 
   it('settles a question visible only in the focused child view', async () => {

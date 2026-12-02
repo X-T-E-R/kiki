@@ -5879,12 +5879,17 @@ function firstPendingInteraction(
 }
 
 function isSettledInteractionError(error: unknown): boolean {
+  // "Not found" is how an interaction the session already dropped answers. The engine cancels a
+  // pending approval when its turn ends and forgets it a minute later, so an open dialog can
+  // outlive its request; resyncing is the exit, not an error the user has to retry.
   return (
     error instanceof ApiError &&
     (error.code === API_CODES.APPROVAL_ALREADY_RESOLVED ||
       error.code === API_CODES.APPROVAL_EXPIRED ||
+      error.code === API_CODES.APPROVAL_NOT_FOUND ||
       error.code === API_CODES.QUESTION_EXPIRED ||
-      error.code === API_CODES.QUESTION_DISMISSED)
+      error.code === API_CODES.QUESTION_DISMISSED ||
+      error.code === API_CODES.QUESTION_NOT_FOUND)
   );
 }
 

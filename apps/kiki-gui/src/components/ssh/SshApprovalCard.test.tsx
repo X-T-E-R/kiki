@@ -15,6 +15,7 @@ import type { ApprovalRequest } from '@kiki/protocol';
 import type { ApprovalBlock } from '@kiki/session-core/session';
 
 import { I18nProvider } from '../../i18n';
+import { API_CODES, ApiError } from '../../lib/client';
 import { ApprovalCard } from '../Interactions';
 import { canWriteBack, sshHostInput, sshTargetLabel } from '../../lib/ssh';
 import { sshHostFromAction } from './SshApprovalBody';
@@ -171,6 +172,22 @@ describe('SSH approval card', () => {
     const view = await render(<ApprovalCard block={block('Trust SSH host key pi-lab', { kind: 'host_key', ...TARGET, algorithm: 'ssh-rsa', fingerprint: 'SHA256:x' })} onResolve={resolveGeneric} />);
     await click(view.querySelector('[data-ssh-reject]'));
     expect(submitApproval).toHaveBeenCalledWith('s1', 'a1', { decision: 'rejected' });
+  });
+
+  it('retires a card whose approval the engine already dropped instead of offering a retry', async () => {
+    submitApproval.mockRejectedValueOnce(new ApiError({ code: API_CODES.APPROVAL_NOT_FOUND, msg: 'SSH approval not found', data: null }));
+    const view = await render(<ApprovalCard block={block('Connect SSH host GPU box (gpu-box)', { kind: 'login', ...TARGET })} onResolve={resolveGeneric} />);
+    await click(view.querySelector('[data-ssh-submit]'));
+    expect(view.querySelector('[data-ssh-answered]')!.textContent).toContain('Cancelled');
+    expect(view.textContent).not.toContain('Could not send the decision');
+  });
+
+  it('keeps a real SSH failure visible', async () => {
+    submitApproval.mockRejectedValueOnce(new ApiError({ code: API_CODES.REQUEST_INVALID, msg: 'Invalid SSH approval submission', data: null }));
+    const view = await render(<ApprovalCard block={block('Connect SSH host GPU box (gpu-box)', { kind: 'login', ...TARGET })} onResolve={resolveGeneric} />);
+    await click(view.querySelector('[data-ssh-submit]'));
+    expect(view.querySelector('[data-ssh-answered]')).toBeNull();
+    expect(view.textContent).toContain('Could not send the decision');
   });
 });
 
