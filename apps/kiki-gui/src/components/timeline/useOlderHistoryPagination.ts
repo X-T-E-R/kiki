@@ -444,18 +444,20 @@ export function useOlderHistoryPagination(
         });
       });
     };
-    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(check) : null;
-    observer?.observe(scroll);
+    const unsubViewportResize = viewportRef.current?.subscribeResize(check);
     const content = scroll.querySelector('[data-transcript-virtual-content]');
+    const observer = content !== null && typeof ResizeObserver === 'function' ? new ResizeObserver(check) : null;
     if (content !== null) observer?.observe(content);
     check();
     return () => {
       cancelAnimationFrame(frame);
+      unsubViewportResize?.();
       observer?.disconnect();
     };
   }, [
     scrollElement,
     scrollRef,
+    viewportRef,
     stateRef,
     visibleRef,
     loaded,

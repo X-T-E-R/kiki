@@ -167,13 +167,13 @@ class TestResizeObserver {
     resizeObservers.delete(this);
   }
 
-  trigger(target: Element, blockSize: number): void {
+  trigger(target: Element, blockSize: number, inlineSize = 760): void {
     if (!this.observed.has(target)) return;
     this.callback([
       {
         target,
-        borderBoxSize: [{ blockSize, inlineSize: 760 }],
-        contentRect: { height: blockSize, width: 760 },
+        borderBoxSize: [{ blockSize, inlineSize }],
+        contentRect: { height: blockSize, width: inlineSize },
       } as unknown as ResizeObserverEntry,
     ], this as unknown as ResizeObserver);
   }
@@ -184,9 +184,9 @@ class TestResizeObserver {
   }
 }
 
-function resizeElement(target: Element, blockSize: number): void {
+function resizeElement(target: Element, blockSize: number, inlineSize = 760): void {
   elementHeights.set(target, blockSize);
-  for (const observer of resizeObservers) observer.trigger(target, blockSize);
+  for (const observer of resizeObservers) observer.trigger(target, blockSize, inlineSize);
 }
 
 function installElementProperty(key: PropertyKey, descriptor: PropertyDescriptor): void {
@@ -4748,6 +4748,12 @@ async function settleVirtualizer(): Promise<void> {
   });
 }
 
+async function settleJumpPillHysteresis(): Promise<void> {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 175));
+  });
+}
+
 async function settleReadingFrames(): Promise<void> {
   // Flush React between measured frames, as the browser does. One long act
   // batches all virtual-row positioning commits until after restore finishes.
@@ -5847,7 +5853,7 @@ describe('virtualized transcript scrolling', () => {
     expect(pill()).toBeNull();
 
     await setTranscriptScroll(scroll, scroll.scrollTop - 500);
-    await settleVirtualizer();
+    await settleJumpPillHysteresis();
     expect(pill()).not.toBeNull();
     expect(pill()!.dataset['jumpHasNew']).toBeUndefined();
     expect(pill()!.getAttribute('aria-label')).toBeNull();
@@ -5860,10 +5866,9 @@ describe('virtualized transcript scrolling', () => {
     expect(pill()!.getAttribute('aria-label')).toBe('Jump to latest — new content below');
 
     await setTranscriptScroll(scroll, scroll.scrollHeight - scroll.clientHeight);
-    await settleVirtualizer();
     expect(pill()).toBeNull();
     await setTranscriptScroll(scroll, scroll.scrollTop - 500);
-    await settleVirtualizer();
+    await settleJumpPillHysteresis();
     expect(pill()).not.toBeNull();
     expect(pill()!.dataset['jumpHasNew']).toBeUndefined();
   });
@@ -6798,9 +6803,10 @@ describe('virtualized transcript scrolling', () => {
     });
     expect(container.querySelector('[data-block-id="floor-0"]')).not.toBeNull();
     // An indexed floor jump from the bottom must release follow mode so the
-    // jump pill appears and a later append does not yank back to the tail.
+    // jump pill appears after 150ms hysteresis and a later append does not yank back to the tail.
     const scroll = container.querySelector<HTMLElement>('[data-transcript-scroll]')!;
     const jumpedTop = scroll.scrollTop;
+    await settleJumpPillHysteresis();
     expect(container.querySelector('[data-jump-to-latest]')).not.toBeNull();
     await renderSettled(
       root,
@@ -12286,6 +12292,7 @@ describe('virtualizer scroll row-measurement guards and compact assistant row ac
     await settleVirtualizer();
     expect(container.querySelector('[data-transcript-tail-slot]')).toBeNull();
     // JumpToBottom floats cleanly inside the flex transcript pane without --kiki-seat-height arithmetic.
+    await settleJumpPillHysteresis();
     const jumpPill = container.querySelector<HTMLButtonElement>('[data-jump-to-latest]');
     expect(jumpPill).not.toBeNull();
     expect(jumpPill?.getAttribute('style')).toBeNull();
@@ -12563,7 +12570,8 @@ describe('virtualizer scroll row-measurement guards and compact assistant row ac
       scroll.dispatchEvent(new WheelEvent('wheel', { deltaY: -2400, bubbles: true }));
     });
     expect(onLoadOlder).toHaveBeenCalledOnce();
-    await act(async () => { resolveOlder(); });
+    resolveOlder();
+    await (onLoadOlder.mock.results[0]?.value as Promise<boolean> | undefined);
     await settleVirtualizer();
 
     const anchorAfter = container.querySelector<HTMLElement>('[data-block-id="anchor-s18-0"]');
@@ -12819,5 +12827,167 @@ describe('virtualizer scroll row-measurement guards and compact assistant row ac
     expect(steerRow?.textContent).not.toContain('System reminder');
     expect(container.textContent).toContain('Model Fast');
     expect(container.querySelector('[data-interruption-recovery]')).toBeNull();
+  });
+
+  it('suppresses JumpToBottom on transient <150ms detaches, shows at >=150ms, and hides at 0ms on re-arm', async () => {
+    const initial = virtualBlocks(80, 'pill-hyst');
+    const { root, container } = makeRoot();
+    await renderSettled(root, virtualTranscript(transcriptState(initial, { sessionId: 'session_slice5_jump_pill' }), undefined, 'main'));
+    const scroll = container.querySelector<HTMLElement>('[data-transcript-scroll]')!;
+    const pill = () => container.querySelector<HTMLButtonElement>('[data-jump-to-latest]');
+    await setTranscriptScroll(scroll, scroll.scrollHeight - scroll.clientHeight);
+    await settleVirtualizer();
+    expect(pill()).toBeNull();
+
+    vi.useFakeTimers();
+    try {
+      // Transient detach (< 150ms): scroll up, wait 100ms, return to bottom -> pill never flashes.
+      await setTranscriptScroll(scroll, scroll.scrollTop - 500);
+      await act(async () => { vi.advanceTimersByTime(100); });
+      expect(pill()).toBeNull();
+      await setTranscriptScroll(scroll, scroll.scrollHeight - scroll.clientHeight);
+      await act(async () => { vi.advanceTimersByTime(100); });
+      expect(pill()).toBeNull();
+
+      // Genuine detach (>= 150ms): hidden at 140ms, then visible at 155ms.
+      await setTranscriptScroll(scroll, scroll.scrollTop - 500);
+      await act(async () => { vi.advanceTimersByTime(140); });
+      expect(pill()).toBeNull();
+      await act(async () => { vi.advanceTimersByTime(15); });
+      expect(pill()).not.toBeNull();
+
+      // Clicking JumpToBottom re-arms follow and hides the pill immediately (0ms, zero timer advance).
+      await act(async () => { click(pill()!); });
+      expect(pill()).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('pins visible row keys for 2 rAFs on viewport width resize, remaps across prepend, and releases cleanly', async () => {
+    const initial = virtualBlocks(120, 'resize-pin');
+    const { root, container } = makeRoot();
+    await renderSettled(root, virtualTranscript(transcriptState(initial, { sessionId: 'session_slice5_resize_pin' }), undefined, 'main'));
+    const scroll = container.querySelector<HTMLElement>('[data-transcript-scroll]')!;
+    await settleVirtualizer();
+
+    // Seed initial clientWidth (jsdom defaults clientWidth to 0) so the ResizeObserver records 760px baseline.
+    let currentWidth = 760;
+    Object.defineProperty(scroll, 'clientWidth', { get: () => currentWidth, configurable: true });
+    await act(async () => {
+      resizeElement(scroll, scroll.clientHeight, 760);
+    });
+
+    // Scroll mid-transcript so rows around index ~40 are visible.
+    await setTranscriptScroll(scroll, 4800);
+    await settleVirtualizer();
+    const visibleBefore = [...container.querySelectorAll<HTMLElement>('[data-transcript-virtual-item]')]
+      .map((el) => el.dataset['rowKey']!)
+      .filter((key) => key.length > 0);
+    expect(visibleBefore.length).toBeGreaterThan(0);
+    const targetKey = visibleBefore[Math.floor(visibleBefore.length / 2)]!;
+
+    // Capture rAF callbacks manually so we can assert exact 2-rAF lifetime and mid-resize remap.
+    const rafQueue: FrameRequestCallback[] = [];
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    const cafSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+    try {
+      // Trigger a viewport width resize (760 -> 500, simulating inspector rail open).
+      currentWidth = 500;
+      await act(async () => {
+        resizeElement(scroll, scroll.clientHeight, 500);
+      });
+
+      // Prepend 10 older rows AND jump scrollTop to 0 BEFORE the 2 rAFs flush:
+      // the pinned key must remap to its shifted index (+10) and remain mounted!
+      const older = virtualBlocks(10, 'prepend-mid-resize');
+      await renderSettled(root, virtualTranscript(transcriptState([...older, ...initial], { sessionId: 'session_slice5_resize_pin' }), undefined, 'main'));
+      await setTranscriptScroll(scroll, 0);
+      expect(scroll.scrollTop).toBe(0);
+
+      const pinnedEl = container.querySelector<HTMLElement>(`[data-row-key="${targetKey}"]`);
+      expect(pinnedEl).not.toBeNull();
+      const expectedShiftedIndex = initial.findIndex((block) => block.id === targetKey) + older.length;
+      expect(Number(pinnedEl!.dataset['index'])).toBe(expectedShiftedIndex);
+
+      // Flush 1st rAF (outer) -> still pinned until 2nd rAF completes.
+      const firstBatch = rafQueue.splice(0);
+      await act(async () => {
+        for (const cb of firstBatch) cb(16);
+      });
+      expect(container.querySelector(`[data-row-key="${targetKey}"]`)).not.toBeNull();
+
+      // Flush 2nd rAF (inner) -> resize pins cleanly release and far-offscreen row unmounts.
+      const secondBatch = rafQueue.splice(0);
+      await act(async () => {
+        for (const cb of secondBatch) cb(32);
+      });
+      expect(container.querySelector(`[data-row-key="${targetKey}"]`)).toBeNull();
+    } finally {
+      rafSpy.mockRestore();
+      cafSpy.mockRestore();
+    }
+  });
+
+  it('locks clicked Worked fold trigger screen Y within <= 1px across expand and collapse in Transcript', async () => {
+    const before = virtualBlocks(25, 'disc-before');
+    const foldBlocks: Block[] = [
+      userBlock({ id: 'disc-u', turnId: 't-disc', text: 'Run checks' }),
+      toolBlock({ id: 'disc-t1', toolCallId: 'disc-t1', turnId: 't-disc', name: 'Read', args: { path: 'a.ts' }, status: 'done' }),
+      toolBlock({ id: 'disc-t2', toolCallId: 'disc-t2', turnId: 't-disc', name: 'Bash', args: { command: 'pnpm test' }, status: 'done' }),
+      toolBlock({ id: 'disc-t3', toolCallId: 'disc-t3', turnId: 't-disc', name: 'Read', args: { path: 'b.ts' }, status: 'done' }),
+      assistantBlock('disc-a', 'Done', { turnId: 't-disc' }),
+    ];
+    const after = virtualBlocks(25, 'disc-after');
+    const { root, container } = makeRoot();
+    await renderSettled(root, virtualTranscript(transcriptState([...before, ...foldBlocks, ...after], { sessionId: 'session_slice5_disclosure' }), undefined, 'main'));
+    const scroll = container.querySelector<HTMLElement>('[data-transcript-scroll]')!;
+    await settleVirtualizer();
+
+    // Scroll until the HistoryFold row is mounted near the middle of the viewport.
+    await setTranscriptScroll(scroll, 26 * 120);
+    await settleVirtualizer();
+    const foldRow = container.querySelector<HTMLElement>('[data-history-fold]')?.closest<HTMLElement>('[data-transcript-virtual-item]');
+    expect(foldRow).not.toBeNull();
+    const trigger = foldRow!.querySelector<HTMLButtonElement>('[data-activity-toggle]')!;
+    expect(trigger).not.toBeNull();
+
+    let extraTopShift = 0;
+    const originalRect = HTMLElement.prototype.getBoundingClientRect;
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === trigger) {
+        const top = virtualItemStart(foldRow!) + extraTopShift - scroll.scrollTop;
+        return { x: 0, y: top, top, bottom: top + 28, left: 0, right: 760, width: 760, height: 28, toJSON: () => ({}) };
+      }
+      return originalRect.call(this);
+    });
+    try {
+      const preExpandY = trigger.getBoundingClientRect().top;
+      const beforeExpandScrollTop = scroll.scrollTop;
+      await act(async () => {
+        click(trigger);
+        // Simulate layout shift occurring after React commits the expanded disclosure.
+        extraTopShift = 180;
+        resizeElement(foldRow!, 420);
+      });
+      await settleVirtualizer();
+      expect(scroll.scrollTop).toBeCloseTo(beforeExpandScrollTop + 180, 0);
+      expect(Math.abs(trigger.getBoundingClientRect().top - preExpandY)).toBeLessThanOrEqual(1);
+
+      const preCollapseY = trigger.getBoundingClientRect().top;
+      await act(async () => {
+        click(trigger);
+        extraTopShift = 0;
+        resizeElement(foldRow!, 120);
+      });
+      await settleVirtualizer();
+      expect(scroll.scrollTop).toBeCloseTo(beforeExpandScrollTop, 0);
+      expect(Math.abs(trigger.getBoundingClientRect().top - preCollapseY)).toBeLessThanOrEqual(1);
+    } finally {
+      rectSpy.mockRestore();
+    }
   });
 });

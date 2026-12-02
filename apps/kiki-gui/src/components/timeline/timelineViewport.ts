@@ -50,18 +50,27 @@ export type TimelineNavigation =
 export interface TimelineViewportResize {
   readonly prevHeight: number;
   readonly nextHeight: number;
+  readonly prevWidth: number;
+  readonly nextWidth: number;
   readonly scrollTop: number;
   readonly scrollHeight: number;
   readonly movedManually: boolean;
   readonly clamped: boolean;
 }
 
+export interface TimelineViewportRect {
+  readonly width: number;
+  readonly height: number;
+}
+
 export interface TimelineViewport {
   readonly scrollNode: HTMLElement;
   /** Subscribe to every normalized navigation event on this scroll container. */
   subscribe(listener: (navigation: TimelineNavigation) => void): () => void;
-  /** Subscribe to viewport height changes observed on this scroll container. */
+  /** Subscribe to viewport height or width changes observed on this scroll container. */
   subscribeResize(listener: (resize: TimelineViewportResize) => void): () => void;
+  /** Subscribe to viewport box dimensions from this container's single ResizeObserver. */
+  subscribeRect(listener: (rect: TimelineViewportRect) => void): () => void;
   /** Emit a programmatic UI command (locate, disclosure, Latest jump). */
   navigate(options: { readonly releasesFollow: boolean }): void;
   /**
@@ -239,6 +248,7 @@ function isJsdomEnvironment(scrollNode: HTMLElement): boolean {
 export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewport {
   const listeners = new Set<(navigation: TimelineNavigation) => void>();
   const resizeListeners = new Set<(resize: TimelineViewportResize) => void>();
+  const rectListeners = new Set<(rect: TimelineViewportRect) => void>();
   const followReleasedListeners = new Set<() => void>();
 
   const hasNativeRo =
@@ -253,6 +263,7 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
   let lastObservedClientHeight = hasNativeRo ? 0 : scrollNode.clientHeight;
   let hasObservedGeometry = !hasNativeRo && scrollNode.clientHeight > 0;
   let viewportHeight = hasNativeRo ? 0 : scrollNode.clientHeight;
+  let viewportWidth = hasNativeRo ? 0 : scrollNode.clientWidth;
 
   let lastTouchY: number | undefined;
   let lastPointerY: number | undefined;
@@ -277,6 +288,7 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
     lastObservedClientHeight = clientHeight;
     hasObservedGeometry = true;
     if (viewportHeight === 0) viewportHeight = clientHeight;
+    if (viewportWidth === 0 && scrollNode.clientWidth > 0) viewportWidth = scrollNode.clientWidth;
   };
 
   const contentScrollsUp = (): boolean => {
@@ -348,20 +360,19 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
       event.altKey ||
       event.ctrlKey ||
       event.metaKey ||
-      event.shiftKey ||
       isEditableTarget(event.target)
     ) {
       return;
     }
     let direction: TimelineScrollDirection | null = null;
-    if (UP_KEYS.has(event.key)) {
-      direction = 'up';
-    } else if (DOWN_KEYS.has(event.key)) {
-      direction = 'down';
-    } else if (
+    if (
       event.key === ' ' &&
       !(event.target instanceof Element && event.target.closest(INTERACTIVE_SPACE_SELECTOR) !== null)
     ) {
+      direction = event.shiftKey ? 'up' : 'down';
+    } else if (!event.shiftKey && UP_KEYS.has(event.key)) {
+      direction = 'up';
+    } else if (!event.shiftKey && DOWN_KEYS.has(event.key)) {
       direction = 'down';
     }
     if (direction === null) return;
@@ -422,6 +433,7 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
     lastObservedClientHeight = clientHeight;
     hasObservedGeometry = true;
     if (viewportHeight === 0) viewportHeight = clientHeight;
+    if (viewportWidth === 0 && scrollNode.clientWidth > 0) viewportWidth = scrollNode.clientWidth;
 
     emit({
       source: 'scroll',
@@ -443,12 +455,19 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
     ? undefined
     : new ResizeObserver((entries) => {
       if (disposed || !scrollNode.isConnected) return;
-      const entryHeight = Array.isArray(entries) ? entries[0]?.contentRect?.height : undefined;
+      const entryRect = Array.isArray(entries) ? entries[0]?.contentRect : undefined;
+      const entryHeight = entryRect?.height;
+      const entryWidth = entryRect?.width;
       const nextHeight = (entryHeight !== undefined && entryHeight > 0 ? entryHeight : undefined)
         ?? scrollNode.clientHeight;
+      const nextWidth = (entryWidth !== undefined && entryWidth > 0 ? entryWidth : undefined)
+        ?? scrollNode.clientWidth;
       if (nextHeight <= 0) return;
       if (viewportHeight === 0) {
         viewportHeight = nextHeight;
+        if (nextWidth > 0) viewportWidth = nextWidth;
+        const initialRect: TimelineViewportRect = { width: nextWidth, height: nextHeight };
+        for (const listener of rectListeners) listener(initialRect);
         const currentTop = scrollNode.scrollTop;
         const currentScrollHeight = scrollNode.scrollHeight;
         lastObservedClientHeight = nextHeight;
@@ -459,6 +478,8 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
           const initialPayload: TimelineViewportResize = {
             prevHeight: nextHeight,
             nextHeight,
+            prevWidth: nextWidth,
+            nextWidth,
             scrollTop: currentTop,
             scrollHeight: currentScrollHeight,
             movedManually: false,
@@ -473,9 +494,24 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
         }
         return;
       }
-      if (Math.abs(nextHeight - viewportHeight) <= 0.5) return;
+      const heightChanged = Math.abs(nextHeight - viewportHeight) > 0.5;
+      const widthChanged =
+        nextWidth > 0 &&
+        viewportWidth > 0 &&
+        Math.abs(nextWidth - viewportWidth) > 0.5;
+      if (!heightChanged && !widthChanged) {
+        if (viewportWidth === 0 && nextWidth > 0) {
+          viewportWidth = nextWidth;
+          for (const listener of rectListeners) listener({ width: nextWidth, height: nextHeight });
+        }
+        return;
+      }
       const prevHeight = viewportHeight;
+      const prevWidth = viewportWidth > 0 ? viewportWidth : nextWidth;
       viewportHeight = nextHeight;
+      if (nextWidth > 0) viewportWidth = nextWidth;
+      const updatedRect: TimelineViewportRect = { width: nextWidth, height: nextHeight };
+      for (const listener of rectListeners) listener(updatedRect);
 
       const currentTop = scrollNode.scrollTop;
       const currentScrollHeight = scrollNode.scrollHeight;
@@ -507,6 +543,8 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
       const payload: TimelineViewportResize = {
         prevHeight,
         nextHeight,
+        prevWidth,
+        nextWidth,
         scrollTop: currentTop,
         scrollHeight: currentScrollHeight,
         movedManually,
@@ -550,6 +588,10 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
       resizeListeners.add(listener);
       return () => { resizeListeners.delete(listener); };
     },
+    subscribeRect: (listener) => {
+      rectListeners.add(listener);
+      return () => { rectListeners.delete(listener); };
+    },
     navigate: ({ releasesFollow }) => {
       emit({ source: 'command', releasesFollow });
     },
@@ -583,6 +625,7 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
       disposed = true;
       listeners.clear();
       resizeListeners.clear();
+      rectListeners.clear();
       followReleasedListeners.clear();
       viewportObserver?.disconnect();
       scrollNode.removeEventListener('wheel', handleWheel);

@@ -41,6 +41,11 @@ import {
   type TranscriptTopEdgeProps,
 } from './timeline/TranscriptRowDispatcher';
 import {
+  findDisclosureTrigger,
+  useDisclosureHold,
+  type DisclosureHoldHandle,
+} from './timeline/useDisclosureHold';
+import {
   AGENT_LANE,
   EMPTY_HELD,
   EMPTY_STRING_ARRAY,
@@ -2925,6 +2930,8 @@ const TranscriptRow = memo(
     prev.crossThreadBubble === next.crossThreadBubble,
 );
 
+const JUMP_TO_BOTTOM_SHOW_DELAY_MS = 150;
+
 /**
  * Jump-to-bottom pill driven by the virtualizer's end state. Away from the
  * end it also says whether anything arrived below since the reader left: a
@@ -2938,6 +2945,7 @@ function JumpToBottom({
   streaming,
   failedTail,
   tailSlotElement,
+  scopeKey,
   onJump,
 }: {
   virtualizer: Virtualizer<HTMLDivElement, HTMLDivElement>;
@@ -2951,6 +2959,8 @@ function JumpToBottom({
   failedTail?: boolean;
   /** Measured tail slot element so we never float the pill on top of visible tail actions. */
   tailSlotElement?: HTMLDivElement | null;
+  /** Session/agent scope key so switching visits resets pending show timers cleanly. */
+  scopeKey: string;
   onJump: () => void;
 }) {
   const { t, locale } = useI18n();
@@ -2959,7 +2969,9 @@ function JumpToBottom({
   // costs the transcript no render of its own; it is dropped whenever the
   // reader is back at the end, whatever brought them there.
   const [away, setAway] = useState<{ tailKey: string; hasNew: boolean } | null>(null);
+  const [shownScope, setShownScope] = useState<string | null>(null);
   const scrollEl = virtualizer.scrollElement;
+  const atEnd = following || virtualizer.isAtEnd(TRANSCRIPT_END_THRESHOLD);
   const tailVisibleInViewport = (() => {
     if (tailSlotElement === null || tailSlotElement === undefined || scrollEl === null) return false;
     const scrollRect = scrollEl.getBoundingClientRect();
@@ -2967,15 +2979,31 @@ function JumpToBottom({
     if (scrollRect.height <= 0 || tailRect.height <= 0) return false;
     return tailRect.top < scrollRect.bottom - 8 && tailRect.bottom > scrollRect.top;
   })();
-  if (following || virtualizer.isAtEnd(TRANSCRIPT_END_THRESHOLD)) {
+  // Show has 150ms hysteresis so transient detaches during open/settle never flash;
+  // hide is always immediate (0ms) when following or tail becomes visible.
+  const wantShow = !atEnd && !tailVisibleInViewport;
+  useLayoutEffect(() => {
+    if (!wantShow) {
+      setShownScope(null);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setShownScope(scopeKey);
+    }, JUMP_TO_BOTTOM_SHOW_DELAY_MS);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [wantShow, scopeKey]);
+  if (atEnd) {
     if (away !== null) setAway(null);
     return null;
   }
   const hasNew = away === null ? streaming : away.hasNew || away.tailKey !== tailKey || streaming;
   if (away === null) setAway({ tailKey, hasNew });
   else if (hasNew !== away.hasNew) setAway({ tailKey: away.tailKey, hasNew });
-  // Never float "Jump to latest" directly on top of an already-visible TurnTailLine.
-  if (tailVisibleInViewport) {
+  // Never float "Jump to latest" directly on top of an already-visible TurnTailLine,
+  // and wait for the 150ms show hysteresis before painting.
+  if (!wantShow || shownScope !== scopeKey) {
     return null;
   }
   const showFailedCue = failedTail === true && !streaming;
@@ -3741,6 +3769,23 @@ export const Transcript = memo(function Transcript({
     nodeIndexes,
     scopeKey: `${sessionIdForLocate ?? ''}\0${agentId}`,
   });
+  const [resizePinnedKeys, setResizePinnedKeys] = useState(EMPTY_STRING_ARRAY);
+  const resizePinFramesRef = useRef<{ outer: number | null; inner: number | null }>({ outer: null, inner: null });
+  const cancelResizePinFrames = useCallback(() => {
+    const frames = resizePinFramesRef.current;
+    if (frames.outer !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(frames.outer);
+    }
+    if (frames.inner !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(frames.inner);
+    }
+    frames.outer = null;
+    frames.inner = null;
+  }, []);
+  const clearResizePinnedKeys = useCallback(() => {
+    cancelResizePinFrames();
+    setResizePinnedKeys((prev) => (prev.length === 0 ? prev : EMPTY_STRING_ARRAY));
+  }, [cancelResizePinFrames]);
   const pinnedIndexes = useMemo(() => {
     const indexes = new Set<number>();
     virtualNodes.forEach((node, index) => {
@@ -3759,8 +3804,12 @@ export const Transcript = memo(function Transcript({
       const index = nodeIndexes.get(rowKey);
       if (index !== undefined) indexes.add(index);
     }
+    for (const rowKey of resizePinnedKeys) {
+      const index = nodeIndexes.get(rowKey);
+      if (index !== undefined) indexes.add(index);
+    }
     return [...indexes].toSorted((left, right) => left - right);
-  }, [activeTranscriptMedia.pinnedRowKeys, editingBlockIds, nodeIndexes, virtualNodes]);
+  }, [activeTranscriptMedia.pinnedRowKeys, editingBlockIds, nodeIndexes, resizePinnedKeys, virtualNodes]);
   const rangeExtractor = useCallback((range: Parameters<typeof defaultRangeExtractor>[0]) => {
     if (pinnedIndexes.length === 0) return defaultRangeExtractor(range);
     const indexes = new Set(defaultRangeExtractor(range));
@@ -3855,6 +3904,43 @@ export const Transcript = memo(function Transcript({
   const effectiveTailHeight = hasTailContent ? tailSlotHeight : 0;
   const tailPaddingEnd = TRANSCRIPT_END_GUTTER + (effectiveTailHeight > 0 ? effectiveTailHeight + TRANSCRIPT_TAIL_GAP : 0);
 
+  const disclosureHoldRef = useRef<DisclosureHoldHandle | null>(null);
+  const handleViewportWidthResize = useCallback(() => {
+    const instance = virtualizerRef.current;
+    if (instance === null) return;
+    const scroll = scrollRef.current;
+    const items = instance.getVirtualItems();
+    const viewportTop = instance.scrollOffset ?? scroll?.scrollTop ?? 0;
+    const viewportHeight = scroll?.clientHeight ?? 0;
+    const visibleItems = viewportHeight > 0
+      ? items.filter((item) => item.end > viewportTop && item.start < viewportTop + viewportHeight)
+      : items;
+    const sourceItems = visibleItems.length > 0 ? visibleItems : items;
+    const keys = sourceItems
+      .map((item) => String(item.key))
+      .filter((key) => key.length > 0);
+    if (keys.length === 0) return;
+    setResizePinnedKeys(keys);
+    cancelResizePinFrames();
+    if (typeof requestAnimationFrame !== 'function') {
+      setResizePinnedKeys(EMPTY_STRING_ARRAY);
+      return;
+    }
+    resizePinFramesRef.current.outer = requestAnimationFrame(() => {
+      resizePinFramesRef.current.outer = null;
+      resizePinFramesRef.current.inner = requestAnimationFrame(() => {
+        resizePinFramesRef.current.inner = null;
+        setResizePinnedKeys((prev) => (prev.length === 0 ? prev : EMPTY_STRING_ARRAY));
+      });
+    });
+  }, [cancelResizePinFrames]);
+  useEffect(() => {
+    clearResizePinnedKeys();
+    return () => {
+      cancelResizePinFrames();
+    };
+  }, [transcriptIdentityKey, clearResizePinnedKeys, cancelResizePinFrames]);
+
   const timelineFollow = useTimelineFollow({
     scrollElement,
     scrollRef,
@@ -3869,6 +3955,11 @@ export const Transcript = memo(function Transcript({
     isOlderOwningPrepend: () => olderOwningPrependRef.current(),
     isNavRestorePending: () => navRestorePendingRef.current,
     isRekeyedFoldActive: () => rekeyedFoldAnchorRef.current !== null,
+    isDisclosureHoldActive: () => disclosureHoldRef.current?.isActive() === true,
+    onDisclosureReconcile: () => {
+      disclosureHoldRef.current?.reconcile();
+    },
+    onViewportWidthResize: handleViewportWidthResize,
     onAnchorChanged: (instance, following) => {
       viewportAnchorRef.current = captureTranscriptAnchor(instance, false, virtualNodesRef.current, following);
       if (scrollRef.current?.isConnected === true && instance.scrollElement === scrollRef.current) {
@@ -3890,6 +3981,16 @@ export const Transcript = memo(function Transcript({
     initialScrollDoneRef,
     onScrollElementChanged,
   } = timelineFollow;
+  const disclosureHold = useDisclosureHold({
+    scrollElement,
+    scrollRef,
+    viewportRef: timelineFollow.viewportRef,
+    virtualizerRef,
+    syncContentHeight,
+    onSettled: captureProseAnchor,
+    scopeKey: transcriptIdentityKey,
+  });
+  disclosureHoldRef.current = disclosureHold;
   const handleScrollRef = useCallback((node: HTMLDivElement | null) => {
     const previous = scrollRef.current;
     scrollRef.current = node;
@@ -3963,6 +4064,7 @@ export const Transcript = memo(function Transcript({
   const virtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>({
     count: virtualNodes.length,
     getScrollElement: () => scrollRef.current,
+    observeElementRect: timelineFollow.observeScrollRect,
     estimateSize: () => TRANSCRIPT_ESTIMATED_ROW_HEIGHT,
     measureElement: measureTranscriptRow,
     getItemKey: (index) => virtualNodeKeys[index] ?? virtualNodeKey(virtualNodes[index]),
@@ -4265,20 +4367,21 @@ export const Transcript = memo(function Transcript({
   useEffect(() => () => { rekeyedFoldAnchorRef.current?.controller.abort(); }, []);
   /**
    * A click on a row's own disclosure is the reader choosing to read that row,
-   * not content arriving at the end. Immediately release follow mode so
-   * expanding the row grows below the clicked header instead of pulling the
-   * viewport to the bottom.
+   * not content arriving at the end. Immediately release follow mode and lock
+   * the clicked trigger's pre-toggle screen Y across the resulting layout commit
+   * so expanding or collapsing grows/shrinks around the clicked header without
+   * pulling the viewport out from under the reader's cursor.
    */
   const handleDisclosureClick = useCallback((event: ReactMouseEvent<HTMLDivElement>) => {
-    const target = event.target;
-    if (!(target instanceof Element)) return;
-    if (target.closest('[data-activity-toggle], button[aria-expanded]') === null) return;
+    const trigger = findDisclosureTrigger(event.target, scrollRef.current);
+    if (trigger === null) return;
     rekeyedFoldAnchorRef.current?.controller.abort();
     releaseFollow();
     if (viewportAnchorRef.current.atEnd) {
       viewportAnchorRef.current = { ...viewportAnchorRef.current, atEnd: false };
     }
-  }, [releaseFollow]);
+    disclosureHold.begin(trigger);
+  }, [disclosureHold, releaseFollow]);
   // Reconcile mounted rows on media decode/load completions.
   useEffect(() => {
     const element = scrollRef.current;
@@ -5669,6 +5772,7 @@ export const Transcript = memo(function Transcript({
         streaming={streamingNow}
         failedTail={failedTailTurnId !== undefined}
         tailSlotElement={tailSlotElement}
+        scopeKey={transcriptIdentityKey}
         onJump={() => { void locate({ kind: 'latest' }); }}
       />
       {findRequest !== null ? (

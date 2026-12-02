@@ -39,6 +39,8 @@ import {
   type TimelineFollowEvent,
   type TimelineNavigation,
   type TimelineViewport,
+  type TimelineViewportRect,
+  type TimelineViewportResize,
 } from './timelineViewport';
 
 interface TimelineFollowStore {
@@ -97,6 +99,9 @@ export interface UseTimelineFollowOptions {
   readonly isOlderOwningPrepend: () => boolean;
   readonly isNavRestorePending: () => boolean;
   readonly isRekeyedFoldActive: () => boolean;
+  readonly isDisclosureHoldActive?: () => boolean;
+  readonly onDisclosureReconcile?: () => void;
+  readonly onViewportWidthResize?: (resize: TimelineViewportResize) => void;
   readonly onAnchorChanged: (instance: TranscriptVirtualizer, following: boolean) => void;
 }
 
@@ -120,6 +125,11 @@ export interface TimelineFollowHandle extends TimelineScrollOps {
   readonly scrollOps: TimelineScrollOps;
   readonly holdProgrammaticScroll: (cause?: ProgrammaticScrollCause) => () => void;
   readonly recordProgrammaticWrite: (cause?: ProgrammaticScrollCause) => void;
+  /** Feed `@tanstack/react-virtual`'s `observeElementRect` from the single viewport `ResizeObserver`. */
+  readonly observeScrollRect: (
+    instance: TranscriptVirtualizer,
+    cb: (rect: TimelineViewportRect) => void,
+  ) => (() => void) | undefined;
   readonly scrollToFn: (
     offset: number,
     options: { adjustments?: number; behavior?: ScrollBehavior },
@@ -162,8 +172,30 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
 
   const viewportRef = useRef<TimelineViewport | null>(null);
   const anchoringRef = useRef<TranscriptAnchoringHandle | null>(null);
+  const rectListenersRef = useRef(new Set<(rect: TimelineViewportRect) => void>());
   const initialScrollDoneRef = useRef(false);
   const lastTotalSizeRef = useRef(0);
+
+  const observeScrollRect = useCallback((
+    instance: TranscriptVirtualizer,
+    cb: (rect: TimelineViewportRect) => void,
+  ): (() => void) | undefined => {
+    const el = instance.scrollElement;
+    if (el === null) return undefined;
+    const emitRect = (rect: TimelineViewportRect) => {
+      if (rect.width > 0 || rect.height > 0) {
+        cb({ width: Math.round(rect.width), height: Math.round(rect.height) });
+      }
+    };
+    emitRect({
+      width: el.offsetWidth || el.clientWidth,
+      height: el.offsetHeight || el.clientHeight,
+    });
+    rectListenersRef.current.add(emitRect);
+    return () => {
+      rectListenersRef.current.delete(emitRect);
+    };
+  }, []);
 
   const onScrollElementChanged = useCallback((node: HTMLDivElement | null, previous: HTMLDivElement | null) => {
     if (node !== null && node !== previous) {
@@ -370,12 +402,19 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
 
     const unsubResize = nextViewport.subscribeResize((resize) => {
       if (!visibleRef.current || callbacksRef.current.isResetPending()) return;
+      const widthChanged = Math.abs(resize.nextWidth - resize.prevWidth) > 0.5;
+      const heightChanged = Math.abs(resize.nextHeight - resize.prevHeight) > 0.5;
+      if (widthChanged) {
+        callbacksRef.current.onViewportWidthResize?.(resize);
+      }
       if (resize.movedManually) {
         const current = followStore.read(visitKeyRef.current);
         applyFollowTransition(transitionTimelineFollow(current, { type: 'navigated' }));
         return;
       }
+      const isInitialObservation = !heightChanged && !widthChanged;
       if (
+        (heightChanged || isInitialObservation) &&
         isFollowing() &&
         initialScrollDoneRef.current &&
         !callbacksRef.current.isNavRestorePending() &&
@@ -383,6 +422,10 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
       ) {
         landAtEnd();
       }
+    });
+
+    const unsubRect = nextViewport.subscribeRect((rect) => {
+      for (const listener of rectListenersRef.current) listener(rect);
     });
 
     const anchoring = installTranscriptAnchoring(instance, stickController, {
@@ -394,6 +437,7 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
     return () => {
       anchoring.dispose();
       if (anchoringRef.current === anchoring) anchoringRef.current = null;
+      unsubRect();
       unsubResize();
       unsubNav();
       nextViewport.dispose();
@@ -417,10 +461,14 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
     if (!visibleRef.current || callbacksRef.current.isResetPending()) {
       return;
     }
-    // Apply any pending TA-F01 same-row prose inset shift synchronously now that
-    // itemSizeCache and contentRef.style.height are updated (never nested in
-    // shouldAdjustScrollPositionOnItemSizeChange).
-    anchoringRef.current?.compensateProseAnchor();
+    if (callbacksRef.current.isDisclosureHoldActive?.() === true) {
+      callbacksRef.current.onDisclosureReconcile?.();
+    } else {
+      // Apply any pending TA-F01 same-row prose inset shift synchronously now that
+      // itemSizeCache and contentRef.style.height are updated (never nested in
+      // shouldAdjustScrollPositionOnItemSizeChange).
+      anchoringRef.current?.compensateProseAnchor();
+    }
 
     const following = isFollowing();
     const el = scrollRef.current;
@@ -516,6 +564,7 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
     syncContentHeight,
     holdProgrammaticScroll,
     recordProgrammaticWrite,
+    observeScrollRect,
     scrollToFn,
     handleVirtualizerChange,
     scrollToOffset,
@@ -532,6 +581,7 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
     syncContentHeight,
     holdProgrammaticScroll,
     recordProgrammaticWrite,
+    observeScrollRect,
     scrollToFn,
     handleVirtualizerChange,
     scrollToOffset,

@@ -133,7 +133,7 @@ describe('attachTimelineViewport single DOM input bus', () => {
     document.body.append(scroll);
     let height = initial.scrollHeight;
     let clientH = initial.clientHeight;
-    const clientW = initial.clientWidth ?? 760;
+    let clientW = initial.clientWidth ?? 760;
     let top = initial.scrollTop;
     let dprOffset = 0;
 
@@ -162,6 +162,7 @@ describe('attachTimelineViewport single DOM input bus', () => {
       events,
       setScrollHeight: (next: number) => { height = next; },
       setClientHeight: (next: number) => { clientH = next; },
+      setClientWidth: (next: number) => { clientW = next; },
       setRawScrollTop: (next: number) => { top = next; },
       setDprOffset: (offset: number) => { dprOffset = offset; },
     };
@@ -562,5 +563,74 @@ describe('attachTimelineViewport single DOM input bus', () => {
     expect(removeSpy).toHaveBeenCalledWith('pointerup', expect.any(Function));
     expect(removeSpy).toHaveBeenCalledWith('pointercancel', expect.any(Function));
     removeSpy.mockRestore();
+  });
+
+  it('reports prevWidth/nextWidth changes on the single ResizeObserver without firing on sub-pixel noise', () => {
+    const observers: ((entries?: readonly { contentRect: { width: number; height: number } }[]) => void)[] = [];
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(cb: (entries?: readonly { contentRect: { width: number; height: number } }[]) => void) {
+        observers.push(cb);
+      }
+      observe() {}
+      disconnect() {}
+    });
+
+    const t = makeScroller({ scrollHeight: 2400, clientHeight: 600, clientWidth: 760, scrollTop: 1800 });
+    expect(observers).toHaveLength(1);
+
+    const resizes: { prevWidth: number; nextWidth: number; prevHeight: number; nextHeight: number }[] = [];
+    const rects: { width: number; height: number }[] = [];
+    t.viewport.subscribeResize((r) => {
+      resizes.push({
+        prevWidth: r.prevWidth,
+        nextWidth: r.nextWidth,
+        prevHeight: r.prevHeight,
+        nextHeight: r.nextHeight,
+      });
+    });
+    t.viewport.subscribeRect((rect) => { rects.push(rect); });
+
+    // Sub-0.5px width jitter must not fire.
+    t.setClientWidth(760.3);
+    observers[0]!([{ contentRect: { width: 760.3, height: 600 } }]);
+    expect(resizes).toEqual([]);
+    expect(rects).toEqual([]);
+
+    // Opening inspector rail narrows viewport 760 -> 500 with unchanged height.
+    t.setClientWidth(500);
+    observers[0]!([{ contentRect: { width: 500, height: 600 } }]);
+    expect(resizes).toEqual([
+      { prevWidth: 760, nextWidth: 500, prevHeight: 600, nextHeight: 600 },
+    ]);
+    expect(rects).toEqual([{ width: 500, height: 600 }]);
+
+    // Closing inspector rail widens viewport 500 -> 760 and simultaneously changes height 600 -> 640.
+    t.setClientWidth(760);
+    t.setClientHeight(640);
+    observers[0]!([{ contentRect: { width: 760, height: 640 } }]);
+    expect(resizes).toEqual([
+      { prevWidth: 760, nextWidth: 500, prevHeight: 600, nextHeight: 600 },
+      { prevWidth: 500, nextWidth: 760, prevHeight: 600, nextHeight: 640 },
+    ]);
+    expect(rects).toEqual([
+      { width: 500, height: 600 },
+      { width: 760, height: 640 },
+    ]);
+  });
+
+  it('emits upward key navigation on Shift+Space while still ignoring Shift+ArrowUp', () => {
+    const t = makeScroller({ scrollHeight: 2000, clientHeight: 600, scrollTop: 1400 });
+    let follow: TimelineFollow = FOLLOWING;
+    t.viewport.subscribe((nav) => {
+      follow = applyNavigationToFollow(follow, nav, t.viewport.contentScrollsUp);
+    });
+
+    t.scroll.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', shiftKey: true, bubbles: true }));
+    expect(t.events).toEqual([]);
+    expect(follow).toBe(FOLLOWING);
+
+    t.scroll.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', shiftKey: true, bubbles: true }));
+    expect(t.events).toEqual([{ source: 'key', key: ' ', direction: 'up' }]);
+    expect(follow).toEqual({ mode: 'released', atEnd: true });
   });
 });
