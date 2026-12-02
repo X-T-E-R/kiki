@@ -477,10 +477,68 @@ it('records periodic memory heartbeats without keeping the process alive', async
     event: 'heartbeat',
     rss: expect.any(Number),
     heapUsed: expect.any(Number),
+    osFreeMemBytes: expect.any(Number),
+    osTotalMemBytes: expect.any(Number),
     mallocedMemory: expect.any(Number),
     totalAvailableSize: expect.any(Number),
     numberOfNativeContexts: expect.any(Number),
     activeResourceCounts: expect.any(Object),
   }));
   expect(records.at(-1)).toMatchObject({ event: 'exit', code: 0 });
+}, 30_000);
+
+it('emits rate-limited host_memory_pressure and records unexpected worker diagnostics in server-runtime.log', async () => {
+  const homeDir = await home();
+  const diagnostics = pathToFileURL(resolve(import.meta.dirname, '../../src/kiki/server-diagnostics.ts')).href;
+  const child = spawnSync(process.execPath, [
+    '--input-type=module', '-e',
+    [
+      `import { channel } from 'node:diagnostics_channel';`,
+      `import { installServerDiagnostics } from ${JSON.stringify(diagnostics)};`,
+      `let nowMs = 1_000_000;`,
+      `const d = installServerDiagnostics(${JSON.stringify(homeDir)}, 15, {`,
+      `  memoryPressureCooldownMs: 60_000,`,
+      `  getFreeMemBytes: () => 2 * 1024 * 1024 * 1024,`,
+      `  getTotalMemBytes: () => 32 * 1024 * 1024 * 1024,`,
+      `  now: () => nowMs,`,
+      `});`,
+      `const ch = channel('kiki:worker-diagnostic');`,
+      `ch.publish({ kind: 'error', worker: 'kiki-cpu', threadId: 7, errorName: 'RangeError', errorMessage: 'oom fixture' });`,
+      `ch.publish({ kind: 'exit', worker: 'kiki-query-store', threadId: 9, code: 134 });`,
+      `setTimeout(() => {`,
+      `  d.dispose();`,
+      `  ch.publish({ kind: 'exit', worker: 'kiki-cpu', threadId: 7, code: 99 });`,
+      `}, 65);`,
+    ].join('\n'),
+  ], {
+    env: { ...process.env, NODE_OPTIONS: '' },
+    encoding: 'utf8',
+    timeout: 20_000,
+  });
+  expect(child.error).toBeUndefined();
+  expect(child.status).toBe(0);
+  const records = (await readFile(join(homeDir, 'logs/server-runtime.log'), 'utf8'))
+    .trim().split('\n').map((line) => JSON.parse(line));
+  const pressures = records.filter((entry) => entry.event === 'host_memory_pressure');
+  expect(pressures).toHaveLength(1);
+  expect(pressures[0]).toMatchObject({
+    event: 'host_memory_pressure',
+    osFreeMemBytes: 2 * 1024 * 1024 * 1024,
+    osTotalMemBytes: 32 * 1024 * 1024 * 1024,
+    thresholdBytes: 4 * 1024 * 1024 * 1024,
+  });
+  expect(records).toContainEqual(expect.objectContaining({
+    event: 'worker_error',
+    worker: 'kiki-cpu',
+    threadId: 7,
+    errorName: 'RangeError',
+    errorMessage: 'oom fixture',
+  }));
+  expect(records).toContainEqual(expect.objectContaining({
+    event: 'worker_exit',
+    worker: 'kiki-query-store',
+    threadId: 9,
+    code: 134,
+  }));
+  expect(records.some((entry) => entry.event === 'worker_exit' && entry.code === 99)).toBe(false);
 }, 30_000);

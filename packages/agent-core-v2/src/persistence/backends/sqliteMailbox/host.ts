@@ -1,6 +1,7 @@
 import { Worker } from 'node:worker_threads';
 import { RESOURCE_DEFAULTS, workerResourceLimits } from '#/_base/node/resourceDefaults';
 import { closeWorkerWithTimeout, WORKER_CLOSE_TIMEOUT_MS } from '#/_base/node/workerClose';
+import { reportUnexpectedWorkerFailure, workerErrorFields } from '#/_base/node/workerDiagnostics';
 import { resolveWorkerEntry } from '#/_base/node/workerEntry';
 
 import { MAILBOX_QUEUE_FULL, mailboxWorkerEntry, type MailboxOperation, type MailboxRequest, type MailboxResponse } from './protocol';
@@ -46,6 +47,7 @@ export class MailboxWorker {
       execArgv: entry.pathname.endsWith('.ts') ? ['--experimental-transform-types', '--disable-warning=ExperimentalWarning'] : [],
       resourceLimits: workerResourceLimits(RESOURCE_DEFAULTS.workerHeapMb),
     });
+    const threadId = this.worker.threadId;
     this.worker.unref();
     this.exited = new Promise((resolve) => { this.worker.once('exit', () => resolve()); });
     this.worker.on('message', (response: MailboxResponse) => {
@@ -57,8 +59,16 @@ export class MailboxWorker {
       else pending.resolve(response.result);
       this.pump();
     });
-    this.worker.on('error', (error) => this.fail(error));
+    this.worker.on('error', (error) => {
+      if (!this.stopped && this.closing === undefined) {
+        reportUnexpectedWorkerFailure({ kind: 'error', worker: 'kiki-canonical-mailbox', threadId, ...workerErrorFields(error) });
+      }
+      this.fail(error);
+    });
     this.worker.on('exit', (code) => {
+      if (code !== 0 && !this.stopped && this.closing === undefined) {
+        reportUnexpectedWorkerFailure({ kind: 'exit', worker: 'kiki-canonical-mailbox', threadId, code });
+      }
       if (this.active !== undefined || this.waiting.length > 0) this.fail(new Error(`Canonical mailbox worker exited (${code})`));
       this.stopped = true;
     });

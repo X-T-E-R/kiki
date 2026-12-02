@@ -2,7 +2,7 @@ import { execFile, spawn, type SpawnOptions } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { closeSync, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { mkdir, open, readdir, readFile, stat, unlink } from 'node:fs/promises';
-import { setPriority, totalmem } from 'node:os';
+import { freemem, setPriority, totalmem } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { basename, dirname, join, normalize, resolve } from 'pathe';
@@ -64,6 +64,24 @@ const ENSURE_LOCK_STALE_MS = 30_000;
 const HOT_SWITCH_STALE_MS = 5 * 60_000;
 const RECOVERY_MAX_ATTEMPTS = 3;
 const RECOVERY_STABLE_WINDOW_MS = 60_000;
+const CRASH_CONTEXT_TIMEOUT_MS = 3_500;
+
+const windowsCommitProcessSchema = z.object({
+  pid: z.number().int(),
+  name: z.string(),
+  commitBytes: z.number(),
+  workingSetBytes: z.number(),
+});
+
+const windowsCrashContextSchema = z.object({
+  TotalVirtualMemorySize: z.number().nullable().optional(),
+  FreeVirtualMemory: z.number().nullable().optional(),
+  FreePhysicalMemory: z.number().nullable().optional(),
+  topCommitProcesses: z
+    .union([windowsCommitProcessSchema, z.array(windowsCommitProcessSchema)])
+    .nullable()
+    .optional(),
+});
 
 const instanceRecordSchema = z.object({
   pid: z.number().int().positive(),
@@ -137,6 +155,27 @@ export interface InstallRootNodeProcess {
   readonly commandLine: string;
 }
 
+export interface DaemonCrashContextInput {
+  readonly serverId: string;
+  readonly pid: number | null;
+  readonly code: number;
+  readonly codeHex: string;
+}
+
+export interface DaemonCrashCommitProcess {
+  readonly pid: number;
+  readonly name: string;
+  readonly commitBytes: number;
+  readonly workingSetBytes: number;
+}
+
+export interface DaemonWindowsCrashContext {
+  readonly TotalVirtualMemorySize: number | null;
+  readonly FreeVirtualMemory: number | null;
+  readonly FreePhysicalMemory: number | null;
+  readonly topCommitProcesses: readonly DaemonCrashCommitProcess[];
+}
+
 export interface DaemonSupervisorDeps {
   readonly fetchFn?: typeof fetch;
   readonly spawnFn?: (command: string, args: readonly string[], options: SpawnOptions) => SpawnedDaemonChild;
@@ -152,6 +191,11 @@ export interface DaemonSupervisorDeps {
   readonly now?: () => number;
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly totalMemoryBytes?: () => number;
+  readonly freeMemoryBytes?: () => number;
+  readonly platform?: NodeJS.Platform;
+  readonly captureCrashContext?: (
+    input: DaemonCrashContextInput,
+  ) => Promise<Record<string, unknown> | null>;
   readonly startupTimeoutMs?: number;
   readonly pollIntervalMs?: number;
   readonly quitProbeTimeoutMs?: number;
@@ -267,6 +311,55 @@ function normalizeExePathForCompare(rawPath: string, platform: NodeJS.Platform =
     // Keep normalized path when file does not exist or is synthetic.
   }
   return platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+export async function defaultCaptureWindowsCrashContext(
+  timeoutMs: number = CRASH_CONTEXT_TIMEOUT_MS,
+): Promise<DaemonWindowsCrashContext | null> {
+  const systemRoot = process.env['SystemRoot'] ?? 'C:\\Windows';
+  const psExe = join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const script = [
+    '$os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue',
+    '$top = @(Get-Process -ErrorAction SilentlyContinue | Sort-Object PagedMemorySize64 -Descending | Select-Object -First 5 | ForEach-Object {',
+    '  [pscustomobject]@{ pid = [int]$_.Id; name = [string]$_.ProcessName; commitBytes = [int64]$_.PagedMemorySize64; workingSetBytes = [int64]$_.WorkingSet64 }',
+    '})',
+    '[pscustomobject]@{',
+    '  TotalVirtualMemorySize = if ($os) { [int64]$os.TotalVirtualMemorySize } else { $null }',
+    '  FreeVirtualMemory = if ($os) { [int64]$os.FreeVirtualMemory } else { $null }',
+    '  FreePhysicalMemory = if ($os) { [int64]$os.FreePhysicalMemory } else { $null }',
+    '  topCommitProcesses = $top',
+    '} | ConvertTo-Json -Depth 4 -Compress',
+  ].join('\n');
+  try {
+    const { stdout } = await execFileAsync(
+      existsSync(psExe) ? psExe : 'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', script],
+      {
+        windowsHide: true,
+        timeout: Math.min(4_000, Math.max(250, timeoutMs)),
+        maxBuffer: 256 * 1024,
+      },
+    );
+    const trimmed = stdout.trim();
+    if (trimmed === '' || trimmed === 'null') return null;
+    const parsed = windowsCrashContextSchema.safeParse(JSON.parse(trimmed));
+    if (!parsed.success) return null;
+    const rawProcesses = parsed.data.topCommitProcesses;
+    const topCommitProcesses =
+      rawProcesses === null || rawProcesses === undefined
+        ? []
+        : Array.isArray(rawProcesses)
+          ? rawProcesses
+          : [rawProcesses];
+    return {
+      TotalVirtualMemorySize: parsed.data.TotalVirtualMemorySize ?? null,
+      FreeVirtualMemory: parsed.data.FreeVirtualMemory ?? null,
+      FreePhysicalMemory: parsed.data.FreePhysicalMemory ?? null,
+      topCommitProcesses,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function defaultListInstallRootNodeProcesses(
@@ -490,6 +583,11 @@ export class DaemonSupervisor extends EventEmitter {
   private readonly now: () => number;
   private readonly sleep: NonNullable<DaemonSupervisorDeps['sleep']>;
   private readonly totalMemoryBytes: () => number;
+  private readonly freeMemoryBytes: () => number;
+  private readonly platform: NodeJS.Platform;
+  private readonly captureCrashContext?: (
+    input: DaemonCrashContextInput,
+  ) => Promise<Record<string, unknown> | null>;
   private readonly startupTimeoutMs: number;
   private readonly pollIntervalMs: number;
   private readonly quitProbeTimeoutMs: number;
@@ -545,6 +643,18 @@ export class DaemonSupervisor extends EventEmitter {
     this.now = deps.now ?? Date.now;
     this.sleep = deps.sleep ?? ((ms, signal) => delay(ms, undefined, { signal }));
     this.totalMemoryBytes = deps.totalMemoryBytes ?? totalmem;
+    this.freeMemoryBytes = deps.freeMemoryBytes ?? freemem;
+    this.platform = deps.platform ?? process.platform;
+    this.captureCrashContext =
+      deps.captureCrashContext ??
+      (deps.isPidAlive !== undefined
+        ? undefined
+        : this.platform === 'win32'
+          ? async () => {
+              const snapshot = await defaultCaptureWindowsCrashContext();
+              return snapshot === null ? null : { ...snapshot };
+            }
+          : undefined);
     this.startupTimeoutMs = deps.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
     this.pollIntervalMs = deps.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     this.quitProbeTimeoutMs = deps.quitProbeTimeoutMs ?? DEFAULT_QUIT_PROBE_TIMEOUT_MS;
@@ -1154,6 +1264,7 @@ export class DaemonSupervisor extends EventEmitter {
             this.closeFd(logFd);
           }
 
+          let becameReady = false;
           if (active) {
             this.preReadyChild = child;
           }
@@ -1161,6 +1272,9 @@ export class DaemonSupervisor extends EventEmitter {
             childStatus.exited = { code, signal: exitSignal };
             if (active && this.preReadyChild === child) {
               this.preReadyChild = null;
+            }
+            if (!becameReady) {
+              this.recordDaemonExitDiagnostics(homeDir, null, child.pid ?? null, code, exitSignal);
             }
           });
           child.on('error', (error) => {
@@ -1170,7 +1284,6 @@ export class DaemonSupervisor extends EventEmitter {
             }
           });
 
-          let becameReady = false;
           try {
             if (child.pid !== undefined && child.pid > 0) {
               await lease.transferTo(child.pid);
@@ -1281,6 +1394,74 @@ export class DaemonSupervisor extends EventEmitter {
     }
   }
 
+  private recordDaemonExitDiagnostics(
+    homeDir: string,
+    serverId: string | null,
+    pid: number | null,
+    code: number | null,
+    signal: NodeJS.Signals | null,
+  ): boolean {
+    const intentional =
+      this.shuttingDown ||
+      this.detachedFromUi ||
+      this.intentionalStopCount > 0 ||
+      this.isExternalHotSwitchInProgress();
+    const codeHex =
+      typeof code === 'number' && code !== 0
+        ? `0x${(code >>> 0).toString(16).padStart(8, '0')}`
+        : undefined;
+    const isNtStatusCrash =
+      !intentional && typeof code === 'number' && (code >>> 0) >= 0x80000000;
+    const osFreeMemBytes = isNtStatusCrash ? this.freeMemoryBytes() : undefined;
+    const osTotalMemBytes = isNtStatusCrash ? this.totalMemoryBytes() : undefined;
+    this.appendLogLine(
+      homeDir,
+      JSON.stringify({
+        time: new Date(this.now()).toISOString(),
+        source: 'desktop-supervisor',
+        event: 'daemon_exit',
+        serverId,
+        pid,
+        code,
+        codeHex,
+        signal,
+        intentional,
+        osFreeMemBytes,
+        osTotalMemBytes,
+      }),
+    );
+    if (isNtStatusCrash && this.platform === 'win32' && this.captureCrashContext !== undefined) {
+      const capture = this.captureCrashContext;
+      void Promise.resolve()
+        .then(() =>
+          capture({
+            serverId: serverId ?? 'pre-ready',
+            pid,
+            code,
+            codeHex: codeHex!,
+          }),
+        )
+        .then((context) => {
+          if (context === null || !existsSync(homeDir)) return;
+          this.appendLogLine(
+            homeDir,
+            JSON.stringify({
+              time: new Date(this.now()).toISOString(),
+              source: 'desktop-supervisor',
+              event: 'daemon_exit_context',
+              serverId,
+              pid,
+              code,
+              codeHex,
+              ...context,
+            }),
+          );
+        })
+        .catch(() => undefined);
+    }
+    return intentional;
+  }
+
   private attachRuntimeExitWatcher(
     child: SpawnedDaemonChild,
     homeDir: string,
@@ -1288,28 +1469,12 @@ export class DaemonSupervisor extends EventEmitter {
     shouldAutoRecover: boolean,
   ): void {
     child.on('exit', (code, signal) => {
-      const intentional =
-        this.shuttingDown ||
-        this.detachedFromUi ||
-        this.intentionalStopCount > 0 ||
-        this.isExternalHotSwitchInProgress();
-      const codeHex =
-        typeof code === 'number' && code !== 0
-          ? `0x${(code >>> 0).toString(16).padStart(8, '0')}`
-          : undefined;
-      this.appendLogLine(
+      const intentional = this.recordDaemonExitDiagnostics(
         homeDir,
-        JSON.stringify({
-          time: new Date(this.now()).toISOString(),
-          source: 'desktop-supervisor',
-          event: 'daemon_exit',
-          serverId,
-          pid: child.pid ?? null,
-          code,
-          codeHex,
-          signal,
-          intentional,
-        }),
+        serverId,
+        child.pid ?? null,
+        code,
+        signal,
       );
       if (!shouldAutoRecover || intentional) {
         return;

@@ -8,6 +8,7 @@ import {
   buildDaemonSpawnEnv,
   computeDaemonHeapMb,
   DaemonSupervisor,
+  defaultCaptureWindowsCrashContext,
   resolveDaemonHeapCliArg,
   type SpawnedDaemonChild,
 } from '#/main/daemonSupervisor';
@@ -1068,8 +1069,237 @@ describe('DaemonSupervisor', () => {
       codeHex: '0x80000003',
       signal: null,
       intentional: false,
+      osFreeMemBytes: expect.any(Number),
+      osTotalMemBytes: expect.any(Number),
     });
   });
+
+  it('captures Windows daemon_exit_context asynchronously on NTSTATUS crashes and skips normal or intentional exits', async () => {
+    const home = makeTempHome();
+    const child = new FakeDaemonChild(39276);
+    let captureCalls = 0;
+    let resolveCapture!: (value: Record<string, unknown> | null) => void;
+    const capturePromise = new Promise<Record<string, unknown> | null>((resolve) => {
+      resolveCapture = resolve;
+    });
+    const supervisor = new DaemonSupervisor(
+      {
+        nodeBinary: 'C:/Programs/Kiki/resources/runtime/node/node.exe',
+        serverEntry: 'C:/Programs/Kiki/resources/app.asar.unpacked/dist/server/server-entry.mjs',
+        homeDir: home,
+      },
+      {
+        isPidAlive: (pid) => pid === 39276,
+        platform: 'win32',
+        freeMemoryBytes: () => 1_500_000_000,
+        totalMemoryBytes: () => 34_359_738_368,
+        captureCrashContext: async () => {
+          captureCalls += 1;
+          return capturePromise;
+        },
+        openLogFd: (h) => ({ path: join(h, 'logs', 'desktop-backend.log'), fd: -1 }),
+        closeFd: () => undefined,
+        autoRecoverManagedExit: false,
+        spawnFn: () => {
+          mkdirSync(join(home, 'server', 'instances'), { recursive: true });
+          writeFileSync(join(home, 'server.local-owner'), 'tok-commit');
+          writeFileSync(
+            join(home, 'server', 'instances', 'srv-commit.json'),
+            JSON.stringify({ server_id: 'srv-commit', pid: 39276, port: 44124, started_at: 1000 }),
+          );
+          return child;
+        },
+        fetchFn: async (input) => {
+          const url = new URL(requestUrlString(input));
+          if (url.port === '44124' && url.pathname === '/api/meta') {
+            return jsonResponse({ code: 0, data: { server_id: 'srv-commit', home_id: 'main', desktop_managed: true } });
+          }
+          return jsonResponse({ code: 1 }, 404);
+        },
+        pollIntervalMs: 10,
+      },
+    );
+
+    await supervisor.discoverConnection();
+    child.emit('exit', -1073740791, null);
+
+    const immediateLines = readFileSync(join(home, 'logs', 'desktop-backend.log'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(immediateLines).toHaveLength(1);
+    expect(immediateLines[0]).toMatchObject({
+      event: 'daemon_exit',
+      code: -1073740791,
+      codeHex: '0xc0000409',
+      intentional: false,
+      osFreeMemBytes: 1_500_000_000,
+      osTotalMemBytes: 34_359_738_368,
+    });
+
+    resolveCapture({
+      TotalVirtualMemorySize: 67_108_864,
+      FreeVirtualMemory: 128_000,
+      FreePhysicalMemory: 1_464_843,
+      topCommitProcesses: [
+        { pid: 74948, name: 'vmmemWSL', commitBytes: 34_000_000_000, workingSetBytes: 24_000_000_000 },
+      ],
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    const finalLines = readFileSync(join(home, 'logs', 'desktop-backend.log'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(captureCalls).toBe(1);
+    expect(finalLines).toHaveLength(2);
+    expect(finalLines[1]).toMatchObject({
+      source: 'desktop-supervisor',
+      event: 'daemon_exit_context',
+      serverId: 'srv-commit',
+      pid: 39276,
+      codeHex: '0xc0000409',
+      TotalVirtualMemorySize: 67_108_864,
+      FreeVirtualMemory: 128_000,
+      FreePhysicalMemory: 1_464_843,
+      topCommitProcesses: [
+        expect.objectContaining({ pid: 74948, name: 'vmmemWSL', commitBytes: 34_000_000_000 }),
+      ],
+    });
+
+    const nonCrashHome = makeTempHome();
+    const normalChild = new FakeDaemonChild(40111);
+    let nonCrashCaptureCalls = 0;
+    const normalSupervisor = new DaemonSupervisor(
+      {
+        nodeBinary: 'C:/Programs/Kiki/resources/runtime/node/node.exe',
+        serverEntry: 'C:/Programs/Kiki/resources/app.asar.unpacked/dist/server/server-entry.mjs',
+        homeDir: nonCrashHome,
+      },
+      {
+        isPidAlive: (pid) => pid === 40111,
+        platform: 'win32',
+        captureCrashContext: async () => {
+          nonCrashCaptureCalls += 1;
+          throw new Error('should not be called');
+        },
+        openLogFd: (h) => ({ path: join(h, 'logs', 'desktop-backend.log'), fd: -1 }),
+        closeFd: () => undefined,
+        autoRecoverManagedExit: false,
+        spawnFn: () => {
+          mkdirSync(join(nonCrashHome, 'server', 'instances'), { recursive: true });
+          writeFileSync(join(nonCrashHome, 'server.local-owner'), 'tok-normal');
+          writeFileSync(
+            join(nonCrashHome, 'server', 'instances', 'srv-normal.json'),
+            JSON.stringify({ server_id: 'srv-normal', pid: 40111, port: 44125, started_at: 1000 }),
+          );
+          return normalChild;
+        },
+        fetchFn: async (input) => {
+          const url = new URL(requestUrlString(input));
+          if (url.port === '44125' && url.pathname === '/api/meta') {
+            return jsonResponse({ code: 0, data: { server_id: 'srv-normal', home_id: 'main', desktop_managed: true } });
+          }
+          return jsonResponse({ code: 1 }, 404);
+        },
+        pollIntervalMs: 10,
+      },
+    );
+    await normalSupervisor.discoverConnection();
+    normalChild.emit('exit', 1, null);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(nonCrashCaptureCalls).toBe(0);
+    const normalRecord = JSON.parse(readFileSync(join(nonCrashHome, 'logs', 'desktop-backend.log'), 'utf8').trim()) as Record<string, unknown>;
+    expect(normalRecord['osFreeMemBytes']).toBeUndefined();
+    expect(normalRecord['osTotalMemBytes']).toBeUndefined();
+  });
+
+  it('records daemon_exit and daemon_exit_context when a spawned daemon crashes with an NTSTATUS code before becoming ready', async () => {
+    const home = makeTempHome();
+    const child = new FakeDaemonChild(41234);
+    let captureCalls = 0;
+    const supervisor = new DaemonSupervisor(
+      {
+        nodeBinary: 'C:/Programs/Kiki/resources/runtime/node/node.exe',
+        serverEntry: 'C:/Programs/Kiki/resources/app.asar.unpacked/dist/server/server-entry.mjs',
+        homeDir: home,
+      },
+      {
+        isPidAlive: () => false,
+        platform: 'win32',
+        freeMemoryBytes: () => 2_000_000_000,
+        totalMemoryBytes: () => 34_359_738_368,
+        captureCrashContext: async () => {
+          captureCalls += 1;
+          return {
+            TotalVirtualMemorySize: 67_108_864,
+            FreeVirtualMemory: 64_000,
+            FreePhysicalMemory: 1_953_125,
+            topCommitProcesses: [
+              { pid: 1001, name: 'vmmemWSL', commitBytes: 30_000_000_000, workingSetBytes: 20_000_000_000 },
+            ],
+          };
+        },
+        openLogFd: (h) => ({ path: join(h, 'logs', 'desktop-backend.log'), fd: -1 }),
+        closeFd: () => undefined,
+        autoRecoverManagedExit: false,
+        spawnFn: () => {
+          setTimeout(() => child.emit('exit', -1073740791, null), 10);
+          return child;
+        },
+        pollIntervalMs: 5,
+      },
+    );
+
+    await expect(supervisor.discoverConnection()).rejects.toThrow(/exited during startup/i);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    const lines = readFileSync(join(home, 'logs', 'desktop-backend.log'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(captureCalls).toBe(1);
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatchObject({
+      event: 'daemon_exit',
+      serverId: null,
+      pid: 41234,
+      code: -1073740791,
+      codeHex: '0xc0000409',
+      intentional: false,
+      osFreeMemBytes: 2_000_000_000,
+      osTotalMemBytes: 34_359_738_368,
+    });
+    expect(lines[1]).toMatchObject({
+      event: 'daemon_exit_context',
+      serverId: null,
+      pid: 41234,
+      codeHex: '0xc0000409',
+      TotalVirtualMemorySize: 67_108_864,
+      FreeVirtualMemory: 64_000,
+      FreePhysicalMemory: 1_953_125,
+    });
+  });
+
+  it.skipIf(process.platform !== 'win32')(
+    'executes defaultCaptureWindowsCrashContext on Windows and returns commit telemetry plus top processes',
+    async () => {
+      const snapshot = await defaultCaptureWindowsCrashContext(4_000);
+      expect(snapshot).not.toBeNull();
+      expect(typeof snapshot?.TotalVirtualMemorySize).toBe('number');
+      expect(typeof snapshot?.FreeVirtualMemory).toBe('number');
+      expect(typeof snapshot?.FreePhysicalMemory).toBe('number');
+      expect(snapshot?.topCommitProcesses.length).toBeGreaterThan(0);
+      expect(snapshot?.topCommitProcesses.length).toBeLessThanOrEqual(5);
+      expect(snapshot?.topCommitProcesses[0]).toMatchObject({
+        pid: expect.any(Number),
+        name: expect.any(String),
+        commitBytes: expect.any(Number),
+        workingSetBytes: expect.any(Number),
+      });
+    },
+    10_000,
+  );
 
   it('reclaims ensure.lock immediately when PID reuse changes processStartId and respects hard staleness ceiling', async () => {
     const home = makeTempHome();

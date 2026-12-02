@@ -7,6 +7,7 @@ import { isSea } from 'node:sea';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { isSharedPointerCage, RESOURCE_DEFAULTS, SHARED_POINTER_CAGE_WORKER_IDLE_MS, workerResourceLimits } from '@kiki/agent-core-v2/_base/node/resourceDefaults';
+import { reportUnexpectedWorkerFailure, workerErrorFields } from '@kiki/agent-core-v2/_base/node/workerDiagnostics';
 
 import { GlobalSearchError, type GlobalSearchUnavailableReason } from '../contract';
 import type { NormalizedQuery, SearchBudgets } from '../match';
@@ -328,7 +329,7 @@ export class SqliteSearchHost {
 
   async search(query: NormalizedQuery, pageToken?: string, budgets?: SearchBudgets): Promise<SqliteSearchResult & { stale: boolean }> {
     await this.openReader();
-    if (this.queries.size + this.reservedQuerySlots >= QUERY_ACTIVE_SLOTS || this.queryWaiters.length) {
+    if (this.queries.size + this.reservedQuerySlots >= QUERY_ACTIVE_SLOTS || this.queryWaiters.length > 0) {
       if (this.queryWaiters.length >= RESOURCE_DEFAULTS.workerQueue) throw new GlobalSearchError('index_unavailable', 'search queue full');
       await new Promise<void>((resolve, reject) => {
         const waiter = { resolve, reject, timer: setTimeout(() => {
@@ -476,7 +477,7 @@ export class SqliteSearchHost {
           this.reason === 'memory_budget') this.reason = undefined;
         this.pending.delete(message.sessionId);
         if (message.missing) this.known.delete(message.sessionId);
-        if (!this.pending.size) { this.failures = 0; this.memoryFailures = 0; }
+        if (this.pending.size === 0) { this.failures = 0; this.memoryFailures = 0; }
       } else if (message.type === 'inventory_synced') {
         if (message.revision === this.inventoryRevision) this.inventoryInFlight = false;
       } else if (message.type === 'reindexed') {
@@ -523,6 +524,15 @@ export class SqliteSearchHost {
       this.terminal = terminal;
       this.retryAt = terminal ? 0 : Date.now() + delay;
       this.options.onStateChange?.(this.snapshot());
+      if (code !== 0 || signal !== null) {
+        reportUnexpectedWorkerFailure({
+          kind: 'exit',
+          worker: 'kiki-search-indexer',
+          pid: child.pid,
+          code,
+          signal,
+        });
+      }
       process.stderr.write(`search indexer exited code=${code} signal=${signal} reason=${this.reason} backoffMs=${terminal ? 0 : delay}\n`);
       if (terminal) return;
       const arm = this.options.scheduleRestart ?? ((callback: () => void, wait: number) => setTimeout(callback, wait));
@@ -688,13 +698,17 @@ export class SqliteSearchHost {
       fileURLToPath(new URL('./queryEntry.ts', import.meta.url));
     const source = entry.endsWith('.ts');
     return new Promise<void>((resolve, reject) => {
-      const worker = new Worker(pathToFileURL(entry), { workerData: { database: this.options.database, bootSalt: this.bootSalt },
+      const worker = new Worker(pathToFileURL(entry), { name: 'kiki-search-query', workerData: { database: this.options.database, bootSalt: this.bootSalt },
         execArgv: source ? ['--experimental-transform-types', '--import', 'tsx', '--import',
           new URL('./register-dev-hooks.mjs', import.meta.url).href] : [],
         resourceLimits: workerResourceLimits(RESOURCE_DEFAULTS.workerHeapMb, 32) });
-      const opening = setTimeout(() => { void worker.terminate(); reject(new Error('query worker ready timed out')); }, 5000);
+      const threadId = worker.threadId;
+      let ready = false;
+      let openingTimedOut = false;
+      const opening = setTimeout(() => { openingTimedOut = true; void worker.terminate(); reject(new Error('query worker ready timed out')); }, 5000);
       worker.on('message', (event: QueryEvent) => {
         if (event.type === 'ready') {
+          ready = true;
           clearTimeout(opening);
           if (this.stopped) { void worker.terminate(); reject(new Error('search host closed')); return; }
           this.readers.push(worker);
@@ -717,12 +731,19 @@ export class SqliteSearchHost {
       });
       worker.on('error', (error) => {
         clearTimeout(opening);
+        if (!this.stopped && !openingTimedOut) {
+          reportUnexpectedWorkerFailure({ kind: 'error', worker: 'kiki-search-query', threadId, ...workerErrorFields(error) });
+        }
         reject(error);
         void this.failReader(error);
       });
-      worker.on('exit', () => {
+      worker.on('exit', (code) => {
         clearTimeout(opening);
-        if (this.readers.includes(worker)) void this.failReader(new Error('query worker exited'));
+        const activeReader = this.readers.includes(worker);
+        if (code !== 0 && !this.stopped && !openingTimedOut && (activeReader || !ready)) {
+          reportUnexpectedWorkerFailure({ kind: 'exit', worker: 'kiki-search-query', threadId, code });
+        }
+        if (activeReader) void this.failReader(new Error(`query worker exited (${code})`));
       });
     });
   }

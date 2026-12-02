@@ -1,6 +1,7 @@
 import { Worker } from 'node:worker_threads';
 import { RESOURCE_DEFAULTS, workerResourceLimits } from '#/_base/node/resourceDefaults';
 import { closeWorkerWithTimeout, WORKER_CLOSE_TIMEOUT_MS } from '#/_base/node/workerClose';
+import { reportUnexpectedWorkerFailure, workerErrorFields } from '#/_base/node/workerDiagnostics';
 import { resolveWorkerEntry } from '#/_base/node/workerEntry';
 import { memoryWorkerEntry, type MemoryOperation, type MemoryRequest, type MemoryResponse } from './protocol';
 
@@ -29,6 +30,7 @@ export class MemoryWorker {
       unavailableMessage: 'Memory SQLite worker asset is unavailable',
     });
     this.worker = new Worker(entry, { name: 'kiki-memory', workerData: { database }, execArgv: entry.pathname.endsWith('.ts') ? ['--experimental-transform-types', '--disable-warning=ExperimentalWarning'] : [], resourceLimits: workerResourceLimits(RESOURCE_DEFAULTS.workerHeapMb) });
+    const threadId = this.worker.threadId;
     this.worker.unref();
     this.exited = new Promise((resolve) => { this.worker.once('exit', () => { resolve(); }); });
     this.worker.on('message', (response: MemoryResponse) => {
@@ -40,8 +42,19 @@ export class MemoryWorker {
       else pending.resolve(response.result);
       this.pump();
     });
-    this.worker.on('error', (error) => { this.fail(error); });
-    this.worker.on('exit', (code) => { this.stopped = true; if (this.active !== undefined || this.waiting.length > 0) this.fail(new Error(`Memory worker exited (${code})`)); });
+    this.worker.on('error', (error) => {
+      if (!this.stopped && this.closing === undefined) {
+        reportUnexpectedWorkerFailure({ kind: 'error', worker: 'kiki-memory', threadId, ...workerErrorFields(error) });
+      }
+      this.fail(error);
+    });
+    this.worker.on('exit', (code) => {
+      if (code !== 0 && !this.stopped && this.closing === undefined) {
+        reportUnexpectedWorkerFailure({ kind: 'exit', worker: 'kiki-memory', threadId, code });
+      }
+      this.stopped = true;
+      if (this.active !== undefined || this.waiting.length > 0) this.fail(new Error(`Memory worker exited (${code})`));
+    });
   }
   request<T>(operation: MemoryOperation): Promise<T> {
     if (this.stopped || this.closing !== undefined) return Promise.reject(new Error('Memory worker closed; reopen and reconcile the operation receipt'));

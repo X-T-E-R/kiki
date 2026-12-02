@@ -3,6 +3,7 @@ import { Worker, type Transferable } from 'node:worker_threads';
 import type { CpuRequest, CpuResponse } from './protocol';
 import { fromErrorPayload } from '#/_base/errors/serialize';
 import { isSharedPointerCage, RESOURCE_DEFAULTS, SHARED_POINTER_CAGE_WORKER_IDLE_MS, workerResourceLimits } from '#/_base/node/resourceDefaults';
+import { reportUnexpectedWorkerFailure, workerErrorFields } from '#/_base/node/workerDiagnostics';
 
 const DEFAULT_IDLE_TIMEOUT_MS = 60_000;
 const HARD_TERMINATE_GRACE_MS = 5_000;
@@ -465,6 +466,7 @@ export class CpuWorkerPool {
       execArgv: [],
       resourceLimits: workerResourceLimits(RESOURCE_DEFAULTS.workerHeapMb),
     });
+    const threadId = worker.threadId;
     slot.worker = worker;
     slot.ready = undefined;
     this.clearBootTimer(slot);
@@ -533,11 +535,17 @@ export class CpuWorkerPool {
       const detachedIndex = this.detachedDraining.findIndex((entry) => entry.worker === worker);
       if (detachedIndex >= 0) {
         const [detached] = this.detachedDraining.splice(detachedIndex, 1);
+        if (detached!.retiring === undefined && this.closing === undefined) {
+          reportUnexpectedWorkerFailure({ kind: 'error', worker: 'kiki-cpu', threadId, ...workerErrorFields(cause) });
+        }
         this.retireDetached(detached!);
         this.promoteWaitingDetaches();
         return;
       }
       if (slot.worker !== worker) return;
+      if (slot.retiring === undefined && this.closing === undefined) {
+        reportUnexpectedWorkerFailure({ kind: 'error', worker: 'kiki-cpu', threadId, ...workerErrorFields(cause) });
+      }
       this.clearBootTimer(slot);
       this.clearDrainingCancel(slot);
       if (slot.active !== undefined) this.settle(slot.active, new CpuWorkerError('CPU_WORKER_EXIT', 'CPU worker failed', { cause }));
@@ -549,11 +557,17 @@ export class CpuWorkerPool {
       const detachedIndex = this.detachedDraining.findIndex((entry) => entry.worker === worker);
       if (detachedIndex >= 0) {
         const [detached] = this.detachedDraining.splice(detachedIndex, 1);
+        if (code !== 0 && detached!.retiring === undefined && this.closing === undefined) {
+          reportUnexpectedWorkerFailure({ kind: 'exit', worker: 'kiki-cpu', threadId, code });
+        }
         this.clearDetachedCloseTimer(detached!);
         this.promoteWaitingDetaches();
         return;
       }
       if (slot.worker !== worker) return;
+      if (code !== 0 && slot.retiring === undefined && this.closing === undefined) {
+        reportUnexpectedWorkerFailure({ kind: 'exit', worker: 'kiki-cpu', threadId, code });
+      }
       this.clearIdleTimer(slot);
       this.clearBootTimer(slot);
       this.clearDrainingCancel(slot);

@@ -7,6 +7,7 @@ import { Worker } from 'node:worker_threads';
 import { dirname, join } from 'pathe';
 
 import { atomicWrite, atomicWriteSync, syncDir, syncDirSync } from '#/_base/utils/fs';
+import { reportUnexpectedWorkerFailure, workerErrorFields } from '#/_base/node/workerDiagnostics';
 
 export interface AsyncSecretEntry {
   setPassword(value: string): Promise<void>;
@@ -73,18 +74,25 @@ parentPort.on('message', async ({ signal, payload, url, method, token, body }) =
 `;
 
 let syncHttpWorker: Worker | undefined;
+const terminatingSecretWorkers = new WeakSet<Worker>();
 
 function getSyncHttpWorker(): Worker {
   if (syncHttpWorker !== undefined) return syncHttpWorker;
   const worker = new Worker(SYNC_HTTP_WORKER_CODE, {
+    name: 'kiki-secret-broker',
     eval: true,
     resourceLimits: { maxOldGenerationSizeMb: 48, maxYoungGenerationSizeMb: 8 },
   });
+  const threadId = worker.threadId;
   worker.unref();
-  worker.on('error', () => {
+  worker.on('error', (error) => {
+    reportUnexpectedWorkerFailure({ kind: 'error', worker: 'kiki-secret-broker', threadId, ...workerErrorFields(error) });
     if (syncHttpWorker === worker) syncHttpWorker = undefined;
   });
-  worker.on('exit', () => {
+  worker.on('exit', (code) => {
+    if (code !== 0 && !(terminatingSecretWorkers.has(worker) && code === 1)) {
+      reportUnexpectedWorkerFailure({ kind: 'exit', worker: 'kiki-secret-broker', threadId, code });
+    }
     if (syncHttpWorker === worker) syncHttpWorker = undefined;
   });
   syncHttpWorker = worker;
@@ -238,6 +246,7 @@ function brokerRequestSync(
   });
   const waited = Atomics.wait(signal, 0, 0, 3_000);
   if (waited !== 'ok') {
+    terminatingSecretWorkers.add(worker);
     void worker.terminate().catch(() => undefined);
     if (syncHttpWorker === worker) syncHttpWorker = undefined;
     throw new Error('Secret broker synchronous request timed out');

@@ -4,6 +4,7 @@ import { deserialize, serialize } from 'node:v8';
 import { Worker } from 'node:worker_threads';
 
 import { isSharedPointerCage, RESOURCE_DEFAULTS, SHARED_POINTER_CAGE_WORKER_IDLE_MS, workerResourceLimits } from '#/_base/node/resourceDefaults';
+import { reportUnexpectedWorkerFailure, workerErrorFields } from '#/_base/node/workerDiagnostics';
 import { resolveWorkerEntry } from '#/_base/node/workerEntry';
 import type {
   IPluginIsolationPoolService, IsolatedPluginInvocation, IsolatedPluginResult, PluginIsolationBudget,
@@ -170,11 +171,13 @@ export class PluginIsolationPoolService implements IPluginIsolationPoolService {
   }
 
   private spawn(slot: Slot, registration: Registration): Worker {
+    const workerName = `kiki-plugin:${registration.pluginId}`;
     const worker = new Worker(this.entry, {
-      name: `kiki-plugin:${registration.pluginId}`, execArgv: [],
+      name: workerName, execArgv: [],
       resourceLimits: workerResourceLimits(this.budget.oldSpaceMb),
       workerData: { entryUrl: registration.entryUrl, settings: registration.settings, maxPayloadBytes: this.budget.maxPayloadBytes, oldSpaceMb: this.budget.oldSpaceMb } satisfies IsolationWorkerData,
     });
+    const threadId = worker.threadId;
     slot.worker = worker;
     worker.on('message', (message: IsolationMessage) => {
       const pending = slot.active;
@@ -209,8 +212,18 @@ export class PluginIsolationPoolService implements IPluginIsolationPoolService {
       slot.active = undefined;
       void this.retire(slot);
     };
-    worker.on('error', (error) => fail(error));
-    worker.on('exit', (code) => fail(new PluginIsolationError('worker_exit', `Plugin worker exited (${code}); outcome is unknown`)));
+    worker.on('error', (error) => {
+      if (slot.worker === worker && !slot.retiring && !this.closing) {
+        reportUnexpectedWorkerFailure({ kind: 'error', worker: workerName, threadId, ...workerErrorFields(error) });
+      }
+      fail(error);
+    });
+    worker.on('exit', (code) => {
+      if (code !== 0 && slot.worker === worker && !slot.retiring && !this.closing) {
+        reportUnexpectedWorkerFailure({ kind: 'exit', worker: workerName, threadId, code });
+      }
+      fail(new PluginIsolationError('worker_exit', `Plugin worker exited (${code}); outcome is unknown`));
+    });
     return worker;
   }
 

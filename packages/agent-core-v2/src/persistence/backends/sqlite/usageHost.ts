@@ -1,6 +1,7 @@
 import { Worker } from 'node:worker_threads';
 import { isSharedPointerCage, RESOURCE_DEFAULTS, SHARED_POINTER_CAGE_WORKER_IDLE_MS, workerResourceLimits } from '#/_base/node/resourceDefaults';
 import { closeWorkerWithTimeout, WORKER_CLOSE_TIMEOUT_MS } from '#/_base/node/workerClose';
+import { reportUnexpectedWorkerFailure, workerErrorFields } from '#/_base/node/workerDiagnostics';
 import { resolveWorkerEntry } from '#/_base/node/workerEntry';
 import { usageReadModelWorkerEntry, type UsageStoreOperation, type UsageStoreRequest, type UsageStoreResponse } from './usageProtocol';
 
@@ -52,7 +53,9 @@ export class UsageReadModelWorker {
       configuredEntry: usageReadModelWorkerEntry(),
       unavailableMessage: 'Usage read-model worker asset is unavailable',
     });
-    this.worker = new Worker(entry, { name: writable ? 'kiki-usage-writer' : 'kiki-usage-reader', workerData: { database, writable }, execArgv: entry.pathname.endsWith('.ts') ? ['--experimental-transform-types', '--disable-warning=ExperimentalWarning'] : [], resourceLimits: workerResourceLimits(RESOURCE_DEFAULTS.workerHeapMb) });
+    const workerName = writable ? 'kiki-usage-writer' : 'kiki-usage-reader';
+    this.worker = new Worker(entry, { name: workerName, workerData: { database, writable }, execArgv: entry.pathname.endsWith('.ts') ? ['--experimental-transform-types', '--disable-warning=ExperimentalWarning'] : [], resourceLimits: workerResourceLimits(RESOURCE_DEFAULTS.workerHeapMb) });
+    const threadId = this.worker.threadId;
     this.worker.unref();
     this.exited = new Promise((resolve) => { this.worker.once('exit', () => resolve()); });
     this.worker.on('message', (response: UsageStoreResponse) => {
@@ -64,9 +67,17 @@ export class UsageReadModelWorker {
       else pending.resolve(response.result);
       this.pump();
     });
-    this.worker.on('error', (error) => this.fail(error));
+    this.worker.on('error', (error) => {
+      if (!this.stopped && this.closing === undefined) {
+        reportUnexpectedWorkerFailure({ kind: 'error', worker: workerName, threadId, ...workerErrorFields(error) });
+      }
+      this.fail(error);
+    });
     this.worker.on('exit', (code) => {
       this.clearIdleTimer();
+      if (code !== 0 && !this.stopped && this.closing === undefined) {
+        reportUnexpectedWorkerFailure({ kind: 'exit', worker: workerName, threadId, code });
+      }
       if (this.active !== undefined || this.priorityWaiting.length > 0 || this.waiting.length > 0) this.fail(new Error(`Usage worker exited (${code})`));
       this.stopped = true;
     });

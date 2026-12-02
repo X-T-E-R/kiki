@@ -1,5 +1,6 @@
 import { Worker } from 'node:worker_threads';
 import { isSharedPointerCage, RESOURCE_DEFAULTS, SHARED_POINTER_CAGE_WORKER_IDLE_MS, workerResourceLimits } from '@kiki/agent-core-v2/_base/node/resourceDefaults';
+import { reportUnexpectedWorkerFailure, workerErrorFields } from '@kiki/agent-core-v2/_base/node/workerDiagnostics';
 import { resolveWorkerEntry } from '@kiki/agent-core-v2/_base/node/workerEntry';
 import { abortable } from '@kiki/agent-core-v2/_base/utils/abort';
 import { trackReaderWorkerThread } from '@kiki/agent-core-v2/persistence/backends/node-fs/fileLock';
@@ -89,6 +90,7 @@ export class HistoryNavigationWorker {
     });
     const worker = new Worker(entry, { name: 'kiki-history-navigation', workerData: { database: this.database },
       execArgv: [], resourceLimits: workerResourceLimits(RESOURCE_DEFAULTS.workerHeapMb) });
+    const threadId = worker.threadId;
     trackReaderWorkerThread(worker);
     this.worker = worker;
     this.exited = new Promise(resolve => worker.once('exit', () => resolve()));
@@ -105,8 +107,18 @@ export class HistoryNavigationWorker {
       else pending.resolve(response.result);
       if (pending.request.method !== 'close') this.pump();
     });
-    worker.on('error', error => this.retire(worker, error, true));
-    worker.on('exit', code => this.retire(worker, new Error(`History navigation worker exited (${code})`), false));
+    worker.on('error', (error) => {
+      if (this.worker === worker && this.closing === undefined) {
+        reportUnexpectedWorkerFailure({ kind: 'error', worker: 'kiki-history-navigation', threadId, ...workerErrorFields(error) });
+      }
+      this.retire(worker, error, true);
+    });
+    worker.on('exit', (code) => {
+      if (code !== 0 && this.worker === worker && this.closing === undefined) {
+        reportUnexpectedWorkerFailure({ kind: 'exit', worker: 'kiki-history-navigation', threadId, code });
+      }
+      this.retire(worker, new Error(`History navigation worker exited (${code})`), false);
+    });
     return worker;
   }
 

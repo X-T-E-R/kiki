@@ -1,5 +1,6 @@
 import { Worker } from 'node:worker_threads';
 import { RESOURCE_DEFAULTS, workerResourceLimits } from '@kiki/agent-core-v2/_base/node/resourceDefaults';
+import { reportUnexpectedWorkerFailure, workerErrorFields } from '@kiki/agent-core-v2/_base/node/workerDiagnostics';
 import { resolveWorkerEntry } from '@kiki/agent-core-v2/_base/node/workerEntry';
 import type { UsageWireState } from '@kiki/agent-core-v2/agent/usage/usageWireFramer';
 import { usageWorkerEntry } from './runtime';
@@ -44,6 +45,7 @@ export class UsageParserWorker {
     });
     this.ready = new Promise((resolve, reject) => { this.resolveReady = resolve; this.rejectReady = reject; });
     this.worker = new Worker(source, { name: 'kiki-usage-parser', execArgv: source.pathname.endsWith('.ts') ? ['--experimental-transform-types', '--disable-warning=ExperimentalWarning'] : [], resourceLimits: workerResourceLimits(RESOURCE_DEFAULTS.workerHeapMb) });
+    const threadId = this.worker.threadId;
     this.openingTimer = setTimeout(() => { this.fail(new Error('Usage parser worker did not become ready')); }, 5000);
     this.openingTimer.unref?.();
     this.abort = () => { this.fail(signal.reason instanceof Error ? signal.reason : new DOMException('Usage read cancelled', 'AbortError')); };
@@ -64,8 +66,20 @@ export class UsageParserWorker {
         else { this.metrics = event.metrics; pending.resolve(event); }
       }
     });
-    this.worker.on('error', (error) => { this.fail(error); });
-    this.worker.on('exit', (code) => { if (!this.stopped) this.fail(new Error(`Usage worker exited (${code})`)); });
+    this.worker.on('error', (error) => {
+      if (!this.stopped && !this.signal.aborted) {
+        reportUnexpectedWorkerFailure({ kind: 'error', worker: 'kiki-usage-parser', threadId, ...workerErrorFields(error) });
+      }
+      this.fail(error);
+    });
+    this.worker.on('exit', (code) => {
+      if (!this.stopped) {
+        if (code !== 0 && !this.signal.aborted) {
+          reportUnexpectedWorkerFailure({ kind: 'exit', worker: 'kiki-usage-parser', threadId, code });
+        }
+        this.fail(new Error(`Usage worker exited (${code})`));
+      }
+    });
     void this.ready.catch(() => undefined);
   }
 
