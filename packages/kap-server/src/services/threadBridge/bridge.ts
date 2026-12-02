@@ -19,7 +19,6 @@ import {
 } from '@kiki/agent-core-v2/app/remoteTools/remoteSpaceToolBridge';
 import {
   bridgePolicySchema, bridgeGrantSchema, bridgeInstallSchema, bridgeListSchema, bridgeReadSchema, bridgeSendSchema, bridgeWaitSchema, bridgeCreateSchema, type BridgeCreate, peerBridgeInstallSchema,
-  PEER_BRIDGE_CAPABILITY_GROUP_IDENTITY_V1,
   bridgeOperationsSchema, bridgeToolsListSchema, bridgeToolsListResultSchema, bridgeToolsCallSchema, bridgeToolsCallResultSchema,
   type BridgeGrant, type BridgePolicy, type BridgeLink, type BridgeSend, type BridgeReceipt, type BridgeOperation, type ConnectionIdentity, type PeerBridgeInstall,
   type BridgeToolsCall, type BridgeToolsCallResult, type BridgeToolsList, type BridgeToolsListResult,
@@ -32,7 +31,8 @@ import type { CredentialValidator } from '../auth/credentials';
 import type { RemoteConnectionManager } from '../connections/manager';
 import { machineLabel } from '../connections/pairing';
 import { evictPinnedAgent, isRetryableTransportError, peerFetch } from '../connections/peerTls';
-import { readPrivateFile, writePrivateFile } from '../auth/privateFiles';
+import { backupCorruptPrivateFile, readPrivateFile, writePrivateFile } from '../auth/privateFiles';
+import { createServerLogger, type ServerLogger } from '../pinoLoggerService';
 import type { TranscriptService } from '../transcript/transcriptService';
 import { PEER_BRIDGE_LIST_MAX_RESPONSE_BYTES, type PeerBridgeRegistry } from '../../transport/klient/peerBridgeSocket';
 import { readSessionViewTranscriptPage, readSessionViewTranscriptContent } from '../../transport/klient/sessionViewReads';
@@ -122,7 +122,7 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
   private readonly threads: IThreadCommunicationService;
   private readonly sessions: ISessionIndex;
   private readonly mailbox: IThreadMailboxStore;
-  constructor(readonly core: Scope, readonly admission: ConnectionAdmission, readonly connections: RemoteConnectionManager, private readonly transcript: TranscriptService, private readonly peerBridges?: PeerBridgeRegistry) {
+  constructor(readonly core: Scope, readonly admission: ConnectionAdmission, readonly connections: RemoteConnectionManager, private readonly transcript: TranscriptService, private readonly peerBridges?: PeerBridgeRegistry, private readonly logger: Pick<ServerLogger, 'warn'> = createServerLogger({ level: 'warn' })) {
     this.path = join(core.accessor.get(IBootstrapService).homeDir, 'server', 'thread-bridges.json');
     this.threads = core.accessor.get(IThreadCommunicationService);
     this.sessions = core.accessor.get(ISessionIndex);
@@ -138,7 +138,7 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
     if (relevantIds.size === 0) return '';
     return this.connections.list()
       .filter((record) => relevantIds.has(record.id))
-      .sort((a, b) => a.id.localeCompare(b.id))
+      .toSorted((a, b) => a.id.localeCompare(b.id))
       .map((record) => `${record.id}:${record.enabled ? 1 : 0}:${record.state}:${record.label}:${record.summary?.value.platform ?? ''}:${record.summary?.value.borrowable_tool_count ?? ''}`)
       .join('|');
   }
@@ -154,9 +154,40 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
     this.notifyRemoteTools();
   }
   async ready(): Promise<void> {
-    try { this.state = JSON.parse((await readPrivateFile(this.path)).toString('utf8')) as State;
-      if (!Array.isArray(this.state.inbound) || !Array.isArray(this.state.outbox) || !Array.isArray(this.state.outbound) || !Number.isSafeInteger(this.state.nextSeq)) throw new Error('Invalid bridge store');
-    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    let rawText: string | undefined;
+    try {
+      rawText = (await readPrivateFile(this.path)).toString('utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    if (rawText !== undefined) {
+      try {
+        const parsed = JSON.parse(rawText) as Partial<State> | null;
+        if (
+          parsed === null
+          || typeof parsed !== 'object'
+          || Array.isArray(parsed)
+          || !Array.isArray(parsed.inbound)
+          || !Array.isArray(parsed.outbox)
+          || !Array.isArray(parsed.outbound)
+          || !Number.isSafeInteger(parsed.nextSeq)
+        ) {
+          throw new Error('Invalid bridge store');
+        }
+        this.state = parsed as State;
+      } catch (error) {
+        const backupPath = await backupCorruptPrivateFile(this.path, rawText);
+        this.logger.warn({ path: this.path, backup_path: backupPath, err: error }, 'thread bridges store is corrupt; starting with empty bridge state');
+        this.state = { inbound: [], outbound: [], outbox: [], nextSeq: 1 };
+        if (backupPath !== undefined) {
+          try {
+            await writePrivateFile(this.path, JSON.stringify(this.state));
+          } catch (writeError) {
+            this.logger.warn({ path: this.path, err: writeError }, 'failed to reset corrupt thread bridges store during startup');
+          }
+        }
+      }
+    }
     this.remoteToolConnectionSignature = this.computeRemoteToolConnectionSignature();
     spaceThreadCapability(this.threads)[SPACE_THREAD_ROUTER](this);
     try {
@@ -787,7 +818,7 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
         workspace = await workspaceService.get(targetWorkspaceId);
         if (workspace === undefined) throw new AdmissionError(404, 'workspace_not_found');
       } else {
-        const candidates = [...await workspaceService.list()].sort((a, b) => b.lastOpenedAt - a.lastOpenedAt);
+        const candidates = [...await workspaceService.list()].toSorted((a, b) => b.lastOpenedAt - a.lastOpenedAt);
         for (const candidate of candidates) {
           if (await this.threads.isWorkspaceEnabled(candidate.id)) {
             workspace = candidate;
@@ -976,7 +1007,7 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
       if (entry.grant.sourceScope.workspaceId !== '*') score += 1;
       return score;
     };
-    return [...candidates].sort((a, b) => {
+    return [...candidates].toSorted((a, b) => {
       const specDiff = specificity(b) - specificity(a);
       if (specDiff !== 0) return specDiff;
       const opDiff = b.grant.operations.length - a.grant.operations.length;
@@ -1473,7 +1504,7 @@ export class SpaceThreadBridge implements SpaceThreadConnector, RemoteSpaceToolC
     for (;;) {
       const pendingForLink = this.state.outbox
         .filter((record) => record.receipt.bridgeId === id && isPending(record))
-        .sort((a, b) => a.receipt.sourceSeq - b.receipt.sourceSeq);
+        .toSorted((a, b) => a.receipt.sourceSeq - b.receipt.sourceSeq);
       const unaccepted = pendingForLink.filter((record) => record.receipt.delivery === 'pending');
       const confirmations = pendingForLink.filter((record) => record.receipt.delivery === 'accepted');
       for (const entry of unaccepted) {
@@ -1634,8 +1665,8 @@ export async function authorizePeerRequestBridgeRequest(admission: ConnectionAdm
   }
 }
 
-export async function registerSpaceThreadBridge(app: FastifyInstance, core: Scope, admission: ConnectionAdmission, connections: RemoteConnectionManager, transcript: TranscriptService, shutdownSignal?: AbortSignal, peerBridges?: PeerBridgeRegistry): Promise<SpaceThreadBridge> {
-  const bridge = new SpaceThreadBridge(core, admission, connections, transcript, peerBridges); await bridge.ready();
+export async function registerSpaceThreadBridge(app: FastifyInstance, core: Scope, admission: ConnectionAdmission, connections: RemoteConnectionManager, transcript: TranscriptService, shutdownSignal?: AbortSignal, peerBridges?: PeerBridgeRegistry, logger?: Pick<ServerLogger, 'warn'>): Promise<SpaceThreadBridge> {
+  const bridge = new SpaceThreadBridge(core, admission, connections, transcript, peerBridges, logger); await bridge.ready();
   const hook = admission.onDidChange(function reconcileThreadBridge(change) {
     if (change.kind === 'revoked' || change.reason === 'state_changed' || change.reason === undefined) {
       return bridge.onAdmissionChange(change);

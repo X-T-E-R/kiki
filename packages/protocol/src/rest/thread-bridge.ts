@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { bridgeOperationsSchema, connectionIdentitySchema } from './connections';
+import { MAX_CONNECTION_ENDPOINTS, bridgeOperationsSchema, connectionIdentitySchema } from './connections';
 import { contentRefSchema, contentSegmentSchema, transcriptResponseSchema } from '@kiki/transcript';
 
 export const bridgeThreadRefSchema = /* @__PURE__ */ z.object({ hostId: z.string().min(1).max(256), workspaceId: z.string().min(1).max(512), sessionId: z.string().min(1).max(256) }).strict();
@@ -126,8 +126,8 @@ export const PEER_BRIDGE_CAPABILITY_GUI_FORWARD_V1 = 'gui_forward_v1';
 export const peerBridgeAttachPayloadSchema = /* @__PURE__ */ z.object({
   operations: z.array(z.enum(['list', 'read', 'send', 'wait', 'create', 'tools_list', 'tools_call', 'gui_forward'])).min(1).max(8).optional(),
   capabilities: z.array(z.string().min(1).max(64)).max(32).optional(),
-  directEndpoints: z.array(z.string().min(1).max(2048)).max(16).optional(),
-  relayEndpoints: z.array(z.string().min(1).max(2048)).max(16).optional(),
+  directEndpoints: z.array(z.string().min(1).max(2048)).max(MAX_CONNECTION_ENDPOINTS).optional(),
+  relayEndpoints: z.array(z.string().min(1).max(2048)).max(MAX_CONNECTION_ENDPOINTS).optional(),
   bootEpoch: z.string().min(1).max(128).optional(),
 }).strict();
 export type PeerBridgeAttachPayload = z.infer<typeof peerBridgeAttachPayloadSchema>;

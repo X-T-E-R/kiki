@@ -1,8 +1,8 @@
 import { createHash, createHmac, randomUUID, X509Certificate } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer as createHttpsServer } from 'node:https';
-import { createServer as createNetServer, type Server as NetServer, type Socket } from 'node:net';
+import { createConnection, createServer as createNetServer, type Server as NetServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { brotliCompressSync, gzipSync, zstdCompressSync } from 'node:zlib';
@@ -10,8 +10,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import Fastify from 'fastify';
 import {
   CONNECTION_PROTOCOL,
+  MAX_CONNECTION_ENDPOINTS,
   PEER_BRIDGE_CAPABILITY_CHUNKED_V1,
   PEER_BRIDGE_CAPABILITY_GUI_FORWARD_V1,
+  formatPairingUri,
   type ConnectionIdentity,
   type RemoteConnection,
 } from '@kiki/protocol';
@@ -25,6 +27,8 @@ import { RemoteConnectionManager } from '../src/services/connections/manager';
 import {
   DEFAULT_PEER_PORT,
   PeerListeners,
+  directAddresses,
+  directEndpoints,
   pairOutbound,
   resolvePreferredPeerPort,
 } from '../src/services/connections/pairing';
@@ -83,7 +87,7 @@ async function createBlackholeTcp(): Promise<{ port: number; close: () => Promis
 
 afterEach(async () => {
   closePinnedAgents();
-  for (const fn of cleanups.splice(0).reverse()) {
+  for (const fn of cleanups.splice(0).toReversed()) {
     await fn().catch(() => {});
   }
   for (const dir of homes.splice(0)) {
@@ -463,7 +467,7 @@ describe('v42 connection engine and cross-machine stall regressions', () => {
         }
         res.statusCode = 404;
         res.end();
-      })().catch((err) => res.destroy(err));
+      })().catch((error) => res.destroy(error));
     });
     peer.listen(0, '127.0.0.1');
     await once(peer, 'listening');
@@ -703,5 +707,438 @@ describe('v42 connection engine and cross-machine stall regressions', () => {
     expect(ids).toContain(sshRecord.id);
     expect(ids).not.toContain(peerDup.id);
     expect(manager.get(direct.id).reversePeerGrantId).toBe('gid-rev');
+  });
+
+  it('evicts stale same-host ephemeral ports, collapses pinned http/https duplicates, and caps endpoints while preserving record.endpoint', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'kiki-conn-ep-merge-'));
+    homes.push(home);
+    const manager = new RemoteConnectionManager(home, makeIdentity('local-ep-merge'));
+    cleanups.push(() => manager.close());
+
+    const fp = 'c'.repeat(64);
+    const primaryEndpoint = 'https://10.66.60.11:58612';
+    const saved = await manager.storePeer(
+      {
+        id: makeUuid(201),
+        label: 'Mac Studio',
+        endpoint: primaryEndpoint,
+        endpoints: [
+          'http://10.66.60.11:61241',
+          'http://10.66.60.11:56585',
+          'http://10.66.60.11:54658',
+          primaryEndpoint,
+          'http://100.69.108.120:58612',
+          'http://100.69.108.120:19918',
+          'https://100.69.108.120:19918',
+          'https://10.197.12.12:19918',
+        ],
+        relayEndpoints: [
+          `wss://relay-a.example.test/v1/stream?target=${fp}&rt=g.oldtoken`,
+          `wss://relay-b.example.test/v1/stream?target=${fp}&rt=g.keepb`,
+        ],
+        pinnedFingerprint: fp,
+        target: makeIdentity('mac-ep-merge'),
+        credentialRef: makeUuid(201),
+        purposes: ['gui'],
+        enabled: true,
+        backgroundSummary: false,
+        state: 'online',
+        activeLeases: 0,
+      },
+      { ownerToken: 'tok-ep-1', grant: 'tok-ep-1', grantId: makeUuid(202), revision: 1 },
+    );
+
+    const changed = manager.mergeAdvertisedEndpoints(saved.id, {
+      directEndpoints: [
+        'http://10.66.60.11:19918',
+        'http://100.69.108.120:19918',
+      ],
+      relayEndpoints: [
+        `wss://relay-a.example.test/v1/stream?target=${fp}&rt=g.newtoken`,
+      ],
+    });
+    expect(changed).toBe(true);
+    const afterSameHost = manager.get(saved.id);
+    expect(afterSameHost.endpoints).toEqual([
+      'https://10.66.60.11:19918',
+      'https://100.69.108.120:19918',
+      primaryEndpoint,
+      'https://10.197.12.12:19918',
+    ]);
+    expect(afterSameHost.relayEndpoints).toEqual([
+      `wss://relay-a.example.test/v1/stream?target=${fp}&rt=g.newtoken`,
+      `wss://relay-b.example.test/v1/stream?target=${fp}&rt=g.keepb`,
+    ]);
+
+    const manyDirect = Array.from({ length: MAX_CONNECTION_ENDPOINTS + 10 }, (_, idx) => `http://10.200.${Math.floor(idx / 200)}.${(idx % 200) + 1}:19918`);
+    const manyRelays = Array.from({ length: MAX_CONNECTION_ENDPOINTS + 10 }, (_, idx) => `wss://relay-${idx}.example.test/v1/stream?target=${fp}&rt=g.tok${idx}`);
+    manager.mergeAdvertisedEndpoints(saved.id, {
+      directEndpoints: manyDirect,
+      relayEndpoints: manyRelays,
+    });
+    const afterCap = manager.get(saved.id);
+    expect(afterCap.endpoints).toHaveLength(MAX_CONNECTION_ENDPOINTS);
+    expect(afterCap.endpoints).toContain(primaryEndpoint);
+    expect(afterCap.relayEndpoints).toHaveLength(MAX_CONNECTION_ENDPOINTS);
+    expect(afterCap.relayEndpoints?.[0]).toBe(manyRelays[0]);
+  });
+
+  it('bounds endpoints and relayEndpoints in ensurePeerBridgeTarget, reconcileDuplicates, and pairOutbound while preserving primary endpoint', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'kiki-conn-writers-cap-'));
+    homes.push(home);
+    const manager = new RemoteConnectionManager(home, makeIdentity('local-writers-cap'));
+    cleanups.push(() => manager.close());
+
+    const fp = 'd'.repeat(64);
+    const targetA = makeIdentity('writer-target-a');
+    const primaryA = 'https://192.168.50.1:19918';
+    const fullEndpoints = [
+      primaryA,
+      ...Array.from({ length: MAX_CONNECTION_ENDPOINTS - 1 }, (_, idx) => `https://192.168.50.${idx + 2}:19918`),
+    ];
+    const guiA = await manager.storePeer(
+      {
+        id: makeUuid(210),
+        label: 'Target A',
+        endpoint: primaryA,
+        endpoints: fullEndpoints,
+        pinnedFingerprint: fp,
+        target: targetA,
+        credentialRef: makeUuid(210),
+        purposes: ['gui'],
+        enabled: true,
+        backgroundSummary: false,
+        state: 'online',
+        activeLeases: 0,
+      },
+      { ownerToken: 'tok-a', grant: 'tok-a', grantId: makeUuid(211), revision: 1 },
+    );
+
+    const updatedBridge = await manager.ensurePeerBridgeTarget({
+      grantId: makeUuid(212),
+      label: 'Target A',
+      target: targetA,
+      endpoint: 'http://10.77.0.99:19918',
+    });
+    expect(updatedBridge.endpoints).toHaveLength(MAX_CONNECTION_ENDPOINTS);
+    expect(updatedBridge.endpoints?.[0]).toBe('https://10.77.0.99:19918');
+    expect(updatedBridge.endpoints).toContain(primaryA);
+
+    const internal = (manager as unknown as { records: RemoteConnection[] }).records;
+    internal.push({
+      id: makeUuid(213),
+      label: 'Target A dup',
+      endpoint: 'https://10.88.0.1:19918',
+      endpoints: Array.from({ length: 20 }, (_, idx) => `https://10.88.1.${idx + 1}:19918`),
+      relayEndpoints: Array.from({ length: MAX_CONNECTION_ENDPOINTS + 8 }, (_, idx) => `wss://dup-relay-${idx}.example.test/v1/stream?target=${fp}&rt=g.${idx}`),
+      target: targetA,
+      credentialRef: makeUuid(213),
+      purposes: ['bridge'],
+      enabled: true,
+      backgroundSummary: false,
+      state: 'offline',
+      activeLeases: 0,
+    });
+    await manager.reconcileDuplicates();
+    const survivor = manager.get(guiA.id);
+    expect(survivor.endpoints).toHaveLength(MAX_CONNECTION_ENDPOINTS);
+    expect(survivor.endpoints).toContain(primaryA);
+    expect(survivor.relayEndpoints).toHaveLength(MAX_CONNECTION_ENDPOINTS);
+
+    const tls = await loadPeerTlsIdentity(home);
+    const peerFp = spkiFingerprint(new X509Certificate(tls.cert).publicKey);
+    const targetB = makeIdentity('writer-target-b');
+    const admission = new ConnectionAdmission(join(home, 'target-b'), targetB);
+    cleanups.push(() => admission.close());
+
+    const server = createHttpsServer({ key: tls.key, cert: tls.cert }, (req, res) => {
+      void (async () => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(chunk as Buffer);
+        if (req.url === '/api/remote-connections/pair/claim') {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { code: string; source: ConnectionIdentity; sourceLabel?: string; requestBridge?: boolean };
+          const claimed = await admission.claimPair(parsed.code, parsed.source, parsed.sourceLabel ?? 'Source', parsed.requestBridge);
+          res.setHeader('content-type', 'application/json');
+          res.end(JSON.stringify({
+            code: 0,
+            data: {
+              target: claimed.target,
+              targetLabel: 'Target B',
+              grantId: claimed.grantId,
+              revision: claimed.revision,
+              peerToken: claimed.peerToken,
+              relayEndpoints: Array.from({ length: MAX_CONNECTION_ENDPOINTS }, (_, idx) => `wss://claimed-relay-${idx}.example.test/v1/stream?target=${peerFp}&rt=g.${idx}`),
+            },
+          }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end();
+      })().catch((error) => res.destroy(error));
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const port = (server.address() as { port: number }).port;
+    cleanups.push(async () => {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+
+    const liveEp = `https://127.0.0.1:${port}`;
+    const code = (await admission.createPairCode({ allowBridge: false })).code;
+    const uri = formatPairingUri({
+      endpoint: liveEp,
+      endpoints: [liveEp, ...Array.from({ length: 20 }, (_, idx) => `https://10.90.0.${idx + 1}:19918`)],
+      relayEndpoints: Array.from({ length: 20 }, (_, idx) => `wss://uri-relay-${idx}.example.test/v1/stream?target=${peerFp}&rt=p.${idx}`),
+      code,
+      fingerprint: peerFp,
+    });
+    const paired = await pairOutbound(
+      manager,
+      {
+        endpoint: uri,
+        endpoints: Array.from({ length: 20 }, (_, idx) => `https://10.91.0.${idx + 1}:19918`),
+        relayEndpoints: Array.from({ length: 20 }, (_, idx) => `wss://extra-relay-${idx}.example.test/v1/stream?target=${peerFp}&rt=p.${idx}`),
+        requestBridge: false,
+        backgroundSummary: false,
+      },
+      undefined,
+    );
+    expect(paired.endpoints).toHaveLength(MAX_CONNECTION_ENDPOINTS);
+    expect(paired.endpoints).toContain(liveEp);
+    expect(paired.relayEndpoints).toHaveLength(MAX_CONNECTION_ENDPOINTS);
+  });
+
+  it('caps directEndpoints() to MAX_CONNECTION_ENDPOINTS and opportunistically reclaims preferred PeerListeners port without dropping active sockets', async () => {
+    const manyNics: ReturnType<typeof import('node:os').networkInterfaces> = {};
+    for (let i = 1; i <= MAX_CONNECTION_ENDPOINTS + 12; i += 1) {
+      manyNics[`eth${i}`] = [{
+        address: `192.168.99.${i}`,
+        netmask: '255.255.255.0',
+        family: 'IPv4',
+        mac: '00:00:00:00:00:01',
+        internal: false,
+        cidr: `192.168.99.${i}/24`,
+      }];
+    }
+    const advertised = directEndpoints({ host: '0.0.0.0', port: 19918 }, ['https://extra.example.test'], manyNics);
+    expect(advertised).toHaveLength(MAX_CONNECTION_ENDPOINTS);
+    expect(advertised[0]).toBe('http://192.168.99.1:19918');
+
+    const firstHost = directAddresses()[0];
+    if (firstHost !== undefined) {
+      const home = await mkdtemp(join(tmpdir(), 'kiki-peer-reclaim-'));
+      homes.push(home);
+      const tls = await loadPeerTlsIdentity(home);
+      const blocker = createNetServer();
+      blocker.listen(0, firstHost);
+      await once(blocker, 'listening');
+      const preferredPort = (blocker.address() as { port: number }).port;
+      let blockerClosed = false;
+      const closeBlocker = async () => {
+        if (blockerClosed) return;
+        blockerClosed = true;
+        await new Promise<void>((resolve) => blocker.close(() => resolve()));
+      };
+      cleanups.push(closeBlocker);
+
+      const app = Fastify({ logger: false });
+      await app.ready();
+      cleanups.push(() => app.close());
+
+      const listeners = new PeerListeners(app, preferredPort, new WeakSet(), true, tls);
+      cleanups.push(() => listeners.close());
+
+      const initialUrls = await listeners.ensure();
+      const fallbackUrl = initialUrls.find((url) => new URL(url).hostname === firstHost);
+      expect(fallbackUrl).toBeDefined();
+      const fallbackPort = Number(new URL(fallbackUrl!).port);
+      expect(fallbackPort).not.toBe(preferredPort);
+
+      const activeClient = createConnection({ host: firstHost, port: fallbackPort });
+      await once(activeClient, 'connect');
+      cleanups.push(async () => { activeClient.destroy(); });
+
+      await closeBlocker();
+      const reclaimedUrls = await listeners.ensure();
+      const reclaimedUrl = reclaimedUrls.find((url) => new URL(url).hostname === firstHost);
+      expect(reclaimedUrl).toBe(`http://${firstHost}:${preferredPort}`);
+      expect(activeClient.destroyed).toBe(false);
+    }
+  });
+
+  it('sanitizes oversized legacy outbound-connections.json, isolates corrupt entries with backup, and boots without crashing', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'kiki-conn-resilient-'));
+    homes.push(home);
+    const serverDir = join(home, 'server');
+    await mkdir(serverDir, { recursive: true });
+    const outboundPath = join(serverDir, 'outbound-connections.json');
+
+    const fp = 'e'.repeat(64);
+    const primaryEp = 'https://100.69.108.120:19918';
+    const legacyEndpoints = [
+      ...Array.from({ length: MAX_CONNECTION_ENDPOINTS + 5 }, (_, idx) => `http://10.66.${Math.floor(idx / 200)}.${(idx % 200) + 1}:${50000 + idx}`),
+      'http://100.69.108.120:19918',
+      primaryEp,
+    ];
+    const legacyRelays = Array.from({ length: MAX_CONNECTION_ENDPOINTS + 6 }, (_, idx) => `wss://legacy-relay-${idx}.example.test/v1/stream?target=${fp}&rt=g.${idx}`);
+    const oversizedSummaryDirect = Array.from({ length: MAX_CONNECTION_ENDPOINTS + 6 }, (_, idx) => `http://10.70.0.${idx + 1}:19918`);
+    const oversizedSummaryRelay = Array.from({ length: MAX_CONNECTION_ENDPOINTS + 6 }, (_, idx) => `wss://sum-relay-${idx}.example.test/v1/stream?target=${fp}&rt=g.${idx}`);
+
+    const oversizedEntry = {
+      id: makeUuid(301),
+      label: 'Legacy Peer',
+      endpoint: primaryEp,
+      endpoints: legacyEndpoints,
+      relayEndpoints: legacyRelays,
+      pinnedFingerprint: fp,
+      target: makeIdentity('legacy-peer'),
+      credentialRef: makeUuid(301),
+      purposes: ['gui'],
+      enabled: true,
+      backgroundSummary: true,
+      state: 'online',
+      activeLeases: 2,
+      summary: {
+        value: {
+          online: true,
+          busy_sessions: 0,
+          needs_you_sessions: 0,
+          revision: 'r1',
+          as_of: Date.now(),
+          directEndpoints: oversizedSummaryDirect,
+          relayEndpoints: oversizedSummaryRelay,
+        },
+        lastSeen: Date.now(),
+        stale: false,
+      },
+    };
+    const healthyEntry = {
+      id: makeUuid(302),
+      label: 'Healthy Peer',
+      endpoint: 'https://192.168.1.88:19918',
+      target: makeIdentity('healthy-peer'),
+      credentialRef: makeUuid(302),
+      purposes: ['gui'],
+      enabled: true,
+      backgroundSummary: false,
+      state: 'offline',
+      activeLeases: 0,
+    };
+    const corruptEntry = {
+      id: 'not-a-valid-uuid',
+      label: 'Corrupt Entry',
+      endpoint: ':::bad',
+    };
+
+    const originalRaw = JSON.stringify([oversizedEntry, healthyEntry, corruptEntry]);
+    await writeFile(outboundPath, originalRaw, { mode: 0o600 });
+
+    const warnings: Array<{ obj: Record<string, unknown>; msg: string }> = [];
+    const manager = new RemoteConnectionManager(home, makeIdentity('local-resilient'), undefined, undefined, {
+      warn: (obj, msg) => warnings.push({ obj, msg }),
+    });
+    cleanups.push(() => manager.close());
+
+    await manager.ready();
+    const loaded = manager.list();
+    expect(loaded).toHaveLength(2);
+    const healed = manager.get(makeUuid(301));
+    expect(healed.endpoints).toHaveLength(MAX_CONNECTION_ENDPOINTS);
+    expect(healed.endpoints).toContain(primaryEp);
+    expect(healed.endpoints?.filter((ep) => ep.includes('100.69.108.120:19918'))).toEqual([primaryEp]);
+    expect(healed.relayEndpoints).toHaveLength(MAX_CONNECTION_ENDPOINTS);
+    expect(healed.summary?.value.directEndpoints).toHaveLength(MAX_CONNECTION_ENDPOINTS);
+    expect(healed.summary?.value.relayEndpoints).toHaveLength(MAX_CONNECTION_ENDPOINTS);
+    expect(healed.summary?.stale).toBe(true);
+    expect(healed.state).toBe('offline');
+    expect(manager.get(makeUuid(302)).label).toBe('Healthy Peer');
+
+    expect(warnings.some((w) => w.msg.includes('sanitized oversized outbound connection'))).toBe(true);
+    expect(warnings.some((w) => w.msg.includes('skipping corrupt outbound connection'))).toBe(true);
+
+    const files = await readdir(serverDir);
+    const backups = files.filter((f) => f.startsWith('outbound-connections.json.corrupt.') && f.endsWith('.bak'));
+    expect(backups).toHaveLength(1);
+    expect(await readFile(join(serverDir, backups[0]!), 'utf8')).toBe(originalRaw);
+
+    const warningsReload: Array<{ obj: Record<string, unknown>; msg: string }> = [];
+    const reloaded = new RemoteConnectionManager(home, makeIdentity('local-resilient'), undefined, undefined, {
+      warn: (obj, msg) => warningsReload.push({ obj, msg }),
+    });
+    cleanups.push(() => reloaded.close());
+    await reloaded.ready();
+    expect(reloaded.list()).toHaveLength(2);
+    expect(warningsReload).toHaveLength(0);
+
+    await writeFile(outboundPath, '{"not":"an-array"}', { mode: 0o600 });
+    const nonArrayWarnings: Array<{ obj: Record<string, unknown>; msg: string }> = [];
+    const nonArrayManager = new RemoteConnectionManager(home, makeIdentity('local-resilient'), undefined, undefined, {
+      warn: (obj, msg) => nonArrayWarnings.push({ obj, msg }),
+    });
+    cleanups.push(() => nonArrayManager.close());
+    await nonArrayManager.ready();
+    expect(nonArrayManager.list()).toEqual([]);
+    expect(nonArrayWarnings.some((w) => w.msg.includes('root is not an array'))).toBe(true);
+
+    await writeFile(outboundPath, '{broken json', { mode: 0o600 });
+    const badJsonWarnings: Array<{ obj: Record<string, unknown>; msg: string }> = [];
+    const badJsonManager = new RemoteConnectionManager(home, makeIdentity('local-resilient'), undefined, undefined, {
+      warn: (obj, msg) => badJsonWarnings.push({ obj, msg }),
+    });
+    cleanups.push(() => badJsonManager.close());
+    await badJsonManager.ready();
+    expect(badJsonManager.list()).toEqual([]);
+    expect(badJsonWarnings.some((w) => w.msg.includes('invalid JSON'))).toBe(true);
+  });
+
+  it('isolates corrupt inbound-connections.json and thread-bridges.json during full server startup without crashing', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'kiki-startup-resilient-'));
+    homes.push(home);
+    const serverDir = join(home, 'server');
+    await mkdir(serverDir, { recursive: true });
+
+    const validGrantId = makeUuid(401);
+    const inboundRaw = JSON.stringify({
+      enabled: true,
+      grants: [
+        {
+          id: validGrantId,
+          source: makeIdentity('valid-inbound-peer'),
+          target: makeIdentity('local-startup'),
+          purpose: 'gui',
+          revision: 1,
+          status: 'approved',
+          label: 'Valid Peer',
+          createdAt: Date.now(),
+          digest: 'a'.repeat(64),
+        },
+        {
+          id: 'bad-grant-id',
+          digest: 'short',
+        },
+      ],
+      pairingCodes: [{ bad: true }],
+    });
+    await writeFile(join(serverDir, 'inbound-connections.json'), inboundRaw, { mode: 0o600 });
+    await writeFile(join(serverDir, 'thread-bridges.json'), '{corrupt bridge json', { mode: 0o600 });
+    await writeFile(join(serverDir, 'outbound-connections.json'), '[{"id":"corrupt-only"}]', { mode: 0o600 });
+
+    const server = await startServer({
+      homeDir: home,
+      port: 0,
+      host: '127.0.0.1',
+      logLevel: 'silent',
+      hostIdentity: TEST_HOST_IDENTITY,
+      env: { ...process.env, KIKI_PEER_PORT: '0' },
+    });
+    cleanups.push(() => server.close());
+
+    expect(server.admission.status().grants.map((g) => g.id)).toEqual([validGrantId]);
+    expect(server.remoteConnections.list()).toEqual([]);
+    const files = await readdir(serverDir);
+    expect(files.some((f) => f.startsWith('inbound-connections.json.corrupt.') && f.endsWith('.bak'))).toBe(true);
+    expect(files.some((f) => f.startsWith('thread-bridges.json.corrupt.') && f.endsWith('.bak'))).toBe(true);
+    expect(files.some((f) => f.startsWith('outbound-connections.json.corrupt.') && f.endsWith('.bak'))).toBe(true);
   });
 });

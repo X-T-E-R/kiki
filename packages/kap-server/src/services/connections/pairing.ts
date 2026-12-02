@@ -7,16 +7,17 @@ import { isLegacyTlsError, peerFetch } from './peerTls';
 import { hostname, networkInterfaces } from 'node:os';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { bridgeGrantSchema, connectionIdentitySchema, extractRelayTargetFingerprint, isDirectConnectionHost, meshCapabilitySchema, normalizePairingCode, normalizeRelayEndpoint, parsePairingUri, peerTrustTierSchema, type BridgeGrant, type BridgeOperation, type ConnectionIdentity, type ConnectionPairRequest, type RemoteConnection, type SpacePlatform } from '@kiki/protocol';
+import { MAX_CONNECTION_ENDPOINTS, bridgeGrantSchema, connectionIdentitySchema, extractRelayTargetFingerprint, isDirectConnectionHost, meshCapabilitySchema, normalizePairingCode, normalizeRelayEndpoint, parsePairingUri, peerTrustTierSchema, type BridgeGrant, type BridgeOperation, type ConnectionIdentity, type ConnectionPairRequest, type RemoteConnection, type SpacePlatform } from '@kiki/protocol';
 import { readBoundedJsonBody } from '@kiki/klient/transports/http/bounded-body';
 import { AdmissionError } from './admission';
+import { mergeDirectEndpoints, mergeRelayEndpoints } from './endpoints';
 import { PairingBridgeRetirementError, validateEndpoint, type RemoteConnectionManager } from './manager';
 import { parseCcpEndpoint, type CcpPairingPrepared } from '../ccpTunnel/connector';
 
 const claimedSchema = z.object({
   target: connectionIdentitySchema, targetLabel: z.string().max(128), grantId: z.string().uuid(), revision: z.number().int().positive(),
   peerToken: z.string().min(32).max(128), revokedBridgeIds: z.array(z.string().uuid()).max(1000).optional(), bridge: z.array(z.object({ grant: bridgeGrantSchema, credential: z.string().min(32).max(128) }).strict()).optional(),
-  relayEndpoints: z.array(z.string().min(1).max(2048)).max(16).optional(),
+  relayEndpoints: z.array(z.string().min(1).max(2048)).max(MAX_CONNECTION_ENDPOINTS).optional(),
   trustTier: peerTrustTierSchema.optional(),
   meshCapabilities: z.array(meshCapabilitySchema).optional(),
   x25519Recipient: z.string().regex(/^age1[a-z0-9]+$/).optional(),
@@ -58,7 +59,7 @@ export class PairingRateLimit {
   }
 }
 export function machineLabel(): string {
-  const name = hostname().replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, 128);
+  const name = hostname().replaceAll(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, 128);
   return name === '' ? 'Kiki' : name;
 }
 export function currentSpacePlatform(): SpacePlatform {
@@ -139,7 +140,7 @@ function rankedDirectAddresses(interfaces = networkInterfaces()): readonly { add
     }
   }
   return [...candidates.entries()]
-    .sort((left, right) => left[1].rank - right[1].rank || left[1].order - right[1].order)
+    .toSorted((left, right) => left[1].rank - right[1].rank || left[1].order - right[1].order)
     .map(([address, meta]) => ({ address, rank: meta.rank }));
 }
 export function directAddresses(interfaces = networkInterfaces()): string[] {
@@ -179,8 +180,9 @@ export function directEndpoints(bound: { host: string; port: number } | number, 
   }
   for (const extra of extras) add(extra, rankForUrl(extra));
   return [...urls.entries()]
-    .sort((left, right) => left[1].rank - right[1].rank || left[1].order - right[1].order)
-    .map(([url]) => url);
+    .toSorted((left, right) => left[1].rank - right[1].rank || left[1].order - right[1].order)
+    .map(([url]) => url)
+    .slice(0, MAX_CONNECTION_ENDPOINTS);
 }
 export const DEFAULT_PEER_PORT = 19918;
 
@@ -200,7 +202,8 @@ export function resolvePreferredPeerPort(
 }
 
 export class PeerListeners {
-  private readonly servers = new Map<string, { url: string; rank: number; order: number; close: () => Promise<void> }>();
+  private readonly servers = new Map<string, { url: string; port: number; rank: number; order: number; activeSockets: () => number; stopAccepting: (onDrained?: () => void) => void; close: () => Promise<void> }>();
+  private readonly retiredServers = new Set<{ close: () => Promise<void> }>();
   private loopbackServer?: { url: string; close: () => Promise<void> };
   private flight: Promise<void> = Promise.resolve();
   private closed = false;
@@ -221,13 +224,31 @@ export class PeerListeners {
         }
       }
       if (this.disableLanListeners) return;
-      const ranked = rankedDirectAddresses();
+      const ranked = rankedDirectAddresses().slice(0, MAX_CONNECTION_ENDPOINTS);
       const hosts = new Set(ranked.map(({ address }) => address));
       for (const [host, listener] of this.servers) if (!hosts.has(host)) { this.servers.delete(host); await listener.close(); }
       for (const [order, { address: host, rank }] of ranked.entries()) {
         if (this.closed) continue;
         const existing = this.servers.get(host);
-        if (existing !== undefined) { existing.rank = rank; existing.order = order; continue; }
+        if (existing !== undefined) {
+          existing.rank = rank;
+          existing.order = order;
+          if (this.port > 0 && existing.port !== this.port) {
+            const preferred = await this.listen(host, this.port).catch(() => undefined);
+            if (preferred !== undefined) {
+              if (this.closed) { await preferred.close().catch(() => undefined); continue; }
+              this.servers.set(host, { ...preferred, rank, order });
+              if (existing.activeSockets() === 0) {
+                await existing.close().catch(() => undefined);
+              } else {
+                const retired = { close: existing.close };
+                this.retiredServers.add(retired);
+                existing.stopAccepting(() => { this.retiredServers.delete(retired); });
+              }
+            }
+          }
+          continue;
+        }
         const bound = await this.listen(host, this.port).catch(() => this.listen(host, 0).catch(() => undefined));
         if (bound === undefined) continue;
         if (this.closed) { await bound.close().catch(() => undefined); continue; }
@@ -237,20 +258,21 @@ export class PeerListeners {
     this.flight = run.catch(() => undefined);
     return run.then(() => this.urls());
   }
-  urls(): string[] { return [...this.servers.values()].sort((left, right) => left.rank - right.rank || left.order - right.order).map((entry) => entry.url); }
+  urls(): string[] { return [...this.servers.values()].toSorted((left, right) => left.rank - right.rank || left.order - right.order).map((entry) => entry.url); }
   loopbackUrl(): string | undefined { return this.loopbackServer?.url; }
   async close(): Promise<void> {
     this.closed = true;
     clearInterval(this.refreshTimer);
     await this.flight;
-    const active = [...this.servers.values()];
+    const active: Array<{ close: () => Promise<void> }> = [...this.servers.values(), ...this.retiredServers];
     this.servers.clear();
+    this.retiredServers.clear();
     const loopback = this.loopbackServer;
     this.loopbackServer = undefined;
-    if (loopback !== undefined) active.push({ ...loopback, rank: 0, order: 0 });
+    if (loopback !== undefined) active.push(loopback);
     await Promise.allSettled(active.map((entry) => entry.close()));
   }
-  private async listen(host: string, port: number, tlsOnly = false): Promise<{ url: string; close: () => Promise<void> }> {
+  private async listen(host: string, port: number, tlsOnly = false): Promise<{ url: string; port: number; activeSockets: () => number; stopAccepting: (onDrained?: () => void) => void; close: () => Promise<void> }> {
     const headerTimers = new WeakMap<Socket, ReturnType<typeof setTimeout>>();
     const clearHeaders = (socket: Socket): void => { clearTimeout(headerTimers.get(socket)); headerTimers.delete(socket); };
     const http = createServer((req, res) => { clearHeaders(req.socket); this.peerRequests.add(req); this.app.server.emit('request', req, res); });
@@ -289,12 +311,36 @@ export class PeerListeners {
     await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(port, host, () => { server.off('error', reject); resolve(); }); });
     const bound = server.address();
     if (bound === null || typeof bound === 'string') { server.close(); throw new Error('Peer listener has no address'); }
+    let closedEventFired = false;
+    const serverClosed = new Promise<void>((resolve) => {
+      server.once('close', () => {
+        closedEventFired = true;
+        resolve();
+      });
+    });
     return {
       url: `http://${host.includes(':') ? `[${host}]` : host}:${bound.port}`,
+      port: bound.port,
+      activeSockets: () => sockets.size,
+      stopAccepting: (onDrained?: () => void) => {
+        if (closedEventFired) {
+          onDrained?.();
+          return;
+        }
+        if (server.listening) {
+          server.close();
+        }
+        if (onDrained !== undefined) {
+          void serverClosed.then(onDrained);
+        }
+      },
       close: async () => {
-        const closed = new Promise<void>((resolve, reject) => server.close((error) => error === undefined ? resolve() : reject(error)));
+        if (closedEventFired) return;
+        if (server.listening) {
+          server.close();
+        }
         for (const socket of sockets) socket.destroy();
-        await closed;
+        await serverClosed;
       },
     };
   }
@@ -331,29 +377,31 @@ export async function pairOutbound(manager: RemoteConnectionManager, input: Conn
     const parsedUri = ccpSpec !== undefined ? undefined : parsePairingUri(rawEndpoint);
     const primaryTarget = parsedUri?.endpoint ?? rawEndpoint;
     const rawAsRelay = ccpSpec === undefined ? normalizeRelayEndpoint(primaryTarget) : undefined;
-    const relayCandidates: string[] = [];
+    const rawRelayCandidates: string[] = [];
     const pushRelay = (candidate: string | undefined) => {
       if (candidate === undefined) return;
       const normalized = normalizeRelayEndpoint(candidate);
-      if (normalized !== undefined && !relayCandidates.includes(normalized)) {
-        relayCandidates.push(normalized);
+      if (normalized !== undefined && !rawRelayCandidates.includes(normalized)) {
+        rawRelayCandidates.push(normalized);
       }
     };
     pushRelay(rawAsRelay);
     for (const item of parsedUri?.relayEndpoints ?? []) pushRelay(item);
     for (const item of input.relayEndpoints ?? []) pushRelay(item);
+    const relayCandidates = mergeRelayEndpoints({ fresh: rawRelayCandidates });
 
-    const directNormalized: string[] = [];
+    const rawDirectNormalized: string[] = [];
     const pushDirect = (candidate: string | undefined) => {
       if (candidate === undefined || normalizeRelayEndpoint(candidate) !== undefined) return;
       const normalized = normalizeEndpoint(candidate);
-      if (!directNormalized.includes(normalized)) directNormalized.push(normalized);
+      if (!rawDirectNormalized.includes(normalized)) rawDirectNormalized.push(normalized);
     };
     if (rawAsRelay === undefined) {
       pushDirect(primaryTarget);
     }
     for (const item of parsedUri?.endpoints ?? []) pushDirect(item);
     for (const item of input.endpoints ?? []) pushDirect(item);
+    const directNormalized = mergeDirectEndpoints({ fresh: rawDirectNormalized });
 
     const toSecureOrigin = (rawUrl: string): string => {
       const u = new URL(rawUrl);
@@ -451,13 +499,22 @@ export async function pairOutbound(manager: RemoteConnectionManager, input: Conn
     const durableRelays = (claimed.relayEndpoints ?? [])
       .map((item) => normalizeRelayEndpoint(item))
       .filter((item): item is string => item !== undefined);
-    const persistedRelayEndpoints = durableRelays.length > 0 ? durableRelays : relayCandidates;
+    const persistedRelayEndpoints = mergeRelayEndpoints({
+      fresh: durableRelays.length > 0 ? durableRelays : relayCandidates,
+    });
+    const persistedDirectSource = endpoint.startsWith('http:') ? directNormalized : secureDirectCandidates;
     const persistedDirectEndpoints =
       ccpPrepared !== undefined
         ? undefined
-        : secureDirectCandidates.length > 1 || (directNormalized.length === 0 && persistedRelayEndpoints.length > 0)
-          ? secureDirectCandidates
-          : undefined;
+        : directNormalized.length === 0 && persistedRelayEndpoints.length > 0
+          ? []
+          : persistedDirectSource.length > 1
+            ? mergeDirectEndpoints({
+                fresh: persistedDirectSource,
+                primary: endpoint,
+                pinnedFingerprint,
+              })
+            : undefined;
     const bridges = claimed.bridge ?? [];
     if (!includeGui && bridges.length === 0) {
       const credential = { ownerToken: claimed.peerToken, grant: claimed.peerToken, grantId: claimed.grantId, revision: claimed.revision };

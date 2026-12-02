@@ -26,6 +26,7 @@ import { ConnectionSecretStore } from './secrets';
 import { join } from 'node:path';
 import {
   CONNECTION_OPERATIONS,
+  MAX_CONNECTION_ENDPOINTS,
   PEER_BRIDGE_CAPABILITY_GUI_FORWARD_V1,
   bridgeGrantSchema,
   connectionHandshakeSchema,
@@ -37,6 +38,7 @@ import {
   p2pSignalResponseSchema,
   remoteConnectionSchema,
   spaceSummarySchema,
+  upgradeEndpointForTlsPin,
   type ActiveTransport,
   type BridgeOperation,
   type ConnectionAddInput,
@@ -50,9 +52,15 @@ import {
   type SshRemoteProfile,
 } from '@kiki/protocol';
 import { readBoundedJsonBody } from '@kiki/klient/transports/http/bounded-body';
-import { readPrivateFile, writePrivateFile } from '../auth/privateFiles';
+import { backupCorruptPrivateFile, readPrivateFile, writePrivateFile } from '../auth/privateFiles';
 import { AdmissionError, sameIdentity } from './admission';
 import { isPeerProcedureAllowed } from './audience';
+import {
+  isSyntheticRelayEndpoint,
+  mergeDirectEndpoints,
+  mergeRelayEndpoints,
+  sanitizeRawConnectionEntry,
+} from './endpoints';
 import type { CcpTunnelConnector, CcpTunnelProcess } from '../ccpTunnel/connector';
 import type { PeerBridgeAdvertisement, PeerBridgeRegistry } from '../../transport/klient/peerBridgeSocket';
 import { parseKlientBatchEnvelope, parseKlientCallRequest, resolveKlientBatchMax } from '@kiki/klient/host';
@@ -278,7 +286,7 @@ export class PairingBridgeRetirementError extends AdmissionError {
   constructor() { super(500, 'connection_stored_bridge_retirement_failed'); }
 }
 const peerBundleSchema = z.object({ grant: bridgeGrantSchema, credential: z.string().min(32).max(128) }).strict();
-const peerGrantResultSchema = z.object({ peerToken: z.string().min(32).max(128), grantId: z.string().uuid(), revision: z.number().int().positive(), target: connectionIdentitySchema, targetLabel: z.string().max(128).optional(), relayEndpoints: z.array(z.string().min(1).max(2048)).max(16).optional(), bridge: z.array(peerBundleSchema).optional() }).strict();
+const peerGrantResultSchema = z.object({ peerToken: z.string().min(32).max(128), grantId: z.string().uuid(), revision: z.number().int().positive(), target: connectionIdentitySchema, targetLabel: z.string().max(128).optional(), relayEndpoints: z.array(z.string().min(1).max(2048)).max(MAX_CONNECTION_ENDPOINTS).optional(), bridge: z.array(peerBundleSchema).optional() }).strict();
 export interface SshPairBridge { sourceWorkspaces: readonly string[]; bridgeOperations?: readonly BridgeOperation[]; borrowTools?: boolean; install(connectionId: string, bundle: { grant: { id: string }; credential: string }, connectionGrantId?: string, borrowTools?: boolean): Promise<void> }
 export type ConnectionTransport = Pick<RemoteConnection, 'id' | 'endpoint' | 'target' | 'pinnedFingerprint'>;
 export interface ConnectionSshConnector {
@@ -554,7 +562,7 @@ export class RemoteConnectionManager {
     const history = this.rttHistory.get(id) ?? [];
     let baseline: number | undefined;
     if (history.length >= 3) {
-      const sorted = [...history].sort((a, b) => a - b);
+      const sorted = [...history].toSorted((a, b) => a - b);
       baseline = sorted[Math.floor(sorted.length / 2)];
     }
     history.push(rttMs);
@@ -646,7 +654,7 @@ export class RemoteConnectionManager {
     const healthyQueue = due.filter((r) => isHealthyState(r.state));
     const recoveryQueue = due
       .filter((r) => !isHealthyState(r.state))
-      .sort((a, b) => (a.state === 'reconnecting' ? 0 : 1) - (b.state === 'reconnecting' ? 0 : 1));
+      .toSorted((a, b) => (a.state === 'reconnecting' ? 0 : 1) - (b.state === 'reconnecting' ? 0 : 1));
 
     const pollOne = async (record: RemoteConnection): Promise<void> => {
       if (this.stopped || !this.records.includes(record) || this.replacing.has(record.id)) return;
@@ -749,10 +757,53 @@ export class RemoteConnectionManager {
     });
   }
   async ready(): Promise<void> {
+    let rawText: string;
     try {
-      const raw = JSON.parse((await readPrivateFile(this.path)).toString('utf8')) as unknown[];
-      this.records = raw.map<RemoteConnection>((entry) => {
-        const record = remoteConnectionSchema.parse(entry);
+      rawText = (await readPrivateFile(this.path)).toString('utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch (error) {
+      const backupPath = await backupCorruptPrivateFile(this.path, rawText);
+      this.logger?.warn({ path: this.path, backup_path: backupPath, err: error }, 'outbound connections store contained invalid JSON; starting with empty list');
+      this.records = [];
+      if (backupPath !== undefined) {
+        try {
+          await writePrivateFile(this.path, JSON.stringify(this.records));
+        } catch (writeError) {
+          this.logger?.warn({ path: this.path, err: writeError }, 'failed to reset corrupt outbound connections store during startup');
+        }
+      }
+      this.lastDiskPersistAt = Date.now();
+      return;
+    }
+    if (!Array.isArray(parsed)) {
+      const backupPath = await backupCorruptPrivateFile(this.path, rawText);
+      this.logger?.warn({ path: this.path, backup_path: backupPath, actual_type: parsed === null ? 'null' : typeof parsed }, 'outbound connections store root is not an array; starting with empty list');
+      this.records = [];
+      if (backupPath !== undefined) {
+        try {
+          await writePrivateFile(this.path, JSON.stringify(this.records));
+        } catch (writeError) {
+          this.logger?.warn({ path: this.path, err: writeError }, 'failed to reset corrupt outbound connections store during startup');
+        }
+      }
+      this.lastDiskPersistAt = Date.now();
+      return;
+    }
+    const loaded: RemoteConnection[] = [];
+    const seenIds = new Set<string>();
+    let sanitizedCount = 0;
+    let corruptCount = 0;
+    for (const [index, rawEntry] of parsed.entries()) {
+      const { entry: candidate, sanitized, fields } = sanitizeRawConnectionEntry(rawEntry);
+      try {
+        const record = remoteConnectionSchema.parse(candidate);
+        if (seenIds.has(record.id)) throw new Error('Duplicate outbound connection id');
         const normalized: RemoteConnection = {
           ...record,
           endpoint: record.transport === undefined ? validateEndpoint(record.endpoint) : descriptorEndpoint(record.transport),
@@ -761,11 +812,50 @@ export class RemoteConnectionManager {
           summary: record.summary === undefined ? undefined : { ...record.summary, stale: true },
         };
         this.syncRecordCandidates(normalized);
-        return normalized;
-      });
-      this.lastDiskPersistAt = Date.now();
+        seenIds.add(normalized.id);
+        loaded.push(normalized);
+        if (sanitized) {
+          sanitizedCount += 1;
+          this.logger?.warn(
+            { index, connection_id: normalized.id, fields },
+            'sanitized oversized outbound connection entry during startup',
+          );
+        }
+      } catch (error) {
+        corruptCount += 1;
+        const rawId = typeof rawEntry === 'object' && rawEntry !== null && 'id' in rawEntry && typeof (rawEntry as { id?: unknown }).id === 'string'
+          ? (rawEntry as { id: string }).id
+          : undefined;
+        this.logger?.warn(
+          { index, ...(rawId === undefined ? {} : { connection_id: rawId }), err: error },
+          'skipping corrupt outbound connection entry during startup',
+        );
+      }
     }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    this.records = loaded;
+    this.lastDiskPersistAt = Date.now();
+    if (corruptCount > 0) {
+      const backupPath = await backupCorruptPrivateFile(this.path, rawText);
+      this.logger?.warn(
+        { path: this.path, backup_path: backupPath, corrupt_count: corruptCount, loaded_count: loaded.length },
+        'quarantined corrupt outbound connections store backup after partial recovery',
+      );
+      if (backupPath !== undefined) {
+        try {
+          await writePrivateFile(this.path, JSON.stringify(this.records));
+          this.lastDiskPersistAt = Date.now();
+        } catch (error) {
+          this.logger?.warn({ path: this.path, err: error }, 'failed to persist recovered outbound connections store during startup');
+        }
+      }
+    } else if (sanitizedCount > 0) {
+      try {
+        await writePrivateFile(this.path, JSON.stringify(this.records));
+        this.lastDiskPersistAt = Date.now();
+      } catch (error) {
+        this.logger?.warn({ path: this.path, err: error }, 'failed to persist sanitized outbound connections store during startup');
+      }
+    }
   }
   private projectRecord(record: RemoteConnection): RemoteConnection {
     const liveSnapshot =
@@ -808,10 +898,19 @@ export class RemoteConnectionManager {
         }
         if (transport?.kind === 'peer_socket') {
           canonicalGui.reversePeerGrantId = input.grantId;
-        } else {
+        } else if (canonicalGui.transport === undefined) {
           const existingEndpoints = canonicalGui.endpoints ?? [canonicalGui.endpoint];
-          if (!existingEndpoints.includes(endpoint)) {
-            canonicalGui.endpoints = [endpoint, ...existingEndpoints];
+          const primary = isSyntheticRelayEndpoint(canonicalGui.endpoint, canonicalGui.relayEndpoints, canonicalGui.endpoints)
+            ? undefined
+            : canonicalGui.endpoint;
+          const merged = mergeDirectEndpoints({
+            fresh: [endpoint],
+            existing: existingEndpoints,
+            primary,
+            pinnedFingerprint: canonicalGui.pinnedFingerprint,
+          });
+          if (!sameStringList(canonicalGui.endpoints, merged)) {
+            canonicalGui.endpoints = merged;
             this.syncRecordCandidates(canonicalGui);
           }
         }
@@ -884,7 +983,7 @@ export class RemoteConnectionManager {
           nextRecords.push(solo);
           continue;
         }
-        const sorted = [...group].sort((a, b) => {
+        const sorted = [...group].toSorted((a, b) => {
           const diff = rankRecord(b) - rankRecord(a);
           if (diff !== 0) return diff;
           return (b.lastConnectedAt ?? 0) - (a.lastConnectedAt ?? 0);
@@ -912,11 +1011,18 @@ export class RemoteConnectionManager {
           }
         }
         survivor.purposes = [...purposes];
-        if (survivor.transport === undefined && directSet.size > 0) {
-          survivor.endpoints = [...directSet];
-        }
         if (relaySet.size > 0) {
-          survivor.relayEndpoints = [...relaySet];
+          survivor.relayEndpoints = mergeRelayEndpoints({ existing: [...relaySet] });
+        }
+        if (survivor.transport === undefined && directSet.size > 0) {
+          const primary = isSyntheticRelayEndpoint(survivor.endpoint, survivor.relayEndpoints, survivor.endpoints)
+            ? undefined
+            : survivor.endpoint;
+          survivor.endpoints = mergeDirectEndpoints({
+            existing: [...directSet],
+            primary,
+            pinnedFingerprint: survivor.pinnedFingerprint,
+          });
         }
         if (reverseGrantId !== undefined) {
           survivor.reversePeerGrantId = reverseGrantId;
@@ -960,7 +1066,10 @@ export class RemoteConnectionManager {
       try {
         const normalized = validateEndpoint(raw);
         if (record.pinnedFingerprint === undefined && new URL(normalized).protocol === 'https:') continue;
-        if (!validDirect.includes(normalized)) validDirect.push(normalized);
+        const effective = record.pinnedFingerprint === undefined
+          ? normalized
+          : upgradeEndpointForTlsPin(normalized, record.pinnedFingerprint);
+        if (!validDirect.includes(effective)) validDirect.push(effective);
       } catch {}
     }
     const validRelay: string[] = [];
@@ -973,20 +1082,30 @@ export class RemoteConnectionManager {
     let routesChanged = false;
     if (validDirect.length > 0) {
       const currentDirect = record.endpoints ?? [record.endpoint];
-      const mergedDirect = [...validDirect];
-      for (const existing of currentDirect) {
-        if (!mergedDirect.includes(existing)) mergedDirect.push(existing);
-      }
+      const primary = isSyntheticRelayEndpoint(
+        record.endpoint,
+        validRelay.length > 0 ? validRelay : record.relayEndpoints,
+        record.endpoints,
+      )
+        ? undefined
+        : record.endpoint;
+      const mergedDirect = mergeDirectEndpoints({
+        fresh: validDirect,
+        existing: currentDirect,
+        primary,
+        pinnedFingerprint: record.pinnedFingerprint,
+        replaceSameHost: true,
+      });
       if (!sameStringList(currentDirect, mergedDirect)) {
         record.endpoints = mergedDirect;
         routesChanged = true;
       }
     }
     if (validRelay.length > 0) {
-      const mergedRelay = [...validRelay];
-      for (const existing of record.relayEndpoints ?? []) {
-        if (!mergedRelay.includes(existing)) mergedRelay.push(existing);
-      }
+      const mergedRelay = mergeRelayEndpoints({
+        fresh: validRelay,
+        existing: record.relayEndpoints,
+      });
       if (!sameStringList(record.relayEndpoints, mergedRelay)) {
         record.relayEndpoints = mergedRelay;
         routesChanged = true;
@@ -1139,6 +1258,21 @@ export class RemoteConnectionManager {
             label: label?.trim() || existing.label,
             backgroundSummary: existing.purposes.includes('gui') === record.purposes.includes('gui') ? existing.backgroundSummary : record.backgroundSummary,
           };
+      if (saved.transport === undefined) {
+        if (saved.relayEndpoints !== undefined && saved.relayEndpoints.length > 0) {
+          saved.relayEndpoints = mergeRelayEndpoints({ fresh: saved.relayEndpoints });
+        }
+        if (saved.endpoints !== undefined && saved.endpoints.length > 0) {
+          const primary = isSyntheticRelayEndpoint(saved.endpoint, saved.relayEndpoints, saved.endpoints)
+            ? undefined
+            : saved.endpoint;
+          saved.endpoints = mergeDirectEndpoints({
+            existing: saved.endpoints,
+            primary,
+            pinnedFingerprint: saved.pinnedFingerprint,
+          });
+        }
+      }
       const ref = { connectionId: saved.credentialRef, purpose: 'gui' } as const;
       const previous = existing === undefined ? undefined : await this.secrets.read<Credential>(ref).catch((error: NodeJS.ErrnoException) => {
         if (error.code !== 'ENOENT') throw error;

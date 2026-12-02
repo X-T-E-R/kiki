@@ -34,6 +34,7 @@ import {
 import { WebSocket, type RawData } from 'ws';
 
 import { AdmissionError } from '../connections/admission';
+import { mergeRelayEndpoints } from '../connections/endpoints';
 import type { PeerTlsIdentity } from '../connections/tlsIdentity';
 import {
   buildRelayPublishedBaseStreamUrl,
@@ -1249,7 +1250,7 @@ export class RelayTunnelService {
         this.appendTransitEndpoints(endpoints, session, fp, ticket);
       }
     }
-    return endpoints;
+    return mergeRelayEndpoints({ fresh: endpoints });
   }
 
   mintGrantEndpoints(grantId: string): string[] {
@@ -1266,7 +1267,7 @@ export class RelayTunnelService {
         this.appendTransitEndpoints(endpoints, session, fp, ticket);
       }
     }
-    return endpoints;
+    return mergeRelayEndpoints({ fresh: endpoints });
   }
 
   warmPoolCounts(): Readonly<Record<string, number>> {

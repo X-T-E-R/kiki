@@ -24,6 +24,7 @@ export {
 
 const fingerprintSchema = /* @__PURE__ */ z.string().regex(/^[a-f0-9]{64}$/);
 export const CONNECTION_PROTOCOL = 1;
+export const MAX_CONNECTION_ENDPOINTS = 32;
 const safeText = (max: number) => z.string().min(1).max(max).regex(/^[^\u0000-\u001F\u007F]+$/);
 export const sshRemoteProfileSchema = /* @__PURE__ */ z.object({
   id: safeText(80).regex(/^[a-zA-Z0-9_-]+$/), label: safeText(100),
@@ -91,7 +92,7 @@ export const pairCodeCreateOutputSchema = /* @__PURE__ */ z.object({
   expiresAt: z.number().int().positive(),
   target: connectionIdentitySchema,
   suggestedEndpoints: z.array(z.string()),
-  relayEndpoints: z.array(z.string().min(1).max(2048)).max(16).optional(),
+  relayEndpoints: z.array(z.string().min(1).max(2048)).max(MAX_CONNECTION_ENDPOINTS).optional(),
   loopbackEndpoint: z.string().optional(),
   tlsFingerprint: fingerprintSchema.optional(),
   bridgeOperations: bridgeOperationsSchema.optional(),
@@ -101,8 +102,8 @@ export const pairCodeCreateOutputSchema = /* @__PURE__ */ z.object({
 export type PairCodeCreateOutput = z.infer<typeof pairCodeCreateOutputSchema>;
 export const connectionPairInputSchema = /* @__PURE__ */ z.object({
   endpoint: z.string().min(1).max(2048),
-  endpoints: z.array(z.string().min(1).max(2048)).max(16).optional(),
-  relayEndpoints: z.array(z.string().min(1).max(2048)).max(16).optional(),
+  endpoints: z.array(z.string().min(1).max(2048)).max(MAX_CONNECTION_ENDPOINTS).optional(),
+  relayEndpoints: z.array(z.string().min(1).max(2048)).max(MAX_CONNECTION_ENDPOINTS).optional(),
   code: z.string().min(8).max(16).optional(),
   label: z.string().max(128).optional(),
   backgroundSummary: z.boolean().optional(),
@@ -216,15 +217,15 @@ export const spaceSummarySchema = /* @__PURE__ */ z.object({
   hostname: z.string().min(1).max(128).optional(),
   workspace_count: z.number().int().nonnegative().optional(),
   borrowable_tool_count: z.number().int().nonnegative().optional(),
-  directEndpoints: z.array(z.string().min(1).max(2048)).max(16).optional(),
-  relayEndpoints: z.array(z.string().min(1).max(2048)).max(16).optional(),
+  directEndpoints: z.array(z.string().min(1).max(2048)).max(MAX_CONNECTION_ENDPOINTS).optional(),
+  relayEndpoints: z.array(z.string().min(1).max(2048)).max(MAX_CONNECTION_ENDPOINTS).optional(),
   bootEpoch: z.string().min(1).max(128).optional(),
 });
 export type SpaceSummary = z.infer<typeof spaceSummarySchema>;
 export const remoteConnectionSchema = /* @__PURE__ */ z.object({
   id: z.string().uuid(), label: z.string(), endpoint: z.string(),
-  endpoints: z.array(z.string().min(1).max(2048)).max(16).optional(),
-  relayEndpoints: z.array(z.string().min(1).max(2048)).max(16).optional(),
+  endpoints: z.array(z.string().min(1).max(2048)).max(MAX_CONNECTION_ENDPOINTS).optional(),
+  relayEndpoints: z.array(z.string().min(1).max(2048)).max(MAX_CONNECTION_ENDPOINTS).optional(),
   target: connectionIdentitySchema,
   credentialRef: z.string(), enabled: z.boolean(), backgroundSummary: z.boolean(),
   purposes: z.array(z.enum(['gui', 'bridge'])), transport: connectionTransportSchema.optional(),
@@ -258,8 +259,8 @@ export const connectionHandshakeSchema = /* @__PURE__ */ z.object({
   platform: spacePlatformSchema.optional(),
   capabilities: z.array(z.string().min(1).max(64)).max(64).optional(),
   x25519Recipient: z.string().regex(/^age1[a-z0-9]+$/).optional(),
-  directEndpoints: z.array(z.string().min(1).max(2048)).max(16).optional(),
-  relayEndpoints: z.array(z.string().min(1).max(2048)).max(16).optional(),
+  directEndpoints: z.array(z.string().min(1).max(2048)).max(MAX_CONNECTION_ENDPOINTS).optional(),
+  relayEndpoints: z.array(z.string().min(1).max(2048)).max(MAX_CONNECTION_ENDPOINTS).optional(),
   bootEpoch: z.string().min(1).max(128).optional(),
 });
 export type ConnectionHandshake = z.infer<typeof connectionHandshakeSchema>;

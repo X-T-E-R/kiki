@@ -43,12 +43,12 @@ export async function writePrivateFile(
     await handle.close();
     handle = undefined;
     await renameWithRetry(tmp, filePath);
-  } catch (err) {
+  } catch (error) {
     if (handle) {
       await handle.close().catch(() => {});
     }
     await rm(tmp, { force: true }).catch(() => {});
-    throw err;
+    throw error;
   }
 }
 
@@ -58,4 +58,18 @@ export async function readPrivateFile(filePath: string): Promise<Buffer> {
     throw new PrivateFileTooPermissiveError(filePath, info.mode & 0o777);
   }
   return readFile(filePath);
+}
+
+/** Saves a 0600 backup copy of a corrupt private file before recovery or rewrite. */
+export async function backupCorruptPrivateFile(
+  filePath: string,
+  rawContent: string | Buffer,
+): Promise<string | undefined> {
+  const backupPath = `${filePath}.corrupt.${Date.now()}.${randomBytes(4).toString('hex')}.bak`;
+  try {
+    await writePrivateFile(backupPath, rawContent);
+    return backupPath;
+  } catch {
+    return undefined;
+  }
 }

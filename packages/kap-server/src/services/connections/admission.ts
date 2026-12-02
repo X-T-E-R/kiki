@@ -18,7 +18,7 @@ import {
   type PeerTrustTier,
 } from '@kiki/protocol';
 import { generateServerToken } from '../auth/persistentToken';
-import { readPrivateFile, writePrivateFile } from '../auth/privateFiles';
+import { backupCorruptPrivateFile, readPrivateFile, writePrivateFile } from '../auth/privateFiles';
 import { createServerLogger, type ServerLogger } from '../pinoLoggerService';
 
 const DEFAULT_PAIR_BRIDGE_OPERATIONS: readonly BridgeOperation[] = ['read', 'send', 'wait'];
@@ -42,17 +42,31 @@ export class AdmissionError extends Error {
   constructor(readonly status: number, readonly reason: string) { super(reason); }
 }
 function digest(value: string): string { return createHash('sha256').update(value).digest('hex'); }
-function readPairingCodes(value: unknown): PairingCode[] {
-  if (value === undefined) return [];
-  if (!Array.isArray(value)) throw new Error('Invalid pairing code store');
-  return value.map((entry) => {
-    const code = entry as Partial<PairingCode>;
-    if (typeof code.digest !== 'string' || !/^[a-f0-9]{64}$/.test(code.digest) || typeof code.expiresAt !== 'number' || typeof code.allowBridge !== 'boolean' || typeof code.failures !== 'number' || typeof code.consumed !== 'boolean' || typeof code.label !== 'string') throw new Error('Invalid pairing code');
-    const bridgeOperations = code.bridgeOperations === undefined ? undefined : bridgeOperationsSchema.parse(code.bridgeOperations);
-    const trustTier = code.trustTier === undefined ? undefined : peerTrustTierSchema.parse(code.trustTier);
-    const meshCapabilities = code.meshCapabilities === undefined ? undefined : meshCapabilitySchema.array().parse(code.meshCapabilities);
-    return { digest: code.digest, expiresAt: code.expiresAt, allowBridge: code.allowBridge, bridgeOperations, trustTier, meshCapabilities, failures: code.failures, consumed: code.consumed, label: code.label };
-  });
+function readPairingCodes(
+  value: unknown,
+  logger: Pick<ServerLogger, 'warn'>,
+): { readonly codes: PairingCode[]; readonly skipped: number } {
+  if (value === undefined) return { codes: [], skipped: 0 };
+  if (!Array.isArray(value)) {
+    logger.warn({ actual_type: value === null ? 'null' : typeof value }, 'ignoring invalid pairingCodes field in inbound connections store');
+    return { codes: [], skipped: 1 };
+  }
+  const codes: PairingCode[] = [];
+  let skipped = 0;
+  for (const [index, entry] of value.entries()) {
+    try {
+      const code = entry as Partial<PairingCode>;
+      if (typeof code.digest !== 'string' || !/^[a-f0-9]{64}$/.test(code.digest) || typeof code.expiresAt !== 'number' || typeof code.allowBridge !== 'boolean' || typeof code.failures !== 'number' || typeof code.consumed !== 'boolean' || typeof code.label !== 'string') throw new Error('Invalid pairing code');
+      const bridgeOperations = code.bridgeOperations === undefined ? undefined : bridgeOperationsSchema.parse(code.bridgeOperations);
+      const trustTier = code.trustTier === undefined ? undefined : peerTrustTierSchema.parse(code.trustTier);
+      const meshCapabilities = code.meshCapabilities === undefined ? undefined : meshCapabilitySchema.array().parse(code.meshCapabilities);
+      codes.push({ digest: code.digest, expiresAt: code.expiresAt, allowBridge: code.allowBridge, bridgeOperations, trustTier, meshCapabilities, failures: code.failures, consumed: code.consumed, label: code.label });
+    } catch (error) {
+      skipped += 1;
+      logger.warn({ index, err: error }, 'skipping corrupt pairing code entry during startup');
+    }
+  }
+  return { codes, skipped };
 }
 export function sameIdentity(a: ConnectionIdentity, b: ConnectionIdentity): boolean { return a.homeId === b.homeId && a.hostId === b.hostId && a.protocol === b.protocol; }
 export class ConnectionAdmission {
@@ -92,10 +106,48 @@ export class ConnectionAdmission {
     if (!this.state.enabled) throw new AdmissionError(403, 'inbound_disabled');
   }
   async ready(): Promise<void> {
+    let rawText: string;
     try {
-      const state = JSON.parse((await readPrivateFile(this.path)).toString('utf8')) as State;
-      if (typeof state.enabled !== 'boolean' || !Array.isArray(state.grants)) throw new Error('Invalid admission store');
-      const grants = state.grants.map((entry) => {
+      rawText = (await readPrivateFile(this.path)).toString('utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
+    }
+    const resetCorruptStore = async (msg: string, extra?: Record<string, unknown>): Promise<void> => {
+      const backupPath = await backupCorruptPrivateFile(this.path, rawText);
+      this.logger.warn({ path: this.path, backup_path: backupPath, ...extra }, msg);
+      this.state = { enabled: false, grants: [], pairingCodes: [] };
+      this.persistedConnectedAt.clear();
+      if (backupPath !== undefined) {
+        try {
+          await this.persistState();
+        } catch (writeError) {
+          this.logger.warn({ path: this.path, err: writeError }, 'failed to reset corrupt inbound connections store during startup');
+        }
+      }
+    };
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch (error) {
+      await resetCorruptStore('inbound connections store contained invalid JSON; starting with empty admission state', { err: error });
+      return;
+    }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      await resetCorruptStore('inbound connections store root is invalid; starting with empty admission state');
+      return;
+    }
+    const state = parsed as Partial<State>;
+    if (typeof state.enabled !== 'boolean' || !Array.isArray(state.grants)) {
+      await resetCorruptStore('inbound connections store missing required fields; starting with empty admission state');
+      return;
+    }
+    const grants: StoredGrant[] = [];
+    const seenGrantIds = new Set<string>();
+    let corruptCount = 0;
+    for (const [index, entry] of state.grants.entries()) {
+      try {
+        if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) throw new Error('Invalid admission grant entry');
         const rawAllowBridge = (entry as { allowBridge?: unknown }).allowBridge;
         if (rawAllowBridge !== undefined && typeof rawAllowBridge !== 'boolean') throw new Error('Invalid admission grant bridge flag');
         const rawBridgeOperations = (entry as { bridgeOperations?: unknown }).bridgeOperations;
@@ -103,14 +155,39 @@ export class ConnectionAdmission {
         const { allowBridge: _allowBridge, bridgeOperations: _bridgeOperations, ...rest } = entry as StoredGrant;
         const grant = connectionGrantSchema.omit({ activeLeases: true }).parse(rest);
         if (typeof entry.digest !== 'string' || !/^[a-f0-9]{64}$/.test(entry.digest)) throw new Error('Invalid admission digest');
-        return { ...grant, digest: entry.digest, allowBridge: rawAllowBridge, bridgeOperations: parsedBridgeOperations };
-      });
-      if (new Set(grants.map((entry) => entry.id)).size !== grants.length) throw new Error('Duplicate admission grant');
-      const pairingCodes = readPairingCodes((state as { pairingCodes?: unknown }).pairingCodes);
-      this.state = { enabled: state.enabled, grants, pairingCodes };
-      this.persistedConnectedAt.clear();
-      for (const grant of grants) if (grant.lastConnectedAt !== undefined) this.persistedConnectedAt.set(grant.id, grant.lastConnectedAt);
-    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+        if (seenGrantIds.has(grant.id)) throw new Error('Duplicate admission grant');
+        seenGrantIds.add(grant.id);
+        grants.push({ ...grant, digest: entry.digest, allowBridge: rawAllowBridge, bridgeOperations: parsedBridgeOperations });
+      } catch (error) {
+        corruptCount += 1;
+        const rawId = typeof entry === 'object' && entry !== null && 'id' in entry && typeof (entry as { id?: unknown }).id === 'string'
+          ? (entry as { id: string }).id
+          : undefined;
+        this.logger.warn(
+          { index, ...(rawId === undefined ? {} : { grant_id: rawId }), err: error },
+          'skipping corrupt inbound admission grant during startup',
+        );
+      }
+    }
+    const { codes: pairingCodes, skipped: skippedCodes } = readPairingCodes((state as { pairingCodes?: unknown }).pairingCodes, this.logger);
+    corruptCount += skippedCodes;
+    this.state = { enabled: state.enabled, grants, pairingCodes };
+    this.persistedConnectedAt.clear();
+    for (const grant of grants) if (grant.lastConnectedAt !== undefined) this.persistedConnectedAt.set(grant.id, grant.lastConnectedAt);
+    if (corruptCount > 0) {
+      const backupPath = await backupCorruptPrivateFile(this.path, rawText);
+      this.logger.warn(
+        { path: this.path, backup_path: backupPath, corrupt_count: corruptCount, loaded_grants: grants.length },
+        'quarantined corrupt inbound connections store backup after partial recovery',
+      );
+      if (backupPath !== undefined) {
+        try {
+          await this.persistState();
+        } catch (error) {
+          this.logger.warn({ path: this.path, err: error }, 'failed to persist recovered inbound connections store during startup');
+        }
+      }
+    }
   }
   async close(): Promise<void> {
     while (true) {
