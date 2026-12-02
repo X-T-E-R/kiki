@@ -220,7 +220,7 @@ import { RenderedImageScope, useRenderedImageTargets } from './markdown/rendered
 import { MediaPart, MediaPartList, useActiveDraftKey, type MediaFailureKind } from './mediaParts';
 import { basenameOf, extractToolOutputMedia, toolResultMedia, unwrapFileLinkTarget, type MediaRef } from '@kiki/session-core/composer/media';
 import { MediaGalleryOrder, useMediaPreview } from './mediaPreviewContext';
-import { RelativeTime, useElapsedSince } from './RelativeTime';
+import { ElapsedClock, RelativeTime } from './RelativeTime';
 import { formatWorkingDuration } from './composerWorking';
 import { NestedFoldContext, NestedFoldStore } from './timeline/nestedFold';
 import {
@@ -3077,12 +3077,23 @@ function RefreshingStatusLine() {
 function OlderLoadingStatus({ onCancel }: { onCancel?: () => void }) {
   const { t } = useI18n();
   const [startedAt] = useState(Date.now);
-  const elapsed = useElapsedSince(startedAt) ?? 0;
-  const long = elapsed >= OLDER_WAIT_NOTICE_MS;
+  const [long, setLong] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => { setLong(true); }, OLDER_WAIT_NOTICE_MS);
+    return () => { clearTimeout(timer); };
+  }, []);
+  const formatElapsed = useCallback(
+    (elapsedMs: number) => t('transcript.loadingEarlierElapsed', { seconds: Math.floor(elapsedMs / 1000) }),
+    [t],
+  );
   return (
     <div role="status" aria-live="polite" data-top-edge="loading" className="flex items-center justify-center gap-2 text-[12px] text-ink-soft">
       <span className="status-dot-busy h-1.5 w-1.5 rounded-full bg-ink-soft" />
-      {long ? t('transcript.loadingEarlierElapsed', { seconds: Math.floor(elapsed / 1000) }) : t('transcript.loadingEarlier')}
+      {long ? (
+        <ElapsedClock startedAt={startedAt} format={formatElapsed} className="tabular-nums" />
+      ) : (
+        t('transcript.loadingEarlier')
+      )}
       {long && onCancel !== undefined ? (
         <button
           type="button"
@@ -3180,7 +3191,10 @@ const TurnStatusLine = memo(function TurnStatusLine({
   retry?: TurnRetryInfo;
 }) {
   const { t, time } = useI18n();
-  const elapsedMs = useElapsedSince(startedAt) ?? 0;
+  const formatTurnElapsed = useCallback(
+    (elapsedMs: number) => (elapsedMs >= TURN_CLOCK_AFTER_MS ? formatWorkingDuration(elapsedMs, t) : ''),
+    [t],
+  );
   // A provider retry names the wait: cause + attempt counter + backoff delay,
   // in warn tone, so a failing relay reads as such instead of a stuck tool.
   const retryText =
@@ -3201,10 +3215,13 @@ const TurnStatusLine = memo(function TurnStatusLine({
     >
       <span className={`status-dot-busy h-1.5 w-1.5 rounded-full ${retryText === undefined ? 'bg-ink-soft' : 'bg-amber-ink'}`} />
       <span>{retryText ?? t('transcript.turnWorking')}</span>
-      {startedAt !== undefined && elapsedMs >= TURN_CLOCK_AFTER_MS ? (
-        <span aria-hidden className="text-[12px] tabular-nums text-ink-faint">
-          {formatWorkingDuration(elapsedMs, t)}
-        </span>
+      {startedAt !== undefined ? (
+        <ElapsedClock
+          startedAt={startedAt}
+          format={formatTurnElapsed}
+          aria-hidden
+          className="text-[12px] tabular-nums text-ink-faint empty:hidden"
+        />
       ) : null}
     </div>
   );
@@ -3491,11 +3508,32 @@ export const Transcript = memo(function Transcript({
     [sessionIdForLocate, agentId],
   );
   // The main conversation lists parked prompts in the composer's queue strip;
-  // a timeline without that strip keeps them in place, marked as queued.
+  // a timeline without that strip (child workspaces or read-only views) keeps
+  // them in place, marked as queued.
+  const effectiveShowQueuedPrompts = showQueuedPrompts || readOnly;
+  const queuedPromptIds = state.queuedPromptIds;
   const timelineBlocks = useMemo(() => {
     const deduped = dedupeBoundaryUserBlocks(blocks);
-    return showQueuedPrompts ? queuedPromptsLast(deduped) : deduped.filter((block) => block.kind !== 'user' || block.promptStatus !== 'queued');
-  }, [blocks, showQueuedPrompts]);
+    if (effectiveShowQueuedPrompts) return queuedPromptsLast(deduped);
+    const queuedIds = queuedPromptIds.length > 0 ? new Set(queuedPromptIds) : undefined;
+    return deduped.filter((block) => {
+      if (block.kind !== 'user') return true;
+      if (block.promptStatus === 'queued') return false;
+      if (
+        queuedIds !== undefined &&
+        block.promptId !== undefined &&
+        queuedIds.has(block.promptId) &&
+        block.turnId === undefined &&
+        block.steerStatus === undefined &&
+        block.promptStatus !== 'blocked' &&
+        block.promptOutcome === undefined &&
+        !block.id.startsWith('admission-')
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [blocks, effectiveShowQueuedPrompts, queuedPromptIds]);
   const annotationStoreRef = useRef<TranscriptAnnotationTargetStore | null>(null);
   if (annotationStoreRef.current === null) {
     annotationStoreRef.current = new TranscriptAnnotationTargetStore();
@@ -3789,15 +3827,17 @@ export const Transcript = memo(function Transcript({
   }, [cancelResizePinFrames]);
   const pinnedIndexes = useMemo(() => {
     const indexes = new Set<number>();
-    virtualNodes.forEach((rawNode, index) => {
-      const node = rawNode?.kind === 'history-fold-member' ? rawNode.member : rawNode;
-      if (
-        (node?.kind === 'approval' && node.resolution === undefined) ||
-        (node?.kind === 'question' && node.outcome === undefined)
-      ) {
-        indexes.add(index);
-      }
-    });
+    if (!placement.inTray && !readOnly) {
+      virtualNodes.forEach((rawNode, index) => {
+        const node = rawNode?.kind === 'history-fold-member' ? rawNode.member : rawNode;
+        if (
+          (node?.kind === 'approval' && node.resolution === undefined) ||
+          (node?.kind === 'question' && node.outcome === undefined)
+        ) {
+          indexes.add(index);
+        }
+      });
+    }
     for (const blockId of editingBlockIds) {
       const index = nodeIndexes.get(blockId) ?? locateIndexFor(virtualNodes).blocks.get(blockId)?.index;
       if (index !== undefined) indexes.add(index);
@@ -3811,7 +3851,7 @@ export const Transcript = memo(function Transcript({
       if (index !== undefined) indexes.add(index);
     }
     return [...indexes].toSorted((left, right) => left - right);
-  }, [activeTranscriptMedia.pinnedRowKeys, editingBlockIds, nodeIndexes, resizePinnedKeys, virtualNodes]);
+  }, [activeTranscriptMedia.pinnedRowKeys, editingBlockIds, nodeIndexes, placement.inTray, readOnly, resizePinnedKeys, virtualNodes]);
   const rangeExtractor = useCallback((range: Parameters<typeof defaultRangeExtractor>[0]) => {
     if (pinnedIndexes.length === 0) return defaultRangeExtractor(range);
     const indexes = new Set(defaultRangeExtractor(range));
@@ -3857,9 +3897,13 @@ export const Transcript = memo(function Transcript({
     busy: turnBusy,
     footnoteAttachedInline: false,
   });
+  // Reserve a constant-height status lane across the entire active turn in
+  // process view (Pi Desktop `runtimeStatusLane` pattern) so swapping between
+  // working / retrying / streaming never oscillates `tailSlotHeight` mid-turn.
+  const reserveStatusLane = turnBusy && view !== 'message';
   const hasTailContent =
     (view === 'message' && presence !== undefined)
-    || (showTurnStatus && view !== 'message')
+    || reserveStatusLane
     || hasTailSurface
     || state.refreshing === true;
   const [tailSlotElement, setTailSlotElement] = useState<HTMLDivElement | null>(null);
@@ -5608,9 +5652,11 @@ export const Transcript = memo(function Transcript({
                         : undefined}
                     />
                   </div>
-                ) : showTurnStatus && view !== 'message' ? (
-                  <div className={AGENT_LANE}>
-                    <TurnStatusLine startedAt={state.turnStartedAt} retry={state.turnRetry} />
+                ) : reserveStatusLane ? (
+                  <div className={`${AGENT_LANE} min-h-6`} data-runtime-status-lane>
+                    {showTurnStatus ? (
+                      <TurnStatusLine startedAt={state.turnStartedAt} retry={state.turnRetry} />
+                    ) : null}
                   </div>
                 ) : null}
                 {hasTailSurface ? (

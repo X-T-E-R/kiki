@@ -223,3 +223,128 @@ describe('question history disclosure', () => {
     }
   });
 });
+
+describe('approval history disclosure', () => {
+  it('expands a resolved command approval with feedback and reviewer note without card chrome', async () => {
+    (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    localStorage.setItem('kiki.locale', 'en');
+    const node: ApprovalBlock = {
+      ...resolvedApproval,
+      request: {
+        ...resolvedApproval.request,
+        tool_input_display: { kind: 'command', command: 'pnpm --filter @kiki/gui test' },
+        approval_rule: 'Bash(pnpm --filter @kiki/gui test)',
+      },
+      resolution: {
+        decision: 'rejected',
+        resolvedAt: '2026-09-06T00:10:00Z',
+        feedback: 'Run targeted vitest file instead of the full suite.',
+        reviewer: { backend: 'model', reason: 'Full suite is too slow during iteration.', confidence: 0.92 },
+      },
+    };
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(<I18nProvider><HistoryLine node={node} originName="Worker" /></I18nProvider>));
+      const toggle = container.querySelector<HTMLButtonElement>('[data-activity-toggle]')!;
+      expect(toggle).not.toBeNull();
+      expect(toggle.getAttribute('aria-expanded')).toBe('false');
+      expect(container.querySelector('[data-approval-details]')).toBeNull();
+
+      await act(async () => toggle.click());
+      expect(toggle.getAttribute('aria-expanded')).toBe('true');
+      const details = container.querySelector('[data-approval-details]')!;
+      expect(details).not.toBeNull();
+      expect(details.className).not.toMatch(/border|shadow|bg-/);
+      expect(details.textContent).toContain('$ pnpm --filter @kiki/gui test');
+      expect(details.querySelector('[data-approval-feedback]')?.textContent).toBe(
+        'Run targeted vitest file instead of the full suite.',
+      );
+      expect(details.querySelector('[data-approval-reviewer]')?.textContent).toContain('92%');
+      expect(details.querySelector('[data-approval-reviewer]')?.textContent).toContain(
+        'Full suite is too slow during iteration.',
+      );
+      expect(details.querySelector('[data-approval-rule]')?.textContent).toBe('Bash(pnpm --filter @kiki/gui test)');
+
+      await act(async () => toggle.click());
+      expect(toggle.getAttribute('aria-expanded')).toBe('false');
+      expect(container.querySelector('[data-approval-details]')).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      localStorage.removeItem('kiki.locale');
+    }
+  });
+
+  it('expands diff, plan_review, and ssh approvals using shared formatters and keeps bare plan_enter non-expandable', async () => {
+    (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    localStorage.setItem('kiki.locale', 'en');
+    const diffApproval: ApprovalBlock = {
+      ...resolvedApproval,
+      id: 'approval-diff',
+      request: {
+        ...resolvedApproval.request,
+        approval_id: 'a-diff',
+        tool_name: 'Edit',
+        action: 'Edit src/app.ts',
+        tool_input_display: {
+          kind: 'file_io',
+          operation: 'edit',
+          path: 'src/app.ts',
+          before: 'const count = 1;\n',
+          after: 'const count = 2;\n',
+        },
+      },
+    };
+    const planApproval: ApprovalBlock = {
+      ...resolvedApproval,
+      id: 'approval-plan',
+      request: {
+        ...resolvedApproval.request,
+        approval_id: 'a-plan',
+        tool_name: 'ExitPlanMode',
+        action: 'Review plan',
+        tool_input_display: { kind: 'plan_review', plan: '1. Land slice 8 cleanly.', path: 'plan.md' },
+      },
+      resolution: { decision: 'approved', resolvedAt: '2026-09-06T00:10:00Z', selectedLabel: 'Option A' },
+    };
+    const barePlanEnter: ApprovalBlock = {
+      ...resolvedApproval,
+      id: 'approval-enter',
+      request: {
+        ...resolvedApproval.request,
+        approval_id: 'a-enter',
+        tool_name: 'EnterPlanMode',
+        action: 'Enter plan mode',
+        tool_input_display: { kind: 'plan_enter' },
+      },
+    };
+
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    try {
+      await act(async () =>
+        root.render(
+          <I18nProvider>
+            <HistoryLine node={diffApproval} />
+            <HistoryLine node={planApproval} />
+            <HistoryLine node={barePlanEnter} />
+          </I18nProvider>,
+        ),
+      );
+      const rows = [...container.querySelectorAll('[data-history-line]')];
+      expect(rows).toHaveLength(3);
+      expect(rows[2]!.querySelector('[data-activity-toggle]')).toBeNull();
+
+      await act(async () => rows[0]!.querySelector<HTMLButtonElement>('[data-activity-toggle]')!.click());
+      expect(rows[0]!.querySelector('[data-approval-path]')?.textContent).toBe('src/app.ts');
+      expect(rows[0]!.querySelector('[data-approval-change="diff"]')).not.toBeNull();
+
+      await act(async () => rows[1]!.querySelector<HTMLButtonElement>('[data-activity-toggle]')!.click());
+      expect(rows[1]!.querySelector('[data-approval-selected-label]')?.textContent).toContain('Option A');
+      expect(rows[1]!.querySelector('[data-approval-plan]')?.textContent).toContain('Land slice 8 cleanly.');
+    } finally {
+      await act(async () => root.unmount());
+      localStorage.removeItem('kiki.locale');
+    }
+  });
+});

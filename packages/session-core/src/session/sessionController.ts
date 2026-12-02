@@ -6339,7 +6339,12 @@ export class SessionController {
         ...(review?.feedback === undefined ? {} : { feedback: review.feedback }),
         ...(review?.selectedLabel === undefined ? {} : { selected_label: review.selectedLabel }),
       });
-      this.markApprovalInViews(approvalId, { decision, resolvedAt });
+      this.markApprovalInViews(approvalId, {
+        decision,
+        resolvedAt,
+        ...(review?.feedback !== undefined && review.feedback.trim() !== '' ? { feedback: review.feedback.trim() } : {}),
+        ...(review?.selectedLabel !== undefined && review.selectedLabel.trim() !== '' ? { selectedLabel: review.selectedLabel.trim() } : {}),
+      });
     } catch (error) {
       if (error instanceof ApiError && error.code === API_CODES.APPROVAL_ALREADY_RESOLVED) {
         this.markApprovalInViews(approvalId, { decision: 'resolved_elsewhere', resolvedAt });

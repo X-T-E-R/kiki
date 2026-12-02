@@ -722,6 +722,10 @@ export interface ApprovalResolution {
   readonly resolvedAt: string;
   /** Set when an automatic reviewer (Approve-for-me mode) made the decision. */
   readonly reviewer?: ApprovalReviewer;
+  /** User rejection note or plan revision feedback, when provided. */
+  readonly feedback?: string;
+  /** Plan review option chosen when resolving a plan_review approval. */
+  readonly selectedLabel?: string;
 }
 
 export interface ApprovalReviewer {

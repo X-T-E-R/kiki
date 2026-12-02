@@ -28,7 +28,7 @@ import {
 import { WORKING_QUIET_THRESHOLD_MS, formatWorkingDuration, formatWorkingQuietAgo } from './composerWorking';
 import { FileGlyph } from './ContextChips';
 import { Icon } from './icons';
-import { useNow } from './RelativeTime';
+import { ElapsedClock, useNow } from './RelativeTime';
 import type { SearchableSelectOption } from './SearchableSelect';
 
 const ModelPicker = lazyComponent(() => import('./ModelPicker').then((m) => m.ModelPicker));
@@ -955,7 +955,6 @@ export function ComposerWorkingLine({
   readonly sendNowHint: string | undefined;
 }) {
   const { t } = useI18n();
-  const now = useNow();
   const navigate = useNavigate();
   const [detailsOpen, setDetailsOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -991,18 +990,25 @@ export function ComposerWorkingLine({
 
   const isQueued = queued !== undefined;
   const waitedSec = queued !== undefined ? Math.max(1, Math.round(queued.waitedMs / 1000)) : 1;
-  const elapsedMs = startedAt === undefined ? undefined : Math.max(0, now - startedAt);
-  const quietMs = lastResponseAt === undefined ? undefined : Math.max(0, now - lastResponseAt);
-  const status = elapsedMs !== undefined
-    ? quietMs !== undefined && quietMs >= WORKING_QUIET_THRESHOLD_MS
-      ? t('composer.workingElapsedLastResponse', {
-          elapsed: formatWorkingDuration(elapsedMs, t),
-          ago: formatWorkingQuietAgo(quietMs, t),
-        })
-      : t('composer.workingElapsed', { elapsed: formatWorkingDuration(elapsedMs, t) })
-    : quietMs !== undefined
-      ? t('composer.workingLastResponse', { ago: formatWorkingQuietAgo(quietMs, t) })
-      : t('composer.working');
+  const formatWorkingStatus = useCallback(
+    (now: number): string => {
+      const elapsedMs = startedAt === undefined ? undefined : Math.max(0, now - startedAt);
+      const quietMs = lastResponseAt === undefined ? undefined : Math.max(0, now - lastResponseAt);
+      if (elapsedMs !== undefined) {
+        return quietMs !== undefined && quietMs >= WORKING_QUIET_THRESHOLD_MS
+          ? t('composer.workingElapsedLastResponse', {
+              elapsed: formatWorkingDuration(elapsedMs, t),
+              ago: formatWorkingQuietAgo(quietMs, t),
+            })
+          : t('composer.workingElapsed', { elapsed: formatWorkingDuration(elapsedMs, t) });
+      }
+      return quietMs !== undefined
+        ? t('composer.workingLastResponse', { ago: formatWorkingQuietAgo(quietMs, t) })
+        : t('composer.working');
+    },
+    [startedAt, lastResponseAt, t],
+  );
+  const hasWorkingClock = startedAt !== undefined || lastResponseAt !== undefined;
 
   return (
     <div className="relative flex min-w-0 items-center">
@@ -1026,8 +1032,13 @@ export function ComposerWorkingLine({
               {t('composer.queued')}
             </button>
           </span>
+        ) : hasWorkingClock ? (
+          <ElapsedClock
+            formatNow={formatWorkingStatus}
+            className="min-w-0 truncate tabular-nums"
+          />
         ) : (
-          <span className="min-w-0 truncate tabular-nums">{status}</span>
+          <span className="min-w-0 truncate tabular-nums">{t('composer.working')}</span>
         )}
         {sendNowHint !== undefined ? (
           <span

@@ -5792,15 +5792,17 @@ boundExecution,
 
   // Main-transcript projection, memoized so unrelated publishes don't rescan
   // the full block list; per-delta publishes reuse it when blocks/forest are
-  // untouched.
-  const mainTranscriptBlocks = useMemo(
-    () => withAdmissionUserBlocks(
-      withOptimisticUserBlock(filterBlocksToDirectChildren(state.blocks, forest, MAIN_AGENT_ID), pendingSubmission, MAIN_AGENT_ID),
+  // untouched. Skip optimistic bubbles already owned by the composer queue.
+  const mainTranscriptBlocks = useMemo(() => {
+    const optimistic = pendingSubmission !== undefined && state.queuedPromptIds.includes(pendingSubmission.id)
+      ? undefined
+      : pendingSubmission;
+    return withAdmissionUserBlocks(
+      withOptimisticUserBlock(filterBlocksToDirectChildren(state.blocks, forest, MAIN_AGENT_ID), optimistic, MAIN_AGENT_ID),
       mainDurableIngress,
       MAIN_AGENT_ID,
-    ),
-    [state.blocks, forest, pendingSubmission, mainDurableIngress],
-  );
+    );
+  }, [state.blocks, state.queuedPromptIds, forest, pendingSubmission, mainDurableIngress]);
   mainTranscriptBlocksRef.current = mainTranscriptBlocks;
   // One object per (state, blocks) pair, so the memoized timeline skips the
   // renders this component does for its own reasons (draft edits, clocks).

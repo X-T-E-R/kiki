@@ -1,6 +1,10 @@
-import { useSyncExternalStore } from 'react';
+import { memo, useCallback, useEffect, useRef, useSyncExternalStore } from 'react';
 
 import { useI18n } from '../i18n';
+
+function isDocumentHidden(): boolean {
+  return typeof document !== 'undefined' && (document.hidden || document.visibilityState === 'hidden');
+}
 
 function clock(intervalMs: number) {
   let current = Date.now();
@@ -19,13 +23,13 @@ function clock(intervalMs: number) {
   };
   const start = () => {
     if (timer !== undefined || listeners.size === 0) return;
-    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (isDocumentHidden()) return;
     current = Date.now();
     timer = setInterval(tick, intervalMs);
   };
   const onVisibility = () => {
     if (listeners.size === 0) return;
-    if (document.visibilityState === 'hidden') {
+    if (isDocumentHidden()) {
       stop();
     } else {
       tick();
@@ -101,3 +105,74 @@ export function RelativeTime({ at, className }: { readonly at: string; readonly 
   );
   return <span className={className}>{time.relativeTime(at)}</span>;
 }
+
+export interface ElapsedClockProps {
+  /** Anchor epoch ms for elapsed-time formatting (`Math.max(0, now - startedAt)`). */
+  readonly startedAt?: number;
+  /** Formats elapsed milliseconds since `startedAt`. Returning `''` pairs cleanly with `empty:hidden`. */
+  readonly format?: (elapsedMs: number) => string;
+  /** Formats the live epoch timestamp directly when copy depends on multiple anchors (e.g. elapsed + quiet age). */
+  readonly formatNow?: (now: number) => string;
+  /** Enables direct-DOM 1Hz ticks on the shared seconds clock (paused while `document.hidden`). */
+  readonly active?: boolean;
+  readonly className?: string;
+  readonly 'aria-hidden'?: boolean | 'true' | 'false';
+  readonly 'data-elapsed-clock'?: string | boolean;
+}
+
+/**
+ * Direct-DOM live elapsed timer (T3 Code `tickTextContent` pattern):
+ * renders an accurate initial/SSR string on first paint, then mutates
+ * `ref.current.textContent` on the shared 1s clock with zero React re-renders.
+ */
+export const ElapsedClock = memo(function ElapsedClock({
+  startedAt,
+  format,
+  formatNow,
+  active = true,
+  className,
+  'aria-hidden': ariaHidden,
+  'data-elapsed-clock': dataElapsedClock,
+}: ElapsedClockProps) {
+  const spanRef = useRef<HTMLSpanElement>(null);
+  const compute = useCallback(
+    (now: number): string => {
+      if (formatNow !== undefined) return formatNow(now);
+      if (startedAt === undefined) return '';
+      const elapsed = Math.max(0, now - startedAt);
+      return format !== undefined ? format(elapsed) : `${Math.floor(elapsed / 1000)}s`;
+    },
+    [format, formatNow, startedAt],
+  );
+  const computeRef = useRef(compute);
+  computeRef.current = compute;
+
+  useEffect(() => {
+    const el = spanRef.current;
+    if (el === null) return;
+    const text = computeRef.current(Date.now());
+    if (el.textContent !== text) el.textContent = text;
+  }, [compute]);
+
+  const shouldTick = active && (formatNow !== undefined || startedAt !== undefined);
+  useEffect(() => {
+    if (!shouldTick) return undefined;
+    return seconds.subscribe(() => {
+      const el = spanRef.current;
+      if (el === null) return;
+      const next = computeRef.current(Date.now());
+      if (el.textContent !== next) el.textContent = next;
+    });
+  }, [shouldTick]);
+
+  return (
+    <span
+      ref={spanRef}
+      aria-hidden={ariaHidden}
+      data-elapsed-clock={dataElapsedClock}
+      className={className}
+    >
+      {compute(Date.now())}
+    </span>
+  );
+});

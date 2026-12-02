@@ -635,19 +635,30 @@ export function interactionToBlock(interaction: AgentTranscriptInteraction, agen
       resolution:
         interaction.state === 'pending'
           ? undefined
-          : {
-              decision:
-                interaction.state === 'approved' ||
-                interaction.state === 'rejected' ||
-                interaction.state === 'cancelled'
-                  ? interaction.state
-                  : 'resolved_elsewhere',
-              resolvedAt:
+          : (() => {
+              const response =
                 typeof interaction.response === 'object' && interaction.response !== null
-                  ? recordString(interaction.response as Record<string, unknown>, 'resolvedAt', 'resolved_at') ?? createdAt
-                  : createdAt,
-              ...(interaction.reviewer !== undefined ? { reviewer: interaction.reviewer } : {}),
-            },
+                  ? (interaction.response as Record<string, unknown>)
+                  : undefined;
+              const feedback = response === undefined ? undefined : recordString(response, 'feedback');
+              const selectedLabel =
+                response === undefined ? undefined : recordString(response, 'selectedLabel', 'selected_label');
+              return {
+                decision:
+                  interaction.state === 'approved' ||
+                  interaction.state === 'rejected' ||
+                  interaction.state === 'cancelled'
+                    ? interaction.state
+                    : 'resolved_elsewhere',
+                resolvedAt:
+                  response === undefined
+                    ? createdAt
+                    : recordString(response, 'resolvedAt', 'resolved_at') ?? createdAt,
+                ...(interaction.reviewer !== undefined ? { reviewer: interaction.reviewer } : {}),
+                ...(feedback !== undefined && feedback.trim() !== '' ? { feedback: feedback.trim() } : {}),
+                ...(selectedLabel !== undefined && selectedLabel.trim() !== '' ? { selectedLabel: selectedLabel.trim() } : {}),
+              };
+            })(),
       originAgentId,
       originUnknown: originAgentId === undefined && agentId === MAIN_AGENT_ID,
     } satisfies ApprovalBlock;

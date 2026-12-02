@@ -12,7 +12,7 @@
  * column keeps a long run readable without a lid on it.
  */
 
-import { memo, useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import { Markdown } from './Markdown';
 import { useFindReveal } from './timeline/findReveal';
 
@@ -24,7 +24,19 @@ import type {
   QuestionBlock,
 } from '@kiki/session-core/session';
 import { useI18n } from '../i18n';
+import {
+  APPROVAL_DETAIL_WELL,
+  ApprovalChangePreview,
+  approvalChange,
+  approvalDetail,
+  approvalFile,
+  externalPermissionFromDisplay,
+  formatApprovalJson,
+  hasApprovalInspectableDetails,
+  planReviewFromDisplay,
+} from './approvalDisplay';
 import { reviewerLabel, reviewerTooltip } from './approvalReviewer';
+import { splitPath } from './PathText';
 import { RelativeTime } from './RelativeTime';
 import { Icon, type IconName } from './icons';
 import { ActivityRow, type ActivityTone } from './timeline/ActivityRow';
@@ -79,6 +91,119 @@ const RESOLUTION_KEY: Record<ApprovalResolution['decision'], I18nKey> = {
   resolved_elsewhere: 'ia.resolution.resolvedElsewhere',
 };
 
+const ApprovalHistoryDetails = memo(function ApprovalHistoryDetails({
+  node,
+}: {
+  readonly node: ApprovalBlock;
+}) {
+  const { t } = useI18n();
+  const display = node.request.tool_input_display;
+  const planReview = planReviewFromDisplay(display);
+  const external = planReview === undefined ? externalPermissionFromDisplay(display) : undefined;
+  const file = planReview === undefined && external === undefined ? approvalFile(display) : undefined;
+  const filePath = file === undefined ? undefined : splitPath(file.path);
+  const change = useMemo(
+    () => (planReview === undefined && external === undefined ? approvalChange(display) : undefined),
+    [display, external, planReview],
+  );
+  const detail = planReview === undefined && external === undefined ? approvalDetail(node, t) : undefined;
+  const ssh = node.request.ssh;
+  const approvalRule = node.request.approval_rule?.trim() || undefined;
+  const reviewer = node.resolution?.reviewer;
+  const reviewerReason = reviewer?.reason.trim() || undefined;
+  const feedback = node.resolution?.feedback?.trim() || undefined;
+  const selectedLabel = node.resolution?.selectedLabel?.trim() || undefined;
+
+  return (
+    <div data-approval-details className="space-y-2.5 py-2 pl-[26px] pr-2 text-[13px]">
+      {reviewer !== undefined ? (
+        <div data-approval-reviewer className="space-y-0.5 text-[12px]">
+          <p className="text-ink-faint">{reviewerTooltip(reviewer, t)}</p>
+          {reviewerReason !== undefined ? (
+            <p className="whitespace-pre-wrap break-words text-ink-soft">{reviewerReason}</p>
+          ) : null}
+        </div>
+      ) : null}
+      {selectedLabel !== undefined ? (
+        <p data-approval-selected-label className="text-[12px] text-ink-soft">
+          <span className="text-ink-faint">{t('ia.plan.choose')}: </span>
+          <span className="text-ink">{selectedLabel}</span>
+        </p>
+      ) : null}
+      {feedback !== undefined ? (
+        <p data-approval-feedback className="whitespace-pre-wrap break-words text-[13px] text-ink">
+          {feedback}
+        </p>
+      ) : null}
+      {filePath !== undefined ? (
+        <p data-approval-path className="font-mono text-[12px] break-all text-ink">
+          <span className="text-ink-faint">{filePath.dir}</span>
+          <span>{filePath.name}</span>
+        </p>
+      ) : null}
+      {change !== undefined ? <ApprovalChangePreview change={change} /> : null}
+      {detail !== undefined ? (
+        <pre
+          aria-label={detail.label}
+          title={detail.label}
+          className={APPROVAL_DETAIL_WELL.replace(/^mt-2\s*/, '')}
+        >
+          {detail.label === t('ia.detail.command') ? (
+            <span className="text-ink-faint select-none">$ </span>
+          ) : null}
+          {detail.text}
+        </pre>
+      ) : null}
+      {planReview !== undefined ? (
+        <div className="space-y-1">
+          {planReview.path !== undefined ? (
+            <p className="font-mono text-[11.5px] break-all text-ink-faint">{planReview.path}</p>
+          ) : null}
+          <div
+            data-approval-plan
+            className="max-h-64 overflow-y-auto rounded-md bg-ink/[0.03] px-3 py-2 text-[13px] leading-relaxed text-ink"
+          >
+            <Markdown text={planReview.plan} mode="static" />
+          </div>
+        </div>
+      ) : null}
+      {external?.ok === true ? (
+        <div className="space-y-1">
+          <p className="text-[13px] text-ink-soft">{external.display.summary}</p>
+          {external.display.detail !== undefined ? (
+            <pre className={APPROVAL_DETAIL_WELL.replace(/^mt-2\s*/, '')}>
+              {typeof external.display.detail === 'string'
+                ? external.display.detail
+                : formatApprovalJson(external.display.detail)}
+            </pre>
+          ) : null}
+        </div>
+      ) : null}
+      {ssh !== undefined ? (
+        <div data-approval-ssh className="space-y-0.5 font-mono text-[12px] text-ink-soft">
+          <p className="break-all text-ink">{`${ssh.user}@${ssh.hostname}:${ssh.port}`}</p>
+          {ssh.proxyJump !== undefined ? (
+            <p className="break-all text-ink-faint">{t('ia.ssh.via')} {ssh.proxyJump}</p>
+          ) : null}
+          {ssh.proxyCommand !== undefined ? (
+            <p className="break-all text-ink-faint">{t('ia.ssh.proxyCommand')}: {ssh.proxyCommand}</p>
+          ) : null}
+          {ssh.fingerprint !== undefined ? (
+            <p className="break-all text-ink-faint">
+              {ssh.algorithm !== undefined ? `${ssh.algorithm} ` : ''}{ssh.fingerprint}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+      {approvalRule !== undefined ? (
+        <p data-approval-rule className="font-mono text-[11.5px] break-all text-ink-faint">
+          {approvalRule}
+        </p>
+      ) : null}
+    </div>
+  );
+});
+
 /**
  * A settled approval or question as one activity line: the decision is the
  * LABEL (what happened), the tool and action are the detail, and the time
@@ -94,6 +219,7 @@ export const HistoryLine = memo(function HistoryLine({
 }) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
+  const expandable = node.kind === 'question' || hasApprovalInspectableDetails(node);
   useFindReveal(node.id, expanded, setExpanded);
   // The icon names the KIND of record (a decision gate, a question asked);
   // the label already states the outcome, so the picture never doubles as
@@ -145,7 +271,11 @@ export const HistoryLine = memo(function HistoryLine({
   }
   return (
     <ActivityRow
-      attrs={{ 'data-history-line': true, 'data-question-history': node.kind === 'question' ? node.outcome?.kind : undefined }}
+      attrs={{
+        'data-history-line': true,
+        'data-approval-history': node.kind === 'approval' ? node.resolution?.decision : undefined,
+        'data-question-history': node.kind === 'question' ? node.outcome?.kind : undefined,
+      }}
       glyph={<Icon name={icon} />}
       tone={tone}
       label={stateLabel}
@@ -153,10 +283,12 @@ export const HistoryLine = memo(function HistoryLine({
       detail={<span title={text}>{originName === undefined ? text : `${originName} · ${text}`}</span>}
       meta={at === undefined ? undefined : <RelativeTime at={at} />}
       layout={node.kind === 'question' ? 'question' : undefined}
-      expanded={node.kind === 'question' ? expanded : undefined}
-      onToggle={node.kind === 'question' ? () => { setExpanded((value) => !value); } : undefined}
+      expanded={expandable ? expanded : undefined}
+      onToggle={expandable ? () => { setExpanded((value) => !value); } : undefined}
     >
-      {node.kind === 'question' && expanded ? (
+      {node.kind === 'approval' && expandable && expanded ? (
+        <ApprovalHistoryDetails node={node} />
+      ) : node.kind === 'question' && expanded ? (
         <div data-question-details className="space-y-4 py-2 pl-[26px] pr-2 text-[13px]">
           {stateTitle === undefined ? null : <p className="text-ink-soft">{stateTitle}</p>}
           {node.request.questions.map((item) => {
