@@ -1,6 +1,6 @@
 import { normalizeEndpointLayer } from '@kiki/protocol';
 import { IAdhocEndpointVault } from '#/session/adhocEndpoint/adhocEndpointVault';
-import { ref, type LiveRef } from '#/_base/di/instantiation';
+import { ref, type LiveRef, type ServiceIdentifier } from '#/_base/di/instantiation';
 import type { IAgentScopeHandle } from '#/_base/di/scope';
 import { IWorkAdmissionService } from '#/app/workAdmission/workAdmission';
 import type { Runtime, RuntimeWorkspaceRoots } from '#/runtime/runtime';
@@ -1437,22 +1437,19 @@ function watchQueuedResume(
   signal: AbortSignal,
   onQueued: () => void,
 ): (() => void) | undefined {
-  let childPrompts: IAgentPromptService;
-  let childEvents: IEventBus;
-  let childWire: IWireService;
-  let childCompaction: IAgentFullCompactionService | undefined;
-  try {
-    childPrompts = child.accessor.get(IAgentPromptService);
-    childEvents = child.accessor.get(IEventBus);
-    childWire = child.accessor.get(IWireService);
+  const getOptional = <T>(id: ServiceIdentifier<T>): T | undefined => {
     try {
-      childCompaction = child.accessor.get(IAgentFullCompactionService);
-    } catch {
-      childCompaction = undefined;
+      return child.accessor.get(id);
+    } catch (error) {
+      if (error instanceof Error && error.message === `[invokeFunction] unknown service '${String(id)}'`) return undefined;
+      throw error;
     }
-  } catch {
-    return undefined;
-  }
+  };
+  const childPrompts = getOptional(IAgentPromptService);
+  const childEvents = getOptional(IEventBus);
+  const childWire = getOptional(IWireService);
+  if (childPrompts === undefined || childEvents === undefined || childWire === undefined) return undefined;
+  const childCompaction = getOptional(IAgentFullCompactionService);
   let stopped = false;
   const subs: Array<{ dispose(): void }> = [];
   const isQueuedBehind = (): boolean => {
