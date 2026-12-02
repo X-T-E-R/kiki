@@ -397,7 +397,7 @@ export function historyArchiveSeed(getCore: () => Scope, getTranscript: () => Tr
                 page.incomplete, page.indexState.state === 'ready' ? undefined : 'index_not_ready',
               ].filter((gap): gap is string => gap !== undefined) },
             } : page;
-            return sessionId === undefined ? withoutPrivateSessions(projected, sessionIndex, workspaceId) : projected;
+            return await (sessionId === undefined ? withoutPrivateSessions(projected, sessionIndex, workspaceId) : projected);
           }
           unavailablePage = page;
         } catch (error) {
