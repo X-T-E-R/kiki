@@ -11,6 +11,7 @@
  */
 
 import type { Session, Workspace } from '@kiki/protocol';
+import type { TextPresentation } from '@kiki/transcript';
 
 import { conversationRefLink, type ConversationLinkSpace } from '../sessions/conversationLinks';
 import { sessionIsExecuting } from '../sessions/sessionList';
@@ -336,9 +337,23 @@ export function prepareThreadRefContext(
   return { text: prepared, presentation: prepared === text ? undefined : { spans: [{ start: text.length, end: prepared.length, kind: 'context' }] } };
 }
 
-/** Unknown historical text is not evidence of a generated context block. */
-export function stripThreadRefContext(text: string): string {
-  return text;
+/**
+ * Remove only generated context spans while retaining user-authored references.
+ */
+export function stripThreadRefContext(text: string, presentation?: TextPresentation): string {
+  const contexts = (presentation?.spans ?? []).filter((span) => span.kind === 'context')
+    .toSorted((left, right) => left.start - right.start);
+  if (contexts.length === 0) return text;
+  let cursor = 0;
+  const output: string[] = [];
+  for (const span of contexts) {
+    const start = Math.max(cursor, Math.min(span.start, text.length));
+    const end = Math.max(start, Math.min(span.end, text.length));
+    output.push(text.slice(cursor, start));
+    cursor = end;
+  }
+  output.push(text.slice(cursor));
+  return output.join('');
 }
 
 // ---- composer editing ----

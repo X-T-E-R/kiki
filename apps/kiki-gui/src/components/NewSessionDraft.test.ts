@@ -3015,6 +3015,40 @@ describe('new-session idempotent creation_id intent and error recovery', () => {
     expect(navigate).toHaveBeenCalledWith(`/s/session_${creationId}`, expect.anything(), expect.any(Function));
   });
 
+  it('shows only the user prompt during the first-message handoff', async () => {
+    const userText = 'Open /s/example';
+    const prompt = userText + '\n\n<thread_refs>generated</thread_refs>';
+    const presentation = { spans: [{ start: userText.length, end: prompt.length, kind: 'context' as const }] };
+    const shell = document.createElement('div');
+    shell.className = 'conversation-shell';
+    shell.setAttribute('data-phase', 'active');
+    shell.innerHTML = '<div class="conversation-body"></div>';
+    document.body.append(shell);
+    const originalTransition = Object.getOwnPropertyDescriptor(document, 'startViewTransition');
+    const finished = new Promise<void>(() => {});
+    let update: Promise<unknown> | undefined;
+    Object.defineProperty(document, 'startViewTransition', {
+      configurable: true,
+      value: (callback: () => Promise<unknown>) => {
+        update = callback();
+        return { ready: Promise.resolve(), finished };
+      },
+    });
+    try {
+      await renderDraft();
+      const state = await settleDraft((value) => value.selectionReady);
+      await act(async () => { await state.send(prompt, [], { presentation }); await update; });
+      expect(document.querySelector('.kiki-handoff-ghost')?.textContent).toBe(userText);
+      expect(navigate.mock.calls[0]?.[1].state).toMatchObject({ initialPrompt: prompt, initialPresentation: presentation });
+    } finally {
+      if (originalTransition === undefined) Reflect.deleteProperty(document, 'startViewTransition');
+      else Object.defineProperty(document, 'startViewTransition', originalTransition);
+      document.documentElement.removeAttribute('data-kiki-handoff');
+      document.querySelector('.kiki-handoff-ghost')?.remove();
+      shell.remove();
+    }
+  });
+
   it.each(['open', 'retry'] as const)('survives refresh with frozen body, handoff, and prompt id, then %s after a completed GET', async (action) => {
     client.createSession.mockRejectedValueOnce(new ApiError({
       code: -2,
@@ -3023,19 +3057,21 @@ describe('new-session idempotent creation_id intent and error recovery', () => {
     }));
 
     const attachment = { kind: 'file' as const, path: '/workspace/input.txt', name: 'input.txt', isDir: false };
-    const presentation = { spans: [{ start: 0, end: 8, kind: 'selection' as const, quote: 'Preserve' }] };
+    const userText = 'Preserve through reload /s/example';
+    const prompt = userText + '\n\n<thread_refs>generated</thread_refs>';
+    const presentation = { spans: [{ start: userText.length, end: prompt.length, kind: 'context' as const }] };
     await renderDraft();
     let state = await settleDraft((value) => value.selectionReady);
     await act(async () => {
       state.setCwd('/workspace/original');
-      state.updateDraft('Preserve through reload');
+      state.updateDraft(userText);
       state.setAttachments([attachment]);
       state.setPermissionMode('review');
       state.setPlanMode(true);
     });
-    state = await settleDraft((value) => value.cwd === '/workspace/original' && value.draft === 'Preserve through reload');
+    state = await settleDraft((value) => value.cwd === '/workspace/original' && value.draft === userText);
 
-    await act(async () => { await state.send(state.draft, state.attachments, { presentation }); });
+    await act(async () => { await state.send(prompt, state.attachments, { presentation }); });
     state = latestDraftState!;
     const firstBody = client.createSession.mock.calls[0]![0] as SessionCreate;
     const creationId = firstBody.creation_id!;
@@ -3044,7 +3080,7 @@ describe('new-session idempotent creation_id intent and error recovery', () => {
     const persisted = JSON.parse(localStorage.getItem('kiki.draft.new.intent.local') ?? 'null') as Record<string, unknown>;
     expect(persisted['body']).toEqual(firstBody);
     expect(persisted['handoff']).toMatchObject({
-      initialPrompt: 'Preserve through reload',
+      initialPrompt: prompt,
       initialAttachments: [attachment],
       initialPresentation: presentation,
       initialPromptId,
@@ -3055,7 +3091,7 @@ describe('new-session idempotent creation_id intent and error recovery', () => {
     await unmountDraft();
     await renderDraft();
     state = await settleDraft((value) => value.selectionReady);
-    expect(state.draft).toBe('Preserve through reload');
+    expect(state.draft).toBe(userText);
     expect(state.creationNotice).toContain('Creation is not confirmed yet');
     expect(state.createdSessionId).toBe(`session_${creationId}`);
 
@@ -3080,7 +3116,7 @@ describe('new-session idempotent creation_id intent and error recovery', () => {
     expect(client.createSession).toHaveBeenCalledTimes(1);
     expect(navigate).toHaveBeenCalledWith(`/s/session_${creationId}`, expect.objectContaining({
       state: expect.objectContaining({
-        initialPrompt: 'Preserve through reload',
+        initialPrompt: prompt,
         initialAttachments: [attachment],
         initialPresentation: presentation,
         initialPromptId,
@@ -3088,6 +3124,7 @@ describe('new-session idempotent creation_id intent and error recovery', () => {
         planMode: true,
       }),
     }), expect.any(Function));
+    expect(readDraft(`session_${creationId}`)).toBe(userText);
     expect(state.draft).toBe('Edited after reload');
   });
 

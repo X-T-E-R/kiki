@@ -1,6 +1,7 @@
 /** Per-session composer drafts: in-memory for this app run, optionally mirrored to `kiki.drafts`. */
 
 import type { DeferredAppendTiming, ModelSwitchMode, PermissionMode, PromptPlanGate, PromptSkillActivation } from '@kiki/protocol';
+import { readTextPresentation } from '@kiki/transcript';
 
 import { parseExecutionChoice, type ExecutionChoice } from './executionSelection';
 import {
@@ -11,6 +12,7 @@ import {
   type ImageAttachment,
 } from './attachments';
 import type { SelectionAnnotation, SelectionQuote } from './selectionQuote';
+import { stripThreadRefContext } from './threadRefs';
 import { readSettings, settingsSnapshot } from '../settings/settings';
 import { spaceStorage, spaceStorageKey, spaceStorageKeyForHome, type SpaceStorage } from '../storage/spaceStorage';
 
@@ -928,7 +930,9 @@ export function recoverSubmittedDraft(key: string, text: string, attachments: re
 
 export function restorePromptToDraft(sessionId: string, content: readonly import('@kiki/protocol').MessageContent[]): void {
   invalidatePendingSubmissionRetry(sessionId);
-  const text = content.filter((part) => part.type === 'text').map((part) => part.text).join('\n\n');
+  const text = content.flatMap((part) => part.type === 'text'
+    ? [stripThreadRefContext(part.text, readTextPresentation(part.presentation))]
+    : []).join('\n\n');
   const restored: ComposerAttachment[] = content.flatMap((part): ComposerAttachment[] => {
     if (part.type !== 'image' && part.type !== 'video' && part.type !== 'audio' && part.type !== 'file') return [];
     return [{ kind: 'retained', name: part.name ?? (part.type === 'file' ? part.file_id : part.type), content: part }];

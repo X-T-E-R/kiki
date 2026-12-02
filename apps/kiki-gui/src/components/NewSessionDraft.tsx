@@ -33,6 +33,7 @@ import {
   qualifyPlaceDraftKey,
   readDraft,
   readNewSessionDraft,
+  stripThreadRefContext,
   writeComposerState,
   writeDraft,
   writeNewSessionDraft,
@@ -1216,7 +1217,9 @@ export function useNewSessionDraft({
         // SessionView can safely recover the initial prompt and attachments from Draft(session.id).
         const recoveryText = handoff.initialSkill !== undefined
           ? (handoff.initialSkill.userInput ?? `/${handoff.initialSkill.name}${handoff.initialSkill.args === '' ? '' : ` ${handoff.initialSkill.args}`}`)
-          : handoff.initialPrompt;
+          : handoff.initialPrompt === undefined
+            ? undefined
+            : stripThreadRefContext(handoff.initialPrompt, handoff.initialPresentation);
         const sessionDraftKey = qualifyPlaceDraftKey(scopeId, session.id);
         if (recoveryText !== undefined && recoveryText !== '') {
           writeDraft(sessionDraftKey, recoveryText);
@@ -1274,6 +1277,7 @@ export function useNewSessionDraft({
           try {
             runNewSessionHandoff({
               text: handoff.initialPrompt,
+              presentation: handoff.initialPresentation,
               navigate: () => {
                 if (intent.cancelled) { finish(false); return; }
                 void Promise.resolve().then(() => navigateToSession(() => { finish(false); })).then(() => {

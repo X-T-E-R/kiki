@@ -44,7 +44,7 @@ import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type P
 
 import type { CronDeliveryMode, DeferredAppendTiming, Task } from '@kiki/protocol';
 import type { I18nKey } from '@kiki/session-core/i18n';
-import { parseSelectionCarryovers, selectionCarryoverPreviewText, stripThreadRefContext } from '@kiki/session-core/composer';
+import { parseSelectionCarryovers, selectionCarryoverPreviewText } from '@kiki/session-core/composer';
 import type { MediaRef } from '@kiki/session-core/composer/media';
 import { isOrdinaryQueueItem, replaceAgentRefs, type QueuedPromptPreview, type TranscriptDetailStatus } from '@kiki/session-core/session';
 import type { TranscriptGlobalEntityCoverage } from '@kiki/transcript';
@@ -168,9 +168,7 @@ export function QueueHeaderSummary({
   const previewText = useMemo(() => {
     if (first === undefined) return '';
     const carry = parseSelectionCarryovers(first.text, first.presentation);
-    return stripThreadRefContext(
-      selectionCarryoverPreviewText({ ...carry, body: stripThreadRefContext(carry.body) }),
-    ).trim();
+    return selectionCarryoverPreviewText(carry).trim();
   }, [first]);
   const hasMedia = (first?.media?.length ?? 0) > 0;
   const heldDeliveryMode =
@@ -224,7 +222,7 @@ const QUEUED_CONTENT_ROOTS: readonly string[] = ['content'];
 function QueuedMessageContent({ item }: { readonly item: QueuedPromptPreview }) {
   const { t } = useI18n();
   const carry = parseSelectionCarryovers(item.text, item.presentation);
-  const body = stripThreadRefContext(carry.body);
+  const body = carry.body;
   const hasBody = body.trim() !== '';
   const hasCarry = carry.quotes.length > 0 || carry.annotations.length > 0;
   const hasMedia = (item.media?.length ?? 0) > 0;

@@ -5438,7 +5438,7 @@ boundExecution,
       ? submission.userInput ?? `/${submission.name}${submission.args === '' ? '' : ` ${submission.args}`}`
       : submission.text;
     if (draftRef.current === '') {
-      updateDraft(stripThreadRefContext(text));
+      updateDraft(stripThreadRefContext(text, submission.kind === 'prompt' ? submission.presentation : undefined));
       updateAttachments(submission.attachments);
     }
     void actions.send(text, submission.attachments, {
