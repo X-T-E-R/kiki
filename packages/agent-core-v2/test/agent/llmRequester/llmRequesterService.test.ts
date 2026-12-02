@@ -4872,7 +4872,7 @@ describe('Agent requester Anthropic message-threads multi-step loop', () => {
       ]);
     });
 
-    const baseUrl = 'https://api.example.test';
+    const baseUrl = 'https://api.anthropic.com';
     const model: Model = {
       ...createRequester({ value: 0 }, null).model,
       name: 'claude-sonnet-4-6',
@@ -5029,7 +5029,7 @@ describe('Agent requester Anthropic message-threads multi-step loop', () => {
       ]);
     });
 
-    const baseUrl = 'https://api.example.test';
+    const baseUrl = 'https://api.anthropic.com';
     const model: Model = {
       ...createRequester({ value: 0 }, null).model,
       name: 'claude-sonnet-4-6',
@@ -5150,7 +5150,7 @@ describe('Agent requester Anthropic message-threads multi-step loop', () => {
       ]);
     });
 
-    const baseUrl = 'https://api.example.test';
+    const baseUrl = 'https://api.anthropic.com';
     const model: Model = {
       ...createRequester({ value: 0 }, null).model,
       name: 'claude-sonnet-4-6',

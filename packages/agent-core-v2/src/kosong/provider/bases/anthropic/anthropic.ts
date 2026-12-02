@@ -1560,11 +1560,12 @@ export class AnthropicChatProvider implements ChatProvider {
       );
     };
 
-    const normalizedEndpoint = (this._baseUrl ?? 'https://api.anthropic.com').replace(/\/$/, '');
+    const normalizedEndpoint = client.baseURL?.replace(/\/$/, '');
     const targetKey = `${normalizedEndpoint}\0${this._model}`;
     const threadScopeKey = options?.threadScopeKey ?? metadata?.['user_id'];
     const threadingActive =
       this._messageThreadsMode === 'auto' &&
+      normalizedEndpoint === 'https://api.anthropic.com' &&
       threadScopeKey !== undefined &&
       threadScopeKey.length > 0 &&
       !this._threadTracker.isTargetUnsupported(targetKey);
