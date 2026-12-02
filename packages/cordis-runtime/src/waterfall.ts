@@ -40,6 +40,7 @@ export async function guardedWaterfall<T>(
     let timer: ReturnType<typeof setTimeout> | undefined;
     let abort: (() => void) | undefined;
     const admitted = () => dispatchAdmitted() && listener.admitted();
+    const continueDownstream = () => downstream ??= run(index + 1, value);
     const report = (kind: WaterfallViolationReport['kind'], detail?: string) => {
       const diagnostic = { pluginId, eventName, kind, syncDurationMs, totalDurationMs: performance.now() - started, detail };
       violations.push(diagnostic);
@@ -86,11 +87,11 @@ export async function guardedWaterfall<T>(
       open = false;
       if (!admitted()) {
         report('revoked_late_return');
-        return downstream ?? run(index + 1, value);
+        return await continueDownstream();
       }
       if (returned === interrupted || performance.now() >= deadline) {
         report('async_timeout');
-        return downstream ?? run(index + 1, value);
+        return await continueDownstream();
       }
       if (!called) {
         const veto = returned === undefined ? value : validate(returned as T);
@@ -98,12 +99,12 @@ export async function guardedWaterfall<T>(
         vetoedByPluginId = pluginId;
         return veto;
       }
-      const after = await (downstream ?? run(index + 1, value));
+      const after = await continueDownstream();
       return admitted() && returned !== undefined && returned !== after ? validate(returned as T) : after;
     } catch (error) {
       open = false;
       if (!(error instanceof CordisContinuationError)) report('unhandled_exception', error instanceof Error ? error.message : String(error));
-      return downstream ?? run(index + 1, value);
+      return await continueDownstream();
     } finally {
       open = false;
       if (timer !== undefined) clearTimeout(timer);
