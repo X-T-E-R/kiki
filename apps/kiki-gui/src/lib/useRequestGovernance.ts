@@ -1,9 +1,16 @@
-import { useEffect } from 'react';
+import { useCallback, useEffect } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import type { RequestGovernanceSnapshot } from '@kiki/protocol';
 import { useConnection } from '../state/connection';
 
 const ACTIVE_POLL_MS = 1000;
 const IDLE_BACKGROUND_POLL_MS = 30_000;
+
+export interface SessionGovernanceQueuedInfo {
+  readonly waitedMs: number;
+  readonly modelId?: string;
+  readonly blockingRules?: readonly string[];
+}
 
 /**
  * The shared governance snapshot. `enabled` lets a consumer mount the poll
@@ -63,4 +70,41 @@ export function useRequestGovernance(options?: {
     };
   }, [enabled, background, klient, queryClient, scopeId, wsStatus]);
   return { snapshot: query.data, stale: query.isError || wsStatus !== 'open', loading: available && query.isPending };
+}
+
+/**
+ * Leaf-scoped governance wait projection for `<ComposerWorkingLine />`.
+ * Subscribes with a narrow `select` so 1s active polling never re-renders
+ * enclosing `SessionView` or `<Composer />` trees while streaming.
+ */
+export function useSessionGovernanceQueue(
+  sessionId: string | undefined,
+  options?: { readonly enabled?: boolean },
+): SessionGovernanceQueuedInfo | undefined {
+  const { client, scopeId } = useConnection();
+  const available = typeof client.getRequestGovernance === 'function';
+  const enabled = available && sessionId !== undefined && (options?.enabled ?? true);
+  const select = useCallback(
+    (snapshot: RequestGovernanceSnapshot): SessionGovernanceQueuedInfo | undefined => {
+      if (sessionId === undefined) return undefined;
+      const waiting = snapshot.waiting?.filter((row) => row.sessionId === sessionId);
+      if (waiting === undefined || waiting.length === 0) return undefined;
+      const longest = waiting.reduce((max, cur) => (cur.waitedMs > max.waitedMs ? cur : max), waiting[0]!);
+      return {
+        waitedMs: longest.waitedMs,
+        modelId: longest.modelId,
+        blockingRules: longest.blockingRules,
+      };
+    },
+    [sessionId],
+  );
+  const query = useQuery({
+    queryKey: ['request-governance', scopeId],
+    queryFn: () => client.getRequestGovernance(),
+    refetchInterval: ACTIVE_POLL_MS,
+    retry: false,
+    enabled,
+    select,
+  });
+  return enabled ? query.data : undefined;
 }

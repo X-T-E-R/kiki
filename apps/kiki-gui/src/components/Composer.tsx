@@ -398,11 +398,95 @@ const EMPTY_DRAFT_SKILLS: {
 const EMPTY_SKILL_SPANS: readonly ComposerSkillSpan[] = [];
 const EMPTY_CONVERSATION_REFS: readonly ReturnType<typeof findConversationRefs>[number][] = [];
 const EMPTY_AGENT_REFS: readonly ReturnType<typeof findAgentRefs>[number][] = [];
+const EMPTY_BACKDROP_TOKENS: readonly {
+  readonly start: number;
+  readonly end: number;
+  readonly raw: string;
+  readonly kind: string;
+  readonly profile: string | undefined;
+}[] = [];
 const EMPTY_OVERLAY_TOKENS: readonly ComposerReferenceLabel[] = [];
 const EMPTY_STRING_IDS: readonly string[] = [];
 
-function hasSpecialDraftSyntax(draft: string): boolean {
-  return draft.includes('/') || draft.includes('@') || draft.includes('[[');
+function hasConversationRefCandidate(draft: string): boolean {
+  return draft.includes('kiki://')
+    || draft.includes('/s/')
+    || draft.includes('/r/')
+    || draft.includes('/rooms/')
+    || draft.includes('://');
+}
+
+function hasLeadingOrInlineSlash(draft: string): boolean {
+  return draft.includes('/') && /(?:^|\s)\//.test(draft);
+}
+
+function tokenSliceHasSpecialSyntax(slice: string): boolean {
+  if (slice.includes('@') || slice.includes('[[')) return true;
+  if (!slice.includes('/')) return false;
+  return /(?:^|[\s([（「“"'])\//.test(slice)
+    || slice.includes('://')
+    || slice.includes('/s/')
+    || slice.includes('/r/')
+    || slice.includes('/rooms/');
+}
+
+function expandTokenNeighborhood(text: string, start: number, end: number, includePrecedingToken: boolean): string {
+  let left = Math.max(0, Math.min(start, text.length));
+  if (includePrecedingToken && left > 0) {
+    while (left > 0 && /\s/.test(text[left - 1] ?? '')) left -= 1;
+  }
+  while (left > 0 && !/\s/.test(text[left - 1] ?? '')) left -= 1;
+  let right = Math.max(left, Math.min(end, text.length));
+  while (right < text.length && !/\s/.test(text[right] ?? '')) right += 1;
+  return text.slice(left, right);
+}
+
+/**
+ * True only when the active edit or cursor neighborhood creates, modifies,
+ * completes, or deletes a slash command/skill, `@` mention, or conversation/agent
+ * reference token (or when a trigger menu is already open). Plain prose edits in
+ * a draft that already contains an earlier file path (`C:/...`, `/api/...`) or
+ * `@ref` return false so typing stays on the zero-render coalesce path.
+ */
+export function isSpecialSyntaxEdit(
+  prevText: string,
+  nextText: string,
+  cursor: number,
+  menuOpen: boolean,
+): boolean {
+  if (menuOpen) return true;
+  if (parseSlashTrigger(nextText, cursor) !== null || parseMentionTrigger(nextText, cursor) !== null) {
+    return true;
+  }
+  const minLen = Math.min(prevText.length, nextText.length);
+  let prefix = 0;
+  while (prefix < minLen && prevText[prefix] === nextText[prefix]) {
+    prefix += 1;
+  }
+  let suffix = 0;
+  const maxSuffix = minLen - prefix;
+  while (
+    suffix < maxSuffix &&
+    prevText[prevText.length - 1 - suffix] === nextText[nextText.length - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+  const prevEnd = prevText.length - suffix;
+  const nextEnd = nextText.length - suffix;
+  const inserted = nextText.slice(prefix, nextEnd);
+  const deleted = prevText.slice(prefix, prevEnd);
+  // Typing or deleting whitespace right after `/review` or `@agent` completes
+  // or re-opens that token; check the immediately preceding token only when
+  // the edit sits flush against a non-whitespace character (not after an
+  // existing space separating an earlier path from new prose).
+  const touchesBoundaryFromPrevToken =
+    prefix > 0 &&
+    !/\s/.test(prevText[prefix - 1] ?? '') &&
+    ((inserted.length > 0 && /\s/.test(inserted[0] ?? '')) || (deleted.length > 0 && /\s/.test(deleted[0] ?? '')));
+  const prevSlice = expandTokenNeighborhood(prevText, prefix, prevEnd, touchesBoundaryFromPrevToken);
+  if (tokenSliceHasSpecialSyntax(prevSlice)) return true;
+  const nextSlice = expandTokenNeighborhood(nextText, prefix, nextEnd, touchesBoundaryFromPrevToken);
+  return tokenSliceHasSpecialSyntax(nextSlice);
 }
 
 /**
@@ -418,7 +502,7 @@ export function Composer(props: Parameters<typeof ComposerFull>[0]) {
     deferSecondaryBoot &&
     props.sessionId !== undefined &&
     props.needsYou === undefined &&
-    props.value === '' &&
+    (props.readDraftValue?.() ?? props.value) === '' &&
     props.queueEditing !== true &&
     props.messageEditing !== true
   ) {
@@ -462,6 +546,8 @@ function ComposerFull({
   sendDisabledTitle,
   disabledPlaceholder,
   value,
+  valueRevision,
+  readDraftValue,
   onChange,
   model,
   defaultModel,
@@ -566,6 +652,15 @@ function ComposerFull({
   disabledPlaceholder?: string;
   /** Controlled text (App owns per-session drafts). */
   value: string;
+  /**
+   * Optional monotonic revision bumped only on authoritative parent-driven
+   * draft changes (clear after send, recovery, queue edit, session switch).
+   * Allows parent workspaces to keep typing updates in refs without
+   * re-rendering the enclosing view on every keystroke or coalesce flush.
+   */
+  valueRevision?: number;
+  /** Live draft reader used on mount when the parent keeps typing out of React state. */
+  readDraftValue?: () => string;
   onChange: (text: string) => void;
   model: string | undefined;
   /** The session's bound model, when set. */
@@ -913,19 +1008,41 @@ function ComposerFull({
   // Phone contract: the IME's Enter is the newline key (sending belongs to
   // the button), and the input text stays ≥16px so iOS never zooms on focus.
   const coarsePointer = useCoarsePointer();
-  // Mirror the controlled `value` locally and coalesce plain prose typing
-  // updates behind a short trailing timer + `startDraftTransition` so
-  // CodeMirror paints each keystroke immediately without blocking rAF on a
-  // full Composer + SessionView re-render. Slash/mention/link triggers, IME
-  // composition, and external resets still update synchronously; `liveTextRef`
-  // always holds the latest keystroke and is passed to `ComposerInput` so a
-  // deferred local commit can never clobber newer characters.
+  // Mirror the controlled `value` locally and coalesce plain prose typing and
+  // Chinese IME composition/commits behind a short trailing timer +
+  // `startDraftTransition` so CodeMirror paints every keystroke with zero
+  // intermediate Composer/SessionView renders. Active slash/mention/link edits
+  // and external resets still sync immediately; `liveTextRef` always holds the
+  // latest keystroke and is passed to `ComposerInput` so a deferred commit can
+  // never clobber newer characters or active IME preedit DOM.
   const normalizedPropValue = normalizeComposerText(value);
+  const initialDraftValue = normalizeComposerText(readDraftValue !== undefined ? readDraftValue() : value);
+  // Strictly storage-owner-scoped (`sessionId:connectionId:scopeId:agentId`):
+  // never include `queueEditing`, `messageEditing`, or `attachmentScopeKey`,
+  // because `SessionView` already saves and restores parked drafts across
+  // queue/message edits via `updateDraft` + `valueRevision`.
+  const draftOwnerKey = `${sessionId ?? ''}:${connectionId ?? ''}:${scopeId}:${agentId}`;
   const [, startDraftTransition] = useTransition();
-  const [localText, setLocalText] = useState(normalizedPropValue);
-  const liveTextRef = useRef(normalizedPropValue);
+  const [localText, setLocalText] = useState(initialDraftValue);
+  const localTextRef = useRef(localText);
+  const liveTextRef = useRef(initialDraftValue);
+  const lastCommittedRef = useRef(initialDraftValue);
+  const lastEmittedRef = useRef(initialDraftValue);
+  const externalValueRef = useRef(initialDraftValue);
+  const externalRevisionRef = useRef(0);
+  const externalResetDuringCompositionRef = useRef(false);
   const pendingEmitsRef = useRef<string[]>([]);
+  const prevDraftOwnerRef = useRef(draftOwnerKey);
   const prevPropValueRef = useRef(normalizedPropValue);
+  const prevValueRevisionRef = useRef(valueRevision);
+  const onChangeRef = useRef(onChange);
+  const composingRef = useRef(false);
+  const compositionStartTextRef = useRef(initialDraftValue);
+  const undoStackRef = useRef<ComposerUndoEntry[]>([]);
+  const redoStackRef = useRef<ComposerUndoEntry[]>([]);
+  const lastCursorRef = useRef(0);
+  const textareaRef = useRef<ComposerInputHandle>(null);
+  const menuRef = useRef<ComposerMenu | null>(null);
   const draftSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cancelDraftSyncTimer = useCallback(() => {
     if (draftSyncTimerRef.current !== null) {
@@ -933,50 +1050,172 @@ function ComposerFull({
       draftSyncTimerRef.current = null;
     }
   }, []);
-  if (prevPropValueRef.current !== normalizedPropValue) {
-    prevPropValueRef.current = normalizedPropValue;
-    const echoIndex = pendingEmitsRef.current.indexOf(normalizedPropValue);
-    if (echoIndex >= 0) {
-      pendingEmitsRef.current.splice(0, echoIndex + 1);
-    } else {
-      cancelDraftSyncTimer();
-      pendingEmitsRef.current.length = 0;
-      liveTextRef.current = normalizedPropValue;
-      if (localText !== normalizedPropValue) setLocalText(normalizedPropValue);
-    }
-  }
-  const text = localText;
+  const readAuthoritativeLiveText = useCallback(
+    () => normalizeComposerText(textareaRef.current?.value ?? liveTextRef.current),
+    [],
+  );
+  const draftOwnerChanged = prevDraftOwnerRef.current !== draftOwnerKey;
+  const nextOwnerDraft = draftOwnerChanged
+    ? normalizeComposerText(readDraftValue !== undefined ? readDraftValue() : value)
+    : null;
+  const shouldCheckExternalReset =
+    !draftOwnerChanged &&
+    (valueRevision !== undefined
+      ? prevValueRevisionRef.current !== valueRevision
+      : prevPropValueRef.current !== normalizedPropValue);
+  const echoIndex =
+    shouldCheckExternalReset && valueRevision === undefined
+      ? pendingEmitsRef.current.indexOf(normalizedPropValue)
+      : -1;
+  const isAuthoritativeReset = shouldCheckExternalReset && echoIndex < 0;
+  const renderExternalValue = draftOwnerChanged
+    ? nextOwnerDraft!
+    : isAuthoritativeReset
+      ? normalizedPropValue
+      : externalValueRef.current;
+  const renderExternalRevision = externalRevisionRef.current + (draftOwnerChanged || isAuthoritativeReset ? 1 : 0);
+  const text = draftOwnerChanged
+    ? nextOwnerDraft!
+    : isAuthoritativeReset
+      ? normalizedPropValue
+      : localText;
   const emitChange = useCallback((next: string) => {
-    pendingEmitsRef.current.push(next);
-    if (pendingEmitsRef.current.length > 64) {
-      pendingEmitsRef.current.splice(0, pendingEmitsRef.current.length - 64);
+    lastEmittedRef.current = next;
+    if (valueRevision === undefined) {
+      const lastExpected = pendingEmitsRef.current.length > 0
+        ? pendingEmitsRef.current.at(-1)
+        : prevPropValueRef.current;
+      if (next !== lastExpected) {
+        pendingEmitsRef.current.push(next);
+        if (pendingEmitsRef.current.length > 64) {
+          pendingEmitsRef.current.splice(0, pendingEmitsRef.current.length - 64);
+        }
+      }
     }
-    onChange(next);
-  }, [onChange]);
+    onChangeRef.current(next);
+  }, [valueRevision]);
+  const clearDraftLocally = useCallback(() => {
+    cancelDraftSyncTimer();
+    pendingEmitsRef.current.length = 0;
+    liveTextRef.current = '';
+    lastCommittedRef.current = '';
+    externalValueRef.current = '';
+    externalRevisionRef.current += 1;
+    if (localTextRef.current !== '') setLocalText('');
+    if (!composingRef.current) {
+      textareaRef.current?.setValueAndCursor('', 0);
+    }
+    emitChange('');
+  }, [cancelDraftSyncTimer, emitChange]);
+  const cancelQueueOrMessageEdit = useCallback(() => {
+    cancelDraftSyncTimer();
+    pendingEmitsRef.current.length = 0;
+    lastEmittedRef.current = lastCommittedRef.current;
+    onQueueEditCancel?.();
+  }, [cancelDraftSyncTimer, onQueueEditCancel]);
   const flushDraftSync = useCallback(() => {
     cancelDraftSyncTimer();
     const latest = liveTextRef.current;
+    lastCommittedRef.current = latest;
     startDraftTransition(() => {
       setLocalText(latest);
-      emitChange(latest);
+      if (latest !== lastEmittedRef.current) {
+        emitChange(latest);
+      }
     });
   }, [cancelDraftSyncTimer, emitChange, startDraftTransition]);
-  useEffect(() => () => {
+  useLayoutEffect(() => {
+    if (prevDraftOwnerRef.current !== draftOwnerKey) {
+      cancelDraftSyncTimer();
+      if (lastCommittedRef.current !== lastEmittedRef.current) {
+        const committed = lastCommittedRef.current;
+        lastEmittedRef.current = committed;
+        onChangeRef.current(committed);
+      }
+      prevDraftOwnerRef.current = draftOwnerKey;
+      prevPropValueRef.current = normalizedPropValue;
+      prevValueRevisionRef.current = valueRevision;
+      pendingEmitsRef.current.length = 0;
+      undoStackRef.current = [];
+      redoStackRef.current = [];
+      lastCursorRef.current = 0;
+      composingRef.current = false;
+      externalResetDuringCompositionRef.current = false;
+      const committedOwnerDraft = nextOwnerDraft ?? normalizeComposerText(readDraftValue !== undefined ? readDraftValue() : value);
+      liveTextRef.current = committedOwnerDraft;
+      lastCommittedRef.current = committedOwnerDraft;
+      lastEmittedRef.current = committedOwnerDraft;
+      compositionStartTextRef.current = committedOwnerDraft;
+      externalValueRef.current = committedOwnerDraft;
+      externalRevisionRef.current = renderExternalRevision;
+      localTextRef.current = committedOwnerDraft;
+      onChangeRef.current = onChange;
+      if (localText !== committedOwnerDraft) setLocalText(committedOwnerDraft);
+      return;
+    }
+    onChangeRef.current = onChange;
+    if (
+      valueRevision !== undefined
+        ? prevValueRevisionRef.current !== valueRevision
+        : prevPropValueRef.current !== normalizedPropValue
+    ) {
+      prevPropValueRef.current = normalizedPropValue;
+      prevValueRevisionRef.current = valueRevision;
+      const committedEchoIndex = valueRevision !== undefined ? -1 : pendingEmitsRef.current.indexOf(normalizedPropValue);
+      if (committedEchoIndex >= 0) {
+        pendingEmitsRef.current.splice(0, committedEchoIndex + 1);
+        localTextRef.current = localText;
+      } else {
+        cancelDraftSyncTimer();
+        pendingEmitsRef.current.length = 0;
+        liveTextRef.current = normalizedPropValue;
+        lastCommittedRef.current = normalizedPropValue;
+        lastEmittedRef.current = normalizedPropValue;
+        externalValueRef.current = normalizedPropValue;
+        externalRevisionRef.current = renderExternalRevision;
+        localTextRef.current = normalizedPropValue;
+        if (composingRef.current) {
+          externalResetDuringCompositionRef.current = true;
+        }
+        if (localText !== normalizedPropValue) setLocalText(normalizedPropValue);
+      }
+    } else {
+      prevPropValueRef.current = normalizedPropValue;
+      localTextRef.current = localText;
+    }
+  });
+  useLayoutEffect(() => () => {
     cancelDraftSyncTimer();
+    if (lastCommittedRef.current !== lastEmittedRef.current) {
+      const committed = lastCommittedRef.current;
+      lastEmittedRef.current = committed;
+      onChangeRef.current(committed);
+    }
   }, [cancelDraftSyncTimer]);
-  const commitText = useCallback((nextText: string, urgent = false) => {
+  const commitText = useCallback((
+    nextText: string,
+    options?: {
+      readonly urgent?: boolean;
+      readonly cursor?: number;
+      readonly prevForSyntax?: string;
+      readonly fromComposition?: boolean;
+    },
+  ) => {
+    if (composingRef.current) {
+      cancelDraftSyncTimer();
+      return;
+    }
     const normalized = normalizeComposerText(nextText);
     const prevLive = liveTextRef.current;
     liveTextRef.current = normalized;
-    if (composingRef.current) {
-      cancelDraftSyncTimer();
-      pendingEmitsRef.current.length = 0;
-      setLocalText(normalized);
-      onChange(normalized);
-      return;
-    }
-    const syntaxEdge = hasSpecialDraftSyntax(prevLive) || hasSpecialDraftSyntax(normalized);
-    if (urgent || syntaxEdge) {
+    lastCommittedRef.current = normalized;
+    const urgent = options?.urgent === true;
+    const fromComposition = options?.fromComposition === true;
+    const prevForSyntax = options?.prevForSyntax ?? prevLive;
+    const cursor = options?.cursor ?? normalized.length;
+    const syntaxEdge = isSpecialSyntaxEdit(prevForSyntax, normalized, cursor, menuRef.current !== null);
+    const emptyEdgeChanged = (localTextRef.current.trim() === '') !== (normalized.trim() === '');
+    if (urgent || syntaxEdge || (fromComposition && emptyEdgeChanged)) {
       cancelDraftSyncTimer();
       setLocalText(normalized);
       startDraftTransition(() => {
@@ -984,14 +1223,18 @@ function ComposerFull({
       });
       return;
     }
-    // Plain-prose typing / clearing during active keyboard input: coalesce
-    // React state + parent sync behind a 120ms trailing timer so CodeMirror
-    // paints every keystroke with zero intermediate Composer/SessionView renders.
+    // Plain-prose typing / Chinese IME commits / clearing during active input:
+    // coalesce React state + parent sync behind a 120ms trailing timer so
+    // CodeMirror paints every keystroke with zero intermediate Composer renders.
     const deltaLen = Math.abs(normalized.length - prevLive.length);
     const isInteractiveBurstEdit =
+      fromComposition ||
       (interactiveInputRemainingMs() > 0 && (deltaLen === 1 || normalized === '')) ||
       (deltaLen === 1 && prevLive.trim() !== '' && normalized.trim() !== '');
     if (isInteractiveBurstEdit) {
+      if (valueRevision !== undefined) {
+        emitChange(normalized);
+      }
       cancelDraftSyncTimer();
       draftSyncTimerRef.current = setTimeout(flushDraftSync, 120);
       return;
@@ -1002,9 +1245,7 @@ function ComposerFull({
       setLocalText(latest);
       emitChange(latest);
     });
-  }, [cancelDraftSyncTimer, emitChange, flushDraftSync, onChange, startDraftTransition]);
-  const textareaRef = useRef<ComposerInputHandle>(null);
-  const composingRef = useRef(false);
+  }, [cancelDraftSyncTimer, emitChange, flushDraftSync, startDraftTransition, valueRevision]);
   // Custom right-click menu for the input (cut / copy / paste / select all).
   // Keyboard and menu paste share the native file-copy / browser media policy.
   type ClipboardContent = { text: string; files: File[] };
@@ -1100,6 +1341,7 @@ function ComposerFull({
     if ((next === 'goal') !== goalArmed) setGoalArmed(next === 'goal');
   };
   const [menu, setMenu] = useState<ComposerMenu | null>(null);
+  menuRef.current = menu;
   const editorContainerRef = useRef<HTMLDivElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const photosInputRef = useRef<HTMLInputElement | null>(null);
@@ -1217,14 +1459,6 @@ function ComposerFull({
   const historySnapshotRef = useRef('');
   const recalledCaretUntouchedRef = useRef(false);
   const recalledCaretPosRef = useRef<number | null>(null);
-
-  // C-3 composer-local undo/redo: the controlled value defeats the native
-  // textarea undo stack, so Ctrl+Z / Ctrl+Shift+Z walk these (text + caret).
-  // `lastCursorRef` tracks the caret across select/change events so snapshots
-  // know where the caret sat before an edit.
-  const undoStackRef = useRef<ComposerUndoEntry[]>([]);
-  const redoStackRef = useRef<ComposerUndoEntry[]>([]);
-  const lastCursorRef = useRef(0);
 
   // C-2 skill preview: the slash row under the pointer wins over the
   // keyboard-active row; null falls back to activeIndex.
@@ -1745,11 +1979,11 @@ function ComposerFull({
   const firstEnabledMenuIndex = useMemo(() => {
     if (menu?.kind === 'slash') {
       const idx = filteredSlashItems.findIndex((item) => item.disabled !== true);
-      return idx >= 0 ? idx : 0;
+      return Math.max(idx, 0);
     }
     if (menu?.kind === 'mention') {
       const idx = mentionRows.findIndex((row) => row.kind === 'file' || row.candidate.available);
-      return idx >= 0 ? idx : 0;
+      return Math.max(idx, 0);
     }
     return 0;
   }, [menu?.kind, filteredSlashItems, mentionRows]);
@@ -1814,7 +2048,7 @@ function ComposerFull({
   // stays unchipped until completed.
   const skillActivationEnabled = !externalExecution && onActivateSkill !== undefined;
   const resolvedDraftSkills = useMemo(() => {
-    if (!skillActivationEnabled || !text.includes('/')) return EMPTY_DRAFT_SKILLS;
+    if (!skillActivationEnabled || !hasLeadingOrInlineSlash(text)) return EMPTY_DRAFT_SKILLS;
     const activeSlashEnd = menu?.kind === 'slash' ? menu.end : undefined;
     const raw = extractSlashSkillTokens(slashItems, text, {
       includeLeading: true,
@@ -1863,17 +2097,17 @@ function ComposerFull({
   // Conversation links in the draft — threads and rooms alike: one tray chip
   // each, a tinted token in the text, and whole-link deletion.
   const conversationRefs = useMemo(
-    () => (text.includes('/') || text.includes('[[') ? findConversationRefs(text) : EMPTY_CONVERSATION_REFS),
+    () => (hasConversationRefCandidate(text) ? findConversationRefs(text) : EMPTY_CONVERSATION_REFS),
     [text],
   );
   const agentRefs = useMemo(
-    () => (text.includes('@') ? findAgentRefs(text) : EMPTY_AGENT_REFS),
+    () => (text.includes('kiki://agents/') ? findAgentRefs(text) : EMPTY_AGENT_REFS),
     [text],
   );
   // Labels are presentation only; the editor, draft and submission share raw offsets.
   const backdropTokens = useMemo(
     () => (conversationRefs.length === 0 && agentRefs.length === 0
-      ? []
+      ? EMPTY_BACKDROP_TOKENS
       : [
           ...conversationRefs.map((ref) => ({ start: ref.start, end: ref.end, raw: ref.raw, kind: ref.kind as string, profile: undefined as string | undefined })),
           ...agentRefs.map((ref) => ({ start: ref.start, end: ref.end, raw: ref.raw, kind: 'agent' as string, profile: ref.profile as string | undefined })),
@@ -2035,6 +2269,7 @@ function ComposerFull({
   // a click on the bar takes over explicitly. "Back to input" releases the
   // card until the pending set grows again.
   const [inputFocused, setInputFocused] = useState(false);
+  const inputFocusedRef = useRef(false);
   const [takeoverChoice, setTakeoverChoice] = useState<'take' | 'release' | null>(null);
   const needsYouCount = needsYou?.count ?? 0;
   const lastNeedsYouCountRef = useRef(needsYouCount);
@@ -2062,6 +2297,7 @@ function ComposerFull({
     lastCursorRef.current = textareaRef.current?.selectionStart ?? lastCursorRef.current;
     setMenu(null);
     setTakeoverChoice('take');
+    inputFocusedRef.current = false;
     setInputFocused(false);
   };
   const backToInput = () => {
@@ -2084,12 +2320,25 @@ function ComposerFull({
     const nextCursor = normalizeComposerText(nextText.slice(0, Math.max(0, Math.min(cursor, nextText.length)))).length;
     lastCursorRef.current = nextCursor;
     pendingEmitsRef.current.length = 0;
+    if (valueRevision !== undefined || nextValue === normalizedPropValue) {
+      liveTextRef.current = nextValue;
+      lastCommittedRef.current = nextValue;
+      lastEmittedRef.current = nextValue;
+      externalValueRef.current = nextValue;
+      externalRevisionRef.current += 1;
+      if (localTextRef.current !== nextValue) setLocalText(nextValue);
+    }
     const node = textareaRef.current;
     if (node !== null && !composingRef.current) {
       node.focus();
       node.setValueAndCursor(nextValue, nextCursor);
     }
-    onChange(nextValue);
+    if (valueRevision !== undefined) {
+      emitChange(nextValue);
+    } else {
+      lastEmittedRef.current = lastCommittedRef.current;
+      onChangeRef.current(nextValue);
+    }
   };
 
   // Outside inserts (the sidebar's "Add to conversation"): the snippet lands
@@ -2287,7 +2536,7 @@ function ComposerFull({
         applyTextChange(completed.text, completed.cursor);
         return;
       }
-      onChange('');
+      clearDraftLocally();
       if (item.pluginId !== undefined && item.pluginAction !== undefined) {
         void executePluginSlotAction(
           {
@@ -2302,7 +2551,7 @@ function ComposerFull({
       }
       return;
     }
-    onChange('');
+    clearDraftLocally();
     if (item.action !== undefined) runAction(item.action);
   };
 
@@ -2746,7 +2995,7 @@ function ComposerFull({
         }
         if (classified.item.kind === 'plugin' && classified.item.pluginId !== undefined && classified.item.pluginAction !== undefined) {
           recordSubmission(true);
-          onChange('');
+          clearDraftLocally();
           void executePluginSlotAction(
             {
               pluginId: classified.item.pluginId,
@@ -2776,20 +3025,20 @@ function ComposerFull({
           // `/btw <question>` goes to a side agent; the main turn never sees it.
           if (classified.item.action === 'btw' && classified.args !== '' && onSideQuestion !== undefined) {
             recordSubmission(true);
-            onChange('');
+            clearDraftLocally();
             onSideQuestion(classified.args);
             return;
           }
           if (classified.item.action === 'branch' && classified.args !== '' && onOpenBranch !== undefined) {
             recordSubmission(true);
-            onChange('');
+            clearDraftLocally();
             onOpenBranch(classified.args);
             return;
           }
           // Prose after a client shortcut (`/plan do it`) is a message, not a
           // command — only a bare action token runs the shortcut.
           if (classified.args === '') {
-            onChange('');
+            clearDraftLocally();
             runAction(classified.item.action);
             return;
           }
@@ -2815,7 +3064,10 @@ function ComposerFull({
   /** `now`: join the running turn instead of queueing behind it (plain prompts only). */
   const send = (now = false, timing?: DeferredAppendTiming) => {
     cancelDraftSyncTimer();
-    const currentText = liveTextRef.current;
+    if (slashCatalogPendingRef.current || composingRef.current) return;
+    const currentText = readAuthoritativeLiveText();
+    liveTextRef.current = currentText;
+    lastCommittedRef.current = currentText;
     const liveHasContent =
       currentText.trim() !== '' ||
       attachments.length > 0 ||
@@ -2824,9 +3076,9 @@ function ComposerFull({
     const canSendLive = queueEditing || messageEditing
       ? liveHasContent && !disabled && !sendDisabled && !turnInFlight && !pendingAttachments
       : liveHasContent && !disabled && !sendDisabled && !selectionBlocked && !pendingAttachments && !ssh.pending && !turnInFlight && !slashCatalogPending;
-    if (!canSendLive || slashCatalogPendingRef.current || composingRef.current) return;
+    if (!canSendLive) return;
     if (currentText !== localText) setLocalText(currentText);
-    if (currentText !== normalizedPropValue) emitChange(currentText);
+    if (currentText !== lastEmittedRef.current) emitChange(currentText);
     sendNowRef.current = now && onSendNow !== undefined;
     sendTimingRef.current = timing;
     // Queue-edit mode: the draft IS a queued message's text. Confirming hands
@@ -2882,7 +3134,7 @@ function ComposerFull({
         slashCatalogPendingRef.current = false;
         setSlashCatalogPending(false);
         const current = currentSlashDraftRef.current;
-        if (liveTextRef.current !== currentText || current.skillScope !== skillScope) return;
+        if (readAuthoritativeLiveText() !== currentText || current.skillScope !== skillScope) return;
         if (result.data === undefined) {
           setAttachmentError(t('composer.slash.submitCatalogFailed'));
           submitWithSlashItems(slashItems, true, currentText);
@@ -3028,10 +3280,13 @@ function ComposerFull({
 
   /** "Send anyway" from the typo guard: plain prompt, no command resolution. */
   const confirmSendPlain = () => {
-    if (!canSend) return;
+    if (!canSend || composingRef.current) return;
+    const currentText = readAuthoritativeLiveText();
+    liveTextRef.current = currentText;
+    lastCommittedRef.current = currentText;
     setSlashConfirm(null);
     setMenu(null);
-    sendPrompt(text.trim());
+    sendPrompt(currentText.trim());
   };
 
   // ---- send-timing menu (busy only) ----
@@ -3190,8 +3445,9 @@ function ComposerFull({
   /** Recompute the trigger-driven menu after any text/caret change. */
   const refreshMenu = (nextText: string, cursor: number) => {
     if (composingRef.current) return;
+    const currentMenu = menuRef.current;
     if (
-      menu === null &&
+      currentMenu === null &&
       dismissedTriggerRef.current === null &&
       !nextText.includes('/') &&
       !nextText.includes('@')
@@ -3207,11 +3463,20 @@ function ComposerFull({
         dismissed.start === slashTrigger.start &&
         dismissed.query === slashTrigger.query
       ) {
-        setMenu(null);
+        if (currentMenu !== null) setMenu(null);
         return;
       }
       dismissedTriggerRef.current = null;
-      setMenu({ kind: 'slash', ...slashTrigger });
+      if (
+        currentMenu === null ||
+        currentMenu.kind !== 'slash' ||
+        currentMenu.start !== slashTrigger.start ||
+        currentMenu.end !== slashTrigger.end ||
+        currentMenu.query !== slashTrigger.query ||
+        currentMenu.inline !== slashTrigger.inline
+      ) {
+        setMenu({ kind: 'slash', ...slashTrigger });
+      }
       return;
     }
     if (fsSearch !== undefined) {
@@ -3223,16 +3488,23 @@ function ComposerFull({
           dismissed.start === trigger.start &&
           dismissed.query === trigger.query
         ) {
-          setMenu(null);
+          if (currentMenu !== null) setMenu(null);
           return;
         }
         dismissedTriggerRef.current = null;
-        setMenu({ kind: 'mention', start: trigger.start, query: trigger.query });
+        if (
+          currentMenu === null ||
+          currentMenu.kind !== 'mention' ||
+          currentMenu.start !== trigger.start ||
+          currentMenu.query !== trigger.query
+        ) {
+          setMenu({ kind: 'mention', start: trigger.start, query: trigger.query });
+        }
         return;
       }
     }
     dismissedTriggerRef.current = null;
-    setMenu(null);
+    if (currentMenu !== null) setMenu(null);
   };
 
   const onKeyDown = (event: globalThis.KeyboardEvent) => {
@@ -3248,7 +3520,7 @@ function ComposerFull({
       const node = textareaRef.current;
       if (node === null) return;
       const currentText = liveTextRef.current;
-      if (currentText.includes('/') || currentText.includes('[[')) {
+      if (hasConversationRefCandidate(currentText)) {
         const range = threadRefDeletionRange(currentText, node.selectionStart, node.selectionEnd, event.key);
         if (range !== null) {
           event.preventDefault();
@@ -3260,7 +3532,7 @@ function ComposerFull({
           return;
         }
       }
-      if (currentText.includes('@')) {
+      if (currentText.includes('kiki://agents/')) {
         const agentRange = agentRefDeletionRange(currentText, node.selectionStart, node.selectionEnd, event.key);
         if (agentRange !== null) {
           event.preventDefault();
@@ -3312,7 +3584,7 @@ function ComposerFull({
     // layer — an open menu or history browse above eats its own first).
     if (event.key === 'Escape' && (queueEditing || messageEditing)) {
       event.preventDefault();
-      if (!turnInFlight) onQueueEditCancel?.();
+      if (!turnInFlight) cancelQueueOrMessageEdit();
       return;
     }
     // The Mode menu and composer-local undo/redo (the controlled value defeats
@@ -3440,7 +3712,7 @@ function ComposerFull({
     };
     const cancelOnFocusElsewhere = (event: globalThis.FocusEvent) => {
       const target = event.target;
-      if (target === textarea.element || target === document.body || target === document.documentElement) return;
+      if (target === textareaRef.current?.element || target === document.body || target === document.documentElement) return;
       refocusOnEnableRef.current = false;
     };
     textarea.element.addEventListener('blur', armOnDisableBlur);
@@ -3451,7 +3723,15 @@ function ComposerFull({
     };
   }, []);
   useEffect(() => {
-    if (disabled || !refocusOnEnableRef.current) return;
+    if (disabled) {
+      if (inputFocusedRef.current) {
+        refocusOnEnableRef.current = true;
+        inputFocusedRef.current = false;
+        setInputFocused(false);
+      }
+      return;
+    }
+    if (!refocusOnEnableRef.current) return;
     refocusOnEnableRef.current = false;
     if (document.activeElement === document.body) textareaRef.current?.focus();
   }, [disabled]);
@@ -4023,7 +4303,8 @@ function ComposerFull({
                     aria-label={t('composer.queueEditCancel')}
                     title={t('composer.queueEditCancel')}
                     disabled={turnInFlight}
-                    onClick={() => { onQueueEditCancel?.(); }}
+                    onMouseDown={(event) => { event.preventDefault(); }}
+                    onClick={() => { cancelQueueOrMessageEdit(); }}
                     className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-amber-ink/60 transition-colors hover:bg-amber-ink/10 hover:text-amber-ink"
                   >
                     <Icon name="close" size={12} />
@@ -4298,42 +4579,79 @@ function ComposerFull({
             >
             <ComposerInput
               inputRef={textareaRef}
-              value={liveTextRef.current}
+              value={renderExternalValue}
+              externalRevision={renderExternalRevision}
+              ownerKey={draftOwnerKey}
               references={overlayTokens}
               skillSpans={skillSpans}
               label={t('composer.inputAria')}
               enterKeyHint={coarsePointer ? 'enter' : undefined}
               onCompositionStart={() => {
                 composingRef.current = true;
-                pushUndoSnapshot({ text: liveTextRef.current, cursor: textareaRef.current?.selectionStart ?? lastCursorRef.current });
+                externalResetDuringCompositionRef.current = false;
+                const currentText = readAuthoritativeLiveText();
+                compositionStartTextRef.current = currentText;
+                cancelDraftSyncTimer();
+                pushUndoSnapshot({ text: currentText, cursor: textareaRef.current?.selectionStart ?? lastCursorRef.current });
                 historyIndexRef.current = null;
               }}
               onCompositionEnd={() => {
+                if (!composingRef.current) return;
                 composingRef.current = false;
                 const node = textareaRef.current;
                 if (node === null) return;
-                commitText(node.value, true);
+                const settled = normalizeComposerText(node.value);
+                if (externalResetDuringCompositionRef.current) {
+                  externalResetDuringCompositionRef.current = false;
+                  liveTextRef.current = settled;
+                  lastCommittedRef.current = settled;
+                  lastEmittedRef.current = settled;
+                  if (localTextRef.current !== settled) setLocalText(settled);
+                  lastCursorRef.current = node.selectionStart;
+                  if (slashConfirm !== null) setSlashConfirm(null);
+                  refreshMenu(settled, node.selectionStart);
+                  return;
+                }
+                if (
+                  settled === compositionStartTextRef.current &&
+                  undoStackRef.current.at(-1)?.text === compositionStartTextRef.current
+                ) {
+                  undoStackRef.current.pop();
+                }
+                if (attachmentError !== null && settled !== compositionStartTextRef.current) {
+                  setAttachmentError(null);
+                }
+                commitText(settled, {
+                  cursor: node.selectionStart,
+                  prevForSyntax: compositionStartTextRef.current,
+                  fromComposition: true,
+                });
                 lastCursorRef.current = node.selectionStart;
                 if (slashConfirm !== null) setSlashConfirm(null);
-                refreshMenu(node.value, node.selectionStart);
+                refreshMenu(settled, node.selectionStart);
               }}
               sessionId={sessionId}
               agentId={agentId}
               autoFocus={autoFocus}
               disabled={disabled}
               onChange={(nextText, cursor) => {
+                if (composingRef.current) {
+                  cancelDraftSyncTimer();
+                  return;
+                }
                 if (attachmentError !== null) setAttachmentError(null);
                 const prevLive = liveTextRef.current;
-                if (!composingRef.current && nextText !== prevLive) {
+                const normalizedNext = normalizeComposerText(nextText);
+                if (normalizedNext !== prevLive) {
                   pushUndoSnapshot({ text: prevLive, cursor: lastCursorRef.current });
                 }
                 historyIndexRef.current = null;
                 recalledCaretUntouchedRef.current = false;
                 recalledCaretPosRef.current = null;
-                commitText(nextText);
+                commitText(normalizedNext, { cursor });
                 lastCursorRef.current = cursor;
                 if (slashConfirm !== null) setSlashConfirm(null);
-                refreshMenu(nextText, cursor);
+                refreshMenu(normalizedNext, cursor);
               }}
               onKeyDown={onKeyDown}
               onSelection={(cursor) => {
@@ -4343,13 +4661,21 @@ function ComposerFull({
                 }
                 refreshMenu(textareaRef.current?.value ?? liveTextRef.current, cursor);
               }}
-              onFocus={() => { setInputFocused(true); }}
+              onFocus={() => {
+                inputFocusedRef.current = true;
+                setInputFocused(true);
+              }}
               onBlur={() => {
                 cancelDraftSyncTimer();
-                const latest = liveTextRef.current;
+                const latest = composingRef.current ? lastCommittedRef.current : readAuthoritativeLiveText();
+                if (!composingRef.current) {
+                  liveTextRef.current = latest;
+                  lastCommittedRef.current = latest;
+                }
                 if (latest !== localText) setLocalText(latest);
-                if (latest !== normalizedPropValue) emitChange(latest);
+                if (latest !== lastEmittedRef.current) emitChange(latest);
                 setMenu(null);
+                inputFocusedRef.current = false;
                 setInputFocused(false);
                 if (textareaRef.current?.disabled) refocusOnEnableRef.current = true;
               }}
@@ -4624,7 +4950,8 @@ function ComposerFull({
                   type="button"
                   data-edit-cancel=""
                   disabled={turnInFlight}
-                  onClick={() => { onQueueEditCancel(); }}
+                  onMouseDown={(event) => { event.preventDefault(); }}
+                  onClick={() => { cancelQueueOrMessageEdit(); }}
                   title={t('common.cancel')}
                   aria-label={t('common.cancel')}
                   className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition-colors duration-[var(--kiki-motion-quick)] hover:bg-ink/[0.05] hover:text-ink focus-visible:ring-2 focus-visible:ring-selected-ink/50 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-40 pointer-coarse:h-11 pointer-coarse:w-11"
@@ -4787,6 +5114,7 @@ function ComposerFull({
                       startedAt={working.startedAt}
                       lastResponseAt={working.lastResponseAt}
                       queued={working.queued}
+                      governanceSessionId={variant !== 'subagent' && working.queued === undefined ? sessionId : undefined}
                       sendNowHint={sendNowHint}
                     />
                   ) : null}

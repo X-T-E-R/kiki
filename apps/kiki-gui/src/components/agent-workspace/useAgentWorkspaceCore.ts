@@ -299,6 +299,8 @@ export interface AgentWorkspaceCorePolicy {
 export type SharedWorkspaceComposerProps = Pick<
   ComponentProps<typeof Composer>,
   | 'value'
+  | 'valueRevision'
+  | 'readDraftValue'
   | 'onChange'
   | 'attachments'
   | 'onChangeAttachments'
@@ -419,16 +421,31 @@ export function useAgentWorkspaceCore(
   });
 
   // ---- 2. Draft, attachments, annotations & pending-submission recovery ----
-  const [draftBucket, setDraftBucket] = useState<{ readonly key: string; readonly text: string }>(() => ({
+  const [draftBucket, setDraftBucket] = useState<{
+    readonly key: string;
+    readonly text: string;
+    readonly revision: number;
+  }>(() => ({
     key: storageKey,
     text: syncInitialDraft ? readDraft(storageKey) : '',
+    revision: 0,
   }));
   const draft = draftBucket.key === storageKey ? draftBucket.text : readDraft(storageKey);
+  const draftRevision = draftBucket.key === storageKey ? draftBucket.revision : 0;
   const draftRef = useRef(draft);
-  draftRef.current = draft;
+  const draftRefKeyRef = useRef(storageKey);
+  if (draftRefKeyRef.current !== storageKey) {
+    draftRefKeyRef.current = storageKey;
+    draftRef.current = draft;
+  }
   const setDraftState = useCallback((text: string) => {
-    setDraftBucket((previous) => (previous.key === storageKey && previous.text === text ? previous : { key: storageKey, text }));
+    setDraftBucket((previous) => ({
+      key: storageKey,
+      text,
+      revision: previous.revision + 1,
+    }));
   }, [storageKey]);
+  const readLiveDraft = useCallback(() => draftRef.current, []);
 
   const [attachmentsBucket, setAttachmentsBucket] = useState<{
     readonly key: string;
@@ -496,7 +513,7 @@ export function useAgentWorkspaceCore(
     draftRef.current = text;
     writeDraft(storageKey, text);
     setDraftState(text);
-  }, [storageKey]);
+  }, [storageKey, setDraftState]);
 
   const updateDraft = useCallback((next: string) => {
     if (next !== draftRef.current) {
@@ -506,6 +523,28 @@ export function useAgentWorkspaceCore(
     }
     draftRef.current = next;
     setDraftState(next);
+    writeDraft(storageKey, next);
+  }, [storageKey, setDraftState]);
+
+  // Typing callback handed to `<Composer onChange>`: keeps `draftRef` and
+  // debounced persistence current without triggering a React re-render of the
+  // enclosing SessionView / AgentWorkspace / ConversationShell on every flush.
+  // Parent-driven updates still flow through `setDraft` / `updateDraft`, which
+  // bump `draftRevision` so Composer treats them as authoritative resets.
+  const handleComposerDraftChange = useCallback((next: string) => {
+    if (draftRefKeyRef.current !== storageKey) {
+      // Stale flush from a previous session/agent owner during a resident
+      // Composer switch: persist to that owner's storage key without clobbering
+      // the newly active owner's live `draftRef` or pending submission state.
+      writeDraft(storageKey, next);
+      return;
+    }
+    if (next !== draftRef.current) {
+      pendingSendRef.current = null;
+      invalidatePendingSubmissionRetry(storageKey);
+      onDraftMutatedRef.current?.();
+    }
+    draftRef.current = next;
     writeDraft(storageKey, next);
   }, [storageKey]);
 
@@ -532,7 +571,7 @@ export function useAgentWorkspaceCore(
     const keyChanged = syncedStorageKeyRef.current !== storageKey;
     syncedStorageKeyRef.current = storageKey;
     const storedDraft = readDraft(storageKey);
-    if (!syncInitialDraft || keyChanged) {
+    if (keyChanged || (!syncInitialDraft && storedDraft !== draftRef.current)) {
       draftRef.current = storedDraft;
       setDraftState(storedDraft);
     }
@@ -687,9 +726,10 @@ export function useAgentWorkspaceCore(
   });
   const boundProfile = timeline.state.profile ?? DEFAULT_AGENT_PROFILE;
   const executionBinding = timeline.state.session?.agent_config?.execution;
+  const boundSessionProfile = timeline.state.session?.agent_config?.profile;
   const boundExecution = useMemo(
-    () => boundExecutionChoice(executionBinding, timeline.state.session?.agent_config?.profile),
-    [executionBinding, timeline.state.session],
+    () => boundExecutionChoice(executionBinding, boundSessionProfile),
+    [executionBinding, boundSessionProfile],
   );
   const pendingProfile = mainProfileCatalog?.pendingProfile;
   const pendingExecution = mainProfileCatalog?.pendingExecution;
@@ -922,8 +962,10 @@ export function useAgentWorkspaceCore(
   );
 
   const composerProps = useMemo<SharedWorkspaceComposerProps>(() => ({
-    value: draft,
-    onChange: updateDraft,
+    get value() { return draftRef.current; },
+    valueRevision: draftRevision,
+    readDraftValue: readLiveDraft,
+    onChange: handleComposerDraftChange,
     attachments,
     onChangeAttachments: updateAttachments,
     annotationStore: annotations.surface.store,
@@ -941,7 +983,9 @@ export function useAgentWorkspaceCore(
     agentId,
   }), [
     draft,
-    updateDraft,
+    draftRevision,
+    readLiveDraft,
+    handleComposerDraftChange,
     attachments,
     updateAttachments,
     annotations.surface.store,

@@ -182,7 +182,7 @@ vi.mock('@kiki/session-core/session', async (importOriginal) => {
 vi.mock('./ConversationShell', () => {
   // A real dock target so the tray portals somewhere the test can count.
   const dock = document.createElement('div');
-  dock.setAttribute('data-test-dock', '');
+  dock.dataset.testDock = '';
   document.body.append(dock);
   const slots = { header: null, dock, heroFooter: null, rail: null, footer: null, preview: null };
   return {
@@ -259,6 +259,7 @@ function ActiveSession() {
 
 type ComposerProps = {
   value: string;
+  readDraftValue?: () => string;
   onChange: (text: string) => void;
   onChangeAttachments: (attachments: readonly ComposerAttachment[]) => void;
   attachments: readonly ComposerAttachment[];
@@ -292,6 +293,11 @@ function composerProps(): ComposerProps {
 function currentAnnotations(): readonly SelectionAnnotation[] {
   const props = composerProps();
   return props.annotationStore?.getSnapshot() ?? props.annotations ?? [];
+}
+
+function currentDraft(): string {
+  const props = composerProps();
+  return props.readDraftValue?.() ?? props.value;
 }
 
 beforeAll(() => {
@@ -338,7 +344,7 @@ describe('session selection annotations', () => {
     for (const key of ['offsetHeight', 'clientHeight', 'scrollHeight', 'offsetWidth']) {
       descriptors.set(key, Object.getOwnPropertyDescriptor(HTMLElement.prototype, key));
       Object.defineProperty(HTMLElement.prototype, key, { configurable: true, get(this: HTMLElement) {
-        return this.hasAttribute('data-transcript-scroll') ? key === 'offsetWidth' ? 760 : 4000 : 40;
+        return Object.hasOwn(this.dataset, "transcriptScroll") ? key === 'offsetWidth' ? 760 : 4000 : 40;
       } });
     }
     descriptors.set('scrollTo', Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollTo'));
@@ -712,12 +718,12 @@ describe('session selection annotations', () => {
         await act(async () => { composerProps().onChange('already saved externally'); });
         let sent: Promise<unknown> | undefined;
         await act(async () => { sent = composerProps().onSendNow('already saved externally', []); });
-        expect(composerProps().value).toBe('already saved externally');
+        expect(currentDraft()).toBe('already saved externally');
         await act(async () => {
           submit.calls[0]!.resolve({ promptId: 'external-original', outcome: 'queued', reason: 'external_retry' });
           await sent;
         });
-        expect(composerProps().value).toBe('');
+        expect(currentDraft()).toBe('');
         expect(readDraft('session-a')).toBe('');
         expect(currentAnnotations()).toEqual([]);
         expect(submit.calls).toHaveLength(1);

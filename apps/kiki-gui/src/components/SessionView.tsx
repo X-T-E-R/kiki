@@ -27,7 +27,6 @@ import { Composer, DEFAULT_AGENT_PROFILE, resolveSelectedEffort, type ComposerEn
 import { ContextBreakdownProvider } from './ContextMeter';
 import { useCompactionProgress } from './useCompactionProgress';
 import { useComposerWorking } from './composerWorking';
-import { useRequestGovernance } from '../lib/useRequestGovernance';
 import { profileThinkingDefault } from '../lib/profileThinking';
 import {
   useConversationShell,
@@ -1944,7 +1943,7 @@ export function recoverFailedSubmission(
   sentText: string,
   sentAttachments: readonly ComposerAttachment[],
 ): { text: string; attachments: readonly ComposerAttachment[] } | undefined {
-  if (currentText !== '' || currentAttachments.length !== 0) return undefined;
+  if (currentText !== '' || currentAttachments.length > 0) return undefined;
   return { text: sentText, attachments: sentAttachments };
 }
 
@@ -4078,9 +4077,9 @@ export function SessionView({
                   const receipt = await client.sessions.getDurableIngress(sessionId, promptId);
                   void controller.refreshDurableIngress();
                   return receipt;
-                } catch (cause) {
-                  if (cause instanceof ApiError && cause.code === API_CODES.PROMPT_NOT_FOUND) return undefined;
-                  throw cause;
+                } catch (error) {
+                  if (error instanceof ApiError && error.code === API_CODES.PROMPT_NOT_FOUND) return undefined;
+                  throw error;
                 }
               },
             });
@@ -4455,8 +4454,8 @@ boundExecution,
         void controller?.refreshSession();
         pushToast({ tone: 'success', text: t(nextPrivate ? 'private.madeToast' : 'private.exitedToast') });
       })
-      .catch((cause: unknown) => {
-        pushToast({ tone: 'error', text: t('private.updateFailed', { detail: errorText(locale, cause) }) });
+      .catch((error: unknown) => {
+        pushToast({ tone: 'error', text: t('private.updateFailed', { detail: errorText(locale, error) }) });
       })
       .finally(() => {
         pendingPrivacyRef.current.delete(sessionId);
@@ -5999,30 +5998,17 @@ boundExecution,
       request: (ref: ContentRef) => { if (ref.source.kind === 'snapshot' && ref.path[0] === 'session') retrySessionRead(); else void controller.loadContentSegment(MAIN_AGENT_ID, ref); },
     } satisfies ContentContinuationHandle;
   }, [controller, state.contentRefs, state.detailLoads, retrySessionRead]);
-  // A model request parked on a governance permit shows a quiet "Queued" status
-  // with an inline detail popover — the rules themselves stay in /usage.
-  // The poll mounts only while the line can be visible.
-  const { snapshot: governanceSnapshot } = useRequestGovernance({ enabled: composerWorking });
-  const queued = useMemo(() => {
-    const waiting = governanceSnapshot?.waiting?.filter((row) => row.sessionId === sessionId);
-    if (waiting === undefined || waiting.length === 0) return undefined;
-    const longest = waiting.reduce((max, cur) => (cur.waitedMs > max.waitedMs ? cur : max), waiting[0]!);
-    return {
-      waitedMs: longest.waitedMs,
-      modelId: longest.modelId,
-      blockingRules: longest.blockingRules,
-    };
-  }, [governanceSnapshot, sessionId]);
+  // Governance admission polling lives inside the `<ComposerWorkingLine />`
+  // leaf so 1s active snapshots never re-render `SessionView` or `<Composer />`.
   const composerWorkingInfo = useMemo(
     () => (composerWorking
       ? {
         startedAt: workingTiming.startedAt,
         lastResponseAt: workingTiming.lastResponseAt,
         continuingCount,
-        queued,
       }
       : undefined),
-    [composerWorking, workingTiming.startedAt, workingTiming.lastResponseAt, continuingCount, queued],
+    [composerWorking, workingTiming.startedAt, workingTiming.lastResponseAt, continuingCount],
   );
   // Child routes dock their mailbox composer locally in AgentWorkspace;
   // only main publishes the resident prompt composer to ConversationShell.

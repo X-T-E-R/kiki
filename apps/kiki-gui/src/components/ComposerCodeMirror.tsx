@@ -51,6 +51,16 @@ export interface ComposerSkillSpan {
 
 const refreshReferences = StateEffect.define<null>();
 const refreshSkillTokens = StateEffect.define<null>();
+const INPUT_INTERACTIVE_WINDOW_MS = 160;
+const IME_INTERACTIVE_WINDOW_MS = 240;
+
+function hasReferenceCandidate(doc: string): boolean {
+  return doc.includes('kiki://')
+    || doc.includes('/s/')
+    || doc.includes('/r/')
+    || doc.includes('/rooms/')
+    || doc.includes('://');
+}
 
 function skillTokenDecorations(state: EditorState, spans: readonly ComposerSkillSpan[]): DecorationSet {
   if (spans.length === 0) return Decoration.none;
@@ -99,11 +109,11 @@ function sameSkillSpans(
 /** Adapt CodeMirror's replace-decoration/atomicRanges pattern; raw links remain in the document. */
 function referenceDecorations(state: EditorState, labels: readonly ComposerReferenceLabel[]): DecorationSet {
   const doc = state.sliceDoc();
-  if (!doc.includes('/') && !doc.includes('[[') && !doc.includes('@')) return Decoration.none;
+  if (!hasReferenceCandidate(doc)) return Decoration.none;
   const refs = [
     ...findConversationRefs(doc),
     ...findAgentRefs(doc).map((ref) => ({ ...ref, kind: 'agent' })),
-  ].sort((a, b) => a.start - b.start || a.end - b.end);
+  ].toSorted((a, b) => a.start - b.start || a.end - b.end);
   if (refs.length === 0) return Decoration.none;
   const byRaw = new Map(labels.map((entry) => [entry.raw, entry]));
   const selection = state.selection.main;
@@ -121,7 +131,24 @@ function referenceDecorations(state: EditorState, labels: readonly ComposerRefer
 
 export interface ComposerInputProps {
   readonly inputRef: RefObject<ComposerInputHandle | null>;
+  /**
+   * Authoritative external value from the parent. Never feed live typing or
+   * IME preedit echoes back through `value` while `externalRevision` is
+   * provided; live editor state is owned by the editor itself until the next
+   * authoritative external revision or owner switch arrives.
+   */
   readonly value: string;
+  /**
+   * Monotonic token bumped strictly on authoritative external resets (parent
+   * `props.value` / `valueRevision` reset, owner switch, programmatic clear).
+   * When omitted (standalone unit tests), changes in `props.value` synthesize
+   * a monotonic revision automatically.
+   */
+  readonly externalRevision?: number;
+  /** Initial document used only on mount when upgrading from fallback `<textarea>`. */
+  readonly initialValue?: string;
+  /** Storage/owner identity (`sessionId:connectionId:scopeId:agentId`). */
+  readonly ownerKey?: string;
   readonly references: readonly ComposerReferenceLabel[];
   readonly skillSpans?: readonly ComposerSkillSpan[];
   readonly disabled: boolean;
@@ -155,17 +182,39 @@ export function ComposerCodeMirror(props: ComposerInputProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const propsRef = useRef(props);
-  propsRef.current = props;
   const config = useRef(new Compartment());
+  const configMountedRef = useRef(false);
   const externalChange = useRef(false);
+  const composingRef = useRef(false);
+  const awaitingCompositionEndFlushRef = useRef(false);
+  const pendingExternalValueRef = useRef<string | null>(null);
+  const suppressFocusCallbacksRef = useRef(false);
+
+  const normalizedExternalValue = normalizeComposerText(props.value);
+  const prevStandaloneValueRef = useRef(normalizedExternalValue);
+  const standaloneRevisionRef = useRef(0);
+  const standaloneValueChanged = props.externalRevision === undefined && prevStandaloneValueRef.current !== normalizedExternalValue;
+  const effectiveExternalRevision = props.externalRevision ?? (standaloneRevisionRef.current + (standaloneValueChanged ? 1 : 0));
+  const resolvedOwnerKey = props.ownerKey ?? `${props.sessionId ?? ''}:${props.agentId}`;
+  const syncToken = `${resolvedOwnerKey}#${effectiveExternalRevision}`;
+  const prevSyncTokenRef = useRef(syncToken);
+
   const labelsRef = useRef(props.references);
-  labelsRef.current = props.references;
   const emptySkillSpansRef = useRef<readonly ComposerSkillSpan[]>([]);
   const nextSkillSpans = props.skillSpans ?? emptySkillSpansRef.current;
   const skillSpansRef = useRef(nextSkillSpans);
-  skillSpansRef.current = nextSkillSpans;
   const dispatchedLabelsRef = useRef<readonly ComposerReferenceLabel[]>(props.references);
   const dispatchedSkillSpansRef = useRef<readonly ComposerSkillSpan[]>(nextSkillSpans);
+
+  useLayoutEffect(() => {
+    propsRef.current = props;
+    labelsRef.current = props.references;
+    skillSpansRef.current = nextSkillSpans;
+    if (props.externalRevision === undefined) {
+      prevStandaloneValueRef.current = normalizedExternalValue;
+      standaloneRevisionRef.current = effectiveExternalRevision;
+    }
+  });
   const configuration = () => {
     const current = propsRef.current;
     return [
@@ -196,16 +245,16 @@ export function ComposerCodeMirror(props: ComposerInputProps) {
     const references = StateField.define<DecorationSet>({
       create: (state) => referenceDecorations(state, labelsRef.current),
       update: (decorations, transaction) => {
-        if (
-          !transaction.docChanged &&
-          transaction.selection === undefined &&
-          !transaction.effects.some((effect) => effect.is(refreshReferences))
-        ) {
+        const force = transaction.effects.some((effect) => effect.is(refreshReferences));
+        if (!transaction.docChanged && transaction.selection === undefined && !force) {
           return decorations;
         }
+        if (composingRef.current) {
+          return transaction.docChanged ? decorations.map(transaction.changes) : decorations;
+        }
         if (decorations === Decoration.none) {
-          const doc = transaction.state.sliceDoc();
-          if (!doc.includes('/') && !doc.includes('[[') && !doc.includes('@')) return decorations;
+          if (!transaction.docChanged && !force) return decorations;
+          if (!hasReferenceCandidate(transaction.state.sliceDoc())) return decorations;
         }
         return referenceDecorations(transaction.state, labelsRef.current);
       },
@@ -219,42 +268,274 @@ export function ComposerCodeMirror(props: ComposerInputProps) {
       update: (decorations, transaction) => {
         const force = transaction.effects.some((effect) => effect.is(refreshSkillTokens));
         if (!transaction.docChanged && !force) return decorations;
+        if (!force) {
+          return decorations === Decoration.none ? decorations : decorations.map(transaction.changes);
+        }
         if (decorations === Decoration.none && skillSpansRef.current.length === 0) return decorations;
         return skillTokenDecorations(transaction.state, skillSpansRef.current);
       },
       provide: (field) => EditorView.decorations.from(field),
     });
-    let composing = false;
     let compositionKey = false;
+    let compositionFlushFrame = 0;
+    let compositionRefreshFrame = 0;
+    let compositionEndGeneration = 0;
+    let pendingCompositionStartAfterFlush = false;
+    let pendingBlurAfterComposition = false;
     let hiddenWithFocus = false;
-    let suppressFocusCallbacks = false;
+    suppressFocusCallbacksRef.current = false;
+    let observingCompositionDom = false;
+    let hasUnflushedCompositionDomMutation = false;
+
+    const compositionDomObserver = typeof MutationObserver === 'function'
+      ? new MutationObserver(() => {
+          hasUnflushedCompositionDomMutation = true;
+        })
+      : null;
+
+    const observeCompositionDom = (targetView: EditorView) => {
+      if (compositionDomObserver === null || observingCompositionDom) return;
+      compositionDomObserver.observe(targetView.contentDOM, {
+        characterData: true,
+        childList: true,
+        subtree: true,
+      });
+      observingCompositionDom = true;
+      compositionDomObserver.takeRecords();
+      hasUnflushedCompositionDomMutation = false;
+    };
+
+    const disconnectCompositionDom = () => {
+      if (compositionDomObserver !== null && observingCompositionDom) {
+        compositionDomObserver.disconnect();
+        observingCompositionDom = false;
+      }
+      hasUnflushedCompositionDomMutation = false;
+    };
+
+    const hasPendingCompositionDomMutation = (): boolean => {
+      if (compositionDomObserver !== null && observingCompositionDom && compositionDomObserver.takeRecords().length > 0) {
+        hasUnflushedCompositionDomMutation = true;
+      }
+      return hasUnflushedCompositionDomMutation;
+    };
+
+    const usesAndroidDelayedDomFlush = (targetView: EditorView): boolean => {
+      const domWithEditContext = targetView.contentDOM as HTMLElement & { editContext?: unknown };
+      if (domWithEditContext.editContext !== undefined && domWithEditContext.editContext !== null) return false;
+      const ua = typeof navigator === 'undefined' ? '' : navigator.userAgent;
+      return /Android/i.test(ua) && /Chrome\//i.test(ua);
+    };
+
+    const schedulePostCompositionFlush = (targetView: EditorView, generation: number) => {
+      if (compositionFlushFrame !== 0) {
+        cancelAnimationFrame(compositionFlushFrame);
+        compositionFlushFrame = 0;
+      }
+      const attemptFinalize = (remainingFrameRetries: number, remainingMicrotaskRetries: number) => {
+        if (!awaitingCompositionEndFlushRef.current || generation !== compositionEndGeneration) return;
+        if (hasPendingCompositionDomMutation()) {
+          if (remainingMicrotaskRetries > 0) {
+            queueMicrotask(() => {
+              attemptFinalize(remainingFrameRetries, remainingMicrotaskRetries - 1);
+            });
+            return;
+          }
+          if (remainingFrameRetries > 0) {
+            compositionFlushFrame = requestAnimationFrame(() => {
+              compositionFlushFrame = 0;
+              attemptFinalize(remainingFrameRetries - 1, 0);
+            });
+            return;
+          }
+        }
+        finalizeCompositionEnd(generation);
+      };
+      if (usesAndroidDelayedDomFlush(targetView)) {
+        // On Chrome Android without EditContext, CM6's `observers.compositionend`
+        // calls `view.observer.flushSoon()` (`requestAnimationFrame`), and an
+        // intervening Android Backspace/Enter `beforeinput` can defer flushing
+        // again via `delayAndroidKey()`. Verify that no un-flushed DOM mutation
+        // remains before finalizing from the backup frame.
+        compositionFlushFrame = requestAnimationFrame(() => {
+          compositionFlushFrame = 0;
+          attemptFinalize(4, 0);
+        });
+      } else {
+        queueMicrotask(() => {
+          attemptFinalize(2, 2);
+        });
+      }
+    };
+
+    const finalizeCompositionEnd = (generation: number) => {
+      if (!awaitingCompositionEndFlushRef.current || generation !== compositionEndGeneration) return;
+      if (compositionFlushFrame !== 0) {
+        cancelAnimationFrame(compositionFlushFrame);
+        compositionFlushFrame = 0;
+      }
+      awaitingCompositionEndFlushRef.current = false;
+      composingRef.current = false;
+      const shouldRestartComposition = pendingCompositionStartAfterFlush;
+      pendingCompositionStartAfterFlush = false;
+      const shouldDeliverDeferredBlur = pendingBlurAfterComposition && !shouldRestartComposition;
+      if (!shouldRestartComposition) {
+        pendingBlurAfterComposition = false;
+        disconnectCompositionDom();
+      }
+      const view = viewRef.current;
+      if (view === null) return;
+      markInteractiveInputActive(IME_INTERACTIVE_WINDOW_MS);
+      if (pendingExternalValueRef.current !== null) {
+        const pendingValue = pendingExternalValueRef.current;
+        pendingExternalValueRef.current = null;
+        if (view.state.sliceDoc() !== pendingValue) {
+          externalChange.current = true;
+          try {
+            const resetEffects: StateEffect<unknown>[] = [];
+            if (skillSpansRef.current.length > 0) {
+              dispatchedSkillSpansRef.current = skillSpansRef.current;
+              resetEffects.push(refreshSkillTokens.of(null));
+            }
+            view.dispatch({
+              changes: { from: 0, to: view.state.doc.length, insert: pendingValue },
+              annotations: Transaction.addToHistory.of(false),
+              ...(resetEffects.length > 0 ? { effects: resetEffects } : {}),
+            });
+          } finally {
+            externalChange.current = false;
+          }
+        }
+      }
+      propsRef.current.onCompositionEnd();
+      if (shouldRestartComposition) {
+        if (compositionRefreshFrame !== 0) {
+          cancelAnimationFrame(compositionRefreshFrame);
+          compositionRefreshFrame = 0;
+        }
+        observeCompositionDom(view);
+        composingRef.current = true;
+        markInteractiveInputActive(IME_INTERACTIVE_WINDOW_MS);
+        propsRef.current.onCompositionStart();
+        return;
+      }
+      if (shouldDeliverDeferredBlur && !view.hasFocus && !suppressFocusCallbacksRef.current) {
+        propsRef.current.onBlur();
+      }
+      if (compositionRefreshFrame !== 0) cancelAnimationFrame(compositionRefreshFrame);
+      compositionRefreshFrame = requestAnimationFrame(() => {
+        compositionRefreshFrame = 0;
+        if (viewRef.current !== view || !view.dom.isConnected || composingRef.current || awaitingCompositionEndFlushRef.current || view.composing) return;
+        const effects: StateEffect<unknown>[] = [];
+        const labelsChanged = !sameReferenceLabels(dispatchedLabelsRef.current, labelsRef.current);
+        if (labelsChanged || view.state.field(references) !== Decoration.none || hasReferenceCandidate(view.state.sliceDoc())) {
+          dispatchedLabelsRef.current = labelsRef.current;
+          effects.push(refreshReferences.of(null));
+        }
+        if (!sameSkillSpans(dispatchedSkillSpansRef.current, skillSpansRef.current)) {
+          dispatchedSkillSpansRef.current = skillSpansRef.current;
+          effects.push(refreshSkillTokens.of(null));
+        }
+        if (effects.length > 0) view.dispatch({ effects });
+      });
+    };
+
     const view = new EditorView({
       parent: container,
       state: EditorState.create({
-        doc: propsRef.current.value,
+        doc: normalizeComposerText(propsRef.current.initialValue ?? propsRef.current.value),
         extensions: [
           inputTheme, EditorView.lineWrapping, references, skillTokens,
           config.current.of(configuration()),
           EditorView.domEventHandlers({
             beforeinput: () => {
-              markInteractiveInputActive(160);
+              markInteractiveInputActive(composingRef.current ? IME_INTERACTIVE_WINDOW_MS : INPUT_INTERACTIVE_WINDOW_MS);
               return false;
             },
             keydown: (event) => {
-              markInteractiveInputActive(160);
-              compositionKey = composing || event.isComposing || event.keyCode === 229;
+              const rawComposing = event.isComposing || event.keyCode === 229;
+              if (!rawComposing && awaitingCompositionEndFlushRef.current) {
+                pendingCompositionStartAfterFlush = false;
+                if (!hasPendingCompositionDomMutation()) {
+                  finalizeCompositionEnd(compositionEndGeneration);
+                }
+              }
+              compositionKey = composingRef.current || rawComposing;
+              markInteractiveInputActive(compositionKey ? IME_INTERACTIVE_WINDOW_MS : INPUT_INTERACTIVE_WINDOW_MS);
               if (compositionKey) return false;
               propsRef.current.onKeyDown(event);
               return event.defaultPrevented;
             },
             focus: () => {
-              if (!suppressFocusCallbacks) propsRef.current.onFocus();
+              pendingBlurAfterComposition = false;
+              if (!suppressFocusCallbacksRef.current) propsRef.current.onFocus();
             },
             blur: () => {
-              if (!suppressFocusCallbacks) propsRef.current.onBlur();
+              if (awaitingCompositionEndFlushRef.current) {
+                // Do not finalize synchronously before CM6's DOMObserver flushes
+                // pending IME mutations (otherwise `sliceDoc()` still holds preedit
+                // and the later flush creates a second undo entry); deliver `onBlur`
+                // right after `finalizeCompositionEnd` commits the flushed text.
+                if (!suppressFocusCallbacksRef.current) {
+                  pendingBlurAfterComposition = true;
+                }
+                return false;
+              }
+              if (!suppressFocusCallbacksRef.current) propsRef.current.onBlur();
             },
-            compositionstart: () => { composing = true; propsRef.current.onCompositionStart(); },
-            compositionend: () => { composing = false; propsRef.current.onCompositionEnd(); },
+            compositionstart: (_event, targetView) => {
+              observeCompositionDom(targetView);
+              if (awaitingCompositionEndFlushRef.current) {
+                if (compositionFlushFrame !== 0 || hasPendingCompositionDomMutation()) {
+                  // CM6's DOMObserver has not flushed phrase #1's DOM text into
+                  // `view.state` yet (Chrome Android `flushSoon()` rAF or same-task
+                  // pending mutation). Defer finalizing phrase #1 until
+                  // `updateListener` or the flush check sees the settled DOM text,
+                  // then chain `onCompositionStart()` for phrase #2.
+                  pendingCompositionStartAfterFlush = true;
+                  composingRef.current = true;
+                  markInteractiveInputActive(IME_INTERACTIVE_WINDOW_MS);
+                  return;
+                }
+                finalizeCompositionEnd(compositionEndGeneration);
+              }
+              if (compositionRefreshFrame !== 0) {
+                cancelAnimationFrame(compositionRefreshFrame);
+                compositionRefreshFrame = 0;
+              }
+              observeCompositionDom(targetView);
+              composingRef.current = true;
+              markInteractiveInputActive(IME_INTERACTIVE_WINDOW_MS);
+              propsRef.current.onCompositionStart();
+            },
+            compositionupdate: (event, targetView) => {
+              if (pendingCompositionStartAfterFlush && event.data !== '') {
+                // Phrase #2 already mutated the DOM before phrase #1 flushed;
+                // stay in one continuous composition so phrase #2's preedit is never
+                // committed as phrase #1.
+                pendingCompositionStartAfterFlush = false;
+                awaitingCompositionEndFlushRef.current = false;
+                compositionEndGeneration += 1;
+                if (compositionFlushFrame !== 0) {
+                  cancelAnimationFrame(compositionFlushFrame);
+                  compositionFlushFrame = 0;
+                }
+              }
+              if (!composingRef.current) {
+                observeCompositionDom(targetView);
+                composingRef.current = true;
+                propsRef.current.onCompositionStart();
+              }
+              markInteractiveInputActive(IME_INTERACTIVE_WINDOW_MS);
+            },
+            compositionend: (_event, targetView) => {
+              pendingCompositionStartAfterFlush = false;
+              hasPendingCompositionDomMutation();
+              markInteractiveInputActive(IME_INTERACTIVE_WINDOW_MS);
+              awaitingCompositionEndFlushRef.current = true;
+              const generation = ++compositionEndGeneration;
+              schedulePostCompositionFlush(targetView, generation);
+            },
             paste: (event) => {
               propsRef.current.onPaste(event);
               return event.defaultPrevented;
@@ -268,6 +549,18 @@ export function ComposerCodeMirror(props: ComposerInputProps) {
           }))),
           EditorView.updateListener.of((update) => {
             if (externalChange.current) return;
+            if (!update.docChanged && !update.selectionSet) return;
+            if (compositionDomObserver !== null && observingCompositionDom) {
+              compositionDomObserver.takeRecords();
+            }
+            hasUnflushedCompositionDomMutation = false;
+            if (
+              awaitingCompositionEndFlushRef.current
+              && (pendingCompositionStartAfterFlush || (!update.view.composing && !update.view.compositionStarted))
+            ) {
+              finalizeCompositionEnd(compositionEndGeneration);
+              return;
+            }
             const current = propsRef.current;
             if (current.disabled) return;
             if (update.docChanged) current.onChange(update.state.sliceDoc(), update.state.selection.main.head);
@@ -301,14 +594,22 @@ export function ComposerCodeMirror(props: ComposerInputProps) {
         view.dispatch({ changes: { from: start, to: end, insert: inserted }, selection, userEvent: 'input' });
       },
       setValueAndCursor: (value, cursor) => {
+        const normalized = normalizeComposerText(value);
         const rawAt = Math.max(0, Math.min(cursor, value.length));
         const at = view.state.toText(value.slice(0, rawAt)).length;
+        pendingExternalValueRef.current = null;
         externalChange.current = true;
         try {
+          const effects: StateEffect<unknown>[] = [];
+          if (skillSpansRef.current.length > 0) {
+            dispatchedSkillSpansRef.current = skillSpansRef.current;
+            effects.push(refreshSkillTokens.of(null));
+          }
           view.dispatch({
-            changes: { from: 0, to: view.state.doc.length, insert: normalizeComposerText(value) },
+            changes: { from: 0, to: view.state.doc.length, insert: normalized },
             selection: { anchor: at },
             annotations: Transaction.addToHistory.of(false),
+            ...(effects.length > 0 ? { effects } : {}),
           });
         } finally {
           externalChange.current = false;
@@ -323,7 +624,7 @@ export function ComposerCodeMirror(props: ComposerInputProps) {
       if (imeSyncFrame !== 0) cancelAnimationFrame(imeSyncFrame);
       imeSyncFrame = requestAnimationFrame(() => {
         imeSyncFrame = 0;
-        if (!view.dom.isConnected || !view.hasFocus || composing || view.composing || propsRef.current.disabled) return;
+        if (!view.dom.isConnected || !view.hasFocus || composingRef.current || view.composing || propsRef.current.disabled) return;
         view.requestMeasure();
         if (!view.state.selection.main.empty) return;
         const sel = window.getSelection();
@@ -340,13 +641,13 @@ export function ComposerCodeMirror(props: ComposerInputProps) {
     };
     const onVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
-        if (view.hasFocus && !composing && !view.composing) {
+        if (view.hasFocus && !composingRef.current && !view.composing) {
           hiddenWithFocus = true;
-          suppressFocusCallbacks = true;
+          suppressFocusCallbacksRef.current = true;
           try {
             view.contentDOM.blur();
           } finally {
-            suppressFocusCallbacks = false;
+            suppressFocusCallbacksRef.current = false;
           }
         }
         return;
@@ -354,11 +655,11 @@ export function ComposerCodeMirror(props: ComposerInputProps) {
       if (hiddenWithFocus) {
         hiddenWithFocus = false;
         if (!propsRef.current.disabled && (document.activeElement === null || document.activeElement === document.body)) {
-          suppressFocusCallbacks = true;
+          suppressFocusCallbacksRef.current = true;
           try {
             view.contentDOM.focus({ preventScroll: true });
           } finally {
-            suppressFocusCallbacks = false;
+            suppressFocusCallbacksRef.current = false;
           }
         }
       }
@@ -370,48 +671,106 @@ export function ComposerCodeMirror(props: ComposerInputProps) {
     document.addEventListener('visibilitychange', onVisibilityChange);
     syncNativeImeCaretRect();
     return () => {
+      suppressFocusCallbacksRef.current = true;
+      disconnectCompositionDom();
       if (imeSyncFrame !== 0) cancelAnimationFrame(imeSyncFrame);
+      if (compositionFlushFrame !== 0) cancelAnimationFrame(compositionFlushFrame);
+      if (compositionRefreshFrame !== 0) cancelAnimationFrame(compositionRefreshFrame);
       window.removeEventListener('focus', syncNativeImeCaretRect);
       window.removeEventListener('resize', syncNativeImeCaretRect);
       window.removeEventListener('kiki:ime-resync', syncNativeImeCaretRect);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       unregister();
+      if (propsRef.current.inputRef.current === handle) {
+        propsRef.current.inputRef.current = null;
+      }
       view.destroy();
       viewRef.current = null;
-      propsRef.current.inputRef.current = null;
+      configMountedRef.current = false;
+      awaitingCompositionEndFlushRef.current = false;
+      composingRef.current = false;
+      pendingExternalValueRef.current = null;
     };
   }, []);
 
   useLayoutEffect(() => {
+    if (prevSyncTokenRef.current === syncToken) return;
+    prevSyncTokenRef.current = syncToken;
     const view = viewRef.current;
-    const value = normalizeComposerText(props.value);
-    if (view === null || view.composing || view.state.sliceDoc() === value) return;
+    if (view === null) return;
+    if (
+      view.composing
+      || view.compositionStarted
+      || composingRef.current
+      || awaitingCompositionEndFlushRef.current
+    ) {
+      pendingExternalValueRef.current = normalizedExternalValue;
+      return;
+    }
+    pendingExternalValueRef.current = null;
+    if (view.state.sliceDoc() === normalizedExternalValue) return;
     externalChange.current = true;
     try {
-      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: value }, annotations: Transaction.addToHistory.of(false) });
+      const effects: StateEffect<unknown>[] = [];
+      if (skillSpansRef.current.length > 0) {
+        dispatchedSkillSpansRef.current = skillSpansRef.current;
+        effects.push(refreshSkillTokens.of(null));
+      }
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: normalizedExternalValue },
+        annotations: Transaction.addToHistory.of(false),
+        ...(effects.length > 0 ? { effects } : {}),
+      });
     } finally {
       externalChange.current = false;
     }
-  }, [props.value]);
+  }, [syncToken, normalizedExternalValue]);
 
   useLayoutEffect(() => {
     const view = viewRef.current;
     if (view === null) return;
+    if (!configMountedRef.current) {
+      configMountedRef.current = true;
+      return;
+    }
     const focused = view.hasFocus;
     view.dispatch({ effects: config.current.reconfigure(configuration()) });
-    if (props.disabled && focused) view.contentDOM.blur();
+    if (props.disabled && focused) {
+      suppressFocusCallbacksRef.current = true;
+      try {
+        view.contentDOM.blur();
+      } finally {
+        suppressFocusCallbacksRef.current = false;
+      }
+    }
   }, [props.disabled, props.label, props.placeholder, props.sessionId, props.agentId, props.autoFocus, props.enterKeyHint]);
 
   useLayoutEffect(() => {
     const view = viewRef.current;
-    if (view === null || view.composing || sameReferenceLabels(dispatchedLabelsRef.current, props.references)) return;
+    if (
+      view === null
+      || view.composing
+      || composingRef.current
+      || awaitingCompositionEndFlushRef.current
+      || sameReferenceLabels(dispatchedLabelsRef.current, props.references)
+    ) {
+      return;
+    }
     dispatchedLabelsRef.current = props.references;
     view.dispatch({ effects: refreshReferences.of(null) });
   }, [props.references]);
 
   useLayoutEffect(() => {
     const view = viewRef.current;
-    if (view === null || view.composing || sameSkillSpans(dispatchedSkillSpansRef.current, nextSkillSpans)) return;
+    if (
+      view === null
+      || view.composing
+      || composingRef.current
+      || awaitingCompositionEndFlushRef.current
+      || sameSkillSpans(dispatchedSkillSpansRef.current, nextSkillSpans)
+    ) {
+      return;
+    }
     dispatchedSkillSpansRef.current = nextSkillSpans;
     view.dispatch({ effects: refreshSkillTokens.of(null) });
   }, [nextSkillSpans]);

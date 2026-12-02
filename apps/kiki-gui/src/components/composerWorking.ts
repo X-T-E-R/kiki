@@ -236,13 +236,10 @@ export function agentOutputSignature(blocks: readonly Block[]): string | undefin
   return parts.length > 0 ? parts.join('|') : undefined;
 }
 
-/** Epoch ms of the newest agent output within the active turn whose timestamp is known. */
-export function latestTurnAgentTimestamp(
-  blocks: readonly Block[],
-  turnStartedAt: number | undefined,
+function latestAgentTimestampFromScope(
+  agentBlocks: readonly Block[],
+  startedAt: number | undefined,
 ): number | undefined {
-  const startedAt = finiteTimestamp(turnStartedAt);
-  const { agentBlocks } = currentTurnScope(blocks, startedAt);
   let latest: number | undefined;
   for (let index = agentBlocks.length - 1; index >= 0; index -= 1) {
     const ts = blockActivityTimestamp(agentBlocks[index]!);
@@ -253,12 +250,37 @@ export function latestTurnAgentTimestamp(
   return latest;
 }
 
+/** Epoch ms of the newest agent output within the active turn whose timestamp is known. */
+export function latestTurnAgentTimestamp(
+  blocks: readonly Block[],
+  turnStartedAt: number | undefined,
+): number | undefined {
+  const startedAt = finiteTimestamp(turnStartedAt);
+  const { agentBlocks } = currentTurnScope(blocks, startedAt);
+  return latestAgentTimestampFromScope(agentBlocks, startedAt);
+}
+
 /** Alias for newest agent activity timestamp within a block slice. */
 export function latestAgentTimestamp(
   blocks: readonly Block[],
   turnStartedAt?: number,
 ): number | undefined {
   return latestTurnAgentTimestamp(blocks, turnStartedAt);
+}
+
+function activeTurnStartedAtFromScope(
+  scope: CurrentTurnScope,
+  explicit: number | undefined,
+): number | undefined {
+  if (explicit !== undefined) return explicit;
+  const userMs = parseIsoMs(scope.userBlock?.createdAt);
+  if (userMs !== undefined) return userMs;
+  let earliest: number | undefined;
+  for (const block of scope.agentBlocks) {
+    const ts = blockActivityTimestamp(block);
+    if (ts !== undefined && (earliest === undefined || ts < earliest)) earliest = ts;
+  }
+  return earliest;
 }
 
 /** Authoritative start timestamp of the active turn, if derivable from state/blocks. */
@@ -268,15 +290,7 @@ export function activeTurnStartedAt(
 ): number | undefined {
   const explicit = finiteTimestamp(turnStartedAt);
   if (explicit !== undefined) return explicit;
-  const { userBlock, agentBlocks } = currentTurnScope(blocks, undefined);
-  const userMs = parseIsoMs(userBlock?.createdAt);
-  if (userMs !== undefined) return userMs;
-  let earliest: number | undefined;
-  for (const block of agentBlocks) {
-    const ts = blockActivityTimestamp(block);
-    if (ts !== undefined && (earliest === undefined || ts < earliest)) earliest = ts;
-  }
-  return earliest;
+  return activeTurnStartedAtFromScope(currentTurnScope(blocks, undefined), undefined);
 }
 
 /** Whole-second live duration for the 1s working ticker (`8s`, `1m 24s`, `1h 5m`). */
@@ -339,6 +353,8 @@ interface WorkingTracker {
  *   only, seeded cleanly on hydration / scope switch without ever calling
  *   `Date.now()` for pre-existing blocks or crossing into earlier turns.
  */
+const EMPTY_TURN_SCOPE: CurrentTurnScope = { userBlock: undefined, agentBlocks: [] };
+
 export function useComposerWorking({
   busy,
   scopeKey,
@@ -347,11 +363,21 @@ export function useComposerWorking({
   turnStartedAt,
 }: ComposerWorkingInput): ComposerWorkingTiming {
   const explicitStart = finiteTimestamp(turnStartedAt);
-  const scope = useMemo(() => currentTurnScope(blocks, explicitStart), [blocks, explicitStart]);
-  const signature = useMemo(() => agentOutputSignature(scope.agentBlocks), [scope.agentBlocks]);
+  const scope = useMemo(
+    () => (busy ? currentTurnScope(blocks, explicitStart) : EMPTY_TURN_SCOPE),
+    [busy, blocks, explicitStart],
+  );
+  const signature = useMemo(
+    () => (busy ? agentOutputSignature(scope.agentBlocks) : undefined),
+    [busy, scope.agentBlocks],
+  );
   const derivedStart = useMemo(
-    () => (loaded ? activeTurnStartedAt(blocks, explicitStart) : explicitStart),
-    [loaded, blocks, explicitStart],
+    () => (!busy ? undefined : loaded ? activeTurnStartedAtFromScope(scope, explicitStart) : explicitStart),
+    [busy, loaded, scope, explicitStart],
+  );
+  const seededTimestamp = useMemo(
+    () => (busy && loaded ? latestAgentTimestampFromScope(scope.agentBlocks, explicitStart) : undefined),
+    [busy, loaded, scope.agentBlocks, explicitStart],
   );
 
   const trackerRef = useRef<WorkingTracker>({
@@ -390,7 +416,7 @@ export function useComposerWorking({
     // so loading historical blocks of a stalled turn never counts as fresh output.
     if (!loaded) return;
 
-    const seeded = latestTurnAgentTimestamp(blocks, explicitStart);
+    const seeded = seededTimestamp;
 
     // First hydration for this scope/turn, or a newer back-to-back turn started
     // without `busy` flickering to false.
@@ -438,9 +464,7 @@ export function useComposerWorking({
     if (seeded !== undefined) {
       setLastResponseAt((previous) => (previous === undefined ? seeded : previous));
     }
-    // `blocks` is read on hydration/turn boundaries; `signature` carries live updates.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [busy, scopeKey, loaded, signature, explicitStart, derivedStart]);
+  }, [busy, scopeKey, loaded, signature, explicitStart, derivedStart, seededTimestamp]);
 
   if (!busy) {
     return { startedAt: undefined, lastResponseAt: undefined };

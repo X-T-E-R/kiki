@@ -19,6 +19,7 @@ import { getPickerScaleConfig } from '../lib/subagentScaleConfig';
 import { formatThinkingEffortWord } from '../lib/thinkingEffort';
 import { pushToast } from '../lib/toasts';
 import { registerOverlay } from '../lib/uiBusy';
+import { useSessionGovernanceQueue } from '../lib/useRequestGovernance';
 import {
   ComposerPanelOrigin,
   STATUS_SEGMENT_CLASS,
@@ -942,7 +943,8 @@ function EffortGauge({
 export function ComposerWorkingLine({
   startedAt,
   lastResponseAt,
-  queued,
+  queued: explicitQueued,
+  governanceSessionId,
   sendNowHint,
 }: {
   readonly startedAt?: number | undefined;
@@ -952,9 +954,14 @@ export function ComposerWorkingLine({
     readonly modelId?: string;
     readonly blockingRules?: readonly string[];
   };
+  readonly governanceSessionId?: string;
   readonly sendNowHint: string | undefined;
 }) {
   const { t } = useI18n();
+  const polledQueued = useSessionGovernanceQueue(governanceSessionId, {
+    enabled: explicitQueued === undefined && governanceSessionId !== undefined,
+  });
+  const queued = explicitQueued ?? polledQueued;
   const navigate = useNavigate();
   const [detailsOpen, setDetailsOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
