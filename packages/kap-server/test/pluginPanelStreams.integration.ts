@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { IPluginHostService, IPluginService, IPluginUsageService, ISessionManager, IWorkspaceService } from '@kiki/agent-core-v2';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import WebSocket, { type RawData } from 'ws';
+import { createServerLogger } from '../src/services/pinoLoggerService';
 import { startServer, type RunningServer } from '../src/start';
 import { WS_BEARER_PROTOCOL_PREFIX } from '../src/transport/ws/bearerProtocol';
 import { TEST_HOST_IDENTITY } from './helpers/hostIdentity';
@@ -34,6 +35,7 @@ class Frames {
 
 describe('plugin panel binary WebSocket', () => {
   let server: RunningServer;
+  const logger = createServerLogger({ level: 'silent' });
   let home: string;
   let workspaceId: string;
   let sessionId: string;
@@ -58,7 +60,7 @@ describe('plugin panel binary WebSocket', () => {
       engines: { kiki: '^0.4.0' }, entry: './entry.mjs', permissions: { uiPanel: true },
       panels: ['screen', 'settings'].map((id) => ({ schemaVersion: 1, id, slot: id === 'settings' ? 'settings' : 'workspace', label: id, path: './panel.html' })),
     } }));
-    server = await startServer({ hostIdentity: TEST_HOST_IDENTITY, homeDir: home, host: '127.0.0.1', port: 0, logLevel: 'silent' });
+    server = await startServer({ hostIdentity: TEST_HOST_IDENTITY, homeDir: home, host: '127.0.0.1', port: 0, logger });
     const plugins = server.core.accessor.get(IPluginService);
     const plan = await plugins.previewPlugin({ source });
     await plugins.installPlugin({ source, fingerprint: plan.fingerprint, consent: true, defaultEnabled: true });
@@ -170,6 +172,41 @@ describe('plugin panel binary WebSocket', () => {
     await ended;
     expect(frames.ws.readyState).toBe(WebSocket.CLOSED);
     await expect(connect('screen', peer.peerToken)).rejects.toThrow('401');
+  });
+
+  it('notifies the full admission snapshot when one observer mutates it and throws', async () => {
+    const { code } = await server.admission.createPairCode({ allowBridge: false });
+    const peer = await server.admission.claimPair(code, { homeId: '22222222-2222-4222-8222-222222222222', hostId: 'observer-fixture', protocol: 1 }, 'Observer fixture', false);
+    const calls: string[] = [];
+    let added: { dispose(): void } | undefined;
+    const warn = vi.spyOn(logger, 'warn');
+    const syncCause = new Error('observer failed');
+    const asyncCause = new Error('async observer failed');
+    const first = server.admission.onDidChange(function mutateSnapshot() {
+      calls.push('first');
+      unchanged.dispose();
+      added ??= server.admission.onDidChange(() => { calls.push('added'); });
+      throw syncCause;
+    });
+    const unchanged = server.admission.onDidChange(async function removedObserver() {
+      calls.push('removed');
+      throw asyncCause;
+    });
+    try {
+      await server.admission.setBridgeOperations(peer.grantId, ['read']);
+      expect(calls).toEqual(['first', 'removed']);
+      for (const [listener, cause] of [['mutateSnapshot', syncCause], ['removedObserver', asyncCause]] as const) {
+        expect(warn).toHaveBeenCalledWith(expect.objectContaining({ listener, err: expect.objectContaining({ cause }) }), 'connection admission observer failed');
+      }
+      await server.admission.setBridgeOperations(peer.grantId, ['read']);
+      expect(calls).toEqual(['first', 'removed', 'first', 'added']);
+    } finally {
+      first.dispose();
+      unchanged.dispose();
+      added?.dispose();
+      warn.mockRestore();
+      await server.admission.revoke(peer.grantId);
+    }
   });
 
   it('admits browser cookies and closes the stream when the browser logs out', async () => {

@@ -19,6 +19,7 @@ import {
 } from '@kiki/protocol';
 import { generateServerToken } from '../auth/persistentToken';
 import { readPrivateFile, writePrivateFile } from '../auth/privateFiles';
+import { createServerLogger, type ServerLogger } from '../pinoLoggerService';
 
 const DEFAULT_PAIR_BRIDGE_OPERATIONS: readonly BridgeOperation[] = ['read', 'send', 'wait'];
 const DEFAULT_TRUSTED_PAIR_BRIDGE_OPERATIONS: readonly BridgeOperation[] = ['read', 'send', 'wait', 'wake', 'create'];
@@ -73,9 +74,19 @@ export class ConnectionAdmission {
       reason: change.reason ?? (change.kind === 'revoked' ? 'deleted' : 'updated'),
       grantId: change.grantId ?? this.pendingChange?.grantId,
     };
-    await Promise.allSettled([...this.changeListeners].map((listener) => Promise.resolve(listener(change))));
+    const listeners = [...this.changeListeners];
+    const results = await Promise.allSettled(listeners.map(async (listener) => listener(change)));
+    for (const [index, result] of results.entries()) {
+      if (result.status === 'rejected') {
+        this.logger.warn({ listener: listeners[index]!.name || 'anonymous', listener_index: index,
+          err: new Error('Connection admission observer failed', { cause: result.reason }),
+        }, 'connection admission observer failed');
+      }
+    }
   }
-  constructor(homeDir: string, readonly identity: ConnectionIdentity, readonly unavailableReason?: 'dangerous_auth_bypass') { this.path = join(homeDir, 'server', 'inbound-connections.json'); }
+  constructor(homeDir: string, readonly identity: ConnectionIdentity, readonly unavailableReason?: 'dangerous_auth_bypass',
+    private readonly logger: Pick<ServerLogger, 'warn'> = createServerLogger({ level: 'warn' }),
+  ) { this.path = join(homeDir, 'server', 'inbound-connections.json'); }
   private requireEnabled(): void {
     if (this.unavailableReason !== undefined) throw new AdmissionError(403, this.unavailableReason);
     if (!this.state.enabled) throw new AdmissionError(403, 'inbound_disabled');
