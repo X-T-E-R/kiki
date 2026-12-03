@@ -6,6 +6,7 @@ import { registerHostClaudeCommands } from './host-claude';
 import { registerHostCodexCommands } from './host-codex';
 import { registerSeatInstallCommand } from './install';
 import { registerMcpCommand } from './mcp';
+import { registerMemoryCommand } from './memory';
 import { registerPromptFieldsCommand } from './prompt-fields';
 import { registerPermissionCommand } from './permission';
 import { registerSeatCommand } from './seat';
@@ -30,6 +31,7 @@ export function registerKikiCommands(program: Command): void {
   const seat = registerSeatCommand(program);
   registerSeatInstallCommand(seat);
   registerMcpCommand(program);
+  registerMemoryCommand(program);
   registerHostAttachCommand(program);
   registerHostClaudeCommands(program);
   registerHostCodexCommands(program);

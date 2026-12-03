@@ -24,47 +24,26 @@ describe('independent memory maintenance', () => {
     const committed = commit(state, notes);
     expect(new TodoListReminderTracker().evaluate({ ...input, clock: committed, todos: [{ title: 'work', status: 'pending' }] })?.disclosure.triggers).toEqual(['T0']);
   });
-  it('defaults to 12 human turns plus 24 work steps, or 64 steps plus 32k new work tokens', () => {
-    expect(candidate(clock({ humanTurnOrdinal: 12, workStepOrdinal: 23 }))).toBeUndefined();
-    expect(candidate(clock({ humanTurnOrdinal: 11, workStepOrdinal: 24 }))).toBeUndefined();
-    expect(candidate(clock({ humanTurnOrdinal: 12, workStepOrdinal: 24 }))?.reason).toBe('M3');
-    expect(candidate(clock({ workStepOrdinal: 63, workTokens: 32_000 }))).toBeUndefined();
-    expect(candidate(clock({ workStepOrdinal: 64, workTokens: 31_999 }))).toBeUndefined();
-    expect(candidate(clock({ workStepOrdinal: 64, workTokens: 32_000 }))?.reason).toBe('M3');
-  });
-  it('keeps disabled memory, idle, periodic-off and pure waiting silent', () => {
-    const state = clock({ humanTurnOrdinal: 12, workStepOrdinal: 64, workTokens: 32_000 });
-    for (const patch of [{ available: false }, { active: false }, { periodic: false }]) expect(memoryMaintenanceCandidate({ ...offerInput, clock: state, ...patch })).toBeUndefined();
-    const input = { active: false, memoryAvailable: true, todos: [], epoch: 0, clock: state, history: [work], running: true };
+  it('never emits periodic M3 or directive M1 reminders', () => {
+    expect(candidate(clock({ humanTurnOrdinal: 12, workStepOrdinal: 24 }))).toBeUndefined();
+    expect(candidate(clock({ workStepOrdinal: 64, workTokens: 32_000 }))).toBeUndefined();
+    const directiveState = clock({ humanTurnOrdinal: 12, workStepOrdinal: 64, workTokens: 32_000, latestInput: { id: 'human', text: '以后回答都用中文' }, humanBoundary: true });
+    expect(memoryMaintenanceCandidate({ ...offerInput, clock: directiveState, directive: true })).toBeUndefined();
+    const workOnlyState = clock({ humanTurnOrdinal: 12, workStepOrdinal: 64, workTokens: 32_000 });
+    const input = { active: false, memoryAvailable: true, todos: [], epoch: 0, clock: workOnlyState, history: [work], running: true };
     const tracker = new TodoListReminderTracker();
-    expect(tracker.evaluate(input)?.disclosure.triggers).toEqual(['M3']);
+    expect(tracker.evaluate(input)).toBeUndefined();
     expect(tracker.evaluate({ ...input, humanAuthorized: false })).toBeUndefined();
     expect(tracker.evaluate({ ...input, history: [{ ...work, toolCalls: [{ type: 'function', name: 'TaskWait', id: 'wait', arguments: '{}' }] }] })).toBeUndefined();
   });
-  it('does not consume an offer until append and persists one M3 per window across restore', () => {
-    let state = clock({ humanTurnOrdinal: 12, workStepOrdinal: 24 });
-    const tracker = new TodoListReminderTracker();
-    const input = { active: false, memoryAvailable: true, running: true, todos: [], history: [work], clock: state };
-    const result = tracker.evaluate(input)!;
-    expect(tracker.evaluate(input)).toEqual(result);
-    state = commit(state, result);
-    expect(new TodoListReminderTracker().evaluate({ ...input, clock: { ...state, humanTurnOrdinal: 100, workStepOrdinal: 100, workTokens: 100_000 } })).toBeUndefined();
-    expect(new TodoListReminderTracker().evaluate({ ...input, epoch: 1, clock: { ...state, humanTurnOrdinal: 24, workStepOrdinal: 48 } })?.disclosure.memory?.reason).toBe('M3');
-  });
-  it('does not let task-notes coverage swallow M1, including memory-only and periodic-off', () => {
-    const text = '以后回答都用中文';
-    const state = advanceContinuityClock(clock(), new TurnPrompt({ turnId: 1, promptId: 'human', origin: { kind: 'user' }, input: [{ type: 'text', text }] }));
-    const input = { active: true, memoryAvailable: true, todos: [], history: [], notes: { directives: text }, clock: state, cadence: { memoryMaintenance: false } };
-    const result = new TodoListReminderTracker().evaluate(input)!;
-    expect(result.disclosure).toMatchObject({ triggers: ['M1'], memory: { source: 'input:human@0', reason: 'M1' } });
-    expect(new TodoListReminderTracker().evaluate({ ...input, active: false })?.disclosure.memory?.reason).toBe('M1');
-    expect(new TodoListReminderTracker().evaluate({ ...input, clock: commit(state, result) })).toBeUndefined();
-    expect(new TodoListReminderTracker().evaluate({ ...input, humanAuthorized: false })).toBeUndefined();
-  });
-  it('keeps Todo, notes and memory write/offer watermarks independent', () => {
+  it('replays legacy M1/M3 wire disclosures without error and keeps Todo/notes watermarks independent', () => {
+    const legacyOffer = { reason: 'M3' as const, source: 'material:1:24', humanTurnOrdinal: 12, workStepOrdinal: 24, workTokens: 0, inputRevision: 1, epoch: 0 };
     let state = clock({ humanTurnOrdinal: 12, workStepOrdinal: 24, notesReminderCount: 2, todoReminderCount: 1 });
-    const offered = candidate(state)!;
-    state = { ...state, memoryMaintenance: { ...initialMemoryMaintenance(), offer: offered, periodicEpoch: 0 } };
+    state = advanceContinuityClock(state, new ContextAppendMessage({ message: {
+      role: 'user', content: [{ type: 'text', text: 'legacy replay' }], toolCalls: [],
+      origin: { kind: 'injection', variant: 'todo_list_reminder', disclosure: { kind: 'memory', triggers: ['M3'], epoch: 0, memory: legacyOffer } },
+    } }));
+    expect(state.memoryMaintenance?.periodicEpoch).toBe(0);
     const maintenance = state.memoryMaintenance;
     const notes = advanceContinuityClock(state, new ToolsUpdateStore({ key: 'todo_notes', value: { notes: { next: 'continue' } } }));
     expect(notes.memoryMaintenance).toEqual(maintenance);
@@ -75,13 +54,20 @@ describe('independent memory maintenance', () => {
     expect(todo.notesReminderCount).toBe(2);
     expect(todo.memoryMaintenance).toEqual(maintenance);
   });
-  it('never treats deliberate no-write after M1 as unfinished maintenance', () => {
+  it('never emits M1 even when task-notes already cover the directive', () => {
+    const text = '以后回答都用中文';
+    const state = advanceContinuityClock(clock(), new TurnPrompt({ turnId: 1, promptId: 'human', origin: { kind: 'user' }, input: [{ type: 'text', text }] }));
+    const input = { active: true, memoryAvailable: true, todos: [], history: [], notes: { directives: text }, clock: state, cadence: { memoryMaintenance: false } };
+    expect(new TodoListReminderTracker().evaluate(input)).toBeUndefined();
+    expect(new TodoListReminderTracker().evaluate({ ...input, active: false })).toBeUndefined();
+    expect(new TodoListReminderTracker().evaluate({ ...input, humanAuthorized: false })).toBeUndefined();
+  });
+  it('never treats deliberate no-write as unfinished maintenance across windows', () => {
     const state = clock({ latestInput: { id: 'human', text: '以后回答都用中文' }, humanBoundary: true });
-    const m1 = memoryMaintenanceCandidate({ ...offerInput, clock: state, directive: true })!;
-    const offered = { ...state, deliveredInputs: ['human'], memoryMaintenance: { ...initialMemoryMaintenance(), offer: m1, inputIds: ['human'] } };
+    const offered = { ...state, deliveredInputs: ['human'], memoryMaintenance: { ...initialMemoryMaintenance(), inputIds: ['human'] } };
     for (const epoch of [0, 1, 2]) expect(new TodoListReminderTracker().evaluate({ active: false, memoryAvailable: true, todos: [], history: [], threshold: 100, currentTokens: 85, clock: offered, epoch })).toBeUndefined();
   });
-  it('hands off real errors or missing results once, including across restored windows', () => {
+  it('hands off real errors or missing results once via minimal M2, including across restored windows', () => {
     let state = advanceContinuityClock(clock(), new ContextAppendLoopEvent({ event: { type: 'tool.call', stepUuid: 's', toolCallId: 'failed', name: 'MemoryWrite', args: { scope: 'global', id: 'm_rule' } } }));
     state = advanceContinuityClock(state, new ContextAppendLoopEvent({ event: { type: 'tool.result', toolCallId: 'failed', result: { output: JSON.stringify({ code: 'revision_conflict' }), isError: true } } }));
     state = advanceContinuityClock(state, new ContextAppendLoopEvent({ event: { type: 'tool.call', stepUuid: 's', toolCallId: 'unknown', name: 'MemoryWrite', args: { title: 'New rule' } } }));
@@ -90,13 +76,13 @@ describe('independent memory maintenance', () => {
     expect(result.disclosure.memory?.reason).toBe('M2');
     expect(result.content).toContain('failed → global/id:m_rule (revision_conflict)');
     expect(result.content).toContain('unknown → visible/title:New rule (result_unknown)');
-    expect(result.content).toContain('Do not delay necessary compaction');
+    expect(result.content).toContain('delay compaction, or wait for approval');
+    expect(result.content).not.toContain('Use the narrowest scope faithful');
     const restored = JSON.parse(JSON.stringify(commit(state, result))) as ContinuityClock;
     for (const epoch of [0, 1, 2]) expect(new TodoListReminderTracker().evaluate({ ...input, clock: restored, epoch })).toBeUndefined();
   });
   it('resolves only the same attempted target, not other failures from the same input', () => {
-    const m1 = memoryMaintenanceCandidate({ ...offerInput, directive: true, clock: clock({ latestInput: { id: 'human', text: 'rule' } }) })!;
-    let state = clock({ memoryMaintenance: { ...initialMemoryMaintenance(), offer: m1 }, humanInputRevision: m1.inputRevision });
+    let state = clock({ memoryMaintenance: initialMemoryMaintenance(), humanInputRevision: 1 });
     const call = (id: string, target: string) => { state = advanceContinuityClock(state, new ContextAppendLoopEvent({ event: { type: 'tool.call', stepUuid: 's', toolCallId: id, name: 'MemoryWrite', args: { scope: 'global', id: target } } })); };
     for (const target of ['m_a', 'm_b']) {
       call(`fail-${target}`, target);
@@ -106,9 +92,9 @@ describe('independent memory maintenance', () => {
     call('retry-a', 'm_a');
     state = advanceContinuityClock(state, new ContextAppendLoopEvent({ event: { type: 'tool.result', toolCallId: 'retry-a', result: { output: 'ok', memoryReceipt: receipt } } }));
     expect(state.memoryMaintenance?.failures).toMatchObject([{ target: 'global/id:m_b' }]);
-    expect(memoryMaintenanceCandidate({ ...offerInput, clock: state, nearWindow: true })?.reason).toBe('M2');
-    expect(memoryMaintenanceText(m1, state.memoryMaintenance)).toContain('m_a@rev-2 (op-2)');
-    expect(memoryMaintenanceText(m1, state.memoryMaintenance)).toContain('A pending receipt does not establish active guidance');
+    const m2 = memoryMaintenanceCandidate({ ...offerInput, clock: state, nearWindow: true })!;
+    expect(m2.reason).toBe('M2');
+    expect(memoryMaintenanceText(m2, state.memoryMaintenance)).toContain('global/id:m_b');
     call('retry-b', 'm_b');
     state = advanceContinuityClock(state, new ContextAppendLoopEvent({ event: { type: 'tool.result', toolCallId: 'retry-b', result: { output: 'ok', memoryReceipt: { ...receipt, id: 'm_b', status: 'active' } } } }));
     expect(memoryMaintenanceCandidate({ ...offerInput, clock: state, nearWindow: true })).toBeUndefined();
@@ -129,7 +115,7 @@ describe('independent memory maintenance', () => {
     } } } }));
     expect(state.memoryMaintenance?.failures?.map((failure) => failure.callId)).toEqual(['ambiguous', 'other-scope', 'other-id']);
   });
-  it('counts only new successful work tokens; polling and repeated/failed steps cannot reach M3', () => {
+  it('counts only new successful work tokens and never triggers M3', () => {
     let state = clock();
     const step = (index: number, name: string, isError = false) => {
       for (const event of [
@@ -145,7 +131,7 @@ describe('independent memory maintenance', () => {
     step(64, 'Read', true);
     step(65, 'TaskOutput');
     expect(state).toMatchObject({ workStepOrdinal: 64, workTokens: 32_000 });
-    expect(candidate(state)?.reason).toBe('M3');
+    expect(candidate(state)).toBeUndefined();
   });
   it('does not advance material-work cadence for memory-only steps while preserving Todo clocks', () => {
     let state = clock();

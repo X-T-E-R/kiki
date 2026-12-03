@@ -108,6 +108,8 @@ export function createHttpRestFacade(transport: HttpRestTransport, validator?: H
       updateSettings: async (body, query) => parse(await transport.json('/memory/settings', { method: 'PATCH', body: parse(body, validator?.memorySettingsPatch), query }), validator?.memorySettingsOutput),
       probe: async (body, options) => parse(await transport.json('/memory/advisor/probe', { method: 'POST', body: parse(body, validator?.memoryAdvisorProbeInput), ...options }), validator?.memoryAdvisorProbeOutput),
       status: async (query) => parse(await transport.json('/memory/advisor/status', { query }), validator?.memoryAdvisorStatus),
+      gardenerScan: async (body = {}, options) => parse(await transport.json('/memory/gardener:scan', { method: 'POST', body: parse(body, validator?.memoryGardenerScanInput), ...options }), validator?.memoryGardenerScanOutput),
+      gardenerPropose: async (body, options) => parse(await transport.json('/memory/gardener:propose', { method: 'POST', body: parse(body, validator?.memoryGardenerProposeInput), ...options }), validator?.memoryGardenerProposeOutput),
     },
     outputLayer: lazyAsyncFacade(() => import('./output-layer.js').then((m) => m.createOutputLayerFacade(transport))),
     externalClients: createExternalClientsFacade(transport),

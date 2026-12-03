@@ -12,7 +12,7 @@ function execute(operation: MemoryOperation): unknown {
   switch (operation.type) {
     case 'read': return database.read(operation.scopes, operation.generation, operation.options);
     case 'readIds': return database.readIds(operation.scope, operation.ids, operation.generation);
-    case 'scopeSummary': return database.scopeSummary(operation.scope, operation.titleLower);
+    case 'scopeSummary': return database.scopeSummary(operation.scope, operation.titleLower, operation.excludeIds);
     case 'revision': return database.revision(operation.scope, operation.id, operation.revision);
     case 'commit': return database.commit(operation.input);
     case 'receipt': return database.receipt(operation.operationId, operation.request);

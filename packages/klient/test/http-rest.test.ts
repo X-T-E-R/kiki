@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { HTTP_TRANSPORT_TIMEOUT_REASON, HttpChannel } from '../src/transports/http/channel.js';
+import { defaultHttpChannelValidator } from '../src/transports/http/validator.js';
 import { createConnectionKlient } from '../src/transports/http/index.js';
 import { createConnectionTransport } from '../src/transports/http/connections.js';
 import { RPCError } from '../src/core/errors.js';
@@ -127,6 +128,97 @@ describe('HTTP REST domains', () => {
         { path: '/api/memory/advisor/probe', method: 'POST', body: { confirm_destination: 'example@https://example.test' }, workspace: null },
         { path: '/api/memory/advisor/status', method: 'GET', body: undefined, workspace: null },
       ]);
+    } finally { await channel.close(); }
+  });
+  it('routes and validates memory gardener scan and propose requests over authenticated REST', async () => {
+    const scanResponse = {
+      generation: 'g1',
+      scanned_at: '2026-12-03T10:00:00.000Z',
+      host_id: 'host-example',
+      scopes: [{ scope: { kind: 'global' as const }, active_count: 2, soft_cap: 30, over_soft_cap: false, frozen_count: 1 }],
+      findings: [
+        {
+          id: 'f_example',
+          kind: 'expired_until' as const,
+          severity: 'high' as const,
+          scope: { kind: 'global' as const },
+          target_id: 'm_expired',
+          target_title: 'Expired note',
+          target_revision: 'mem2:rev1',
+          related_ids: [],
+          summary: 'Expired entry is still active.',
+          evidence: [{ kind: 'timestamp' as const, summary: 'Expired', locator: '2020-01-01T00:00:00Z' }],
+          evidence_hash: 'abc123',
+          frozen: false,
+          suggested_proposal: { action: 'prune' as const, reason: 'Expired deadline' },
+        },
+      ],
+      unverified_refs: [],
+      summary: { total_active: 2, total_findings: 1, proposable_findings: 1, by_kind: { expired_until: 1 } },
+    };
+    const proposeResponse = {
+      submitted_at: '2026-12-03T10:00:01.000Z',
+      proposed: 1,
+      skipped: 0,
+      rejected: 0,
+      results: [
+        {
+          finding_id: 'f_example',
+          action: 'prune' as const,
+          scope: { kind: 'global' as const },
+          target_id: 'm_expired',
+          status: 'proposed' as const,
+          proposal_id: 'm_prop1',
+          proposal_revision: 'mem2:rev2',
+          operation_id: 'op-1',
+        },
+      ],
+    };
+    const calls: { path: string; method: string; body: unknown }[] = [];
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      calls.push({ path: url.pathname, method: init?.method ?? 'GET', body: init?.body === undefined ? undefined : jsonRequestBody(init.body) });
+      return envelope(url.pathname.endsWith(':propose') ? proposeResponse : scanResponse);
+    });
+    const channel = new HttpChannel({
+      endpoint: 'http://example.test',
+      token: 'fixture-token',
+      fetch: fetchMock as typeof fetch,
+      validator: defaultHttpChannelValidator,
+    });
+    try {
+      expect(await channel.rest.memory.gardenerScan({ workspace_id: 'wd_example_0123456789ab' })).toEqual(scanResponse);
+      expect(
+        await channel.rest.memory.gardenerPropose({
+          proposals: [
+            {
+              finding_id: 'f_example',
+              action: 'prune',
+              scope: { kind: 'global' },
+              target_id: 'm_expired',
+              expected_revision: 'mem2:rev1',
+              evidence_hash: 'abc123',
+              reason: 'Expired deadline',
+            },
+          ],
+        }),
+      ).toEqual(proposeResponse);
+      await expect(
+        channel.rest.memory.gardenerPropose({
+          proposals: [
+            {
+              action: 'delete' as never,
+              scope: { kind: 'global' },
+              target_id: 'm_expired',
+              expected_revision: 'mem2:rev1',
+              reason: 'Forbidden action',
+            },
+          ],
+        }),
+      ).rejects.toThrow();
+      expect(calls).toHaveLength(2);
+      expect(calls[0]?.path).toBe('/api/memory/gardener:scan');
+      expect(calls[1]?.path).toBe('/api/memory/gardener:propose');
     } finally { await channel.close(); }
   });
   it.each([undefined, 'child/example'])('resumes a durable prompt with the GUI recovery request shape (agent=%s)', async (agentId) => {

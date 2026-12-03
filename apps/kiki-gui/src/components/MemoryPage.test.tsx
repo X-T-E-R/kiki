@@ -62,6 +62,8 @@ beforeEach(() => {
     let data: unknown;
     if (url.pathname === '/api/memory/settings') {
       data = { enabled: true, approval: 'auto', budget: 2000, workspaces: {} };
+    } else if (url.pathname === '/api/memory/global/inbox') {
+      data = { items: [] };
     } else {
       if (url.pathname !== '/api/memory/global') throw new Error(`Unexpected request: ${url.pathname}`);
       requests.push(url);
@@ -176,7 +178,7 @@ async function renderPage(path = '/memory', workspaces: readonly WorkspaceCatalo
 }
 
 function rowIds(container: HTMLElement) {
-  return [...container.querySelectorAll('[data-memory-row]')].map((row) => row.getAttribute('data-memory-row')).sort();
+  return [...container.querySelectorAll('[data-memory-row]')].map((row) => row.getAttribute('data-memory-row')).toSorted();
 }
 
 async function selectType(container: HTMLElement, type: string) {
@@ -206,7 +208,7 @@ async function toggleInactive(container: HTMLElement) {
 describe('MemoryPage filters', () => {
   it('sends each type to the server and replaces the rows, with all restoring the full active list', async () => {
     const container = await renderPage();
-    const activeIds = entries.filter((entry) => entry.status === 'active').map((entry) => entry.id).sort();
+    const activeIds = entries.filter((entry) => entry.status === 'active').map((entry) => entry.id).toSorted();
     expect(rowIds(container)).toEqual(activeIds);
     for (const type of MEMORY_TYPES) {
       await selectType(container, type);
@@ -230,9 +232,9 @@ describe('MemoryPage filters', () => {
       await toggleInactive(container);
     }
     await selectType(container, 'all');
-    expect(rowIds(container)).toEqual(MEMORY_TYPES.map((type) => `m_${type}_match`).sort());
+    expect(rowIds(container)).toEqual(MEMORY_TYPES.map((type) => `m_${type}_match`).toSorted());
     await toggleInactive(container);
-    expect(rowIds(container)).toEqual(entries.filter((entry) => entry.body.includes('Needle')).map((entry) => entry.id).sort());
+    expect(rowIds(container)).toEqual(entries.filter((entry) => entry.body.includes('Needle')).map((entry) => entry.id).toSorted());
     expect(requests.at(-1)!.searchParams.has('type')).toBe(false);
   });
 
@@ -250,7 +252,7 @@ describe('MemoryPage filters', () => {
     expect(container.querySelector<HTMLInputElement>('[data-memory-search]')!.value).toBe('');
     expect(container.querySelector('[data-memory-type-filter="all"]')!.getAttribute('aria-pressed')).toBe('true');
     expect(container.querySelector('[data-memory-show-inactive]')!.getAttribute('aria-pressed')).toBe('false');
-    expect(rowIds(container)).toEqual(entries.filter((entry) => entry.status === 'active').map((entry) => entry.id).sort());
+    expect(rowIds(container)).toEqual(entries.filter((entry) => entry.status === 'active').map((entry) => entry.id).toSorted());
   });
 });
 
@@ -680,7 +682,7 @@ describe('MemoryPage history detail', () => {
     expect(memorySnapshot('---\ntitle: Hand edited\n---\nOriginal body', 'rev')).toBeUndefined();
     expect(memorySnapshot('---\n{}\n---\nOriginal body', 'rev')).toBeUndefined();
     const original = fixtureEntry({ body: 'Body\nwith lines.' });
-    expect(memorySnapshot(rawSnapshot(original).replace(/\n/g, '\r\n'), original.revision)?.title).toBe(original.title);
+    expect(memorySnapshot(rawSnapshot(original).replaceAll(/\n/g, '\r\n'), original.revision)?.title).toBe(original.title);
   });
 });
 
@@ -3083,5 +3085,207 @@ describe('MemoryPage desktop split auto-select and provenance guards', () => {
     expect(container.querySelector('[data-memory-scope-kind]')?.getAttribute('data-memory-scope-kind')).toBe('workspace');
     expect(container.querySelector('[data-memory-row="m_ws_extra"]')).not.toBeNull();
     expect(container.querySelector('[data-memory-row="m_global_remote"]')).toBeNull();
+  });
+});
+
+describe('MemoryPage Inbox decoupling, applicability fidelity, and Gardener audit drawer', () => {
+  it('shows Inbox tab and ?tab=inbox deep-link in auto and off approval modes, displays host applicability, and forwards applicability/origin_host_id on Keep', async () => {
+    const pendingProposal = fixtureEntry({
+      id: 'm_pending_local',
+      title: 'Workstation local path',
+      body: 'Cache lives at C:\\cache on host A.',
+      status: 'pending',
+      pending_action: 'update',
+      supersedes: 'm_orig_1',
+      applicability: 'machine-local',
+      origin_host_id: 'host-alpha',
+      source: { writer: 'consolidator' },
+      reason: 'Mark machine-local',
+      revision: 'mem2:pending-1',
+    });
+
+    for (const approval of ['auto', 'off'] as const) {
+      seedMemories({ 'global::': [] }, { ...enabledSettings, approval });
+      vi.spyOn(client, 'memoryInbox').mockResolvedValue({ items: [pendingProposal] });
+      const putSpy = vi.spyOn(client, 'putMemory').mockResolvedValue({
+        entry: { ...pendingProposal, status: 'active' },
+        operationId: 'op-keep',
+      });
+
+      const container = await renderPage('/memory?tab=inbox');
+      expect(container.querySelector('[data-memory-tab="inbox"]')).not.toBeNull();
+      expect(container.querySelector('[data-memory-inbox-row="m_pending_local"]')).not.toBeNull();
+      expect(container.querySelector('[data-memory-inbox-host-applicability="machine-local"]')).not.toBeNull();
+
+      await click(container, '[data-memory-inbox-row="m_pending_local"] [data-memory-inbox-keep]');
+      expect(putSpy).toHaveBeenCalledWith(
+        { scope: 'global' },
+        'm_pending_local',
+        expect.objectContaining({
+          action: 'update',
+          expected_revision: 'mem2:pending-1',
+          applicability: 'machine-local',
+          origin_host_id: 'host-alpha',
+        }),
+      );
+      putSpy.mockRestore();
+    }
+  });
+
+  it('opens the Gardener audit side panel, submits selected proposals, refreshes Inbox, and switches to Inbox tab', async () => {
+    let inboxItems: MemoryEntry[] = [];
+    seedMemories({ 'global::': [fixtureEntry({ id: 'm_exp_1', title: 'Expired entry' })] }, enabledSettings);
+    vi.spyOn(client, 'memoryInbox').mockImplementation(async () => ({ items: inboxItems }));
+    const scanSpy = vi.spyOn(client, 'gardenerScanMemory').mockResolvedValue({
+      generation: 'g1',
+      scanned_at: '2026-12-03T10:00:00.000Z',
+      host_id: 'host-gui',
+      scopes: [{ scope: { kind: 'global' }, active_count: 2, soft_cap: 30, over_soft_cap: false, frozen_count: 1 }],
+      findings: [
+        {
+          id: 'f_gui_exp',
+          kind: 'expired_until',
+          severity: 'high',
+          scope: { kind: 'global' },
+          target_id: 'm_exp_1',
+          target_title: 'Expired entry',
+          target_revision: 'mem2:r1',
+          related_ids: [],
+          summary: 'Expired deadline.',
+          evidence: [{ kind: 'timestamp', summary: 'Expired', locator: '2020-01-01T00:00:00Z' }],
+          evidence_hash: 'h_gui_1',
+          frozen: false,
+          suggested_proposal: { action: 'prune', reason: 'Validity deadline has passed.' },
+        },
+        {
+          id: 'f_gui_frozen',
+          kind: 'expired_until',
+          severity: 'high',
+          scope: { kind: 'global' },
+          target_id: 'm_pinned_1',
+          target_title: 'Pinned rule',
+          target_revision: 'mem2:r2',
+          related_ids: [],
+          summary: 'Expired deadline.',
+          evidence: [{ kind: 'timestamp', summary: 'Expired', locator: '2020-01-01T00:00:00Z' }],
+          evidence_hash: 'h_gui_2',
+          frozen: true,
+          frozen_reason: 'pinned',
+        },
+      ],
+      unverified_refs: [],
+      summary: { total_active: 2, total_findings: 2, proposable_findings: 1, by_kind: { expired_until: 2 } },
+    });
+    const proposeSpy = vi.spyOn(client, 'gardenerProposeMemory').mockImplementation(async () => {
+      inboxItems = [
+        fixtureEntry({
+          id: 'm_staged_prune',
+          title: 'Expired entry',
+          status: 'pending',
+          pending_action: 'archive',
+          source: { writer: 'consolidator' },
+        }),
+      ];
+      return {
+        submitted_at: '2026-12-03T10:00:01.000Z',
+        proposed: 1,
+        skipped: 0,
+        rejected: 0,
+        results: [
+          {
+            finding_id: 'f_gui_exp',
+            action: 'prune',
+            scope: { kind: 'global' },
+            target_id: 'm_exp_1',
+            status: 'proposed',
+            proposal_id: 'm_staged_prune',
+            proposal_revision: 'mem2:r3',
+            operation_id: 'op-gui-1',
+          },
+        ],
+      };
+    });
+
+    const container = await renderPage('/memory');
+    await click(container, '[data-memory-gardener-open]');
+
+    expect(scanSpy).toHaveBeenCalledWith({ scopes: [{ kind: 'global' }] }, expect.any(AbortSignal));
+    const panel = document.querySelector('[data-memory-gardener-panel]');
+    expect(panel).not.toBeNull();
+    expect(panel!.querySelector('[data-memory-gardener-select="f_gui_exp"]')).not.toBeNull();
+    expect(panel!.querySelector('[data-memory-gardener-select="f_gui_frozen"]')).toBeNull();
+
+    const submitButton = panel!.querySelector<HTMLButtonElement>('[data-memory-gardener-propose]')!;
+    expect(submitButton.disabled).toBe(false);
+    await act(async () => { submitButton.click(); });
+    await flush();
+
+    expect(proposeSpy).toHaveBeenCalledWith({
+      proposals: [
+        expect.objectContaining({
+          finding_id: 'f_gui_exp',
+          action: 'prune',
+          target_id: 'm_exp_1',
+          expected_revision: 'mem2:r1',
+          evidence_hash: 'h_gui_1',
+        }),
+      ],
+    });
+    expect(document.querySelector('[data-memory-gardener-panel]')).toBeNull();
+    expect(container.querySelector('[data-memory-inbox-row="m_staged_prune"]')).not.toBeNull();
+  });
+
+  it('caps Gardener default selection and submission at 50 proposals to respect the REST batch limit', async () => {
+    seedMemories({ 'global::': [] }, enabledSettings);
+    vi.spyOn(client, 'memoryInbox').mockResolvedValue({ items: [] });
+    const fiftyFiveFindings = Array.from({ length: 55 }, (_, i) => ({
+      id: `f_batch_${i}`,
+      kind: 'expired_until' as const,
+      severity: 'high' as const,
+      scope: { kind: 'global' as const },
+      target_id: `m_batch_${i}`,
+      target_title: `Expired ${i}`,
+      target_revision: `mem2:r${i}`,
+      related_ids: [],
+      summary: 'Expired deadline.',
+      evidence: [{ kind: 'timestamp' as const, summary: 'Expired', locator: '2020-01-01T00:00:00Z' }],
+      evidence_hash: `h_batch_${i}`,
+      frozen: false,
+      suggested_proposal: { action: 'prune' as const, reason: 'Expired.' },
+    }));
+    vi.spyOn(client, 'gardenerScanMemory').mockResolvedValue({
+      generation: 'g55',
+      scanned_at: '2026-12-03T10:00:00.000Z',
+      host_id: 'host-gui',
+      scopes: [{ scope: { kind: 'global' }, active_count: 55, soft_cap: 30, over_soft_cap: true, frozen_count: 0 }],
+      findings: fiftyFiveFindings,
+      unverified_refs: [],
+      summary: { total_active: 55, total_findings: 55, proposable_findings: 55, by_kind: { expired_until: 55 } },
+    });
+    const proposeSpy = vi.spyOn(client, 'gardenerProposeMemory').mockResolvedValue({
+      submitted_at: '2026-12-03T10:00:01.000Z',
+      proposed: 50,
+      skipped: 0,
+      rejected: 0,
+      results: [],
+    });
+
+    const container = await renderPage('/memory');
+    await click(container, '[data-memory-gardener-open]');
+
+    const panel = document.querySelector('[data-memory-gardener-panel]')!;
+    const checkedBoxes = panel.querySelectorAll<HTMLInputElement>('input[type="checkbox"]:checked');
+    expect(checkedBoxes).toHaveLength(50);
+    const fiftyFirst = panel.querySelector<HTMLInputElement>('[data-memory-gardener-select="f_batch_50"]')!;
+    expect(fiftyFirst.disabled).toBe(true);
+
+    const submitButton = panel.querySelector<HTMLButtonElement>('[data-memory-gardener-propose]')!;
+    await act(async () => { submitButton.click(); });
+    await flush();
+
+    expect(proposeSpy).toHaveBeenCalledWith({
+      proposals: expect.arrayContaining([expect.objectContaining({ finding_id: 'f_batch_0' })]),
+    });
+    expect(proposeSpy.mock.calls[0]![0].proposals).toHaveLength(50);
   });
 });

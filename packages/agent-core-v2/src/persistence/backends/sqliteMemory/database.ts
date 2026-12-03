@@ -346,15 +346,24 @@ export class MemoryDatabase {
       return { generation: at, objects };
     } catch (error) { this.rollbackQuietly(); throw error; }
   }
-  scopeSummary(scope: string, titleLower?: string): MemoryScopeSummary {
+  scopeSummary(scope: string, titleLower?: string, excludeIds?: readonly string[]): MemoryScopeSummary {
     this.reconcileBeforeRead();
     this.db.exec('BEGIN');
     try {
       const generation = this.generation();
+      const excluded = excludeIds !== undefined && excludeIds.length > 0 ? new Set(excludeIds) : undefined;
       const checkSourceBarriers = this.hasSourceBarriers();
       if (!checkSourceBarriers) {
         const countRow = this.stmt("SELECT count(*) AS n FROM heads h JOIN revisions r ON r.scope=h.scope AND r.id=h.id AND r.revision=h.revision WHERE h.scope=? AND r.entry IS NOT NULL AND json_extract(r.entry,'$.status')='active' AND NOT EXISTS(SELECT 1 FROM barriers b WHERE b.scope=h.scope AND b.id=h.id)").get(scope);
-        const duplicateTitle = titleLower !== undefined && this.stmt("SELECT 1 FROM heads h JOIN revisions r ON r.scope=h.scope AND r.id=h.id AND r.revision=h.revision WHERE h.scope=? AND r.entry IS NOT NULL AND json_extract(r.entry,'$.status')='active' AND kiki_lower(json_extract(r.entry,'$.title'))=? AND NOT EXISTS(SELECT 1 FROM barriers b WHERE b.scope=h.scope AND b.id=h.id) LIMIT 1").get(scope, titleLower) !== undefined;
+        let duplicateTitle = false;
+        if (titleLower !== undefined) {
+          for (const row of this.stmt("SELECT h.id FROM heads h JOIN revisions r ON r.scope=h.scope AND r.id=h.id AND r.revision=h.revision WHERE h.scope=? AND r.entry IS NOT NULL AND json_extract(r.entry,'$.status')='active' AND kiki_lower(json_extract(r.entry,'$.title'))=? AND NOT EXISTS(SELECT 1 FROM barriers b WHERE b.scope=h.scope AND b.id=h.id)").iterate(scope, titleLower)) {
+            if (excluded === undefined || !excluded.has(String(row['id']))) {
+              duplicateTitle = true;
+              break;
+            }
+          }
+        }
         this.db.exec('COMMIT');
         return { generation, activeCount: Number(countRow?.['n'] ?? 0), duplicateTitle };
       }
@@ -364,7 +373,7 @@ export class MemoryDatabase {
         const entry = JSON.parse(String(row['entry'])) as MemoryEntry;
         if (this.legacyEntryBlocked(scope, entry)) continue;
         activeCount += 1;
-        if (titleLower !== undefined && entry.title.toLowerCase() === titleLower) duplicateTitle = true;
+        if (titleLower !== undefined && (excluded === undefined || !excluded.has(entry.id)) && entry.title.toLowerCase() === titleLower) duplicateTitle = true;
       }
       this.db.exec('COMMIT');
       return { generation, activeCount, duplicateTitle };

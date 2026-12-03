@@ -143,8 +143,8 @@ export interface IMemoryStore {
   readonly onDidChange: Event<MemoryStoreChange>;
   prepare?(): Promise<void>;
   checkpoint?(): Promise<string>;
-  snapshot?(scopes: readonly MemoryScope[], options?: { readonly statuses?: readonly MemoryStatus[]; readonly hostId?: string }): Promise<MemoryStoreSnapshot>;
-  inventory(scope: MemoryScope): Promise<MemoryInventory>;
+  snapshot?(scopes: readonly MemoryScope[], options?: { readonly statuses?: readonly MemoryStatus[]; readonly hostId?: string; readonly readOnly?: boolean }): Promise<MemoryStoreSnapshot>;
+  inventory(scope: MemoryScope, options?: { readonly physicalOnly?: boolean }): Promise<MemoryInventory>;
   list(scope: MemoryScope, includeInactive?: boolean): Promise<readonly MemoryEntry[]>;
   get(scope: MemoryScope, id: string): Promise<MemoryEntry | undefined>;
   getMany?(scope: MemoryScope, ids: readonly string[]): Promise<ReadonlyMap<string, MemoryEntry>>;
@@ -293,8 +293,21 @@ export class MemoryStore extends Disposable implements IMemoryStore {
     return inbox === undefined ? undefined : { key: pending, text: decoder.decode(inbox) };
   }
 
-  async inventory(scope: MemoryScope): Promise<MemoryInventory> {
-    const bases = await this.readBasesFor(scope);
+  async inventory(scope: MemoryScope, options?: { readonly physicalOnly?: boolean }): Promise<MemoryInventory> {
+    if (options?.physicalOnly === true) {
+      const physicalBase = scope.kind === 'global'
+        ? 'memory/global'
+        : scope.kind === 'persona'
+          ? `memory/global/personas/${scope.personaId}`
+          : scope.kind === 'workspace'
+            ? `memory/workspaces/${scope.workspaceId}`
+            : `memory/workspaces/${scope.workspaceId}/personas/${scope.personaId}`;
+      return this.inventoryBases([physicalBase]);
+    }
+    return this.inventoryBases(await this.readBasesFor(scope));
+  }
+
+  private async inventoryBases(bases: readonly string[]): Promise<MemoryInventory> {
     const seenIds = new Set<string>();
     const entries: MemoryEntry[] = [];
     const fingerprint = createHash('sha256');
@@ -387,7 +400,9 @@ export class MemoryStore extends Disposable implements IMemoryStore {
           const proposalChanged = input.type !== candidate.type || redactMemorySecrets(input.title?.trim() ?? '') !== candidate.title || redactMemorySecrets(input.body?.trim() ?? '') !== candidate.body;
           input = { ...input, action: candidate.pending_action, id: candidate.supersedes, expectedRevision: candidate.supersedes_revision,
             basis: input.basis ?? (proposalChanged && candidate.basis !== undefined ? { kind: 'unknown', note: 'content changed without refreshed attribution' } : candidate.basis), validity: input.validity === undefined ? candidate.validity ?? null : input.validity,
-            covered_by: candidate.covered_by === undefined ? undefined : { id: candidate.covered_by.id, expected_revision: candidate.covered_by.revision } };
+            covered_by: candidate.covered_by === undefined ? undefined : { id: candidate.covered_by.id, expected_revision: candidate.covered_by.revision },
+            applicability: input.applicability ?? candidate.applicability,
+            origin_host_id: input.origin_host_id ?? candidate.origin_host_id };
           target = await this.raw(base, input.id!);
         }
       }
@@ -397,9 +412,10 @@ export class MemoryStore extends Disposable implements IMemoryStore {
       if (!input.reason.trim()) throw new Error('Memory reason is required');
       const archive = input.action === 'archive' || (candidate?.pending_action === 'archive' && input.pending === true);
       const preserved = archive && candidate?.pending_action === 'archive' && candidate.supersedes !== undefined ? await this.get(scope, candidate.supersedes) : old;
+      const preserveContent = !archive && input.action === 'update' && old !== undefined && input.title === old.title && input.body === old.body;
       const type = archive ? preserved?.type : input.type;
-      const title = archive ? preserved?.title : input.title === undefined ? undefined : redactMemorySecrets(input.title.trim());
-      const body = archive ? preserved?.body : input.body === undefined ? undefined : redactMemorySecrets(input.body.trim());
+      const title = archive ? preserved?.title : preserveContent ? old.title : input.title === undefined ? undefined : redactMemorySecrets(input.title.trim());
+      const body = archive ? preserved?.body : preserveContent ? old.body : input.body === undefined ? undefined : redactMemorySecrets(input.body.trim());
       if (type === undefined || !TYPES.includes(type)) throw new Error('Invalid memory type');
       if (title === undefined || !title.trim() || title.length > 200 || body === undefined || !body.trim() || body.length > 1_500) throw new Error('Memory title or body length is invalid');
       const reason = redactMemorySecrets(input.reason.trim());
@@ -434,9 +450,11 @@ export class MemoryStore extends Disposable implements IMemoryStore {
           : normalizeMemoryHostApplicability(input.applicability);
       const explicitOriginHost = archive
         ? preserved?.origin_host_id
-        : input.origin_host_id === undefined
-          ? (isCreate ? undefined : old?.origin_host_id)
-          : normalizeOriginHostId(input.origin_host_id);
+        : input.origin_host_id !== undefined
+          ? normalizeOriginHostId(input.origin_host_id)
+          : resolvedApplicability === 'portable' && old?.applicability === 'machine-local'
+            ? undefined
+            : isCreate ? undefined : old?.origin_host_id;
       const resolvedOriginHost =
         explicitOriginHost ?? (resolvedApplicability === 'machine-local' ? this.resolveHostId() : undefined);
       const entry: Omit<MemoryEntry, 'revision'> = {
@@ -458,6 +476,10 @@ export class MemoryStore extends Disposable implements IMemoryStore {
         if (duplicate !== undefined) return { entry: duplicate, operationId: null, outcome: 'pending', warnings };
       }
       if (isCreate || entry.status === 'active') {
+        const removed = new Set<string>();
+        if (old?.status === 'active' && old.id === entry.id) removed.add(old.id);
+        if (superseded !== undefined && !input.pending && decode(superseded.text).status === 'active') removed.add(decode(superseded.text).id);
+        const checkDuplicateTitle = input.action === 'create' || (entry.status === 'active' && (old?.status !== 'active' || candidate?.status === 'pending'));
         let count = 0;
         let duplicateTitle = false;
         let cursor: string | undefined;
@@ -465,15 +487,12 @@ export class MemoryStore extends Disposable implements IMemoryStore {
           const page = await this.queryChunk([scope], cursor === undefined ? { mode: 'list', statuses: ['active'] } : { cursor }, true, input.signal);
           if (!page.coverage.complete) throw new MemoryDomainError('storage_unavailable', page.coverage.warnings.join(' '), 'Repair unreadable memory records before changing active capacity.');
           count += page.items.length;
-          duplicateTitle ||= page.items.some((item) => item.title.toLowerCase() === title.toLowerCase());
+          duplicateTitle ||= page.items.some((item) => !removed.has(item.id) && item.id !== entry.id && item.title.toLowerCase() === title.toLowerCase());
           cursor = page.next_cursor ?? undefined;
         } while (cursor !== undefined);
-        const removed = new Set<string>();
-        if (old?.status === 'active' && old.id === entry.id) removed.add(old.id);
-        if (superseded !== undefined && !input.pending && decode(superseded.text).status === 'active') removed.add(decode(superseded.text).id);
         const finalCount = count - removed.size + Number(entry.status === 'active');
         if (finalCount > this.activeCapacity) throw new Error('Memory scope is full; merge existing entries');
-        if (input.action === 'create' && duplicateTitle) throw new MemoryDomainError('duplicate_title', 'Similar memory already exists; update or supersede it', 'Search this title in the owning scope and read the existing target.');
+        if (checkDuplicateTitle && duplicateTitle) throw new MemoryDomainError('duplicate_title', 'Similar memory already exists; update or supersede it', 'Search this title in the owning scope and read the existing target.');
       }
       await checkDependency();
       input.signal?.throwIfAborted();
@@ -727,7 +746,7 @@ export class MemoryStore extends Disposable implements IMemoryStore {
     assertPersonaId(personaId);
     const scopes = await this.personaScopes(personaId);
     const lists = await Promise.all(scopes.map(async (scope) => (await this.list(scope, true)).map((entry) => ({ ...entry, scope }))));
-    return lists.flat().sort((a, b) => b.updated.localeCompare(a.updated) || a.id.localeCompare(b.id));
+    return lists.flat().toSorted((a, b) => b.updated.localeCompare(a.updated) || a.id.localeCompare(b.id));
   }
 
   deletePersonaNamespaces(personaId: string): Promise<MemoryPersonaDeleteResult> {
@@ -800,7 +819,7 @@ export class MemoryStore extends Disposable implements IMemoryStore {
     }
     return [
       { kind: 'persona', personaId },
-      ...[...workspaceIds].sort().map((workspaceId) => ({ kind: 'persona_workspace', workspaceId, personaId } as const)),
+      ...[...workspaceIds].toSorted().map((workspaceId) => ({ kind: 'persona_workspace', workspaceId, personaId } as const)),
     ];
   }
 
@@ -830,7 +849,7 @@ export class MemoryStore extends Disposable implements IMemoryStore {
       }));
       for (const entry of records) if (entry !== undefined) entries.push(entry);
     }
-    const catalog = entries.filter((entry) => entry.status === 'active').sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updated.localeCompare(a.updated))
+    const catalog = entries.filter((entry) => entry.status === 'active').toSorted((a, b) => Number(b.pinned) - Number(a.pinned) || b.updated.localeCompare(a.updated))
       .map((entry) => `- [${entry.id}] ${entry.title.replaceAll('\n', ' ')} (${entry.type}${entry.pinned ? ', pinned' : ''})`).join('\n');
     await this.storage.write(base, 'MEMORY.md', encoder.encode(`# Memory\n\n${catalog}\n`), { atomic: true });
   }

@@ -20,6 +20,10 @@ import {
   memoryAdvisorProbeInputSchema,
   memoryAdvisorProbeResultSchema,
   memoryAdvisorStatusSchema,
+  memoryGardenerProposeRequestSchema,
+  memoryGardenerProposeResponseSchema,
+  memoryGardenerScanRequestSchema,
+  memoryGardenerScanResponseSchema,
   memorySettingsPatchSchema,
   memorySettingsResponseSchema,
   moveReviewerKeyInputSchema,
@@ -49,6 +53,10 @@ export interface HttpChannelValidator {
   readonly memoryAdvisorProbeInput: (v: unknown) => ReturnType<typeof memoryAdvisorProbeInputSchema.parse>;
   readonly memoryAdvisorProbeOutput: (v: unknown) => ReturnType<typeof memoryAdvisorProbeResultSchema.parse>;
   readonly memoryAdvisorStatus: (v: unknown) => ReturnType<typeof memoryAdvisorStatusSchema.parse> | null;
+  readonly memoryGardenerScanInput: (v: unknown) => ReturnType<typeof memoryGardenerScanRequestSchema.parse>;
+  readonly memoryGardenerScanOutput: (v: unknown) => ReturnType<typeof memoryGardenerScanResponseSchema.parse>;
+  readonly memoryGardenerProposeInput: (v: unknown) => ReturnType<typeof memoryGardenerProposeRequestSchema.parse>;
+  readonly memoryGardenerProposeOutput: (v: unknown) => ReturnType<typeof memoryGardenerProposeResponseSchema.parse>;
   readonly detachGroup: (v: unknown) => ReturnType<typeof detachSessionGroupResponseSchema.parse>;
   readonly deleteArchivedInput: (v: unknown) => ReturnType<typeof deleteArchivedSessionRequestSchema.parse>;
   readonly deleteArchivedOutput: (v: unknown) => ReturnType<typeof deleteArchivedSessionsResponseSchema.parse>;
@@ -86,6 +94,10 @@ export const defaultHttpChannelValidator: HttpChannelValidator = {
   memoryAdvisorProbeInput: (v) => memoryAdvisorProbeInputSchema.parse(v),
   memoryAdvisorProbeOutput: (v) => memoryAdvisorProbeResultSchema.parse(v),
   memoryAdvisorStatus: (v) => memoryAdvisorStatusSchema.nullable().parse(v),
+  memoryGardenerScanInput: (v) => memoryGardenerScanRequestSchema.parse(v),
+  memoryGardenerScanOutput: (v) => memoryGardenerScanResponseSchema.parse(v),
+  memoryGardenerProposeInput: (v) => memoryGardenerProposeRequestSchema.parse(v),
+  memoryGardenerProposeOutput: (v) => memoryGardenerProposeResponseSchema.parse(v),
   detachGroup: (v) => detachSessionGroupResponseSchema.parse(v),
   deleteArchivedInput: (v) => deleteArchivedSessionRequestSchema.parse(v),
   deleteArchivedOutput: (v) => deleteArchivedSessionsResponseSchema.parse(v),

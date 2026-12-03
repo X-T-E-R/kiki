@@ -261,6 +261,7 @@ export * from '#/app/memory/memorySnapshot';
 export * from '#/app/memory/memorySelector';
 export * from '#/app/memory/memoryAdvisor';
 export * from '#/app/memory/memoryAdvisorTypes';
+export * from '#/app/memory/memoryGardener';
 export * from '#/app/persona/personaStore';
 export * from '#/app/persona/personaCatalog';
 import '#/app/persona/personaStoreService';

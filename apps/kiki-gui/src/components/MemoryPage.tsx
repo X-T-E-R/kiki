@@ -31,8 +31,9 @@
  * the store answers no ordinary read in the meantime. It is never started
  * here. A file store that is not migrating keeps its ordinary reads and edits.
  *
- * The Inbox tab exists only while `approval` is `review` — with the default
- * `auto` there is nothing pending, so there is no tab.
+ * The Inbox tab is shown whenever `approval` is `review`, any pending proposal
+ * exists in the scope (including under `auto` or `off`), or a deep link targets
+ * `?tab=inbox`.
  */
 
 import { useDeferredValue, useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from 'react';
@@ -40,6 +41,7 @@ import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/rea
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { useMemorySources, type MemorySource } from './useMemorySources';
 import { MemorySharingControls } from './MemorySharingControls';
+import { MemoryGardenerPanel } from './memory/MemoryGardenerPanel';
 import { invalidateMemoryAdvisorReads, useMemoryAdvisor } from './memory/useMemoryAdvisor';
 import { useSearchParams, type To } from 'react-router-dom';
 
@@ -319,15 +321,26 @@ export function MemoryPage({ workspaceOptions, workspacesLoading, onNavigate, on
           advisor's switch lives in Settings › Memory with the other defaults. */}
       <PageHeader title={t('memory.title')} onToggleSidebar={onToggleSidebar} width="split">
         {scopeViewMounted ? (
-          <button
-            type="button"
-            data-memory-new
-            disabled={!authority.writable}
-            onClick={() => { scopeViewRef.current?.startCreate(); }}
-            className={`${PRIMARY_BUTTON} h-8 pointer-coarse:min-h-11`}
-          >
-            {t('memory.new')}
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              data-memory-gardener-open
+              disabled={!authority.writable}
+              onClick={() => { scopeViewRef.current?.openGardener(); }}
+              className={`${SECONDARY_BUTTON} h-8 pointer-coarse:min-h-11`}
+            >
+              {t('memory.gardener.button')}
+            </button>
+            <button
+              type="button"
+              data-memory-new
+              disabled={!authority.writable}
+              onClick={() => { scopeViewRef.current?.startCreate(); }}
+              className={`${PRIMARY_BUTTON} h-8 pointer-coarse:min-h-11`}
+            >
+              {t('memory.new')}
+            </button>
+          </div>
         ) : null}
       </PageHeader>
       <div className="shrink-0 px-4 lg:px-6">
@@ -614,10 +627,12 @@ function MemoryIntro({
   );
 }
 
-/** What the page header's "New memory" reaches into the scope view for. */
+/** What the page header's actions reach into the scope view for. */
 interface MemoryScopeViewHandle {
   /** Open an empty editor, asking first when another draft is unsaved. */
   readonly startCreate: () => void;
+  /** Open the read-only memory gardener audit drawer for the current scope. */
+  readonly openGardener: () => void;
 }
 
 function MemoryScopeView({
@@ -648,8 +663,8 @@ function MemoryScopeView({
   const linkedTab = params.get('tab');
   const linkedInactive = params.get('inactive') === 'true';
   const namespace = targetKey(target);
-  const [tab, setTab] = useState<MemoryTab>(review && linkedTab === 'inbox' ? 'inbox' : 'entries');
-  useEffect(() => { if (!review) setTab('entries'); }, [review]);
+  const [tab, setTab] = useState<MemoryTab>(linkedTab === 'inbox' ? 'inbox' : 'entries');
+  const [gardenerOpen, setGardenerOpen] = useState(false);
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [composing, setComposing] = useState(false);
@@ -682,8 +697,8 @@ function MemoryScopeView({
     setTypeFilter('all');
     setCreating(false);
     setShowInactive(linkedInactive);
-    setTab(review && linkedTab === 'inbox' ? 'inbox' : 'entries');
-  }, [linkedEntry, linkedInactive, linkedTab, review, namespace]);
+    setTab(linkedTab === 'inbox' ? 'inbox' : 'entries');
+  }, [linkedEntry, linkedInactive, linkedTab, namespace]);
   const [creating, setCreating] = useState(false);
   const guard = useDirtyGuard();
 
@@ -701,6 +716,9 @@ function MemoryScopeView({
         setSelectedId(null);
         setCreating(true);
       });
+    },
+    openGardener: () => {
+      setGardenerOpen(true);
     },
   }));
 
@@ -734,7 +752,7 @@ function MemoryScopeView({
       (cursor) => client.memoryInbox(target, cursor === undefined ? { page_size: 20 } : { cursor }, signal),
       (page) => queryClient.setQueryData(['memory-inbox', targetKey(target)], page), signal,
     ),
-    enabled: review && !upgrading,
+    enabled: !upgrading,
     staleTime: 5_000, retry: false,
   });
 
@@ -832,7 +850,7 @@ function MemoryScopeView({
   }, [upgrading, readingEntries, listQuery.isError, coverageIncomplete, selectedId, selected]);
 
   /** The entries tab is a two-pane ledger; the inbox is one reading column. */
-  const ledger = !(review && tab === 'inbox');
+  const ledger = tab !== 'inbox';
 
   // On desktop split (`>= 1024px` / `lg`), seed the first visible entry once per
   // settled browse context so the right detail pane never opens as an empty void.
@@ -999,7 +1017,8 @@ function MemoryScopeView({
     listOffset.current = page.scrollTop;
   };
 
-  const reviewTabs = review ? (
+  const showInboxTab = review || inbox.length > 0 || linkedTab === 'inbox' || tab === 'inbox';
+  const reviewTabs = showInboxTab ? (
     <div role="tablist" aria-label={t('memory.tab.aria')} className="mb-3 flex gap-1 border-b border-hairline">
       {(['entries', 'inbox'] as const).map((candidate) => {
         const active = candidate === tab;
@@ -1065,7 +1084,7 @@ function MemoryScopeView({
         {(tab === 'inbox' ? readingInbox : readingEntries) && !readError ? (
           <p data-memory-continuing role="status" className="mb-3 text-[12px] text-ink-faint">{t('memory.readingMore')}</p>
         ) : null}
-        {review && tab === 'inbox' ? (
+        {tab === 'inbox' ? (
           <>
             {reviewTabs}
             <MemoryInbox target={target} entries={inbox} loading={inboxQuery.isPending && inbox.length === 0 || readingInbox && inbox.length === 0 && !readError} incomplete={coverageIncomplete || Boolean(readError)} linkedEntry={linkedEntry} onChanged={refresh} />
@@ -1309,8 +1328,28 @@ function MemoryScopeView({
           </div>
         )}
       </div>
+      {gardenerOpen ? (
+        <MemoryGardenerPanel
+          target={target}
+          onClose={() => { setGardenerOpen(false); }}
+          onProposed={(proposedCount) => {
+            refresh();
+            if (proposedCount > 0) setTab('inbox');
+          }}
+        />
+      ) : null}
     </div>
   );
+}
+
+function entryHostApplicability(entry: MemoryEntry): 'portable' | 'machine-local' | undefined {
+  if (entry.host_applicability === 'portable' || entry.host_applicability === 'machine-local') {
+    return entry.host_applicability;
+  }
+  if (entry.applicability === 'portable' || entry.applicability === 'machine-local') {
+    return entry.applicability;
+  }
+  return undefined;
 }
 
 /**
@@ -1545,7 +1584,7 @@ function MemoryDetail({
               </div>
             )
             : <ul className="relative mt-2.5 ml-1.5 space-y-1.5 border-l border-hairline pl-4">
-              {[...history].reverse().map((record, index) => {
+              {[...history].toReversed().map((record, index) => {
                 const beforeShort = shortJournalRevision(record.beforeRevision);
                 const afterShort = shortJournalRevision(record.afterRevision);
                 const revTransition = beforeShort !== null || afterShort !== null
@@ -1917,10 +1956,13 @@ function MemoryInbox({
     mutationFn: async (entry: MemoryEntry) => {
       const full = entry.content_complete === false ? await client.getMemory(target, entry.id) : entry;
       if (full.revision !== entry.revision) throw new ApiError({ code: MEMORY_REVISION_CONFLICT, msg: t('memory.conflict'), data: null });
+      const hostApplicability = entryHostApplicability(full);
       return client.putMemory(target, entry.id, {
         action: 'update', type: full.type, title: full.title, body: full.body,
         reason: t('memory.defaultReason.keep'), expected_revision: entry.revision,
         basis: full.basis, validity: full.validity,
+        applicability: hostApplicability,
+        origin_host_id: full.origin_host_id,
       });
     },
     onSuccess: onChanged,
@@ -1997,6 +2039,19 @@ function MemoryInbox({
             {t(entry.pending_action === 'archive' ? 'memory.inbox.proposesArchive' : 'memory.inbox.proposesUpdate')}
           </p>
         ) : null}
+        {(() => {
+          const hostApp = entryHostApplicability(entry);
+          if (hostApp === undefined) return null;
+          return (
+            <p data-memory-inbox-host-applicability={hostApp} className="mt-0.5 text-[12px] text-ink-soft">
+              {hostApp === 'machine-local'
+                ? entry.origin_host_id !== undefined
+                  ? t('memory.inbox.hostLocal', { host: entry.origin_host_id })
+                  : t('memory.inbox.hostLocalUnnamed')
+                : t('memory.inbox.hostPortable')}
+            </p>
+          );
+        })()}
         {/* What the proposal is based on, so a review is a decision about
             real content rather than about a title and a paragraph. */}
         {parseMemoryEntry(entry) !== undefined ? (

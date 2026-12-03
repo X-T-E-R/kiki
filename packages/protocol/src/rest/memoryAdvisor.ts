@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { decisionSourceSchema, decisionSourceStatusSchema } from '../decision';
+import { memoryGardenerConfigSchema, memoryGardenerPatchSchema } from './memoryGardener';
 
 export const memoryAdvisorSelectorSchema = /* @__PURE__ */ z
   .object({
@@ -50,6 +51,7 @@ export const memorySettingsPatchSchema = /* @__PURE__ */ z
     approval: z.enum(['auto', 'review', 'off']).optional(),
     budget: z.number().int().min(0).max(4_000).optional(),
     advisor: memoryAdvisorPatchSchema.nullable().optional(),
+    gardener: memoryGardenerPatchSchema.nullable().optional(),
   })
   .strict();
 export const memoryAdvisorFailureSchema = /* @__PURE__ */ z.enum([
@@ -116,6 +118,7 @@ export const memorySettingsResponseSchema = /* @__PURE__ */ z.object({
   budget: z.number(),
   workspaces: z.record(z.string(), z.boolean()),
   advisor: memoryAdvisorConfigSchema.optional(),
+  gardener: memoryGardenerConfigSchema.optional(),
   effective_enabled: z.boolean(),
   advisor_status: memoryAdvisorStatusSchema,
 });

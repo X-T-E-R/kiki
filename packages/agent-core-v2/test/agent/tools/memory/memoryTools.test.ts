@@ -52,15 +52,19 @@ describe('memory maintenance guidance', () => {
   });
   afterEach(() => ix.dispose());
 
-  it('describes durable ownership, complete revisions, active-before-retirement and recoverable targeting', () => {
+  it('describes compact hard-exclusion write gates without repeating schema field docs', () => {
     const write = ix.get(IMemoryWriteTool);
     for (const guidance of [
-      'First choose its home', 'Leave an already complete rule unchanged', 'Prefer update on the same ID',
-      'first confirm the retained same-scope entry is active', 'Do not replace global guidance with a narrower workspace entry',
-      'Keep correction history and retired values in reason', 'distinguishing human guidance, observed evidence, and agent-derived interpretation',
-      'the ID must resolve uniquely', 'The store preserves the original content', 'Pending is not active',
-      'never create a duplicate to bypass the failure',
+      'Save only durable deltas that change future actions and have no authoritative home',
+      'Never save task progress, schedules, one-off exceptions, copies of AGENTS.md/skills/code/PRDs/git history, secrets',
+      'even if asked to "remember" a snapshot or copy',
+      'Reuse a complete current read already in view',
+      'run one subject MemorySearch',
+      'preserve its scope and exceptions',
+      'An empty search is not proof of absence',
+      'pending proposals are not active guidance',
     ]) expect(write.description).toContain(guidance);
+    expect(write.description.split('\n\n')).toHaveLength(1);
     expect(ix.get(IMemorySearchTool).description).toContain('Ranked search is for recall, not proof');
     expect(ix.get(IMemorySearchTool).description).toContain('Continue with cursor alone');
     expect(ix.get(IMemoryReadTool).description).toContain('Archived and superseded entries are history, not current guidance');
@@ -88,7 +92,7 @@ describe('memory maintenance guidance', () => {
     const scopes = { type: 'string', enum: ['global', 'workspace', 'persona', 'persona_workspace'] };
     const types = { type: 'string', enum: ['user', 'feedback', 'project', 'reference'] };
     const expected = [
-      [write, ['action', 'reason'], ['action', 'scope', 'id', 'expected_revision', 'type', 'title', 'body', 'reason', 'basis', 'validity', 'covered_by']],
+      [write, ['action', 'reason'], ['action', 'scope', 'id', 'expected_revision', 'type', 'title', 'body', 'reason', 'basis', 'validity', 'covered_by', 'applicability', 'origin_host_id']],
       [search, undefined, ['raw', 'mode', 'query', 'scope', 'type', 'statuses', 'include_superseded', 'page_size', 'cursor']],
       [read, undefined, ['raw', 'id', 'ids', 'scope', 'include_pending']],
     ] as const;

@@ -13,6 +13,12 @@ import {
   type DeferredAppendTiming,
   type DocumentPreviewRequest,
   type DocumentPreviewResponse,
+  type MemoryGardenerFinding,
+  type MemoryGardenerProposalItem,
+  type MemoryGardenerProposeRequest,
+  type MemoryGardenerProposeResponse,
+  type MemoryGardenerScanRequest,
+  type MemoryGardenerScanResponse,
   type NbSearchKeyUsageView,
   type NbSearchManagedCredentialView,
   type NbSearchProbeRequest,
@@ -417,6 +423,14 @@ export interface MemoryWorkspaceSettings {
 
 export type MemoryJournalRecord = MemoryRestJournalRecord;
 export type MemoryTarget = MemoryRestTarget;
+export type {
+  MemoryGardenerFinding,
+  MemoryGardenerProposalItem,
+  MemoryGardenerProposeRequest,
+  MemoryGardenerProposeResponse,
+  MemoryGardenerScanRequest,
+  MemoryGardenerScanResponse,
+};
 export type MemoryPutBody = MemoryRestPutBody & {
   readonly type: MemoryType;
   readonly title: string;
@@ -3084,6 +3098,14 @@ export class KikiClient {
 
   undoMemory(target: MemoryTarget, operationId: string): Promise<{ readonly entry: MemoryEntry | null }> {
     return this.memoryRequest('POST', `/memory/${target.scope}/undo`, { target, body: { operation_id: operationId } });
+  }
+
+  gardenerScanMemory(input: MemoryGardenerScanRequest = {}, signal?: AbortSignal): Promise<MemoryGardenerScanResponse> {
+    return this.memoryRequest('POST', '/memory/gardener:scan', { body: input, signal });
+  }
+
+  gardenerProposeMemory(input: MemoryGardenerProposeRequest, signal?: AbortSignal): Promise<MemoryGardenerProposeResponse> {
+    return this.memoryRequest('POST', '/memory/gardener:propose', { body: input, signal });
   }
 
   /**

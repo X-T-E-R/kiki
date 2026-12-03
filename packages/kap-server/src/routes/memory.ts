@@ -1,4 +1,4 @@
-import { IAgentLifecycleService, IAgentMemoryAdvisor, IBootstrapService, ISessionManager, IConfigService, IMemoryAuthorityService, IMemoryStore, IMemorySelector, IWorkspaceService, MEMORY_SECTION, MemoryConfigSchema, MemoryDomainError, advisorStatus, isMemoryVisibleOnHost, memoryApplicability, memoryEnabled, resolveMemoryHostId, type MemoryConfig, type MemoryScope, type Scope } from '@kiki/agent-core-v2';
+import { IAgentLifecycleService, IAgentMemoryAdvisor, IBootstrapService, ISessionManager, IConfigService, IMemoryAuthorityService, IMemoryGardenerService, IMemoryStore, IMemorySelector, IWorkspaceService, MEMORY_SECTION, MemoryConfigSchema, MemoryDomainError, advisorStatus, isMemoryVisibleOnHost, memoryApplicability, memoryEnabled, resolveMemoryHostId, type MemoryConfig, type MemoryScope, type Scope } from '@kiki/agent-core-v2';
 import {
   memoryPutBodySchema,
   memorySettingsPatchSchema,
@@ -6,6 +6,10 @@ import {
   memoryAdvisorProbeInputSchema,
   memoryAdvisorProbeResultSchema,
   memoryAdvisorStatusSchema,
+  memoryGardenerScanRequestSchema,
+  memoryGardenerScanResponseSchema,
+  memoryGardenerProposeRequestSchema,
+  memoryGardenerProposeResponseSchema,
   ErrorCode,
 } from '@kiki/protocol';
 import { z } from 'zod';
@@ -27,6 +31,15 @@ export function registerMemoryRoutes(app: RouteHost, core: Scope): void {
   const config = core.accessor.get(IConfigService);
   const store = () => core.accessor.get(IMemoryStore);
   const authority = () => core.accessor.get(IMemoryAuthorityService);
+  const gardener = () => core.accessor.get(IMemoryGardenerService);
+  if (config.get<MemoryConfig>(MEMORY_SECTION).gardener?.enabled === true) {
+    gardener();
+  }
+  config.onDidChangeConfiguration((event) => {
+    if (event.domain === MEMORY_SECTION && config.get<MemoryConfig>(MEMORY_SECTION).gardener?.enabled === true) {
+      gardener();
+    }
+  });
   const currentHostId = (): string => {
     const bootstrap = core.accessor.get(IBootstrapService);
     return resolveMemoryHostId((name) => bootstrap.getEnv(name), bootstrap.homeDir);
@@ -143,7 +156,8 @@ export function registerMemoryRoutes(app: RouteHost, core: Scope): void {
         source: patch.advisor.source === null ? undefined : patch.advisor.source ?? current.advisor?.source,
         selector: patch.advisor.source === null || patch.advisor.selector === null ? undefined : patch.advisor.selector ?? current.advisor?.selector,
         first_step_wait_ms: patch.advisor.first_step_wait_ms === null ? undefined : patch.advisor.first_step_wait_ms ?? current.advisor?.first_step_wait_ms };
-      const next = MemoryConfigSchema.parse({ ...current, ...patch, advisor });
+      const nextGardener = patch.gardener === null ? undefined : patch.gardener === undefined ? current.gardener : { ...current.gardener, ...patch.gardener };
+      const next = MemoryConfigSchema.parse({ ...current, ...patch, advisor, gardener: nextGardener });
       await config.replace(MEMORY_SECTION, next);
       return settingsResponse(req.query.workspace_id);
     });
@@ -162,6 +176,42 @@ export function registerMemoryRoutes(app: RouteHost, core: Scope): void {
     const session = core.accessor.get(ISessionManager).get(req.query.session_id);
     const agent = session?.accessor.get(IAgentLifecycleService).get(req.query.agent_id);
     reply.send(okEnvelope(agent?.accessor.get(IAgentMemoryAdvisor).status() ?? null, req.id));
+  }));
+  mountRoute(app, defineRoute({ method: 'POST', path: '/memory/gardener::scan', body: memoryGardenerScanRequestSchema.default({}), success: { data: memoryGardenerScanResponseSchema }, errors, tags: ['memory'] }, async (req, reply) => {
+    await handle(req.id, reply, async () => {
+      const input = req.body;
+      let resolvedScopes: MemoryScope[] | undefined;
+      if (input.scopes !== undefined) {
+        resolvedScopes = await Promise.all(
+          input.scopes.map((scope) =>
+            resolve(
+              scope.kind,
+              'workspaceId' in scope ? scope.workspaceId : undefined,
+              'personaId' in scope ? scope.personaId : undefined,
+            ),
+          ),
+        );
+      } else {
+        if (input.workspace_id !== undefined) await resolve('workspace', input.workspace_id);
+        if (input.persona_id !== undefined) await resolve('persona', undefined, input.persona_id);
+      }
+      return gardener().scan(resolvedScopes === undefined ? input : { ...input, scopes: resolvedScopes });
+    });
+  }));
+  mountRoute(app, defineRoute({ method: 'POST', path: '/memory/gardener::propose', body: memoryGardenerProposeRequestSchema, success: { data: memoryGardenerProposeResponseSchema }, errors, tags: ['memory'] }, async (req, reply) => {
+    await handle(req.id, reply, async () => {
+      const proposals = await Promise.all(
+        req.body.proposals.map(async (item) => ({
+          ...item,
+          scope: await resolve(
+            item.scope.kind,
+            'workspaceId' in item.scope ? item.scope.workspaceId : undefined,
+            'personaId' in item.scope ? item.scope.personaId : undefined,
+          ),
+        })),
+      );
+      return gardener().propose({ proposals });
+    });
   }));
   mountRoute(app, defineRoute({ method: 'GET', path: '/memory/workspaces/{workspace_id}/settings', params: z.object({ workspace_id: z.string() }), success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {
     await handle(req.id, reply, async () => {
@@ -234,7 +284,7 @@ export function registerMemoryRoutes(app: RouteHost, core: Scope): void {
       const scope = await resolve(req.params.scope, req.query.workspace_id, req.query.persona_id);
       const entry = await store().get(scope, req.params.id);
       if (entry === undefined || !isMemoryVisibleOnHost(entry, currentHostId())) throw new Error('Memory not found');
-      return { ...entry, scope, target: { scope: scope.kind, id: entry.id, expected_revision: entry.revision }, applicability: memoryApplicability(entry), complete: true };
+      return { ...entry, scope, target: { scope: scope.kind, id: entry.id, expected_revision: entry.revision }, applicability: memoryApplicability(entry), host_applicability: entry.applicability, complete: true };
     });
   }));
   mountRoute(app, defineRoute({ method: 'PUT', path: '/memory/{scope}/{id}', params: z.object({ scope: scopeParams.shape.scope, id: z.union([z.literal('new'), entryParams.shape.id]) }), querystring: scopeQuery, body, success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {

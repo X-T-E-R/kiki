@@ -121,7 +121,7 @@ export class MemoryAuthorityStore extends Disposable implements IMemoryStore {
     const state = await this.state();
     return `sqlite:${state.epoch}:${await this.sqliteStore().checkpoint()}`;
   }
-  private readonly takeSnapshot = async (scopes: readonly MemoryScope[], options?: { readonly statuses?: readonly MemoryStatus[] }): Promise<MemoryStoreSnapshot> => {
+  private readonly takeSnapshot = async (scopes: readonly MemoryScope[], options?: { readonly statuses?: readonly MemoryStatus[]; readonly hostId?: string; readonly readOnly?: boolean }): Promise<MemoryStoreSnapshot> => {
     const state = await this.state();
     if (state.backend !== 'sqlite') invalid('A fixed Memory commit view requires completed SQLite migration');
     const snapshot = await this.sqliteStore().snapshot(scopes, options);
@@ -289,7 +289,7 @@ export class MemoryAuthorityService extends Disposable implements IMemoryAuthori
   private async validateAndReconcile(bases: readonly string[], operationId: string): Promise<MigrationIssue[]> {
     const issues: MigrationIssue[] = [];
     for (const base of bases) {
-      const inventory = await this.legacy.inventory(parseNamespace(base));
+      const inventory = await this.legacy.inventory(parseNamespace(base), { physicalOnly: true });
       if (!inventory.complete) { issues.push({ scope: base, key: '', issue: 'legacy_inventory_incomplete' }); continue; }
       const rejected = new Set(await this.persistence.rejectedLegacyIds(base, inventory.entries));
       const expected = new Map(inventory.entries.map((entry) => [entry.id, entry]));

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { MemoryConfigSchema, IConfigService, IMemoryStore, IMemorySelector, ISessionManager, advisorStatus, ISessionIndex, IWorkspaceService, decodeMemoryEntry, type MemoryConfig, type Scope } from '@kiki/agent-core-v2';
+import { IBootstrapService, MemoryConfigSchema, IConfigService, IMemoryStore, IMemorySelector, ISessionManager, advisorStatus, ISessionIndex, IWorkspaceService, decodeMemoryEntry, type MemoryConfig, type Scope } from '@kiki/agent-core-v2';
 import { registerMemoryRoutes } from '../src/routes/memory';
 import { startServer } from '../src/start';
 import { TEST_HOST_IDENTITY } from './helpers/hostIdentity';
@@ -34,7 +34,8 @@ function setup(lazy = false) {
   };
   const workspaces = { get: async (id: string) => id === 'wd_example_0123456789ab' ? { id } : undefined };
   const selector = { describe: (advisor: MemoryConfig['advisor']) => advisorStatus(advisor?.mode === 'off' ? 'off' : 'ready', { destination: 'example@https://example.test', consent_required: false }), probe: vi.fn(async () => ({ ok: false, status: advisorStatus('failed', { reason: 'protocol' }), duration_ms: 0, usage_known: false })) };
-  const services = new Map<unknown, unknown>([[IMemoryStore, store], [IConfigService, config], [IWorkspaceService, workspaces], [IMemorySelector, selector], [ISessionManager, { get: () => undefined }]]);
+  const bootstrap = { homeDir: '/test-home', getEnv: () => undefined };
+  const services = new Map<unknown, unknown>([[IBootstrapService, bootstrap], [IMemoryStore, store], [IConfigService, config], [IWorkspaceService, workspaces], [IMemorySelector, selector], [ISessionManager, { get: () => undefined }]]);
   const getService = vi.fn((key: unknown) => services.get(key));
   const core = { accessor: { get: getService } } as unknown as Scope;
   const host = Object.fromEntries(['get', 'post', 'put', 'patch', 'delete'].map((method) => [method, (path: string, _options: unknown, handler: CapturedRoute['handler']) => routes.push({ method, path, handler })]));
@@ -159,12 +160,12 @@ describe('memory REST', () => {
               (type === undefined || entry.type === type)
               && (includeInactive || !entry.inactive)
               && (search === '' || entry.matches));
-            expect(result.data.items.map((entry: { id: string }) => entry.id).sort(), query.toString()).toEqual(expected.map((entry) => entry.id).sort());
+            expect(result.data.items.map((entry: { id: string }) => entry.id).toSorted(), query.toString()).toEqual(expected.map((entry) => entry.id).toSorted());
           }
         }
       }
       const unfiltered = await request('GET', '');
-      expect(unfiltered.data.items.map((entry: { id: string }) => entry.id).sort()).toEqual(entries.filter((entry) => !entry.inactive).map((entry) => entry.id).sort());
+      expect(unfiltered.data.items.map((entry: { id: string }) => entry.id).toSorted()).toEqual(entries.filter((entry) => !entry.inactive).map((entry) => entry.id).toSorted());
       expect((await request('GET', '?type=reference&query=absent&include_inactive=true')).data.items).toEqual([]);
       expect((await request('GET', '?type=invalid')).code).toBe(40001);
     } finally {
@@ -437,5 +438,94 @@ describe('revision-bound Markdown import over authenticated HTTP', () => {
       expect((await request('GET', `/global/${fresh.id}/export`)).code).toBe(0);
       expect((await request('POST', '/global/import-preview', source)).code).toBe(40001);
     } finally { await server.close(); await rm(home, { force: true, recursive: true }); }
+  }, 30_000);
+});
+
+describe('memory host_applicability and gardener REST routes over Fastify', () => {
+  it('returns host_applicability on GET, patches gardener settings, and executes gardener:scan and gardener:propose with scope authorization', async () => {
+    await mkdir(join(process.cwd(), '.tmp'), { recursive: true });
+    const home = await mkdtemp(join(process.cwd(), '.tmp', 'memory-gardener-http-'));
+    const server = await startServer({ hostIdentity: TEST_HOST_IDENTITY, host: '127.0.0.1', port: 0, homeDir: home, logLevel: 'silent' });
+    const base = `http://127.0.0.1:${server.port}/api/memory`;
+    const request = async (method: string, path: string, body?: unknown) => {
+      const response = await fetch(`${base}${path}`, {
+        method,
+        headers: authHeaders(server, { 'content-type': 'application/json' }),
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      expect(response.status).toBe(200);
+      return await response.json() as { code: number; data: any };
+    };
+    try {
+      const store = server.core.accessor.get(IMemoryStore);
+      await store.prepare?.();
+
+      const patched = await request('PATCH', '/settings', { gardener: { enabled: true, interval_hours: 168 } });
+      expect(patched.code).toBe(0);
+      expect(patched.data.gardener).toEqual({ enabled: true, interval_hours: 168 });
+
+      const cleared = await request('PATCH', '/settings', { gardener: null });
+      expect(cleared.code).toBe(0);
+      expect(cleared.data.gardener).toBeUndefined();
+
+      const localEntry = await request('PUT', '/global/new', {
+        type: 'reference',
+        title: 'Workstation path',
+        body: 'Local cache directory.',
+        applicability: 'machine-local',
+        reason: 'Host-specific note',
+      });
+      expect(localEntry.code).toBe(0);
+      const fetched = await request('GET', `/global/${localEntry.data.entry.id}`);
+      expect(fetched.code).toBe(0);
+      expect(fetched.data.host_applicability).toBe('machine-local');
+
+      const expired = await store.put({
+        action: 'create',
+        scope: { kind: 'global' },
+        type: 'project',
+        title: 'Expired agent note',
+        body: 'Hold rollout until Friday.',
+        validity: { check: 'Verify rollout window', until: '2020-01-01T00:00:00Z' },
+        source: { writer: 'agent' },
+        reason: 'Seed expired agent memory',
+      });
+
+      const badScope = await request('POST', '/gardener:scan', { workspace_id: 'wd_missing_000000000000' });
+      expect(badScope.code).toBe(40410);
+
+      const scan = await request('POST', '/gardener:scan', {});
+      expect(scan.code).toBe(0);
+      const finding = scan.data.findings.find(
+        (item: { kind: string; target_id?: string }) => item.kind === 'expired_until' && item.target_id === expired.entry.id,
+      );
+      expect(finding).toBeDefined();
+      expect(finding.suggested_proposal.action).toBe('prune');
+
+      const propose = await request('POST', '/gardener:propose', {
+        proposals: [
+          {
+            finding_id: finding.id,
+            action: 'prune',
+            scope: { kind: 'global' },
+            target_id: expired.entry.id,
+            expected_revision: expired.entry.revision,
+            evidence_hash: finding.evidence_hash,
+            reason: finding.suggested_proposal.reason,
+          },
+        ],
+      });
+      expect(propose.code).toBe(0);
+      expect(propose.data.proposed).toBe(1);
+
+      const inbox = await request('GET', '/global/inbox');
+      expect(inbox.code).toBe(0);
+      expect(inbox.data.items.some((item: { source: { writer: string }; pending_action?: string }) =>
+        item.source.writer === 'consolidator' && item.pending_action === 'archive',
+      )).toBe(true);
+    } finally {
+      await server.close();
+      await rm(home, { force: true, recursive: true });
+    }
   }, 30_000);
 });

@@ -379,6 +379,8 @@ export interface HttpRestFacade {
     updateSettings(patch: import('@kiki/protocol').MemorySettingsPatch, query?: { workspace_id?: string }): Promise<import('@kiki/protocol').MemorySettingsResponse>;
     probe(input: { confirm_destination: string }, options?: HttpRestRequestOptions): Promise<import('@kiki/protocol').MemoryAdvisorProbeResult>;
     status(query: { session_id: string; agent_id?: string }): Promise<import('@kiki/protocol').MemoryAdvisorStatus | null>;
+    gardenerScan(input?: import('@kiki/protocol').MemoryGardenerScanRequest, options?: HttpRestRequestOptions): Promise<import('@kiki/protocol').MemoryGardenerScanResponse>;
+    gardenerPropose(input: import('@kiki/protocol').MemoryGardenerProposeRequest, options?: HttpRestRequestOptions): Promise<import('@kiki/protocol').MemoryGardenerProposeResponse>;
   };
   readonly outputLayer: import('./output-layer.js').OutputLayerFacade;
   readonly externalClients: import('./external-clients.js').ExternalClientsFacade;

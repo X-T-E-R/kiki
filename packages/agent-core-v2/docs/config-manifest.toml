@@ -637,6 +637,10 @@ workspaces = {  }
   # apply_to_children: boolean (default: true)
   # egress_ack: object[] (default: [])
 
+# [memory.gardener]
+  # enabled: boolean (default: false)
+  # interval_hours: integer (default: 168)
+
 # ##########################################################################
 # mergeAllAvailableSkills (config.toml: merge_all_available_skills)
 #   owner: src/app/skillCatalog/configSection.ts

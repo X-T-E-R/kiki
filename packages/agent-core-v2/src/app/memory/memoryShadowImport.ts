@@ -3,8 +3,25 @@ import { registerScopedService, ScopeActivation } from '#/_base/di/scope';
 import { LifecycleScope } from '#/app/scopes';
 import { IFileSystemStorageService } from '#/persistence/interface/storage';
 import { IMemoryPersistence, type MemoryLegacyPayload } from '#/persistence/interface/memoryPersistence';
-import { IMemoryScopes, type MemoryScope } from './memoryScopes';
+import { IMemoryScopes, MEMORY_PERSONA_ID_PATTERN, MEMORY_WORKSPACE_ID_PATTERN, type MemoryScope } from './memoryScopes';
 import { decodeMemoryEntry } from './memoryStore';
+
+function physicalNamespaceFor(scope: MemoryScope): string {
+  switch (scope.kind) {
+    case 'global':
+      return 'memory/global';
+    case 'persona':
+      if (!MEMORY_PERSONA_ID_PATTERN.test(scope.personaId)) throw new Error('Invalid persona id');
+      return `memory/global/personas/${scope.personaId}`;
+    case 'workspace':
+      if (!MEMORY_WORKSPACE_ID_PATTERN.test(scope.workspaceId)) throw new Error('Invalid workspace id');
+      return `memory/workspaces/${scope.workspaceId}`;
+    case 'persona_workspace':
+      if (!MEMORY_PERSONA_ID_PATTERN.test(scope.personaId)) throw new Error('Invalid persona id');
+      if (!MEMORY_WORKSPACE_ID_PATTERN.test(scope.workspaceId)) throw new Error('Invalid workspace id');
+      return `memory/workspaces/${scope.workspaceId}/personas/${scope.personaId}`;
+  }
+}
 
 export interface MemoryShadowImportResult {
   readonly imported: number;
@@ -22,7 +39,10 @@ export class MemoryShadowImport implements IMemoryShadowImport {
   declare readonly _serviceBrand: undefined;
   constructor(@IFileSystemStorageService private readonly storage: IFileSystemStorageService, @IMemoryScopes private readonly scopes: IMemoryScopes, @IMemoryPersistence private readonly persistence: IMemoryPersistence) {}
   async run(scope: MemoryScope, after?: string, signal?: AbortSignal): Promise<MemoryShadowImportResult> {
-    const base = await this.scopes.resolve(scope);
+    const base = physicalNamespaceFor(scope);
+    if (scope.kind === 'workspace') {
+      await this.scopes.resolve(scope, true);
+    }
     const keys: string[] = [];
     for (const folder of ['entries', 'inbox']) for (const name of await this.storage.list(`${base}/${folder}`)) if (name.endsWith('.md')) keys.push(`${folder}/${name}`);
     if (await this.storage.size(base, 'journal.jsonl') !== undefined) keys.push('journal.jsonl');

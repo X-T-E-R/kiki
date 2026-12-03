@@ -40,3 +40,4 @@ export type MemoryRestListResponse = z.infer<typeof memoryListResponseSchema>;
 export type MemoryRestJournalRecord = z.infer<typeof memoryJournalRecordSchema>;
 
 export * from './memoryAdvisor.js';
+export * from './memoryGardener.js';

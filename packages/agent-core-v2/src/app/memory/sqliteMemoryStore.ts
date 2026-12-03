@@ -42,7 +42,7 @@ export interface MemoryForgetPreview {
 }
 export interface ISqliteMemoryStore extends IMemoryStore {
   checkpoint(): Promise<string>;
-  snapshot(scopes: readonly MemoryScope[], options?: { readonly statuses?: readonly MemoryStatus[]; readonly hostId?: string }): Promise<import('./memoryStore').MemoryStoreSnapshot>;
+  snapshot(scopes: readonly MemoryScope[], options?: { readonly statuses?: readonly MemoryStatus[]; readonly hostId?: string; readonly readOnly?: boolean }): Promise<import('./memoryStore').MemoryStoreSnapshot>;
   getRevision(scope: MemoryScope, id: string, revision: string): Promise<MemoryEntry | undefined>;
   provenance(scope: MemoryScope, id: string): Promise<MemoryProvenance>;
   ingest(candidate: MemoryIngestCandidate): Promise<MemoryPutResult>;
@@ -108,10 +108,10 @@ export class SqliteMemoryStore extends Disposable implements ISqliteMemoryStore 
     const homeDir = typeof dbPath === 'string' ? dirname(dirname(dirname(dbPath))) : undefined;
     return explicit ?? resolveMemoryHostId(undefined, homeDir);
   }
-  private async readBasesFor(scope: MemoryScope): Promise<readonly string[]> {
+  private async readBasesFor(scope: MemoryScope, readOnly = false): Promise<readonly string[]> {
     return this.scopes.resolveReadBases !== undefined
-      ? this.scopes.resolveReadBases(scope)
-      : [await this.scopes.resolve(scope)];
+      ? this.scopes.resolveReadBases(scope, readOnly)
+      : [await this.scopes.resolve(scope, readOnly)];
   }
   private async pointView(scope: MemoryScope, ids: readonly string[], generation?: number): Promise<{ base: string; view: MemoryReadView }> {
     const readBases = await this.readBasesFor(scope);
@@ -145,8 +145,9 @@ export class SqliteMemoryStore extends Disposable implements ISqliteMemoryStore 
     return { base: resolvedBase, view: { generation: views[0]!.generation, objects: [...merged.values()] } };
   }
   async checkpoint(): Promise<string> { return String((await this.persistence.read([])).generation); }
-  async snapshot(scopes: readonly MemoryScope[], options?: { readonly statuses?: readonly MemoryStatus[]; readonly hostId?: string }): ReturnType<ISqliteMemoryStore['snapshot']> {
-    const scopeBases = await Promise.all(scopes.map(async (scope) => ({ scope, bases: await this.readBasesFor(scope) })));
+  async snapshot(scopes: readonly MemoryScope[], options?: { readonly statuses?: readonly MemoryStatus[]; readonly hostId?: string; readonly readOnly?: boolean }): ReturnType<ISqliteMemoryStore['snapshot']> {
+    const readOnly = options?.readOnly === true;
+    const scopeBases = await Promise.all(scopes.map(async (scope) => ({ scope, bases: await this.readBasesFor(scope, readOnly) })));
     const allBases: string[] = [];
     const scopeByBase = new Map<string, { readonly scope: MemoryScope; readonly priority: number }>();
     for (const { scope, bases } of scopeBases) {
@@ -294,16 +295,19 @@ export class SqliteMemoryStore extends Disposable implements ISqliteMemoryStore 
         accepted = candidate;
         input = { ...input, action: candidate.pending_action, id: candidate.supersedes, expectedRevision: candidate.supersedes_revision,
           basis: input.basis ?? candidate.basis, validity: input.validity === undefined ? candidate.validity ?? null : input.validity,
-          covered_by: candidate.covered_by === undefined ? undefined : { id: candidate.covered_by.id, expected_revision: candidate.covered_by.revision } };
+          covered_by: candidate.covered_by === undefined ? undefined : { id: candidate.covered_by.id, expected_revision: candidate.covered_by.revision },
+          applicability: input.applicability ?? candidate.applicability,
+          origin_host_id: input.origin_host_id ?? candidate.origin_host_id };
       }
     } else if (candidate?.status === 'pending' && input.action !== 'update') fail('inactive_target', 'A proposal is not an active replacement target');
     const old = input.id === undefined ? undefined : objects.get(input.id)?.entry ?? undefined;
     if (input.action !== 'create' && (old === undefined || old.revision !== input.expectedRevision)) fail('revision_conflict', 'Proposal target or Memory revision changed');
     const archive = input.action === 'archive';
+    const preserveContent = !archive && input.action === 'update' && old !== undefined && input.title === old.title && input.body === old.body;
     const type = archive ? old?.type : input.type;
-    const title = archive ? old?.title : redactMemorySecrets(input.title?.trim() ?? '');
-    const body = archive ? old?.body : redactMemorySecrets(input.body?.trim() ?? '');
-    if (type === undefined || !['user', 'feedback', 'project', 'reference'].includes(type) || !title || title.length > 200 || !body || body.length > 1500 || !input.reason.trim()) fail('invalid_input', 'Memory type, title, complete body, or reason is invalid');
+    const title = archive || preserveContent ? old?.title : redactMemorySecrets(input.title?.trim() ?? '');
+    const body = archive || preserveContent ? old?.body : redactMemorySecrets(input.body?.trim() ?? '');
+    if (type === undefined || !['user', 'feedback', 'project', 'reference'].includes(type) || !title?.trim() || title.length > 200 || !body?.trim() || body.length > 1500 || !input.reason.trim()) fail('invalid_input', 'Memory type, title, complete body, or reason is invalid');
     const create = input.action === 'create' || input.action === 'supersede';
     const proposal = input.pending === true && candidate?.status !== 'pending' && (input.action === 'update' || archive);
     const changed = old !== undefined && (old.type !== type || old.title !== title || old.body !== body);
@@ -326,9 +330,11 @@ export class SqliteMemoryStore extends Disposable implements ISqliteMemoryStore 
         : normalizeMemoryHostApplicability(input.applicability);
     const explicitOriginHost = archive
       ? old?.origin_host_id
-      : input.origin_host_id === undefined
-        ? (create ? undefined : old?.origin_host_id)
-        : normalizeOriginHostId(input.origin_host_id);
+      : input.origin_host_id !== undefined
+        ? normalizeOriginHostId(input.origin_host_id)
+        : resolvedApplicability === 'portable' && old?.applicability === 'machine-local'
+          ? undefined
+          : create ? undefined : old?.origin_host_id;
     const resolvedOriginHost =
       explicitOriginHost ?? (resolvedApplicability === 'machine-local' ? this.resolveHostId() : undefined);
     const entry: MemoryEntry = { id, type, title, body, basis, validity, pinned: archive ? old?.pinned ?? false : input.pinned ?? (create ? false : old?.pinned) ?? false,
@@ -363,24 +369,32 @@ export class SqliteMemoryStore extends Disposable implements ISqliteMemoryStore 
       const duplicate = pendingEntries.find((item) => item.status === 'pending' && item.supersedes === entry.supersedes && item.supersedes_revision === entry.supersedes_revision && item.pending_action === entry.pending_action && same(item, entry));
       if (duplicate !== undefined) return { entry: duplicate, operationId: null, outcome: 'pending' };
     }
-    const summary = pointSupported ? await this.persistence.scopeSummary!(base, input.action === 'create' ? title.toLowerCase() : undefined) : undefined;
+    let predecessor: MemoryEntry | undefined;
+    if (!input.pending) {
+      predecessor = input.action === 'supersede' ? old : candidate?.status === 'pending' && candidate.pending_action === undefined && candidate.supersedes !== undefined ? objects.get(candidate.supersedes)?.entry ?? undefined : undefined;
+      if (candidate?.status === 'pending' && candidate.pending_action === undefined && candidate.supersedes !== undefined && predecessor?.revision !== candidate.supersedes_revision) fail('revision_conflict', 'Proposal predecessor changed');
+    }
+    const checkDuplicateTitle = input.action === 'create' || (entry.status === 'active' && (old?.status !== 'active' || candidate?.status === 'pending'));
+    const duplicateExcludeIds = [id, ...(predecessor === undefined ? [] : [predecessor.id])];
+    const summary = pointSupported ? await this.persistence.scopeSummary!(base, checkDuplicateTitle ? title.toLowerCase() : undefined, checkDuplicateTitle ? duplicateExcludeIds : undefined) : undefined;
     if (summary !== undefined && summary.generation !== view.generation) fail('revision_conflict', 'Memory commit generation changed; reread and reconcile');
-    if (input.action === 'create') {
+    if (checkDuplicateTitle) {
+      const excluded = new Set(duplicateExcludeIds);
       let hasDuplicateTitle = summary !== undefined
         ? summary.duplicateTitle
-        : view.objects.some((object) => object.entry !== null && object.entry.status === 'active' && object.entry.title.toLowerCase() === title.toLowerCase());
+        : view.objects.some((object) => object.entry !== null && object.entry.status === 'active' && !excluded.has(object.id) && object.entry.title.toLowerCase() === title.toLowerCase());
       if (!hasDuplicateTitle) {
         const legacyBases = (await this.readBasesFor(original.scope)).filter((candidateBase) => candidateBase !== base);
         for (const legacyBase of legacyBases) {
           if (pointSupported) {
-            const legacySummary = await this.persistence.scopeSummary!(legacyBase, title.toLowerCase());
+            const legacySummary = await this.persistence.scopeSummary!(legacyBase, title.toLowerCase(), duplicateExcludeIds);
             if (legacySummary.duplicateTitle) {
               hasDuplicateTitle = true;
               break;
             }
           } else {
             const legacyView = await this.persistence.read([legacyBase], view.generation, { excludeTombstones: true, statuses: ['active'] });
-            if (legacyView.objects.some((object) => object.entry !== null && object.entry.status === 'active' && object.entry.title.toLowerCase() === title.toLowerCase())) {
+            if (legacyView.objects.some((object) => object.entry !== null && object.entry.status === 'active' && !excluded.has(object.id) && object.entry.title.toLowerCase() === title.toLowerCase())) {
               hasDuplicateTitle = true;
               break;
             }
@@ -391,11 +405,8 @@ export class SqliteMemoryStore extends Disposable implements ISqliteMemoryStore 
     }
     const edits: MemoryObjectEdit[] = [];
     const add = (editId: string, value: MemoryEntry | null): void => { edits.push({ scope: base, id: editId, expectedRevision: objects.get(editId)?.revision ?? null, entry: value, revision: value?.revision ?? newRevision() }); };
-    let predecessor: MemoryEntry | undefined;
-    if (!input.pending) {
-      predecessor = input.action === 'supersede' ? old : candidate?.status === 'pending' && candidate.pending_action === undefined && candidate.supersedes !== undefined ? objects.get(candidate.supersedes)?.entry ?? undefined : undefined;
-      if (candidate?.status === 'pending' && candidate.pending_action === undefined && candidate.supersedes !== undefined && predecessor?.revision !== candidate.supersedes_revision) fail('revision_conflict', 'Proposal predecessor changed');
-      if (predecessor !== undefined) add(predecessor.id, { ...predecessor, status: 'superseded', superseded_by: id, updated: now, revision: newRevision() });
+    if (!input.pending && predecessor !== undefined) {
+      add(predecessor.id, { ...predecessor, status: 'superseded', superseded_by: id, updated: now, revision: newRevision() });
     }
     add(id, entry);
     if (accepted !== undefined) add(accepted.id, null);

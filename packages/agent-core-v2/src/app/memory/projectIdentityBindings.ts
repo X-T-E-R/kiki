@@ -4,6 +4,7 @@ import {
   encodeWorkDirKey,
   isValidProjectId,
   resolveProjectIdentity,
+  workDirKeyAliases,
   type ProjectIdentity,
   type ProjectIdentitySource,
   type ResolveProjectIdentityOptions,
@@ -120,15 +121,32 @@ export class ProjectIdentityBindingIndex {
   async resolveCanonicalWorkspaceId(workspaceId: string): Promise<string> {
     if (isValidProjectId(workspaceId)) return workspaceId;
     const bindings = await this.load();
-    return bindings[workspaceId]?.projectId ?? workspaceId;
+    const direct = bindings[workspaceId];
+    if (direct !== undefined) return direct.projectId;
+    for (const binding of Object.values(bindings)) {
+      if (binding.rootPath.trim().length > 0 && workDirKeyAliases(binding.rootPath).includes(workspaceId)) {
+        return binding.projectId;
+      }
+    }
+    return workspaceId;
   }
 
   async findWorkDirKeysForProjectId(projectId: string): Promise<readonly string[]> {
     const bindings = await this.load();
-    return Object.values(bindings)
-      .filter((binding) => binding.projectId === projectId)
-      .map((binding) => binding.workDirKey)
-      .toSorted();
+    const keys = new Set<string>();
+    for (const binding of Object.values(bindings)) {
+      const aliases = binding.rootPath.trim().length > 0 ? workDirKeyAliases(binding.rootPath) : [];
+      if (
+        binding.projectId !== projectId &&
+        binding.workDirKey !== projectId &&
+        !aliases.includes(projectId)
+      ) {
+        continue;
+      }
+      keys.add(binding.workDirKey);
+      for (const alias of aliases) keys.add(alias);
+    }
+    return [...keys].toSorted();
   }
 
   async listBindings(): Promise<readonly ProjectBindingRecord[]> {
