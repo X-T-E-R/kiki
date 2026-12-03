@@ -54,7 +54,7 @@ import { Markdown } from './Markdown';
 import { HistoryLine } from './ActivityHistory';
 import { splitPath } from './PathText';
 import { SshApprovalCard } from './ssh/SshApprovalCard';
-import { useContentContinuation, useTranscriptController, type ContentBodySource } from './transcriptDetail';
+import { useContentContinuation, useTranscriptController, useTranscriptTarget, type ContentBodySource } from './transcriptDetail';
 
 export {
   ApprovalSubject,
@@ -1110,6 +1110,21 @@ function QuestionCardContent({ block, onAnswer, onDismiss, originAgentName }: Qu
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
+  // The transport bounds an interaction's text, so a long question can arrive
+  // cut. Answering a question that was not read in full would be answering
+  // blind: choices stay hidden and Submit stays off until every cut is read.
+  // Dismiss never waits, so a question that cannot be loaded can still be
+  // closed. The refs live in the wire of the agent that asked.
+  const source = useMemo<ContentBodySource | undefined>(
+    () => block.outcome === undefined ? { kind: 'interaction', id: block.request.question_id } : undefined,
+    [block.outcome, block.request.question_id],
+  );
+  const target = useTranscriptTarget();
+  const ownerAgentId = (block.originUnknown === true ? undefined : block.originAgentId) ?? target?.agentId;
+  const controller = useTranscriptController();
+  const { pending, canRequest } = useContentContinuation(source, REQUEST_ROOTS, ownerAgentId);
+  const exceedsReadBudget = ownerAgentId !== undefined && pending.some((ref) => controller?.isContentRange(ownerAgentId, ref));
+  const questionsReady = pending.length === 0 && block.request.questions.length > 0;
 
   if (block.outcome !== undefined) {
     return <HistoryLine node={block} originName={originAgentName} />;
@@ -1125,10 +1140,10 @@ function QuestionCardContent({ block, onAnswer, onDismiss, originAgentName }: Qu
     isQuestionItemAnswered(item, answerFor(item.id));
   // Gate submit: unanswered sub-questions would be silently dropped from the
   // payload (and the server rejects partial answers with 40001 anyway).
-  const unansweredCount = block.request.questions.filter((item) => !isItemAnswered(item)).length;
+  const unansweredCount = questionsReady ? block.request.questions.filter((item) => !isItemAnswered(item)).length : 0;
 
   const submit = () => {
-    if (responding.current || block.outcome !== undefined || unansweredCount > 0) return;
+    if (responding.current || block.outcome !== undefined || !questionsReady || unansweredCount > 0) return;
     const answers = buildQuestionAnswers(block.request.questions, selections);
     if (answers === undefined) return;
     responding.current = true;
@@ -1178,7 +1193,13 @@ function QuestionCardContent({ block, onAnswer, onDismiss, originAgentName }: Qu
             ) : null}
           </div>
         </div>
-          {block.request.questions.map((item) => (
+          {exceedsReadBudget ? (
+            <p role="alert" className="text-[12px] text-danger">{t('ia.question.readLimit')}</p>
+          ) : !questionsReady && pending.length > 0 && canRequest && (controller === undefined || ownerAgentId !== undefined) ? (
+            <ContentContinuation source={source} roots={REQUEST_ROOTS} label={t('ia.kikiAsks')} callerAgentId={ownerAgentId} excludeRanges />
+          ) : !questionsReady ? (
+            <p role="alert" className="text-[12px] text-danger">{t('ia.question.contentUnavailable')}</p>
+          ) : block.request.questions.map((item) => (
             <QuestionItemView
               key={item.id}
               item={item}
@@ -1190,7 +1211,7 @@ function QuestionCardContent({ block, onAnswer, onDismiss, originAgentName }: Qu
             <div className="flex flex-wrap items-center gap-2 pt-1">
               <button
                 type="button"
-                disabled={busy || unansweredCount > 0}
+                disabled={busy || !questionsReady || unansweredCount > 0}
                 title={
                   unansweredCount > 0
                     ? tp('ia.unanswered', unansweredCount)
@@ -1203,6 +1224,7 @@ function QuestionCardContent({ block, onAnswer, onDismiss, originAgentName }: Qu
               </button>
               <button
                 type="button"
+                data-question-dismiss
                 disabled={busy}
                 onClick={dismiss}
                 className={SECONDARY_BUTTON}
