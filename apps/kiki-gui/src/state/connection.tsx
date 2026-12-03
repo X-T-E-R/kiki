@@ -79,6 +79,7 @@ import {
 } from './desktopConnection';
 import { watchPageLifecycle } from './connectionDiagnostics';
 import { createScopeConnectionAdapter } from '../lib/navScopeConnection';
+import type { NavScopeIdentity } from '../lib/navHistory';
 import { pendingScopeReloadScope, requestScopeNavigation, type ScopeConnectionAdapter } from '../lib/navScope';
 import { activeSpace, configureSpaceStorage, parseActiveSpacePayload, type ActiveSpace } from '../lib/spaceStorage';
 import {
@@ -172,6 +173,7 @@ export interface ConnectionValue {
   readonly activateLocal: () => void;
   readonly restoreLocal: (signal?: AbortSignal) => Promise<void>;
   readonly scopeAdapter: ScopeConnectionAdapter;
+  readonly hasRetainedSession?: (sessionId: string) => boolean;
   readonly needsScopeReload: boolean;
   readonly clearScopeReload?: () => void;
   readonly config: ConnectionConfig;
@@ -1757,8 +1759,20 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
 
   const [needsScopeReload, setNeedsScopeReload] = useState(false);
   const clearScopeReload = useCallback(() => { setNeedsScopeReload(false); }, []);
-  const adapterActiveRef = useRef({ scope: { homeId: spaceKey, scopeId }, selection, client });
-  adapterActiveRef.current = { scope: { homeId: spaceKey, scopeId }, selection, client };
+  const activeConnectionRef =
+    selection?.source === 'remote'
+      ? selection.connectionId
+      : selection?.source === 'ssh'
+        ? selection.tunnelId
+        : undefined;
+  const activeScopeIdentity: NavScopeIdentity = {
+    homeId: spaceKey,
+    scopeId,
+    serverHomeId: meta?.server_home_id,
+    connectionRef: activeConnectionRef,
+  };
+  const adapterActiveRef = useRef({ scope: activeScopeIdentity, selection, client });
+  adapterActiveRef.current = { scope: activeScopeIdentity, selection, client };
   const scopeAdapter = useMemo(() => createScopeConnectionAdapter({
     host,
     active: () => {
@@ -2157,8 +2171,10 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
       ?? localSelectionRef.current?.scopeId
       ?? (selection?.source !== 'remote' && selection?.source !== 'ssh' ? scopeId : 'local');
     return {
-      connectionId, connectionSource: selection?.source ?? null, spaceKey, localSpaceKey: resolvedLocalSpaceKey, localScopeId: resolvedLocalScopeId, localServerHomeId: selection?.source === 'remote' ? undefined : meta.server_home_id, scopeId, connectionRef: selection?.source === 'remote' ? selection.connectionId : selection?.source === 'ssh' ? selection.tunnelId : undefined, sshLabel: selection?.profile?.label ?? null,
-      activateSshProfile, activateLocal, restoreLocal, scopeAdapter, needsScopeReload, clearScopeReload,
+      connectionId, connectionSource: selection?.source ?? null, spaceKey, localSpaceKey: resolvedLocalSpaceKey, localScopeId: resolvedLocalScopeId, localServerHomeId: selection?.source === 'remote' ? undefined : meta.server_home_id, scopeId, connectionRef: activeConnectionRef, sshLabel: selection?.profile?.label ?? null,
+      activateSshProfile, activateLocal, restoreLocal, scopeAdapter,
+      hasRetainedSession: (sessionId) => controllersRef.current.hasRetained(sessionId, client),
+      needsScopeReload, clearScopeReload,
       config, client, localClient, klient, socket, meta, wsStatus, wsBannerSuppressed,
       recovery: activeRecovery === null || (activeRecovery.phase === 'checking' && wsBannerSuppressed)
         ? undefined
@@ -2166,7 +2182,7 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
       nudge: nudgeConnection,
       disconnect, applyConnection,
     };
-  }, [connectionId, connectionSource, spaceKey, scopeId, localSelection?.scopeId, selection?.source, selection?.tunnelId, selection?.profile?.label, activateSshProfile, activateLocal, restoreLocal, scopeAdapter, needsScopeReload, clearScopeReload, config, client, localClient, klient, socket, meta, wsStatus, wsBannerSuppressed, desktopFailure, nudgeConnection, disconnect, applyConnection]);
+  }, [connectionId, connectionSource, spaceKey, scopeId, localSelection?.scopeId, activeConnectionRef, selection?.source, selection?.profile?.label, activateSshProfile, activateLocal, restoreLocal, scopeAdapter, needsScopeReload, clearScopeReload, config, client, localClient, klient, socket, meta, wsStatus, wsBannerSuppressed, desktopFailure, nudgeConnection, disconnect, applyConnection]);
 
   const connectErrorText =
     connectError === null

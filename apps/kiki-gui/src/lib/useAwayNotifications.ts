@@ -101,12 +101,30 @@ export interface AwayNotificationsOptions {
   readonly navigate?: (route: string) => void;
 }
 
+function notificationScopeKey(scope: Pick<NavScopeIdentity, 'homeId' | 'scopeId'>): string {
+  return `${scope.homeId}::${scope.scopeId}`;
+}
+
+function targetScopeForSpaceKey(spaceKey: string | undefined, fallback: NavScopeIdentity): NavScopeIdentity {
+  if (spaceKey === undefined || spaceKey === '' || spaceKey === fallback.homeId) return fallback;
+  return spaceKey.startsWith('remote:')
+    ? { homeId: spaceKey, scopeId: spaceKey }
+    : { homeId: spaceKey, scopeId: 'local' };
+}
+
 function useFormatter(sessions: readonly Session[], scope: NavScopeIdentity): (notification: AttentionNotification) => HostNotification {
   const { t, tp } = useI18n();
   const resolveTitle = useThreadTitleResolver(sessions.map((session) => session.title), sessions);
   return useMemo(() => (notification: AttentionNotification): HostNotification => {
     const route = notificationRoute(notification);
     if (notification.type === 'merged') {
+      const distinctSpaces = new Set(
+        notification.events.map((event) => event.spaceKey).filter((key): key is string => key !== undefined && key !== ''),
+      );
+      const targetScope =
+        distinctSpaces.size === 1 && notification.events.every((event) => event.spaceKey === [...distinctSpaces][0])
+          ? targetScopeForSpaceKey([...distinctSpaces][0], scope)
+          : scope;
       const parts = [
         notification.needsYou > 0 ? tp('away.merged.needsYou', notification.needsYou) : undefined,
         notification.finished > 0 ? tp('away.merged.finished', notification.finished) : undefined,
@@ -114,20 +132,21 @@ function useFormatter(sessions: readonly Session[], scope: NavScopeIdentity): (n
       return {
         title: t('away.merged.title', { count: notification.events.length }),
         body: parts.join(' · '),
-        route, scope,
-        homeId: scope.homeId, scopeId: scope.scopeId,
-        tag: `kiki-activity-${scope.homeId}-${scope.scopeId}`,
+        route, scope: targetScope,
+        homeId: targetScope.homeId, scopeId: targetScope.scopeId,
+        tag: `kiki-activity-${targetScope.homeId}-${targetScope.scopeId}`,
         sessionIds: notification.events.map((event) => event.sessionId),
       };
     }
     const { event } = notification;
+    const targetScope = targetScopeForSpaceKey(event.spaceKey, scope);
     const title = resolveTitle(event.title.trim() === '' ? t('sidebar.untitled') : event.title);
     return {
       title: t(`away.${event.kind}.title`, { title }),
       body: t(`away.${event.kind}.body`),
-      route, scope,
-      homeId: scope.homeId, scopeId: scope.scopeId,
-      tag: `kiki-session-${scope.homeId}-${scope.scopeId}-${event.sessionId}`,
+      route, scope: targetScope,
+      homeId: targetScope.homeId, scopeId: targetScope.scopeId,
+      tag: `kiki-session-${targetScope.homeId}-${targetScope.scopeId}-${event.sessionId}`,
       sessionIds: [event.sessionId],
     };
   }, [t, tp, resolveTitle, scope]);
@@ -243,11 +262,16 @@ export function useAwayNotifications({ host, sessions, listSessions, unifiedInbo
       scopeKey,
       notify: async (notification) => {
         const deliveryId = randomUuid();
-        const sending = { scopeKey, sessionIds: notification.sessionIds ?? [], viewed: new Set<string>() };
+        const deliveredScope = notification.scope ?? scope;
+        const sending = {
+          scopeKey: notificationScopeKey(deliveredScope),
+          sessionIds: notification.sessionIds ?? [],
+          viewed: new Set<string>(),
+        };
         sendingNotifications.add(sending);
         try {
           await notify({ ...notification, deliveryId });
-          for (const id of sending.viewed) await host.acknowledgeNotifications?.(id, scope, deliveryId);
+          for (const id of sending.viewed) await host.acknowledgeNotifications?.(id, deliveredScope, deliveryId);
         } finally {
           sendingNotifications.delete(sending);
         }
@@ -417,9 +441,10 @@ export function useViewedSession(
     if (!viewing || cursorSeq === undefined) return;
     const activeCursor: AttentionCursor = cursorEpoch === undefined ? { seq: cursorSeq } : { epoch: cursorEpoch, seq: cursorSeq };
     const ref: ConversationRef = { spaceKey: effectiveSpaceKey, kind: 'session', id: sessionId };
+    const normalizedScopeId = scopeId === `local:${effectiveSpaceKey}` ? 'local' : scopeId;
     const scope: NavScopeIdentity = {
       homeId: effectiveSpaceKey,
-      scopeId,
+      scopeId: normalizedScopeId,
       serverHomeId: meta.server_home_id,
       connectionRef,
     };
@@ -446,7 +471,7 @@ export function useViewedSession(
       commitPendingConversationOpen(ref, activeCursor, true);
       markConversationSeen(ref, activeCursor);
       markSessionSeen(sessionId, activeCursor.seq);
-      const scopeKey = JSON.stringify(scope);
+      const scopeKey = notificationScopeKey(scope);
       for (const sending of sendingNotifications) {
         if (sending.scopeKey === scopeKey && sending.sessionIds.includes(sessionId)) sending.viewed.add(sessionId);
       }

@@ -58,6 +58,24 @@ export function isScopeEntityRoute(route: string): boolean {
   return /^\/(?:s|rooms|r)\/[^/?#]+/.test(route);
 }
 
+/** Extract the session ID for plain `/s/:id` or `/s/:id/agent/main` routes that need no child-agent lookup. */
+export function plainSessionIdForScopeRoute(route: string): string | undefined {
+  let pathname: string;
+  try {
+    pathname = new URL(route, 'http://example.test').pathname;
+  } catch {
+    return undefined;
+  }
+  const match = /^\/s\/([^/]+)(?:\/agent\/main)?$/.exec(pathname);
+  if (match?.[1] === undefined) return undefined;
+  try {
+    const decoded = decodeURIComponent(match[1]);
+    return decoded === '' ? undefined : decoded;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Stages a verified connection; only the caller may commit the Router transition. */
 export async function prepareScopeDestination(
   target: ScopeDestination,

@@ -13,7 +13,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 
 import { writeDesktopPrefs, writeSettings } from '@kiki/session-core/settings';
 import type { SessionController } from '@kiki/session-core/session';
-import { browserHost, HostProvider } from '../host';
+import { browserHost, HostProvider, type HostAdapter } from '../host';
 import { tauriHost } from '../host/tauri';
 import { I18nProvider } from '../i18n';
 import { ConnectionSection } from '../components/settings/ConnectionSection';
@@ -211,9 +211,9 @@ function SwitcherHarness() {
     <span data-restore-error>{error}</span>
     <input data-settings-draft defaultValue="unsaved local routing draft" />
     <button data-dirty-editor onClick={() => guard.value.reportDirty('provider-editor', true)} />
-    <button data-confirm-leave onClick={() => { void Promise.resolve().then(guard.confirm).catch((failure: unknown) => {
-      if (failure instanceof Error && failure.name === 'AbortError') return;
-      setError(failure instanceof Error ? failure.message : String(failure));
+    <button data-confirm-leave onClick={() => { void Promise.resolve().then(guard.confirm).catch((error: unknown) => {
+      if (error instanceof Error && error.name === 'AbortError') return;
+      setError(error instanceof Error ? error.message : String(error));
     }); }} />
     <button data-cancel-leave onClick={guard.cancel} />
     <SpaceSwitcher /><SpacesSection />
@@ -1205,7 +1205,7 @@ describe('a closed desktop socket', () => {
    */
   function statusHandler(): (status: string) => Promise<void> {
     const open = mocks.klients.filter((entry) => !entry.closed);
-    const client = open[open.length - 1]!;
+    const client = open.at(-1)!;
     return (status: string) => act(async () => { client.terminal.onStatus.mock.calls.at(-1)![0](status); });
   }
 
@@ -2073,7 +2073,7 @@ describe('mobile shell credential lifecycle in ConnectionProvider', () => {
 
     // Initial socket 'connecting' keeps real wsStatus='connecting' for callers while wsBannerSuppressed remains true
     const openClients = mocks.klients.filter((entry) => !entry.closed);
-    const activeClient = openClients[openClients.length - 1]!;
+    const activeClient = openClients.at(-1)!;
     const emitSocketStatus = (status: string) =>
       act(async () => {
         activeClient.terminal.onStatus.mock.calls.at(-1)![0](status);
@@ -2420,5 +2420,68 @@ describe('mobile shell credential lifecycle in ConnectionProvider', () => {
       }
       vi.useRealTimers();
     }
+  });
+
+  it('populates verified serverHomeId on ConnectionProvider scopeAdapter so same-scope notification prepare skips redundant /api/meta', async () => {
+    mocks.meta.mockResolvedValue({
+      server_id: 'srv-main',
+      server_home_id: 'home-verified-1',
+      server_version: '0.7.3',
+      current_space_id: 'main',
+      dangerous_bypass_auth: false,
+    });
+    const desktopHost: HostAdapter = {
+      ...tauriHost,
+      connection: {
+        ...tauriHost.connection,
+        discover: vi.fn(async () => ({
+          config: { url: 'http://127.0.0.1:41234', token: 'desktop-token' },
+          persist: false,
+        })),
+        onBackendStage: vi.fn(async () => () => {}),
+      },
+    };
+    let capturedConnection: ReturnType<typeof useConnection> | null = null;
+    function CaptureConnection() {
+      capturedConnection = useConnection();
+      return <div data-ready="1" />;
+    }
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    mounted.push({ container, root });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <I18nProvider>
+            <HostProvider host={desktopHost}>
+              <ConnectionProvider>
+                <CaptureConnection />
+              </ConnectionProvider>
+            </HostProvider>
+          </I18nProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(capturedConnection).not.toBeNull();
+    });
+
+    const metaCallsAfterBoot = mocks.meta.mock.calls.length;
+    const prepared = await capturedConnection!.scopeAdapter.prepare(
+      { homeId: 'main', scopeId: 'local', serverHomeId: 'home-verified-1' },
+      new AbortController().signal,
+    );
+    expect(prepared.scope.serverHomeId).toBe('home-verified-1');
+    expect(mocks.meta.mock.calls.length).toBe(metaCallsAfterBoot);
+
+    await expect(
+      capturedConnection!.scopeAdapter.prepare(
+        { homeId: 'main', scopeId: 'local', serverHomeId: 'stale-other-home' },
+        new AbortController().signal,
+      ),
+    ).rejects.toMatchObject({ reason: 'identity-mismatch' });
+    expect(mocks.meta.mock.calls.length).toBe(metaCallsAfterBoot);
   });
 });

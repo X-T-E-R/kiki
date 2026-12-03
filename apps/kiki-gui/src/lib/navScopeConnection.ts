@@ -130,7 +130,7 @@ export async function validateScopeRoute(
       const decodedAgentId = agentId !== undefined ? decodeURIComponent(agentId) : undefined;
       if (decodedAgentId !== undefined && decodedAgentId !== 'main') {
         const [sessionResult, agentsResult] = await Promise.allSettled([
-          withAbort(client.getSession(decodedSessionId), signal),
+          withAbort(client.getSession(decodedSessionId, { signal }), signal),
           withAbort(client.klient.session(decodedSessionId).agents(), signal),
         ]);
         if (sessionResult.status === 'rejected') throw sessionResult.reason;
@@ -139,7 +139,7 @@ export async function validateScopeRoute(
         validatedSession = sessionResult.value;
         if (!Object.hasOwn(agentsResult.value, decodedAgentId)) throw new ScopeRestoreError('target-missing');
       } else {
-        validatedSession = await withAbort(client.getSession(decodedSessionId), signal);
+        validatedSession = await withAbort(client.getSession(decodedSessionId, { signal }), signal);
         signal.throwIfAborted();
       }
     }
@@ -184,7 +184,7 @@ export function createScopeConnectionAdapter(options: ScopeConnectionOptions): S
         let resolvedServerHomeId = source.scope.serverHomeId;
         if (resolvedServerHomeId === undefined) {
           let meta: MetaResponse;
-          try { meta = await withAbort(source.client.meta(), signal); }
+          try { meta = await withAbort(source.client.meta({ signal }), signal); }
           catch (error) {
             if (remote) throw remoteScopeFailure(error);
             if ((error instanceof ApiError || error instanceof RPCError) && error.code === API_CODES.UNAUTHORIZED) throw new ScopeRestoreError(fastAuthFailure);
@@ -240,7 +240,7 @@ export function createScopeConnectionAdapter(options: ScopeConnectionOptions): S
             token: selection.config.token, connectionId: record.id });
           ownsClient = true;
           let meta: MetaResponse;
-          try { meta = await withAbort(instance.meta(), signal); }
+          try { meta = await withAbort(instance.meta({ signal }), signal); }
           catch (error) { throw remoteScopeFailure(error); }
           signal.throwIfAborted();
           if (meta.server_home_id !== record.target.homeId ||
@@ -261,7 +261,7 @@ export function createScopeConnectionAdapter(options: ScopeConnectionOptions): S
         }
         if (scope.scopeId.startsWith('ssh:') && !token && !scope.connectionRef) throw new ScopeRestoreError('auth-required');
         if (crossHome && source.selection.source === 'remote') {
-          sourceHomeId = options.host.activeSpace === undefined ? 'main' : parseActiveSpacePayload(await options.host.activeSpace())?.homeId ?? 'main';
+          sourceHomeId = options.host.activeSpace === undefined ? 'main' : parseActiveSpacePayload(await withAbort(options.host.activeSpace(), signal))?.homeId ?? 'main';
           signal.throwIfAborted();
           returningControl = scope.homeId === sourceHomeId && (scope.scopeId === 'local' || scope.scopeId.startsWith('direct:'));
         }
@@ -274,7 +274,9 @@ export function createScopeConnectionAdapter(options: ScopeConnectionOptions): S
         }
         if (scope.scopeId.startsWith('ssh:')) {
           const id = scope.scopeId.slice(4);
-          const profiles = await options.host.connection.listSshProfiles?.();
+          const profiles = options.host.connection.listSshProfiles === undefined
+            ? undefined
+            : await withAbort(options.host.connection.listSshProfiles(), signal);
           signal.throwIfAborted();
           const profile = profiles?.find((entry) => entry.id === id);
           if (profile === undefined) throw new ScopeRestoreError('scope-invalid');
@@ -315,7 +317,7 @@ export function createScopeConnectionAdapter(options: ScopeConnectionOptions): S
           authSelection = selection;
         } else if (scope.scopeId === 'local' || (returningControl && scope.scopeId.startsWith('direct:'))) {
           if (crossHome && !returningControl) {
-            const discovered = await options.host.connection.discover();
+            const discovered = await withAbort(options.host.connection.discover(), signal);
             if (discovered === null) throw new ScopeRestoreError('offline');
             selection = { config: discovered.config, persist: false, source: 'desktop', scopeId: 'local' };
             authSelection = selection;
@@ -346,7 +348,7 @@ export function createScopeConnectionAdapter(options: ScopeConnectionOptions): S
           instance = options.createClient?.(selection) ?? new KikiClient({ baseUrl: selection.config.url, token: selection.config.token });
           ownsClient = true;
         }
-        const meta = await withAbort(instance.meta(), signal);
+        const meta = await withAbort(instance.meta({ signal }), signal);
         signal.throwIfAborted();
         if (scope.serverHomeId !== undefined && meta.server_home_id !== scope.serverHomeId) throw new ScopeRestoreError('identity-mismatch');
         if (selection.source === 'ssh' && (meta.server_home_id !== selection.serverHomeId || meta.server_id !== selection.serverInstanceId ||

@@ -47,6 +47,9 @@ function createFakeWindow(): ManagedWindowLike & {
       win.visible = true;
       win.events.push('show');
     },
+    moveTop: () => {
+      win.events.push('moveTop');
+    },
     focus: () => {
       win.focused = true;
       win.events.push('focus');
@@ -290,6 +293,47 @@ describe('WindowService and TrayService', () => {
     expect(detached).toBe(true);
     expect(quitReleased).toBe(true);
     expect(service.isQuitting).toBe(true);
+  });
+
+  it('raises Windows main window with moveTop before focus across hidden, minimized, and visible-occluded states', async () => {
+    const fakeWin = createFakeWindow();
+    const service = new WindowService({
+      platform: 'win32',
+      windowMode: { presetId: 'kiki', windowId: 'w-main' },
+      spaceWindowMode: 'switch',
+      startWindowless: false,
+      getCloseToTray: () => true,
+      isTrayActive: () => true,
+      createBrowserWindow: async () => fakeWin,
+      getDaemonOrigin: () => 'http://127.0.0.1:41234',
+      ensureDaemonOrigin: async () => 'http://127.0.0.1:41234',
+      detachDesktop: () => undefined,
+      releaseAppQuit: () => undefined,
+      resolveLaunchExecutable: () => 'C:/Kiki/active/kiki-desktop.exe',
+    });
+
+    // Hidden -> show + moveTop + focus
+    await service.showMainWindow();
+    expect(fakeWin.events).toEqual(['show', 'moveTop', 'focus']);
+
+    // Already visible behind another app (occluded) -> moveTop + focus without re-calling show
+    fakeWin.events.length = 0;
+    fakeWin.focused = false;
+    await service.showMainWindow();
+    expect(fakeWin.events).toEqual(['moveTop', 'focus']);
+
+    // Minimized -> restore + moveTop + focus
+    fakeWin.events.length = 0;
+    fakeWin.minimized = true;
+    fakeWin.focused = false;
+    await service.showMainWindow();
+    expect(fakeWin.events).toEqual(['restore', 'moveTop', 'focus']);
+
+    // Hidden to tray -> show + moveTop + focus
+    fakeWin.events.length = 0;
+    service.hideMainWindow();
+    await service.showMainWindow();
+    expect(fakeWin.events).toEqual(['hide', 'show', 'moveTop', 'focus']);
   });
 
   it('forwards light, dark, and system themes to Electron nativeTheme', async () => {

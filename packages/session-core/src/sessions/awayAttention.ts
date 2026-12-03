@@ -41,6 +41,7 @@ export interface AttentionEvent {
   readonly sessionId: string;
   readonly kind: AttentionKind;
   readonly title: string;
+  readonly spaceKey?: string;
   readonly agentId?: string;
   readonly turnId?: string;
   readonly interactionId?: string;
