@@ -1335,6 +1335,7 @@ export interface UseTimelineRowsInput {
   readonly timelineCrossThread: TimelineCrossThreadDisplay;
   readonly timelineRoomMessage: TimelineRoomMessageDisplay;
   readonly timelineMidTurnProse: TimelineMidTurnProseDisplay;
+  readonly timelineExpandActiveSteps?: boolean;
   readonly forest: AgentForest | undefined;
   readonly phoneMode: boolean;
   readonly placementInTray: boolean;
@@ -1406,6 +1407,7 @@ export function useTimelineRows({
   timelineCrossThread,
   timelineRoomMessage,
   timelineMidTurnProse,
+  timelineExpandActiveSteps = false,
   forest,
   phoneMode,
   placementInTray,
@@ -1525,28 +1527,40 @@ export function useTimelineRows({
   const scopeKey = `${state.sessionId}\0${agentId}`;
   const hasPendingNewUserTail = useMemo(() => hasPendingNewUserTailInNodes(mergedNodes), [mergedNodes]);
   const [roundFoldEpoch, setRoundFoldEpoch] = useState<RoundFoldEpochState>(() =>
-    advanceRoundFoldEpoch(
-      { scopeKey: '', armed: false, openRoundTurnId: undefined, wasBusy: false },
-      {
+    timelineExpandActiveSteps
+      ? advanceRoundFoldEpoch(
+          { scopeKey: '', armed: false, openRoundTurnId: undefined, wasBusy: false },
+          {
+            scopeKey,
+            turnBusy,
+            runningTurnId,
+            latestTurnId: latestObservedTurnId,
+            hasPendingNewUserTail,
+          },
+        )
+      : { scopeKey, armed: false, openRoundTurnId: undefined, wasBusy: false },
+  );
+  const nextRoundFoldEpoch = timelineExpandActiveSteps
+    ? advanceRoundFoldEpoch(roundFoldEpoch, {
         scopeKey,
         turnBusy,
         runningTurnId,
         latestTurnId: latestObservedTurnId,
         hasPendingNewUserTail,
-      },
-    ),
-  );
-  const nextRoundFoldEpoch = advanceRoundFoldEpoch(roundFoldEpoch, {
-    scopeKey,
-    turnBusy,
-    runningTurnId,
-    latestTurnId: latestObservedTurnId,
-    hasPendingNewUserTail,
-  });
+      })
+    : roundFoldEpoch.armed ||
+        roundFoldEpoch.openRoundTurnId !== undefined ||
+        roundFoldEpoch.wasBusy ||
+        roundFoldEpoch.scopeKey !== scopeKey
+      ? { scopeKey, armed: false, openRoundTurnId: undefined, wasBusy: false }
+      : roundFoldEpoch;
   if (nextRoundFoldEpoch !== roundFoldEpoch) {
     setRoundFoldEpoch(nextRoundFoldEpoch);
   }
-  const keepOpenTurnId = nextRoundFoldEpoch.armed ? nextRoundFoldEpoch.openRoundTurnId : undefined;
+  const keepOpenTurnId =
+    timelineExpandActiveSteps && nextRoundFoldEpoch.armed
+      ? nextRoundFoldEpoch.openRoundTurnId
+      : undefined;
   const failedTurnIds = state.failedTurnIds ?? EMPTY_TURN_IDS;
   const nonUserTurns = useMemo(
     () => new Set((state.nonUserTurnIds ?? EMPTY_TURN_IDS).map(normalizeTurnId)),

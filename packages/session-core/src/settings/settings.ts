@@ -168,6 +168,7 @@ export const DEFAULT_TIMELINE_CROSS_THREAD: TimelineCrossThreadDisplay = 'bubble
 export const DEFAULT_TIMELINE_ROOM_MESSAGE: TimelineRoomMessageDisplay = 'line';
 export const DEFAULT_TIMELINE_MID_TURN_PROSE: TimelineMidTurnProseDisplay = 'expose';
 export const DEFAULT_TIMELINE_SETTLED_ERRORS: TimelineSettledErrorsDisplay = 'badge';
+export const DEFAULT_TIMELINE_EXPAND_ACTIVE_STEPS = false;
 
 export function isTimelineCrossThreadDisplay(value: unknown): value is TimelineCrossThreadDisplay {
   return value === 'bubble' || value === 'line' || value === 'fold';
@@ -208,6 +209,8 @@ export interface DesktopSettings {
   timelineMidTurnProse: TimelineMidTurnProseDisplay;
   /** Whether collapsed fold summaries highlight intermediate step failures in red (`badge` by default). */
   timelineSettledErrors: TimelineSettledErrorsDisplay;
+  /** Keep steps in the active and just-finished turn expanded until the next turn starts (off by default). */
+  timelineExpandActiveSteps: boolean;
   /**
    * Skip the /new worktree opt-in's confirmation dialog (its "don't ask
    * again"). Settings carries the way back to asking.
@@ -553,6 +556,7 @@ const DEFAULTS: DesktopSettings = {
   timelineRoomMessage: DEFAULT_TIMELINE_ROOM_MESSAGE,
   timelineMidTurnProse: DEFAULT_TIMELINE_MID_TURN_PROSE,
   timelineSettledErrors: DEFAULT_TIMELINE_SETTLED_ERRORS,
+  timelineExpandActiveSteps: DEFAULT_TIMELINE_EXPAND_ACTIVE_STEPS,
   worktreeSkipConfirm: false,
   railOpenByDefault: true,
   showTerminalOnPhone: false,
@@ -672,6 +676,10 @@ function normalizeSettings(stored: Partial<DesktopSettings>): DesktopSettings {
     timelineSettledErrors: isTimelineSettledErrorsDisplay(stored.timelineSettledErrors)
       ? stored.timelineSettledErrors
       : DEFAULTS.timelineSettledErrors,
+    timelineExpandActiveSteps:
+      typeof stored.timelineExpandActiveSteps === 'boolean'
+        ? stored.timelineExpandActiveSteps
+        : DEFAULTS.timelineExpandActiveSteps,
     worktreeSkipConfirm:
       typeof stored.worktreeSkipConfirm === 'boolean' ? stored.worktreeSkipConfirm : DEFAULTS.worktreeSkipConfirm,
     railOpenByDefault:
@@ -2773,7 +2781,7 @@ export const SETTINGS_SEARCH_SPEC: readonly SettingsSearchSpecEntry[] = [
   { section: 'sessions', cardId: 'st-card-archived', titleKey: 'st.sessions.card.archive', keywordKeys: ['st.sessions.archivedHint', 'st.sessions.archivedOpen', 'st.sessions.archive.view'], synonyms: ['archive', 'archived', 'archived conversation', 'delete archived', '归档', '归档对话', '删除归档'] },
   { section: 'sessions', cardId: 'st-card-questions', titleKey: 'st.sessions.questionsTitle', keywordKeys: ['st.sessions.ask.label', 'st.composer.questions', 'st.composer.questionsBlock'], synonyms: ['ask user question', 'AskUserQuestion', '提问', '问题'] },
   { section: 'general', cardId: 'st-card-composer', titleKey: 'st.composer.title', keywordKeys: ['st.composer.sendShortcut', 'st.composer.persistDrafts', 'st.communication.appendTimingTitle'], synonyms: ['send shortcut', '发送快捷键', 'draft', '草稿', 'queue', '排队消息'] },
-  { section: 'general', cardId: 'st-card-timeline', titleKey: 'st.timeline.title', keywordKeys: ['st.timeline.crossThread', 'st.timeline.roomMessage', 'st.timeline.midTurnProse', 'st.timeline.settledErrors', 'st.transcript.foldSteps'], synonyms: ['timeline', '时间线', 'transcript', '会话记录', 'fold', 'fold steps', 'fold reads', '折叠', '工具步骤', '连续读取', 'cross-thread', 'cross thread', '跨线程', 'room', 'group chat', '群聊', '房间', 'mid-turn prose', '过渡话术', '轮中话术', 'errors', 'settled errors', '失败', '报错', '已处理'] },
+  { section: 'general', cardId: 'st-card-timeline', titleKey: 'st.timeline.title', keywordKeys: ['st.timeline.crossThread', 'st.timeline.roomMessage', 'st.timeline.midTurnProse', 'st.timeline.settledErrors', 'st.timeline.expandActiveSteps', 'st.transcript.foldSteps'], synonyms: ['timeline', '时间线', 'transcript', '会话记录', 'fold', 'fold steps', 'fold reads', '折叠', '工具步骤', '连续读取', 'expand active steps', 'keep active steps expanded', '展开进行中步骤', '展开步骤', 'cross-thread', 'cross thread', '跨线程', 'room', 'group chat', '群聊', '房间', 'mid-turn prose', '过渡话术', '轮中话术', 'errors', 'settled errors', '失败', '报错', '已处理'] },
   { section: 'general', cardId: 'st-card-ui-behavior', titleKey: 'st.uiBehavior.title', keywordKeys: ['st.layout.railOpenByDefault', 'st.composer.worktreeConfirm'], synonyms: ['right panel', 'inspector', '右侧栏', '侧栏', 'worktree'] },
   { section: 'shortcuts', cardId: 'st-card-shortcuts', titleKey: 'st.shortcuts.title', keywordKeys: ['st.shortcuts.intro', 'st.shortcuts.platform', 'st.shortcuts.reset'], synonyms: ['shortcut', 'shortcuts', 'keybinding', 'keyboard', 'hotkey', '快捷键', '键位', '按键', '热键'] },
   { section: 'shortcuts', cardId: 'st-card-shortcuts-fixed', titleKey: 'st.shortcuts.fixedTitle', keywordKeys: ['st.shortcuts.fixedHint'], synonyms: ['esc', 'enter', '固定按键'] },

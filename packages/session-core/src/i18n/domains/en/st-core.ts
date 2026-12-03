@@ -2086,6 +2086,8 @@ export const stCoreEn = {
   'st.timeline.crossThread.fold': 'Fold into activity',
   'st.timeline.crossThread.line': 'Single line',
   'st.timeline.crossThreadHint': 'How messages with peer threads and agents appear.',
+  'st.timeline.expandActiveSteps': 'Keep active turn steps expanded',
+  'st.timeline.expandActiveStepsHint': 'Keep steps in the running and just-finished turn expanded until the next turn starts; turn off to fold completed steps immediately.',
   'st.timeline.midTurnProse': 'Mid-turn assistant notes',
   'st.timeline.midTurnProse.expose': 'Show inline',
   'st.timeline.midTurnProse.fold': 'Fold into activity',

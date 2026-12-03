@@ -6,7 +6,7 @@ import { computerControlPreference, computerControlPreferencePatch, computerCont
 import { isBrowserControlEnabled, browserControlEnabledPatch, browserControlVerdict, isBrowserToolPolicyDenied, isBrowserToolPolicyPartiallyDenied, isBrowserConnectionEffectiveAllowed, effectiveAllowedBrowserCount, browserSourceOfConnectionType } from './browserControl';
 import { branchAllowPatch, branchUsagePreference, branchUsagePreferencePatch, isBranchEnabled } from './branchControl';
 import { normalizeSelectableModelAlias, projectedProfileModelRuleSource, projectedProfileModelState } from './agentSettings';
-import { patchConfigRequestSchema } from '@kiki/protocol';
+import { patchConfigRequestSchema, settingsTransferPreferencesSchema } from '@kiki/protocol';
 import { MEMORY_ADVISOR_RANGES, memoryAdvisorEndpointIssue, memoryAdvisorModelBaseUrl, memoryAdvisorModePatch, memoryAdvisorNumberValue, memoryAdvisorOn, memoryAdvisorSelectorFromDraft, memoryAdvisorView, parseMemoryAdvisorNumber } from './memoryAdvisor';
 import {
   DECISION_JUDGES_ROUTE,
@@ -210,17 +210,20 @@ describe('settings persistence and validation', () => {
   });
 
   it('normalizes timeline display settings with safe defaults', () => {
+    expect(DEFAULT_DESKTOP_SETTINGS.timelineExpandActiveSteps).toBe(false);
     localStorage.setItem('kiki.settings', JSON.stringify({
       timelineCrossThread: 'line',
       timelineRoomMessage: 'fold',
       timelineMidTurnProse: 'fold',
       timelineSettledErrors: 'quiet',
+      timelineExpandActiveSteps: true,
     }));
     expect(readSettings()).toMatchObject({
       timelineCrossThread: 'line',
       timelineRoomMessage: 'fold',
       timelineMidTurnProse: 'fold',
       timelineSettledErrors: 'quiet',
+      timelineExpandActiveSteps: true,
     });
 
     localStorage.setItem('kiki.settings', JSON.stringify({
@@ -228,13 +231,22 @@ describe('settings persistence and validation', () => {
       timelineRoomMessage: 'card',
       timelineMidTurnProse: 42,
       timelineSettledErrors: null,
+      timelineExpandActiveSteps: 'yes',
     }));
     expect(readSettings()).toMatchObject({
       timelineCrossThread: 'bubble',
       timelineRoomMessage: 'line',
       timelineMidTurnProse: 'expose',
       timelineSettledErrors: 'badge',
+      timelineExpandActiveSteps: false,
     });
+
+    expect(settingsTransferPreferencesSchema.safeParse({
+      settings: { timelineExpandActiveSteps: true },
+    }).success).toBe(true);
+    expect(settingsTransferPreferencesSchema.safeParse({
+      settings: { timelineExpandActiveSteps: 'yes' },
+    }).success).toBe(false);
   });
 
   it('uses space authority for portable settings without changing device preferences or trusting stale cache writes', () => {
@@ -1625,7 +1637,7 @@ describe('settings nav groups (IA purpose)', () => {
 
   it('gives a page an intro only when it says more than a card title on that page', () => {
     const t = (key: I18nKey): string => translate('en', key);
-    const words = (text: string) => text.toLowerCase().replace(/[^a-z0-9 ]/g, ' ').split(/\s+/).filter((word) => word.length > 2);
+    const words = (text: string) => text.toLowerCase().replaceAll(/[^a-z0-9 ]/g, ' ').split(/\s+/).filter((word) => word.length > 2);
     for (const section of SETTINGS_SECTIONS) {
       const key = SETTINGS_SECTION_META[section.id]?.purposeKey;
       if (key === undefined) continue;
@@ -1884,6 +1896,7 @@ describe('settings search breadcrumbs and synonyms', () => {
     ['timeline', 'st-card-timeline'],
     ['cross-thread', 'st-card-timeline'],
     ['mid-turn prose', 'st-card-timeline'],
+    ['expand active steps', 'st-card-timeline'],
     ['Profiles', 'st-card-main-agents'],
     ['子 Agent', 'st-card-subagents'],
   ])('matches the legacy/synonym term %s in English', (term, cardId) => {
@@ -1900,6 +1913,7 @@ describe('settings search breadcrumbs and synonyms', () => {
     ['时间线', 'st-card-timeline'],
     ['跨线程', 'st-card-timeline'],
     ['过渡话术', 'st-card-timeline'],
+    ['展开进行中步骤', 'st-card-timeline'],
   ])('matches the legacy/synonym term %s in Chinese', (term, cardId) => {
     const index = buildSettingsSearchIndex({}, tZh);
     expect(searchSettings(index, term).some((hit) => hit.cardId === cardId)).toBe(true);

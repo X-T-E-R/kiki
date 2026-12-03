@@ -10764,27 +10764,55 @@ describe('folding the live turn and what the agent looked at (FOLDING.md)', () =
   });
   const user = { ...userBlock({ id: 'u1', text: 'go' }), turnId: 't1' } as Block;
 
-  it('keeps the live round unfolded while running and after settling, then folds it once the next turn starts', async () => {
+  it('folds the live turn’s settled work behind one line by default and folds all steps on settle', async () => {
     const { root, container } = makeRoot();
     await renderSettled(root, virtualTranscript(transcriptState([user, step('s1'), step('s2'), step('s3')], { busy: true })));
-    // Mid-turn: no musical-chairs folding.
-    expect(container.querySelector('[data-history-fold]')).toBeNull();
-    expect(container.querySelector('[data-block-id="s1"]')).not.toBeNull();
-    expect(container.querySelector('[data-block-id="s2"]')).not.toBeNull();
-    expect(container.querySelector('[data-block-id="s3"]')).not.toBeNull();
-
-    // Settled: stays open without snap-collapsing.
-    await renderSettled(root, virtualTranscript(transcriptState([user, step('s1'), step('s2'), step('s3'), assistantBlock('a1', 'Done', { turnId: 't1' })], { busy: false })));
-    expect(container.querySelector('[data-history-fold]')).toBeNull();
-    expect(container.querySelector('[data-block-id="s1"]')).not.toBeNull();
-
-    // Next turn starts: prior completed round folds cleanly.
-    const nextUser = { ...userBlock({ id: 'u2', text: 'next' }), turnId: 't2' } as Block;
-    await renderSettled(root, virtualTranscript(transcriptState([user, step('s1'), step('s2'), step('s3'), assistantBlock('a1', 'Done', { turnId: 't1' }), nextUser, step('s4', 't2')], { busy: true })));
-    const fold = container.querySelector('[data-history-fold]');
-    expect(fold?.textContent).toContain('3 steps');
+    const liveFold = container.querySelector('[data-history-fold]');
+    expect(liveFold?.textContent).toContain('2 steps');
     expect(container.querySelector('[data-block-id="s1"]')).toBeNull();
-    expect(container.querySelector('[data-block-id="s4"]')).not.toBeNull();
+    expect(container.querySelector('[data-block-id="s3"]')?.closest('[data-history-fold]')).toBeNull();
+
+    // Settled: all 3 steps fold immediately while timelineExpandActiveSteps is off.
+    await renderSettled(root, virtualTranscript(transcriptState([user, step('s1'), step('s2'), step('s3'), assistantBlock('a1', 'Done', { turnId: 't1' })], { busy: false })));
+    const settledFold = container.querySelector('[data-history-fold]');
+    expect(settledFold?.textContent).toContain('3 steps');
+    expect(container.querySelector('[data-block-id="s3"]')).toBeNull();
+  });
+
+  it('keeps the live round unfolded when timelineExpandActiveSteps is enabled, folds on next turn, and folds immediately when toggled off live', async () => {
+    writeSettings({ timelineExpandActiveSteps: true });
+    try {
+      const { root, container } = makeRoot();
+      await renderSettled(root, virtualTranscript(transcriptState([user, step('s1'), step('s2'), step('s3')], { busy: true })));
+      // Mid-turn: no musical-chairs folding.
+      expect(container.querySelector('[data-history-fold]')).toBeNull();
+      expect(container.querySelector('[data-block-id="s1"]')).not.toBeNull();
+      expect(container.querySelector('[data-block-id="s2"]')).not.toBeNull();
+      expect(container.querySelector('[data-block-id="s3"]')).not.toBeNull();
+
+      // Settled: stays open without snap-collapsing.
+      await renderSettled(root, virtualTranscript(transcriptState([user, step('s1'), step('s2'), step('s3'), assistantBlock('a1', 'Done', { turnId: 't1' })], { busy: false })));
+      expect(container.querySelector('[data-history-fold]')).toBeNull();
+      expect(container.querySelector('[data-block-id="s1"]')).not.toBeNull();
+
+      // Toggling the setting OFF live immediately folds the just-settled round without remounting.
+      await act(async () => { writeSettings({ timelineExpandActiveSteps: false }); });
+      expect(container.querySelector('[data-history-fold]')?.textContent).toContain('3 steps');
+      expect(container.querySelector('[data-block-id="s1"]')).toBeNull();
+
+      // Next turn starts with toggle ON: prior completed round stays folded, new active turn stays open.
+      await act(async () => { writeSettings({ timelineExpandActiveSteps: true }); });
+      const nextUser = { ...userBlock({ id: 'u2', text: 'next' }), turnId: 't2' } as Block;
+      await renderSettled(root, virtualTranscript(transcriptState([user, step('s1'), step('s2'), step('s3'), assistantBlock('a1', 'Done', { turnId: 't1' }), nextUser, step('s4', 't2'), step('s5', 't2'), step('s6', 't2')], { busy: true })));
+      const folds = container.querySelectorAll('[data-history-fold]');
+      expect(folds).toHaveLength(1);
+      expect(folds[0]?.textContent).toContain('3 steps');
+      expect(container.querySelector('[data-block-id="s1"]')).toBeNull();
+      expect(container.querySelector('[data-block-id="s4"]')).not.toBeNull();
+      expect(container.querySelector('[data-block-id="s6"]')).not.toBeNull();
+    } finally {
+      writeSettings({ timelineExpandActiveSteps: false });
+    }
   });
 
   it('reports a fold holding a failure in the summary text without painting a trailing failed outcome glyph', async () => {
@@ -10829,8 +10857,8 @@ describe('folding the live turn and what the agent looked at (FOLDING.md)', () =
     const settled = container.querySelector('[data-media-run]');
     expect(settled?.hasAttribute('data-media-run-latest')).toBe(false);
     expect(settled?.querySelector('img')?.className).toContain('h-9');
-    // Armed live round stays unfolded while running.
-    expect(container.querySelectorAll('[data-history-fold]')).toHaveLength(0);
+    // Default (timelineExpandActiveSteps = false): earlier completed stretch folds while latest stays out.
+    expect(container.querySelectorAll('[data-history-fold]')).toHaveLength(1);
   });
 
   it('shows an image the result reports as its own attachment, and only once beside its content part', async () => {

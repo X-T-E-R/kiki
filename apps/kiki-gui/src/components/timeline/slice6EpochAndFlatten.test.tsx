@@ -16,6 +16,7 @@ import {
   type ToolBlock,
   type UserBlock,
 } from '@kiki/session-core/session';
+import { writeSettings } from '@kiki/session-core/settings';
 
 import { I18nProvider } from '../../i18n';
 import { locateInTimeline, resetTimelineLocatorsForTests } from '../../lib/timelineLocate';
@@ -229,6 +230,7 @@ async function mountTranscript(
 
 beforeEach(() => {
   localStorage.setItem('kiki.locale', 'en');
+  writeSettings({ timelineExpandActiveSteps: false });
   resetTimelineLocatorsForTests();
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 });
@@ -246,6 +248,7 @@ afterEach(async () => {
   metricsInstalled = false;
   document.body.innerHTML = '';
   localStorage.clear();
+  writeSettings({ timelineExpandActiveSteps: false });
   resetTimelineLocatorsForTests();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -409,7 +412,7 @@ describe('Slice 6 Part C: flattenExpandedFolds & locateIndexFor', () => {
 });
 
 describe('Slice 6 mounted Transcript behavior (Parts A, B, C, D)', () => {
-  it('cold-opens idle history calmly folded, while live -> settled keeps round open and next turn folds mechanical work while preserving milestones', async () => {
+  it('folds completed steps immediately by default (timelineExpandActiveSteps = false), while toggling it ON keeps the active & just-settled round open and toggling OFF folds live without remounting', async () => {
     const turn1Blocks: Block[] = [
       userBlock('u1', 'Turn 1 request', 't1'),
       toolBlock('e1', 'Edit', 't1', { path: 'a.ts' }),
@@ -446,7 +449,8 @@ describe('Slice 6 mounted Transcript behavior (Parts A, B, C, D)', () => {
       { agentId: 'agent-2', parentAgentId: 'main', status: 'completed' },
     ]);
 
-    // 1. Cold-open idle session: mechanical steps fold, business milestones stay inline.
+    // 1. Default OFF (timelineExpandActiveSteps = false):
+    //    Cold-open idle session folds mechanical steps while milestones stay inline.
     const coldView = await mountTranscript(
       <Transcript {...TRANSCRIPT_CALLBACKS} state={makeState(turn1Blocks, { sessionId: 'cold-sess', busy: false })} forest={forest} />,
       { viewportHeight: 3000 },
@@ -463,11 +467,48 @@ describe('Slice 6 mounted Transcript behavior (Parts A, B, C, D)', () => {
     expect(coldView.container.querySelector('[data-block-id="cron-list"]')).toBeNull();
     expect(coldView.container.querySelector('[data-block-id="goal-get"]')).toBeNull();
 
-    // 2. Live -> settled -> next-turn epoch transition.
+    //    Live turn while OFF: completed earlier steps fold cleanly (keepOpenTurnId inactive), newest step stays out.
+    const defaultLiveView = await mountTranscript(
+      <Transcript
+        {...TRANSCRIPT_CALLBACKS}
+        state={makeState(turn1Blocks.slice(0, 4), { sessionId: 'default-live-sess', busy: true, abortableTurnId: 1 })}
+        forest={forest}
+      />,
+      { viewportHeight: 3000 },
+    );
+    expect(defaultLiveView.container.querySelectorAll('[data-history-fold]').length).toBeGreaterThan(0);
+    expect(defaultLiveView.container.querySelector('[data-block-id="e1"]')).toBeNull();
+    expect(defaultLiveView.container.querySelector('[data-block-id="mem-read"]')).not.toBeNull();
+
+    //    Settling while OFF: all mechanical steps fold immediately.
+    await act(async () => {
+      defaultLiveView.root.render(
+        <MemoryRouter>
+          <I18nProvider>
+            <Transcript
+              {...TRANSCRIPT_CALLBACKS}
+              state={makeState(turn1Blocks, { sessionId: 'default-live-sess', busy: false })}
+              forest={forest}
+            />
+          </I18nProvider>
+        </MemoryRouter>,
+      );
+      await Promise.resolve();
+    });
+    expect(defaultLiveView.container.querySelectorAll('[data-history-fold]').length).toBeGreaterThan(0);
+    expect(defaultLiveView.container.querySelector('[data-block-id="e1"]')).toBeNull();
+    expect(defaultLiveView.container.querySelector('[data-block-id="mem-read"]')).toBeNull();
+
+    // 2. Toggle ON (timelineExpandActiveSteps = true):
+    //    Live -> settled -> next-turn epoch transition, plus live toggle OFF without remounting.
+    await act(async () => {
+      writeSettings({ timelineExpandActiveSteps: true });
+      await Promise.resolve();
+    });
     const liveView = await mountTranscript(
       <Transcript
         {...TRANSCRIPT_CALLBACKS}
-        state={makeState(turn1Blocks.slice(0, 3), { sessionId: 'live-sess', busy: true, abortableTurnId: 1 })}
+        state={makeState(turn1Blocks.slice(0, 4), { sessionId: 'live-sess', busy: true, abortableTurnId: 1 })}
         forest={forest}
       />,
       { viewportHeight: 3000 },
@@ -475,7 +516,7 @@ describe('Slice 6 mounted Transcript behavior (Parts A, B, C, D)', () => {
     expect(liveView.container.querySelector('[data-history-fold]')).toBeNull();
     expect(liveView.container.querySelector('[data-block-id="e1"]')).not.toBeNull();
 
-    // Settle turn 1: stays completely open (zero collapse).
+    // Settle turn 1 while ON: stays completely open (zero collapse).
     await act(async () => {
       liveView.root.render(
         <MemoryRouter>
@@ -493,11 +534,13 @@ describe('Slice 6 mounted Transcript behavior (Parts A, B, C, D)', () => {
     expect(liveView.container.querySelector('[data-history-fold]')).toBeNull();
     expect(liveView.container.querySelector('[data-block-id="e1"]')).not.toBeNull();
 
-    // Start turn 2: turn 1 mechanical steps fold, milestones remain inline, turn 2 stays open.
+    // Start turn 2 while ON: turn 1 mechanical steps fold, milestones remain inline, turn 2 stays open.
     const turn2Blocks: Block[] = [
       ...turn1Blocks,
       userBlock('u2', 'Turn 2 follow-up', 't2'),
       toolBlock('e3', 'Edit', 't2', { path: 'c.ts' }),
+      toolBlock('e4', 'Edit', 't2', { path: 'd.ts' }),
+      toolBlock('e5', 'Edit', 't2', { path: 'e.ts' }),
     ];
     await act(async () => {
       liveView.root.render(
@@ -521,9 +564,27 @@ describe('Slice 6 mounted Transcript behavior (Parts A, B, C, D)', () => {
     expect(liveView.container.querySelectorAll('[data-history-fold]').length).toBeGreaterThan(0);
     expect(liveView.container.querySelector('[data-block-id="e1"]')).toBeNull();
     expect(liveView.container.querySelector('[data-block-id="e3"]')).not.toBeNull();
+    expect(liveView.container.querySelector('[data-block-id="e4"]')).not.toBeNull();
     expect(liveView.container.querySelector('[data-block-id="mem-write"]')).not.toBeNull();
     expect(liveView.container.querySelector('[data-subagent-group="2"]')).not.toBeNull();
     expect(liveView.container.querySelector('[data-block-id="app-1"]')).not.toBeNull();
+
+    // Toggling the setting OFF live immediately folds turn 2's completed steps without remounting.
+    await act(async () => {
+      writeSettings({ timelineExpandActiveSteps: false });
+      await Promise.resolve();
+    });
+    expect(liveView.container.querySelector('[data-block-id="e3"]')).toBeNull();
+    expect(liveView.container.querySelector('[data-block-id="e4"]')).toBeNull();
+    expect(liveView.container.querySelector('[data-block-id="e5"]')).not.toBeNull();
+
+    // Toggling back ON during a live turn re-arms cleanly on turn 2.
+    await act(async () => {
+      writeSettings({ timelineExpandActiveSteps: true });
+      await Promise.resolve();
+    });
+    expect(liveView.container.querySelector('[data-block-id="e3"]')).not.toBeNull();
+    expect(liveView.container.querySelector('[data-block-id="e4"]')).not.toBeNull();
   });
 
   it('virtualizes a 120-step expanded fold directly in the outer virtualizer with zero inner scrollbox and locates member #95', async () => {
@@ -563,6 +624,7 @@ describe('Slice 6 mounted Transcript behavior (Parts A, B, C, D)', () => {
   });
 
   it('folds pre-steer work as borderless "Worked before steer" / "插话前已处理" even during an active open turn', async () => {
+    writeSettings({ timelineExpandActiveSteps: true });
     const blocks: Block[] = [
       userBlock('u1', 'Investigate bug', 't1'),
       toolBlock('pre-1', 'Edit', 't1', { path: 'a.ts' }),

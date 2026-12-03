@@ -30,6 +30,7 @@ export const settingsTransferPreferencesSchema = /* @__PURE__ */ z.object({
     timelineRoomMessage: z.enum(['line', 'fold']).optional(),
     timelineMidTurnProse: z.enum(['expose', 'fold']).optional(),
     timelineSettledErrors: z.enum(['badge', 'quiet']).optional(),
+    timelineExpandActiveSteps: z.boolean().optional(),
     worktreeSkipConfirm: z.boolean().optional(),
     railOpenByDefault: z.boolean().optional(),
     motion: z.enum(['system', 'reduce', 'full']).optional(),

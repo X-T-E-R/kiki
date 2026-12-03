@@ -2086,6 +2086,8 @@ export const stCoreZh = {
   'st.timeline.crossThread.fold': '折入已处理',
   'st.timeline.crossThread.line': '安静单行',
   'st.timeline.crossThreadHint': '跨线程与智能体来往消息的展示方式。',
+  'st.timeline.expandActiveSteps': '默认展开进行中的步骤',
+  'st.timeline.expandActiveStepsHint': '开启后，当前轮次执行中及刚结束的步骤保持展开，直到下一轮开始再折叠；关闭时已完成的步骤立即折叠。',
   'st.timeline.midTurnProse': '轮中过渡话术',
   'st.timeline.midTurnProse.expose': '单独露出',
   'st.timeline.midTurnProse.fold': '折入已处理',

@@ -3688,6 +3688,7 @@ const TranscriptBody = memo(function TranscriptBody({
     timelineRoomMessage,
     timelineMidTurnProse,
     timelineSettledErrors,
+    timelineExpandActiveSteps,
   } = desktopSettings;
   const quietSettledErrors = timelineSettledErrors === 'quiet';
   const crossThreadBubble = timelineCrossThread === 'bubble';
@@ -3829,6 +3830,7 @@ const TranscriptBody = memo(function TranscriptBody({
     timelineCrossThread,
     timelineRoomMessage,
     timelineMidTurnProse,
+    timelineExpandActiveSteps,
     forest,
     phoneMode,
     placementInTray: placement.inTray,

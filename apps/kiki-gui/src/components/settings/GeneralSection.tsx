@@ -4,6 +4,7 @@ import { clearStoredDrafts } from '@kiki/session-core/composer';
 import type { Locale } from '@kiki/session-core/i18n';
 import {
   DEFAULT_TIMELINE_CROSS_THREAD,
+  DEFAULT_TIMELINE_EXPAND_ACTIVE_STEPS,
   DEFAULT_TIMELINE_MID_TURN_PROSE,
   DEFAULT_TIMELINE_ROOM_MESSAGE,
   DEFAULT_TIMELINE_SETTLED_ERRORS,
@@ -127,6 +128,7 @@ export function GeneralSection() {
     settings.timelineRoomMessage !== DEFAULT_TIMELINE_ROOM_MESSAGE ||
     settings.timelineMidTurnProse !== DEFAULT_TIMELINE_MID_TURN_PROSE ||
     settings.timelineSettledErrors !== DEFAULT_TIMELINE_SETTLED_ERRORS ||
+    settings.timelineExpandActiveSteps !== DEFAULT_TIMELINE_EXPAND_ACTIVE_STEPS ||
     settings.foldSteps !== false;
 
   const resetTimelineDefaults = () => {
@@ -135,6 +137,7 @@ export function GeneralSection() {
       timelineRoomMessage: DEFAULT_TIMELINE_ROOM_MESSAGE,
       timelineMidTurnProse: DEFAULT_TIMELINE_MID_TURN_PROSE,
       timelineSettledErrors: DEFAULT_TIMELINE_SETTLED_ERRORS,
+      timelineExpandActiveSteps: DEFAULT_TIMELINE_EXPAND_ACTIVE_STEPS,
       foldSteps: false,
     });
   };
@@ -285,6 +288,19 @@ export function GeneralSection() {
               ]}
             />
           </SettingField>
+          <div data-setting-timeline-expand-active-steps>
+            <SettingField
+              label={t('st.timeline.expandActiveSteps')}
+              help={t('st.timeline.expandActiveStepsHint')}
+            >
+              <Toggle
+                layout="bare"
+                label={t('st.timeline.expandActiveSteps')}
+                checked={settings.timelineExpandActiveSteps}
+                onChange={(checked) => { writeSettings({ timelineExpandActiveSteps: checked }); }}
+              />
+            </SettingField>
+          </div>
           <div className="space-y-1">
             <SettingField label={t('st.transcript.foldSteps')} help={t('st.transcript.foldStepsHint')}>
               <Toggle

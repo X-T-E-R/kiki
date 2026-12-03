@@ -12,7 +12,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { I18nProvider } from '../../i18n';
-import { readLayoutPreferences, writeLayoutPreferences } from '@kiki/session-core/settings';
+import { readLayoutPreferences, readSettings, writeLayoutPreferences, writeSettings } from '@kiki/session-core/settings';
 import type { KikiConfigResponse } from '../../lib/client';
 import { clearToasts, getToasts } from '../../lib/toasts';
 import { GeneralSection } from './GeneralSection';
@@ -755,14 +755,33 @@ describe('PlanSettings plan gate defaults', () => {
     });
   });
 
-  it('renders the Timeline display card with all 5 controls and restores defaults on click', async () => {
+  it('renders the Timeline display card with all 6 controls and restores defaults on click', async () => {
     localStorage.clear();
+    writeSettings({
+      timelineCrossThread: 'bubble',
+      timelineRoomMessage: 'line',
+      timelineMidTurnProse: 'expose',
+      timelineSettledErrors: 'badge',
+      timelineExpandActiveSteps: false,
+      foldSteps: false,
+    });
     const container = await renderSection('general', '/settings/general');
     const card = container.querySelector('#st-card-timeline');
     expect(card).not.toBeNull();
     expect(container.querySelector('#st-card-ui-behavior')?.textContent).not.toContain('Fold consecutive reads');
     expect(card?.textContent).toContain('Fold consecutive reads');
+    expect(card?.textContent).toContain('Keep active turn steps expanded');
     expect(card?.querySelector('[data-timeline-restore-defaults]')).toBeNull();
+
+    const expandActiveSwitch = card!.querySelector<HTMLElement>('[data-setting-timeline-expand-active-steps] [role="switch"]')!;
+    expect(expandActiveSwitch).not.toBeNull();
+    expect(expandActiveSwitch.getAttribute('aria-checked')).toBe('false');
+    expect(readSettings().timelineExpandActiveSteps).toBe(false);
+
+    await click(expandActiveSwitch);
+    expect(expandActiveSwitch.getAttribute('aria-checked')).toBe('true');
+    expect(readSettings().timelineExpandActiveSteps).toBe(true);
+    expect(card!.querySelector('[data-timeline-restore-defaults]')).not.toBeNull();
 
     await click(card!.querySelector('[data-timeline-cross-thread-choice="line"]')!);
     await click(card!.querySelector('[data-timeline-room-message-choice="fold"]')!);
@@ -782,6 +801,8 @@ describe('PlanSettings plan gate defaults', () => {
     expect(card!.querySelector('[data-timeline-room-message-choice="line"]')?.getAttribute('aria-pressed')).toBe('true');
     expect(card!.querySelector('[data-timeline-mid-turn-prose-choice="expose"]')?.getAttribute('aria-pressed')).toBe('true');
     expect(card!.querySelector('[data-timeline-settled-errors-choice="badge"]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(expandActiveSwitch.getAttribute('aria-checked')).toBe('false');
+    expect(readSettings().timelineExpandActiveSteps).toBe(false);
     expect(card!.querySelector('[data-timeline-restore-defaults]')).toBeNull();
   });
 });
