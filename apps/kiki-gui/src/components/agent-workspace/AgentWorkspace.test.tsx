@@ -3485,6 +3485,62 @@ it('uses profile thinking default on main while subagent uses catalog default', 
   });
 });
 
+it('falls back to the nearest lower effort when the target declares no usable default', async () => {
+  const emptySwitches = {
+    switches: [] as readonly QueuedModelSwitch[],
+    active: undefined,
+    setting: undefined,
+    dependency: undefined,
+    loading: false,
+    error: undefined,
+    refresh: vi.fn(),
+  };
+  const dummyClient: ModelSwitchFlowClient = {
+    switchAgentModel: vi.fn(),
+    updateAgentModelSwitch: vi.fn(),
+    cancelAgentModelSwitch: vi.fn(),
+    recoverAgentModelSwitch: vi.fn(),
+    getConfig: vi.fn().mockResolvedValue({}),
+    patchConfig: vi.fn().mockResolvedValue({}),
+  };
+  const catalog: readonly ModelSwitchCatalogItem[] = [
+    { id: 'fixture/old', provider_id: 'fixture', remote_id: 'old', support_efforts: ['low', 'high'] },
+    { id: 'fixture/no-default', provider_id: 'fixture', remote_id: 'no-default', support_efforts: ['low', 'medium', 'xhigh'] },
+    { id: 'fixture/declared', provider_id: 'fixture', remote_id: 'declared', support_efforts: ['low', 'medium', 'xhigh'], default_effort: 'xhigh' },
+    { id: 'fixture/stale-default', provider_id: 'fixture', remote_id: 'stale-default', support_efforts: ['low', 'medium', 'xhigh'], default_effort: 'ultra' },
+  ];
+  let flow!: UseModelSwitchFlowResult;
+  function Probe() {
+    flow = useModelSwitchFlow({
+      client: dummyClient,
+      sessionId: 'session',
+      agentId: 'main',
+      catalogItems: catalog,
+      currentModel: 'fixture/old',
+      carriedThinking: 'high',
+      switches: emptySwitches,
+      rawConfigModelSwitch: { default_mode: 'direct', confirm: true, rules: [] },
+      profileDefaultEffort: (toModel) => (toModel === 'fixture/stale-default' ? 'max' : undefined),
+    });
+    return null;
+  }
+
+  await act(async () => root.render(
+    <QueryClientProvider client={queries}>
+      <I18nProvider>
+        <Probe />
+      </I18nProvider>
+    </QueryClientProvider>,
+  ));
+  await settle();
+  await act(async () => { await flow.open('fixture/no-default'); });
+  expect(flow.dialogEffort).toMatchObject({ effort: 'medium', adjustedFrom: 'high' });
+  await act(async () => { await flow.open('fixture/declared'); });
+  expect(flow.dialogEffort).toMatchObject({ effort: 'xhigh', adjustedFrom: 'high' });
+  await act(async () => { await flow.open('fixture/stale-default'); });
+  expect(flow.dialogEffort).toMatchObject({ effort: 'medium', adjustedFrom: 'high' });
+});
+
 it('inherits model and yolo permission on a branch bound to constrained profile:agent without blocking send, and aligns the branch merge bar in ConversationDockColumn', async () => {
   localStorage.setItem('kiki.locale', 'zh');
   harness.listModels.mockResolvedValue({
