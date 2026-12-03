@@ -69,6 +69,7 @@ import {
   retryTrayCreation,
 } from '#/main/trayService';
 import {
+  applyWindowMenuBarPolicy,
   isAllowedRendererNavigation,
   isAllowedRendererPermission,
   isAllowedSubframeNavigation,
@@ -76,6 +77,7 @@ import {
   mergeProxyBypassList,
   resolveWindowBackgroundColor,
   shouldBlockRendererAccelerator,
+  shouldDisableWindowMenuBar,
   tryValidateExternalForNavigation,
   WindowService,
   type ManagedWindowLike,
@@ -525,7 +527,7 @@ if (!singleInstanceLock) {
         minHeight: 640,
         show: false,
         backgroundColor: resolveWindowBackgroundColor(nativeTheme.shouldUseDarkColors),
-        autoHideMenuBar: true,
+        autoHideMenuBar: false,
         title: APP_NAME,
         webPreferences: {
           preload: PRELOAD_PATH,
@@ -535,6 +537,7 @@ if (!singleInstanceLock) {
           webSecurity: true,
         },
       });
+      applyWindowMenuBarPolicy(win, process.platform);
       if (bounds.isMaximized) win.maximize();
       if (bounds.isFullScreen) win.setFullScreen(true);
       preHtmlFullScreenStates.set(win, bounds);
@@ -599,6 +602,19 @@ if (!singleInstanceLock) {
       win.webContents.on('before-input-event', (event, input) => {
         if (shouldBlockRendererAccelerator(input)) {
           event.preventDefault();
+          return;
+        }
+        if (
+          shouldDisableWindowMenuBar(process.platform) &&
+          input.type === 'keyDown' &&
+          !input.control &&
+          !input.meta &&
+          !input.alt &&
+          !input.shift &&
+          input.key === 'F11'
+        ) {
+          event.preventDefault();
+          win.setFullScreen(!win.isFullScreen());
         }
       });
       const handleMainFrameNavigation = (
@@ -1203,6 +1219,9 @@ if (!singleInstanceLock) {
       createKikiAppProtocolHandler(resolveWebRootDir(), (fileUrl, init) => net.fetch(fileUrl, init)),
     );
     hardenSession();
+    if (shouldDisableWindowMenuBar(process.platform)) {
+      Menu.setApplicationMenu(null);
+    }
     windows.applyInitialWindowlessPolicy();
 
     const showWindowPromise =

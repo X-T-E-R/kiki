@@ -9,8 +9,10 @@ import {
   retryTrayCreation,
 } from '#/main/trayService';
 import {
+  applyWindowMenuBarPolicy,
   isAllowedRendererNavigation,
   shouldBlockRendererAccelerator,
+  shouldDisableWindowMenuBar,
   WindowService,
   type ManagedWindowLike,
 } from '#/main/windowService';
@@ -466,6 +468,32 @@ describe('WindowService and TrayService', () => {
         shift: false,
       }),
     ).toBe(false);
+  });
+
+  it('disables and removes the native menu bar on Windows/Linux while keeping macOS menu bar intact', () => {
+    expect(shouldDisableWindowMenuBar('win32')).toBe(true);
+    expect(shouldDisableWindowMenuBar('linux')).toBe(true);
+    expect(shouldDisableWindowMenuBar('darwin')).toBe(false);
+
+    const calls: string[] = [];
+    const fakeMenuWindow = {
+      setMenuBarVisibility: (visible: boolean) => {
+        calls.push(`visibility:${visible}`);
+      },
+      removeMenu: () => {
+        calls.push('removeMenu');
+      },
+    };
+
+    expect(applyWindowMenuBarPolicy(fakeMenuWindow, 'darwin')).toBe(false);
+    expect(calls).toEqual([]);
+
+    expect(applyWindowMenuBarPolicy(fakeMenuWindow, 'win32')).toBe(true);
+    expect(calls).toEqual(['visibility:false', 'removeMenu']);
+
+    calls.length = 0;
+    expect(applyWindowMenuBarPolicy(fakeMenuWindow, 'linux')).toBe(true);
+    expect(calls).toEqual(['visibility:false', 'removeMenu']);
   });
 
   it('builds localized zh/en tray menus including local spaces and autostart toggle', () => {

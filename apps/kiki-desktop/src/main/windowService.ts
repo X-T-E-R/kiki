@@ -176,6 +176,23 @@ export function isAllowedRendererPermission(
   return false;
 }
 
+export function shouldDisableWindowMenuBar(platform: NodeJS.Platform = process.platform): boolean {
+  return platform !== 'darwin';
+}
+
+export function applyWindowMenuBarPolicy(
+  win: {
+    setMenuBarVisibility(visible: boolean): void;
+    removeMenu(): void;
+  },
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (!shouldDisableWindowMenuBar(platform)) return false;
+  win.setMenuBarVisibility(false);
+  win.removeMenu();
+  return true;
+}
+
 export function shouldBlockRendererAccelerator(input: {
   readonly type: string;
   readonly key: string;
