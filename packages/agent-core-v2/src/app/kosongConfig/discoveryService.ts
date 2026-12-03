@@ -4,6 +4,7 @@ import { decisionProtocolForProviderType, type ProbeProviderRequest, type ProbeP
 import {
   probeProviderModels,
   refreshProviderModels,
+  type DiscoveredModel as OAuthDiscoveredModel,
   type ManagedKimiConfigShape,
   type ManagedKimiOAuthRef,
   type RefreshProviderHost,
@@ -36,6 +37,7 @@ import {
 import {
   IProviderDiscoveryService,
   ModelCatalogChanged,
+  type DiscoveredModel,
   type DiscoveredProviderModels,
   type ListDiscoveredModelsResponse,
   type RefreshProviderModelsOptions,
@@ -101,7 +103,9 @@ export class ProviderDiscoveryService implements IProviderDiscoveryService {
   async probeProviderModels(draft: ProbeProviderRequest): Promise<ProbeProviderResponse> {
     if (decisionProtocolForProviderType(draft.type) !== undefined) throw new Error2('config.invalid', 'Decision connections use the synthetic decision probe, not chat model discovery');
     await this.config.reload();
-    return probeProviderModels({ type: draft.type, baseUrl: draft.base_url, apiKey: draft.api_key });
+    const result = await probeProviderModels({ type: draft.type, baseUrl: draft.base_url, apiKey: draft.api_key });
+    if (!result.ok) return result;
+    return { ok: true, models: result.models, details: result.details.map(toDiscoveredModel) };
   }
 
   private customRegistrySource(provider: ProviderConfig): { readonly url: string; readonly apiKey: string } | undefined {
@@ -190,13 +194,7 @@ export class ProviderDiscoveryService implements IProviderDiscoveryService {
           provider_id: group.providerId,
           fetched_at: group.fetchedAt,
           attempted_at: attemptedAt,
-          models: group.models.map((model) => ({
-            remote_id: model.remoteId,
-            display_name: model.displayName,
-            max_context_size: model.maxContextSize,
-            capabilities: model.capabilities === undefined ? undefined : [...model.capabilities],
-            support_efforts: model.supportEfforts === undefined ? undefined : [...model.supportEfforts],
-          })),
+          models: group.models.map(toDiscoveredModel),
         },
       });
     }
@@ -388,6 +386,18 @@ export class ProviderDiscoveryService implements IProviderDiscoveryService {
     }
     return tokenProvider.getAccessToken();
   }
+}
+
+function toDiscoveredModel(model: OAuthDiscoveredModel): DiscoveredModel {
+  return {
+    remote_id: model.remoteId,
+    display_name: model.displayName,
+    max_context_size: model.maxContextSize,
+    max_output_size: model.maxOutputSize,
+    default_effort: model.defaultEffort,
+    capabilities: model.capabilities === undefined ? undefined : [...model.capabilities],
+    support_efforts: model.supportEfforts === undefined ? undefined : [...model.supportEfforts],
+  };
 }
 
 function connectionFingerprint(provider: ManagedKimiConfigShape['providers'][string] | undefined): string {

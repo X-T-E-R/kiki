@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   refreshProviderModels,
+  probeProviderModels,
   resolveConfiguredProviderApiKey,
   type ManagedKimiConfigShape,
   type RefreshProviderHost,
@@ -83,6 +84,48 @@ describe('configured provider API key resolution', () => {
     expect(reads).toEqual(['EXAMPLE_PROVIDER_KEY']);
     expect(resolveConfiguredProviderApiKey({ apiKeyEnv: 'EXAMPLE_PROVIDER_KEY', env: { EXAMPLE_PROVIDER_KEY: '' } }, { apiKey: 'legacy-fixture' }, runtimeEnv)).toEqual({ apiKey: undefined, envName: 'EXAMPLE_PROVIDER_KEY' });
     expect(reads).toEqual(['EXAMPLE_PROVIDER_KEY']);
+  });
+});
+
+describe('generic provider model metadata', () => {
+  const row = { id: 'example-model', display_name: 'Example Model', context_window: 262144, max_output_tokens: 32768 };
+  const cases = [
+    { data: [row] },
+    { models: [{ name: 'models/example-model', displayName: 'Example Model', inputTokenLimit: 262144, outputTokenLimit: 32768 }] },
+    [{ id: 'example-model', displayName: 'Example Model', contextWindow: 262144, maxTokens: 32768 }],
+    { data: [{ id: 'example-model', display_name: 'Example Model', context_length: 262144, max_tokens: 32768 }] },
+  ];
+
+  it.each(cases)('preserves metadata through probe and refresh for %j', async (payload) => {
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(payload)));
+    const expected = { remoteId: 'example-model', displayName: 'Example Model', maxContextSize: 262144, maxOutputSize: 32768 };
+    expect(await probeProviderModels({ type: 'openai', baseUrl: 'https://example.test/v1', apiKey: 'YOUR_API_KEY' })).toEqual({
+      ok: true, models: ['example-model'], details: [expected],
+    });
+    const fixture = createHost({ providers: { gateway: { type: 'openai', baseUrl: 'https://example.test/v1', apiKey: 'YOUR_API_KEY' } } });
+    const result = await refreshProviderModels(fixture.host, { providerId: 'gateway' });
+    expect(result.failed).toEqual([]);
+    expect(result.discovered?.[0]?.models).toEqual([expected]);
+    expect(fixture.setConfig).not.toHaveBeenCalled();
+  });
+
+  it('keeps id-only rows, deduplicates ids, and ignores invalid limits', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ data: [
+      { id: 'example-model', context_window: 0, context_length: 12.5, max_output_tokens: -1, max_tokens: '8192' },
+      'example-model', 'another-model', null, {}, { id: ' ' },
+    ] })));
+    expect(await probeProviderModels({ type: 'openai', baseUrl: 'https://example.test', apiKey: 'YOUR_API_KEY' })).toEqual({
+      ok: true,
+      models: ['example-model', 'another-model'],
+      details: [{ remoteId: 'example-model' }, { remoteId: 'another-model' }],
+    });
+  });
+
+  it.each([{}, null, { data: [] }, { models: [{}] }])('rejects invalid or empty probe responses %j', async (payload) => {
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(payload)));
+    expect(await probeProviderModels({ type: 'openai', baseUrl: 'https://example.test', apiKey: 'YOUR_API_KEY' })).toEqual({
+      ok: false, error: { kind: 'other', message: 'Provider returned an invalid or empty models list.' },
+    });
   });
 });
 

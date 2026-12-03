@@ -367,6 +367,8 @@ export const discoveredModelSchema = /* @__PURE__ */ z.object({
   remote_id: z.string().min(1),
   display_name: z.string().optional(),
   max_context_size: z.number().int().min(1).optional(),
+  max_output_size: z.number().int().min(1).optional(),
+  default_effort: z.string().min(1).optional(),
   capabilities: z.array(z.string()).optional(),
   support_efforts: z.array(z.string()).optional(),
 });
@@ -709,6 +711,7 @@ const modelDraftSchema = /* @__PURE__ */ z.object({
   capabilities: z.array(z.string()).optional(),
   max_output_size: z.number().int().min(1).optional(),
   support_efforts: z.array(z.string().min(1)).optional(),
+  default_effort: createModelRequestSchema.shape.default_effort,
   adaptive_thinking: z.boolean().optional(),
   images: imagePolicySchema.optional(),
 });

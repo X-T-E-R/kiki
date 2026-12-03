@@ -125,6 +125,8 @@ interface ProviderModelCatalogChoice {
   readonly name?: string;
   /** `0` means the source reports no context size for this model. */
   readonly maxContextSize: number;
+  readonly maxOutputSize?: number;
+  readonly defaultEffort?: string;
   readonly capabilities: readonly string[];
   readonly supportEfforts: readonly string[];
   /**
@@ -147,6 +149,7 @@ function configuredCatalogChoice(model: ModelCatalogItem): ProviderModelCatalogC
     remoteId: model.remote_id,
     name: model.display_name,
     maxContextSize: model.max_context_size,
+    defaultEffort: model.default_effort,
     capabilities: model.capabilities ?? [],
     supportEfforts: model.support_efforts ?? [],
     protocol: model.protocol,
@@ -176,6 +179,8 @@ function discoveredCatalogChoice(model: DiscoveredModel): ProviderModelCatalogCh
     remoteId: model.remote_id,
     name: model.display_name,
     maxContextSize: model.max_context_size ?? 0,
+    maxOutputSize: model.max_output_size,
+    defaultEffort: model.default_effort,
     capabilities: model.capabilities ?? [],
     supportEfforts: model.support_efforts ?? [],
     source: 'discovered',
@@ -187,6 +192,8 @@ function draftCatalogChoice(model: ProviderModelDraft): ProviderModelCatalogChoi
     remoteId: model.remoteId,
     name: model.displayName === '' ? undefined : model.displayName,
     maxContextSize: model.maxContextSize,
+    maxOutputSize: model.maxOutputSize,
+    defaultEffort: model.defaultEffort,
     capabilities: model.capabilities,
     supportEfforts: model.supportEfforts,
     source: 'draft',
@@ -215,6 +222,8 @@ export function mergeModelCatalogChoices(
               name: existing.name ?? choice.name,
               maxContextSize:
                 existing.maxContextSize > 0 ? existing.maxContextSize : choice.maxContextSize,
+              maxOutputSize: existing.maxOutputSize ?? choice.maxOutputSize,
+              defaultEffort: existing.defaultEffort ?? choice.defaultEffort,
               capabilities:
                 existing.capabilities.length > 0 ? existing.capabilities : choice.capabilities,
               supportEfforts:
@@ -633,6 +642,8 @@ function ModelDraftRow({
       remoteId,
       displayName: catalogModel.name ?? '',
       maxContextSize: catalogModel.maxContextSize > 0 ? catalogModel.maxContextSize : model.maxContextSize,
+      maxOutputSize: catalogModel.maxOutputSize,
+      defaultEffort: catalogModel.defaultEffort,
       capabilities: [...catalogModel.capabilities],
       supportEfforts: [...catalogModel.supportEfforts],
     });

@@ -34,6 +34,7 @@ import {
   sanitizeProviderUrl,
 } from './provider-error';
 import { isRecord } from './utils';
+import { parseProviderModels } from './parseProviderModels';
 
 /**
  * Host capabilities the refresh orchestrator needs. Intentionally typed against
@@ -68,6 +69,8 @@ export interface DiscoveredModel {
   readonly remoteId: string;
   readonly displayName?: string;
   readonly maxContextSize?: number;
+  readonly maxOutputSize?: number;
+  readonly defaultEffort?: string;
   readonly capabilities?: readonly string[];
   readonly supportEfforts?: readonly string[];
 }
@@ -183,28 +186,11 @@ function readCustomRegistrySource(provider: ProviderView): CustomRegistrySource 
   return { kind: 'apiJson', url, apiKey };
 }
 
-interface GenericProviderModel {
-  readonly id: string;
-}
-
-function parseGenericProviderModels(payload: unknown, baseUrl: string): GenericProviderModel[] {
-  if (!isRecord(payload) || !Array.isArray(payload['data'])) {
-    throw new Error(`Unexpected models response for ${sanitizeProviderUrl(baseUrl)}.`);
-  }
-  const ids = new Set<string>();
-  for (const item of payload['data']) {
-    if (!isRecord(item)) continue;
-    const id = nonEmptyString(item['id']);
-    if (id !== undefined) ids.add(id);
-  }
-  return [...ids].map((id) => ({ id }));
-}
-
 async function fetchGenericProviderModels(
   providerId: string,
   provider: ProviderView,
   apiKey: string,
-): Promise<GenericProviderModel[]> {
+): Promise<DiscoveredModel[]> {
   const baseUrl = nonEmptyString(provider.baseUrl);
   if (baseUrl === undefined) return [];
   const normalizedBaseUrl = baseUrl.replace(/\/+$/, '');
@@ -232,7 +218,11 @@ async function fetchGenericProviderModels(
     );
     throw new Error(sanitizeProviderError(message, { apiKey, baseUrl: normalizedBaseUrl, headers }));
   }
-  return parseGenericProviderModels(await response.json(), normalizedBaseUrl);
+  try {
+    return parseProviderModels(await response.json());
+  } catch {
+    throw new Error(`Unexpected models response for ${sanitizeProviderUrl(normalizedBaseUrl)}.`);
+  }
 }
 
 function isGenericProviderSource(provider: ProviderView): boolean {
@@ -729,7 +719,7 @@ export async function refreshProviderModels(
       discovered.push({
         providerId,
         fetchedAt: Date.now(),
-        models: models.map((model) => ({ remoteId: model.id })),
+        models,
       });
       unchanged.push(providerId);
     } catch (error) {
