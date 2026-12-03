@@ -45,12 +45,16 @@ afterAll(() => {
  * The controller side a transcript-detail provider reads for one card: the
  * interaction's still-unread content refs (none = its display is whole).
  */
-function detailController(refs: readonly ContentRef[] = []): SessionController {
+function detailController(
+  refs: readonly ContentRef[] = [],
+  overrides: { contentRefsFor?: (...args: unknown[]) => readonly ContentRef[]; isContentRange?: () => boolean } = {},
+): SessionController {
   return {
     contentRefsFor: () => refs,
     isContentRange: () => false,
     beginContentRead: () => ({ release: () => {}, retry: () => {} }),
     getAgentState: () => ({ detailLoads: {} }),
+    ...overrides,
   } as unknown as SessionController;
 }
 
@@ -631,6 +635,88 @@ describe('QuestionCard', () => {
     setter.call(input, value);
     input.dispatchEvent(new Event('input', { bubbles: true }));
   }
+
+  describe('before the whole question is loaded', () => {
+    const cutRef = (id: string): ContentRef => ({
+      source: { kind: 'interaction', id },
+      revision: 'r1',
+      path: ['request', 'questions', 0, 'body'],
+      kind: 'text',
+      offset: 100,
+      total: 20_000,
+    });
+    async function mountQuestion(
+      block: QuestionBlock,
+      controller: SessionController | undefined,
+      withProvider = true,
+    ): Promise<{ container: HTMLDivElement; rerender: (next: SessionController | undefined) => Promise<void>; onAnswer: ReturnType<typeof vi.fn> }> {
+      const container = document.createElement('div');
+      document.body.append(container);
+      const root = createRoot(container);
+      roots.push(root);
+      containers.push(container);
+      const onAnswer = vi.fn(async () => {});
+      const rerender = async (next: SessionController | undefined) => {
+        const card = <QuestionCard block={block} onAnswer={onAnswer} onDismiss={async () => {}} />;
+        await act(async () => {
+          root.render(
+            <I18nProvider>
+              {withProvider
+                ? <TranscriptDetailProvider controller={next} load={async () => false} loads={{}} sessionId="session_test" agentId="main">{card}</TranscriptDetailProvider>
+                : card}
+            </I18nProvider>,
+          );
+        });
+      };
+      await rerender(controller);
+      return { container, rerender, onAnswer };
+    }
+    const items: QuestionItem[] = [{ id: 'q1', question: 'Pick an option', options: TWO_OPTIONS }];
+
+    it('hides the choices and keeps Submit off until the full question is read, then answers', async () => {
+      const block = questionBlock(items);
+      const { container, rerender, onAnswer } = await mountQuestion(block, detailController([cutRef(block.request.question_id)]));
+      expect(container.querySelector('[data-content-continuation]')).not.toBeNull();
+      expect(container.querySelector('button[aria-pressed]')).toBeNull();
+      expect(submitButton(container).disabled).toBe(true);
+      expect(container.querySelector<HTMLButtonElement>('[data-question-dismiss]')?.disabled).toBe(false);
+
+      await rerender(detailController([]));
+      expect(container.querySelector('[data-content-continuation]')).toBeNull();
+      expect(submitButton(container).disabled).toBe(true);
+      await act(async () => { optionButton(container, 'Option A').click(); });
+      expect(submitButton(container).disabled).toBe(false);
+      await act(async () => { submitButton(container).click(); });
+      expect(onAnswer).toHaveBeenCalledWith({ q1: { kind: 'single', option_id: 'opt-a' } });
+    });
+
+    it('reads the refs from the agent that asked when a child owns the question', async () => {
+      const block = { ...questionBlock(items), originAgentId: 'agent_child' } as QuestionBlock;
+      const contentRefsFor = vi.fn((..._args: unknown[]) => [] as readonly ContentRef[]);
+      const controller = detailController([], { contentRefsFor });
+      const { container } = await mountQuestion(block, controller);
+      expect(contentRefsFor).toHaveBeenCalledWith('agent_child', expect.objectContaining({ kind: 'interaction', id: block.request.question_id }));
+      expect(container.querySelector('button[aria-pressed]')).not.toBeNull();
+    });
+
+    it('shows a plain load failure with Dismiss still available when the question arrives with no items', async () => {
+      const { container } = await mountQuestion(questionBlock([]), detailController([]));
+      expect(container.querySelector('[role="alert"]')?.textContent).toBe('The question could not be loaded.');
+      expect(container.querySelector('button[aria-pressed]')).toBeNull();
+      expect(submitButton(container).disabled).toBe(true);
+      expect(container.querySelector<HTMLButtonElement>('[data-question-dismiss]')?.disabled).toBe(false);
+    });
+
+    it('says a question beyond the read limit cannot be answered here and offers Dismiss', async () => {
+      const block = questionBlock(items);
+      const controller = detailController([cutRef(block.request.question_id)], { isContentRange: () => true });
+      const { container } = await mountQuestion(block, controller);
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain('too long to load');
+      expect(container.querySelector('[data-content-continuation]')).toBeNull();
+      expect(submitButton(container).disabled).toBe(true);
+      expect(container.querySelector<HTMLButtonElement>('[data-question-dismiss]')?.disabled).toBe(false);
+    });
+  });
 
   it('sends once on rapid clicks and retains the selection after a recoverable failure', async () => {
     let reject!: (error: Error) => void;
