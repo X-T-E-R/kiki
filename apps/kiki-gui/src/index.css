@@ -156,6 +156,16 @@
   --kiki-chart-warn-text: #543b05;
   --kiki-gauge-track: #8d8477;
   --kiki-gauge-tick: #736b5f;
+  /* Translucent alpha contrast ladder for embedded Markdown: preserves custom
+   * skins and `:root[data-kiki-bg]` translucent wallpapers while holding WCAG
+   * structural contrast floors on warm paper (`#fbfaf6`). */
+  --kiki-md-rule-row: color-mix(in srgb, var(--color-ink) 16%, transparent);
+  --kiki-md-rule-strong: color-mix(in srgb, var(--color-ink) 27%, transparent);
+  --kiki-md-quote-bar: color-mix(in srgb, var(--color-ink) 36%, transparent);
+  --kiki-md-head-tint: color-mix(in srgb, var(--color-ink) 3.5%, transparent);
+  --kiki-md-row-hover: color-mix(in srgb, var(--color-ink) 3%, transparent);
+  --kiki-md-code-bg: color-mix(in srgb, var(--color-ink) 6.5%, transparent);
+  --kiki-md-alert-important: #6b469c;
 }
 
 /* Inkstone: cool charcoal surfaces, warm white text and copper actions.
@@ -220,6 +230,13 @@
   --kiki-chart-warn-text: #fbf0d9;
   --kiki-gauge-track: #77868e;
   --kiki-gauge-tick: #92a0a8;
+  --kiki-md-rule-row: color-mix(in srgb, var(--color-ink) 16%, transparent);
+  --kiki-md-rule-strong: color-mix(in srgb, var(--color-ink) 28%, transparent);
+  --kiki-md-quote-bar: color-mix(in srgb, var(--color-ink) 36%, transparent);
+  --kiki-md-head-tint: color-mix(in srgb, var(--color-ink) 5%, transparent);
+  --kiki-md-row-hover: color-mix(in srgb, var(--color-ink) 4%, transparent);
+  --kiki-md-code-bg: color-mix(in srgb, var(--color-ink) 8%, transparent);
+  --kiki-md-alert-important: #c4a8eb;
 }
 
 html,
@@ -2146,12 +2163,15 @@ div:has(> [data-mobile-composer-dock]) [data-transcript-scroll] {
 }
 .kiki-md h1 {
   font-size: 1.375em;
+  margin: 1.35em 0 0.45em;
 }
 .kiki-md h2 {
   font-size: 1.25em;
+  margin: 1.2em 0 0.4em;
 }
 .kiki-md h3 {
   font-size: 1.125em;
+  margin: 1em 0 0.3em;
 }
 .kiki-md :is(h4, h5, h6) {
   font-size: 1em;
@@ -2161,8 +2181,12 @@ div:has(> [data-mobile-composer-dock]) [data-transcript-scroll] {
   margin: 0.5em 0;
   padding-left: 1.4em;
 }
+.kiki-md :is(ul, ol) :is(ul, ol) {
+  padding-left: 1.15em;
+  margin: 0.25em 0;
+}
 .kiki-md li {
-  margin: 0.18em 0;
+  margin: 0.2em 0;
 }
 .kiki-md li::marker {
   color: var(--color-ink-faint);
@@ -2170,10 +2194,13 @@ div:has(> [data-mobile-composer-dock]) [data-transcript-scroll] {
 .kiki-md :not(pre) > code {
   font-family: var(--font-mono);
   font-weight: 400;
-  font-size: 0.9375em;
+  font-size: 0.88em;
   line-height: 1.4;
+  direction: ltr;
+  unicode-bidi: isolate;
   font-feature-settings: 'liga' 0, 'calt' 0;
-  background: color-mix(in srgb, var(--color-ink) 6%, transparent);
+  background: var(--kiki-md-code-bg, color-mix(in srgb, var(--color-ink) 6.5%, transparent));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-ink) 8%, transparent);
   border-radius: 4px;
   padding: 0.1em 0.32em;
   margin-inline: 0.12em;
@@ -2234,18 +2261,22 @@ div:has(> [data-mobile-composer-dock]) [data-transcript-scroll] {
   height: auto;
 }
 .kiki-md blockquote {
-  border-left: 2px solid var(--color-hairline-strong);
-  margin: 0.6em 0;
-  padding: 0.1em 0 0.1em 0.9em;
+  border-inline-start: 3px solid var(--kiki-md-quote-bar, color-mix(in srgb, var(--color-ink) 36%, transparent));
+  margin: 0.75em 0;
+  padding: 0.15em 0 0.15em 1em;
   color: var(--color-ink-soft);
+  font-style: normal;
+}
+.kiki-md blockquote blockquote {
+  margin: 0.45em 0;
 }
 .kiki-md hr {
   border: none;
-  border-top: 1px solid var(--color-hairline);
-  margin: 1em 0;
+  border-top: 1px solid var(--kiki-md-rule-strong, color-mix(in srgb, var(--color-ink) 27%, transparent));
+  margin-block: 1.5em;
 }
-/* Tables: hairline rows, no vertical grid, no frame. Set in the UI sans so
- * figures align and columns scan; Streamdown's wrapper chrome is flattened. */
+/* Tables: translucent hairline rows, no vertical grid, no zebra stripes, no heavy frame.
+ * Set in the UI sans so figures align and columns scan; Streamdown's wrapper chrome is flattened. */
 .kiki-md [data-streamdown='table-wrapper'] {
   margin: 0.8em 0;
   padding: 0;
@@ -2272,25 +2303,33 @@ div:has(> [data-mobile-composer-dock]) [data-transcript-scroll] {
   margin: 0;
 }
 .kiki-md thead {
-  background: transparent;
+  background: var(--kiki-md-head-tint, color-mix(in srgb, var(--color-ink) 3.5%, transparent));
 }
 .kiki-md th,
 .kiki-md td {
   border: none;
-  border-bottom: 1px solid var(--color-hairline);
-  padding: 6px 16px 6px 0;
+  border-bottom: 1px solid var(--kiki-md-rule-row, color-mix(in srgb, var(--color-ink) 16%, transparent));
+  padding: 7px 16px 7px 8px;
   text-align: left;
   font-size: 13px;
 }
+.kiki-md th:first-child,
+.kiki-md td:first-child {
+  padding-left: 6px;
+}
 .kiki-md th {
   background: transparent;
-  border-bottom-color: var(--color-hairline-strong);
+  border-bottom: 1.5px solid var(--kiki-md-rule-strong, color-mix(in srgb, var(--color-ink) 27%, transparent));
   color: var(--color-ink-soft);
-  font-weight: 700;
+  font-weight: 600;
   white-space: nowrap;
 }
-.kiki-md tr {
+.kiki-md tbody tr {
   border: none;
+  transition: background-color 120ms ease-out;
+}
+.kiki-md tbody tr:hover {
+  background: var(--kiki-md-row-hover, color-mix(in srgb, var(--color-ink) 3%, transparent));
 }
 .kiki-md tr:last-child td {
   border-bottom: none;

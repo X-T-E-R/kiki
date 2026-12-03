@@ -7,7 +7,7 @@
  * Streamdown engine. Typography lives in `.kiki-md` (`index.css` + `markdown.css`).
  */
 
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode, type RefObject } from 'react';
+import { memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode, type RefObject } from 'react';
 import { Link } from 'react-router-dom';
 import type { Components, Streamdown } from 'streamdown';
 
@@ -32,8 +32,11 @@ import {
   wrapFileLinkTarget,
 } from '@kiki/session-core/composer/media';
 import { KikiMarkdownPre, StreamingCodeIncompleteContext } from './markdown/KikiCodeBlock';
-import { KikiMarkdownTable } from './markdown/KikiMarkdownTable';
+import { KikiMarkdownSpan } from './markdown/KikiMathDisplay';
+import { KikiMarkdownTable, KikiTableDataCell, KikiTableHeaderCell } from './markdown/KikiMarkdownTable';
 import { MarkdownFileImage } from './markdown/MarkdownFileImage';
+import { rehypeImageGalleryParagraph, remarkGfmAlerts, type GfmAlertKind } from './markdown/remarkAlerts';
+import { StreamingTailContext } from './markdown/tableViewContext';
 import { findMarkdownHeading, indexMarkdownHeadings, slugifyMarkdownHeading } from './markdown/headingNavigation';
 import { projectTextWithAnnotationMarks } from './markdown/annotationMarks';
 import {
@@ -555,13 +558,21 @@ const DERIVED_PLUGIN_CACHE = new WeakMap<LoadedStreamdownRuntime, DerivedPluginL
 
 function extendSanitizeProtocols(plugin: unknown): unknown {
   if (!Array.isArray(plugin)) return plugin;
-  const schema = plugin[1] as { protocols?: Record<string, string[]> };
+  const schema = plugin[1] as {
+    protocols?: Record<string, string[]>;
+    attributes?: Record<string, unknown[]>;
+  };
   return [plugin[0], {
     ...schema,
     protocols: {
       ...schema.protocols,
       href: [...(schema.protocols?.['href'] ?? []), 'ws', 'wss'],
       src: [...(schema.protocols?.['src'] ?? []), 'data', 'blob', 'kimi-file'],
+    },
+    attributes: {
+      ...schema.attributes,
+      blockquote: [...(schema.attributes?.['blockquote'] ?? []), 'dataAlert', 'dataAlertEmpty'],
+      p: [...(schema.attributes?.['p'] ?? []), 'dataImageGallery'],
     },
   }] as typeof plugin;
 }
@@ -612,6 +623,7 @@ function getDerivedPluginLists(runtime: LoadedStreamdownRuntime): DerivedPluginL
       if (name === 'harden') out.push(rehypeRestoreIpv6HostHref);
       out.push(name === 'sanitize' ? extendSanitizeProtocols(plugin) : plugin);
     }
+    out.push(rehypeImageGalleryParagraph);
     return out;
   };
   const imageRehypePlugins = buildRehypePlugins(true);
@@ -623,6 +635,7 @@ function getDerivedPluginLists(runtime: LoadedStreamdownRuntime): DerivedPluginL
   // CJK text or punctuation are already link nodes and never scanned as local files.
   const preFilePlugins = [
     ...Object.values(runtime.defaultRemarkPlugins),
+    remarkGfmAlerts,
     remarkSplitAutolinkTail,
     ...(runtime.cjk?.remarkPluginsAfter ?? []),
     remarkBareUrlAutolinks,
@@ -698,41 +711,105 @@ const StreamingMarkdownBlock = memo(function StreamingMarkdownBlock({
   const streamdownKey = `${mathPlugin === undefined ? '0' : 'm'}:${refDefinitions}`;
 
   return (
-    <StreamingCodeIncompleteContext.Provider value={isOpenFence}>
-      <runtime.Streamdown
-        key={streamdownKey}
-        mode="streaming"
-        parseIncompleteMarkdown={isLiveTail}
-        parseMarkdownIntoBlocksFn={singleStreamingBlock}
-        isAnimating={isLiveTail}
-        plugins={blockPlugins}
-        remarkPlugins={remarkPlugins as never}
-        rehypePlugins={rehypePlugins as never}
-        components={renderers}
-        // Streamdown's link safety defaults to ON and blocks any href it
-        // cannot open, drawing it as a greyed "Blocked URL" chip that is not a
-        // link at all. It is a click-time "open this external page?" prompt,
-        // not a security boundary: the URI sanitizer already ran (javascript:
-        // and data: never survive), and Kiki routes every external click
-        // through `openExternalUrl` and every in-app one through the router.
-        // Leaving it on also swallowed a bare `127.0.0.1:63474` that a GFM
-        // autolink had absorbed a trailing `**` into, so a bold preview URL
-        // read as literal markdown next to a broken bold marker. The real
-        // boundaries — the sanitizer and our own anchor — stay on.
-        linkSafety={LINK_SAFETY}
-        // kiki draws its own chrome; streamdown's built-in action rows stay off.
-        controls={CONTROLS}
-        className={isMutableStreaming ? 'kiki-md-block kiki-md-block--mutable space-y-0' : 'kiki-md-block space-y-0'}
-      >
-        {content}
-      </runtime.Streamdown>
-    </StreamingCodeIncompleteContext.Provider>
+    <StreamingTailContext.Provider value={isLiveTail}>
+      <StreamingCodeIncompleteContext.Provider value={isOpenFence}>
+        <runtime.Streamdown
+          key={streamdownKey}
+          mode="streaming"
+          parseIncompleteMarkdown={isLiveTail}
+          parseMarkdownIntoBlocksFn={singleStreamingBlock}
+          isAnimating={isLiveTail}
+          plugins={blockPlugins}
+          remarkPlugins={remarkPlugins as never}
+          rehypePlugins={rehypePlugins as never}
+          components={renderers}
+          // Streamdown's link safety defaults to ON and blocks any href it
+          // cannot open, drawing it as a greyed "Blocked URL" chip that is not a
+          // link at all. It is a click-time "open this external page?" prompt,
+          // not a security boundary: the URI sanitizer already ran (javascript:
+          // and data: never survive), and Kiki routes every external click
+          // through `openExternalUrl` and every in-app one through the router.
+          // Leaving it on also swallowed a bare `127.0.0.1:63474` that a GFM
+          // autolink had absorbed a trailing `**` into, so a bold preview URL
+          // read as literal markdown next to a broken bold marker. The real
+          // boundaries — the sanitizer and our own anchor — stay on.
+          linkSafety={LINK_SAFETY}
+          // kiki draws its own chrome; streamdown's built-in action rows stay off.
+          controls={CONTROLS}
+          className={isMutableStreaming ? 'kiki-md-block kiki-md-block--mutable space-y-0' : 'kiki-md-block space-y-0'}
+        >
+          {content}
+        </runtime.Streamdown>
+      </StreamingCodeIncompleteContext.Provider>
+    </StreamingTailContext.Provider>
   );
 });
+
+const ALERT_META: Record<
+  GfmAlertKind,
+  { readonly icon: IconName; readonly key: 'md.alert.note' | 'md.alert.tip' | 'md.alert.important' | 'md.alert.warning' | 'md.alert.caution' }
+> = {
+  note: { icon: 'alertInfo', key: 'md.alert.note' },
+  tip: { icon: 'think', key: 'md.alert.tip' },
+  important: { icon: 'alertImportant', key: 'md.alert.important' },
+  warning: { icon: 'warning', key: 'md.alert.warning' },
+  caution: { icon: 'alertCaution', key: 'md.alert.caution' },
+};
+
+type BlockquoteProps = ComponentProps<'blockquote'> & {
+  node?: unknown;
+  'data-alert'?: string;
+  'data-alert-empty'?: string;
+};
+
+function KikiBlockquote({
+  children,
+  className,
+  node: _node,
+  'data-alert': rawAlert,
+  'data-alert-empty': rawAlertEmpty,
+  ...props
+}: BlockquoteProps) {
+  const { t } = useI18n();
+  const isLiveTail = useContext(StreamingTailContext);
+  const kind =
+    rawAlert !== undefined && rawAlert in ALERT_META
+      ? (rawAlert as GfmAlertKind)
+      : undefined;
+
+  // Streaming empty-body guard: keep an alert marker with zero body tokens yet
+  // as a quiet plain quote until the first body token arrives or streaming settles.
+  if (kind === undefined || (rawAlertEmpty === 'true' && isLiveTail)) {
+    return (
+      <blockquote {...props} className={className}>
+        {children}
+      </blockquote>
+    );
+  }
+
+  const meta = ALERT_META[kind];
+  return (
+    <blockquote
+      {...props}
+      data-alert={kind}
+      className={['kiki-md-alert', className].filter(Boolean).join(' ')}
+    >
+      <div className="kiki-md-alert-title" data-source-ignore="true">
+        <Icon name={meta.icon} size={14} className="shrink-0" />
+        <span>{t(meta.key)}</span>
+      </div>
+      {children}
+    </blockquote>
+  );
+}
 
 const components: Components = {
   pre: KikiMarkdownPre as Components['pre'],
   table: KikiMarkdownTable as Components['table'],
+  th: KikiTableHeaderCell as Components['th'],
+  td: KikiTableDataCell as Components['td'],
+  blockquote: KikiBlockquote as Components['blockquote'],
+  span: KikiMarkdownSpan as Components['span'],
   a: MarkdownAnchor as Components['a'],
   img: MarkdownFileImage as Components['img'],
 };

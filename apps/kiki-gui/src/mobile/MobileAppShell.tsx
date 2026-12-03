@@ -24,6 +24,7 @@ import {
 
 import { Icon } from '../components/icons';
 import { ToastAnchor, Toasts } from '../components/Toasts';
+import { MarkdownFullscreenHost } from '../components/markdown/MarkdownFullscreenHost';
 import { Wordmark } from '../components/Wordmark';
 import { useI18n } from '../i18n';
 import { androidBridge, subscribeAndroidHostEvents } from '../lib/androidBridge';
@@ -874,6 +875,7 @@ export function MobileAppShell() {
         ) : null}
 
         <Toasts />
+        <MarkdownFullscreenHost />
       </div>
     </Drawer.Provider>
   );

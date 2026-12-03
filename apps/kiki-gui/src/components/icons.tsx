@@ -27,16 +27,19 @@ import {
   Bell,
   BellOff,
   Check,
+  ChevronDown,
   ChevronRight,
   CircleHelp,
   CirclePause,
   CirclePlay,
   Clock,
+  Code2,
   Columns3,
   Compass,
   Copy,
   CornerDownRight,
   Cpu,
+  Download,
   Ellipsis,
   ExternalLink,
   Eye,
@@ -49,17 +52,21 @@ import {
   Globe,
   GripVertical,
   Hash,
+  Info,
   Layers2,
   LayoutGrid,
+  LayoutList,
   Lightbulb,
   List,
   Lock,
   Maximize2,
   Menu,
   MessageSquare,
+  MessageSquareWarning,
   Minimize2,
   Minus,
   NotebookText,
+  OctagonAlert,
   PanelLeftClose,
   PanelLeftOpen,
   PanelRight,
@@ -69,6 +76,7 @@ import {
   Puzzle,
   Quote,
   RefreshCw,
+  RotateCcw,
   Search,
   Settings,
   Shield,
@@ -81,11 +89,16 @@ import {
   SquareTerminal,
   SquareUserRound,
   Star,
+  Table2,
   Target,
   TriangleAlert,
   Undo2,
+  Workflow,
+  WrapText,
   Wrench,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 
 export type IconName =
@@ -118,7 +131,20 @@ export type IconName =
   | 'hold'
   // Controls
   | 'chevron'
+  | 'chevronDown'
   | 'close'
+  | 'code'
+  | 'diagram'
+  | 'download'
+  | 'wrapText'
+  | 'table'
+  | 'cards'
+  | 'zoomIn'
+  | 'zoomOut'
+  | 'reset'
+  | 'alertInfo'
+  | 'alertImportant'
+  | 'alertCaution'
   | 'menu'
   | 'more'
   | 'plus'
@@ -246,7 +272,20 @@ const LUCIDE_ICONS: Record<LucideIconName, LucideEntry> = {
   info: { component: CircleHelp },
   hold: { component: CirclePause },
   chevron: { component: ChevronRight },
+  chevronDown: { component: ChevronDown },
   close: { component: X },
+  code: { component: Code2 },
+  diagram: { component: Workflow },
+  download: { component: Download },
+  wrapText: { component: WrapText },
+  table: { component: Table2 },
+  cards: { component: LayoutList },
+  zoomIn: { component: ZoomIn },
+  zoomOut: { component: ZoomOut },
+  reset: { component: RotateCcw },
+  alertInfo: { component: Info },
+  alertImportant: { component: MessageSquareWarning },
+  alertCaution: { component: OctagonAlert },
   menu: { component: Menu },
   more: { component: Ellipsis },
   plus: { component: Plus },

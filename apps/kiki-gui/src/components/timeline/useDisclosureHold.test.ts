@@ -450,4 +450,13 @@ describe('useDisclosureHold', () => {
     h.handle.reconcile();
     expect(Math.abs(h.row.getBoundingClientRect().top - preRowTop)).toBeLessThanOrEqual(1);
   });
+
+  it('recognizes [data-table-view-toggle] as a disclosure trigger for screen-Y anchoring', () => {
+    const h = createHarness();
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.dataset['tableViewToggle'] = '';
+    h.row.append(toggle);
+    expect(findDisclosureTrigger(toggle, h.scroll)).toBe(toggle);
+  });
 });

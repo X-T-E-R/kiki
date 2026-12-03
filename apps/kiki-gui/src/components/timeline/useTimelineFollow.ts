@@ -430,7 +430,10 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
 
     const anchoring = installTranscriptAnchoring(instance, stickController, {
       viewport: nextViewport,
-      isEnabled: () => visibleRef.current && !callbacksRef.current.isResetPending(),
+      isEnabled: () =>
+        visibleRef.current &&
+        !callbacksRef.current.isResetPending() &&
+        !(callbacksRef.current.isDisclosureHoldActive?.() === true),
     });
     anchoringRef.current = anchoring;
 

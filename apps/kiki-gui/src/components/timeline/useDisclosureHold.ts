@@ -39,7 +39,7 @@ const DISCLOSURE_CLAMP_EPSILON_PX = 0.25;
 const DISCLOSURE_EXTERNAL_SCROLL_EPSILON_PX = 1;
 
 export const DISCLOSURE_TRIGGER_SELECTOR =
-  '[data-activity-toggle], button[aria-expanded], [role="button"][aria-expanded], [data-collapsible-toggle], [data-diff-expand], summary';
+  '[data-activity-toggle], button[aria-expanded], [role="button"][aria-expanded], [data-collapsible-toggle], [data-diff-expand], [data-table-view-toggle], summary';
 
 /**
  * Resolve the inline disclosure trigger element for a click inside the

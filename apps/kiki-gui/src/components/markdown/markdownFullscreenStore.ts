@@ -1,0 +1,64 @@
+import { useSyncExternalStore, type ReactNode } from 'react';
+
+import type { TableViewMode } from './tableViewContext';
+
+export type MarkdownFullscreenPayload =
+  | {
+      readonly kind: 'table';
+      readonly children: ReactNode;
+      readonly rows: number;
+      readonly cols: number;
+      readonly headers: readonly string[];
+      readonly initialMode: TableViewMode;
+    }
+  | {
+      readonly kind: 'mermaid';
+      readonly source: string;
+      readonly svg: string;
+      readonly theme: 'dark' | 'default';
+    };
+
+let activePayload: MarkdownFullscreenPayload | null = null;
+let mountedHostCount = 0;
+const listeners = new Set<() => void>();
+
+function emit(): void {
+  for (const listener of listeners) listener();
+}
+
+function subscribe(onStoreChange: () => void): () => void {
+  listeners.add(onStoreChange);
+  return () => {
+    listeners.delete(onStoreChange);
+  };
+}
+
+function getSnapshot(): MarkdownFullscreenPayload | null {
+  return activePayload;
+}
+
+export function openMarkdownFullscreen(payload: MarkdownFullscreenPayload): void {
+  activePayload = payload;
+  emit();
+}
+
+export function closeMarkdownFullscreen(): void {
+  if (activePayload === null) return;
+  activePayload = null;
+  emit();
+}
+
+export function registerMarkdownFullscreenHost(): () => void {
+  mountedHostCount += 1;
+  return () => {
+    mountedHostCount = Math.max(0, mountedHostCount - 1);
+  };
+}
+
+export function hasMarkdownFullscreenHost(): boolean {
+  return mountedHostCount > 0;
+}
+
+export function useMarkdownFullscreen(): MarkdownFullscreenPayload | null {
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}

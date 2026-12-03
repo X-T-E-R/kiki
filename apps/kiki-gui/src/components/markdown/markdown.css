@@ -1,10 +1,28 @@
 /**
- * Responsive & touch reading rules for `.kiki-md` (shared across desktop,
- * mobile web, and Capacitor Android). Base prose tokens and palette live in
- * `src/index.css`; these rules keep narrow columns (320–430px) free of
- * horizontal page overflow while preserving full content via local scroll
- * containers, comfortable touch targets, and Lightbox media inspection.
+ * Responsive, breakout & per-block reading rules for `.kiki-md` (shared across
+ * desktop, mobile web, and Capacitor Android). Base prose tokens and translucent
+ * contrast tokens live in `src/index.css`; these rules implement:
+ * - Container-query symmetric centered breakout (Primitive A) across Streaming & Static docs
+ * - Oscillation-free table sizing, right-aligned numeric nowrap, Cards mode & bottom micro-strip
+ * - Portaled Fullscreen Table & Mermaid modal layouts
+ * - GFM task-list custom checkboxes, 5-type GFM alerts, diff fences, math copy & image galleries
  */
+
+[data-transcript-virtual-content] {
+  container-type: inline-size;
+  container-name: transcript-pane;
+}
+
+/* Message View avatar gutter offset so symmetric breakout stays centered on the pane axis. */
+[data-message-row] {
+  --kiki-lane-offset: 32px;
+}
+
+@media (max-width: 639px) {
+  [data-message-row] {
+    --kiki-lane-offset: 28px;
+  }
+}
 
 .kiki-md {
   min-width: 0;
@@ -20,9 +38,7 @@
 
 /* Single-root streaming block container: each block wrapper stays an unstyled
  * flow box so CSS 2.1 margin collapsing across sibling blocks matches a single
- * whole-document parse pixel-for-pixel. Unlayered rules restore code/mermaid
- * block rhythm inside single-element wrappers while zeroing only the outer
- * first/last document edges when `.kiki-md--edges` is absent. */
+ * whole-document parse pixel-for-pixel. */
 .kiki-md-blocks > .kiki-md-block {
   display: block;
 }
@@ -42,6 +58,68 @@
 
 .kiki-md:not(.kiki-md--edges) > .kiki-md-blocks > .kiki-md-block:last-child > :last-child {
   margin-bottom: 0;
+}
+
+/* ---- Tier 1: Symmetric Centered `cqw` Breakout (Primitive A) ----
+ * Covers both StreamingDocument and StaticDocument across Process View
+ * (`[data-assistant-prose]`) and Message View (`[data-message-row]`), across
+ * `standard`, `wide`, and `full` reading-width presets. Zero width/margin
+ * transitions so @tanstack/react-virtual re-measures row heights in 1 frame. */
+:is([data-assistant-prose], [data-message-row])
+  .kiki-md:not(.kiki-md--user):not(.kiki-md--compact):not(.kiki-md--inline)
+  .kiki-md-breakout[data-breakout='true'] {
+  --kiki-lane-gutter: 24px;
+  --kiki-col-inner: min(
+    calc(100cqw - 2 * var(--kiki-lane-gutter)),
+    calc(var(--kiki-chat-content-width, 760px) - 2 * var(--kiki-lane-gutter))
+  );
+  --kiki-breakout-max: max(72rem, min(1360px, calc(var(--kiki-col-inner) + 128px)));
+  --kiki-breakout-cap: min(var(--kiki-breakout-max), calc(100cqw - 2 * var(--kiki-lane-gutter)));
+  --kiki-breakout-w: max(
+    100%,
+    min(var(--kiki-block-intrinsic-w, var(--kiki-breakout-cap)), var(--kiki-breakout-cap))
+  );
+  --kiki-breakout-ml: min(
+    0px,
+    calc((var(--kiki-col-inner) - var(--kiki-breakout-w)) / 2 - var(--kiki-lane-offset, 0px))
+  );
+  width: var(--kiki-breakout-w);
+  max-width: none;
+  margin-left: var(--kiki-breakout-ml);
+  margin-right: calc(100% - var(--kiki-breakout-w) - var(--kiki-breakout-ml));
+}
+
+/* Gentle breakout cap for wide high-res architecture images. */
+:is([data-assistant-prose], [data-message-row])
+  .kiki-md:not(.kiki-md--user):not(.kiki-md--compact):not(.kiki-md--inline)
+  .kiki-md-img-breakout[data-breakout='true'] {
+  --kiki-breakout-max: 56rem;
+}
+
+/* Hard containment kill-switch for every nested or non-primary surface. */
+:is(
+  blockquote,
+  li,
+  [data-peer-dialog],
+  [data-fold-mid-turn-prose],
+  [data-subagent-ended],
+  .app-rail,
+  .preview-workspace,
+  .kiki-md--user,
+  .kiki-md--compact,
+  .kiki-md--inline
+) .kiki-md-breakout {
+  width: 100% !important;
+  max-width: 100% !important;
+  margin-inline: 0 !important;
+}
+
+@container transcript-pane (max-width: 560px) {
+  .kiki-md-breakout {
+    width: 100% !important;
+    max-width: 100% !important;
+    margin-inline: 0 !important;
+  }
 }
 
 /* ---- user-bubble, compact & inline markdown variants ---- */
@@ -82,6 +160,11 @@
   margin: 0.45em 0;
 }
 
+.kiki-md--user hr,
+.kiki-md--compact hr {
+  margin-block: 1em;
+}
+
 .kiki-md--user :not(pre) > code {
   background: color-mix(in srgb, var(--color-ink) 8%, transparent);
 }
@@ -118,6 +201,104 @@
   font-style: normal;
 }
 
+/* ---- GFM task lists: custom checkbox in -1.4em hanging gutter, zero disc bullet ---- */
+.kiki-md li.task-list-item,
+.kiki-md li:has(> input[type='checkbox']) {
+  list-style: none;
+}
+
+.kiki-md li.task-list-item > input[type='checkbox'],
+.kiki-md li.task-list-item > p > input[type='checkbox'],
+.kiki-md li > input[type='checkbox'] {
+  appearance: none;
+  -webkit-appearance: none;
+  display: inline-grid;
+  place-content: center;
+  width: 14px;
+  height: 14px;
+  margin: 0 0.48em 0 -1.4em;
+  vertical-align: -0.15em;
+  border: 1.5px solid var(--kiki-md-rule-strong, color-mix(in srgb, var(--color-ink) 27%, transparent));
+  border-radius: 4px;
+  background: transparent;
+  cursor: default;
+}
+
+.kiki-md li.task-list-item > input[type='checkbox']:checked,
+.kiki-md li.task-list-item > p > input[type='checkbox']:checked,
+.kiki-md li > input[type='checkbox']:checked {
+  border-color: var(--color-selected-ink);
+  background: var(--color-selected-ink);
+}
+
+.kiki-md li.task-list-item > input[type='checkbox']:checked::after,
+.kiki-md li.task-list-item > p > input[type='checkbox']:checked::after,
+.kiki-md li > input[type='checkbox']:checked::after {
+  content: '';
+  width: 7px;
+  height: 4px;
+  border-left: 1.75px solid var(--color-panel);
+  border-bottom: 1.75px solid var(--color-panel);
+  transform: rotate(-45deg) translate(0.5px, -0.5px);
+}
+
+.kiki-md li.task-list-item:has(> input[type='checkbox']:checked),
+.kiki-md li.task-list-item:has(> p > input[type='checkbox']:checked) {
+  color: var(--color-ink-faint);
+}
+
+/* ---- 5-type GFM Alerts ---- */
+.kiki-md blockquote.kiki-md-alert {
+  --kiki-alert-accent: var(--color-selected-ink);
+  border-inline-start: 3px solid var(--kiki-alert-accent);
+  border-radius: 0 8px 8px 0;
+  background: color-mix(in srgb, var(--kiki-alert-accent) 5%, transparent);
+  padding: 10px 14px;
+  margin: 0.85em 0;
+  color: var(--color-ink);
+  font-style: normal;
+}
+
+[data-theme='dark'] .kiki-md blockquote.kiki-md-alert {
+  background: color-mix(in srgb, var(--kiki-alert-accent) 8%, transparent);
+}
+
+.kiki-md blockquote.kiki-md-alert[data-alert='note'] {
+  --kiki-alert-accent: var(--color-selected-ink);
+}
+
+.kiki-md blockquote.kiki-md-alert[data-alert='tip'] {
+  --kiki-alert-accent: var(--color-success);
+}
+
+.kiki-md blockquote.kiki-md-alert[data-alert='important'] {
+  --kiki-alert-accent: var(--kiki-md-alert-important, #6b469c);
+}
+
+.kiki-md blockquote.kiki-md-alert[data-alert='warning'] {
+  --kiki-alert-accent: var(--color-amber-ink);
+}
+
+.kiki-md blockquote.kiki-md-alert[data-alert='caution'] {
+  --kiki-alert-accent: var(--color-danger);
+}
+
+.kiki-md .kiki-md-alert-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--kiki-alert-accent);
+}
+
+.kiki-md blockquote.kiki-md-alert > p:last-child {
+  margin-bottom: 0;
+}
+
 /* ---- links, citations & inline code ---- */
 .kiki-md a {
   overflow-wrap: anywhere;
@@ -149,24 +330,132 @@
   white-space: pre;
 }
 
-/* ---- display math & diagrams ---- */
-.kiki-md .katex-display {
+/* ---- display & inline math (KaTeX optical CJK scale + copy TeX) ---- */
+.kiki-md .katex {
+  font-size: 1.08em;
+}
+
+.kiki-md .katex-display .katex {
+  font-size: 1.12em;
+}
+
+.kiki-md .kiki-md-math-wrap {
+  position: relative;
+  display: block;
+  min-width: 0;
   max-width: 100%;
+  margin: 0.75em 0;
+}
+
+.kiki-md .katex-display {
+  display: block;
+  max-width: 100%;
+  margin: 0;
   overflow-x: auto;
   overflow-y: hidden;
   overscroll-behavior-x: contain;
   -webkit-overflow-scrolling: touch;
-  padding-block: 0.2em;
+  scrollbar-width: thin;
+  padding-block: 0.25em;
 }
 
+.kiki-md .katex-display:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--color-selected-ink) 50%, transparent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.kiki-md .kiki-md-math-wrap[data-can-scroll-right]:not([data-can-scroll-left]) .katex-display {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 22px), rgba(0, 0, 0, 0.16) 100%);
+  mask-image: linear-gradient(to right, #000 calc(100% - 22px), rgba(0, 0, 0, 0.16) 100%);
+}
+
+.kiki-md .kiki-md-math-wrap[data-can-scroll-left]:not([data-can-scroll-right]) .katex-display {
+  -webkit-mask-image: linear-gradient(to right, rgba(0, 0, 0, 0.16) 0, #000 22px);
+  mask-image: linear-gradient(to right, rgba(0, 0, 0, 0.16) 0, #000 22px);
+}
+
+.kiki-md .kiki-md-math-wrap[data-can-scroll-left][data-can-scroll-right] .katex-display {
+  -webkit-mask-image: linear-gradient(
+    to right,
+    rgba(0, 0, 0, 0.16) 0,
+    #000 22px,
+    #000 calc(100% - 22px),
+    rgba(0, 0, 0, 0.16) 100%
+  );
+  mask-image: linear-gradient(
+    to right,
+    rgba(0, 0, 0, 0.16) 0,
+    #000 22px,
+    #000 calc(100% - 22px),
+    rgba(0, 0, 0, 0.16) 100%
+  );
+}
+
+.kiki-md .kiki-md-math-copy {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--color-panel) 92%, transparent);
+  border: 1px solid var(--kiki-md-rule-row, color-mix(in srgb, var(--color-ink) 16%, transparent));
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  color: var(--color-ink-soft);
+  opacity: 0;
+  transition: opacity 140ms ease-out, color 140ms ease-out, background-color 140ms ease-out;
+  cursor: pointer;
+}
+
+.kiki-md .kiki-md-math-wrap:hover .kiki-md-math-copy,
+.kiki-md .kiki-md-math-wrap:focus-within .kiki-md-math-copy {
+  opacity: 1;
+}
+
+.kiki-md .kiki-md-math-copy:hover {
+  color: var(--color-ink);
+  background: var(--color-panel);
+}
+
+/* Prevent nested scrollbars for math inside table cells. */
+.kiki-md :is(td, th) .kiki-md-math-wrap {
+  margin: 0;
+}
+
+.kiki-md :is(td, th) .katex-display {
+  max-width: none;
+  overflow: visible;
+  padding-block: 0;
+}
+
+.kiki-md :is(td, th) .kiki-md-math-copy {
+  display: none;
+}
+
+/* ---- Mermaid diagrams ---- */
 .kiki-md-mermaid {
   max-width: 100%;
-  overflow-x: auto;
-  overscroll-behavior-x: contain;
-  -webkit-overflow-scrolling: touch;
+  border-color: var(--kiki-md-rule-strong, color-mix(in srgb, var(--color-ink) 27%, transparent));
 }
 
-/* ---- wide tables: contained horizontal scroll + alpha edge cues ---- */
+.kiki-md-mermaid-bar {
+  border-color: var(--kiki-md-rule-row, color-mix(in srgb, var(--color-ink) 16%, transparent));
+  background: color-mix(in srgb, var(--color-ink) 2.5%, transparent);
+}
+
+.kiki-md-mermaid-svg svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-width: none;
+}
+
+/* ---- wide tables: oscillation-free intrinsic sizing, edge cues, bottom strip & Cards ---- */
 .kiki-md .kiki-md-table-wrap {
   position: relative;
   min-width: 0;
@@ -187,6 +476,13 @@
 .kiki-md .kiki-md-table-scroll:focus-visible {
   outline: 2px solid color-mix(in srgb, var(--color-selected-ink) 50%, transparent);
   outline-offset: 2px;
+}
+
+/* Intrinsic width floored only at the prose lane width (never breakout width),
+ * eliminating the `table.w-full` ResizeObserver oscillation loop. */
+.kiki-md .kiki-md-table-el {
+  width: max-content;
+  min-width: min(100%, var(--kiki-md-lane-w, 100%));
 }
 
 .kiki-md .kiki-md-table-wrap[data-can-scroll-right]:not([data-can-scroll-left]) .kiki-md-table-scroll {
@@ -218,32 +514,343 @@
 
 .kiki-md th:last-child,
 .kiki-md td:last-child {
-  padding-right: 2px;
+  padding-right: 8px;
 }
 
 .kiki-md td {
   vertical-align: top;
+  max-width: 24rem;
+  text-wrap: pretty;
+  word-break: auto-phrase;
   overflow-wrap: break-word;
 }
 
 .kiki-md td :is(a, code) {
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
-/* Multi-column tables scroll horizontally rather than crushing prose into
- * 2-character vertical strips on narrow phone viewports. */
+.kiki-md td :not(pre) > code {
+  white-space: nowrap;
+}
+
+@media (max-width: 639px) {
+  .kiki-md td :not(pre) > code {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+
+/* Right-aligned numeric cells never break across two lines (`2,410 ms`, `-12.50`). */
+.kiki-md td:is(
+  [data-align='right'],
+  [align='right'],
+  [style*='text-align: right' i],
+  [style*='text-align:right' i]
+) {
+  white-space: nowrap;
+}
+
+.kiki-md :is(th, td)[data-align='right'] {
+  text-align: right;
+}
+
+.kiki-md :is(th, td)[data-align='center'] {
+  text-align: center;
+}
+
+.kiki-md :is(th, td)[data-align='left'] {
+  text-align: left;
+}
+
+/* Multi-column tables hold readable column floors rather than crushing prose into ribbons. */
 .kiki-md table:has(th:nth-child(4)) td {
-  min-width: 7.5rem;
+  min-width: 6.5rem;
 }
 
 .kiki-md table:has(th:nth-child(4)) td:first-child {
   min-width: 4.5rem;
 }
 
-/* ---- code blocks: single scroll container, collapsed fade & touch bar ---- */
+/* Optional inline sticky Col 1 when >=5 cols still overflow after breakout. */
+.kiki-md .kiki-md-table-wrap[data-sticky-col1='true'] .kiki-md-table-el :is(th, td):first-child {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background-color: var(--color-paper);
+}
+
+.kiki-md .kiki-md-table-wrap[data-sticky-col1='true'] .kiki-md-table-el thead th:first-child {
+  background-color: color-mix(in srgb, var(--color-ink) 3.5%, var(--color-paper));
+}
+
+.kiki-md .kiki-md-table-wrap[data-sticky-col1='true'] .kiki-md-table-el tbody tr:hover td:first-child {
+  background-color: color-mix(in srgb, var(--color-ink) 3%, var(--color-paper));
+}
+
+[data-theme='dark'] .kiki-md .kiki-md-table-wrap[data-sticky-col1='true'] .kiki-md-table-el thead th:first-child {
+  background-color: color-mix(in srgb, var(--color-ink) 5%, var(--color-paper));
+}
+
+[data-theme='dark'] .kiki-md .kiki-md-table-wrap[data-sticky-col1='true'] .kiki-md-table-el tbody tr:hover td:first-child {
+  background-color: color-mix(in srgb, var(--color-ink) 4%, var(--color-paper));
+}
+
+.kiki-md .kiki-md-table-wrap[data-sticky-col1='true'][data-can-scroll-left] .kiki-md-table-el :is(th, td):first-child {
+  box-shadow: 6px 0 8px -6px rgb(var(--kiki-shadow-ink) / 0.16);
+}
+
+@container transcript-pane (max-width: 559px) {
+  .kiki-md .kiki-md-table-wrap[data-view='table'] th {
+    white-space: normal;
+    overflow-wrap: break-word;
+  }
+}
+
+/* Quiet bottom-right table action micro-strip (T3 Code placement: zero header occlusion). */
+.kiki-md .kiki-md-table-actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-height: 24px;
+  margin-top: 4px;
+  user-select: none;
+}
+
+.kiki-md .kiki-md-table-action-group {
+  display: inline-flex;
+  align-items: center;
+}
+
+.kiki-md .kiki-md-table-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  line-height: 1.3;
+  color: var(--color-ink-faint);
+  background: transparent;
+  transition: color 120ms ease-out, background-color 120ms ease-out;
+  cursor: pointer;
+}
+
+.kiki-md .kiki-md-table-btn--icon {
+  padding-inline: 4px;
+}
+
+.kiki-md .kiki-md-table-btn:hover,
+.kiki-md .kiki-md-table-btn:focus-visible {
+  color: var(--color-ink);
+  background: color-mix(in srgb, var(--color-ink) 5%, transparent);
+}
+
+.kiki-md .kiki-md-table-btn[aria-pressed='true'] {
+  color: var(--color-selected-ink);
+  background: color-mix(in srgb, var(--color-selected-ink) 10%, transparent);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .kiki-md .kiki-md-table-actions {
+    opacity: 0;
+    transition: opacity 140ms ease-out;
+  }
+
+  .kiki-md .kiki-md-table-wrap:hover .kiki-md-table-actions,
+  .kiki-md .kiki-md-table-wrap:focus-within .kiki-md-table-actions,
+  .kiki-md .kiki-md-table-wrap[data-menu-open='true'] .kiki-md-table-actions {
+    opacity: 1;
+  }
+}
+
+@media (hover: none), (pointer: coarse), (max-width: 639px) {
+  .kiki-md .kiki-md-table-wrap[data-compact-table='true'] .kiki-md-table-actions {
+    display: none;
+  }
+
+  .kiki-md .kiki-md-table-actions {
+    opacity: 1;
+    gap: 6px;
+    margin-top: 6px;
+  }
+
+  .kiki-md .kiki-md-table-btn {
+    min-height: 36px;
+    padding: 4px 10px;
+    font-size: 12.5px;
+    border: 1px solid var(--kiki-md-rule-row, color-mix(in srgb, var(--color-ink) 16%, transparent));
+    background: var(--color-panel);
+    color: var(--color-ink-soft);
+  }
+
+  .kiki-md .kiki-md-table-btn--icon {
+    min-width: 36px;
+    padding-inline: 8px;
+    justify-content: center;
+  }
+}
+
+/* ---- Context-driven Cards View (`Table ↔ Cards`) ----
+ * Matches both inline `.kiki-md [data-view='cards']` and modal `.kiki-md[data-view='cards']`. */
+:is(.kiki-md [data-view='cards'], .kiki-md[data-view='cards']) .kiki-md-table-scroll {
+  overflow-x: visible;
+  -webkit-mask-image: none !important;
+  mask-image: none !important;
+}
+
+:is(.kiki-md [data-view='cards'], .kiki-md[data-view='cards']) table {
+  display: block;
+  width: 100% !important;
+  min-width: 0 !important;
+}
+
+:is(.kiki-md [data-view='cards'], .kiki-md[data-view='cards']) thead {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+:is(.kiki-md [data-view='cards'], .kiki-md[data-view='cards']) tbody {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+:is(.kiki-md [data-view='cards'], .kiki-md[data-view='cards']) tbody tr {
+  display: block;
+  border: 1px solid var(--kiki-md-rule-row, color-mix(in srgb, var(--color-ink) 16%, transparent));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--color-ink) 2%, transparent);
+  padding: 6px 12px;
+}
+
+:is(.kiki-md [data-view='cards'], .kiki-md[data-view='cards']) tbody tr:hover {
+  background: color-mix(in srgb, var(--color-ink) 3.5%, transparent);
+}
+
+:is(.kiki-md [data-view='cards'], .kiki-md[data-view='cards']) tbody td {
+  display: grid;
+  grid-template-columns: minmax(5.5rem, 34%) minmax(0, 1fr);
+  gap: 8px;
+  align-items: baseline;
+  width: 100%;
+  min-width: 0 !important;
+  max-width: none !important;
+  padding: 5px 0 !important;
+  border-bottom: 1px solid var(--kiki-md-rule-row, color-mix(in srgb, var(--color-ink) 12%, transparent));
+  text-align: left !important;
+  white-space: normal !important;
+  position: static !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+
+:is(.kiki-md [data-view='cards'], .kiki-md[data-view='cards']) tbody td:last-child {
+  border-bottom: none;
+}
+
+:is(.kiki-md [data-view='cards'], .kiki-md[data-view='cards']) td :not(pre) > code {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.kiki-md .kiki-md-card-label {
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-ink-faint);
+  overflow-wrap: break-word;
+}
+
+.kiki-md .kiki-md-card-value {
+  min-width: 0;
+  color: var(--color-ink);
+  overflow-wrap: break-word;
+}
+
+/* ---- Portaled Fullscreen Table Modal ---- */
+.kiki-md-table-modal-body[data-view='table'] {
+  padding: 0;
+}
+
+.kiki-md-table-modal-body[data-view='cards'] {
+  padding: 16px 20px;
+}
+
+.kiki-md-table-modal-body[data-view='table'] .kiki-md-table-el--modal {
+  width: max-content;
+  min-width: 100%;
+  margin: 0;
+}
+
+.kiki-md-table-modal-body[data-view='table'] thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding-top: 10px;
+  padding-bottom: 10px;
+  background-color: color-mix(in srgb, var(--color-ink) 5%, var(--color-panel));
+  border-bottom: 1.5px solid var(--kiki-md-rule-strong, color-mix(in srgb, var(--color-ink) 27%, transparent));
+}
+
+.kiki-md-table-modal-body[data-view='table'] td,
+.kiki-md-table-modal-body[data-view='table'] th {
+  min-width: 7rem;
+  max-width: 28rem;
+}
+
+.kiki-md-table-modal-body[data-view='table'] :is(th, td):first-child {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  min-width: 5rem;
+  padding-left: 20px;
+  background-color: var(--color-panel);
+  box-shadow: 6px 0 8px -6px rgb(var(--kiki-shadow-ink) / 0.14);
+}
+
+.kiki-md-table-modal-body[data-view='table'] tbody tr:hover td:first-child {
+  background-color: color-mix(in srgb, var(--color-ink) 3%, var(--color-panel));
+}
+
+[data-theme='dark'] .kiki-md-table-modal-body[data-view='table'] tbody tr:hover td:first-child {
+  background-color: color-mix(in srgb, var(--color-ink) 4%, var(--color-panel));
+}
+
+.kiki-md-table-modal-body[data-view='table'] :is(th, td):last-child {
+  padding-right: 20px;
+}
+
+.kiki-md-table-modal-body[data-view='table'] tbody tr:last-child td {
+  padding-bottom: 16px;
+}
+
+.kiki-md-table-modal-body[data-view='table'] thead th:first-child {
+  z-index: 3;
+  background-color: color-mix(in srgb, var(--color-ink) 5%, var(--color-panel));
+}
+
+/* ---- code blocks & diffs: wrap toggle, filename header & tolerant unified diff ---- */
 .kiki-cb {
   max-width: 100%;
   min-width: 0;
+  border-color: var(--kiki-md-rule-strong, color-mix(in srgb, var(--color-ink) 27%, transparent));
+}
+
+.kiki-cb-header {
+  border-color: var(--kiki-md-rule-row, color-mix(in srgb, var(--color-ink) 16%, transparent));
+  background: color-mix(in srgb, var(--color-ink) 2.5%, transparent);
 }
 
 .kiki-cb-body {
@@ -275,12 +882,132 @@
   overflow: visible;
 }
 
+/* Explicit word-wrap ON */
+.kiki-cb[data-wrap='true'] [data-streamdown='code-block'],
+.kiki-cb[data-wrap='true'] [data-streamdown='code-block-body'] {
+  width: 100%;
+}
+
+.kiki-cb[data-wrap='true'] pre,
+.kiki-cb[data-wrap='true'] pre code,
+.kiki-cb[data-wrap='true'] .kiki-md-diff-code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+/* Auto-wrap code blocks on narrow panes unless user explicitly turned wrap off. */
+@container transcript-pane (max-width: 30rem) {
+  .kiki-cb:not([data-wrap='false']) [data-streamdown='code-block'],
+  .kiki-cb:not([data-wrap='false']) [data-streamdown='code-block-body'] {
+    width: 100%;
+  }
+
+  .kiki-cb:not([data-wrap='false']) pre,
+  .kiki-cb:not([data-wrap='false']) pre code,
+  .kiki-cb:not([data-wrap='false']) .kiki-md-diff-code {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+}
+
 .kiki-cb[data-collapsed='true'] .kiki-cb-body {
   -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 26px), rgba(0, 0, 0, 0.12) 100%);
   mask-image: linear-gradient(to bottom, #000 calc(100% - 26px), rgba(0, 0, 0, 0.12) 100%);
 }
 
-/* On touch or narrow phone widths, lift language + copy into a quiet header
+/* Tolerant unified diff fence renderer */
+.kiki-cb .kiki-md-diff {
+  padding: 8px 0 !important;
+  font-family: var(--font-mono);
+  font-size: var(--kiki-code-font-size, 12.5px);
+  line-height: 1.55;
+  font-feature-settings: 'liga' 0, 'calt' 0;
+}
+
+.kiki-md-diff-row {
+  display: flex;
+  align-items: stretch;
+  padding-right: 14px;
+}
+
+.kiki-md-diff-row[data-diff-line='add'] {
+  background: color-mix(in srgb, var(--color-success) 10%, transparent);
+  box-shadow: inset 3px 0 0 var(--color-success);
+}
+
+.kiki-md-diff-row[data-diff-line='del'] {
+  background: color-mix(in srgb, var(--color-danger) 10%, transparent);
+  box-shadow: inset 3px 0 0 var(--color-danger);
+}
+
+.kiki-md-diff-row[data-diff-line='hunk'] {
+  background: color-mix(in srgb, var(--color-selected-ink) 8%, transparent);
+  box-shadow: inset 3px 0 0 var(--color-selected-ink);
+  color: var(--color-selected-ink);
+  padding-left: 12px;
+}
+
+.kiki-md-diff-row[data-diff-line='meta'] {
+  color: var(--color-ink-faint);
+  padding-left: 12px;
+}
+
+.kiki-md-diff-gutters {
+  display: inline-flex;
+  gap: 8px;
+  padding-left: 10px;
+  padding-right: 8px;
+  color: var(--color-ink-faint);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.kiki-md-diff-ln {
+  text-align: right;
+  opacity: 0.72;
+}
+
+.kiki-md-diff-sign {
+  display: inline-block;
+  width: 1.25rem;
+  padding-left: 6px;
+  text-align: center;
+  user-select: none;
+  flex-shrink: 0;
+  color: var(--color-ink-faint);
+}
+
+.kiki-md-diff-row[data-diff-line='add'] .kiki-md-diff-sign {
+  color: var(--color-success);
+}
+
+.kiki-md-diff-row[data-diff-line='del'] .kiki-md-diff-sign {
+  color: var(--color-danger);
+}
+
+.kiki-md-diff-code {
+  flex: 1;
+  min-width: 0;
+  padding-left: 4px;
+  white-space: pre;
+}
+
+.kiki-md-diff-row[data-diff-line='add'] .kiki-md-diff-word {
+  background: color-mix(in srgb, var(--color-success) 24%, transparent);
+  color: inherit;
+  border-radius: 3px;
+}
+
+.kiki-md-diff-row[data-diff-line='del'] .kiki-md-diff-word {
+  background: color-mix(in srgb, var(--color-danger) 24%, transparent);
+  color: inherit;
+  border-radius: 3px;
+}
+
+/* On touch or narrow phone widths, lift language + wrap + copy into a quiet header
  * strip so it never covers line 1 of code, and give controls thumb height. */
 @media (hover: none), (pointer: coarse), (max-width: 639px) {
   .kiki-cb-tools {
@@ -288,22 +1015,27 @@
     opacity: 1;
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 0.5rem;
+    justify-content: flex-end;
+    gap: 0.25rem;
     min-height: 36px;
     padding: 2px 6px 2px 12px;
-    border-bottom: 1px solid var(--color-hairline);
+    border-bottom: 1px solid var(--kiki-md-rule-row, color-mix(in srgb, var(--color-ink) 16%, transparent));
     border-radius: 0;
     background: color-mix(in srgb, var(--color-ink) 2%, var(--color-panel));
   }
 
-  .kiki-cb-copy {
-    margin-left: auto;
+  .kiki-cb-tools > span:first-child {
+    margin-right: auto;
+  }
+
+  .kiki-cb-copy,
+  .kiki-cb-wrap {
     min-height: 32px;
     padding-inline: 10px;
   }
 
-  .kiki-cb-copy:active {
+  .kiki-cb-copy:active,
+  .kiki-cb-wrap:active {
     background: var(--color-paper);
   }
 
@@ -318,7 +1050,22 @@
   }
 }
 
-/* ---- images: proportional viewport cap without cropping ---- */
+/* ---- images: proportional viewport cap, explicit-title figcaption & multi-image grid ---- */
+.kiki-md .kiki-md-figure {
+  display: inline-flex;
+  flex-direction: column;
+  max-width: 100%;
+  margin-block: 0.55em;
+}
+
+.kiki-md .kiki-md-figcaption {
+  margin-top: 4px;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--color-ink-faint);
+}
+
 .kiki-md .kiki-md-img-trigger {
   max-width: 100%;
   border-radius: 10px;
@@ -335,7 +1082,7 @@
 }
 
 .kiki-md .kiki-md-img[src] {
-  border: 1px solid var(--color-hairline);
+  border: 1px solid var(--kiki-md-rule-row, color-mix(in srgb, var(--color-ink) 16%, transparent));
   background: var(--color-panel);
 }
 
@@ -352,6 +1099,38 @@
   vertical-align: middle;
   max-height: min(56dvh, 360px);
   border-radius: 6px;
+}
+
+/* Responsive multi-image gallery grid when a paragraph holds >= 2 consecutive images. */
+.kiki-md p[data-image-gallery='true'] {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px;
+  align-items: stretch;
+  margin-block: 0.75em;
+}
+
+.kiki-md p[data-image-gallery='true'] > br {
+  display: none;
+}
+
+.kiki-md p[data-image-gallery='true'] .kiki-md-figure,
+.kiki-md p[data-image-gallery='true'] .kiki-md-img-trigger {
+  display: flex;
+  width: 100%;
+  margin-block: 0;
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.kiki-md p[data-image-gallery='true'] .kiki-md-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  aspect-ratio: 4 / 3;
+  max-height: 240px;
+  object-fit: cover;
+  border-radius: 8px;
 }
 
 /* ---- narrow phone typography & spacing ---- */
@@ -376,7 +1155,7 @@
   }
 
   .kiki-md blockquote {
-    padding-left: 0.75em;
+    padding-inline-start: 0.75em;
   }
 
   .kiki-md .kiki-md-img {
@@ -414,7 +1193,10 @@
 
 @media (prefers-reduced-motion: reduce) {
   .kiki-cb-tools,
-  .kiki-md a {
+  .kiki-md a,
+  .kiki-md .kiki-md-table-actions,
+  .kiki-md .kiki-md-math-copy,
+  .kiki-md tbody tr {
     transition: none;
   }
 }

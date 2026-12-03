@@ -142,7 +142,7 @@ describe('markdown annotation bubble', () => {
     // Exactly one bubble — after the LAST split node (the visual end of the
     // annotated passage), while the interactive mark stays the first.
     expect(bubbles).toHaveLength(1);
-    const lastMark = marks[marks.length - 1]!;
+    const lastMark = marks.at(-1)!;
     expect(
       lastMark.nextElementSibling?.getAttribute('data-annotation-ref'),
     ).toBe('ta-split');
@@ -233,5 +233,38 @@ describe('precise rendered source marks', () => {
       });
     });
     expect(container.querySelector('[data-streamdown="code-block"]')).not.toBeNull();
+  });
+
+  it('keeps annotation offsets intact when table actions, GFM alert titles, and code filename headers are present', async () => {
+    const md = [
+      '> [!WARNING]',
+      '> Watch out for **target phrase** here.',
+      '',
+      '| Name | Value |',
+      '| :--- | ---: |',
+      '| Alpha | 100 |',
+      '',
+      '```ts title="src/demo.ts"',
+      'const value = 42;',
+      '```',
+      '',
+      'Closing sentence with anchor phrase.',
+    ].join('\n');
+    const annotations: TimelineAnnotation[] = [
+      { id: 'ta-alert', quote: 'target phrase', comment: 'Inside alert' },
+      { id: 'ta-tail', quote: 'anchor phrase', comment: 'After table and code' },
+    ];
+    const container = await renderSettled(
+      <Markdown text={md} mode="static" annotationTargets={annotations} />,
+    );
+    const alertMark = container.querySelector('mark[data-annotation-ref="ta-alert"]');
+    const tailMark = container.querySelector('mark[data-annotation-ref="ta-tail"]');
+    expect(alertMark?.textContent).toBe('target phrase');
+    expect(tailMark?.textContent).toBe('anchor phrase');
+    // Injected chrome nodes exist and never receive marks.
+    expect(container.querySelector('.kiki-md-alert-title')).not.toBeNull();
+    expect(container.querySelector('.kiki-md-alert-title mark')).toBeNull();
+    expect(container.querySelector('.kiki-md-table-actions mark')).toBeNull();
+    expect(container.querySelector('.kiki-cb-header mark')).toBeNull();
   });
 });
