@@ -5,7 +5,7 @@ import { createDecorator } from '#/_base/di/instantiation';
 import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import { LifecycleScope } from '#/app/scopes';
-import { installedBrowserDriver, installedBrowserChrome } from '#/app/capability/entries/browserResourceStore';
+import { ensureBrowserChromeSandboxAccess, installedBrowserDriver, installedBrowserChrome } from '#/app/capability/entries/browserResourceStore';
 import { StdioMcpClient } from '#/mcpCore/client-stdio';
 import type { MCPClient } from '#/mcpCore/types';
 import type { Runtime } from '#/runtime/runtime';
@@ -97,6 +97,11 @@ export class BrowserBackendFactory implements IBrowserBackendFactory {
       if (profilePath !== undefined) env['AGENT_BROWSER_PROFILE'] = profilePath;
       if (connection.type === 'agent-browser-cdp') env['AGENT_BROWSER_CDP'] = connection.endpointSecret;
       if (connection.type === 'agent-browser-profile') {
+        if (connection.executablePath === undefined) {
+          await ensureBrowserChromeSandboxAccess(this.bootstrap.homeDir).catch((error: unknown) => {
+            throw new BrowserError('browser.execution_failed', error instanceof Error ? error.message : String(error));
+          });
+        }
         const executable = connection.executablePath ?? (await installedBrowserChrome(this.bootstrap.homeDir))?.executable;
         if (executable !== undefined) env['AGENT_BROWSER_EXECUTABLE_PATH'] = executable;
       }
