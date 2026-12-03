@@ -476,6 +476,18 @@ describe('KikiClient.probeProviderDraft', () => {
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
+  it('keeps the provider template context size for ids the server returned without metadata', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ code: 0, msg: 'success', data: {
+      ok: true,
+      models: ['id-only', 'with-metadata'],
+      details: [{ remote_id: 'id-only' }, { remote_id: 'with-metadata', max_context_size: 32768 }],
+    } })));
+    const client = new KikiClient({ baseUrl: 'http://127.0.0.1:8080' });
+    const drafts = await client.probeProviderDraft({ type: 'kimi', baseUrl: 'https://api.kimi.com/coding/v1', apiKey: 'sk-draft' });
+    expect(drafts[0]?.maxContextSize).toBeGreaterThan(0);
+    expect(drafts[1]?.maxContextSize).toBe(32768);
+  });
+
   it('surfaces a structured probe failure as-is, never falling back', async () => {
     const fetchMock = vi.fn(async () => Response.json({
       code: 0,
@@ -1972,9 +1984,9 @@ describe('memory client surface', () => {
     expect(await api.listMemory(target, { mode: 'list', statuses: ['pending'], page_size: 2 }, controller.signal)).toEqual(page);
     expect(seen[0]!.searchParams.get('statuses')).toBe('pending');
     await api.listMemory(target, { cursor: 'opaque-example' }, controller.signal);
-    expect([...seen[1]!.searchParams.keys()].sort()).toEqual(['cursor', 'persona_id', 'workspace_id']);
+    expect([...seen[1]!.searchParams.keys()].toSorted()).toEqual(['cursor', 'persona_id', 'workspace_id']);
     expect(await api.memoryInbox(target, { cursor: 'opaque-example' }, controller.signal)).toEqual(page);
-    expect([...seen[2]!.searchParams.keys()].sort()).toEqual(['cursor', 'persona_id', 'workspace_id']);
+    expect([...seen[2]!.searchParams.keys()].toSorted()).toEqual(['cursor', 'persona_id', 'workspace_id']);
     controller.abort();
     await expect(api.memoryInbox(target, {}, controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
   });

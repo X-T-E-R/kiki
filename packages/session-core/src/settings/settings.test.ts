@@ -1018,6 +1018,13 @@ describe('settings persistence and validation', () => {
     expect(modelCreateBody('example', baseline).pricing_model).toBeUndefined();
   });
 
+  it('drops a prefilled default effort the user removed from the supported efforts', () => {
+    const row = { ...providerDraft().models[0]!, remoteId: 'gateway-model', supportEfforts: ['low', 'high'], defaultEffort: 'high' };
+    expect(modelCreateBody('example', row).default_effort).toBe('high');
+    expect(modelCreateBody('example', { ...row, supportEfforts: ['low'] }).default_effort).toBeUndefined();
+    expect(modelCreateBody('example', { ...row, supportEfforts: [] }).default_effort).toBe('high');
+  });
+
   it('serializes each model autoCompact independently and keeps omission as inheritance', () => {
     const initial = providerDraft();
     const row = initial.models[0]!;

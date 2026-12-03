@@ -2290,20 +2290,18 @@ export class KikiClient {
       }));
       if (!result.ok) throw new Error(result.error.message);
       if (result.details === undefined) return toDrafts(result.models);
-      return result.details.map((model) => ({
-        id: '',
-        remoteId: model.remote_id,
-        displayName: model.display_name ?? '',
-        maxContextSize: model.max_context_size ?? 0,
-        maxOutputSize: model.max_output_size,
-        defaultEffort: model.default_effort,
-        capabilities: model.capabilities ?? [],
-        supportEfforts: model.support_efforts ?? [],
-        requestIdentityChoice: 'inherit' as const,
-        requestIdentityOverridesJson: '',
-        imageAcceptedTypes: null,
-        imageConvertUnsupported: null,
-      }));
+      return result.details.map((model) => {
+        const [template] = toDrafts([model.remote_id]);
+        return {
+          ...template!,
+          displayName: model.display_name ?? '',
+          maxContextSize: model.max_context_size ?? template!.maxContextSize,
+          maxOutputSize: model.max_output_size,
+          defaultEffort: model.default_effort,
+          capabilities: model.capabilities ?? [],
+          supportEfforts: model.support_efforts ?? [],
+        };
+      });
     } catch (error) {
       // Only transport-level failures (route missing on an older server, or
       // the server unreachable) fall back — the browser-direct fetch can
