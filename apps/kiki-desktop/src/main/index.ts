@@ -392,6 +392,9 @@ if (!singleInstanceLock) {
     show: () => {
       win.show();
     },
+    moveTop: () => {
+      win.moveTop();
+    },
     focus: () => {
       win.focus();
     },

@@ -39,6 +39,7 @@ import type { HostAdapter, HostNotification } from '../host';
 import { browserNotificationPermission, requestBrowserPermission } from '../host/browser';
 import { isVscodeWebview } from '../host/detect';
 import { NotificationPermissionNotAsked, type SystemNotificationPermission } from '../host/notificationPermission';
+import { placeHrefForSpaceKey } from './placeRoutes';
 
 export interface AwayNotifierDeps {
   /** True when the window is hidden, minimized or not focused. */
@@ -72,7 +73,10 @@ export function notificationRoute(notification: AttentionNotification): string {
   const params = new URLSearchParams();
   if (event.interactionId !== undefined) params.set('interaction', event.interactionId);
   else if (event.turnId !== undefined) params.set('turn', event.turnId);
-  return params.size === 0 ? route : `${route}?${params}`;
+  const full = params.size === 0 ? route : `${route}?${params}`;
+  return event.spaceKey !== undefined && event.spaceKey !== ''
+    ? placeHrefForSpaceKey(event.spaceKey, full)
+    : full;
 }
 
 export class AwayNotifier {

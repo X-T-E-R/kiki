@@ -2376,7 +2376,7 @@ export function SessionView({
   const host = useHost();
   const { id } = useParams<{ id: string }>();
   const sessionId = id!;
-  const { client, socket, meta, wsStatus, scopeId } = useConnection();
+  const { client, socket, meta, wsStatus, scopeId, spaceKey, localSpaceKey } = useConnection();
   const sessionDraftKey = useMemo(() => qualifyPlaceDraftKey(scopeId, sessionId), [scopeId, sessionId]);
   const { slots, previewPresentation } = useConversationShell();
   const terminalAvailable = terminalCapabilityAvailable(meta.capabilities);
@@ -5464,10 +5464,13 @@ boundExecution,
     const interaction = state.blocks.find((block): block is ApprovalBlock | QuestionBlock =>
       (pending === 'approval' && block.kind === 'approval' && block.resolution === undefined) ||
       (pending === 'question' && block.kind === 'question' && block.outcome === undefined));
+    const notificationSpaceKey =
+      localSpaceKey !== undefined && localSpaceKey !== spaceKey ? spaceKey : undefined;
     reportAttention([{ sessionId, kind: pending, title: sessionTitle,
+      spaceKey: notificationSpaceKey,
       agentId: interaction?.originUnknown === true ? undefined : interaction?.originAgentId,
       interactionId: interaction?.originUnknown === true ? undefined : interaction?.id }]);
-  }, [sessionId, sessionTitle, state.pendingInteraction, state.blocks]);
+  }, [sessionId, sessionTitle, spaceKey, localSpaceKey, state.pendingInteraction, state.blocks]);
   // The first tail seen on open is history, not news.
   const lastTurnTailRef = useRef<string | null | undefined>(undefined);
   const turnTail = state.transcriptReady ? state.turnTail : undefined;
@@ -5478,8 +5481,10 @@ boundExecution,
     lastTurnTailRef.current = key;
     if (previous === undefined || key === null || key === previous) return;
     if (turnTail?.state !== 'failed') return;
-    reportAttention([{ sessionId, agentId: MAIN_AGENT_ID, turnId: turnTail.turnId, kind: turnTail.state, title: sessionTitle }]);
-  }, [sessionId, sessionTitle, state.transcriptReady, turnTail]);
+    const notificationSpaceKey =
+      localSpaceKey !== undefined && localSpaceKey !== spaceKey ? spaceKey : undefined;
+    reportAttention([{ sessionId, spaceKey: notificationSpaceKey, agentId: MAIN_AGENT_ID, turnId: turnTail.turnId, kind: turnTail.state, title: sessionTitle }]);
+  }, [sessionId, sessionTitle, spaceKey, localSpaceKey, state.transcriptReady, turnTail]);
 
   const composerDisabled = controller === null || queueEdit?.loading === true;
   const modelSource: ModelSource = resolveModelSource(

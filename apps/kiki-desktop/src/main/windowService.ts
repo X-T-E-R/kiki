@@ -25,6 +25,7 @@ export interface ManagedWindowLike {
   restore(): void;
   minimize?(): void;
   show(): void;
+  moveTop?(): void;
   focus(): void;
   hide(): void;
   blurWebView?(): void;
@@ -272,6 +273,9 @@ export class WindowService {
     }
     if (win.isMinimized()) win.restore();
     if (!win.isVisible()) win.show();
+    if (this.platform === 'win32') {
+      win.moveTop?.();
+    }
     win.focus();
     if (this.platform === 'darwin' && !wasVisible) {
       win.focusOnWebView?.();

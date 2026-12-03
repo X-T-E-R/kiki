@@ -5,11 +5,12 @@ import { activeSpace } from '../lib/spaceStorage';
 import { connectionIdOfSpaceKey, remoteConnectionKeys } from '../lib/remoteConnections';
 import { createVisitId, getCurrentVisit, getPreviousVisit, getVisitDelta, getVisitForLocation, isCrossScopeNavigation, markVisitMissing, recordNavigation, type NavScopeIdentity } from '../lib/navHistory';
 import { captureVisitSnapshots } from '../lib/navViewState';
-import { readHomeViewRoute } from '../lib/spaceViewState';
+import { readHomeViewRoute, isSpaceViewRoute } from '../lib/spaceViewState';
 import { openRemoteScopeWindow } from '../lib/navScopeConnection';
 import { launchWindowMode } from '../lib/spaces';
 import { readDesktopPrefs } from '@kiki/session-core/settings';
-import { destinationForLocation, isScopeEntityRoute, markScopeReload, prepareScopeDestination, registerScopeNavigation, requestScopeNavigation, ScopeRestoreError, type ScopeDestination, type ScopeLocation, type ScopeRestoreState } from '../lib/navScope';
+import { destinationForLocation, isScopeEntityRoute, markScopeReload, plainSessionIdForScopeRoute, prepareScopeDestination, registerScopeNavigation, requestScopeNavigation, ScopeRestoreError, type ScopeDestination, type ScopeLocation, type ScopeRestoreState } from '../lib/navScope';
+import { resolveNotificationNavigationTarget } from '../lib/notificationNavigation';
 import { useHost } from '../host';
 import { isDesktopHost } from '../host/host';
 import { useI18n } from '../i18n';
@@ -18,6 +19,7 @@ import { DirtyGuardContext, DirtyGuardStateContext, useDirtyGuardState, type Gua
 import { NavScopeRecovery, type RemoteRecoveryActions } from './NavScopeRecovery';
 
 const PAIRING_SETTINGS_ROUTE = '/settings/spaces#st-card-remote-connections';
+const SILENT_PENDING_INDICATOR_DELAY_MS = 180;
 
 export interface ScopeRestoreValue {
   readonly state: ScopeRestoreState;
@@ -46,8 +48,20 @@ export function NavScopeBoundary({ children }: { readonly children: ReactNode })
     scopeId: connection.scopeId, serverHomeId: connection.meta.server_home_id, connectionRef: connection.connectionRef,
   }), [connection.spaceKey, connection.scopeId, connection.meta.server_home_id, connection.connectionRef]);
   const [state, setState] = useState<ScopeRestoreState>({ phase: 'idle' });
+  const [silentPendingVisible, setSilentPendingVisible] = useState(false);
+  const silentPendingCountRef = useRef(0);
+  const silentPendingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const statePhaseRef = useRef(state.phase);
   statePhaseRef.current = state.phase;
+  const clearSilentPendingIndicator = useCallback(() => {
+    silentPendingCountRef.current = 0;
+    if (silentPendingTimerRef.current !== null) {
+      clearTimeout(silentPendingTimerRef.current);
+      silentPendingTimerRef.current = null;
+    }
+    setSilentPendingVisible(false);
+  }, []);
+  useEffect(() => clearSilentPendingIndicator, [clearSilentPendingIndicator]);
   const tokenRef = useRef<string | undefined>(undefined);
   const acceptedRef = useRef<ScopeDestination | null>(null);
   const verifiedSessionRef = useRef<{ readonly id: string; readonly scopeId: string } | undefined>(undefined);
@@ -97,9 +111,23 @@ export function NavScopeBoundary({ children }: { readonly children: ReactNode })
   };
   const preparationTailRef = useRef<Promise<void>>(Promise.resolve());
   const prepare = useCallback(async (next: ScopeDestination, signal: AbortSignal, requestedLocation?: ScopeLocation, inPlace = false): Promise<void | NavigationRedirect> => {
+    const sameScopeIdentity =
+      !isCrossScopeNavigation(active, next.scope) &&
+      (next.scope.serverHomeId === undefined || next.scope.serverHomeId === active.serverHomeId) &&
+      (next.scope.connectionRef === undefined || next.scope.connectionRef === active.connectionRef);
     const silentPending = !inPlace && requestedLocation === undefined && statePhaseRef.current === 'idle' &&
-      tokenRef.current === undefined && !isCrossScopeNavigation(active, next.scope) &&
-      (next.scope.serverHomeId === undefined || next.scope.serverHomeId === active.serverHomeId);
+      tokenRef.current === undefined && sameScopeIdentity;
+    const retainedSessionId =
+      requestedLocation === undefined &&
+      statePhaseRef.current === 'idle' &&
+      tokenRef.current === undefined &&
+      sameScopeIdentity &&
+      active.serverHomeId !== undefined &&
+      isSpaceViewRoute(next.route)
+        ? plainSessionIdForScopeRoute(next.route)
+        : undefined;
+    const skipValidationForRetainedSession =
+      retainedSessionId !== undefined && connection.hasRetainedSession?.(retainedSessionId) === true;
     const publish = inPlace
       ? () => {}
       : silentPending
@@ -108,6 +136,17 @@ export function NavScopeBoundary({ children }: { readonly children: ReactNode })
             setState(nextState);
           }
         : setState;
+    let trackedSilentPending = false;
+    if (silentPending && !skipValidationForRetainedSession) {
+      trackedSilentPending = true;
+      silentPendingCountRef.current += 1;
+      if (silentPendingTimerRef.current === null) {
+        silentPendingTimerRef.current = setTimeout(() => {
+          silentPendingTimerRef.current = null;
+          if (silentPendingCountRef.current > 0) setSilentPendingVisible(true);
+        }, SILENT_PENDING_INDICATOR_DELAY_MS);
+      }
+    }
     const previous = preparationTailRef.current;
     let release!: () => void;
     preparationTailRef.current = new Promise<void>((resolve) => { release = resolve; });
@@ -120,6 +159,13 @@ export function NavScopeBoundary({ children }: { readonly children: ReactNode })
         signal.throwIfAborted();
         if (source !== null && getVisitDelta(source.visitId, source) !== 0) throw new DOMException('Navigation changed', 'AbortError');
       };
+      if (skipValidationForRetainedSession) {
+        assertCurrent();
+        acceptedRef.current = { ...next, scope: active };
+        verifiedSessionRef.current = undefined;
+        inPlaceHandoffRef.current = inPlace;
+        return;
+      }
       let candidate = next;
       let candidateVisit = requestedLocation === undefined ? null : getVisitForLocation(requestedLocation);
       let skipped = false;
@@ -195,8 +241,16 @@ export function NavScopeBoundary({ children }: { readonly children: ReactNode })
           throw error;
         }
       }
-    } finally { release(); }
-  }, [connection.scopeAdapter, connection.clearScopeReload, active, queryClient]);
+    } finally {
+      if (trackedSilentPending) {
+        silentPendingCountRef.current = Math.max(0, silentPendingCountRef.current - 1);
+        if (silentPendingCountRef.current === 0) {
+          clearSilentPendingIndicator();
+        }
+      }
+      release();
+    }
+  }, [connection.scopeAdapter, connection.clearScopeReload, connection.hasRetainedSession, active, queryClient, clearSilentPendingIndicator]);
   const guard = useDirtyGuardState(location, performNavigation, {
     needsPreparation: (next) => {
       const destination = destinationForLocation(next, active);
@@ -338,18 +392,45 @@ export function NavScopeBoundary({ children }: { readonly children: ReactNode })
   }), [active, guard.value.runAction, guard.navigate, prepare]);
   const activeRef = useRef(active);
   activeRef.current = active;
+  const safeRef = useRef(safe);
+  safeRef.current = safe;
+  const guardCancelRef = useRef(guard.cancel);
+  guardCancelRef.current = guard.cancel;
+  const currentRouteRef = useRef(`${location.pathname}${location.search}${location.hash}`);
+  currentRouteRef.current = `${location.pathname}${location.search}${location.hash}`;
   useEffect(() => host.onNotificationClick?.((route, homeId, scope) => {
     bootAttemptRef.current?.abort();
     bootAttemptRef.current = null;
-    // Old home-only notifications stay local; old route-only notifications belong
-    // to this window. New producers carry the complete captured identity.
-    const targetScope = scope ?? (homeId === undefined ? activeRef.current : { homeId, scopeId: 'local' });
-    void requestScopeNavigation({ scope: targetScope, route }).catch(() => {});
+    const currentActive = activeRef.current;
+    const desktopWindowsMode =
+      isDesktopHost(host) && launchWindowMode(readDesktopPrefs().windowMode) === 'windows';
+    const resolved = resolveNotificationNavigationTarget({
+      active: currentActive,
+      route,
+      homeId,
+      scope,
+      desktopWindowsMode,
+    });
+    const sameVerifiedScope =
+      !isCrossScopeNavigation(currentActive, resolved.scope) &&
+      (resolved.scope.serverHomeId === undefined || resolved.scope.serverHomeId === currentActive.serverHomeId) &&
+      (resolved.scope.connectionRef === undefined || resolved.scope.connectionRef === currentActive.connectionRef);
+    if (
+      sameVerifiedScope &&
+      safeRef.current &&
+      statePhaseRef.current === 'idle' &&
+      resolved.route === currentRouteRef.current
+    ) {
+      guardCancelRef.current();
+      return;
+    }
+    void requestScopeNavigation({ scope: resolved.scope, route: resolved.route }).catch(() => {});
   }), [host]);
 
   const cancel = useCallback((route?: string) => {
     bootAttemptRef.current?.abort();
     guard.cancel();
+    clearSilentPendingIndicator();
     acceptedRef.current = null;
     inPlaceHandoffRef.current = false;
     reloadDispatchedForRef.current = null;
@@ -362,7 +443,7 @@ export function NavScopeBoundary({ children }: { readonly children: ReactNode })
     if (!safe) {
       void rawNavigate(route ?? '/new', { replace: true, state: { kikiNav: { scope: active } } });
     } else if (route !== undefined) void guard.navigate(route);
-  }, [guard.cancel, guard.navigate, safe, connection.clearScopeReload, active, rawNavigate]);
+  }, [guard.cancel, guard.navigate, clearSilentPendingIndicator, safe, connection.clearScopeReload, active, rawNavigate]);
   const retry = useCallback((token?: string) => {
     tokenRef.current = token;
     if (retryRef.current !== null) retryRef.current();
@@ -408,6 +489,16 @@ export function NavScopeBoundary({ children }: { readonly children: ReactNode })
       <DirtyGuardContext.Provider value={guard.value}>
         <div className="relative h-full">
           <div className="h-full" inert={recoveryState.phase !== 'idle'}>{safe || transitioningInPlace ? children : null}</div>
+          {silentPendingVisible && recoveryState.phase === 'idle' ? (
+            <div
+              role="progressbar"
+              aria-busy="true"
+              data-nav-scope-pending
+              className="pointer-events-none absolute inset-x-0 top-0 z-40 h-0.5 overflow-hidden bg-accent/15"
+            >
+              <div className="h-full w-1/3 animate-pulse bg-accent" />
+            </div>
+          ) : null}
           {recoveryState.phase !== 'idle' ? <div className="absolute inset-0 z-50 bg-canvas">
             <NavScopeRecovery state={recoveryState} retry={retry} cancel={cancel} remote={remote} exitSpaceName={localSpaceLabel} />
           </div> : null}

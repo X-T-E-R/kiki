@@ -69,7 +69,8 @@ export class NotificationService extends EventEmitter {
   >();
   private backgroundStatuses: readonly DesktopSpaceStatus[] = [];
   private readonly previousBackgroundPendingByHome = new Map<string, ReadonlySet<string>>();
-  private persistChain: Promise<void> = Promise.resolve();
+  private persistInFlight = false;
+  private persistDirty = false;
   private lastReportedBadgeTotal = -1;
 
   constructor(private readonly deps: NotificationServiceDeps) {
@@ -102,10 +103,8 @@ export class NotificationService extends EventEmitter {
     }
   }
 
-  private schedulePersist(): void {
-    const registryPath = this.deps.registryPath;
-    if (registryPath === undefined) return;
-    const snapshot: PersistedRegistryShape = {
+  private buildPersistSnapshot(): PersistedRegistryShape {
+    return {
       nextNavigationSeq: this.nextNavigationSeq,
       pendingIntent: this.pendingIntent,
       active: [...this.active].map((entry) => ({
@@ -118,9 +117,30 @@ export class NotificationService extends EventEmitter {
         ...(entry.scope !== undefined ? { scope: entry.scope } : {}),
       })),
     };
-    this.persistChain = this.persistChain
-      .then(() => atomicWriteJson(registryPath, snapshot, { preserveDestinationOnError: true }))
-      .catch(() => undefined);
+  }
+
+  private schedulePersist(): void {
+    const registryPath = this.deps.registryPath;
+    if (registryPath === undefined) return;
+    if (this.persistInFlight) {
+      this.persistDirty = true;
+      return;
+    }
+    this.persistInFlight = true;
+    const flush = (): void => {
+      this.persistDirty = false;
+      const snapshot = this.buildPersistSnapshot();
+      void atomicWriteJson(registryPath, snapshot, { preserveDestinationOnError: true })
+        .catch(() => undefined)
+        .finally(() => {
+          if (this.persistDirty) {
+            flush();
+          } else {
+            this.persistInFlight = false;
+          }
+        });
+    };
+    flush();
   }
 
   setPendingRemoteConnectionIntent(connectionId: string): void {
@@ -190,8 +210,8 @@ export class NotificationService extends EventEmitter {
           navigationId: String(this.nextNavigationSeq++),
         };
         this.pendingIntent = intent;
-        this.emit('click', intent);
         void this.deps.onActivateWindow();
+        this.emit('click', intent);
         this.schedulePersist();
       } else {
         void this.deps.onActivateWindow();
@@ -298,6 +318,7 @@ export class NotificationService extends EventEmitter {
   }): Promise<number> {
     const total = this.setBackgroundSpaceStatuses(options.statuses);
     const nameByHomeId = new Map(options.spaces.map((space) => [space.homeId, space.name]));
+    const activeHomeId = options.statuses.find((status) => status.active)?.homeId;
 
     for (const status of options.statuses) {
       if (status.active) {
@@ -311,12 +332,13 @@ export class NotificationService extends EventEmitter {
       const previous = this.previousBackgroundPendingByHome.get(status.homeId);
       this.previousBackgroundPendingByHome.set(status.homeId, currentIds);
 
-      let newlyPending = 0;
+      const newlyPendingIds: string[] = [];
       for (const id of currentIds) {
         if (previous === undefined || !previous.has(id)) {
-          newlyPending += 1;
+          newlyPendingIds.push(id);
         }
       }
+      const newlyPending = newlyPendingIds.length;
 
       if (
         options.spaceWindowMode === 'switch' &&
@@ -324,13 +346,26 @@ export class NotificationService extends EventEmitter {
         newlyPending > 0
       ) {
         const spaceName = nameByHomeId.get(status.homeId) ?? status.homeId;
+        const routeInMainSpa = activeHomeId === 'main' && status.homeId !== 'main';
+        const singleSessionId =
+          status.needsYouSessionIds !== undefined && newlyPendingIds.length === 1
+            ? newlyPendingIds[0]
+            : undefined;
+        const localTargetRoute =
+          singleSessionId !== undefined
+            ? `/s/${encodeURIComponent(singleSessionId)}`
+            : '/activity';
         await this.send({
           title: `Kiki · ${spaceName}`,
           body: options.zh
             ? `${newlyPending} 个会话需要你的输入`
             : `${newlyPending} session(s) need your input`,
-          route: '/activity',
-          homeId: status.homeId,
+          route: routeInMainSpa
+            ? `/h/${encodeURIComponent(status.homeId)}${localTargetRoute}`
+            : localTargetRoute,
+          homeId: routeInMainSpa ? 'main' : status.homeId,
+          ...(routeInMainSpa ? { scope: { homeId: 'main', scopeId: 'local' } } : {}),
+          ...(singleSessionId !== undefined ? { sessionIds: [singleSessionId] } : {}),
         });
       }
     }

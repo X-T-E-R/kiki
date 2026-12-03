@@ -371,6 +371,89 @@ describe('save sink, notifications, prefs, updates, IPC Zod validation, and Elec
     expect(badgeTotals).toEqual([2, 5, 3]);
   });
 
+  it('activates the window before emitting click IPC, coalesces rapid registry persistence, and routes main-space background child alerts in-SPA', async () => {
+    const dir = makeTempDir();
+    const registryPath = join(dir, 'notifications-registry.json');
+    const handles: Array<EventEmitter & NativeNotificationHandle & { closed: boolean }> = [];
+    const order: string[] = [];
+    let intentVisibleAtActivate: unknown;
+
+    const service = new NotificationService({
+      isSupported: () => true,
+      createNotification: () => {
+        const emitter = new EventEmitter();
+        const handle = Object.assign(emitter, {
+          closed: false,
+          show: () => undefined,
+          close: () => {
+            handle.closed = true;
+          },
+        });
+        handles.push(handle);
+        return handle;
+      },
+      onActivateWindow: () => {
+        order.push('activate');
+        intentVisibleAtActivate = service.peekNavigationIntent();
+      },
+      registryPath,
+    });
+
+    service.onClick((intent) => {
+      order.push(`emit:${intent.route}`);
+      service.ackNavigationIntent(intent.navigationId!);
+    });
+
+    await service.send({
+      title: 'Session done',
+      route: '/s/fast-1',
+      scope: { homeId: 'main', scopeId: 'local' },
+      sessionIds: ['fast-1'],
+      deliveryId: 'del-fast-1',
+    });
+
+    handles[0]?.emit('click');
+    expect(order).toEqual(['activate', 'emit:/s/fast-1']);
+    expect(intentVisibleAtActivate).toMatchObject({ route: '/s/fast-1', homeId: 'main' });
+    expect(service.peekNavigationIntent()).toBeNull();
+
+    // Background child-space attention while `main` is active in switch mode routes in-SPA via `/h/:homeId/...`.
+    await service.reconcileBackgroundSpaceAttention({
+      statuses: [
+        { homeId: 'main', active: true, hot: true, pendingCount: 0, busyCount: 0 },
+        { homeId: 'work', active: false, hot: true, pendingCount: 1, busyCount: 0, needsYouSessionIds: ['sess-child-1'] },
+        { homeId: 'lab', active: false, hot: true, pendingCount: 2, busyCount: 0, needsYouSessionIds: ['s-a', 's-b'] },
+      ],
+      spaces: [
+        { homeId: 'main', name: 'Main', path: '/kiki', status: 'running', active: true },
+        { homeId: 'work', name: 'Work', path: '/kiki-work', status: 'background', active: false },
+        { homeId: 'lab', name: 'Lab', path: '/kiki-lab', status: 'background', active: false },
+      ],
+      spaceWindowMode: 'switch',
+      notificationsEnabled: true,
+      zh: false,
+    });
+
+    // Clicking the single-session child-space alert emits `/h/work/s/sess-child-1` under `main` scope.
+    handles[1]?.emit('click');
+    // Clicking the multi-session child-space alert emits `/h/lab/activity` under `main` scope.
+    handles[2]?.emit('click');
+    expect(order).toEqual([
+      'activate',
+      'emit:/s/fast-1',
+      'activate',
+      'emit:/h/work/s/sess-child-1',
+      'activate',
+      'emit:/h/lab/activity',
+    ]);
+
+    // Wait for coalesced registry writes to settle and verify final cleared state on disk.
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    const persisted = JSON.parse(readFileSync(registryPath, 'utf8')) as { pendingIntent: unknown; active: unknown[] };
+    expect(persisted.pendingIntent).toBeNull();
+    expect(persisted.active).toEqual([]);
+  });
+
   it('persists desktop.json atomically, guards isolated-space OAuth, enforces monotonic updateState, and validates updater install selection', async () => {
     const root = makeTempDir();
     const mainHome = join(root, 'main');

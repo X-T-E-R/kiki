@@ -38,6 +38,7 @@ vi.mock('../i18n', () => ({ useI18n: () => ({ locale: 'en', t: (key: string) => 
 interface FixtureValue {
   scopeId: string; connectionRef?: string; client: KikiClient; meta: MetaResponse;
   scopeAdapter: ScopeConnectionAdapter; needsScopeReload: boolean;
+  hasRetainedSession?: (sessionId: string) => boolean;
   localClient: KikiClient; sshLabel: string | null;
   activateLocal(): void;
   restoreLocal(signal?: AbortSignal): Promise<void>;
@@ -76,6 +77,8 @@ let withSpaceSwitcher = false;
 let withAwayNotifications = false;
 let withControlledReload = false;
 let onReloadRequested: (() => void) | undefined;
+let retainedSessions: Set<string>;
+let sessionAbortSignals: Map<string, AbortSignal | undefined>;
 
 function localSelection(home: string): ConnectionSelection {
   return { config: { url: home === 'home-b' ? endpoints.b : endpoints.a, token: 'fixture-local-token' }, persist: false, source: 'desktop', scopeId: 'local' };
@@ -104,6 +107,7 @@ beforeEach(() => {
   requests = []; nativeHome = 'home-a'; failure = null; referenceAlive = true; delay = null; surfaceMounts = 0; reloads = 0;
   recovery = null; guard = undefined; nativeReloadReference = false; entityFailures = new Map(); entityDelays = new Map();
   withSpaceSwitcher = false; withAwayNotifications = false; withControlledReload = false; onReloadRequested = undefined; resetLaunchWindowMode();
+  retainedSessions = new Set(); sessionAbortSignals = new Map();
   vi.spyOn(KikiClient.prototype, 'meta').mockImplementation(async function (this: KikiClient) {
     requests.push(`${this.baseUrl}/api/meta`);
     await delay;
@@ -111,8 +115,9 @@ beforeEach(() => {
     if (failure === 'identity-mismatch') return identity('wrong-server');
     return metaFor(this);
   });
-  vi.spyOn(KikiClient.prototype, 'getSession').mockImplementation(async function (this: KikiClient, id) {
+  vi.spyOn(KikiClient.prototype, 'getSession').mockImplementation(async function (this: KikiClient, id, options) {
     const key = `${this.baseUrl}/api/sessions/${id}`; requests.push(key);
+    sessionAbortSignals.set(key, options?.signal);
     await entityDelays.get(key);
     if (entityFailures.has(key)) throw entityFailures.get(key);
     if (failure === 'entity-offline') throw new Error('isolated entity offline');
@@ -193,6 +198,7 @@ function Fixture({ children }: { children: ReactNode }) {
   }), []);
   const queryClient = useMemo(() => new QueryClient({ defaultOptions: { queries: { retry: false } } }), []);
   const context: FixtureValue = { ...value, scopeAdapter: adapter, needsScopeReload,
+    hasRetainedSession: (sessionId) => retainedSessions.has(sessionId),
     localClient: value.client, sshLabel: value.scopeId.startsWith('ssh:') ? 'Remote' : null,
     activateLocal: () => { void requestScopeNavigation({ scopeId: 'local' }).catch(() => {}); },
     restoreLocal: async (signal = new AbortController().signal) => {
@@ -884,5 +890,123 @@ describe('in-place cross-space DirtyGuard cancellation and non-desktop direct sc
     ).rejects.toThrow();
     await flush();
     expect(recovery?.state).toMatchObject({ phase: 'failed', reason: 'target-missing' });
+  });
+
+  it('skips blocking getSession validation for retained/parked same-scope sessions and treats already-open same-route clicks as 0ms no-ops that cancel stale flights', async () => {
+    retainedSessions.add('parked-target');
+    const router = await mount('/s/shared');
+    const click = vi.mocked(host.onNotificationClick!).mock.calls[0]![0];
+    requests.length = 0;
+
+    // 1. Retained/parked plain session route skips blocking pre-navigation getSession entirely.
+    let resolveDelayed!: () => void;
+    entityDelays.set(
+      `${endpoints.a}/api/sessions/parked-target`,
+      new Promise<void>((resolve) => { resolveDelayed = resolve; }),
+    );
+    await act(async () => { click('/s/parked-target', 'home-a', current.scope); });
+    await flush();
+    expect(router.state.location.pathname).toBe('/s/parked-target');
+    expect(requests.filter((url) => url.endsWith('/api/meta'))).toHaveLength(0);
+    // Only Surface's post-mount effect may fetch; NavScopeBoundary did not block on getSession before navigating.
+    expect(requests.filter((url) => url === `${endpoints.a}/api/sessions/parked-target`)).toHaveLength(1);
+    resolveDelayed();
+
+    // 2. Clicking a slow unparked session, then clicking the already-open session cancels the slow flight with 0 extra network calls.
+    requests.length = 0;
+    let resolveSlow!: () => void;
+    entityDelays.set(
+      `${endpoints.a}/api/sessions/slow-cold`,
+      new Promise<void>((resolve) => { resolveSlow = resolve; }),
+    );
+    await act(async () => { click('/s/slow-cold', 'home-a', current.scope); });
+    await flush();
+    const slowSignal = sessionAbortSignals.get(`${endpoints.a}/api/sessions/slow-cold`);
+    expect(slowSignal).toBeDefined();
+    expect(slowSignal?.aborted).toBe(false);
+
+    const beforeSameRoute = requests.length;
+    await act(async () => { click('/s/parked-target', 'home-a', current.scope); });
+    await flush();
+    expect(slowSignal?.aborted).toBe(true);
+    expect(requests.length).toBe(beforeSameRoute);
+
+    await act(async () => { resolveSlow(); });
+    await flush();
+    expect(router.state.location.pathname).toBe('/s/parked-target');
+  });
+
+  it('shows a non-blocking pending progress bar for slow unparked notification jumps and aborts the previous HTTP request when superseded', async () => {
+    vi.useFakeTimers();
+    try {
+      const router = await mount('/s/shared');
+      const click = vi.mocked(host.onNotificationClick!).mock.calls[0]![0];
+      requests.length = 0;
+
+      let resolveFirst!: () => void;
+      entityDelays.set(
+        `${endpoints.a}/api/sessions/slow-1`,
+        new Promise<void>((resolve) => { resolveFirst = resolve; }),
+      );
+      await act(async () => { click('/s/slow-1', 'home-a', current.scope); });
+      await flush();
+
+      // Immediate: no bar yet, no NavScopeRecovery overlay, no inert lock.
+      expect(container.querySelector('[data-nav-scope-pending]')).toBeNull();
+      expect(container.querySelector('[inert]')).toBeNull();
+
+      // After 180ms: non-blocking progress bar appears so the window never looks frozen.
+      await act(async () => { await vi.advanceTimersByTimeAsync(180); });
+      expect(container.querySelector('[data-nav-scope-pending]')).not.toBeNull();
+      expect(container.querySelector('[inert]')).toBeNull();
+      expect(recovery?.state.phase).toBe('idle');
+
+      // Superseding with a second notification immediately aborts the first AbortSignal and lands on the second.
+      const firstSignal = sessionAbortSignals.get(`${endpoints.a}/api/sessions/slow-1`);
+      expect(firstSignal?.aborted).toBe(false);
+      await act(async () => { click('/s/fast-2', 'home-a', current.scope); });
+      await flush();
+      expect(firstSignal?.aborted).toBe(true);
+      expect(router.state.location.pathname).toBe('/s/fast-2');
+      expect(container.querySelector('[data-nav-scope-pending]')).toBeNull();
+
+      resolveFirst();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('routes child-space and paired-remote notification clicks in-SPA on main in switch mode without prepareSpace or window reload', async () => {
+    writeDesktopPrefs({ windowMode: 'switch' });
+    const mainSelection = localSelection('main');
+    current = {
+      scope: { homeId: 'main', scopeId: 'local', serverHomeId: 'server-a' },
+      selection: mainSelection,
+      client: newClient(mainSelection),
+    };
+    configureSpaceStorage({ homeId: 'main' });
+    nativeHome = 'main';
+    const router = await mount('/s/shared');
+    const click = vi.mocked(host.onNotificationClick!).mock.calls[0]![0];
+    requests.length = 0;
+
+    // 1. Local child space notification routes in-SPA to `/h/work/s/child-1`.
+    await act(async () => { click('/s/child-1', 'work'); });
+    await flush();
+    expect(router.state.location.pathname).toBe('/h/work/s/child-1');
+    expect(host.prepareSpace).not.toHaveBeenCalled();
+    expect(host.switchSpace).not.toHaveBeenCalled();
+    expect(reloads).toBe(0);
+
+    // 2. Paired remote space notification routes in-SPA to `/p/<id>/s/remote-1`.
+    const remoteId = '11111111-1111-4111-8111-111111111111';
+    await act(async () => {
+      click('/s/remote-1', `remote:${remoteId}`, { homeId: `remote:${remoteId}`, scopeId: `remote:${remoteId}` });
+    });
+    await flush();
+    expect(router.state.location.pathname).toBe(`/p/${remoteId}/s/remote-1`);
+    expect(host.prepareSpace).not.toHaveBeenCalled();
+    expect(host.switchSpace).not.toHaveBeenCalled();
+    expect(reloads).toBe(0);
   });
 });

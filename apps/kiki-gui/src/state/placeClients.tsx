@@ -379,6 +379,7 @@ export function PlaceClientProvider({
   children,
 }: PlaceClientProviderProps) {
   const rootConn = useConnection();
+  const controllerRegistry = useOptionalControllerRegistry();
   const host = useHost();
   const location = useLocation();
   const pool = useOptionalPlaceClientPool();
@@ -531,12 +532,12 @@ export function PlaceClientProvider({
           const resolved = await promise;
           if (entry.metaPromise === promise) entry.metaPromise = null;
           return resolved;
-        } catch (err: unknown) {
+        } catch (error: unknown) {
           if (entry.metaPromise === promise) entry.metaPromise = null;
-          if (shared !== null && err instanceof Error && err.name === 'AbortError' && !cancelled) {
+          if (shared !== null && error instanceof Error && error.name === 'AbortError' && !cancelled) {
             return fetchMetaOnce(false);
           }
-          throw err;
+          throw error;
         }
       };
 
@@ -548,25 +549,25 @@ export function PlaceClientProvider({
         let remoteMeta: MetaResponse;
         try {
           remoteMeta = await fetchMetaOnce(!wokeDaemon);
-        } catch (firstErr: unknown) {
+        } catch (error: unknown) {
           if (cancelled) return;
-          if (!wokeDaemon && isLocalHomeMode && isLocalHomeColdError(firstErr) && placesHost.ensureSpaceReady !== undefined) {
+          if (!wokeDaemon && isLocalHomeMode && isLocalHomeColdError(error) && placesHost.ensureSpaceReady !== undefined) {
             const ready = await wakeChildDaemon();
             if (!ready || cancelled) return;
             remoteMeta = await fetchMetaOnce(false);
           } else {
-            throw firstErr;
+            throw error;
           }
         }
         if (cancelled) return;
         validateAndCommit(remoteMeta);
-      } catch (err: unknown) {
+      } catch (error: unknown) {
         if (cancelled) return;
         setMetaState({
           targetKey: targetPoolKey,
           meta: null,
           waking: false,
-          error: err instanceof Error && err.message !== '' ? err.message : t('sidebar.space.fail.unreachable'),
+          error: error instanceof Error && error.message !== '' ? error.message : t('sidebar.space.fail.unreachable'),
         });
       }
     };
@@ -636,6 +637,9 @@ export function PlaceClientProvider({
           throw new Error('SSH profiles must be activated inside the target space window.');
         },
         client: entry.client,
+        hasRetainedSession: controllerRegistry === null
+          ? undefined
+          : (sessionId) => controllerRegistry.hasRetained(sessionId, entry.client),
         localClient: rootConn.localClient ?? rootConn.client,
         klient: entry.client.klient,
         socket: entry.client.klient.terminal,
@@ -677,6 +681,7 @@ export function PlaceClientProvider({
     placeScopeKey,
     wsStatus,
     wsBannerSuppressed,
+    controllerRegistry,
   ]);
 
   if (targetPoolKey === undefined) return <>{children}</>;
