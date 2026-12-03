@@ -955,8 +955,10 @@ export function CatalogRefreshCard() {
         remote_id: choice.model.remote_id,
         display_name: choice.model.display_name,
         max_context_size: context,
+        max_output_size: choice.model.max_output_size,
         capabilities,
         support_efforts: efforts,
+        default_effort: choice.model.default_effort,
         ...protocolCreateField(protocol),
       });
       setSelected('');
@@ -2126,7 +2128,7 @@ function ModelCatalogRowEditor({
             if (event.key === 'ArrowRight') { event.preventDefault(); focusTab(tabs[(index + 1) % tabs.length]!.id); }
             if (event.key === 'ArrowLeft') { event.preventDefault(); focusTab(tabs[(index - 1 + tabs.length) % tabs.length]!.id); }
             if (event.key === 'Home') { event.preventDefault(); focusTab(tabs[0]!.id); }
-            if (event.key === 'End') { event.preventDefault(); focusTab(tabs[tabs.length - 1]!.id); }
+            if (event.key === 'End') { event.preventDefault(); focusTab(tabs.at(-1)!.id); }
           }}>
           {tabs.map((tab) => {
             const selected = activeEditorTab === tab.id;

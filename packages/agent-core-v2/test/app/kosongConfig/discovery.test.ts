@@ -91,6 +91,25 @@ afterEach(() => {
 });
 
 describe('manual provider discovery', () => {
+  it('reads the same explicit gateway metadata from probe and refresh, dropping invalid values and duplicate ids', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ models: [
+      { id: 'team-model', inputTokenLimit: 32768, outputTokenLimit: 0, supportEfforts: ['low', 'high'], defaultEffort: 'low' },
+      { id: 'team-model', inputTokenLimit: 9 },
+      { name: 'models/other', context_window: 1.5, max_tokens: 4096 },
+    ] })));
+    const { host, discovery } = await createHost(sections);
+    try {
+      const probe = await discovery.probeProviderModels({ type: 'openai', base_url: connection.baseUrl, api_key: connection.apiKey });
+      const details = [
+        { remote_id: 'team-model', max_context_size: 32768, support_efforts: ['low', 'high'], default_effort: 'low' },
+        { remote_id: 'other', max_output_size: 4096 },
+      ];
+      expect(probe).toEqual({ ok: true, models: ['team-model', 'other'], details });
+      const refreshed = await discovery.refreshProviderModels({ providerId: 'gateway' });
+      expect(refreshed.discovered?.[0]?.models).toEqual(details);
+    } finally { await host.dispose(); }
+  });
+
   it('refreshes with an explicit runtime variable through the service without copying it into config', async () => {
     vi.stubEnv('EXAMPLE_PROVIDER_KEY', 'runtime-fixture');
     const fetchMock = vi.fn(async () => catalogResponse('remote-new'));

@@ -904,6 +904,9 @@ export class ModelCatalogMutationService
         if (entry.max_context_size !== undefined) {
           assertTokenBudget('max_context_size', entry.max_context_size);
         }
+        if (entry.max_output_size !== undefined) {
+          assertTokenBudget('max_output_size', entry.max_output_size);
+        }
         const record: ModelRecord = { provider: id, model: entry.remote_id, protocol: entry.protocol };
         if (entry.display_name !== undefined) record.displayName = entry.display_name;
         if (entry.max_context_size !== undefined) record.maxContextSize = entry.max_context_size;
@@ -914,6 +917,7 @@ export class ModelCatalogMutationService
         if (entry.support_efforts !== undefined) {
           record.supportEfforts = [...entry.support_efforts];
         }
+        if (entry.default_effort !== undefined) record.defaultEffort = entry.default_effort;
         if (entry.adaptive_thinking !== undefined) {
           record.adaptiveThinking = entry.adaptive_thinking;
         }

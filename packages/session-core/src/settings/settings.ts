@@ -486,6 +486,7 @@ export interface ProviderModelDraft extends RequestIdentityLayerDraft, ImagePoli
   remoteId: string;
   /** `0` means the stored model declares no context size yet. */
   maxContextSize: number;
+  maxOutputSize?: number;
   /** Absolute positive integer tokens; omitted means inherit the existing compaction policy. */
   autoCompact?: number;
   /** Renewal strategy when the model reaches its compaction point; omitted inherits. */
@@ -498,6 +499,7 @@ export interface ProviderModelDraft extends RequestIdentityLayerDraft, ImagePoli
   pricingModel?: string;
   capabilities: string[];
   supportEfforts: string[];
+  defaultEffort?: string;
   behavior?: ModelBehaviorWire;
 }
 
@@ -1696,12 +1698,14 @@ export function providerModelDraftFromCatalog(
     id: model.id,
     remoteId: model.remote_id ?? '',
     maxContextSize: model.max_context_size ?? 0,
+    maxOutputSize: 'max_output_size' in model ? model.max_output_size : undefined,
     autoCompact: model.auto_compact,
     contextStrategy: model.context_strategy,
     displayName: model.display_name ?? '',
     pricingModel: model.pricing_model ?? '',
     capabilities: configured === undefined ? [...DEFAULT_MODEL_CAPABILITIES] : [...configured],
     supportEfforts: [...(model.support_efforts ?? [])],
+    defaultEffort: model.default_effort,
     behavior: model.behavior,
     ...requestIdentityLayerDraftFromPolicy(model.request_identity),
     ...imagePolicyDraftFromWire(model.images),
@@ -1900,6 +1904,8 @@ export function providerModelDraftsEqual(
   return model.id === other.id
     && model.remoteId === other.remoteId
     && model.maxContextSize === other.maxContextSize
+    && model.maxOutputSize === other.maxOutputSize
+    && model.defaultEffort === other.defaultEffort
     && model.autoCompact === other.autoCompact
     && model.contextStrategy === other.contextStrategy
     && model.displayName === other.displayName
@@ -1959,11 +1965,13 @@ export function providerCreateBody(draft: ProviderDraft): CreateProviderRequest 
       return {
         remote_id: model.remoteId,
         max_context_size: model.maxContextSize > 0 ? model.maxContextSize : undefined,
+        max_output_size: model.maxOutputSize,
         auto_compact: model.autoCompact,
         context_strategy: model.contextStrategy,
         display_name: model.displayName || undefined,
         capabilities: model.capabilities.length > 0 ? [...model.capabilities] : undefined,
         support_efforts: model.supportEfforts.length > 0 ? [...model.supportEfforts] : undefined,
+        default_effort: model.defaultEffort,
         request_identity: modelIdentity,
         behavior: model.behavior,
         images: modelImages,
@@ -2022,6 +2030,8 @@ export function modelPatchBody(
   if (draft.maxContextSize !== baseline.maxContextSize) {
     patch.max_context_size = draft.maxContextSize > 0 ? draft.maxContextSize : null;
   }
+  if (draft.maxOutputSize !== baseline.maxOutputSize) patch.max_output_size = draft.maxOutputSize ?? null;
+  if (draft.defaultEffort !== baseline.defaultEffort) patch.default_effort = draft.defaultEffort ?? null;
   if (draft.autoCompact !== baseline.autoCompact) {
     patch.auto_compact = draft.autoCompact ?? null;
   }
@@ -2061,10 +2071,12 @@ export function modelCreateBody(
     display_name: row.displayName.trim() || undefined,
     pricing_model: row.pricingModel?.trim() || undefined,
     max_context_size: row.maxContextSize > 0 ? row.maxContextSize : undefined,
+    max_output_size: row.maxOutputSize,
     auto_compact: row.autoCompact,
     context_strategy: row.contextStrategy,
     capabilities: row.capabilities.length > 0 ? [...row.capabilities] : undefined,
     support_efforts: row.supportEfforts.length > 0 ? [...row.supportEfforts] : undefined,
+    default_effort: row.defaultEffort,
     behavior: row.behavior,
     request_identity: requestIdentity,
     images,

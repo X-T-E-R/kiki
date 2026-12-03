@@ -23,6 +23,8 @@ export const discoveredModelSchema = z.object({
   remote_id: z.string().min(1),
   display_name: z.string().optional(),
   max_context_size: z.number().int().min(1).optional(),
+  max_output_size: z.number().int().min(1).optional(),
+  default_effort: z.string().min(1).optional(),
   capabilities: z.array(z.string()).optional(),
   support_efforts: z.array(z.string()).optional(),
 });

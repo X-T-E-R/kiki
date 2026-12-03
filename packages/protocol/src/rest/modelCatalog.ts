@@ -3,6 +3,7 @@ import { z } from 'zod';
 import {
   createModelRequestSchema,
   createProviderRequestSchema,
+  discoveredModelSchema,
   discoveredProviderModelsSchema,
   getModelResponseSchema,
   modelCatalogItemSchema,
@@ -83,7 +84,11 @@ export const probeProviderRequestSchema = /* @__PURE__ */ z.object({
 export type ProbeProviderRequest = z.infer<typeof probeProviderRequestSchema>;
 
 export const probeProviderResponseSchema = /* @__PURE__ */ z.discriminatedUnion('ok', [
-  z.object({ ok: z.literal(true), models: z.array(z.string().min(1)) }),
+  z.object({
+    ok: z.literal(true),
+    models: z.array(z.string().min(1)),
+    details: z.array(discoveredModelSchema).optional(),
+  }),
   z.object({
     ok: z.literal(false),
     error: z.object({

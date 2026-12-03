@@ -1,4 +1,6 @@
+import { parseProviderModels } from './parseProviderModels';
 import { validateProviderCredential } from './provider-error';
+import type { DiscoveredModel } from './refreshProviderModels';
 
 export interface DraftProviderProbe {
   readonly type: string;
@@ -7,7 +9,7 @@ export interface DraftProviderProbe {
 }
 
 export type DraftProviderProbeResult =
-  | { readonly ok: true; readonly models: string[] }
+  | { readonly ok: true; readonly models: string[]; readonly details: DiscoveredModel[] }
   | {
       readonly ok: false;
       readonly error: {
@@ -58,22 +60,9 @@ export async function probeProviderModels(draft: DraftProviderProbe): Promise<Dr
     };
   }
   try {
-    const payload: unknown = await response.json();
-    if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) throw new TypeError();
-    const record = payload as Record<string, unknown>;
-    const entries = Array.isArray(record['data']) ? record['data'] : record['models'];
-    if (!Array.isArray(entries)) throw new TypeError();
-    const models = [...new Set(entries.map((entry: unknown) => {
-      const raw = typeof entry === 'string' ? entry :
-        entry !== null && typeof entry === 'object' && !Array.isArray(entry)
-          ? (entry as Record<string, unknown>)['id'] ?? (entry as Record<string, unknown>)['name']
-          : undefined;
-      if (typeof raw !== 'string') return '';
-      const id = Array.isArray(record['models']) && raw.startsWith('models/') ? raw.slice(7) : raw;
-      return id.trim();
-    }).filter((id: string) => id.length > 0))];
-    if (models.length === 0) throw new TypeError();
-    return { ok: true, models };
+    const details = parseProviderModels(await response.json());
+    if (details.length === 0) throw new TypeError('Empty models list.');
+    return { ok: true, models: details.map((entry) => entry.remoteId), details };
   } catch {
     return { ok: false, error: { kind: 'other', message: 'Provider returned an invalid or empty models list.' } };
   }
