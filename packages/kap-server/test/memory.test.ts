@@ -460,9 +460,21 @@ describe('memory host_applicability and gardener REST routes over Fastify', () =
       const store = server.core.accessor.get(IMemoryStore);
       await store.prepare?.();
 
-      const patched = await request('PATCH', '/settings', { gardener: { enabled: true, interval_hours: 168 } });
+      const patched = await request('PATCH', '/settings', {
+        gardener: { enabled: true, interval_hours: 168, exclude_paths: ['/tmp/private-vault'] },
+      });
       expect(patched.code).toBe(0);
-      expect(patched.data.gardener).toEqual({ enabled: true, interval_hours: 168 });
+      expect(patched.data.gardener).toEqual({
+        enabled: true,
+        interval_hours: 168,
+        exclude_paths: ['/tmp/private-vault'],
+      });
+
+      const clearedExcludes = await request('PATCH', '/settings', {
+        gardener: { exclude_paths: null },
+      });
+      expect(clearedExcludes.code).toBe(0);
+      expect(clearedExcludes.data.gardener).toEqual({ enabled: true, interval_hours: 168 });
 
       const cleared = await request('PATCH', '/settings', { gardener: null });
       expect(cleared.code).toBe(0);
@@ -523,6 +535,65 @@ describe('memory host_applicability and gardener REST routes over Fastify', () =
       expect(inbox.data.items.some((item: { source: { writer: string }; pending_action?: string }) =>
         item.source.writer === 'consolidator' && item.pending_action === 'archive',
       )).toBe(true);
+
+      const humanBasisExpired = await store.put({
+        action: 'create',
+        scope: { kind: 'global' },
+        type: 'project',
+        title: 'Human basis rollout note',
+        body: 'Human-approved rule.',
+        basis: { kind: 'human', note: 'Direct human statement' },
+        validity: { check: 'Verify window', until: '2020-01-01T00:00:00Z' },
+        source: { writer: 'agent' },
+        reason: 'Seed human basis memory',
+      });
+      const personaExpired = await store.put({
+        action: 'create',
+        scope: { kind: 'persona', personaId: 'companion' },
+        type: 'project',
+        title: 'Persona note',
+        body: 'Persona memory.',
+        basis: { kind: 'observed', note: 'Observed note' },
+        validity: { check: 'Verify window', until: '2020-01-01T00:00:00Z' },
+        source: { writer: 'agent' },
+        reason: 'Seed persona memory',
+      });
+
+      const protectedScan = await request('POST', '/gardener:scan', {
+        scopes: [{ kind: 'global' }, { kind: 'persona', personaId: 'companion' }],
+        exclude_paths: [join(home, 'excluded-zone')],
+      });
+      expect(protectedScan.code).toBe(0);
+      const humanFinding = protectedScan.data.findings.find(
+        (item: { target_id?: string }) => item.target_id === humanBasisExpired.entry.id,
+      );
+      expect(humanFinding?.target_basis_kind).toBe('human');
+
+      const protectedPropose = await request('POST', '/gardener:propose', {
+        protect_human_basis: true,
+        protect_persona_scope: true,
+        proposals: [
+          {
+            action: 'prune',
+            scope: { kind: 'global' },
+            target_id: humanBasisExpired.entry.id,
+            expected_revision: humanBasisExpired.entry.revision,
+            reason: 'Blocked by protect_human_basis',
+          },
+          {
+            action: 'prune',
+            scope: { kind: 'persona', personaId: 'companion' },
+            target_id: personaExpired.entry.id,
+            expected_revision: personaExpired.entry.revision,
+            reason: 'Blocked by protect_persona_scope',
+          },
+        ],
+      });
+      expect(protectedPropose.code).toBe(0);
+      expect(protectedPropose.data.proposed).toBe(0);
+      expect(protectedPropose.data.skipped).toBe(2);
+      expect(protectedPropose.data.results[0]).toMatchObject({ status: 'skipped', code: 'frozen_human_basis' });
+      expect(protectedPropose.data.results[1]).toMatchObject({ status: 'skipped', code: 'frozen_persona_scope' });
     } finally {
       await server.close();
       await rm(home, { force: true, recursive: true });

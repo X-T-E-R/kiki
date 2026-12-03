@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { readFile, realpath, stat } from 'node:fs/promises';
-import { isAbsolute, join, normalize, relative } from 'node:path';
+import { promises as fsPromises } from 'node:fs';
+import { dirname, isAbsolute, join, normalize, posix, relative, resolve, win32 } from 'node:path';
 import { normalizeLiteral, tokenize } from '@kiki/lexical';
 import {
   memoryGardenerProposalItemSchema,
@@ -20,7 +20,7 @@ import {
 import { createDecorator } from '#/_base/di/instantiation';
 import { Disposable } from '#/_base/di/lifecycle';
 import { registerScopedService, ScopeActivation } from '#/_base/di/scope';
-import { isWorkDirKeyForRoot } from '#/_base/utils/workdir-slug';
+import { isWorkDirKeyForRoot, workDirKeyAliases } from '#/_base/utils/workdir-slug';
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import { IConfigService } from '#/app/config/config';
 import { LifecycleScope } from '#/app/scopes';
@@ -30,7 +30,7 @@ import { MEMORY_SECTION, memoryEnabled, type MemoryConfig } from './configSectio
 import { MemoryDomainError, memoryApplicability } from './memoryMetadata';
 import { IMemoryScopes, type MemoryScope } from './memoryScopes';
 import { IMemoryStore, type MemoryEntry } from './memoryStore';
-import { isMemoryPortableForSync, isMemoryVisibleOnHost, resolveMemoryHostId } from './projectIdentityBindings';
+import { isMemoryPortableForSync, isMemoryVisibleOnHost, resolveMemoryHostId, type ProjectBindingRecord } from './projectIdentityBindings';
 
 /** Reserved Stage-2 read-only semantic finding contract. */
 export interface MemoryGardenerSemanticFinding {
@@ -102,6 +102,21 @@ interface ScopedActiveEntry {
   readonly entry: MemoryEntry;
 }
 
+interface AdmittedRoot {
+  readonly rawPath: string;
+  readonly rawKey: string;
+  readonly realPath?: string;
+  readonly realKey?: string;
+  readonly rootErrorCode?: string;
+}
+
+type LocalContainmentResult =
+  | { readonly kind: 'contained'; readonly resolvedPath: string }
+  | { readonly kind: 'excluded' }
+  | { readonly kind: 'outside_admitted_roots' }
+  | { readonly kind: 'missing' }
+  | { readonly kind: 'unverified' };
+
 const GARDENER_STATE_SCOPE = 'memory/gardener';
 const GARDENER_STATE_KEY = 'state.json';
 const MAX_TRACKED_ITEMS = 2_000;
@@ -126,8 +141,170 @@ const POSIX_LOCAL_PATH_PATTERN = /(?:^|[\s`'"([<{])((?:\/Users|\/home|\/opt|\/et
 const HOST_LOCAL_ENDPOINT_PATTERN =
   /\b(?:(?:127\.0\.0\.1|localhost):\d{2,5}|(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})(?::\d{2,5})?)\b/gi;
 
+const MAX_SYMLINK_HOPS = 16;
+const REDACTED_OUTSIDE_ROOT_REF = '<redacted:outside_admitted_roots>';
+
 function hashEvidence(parts: readonly unknown[]): string {
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 24);
+}
+
+function stripWinExtendedPrefix(value: string): string {
+  return /^\\\\\?\\[A-Za-z]:[\\/]/.test(value) ? value.slice(4) : value;
+}
+
+function normalizePathPrefix(rawPath: string): string | undefined {
+  const trimmed = stripWinExtendedPrefix(rawPath.trim());
+  if (trimmed.length === 0) return undefined;
+  if (/^[A-Za-z]:[\\/]/.test(trimmed)) {
+    let slashed = win32.normalize(trimmed).replaceAll('\\', '/').toLowerCase();
+    if (!/^[a-z]:\/$/.test(slashed)) {
+      slashed = slashed.replace(/\/+$/, '');
+    }
+    return slashed;
+  }
+  if (trimmed.startsWith('/')) {
+    let normalized = posix.normalize(trimmed);
+    if (normalized.length > 1) {
+      normalized = normalized.replace(/\/+$/, '');
+    }
+    return normalized;
+  }
+  const resolved = normalize(resolve(trimmed));
+  let slashed = resolved.replaceAll('\\', '/');
+  if (process.platform === 'win32') {
+    slashed = slashed.toLowerCase();
+  }
+  if (slashed.length > 1 && !/^[a-z]:\/$/i.test(slashed)) {
+    slashed = slashed.replace(/\/+$/, '');
+  }
+  return slashed;
+}
+
+function isKeyWithinPrefix(candidateKey: string, prefixKey: string): boolean {
+  if (prefixKey.length === 0) return false;
+  if (candidateKey === prefixKey) return true;
+  if (prefixKey.endsWith('/')) return candidateKey.startsWith(prefixKey);
+  return candidateKey.startsWith(`${prefixKey}/`);
+}
+
+function isKeyWithinAnyPrefix(candidateKey: string, prefixes: ReadonlySet<string>): boolean {
+  for (const prefix of prefixes) {
+    if (isKeyWithinPrefix(candidateKey, prefix)) return true;
+  }
+  return false;
+}
+
+function isPathWithinAnyPrefix(candidatePath: string, prefixes: ReadonlySet<string>): boolean {
+  const key = normalizePathPrefix(candidatePath);
+  return key !== undefined && isKeyWithinAnyPrefix(key, prefixes);
+}
+
+function mapExcludedPrefixForRealRoot(excludedKey: string, rawRootKey: string, realRootKey: string): string | undefined {
+  if (!isKeyWithinPrefix(excludedKey, rawRootKey)) return undefined;
+  if (excludedKey === rawRootKey) return realRootKey;
+  const suffix = rawRootKey.endsWith('/') ? excludedKey.slice(rawRootKey.length) : excludedKey.slice(rawRootKey.length + 1);
+  return realRootKey.endsWith('/') ? `${realRootKey}${suffix}` : `${realRootKey}/${suffix}`;
+}
+
+function findMatchingAdmittedRoot(
+  candidateKey: string,
+  admittedRoots: readonly AdmittedRoot[],
+): { readonly root: AdmittedRoot; readonly matchMode: 'raw' | 'real'; readonly matchedLength: number } | undefined {
+  let best: { readonly root: AdmittedRoot; readonly matchMode: 'raw' | 'real'; readonly matchedLength: number } | undefined;
+  for (const root of admittedRoots) {
+    if (isKeyWithinPrefix(candidateKey, root.rawKey)) {
+      if (best === undefined || root.rawKey.length > best.matchedLength) {
+        best = { root, matchMode: 'raw', matchedLength: root.rawKey.length };
+      }
+    }
+    if (root.realKey !== undefined && isKeyWithinPrefix(candidateKey, root.realKey)) {
+      if (best === undefined || root.realKey.length > best.matchedLength) {
+        best = { root, matchMode: 'real', matchedLength: root.realKey.length };
+      }
+    }
+  }
+  return best;
+}
+
+async function resolveContainedLocalPath(
+  targetPath: string,
+  admittedRoots: readonly AdmittedRoot[],
+  excludedPrefixes: ReadonlySet<string>,
+  remainingHops = MAX_SYMLINK_HOPS,
+): Promise<LocalContainmentResult> {
+  const cleanedTarget = stripWinExtendedPrefix(targetPath.trim());
+  const candidateKey = normalizePathPrefix(cleanedTarget);
+  if (candidateKey === undefined) return { kind: 'outside_admitted_roots' };
+  if (isKeyWithinAnyPrefix(candidateKey, excludedPrefixes)) return { kind: 'excluded' };
+
+  const matched = findMatchingAdmittedRoot(candidateKey, admittedRoots);
+  if (matched === undefined) return { kind: 'outside_admitted_roots' };
+
+  const { root, matchMode } = matched;
+  if (root.realPath === undefined) {
+    return root.rootErrorCode === 'ENOENT' || root.rootErrorCode === 'ENOTDIR'
+      ? { kind: 'missing' }
+      : { kind: 'unverified' };
+  }
+
+  const matchBase = matchMode === 'real' ? root.realPath : root.rawPath;
+  const rel = relative(matchBase, normalize(cleanedTarget));
+  if (rel.startsWith('..') || isAbsolute(rel)) return { kind: 'outside_admitted_roots' };
+  const segments = rel.length === 0 ? [] : rel.split(/[\\/]+/).filter((seg) => seg.length > 0 && seg !== '.');
+  if (segments.some((seg) => seg === '..')) return { kind: 'outside_admitted_roots' };
+
+  let current = root.realPath;
+  for (const segment of segments) {
+    current = join(current, segment);
+    const currentKey = normalizePathPrefix(current);
+    if (currentKey !== undefined && isKeyWithinAnyPrefix(currentKey, excludedPrefixes)) {
+      return { kind: 'excluded' };
+    }
+    let info: Awaited<ReturnType<typeof fsPromises.lstat>>;
+    try {
+      info = await fsPromises.lstat(current);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      return code === 'ENOENT' || code === 'ENOTDIR' ? { kind: 'missing' } : { kind: 'unverified' };
+    }
+    if (info.isSymbolicLink()) {
+      if (remainingHops <= 0) return { kind: 'unverified' };
+      let rawLink: string;
+      try {
+        rawLink = await fsPromises.readlink(current);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        return code === 'ENOENT' || code === 'ENOTDIR' ? { kind: 'missing' } : { kind: 'unverified' };
+      }
+      const cleanedLink = stripWinExtendedPrefix(rawLink.trim());
+      if (UNC_OR_REMOTE_PATTERN.test(cleanedLink)) return { kind: 'outside_admitted_roots' };
+      const resolvedLink = isAbsolute(cleanedLink) ? normalize(cleanedLink) : resolve(dirname(current), cleanedLink);
+      const hop = await resolveContainedLocalPath(resolvedLink, admittedRoots, excludedPrefixes, remainingHops - 1);
+      if (hop.kind !== 'contained') return hop;
+      current = hop.resolvedPath;
+    } else {
+      let resolvedSegment: string;
+      try {
+        resolvedSegment = normalize(stripWinExtendedPrefix(await fsPromises.realpath(current)));
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        return code === 'ENOENT' || code === 'ENOTDIR' ? { kind: 'missing' } : { kind: 'unverified' };
+      }
+      const resolvedKey = normalizePathPrefix(resolvedSegment);
+      if (resolvedKey === undefined) return { kind: 'outside_admitted_roots' };
+      if (isKeyWithinAnyPrefix(resolvedKey, excludedPrefixes)) return { kind: 'excluded' };
+      if (findMatchingAdmittedRoot(resolvedKey, admittedRoots) === undefined) {
+        return { kind: 'outside_admitted_roots' };
+      }
+      current = resolvedSegment;
+    }
+  }
+
+  const finalKey = normalizePathPrefix(current);
+  if (finalKey === undefined) return { kind: 'outside_admitted_roots' };
+  if (isKeyWithinAnyPrefix(finalKey, excludedPrefixes)) return { kind: 'excluded' };
+  if (findMatchingAdmittedRoot(finalKey, admittedRoots) === undefined) return { kind: 'outside_admitted_roots' };
+  return { kind: 'contained', resolvedPath: current };
 }
 
 function contentTokenSet(text: string): ReadonlySet<string> {
@@ -454,8 +631,108 @@ export class MemoryGardenerService extends Disposable implements IMemoryGardener
     return updated;
   }
 
+  private readMemoryConfig(): MemoryConfig | undefined {
+    try {
+      return this.config.get<MemoryConfig>(MEMORY_SECTION);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async isWorkspaceMemoryEnabled(
+    workspaceId: string,
+    memoryConfig: MemoryConfig | undefined,
+    catalog: WorkspaceCatalog | undefined,
+    bindings: readonly ProjectBindingRecord[],
+  ): Promise<boolean> {
+    if (memoryConfig === undefined) return true;
+    if (!memoryEnabled(memoryConfig, workspaceId)) return false;
+    const candidateIds = new Set<string>([workspaceId]);
+    if (this.scopes.resolveCanonicalWorkspaceId !== undefined) {
+      try {
+        const canonical = await this.scopes.resolveCanonicalWorkspaceId(workspaceId, true, true);
+        candidateIds.add(canonical);
+      } catch {
+      }
+    }
+    if (this.scopes.resolveReadBases !== undefined) {
+      try {
+        const bases = await this.scopes.resolveReadBases({ kind: 'workspace', workspaceId }, true);
+        for (const base of bases) {
+          const match = /^memory\/workspaces\/([^/]+)/.exec(base);
+          if (match !== null) candidateIds.add(match[1]!);
+        }
+      } catch {
+      }
+    }
+    for (const binding of bindings) {
+      const aliases = binding.rootPath.trim().length > 0 ? workDirKeyAliases(binding.rootPath) : [];
+      if (
+        candidateIds.has(binding.projectId) ||
+        candidateIds.has(binding.workDirKey) ||
+        aliases.some((alias) => candidateIds.has(alias))
+      ) {
+        candidateIds.add(binding.projectId);
+        candidateIds.add(binding.workDirKey);
+        for (const alias of aliases) candidateIds.add(alias);
+      }
+    }
+    for (const ws of catalog?.workspaces ?? []) {
+      const rootTrimmed = ws.root.trim();
+      const aliases = rootTrimmed.length > 0 ? workDirKeyAliases(rootTrimmed) : [];
+      const matches =
+        candidateIds.has(ws.id) ||
+        aliases.some((alias) => candidateIds.has(alias));
+      if (matches) {
+        candidateIds.add(ws.id);
+        for (const alias of aliases) candidateIds.add(alias);
+      }
+    }
+    for (const id of candidateIds) {
+      if (!memoryEnabled(memoryConfig, id)) return false;
+    }
+    return true;
+  }
+
+  private isCatalogWorkspaceMemoryEnabled(
+    ws: { readonly id: string; readonly root: string },
+    memoryConfig: MemoryConfig | undefined,
+    bindings: readonly ProjectBindingRecord[],
+  ): boolean {
+    if (memoryConfig === undefined) return true;
+    if (!memoryEnabled(memoryConfig, ws.id)) return false;
+    const rootTrimmed = ws.root.trim();
+    const aliases = rootTrimmed.length > 0 ? workDirKeyAliases(rootTrimmed) : [];
+    for (const alias of aliases) {
+      if (!memoryEnabled(memoryConfig, alias)) return false;
+    }
+    for (const binding of bindings) {
+      const bindingAliases = binding.rootPath.trim().length > 0 ? workDirKeyAliases(binding.rootPath) : [];
+      const matches =
+        binding.workDirKey === ws.id ||
+        binding.projectId === ws.id ||
+        aliases.includes(binding.workDirKey) ||
+        aliases.includes(binding.projectId) ||
+        bindingAliases.includes(ws.id) ||
+        bindingAliases.some((alias) => aliases.includes(alias));
+      if (matches) {
+        if (
+          !memoryEnabled(memoryConfig, binding.projectId) ||
+          !memoryEnabled(memoryConfig, binding.workDirKey) ||
+          bindingAliases.some((alias) => !memoryEnabled(memoryConfig, alias))
+        ) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
   private async resolveScanScopes(
     input: MemoryGardenerScanRequest,
+    memoryConfig: MemoryConfig | undefined,
+    catalog: WorkspaceCatalog | undefined,
+    bindings: readonly ProjectBindingRecord[],
   ): Promise<readonly { readonly scope: MemoryScope; readonly scopeKey: string }[]> {
     const rawScopes: MemoryScope[] = [];
     if (input.scopes !== undefined && input.scopes.length > 0) {
@@ -474,6 +751,12 @@ export class MemoryGardenerService extends Disposable implements IMemoryGardener
     }
     const deduped = new Map<string, { readonly scope: MemoryScope; readonly scopeKey: string }>();
     for (const scope of rawScopes) {
+      if (
+        (scope.kind === 'workspace' || scope.kind === 'persona_workspace') &&
+        !(await this.isWorkspaceMemoryEnabled(scope.workspaceId, memoryConfig, catalog, bindings))
+      ) {
+        continue;
+      }
       const scopeKey = await this.canonicalScopeKey(scope, true);
       if (!deduped.has(scopeKey)) {
         deduped.set(scopeKey, { scope, scopeKey });
@@ -485,25 +768,40 @@ export class MemoryGardenerService extends Disposable implements IMemoryGardener
   private async readAuthoritativeFile(
     filePath: string,
     allowedRoot: string,
+    excludedPrefixes: ReadonlySet<string>,
     fileCache: Map<string, readonly AuthoritativeParagraph[]>,
   ): Promise<readonly AuthoritativeParagraph[]> {
     const normalized = normalize(filePath);
     const cacheKey = `${normalize(allowedRoot)}\0${normalized}`;
     const cached = fileCache.get(cacheKey);
     if (cached !== undefined) return cached;
+    if (isPathWithinAnyPrefix(normalized, excludedPrefixes) || isPathWithinAnyPrefix(allowedRoot, excludedPrefixes)) {
+      fileCache.set(cacheKey, []);
+      return [];
+    }
     try {
-      const [resolvedRoot, resolvedFile] = await Promise.all([realpath(allowedRoot), realpath(normalized)]);
+      const [resolvedRoot, resolvedFile] = await Promise.all([
+        fsPromises.realpath(allowedRoot),
+        fsPromises.realpath(normalized),
+      ]);
+      if (
+        isPathWithinAnyPrefix(resolvedRoot, excludedPrefixes) ||
+        isPathWithinAnyPrefix(resolvedFile, excludedPrefixes)
+      ) {
+        fileCache.set(cacheKey, []);
+        return [];
+      }
       const rel = relative(resolvedRoot, resolvedFile);
       if (rel.length === 0 || rel.startsWith('..') || isAbsolute(rel)) {
         fileCache.set(cacheKey, []);
         return [];
       }
-      const info = await stat(resolvedFile);
+      const info = await fsPromises.stat(resolvedFile);
       if (!info.isFile() || info.size === 0 || info.size > MAX_AUTHORITATIVE_BYTES) {
         fileCache.set(cacheKey, []);
         return [];
       }
-      const content = await readFile(resolvedFile, 'utf8');
+      const content = await fsPromises.readFile(resolvedFile, 'utf8');
       const parsed = parseAuthoritativeParagraphs(normalized, content);
       fileCache.set(cacheKey, parsed);
       return parsed;
@@ -513,9 +811,41 @@ export class MemoryGardenerService extends Disposable implements IMemoryGardener
     }
   }
 
+  private async collectWorkspaceRootsForScope(
+    scope: MemoryScope,
+    catalog: WorkspaceCatalog | undefined,
+    memoryConfig: MemoryConfig | undefined,
+    bindings: readonly ProjectBindingRecord[],
+  ): Promise<readonly string[]> {
+    if (scope.kind !== 'workspace' && scope.kind !== 'persona_workspace') return [];
+    const readBases = this.scopes.resolveReadBases !== undefined
+      ? await this.scopes.resolveReadBases(scope, true)
+      : [await this.scopes.resolve(scope, true)];
+    const workspaceIds = new Set<string>([scope.workspaceId]);
+    for (const base of readBases) {
+      const match = /^memory\/workspaces\/([^/]+)/.exec(base);
+      if (match !== null) workspaceIds.add(match[1]!);
+    }
+    const roots: string[] = [];
+    for (const ws of catalog?.workspaces ?? []) {
+      if (ws.root.trim().length === 0) continue;
+      if (!this.isCatalogWorkspaceMemoryEnabled(ws, memoryConfig, bindings)) continue;
+      const matches =
+        workspaceIds.has(ws.id) ||
+        [...workspaceIds].some((id) => isWorkDirKeyForRoot(id, ws.root));
+      if (matches) {
+        roots.push(ws.root);
+      }
+    }
+    return roots;
+  }
+
   private async loadAuthoritativeParagraphsForScope(
     scope: MemoryScope,
     catalog: WorkspaceCatalog | undefined,
+    memoryConfig: MemoryConfig | undefined,
+    bindings: readonly ProjectBindingRecord[],
+    excludedPrefixes: ReadonlySet<string>,
     fileCache: Map<string, readonly AuthoritativeParagraph[]>,
   ): Promise<readonly AuthoritativeParagraph[]> {
     const candidates = new Map<string, { readonly filePath: string; readonly allowedRoot: string }>();
@@ -524,34 +854,68 @@ export class MemoryGardenerService extends Disposable implements IMemoryGardener
       filePath: homeAgents,
       allowedRoot: this.bootstrap.homeDir,
     });
-    if (scope.kind === 'workspace' || scope.kind === 'persona_workspace') {
-      const readBases = this.scopes.resolveReadBases !== undefined
-        ? await this.scopes.resolveReadBases(scope, true)
-        : [await this.scopes.resolve(scope, true)];
-      const workspaceIds = new Set<string>([scope.workspaceId]);
-      for (const base of readBases) {
-        const match = /^memory\/workspaces\/([^/]+)/.exec(base);
-        if (match !== null) workspaceIds.add(match[1]!);
-      }
-      for (const ws of catalog?.workspaces ?? []) {
-        if (ws.root.trim().length === 0) continue;
-        const matches =
-          workspaceIds.has(ws.id) ||
-          [...workspaceIds].some((id) => isWorkDirKeyForRoot(id, ws.root));
-        if (matches) {
-          const wsAgents = normalize(join(ws.root, 'AGENTS.md'));
-          candidates.set(`${normalize(ws.root)}\0${wsAgents}`, {
-            filePath: wsAgents,
-            allowedRoot: ws.root,
-          });
-        }
-      }
+    const matchedRoots = await this.collectWorkspaceRootsForScope(scope, catalog, memoryConfig, bindings);
+    for (const root of matchedRoots) {
+      const wsAgents = normalize(join(root, 'AGENTS.md'));
+      candidates.set(`${normalize(root)}\0${wsAgents}`, {
+        filePath: wsAgents,
+        allowedRoot: root,
+      });
     }
     const paragraphs: AuthoritativeParagraph[] = [];
     for (const candidate of candidates.values()) {
-      paragraphs.push(...(await this.readAuthoritativeFile(candidate.filePath, candidate.allowedRoot, fileCache)));
+      paragraphs.push(
+        ...(await this.readAuthoritativeFile(candidate.filePath, candidate.allowedRoot, excludedPrefixes, fileCache)),
+      );
     }
     return paragraphs;
+  }
+
+  private async buildAdmittedRoots(
+    rawRoots: readonly string[],
+    excludedPrefixes: Set<string>,
+    admittedRootCache: Map<string, AdmittedRoot | null>,
+  ): Promise<readonly AdmittedRoot[]> {
+    const deduped = new Map<string, AdmittedRoot>();
+    for (const rawRoot of rawRoots) {
+      const trimmed = rawRoot.trim();
+      if (trimmed.length === 0) continue;
+      const normalized = normalize(trimmed);
+      const rawKey = normalizePathPrefix(normalized);
+      if (rawKey === undefined || isKeyWithinAnyPrefix(rawKey, excludedPrefixes)) continue;
+      let resolved = admittedRootCache.get(rawKey);
+      if (resolved === undefined) {
+        let realPath: string | undefined;
+        let realKey: string | undefined;
+        let rootErrorCode: string | undefined;
+        try {
+          const rp = await fsPromises.realpath(normalized);
+          realPath = normalize(stripWinExtendedPrefix(rp));
+          realKey = normalizePathPrefix(realPath);
+        } catch (error) {
+          rootErrorCode = (error as NodeJS.ErrnoException).code;
+        }
+        if (realKey !== undefined && isKeyWithinAnyPrefix(realKey, excludedPrefixes)) {
+          admittedRootCache.set(rawKey, null);
+          continue;
+        }
+        if (realKey !== undefined && realKey !== rawKey) {
+          const mappedPrefixes: string[] = [];
+          for (const existing of excludedPrefixes) {
+            const mapped = mapExcludedPrefixForRealRoot(existing, rawKey, realKey);
+            if (mapped !== undefined) mappedPrefixes.push(mapped);
+          }
+          for (const mapped of mappedPrefixes) excludedPrefixes.add(mapped);
+        }
+        resolved = { rawPath: normalized, rawKey, realPath, realKey, rootErrorCode };
+        admittedRootCache.set(rawKey, resolved);
+      }
+      if (resolved === null) continue;
+      if (!deduped.has(resolved.rawKey)) {
+        deduped.set(resolved.rawKey, resolved);
+      }
+    }
+    return [...deduped.values()];
   }
 
   private async readScanScopes(
@@ -567,6 +931,10 @@ export class MemoryGardenerService extends Disposable implements IMemoryGardener
     signal?.throwIfAborted();
     const activeByScope = new Map<string, { readonly scope: MemoryScope; readonly entries: MemoryEntry[] }>();
     const pendingByScope = new Map<string, Set<string>>();
+    if (targetScopes.length === 0) {
+      const generation = (await this.store.checkpoint?.()) ?? '0';
+      return { generation, activeByScope, pendingByScope };
+    }
     const scopeKeyBySerialized = new Map<string, string>();
     for (const { scope, scopeKey } of targetScopes) {
       activeByScope.set(scopeKey, { scope, entries: [] });
@@ -610,16 +978,56 @@ export class MemoryGardenerService extends Disposable implements IMemoryGardener
     signal?.throwIfAborted();
     const input = memoryGardenerScanRequestSchema.parse(rawInput);
     const hostId = this.resolveHostId();
-    const targetScopes = await this.resolveScanScopes(input);
+    const memoryConfig = this.readMemoryConfig();
+    const catalog = await this.workspaces.load();
+    const bindings = (await this.scopes.listProjectBindings?.()) ?? [];
+    const targetScopes = await this.resolveScanScopes(input, memoryConfig, catalog, bindings);
     const { generation, activeByScope, pendingByScope } = await this.readScanScopes(targetScopes, hostId, signal);
 
     signal?.throwIfAborted();
     const state = await this.withStateLock(async () =>
       this.reconcileDismissals(await this.loadState(), activeByScope, pendingByScope, false),
     );
-    const catalog = targetScopes.some(({ scope }) => scope.kind === 'workspace' || scope.kind === 'persona_workspace')
-      ? await this.workspaces.load()
-      : undefined;
+    const rawExcludedPaths: string[] = [
+      ...(memoryConfig?.gardener?.exclude_paths ?? []),
+      ...(input.exclude_paths ?? []),
+    ];
+    const excludedPrefixes = new Set<string>();
+    const enabledCatalogWorkspaceRoots: string[] = [];
+    for (const ws of catalog?.workspaces ?? []) {
+      const rootTrimmed = ws.root.trim();
+      if (rootTrimmed.length === 0) continue;
+      if (this.isCatalogWorkspaceMemoryEnabled(ws, memoryConfig, bindings)) {
+        enabledCatalogWorkspaceRoots.push(rootTrimmed);
+      } else {
+        rawExcludedPaths.push(rootTrimmed);
+      }
+    }
+    for (const rawExcluded of rawExcludedPaths) {
+      const normalized = normalizePathPrefix(rawExcluded);
+      if (normalized === undefined) continue;
+      excludedPrefixes.add(normalized);
+      const trimmed = stripWinExtendedPrefix(rawExcluded.trim());
+      const isForeignOsPath =
+        (process.platform === 'win32' && trimmed.startsWith('/')) ||
+        (process.platform !== 'win32' && /^[A-Za-z]:[\\/]/.test(trimmed));
+      if (isForeignOsPath) continue;
+      try {
+        const localExcluded = isAbsolute(trimmed) ? normalize(trimmed) : normalize(resolve(trimmed));
+        const realExcluded = normalize(stripWinExtendedPrefix(await fsPromises.realpath(localExcluded)));
+        const realExcludedKey = normalizePathPrefix(realExcluded);
+        if (realExcludedKey !== undefined) {
+          excludedPrefixes.add(realExcludedKey);
+        }
+      } catch {
+      }
+    }
+    const admittedRootCache = new Map<string, AdmittedRoot | null>();
+    const globalAdmittedRoots = await this.buildAdmittedRoots(
+      [this.bootstrap.homeDir, ...enabledCatalogWorkspaceRoots],
+      excludedPrefixes,
+      admittedRootCache,
+    );
     const authoritativeFileCache = new Map<string, readonly AuthoritativeParagraph[]>();
     signal?.throwIfAborted();
 
@@ -634,19 +1042,29 @@ export class MemoryGardenerService extends Disposable implements IMemoryGardener
     }> = [];
     const scopeSummaries: MemoryGardenerScopeSummary[] = [];
     const allActive: ScopedActiveEntry[] = [];
-    const pathStatCache = new Map<string, 'exists' | 'missing' | 'unverified'>();
+    const pathStatCache = new Map<string, 'exists' | 'missing' | 'unverified' | 'excluded' | 'outside_admitted_roots'>();
 
-    const probeLocalPath = async (localPath: string): Promise<'exists' | 'missing' | 'unverified'> => {
-      const cached = pathStatCache.get(localPath);
+    const probeLocalPath = async (
+      localPath: string,
+      admittedRoots: readonly AdmittedRoot[],
+    ): Promise<'exists' | 'missing' | 'unverified' | 'excluded' | 'outside_admitted_roots'> => {
+      const rootFingerprint = admittedRoots.map((root) => root.rawKey).join('\0');
+      const cacheKey = `${rootFingerprint}\u0001${localPath}`;
+      const cached = pathStatCache.get(cacheKey);
       if (cached !== undefined) return cached;
+      const containment = await resolveContainedLocalPath(localPath, admittedRoots, excludedPrefixes);
+      if (containment.kind !== 'contained') {
+        pathStatCache.set(cacheKey, containment.kind);
+        return containment.kind;
+      }
       try {
-        await stat(localPath);
-        pathStatCache.set(localPath, 'exists');
+        await fsPromises.stat(containment.resolvedPath);
+        pathStatCache.set(cacheKey, 'exists');
         return 'exists';
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
         const verdict = code === 'ENOENT' || code === 'ENOTDIR' ? 'missing' : 'unverified';
-        pathStatCache.set(localPath, verdict);
+        pathStatCache.set(cacheKey, verdict);
         return verdict;
       }
     };
@@ -666,7 +1084,25 @@ export class MemoryGardenerService extends Disposable implements IMemoryGardener
     };
 
     for (const [scopeKey, { scope, entries }] of activeByScope) {
-      const authoritativeParagraphs = await this.loadAuthoritativeParagraphsForScope(scope, catalog, authoritativeFileCache);
+      const authoritativeParagraphs = await this.loadAuthoritativeParagraphsForScope(
+        scope,
+        catalog,
+        memoryConfig,
+        bindings,
+        excludedPrefixes,
+        authoritativeFileCache,
+      );
+      const scopeAdmittedRoots =
+        scope.kind === 'workspace' || scope.kind === 'persona_workspace'
+          ? await this.buildAdmittedRoots(
+              [
+                this.bootstrap.homeDir,
+                ...(await this.collectWorkspaceRootsForScope(scope, catalog, memoryConfig, bindings)),
+              ],
+              excludedPrefixes,
+              admittedRootCache,
+            )
+          : globalAdmittedRoots;
       const sortedEntries = [...entries].toSorted((a, b) => a.id.localeCompare(b.id));
       const softCap = input.soft_caps?.[scope.kind] ?? DEFAULT_SOFT_CAPS[scope.kind];
       const frozenCount = sortedEntries.filter((entry) => entry.pinned || entry.source.writer === 'user').length;
@@ -724,6 +1160,7 @@ export class MemoryGardenerService extends Disposable implements IMemoryGardener
             target_id: entry.id,
             target_title: entry.title,
             target_revision: entry.revision,
+            target_basis_kind: entry.basis?.kind,
             related_ids: [],
             summary: `Expired entry (${entry.validity.until}) is still active.`,
             evidence,
@@ -745,10 +1182,28 @@ export class MemoryGardenerService extends Disposable implements IMemoryGardener
           const classified = classifyLocalRef(rawRef);
           if (classified.kind === 'ignore') continue;
           if (classified.kind === 'unverified') {
+            if (
+              classified.reason === 'foreign_os_path' &&
+              isPathWithinAnyPrefix(stripLineSuffix(rawRef.trim()), excludedPrefixes)
+            ) {
+              continue;
+            }
             unverifiedRefs.push({ scope, entry_id: entry.id, ref: rawRef, reason: classified.reason });
             continue;
           }
-          const verdict = await probeLocalPath(classified.path);
+          const verdict = await probeLocalPath(classified.path, scopeAdmittedRoots);
+          if (verdict === 'excluded') {
+            continue;
+          }
+          if (verdict === 'outside_admitted_roots') {
+            unverifiedRefs.push({
+              scope,
+              entry_id: entry.id,
+              ref: REDACTED_OUTSIDE_ROOT_REF,
+              reason: 'outside_admitted_roots',
+            });
+            continue;
+          }
           if (verdict === 'missing') {
             brokenRefs.push({
               kind: 'path',
@@ -776,6 +1231,7 @@ export class MemoryGardenerService extends Disposable implements IMemoryGardener
             target_id: entry.id,
             target_title: entry.title,
             target_revision: entry.revision,
+            target_basis_kind: entry.basis?.kind,
             related_ids: [],
             summary: `${brokenRefs.length} referenced local path(s) no longer exist on this host.`,
             evidence: brokenRefs,
@@ -825,6 +1281,7 @@ export class MemoryGardenerService extends Disposable implements IMemoryGardener
               target_id: entry.id,
               target_title: entry.title,
               target_revision: entry.revision,
+              target_basis_kind: entry.basis?.kind,
               related_ids: [],
               summary: `Entry substantially overlaps authoritative instructions at ${locator}.`,
               evidence,
@@ -842,7 +1299,26 @@ export class MemoryGardenerService extends Disposable implements IMemoryGardener
         }
 
         if (isMemoryPortableForSync(entry)) {
-          const signals = extractHostSignals(entry.title, entry.body);
+          const sanitizedSignals = new Set<string>();
+          for (const signalText of extractHostSignals(entry.title, entry.body)) {
+            const classified = classifyLocalRef(signalText);
+            if (classified.kind === 'local') {
+              const verdict = await probeLocalPath(classified.path, scopeAdmittedRoots);
+              if (verdict === 'excluded') continue;
+              if (verdict === 'outside_admitted_roots') {
+                sanitizedSignals.add(REDACTED_OUTSIDE_ROOT_REF);
+                continue;
+              }
+            } else if (
+              classified.kind === 'unverified' &&
+              classified.reason === 'foreign_os_path' &&
+              isPathWithinAnyPrefix(stripLineSuffix(signalText.trim()), excludedPrefixes)
+            ) {
+              continue;
+            }
+            sanitizedSignals.add(signalText);
+          }
+          const signals = [...sanitizedSignals];
           if (signals.length > 0) {
             const evidence: MemoryGardenerEvidence[] = signals.slice(0, 5).map((signalText) => ({
               kind: 'host_signal',
@@ -859,6 +1335,7 @@ export class MemoryGardenerService extends Disposable implements IMemoryGardener
               target_id: entry.id,
               target_title: entry.title,
               target_revision: entry.revision,
+              target_basis_kind: entry.basis?.kind,
               related_ids: [],
               summary: 'Portable entry mentions local paths or loopback/LAN endpoints; verify host applicability.',
               evidence,
@@ -938,6 +1415,7 @@ export class MemoryGardenerService extends Disposable implements IMemoryGardener
           target_id: lead.id,
           target_title: lead.title,
           target_revision: lead.revision,
+          target_basis_kind: lead.basis?.kind,
           related_ids: relatedIds,
           summary: `Lexically similar cluster of ${component.length} entries in this scope (review manually).`,
           evidence,
@@ -978,6 +1456,7 @@ export class MemoryGardenerService extends Disposable implements IMemoryGardener
         target_id: lead.entry.id,
         target_title: lead.entry.title,
         target_revision: lead.entry.revision,
+        target_basis_kind: lead.entry.basis?.kind,
         related_ids: relatedIds,
         summary: `Title "${lead.entry.title}" appears in ${distinctScopes.size} visible scopes.`,
         evidence,
@@ -1015,10 +1494,21 @@ export class MemoryGardenerService extends Disposable implements IMemoryGardener
     const hostId = this.resolveHostId();
     await this.store.prepare?.();
 
+    const protection = {
+      protectHumanBasis: input.protect_human_basis === true,
+      protectPersonaScope: input.protect_persona_scope === true,
+    };
+
     const activeByScope = new Map<string, { readonly scope: MemoryScope; readonly entries: MemoryEntry[] }>();
     const pendingByScope = new Map<string, ReadonlySet<string>>();
     const canonicalKeys = new Map<MemoryGardenerProposalItem, string>();
     for (const proposal of input.proposals) {
+      if (
+        protection.protectPersonaScope &&
+        (proposal.scope.kind === 'persona' || proposal.scope.kind === 'persona_workspace')
+      ) {
+        continue;
+      }
       const key = await this.canonicalScopeKey(proposal.scope, true);
       canonicalKeys.set(proposal, key);
       if (activeByScope.has(key)) continue;
@@ -1043,7 +1533,7 @@ export class MemoryGardenerService extends Disposable implements IMemoryGardener
     for (const item of input.proposals) {
       signal?.throwIfAborted();
       const scopeKey = canonicalKeys.get(item) ?? (await this.canonicalScopeKey(item.scope, true));
-      const outcome = await this.submitSingleProposal(item, scopeKey, hostId, state, signal);
+      const outcome = await this.submitSingleProposal(item, scopeKey, hostId, state, protection, signal);
       results.push(outcome);
       if (outcome.status === 'proposed' && outcome.proposal_id !== undefined && item.evidence_hash !== undefined) {
         newTracked.push({
@@ -1081,6 +1571,7 @@ export class MemoryGardenerService extends Disposable implements IMemoryGardener
     scopeKey: string,
     hostId: string,
     state: GardenerPersistedState,
+    protection: { readonly protectHumanBasis: boolean; readonly protectPersonaScope: boolean },
     signal?: AbortSignal,
   ): Promise<MemoryGardenerProposalOutcome> {
     const item = memoryGardenerProposalItemSchema.parse(rawItem);
@@ -1090,6 +1581,18 @@ export class MemoryGardenerService extends Disposable implements IMemoryGardener
       scope: item.scope,
       target_id: item.target_id,
     } as const;
+
+    if (
+      protection.protectPersonaScope &&
+      (item.scope.kind === 'persona' || item.scope.kind === 'persona_workspace')
+    ) {
+      return {
+        ...baseOutcome,
+        status: 'skipped',
+        code: 'frozen_persona_scope',
+        reason: 'Persona scopes are protected from automated gardener proposals.',
+      };
+    }
 
     const target = await this.store.get(item.scope, item.target_id);
     if (target === undefined || !isMemoryVisibleOnHost(target, hostId)) {
@@ -1106,6 +1609,14 @@ export class MemoryGardenerService extends Disposable implements IMemoryGardener
     }
     if (target.source.writer === 'user') {
       return { ...baseOutcome, status: 'skipped', code: 'frozen_user_written', reason: 'User-authored entries are frozen for gardener proposals.' };
+    }
+    if (protection.protectHumanBasis && target.basis?.kind === 'human') {
+      return {
+        ...baseOutcome,
+        status: 'skipped',
+        code: 'frozen_human_basis',
+        reason: 'Entries with human basis are protected from automated gardener proposals.',
+      };
     }
     if (
       item.evidence_hash !== undefined &&
@@ -1306,8 +1817,13 @@ export class MemoryGardenerService extends Disposable implements IMemoryGardener
     const flight = (async () => {
       try {
         const scopes: MemoryScope[] = [{ kind: 'global' }];
+        const memoryConfig = this.readMemoryConfig();
+        const catalog = await this.workspaces.load();
+        const bindings = (await this.scopes.listProjectBindings?.()) ?? [];
         const workspaceIds = (await this.scopes.listWorkspaceIds?.()) ?? [];
-        for (const workspaceId of workspaceIds.slice(0, 31)) {
+        for (const workspaceId of workspaceIds) {
+          if (scopes.length >= 32) break;
+          if (!(await this.isWorkspaceMemoryEnabled(workspaceId, memoryConfig, catalog, bindings))) continue;
           scopes.push({ kind: 'workspace', workspaceId });
         }
         const report = await this.scan({ scopes });

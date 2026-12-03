@@ -156,7 +156,15 @@ export function registerMemoryRoutes(app: RouteHost, core: Scope): void {
         source: patch.advisor.source === null ? undefined : patch.advisor.source ?? current.advisor?.source,
         selector: patch.advisor.source === null || patch.advisor.selector === null ? undefined : patch.advisor.selector ?? current.advisor?.selector,
         first_step_wait_ms: patch.advisor.first_step_wait_ms === null ? undefined : patch.advisor.first_step_wait_ms ?? current.advisor?.first_step_wait_ms };
-      const nextGardener = patch.gardener === null ? undefined : patch.gardener === undefined ? current.gardener : { ...current.gardener, ...patch.gardener };
+      const nextGardener = patch.gardener === null
+        ? undefined
+        : patch.gardener === undefined
+          ? current.gardener
+          : (() => {
+              const merged = { ...current.gardener, ...patch.gardener };
+              if (patch.gardener.exclude_paths === null) delete merged.exclude_paths;
+              return merged;
+            })();
       const next = MemoryConfigSchema.parse({ ...current, ...patch, advisor, gardener: nextGardener });
       await config.replace(MEMORY_SECTION, next);
       return settingsResponse(req.query.workspace_id);
@@ -210,7 +218,11 @@ export function registerMemoryRoutes(app: RouteHost, core: Scope): void {
           ),
         })),
       );
-      return gardener().propose({ proposals });
+      return gardener().propose({
+        proposals,
+        protect_human_basis: req.body.protect_human_basis,
+        protect_persona_scope: req.body.protect_persona_scope,
+      });
     });
   }));
   mountRoute(app, defineRoute({ method: 'GET', path: '/memory/workspaces/{workspace_id}/settings', params: z.object({ workspace_id: z.string() }), success: { data: generic }, errors, tags: ['memory'] }, async (req, reply) => {

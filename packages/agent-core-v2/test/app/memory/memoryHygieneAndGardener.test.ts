@@ -1,3 +1,4 @@
+import { promises as fsPromises } from 'node:fs';
 import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1031,5 +1032,330 @@ describe('Module C1 MemoryGardenerService MVP', () => {
     );
     expect(suppressed?.frozen).toBe(true);
     expect(suppressed?.frozen_reason).toBe('dismissed');
+  });
+
+  it('enforces pre-probe path containment, exclude_paths boundary matching, symlink/junction escape blocking, and disabled-workspace exclusion', async () => {
+    const baseDir = await mkdtemp(join(tmpdir(), 'kiki-gardener-iso-'));
+    cleanups.push(async () => {
+      await rm(baseDir, { recursive: true, force: true });
+    });
+
+    const enabledWsRoot = join(baseDir, 'enabled-ws');
+    const disabledWsRoot = join(baseDir, 'disabled-ws');
+    const excludedDir = join(baseDir, 'enabled-ws', 'restricted');
+    const siblingDir = join(baseDir, 'enabled-ws', 'restricted-extra');
+    const outsideDir = join(baseDir, 'outside-host');
+    await mkdir(enabledWsRoot, { recursive: true });
+    await mkdir(disabledWsRoot, { recursive: true });
+    await mkdir(excludedDir, { recursive: true });
+    await mkdir(siblingDir, { recursive: true });
+    await mkdir(outsideDir, { recursive: true });
+
+    const existingInside = join(enabledWsRoot, 'present.txt');
+    const missingInside = join(enabledWsRoot, 'missing-in-admitted.txt');
+    const siblingMissing = join(siblingDir, 'missing-in-sibling.txt');
+    const excludedTarget = join(excludedDir, 'secret-note.txt');
+    const disabledTarget = join(disabledWsRoot, 'disabled-note.txt');
+    const outsideTarget = join(outsideDir, 'unadmitted.txt');
+    await writeFile(existingInside, 'present', 'utf8');
+    await writeFile(excludedTarget, 'secret', 'utf8');
+    await writeFile(outsideTarget, 'outside', 'utf8');
+    await writeFile(
+      join(disabledWsRoot, 'AGENTS.md'),
+      'Disabled workspace authoritative instruction text that must never be loaded during memory gardener scans.\n',
+      'utf8',
+    );
+
+    const escapeLinkDir = join(enabledWsRoot, 'escape-dir');
+    const escapeExcludedLinkDir = join(enabledWsRoot, 'escape-excluded');
+    let linkKind: 'junction' | 'dir' = process.platform === 'win32' ? 'junction' : 'dir';
+    let linksCreated = false;
+    try {
+      await symlink(outsideDir, escapeLinkDir, linkKind);
+      await symlink(excludedDir, escapeExcludedLinkDir, linkKind);
+      linksCreated = true;
+    } catch {
+      linkKind = 'dir';
+      linksCreated = false;
+    }
+
+    const enabledWsId = encodeWorkDirKey(enabledWsRoot);
+    const disabledWsCanonicalId = encodeWorkDirKey(disabledWsRoot);
+    const disabledWsLegacyId = encodeLegacyWorkDirKey(disabledWsRoot);
+
+    const harness = await createSqliteHarness({
+      hostId: 'host-isolation',
+      memoryConfig: {
+        enabled: true,
+        workspaces: { [disabledWsLegacyId]: false },
+        gardener: {
+          enabled: false,
+          interval_hours: 168,
+          exclude_paths: [excludedDir],
+        },
+      },
+      workspaces: [
+        {
+          id: enabledWsId,
+          name: 'Enabled WS',
+          root: enabledWsRoot,
+          createdAt: 1796083200000,
+          lastOpenedAt: 1796083200000,
+          pinned: false,
+        },
+        {
+          id: disabledWsCanonicalId,
+          name: 'Disabled WS',
+          root: disabledWsRoot,
+          createdAt: 1796083200000,
+          lastOpenedAt: 1796083200000,
+          pinned: false,
+        },
+      ],
+    });
+
+    await harness.store.put({
+      action: 'create',
+      scope: { kind: 'workspace', workspaceId: disabledWsCanonicalId },
+      type: 'project',
+      title: 'Disabled workspace expired entry',
+      body: 'Should be skipped by resolveScanScopes.',
+      validity: { check: 'Check date', until: '2020-01-01T00:00:00Z' },
+      source: { writer: 'agent' },
+      reason: 'Seed disabled workspace entry',
+    });
+
+    const globalMixedRefs = await harness.store.put({
+      action: 'create',
+      scope: { kind: 'global' },
+      type: 'reference',
+      title: 'Mixed path pointers',
+      body: [
+        `Admitted ok: ${existingInside}`,
+        `Admitted missing: ${missingInside}`,
+        `Sibling prefix missing: ${siblingMissing}`,
+        `Excluded: ${excludedTarget}`,
+        `Disabled workspace: ${disabledTarget}`,
+        `Outside host: ${outsideTarget}`,
+        ...(linksCreated
+          ? [
+              `Escape outside: ${join(escapeLinkDir, 'unadmitted.txt')}`,
+              `Escape excluded: ${join(escapeExcludedLinkDir, 'secret-note.txt')}`,
+            ]
+          : []),
+      ].join('\n'),
+      basis: {
+        kind: 'observed',
+        note: 'Observed paths',
+        refs: [
+          existingInside,
+          missingInside,
+          siblingMissing,
+          excludedTarget,
+          disabledTarget,
+          outsideTarget,
+          ...(linksCreated
+            ? [
+                join(escapeLinkDir, 'unadmitted.txt'),
+                join(escapeExcludedLinkDir, 'secret-note.txt'),
+              ]
+            : []),
+        ],
+      },
+      source: { writer: 'agent' },
+      reason: 'Seed containment test',
+    });
+
+    const perCallExcludedDir = join(enabledWsRoot, 'per-call-excluded');
+    await mkdir(perCallExcludedDir, { recursive: true });
+    const perCallExcludedFile = join(perCallExcludedDir, 'missing-secret.txt');
+    const perCallEntry = await harness.store.put({
+      action: 'create',
+      scope: { kind: 'workspace', workspaceId: enabledWsId },
+      type: 'reference',
+      title: 'Per-call exclusion entry',
+      body: `See ${perCallExcludedFile}`,
+      basis: { kind: 'derived', note: 'Per-call excluded ref', refs: [perCallExcludedFile] },
+      source: { writer: 'agent' },
+      reason: 'Seed per-call exclusion',
+    });
+
+    const statSpy = vi.spyOn(fsPromises, 'stat');
+    const scan = await harness.gardener.scan({
+      scopes: [
+        { kind: 'global' },
+        { kind: 'workspace', workspaceId: enabledWsId },
+        { kind: 'workspace', workspaceId: disabledWsCanonicalId },
+        { kind: 'persona_workspace', workspaceId: disabledWsCanonicalId, personaId: 'assistant-role' },
+      ],
+      exclude_paths: [perCallExcludedDir],
+    });
+
+    expect(scan.scopes.map((item) => item.scope)).toEqual([
+      { kind: 'global' },
+      { kind: 'workspace', workspaceId: enabledWsId },
+    ]);
+
+    const statPaths = statSpy.mock.calls.map(([target]) => String(target).replaceAll('\\', '/').toLowerCase());
+    const normalizedOutside = outsideDir.replaceAll('\\', '/').toLowerCase();
+    const normalizedExcluded = excludedDir.replaceAll('\\', '/').toLowerCase();
+    const normalizedDisabled = disabledWsRoot.replaceAll('\\', '/').toLowerCase();
+    const normalizedPerCallExcluded = perCallExcludedDir.replaceAll('\\', '/').toLowerCase();
+
+    expect(statPaths.some((p) => p.startsWith(normalizedOutside))).toBe(false);
+    expect(statPaths.some((p) => p.startsWith(normalizedExcluded) && !p.startsWith(siblingDir.replaceAll('\\', '/').toLowerCase()))).toBe(false);
+    expect(statPaths.some((p) => p.startsWith(normalizedDisabled))).toBe(false);
+    expect(statPaths.some((p) => p.startsWith(normalizedPerCallExcluded))).toBe(false);
+    expect(statPaths.some((p) => p === existingInside.replaceAll('\\', '/').toLowerCase())).toBe(true);
+
+    const brokenFinding = scan.findings.find(
+      (f) => f.kind === 'broken_local_ref' && f.target_id === globalMixedRefs.entry.id,
+    );
+    expect(brokenFinding).toBeDefined();
+    expect(brokenFinding?.target_basis_kind).toBe('observed');
+    const brokenLocators = brokenFinding?.evidence.map((item) => item.locator) ?? [];
+    expect(brokenLocators).toContain(missingInside);
+    expect(brokenLocators).toContain(siblingMissing);
+    expect(brokenLocators).not.toContain(existingInside);
+    expect(brokenLocators).not.toContain(excludedTarget);
+    expect(brokenLocators).not.toContain(disabledTarget);
+    expect(brokenLocators).not.toContain(outsideTarget);
+
+    expect(
+      scan.findings.some((f) => f.kind === 'broken_local_ref' && f.target_id === perCallEntry.entry.id),
+    ).toBe(false);
+
+    const serializedScan = JSON.stringify(scan);
+    for (const forbidden of [
+      excludedTarget,
+      disabledTarget,
+      outsideTarget,
+      perCallExcludedFile,
+      'secret-note.txt',
+      'disabled-note.txt',
+      'unadmitted.txt',
+      'missing-secret.txt',
+      'outside-host',
+      'escape-dir',
+      'escape-excluded',
+    ]) {
+      expect(serializedScan).not.toContain(forbidden);
+      expect(serializedScan).not.toContain(JSON.stringify(forbidden).slice(1, -1));
+    }
+
+    const outsideUnverified = scan.unverified_refs.filter((ref) => ref.reason === 'outside_admitted_roots');
+    expect(outsideUnverified.length).toBeGreaterThanOrEqual(linksCreated ? 2 : 1);
+    expect(outsideUnverified.every((ref) => !ref.ref.includes('outside-host') && !ref.ref.includes('unadmitted.txt'))).toBe(true);
+    statSpy.mockRestore();
+  });
+
+  it('populates target_basis_kind on findings and enforces opt-in protect_human_basis and protect_persona_scope in propose()', async () => {
+    const harness = await createSqliteHarness({ hostId: 'host-redzone' });
+    const globalScope: MemoryScope = { kind: 'global' };
+    const personaScope: MemoryScope = { kind: 'persona', personaId: 'companion' };
+
+    const humanBasisExpired = await harness.store.put({
+      action: 'create',
+      scope: globalScope,
+      type: 'project',
+      title: 'Human basis expired note',
+      body: 'Confirmed by human in prior turn.',
+      basis: { kind: 'human', note: 'Human stated rule directly' },
+      validity: { check: 'Recheck', until: '2020-01-01T00:00:00Z' },
+      source: { writer: 'agent' },
+      reason: 'Seed human-basis agent entry',
+    });
+
+    const observedExpired = await harness.store.put({
+      action: 'create',
+      scope: globalScope,
+      type: 'project',
+      title: 'Observed expired note',
+      body: 'Observed build script timeout.',
+      basis: { kind: 'observed', note: 'Observed during run' },
+      validity: { check: 'Recheck', until: '2020-01-01T00:00:00Z' },
+      source: { writer: 'agent' },
+      reason: 'Seed observed agent entry',
+    });
+
+    const personaExpired = await harness.store.put({
+      action: 'create',
+      scope: personaScope,
+      type: 'project',
+      title: 'Persona expired note',
+      body: 'Persona memory item.',
+      basis: { kind: 'derived', note: 'Derived persona fact' },
+      validity: { check: 'Recheck', until: '2020-01-01T00:00:00Z' },
+      source: { writer: 'agent' },
+      reason: 'Seed persona entry',
+    });
+
+    const scan = await harness.gardener.scan({ scopes: [globalScope, personaScope] });
+    const humanFinding = scan.findings.find((f) => f.target_id === humanBasisExpired.entry.id);
+    const observedFinding = scan.findings.find((f) => f.target_id === observedExpired.entry.id);
+    const personaFinding = scan.findings.find((f) => f.target_id === personaExpired.entry.id);
+
+    expect(humanFinding?.target_basis_kind).toBe('human');
+    expect(observedFinding?.target_basis_kind).toBe('observed');
+    expect(personaFinding?.target_basis_kind).toBe('derived');
+
+    const protectedPropose = await harness.gardener.propose({
+      protect_human_basis: true,
+      protect_persona_scope: true,
+      proposals: [
+        {
+          action: 'prune',
+          scope: globalScope,
+          target_id: humanBasisExpired.entry.id,
+          expected_revision: humanBasisExpired.entry.revision,
+          evidence_hash: humanFinding!.evidence_hash,
+          reason: 'Automated cleanup should skip human basis',
+        },
+        {
+          action: 'prune',
+          scope: personaScope,
+          target_id: personaExpired.entry.id,
+          expected_revision: personaExpired.entry.revision,
+          evidence_hash: personaFinding!.evidence_hash,
+          reason: 'Automated cleanup should skip persona scope',
+        },
+        {
+          action: 'prune',
+          scope: globalScope,
+          target_id: observedExpired.entry.id,
+          expected_revision: observedExpired.entry.revision,
+          evidence_hash: observedFinding!.evidence_hash,
+          reason: 'Automated cleanup may stage observed entry',
+        },
+      ],
+    });
+    expect(protectedPropose.proposed).toBe(1);
+    expect(protectedPropose.skipped).toBe(2);
+    expect(protectedPropose.results[0]).toMatchObject({ status: 'skipped', code: 'frozen_human_basis' });
+    expect(protectedPropose.results[1]).toMatchObject({ status: 'skipped', code: 'frozen_persona_scope' });
+    expect(protectedPropose.results[2]).toMatchObject({ status: 'proposed' });
+
+    const manualPropose = await harness.gardener.propose({
+      proposals: [
+        {
+          action: 'prune',
+          scope: globalScope,
+          target_id: humanBasisExpired.entry.id,
+          expected_revision: humanBasisExpired.entry.revision,
+          evidence_hash: humanFinding!.evidence_hash,
+          reason: 'Manual proposal preserves default behavior',
+        },
+        {
+          action: 'prune',
+          scope: personaScope,
+          target_id: personaExpired.entry.id,
+          expected_revision: personaExpired.entry.revision,
+          evidence_hash: personaFinding!.evidence_hash,
+          reason: 'Manual persona proposal preserves default behavior',
+        },
+      ],
+    });
+    expect(manualPropose.proposed).toBe(2);
+    expect(manualPropose.skipped).toBe(0);
   });
 });

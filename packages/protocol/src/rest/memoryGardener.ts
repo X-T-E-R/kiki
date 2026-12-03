@@ -24,10 +24,15 @@ const memoryGardenerValiditySchema = /* @__PURE__ */ z
 
 const memoryEntryIdSchema = /* @__PURE__ */ z.string().regex(/^m_[a-zA-Z0-9_]+$/);
 
+const memoryGardenerExcludePathsSchema = /* @__PURE__ */ z
+  .array(z.string().trim().min(1).max(1000))
+  .max(64);
+
 export const memoryGardenerConfigSchema = /* @__PURE__ */ z
   .object({
     enabled: z.boolean().default(false),
     interval_hours: z.number().int().min(1).max(720).default(168),
+    exclude_paths: memoryGardenerExcludePathsSchema.optional(),
   })
   .strict();
 
@@ -35,6 +40,7 @@ export const memoryGardenerPatchSchema = /* @__PURE__ */ z
   .object({
     enabled: z.boolean().optional(),
     interval_hours: z.number().int().min(1).max(720).optional(),
+    exclude_paths: memoryGardenerExcludePathsSchema.nullable().optional(),
   })
   .strict();
 
@@ -99,6 +105,7 @@ export const memoryGardenerFindingSchema = /* @__PURE__ */ z
     target_id: memoryEntryIdSchema.optional(),
     target_title: z.string().optional(),
     target_revision: z.string().optional(),
+    target_basis_kind: z.enum(['human', 'observed', 'derived', 'unknown']).optional(),
     related_ids: z.array(memoryEntryIdSchema).default([]),
     summary: z.string().min(1).max(500),
     evidence: z.array(memoryGardenerEvidenceSchema),
@@ -123,6 +130,7 @@ export const memoryGardenerScanRequestSchema = /* @__PURE__ */ z
       })
       .strict()
       .optional(),
+    exclude_paths: memoryGardenerExcludePathsSchema.optional(),
   })
   .strict();
 
@@ -182,6 +190,8 @@ export const memoryGardenerProposalItemSchema = /* @__PURE__ */ z
 export const memoryGardenerProposeRequestSchema = /* @__PURE__ */ z
   .object({
     proposals: z.array(memoryGardenerProposalItemSchema).min(1).max(50),
+    protect_human_basis: z.boolean().optional(),
+    protect_persona_scope: z.boolean().optional(),
   })
   .strict();
 

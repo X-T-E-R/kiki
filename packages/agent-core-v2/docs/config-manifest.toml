@@ -640,6 +640,7 @@ workspaces = {  }
 # [memory.gardener]
   # enabled: boolean (default: false)
   # interval_hours: integer (default: 168)
+  # exclude_paths: string[]
 
 # ##########################################################################
 # mergeAllAvailableSkills (config.toml: merge_all_available_skills)
