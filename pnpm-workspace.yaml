@@ -35,7 +35,6 @@ overrides:
   "serialize-javascript@>=6 <7.0.5": "7.0.5"
   "@vue/server-renderer@>=3.5.0 <3.5.42": "3.5.42"
   "vue@>=3.5.0 <3.5.42": "3.5.42"
-  "@nb-corp/nb-search": "https://github.com/NB-Corp/nb-search/releases/download/v0.6.0/nb-corp-nb-search-0.6.0.tgz"
 
 patchedDependencies:
   '@google/genai@2.29.1': vendor/google-genai-patches/@google__genai@2.29.1.patch
