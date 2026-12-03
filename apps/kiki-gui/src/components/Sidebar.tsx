@@ -3564,8 +3564,7 @@ export function Sidebar({
     estimateSize: (index) => {
       const entry = flatSessionEntries[index];
       if (entry === undefined) return 36;
-      if (entry.kind === 'ws-header') return entry.isFirst ? 28 : (entry.collapsed ? 30 : 40);
-      if (entry.kind === 'time-header') return entry.isFirst ? 28 : 40;
+      if (entry.kind === 'ws-header' || entry.kind === 'time-header') return entry.isFirst ? 28 : 40;
       if (entry.kind === 'session-group-header') return 34;
       if (entry.kind === 'session-group-more') return 30;
       if (entry.kind === 'group-more' || entry.kind === 'cold-fold') return 32;
@@ -4654,7 +4653,7 @@ export function Sidebar({
                     aria-label={entry.group.label}
                     data-session-group-block={entry.group.key}
                     data-session-group-folded={entry.collapsed ? '' : undefined}
-                    className={isActiveSticky || entry.isFirst ? '' : entry.collapsed ? 'pt-0.5' : 'pt-3'}
+                    className={isActiveSticky || entry.isFirst ? '' : 'pt-3'}
                   >
                     <WorkspaceGroupHeader
                       groupKey={entry.group.key}

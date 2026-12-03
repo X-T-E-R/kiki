@@ -2723,6 +2723,70 @@ describe('Sidebar workspace groups', () => {
     await act(async () => { container.querySelector<HTMLButtonElement>('[data-session-groups-fold-all]')!.click(); });
     expect(container.querySelectorAll('[data-session-row]')).toHaveLength(0);
   });
+
+  it('keeps non-first workspace header top spacing consistent across collapse/expand while first and sticky headers omit it', async () => {
+    const wsC = workspace('ws_c', 'gamma');
+    const wsD = workspace('ws_d', 'delta');
+    const makeGroupSessions = (wsId: string, prefix: string, count: number) =>
+      Array.from({ length: count }, (_, idx) => ({ ...session(`${prefix}${idx}`), workspace_id: wsId }));
+    const aItems = makeGroupSessions('ws_a', 'a', 5);
+    const bItems = makeGroupSessions('ws_b', 'b', 5);
+    const cItems = makeGroupSessions('ws_c', 'c', 5);
+    const dItems = makeGroupSessions('ws_d', 'd', 5);
+
+    const { container } = await mount({
+      ...grouped(),
+      sessions: [...aItems, ...bItems, ...cItems, ...dItems],
+      workspaceOptions: [wsA, wsB, wsC, wsD],
+      sessionGroups: [
+        { key: 'ws_a', label: 'alpha', items: aItems },
+        { key: 'ws_b', label: 'beta', items: bItems },
+        { key: 'ws_c', label: 'gamma', items: cItems },
+        { key: 'ws_d', label: 'delta', items: dItems },
+      ],
+    });
+
+    const block = (key: string) => container.querySelector<HTMLElement>(`[data-session-group-block="${key}"]`)!;
+    const translateYOf = (key: string) => {
+      const transform = block(key).parentElement!.style.transform;
+      const match = /translateY\((-?\d+(?:\.\d+)?)px\)/.exec(transform);
+      return match ? Number(match[1]) : null;
+    };
+
+    // First workspace header omits top padding; non-first headers use pt-3.
+    expect(block('ws_a').className).toBe('');
+    expect(block('ws_b').className).toBe('pt-3');
+    expect(block('ws_c').className).toBe('pt-3');
+
+    const wsBYExpanded = translateYOf('ws_b');
+    expect(wsBYExpanded).not.toBeNull();
+
+    // Collapsing a non-first workspace keeps both its pt-3 spacing class and 40px virtualizer size.
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[data-session-group="ws_b"]')!.click();
+    });
+    expect(block('ws_b').hasAttribute('data-session-group-folded')).toBe(true);
+    expect(block('ws_b').className).toBe('pt-3');
+    expect(translateYOf('ws_b')).toBe(wsBYExpanded);
+    expect(translateYOf('ws_c')).toBe(wsBYExpanded! + 40);
+
+    // Expanding it again preserves the exact same top spacing class and position.
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[data-session-group="ws_b"]')!.click();
+    });
+    expect(block('ws_b').hasAttribute('data-session-group-folded')).toBe(false);
+    expect(block('ws_b').className).toBe('pt-3');
+    expect(translateYOf('ws_b')).toBe(wsBYExpanded);
+
+    // When scrolled so ws_b becomes the active sticky header, it drops extra top padding.
+    const listEl = container.querySelector<HTMLElement>('[data-session-list]')!;
+    await act(async () => {
+      listEl.scrollTop = wsBYExpanded! + 60;
+      listEl.dispatchEvent(new Event('scroll'));
+    });
+    expect(block('ws_b').parentElement?.hasAttribute('data-sticky-active')).toBe(true);
+    expect(block('ws_b').className).toBe('');
+  });
 });
 
 describe('Sidebar room rows', () => {
