@@ -5,16 +5,19 @@ import {
   OpenAIError,
 } from 'openai';
 
-import { attachErrorDetails, BugIndicatingError } from '#/_base/errors/errors';
+import { attachErrorDetails, BugIndicatingError, markOpaqueCauseBoundary } from '#/_base/errors/errors';
 import {
-  APIConnectionError,
   ambiguousRequestDelivery,
   isAmbiguousRequestDelivery,
+  isAmbiguousRequestDeliveryWrapper,
   isStructuredQuotaExhaustedCode,
   APIProviderQuotaExhaustedError,
-  APITimeoutError,
   ChatProviderError,
   classifyBaseApiError,
+  createConnectionError,
+  createTimeoutError,
+  extractNetworkErrorDetails,
+  hasNetworkErrorCode,
   normalizeAPIStatusError,
   noteExplicitUpstreamRetryDenial,
   markProviderEventError,
@@ -127,7 +130,7 @@ export function convertOpenAIError(
   throwIfAbortError(error);
   if (isAmbiguousRequestDelivery(error)) {
     if (error instanceof ChatProviderError) {
-      if (error.cause !== undefined && !(error.cause instanceof ChatProviderError)) {
+      if (isAmbiguousRequestDeliveryWrapper(error) && !(error.cause instanceof ChatProviderError)) {
         const converted = convertOpenAISdkError(error.cause, convertErrorHook);
         if (error.details !== undefined) {
           attachErrorDetails(converted, { ...error.details, ...converted.details });
@@ -153,10 +156,10 @@ function convertOpenAISdkError(
     return error instanceof OpenAIAPIError ? noteExplicitUpstreamRetryDenial(hooked, error.error, error.headers) : hooked;
   }
   if (error instanceof OpenAITimeoutError) {
-    return new APITimeoutError(error.message);
+    return createTimeoutError(error);
   }
   if (error instanceof OpenAIConnectionError) {
-    return new APIConnectionError(error.message);
+    return createConnectionError(error);
   }
   if (error instanceof OpenAIAPIError && typeof error.status === 'number') {
     const reqId = error.requestID ?? null;
@@ -179,7 +182,7 @@ function convertOpenAISdkError(
     error.constructor === OpenAIAPIError &&
     error.error === undefined
   ) {
-    return classifyBaseApiError(error.message);
+    return classifyBaseApiError(error);
   }
   if (error instanceof OpenAIAPIError && error.error !== undefined) {
     const displayMessage = `Error: ${error.message}`;
@@ -188,10 +191,17 @@ function convertOpenAISdkError(
     }), error.code), error.error, error.headers);
   }
   if (error instanceof OpenAIError) {
-    return new ChatProviderError(`Error: ${error.message}`);
+    if (hasNetworkErrorCode(error)) {
+      return createConnectionError(error, `Error: ${error.message}`);
+    }
+    const networkDetails = extractNetworkErrorDetails(error);
+    return markOpaqueCauseBoundary(new ChatProviderError(`Error: ${error.message}`, undefined, {
+      cause: error,
+      details: networkDetails === undefined ? undefined : { ...networkDetails },
+    }));
   }
   if (error instanceof Error) {
-    return classifyBaseApiError(error.message);
+    return classifyBaseApiError(error);
   }
   return new ChatProviderError(`Error: ${String(error)}`);
 }

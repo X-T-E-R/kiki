@@ -752,6 +752,15 @@ export interface ResponsesWebSocketCanonical {
   readonly forked?: boolean;
 }
 
+/** Default turn-boundary age threshold before proactively rotating a Responses WebSocket connection. */
+export const DEFAULT_RESPONSES_WS_PRE_ROTATE_AGE_MS = 55 * 60 * 1000;
+
+/** Configuration options for {@link ResponsesWebSocketTransport}. */
+export interface ResponsesWebSocketTransportOptions {
+  /** Maximum socket age in milliseconds before rotating to a fresh WebSocket at a turn boundary. */
+  readonly preRotateAgeMs?: number;
+}
+
 export interface ResponsesWebSocketCreateOptions {
   readonly signal?: AbortSignal;
   readonly headers?: Headers | Readonly<Record<string, string>>;
@@ -821,12 +830,15 @@ export class ResponsesWebSocketError extends Error {
  * An omitted max_frame_bytes capability uses a 1 MiB limit; advertised limits take precedence.
  */
 export class ResponsesWebSocketTransport {
+  private readonly _preRotateAgeMs: number;
   private _socket: ResponsesWS | null = null;
+  private _eventListener: ((event: OpenAI.Responses.ResponsesServerEvent) => void) | undefined;
   private _socketKey: string | undefined;
   private _baseSocketKey: string | undefined;
   private _handshakeTurnMetadata: CodexTurnMetadataStableIdentity | null | undefined;
   private _handshakeTurnMetadataRaw: string | undefined;
   private _connectedAt: bigint | undefined;
+  private _connectedAtWallMs: number | undefined;
   private _capabilities: ResponsesWebSocketCapabilities | undefined;
   private _baseline: Baseline | null = null;
   private _fullRebase: Baseline | null = null;
@@ -849,6 +861,14 @@ export class ResponsesWebSocketTransport {
   private _lastFullInputReason: ResponsesFullInputReason | null | undefined;
   private _lastFallbackReason: string | null | undefined;
 
+  constructor(options?: ResponsesWebSocketTransportOptions) {
+    const preRotateAgeMs = options?.preRotateAgeMs ?? DEFAULT_RESPONSES_WS_PRE_ROTATE_AGE_MS;
+    if (!Number.isFinite(preRotateAgeMs) || preRotateAgeMs <= 0) {
+      throw new RangeError('ResponsesWebSocketTransport preRotateAgeMs must be a positive finite number.');
+    }
+    this._preRotateAgeMs = preRotateAgeMs;
+  }
+
   get capabilities(): ResponsesWebSocketCapabilities | undefined {
     return this._capabilities;
   }
@@ -859,8 +879,7 @@ export class ResponsesWebSocketTransport {
       transport: 'ws',
       webSocketCapabilities: this._capabilitiesAdvertised,
       webSocketCapabilityVersion: this._capabilities?.version ?? null,
-      webSocketConnectionAgeMs: this._connectedAt === undefined ? null
-        : Math.min(Number.MAX_SAFE_INTEGER, Number((process.hrtime.bigint() - this._connectedAt) / 1_000_000n)),
+      webSocketConnectionAgeMs: this._connectionAgeMs(),
     };
     if (this._lastFrameBytes !== undefined) result.webSocketFrameBytes = this._lastFrameBytes;
     if (this._lastMaxFrameBytes !== undefined) result.webSocketMaxFrameBytes = this._lastMaxFrameBytes;
@@ -1198,6 +1217,33 @@ export class ResponsesWebSocketTransport {
     }
   }
 
+  private _connectionAgeMs(): number | null {
+    if (this._connectedAt === undefined && this._connectedAtWallMs === undefined) return null;
+    const monotonicMs =
+      this._connectedAt === undefined
+        ? 0
+        : Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Number((process.hrtime.bigint() - this._connectedAt) / 1_000_000n)));
+    const wallMs =
+      this._connectedAtWallMs === undefined
+        ? 0
+        : Math.max(0, Date.now() - this._connectedAtWallMs);
+    return Math.max(monotonicMs, wallMs);
+  }
+
+  private _effectivePreRotateAgeMs(): number {
+    const admissionSeconds =
+      this._capabilities?.version === 2 ? this._capabilities.admission_lifetime_seconds : undefined;
+    if (admissionSeconds !== undefined && admissionSeconds > 0) {
+      return Math.min(this._preRotateAgeMs, admissionSeconds * 1000);
+    }
+    return this._preRotateAgeMs;
+  }
+
+  private _shouldPreRotateConnection(): boolean {
+    const ageMs = this._connectionAgeMs();
+    return ageMs !== null && ageMs >= this._effectivePreRotateAgeMs();
+  }
+
   private async _ensureConnection(
     client: OpenAI,
     headers: Readonly<Record<string, string>>,
@@ -1206,7 +1252,7 @@ export class ResponsesWebSocketTransport {
     params: Readonly<Record<string, unknown>>,
     signal: AbortSignal | undefined,
   ): Promise<ActiveConnection> {
-    if (this._connectedAt !== undefined && process.hrtime.bigint() - this._connectedAt >= 55n * 60n * 1_000_000_000n) this._closeCurrent();
+    if (this._shouldPreRotateConnection()) this._closeCurrent();
     const canReuseSocket =
       this._socket !== null &&
       socketReady(this._socket) &&
@@ -1234,7 +1280,7 @@ export class ResponsesWebSocketTransport {
       this._erroredSockets.add(socket);
       if (!this._inFlight) this._closeCurrent(socket);
     });
-    socket.on('event', (event) => {
+    const eventListener = (event: OpenAI.Responses.ResponsesServerEvent): void => {
       if (event.type !== 'response.completed') return;
       const payload = getWebSocketEventPayload(event);
       if (payload === undefined) return;
@@ -1243,8 +1289,10 @@ export class ResponsesWebSocketTransport {
         typeof value === 'number' && context !== undefined ? rawJSON(context.source) : value));
       const output = asObject(lossless?.['response'])?.['output'];
       if (Array.isArray(output)) this._nativeOutput.set(event, output);
-    });
+    };
+    socket.on('event', eventListener);
     this._socket = socket;
+    this._eventListener = eventListener;
     this._socketKey = connectionKey;
     this._baseSocketKey = baseConnectionKey;
     this._handshakeTurnMetadata = handshakeTurnMetadata;
@@ -1360,6 +1408,7 @@ export class ResponsesWebSocketTransport {
         const capabilityHeader = readHeaderValue(upgradeHeaders, CAPABILITIES_HEADER) ??
           readHeaderValue(handshakeHeaders(socket), CAPABILITIES_HEADER);
         this._connectedAt = process.hrtime.bigint();
+        this._connectedAtWallMs = Date.now();
         this._capabilitiesAdvertised = capabilityHeader !== undefined && capabilityHeader.trim().length > 0;
         const capabilities = parseCapabilities(capabilityHeader);
         this._capabilities = capabilities;
@@ -1722,7 +1771,7 @@ export class ResponsesWebSocketTransport {
     };
     const maxDelay = 2_147_483_647;
     const delay = capabilities.connection_lifetime_seconds * 1000;
-    if (!forceOnExpiry || delay <= maxDelay) {
+    if (delay <= maxDelay) {
       this._lifetimeTimer = setTimeout(expire, delay);
       unrefTimer(this._lifetimeTimer);
       return;
@@ -1768,14 +1817,20 @@ export class ResponsesWebSocketTransport {
     const socket = this._socket;
     if (socket === null || (expected !== undefined && socket !== expected)) return;
     this._closedDiagnostics = this.diagnostics();
+    const eventListener = this._eventListener;
     this._socket = null;
+    this._eventListener = undefined;
     this._socketKey = undefined;
     this._baseSocketKey = undefined;
     this._handshakeTurnMetadata = undefined;
     this._handshakeTurnMetadataRaw = undefined;
     this._connectedAt = undefined;
+    this._connectedAtWallMs = undefined;
     this._capabilities = undefined;
     this._lifetimeExpired = false;
+    if (eventListener !== undefined) {
+      socket.off('event', eventListener);
+    }
     if (this._lifetimeTimer !== undefined) {
       clearTimeout(this._lifetimeTimer);
       this._lifetimeTimer = undefined;

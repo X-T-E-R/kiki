@@ -1,6 +1,6 @@
 import { CoreErrors, errorInfo, isErrorCode } from './codes';
 import type { ErrorCode } from '#/errors';
-import { Error2, readAttachedErrorDetails } from './errors';
+import { Error2, isOpaqueCauseBoundary, readAttachedErrorDetails } from './errors';
 
 export interface ErrorPayload {
   readonly code: ErrorCode;
@@ -48,10 +48,13 @@ export function makeErrorPayload(
 }
 
 export function toErrorPayload(error: unknown): ErrorPayload {
-  return toErrorPayloadAtDepth(error, 0);
+  return toErrorPayloadAtDepth(error, 0, new Set<object>());
 }
 
-function toErrorPayloadAtDepth(error: unknown, depth: number): ErrorPayload {
+function toErrorPayloadAtDepth(error: unknown, depth: number, visited: Set<object>): ErrorPayload {
+  if (error !== null && typeof error === 'object') {
+    visited.add(error);
+  }
   const payload = toShallowErrorPayload(error);
   if (depth >= MAX_CAUSE_DEPTH) {
     return payload;
@@ -60,7 +63,13 @@ function toErrorPayloadAtDepth(error: unknown, depth: number): ErrorPayload {
   if (cause === undefined) {
     return payload;
   }
-  return { ...payload, cause: toErrorPayloadAtDepth(cause, depth + 1) };
+  if (isOpaqueCauseBoundary(error) && !(cause instanceof Error2)) {
+    return payload;
+  }
+  if (cause !== null && typeof cause === 'object' && visited.has(cause)) {
+    return payload;
+  }
+  return { ...payload, cause: toErrorPayloadAtDepth(cause, depth + 1, visited) };
 }
 
 function toShallowErrorPayload(error: unknown): ErrorPayload {

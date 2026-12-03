@@ -20,6 +20,12 @@ export interface SocksProxyConfig {
 const LOOPBACK_NO_PROXY = ['localhost', '127.0.0.1', '::1', '[::1]'] as const;
 
 const SOCKS_SCHEMES = new Set(['socks', 'socks4', 'socks4a', 'socks5', 'socks5h']);
+const proxyDispatchers = new WeakSet<object>();
+
+/** Reports whether a dispatcher was created or installed as a proxy dispatcher by Kiki. */
+export function isProxyDispatcher(dispatcher: unknown): boolean {
+  return typeof dispatcher === 'object' && dispatcher !== null && proxyDispatchers.has(dispatcher);
+}
 
 function schemeOf(value: string): string | undefined {
   return /^([a-z][a-z0-9+.-]*):/i.exec(value)?.[1]?.toLowerCase();
@@ -187,15 +193,19 @@ export function createProxyDispatcher(
   try {
     if (hasHttpProxy(env)) {
       const { httpProxy, httpsProxy } = resolveHttpProxyUrls(env);
-      return makeHttpAgent({
+      const dispatcher = makeHttpAgent({
         httpProxy: httpProxy ?? '',
         httpsProxy: httpsProxy ?? '',
         noProxy: resolveNoProxy(env),
       });
+      if (typeof dispatcher === 'object' && dispatcher !== null) proxyDispatchers.add(dispatcher);
+      return dispatcher;
     }
     const socks = resolveSocksProxy(env);
     if (socks !== undefined) {
-      return makeSocksAgent({ proxy: socks, noProxy: resolveNoProxy(env) });
+      const dispatcher = makeSocksAgent({ proxy: socks, noProxy: resolveNoProxy(env) });
+      if (typeof dispatcher === 'object' && dispatcher !== null) proxyDispatchers.add(dispatcher);
+      return dispatcher;
     }
     return undefined;
   } catch (error) {
@@ -221,6 +231,7 @@ export function installGlobalProxyDispatcher(
 ): boolean {
   const dispatcher = deps.createProxyDispatcher(env);
   if (dispatcher === undefined) return false;
+  if (typeof dispatcher === 'object' && dispatcher !== null) proxyDispatchers.add(dispatcher);
   deps.setGlobalDispatcher(dispatcher);
   return true;
 }

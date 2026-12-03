@@ -72,6 +72,7 @@ import {
   isRecoverableRequestStructureError,
   isRetryableGenerateError,
   isRetryableRequestInterruption,
+  networkErrorLogFields,
 } from '#/kosong/contract/errors';
 import { isContentPart, isVacuousContentPart, isToolCall, type Message, type StreamedMessagePart } from '#/kosong/contract/message';
 import { readGenerateContinuationToken, readGenerateFailureUsage } from '#/kosong/contract/generate';
@@ -701,6 +702,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
       ...logFieldsForSource(overrides.source),
       model: this.profile.data().modelAlias ?? 'unknown',
       ...retryErrorFields(error),
+      ...networkErrorLogFields(error),
       ...responseTransportLogFields(error),
     };
     this.log.warn('llm request failed', payload);
@@ -1324,7 +1326,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
               attachErrorDetails(raw, details);
               this.log.warn('upstream interruption retry exhausted', {
                 ...request.logFields, model: request.modelAlias, attempt: interruptionAttempt,
-                maxAttempts, retainedPartialOutput: attemptObservedOutput, ...retryErrorFields(raw), ...responseTransportLogFields(error),
+                maxAttempts, retainedPartialOutput: attemptObservedOutput, ...retryErrorFields(raw), ...networkErrorLogFields(error), ...responseTransportLogFields(error),
               });
               throw error;
             }
@@ -1358,7 +1360,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
           const fields = retryErrorFields(raw);
           const retryLogDetails: LogContext = {
             ...request.logFields, model: request.modelAlias, attempt: interruptionAttempt,
-            maxAttempts, delayMs, discardedPartialOutput, retainedPartialOutput, ...fields, ...responseTransportLogFields(error),
+            maxAttempts, delayMs, discardedPartialOutput, retainedPartialOutput, ...fields, ...networkErrorLogFields(error), ...responseTransportLogFields(error),
           };
           if (!retainedPartialOutput && !hasRetainedPartialOutput) {
             yieldRetryIfPendingInput(error, 'upstream interrupted; yielding retry to pending input', retryLogDetails);
@@ -1444,6 +1446,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
           attempt: infiniteRetryAttempt,
           delayMs,
           ...retryErrorFields(error),
+          ...networkErrorLogFields(error),
           ...responseTransportLogFields(error),
         };
         hasRetainedPartialOutput = false;

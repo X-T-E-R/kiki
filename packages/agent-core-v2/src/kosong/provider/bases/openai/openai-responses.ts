@@ -1,6 +1,6 @@
 import OpenAI, { APIError as OpenAIAPIError, OpenAIError } from 'openai';
 
-import { Error2, attachErrorDetails } from '#/_base/errors/errors';
+import { Error2, attachErrorDetails, markOpaqueCauseBoundary } from '#/_base/errors/errors';
 import { addDiagnosticCount, attachStreamDiagnostics, createStreamDiagnostics, safeProviderFailureDetails, safeStreamDiagnostics, type StreamDiagnostics } from '#/kosong/contract/streamDiagnostics';
 import {
   APIConnectionError,
@@ -12,6 +12,7 @@ import {
   ChatProviderError,
   ambiguousRequestDelivery,
   createAbortError,
+  extractNetworkErrorDetails,
   isAbortError,
   isContextOverflowErrorCode,
   isStructuredQuotaExhaustedCode,
@@ -230,9 +231,17 @@ function transportClosureError(
   const closeCode = error.status;
   const retry = closeCode === undefined || RETRYABLE_WEBSOCKET_CLOSE_CODES.has(closeCode);
   const message = closeCode === undefined ? error.message : `${error.message} (code ${closeCode})`;
-  return attachErrorDetails(retry ? new APIConnectionError(message) : new ChatProviderError(message), {
-    nativeCode: error.code, websocketCloseCode: closeCode, retry,
-  });
+  const networkDetails = extractNetworkErrorDetails(error);
+  const options = {
+    cause: error,
+    details: networkDetails === undefined ? undefined : { ...networkDetails },
+  };
+  return attachErrorDetails(
+    retry
+      ? new APIConnectionError(message, options)
+      : markOpaqueCauseBoundary(new ChatProviderError(message, undefined, options)),
+    { nativeCode: error.code, websocketCloseCode: closeCode, retry },
+  );
 }
 
 function transportLocalError(error: unknown): ChatProviderError | undefined {
@@ -860,8 +869,8 @@ function projectRepresentableResponseOutput(output: readonly unknown[], model: s
         if (content['type'] !== 'output_text') { incremental = false; continue; }
         if (typeof content['text'] !== 'string') return undefined;
         if (Object.keys(content).some((key) => !['type', 'text', 'annotations', 'logprobs'].includes(key)) ||
-          (content['annotations'] !== undefined && (!Array.isArray(content['annotations']) || content['annotations'].length !== 0)) ||
-          (content['logprobs'] !== undefined && (!Array.isArray(content['logprobs']) || content['logprobs'].length !== 0))) incremental = false;
+          (content['annotations'] !== undefined && (!Array.isArray(content['annotations']) || content['annotations'].length > 0)) ||
+          (content['logprobs'] !== undefined && (!Array.isArray(content['logprobs']) || content['logprobs'].length > 0))) incremental = false;
         if (content['text']) append({ type: 'text', text: content['text'] });
       }
     } else if (type === 'function_call') {

@@ -1,10 +1,20 @@
-import { APIError as AnthropicAPIError } from '@anthropic-ai/sdk';
+import {
+  APIConnectionError as AnthropicConnectionError,
+  APIConnectionTimeoutError as AnthropicTimeoutError,
+  APIError as AnthropicAPIError,
+} from '@anthropic-ai/sdk';
 import { Stream as AnthropicStream } from '@anthropic-ai/sdk/core/streaming';
 import { ApiError as GoogleApiError } from '@google/genai';
-import { APIError as OpenAIAPIError } from 'openai';
+import {
+  APIConnectionError as OpenAIConnectionError,
+  APIConnectionTimeoutError as OpenAITimeoutError,
+  APIError as OpenAIAPIError,
+  OpenAIError,
+} from 'openai';
 import { Stream as OpenAIStream } from 'openai/core/streaming';
 import { describe, expect, it } from 'vitest';
 
+import { unwrapErrorCause } from '#/_base/errors/errors';
 import { fromErrorPayload, toErrorPayload } from '#/_base/errors/serialize';
 import { attachErrorDetails } from '#/errors';
 
@@ -14,8 +24,11 @@ import {
   APIProviderQuotaExhaustedError,
   APIProviderRateLimitError,
   APIStatusError,
+  APITimeoutError,
   ChatProviderError,
+  ambiguousRequestDelivery,
   createAbortError,
+  extractNetworkErrorDetails,
   hasExplicitRetryVeto,
   isRetryableGenerateError,
   isRetryableRequestInterruption,
@@ -23,6 +36,7 @@ import {
   isRetryableUncommittedStreamOverloadError,
   markProviderEventError,
   markProviderHttpError,
+  networkErrorLogFields,
   normalizeAPIStatusError,
   noteExplicitUpstreamRetryDenial,
   sameRequestRetryProhibition,
@@ -1496,6 +1510,178 @@ describe('convertGoogleGenAIError RetryInfo recovery', () => {
         code: 400102,
       },
     });
+  });
+});
+
+describe('network cause preservation and sanitized diagnostics', () => {
+  function makeNestedUndiciSocketError(): TypeError {
+    const osError = Object.assign(new Error('read ECONNRESET'), {
+      code: 'ECONNRESET',
+      errno: -4077,
+      syscall: 'read',
+      hostname: 'api.example.test',
+    });
+    const undiciError = Object.assign(new Error('other side closed', { cause: osError }), {
+      code: 'UND_ERR_SOCKET',
+      socket: { remoteAddress: '203.0.113.10' },
+    });
+    return new TypeError('fetch failed', { cause: undiciError });
+  }
+
+  it('preserves cause chain and network codes across Anthropic, OpenAI, and GoogleGenAI without breaking unwrapErrorCause or retry contracts', () => {
+    const fetchFailure = makeNestedUndiciSocketError();
+    const anthropicConverted = convertAnthropicError(new AnthropicConnectionError({ cause: fetchFailure }));
+    const openaiConverted = convertOpenAIError(new OpenAIConnectionError({ cause: fetchFailure }));
+    const googleConverted = convertGoogleGenAIError(fetchFailure);
+
+    for (const converted of [anthropicConverted, openaiConverted, googleConverted]) {
+      expect(converted).toBeInstanceOf(APIConnectionError);
+      expect(converted.cause).toBeDefined();
+      expect(unwrapErrorCause(converted)).toBe(converted);
+      expect(isRetryableGenerateError(converted)).toBe(true);
+      expect(isRetryableRequestInterruption(converted)).toBe(true);
+      expect(converted.message).toContain('UND_ERR_SOCKET');
+      expect(converted.message).toContain('ECONNRESET');
+      expect(converted.message).toContain('syscall=read');
+      expect(converted.message).toContain('errno=-4077');
+      expect(converted.message).toContain('host=api.example.test');
+      const payload = toErrorPayload(converted);
+      expect(payload.code).toBe('provider.connection_error');
+      expect(payload.details).toMatchObject({
+        networkErrorCode: 'UND_ERR_SOCKET',
+        networkErrorCodes: ['UND_ERR_SOCKET', 'ECONNRESET'],
+        networkErrorErrno: -4077,
+        networkErrorSyscall: 'read',
+        networkErrorHost: 'api.example.test',
+        networkErrorStage: 'socket',
+      });
+      expect(safeProviderFailureDetails(payload.details)).toMatchObject({
+        networkErrorCode: 'UND_ERR_SOCKET',
+        networkErrorErrno: -4077,
+        networkErrorSyscall: 'read',
+        networkErrorStage: 'socket',
+      });
+      expect(networkErrorLogFields(converted)).toMatchObject({
+        networkErrorCode: 'UND_ERR_SOCKET',
+        networkErrorCodes: ['UND_ERR_SOCKET', 'ECONNRESET'],
+        networkErrorErrno: -4077,
+        networkErrorSyscall: 'read',
+        networkErrorHost: 'api.example.test',
+        networkErrorStage: 'socket',
+      });
+
+      const ambiguous = ambiguousRequestDelivery(converted);
+      expect(unwrapErrorCause(ambiguous)).toBe(converted);
+      expect(convertAnthropicError(ambiguous)).toBe(ambiguous);
+      expect(convertOpenAIError(ambiguous)).toBe(ambiguous);
+      expect(convertGoogleGenAIError(ambiguous)).toBe(ambiguous);
+      expect(networkErrorLogFields(ambiguous)).toMatchObject({
+        networkErrorCode: 'UND_ERR_SOCKET',
+        networkErrorSyscall: 'read',
+        networkErrorErrno: -4077,
+      });
+    }
+  });
+
+  it('classifies UND_ERR_CONNECT_TIMEOUT and AggregateError WSAETIMEDOUT as APITimeoutError while preserving nested causes', () => {
+    const connectTimeout = Object.assign(new Error('Connect Timeout Error (attempted address: api.example.test:443, timeout: 10000ms)'), {
+      code: 'UND_ERR_CONNECT_TIMEOUT',
+    });
+    const openaiTimeout = convertOpenAIError(new OpenAITimeoutError({ message: 'Request timed out.' }));
+    expect(openaiTimeout).toBeInstanceOf(APITimeoutError);
+    expect(unwrapErrorCause(openaiTimeout)).toBe(openaiTimeout);
+
+    const anthropicTimeout = convertAnthropicError(new AnthropicTimeoutError({ message: 'Request timed out.' }));
+    expect(anthropicTimeout).toBeInstanceOf(APITimeoutError);
+    expect(unwrapErrorCause(anthropicTimeout)).toBe(anthropicTimeout);
+
+    const googleConnectTimeout = convertGoogleGenAIError(new TypeError('fetch failed', { cause: connectTimeout }));
+    expect(googleConnectTimeout).toBeInstanceOf(APITimeoutError);
+    expect(googleConnectTimeout.cause).toBeInstanceOf(TypeError);
+    expect(unwrapErrorCause(googleConnectTimeout)).toBe(googleConnectTimeout);
+    expect(toErrorPayload(googleConnectTimeout).details).toMatchObject({
+      networkErrorCode: 'UND_ERR_CONNECT_TIMEOUT',
+      networkErrorStage: 'connect',
+    });
+
+    const wsaError = Object.assign(new Error('connect WSAETIMEDOUT 203.0.113.10:443'), {
+      code: 'WSAETIMEDOUT',
+      errno: 10060,
+      syscall: 'connect',
+    });
+    const aggregate = new AggregateError([wsaError], 'Aggregate connect failure');
+    const convertedAggregate = convertGoogleGenAIError(new TypeError('fetch failed', { cause: aggregate }));
+    expect(convertedAggregate).toBeInstanceOf(APITimeoutError);
+    expect(convertedAggregate.message).toContain('WSAETIMEDOUT');
+    expect(toErrorPayload(convertedAggregate).details).toMatchObject({
+      networkErrorCode: 'WSAETIMEDOUT',
+      networkErrorErrno: 10060,
+      networkErrorSyscall: 'connect',
+    });
+  });
+
+  it('redacts secrets in http/https/ws/wss/socks URLs, query parameters, and tokens and handles cyclic causes safely', () => {
+    const leaf = Object.assign(
+      new Error(
+        'Proxy tunnel failed for https://alice:SuperSecretPass@proxy.example.test:8080/v1?api_key=sk-secret-1234567890 wss://bob:WsSecretPass@ws.example.test/v1/responses?key=ws_secret_val&sig=abc123 socks5://carol:SocksPass@socks.example.test:1080/tunnel?token=socks_tok Bearer tok_SECRET_ABC AIzaSyD123456789012345678901234567',
+      ),
+      { code: 'ECONNRESET', syscall: 'connect', errno: -104, host: 'wss://bob:WsSecretPass@ws.example.test/v1?key=ws_secret_val' },
+    );
+    const outer = new TypeError('fetch failed', { cause: leaf });
+    (leaf as { cause?: unknown }).cause = outer;
+
+    const converted = convertOpenAIError(new OpenAIConnectionError({ cause: outer }));
+    const serialized = JSON.stringify({
+      message: converted.message,
+      payload: toErrorPayload(converted),
+      logFields: networkErrorLogFields(converted),
+      extracted: extractNetworkErrorDetails(converted),
+    });
+    expect(serialized).toContain('ECONNRESET');
+    expect(serialized).toContain('ws.example.test');
+    expect(serialized).not.toContain('SuperSecretPass');
+    expect(serialized).not.toContain('WsSecretPass');
+    expect(serialized).not.toContain('ws_secret_val');
+    expect(serialized).not.toContain('SocksPass');
+    expect(serialized).not.toContain('socks_tok');
+    expect(serialized).not.toContain('sk-secret-1234567890');
+    expect(serialized).not.toContain('tok_SECRET_ABC');
+    expect(serialized).not.toContain('AIzaSyD123456789012345678901234567');
+  });
+
+  it('ignores lowercase wrapper codes so real OS network codes are not shadowed and leaves non-network errors clean', () => {
+    const osReset = Object.assign(new Error('read ECONNRESET'), {
+      code: 'ECONNRESET',
+      errno: -4077,
+      syscall: 'read',
+    });
+    const wsErrorWithOsCause = new ResponsesWebSocketError('responses_websocket_error: socket closed', 'responses_websocket_error', {
+      cause: osReset,
+    });
+    const wsDetails = extractNetworkErrorDetails(wsErrorWithOsCause);
+    expect(wsDetails).toMatchObject({
+      networkErrorCode: 'ECONNRESET',
+      networkErrorCodes: ['ECONNRESET'],
+      networkErrorErrno: -4077,
+      networkErrorSyscall: 'read',
+      networkErrorStage: 'socket',
+    });
+
+    const plainWsClose = new ResponsesWebSocketError(
+      'Responses WebSocket closed before a terminal response event.',
+      'responses_websocket_closed_before_terminal',
+      { status: 1012 },
+    );
+    expect(extractNetworkErrorDetails(plainWsClose)).toBeUndefined();
+
+    const nonNetworkError = Object.assign(new OpenAIError('Unexpected JSON schema in tool payload'), {
+      code: 'invalid_request_error',
+    });
+    const convertedNonNetwork = convertOpenAIError(nonNetworkError);
+    expect(convertedNonNetwork).toBeInstanceOf(ChatProviderError);
+    expect(convertedNonNetwork).not.toBeInstanceOf(APIConnectionError);
+    expect(convertedNonNetwork.details).toEqual({ error_kind: 'unknown' });
+    expect(networkErrorLogFields(convertedNonNetwork)).toEqual({});
   });
 });
 

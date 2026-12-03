@@ -1,4 +1,4 @@
-import { Error2, attachErrorDetails, readAttachedErrorDetails, type Error2Options } from '#/_base/errors/errors';
+import { Error2, attachErrorDetails, markOpaqueCauseBoundary, readAttachedErrorDetails, type Error2Options } from '#/_base/errors/errors';
 import { isAbortError } from '#/_base/utils/abort';
 import { sliceUtf16 } from '#/_base/text/utf16';
 import type { FinishReason } from './provider';
@@ -99,9 +99,12 @@ export class ChatProviderError extends Error2 {
 }
 
 export class APIConnectionError extends ChatProviderError {
-  constructor(message: string) {
-    super(message, PROVIDER_CONNECTION_ERROR_CODE);
+  constructor(message: string, options?: Error2Options) {
+    super(message, PROVIDER_CONNECTION_ERROR_CODE, options);
     this.name = 'APIConnectionError';
+    if (options?.cause !== undefined && !(options.cause instanceof Error2)) {
+      markOpaqueCauseBoundary(this);
+    }
   }
 }
 
@@ -113,9 +116,12 @@ export class VideoUploadUnsupportedError extends ChatProviderError {
 }
 
 export class APITimeoutError extends ChatProviderError {
-  constructor(message: string) {
-    super(message, PROVIDER_CONNECTION_ERROR_CODE);
+  constructor(message: string, options?: Error2Options) {
+    super(message, PROVIDER_CONNECTION_ERROR_CODE, options);
     this.name = 'APITimeoutError';
+    if (options?.cause !== undefined && !(options.cause instanceof Error2)) {
+      markOpaqueCauseBoundary(this);
+    }
   }
 }
 
@@ -479,12 +485,20 @@ export function isAmbiguousRequestDelivery(error: unknown): boolean {
   return requestDeliveryProvenance(error) === 'unknown';
 }
 
-export function ambiguousRequestDelivery(error: unknown): ChatProviderError {
-  if (
+const AMBIGUOUS_REQUEST_DELIVERY_MESSAGE = 'The provider request ended without an observed outcome.';
+
+/** Checks whether an error is the synthetic wrapper produced by `ambiguousRequestDelivery`. */
+export function isAmbiguousRequestDeliveryWrapper(error: unknown): error is ChatProviderError {
+  return (
     error instanceof ChatProviderError &&
-    error.message === 'The provider request ended without an observed outcome.' &&
+    error.constructor === ChatProviderError &&
+    error.message === AMBIGUOUS_REQUEST_DELIVERY_MESSAGE &&
     error.cause !== undefined
-  ) {
+  );
+}
+
+export function ambiguousRequestDelivery(error: unknown): ChatProviderError {
+  if (isAmbiguousRequestDeliveryWrapper(error)) {
     noteRequestDelivery(error, 'ambiguous');
     return error;
   }
@@ -496,7 +510,7 @@ export function ambiguousRequestDelivery(error: unknown): ChatProviderError {
     }
   }
   noteRequestDelivery(error, 'ambiguous');
-  const wrapped = new ChatProviderError('The provider request ended without an observed outcome.',
+  const wrapped = new ChatProviderError(AMBIGUOUS_REQUEST_DELIVERY_MESSAGE,
     error instanceof ChatProviderError ? error.code as ProviderErrorCode : undefined, {
       cause: error,
       details: { ...causeDetails, request_delivery: 'ambiguous' },
@@ -740,14 +754,500 @@ function isRetryableProviderFailure(error: unknown, mode: 'generation' | 'interr
 const NETWORK_RE = /network|connection|connect|disconnect|fetch failed|other side closed|premature close|terminated|ECONNRESET|EPIPE|socket hang up|unexpected EOF/i;
 const TIMEOUT_RE = /timed?\s*out|timeout|deadline/i;
 
-export function classifyBaseApiError(message: string): ChatProviderError {
-  if (TIMEOUT_RE.test(message)) {
-    return new APITimeoutError(message);
+const NETWORK_CODE_IDENTIFIER_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
+const NETWORK_SYSCALL_RE = /^[A-Za-z][A-Za-z0-9_.-]{1,40}$/;
+const NETWORK_HOST_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+const NETWORK_URL_USERINFO_RE = /([a-z][a-z0-9+.-]*:\/\/)([^/\s@]+)@/gi;
+const NETWORK_URL_QUERY_RE = /([a-z][a-z0-9+.-]*:\/\/[^\s?#]+)\?[^\s#"'`<>)]+/gi;
+const NETWORK_BEARER_TOKEN_RE = /\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
+const NETWORK_GOOGLE_KEY_RE = /\bAIza[0-9A-Za-z_-]{20,}\b/g;
+
+const NETWORK_TRANSPORT_CODE_PREFIXES = [
+  'UND_ERR_',
+  'ERR_TLS_',
+  'ERR_SSL_',
+  'ERR_HTTP2_',
+  'ERR_SOCKET_',
+  'WS_ERR_',
+  'HPE_',
+  'CERT_',
+  'UNABLE_TO_VERIFY_',
+  'DEPTH_ZERO_',
+  'SELF_SIGNED_',
+  'WSAE',
+  'EAI_',
+] as const;
+
+const NETWORK_TRANSPORT_EXACT_CODES: ReadonlySet<string> = new Set([
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ECONNABORTED',
+  'ETIMEDOUT',
+  'EPIPE',
+  'ENOTFOUND',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ENETDOWN',
+  'EHOSTDOWN',
+  'EPROTO',
+  'ECANCELED',
+  'ERR_STREAM_PREMATURE_CLOSE',
+  'ERR_SSL_WRONG_VERSION_NUMBER',
+]);
+
+const NETWORK_TIMEOUT_CODES: ReadonlySet<string> = new Set([
+  'ETIMEDOUT',
+  'WSAETIMEDOUT',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+]);
+
+const GENERIC_NETWORK_MESSAGES: ReadonlySet<string> = new Set([
+  'connection error.',
+  'connection error',
+  'request timed out.',
+  'request timed out',
+  'fetch failed',
+  'terminated',
+  AMBIGUOUS_REQUEST_DELIVERY_MESSAGE.toLowerCase(),
+]);
+
+const MAX_NETWORK_CAUSE_NODES = 24;
+const MAX_NETWORK_CAUSE_DEPTH = 12;
+const MAX_NETWORK_CAUSE_CHAIN = 6;
+const MAX_NETWORK_CAUSE_MESSAGE_CHARS = 240;
+
+export interface NetworkErrorDetails {
+  readonly networkErrorCode?: string;
+  readonly networkErrorCodes?: readonly string[];
+  readonly networkErrorErrno?: number | string;
+  readonly networkErrorSyscall?: string;
+  readonly networkErrorHost?: string;
+  readonly networkErrorStage?: string;
+  readonly networkErrorCauseMessage?: string;
+  readonly networkErrorCauseChain?: readonly string[];
+}
+
+function redactNetworkErrorText(text: string): string {
+  return redactSensitiveText(
+    text
+      .replace(NETWORK_URL_USERINFO_RE, `$1${STATUS_ERROR_REDACTED}@`)
+      .replace(NETWORK_URL_QUERY_RE, `$1?${STATUS_ERROR_REDACTED}`)
+      .replace(NETWORK_BEARER_TOKEN_RE, `$1 ${STATUS_ERROR_REDACTED}`)
+      .replace(NETWORK_GOOGLE_KEY_RE, STATUS_ERROR_REDACTED),
+  ).replaceAll(/[\r\n\t]+/g, ' ').trim();
+}
+
+function boundNetworkMessage(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  return `${sliceUtf16(text, 0, maxChars - 3)}...`;
+}
+
+function isKnownNetworkCode(code: string): boolean {
+  if (NETWORK_TRANSPORT_EXACT_CODES.has(code)) return true;
+  return NETWORK_TRANSPORT_CODE_PREFIXES.some((prefix) => code.startsWith(prefix));
+}
+
+function readSanitizedNetworkCode(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!NETWORK_CODE_IDENTIFIER_RE.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+function readSanitizedNetworkErrno(value: unknown): number | string | undefined {
+  if (typeof value === 'number' && Number.isFinite(value) && value !== 0) return value;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (NETWORK_CODE_IDENTIFIER_RE.test(trimmed)) return trimmed;
   }
-  if (NETWORK_RE.test(message)) {
-    return new APIConnectionError(message);
+  return undefined;
+}
+
+function readSanitizedNetworkSyscall(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return NETWORK_SYSCALL_RE.test(trimmed) ? trimmed : undefined;
+}
+
+function sanitizeNetworkHost(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > 256) return undefined;
+  let candidate = trimmed;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(candidate)) {
+    try {
+      candidate = new URL(candidate).hostname;
+    } catch {
+      return undefined;
+    }
+  } else {
+    if (candidate.includes('@') || candidate.includes('/') || candidate.includes('?') || candidate.includes('#')) {
+      return undefined;
+    }
+    if (candidate.startsWith('[')) {
+      const closing = candidate.indexOf(']');
+      if (closing <= 1) return undefined;
+      candidate = candidate.slice(1, closing);
+    } else {
+      const colon = candidate.indexOf(':');
+      if (colon !== -1 && colon === candidate.lastIndexOf(':') && /^\d+$/.test(candidate.slice(colon + 1))) {
+        candidate = candidate.slice(0, colon);
+      }
+    }
   }
-  return new ChatProviderError(`Error: ${message}`);
+  if (!NETWORK_HOST_RE.test(candidate)) return undefined;
+  if (redactNetworkErrorText(candidate) !== candidate) return undefined;
+  return candidate;
+}
+
+function readNodeNamedHost(record: Record<string, unknown>): string | undefined {
+  for (const key of ['hostname', 'host'] as const) {
+    const host = sanitizeNetworkHost(record[key]);
+    if (host !== undefined) return host;
+  }
+  return undefined;
+}
+
+function readNodeAddressHost(record: Record<string, unknown>): string | undefined {
+  const address = sanitizeNetworkHost(record['address']);
+  if (address !== undefined) return address;
+  const socket = record['socket'];
+  if (typeof socket === 'object' && socket !== null) {
+    const remote = sanitizeNetworkHost((socket as Record<string, unknown>)['remoteAddress']);
+    if (remote !== undefined) return remote;
+  }
+  return undefined;
+}
+
+function inferNetworkStage(
+  code: string | undefined,
+  syscall: string | undefined,
+  errno: number | string | undefined,
+  name: string | undefined,
+  message: string | undefined,
+): string | undefined {
+  const hasTransportSignal =
+    code !== undefined ||
+    syscall !== undefined ||
+    errno !== undefined ||
+    name === 'SecureProxyConnectionError' ||
+    (message !== undefined && (NETWORK_RE.test(message) || TIMEOUT_RE.test(message)));
+  if (syscall === 'getaddrinfo' || code === 'ENOTFOUND' || code?.startsWith('EAI_')) return 'dns';
+  if (name === 'SecureProxyConnectionError' || (hasTransportSignal && message !== undefined && /\bproxy\b/i.test(message))) return 'proxy';
+  if (
+    code?.startsWith('ERR_TLS_') ||
+    code?.startsWith('ERR_SSL_') ||
+    code?.startsWith('CERT_') ||
+    code?.startsWith('UNABLE_TO_VERIFY_') ||
+    code?.startsWith('DEPTH_ZERO_') ||
+    code?.startsWith('SELF_SIGNED_') ||
+    code === 'EPROTO' ||
+    code === 'ERR_SSL_WRONG_VERSION_NUMBER' ||
+    (hasTransportSignal && message !== undefined && /\b(?:tls|ssl|certificate|alpn|handshake)\b/i.test(message))
+  ) {
+    return 'tls';
+  }
+  if (code === 'UND_ERR_HEADERS_TIMEOUT') return 'headers';
+  if (code === 'UND_ERR_BODY_TIMEOUT') return 'body';
+  if (
+    code === 'UND_ERR_CONNECT_TIMEOUT' ||
+    syscall === 'connect' ||
+    code === 'ECONNREFUSED' ||
+    code === 'EHOSTUNREACH' ||
+    code === 'ENETUNREACH' ||
+    code === 'ENETDOWN' ||
+    code === 'EHOSTDOWN'
+  ) {
+    return 'connect';
+  }
+  if (
+    code === 'UND_ERR_SOCKET' ||
+    code === 'UND_ERR_CLOSED' ||
+    code === 'ECONNRESET' ||
+    code === 'WSAECONNRESET' ||
+    code === 'ECONNABORTED' ||
+    code === 'EPIPE' ||
+    syscall === 'read' ||
+    syscall === 'write'
+  ) {
+    return 'socket';
+  }
+  if (code === 'ETIMEDOUT' || code === 'WSAETIMEDOUT' || code === 'UND_ERR_ABORTED') return 'timeout';
+  return undefined;
+}
+
+function formatNetworkHop(
+  code: string | undefined,
+  syscall: string | undefined,
+  errno: number | string | undefined,
+  message: string | undefined,
+): string | undefined {
+  const meta: string[] = [];
+  if (syscall !== undefined) meta.push(syscall);
+  if (errno !== undefined) meta.push(`errno ${errno}`);
+  const metaSuffix = meta.length > 0 ? ` (${meta.join(', ')})` : '';
+  const informative = message !== undefined && !GENERIC_NETWORK_MESSAGES.has(message.toLowerCase()) ? message : undefined;
+  if (code !== undefined && informative !== undefined) {
+    return informative.includes(code)
+      ? `${boundNetworkMessage(informative, 140)}${metaSuffix}`
+      : `${code}${metaSuffix}: ${boundNetworkMessage(informative, 140)}`;
+  }
+  if (code !== undefined) return `${code}${metaSuffix}`;
+  if (informative !== undefined) return `${boundNetworkMessage(informative, 140)}${metaSuffix}`;
+  return undefined;
+}
+
+/** Extracts sanitized, bounded network diagnostic details by walking an error's cause and AggregateError chains. */
+export function extractNetworkErrorDetails(
+  error: unknown,
+  options?: { readonly includeCauseMessageWithoutSignals?: boolean },
+): NetworkErrorDetails | undefined {
+  if (typeof error !== 'object' || error === null) return undefined;
+  const visited = new Set<object>();
+  const queue: Array<{ readonly node: unknown; readonly depth: number }> = [{ node: error, depth: 0 }];
+  const knownCodes: string[] = [];
+  const otherCodes: string[] = [];
+  const causeChain: string[] = [];
+  let errno: number | string | undefined;
+  let syscall: string | undefined;
+  let namedHost: string | undefined;
+  let addressHost: string | undefined;
+  let stage: string | undefined;
+  let causeMessage: string | undefined;
+  let processed = 0;
+
+  while (queue.length > 0 && processed < MAX_NETWORK_CAUSE_NODES) {
+    const entry = queue.shift()!;
+    const current = entry.node;
+    if (typeof current !== 'object' || current === null || visited.has(current)) continue;
+    visited.add(current);
+    processed += 1;
+
+    const record = current as Record<string, unknown>;
+    const isError2Node = current instanceof Error2;
+    const nodeCode = isError2Node ? undefined : readSanitizedNetworkCode(record['code']);
+    const nodeErrno = isError2Node ? undefined : readSanitizedNetworkErrno(record['errno']);
+    const nodeSyscall = isError2Node ? undefined : readSanitizedNetworkSyscall(record['syscall']);
+    const nodeNamedHost = isError2Node ? undefined : readNodeNamedHost(record);
+    const nodeAddressHost = isError2Node ? undefined : readNodeAddressHost(record);
+    const nodeName = typeof record['name'] === 'string' ? record['name'] : undefined;
+    const rawMsg = current instanceof Error
+      ? current.message
+      : typeof record['message'] === 'string'
+        ? record['message']
+        : undefined;
+    const cleanedMsg = rawMsg !== undefined && rawMsg.trim().length > 0 ? redactNetworkErrorText(rawMsg) : undefined;
+
+    if (nodeCode !== undefined) {
+      if (isKnownNetworkCode(nodeCode)) {
+        if (!knownCodes.includes(nodeCode)) knownCodes.push(nodeCode);
+      } else if (!otherCodes.includes(nodeCode)) {
+        otherCodes.push(nodeCode);
+      }
+    }
+    if (nodeErrno !== undefined && errno === undefined) errno = nodeErrno;
+    if (nodeSyscall !== undefined && syscall === undefined) syscall = nodeSyscall;
+    if (nodeNamedHost !== undefined && namedHost === undefined) namedHost = nodeNamedHost;
+    if (nodeAddressHost !== undefined && addressHost === undefined) addressHost = nodeAddressHost;
+
+    const inferredStage = isError2Node
+      ? undefined
+      : inferNetworkStage(nodeCode, nodeSyscall, nodeErrno, nodeName, cleanedMsg);
+    if (inferredStage !== undefined && stage === undefined) stage = inferredStage;
+
+    if (
+      !isError2Node &&
+      cleanedMsg !== undefined &&
+      cleanedMsg.length > 0 &&
+      !GENERIC_NETWORK_MESSAGES.has(cleanedMsg.toLowerCase())
+    ) {
+      causeMessage = boundNetworkMessage(cleanedMsg, MAX_NETWORK_CAUSE_MESSAGE_CHARS);
+    }
+
+    if (!isError2Node && causeChain.length < MAX_NETWORK_CAUSE_CHAIN) {
+      const hop = formatNetworkHop(nodeCode, nodeSyscall, nodeErrno, cleanedMsg);
+      if (hop !== undefined && !causeChain.includes(hop)) {
+        causeChain.push(hop);
+      }
+    }
+
+    if (entry.depth >= MAX_NETWORK_CAUSE_DEPTH) continue;
+    if ('cause' in record && record['cause'] !== undefined) {
+      queue.push({ node: record['cause'], depth: entry.depth + 1 });
+    }
+    if (Array.isArray(record['errors'])) {
+      for (const nested of record['errors']) {
+        queue.push({ node: nested, depth: entry.depth + 1 });
+      }
+    }
+    if (record['error'] instanceof Error) {
+      queue.push({ node: record['error'], depth: entry.depth + 1 });
+    }
+  }
+
+  const codes = [...knownCodes, ...otherCodes];
+  const host = namedHost ?? addressHost;
+  const hasStructuredSignal =
+    codes.length > 0 ||
+    errno !== undefined ||
+    syscall !== undefined ||
+    host !== undefined ||
+    stage !== undefined;
+  if (!hasStructuredSignal && options?.includeCauseMessageWithoutSignals !== true) {
+    return undefined;
+  }
+
+  const result: { -readonly [K in keyof NetworkErrorDetails]: NetworkErrorDetails[K] } = {};
+  if (codes.length > 0) {
+    result.networkErrorCode = codes[0];
+    result.networkErrorCodes = codes;
+  }
+  if (errno !== undefined) result.networkErrorErrno = errno;
+  if (syscall !== undefined) result.networkErrorSyscall = syscall;
+  if (host !== undefined) result.networkErrorHost = host;
+  if (stage !== undefined) result.networkErrorStage = stage;
+  if (causeMessage !== undefined) result.networkErrorCauseMessage = causeMessage;
+  if (causeChain.length > 0) result.networkErrorCauseChain = causeChain;
+
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
+/** Reports whether an error or its cause chain carries a recognized transport/socket/TLS/DNS error code. */
+export function hasNetworkErrorCode(error: unknown): boolean {
+  const details = extractNetworkErrorDetails(error);
+  return details?.networkErrorCodes?.some(isKnownNetworkCode) === true;
+}
+
+/** Reports whether an error or its cause chain carries a recognized transport timeout error code. */
+export function hasNetworkTimeoutCode(error: unknown): boolean {
+  const details = extractNetworkErrorDetails(error);
+  return details?.networkErrorCodes?.some((code) => NETWORK_TIMEOUT_CODES.has(code)) === true;
+}
+
+function formatNetworkErrorMessage(baseMessage: string, details: NetworkErrorDetails | undefined): string {
+  const sanitizedBase = redactNetworkErrorText(baseMessage);
+  if (details === undefined) return truncateStatusErrorMessage(sanitizedBase);
+  const tokens: string[] = [];
+  if (details.networkErrorCodes !== undefined && details.networkErrorCodes.length > 0) {
+    const missingCodes = details.networkErrorCodes.filter((code) => !sanitizedBase.includes(code));
+    if (missingCodes.length > 0) tokens.push(missingCodes.join(' / '));
+  }
+  if (details.networkErrorSyscall !== undefined && !sanitizedBase.includes(`syscall=${details.networkErrorSyscall}`)) {
+    tokens.push(`syscall=${details.networkErrorSyscall}`);
+  }
+  if (details.networkErrorErrno !== undefined && !sanitizedBase.includes(`errno=${details.networkErrorErrno}`)) {
+    tokens.push(`errno=${details.networkErrorErrno}`);
+  }
+  if (details.networkErrorHost !== undefined && !sanitizedBase.includes(details.networkErrorHost)) {
+    tokens.push(`host=${details.networkErrorHost}`);
+  }
+  if (details.networkErrorStage !== undefined && !sanitizedBase.includes(`stage=${details.networkErrorStage}`)) {
+    tokens.push(`stage=${details.networkErrorStage}`);
+  }
+  const causeDetail =
+    details.networkErrorCauseMessage !== undefined &&
+    !sanitizedBase.includes(details.networkErrorCauseMessage)
+      ? details.networkErrorCauseMessage
+      : undefined;
+  if (tokens.length === 0 && causeDetail === undefined) {
+    return truncateStatusErrorMessage(sanitizedBase);
+  }
+  const summary =
+    tokens.length > 0 && causeDetail !== undefined
+      ? `${tokens.join(', ')}: ${causeDetail}`
+      : tokens.length > 0
+        ? tokens.join(', ')
+        : causeDetail!;
+  return truncateStatusErrorMessage(`${sanitizedBase} (${summary})`);
+}
+
+/** Creates an `APIConnectionError` that preserves the original cause chain and attaches sanitized network diagnostics. */
+export function createConnectionError(error: unknown, fallbackMessage = 'Connection error.'): APIConnectionError {
+  const baseMessage = error instanceof Error && error.message.trim().length > 0 ? error.message : fallbackMessage;
+  const details = extractNetworkErrorDetails(error, { includeCauseMessageWithoutSignals: true });
+  const message = formatNetworkErrorMessage(baseMessage, details);
+  const cause = typeof error === 'object' && error !== null ? error : undefined;
+  return new APIConnectionError(message, {
+    cause,
+    details: details === undefined ? undefined : { ...details },
+  });
+}
+
+/** Creates an `APITimeoutError` that preserves the original cause chain and attaches sanitized network diagnostics. */
+export function createTimeoutError(error: unknown, fallbackMessage = 'Request timed out.'): APITimeoutError {
+  const baseMessage = error instanceof Error && error.message.trim().length > 0 ? error.message : fallbackMessage;
+  const details = extractNetworkErrorDetails(error, { includeCauseMessageWithoutSignals: true });
+  const message = formatNetworkErrorMessage(baseMessage, details);
+  const cause = typeof error === 'object' && error !== null ? error : undefined;
+  return new APITimeoutError(message, {
+    cause,
+    details: details === undefined ? undefined : { ...details },
+  });
+}
+
+/** Extracts flat, redacted network diagnostic fields from an error and its cause chain for structured warn logs. */
+export function networkErrorLogFields(error: unknown): Record<string, unknown> {
+  const fields: Record<string, unknown> = {};
+  const keys = [
+    'networkErrorCode',
+    'networkErrorCodes',
+    'networkErrorErrno',
+    'networkErrorSyscall',
+    'networkErrorHost',
+    'networkErrorStage',
+    'networkErrorCauseMessage',
+  ] as const;
+  const visited = new Set<object>();
+  let current: unknown = error;
+  while (typeof current === 'object' && current !== null && !visited.has(current)) {
+    visited.add(current);
+    const meta = providerErrorMetadata(current);
+    for (const key of keys) {
+      if (fields[key] === undefined && meta[key] !== undefined) {
+        fields[key] = meta[key];
+      }
+    }
+    current = current instanceof Error ? current.cause : undefined;
+  }
+  if (Object.keys(fields).length === 0) {
+    const extracted = extractNetworkErrorDetails(error);
+    if (extracted !== undefined) {
+      for (const key of keys) {
+        if (extracted[key] !== undefined) fields[key] = extracted[key];
+      }
+    }
+  }
+  return fields;
+}
+
+export function classifyBaseApiError(errorOrMessage: unknown): ChatProviderError {
+  if (typeof errorOrMessage === 'string') {
+    if (TIMEOUT_RE.test(errorOrMessage)) {
+      return new APITimeoutError(errorOrMessage);
+    }
+    if (NETWORK_RE.test(errorOrMessage)) {
+      return new APIConnectionError(errorOrMessage);
+    }
+    return new ChatProviderError(`Error: ${errorOrMessage}`);
+  }
+  const message = errorOrMessage instanceof Error ? errorOrMessage.message : String(errorOrMessage);
+  const details = extractNetworkErrorDetails(errorOrMessage);
+  const hasTimeoutCode = details?.networkErrorCodes?.some((code) => NETWORK_TIMEOUT_CODES.has(code)) === true;
+  if (TIMEOUT_RE.test(message) || hasTimeoutCode) {
+    return createTimeoutError(errorOrMessage, message);
+  }
+  if (NETWORK_RE.test(message) || details?.networkErrorCodes?.some(isKnownNetworkCode) === true) {
+    return createConnectionError(errorOrMessage, message);
+  }
+  const cause = typeof errorOrMessage === 'object' && errorOrMessage !== null ? errorOrMessage : undefined;
+  const wrapped = new ChatProviderError(
+    details === undefined ? `Error: ${message}` : formatNetworkErrorMessage(`Error: ${message}`, details),
+    undefined,
+    { cause, details: details === undefined ? undefined : { ...details } },
+  );
+  return cause !== undefined && !(cause instanceof Error2) ? markOpaqueCauseBoundary(wrapped) : wrapped;
 }
 
 const CONTEXT_OVERFLOW_MESSAGE_PATTERNS = [

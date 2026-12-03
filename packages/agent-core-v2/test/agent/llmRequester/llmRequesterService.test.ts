@@ -5337,3 +5337,57 @@ describe('Agent requester Anthropic message-threads multi-step loop', () => {
     }
   });
 });
+
+describe('AgentLLMRequesterService network error warn log diagnostics', () => {
+  it('logs sanitized network error codes, syscall, errno, and stage on failure without leaking credentials', async () => {
+    const osError = Object.assign(new Error('read ECONNRESET on https://user:secretpass@gateway.example.test/v1?api_key=sk-secret-999'), {
+      code: 'ECONNRESET',
+      errno: -4077,
+      syscall: 'read',
+      hostname: 'gateway.example.test',
+    });
+    const undiciError = Object.assign(new Error('other side closed', { cause: osError }), {
+      code: 'UND_ERR_SOCKET',
+    });
+    vi.stubGlobal('fetch', async () => {
+      throw new TypeError('fetch failed', { cause: undiciError });
+    });
+
+    const baseUrl = 'https://gateway.example.test/v1';
+    const model: Model = {
+      ...createRequester({ value: 0 }, null).model,
+      protocol: 'openai',
+      baseUrl,
+      authProvider: { getAuth: async () => ({ apiKey: 'YOUR_API_KEY' }) },
+    };
+    const provider = new OpenAILegacyChatProvider({ model: model.name, baseUrl, apiKey: 'YOUR_API_KEY' });
+    const requester = new ModelRequesterImpl(
+      model,
+      { createChatProvider: () => provider } as unknown as IProtocolAdapterRegistry,
+    );
+    const { service, log } = createService(requester, undefined);
+    try {
+      const error = await service
+        .request({ source: { type: 'turn', turnId: 1, step: 1 }, retry: 'never' })
+        .catch((error: unknown) => error);
+      expect(error).toBeInstanceOf(APIConnectionError);
+      expect(log.warn).toHaveBeenCalledWith(
+        'llm request failed',
+        expect.objectContaining({
+          networkErrorCode: 'UND_ERR_SOCKET',
+          networkErrorCodes: ['UND_ERR_SOCKET', 'ECONNRESET'],
+          networkErrorErrno: -4077,
+          networkErrorSyscall: 'read',
+          networkErrorHost: 'gateway.example.test',
+          networkErrorStage: 'socket',
+        }),
+      );
+      const serialized = JSON.stringify(log.warn.mock.calls);
+      expect(serialized).not.toContain('secretpass');
+      expect(serialized).not.toContain('sk-secret-999');
+    } finally {
+      await (service as AgentLLMRequesterService).dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+});

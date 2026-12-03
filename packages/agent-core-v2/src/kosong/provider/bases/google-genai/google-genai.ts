@@ -4,9 +4,14 @@ import {
   APIConnectionError,
   ambiguousRequestDelivery,
   isAmbiguousRequestDelivery,
+  isAmbiguousRequestDeliveryWrapper,
   APIEmptyResponseError,
-  APITimeoutError,
   ChatProviderError,
+  createConnectionError,
+  createTimeoutError,
+  extractNetworkErrorDetails,
+  hasNetworkErrorCode,
+  hasNetworkTimeoutCode,
   markProviderEventError,
   markProviderHttpError,
   normalizeAPIStatusError,
@@ -15,7 +20,7 @@ import {
   parseTraceId,
   readProviderErrorIdentifier,
 } from '#/kosong/contract/errors';
-import { attachErrorDetails } from '#/_base/errors/errors';
+import { attachErrorDetails, markOpaqueCauseBoundary } from '#/_base/errors/errors';
 import type { Message, StreamedMessagePart, ThinkPart, ToolCall } from '#/kosong/contract/message';
 import { isToolDeclarationOnlyMessage } from '#/kosong/contract/message';
 import type {
@@ -41,6 +46,7 @@ import {
   requireProviderApiKey,
   resolveAuthBackedClient,
 } from '../request-auth';
+import { llmGoogleGenAIFetch } from '../http-transport';
 
 function normalizeGoogleGenAIFinishReason(raw: unknown): {
   finishReason: FinishReason | null;
@@ -920,7 +926,7 @@ function convertGoogleApiError(error: GoogleApiError, source: 'event' | 'http'):
 export function convertGoogleGenAIError(error: unknown): ChatProviderError {
   if (isAmbiguousRequestDelivery(error)) {
     if (error instanceof ChatProviderError) {
-      if (error.cause !== undefined && !(error.cause instanceof ChatProviderError)) {
+      if (isAmbiguousRequestDeliveryWrapper(error) && !(error.cause instanceof ChatProviderError)) {
         const converted = convertGoogleGenAISdkError(error.cause);
         if (error.details !== undefined) {
           attachErrorDetails(converted, { ...error.details, ...converted.details });
@@ -939,17 +945,26 @@ function convertGoogleGenAISdkError(error: unknown): ChatProviderError {
   if (error instanceof GoogleApiError) return convertGoogleApiError(error, 'http');
   if (error instanceof Error) {
     const msg = error.message;
-    if (TIMEOUT_RE.test(msg)) {
-      return new APITimeoutError(msg);
+    if (TIMEOUT_RE.test(msg) || hasNetworkTimeoutCode(error)) {
+      return createTimeoutError(error, msg);
     }
-    if (NETWORK_RE.test(msg) || TRUNCATED_STREAM_RE.test(msg) || (error instanceof TypeError && msg.includes('fetch'))) {
-      return new APIConnectionError(msg);
+    if (
+      NETWORK_RE.test(msg) ||
+      TRUNCATED_STREAM_RE.test(msg) ||
+      (error instanceof TypeError && msg.includes('fetch')) ||
+      hasNetworkErrorCode(error)
+    ) {
+      return createConnectionError(error, msg);
     }
     const statusCode = (error as { code?: number }).code;
     if (typeof statusCode === 'number') {
       return normalizeAPIStatusError(statusCode, msg);
     }
-    return new ChatProviderError(`GoogleGenAI error: ${msg}`);
+    const networkDetails = extractNetworkErrorDetails(error);
+    return markOpaqueCauseBoundary(new ChatProviderError(`GoogleGenAI error: ${msg}`, undefined, {
+      cause: error,
+      details: networkDetails === undefined ? undefined : { ...networkDetails },
+    }));
   }
   return new ChatProviderError(`GoogleGenAI error: ${String(error)}`);
 }
@@ -1021,12 +1036,14 @@ export class GoogleGenAIChatProvider implements ChatProvider {
   private _httpOptions(
     auth: ProviderRequestAuth | undefined,
     baseUrl: string | undefined,
-  ): { headers?: Record<string, string>; baseUrl?: string } | undefined {
-    const httpOptions: { headers?: Record<string, string>; baseUrl?: string } = {};
+  ): { headers?: Record<string, string>; baseUrl?: string; fetch: typeof fetch } {
+    const httpOptions: { headers?: Record<string, string>; baseUrl?: string; fetch: typeof fetch } = {
+      fetch: llmGoogleGenAIFetch,
+    };
     const headers = mergeRequestHeaders(this._defaultHeaders, undefined, auth?.headers);
     if (headers !== undefined) httpOptions.headers = headers;
     if (baseUrl !== undefined) httpOptions.baseUrl = baseUrl;
-    return Object.keys(httpOptions).length > 0 ? httpOptions : undefined;
+    return httpOptions;
   }
 
   private _vertexHost(location: string | undefined): string {

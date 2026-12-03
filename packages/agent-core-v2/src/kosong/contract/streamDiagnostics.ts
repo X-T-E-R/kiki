@@ -122,12 +122,22 @@ export function safeProviderFailureDetails(value: unknown): Readonly<Record<stri
   const source = value as Record<string, unknown>;
   const result: Record<string, unknown> = {};
   if (source['errorSource'] === 'provider_stream' || source['errorSource'] === 'provider_event' || source['errorSource'] === 'provider_http') result['errorSource'] = source['errorSource'];
-  for (const key of ['upstreamErrorType', 'upstreamErrorCode', 'requestId', 'traceId'] as const) {
-    if (source[key] === null) result[key] = null;
-    else {
+  for (const key of ['upstreamErrorType', 'upstreamErrorCode', 'requestId', 'traceId', 'networkErrorCode', 'networkErrorSyscall', 'networkErrorStage'] as const) {
+    if (source[key] === null) {
+      if (key === 'upstreamErrorType' || key === 'upstreamErrorCode' || key === 'requestId' || key === 'traceId') {
+        result[key] = null;
+      }
+    } else {
       const identifier = readProviderErrorIdentifier(source[key]);
       if (identifier !== null) result[key] = identifier;
     }
+  }
+  const errno = source['networkErrorErrno'];
+  if (typeof errno === 'number' && Number.isFinite(errno)) {
+    result['networkErrorErrno'] = errno;
+  } else {
+    const errnoIdentifier = readProviderErrorIdentifier(errno);
+    if (errnoIdentifier !== null) result['networkErrorErrno'] = errnoIdentifier;
   }
   const diagnostics = safeStreamDiagnostics(source['streamDiagnostics']);
   if (diagnostics !== undefined) result['streamDiagnostics'] = diagnostics;

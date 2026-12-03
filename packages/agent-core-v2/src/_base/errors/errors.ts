@@ -48,6 +48,18 @@ export class Error2 extends Error {
 }
 
 const attachedErrorDetails = new WeakMap<object, Readonly<Record<string, unknown>>>();
+const opaqueCauseBoundaries = new WeakSet<Error2>();
+
+/** Marks an `Error2` so `unwrapErrorCause` and serialization stop here rather than crossing into a non-`Error2` foreign cause. */
+export function markOpaqueCauseBoundary<T extends Error2>(error: T): T {
+  opaqueCauseBoundaries.add(error);
+  return error;
+}
+
+/** Reports whether an error is marked as an opaque boundary for non-`Error2` causes. */
+export function isOpaqueCauseBoundary(error: unknown): boolean {
+  return error instanceof Error2 && opaqueCauseBoundaries.has(error);
+}
 
 /** Adds trusted diagnostic details without replacing an error or changing cancellation identity. */
 export function attachErrorDetails<T>(error: T, details: Readonly<Record<string, unknown>>): T {
@@ -68,6 +80,9 @@ export function isError2(error: unknown): error is Error2 {
 export function unwrapErrorCause(error: unknown): unknown {
   let current = error;
   while (current instanceof Error2 && current.cause !== undefined) {
+    if (opaqueCauseBoundaries.has(current) && !(current.cause instanceof Error2)) {
+      break;
+    }
     current = current.cause;
   }
   return current;

@@ -25,10 +25,14 @@ import {
   APIConnectionError,
   ambiguousRequestDelivery,
   isAmbiguousRequestDelivery,
-  APITimeoutError,
+  isAmbiguousRequestDeliveryWrapper,
   ChatProviderError,
   classifyBaseApiError,
   createAbortError,
+  createConnectionError,
+  createTimeoutError,
+  extractNetworkErrorDetails,
+  hasNetworkErrorCode,
   markProviderEventError,
   markProviderHttpError,
   readProviderEventErrorCode,
@@ -39,7 +43,7 @@ import {
   providerStreamErrorDetails,
   throwIfAbortError,
 } from '#/kosong/contract/errors';
-import { attachErrorDetails, Error2 } from '#/_base/errors/errors';
+import { attachErrorDetails, Error2, markOpaqueCauseBoundary } from '#/_base/errors/errors';
 import { RequestIdentityErrors } from '#/kosong/requestIdentity/errors';
 import type {
   ContentPart,
@@ -647,7 +651,7 @@ export function convertAnthropicError(
   throwIfAbortError(error);
   if (isAmbiguousRequestDelivery(error)) {
     if (error instanceof ChatProviderError) {
-      if (error.cause !== undefined && !(error.cause instanceof ChatProviderError)) {
+      if (isAmbiguousRequestDeliveryWrapper(error) && !(error.cause instanceof ChatProviderError)) {
         const converted = convertAnthropicSdkError(error.cause, convertErrorHook);
         if (error.details !== undefined) {
           attachErrorDetails(converted, { ...error.details, ...converted.details });
@@ -673,10 +677,10 @@ function convertAnthropicSdkError(
     return error instanceof AnthropicAPIError ? noteExplicitUpstreamRetryDenial(hooked, error.error, error.headers) : hooked;
   }
   if (error instanceof AnthropicTimeoutError) {
-    return new APITimeoutError(error.message);
+    return createTimeoutError(error);
   }
   if (error instanceof AnthropicConnectionError) {
-    return new APIConnectionError(error.message);
+    return createConnectionError(error);
   }
   if (error instanceof AnthropicAPIError && typeof error.status === 'number') {
     const reqId = error.requestID ?? null;
@@ -709,10 +713,17 @@ function convertAnthropicSdkError(
     }), error.error, error.headers);
   }
   if (error instanceof AnthropicError) {
-    return new ChatProviderError(`Anthropic error: ${error.message}`);
+    if (hasNetworkErrorCode(error)) {
+      return createConnectionError(error, `Anthropic error: ${error.message}`);
+    }
+    const networkDetails = extractNetworkErrorDetails(error);
+    return markOpaqueCauseBoundary(new ChatProviderError(`Anthropic error: ${error.message}`, undefined, {
+      cause: error,
+      details: networkDetails === undefined ? undefined : { ...networkDetails },
+    }));
   }
   if (error instanceof Error) {
-    return classifyBaseApiError(error.message);
+    return classifyBaseApiError(error);
   }
   return new ChatProviderError(`Error: ${String(error)}`);
 }

@@ -49,6 +49,7 @@ import type { ContextMessage } from '#/agent/contextMemory/types';
 import { resolveAuthoredRequestIdentity } from '#/kosong/requestIdentity/requestIdentityPolicy';
 import { projectRequestIdentity } from '#/kosong/requestIdentity/requestIdentityProjector';
 import {
+  DEFAULT_RESPONSES_WS_PRE_ROTATE_AGE_MS,
   ResponsesWebSocketError,
   ResponsesWebSocketTransport,
   type ResponsesWebSocketCanonical,
@@ -2628,4 +2629,111 @@ describe('Responses WebSocket v2 retirement', () => {
       }
     },
   );
+});
+
+describe('ResponsesWebSocketTransport turn-boundary pre-rotation hardening', () => {
+  it('exports the 55-minute default threshold, supports configurable preRotateAgeMs, and rejects non-positive values', async () => {
+    expect(DEFAULT_RESPONSES_WS_PRE_ROTATE_AGE_MS).toBe(55 * 60 * 1000);
+    for (const invalid of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => new ResponsesWebSocketTransport({ preRotateAgeMs: invalid })).toThrow(RangeError);
+    }
+
+    const longCapabilities = JSON.stringify({ ...JSON.parse(capabilities) as RawObject, connection_lifetime_seconds: 3600 });
+    const gateway = await createGateway((_body, socket) => { sendCompleted(socket, `resp_${gateway.frames.length}`, 'ok'); }, longCapabilities);
+    const transport = new ResponsesWebSocketTransport({ preRotateAgeMs: 60_000 });
+    const input = [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] }];
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'hrtime', 'Date'] });
+    try {
+      const openai = client(gateway.baseUrl);
+      await collect(await transport.create(openai, { model: 'synthetic', input }));
+      await vi.advanceTimersByTimeAsync(59_999);
+      await collect(await transport.create(openai, { model: 'synthetic', input }));
+      expect(gateway.frames.map((frame) => frame.connection)).toEqual([0, 0]);
+      await vi.advanceTimersByTimeAsync(1);
+      await collect(await transport.create(openai, { model: 'synthetic', input }));
+      expect(gateway.frames.map((frame) => frame.connection)).toEqual([0, 0, 1]);
+      expect(gateway.frames[2]?.body).not.toHaveProperty('previous_response_id');
+    } finally {
+      transport.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it('rotates on wall-clock sleep drift even when monotonic hrtime stays paused, and remains resilient to backward wall-clock jumps', async () => {
+    const longCapabilities = JSON.stringify({ ...JSON.parse(capabilities) as RawObject, connection_lifetime_seconds: 3600 });
+    const gateway = await createGateway((_body, socket) => { sendCompleted(socket, `resp_${gateway.frames.length}`, 'ok'); }, longCapabilities);
+    const transport = new ResponsesWebSocketTransport();
+    const input = [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'sleep-test' }] }];
+    let monotonicNs = 1_000_000_000n;
+    let wallMs = 1_800_000_000_000;
+    const hrtimeSpy = vi.spyOn(process.hrtime, 'bigint').mockImplementation(() => monotonicNs);
+    const dateNowSpy = vi.spyOn(Date, 'now').mockImplementation(() => wallMs);
+    try {
+      const openai = client(gateway.baseUrl);
+      await collect(await transport.create(openai, { model: 'synthetic', input }));
+
+      monotonicNs += 10_000_000_000n;
+      wallMs += DEFAULT_RESPONSES_WS_PRE_ROTATE_AGE_MS;
+      await collect(await transport.create(openai, { model: 'synthetic', input }));
+      expect(gateway.frames.map((frame) => frame.connection)).toEqual([0, 1]);
+
+      wallMs -= 10 * 60 * 1000;
+      monotonicNs += 54n * 60n * 1_000_000_000n;
+      await collect(await transport.create(openai, { model: 'synthetic', input }));
+      expect(gateway.frames.map((frame) => frame.connection)).toEqual([0, 1, 1]);
+
+      monotonicNs += 1n * 60n * 1_000_000_000n;
+      await collect(await transport.create(openai, { model: 'synthetic', input }));
+      expect(gateway.frames.map((frame) => frame.connection)).toEqual([0, 1, 1, 2]);
+    } finally {
+      transport.dispose();
+      hrtimeSpy.mockRestore();
+      dateNowSpy.mockRestore();
+    }
+  });
+
+  it('rotates at v2 advertised admission_lifetime_seconds on turn boundaries without interrupting an in-flight stream and detaches old event listeners', async () => {
+    const v2ShortAdmission = v2Capabilities({
+      admission_lifetime_seconds: 1800,
+      active_turn_timeout_seconds: 600,
+      connection_lifetime_seconds: 2415,
+    });
+    let held: WebSocket | undefined;
+    const gateway = await createGateway((_body, socket) => {
+      if (gateway.frames.length === 2) {
+        held = socket;
+        sendCreated(socket, 'resp_inflight');
+        return;
+      }
+      sendCompleted(socket, `resp_${gateway.frames.length}`, 'ok');
+    }, v2ShortAdmission);
+    const transport = new ResponsesWebSocketTransport();
+    const input = [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'v2-admission' }] }];
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'hrtime', 'Date'] });
+    try {
+      const openai = client(gateway.baseUrl);
+      await collect(await transport.create(openai, { model: 'synthetic', input }));
+      const firstSocket = (transport as unknown as { _socket: { off: (...args: unknown[]) => unknown } | null })._socket!;
+      const offSpy = vi.spyOn(firstSocket, 'off');
+
+      await vi.advanceTimersByTimeAsync(1799_000);
+      const inFlightStream = await transport.create(openai, { model: 'synthetic', input });
+      expect(gateway.frames.map((frame) => frame.connection)).toEqual([0, 0]);
+
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(gateway.closedConnections).toEqual([]);
+      sendCompleted(held!, 'resp_inflight', 'finished-after-threshold');
+      const events = await collect(inFlightStream);
+      expect(events.map((value) => object(value)['type'])).toContain('response.completed');
+
+      await collect(await transport.create(openai, { model: 'synthetic', input }));
+      expect(gateway.frames.map((frame) => frame.connection)).toEqual([0, 0, 1]);
+      expect(gateway.frames[2]?.body).not.toHaveProperty('previous_response_id');
+      expect(offSpy).toHaveBeenCalledWith('event', expect.any(Function));
+      expect(gateway.closedConnections).toContain(0);
+    } finally {
+      transport.dispose();
+      vi.useRealTimers();
+    }
+  });
 });

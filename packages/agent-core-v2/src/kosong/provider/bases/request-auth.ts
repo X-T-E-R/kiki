@@ -5,6 +5,7 @@ import {
   SUPPRESS_USER_AGENT_HEADER,
 } from '#/kosong/requestIdentity/requestIdentityProjector';
 import { REQUEST_IDENTITY_RESERVED_HEADERS } from '#/kosong/requestIdentity/requestIdentityPolicy';
+import { llmFetch } from './http-transport';
 
 export function requireProviderApiKey(
   providerName: string,
@@ -191,9 +192,10 @@ async function fetchWithRequestIdentity(
   oauthHeaders?: Headers,
 ): Promise<Response> {
   const request = new Request(input, { ...init, redirect: 'error' });
-  const response = !request.headers.has(SUPPRESS_REQUEST_IDENTITY_HEADER) && !request.headers.has(SUPPRESS_USER_AGENT_HEADER) && oauthHeaders === undefined
-    ? await globalThis.fetch(request)
-    : await globalThis.fetch(new Request(request, { headers: finalizeHeaders(request.headers, oauthHeaders), redirect: 'error' }));
+  const finalRequest = !request.headers.has(SUPPRESS_REQUEST_IDENTITY_HEADER) && !request.headers.has(SUPPRESS_USER_AGENT_HEADER) && oauthHeaders === undefined
+    ? request
+    : new Request(request, { headers: finalizeHeaders(request.headers, oauthHeaders), redirect: 'error' });
+  const response = await llmFetch(finalRequest, init);
   return guardSseLineLengthResponse(response);
 }
 
