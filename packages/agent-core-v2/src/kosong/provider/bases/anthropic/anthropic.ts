@@ -99,6 +99,7 @@ import {
   assertAnthropicBreakpointsValid,
   planAndApplyAnthropicMessageBreakpoints,
 } from './anthropic-cache-breakpoints';
+import { projectAnthropicToolInputSchema } from './anthropicToolSchema';
 import { mergeConsecutiveUserMessages } from '../merge-user-messages';
 import { isGeminiModel } from '#/kosong/contract/modelFamily';
 import {
@@ -464,7 +465,7 @@ function convertTool(tool: Tool): AnthropicToolParam {
   return {
     name: tool.name,
     description: tool.description,
-    input_schema: tool.parameters as AnthropicTool['input_schema'],
+    input_schema: projectAnthropicToolInputSchema(tool.parameters),
   };
 }
 
