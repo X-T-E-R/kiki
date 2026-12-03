@@ -1939,6 +1939,11 @@ export function isProviderDraftDirty(draft: ProviderDraft, initial: ProviderDraf
  * names the upstream half of the starred row, which is what the create
  * contract expects.
  */
+function keptDefaultEffort(model: Pick<ProviderModelDraft, 'defaultEffort' | 'supportEfforts'>): string | undefined {
+  const effort = model.defaultEffort;
+  return effort !== undefined && (model.supportEfforts.length === 0 || model.supportEfforts.includes(effort)) ? effort : undefined;
+}
+
 export function providerCreateBody(draft: ProviderDraft): CreateProviderRequest {
   const requestIdentity = requestIdentityPolicyFromDraft(draft);
   const images = imagePolicyFromDraft(draft);
@@ -1963,7 +1968,7 @@ export function providerCreateBody(draft: ProviderDraft): CreateProviderRequest 
         display_name: model.displayName || undefined,
         capabilities: model.capabilities.length > 0 ? [...model.capabilities] : undefined,
         support_efforts: model.supportEfforts.length > 0 ? [...model.supportEfforts] : undefined,
-        default_effort: model.defaultEffort,
+        default_effort: keptDefaultEffort(model),
         request_identity: modelIdentity,
         behavior: model.behavior,
         images: modelImages,
@@ -2068,7 +2073,7 @@ export function modelCreateBody(
     context_strategy: row.contextStrategy,
     capabilities: row.capabilities.length > 0 ? [...row.capabilities] : undefined,
     support_efforts: row.supportEfforts.length > 0 ? [...row.supportEfforts] : undefined,
-    default_effort: row.defaultEffort,
+    default_effort: keptDefaultEffort(row),
     behavior: row.behavior,
     request_identity: requestIdentity,
     images,

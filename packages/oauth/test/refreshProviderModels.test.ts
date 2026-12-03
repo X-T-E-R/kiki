@@ -121,6 +121,33 @@ describe('generic provider model metadata', () => {
     });
   });
 
+  it('strips the models/ prefix from ids, names and plain strings of a models list', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ models: [{ id: 'models/alpha' }, 'models/beta', { name: 'models/gamma' }] })));
+    expect(await probeProviderModels({ type: 'openai', baseUrl: 'https://example.test', apiKey: 'YOUR_API_KEY' })).toEqual({
+      ok: true,
+      models: ['alpha', 'beta', 'gamma'],
+      details: [{ remoteId: 'alpha' }, { remoteId: 'beta' }, { remoteId: 'gamma' }],
+    });
+  });
+
+  it('keeps only capabilities and efforts Kiki knows and a default effort that is among them', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ data: [
+      { id: 'kept', capabilities: ['thinking', 'tool_use', 'teleport'], supportEfforts: ['Low', 'HIGH', 'turbo'], defaultEffort: 'high' },
+      { id: 'stray-default', supportEfforts: ['low', 'high'], defaultEffort: 'medium' },
+      { id: 'no-efforts', supportEfforts: ['turbo'], defaultEffort: 'turbo', capabilities: ['teleport'] },
+    ] })));
+    const result = await probeProviderModels({ type: 'openai', baseUrl: 'https://example.test', apiKey: 'YOUR_API_KEY' });
+    expect(result).toEqual({
+      ok: true,
+      models: ['kept', 'stray-default', 'no-efforts'],
+      details: [
+        { remoteId: 'kept', capabilities: ['thinking', 'tool_use'], supportEfforts: ['low', 'high'], defaultEffort: 'high' },
+        { remoteId: 'stray-default', supportEfforts: ['low', 'high'] },
+        { remoteId: 'no-efforts' },
+      ],
+    });
+  });
+
   it.each([{}, null, { data: [] }, { models: [{}] }])('rejects invalid or empty probe responses %j', async (payload) => {
     vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(payload)));
     expect(await probeProviderModels({ type: 'openai', baseUrl: 'https://example.test', apiKey: 'YOUR_API_KEY' })).toEqual({

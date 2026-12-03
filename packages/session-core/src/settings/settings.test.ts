@@ -1006,6 +1006,13 @@ describe('settings persistence and validation', () => {
     expect(modelCreateBody('example', baseline).pricing_model).toBeUndefined();
   });
 
+  it('drops a prefilled default effort the user removed from the supported efforts', () => {
+    const row = { ...providerDraft().models[0]!, remoteId: 'gateway-model', supportEfforts: ['low', 'high'], defaultEffort: 'high' };
+    expect(modelCreateBody('example', row).default_effort).toBe('high');
+    expect(modelCreateBody('example', { ...row, supportEfforts: ['low'] }).default_effort).toBeUndefined();
+    expect(modelCreateBody('example', { ...row, supportEfforts: [] }).default_effort).toBe('high');
+  });
+
   it('serializes each model autoCompact independently and keeps omission as inheritance', () => {
     const initial = providerDraft();
     const row = initial.models[0]!;
@@ -1625,7 +1632,7 @@ describe('settings nav groups (IA purpose)', () => {
 
   it('gives a page an intro only when it says more than a card title on that page', () => {
     const t = (key: I18nKey): string => translate('en', key);
-    const words = (text: string) => text.toLowerCase().replace(/[^a-z0-9 ]/g, ' ').split(/\s+/).filter((word) => word.length > 2);
+    const words = (text: string) => text.toLowerCase().replaceAll(/[^a-z0-9 ]/g, ' ').split(/\s+/).filter((word) => word.length > 2);
     for (const section of SETTINGS_SECTIONS) {
       const key = SETTINGS_SECTION_META[section.id]?.purposeKey;
       if (key === undefined) continue;
