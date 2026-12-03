@@ -318,7 +318,6 @@ export class NotificationService extends EventEmitter {
   }): Promise<number> {
     const total = this.setBackgroundSpaceStatuses(options.statuses);
     const nameByHomeId = new Map(options.spaces.map((space) => [space.homeId, space.name]));
-    const activeHomeId = options.statuses.find((status) => status.active)?.homeId;
 
     for (const status of options.statuses) {
       if (status.active) {
@@ -346,7 +345,6 @@ export class NotificationService extends EventEmitter {
         newlyPending > 0
       ) {
         const spaceName = nameByHomeId.get(status.homeId) ?? status.homeId;
-        const routeInMainSpa = activeHomeId === 'main' && status.homeId !== 'main';
         const singleSessionId =
           status.needsYouSessionIds !== undefined && newlyPendingIds.length === 1
             ? newlyPendingIds[0]
@@ -360,11 +358,9 @@ export class NotificationService extends EventEmitter {
           body: options.zh
             ? `${newlyPending} 个会话需要你的输入`
             : `${newlyPending} session(s) need your input`,
-          route: routeInMainSpa
-            ? `/h/${encodeURIComponent(status.homeId)}${localTargetRoute}`
-            : localTargetRoute,
-          homeId: routeInMainSpa ? 'main' : status.homeId,
-          ...(routeInMainSpa ? { scope: { homeId: 'main', scopeId: 'local' } } : {}),
+          route: localTargetRoute,
+          homeId: status.homeId,
+          scopeId: 'local',
           ...(singleSessionId !== undefined ? { sessionIds: [singleSessionId] } : {}),
         });
       }

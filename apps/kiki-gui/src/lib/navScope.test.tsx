@@ -934,6 +934,17 @@ describe('in-place cross-space DirtyGuard cancellation and non-desktop direct sc
     await act(async () => { resolveSlow(); });
     await flush();
     expect(router.state.location.pathname).toBe('/s/parked-target');
+
+    // 3. Locator-bearing clicks (`?interaction=` / `?turn=`) on the same URL still navigate
+    //    to create a fresh visit so SessionView re-triggers timeline locate (still 0 blocking getSession when retained).
+    await act(async () => { click('/s/parked-target?interaction=int-1', 'home-a', current.scope); });
+    await flush();
+    expect(router.state.location.pathname).toBe('/s/parked-target');
+    expect(router.state.location.search).toBe('?interaction=int-1');
+    const firstLocatorKey = router.state.location.key;
+    await act(async () => { click('/s/parked-target?interaction=int-1', 'home-a', current.scope); });
+    await flush();
+    expect(router.state.location.key).not.toBe(firstLocatorKey);
   });
 
   it('shows a non-blocking pending progress bar for slow unparked notification jumps and aborts the previous HTTP request when superseded', async () => {
@@ -976,7 +987,7 @@ describe('in-place cross-space DirtyGuard cancellation and non-desktop direct sc
     }
   });
 
-  it('routes child-space and paired-remote notification clicks in-SPA on main in switch mode without prepareSpace or window reload', async () => {
+  it('routes identity-less child/remote notifications in-SPA on main in switch mode while preserving captured-identity verification', async () => {
     writeDesktopPrefs({ windowMode: 'switch' });
     const mainSelection = localSelection('main');
     current = {
@@ -990,7 +1001,7 @@ describe('in-place cross-space DirtyGuard cancellation and non-desktop direct sc
     const click = vi.mocked(host.onNotificationClick!).mock.calls[0]![0];
     requests.length = 0;
 
-    // 1. Local child space notification routes in-SPA to `/h/work/s/child-1`.
+    // 1. Target-owned local child space notification (no captured serverHomeId) routes in-SPA to `/h/work/s/child-1`.
     await act(async () => { click('/s/child-1', 'work'); });
     await flush();
     expect(router.state.location.pathname).toBe('/h/work/s/child-1');
@@ -998,7 +1009,7 @@ describe('in-place cross-space DirtyGuard cancellation and non-desktop direct sc
     expect(host.switchSpace).not.toHaveBeenCalled();
     expect(reloads).toBe(0);
 
-    // 2. Paired remote space notification routes in-SPA to `/p/<id>/s/remote-1`.
+    // 2. Target-owned paired remote notification (no captured identity) routes in-SPA to `/p/<id>/s/remote-1`.
     const remoteId = '11111111-1111-4111-8111-111111111111';
     await act(async () => {
       click('/s/remote-1', `remote:${remoteId}`, { homeId: `remote:${remoteId}`, scopeId: `remote:${remoteId}` });
@@ -1008,5 +1019,14 @@ describe('in-place cross-space DirtyGuard cancellation and non-desktop direct sc
     expect(host.prepareSpace).not.toHaveBeenCalled();
     expect(host.switchSpace).not.toHaveBeenCalled();
     expect(reloads).toBe(0);
+
+    // 3. Identity-bearing child-space notification (captured serverHomeId) NEVER drops its identity:
+    //    it still runs full cross-home verification via prepareSpace and catches serverHomeId mismatch.
+    await act(async () => {
+      click('/s/secret-1', 'home-b', { homeId: 'home-b', scopeId: 'local', serverHomeId: 'stale-replaced-home' });
+    });
+    await flush();
+    expect(host.prepareSpace).toHaveBeenCalledWith('home-b');
+    expect(recovery?.state).toMatchObject({ phase: 'failed', reason: 'identity-mismatch' });
   });
 });

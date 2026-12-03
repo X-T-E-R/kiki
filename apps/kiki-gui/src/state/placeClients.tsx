@@ -661,6 +661,9 @@ export function PlaceClientProvider({
       connectionRef: connectionId,
       sshLabel: null,
       client: entry.client,
+      hasRetainedSession: controllerRegistry === null
+        ? undefined
+        : (sessionId) => controllerRegistry.hasRetained(sessionId, entry.client),
       localClient: rootConn.localClient ?? rootConn.client,
       klient: entry.client.klient,
       socket: entry.client.klient.terminal,

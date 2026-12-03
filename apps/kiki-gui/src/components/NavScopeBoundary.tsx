@@ -415,11 +415,15 @@ export function NavScopeBoundary({ children }: { readonly children: ReactNode })
       !isCrossScopeNavigation(currentActive, resolved.scope) &&
       (resolved.scope.serverHomeId === undefined || resolved.scope.serverHomeId === currentActive.serverHomeId) &&
       (resolved.scope.connectionRef === undefined || resolved.scope.connectionRef === currentActive.connectionRef);
+    const isPlainCurrentRoute =
+      resolved.route === currentRouteRef.current &&
+      !resolved.route.includes('?') &&
+      !resolved.route.includes('#');
     if (
       sameVerifiedScope &&
       safeRef.current &&
       statePhaseRef.current === 'idle' &&
-      resolved.route === currentRouteRef.current
+      isPlainCurrentRoute
     ) {
       guardCancelRef.current();
       return;

@@ -22,7 +22,7 @@ import {
   type StableCompletion,
 } from '@kiki/session-core/sessions';
 import type { HostAdapter } from '../host';
-import { awayNotifier, notificationRoute } from './awayNotify';
+import { awayNotifier, reportAttention } from './awayNotify';
 import { beginExplicitConversationOpen, resetPendingConversationOpens } from './conversationOpen';
 import { isViewingSessionPath, useAwayNotifications, useViewedRoom, useViewedSession } from './useAwayNotifications';
 
@@ -491,43 +491,45 @@ describe('conversation completion and read confirmation', () => {
     expect(badge).toHaveBeenLastCalledWith(0, 'home-example', 'local', []);
   });
 
-  it('prefixes notificationRoute with /p/:connectionId or /h/:homeId when AttentionEvent carries a non-root spaceKey', () => {
+  it('formats place-scoped AttentionEvents with target ownership instead of root scope so click-time routing and acknowledge stay aligned', async () => {
+    await mount('/s/a');
+    focused = false;
+    notify.mockClear();
+
     const remoteId = '11111111-1111-4111-8111-111111111111';
-    expect(
-      notificationRoute({
-        type: 'single',
-        event: {
-          sessionId: 'sess-r1',
-          kind: 'approval',
-          title: 'Remote approval',
-          spaceKey: `remote:${remoteId}`,
-          interactionId: 'int-1',
-        },
-      }),
-    ).toBe(`/p/${remoteId}/s/sess-r1?interaction=int-1`);
+    reportAttention([{
+      sessionId: 'sess-r1',
+      kind: 'approval',
+      title: 'Remote approval',
+      spaceKey: `remote:${remoteId}`,
+      interactionId: 'int-1',
+    }]);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_600); });
+    expect(notify).toHaveBeenLastCalledWith(expect.objectContaining({
+      route: '/s/sess-r1?interaction=int-1',
+      homeId: `remote:${remoteId}`,
+      scopeId: `remote:${remoteId}`,
+      scope: { homeId: `remote:${remoteId}`, scopeId: `remote:${remoteId}` },
+      tag: `kiki-session-remote:${remoteId}-remote:${remoteId}-sess-r1`,
+      sessionIds: ['sess-r1'],
+    }));
 
-    expect(
-      notificationRoute({
-        type: 'single',
-        event: {
-          sessionId: 'sess-c1',
-          kind: 'failed',
-          title: 'Child failed',
-          spaceKey: 'work',
-          turnId: 't-7',
-        },
-      }),
-    ).toBe('/h/work/s/sess-c1?turn=t-7');
-
-    expect(
-      notificationRoute({
-        type: 'single',
-        event: {
-          sessionId: 'sess-m1',
-          kind: 'completed',
-          title: 'Main done',
-        },
-      }),
-    ).toBe('/s/sess-m1');
+    notify.mockClear();
+    reportAttention([{
+      sessionId: 'sess-c1',
+      kind: 'failed',
+      title: 'Child failed',
+      spaceKey: 'work',
+      turnId: 't-7',
+    }]);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_600); });
+    expect(notify).toHaveBeenLastCalledWith(expect.objectContaining({
+      route: '/s/sess-c1?turn=t-7',
+      homeId: 'work',
+      scopeId: 'local',
+      scope: { homeId: 'work', scopeId: 'local' },
+      tag: 'kiki-session-work-local-sess-c1',
+      sessionIds: ['sess-c1'],
+    }));
   });
 });

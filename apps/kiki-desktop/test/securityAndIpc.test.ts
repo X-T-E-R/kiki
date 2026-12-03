@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'pathe';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { FuseState, FuseV1Options } from '@electron/fuses';
 import {
   createKikiAppProtocolHandler,
@@ -371,7 +371,7 @@ describe('save sink, notifications, prefs, updates, IPC Zod validation, and Elec
     expect(badgeTotals).toEqual([2, 5, 3]);
   });
 
-  it('activates the window before emitting click IPC, coalesces rapid registry persistence, and routes main-space background child alerts in-SPA', async () => {
+  it('activates the window before emitting click IPC, coalesces rapid registry persistence, and keeps background child alerts target-owned for click-time routing and acknowledge', async () => {
     const dir = makeTempDir();
     const registryPath = join(dir, 'notifications-registry.json');
     const handles: Array<EventEmitter & NativeNotificationHandle & { closed: boolean }> = [];
@@ -400,7 +400,7 @@ describe('save sink, notifications, prefs, updates, IPC Zod validation, and Elec
     });
 
     service.onClick((intent) => {
-      order.push(`emit:${intent.route}`);
+      order.push(`emit:${intent.homeId ?? 'none'}:${intent.route}`);
       service.ackNavigationIntent(intent.navigationId!);
     });
 
@@ -413,45 +413,53 @@ describe('save sink, notifications, prefs, updates, IPC Zod validation, and Elec
     });
 
     handles[0]?.emit('click');
-    expect(order).toEqual(['activate', 'emit:/s/fast-1']);
+    expect(order).toEqual(['activate', 'emit:main:/s/fast-1']);
     expect(intentVisibleAtActivate).toMatchObject({ route: '/s/fast-1', homeId: 'main' });
     expect(service.peekNavigationIntent()).toBeNull();
 
-    // Background child-space attention while `main` is active in switch mode routes in-SPA via `/h/:homeId/...`.
+    // Background child-space alerts stay owned by the child home so switching into the child
+    // can acknowledge/dismiss them AND clicking chooses in-SPA vs direct routing at click time.
     await service.reconcileBackgroundSpaceAttention({
       statuses: [
         { homeId: 'main', active: true, hot: true, pendingCount: 0, busyCount: 0 },
         { homeId: 'work', active: false, hot: true, pendingCount: 1, busyCount: 0, needsYouSessionIds: ['sess-child-1'] },
         { homeId: 'lab', active: false, hot: true, pendingCount: 2, busyCount: 0, needsYouSessionIds: ['s-a', 's-b'] },
+        { homeId: 'ops', active: false, hot: true, pendingCount: 1, busyCount: 0, needsYouSessionIds: ['sess-ack-1'] },
       ],
       spaces: [
         { homeId: 'main', name: 'Main', path: '/kiki', status: 'running', active: true },
         { homeId: 'work', name: 'Work', path: '/kiki-work', status: 'background', active: false },
         { homeId: 'lab', name: 'Lab', path: '/kiki-lab', status: 'background', active: false },
+        { homeId: 'ops', name: 'Ops', path: '/kiki-ops', status: 'background', active: false },
       ],
       spaceWindowMode: 'switch',
       notificationsEnabled: true,
       zh: false,
     });
 
-    // Clicking the single-session child-space alert emits `/h/work/s/sess-child-1` under `main` scope.
+    // Opening sess-ack-1 in ops (native window or in-SPA) acknowledges and closes the OS toast.
+    service.acknowledge('sess-ack-1', { homeId: 'ops', scopeId: 'local' });
+    expect(handles[3]?.closed).toBe(true);
+
+    // Clicking the single-session child alert emits target-owned `/s/sess-child-1` under `work`.
     handles[1]?.emit('click');
-    // Clicking the multi-session child-space alert emits `/h/lab/activity` under `main` scope.
+    // Clicking the multi-session child alert emits target-owned `/activity` under `lab`.
     handles[2]?.emit('click');
     expect(order).toEqual([
       'activate',
-      'emit:/s/fast-1',
+      'emit:main:/s/fast-1',
       'activate',
-      'emit:/h/work/s/sess-child-1',
+      'emit:work:/s/sess-child-1',
       'activate',
-      'emit:/h/lab/activity',
+      'emit:lab:/activity',
     ]);
 
     // Wait for coalesced registry writes to settle and verify final cleared state on disk.
-    await new Promise((resolve) => setTimeout(resolve, 40));
-    const persisted = JSON.parse(readFileSync(registryPath, 'utf8')) as { pendingIntent: unknown; active: unknown[] };
-    expect(persisted.pendingIntent).toBeNull();
-    expect(persisted.active).toEqual([]);
+    await vi.waitFor(() => {
+      const persisted = JSON.parse(readFileSync(registryPath, 'utf8')) as { pendingIntent: unknown; active: unknown[] };
+      expect(persisted.pendingIntent).toBeNull();
+      expect(persisted.active).toEqual([]);
+    });
   });
 
   it('persists desktop.json atomically, guards isolated-space OAuth, enforces monotonic updateState, and validates updater install selection', async () => {

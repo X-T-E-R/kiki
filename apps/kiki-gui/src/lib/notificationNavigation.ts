@@ -25,9 +25,11 @@ export function notificationIntent(value: unknown): NotificationNavigationIntent
 
 /**
  * Resolve a notification click into its navigation scope and route.
- * On `main` outside desktop multi-window mode, local child-space and paired
- * remote notifications route in-SPA (`/h/:homeId/...`, `/p/:connectionId/...`)
- * instead of triggering a full-window reload.
+ * On `main` outside desktop multi-window mode, target-owned local child-space
+ * and paired remote notifications without captured server identity route in-SPA
+ * (`/h/:homeId/...`, `/p/:connectionId/...`) at click time instead of triggering
+ * a full-window reload. Intents carrying a captured `serverHomeId` or
+ * `connectionRef` stay on the guarded verification path.
  */
 export function resolveNotificationNavigationTarget(input: {
   readonly active: NavScopeIdentity;
@@ -39,7 +41,9 @@ export function resolveNotificationNavigationTarget(input: {
   const targetScope =
     input.scope ??
     (input.homeId === undefined ? input.active : { homeId: input.homeId, scopeId: 'local' });
-  if (!input.desktopWindowsMode && isSpaceViewRoute(input.route)) {
+  const hasCapturedIdentity =
+    targetScope.serverHomeId !== undefined || targetScope.connectionRef !== undefined;
+  if (!input.desktopWindowsMode && !hasCapturedIdentity && isSpaceViewRoute(input.route)) {
     if (targetScope.scopeId.startsWith('remote:') && !input.active.scopeId.startsWith('remote:')) {
       return {
         scope: input.active,
