@@ -23,6 +23,7 @@ import { configureSpaceStorage } from './spaceStorage';
 import { API_CODES, ApiError, KikiClient } from './client';
 import { createScopeConnectionAdapter, validateScopeRoute } from './navScopeConnection';
 import { applyColdNavigationIntent, beginNavWindow, consumeScopeReload, markScopeReload, requestScopeNavigation, ScopeRestoreError, type ScopeConnectionAdapter } from './navScope';
+import { resolveNotificationNavigationTarget } from './notificationNavigation';
 import { canGoBack, clearNavHistory, getCurrentVisit, getVisitForLocation, recordNavigation, type NavScopeIdentity } from './navHistory';
 import { readHomeViewRoute, writeSpaceViewRoute } from './spaceViewState';
 import { useNavSnapshotAdapter } from './useNavSnapshot';
@@ -1028,5 +1029,48 @@ describe('in-place cross-space DirtyGuard cancellation and non-desktop direct sc
     await flush();
     expect(host.prepareSpace).toHaveBeenCalledWith('home-b');
     expect(recovery?.state).toMatchObject({ phase: 'failed', reason: 'identity-mismatch' });
+  });
+
+  it('routes remote notifications in-SPA even in desktop windows mode and applies the same resolver to cold-start intents on main', () => {
+    const remoteId = '22222222-2222-4222-8222-222222222222';
+    const remoteTarget = resolveNotificationNavigationTarget({
+      active: { homeId: 'main', scopeId: 'local' },
+      route: '/s/remote-win',
+      homeId: `remote:${remoteId}`,
+      scope: { homeId: `remote:${remoteId}`, scopeId: `remote:${remoteId}` },
+      desktopWindowsMode: true,
+    });
+    expect(remoteTarget).toEqual({
+      scope: { homeId: 'main', scopeId: 'local' },
+      route: `/p/${remoteId}/s/remote-win`,
+    });
+
+    const childSwitchCold = resolveNotificationNavigationTarget({
+      active: { homeId: 'main', scopeId: 'local' },
+      route: '/s/child-cold',
+      homeId: 'work',
+      desktopWindowsMode: false,
+    });
+    expect(childSwitchCold).toEqual({
+      scope: { homeId: 'main', scopeId: 'local' },
+      route: '/h/work/s/child-cold',
+    });
+    expect(applyColdNavigationIntent(childSwitchCold, 'main')).toBe(true);
+    expect(window.location.pathname).toBe('/h/work/s/child-cold');
+    expect((window.history.state as { usr?: { kikiNav?: { scope?: NavScopeIdentity } } })?.usr?.kikiNav?.scope).toEqual({
+      homeId: 'main',
+      scopeId: 'local',
+    });
+
+    const childWindowsCold = resolveNotificationNavigationTarget({
+      active: { homeId: 'main', scopeId: 'local' },
+      route: '/s/child-win',
+      homeId: 'work',
+      desktopWindowsMode: true,
+    });
+    expect(childWindowsCold).toEqual({
+      scope: { homeId: 'work', scopeId: 'local' },
+      route: '/s/child-win',
+    });
   });
 });

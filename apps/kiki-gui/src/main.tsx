@@ -8,7 +8,7 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { createBrowserRouter, RouterProvider } from 'react-router-dom';
 
-import { HostProvider } from './host';
+import { HostProvider, isDesktopHost } from './host';
 import { resolveHostAdapter } from './host/resolveHost';
 import { installAppShellCredentialListener } from './lib/appShell';
 import { installDocumentVisibilityMotionGuard } from './lib/motion';
@@ -17,6 +17,9 @@ import { placeHrefForSpaceKey } from './lib/placeRoutes';
 import { restoreSpaceViewAtBoot } from './lib/spaceViewState';
 import { adoptWindowModeFromHost } from './lib/workModeStartup';
 import { applyColdNavigationIntent, beginNavWindow, consumeScopeReload, pendingScopeReloadScope } from './lib/navScope';
+import { resolveNotificationNavigationTarget } from './lib/notificationNavigation';
+import { launchWindowMode } from './lib/spaces';
+import { readDesktopPrefs } from '@kiki/session-core/settings';
 import { writeLayoutPreferences } from '@kiki/session-core/settings/layoutPrefs';
 import { setWebAccessBootstrap, takeAccessCode } from './lib/webAccess';
 import { prefetchDeepLinkMeta } from './lib/bootMetaPrefetch';
@@ -141,7 +144,20 @@ async function start(): Promise<void> {
   const controlled = consumeScopeReload(homeId);
   const reloading = (performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined)?.type === 'reload';
   beginNavWindow(controlled, reloading);
-  const explicit = remoteBoot || (intent !== undefined && intent !== null && 'route' in intent && applyColdNavigationIntent(intent, homeId));
+  const desktopWindowsMode =
+    isDesktopHost(hostAdapter) && launchWindowMode(readDesktopPrefs().windowMode) === 'windows';
+  const coldIntent =
+    !remoteBoot && intent !== undefined && intent !== null && 'route' in intent
+      ? resolveNotificationNavigationTarget({
+          active: { homeId, scopeId: 'local' },
+          route: intent.route,
+          homeId: intent.homeId,
+          scope: intent.scope,
+          desktopWindowsMode,
+        })
+      : null;
+  const explicit =
+    remoteBoot || (coldIntent !== null && applyColdNavigationIntent(coldIntent, homeId));
   const connectionDeepLink = new URLSearchParams(window.location.search).has('server') || new URLSearchParams(window.location.search).has('url');
   if (!controlled && !explicit && !connectionDeepLink) restoreSpaceViewAtBoot(hostAdapter);
   // Preload the active shell and active locale dictionary in the same parallel

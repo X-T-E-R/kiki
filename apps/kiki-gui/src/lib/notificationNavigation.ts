@@ -24,12 +24,13 @@ export function notificationIntent(value: unknown): NotificationNavigationIntent
 }
 
 /**
- * Resolve a notification click into its navigation scope and route.
- * On `main` outside desktop multi-window mode, target-owned local child-space
- * and paired remote notifications without captured server identity route in-SPA
- * (`/h/:homeId/...`, `/p/:connectionId/...`) at click time instead of triggering
- * a full-window reload. Intents carrying a captured `serverHomeId` or
- * `connectionRef` stay on the guarded verification path.
+ * Resolve a notification click or cold-start intent into its navigation scope and route.
+ * Paired remote notifications without captured server identity always route in-SPA
+ * (`/p/:connectionId/...`) on local control-plane windows (including desktop `windows`
+ * mode, where remote windows stay anchored on the local home). Target-owned local
+ * child-space notifications without captured identity route in-SPA (`/h/:homeId/...`)
+ * on `main` outside desktop multi-window mode. Intents carrying a captured
+ * `serverHomeId` or `connectionRef` stay on the guarded verification path.
  */
 export function resolveNotificationNavigationTarget(input: {
   readonly active: NavScopeIdentity;
@@ -43,7 +44,7 @@ export function resolveNotificationNavigationTarget(input: {
     (input.homeId === undefined ? input.active : { homeId: input.homeId, scopeId: 'local' });
   const hasCapturedIdentity =
     targetScope.serverHomeId !== undefined || targetScope.connectionRef !== undefined;
-  if (!input.desktopWindowsMode && !hasCapturedIdentity && isSpaceViewRoute(input.route)) {
+  if (!hasCapturedIdentity && isSpaceViewRoute(input.route)) {
     if (targetScope.scopeId.startsWith('remote:') && !input.active.scopeId.startsWith('remote:')) {
       return {
         scope: input.active,
@@ -51,6 +52,7 @@ export function resolveNotificationNavigationTarget(input: {
       };
     }
     if (
+      !input.desktopWindowsMode &&
       input.active.homeId === MAIN_SPACE_ID &&
       input.active.scopeId === 'local' &&
       targetScope.homeId !== MAIN_SPACE_ID &&
