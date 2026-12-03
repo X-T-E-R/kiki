@@ -46,6 +46,9 @@ export interface IAgentToolSelectService {
   /** Explains why `CallTool` could not route `name`, loading it first when it was loadable but not yet loaded. */
   describeCallToolTarget(name: string): string;
 
+  /** Suggests active namespaced tools whose trailing `__<name>` segment matches a missing bare tool name. */
+  suggestActiveToolNames(name: string): readonly string[];
+
   drainPendingToolSchemas(): readonly Tool[] | undefined;
 
   loadableToolsAnnouncement(): string | undefined;

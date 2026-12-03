@@ -235,6 +235,35 @@ export class AgentToolSelectService extends Service implements IAgentToolSelectS
     );
   }
 
+  suggestActiveToolNames(name: string): readonly string[] {
+    const trimmed = name.trim();
+    if (trimmed.length === 0 || trimmed.startsWith('__')) return [];
+    const exactSuffix = `__${trimmed}`;
+    const lowerSuffix = exactSuffix.toLowerCase();
+    const entries = this.toolRegistry.list();
+    const exactMatches = new Set<string>();
+    const foldedMatches = new Set<string>();
+    withToolPolicySnapshot(this.toolPolicy, () => {
+      for (const info of entries) {
+        if (
+          info.name === SELECT_TOOLS_TOOL_NAME ||
+          info.name === CALL_TOOL_NAME ||
+          isLegacyToolName(info.name) ||
+          !this.toolPolicy.isToolActive(info.name, info.source)
+        ) {
+          continue;
+        }
+        if (info.name.endsWith(exactSuffix)) {
+          exactMatches.add(info.name);
+        } else if (info.name.toLowerCase().endsWith(lowerSuffix)) {
+          foldedMatches.add(info.name);
+        }
+      }
+    });
+    const matches = exactMatches.size > 0 ? exactMatches : foldedMatches;
+    return [...matches].toSorted((a, b) => a.localeCompare(b)).slice(0, 5);
+  }
+
   drainPendingToolSchemas(): readonly Tool[] | undefined {
     if (!this.enabled() || this.pendingLoaded.size === 0) return undefined;
     const infoByName = indexToolInfos(this.toolRegistry.list());
@@ -307,19 +336,44 @@ export class AgentToolSelectService extends Service implements IAgentToolSelectS
   }
 
   private describeMissingTool(name: string): string | undefined {
-    if (!this.enabled()) return undefined;
     if (this.toolRegistry.resolve(name) !== undefined) return undefined;
-    if (!this.loadedToolNames().has(name)) return undefined;
-    if (isMcpToolName(name)) {
+    const disclosure = this.enabled();
+    if (disclosure && this.loadedToolNames().has(name)) {
+      if (isMcpToolName(name)) {
+        return (
+          `Tool "${name}" was loaded but its MCP server is currently disconnected. ` +
+          'It may become available again when the server reconnects; do not retry immediately.'
+        );
+      }
       return (
-        `Tool "${name}" was loaded but its MCP server is currently disconnected. ` +
-        'It may become available again when the server reconnects; do not retry immediately.'
+        `Tool "${name}" was loaded but is no longer registered. ` +
+        'Do not retry it unless it becomes available again.'
       );
     }
-    return (
-      `Tool "${name}" was loaded but is no longer registered. ` +
-      'Do not retry it unless it becomes available again.'
-    );
+    const suggestions = this.suggestActiveToolNames(name);
+    if (suggestions.length === 0) return undefined;
+    const quoted = suggestions.map((candidate) => `"${candidate}"`).join(', ');
+    if (!disclosure) {
+      return `Tool "${name}" not found. Did you mean ${quoted}? Call it using the exact name.`;
+    }
+    const infoByName = indexToolInfos(this.toolRegistry.list());
+    const loaded = this.activeLoadedToolNames(infoByName);
+    const hasDynamic = suggestions.some((candidate) => {
+      const info = infoByName.get(candidate);
+      return info !== undefined && this.isDynamicallyLoadable(info);
+    });
+    const needsLoad = suggestions.some((candidate) => {
+      const info = infoByName.get(candidate);
+      return info !== undefined && this.isDynamicallyLoadable(info) && !loaded.has(candidate);
+    });
+    if (needsLoad) {
+      const thenStep = this.usesCallTool() ? `, then run it through ${CALL_TOOL_NAME}` : '';
+      return `Tool "${name}" not found. Did you mean ${quoted}? Load the exact name with ${SELECT_TOOLS_TOOL_NAME} first${thenStep}.`;
+    }
+    if (hasDynamic && this.usesCallTool()) {
+      return `Tool "${name}" not found. Did you mean ${quoted}? Run it through ${CALL_TOOL_NAME} with the exact name.`;
+    }
+    return `Tool "${name}" not found. Did you mean ${quoted}? Call it using the exact name.`;
   }
 
   private loadableToolsFrom(entries: readonly ToolInfo[]): ToolInfo[] {

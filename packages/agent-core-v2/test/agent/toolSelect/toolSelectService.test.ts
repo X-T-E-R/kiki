@@ -1392,6 +1392,43 @@ describe('AgentToolSelectService missing tool wording', () => {
         'Do not retry it unless it becomes available again.',
     );
   });
+
+  it('suggests active namespaced plugin/MCP tools when called by bare suffix and hides inactive tools', async () => {
+    const h = createExecutorHarness();
+    disposables.add(h.registry.register(h.ix.createInstance(SelectToolsTool), { source: 'builtin' }));
+    disposables.add(h.registry.register(h.ix.createInstance(CallTool), { source: 'builtin' }));
+    disposables.add(h.registry.register(new EchoTool('plugin__kiki_office__office_preview'), { source: 'plugin' }));
+    disposables.add(h.registry.register(new EchoTool('plugin__disabled__office_preview'), { source: 'plugin' }));
+    activeToolNames = new Set([SELECT_TOOLS_TOOL_NAME, CALL_TOOL_NAME, 'plugin__kiki_office__office_preview']);
+
+    const direct = await execute(h, toolCall('call-bare-1', 'office_preview'));
+    expect(direct[0]!.result.isError).toBe(true);
+    expect(direct[0]!.result.output).toBe(
+      'Tool "office_preview" not found. Did you mean "plugin__kiki_office__office_preview"? ' +
+        'Load the exact name with SelectTools first, then run it through CallTool.',
+    );
+    expect(direct[0]!.result.output).not.toContain('plugin__disabled__office_preview');
+
+    expect(h.sut.describeCallToolTarget('office_preview')).toBe(
+      'Tool "office_preview" not found. Did you mean "plugin__kiki_office__office_preview"? ' +
+        'Load the exact name with SelectTools first, then run it through CallTool.',
+    );
+
+    const selectRes = await execute(h, toolCall('call-select-bare', SELECT_TOOLS_TOOL_NAME, { names: ['office_preview'] }));
+    expect(selectRes[0]!.result.isError).toBe(true);
+    expect(selectRes[0]!.result.output).toBe(
+      'Unknown tool: office_preview. Did you mean "plugin__kiki_office__office_preview"? ' +
+        'Load the exact name with SelectTools.',
+    );
+
+    h.contextMemory.history.push(schemaMessage('plugin__kiki_office__office_preview'));
+    const directAfterLoad = await execute(h, toolCall('call-bare-2', 'office_preview'));
+    expect(directAfterLoad[0]!.result.isError).toBe(true);
+    expect(directAfterLoad[0]!.result.output).toBe(
+      'Tool "office_preview" not found. Did you mean "plugin__kiki_office__office_preview"? ' +
+        'Run it through CallTool with the exact name.',
+    );
+  });
 });
 
 describe('AgentToolSelectService loadable-tools announcements', () => {

@@ -55,9 +55,18 @@ export class SelectToolsTool implements ISelectToolsTool {
           lines.push(`Already available: ${alreadyAvailable.join(', ')}`);
         }
         for (const name of unknown) {
-          lines.push(this.registry.resolve(name) === undefined
-            ? `Unknown tool: ${name}. Pick from the latest announced tools list.`
-            : `Tool "${name}" is registered but is not loadable under the current tool policy. Check this agent's capability status; enabling a plugin or connection does not override its tool restrictions.`);
+          if (this.registry.resolve(name) === undefined) {
+            const suggestions = this.toolSelect.suggestActiveToolNames(name);
+            lines.push(
+              suggestions.length > 0
+                ? `Unknown tool: ${name}. Did you mean ${suggestions.map((candidate) => `"${candidate}"`).join(', ')}? Load the exact name with ${SELECT_TOOLS_TOOL_NAME}.`
+                : `Unknown tool: ${name}. Pick from the latest announced tools list.`,
+            );
+          } else {
+            lines.push(
+              `Tool "${name}" is registered but is not loadable under the current tool policy. Check this agent's capability status; enabling a plugin or connection does not override its tool restrictions.`,
+            );
+          }
         }
         const isError = toLoad.length === 0 && alreadyAvailable.length === 0;
         return isError ? { output: lines.join('\n'), isError } : { output: lines.join('\n') };
