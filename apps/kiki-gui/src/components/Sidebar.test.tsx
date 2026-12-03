@@ -595,6 +595,30 @@ describe('Sidebar global search pagination', () => {
     expect(container.querySelector('[data-search-scope-blocked]')).toBeNull();
   });
 
+  it('does not send the content search to a blocked workspace while a corrected query waits out its debounce', async () => {
+    searchMessages.mockResolvedValue(page([], false));
+    const alpha = { id: 'ws_a', name: 'Alpha', root: '/a', created_at: '', last_opened_at: '', pinned: false };
+    const beta = { id: 'ws_b', name: 'Beta', root: '/b', created_at: '', last_opened_at: '', pinned: false };
+    const { container } = await mount({
+      filters: { status: [], workspaces: ['ws_b'], archived: 'hide' },
+      workspaceOptions: [alpha, beta],
+    });
+    await typeQuery(container, 'in:Alpha needle');
+    await waitForText(container, 'The workspace in your query is outside the current filters.');
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, CONTENT_SEARCH_DEBOUNCE_MS + 20)); });
+    const input = container.querySelector<HTMLInputElement>('[data-search-box]')!;
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+    await act(async () => {
+      setter?.call(input, 'in:Beta needle');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 60)); });
+    expect(searchMessages).not.toHaveBeenCalled();
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, CONTENT_SEARCH_DEBOUNCE_MS + 20)); });
+    expect(searchMessages).toHaveBeenCalledTimes(1);
+    expect(searchMessages.mock.calls[0]![0]).toMatchObject({ query: 'needle', workspace_id: 'ws_b' });
+  });
+
   it('keeps the tool-output toggle out of the sidebar search and uses the default text search', async () => {
     searchMessages.mockImplementation(async (body: { include_tool_output?: boolean; page_token?: string }) =>
       body.page_token === 'body-next' ? page([A2], false) : page([A1], true, 'body-next'));
