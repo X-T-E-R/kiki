@@ -73,7 +73,7 @@
     calc(100cqw - 2 * var(--kiki-lane-gutter)),
     calc(var(--kiki-chat-content-width, 760px) - 2 * var(--kiki-lane-gutter))
   );
-  --kiki-breakout-max: max(72rem, min(1360px, calc(var(--kiki-col-inner) + 128px)));
+  --kiki-breakout-max: min(1360px, calc(var(--kiki-col-inner) + 184px));
   --kiki-breakout-cap: min(var(--kiki-breakout-max), calc(100cqw - 2 * var(--kiki-lane-gutter)));
   --kiki-breakout-w: max(
     100%,
@@ -93,7 +93,7 @@
 :is([data-assistant-prose], [data-message-row])
   .kiki-md:not(.kiki-md--user):not(.kiki-md--compact):not(.kiki-md--inline)
   .kiki-md-img-breakout[data-breakout='true'] {
-  --kiki-breakout-max: 56rem;
+  --kiki-breakout-max: min(52rem, calc(var(--kiki-col-inner) + 120px));
 }
 
 /* Hard containment kill-switch for every nested or non-primary surface. */
