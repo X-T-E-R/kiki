@@ -233,7 +233,9 @@ export function useModelSwitchFlow({
       const targetEfforts = targetCatalog.support_efforts ?? [];
       const profileDefault = profileDefaultEffort?.(toModel);
       const defaultEffort = resolveSelectedEffort(targetEfforts, profileDefault, targetCatalog.default_effort);
-      const resolved = resolveSwitchEffort({ targetEfforts, carried, targetDefault: defaultEffort });
+      const declaredDefault = [profileDefault, targetCatalog.default_effort]
+        .find((effort) => effort !== undefined && targetEfforts.includes(effort));
+      const resolved = resolveSwitchEffort({ targetEfforts, carried, targetDefault: declaredDefault });
       return {
         efforts: targetEfforts,
         defaultEffort,
