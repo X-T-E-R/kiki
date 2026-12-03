@@ -109,7 +109,7 @@ export function useSessionSearch(input: {
     [parsed.workspaceTerm, input.workspaces],
   );
   const scope = useMemo(
-    () => inWorkspace !== undefined ? [inWorkspace.id] : [...new Set(input.workspaceScope ?? [])].sort(),
+    () => inWorkspace !== undefined ? [inWorkspace.id] : [...new Set(input.workspaceScope ?? [])].toSorted(),
     [inWorkspace, input.workspaceScope],
   );
   const workspaceScope = input.workspaceScope;
@@ -154,7 +154,7 @@ export function useSessionSearch(input: {
     }, CONTENT_SEARCH_DEBOUNCE_MS);
     return () => { clearTimeout(timer); };
   }, [parsed.text, parsed.role, scopeKey]);
-  const contentActive = !scopeBlocked && isSearchable(debounced.text);
+  const contentActive = !scopeBlocked && isSearchable(debounced.text) && debounced.scopeKey === scopeKey;
   const debouncedScope = debounced.scopeKey === '' ? [] : debounced.scopeKey.split(',');
 
   const includeToolOutput = input.includeToolOutput === true;
@@ -196,7 +196,7 @@ export function useSessionSearch(input: {
   const unavailable = query.data?.pages.findLast((page) => page.index_state.state === 'unavailable')?.index_state;
   const incomplete = query.data?.pages.some((page) => page.incomplete !== undefined) === true;
   const typedContent = isSearchable(parsed.text);
-  const waitingDebounce = typedContent && parsed.text.trim() !== debounced.text;
+  const waitingDebounce = typedContent && (parsed.text.trim() !== debounced.text || debounced.scopeKey !== scopeKey);
 
   return {
     parsed,
