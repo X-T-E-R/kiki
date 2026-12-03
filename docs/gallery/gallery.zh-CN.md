@@ -60,9 +60,9 @@
 
 ![「实时」页签：一个等待中的请求，和决定它去留的并发规则。](../public/shots/daily/ux-usage-live.zh.png)
 
-外部同步把不含内容的统计发到 webhook、VibeCafe 账号，或你批准的脚本，并显示每个目的地自己的状态——包括一个凭据被拒、队列仍然保留的目的地。
+外部同步把不含内容的统计发到 webhook、Vibe Friends 账号，或你批准的脚本，并显示每个目的地自己的状态——包括一个凭据被拒、队列仍然保留的目的地。
 
-![「外部同步」页签：webhook、VibeCafe 目的地和脚本，三种不同状态。](../public/shots/daily/ux-usage-export.zh.png)
+![「外部同步」页签：webhook、Vibe Friends 目的地和脚本，三种不同状态。](../public/shots/daily/ux-usage-export.zh.png)
 
 ## 能一起干活的人
 

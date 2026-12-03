@@ -25,7 +25,7 @@ export default {
       check(requests.length === 0, 'opening a form must not save or authorize anything');
       await page.locator('[data-usage-export-vibe-login]').scrollIntoViewIfNeeded();
       await shot('default-vibe-consent');
-      await page.context().route('https://vibecafe.ai/**', (route) => route.fulfill({ body: 'Synthetic sign-in fixture', contentType: 'text/plain' }));
+      await page.context().route('https://vibefriends.com/**', (route) => route.fulfill({ body: 'Synthetic sign-in fixture', contentType: 'text/plain' }));
       const deny = async (route) => {
         const response = await route.fetch(); const envelope = await response.json();
         await route.fulfill({ response, json: { ...envelope, data: { ...envelope.data, state: 'denied' } } });

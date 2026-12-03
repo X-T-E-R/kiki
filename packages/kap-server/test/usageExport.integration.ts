@@ -22,7 +22,7 @@ import { stubSessionIndexMirror } from '../../agent-core-v2/test/app/sessionInde
 import { EventService } from '@kiki/agent-core-v2/app/event/eventService';
 import { SyncDescriptor } from '@kiki/agent-core-v2/_base/di/descriptors';
 import { TestInstantiationService } from '@kiki/agent-core-v2/_base/di/test';
-import { VIBE_CAFE_INGEST_ENDPOINT, usageExportBatchSchema, usageExportItemSchema, type UsageExportBatch } from '@kiki/protocol';
+import { VIBE_FRIENDS_INGEST_ENDPOINT, usageExportBatchSchema, usageExportItemSchema, type UsageExportBatch, type UsageExportDestination } from '@kiki/protocol';
 import type { VibeAuthRequest } from '../src/usage/export/vibeAuth';
 import { VIBE_MAPPING_VERSION, createVibeUsageAdapter } from '../src/usage/export/vibe';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -37,7 +37,7 @@ import { UsageExportSecretStore, type ExportKeyring } from '../src/usage/export/
 import { UsageExportService } from '../src/usage/export/service';
 import { UsageExportReceiver, createUsageExportReceiverServer } from '../src/usage/export/receiver';
 import { createWebhookUsageAdapter } from '../src/usage/export/webhook';
-import { addTokens, digest, emptyTokens, normalizePublicModel, projectSource } from '../src/usage/export/projection';
+import { addTokens, digest, emptyTokens, normalizePublicModel, opaqueId, projectSource } from '../src/usage/export/projection';
 import { registerUsageExportRoutes } from '../src/routes/usageExport';
 import Fastify from 'fastify';
 import { createKlient } from '@kiki/klient/http';
@@ -47,7 +47,7 @@ import { TEST_HOST_IDENTITY } from './helpers/hostIdentity';
 const SENTINEL = 'SECRET_PROMPT_REASONING_TITLE_CWD_HOST_PROFILE_ATTACHMENT';
 const T = Date.UTC(2026, 0, 1);
 const cleanup: (() => Promise<unknown>)[] = [];
-afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
+afterEach(async () => { for (const close of cleanup.splice(0).toReversed()) await close(); });
 const priced: Pricing = {
   _serviceBrand: undefined, ready: Promise.resolve(), resolve: (model) => model === 'gpt-5' ? { requestedModel: model, catalogModel: 'gpt-5', strategy: 'exact', prices: { inputCostPerToken: 1e-6, outputCostPerToken: 2e-6, cacheReadInputTokenCost: 1e-7, cacheCreationInputTokenCost: 1e-6 } } : undefined,
   calculate: (model, tokens) => model === 'gpt-5' ? (tokens.inputOther ?? 0) * 1e-6 + (tokens.output ?? 0) * 2e-6 + (tokens.inputCacheRead ?? 0) * 1e-7 + (tokens.inputCacheCreation ?? 0) * 1e-6 : undefined,
@@ -236,9 +236,9 @@ describe('usage export explicit save consent and automatic upload', () => {
     let now = T; let release!: () => void; let started!: () => void; let key: string | undefined;
     const waiting = new Promise<void>((resolve) => { started = resolve; });
     const factory: ExportKeyring = async () => ({ setPassword: async (value) => { started(); await new Promise<void>((resolve) => { release = resolve; }); key = value; }, getPassword: async () => key, deleteCredential: async () => false });
-    const send: VibeAuthRequest = async (path) => path.endsWith('/code') ? { deviceCode: 'SYNTHETIC', userCode: 'ABCD-EFGH', verificationUriComplete: 'https://vibecafe.ai/usage/device?user_code=ABCD-EFGH', interval: 1 } : { apiKey: 'vbu_SYNTHETIC_KEY' };
+    const send: VibeAuthRequest = async (path) => path.endsWith('/code') ? { deviceCode: 'SYNTHETIC', userCode: 'ABCD-EFGH', verificationUriComplete: 'https://vibefriends.com/usage/device?user_code=ABCD-EFGH', interval: 1 } : { apiKey: 'vbu_SYNTHETIC_KEY' };
     const f = await fixture({}, () => now, factory, send); f.service.registerAdapter({ ...createWebhookUsageAdapter(), kind: 'vibe' });
-    const draft = { label: 'VibeCafe', target: { kind: 'vibe' as const, endpoint: VIBE_CAFE_INGEST_ENDPOINT }, schedule_minutes: 120 as const, scope: { start_at: T, end_at: null, include_ephemeral: false, excluded_workspace_ids: [] } };
+    const draft = { label: 'Vibe Friends', target: { kind: 'vibe' as const, endpoint: VIBE_FRIENDS_INGEST_ENDPOINT }, schedule_minutes: 120 as const, scope: { start_at: T, end_at: null, include_ephemeral: false, excluded_workspace_ids: [] } };
     const d = await f.service.saveDraft({ draft });
     const flow = mode === 'device' ? await f.service.vibeAuth.begin(d.id, { auto_upload: true }) : undefined;
     now += 1000;
@@ -250,10 +250,10 @@ describe('usage export explicit save consent and automatic upload', () => {
 
   it.each([true, false])('binds Vibe sign-in completion to this flow auto_upload=%s choice', async (autoUpload) => {
     let now = T; let denied = false;
-    const send: VibeAuthRequest = async (path) => path.endsWith('/code') ? { deviceCode: 'SYNTHETIC', userCode: 'ABCD-EFGH', verificationUriComplete: 'https://vibecafe.ai/usage/device?user_code=ABCD-EFGH', interval: 1 } : denied ? { error: 'access_denied' } : { apiKey: 'vbu_SYNTHETIC_KEY' };
+    const send: VibeAuthRequest = async (path) => path.endsWith('/code') ? { deviceCode: 'SYNTHETIC', userCode: 'ABCD-EFGH', verificationUriComplete: 'https://vibefriends.com/usage/device?user_code=ABCD-EFGH', interval: 1 } : denied ? { error: 'access_denied' } : { apiKey: 'vbu_SYNTHETIC_KEY' };
     const f = await fixture({}, () => now, undefined, send);
     f.service.registerAdapter({ ...createWebhookUsageAdapter(), kind: 'vibe' });
-    const draft = { label: 'VibeCafe', target: { kind: 'vibe' as const, endpoint: VIBE_CAFE_INGEST_ENDPOINT }, schedule_minutes: 120 as const, scope: { start_at: T, end_at: null, include_ephemeral: false, excluded_workspace_ids: [] } };
+    const draft = { label: 'Vibe Friends', target: { kind: 'vibe' as const, endpoint: VIBE_FRIENDS_INGEST_ENDPOINT }, schedule_minutes: 120 as const, scope: { start_at: T, end_at: null, include_ephemeral: false, excluded_workspace_ids: [] } };
     const d = await f.service.saveDraft({ draft });
     denied = true; const rejected = await f.service.vibeAuth.begin(d.id, { auto_upload: autoUpload }); now += 1000;
     expect((await f.service.vibeAuth.poll(rejected.flow_id)).state).toBe('denied'); expect(f.store.get(d.id).enabled).toBe(false);
@@ -869,7 +869,7 @@ it.runIf(process.env['KIKI_USAGE_EXPORT_SCALE'] === '1')('measures 500k records 
   expect(f.service.status()).toMatchObject({ scan_complete: true, scan_error: null });
 }, 120000);
 
-describe('VibeCafe sign-in → consent → export using a synthetic destination service', () => {
+describe('Vibe Friends sign-in → consent → export using a synthetic destination service', () => {
   it('exchanges a device code over HTTP, keeps keys off the client and exports only after consent', async () => {
     let now = T;
     let approved = false;
@@ -883,8 +883,8 @@ describe('VibeCafe sign-in → consent → export using a synthetic destination 
         const body = JSON.parse((req.headers['content-encoding'] === 'gzip' ? gunzipSync(raw) : raw).toString('utf8')) as { buckets?: unknown[] };
         const path = req.url ?? ''; requests.push({ path, body, authorization: req.headers.authorization });
         res.setHeader('content-type', 'application/json');
-        if (path.endsWith('/code')) res.end(JSON.stringify({ deviceCode: 'SYNTHETIC_DEVICE_SECRET', userCode: 'ABCD-EFGH', verificationUriComplete: 'https://vibecafe.ai/usage/device?user_code=ABCD-EFGH', expiresIn: 900, interval: 1 }));
-        else if (path.endsWith('/poll')) res.end(JSON.stringify(approved ? { apiKey: key, apiUrl: 'https://vibecafe.ai' } : { error: 'authorization_pending' }));
+        if (path.endsWith('/code')) res.end(JSON.stringify({ deviceCode: 'SYNTHETIC_DEVICE_SECRET', userCode: 'ABCD-EFGH', verificationUriComplete: 'https://vibefriends.com/usage/device?user_code=ABCD-EFGH', expiresIn: 900, interval: 1 }));
+        else if (path.endsWith('/poll')) res.end(JSON.stringify(approved ? { apiKey: key, apiUrl: 'https://vibefriends.com' } : { error: 'authorization_pending' }));
         else if (path.endsWith('/ingest') && req.headers.authorization === `Bearer ${key}`) res.end(JSON.stringify({ ingested: body.buckets?.length ?? 0, sessions: 0 }));
         else { res.statusCode = 401; res.end('{}'); }
       });
@@ -906,7 +906,7 @@ describe('VibeCafe sign-in → consent → export using a synthetic destination 
     const app = Fastify(); registerUsageExportRoutes(app, f.service); await app.listen({ host: '127.0.0.1', port: 0 }); cleanup.push(() => app.close());
     const client = createKlient({ endpoint: app.listeningOrigin }); cleanup.push(() => client.close());
     const api = client.rest!.usageExport;
-    const d = await api.saveDraft({ draft: { label: 'VibeCafe', target: { kind: 'vibe', endpoint: VIBE_CAFE_INGEST_ENDPOINT }, schedule_minutes: 0, scope: { start_at: T, end_at: null, include_ephemeral: false, excluded_workspace_ids: [] } } });
+    const d = await api.saveDraft({ draft: { label: 'Vibe Friends', target: { kind: 'vibe', endpoint: VIBE_FRIENDS_INGEST_ENDPOINT }, schedule_minutes: 0, scope: { start_at: T, end_at: null, include_ephemeral: false, excluded_workspace_ids: [] } } });
     const flow = await api.beginVibeAuth(d.id, {});
     expect(JSON.stringify(flow)).not.toContain('SYNTHETIC_DEVICE_SECRET');
     now += 1000; expect((await api.pollVibeAuth(flow.flow_id)).state).toBe('pending');
@@ -1015,10 +1015,10 @@ describe('VibeCafe sign-in → consent → export using a synthetic destination 
       setPassword: async (value) => { if (expectedStorage === 'private-file') throw new Error('fixture-keyring-write-failed'); keys.set(account, value); },
       getPassword: async () => keys.get(account), deleteCredential: async () => keys.delete(account),
     });
-    const send: VibeAuthRequest = async (path) => path.endsWith('/code') ? { deviceCode: 'FIXTURE_DEVICE', userCode: 'ABCD-EFGH', verificationUriComplete: 'https://vibecafe.ai/usage/device?user_code=ABCD-EFGH', interval: 1 } : { apiKey: key };
+    const send: VibeAuthRequest = async (path) => path.endsWith('/code') ? { deviceCode: 'FIXTURE_DEVICE', userCode: 'ABCD-EFGH', verificationUriComplete: 'https://vibefriends.com/usage/device?user_code=ABCD-EFGH', interval: 1 } : { apiKey: key };
     const f = await fixture({}, () => now, factory, send);
     f.add('synthetic-cold'); await f.write('synthetic-cold', 'main', [record(T + 1, 10)]);
-    const d = await f.service.saveDraft({ draft: { label: 'VibeCafe', target: { kind: 'vibe', endpoint: VIBE_CAFE_INGEST_ENDPOINT }, schedule_minutes: 0, scope: { start_at: T, end_at: null, include_ephemeral: false, excluded_workspace_ids: [] } } });
+    const d = await f.service.saveDraft({ draft: { label: 'Vibe Friends', target: { kind: 'vibe', endpoint: VIBE_FRIENDS_INGEST_ENDPOINT }, schedule_minutes: 0, scope: { start_at: T, end_at: null, include_ephemeral: false, excluded_workspace_ids: [] } } });
     if (expectedStorage === 'private-file') {
       const failed = await f.service.vibeAuth.begin(d.id, { storage: 'keyring' }); now += 1000;
       expect(await f.service.vibeAuth.poll(failed.flow_id)).toMatchObject({ state: 'error', error_category: 'vibe-auth-storage-failed' });
@@ -1073,9 +1073,9 @@ describe('VibeCafe sign-in → consent → export using a synthetic destination 
     let stored: string | undefined;
     const factory: ExportKeyring = async () => ({ setPassword: async (value) => { if (unavailable) throw new Error('fixture-keyring-unavailable'); stored = value; }, getPassword: async () => stored, deleteCredential: async () => { if (unavailable) throw new Error('fixture-keyring-unavailable'); stored = undefined; return true; } });
     let key = 'vbu_SYNTHETIC_OLD_KEY';
-    const send: VibeAuthRequest = async (path) => path.endsWith('/code') ? { deviceCode: 'FIXTURE_DEVICE', userCode: 'ABCD-EFGH', verificationUriComplete: 'https://vibecafe.ai/usage/device', interval: 1 } : { apiKey: key };
+    const send: VibeAuthRequest = async (path) => path.endsWith('/code') ? { deviceCode: 'FIXTURE_DEVICE', userCode: 'ABCD-EFGH', verificationUriComplete: 'https://vibefriends.com/usage/device', interval: 1 } : { apiKey: key };
     const f = await fixture({}, () => now, factory, send);
-    const d = await f.service.saveDraft({ draft: { label: 'VibeCafe', target: { kind: 'vibe', endpoint: VIBE_CAFE_INGEST_ENDPOINT }, schedule_minutes: 0, scope: { start_at: T, end_at: null, include_ephemeral: false, excluded_workspace_ids: [] } }, secret: { value: key, storage: 'keyring' } });
+    const d = await f.service.saveDraft({ draft: { label: 'Vibe Friends', target: { kind: 'vibe', endpoint: VIBE_FRIENDS_INGEST_ENDPOINT }, schedule_minutes: 0, scope: { start_at: T, end_at: null, include_ephemeral: false, excluded_workspace_ids: [] } }, secret: { value: key, storage: 'keyring' } });
     unavailable = true; key = 'vbu_SYNTHETIC_NEW_KEY';
     const blocked = join(f.home, 'credentials'); await writeFile(blocked, 'fixture-file-blocks-directory');
     const failed = await f.service.vibeAuth.begin(d.id, {}); now += 1000;
@@ -1096,6 +1096,218 @@ describe('VibeCafe sign-in → consent → export using a synthetic destination 
     expect((await f.service.vibeAuth.poll(recovered.flow_id)).state).toBe('connected');
     expect(f.store.get(d.id).credential_storage).toBe('keyring'); expect(stored).toBe(key);
     await expect(stat(join(f.home, 'credentials/usage-export', `${d.id}.secret`))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('seamlessly migrates consented legacy vibecafe.ai destinations to vibefriends.com without re-signing tampered fingerprints or touching custom/private targets', async () => {
+    let now = T;
+    const f = await fixture({}, () => now);
+    f.add('legacy-vibe');
+    await f.write('legacy-vibe', 'main', [record(T + 1, 10), record(T + 1_800_001, 20)]);
+    const posts: { endpoint: string; body: unknown }[] = [];
+    const makeAdapter = () => {
+      const adapter = createVibeUsageAdapter();
+      return {
+        ...adapter,
+        send: (batch: UsageExportBatch, context: Parameters<typeof adapter.send>[1]) => adapter.send(batch, {
+          ...context,
+          post: async (request) => {
+            posts.push({ endpoint: context.target.kind === 'vibe' ? context.target.endpoint : '', body: JSON.parse(gunzipSync(request.body).toString('utf8')) });
+            return { status: 200, body: JSON.stringify({ ingested: 1, sessions: 0 }) };
+          },
+        }),
+      };
+    };
+    const consentedId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const tamperedId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const customId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const grantedId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const scope = { start_at: T, end_at: null, include_ephemeral: false, excluded_workspace_ids: [] };
+    const legacyTarget = { kind: 'vibe' as const, endpoint: 'https://vibecafe.ai/api/usage/ingest' };
+    const wwwTarget = { kind: 'vibe' as const, endpoint: 'https://www.vibecafe.ai/api/usage/ingest' };
+    const customTarget = { kind: 'vibe' as const, endpoint: 'https://custom.example.test/api/usage/ingest' };
+    const grantedTarget = { kind: 'vibe' as const, endpoint: 'https://vibecafe.ai/api/usage/ingest', private_grant: { host: 'vibecafe.ai', ip: '10.0.0.5', port: 443, protocol: 'https:' as const } };
+    const accountFingerprint = opaqueId(f.store.installationKey(), 'unverified-credential\0vbu_CONSENTED_KEY');
+    const streamA = '1'.repeat(48);
+    const streamB = '2'.repeat(48);
+    const streamC = '3'.repeat(48);
+    const streamD = '4'.repeat(48);
+    const legacyFingerprint = digest({
+      policy: 'kiki.usage.bucket.v1',
+      target: { kind: 'vibe', endpoint: legacyTarget.endpoint, private_grant: undefined, authentication: 'bearer' },
+      account: accountFingerprint,
+      scope,
+      stream: streamA,
+      adapter: VIBE_MAPPING_VERSION,
+    });
+    const consentedRow: UsageExportDestination = {
+      id: consentedId, label: 'Legacy VibeCafe', target: legacyTarget, account_fingerprint: accountFingerprint,
+      scope, schedule_minutes: 120, stream_id: streamA, enabled: true, consent_fingerprint: legacyFingerprint,
+      credential_storage: 'private-file', state: 'ready', next_at: T + 60_000, last_success_at: T, error_category: null,
+    };
+    const tamperedRow: UsageExportDestination = {
+      id: tamperedId, label: 'Tampered VibeCafe', target: wwwTarget, account_fingerprint: accountFingerprint,
+      scope, schedule_minutes: 120, stream_id: streamB, enabled: true, consent_fingerprint: '0'.repeat(64),
+      credential_storage: 'private-file', state: 'ready', next_at: T + 60_000, last_success_at: null, error_category: null,
+    };
+    const customRow: UsageExportDestination = {
+      id: customId, label: 'Custom Vibe', target: customTarget, account_fingerprint: accountFingerprint,
+      scope, schedule_minutes: 120, stream_id: streamC, enabled: false, consent_fingerprint: null,
+      credential_storage: 'none', state: 'draft', next_at: null, last_success_at: null, error_category: null,
+    };
+    const grantedRow: UsageExportDestination = {
+      id: grantedId, label: 'Private Grant Vibe', target: grantedTarget, account_fingerprint: accountFingerprint,
+      scope, schedule_minutes: 120, stream_id: streamD, enabled: false, consent_fingerprint: null,
+      credential_storage: 'none', state: 'draft', next_at: null, last_success_at: null, error_category: null,
+    };
+    f.store.saveWithMetadata(consentedRow, {
+      [`tested:${consentedId}`]: legacyFingerprint,
+      [`handoff-arm:${consentedId}`]: JSON.stringify({ file: join(f.home, 'kiki-handoff.json'), fingerprint: legacyFingerprint }),
+    });
+    f.store.save(tamperedRow);
+    f.store.save(customRow);
+    f.store.save(grantedRow);
+    await f.service.scan(true);
+    const preQueue = f.store.exportQueue(consentedId);
+    expect(preQueue).toHaveLength(2);
+    const firstBatch = f.store.take(consentedId, 1, 1_048_576)!;
+    f.store.acknowledge(consentedId, {
+      schema_version: 'kiki.usage.receipt.v1', batch_id: firstBatch.batch_id,
+      items: [{ stream_id: firstBatch.items[0]!.stream_id, bucket_id: firstBatch.items[0]!.bucket_id, revision: firstBatch.items[0]!.revision, payload_hash: firstBatch.items[0]!.payload_hash, status: 'applied' }],
+    }, T, VIBE_MAPPING_VERSION);
+    const ackBefore = f.store.ack(consentedId, firstBatch.items[0]!.bucket_id);
+    const outboxBefore = f.store.exportQueue(consentedId);
+    expect(outboxBefore).toHaveLength(1);
+
+    await f.restart();
+    f.service.registerAdapter(makeAdapter());
+
+    const migrated = f.store.get(consentedId);
+    const expectedNewFingerprint = digest({
+      policy: 'kiki.usage.bucket.v1',
+      target: { kind: 'vibe', endpoint: VIBE_FRIENDS_INGEST_ENDPOINT, private_grant: undefined, authentication: 'bearer' },
+      account: accountFingerprint,
+      scope,
+      stream: streamA,
+      adapter: VIBE_MAPPING_VERSION,
+    });
+    expect(migrated).toMatchObject({
+      id: consentedId,
+      target: { kind: 'vibe', endpoint: VIBE_FRIENDS_INGEST_ENDPOINT },
+      consent_fingerprint: expectedNewFingerprint,
+      stream_id: streamA,
+      last_success_at: T,
+      enabled: true,
+      state: 'ready',
+    });
+    expect(f.store.meta(`tested:${consentedId}`)).toBe(expectedNewFingerprint);
+    expect(JSON.parse(f.store.meta(`handoff-arm:${consentedId}`)!)).toEqual({ file: join(f.home, 'kiki-handoff.json'), fingerprint: expectedNewFingerprint });
+    expect(f.store.ack(consentedId, firstBatch.items[0]!.bucket_id)).toEqual(ackBefore);
+    expect(f.store.exportQueue(consentedId)).toEqual(outboxBefore);
+
+    const migratedTampered = f.store.get(tamperedId);
+    expect(migratedTampered.target).toEqual({ kind: 'vibe', endpoint: VIBE_FRIENDS_INGEST_ENDPOINT });
+    expect(migratedTampered.consent_fingerprint).toBe('0'.repeat(64));
+
+    expect(f.store.get(customId).target).toEqual(customTarget);
+    expect(f.store.get(grantedId).target).toEqual(grantedTarget);
+
+    await f.service.syncNow(tamperedId);
+    expect(posts).toHaveLength(0);
+
+    await f.service.syncNow(consentedId);
+    expect(posts).toHaveLength(1);
+    expect(posts[0]!.endpoint).toBe(VIBE_FRIENDS_INGEST_ENDPOINT);
+    expect(f.store.queue(consentedId).pending).toBe(0);
+
+    const edited = await f.service.saveDraft({
+      draft: { id: consentedId, label: 'Renamed Vibe Friends', target: legacyTarget, scope, schedule_minutes: 60 },
+      secret: { value: 'vbu_CONSENTED_KEY', storage: 'private-file', acknowledge_file_storage: true },
+      auto_upload: true,
+    });
+    expect(edited.target).toEqual({ kind: 'vibe', endpoint: VIBE_FRIENDS_INGEST_ENDPOINT });
+    const reEdited = await f.service.saveDraft({
+      draft: { id: consentedId, label: 'Schedule Only', target: legacyTarget, scope, schedule_minutes: 30 },
+    });
+    expect(reEdited).toMatchObject({
+      target: { kind: 'vibe', endpoint: VIBE_FRIENDS_INGEST_ENDPOINT },
+      enabled: true,
+      consent_fingerprint: edited.consent_fingerprint,
+      schedule_minutes: 30,
+    });
+  });
+
+  it('accepts a legacy vibecafe.ai collector handoff proof against a migrated vibefriends.com destination while rejecting mismatched servers', async () => {
+    let now = T;
+    const f = await fixture({}, () => now);
+    f.add('legacy-handoff');
+    await f.write('legacy-handoff', 'main', [record(T + 1, 10), record(T + 3_600_001, 20)]);
+    const secret = 'vbu_LEGACY_HANDOFF_KEY';
+    const adapter: UsageExportAdapter = {
+      ...createVibeUsageAdapter(),
+      test: async () => ({ outcome: 'delivered' }),
+      send: async (batch) => ({
+        outcome: 'delivered',
+        receipt: { schema_version: 'kiki.usage.receipt.v1', batch_id: batch.batch_id, items: batch.items.map((item) => ({ stream_id: item.stream_id, bucket_id: item.bucket_id, revision: item.revision, payload_hash: item.payload_hash, status: 'applied' })) },
+      }),
+    };
+    f.service.registerAdapter(adapter);
+    const d = await f.service.saveDraft({
+      draft: { label: 'Vibe Friends', target: { kind: 'vibe', endpoint: VIBE_FRIENDS_INGEST_ENDPOINT }, schedule_minutes: 0, scope: { start_at: T, end_at: null, include_ephemeral: false, excluded_workspace_ids: [] } },
+      secret: { value: secret, storage: 'private-file', acknowledge_file_storage: true },
+    });
+    const plan = await f.service.planHandoff(d.id, T + 3_600_000);
+    const preview = await f.service.preview(d.id);
+    await f.service.testProtocol(d.id);
+    const home = await canonicalExportHome(f.home);
+    const keyFingerprint = createHash('sha256').update(secret).digest('hex').slice(0, 16);
+    const file = join(f.home, 'kiki-handoff.json');
+    const writeDocument = (collectorIdentity: { apiUrl: string; keyFingerprint: string; ingest_endpoint: string }, receiptIdentity?: { apiUrl: string; keyFingerprint: string; ingest_endpoint: string }) => f.storage.write('', 'kiki-handoff.json', Buffer.from(JSON.stringify({
+      schema_version: 'vibe.kiki.handoff.v1',
+      homes: [{
+        home, cutoff_at: plan.cutoff_at, namespace: plan.namespace, active: false, resume_ranges: [],
+        collector_identity: collectorIdentity,
+        last_receipt: receiptIdentity === undefined ? null : { completed_at: plan.cutoff_at + 60_000, cutoff_at: plan.cutoff_at, ingested: 1, coverage_complete: true, cutoff_persisted: true, collector_version: '0.15.14', collector_identity: receiptIdentity },
+      }],
+    })));
+    await writeDocument({ apiUrl: 'https://other.example.test', keyFingerprint, ingest_endpoint: 'https://other.example.test/api/usage/ingest' });
+    await expect(f.service.armHandoff(d.id, { collector_file: file, preview_fingerprint: preview.preview_fingerprint, acknowledge: true })).rejects.toThrow('collector-identity-cutoff-unproven');
+
+    await writeDocument({ apiUrl: 'https://vibecafe.ai/subpath', keyFingerprint, ingest_endpoint: 'https://vibecafe.ai/api/usage/ingest' });
+    await expect(f.service.armHandoff(d.id, { collector_file: file, preview_fingerprint: preview.preview_fingerprint, acknowledge: true })).rejects.toThrow('collector-identity-cutoff-unproven');
+
+    const legacyIdentity = { apiUrl: 'https://vibecafe.ai', keyFingerprint, ingest_endpoint: 'https://vibecafe.ai/api/usage/ingest' };
+    await writeDocument(legacyIdentity);
+    expect((await f.service.armHandoff(d.id, { collector_file: file, preview_fingerprint: preview.preview_fingerprint, acknowledge: true })).phase).toBe('armed');
+
+    const upgradedIdentity = { apiUrl: 'https://vibefriends.com', keyFingerprint, ingest_endpoint: VIBE_FRIENDS_INGEST_ENDPOINT };
+    await writeDocument(legacyIdentity, upgradedIdentity);
+    expect((await f.service.refreshHandoff(d.id))?.phase).toBe('awaiting-native');
+
+    now = plan.cutoff_at + 1_800_000;
+    await f.service.deliver(d.id, true);
+    expect(f.service.handoff(d.id)?.phase).toBe('completed');
+
+    const customDest = await f.service.saveDraft({
+      draft: { label: 'Custom Vibe', target: { kind: 'vibe', endpoint: 'https://custom.example.test/api/usage/ingest' }, schedule_minutes: 0, scope: { start_at: T, end_at: null, include_ephemeral: false, excluded_workspace_ids: [] } },
+      secret: { value: secret, storage: 'private-file', acknowledge_file_storage: true },
+    });
+    const customPlan = await f.service.planHandoff(customDest.id, now + 3_600_000);
+    const customPreview = await f.service.preview(customDest.id);
+    await f.service.testProtocol(customDest.id);
+    const customFile = join(f.home, 'custom-handoff.json');
+    const writeCustomDocument = (collectorIdentity: { apiUrl: string; keyFingerprint: string; ingest_endpoint: string }, receiptIdentity?: { apiUrl: string; keyFingerprint: string; ingest_endpoint: string }) => f.storage.write('', 'custom-handoff.json', Buffer.from(JSON.stringify({
+      schema_version: 'vibe.kiki.handoff.v1',
+      homes: [{
+        home, cutoff_at: customPlan.cutoff_at, namespace: customPlan.namespace, active: false, resume_ranges: [],
+        collector_identity: collectorIdentity,
+        last_receipt: receiptIdentity === undefined ? null : { completed_at: customPlan.cutoff_at + 60_000, cutoff_at: customPlan.cutoff_at, ingested: 1, coverage_complete: true, cutoff_persisted: true, collector_version: '0.15.14', collector_identity: receiptIdentity },
+      }],
+    })));
+    await writeCustomDocument(
+      { apiUrl: 'https://custom.example.test', keyFingerprint, ingest_endpoint: 'https://custom.example.test/api/usage/ingest' },
+      { apiUrl: 'https://custom.example.test/subpath', keyFingerprint, ingest_endpoint: 'https://custom.example.test/api/usage/ingest' },
+    );
+    await expect(f.service.armHandoff(customDest.id, { collector_file: customFile, preview_fingerprint: customPreview.preview_fingerprint, acknowledge: true })).rejects.toThrow('collector-receipt-identity-unproven');
   });
 });
 

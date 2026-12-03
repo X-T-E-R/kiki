@@ -229,7 +229,7 @@ export function handleUsageExport(server, res, path, method, body) {
   switch (`${method} ${action}`) {
     case 'POST auth/begin': {
       if (destination.target.kind !== 'vibe' || destination.enabled) { envelope(null, 'vibe-auth-disable-first'); return true; }
-      const snapshot = { flow_id: randomUUID(), destination_id: id, state: 'pending', user_code: 'ABCD-EFGH', verification_uri: 'https://vibecafe.ai/usage/device?user_code=ABCD-EFGH', expires_at: Date.now() + 900_000, poll_after_ms: 250, error_category: null };
+      const snapshot = { flow_id: randomUUID(), destination_id: id, state: 'pending', user_code: 'ABCD-EFGH', verification_uri: 'https://vibefriends.com/usage/device?user_code=ABCD-EFGH', expires_at: Date.now() + 900_000, poll_after_ms: 250, error_category: null };
       server.usageExportAuth.set(snapshot.flow_id, { snapshot, original: JSON.stringify(destination), autoUpload: body?.auto_upload });
       envelope(snapshot); return true;
     }

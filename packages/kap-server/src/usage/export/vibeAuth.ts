@@ -2,11 +2,29 @@ import { randomUUID } from 'node:crypto';
 import { request } from 'node:https';
 import { planHttpConnection } from '@nb-corp/nb-im';
 import { z } from 'zod';
-import { VIBE_CAFE_ORIGIN, VIBE_CAFE_INGEST_ENDPOINT, usageExportVibeAuthInputSchema, usageExportVibeAuthSchema, type UsageExportDestination, type UsageExportSave, type UsageExportVibeAuth, type UsageExportVibeAuthInput } from '@kiki/protocol';
+import { VIBE_FRIENDS_ORIGIN, canonicalVibeIngestEndpoint, isOfficialVibeIngestEndpoint, isOfficialVibeOrigin, usageExportVibeAuthInputSchema, usageExportVibeAuthSchema, type UsageExportDestination, type UsageExportSave, type UsageExportVibeAuth, type UsageExportVibeAuthInput } from '@kiki/protocol';
 
 export type VibeAuthRequest = (path: '/api/usage/device/code' | '/api/usage/device/poll', body: Record<string, string>, signal: AbortSignal) => Promise<unknown>;
-const deviceSchema = z.object({ deviceCode: z.string().min(1).max(2048), userCode: z.string().min(1).max(128), verificationUriComplete: z.string().url(), expiresIn: z.number().int().min(1).max(1800).optional(), interval: z.number().int().min(1).max(60).optional() });
-const pollSchema = z.object({ apiKey: z.string().regex(/^vbu_[A-Za-z0-9._~+/-]{1,1000}$/).optional(), apiUrl: z.string().url().optional(), error: z.string().max(128).optional() });
+const deviceSchema = z.object({ deviceCode: z.string().min(1).max(2048), userCode: z.string().min(1).max(128), verificationUriComplete: z.string().min(1).max(4096), expiresIn: z.number().int().min(1).max(1800).optional(), interval: z.number().int().min(1).max(60).optional() });
+const pollSchema = z.object({ apiKey: z.string().regex(/^vbu_[A-Za-z0-9._~+/-]{1,1000}$/).optional(), apiUrl: z.string().min(1).max(2048).optional(), error: z.string().max(128).optional() });
+const DISALLOWED_URL_CHARS = /[\s\u0000-\u001F\u007F-\u009F\\]/;
+
+function parseVerificationUri(raw: string): URL | undefined {
+  if (raw === '' || DISALLOWED_URL_CHARS.test(raw) || raw.includes('#')) return undefined;
+  const schemeEnd = raw.indexOf('://');
+  if (schemeEnd === -1) return undefined;
+  const rest = raw.slice(schemeEnd + 3);
+  const slash = rest.indexOf('/');
+  const query = rest.indexOf('?');
+  const authorityEnd = slash === -1 ? (query === -1 ? rest.length : query) : (query === -1 ? slash : Math.min(slash, query));
+  if (rest.slice(0, authorityEnd).includes('@')) return undefined;
+  const rawPath = slash === -1 || (query !== -1 && query < slash) ? '/' : rest.slice(slash, query === -1 ? rest.length : query);
+  if (rawPath !== '/usage/device') return undefined;
+  let parsed: URL;
+  try { parsed = new URL(raw); } catch { return undefined; }
+  if (parsed.protocol !== 'https:' || !isOfficialVibeOrigin(parsed.origin) || parsed.pathname !== '/usage/device' || parsed.username !== '' || parsed.password !== '' || parsed.hash !== '') return undefined;
+  return new URL(`${parsed.pathname}${parsed.search}`, VIBE_FRIENDS_ORIGIN);
+}
 interface Flow {
   snapshot: UsageExportVibeAuth;
   deviceCode: string;
@@ -27,7 +45,7 @@ export class VibeCafeDeviceAuth {
     const parsed = usageExportVibeAuthInputSchema.parse(input);
     if (parsed.storage === 'private-file' && !parsed.acknowledge_file_storage) throw new Error('private-file-storage-requires-consent');
     const destination = this.get(id);
-    if (destination.target.kind !== 'vibe' || destination.target.endpoint !== VIBE_CAFE_INGEST_ENDPOINT || destination.target.private_grant !== undefined) throw new Error('vibe-auth-official-only');
+    if (destination.target.kind !== 'vibe' || !isOfficialVibeIngestEndpoint(destination.target.endpoint) || destination.target.private_grant !== undefined) throw new Error('vibe-auth-official-only');
     if (destination.enabled) throw new Error('vibe-auth-disable-first');
     for (const [key, flow] of this.flows) {
       if (flow.snapshot.state !== 'pending' || flow.snapshot.expires_at <= this.now()) { flow.controller.abort(); this.flows.delete(key); }
@@ -36,17 +54,17 @@ export class VibeCafeDeviceAuth {
     if (this.flows.size >= 32) throw new Error('vibe-auth-unavailable');
     const controller = new AbortController();
     const flowId = randomUUID();
-    const flow: Flow = { snapshot: { flow_id: flowId, destination_id: id, state: 'pending', user_code: '', verification_uri: `${VIBE_CAFE_ORIGIN}/usage/device`, expires_at: this.now() + 900_000, poll_after_ms: 5000, error_category: null }, original: JSON.stringify(destination), deviceCode: '', input: parsed, controller, interval: 5000, nextPoll: this.now() + 5000, committing: false };
+    const flow: Flow = { snapshot: { flow_id: flowId, destination_id: id, state: 'pending', user_code: '', verification_uri: `${VIBE_FRIENDS_ORIGIN}/usage/device`, expires_at: this.now() + 900_000, poll_after_ms: 5000, error_category: null }, original: JSON.stringify(destination), deviceCode: '', input: parsed, controller, interval: 5000, nextPoll: this.now() + 5000, committing: false };
     this.flows.set(flowId, flow);
     try {
       const device = deviceSchema.parse(await this.send('/api/usage/device/code', { clientName: 'Kiki', hostname: `kiki-${destination.stream_id}` }, controller.signal));
-      const verification = new URL(device.verificationUriComplete);
-      if (verification.origin !== VIBE_CAFE_ORIGIN || verification.pathname !== '/usage/device' || verification.username || verification.password || verification.hash) throw new Error('vibe-auth-invalid-response');
+      const canonicalVerification = parseVerificationUri(device.verificationUriComplete);
+      if (canonicalVerification === undefined) throw new Error('vibe-auth-invalid-response');
       if (controller.signal.aborted || this.closed) return this.finish(flow, 'cancelled');
       flow.deviceCode = device.deviceCode;
       flow.interval = (device.interval ?? 5) * 1000;
       flow.nextPoll = this.now() + flow.interval;
-      flow.snapshot = { ...flow.snapshot, user_code: device.userCode, verification_uri: verification.href, expires_at: this.now() + (device.expiresIn ?? 900) * 1000, poll_after_ms: flow.interval };
+      flow.snapshot = { ...flow.snapshot, user_code: device.userCode, verification_uri: canonicalVerification.href, expires_at: this.now() + (device.expiresIn ?? 900) * 1000, poll_after_ms: flow.interval };
     } catch { return this.finish(flow, controller.signal.aborted ? 'cancelled' : 'error', 'vibe-auth-start-failed'); }
     return this.view(flow);
   }
@@ -69,11 +87,14 @@ export class VibeCafeDeviceAuth {
     try {
       const result = pollSchema.parse(value);
       if (result.apiKey !== undefined) {
-        if (result.error !== undefined || (result.apiUrl !== undefined && new URL(result.apiUrl).href !== `${VIBE_CAFE_ORIGIN}/`)) throw new Error('vibe-auth-invalid-response');
+        if (result.error !== undefined || (result.apiUrl !== undefined && !isOfficialVibeOrigin(result.apiUrl))) throw new Error('vibe-auth-invalid-response');
         const destination = this.get(flow.snapshot.destination_id);
         if (JSON.stringify(destination) !== flow.original) return this.finish(flow, 'error', 'vibe-auth-destination-changed');
+        const target = destination.target.kind === 'vibe' && destination.target.private_grant === undefined
+          ? { ...destination.target, endpoint: canonicalVibeIngestEndpoint(destination.target.endpoint) }
+          : destination.target;
         flow.committing = true;
-        await this.save({ draft: { id: destination.id, label: destination.label, target: destination.target, scope: destination.scope, schedule_minutes: destination.schedule_minutes as UsageExportSave['draft']['schedule_minutes'] }, secret: { value: result.apiKey, storage: flow.input.storage === 'private-file' ? 'private-file' : 'keyring', acknowledge_file_storage: flow.input.acknowledge_file_storage }, auto_upload: flow.input.auto_upload }, flow.input.storage === 'auto', flow.controller.signal);
+        await this.save({ draft: { id: destination.id, label: destination.label, target, scope: destination.scope, schedule_minutes: destination.schedule_minutes as UsageExportSave['draft']['schedule_minutes'] }, secret: { value: result.apiKey, storage: flow.input.storage === 'private-file' ? 'private-file' : 'keyring', acknowledge_file_storage: flow.input.acknowledge_file_storage }, auto_upload: flow.input.auto_upload }, flow.input.storage === 'auto', flow.controller.signal);
         if (flow.controller.signal.aborted) return this.view(flow);
         return this.finish(flow, 'connected');
       }
@@ -115,7 +136,7 @@ export class VibeCafeDeviceAuth {
   private view(flow: Flow): UsageExportVibeAuth { return usageExportVibeAuthSchema.parse({ ...flow.snapshot, poll_after_ms: flow.snapshot.state === 'pending' ? Math.max(0, flow.nextPoll - this.now()) : 0 }); }
 }
 export const requestVibeAuth: VibeAuthRequest = async (path, input, signal) => {
-  const plan = await planHttpConnection({ url: `${VIBE_CAFE_ORIGIN}${path}`, body: '', content_type: 'application/json' });
+  const plan = await planHttpConnection({ url: `${VIBE_FRIENDS_ORIGIN}${path}`, body: '', content_type: 'application/json' });
   const body = Buffer.from(JSON.stringify(input));
   return new Promise((resolve, reject) => {
     const req = request({ hostname: plan.url.hostname, path, port: plan.url.port, method: 'POST', agent: false, family: plan.family, signal, lookup: (_host, _options, callback) => { queueMicrotask(() => { callback(null, plan.ip, plan.family); }); }, headers: { 'content-type': 'application/json', 'content-length': body.length } }, (res) => {

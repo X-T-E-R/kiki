@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
-import { usageExportConsentSchema, usageExportPreviewSchema, usageExportSaveSchema, usageExportScopeSchema, usageExportStatusSchema, type UsageExportConsent, type UsageExportDestination, type UsageExportItem, type UsageExportPreview, type UsageExportSave, type UsageExportScope, type UsageExportStatus } from '@kiki/protocol';
+import { canonicalVibeIngestEndpoint, sameVibeIngestEndpoint, usageExportConsentSchema, usageExportPreviewSchema, usageExportSaveSchema, usageExportScopeSchema, usageExportStatusSchema, type UsageExportConsent, type UsageExportDestination, type UsageExportItem, type UsageExportPreview, type UsageExportSave, type UsageExportScope, type UsageExportStatus, type UsageExportTarget } from '@kiki/protocol';
 import type { IModelPricingService } from '../../pricing/modelPricingService';
 import type { UsageAggregationService } from '../usageAggregationService';
 import { USAGE_EXPORT_ERROR_CATEGORIES, type UsageExportAdapter, type UsageExportAdapterContext, type UsageExportAdapterResult } from './adapter';
@@ -46,6 +46,31 @@ export class UsageExportService {
   registerAdapter(adapter: UsageExportAdapter): void {
     if (!Number.isSafeInteger(adapter.maxBatchItems) || adapter.maxBatchItems < 1 || adapter.maxBatchItems > 200 || adapter.maxBodyBytes < 1024 || adapter.maxBodyBytes > 1_048_576) throw new Error('invalid-adapter-limits');
     this.adapters.set(adapter.kind, adapter);
+    if (adapter.kind === 'vibe') this.migrateLegacyVibeDestinations();
+  }
+  private migrateLegacyVibeDestinations(): void {
+    if (!this.store.writer || !this.adapters.has('vibe')) return;
+    this.store.migrateDestinations((current) => {
+      if (current.target.kind !== 'vibe' || current.target.private_grant !== undefined) return undefined;
+      const canonicalEndpoint = canonicalVibeIngestEndpoint(current.target.endpoint);
+      if (canonicalEndpoint === current.target.endpoint) return undefined;
+      const oldFingerprint = this.fingerprint(current);
+      const next: UsageExportDestination = { ...current, target: { ...current.target, endpoint: canonicalEndpoint } };
+      const newFingerprint = this.fingerprint(next);
+      if (current.consent_fingerprint === oldFingerprint) next.consent_fingerprint = newFingerprint;
+      const metadata: Record<string, string> = {};
+      if (this.store.meta(`tested:${current.id}`) === oldFingerprint) metadata[`tested:${current.id}`] = newFingerprint;
+      const pendingArm = this.store.meta(`handoff-arm:${current.id}`);
+      if (pendingArm !== null && pendingArm !== '') {
+        try {
+          const parsed = JSON.parse(pendingArm) as { file?: unknown; fingerprint?: unknown };
+          if (typeof parsed.file === 'string' && parsed.fingerprint === oldFingerprint) {
+            metadata[`handoff-arm:${current.id}`] = JSON.stringify({ file: parsed.file, fingerprint: newFingerprint });
+          }
+        } catch {}
+      }
+      return { destination: next, metadata };
+    });
   }
   status(): UsageExportStatus {
     return usageExportStatusSchema.parse({ writer: this.store.writer, scan_complete: this.store.meta('scan-complete') === 'true', scan_error: this.store.meta('scan-error') || null, destinations: this.store.list().map((destination) => ({ destination, queue: this.store.queue(destination.id) })) });
@@ -57,7 +82,12 @@ export class UsageExportService {
   async saveDraft(input: UsageExportSave): Promise<UsageExportDestination> { return this.saveDraftWithStorage(input, false); }
   private async saveDraftWithStorage(input: UsageExportSave, automaticStorage: boolean, authSignal?: AbortSignal): Promise<UsageExportDestination> {
     if (!this.store.writer) throw new Error('export-writer-unavailable');
-    const { draft, secret, auto_upload } = usageExportSaveSchema.parse(input); validateExportTarget(draft.target);
+    const parsed = usageExportSaveSchema.parse(input);
+    const draft = parsed.draft.target.kind === 'vibe' && parsed.draft.target.private_grant === undefined
+      ? { ...parsed.draft, target: { ...parsed.draft.target, endpoint: canonicalVibeIngestEndpoint(parsed.draft.target.endpoint) } }
+      : parsed.draft;
+    const { secret, auto_upload } = parsed;
+    validateExportTarget(draft.target);
     const id = draft.id ?? randomUUID(); const previous = draft.id === undefined ? undefined : this.store.get(id);
     if (auto_upload === false && authSignal === undefined) this.disablePendingActivation(id);
     const controller = new AbortController(); const activationKey = `activate:${id}:${randomUUID()}`;
@@ -72,7 +102,13 @@ export class UsageExportService {
       const currentSecret = secret?.value ?? (previous === undefined ? undefined : await this.secrets.read(id, storage));
       const accountFingerprint = opaqueId(this.store.installationKey(), draft.target.kind === 'script' ? `script\0${draft.target.command}` : `unverified-credential\0${currentSecret ?? 'anonymous'}`);
       const next: UsageExportDestination = { id, label: draft.label, target: draft.target, account_fingerprint: accountFingerprint, scope: draft.scope, schedule_minutes: draft.schedule_minutes, stream_id: previous?.stream_id ?? randomBytes(24).toString('hex'), enabled: false, consent_fingerprint: null, credential_storage: storage, state: 'draft', next_at: null, last_success_at: previous?.last_success_at ?? null, error_category: null };
-      const sameIdentity = previous !== undefined && previous.account_fingerprint === accountFingerprint && previous.target.kind === next.target.kind && (previous.target.kind === 'script' || next.target.kind === 'script' || previous.target.endpoint === next.target.endpoint);
+      const sameIdentity = previous !== undefined && previous.account_fingerprint === accountFingerprint && previous.target.kind === next.target.kind && (
+        previous.target.kind === 'script' || next.target.kind === 'script'
+          ? true
+          : previous.target.kind === 'vibe' && next.target.kind === 'vibe'
+            ? sameVibeTargetEndpoint(previous.target, next.target)
+            : previous.target.endpoint === next.target.endpoint
+      );
       if (previous !== undefined && !sameIdentity && (this.store.queue(id).pending + this.store.queue(id).inflight + this.store.queue(id).quarantined > 0 || previous.last_success_at !== null)) throw new Error('identity-change-requires-new-destination');
       const shrunk = previous !== undefined && scopeWithin(next.scope, previous.scope);
       if (previous !== undefined && sameIdentity && previous.consent_fingerprint === this.fingerprint(previous) && shrunk && consentTargetEqual(previous, next)) {
@@ -378,6 +414,7 @@ export class UsageExportService {
   start(): void {
     if (this.closing) return;
     if (!this.store.tryPromote()) { this.electionTimer = setTimeout(() => this.start(), 2000); this.electionTimer.unref(); return; }
+    this.migrateLegacyVibeDestinations();
     this.started = true;
     this.recoveryFlight = (async () => {
       for (const id of this.store.pendingCredentialCleanup()) {
@@ -420,9 +457,13 @@ export class UsageExportService {
   }
 }
 function safeCategory(result: UsageExportAdapterResult): string | null { return result.errorCategory === undefined ? null : USAGE_EXPORT_ERROR_CATEGORIES.includes(result.errorCategory) ? result.errorCategory : 'generic'; }
+function sameVibeTargetEndpoint(a: Extract<UsageExportTarget, { kind: 'vibe' }>, b: Extract<UsageExportTarget, { kind: 'vibe' }>): boolean {
+  return a.private_grant === undefined && b.private_grant === undefined ? sameVibeIngestEndpoint(a.endpoint, b.endpoint) : a.endpoint === b.endpoint;
+}
 function consentTargetEqual(a: UsageExportDestination, b: UsageExportDestination): boolean {
   if (a.target.kind === 'script' && b.target.kind === 'script') return a.target.command === b.target.command;
   if (a.target.kind === 'webhook' && b.target.kind === 'webhook') return a.target.endpoint === b.target.endpoint && a.target.authentication === b.target.authentication && digest(a.target.private_grant ?? null) === digest(b.target.private_grant ?? null);
+  if (a.target.kind === 'vibe' && b.target.kind === 'vibe') return sameVibeTargetEndpoint(a.target, b.target) && digest(a.target.private_grant ?? null) === digest(b.target.private_grant ?? null);
   return digest(a.target) === digest(b.target);
 }
 function scopeWithin(next: UsageExportScope, previous: UsageExportScope): boolean { return next.start_at >= previous.start_at && (previous.end_at === null || (next.end_at !== null && next.end_at <= previous.end_at)) && (!next.include_ephemeral || previous.include_ephemeral) && previous.excluded_workspace_ids.every((id) => next.excluded_workspace_ids.includes(id)); }

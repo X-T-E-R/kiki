@@ -6,7 +6,7 @@
  * how much of the local history the snapshot covers, what the quality flags say
  * about the records behind it, and one real bucket exactly as it would be
  * serialized. The server's own consent text stays available verbatim, and the
- * caveats a person cannot infer (vibecafe.ai's total definition, a script's
+ * caveats a person cannot infer (vibefriends.com's total definition, a script's
  * ordinary OS permissions) are stated above it in the active locale.
  *
  * Nothing here is optimistic: `stale` is set by the caller when the form has

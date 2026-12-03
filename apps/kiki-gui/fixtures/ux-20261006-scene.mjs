@@ -187,8 +187,8 @@ function usageExport() {
       },
       {
         id: DESTINATION_ID(2),
-        label: pick(localeLabel(), 'VibeCafe for this machine', '这台机器的 VibeCafe'),
-        target: { kind: 'vibe', endpoint: 'https://vibecafe.ai/api/usage/ingest' },
+        label: pick(localeLabel(), 'Vibe Friends for this machine', '这台机器的 Vibe Friends'),
+        target: { kind: 'vibe', endpoint: 'https://vibefriends.com/api/usage/ingest' },
         account_fingerprint: FINGERPRINT('3'),
         scope: { start_at: anchor - 30 * DAY, end_at: null, include_ephemeral: false, excluded_workspace_ids: [] },
         schedule_minutes: 60,

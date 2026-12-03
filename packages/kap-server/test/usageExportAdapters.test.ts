@@ -10,7 +10,7 @@ import { projectSource } from '../src/usage/export/projection';
 import { UsageExportStore } from '../src/usage/export/store';
 import { gunzipSync } from 'node:zlib';
 
-import { VIBE_CAFE_INGEST_ENDPOINT, type UsageExportBatch, type UsageExportScope, type UsageExportDestination } from '@kiki/protocol';
+import { VIBE_FRIENDS_INGEST_ENDPOINT, VIBE_FRIENDS_ORIGIN, type UsageExportBatch, type UsageExportScope, type UsageExportDestination } from '@kiki/protocol';
 import { VibeCafeDeviceAuth, type VibeAuthRequest } from '../src/usage/export/vibeAuth';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -50,11 +50,12 @@ describe('pinned usage HTTPS connection errors', () => {
       const { TCP } = process.binding('tcp_wrap');
       let connections = 0;
       TCP.prototype.connect = function () { connections++; return uv.UV_ENOBUFS; };
+      let plannedUrl;
       registerHooks({
         resolve(specifier, context, next) {
           if (specifier === '@nb-corp/nb-im') return { url: 'data:text/javascript,' + encodeURIComponent(
             'export const validateHttpEndpoint = (url) => new URL(url);' +
-            'export const planHttpConnection = async () => ({ url: new URL("https://example.test/ingest"), ip: "192.0.2.1", family: 4 });'
+            'export const planHttpConnection = async (input) => { globalThis.__plannedUrl = input.url; return { url: new URL(input.url), ip: "192.0.2.1", family: 4 }; };'
           ), shortCircuit: true };
           return next(specifier, context);
         }
@@ -69,10 +70,11 @@ describe('pinned usage HTTPS connection errors', () => {
         const { requestVibeAuth } = await import(${JSON.stringify(new URL('../src/usage/export/vibeAuth.ts', import.meta.url).href)});
         await requestVibeAuth('/api/usage/device/code', {}, signal).catch(error => { caught = error.code; });
       }
-      console.log(JSON.stringify({ caught, connections }));
+      plannedUrl = globalThis.__plannedUrl;
+      console.log(JSON.stringify({ caught, connections, plannedUrl }));
     `;
     const result = await promisify(execFile)(process.execPath, ['--import', 'tsx', '--input-type=module', '--eval', script, surface], { timeout: 15_000 });
-    expect(result.stdout.trim()).toBe(JSON.stringify({ caught: 'ENOBUFS', connections: 1 }));
+    expect(result.stdout.trim()).toBe(JSON.stringify({ caught: 'ENOBUFS', connections: 1, plannedUrl: surface === 'export' ? 'https://example.test/ingest' : `${VIBE_FRIENDS_ORIGIN}/api/usage/device/code` }));
     expect(result.stderr).not.toContain("Unhandled 'error' event");
   });
 });
@@ -178,6 +180,7 @@ describe('vibe bucket adapter', () => {
     [{ ingested: 0, dropped: { buckets: 1, unknownSources: ['unknown'] } }, 'invalid', 'vibe_unknown_source'],
     [{ ingested: 0, dropped: { buckets: 1, unknownModels: 1 } }, 'invalid', 'vibe_unknown_model'],
     [{ ingested: 0, dropped: { buckets: 1, implausible: 1 } }, 'invalid', 'vibe_implausible'],
+    [{ ingested: 1, activity: 1 }, 'retry', 'invalid_protocol'],
     [{ ingested: 1, arbitrary: 'PRIVATE_REMOTE_SENTINEL' }, 'retry', 'invalid_protocol'],
     [{ success: true }, 'retry', 'invalid_protocol'],
   ])('HTTP200 with %j is not a complete ACK', async (body, outcome, errorCategory) => {
@@ -189,10 +192,11 @@ describe('vibe bucket adapter', () => {
     const adapter = createVibeUsageAdapter();
     expect(adapter.capabilities).toEqual({ absoluteReplace: false, delete: false, perItemAck: false });
     expect(adapter.maxBatchItems).toBe(1);
-    const context = vibeContext({ ingested: 0, sessions: 0 });
+    const context = vibeContext({ ingested: 0, sessions: 0, activity: 0 });
     expect(await adapter.test(context)).toEqual({ outcome: 'delivered' });
     expect(JSON.parse(gunzipSync(vi.mocked(context.post).mock.calls[0]![0].body).toString())).toEqual({ buckets: [] });
     expect((await adapter.send(batch(), vibeContext({}, 401))).outcome).toBe('needs-auth');
+    expect((await adapter.send(batch(), vibeContext({}, 408))).outcome).toBe('retry');
     expect((await adapter.send(batch(), vibeContext({}, 413))).outcome).toBe('too-large');
     expect(parseVibeUsageReceipt('not json', 1)).toEqual({ outcome: 'retry', errorCategory: 'invalid_protocol' });
   });
@@ -301,32 +305,67 @@ describe('native handoff state contract', () => {
   });
 });
 
-function authFixture() {
+function authFixture(endpoint = VIBE_FRIENDS_INGEST_ENDPOINT) {
   let time = cutoff;
-  const destination: UsageExportDestination = { id: '11111111-1111-4111-8111-111111111111', label: 'VibeCafe', target: { kind: 'vibe', endpoint: VIBE_CAFE_INGEST_ENDPOINT }, account_fingerprint: hash, scope: { start_at: cutoff, end_at: null, include_ephemeral: false, excluded_workspace_ids: [] }, schedule_minutes: 30, stream_id: stream, enabled: false, consent_fingerprint: null, credential_storage: 'none', state: 'draft', next_at: null, last_success_at: null, error_category: null };
-  const code = { deviceCode: 'DEVICE_SECRET', userCode: 'ABCD-EFGH', verificationUriComplete: 'https://vibecafe.ai/usage/device?user_code=ABCD-EFGH', expiresIn: 900, interval: 5 };
+  const destination: UsageExportDestination = { id: '11111111-1111-4111-8111-111111111111', label: 'Vibe Friends', target: { kind: 'vibe', endpoint }, account_fingerprint: hash, scope: { start_at: cutoff, end_at: null, include_ephemeral: false, excluded_workspace_ids: [] }, schedule_minutes: 30, stream_id: stream, enabled: false, consent_fingerprint: null, credential_storage: 'none', state: 'draft', next_at: null, last_success_at: null, error_category: null };
+  const code = { deviceCode: 'DEVICE_SECRET', userCode: 'ABCD-EFGH', verificationUriComplete: 'https://vibefriends.com/usage/device?user_code=ABCD-EFGH', expiresIn: 900, interval: 5 };
   const send = vi.fn<VibeAuthRequest>().mockResolvedValueOnce(code).mockResolvedValue({ error: 'authorization_pending' });
   const save = vi.fn(async () => destination);
   const auth = new VibeCafeDeviceAuth(() => destination, save, send, () => time);
   return { auth, destination, code, send, save, tick: (ms = 5000) => { time += ms; } };
 }
 
-describe('official VibeCafe device connection', () => {
+describe('official Vibe Friends device connection', () => {
   it('keeps the device secret server-side, respects polling interval and stores only an approved key', async () => {
     const f = authFixture();
     try {
       const flow = await f.auth.begin(f.destination.id, { storage: 'keyring' });
-      expect(flow).toMatchObject({ state: 'pending', user_code: 'ABCD-EFGH', poll_after_ms: 5000 });
+      expect(flow).toMatchObject({ state: 'pending', user_code: 'ABCD-EFGH', verification_uri: 'https://vibefriends.com/usage/device?user_code=ABCD-EFGH', poll_after_ms: 5000 });
       expect(JSON.stringify(flow)).not.toContain('DEVICE_SECRET');
       expect(f.send.mock.calls[0]!.slice(0, 2)).toEqual(['/api/usage/device/code', { clientName: 'Kiki', hostname: `kiki-${stream}` }]);
       await f.auth.poll(flow.flow_id); expect(f.send).toHaveBeenCalledTimes(1);
       f.tick(); expect((await f.auth.poll(flow.flow_id)).state).toBe('pending'); expect(f.save).not.toHaveBeenCalled();
-      f.tick(); f.send.mockResolvedValue({ apiKey: 'vbu_SYNTHETIC_APPROVED_KEY', apiUrl: 'https://vibecafe.ai' });
+      f.tick(); f.send.mockResolvedValue({ apiKey: 'vbu_SYNTHETIC_APPROVED_KEY', apiUrl: 'https://vibefriends.com' });
       const approved = await f.auth.poll(flow.flow_id);
       expect(approved.state).toBe('connected');
-      expect(f.save).toHaveBeenCalledWith({ draft: { id: f.destination.id, label: 'VibeCafe', target: f.destination.target, scope: f.destination.scope, schedule_minutes: 30 }, secret: { value: 'vbu_SYNTHETIC_APPROVED_KEY', storage: 'keyring', acknowledge_file_storage: undefined }, auto_upload: undefined }, false, expect.any(AbortSignal));
+      expect(f.save).toHaveBeenCalledWith({ draft: { id: f.destination.id, label: 'Vibe Friends', target: f.destination.target, scope: f.destination.scope, schedule_minutes: 30 }, secret: { value: 'vbu_SYNTHETIC_APPROVED_KEY', storage: 'keyring', acknowledge_file_storage: undefined }, auto_upload: undefined }, false, expect.any(AbortSignal));
       expect(JSON.stringify(approved)).not.toMatch(/DEVICE_SECRET|vbu_/);
       await f.auth.poll(flow.flow_id); expect(f.save).toHaveBeenCalledTimes(1);
+    } finally { await f.auth.close(); }
+  });
+
+  it.each([
+    { endpoint: 'https://vibecafe.ai/api/usage/ingest', verificationUriComplete: 'https://vibecafe.ai/usage/device?user_code=ABCD-EFGH', apiUrl: 'https://vibecafe.ai' },
+    { endpoint: 'https://www.vibecafe.ai/api/usage/ingest', verificationUriComplete: 'https://www.vibecafe.ai/usage/device?user_code=ABCD-EFGH', apiUrl: 'https://www.vibecafe.ai/' },
+    { endpoint: VIBE_FRIENDS_INGEST_ENDPOINT, verificationUriComplete: 'https://vibecafe.ai/usage/device?user_code=ABCD-EFGH', apiUrl: 'https://vibecafe.ai' },
+  ])('accepts legacy and canonical official Vibe origins and normalizes saved target ($endpoint -> $apiUrl)', async ({ endpoint, verificationUriComplete, apiUrl }) => {
+    const f = authFixture(endpoint);
+    try {
+      f.send.mockReset().mockResolvedValueOnce({ ...f.code, verificationUriComplete }).mockResolvedValue({ apiKey: 'vbu_LEGACY_COMPAT_KEY', apiUrl });
+      const flow = await f.auth.begin(f.destination.id, { storage: 'keyring' });
+      expect(flow.state).toBe('pending');
+      expect(flow.verification_uri).toBe('https://vibefriends.com/usage/device?user_code=ABCD-EFGH');
+      f.tick();
+      expect((await f.auth.poll(flow.flow_id)).state).toBe('connected');
+      expect(f.save).toHaveBeenCalledWith(expect.objectContaining({
+        draft: expect.objectContaining({ target: { kind: 'vibe', endpoint: VIBE_FRIENDS_INGEST_ENDPOINT } }),
+      }), false, expect.any(AbortSignal));
+    } finally { await f.auth.close(); }
+  });
+
+  it.each([
+    'https://vibefriends.com/usage/device?user_code=ABCD-EFGH#',
+    'https://vibefriends.com/usage/device?user_code=ABCD-EFGH\t',
+    'https://vibecafe.ai\t/usage/device?user_code=ABCD-EFGH',
+    'https://@vibefriends.com/usage/device?user_code=ABCD-EFGH',
+    'https://vibefriends.com/usage/../usage/device?user_code=ABCD-EFGH',
+  ])('rejects verificationUriComplete with disallowed raw syntax (%s)', async (badUri) => {
+    const f = authFixture();
+    try {
+      f.send.mockReset().mockResolvedValueOnce({ ...f.code, verificationUriComplete: badUri });
+      const flow = await f.auth.begin(f.destination.id, { storage: 'keyring' });
+      expect(flow.state).toBe('error');
+      expect(flow.error_category).toBe('vibe-auth-start-failed');
     } finally { await f.auth.close(); }
   });
 
@@ -345,7 +384,7 @@ describe('official VibeCafe device connection', () => {
   });
 
   it('reports denial, expiry, malformed responses and credential storage failure without a connection', async () => {
-    for (const [response, state] of [[{ error: 'access_denied' }, 'denied'], [{ error: 'expired_token' }, 'expired'], [{ apiKey: 'bad-key' }, 'error'], [{ apiKey: 'vbu_KEY', apiUrl: 'https://other.example.test' }, 'error']] as const) {
+    for (const [response, state] of [[{ error: 'access_denied' }, 'denied'], [{ error: 'expired_token' }, 'expired'], [{ apiKey: 'bad-key' }, 'error'], [{ apiKey: 'vbu_KEY', apiUrl: 'https://other.example.test' }, 'error'], [{ apiKey: 'vbu_KEY', apiUrl: 'https://vibefriends.com/unexpected' }, 'error'], [{ apiKey: 'vbu_KEY', apiUrl: 'http://vibefriends.com' }, 'error']] as const) {
       const f = authFixture();
       try {
         const flow = await f.auth.begin(f.destination.id, { storage: 'keyring' }); f.tick(); f.send.mockResolvedValue(response);
@@ -367,9 +406,11 @@ describe('official VibeCafe device connection', () => {
       f.destination.target = { kind: 'vibe', endpoint: 'https://custom.example.test/api/usage/ingest' };
       await expect(f.auth.begin(f.destination.id, { storage: 'keyring' })).rejects.toThrow('vibe-auth-official-only');
       expect(f.send).not.toHaveBeenCalled();
-      f.destination.target = { kind: 'vibe', endpoint: VIBE_CAFE_INGEST_ENDPOINT };
-      f.send.mockReset().mockResolvedValue({ ...f.code, verificationUriComplete: 'https://other.example.test/usage/device' });
-      expect((await f.auth.begin(f.destination.id, { storage: 'keyring' })).state).toBe('error');
+      f.destination.target = { kind: 'vibe', endpoint: VIBE_FRIENDS_INGEST_ENDPOINT };
+      for (const badUri of ['https://other.example.test/usage/device', 'http://vibefriends.com/usage/device', 'https://vibefriends.com/usage/device#frag', 'https://user@vibefriends.com/usage/device']) {
+        f.send.mockReset().mockResolvedValue({ ...f.code, verificationUriComplete: badUri });
+        expect((await f.auth.begin(f.destination.id, { storage: 'keyring' })).state).toBe('error');
+      }
       f.send.mockResolvedValue(f.code); const flow = await f.auth.begin(f.destination.id, { storage: 'keyring' });
       f.destination.label = 'changed'; f.tick(); f.send.mockResolvedValue({ apiKey: 'vbu_KEY' });
       expect(await f.auth.poll(flow.flow_id)).toMatchObject({ state: 'error', error_category: 'vibe-auth-destination-changed' }); expect(f.save).not.toHaveBeenCalled();

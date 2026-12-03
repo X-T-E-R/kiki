@@ -1,6 +1,19 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  VIBE_CAFE_INGEST_ENDPOINT,
+  VIBE_CAFE_ORIGIN,
+  VIBE_FRIENDS_INGEST_ENDPOINT,
+  VIBE_FRIENDS_ORIGIN,
+  VIBE_LEGACY_ORIGINS,
+  canonicalVibeIngestEndpoint,
+  canonicalVibeOrigin,
+  collectorHandoffIdentitySchema,
+  isLegacyVibeOrigin,
+  isOfficialVibeIngestEndpoint,
+  isOfficialVibeOrigin,
+  sameVibeIngestEndpoint,
+  usageExportTargetSchema,
   usagePricingQuerySchema,
   usagePricingResponseSchema,
   usagePricingUpdateSchema,
@@ -146,5 +159,90 @@ describe('usage REST schemas', () => {
     delete (missingDeleted.reliability as { includes_deleted_sessions?: boolean }).includes_deleted_sessions;
     expect(usageResponseSchema.safeParse(missingComplete).success).toBe(false);
     expect(usageResponseSchema.safeParse(missingDeleted).success).toBe(false);
+  });
+
+  it('canonicalizes and compares official Vibe Friends and legacy VibeCafe URLs strictly', () => {
+    expect(VIBE_FRIENDS_ORIGIN).toBe('https://vibefriends.com');
+    expect(VIBE_FRIENDS_INGEST_ENDPOINT).toBe('https://vibefriends.com/api/usage/ingest');
+    expect(VIBE_LEGACY_ORIGINS).toEqual(['https://vibecafe.ai', 'https://www.vibecafe.ai']);
+    expect(VIBE_CAFE_ORIGIN).toBe(VIBE_FRIENDS_ORIGIN);
+    expect(VIBE_CAFE_INGEST_ENDPOINT).toBe(VIBE_FRIENDS_INGEST_ENDPOINT);
+
+    for (const origin of ['https://vibecafe.ai', 'https://www.vibecafe.ai', 'https://VibeCafe.ai/', 'https://vibecafe.ai:443']) {
+      expect(isLegacyVibeOrigin(origin)).toBe(true);
+      expect(isOfficialVibeOrigin(origin)).toBe(true);
+      expect(canonicalVibeOrigin(origin)).toBe(VIBE_FRIENDS_ORIGIN);
+    }
+    expect(isLegacyVibeOrigin('https://vibefriends.com')).toBe(false);
+    expect(isOfficialVibeOrigin('https://vibefriends.com')).toBe(true);
+    expect(isOfficialVibeOrigin('https://vibefriends.com/')).toBe(true);
+    expect(canonicalVibeOrigin('https://vibefriends.com/')).toBe(VIBE_FRIENDS_ORIGIN);
+
+    for (const endpoint of [
+      'https://vibefriends.com/api/usage/ingest',
+      'https://vibecafe.ai/api/usage/ingest',
+      'https://www.vibecafe.ai/api/usage/ingest',
+      'https://VibeCafe.ai:443/api/usage/ingest',
+    ]) {
+      expect(isOfficialVibeIngestEndpoint(endpoint)).toBe(true);
+      expect(canonicalVibeIngestEndpoint(endpoint)).toBe(VIBE_FRIENDS_INGEST_ENDPOINT);
+      expect(sameVibeIngestEndpoint(endpoint, VIBE_FRIENDS_INGEST_ENDPOINT)).toBe(true);
+      expect(sameVibeIngestEndpoint(endpoint, 'https://vibecafe.ai/api/usage/ingest')).toBe(true);
+    }
+
+    for (const invalidOrigin of [
+      '',
+      'not-a-url',
+      'http://vibefriends.com',
+      'http://vibecafe.ai',
+      'https://user:pass@vibefriends.com',
+      'https://vibefriends.com/usage',
+      'https://vibefriends.com?a=1',
+      'https://vibefriends.com#frag',
+      'https://vibefriends.com:8443',
+      'https://evil.vibefriends.com',
+      'https://custom.example.test',
+      'https://vibefriends.com\t',
+      'https://vibecafe.ai\\',
+      'https://vibecafe.ai?',
+      'https://vibecafe.ai#',
+      'https://@vibecafe.ai',
+      'https://vibecafe.ai//',
+    ]) {
+      expect(isLegacyVibeOrigin(invalidOrigin)).toBe(false);
+      expect(isOfficialVibeOrigin(invalidOrigin)).toBe(false);
+      expect(canonicalVibeOrigin(invalidOrigin)).toBe(invalidOrigin);
+    }
+
+    for (const invalidEndpoint of [
+      '',
+      'http://vibefriends.com/api/usage/ingest',
+      'http://vibecafe.ai/api/usage/ingest',
+      'https://user@vibecafe.ai/api/usage/ingest',
+      'https://vibefriends.com/api/usage/ingest?token=1',
+      'https://vibefriends.com/api/usage/ingest#frag',
+      'https://vibefriends.com/api/usage/ingest/',
+      'https://vibefriends.com/api/usage/other',
+      'https://vibefriends.com:8443/api/usage/ingest',
+      'https://evil.vibefriends.com/api/usage/ingest',
+      'https://custom.example.test/api/usage/ingest',
+      'https://vibefriends.com/api/usage/ingest\n',
+      'https://vibecafe.ai/api/usage/ingest?',
+      'https://vibecafe.ai/api/usage/ingest#',
+      'https://@vibecafe.ai/api/usage/ingest',
+      'https://vibecafe.ai/api/usage/../usage/ingest',
+    ]) {
+      expect(isOfficialVibeIngestEndpoint(invalidEndpoint)).toBe(false);
+      expect(canonicalVibeIngestEndpoint(invalidEndpoint)).toBe(invalidEndpoint);
+      expect(sameVibeIngestEndpoint(invalidEndpoint, VIBE_FRIENDS_INGEST_ENDPOINT)).toBe(false);
+    }
+
+    expect(sameVibeIngestEndpoint('https://custom.example.test/api/usage/ingest', 'https://custom.example.test/api/usage/ingest')).toBe(true);
+    expect(sameVibeIngestEndpoint('https://a.example.test/api/usage/ingest', 'https://b.example.test/api/usage/ingest')).toBe(false);
+
+    expect(usageExportTargetSchema.safeParse({ kind: 'vibe', endpoint: `${VIBE_FRIENDS_INGEST_ENDPOINT}\t` }).success).toBe(false);
+    expect(usageExportTargetSchema.safeParse({ kind: 'webhook', endpoint: ' https://example.test/usage', gzip: true, authentication: 'none' }).success).toBe(false);
+    expect(collectorHandoffIdentitySchema.safeParse({ apiUrl: `${VIBE_FRIENDS_ORIGIN}\t`, keyFingerprint: '0123456789abcdef', ingest_endpoint: VIBE_FRIENDS_INGEST_ENDPOINT }).success).toBe(false);
+    expect(collectorHandoffIdentitySchema.safeParse({ apiUrl: VIBE_FRIENDS_ORIGIN, keyFingerprint: '0123456789abcdef', ingest_endpoint: `${VIBE_FRIENDS_INGEST_ENDPOINT}\n` }).success).toBe(false);
   });
 });

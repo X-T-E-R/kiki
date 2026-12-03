@@ -64,9 +64,9 @@ Its Live tab shows what is running and what is waiting, and names the concurrenc
 
 ![The Live tab, with a waiting request and the concurrency rules that gate it.](../public/shots/daily/ux-usage-live.en.png)
 
-External sync sends the content-free numbers to a webhook, a VibeCafe account, or a script you approve, and shows each destination's own state — including a refused credential that kept its queue.
+External sync sends the content-free numbers to a webhook, a Vibe Friends account, or a script you approve, and shows each destination's own state — including a refused credential that kept its queue.
 
-![The External sync tab, with a webhook, a VibeCafe destination, and a script in three different states.](../public/shots/daily/ux-usage-export.en.png)
+![The External sync tab, with a webhook, a Vibe Friends destination, and a script in three different states.](../public/shots/daily/ux-usage-export.en.png)
 
 ## Roles you can talk to
 

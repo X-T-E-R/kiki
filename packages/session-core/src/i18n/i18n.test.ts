@@ -67,6 +67,12 @@ describe('translate', () => {
     expect(translate('zh', 'st.im.asr.mode.wavOnly')).toBe('仅 WAV 路径');
     expect(translate('en', 'st.im.asr.connectionSetting', { setting: 'model_path' })).toBe('Connection setting: model_path');
     expect(translate('zh', 'st.im.asr.connectionSetting', { setting: 'model_path' })).toBe('连接设置：model_path');
+    expect(translate('en', 'usage.export.kind.vibe')).toBe('vibefriends.com');
+    expect(translate('zh', 'usage.export.kind.vibe')).toBe('vibefriends.com');
+    expect(translate('en', 'usage.export.vibe.caveat')).toContain('kiki');
+    expect(translate('en', 'usage.export.vibe.caveat')).not.toContain('Kimi Code');
+    expect(translate('zh', 'usage.export.vibe.caveat')).toContain('kiki');
+    expect(translate('zh', 'usage.export.vibe.caveat')).not.toContain('Kimi Code');
   });
 
   it('defines timeout notification keys in both locales without relying on fallback', () => {
@@ -161,8 +167,8 @@ describe('dictionary parity', () => {
   });
 
   it('keeps domain modules symmetric, duplicate-free, and lexicographically sorted', () => {
-    const enDomainNames = Object.keys(enDomains).sort();
-    const zhDomainNames = Object.keys(zhDomains).sort();
+    const enDomainNames = Object.keys(enDomains).toSorted();
+    const zhDomainNames = Object.keys(zhDomains).toSorted();
     expect(zhDomainNames).toEqual(enDomainNames);
 
     const seenEn = new Set<string>();

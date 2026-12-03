@@ -322,7 +322,7 @@ The [thread tools](./tools.md#collaboration-tools) use these policies and preser
 
 ### `kiki usage-export`
 
-Export content-free usage from one local Kiki home to vibe-usage/vibecafe, a standard Webhook, or an approved script. The command is available without an experimental switch; an unconfigured or disabled destination sends nothing. Management requires this home's local-owner credential; remote connection tokens and dangerous authentication-bypass mode do not grant access.
+Export content-free usage from one local Kiki home to Vibe Friends (`vibe-usage` / `vibefriends.com`), a standard Webhook, or an approved script. The command is available without an experimental switch; an unconfigured or disabled destination sends nothing. Management requires this home's local-owner credential; remote connection tokens and dangerous authentication-bypass mode do not grant access.
 
 To reuse an existing Vibe config without copying its key into arguments or another file, run:
 

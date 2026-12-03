@@ -239,4 +239,28 @@ describe('handoff phases', () => {
     expect(q('[data-usage-export-handoff-invalid]')!.textContent).toContain('future');
     expect(plan).not.toHaveBeenCalled();
   });
+
+  it('treats legacy vibecafe.ai collector receipts as equivalent to migrated vibefriends.com destinations while flagging unrelated servers', async () => {
+    const migratedTarget = destination({ target: { kind: 'vibe', endpoint: 'https://vibefriends.com/api/usage/ingest' } });
+    await render(handoff({
+      phase: 'awaiting-native',
+      legacy_receipt: {
+        completed_at: Date.now() - 60_000, cutoff_at: 1_800_000_000_000, ingested: 412,
+        coverage_complete: true, cutoff_persisted: true, collector_version: '0.15.13',
+        collector_identity: { apiUrl: 'https://vibecafe.ai', keyFingerprint: 'abcdef0123456789', ingest_endpoint: 'https://vibecafe.ai/api/usage/ingest' },
+      },
+    }), migratedTarget);
+    expect(q('[data-usage-export-handoff-mismatch]')).toBeNull();
+
+    document.body.innerHTML = '';
+    await render(handoff({
+      phase: 'awaiting-native',
+      legacy_receipt: {
+        completed_at: Date.now() - 60_000, cutoff_at: 1_800_000_000_000, ingested: 412,
+        coverage_complete: true, cutoff_persisted: true, collector_version: '0.15.13',
+        collector_identity: { apiUrl: 'https://other.example.test', keyFingerprint: 'abcdef0123456789', ingest_endpoint: 'https://other.example.test/api/usage/ingest' },
+      },
+    }), migratedTarget);
+    expect(q('[data-usage-export-handoff-mismatch]')).not.toBeNull();
+  });
 });

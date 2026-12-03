@@ -360,11 +360,11 @@ describe('opening and abandoning the form', () => {
 
 const authPending = {
   flow_id: '33333333-3333-4333-8333-333333333333', destination_id: ID_A,
-  state: 'pending', user_code: 'ABCD-EFGH', verification_uri: 'https://vibecafe.ai/usage/device?user_code=ABCD-EFGH',
+  state: 'pending', user_code: 'ABCD-EFGH', verification_uri: 'https://vibefriends.com/usage/device?user_code=ABCD-EFGH',
   expires_at: Date.now() + 900_000, poll_after_ms: 1, error_category: null,
 } as const;
 
-describe('VibeCafe connection', () => {
+describe('Vibe Friends connection', () => {
   it('cleans its reserved blank tab on request failure and cancellation before the code arrives', async () => {
     browserHost = true;
     const tab = { opener: window, closed: false, document: document.implementation.createHTMLDocument(), location: { replace: vi.fn() }, close: vi.fn() };
@@ -398,7 +398,7 @@ describe('VibeCafe connection', () => {
     if (!autoUpload) await click(q('[data-usage-export-form-auto-upload]'));
     expect(q('[data-usage-export-vibe-login]')!.textContent).toBe(translate('en', autoUpload ? 'usage.export.vibeAuth.authorize' : 'usage.export.vibeAuth.login'));
     await click(q('[data-usage-export-vibe-login]'));
-    expect(usageExport.saveDraft.mock.calls[0]![0]).toMatchObject({ draft: { label: 'VibeCafe', schedule_minutes: 120, target: { kind: 'vibe', endpoint: 'https://vibecafe.ai/api/usage/ingest' } } });
+    expect(usageExport.saveDraft.mock.calls[0]![0]).toMatchObject({ draft: { label: 'Vibe Friends', schedule_minutes: 120, target: { kind: 'vibe', endpoint: 'https://vibefriends.com/api/usage/ingest' } } });
     expect(usageExport.saveDraft.mock.calls[0]![0].auto_upload).toBeUndefined();
     expect(usageExport.saveDraft.mock.calls[0]![0].secret).toBeUndefined();
     expect(usageExport.beginVibeAuth).toHaveBeenCalledWith(ID_A, { auto_upload: autoUpload });
@@ -430,7 +430,7 @@ describe('VibeCafe connection', () => {
   });
 
   it('recovers a storage failure directly with one-click retry, reads account fingerprint, and keeps identity on disconnect', async () => {
-    expect(translate('zh', 'usage.export.vibeAuth.hint')).toBe('在 vibecafe.ai 确认验证码，登录凭据保存在当前连接的 Kiki 服务上。');
+    expect(translate('zh', 'usage.export.vibeAuth.hint')).toBe('在 vibefriends.com 确认验证码，登录凭据保存在当前连接的 Kiki 服务上。');
     expect(translate('zh', 'usage.export.vibeAuth.error.storage')).toBe('无法保存凭据，请重新登录重试。');
     expect(translate('zh', 'usage.export.vibeAuth.disconnect')).toBe('停用同步');
     expect(translate('en', 'usage.export.vibeAuth.disconnect')).toBe('Disable sync');
@@ -440,7 +440,7 @@ describe('VibeCafe connection', () => {
     await click(q('[data-usage-export-vibe-login]'));
 
     const card = q('[data-usage-export-vibe-connect="error"]')!;
-    expect(card.textContent).toContain('Confirm the code on vibecafe.ai; the sign-in credential is saved on the Kiki server you are connected to.');
+    expect(card.textContent).toContain('Confirm the code on vibefriends.com; the sign-in credential is saved on the Kiki server you are connected to.');
     expect(card.textContent).toContain('Could not save the credential. Try signing in again.');
     expect(card.textContent).not.toContain('vibe-auth-storage-failed');
     expect(q<HTMLButtonElement>('[data-usage-export-vibe-login]')!.disabled).toBe(false);
@@ -580,7 +580,7 @@ describe('automatic upload on explicit save', () => {
     await click(q('[data-axis="export-kind"] [data-axis-value="vibe"]'));
     expect(q('[data-usage-export-form-endpoint]')).toBeNull();
     await click(q('[data-usage-export-vibe-login]'));
-    expect(usageExport.saveDraft.mock.calls[0]![0].draft.target).toEqual({ kind: 'vibe', endpoint: 'https://vibecafe.ai/api/usage/ingest', private_grant: undefined });
+    expect(usageExport.saveDraft.mock.calls[0]![0].draft.target).toEqual({ kind: 'vibe', endpoint: 'https://vibefriends.com/api/usage/ingest', private_grant: undefined });
     expect(usageExport.saveDraft.mock.calls[0]![0].secret).toBeUndefined();
   });
 
@@ -837,7 +837,7 @@ describe('the empty state', () => {
     usageExport.status.mockResolvedValue(status());
     await render();
     const empty = q('[data-usage-export-empty]')!;
-    expect(empty.textContent).toContain('vibecafe.ai');
+    expect(empty.textContent).toContain('vibefriends.com');
     expect(empty.textContent).toContain('webhook');
     expect(empty.textContent).toContain('script');
     expect(q('[data-usage-export-empty-add]')).not.toBeNull();

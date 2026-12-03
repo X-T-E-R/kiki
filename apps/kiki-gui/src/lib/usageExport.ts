@@ -12,13 +12,15 @@
  */
 
 import type { Klient } from '@kiki/klient';
-import type {
-  UsageExportDestination,
-  UsageExportHandoff,
-  UsageExportItem,
-  UsageExportPreview,
-  UsageExportQueue,
-  UsageExportTarget,
+import {
+  isOfficialVibeIngestEndpoint,
+  sameVibeIngestEndpoint,
+  type UsageExportDestination,
+  type UsageExportHandoff,
+  type UsageExportItem,
+  type UsageExportPreview,
+  type UsageExportQueue,
+  type UsageExportTarget,
 } from '@kiki/protocol';
 import type { I18nKey } from '@kiki/session-core/i18n';
 
@@ -253,6 +255,12 @@ export function handoffViewOf(
   if (handoff === null) return null;
   const receipt = handoff.legacy_receipt;
   const endpoint = receipt === null ? null : receipt.collector_identity.ingest_endpoint;
+  const targetEndpoint = destination.target.kind === 'script' ? '' : destination.target.endpoint;
+  const endpointMatches = endpoint === null
+    ? true
+    : destination.target.kind === 'vibe' && destination.target.private_grant === undefined && isOfficialVibeIngestEndpoint(targetEndpoint)
+      ? sameVibeIngestEndpoint(endpoint, targetEndpoint)
+      : endpoint === targetEndpoint;
   return {
     phase: handoff.phase,
     cutoffAt: handoff.cutoff_at,
@@ -262,6 +270,6 @@ export function handoffViewOf(
       ? null
       : { completedAt: receipt.completed_at, buckets: receipt.ingested, endpoint },
     nativeReceipt: handoff.native_receipt === null ? null : { buckets: handoff.native_receipt.items.length },
-    mismatch: endpoint !== null && endpoint !== (destination.target.kind === 'script' ? '' : destination.target.endpoint),
+    mismatch: !endpointMatches,
   };
 }

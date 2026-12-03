@@ -30,16 +30,20 @@ async function run(args: string[]) {
 }
 
 describe('usage-export connect-vibe', () => {
-  it('imports only the specified config in memory, consents once and prints no key', async () => {
+  it('imports only the specified config in memory, canonicalizes legacy vibecafe.ai to vibefriends.com, consents once and prints no key', async () => {
     const file = await config({ apiUrl: 'https://vibecafe.ai', apiKey: KEY, unrelated: 'not exported' });
     await run(['connect-vibe', '--config', file, '--agree']);
     expect(mocks.saveDraft).toHaveBeenCalledOnce();
     const input = mocks.saveDraft.mock.calls[0]![0];
-    expect(input).toMatchObject({ auto_upload: true, draft: { label: 'VibeCafe', target: { kind: 'vibe', endpoint: 'https://vibecafe.ai/api/usage/ingest' }, schedule_minutes: 120, scope: { end_at: null, include_ephemeral: false, excluded_workspace_ids: [] } }, secret: { value: KEY, storage: 'auto' } });
+    expect(input).toMatchObject({ auto_upload: true, draft: { label: 'Vibe Friends', target: { kind: 'vibe', endpoint: 'https://vibefriends.com/api/usage/ingest' }, schedule_minutes: 120, scope: { end_at: null, include_ephemeral: false, excluded_workspace_ids: [] } }, secret: { value: KEY, storage: 'auto' } });
     expect(input.draft.scope.start_at % 1_800_000).toBe(0);
     expect(output).not.toContain(KEY); expect(output).not.toContain('secret');
     expect(JSON.parse(output)).toMatchObject({ id: ID, enabled: true, schedule_minutes: 120 });
     expect(mocks.syncNow).not.toHaveBeenCalled(); expect(mocks.close).toHaveBeenCalledOnce();
+
+    const wwwFile = await config({ apiUrl: 'https://www.vibecafe.ai', apiKey: KEY });
+    await run(['connect-vibe', '--config', wwwFile, '--agree']);
+    expect(mocks.saveDraft.mock.calls[1]![0].draft.target.endpoint).toBe('https://vibefriends.com/api/usage/ingest');
   });
 
   it('preserves an existing destination scope and allows an explicit UTC start', async () => {
@@ -55,24 +59,29 @@ describe('usage-export connect-vibe', () => {
   it.each([
     { apiUrl: 'http://receiver.example.test', apiKey: KEY },
     { apiUrl: `https://${KEY}@receiver.example.test`, apiKey: KEY },
+    { apiUrl: 'https://@vibecafe.ai', apiKey: KEY },
+    { apiUrl: 'https://vibecafe.ai?', apiKey: KEY },
+    { apiUrl: 'https://vibecafe.ai#', apiKey: KEY },
+    { apiUrl: 'https://vibecafe.ai//', apiKey: KEY },
+    { apiUrl: 'https://vibecafe.ai\t', apiKey: KEY },
     { apiUrl: 'https://receiver.example.test/private', apiKey: KEY },
     { apiUrl: 'https://receiver.example.test', apiKey: `${KEY}\ninvalid` },
   ])('rejects invalid configuration without printing it', async (value) => {
     const file = await config(value);
-    let error: unknown; try { await run(['connect-vibe', '--config', file, '--agree']); } catch (failure) { error = failure; }
-    expect(error).toBeInstanceOf(Error); expect(String(error)).not.toContain(KEY); expect(output).not.toContain(KEY);
+    let caught: unknown; try { await run(['connect-vibe', '--config', file, '--agree']); } catch (error) { caught = error; }
+    expect(caught).toBeInstanceOf(Error); expect(String(caught)).not.toContain(KEY); expect(output).not.toContain(KEY);
     expect(mocks.saveDraft).not.toHaveBeenCalled(); expect(mocks.ensureServer).not.toHaveBeenCalled();
   });
 
   it('requires explicit agreement and a half-hour UTC boundary before reading or saving a destination', async () => {
     await expect(run(['connect-vibe', '--config', 'missing-fixture.json'])).rejects.toThrow('--agree');
-    const file = await config({ apiUrl: 'https://vibecafe.ai', apiKey: KEY });
+    const file = await config({ apiUrl: 'https://vibefriends.com', apiKey: KEY });
     await expect(run(['connect-vibe', '--config', file, '--agree', '--start-at', '2026-01-01T00:01:00Z'])).rejects.toThrow('UTC half-hour');
     expect(mocks.ensureServer).not.toHaveBeenCalled(); expect(mocks.saveDraft).not.toHaveBeenCalled();
   });
 
   it('retains save --input draft-only behavior', async () => {
-    const input = { draft: { label: 'Manual', target: { kind: 'vibe', endpoint: 'https://vibecafe.ai/api/usage/ingest' }, scope: { start_at: 0, end_at: null, include_ephemeral: false, excluded_workspace_ids: [] }, schedule_minutes: 0 } };
+    const input = { draft: { label: 'Manual', target: { kind: 'vibe', endpoint: 'https://vibefriends.com/api/usage/ingest' }, scope: { start_at: 0, end_at: null, include_ephemeral: false, excluded_workspace_ids: [] }, schedule_minutes: 0 } };
     const file = await config(input); await run(['save', '--input', file]);
     expect(mocks.saveDraft).toHaveBeenCalledWith(input); expect(JSON.parse(output).enabled).toBe(false);
   });

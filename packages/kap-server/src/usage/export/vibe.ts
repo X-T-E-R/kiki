@@ -24,7 +24,7 @@ export const vibeUsageBucketSchema = vibeBucketSchema('kiki');
 const vibeLegacyUsageBucketSchema = vibeBucketSchema('kimi-code');
 export const vibeUsagePayloadSchema = z.object({ buckets: z.array(vibeUsageBucketSchema).max(1) }).strict();
 const vibeReceiptSchema = z.object({
-  ingested: count, sessions: z.literal(0).optional(),
+  ingested: count, sessions: z.literal(0).optional(), activity: z.literal(0).optional(),
   dropped: z.object({ buckets: count, unknownSources: z.array(z.string()).optional(), unknownModels: count.optional(), implausible: count.optional() }).strict().optional(),
   protected: z.object({ buckets: count }).strict().optional(),
 }).strict();
@@ -94,7 +94,7 @@ async function postVibe(payload: z.infer<typeof vibeUsagePayloadSchema>, context
     const response = await context.post({ body, contentType: 'application/json', contentEncoding: 'gzip' });
     if (response.status === 401 || response.status === 403) return { outcome: 'needs-auth', errorCategory: 'http_auth' };
     if (response.status === 413) return { outcome: 'too-large', errorCategory: 'http_too_large' };
-    if (response.status === 429 || response.status >= 500) return { outcome: 'retry', retryAfterMs: response.retryAfterMs, errorCategory: response.status === 429 ? 'http_rate_limited' : 'network' };
+    if (response.status === 408 || response.status === 429 || response.status >= 500) return { outcome: 'retry', retryAfterMs: response.retryAfterMs, errorCategory: response.status === 429 ? 'http_rate_limited' : 'network' };
     if (response.status < 200 || response.status >= 300) return { outcome: 'invalid', errorCategory: 'invalid_protocol' };
     return parseVibeUsageReceipt(response.body, payload.buckets.length);
   } catch { return { outcome: 'retry', errorCategory: 'network' }; }

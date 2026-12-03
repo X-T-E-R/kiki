@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { createKlient } from '@kiki/klient/http';
-import { usageExportSaveSchema, usageExportScopeSchema } from '@kiki/protocol';
+import { canonicalVibeIngestEndpoint, usageExportSaveSchema, usageExportScopeSchema } from '@kiki/protocol';
 import { z } from 'zod';
 import type { Command } from 'commander';
 import { ensureServer } from './serve';
@@ -29,11 +29,17 @@ export function registerUsageExportCommand(program: Command): void {
       if (!options.agree) throw new Error('--agree is required.');
       let value: unknown;
       try { value = await inputJson(options.config); } catch { throw new Error('Could not read Vibe config JSON.'); }
-      const config = z.object({ apiUrl: z.string().url(), apiKey: z.string().regex(/^vbu_[A-Za-z0-9._~+/-]{1,1000}$/) }).safeParse(value);
+      const config = z.object({ apiUrl: z.string().min(1).max(2048), apiKey: z.string().regex(/^vbu_[A-Za-z0-9._~+/-]{1,1000}$/) }).safeParse(value);
       if (!config.success) throw new Error('Vibe config requires a valid apiUrl and apiKey.');
-      const origin = new URL(config.data.apiUrl);
-      if (origin.protocol !== 'https:' || origin.username || origin.password || origin.search || origin.hash || origin.pathname !== '/') throw new Error('Vibe apiUrl must be an HTTPS origin without credentials, path, query or fragment.');
-      const endpoint = new URL('/api/usage/ingest', origin).href;
+      const rawApiUrl = config.data.apiUrl;
+      if (/[\s\u0000-\u001F\u007F-\u009F\\]/.test(rawApiUrl) || rawApiUrl.includes('?') || rawApiUrl.includes('#') || rawApiUrl.includes('@')) throw new Error('Vibe apiUrl must be an HTTPS origin without credentials, path, query or fragment.');
+      let origin: URL;
+      try { origin = new URL(rawApiUrl); } catch { throw new Error('Vibe config requires a valid apiUrl and apiKey.'); }
+      const schemeEnd = rawApiUrl.indexOf('://');
+      const pathStart = schemeEnd === -1 ? -1 : rawApiUrl.indexOf('/', schemeEnd + 3);
+      const rawPath = pathStart === -1 ? '/' : rawApiUrl.slice(pathStart);
+      if (origin.protocol !== 'https:' || origin.username || origin.password || origin.search || origin.hash || origin.pathname !== '/' || rawPath !== '/') throw new Error('Vibe apiUrl must be an HTTPS origin without credentials, path, query or fragment.');
+      const endpoint = canonicalVibeIngestEndpoint(new URL('/api/usage/ingest', origin).href);
       const start = options.startAt === undefined ? undefined : z.iso.datetime().safeParse(options.startAt);
       if (start !== undefined && (!start.success || Date.parse(start.data) % 1_800_000 !== 0)) throw new Error('--start-at must be an absolute UTC half-hour boundary.');
       if (options.id !== undefined && !z.uuid().safeParse(options.id).success) throw new Error('--id must be a destination UUID.');
@@ -43,7 +49,7 @@ export function registerUsageExportCommand(program: Command): void {
         if (previous !== undefined && previous.target.kind !== 'vibe') throw new Error('--id must name a Vibe destination.');
         const destination = await s.saveDraft({
           draft: {
-            id: options.id, label: previous?.label ?? 'VibeCafe', target: { kind: 'vibe', endpoint }, schedule_minutes: 120,
+            id: options.id, label: previous?.label ?? 'Vibe Friends', target: { kind: 'vibe', endpoint }, schedule_minutes: 120,
             scope: { start_at: start?.success ? Date.parse(start.data) : previous?.scope.start_at ?? Math.floor(Date.now() / 1_800_000) * 1_800_000,
               end_at: previous?.scope.end_at ?? null, include_ephemeral: previous?.scope.include_ephemeral ?? false, excluded_workspace_ids: previous?.scope.excluded_workspace_ids ?? [] },
           },

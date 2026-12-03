@@ -2,7 +2,7 @@
  * Usage → External sync (/usage?panel=export).
  *
  * The third reading of the usage question: not "what did I spend" but "where
- * does it go". Three exits are supported — vibecafe.ai, the Kiki usage webhook,
+ * does it go". Three exits are supported — vibefriends.com, the Kiki usage webhook,
  * and a script the user writes — and every one of them is a destination the
  * server owns, so this screen projects `/api/usage-export` instead of keeping a
  * second copy of that state.

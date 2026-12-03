@@ -75,9 +75,9 @@ export function UsageExportVibeConnect({
     const timer = window.setTimeout(() => {
       void api.pollVibeAuth(flow.flow_id).then((next) => {
         if (generation.current === current && active.current?.state === 'pending') { setError(null); accept(next); }
-      }).catch((failure: unknown) => {
+      }).catch((error: unknown) => {
         if (generation.current !== current || active.current?.state !== 'pending') return;
-        setError(failure);
+        setError(error);
         setFlow((value) => value === null ? null : { ...value, poll_after_ms: 5000 });
       });
     }, Math.max(250, flow.poll_after_ms));
@@ -124,7 +124,7 @@ export function UsageExportVibeConnect({
     if (flow === null || api === undefined) return;
     setCancelling(true); setError(null);
     try { accept(await api.cancelVibeAuth(flow.flow_id)); }
-    catch (failure) { setError(failure); }
+    catch (error) { setError(error); }
     finally { setCancelling(false); }
   };
   const disconnect = async () => {
@@ -133,8 +133,8 @@ export function UsageExportVibeConnect({
     try {
       await onDisconnect();
       setFlow(null);
-    } catch (failure) {
-      setError(failure);
+    } catch (error) {
+      setError(error);
     } finally {
       setDisconnecting(false);
     }
@@ -146,8 +146,8 @@ export function UsageExportVibeConnect({
   return (
     <section data-usage-export-vibe-connect={flow?.state ?? (credentialStored ? 'connected' : 'idle')} className="space-y-3 rounded-xl border border-hairline bg-panel p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="text-[13px] font-normal text-ink">VibeCafe</p>
-        <span className="text-[11.5px] text-ink-faint">vibecafe.ai</span>
+        <p className="text-[13px] font-normal text-ink">Vibe Friends</p>
+        <span className="text-[11.5px] text-ink-faint">vibefriends.com</span>
       </div>
       <p className="text-[12px] leading-relaxed text-ink-soft">{t('usage.export.vibeAuth.hint')}</p>
       {authorizeUpload ? <p className="text-[12px] leading-relaxed text-ink-soft">{t('usage.export.vibeAuth.authorizeHint')}</p> : null}

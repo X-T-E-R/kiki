@@ -8,7 +8,7 @@
  *
  * Automatic upload is a saved choice. The final save explicitly authorizes
  * the supplied destination and scope; preview and protocol-test writes do not.
- * VibeCafe can carry that same choice through sign-in, enabling on success.
+ * Vibe Friends can carry that same choice through sign-in, enabling on success.
  * A credential is write-only and never read back into browser storage.
  */
 
@@ -16,7 +16,7 @@ import { useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 
 import type { I18nKey } from '@kiki/session-core/i18n';
-import { VIBE_CAFE_INGEST_ENDPOINT, type UsageExportDraft, type UsageExportPreview, type UsageExportSave, type UsageExportScope, type UsageExportTarget } from '@kiki/protocol';
+import { VIBE_FRIENDS_INGEST_ENDPOINT, isOfficialVibeIngestEndpoint, type UsageExportDraft, type UsageExportPreview, type UsageExportSave, type UsageExportScope, type UsageExportTarget } from '@kiki/protocol';
 import { UsageExportVibeConnect } from './UsageExportVibeConnect';
 
 import { useI18n } from '../../../i18n';
@@ -102,7 +102,7 @@ interface FormState {
 function initialForm(nowMs: number, entry: UsageExportEntry | undefined): FormState {
   const start = entry === undefined ? floorToHalfHour(nowMs) : entry.destination.scope.start_at;
   const base: FormState = {
-    id: entry?.destination.id, label: '', kind: 'vibe', endpoint: VIBE_CAFE_INGEST_ENDPOINT, authentication: 'bearer', gzip: true,
+    id: entry?.destination.id, label: '', kind: 'vibe', endpoint: VIBE_FRIENDS_INGEST_ENDPOINT, authentication: 'bearer', gzip: true,
     secret: '', storage: 'keyring', fileAck: false, command: '', timeoutSeconds: '10', outputLimitKb: '64',
     privateOpen: false, privateHost: '', privateIp: '', privatePort: '', privateProtocol: 'https:',
     scheduleMinutes: DEFAULT_EXPORT_SCHEDULE, autoUpload: entry?.destination.enabled ?? true,
@@ -179,8 +179,8 @@ function formSignature(built: Built): string {
  * body, so the failure is attached to the control the person has to fix.
  */
 function build(state: FormState, halfHour: number): Built | { readonly invalid: I18nKey } {
-  const officialVibe = state.kind === 'vibe' && state.endpoint === VIBE_CAFE_INGEST_ENDPOINT && !state.privateOpen;
-  const label = state.label.trim() || (officialVibe ? 'VibeCafe' : '');
+  const officialVibe = state.kind === 'vibe' && isOfficialVibeIngestEndpoint(state.endpoint) && !state.privateOpen;
+  const label = state.label.trim() || (officialVibe ? 'Vibe Friends' : '');
   if (label === '') return { invalid: 'usage.export.form.invalidName' };
   const scheduled = (EXPORT_SCHEDULES as readonly number[]).includes(state.scheduleMinutes) ? state.scheduleMinutes : DEFAULT_EXPORT_SCHEDULE;
   if (fromLocalInput(state.historyInput) === undefined) return { invalid: 'usage.export.form.historyInvalid' };
@@ -284,7 +284,7 @@ export function UsageExportForm({ entry, onClose, onSaved, onUpdated }: {
   const stale = preview !== null && preview.signature !== signature;
   const busyNow = busy !== null;
   const seamMissing = api === undefined;
-  const officialVibe = state.kind === 'vibe' && state.endpoint === VIBE_CAFE_INGEST_ENDPOINT && !state.privateOpen;
+  const officialVibe = state.kind === 'vibe' && isOfficialVibeIngestEndpoint(state.endpoint) && !state.privateOpen;
   const needsVibeConnection = officialVibe && !credentialStored;
   const consentRequired = entry === undefined || entry.destination.consent_fingerprint === null
     || formDirty(
@@ -344,8 +344,8 @@ export function UsageExportForm({ entry, onClose, onSaved, onUpdated }: {
           setError(null);
           if (matched.enabled && state.autoUpload) onSaved();
         }
-      } catch (failure) {
-        setError(failure);
+      } catch (error) {
+        setError(error);
       }
     }
     onUpdated();
@@ -369,7 +369,7 @@ export function UsageExportForm({ entry, onClose, onSaved, onUpdated }: {
       if (id === undefined) return;
       setFeedback({ tone: 'success', text: t('usage.export.form.saved') });
       onSaved();
-    } catch (failure) { setError(failure); } finally { setBusy(null); }
+    } catch (error) { setError(error); } finally { setBusy(null); }
   };
 
   const onTest = async () => {
@@ -382,7 +382,7 @@ export function UsageExportForm({ entry, onClose, onSaved, onUpdated }: {
       setCategory(result.error_category);
       if (result.outcome === 'delivered') setFeedback({ tone: 'success', text: t('usage.export.form.testDelivered') });
       else setFeedback({ tone: 'error', text: t(OUTCOME_KEYS[result.outcome] ?? 'usage.export.form.testRetry') });
-    } catch (failure) { setError(failure); } finally { setBusy(null); }
+    } catch (error) { setError(error); } finally { setBusy(null); }
   };
 
   const onPreview = async () => {
@@ -393,7 +393,7 @@ export function UsageExportForm({ entry, onClose, onSaved, onUpdated }: {
       if (id === undefined) return;
       const value = await api.preview(id);
       setPreview({ signature, value });
-    } catch (failure) { setError(failure); } finally { setBusy(null); }
+    } catch (error) { setError(error); } finally { setBusy(null); }
   };
 
   const onEnable = async () => {
@@ -414,7 +414,7 @@ export function UsageExportForm({ entry, onClose, onSaved, onUpdated }: {
       }
       await api.enable(id, { preview_fingerprint: saved.preview_fingerprint, acknowledge: true });
       onSaved();
-    } catch (failure) { setError(failure); } finally { setBusy(null); }
+    } catch (error) { setError(error); } finally { setBusy(null); }
   };
 
   const title = entry === undefined ? t(ADD) : t('usage.export.form.editTitle', { name: entry.destination.label });
@@ -459,7 +459,7 @@ export function UsageExportForm({ entry, onClose, onSaved, onUpdated }: {
               dataAxis="export-kind"
               options={EXPORT_KINDS}
               value={state.kind}
-              onChange={(kind) => { patch({ kind, endpoint: kind === 'vibe' ? VIBE_CAFE_INGEST_ENDPOINT : state.endpoint, privateOpen: kind === 'vibe' ? false : state.privateOpen }); }}
+              onChange={(kind) => { patch({ kind, endpoint: kind === 'vibe' ? VIBE_FRIENDS_INGEST_ENDPOINT : state.endpoint, privateOpen: kind === 'vibe' ? false : state.privateOpen }); }}
               labelFor={(kind) => t(kindShortKey(kind))}
             />
             <p data-usage-export-form-kind-hint className={`${HINT} max-w-[76ch]`}>

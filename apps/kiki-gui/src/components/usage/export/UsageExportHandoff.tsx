@@ -100,8 +100,8 @@ export function HandoffSection({ api, destination, view, handoff, onHandoff, onS
       onHandoff(next);
       if (next !== null && (next.phase === 'armed' || next.phase === 'awaiting-native' || next.phase === 'rollback-prepared')) onSettled();
       return next;
-    } catch (failure) {
-      setError(failure);
+    } catch (error) {
+      setError(error);
       return null;
     } finally {
       setBusy(false);
@@ -128,7 +128,7 @@ export function HandoffSection({ api, destination, view, handoff, onHandoff, onS
       const payload = await api.preview(destination.id);
       setStep('arm');
       return api.armHandoff(destination.id, { collector_file: file, preview_fingerprint: payload.preview_fingerprint, acknowledge: true })
-        .catch(async (failure: unknown) => { onHandoff(planned); throw failure; });
+        .catch(async (error: unknown) => { onHandoff(planned); throw error; });
     });
   };
 
@@ -145,7 +145,7 @@ export function HandoffSection({ api, destination, view, handoff, onHandoff, onS
     void run('rollback', () => api.rollbackHandoff(destination.id, ceilToHalfHour(next), true));
   };
 
-  // A handoff starts from a fresh vibecafe destination: the collector and Kiki
+  // A handoff starts from a fresh Vibe Friends destination: the collector and Kiki
   // must not already both be reporting. Those are wire facts, so the screen says
   // which one blocks instead of offering a button that cannot work.
   const fresh = destination.target.kind === 'vibe' && destination.last_success_at === null;

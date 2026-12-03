@@ -225,6 +225,19 @@ export class UsageExportStore {
       for (const [key, value] of Object.entries(metadata)) this.setMeta(key, value);
     });
   }
+  migrateDestinations(transform: (destination: UsageExportDestination) => { destination: UsageExportDestination; metadata?: Readonly<Record<string, string>> } | undefined): void {
+    if (this.closed || !this.writer) return;
+    this.transaction(() => {
+      for (const current of this.list()) {
+        const migrated = transform(current);
+        if (migrated === undefined) continue;
+        this.save(migrated.destination);
+        if (migrated.metadata !== undefined) {
+          for (const [key, value] of Object.entries(migrated.metadata)) this.setMeta(key, value);
+        }
+      }
+    });
+  }
   update(id: string, change: Partial<UsageExportDestination>): UsageExportDestination { const next = { ...this.get(id), ...change }; this.save(next); return next; }
   updateWithMetadata(id: string, change: Partial<UsageExportDestination>, metadata: Readonly<Record<string, string>>, refresh = false): UsageExportDestination {
     return this.transaction(() => {
@@ -259,7 +272,7 @@ export class UsageExportStore {
   }
   discardStage(run: string): void { this.assertWriter(); this.stmt('DELETE FROM staging WHERE run=?').run(run); }
   retireSession(workspaceId: string, sessionId: string): void {
-    if (/[\u0000-\u001f]/u.test(workspaceId) || /[\u0000-\u001f]/u.test(sessionId)) {
+    if (/[\u0000-\u001F]/u.test(workspaceId) || /[\u0000-\u001F]/u.test(sessionId)) {
       throw new Error('invalid-session-identifier');
     }
     const key = `${workspaceId}\0${sessionId}`;
@@ -395,17 +408,17 @@ export class UsageExportStore {
     let processed = 0;
     for (const [key, group] of groups) {
       const bucket = publicBucket([group.contribution], identityKey);
-      bucket.cost.pricing_version = digest([...group.pricingVersions].sort());
+      bucket.cost.pricing_version = digest([...group.pricingVersions].toSorted());
       buckets.set(key, bucket);
       hashes.set(key, digest({ operation: 'replace', bucket }));
-      originsJson.set(key, JSON.stringify([...(origins.get(key) ?? [])].sort()));
+      originsJson.set(key, JSON.stringify([...(origins.get(key) ?? [])].toSorted()));
       processed += 1;
       if (processed % 64 === 0) await yieldToEventLoop();
     }
     return { buckets, hashes, originsJson };
   }
   private finishProjection(groups: Map<string, ProjectionAccumulator>, identityKey: string): ProjectionPlan['buckets'] {
-    return new Map([...groups].map(([key, group]) => { const bucket = publicBucket([group.contribution], identityKey); bucket.cost.pricing_version = digest([...group.pricingVersions].sort()); return [key, bucket]; }));
+    return new Map([...groups].map(([key, group]) => { const bucket = publicBucket([group.contribution], identityKey); bucket.cost.pricing_version = digest([...group.pricingVersions].toSorted()); return [key, bucket]; }));
   }
   private projected(id: string): Map<string, ReturnType<typeof publicBucket>> {
     const { destination, identityKey } = this.privateDestination(id); const groups = new Map<string, ProjectionAccumulator>(); this.projectedOrigins.clear();
@@ -489,7 +502,7 @@ export class UsageExportStore {
       return row === undefined ? undefined : { revision: Number(row['revision']), hash: String(row['hash']), origins: String(row['origins'] ?? '[]') };
     })();
     const origins = precomputedOrigins ?? (this.projectedOrigins.has(bucketId)
-      ? JSON.stringify([...this.projectedOrigins.get(bucketId) ?? []].sort())
+      ? JSON.stringify([...this.projectedOrigins.get(bucketId) ?? []].toSorted())
       : previous?.origins ?? '[]');
     const payloadHash = precomputedHash ?? digest({ operation, bucket });
     if (previous?.hash === payloadHash) {

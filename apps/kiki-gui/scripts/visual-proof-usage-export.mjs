@@ -161,7 +161,7 @@ export function createUsageExportWalker({ page, shot, resizeViewport, control, v
     await page.waitForTimeout(500);
     const preview = await page.locator('[data-usage-export-preview-block]').innerText();
     expect(preview.includes('UTC'), `preview does not print the exact history start: ${preview.slice(0, 200)}`);
-    expect(preview.includes('vibecafe.ai is told the source is Kimi Code'), 'vibecafe caveat is missing from the vibe preview');
+    expect(preview.includes('vibefriends.com receives kiki as the source'), 'vibe caveat is missing from the vibe preview');
     const sample = await page.locator('[data-usage-export-preview-sample]').innerText();
     expect(sample.includes('schema_version'), `field sample is not the wire shape: ${sample.slice(0, 120)}`);
     // The hash is folded; what it means for the consent is not.

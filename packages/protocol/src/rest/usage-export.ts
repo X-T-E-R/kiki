@@ -49,9 +49,11 @@ export const usageExportScopeSchema = /* @__PURE__ */ z.object({
 export const usageExportPrivateGrantSchema = /* @__PURE__ */ z.object({
   host: z.string().min(1).max(255), ip: z.string().min(1).max(64), port: z.number().int().min(1).max(65535), protocol: z.enum(['http:', 'https:']),
 }).strict();
+const DISALLOWED_VIBE_URL_CHARS = /[\s\u0000-\u001F\u007F-\u009F\\]/;
+const rawEndpointUrl = /* @__PURE__ */ z.string().min(1).max(2048).refine((value) => !DISALLOWED_VIBE_URL_CHARS.test(value), 'URL must not contain whitespace, control characters, or backslashes').pipe(z.string().url().max(2048));
 export const usageExportTargetSchema = /* @__PURE__ */ z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('webhook'), endpoint: z.string().url().max(2048), private_grant: usageExportPrivateGrantSchema.optional(), gzip: z.boolean(), authentication: z.enum(['none', 'bearer', 'hmac']) }).strict(),
-  z.object({ kind: z.literal('vibe'), endpoint: z.string().url().max(2048), private_grant: usageExportPrivateGrantSchema.optional() }).strict(),
+  z.object({ kind: z.literal('webhook'), endpoint: rawEndpointUrl, private_grant: usageExportPrivateGrantSchema.optional(), gzip: z.boolean(), authentication: z.enum(['none', 'bearer', 'hmac']) }).strict(),
+  z.object({ kind: z.literal('vibe'), endpoint: rawEndpointUrl, private_grant: usageExportPrivateGrantSchema.optional() }).strict(),
   z.object({ kind: z.literal('script'), command: z.string().min(1).max(8192), timeout_ms: count.min(100).max(60000), output_limit_bytes: count.min(1024).max(1048576) }).strict(),
 ]);
 export const usageExportDraftSchema = /* @__PURE__ */ z.object({
@@ -62,8 +64,60 @@ export const usageExportDraftSchema = /* @__PURE__ */ z.object({
 export const usageExportSecretInputSchema = /* @__PURE__ */ z.object({
   value: z.string().min(1).max(8192), storage: z.enum(['auto', 'keyring', 'private-file']), acknowledge_file_storage: z.boolean().optional(),
 }).strict();
-export const VIBE_CAFE_ORIGIN = 'https://vibecafe.ai';
-export const VIBE_CAFE_INGEST_ENDPOINT = `${VIBE_CAFE_ORIGIN}/api/usage/ingest`;
+export const VIBE_FRIENDS_ORIGIN = 'https://vibefriends.com';
+export const VIBE_FRIENDS_INGEST_ENDPOINT = `${VIBE_FRIENDS_ORIGIN}/api/usage/ingest`;
+export const VIBE_LEGACY_ORIGINS = ['https://vibecafe.ai', 'https://www.vibecafe.ai'] as const;
+export const VIBE_CAFE_ORIGIN = VIBE_FRIENDS_ORIGIN;
+export const VIBE_CAFE_INGEST_ENDPOINT = VIBE_FRIENDS_INGEST_ENDPOINT;
+
+const VIBE_LEGACY_ORIGIN_SET: ReadonlySet<string> = new Set(VIBE_LEGACY_ORIGINS);
+const VIBE_INGEST_PATH = '/api/usage/ingest';
+
+function parseBareHttpsVibeUrl(input: string, expectedPath: '/' | '/api/usage/ingest'): URL | undefined {
+  if (input === '' || DISALLOWED_VIBE_URL_CHARS.test(input) || input.includes('?') || input.includes('#') || input.includes('@')) return undefined;
+  let url: URL;
+  try {
+    url = new URL(input);
+  } catch {
+    return undefined;
+  }
+  if (url.protocol !== 'https:' || url.username !== '' || url.password !== '' || url.search !== '' || url.hash !== '') {
+    return undefined;
+  }
+  const schemeEnd = input.indexOf('://');
+  if (schemeEnd === -1) return undefined;
+  const pathStart = input.indexOf('/', schemeEnd + 3);
+  const rawPath = pathStart === -1 ? '/' : input.slice(pathStart);
+  if (url.pathname !== expectedPath || rawPath !== expectedPath) return undefined;
+  return url;
+}
+
+export function isLegacyVibeOrigin(input: string): boolean {
+  const url = parseBareHttpsVibeUrl(input, '/');
+  return url !== undefined && VIBE_LEGACY_ORIGIN_SET.has(url.origin);
+}
+
+export function isOfficialVibeOrigin(input: string): boolean {
+  const url = parseBareHttpsVibeUrl(input, '/');
+  return url !== undefined && (url.origin === VIBE_FRIENDS_ORIGIN || VIBE_LEGACY_ORIGIN_SET.has(url.origin));
+}
+
+export function isOfficialVibeIngestEndpoint(input: string): boolean {
+  const url = parseBareHttpsVibeUrl(input, VIBE_INGEST_PATH);
+  return url !== undefined && (url.origin === VIBE_FRIENDS_ORIGIN || VIBE_LEGACY_ORIGIN_SET.has(url.origin));
+}
+
+export function canonicalVibeOrigin(input: string): string {
+  return isOfficialVibeOrigin(input) ? VIBE_FRIENDS_ORIGIN : input;
+}
+
+export function canonicalVibeIngestEndpoint(input: string): string {
+  return isOfficialVibeIngestEndpoint(input) ? VIBE_FRIENDS_INGEST_ENDPOINT : input;
+}
+
+export function sameVibeIngestEndpoint(a: string, b: string): boolean {
+  return canonicalVibeIngestEndpoint(a) === canonicalVibeIngestEndpoint(b);
+}
 export const usageExportVibeAuthInputSchema = /* @__PURE__ */ z.object({
   storage: z.enum(['auto', 'keyring', 'private-file']).default('auto'), acknowledge_file_storage: z.boolean().optional(), auto_upload: z.boolean().optional(),
 }).strict();
@@ -118,7 +172,7 @@ export type UsageExportConsent = z.infer<typeof usageExportConsentSchema>;
 
 const handoffBoundary = count.refine((n) => n % 1_800_000 === 0);
 export const collectorHandoffIdentitySchema = /* @__PURE__ */ z.object({
-  apiUrl: z.string().url().max(2048), keyFingerprint: z.string().regex(/^[a-f0-9]{16}$/), ingest_endpoint: z.string().url().max(2048),
+  apiUrl: rawEndpointUrl, keyFingerprint: z.string().regex(/^[a-f0-9]{16}$/), ingest_endpoint: rawEndpointUrl,
 }).strict().refine((value) => {
   const url = new URL(value.apiUrl);
   return ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash && new URL('/api/usage/ingest', url).href === value.ingest_endpoint;

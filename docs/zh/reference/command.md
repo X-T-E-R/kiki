@@ -322,7 +322,7 @@ Network 目标先用 `target --input <file>` 登记 `{label,endpoint,target}`，
 
 ### `kiki usage-export`
 
-将一个本地 Kiki home 的无正文用量导出到 vibe-usage/vibecafe、标准 Webhook 或已批准脚本。命令无需实验开关即可使用；未配置或已禁用的目的端不发送任何数据。管理操作要求该 home 的本地所有者凭证；远程连接 token 和危险鉴权绕过模式都不授予此权限。
+将一个本地 Kiki home 的无正文用量导出到 Vibe Friends（`vibe-usage` / `vibefriends.com`）、标准 Webhook 或已批准脚本。命令无需实验开关即可使用；未配置或已禁用的目的端不发送任何数据。管理操作要求该 home 的本地所有者凭证；远程连接 token 和危险鉴权绕过模式都不授予此权限。
 
 要复用已有 Vibe 配置，而不把密钥复制进参数或另一个文件，可运行：
 

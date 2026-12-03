@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { open, realpath } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { z } from 'zod';
-import { collectorHandoffIdentitySchema, legacyHandoffReceiptSchema, type UsageExportDestination, type UsageExportHandoff } from '@kiki/protocol';
+import { collectorHandoffIdentitySchema, isOfficialVibeIngestEndpoint, isOfficialVibeOrigin, legacyHandoffReceiptSchema, sameVibeIngestEndpoint, type UsageExportDestination, type UsageExportHandoff } from '@kiki/protocol';
 import { writePrivateFile } from '../../services/auth/privateFiles';
 
 const boundary = z.number().int().nonnegative().refine((n) => n % 1_800_000 === 0);
@@ -24,8 +24,20 @@ export async function readCollectorHandoff(file: string, sourceHome: string, des
   const entry = matches[0]!;
   const fingerprint = createHash('sha256').update(secret).digest('hex').slice(0, 16);
   const cutoff = state.previous_cutoff_at ?? state.cutoff_at;
-  if (entry.cutoff_at !== cutoff || entry.namespace !== state.namespace || (state.phase !== 'rollback-prepared' && entry.resume_ranges.length > 0) || entry.collector_identity.keyFingerprint !== fingerprint || entry.collector_identity.ingest_endpoint !== destination.target.endpoint || new URL('/api/usage/ingest', entry.collector_identity.apiUrl).href !== destination.target.endpoint) throw new Error('collector-identity-cutoff-unproven');
-  if (entry.last_receipt !== null && JSON.stringify(entry.last_receipt.collector_identity) !== JSON.stringify(entry.collector_identity)) throw new Error('collector-receipt-identity-unproven');
+  const officialVibe = destination.target.kind === 'vibe' && destination.target.private_grant === undefined && isOfficialVibeIngestEndpoint(destination.target.endpoint);
+  const collectorMatchesDestination = officialVibe
+    ? isOfficialVibeIngestEndpoint(entry.collector_identity.ingest_endpoint) && isOfficialVibeOrigin(entry.collector_identity.apiUrl)
+    : entry.collector_identity.ingest_endpoint === destination.target.endpoint && new URL('/api/usage/ingest', entry.collector_identity.apiUrl).href === destination.target.endpoint;
+  if (entry.cutoff_at !== cutoff || entry.namespace !== state.namespace || (state.phase !== 'rollback-prepared' && entry.resume_ranges.length > 0) || entry.collector_identity.keyFingerprint !== fingerprint || !collectorMatchesDestination) throw new Error('collector-identity-cutoff-unproven');
+  if (entry.last_receipt !== null) {
+    const receiptMatchesCollector = officialVibe
+      ? entry.last_receipt.collector_identity.keyFingerprint === entry.collector_identity.keyFingerprint
+        && isOfficialVibeOrigin(entry.last_receipt.collector_identity.apiUrl)
+        && isOfficialVibeOrigin(entry.collector_identity.apiUrl)
+        && sameVibeIngestEndpoint(entry.last_receipt.collector_identity.ingest_endpoint, entry.collector_identity.ingest_endpoint)
+      : JSON.stringify(entry.last_receipt.collector_identity) === JSON.stringify(entry.collector_identity);
+    if (!receiptMatchesCollector) throw new Error('collector-receipt-identity-unproven');
+  }
   return { document, entry };
 }
 export async function activateCollectorHandoff(file: string, proof: Awaited<ReturnType<typeof readCollectorHandoff>>, now: number): Promise<void> {
