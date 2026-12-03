@@ -219,7 +219,7 @@ export class ModelRequesterImpl implements ModelRequester {
       params?.usedContextTokensTrusted !== false &&
       historyUnchanged;
     const usedContextTokens = canClampToWindow ? params?.usedContextTokens : undefined;
-    const available = canClampToWindow ? maxContextTokens - (usedContextTokens ?? 0) : Infinity;
+    const available = maxContextTokens > 0 ? maxContextTokens - (usedContextTokens ?? 0) : Infinity;
     if (available <= 0) {
       throw new Error2(CONFIG_INVALID_ERROR_CODE, `Model "${this.model.id}" has no remaining context for output`);
     }
