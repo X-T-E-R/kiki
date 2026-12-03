@@ -23,6 +23,8 @@ export interface LoadedStreamdownRuntime {
   readonly defaultRemarkPlugins: StreamdownModule['defaultRemarkPlugins'];
   readonly defaultRehypePlugins: StreamdownModule['defaultRehypePlugins'];
   readonly parseMarkdownIntoBlocks: StreamdownModule['parseMarkdownIntoBlocks'];
+  readonly tableDataToCSV: StreamdownModule['tableDataToCSV'];
+  readonly tableDataToTSV: StreamdownModule['tableDataToTSV'];
   readonly lexMarkdownTokens: (markdown: string) => TokensList;
   readonly cjk: CjkModule['cjk'];
 }
@@ -65,6 +67,8 @@ export function ensureStreamdownRuntime(): Promise<LoadedStreamdownRuntime | nul
         defaultRemarkPlugins: sd.defaultRemarkPlugins,
         defaultRehypePlugins: sd.defaultRehypePlugins,
         parseMarkdownIntoBlocks: sd.parseMarkdownIntoBlocks,
+        tableDataToCSV: sd.tableDataToCSV,
+        tableDataToTSV: sd.tableDataToTSV,
         lexMarkdownTokens: (markdown: string) => markedMod.Lexer.lex(markdown, { gfm: true }),
         cjk: cjkMod.cjk,
       };

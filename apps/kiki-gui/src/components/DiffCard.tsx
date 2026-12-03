@@ -36,12 +36,12 @@ const MOBILE_INLINE_DIFF_CAP = 80;
 const MAX_INTRALINE_RUN = 8;
 const MAX_INTRALINE_CHARS = 600;
 
-interface IntralineSpan {
+export interface IntralineSpan {
   readonly text: string;
   readonly changed: boolean;
 }
 
-function buildHunkIntralineMap(hunk: DiffHunk): ReadonlyMap<number, readonly IntralineSpan[]> {
+export function buildHunkIntralineMap(hunk: DiffHunk): ReadonlyMap<number, readonly IntralineSpan[]> {
   const map = new Map<number, readonly IntralineSpan[]>();
   let index = 0;
   while (index < hunk.length) {
@@ -212,7 +212,7 @@ function VirtualDiffCard({
       const height = Math.round(entry?.borderBoxSize?.[0]?.blockSize ?? element.getBoundingClientRect().height);
       if (height > 0) return height;
       const index = instance.indexFromElement(element);
-      return instance.options.estimateSize(index >= 0 ? index : 0);
+      return instance.options.estimateSize(Math.max(index, 0));
     },
   });
   return (

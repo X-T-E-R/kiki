@@ -1,31 +1,35 @@
 /**
- * KikiCodeBlock — quiet code-block chrome for markdown fences: hover-revealed
- * language label + copy in the corner, and collapse for long blocks ("View more (N lines)").
- *
- * Chrome pattern adapted from aionui (https://github.com/AionUi/AionUi —
- * `packages/desktop/src/renderer/components/Markdown/CodeBlock.tsx`,
- * Apache-2.0): fixed preview height, footer toggle, copy feedback. The actual
- * highlighting is Streamdown's exported `CodeBlock` (shiki via the lazily
- * loaded `@streamdown/code` plugin), rendered inside our chrome with its own
- * header/actions suppressed (scoped CSS in index.css) so nothing is
- * duplicated. Only a fence longer than 40 lines collapses, to a 12-line
- * preview (aionui collapses at 3), so the usual block in a coding reply reads
- * in full without a click.
+ * KikiCodeBlock — quiet code-block chrome for markdown fences: optional
+ * metastring filename header, hover-revealed language label + word-wrap toggle
+ * + copy, tolerant unified diff rendering for `diff`/`patch` fences (reusing
+ * `DiffCard.tsx` intraline spans when settled), Mermaid delegation to
+ * `KikiMermaidBlock`, and collapse for long blocks ("View more (N lines)").
  */
 
-import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type ReactElement, type ReactNode } from 'react';
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentProps,
+  type CSSProperties,
+  type ReactElement,
+  type ReactNode,
+} from 'react';
 
 import { canonicalSelectionText } from '@kiki/session-core/composer';
 import { useI18n } from '../../i18n';
 import { copyTextToClipboard } from '../../lib/clipboard';
 import { afterPaint } from '../../lib/afterPaint';
 import { useMediaQuery, usePhoneMode } from '../../lib/layoutHooks';
-import { isDarkTheme, onThemeChange } from '../../lib/theme';
 import { pushToast } from '../../lib/toasts';
 import { Icon } from '../icons';
+import { parseFenceFilename, parseTolerantUnifiedDiff } from './diffBlock';
 import { registerCodeBlockBody, unwrapDomAnnotationMarks } from './domAnnotationMarks';
-import { useMermaidEngine } from './streamdown-plugins';
-import { toXmlSvg } from './mermaidSvg';
+import { KikiMermaidBlock } from './KikiMermaidBlock';
 import { useStreamdownRuntime } from './streamdown-runtime';
 
 /** A settled fence longer than this collapses behind "View more". */
@@ -34,6 +38,7 @@ const COLLAPSE_AFTER_LINES = 40;
 const PREVIEW_LINES = 12;
 const CODE_LINE_HEIGHT = 1.55;
 const BODY_PADDING_PX = 20;
+const WIDE_CODE_BREAKOUT_CHARS = 88;
 
 function codeText(node: ReactNode): string {
   if (Array.isArray(node)) return node.map(codeText).join('');
@@ -56,100 +61,84 @@ function hasAnnotation(node: ReactNode): boolean {
   return props['data-annotation-ref'] !== undefined || hasAnnotation(props.children);
 }
 
-function extractCode(children: ReactNode): { code: string; language: string } {
-  const element = children as ReactElement<{ className?: string }> | null;
+interface HastPreNodeLike {
+  readonly children?: ReadonlyArray<{
+    readonly properties?: { readonly metastring?: unknown };
+  }>;
+}
+
+function extractCode(
+  children: ReactNode,
+  preNode?: unknown,
+): { code: string; language: string; metastring: string | undefined } {
+  const element = children as ReactElement<{
+    className?: string;
+    metastring?: string;
+    'data-meta'?: string;
+    node?: { properties?: { metastring?: unknown } };
+  }> | null;
   const match = /language-([\w-]+)/.exec(element?.props?.className ?? '');
-  return { code: codeText(children).replace(/\n$/, ''), language: match?.[1] ?? 'text' };
+  const rawMeta =
+    element?.props?.metastring ??
+    element?.props?.['data-meta'] ??
+    element?.props?.node?.properties?.metastring ??
+    (preNode as HastPreNodeLike | undefined)?.children?.[0]?.properties?.metastring;
+  const metastring = typeof rawMeta === 'string' && rawMeta.trim() !== '' ? rawMeta : undefined;
+  return {
+    code: codeText(children).replace(/\n$/, ''),
+    language: (match?.[1] ?? 'text').toLowerCase(),
+    metastring,
+  };
 }
 
 /** Provided by streaming Markdown blocks while a top-level code fence is still open. */
 export const StreamingCodeIncompleteContext = createContext(false);
 
 type PreProps = ComponentProps<'pre'> & { isIncomplete?: boolean; node?: unknown };
-let nextDiagramId = 0;
-
-function KikiMermaidBlock({ children, isIncomplete }: PreProps) {
-  const streamingIncomplete = useContext(StreamingCodeIncompleteContext);
-  const effectiveIncomplete = isIncomplete ?? streamingIncomplete;
-  const { code } = extractCode(children);
-  const engine = useMermaidEngine();
-  const [isDark, setIsDark] = useState(isDarkTheme);
-  const [rendered, setRendered] = useState<{ source: string; theme: 'dark' | 'default'; url: string } | null>(null);
-  const activeUrlRef = useRef<string | undefined>(undefined);
-
-  useEffect(() => {
-    setIsDark(isDarkTheme());
-    return onThemeChange(() => {
-      setIsDark(isDarkTheme());
-    });
-  }, []);
-
-  useEffect(() => () => {
-    if (activeUrlRef.current !== undefined) {
-      URL.revokeObjectURL(activeUrlRef.current);
-      activeUrlRef.current = undefined;
-    }
-  }, []);
-
-  useEffect(() => {
-    if (engine === null || effectiveIncomplete || code === '') return;
-    let active = true;
-    const theme = isDark ? 'dark' : 'default';
-    const id = `kiki-mermaid-${theme}-${++nextDiagramId}`;
-    void engine.getMermaid({ theme }).render(id, code).then(({ svg }) => {
-      if (!active) return;
-      const nextUrl = URL.createObjectURL(new Blob([toXmlSvg(svg)], { type: 'image/svg+xml' }));
-      const previousUrl = activeUrlRef.current;
-      activeUrlRef.current = nextUrl;
-      if (previousUrl !== undefined) URL.revokeObjectURL(previousUrl);
-      setRendered({ source: code, theme, url: nextUrl });
-    }).catch(() => {
-      if (active) setRendered(null);
-    });
-    return () => {
-      active = false;
-    };
-  }, [code, engine, isDark, effectiveIncomplete]);
-
-  if (rendered?.source !== code || effectiveIncomplete) {
-    return <KikiCodeBlock isIncomplete={effectiveIncomplete}>{children}</KikiCodeBlock>;
-  }
-  return (
-    <div
-      data-base-ui-swipe-ignore="x"
-      data-mermaid-theme={rendered.theme}
-      className="kiki-md-mermaid my-3 overflow-x-auto rounded-[10px] border border-hairline bg-panel p-3"
-    >
-      <img src={rendered.url} alt={code} className="mx-auto h-auto max-w-full" />
-    </div>
-  );
-}
 
 export function KikiMarkdownPre(props: PreProps) {
-  const { language } = extractCode(props.children);
-  return language === 'mermaid' ? <KikiMermaidBlock {...props} /> : <KikiCodeBlock {...props} />;
+  const streamingIncomplete = useContext(StreamingCodeIncompleteContext);
+  const effectiveIncomplete = props.isIncomplete ?? streamingIncomplete;
+  const { code, language } = extractCode(props.children, props.node);
+  if (language === 'mermaid') {
+    return (
+      <KikiMermaidBlock
+        code={code}
+        effectiveIncomplete={effectiveIncomplete}
+        fallback={<KikiCodeBlock {...props} />}
+      />
+    );
+  }
+  return <KikiCodeBlock {...props} />;
 }
 
-export function KikiCodeBlock({ children, isIncomplete }: PreProps) {
+export function KikiCodeBlock({ children, isIncomplete, node }: PreProps) {
   const streamingIncomplete = useContext(StreamingCodeIncompleteContext);
   const effectiveIncomplete = isIncomplete ?? streamingIncomplete;
   const { t } = useI18n();
   const runtime = useStreamdownRuntime(true);
   const isPhone = usePhoneMode();
   const isNarrowViewport = useMediaQuery('(max-width: 767px)');
+  const isCompactWrap = useMediaQuery('(max-width: 480px)');
   const phoneMode = isPhone || isNarrowViewport;
-  // The open/closed decision is taken once, when the block first renders: a
-  // fence still streaming in is never clamped (the reader is watching it
-  // grow), and once it settles it stays open rather than snapping shut under
-  // the reader's eyes. Only a block that first renders settled (history, a
-  // reload, a row scrolled back into view) starts collapsed.
   const [expanded, setExpanded] = useState(effectiveIncomplete);
   const [copied, setCopied] = useState(false);
+  // `null` follows container default (auto-wrap below 30rem); explicit boolean locks user toggle.
+  const [wrapOverride, setWrapOverride] = useState<boolean | null>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const { code, language } = extractCode(children);
-  const lines = code === '' ? [] : code.split('\n');
+  const { code, language, metastring } = extractCode(children, node);
+  const filename = useMemo(() => parseFenceFilename(metastring), [metastring]);
+  const lines = useMemo(() => (code === '' ? [] : code.split('\n')), [code]);
   const totalLines = lines.length;
+  const maxLineChars = useMemo(() => {
+    let max = 0;
+    for (const line of lines) {
+      if (line.length > max) max = line.length;
+    }
+    return max;
+  }, [lines]);
+
   const canCollapse = !effectiveIncomplete && totalLines > COLLAPSE_AFTER_LINES;
   const collapsed = canCollapse && !expanded;
   const plainPhonePreview = collapsed && phoneMode;
@@ -157,9 +146,22 @@ export function KikiCodeBlock({ children, isIncomplete }: PreProps) {
   const omittedCanonicalChars = plainPhonePreview
     ? canonicalSelectionText(code.slice(previewCode.length)).length
     : 0;
-  const [highlight, setHighlight] = useState(false);
+
+  const isDiffFence = language === 'diff' || language === 'patch';
   const annotated = hasAnnotation(children);
-  const canHighlight = !plainPhonePreview && !annotated && language !== 'text' && language !== 'mermaid';
+  const renderDiffView = isDiffFence && !annotated && !plainPhonePreview;
+  const parsedDiff = useMemo(
+    () => (renderDiffView ? parseTolerantUnifiedDiff(code, !effectiveIncomplete) : null),
+    [code, effectiveIncomplete, renderDiffView],
+  );
+
+  const [highlight, setHighlight] = useState(false);
+  const canHighlight =
+    !plainPhonePreview &&
+    !annotated &&
+    !renderDiffView &&
+    language !== 'text' &&
+    language !== 'mermaid';
   const usesAsyncHighlight = !annotated && !plainPhonePreview && highlight && canHighlight;
 
   useEffect(() => {
@@ -213,39 +215,88 @@ export function KikiCodeBlock({ children, isIncomplete }: PreProps) {
           setCopied(false);
         }, 1500);
       })
-      // Both clipboard paths failed: say so, or the click looks dead.
       .catch(() => { pushToast({ tone: 'error', text: t('transcript.copyFailed') }); });
   };
+
+  const wrapped = wrapOverride ?? isCompactWrap;
+  const effectiveLineChars = maxLineChars + (renderDiffView ? 14 : 0);
+  const wantsBreakout = !wrapped && effectiveLineChars > WIDE_CODE_BREAKOUT_CHARS;
+  const breakoutStyle = wantsBreakout
+    ? ({
+        '--kiki-block-intrinsic-w': `${Math.min(1152, Math.ceil(effectiveLineChars * 7.8 + 64))}px`,
+      } as CSSProperties)
+    : undefined;
+
+  const actionControls = (
+    <>
+      {language !== 'text' ? (
+        <span className="pr-1 font-sans text-[12px] text-ink-faint">{language}</span>
+      ) : null}
+      <button
+        type="button"
+        data-code-wrap-toggle=""
+        aria-pressed={wrapped}
+        onClick={() => { setWrapOverride(!wrapped); }}
+        title={t('cb.toggleWrap')}
+        aria-label={t('cb.toggleWrap')}
+        className={`kiki-cb-wrap inline-flex min-h-7 items-center gap-1 rounded-md px-1.5 font-sans text-[12px] font-normal transition-colors ${
+          wrapped
+            ? 'bg-selected/70 text-selected-ink'
+            : 'text-ink-soft hover:bg-paper hover:text-ink'
+        }`}
+      >
+        <Icon name="wrapText" size={12} />
+      </button>
+      <button
+        type="button"
+        onClick={copy}
+        title={t('cb.copyTitle')}
+        aria-label={t('cb.copyTitle')}
+        className={`kiki-cb-copy inline-flex min-h-7 items-center gap-1 rounded-md px-2 font-sans text-[12px] font-normal transition-colors ${
+          copied ? 'text-success' : 'text-ink-soft hover:bg-paper hover:text-ink'
+        }`}
+      >
+        {copied ? <Icon name="check" size={12} /> : null}
+        {copied ? t('cb.copied') : t('cb.copy')}
+      </button>
+    </>
+  );
 
   return (
     <div
       data-collapsed={collapsed || undefined}
-      className="kiki-cb my-3 overflow-hidden rounded-[10px] border border-hairline bg-panel"
+      data-wrap={wrapOverride === null ? undefined : wrapOverride ? 'true' : 'false'}
+      data-has-header={filename !== undefined ? 'true' : undefined}
+      data-diff-fence={renderDiffView ? 'true' : undefined}
+      data-breakout={wantsBreakout ? 'true' : undefined}
+      style={breakoutStyle}
+      className="kiki-cb kiki-md-breakout my-3 overflow-hidden rounded-[10px] border bg-panel"
     >
-      {/* Corner tools on desktop hover/focus; in-flow header strip on touch/narrow viewports (markdown.css). */}
-      <div
-        data-copied={copied || undefined}
-        className="kiki-cb-tools select-none absolute top-1.5 right-1.5 z-[1] flex items-center gap-0.5 rounded-md bg-panel/90 pl-2"
-      >
-        {language !== 'text' ? (
-          <span className="pr-1 font-sans text-[12px] text-ink-faint">{language}</span>
-        ) : null}
-        <button
-          type="button"
-          onClick={copy}
-          title={t('cb.copyTitle')}
-          aria-label={t('cb.copyTitle')}
-          className={`kiki-cb-copy inline-flex min-h-7 items-center gap-1 rounded-md px-2 font-sans text-[12px] font-normal transition-colors ${
-            copied ? 'text-success' : 'text-ink-soft hover:bg-paper hover:text-ink'
-          }`}
+      {filename !== undefined ? (
+        <div
+          data-source-ignore="true"
+          data-code-filename={filename}
+          className="kiki-cb-header flex min-h-8 items-center justify-between gap-2 border-b px-3 py-1 select-none"
         >
-          {copied ? <Icon name="check" size={12} /> : null}
-          {copied ? t('cb.copied') : t('cb.copy')}
-        </button>
-      </div>
+          <span className="flex min-w-0 items-center gap-1.5 font-mono text-[12px] text-ink-soft">
+            <Icon name="file" size={12} className="shrink-0 text-ink-faint" />
+            <span className="truncate">{filename}</span>
+          </span>
+          <div className="flex shrink-0 items-center gap-0.5">{actionControls}</div>
+        </div>
+      ) : (
+        <div
+          data-source-ignore="true"
+          data-copied={copied || undefined}
+          className="kiki-cb-tools select-none absolute top-1.5 right-1.5 z-[1] flex items-center gap-0.5 rounded-md bg-panel/90 pl-2"
+        >
+          {actionControls}
+        </div>
+      )}
 
       <div
         ref={bodyRef}
+        dir={renderDiffView ? 'ltr' : undefined}
         data-base-ui-swipe-ignore="x"
         className="kiki-cb-body overflow-x-auto"
         style={{
@@ -257,6 +308,55 @@ export function KikiCodeBlock({ children, isIncomplete }: PreProps) {
       >
         {annotated ? (
           <div data-streamdown="code-block-body"><pre className="font-mono whitespace-pre">{children}</pre></div>
+        ) : renderDiffView && parsedDiff !== null ? (
+          <div data-streamdown="code-block-body" className="kiki-md-diff">
+            {parsedDiff.rows.map((row, index) => {
+              const marker =
+                row.kind === 'add' ? '+' : row.kind === 'del' ? '−' : row.kind === 'context' ? ' ' : '';
+              const rowKey = `${row.kind}:${row.oldLine ?? ''}:${row.newLine ?? ''}:${index}`;
+              return (
+                <div key={rowKey} data-diff-line={row.kind} className="kiki-md-diff-row">
+                  {parsedDiff.hasLineNumbers ? (
+                    <span className="kiki-md-diff-gutters" data-source-ignore="true">
+                      <span
+                        className="kiki-md-diff-ln"
+                        style={{ minWidth: `${Math.max(2, parsedDiff.oldGutterWidth)}ch` }}
+                      >
+                        {row.oldLine ?? ''}
+                      </span>
+                      <span
+                        className="kiki-md-diff-ln"
+                        style={{ minWidth: `${Math.max(2, parsedDiff.newGutterWidth)}ch` }}
+                      >
+                        {row.newLine ?? ''}
+                      </span>
+                    </span>
+                  ) : null}
+                  {row.kind === 'hunk' || row.kind === 'meta' ? (
+                    <span className="kiki-md-diff-code">{row.text === '' ? ' ' : row.text}</span>
+                  ) : (
+                    <>
+                      <span className="kiki-md-diff-sign" data-source-ignore="true">{marker}</span>
+                      <span className="kiki-md-diff-code">
+                        {row.spans !== undefined && row.spans.length > 0
+                          ? row.spans.map((span, spanIdx) => {
+                              const spanKey = `${span.changed ? 'c' : 'u'}:${spanIdx}:${span.text.length}`;
+                              return span.changed ? (
+                                <mark key={spanKey} className="kiki-md-diff-word">
+                                  {span.text}
+                                </mark>
+                              ) : (
+                                <span key={spanKey}>{span.text}</span>
+                              );
+                            })
+                          : row.text === '' ? ' ' : row.text}
+                      </span>
+                    </>
+                  )}
+                </div>
+              );
+            })}
+          </div>
         ) : plainPhonePreview || !highlight || !canHighlight ? (
           <div
             data-streamdown="code-block-body"
@@ -275,6 +375,7 @@ export function KikiCodeBlock({ children, isIncomplete }: PreProps) {
       {canCollapse ? (
         <button
           type="button"
+          data-source-ignore="true"
           onClick={() => {
             if (bodyRef.current !== null) unwrapDomAnnotationMarks(bodyRef.current);
             setExpanded((value) => !value);

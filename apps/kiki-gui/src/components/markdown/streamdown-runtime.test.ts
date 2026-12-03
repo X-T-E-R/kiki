@@ -20,6 +20,8 @@ describe('streamdown dynamic import retry', () => {
       defaultRemarkPlugins: {},
       defaultRehypePlugins: {},
       parseMarkdownIntoBlocks: (t: string) => [t],
+      tableDataToCSV: () => '',
+      tableDataToTSV: () => '',
     };
     vi.doMock('streamdown', () => {
       if (shouldFail) throw new Error('chunk load failed');

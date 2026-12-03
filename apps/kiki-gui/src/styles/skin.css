@@ -208,6 +208,15 @@
   -webkit-backdrop-filter: var(--kiki-surface-filter);
   backdrop-filter: var(--kiki-surface-filter);
 }
+/* Wallpaper-safe inline sticky Column 1 in wide tables: match dark/hover specificity
+ * so scrolling cells never bleed through translucent background skins. */
+:root:is([data-kiki-bg='window'], [data-kiki-bg='main']) .kiki-md .kiki-md-table-wrap[data-sticky-col1='true'] .kiki-md-table-el :is(th, td):first-child,
+:root[data-theme='dark']:is([data-kiki-bg='window'], [data-kiki-bg='main']) .kiki-md .kiki-md-table-wrap[data-sticky-col1='true'] .kiki-md-table-el tbody tr:hover td:first-child,
+:root:is([data-kiki-bg='window'], [data-kiki-bg='main']) .kiki-md .kiki-md-table-wrap[data-sticky-col1='true'] .kiki-md-table-el tbody tr:hover td:first-child {
+  background-color: var(--kiki-surface-paper);
+  -webkit-backdrop-filter: var(--kiki-surface-filter);
+  backdrop-filter: var(--kiki-surface-filter);
+}
 /* Composer and list chrome follow the panel wash over wallpaper. */
 :root:is([data-kiki-bg='window'], [data-kiki-bg='main']) .composer-card {
   background-color: var(--kiki-surface-panel);

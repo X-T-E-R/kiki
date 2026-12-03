@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type ComponentProps } from 'react';
+import { useMemo, useRef, useState, type ComponentProps, type CSSProperties } from 'react';
 
 import { resolveFileReference, unwrapFileLinkTarget, type MediaRef } from '@kiki/session-core/composer/media';
 import { parseDaemonFileRefFileId } from '@kiki/transcript';
@@ -23,7 +23,7 @@ export function MarkdownFileImage(props: ImageProps) {
   return <RemoteImageGate source={source} alt={props.alt}><LoadedMarkdownFileImage {...props} /></RemoteImageGate>;
 }
 
-function LoadedMarkdownFileImage({ src, srcSet: _srcSet, alt, title: _title, node: _node, documentDirectory, ...props }: ImageProps) {
+function LoadedMarkdownFileImage({ src, srcSet: _srcSet, alt, title, node: _node, documentDirectory, ...props }: ImageProps) {
   const client = useOptionalConnection()?.client;
   const preview = useMediaPreview();
   const { t } = useI18n();
@@ -34,6 +34,7 @@ function LoadedMarkdownFileImage({ src, srcSet: _srcSet, alt, title: _title, nod
     : resolveFileReference(target.split(/[?#]/, 1)[0]!, directory)?.path, [target, directory]);
   const [attempt, setAttempt] = useState(0);
   const [failedMedia, setFailedMedia] = useState<{ client: unknown; path: string | undefined } | null>(null);
+  const [wideBreakout, setWideBreakout] = useState<number | null>(null);
 
   const fileId = target === undefined ? undefined : parseDaemonFileRefFileId(target);
   const localPath = fileId === undefined ? path : undefined;
@@ -55,6 +56,8 @@ function LoadedMarkdownFileImage({ src, srcSet: _srcSet, alt, title: _title, nod
   const description = safeImagePreviewName({ name: alt }) ?? label;
   const url = path === undefined ? src : load.status === 'ready' ? load.url : undefined;
   const imageMenu = useMessageImageMenu(galleryItem, typeof url === 'string' ? url : undefined, description);
+  const explicitCaption = typeof title === 'string' && title.trim() !== '' ? title.trim() : undefined;
+
   if (fileId !== undefined) return <MediaPart item={{ kind: 'image', fileId }} />;
 
   if (path !== undefined && (load.status === 'failed' || failure)) {
@@ -78,19 +81,87 @@ function LoadedMarkdownFileImage({ src, srcSet: _srcSet, alt, title: _title, nod
     );
   }
 
-  const content = <img {...props} data-markdown-image="" src={url} alt={description} referrerPolicy="no-referrer" decoding="async" onContextMenu={imageMenu.openMenu} onError={() => { setFailedMedia({ client, path }); }} className="kiki-md-img max-w-full h-auto" />;
-  if (preview === null) return <>{content}{imageMenu.menuElement}</>;
-  return (
-    <><button
-      type="button"
-      title={label}
-      aria-label={label}
-      className="kiki-md-img-trigger inline-block max-w-full bg-transparent p-0 align-middle focus-visible:outline-2 focus-visible:outline-selected-ink"
-      onClick={() => {
-        if (typeof url === 'string') openImage(url);
-      }}
-    >
-      {content}
-    </button>{imageMenu.menuElement}</>
+  const handleLoad = (event: React.SyntheticEvent<HTMLImageElement>) => {
+    props.onLoad?.(event);
+    const img = event.currentTarget;
+    if (img.closest('p[data-image-gallery="true"]') !== null) return;
+    const lane = img.closest<HTMLElement>('.kiki-md');
+    const laneWidth = lane?.clientWidth ?? 0;
+    if (
+      laneWidth > 0 &&
+      img.naturalWidth > laneWidth * 1.15 &&
+      img.naturalHeight > 0 &&
+      img.naturalWidth / img.naturalHeight >= 1.4
+    ) {
+      const targetWidth = Math.min(896, img.naturalWidth);
+      setWideBreakout((prev) => (prev === targetWidth ? prev : targetWidth));
+    }
+  };
+
+  const content = (
+    <img
+      {...props}
+      data-markdown-image=""
+      src={url}
+      alt={description}
+      referrerPolicy="no-referrer"
+      decoding="async"
+      onLoad={handleLoad}
+      onContextMenu={imageMenu.openMenu}
+      onError={() => { setFailedMedia({ client, path }); }}
+      className="kiki-md-img max-w-full h-auto"
+    />
   );
+
+  const interactive = preview === null
+    ? content
+    : (
+        <button
+          type="button"
+          title={label}
+          aria-label={label}
+          className="kiki-md-img-trigger inline-block max-w-full bg-transparent p-0 align-middle focus-visible:outline-2 focus-visible:outline-selected-ink"
+          onClick={() => {
+            if (typeof url === 'string') openImage(url);
+          }}
+        >
+          {content}
+        </button>
+      );
+
+  // Explicit Markdown `title` renders a quiet `<figcaption>` (`alt` is never auto-promoted).
+  if (explicitCaption !== undefined) {
+    return (
+      <>
+        <span
+          className="kiki-md-figure kiki-md-breakout kiki-md-img-breakout"
+          data-breakout={wideBreakout !== null ? 'true' : undefined}
+          style={wideBreakout !== null ? ({ '--kiki-block-intrinsic-w': `${wideBreakout}px` } as CSSProperties) : undefined}
+        >
+          {interactive}
+          <span className="kiki-md-figcaption" data-source-ignore="true">
+            {explicitCaption}
+          </span>
+        </span>
+        {imageMenu.menuElement}
+      </>
+    );
+  }
+
+  if (wideBreakout !== null) {
+    return (
+      <>
+        <span
+          className="kiki-md-figure kiki-md-breakout kiki-md-img-breakout"
+          data-breakout="true"
+          style={{ '--kiki-block-intrinsic-w': `${wideBreakout}px` } as CSSProperties}
+        >
+          {interactive}
+        </span>
+        {imageMenu.menuElement}
+      </>
+    );
+  }
+
+  return <>{interactive}{imageMenu.menuElement}</>;
 }

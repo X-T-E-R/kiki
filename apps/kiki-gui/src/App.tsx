@@ -60,6 +60,7 @@ import { portableSpaceKeys } from './lib/portableSpaces';
 import { useSpaces } from './lib/spaces';
 import { useSubscribeIntentQueue } from './lib/subscribeIntent';
 import { Toasts } from './components/Toasts';
+import { MarkdownFullscreenHost } from './components/markdown/MarkdownFullscreenHost';
 import { useWorkModes, workPresetsEnabled } from './lib/workModeCatalog';
 import { readWindowModeId, writeWindowModeId } from './lib/workModes';
 import { landingRouteFor } from './lib/workModeStartup';
@@ -2190,6 +2191,7 @@ function NormalApp() {
         ) : null}
       </Suspense>
         <Toasts />
+        <MarkdownFullscreenHost />
       </div>
       <ConfirmDialog
         stacked

@@ -436,7 +436,7 @@ it('renders Mermaid as an inert image and leaves invalid diagrams as code', asyn
     await act(async () => { await import('@streamdown/mermaid'); });
     expect(renderMermaid).toHaveBeenCalledWith(expect.stringMatching(/^kiki-mermaid-/), 'graph LR\n  Start --> Done');
     expect(container.querySelector('img')?.getAttribute('src')).toBe('blob:markdown-diagram');
-    expect(container.querySelector('svg')).toBeNull();
+    expect(container.querySelector('[data-mermaid-diagram] svg')).toBeNull();
     expect(createObjectURL.mock.calls[0]?.[0]).toMatchObject({ type: 'image/svg+xml' });
 
     renderMermaid.mockRejectedValueOnce(new Error('Invalid Mermaid diagram'));
