@@ -89,3 +89,62 @@ it('keeps a replacement generation mounted when the previous handle is disposed 
     await test.dispose();
   }
 });
+
+it('releases session slot synchronously onWillDispose so re-attach during async drain succeeds without revoking replacement', async () => {
+  const test = new TestInstantiationService(new ServiceCollection(), true);
+  const runtime = test.createInstance(CordisRuntimeService);
+  try {
+    const first = test.createChild(new ServiceCollection()) as InstantiationService;
+    let releaseFirstDrain: (() => void) | undefined;
+    const firstDrainHeld = new Promise<void>(resolve => { releaseFirstDrain = resolve; });
+    runtime.attachSession({
+      sessionId: 'session-reattach',
+      readSeed: <T>(id: ServiceIdentifier<T>) => first.invokeFunction(a => a.get(id)),
+      contributeSeed: (id, value) => { first.provide(id, value); },
+      onSessionDispose: dispose => { first.anchorKernelEntry(dispose, 'test-session-1'); },
+    });
+    const plugin = runtime.mountInProcessPlugin({
+      pluginId: 'slow-drain-plugin',
+      scope: { sessionId: 'session-reattach' },
+      declaredSlots: [],
+      plugin: ctx => { ctx.effect(() => async () => { await firstDrainHeld; }); },
+    });
+    await plugin.ready;
+    const firstGate = runtime.admissionGateForSession('session-reattach')!;
+    const duplicate = test.createChild(new ServiceCollection()) as InstantiationService;
+    expect(() => runtime.attachSession({
+      sessionId: 'session-reattach',
+      readSeed: <T>(id: ServiceIdentifier<T>) => duplicate.invokeFunction(a => a.get(id)),
+      contributeSeed: (id, value) => { duplicate.provide(id, value); },
+      onSessionDispose: dispose => { duplicate.anchorKernelEntry(dispose, 'test-dup'); },
+    })).toThrow('Cordis session session-reattach is already attached');
+    await duplicate.dispose();
+
+    const firstClosing = first.dispose();
+    expect(firstGate.revoked).toBe(true);
+    expect(runtime.sessionScopeKey('session-reattach')).toBeUndefined();
+
+    const second = test.createChild(new ServiceCollection()) as InstantiationService;
+    runtime.attachSession({
+      sessionId: 'session-reattach',
+      readSeed: <T>(id: ServiceIdentifier<T>) => second.invokeFunction(a => a.get(id)),
+      contributeSeed: (id, value) => { second.provide(id, value); },
+      onSessionDispose: dispose => { second.anchorKernelEntry(dispose, 'test-session-2'); },
+    });
+    const secondKey = runtime.sessionScopeKey('session-reattach');
+    const secondGate = runtime.admissionGateForSession('session-reattach')!;
+    expect(secondKey).toBeDefined();
+    expect(secondGate.revoked).toBe(false);
+
+    releaseFirstDrain?.();
+    await firstClosing;
+    expect(runtime.sessionScopeKey('session-reattach')).toBe(secondKey);
+    expect(secondGate.revoked).toBe(false);
+
+    await second.dispose();
+    expect(runtime.sessionScopeKey('session-reattach')).toBeUndefined();
+  } finally {
+    await runtime.dispose();
+    await test.dispose();
+  }
+});

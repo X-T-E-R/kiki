@@ -68,15 +68,21 @@ export class CordisRuntimeService extends Disposable implements ICordisRuntimeSe
 
   attachSession(event: SessionWillCreateEvent): void {
     const container = event.readSeed(IInstantiationService) as InstantiationService;
-    const session = this.createScope(this.rootContext, createAdmissionGate({ scopeKind: 'session', sessionId: event.sessionId }));
     if (this.sessions.has(event.sessionId)) throw new Error(`Cordis session ${event.sessionId} is already attached`);
+    const session = this.createScope(this.rootContext, createAdmissionGate({ scopeKind: 'session', sessionId: event.sessionId }));
     this.sessions.set(event.sessionId, session);
-    container.onWillDispose(() => this.revokeSession(event.sessionId));
-    event.onSessionDispose(async () => {
-      await session.dispose();
+    container.onWillDispose(() => {
+      this.revokeScope(session);
       if (this.sessions.get(event.sessionId) === session) this.sessions.delete(event.sessionId);
     });
-    event.onSessionDrain?.(() => this.revokeSession(event.sessionId), () => session.dispose());
+    event.onSessionDispose(async () => {
+      try {
+        await session.dispose();
+      } finally {
+        if (this.sessions.get(event.sessionId) === session) this.sessions.delete(event.sessionId);
+      }
+    });
+    event.onSessionDrain?.(() => { this.revokeScope(session); }, () => session.dispose());
   }
 
   attachAgentLifecycle(sessionId: string, lifecycle: IAgentLifecycleService): { dispose(): void } {
@@ -96,8 +102,12 @@ export class CordisRuntimeService extends Disposable implements ICordisRuntimeSe
 
   revokeSession(sessionId: string): void {
     const session = this.sessions.get(sessionId);
-    session?.gate.revoke();
-    for (const agent of session?.agents.values() ?? []) agent.gate.revoke();
+    if (session) this.revokeScope(session);
+  }
+
+  private revokeScope(session: RuntimeScope): void {
+    session.gate.revoke();
+    for (const agent of session.agents.values()) agent.gate.revoke();
   }
 
   private attachAgent(sessionId: string, session: RuntimeScope, handle: IAgentScopeHandle): void {
@@ -120,7 +130,7 @@ export class CordisRuntimeService extends Disposable implements ICordisRuntimeSe
     const record: RuntimeScope = { key, gate, ctx: scope.ctx, agents, dispose: () => {
       gate.revoke();
       return draining ??= (async () => {
-        for (const agent of [...agents.values()].reverse()) await agent.dispose();
+        for (const agent of [...agents.values()].toReversed()) await agent.dispose();
         await scope.dispose();
         for (const [id, mounted] of this.mounted) if (mounted.scope === record) this.mounted.delete(id);
         this.changed.fire();
