@@ -3,7 +3,7 @@ import { Readable } from 'node:stream';
 import { z } from 'zod';
 
 import { createDecorator, type ServiceIdentifier, type ServicesAccessor } from '#/_base/di/instantiation';
-import { Disposable } from '#/_base/di/lifecycle';
+import { Disposable, DisposableStore } from '#/_base/di/lifecycle';
 import { ScopeActivation, registerScopedService } from '#/_base/di/scope';
 import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { IAgentExecutionService } from '#/agent/execution/execution';
@@ -120,6 +120,8 @@ export function validateBrowserValues(args: Readonly<Record<string, unknown>>): 
 
 export class AgentBrowserService extends Disposable implements IAgentBrowserService {
   declare readonly _serviceBrand: undefined;
+  private closing = false;
+  private readonly externalSubscriptions = this._register(new DisposableStore());
   private selected?: string;
   private initialized = false;
   private releaseFlight?: Promise<void>;
@@ -145,6 +147,12 @@ export class AgentBrowserService extends Disposable implements IAgentBrowserServ
     @IInstantiationService private readonly instantiation: IInstantiationService,
   ) {
     super();
+    if (this.instantiation.onWillDispose !== undefined) {
+      this._register(this.instantiation.onWillDispose(() => {
+        this.closing = true;
+        void Promise.resolve(this.externalSubscriptions.clear()).catch(onUnexpectedError);
+      }));
+    }
     const caller = { sessionId: this.session.sessionId, agentId: this.agent.agentId };
     this._store.ledger.register(async () => {
       await this.control.endTurn(caller);
@@ -156,10 +164,10 @@ export class AgentBrowserService extends Disposable implements IAgentBrowserServ
       void this.onTurnEnded(caller, event.turnId).catch(onUnexpectedError);
     }));
     if (config.onDidSectionChange !== undefined) {
-      this._register(config.onDidSectionChange(() => this.refreshLoaded()));
+      this.externalSubscriptions.add(config.onDidSectionChange(() => this.refreshLoaded()));
     }
     const capability = this.optionalCapabilityPolicy();
-    if (capability !== undefined) this._register(capability.onDidChange(() => { this.refreshLoaded(); }));
+    if (capability !== undefined) this.externalSubscriptions.add(capability.onDidChange(() => { this.refreshLoaded(); }));
   }
 
   private optionalService<T>(id: ServiceIdentifier<T>): T | undefined {
@@ -233,6 +241,7 @@ export class AgentBrowserService extends Disposable implements IAgentBrowserServ
   }
 
   private refreshLoaded(): void {
+    if (this.closing || this._store.isDisposed) return;
     const config = this.config.get<BrowserConfig>(BROWSER_CONFIG_SECTION);
     const wanted = new Map<string, MCPToolDefinition>();
     if (this.browserFeatureAdmitted()) {

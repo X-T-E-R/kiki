@@ -53,6 +53,7 @@ import {
 import { SESSION_IDLE_EVICTION_FLAG_ID } from './flag';
 import {
   ISessionManager,
+  type AcquireLiveSessionOptions,
   type CreateManagedSessionOptions,
   type SessionLease,
   type SessionResidencyReport,
@@ -63,6 +64,7 @@ interface SessionResidencyEntry {
   pins: number;
   readonly pinReasons: Map<string, number>;
   idleSince: number | undefined;
+  preservedIdleSince?: number;
   lastAccess: number;
   generation: number;
   activitySubscription?: IDisposable;
@@ -285,12 +287,15 @@ export class SessionManager implements ISessionManager {
     }
   }
 
-  acquireLive(sessionId: string, reason: string): Promise<SessionLease | undefined> {
+  acquireLive(sessionId: string, reason: string, options?: AcquireLiveSessionOptions): Promise<SessionLease | undefined> {
     return this.serializeLifecycle(sessionId, async () => {
-      const handle = this.get(sessionId);
+      const preserveIdle = options?.preserveIdle === true;
+      const handle = preserveIdle
+        ? (this.residency.get(sessionId)?.evictionCommitted ? undefined : this.sessions.get(sessionId))
+        : this.get(sessionId);
       if (handle === undefined) return undefined;
       const entry = this.ensureResidency(sessionId);
-      this.addPin(entry, reason);
+      this.addPin(entry, reason, preserveIdle);
       let released = false;
       return {
         handle,
@@ -994,6 +999,7 @@ export class SessionManager implements ISessionManager {
     const entry = this.ensureResidency(sessionId);
     entry.lastAccess = Date.now();
     entry.generation += 1;
+    entry.preservedIdleSince = undefined;
     entry.idleSince = entry.pins === 0 && !this.isSessionActive(this.sessions.get(sessionId)) ? Date.now() : undefined;
   }
 
@@ -1002,9 +1008,12 @@ export class SessionManager implements ISessionManager {
     const previous = entry.activitySubscription?.dispose();
     if (isPromiseLike(previous)) previous.catch(onUnexpectedError);
     const update = (): void => {
-      entry.idleSince = entry.pins === 0 && !this.isSessionActive(handle)
-        ? (entry.idleSince ?? Date.now())
+      const active = this.isSessionActive(handle);
+      if (active) entry.preservedIdleSince = undefined;
+      entry.idleSince = entry.pins === 0 && !active
+        ? (entry.idleSince ?? entry.preservedIdleSince ?? Date.now())
         : undefined;
+      if (entry.pins === 0) entry.preservedIdleSince = undefined;
       entry.generation += 1;
     };
     try {
@@ -1015,7 +1024,12 @@ export class SessionManager implements ISessionManager {
     update();
   }
 
-  private addPin(entry: SessionResidencyEntry, reason: string): void {
+  private addPin(entry: SessionResidencyEntry, reason: string, preserveIdle = false): void {
+    if (preserveIdle) {
+      if (entry.pins === 0 && entry.idleSince !== undefined) entry.preservedIdleSince = entry.idleSince;
+    } else {
+      entry.preservedIdleSince = undefined;
+    }
     entry.pins += 1;
     entry.pinReasons.set(reason, (entry.pinReasons.get(reason) ?? 0) + 1);
     entry.generation += 1;
@@ -1118,9 +1132,7 @@ export class SessionManager implements ISessionManager {
         .filter(([id, entry]) => id !== openingSessionId && !skipped.has(id) && entry.pins === 0 &&
           entry.idleSince !== undefined && this.sessions.has(id) && !this.isEphemeral(id))
         .toSorted((left, right) => left[1].lastAccess - right[1].lastAccess);
-      const candidate = overHeap
-        ? idleCandidates[0]
-        : (idleCandidates.find(([, entry]) => now - entry.idleSince! >= config.minIdleMs) ?? idleCandidates[0]);
+      const candidate = idleCandidates.find(([, entry]) => now - entry.idleSince! >= config.minIdleMs) ?? idleCandidates[0];
       if (candidate === undefined) return;
       const unloaded = await this.evictIfIdle(candidate[0], { ignoreIdleTtl: true });
       if (!unloaded) skipped.add(candidate[0]);

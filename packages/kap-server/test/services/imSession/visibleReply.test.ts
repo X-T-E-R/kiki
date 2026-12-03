@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { IAgentContextMemoryService, IAgentLifecycleService, IAgentLoopService, IAgentPromptService, IAgentStateService,
-  ISessionManager, ISessionMediaStore, type Scope } from '@kiki/agent-core-v2';
+  ISessionActivityView, ISessionApprovalService, ISessionInteractionService, ISessionManager, ISessionMediaStore,
+  ISessionQuestionService, type Scope } from '@kiki/agent-core-v2';
 import { IAgentToolExecutorService } from '@kiki/agent-core-v2/agent/toolExecutor/toolExecutor';
 import type { ToolDidExecuteContext } from '@kiki/agent-core-v2/agent/toolExecutor/toolHooks';
 import { OrderedHookSlot } from '@kiki/agent-core-v2/hooks';
@@ -304,6 +305,190 @@ describe('visible IM reply messages', () => {
     ];
     expect(visibleReplyMessages(messages, 'im:2', 0).map((item) => item.id)).toEqual(['step-2']);
     expect(visibleReplyMessages(messages, 'im:2').map((item) => item.id)).toEqual(['step-2']);
+  });
+
+  it('keeps live-only IM session queries from cold-resuming evicted sessions, preserves idle age on read-only polls, and keeps readVisible interactive', async () => {
+    const acquiredOptions: unknown[] = [];
+    const acquireLiveCalls: Array<{ sessionId: string; reason: string; options: unknown }> = [];
+    const acquireSpy = vi.fn(async (_sessionId: string, _reason: string, options?: unknown) => {
+      acquiredOptions.push(options);
+      return { handle: liveSession, dispose() {} };
+    });
+    const resumeSpy = vi.fn(async () => {
+      throw new Error('must_not_resume');
+    });
+    const liveDisposed: string[] = [];
+    const decided: unknown[] = [];
+    const decidedSsh: unknown[] = [];
+    const answered: unknown[] = [];
+    const abortedPrompts: string[] = [];
+    const cancelledTurns: number[] = [];
+
+    const now = Date.now();
+    const liveAgent = {
+      accessor: {
+        get: (key: unknown) => {
+          if (key === IAgentToolExecutorService) return { hooks: { onDidExecuteTool: new OrderedHookSlot<ToolDidExecuteContext>() } };
+          if (key === IAgentPromptService) {
+            return {
+              lookup: () => ({ turnId: 7, terminal: true }),
+              list: () => ({ active: { id: 'p-active' }, pending: [{ id: 'p-queued' }] }),
+              abort: (id: string) => { abortedPrompts.push(id); return true; },
+            };
+          }
+          if (key === IAgentLoopService) {
+            return {
+              status: () => ({ activeTurnId: 7 }),
+              cancel: (turnId: number) => { cancelledTurns.push(turnId); return true; },
+            };
+          }
+          if (key === IAgentContextMemoryService) return { get: () => [] };
+          if (key === IAgentStateService) return { get: () => new Map() };
+          throw new Error('unexpected_agent_service');
+        },
+      },
+    };
+    const pendingItems = [
+      {
+        id: 'apr-1',
+        kind: 'approval',
+        createdAt: now,
+        payload: { toolName: 'Bash', action: 'run ls' },
+      },
+      {
+        id: 'hk-1',
+        kind: 'approval',
+        createdAt: now,
+        payload: { toolName: 'SSH', action: 'verify host', ssh: { kind: 'host_key' } },
+      },
+      {
+        id: 'q-1',
+        kind: 'question',
+        createdAt: now,
+        payload: {
+          questions: [{ question: 'Pick one?', options: [{ label: 'Alpha' }, { label: 'Beta' }], multiSelect: false }],
+        },
+      },
+    ];
+    const liveSession = {
+      accessor: {
+        get: (key: unknown) => {
+          if (key === IAgentLifecycleService) return { get: () => liveAgent, create: async () => liveAgent };
+          if (key === ISessionMediaStore) return {};
+          if (key === ISessionActivityView) return { state: () => ({ busy: true, pendingInteraction: 'approval' as const }) };
+          if (key === ISessionInteractionService) {
+            return {
+              listPending: (kind?: string) => (kind === undefined ? pendingItems : pendingItems.filter((item) => item.kind === kind)),
+              isRecentlyResolved: () => false,
+            };
+          }
+          if (key === ISessionApprovalService) {
+            return {
+              decide: (id: string, decision: unknown) => { decided.push({ id, decision }); },
+              decideSsh: (id: string, decision: unknown) => { decidedSsh.push({ id, decision }); },
+            };
+          }
+          if (key === ISessionQuestionService) {
+            return {
+              answer: (id: string, payload: unknown) => { answered.push({ id, payload }); },
+            };
+          }
+          throw new Error('unexpected_session_service');
+        },
+      },
+    };
+
+    const acquireLiveSpy = vi.fn(async (sessionId: string, reason: string, options?: unknown) => {
+      acquireLiveCalls.push({ sessionId, reason, options });
+      if (sessionId !== 'live-session') return undefined;
+      return {
+        handle: liveSession,
+        dispose: () => { liveDisposed.push(reason); },
+      };
+    });
+
+    const core = {
+      instantiation: { provide() {} },
+      accessor: {
+        get: (key: unknown) => {
+          if (key === IPluginHostService) return { attachImAdapters: async () => {} };
+          if (key === ISessionManager) {
+            return {
+              acquire: acquireSpy,
+              acquireLive: acquireLiveSpy,
+              resume: resumeSpy,
+              get: (sessionId: string) => (sessionId === 'live-session' ? liveSession : undefined),
+            };
+          }
+          throw new Error('unexpected_app_service');
+        },
+      },
+    } as unknown as Scope;
+
+    const bridge = await createImSessionHost({ core, homeDir: '/fixture', notifications: {} as NotificationService, factories: [], logger: { info() {} } });
+    try {
+      const ports = hostPorts.current!;
+
+      await expect(ports.sessions.listInteractions('cold-session')).resolves.toEqual({ approvals: [], questions: [] });
+      await expect(ports.sessions.activity('cold-session')).resolves.toEqual({ busy: false, pending: 'none', queueLength: 0 });
+      await expect(ports.sessions.abort('cold-session', 'p1', 1)).resolves.toBe(false);
+      await expect(ports.sessions.decideApproval({ sessionId: 'cold-session', interactionId: 'apr-1', decision: 'approved' })).resolves.toBe('expired');
+      await expect(ports.sessions.decideHostKey({ sessionId: 'cold-session', interactionId: 'hk-1', decision: 'approved' })).resolves.toBe('expired');
+      await expect(ports.sessions.answerQuestion({
+        sessionId: 'cold-session',
+        interactionId: 'q-1',
+        response: { kind: 'single', optionIds: ['opt_0_0'], method: 'number_key' },
+      })).resolves.toBe('expired');
+
+      expect(acquireSpy).not.toHaveBeenCalled();
+      expect(resumeSpy).not.toHaveBeenCalled();
+
+      const liveInteractions = await ports.sessions.listInteractions('live-session');
+      expect(liveInteractions.approvals.map((item) => item.id)).toEqual(['apr-1', 'hk-1']);
+      expect(liveInteractions.questions.map((item) => item.id)).toEqual(['q-1']);
+      await expect(ports.sessions.activity('live-session')).resolves.toEqual({
+        busy: true,
+        pending: 'approval',
+        queueLength: 1,
+        activePromptId: 'p-active',
+        activeTurnId: 7,
+      });
+      await expect(ports.sessions.abort('live-session', 'p-active', 7)).resolves.toBe(true);
+      expect(abortedPrompts).toEqual(['p-active']);
+      expect(cancelledTurns).toEqual([7]);
+      await expect(ports.sessions.decideApproval({ sessionId: 'live-session', interactionId: 'apr-1', decision: 'approved' })).resolves.toBe('decided');
+      await expect(ports.sessions.decideHostKey({ sessionId: 'live-session', interactionId: 'hk-1', decision: 'rejected' })).resolves.toBe('decided');
+      await expect(ports.sessions.answerQuestion({
+        sessionId: 'live-session',
+        interactionId: 'q-1',
+        response: { kind: 'single', optionIds: ['opt_0_1'], method: 'number_key' },
+      })).resolves.toEqual({ result: 'answered', answers: { q_0: 'Beta', 'Pick one?': 'Beta' } });
+
+      expect(decided).toEqual([{ id: 'apr-1', decision: { decision: 'approved', scope: 'session' } }]);
+      expect(decidedSsh).toEqual([{ id: 'hk-1', decision: { decision: 'rejected', scope: 'session' } }]);
+      expect(answered).toEqual([{ id: 'q-1', payload: { answers: { q_0: 'Beta', 'Pick one?': 'Beta' }, method: 'number_key' } }]);
+      expect(liveDisposed).toHaveLength(6);
+      expect(acquireLiveCalls.filter((call) => call.sessionId === 'live-session')).toEqual([
+        { sessionId: 'live-session', reason: 'im:list_interactions', options: { preserveIdle: true } },
+        { sessionId: 'live-session', reason: 'im:activity', options: { preserveIdle: true } },
+        { sessionId: 'live-session', reason: 'im:abort', options: undefined },
+        { sessionId: 'live-session', reason: 'im:decide_approval', options: undefined },
+        { sessionId: 'live-session', reason: 'im:decide_host_key', options: undefined },
+        { sessionId: 'live-session', reason: 'im:answer_question', options: undefined },
+      ]);
+      expect(acquireSpy).not.toHaveBeenCalled();
+      expect(resumeSpy).not.toHaveBeenCalled();
+
+      const aborted = new AbortController();
+      aborted.abort(new Error('cancelled'));
+      await expect(ports.sessions.listInteractions('live-session', aborted.signal)).rejects.toThrow('cancelled');
+
+      await ports.sessions.readVisible('cold-session', 'P1', 14);
+      expect(acquireSpy).toHaveBeenCalledTimes(1);
+      expect(acquiredOptions).toEqual([undefined]);
+    } finally {
+      await bridge.close();
+    }
   });
 });
 

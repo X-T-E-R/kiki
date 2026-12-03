@@ -32,6 +32,7 @@ import { isLegacyShippedMessageBinding } from './sendMessageAdmission';
 
 export class AgentToolPolicyService extends Disposable implements IAgentToolPolicyService {
   declare readonly _serviceBrand: undefined;
+  private closing = false;
   private noted = false;
   private snapshot: {
     profile?: ProfileData;
@@ -65,6 +66,11 @@ export class AgentToolPolicyService extends Disposable implements IAgentToolPoli
     @IInstantiationService private readonly instantiation: IInstantiationService,
   ) {
     super();
+    if (this.instantiation.onWillDispose !== undefined) {
+      this._register(this.instantiation.onWillDispose(() => {
+        this.closing = true;
+      }));
+    }
     this._register(
       toolExecutor.registerToolCallGuard(({ name, source }) => {
         const active =
@@ -336,6 +342,7 @@ export class AgentToolPolicyService extends Disposable implements IAgentToolPoli
   }
 
   private note(policy: IOptionalCapabilityPolicy, sessionId: string, workspaceId: string, profile: ProfileData, sendMessageActive?: boolean): void {
+    if (this.closing) return;
     const bound = profile.boundProfile;
     const source = capabilityToolsSource(bound?.toolsSource, bound, (path) => this.cleanDefaultPath(path));
     policy.retain(sessionId, this.scope.agentId, {
@@ -363,6 +370,11 @@ export class AgentToolPolicyService extends Disposable implements IAgentToolPoli
       );
     }
     await this.sessionToolPolicy.setDisabledTools(names);
+  }
+
+  override dispose(): void | Promise<void> {
+    this.closing = true;
+    return super.dispose();
   }
 }
 

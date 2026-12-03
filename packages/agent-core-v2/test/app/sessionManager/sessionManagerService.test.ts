@@ -14,6 +14,7 @@ import { IFileSystemStorageService } from '#/persistence/interface/storage';
 import { observeRestore, withRestorePriority, type RestoreProgress } from '#/session/agentLifecycle/restoreTiming';
 import { IAgentLifecycleService } from '#/session/agentLifecycle/agentLifecycle';
 import { ISessionActivityView } from '#/session/sessionActivity/sessionActivity';
+import { ISessionContext } from '#/session/sessionContext/sessionContext';
 import { ISessionMetadata } from '#/session/sessionMetadata/sessionMetadata';
 import { IConfigService } from '#/app/config/config';
 import { IFlagService } from '#/app/flag/flag';
@@ -2083,6 +2084,228 @@ describe('SessionManager controller retirement', () => {
       expect(manager.get('incoming-ext')).toBeUndefined();
     } finally {
       memSpy.mockRestore();
+      await manager.dispose();
+    }
+  });
+
+  it('prefers aged idle sessions before freshly idle ones under overHeap reclamation and falls back when all are young', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-04T00:00:00Z'));
+    const didCreate = new Emitter<SessionCreatedEvent>();
+    const didClose = new Emitter<SessionClosedEvent>();
+    const freshActivityEmitter = new Emitter<void>();
+    let freshBusy = true;
+    const unloaded: string[] = [];
+
+    const makeHandle = (id: string, isBusy: () => boolean, emitter?: Emitter<void>): ISessionScopeHandle => ({
+      id,
+      accessor: {
+        get: (token: unknown) => {
+          if (token === ISessionContext) return { ephemeral: false };
+          if (token === ISessionActivityView) {
+            return {
+              state: () => ({ busy: isBusy(), pendingInteraction: 'none' }),
+              onDidChange: emitter === undefined ? Event.None : emitter.event,
+            };
+          }
+          throw new Error('unexpected_service');
+        },
+      },
+    }) as unknown as ISessionScopeHandle;
+
+    let createdCount = 0;
+    const service = {
+      onWillCreateSession: Event.None,
+      onDidCreateSession: didCreate.event,
+      onWillCloseSession: Event.None,
+      onDidCloseSession: didClose.event,
+      onDidArchiveSession: Event.None,
+      onDidForkSession: Event.None,
+      create: async () => {
+        createdCount += 1;
+        const id = createdCount === 1 ? 'fresh-idle' : 'aged-idle';
+        const handle = id === 'fresh-idle'
+          ? makeHandle(id, () => freshBusy, freshActivityEmitter)
+          : makeHandle(id, () => false);
+        didCreate.fire({ sessionId: id, handle, source: 'startup' });
+        return handle;
+      },
+      resume: async (sessionId: string) => {
+        const handle = makeHandle(sessionId, () => false);
+        didCreate.fire({ sessionId, handle, source: 'resume' });
+        return handle;
+      },
+      unload: async (sessionId: string, canCommit?: () => boolean) => {
+        if (canCommit?.() === false) return false;
+        unloaded.push(sessionId);
+        overHeapBudget = false;
+        didClose.fire({ sessionId, reason: 'evict' });
+        return true;
+      },
+      dispose: () => {},
+    } as unknown as SessionLifecycleService;
+
+    const workspace = {
+      id: 'workspace-1',
+      program: { sessionControllerGeneration: 'generation-1', createSessionController: () => service },
+    } as unknown as WorkspaceInstance;
+    const budget = 512 * 1024 * 1024;
+    let overHeapBudget = false;
+    const memSpy = vi.spyOn(process, 'memoryUsage').mockImplementation(() => ({
+      rss: overHeapBudget ? 900 * 1024 * 1024 : 256 * 1024 * 1024,
+      heapTotal: overHeapBudget ? 640 * 1024 * 1024 : 200 * 1024 * 1024,
+      heapUsed: overHeapBudget ? 600 * 1024 * 1024 : 180 * 1024 * 1024,
+      external: 0,
+      arrayBuffers: 0,
+    }));
+    const manager = new SessionManager(
+      { acquire: async () => ({ instance: workspace, dispose: () => {} }), get: () => workspace } as unknown as IWorkspaceInstanceManager,
+      { get: async () => ({ workspaceId: workspace.id, cwd: '/workspace' }) } as unknown as ISessionIndex,
+      {
+        ready: Promise.resolve(),
+        get: () => ({ idleTtlMs: 600_000, minIdleMs: 60_000, maxLiveSessions: 24, maxResidentHeapBytes: budget, sweepIntervalMs: 300_000 }),
+      } as never,
+      { enabled: () => true } as never,
+    );
+
+    try {
+      await manager.create({ workDir: '/workspace' });
+      vi.advanceTimersByTime(1_000);
+      await manager.create({ workDir: '/workspace' });
+      vi.advanceTimersByTime(65_000);
+      freshBusy = false;
+      freshActivityEmitter.fire();
+
+      overHeapBudget = true;
+      await (manager as unknown as { evictOne(): Promise<void> }).evictOne();
+      expect(unloaded).toEqual(['aged-idle']);
+      expect(manager.get('aged-idle')).toBeUndefined();
+      expect(manager.get('fresh-idle')).toBeDefined();
+
+      overHeapBudget = true;
+      await (manager as unknown as { evictOne(): Promise<void> }).evictOne();
+      expect(unloaded).toEqual(['aged-idle', 'fresh-idle']);
+      expect(manager.get('fresh-idle')).toBeUndefined();
+    } finally {
+      memSpy.mockRestore();
+      vi.useRealTimers();
+      await manager.dispose();
+    }
+  });
+
+  it('preserves idleSince and lastAccess across repeated acquireLive({ preserveIdle: true }) polls while resetting when genuinely active', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-04T00:00:00Z'));
+    const didCreate = new Emitter<SessionCreatedEvent>();
+    const didClose = new Emitter<SessionClosedEvent>();
+    const polledEmitter = new Emitter<void>();
+    const activeEmitter = new Emitter<void>();
+    let polledBusy = false;
+    let activeBusy = false;
+    const unloaded: string[] = [];
+
+    const makeHandle = (id: string, isBusy: () => boolean, emitter: Emitter<void>): ISessionScopeHandle => ({
+      id,
+      accessor: {
+        get: (token: unknown) => {
+          if (token === ISessionContext) return { ephemeral: false };
+          if (token === ISessionActivityView) {
+            return {
+              state: () => ({ busy: isBusy(), pendingInteraction: 'none' }),
+              onDidChange: emitter.event,
+            };
+          }
+          throw new Error('unexpected_service');
+        },
+      },
+    }) as unknown as ISessionScopeHandle;
+
+    let created = 0;
+    const service = {
+      onWillCreateSession: Event.None,
+      onDidCreateSession: didCreate.event,
+      onWillCloseSession: Event.None,
+      onDidCloseSession: didClose.event,
+      onDidArchiveSession: Event.None,
+      onDidForkSession: Event.None,
+      create: async () => {
+        created += 1;
+        const id = created === 1 ? 'polled-idle' : created === 2 ? 'untouched-idle' : 'active-during-poll';
+        const handle = id === 'polled-idle'
+          ? makeHandle(id, () => polledBusy, polledEmitter)
+          : id === 'untouched-idle'
+            ? makeHandle(id, () => false, new Emitter<void>())
+            : makeHandle(id, () => activeBusy, activeEmitter);
+        didCreate.fire({ sessionId: id, handle, source: 'startup' });
+        return handle;
+      },
+      resume: async () => undefined,
+      unload: async (sessionId: string, canCommit?: () => boolean) => {
+        if (canCommit?.() === false) return false;
+        unloaded.push(sessionId);
+        didClose.fire({ sessionId, reason: 'evict' });
+        return true;
+      },
+      dispose: () => {},
+    } as unknown as SessionLifecycleService;
+
+    const workspace = {
+      id: 'workspace-1',
+      program: { sessionControllerGeneration: 'generation-1', createSessionController: () => service },
+    } as unknown as WorkspaceInstance;
+    const manager = new SessionManager(
+      { acquire: async () => ({ instance: workspace, dispose: () => {} }), get: () => workspace } as unknown as IWorkspaceInstanceManager,
+      { get: async () => ({ workspaceId: workspace.id, cwd: '/workspace' }) } as unknown as ISessionIndex,
+      {
+        ready: Promise.resolve(),
+        get: () => ({ idleTtlMs: 600_000, minIdleMs: 60_000, maxLiveSessions: 24, maxResidentHeapBytes: 0, sweepIntervalMs: 3_600_000 }),
+      } as never,
+      { enabled: () => true } as never,
+    );
+
+    try {
+      await manager.create({ workDir: '/workspace' });
+      vi.advanceTimersByTime(500);
+      await manager.create({ workDir: '/workspace' });
+      vi.advanceTimersByTime(500);
+      await manager.create({ workDir: '/workspace' });
+
+      for (let i = 0; i < 35; i += 1) {
+        vi.advanceTimersByTime(2_000);
+        const lease = await manager.acquireLive('polled-idle', 'im:list_interactions', { preserveIdle: true });
+        expect(lease?.handle.id).toBe('polled-idle');
+        await lease?.dispose();
+      }
+
+      const activeLease = await manager.acquireLive('active-during-poll', 'im:list_interactions', { preserveIdle: true });
+      activeBusy = true;
+      activeEmitter.fire();
+      activeBusy = false;
+      activeEmitter.fire();
+      await activeLease?.dispose();
+
+      vi.advanceTimersByTime(530_000);
+      for (let i = 0; i < 5; i += 1) {
+        vi.advanceTimersByTime(2_000);
+        const lease = await manager.acquireLive('polled-idle', 'im:list_interactions', { preserveIdle: true });
+        await lease?.dispose();
+      }
+
+      await (manager as unknown as { evictOne(): Promise<void> }).evictOne();
+      expect(unloaded).toEqual(['polled-idle']);
+      expect(manager.get('polled-idle')).toBeUndefined();
+      expect(manager.get('untouched-idle')).toBeDefined();
+      expect(manager.get('active-during-poll')).toBeDefined();
+
+      await (manager as unknown as { evictOne(): Promise<void> }).evictOne();
+      expect(unloaded).toEqual(['polled-idle', 'untouched-idle']);
+      expect(manager.get('active-during-poll')).toBeDefined();
+
+      await (manager as unknown as { evictOne(): Promise<void> }).evictOne();
+      expect(unloaded).toEqual(['polled-idle', 'untouched-idle']);
+      expect(manager.get('active-during-poll')).toBeDefined();
+    } finally {
+      vi.useRealTimers();
       await manager.dispose();
     }
   });

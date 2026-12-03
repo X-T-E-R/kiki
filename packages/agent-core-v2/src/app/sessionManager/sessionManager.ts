@@ -31,6 +31,10 @@ export interface SessionLease extends IDisposable {
   readonly handle: ISessionScopeHandle;
 }
 
+export interface AcquireLiveSessionOptions {
+  readonly preserveIdle?: boolean;
+}
+
 export interface SessionResidencyReport {
   readonly liveSessions: number;
   readonly pinnedSessions: number;
@@ -62,7 +66,7 @@ export interface ISessionManager {
   create(options: CreateManagedSessionOptions): Promise<ISessionScopeHandle>;
   resume(sessionId: string, options?: ResumeSessionOptions): Promise<ISessionScopeHandle | undefined>;
   acquire?(sessionId: string, reason: string, options?: ResumeSessionOptions, signal?: AbortSignal): Promise<SessionLease | undefined>;
-  acquireLive?(sessionId: string, reason: string): Promise<SessionLease | undefined>;
+  acquireLive?(sessionId: string, reason: string, options?: AcquireLiveSessionOptions): Promise<SessionLease | undefined>;
   get(sessionId: string): ISessionScopeHandle | undefined;
   residencyReport?(): SessionResidencyReport;
   evictIfIdle?(sessionId: string, options?: { readonly ignoreIdleTtl?: boolean }): Promise<boolean>;

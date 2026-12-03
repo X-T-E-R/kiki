@@ -1,6 +1,6 @@
 import { type CollectionView } from '#/_base/di/collection';
 import { IInstantiationService } from '#/_base/di/instantiation';
-import { type IDisposable } from '#/_base/di/lifecycle';
+import { DisposableStore, type IDisposable } from '#/_base/di/lifecycle';
 import { isPromiseLike } from '#/_base/lifecycle/disposer';
 import { onUnexpectedError } from '#/_base/errors/unexpectedError';
 import { Service } from '#/_base/di/service';
@@ -56,6 +56,7 @@ function isMeterOnlyStatus(event: AgentStatusUpdated | undefined): boolean {
 export class AgentToolActivationService extends Service implements IAgentToolActivationService {
   declare readonly _serviceBrand: undefined;
   private closing = false;
+  private readonly externalSubscriptions = this._register(new DisposableStore());
 
   private readonly registrations = new Map<AgentToolContribution, IDisposable>();
 
@@ -73,22 +74,29 @@ export class AgentToolActivationService extends Service implements IAgentToolAct
     @AgentToolContribution private readonly contributions: CollectionView<AgentToolContribution>,
   ) {
     super();
-    this._register(
+    if (this.instantiationService.onWillDispose !== undefined) {
+      this._register(this.instantiationService.onWillDispose(() => {
+        this.closing = true;
+        const cleared = this.externalSubscriptions.clear();
+        if (isPromiseLike(cleared)) cleared.catch(onUnexpectedError);
+      }));
+    }
+    this.externalSubscriptions.add(
       eventBus.subscribe(AgentStatusUpdated, (event) => {
         if (isMeterOnlyStatus(event)) return;
         this.refreshConditionalRecords();
       }),
     );
-    this._register(delivery.onDidChangeEffective(() => {
+    this.externalSubscriptions.add(delivery.onDidChangeEffective(() => {
       this.refreshConditionalRecords();
     }));
-    this._register(this.runtime.onDidChange(() => {
+    this.externalSubscriptions.add(this.runtime.onDidChange(() => {
       this.refreshRuntimeRecords();
     }));
-    this._register(config.onDidSectionChange(() => {
+    this.externalSubscriptions.add(config.onDidSectionChange(() => {
       this.refreshConditionalRecords();
     }));
-    this._register(
+    this.externalSubscriptions.add(
       this.contributions.onDidChange((change) => {
         this.activateRecords(change.added);
         for (const record of change.removed) {
@@ -97,8 +105,8 @@ export class AgentToolActivationService extends Service implements IAgentToolAct
       }),
     );
     const capability = this.optionalCapabilityPolicy();
-    if (capability !== undefined) this._register(capability.onDidChange(() => { this.refreshConditionalRecords(); }));
-    this._register(this.toolPolicyGate.onDidChange(() => { this.refreshConditionalRecords(); }));
+    if (capability !== undefined) this.externalSubscriptions.add(capability.onDidChange(() => { this.refreshConditionalRecords(); }));
+    this.externalSubscriptions.add(this.toolPolicyGate.onDidChange(() => { this.refreshConditionalRecords(); }));
     this._register(this.toolRegistry.registerPreparation(() => this.activate()));
   }
 
@@ -113,6 +121,8 @@ export class AgentToolActivationService extends Service implements IAgentToolAct
 
   override dispose(): void | Promise<void> {
     this.closing = true;
+    const cleared = this.externalSubscriptions.clear();
+    if (isPromiseLike(cleared)) cleared.catch(onUnexpectedError);
     return super.dispose();
   }
 
@@ -149,11 +159,12 @@ export class AgentToolActivationService extends Service implements IAgentToolAct
   }
 
   private activateRecords(records: readonly AgentToolContribution[]): void {
-    if (records.length === 0) return;
+    if (this.closing || records.length === 0) return;
     withToolPolicySnapshot(this.policyService, () => { this.activateRecordsInSnapshot(records); });
   }
 
   private activateRecordsInSnapshot(records: readonly AgentToolContribution[]): void {
+    if (this.closing) return;
     const data = this.profile.data();
     const policy = {
       tools: data.activeToolNames,
@@ -265,6 +276,7 @@ export class AgentToolActivationService extends Service implements IAgentToolAct
   }
 
   private deactivateRecord(record: AgentToolContribution): void {
+    if (this.closing) return;
     const registration = this.registrations.get(record);
     if (registration === undefined) return;
     this.registrations.delete(record);

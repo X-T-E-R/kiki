@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { DisposableStore, toDisposable } from '#/_base/di/lifecycle';
+import { addUnexpectedErrorListener } from '#/_base/errors/unexpectedError';
 import { type CollectionView } from '#/_base/di/collection';
 import { SyncDescriptor } from '#/_base/di/descriptors';
 import { createDecorator } from '#/_base/di/instantiation';
@@ -955,6 +956,115 @@ describe('AgentToolActivationService', () => {
         SELECT_TOOLS_TOOL_NAME,
       ]);
       await app.dispose();
+    });
+
+    it('stops external emitter reactions synchronously at onWillDispose before async teardown finishes', async () => {
+      registerAgentToolService(IAlphaTool, AlphaTool, { name: 'Alpha', when: () => notifyParent });
+      const gateEmitter = new Emitter<void>();
+      const deliveryEmitter = new Emitter<'reply' | 'message'>();
+      const capabilityEmitter = new Emitter<{ readonly sessionId?: string }>();
+      let releaseTeardown!: () => void;
+      const teardownBlocked = new Promise<void>((resolve) => { releaseTeardown = resolve; });
+
+      const app = createAppScope({
+        seeds: [
+          [
+            IConfigService,
+            {
+              _serviceBrand: undefined,
+              get: (() => ({ notify_parent: notifyParent })) as IConfigService['get'],
+              onDidSectionChange: configChangeEmitter.event,
+            },
+          ],
+          [
+            IOptionalCapabilityPolicy,
+            {
+              _serviceBrand: undefined,
+              onDidChange: capabilityEmitter.event,
+              admit: () => ({ admitted: true, reason: 'admitted' }),
+              choice: () => 'inherit',
+              globalState: () => ({ allowed: true, hostLocked: false, defaultOn: false, origin: 'default', unresolved: false }),
+              load: async () => {},
+            },
+          ],
+          [
+            IShippedAgentProfileManager,
+            {
+              _serviceBrand: undefined,
+              ready: Promise.resolve(),
+              onDidChange: Event.None as Event<void>,
+              status: async () => [],
+              isCleanActivePath: () => false,
+              restoreOriginal: async () => {
+                throw new Error('restoreOriginal is not available in this harness');
+              },
+            },
+          ],
+        ],
+      });
+      const session = app.createChild(LifecycleScope.Session, 'session', {
+        seeds: [
+          [
+            ISessionToolPolicyGate,
+            {
+              _serviceBrand: undefined,
+              get disabledTools() {
+                return gateData.disabledTools;
+              },
+              onDidChange: gateEmitter.event,
+            } satisfies ISessionToolPolicyGate,
+          ],
+          [
+            ISessionDeliveryService,
+            {
+              _serviceBrand: undefined,
+              effectiveMode: () => deliveryMode,
+              onDidChangeEffective: deliveryEmitter.event,
+            },
+          ],
+        ],
+      });
+      const agent = session.createChild(LifecycleScope.Agent, 'agent', {
+        seeds: agentSeeds([[IGammaTool, new SyncDescriptor(GammaTool, [])]]),
+      });
+
+      const activation = agent.accessor.get(IAgentToolActivationService);
+      await activation.activate();
+      expect(agent.accessor.get(IAgentToolRegistryService).resolve('Alpha')).toBeInstanceOf(AlphaTool);
+
+      const IBlockingService = createDecorator<Service>('activationTestBlockingService');
+      class BlockingService extends Service {
+        override async dispose(): Promise<void> {
+          await teardownBlocked;
+          await super.dispose();
+        }
+      }
+      agent.instantiation.provide(IBlockingService, new SyncDescriptor(BlockingService, []));
+      agent.accessor.get(IBlockingService);
+
+      const unexpectedErrors: unknown[] = [];
+      const detachErrorListener = addUnexpectedErrorListener((error) => {
+        unexpectedErrors.push(error);
+      });
+      const disposePromise = agent.dispose();
+      try {
+        configChangeEmitter.fire({
+          domain: 'agents',
+          source: 'set',
+          value: { notify_parent: false },
+          previousValue: { notify_parent: true },
+        });
+        gateEmitter.fire();
+        capabilityEmitter.fire({ sessionId: 'session' });
+        deliveryEmitter.fire('message');
+        runtimeChangeEmitter.fire();
+        expect(unexpectedErrors).toEqual([]);
+      } finally {
+        detachErrorListener();
+        releaseTeardown();
+        await disposePromise;
+        await app.dispose();
+      }
     });
   });
 });

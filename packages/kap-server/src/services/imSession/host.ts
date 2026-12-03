@@ -43,9 +43,11 @@ import {
   reservePrompt,
   sessionMediaOriginalsDir,
   type ContentPart,
+  type ISessionScopeHandle,
   type QuestionRequest,
   type Scope,
   type SessionApprovalRequest,
+  type SessionLease,
 } from '@kiki/agent-core-v2';
 import {
   messageContentSchema,
@@ -333,15 +335,22 @@ class NotificationSessionPorts implements ImSessionPorts {
       return { homeSessionId: home.homeSessionId };
     },
     setHome: async (personaId: string, sessionId: string) => { await this.core.accessor.get(IBotService).setHomeSession(personaId, sessionId); },
-    activity: (sessionId: string) => this.inSession(sessionId, async (session) => {
-      const agent = await ensureMainAgent(session);
-      this.observeReplyDeliveries(agent);
-      const prompt = agent.accessor.get(IAgentPromptService);
-      const loop = agent.accessor.get(IAgentLoopService);
-      const queue = prompt.list();
-      const state = session.accessor.get(ISessionActivityView).state();
-      return { busy: state.busy, pending: state.pendingInteraction, queueLength: queue.pending.length, ...(queue.active === undefined ? {} : { activePromptId: queue.active.id }), ...(loop.status().activeTurnId === undefined ? {} : { activeTurnId: loop.status().activeTurnId }) };
-    }),
+    activity: (sessionId: string) => this.inLiveSession<Awaited<ReturnType<ImSessionPorts['sessions']['activity']>>>(
+      sessionId,
+      'im:activity',
+      async (session) => {
+        const agent = await ensureMainAgent(session);
+        this.observeReplyDeliveries(agent);
+        const prompt = agent.accessor.get(IAgentPromptService);
+        const loop = agent.accessor.get(IAgentLoopService);
+        const queue = prompt.list();
+        const state = session.accessor.get(ISessionActivityView).state();
+        return { busy: state.busy, pending: state.pendingInteraction, queueLength: queue.pending.length, ...(queue.active === undefined ? {} : { activePromptId: queue.active.id }), ...(loop.status().activeTurnId === undefined ? {} : { activeTurnId: loop.status().activeTurnId }) };
+      },
+      () => ({ busy: false, pending: 'none', queueLength: 0 }),
+      undefined,
+      { preserveIdle: true },
+    ),
     submit: (input) => this.submit(input),
     steer: (sessionId, promptId) => {
       if (this.settledSteerPrompts.delete(`${sessionId}:${promptId}`)) return Promise.resolve('queued' as const);
@@ -360,16 +369,21 @@ class NotificationSessionPorts implements ImSessionPorts {
         }
       });
     },
-    abort: (sessionId, promptId, turnId) => this.inSession(sessionId, async (session) => {
-      const agent = await ensureMainAgent(session);
-      let aborted = false;
-      if (promptId !== undefined) {
-        try { aborted = agent.accessor.get(IAgentPromptService).abort(promptId) || aborted; } catch { aborted = aborted || false; }
-      }
-      const loop = agent.accessor.get(IAgentLoopService);
-      if (turnId !== undefined && loop.status().activeTurnId === turnId) aborted = loop.cancel(turnId) || aborted;
-      return aborted;
-    }),
+    abort: (sessionId, promptId, turnId) => this.inLiveSession(
+      sessionId,
+      'im:abort',
+      async (session) => {
+        const agent = await ensureMainAgent(session);
+        let aborted = false;
+        if (promptId !== undefined) {
+          try { aborted = agent.accessor.get(IAgentPromptService).abort(promptId) || aborted; } catch { aborted = aborted || false; }
+        }
+        const loop = agent.accessor.get(IAgentLoopService);
+        if (turnId !== undefined && loop.status().activeTurnId === turnId) aborted = loop.cancel(turnId) || aborted;
+        return aborted;
+      },
+      () => false,
+    ),
     saveMedia: (input) => this.saveMedia(input),
     replace: (sessionId, promptId, content) => this.replaceQueuedPrompt(sessionId, promptId, content),
     retract: (sessionId, promptId) => this.retractQueuedPrompt(sessionId, promptId),
@@ -431,10 +445,10 @@ class NotificationSessionPorts implements ImSessionPorts {
   }
 
   private async createInstance(kind: ImProviderKind, credential: string): Promise<{ instanceId: string }> {
-    const instanceId = `im_${randomUUID().replace(/-/gu, '')}`;
+    const instanceId = `im_${randomUUID().replaceAll(/-/gu, '')}`;
     const purpose = kind === 'telegram' ? 'telegram_bot' : 'im_session';
     const slot = `${instanceId}.${purpose}`;
-    const env = `KIKI_NOTIFY_${slot.toUpperCase().replace(/[^A-Z0-9]+/gu, '_')}`.slice(0, 128);
+    const env = `KIKI_NOTIFY_${slot.toUpperCase().replaceAll(/[^A-Z0-9]+/gu, '_')}`.slice(0, 128);
     const options = kind === 'telegram' ? { token_slot: slot } : { session_kind: kind, token_slot: slot };
     await this.notificationService.upsertInstance(instanceId, {
       provider_id: kind, enabled: true, revision: '1', options,
@@ -454,12 +468,64 @@ class NotificationSessionPorts implements ImSessionPorts {
     return { ok: true, accountId: String(id) };
   }
 
-  private inSession<T>(sessionId: string, work: (session: NonNullable<Parameters<Parameters<typeof withSessionOperation>[2]>[0]>) => Promise<T>, signal?: AbortSignal): Promise<T> {
+  private inSession<T>(
+    sessionId: string,
+    work: (session: ISessionScopeHandle) => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
     return withSessionOperation(this.core, sessionId, async (session) => {
       signal?.throwIfAborted();
       if (session === undefined) throw new Error('unknown_session');
       return work(session);
     }, signal);
+  }
+
+  private async inLiveSession<T>(
+    sessionId: string,
+    reason: string,
+    work: (session: ISessionScopeHandle) => Promise<T>,
+    fallback: () => T,
+    signal?: AbortSignal,
+    options?: { readonly preserveIdle?: boolean },
+  ): Promise<T> {
+    signal?.throwIfAborted();
+    const manager = this.core.accessor.get(ISessionManager);
+    if (manager.acquireLive !== undefined) {
+      const pending = options === undefined
+        ? manager.acquireLive(sessionId, reason)
+        : manager.acquireLive(sessionId, reason, options);
+      const lease = signal === undefined
+        ? await pending
+        : await new Promise<SessionLease | undefined>((resolve, reject) => {
+            const onAbort = (): void => {
+              void pending.then((acquired) => acquired?.dispose()).catch(() => undefined);
+              reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+            };
+            signal.addEventListener('abort', onAbort, { once: true });
+            pending.then(
+              (value) => { signal.removeEventListener('abort', onAbort); resolve(value); },
+              (error) => { signal.removeEventListener('abort', onAbort); reject(error); },
+            );
+            if (signal.aborted) onAbort();
+          });
+      if (lease === undefined) {
+        signal?.throwIfAborted();
+        return fallback();
+      }
+      try {
+        signal?.throwIfAborted();
+        return await work(lease.handle);
+      } finally {
+        await lease.dispose();
+      }
+    }
+    if (typeof manager.get === 'function') {
+      const live = manager.get(sessionId);
+      signal?.throwIfAborted();
+      if (live === undefined) return fallback();
+      return work(live);
+    }
+    return this.inSession(sessionId, work, signal);
   }
 
   private submit(input: Parameters<ImSessionPorts['sessions']['submit']>[0]): Promise<ImSubmitResult> {
@@ -795,66 +861,86 @@ class NotificationSessionPorts implements ImSessionPorts {
   }
 
   private listInteractions(sessionId: string, signal?: AbortSignal) {
-    return this.inSession(sessionId, async (session) => {
-      const approvals: { id: string; expiresAt: number; toolName: string; action: string; ssh?: 'login' | 'host_key' }[] = [];
-      const questions: { id: string; questionIndex: number; expiresAt: number; questionKey: string; options: { id: string; label: string }[]; multi: boolean; allowOther: boolean }[] = [];
-      for (const item of session.accessor.get(ISessionInteractionService).listPending()) {
-        const expiresAt = item.createdAt + DAY_MS;
-        if (Date.now() > expiresAt) continue;
-        if (item.kind === 'approval') {
-          const payload = item.payload as SessionApprovalRequest;
-          approvals.push({ id: item.id, expiresAt, toolName: payload.toolName, action: payload.action, ...(payload.ssh === undefined ? {} : { ssh: payload.ssh.kind }) });
-        } else if (item.kind === 'question') {
-          const payload = item.payload as QuestionRequest;
-          payload.questions.forEach((question, index) => {
-            questions.push({
-              id: item.id, questionIndex: index, expiresAt, questionKey: question.question,
-              options: question.options.map((option, optionIndex) => ({ id: `opt_${index}_${optionIndex}`, label: option.label })),
-              multi: question.multiSelect === true, allowOther: true,
+    return this.inLiveSession(
+      sessionId,
+      'im:list_interactions',
+      async (session) => {
+        const approvals: { id: string; expiresAt: number; toolName: string; action: string; ssh?: 'login' | 'host_key' }[] = [];
+        const questions: { id: string; questionIndex: number; expiresAt: number; questionKey: string; options: { id: string; label: string }[]; multi: boolean; allowOther: boolean }[] = [];
+        for (const item of session.accessor.get(ISessionInteractionService).listPending()) {
+          const expiresAt = item.createdAt + DAY_MS;
+          if (Date.now() > expiresAt) continue;
+          if (item.kind === 'approval') {
+            const payload = item.payload as SessionApprovalRequest;
+            approvals.push({ id: item.id, expiresAt, toolName: payload.toolName, action: payload.action, ...(payload.ssh === undefined ? {} : { ssh: payload.ssh.kind }) });
+          } else if (item.kind === 'question') {
+            const payload = item.payload as QuestionRequest;
+            payload.questions.forEach((question, index) => {
+              questions.push({
+                id: item.id, questionIndex: index, expiresAt, questionKey: question.question,
+                options: question.options.map((option, optionIndex) => ({ id: `opt_${index}_${optionIndex}`, label: option.label })),
+                multi: question.multiSelect === true, allowOther: true,
+              });
             });
-          });
+          }
         }
-      }
-      return { approvals, questions };
-    }, signal);
+        return { approvals, questions };
+      },
+      () => ({ approvals: [], questions: [] }),
+      signal,
+      { preserveIdle: true },
+    );
   }
 
   private decide(input: { sessionId: string; interactionId: string; decision: 'approved' | 'rejected' }, hostKey: boolean) {
-    return this.inSession(input.sessionId, async (session) => {
-      const interactions = session.accessor.get(ISessionInteractionService);
-      const pending = interactions.listPending().find((item) => item.id === input.interactionId);
-      if (pending === undefined) return interactions.isRecentlyResolved(input.interactionId) ? 'resolved' as const : 'expired' as const;
-      if (Date.now() > pending.createdAt + DAY_MS) return 'expired' as const;
-      const payload = pending.payload as SessionApprovalRequest;
-      if (!hostKey && payload.ssh?.kind === 'login') return 'resolved' as const;
-      if (hostKey) {
-        if (payload.ssh?.kind !== 'host_key') return 'resolved' as const;
-        session.accessor.get(ISessionApprovalService).decideSsh(input.interactionId, { decision: input.decision, scope: 'session' });
+    return this.inLiveSession(
+      input.sessionId,
+      hostKey ? 'im:decide_host_key' : 'im:decide_approval',
+      async (session) => {
+        const interactions = session.accessor.get(ISessionInteractionService);
+        const pending = interactions.listPending().find((item) => item.id === input.interactionId);
+        if (pending === undefined) return interactions.isRecentlyResolved(input.interactionId) ? 'resolved' as const : 'expired' as const;
+        if (Date.now() > pending.createdAt + DAY_MS) return 'expired' as const;
+        const payload = pending.payload as SessionApprovalRequest;
+        if (!hostKey && payload.ssh?.kind === 'login') return 'resolved' as const;
+        if (hostKey) {
+          if (payload.ssh?.kind !== 'host_key') return 'resolved' as const;
+          session.accessor.get(ISessionApprovalService).decideSsh(input.interactionId, { decision: input.decision, scope: 'session' });
+          return 'decided' as const;
+        }
+        if (payload.ssh !== undefined) return 'resolved' as const;
+        session.accessor.get(ISessionApprovalService).decide(input.interactionId, { decision: input.decision, scope: 'session' });
         return 'decided' as const;
-      }
-      if (payload.ssh !== undefined) return 'resolved' as const;
-      session.accessor.get(ISessionApprovalService).decide(input.interactionId, { decision: input.decision, scope: 'session' });
-      return 'decided' as const;
-    });
+      },
+      () => 'expired' as const,
+    );
   }
 
   private answerQuestion(input: { sessionId: string; interactionId: string; response: ImQuestionAnswer; previous?: Record<string, string | true> }): Promise<ImAnswerResult> {
-    return this.inSession(input.sessionId, async (session) => {
-      const interactions = session.accessor.get(ISessionInteractionService);
-      const pending = interactions.listPending('question').find((item) => item.id === input.interactionId);
-      if (pending === undefined) return interactions.isRecentlyResolved(input.interactionId) ? 'answered' as const : 'expired' as const;
-      if (Date.now() > pending.createdAt + DAY_MS) return 'expired' as const;
-      const request = pending.payload as QuestionRequest;
-      const previous = input.previous ?? this.pendingAnswers.get(input.interactionId) ?? {};
-      const merged = mergeQuestionAnswers(request.questions, previous, input.response);
-      if (!merged.complete) {
-        this.pendingAnswers.set(input.interactionId, merged.answers);
-        return { result: 'partial' as const, answers: merged.answers };
-      }
-      this.pendingAnswers.delete(input.interactionId);
-      session.accessor.get(ISessionQuestionService).answer(input.interactionId, { answers: merged.answers, method: 'number_key' });
-      return { result: 'answered' as const, answers: merged.answers };
-    });
+    return this.inLiveSession(
+      input.sessionId,
+      'im:answer_question',
+      async (session) => {
+        const interactions = session.accessor.get(ISessionInteractionService);
+        const pending = interactions.listPending('question').find((item) => item.id === input.interactionId);
+        if (pending === undefined) return interactions.isRecentlyResolved(input.interactionId) ? 'answered' as const : 'expired' as const;
+        if (Date.now() > pending.createdAt + DAY_MS) return 'expired' as const;
+        const request = pending.payload as QuestionRequest;
+        const previous = input.previous ?? this.pendingAnswers.get(input.interactionId) ?? {};
+        const merged = mergeQuestionAnswers(request.questions, previous, input.response);
+        if (!merged.complete) {
+          this.pendingAnswers.set(input.interactionId, merged.answers);
+          return { result: 'partial' as const, answers: merged.answers };
+        }
+        this.pendingAnswers.delete(input.interactionId);
+        session.accessor.get(ISessionQuestionService).answer(input.interactionId, { answers: merged.answers, method: 'number_key' });
+        return { result: 'answered' as const, answers: merged.answers };
+      },
+      () => {
+        this.pendingAnswers.delete(input.interactionId);
+        return 'expired' as const;
+      },
+    );
   }
 }
 

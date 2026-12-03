@@ -4,7 +4,7 @@ import { ScopeActivation, registerScopedService, type ISessionScopeHandle } from
 import { defineState } from '#/state/state';
 import type { Tool as KosongTool } from '#/kosong/contract/tool';
 
-import { type IDisposable } from "#/_base/di/lifecycle";
+import { DisposableStore, type IDisposable } from "#/_base/di/lifecycle";
 import { isPromiseLike } from '#/_base/lifecycle/disposer';
 import { onUnexpectedError } from '#/_base/errors/unexpectedError';
 import { IInstantiationService, ref, type LiveRef } from '#/_base/di/instantiation';
@@ -85,6 +85,8 @@ export const mcpDiscoveryWritesReadyKey = defineState<boolean>(
 
 export class AgentMcpService extends Service implements IAgentMcpService {
   declare readonly _serviceBrand: undefined;
+  private closing = false;
+  private readonly externalSubscriptions = this._register(new DisposableStore());
   private readonly mcpTools = new Map<string, McpToolRegistration>();
   private readonly computerSessions = new Map<string, ComputerToolSession>();
   private computerLease: { readonly sessionId: string; readonly agentId: string; readonly policy: IOptionalCapabilityPolicy } | undefined;
@@ -120,11 +122,20 @@ export class AgentMcpService extends Service implements IAgentMcpService {
     @ref(ISessionEphemeralMcpInherit) private readonly ephemeralMcpInherit?: LiveRef<ReadonlySet<string>>,
   ) {
     super();
+    if (this.instantiation.onWillDispose !== undefined) {
+      this._register(this.instantiation.onWillDispose(() => {
+        this.closing = true;
+        const cleared = this.externalSubscriptions.clear();
+        if (isPromiseLike(cleared)) cleared.catch(onUnexpectedError);
+      }));
+    }
     this.sessionOverrides = mcpHandle.selection?.overrides ?? new Map();
     this.sessionOverridesLoaded = mcpHandle.selection?.loaded ?? this.loadSessionOverrides();
     if (mcpHandle.selection !== undefined) mcpHandle.selection.loaded = this.sessionOverridesLoaded;
     this.sessionOverridesReady = this.sessionOverridesLoaded.then(async () => {
+      if (this.closing) return;
       await this.mcpHandle.ready;
+      if (this.closing) return;
       await this.restoreSessionOverrides();
     });
     void this.sessionOverridesReady.catch(onUnexpectedError);
@@ -133,8 +144,8 @@ export class AgentMcpService extends Service implements IAgentMcpService {
     this.states.contributeState(mcpDiscoveryWritesReadyKey);
     this.attachMcpTools();
     if (this.configService.onDidSectionChange !== undefined) {
-      this._register(this.configService.onDidSectionChange((event) => {
-        if (event.domain !== COMPUTER_CONFIG_SECTION) return;
+      this.externalSubscriptions.add(this.configService.onDidSectionChange((event) => {
+        if (this.closing || event.domain !== COMPUTER_CONFIG_SECTION) return;
         setComputerConnectionSelection(
           this.configService.get<ComputerConfig>(COMPUTER_CONFIG_SECTION)?.connection,
           this.computerAdmission?.current,
@@ -144,7 +155,7 @@ export class AgentMcpService extends Service implements IAgentMcpService {
     }
     const capabilityPolicy = this.optionalPolicy();
     if (capabilityPolicy !== undefined) {
-      this._register(capabilityPolicy.onDidChange(() => { this.reopenComputerSessions(); }));
+      this.externalSubscriptions.add(capabilityPolicy.onDidChange(() => { this.reopenComputerSessions(); }));
       this.watchComputerServers(capabilityPolicy);
     }
     this._register(this.registry.registerPreparation(() => this.prepareCapabilities()));
@@ -191,7 +202,9 @@ export class AgentMcpService extends Service implements IAgentMcpService {
   }
 
   private async prepareCapabilities(): Promise<void> {
+    if (this.closing) return;
     await this.waitForInitialLoad();
+    if (this.closing) return;
     const policy = this.toolPolicy.current;
     if (policy === undefined) return;
     const manager = this.mcpHandle.connectionManager;
@@ -394,7 +407,9 @@ export class AgentMcpService extends Service implements IAgentMcpService {
   }
 
   private async restoreSessionOverrides(): Promise<void> {
+    if (this.closing) return;
     const catalog = await this.serverRegistry.list({ cwd: this.workspaceCwd() });
+    if (this.closing) return;
     this.updateSessionServerKeys(catalog);
     const effective = effectiveEntries(catalog);
     for (const entry of catalog) {
@@ -490,8 +505,9 @@ export class AgentMcpService extends Service implements IAgentMcpService {
     for (const entry of this.list()) {
       this.handleMcpServerStatusChange(entry);
     }
-    this._register(
+    this.externalSubscriptions.add(
       this.onStatusChange((entry) => {
+        if (this.closing) return;
         this.refreshErrors.delete(entry.name);
         this.handleMcpServerStatusChange(entry);
       }),
@@ -499,6 +515,7 @@ export class AgentMcpService extends Service implements IAgentMcpService {
   }
 
   private handleMcpServerStatusChange(entry: McpServerEntry): void {
+    if (this.closing) return;
     if (!this.mcpHandle.isBaselineServer(entry.name)) return;
     if (this.sessionServerOff(entry.name)) {
       this.reconnectableServerTools.delete(entry.name);
@@ -539,6 +556,7 @@ export class AgentMcpService extends Service implements IAgentMcpService {
   }
 
   private reopenComputerSessions(): void {
+    if (this.closing) return;
     for (const [serverName, session] of this.computerSessions) {
       const registered = this.registerMcpServer(serverName, session.client, session.tools, session.rawTools, session.enabledNames, session.admitCall);
       void this.dispatcher.dispatch(new ToolListUpdated({
@@ -559,12 +577,14 @@ export class AgentMcpService extends Service implements IAgentMcpService {
     if (store === undefined || typeof store.list !== 'function') return;
     const configStore = store;
     const publish = () => {
+      if (this.closing) return;
       void configStore.list().then((servers) => {
+        if (this.closing) return;
         policy.noteComputerServers(servers);
       }).catch(() => undefined);
     };
     publish();
-    if (typeof configStore.onDidWrite === 'function') this._register(configStore.onDidWrite(() => { publish(); }));
+    if (typeof configStore.onDidWrite === 'function') this.externalSubscriptions.add(configStore.onDidWrite(() => { publish(); }));
   }
 
   private optionalPolicy(): IOptionalCapabilityPolicy | undefined {
@@ -851,6 +871,13 @@ export class AgentMcpService extends Service implements IAgentMcpService {
         ),
       ),
     );
+  }
+
+  override dispose(): void | Promise<void> {
+    this.closing = true;
+    const cleared = this.externalSubscriptions.clear();
+    if (isPromiseLike(cleared)) cleared.catch(onUnexpectedError);
+    return super.dispose();
   }
 }
 
