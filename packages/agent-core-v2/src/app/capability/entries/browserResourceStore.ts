@@ -28,19 +28,24 @@ export type BrowserResourceReporter = (step: string, percent?: number) => void;
 async function grantChromeSandboxAccess(directory: string, signal?: AbortSignal): Promise<void> {
   if (process.platform !== 'win32') return;
   const icacls = join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'icacls.exe');
-  await execFileAsync(icacls, [directory, '/grant', CHROME_SANDBOX_ACE, '/T', '/L', '/Q'], {
-    windowsHide: true, signal, timeout: 30_000,
-  });
+  try {
+    await execFileAsync(icacls, [directory, '/grant', CHROME_SANDBOX_ACE, '/T', '/L', '/Q'], {
+      windowsHide: true, signal, timeout: 30_000,
+    });
+  } catch (error) {
+    signal?.throwIfAborted();
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new Error(`Could not give the Chrome sandbox read access to ${directory}: ${reason}. Reinstall the browser from Kiki's browser settings, or grant ALL APPLICATION PACKAGES read and execute on that folder with icacls.`, { cause: error });
+  }
   await writeFile(join(directory, CHROME_SANDBOX_MARKER), '');
 }
 
-async function repairChromeSandboxAccess(directory: string, signal?: AbortSignal): Promise<void> {
+export async function ensureBrowserChromeSandboxAccess(home: string, signal?: AbortSignal): Promise<void> {
   if (process.platform !== 'win32') return;
-  try {
-    await lstat(join(directory, CHROME_SANDBOX_MARKER));
-    return;
-  } catch { /* marker missing: installed before the grant existed */ }
-  try { await grantChromeSandboxAccess(directory, signal); } catch { /* best effort; retried on the next reuse */ }
+  const directory = browserResourcePaths(home).chromeDirectory;
+  const marked = await lstat(join(directory, CHROME_SANDBOX_MARKER)).then(() => true, () => false);
+  if (marked || await installedBrowserChrome(home) === undefined) return;
+  await grantChromeSandboxAccess(directory, signal);
 }
 
 export function browserResourcePaths(home: string) {
@@ -166,14 +171,15 @@ async function downloadAndInstallChrome(home: string, report: BrowserResourceRep
     const files = Object.fromEntries(await Promise.all(['chrome.exe', 'chrome.dll'].map(async (name) => [name, await digest(join(extracted, 'chrome-win64', name))])));
     await writeFile(join(extracted, 'installed.json'), JSON.stringify({ version, files }));
     signal?.throwIfAborted();
+    await grantChromeSandboxAccess(extracted, signal);
+    signal?.throwIfAborted();
     await promoteResourcePath(extracted, paths.chromeDirectory);
-    await grantChromeSandboxAccess(paths.chromeDirectory, signal);
   } finally { await rm(staging, { recursive: true, force: true }); }
 }
 
 export async function installBrowserChrome(home: string, report: BrowserResourceReporter, fetchImpl: typeof fetch = fetch, signal?: AbortSignal): Promise<void> {
   if (await installedBrowserChrome(home) !== undefined) {
-    await repairChromeSandboxAccess(browserResourcePaths(home).chromeDirectory, signal);
+    await ensureBrowserChromeSandboxAccess(home, signal);
     return;
   }
   await downloadAndInstallChrome(home, report, fetchImpl, signal);

@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createKikiBrowserEntry } from '#/app/capability/entries/kikiBrowser';
 import { onUnexpectedError } from '#/_base/errors/unexpectedError';
-import { BROWSER_DRIVER_FILES, CHROME_METADATA_URL, browserResourcePaths, installedBrowserChrome, installedBrowserDriver, installBrowserChrome, installBrowserDriver, promoteResourcePath, updateBrowserChrome } from '#/app/capability/entries/browserResourceStore';
+import { BROWSER_DRIVER_FILES, CHROME_METADATA_URL, browserResourcePaths, ensureBrowserChromeSandboxAccess, installedBrowserChrome, installedBrowserDriver, installBrowserChrome, installBrowserDriver, promoteResourcePath, updateBrowserChrome } from '#/app/capability/entries/browserResourceStore';
 import type { CapabilityEntryContext } from '#/app/capability/entries/context';
 import { HostProcessService } from '#/os/backends/node-local/hostProcessService';
 import type { IHostProcessService } from '#/os/interface/hostProcess';
@@ -138,6 +138,24 @@ describe('browser components in isolated Kiki home', () => {
     expect(await readExecutableAcl()).toMatch(sandboxRx);
     await updateBrowserChrome(home, () => {}, fetchSource);
     expect(await readExecutableAcl()).toMatch(sandboxRx);
+    execFileSync(icacls, [paths.chromeDirectory, '/remove:g', sandboxSid, '/T', '/Q']);
+    await rm(join(paths.chromeDirectory, '.sandbox-acl'));
+    await ensureBrowserChromeSandboxAccess(home);
+    expect(await readExecutableAcl()).toMatch(sandboxRx);
+  });
+
+  it.skipIf(process.platform !== 'win32')('reports a failed sandbox grant instead of hiding it and keeps the previous install on update', async () => {
+    const paths = browserResourcePaths(home);
+    await installBrowserChrome(home, () => {}, fetchSource);
+    const marker = join(paths.chromeDirectory, '.sandbox-acl');
+    await rm(marker);
+    vi.stubEnv('SystemRoot', join(home, 'missing-system-root'));
+    try {
+      await expect(ensureBrowserChromeSandboxAccess(home)).rejects.toThrow(/Could not give the Chrome sandbox read access/);
+      await expect(readFile(marker)).rejects.toThrow();
+      await expect(updateBrowserChrome(home, () => {}, fetchSource)).rejects.toThrow(/Could not give the Chrome sandbox read access/);
+      expect(await installedBrowserChrome(home)).toMatchObject({ version });
+    } finally { vi.unstubAllEnvs(); }
   });
 
   it('downloads/extracts synthetic Chrome, reports progress and detects later executable corruption', async () => {
