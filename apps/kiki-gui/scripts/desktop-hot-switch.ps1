@@ -130,7 +130,18 @@ function Execution([object]$Server, [string]$Id, [string]$Method, [object[]]$Arg
 
 function Lifecycle([object]$Server, [string]$Action, [bool]$InterruptWork = $false) {
     $body = if ($Action) { @{ action = $Action; server_id = $Server.server_id; consent = $true; interrupt_work = $InterruptWork } } else { $null }
-    Call-Local $Server 'desktop-lifecycle' $body
+    $maxAttempts = if ($Action) { 3 } else { 8 }
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        try {
+            return (Call-Local $Server 'desktop-lifecycle' $body -RetryTransient:(-not [bool]$Action))
+        } catch {
+            if ($attempt -lt $maxAttempts -and ($_.Exception.Message -like '*InstantiationService has been disposed*')) {
+                Start-Sleep -Milliseconds (500 * $attempt)
+                continue
+            }
+            throw
+        }
+    }
 }
 
 function Test-ServerHealthz([object]$Server, [string]$SpaceToken = $null) {

@@ -108,10 +108,8 @@ function fetchWithDispatcher(
   dispatcher: Dispatcher,
   init?: Parameters<typeof fetch>[1],
 ): Promise<Response> {
-  const fetchInit: RequestInit = {
-    ...init,
-    dispatcher: dispatcher as unknown as NonNullable<RequestInit['dispatcher']>,
-  };
+  const fetchInit: RequestInit = { ...init };
+  Reflect.set(fetchInit, 'dispatcher', dispatcher);
   return globalThis.fetch(input, fetchInit);
 }
 

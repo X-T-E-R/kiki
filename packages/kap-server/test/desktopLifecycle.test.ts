@@ -492,4 +492,47 @@ describe('desktop-managed shared lifecycle', () => {
       await rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
     }
   });
+
+  it('skips concurrently disposed sessions in desktopPendingWork without failing GET /api/desktop-lifecycle', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'kap-desktop-lifecycle-disposed-'));
+    let server: RunningServer | undefined;
+    try {
+      vi.stubEnv('KIKI_SEARCH_DISABLED', '1');
+      server = await startServer({
+        hostIdentity: TEST_HOST_IDENTITY,
+        host: '127.0.0.1',
+        port: 0,
+        homeDir: root,
+        env: { ...process.env, KIKI_DESKTOP_BUNDLED: '1' },
+        logLevel: 'silent',
+      });
+      const created = await call(server, '/api/sessions', { metadata: { cwd: root } });
+      expect(created.code).toBe(0);
+      const sessionId = (created.data as { id: string }).id;
+      const manager = server.core.accessor.get(ISessionManager);
+      const session = manager.get(sessionId)!;
+      const origList = manager.list.bind(manager);
+      const disposedStub = {
+        id: 'session_disposed_race',
+        kind: 'session' as const,
+        accessor: {
+          get: () => {
+            throw new Error('InstantiationService has been disposed');
+          },
+        },
+        dispose: () => {},
+      };
+      vi.spyOn(manager, 'list').mockImplementation(() => [disposedStub, ...origList()]);
+
+      const response = await call(server, '/api/desktop-lifecycle');
+      expect(response.code).toBe(0);
+      const parsed = desktopLifecycleStateSchema.parse(response.data);
+      expect(parsed.work_pending).not.toContain('session_disposed_race');
+      expect(session.id).toBe(sessionId);
+    } finally {
+      vi.restoreAllMocks();
+      await server?.close();
+      await rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    }
+  });
 });

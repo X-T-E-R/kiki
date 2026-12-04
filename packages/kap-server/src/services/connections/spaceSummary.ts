@@ -67,9 +67,14 @@ export class SpaceSummaryProjection {
   read(): SpaceSummary {
     let busy = 0; let needsYou = 0;
     for (const session of this.core.accessor.get(ISessionManager).list()) {
-      const state = session.accessor.get(ISessionActivityView).state();
-      if (state.busy) busy += 1;
-      if (state.pendingInteraction !== 'none') needsYou += 1;
+      try {
+        const state = session.accessor.get(ISessionActivityView).state();
+        if (state.busy) busy += 1;
+        if (state.pendingInteraction !== 'none') needsYou += 1;
+      } catch (error) {
+        if (error instanceof Error && error.message.includes('InstantiationService has been disposed')) continue;
+        throw error;
+      }
     }
     return {
       online: true,

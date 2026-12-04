@@ -672,4 +672,46 @@ describe('ErrorTelemetryAppender', () => {
       rmSync(homeDir, { recursive: true, force: true });
     }
   });
+
+  it('suppresses repeated identical error signatures within the dedupe window while letting distinct or expired signatures through', async () => {
+    let clock = 1_700_000_000_000;
+    const sent: ErrorTelemetryBatchPayload[] = [];
+    const appender = new ErrorTelemetryAppender({
+      getConfig: () => ({
+        enabled: true,
+        endpoint: 'https://api.example.test/v1/kiki/telemetry',
+        flush_interval_ms: 60_000,
+        max_batch_size: 20,
+      }),
+      resolveBearerToken: () => undefined,
+      getClientId: async () => 'cid-dedupe',
+      fetchFn: vi.fn<typeof fetch>(async (_input, init) => {
+        sent.push(JSON.parse(typeof init?.body === 'string' ? init.body : '') as ErrorTelemetryBatchPayload);
+        return new Response(null, { status: 204 });
+      }),
+      kikiVersion: '0.7.3',
+      dedupeWindowMs: 60_000,
+      now: () => clock,
+    });
+
+    for (let i = 0; i < 60; i += 1) {
+      appender.track('session_load_failed', { reason: 'storage.locked' });
+      clock += 900;
+    }
+    appender.track('session_load_failed', { reason: 'storage.corrupted' });
+    await appender.flush();
+
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.events).toHaveLength(2);
+    expect(sent[0]!.events[0]!.message_redacted).toBe('storage.locked');
+    expect(sent[0]!.events[1]!.message_redacted).toBe('storage.corrupted');
+
+    clock += 10_000;
+    appender.track('session_load_failed', { reason: 'storage.locked' });
+    await appender.shutdown();
+
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.events).toHaveLength(1);
+    expect(sent[1]!.events[0]!.message_redacted).toBe('storage.locked');
+  });
 });

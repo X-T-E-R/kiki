@@ -30,6 +30,8 @@ const MAX_QUEUE_SIZE = 200;
 const REQUEST_TIMEOUT_MS = 5000;
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 2000;
 const MAX_IDENTIFIER_LENGTH = 128;
+const DEFAULT_DEDUPE_WINDOW_MS = 60_000;
+const MAX_DEDUPE_SIGNATURES = 512;
 
 const ERROR_EVENT_NAME_PATTERN = /(?:^error$|_error$|_failed$|^error_|^api_error$)/i;
 
@@ -223,11 +225,27 @@ export interface ErrorTelemetryAppenderOptions {
   readonly getClientId: () => Promise<string>;
   readonly fetchFn?: typeof fetch;
   readonly kikiVersion?: string;
+  readonly dedupeWindowMs?: number;
+  readonly now?: () => number;
+}
+
+function errorTelemetrySignature(entry: SanitizedErrorTelemetryEvent): string {
+  return [
+    entry.category,
+    entry.event,
+    entry.error_code ?? '',
+    entry.status_code ?? '',
+    entry.model_id ?? '',
+    entry.provider_id ?? '',
+    entry.tool_name ?? '',
+    entry.message_redacted ?? '',
+  ].join('\u001F');
 }
 
 /** Batched, opt-in HTTP appender that ships sanitized error telemetry when explicitly enabled. */
 export class ErrorTelemetryAppender implements ITelemetryAppender {
   private readonly queue: SanitizedErrorTelemetryEvent[] = [];
+  private readonly recentSignatures = new Map<string, number>();
   private timer: ReturnType<typeof setTimeout> | undefined;
   private inflight: Promise<void> | undefined;
   private closed = false;
@@ -238,7 +256,7 @@ export class ErrorTelemetryAppender implements ITelemetryAppender {
     if (this.closed) return;
     const config = this.activeConfig();
     if (config === undefined) return;
-    const projected = projectErrorTelemetryEvent(event, properties);
+    const projected = projectErrorTelemetryEvent(event, properties, new Date(this.nowMs()));
     if (projected === undefined) return;
     this.enqueue(projected, config);
   }
@@ -247,13 +265,14 @@ export class ErrorTelemetryAppender implements ITelemetryAppender {
     if (this.closed) return;
     const config = this.activeConfig();
     if (config === undefined) return;
-    this.enqueue(projectUnexpectedErrorEvent(err), config);
+    this.enqueue(projectUnexpectedErrorEvent(err, new Date(this.nowMs())), config);
   }
 
   onConfigChanged(): void {
     if (this.activeConfig() === undefined) {
       this.clearTimer();
       this.queue.length = 0;
+      this.recentSignatures.clear();
     }
   }
 
@@ -308,7 +327,34 @@ export class ErrorTelemetryAppender implements ITelemetryAppender {
     return config as ErrorTelemetryConfig & { readonly endpoint: string };
   }
 
+  private nowMs(): number {
+    return this.options.now ? this.options.now() : Date.now();
+  }
+
+  private shouldSuppressDuplicate(entry: SanitizedErrorTelemetryEvent): boolean {
+    const windowMs = this.options.dedupeWindowMs ?? DEFAULT_DEDUPE_WINDOW_MS;
+    if (windowMs <= 0) return false;
+    const now = this.nowMs();
+    const key = errorTelemetrySignature(entry);
+    const lastSeen = this.recentSignatures.get(key);
+    if (lastSeen !== undefined && now - lastSeen < windowMs) {
+      return true;
+    }
+    this.recentSignatures.delete(key);
+    this.recentSignatures.set(key, now);
+    if (this.recentSignatures.size > MAX_DEDUPE_SIGNATURES) {
+      for (const [candidate, ts] of this.recentSignatures) {
+        if (now - ts >= windowMs || this.recentSignatures.size > MAX_DEDUPE_SIGNATURES) {
+          this.recentSignatures.delete(candidate);
+        }
+        if (this.recentSignatures.size <= MAX_DEDUPE_SIGNATURES) break;
+      }
+    }
+    return false;
+  }
+
   private enqueue(entry: SanitizedErrorTelemetryEvent, config: ErrorTelemetryConfig & { readonly endpoint: string }): void {
+    if (this.shouldSuppressDuplicate(entry)) return;
     if (this.queue.length >= MAX_QUEUE_SIZE) {
       this.queue.shift();
     }

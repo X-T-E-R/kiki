@@ -9,31 +9,45 @@ import { writePrivateFile } from '../services/auth/privateFiles';
 const PREPARED_PROMPT_SUBMIT_RE = /^\/api\/sessions\/[^/]+\/prompts$/;
 const PREPARED_CONTROL_RE = /^\/api\/sessions\/[^/]+\/(?:approvals\/[^/]+|questions\/[^/]+|prompts\/[^/]+:abort|agents\/[^/]+\/model-switches\/[^/]+)$/;
 
+function isDisposedContainerError(error: unknown): boolean {
+  return error instanceof Error && error.message.includes('InstantiationService has been disposed');
+}
+
 export function desktopPendingWork(core: Scope): string[] {
   const sessions = core.accessor.get(ISessionManager);
   return [...new Set([...sessions.list(), ...sessions.listEphemeral()])].filter(session => {
-    if (session.accessor.get(ISessionActivityView).state().pendingInteraction !== 'none') return true;
-    const control = session.accessor.get(ISessionExecutionControl);
-    if (control.isPausing()) return true;
-    const paused = control.isDurablyPaused();
-    for (const agent of session.accessor.get(IAgentLifecycleService).list()) {
-      const observed = agent.accessor.get(IAgentActivityView)?.state();
-      if (observed?.background.some(item => item.kind === 'compaction') === true) return true;
-      const loopService = agent.accessor.get(IAgentLoopService);
-      const loop = loopService.status();
-      const prompt = agent.accessor.get(IAgentPromptService);
-      const queue = prompt.list();
-      const execution = agent.accessor.get(IAgentExecutionService).status();
-      const tasks = agent.accessor.get(IAgentTaskService);
-      const parked = paused && loop.executionPaused && control.resumePoint(agent.id)?.turnId === loop.activeTurnId;
-      if (loop.finalizing || loop.persistenceFailure || queue.launching !== undefined) return true;
-      if (!parked && (observed?.turn !== undefined || loop.state === 'running' || queue.active !== undefined ||
-        execution.state === 'starting' || execution.state === 'running' || execution.state === 'cancelling')) return true;
-      if (paused ? ((loopService.hasQueuedWorkPreventingPausedExit?.() ?? loop.hasPendingRequests) ||
-        (tasks.hasWorkPreventingPausedExit?.() ?? tasks.hasUnfinishedWork()))
-        : (prompt.hasReadyPending() || loop.hasPendingRequests || queue.pending.length > 0 || tasks.hasUnfinishedWork())) return true;
+    try {
+      if (session.accessor.get(ISessionActivityView).state().pendingInteraction !== 'none') return true;
+      const control = session.accessor.get(ISessionExecutionControl);
+      if (control.isPausing()) return true;
+      const paused = control.isDurablyPaused();
+      for (const agent of session.accessor.get(IAgentLifecycleService).list()) {
+        try {
+          const observed = agent.accessor.get(IAgentActivityView)?.state();
+          if (observed?.background.some(item => item.kind === 'compaction') === true) return true;
+          const loopService = agent.accessor.get(IAgentLoopService);
+          const loop = loopService.status();
+          const prompt = agent.accessor.get(IAgentPromptService);
+          const queue = prompt.list();
+          const execution = agent.accessor.get(IAgentExecutionService).status();
+          const tasks = agent.accessor.get(IAgentTaskService);
+          const parked = paused && loop.executionPaused && control.resumePoint(agent.id)?.turnId === loop.activeTurnId;
+          if (loop.finalizing || loop.persistenceFailure || queue.launching !== undefined) return true;
+          if (!parked && (observed?.turn !== undefined || loop.state === 'running' || queue.active !== undefined ||
+            execution.state === 'starting' || execution.state === 'running' || execution.state === 'cancelling')) return true;
+          if (paused ? ((loopService.hasQueuedWorkPreventingPausedExit?.() ?? loop.hasPendingRequests) ||
+            (tasks.hasWorkPreventingPausedExit?.() ?? tasks.hasUnfinishedWork()))
+            : (prompt.hasReadyPending() || loop.hasPendingRequests || queue.pending.length > 0 || tasks.hasUnfinishedWork())) return true;
+        } catch (error) {
+          if (isDisposedContainerError(error)) continue;
+          throw error;
+        }
+      }
+      return false;
+    } catch (error) {
+      if (isDisposedContainerError(error)) return false;
+      throw error;
     }
-    return false;
   }).map(session => session.id);
 }
 
