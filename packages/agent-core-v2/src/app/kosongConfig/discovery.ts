@@ -35,6 +35,7 @@ export const discoveredProviderModelsSchema = z.object({
   fetched_at: z.number().int().min(0).nullable(),
   attempted_at: z.number().int().min(0),
   failure_reason: z.string().min(1).optional(),
+  source: z.literal('local_codex_cache').optional(),
   models: z.array(discoveredModelSchema),
 });
 export type DiscoveredProviderModels = z.infer<typeof discoveredProviderModelsSchema>;
