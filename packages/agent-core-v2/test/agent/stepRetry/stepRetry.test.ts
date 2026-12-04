@@ -1738,7 +1738,7 @@ describe('stepRetry binding lookup', () => {
 
   async function exhaustAttempts(): Promise<number> {
     let attempts = 1;
-    while (context.test(handler)) {
+    while (handler.match(context) === true) {
       const recovery = handler.handle(context);
       await vi.runAllTimersAsync();
       if (!(await recovery)) break;
