@@ -1057,9 +1057,12 @@ export function ProviderFields({
         }
         const suggestions = result.discovered?.find((group) => group.provider_id === refreshProviderId);
         if (suggestions !== undefined) {
+          const cacheDate = suggestions.fetched_at === null ? '' : new Date(suggestions.fetched_at).toLocaleDateString(locale);
           setProbeFeedback({ tone: 'success', text: suggestions.models.length === 0
             ? t('st.fetchModels.noNewSuggestions')
-            : t('st.fetchModels.suggestions', { count: suggestions.models.length }) });
+            : suggestions.source === 'local_codex_cache'
+              ? t('st.fetchModels.localCodexCache', { count: suggestions.models.length, date: cacheDate })
+              : t('st.fetchModels.suggestions', { count: suggestions.models.length }) });
           return;
         }
         setProbeFeedback(result.unchanged.includes(refreshProviderId)

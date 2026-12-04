@@ -1,3 +1,7 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { KIMI_CODE_PROVIDER_NAME } from '@kiki/oauth';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -311,6 +315,60 @@ describe('manual provider discovery', () => {
       expect(fetchMock).not.toHaveBeenCalled();
       expect(events.published).toEqual([]);
     } finally { await host.dispose(); }
+  });
+
+  it('offers visible models from the linked Codex home as suggestions on a static connection without changing config', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const codexHome = await mkdtemp(join(tmpdir(), 'codex-home-'));
+    const codex = {
+      type: 'openai_responses',
+      baseUrl: 'https://chatgpt.example.test/backend-api/codex',
+      modelSource: 'static',
+      oauth: {
+        storage: 'file',
+        key: 'oauth/openai-codex',
+        source: { kind: 'local_original', provider: 'openai-codex', homeDir: codexHome, storageBackend: 'file', accountId: 'acct-1' },
+      },
+    };
+    const { host, discovery, events, models } = await createHost({
+      providers: { 'managed:openai-codex': codex },
+      models: { 'codex/mine': { provider: 'managed:openai-codex', model: 'gpt-6-sol', maxContextSize: 1000 } },
+    });
+    try {
+      const missing = await discovery.refreshProviderModels({ providerId: 'managed:openai-codex' });
+      expect(missing.failed).toEqual([{ provider: 'managed:openai-codex', reason: expect.stringContaining('models_cache.json') }]);
+
+      await writeFile(join(codexHome, 'models_cache.json'), JSON.stringify({
+        fetched_at: '2026-11-19T01:40:40Z',
+        models: [
+          { slug: 'gpt-6-sol', visibility: 'list', context_window: 272000 },
+          { slug: 'gpt-6.2-sol', visibility: 'list', context_window: 500000, supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }], default_reasoning_level: 'high' },
+          { slug: 'gpt-secret', visibility: 'hide' },
+        ],
+      }));
+      const before = structuredClone(models.list());
+      const result = await discovery.refreshProviderModels({ providerId: 'managed:openai-codex' });
+      expect(result.changed).toEqual([]);
+      expect(result.failed).toEqual([]);
+      expect(result.discovered).toEqual([{
+        provider_id: 'managed:openai-codex',
+        fetched_at: Date.parse('2026-11-19T01:40:40Z'),
+        attempted_at: expect.any(Number),
+        source: 'local_codex_cache',
+        models: [{
+          remote_id: 'gpt-6.2-sol', max_context_size: 500000, default_effort: 'high',
+          capabilities: ['thinking', 'tool_use'], support_efforts: ['low', 'high'],
+        }],
+      }]);
+      expect((await discovery.listDiscoveredModels()).items.map((group) => group.provider_id)).toEqual(['managed:openai-codex']);
+      expect(models.list()).toEqual(before);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(events.published).toHaveLength(1);
+    } finally {
+      await host.dispose();
+      await rm(codexHome, { recursive: true, force: true });
+    }
   });
 
   it('rejects a persisted sibling registry key before grouped retry candidates can fetch', async () => {
