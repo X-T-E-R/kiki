@@ -488,6 +488,8 @@ async function typeQuery(container: HTMLDivElement, text: string): Promise<void>
   await act(async () => {
     setter?.call(input, text);
     input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, CONTENT_SEARCH_DEBOUNCE_MS + 20));
   });
 }
