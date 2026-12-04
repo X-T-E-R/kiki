@@ -727,6 +727,7 @@ export const stCoreEn = {
   'st.exp.workPresets.name': 'Space work modes',
   'st.fetchModels.button': 'Test connection & pull models',
   'st.fetchModels.networkError': 'Could not reach that address (network unreachable, wrong URL, or blocked by the desktop security policy).',
+  'st.fetchModels.localCodexCache': 'Listed {count} models from this computer’s Codex cache (saved {date}), not from a live request. Pick one in the model list and save to add it.',
   'st.fetchModels.noNewSuggestions': 'Fetched the provider list — no new suggestions.',
   'st.fetchModels.serverChanged': 'Refresh completed. {added} added, {removed} removed.',
   'st.fetchModels.serverUnchanged': 'Refresh completed. Catalog unchanged.',
