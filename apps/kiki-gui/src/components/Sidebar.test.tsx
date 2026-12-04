@@ -2720,6 +2720,45 @@ describe('Sidebar workspace groups', () => {
     await act(async () => { container.querySelector<HTMLButtonElement>('[data-session-groups-fold-all]')!.click(); });
     expect(container.querySelectorAll('[data-session-row]')).toHaveLength(0);
   });
+
+  it('keeps a stuck group header at the top of the list when its group is folded and unfolded', async () => {
+    const wsC = workspace('ws_c', 'gamma');
+    const makeGroupSessions = (wsId: string, prefix: string, count: number) =>
+      Array.from({ length: count }, (_, idx) => ({ ...session(`${prefix}${idx}`), workspace_id: wsId }));
+    const aItems = makeGroupSessions('ws_a', 'a', 5);
+    const bItems = makeGroupSessions('ws_b', 'b', 12);
+    const cItems = makeGroupSessions('ws_c', 'c', 5);
+    const { container } = await mount({
+      ...grouped(),
+      sessions: [...aItems, ...bItems, ...cItems],
+      workspaceOptions: [wsA, wsB, wsC],
+      sessionGroups: [
+        { key: 'ws_a', label: 'alpha', items: aItems },
+        { key: 'ws_b', label: 'beta', items: bItems },
+        { key: 'ws_c', label: 'gamma', items: cItems },
+      ],
+    });
+    const block = (key: string) => container.querySelector<HTMLElement>(`[data-session-group-block="${key}"]`)!;
+    const startOf = (key: string) => Number(/translateY\((-?\d+(?:\.\d+)?)px\)/.exec(block(key).parentElement!.style.transform)![1]);
+    const listEl = container.querySelector<HTMLElement>('[data-session-list]')!;
+    const headerStart = startOf('ws_b');
+    await act(async () => {
+      listEl.scrollTop = headerStart + 120;
+      listEl.dispatchEvent(new Event('scroll'));
+    });
+    expect(block('ws_b').parentElement?.hasAttribute('data-sticky-active')).toBe(true);
+    const stuckAtTop = vi.spyOn(block('ws_b'), 'getBoundingClientRect').mockReturnValue({ top: 0 } as DOMRect);
+
+    await act(async () => { container.querySelector<HTMLButtonElement>('button[data-session-group="ws_b"]')!.click(); });
+    expect(Object.hasOwn(block('ws_b').dataset, "sessionGroupFolded")).toBe(true);
+    expect(listEl.scrollTop).toBe(headerStart);
+
+    stuckAtTop.mockRestore();
+    vi.spyOn(block('ws_b'), 'getBoundingClientRect').mockReturnValue({ top: 0 } as DOMRect);
+    await act(async () => { container.querySelector<HTMLButtonElement>('button[data-session-group="ws_b"]')!.click(); });
+    expect(Object.hasOwn(block('ws_b').dataset, "sessionGroupFolded")).toBe(false);
+    expect(listEl.scrollTop).toBe(headerStart);
+  });
 });
 
 describe('Sidebar room rows', () => {

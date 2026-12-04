@@ -2959,7 +2959,7 @@ export function Sidebar({
   const toggleGroupCollapsed = useCallback((key: string) => {
     const list = listRef.current;
     const header = list === null ? undefined : [...list.querySelectorAll<HTMLElement>('[data-session-group-block]')]
-      .find((node) => node.getAttribute('data-session-group-block') === key);
+      .find((node) => node.dataset['sessionGroupBlock'] === key);
     if (list !== null && header !== undefined) {
       foldAnchorRef.current = { key, offset: header.getBoundingClientRect().top - list.getBoundingClientRect().top };
     }
@@ -3018,17 +3018,6 @@ export function Sidebar({
     scrollTopRef.current = 0;
     visibleAnchorRef.current = null;
   }, [search.active, scopeId]);
-  useLayoutEffect(() => {
-    const anchor = foldAnchorRef.current;
-    foldAnchorRef.current = null;
-    const list = listRef.current;
-    if (anchor === null || list === null) return;
-    const header = [...list.querySelectorAll<HTMLElement>('[data-session-group-block]')]
-      .find((node) => node.getAttribute('data-session-group-block') === anchor.key);
-    if (header === undefined) return;
-    const shift = header.getBoundingClientRect().top - list.getBoundingClientRect().top - anchor.offset;
-    if (shift !== 0) list.scrollTop += shift;
-  }, [collapsedGroups]);
 
   // Legacy host fallback tree (unused when server supports `sidebar_groups`).
   const sessionTree = useMemo(() => {
@@ -3637,6 +3626,27 @@ export function Sidebar({
     const prevKeys = prevEntryKeysRef.current;
     const nextKeys = flatSessionEntries.map((entry) => entry.key);
     prevEntryKeysRef.current = nextKeys;
+    const fold = foldAnchorRef.current;
+    foldAnchorRef.current = null;
+    if (fold !== null && scroller !== null) {
+      let headerTop: number | undefined;
+      if (listWindowed) {
+        const metric = listVirtualizer.measurementsCache[nextKeys.indexOf(`hdr:${fold.key}`)];
+        if (metric !== undefined) headerTop = metric.start;
+      } else {
+        const header = [...scroller.querySelectorAll<HTMLElement>('[data-session-group-block]')]
+          .find((node) => node.dataset['sessionGroupBlock'] === fold.key);
+        if (header !== undefined) headerTop = scroller.scrollTop + header.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+      }
+      if (headerTop !== undefined) {
+        const targetTop = Math.max(0, Math.round(headerTop - fold.offset));
+        if (Math.abs(targetTop - scroller.scrollTop) > 1) {
+          scroller.scrollTop = targetTop;
+          scrollTopRef.current = targetTop;
+        }
+      }
+      visibleAnchorRef.current = null;
+    }
     if (!listWindowed || scroller === null || scroller.scrollTop <= 0) {
       visibleAnchorRef.current = null;
       return;
