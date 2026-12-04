@@ -57,7 +57,12 @@ import { agentHookDirectories, resolveHookBinding } from '../internal/bindingCon
 import { blockDecision } from '../internal/matchHooks';
 import { extractHookPromptText, extractHookTextParts, extractOriginChannel } from '../internal/rules';
 import type { HookDef, HookMatcherValue } from '../internal/types';
-import { failureHookInput, permitsFailureContinuation, MAX_FAILURE_RECOVERIES_PER_STREAK } from '../internal/failureRecovery';
+import {
+  failureHookInput,
+  permitsFailureContinuation,
+  requiresNewMessageContinuation,
+  MAX_FAILURE_RECOVERIES_PER_STREAK,
+} from '../internal/failureRecovery';
 import { ISessionHookWorkspace } from '../session/hookRules';
 import { ISessionExternalHooksService } from '../session/sessionExternalHooks';
 import {
@@ -646,14 +651,21 @@ export class AgentExternalHooksService extends Service implements IAgentExternal
     }
     signal.throwIfAborted();
     if (!recoverable || results.some((result) => result.action === 'block')) return false;
+    const requireNewMessage = requiresNewMessageContinuation(payload);
     const messages = new Set(results.flatMap(({ recovery }) => {
       if (recovery === undefined) return [];
-      return [recovery.action === 'retry' || (recovery.action === 'auto' && !hasPartialOutput)
+      if (recovery.action === 'retry') return [undefined];
+      const trimmed = typeof recovery.userMessage === 'string' ? recovery.userMessage.trim() : '';
+      if (requireNewMessage) {
+        return [recovery.action === 'continue' && trimmed.length > 0 ? recovery.userMessage : undefined];
+      }
+      return [recovery.action === 'auto' && !hasPartialOutput
         ? undefined
-        : recovery.userMessage];
+        : (trimmed.length > 0 ? recovery.userMessage : undefined)];
     }));
     if (messages.size !== 1) return false;
     const [userMessage] = messages;
+    if (requireNewMessage && userMessage === undefined) return false;
     this.failureRecoveries += 1;
     this.observedFailureTurnId = undefined;
     if (userMessage !== undefined) {

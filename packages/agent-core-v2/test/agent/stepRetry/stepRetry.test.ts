@@ -15,6 +15,7 @@ import {
   APIProviderOverloadedError,
   APIProviderRateLimitError,
   APIStatusError,
+  ChatProviderError,
   requestDeliveryProvenance,
 } from '#/kosong/contract/errors';
 import { AnthropicChatProvider } from '#/kosong/provider/bases/anthropic/anthropic';
@@ -1551,6 +1552,40 @@ data: ${JSON.stringify({ error })}
     expect(result.error).toMatchObject({ statusCode: 429, message: 'slow down', requestId: 'req-429' });
     expect(requestDeliveryProvenance(result.error)).toBe('executed');
   });
+
+  it.each([
+    ['provider_stream', false],
+    ['provider_stream', undefined],
+    ['provider_event', false],
+    ['provider_http', false],
+  ] as const)(
+    'does not retry antigravity_malformed_response on %s (upstream_retryable=%s) even under infinite retry',
+    async (errorSource, upstreamRetryable) => {
+      vi.stubEnv('KIKI_INFINITE_RETRY', 'true');
+      vi.useFakeTimers();
+      let calls = 0;
+      ctx = createRetryTestAgent(
+        llmGenerateServices(async () => {
+          calls += 1;
+          throw new ChatProviderError('The upstream returned a malformed response.', undefined, {
+            details: {
+              errorSource,
+              upstreamErrorType: 'api_error',
+              upstreamErrorCode: 'antigravity_malformed_response',
+              ...(upstreamRetryable === undefined ? {} : { upstream_retryable: upstreamRetryable }),
+            },
+          });
+        }),
+        { initialConfig: { retry: { policies: [{ match: '.*', retry: true, maxAttempts: 3, backoff: 1 }] } } },
+      );
+
+      const result = await runTurn(1);
+
+      expect(result.type).toBe('failed');
+      expect(calls).toBe(1);
+      expect(rpcEvents('turn.step.retrying')).toEqual([]);
+    },
+  );
 });
 
 function deliveryStream(
@@ -1703,7 +1738,7 @@ describe('stepRetry binding lookup', () => {
 
   async function exhaustAttempts(): Promise<number> {
     let attempts = 1;
-    while (handler.match(context)) {
+    while (context.test(handler)) {
       const recovery = handler.handle(context);
       await vi.runAllTimersAsync();
       if (!(await recovery)) break;

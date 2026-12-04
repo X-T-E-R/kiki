@@ -21,7 +21,7 @@ function isDisallowedUpstreamFailure(event) {
   const details = event.error_details;
   const status = details?.statusCode ?? details?.upstreamStatus;
   if (typeof status === 'number' && status >= 400 && status < 500) return true;
-  if (event.upstream_error_code != null && event.upstream_error_code !== 'gateway_stream_terminal_error') {
+  if (event.upstream_error_code !== null && event.upstream_error_code !== undefined && event.upstream_error_code !== 'gateway_stream_terminal_error') {
     return true;
   }
   return false;
@@ -30,7 +30,7 @@ function isDisallowedUpstreamFailure(event) {
 export function recoveryFor(event) {
   if (event.hook_event_name !== 'StopFailure' || event.recoverable !== true || event.recovery_attempts !== 0) return undefined;
   const missingTerminal = event.upstream_error_code === 'antigravity_missing_terminal' || (
-    event.upstream_error_code == null &&
+    (event.upstream_error_code === null || event.upstream_error_code === undefined) &&
     event.error_code === 'provider.api_error' &&
     typeof event.error_message === 'string' &&
     MISSING_TERMINAL_MESSAGE_RE.test(event.error_message)
@@ -43,12 +43,13 @@ export function recoveryFor(event) {
       event.error_code === 'provider.timeout' ||
       (event.error_code === 'provider.api_error' && event.error_details?.request_delivery === 'ambiguous')
     );
+  const malformedResponse = event.upstream_error_code === 'antigravity_malformed_response';
   const argonFailure = TARGET_MODEL_ALIASES.has(event.model_alias) && (
     event.upstream_error_code === 'gateway_stream_terminal_error' ||
     exhaustedConnectionDrop
   );
-  if (!missingTerminal && !argonFailure) return undefined;
-  const recovery = event.has_partial_output === true
+  if (!missingTerminal && !malformedResponse && !argonFailure) return undefined;
+  const recovery = malformedResponse || event.has_partial_output === true
     ? { action: 'continue', userMessage: '继续' }
     : { action: 'retry' };
   return { hookSpecificOutput: { recovery } };

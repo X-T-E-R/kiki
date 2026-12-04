@@ -43,7 +43,7 @@ import {
   providerStreamErrorDetails,
   throwIfAbortError,
 } from '#/kosong/contract/errors';
-import { attachErrorDetails, Error2, markOpaqueCauseBoundary } from '#/_base/errors/errors';
+import { attachErrorDetails, Error2, markOpaqueCauseBoundary, readAttachedErrorDetails } from '#/_base/errors/errors';
 import { RequestIdentityErrors } from '#/kosong/requestIdentity/errors';
 import type {
   ContentPart,
@@ -684,14 +684,18 @@ function convertAnthropicSdkError(
   }
   if (error instanceof AnthropicAPIError && typeof error.status === 'number') {
     const reqId = error.requestID ?? null;
-    return noteExplicitUpstreamRetryDenial(markProviderHttpError(normalizeAPIStatusError(
+    const normalized = normalizeAPIStatusError(
       error.status,
       error.message,
       reqId,
       parseRetryAfterMs(error.headers),
       parseTraceId(error.headers),
       error.error,
-    ), anthropicStreamErrorCode(error.error)), error.error, error.headers);
+    );
+    const streamCode = anthropicStreamErrorCode(error.error);
+    const normalizedCode = readAttachedErrorDetails(normalized)?.['upstreamErrorCode'];
+    const httpCode = streamCode ?? (normalizedCode === 'antigravity_malformed_response' ? normalizedCode : undefined);
+    return noteExplicitUpstreamRetryDenial(markProviderHttpError(normalized, httpCode), error.error, error.headers);
   }
   if (error instanceof AnthropicAPIError) {
     const permanentStatus = permanentAnthropicStreamStatus(anthropicStreamErrorType(error));

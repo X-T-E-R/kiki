@@ -563,14 +563,23 @@ const NON_CONTINUABLE_PROVIDER_CODES: ReadonlySet<string> = new Set([
   'antigravity_soft_safety',
   'antigravity_safety_streak_aborted',
   'antigravity_session_safety_circuit',
-  'antigravity_malformed_response',
   'antigravity_upstream_terminal_error',
 ]);
 
 const NON_RETRYABLE_PROVIDER_CODES: ReadonlySet<string> = new Set([
   ...NON_CONTINUABLE_PROVIDER_CODES,
+  'antigravity_malformed_response',
   'gateway_stream_terminal_error',
 ]);
+
+function isProviderNamedNonRetryableCode(
+  details: Readonly<Record<string, unknown>>,
+  code: string,
+): boolean {
+  const source = details['errorSource'];
+  if (source === 'provider_event' || source === 'provider_http') return true;
+  return code === 'antigravity_malformed_response' && source === 'provider_stream';
+}
 
 /** Checks explicit same-request retry denials on the original error and its cause chain. */
 export function hasExplicitRetryVeto(error: unknown): boolean {
@@ -583,8 +592,9 @@ export function hasExplicitRetryVeto(error: unknown): boolean {
     if (attached?.['retry'] === false || declared?.['retry'] === false ||
       attached?.['upstream_retryable'] === false || declared?.['upstream_retryable'] === false) return true;
     const details = providerErrorMetadata(current);
-    if ((details['errorSource'] === 'provider_event' || details['errorSource'] === 'provider_http') &&
-      typeof details['upstreamErrorCode'] === 'string' && NON_RETRYABLE_PROVIDER_CODES.has(details['upstreamErrorCode'])) return true;
+    const code = details['upstreamErrorCode'];
+    if (typeof code === 'string' && NON_RETRYABLE_PROVIDER_CODES.has(code) &&
+      isProviderNamedNonRetryableCode(details, code)) return true;
     current = current instanceof Error ? current.cause : undefined;
   }
   return false;
@@ -1362,21 +1372,27 @@ function readNestedErrorObject(value: object): object | undefined {
 /** Why the same provider request must not be sent again.
  *
  * `upstream` is an explicit boolean `retryable: false`, `budget` is an exhausted
- * attempt count, and `stream_terminal` is a provider-named gateway stream stop
- * on a stream event or an HTTP error body. These stop same-request retries.
- * `local` also prevents hook continuation.
+ * attempt count, and `stream_terminal` is a provider-named terminal stream stop
+ * on a stream event, SDK stream error, or HTTP error body. These stop same-request
+ * retries. `local` also prevents hook continuation.
  */
 export function sameRequestRetryProhibition(
   details: Readonly<Record<string, unknown>> | undefined,
 ): 'local' | 'upstream' | 'budget' | 'stream_terminal' | undefined {
   if (details === undefined) return undefined;
   if (details['execution'] === 'executed') return 'local';
+  const unexhaustedLocalRetryVeto = details['retry'] === false && details['retry_exhausted'] !== true;
   const code = details['upstreamErrorCode'];
   if (typeof code === 'string' && NON_RETRYABLE_PROVIDER_CODES.has(code)) {
+    if (code === 'antigravity_malformed_response') {
+      return !unexhaustedLocalRetryVeto && isProviderNamedNonRetryableCode(details, code)
+        ? 'stream_terminal'
+        : 'local';
+    }
     const namedByProvider = details['errorSource'] === 'provider_event' || details['errorSource'] === 'provider_http';
     return namedByProvider && !NON_CONTINUABLE_PROVIDER_CODES.has(code) ? 'stream_terminal' : 'local';
   }
-  if (details['retry'] === false && details['retry_exhausted'] !== true) return 'local';
+  if (unexhaustedLocalRetryVeto) return 'local';
   if (details['retry'] === false && details['retry_exhausted'] === true) return 'budget';
   if (details['upstream_retryable'] === false) return 'upstream';
   return undefined;
@@ -1643,6 +1659,7 @@ export function providerStreamErrorDetails(
     displayMessage,
   }, STREAM_PROTOCOL_PAYLOAD_KEYS);
   if (upstreamDetails !== undefined) details['upstreamDetails'] = upstreamDetails;
+  if (hasRawBodyPermanentDenial(body)) details['upstream_permanent_denial'] = true;
   return details;
 }
 
@@ -1767,8 +1784,56 @@ function attachUpstreamStatusBodyDetails<T extends APIStatusError>(error: T, bod
     displayMessage: error.message,
   });
   if (upstreamDetails !== undefined) extra['upstreamDetails'] = upstreamDetails;
+  if (hasRawBodyPermanentDenial(body)) extra['upstream_permanent_denial'] = true;
   if (Object.keys(extra).length > 0) attachErrorDetails(error, extra);
   return error;
+}
+
+const PERMANENT_UPSTREAM_ERROR_TYPES: ReadonlySet<string> = new Set([
+  'invalid_request_error',
+  'authentication_error',
+  'permission_error',
+  'not_found_error',
+  'billing_error',
+  'request_too_large',
+  'invalid_argument',
+  'unauthenticated',
+  'permission_denied',
+  'not_found',
+]);
+
+/** Reports whether a normalized upstream error code or type denotes a permanent non-continuable fault. */
+export function isPermanentUpstreamErrorIdentifier(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const normalized = value.trim().toLowerCase();
+  if (normalized.length === 0) return false;
+  return (
+    isSafetyProviderErrorCode(normalized) ||
+    isStructuredQuotaExhaustedCode(normalized) ||
+    isContextOverflowErrorCode(normalized) ||
+    PERMANENT_UPSTREAM_ERROR_TYPES.has(normalized)
+  );
+}
+
+function isClientErrorStatusCode(value: unknown): boolean {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 400 && value < 500;
+}
+
+function hasRawBodyPermanentDenial(body: unknown): boolean {
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) return false;
+  const envelope = body as Record<string, unknown>;
+  const nested = readNestedErrorObject(envelope) as Record<string, unknown> | undefined;
+  const deeper = nested === undefined ? undefined : (readNestedErrorObject(nested) as Record<string, unknown> | undefined);
+  const sources = [envelope, ...(nested === undefined ? [] : [nested]), ...(deeper === undefined ? [] : [deeper])];
+  for (const source of sources) {
+    if (isClientErrorStatusCode(source['status']) || isClientErrorStatusCode(source['code'])) {
+      return true;
+    }
+    for (const key of ['upstream_code', 'code', 'type', 'status'] as const) {
+      if (isPermanentUpstreamErrorIdentifier(source[key])) return true;
+    }
+  }
+  return false;
 }
 
 const STRUCTURED_QUOTA_EXHAUSTED_CODES: ReadonlySet<string> = new Set([

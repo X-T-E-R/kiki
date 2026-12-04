@@ -18,7 +18,7 @@ import { unwrapErrorCause } from '#/_base/errors/errors';
 import { fromErrorPayload, toErrorPayload } from '#/_base/errors/serialize';
 import { attachErrorDetails } from '#/errors';
 
-import { permitsFailureContinuation } from '#/features/externalHooks/internal/failureRecovery';
+import { permitsFailureContinuation, requiresNewMessageContinuation } from '#/features/externalHooks/internal/failureRecovery';
 import {
   APIConnectionError,
   APIProviderQuotaExhaustedError,
@@ -490,6 +490,160 @@ describe('non-abort classification still works', () => {
     const executed = markProviderHttpError(new APIStatusError(502, 'closed'), 'gateway_stream_terminal_error');
     attachErrorDetails(executed, { execution: 'executed' });
     expect(sameRequestRetryProhibition(toErrorPayload(executed).details)).toBe('local');
+  });
+
+  it('treats Sub2API antigravity_malformed_response as stream_terminal across provider_stream, provider_event, and HTTP 502 while blocking nested permanent faults', () => {
+    const body = {
+      type: 'error',
+      error: {
+        type: 'api_error',
+        code: 'antigravity_malformed_response',
+        message: 'The upstream returned a malformed response.',
+        retryable: false,
+      },
+    };
+    const sdkStream = convertAnthropicError(new AnthropicAPIError(undefined, body, undefined, new Headers(), 'api_error'));
+    const sseEvent = markProviderEventError(
+      convertAnthropicError(new AnthropicAPIError(undefined, body, undefined, new Headers(), 'api_error')),
+      'antigravity_malformed_response',
+    );
+    const http502 = convertAnthropicError(new AnthropicAPIError(502, body, 'Bad Gateway', new Headers()));
+
+    for (const [converted, expectedSource] of [
+      [sdkStream, 'provider_stream'],
+      [sseEvent, 'provider_event'],
+      [http502, 'provider_http'],
+    ] as const) {
+      const payload = toErrorPayload(converted);
+      expect(payload.details).toMatchObject({
+        errorSource: expectedSource,
+        upstreamErrorCode: 'antigravity_malformed_response',
+        upstreamErrorType: 'api_error',
+        upstream_retryable: false,
+      });
+      expect(hasExplicitRetryVeto(converted)).toBe(true);
+      expect(isRetryableGenerateError(converted)).toBe(false);
+      expect(sameRequestRetryProhibition(payload.details)).toBe('stream_terminal');
+      expect(permitsFailureContinuation(payload)).toBe(true);
+      expect(requiresNewMessageContinuation(payload)).toBe(true);
+    }
+
+    for (const adverseDetails of [
+      { errorSource: 'provider_event', upstreamErrorCode: 'antigravity_malformed_response', upstreamDetails: { upstream_code: 'insufficient_quota' } },
+      { errorSource: 'provider_event', upstreamErrorCode: 'antigravity_malformed_response', upstream_code: 'benign_outer', upstreamDetails: { error: { upstream_code: 'antigravity_safety' } } },
+      { errorSource: 'provider_http', upstreamErrorCode: 'antigravity_malformed_response', statusCode: 502, upstreamStatus: 403 },
+      { errorSource: 'provider_http', upstreamErrorCode: 'antigravity_malformed_response', statusCode: 502, upstreamDetails: { status: 403 } },
+      { errorSource: 'provider_event', upstreamErrorCode: 'antigravity_malformed_response', execution: 'executed' },
+      { errorSource: 'provider_event', upstreamErrorCode: 'antigravity_malformed_response', retry: false },
+      { errorSource: 'provider_event', upstreamErrorCode: 'antigravity_upstream_terminal_error' },
+      { errorSource: 'provider_event', upstreamErrorCode: 'antigravity_malformed_response', upstreamErrorType: 'permission_error' },
+    ]) {
+      const error = new ChatProviderError('The upstream returned a malformed response.', undefined, { details: adverseDetails });
+      const payload = toErrorPayload(error);
+      expect(permitsFailureContinuation(payload)).toBe(false);
+    }
+
+    const wrappedCauseFault = new ChatProviderError('outer wrapper', undefined, {
+      details: { errorSource: 'provider_http', upstreamErrorCode: 'antigravity_malformed_response', statusCode: 502 },
+      cause: new ChatProviderError('inner fault', undefined, {
+        details: { upstreamDetails: { error: { upstream_code: 'insufficient_quota' } } },
+      }),
+    });
+    expect(permitsFailureContinuation(toErrorPayload(wrappedCauseFault))).toBe(false);
+
+    const codelessLookalike = convertAnthropicError(new AnthropicAPIError(undefined, {
+      type: 'error',
+      error: {
+        type: 'api_error',
+        message: 'antigravity_malformed_response: The upstream returned a malformed response.',
+      },
+    }, undefined, new Headers(), 'api_error'));
+    const lookalikePayload = toErrorPayload(codelessLookalike);
+    expect(sameRequestRetryProhibition(lookalikePayload.details)).toBeUndefined();
+    expect(requiresNewMessageContinuation(lookalikePayload)).toBe(false);
+
+    const flatHttp502 = convertAnthropicError(new AnthropicAPIError(502, {
+      type: 'api_error',
+      code: 'antigravity_malformed_response',
+      message: 'The upstream returned a malformed response.',
+      retryable: false,
+    }, 'Bad Gateway', new Headers()));
+    const flatPayload = toErrorPayload(flatHttp502);
+    expect(flatPayload.details).toMatchObject({
+      statusCode: 502,
+      errorSource: 'provider_http',
+      upstreamErrorCode: 'antigravity_malformed_response',
+      upstreamErrorType: 'api_error',
+      upstream_retryable: false,
+    });
+    expect(hasExplicitRetryVeto(flatHttp502)).toBe(true);
+    expect(isRetryableGenerateError(flatHttp502)).toBe(false);
+    expect(sameRequestRetryProhibition(flatPayload.details)).toBe('stream_terminal');
+    expect(permitsFailureContinuation(flatPayload)).toBe(true);
+    expect(requiresNewMessageContinuation(flatPayload)).toBe(true);
+
+    const flatHttp502Denied = convertAnthropicError(new AnthropicAPIError(502, {
+      type: 'api_error',
+      code: 'antigravity_malformed_response',
+      upstream_code: 'insufficient_quota',
+      message: 'The upstream returned a malformed response.',
+      retryable: false,
+    }, 'Bad Gateway', new Headers()));
+    expect(permitsFailureContinuation(toErrorPayload(flatHttp502Denied))).toBe(false);
+
+    const flatLegacyGateway502 = convertAnthropicError(new AnthropicAPIError(502, {
+      type: 'upstream_error',
+      code: 'gateway_stream_terminal_error',
+      message: 'Upstream stream ended before a terminal event',
+    }, 'Bad Gateway', new Headers()));
+    expect(toErrorPayload(flatLegacyGateway502).details).not.toHaveProperty('errorSource');
+
+    for (const rawConverted of [
+      convertAnthropicError(new AnthropicAPIError(502, {
+        status: 403,
+        error: {
+          status: 503,
+          type: 'api_error',
+          code: 'antigravity_malformed_response',
+          message: 'The upstream returned a malformed response.',
+          retryable: false,
+        },
+      }, 'Bad Gateway', new Headers())),
+      convertAnthropicError(new AnthropicAPIError(502, {
+        upstream_code: 'insufficient_quota',
+        error: {
+          upstream_code: 'backend_unavailable',
+          type: 'api_error',
+          code: 'antigravity_malformed_response',
+          message: 'The upstream returned a malformed response.',
+          retryable: false,
+        },
+      }, 'Bad Gateway', new Headers())),
+      convertAnthropicError(new AnthropicAPIError(undefined, {
+        upstream_code: 'insufficient_quota',
+        error: {
+          upstream_code: 'backend_unavailable',
+          type: 'api_error',
+          code: 'antigravity_malformed_response',
+          message: 'The upstream returned a malformed response.',
+          retryable: false,
+        },
+      }, undefined, new Headers(), 'api_error')),
+      convertAnthropicError(new AnthropicAPIError(undefined, {
+        status: 403,
+        error: {
+          status: 503,
+          type: 'api_error',
+          code: 'antigravity_malformed_response',
+          message: 'The upstream returned a malformed response.',
+          retryable: false,
+        },
+      }, undefined, new Headers(), 'api_error')),
+    ]) {
+      const payload = toErrorPayload(rawConverted);
+      expect(payload.details).toMatchObject({ upstream_permanent_denial: true });
+      expect(permitsFailureContinuation(payload)).toBe(false);
+    }
   });
 
   it('redacts labeled plaintext secrets inlined in the Anthropic SDK message', () => {

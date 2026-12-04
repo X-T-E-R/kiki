@@ -18,6 +18,7 @@ const inputCodelessSse = {
 };
 const gateway = { ...input, model_alias: 'axon-message/gemini-4-carbon', upstream_error_code: 'gateway_stream_terminal_error', error_details: { retry: false } };
 const gatewayLegacy = { ...gateway, model_alias: 'axon-message/gemini-4-argon' };
+const malformedResponse = { ...input, upstream_error_code: 'antigravity_malformed_response', error_message: 'The upstream returned a malformed response.' };
 const disconnected = { ...gateway, error_code: 'provider.connection_error', upstream_error_code: undefined, error_details: { retry: false, retry_exhausted: true } };
 const expectedContinue = { hookSpecificOutput: { recovery: { action: 'continue', userMessage: '继续' } } };
 const expectedRetry = { hookSpecificOutput: { recovery: { action: 'retry' } } };
@@ -43,8 +44,22 @@ test('limits newly supported failures to the host-supplied Argon alias', () => {
   assert.equal(recoveryFor({ ...disconnected, error_details: { retry: false } }), undefined);
 });
 
+test('always emits continue with userMessage for structured antigravity_malformed_response regardless of partial output', () => {
+  assert.deepEqual(recoveryFor(malformedResponse), expectedContinue);
+  assert.deepEqual(recoveryFor({ ...malformedResponse, has_partial_output: false }), expectedContinue);
+  assert.deepEqual(recoveryFor({ ...malformedResponse, has_partial_output: true }), expectedContinue);
+  for (const attempts of [1, 2, undefined]) assert.equal(recoveryFor({ ...malformedResponse, recovery_attempts: attempts }), undefined);
+  assert.equal(recoveryFor({ ...malformedResponse, recoverable: false }), undefined);
+  assert.equal(recoveryFor({ ...malformedResponse, hook_event_name: 'Stop' }), undefined);
+  assert.equal(recoveryFor({
+    ...malformedResponse,
+    upstream_error_code: undefined,
+    error_message: 'antigravity_malformed_response: The upstream returned a malformed response.',
+  }), undefined);
+});
+
 test('does not guess from messages or take over unrelated provider errors', () => {
-  for (const code of ['antigravity_thinking_only', 'antigravity_empty_response', 'antigravity_max_tokens', 'antigravity_safety', 'antigravity_malformed_function_call', 'antigravity_malformed_response', 'antigravity_upstream_terminal_error', 'antigravity_stream_read_error', 'authentication_error', 'insufficient_quota', undefined]) {
+  for (const code of ['antigravity_thinking_only', 'antigravity_empty_response', 'antigravity_max_tokens', 'antigravity_safety', 'antigravity_malformed_function_call', 'antigravity_upstream_terminal_error', 'antigravity_stream_read_error', 'authentication_error', 'insufficient_quota', undefined]) {
     assert.equal(recoveryFor({ ...gateway, upstream_error_code: code, error_message: 'antigravity_missing_terminal' }), undefined);
   }
 });
@@ -228,6 +243,11 @@ test('ships an installable dependency-free hook and exercises real stdin/stdout'
       assert.equal(result.status, 0, result.stderr);
       assert.deepEqual(JSON.parse(result.stdout), expected);
     }
+  }
+  for (const inputEvent of [malformedResponse, { ...malformedResponse, has_partial_output: false }, { ...malformedResponse, has_partial_output: true }]) {
+    const result = spawnSync(process.execPath, ['./scripts/recover.mjs'], { cwd: root, input: JSON.stringify(inputEvent), encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), expectedContinue);
   }
   for (const event of [{ ...gateway, recoverable: false }, { ...gateway, recovery_attempts: 1 }, { ...gateway, model_alias: 'example-model' }]) {
     const result = spawnSync(process.execPath, ['./scripts/recover.mjs'], { cwd: root, input: JSON.stringify(event), encoding: 'utf8' });

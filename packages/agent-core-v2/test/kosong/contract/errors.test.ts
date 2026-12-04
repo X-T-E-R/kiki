@@ -142,6 +142,69 @@ describe('retry veto provenance', () => {
     expect(isRetryableRequestInterruption(confirmed)).toBe(false);
     expect(isRetryableBufferedRequestError(confirmed)).toBe(true);
   });
+
+  it('classifies antigravity_malformed_response as stream_terminal across provider_stream, provider_event, and provider_http while honoring local vetoes', () => {
+    for (const errorSource of ['provider_stream', 'provider_event', 'provider_http'] as const) {
+      const error = new ChatProviderError('The upstream returned a malformed response.', undefined, {
+        details: {
+          errorSource,
+          upstreamErrorType: 'api_error',
+          upstreamErrorCode: 'antigravity_malformed_response',
+        },
+      });
+      expect(hasExplicitRetryVeto(error)).toBe(true);
+      expect(isRetryableGenerateError(error)).toBe(false);
+      expect(isRetryableRequestInterruption(error)).toBe(false);
+      expect(isRetryableMissingTerminalError(error)).toBe(false);
+      expect(sameRequestRetryProhibition(error.details)).toBe('stream_terminal');
+
+      const withUpstreamDenial = attachErrorDetails(
+        new ChatProviderError('The upstream returned a malformed response.', undefined, {
+          details: { errorSource, upstreamErrorCode: 'antigravity_malformed_response' },
+        }),
+        { upstream_retryable: false },
+      );
+      expect(sameRequestRetryProhibition({ ...withUpstreamDenial.details, ...readAttachedErrorDetails(withUpstreamDenial) })).toBe('stream_terminal');
+
+      expect(sameRequestRetryProhibition({
+        errorSource,
+        upstreamErrorCode: 'antigravity_malformed_response',
+        execution: 'executed',
+      })).toBe('local');
+      expect(sameRequestRetryProhibition({
+        errorSource,
+        upstreamErrorCode: 'antigravity_malformed_response',
+        retry: false,
+      })).toBe('local');
+      expect(sameRequestRetryProhibition({
+        errorSource,
+        upstreamErrorCode: 'antigravity_malformed_response',
+        retry: false,
+        retry_exhausted: true,
+      })).toBe('stream_terminal');
+    }
+
+    expect(sameRequestRetryProhibition({
+      upstreamErrorCode: 'antigravity_malformed_response',
+    })).toBe('local');
+
+    for (const errorSource of ['provider_stream', 'provider_event', 'provider_http'] as const) {
+      expect(sameRequestRetryProhibition({
+        errorSource,
+        upstreamErrorCode: 'antigravity_upstream_terminal_error',
+      })).toBe('local');
+    }
+
+    const otherStreamCode = new ChatProviderError('transient', undefined, {
+      details: { errorSource: 'provider_stream', upstreamErrorCode: 'server_error' },
+    });
+    expect(hasExplicitRetryVeto(otherStreamCode)).toBe(false);
+    const otherTerminalOnStream = new ChatProviderError('terminal', undefined, {
+      details: { errorSource: 'provider_stream', upstreamErrorCode: 'gateway_stream_terminal_error' },
+    });
+    expect(hasExplicitRetryVeto(otherTerminalOnStream)).toBe(false);
+    expect(sameRequestRetryProhibition(otherTerminalOnStream.details)).toBe('local');
+  });
 });
 
 describe('isRetryableMalformedFunctionCallError', () => {

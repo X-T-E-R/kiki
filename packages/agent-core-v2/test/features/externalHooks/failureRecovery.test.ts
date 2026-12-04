@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { createControlledPromise } from '@antfu/utils';
-import Anthropic from '@anthropic-ai/sdk';
+import Anthropic, { APIError as AnthropicAPIError } from '@anthropic-ai/sdk';
 import { describe, expect, it, vi } from 'vitest';
 
 import { IAgentActivityView } from '#/agent/activityView/activityView';
@@ -22,12 +22,13 @@ import { SubagentTask } from '#/agent/tools/agent/subagent-task';
 import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
 import { PluginManager } from '#/app/plugin/manager';
 import { writeInstalled } from '#/app/plugin/store';
-import { APIConnectionError, APIProviderRateLimitError, APIStatusError, APIProviderQuotaExhaustedError, ChatProviderError, ambiguousRequestDelivery, markProviderEventError, noteExplicitUpstreamRetryDenial } from '#/kosong/contract/errors';
+import { APIConnectionError, APIProviderRateLimitError, APIStatusError, APIProviderQuotaExhaustedError, ChatProviderError, ambiguousRequestDelivery, markProviderEventError, markProviderHttpError, noteExplicitUpstreamRetryDenial } from '#/kosong/contract/errors';
+import { attachErrorDetails } from '#/errors';
 import type { ChatProvider } from '#/kosong/contract/provider';
-import { AnthropicChatProvider } from '#/kosong/provider/bases/anthropic/anthropic';
+import { AnthropicChatProvider, convertAnthropicError } from '#/kosong/provider/bases/anthropic/anthropic';
 import { ProtocolAdapterRegistry } from '#/kosong/provider/protocolAdapterRegistry';
 import { IProtocolAdapterRegistry } from '#/kosong/protocol/protocol';
-import type { HookDef } from '#/features/externalHooks/internal/types';
+import type { HookDef, HookFailureRecovery } from '#/features/externalHooks/internal/types';
 import { ISessionExecutionControl } from '#/session/executionControl/executionControl';
 import { runAgentTurn } from '#/session/subagent/runAgentTurn';
 
@@ -579,7 +580,7 @@ describe('StopFailure continuation recovery', () => {
             profileName: 'implementer',
             completion: resumedTurn!.result.then((res) => {
               const r = res as { type: string; error?: unknown };
-              if (r.type === 'failed') throw r.error ?? new Error('Subagent failed');
+              if (r.type === 'failed') throw r.error instanceof Error ? r.error : new Error('Subagent failed');
               return { result: 'Final subagent receipt' };
             }),
           },
@@ -601,8 +602,8 @@ describe('StopFailure continuation recovery', () => {
         expect(calls.map(([, args]) => args?.inputData?.['recoverable'])).toEqual([true, true]);
         void queued;
       } finally {
-        sub1.dispose();
-        sub2.dispose();
+        await sub1.dispose();
+        await sub2.dispose();
       }
     } finally {
       await f.dispose();
@@ -679,7 +680,7 @@ describe('StopFailure continuation recovery', () => {
         expect(childTurnEnded).toEqual([expect.objectContaining({ reason: 'completed' })]);
         expect((await f.local.persistedWireRecords()).some((r) => r.type === 'context.append_loop_event' && (r['event'] as { type?: string; finishReason?: string } | undefined)?.type === 'step.end' && (r['event'] as { finishReason?: string } | undefined)?.finishReason === 'error')).toBe(true);
       } finally {
-        for (const sub of subs) sub.dispose();
+        for (const sub of subs) await sub.dispose();
         await parent.dispose();
       }
     } finally { await f.dispose(); }
@@ -716,9 +717,263 @@ describe('StopFailure continuation recovery', () => {
         expect(errors).toEqual([]);
         expect(ended).toEqual([expect.objectContaining({ reason: 'cancelled' })]);
       } finally {
-        sub1.dispose();
-        sub2.dispose();
+        await sub1.dispose();
+        await sub2.dispose();
       }
+    } finally { await f.dispose(); }
+  });
+
+  function malformedResponseError(source: 'provider_stream' | 'provider_event' | 'provider_http') {
+    const body = {
+      type: 'error',
+      error: {
+        type: 'api_error',
+        code: 'antigravity_malformed_response',
+        message: 'The upstream returned a malformed response.',
+        retryable: false,
+      },
+    };
+    if (source === 'provider_http') {
+      return convertAnthropicError(new AnthropicAPIError(502, body, 'Bad Gateway', new Headers()));
+    }
+    const base = convertAnthropicError(new AnthropicAPIError(undefined, body, undefined, new Headers(), 'api_error'));
+    return source === 'provider_event' ? markProviderEventError(base, 'antigravity_malformed_response') : base;
+  }
+
+  it.each(['provider_stream', 'provider_event', 'provider_http'] as const)(
+    'does not same-request retry antigravity_malformed_response without a hook (%s), even under infinite retry',
+    async (source) => {
+      vi.stubEnv('KIKI_INFINITE_RETRY', 'true');
+      const f = await fixture({
+        hooks: [],
+        config: { retry: { maxAttempts: 3, policies: [{ match: '.+', retry: true, backoff: 0 }] } },
+      });
+      try {
+        f.local.mockNextProviderResponse({ error: malformedResponseError(source) });
+        expect(await (await prompt(f.local)).completion).toMatchObject({ state: 'failed' });
+        expect(f.local.llmCalls).toHaveLength(1);
+        expect(continuations(f.local)).toEqual([]);
+      } finally {
+        vi.unstubAllEnvs();
+        await f.dispose();
+      }
+    },
+  );
+
+  it.each(['provider_stream', 'provider_event', 'provider_http'] as const)(
+    'continues antigravity_malformed_response via StopFailure plugin with new user message, retains partial text, avoids replaying tools, and enforces streak cap (%s)',
+    async (source) => {
+      const f = await fixture({ config: { retry: { maxAttempts: 3, policies: [{ match: '.+', retry: true, backoff: 0 }] } } });
+      try {
+        let tools = 0;
+        f.local.get(IAgentToolRegistryService).register({
+          name: 'SaveWork',
+          foregroundPolicy: 'instant',
+          description: 'Save work',
+          parameters: { type: 'object' },
+          resolveExecution: () => ({ approvalRule: 'SaveWork', execute: async () => { tools += 1; return { output: 'saved' }; } }),
+        });
+        f.local.get(IAgentProfileService).update({ activeToolNames: ['SaveWork'] });
+        f.local.mockNextResponse({ type: 'function', name: 'SaveWork', id: 'save-malformed-1', arguments: '{}' });
+        f.local.mockNextProviderResponse({ parts: [{ type: 'text', text: 'Retained partial before malformed stop.' }], error: malformedResponseError(source) });
+        f.local.mockNextResponse({ type: 'text', text: 'Completed after malformed continuation.' });
+        expect(await (await prompt(f.local)).completion).toMatchObject({ state: 'completed' });
+        expect(tools).toBe(1);
+        expect(f.local.llmCalls).toHaveLength(3);
+        expect(continuations(f.local)).toHaveLength(1);
+        const continuedRequest = JSON.stringify(f.local.llmCalls[2]);
+        expect(continuedRequest).toContain('Retained partial before malformed stop.');
+        expect(continuedRequest).toContain('继续');
+        await f.local.expectResumeMatches();
+      } finally { await f.dispose(); }
+
+      const fNoPartial = await fixture({ config: { retry: { maxAttempts: 3, policies: [{ match: '.+', retry: true, backoff: 0 }] } } });
+      try {
+        fNoPartial.local.mockNextProviderResponse({ error: malformedResponseError(source) });
+        fNoPartial.local.mockNextProviderResponse({ error: malformedResponseError(source) });
+        expect(await (await prompt(fNoPartial.local)).completion).toMatchObject({ state: 'failed' });
+        expect(fNoPartial.local.llmCalls).toHaveLength(2);
+        expect(continuations(fNoPartial.local)).toHaveLength(1);
+        expect(JSON.stringify(fNoPartial.local.llmCalls[1])).toContain('继续');
+        const calls = fNoPartial.trigger.mock.calls.filter(([event]) => event === 'StopFailure');
+        expect(calls.map(([, args]) => args?.inputData?.['recoveryAttempts'])).toEqual([0, 1]);
+        expect(calls.map(([, args]) => args?.inputData?.['recoverable'])).toEqual([true, false]);
+      } finally { await fNoPartial.dispose(); }
+    },
+  );
+
+  const rejectedRecoveries: ReadonlyArray<{ readonly label: string; readonly recovery: HookFailureRecovery }> = [
+    { label: 'retry only', recovery: { action: 'retry' } },
+    { label: 'auto without continuation message', recovery: { action: 'auto', userMessage: '继续' } },
+    { label: 'blank continue message', recovery: { action: 'continue', userMessage: '   ' } },
+  ];
+
+  it.each(rejectedRecoveries)('rejects $label for antigravity_malformed_response without replaying same messages', async ({ recovery }) => {
+    const f = await fixture({ hooks: [] });
+    try {
+      f.trigger.mockImplementation(async (event) => {
+        if (event === 'StopFailure') {
+          return [{ action: 'allow', recovery }];
+        }
+        return [];
+      });
+      f.local.mockNextProviderResponse({ error: malformedResponseError('provider_stream') });
+      expect(await (await prompt(f.local)).completion).toMatchObject({ state: 'failed' });
+      expect(f.local.llmCalls).toHaveLength(1);
+      expect(continuations(f.local)).toEqual([]);
+    } finally { await f.dispose(); }
+  });
+
+  it.each([
+    {
+      label: 'nested insufficient_quota',
+      build: () => attachErrorDetails(malformedResponseError('provider_event'), {
+        upstreamDetails: { upstream_code: 'insufficient_quota' },
+      }),
+    },
+    {
+      label: 'nested antigravity_safety shadowed by benign outer upstream_code',
+      build: () => attachErrorDetails(malformedResponseError('provider_event'), {
+        upstream_code: 'benign_outer',
+        upstreamDetails: { error: { upstream_code: 'antigravity_safety' } },
+      }),
+    },
+    {
+      label: 'HTTP 502 with inner upstreamStatus 403',
+      build: () => attachErrorDetails(malformedResponseError('provider_http'), { upstreamStatus: 403 }),
+    },
+    {
+      label: 'HTTP 502 with inner upstreamDetails.status 403',
+      build: () => attachErrorDetails(malformedResponseError('provider_http'), { upstreamDetails: { status: 403 } }),
+    },
+    {
+      label: 'execution executed',
+      build: () => attachErrorDetails(malformedResponseError('provider_event'), { execution: 'executed' }),
+    },
+    {
+      label: 'unexhausted local retry false',
+      build: () => attachErrorDetails(malformedResponseError('provider_event'), { retry: false }),
+    },
+    {
+      label: 'antigravity_upstream_terminal_error',
+      build: () => markProviderHttpError(new APIStatusError(502, 'Upstream terminal error'), 'antigravity_upstream_terminal_error'),
+    },
+    {
+      label: 'raw HTTP 502 with envelope status 403 and nested error status 503',
+      build: () => convertAnthropicError(new AnthropicAPIError(502, {
+        status: 403,
+        error: {
+          status: 503,
+          type: 'api_error',
+          code: 'antigravity_malformed_response',
+          message: 'The upstream returned a malformed response.',
+          retryable: false,
+        },
+      }, 'Bad Gateway', new Headers())),
+    },
+    {
+      label: 'raw HTTP 502 with envelope upstream_code insufficient_quota overwritten by nested backend_unavailable',
+      build: () => convertAnthropicError(new AnthropicAPIError(502, {
+        upstream_code: 'insufficient_quota',
+        error: {
+          upstream_code: 'backend_unavailable',
+          type: 'api_error',
+          code: 'antigravity_malformed_response',
+          message: 'The upstream returned a malformed response.',
+          retryable: false,
+        },
+      }, 'Bad Gateway', new Headers())),
+    },
+    {
+      label: 'raw SSE with envelope upstream_code insufficient_quota overwritten by nested backend_unavailable',
+      build: () => convertAnthropicError(new AnthropicAPIError(undefined, {
+        upstream_code: 'insufficient_quota',
+        error: {
+          upstream_code: 'backend_unavailable',
+          type: 'api_error',
+          code: 'antigravity_malformed_response',
+          message: 'The upstream returned a malformed response.',
+          retryable: false,
+        },
+      }, undefined, new Headers(), 'api_error')),
+    },
+    {
+      label: 'flat HTTP 502 antigravity_malformed_response with insufficient_quota',
+      build: () => convertAnthropicError(new AnthropicAPIError(502, {
+        type: 'api_error',
+        code: 'antigravity_malformed_response',
+        upstream_code: 'insufficient_quota',
+        message: 'The upstream returned a malformed response.',
+        retryable: false,
+      }, 'Bad Gateway', new Headers())),
+    },
+  ])('refuses continuation even with always-continue hook for $label', async ({ build }) => {
+    const f = await fixture({ hooks: [alwaysContinue] });
+    try {
+      f.local.mockNextProviderResponse({ error: build() });
+      expect(await (await prompt(f.local)).completion).toMatchObject({ state: 'failed' });
+      expect(f.local.llmCalls).toHaveLength(1);
+      expect(continuations(f.local)).toEqual([]);
+      expect(f.trigger.mock.calls.find(([event]) => event === 'StopFailure')?.[1]?.inputData?.['recoverable']).toBe(false);
+    } finally { await f.dispose(); }
+  });
+
+  it('handles flat HTTP 502 antigravity_malformed_response as stream_terminal with 0 retries and 1 explicit-continue recovery', async () => {
+    const makeFlat502 = () => convertAnthropicError(new AnthropicAPIError(502, {
+      type: 'api_error',
+      code: 'antigravity_malformed_response',
+      message: 'The upstream returned a malformed response.',
+      retryable: false,
+    }, 'Bad Gateway', new Headers()));
+
+    vi.stubEnv('KIKI_INFINITE_RETRY', 'true');
+    const withoutHook = await fixture({
+      hooks: [],
+      config: { retry: { maxAttempts: 3, policies: [{ match: '.+', retry: true, backoff: 0 }] } },
+    });
+    try {
+      withoutHook.local.mockNextProviderResponse({ error: makeFlat502() });
+      expect(await (await prompt(withoutHook.local)).completion).toMatchObject({ state: 'failed' });
+      expect(withoutHook.local.llmCalls).toHaveLength(1);
+      expect(continuations(withoutHook.local)).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+      await withoutHook.dispose();
+    }
+
+    const withPlugin = await fixture({
+      config: { retry: { maxAttempts: 3, policies: [{ match: '.+', retry: true, backoff: 0 }] } },
+    });
+    try {
+      withPlugin.local.mockNextProviderResponse({ error: makeFlat502() });
+      withPlugin.local.mockNextResponse({ type: 'text', text: 'Recovered from flat HTTP 502.' });
+      expect(await (await prompt(withPlugin.local)).completion).toMatchObject({ state: 'completed' });
+      expect(withPlugin.local.llmCalls).toHaveLength(2);
+      expect(continuations(withPlugin.local)).toHaveLength(1);
+      expect(JSON.stringify(withPlugin.local.llmCalls[1])).toContain('继续');
+      expect(withPlugin.trigger.mock.calls.find(([event]) => event === 'StopFailure')?.[1]?.inputData).toMatchObject({
+        recoverable: true,
+        upstreamErrorCode: 'antigravity_malformed_response',
+        errorDetails: { errorSource: 'provider_http', statusCode: 502 },
+      });
+    } finally { await withPlugin.dispose(); }
+  });
+
+  it('does not activate antigravity_malformed_response plugin recovery from codeless lookalike prose', async () => {
+    const f = await fixture();
+    try {
+      const lookalike = convertAnthropicError(new AnthropicAPIError(undefined, {
+        type: 'error',
+        error: {
+          type: 'api_error',
+          message: 'antigravity_malformed_response: The upstream returned a malformed response.',
+          retryable: false,
+        },
+      }, undefined, new Headers(), 'api_error'));
+      f.local.mockNextProviderResponse({ error: lookalike });
+      expect(await (await prompt(f.local)).completion).toMatchObject({ state: 'failed' });
+      expect(f.local.llmCalls).toHaveLength(1);
+      expect(continuations(f.local)).toEqual([]);
     } finally { await f.dispose(); }
   });
 });
