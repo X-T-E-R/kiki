@@ -303,7 +303,7 @@ describe('manual provider discovery', () => {
     vi.stubGlobal('fetch', fetchMock);
     const { host, discovery, events } = await createHost({ providers: { gateway: { ...connection, modelSource: 'static' } } });
     try {
-      expect(await discovery.refreshProviderModels({ providerId: 'gateway' })).toEqual({ changed: [], unchanged: ['gateway'], failed: [] });
+      expect(await discovery.refreshProviderModels({ providerId: 'gateway' })).toEqual({ changed: [], unchanged: [], failed: [] });
       expect(await discovery.refreshProviderModels()).toEqual({ changed: [], unchanged: [], failed: [] });
       await expect(discovery.refreshProviderModels({ providerId: 'missing' })).rejects.toSatisfy(
         (error) => isError2(error) && error.code === 'provider.not_found',

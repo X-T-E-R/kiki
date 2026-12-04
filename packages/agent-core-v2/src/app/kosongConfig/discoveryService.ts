@@ -159,7 +159,7 @@ export class ProviderDiscoveryService implements IProviderDiscoveryService {
       }
       if (this.effectiveModelSource(provider) === 'static') {
         this.discovered.delete(options.providerId);
-        return { changed: [], unchanged: [options.providerId], failed: [] };
+        return { changed: [], unchanged: [], failed: [] };
       }
     }
 
