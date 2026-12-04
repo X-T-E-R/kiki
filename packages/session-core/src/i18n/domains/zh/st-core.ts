@@ -730,7 +730,7 @@ export const stCoreZh = {
   'st.fetchModels.noNewSuggestions': '已获取提供商列表，没有新的建议。',
   'st.fetchModels.serverChanged': '刷新完成。新增 {added} 个，移除 {removed} 个。',
   'st.fetchModels.serverUnchanged': '刷新完成。目录无变化。',
-  'st.fetchModels.serverUnsupported': '此提供商未配置可刷新的目录来源。请在下方选择目录模型或输入模型 ID。',
+  'st.fetchModels.serverUnsupported': '该连接的模型由手工维护，未执行连接测试或远端拉取。请在下方选择目录模型或输入模型 ID。',
   'st.fetchModels.serverUpdated': '刷新完成。模型参数已更新。',
   'st.fetchModels.success': '已拉取 {count} 个模型。请核对下方的上下文大小。',
   'st.fetchModels.suggestions': '已获取 {count} 个建议模型。在模型列表中选择并保存后即可配置。',

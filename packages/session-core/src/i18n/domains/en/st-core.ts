@@ -730,7 +730,7 @@ export const stCoreEn = {
   'st.fetchModels.noNewSuggestions': 'Fetched the provider list — no new suggestions.',
   'st.fetchModels.serverChanged': 'Refresh completed. {added} added, {removed} removed.',
   'st.fetchModels.serverUnchanged': 'Refresh completed. Catalog unchanged.',
-  'st.fetchModels.serverUnsupported': 'This provider has no refreshable catalog source. Choose a directory model below or enter an ID.',
+  'st.fetchModels.serverUnsupported': 'This connection’s models are maintained manually; no connection test or remote fetch was run. Choose a directory model below or enter an ID.',
   'st.fetchModels.serverUpdated': 'Refresh completed. Model metadata was updated.',
   'st.fetchModels.success': 'Pulled {count} models. Review the context sizes below.',
   'st.fetchModels.suggestions': 'Fetched {count} suggested models. Pick one in the model list and save to configure it.',

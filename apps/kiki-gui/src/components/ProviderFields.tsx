@@ -1064,7 +1064,7 @@ export function ProviderFields({
         }
         setProbeFeedback(result.unchanged.includes(refreshProviderId)
           ? { tone: 'success', text: t('st.fetchModels.serverUnchanged') }
-          : { tone: 'error', text: t('st.fetchModels.serverUnsupported') });
+          : { tone: 'info', text: t('st.fetchModels.serverUnsupported') });
         return;
       }
       // Probe through the server: a browser-direct fetch from the desktop
