@@ -905,13 +905,27 @@ describe('ProviderEditor save channel', () => {
     expect(updateModel).not.toHaveBeenCalled();
   });
 
-  it('reports an empty refresh result as unsupported instead of unchanged success', async () => {
+  it('labels suggestions read from the local Codex cache instead of calling them fetched', async () => {
+    const items = [{ provider_id: 'edge:gateway', fetched_at: Date.parse('2026-11-19T01:40:40Z'), attempted_at: 100, source: 'local_codex_cache', models: [{ remote_id: 'gpt-6.2-sol' }] }];
+    refreshProvider.mockImplementation(async () => {
+      listDiscoveredModels.mockResolvedValue({ items });
+      return { changed: [], unchanged: [], failed: [], discovered: items };
+    });
+    const container = await renderEditor(COLON_PROVIDER, FAST_MODELS, false, vi.fn(async () => {}));
+    await act(async () => { buttonByText(container, 'Test connection & pull models').click(); });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(container.textContent).toContain('Listed 1 models from this computer’s Codex cache');
+    expect(container.textContent).toContain('not from a live request');
+    expect(createModel).not.toHaveBeenCalled();
+  });
+
+  it('reports an empty refresh result as manually maintained instead of unchanged success', async () => {
     refreshProvider.mockResolvedValue({ changed: [], unchanged: [], failed: [] });
     const onSaved = vi.fn(async () => {});
     const container = await renderEditor(COLON_PROVIDER, FAST_MODELS, false, onSaved);
     await act(async () => { buttonByText(container, 'Test connection & pull models').click(); });
 
-    expect(container.textContent).toContain('This provider has no refreshable catalog source.');
+    expect(container.textContent).toContain('This connection’s models are maintained manually; no connection test or remote fetch was run.');
     expect(container.textContent).not.toContain('Catalog unchanged.');
     expect(onSaved).not.toHaveBeenCalled();
   });
