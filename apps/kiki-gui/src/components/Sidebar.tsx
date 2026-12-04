@@ -2969,7 +2969,15 @@ export function Sidebar({
       .map((session) => sessionStatusOf(session)));
   }, [multiSpaceSources, spaceScope, sessions, filters.archived, privateFilter]);
 
+  const listRef = useRef<HTMLDivElement>(null);
+  const foldAnchorRef = useRef<{ key: string; offset: number } | null>(null);
   const toggleGroupCollapsed = useCallback((key: string) => {
+    const list = listRef.current;
+    const header = list === null ? undefined : [...list.querySelectorAll<HTMLElement>('[data-session-group-block]')]
+      .find((node) => node.dataset['sessionGroupBlock'] === key);
+    if (list !== null && header !== undefined) {
+      foldAnchorRef.current = { key, offset: header.getBoundingClientRect().top - list.getBoundingClientRect().top };
+    }
     setCollapsedGroups((current) => {
       const next = new Set(current);
       if (next.has(key)) next.delete(key);
@@ -3004,7 +3012,6 @@ export function Sidebar({
 
   // The list's scroll position is remembered with the folds: written after
   // scrolling settles, restored once each time the list mounts with rows.
-  const listRef = useRef<HTMLDivElement>(null);
   const scrollRestored = useRef(false);
   const scrollTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [listScrolled, setListScrolled] = useState(false);
@@ -3633,6 +3640,27 @@ export function Sidebar({
     const prevKeys = prevEntryKeysRef.current;
     const nextKeys = flatSessionEntries.map((entry) => entry.key);
     prevEntryKeysRef.current = nextKeys;
+    const fold = foldAnchorRef.current;
+    foldAnchorRef.current = null;
+    if (fold !== null && scroller !== null) {
+      let headerTop: number | undefined;
+      if (listWindowed) {
+        const metric = listVirtualizer.measurementsCache[nextKeys.indexOf(`hdr:${fold.key}`)];
+        if (metric !== undefined) headerTop = metric.start;
+      } else {
+        const header = [...scroller.querySelectorAll<HTMLElement>('[data-session-group-block]')]
+          .find((node) => node.dataset['sessionGroupBlock'] === fold.key);
+        if (header !== undefined) headerTop = scroller.scrollTop + header.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+      }
+      if (headerTop !== undefined) {
+        const targetTop = Math.max(0, Math.round(headerTop - fold.offset));
+        if (Math.abs(targetTop - scroller.scrollTop) > 1) {
+          scroller.scrollTop = targetTop;
+          scrollTopRef.current = targetTop;
+        }
+      }
+      visibleAnchorRef.current = null;
+    }
     if (!listWindowed || scroller === null || scroller.scrollTop <= 0) {
       visibleAnchorRef.current = null;
       return;
