@@ -15,9 +15,7 @@
       "docsRepoPath": "docs/public/shots/index/hero-workbench.en.png",
       "sitePath": "/shots/index/hero-workbench.en.png",
       "referencedBy": [
-        "docs/.vitepress/theme/components/HomeHero.vue",
-        "docs/en/features/index.md",
-        "README.md"
+        "docs/en/features/index.md"
       ],
       "bytes": 411370,
       "width": 2880,
@@ -35,9 +33,7 @@
       "docsRepoPath": "docs/public/shots/index/hero-workbench.zh.png",
       "sitePath": "/shots/index/hero-workbench.zh.png",
       "referencedBy": [
-        "docs/.vitepress/theme/components/HomeHero.vue",
-        "docs/zh/features/index.md",
-        "README.zh-CN.md"
+        "docs/zh/features/index.md"
       ],
       "bytes": 432195,
       "width": 2880,
@@ -55,8 +51,7 @@
       "docsRepoPath": "docs/public/shots/theme-dark/hero-workbench.en.dark.png",
       "sitePath": "/shots/theme-dark/hero-workbench.en.dark.png",
       "referencedBy": [
-        "docs/public/site-assets.json",
-        "README.md"
+        "docs/public/site-assets.json"
       ],
       "bytes": 415390,
       "width": 2880,
@@ -74,8 +69,7 @@
       "docsRepoPath": "docs/public/shots/theme-dark/hero-workbench.zh.dark.png",
       "sitePath": "/shots/theme-dark/hero-workbench.zh.dark.png",
       "referencedBy": [
-        "docs/public/site-assets.json",
-        "README.zh-CN.md"
+        "docs/public/site-assets.json"
       ],
       "bytes": 433882,
       "width": 2880,

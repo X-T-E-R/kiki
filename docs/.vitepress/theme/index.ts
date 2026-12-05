@@ -4,7 +4,7 @@ import HomeLayout from './components/HomeLayout.vue'
 
 import './styles/vars.css'
 import './styles/base.css'
-import './styles/home.css'
+import './styles/home-e4.css'
 
 export default {
   extends: DefaultTheme,

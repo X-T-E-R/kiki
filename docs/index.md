@@ -1,17 +1,8 @@
 ---
 layout: home
-title: Kiki (kiki-agent) — Multi-Model AI Agent Workbench
+title: Kiki — Bring your models. Own the harness.
 titleTemplate: false
-hero:
-  name: Kiki
-  text: ' '
-  actions:
-    - theme: brand
-      text: 简体中文
-      link: zh/
-    - theme: alt
-      text: English
-      link: en/
+description: Open-source local agent runtime. Plug in Claude, Codex, Gemini, Kimi, or local models—assign implementation and read-only review to different models in one session, and test on real screens.
 ---
 
 <script setup>

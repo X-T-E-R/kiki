@@ -28,7 +28,7 @@ const config = withMermaid(defineConfig({
   base,
   title: 'Kiki',
   titleTemplate: ':title | Kiki (kiki-agent)',
-  description: 'Kiki (kiki-agent) — Open-source multi-model AI agent workbench (Desktop GUI, TUI, and Web UI on one local daemon). Dispatch subagents across Kimi, Anthropic, OpenAI and Codex, Gemini, and Vertex AI.',
+  description: 'Kiki (kiki-agent) — Bring your models. Own the harness. Open-source local agent runtime for multi-model dispatch across Claude, Codex, Gemini, Kimi, and local models, with real desktop, browser, and 60fps Android verification.',
   sitemap: {
     hostname: 'https://x-t-e-r.github.io/kiki/',
     transformItems: (items) => items.filter((item) => {
@@ -40,7 +40,16 @@ const config = withMermaid(defineConfig({
   head: [
     ['link', { rel: 'icon', type: 'image/x-icon', href: `${base}favicon.ico` }],
     ['link', { rel: 'icon', type: 'image/svg+xml', href: `${base}kiki-logo.svg` }],
-    ['meta', { name: 'theme-color', content: '#e8590c' }],
+    ['link', { rel: 'preconnect', href: 'https://fonts.googleapis.com' }],
+    ['link', { rel: 'preconnect', href: 'https://fonts.gstatic.com', crossorigin: '' }],
+    [
+      'link',
+      {
+        rel: 'stylesheet',
+        href: 'https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap',
+      },
+    ],
+    ['meta', { name: 'theme-color', content: '#F6F5F0' }],
   ],
 
   srcExclude: ['AGENTS.md', 'superpowers/**', 'examples/**', 'maintainer/**', 'i18n/**', 'gallery/**'],
@@ -71,7 +80,7 @@ const config = withMermaid(defineConfig({
       link: '/zh/',
       title: 'Kiki',
       titleTemplate: ':title | Kiki（kiki-agent）',
-      description: 'Kiki（kiki-agent）开源多模型 AI 智能体工作台文档（桌面 GUI、终端 TUI 与 Web 共用本地守护进程，支持跨模型派发子智能体与微信 / QQ 接入）',
+      description: 'Kiki（kiki-agent）— 自带模型，跑你自己的 Agent 引擎。开源本机 Agent 运行时文档，支持跨模型分工互查、桌面与 60fps 真机实测及明文 ~/.kiki 配置。',
       themeConfig: {
         nav: [
           { text: '快速上手', link: '/zh/getting-started/installation', activeMatch: '/zh/getting-started/' },
@@ -207,7 +216,7 @@ const config = withMermaid(defineConfig({
       link: '/en/',
       title: 'Kiki',
       titleTemplate: ':title | Kiki (kiki-agent)',
-      description: 'Kiki (kiki-agent) documentation — open-source multi-model AI agent workbench with Desktop GUI, terminal TUI, browser UI, subagent dispatch, and WeChat / QQ bridge.',
+      description: 'Kiki (kiki-agent) documentation — Bring your models. Own the harness. Open-source local agent runtime with multi-model split & review, real desktop and 60fps Android testing, and plain ~/.kiki files.',
       themeConfig: {
         nav: [
           { text: 'Getting started', link: '/en/getting-started/installation', activeMatch: '/en/getting-started/' },

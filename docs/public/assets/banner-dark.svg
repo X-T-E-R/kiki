@@ -1,40 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 164" width="720" height="164" role="img" aria-label="Kiki — Local Multi-Model Agent Workbench">
-  <!-- Inkstone dark banner -->
-  <rect x="0.5" y="0.5" width="719" height="163" rx="14" fill="#1b2226" stroke="#354047" stroke-width="1"/>
-
-  <!-- Subtle architectural baseline rule -->
-  <line x1="36" y1="126" x2="684" y2="126" stroke="#354047" stroke-width="1"/>
-
-  <!-- Brand emblem (adapted from docs/public/kiki-logo.svg in Inkstone palette) -->
-  <g transform="translate(36, 34)">
-    <rect width="64" height="64" rx="14" fill="#252d31" stroke="#354047" stroke-width="1"/>
-    <g transform="scale(0.125)">
-      <path d="M154 112h70v153l96-90h91L298 278l122 122h-94L224 296v104h-70z" fill="#eeeae2"/>
-      <circle cx="393" cy="116" r="34" fill="#eb946f"/>
-    </g>
-  </g>
-
-  <!-- Editorial wordmark + scope truth subtitle (system fonts only for GitHub sandboxed <img>) -->
-  <text x="118" y="68" fill="#eeeae2" font-family="Georgia, 'Times New Roman', serif" font-size="38" font-weight="700" letter-spacing="-0.5">Kiki</text>
-  <text x="118" y="96" fill="#c1c5c5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14.5" font-weight="400" letter-spacing="0.1">Local Multi-Model Agent Workbench</text>
-
-  <!-- Minimalist dispatch-tree + device topology motif on right (flush to x=684) -->
-  <g transform="translate(472, 34)" fill="none" stroke-linecap="round">
-    <path d="M16 32 H64 M64 32 C84 32 84 12 108 12 H152 M64 32 H152 M64 32 C84 32 84 52 108 52 H152" stroke="#596870" stroke-width="1.5"/>
-    <!-- Lead node -->
-    <circle cx="16" cy="32" r="7" fill="#eeeae2"/>
-    <circle cx="16" cy="32" r="2.5" fill="#1b2226"/>
-    <!-- Branch nodes -->
-    <circle cx="152" cy="12" r="5" fill="#7eb4d2"/>
-    <circle cx="152" cy="32" r="5" fill="#eb946f"/>
-    <circle cx="152" cy="52" r="5" fill="#c1c5c5"/>
-    <!-- Right-aligned micro-labels flush to x=684 (472 + 212 = 684) -->
-    <text x="212" y="15.5" text-anchor="end" fill="#a2acaf" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">fleet</text>
-    <text x="212" y="35.5" text-anchor="end" fill="#a2acaf" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">devices</text>
-    <text x="212" y="55.5" text-anchor="end" fill="#a2acaf" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">relay</text>
-  </g>
-
-  <!-- Quiet bottom surface strip -->
-  <text x="36" y="147" fill="#a2acaf" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" letter-spacing="0.4">DESKTOP  ·  TUI  ·  WEB  ·  ANDROID  ·  SELF-HOSTED E2EE RELAY</text>
-  <text x="684" y="147" text-anchor="end" fill="#f4ae8d" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" letter-spacing="0.4">MIT OPEN SOURCE</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 108" width="720" height="108" role="img" aria-label="Kiki">
+  <rect x="284.89" y="30.5" width="47" height="47" rx="10.5" fill="#171614" stroke="#F5F2EC" stroke-opacity="0.16"/>
+  <path d="M298.83 40.5L305.39 40.5L305.39 54.84L314.39 46.41L322.92 46.41L312.33 56.06L323.76 67.5L314.95 67.5L305.39 57.75L305.39 67.5L298.83 67.5Z" fill="#F5F2EC"/>
+  <circle cx="321.23" cy="40.88" r="3.0" fill="#E8590C"/>
+  <path d="M347.39 75.25V34.16H354.49V50.89H355.49L369.81 34.16H378.91L361.01 54.41L379.5 75.25H370.17L355.49 58.17H354.49V75.25ZM382.67 75.25V46.25H389.42V75.25ZM386.01 42.55Q384.19 42.55 382.87 41.35Q381.55 40.15 381.55 38.15Q381.55 36.16 382.87 34.95Q384.19 33.75 386.01 33.75Q387.95 33.75 389.21 34.95Q390.47 36.16 390.47 38.15Q390.47 40.15 389.21 41.35Q387.95 42.55 386.01 42.55ZM396.52 75.25V34.16H403.27V57.23H404.27L414.72 46.25H423.58L409.55 60.28L424.05 75.25H415.3L404.27 63.45H403.27V75.25ZM427.81 75.25V46.25H434.56V75.25ZM431.15 42.55Q429.33 42.55 428.01 41.35Q426.69 40.15 426.69 38.15Q426.69 36.16 428.01 34.95Q429.33 33.75 431.15 33.75Q433.09 33.75 434.35 34.95Q435.61 36.16 435.61 38.15Q435.61 40.15 434.35 41.35Q433.09 42.55 431.15 42.55Z" fill="#F5F2EC"/>
 </svg>

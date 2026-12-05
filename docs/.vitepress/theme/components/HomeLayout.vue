@@ -1,29 +1,21 @@
 <script setup lang="ts">
 import DefaultTheme from 'vitepress/theme'
 import { useData, withBase } from 'vitepress'
-import HomeHero from './HomeHero.vue'
-import HomeFeatures from './HomeFeatures.vue'
-import HomeQuickStart from './HomeQuickStart.vue'
+import HomeE4Hero from './HomeE4Hero.vue'
 
 const { Layout } = DefaultTheme
 const { frontmatter, lang } = useData()
 </script>
 
 <template>
-  <Layout>
-    <template v-if="frontmatter.layout === 'home'" #home-hero-before>
-      <div class="KikiHome">
-        <HomeHero />
-      </div>
-    </template>
+  <div v-if="frontmatter.layout === 'home'" class="e4-home-shell">
+    <HomeE4Hero />
+    <div class="e4-sr-content" aria-hidden="true">
+      <Content />
+    </div>
+  </div>
 
-    <template v-if="frontmatter.layout === 'home'" #home-features-after>
-      <div class="KikiHome">
-        <HomeQuickStart />
-        <HomeFeatures />
-      </div>
-    </template>
-
+  <Layout v-else>
     <template #doc-footer-before>
       <p>
         <a :href="withBase(`/${lang.startsWith('zh') ? 'zh' : 'en'}/release-notes/changelog.html`)">
@@ -33,14 +25,3 @@ const { frontmatter, lang } = useData()
     </template>
   </Layout>
 </template>
-
-<style>
-/* Hide the default hero + features rendered by VitePress when our custom home is active.
-   We keep frontmatter.layout: home so VitePress still applies layout-specific behavior. */
-.VPHome > .VPHero {
-  display: none;
-}
-.VPHome > .VPFeatures {
-  display: none;
-}
-</style>
