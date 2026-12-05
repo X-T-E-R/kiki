@@ -11,12 +11,13 @@ import { UsageExportStore } from '../src/usage/export/store';
 import { gunzipSync } from 'node:zlib';
 
 import { VIBE_FRIENDS_INGEST_ENDPOINT, VIBE_FRIENDS_ORIGIN, type UsageExportBatch, type UsageExportScope, type UsageExportDestination } from '@kiki/protocol';
-import { VibeCafeDeviceAuth, type VibeAuthRequest } from '../src/usage/export/vibeAuth';
+import { VibeCafeDeviceAuth, requestVibeAuth, type VibeAuthRequest } from '../src/usage/export/vibeAuth';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { UsageExportAdapterContext } from '../src/usage/export/adapter';
 import { armUsageExportHandoff, confirmNativeHandoff, nativeHandoffScope, planUsageExportHandoff, planUsageExportRollback, recordLegacyHandoffReceipt, usageExportHandoffSchema } from '../src/usage/export/migration';
 import { createScriptUsageAdapter } from '../src/usage/export/script';
+import { planUsageExportTargets, postUsageExport, type PinnedUsageAttemptInput, type UsageExportTransportHooks } from '../src/usage/export/transport';
 import { VIBE_LEGACY_MAPPING_VERSION, VIBE_MAPPING_VERSION, createVibeUsageAdapter, mapVibeUsageBatch, parseVibeUsageReceipt, requiresVibeRemoteRebuild, vibeUsagePayloadSchema } from '../src/usage/export/vibe';
 
 const stream = 'a'.repeat(32);
@@ -428,5 +429,294 @@ describe('official Vibe Friends device connection', () => {
       const requests = f.send.mock.calls.length; f.tick(900_000);
       expect((await f.auth.poll(flow.flow_id)).state).toBe('expired'); expect(f.send).toHaveBeenCalledTimes(requests); expect(f.save).not.toHaveBeenCalled();
     } finally { await f.auth.close(); }
+  });
+});
+
+function fakeIpDestination(endpoint = 'https://vibefriends.com/api/usage/ingest'): UsageExportDestination {
+  return {
+    id: '22222222-2222-4222-8222-222222222222',
+    label: 'Vibe Friends',
+    target: { kind: 'vibe', endpoint },
+    account_fingerprint: hash,
+    scope: { start_at: cutoff, end_at: null, include_ephemeral: false, excluded_workspace_ids: [] },
+    schedule_minutes: 30,
+    stream_id: stream,
+    enabled: true,
+    consent_fingerprint: hash,
+    credential_storage: 'keyring',
+    state: 'ready',
+    next_at: null,
+    last_success_at: null,
+    error_category: null,
+  };
+}
+
+describe('Fake-IP usage export and Vibe auth connection planning', () => {
+  const rejectUnsafe: NonNullable<UsageExportTransportHooks['planConnection']> = async () => {
+    throw new Error('unsafe_endpoint');
+  };
+
+  it('uses planHttpConnection directly with zero DNS/DoH calls on normal public targets', async () => {
+    const lookupFn = vi.fn(async () => [{ address: '198.18.0.1', family: 4 }]);
+    const dohResolveFn = vi.fn(async () => [{ address: '93.184.216.34', family: 4 }]);
+    const plan = await planUsageExportTargets(
+      { url: 'https://vibefriends.com/api/usage/ingest' },
+      {
+        planConnection: async (input) => ({
+          url: new URL(input.url),
+          ip: '93.184.216.34',
+          family: 4,
+          body: '',
+          headers: {},
+        }),
+        lookupFn,
+        dohResolveFn,
+      },
+    );
+    expect(plan.targets).toEqual([{ ip: '93.184.216.34', family: 4 }]);
+    expect(lookupFn).not.toHaveBeenCalled();
+    expect(dohResolveFn).not.toHaveBeenCalled();
+  });
+
+  it('allows Fake-IP hosts verified over DoH for both postUsageExport and requestVibeAuth', async () => {
+    const exportAttempts: string[] = [];
+    const authAttempts: string[] = [];
+    const baseHooks: UsageExportTransportHooks = {
+      planConnection: rejectUnsafe,
+      lookupFn: async () => [{ address: '198.18.175.217', family: 4 }],
+      dohResolveFn: async () => [{ address: '93.184.216.34', family: 4 }],
+    };
+    const exportResponse = await postUsageExport(
+      fakeIpDestination(),
+      { body: Buffer.from('{"buckets":[]}'), contentType: 'application/json' },
+      { read: async () => 'vbu_TEST_TOKEN' },
+      'batch-fakeip-1',
+      new AbortController().signal,
+      () => true,
+      {
+        ...baseHooks,
+        attemptFn: async (input: PinnedUsageAttemptInput) => {
+          exportAttempts.push(input.target.ip);
+          return { ok: true, status: 200, body: '{"ingested":0}' };
+        },
+      },
+    );
+    expect(exportResponse).toEqual({ status: 200, body: '{"ingested":0}', retryAfterMs: undefined });
+    expect(exportAttempts).toEqual(['93.184.216.34']);
+
+    const authResponse = await requestVibeAuth(
+      '/api/usage/device/code',
+      { clientName: 'Kiki', hostname: `kiki-${stream}` },
+      new AbortController().signal,
+      {
+        ...baseHooks,
+        attemptFn: async (input: PinnedUsageAttemptInput) => {
+          authAttempts.push(input.target.ip);
+          return { ok: true, status: 200, body: '{"deviceCode":"d","userCode":"ABCD-EFGH","verificationUriComplete":"https://vibefriends.com/usage/device?user_code=ABCD-EFGH"}' };
+        },
+      },
+    );
+    expect(authResponse).toMatchObject({ userCode: 'ABCD-EFGH' });
+    expect(authAttempts).toEqual(['93.184.216.34']);
+  });
+
+  it('falls back to the Fake-IP target when direct connect to the DoH public IP fails pre-response', async () => {
+    const exportTried: string[] = [];
+    const exportRes = await postUsageExport(
+      fakeIpDestination(),
+      { body: Buffer.from('{"buckets":[]}'), contentType: 'application/json' },
+      { read: async () => 'vbu_TEST_TOKEN' },
+      'batch-fakeip-2',
+      new AbortController().signal,
+      () => true,
+      {
+        planConnection: rejectUnsafe,
+        lookupFn: async () => [{ address: '198.18.175.217', family: 4 }],
+        dohResolveFn: async () => [{ address: '93.184.216.34', family: 4 }, { address: '93.184.216.35', family: 4 }],
+        attemptFn: async (input: PinnedUsageAttemptInput) => {
+          exportTried.push(input.target.ip);
+          if (input.target.ip !== '198.18.175.217') {
+            return { ok: false, preResponse: true, error: new Error('ECONNRESET') };
+          }
+          return { ok: true, status: 200, body: '{"ingested":0}' };
+        },
+      },
+    );
+    expect(exportTried).toEqual(['93.184.216.34', '93.184.216.35', '198.18.175.217']);
+    expect(exportRes.status).toBe(200);
+
+    const authTried: string[] = [];
+    const authRes = await requestVibeAuth(
+      '/api/usage/device/poll',
+      { deviceCode: 'dev-1' },
+      new AbortController().signal,
+      {
+        planConnection: rejectUnsafe,
+        lookupFn: async () => [{ address: '::ffff:198.19.0.42', family: 6 }],
+        dohResolveFn: async () => [{ address: '93.184.216.34', family: 4 }],
+        attemptFn: async (input: PinnedUsageAttemptInput) => {
+          authTried.push(`${input.target.ip}/${input.target.family}`);
+          if (input.target.ip === '93.184.216.34') {
+            return { ok: false, preResponse: true, error: new Error('ETIMEDOUT') };
+          }
+          return { ok: true, status: 200, body: '{"error":"authorization_pending"}' };
+        },
+      },
+    );
+    expect(authTried).toEqual(['93.184.216.34/4', '::ffff:198.19.0.42/6']);
+    expect(authRes).toEqual({ error: 'authorization_pending' });
+  });
+
+  it('does not fall back on post-response errors, revoked permits, or aborted signals', async () => {
+    const postResponseTried: string[] = [];
+    await expect(
+      postUsageExport(
+        fakeIpDestination(),
+        { body: Buffer.from('{"buckets":[]}'), contentType: 'application/json' },
+        { read: async () => 'vbu_TEST_TOKEN' },
+        'batch-fakeip-3',
+        new AbortController().signal,
+        () => true,
+        {
+          planConnection: rejectUnsafe,
+          lookupFn: async () => [{ address: '198.18.175.217', family: 4 }],
+          dohResolveFn: async () => [{ address: '93.184.216.34', family: 4 }],
+          attemptFn: async (input: PinnedUsageAttemptInput) => {
+            postResponseTried.push(input.target.ip);
+            return { ok: false, preResponse: false, error: new Error('export-response-too-large') };
+          },
+        },
+      ),
+    ).rejects.toThrow('export-response-too-large');
+    expect(postResponseTried).toEqual(['93.184.216.34']);
+
+    let permitted = true;
+    const revokedTried: string[] = [];
+    await expect(
+      postUsageExport(
+        fakeIpDestination(),
+        { body: Buffer.from('{"buckets":[]}'), contentType: 'application/json' },
+        { read: async () => 'vbu_TEST_TOKEN' },
+        'batch-fakeip-4',
+        new AbortController().signal,
+        () => permitted,
+        {
+          planConnection: rejectUnsafe,
+          lookupFn: async () => [{ address: '198.18.175.217', family: 4 }],
+          dohResolveFn: async () => [{ address: '93.184.216.34', family: 4 }],
+          attemptFn: async (input: PinnedUsageAttemptInput) => {
+            revokedTried.push(input.target.ip);
+            permitted = false;
+            return { ok: false, preResponse: true, error: new Error('ECONNRESET') };
+          },
+        },
+      ),
+    ).rejects.toThrow('export-dispatch-revoked');
+    expect(revokedTried).toEqual(['93.184.216.34']);
+
+    const controller = new AbortController();
+    const abortedTried: string[] = [];
+    await expect(
+      requestVibeAuth(
+        '/api/usage/device/code',
+        {},
+        controller.signal,
+        {
+          planConnection: rejectUnsafe,
+          lookupFn: async () => [{ address: '198.18.175.217', family: 4 }],
+          dohResolveFn: async () => [{ address: '93.184.216.34', family: 4 }],
+          attemptFn: async (input: PinnedUsageAttemptInput) => {
+            abortedTried.push(input.target.ip);
+            controller.abort(new Error('cancelled-by-caller'));
+            return { ok: false, preResponse: true, error: new Error('cancelled-by-caller') };
+          },
+        },
+      ),
+    ).rejects.toThrow('cancelled-by-caller');
+    expect(abortedTried).toEqual(['93.184.216.34']);
+  });
+
+  it.each([
+    {
+      name: 'DoH returns loopback IP',
+      endpoint: 'https://vibefriends.com/api/usage/ingest',
+      lookupRecords: [{ address: '198.18.175.217', family: 4 }],
+      dohRecords: [{ address: '127.0.0.1', family: 4 }],
+    },
+    {
+      name: 'DoH returns Fake-IP',
+      endpoint: 'https://vibefriends.com/api/usage/ingest',
+      lookupRecords: [{ address: '198.18.175.217', family: 4 }],
+      dohRecords: [{ address: '198.18.0.1', family: 4 }],
+    },
+    {
+      name: 'DoH returns empty',
+      endpoint: 'https://vibefriends.com/api/usage/ingest',
+      lookupRecords: [{ address: '198.18.175.217', family: 4 }],
+      dohRecords: [],
+    },
+    {
+      name: 'Fake-IP mixed with real private IP',
+      endpoint: 'https://vibefriends.com/api/usage/ingest',
+      lookupRecords: [{ address: '198.18.175.217', family: 4 }, { address: '127.0.0.1', family: 4 }],
+      dohRecords: [{ address: '93.184.216.34', family: 4 }],
+    },
+    {
+      name: 'literal 198.18.0.1 host',
+      endpoint: 'https://198.18.0.1/api/usage/ingest',
+      lookupRecords: [{ address: '198.18.0.1', family: 4 }],
+      dohRecords: [{ address: '93.184.216.34', family: 4 }],
+    },
+    {
+      name: 'literal IPv4-mapped Fake-IP host',
+      endpoint: 'https://[::ffff:198.18.0.1]/api/usage/ingest',
+      lookupRecords: [{ address: '::ffff:198.18.0.1', family: 6 }],
+      dohRecords: [{ address: '93.184.216.34', family: 4 }],
+    },
+    {
+      name: 'non-HTTPS URL on Fake-IP',
+      endpoint: 'http://vibefriends.com/api/usage/ingest',
+      lookupRecords: [{ address: '198.18.175.217', family: 4 }],
+      dohRecords: [{ address: '93.184.216.34', family: 4 }],
+    },
+  ])('rejects with unsafe_endpoint and makes zero outbound requests when $name', async ({ endpoint, lookupRecords, dohRecords }) => {
+    const attemptFn = vi.fn(async () => ({ ok: true as const, status: 200, body: '{}' }));
+    const readSecret = vi.fn(async () => 'vbu_SHOULD_NOT_BE_READ');
+    const hooks: UsageExportTransportHooks = {
+      planConnection: rejectUnsafe,
+      lookupFn: async () => lookupRecords,
+      dohResolveFn: async () => dohRecords,
+      attemptFn,
+    };
+    await expect(planUsageExportTargets({ url: endpoint }, hooks)).rejects.toThrow('unsafe_endpoint');
+    await expect(
+      postUsageExport(
+        fakeIpDestination(endpoint),
+        { body: Buffer.from('{"buckets":[]}'), contentType: 'application/json' },
+        { read: readSecret },
+        'batch-unsafe',
+        new AbortController().signal,
+        () => true,
+        hooks,
+      ),
+    ).rejects.toThrow('unsafe_endpoint');
+    expect(attemptFn).not.toHaveBeenCalled();
+    expect(readSecret).not.toHaveBeenCalled();
+  });
+
+  it('rejects private_grant mismatches without triggering Fake-IP DoH fallback', async () => {
+    const lookupFn = vi.fn(async () => [{ address: '198.18.175.217', family: 4 }]);
+    const dohResolveFn = vi.fn(async () => [{ address: '93.184.216.34', family: 4 }]);
+    await expect(
+      planUsageExportTargets(
+        {
+          url: 'https://internal.example.test/ingest',
+          private_grant: { host: 'internal.example.test', ip: '10.0.0.5', port: 443, protocol: 'https:' },
+        },
+        { planConnection: rejectUnsafe, lookupFn, dohResolveFn },
+      ),
+    ).rejects.toThrow('unsafe_endpoint');
+    expect(lookupFn).not.toHaveBeenCalled();
+    expect(dohResolveFn).not.toHaveBeenCalled();
   });
 });
