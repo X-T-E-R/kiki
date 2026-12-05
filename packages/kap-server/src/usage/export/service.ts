@@ -33,6 +33,12 @@ export class UsageExportService {
   private started = false;
   private sourceRevision = 0;
   private readonly retiredSessions = new Set<string>();
+  private readonly deliveryContinuations = new Set<string>();
+  private lastScanCompletedAt: number | null = null;
+  private lastScanSourceRevision = -1;
+  private lastScanPricingRevision: string | null | undefined;
+  private incompleteScanAttempt = 0;
+  private incompleteScanRetryAt: number | null = null;
   private recoveryFlight: Promise<void> | undefined;
   readonly vibeAuth: VibeCafeDeviceAuth;
   constructor(readonly store: UsageExportStore, private readonly reader: UsageAggregationService, private readonly pricing: IModelPricingService, private readonly secrets: UsageExportSecretStore, adapters: readonly UsageExportAdapter[], private readonly options: UsageExportServiceOptions = {}) {
@@ -122,6 +128,7 @@ export class UsageExportService {
         const obsoleteStorage = next.credential_storage === 'keyring' ? 'private-file' : previous?.credential_storage === 'keyring' || automaticStorage || secret.storage === 'auto' ? 'keyring' : this.store.meta(`credential-cleanup:${id}`) ?? '';
         this.store.saveWithMetadata(next, { [`credential-cleanup:${id}`]: obsoleteStorage });
       } else this.store.save(next);
+      this.deliveryContinuations.delete(id);
       await this.cleanupCredential(id).catch(() => {});
       if (signal.aborted) return this.store.get(id);
       if (auto_upload === true && !next.enabled) return await this.enable(id, { preview_fingerprint: this.fingerprint(next), acknowledge: true }, signal);
@@ -156,6 +163,7 @@ export class UsageExportService {
     const signal = parentSignal === undefined ? controller.signal : AbortSignal.any([controller.signal, parentSignal]);
     try {
       const next = await this.store.updateWithMetadataAsync(id, { enabled: true, consent_fingerprint: consent.preview_fingerprint, state: 'ready', error_category: null, next_at: this.now() }, {}, signal);
+      this.deliveryContinuations.delete(id);
       this.scheduleTimer(); return next;
     } catch (error) { if (error instanceof Error && error.message === 'export-queue-full') this.store.update(id, { state: 'queue-full', error_category: 'queue-full' }); throw error; }
     finally { this.controllers.delete(key); }
@@ -164,7 +172,7 @@ export class UsageExportService {
     this.vibeAuth.cancelDestination(id);
     for (const [key, controller] of this.controllers) if (key.startsWith(`activate:${id}:`)) controller.abort();
   }
-  disable(id: string): UsageExportDestination { this.disablePendingActivation(id); this.controllers.get(id)?.abort(); const next = this.store.update(id, { enabled: false, state: 'disabled', next_at: null }); this.scheduleTimer(); return next; }
+  disable(id: string): UsageExportDestination { this.disablePendingActivation(id); this.controllers.get(id)?.abort(); this.deliveryContinuations.delete(id); const next = this.store.update(id, { enabled: false, state: 'disabled', next_at: null }); this.scheduleTimer(); return next; }
   async testProtocol(id: string): Promise<{ outcome: UsageExportAdapterResult['outcome']; error_category: string | null }> {
     if (this.closing) throw new Error('export-closing');
     const flight = this.runProtocolTest(id); this.protocolFlights.add(flight);
@@ -184,7 +192,10 @@ export class UsageExportService {
     const current = this.store.list().find((entry) => entry.id === id);
     if (current === undefined || this.fingerprint(current) !== this.fingerprint(destination)) return { outcome: 'retry', error_category: 'generic' };
     this.store.setMeta(`tested:${id}`, result.outcome === 'delivered' ? this.fingerprint(destination) : '');
-    if (current.enabled && result.outcome === 'delivered' && current.state === 'needs-auth') this.store.update(id, { state: 'ready', error_category: null, next_at: this.now() });
+    if (current.enabled && result.outcome === 'delivered' && current.state === 'needs-auth') {
+      this.deliveryContinuations.delete(id);
+      this.store.update(id, { state: 'ready', error_category: null, next_at: this.now() });
+    }
     return { outcome: result.outcome, error_category: category };
   }
   async scan(force = false): Promise<void> {
@@ -206,6 +217,7 @@ export class UsageExportService {
       this.scanPricingRevision = revision;
       if (force) { await this.reader.invalidateExportCheckpoints(); if (this.scanRun !== undefined) this.store.discardStage(this.scanRun); this.scanRun = undefined; }
       const run = this.scanRun ?? randomUUID(); this.scanRun = run;
+      const sliceStartedAt = performance.now();
       try {
         const includeEphemeral = this.store.list().some((destination) => destination.scope.include_ephemeral);
         const result = await this.reader.readExportSources(async (source) => {
@@ -217,25 +229,43 @@ export class UsageExportService {
         if (!result.complete) {
           this.store.setMeta('scan-error', result.reason ?? 'scan-incomplete');
           if (result.reason === 'record_budget' || result.reason === 'deadline') {
-            if (this.started && !this.closing) { this.continuationTimer = setTimeout(() => { void this.scan().catch(() => {}); }, 25); this.continuationTimer.unref(); }
+            if (this.started && !this.closing) {
+              if (this.continuationTimer !== undefined) clearTimeout(this.continuationTimer);
+              const sliceElapsedMs = performance.now() - sliceStartedAt;
+              const delayMs = sliceElapsedMs < 250 ? 25 : Math.min(500, Math.round(sliceElapsedMs * 0.25));
+              this.continuationTimer = setTimeout(() => { void this.scan().catch(() => {}); }, delayMs);
+              this.continuationTimer.unref();
+            }
             return;
           }
           if (this.store.meta('scan-complete') === 'true') await this.store.publishStageAsync(run, false, result.reason, result.operationsComplete); else this.store.discardStage(run);
+          this.incompleteScanAttempt = Math.min(6, this.incompleteScanAttempt + 1);
+          const retryDelayMs = this.incompleteScanAttempt === 1 ? 1000 : Math.min(300_000, 30_000 * 2 ** (this.incompleteScanAttempt - 2));
+          this.incompleteScanRetryAt = this.now() + retryDelayMs;
           this.scanRun = undefined; return;
         }
         const endRevision = this.pricing.pricingRevision?.() ?? null;
         if (endRevision !== revision) {
           await this.reader.resetExportRead();
           this.store.discardStage(run);
+          this.deliveryContinuations.clear();
+          this.lastScanCompletedAt = null;
+          this.incompleteScanAttempt = 0;
+          this.incompleteScanRetryAt = null;
           this.scanRun = undefined;
           return;
         }
         await this.store.publishStageAsync(run, true, null, result.operationsComplete);
         if (revision !== null) this.store.setMeta('pricing-revision', revision);
+        this.incompleteScanAttempt = 0;
+        this.incompleteScanRetryAt = null;
+        this.lastScanCompletedAt = this.now();
+        this.lastScanSourceRevision = sourceRevision;
+        this.lastScanPricingRevision = revision;
         this.scanRun = undefined;
       } catch (error) {
         await this.reader.resetExportRead(); if (this.closing) return;
-        this.store.discardStage(run); this.scanRun = undefined; const category = error instanceof Error && error.message === 'export-queue-full' ? 'queue-full' : 'scan-failed';
+        this.store.discardStage(run); this.deliveryContinuations.clear(); this.lastScanCompletedAt = null; this.incompleteScanAttempt = 0; this.incompleteScanRetryAt = null; this.scanRun = undefined; const category = error instanceof Error && error.message === 'export-queue-full' ? 'queue-full' : 'scan-failed';
         this.store.setMeta('scan-error', category);
         if (category === 'queue-full') for (const destination of this.store.list()) if (destination.enabled) this.store.update(destination.id, { state: 'queue-full', error_category: category });
       }
@@ -252,6 +282,7 @@ export class UsageExportService {
   }
   private fenceSession(workspaceId: string, sessionId: string): void {
     this.sourceRevision++;
+    this.deliveryContinuations.clear();
     for (const id of this.flights.keys()) this.controllers.get(id)?.abort();
     this.store.retireSession(workspaceId, sessionId);
     this.retiredSessions.add(`${workspaceId}\0${sessionId}`);
@@ -271,9 +302,9 @@ export class UsageExportService {
     return { schema_version: 'kiki.usage.local-export.v1', items: this.store.exportQueue(id) };
   }
   setQueueCapacity(bytes: number): UsageExportStatus { this.store.setCapacity(bytes); return this.status(); }
-  clearQueue(id: string, acknowledge: boolean): UsageExportStatus { if (!acknowledge) throw new Error('clear-queue-requires-consent'); this.controllers.get(id)?.abort(); this.store.clearQueue(id); return this.status(); }
-  retry(id: string): UsageExportStatus { this.store.retryQuarantined(id); this.store.setMeta(`attempt:${id}`, '0'); this.store.update(id, { state: this.store.get(id).enabled ? 'ready' : 'disabled', error_category: null, next_at: this.now() }); this.scheduleTimer(); return this.status(); }
-  withdraw(id: string, acknowledge: boolean): UsageExportStatus { if (!acknowledge) throw new Error('withdraw-requires-consent'); const destination = this.store.get(id); const adapter = this.adapters.get(destination.target.kind); if (!adapter?.capabilities.delete) throw new Error('destination-cannot-delete'); this.store.withdraw(id); return this.status(); }
+  clearQueue(id: string, acknowledge: boolean): UsageExportStatus { if (!acknowledge) throw new Error('clear-queue-requires-consent'); this.controllers.get(id)?.abort(); this.deliveryContinuations.delete(id); this.store.clearQueue(id); return this.status(); }
+  retry(id: string): UsageExportStatus { this.deliveryContinuations.delete(id); this.store.retryQuarantined(id); this.store.setMeta(`attempt:${id}`, '0'); this.store.update(id, { state: this.store.get(id).enabled ? 'ready' : 'disabled', error_category: null, next_at: this.now() }); this.scheduleTimer(); return this.status(); }
+  withdraw(id: string, acknowledge: boolean): UsageExportStatus { if (!acknowledge) throw new Error('withdraw-requires-consent'); const destination = this.store.get(id); const adapter = this.adapters.get(destination.target.kind); if (!adapter?.capabilities.delete) throw new Error('destination-cannot-delete'); this.deliveryContinuations.delete(id); this.store.withdraw(id); return this.status(); }
   private context(destination: UsageExportDestination, signal: AbortSignal, batchId: string, permit: () => boolean, previousAcknowledged?: readonly UsageExportItem[], acknowledgedMappingVersion?: (item: UsageExportItem) => string): UsageExportAdapterContext {
     return { target: structuredClone(destination.target), signal, previousAcknowledged, acknowledgedMappingVersion, post: (request) => postUsageExport(destination, request, this.secrets, batchId, signal, permit) };
   }
@@ -313,6 +344,7 @@ export class UsageExportService {
     const proof = await readCollectorHandoff(input.file, this.options.sourceHome, destination, state, secret);
     await activateCollectorHandoff(input.file, proof, this.now());
     if (this.closing) return;
+    this.deliveryContinuations.delete(id);
     await this.store.updateWithMetadataAsync(id, { enabled: true, consent_fingerprint: input.fingerprint, state: 'ready', next_at: this.now(), error_category: null }, { [`collector-file:${id}`]: input.file, [`handoff-arm:${id}`]: '' }); this.scheduleTimer();
   }
   async refreshHandoff(id: string): Promise<UsageExportHandoff | null> {
@@ -331,6 +363,7 @@ export class UsageExportService {
     await readCollectorHandoff(file, this.options.sourceHome, destination, state, secret);
     const scoped = { ...destination, scope: nativeHandoffScope(next, destination.scope)! };
     this.controllers.get(id)?.abort(); await this.flights.get(id);
+    this.deliveryContinuations.delete(id);
     await this.store.updateWithMetadataAsync(id, { scope: scoped.scope, consent_fingerprint: this.fingerprint(scoped) }, { [`handoff:${id}`]: JSON.stringify(next), [`handoff-rollback:${id}`]: file });
     await this.finishHandoffRollback(id); return next;
   }
@@ -355,6 +388,7 @@ export class UsageExportService {
     try { await flight; } finally { this.flights.delete(id); this.scheduleTimer(); }
   }
   private async runDelivery(id: string, manual: boolean): Promise<void> {
+    this.deliveryContinuations.delete(id);
     await this.reconcilePrivacy();
     if (this.closing) return;
     const sourceRevision = this.sourceRevision;
@@ -363,7 +397,15 @@ export class UsageExportService {
     const adapter = this.adapters.get(destination.target.kind); if (adapter === undefined) { this.store.update(id, { state: 'adapter-unavailable', error_category: 'adapter_unavailable' }); return; }
     if (this.store.meta(`withdrawn:${id}`) !== 'true') {
       try { await this.store.refreshDestinationAsync(id); }
-      catch (error) { if (this.closing) return; if (error instanceof Error && error.message === 'export-queue-full') this.store.update(id, { state: 'queue-full', error_category: 'queue-full' }); else if (this.store.get(id).enabled) this.store.update(id, { next_at: this.now() + 1000 }); return; }
+      catch (error) {
+        if (this.closing) return;
+        if (error instanceof Error && error.message === 'export-queue-full') this.store.update(id, { state: 'queue-full', error_category: 'queue-full' });
+        else if (this.store.get(id).enabled) {
+          if (sourceRevision === this.sourceRevision) this.deliveryContinuations.add(id);
+          this.store.update(id, { next_at: this.now() + 1000 });
+        }
+        return;
+      }
     }
     const maxItems = Math.min(adapter.maxBatchItems, Number(this.store.meta(`batch-limit:${id}`) ?? adapter.maxBatchItems));
     for (let i = 0; i < 10 && !this.closing && sourceRevision === this.sourceRevision; i++) {
@@ -396,18 +438,22 @@ export class UsageExportService {
       } else if (result.outcome === 'needs-auth') { this.store.update(id, { state: 'needs-auth', next_at: null, error_category: category ?? 'http_auth' }); return; }
       else if (result.outcome === 'retry') { this.retryLater(id, result.retryAfterMs, category ?? 'network'); return; }
       else if ((result.outcome === 'too-large' || result.outcome === 'invalid') && batch.items.length > 1) {
-        this.store.releaseBatch(id, batch.batch_id); this.store.setMeta(`batch-limit:${id}`, String(Math.max(1, Math.floor(batch.items.length / 2)))); this.store.update(id, { state: 'retrying', next_at: this.now() + 1000, error_category: category ?? 'http_too_large' }); return;
+        this.store.releaseBatch(id, batch.batch_id); this.store.setMeta(`batch-limit:${id}`, String(Math.max(1, Math.floor(batch.items.length / 2)))); this.deliveryContinuations.add(id); this.store.update(id, { state: 'retrying', next_at: this.now() + 1000, error_category: category ?? 'http_too_large' }); return;
       } else { this.store.releaseBatch(id, batch.batch_id, true); this.store.update(id, { state: result.outcome === 'remote-diverged' ? 'remote-diverged' : 'quarantined', next_at: this.now() + 1000, error_category: category ?? (result.outcome === 'remote-diverged' ? 'remote_diverged' : 'invalid_protocol') }); }
       await yieldToEventLoop();
     }
+    if (this.closing || !this.store.get(id).enabled) return;
+    if (sourceRevision === this.sourceRevision) this.deliveryContinuations.add(id);
     this.store.update(id, { next_at: this.now() + 1000 });
   }
   private retryLater(id: string, retryAfterMs: number | undefined, category: string): void {
+    this.deliveryContinuations.delete(id);
     const attempt = Math.min(11, Number(this.store.meta(`attempt:${id}`) ?? 0) + 1); this.store.setMeta(`attempt:${id}`, String(attempt));
     const delay = Math.max(Math.min(30_000 * 2 ** Math.min(attempt - 1, 10), 21_600_000) * (0.9 + this.random() * 0.2), Number.isFinite(retryAfterMs) ? Math.min(retryAfterMs ?? 0, 86_400_000) : 0);
     this.store.update(id, { state: 'retrying', next_at: Math.floor(this.now() + delay), error_category: category });
   }
   private nextNormal(id: string): void {
+    this.deliveryContinuations.delete(id);
     const destination = this.store.get(id); const next = destination.schedule_minutes === 0 ? null : Math.floor(this.now() + destination.schedule_minutes * 60_000 * (0.9 + this.random() * 0.2));
     this.store.update(id, { next_at: next });
   }
@@ -433,15 +479,36 @@ export class UsageExportService {
   }
   private scheduleTimer(): void {
     if (this.timer !== undefined) clearTimeout(this.timer); if (this.closing || !this.store.writer || !this.started) return;
-    const due = this.store.list().filter((destination) => destination.enabled && destination.next_at !== null && !['needs-auth', 'adapter-unavailable'].includes(destination.state));
+    const due = this.store.list().filter((destination) => destination.enabled && destination.next_at !== null && !this.flights.has(destination.id) && !['needs-auth', 'adapter-unavailable'].includes(destination.state));
     if (due.length === 0) return;
     const next = Math.min(...due.map((destination) => destination.next_at ?? this.now()));
     this.timer = setTimeout(() => { void this.tick().catch(() => { this.scheduleTimer(); }); }, Math.max(1, Math.min(30_000, next - this.now()))); this.timer.unref();
   }
+  private shouldScanBeforeTick(due: readonly UsageExportDestination[]): boolean {
+    if (due.length === 0) return false;
+    if (this.scanRun !== undefined) return true;
+    const now = this.now();
+    if (this.lastScanCompletedAt !== null && this.lastScanSourceRevision !== this.sourceRevision) return true;
+    const pricingRevision = this.pricing.pricingRevision?.() ?? null;
+    if (this.lastScanCompletedAt !== null && pricingRevision !== this.lastScanPricingRevision) return true;
+    if (pricingRevision !== null && this.store.meta('pricing-revision') !== pricingRevision) return true;
+    if (this.incompleteScanRetryAt !== null) {
+      if (now >= this.incompleteScanRetryAt) return true;
+      if (due.every((destination) => this.deliveryContinuations.has(destination.id))) return false;
+    }
+    if (this.store.meta('scan-complete') !== 'true' || this.lastScanCompletedAt === null) return true;
+    return due.some((destination) => !this.deliveryContinuations.has(destination.id)
+      || (destination.schedule_minutes > 0 && now - this.lastScanCompletedAt! >= destination.schedule_minutes * 60_000));
+  }
   async tick(): Promise<void> {
     if (this.closing || !this.store.writer) return;
-    const due = this.store.list().filter((destination) => destination.enabled && destination.next_at !== null && destination.next_at <= this.now());
-    if (due.length > 0) await this.scan();
+    const due = this.store.list().filter((destination) => destination.enabled && destination.next_at !== null && destination.next_at <= this.now() && !this.flights.has(destination.id));
+    if (due.length > 0) {
+      await this.reconcilePrivacy();
+      if (this.closing) return;
+      if (this.shouldScanBeforeTick(due)) await this.scan();
+    }
+    if (this.closing) return;
     for (let i = 0; i < due.length; i += 2) await Promise.all(due.slice(i, i + 2).map((destination) => this.deliver(destination.id)));
     this.scheduleTimer();
   }
