@@ -1,153 +1,159 @@
 /**
- * Design tokens for the Kiki product docs theme.
- * Derived directly from apps/kiki-gui/src/index.css design tokens.
- * Warm paper ground, ink typography, vibrant orange accent, warm paneling.
- * Light + dark live side by side; VitePress toggles the .dark class on <html>.
+ * Design tokens for the Kiki documentation site — aligned with the E4 paper-and-ink language.
+ * Light mode: warm xuan paper (#F6F5F0) + limestone sidebar (#EFECE3) + vermilion accent (#C83214).
+ * Dark mode: clean warm obsidian (#121210) + deeper rail (#0E0E0C) + softened vermilion (#EE5B3E).
+ * Zero external font URLs; Latin WOFF2 faces are bundled via fonts.css, CJK uses native sans-serif.
  */
 
-@import url('https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400..700;1,9..144,400..700&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@400;500;600;700&display=swap');
-
 :root {
-  /* Direct palette mapping from apps/kiki-gui/src/index.css */
-  --kiki-color-paper: #f7f3ec;
-  --kiki-color-panel: #fffdf8;
-  --kiki-color-hairline: #e7dfd0;
-  --kiki-color-hairline-strong: #d9cfba;
-  --kiki-color-ink: #1c1917;
-  --kiki-color-ink-soft: #6b6257;
-  --kiki-color-ink-faint: #6b6257;
-  --kiki-color-accent: #e8590c;
-  --kiki-color-accent-deep: #d9480f;
-  --kiki-color-accent-soft: #fdeee2;
-  --kiki-color-amber-ink: #b45309;
-  --kiki-color-amber-card: #fdf3e3;
-  --kiki-color-amber-rule: #e8b04b;
-  --kiki-color-success: #2f9e44;
-  --kiki-color-danger: #c92a2a;
-  --kiki-color-bubble-user: #f3ede1;
-  --kiki-color-scrollbar: #d9cfba;
-  --kiki-color-scrollbar-hover: #c9bda3;
-  --kiki-color-shell: #1c1917;
+  /* Core E4 paper-and-ink palette (light) */
+  --kiki-color-paper: #F6F5F0;
+  --kiki-color-limestone: #EFECE3;
+  --kiki-color-panel: #FAF9F5;
+  --kiki-color-stone-soft: #EAE6DC;
+  --kiki-color-stone-hover: #E2DDD1;
+  --kiki-color-hairline: rgba(20, 20, 19, 0.08);
+  --kiki-color-hairline-strong: rgba(20, 20, 19, 0.14);
+  --kiki-color-ink: #141413;
+  --kiki-color-ink-soft: #4B4842;
+  --kiki-color-ink-faint: #6E695F;
+  --kiki-color-accent: #C83214;
+  --kiki-color-accent-hover: #DF3416;
+  --kiki-color-accent-deep: #A9260D;
+  --kiki-color-accent-soft: rgba(200, 50, 20, 0.08);
+  --kiki-color-amber-ink: #9A5510;
+  --kiki-color-amber-card: #F5EFE2;
+  --kiki-color-amber-rule: #C2781F;
+  --kiki-color-success: #186A3B;
+  --kiki-color-danger: #B92B27;
+  --kiki-color-danger-card: #F7ECE9;
+  --kiki-color-shell: #161513;
 
-  /* Gradients & tints */
-  --kiki-brand-gradient: linear-gradient(135deg, #ff7a29 0%, #e8590c 55%, #d9480f 100%);
-  --kiki-brand-gradient-soft: linear-gradient(135deg, rgba(232, 89, 12, 0.12) 0%, rgba(255, 122, 41, 0.08) 60%, rgba(217, 72, 15, 0.05) 100%);
-  --kiki-brand-soft: var(--kiki-color-accent-soft);
-  --kiki-brand-soft-strong: rgba(232, 89, 12, 0.18);
-
-  /* Shape */
-  --kiki-radius-card: 16px;
-  --kiki-radius-button: 10px;
+  /* Shape & motion */
+  --kiki-radius-card: 12px;
+  --kiki-radius-button: 8px;
   --kiki-radius-chip: 999px;
-  --kiki-radius-code: 12px;
-  --kiki-transition: 200ms cubic-bezier(0.4, 0, 0.2, 1);
+  --kiki-radius-code: 10px;
+  --kiki-transition: 160ms cubic-bezier(0.25, 0.1, 0.25, 1);
 
-  /* Typography */
+  /* Typography — zero SimSun, zero external Google Fonts */
   --vp-font-family-base:
-    'Space Grotesk', ui-sans-serif, system-ui, 'Segoe UI',
-    'PingFang SC', 'Hiragino Sans GB', 'Noto Sans SC', 'Microsoft YaHei', sans-serif;
+    'Instrument Sans Variable', -apple-system, BlinkMacSystemFont,
+    'PingFang SC', 'HarmonyOS Sans SC', 'Hiragino Sans GB',
+    'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
   --vp-font-family-mono:
-    'JetBrains Mono', ui-monospace, 'Cascadia Mono', Consolas,
-    'PingFang SC', 'Noto Sans SC', monospace;
-  --kiki-font-display:
-    'Fraunces Variable', 'Fraunces', Georgia, 'Songti SC', 'Noto Serif SC', 'SimSun', 'Times New Roman', serif;
+    'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo,
+    Consolas, 'Cascadia Mono', monospace;
 
-  /* Surfaces (light) — warm paper background, warm paneling */
+  /* Surfaces (light) */
   --vp-c-bg: var(--kiki-color-paper);
-  --vp-c-bg-alt: var(--kiki-color-panel);
+  --vp-c-bg-alt: var(--kiki-color-limestone);
   --vp-c-bg-elv: var(--kiki-color-panel);
-  --vp-c-bg-soft: var(--kiki-color-bubble-user);
+  --vp-c-bg-soft: var(--kiki-color-stone-soft);
 
   /* Text (light) */
   --vp-c-text-1: var(--kiki-color-ink);
   --vp-c-text-2: var(--kiki-color-ink-soft);
-  --vp-c-text-3: #8a7f6d;
+  --vp-c-text-3: var(--kiki-color-ink-faint);
 
   /* Borders (light) */
   --vp-c-divider: var(--kiki-color-hairline);
   --vp-c-gutter: var(--kiki-color-hairline);
-  --vp-c-border: var(--kiki-color-hairline);
+  --vp-c-border: var(--kiki-color-hairline-strong);
 
-  /* Brand applied to VitePress vars (light) */
+  /* Brand (light) */
   --vp-c-brand-1: var(--kiki-color-accent);
-  --vp-c-brand-2: #ff7a29;
+  --vp-c-brand-2: var(--kiki-color-accent-hover);
   --vp-c-brand-3: var(--kiki-color-accent-deep);
-  --vp-c-brand-soft: var(--kiki-brand-soft);
+  --vp-c-brand-soft: var(--kiki-color-accent-soft);
 
-  /* Shadows (light) — warm ink tinted, no harsh black */
-  --vp-shadow-1: 0 1px 3px rgba(28, 25, 23, 0.05);
-  --vp-shadow-2: 0 6px 20px rgba(28, 25, 23, 0.08);
-  --vp-shadow-3: 0 10px 28px rgba(232, 89, 12, 0.16);
-  --vp-shadow-4: 0 18px 40px rgba(232, 89, 12, 0.24);
+  /* Restrained neutral shadows (light) */
+  --vp-shadow-1: 0 1px 2px rgba(20, 20, 19, 0.04);
+  --vp-shadow-2: 0 4px 14px rgba(20, 20, 19, 0.06);
+  --vp-shadow-3: 0 10px 26px rgba(20, 20, 19, 0.08);
+  --vp-shadow-4: 0 16px 36px rgba(20, 20, 19, 0.1);
 
   /* Buttons (light) */
-  --vp-button-brand-bg: var(--kiki-color-accent);
-  --vp-button-brand-hover-bg: var(--kiki-color-accent-deep);
-  --vp-button-brand-active-bg: var(--kiki-color-accent-deep);
+  --vp-button-brand-bg: var(--kiki-color-ink);
+  --vp-button-brand-hover-bg: #2A2926;
+  --vp-button-brand-active-bg: #141413;
   --vp-button-brand-border: transparent;
   --vp-button-brand-hover-border: transparent;
-  --vp-button-brand-text: #fffdf8;
-  --vp-button-brand-hover-text: #fffdf8;
-  --vp-button-brand-active-text: #fffdf8;
+  --vp-button-brand-text: #FAF9F5;
+  --vp-button-brand-hover-text: #FAF9F5;
+  --vp-button-brand-active-text: #FAF9F5;
 
-  --vp-button-alt-bg: var(--kiki-color-panel);
-  --vp-button-alt-hover-bg: var(--kiki-color-bubble-user);
-  --vp-button-alt-border: var(--kiki-color-hairline-strong);
-  --vp-button-alt-hover-border: var(--kiki-color-accent);
+  --vp-button-alt-bg: var(--kiki-color-stone-soft);
+  --vp-button-alt-hover-bg: var(--kiki-color-stone-hover);
+  --vp-button-alt-border: transparent;
+  --vp-button-alt-hover-border: transparent;
   --vp-button-alt-text: var(--kiki-color-ink);
 
-  /* Custom blocks tinting (light) */
-  --vp-custom-block-tip-border: transparent;
+  /* Code & custom blocks (light) */
+  --vp-code-bg: var(--kiki-color-stone-soft);
+  --vp-code-color: var(--kiki-color-ink);
+  --vp-code-block-bg: var(--kiki-color-shell);
+  --vp-code-copy-code-bg: #21201D;
+  --vp-code-copy-code-hover-bg: #2A2824;
+  --vp-code-copy-code-border-color: rgba(242, 240, 234, 0.14);
+  --vp-code-copy-code-hover-border-color: rgba(242, 240, 234, 0.26);
+  --vp-code-copy-code-active-text: #FAF9F5;
+  --vp-code-tab-bg: #1D1C19;
+  --vp-code-tab-divider: rgba(255, 255, 255, 0.08);
+  --vp-code-tab-text-color: #A6A196;
+  --vp-code-tab-active-text-color: #FAF9F5;
+  --vp-code-tab-active-bar-color: var(--kiki-color-accent-hover);
+
+  --vp-custom-block-tip-bg: #F3ECE7;
   --vp-custom-block-tip-text: var(--vp-c-text-1);
-  --vp-custom-block-tip-bg: var(--kiki-color-accent-soft);
-  --vp-custom-block-tip-code-bg: rgba(232, 89, 12, 0.12);
+  --vp-custom-block-tip-border: transparent;
+  --vp-custom-block-tip-code-bg: rgba(20, 20, 19, 0.06);
+
+  --vp-custom-block-info-bg: var(--kiki-color-limestone);
+  --vp-custom-block-info-text: var(--vp-c-text-1);
+  --vp-custom-block-info-border: transparent;
+  --vp-custom-block-info-code-bg: rgba(20, 20, 19, 0.06);
 
   --vp-custom-block-warning-bg: var(--kiki-color-amber-card);
   --vp-custom-block-warning-text: var(--vp-c-text-1);
-  --vp-custom-block-warning-border: var(--kiki-color-amber-rule);
+  --vp-custom-block-warning-border: transparent;
+  --vp-custom-block-warning-code-bg: rgba(20, 20, 19, 0.06);
 
-  --vp-custom-block-danger-bg: #fdeee9;
+  --vp-custom-block-danger-bg: var(--kiki-color-danger-card);
   --vp-custom-block-danger-text: var(--vp-c-text-1);
-  --vp-custom-block-danger-border: var(--kiki-color-danger);
-
-  --vp-custom-block-info-bg: var(--kiki-color-bubble-user);
-  --vp-custom-block-info-text: var(--vp-c-text-1);
-  --vp-custom-block-info-border: var(--kiki-color-hairline-strong);
+  --vp-custom-block-danger-border: transparent;
+  --vp-custom-block-danger-code-bg: rgba(20, 20, 19, 0.06);
 }
 
 .dark {
-  /* Direct palette mapping from apps/kiki-gui/src/index.css:82+ */
-  --kiki-color-paper: #16130f;
-  --kiki-color-panel: #1e1a15;
-  --kiki-color-hairline: #302a22;
-  --kiki-color-hairline-strong: #453d31;
-  --kiki-color-ink: #f2ece2;
-  --kiki-color-ink-soft: #a89c8c;
-  --kiki-color-ink-faint: #8b7f6f;
-  --kiki-color-accent: #ff8340;
-  --kiki-color-accent-deep: #ff9a63;
-  --kiki-color-accent-soft: #3a2415;
-  --kiki-color-amber-ink: #e0a63c;
-  --kiki-color-amber-card: #2c2114;
-  --kiki-color-amber-rule: #7a5a20;
-  --kiki-color-success: #5cc46b;
-  --kiki-color-danger: #ff6b6b;
-  --kiki-color-bubble-user: #262019;
-  --kiki-color-scrollbar: #453d31;
-  --kiki-color-scrollbar-hover: #5a5142;
-  --kiki-color-shell: #0e0c09;
-
-  /* Gradients & tints (dark) */
-  --kiki-brand-gradient: linear-gradient(135deg, #ff9a63 0%, #ff8340 55%, #e8590c 100%);
-  --kiki-brand-gradient-soft: linear-gradient(135deg, rgba(255, 131, 64, 0.16) 0%, rgba(255, 154, 99, 0.10) 60%, rgba(232, 89, 12, 0.06) 100%);
-  --kiki-brand-soft: var(--kiki-color-accent-soft);
-  --kiki-brand-soft-strong: rgba(255, 131, 64, 0.22);
+  /* Clean warm obsidian palette (dark) */
+  --kiki-color-paper: #121210;
+  --kiki-color-limestone: #0E0E0C;
+  --kiki-color-panel: #191816;
+  --kiki-color-stone-soft: #21201D;
+  --kiki-color-stone-hover: #2A2824;
+  --kiki-color-hairline: rgba(242, 240, 234, 0.09);
+  --kiki-color-hairline-strong: rgba(242, 240, 234, 0.14);
+  --kiki-color-ink: #F2F0EA;
+  --kiki-color-ink-soft: #A6A196;
+  --kiki-color-ink-faint: #7A756C;
+  --kiki-color-accent: #EE5B3E;
+  --kiki-color-accent-hover: #F47459;
+  --kiki-color-accent-deep: #DC492C;
+  --kiki-color-accent-soft: rgba(238, 91, 62, 0.12);
+  --kiki-color-amber-ink: #E2A94B;
+  --kiki-color-amber-card: #1F1B14;
+  --kiki-color-amber-rule: #C88A2E;
+  --kiki-color-success: #52B87A;
+  --kiki-color-danger: #EB6F67;
+  --kiki-color-danger-card: #241716;
+  --kiki-color-shell: #161513;
 
   /* Surfaces (dark) */
   --vp-c-bg: var(--kiki-color-paper);
-  --vp-c-bg-alt: var(--kiki-color-panel);
+  --vp-c-bg-alt: var(--kiki-color-limestone);
   --vp-c-bg-elv: var(--kiki-color-panel);
-  --vp-c-bg-soft: var(--kiki-color-bubble-user);
+  --vp-c-bg-soft: var(--kiki-color-stone-soft);
 
   /* Text (dark) */
   --vp-c-text-1: var(--kiki-color-ink);
@@ -157,45 +163,59 @@
   /* Borders (dark) */
   --vp-c-divider: var(--kiki-color-hairline);
   --vp-c-gutter: var(--kiki-color-hairline);
-  --vp-c-border: var(--kiki-color-hairline);
+  --vp-c-border: var(--kiki-color-hairline-strong);
 
-  /* Brand applied (dark) */
+  /* Brand (dark) */
   --vp-c-brand-1: var(--kiki-color-accent);
-  --vp-c-brand-2: #ffa06a;
+  --vp-c-brand-2: var(--kiki-color-accent-hover);
   --vp-c-brand-3: var(--kiki-color-accent-deep);
-  --vp-c-brand-soft: var(--kiki-brand-soft);
+  --vp-c-brand-soft: var(--kiki-color-accent-soft);
 
   /* Shadows (dark) */
-  --vp-shadow-1: 0 1px 3px rgba(0, 0, 0, 0.5);
-  --vp-shadow-2: 0 6px 24px rgba(0, 0, 0, 0.6);
-  --vp-shadow-3: 0 10px 32px rgba(255, 131, 64, 0.22);
-  --vp-shadow-4: 0 18px 48px rgba(255, 131, 64, 0.32);
+  --vp-shadow-1: 0 1px 3px rgba(0, 0, 0, 0.35);
+  --vp-shadow-2: 0 6px 20px rgba(0, 0, 0, 0.42);
+  --vp-shadow-3: 0 10px 28px rgba(0, 0, 0, 0.48);
+  --vp-shadow-4: 0 16px 40px rgba(0, 0, 0, 0.55);
 
   /* Buttons (dark) */
-  --vp-button-brand-bg: var(--kiki-color-accent);
-  --vp-button-brand-hover-bg: var(--kiki-color-accent-deep);
-  --vp-button-brand-active-bg: var(--kiki-color-accent-deep);
-  --vp-button-brand-text: #16130f;
+  --vp-button-brand-bg: #F2F0EA;
+  --vp-button-brand-hover-bg: #FFFFFF;
+  --vp-button-brand-active-bg: #E5E2D9;
+  --vp-button-brand-text: #121210;
+  --vp-button-brand-hover-text: #121210;
+  --vp-button-brand-active-text: #121210;
 
-  --vp-button-alt-bg: var(--kiki-color-panel);
-  --vp-button-alt-hover-bg: var(--kiki-color-bubble-user);
-  --vp-button-alt-border: var(--kiki-color-hairline-strong);
-  --vp-button-alt-hover-border: var(--kiki-color-accent);
+  --vp-button-alt-bg: var(--kiki-color-stone-soft);
+  --vp-button-alt-hover-bg: var(--kiki-color-stone-hover);
+  --vp-button-alt-border: transparent;
+  --vp-button-alt-hover-border: transparent;
   --vp-button-alt-text: var(--kiki-color-ink);
 
-  /* Custom blocks tinting (dark) */
-  --vp-custom-block-tip-bg: var(--kiki-color-accent-soft);
-  --vp-custom-block-tip-code-bg: rgba(255, 131, 64, 0.16);
+  /* Code & custom blocks (dark) */
+  --vp-code-bg: #23211D;
+  --vp-code-color: #F2F0EA;
+  --vp-code-block-bg: var(--kiki-color-shell);
+  --vp-code-copy-code-bg: #21201D;
+  --vp-code-copy-code-hover-bg: #2A2824;
+  --vp-code-copy-code-border-color: rgba(242, 240, 234, 0.14);
+  --vp-code-copy-code-hover-border-color: rgba(242, 240, 234, 0.26);
+  --vp-code-copy-code-active-text: #FAF9F5;
+  --vp-code-tab-bg: #1B1A17;
+  --vp-code-tab-divider: rgba(242, 240, 234, 0.08);
+
+  --vp-custom-block-tip-bg: #211917;
+  --vp-custom-block-tip-text: var(--vp-c-text-1);
+  --vp-custom-block-tip-code-bg: rgba(242, 240, 234, 0.08);
+
+  --vp-custom-block-info-bg: #191816;
+  --vp-custom-block-info-text: var(--vp-c-text-1);
+  --vp-custom-block-info-code-bg: rgba(242, 240, 234, 0.08);
 
   --vp-custom-block-warning-bg: var(--kiki-color-amber-card);
   --vp-custom-block-warning-text: var(--vp-c-text-1);
-  --vp-custom-block-warning-border: var(--kiki-color-amber-rule);
+  --vp-custom-block-warning-code-bg: rgba(242, 240, 234, 0.08);
 
-  --vp-custom-block-danger-bg: #2d1614;
+  --vp-custom-block-danger-bg: var(--kiki-color-danger-card);
   --vp-custom-block-danger-text: var(--vp-c-text-1);
-  --vp-custom-block-danger-border: var(--kiki-color-danger);
-
-  --vp-custom-block-info-bg: var(--kiki-color-bubble-user);
-  --vp-custom-block-info-text: var(--vp-c-text-1);
-  --vp-custom-block-info-border: var(--kiki-color-hairline-strong);
+  --vp-custom-block-danger-code-bg: rgba(242, 240, 234, 0.08);
 }

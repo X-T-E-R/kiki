@@ -1,12 +1,12 @@
 ---
 layout: home
-title: Kiki — Bring your models. Own the harness.
+title: Kiki — One session. Every model on its best job.
 titleTemplate: false
-description: Kiki is an open-source agent runtime on your machine. Plug in Claude, Codex, Gemini, or local models—assign implementation and read-only review to different models in one session, and test on real screens.
+description: Kiki is an open-source multi-model agent app and CLI on your machine (the desktop installer includes the CLI and local daemon). Plug in Claude, Codex, or Gemini subscriptions, API keys, or local models like Ollama to delegate work in parallel—drive browsers, desktops, 60fps Android phones, and Office docs, and keep jobs moving when you close the window.
 hero:
   name: Kiki
-  text: Bring your models. Own the harness.
-  tagline: Kiki is an open-source agent runtime on your machine. Plug in Claude, Codex, Gemini, or local models—assign implementation and read-only review to different models in one session, and test on real screens.
+  text: One session. Every model on its best job.
+  tagline: Kiki is an open-source multi-model agent app and CLI on your machine (the desktop installer includes the CLI and local daemon). Plug in Claude, Codex, or Gemini subscriptions, API keys, or local models like Ollama to delegate work in parallel—drive browsers, desktops, 60fps Android phones, and Office docs, and keep jobs moving when you close the window.
   actions:
     - theme: brand
       text: Get Started
@@ -18,19 +18,16 @@ hero:
       text: Release Notes
       link: ./release-notes/changelog
 features:
-  - title: "Your agents split the work. And review each other."
-    details: "Hand a task to your lead session: it dispatches implementation across models in isolated worktrees, then sends a read-only reviewer to check the real diff—returning findings straight back with zero copy-paste."
+  - title: "Stop playing courier between four model windows."
+    details: "Delegate research, coding, UI work, and review to the right models in parallel from one lead session—each in its own context you can inspect anytime—with results returning straight back. Import existing Claude Code, Codex, and OpenCode chats in one step."
     link: ./features/workbench
-  - title: "Test the fix where the bug actually lives."
-    details: "With MIT plugins, your agents tap physical Android phones at 60fps, drive multi-DPI desktops and logged-in browsers, and bring the real screen back to the session—touch your mouse or keyboard and Kiki yields immediately."
+  - title: "Work doesn't stop at the terminal. Neither do your agents."
+    details: "Enable official plugins as needed to drive your signed-in browser, native desktop apps without APIs, a 60fps physical Android phone, or local Word, Excel, PowerPoint, and PDF files—bringing the real screen back to your thread."
     link: ./features/browser-and-computer
-  - title: "Every rule is a plain file. Trace it or share a Recipe."
-    details: "Roles, skills, and undoable memory stay as readable files in ~/.kiki. Run kiki prompt-fields explain to see which of the 6 local layers won, or pack tuned prompts and model settings into a clean Recipe without exposing keys or chat logs."
-    link: ./customization/recipes
-  - title: "3GB+ sub-second open & prefix-safe compaction"
-    details: "Worker index opens 3GB+ histories in <1s while holding 99%+ prompt cache hits across 250k+ long-horizon runs, paired with /goal loops, message queues, and cron prompts."
+  - title: "Close the window. Keep steering from your phone."
+    details: "Sessions live in your local kiki-server background service across Desktop, terminal kiki, Web, VS Code, and Zed. Away from your desk, track progress, answer questions, and approve requests from Android, WeChat, or QQ."
     link: ./features/long-work
-  - title: "One daemon, every client"
-    details: "Electron 44 desktop, terminal TUI, browser Web UI, VS Code, Zed ACP, and Android over LAN or self-hosted E2EE kiki-relay share one local Kiki home."
-    link: ./features/spaces
+  - title: "Run all week without losing the thread—or your budget."
+    details: "Multi-gigabyte histories open in under a second with prefix-preserving compaction, working notes, and undoable memory. Usage views name the exact concurrency rule holding a queued call, and Recipes share tuned setups without exposing keys or logs."
+    link: ./customization/recipes
 ---

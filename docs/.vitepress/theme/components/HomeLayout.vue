@@ -15,6 +15,10 @@ const { frontmatter, lang } = useData()
     </div>
   </div>
 
+  <div v-else-if="frontmatter.layout === false" class="e4-redirect-shell">
+    <Content />
+  </div>
+
   <Layout v-else>
     <template #doc-footer-before>
       <p>
