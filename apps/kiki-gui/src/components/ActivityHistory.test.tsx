@@ -148,6 +148,32 @@ it('shows the actual resync error and runs manual retry without a false retrying
   await act(async () => root.unmount());
 });
 
+it('shows localized session-locked guidance and explicit manual retry on 40933 without auto-retrying', async () => {
+  (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  localStorage.setItem('kiki.locale', 'zh');
+  const retry = vi.fn();
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  await act(async () =>
+    root.render(
+      <I18nProvider>
+        <ResyncStatusBanner
+          resyncing={false}
+          resyncFailed
+          error={{ message: 'Storage is locked by another process (code 40933)', code: 40933, retryable: false }}
+          onRetry={retry}
+        />
+      </I18nProvider>,
+    ),
+  );
+  expect(container.querySelector('[data-session-locked]')).not.toBeNull();
+  expect(container.textContent).toContain('会话正被另一个窗口使用');
+  expect(container.querySelector('.status-dot-busy')).toBeNull();
+  await act(async () => container.querySelector('button')!.click());
+  expect(retry).toHaveBeenCalledTimes(1);
+  await act(async () => root.unmount());
+});
+
 
 describe('question history disclosure', () => {
   it.each(['en', 'zh'])('shares the tool row grid and truncation in %s', (locale) => {

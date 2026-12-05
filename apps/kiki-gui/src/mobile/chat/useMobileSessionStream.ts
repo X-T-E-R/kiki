@@ -10,6 +10,7 @@ import type {
 } from '@kiki/protocol';
 import { SessionController, createViewState, type SessionViewState } from '@kiki/session-core/session';
 import { sessionAttentionCursor } from '@kiki/session-core/sessions';
+import { API_CODES, isSessionLockedMessage } from '@kiki/session-core/transport';
 
 import { useI18n } from '../../i18n';
 import type { KikiClient } from '../../lib/client';
@@ -198,15 +199,18 @@ export function useMobileSessionStream(
   const retryLoad = useCallback(async () => {
     if (controller === null) return;
     try {
+      const locked =
+        state.resyncError?.code === API_CODES.SESSION_LOCKED ||
+        isSessionLockedMessage(state.resyncError?.message);
       if (state.loadError !== undefined) {
         await controller.retryOpen();
-      } else if (state.resyncFailed && state.resyncError?.retryable !== false) {
+      } else if (state.resyncFailed && (state.resyncError?.retryable !== false || locked)) {
         await controller.resync();
       }
     } catch (error) {
       pushToast({ tone: 'error', text: error instanceof Error ? error.message : String(error) });
     }
-  }, [controller, state.loadError, state.resyncError?.retryable, state.resyncFailed]);
+  }, [controller, state.loadError, state.resyncError?.code, state.resyncError?.message, state.resyncError?.retryable, state.resyncFailed]);
 
   const regenerateMessage = useCallback(
     async (userMessageId: string) => {

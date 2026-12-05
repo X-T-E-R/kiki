@@ -1,6 +1,7 @@
 import { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { QueryClientContext } from '@tanstack/react-query';
 import type { AgentCapabilitiesResponse, AgentPanelMetrics } from '@kiki/protocol';
+import { isSessionLockedError } from '@kiki/session-core/transport';
 import { useOptionalConnection } from '../../state/connection';
 import type { ContextMeterUsage } from '../ContextMeter';
 import { panelMetricsCapabilitiesKey } from './panelMetricsQuery';
@@ -123,11 +124,18 @@ export function useCanonicalAgentUsage({
           settleComplete = data.metrics?.[agentId]?.usageComplete === true;
           setRead({ identity: readIdentity, status: 'ready', data });
         },
-        () => { if (active) setRead({ identity: readIdentity, status: 'error' }); },
+        (error: unknown) => {
+          if (!active) return;
+          if (isSessionLockedError(error)) {
+            window.clearInterval(interval);
+          }
+          setRead({ identity: readIdentity, status: 'error' });
+        },
       );
     };
+    let interval = 0;
     refresh(settleComplete ? 'header' : 'settle');
-    const interval = window.setInterval(() => {
+    interval = window.setInterval(() => {
       if (document.visibilityState === 'hidden') return;
       refresh(settleComplete ? 'header' : 'settle');
     }, 15_000);

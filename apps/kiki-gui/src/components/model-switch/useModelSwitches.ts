@@ -1,6 +1,7 @@
 /** One agent's switch queue, reconciled from snapshots and ordered live events without polling. */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { resolveModelSwitchQueueIndex } from '@kiki/session-core/session/modelSwitchQueue';
+import { isSessionLockedError } from '@kiki/session-core/transport';
 
 import { API_CODES, ApiError, type AgentModelSwitchEvent, type QueuedModelSwitch } from '../../lib/client';
 import { useConnection } from '../../state/connection';
@@ -109,11 +110,12 @@ export function useModelSwitches(
         reading = false;
         sinceRead = [];
         failed = true;
-        const preparing = error instanceof ApiError && error.code === API_CODES.REQUEST_INVALID &&
+        const locked = isSessionLockedError(error);
+        const preparing = !locked && error instanceof ApiError && error.code === API_CODES.REQUEST_INVALID &&
           (error.details as { reason?: unknown } | undefined)?.reason === 'model_switch_queue_preparing';
         failureCount = preparing ? 0 : failureCount + 1;
         preparingCount = preparing ? preparingCount + 1 : 0;
-        const retrying = failureCount < 3;
+        const retrying = !locked && failureCount < 3;
         setLoading(preparing);
         if (!preparing) setError(error instanceof Error ? error : new Error(String(error)));
         const preparingDelay = preparingCount <= 5 ? 100 : Math.min(1000, 100 * 2 ** (preparingCount - 5));

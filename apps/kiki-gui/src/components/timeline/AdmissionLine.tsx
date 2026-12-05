@@ -18,6 +18,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 
 import type { MessageContent } from '@kiki/protocol';
 import { appendLocalUserMessage, createViewState, projectMessageContent, type Block, type DurableIngressItem, type SessionController } from '@kiki/session-core/session';
+import { isSessionLockedError } from '@kiki/session-core/transport';
 import { useI18n } from '../../i18n';
 import { pushToast } from '../../lib/toasts';
 import { Icon, Spinner } from '../icons';
@@ -243,20 +244,27 @@ export function useAdmissionScope({ ingress, agentId = DEFAULT_AGENT_ID, blocks,
     if (ids.length === 0 || controller === null) return;
     let next = 0;
     let reading = false;
+    let stopped = false;
+    let timer: ReturnType<typeof setInterval> | undefined;
     const read = () => {
-      if (reading) return;
+      if (reading || stopped) return;
       reading = true;
       const id = ids[next++ % ids.length]!;
       const task = agentId !== DEFAULT_AGENT_ID
         ? controller.refreshDurablePrompt(id, agentId)
         : controller.refreshDurablePrompt(id);
-      void task.catch(() => {}).finally(() => { reading = false; });
+      void task.catch((error: unknown) => {
+        if (isSessionLockedError(error)) {
+          stopped = true;
+          if (timer !== undefined) clearInterval(timer);
+        }
+      }).finally(() => { reading = false; });
     };
     // The first read lands with the line itself: a restore that already
     // finished or failed corrects the bubble at once.
     read();
-    const timer = setInterval(read, RESTORE_POLL_MS);
-    return () => { clearInterval(timer); };
+    timer = setInterval(read, RESTORE_POLL_MS);
+    return () => { stopped = true; clearInterval(timer); };
   }, [agentId, polled, controller]);
   const run = useCallback((promptId: string, action: () => Promise<unknown>) => {
     setBusyId(promptId);

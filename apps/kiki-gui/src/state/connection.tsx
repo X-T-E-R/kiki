@@ -30,6 +30,7 @@ import {
 
 import type { Klient, TerminalFacade, TerminalConnectionStatus as WsStatus } from '@kiki/klient';
 import type { MetaResponse, Session } from '@kiki/protocol';
+import { isSessionLockedError } from '@kiki/session-core/transport';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
 import { ConnectScreen, type WebLinkProblem } from '../components/ConnectScreen';
@@ -648,7 +649,13 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
     scopesRef.current.set(scopeId, queryClient);
   } else {
     queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: 1, staleTime: 0, refetchOnWindowFocus: false } },
+      defaultOptions: {
+        queries: {
+          retry: (failureCount, error) => !isSessionLockedError(error) && failureCount < 1,
+          staleTime: 0,
+          refetchOnWindowFocus: false,
+        },
+      },
     });
     scopesRef.current.set(scopeId, queryClient);
     const maxScopeClients = readConnectionPositiveIntEnv('VITE_KIKI_MAX_SCOPE_QUERY_CLIENTS', DEFAULT_MAX_SCOPE_QUERY_CLIENTS, 2, 64);

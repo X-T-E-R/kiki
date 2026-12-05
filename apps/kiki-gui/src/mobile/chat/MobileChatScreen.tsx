@@ -2,6 +2,7 @@ import { lazy, Suspense, useCallback, useMemo, useRef, useState, type ReactNode 
 import { useQuery } from '@tanstack/react-query';
 
 import { MAIN_AGENT_ID, personaGreeting, type UserBlock } from '@kiki/session-core/session';
+import { API_CODES, isSessionLockedMessage } from '@kiki/session-core/transport';
 import { pushToast } from '../../lib/toasts';
 
 import { Icon } from '../../components/icons';
@@ -117,10 +118,20 @@ export function MobileChatScreen({
   const loadError =
     stream.state.loadError ??
     (!stream.state.loaded && stream.state.resyncFailed ? stream.state.resyncError?.message : undefined);
+  const resyncLocked =
+    stream.state.resyncFailed &&
+    (stream.state.resyncError?.code === API_CODES.SESSION_LOCKED ||
+      isSessionLockedMessage(stream.state.resyncError?.message));
+  const sessionLocked = resyncLocked || isSessionLockedMessage(loadError);
   const canRetryLoad =
-    loadError !== undefined &&
-    !isSessionNotFoundMessage(loadError) &&
-    (stream.state.loadError !== undefined || stream.state.resyncError?.retryable !== false);
+    (loadError !== undefined &&
+      !isSessionNotFoundMessage(loadError) &&
+      (stream.state.loadError !== undefined || stream.state.resyncError?.retryable !== false || sessionLocked)) ||
+    resyncLocked;
+  const showLoadedLockedBanner =
+    resyncLocked &&
+    stream.state.loaded &&
+    loadError === undefined;
 
   const modelsQuery = useQuery({
     queryKey: ['mobile-models-catalog', spaceKey, client.baseUrl],
@@ -404,7 +415,9 @@ export function MobileChatScreen({
             className="flex flex-1 flex-col items-center justify-center gap-4 px-6"
           >
             <div className="max-w-[360px] rounded-2xl border border-danger/30 bg-danger/5 p-4 text-center">
-              <p className="text-[13px] font-bold text-danger">{t('transcript.couldNotOpen')}</p>
+              <p className="text-[13px] font-bold text-danger">
+                {sessionLocked ? t('err.sessionLocked') : t('transcript.couldNotOpen')}
+              </p>
               <p className="mt-1 break-words font-mono text-[11px] text-danger/80">{loadError}</p>
               {canRetryLoad ? (
                 <button
@@ -420,6 +433,30 @@ export function MobileChatScreen({
           </div>
         ) : (
           <ModelSwitchActionsContext.Provider value={modelSwitchActions}>
+            {showLoadedLockedBanner ? (
+              <div
+                role="alert"
+                data-mobile-session-locked=""
+                className="mx-3 mt-2 flex shrink-0 items-center gap-3 rounded-xl border border-danger/30 bg-paper px-3 py-2 text-[12px] text-danger shadow-sm"
+              >
+                <div className="min-w-0 flex-1">
+                  <p className="font-normal">{t('err.sessionLocked')}</p>
+                  {stream.state.resyncError?.message !== undefined ? (
+                    <p className="mt-0.5 break-words font-mono text-[11px] text-danger/80">
+                      {stream.state.resyncError.message}
+                    </p>
+                  ) : null}
+                </div>
+                <button
+                  type="button"
+                  data-mobile-retry-load=""
+                  onClick={() => { void stream.retryLoad(); }}
+                  className="min-h-9 shrink-0 rounded-lg border border-danger/30 px-3 py-1.5 text-[12px] font-normal text-danger"
+                >
+                  {t('common.retry')}
+                </button>
+              </div>
+            ) : null}
             <Suspense
               fallback={
                 <div className="flex flex-1 items-center justify-center text-[12px] text-ink-faint">

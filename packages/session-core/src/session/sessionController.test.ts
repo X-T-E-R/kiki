@@ -9,7 +9,7 @@ import type {
   AgentTranscriptResponse,
   SessionTransport as KikiClient,
 } from '../transport';
-import { ApiError, API_CODES, isDefiniteSessionAbsenceMessage } from '../transport';
+import { ApiError, API_CODES, isDefiniteSessionAbsenceMessage, isSessionLockedError } from '../transport';
 import { readDraft, readComposerState, resetDraftMemoryForTests, resetComposerMemoryForTests, writeDraft, subscribeDraftAppends, restorePromptToDraft } from '../composer/drafts';
 import { buildPromptContent } from '../composer/attachments';
 import { resolveSelectedEffort } from '../settings/agentSettings';
@@ -7005,5 +7005,139 @@ it('reuses the already-fetched snapshot when refreshShell detects an epoch misma
   } finally {
     controller.close();
   }
+});
+
+describe('40933 SESSION_LOCKED / storage.locked stop-polling regression', () => {
+  it('stops automatic resync retries and nudges for 60s on 40933 and recovers on explicit manual retry', async () => {
+    vi.useFakeTimers();
+    const lockedError = new ApiError({
+      code: API_CODES.SESSION_LOCKED,
+      msg: 'Storage is locked by another process (pid 4242)',
+      data: null,
+      reason: 'storage.locked',
+    });
+    expect(isSessionLockedError(lockedError)).toBe(true);
+    expect(isSessionLockedError(new Error('Storage is locked by another process (code 40933)'))).toBe(true);
+
+    let locked = true;
+    const client = {
+      snapshot: vi.fn(async () => {
+        if (locked) throw lockedError;
+        return snapshot({ epoch: 'epoch-recovered', as_of_seq: 12 });
+      }),
+    };
+    const controller = new SessionController(
+      client as unknown as KikiClient,
+      fakeView(client, {}),
+      'session_locked_test',
+    );
+    try {
+      await controller.open();
+      expect(client.snapshot).toHaveBeenCalledTimes(1);
+      expect(controller.getState().loaded).toBe(false);
+      expect(controller.getState().loadError).toContain('40933');
+      expect(controller.getState().resyncFailed).toBe(true);
+      expect(controller.getState().resyncError).toMatchObject({
+        code: API_CODES.SESSION_LOCKED,
+        retryable: false,
+      });
+
+      // Repeated focus/online nudges and 60s of wall clock must not poll the server.
+      for (let sec = 0; sec < 60; sec += 1) {
+        controller.nudge();
+        await vi.advanceTimersByTimeAsync(1_000);
+      }
+      expect(client.snapshot).toHaveBeenCalledTimes(1);
+
+      // Even a wrapped Error without ApiError prototype during resync must not trigger backoff retries.
+      client.snapshot.mockRejectedValueOnce(new Error('storage.locked: held by another process'));
+      await controller.resync();
+      expect(client.snapshot).toHaveBeenCalledTimes(2);
+      expect(controller.getState().resyncError).toMatchObject({
+        code: API_CODES.SESSION_LOCKED,
+        retryable: false,
+      });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(client.snapshot).toHaveBeenCalledTimes(2);
+
+      // Once the other process releases the lock, explicit manual retry recovers cleanly.
+      locked = false;
+      await controller.retryOpen();
+      expect(client.snapshot).toHaveBeenCalledTimes(3);
+      expect(controller.getState().loaded).toBe(true);
+      expect(controller.getState().loadError).toBeUndefined();
+      expect(controller.getState().resyncFailed).toBe(false);
+      expect(controller.getState().resyncError).toBeUndefined();
+      expect(controller.getState().cursor).toEqual({ seq: 12, epoch: 'epoch-recovered' });
+    } finally {
+      controller.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it('halts 500ms durable-steer polling and WS protocolError lock loops on storage.locked', async () => {
+    vi.useFakeTimers();
+    const fixture = bootstrapViewFixture();
+    const lockedError = new ApiError({
+      code: API_CODES.SESSION_LOCKED,
+      msg: 'Storage is locked by another process',
+      data: null,
+      reason: 'storage.locked',
+    });
+    const submitPrompt = vi.fn(async () => ({
+      prompt_id: 'locked-p1',
+      user_message_id: 'locked-p1',
+      status: 'queued' as const,
+      admission: 'restoring' as const,
+      content: [{ type: 'text' as const, text: 'hello' }],
+      created_at: '2026-01-01T00:00:00.000Z',
+    }));
+    const getDurableIngress = vi.fn(async () => {
+      throw lockedError;
+    });
+    const transport = { submitPrompt, getDurableIngress } as unknown as KikiClient;
+    const controller = new SessionController(transport, fixture.view, 'session_test', { persistenceHint: 'saved' });
+    const opening = controller.open();
+    fixture.send({ type: 'snapshot', generation: 1, snapshot: snapshot() });
+    await opening;
+    try {
+      await controller.sendPrompt({ promptId: 'locked-p1', text: 'hello' });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(getDurableIngress).toHaveBeenCalledTimes(1);
+      expect(controller.getState().resyncError).toMatchObject({
+        code: API_CODES.SESSION_LOCKED,
+        retryable: false,
+      });
+
+      // Advance 60s: durable steer poll must stay completely stopped.
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(getDurableIngress).toHaveBeenCalledTimes(1);
+
+      // Explicit manual resync recovers once snapshot succeeds.
+      vi.mocked(fixture.channel.snapshot).mockResolvedValueOnce(snapshot({ epoch: 'epoch-after-lock', as_of_seq: 9 }));
+      await controller.resync();
+      expect(controller.getState().resyncFailed).toBe(false);
+      expect(controller.getState().resyncError).toBeUndefined();
+
+      // WS view_error carrying the production session owner-lock message (without wire code) also maps to SESSION_LOCKED without auto-retry.
+      fixture.send({
+        type: 'protocolError',
+        generation: 2,
+        recoverable: false,
+        detail: 'Session "session_test" is active in another process (pid 999, started 2026-12-05T00:00:00.000Z, lock /tmp/session.lock); retry with --wait-for-session <seconds>',
+      });
+      expect(controller.getState().resyncError).toMatchObject({
+        code: API_CODES.SESSION_LOCKED,
+        retryable: false,
+      });
+      const snapshotCallsAfterProtocolError = vi.mocked(fixture.channel.snapshot).mock.calls.length;
+      controller.nudge();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(vi.mocked(fixture.channel.snapshot).mock.calls.length).toBe(snapshotCallsAfterProtocolError);
+    } finally {
+      controller.close();
+      vi.useRealTimers();
+    }
+  });
 });
 

@@ -77,6 +77,7 @@ export const IPC_EVENTS = {
   subscribeIntent: 'kiki:event:subscribeIntent',
   subscribeUrl: 'kiki:event:subscribeUrl',
   windowFocus: 'kiki:event:windowFocus',
+  windowImeResync: 'kiki:event:windowImeResync',
 } as const;
 
 const nonEmptyString = z.string().min(1);

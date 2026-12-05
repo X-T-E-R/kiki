@@ -45,10 +45,18 @@ interface PreloadDropEvent {
 
 interface PreloadWindowLike {
   addEventListener(type: 'drop', listener: (event: PreloadDropEvent) => void, capture?: boolean): void;
+  dispatchEvent?(event: Event): boolean;
 }
 
 const fileDropListeners = new Set<(drop: HostFileDrop) => void>();
 let fileDropListenerAttached = false;
+
+ipcRenderer.on(IPC_EVENTS.windowImeResync, () => {
+  const hostWindow = (globalThis as { window?: PreloadWindowLike }).window;
+  if (typeof hostWindow?.dispatchEvent === 'function' && typeof Event === 'function') {
+    hostWindow.dispatchEvent(new Event('kiki:ime-resync'));
+  }
+});
 
 function ensureDomFileDropListener(): void {
   const hostWindow = (globalThis as { window?: PreloadWindowLike }).window;

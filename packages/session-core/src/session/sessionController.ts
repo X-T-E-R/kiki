@@ -50,6 +50,9 @@ import {
   API_CODES,
   ApiError,
   DEFAULT_TRANSCRIPT_GRADES,
+  extractApiErrorCode,
+  isSessionLockedError,
+  isSessionLockedMessage,
   isUnconfirmedTransportError,
   transcriptGradesForLeases,
   type AgentTranscriptResponse,
@@ -1120,7 +1123,11 @@ export class SessionController {
           this.attachView({ seq: 0 }, true);
         } catch (error) {
           this.finishBootstrapOpening();
-          this.setShell({ ...setLoadError(this.shell, errorMessage(error, 'Could not load session')), loaded: this.shell.loaded });
+          if (isSessionLockedError(error)) {
+            this.enterSessionLocked(error, 'Could not load session', true);
+          } else {
+            this.setShell({ ...setLoadError(this.shell, errorMessage(error, 'Could not load session')), loaded: this.shell.loaded });
+          }
         }
       });
       return;
@@ -1137,6 +1144,10 @@ export class SessionController {
     } catch (error) {
       if (this.closed || this.isSuspended || generation !== this.openGeneration || attachment !== this.viewAttachment) return;
       if (isAbortError(error)) return;
+      if (isSessionLockedError(error)) {
+        this.enterSessionLocked(error, 'Could not load session', true);
+        return;
+      }
       this.setShell({ ...setLoadError(this.shell, errorMessage(error, 'Could not load session')), loaded: this.shell.loaded });
     }
   }
@@ -1172,13 +1183,14 @@ export class SessionController {
   }
 
   nudge(): void {
-    this.viewHandle?.nudge();
     if (this.closed || this.isSuspended) return;
+    if (this.shell.resyncError?.retryable === false || isSessionLockedMessage(this.shell.loadError)) return;
+    this.viewHandle?.nudge();
     if (this.shell.loadError !== undefined) {
       void this.retryOpen();
       return;
     }
-    if (this.shell.resyncFailed && this.shell.resyncError?.retryable !== false) {
+    if (this.shell.resyncFailed) {
       void this.resync();
     }
   }
@@ -1352,6 +1364,10 @@ export class SessionController {
     } catch (error) {
       if (this.closed || this.isSuspended || attachment !== this.viewAttachment) return;
       if (isAbortError(error)) return;
+      if (isSessionLockedError(error)) {
+        this.enterSessionLocked(error, 'Could not load session', true);
+        return;
+      }
       const message = errorMessage(error, 'Could not load session');
       this.setShell({ ...setLoadError(this.shell, message), loaded: this.shell.loaded });
     }
@@ -1379,7 +1395,10 @@ export class SessionController {
 
   async retryOpen(): Promise<void> {
     if (this.closed) return;
-    this.setShell(setLoadError(this.shell, undefined));
+    this.setShell({
+      ...setResyncFailed(setLoadError(this.shell, undefined), false, 0),
+      resyncError: undefined,
+    });
     if (this.shell.loaded && this.viewHandle !== undefined) await this.refreshShell();
     else await this.open();
   }
@@ -1824,8 +1843,10 @@ export class SessionController {
         });
         return;
       }
-    } catch {
-      // Authoritative WebSocket seeding remains in flight; ignore transient fast-seed errors.
+    } catch (error) {
+      if (!this.closed && !this.isSuspended && !signal.aborted && isSessionLockedError(error)) {
+        this.enterSessionLocked(error, 'Could not load session', !this.shell.loaded);
+      }
     } finally {
       if (this.firstScreenSeedControllers.get(agentId) === controller) {
         this.firstScreenSeedControllers.delete(agentId);
@@ -1948,6 +1969,11 @@ export class SessionController {
         return;
       case 'protocolError': {
         if (this.shell.resyncError?.retryable === false) return;
+        const locked = isSessionLockedMessage(signal.detail);
+        if (locked) {
+          this.enterSessionLocked(signal.detail, 'Could not load session', !this.shell.loaded || this.bootstrapOpening !== undefined);
+          return;
+        }
         if (this.bootstrapOpening !== undefined) {
           this.finishBootstrapOpening();
           this.setShell(setLoadError(this.shell, signal.detail), false);
@@ -1964,6 +1990,7 @@ export class SessionController {
           this.clearRewriteHold();
           this.hardResyncQueued = false;
           this.rewriteResyncQueued = false;
+          this.pauseDurableSteerReads();
           this.viewAttachment += 1;
           this.viewHandle?.close();
           this.viewHandle = undefined;
@@ -2490,27 +2517,32 @@ export class SessionController {
       if (rewriteHoldToken !== undefined) this.clearRewriteHold(rewriteHoldToken);
       if (!this.closed && !this.isSuspended && !(attachment !== this.viewAttachment && isAbortError(error)) &&
           (attachment === this.viewAttachment || this.shell.resyncError?.retryable !== false)) {
-        const attempt = this.shell.resyncAttempt + 1;
-        const code = error instanceof ApiError || error instanceof RPCError ? error.code : undefined;
-        const retryable = code === undefined || code === -1 || code === API_CODES.TIMEOUT ||
-          code === API_CODES.SESSION_BUSY || code === API_CODES.SESSION_INDEX_BUILDING || code === 408 || code === 429 ||
-          (code >= 500 && code < 600) || code >= 50000;
-        this.setShell({
-          ...setResyncFailed(setResyncing(this.shell, false), true, attempt),
-          resyncError: {
-            message: errorMessage(error, 'Could not restore session'),
-            code,
-            requestId: error instanceof ApiError ? error.requestId : undefined,
-            retryable,
-          },
-        });
-        if (retryable) this.scheduleResyncRetry(rewrite);
-        else {
-          this.retryResyncRewrite = false;
-          for (const { agentId } of this.timelines.values()) this.settleRefresh(agentId);
-          this.clearRewriteHold();
-          this.hardResyncQueued = false;
-          this.rewriteResyncQueued = false;
+        if (isSessionLockedError(error)) {
+          this.enterSessionLocked(error, 'Could not restore session', !this.shell.loaded);
+        } else {
+          const attempt = this.shell.resyncAttempt + 1;
+          const code = extractApiErrorCode(error);
+          const retryable = code === undefined || code === -1 || code === API_CODES.TIMEOUT ||
+            code === API_CODES.SESSION_BUSY || code === API_CODES.SESSION_INDEX_BUILDING || code === 408 || code === 429 ||
+            (code >= 500 && code < 600) || code >= 50000;
+          this.setShell({
+            ...setResyncFailed(setResyncing(this.shell, false), true, attempt),
+            resyncError: {
+              message: errorMessage(error, 'Could not restore session'),
+              code,
+              requestId: error instanceof ApiError ? error.requestId : undefined,
+              retryable,
+            },
+          });
+          if (retryable) this.scheduleResyncRetry(rewrite);
+          else {
+            this.clearResyncTimer();
+            this.retryResyncRewrite = false;
+            for (const { agentId } of this.timelines.values()) this.settleRefresh(agentId);
+            this.clearRewriteHold();
+            this.hardResyncQueued = false;
+            this.rewriteResyncQueued = false;
+          }
         }
       }
     } finally {
@@ -2540,6 +2572,40 @@ export class SessionController {
         this.resolveResyncIdleWaiters();
       }
     }
+  }
+
+  private enterSessionLocked(error: unknown, fallbackMessage: string, setLoadErr = false): void {
+    const message = errorMessage(error, fallbackMessage);
+    const requestId = error instanceof ApiError ? error.requestId : undefined;
+    this.finishBootstrapOpening();
+    this.viewAttachPending = false;
+    this.clearResyncTimer();
+    this.retryResyncRewrite = false;
+    this.clearRewriteHold();
+    this.hardResyncQueued = false;
+    this.rewriteResyncQueued = false;
+    this.abortAutomaticRosterRead();
+    this.cancelAllFirstScreenSeeds();
+    this.durableSteerReads.clear();
+    this.durablePromptReads.clear();
+    this.pauseDurableSteerReads();
+    this.viewAttachment += 1;
+    this.viewHandle?.close();
+    this.viewHandle = undefined;
+    for (const { agentId } of this.timelines.values()) this.settleRefresh(agentId);
+    const base = setResyncFailed(setResyncing(this.shell, false), true, this.shell.resyncAttempt + 1);
+    const nextShell = setLoadErr || !this.shell.loaded
+      ? { ...setLoadError(base, message), loaded: this.shell.loaded }
+      : base;
+    this.setShell({
+      ...nextShell,
+      resyncError: {
+        message,
+        code: API_CODES.SESSION_LOCKED,
+        requestId,
+        retryable: false,
+      },
+    });
   }
 
   private scheduleResyncRetry(rewrite = false): void {
@@ -2656,6 +2722,7 @@ export class SessionController {
     }
     const generation = this.durableSteerReadGeneration;
     this.durableSteerReadInFlight = true;
+    let locked = false;
     try {
       const result = await this.client.getDurableIngress!(this.sessionId, target.promptId, target.agentId);
       if (this.closed || this.isSuspended || generation !== this.durableSteerReadGeneration) return;
@@ -2693,12 +2760,15 @@ export class SessionController {
           if (this.shell.cursor.epoch?.startsWith('cold:') === true) void this.resync();
         }
       }
-    } catch {
-      // Retry only the receipt read; a missing response never replays the submission.
+    } catch (error) {
+      if (!this.closed && !this.isSuspended && isSessionLockedError(error)) {
+        locked = true;
+        this.enterSessionLocked(error, 'Could not restore session');
+      }
     } finally {
       this.durableSteerReadInFlight = false;
-      if (this.durableSteerReads.delete(key) && !this.closed) this.durableSteerReads.set(key, target);
-      this.scheduleDurableSteerRead();
+      if (!locked && this.durableSteerReads.delete(key) && !this.closed) this.durableSteerReads.set(key, target);
+      if (!locked) this.scheduleDurableSteerRead();
     }
   }
 
@@ -4045,7 +4115,8 @@ export class SessionController {
       try { return await readInHistoryLane(this.client, read, signal, priority); }
       catch (error) {
         signal?.throwIfAborted();
-        const code = error instanceof RPCError || error instanceof ApiError ? error.code : undefined;
+        if (isSessionLockedError(error)) throw error;
+        const code = extractApiErrorCode(error);
         const preparing = code === 40923;
         const transient =
           code === -1 ||
@@ -4849,9 +4920,13 @@ export class SessionController {
         this.pendingTranscriptAgents.add(agentId);
         this.scheduleFrameFlush();
       }
-    } catch {
+    } catch (error) {
       if (!isCurrent()) return;
       this.catchupReplay.delete(agentId);
+      if (isSessionLockedError(error)) {
+        this.enterSessionLocked(error, 'Could not restore session');
+        return;
+      }
       await this.resync();
     } finally {
       if (this.catchupControllers.get(agentId) === controller) this.catchupControllers.delete(agentId);

@@ -38,6 +38,7 @@ import {
   parseLaunchArgs,
   resolveInstanceIdentity,
 } from '#/main/launchArgs';
+import { attachMacImeResync, type MacImeResyncHandle } from '#/main/macImeSync';
 import { NotificationService } from '#/main/notificationService';
 import {
   createDefaultWindowsRegistryRunner,
@@ -436,6 +437,7 @@ if (!singleInstanceLock) {
   let closeToTrayCached = initialActivePrefs.closeToTray;
   let activeLocaleCached = initialActivePrefs.locale;
   let notificationsRef: NotificationService | null = null;
+  let activeMacImeResync: MacImeResyncHandle | null = null;
   const htmlFullScreenWindows = new WeakSet<BrowserWindow>();
   const preHtmlFullScreenStates = new WeakMap<BrowserWindow, PersistedWindowState>();
   const boundsSaveCancelers = new WeakMap<BrowserWindow, () => void>();
@@ -504,6 +506,9 @@ if (!singleInstanceLock) {
       nativeTheme.themeSource = theme;
     },
     isDarkTheme: () => nativeTheme.shouldUseDarkColors,
+    onMacImeResync: (reason) => {
+      activeMacImeResync?.trigger(reason);
+    },
     resolveLaunchExecutable: () => resolveLaunchExecutable(process.execPath),
     createBrowserWindow: async (initialUrl) => {
       const savedBounds = await readWindowState(userDataDir);
@@ -574,16 +579,15 @@ if (!singleInstanceLock) {
       });
       win.on('resize', scheduleBoundsSave);
       win.on('move', scheduleBoundsSave);
-      win.on('moved', () => {
-        if (process.platform === 'darwin' && !win.isDestroyed() && win.isFocused()) {
-          win.webContents.executeJavaScript("window.dispatchEvent(new Event('kiki:ime-resync'));", true).catch(() => undefined);
-        }
+      activeMacImeResync?.dispose();
+      const macImeResync = attachMacImeResync(win, {
+        platform: process.platform,
+        screen,
+        sendImeResync: () => {
+          sendToRenderer(IPC_EVENTS.windowImeResync);
+        },
       });
-      win.on('show', () => {
-        if (process.platform === 'darwin' && !win.isDestroyed()) {
-          win.webContents.executeJavaScript("window.dispatchEvent(new Event('kiki:ime-resync'));", true).catch(() => undefined);
-        }
-      });
+      activeMacImeResync = macImeResync;
       win.on('focus', () => {
         sendToRenderer(IPC_EVENTS.windowFocus);
       });
@@ -596,6 +600,8 @@ if (!singleInstanceLock) {
           clearTimeout(boundsSaveTimer);
           boundsSaveTimer = null;
         }
+        macImeResync.dispose();
+        if (activeMacImeResync === macImeResync) activeMacImeResync = null;
         if (activeBrowserWindow === win) activeBrowserWindow = null;
         windows.onWindowClosed(wrapped);
       });

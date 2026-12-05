@@ -4,6 +4,7 @@
  */
 
 import type { SessionViewState } from '@kiki/session-core/session';
+import { API_CODES, isSessionLockedMessage } from '@kiki/session-core/transport';
 
 import { useI18n } from '../../i18n';
 import { ConversationDockColumn } from '../ConversationDockColumn';
@@ -24,17 +25,21 @@ export function ResyncStatusBanner({
 }) {
   const { t } = useI18n();
   if (!resyncing && !resyncFailed && error === undefined) return null;
+  const sessionLocked =
+    !resyncing &&
+    (error?.code === API_CODES.SESSION_LOCKED || isSessionLockedMessage(error?.message));
   return (
     <ConversationDockColumn
       className="pt-1"
       innerClassName="space-y-1 rounded-lg border border-hairline bg-panel px-3 py-2 text-[11.5px] text-ink-soft"
       data-resync-status
+      data-session-locked={sessionLocked ? '' : undefined}
       role={resyncing ? 'status' : 'alert'}
     >
       <div className="flex flex-wrap items-center gap-2">
         {resyncing ? <KikiMark className="status-dot-busy" /> : null}
         <span>
-          {resyncing ? t('sv.resyncing') : t('sv.resyncFailed')}
+          {resyncing ? t('sv.resyncing') : sessionLocked ? t('err.sessionLocked') : t('sv.resyncFailed')}
           {sendPaused ? ` · ${t('sv.sendPaused')}` : null}
         </span>
         {!resyncing && onRetry !== undefined ? (

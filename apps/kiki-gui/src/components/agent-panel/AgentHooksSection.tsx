@@ -1,6 +1,7 @@
 import { memo, useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import type { AgentHooksInspect } from '@kiki/protocol';
+import { isSessionLockedError } from '@kiki/session-core/transport';
 import { ApiError } from '../../lib/client';
 import { useConnection } from '../../state/connection';
 import { useI18n } from '../../i18n';
@@ -122,12 +123,12 @@ export const AgentHooksSection = memo(function AgentHooksSection({ sessionId, ag
       explicitRead.current = undefined;
       return client.getAgentHooksInspect(sessionId, agentId, observe);
     },
-    refetchInterval: open ? 10_000 : false,
-    refetchOnWindowFocus: (query) => query.state.status === 'error' && !isHooksUnsupportedError(query.state.error),
+    refetchInterval: (query) => open && !isSessionLockedError(query.state.error) ? 10_000 : false,
+    refetchOnWindowFocus: (query) => query.state.status === 'error' && !isHooksUnsupportedError(query.state.error) && !isSessionLockedError(query.state.error),
     retry: false,
   });
   const previousRefreshKey = useRef(refreshKey);
-  const retryable = inspect.isError && !isHooksUnsupportedError(inspect.error);
+  const retryable = inspect.isError && !isHooksUnsupportedError(inspect.error) && !isSessionLockedError(inspect.error);
   useEffect(() => {
     if (previousRefreshKey.current === refreshKey) return;
     previousRefreshKey.current = refreshKey;
@@ -184,7 +185,7 @@ export const AgentHooksSection = memo(function AgentHooksSection({ sessionId, ag
     </section>;
   }
 
-  const rules = [...inspect.data.rules].sort((a, b) => a.order - b.order);
+  const rules = [...inspect.data.rules].toSorted((a, b) => a.order - b.order);
   const degradedSources = faultySources(inspect.data);
   const diagnostics = inspect.data.diagnostics;
   if (rules.length === 0 && degradedSources.length === 0 && diagnostics.length === 0) {

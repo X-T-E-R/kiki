@@ -19,6 +19,7 @@
 
 import { useQuery } from '@tanstack/react-query';
 import type { AgentActivitySnapshot } from '@kiki/protocol';
+import { isSessionLockedError } from '@kiki/session-core/transport';
 import { useConnection } from '../state/connection';
 
 export type GovernanceResource = 'model_request' | 'agent_execution';
@@ -152,7 +153,7 @@ export const agentActivityStatusLabels: Readonly<Record<AgentActivityPhase, { re
 export function agentActivityRows(snapshot: LiveAgentSnapshot, dimension: AgentActivityDimension): readonly LiveAgentRow[] {
   return snapshot.dimensions
     .filter((row) => row.dimension === dimension)
-    .sort((a, b) => b.active - a.active || b.queued - a.queued || (a.id ?? '').localeCompare(b.id ?? ''));
+    .toSorted((a, b) => b.active - a.active || b.queued - a.queued || (a.id ?? '').localeCompare(b.id ?? ''));
 }
 
 /**
@@ -280,7 +281,7 @@ export function useLiveAgentGovernance(options?: { readonly enabled?: boolean })
       const raw = await client.getAgentActivity();
       return normalizeLiveAgentSnapshot(raw);
     },
-    refetchInterval: 1000,
+    refetchInterval: (current) => (isSessionLockedError(current.state.error) ? false : 1000),
     retry: false,
     enabled: options?.enabled ?? true,
   });

@@ -90,6 +90,7 @@ import type { TimelineOffshootItem } from './fork/forkLineageModel';
 import { useActiveTranscriptMedia } from './ActiveTranscriptMediaPill';
 
 import type { I18nKey } from '@kiki/session-core/i18n';
+import { API_CODES, isSessionLockedMessage } from '@kiki/session-core/transport';
 import {
   getAnnotationOverride,
   writeAnnotationOverride,
@@ -5974,11 +5975,16 @@ const TranscriptBody = memo(function TranscriptBody({
     forkableAssistantIds,
   ]);
 
+  const loadErrorIsSessionLocked =
+    state.resyncError?.code === API_CODES.SESSION_LOCKED || isSessionLockedMessage(loadError);
+
   if (loadError !== undefined && (!loaded || timelineBlocks.length === 0)) {
     return (
-      <div ref={surfaceRef} role="alert" data-mobile-load-error="" className="flex flex-1 flex-col items-center justify-center gap-4 px-6">
+      <div ref={surfaceRef} role="alert" data-mobile-load-error="" data-session-locked={loadErrorIsSessionLocked ? '' : undefined} className="flex flex-1 flex-col items-center justify-center gap-4 px-6">
         <div className="max-w-[360px] rounded-xl border border-danger/30 bg-danger/5 p-4 text-center">
-          <p className="text-[13px] font-normal text-danger">{t('transcript.couldNotOpen')}</p>
+          <p className="text-[13px] font-normal text-danger">
+            {loadErrorIsSessionLocked ? t('err.sessionLocked') : t('transcript.couldNotOpen')}
+          </p>
           <p className="mt-1 font-mono text-[11px] text-danger/80">{loadError}</p>
           {onRetryLoad !== undefined ? (
             <button
@@ -6025,8 +6031,8 @@ const TranscriptBody = memo(function TranscriptBody({
     <MessageLinkContext.Provider value={messageLink}>
     <FindRevealContext.Provider value={findReveal}>
     <div ref={surfaceRef} className="flex min-h-0 flex-1 flex-col" onKeyDown={handleFindKeyDown}>
-      {loadError !== undefined ? <div role="alert" data-mobile-load-error="" className="mx-4 mt-2 flex shrink-0 items-center gap-3 rounded-lg border border-danger/30 bg-paper p-3 text-[12px] text-danger shadow-sm">
-        <div className="min-w-0 flex-1"><p className="font-normal">{t('transcript.couldNotOpen')}</p><p className="break-words font-mono text-[11px]">{loadError}</p></div>
+      {loadError !== undefined ? <div role="alert" data-mobile-load-error="" data-session-locked={loadErrorIsSessionLocked ? '' : undefined} className="mx-4 mt-2 flex shrink-0 items-center gap-3 rounded-lg border border-danger/30 bg-paper p-3 text-[12px] text-danger shadow-sm">
+        <div className="min-w-0 flex-1"><p className="font-normal">{loadErrorIsSessionLocked ? t('err.sessionLocked') : t('transcript.couldNotOpen')}</p><p className="break-words font-mono text-[11px]">{loadError}</p></div>
         {onRetryLoad !== undefined ? <button type="button" data-mobile-retry-load="" className="min-h-9 shrink-0 rounded-lg border border-danger/30 px-3 py-1.5 font-normal pointer-coarse:min-h-11" onClick={onRetryLoad}>{t('common.retry')}</button> : null}
       </div> : null}
       <div className="relative min-h-0 flex-1">
