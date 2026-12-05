@@ -209,8 +209,9 @@ function feedThreadHashValue(
     const record = value as Record<string, unknown>;
     const isAssistant = record['role'] === 'assistant';
     hash.update('o:{');
-    for (const [key, entry] of Object.entries(record)) {
+    for (const key of Object.keys(record).toSorted()) {
       if (key === 'cache_control') continue;
+      const entry = record[key];
       if (entry === undefined || typeof entry === 'function' || typeof entry === 'symbol') continue;
       hash.update(`k:${key.length}:${key}:`);
       if (key === 'content' && typeof entry === 'string') {
@@ -311,7 +312,7 @@ export function hashThreadFixedFields(input: {
   readonly fallbacks: unknown;
   readonly betas: readonly string[];
 }): string {
-  const sortedBetas = [...new Set(input.betas)].sort();
+  const sortedBetas = [...new Set(input.betas)].toSorted();
   const payload = JSON.stringify([
     input.endpoint,
     input.model,

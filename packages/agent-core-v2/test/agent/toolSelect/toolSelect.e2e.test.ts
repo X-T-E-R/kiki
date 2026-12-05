@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { IAgentContextMemoryService } from '#/agent/contextMemory/contextMemory';
+import { IAgentLLMRequesterService } from '#/agent/llmRequester/llmRequester';
 import { IAgentProfileService } from '#/agent/profile/profile';
 import { IAgentPluginToolService } from '#/agent/userTool/pluginToolService';
 import { IAgentContextInjectorService } from '#/agent/contextInjector/contextInjector';
@@ -47,6 +48,20 @@ const OPENAI_PROVIDER = {
   apiKey: 'test-key',
   baseUrl: 'https://api.example.test/v1',
   model: 'mock-openai-model',
+} as const;
+
+const ANTHROPIC_PROVIDER = {
+  type: 'anthropic',
+  apiKey: 'test-key',
+  baseUrl: 'https://api.example.test/v1',
+  model: 'gemini-4-neon',
+} as const;
+
+const KIMI_PROVIDER = {
+  type: 'kimi',
+  apiKey: 'test-key',
+  baseUrl: 'https://api.example.test/v1',
+  model: 'kimi-k3',
 } as const;
 
 const DISCLOSURE_CAPABILITIES = {
@@ -203,6 +218,7 @@ describe('progressive tool disclosure end-to-end', () => {
     let finishLoading: (() => void) | undefined;
     let loading: Promise<void> | undefined;
     const hosts = {
+      attachQuotaCache: () => {},
       list: async () => {
         await loading;
         return [{ pluginId: 'example-mail', definition: { schemaVersion: 1, name: 'Mailbox', description: 'List fixture folders.',
@@ -775,5 +791,153 @@ describe('progressive tool disclosure end-to-end', () => {
     ).toBe(true);
     expect(historyText(afterReload)).toContain('Loaded: mcp__srv__alpha');
     expect(historyText(afterReload)).not.toContain('Already available: mcp__srv__alpha');
+  });
+
+  it.each([
+    { label: 'Anthropic', provider: ANTHROPIC_PROVIDER },
+    { label: 'OpenAI', provider: OPENAI_PROVIDER },
+  ])('rewraps resolved CallTool calls in outbound history, preserves signature extras, and keeps lastTurnEnvelope warm on $label', async ({ provider }) => {
+    const pluginTool = new StubMcpTool('plugin__kiki_bilibili__bilibili_discover');
+    const pluginReg = ctx.get(IAgentToolRegistryService).register(pluginTool, { source: 'plugin' });
+    try {
+      ctx.configure({ provider, modelCapabilities: DISCLOSURE_CAPABILITIES });
+      ctx.mockNextResponse(selectToolsCall('call_select_bili', [pluginTool.name]));
+      ctx.mockNextResponse({
+        type: 'function',
+        id: 'call_bili_1',
+        name: 'CallTool',
+        arguments: JSON.stringify({ name: pluginTool.name, arguments: { query: 'first' } }),
+        extras: { anthropic_tool_signature: 'sig-bili-1' },
+      });
+      ctx.mockNextResponse({
+        type: 'function',
+        id: 'call_bili_bare',
+        name: 'bilibili_discover',
+        arguments: JSON.stringify({ query: 'mistake' }),
+      });
+      ctx.mockNextResponse({
+        type: 'function',
+        id: 'call_bili_2',
+        name: 'CallTool',
+        arguments: JSON.stringify({ name: pluginTool.name, arguments: { query: 'second' } }),
+        extras: { anthropic_tool_signature: 'sig-bili-2' },
+      });
+      ctx.mockNextResponse({ type: 'text', text: 'all done' });
+
+      await ctx.rpc.prompt({ input: [{ type: 'text', text: 'search bilibili twice' }] });
+      await ctx.untilTurnEnd();
+
+      expect(pluginTool.calls).toBe(2);
+
+      const contextCalls = ctx.get(IAgentContextMemoryService).get().flatMap((message) => message.toolCalls);
+      expect(contextCalls.find((call) => call.id === 'call_bili_1')).toMatchObject({
+        name: pluginTool.name,
+        arguments: JSON.stringify({ query: 'first' }),
+        extras: { anthropic_tool_signature: 'sig-bili-1' },
+      });
+
+      const finalTurnWireCalls = ctx.llmCalls[4]!.history.flatMap((message) => message.toolCalls);
+      expect(finalTurnWireCalls.find((call) => call.id === 'call_bili_1')).toEqual({
+        type: 'function',
+        id: 'call_bili_1',
+        name: 'CallTool',
+        arguments: JSON.stringify({ name: pluginTool.name, arguments: { query: 'first' } }),
+        extras: { anthropic_tool_signature: 'sig-bili-1' },
+      });
+      expect(finalTurnWireCalls.find((call) => call.id === 'call_bili_bare')).toEqual({
+        type: 'function',
+        id: 'call_bili_bare',
+        name: 'bilibili_discover',
+        arguments: JSON.stringify({ query: 'mistake' }),
+      });
+      expect(finalTurnWireCalls.find((call) => call.id === 'call_bili_2')).toEqual({
+        type: 'function',
+        id: 'call_bili_2',
+        name: 'CallTool',
+        arguments: JSON.stringify({ name: pluginTool.name, arguments: { query: 'second' } }),
+        extras: { anthropic_tool_signature: 'sig-bili-2' },
+      });
+
+      const requester = ctx.get(IAgentLLMRequesterService);
+      const profile = ctx.get(IAgentProfileService);
+      const observedParams: Array<{ anthropicThreadDisposition?: string; forceFullResponsesInput?: boolean }> = [];
+      const originalGetRuntimeRequester = profile.getRuntimeRequester.bind(profile);
+      const getRequesterSpy = vi.spyOn(profile, 'getRuntimeRequester').mockImplementation((...args) => {
+        const runtime = originalGetRuntimeRequester(...args);
+        return {
+          ...runtime,
+          request: (input, signal, params) => {
+            observedParams.push({
+              anthropicThreadDisposition: params?.anthropicThreadDisposition,
+              forceFullResponsesInput: params?.forceFullResponsesInput,
+            });
+            return runtime.request(input, signal, params);
+          },
+        };
+      });
+      try {
+        ctx.mockNextResponse({
+          type: 'function',
+          id: 'call_bili_envelope',
+          name: 'CallTool',
+          arguments: JSON.stringify({ name: pluginTool.name, arguments: { query: 'third' } }),
+          extras: { anthropic_tool_signature: 'sig-bili-3' },
+        });
+        const callTurn = await requester.request({
+          source: { type: 'turn', turnId: 99, step: 1 },
+          maxOutputSize: 4096,
+        });
+        expect(callTurn.message.toolCalls[0]).toMatchObject({
+          id: 'call_bili_envelope',
+          name: pluginTool.name,
+          arguments: JSON.stringify({ query: 'third' }),
+        });
+
+        ctx.mockNextResponse({ type: 'text', text: 'summary' });
+        const inherited = await requester.request({
+          source: { type: 'operation', requestKind: 'compaction' },
+          cacheInheritance: { mode: 'last_turn_envelope_exclusive', requireTextOnly: true },
+          maxOutputSize: 4096,
+          messages: [
+            ...ctx.get(IAgentContextMemoryService).get(),
+            callTurn.message,
+            { role: 'tool', toolCallId: 'call_bili_envelope', content: [{ type: 'text', text: 'mcp ok' }], toolCalls: [] },
+            { role: 'user', content: [{ type: 'text', text: 'summarize' }], toolCalls: [] },
+          ],
+        });
+        expect(inherited.cacheInheritanceStatus).toBe('warm_envelope');
+        expect(observedParams.at(-1)).toEqual({
+          anthropicThreadDisposition: 'auxiliary_exclusive',
+          forceFullResponsesInput: false,
+        });
+      } finally {
+        getRequesterSpy.mockRestore();
+      }
+    } finally {
+      await pluginReg.dispose();
+    }
+  });
+
+  it('keeps direct dynamic tool calls unwrapped in outbound history on Kimi', async () => {
+    ctx.configure({ provider: KIMI_PROVIDER, modelCapabilities: DISCLOSURE_CAPABILITIES });
+    ctx.mockNextResponse(selectToolsCall('call_select_kimi', [MCP_ALPHA]));
+    ctx.mockNextResponse({
+      type: 'function',
+      id: 'call_alpha_kimi',
+      name: MCP_ALPHA,
+      arguments: JSON.stringify({ query: 'moon' }),
+    });
+    ctx.mockNextResponse({ type: 'text', text: 'kimi done' });
+
+    await ctx.rpc.prompt({ input: [{ type: 'text', text: 'run alpha on kimi' }] });
+    await ctx.untilTurnEnd();
+
+    expect(alpha.calls).toBe(1);
+    const wireCalls = ctx.llmCalls[2]!.history.flatMap((message) => message.toolCalls);
+    expect(wireCalls.find((call) => call.id === 'call_alpha_kimi')).toMatchObject({
+      name: MCP_ALPHA,
+      arguments: JSON.stringify({ query: 'moon' }),
+    });
+    expect(toolNames(ctx.llmCalls[2]!.tools)).not.toContain('CallTool');
   });
 });

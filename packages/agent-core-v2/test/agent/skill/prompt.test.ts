@@ -45,4 +45,41 @@ describe('renderSkillLoadedBlock skill directory', () => {
     expect(text).toContain('name="review"');
     expect(text).toContain('source="user"');
   });
+
+  it('renders active plugin tool names and disclosure guidance when provided', () => {
+    const tools = ['plugin__kiki_bilibili__bilibili_discover', 'plugin__kiki_bilibili__bilibili_watch'];
+
+    const callToolText = renderModelToolSkillPrompt({
+      ...base,
+      trigger: 'model-tool',
+      pluginTools: { tools, disclosure: 'call_tool' },
+    });
+    expect(callToolText).toContain(
+      'Active plugin tools (load with SelectTools, then call through CallTool using these exact names): plugin__kiki_bilibili__bilibili_discover, plugin__kiki_bilibili__bilibili_watch',
+    );
+
+    const selectText = renderModelToolSkillPrompt({
+      ...base,
+      trigger: 'model-tool',
+      pluginTools: { tools, disclosure: 'select' },
+    });
+    expect(selectText).toContain(
+      'Active plugin tools (load with SelectTools, then call using these exact names): plugin__kiki_bilibili__bilibili_discover, plugin__kiki_bilibili__bilibili_watch',
+    );
+
+    const directText = renderUserSlashSkillPrompt({
+      ...base,
+      pluginTools: { tools, disclosure: 'direct' },
+    });
+    expect(directText).toContain(
+      'Active plugin tools (use these exact names): plugin__kiki_bilibili__bilibili_discover, plugin__kiki_bilibili__bilibili_watch',
+    );
+
+    const emptyText = renderModelToolSkillPrompt({
+      ...base,
+      trigger: 'model-tool',
+      pluginTools: { tools: [], disclosure: 'call_tool' },
+    });
+    expect(emptyText).not.toContain('Active plugin tools');
+  });
 });
