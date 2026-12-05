@@ -36,6 +36,13 @@ export function renderCronFireXml(origin: CronJobOrigin, prompt: string, scriptO
       '</script-output>',
     );
   }
+  if (origin.recurring && origin.stale) {
+    lines.push(
+      '<expiry-notice>',
+      'This recurring cron job reached its 7-day auto-expiry and has been automatically removed after this final delivery. If this schedule should continue, recreate it now with Cron action="create" (preserving its cron expression, prompt, delivery_mode, and trigger).',
+      '</expiry-notice>',
+    );
+  }
   return [...lines, '</cron-fire>'].join('\n');
 }
 

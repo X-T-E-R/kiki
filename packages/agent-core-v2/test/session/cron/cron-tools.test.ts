@@ -205,8 +205,8 @@ function assertError(result: ExecutableToolResult): string {
 
 function scrubCronOutput(output: string): string {
   return output
-    .replace(/[0-9a-f]{8}/g, '<id>')
-    .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}[+-]\d{2}:\d{2}/g, '<iso>');
+    .replaceAll(/[0-9a-f]{8}/g, '<id>')
+    .replaceAll(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}[+-]\d{2}:\d{2}/g, '<iso>');
 }
 
 function localIsoWithOffset(ms: number): string {
@@ -390,7 +390,7 @@ describe('CronCreateTool', () => {
   it('rejects prompts over the UTF-8 byte budget', async () => {
     const harness = createToolHarness();
     const tool = new CronCreateTool(harness.cron, scopeContext);
-    const prompt = '\u4f60'.repeat(3000);
+    const prompt = '\u4F60'.repeat(3000);
 
     const output = assertError(
       await runTool<CronCreateInput>(tool, {
@@ -708,7 +708,7 @@ describe('CronListTool', () => {
   it('walks back to a UTF-8 character boundary when truncating prompts', async () => {
     const harness = createToolHarness();
     const tool = new CronListTool(harness.cron);
-    const cjkPrompt = '\u4f60'.repeat(100);
+    const cjkPrompt = '\u4F60'.repeat(100);
     harness.store.add({ cron: '*/5 * * * *', prompt: cjkPrompt, recurring: true }, harness.now());
 
     const output = assertSuccess(await runTool<CronListInput>(tool, {}));
@@ -717,8 +717,8 @@ describe('CronListTool', () => {
     const rendered = promptMatch![1]!;
 
     expect(rendered.endsWith(`${TRUNCATED}"`)).toBe(true);
-    expect(rendered).not.toContain('\ufffd');
-    const stripped = rendered.replace(/^"|\\u2026\(truncated\)"$/g, '');
+    expect(rendered).not.toContain('\uFFFD');
+    const stripped = rendered.replaceAll(/^"|\\u2026\(truncated\)"$/g, '');
     expect(stripped.length).toBeGreaterThan(0);
   });
 });
@@ -762,5 +762,32 @@ describe('renderCronFireXml', () => {
         '</cron-fire>',
       ].join('\n'),
     );
+  });
+
+  it('includes an explicit expiry notice only on final stale recurring deliveries', () => {
+    const staleRecurring: CronJobOrigin = {
+      kind: 'cron_job',
+      jobId: 'rec-stale',
+      cron: '0 */4 * * *',
+      recurring: true,
+      coalescedCount: 1,
+      stale: true,
+    };
+    const activeRecurring: CronJobOrigin = {
+      ...staleRecurring,
+      jobId: 'rec-active',
+      stale: false,
+    };
+
+    const staleXml = renderCronFireXml(staleRecurring, 'run audit', 'ok');
+    expect(staleXml).toContain('<prompt>\nrun audit\n</prompt>');
+    expect(staleXml).toContain('<script-output trust="untrusted">');
+    expect(staleXml).toContain('<expiry-notice>');
+    expect(staleXml).toContain('7-day auto-expiry');
+    expect(staleXml).toContain('action="create"');
+    expect(staleXml.indexOf('</script-output>')).toBeLessThan(staleXml.indexOf('<expiry-notice>'));
+
+    const activeXml = renderCronFireXml(activeRecurring, 'run audit');
+    expect(activeXml).not.toContain('<expiry-notice>');
   });
 });
