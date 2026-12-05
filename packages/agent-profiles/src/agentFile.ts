@@ -46,6 +46,7 @@ const AGENT_FILE_KEYS = new Set([
   'main',
   'private',
   'allow_parent_notify',
+  'parent_steering',
   'permission_mode',
   'delegation_notice',
   'tools',
@@ -200,6 +201,11 @@ function parseAgentFileTextUnchecked(options: ParseAgentFileOptions): AgentFileD
     'allow_parent_notify',
     options.path,
   );
+  const parentSteering = optionalNonEmptyStringField(
+    frontmatter['parent_steering'],
+    'parent_steering',
+    options.path,
+  );
   const delegationNotice = parseDelegationNotice(
     frontmatter['delegation_notice'],
     options.path,
@@ -331,7 +337,7 @@ function parseAgentFileTextUnchecked(options: ParseAgentFileOptions): AgentFileD
   const prompt = parsed.body.trim();
   const resolvedSystemPromptMode = systemPromptMode?.data;
   if (resolvedSystemPromptMode === 'inherit') {
-    if (prompt.length !== 0) {
+    if (prompt.length > 0) {
       throw new AgentFileParseError(
         `Prompt body in ${options.path} must be empty when system_prompt_mode is "inherit"`,
       );
@@ -361,6 +367,7 @@ function parseAgentFileTextUnchecked(options: ParseAgentFileOptions): AgentFileD
     contributionRoot: options.contributionRoot ?? dirname(options.path),
     private: privateProfile,
     allowParentNotify,
+    parentSteering,
     permissionMode,
     description,
     whenToUse: nonEmptyString(frontmatter['whenToUse']),

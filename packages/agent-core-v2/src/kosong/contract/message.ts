@@ -150,7 +150,7 @@ export function isVacuousContentPart(part: ContentPart): boolean {
     case 'text':
       return part.text.trim().length === 0 && part.attachment === undefined && part.resourceLink === undefined;
     case 'think':
-      return part.encrypted === undefined && (part.redacted?.length ?? 0) === 0 && (part.reasoningDetails?.length ?? 0) === 0 && part.think.trim().length === 0;
+      return (part.encrypted?.length ?? 0) === 0 && (part.redacted?.length ?? 0) === 0 && (part.reasoningDetails?.length ?? 0) === 0 && part.think.trim().length === 0;
     case 'image_url':
     case 'audio_url':
     case 'video_url':

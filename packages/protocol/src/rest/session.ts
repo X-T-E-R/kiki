@@ -144,9 +144,14 @@ export const sessionPersonaSettingsSchema = /* @__PURE__ */ z.object({
   latestRevision: z.string().min(1).optional(),
   hasUpdate: z.boolean(),
   overrides: z.object({ profile: z.string().optional(), model: z.string().optional(), thinking: z.string().optional() }).optional(),
+  applied: z.boolean().optional(),
+  reason: z.enum(['session_cold']).optional(),
 }).strict();
 export type SessionPersonaSettings = z.infer<typeof sessionPersonaSettingsSchema>;
-export const applyPersonaSettingsRequestSchema = /* @__PURE__ */ z.object({ restoreDefaults: z.boolean().optional() }).strict();
+export const applyPersonaSettingsRequestSchema = /* @__PURE__ */ z.object({
+  restoreDefaults: z.boolean().optional(),
+  onlyIfLive: z.boolean().optional(),
+}).strict();
 export type ApplyPersonaSettingsRequest = z.infer<typeof applyPersonaSettingsRequestSchema>;
 
 export const MAX_SESSION_EXPORT_WEB_LOG_BYTES = 256 * 1024;

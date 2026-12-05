@@ -351,6 +351,22 @@ body
     );
   });
 
+  it('parses parent_steering inline and multiline strings and rejects invalid values', () => {
+    expect(parse('---\nname: solo\ndescription: d\n---\nbody').parentSteering).toBeUndefined();
+    expect(
+      parse('---\nname: solo\ndescription: d\nparent_steering: Calibrate review findings.\n---\nbody').parentSteering,
+    ).toBe('Calibrate review findings.');
+    expect(
+      parse('---\nname: solo\ndescription: d\nparent_steering: |\n  Line one.\n  Line two.\n---\nbody').parentSteering,
+    ).toBe('Line one.\nLine two.');
+    expect(() => parse('---\nname: solo\ndescription: d\nparent_steering: "   "\n---\nbody')).toThrow(
+      /"parent_steering".*non-empty string/,
+    );
+    expect(() => parse('---\nname: solo\ndescription: d\nparent_steering: 42\n---\nbody')).toThrow(
+      /"parent_steering".*non-empty string/,
+    );
+  });
+
   it('parses main: true as a curation flag', () => {
     const def = parse('---\nname: solo\ndescription: d\nmain: true\n---\n\nbody\n');
     expect(def.main).toBe(true);
@@ -1395,6 +1411,12 @@ describe('agentProfileFromFile', () => {
     const profile = agentProfileFromFile({ ...base, allowParentNotify: false }, basePrompt);
 
     expect(profile.allowParentNotify).toBe(false);
+  });
+
+  it('passes parent_steering through', () => {
+    const profile = agentProfileFromFile({ ...base, parentSteering: 'Calibrate findings.' }, basePrompt);
+
+    expect(profile.parentSteering).toBe('Calibrate findings.');
   });
 
   it('passes delegation_notice through', () => {

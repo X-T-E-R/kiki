@@ -169,6 +169,8 @@ describe('persona backend contracts', () => {
       const applied = await request<import('@kiki/protocol').SessionPersonaSettings>(`/sessions/${session.id}/persona-settings`, 'POST', {});
       expect(applied.code, applied.msg).toBe(0);
       expect(applied.data).toMatchObject({ boundRevision: latest.revision, hasUpdate: false, overrides: { profile: 'custom', model: 'stub', thinking: 'off' } });
+      expect(applied.data).not.toHaveProperty('applied');
+      expect(applied.data).not.toHaveProperty('reason');
       const profile = server.core.accessor.get(ISessionManager).get(session.id)!.accessor.get(IAgentLifecycleService).get('main')!.accessor.get(IAgentProfileService);
       expect(profile.data()).toMatchObject({ profileName: 'custom', profileDefinitionId: 'fixture:custom', modelAlias: 'stub', thinkingLevel: 'off' });
       const restored = await request<import('@kiki/protocol').SessionPersonaSettings>(`/sessions/${session.id}/persona-settings`, 'POST', { restoreDefaults: true });
@@ -176,6 +178,59 @@ describe('persona backend contracts', () => {
       expect(restored.data.overrides).toEqual({});
       expect(profile.data()).toMatchObject({ profileName: 'agent', modelAlias: 'other', personaId: 'example' });
     } finally { await registration.dispose(); }
+  });
+  it('skips cold restoration when onlyIfLive is true and applies normally to live sessions', async () => {
+    const original = await persona();
+    const session = await create({ metadata: { cwd: home } });
+    const latest = await server.core.accessor.get(IPersonaStore).put({ ...original.definition, description: 'Updated while cold.' });
+    const manager = server.core.accessor.get(ISessionManager);
+    await manager.close(session.id);
+    expect(manager.get(session.id)).toBeUndefined();
+
+    const acquireSpy = vi.spyOn(manager, 'acquire');
+    const resumeSpy = vi.spyOn(manager, 'resume');
+    try {
+      const missing = await request<import('@kiki/protocol').SessionPersonaSettings>('/sessions/nonexistent-session/persona-settings', 'POST', { onlyIfLive: true });
+      expect(missing.code).toBe(40401);
+      expect(acquireSpy).not.toHaveBeenCalled();
+      expect(resumeSpy).not.toHaveBeenCalled();
+
+      const skipped = await request<import('@kiki/protocol').SessionPersonaSettings>(`/sessions/${session.id}/persona-settings`, 'POST', { onlyIfLive: true });
+      expect(skipped.code, skipped.msg).toBe(0);
+      expect(skipped.data).toMatchObject({
+        personaId: 'example',
+        boundRevision: original.revision,
+        latestRevision: latest.revision,
+        hasUpdate: true,
+        applied: false,
+        reason: 'session_cold',
+      });
+      expect(manager.get(session.id)).toBeUndefined();
+      expect(acquireSpy).not.toHaveBeenCalled();
+      expect(resumeSpy).not.toHaveBeenCalled();
+
+      await manager.resume(session.id);
+      acquireSpy.mockClear();
+      resumeSpy.mockClear();
+
+      const applied = await request<import('@kiki/protocol').SessionPersonaSettings>(`/sessions/${session.id}/persona-settings`, 'POST', { onlyIfLive: true });
+      expect(applied.code, applied.msg).toBe(0);
+      expect(applied.data).toMatchObject({
+        personaId: 'example',
+        boundRevision: latest.revision,
+        latestRevision: latest.revision,
+        hasUpdate: false,
+        applied: true,
+      });
+      expect(applied.data.reason).toBeUndefined();
+      expect(acquireSpy).not.toHaveBeenCalled();
+      expect(resumeSpy).not.toHaveBeenCalled();
+      const profile = manager.get(session.id)!.accessor.get(IAgentLifecycleService).get('main')!.accessor.get(IAgentProfileService);
+      expect(profile.data().personaRevision).toBe(latest.revision);
+    } finally {
+      acquireSpy.mockRestore();
+      resumeSpy.mockRestore();
+    }
   });
   it('rejects busy updates and failed preparation without changing the committed binding, then applies after cancellation', async () => {
     const original = await persona();

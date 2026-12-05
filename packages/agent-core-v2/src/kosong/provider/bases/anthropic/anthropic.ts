@@ -1059,29 +1059,40 @@ class AnthropicStreamedMessage implements StreamedMessage {
               if (text.trim().length > 0) streamed.text = true;
               assembledOrder.push(blockIndex);
               assembledBlocks.set(blockIndex, { kind: 'text', text });
-              yield { type: 'text', text };
+              if (text.length > 0) yield { type: 'text', text };
               break;
             }
             case 'thinking': {
               const thinking = block.thinking ?? '';
+              const signature = (block as { signature?: unknown }).signature;
+              const sigStr = typeof signature === 'string' && signature.length > 0 ? signature : undefined;
+              if (sigStr !== undefined) streamed.signed = true;
               assembledOrder.push(blockIndex);
-              assembledBlocks.set(blockIndex, { kind: 'think', think: thinking });
-              yield { type: 'think', think: thinking };
+              assembledBlocks.set(
+                blockIndex,
+                sigStr !== undefined
+                  ? { kind: 'think', think: thinking, encrypted: sigStr }
+                  : { kind: 'think', think: thinking },
+              );
+              if (sigStr !== undefined) {
+                yield { type: 'think', think: thinking, encrypted: sigStr };
+              } else if (thinking.length > 0) {
+                yield { type: 'think', think: thinking };
+              }
               break;
             }
             case 'redacted_thinking': {
               const data = (block as unknown as { data?: string }).data;
-              if (typeof data === 'string' && data.length > 0) streamed.signed = true;
+              const hasData = typeof data === 'string' && data.length > 0;
+              if (hasData) streamed.signed = true;
               assembledOrder.push(blockIndex);
               assembledBlocks.set(
                 blockIndex,
-                typeof data === 'string' && data.length > 0
+                hasData
                   ? { kind: 'think', think: '', redacted: data }
                   : { kind: 'think', think: '' },
               );
-              yield typeof data === 'string' && data.length > 0
-                ? { type: 'think' as const, think: '', redacted: data }
-                : { type: 'think' as const, think: '' };
+              if (hasData) yield { type: 'think' as const, think: '', redacted: data };
               break;
             }
             case 'tool_use': {
@@ -1118,14 +1129,14 @@ class AnthropicStreamedMessage implements StreamedMessage {
               if (text.trim().length > 0) streamed.text = true;
               const entry = assembledBlocks.get(blockIndex);
               if (entry?.kind === 'text') entry.text += text;
-              yield { type: 'text', text };
+              if (text.length > 0) yield { type: 'text', text };
               break;
             }
             case 'thinking_delta': {
               const thinking = delta.thinking ?? '';
               const entry = assembledBlocks.get(blockIndex);
               if (entry?.kind === 'think') entry.think += thinking;
-              yield { type: 'think', think: thinking };
+              if (thinking.length > 0) yield { type: 'think', think: thinking };
               break;
             }
             case 'input_json_delta': {
@@ -1140,16 +1151,18 @@ class AnthropicStreamedMessage implements StreamedMessage {
             }
             case 'signature_delta': {
               if (toolUseBlockIndexes.has(blockIndex)) break;
-              if (delta.signature.length > 0) streamed.signed = true;
-              const entry = assembledBlocks.get(blockIndex);
-              if (entry?.kind === 'think') {
-                entry.encrypted = (entry.encrypted ?? '') + delta.signature;
+              if (delta.signature.length > 0) {
+                streamed.signed = true;
+                const entry = assembledBlocks.get(blockIndex);
+                if (entry?.kind === 'think') {
+                  entry.encrypted = (entry.encrypted ?? '') + delta.signature;
+                }
+                yield {
+                  type: 'think',
+                  think: '',
+                  encrypted: delta.signature,
+                };
               }
-              yield {
-                type: 'think',
-                think: '',
-                encrypted: delta.signature,
-              };
               break;
             }
           }

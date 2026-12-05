@@ -1445,7 +1445,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     try {
       if (profile === undefined) throw new Error('Saved profile is unavailable');
       fields = await this.resolvePromptFieldSnapshot(profile, modelAlias);
-      await this.applyCognitionOverlay('', modelAlias);
+      await this.applyCognitionOverlay('', modelAlias, this.isExternalExecutor, undefined, profile);
       if (this.buildPromptDiagnostics(profile, modelAlias, fields).binding_revision !== diagnostics?.binding_revision) throw new Error('Original projection inputs are unavailable');
       cognition = { ...this.cognitionBinding!, bindingRevision: diagnostics?.binding_revision };
     } catch (error) {
@@ -3043,11 +3043,11 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
           promptFields,
           withModel,
         )
-      : frozen === undefined ? await this.applyCognitionOverlay(withModel, alias, false, recipe ?? null)
+      : frozen === undefined ? await this.applyCognitionOverlay(withModel, alias, false, recipe ?? null, profile)
         : applyOverlay(applyOverlay(withModel, frozen.cognition.slots?.overlay, frozen.cognition.config?.overlayMode),
           frozen.cognition.recipe?.resolved.layers === undefined ? undefined : frozen.cognition.recipe.resolved.branches[this.delegationPosition].system, 'append');
     if (frozen !== undefined) this.cognitionBinding = structuredClone(frozen.cognition);
-    else if (external) await this.applyCognitionOverlay('', alias, true);
+    else if (external) await this.applyCognitionOverlay('', alias, true, recipe ?? null, profile);
     const personaPositionExplicit = body.includes(PERSONA_PROMPT_MARKER);
     const compose = (value: string) => {
       const personalized = applyPersonaPrompt(value, persona === undefined ? undefined : renderPersonaBlock(persona), roomPrompt);
@@ -3200,7 +3200,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
         const previous = this.cognitionBinding;
         const previousRevision = this.cognitionRevision;
         try {
-          await this.applyCognitionOverlay('', alias, external, recipe ?? null);
+          await this.applyCognitionOverlay('', alias, external, recipe ?? null, diskProfile);
           diskRevision = this.promptBindingRevision(diskProfile, alias, fields, this.cognitionBinding?.contentRevision);
         } finally {
           this.cognitionBinding = previous;
@@ -3227,7 +3227,9 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
 
   getParentSteering(): string | undefined {
     if (this.delegationPosition !== 'sub') return undefined;
-    const raw = this.cognitionBinding?.slots?.parentSteering ?? this.profileState.boundProfile?.promptBase?.inputs?.cognition.slots?.parentSteering;
+    const raw = this.cognitionBinding?.slots?.parentSteering
+      ?? this.profileState.boundProfile?.promptBase?.inputs?.cognition.slots?.parentSteering
+      ?? this.profileState.boundProfile?.parentSteering;
     if (raw === undefined) return undefined;
     const trimmed = raw.trim();
     return trimmed.length > 0 ? trimmed : undefined;
@@ -3255,8 +3257,14 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     return this.cognitionBinding!;
   }
 
-  private async applyCognitionOverlay(base: string, modelAlias: string, external = this.isExternalExecutor, selected?: import('@kiki/protocol').ResolvedRecipe | null): Promise<string> {
-    const recipe = selected === undefined ? await this.selectedRecipe(modelAlias, external) : selected ?? undefined;
+  private async applyCognitionOverlay(
+    base: string,
+    modelAlias: string,
+    external = this.isExternalExecutor,
+    selected?: import('@kiki/protocol').ResolvedRecipe | null,
+    profile: Omit<BoundProfile, 'endpoint'> | undefined = this.profileState.boundProfile ?? this.resolveActiveProfile(),
+  ): Promise<string> {
+    const recipe = selected === undefined ? await this.selectedRecipe(modelAlias, external, profile) : selected ?? undefined;
     const branch = recipe?.branches[this.delegationPosition];
     const manual = external ? undefined : selectCognitionConfig(this.models.get(modelAlias)?.cognition, this.delegationPosition);
     const config = branch === undefined ? manual : { ...manual,
@@ -3268,8 +3276,14 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
       steeringIntervalSteps: branch.steering_interval_steps ?? manual?.steeringIntervalSteps };
     try {
       const nativeSlots = await loadCognitionSlots(this.hostFs, this.bootstrap.homeDir, config, this.hostEnv.pathClass);
-      const parentSteering = this.delegationPosition === 'sub' && branch?.parent_steering !== undefined && branch.parent_steering.trim().length > 0
+      const profileParentSteering = profile?.parentSteering !== undefined && profile.parentSteering.trim().length > 0
+        ? profile.parentSteering
+        : undefined;
+      const recipeParentSteering = branch?.parent_steering !== undefined && branch.parent_steering.trim().length > 0
         ? branch.parent_steering
+        : undefined;
+      const parentSteering = this.delegationPosition === 'sub'
+        ? profileParentSteering ?? recipeParentSteering
         : undefined;
       const slots = { ...nativeSlots, steering: branch?.steering ?? nativeSlots.steering, parentSteering, anchor: branch?.anchor?.content ?? nativeSlots.anchor };
       const steeringSources = await loadSteeringSources(this.hostFs, this.bootstrap.homeDir, config, branch, this.hostEnv.pathClass);

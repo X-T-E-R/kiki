@@ -615,6 +615,7 @@ const TRANSIENT_STREAM_ERROR_CODES: ReadonlySet<string> = new Set([
   'overloaded_error',
   'service_unavailable',
   'rate_limit_error',
+  'api_error',
 ]);
 
 const TRANSIENT_STREAM_ERROR_TYPES: ReadonlySet<string> = new Set([
@@ -623,7 +624,13 @@ const TRANSIENT_STREAM_ERROR_TYPES: ReadonlySet<string> = new Set([
   'server_error',
   'overloaded_error',
   'rate_limit_error',
+  'api_error',
 ]);
+
+function isNonRetryableClientStatus(status: unknown): boolean {
+  return typeof status === 'number' && status >= 400 && status < 500 &&
+    status !== 408 && status !== 409 && status !== 429;
+}
 
 export function isRetryableUncommittedStreamOverloadError(error: unknown): boolean {
   if (hasExplicitRetryVeto(error)) return false;
@@ -632,6 +639,8 @@ export function isRetryableUncommittedStreamOverloadError(error: unknown): boole
     const source = details['errorSource'];
     if (source !== 'provider_event' && source !== 'provider_stream') return false;
     if (cause instanceof APIProviderQuotaExhaustedError) return false;
+    const status = cause instanceof APIStatusError ? cause.statusCode : details['upstreamStatus'] ?? details['statusCode'];
+    if (isNonRetryableClientStatus(status)) return false;
     if (typeof code === 'string' && code.length > 0) {
       return TRANSIENT_STREAM_ERROR_CODES.has(code);
     }
@@ -692,7 +701,7 @@ function isRetryableProviderFailure(error: unknown, mode: 'generation' | 'interr
   let current = error;
   let providerError = error;
   let explicitUpstreamRetry = false;
-  let bufferedClientStatusDenied = false;
+  let clientStatusDenied = false;
   while (typeof current === 'object' && current !== null && !visited.has(current)) {
     visited.add(current);
     const details = providerErrorMetadata(current);
@@ -706,19 +715,17 @@ function isRetryableProviderFailure(error: unknown, mode: 'generation' | 'interr
     if (typeof type === 'string' && isSafetyProviderErrorCode(type)) return false;
     if (typeof subCode === 'string' && isSafetyProviderErrorCode(subCode)) return false;
     if (mode === 'buffered' && current instanceof Error && /soft safety filter block|blocked by gemini's filters|safety filter blocks/i.test(current.message)) return false;
-    if (mode === 'buffered') {
-      if (current instanceof ChatProviderError &&
-        (current.code === PROVIDER_FILTERED_ERROR_CODE || current.code === PROVIDER_AUTH_ERROR_CODE || current instanceof APIProviderQuotaExhaustedError || current instanceof APIContextOverflowError || current instanceof APIRequestTooLargeError || isImageFormatError(current) || isProviderInvalidMediaError(current))) return false;
-      const status = current instanceof APIStatusError ? current.statusCode : details['upstreamStatus'] ?? details['statusCode'];
-      if (typeof status === 'number' && NON_OVERRIDABLE_CLIENT_STATUS_CODES.has(status)) return false;
-      if (typeof status === 'number' && status >= 400 && status < 500 && status !== 408 && status !== 409 && status !== 429) {
-        bufferedClientStatusDenied = true;
-      }
+    if (mode === 'buffered' && current instanceof ChatProviderError &&
+      (current.code === PROVIDER_FILTERED_ERROR_CODE || current.code === PROVIDER_AUTH_ERROR_CODE || current instanceof APIProviderQuotaExhaustedError || current instanceof APIContextOverflowError || current instanceof APIRequestTooLargeError || isImageFormatError(current) || isProviderInvalidMediaError(current))) return false;
+    const status = current instanceof APIStatusError ? current.statusCode : details['upstreamStatus'] ?? details['statusCode'];
+    if (typeof status === 'number' && NON_OVERRIDABLE_CLIENT_STATUS_CODES.has(status)) return false;
+    if (isNonRetryableClientStatus(status)) {
+      clientStatusDenied = true;
     }
     if (current instanceof ChatProviderError) providerError = current;
     current = current instanceof Error ? current.cause : undefined;
   }
-  if (mode === 'buffered' && bufferedClientStatusDenied && !explicitUpstreamRetry) return false;
+  if (clientStatusDenied && !explicitUpstreamRetry) return false;
   error = providerError;
   if (error instanceof APIConnectionError || error instanceof APITimeoutError) {
     return true;
@@ -1467,7 +1474,8 @@ export function readExplicitUpstreamShouldRetry(headers: unknown): boolean | und
 function explicitUpstreamRetryDenied(body: unknown): boolean {
   if (typeof body !== 'object' || body === null) return false;
   const error = readNestedErrorObject(body) ?? body;
-  return (error as Record<string, unknown>)['retryable'] === false;
+  const record = error as Record<string, unknown>;
+  return record['retryable'] === false || record['retry'] === false;
 }
 
 /** Records an explicit upstream retry directive from JSON `retryable: false` or HTTP `x-should-retry` without writing `retry: false`. */
