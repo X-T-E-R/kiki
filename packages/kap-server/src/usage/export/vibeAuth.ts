@@ -1,8 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { request } from 'node:https';
-import { planHttpConnection } from '@nb-corp/nb-im';
 import { z } from 'zod';
 import { VIBE_FRIENDS_ORIGIN, canonicalVibeIngestEndpoint, isOfficialVibeIngestEndpoint, isOfficialVibeOrigin, usageExportVibeAuthInputSchema, usageExportVibeAuthSchema, type UsageExportDestination, type UsageExportSave, type UsageExportVibeAuth, type UsageExportVibeAuthInput } from '@kiki/protocol';
+import { planUsageExportTargets, sendPinnedUsagePost, type UsageExportTransportHooks } from './transport';
 
 export type VibeAuthRequest = (path: '/api/usage/device/code' | '/api/usage/device/poll', body: Record<string, string>, signal: AbortSignal) => Promise<unknown>;
 const deviceSchema = z.object({ deviceCode: z.string().min(1).max(2048), userCode: z.string().min(1).max(128), verificationUriComplete: z.string().min(1).max(4096), expiresIn: z.number().int().min(1).max(1800).optional(), interval: z.number().int().min(1).max(60).optional() });
@@ -135,17 +134,32 @@ export class VibeCafeDeviceAuth {
   }
   private view(flow: Flow): UsageExportVibeAuth { return usageExportVibeAuthSchema.parse({ ...flow.snapshot, poll_after_ms: flow.snapshot.state === 'pending' ? Math.max(0, flow.nextPoll - this.now()) : 0 }); }
 }
-export const requestVibeAuth: VibeAuthRequest = async (path, input, signal) => {
-  const plan = await planHttpConnection({ url: `${VIBE_FRIENDS_ORIGIN}${path}`, body: '', content_type: 'application/json' });
+export async function requestVibeAuth(
+  path: '/api/usage/device/code' | '/api/usage/device/poll',
+  input: Record<string, string>,
+  signal: AbortSignal,
+  hooks?: UsageExportTransportHooks,
+): Promise<unknown> {
+  const plan = await planUsageExportTargets({ url: `${VIBE_FRIENDS_ORIGIN}${path}`, signal }, hooks);
   const body = Buffer.from(JSON.stringify(input));
-  return new Promise((resolve, reject) => {
-    const req = request({ hostname: plan.url.hostname, path, port: plan.url.port, method: 'POST', agent: false, family: plan.family, signal, lookup: (_host, _options, callback) => { queueMicrotask(() => { callback(null, plan.ip, plan.family); }); }, headers: { 'content-type': 'application/json', 'content-length': body.length } }, (res) => {
-      const chunks: Buffer[] = []; let bytes = 0;
-      res.on('data', (chunk: Buffer) => { bytes += chunk.length; if (bytes > 16384) req.destroy(new Error('vibe-auth-invalid-response')); else chunks.push(chunk); });
-      res.on('error', reject); res.on('aborted', () => reject(new Error('vibe-auth-network')));
-      res.on('end', () => { try { if ((res.statusCode ?? 0) < 200 || (res.statusCode ?? 0) >= 300) throw new Error('vibe-auth-network'); resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { reject(new Error('vibe-auth-invalid-response')); } });
-    });
-    const timeout = setTimeout(() => req.destroy(new Error('vibe-auth-network')), 15000); timeout.unref();
-    req.on('close', () => clearTimeout(timeout)); req.on('error', reject); req.end(body);
+  const response = await sendPinnedUsagePost({
+    url: plan.url,
+    targets: plan.targets,
+    path,
+    headers: { 'content-type': 'application/json', 'content-length': body.length },
+    body,
+    signal,
+    timeoutMs: 15_000,
+    timeoutError: 'vibe-auth-network',
+    maxResponseBytes: 16_384,
+    tooLargeError: 'vibe-auth-invalid-response',
+    abortError: 'vibe-auth-network',
+    attemptFn: hooks?.attemptFn,
   });
-};
+  if (response.status < 200 || response.status >= 300) throw new Error('vibe-auth-invalid-response');
+  try {
+    return JSON.parse(response.body);
+  } catch {
+    throw new Error('vibe-auth-invalid-response');
+  }
+}

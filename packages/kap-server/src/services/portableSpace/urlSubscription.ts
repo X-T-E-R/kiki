@@ -7,6 +7,7 @@ import { readBundledPluginCatalog } from '@kiki/agent-core-v2/app/plugin/default
 import { isBlockedIp, isExplicitLoopbackHost, isFakeIpAddress, stripHostBrackets } from '@kiki/agent-core-v2/app/plugin/networkSafety';
 import { normalizeTelemetryVersion, resolveCoreVersion } from '@kiki/agent-core-v2/app/telemetry/coreVersion';
 import type { PortableSpaceDomain, PortableSpaceExcludedItem } from '@kiki/protocol';
+import { resolvePublicHostViaDoH, type ResolvedIpTarget } from '../../lib/dohResolve';
 import { sameUnit, type VerifiedBase } from './mergeEngine';
 import { encodeToml, domainForFile, hasBundledPluginManifest, isPortablePluginId, object, parseToml, PLAIN, type Data, type Units } from './treeProjection';
 import { safePortablePath } from './tarArchive';
@@ -18,15 +19,7 @@ const MAX_ARCHIVE_BYTES = 16 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
 const FETCH_TIMEOUT_MS = 30_000;
 const DIRECT_FALLBACK_TIMEOUT_MS = 8_000;
-const DOH_TIMEOUT_MS = 4_000;
-const DOH_MAX_RESPONSE_BYTES = 64 * 1024;
 const MAX_ETAG_LENGTH = 512;
-
-const DOH_ENDPOINTS: readonly { readonly host: string; readonly path: string; readonly budgetMs: number }[] = [
-  { host: '223.5.5.5', path: '/resolve', budgetMs: 1_500 },
-  { host: '1.12.12.12', path: '/resolve', budgetMs: 1_200 },
-  { host: '1.1.1.1', path: '/dns-query', budgetMs: 1_300 },
-];
 
 const BLOCKED_CONFIG_SECTIONS = ['hooks', 'agent_executors', 'agent_executor_instances'] as const;
 const ALLOWED_REMOTE_MCP_SECRET_KEYS = new Set(['headers', 'token', 'bearerToken', 'apiKey']);
@@ -105,11 +98,6 @@ export interface SubscriptionMergeResult {
   readonly skippedIds: string[];
 }
 
-interface ResolvedIpTarget {
-  readonly address: string;
-  readonly family: 4 | 6;
-}
-
 interface SafeSubscriptionTarget {
   readonly url: URL;
   readonly address: string;
@@ -121,106 +109,6 @@ interface SafeSubscriptionTarget {
 
 function stripBrackets(hostname: string): string {
   return stripHostBrackets(hostname);
-}
-
-interface DohJsonResponse {
-  readonly Status?: unknown;
-  readonly Answer?: unknown;
-}
-
-function queryDohRecord(
-  endpoint: { readonly host: string; readonly path: string },
-  hostname: string,
-  recordType: 'A' | 'AAAA',
-  signal: AbortSignal,
-): Promise<{ readonly status: number; readonly addresses: ResolvedIpTarget[] }> {
-  return new Promise((resolvePromise, rejectPromise) => {
-    if (signal.aborted) {
-      rejectPromise(signal.reason instanceof Error ? signal.reason : new Error('DoH lookup aborted'));
-      return;
-    }
-    const queryPath = `${endpoint.path}?name=${encodeURIComponent(hostname)}&type=${recordType}`;
-    const req = httpsRequest(
-      {
-        host: endpoint.host,
-        port: 443,
-        path: queryPath,
-        method: 'GET',
-        headers: { accept: 'application/dns-json' },
-        signal,
-      },
-      (res) => {
-        const statusCode = res.statusCode ?? 0;
-        if (statusCode < 200 || statusCode >= 300) {
-          res.resume();
-          rejectPromise(new Error(`DoH HTTP ${statusCode}`));
-          return;
-        }
-        const chunks: Buffer[] = [];
-        let total = 0;
-        res.on('data', (chunk: Buffer) => {
-          total += chunk.byteLength;
-          if (total > DOH_MAX_RESPONSE_BYTES) {
-            res.destroy();
-            rejectPromise(new Error('DoH response exceeds size limit'));
-            return;
-          }
-          chunks.push(chunk);
-        });
-        res.on('error', (error) => rejectPromise(error));
-        res.on('end', () => {
-          try {
-            const parsed = JSON.parse(Buffer.concat(chunks, total).toString('utf8')) as DohJsonResponse;
-            const dnsStatus = typeof parsed.Status === 'number' ? parsed.Status : -1;
-            const expectedType = recordType === 'A' ? 1 : 28;
-            const expectedFamily: 4 | 6 = recordType === 'A' ? 4 : 6;
-            const addresses: ResolvedIpTarget[] = [];
-            if (Array.isArray(parsed.Answer)) {
-              for (const rawEntry of parsed.Answer) {
-                if (rawEntry === null || typeof rawEntry !== 'object') continue;
-                const entry = rawEntry as { readonly type?: unknown; readonly data?: unknown };
-                if (entry.type !== expectedType || typeof entry.data !== 'string') continue;
-                const clean = stripBrackets(entry.data.trim());
-                if (isIP(clean) === expectedFamily) {
-                  addresses.push({ address: clean, family: expectedFamily });
-                }
-              }
-            }
-            resolvePromise({ status: dnsStatus, addresses });
-          } catch (error) {
-            rejectPromise(error instanceof Error ? error : new Error('Invalid DoH JSON'));
-          }
-        });
-      },
-    );
-    req.on('error', (error) => rejectPromise(error));
-    req.end();
-  });
-}
-
-async function resolvePublicHostViaDoH(hostname: string, outerSignal?: AbortSignal): Promise<readonly ResolvedIpTarget[]> {
-  const overall = overallSignal(outerSignal, DOH_TIMEOUT_MS);
-  const deadline = Date.now() + DOH_TIMEOUT_MS;
-  for (const endpoint of DOH_ENDPOINTS) {
-    if (overall.aborted) break;
-    const remainingMs = deadline - Date.now();
-    if (remainingMs <= 50) break;
-    const stepSignal = AbortSignal.any([overall, AbortSignal.timeout(Math.min(endpoint.budgetMs, remainingMs))]);
-    const [aResult, aaaaResult] = await Promise.allSettled([
-      queryDohRecord(endpoint, hostname, 'A', stepSignal),
-      queryDohRecord(endpoint, hostname, 'AAAA', stepSignal),
-    ]);
-    if (aResult.status !== 'fulfilled' || aaaaResult.status !== 'fulfilled') continue;
-    const aStatus = aResult.value.status;
-    const aaaaStatus = aaaaResult.value.status;
-    if ((aStatus !== 0 && aStatus !== 3) || (aaaaStatus !== 0 && aaaaStatus !== 3)) continue;
-    const dedup = new Map<string, ResolvedIpTarget>();
-    for (const item of [...aResult.value.addresses, ...aaaaResult.value.addresses]) {
-      if (!dedup.has(item.address)) dedup.set(item.address, item);
-    }
-    return [...dedup.values()];
-  }
-  return [];
 }
 
 function parseNoProxyHost(entry: string): { readonly host: string; readonly port?: string } {
