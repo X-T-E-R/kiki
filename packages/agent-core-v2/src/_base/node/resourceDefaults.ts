@@ -16,7 +16,14 @@ export interface ResourceHardware {
 const SHARED_POINTER_CAGE_LIMIT_BYTES = 4_450_000_000;
 const SHARED_POINTER_CAGE_MEMORY_THRESHOLD_BYTES = 8 * 1024 ** 3;
 const SHARED_POINTER_CAGE_BUDGET_MIB = 4096;
+const GIB = 1024 ** 3;
 export const SHARED_POINTER_CAGE_WORKER_IDLE_MS = 30_000;
+
+export function hostMemoryPressureThresholdBytes(totalMemBytes: number): number {
+  if (!Number.isFinite(totalMemBytes) || totalMemBytes <= 0) return 0;
+  const tenPercent = Math.floor(totalMemBytes * 0.1);
+  return totalMemBytes >= 16 * GIB ? Math.max(4 * GIB, tenPercent) : tenPercent;
+}
 
 export function isSharedPointerCage(
   hardware?: Pick<ResourceHardware, 'memoryBytes' | 'heapLimitBytes' | 'sharedPointerCage'>,

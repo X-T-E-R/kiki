@@ -778,6 +778,12 @@ export class SSHKaos implements Kaos {
     this._closeTimeoutMs = normalizeTimeoutMs(closeTimeoutMs, DEFAULT_SSH_CLOSE_TIMEOUT_MS);
     if (activity === undefined) {
       const shared = { count: 0, closed: false };
+      if (typeof client.setMaxListeners === 'function') {
+        const currentMax = typeof client.getMaxListeners === 'function' ? client.getMaxListeners() : 10;
+        if (currentMax !== 0) {
+          client.setMaxListeners(Math.max(currentMax, 64));
+        }
+      }
       client.once('close', () => { shared.closed = true; });
       this._activity = shared;
     } else {

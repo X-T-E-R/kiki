@@ -1,7 +1,7 @@
 import { fileURLToPath } from 'node:url';
 
 import { defineConfig } from 'vitest/config';
-import { DEFAULT_VITEST_EXCLUDE } from '../../build/vitest-default-excludes.mjs';
+import { DEFAULT_VITEST_EXCLUDE, defaultVitestMaxWorkers } from '../../build/vitest-default-excludes.mjs';
 
 export default defineConfig({
   resolve: {
@@ -14,6 +14,7 @@ export default defineConfig({
   },
   test: {
     name: 'kimi-sdk',
+    maxWorkers: defaultVitestMaxWorkers(),
     env: {
       KIKI_LOG_LEVEL: 'off',
     },

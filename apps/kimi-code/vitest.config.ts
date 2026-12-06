@@ -1,7 +1,7 @@
 import { resolve } from 'node:path';
 
 import { defineConfig } from 'vitest/config';
-import { DEFAULT_VITEST_EXCLUDE } from '../../build/vitest-default-excludes.mjs';
+import { DEFAULT_VITEST_EXCLUDE, defaultVitestMaxWorkers } from '../../build/vitest-default-excludes.mjs';
 
 const appRoot = import.meta.dirname;
 
@@ -13,6 +13,7 @@ export default defineConfig({
   },
   test: {
     name: 'cli',
+    maxWorkers: defaultVitestMaxWorkers(),
     env: {
       KIKI_LOG_LEVEL: 'off',
     },

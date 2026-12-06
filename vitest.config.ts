@@ -1,8 +1,9 @@
 import { defineConfig } from 'vitest/config';
-import { DEFAULT_VITEST_EXCLUDE } from './build/vitest-default-excludes.mjs';
+import { DEFAULT_VITEST_EXCLUDE, defaultVitestMaxWorkers } from './build/vitest-default-excludes.mjs';
 
 export default defineConfig({
   test: {
+    maxWorkers: defaultVitestMaxWorkers(),
     exclude: DEFAULT_VITEST_EXCLUDE,
     projects: ['packages/*/vitest.config.ts', 'apps/kimi-code', 'apps/kiki-gui', 'apps/vscode'],
     coverage: {

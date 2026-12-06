@@ -1,8 +1,9 @@
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitest/config';
+import { defaultVitestMaxWorkers } from '../../../build/vitest-default-excludes.mjs';
 
 export default defineConfig({
-  root: fileURLToPath(new URL('.', import.meta.url)),
+  root: import.meta.dirname,
   resolve: {
     alias: {
       '@kiki/protocol/pairing': fileURLToPath(
@@ -15,6 +16,7 @@ export default defineConfig({
   },
   test: {
     name: 'mobile-launcher',
+    maxWorkers: defaultVitestMaxWorkers(),
     include: ['test/**/*.test.ts'],
   },
 });

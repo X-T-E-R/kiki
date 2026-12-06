@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import { defineConfig, type Plugin } from 'vitest/config';
 
 import { rawTextPlugin } from '../../build/raw-text-plugin.mjs';
-import { DEFAULT_VITEST_EXCLUDE } from '../../build/vitest-default-excludes.mjs';
+import { DEFAULT_VITEST_EXCLUDE, defaultVitestMaxWorkers } from '../../build/vitest-default-excludes.mjs';
 
 function findPackageRoot(importer: string | undefined): string | undefined {
   if (!importer) return undefined;
@@ -49,6 +49,7 @@ export default defineConfig({
   plugins: [rawTextPlugin(), hashImportsPlugin()],
   test: {
     name: 'acp-server',
+    maxWorkers: defaultVitestMaxWorkers(),
     include: ['test/**/*.{test,integration,e2e}.ts'],
     exclude: DEFAULT_VITEST_EXCLUDE,
   },

@@ -1,6 +1,9 @@
 
+import { freemem, totalmem } from 'node:os';
+
 import { DisposableStore, toDisposable, type IDisposable } from '#/_base/di/lifecycle';
 import { isPromiseLike } from '#/_base/lifecycle/disposer';
+import { hostMemoryPressureThresholdBytes } from '#/_base/node/resourceDefaults';
 import { abortable } from '#/_base/utils/abort';
 import { onUnexpectedError } from '#/_base/errors/unexpectedError';
 import { IInstantiationService } from '#/_base/di/instantiation';
@@ -94,6 +97,11 @@ interface RestoreQueueEntry {
   readonly reporters: Set<(position: number) => void>;
 }
 
+export interface HostMemoryProbe {
+  readonly freeBytes: () => number;
+  readonly totalBytes: () => number;
+}
+
 export class SessionManager implements ISessionManager {
   declare readonly _serviceBrand: undefined;
   private readonly sessions = new Map<string, ISessionScopeHandle>();
@@ -145,6 +153,7 @@ export class SessionManager implements ISessionManager {
     @IConfigService private readonly config?: IConfigService,
     @IFlagService private readonly flags?: IFlagService,
     @IInstantiationService private readonly instantiation?: IInstantiationService,
+    private readonly hostMemoryProbe?: HostMemoryProbe,
   ) {
     this.configSubscription = this.config?.onDidSectionChange?.((event) => {
       if (event.domain === SESSION_RESIDENCY_SECTION) this.wakeRestoreQueue();
@@ -1079,7 +1088,22 @@ export class SessionManager implements ISessionManager {
     if (config.maxResidentHeapBytes <= 0) return false;
     const usage = process.memoryUsage();
     const external = typeof usage.external === 'number' && Number.isFinite(usage.external) ? usage.external : 0;
-    return Math.max(usage.heapUsed, usage.heapTotal, usage.heapUsed + external) >= config.maxResidentHeapBytes;
+    const rss = typeof usage.rss === 'number' && Number.isFinite(usage.rss) ? usage.rss : 0;
+    return Math.max(usage.heapUsed, usage.heapTotal, usage.heapUsed + external, rss) >= config.maxResidentHeapBytes;
+  }
+
+  private isUnderHostMemoryPressure(config: Required<SessionResidencyConfig>): boolean {
+    if (config.maxResidentHeapBytes <= 0) return false;
+    if (this.hostMemoryProbe === undefined && process.env['VITEST'] !== undefined) return false;
+    const total = this.hostMemoryProbe !== undefined ? this.hostMemoryProbe.totalBytes() : totalmem();
+    const threshold = hostMemoryPressureThresholdBytes(total);
+    if (threshold <= 0) return false;
+    const free = this.hostMemoryProbe !== undefined ? this.hostMemoryProbe.freeBytes() : freemem();
+    return Number.isFinite(free) && free < threshold;
+  }
+
+  private isUnderMemoryPressure(config: Required<SessionResidencyConfig>): boolean {
+    return this.isOverResidentHeap(config) || this.isUnderHostMemoryPressure(config);
   }
 
   private hasAgedIdleCandidate(excludeSessionId: string, minIdleMs: number, now: number): boolean {
@@ -1101,12 +1125,12 @@ export class SessionManager implements ISessionManager {
   private async reclaimBeforeAdmission(openingSessionId?: string): Promise<void> {
     if (this.disposed || !this.evictionEnabled()) return;
     const config = this.residencyConfig();
-    if (this.sessions.size < config.maxLiveSessions && !this.isOverResidentHeap(config)) return;
+    if (this.sessions.size < config.maxLiveSessions && !this.isUnderMemoryPressure(config)) return;
     if (this.residencyReclaim !== undefined) {
       await this.residencyReclaim;
       if (this.disposed) return;
       const latest = this.residencyConfig();
-      if (this.sessions.size < latest.maxLiveSessions && !this.isOverResidentHeap(latest)) return;
+      if (this.sessions.size < latest.maxLiveSessions && !this.isUnderMemoryPressure(latest)) return;
     }
     this.startResidencyReclaim(openingSessionId, true);
     await this.residencyReclaim;
@@ -1122,7 +1146,7 @@ export class SessionManager implements ISessionManager {
     const config = this.residencyConfig();
     const skipped = new Set<string>();
     while (!this.disposed) {
-      const overHeap = this.isOverResidentHeap(config);
+      const overHeap = this.isUnderMemoryPressure(config);
       const overCapacity = forAdmission
         ? this.sessions.size >= config.maxLiveSessions
         : this.sessions.size > config.maxLiveSessions;
@@ -1150,7 +1174,7 @@ export class SessionManager implements ISessionManager {
   private async evictOne(): Promise<void> {
     if (!this.evictionEnabled()) return;
     const config = this.residencyConfig();
-    if (this.isOverResidentHeap(config)) {
+    if (this.isUnderMemoryPressure(config)) {
       this.startResidencyReclaim(undefined, false);
       await this.residencyReclaim;
       return;

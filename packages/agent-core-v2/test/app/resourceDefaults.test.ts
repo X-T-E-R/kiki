@@ -8,7 +8,7 @@ import { DisposableStore } from '#/_base/di/lifecycle';
 import { createServices } from '#/_base/di/test';
 import type { ISessionScopeHandle } from '#/_base/di/scope';
 import { Emitter, Event } from '#/_base/event';
-import { computeMainHeapMb, RESOURCE_DEFAULTS, SHARED_POINTER_CAGE_WORKER_IDLE_MS, isSharedPointerCage, mobilePlatformOf, resourceDefaults, workerResourceLimits } from '#/_base/node/resourceDefaults';
+import { computeMainHeapMb, hostMemoryPressureThresholdBytes, RESOURCE_DEFAULTS, SHARED_POINTER_CAGE_WORKER_IDLE_MS, isSharedPointerCage, mobilePlatformOf, resourceDefaults, workerResourceLimits } from '#/_base/node/resourceDefaults';
 import { IConfigService } from '#/app/config/config';
 import { IFlagService } from '#/app/flag/flag';
 import { CpuWorkersConfigSchema } from '#/app/cpuWorker/configSection';
@@ -51,6 +51,16 @@ it('computes single-source main heap budget across uncaged and shared-cage hosts
   expect(computeMainHeapMb(4 * GiB, true)).toBe(1536);
   expect(computeMainHeapMb(8 * GiB, true)).toBe(2048);
   expect(computeMainHeapMb(64 * GiB, true)).toBe(2048);
+});
+
+it('computes host memory pressure threshold across small and large memory hosts', () => {
+  expect(hostMemoryPressureThresholdBytes(0)).toBe(0);
+  expect(hostMemoryPressureThresholdBytes(-1)).toBe(0);
+  expect(hostMemoryPressureThresholdBytes(Number.NaN)).toBe(0);
+  expect(hostMemoryPressureThresholdBytes(8 * GiB)).toBe(Math.floor(8 * GiB * 0.1));
+  expect(hostMemoryPressureThresholdBytes(16 * GiB)).toBe(4 * GiB);
+  expect(hostMemoryPressureThresholdBytes(32 * GiB)).toBe(4 * GiB);
+  expect(hostMemoryPressureThresholdBytes(64 * GiB)).toBe(Math.floor(64 * GiB * 0.1));
 });
 
 it('caps worker heap, CPU workers, and search indexer budgets on Android, iOS, and mobile profiles', () => {

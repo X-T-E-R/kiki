@@ -996,6 +996,8 @@ export class ResponsesWebSocketTransport {
 
     let abortHandler: (() => void) | undefined;
     let sendAttempted = false;
+    let connection: ActiveConnection | undefined;
+    let streamHandedOff = false;
     try {
       const rebase = this._fullRebase;
       const rebaseMatchesIdentity = (allowPerFrameTurnMetadata: boolean): boolean => {
@@ -1035,7 +1037,7 @@ export class ResponsesWebSocketTransport {
       );
       if (preConnectFullRebaseInput !== undefined) options.onFullInput?.(preConnectFullRebaseInput);
       const hadBaselineBeforeConnect = this._baseline !== null;
-      const connection = await this._ensureConnection(
+      connection = await this._ensureConnection(
         client,
         headers,
         connectionKey,
@@ -1077,32 +1079,80 @@ export class ResponsesWebSocketTransport {
       if (useDelta) body['previous_response_id'] = this._baseline!.responseId;
 
       this._assertFrameWithinLimit(body);
-      abortHandler = (): void => {
-        this._closeCurrent(connection.socket);
+      const activeConnection = connection;
+      const onAbort = (): void => {
+        this._closeCurrent(activeConnection.socket);
       };
-      options.signal?.addEventListener('abort', abortHandler, { once: true });
+      abortHandler = onAbort;
+      options.signal?.addEventListener('abort', onAbort, { once: true });
       if (options.signal?.aborted) {
-        abortHandler();
+        onAbort();
         throw createAbortError();
       }
 
       sendAttempted = true;
-      connection.socket.send(body as never);
-      const primed = await this._primeResponse(connection, params, useDelta, options.signal);
-      return this._streamResponse(
-        connection,
+      activeConnection.socket.send(body as never);
+      const primed = await this._primeResponse(activeConnection, params, useDelta, options.signal);
+      let finalized = false;
+      let started = false;
+      let keepConnection = false;
+      const finalize = async (): Promise<void> => {
+        if (finalized) return;
+        finalized = true;
+        options.signal?.removeEventListener('abort', onAbort);
+        try {
+          await activeConnection.stream.return?.();
+        } finally {
+          this._inFlight = false;
+          if (this._retired) {
+            this.dispose();
+          } else if (!keepConnection || this._erroredSockets.has(activeConnection.socket) || (this._lifetimeExpired && this._socket === activeConnection.socket)) {
+            this._closeCurrent(activeConnection.socket);
+          }
+        }
+      };
+      const generator = this._streamResponse(
+        activeConnection,
         params,
         canonical,
         options.canonicalOutput,
         connectionKey,
         baseConnectionKey,
         options.signal,
-        abortHandler,
         primed.record,
         primed.delta,
         primed.retriedStateMiss,
         options.auxiliaryNonCommitting === true,
+        () => { keepConnection = true; },
+        finalize,
       );
+      streamHandedOff = true;
+      const iterable: AsyncIterableIterator<unknown> = {
+        [Symbol.asyncIterator]() {
+          return iterable;
+        },
+        next() {
+          started = true;
+          return generator.next();
+        },
+        async return(value?: unknown) {
+          if (!started) {
+            await generator.return(value as undefined);
+            await finalize();
+            return { value: value as undefined, done: true as const };
+          }
+          return generator.return(value as undefined);
+        },
+        async throw(error?: unknown) {
+          if (!started) {
+            await generator.return(undefined);
+            await finalize();
+            throw error;
+          }
+          return generator.throw(error);
+        },
+      };
+      return iterable;
     } catch (error) {
       if (
         error instanceof ResponsesWebSocketError &&
@@ -1110,6 +1160,11 @@ export class ResponsesWebSocketTransport {
         error.code !== 'responses_ws_capabilities_unsupported'
       ) {
         this._recordFallbackReason(error.code);
+      }
+      if (!streamHandedOff && connection !== undefined) {
+        try {
+          await connection.stream.return?.();
+        } catch {}
       }
       this._inFlight = false;
       if (abortHandler !== undefined) options.signal?.removeEventListener('abort', abortHandler);
@@ -1367,6 +1422,7 @@ export class ResponsesWebSocketTransport {
     platformSocket.on?.('upgrade', onUpgrade);
     platformSocket.on?.('unexpected-response', onUnexpectedResponse);
     const stream = socket.stream();
+    let handedOff = false;
     const abortHandler = (): void => {
       this._closeCurrent(socket);
     };
@@ -1417,6 +1473,7 @@ export class ResponsesWebSocketTransport {
         this._handshakeTurnMetadata = handshakeTurnMetadata;
         this._handshakeTurnMetadataRaw = handshakeTurnMetadataRaw;
         this._armConnectionLifetime(socket, capabilities);
+        handedOff = true;
         return { socket, stream, interruptionGeneration: this._interruptionGeneration };
       }
     } catch (error) {
@@ -1427,7 +1484,7 @@ export class ResponsesWebSocketTransport {
       platformSocket.off?.('upgrade', onUpgrade);
       platformSocket.off?.('unexpected-response', onUnexpectedResponse);
       signal?.removeEventListener('abort', abortHandler);
-      if (this._socket !== socket || this._capabilities === undefined) {
+      if (!handedOff) {
         await stream.return?.();
       }
     }
@@ -1576,11 +1633,12 @@ export class ResponsesWebSocketTransport {
     connectionKey: string,
     baseConnectionKey: string,
     signal: AbortSignal | undefined,
-    abortHandler: () => void,
     initialRecord: SDKStreamRecord,
     initialDelta: boolean,
     initialRetriedStateMiss: boolean,
     auxiliaryNonCommitting: boolean,
+    onKeepConnection: () => void,
+    finalize: () => Promise<void>,
   ): AsyncGenerator<unknown> {
     const iterator = connection.stream;
     const capabilities = this._capabilities;
@@ -1688,7 +1746,8 @@ export class ResponsesWebSocketTransport {
             } else {
               this._clearBaseline();
             }
-            if (!keepConnection) this._closeCurrent(connection.socket);
+            if (keepConnection) onKeepConnection();
+            else this._closeCurrent(connection.socket);
             return;
           }
           continue;
@@ -1744,17 +1803,7 @@ export class ResponsesWebSocketTransport {
       if (signal?.aborted) throw createAbortError();
       throw error;
     } finally {
-      signal?.removeEventListener('abort', abortHandler);
-      try {
-        await iterator.return?.();
-      } finally {
-        this._inFlight = false;
-        if (this._retired) {
-          this.dispose();
-        } else if (!keepConnection || this._erroredSockets.has(connection.socket) || (this._lifetimeExpired && this._socket === connection.socket)) {
-          this._closeCurrent(connection.socket);
-        }
-      }
+      await finalize();
     }
   }
 

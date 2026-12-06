@@ -2736,4 +2736,90 @@ describe('ResponsesWebSocketTransport turn-boundary pre-rotation hardening', () 
       vi.useRealTimers();
     }
   });
+
+  it('keeps platformSocket open listener count bounded across 15 reused turns, repeated pre-send failures, prime failures, and unstarted stream returns', async () => {
+    const warnings: Error[] = [];
+    const onWarning = (warning: Error): void => {
+      if (warning.name === 'MaxListenersExceededWarning') warnings.push(warning);
+    };
+    process.on('warning', onWarning);
+    const smallFrameCapabilities = JSON.stringify({
+      ...JSON.parse(capabilities) as RawObject,
+      max_frame_bytes: 4096,
+      connection_lifetime_seconds: 3600,
+    });
+    let failNextPrime = false;
+    let holdNextTurn = false;
+    const gateway = await createGateway((_body, socket) => {
+      if (failNextPrime) {
+        failNextPrime = false;
+        socket.send(JSON.stringify({
+          type: 'error',
+          status: 503,
+          error: { type: 'server_error', code: 'server_busy', message: 'busy' },
+          execution: 'not_executed',
+        }));
+        return;
+      }
+      if (holdNextTurn) {
+        holdNextTurn = false;
+        sendCreated(socket, `resp_held_${gateway.frames.length}`);
+        return;
+      }
+      sendCompleted(socket, `resp_${gateway.frames.length}`, 'ok');
+    }, smallFrameCapabilities);
+    const transport = new ResponsesWebSocketTransport();
+    const readOpenListeners = (): number => {
+      const internal = transport as unknown as {
+        _socket: { socket: { platformSocket: { listenerCount: (event: string) => number } } } | null;
+      };
+      return internal._socket?.socket.platformSocket.listenerCount('open') ?? 0;
+    };
+    try {
+      const openai = client(gateway.baseUrl);
+      const smallInput = [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] }];
+      for (let turn = 0; turn < 15; turn += 1) {
+        await collect(await transport.create(openai, { model: 'synthetic', input: smallInput }));
+        expect(readOpenListeners()).toBeLessThanOrEqual(1);
+      }
+      expect(gateway.connections).toHaveLength(1);
+
+      const oversizedInput = [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'x'.repeat(8192) }] }];
+      for (let attempt = 0; attempt < 15; attempt += 1) {
+        await expect(transport.create(openai, { model: 'synthetic', input: oversizedInput }))
+          .rejects.toMatchObject({ code: 'responses_websocket_frame_too_large' });
+        expect(readOpenListeners()).toBeLessThanOrEqual(1);
+      }
+      expect(gateway.connections).toHaveLength(1);
+
+      holdNextTurn = true;
+      const unstarted = await transport.create(openai, { model: 'synthetic', input: smallInput });
+      expect(transport.isInFlight()).toBe(true);
+      await unstarted[Symbol.asyncIterator]().return?.();
+      expect(transport.isInFlight()).toBe(false);
+      expect(readOpenListeners()).toBe(0);
+
+      await collect(await transport.create(openai, { model: 'synthetic', input: smallInput }));
+      expect(readOpenListeners()).toBeLessThanOrEqual(1);
+
+      failNextPrime = true;
+      await expect(transport.create(openai, { model: 'synthetic', input: smallInput }))
+        .rejects.toBeInstanceOf(ResponsesWebSocketError);
+      expect(transport.isInFlight()).toBe(false);
+      expect(readOpenListeners()).toBe(0);
+
+      await collect(await transport.create(openai, { model: 'synthetic', input: smallInput }));
+      expect(readOpenListeners()).toBeLessThanOrEqual(1);
+
+      const abortController = new AbortController();
+      abortController.abort();
+      await expect(transport.create(openai, { model: 'synthetic', input: smallInput }, { signal: abortController.signal }))
+        .rejects.toMatchObject({ name: 'AbortError' });
+      expect(readOpenListeners()).toBeLessThanOrEqual(1);
+      expect(warnings).toEqual([]);
+    } finally {
+      process.off('warning', onWarning);
+      transport.dispose();
+    }
+  });
 });

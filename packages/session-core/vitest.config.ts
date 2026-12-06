@@ -1,6 +1,6 @@
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitest/config';
-import { DEFAULT_VITEST_EXCLUDE } from '../../build/vitest-default-excludes.mjs';
+import { DEFAULT_VITEST_EXCLUDE, defaultVitestMaxWorkers } from '../../build/vitest-default-excludes.mjs';
 
 export default defineConfig({
   resolve: {
@@ -27,6 +27,7 @@ export default defineConfig({
   },
   test: {
     name: 'session-core',
+    maxWorkers: defaultVitestMaxWorkers(),
     include: ['src/**/*.{test,integration,e2e}.ts'],
     exclude: DEFAULT_VITEST_EXCLUDE,
   },

@@ -590,7 +590,7 @@ describe('SSH connection manager with an actual ssh2 server', () => {
       first.verify('127.0.0.1', 2200, Buffer.concat([prefix, Buffer.from('key-one')]), async () => true),
       second.verify('127.0.0.1', 2200, Buffer.concat([prefix, Buffer.from('key-two')]), async () => true),
     ]);
-    expect(results.map((result) => result.status).sort()).toEqual(['fulfilled', 'rejected']);
+    expect(results.map((result) => result.status).toSorted()).toEqual(['fulfilled', 'rejected']);
     expect((await readFile(path, 'utf8')).trim().split('\n')).toHaveLength(1);
   });
 });
@@ -758,5 +758,39 @@ describe('S5 read-only known_hosts inspection', () => {
     await writeFile(path, `@revoked example.test ssh-rsa ${raw.toString('base64')}\n`);
     await expect(known.verify('example.test', 22, raw, trust)).rejects.toThrow(/revoked/);
     expect((await known.inspect('example.test', 22)).records.map((entry) => entry.status)).toEqual(['revoked', 'recorded']);
+  });
+});
+
+describe('SSHKaos concurrent guarded operations listener bounds', () => {
+  it('runs >12 concurrent guarded SFTP/exec operations on one Client without MaxListenersExceededWarning and cleans up close listeners', async () => {
+    const warnings: Error[] = [];
+    const onWarning = (warning: Error): void => {
+      if (warning.name === 'MaxListenersExceededWarning') warnings.push(warning);
+    };
+    process.on('warning', onWarning);
+    const { port } = await startServer(key());
+    const kaos = await SSHKaos.create({
+      host: '127.0.0.1',
+      port,
+      username: 'tester',
+      password: 'temporary-password',
+      hostVerifier: () => true,
+    });
+    const client = (kaos as unknown as { _client: EventEmitter })._client;
+    const baselineCloseListeners = client.listenerCount('close');
+    try {
+      expect(client.getMaxListeners()).toBeGreaterThanOrEqual(64);
+      const stats = Array.from({ length: 16 }, () => kaos.stat('/home/tester'));
+      const execs = Array.from({ length: 4 }, async () => {
+        const proc = await kaos.exec('echo', 'hi');
+        expect(await proc.wait()).toBe(0);
+      });
+      await Promise.all([...stats, ...execs]);
+      expect(client.listenerCount('close')).toBe(baselineCloseListeners);
+      expect(warnings).toEqual([]);
+    } finally {
+      process.off('warning', onWarning);
+      await kaos.close();
+    }
   });
 });
