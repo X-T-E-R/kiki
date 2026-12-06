@@ -106,6 +106,14 @@ kiki --session
 
 In the GUI, a saved model, profile or effort that is no longer available stays visible with a diagnostic. Pick a valid value before sending — the GUI will not quietly swap in a different model or profile. An error while the list is still loading, or a failed catalog request, does not mean your saved choice is bad.
 
+## Change a session's working directory
+
+After moving a project folder, right-click the conversation in the desktop sidebar and choose **Change working directory…**. Pick the new folder. The session must be unloaded and free of interrupted work. Worktree sessions and sessions bound to a remote runtime or an imported local executor session cannot use this action.
+
+Tools and `git` use the new folder the next time the session runs. The session ID, history, and attachments stay the same, as do the working directories of its parent and child sessions. Subagents that already ran in the session keep the old folder recorded, so resuming one of them still points it at the old path.
+
+The original workspace still controls the sidebar group and label, `AGENTS.md` startup instructions, project Skills, project agent profiles, and project `mcp.json`. Loading those from the new folder requires changing the project root, which this action does not do.
+
 ## Switching sessions inside the TUI
 
 You can manage sessions without leaving the terminal. The following slash commands are available only when the agent is idle:

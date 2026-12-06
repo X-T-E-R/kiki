@@ -9,7 +9,7 @@ import { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import { IAtomicDocumentStore } from '#/persistence/interface/atomicDocumentStore';
 import { IFileSystemStorageService } from '#/persistence/interface/storage';
 import { sessionScopeOf, workspacePersistenceScope } from '#/workspace/sessionLifecycle/internal/addressing';
-import { setColdSessionArchived, tryDeleteColdSession } from '#/workspace/sessionLifecycle/coldSessionArchive';
+import { rebindColdSessionCwd, setColdSessionArchived, tryDeleteColdSession } from '#/workspace/sessionLifecycle/coldSessionArchive';
 import {
   detachSessionGroupUnguarded,
   ensureSessionGroupUnguarded,
@@ -448,6 +448,10 @@ export class SessionManager implements ISessionManager {
         delete: () => this.deleteInner(sessionId),
       });
     });
+  }
+
+  rebindCwd(sessionId: string, cwd: string): Promise<{ readonly cwd: string; readonly changed: boolean }> {
+    return this.instantiation!.invokeFunction((accessor) => rebindColdSessionCwd(accessor, sessionId, cwd));
   }
 
   list(): readonly ISessionScopeHandle[] {

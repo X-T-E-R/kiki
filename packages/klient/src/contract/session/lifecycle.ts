@@ -6,6 +6,7 @@
  */
 
 import { z } from 'zod';
+import { rebindSessionCwdRequestSchema, rebindSessionCwdResponseSchema } from '@kiki/protocol';
 import { executionSelectionWireSchema as executionSelectionSchema } from '../execution.js';
 
 import { maybe, noResult } from '../helpers.js';
@@ -89,6 +90,7 @@ export const agentLifecycleContract = {
 } satisfies ServiceContract;
 
 export const sessionManagerContract = {
+  rebindCwd: /* @__PURE__ */ lazyContract(() => ({ input: z.tuple([z.string(), rebindSessionCwdRequestSchema.shape.cwd]), output: rebindSessionCwdResponseSchema }), 'input', 'output'),
   create: /* @__PURE__ */ lazyContract(() => ({ input: /* @__PURE__ */ z.tuple([createSessionOptionsSchema]), output: handleWireSchema }), 'input', 'output'),
   resume: /* @__PURE__ */ lazyContract(() => ({
     input: /* @__PURE__ */ z.tuple([z.string(), resumeSessionOptionsSchema.optional()]),

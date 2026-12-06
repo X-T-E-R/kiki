@@ -177,6 +177,13 @@ export const exportSessionRequestSchema = /* @__PURE__ */ z
   .strict();
 export type ExportSessionRequest = z.infer<typeof exportSessionRequestSchema>;
 
+export const rebindSessionCwdRequestSchema = /* @__PURE__ */ z.object({ cwd: z.string().min(1) });
+export type RebindSessionCwdRequest = z.infer<typeof rebindSessionCwdRequestSchema>;
+
+export const rebindSessionCwdResponseSchema = /* @__PURE__ */ z.object({ cwd: z.string(), changed: z.boolean() });
+/** Parent and child sessions retain their own working directories. */
+export type RebindSessionCwdResponse = z.infer<typeof rebindSessionCwdResponseSchema>;
+
 export const updateSessionProfileRequestSchema = sessionUpdateSchema;
 export type UpdateSessionProfileRequest = z.infer<typeof updateSessionProfileRequestSchema>;
 

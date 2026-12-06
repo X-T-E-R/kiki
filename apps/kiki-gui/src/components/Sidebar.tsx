@@ -5022,6 +5022,13 @@ export function Sidebar({
             setRenaming(menuItem);
             setMenu(null);
           }}
+          onRebindCwd={async (cwd) => {
+            const result = await clientForSpace(menuItem.spaceKey).klient.rest!.sessions.rebindCwd(menuItem.session.id, { cwd });
+            const localChildId = localChildIdOf(menuItem.spaceKey);
+            if (localChildId !== undefined) void onRefreshLocalHomeSpace?.(localChildId);
+            else refreshSessions();
+            return result;
+          }}
           onTogglePin={() => { togglePin(menuItem.session, menuItem.spaceKey); }}
           onToggleMute={() => { toggleMute(menuItem.session, menuItem.spaceKey); }}
           onTogglePrivate={() => { togglePrivate(menuItem.session, menuItem.spaceKey); }}

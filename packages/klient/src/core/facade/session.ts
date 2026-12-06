@@ -142,6 +142,8 @@ export interface SessionFacade {
   status(): Promise<SessionStatus>;
   close(): Promise<void>;
   archive(): Promise<void>;
+  /** Change only this unloaded session's working directory. */
+  rebindCwd(cwd: string): Promise<import('@kiki/protocol').RebindSessionCwdResponse>;
   /** Re-materialize without changing archive status; false when the session no longer exists. */
   resume(opts?: SessionRestoreOptions): Promise<boolean>;
   /** Re-materialize and unarchive; false when the session no longer exists. */
@@ -215,6 +217,7 @@ export function createSessionFacade(call: ScopedCaller, sessionId: string): Sess
     },
     close: () => call({}, 'sessionManager', 'close', [sessionId]) as Promise<void>,
     archive: () => call({}, 'sessionManager', 'archive', [sessionId]) as Promise<void>,
+    rebindCwd: (cwd) => call({}, 'sessionManager', 'rebindCwd', [sessionId, cwd]) as Promise<import('@kiki/protocol').RebindSessionCwdResponse>,
     resume: async (opts) => {
       const handle = await call({}, 'sessionManager', 'resume', opts === undefined ? [sessionId] : [sessionId, opts], { timeoutMs: 0 }) as HandleWire | undefined;
       return handle !== undefined && handle !== null;

@@ -231,6 +231,25 @@ describe('WorkspaceService (file-backed)', () => {
     );
   });
 
+  it('recovers the original workspace from its legacy entry without adding a rebound cwd', async () => {
+    const original = join(homeDir, 'original');
+    const moved = join(homeDir, 'moved');
+    const id = encodeWorkDirKey(original);
+    await fsp.writeFile(join(homeDir, 'workspaces.json'), JSON.stringify({
+      version: 1,
+      workspaces: {},
+      legacy_discovery_incomplete: true,
+    }));
+    await seedSessionIndex([{
+      sessionId: 'rebound',
+      sessionDir: join(homeDir, 'sessions', id, 'rebound'),
+      workDir: original,
+    }]);
+    await seedSessionState(id, 'rebound', { cwd: moved, createdAt: 1, updatedAt: 1 });
+
+    expect(await build().list()).toMatchObject([{ id, root: original }]);
+  });
+
   it('does not synthesize a workspace at a managed worktree session cwd', async () => {
     const sourceRoot = join(homeDir, 'source');
     const checkout = join(homeDir, 'worktrees', 'bucket');

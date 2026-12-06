@@ -1,5 +1,5 @@
 import { once } from 'node:events';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -245,6 +245,7 @@ async function bootClientFlowHost(home: string): Promise<RunningServer> {
 function createProviderHarness(getWorkspace: () => string) {
   let hold = false;
   let readTool = false;
+  let readPath: string | undefined;
   const held = new Set<ServerResponse>();
   const requests: ModelRequest[] = [];
   const server: Server = createServer((request, response) => {
@@ -260,7 +261,7 @@ function createProviderHarness(getWorkspace: () => string) {
       response.writeHead(200, { 'content-type': 'text/event-stream' });
       const tool = readTool && requests.length === 1;
       const delta = tool
-        ? { tool_calls: [{ index: 0, id: 'private-read', type: 'function', function: { name: 'Read', arguments: JSON.stringify({ path: join(getWorkspace(), 'example.txt') }) } }] }
+        ? { tool_calls: [{ index: 0, id: 'private-read', type: 'function', function: { name: 'Read', arguments: JSON.stringify({ path: readPath ?? join(getWorkspace(), 'example.txt') }) } }] }
         : { content: 'local model completed' };
       response.end(`data: ${JSON.stringify({ id: 'local-response', choices: [{ index: 0, delta, finish_reason: tool ? 'tool_calls' : 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 3, total_tokens: 4 } })}\n\ndata: [DONE]\n\n`);
     })();
@@ -269,12 +270,14 @@ function createProviderHarness(getWorkspace: () => string) {
     server, held, requests,
     get hold() { return hold; }, set hold(v: boolean) { hold = v; },
     get readTool() { return readTool; }, set readTool(v: boolean) { readTool = v; },
+    set readPath(v: string | undefined) { readPath = v; },
     reset() {
       for (const r of held) r.destroy();
       held.clear();
       requests.length = 0;
       hold = false;
       readTool = false;
+      readPath = undefined;
     },
   };
 }
@@ -451,6 +454,41 @@ describe('GUI shared client against an isolated KAP host (shared server partitio
     await vi.waitFor(() => expect(prov.requests).toHaveLength(count), { timeout: 10_000 });
     await vi.waitFor(async () => expect(await client.klient.session(id).status()).toBe('idle'), { timeout: 10_000 });
   }
+
+  it('rebinds a cold session through HTTP and reads relative to its moved working directory', async () => {
+    const oldPath = await nextWorkspace();
+    const cwd = `${oldPath}-moved`;
+    await writeFile(join(oldPath, 'example.txt'), 'Rebound working-directory fixture');
+    const id = (await client.createSession({ metadata: { cwd: oldPath }, agent_config: { permission_mode: 'auto' } })).id;
+    const core = host.core.accessor;
+    const manager = core.get(ISessionManager);
+    const index = core.get(ISessionIndex);
+    const before = await index.get(id);
+    const api = client.klient.rest!.sessions;
+    const events = vi.fn();
+    const subscription = client.klient.events.on('session.metaUpdated', events);
+    try {
+      await subscription.ready;
+      await expect(api.rebindCwd(id, { cwd: oldPath })).rejects.toMatchObject({ code: 40901 });
+      expect(await index.get(id)).toMatchObject({ cwd: oldPath, updatedAt: before?.updatedAt });
+      await manager.close(id);
+      const coldBefore = await index.get(id);
+      await rename(oldPath, cwd);
+      await expect(api.rebindCwd(id, { cwd })).resolves.toEqual({ cwd, changed: true });
+      await vi.waitFor(() => expect(events).toHaveBeenCalledWith(expect.objectContaining({ sessionId: id })));
+      expect(manager.get(id)).toBeUndefined();
+      expect(await client.getSession(id)).toMatchObject({ id, metadata: { cwd } });
+      expect(await index.get(id)).toEqual({ ...coldBefore, cwd });
+      prov.readTool = true;
+      prov.readPath = 'example.txt';
+      await client.submitPrompt(id, { model: 'first', content: [{ type: 'text', text: 'Read the example' }] });
+      await settled(id, 2);
+      expect(JSON.stringify(prov.requests[1])).toContain('Rebound working-directory fixture');
+      expect(manager.get(id)?.accessor.get(ISessionContext).cwd).toBe(cwd);
+    } finally {
+      subscription.dispose();
+    }
+  }, 30_000);
 
   it.each(['auto-compact', 'context-strategy', 'ssh-hosts', 'model-switches', 'mcp-capabilities', 'goal', 'plan', 'context-rebuild'] as const)(
     'keeps main absent after empty session %s reads',

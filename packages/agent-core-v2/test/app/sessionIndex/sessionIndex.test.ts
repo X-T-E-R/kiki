@@ -18,6 +18,13 @@ import { ILogService } from '#/_base/log/log';
 import { encodeWorkDirKey } from '#/_base/utils/workdir-slug';
 import { TimeoutTimer } from '#/_base/utils/timer';
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
+import { IEventService } from '#/app/event/event';
+import { EventService } from '#/app/event/eventService';
+import { ISessionManager } from '#/app/sessionManager/sessionManager';
+import { ErrorCodes } from '#/errors';
+import { HostFileSystem } from '#/os/backends/node-local/hostFsService';
+import { IHostFileSystem } from '#/os/interface/hostFileSystem';
+import { rebindColdSessionCwd } from '#/workspace/sessionLifecycle/coldSessionArchive';
 import { IFlagService } from '#/app/flag/flag';
 import { IHostFsWatchService, type HostFsChange, type HostFsWatchOptions } from '#/os/interface/hostFsWatch';
 import { SessionIndexBuildingError, SessionIndexReconcilePendingError } from '#/app/sessionIndex/errors';
@@ -744,9 +751,11 @@ describe('FileSessionIndex (read model)', () => {
   let disposeHost: (() => void | Promise<void>) | undefined;
   let queryStore: IQueryStore;
   let mirror: ISessionIndexMirror;
+  let rebind: (sessionId: string, cwd: string) => ReturnType<typeof rebindColdSessionCwd>;
 
   beforeEach(async () => {
     _clearScopedRegistryForTests();
+    registerScopedService(LifecycleScope.App, IEventService, EventService, ScopeActivation.OnDemand, 'event');
     registerIndexWatch();
     registerScopedService(
       LifecycleScope.App,
@@ -796,10 +805,16 @@ describe('FileSessionIndex (read model)', () => {
       stubPair(IBootstrapService, stubBootstrap(homeDir)),
       stubPair(ILogService, logService),
       stubPair(IFlagService, stubFlag(flagEnabled)),
+      stubPair(IHostFileSystem, new HostFileSystem()),
+      stubPair(ISessionManager, {
+        get: () => undefined,
+        withLifecycleSerialization: async (_id, work) => work({ archive: async () => {}, restore: async () => undefined, delete: async () => {} }),
+      } satisfies Pick<ISessionManager, 'get' | 'withLifecycleSerialization'> as unknown as ISessionManager),
     ]);
     disposeHost = () => {
       return host.dispose();
     };
+    rebind = (id, cwd) => rebindColdSessionCwd(host.app.accessor, id, cwd);
     queryStore = host.app.accessor.get(IQueryStore);
     mirror = host.app.accessor.get(ISessionIndexMirror);
     return host.app.accessor.get(ISessionIndex) as FileSessionIndex;
@@ -825,6 +840,51 @@ describe('FileSessionIndex (read model)', () => {
       ...overrides,
     };
   }
+
+  it('persists only the rebinding and repairs a mirror interrupted after the write', async () => {
+    const cwd = await fsp.mkdtemp(join(homeDir, 'new-'));
+    const raw = { cwd: WORK_DIR, createdAt: 1, updatedAt: 2, parent_session_id: 'parent', futureField: 'retained' };
+    await seedSession('rebound', raw);
+    const index = build();
+    await index.prepare();
+    const legacyStatePath = join(sessionsDir, workspaceId, 'rebound', 'session-meta', 'state.json');
+    const readState = async () => JSON.parse(await fsp.readFile(legacyStatePath, 'utf8')) as Record<string, unknown>;
+    expect(await index.get('rebound')).toMatchObject({ cwd: WORK_DIR });
+    const publication = vi.spyOn(mirror, 'record').mockImplementationOnce(() => { throw new Error('Interrupted mirror'); });
+    try {
+      await expect(rebind('rebound', cwd)).rejects.toThrow('Interrupted mirror');
+      expect(await readState()).toEqual({ ...raw, cwd });
+      await expect(rebind('rebound', cwd)).resolves.toEqual({ cwd, changed: false });
+      expect(await index.get('rebound')).toMatchObject({ workspaceId, cwd, updatedAt: 2 });
+      await index.reprojectNow();
+      expect(await index.get('rebound')).toMatchObject({ workspaceId, cwd, updatedAt: 2 });
+      publication.mockClear();
+      expect(await rebind('rebound', `${cwd}${sep}`)).toEqual({ cwd, changed: false });
+      expect(publication).not.toHaveBeenCalled();
+    } finally {
+      publication.mockRestore();
+    }
+  });
+
+  it('does not change state for impossible targets or ineligible cold sessions', async () => {
+    const raw = { cwd: WORK_DIR, createdAt: 1, updatedAt: 2 };
+    const worktree = { sourceRoot: WORK_DIR, worktreeId: 'wt_test', branch: 'kiki/test', baseRef: 'HEAD' };
+    await seedSession('plain', raw);
+    await seedSession('worktree', { ...raw, worktree });
+    await seedSession('interrupted', { ...raw, activeRunBootId: 'stale' });
+    const regularFile = join(homeDir, 'regular.txt');
+    await fsp.writeFile(regularFile, 'plain');
+    const index = build();
+    await index.prepare();
+    await expect(rebind('plain', join(homeDir, 'missing'))).rejects.toMatchObject({ code: ErrorCodes.FS_PATH_NOT_FOUND });
+    await expect(rebind('plain', regularFile)).rejects.toMatchObject({ code: ErrorCodes.FS_PATH_NOT_FOUND });
+    await expect(rebind('worktree', homeDir)).rejects.toMatchObject({ code: ErrorCodes.REQUEST_INVALID });
+    await expect(rebind('interrupted', homeDir)).rejects.toMatchObject({ code: ErrorCodes.SESSION_BUSY });
+    await expect(index.get('plain')).resolves.toMatchObject({ cwd: WORK_DIR });
+    for (const [id, data] of [['plain', raw], ['worktree', { ...raw, worktree }], ['interrupted', { ...raw, activeRunBootId: 'stale' }]] as const) {
+      expect(JSON.parse(await fsp.readFile(join(sessionsDir, workspaceId, id, 'session-meta', 'state.json'), 'utf8'))).toEqual(data);
+    }
+  });
 
   async function walkPages(
     store: FileSessionIndex,

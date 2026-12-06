@@ -82,6 +82,7 @@ export interface ISessionManager {
   close(sessionId: string): Promise<void>;
   closeWorkspace?(workspaceId: string): Promise<void>;
   archive(sessionId: string): Promise<void>;
+  rebindCwd(sessionId: string, cwd: string): Promise<{ readonly cwd: string; readonly changed: boolean }>;
   restore(sessionId: string, options?: ResumeSessionOptions): Promise<ISessionScopeHandle | undefined>;
   delete(sessionId: string): Promise<void>;
   fork(options: ForkSessionOptions): Promise<ISessionScopeHandle>;
