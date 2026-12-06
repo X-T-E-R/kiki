@@ -4405,4 +4405,119 @@ describe('AgentPromptService', () => {
     loop.settleActive();
     await expect(p1.completion).resolves.toMatchObject({ state: 'completed' });
   });
+
+  it('ignores stale accelerate expectedTurnId for a fresh queued item without steering, detaching, or cancelling the replacement turn', async () => {
+    const { prompt, context, loop } = harness({ manualTurnResult: true });
+    const first = await prompt.enqueue({ id: 'stale-first', message: message('turn A') });
+    loop.drainNextBatch(context);
+    const turnA = (await first.launched)!.id;
+
+    const second = await prompt.enqueue({ id: 'stale-second', message: message('turn B') });
+    const queued = await prompt.enqueue({ id: 'stale-fresh-queue', userMessageId: 'msg-stale-fresh', message: message('fresh queue') });
+
+    loop.settleActive();
+    await expect(first.completion).resolves.toMatchObject({ state: 'completed' });
+
+    const turnB = (await second.launched)!.id;
+    expect(turnB).not.toBe(turnA);
+    loop.drainNextBatch(context);
+
+    const preemptSpy = vi.fn(() => () => {});
+    const cancelSpy = vi.spyOn(loop, 'cancel');
+    const boundarySpy = vi.spyOn(loop, 'atStepBoundary');
+    const steerSpy = vi.spyOn(prompt, 'steer');
+    (loop as { preemptForegroundForInput?: (id: number) => () => void }).preemptForegroundForInput = preemptSpy;
+    (loop as { hasPreemptibleForegroundWork?: (id: number) => boolean }).hasPreemptibleForegroundWork = (id) => id === turnB;
+
+    const handles = await prompt.acceptSteer([queued.id], turnB, {
+      accelerate: true,
+      expectedTurnId: turnA,
+    });
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    expect(handles.map(h => h.state)).toEqual(['pending']);
+    expect(steerSpy).not.toHaveBeenCalled();
+    expect(preemptSpy).not.toHaveBeenCalled();
+    expect(boundarySpy).not.toHaveBeenCalled();
+    expect(cancelSpy).not.toHaveBeenCalled();
+    expect(prompt.list().pending.map(item => item.id)).toEqual([queued.id]);
+    expect(prompt.lookup(queued.id)?.steerAccepted).toBeFalsy();
+
+    loop.settleActive();
+    await expect(second.completion).resolves.toMatchObject({ state: 'completed' });
+
+    const turnC = await queued.launched;
+    expect(turnC).toBeDefined();
+    loop.drainNextBatch(context);
+    loop.settleActive();
+    await expect(queued.completion).resolves.toMatchObject({ state: 'completed' });
+  });
+
+  it('does not steer, preempt, or cancel a replacement turn when the expected turn rolls over while PromptSteerAccepted is committing', async () => {
+    const { prompt, context, loop, dispatcher } = harness({ manualTurnResult: true });
+    const first = await prompt.enqueue({ id: 'rollover-first', message: message('turn A') });
+    loop.drainNextBatch(context);
+    const turnA = (await first.launched)!.id;
+
+    const queued = await prompt.enqueue({ id: 'rollover-queued', userMessageId: 'msg-rollover-queued', message: message('fresh queue') });
+
+    const commitEntered = deferred<void>();
+    const releaseCommit = deferred<void>();
+    const originalDispatchDurably = dispatcher.dispatchDurably.bind(dispatcher);
+    const dispatchSpy = vi.spyOn(dispatcher, 'dispatchDurably').mockImplementation(async (event) => {
+      if (event instanceof PromptSteerAccepted) {
+        commitEntered.resolve();
+        await releaseCommit.promise;
+      }
+      return originalDispatchDurably(event);
+    });
+
+    const preemptSpy = vi.fn(() => () => {});
+    const cancelSpy = vi.spyOn(loop, 'cancel');
+    const boundarySpy = vi.spyOn(loop, 'atStepBoundary');
+    const steerSpy = vi.spyOn(prompt, 'steer');
+    (loop as { preemptForegroundForInput?: (id: number) => () => void }).preemptForegroundForInput = preemptSpy;
+    (loop as { hasPreemptibleForegroundWork?: (id: number) => boolean }).hasPreemptibleForegroundWork = () => true;
+
+    const accelPromise = prompt.acceptSteer([queued.id], turnA, {
+      accelerate: true,
+      expectedTurnId: turnA,
+    });
+    await commitEntered.promise;
+
+    let replacementActive = false;
+    const replacementSettled = deferred<void>();
+    const originalTryAcquire = loop.tryAcquireQuiescence.bind(loop);
+    vi.spyOn(loop, 'tryAcquireQuiescence').mockImplementation((options) =>
+      replacementActive ? undefined : originalTryAcquire(options));
+    vi.spyOn(loop, 'settled').mockImplementation(() => replacementSettled.promise);
+
+    loop.settleActive();
+    await expect(first.completion).resolves.toMatchObject({ state: 'completed' });
+    const turnB = loop.startTurn().id;
+    replacementActive = true;
+    expect(turnB).not.toBe(turnA);
+
+    releaseCommit.resolve();
+    const handles = await accelPromise;
+    await new Promise(resolve => setTimeout(resolve, 20));
+    dispatchSpy.mockRestore();
+
+    expect(handles.map(h => h.state)).toEqual(['pending']);
+    expect(steerSpy).not.toHaveBeenCalled();
+    expect(preemptSpy).not.toHaveBeenCalled();
+    expect(boundarySpy).not.toHaveBeenCalled();
+    expect(cancelSpy).not.toHaveBeenCalled();
+    expect(prompt.list().pending.map(item => item.id)).toEqual([queued.id]);
+
+    replacementActive = false;
+    loop.settleActive();
+    replacementSettled.resolve();
+
+    const turnC = await queued.launched;
+    expect(turnC).toBeDefined();
+    loop.drainNextBatch(context);
+    loop.settleActive();
+    await expect(queued.completion).resolves.toMatchObject({ state: 'completed' });
+  });
 });

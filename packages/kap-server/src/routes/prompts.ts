@@ -1452,7 +1452,7 @@ async function steerPendingPrompts(
       return disposition() ?? { steered: false, prompt_ids: [...promptIds], delivery_reason: 'prompt_no_longer_pending' };
     }
     try {
-      const handles = await prompt.acceptSteer(stillPending, activeTurnId, {
+      const handles = await prompt.acceptSteer(stillPending, options?.expectedTurnId ?? activeTurnId, {
         preemptForeground: true,
         accelerate: true,
         expectedTurnId: options?.expectedTurnId,
@@ -1508,7 +1508,11 @@ function projectSteerResult(prompt: IAgentPromptService, handles: readonly Promp
   return {
     steered: handles.every((handle) => wasSteeredIntoTurn(prompt, handle, turnId)),
     prompt_ids: [...promptIds],
-    delivery_state: wasSteeredIntoTurn(prompt, single, turnId) ? 'steered' : single?.state === 'pending' ? 'queued' : undefined,
+    delivery_state: wasSteeredIntoTurn(prompt, single, turnId)
+      ? 'steered'
+      : handles.length > 0 && handles.every((handle) => handle.state === 'pending')
+        ? 'queued'
+        : undefined,
     delivery_reason: single?.deliveryReason,
   };
 }

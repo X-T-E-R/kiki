@@ -2434,18 +2434,22 @@ export class AgentPromptService implements IAgentPromptService {
     }
     const accelerate = options?.accelerate === true;
     const preemptForeground = accelerate || options?.preemptForeground !== false;
-    const expectedTurnId = options?.expectedTurnId ?? targetTurnId;
+    const expectedTurnId = options?.expectedTurnId;
+    const effectiveTargetTurnId = expectedTurnId ?? targetTurnId;
     const activeTurnId = this.active?.turn.id ?? this.loop.status().activeTurnId;
+    if (expectedTurnId !== undefined && activeTurnId !== expectedTurnId) {
+      return selected.map(item => item.handle);
+    }
     const canPreemptItems = (items: readonly Record[]): boolean =>
       activeTurnId !== undefined &&
-      (targetTurnId === undefined || activeTurnId === targetTurnId) &&
+      (effectiveTargetTurnId === undefined || activeTurnId === effectiveTargetTurnId) &&
       !items.some(item => this.hasExecutionBindingChange(item.execution, item.id) ||
         item.execution?.afterModelSwitch !== undefined ||
         item.execution?.personaGreetingReply === true ||
         item.execution?.goalObjective !== undefined ||
         item.execution?.goalControl !== undefined ||
         (item.execution?.planMode !== undefined && this.plan.isActive !== undefined && item.execution.planMode !== this.plan.isActive));
-    if (preemptForeground) {
+    if (preemptForeground && !accelerate) {
       for (const item of selected) this.passiveSteerPromptIds.delete(item.id);
     }
     const fresh = selected.filter(item => !this.steerAcceptances.has(item.id));
@@ -2464,7 +2468,12 @@ export class AgentPromptService implements IAgentPromptService {
         await this.dispatcher.dispatchDurably(new PromptSteerAccepted({ promptIds: uncommitted.map(item => item.id) }));
       };
       const acceptance = commit().then(() => {
-        for (const item of fresh) void this.deliverAcceptedSteer(item, targetTurnId);
+        if (accelerate) {
+          for (const item of fresh) this.steeringPromptIds.delete(item.id);
+          if (this.active === undefined) this.scheduleNext();
+          return;
+        }
+        for (const item of fresh) void this.deliverAcceptedSteer(item, effectiveTargetTurnId);
         if (releasePreemptHold !== undefined) {
           const release = releasePreemptHold;
           queueMicrotask(release);
@@ -2491,7 +2500,7 @@ export class AgentPromptService implements IAgentPromptService {
     }
     await Promise.all(selected.map(item => this.steerAcceptances.get(item.id)).filter(promise => promise !== undefined));
     if (accelerate) {
-      this.acceleratePendingSteer(selected, expectedTurnId);
+      this.acceleratePendingSteer(selected, effectiveTargetTurnId);
     }
     return selected.map(item => item.handle);
   }
@@ -2585,6 +2594,14 @@ export class AgentPromptService implements IAgentPromptService {
       const scheduled = batch;
       const hadActive = this.active?.turn.id === turnId;
       queueMicrotask(() => {
+        if (this.loop.status().activeTurnId !== turnId || (hadActive && this.active?.turn.id !== turnId)) {
+          if (this.steerBatches.get(turnId) === scheduled) this.steerBatches.delete(turnId);
+          for (const id of scheduled.ids) this.steeringPromptIds.delete(id);
+          const turnEndedError = new Error2(ErrorCodes.PROMPT_NOT_FOUND, 'no active turn to steer into');
+          for (const call of scheduled.calls) call.result.reject(turnEndedError);
+          if (this.active === undefined) this.scheduleNext();
+          return;
+        }
         void this.loop.atStepBoundary(async () => {
           if (this.steerBatches.get(turnId) === scheduled) this.steerBatches.delete(turnId);
           try {

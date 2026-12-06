@@ -2238,8 +2238,6 @@ describe('server-v2 /api prompts', () => {
     const streamAborted = promiseGate<void>();
     const recoveredTurnBody = promiseGate<string>();
     const staleGuardEntered = promiseGate<void>();
-    const releaseStaleGuard = promiseGate<void>();
-    let staleGuardAborted = false;
 
     const provider = createHttpServer((request, response) => {
       const chunks: Buffer[] = [];
@@ -2273,18 +2271,19 @@ describe('server-v2 /api prompts', () => {
           response.end(sseText('p-3', 'delivered once in order'));
           return;
         }
-        staleGuardEntered.resolve();
-        response.on('close', () => {
-          if (!response.writableEnded) {
-            staleGuardAborted = true;
-            response.end();
-          }
-        });
-        void releaseStaleGuard.promise.then(() => {
-          if (!response.writableEnded) {
-            response.end(sseText('p-4', 'completed without stale cancel'));
-          }
-        });
+        if (step === 4) {
+          staleGuardEntered.resolve();
+          response.end(sseToolCall('p-4', 'call_stale_guard_bash', 'Bash', {
+            command: 'node -e "setTimeout(() => {}, 30000)"',
+            timeout: 60,
+          }));
+          return;
+        }
+        if (step === 5) {
+          response.end(sseText('p-5', 'completed fresh turn without stale detach'));
+          return;
+        }
+        response.end(sseText('p-6', 'queued ran after fresh turn'));
       });
     });
 
@@ -2393,6 +2392,27 @@ describe('server-v2 /api prompts', () => {
       });
       await staleGuardEntered.promise;
       const freshTurnId = main.accessor.get(IAgentLoopService).status().activeTurnId!;
+      let freshBashId = '';
+      await vi.waitFor(() => {
+        const runningBash = mainTasks.list(false).find(t => t.kind === 'process' && t.status === 'running' && t.detached === false);
+        expect(runningBash).toBeDefined();
+        freshBashId = runningBash!.taskId;
+      }, { timeout: 10_000 });
+
+      await call('POST', `/api/sessions/${id}/prompts`, {
+        prompt_id: 'stale-fresh-queue',
+        content: [{ type: 'text', text: 'fresh ordinary queued item' }],
+      });
+      await vi.waitFor(() => {
+        expect(main.accessor.get(IAgentPromptService).list().pending.map(item => item.id)).toContain('stale-fresh-queue');
+      }, { timeout: 5_000 });
+
+      const staleFreshAccel = await controller.accelerateSteer({
+        promptIds: ['stale-fresh-queue'],
+        agentId: 'main',
+        expectedTurnId: streamingTurnId,
+      });
+      expect(staleFreshAccel.outcome).toBe('queued');
       await controller.accelerateSteer({
         promptIds: ['stream-corr-1'],
         agentId: 'main',
@@ -2403,11 +2423,16 @@ describe('server-v2 /api prompts', () => {
         agentId: 'main',
         expectedTurnId: streamingTurnId,
       });
-      await new Promise(resolve => setTimeout(resolve, 100));
-      expect(staleGuardAborted).toBe(false);
-      releaseStaleGuard.resolve();
+      await new Promise(resolve => setTimeout(resolve, 150));
+
+      expect(mainTasks.getTask(freshBashId)).toMatchObject({ status: 'running', detached: false });
+      expect(main.accessor.get(IAgentLoopService).status().activeTurnId).toBe(freshTurnId);
+      expect(main.accessor.get(IAgentPromptService).list().pending.map(item => item.id)).toContain('stale-fresh-queue');
+
+      await mainTasks.stop(freshBashId, 'finish-stale-guard');
       await vi.waitFor(() => {
         expect(main.accessor.get(IAgentLoopService).status().activeTurnId).toBeUndefined();
+        expect(main.accessor.get(IAgentPromptService).list().pending).toEqual([]);
       }, { timeout: 10_000 });
 
       for (const task of mainTasks.list(true)) await mainTasks.stop(task.taskId, 'cleanup');
