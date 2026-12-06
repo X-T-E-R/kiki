@@ -385,6 +385,39 @@ describe("StdinBuffer", () => {
 		});
 	});
 
+	describe("OSC 10 / OSC 11 Color Responses", () => {
+		it("emits complete OSC 10 and OSC 11 sequences with BEL and ST terminators", () => {
+			processInput("\x1b]10;rgb:ffff/ffff/ffff\x07\x1b]11;#262626\x1b\\");
+			assert.deepStrictEqual(emittedSequences, [
+				"\x1b]10;rgb:ffff/ffff/ffff\x07",
+				"\x1b]11;#262626\x1b\\",
+			]);
+		});
+
+		it("buffers split OSC 10 and OSC 11 sequences across chunks including split ST", () => {
+			processInput("\x1b]10;rgb:bc");
+			assert.deepStrictEqual(emittedSequences, []);
+			processInput("bc/bcbc/bcbc\x07");
+			assert.deepStrictEqual(emittedSequences, ["\x1b]10;rgb:bcbc/bcbc/bcbc\x07"]);
+
+			emittedSequences.length = 0;
+			processInput("\x1b]11;#262626\x1b");
+			assert.deepStrictEqual(emittedSequences, []);
+			processInput("\\a");
+			assert.deepStrictEqual(emittedSequences, ["\x1b]11;#262626\x1b\\", "a"]);
+		});
+
+		it("separates plain text around OSC 10 / OSC 11 responses without leaking fragments", () => {
+			processInput("x\x1b]10;#eeeeee\x07\x1b]11;rgb:2626/2626/2626\x1b\\y");
+			assert.deepStrictEqual(emittedSequences, [
+				"x",
+				"\x1b]10;#eeeeee\x07",
+				"\x1b]11;rgb:2626/2626/2626\x1b\\",
+				"y",
+			]);
+		});
+	});
+
 	describe("Edge Cases", () => {
 		it("should handle empty input", () => {
 			processInput("");

@@ -6,27 +6,70 @@ export interface RgbColor {
 
 export type TerminalColorScheme = "dark" | "light";
 
-function hexToRgb(hex: string): RgbColor {
-	const normalized = hex.startsWith("#") ? hex.slice(1) : hex;
-	const r = parseInt(normalized.slice(0, 2), 16);
-	const g = parseInt(normalized.slice(2, 4), 16);
-	const b = parseInt(normalized.slice(4, 6), 16);
-	return { r, g, b };
-}
-
 function parseOscHexChannel(channel: string): number | undefined {
-	if (!/^[0-9a-f]+$/i.test(channel)) {
+	if (!/^[0-9a-f]{1,4}$/i.test(channel)) {
 		return undefined;
+	}
+	if (channel.length === 2) {
+		return parseInt(channel, 16);
 	}
 	const max = 16 ** channel.length - 1;
-	if (max <= 0) {
-		return undefined;
-	}
 	return Math.round((parseInt(channel, 16) / max) * 255);
 }
 
+function parseOscRgbColorPayload(payload: string): RgbColor | undefined {
+	const value = payload.trim();
+	if (value.startsWith("#")) {
+		const hex = value.slice(1);
+		if (!/^[0-9a-f]+$/i.test(hex)) {
+			return undefined;
+		}
+		const channelLength = hex.length / 3;
+		if (!Number.isInteger(channelLength) || channelLength < 1 || channelLength > 4) {
+			return undefined;
+		}
+		const r = parseOscHexChannel(hex.slice(0, channelLength));
+		const g = parseOscHexChannel(hex.slice(channelLength, channelLength * 2));
+		const b = parseOscHexChannel(hex.slice(channelLength * 2, channelLength * 3));
+		return r !== undefined && g !== undefined && b !== undefined ? { r, g, b } : undefined;
+	}
+
+	const isRgba = /^rgba:/i.test(value);
+	if (!/^rgba?:/i.test(value)) {
+		return undefined;
+	}
+	const parts = value.replace(/^rgba?:/i, "").split("/");
+	if (parts.length !== 3 && !(isRgba && parts.length === 4)) {
+		return undefined;
+	}
+	const [red, green, blue, alpha] = parts;
+	if (red === undefined || green === undefined || blue === undefined) {
+		return undefined;
+	}
+	if (alpha !== undefined && parseOscHexChannel(alpha) === undefined) {
+		return undefined;
+	}
+	const r = parseOscHexChannel(red);
+	const g = parseOscHexChannel(green);
+	const b = parseOscHexChannel(blue);
+	return r !== undefined && g !== undefined && b !== undefined ? { r, g, b } : undefined;
+}
+
+const OSC10_FOREGROUND_COLOR_RESPONSE_PATTERN = /^\x1b\]10;([^\x07\x1b]*)(?:\x07|\x1b\\)$/i;
 const OSC11_BACKGROUND_COLOR_RESPONSE_PATTERN = /^\x1b\]11;([^\x07\x1b]*)(?:\x07|\x1b\\)$/i;
 const COLOR_SCHEME_REPORT_PATTERN = /^(?:\x1b\[\?997;(1|2)n)+$/;
+
+export function isOsc10ForegroundColorResponse(data: string): boolean {
+	return OSC10_FOREGROUND_COLOR_RESPONSE_PATTERN.test(data);
+}
+
+export function parseOsc10ForegroundColor(data: string): RgbColor | undefined {
+	const match = data.match(OSC10_FOREGROUND_COLOR_RESPONSE_PATTERN);
+	if (!match) {
+		return undefined;
+	}
+	return parseOscRgbColorPayload(match[1]!);
+}
 
 export function isOsc11BackgroundColorResponse(data: string): boolean {
 	return OSC11_BACKGROUND_COLOR_RESPONSE_PATTERN.test(data);
@@ -37,31 +80,7 @@ export function parseOsc11BackgroundColor(data: string): RgbColor | undefined {
 	if (!match) {
 		return undefined;
 	}
-
-	const value = match[1]!.trim();
-	if (value.startsWith("#")) {
-		const hex = value.slice(1);
-		if (/^[0-9a-f]{6}$/i.test(hex)) {
-			return hexToRgb(value);
-		}
-		if (/^[0-9a-f]{12}$/i.test(hex)) {
-			const r = parseOscHexChannel(hex.slice(0, 4));
-			const g = parseOscHexChannel(hex.slice(4, 8));
-			const b = parseOscHexChannel(hex.slice(8, 12));
-			return r !== undefined && g !== undefined && b !== undefined ? { r, g, b } : undefined;
-		}
-		return undefined;
-	}
-
-	const rgbValue = value.replace(/^rgba?:/i, "");
-	const [red, green, blue] = rgbValue.split("/");
-	if (red === undefined || green === undefined || blue === undefined) {
-		return undefined;
-	}
-	const r = parseOscHexChannel(red);
-	const g = parseOscHexChannel(green);
-	const b = parseOscHexChannel(blue);
-	return r !== undefined && g !== undefined && b !== undefined ? { r, g, b } : undefined;
+	return parseOscRgbColorPayload(match[1]!);
 }
 
 export function parseTerminalColorSchemeReport(data: string): TerminalColorScheme | undefined {

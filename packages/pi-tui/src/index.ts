@@ -96,6 +96,9 @@ export { StdinBuffer, type StdinBufferEventMap, type StdinBufferOptions } from "
 export { ProcessTerminal, type Terminal } from "./terminal.ts";
 // Terminal colors
 export {
+	isOsc10ForegroundColorResponse,
+	isOsc11BackgroundColorResponse,
+	parseOsc10ForegroundColor,
 	parseOsc11BackgroundColor,
 	parseTerminalColorSchemeReport,
 	type RgbColor,

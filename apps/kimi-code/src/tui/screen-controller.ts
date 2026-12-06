@@ -86,7 +86,12 @@ export class ScreenController {
   private dockContainer: VStack | undefined;
   private altScrollView: ScrollView | undefined;
   private readonly externalInputListeners = new Set<TuiInputListener>();
-  private readonly externalColorSchemeListeners = new Set<(scheme: TerminalColorScheme) => void>();
+  private readonly externalColorSchemeListeners = new Map<
+    (scheme: TerminalColorScheme) => void,
+    () => void
+  >();
+  private readonly externalResizeListeners = new Map<() => void, () => void>();
+  private terminalColorSchemeNotificationsEnabled = false;
   private readonly takeoverStack: TakeoverFrame[] = [];
   private canSwitchGuard: (() => string | undefined) | undefined;
   private onAllTakeoversClosed: (() => void) | undefined;
@@ -168,6 +173,10 @@ export class ScreenController {
 
   isTakeoverActive(): boolean {
     return this.takeoverStack.length > 0;
+  }
+
+  isStarted(): boolean {
+    return this.started;
   }
 
   markStarted(started: boolean): void {
@@ -411,8 +420,16 @@ export class ScreenController {
       for (const listener of this.externalInputListeners) {
         nextRenderer.addInputListener(listener);
       }
-      for (const listener of this.externalColorSchemeListeners) {
-        nextRenderer.onTerminalColorSchemeChange(listener);
+      for (const [listener, disposeOld] of this.externalColorSchemeListeners) {
+        disposeOld();
+        this.externalColorSchemeListeners.set(
+          listener,
+          nextRenderer.onTerminalColorSchemeChange(listener),
+        );
+      }
+      for (const [listener, disposeOld] of this.externalResizeListeners) {
+        disposeOld();
+        this.externalResizeListeners.set(listener, nextRenderer.onTerminalResize(listener));
       }
 
       this.currentRenderer = nextRenderer;
@@ -427,6 +444,9 @@ export class ScreenController {
       }
       if (wasStarted) {
         nextRenderer.start();
+      }
+      if (this.terminalColorSchemeNotificationsEnabled) {
+        nextRenderer.setTerminalColorSchemeNotifications(true);
       }
       if (target === 'alt' && nextRenderer instanceof TuiAltScreen) {
         if (options.scrollUpPages !== undefined && options.scrollUpPages > 0) {
@@ -453,6 +473,17 @@ export class ScreenController {
       // Restore previous working renderer on activation failure.
       this.currentRenderer = previousRenderer;
       this.mode = previousMode;
+      for (const [listener, disposeFailed] of this.externalColorSchemeListeners) {
+        disposeFailed();
+        this.externalColorSchemeListeners.set(
+          listener,
+          previousRenderer.onTerminalColorSchemeChange(listener),
+        );
+      }
+      for (const [listener, disposeFailed] of this.externalResizeListeners) {
+        disposeFailed();
+        this.externalResizeListeners.set(listener, previousRenderer.onTerminalResize(listener));
+      }
       this.mountModeLayout(previousMode, previousRenderer);
       if (previousFocus !== null) {
         previousRenderer.setFocus(previousFocus);
@@ -515,7 +546,7 @@ export class ScreenController {
             .getText()
             .then((text) => {
               if (!text || this.ui.getFocusedComponent() !== target) return;
-              target.handleInput?.(`\x1B[200~${text}\x1B[201~`);
+              target.handleInput?.(`\u001B[200~${text}\u001B[201~`);
               this.ui.requestRender();
             })
             .catch(() => {});
@@ -594,15 +625,37 @@ export class ScreenController {
             this.currentRenderer.removeInputListener(listener);
           };
         }
+        if (prop === 'setTerminalColorSchemeNotifications') {
+          return (enabled: boolean): void => {
+            this.terminalColorSchemeNotificationsEnabled = enabled;
+            this.currentRenderer.setTerminalColorSchemeNotifications(enabled);
+          };
+        }
         if (prop === 'onTerminalColorSchemeChange') {
           return (listener: (scheme: TerminalColorScheme) => void): (() => void) => {
-            this.externalColorSchemeListeners.add(listener);
-            let activeDispose = this.currentRenderer.onTerminalColorSchemeChange(listener);
+            this.externalColorSchemeListeners.get(listener)?.();
+            this.externalColorSchemeListeners.set(
+              listener,
+              this.currentRenderer.onTerminalColorSchemeChange(listener),
+            );
             return () => {
+              const activeDispose = this.externalColorSchemeListeners.get(listener);
               this.externalColorSchemeListeners.delete(listener);
-              activeDispose();
-              // No-op if renderer swapped; externalColorSchemeListeners no longer has it.
-              activeDispose = () => {};
+              activeDispose?.();
+            };
+          };
+        }
+        if (prop === 'onTerminalResize') {
+          return (listener: () => void): (() => void) => {
+            this.externalResizeListeners.get(listener)?.();
+            this.externalResizeListeners.set(
+              listener,
+              this.currentRenderer.onTerminalResize(listener),
+            );
+            return () => {
+              const activeDispose = this.externalResizeListeners.get(listener);
+              this.externalResizeListeners.delete(listener);
+              activeDispose?.();
             };
           };
         }

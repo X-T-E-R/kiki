@@ -155,3 +155,11 @@ export type ResolvedTheme = 'dark' | 'light';
 export function getBuiltInPalette(resolved: ResolvedTheme): ColorPalette {
   return resolved === 'dark' ? darkColors : lightColors;
 }
+
+export function palettesEqual(a: ColorPalette, b: ColorPalette): boolean {
+  if (a === b) return true;
+  for (const key of Object.keys(a) as Array<keyof ColorPalette>) {
+    if (a[key] !== b[key]) return false;
+  }
+  return true;
+}
