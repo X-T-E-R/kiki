@@ -31,7 +31,19 @@ import { isRenderCacheEnabled } from '#/tui/utils/render-cache';
 
 export type ThinkingRenderMode = 'live' | 'finalized';
 
-const THINKING_SANITIZE_SENTINEL = /<!--|\[REDACTED\]|\r/;
+const THINKING_SANITIZE_SENTINEL = /<!--|-->|\[REDACTED\]|\r/iu;
+const REDACTED_LINE_SENTINEL = /\[REDACTED\]/iu;
+
+function hasUnclosedHtmlComment(text: string): boolean {
+  const openIdx = text.lastIndexOf('<!--');
+  if (openIdx === -1) return false;
+  return !text.includes('-->', openIdx + 4);
+}
+
+function trailingLineHasRedacted(text: string): boolean {
+  const lastNl = text.lastIndexOf('\n');
+  return REDACTED_LINE_SENTINEL.test(lastNl === -1 ? text : text.slice(lastNl + 1));
+}
 
 function sanitizePreservingTrailingNewlines(text: string): string {
   const cleaned = sanitizeThinkingText(text);
@@ -44,6 +56,8 @@ function sanitizePreservingTrailingNewlines(text: string): string {
 export class ThinkingComponent implements Component, MouseRoutable {
   private text: string;
   private cleanText: string;
+  private unclosedHtmlComment: boolean;
+  private trailingRedactedLine: boolean;
   private cachedHeadline: { readonly text: string; readonly streaming: boolean; readonly value: string | undefined } | undefined;
   private mode: ThinkingRenderMode;
   private expanded = false;
@@ -71,6 +85,8 @@ export class ThinkingComponent implements Component, MouseRoutable {
   ) {
     this.text = text;
     this.cleanText = sanitizePreservingTrailingNewlines(text);
+    this.unclosedHtmlComment = hasUnclosedHtmlComment(text);
+    this.trailingRedactedLine = trailingLineHasRedacted(text);
     this.mode = mode;
     this.ui = ui;
     if (mode === 'live') {
@@ -90,21 +106,27 @@ export class ThinkingComponent implements Component, MouseRoutable {
   setText(text: string): void {
     if (this.text === text) return;
     const prevText = this.text;
+    const hadUnclosedComment = this.unclosedHtmlComment;
+    const hadTrailingRedacted = this.trailingRedactedLine;
     this.text = text;
     this.cachedHeadline = undefined;
     if (
+      !hadUnclosedComment &&
+      !hadTrailingRedacted &&
       prevText.length > 0 &&
       this.cleanText.length > 0 &&
       text.startsWith(prevText) &&
       !THINKING_SANITIZE_SENTINEL.test(text.slice(Math.max(0, prevText.length - 16)))
     ) {
-      // Fast O(delta) append when neither the join boundary nor the new chunk
-      // contains HTML comments, redaction markers, or CRs. Trailing newlines
-      // are trimmed lazily by `IncrementalWrappedLines({ trimTrailingEmpty })`.
+      // Fast O(delta) append when neither prior state nor the join boundary /
+      // new chunk contains HTML comments, case-insensitive redaction markers,
+      // or CRs. Trailing newlines are trimmed lazily by `IncrementalWrappedLines`.
       const delta = text.slice(prevText.length);
       this.cleanText += delta;
     } else {
       this.cleanText = sanitizePreservingTrailingNewlines(text);
+      this.unclosedHtmlComment = hasUnclosedHtmlComment(text);
+      this.trailingRedactedLine = trailingLineHasRedacted(text);
     }
     this.markRenderDirty();
   }
@@ -134,6 +156,12 @@ export class ThinkingComponent implements Component, MouseRoutable {
   finalize(): void {
     if (this.mode === 'finalized') return;
     this.mode = 'finalized';
+    const reconciled = sanitizePreservingTrailingNewlines(this.text);
+    if (reconciled !== this.cleanText) {
+      this.cleanText = reconciled;
+    }
+    this.unclosedHtmlComment = false;
+    this.trailingRedactedLine = false;
     this.markRenderDirty();
     this.stopSpinner();
   }

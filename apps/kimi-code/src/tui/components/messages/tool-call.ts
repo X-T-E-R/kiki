@@ -28,7 +28,7 @@ import {
   STREAMING_ARGS_PREVIEW_MAX_CHARS,
 } from '#/tui/constant/streaming';
 import { STATUS_BULLET } from '#/tui/constant/symbols';
-import { currentTheme } from '#/tui/theme';
+import { currentTheme, type ColorPalette } from '#/tui/theme';
 import { createMarkdownTheme } from '#/tui/theme/pi-tui-theme';
 import type { ToolCallBlockData, ToolResultBlockData } from '#/tui/types';
 import type { TokenUsage } from '@kiki/node-sdk';
@@ -664,6 +664,115 @@ class PrefixedWrappedLine implements Component {
   }
 }
 
+function extractTailLines(text: string, maxLines: number): string[] {
+  if (text.length === 0 || maxLines <= 0) return [];
+  let newlines = 0;
+  let start = 0;
+  for (let i = text.length - 1; i >= 0; i--) {
+    if (text.codePointAt(i) === 10) {
+      newlines++;
+      if (newlines === maxLines) {
+        start = i + 1;
+        break;
+      }
+    }
+  }
+  return (start === 0 ? text : text.slice(start)).split('\n');
+}
+
+function shallowRecordEqual(
+  a: Record<string, unknown> | undefined,
+  b: Record<string, unknown> | undefined,
+): boolean {
+  if (a === b) return true;
+  if (a === undefined || b === undefined) return false;
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (a[key] !== b[key]) return false;
+  }
+  return true;
+}
+
+class ProgressLinesComponent implements Component {
+  private lines: readonly string[];
+  private cachedWidth = -1;
+  private cachedPalette: ColorPalette | undefined;
+  private cachedInput: readonly string[] | undefined;
+  private cachedOutput: string[] = [];
+  private lineCache = new Map<string, string[]>();
+
+  constructor(lines: readonly string[]) {
+    this.lines = lines;
+  }
+
+  setLines(lines: readonly string[]): void {
+    this.lines = lines;
+    this.cachedInput = undefined;
+  }
+
+  invalidate(): void {
+    this.cachedWidth = -1;
+    this.cachedPalette = undefined;
+    this.cachedInput = undefined;
+    this.cachedOutput = [];
+    this.lineCache.clear();
+  }
+
+  render(width: number): string[] {
+    const safeWidth = Math.max(1, width);
+    const palette = currentTheme.palette;
+    const cacheEnabled = isRenderCacheEnabled();
+    if (
+      cacheEnabled &&
+      this.cachedWidth === safeWidth &&
+      this.cachedPalette === palette &&
+      this.cachedInput === this.lines
+    ) {
+      return this.cachedOutput;
+    }
+
+    const canReuseLines =
+      cacheEnabled && this.cachedWidth === safeWidth && this.cachedPalette === palette;
+    const prevCache = canReuseLines ? this.lineCache : undefined;
+    const nextCache = new Map<string, string[]>();
+    const contentWidth = Math.max(1, safeWidth - 4);
+    const out: string[] = [];
+
+    for (const raw of this.lines) {
+      if (raw.trim().length === 0) continue;
+      let wrapped = prevCache?.get(raw) ?? nextCache.get(raw);
+      if (wrapped === undefined) {
+        PROGRESS_URL_RE.lastIndex = 0;
+        const styled = PROGRESS_URL_RE.test(raw)
+          ? raw.replace(PROGRESS_URL_RE, (url) => {
+            const visible = currentTheme.underlineFg('warning', url);
+            return `\u001B]8;;${url}\u001B\\${visible}\u001B]8;;\u001B\\`;
+          })
+          : currentTheme.dim(raw);
+        PROGRESS_URL_RE.lastIndex = 0;
+        const normalized = styled.includes('\t') ? styled.replaceAll('\t', '   ') : styled;
+        const rawWrapped = wrapTextWithAnsi(normalized, contentWidth);
+        wrapped = rawWrapped.map((segment) => {
+          const withMargins = `  ${segment}  `;
+          const paddingNeeded = Math.max(0, safeWidth - visibleWidth(withMargins));
+          return paddingNeeded > 0 ? withMargins + ' '.repeat(paddingNeeded) : withMargins;
+        });
+      }
+      nextCache.set(raw, wrapped);
+      for (const visualLine of wrapped) out.push(visualLine);
+    }
+
+    this.cachedWidth = safeWidth;
+    this.cachedPalette = palette;
+    this.cachedInput = this.lines;
+    this.cachedOutput = out;
+    this.lineCache = nextCache;
+    return out;
+  }
+}
+
 export class ToolCallComponent extends Container implements MouseRoutable {
   private expanded = false;
   private lastHeaderEndRow = 2;
@@ -752,6 +861,7 @@ export class ToolCallComponent extends Container implements MouseRoutable {
   // authoritative final state.
   private progressLines: string[] = [];
   private progressStatusRows = 0;
+  private progressComponent: ProgressLinesComponent | undefined;
   private static readonly MAX_PROGRESS_LINES = 24;
   private liveOutput = '';
   private liveOutputComponent: IncrementalLiveOutputComponent | undefined;
@@ -843,6 +953,8 @@ export class ToolCallComponent extends Container implements MouseRoutable {
 
   override invalidate(): void {
     this.renderCache = undefined;
+    this.progressComponent?.invalidate();
+    this.liveOutputComponent?.invalidate();
     this.headerText.setText(this.buildHeader());
     this.rebuildBody();
     super.invalidate();
@@ -888,6 +1000,7 @@ export class ToolCallComponent extends Container implements MouseRoutable {
     // authoritative final state. Without this clear, a finished tool would
     // show both the streamed status lines and the final output stacked.
     this.progressLines = [];
+    this.progressComponent = undefined;
     this.liveOutputComponent = undefined;
     this.progressStatusRows = 0;
     this.liveOutput = '';
@@ -905,6 +1018,20 @@ export class ToolCallComponent extends Container implements MouseRoutable {
   }
 
   updateToolCall(toolCall: ToolCallBlockData): void {
+    const prev = this.toolCall;
+    if (
+      prev.id === toolCall.id &&
+      prev.name === toolCall.name &&
+      prev.description === toolCall.description &&
+      prev.streamingArguments === toolCall.streamingArguments &&
+      prev.display === toolCall.display &&
+      prev.subagent === toolCall.subagent &&
+      prev.result === toolCall.result &&
+      prev.turnId === toolCall.turnId &&
+      shallowRecordEqual(prev.args, toolCall.args)
+    ) {
+      return;
+    }
     this.toolCall = toolCall;
     this.syncStreamingProgressTimer();
     this.headerText.setText(this.buildHeader());
@@ -939,7 +1066,16 @@ export class ToolCallComponent extends Container implements MouseRoutable {
     while (this.progressLines.length > ToolCallComponent.MAX_PROGRESS_LINES) {
       this.progressLines.shift();
     }
-    this.rebuildBody();
+    if (
+      this.progressComponent !== undefined &&
+      this.children.includes(this.progressComponent) &&
+      this.progressLines.length > 0
+    ) {
+      this.progressComponent.setLines(this.progressLines);
+      this.renderCache = undefined;
+    } else {
+      this.rebuildBody();
+    }
     this.notifySnapshotChange();
     this.ui?.requestRender();
   }
@@ -953,6 +1089,7 @@ export class ToolCallComponent extends Container implements MouseRoutable {
     if (this.result !== undefined) {
       if (this.progressLines.length === 0) return;
       this.progressLines = [];
+      this.progressComponent = undefined;
       this.progressStatusRows = 0;
       this.rebuildBody();
       this.notifySnapshotChange();
@@ -961,7 +1098,7 @@ export class ToolCallComponent extends Container implements MouseRoutable {
     const nextLines =
       text === undefined || text.length === 0
         ? []
-        : text.split('\n').slice(-ToolCallComponent.MAX_PROGRESS_LINES);
+        : extractTailLines(text, ToolCallComponent.MAX_PROGRESS_LINES);
     if (
       nextLines.length === this.progressLines.length &&
       nextLines.every((line, index) => line === this.progressLines[index])
@@ -970,7 +1107,16 @@ export class ToolCallComponent extends Container implements MouseRoutable {
     }
     this.progressLines = nextLines;
     this.progressStatusRows = nextLines.length;
-    this.rebuildBody();
+    if (
+      this.progressComponent !== undefined &&
+      this.children.includes(this.progressComponent) &&
+      nextLines.length > 0
+    ) {
+      this.progressComponent.setLines(nextLines);
+      this.renderCache = undefined;
+    } else {
+      this.rebuildBody();
+    }
     this.notifySnapshotChange();
     this.ui?.requestRender();
   }
@@ -1752,21 +1898,12 @@ export class ToolCallComponent extends Container implements MouseRoutable {
   private buildProgressBlock(): void {
     if (this.progressLines.length === 0) return;
     if (this.result !== undefined) return;
-    for (const raw of this.progressLines) {
-      if (raw.length === 0) {
-        this.addChild(new Text('', 2, 0));
-        continue;
-      }
-      PROGRESS_URL_RE.lastIndex = 0;
-      const styled = PROGRESS_URL_RE.test(raw)
-        ? raw.replace(PROGRESS_URL_RE, (url) => {
-          const visible = currentTheme.underlineFg('warning', url);
-          return `\u001B]8;;${url}\u001B\\${visible}\u001B]8;;\u001B\\`;
-        })
-        : currentTheme.dim(raw);
-      PROGRESS_URL_RE.lastIndex = 0;
-      this.addChild(new Text(styled, 2, 0));
+    if (this.progressComponent === undefined) {
+      this.progressComponent = new ProgressLinesComponent(this.progressLines);
+    } else {
+      this.progressComponent.setLines(this.progressLines);
     }
+    this.addChild(this.progressComponent);
   }
 
   private buildLiveOutputBlock(): void {

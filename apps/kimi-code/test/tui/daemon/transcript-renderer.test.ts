@@ -550,9 +550,11 @@ describe('DaemonTranscriptRenderer', () => {
     ]);
 
     expect(container.children).not.toEqual(before);
-    for (const [index, component] of container.children.entries()) {
-      expect(component).not.toBe(before[index]);
-    }
+    // Shell blocks update in place to preserve incremental line caches; subagent/approval/question replace.
+    expect(container.children[0]).not.toBe(before[0]);
+    expect(container.children[1]).toBe(before[1]);
+    expect(container.children[2]).not.toBe(before[2]);
+    expect(container.children[3]).not.toBe(before[3]);
     const output = strip(container.render(100).join('\n'));
     expect(output).toContain('✓ explore');
     expect(output).toContain('$ final');
@@ -2087,5 +2089,85 @@ describe('DaemonTranscriptRenderer', () => {
     expect(collapsed).toContain('ERR_HTTP2_STREAM_ERROR: NGHTTP2_ENHANCE_YOUR_CALM');
     expect(collapsed).toContain('Provider 502 Bad Gateway');
     expect(collapsed).toContain('codex_mcp_approval_denied');
+  });
+
+  it('updates expanded DaemonShellBlockComponent in place and reuses sealed wrapped lines across live snapshots', () => {
+    const container = new Container();
+    const renderer = new DaemonTranscriptRenderer(container);
+    const baseShell = {
+      kind: 'shell' as const,
+      id: 'shell-live-incremental',
+      commandId: 'cmd-live-incremental',
+      command: 'pnpm test',
+      output: 'alpha line 1\nbeta line 2\ngamma line 3\n',
+      done: false,
+      isError: false,
+      turnId: 't1',
+    };
+    renderer.sync([baseShell]);
+    renderer.setExpanded(true);
+
+    const mounted = container.children[0]!;
+    const first = mounted.render(72);
+    expect(strip(first.join('\n'))).toContain('alpha line 1');
+
+    renderer.sync([{ ...baseShell, output: `${baseShell.output}delta line 4\n` }]);
+    expect(container.children[0]).toBe(mounted);
+    const second = container.children[0]!.render(72);
+    // Header + first three sealed output rows keep identical string references.
+    expect(second[1]).toBe(first[1]);
+    expect(second[2]).toBe(first[2]);
+    expect(second[3]).toBe(first[3]);
+    expect(strip(second.join('\n'))).toContain('delta line 4');
+
+    // Error completion switches tone cleanly without reusing stale text-toned lines.
+    renderer.sync([{ ...baseShell, output: `${baseShell.output}delta line 4\nfailed`, done: true, isError: true }]);
+    expect(container.children[0]).toBe(mounted);
+    const failed = container.children[0]!.render(72);
+    expect(strip(failed.join('\n'))).toContain('failed');
+  });
+
+  it('updates ToolCallComponent progress snapshots incrementally in place without rebuilding children', () => {
+    const container = new Container();
+    const renderer = new DaemonTranscriptRenderer(container);
+    const sharedArgs = { command: 'pnpm build' };
+    const initialLines = Array.from({ length: 24 }, (_, i) => `step ${String(i + 1)} https://example.test/${String(i + 1)}`);
+    const baseTool: Block = {
+      kind: 'tool',
+      id: 'tool-live-progress',
+      toolCallId: 'call-live-progress',
+      name: 'Bash',
+      args: sharedArgs,
+      argsText: '',
+      display: undefined,
+      description: 'Build workspace',
+      status: 'running',
+      output: undefined,
+      isError: false,
+      durationMs: undefined,
+      progressText: initialLines.join('\n'),
+      turnId: 't1',
+    };
+    renderer.sync([baseTool]);
+
+    const tool = container.children[0] as ToolCallComponent;
+    const first = tool.render(80);
+    const childrenBefore = [...tool.children];
+    expect(strip(first.join('\n'))).toContain('step 24');
+    expect(first.join('\n')).toContain('\u001B]8;;https://example.test/24\u001B\\');
+
+    const appendedProgress = `${baseTool.progressText}\nstep 25 trailing`;
+    renderer.sync([{ ...baseTool, progressText: appendedProgress }]);
+    expect(container.children[0]).toBe(tool);
+    expect(tool.children).toEqual(childrenBefore);
+
+    const second = tool.render(80);
+    // Tail shifted by 1 line: lines 2..24 reuse exact wrapped strings from `first`.
+    const step24InFirst = first.find((line) => strip(line).includes('step 24'));
+    const step24InSecond = second.find((line) => strip(line).includes('step 24'));
+    expect(step24InFirst).toBeDefined();
+    expect(step24InSecond).toBe(step24InFirst);
+    expect(strip(second.join('\n'))).toContain('step 25 trailing');
+    expect(strip(second.join('\n'))).not.toContain('step 1 ');
   });
 });

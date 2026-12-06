@@ -55,7 +55,6 @@ import {
 } from '#/tui/components/messages/live-subagent-rows';
 import { ThinkingComponent } from '#/tui/components/messages/thinking';
 import { ToolCallComponent } from '#/tui/components/messages/tool-call';
-import { TruncatedOutputComponent } from '#/tui/components/messages/tool-renderers/truncated';
 import { UserMessageComponent } from '#/tui/components/messages/user-message';
 import {
   COLLAPSED_ERROR_DETAIL_MAX_CHARS,
@@ -64,10 +63,11 @@ import {
   SHELL_ERROR_PREVIEW_LINES,
 } from '#/tui/constant/rendering';
 import { FOLD_COLLAPSED_MARK, FOLD_EXPANDED_MARK } from '#/tui/constant/symbols';
-import { currentTheme } from '#/tui/theme';
+import { currentTheme, type ColorToken } from '#/tui/theme';
 import type { ToolCallBlockData, ToolResultBlockData } from '#/tui/types';
 import { formatErrorPayload } from '#/tui/utils/event-payload';
 import type { ImageAttachment } from '#/tui/utils/image-attachment-store';
+import { IncrementalWrappedLines } from '#/tui/utils/incremental-lines';
 import { isRenderCacheEnabled } from '#/tui/utils/render-cache';
 import { sanitizeShellOutput } from '#/tui/utils/shell-output';
 import { parseToolSideChannelNote } from '#/tui/utils/tool-note';
@@ -1780,8 +1780,7 @@ function requiresReplacement(
     next.kind === 'approval' ||
     next.kind === 'question' ||
     next.kind === 'system' ||
-    next.kind === 'system-reminder' ||
-    next.kind === 'shell'
+    next.kind === 'system-reminder'
   );
 }
 
@@ -1809,15 +1808,46 @@ interface ShellBlockViewData {
   readonly expandedExtraLines: readonly string[];
 }
 
+const SHELL_ESC_OR_C1_RE = /[\u001B\u0090\u0098\u009B\u009D\u009E\u009F]/;
+
+function firstLineAndHiddenCount(text: string): { readonly firstLine: string; readonly hiddenLines: number } {
+  let end = text.length;
+  while (end > 0) {
+    const ch = text.codePointAt(end - 1);
+    if (ch === 10 || ch === 13) {
+      end--;
+    } else {
+      break;
+    }
+  }
+  const firstNl = text.indexOf('\n');
+  if (firstNl === -1 || firstNl >= end) {
+    const lineEnd = end > 0 && text.codePointAt(end - 1) === 13 ? end - 1 : end;
+    return { firstLine: text.slice(0, lineEnd), hiddenLines: 0 };
+  }
+  const firstEnd = firstNl > 0 && text.codePointAt(firstNl - 1) === 13 ? firstNl - 1 : firstNl;
+  let hiddenLines = 0;
+  for (let i = firstNl; i < end; i++) {
+    if (text.codePointAt(i) === 10) hiddenLines++;
+  }
+  return { firstLine: text.slice(0, firstEnd), hiddenLines };
+}
+
+function nonTrailingEmptyLineCount(lines: readonly string[]): number {
+  let end = lines.length;
+  while (end > 0 && lines[end - 1]!.trim().length === 0) {
+    end--;
+  }
+  return end;
+}
+
 function formatCollapsedShellHeaderLine(
   data: ShellBlockViewData,
   width: number,
   hasHiddenOutput: boolean,
 ): { readonly line: string; readonly expandable: boolean } {
   const safeWidth = Math.max(1, width);
-  const commandLines = data.commandText.replace(/(?:\r?\n)+$/u, '').split(/\r?\n/u);
-  const firstLine = commandLines[0] ?? '';
-  const hiddenLines = Math.max(0, commandLines.length - 1);
+  const { firstLine, hiddenLines } = firstLineAndHiddenCount(data.commandText);
   const promptGlyph = data.done ? '$' : '…';
   const tone = data.isError ? 'error' : 'text';
   const inlineSummaryNote =
@@ -1886,8 +1916,21 @@ function formatCollapsedShellHeaderLine(
 }
 
 class DaemonShellBlockComponent implements Component, MouseRoutable {
+  private data: ShellBlockViewData;
+  private rawCommand: string | undefined;
+  private rawOutput: string;
+  private sanitizedOutput: string;
   private expanded: boolean;
   private onToggleExpanded: ((expanded: boolean) => void) | undefined;
+  private readonly expandedOutputWrapper = new IncrementalWrappedLines({ indent: 2 });
+  private expandedOutputTone: ColorToken | undefined;
+  private readonly expandedCommandWrapper = new IncrementalWrappedLines({ indent: 2 });
+  private expandedCommandKey = '';
+  private readonly previewOutputWrapper = new IncrementalWrappedLines({
+    indent: 2,
+    trimTrailingEmpty: true,
+  });
+  private previewOutputTone: ColorToken | undefined;
   private renderCache:
     | {
         width: number;
@@ -1903,11 +1946,47 @@ class DaemonShellBlockComponent implements Component, MouseRoutable {
   private lastExpandable = false;
 
   constructor(
-    private readonly data: ShellBlockViewData,
+    block: ShellBlock,
+    meta?: ResolvedBlockContinuationMeta,
     expanded = false,
     private readonly ui?: TUI,
   ) {
+    this.rawCommand = block.command;
+    this.rawOutput = `${block.output}${meta?.rangeSuffix ?? ''}`;
+    this.sanitizedOutput = sanitizeShellOutput(this.rawOutput);
+    this.data = buildShellBlockViewData(
+      block,
+      meta,
+      block.command === undefined ? undefined : sanitizeShellOutput(block.command),
+      this.sanitizedOutput,
+    );
     this.expanded = expanded;
+  }
+
+  updateFromBlock(block: ShellBlock, meta?: ResolvedBlockContinuationMeta): void {
+    const nextRawOutput = `${block.output}${meta?.rangeSuffix ?? ''}`;
+    if (nextRawOutput !== this.rawOutput) {
+      if (
+        this.rawOutput.length > 0 &&
+        nextRawOutput.startsWith(this.rawOutput) &&
+        !SHELL_ESC_OR_C1_RE.test(nextRawOutput.slice(this.rawOutput.length)) &&
+        !SHELL_ESC_OR_C1_RE.test(this.rawOutput.slice(-64))
+      ) {
+        this.sanitizedOutput += sanitizeShellOutput(nextRawOutput.slice(this.rawOutput.length));
+      } else {
+        this.sanitizedOutput = sanitizeShellOutput(nextRawOutput);
+      }
+      this.rawOutput = nextRawOutput;
+    }
+    const sanitizedCommand =
+      block.command === undefined
+        ? undefined
+        : block.command === this.rawCommand && this.data.hasCommand
+          ? this.data.commandText
+          : sanitizeShellOutput(block.command);
+    this.rawCommand = block.command;
+    this.data = buildShellBlockViewData(block, meta, sanitizedCommand, this.sanitizedOutput);
+    this.renderCache = undefined;
   }
 
   setOnToggleExpanded(listener: ((expanded: boolean) => void) | undefined): void {
@@ -1922,6 +2001,12 @@ class DaemonShellBlockComponent implements Component, MouseRoutable {
 
   invalidate(): void {
     this.renderCache = undefined;
+    this.expandedOutputWrapper.invalidate();
+    this.expandedOutputTone = undefined;
+    this.expandedCommandWrapper.invalidate();
+    this.expandedCommandKey = '';
+    this.previewOutputWrapper.invalidate();
+    this.previewOutputTone = undefined;
   }
 
   routeMouse(event: SgrMouseEvent, line: number, _col: number): boolean {
@@ -1933,6 +2018,44 @@ class DaemonShellBlockComponent implements Component, MouseRoutable {
     this.onToggleExpanded?.(this.expanded);
     this.ui?.requestRender();
     return true;
+  }
+
+  private renderExpandedOutput(safeWidth: number, tone: 'text' | 'error'): string[] {
+    if (this.expandedOutputTone !== tone) {
+      this.expandedOutputWrapper.invalidate();
+      this.expandedOutputTone = tone;
+    }
+    return this.expandedOutputWrapper.render(this.data.outputText, safeWidth, (line) =>
+      currentTheme.fg(tone, line),
+    );
+  }
+
+  private renderPreviewOutput(
+    outputPreviewText: string,
+    safeWidth: number,
+    previewMaxLines: number,
+  ): { readonly lines: string[]; readonly truncated: boolean } {
+    const previewTone: ColorToken = this.data.isError ? 'error' : 'textDim';
+    if (this.previewOutputTone !== previewTone) {
+      this.previewOutputWrapper.invalidate();
+      this.previewOutputTone = previewTone;
+    }
+    const allLines = this.previewOutputWrapper.render(outputPreviewText, safeWidth, (line) =>
+      currentTheme.fg(previewTone, line),
+    );
+    if (allLines.length <= previewMaxLines) {
+      return { lines: allLines, truncated: false };
+    }
+    const remaining = allLines.length - previewMaxLines;
+    const noun = remaining === 1 ? 'line' : 'lines';
+    const hint = `... (${String(remaining)} earlier ${noun}, Ctrl+O to expand)`;
+    const indentWidth = Math.min(2, safeWidth);
+    const hintWidth = Math.max(0, safeWidth - indentWidth);
+    const hintRow = ' '.repeat(indentWidth) + currentTheme.dim(truncateToWidth(hint, hintWidth, '…'));
+    return {
+      lines: [hintRow, ...allLines.slice(allLines.length - previewMaxLines)],
+      truncated: true,
+    };
   }
 
   render(width: number): string[] {
@@ -1947,75 +2070,119 @@ class DaemonShellBlockComponent implements Component, MouseRoutable {
 
     const isDoneSuccess = this.data.done && !this.data.isError;
     const previewMaxLines = this.data.isError ? SHELL_ERROR_PREVIEW_LINES : RESULT_PREVIEW_LINES;
-    const commandlessOverflows =
-      !this.data.hasCommand &&
-      (this.data.commandText.includes('\n') ||
-        visibleWidth(`  ${this.data.done ? '$' : '…'} ${this.data.commandText}`) > safeWidth);
-    const outputPreviewText = isDoneSuccess
-      ? ''
-      : this.data.hasCommand
+    const lines: string[] = [];
+    let headerRows = 1;
+    let expandHintRow: number | undefined;
+    let expandable = false;
+
+    if (this.expanded) {
+      const tone: 'text' | 'error' = this.data.isError ? 'error' : 'text';
+      const promptGlyph = this.data.done ? '$' : '…';
+      const expandedOutputLines =
+        this.data.hasCommand && this.data.outputText.length > 0
+          ? this.renderExpandedOutput(safeWidth, tone)
+          : [];
+      let hasHiddenOutput = false;
+      if (isDoneSuccess) {
+        hasHiddenOutput = this.data.hasCommand && this.data.outputText.length > 0;
+      } else if (this.data.hasCommand) {
+        hasHiddenOutput = nonTrailingEmptyLineCount(expandedOutputLines) > previewMaxLines;
+      } else {
+        const commandlessOverflows =
+          this.data.commandText.includes('\n') ||
+          visibleWidth(`  ${promptGlyph} ${this.data.commandText}`) > safeWidth;
+        if (commandlessOverflows) {
+          const { hiddenLines } = firstLineAndHiddenCount(this.data.commandText);
+          hasHiddenOutput = hiddenLines + 1 > previewMaxLines;
+        }
+      }
+      const collapsedHeader = formatCollapsedShellHeaderLine(this.data, safeWidth, hasHiddenOutput);
+      expandable = collapsedHeader.expandable;
+      const commandPrefix = expandable
+        ? `${currentTheme.fg('primary', FOLD_EXPANDED_MARK)} `
+        : '';
+      let commandLines: string[];
+      if (this.data.hasCommand) {
+        commandLines = new Text(
+          `${commandPrefix}${currentTheme.fg(tone, `${promptGlyph} ${this.data.commandText}`)}`,
+          2,
+          0,
+        ).render(safeWidth);
+      } else {
+        const key = `${tone}|${promptGlyph}|${expandable ? '1' : '0'}`;
+        if (this.expandedCommandKey !== key) {
+          this.expandedCommandWrapper.invalidate();
+          this.expandedCommandKey = key;
+        }
+        const firstNl = this.data.commandText.indexOf('\n');
+        const firstRaw = firstNl === -1 ? this.data.commandText : this.data.commandText.slice(0, firstNl);
+        const restRaw = firstNl === -1 ? '' : this.data.commandText.slice(firstNl + 1);
+        const firstLines = new Text(
+          `${commandPrefix}${currentTheme.fg(tone, `${promptGlyph} ${firstRaw}`)}`,
+          2,
+          0,
+        ).render(safeWidth);
+        const restLines =
+          restRaw.length > 0
+            ? this.expandedCommandWrapper.render(restRaw, safeWidth, (line) =>
+                currentTheme.fg(tone, line),
+              )
+            : [];
+        commandLines = restLines.length > 0 ? firstLines.concat(restLines) : firstLines;
+      }
+      headerRows = this.data.hasCommand ? Math.max(1, commandLines.length) : 1;
+      for (const line of commandLines) lines.push(line);
+      for (const line of expandedOutputLines) lines.push(line);
+      for (const note of this.data.actionableLines) {
+        for (const line of new Text(
+          currentTheme.fg(this.data.isError ? 'error' : 'warning', note),
+          2,
+          0,
+        ).render(safeWidth)) {
+          lines.push(line);
+        }
+      }
+      for (const extra of this.data.expandedExtraLines) {
+        for (const line of new Text(currentTheme.dim(extra), 2, 0).render(safeWidth)) {
+          lines.push(line);
+        }
+      }
+    } else if (isDoneSuccess) {
+      const hasHiddenOutput = this.data.hasCommand && this.data.outputText.length > 0;
+      const collapsedHeader = formatCollapsedShellHeaderLine(this.data, safeWidth, hasHiddenOutput);
+      expandable = collapsedHeader.expandable;
+      lines.push(collapsedHeader.line);
+    } else {
+      const commandlessOverflows =
+        !this.data.hasCommand &&
+        (this.data.commandText.includes('\n') ||
+          visibleWidth(`  ${this.data.done ? '$' : '…'} ${this.data.commandText}`) > safeWidth);
+      const outputPreviewText = this.data.hasCommand
         ? this.data.outputText
         : commandlessOverflows
           ? this.data.commandText
           : '';
-    const previewLines =
-      outputPreviewText.length > 0
-        ? new TruncatedOutputComponent(outputPreviewText, {
-            expanded: false,
-            isError: this.data.isError,
-            maxLines: previewMaxLines,
-            tail: true,
-            expandHint: true,
-            color: 'textDim',
-          }).render(safeWidth)
-        : [];
-    const previewTruncated = previewLines.length > previewMaxLines;
-    const hasHiddenOutput = isDoneSuccess
-      ? this.data.hasCommand && this.data.outputText.length > 0
-      : previewTruncated;
-    const collapsedHeader = formatCollapsedShellHeaderLine(this.data, safeWidth, hasHiddenOutput);
-    const lines: string[] = [];
-    let headerRows = 1;
-    let expandHintRow: number | undefined;
-
-    if (this.expanded) {
-      const tone = this.data.isError ? 'error' : 'text';
-      const promptGlyph = this.data.done ? '$' : '…';
-      const commandPrefix = collapsedHeader.expandable
-        ? `${currentTheme.fg('primary', FOLD_EXPANDED_MARK)} `
-        : '';
-      const commandLines = new Text(
-        `${commandPrefix}${currentTheme.fg(tone, `${promptGlyph} ${this.data.commandText}`)}`,
-        2,
-        0,
-      ).render(safeWidth);
-      headerRows = this.data.hasCommand ? Math.max(1, commandLines.length) : 1;
-      lines.push(...commandLines);
-      if (this.data.hasCommand && this.data.outputText.length > 0) {
-        lines.push(...new Text(currentTheme.fg(tone, this.data.outputText), 2, 0).render(safeWidth));
-      }
-      for (const note of this.data.actionableLines) {
-        lines.push(...new Text(currentTheme.fg(this.data.isError ? 'error' : 'warning', note), 2, 0).render(safeWidth));
-      }
-      for (const extra of this.data.expandedExtraLines) {
-        lines.push(...new Text(currentTheme.dim(extra), 2, 0).render(safeWidth));
-      }
-    } else if (isDoneSuccess) {
+      const preview =
+        outputPreviewText.length > 0
+          ? this.renderPreviewOutput(outputPreviewText, safeWidth, previewMaxLines)
+          : { lines: [], truncated: false };
+      const collapsedHeader = formatCollapsedShellHeaderLine(this.data, safeWidth, preview.truncated);
+      expandable = collapsedHeader.expandable;
       lines.push(collapsedHeader.line);
-    } else {
-      lines.push(collapsedHeader.line);
-      if (previewTruncated) {
+      if (preview.truncated) {
         expandHintRow = lines.length;
       }
-      lines.push(...previewLines);
+      for (const line of preview.lines) lines.push(line);
       for (const note of this.data.actionableLines) {
-        lines.push(...new Text(currentTheme.fg('warning', note), 2, 0).render(safeWidth));
+        for (const line of new Text(currentTheme.fg('warning', note), 2, 0).render(safeWidth)) {
+          lines.push(line);
+        }
       }
     }
 
     this.lastHeaderRows = headerRows;
     this.lastExpandHintRow = expandHintRow;
-    this.lastExpandable = collapsedHeader.expandable;
+    this.lastExpandable = expandable;
     if (isRenderCacheEnabled()) {
       this.renderCache = {
         width: safeWidth,
@@ -2023,23 +2190,22 @@ class DaemonShellBlockComponent implements Component, MouseRoutable {
         lines,
         headerRows,
         expandHintRow,
-        expandable: collapsedHeader.expandable,
+        expandable,
       };
     }
     return lines;
   }
 }
 
-function renderShellBlockComponent(
+function buildShellBlockViewData(
   block: ShellBlock,
-  meta?: ResolvedBlockContinuationMeta,
-  expanded = false,
-  ui?: TUI,
-): Component {
-  const fullOutput = sanitizeShellOutput(`${block.output}${meta?.rangeSuffix ?? ''}`);
+  meta: ResolvedBlockContinuationMeta | undefined,
+  sanitizedCommand: string | undefined,
+  sanitizedOutput: string,
+): ShellBlockViewData {
   const hasCommand = block.command !== undefined;
-  const commandText = hasCommand ? sanitizeShellOutput(block.command) : fullOutput;
-  const outputText = hasCommand ? fullOutput : '';
+  const commandText = hasCommand ? (sanitizedCommand ?? '') : sanitizedOutput;
+  const outputText = hasCommand ? sanitizedOutput : '';
   const noteInfo = parseToolSideChannelNote(meta?.note);
   const actionableLines = noteInfo.actionableLines.map(sanitizeShellOutput);
   const expandedExtraLines: string[] = noteInfo.systemLines.map(sanitizeShellOutput);
@@ -2051,20 +2217,25 @@ function renderShellBlockComponent(
   } else if (status?.state === 'partial') {
     expandedExtraLines.push(`Showing ${String(status.loaded)} of ${String(status.total)} characters`);
   }
-  return new DaemonShellBlockComponent(
-    {
-      done: block.done,
-      isError: block.isError === true,
-      hasCommand,
-      hasPendingDetail: block.outputDetail !== undefined || meta?.hasPendingDetail === true,
-      commandText,
-      outputText,
-      actionableLines,
-      expandedExtraLines,
-    },
-    expanded,
-    ui,
-  );
+  return {
+    done: block.done,
+    isError: block.isError === true,
+    hasCommand,
+    hasPendingDetail: block.outputDetail !== undefined || meta?.hasPendingDetail === true,
+    commandText,
+    outputText,
+    actionableLines,
+    expandedExtraLines,
+  };
+}
+
+function renderShellBlockComponent(
+  block: ShellBlock,
+  meta?: ResolvedBlockContinuationMeta,
+  expanded = false,
+  ui?: TUI,
+): Component {
+  return new DaemonShellBlockComponent(block, meta, expanded, ui);
 }
 
 function mediaKey(media: readonly MediaRef[] | undefined): string {
@@ -2108,6 +2279,9 @@ function updateMountedBlock(
       (component as DaemonNoticeComponent).update(block);
       return;
     }
+    case 'shell':
+      (component as DaemonShellBlockComponent).updateFromBlock(block, meta);
+      return;
     case 'system':
     case 'system-reminder':
     case 'message':
@@ -2115,7 +2289,6 @@ function updateMountedBlock(
     case 'subagent-event':
     case 'approval':
     case 'question':
-    case 'shell':
       return;
   }
 }

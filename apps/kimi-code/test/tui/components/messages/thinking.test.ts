@@ -103,4 +103,47 @@ describe('ThinkingComponent', () => {
       expect(visibleWidth(line)).toBeLessThanOrEqual(37);
     }
   });
+
+  it('matches one-shot sanitization when lowercase [redacted] or >16-char empty HTML comments arrive across chunks', () => {
+    const chunks = [
+      'First insight\n',
+      '[redacted]\n',
+      'Second insight\n',
+      '<!--',
+      '                    ',
+      '                    ',
+      '-->',
+      '\nThird insight\n',
+      '  [Redacted]  ',
+      '\nFourth insight',
+    ];
+    const full = chunks.join('');
+
+    const streamed = new ThinkingComponent(chunks[0]!, true, 'live');
+    streamed.setExpanded(true);
+    let acc = chunks[0]!;
+    for (const chunk of chunks.slice(1)) {
+      acc += chunk;
+      streamed.setText(acc);
+      streamed.render(80);
+    }
+    const streamedLiveLines = streamed.render(80).slice(2, -1);
+
+    const oneShotLive = new ThinkingComponent(full, true, 'live');
+    oneShotLive.setExpanded(true);
+    const oneShotLiveLines = oneShotLive.render(80).slice(2, -1);
+
+    expect(streamedLiveLines).toEqual(oneShotLiveLines);
+    const livePlain = strip(streamedLiveLines.join('\n'));
+    expect(livePlain).toContain('First insight');
+    expect(livePlain).toContain('Fourth insight');
+    expect(livePlain.toLowerCase()).not.toContain('[redacted]');
+    expect(livePlain).not.toContain('<!--');
+    expect(livePlain).not.toContain('-->');
+
+    streamed.finalize();
+    const oneShotFinal = new ThinkingComponent(full, true, 'finalized');
+    oneShotFinal.setExpanded(true);
+    expect(streamed.render(80)).toEqual(oneShotFinal.render(80));
+  });
 });
