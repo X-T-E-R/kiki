@@ -22,5 +22,5 @@ export function projectAttachmentSettlement(
   if (view.activePromptId === promptId || view.queuedPromptIds.includes(promptId)) return 'active';
   const user = view.blocks.find((block) => block.kind === 'user' && block.promptId === promptId);
   if (user?.kind !== 'user') return identity.promptState === undefined ? 'pending' : 'active';
-  return user.promptStatus === undefined ? 'terminal' : 'active';
+  return user.promptStatus === undefined && user.steerStatus === undefined ? 'terminal' : 'active';
 }

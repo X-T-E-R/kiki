@@ -18,9 +18,14 @@ import {
   MEDIA_FILE_REF_MIN_REMAINING_MS,
   MEDIA_STAGING_TTL_SECONDS,
 } from '#/tui/constant/media';
+import { projectAttachmentSettlement } from '#/tui/daemon/attachment-settlement';
 import type { DaemonFileAttachment } from '#/tui/daemon/attachments';
 import type { ShowStatusOptions } from '#/tui/daemon/activity-status-helper';
 import { buildLoadedTranscriptMarkdown, DaemonTUI } from '#/tui/daemon/daemon-tui';
+import {
+  buildFocusedPendingProjection,
+  filterBannerOwnedBlocks,
+} from '#/tui/daemon/pending-queue';
 import type { DaemonProgramStatus } from '#/tui/daemon/program-status';
 import type { ImageAttachmentStore } from '#/tui/utils/image-attachment-store';
 import * as clipboardImage from '#/utils/clipboard/clipboard-image';
@@ -195,7 +200,9 @@ function driver(
     durableIngress: [] as Array<Record<string, unknown>>,
     todos: [] as Array<{ title: string; status: string }>,
     activePromptId: undefined as string | undefined,
+    abortableTurnId: undefined as number | undefined,
     queuedPromptIds: [] as string[],
+    queuedPromptMeta: {} as Record<string, unknown>,
     turnStartedAt: undefined as number | undefined,
     tasks: [] as Array<{ kind: string; status: string }>,
     turnRetry: undefined as { failedAttempt: number; maxAttempts: number; delayMs: number } | undefined,
@@ -236,6 +243,7 @@ function driver(
       return { promptId: input.promptId!, outcome: 'accepted' };
     }),
     steerQueued: vi.fn<SessionController['steerQueued']>().mockResolvedValue({ outcome: 'accepted' }),
+    accelerateSteer: vi.fn<SessionController['accelerateSteer']>().mockResolvedValue({ outcome: 'accepted' }),
     getPendingSteers: vi.fn<SessionController['getPendingSteers']>().mockReturnValue([]),
     abortActive: vi.fn(),
     abortPrompt: vi.fn(async (promptId: string) => {
@@ -517,6 +525,13 @@ function driver(
     emitController: () => {
       for (const listener of controllerListeners) listener();
     },
+    emitAgent: (agentId: string) => {
+      const set = agentListeners.get(agentId);
+      if (set !== undefined) {
+        for (const listener of set) listener();
+      }
+    },
+    ensureAgentState,
     agentFacade,
     sessionFacade,
     configFacade,
@@ -546,9 +561,10 @@ afterEach(async () => {
 });
 
 describe('DaemonTUI steering and background shortcuts', () => {
-  it('sends a busy draft immediately and clears it only when acknowledged', async () => {
+  it('sends a busy draft and accelerates pending queue in submission order without routine accepted spam', async () => {
     const { tui, internal, controller, controllerState } = driver();
     controllerState.busy = true;
+    controllerState.abortableTurnId = 7;
     controllerState.queuedPromptIds = ['parked'];
     let acknowledge: (() => void) | undefined;
     let resolve: ((result: Awaited<ReturnType<SessionController['sendPromptNow']>>) => void) | undefined;
@@ -559,12 +575,21 @@ describe('DaemonTUI steering and background shortcuts', () => {
     tui.state.editor.setText('change direction');
     tui.state.editor.handleInput('\u0013');
     await vi.waitFor(() => expect(controller.sendPromptNow).toHaveBeenCalledOnce());
-    expect(controller.sendPromptNow).toHaveBeenCalledWith(expect.objectContaining({ text: 'change direction', promptId: expect.any(String) }));
+    expect(controller.sendPromptNow).toHaveBeenCalledWith(expect.objectContaining({
+      text: 'change direction',
+      promptId: expect.any(String),
+      preemptForeground: false,
+    }));
     expect(tui.state.editor.getText()).toBe('change direction');
     acknowledge!();
     expect(tui.state.editor.getText()).toBe('');
     resolve!({ promptId: 'now', outcome: 'accepted' });
-    await vi.waitFor(() => expect(internal.showStatus).toHaveBeenCalledWith('Prompt steering: accepted.', expect.objectContaining({ transient: true })));
+    await vi.waitFor(() => expect(controller.accelerateSteer).toHaveBeenCalledExactlyOnceWith({
+      promptIds: ['parked', 'now'],
+      agentId: 'main',
+      expectedTurnId: 7,
+    }));
+    expect(internal.showStatus).not.toHaveBeenCalledWith('Prompt steering: accepted.', expect.anything());
     expect(controller.sendPrompt).not.toHaveBeenCalled();
     expect(controller.steerQueued).not.toHaveBeenCalled();
   });
@@ -724,7 +749,16 @@ describe('DaemonTUI steering and background shortcuts', () => {
       expect(internal.imageAttachments.get(image.id)).toBeDefined();
       expect(internal.fileAttachments.has(1)).toBe(true);
       expect(internal.attachmentSettlementLeases.size).toBe(0);
-      expect(internal.showStatus).toHaveBeenCalledWith(`Prompt steering: ${outcome}.`, expect.objectContaining({ transient: true }));
+      if (outcome === 'restoring') {
+        await vi.waitFor(() =>
+          expect(internal.showStatus).toHaveBeenCalledWith(
+            'Prompt is still preparing; send now skipped.',
+            { transient: true },
+          ),
+        );
+      } else {
+        expect(internal.showStatus).toHaveBeenCalledWith('Prompt is on hold. Review the saved prompt before retrying.', 'error');
+      }
     },
   );
 
@@ -882,23 +916,31 @@ describe('DaemonTUI steering and background shortcuts', () => {
   });
 
   it.each([
-    { outcome: 'accepted' as const },
-    { outcome: 'steered' as const },
-    { outcome: 'started' as const },
-    { outcome: 'queued' as const, reason: 'executor_deferred' as const },
-    { outcome: 'not_pending' as const, reason: 'prompt_no_longer_pending' as const },
-    { outcome: 'unconfirmed' as const },
-    { outcome: 'failed' as const },
-    { outcome: 'cancelled' as const },
-  ])('steers the first parked prompt and reports $outcome accurately', async (result) => {
+    { outcome: 'accepted' as const, expectedStatus: undefined },
+    { outcome: 'steered' as const, expectedStatus: undefined },
+    { outcome: 'started' as const, expectedStatus: undefined },
+    { outcome: 'queued' as const, reason: 'executor_deferred' as const, expectedStatus: ['Prompt stayed queued (executor deferred).', { transient: true }] as const },
+    { outcome: 'not_pending' as const, reason: 'prompt_no_longer_pending' as const, expectedStatus: ['Prompt is already underway.', { transient: true }] as const },
+    { outcome: 'unconfirmed' as const, expectedStatus: ['Prompt delivery is unconfirmed. Check the transcript before retrying.', 'error'] as const },
+    { outcome: 'failed' as const, expectedStatus: ['Prompt steering: failed.', { tone: 'error', transient: true }] as const },
+    { outcome: 'cancelled' as const, expectedStatus: ['Prompt steering: cancelled.', { transient: true }] as const },
+  ])('accelerates parked prompts in order and reports $outcome without routine noise', async ({ expectedStatus, ...result }) => {
     const { tui, internal, controller, controllerState } = driver();
     controllerState.busy = true;
+    controllerState.abortableTurnId = 11;
     controllerState.queuedPromptIds = ['first', 'second'];
-    controller.steerQueued.mockResolvedValueOnce(result);
+    controller.accelerateSteer.mockResolvedValueOnce(result);
     tui.state.editor.handleInput('\u0013');
-    await vi.waitFor(() => expect(controller.steerQueued).toHaveBeenCalledExactlyOnceWith('first'));
-    const reason = result.reason === undefined ? '.' : ` (${result.reason.replaceAll('_', ' ')}).`;
-    expect(internal.showStatus).toHaveBeenCalledWith(`Prompt steering: ${result.outcome.replaceAll('_', ' ')}${reason}`, { tone: result.outcome === 'failed' ? 'error' : 'normal', transient: true });
+    await vi.waitFor(() => expect(controller.accelerateSteer).toHaveBeenCalledExactlyOnceWith({
+      promptIds: ['first', 'second'],
+      agentId: 'main',
+      expectedTurnId: 11,
+    }));
+    if (expectedStatus === undefined) {
+      expect(internal.showStatus).not.toHaveBeenCalled();
+    } else {
+      expect(internal.showStatus).toHaveBeenCalledWith(expectedStatus[0], expectedStatus[1]);
+    }
     expect(controller.sendPromptNow).not.toHaveBeenCalled();
   });
 
@@ -912,14 +954,19 @@ describe('DaemonTUI steering and background shortcuts', () => {
     expect(controller.sendPromptNow).not.toHaveBeenCalled();
   });
 
-  it('steers parked input without submitting or clearing a bash draft', async () => {
+  it('accelerates parked input without submitting or clearing a bash draft', async () => {
     const { tui, controller, controllerState } = driver();
     controllerState.busy = true;
+    controllerState.abortableTurnId = 5;
     controllerState.queuedPromptIds = ['parked'];
     tui.state.editor.setInputMode('bash');
     tui.state.editor.setText('echo hello');
     tui.state.editor.handleInput('\u0013');
-    await vi.waitFor(() => expect(controller.steerQueued).toHaveBeenCalledExactlyOnceWith('parked'));
+    await vi.waitFor(() => expect(controller.accelerateSteer).toHaveBeenCalledExactlyOnceWith({
+      promptIds: ['parked'],
+      agentId: 'main',
+      expectedTurnId: 5,
+    }));
     expect(tui.state.editor.getText()).toBe('echo hello');
     expect(tui.state.editor.inputMode).toBe('bash');
     expect(controller.sendPromptNow).not.toHaveBeenCalled();
@@ -1026,8 +1073,8 @@ describe('DaemonTUI commands', () => {
       'Export the session as a ZIP archive; use kiki export', 'Local docs:',
       'type / in the input box', 'Ctrl+-',
       'press twice over a draft', '/stop',
-      'Send draft immediately into the running turn',
-      'steer next queued prompt',
+      'Send now: promote pending input',
+      'Steer the next queued prompt immediately',
       'Move foreground tasks to background',
     ]) expect(frames.some((frame) => frame.replaceAll(/\s+/g, ' ').includes(text)), text).toBe(true);
     controllerState.busy = true;
@@ -3822,7 +3869,7 @@ describe('DaemonTUI commands', () => {
         controllerState.blocks.push({ kind: 'user', id: 'queued-u', promptId: 'queued-p', text: 'next', createdAt: new Date().toISOString() });
         vi.advanceTimersByTime(5_000);
         expect(frame()).toContain('last response 5s ago');
-        expect(tui.state.activityContainer.render(120).join('\n').replaceAll(/\s+/g, ' ')).toContain('Ctrl+S steer queued');
+        expect(tui.state.activityContainer.render(120).join('\n').replaceAll(/\s+/g, ' ')).not.toContain('Ctrl+S steer queued');
         controllerState.blocks.push({ kind: 'tool', id: 'tool-1', status: 'running', progressText: '10%', startedAt: Date.now() });
         vi.advanceTimersByTime(1_000);
         expect(frame()).toContain('last response 0s ago');
@@ -3974,27 +4021,40 @@ describe('DaemonTUI commands', () => {
       expect(tui.state.editor.getText()).toBe('');
     });
 
-    it('steers the first queued prompt with Ctrl+Enter, Ctrl+S, and Alt+S when the input box is empty', async () => {
+    it('accelerates pending prompts with Ctrl+Enter, Ctrl+S, and Alt+S when the input box is empty', async () => {
       const { tui, controller, controllerState } = driver();
       controllerState.busy = true;
+      controllerState.abortableTurnId = 9;
 
       controllerState.queuedPromptIds = ['queued-1', 'queued-2'];
       tui.state.editor.setText('');
       tui.state.editor.handleInput('\u001B[13;5u');
       await vi.waitFor(() =>
-        expect(controller.steerQueued).toHaveBeenCalledWith('queued-1'),
+        expect(controller.accelerateSteer).toHaveBeenCalledWith({
+          promptIds: ['queued-1', 'queued-2'],
+          agentId: 'main',
+          expectedTurnId: 9,
+        }),
       );
 
       controllerState.queuedPromptIds = ['queued-2'];
       tui.state.editor.handleInput('\u0013');
       await vi.waitFor(() =>
-        expect(controller.steerQueued).toHaveBeenCalledWith('queued-2'),
+        expect(controller.accelerateSteer).toHaveBeenCalledWith({
+          promptIds: ['queued-2'],
+          agentId: 'main',
+          expectedTurnId: 9,
+        }),
       );
 
       controllerState.queuedPromptIds = ['queued-3'];
       tui.state.editor.handleInput('\u001Bs');
       await vi.waitFor(() =>
-        expect(controller.steerQueued).toHaveBeenCalledWith('queued-3'),
+        expect(controller.accelerateSteer).toHaveBeenCalledWith({
+          promptIds: ['queued-3'],
+          agentId: 'main',
+          expectedTurnId: 9,
+        }),
       );
     });
 
@@ -4508,4 +4568,237 @@ it('routes /compact to prompt submission when an external executor advertises co
   };
   await expect(internal.handleSlash('/login antigravity-acp 4/0A-wrong-target')).rejects.toThrow('instance-agy-work');
   expect(completeSpy).not.toHaveBeenCalled();
+});
+
+describe('Claude Code parity: single-owner pending queue, passive Enter, atomic recall, and narrow frames', () => {
+  it('submits plain busy Enter with preemptForeground: false and keeps routine acceptance quiet', async () => {
+    const { tui, internal, controller, controllerState } = driver();
+    controllerState.busy = true;
+    tui.state.editor.onSubmit?.('follow up after tool');
+    await vi.waitFor(() => expect(controller.sendPromptNow).toHaveBeenCalledOnce());
+    expect(controller.sendPromptNow).toHaveBeenCalledWith(
+      expect.objectContaining({
+        agentId: 'main',
+        text: 'follow up after tool',
+        preemptForeground: false,
+      }),
+    );
+    expect(controller.accelerateSteer).not.toHaveBeenCalled();
+    expect(internal.showStatus).not.toHaveBeenCalled();
+  });
+
+  it('prevents double-press acceleration while accelerateSteer is in flight', async () => {
+    const { tui, controller, controllerState } = driver();
+    controllerState.busy = true;
+    controllerState.abortableTurnId = 14;
+    controllerState.queuedPromptIds = ['q-1'];
+    let resolveAccel!: (value: { outcome: 'accepted' }) => void;
+    controller.accelerateSteer.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveAccel = resolve; }),
+    );
+
+    tui.state.editor.handleInput('\u0013');
+    tui.state.editor.handleInput('\u0013');
+    await vi.waitFor(() => expect(controller.accelerateSteer).toHaveBeenCalledOnce());
+
+    resolveAccel({ outcome: 'accepted' });
+    await vi.waitFor(() => expect(controller.accelerateSteer).toHaveBeenCalledOnce());
+    tui.state.editor.handleInput('\u0013');
+    await vi.waitFor(() => expect(controller.accelerateSteer).toHaveBeenCalledTimes(2));
+  });
+
+  it('keeps single visible preview per ID in QueueBanner without transcript duplication, retains exceptional receipts in transcript, and separates identical texts by ID', () => {
+    const { tui, internal, controller, controllerState } = driver();
+    controllerState.busy = true;
+    controllerState.queuedPromptIds = ['q-1', 'q-2'];
+    controllerState.blocks = [
+      { kind: 'tool', id: 'tool-run', toolCallId: 'tc-1', name: 'Bash', status: 'running', input: {} },
+      { kind: 'user', id: 'u-w1', promptId: 'w-1', userMessageId: 'u-w1', text: 'same text', steerStatus: 'waiting', createdAt: '2026-01-01T00:00:01.000Z' },
+      { kind: 'user', id: 'u-q1', promptId: 'q-1', userMessageId: 'u-q1', text: 'same text', promptStatus: 'queued', createdAt: '2026-01-01T00:00:02.000Z' },
+      { kind: 'user', id: 'u-q2', promptId: 'q-2', userMessageId: 'u-q2', text: 'after turn finishes', promptStatus: 'queued', createdAt: '2026-01-01T00:00:03.000Z' },
+      { kind: 'user', id: 'u-unconfirmed', promptId: 'unc-1', userMessageId: 'u-unconfirmed', text: 'unknown delivery', steerStatus: 'unconfirmed', createdAt: '2026-01-01T00:00:04.000Z' },
+      { kind: 'user', id: 'u-held', promptId: 'held-1', userMessageId: 'u-held', text: 'held receipt', steerStatus: 'held', createdAt: '2026-01-01T00:00:05.000Z' },
+      { kind: 'user', id: 'u-delivered', promptId: 'del-1', userMessageId: 'u-delivered', text: 'already delivered', createdAt: '2026-01-01T00:00:00.000Z' },
+    ];
+    controller.getPendingSteers.mockReturnValue([
+      { promptId: 'w-1', userMessageId: 'u-w1', text: 'same text', phase: 'waiting', createdAt: '2026-01-01T00:00:01.000Z' },
+      { promptId: 'unc-1', userMessageId: 'u-unconfirmed', text: 'unknown delivery', phase: 'unconfirmed', createdAt: '2026-01-01T00:00:04.000Z' },
+      { promptId: 'held-1', userMessageId: 'u-held', text: 'held receipt', phase: 'held', createdAt: '2026-01-01T00:00:05.000Z' },
+    ]);
+
+    internal.renderTranscript(controllerState);
+
+    const renderedTranscript = transcriptText(tui, 80);
+    expect(renderedTranscript).not.toContain('same text');
+    expect(renderedTranscript).not.toContain('after turn finishes');
+    expect(renderedTranscript).toContain('already delivered');
+    expect(renderedTranscript).toContain('unknown delivery');
+    expect(renderedTranscript).toContain('Delivery unknown · check before retry');
+    expect(renderedTranscript).toContain('held receipt');
+    expect(renderedTranscript).toContain('On hold · review saved prompt');
+
+    const banner = (tui as unknown as { queueBanner: { render(w: number): string[] } }).queueBanner;
+    for (const width of [45, 60] as const) {
+      const lines = banner.render(width);
+      expect(lines.length).toBeGreaterThan(0);
+      expect(lines.length).toBeLessThanOrEqual(4);
+      for (const line of lines) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+      }
+      const plain = lines.map(plainText).join('\n');
+      expect(plain).toContain('After tool');
+      expect(plain).toContain('Next turn');
+      expect(plain).not.toContain('unknown delivery');
+      expect(plain).not.toContain('held receipt');
+      if (width === 45) {
+        expect(plain).toContain('↑ edit last · Ctrl+S send now');
+      } else {
+        expect(plain).toContain('↑ edit last · Ctrl+Enter / Ctrl+S send now');
+      }
+    }
+
+    const projection = buildFocusedPendingProjection(
+      'main',
+      controllerState as unknown as Parameters<typeof buildFocusedPendingProjection>[1],
+      controller.getPendingSteers('main'),
+    );
+    expect(projection.bannerItems.map((item) => item.id)).toEqual(['w-1', 'q-1', 'q-2']);
+    expect(projection.recallCandidateId).toBe('q-2');
+    expect(projection.acceleratablePromptIds).toEqual(['w-1', 'q-1', 'q-2']);
+    const filtered = filterBannerOwnedBlocks(
+      controllerState.blocks as unknown as Parameters<typeof filterBannerOwnedBlocks>[0],
+      projection,
+    );
+    expect(filtered.some((b) => b.kind === 'user' && b.promptId === 'w-1')).toBe(false);
+    expect(filtered.some((b) => b.kind === 'user' && b.promptId === 'del-1')).toBe(true);
+  });
+
+  it('recalls newest waiting steer or queued prompt on ↑ and Alt+↑, guards attachments, mid-flight edits, and already-started races', async () => {
+    const { tui, internal, controller, controllerState, queuedPromptContents } = driver();
+    controllerState.busy = true;
+    controllerState.blocks = [
+      { kind: 'user', id: 'u-w1', promptId: 'w-1', text: 'first steer', steerStatus: 'waiting', createdAt: '2026-01-01T00:00:01.000Z' },
+    ];
+    controller.getPendingSteers.mockReturnValue([
+      { promptId: 'w-1', userMessageId: 'u-w1', text: 'first steer', phase: 'waiting', createdAt: '2026-01-01T00:00:01.000Z' },
+    ]);
+    queuedPromptContents.set('w-1', [{ type: 'text', text: 'first steer full text' }]);
+
+    tui.state.editor.handleInput('\u001B[A');
+    await vi.waitFor(() => expect(controller.abortPrompt).toHaveBeenCalledWith('w-1'));
+    expect(tui.state.editor.getText()).toBe('first steer full text');
+
+    // Non-text attachment guard: must NOT abort prompt with image/file parts.
+    tui.state.editor.setText('');
+    controller.abortPrompt.mockClear();
+    controller.getPendingSteers.mockReturnValue([]);
+    controllerState.queuedPromptIds = ['q-img'];
+    queuedPromptContents.set('q-img', [
+      { type: 'text', text: 'check screenshot' },
+      { type: 'image', source: { kind: 'file', file_id: 'f-1' } },
+    ]);
+    tui.state.editor.handleInput('\u001B[1;3A');
+    await vi.waitFor(() =>
+      expect(internal.showStatus).toHaveBeenCalledWith(
+        'Cannot recall message with attachments; it stays pending.',
+        { transient: true },
+      ),
+    );
+    expect(controller.abortPrompt).not.toHaveBeenCalled();
+    expect(tui.state.editor.getText()).toBe('');
+
+    // Already-started race: abortPrompt returns false -> editor stays empty.
+    controllerState.queuedPromptIds = ['q-race'];
+    queuedPromptContents.set('q-race', [{ type: 'text', text: 'too late' }]);
+    controller.abortPrompt.mockResolvedValueOnce(false);
+    tui.state.editor.handleInput('\u001B[A');
+    await vi.waitFor(() =>
+      expect(internal.showStatus).toHaveBeenCalledWith('That message has already started.', { transient: true }),
+    );
+    expect(tui.state.editor.getText()).toBe('');
+
+    // Mid-flight edit before abort: cancels recall without calling abortPrompt or overwriting draft.
+    controllerState.queuedPromptIds = ['q-edit-before'];
+    let resolveRead!: (content: readonly MessageContent[] | undefined) => void;
+    controller.readQueuedPromptContent.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveRead = resolve; }),
+    );
+    controller.abortPrompt.mockClear();
+    tui.state.editor.handleInput('\u001B[A');
+    tui.state.editor.setText('new manual typing');
+    resolveRead([{ type: 'text', text: 'pulled text' }]);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(controller.abortPrompt).not.toHaveBeenCalled();
+    expect(tui.state.editor.getText()).toBe('new manual typing');
+
+    // Mid-flight edit during abort: saves withdrawn text to cleared-draft ring instead of overwriting draft.
+    tui.state.editor.setText('');
+    controllerState.queuedPromptIds = ['q-edit-during'];
+    queuedPromptContents.set('q-edit-during', [{ type: 'text', text: 'saved to cleared drafts' }]);
+    let resolveAbort!: (aborted: boolean) => void;
+    controller.abortPrompt.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveAbort = resolve; }),
+    );
+    tui.state.editor.handleInput('\u001B[A');
+    await vi.waitFor(() => expect(controller.abortPrompt).toHaveBeenCalledWith('q-edit-during'));
+    tui.state.editor.setText('typed while aborting');
+    resolveAbort(true);
+    await vi.waitFor(() =>
+      expect(internal.showStatus).toHaveBeenCalledWith(
+        'Withdrew pending prompt (saved to Ctrl+R history because draft or conversation changed).',
+        { transient: true },
+      ),
+    );
+    expect(tui.state.editor.getText()).toBe('typed while aborting');
+  });
+
+  it('refreshes child QueueBanner on child updates without touching main queue or showing main-only recall hint', () => {
+    const { tui, internal, controller, controllerState, ensureAgentState } = driver();
+    controllerState.busy = true;
+    controllerState.queuedPromptIds = ['main-q1'];
+    const childState = ensureAgentState('child-1');
+    childState.busy = true;
+    childState.blocks = [
+      { kind: 'user', id: 'cu-1', promptId: 'child-s1', userMessageId: 'cu-1', text: 'child follow-up', steerStatus: 'waiting', createdAt: '2026-01-01T00:00:01.000Z' },
+    ];
+    controller.getPendingSteers.mockImplementation((agentId) =>
+      agentId === 'child-1'
+        ? [{ promptId: 'child-s1', userMessageId: 'cu-1', text: 'child follow-up', phase: 'waiting', createdAt: '2026-01-01T00:00:01.000Z' }]
+        : [],
+    );
+
+    (tui as unknown as { focusedAgentId: string }).focusedAgentId = 'child-1';
+    internal.renderTranscript(childState);
+
+    const banner = (tui as unknown as { queueBanner: { render(w: number): string[] } }).queueBanner;
+    const childBanner = banner.render(80).map(plainText).join('\n');
+    expect(childBanner).toContain('After step');
+    expect(childBanner).toContain('child follow-up');
+    expect(childBanner).not.toContain('↑ edit last');
+    expect(childBanner).not.toContain('send now');
+    expect(transcriptText(tui, 80)).not.toContain('child follow-up');
+  });
+
+  it('keeps attachment settlement active while a user block still carries steerStatus', () => {
+    const base = createViewState('session-1');
+    expect(
+      projectAttachmentSettlement(
+        { promptId: 'p-1' },
+        {
+          ...base,
+          blocks: [{ kind: 'user', id: 'u-1', promptId: 'p-1', text: 'with image', steerStatus: 'waiting' }],
+        },
+      ),
+    ).toBe('active');
+    expect(
+      projectAttachmentSettlement(
+        { promptId: 'p-1' },
+        {
+          ...base,
+          blocks: [{ kind: 'user', id: 'u-1', promptId: 'p-1', text: 'with image' }],
+        },
+      ),
+    ).toBe('terminal');
+  });
 });

@@ -16,7 +16,7 @@ import {
 } from '#/tui/components/messages/context-panel';
 import { currentTheme, darkColors, lightColors } from '#/tui/theme';
 
-const ANSI_PATTERN = /\x1B\[[0-9;]*m/g;
+const ANSI_PATTERN = /\u001B\[[0-9;]*m/g;
 
 function stripAnsi(text: string): string {
   return text.replace(ANSI_PATTERN, '');
@@ -27,7 +27,7 @@ function hexToRgbSequence(hex: string): string {
   const r = Number.parseInt(clean.slice(0, 2), 16);
   const g = Number.parseInt(clean.slice(2, 4), 16);
   const b = Number.parseInt(clean.slice(4, 6), 16);
-  return `\x1B[38;2;${String(r)};${String(g)};${String(b)}m`;
+  return `\u001B[38;2;${String(r)};${String(g)};${String(b)}m`;
 }
 
 function stationaryLeftClick(col: number, row = 0): SgrMouseEvent {
@@ -69,67 +69,88 @@ describe('holistic TUI chrome & context leaf components', () => {
       const banner = new QueueBannerComponent();
       expect(banner.render(80)).toEqual([]);
 
-      banner.setItems([{ id: '1', phase: 'steering', preview: 'focus on parser' }]);
+      banner.setItems([{ id: '1', phase: 'waiting_step', preview: 'focus on parser', withdrawable: true, acceleratable: true }]);
       expect(banner.render(80).length).toBeGreaterThan(0);
 
       banner.setItems([]);
       expect(banner.render(80)).toEqual([]);
     });
 
-    it('separates Steering (primary) and Queued (textMuted) and shows queued hint only when queued items exist', () => {
+    it('renders calm muted phase labels, always shows eligible actions even for one waiting steer, and omits ineligible actions', () => {
       const banner = new QueueBannerComponent();
-      banner.setItems([{ id: 's1', phase: 'steering', preview: 'tighten retry logic' }]);
+      banner.setItems([
+        { id: 's1', phase: 'waiting_tool', preview: 'tighten retry logic', withdrawable: true, acceleratable: true, recallTarget: true },
+      ]);
 
-      const steeringOnly = banner.render(80);
-      expect(steeringOnly).toHaveLength(1);
-      expect(stripAnsi(steeringOnly[0]!)).toContain('Steering');
-      expect(stripAnsi(steeringOnly[0]!)).toContain('↳ tighten retry logic');
-      expect(steeringOnly[0]!).toContain(hexToRgbSequence(darkColors.primary));
-      expect(stripAnsi(steeringOnly.join('\n'))).not.toContain('Ctrl+Enter send now');
+      const waitingOnly = banner.render(80);
+      expect(waitingOnly).toHaveLength(2);
+      expect(stripAnsi(waitingOnly[0]!)).toContain('After tool');
+      expect(stripAnsi(waitingOnly[0]!)).toContain('↳ tighten retry logic');
+      expect(waitingOnly[0]!).toContain(hexToRgbSequence(darkColors.textMuted));
+      expect(waitingOnly[0]!).not.toContain('\u001B[1m');
+      expect(stripAnsi(waitingOnly[1]!)).toContain('↑ edit last · Ctrl+Enter / Ctrl+S send now');
 
       banner.setItems([
-        { id: 'q1', phase: 'queued', preview: 'update docs next' },
-        { id: 's1', phase: 'steering', preview: 'tighten retry logic' },
+        { id: 'q1', phase: 'queued', preview: 'update docs next', withdrawable: true, acceleratable: true, recallTarget: true },
+        { id: 's1', phase: 'waiting_step', preview: 'tighten retry logic', withdrawable: true, acceleratable: true },
       ]);
 
       const combined = banner.render(80);
       expect(combined).toHaveLength(3);
-      expect(stripAnsi(combined[0]!)).toContain('Steering');
+      expect(stripAnsi(combined[0]!)).toContain('After step');
       expect(stripAnsi(combined[0]!)).toContain('↳ tighten retry logic');
-      expect(stripAnsi(combined[1]!)).toContain('Queued');
+      expect(stripAnsi(combined[1]!)).toContain('Next turn');
       expect(stripAnsi(combined[1]!)).toContain('↳ update docs next');
       expect(combined[1]!).toContain(hexToRgbSequence(darkColors.textMuted));
-      expect(stripAnsi(combined[2]!)).toContain('↑ / Alt+↑ edit · Ctrl+Enter send now');
+      expect(stripAnsi(combined[2]!)).toContain('↑ edit last · Ctrl+Enter / Ctrl+S send now');
+
+      banner.setItems([
+        { id: 'child-1', phase: 'sending', preview: 'ping child', withdrawable: false, acceleratable: false },
+      ]);
+      const childOnly = banner.render(80);
+      expect(childOnly).toHaveLength(1);
+      expect(stripAnsi(childOnly[0]!)).toContain('Sending…');
+      expect(stripAnsi(childOnly[0]!)).toContain('↳ ping child');
+      expect(stripAnsi(childOnly.join('\n'))).not.toContain('↑ edit last');
+      expect(stripAnsi(childOnly.join('\n'))).not.toContain('send now');
     });
 
-    it('caps output at 4 rows under overflow and sanitizes control sequences and newlines', () => {
+    it('caps output at 4 rows under overflow, keeps recallTarget visible, sanitizes control/CJK text, and adapts narrow 45–60 col footers', () => {
       const items: QueueBannerItem[] = [
-        { id: 's1', phase: 'steering', preview: 'line1\n\x1b[31mline2\x1b[0m\t\rline3\x07' },
-        { id: 's2', phase: 'steering', preview: 'second steering item' },
-        { id: 's3', phase: 'steering', preview: 'third steering item' },
-        { id: 'q1', phase: 'queued', preview: 'first queued' },
-        { id: 'q2', phase: 'queued', preview: 'second queued' },
+        { id: 's1', phase: 'waiting_step', preview: 'line1\n\x1B[31mline2\x1B[0m\t\rline3\x07', withdrawable: true, acceleratable: true },
+        { id: 's2', phase: 'preparing', preview: 'second steering item', withdrawable: false, acceleratable: false },
+        { id: 's3', phase: 'waiting_tool', preview: 'third steering item', withdrawable: true, acceleratable: true },
+        { id: 'q1', phase: 'queued', preview: 'first queued', withdrawable: true, acceleratable: true },
+        { id: 'q2', phase: 'queued', preview: '最新中文队列提示词用于窄屏截断验证', withdrawable: true, acceleratable: true, recallTarget: true },
       ];
       const banner = new QueueBannerComponent(items);
       const lines = banner.render(80);
 
       expect(lines.length).toBeLessThanOrEqual(4);
       const plain = lines.map(stripAnsi);
-      expect(plain[0]).toContain('↳ line1 line2 line3');
-      expect(plain.join('\n')).toContain('Steering');
-      expect(plain.join('\n')).toContain('Queued');
-      expect(plain[plain.length - 1]).toContain('+2 more');
-      expect(plain[plain.length - 1]).toContain('↑ / Alt+↑ edit · Ctrl+Enter send now');
+      expect(plain.join('\n')).toContain('After step');
+      expect(plain.join('\n')).toContain('Next turn');
+      expect(plain.join('\n')).toContain('最新中文队列提示词');
+      expect(plain.at(-1)).toContain('+2 more');
+      expect(plain.at(-1)).toContain('↑ edit last · Ctrl+Enter / Ctrl+S send now');
 
-      // Narrow widths never overflow.
-      for (const line of banner.render(24)) {
-        expect(visibleWidth(line)).toBeLessThanOrEqual(24);
+      for (const width of [45, 59, 60, 24] as const) {
+        const rendered = banner.render(width);
+        expect(rendered.length).toBeLessThanOrEqual(4);
+        for (const line of rendered) {
+          expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+        }
+        if (width < 60 && width >= 45) {
+          const footer = stripAnsi(rendered.at(-1)!);
+          expect(footer).toContain('↑ edit last · Ctrl+S send now');
+          expect(footer).not.toContain('Ctrl+Enter / Ctrl+S');
+        }
       }
 
       // Theme switching repaints without caching module-level chalk styles.
       currentTheme.setPalette(lightColors);
       const lightLines = banner.render(80);
-      expect(lightLines[0]!).toContain(hexToRgbSequence(lightColors.primary));
+      expect(lightLines[0]!).toContain(hexToRgbSequence(lightColors.textMuted));
     });
   });
 
@@ -278,9 +299,9 @@ describe('holistic TUI chrome & context leaf components', () => {
 
       // Primary top/bottom horizontal box borders.
       expect(stripAnsi(lines[0]!)).toMatch(/╭─+╮/);
-      expect(stripAnsi(lines[lines.length - 1]!)).toMatch(/╰─+╯/);
+      expect(stripAnsi(lines.at(-1)!)).toMatch(/╰─+╯/);
       expect(lines[0]!).toContain(hexToRgbSequence(darkColors.primary));
-      expect(lines[lines.length - 1]!).toContain(hexToRgbSequence(darkColors.primary));
+      expect(lines.at(-1)!).toContain(hexToRgbSequence(darkColors.primary));
 
       expect(plain).toContain('Context window · main');
       expect(plain).toContain('32k / 128k (25%)');

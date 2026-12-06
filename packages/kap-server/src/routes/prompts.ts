@@ -155,7 +155,7 @@ const authProviderDetailsSchema = z.object({ provider_id: z.string() });
 const authModelDetailsSchema = z.object({ model_id: z.string(), provider_id: z.string() }).partial();
 
 function promptPayloadFingerprint(payload: z.infer<typeof promptSubmissionSchema>): string {
-  const { wait: _wait, include_thinking: _includeThinking, ...stablePayload } = payload;
+  const { wait: _wait, include_thinking: _includeThinking, preempt_foreground: _preemptForeground, ...stablePayload } = payload;
   const canonical = JSON.stringify(stablePayload, (_key, value: unknown) =>
     value !== null && typeof value === 'object' && !Array.isArray(value)
       ? Object.fromEntries(Object.entries(value).toSorted(([left], [right]) => left < right ? -1 : left > right ? 1 : 0))
@@ -852,7 +852,7 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
         reservation = reservePrompt(resolved.prompt, req.body.prompt_id, retryPromptId !== undefined || req.query.receipt === 'true', retryFingerprint, {
           waitForLaunch: req.query.receipt === 'true' || ingressExecution !== undefined || req.body.delivery_mode === 'steer' ? false : undefined,
           nativeSteer: req.body.delivery_mode === 'steer' && (resolved.profile.data().executorId ?? 'native') === 'native'
-            ? { turnId: steerTarget?.turnId } : undefined,
+            ? { turnId: steerTarget?.turnId, preemptForeground: req.body.preempt_foreground } : undefined,
           contentRanges: preparedMedia?.sourceRanges,
           parentReceiptManaged: resolved.agentId !== MAIN_AGENT_ID,
         });
@@ -1042,7 +1042,7 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
           }
           let handle: PromptHandle | undefined;
           try {
-            [handle] = await resolved.prompt.acceptSteer([result.prompt_id], activeTurnId);
+            [handle] = await resolved.prompt.acceptSteer([result.prompt_id], activeTurnId, { preemptForeground: req.body.preempt_foreground });
           } catch (error) {
             if (!isError2(error) || (error.code !== ErrorCodes.PROMPT_NOT_FOUND && error.code !== ErrorCodes.REQUEST_INVALID)) throw error;
             return { ...result, delivery_state: resolved.prompt.list().pending.some(item => item.id === result.prompt_id) ? 'queued' as const : undefined,
@@ -1118,9 +1118,25 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
       try {
         const { session_id } = req.params;
         const promptIds = req.body.prompt_ids;
+        const agentId = req.body.agent_id;
+        const accelerate = req.body.accelerate;
+        const expectedTurnId = req.body.expected_turn_id;
         await withSessionOperation(core, session_id, async (handle) => {
-          const resolved = await resolvePromptFromSession(core, requireSession(handle, session_id));
-          reply.send(okEnvelope(await steerPendingPrompts(resolved.prompt, promptIds, resolved.accessor.get(IAgentLoopService).status().activeTurnId), req.id));
+          const session = requireSession(handle, session_id);
+          if (sessionAccessToken(req) !== undefined && agentId !== undefined && agentId !== MAIN_AGENT_ID &&
+              (await session.accessor.get(ISessionMetadata).read()).agents?.[agentId] === undefined) {
+            throw new Error2(ErrorCodes.REQUEST_INVALID, 'Invalid session access prompt field: agent_id');
+          }
+          const resolved = await resolvePromptFromSession(core, session, agentId);
+          reply.send(okEnvelope(
+            await steerPendingPrompts(
+              resolved.prompt,
+              promptIds,
+              resolved.accessor.get(IAgentLoopService).status().activeTurnId,
+              { accelerate, expectedTurnId },
+            ),
+            req.id,
+          ));
         });
       } catch (error) {
         sendMappedError(reply, req, error);
@@ -1363,6 +1379,7 @@ function preemptLiveDurableSteer(
   body: z.infer<typeof promptSubmissionSchema>,
   steerTarget: PromptIngressExecution['steerTarget'],
 ): (() => void) | undefined {
+  if (body.preempt_foreground === false) return undefined;
   if (body.delivery_mode !== 'steer' || live === undefined || liveAgent === undefined || steerTarget?.turnId === undefined) return undefined;
   if (live.accessor.get(ISessionContext).ephemeral) return undefined;
   if (core.accessor.get(IWorkAdmissionService).state().operationId !== undefined) return undefined;
@@ -1401,15 +1418,54 @@ function projectPromptList(snapshot: PromptQueueSnapshot) {
   };
 }
 
-async function steerPendingPrompts(prompt: IAgentPromptService, promptIds: readonly string[], activeTurnId?: number): Promise<z.infer<typeof promptSteerResultSchema>> {
+async function steerPendingPrompts(
+  prompt: IAgentPromptService,
+  promptIds: readonly string[],
+  activeTurnId?: number,
+  options?: { readonly accelerate?: boolean; readonly expectedTurnId?: number },
+): Promise<z.infer<typeof promptSteerResultSchema>> {
+  const accelerate = options?.accelerate === true;
   const pending = () => new Set(prompt.list().pending.map((item) => item.id));
   const disposition = () => {
     const states = promptIds.map(id => nativeSteerState(prompt, id));
     const state = states[0];
-    if (state === undefined || !states.every(item => item === state)) return undefined;
-    return { steered: state === 'steered', prompt_ids: [...promptIds], delivery_state: state };
+    if (state !== undefined && states.every(item => item === state)) {
+      return { steered: state === 'steered', prompt_ids: [...promptIds], delivery_state: state };
+    }
+    if (!accelerate) return undefined;
+    if (states.some(item => item === 'accepted')) {
+      return { steered: false, prompt_ids: [...promptIds], delivery_state: 'accepted' as const };
+    }
+    if (states.every(item => item === 'steered' || item === 'started')) {
+      const allSteered = states.every(item => item === 'steered');
+      return { steered: allSteered, prompt_ids: [...promptIds], delivery_state: allSteered ? 'steered' as const : 'started' as const };
+    }
+    return undefined;
   };
   const available = pending();
+  if (accelerate) {
+    if (promptIds.some(id => !available.has(id) && prompt.lookup(id) === undefined)) {
+      throw new Error2(ErrorCodes.PROMPT_NOT_FOUND, 'one or more prompts were not found');
+    }
+    const stillPending = promptIds.filter(id => available.has(id));
+    if (stillPending.length === 0) {
+      return disposition() ?? { steered: false, prompt_ids: [...promptIds], delivery_reason: 'prompt_no_longer_pending' };
+    }
+    try {
+      const handles = await prompt.acceptSteer(stillPending, activeTurnId, {
+        preemptForeground: true,
+        accelerate: true,
+        expectedTurnId: options?.expectedTurnId,
+      });
+      return disposition() ?? projectSteerResult(prompt, handles, promptIds, activeTurnId);
+    } catch (error) {
+      if (isError2(error) && error.code === ErrorCodes.PROMPT_NOT_FOUND && promptIds.every(id => prompt.lookup(id) !== undefined)) {
+        return disposition() ?? { steered: false, prompt_ids: [...promptIds], delivery_state: promptIds.every(id => pending().has(id)) ? 'queued' : undefined,
+          delivery_reason: 'prompt_no_longer_pending' };
+      }
+      throw error;
+    }
+  }
   if (promptIds.some(id => !available.has(id))) {
     if (promptIds.every(id => prompt.lookup(id) !== undefined)) {
       return disposition() ?? { steered: false, prompt_ids: [...promptIds], delivery_reason: 'prompt_no_longer_pending' };

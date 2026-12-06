@@ -170,7 +170,7 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
   private readonly steerPreemptHolds = new Map<number, Set<{ readonly promise: Promise<void>; readonly release: () => void }>>();
   private readonly boundaryRequests: Array<{
     readonly turnId: number;
-    readonly preemptForeground: boolean;
+    preemptForeground: boolean;
     readonly run: (boundary: import('./loop').StepBoundary | undefined) => Promise<void>;
     readonly result: ReturnType<typeof createControlledPromise<void>>;
   }> = [];
@@ -501,6 +501,11 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
           this.rejectAssignment(request, error);
           throw error;
         }
+        if (active.controller.signal.aborted) {
+          const error = abortError('Active turn is already cancelled');
+          this.rejectAssignment(request, error);
+          throw error;
+        }
         this.assignStep(active, request, options);
         break;
     }
@@ -622,8 +627,17 @@ export class AgentLoopService extends Disposable implements IAgentLoopService {
       timer = setTimeout(() => entry.release(), timeoutMs);
       timer.unref?.();
     }
+    for (const request of this.boundaryRequests) {
+      if (request.turnId === turnId) request.preemptForeground = true;
+    }
     job.steerController.abort(abortError('New input awaiting a model boundary'));
     return entry.release;
+  }
+
+  hasPreemptibleForegroundWork(turnId: number): boolean {
+    const job = this.activeTurnJob;
+    if (job === undefined || job.turn.id !== turnId || job.controller.signal.aborted) return false;
+    return this.toolExecutor.hasPreemptibleForegroundWork?.(turnId) === true;
   }
 
   private releaseSteerPreemptHolds(turnId?: number): void {

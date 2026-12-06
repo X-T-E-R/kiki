@@ -68,6 +68,7 @@ export function createSessionTransport(klient: SessionCommandClient): SessionTra
     timingPrompt: (id, target, body) => run(() => commands(id).timing(target, body)),
     holdPrompt: (id, target, body) => run(() => commands(id).hold(target, body)),
     steerPrompt: (id, target, agentId) => active(id, () => commands(id).steer(target, agentId)),
+    steerPrompts: (id, body) => active(id, () => commands(id).steerPrompts(body)),
     resolveApproval: (id, target, body) => active(id, () => commands(id).approve(target, body)),
     resolveQuestion: (id, target, body) => active(id, () => commands(id).answer(target, body)),
     dismissQuestion: (id, target) => active(id, () => commands(id).dismiss(target)),

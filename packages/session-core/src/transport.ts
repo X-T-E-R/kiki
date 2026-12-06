@@ -25,6 +25,7 @@ import type {
   PromptPlanGate,
   PromptReplaceRequest,
   PromptReplaceResult,
+  PromptSteerRequest,
   PromptSteerResult,
   PromptSubmission,
   PromptSubmitResult,
@@ -645,6 +646,7 @@ export interface SessionTransport {
   /** Edit hold for a queued prompt (`POST …:hold`); optional for older transports. */
   holdPrompt?(sessionId: string, promptId: string, body: PromptHoldRequest): Promise<PromptHoldResult>;
   steerPrompt(sessionId: string, promptId: string, agentId?: string): Promise<PromptSteerResult>;
+  steerPrompts?(sessionId: string, body: PromptSteerRequest): Promise<PromptSteerResult>;
   resolveApproval(
     sessionId: string,
     approvalId: string,

@@ -5,12 +5,12 @@ export interface KeyboardShortcut {
 
   /** Defaults in the active DaemonTUI editor; dialog keys are shown by each dialog. */
 export const DEFAULT_KEYBOARD_SHORTCUTS: readonly KeyboardShortcut[] = [
-  { keys: 'Enter', description: 'Submit input (sends into active turn by default; configurable in /settings)' },
-  { keys: 'Ctrl+Enter / Ctrl+S', description: 'Send draft immediately into the running turn; with empty input, steer next queued prompt' },
+  { keys: 'Enter', description: 'Submit input (delivers after current tool/step while busy; configurable in /settings)' },
+  { keys: 'Ctrl+Enter / Ctrl+S', description: 'Send now: promote pending input (backgrounds foreground work or interrupts current step)' },
   { keys: 'Alt+Enter', description: 'Queue input for the next turn while busy (/queue)' },
   { keys: 'Alt+S', description: 'Steer the next queued prompt immediately when input is empty' },
   { keys: 'Shift+Enter / Ctrl+J', description: 'Insert newline (or end the line with \\ and press Enter)' },
-  { keys: '↑ / ↓', description: 'Browse input history (with empty input & queued prompts, Alt+↑ edits the last queued prompt)' },
+  { keys: '↑ / ↓', description: 'Recall last pending prompt (or browse input history when none pending; Alt+↑ also recalls)' },
   { keys: 'Ctrl+R', description: 'Search input history and recently cleared drafts' },
   { keys: 'Ctrl+P', description: 'Open command palette (/palette)' },
   { keys: '?', description: 'Show active keyboard shortcuts when input is empty' },

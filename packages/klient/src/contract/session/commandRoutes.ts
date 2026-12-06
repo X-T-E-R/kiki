@@ -28,6 +28,7 @@ export const sessionCommandRoutes = {
   timing: { method: 'POST', suffix: '/prompts/{target}:timing', okCodes: [0] },
   hold: { method: 'POST', suffix: '/prompts/{target}:hold', okCodes: [0] },
   steer: { method: 'POST', suffix: '/prompts/{target}:steer', okCodes: [0] },
+  steerPrompts: { method: 'POST', suffix: '/prompts:steer', okCodes: [0] },
   approve: { method: 'POST', suffix: '/approvals/{target}', okCodes: [0] },
   answer: { method: 'POST', suffix: '/questions/{target}', okCodes: [0] },
   dismiss: { method: 'POST', suffix: '/questions/{target}:dismiss', okCodes: [0, 40909] },

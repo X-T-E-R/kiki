@@ -4292,4 +4292,117 @@ describe('AgentPromptService', () => {
     expect(preemptSpy).toHaveBeenCalledTimes(1);
     expect(changed.state).toBe('pending');
   });
+
+  it('withdraws one accepted waiting steer via abort while keeping another pending steer deliverable', async () => {
+    const { prompt, context, loop } = harness({ manualTurnResult: true });
+    const active = await prompt.enqueue({ id: 'active-w', message: message('active') });
+    loop.drainNextBatch(context);
+    const turnId = (await active.launched)!.id;
+
+    const boundaryGate = deferred<void>();
+    vi.spyOn(loop, 'atStepBoundary').mockImplementationOnce(async (fn) => {
+      await boundaryGate.promise;
+      return fn();
+    });
+
+    const first = await prompt.enqueue({ id: 'wait-1', userMessageId: 'msg-w1', message: message('keep me') });
+    const second = await prompt.enqueue({ id: 'wait-2', userMessageId: 'msg-w2', message: message('withdraw me') });
+    await prompt.acceptSteer([first.id], turnId, { preemptForeground: false });
+    await prompt.acceptSteer([second.id], turnId, { preemptForeground: false });
+
+    expect(prompt.abort(second.id)).toBe(true);
+    await expect(second.completion).resolves.toMatchObject({ state: 'cancelled' });
+
+    boundaryGate.resolve();
+    await vi.waitFor(() => {
+      expect(first.state).toBe('steered');
+    });
+    loop.drainNextBatch(context);
+    expect(context.get().map((m) => m.id)).toContain('msg-w1');
+    expect(context.get().map((m) => m.id)).not.toContain('msg-w2');
+    loop.settleActive();
+    await expect(active.completion).resolves.toMatchObject({ state: 'completed' });
+    await expect(first.completion).resolves.toMatchObject({ state: 'completed' });
+  });
+
+  it('does not commit a SteerStepRequest into an aborted turn during boundary hook preparation and launches pending steer next', async () => {
+    const { prompt, context, loop } = harness({ manualTurnResult: true });
+    const active = await prompt.enqueue({ id: 'active-esc', message: message('active') });
+    loop.drainNextBatch(context);
+    const turn1 = (await active.launched)!;
+
+    const hookEntered = deferred<void>();
+    const releaseHook = deferred<void>();
+    let holdOnce = true;
+    prompt.hooks.onBeforeSubmitPrompt.register('hold-steer-hook', async (_ctx, next) => {
+      if (holdOnce) {
+        holdOnce = false;
+        hookEntered.resolve();
+        await releaseHook.promise;
+      }
+      await next();
+    });
+
+    const pending = await prompt.enqueue({ id: 'survive-esc', userMessageId: 'msg-survive', message: message('survive esc') });
+    await prompt.acceptSteer([pending.id], turn1.id, { preemptForeground: false });
+    await hookEntered.promise;
+
+    const enqueueSpy = vi.spyOn(loop, 'enqueue');
+    loop.cancel(turn1.id);
+    releaseHook.resolve();
+    loop.settleActive({ type: 'cancelled', steps: 1, reason: new Error('User stopped') });
+
+    const turn2 = await pending.launched;
+    expect(turn2).toBeDefined();
+    expect(turn2!.id).not.toBe(turn1.id);
+    expect(enqueueSpy.mock.calls.some(([req]) => req instanceof SteerStepRequest)).toBe(false);
+    loop.drainNextBatch(context);
+    expect(context.get().at(-1)?.id).toBe('msg-survive');
+    loop.settleActive();
+    await expect(pending.completion).resolves.toMatchObject({ state: 'completed' });
+  });
+
+  it('supports passive acceptSteer without foreground preemption and guarded accelerate for preemptible vs non-preemptible turns', async () => {
+    const { prompt, context, loop } = harness({ manualTurnResult: true });
+    const active = await prompt.enqueue({ id: 'active-acc', message: message('active') });
+    loop.drainNextBatch(context);
+    const turnId = (await active.launched)!.id;
+
+    let preemptible = true;
+    const preemptSpy = vi.fn(() => () => {});
+    const cancelSpy = vi.spyOn(loop, 'cancel');
+    (loop as { preemptForegroundForInput?: (id: number) => () => void }).preemptForegroundForInput = preemptSpy;
+    (loop as { hasPreemptibleForegroundWork?: (id: number) => boolean }).hasPreemptibleForegroundWork = () => preemptible;
+
+    const boundaryGate = deferred<void>();
+    vi.spyOn(loop, 'atStepBoundary').mockImplementation(async (fn) => {
+      await boundaryGate.promise;
+      return fn();
+    });
+
+    const p1 = await prompt.enqueue({ id: 'acc-1', userMessageId: 'msg-acc-1', message: message('passive first') });
+    await prompt.acceptSteer([p1.id], turnId, { preemptForeground: false });
+    expect(preemptSpy).not.toHaveBeenCalled();
+    expect(cancelSpy).not.toHaveBeenCalled();
+
+    await prompt.acceptSteer([p1.id], turnId, { accelerate: true, expectedTurnId: turnId + 99 });
+    expect(preemptSpy).not.toHaveBeenCalled();
+    expect(cancelSpy).not.toHaveBeenCalled();
+
+    await prompt.acceptSteer([p1.id], turnId, { accelerate: true, expectedTurnId: turnId });
+    expect(preemptSpy).toHaveBeenCalledWith(turnId);
+    expect(cancelSpy).not.toHaveBeenCalled();
+
+    preemptible = false;
+    await prompt.acceptSteer([p1.id], turnId, { accelerate: true, expectedTurnId: turnId });
+    expect(cancelSpy).toHaveBeenCalledWith(turnId);
+
+    boundaryGate.resolve();
+    loop.settleActive({ type: 'cancelled', steps: 1, reason: new Error('Accelerated') });
+    const turn2 = await p1.launched;
+    expect(turn2).toBeDefined();
+    loop.drainNextBatch(context);
+    loop.settleActive();
+    await expect(p1.completion).resolves.toMatchObject({ state: 'completed' });
+  });
 });

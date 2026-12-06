@@ -881,7 +881,7 @@ describe('send now (steer) — main agent', () => {
     const { controller, client } = await open();
     controller.setEphemeralHint(false);
     client.submitPrompt.mockRejectedValue(new ApiError({ code: 40001, msg: 'Invalid request', data: null }));
-    const error = await controller.sendPromptNow({ promptId: 'rejected-now', text: STEER_TEXT }).catch((caught: unknown) => caught);
+    const error = await controller.sendPromptNow({ promptId: 'rejected-now', text: STEER_TEXT }).catch((error: unknown) => error);
     expect((error as SendNowError).reason).toBe('submit');
     expect(controller.getPendingSteers()).toEqual([]);
     expect(client.submitPrompt).toHaveBeenCalledTimes(1);
@@ -893,7 +893,7 @@ describe('send now (steer) — main agent', () => {
     const { controller, client } = await open();
     await deliver(controller, resetEvent('main', userTurnSnapshot({ streaming: true }), 1));
     client.submitPrompt.mockRejectedValue(new Error('network down'));
-    const error = await controller.sendPromptNow({ text: STEER_TEXT }).catch((caught: unknown) => caught);
+    const error = await controller.sendPromptNow({ text: STEER_TEXT }).catch((error: unknown) => error);
     expect(error).toBeInstanceOf(SendNowError);
     expect((error as SendNowError).reason).toBe('submit');
     expect(client.abortPrompt).not.toHaveBeenCalled();
@@ -906,7 +906,7 @@ describe('send now (steer) — main agent', () => {
     await deliver(controller, resetEvent('main', userTurnSnapshot({ streaming: true }), 1));
     client.submitPrompt.mockImplementation(async (_sid: string, body: { prompt_id: string }) => queuedReceipt(body.prompt_id));
     client.steerPrompt.mockRejectedValue(new ApiError({ code: 40001, msg: 'needs its own turn', data: null }));
-    const error = await controller.sendPromptNow({ text: STEER_TEXT }).catch((caught: unknown) => caught);
+    const error = await controller.sendPromptNow({ text: STEER_TEXT }).catch((error: unknown) => error);
     expect((error as SendNowError).reason).toBe('refused');
     const promptId = client.submitPrompt.mock.calls[0]![1].prompt_id as string;
     expect(client.abortPrompt).toHaveBeenCalledWith('session_test', promptId, 'main', true);
@@ -924,7 +924,7 @@ describe('send now (steer) — main agent', () => {
     client.steerPrompt.mockRejectedValue(new ApiError({ code: 40001, msg: 'needs its own turn', data: null }));
     const abortError = new Error('queue withdrawal unavailable');
     client.abortPrompt.mockRejectedValue(abortError);
-    const error = await controller.sendPromptNow({ text: STEER_TEXT }).catch((caught: unknown) => caught);
+    const error = await controller.sendPromptNow({ text: STEER_TEXT }).catch((error: unknown) => error);
     expect(error).toBeInstanceOf(SendNowError);
     expect((error as SendNowError).reason).toBe('unknown');
     expect((error as SendNowError).cause).toBe(abortError);
@@ -999,7 +999,7 @@ describe('send now (steer) — main agent', () => {
     await deliver(controller, resetEvent('main', userTurnSnapshot({ streaming: true }), 1));
     client.submitPrompt.mockImplementation(async (_sid: string, body: { prompt_id: string }) => queuedReceipt(body.prompt_id));
     client.steerPrompt.mockRejectedValue(new Error('socket hang up'));
-    const error = await controller.sendPromptNow({ text: STEER_TEXT }).catch((caught: unknown) => caught);
+    const error = await controller.sendPromptNow({ text: STEER_TEXT }).catch((error: unknown) => error);
     expect((error as SendNowError).reason).toBe('unknown');
     expect(client.abortPrompt).not.toHaveBeenCalled();
     controller.close();
@@ -1416,5 +1416,66 @@ describe('queued submit acknowledgement before transcript recovery', () => {
     client.abortPrompt.mockRejectedValueOnce(new ApiError({ code: 40903, msg: 'already completed', data: null }));
     await expect(controller.abortActive()).resolves.toBeUndefined();
     controller.close();
+  });
+
+  it('threads preemptForeground: false, caches accepted steer content for recall, and accelerates already-waiting steers via steerPrompts', async () => {
+    const { controller, client } = await open();
+    const steerPrompts = vi.fn(
+      async (): Promise<PromptSteerResult> => ({
+        steered: false,
+        prompt_ids: ['p-passive', 'p-queued'],
+        delivery_state: 'accepted',
+      }),
+    );
+    (client as { steerPrompts?: typeof steerPrompts }).steerPrompts = steerPrompts;
+    try {
+      await deliver(controller, resetEvent('main', userTurnSnapshot({ prompt: 'working', streaming: true }), 1));
+      await deliver(controller, opsEvent('main', [queuedOp('p-queued')], 2));
+
+      client.submitPrompt.mockResolvedValueOnce({
+        prompt_id: 'p-passive',
+        user_message_id: 'p-passive',
+        status: 'queued' as const,
+        content: [{ type: 'text' as const, text: 'after tool completes' }],
+        created_at: '2026-01-01T00:00:04.000Z',
+        admission: 'admitted' as const,
+        delivery_state: 'accepted' as const,
+      });
+
+      const passiveResult = await controller.sendPromptNow({
+        promptId: 'p-passive',
+        text: 'after tool completes',
+        preemptForeground: false,
+      });
+      expect(passiveResult).toEqual({ promptId: 'p-passive', outcome: 'accepted' });
+      expect(client.submitPrompt).toHaveBeenCalledWith(
+        'session_test',
+        expect.objectContaining({
+          prompt_id: 'p-passive',
+          delivery_mode: 'steer',
+          preempt_foreground: false,
+        }),
+      );
+
+      // Even before WS prompt.upsert lands, readQueuedPromptContent can recover the accepted waiting steer.
+      const recalled = await controller.readQueuedPromptContent('p-passive');
+      expect(recalled).toEqual([{ type: 'text', text: 'after tool completes' }]);
+
+      // accelerateSteer must NOT short-circuit already-waiting steers; it must invoke steerPrompts with accelerate + expected_turn_id.
+      const accel = await controller.accelerateSteer({
+        promptIds: ['p-passive', 'p-queued'],
+        agentId: 'main',
+        expectedTurnId: 1,
+      });
+      expect(accel).toEqual({ outcome: 'accepted' });
+      expect(steerPrompts).toHaveBeenCalledWith('session_test', {
+        prompt_ids: ['p-passive', 'p-queued'],
+        agent_id: undefined,
+        accelerate: true,
+        expected_turn_id: 1,
+      });
+    } finally {
+      controller.close();
+    }
   });
 });

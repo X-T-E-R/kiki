@@ -659,11 +659,14 @@ export class CustomEditor extends Editor {
       return;
     }
 
-    if (matchesKey(normalized, Key.up)) {
-      if (this.getText().length === 0 && this.onUpArrowEmpty) {
-        if (this.onUpArrowEmpty()) return;
-        // fall through to super so Editor's built-in history navigation runs
-      }
+    if (
+      !isRepeat &&
+      isEmptyNormalPrompt &&
+      !this.isShowingAutocomplete() &&
+      matchesKey(normalized, Key.up)
+    ) {
+      if (this.onUpArrowEmpty?.() === true) return;
+      // fall through to super so Editor's built-in history navigation runs
     }
 
     if (matchesKey(normalized, Key.down)) {

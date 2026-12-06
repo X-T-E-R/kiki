@@ -23,7 +23,7 @@ export interface ShortcutContext {
 export function buildActiveShortcutGroups(ctx: ShortcutContext): readonly ActiveShortcutGroup[] {
   const enterDesc =
     ctx.busySubmit === 'send_now'
-      ? 'Submit (steers running turn while busy)'
+      ? 'Submit (delivers after current tool/step while busy)'
       : 'Submit (queues for next turn while busy)';
   const screenDesc =
     ctx.screenMode === 'alt'
@@ -36,10 +36,10 @@ export function buildActiveShortcutGroups(ctx: ShortcutContext): readonly Active
       items: [
         { key: 'Enter', description: enterDesc },
         { key: 'Shift+Enter / Ctrl+J', description: 'Insert newline' },
-        { key: 'Ctrl+Enter / Ctrl+S', description: 'Send immediately / steer next queued prompt' },
+        { key: 'Ctrl+Enter / Ctrl+S', description: 'Send now (background foreground work or interrupt step)' },
         { key: 'Alt+Enter', description: 'Queue prompt for next turn' },
         { key: 'Ctrl+R', description: 'Search input history & cleared drafts' },
-        { key: 'Alt+↑ (empty)', description: 'Pull last queued prompt back into editor' },
+        { key: '↑ / Alt+↑ (empty)', description: 'Pull last pending prompt back into editor' },
         { key: 'Ctrl+G', description: 'Open draft in external editor' },
         { key: 'Ctrl+-', description: 'Undo input edit' },
         { key: 'Ctrl+C', description: 'Clear draft (saved to ring) / interrupt / exit twice' },

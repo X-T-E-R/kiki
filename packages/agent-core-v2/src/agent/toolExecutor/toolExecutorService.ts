@@ -167,6 +167,28 @@ export class AgentToolExecutorService implements IAgentToolExecutorService {
   private unavailableToolDescriber: UnavailableToolDescriber | undefined;
   private toolCallGuard: ToolCallGuard | undefined;
   private readonly beforeResolveHandlers = new Set<(context: BeforeResolveToolContext) => Promise<string | undefined>>();
+  private readonly preemptibleForegroundTools = new Map<number, Set<string>>();
+
+  hasPreemptibleForegroundWork(turnId: number): boolean {
+    const active = this.preemptibleForegroundTools.get(turnId);
+    return active !== undefined && active.size > 0;
+  }
+
+  private markPreemptibleForegroundTool(turnId: number, toolCallId: string): void {
+    let active = this.preemptibleForegroundTools.get(turnId);
+    if (active === undefined) {
+      active = new Set();
+      this.preemptibleForegroundTools.set(turnId, active);
+    }
+    active.add(toolCallId);
+  }
+
+  private unmarkPreemptibleForegroundTool(turnId: number, toolCallId: string): void {
+    const active = this.preemptibleForegroundTools.get(turnId);
+    if (active === undefined) return;
+    active.delete(toolCallId);
+    if (active.size === 0) this.preemptibleForegroundTools.delete(turnId);
+  }
 
   registerBeforeResolveTool(handler: (context: BeforeResolveToolContext) => Promise<string | undefined>) {
     this.beforeResolveHandlers.add(handler);
@@ -937,6 +959,9 @@ export class AgentToolExecutorService implements IAgentToolExecutorService {
           ? (taskId, startOptions) => {
               registeredForegroundTaskId = taskId;
               registeredTaskSteerDetachable = startOptions?.steerDetachable ?? true;
+              if (registeredTaskSteerDetachable && steerSignal !== undefined) {
+                this.markPreemptibleForegroundTool(options.turnId, call.toolCall.id);
+              }
               if (steerSignal?.aborted === true) detachRegisteredTaskOnSteer();
             }
           : undefined,
@@ -956,6 +981,9 @@ export class AgentToolExecutorService implements IAgentToolExecutorService {
         }
         bodyStarted = true;
         steerSignal?.removeEventListener('abort', abortWrapperOnSteer);
+        if (foregroundPolicy === 'steerable_wait' && steerSignal !== undefined) {
+          this.markPreemptibleForegroundTool(options.turnId, call.toolCall.id);
+        }
         options.onToolBodyStart?.();
         const bodySignal =
           executionSignal === wrapperPreBodyController?.signal ? effectiveSignal : executionSignal;
@@ -1060,6 +1088,7 @@ export class AgentToolExecutorService implements IAgentToolExecutorService {
         outcome: 'executed',
       };
     } finally {
+      this.unmarkPreemptibleForegroundTool(options.turnId, call.toolCall.id);
       if (watchdogTimer !== undefined) clearTimeout(watchdogTimer);
       effectiveSignal.removeEventListener('abort', abortWrapperOnSignal);
       steerSignal?.removeEventListener('abort', abortWrapperOnSteer);

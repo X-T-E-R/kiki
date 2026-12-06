@@ -77,7 +77,7 @@ export interface PromptInput {
   readonly deferredDisabledTools?: readonly string[];
   /** When false, enqueue returns the accepted handle without awaiting a turn launch. */
   readonly waitForLaunch?: boolean;
-  readonly nativeSteer?: { readonly turnId?: number };
+  readonly nativeSteer?: { readonly turnId?: number; readonly preemptForeground?: boolean };
   readonly historyMutationLease?: SessionHistoryMutationLease;
   readonly alreadyMaterialized?: boolean;
   /** Cancels this submission through admission, launch, and its own turn; never a later prompt. */
@@ -225,6 +225,12 @@ export function promptRetryFor(service: IAgentPromptService): PromptRetryHook {
   return (service as IAgentPromptService & { [promptRetry]: PromptRetryHook })[promptRetry];
 }
 
+export interface AcceptSteerOptions {
+  readonly preemptForeground?: boolean;
+  readonly accelerate?: boolean;
+  readonly expectedTurnId?: number;
+}
+
 export interface IAgentPromptService {
   readonly _serviceBrand: undefined;
   switchModel(input: import('#/agent/modelSwitch/modelSwitch').ModelSwitchInput): Promise<import('#/agent/modelSwitch/modelSwitch').ModelSwitchReceipt>;
@@ -271,7 +277,7 @@ export interface IAgentPromptService {
   /** Send selected prompts at the next safe boundary; compatible native inputs share one batch and submit hook while keeping their own handles. Timing and recovery holds are bypassed only for selected prompts. */
   steer(promptIds: readonly string[]): Promise<readonly PromptHandle[]>;
   /** Durably accepts native delivery intent without waiting for a step boundary. External delivery retains its executor receipt semantics. */
-  acceptSteer(promptIds: readonly string[], targetTurnId?: number): Promise<readonly PromptHandle[]>;
+  acceptSteer(promptIds: readonly string[], targetTurnId?: number, options?: AcceptSteerOptions): Promise<readonly PromptHandle[]>;
   /**
    * Cancels one prompt and returns whether this call cancelled something.
    * Targeted per state: a pending prompt leaves the queue, a prompt still

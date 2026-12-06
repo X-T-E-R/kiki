@@ -13,6 +13,7 @@ import type {
   PermissionMode,
   PromptItem,
   PromptPlanGate,
+  PromptSteerResult,
   PromptSubmission,
   PromptSubmitResult,
   QuestionResponse,
@@ -603,6 +604,7 @@ export class SessionController {
   });
   private readonly emptyAgentState: SessionViewState;
   private readonly unprojectedQueueReceipts = new Map<string, PromptSubmitResult>();
+  private readonly acceptedSteerContents = new Map<string, readonly MessageContent[]>();
   private publishedForest: AgentForest | undefined;
   private readonly forestQuery = new SessionAgentForestQuery();
   private transcriptGrades: TranscriptGradeSpec = DEFAULT_TRANSCRIPT_GRADES;
@@ -1390,6 +1392,7 @@ export class SessionController {
     this.pauseDurableSteerReads();
     this.durableSteerReads.clear();
     this.durablePromptReads.clear();
+    this.acceptedSteerContents.clear();
     this.cancelAllFirstScreenSeeds();
     this.resolveResyncIdleWaiters();
     for (const controller of this.snapshotControllers) controller.abort();
@@ -5778,7 +5781,10 @@ export class SessionController {
     });
     this.clearPendingSteer(agentId, promptId);
     forgetUnconfirmedSubmission(this.sessionId, promptId, agentId);
-    if (agentId === MAIN_AGENT_ID) this.unprojectedQueueReceipts.delete(promptId);
+    if (agentId === MAIN_AGENT_ID) {
+      this.unprojectedQueueReceipts.delete(promptId);
+      this.acceptedSteerContents.delete(promptId);
+    }
     if (!result.aborted) {
       await this.resync();
       return false;
@@ -5813,7 +5819,15 @@ export class SessionController {
         if (!await this.loadContentSegment(MAIN_AGENT_ID, ref)) throw new Error('Could not read the complete queued prompt');
       }
       const prompt = this.timelines.get(MAIN_AGENT_ID)?.store?.getPrompt(promptId);
-      if (prompt?.status !== 'queued' && prompt?.status !== 'blocked') return undefined;
+      if (prompt === undefined) {
+        const unprojected = this.unprojectedQueueReceipts.get(promptId)?.content;
+        if (unprojected !== undefined) return unprojected;
+        if (this.findPendingSteer(MAIN_AGENT_ID, promptId)?.phase === 'waiting') {
+          return this.acceptedSteerContents.get(promptId);
+        }
+        return undefined;
+      }
+      if (prompt.status !== 'queued' && prompt.status !== 'blocked') return undefined;
       const parsed = messageContentSchema.array().safeParse(prompt.content);
       if (!parsed.success) throw new Error('Could not read the original queued prompt attachments');
       return parsed.data;
@@ -6027,6 +6041,122 @@ export class SessionController {
     return { outcome: delivery.steered ? 'steered' : delivery.delivery_state ?? 'not_pending', reason: delivery.delivery_reason };
   }
 
+  /**
+   * Guarded explicit Send now acceleration over the batch `:steer` endpoint:
+   * promotes ordinary queued prompts and triggers engine-side foreground
+   * release or exact-turn cancellation for still-pending accepted steers
+   * without short-circuiting already-waiting steers.
+   */
+  async accelerateSteer(input: {
+    readonly promptIds: readonly string[];
+    readonly agentId?: string;
+    readonly expectedTurnId?: number;
+  }): Promise<{
+    readonly outcome: 'accepted' | 'steered' | 'started' | 'queued' | 'not_pending' | 'unconfirmed' | 'failed' | 'cancelled';
+    readonly reason?: PromptItem['delivery_reason'];
+  }> {
+    assertSessionWritable(this.shell);
+    const agentId = input.agentId ?? MAIN_AGENT_ID;
+    const ids = [...new Set(input.promptIds)];
+    if (ids.length === 0) return { outcome: 'not_pending', reason: 'prompt_no_longer_pending' };
+    const newlySending: string[] = [];
+    if (agentId === MAIN_AGENT_ID) {
+      const view = this.viewOf(MAIN_AGENT_ID);
+      const previews = queuedPromptPreviews(view);
+      for (const promptId of ids) {
+        if (this.findPendingSteer(MAIN_AGENT_ID, promptId) !== undefined) continue;
+        const queued = view.blocks.find((block) =>
+          block.kind === 'user' && block.promptId === promptId && block.promptStatus === 'queued');
+        const preview = queued?.kind === 'user' ? undefined : previews.find((item) => item.promptId === promptId);
+        if (queued?.kind === 'user') {
+          newlySending.push(promptId);
+          this.setPendingSteer(MAIN_AGENT_ID, {
+            promptId,
+            userMessageId: queued.userMessageId,
+            text: queued.text,
+            presentation: queued.presentation,
+            media: queued.media,
+            createdAt: queued.createdAt,
+            phase: 'sending',
+          });
+        } else if (preview !== undefined && preview.originKind !== 'cron_job') {
+          newlySending.push(promptId);
+          this.setPendingSteer(MAIN_AGENT_ID, {
+            promptId,
+            userMessageId: preview.userMessageId,
+            text: preview.text,
+            presentation: preview.presentation,
+            media: preview.media,
+            createdAt: new Date().toISOString(),
+            phase: 'sending',
+          });
+        }
+      }
+    }
+    let delivery: PromptSteerResult;
+    try {
+      delivery = this.client.steerPrompts !== undefined
+        ? await this.client.steerPrompts(this.sessionId, {
+            prompt_ids: ids,
+            agent_id: agentId === MAIN_AGENT_ID ? undefined : agentId,
+            accelerate: true,
+            expected_turn_id: input.expectedTurnId,
+          })
+        : await this.client.steerPrompt(this.sessionId, ids[0]!, agentId === MAIN_AGENT_ID ? undefined : agentId);
+    } catch (error) {
+      if (isUnconfirmedTransportError(error)) {
+        for (const promptId of newlySending) {
+          const retained = this.findPendingSteer(agentId, promptId);
+          if (retained !== undefined && retained.phase === 'sending') {
+            this.setPendingSteer(agentId, { ...retained, phase: 'unconfirmed' });
+          }
+        }
+        return { outcome: 'unconfirmed' };
+      }
+      for (const promptId of newlySending) this.clearPendingSteer(agentId, promptId);
+      if (error instanceof ApiError && error.code === API_CODES.PROMPT_NOT_FOUND) {
+        await this.resync();
+        return { outcome: 'not_pending', reason: 'prompt_no_longer_pending' };
+      }
+      await this.refreshPrompts();
+      throw error;
+    }
+    for (const promptId of ids) this.unprojectedQueueReceipts.delete(promptId);
+    if (delivery.steered || delivery.delivery_state === 'accepted') {
+      for (const promptId of newlySending) {
+        const retained = this.findPendingSteer(agentId, promptId);
+        if (retained !== undefined) this.setPendingSteer(agentId, { ...retained, phase: 'waiting' });
+      }
+    } else {
+      for (const promptId of newlySending) this.clearPendingSteer(agentId, promptId);
+    }
+    if (delivery.delivery_state === 'accepted') {
+      if (agentId === MAIN_AGENT_ID) {
+        const store = this.timelines.get(MAIN_AGENT_ID)?.store;
+        if (store !== undefined) {
+          const ops: TranscriptOperation[] = [];
+          for (const promptId of ids) {
+            const stored = store.getPrompt(promptId);
+            if (stored?.status === 'queued' && !stored.steerAccepted) {
+              ops.push({ op: 'prompt.upsert', prompt: { ...stored, steerAccepted: true } });
+            }
+          }
+          if (ops.length > 0) {
+            store.apply(ops);
+            this.publishProjectedAgent(MAIN_AGENT_ID, store);
+          }
+        }
+      }
+      return { outcome: 'accepted' };
+    }
+    await this.refreshPrompts();
+    if (!delivery.steered && delivery.delivery_state !== 'queued') await this.resync();
+    return {
+      outcome: delivery.steered ? 'steered' : delivery.delivery_state ?? 'not_pending',
+      reason: delivery.delivery_reason,
+    };
+  }
+
   /** "Send now" echoes still between the keypress and their delivered frame, per agent. */
   getPendingSteers(agentId: string = MAIN_AGENT_ID): readonly PendingSteer[] {
     return this.timelines.get(agentId)?.steers ?? [];
@@ -6065,6 +6195,7 @@ export class SessionController {
     readonly planMode?: boolean;
     readonly planGate?: PromptPlanGate;
     readonly skills?: readonly import('@kiki/protocol').PromptSkillActivation[];
+    readonly preemptForeground?: boolean;
     readonly onPreservation?: (persisted: boolean) => void;
     readonly onAcknowledged?: () => void;
   }): Promise<{ readonly promptId: string; readonly outcome: 'accepted' | 'steered' | 'started' | 'queued' | 'not_pending' | 'restoring' | 'held' | 'failed' | 'cancelled'; readonly reason?: PromptItem['delivery_reason'] }> {
@@ -6089,6 +6220,7 @@ export class SessionController {
       result = await this.client.submitPrompt(this.sessionId, {
         admission: durable ? 'durable' : undefined,
         delivery_mode: 'steer',
+        preempt_foreground: input.preemptForeground,
         after_model_switch: input.afterModelSwitch,
         content,
         prompt_id: promptId,
@@ -6144,7 +6276,12 @@ export class SessionController {
       return { promptId: result.prompt_id, outcome: admission };
     }
     if (admission === 'restoring' || admission === 'waiting_switch' || admission === 'held') {
-      if (admission !== 'held') this.observeDurableSteer(agentId, promptId);
+      if (admission !== 'held') {
+        if (agentId === MAIN_AGENT_ID) {
+          this.acceptedSteerContents.set(result.prompt_id, result.content);
+        }
+        this.observeDurableSteer(agentId, promptId);
+      }
       return { promptId: result.prompt_id, outcome: admission === 'waiting_switch' ? 'restoring' : admission };
     }
     if (durable || result.delivery_state !== undefined) {
@@ -6154,6 +6291,9 @@ export class SessionController {
       const outcome = result.delivery_state ?? (result.status === 'queued' ? 'queued' : 'started');
       const retained = this.findPendingSteer(agentId, promptId);
       if (outcome === 'accepted' || outcome === 'steered') {
+        if (agentId === MAIN_AGENT_ID) {
+          this.acceptedSteerContents.set(result.prompt_id, result.content);
+        }
         if (retained !== undefined) {
           this.setPendingSteer(agentId, {
             ...retained,
@@ -6259,6 +6399,7 @@ export class SessionController {
   }
 
   private clearPendingSteer(agentId: string, promptId: string): void {
+    if (agentId === MAIN_AGENT_ID) this.acceptedSteerContents.delete(promptId);
     const timeline = this.timelines.get(agentId);
     if (timeline === undefined || !timeline.steers.some((steer) => steer.promptId === promptId)) return;
     timeline.steers = timeline.steers.filter((steer) => steer.promptId !== promptId);
@@ -6348,6 +6489,12 @@ export class SessionController {
       return true;
     });
     if (live.length === current.length) return;
+    if (agentId === MAIN_AGENT_ID) {
+      const liveIds = new Set(live.map((steer) => steer.promptId));
+      for (const id of this.acceptedSteerContents.keys()) {
+        if (!liveIds.has(id)) this.acceptedSteerContents.delete(id);
+      }
+    }
     timeline.steers = live;
   }
 

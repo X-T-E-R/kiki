@@ -39,7 +39,7 @@ export function buildDaemonSettingsItems(host: DaemonSettingsHost): SettingsDial
     {
       id: 'busy_submit',
       label: 'Busy Enter behavior',
-      description: 'Send now steers the running turn; Queue waits for the next turn',
+      description: 'Send now delivers after current tool/step; Queue waits for the next turn',
       getValue: () =>
         (host.getAppState().busySubmit ?? 'send_now') === 'send_now' ? 'Send now' : 'Queue',
       getValueTone: () => 'primary',

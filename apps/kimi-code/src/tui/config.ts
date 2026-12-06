@@ -82,7 +82,7 @@ export const TuiConfigFileSchema = z.object({
 
 export const TuiConfigSchema = z.object({
   theme: TuiThemeSchema,
-  /** Busy Enter behavior in the TUI ('send_now' steers immediately; 'queue' queues for next turn). */
+  /** Busy Enter behavior in the TUI ('send_now' delivers at next tool/step boundary; 'queue' waits for next turn). */
   busySubmit: BusySubmitModeSchema.optional(),
   /** SGR mouse click & wheel reporting; optional only so older hand-built test fixtures typecheck. */
   mouse: z.boolean().optional(),
@@ -341,7 +341,7 @@ export function renderTuiConfig(config: TuiConfig): string {
 # Agent/runtime settings stay in ~/.kiki/config.toml.
 
 theme = "${escapeTomlBasicString(config.theme)}" # "auto" | "dark" | "light" | custom theme name
-busy_submit = "${busySubmit}" # "send_now" | "queue" — plain Enter behavior while a turn runs
+busy_submit = "${busySubmit}" # "send_now" | "queue" — plain Enter while busy: next tool/step boundary vs next turn
 ${mouseLine}
 screen_mode = "${screenMode}" # "main" | "alt" — native scrollback vs fullscreen alternate screen
 show_thinking = ${String(config.showThinking !== false)} # true | false — render thinking traces

@@ -306,7 +306,7 @@ describe('DaemonTranscriptRenderer', () => {
     expect(recovered).toContain('Cancelled durable request');
     expect(recovered).toContain('Prompt aborted before delivery');
     expect(recovered).toContain('Held durable request');
-    expect(recovered).toContain('Prompt held · check the saved prompt before retrying');
+    expect(recovered).toContain('On hold · review saved prompt');
 
     const canonical: Block = {
       kind: 'user',
@@ -342,11 +342,11 @@ describe('DaemonTranscriptRenderer', () => {
     renderer.sync([{ ...user, steerStatus: 'preparing' }]);
     expect(strip(container.render(80).join('\n'))).toContain('Preparing delivery…');
     renderer.sync([{ ...user, steerStatus: 'unconfirmed' }]);
-    expect(strip(container.render(80).join('\n'))).toContain('Delivery unconfirmed · check the queue before retrying');
+    expect(strip(container.render(80).join('\n'))).toContain('Delivery unknown · check before retry');
     renderer.sync([{ ...user, steerStatus: 'held' }]);
-    expect(strip(container.render(80).join('\n'))).toContain('Prompt held · check the saved prompt before retrying');
+    expect(strip(container.render(80).join('\n'))).toContain('On hold · review saved prompt');
     renderer.sync([user]);
-    expect(strip(container.render(80).join('\n'))).not.toMatch(/Sending|Waiting|Preparing|unconfirmed|held|Delivered/);
+    expect(strip(container.render(80).join('\n'))).not.toMatch(/Sending|Waiting|Preparing|unknown|hold|Delivered/i);
   });
 
   it('renders structured media on user and assistant blocks', () => {

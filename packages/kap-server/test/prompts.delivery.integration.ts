@@ -258,7 +258,8 @@ describe('server-v2 /api prompts', () => {
     let lost = false;
     const client = createHttpKlient({ endpoint: fixture.base, token, fetch: async (input, init) => {
       const response = await fetch(input, init);
-      if (String(input).includes(`${promptId}:steer`) && !lost) {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes(`${promptId}:steer`) && !lost) {
         expect(await response.json()).toMatchObject({ code: 0, data: { delivery_state: 'accepted' } });
         lost = true;
         throw new TypeError('Connection lost after acceptance');
@@ -2216,4 +2217,204 @@ describe('server-v2 /api prompts', () => {
       acquireSpy.mockRestore();
     }
   }, 30_000);
+
+  it('keeps foreground Bash attached on passive preempt_foreground:false, releases it on accelerate:true, and cancels exact expected_turn_id only when non-backgroundable', async () => {
+    const sseToolCall = (id: string, callId: string, name: string, args: Record<string, unknown>): string => [
+      `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: callId, type: 'function', function: { name, arguments: JSON.stringify(args) } }] }, finish_reason: null }] })}`,
+      `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })}`,
+      'data: [DONE]',
+      '',
+    ].join('\n\n');
+    const sseText = (id: string, text: string): string => [
+      `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', choices: [{ index: 0, delta: { role: 'assistant', content: text }, finish_reason: null }] })}`,
+      `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}`,
+      'data: [DONE]',
+      '',
+    ].join('\n\n');
+
+    let step = 0;
+    const step2Body = promiseGate<string>();
+    const streamEntered = promiseGate<void>();
+    const streamAborted = promiseGate<void>();
+    const recoveredTurnBody = promiseGate<string>();
+    const staleGuardEntered = promiseGate<void>();
+    const releaseStaleGuard = promiseGate<void>();
+    let staleGuardAborted = false;
+
+    const provider = createHttpServer((request, response) => {
+      const chunks: Buffer[] = [];
+      request.on('data', chunk => chunks.push(chunk as Buffer));
+      request.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        step += 1;
+        response.writeHead(200, { 'content-type': 'text/event-stream' });
+
+        if (step === 1) {
+          response.end(sseToolCall('p-1', 'call_passive_bash', 'Bash', {
+            command: 'node -e "setTimeout(() => {}, 30000)"',
+            timeout: 60,
+          }));
+          return;
+        }
+        if (step === 2) {
+          step2Body.resolve(raw);
+          response.write(`data: ${JSON.stringify({ id: 'p-2', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { role: 'assistant', content: 'streaming...' }, finish_reason: null }] })}\n\n`);
+          streamEntered.resolve();
+          response.on('close', () => {
+            if (!response.writableEnded) {
+              streamAborted.resolve();
+              response.end();
+            }
+          });
+          return;
+        }
+        if (step === 3) {
+          recoveredTurnBody.resolve(raw);
+          response.end(sseText('p-3', 'delivered once in order'));
+          return;
+        }
+        staleGuardEntered.resolve();
+        response.on('close', () => {
+          if (!response.writableEnded) {
+            staleGuardAborted = true;
+            response.end();
+          }
+        });
+        void releaseStaleGuard.promise.then(() => {
+          if (!response.writableEnded) {
+            response.end(sseText('p-4', 'completed without stale cancel'));
+          }
+        });
+      });
+    });
+
+    await new Promise<void>(resolve => provider.listen(0, '127.0.0.1', () => resolve()));
+    const address = provider.address();
+    if (address === null || typeof address === 'string') throw new Error('provider failed to bind');
+    await fixture.server!.core.accessor.get(IModelCatalogMutationService).updateProvider('stub', {
+      base_url: `http://127.0.0.1:${address.port}/v1`,
+    });
+    await fixture.server!.core.accessor.get(IModelCatalogMutationService).updateModel('stub', {
+      max_context_size: 100000,
+    });
+
+    const id = await createSession(fixture.home!);
+    await createMainAgent(id);
+    const session = getLiveSessionById(fixture.server!.core.accessor, id)!;
+    const main = session.accessor.get(IAgentLifecycleService).get('main')!;
+    await main.accessor.get(IAgentProfileService).bind({ model: 'stub' });
+    main.accessor.get(IAgentPermissionModeService).setMode('yolo');
+    const mainTasks = main.accessor.get(IAgentTaskService);
+
+    const client = new KikiClient({
+      baseUrl: fixture.base,
+      token: bearerToken(fixture.server!),
+    });
+    let controller: SessionController | undefined;
+    try {
+      controller = new SessionController(client.sessions, client.klient.session(id).view, id);
+      controller.setEphemeralHint(false);
+      await controller.open();
+
+      await call('POST', `/api/sessions/${id}/prompts`, {
+        prompt_id: 'passive-init',
+        content: [{ type: 'text', text: 'start long bash' }],
+      });
+      await vi.waitFor(() => {
+        expect(mainTasks.list(false).some(task => task.kind === 'process' && task.status === 'running' && task.detached === false)).toBe(true);
+      }, { timeout: 10_000 });
+      const bashTask = mainTasks.list(false).find(task => task.kind === 'process' && task.detached === false)!;
+      const turn1Id = main.accessor.get(IAgentLoopService).status().activeTurnId!;
+
+      const passiveResult = await controller.sendPromptNow({
+        promptId: 'passive-steer-1',
+        text: 'PASSIVE_AFTER_TOOL',
+        preemptForeground: false,
+      });
+      expect(['accepted', 'restoring']).toContain(passiveResult.outcome);
+      await vi.waitFor(() => {
+        expect(main.accessor.get(IAgentPromptService).list().pending.map(p => p.id)).toContain('passive-steer-1');
+      }, { timeout: 10_000 });
+      await new Promise(resolve => setTimeout(resolve, 150));
+      expect(mainTasks.getTask(bashTask.taskId)).toMatchObject({ status: 'running', detached: false });
+
+      const detachedWait = mainTasks.waitForForegroundRelease(bashTask.taskId);
+      const accelBash = await controller.accelerateSteer({
+        promptIds: ['passive-steer-1'],
+        agentId: 'main',
+        expectedTurnId: turn1Id,
+      });
+      expect(accelBash.outcome).toBe('accepted');
+      expect(await detachedWait).toBe('detached');
+      expect(mainTasks.getTask(bashTask.taskId)).toMatchObject({ status: 'running', detached: true });
+      const rawStep2 = await step2Body.promise;
+      expect(rawStep2).toContain('PASSIVE_AFTER_TOOL');
+
+      await streamEntered.promise;
+      const streamingTurnId = main.accessor.get(IAgentLoopService).status().activeTurnId!;
+      const firstCorrection = await controller.sendPromptNow({
+        promptId: 'stream-corr-1',
+        text: 'ACCEL_FIRST',
+        preemptForeground: false,
+      });
+      expect(['accepted', 'restoring']).toContain(firstCorrection.outcome);
+      await vi.waitFor(() => {
+        expect(main.accessor.get(IAgentPromptService).list().pending.map(p => p.id)).toContain('stream-corr-1');
+      }, { timeout: 10_000 });
+      const secondCorrection = await call('POST', `/api/sessions/${id}/prompts`, {
+        prompt_id: 'stream-corr-2',
+        content: [{ type: 'text', text: 'ACCEL_SECOND' }],
+      });
+      expect(secondCorrection.body).toMatchObject({ code: 0, data: { status: 'queued' } });
+
+      const accelStream = await controller.accelerateSteer({
+        promptIds: ['stream-corr-1', 'stream-corr-2'],
+        agentId: 'main',
+        expectedTurnId: streamingTurnId,
+      });
+      expect(accelStream.outcome).toBe('accepted');
+      await streamAborted.promise;
+
+      const rawStep3 = await recoveredTurnBody.promise;
+      const firstIdx = rawStep3.indexOf('ACCEL_FIRST');
+      const secondIdx = rawStep3.indexOf('ACCEL_SECOND');
+      expect(firstIdx).toBeGreaterThan(-1);
+      expect(secondIdx).toBeGreaterThan(firstIdx);
+      expect(rawStep3.split('ACCEL_FIRST').length - 1).toBe(1);
+      expect(rawStep3.split('ACCEL_SECOND').length - 1).toBe(1);
+
+      await vi.waitFor(() => {
+        expect(main.accessor.get(IAgentLoopService).status().activeTurnId).toBeUndefined();
+      }, { timeout: 10_000 });
+
+      await call('POST', `/api/sessions/${id}/prompts`, {
+        prompt_id: 'stale-guard-init',
+        content: [{ type: 'text', text: 'fresh turn' }],
+      });
+      await staleGuardEntered.promise;
+      const freshTurnId = main.accessor.get(IAgentLoopService).status().activeTurnId!;
+      await controller.accelerateSteer({
+        promptIds: ['stream-corr-1'],
+        agentId: 'main',
+        expectedTurnId: freshTurnId,
+      });
+      await controller.accelerateSteer({
+        promptIds: ['stream-corr-1'],
+        agentId: 'main',
+        expectedTurnId: streamingTurnId,
+      });
+      await new Promise(resolve => setTimeout(resolve, 100));
+      expect(staleGuardAborted).toBe(false);
+      releaseStaleGuard.resolve();
+      await vi.waitFor(() => {
+        expect(main.accessor.get(IAgentLoopService).status().activeTurnId).toBeUndefined();
+      }, { timeout: 10_000 });
+
+      for (const task of mainTasks.list(true)) await mainTasks.stop(task.taskId, 'cleanup');
+    } finally {
+      controller?.close();
+      await client.klient.close();
+      await new Promise<void>(resolve => provider.close(() => resolve()));
+    }
+  }, 60_000);
 });

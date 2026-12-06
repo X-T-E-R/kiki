@@ -1617,8 +1617,8 @@ function formatUserPromptStatus(block: UserBlock, expanded = false): string | un
   if (block.steerStatus === 'sending') return currentTheme.dim('Sending…');
   if (block.steerStatus === 'preparing') return currentTheme.dim('Preparing delivery…');
   if (block.steerStatus === 'waiting') return currentTheme.dim('Waiting for delivery');
-  if (block.steerStatus === 'unconfirmed') return currentTheme.fg('warning', 'Delivery unconfirmed · check the queue before retrying');
-  if (block.steerStatus === 'held') return currentTheme.fg('warning', 'Prompt held · check the saved prompt before retrying');
+  if (block.steerStatus === 'unconfirmed') return currentTheme.fg('warning', 'Delivery unknown · check before retry');
+  if (block.steerStatus === 'held') return currentTheme.fg('warning', 'On hold · review saved prompt');
   if (block.branchFold !== undefined) {
     const label = block.branchFold.done !== false ? 'Merged from branch' : 'Folded from branch';
     const branchLabel = sanitizeShellOutput(block.branchFold.branchTitle ?? block.branchFold.branchId);

@@ -85,6 +85,7 @@ export const inlineImagePromptContentSchema = /* @__PURE__ */ z.object({
 export const promptSubmissionSchema = /* @__PURE__ */ z.object({
   admission: z.literal('durable').optional(),
   delivery_mode: z.literal('steer').optional(),
+  preempt_foreground: z.boolean().optional(),
   content: z.array(z.union([messageContentSchema, inlineImagePromptContentSchema])).min(1),
   metadata: z.record(z.string(), z.unknown()).optional(),
   agent_id: z.string().min(1).optional(),
@@ -272,6 +273,9 @@ export type PromptMoveResult = z.infer<typeof promptMoveResultSchema>;
 
 export const promptSteerRequestSchema = /* @__PURE__ */ z.object({
   prompt_ids: z.array(z.string().min(1)).min(1),
+  agent_id: z.string().min(1).optional(),
+  accelerate: z.boolean().optional(),
+  expected_turn_id: z.number().int().nonnegative().optional(),
 });
 export type PromptSteerRequest = z.infer<typeof promptSteerRequestSchema>;
 

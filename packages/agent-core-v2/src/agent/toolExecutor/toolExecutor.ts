@@ -55,6 +55,9 @@ export interface IAgentToolExecutorService {
 
   execute(calls: ToolCall[], options: ToolExecutorExecuteOptions): AsyncIterable<ToolExecutionResult>;
 
+  /** Returns true when the given turn currently has active foreground work that steerSignal can cleanly release or detach. */
+  hasPreemptibleForegroundWork?(turnId: number): boolean;
+
   registerBeforeResolveTool(handler: (context: BeforeResolveToolContext) => Promise<string | undefined>): IDisposable;
 
   readonly onBeforeExecuteTool: Event<BeforeToolExecuteEvent>;

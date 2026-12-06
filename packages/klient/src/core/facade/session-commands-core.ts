@@ -3,7 +3,7 @@ import type {
   CreateSessionBranchResponse, DiscardSessionBranchRequest, DiscardSessionBranchResponse,
   EditMessageRequest, FoldSessionBranchRequest, FoldSessionBranchResponse, ForkSessionRequest,
   PromptAbortResponse, PromptMoveRequest, PromptMoveResult, PromptReplaceRequest, PromptReplaceResult, PromoteAgentRequest,
-  PromptSteerResult, PromptTimingRequest, PromptTimingResult, PromptHoldRequest, PromptHoldResult, TurnAbortResponse,
+  PromptSteerRequest, PromptSteerResult, PromptTimingRequest, PromptTimingResult, PromptHoldRequest, PromptHoldResult, TurnAbortResponse,
   PromptSubmission, PromptSubmitResult, QuestionDismissResult, QuestionResolveRequest,
   QuestionResolveResult, RegenerateMessageRequest, Session, SetSessionBranchToolsLockRequest,
   SetSessionBranchToolsLockResponse, StartBtwSessionResponse,
@@ -31,6 +31,7 @@ export interface SessionCommandsFacade {
   timing(promptId: string, body: PromptTimingRequest): Promise<PromptTimingResult>;
   hold(promptId: string, body: PromptHoldRequest): Promise<PromptHoldResult>;
   steer(promptId: string, agentId?: string): Promise<PromptSteerResult>;
+  steerPrompts(body: PromptSteerRequest): Promise<PromptSteerResult>;
   approve(approvalId: string, body: ApprovalResolveRequest): Promise<ApprovalResolveResult>;
   answer(questionId: string, body: QuestionResolveRequest): Promise<QuestionResolveResult>;
   dismiss(questionId: string): Promise<QuestionDismissResult>;
@@ -78,6 +79,7 @@ export function createSessionCommandsFacadeCore(
     timing: (target, body) => invoke('timing', { target, body }),
     hold: (target, body) => invoke('hold', { target, body }),
     steer: (target, agentId) => invoke('steer', agentScoped(target, agentId)),
+    steerPrompts: (body) => invoke('steerPrompts', { body }),
     approve: (target, body) => invoke('approve', { target, body }),
     answer: (target, body) => invoke('answer', { target, body }),
     dismiss: (target) => invoke('dismiss', { target }),
