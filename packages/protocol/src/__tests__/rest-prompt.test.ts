@@ -9,6 +9,7 @@ import {
 } from '../rest/message';
 import {
   promptAbortResponseSchema,
+  promptItemSchema,
   promptListResponseSchema,
   promptMoveRequestSchema,
   promptMoveResultSchema,
@@ -271,5 +272,48 @@ describe('skill activation & message REST schemas', () => {
       editMessageRequestSchema.safeParse({ content: [{ type: 'thinking', thinking: 'hidden' }], expected_cursor }).success,
     ).toBe(false);
     expect(regenerateMessageRequestSchema.safeParse({}).success).toBe(false);
+  });
+
+  it('preserves optional admission_error details and cause while staying backwards-compatible', () => {
+    const base = {
+      prompt_id: 'prompt_adm_1',
+      user_message_id: 'msg_adm_1',
+      status: 'queued' as const,
+      content: [{ type: 'text' as const, text: 'hello' }],
+      created_at: '2026-06-04T10:30:00.000Z',
+    };
+    const legacy = promptItemSchema.parse({
+      ...base,
+      admission: 'failed',
+      admission_error: { code: 50001, message: 'legacy failure' },
+    });
+    expect(legacy.admission_error).toEqual({ code: 50001, message: 'legacy failure' });
+
+    const rich = promptItemSchema.parse({
+      ...base,
+      admission: 'held',
+      admission_error: {
+        code: 50001,
+        message: 'Upstream gateway failed',
+        details: {
+          statusCode: 502,
+          upstreamErrorCode: 'bad_gateway',
+          requestId: 'req-42',
+          upstreamDetails: { code: 'bad_gateway', message: 'Upstream gateway timed out' },
+        },
+        cause: 'socket hang up (code=ECONNRESET)',
+      },
+    });
+    expect(rich.admission_error).toEqual({
+      code: 50001,
+      message: 'Upstream gateway failed',
+      details: {
+        statusCode: 502,
+        upstreamErrorCode: 'bad_gateway',
+        requestId: 'req-42',
+        upstreamDetails: { code: 'bad_gateway', message: 'Upstream gateway timed out' },
+      },
+      cause: 'socket hang up (code=ECONNRESET)',
+    });
   });
 });

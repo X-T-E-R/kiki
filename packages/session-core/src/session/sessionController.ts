@@ -100,6 +100,19 @@ function stampIngressAgent(item: DurableIngressItem, agentId: string): DurableIn
   return { ...item, agent_id: agentId };
 }
 
+function sameAdmissionErrorDetails(
+  left: Record<string, unknown> | undefined,
+  right: Record<string, unknown> | undefined,
+): boolean {
+  if (left === right) return true;
+  if (left === undefined || right === undefined) return false;
+  try {
+    return JSON.stringify(left) === JSON.stringify(right);
+  } catch {
+    return false;
+  }
+}
+
 export type Listener = () => void;
 
 export const CONTENT_INLINE_TEXT_CHARS = 512 * 1024;
@@ -2618,6 +2631,8 @@ export class SessionController {
         item.admission_content_truncated === next.admission_content_truncated &&
         item.admission_error?.code === next.admission_error?.code &&
         item.admission_error?.message === next.admission_error?.message &&
+        item.admission_error?.cause === next.admission_error?.cause &&
+        sameAdmissionErrorDetails(item.admission_error?.details, next.admission_error?.details) &&
         item.admission_duplicate_of === next.admission_duplicate_of &&
         item.restore_progress?.phase === next.restore_progress?.phase &&
         item.restore_progress?.elapsed_ms === next.restore_progress?.elapsed_ms &&

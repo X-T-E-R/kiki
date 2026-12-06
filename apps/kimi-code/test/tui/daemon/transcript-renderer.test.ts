@@ -326,6 +326,70 @@ describe('DaemonTranscriptRenderer', () => {
     expect(withCanonical).toContain('Held durable request');
   });
 
+  it('renders formatted admission_error details and cause on both failed and held durable receipts', () => {
+    const container = new Container();
+    const renderer = new DaemonTranscriptRenderer(container);
+    const ingress: PromptItem[] = [
+      {
+        prompt_id: 'failed-diag',
+        user_message_id: 'failed-diag-user',
+        status: 'queued',
+        content: [{ type: 'text', text: 'Failed with diagnostics' }],
+        created_at: '2026-01-01T00:00:00.000Z',
+        admission: 'failed',
+        admission_error: {
+          code: 50001,
+          message: 'Upstream gateway failed',
+          details: {
+            statusCode: 502,
+            upstreamErrorCode: 'bad_gateway',
+            requestId: 'req-fail-1',
+            upstreamDetails: { code: 'bad_gateway', message: 'Upstream gateway timed out' },
+          },
+          cause: 'socket hang up (code=ECONNRESET)',
+        },
+      },
+      {
+        prompt_id: 'held-diag',
+        user_message_id: 'held-diag-user',
+        status: 'queued',
+        content: [{ type: 'text', text: 'Held with diagnostics' }],
+        created_at: '2026-01-01T00:00:01.000Z',
+        admission: 'held',
+        admission_error: {
+          code: 40928,
+          message: 'Delivery uncertain during switch',
+          details: {
+            statusCode: 503,
+            requestId: 'req-held-9',
+          },
+          cause: 'HTTP/2 stream reset (code=ERR_HTTP2_STREAM_ERROR)',
+        },
+      },
+      {
+        prompt_id: 'held-plain',
+        user_message_id: 'held-plain-user',
+        status: 'queued',
+        content: [{ type: 'text', text: 'Held without error' }],
+        created_at: '2026-01-01T00:00:02.000Z',
+        admission: 'held',
+      },
+    ];
+
+    renderer.sync([], ingress);
+    const rendered = strip(container.render(240).join('\n'));
+    expect(rendered).toContain('Prompt failed before delivery');
+    expect(rendered).toContain('[50001] bad_gateway: Upstream gateway timed out (Upstream gateway failed)');
+    expect(rendered).toContain('socket hang up (code=ECONNRESET)');
+    expect(rendered).toContain('status=502');
+    expect(rendered).toContain('requestId=req-fail-1');
+
+    expect(rendered).toContain(
+      'On hold · [40928] Delivery uncertain during switch — HTTP/2 stream reset (code=ERR_HTTP2_STREAM_ERROR) (status=503, requestId=req-held-9) · review saved prompt',
+    );
+    expect(rendered).toContain('On hold · review saved prompt');
+  });
+
   it('updates steer delivery labels without leaving a success label', () => {
     const container = new Container();
     const renderer = new DaemonTranscriptRenderer(container);

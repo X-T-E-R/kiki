@@ -53,6 +53,8 @@ export interface UserBlock {
   readonly optimisticRetryable?: boolean;
   /** Local delivery status. A delivered message renders without a steer status. */
   readonly steerStatus?: 'sending' | 'preparing' | 'waiting' | 'unconfirmed' | 'held';
+  /** Formatted admission error attached to a held durable prompt receipt. */
+  readonly admissionError?: string;
   readonly promptStatus?: PromptStatus;
   /**
    * Terminal outcome of the prompt behind this message when it did not

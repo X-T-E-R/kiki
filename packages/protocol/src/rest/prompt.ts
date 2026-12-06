@@ -174,11 +174,19 @@ export const promptTurnResultSchema = /* @__PURE__ */ z.object({
 });
 export type PromptTurnResult = z.infer<typeof promptTurnResultSchema>;
 
+export const promptAdmissionErrorSchema = /* @__PURE__ */ z.object({
+  code: z.number().int(),
+  message: z.string(),
+  details: z.record(z.string(), z.unknown()).optional(),
+  cause: z.string().optional(),
+});
+export type PromptAdmissionError = z.infer<typeof promptAdmissionErrorSchema>;
+
 export const promptItemSchema = /* @__PURE__ */ z.object({
   admission: promptAdmissionStateSchema.optional(),
   delivery_state: promptDeliveryStateSchema.optional(),
   delivery_reason: promptDeliveryReasonSchema.optional(),
-  admission_error: z.object({ code: z.number().int(), message: z.string() }).optional(),
+  admission_error: promptAdmissionErrorSchema.optional(),
   admission_content_truncated: z.boolean().optional(),
   admission_duplicate_of: z.string().optional(),
   restore_progress: z.object({ phase: z.string(), started_at: isoDateTimeSchema, elapsed_ms: z.number().int().nonnegative(), queue_position: z.number().int().positive().optional() }).optional(),

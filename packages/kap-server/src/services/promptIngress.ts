@@ -21,6 +21,155 @@ const PAGE_SIZE = 64;
 const INDEX_KEY = 'index.json';
 const STATE_META_CACHE_MAX_ENTRIES = 256;
 const DEFAULT_SUBMIT_SETTLE_TIMEOUT_MS = 5_000;
+const ADMISSION_ERROR_TEXT_MAX_CHARS = 300;
+const ADMISSION_ERROR_CAUSE_MAX_CHARS = 500;
+const ADMISSION_ERROR_CAUSE_MAX_DEPTH = 4;
+const ADMISSION_DETAIL_NUMBER_KEYS = [
+  'statusCode', 'upstreamStatus', 'status', 'retryAfterMs', 'retry_attempts', 'retry_max_attempts', 'limit', 'current',
+] as const;
+const ADMISSION_DETAIL_BOOLEAN_KEYS = ['upstream_retryable', 'retryable'] as const;
+const ADMISSION_DETAIL_STRING_KEYS = [
+  'upstreamErrorCode', 'upstreamErrorType', 'networkErrorCode', 'errorSource', 'requestId', 'traceId',
+  'finishReason', 'rawFinishReason', 'request_delivery', 'request_output', 'error_kind', 'phase', 'reason', 'operationId',
+] as const;
+
+function asPlainRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function clipSingleLine(text: string, maxChars: number): string {
+  const normalized = text.replaceAll(/\s+/g, ' ').trim();
+  if (normalized.length <= maxChars) return normalized;
+  return maxChars <= 3 ? normalized.slice(0, maxChars) : `${normalized.slice(0, maxChars - 3)}...`;
+}
+
+function readSafeCodeScalar(value: unknown): string | undefined {
+  if (typeof value === 'string') {
+    const clipped = clipSingleLine(value, 120);
+    return clipped.length > 0 ? clipped : undefined;
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return undefined;
+}
+
+function projectSafeUpstreamDetails(value: unknown): Record<string, unknown> | undefined {
+  const record = asPlainRecord(value);
+  if (record === undefined) return undefined;
+  const projected: Record<string, unknown> = {};
+  const code = readSafeCodeScalar(record['code']);
+  if (code !== undefined) projected['code'] = code;
+  if (typeof record['type'] === 'string') {
+    const type = clipSingleLine(record['type'], 120);
+    if (type.length > 0) projected['type'] = type;
+  }
+  if (typeof record['status'] === 'string') {
+    const status = clipSingleLine(record['status'], 120);
+    if (status.length > 0) projected['status'] = status;
+  }
+  if (typeof record['message'] === 'string') {
+    const message = clipSingleLine(record['message'], ADMISSION_ERROR_TEXT_MAX_CHARS);
+    if (message.length > 0) projected['message'] = message;
+  }
+  return Object.keys(projected).length > 0 ? projected : undefined;
+}
+
+function mergeSafeAdmissionDetails(target: Record<string, unknown>, source: unknown): void {
+  const record = asPlainRecord(source);
+  if (record === undefined) return;
+  for (const key of ADMISSION_DETAIL_NUMBER_KEYS) {
+    const value = record[key];
+    if (typeof value === 'number' && Number.isFinite(value)) target[key] = value;
+  }
+  for (const key of ADMISSION_DETAIL_BOOLEAN_KEYS) {
+    const value = record[key];
+    if (typeof value === 'boolean') target[key] = value;
+  }
+  for (const key of ADMISSION_DETAIL_STRING_KEYS) {
+    const value = record[key];
+    if (key === 'upstreamErrorCode' || key === 'networkErrorCode') {
+      const scalar = readSafeCodeScalar(value);
+      if (scalar !== undefined) target[key] = scalar;
+      continue;
+    }
+    if (typeof value === 'string') {
+      const clipped = clipSingleLine(value, ADMISSION_ERROR_TEXT_MAX_CHARS);
+      if (clipped.length > 0) target[key] = clipped;
+    }
+  }
+  const upstreamDetails = projectSafeUpstreamDetails(record['upstreamDetails']);
+  if (upstreamDetails !== undefined) target['upstreamDetails'] = upstreamDetails;
+}
+
+function summarizeErrorCause(error: unknown, outerMessage: string): string | undefined {
+  const root = asPlainRecord(error);
+  if (root === undefined) return undefined;
+  const parts: string[] = [];
+  const seen = new Set<unknown>([error]);
+  let current: unknown = root['cause'];
+  while (current !== undefined && current !== null && parts.length < ADMISSION_ERROR_CAUSE_MAX_DEPTH && !seen.has(current)) {
+    seen.add(current);
+    if (typeof current === 'string') {
+      const clipped = clipSingleLine(current, ADMISSION_ERROR_TEXT_MAX_CHARS);
+      if (clipped.length > 0 && !parts.some((part) => part.includes(clipped))) parts.push(clipped);
+      break;
+    }
+    const record = asPlainRecord(current);
+    if (record === undefined) break;
+    const message = typeof record['message'] === 'string'
+      ? clipSingleLine(record['message'], ADMISSION_ERROR_TEXT_MAX_CHARS)
+      : '';
+    const statusCandidate = record['statusCode'] ?? record['status'] ?? record['upstreamStatus'];
+    const status = typeof statusCandidate === 'number' && Number.isFinite(statusCandidate) ? statusCandidate : undefined;
+    const code = readSafeCodeScalar(record['code']);
+    const meta: string[] = [];
+    if (status !== undefined && !message.includes(String(status))) meta.push(`status=${String(status)}`);
+    if (code !== undefined && !message.includes(code)) meta.push(`code=${code}`);
+    const label = message.length > 0
+      ? (meta.length > 0 ? `${message} (${meta.join(', ')})` : message)
+      : meta.join(', ');
+    if (label.length > 0 && !parts.some((part) => part.includes(label))) parts.push(label);
+    current = record['cause'];
+  }
+  if (parts.length === 0) return undefined;
+  const joined = clipSingleLine(parts.join(' → '), ADMISSION_ERROR_CAUSE_MAX_CHARS);
+  const normalizedOuter = outerMessage.replaceAll(/\s+/g, ' ').trim();
+  if (joined.length === 0 || (normalizedOuter.length > 0 && normalizedOuter.includes(joined))) return undefined;
+  return joined;
+}
+
+function toAdmissionError(error: unknown, requestId: string): NonNullable<PromptItem['admission_error']> {
+  const mapped = mapError(error, requestId);
+  const chain: Record<string, unknown>[] = [];
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  while (current !== undefined && current !== null && chain.length <= ADMISSION_ERROR_CAUSE_MAX_DEPTH && !seen.has(current)) {
+    seen.add(current);
+    const record = asPlainRecord(current);
+    if (record === undefined) break;
+    chain.push(record);
+    current = record['cause'];
+  }
+  const details: Record<string, unknown> = {};
+  for (let i = chain.length - 1; i >= 0; i -= 1) {
+    const entry = chain[i]!;
+    mergeSafeAdmissionDetails(details, entry['details']);
+    const statusCandidate = entry['statusCode'] ?? entry['status'] ?? entry['upstreamStatus'];
+    if (typeof statusCandidate === 'number' && Number.isFinite(statusCandidate) && details['statusCode'] === undefined) {
+      details['statusCode'] = statusCandidate;
+    }
+  }
+  if ('details' in mapped) mergeSafeAdmissionDetails(details, mapped.details);
+  const cause = summarizeErrorCause(error, mapped.msg);
+  const result: { code: number; message: string; details?: Record<string, unknown>; cause?: string } = {
+    code: mapped.code,
+    message: mapped.msg,
+  };
+  if (Object.keys(details).length > 0) result.details = details;
+  if (cause !== undefined) result.cause = cause;
+  return result;
+}
 
 export interface PromptIngressOptions {
   readonly submitSettleTimeoutMs?: number;
@@ -618,7 +767,7 @@ export class PromptIngress {
         this.schedule(target, recovered);
       }
       if (recovered.admission === 'waiting_switch' && this.core.accessor.get(IWorkAdmissionService).state().operationId === undefined) this.start();
-      return this.item(target, recovered);
+      return await this.item(target, recovered);
     }
     const content = await this.retainMedia(target, body.content);
     const savedPayload: PromptSubmission = { ...body, content, admission: undefined };
@@ -673,7 +822,7 @@ export class PromptIngress {
       this.schedule(target, entry);
     }
     if (entry.admission === 'waiting_switch' && this.core.accessor.get(IWorkAdmissionService).state().operationId === undefined) this.start();
-    return this.item(target, entry, true, entry.owner === this.owner && entry.result === undefined ? savedPayload : undefined);
+    return await this.item(target, entry, true, entry.owner === this.owner && entry.result === undefined ? savedPayload : undefined);
     } finally {
       if (!preemptRegistered) onPreemptSettled?.();
     }
@@ -801,12 +950,11 @@ export class PromptIngress {
       await this.lockedKey(target, key, async () => {
         const current = await this.read(target, key);
         if (current === undefined || current.owner !== this.owner || current.admission !== 'restoring') return;
-        const mapped = mapError(error, current.body.prompt_id!);
         await this.publish(target, {
           ...current,
           admission: 'held',
           restoreProgress: this.progressSnapshot(progressKey),
-          error: { code: mapped.code, message: mapped.msg },
+          error: toAdmissionError(error, current.body.prompt_id!),
         });
       });
     } catch (holdError) {
@@ -1026,7 +1174,6 @@ export class PromptIngress {
           if (pendingSubmit !== undefined) {
             const outcome = await this.awaitSubmitSettlement(pendingSubmit);
             if (outcome.kind === 'uncertain') {
-              const mapped = mapError(outcome.error, entry.body.prompt_id!);
               await this.lockedKey(target, key, async () => {
                 const current = (await this.read(target, key))!;
                 if (current.admission === 'cancelled') {
@@ -1037,7 +1184,7 @@ export class PromptIngress {
                   ...current,
                   admission: 'held',
                   restoreProgress: this.progressSnapshot(progressKey),
-                  error: { code: mapped.code, message: mapped.msg },
+                  error: toAdmissionError(outcome.error, entry.body.prompt_id!),
                 });
               });
               return;
@@ -1140,7 +1287,6 @@ export class PromptIngress {
               workerEntry.cancelAttempted = true;
               return { action: submittingStarted ? 'settle_then_cancel' as const : 'reconcile_cancel' as const };
             }
-            const mapped = mapError(submitError, entry.body.prompt_id!);
             const holdForDeletedWorkspace = isError2(submitError) && submitError.code === ErrorCodes.WORKSPACE_NOT_FOUND;
             const compact = settledResult === undefined
               ? current.result
@@ -1150,7 +1296,7 @@ export class PromptIngress {
               result: compact,
               admission: this.closed || current.cancelRequested || current.stage === 'submitting' || holdForDeletedWorkspace || uncertainSettlement ? 'held' : 'failed',
               restoreProgress: this.progressSnapshot(`${target.scope}/${key}`),
-              error: { code: mapped.code, message: mapped.msg },
+              error: toAdmissionError(submitError, entry.body.prompt_id!),
             });
             return { action: 'done' as const };
           });
@@ -1226,7 +1372,7 @@ export class PromptIngress {
       } else if ((part.type === 'image' || part.type === 'video' || part.type === 'audio') && part.source.kind === 'base64') {
         const bytes = Buffer.from(part.source.data, 'base64');
         const id = `f_${randomUUID()}`;
-        const extension = part.source.media_type.split('/')[1]?.replace(/[^a-z0-9]/gi, '') || 'bin';
+        const extension = part.source.media_type.split('/')[1]?.replaceAll(/[^a-z0-9]/gi, '') || 'bin';
         await media.materialize({ fileId: id, size: bytes.length, name: part.name ?? `${part.type}.${extension}`, mimeType: part.source.media_type, stream: () => Readable.from(bytes) });
         retained.push({ ...part, source: { kind: 'file', file_id: id } });
       } else {

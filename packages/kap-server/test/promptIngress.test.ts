@@ -1,7 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
+  Error2,
+  ErrorCodes,
   IAtomicDocumentStore,
+  IBlobStore,
   IBootstrapService,
+  IFileService,
   IFileSystemStorageService,
   ILogService,
   ISessionIndex,
@@ -9,10 +13,14 @@ import {
   IWorkAdmissionService,
   type Scope,
 } from '@kiki/agent-core-v2';
+import { ErrorCode, promptItemSchema } from '@kiki/protocol';
 
-import { PromptIngress } from '../src/services/promptIngress';
+import { PromptIngress, type PromptIngressExecution, type PromptIngressResult } from '../src/services/promptIngress';
 
-function createHarness(options?: { readonly failPayload?: boolean }) {
+function createHarness(options?: {
+  readonly failPayload?: boolean;
+  readonly submit?: (sessionId: string, execution: PromptIngressExecution) => Promise<PromptIngressResult>;
+}) {
   const store = new Map<string, unknown>();
   const writeWaves: string[][] = [];
   let activeWave: string[] = [];
@@ -89,6 +97,8 @@ function createHarness(options?: { readonly failPayload?: boolean }) {
 
   const services = new Map<unknown, unknown>([
     [IAtomicDocumentStore, docs],
+    [IBlobStore, {}],
+    [IFileService, {}],
     [IFileSystemStorageService, storage],
     [IBootstrapService, { scope: (name: string) => name, getEnv: () => undefined }],
     [ILogService, log],
@@ -126,10 +136,12 @@ function createHarness(options?: { readonly failPayload?: boolean }) {
   } as unknown as Scope;
 
   const ingress = new PromptIngress(core, {
-    submit: async (_sessionId, execution) =>
-      new Promise((_resolve, reject) => {
-        execution.signal.addEventListener('abort', () => reject(execution.signal.reason ?? new Error('aborted')), { once: true });
-      }),
+    submit:
+      options?.submit ??
+      (async (_sessionId, execution) =>
+        new Promise((_resolve, reject) => {
+          execution.signal.addEventListener('abort', () => reject(execution.signal.reason ?? new Error('aborted')), { once: true });
+        })),
     cancel: async () => {},
   });
 
@@ -175,6 +187,123 @@ describe('PromptIngress', () => {
       ).rejects.toThrow('simulated payload write failure');
       expect(writeWaves).toHaveLength(1);
       expect([...store.keys()].some((key) => key.includes('/requests/'))).toBe(false);
+    } finally {
+      await ingress.close();
+    }
+  });
+
+  it('preserves allowlisted admission_error details and cause on failed durable prompts without leaking secrets or stacks', async () => {
+    const innerCause = Object.assign(new Error('socket hang up'), {
+      code: 'ECONNRESET',
+      stack: 'Error: socket hang up\n    at secretInternalFrame (/srv/secret.ts:1:1)',
+    });
+    const submitError = new Error2(ErrorCodes.INTERNAL, 'Upstream gateway failed', {
+      cause: innerCause,
+      details: {
+        statusCode: 502,
+        upstreamErrorCode: 'bad_gateway',
+        requestId: 'req-fail-1',
+        upstreamDetails: {
+          code: 'bad_gateway',
+          message: 'Upstream gateway timed out',
+          headers: { authorization: 'Bearer super-secret' },
+        },
+        apiKey: 'sk-secret-value',
+        authorization: 'Bearer top-secret',
+        headers: { cookie: 'sid=secret' },
+      },
+    });
+    const { ingress } = createHarness({
+      submit: async () => {
+        throw submitError;
+      },
+    });
+    try {
+      await ingress.submit(
+        'sess-1',
+        {
+          prompt_id: 'p-diag-fail',
+          admission: 'durable',
+          content: [{ type: 'text', text: 'diagnose failure' }],
+        },
+        'fp-diag-fail',
+      );
+      await vi.waitFor(async () => {
+        const current = await ingress.lookup('sess-1', 'main', 'p-diag-fail');
+        expect(current?.admission).toBe('failed');
+      });
+      const raw = await ingress.lookup('sess-1', 'main', 'p-diag-fail');
+      const parsed = promptItemSchema.parse(raw);
+      expect(parsed.admission).toBe('failed');
+      expect(parsed.admission_error).toEqual({
+        code: ErrorCode.INTERNAL_ERROR,
+        message: 'Upstream gateway failed',
+        details: {
+          statusCode: 502,
+          upstreamErrorCode: 'bad_gateway',
+          requestId: 'req-fail-1',
+          upstreamDetails: {
+            code: 'bad_gateway',
+            message: 'Upstream gateway timed out',
+          },
+        },
+        cause: 'socket hang up (code=ECONNRESET)',
+      });
+      const serialized = JSON.stringify(parsed);
+      expect(serialized).not.toContain('sk-secret-value');
+      expect(serialized).not.toContain('top-secret');
+      expect(serialized).not.toContain('super-secret');
+      expect(serialized).not.toContain('sid=secret');
+      expect(serialized).not.toContain('secretInternalFrame');
+    } finally {
+      await ingress.close();
+    }
+  });
+
+  it('preserves allowlisted admission_error details and cause on held durable prompts after submission begins', async () => {
+    const heldError = new Error2(ErrorCodes.WORK_ADMISSION_FENCED, 'Delivery uncertain during switch', {
+      cause: Object.assign(new Error('HTTP/2 stream reset'), { code: 'ERR_HTTP2_STREAM_ERROR' }),
+      details: {
+        operationId: 'op-switch-9',
+        statusCode: 503,
+        requestId: 'req-held-9',
+        token: 'secret-token-must-not-leak',
+      },
+    });
+    const { ingress } = createHarness({
+      submit: async (_sessionId, execution) => {
+        await execution.beforeSubmit();
+        throw heldError;
+      },
+    });
+    try {
+      await ingress.submit(
+        'sess-1',
+        {
+          prompt_id: 'p-diag-held',
+          admission: 'durable',
+          content: [{ type: 'text', text: 'diagnose held' }],
+        },
+        'fp-diag-held',
+      );
+      await vi.waitFor(async () => {
+        const current = await ingress.lookup('sess-1', 'main', 'p-diag-held');
+        expect(current?.admission).toBe('held');
+      });
+      const raw = await ingress.lookup('sess-1', 'main', 'p-diag-held');
+      const parsed = promptItemSchema.parse(raw);
+      expect(parsed.admission).toBe('held');
+      expect(parsed.admission_error).toEqual({
+        code: ErrorCode.WORK_ADMISSION_FENCED,
+        message: 'Delivery uncertain during switch',
+        details: {
+          operationId: 'op-switch-9',
+          statusCode: 503,
+          requestId: 'req-held-9',
+        },
+        cause: 'HTTP/2 stream reset (code=ERR_HTTP2_STREAM_ERROR)',
+      });
+      expect(JSON.stringify(parsed)).not.toContain('secret-token-must-not-leak');
     } finally {
       await ingress.close();
     }

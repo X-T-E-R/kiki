@@ -300,6 +300,8 @@ export class DaemonTranscriptRenderer {
       (item.admission === 'failed' || item.admission === 'cancelled' || item.admission === 'held') &&
       !blocks.some((block) => block.kind === 'user' && block.promptId === item.prompt_id),
     ).map((item) => {
+      const admissionError =
+        item.admission_error === undefined ? undefined : formatAdmissionError(item.admission_error);
       const receipt: UserBlock = {
         kind: 'user',
         id: `ingress-${item.prompt_id}`,
@@ -308,10 +310,11 @@ export class DaemonTranscriptRenderer {
         ...projectMessageContent(item.content),
         sourceOrigin: item.origin,
         steerStatus: item.admission === 'held' ? 'held' : undefined,
+        admissionError: item.admission === 'held' ? admissionError : undefined,
         promptOutcome: item.admission === 'held' ? undefined : {
           status: item.admission === 'cancelled' ? 'aborted' : 'failed',
           delivered: false,
-          error: item.admission_error === undefined ? undefined : formatAdmissionError(item.admission_error),
+          error: admissionError,
         },
       };
       return receipt;
@@ -1629,7 +1632,12 @@ function formatUserPromptStatus(block: UserBlock, expanded = false): string | un
   if (block.steerStatus === 'preparing') return currentTheme.dim('Preparing delivery…');
   if (block.steerStatus === 'waiting') return currentTheme.dim('Waiting for delivery');
   if (block.steerStatus === 'unconfirmed') return currentTheme.fg('warning', 'Delivery unknown · check before retry');
-  if (block.steerStatus === 'held') return currentTheme.fg('warning', 'On hold · review saved prompt');
+  if (block.steerStatus === 'held') {
+    const cleanDetail =
+      block.admissionError === undefined ? undefined : sanitizeShellOutput(block.admissionError).trim();
+    const detail = cleanDetail === undefined || cleanDetail.length === 0 ? '' : ` · ${cleanDetail}`;
+    return currentTheme.fg('warning', `On hold${detail} · review saved prompt`);
+  }
   if (block.branchFold !== undefined) {
     const label = block.branchFold.done !== false ? 'Merged from branch' : 'Folded from branch';
     const branchLabel = sanitizeShellOutput(block.branchFold.branchTitle ?? block.branchFold.branchId);
@@ -2728,25 +2736,15 @@ function formatErrorWithDetails(
 function formatAdmissionError(
   admissionError: NonNullable<import('@kiki/protocol').PromptItem['admission_error']>,
 ): string {
-  const extra = admissionError as {
-    readonly code?: unknown;
-    readonly message: string;
-    readonly details?: unknown;
-    readonly cause?: unknown;
-  };
-  const details =
-    typeof extra.details === 'object' && extra.details !== null && !Array.isArray(extra.details)
-      ? (extra.details as Record<string, unknown>)
-      : undefined;
-  if (typeof extra.code === 'number' && Number.isFinite(extra.code)) {
+  if (Number.isFinite(admissionError.code)) {
     return formatErrorPayload({
-      code: extra.code,
-      message: extra.message,
-      details,
-      cause: extra.cause,
+      code: admissionError.code,
+      message: admissionError.message,
+      details: admissionError.details,
+      cause: admissionError.cause,
     });
   }
-  return extra.message;
+  return admissionError.message;
 }
 
 function formatNoticeText(block: NoticeBlock, expanded = false): string {
