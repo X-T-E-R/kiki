@@ -2443,7 +2443,10 @@ div:has(> [data-mobile-composer-dock]) [data-transcript-scroll] {
 .thinking-row[data-streaming='true']::after {
   content: '';
   position: absolute;
-  inset: 0;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 28px;
   pointer-events: none;
   will-change: transform;
   background: linear-gradient(

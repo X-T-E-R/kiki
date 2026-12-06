@@ -52,6 +52,7 @@ import { useContentContinuation, useTranscriptDetail } from '../transcriptDetail
 import { ActivityRow, ACTIVITY_BODY_INDENT, TimelineDivider } from './ActivityRow';
 import { AgentTurnOutcomeLine } from './AgentTurnOutcomeLine';
 import { CopyButton } from './ContentCopyButton';
+import { ReadableToolText } from './LoadedToolText';
 import { useFindReveal } from './findReveal';
 import { useResolvedModelDisplay } from './ModelDisplayContext';
 import {
@@ -136,7 +137,7 @@ export const ShellMessage = memo(function ShellMessage({ block }: { block: Shell
           {block.command !== undefined ? (
             <div
               data-shell-command-full
-              className="px-3 py-2 font-mono text-[12px] leading-relaxed whitespace-pre-wrap break-words text-shell-ink-strong"
+              className="max-h-72 overflow-auto px-3 py-2 font-mono text-[12px] leading-relaxed whitespace-pre-wrap break-words text-shell-ink-strong"
             >
               <span className="mr-1 text-shell-ink-soft select-none">$ </span>
               {block.command}
@@ -144,9 +145,10 @@ export const ShellMessage = memo(function ShellMessage({ block }: { block: Shell
           ) : null}
           <ShellOutputDetail block={block} />
           {block.output !== '' ? (
-            <pre className={`max-h-80 overflow-auto px-3 py-2 font-mono text-[12px] leading-relaxed whitespace-pre-wrap text-shell-ink${block.command === undefined && block.outputDetail === undefined ? '' : ' border-t border-shell-hairline'}`}>
-              {block.output}
-            </pre>
+            <ReadableToolText
+              text={block.output}
+              className={`max-h-80 overflow-auto px-3 py-2 font-mono text-[12px] leading-relaxed whitespace-pre-wrap text-shell-ink${block.command === undefined && block.outputDetail === undefined ? '' : ' border-t border-shell-hairline'}`}
+            />
           ) : outputPending ? null : (
             <p data-shell-output-empty className="px-3 py-2 text-[12px] text-shell-ink-soft">
               {t(block.done ? 'transcript.shell.noOutput' : 'tasks.noOutput')}

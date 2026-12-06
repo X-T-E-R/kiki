@@ -7,9 +7,11 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import type { DiffHunk } from '@kiki/session-core/util';
 import { I18nProvider } from '../i18n';
+import { lazyComponent } from '../lib/lazyComponent';
 import { AddMenu } from './ComposerControls';
 import { DiffCard } from './DiffCard';
 import { MessageRowActions } from './RowActions';
+import { ReadableToolText } from './timeline/LoadedToolText';
 
 const mounts: Array<{ root: Root; container: HTMLDivElement }> = [];
 
@@ -181,5 +183,67 @@ describe('Mobile DiffCard, RowActions & AddMenu primitives', () => {
       cameraBtn.click();
     });
     expect(onCaptureCamera).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Streaming expand stability primitives', () => {
+  it('caps non-virtualized DiffCard height to match virtual viewport max-h', async () => {
+    const hunk: DiffHunk = Array.from({ length: 120 }, (_, idx) => ({
+      tag: 'insert' as const,
+      lo: 0,
+      ln: idx + 1,
+      text: `export const line_${idx + 1} = ${idx + 1};`,
+    }));
+
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    mounts.push({ root, container });
+
+    await act(async () => {
+      root.render(
+        <I18nProvider>
+          <DiffCard hunks={[hunk]} />
+        </I18nProvider>,
+      );
+    });
+
+    const card = container.querySelector<HTMLElement>('[data-diff-card]')!;
+    expect(card.className).toContain('max-h-[28rem]');
+    expect(card.className).toContain('overflow-auto');
+  });
+
+  it('preserves scrollTop and avoids hardcoded height override when ReadableToolText crosses into virtualization', async () => {
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    mounts.push({ root, container });
+
+    const wellClass = 'max-h-72 overflow-auto rounded-md bg-panel px-3 py-2 font-mono text-[12px]';
+    const shortText = Array.from({ length: 20 }, (_, i) => `line ${i}: ${'a'.repeat(40)}`).join('\n');
+    const longText = `${shortText}\n${Array.from({ length: 140 }, (_, i) => `extra ${i}: ${'b'.repeat(60)}`).join('\n')}`;
+
+    await act(async () => {
+      root.render(<ReadableToolText text={shortText} className={wellClass} />);
+    });
+    const pre = container.querySelector<HTMLPreElement>('pre')!;
+    expect(pre).not.toBeNull();
+    pre.scrollTop = 180;
+    pre.dispatchEvent(new Event('scroll', { bubbles: false }));
+
+    await act(async () => {
+      root.render(<ReadableToolText text={longText} className={wellClass} />);
+    });
+    const virtualScroller = container.querySelector<HTMLElement>('[data-virtual-tool-text]')!;
+    expect(virtualScroller).not.toBeNull();
+    expect(virtualScroller.scrollTop).toBe(180);
+    expect(virtualScroller.style.height).toBe('');
+  });
+
+  it('reports lazyComponent.isLoaded() accurately before and after preload()', async () => {
+    const LazyBox = lazyComponent(async () => () => <div data-lazy-box="ok" />);
+    expect(LazyBox.isLoaded()).toBe(false);
+    await LazyBox.preload();
+    expect(LazyBox.isLoaded()).toBe(true);
   });
 });

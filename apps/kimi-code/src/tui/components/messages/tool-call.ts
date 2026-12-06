@@ -60,6 +60,17 @@ const AUTO_APPROVED_PLAN_MARKER = '## Plan (auto-approved, not user-reviewed):';
 const STREAMING_PROGRESS_INTERVAL_MS = 1000;
 const PROGRESS_URL_RE = /https?:\/\/\S+/g;
 const MAX_LIVE_OUTPUT_CHARS = 50_000;
+const MAX_LIVE_OUTPUT_HIGH_WATER_CHARS = 256 * 1024;
+
+function capLiveOutputBuffer(output: string): string {
+  if (output.length <= MAX_LIVE_OUTPUT_HIGH_WATER_CHARS) return output;
+  let cutStart = output.length - MAX_LIVE_OUTPUT_CHARS;
+  const newline = output.indexOf('\n', cutStart);
+  if (newline !== -1 && newline + 1 < output.length) {
+    cutStart = newline + 1;
+  }
+  return `[...truncated]\n${output.slice(cutStart)}`;
+}
 
 type SubagentTextKind = 'thinking' | 'text';
 type SubagentPhase = 'queued' | 'spawning' | 'running' | 'done' | 'failed' | 'backgrounded';
@@ -583,7 +594,7 @@ class PathHeaderLine implements Component {
           : this.rebuild(Math.min(pathWidth, width - HEADER_HANGING_INDENT.length - 2));
     }
     // Same tab expansion as pi-tui's Text, which this replaces.
-    text = text.replace(/\t/g, '   ');
+    text = text.replaceAll(/\t/g, '   ');
     if (visibleWidth(text) <= width) return [text];
     // A terminal too narrow to spare the indent wraps flush, as before.
     const indent = width > HEADER_HANGING_INDENT.length * 2 ? HEADER_HANGING_INDENT : '';
@@ -963,12 +974,7 @@ export class ToolCallComponent extends Container implements MouseRoutable {
 
   appendLiveOutput(text: string): void {
     if (this.result !== undefined || text.length === 0) return;
-    this.liveOutput += text;
-    if (this.liveOutput.length > MAX_LIVE_OUTPUT_CHARS) {
-      this.liveOutput = `[...truncated]\n${this.liveOutput.slice(
-        this.liveOutput.length - MAX_LIVE_OUTPUT_CHARS,
-      )}`;
-    }
+    this.liveOutput = capLiveOutputBuffer(this.liveOutput + text);
     this.rebuildContent();
     this.notifySnapshotChange();
     this.ui?.requestRender();
@@ -1531,10 +1537,7 @@ export class ToolCallComponent extends Container implements MouseRoutable {
     const name = activity?.name ?? ongoing?.name ?? 'Tool';
     const args = activity?.args ?? ongoing?.args ?? {};
     const existingOutput = options?.replace === true ? '' : (activity?.output ?? '');
-    let output = existingOutput + text;
-    if (output.length > MAX_LIVE_OUTPUT_CHARS) {
-      output = `[...truncated]\n${output.slice(output.length - MAX_LIVE_OUTPUT_CHARS)}`;
-    }
+    const output = capLiveOutputBuffer(existingOutput + text);
     this.upsertSubToolActivity(id, name, args, activity?.phase ?? 'ongoing', output);
     this.rebuildContent();
     this.notifySnapshotChange();
@@ -1705,8 +1708,8 @@ export class ToolCallComponent extends Container implements MouseRoutable {
     while (this.children.length > this.callPreviewEndIndex) {
       this.children.pop();
     }
-    this.buildProgressBlock();
     this.buildLiveOutputBlock();
+    this.buildProgressBlock();
     this.buildContent();
     this.buildResultMetaBlock();
     this.buildSubagentBlock();
@@ -1718,8 +1721,8 @@ export class ToolCallComponent extends Container implements MouseRoutable {
     }
     this.buildCallPreview();
     this.callPreviewEndIndex = this.children.length;
-    this.buildProgressBlock();
     this.buildLiveOutputBlock();
+    this.buildProgressBlock();
     this.buildContent();
     this.buildResultMetaBlock();
     this.buildSubagentBlock();

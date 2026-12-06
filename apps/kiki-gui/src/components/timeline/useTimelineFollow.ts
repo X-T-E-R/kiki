@@ -209,11 +209,24 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
   const syncContentHeight = useCallback((instance?: TranscriptVirtualizer | null): number => {
     const target = instance ?? virtualizerRef.current;
     if (target === null) return 0;
-    const nextTotalSize = target.getTotalSize();
+    let nextTotalSize = target.getTotalSize();
     const content = contentRef.current;
-    const heightText = `${nextTotalSize}px`;
-    if (content !== null && content.style.height !== heightText) {
-      content.style.height = heightText;
+    if (content !== null) {
+      const windowEl = content.firstElementChild;
+      if (windowEl instanceof HTMLElement && windowEl.hasAttribute('data-transcript-virtual-window')) {
+        const firstItem = target.getVirtualItems()[0];
+        const windowStart = firstItem === undefined ? 0 : firstItem.start - target.options.scrollMargin;
+        const windowHeight = windowEl.offsetHeight;
+        if (windowHeight > 0) {
+          const hasTailChild = windowEl.lastElementChild?.hasAttribute('data-transcript-tail-slot') === true;
+          const windowBottom = windowStart + windowHeight + (hasTailChild ? 28 : 0);
+          if (windowBottom > nextTotalSize) nextTotalSize = windowBottom;
+        }
+      }
+      const heightText = `${nextTotalSize}px`;
+      if (content.style.height !== heightText) {
+        content.style.height = heightText;
+      }
     }
     return nextTotalSize;
   }, [contentRef, virtualizerRef]);
@@ -339,19 +352,19 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
     if (instance === null) return;
     const releaseHold = viewportRef.current?.holdProgrammaticScroll();
     try {
+      const lastItem = instance.getVirtualItems().at(-1);
+      const endMounted =
+        instance.options.count === 0 ||
+        (lastItem !== undefined && lastItem.index === instance.options.count - 1);
       syncContentHeight(instance);
-      if (el !== null && el.isConnected && el.clientHeight > 0) {
-        const target = Math.max(0, el.scrollHeight - el.clientHeight);
-        el.scrollTop = target;
-        viewportRef.current?.recordProgrammaticWrite();
-        instance.scrollOffset = el.scrollTop;
+      if (!endMounted) {
+        instance.scrollToEnd();
+        reconcileMountedRows(instance);
+        syncContentHeight(instance);
       }
-      instance.scrollToEnd();
-      reconcileMountedRows(instance);
-      syncContentHeight(instance);
       if (el !== null && el.isConnected && el.clientHeight > 0) {
         const settledTarget = Math.max(0, el.scrollHeight - el.clientHeight);
-        if (settledTarget > el.scrollTop + 0.5) {
+        if (Math.abs(settledTarget - el.scrollTop) > 0.5) {
           el.scrollTop = settledTarget;
         }
         viewportRef.current?.recordProgrammaticWrite();

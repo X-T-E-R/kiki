@@ -1099,6 +1099,43 @@ describe("TUI steady-frame processed-line reuse", () => {
 			setCellDimensions({ widthPx: 9, heightPx: 18 });
 		}
 	});
+
+	it("skips full redraw when a same-height edit occurs strictly above the viewport", async () => {
+		const terminal = new LoggingVirtualTerminal(40, 8);
+		const tui = new TuiMainScreen(terminal);
+		const component = new TestComponent();
+		component.lines = [
+			"spinner-frame-1",
+			...Array.from({ length: 24 }, (_, i) => `row-${String(i).padStart(2, "0")}`),
+		];
+		tui.addChild(component);
+		tui.start();
+		await terminal.waitForRender();
+		const redrawsBefore = tui.fullRedraws;
+		terminal.clearWrites();
+
+		// Mutate only row 0 (far above viewportTop = 17) without changing line count.
+		component.lines = ["spinner-frame-2", ...component.lines.slice(1)];
+		tui.requestRender();
+		await terminal.waitForRender();
+
+		assert.strictEqual(tui.fullRedraws, redrawsBefore, "off-screen same-height mutation must not trigger full redraw");
+		assert.ok(!terminal.getWrites().includes("\x1b[2J"), "must not clear screen for off-screen spinner tick");
+		assert.ok(!terminal.getWrites().includes("\x1b[3J"), "must not clear scrollback for off-screen spinner tick");
+		assert.strictEqual(terminal.getViewport()[7], "row-23");
+
+		// A subsequent bottom-line append should still take the differential path with zero full redraws.
+		terminal.clearWrites();
+		component.lines = [...component.lines, "row-24"];
+		tui.requestRender();
+		await terminal.waitForRender();
+
+		assert.strictEqual(tui.fullRedraws, redrawsBefore, "subsequent append should remain differential");
+		assert.ok(!terminal.getWrites().includes("\x1b[2J"), "subsequent append must not clear screen");
+		assert.strictEqual(terminal.getViewport()[7], "row-24");
+
+		tui.stop();
+	});
 });
 
 describe("TuiMainScreen OSC 133 stripping", () => {

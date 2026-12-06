@@ -2,6 +2,7 @@ import { useEffect, useState, type ComponentType, type ReactNode } from 'react';
 
 export type PreloadableComponent<P> = ComponentType<P> & {
   readonly preload: () => Promise<ComponentType<P>>;
+  readonly isLoaded: () => boolean;
 };
 
 export function lazyComponent<P extends object>(
@@ -41,5 +42,6 @@ export function lazyComponent<P extends object>(
     return <Component {...props} />;
   }
 
-  return Object.assign(LazyLoadedComponent, { preload });
+  const isLoaded = (): boolean => resolved !== null;
+  return Object.assign(LazyLoadedComponent, { preload, isLoaded });
 }

@@ -309,7 +309,7 @@ export function DiffCard({
         data-diff-card=""
         data-diff-mobile={phoneMode ? '' : undefined}
         data-base-ui-swipe-ignore="x"
-        className="overflow-x-auto py-1 font-mono text-[length:calc(var(--kiki-code-font-size,12.5px)-0.5px)] leading-[1.6]"
+        className="max-h-[28rem] overflow-auto py-1 font-mono text-[length:calc(var(--kiki-code-font-size,12.5px)-0.5px)] leading-[1.6]"
       >
         {hunks.map((hunk, hunkIndex) => {
           if (remainingBudget <= 0) return null;

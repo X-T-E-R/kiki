@@ -379,7 +379,7 @@ function CommandIsland({ command, cwd, output }: { command: string; cwd?: string
       {cwd !== undefined && cwd !== '' ? (
         <div className="px-3 pt-2 font-mono text-[11px] leading-relaxed text-shell-ink-soft">{cwd}</div>
       ) : null}
-      <div className="px-3 py-2 font-mono text-[12px] leading-relaxed whitespace-pre-wrap break-words text-shell-ink-strong">
+      <div className="max-h-72 overflow-auto px-3 py-2 font-mono text-[12px] leading-relaxed whitespace-pre-wrap break-words text-shell-ink-strong">
         <span className="mr-1 text-shell-ink-soft select-none">$ </span>
         {command}
       </div>
@@ -565,6 +565,18 @@ export const ToolCard = memo(function ToolCard({
   const [expanded, setExpanded] = useState(defaultExpanded);
   useEffect(() => { setExpanded(defaultExpanded); }, [defaultExpanded]);
   useFindReveal(sourceBlock.id, expanded, setExpanded);
+  // Preload the diff chunk as soon as a tool card opens so transitioning from
+  // streaming args to a finalized Write/Edit diff never collapses to 0px while
+  // waiting on the async module load.
+  const [diffCardReady, setDiffCardReady] = useState(() => LazyDiffCard.isLoaded());
+  useEffect(() => {
+    if (!expanded || diffCardReady) return;
+    let active = true;
+    void LazyDiffCard.preload().then(() => {
+      if (active) setDiffCardReady(true);
+    });
+    return () => { active = false; };
+  }, [expanded, diffCardReady]);
   // A bridged call reads as the tool it calls, from the first streamed name
   // on; until that name has streamed the row says "Calling a tool".
   const external = sourceBlock.toolCallId.startsWith('external:');
@@ -861,7 +873,7 @@ ${engineError}`;
               {block.description !== undefined ? (
                 <p className="text-[13px] text-ink-soft">{block.description}</p>
               ) : null}
-              {recoveredDiffs.length > 1 ? (
+              {recoveredDiffs.length > 1 && diffCardReady ? (
                 <div className="space-y-2">
                   {recoveredDiffs.map((source, index) => (
                     <div key={`${source.path ?? 'diff'}:${index}`}>
@@ -874,7 +886,7 @@ ${engineError}`;
                     </div>
                   ))}
                 </div>
-              ) : editSource !== undefined ? (
+              ) : editSource !== undefined && diffCardReady ? (
                 <div>
                   {/* Named in full even when it is the row's own path: the row
                       cuts a long directory to keep the file name. */}

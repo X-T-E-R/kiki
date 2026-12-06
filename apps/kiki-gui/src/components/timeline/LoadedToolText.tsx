@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, type MutableRefObject } from 'react';
 import { observeElementRect, useVirtualizer } from '@tanstack/react-virtual';
 
 import { CopyButton } from './ContentCopyButton';
@@ -70,6 +70,8 @@ export function LoadedToolText({
   );
 }
 
+const HAS_MAX_HEIGHT_CLASS = /\bmax-h-/;
+
 export function ReadableToolText({
   text,
   className,
@@ -82,41 +84,91 @@ export function ReadableToolText({
   const config = virtualizeConfig === undefined
     ? DEFAULT_TOOL_TEXT_VIRTUALIZE_CONFIG
     : { ...DEFAULT_TOOL_TEXT_VIRTUALIZE_CONFIG, ...virtualizeConfig };
-  return shouldVirtualizeToolText(text, config)
-    ? <VirtualToolText text={text} className={className} config={config} />
-    : <pre className={className}>{text}</pre>;
+  const scrollTopRef = useRef(0);
+  const preRef = useRef<HTMLPreElement>(null);
+  const virtualized = shouldVirtualizeToolText(text, config);
+  useLayoutEffect(() => {
+    if (!virtualized && preRef.current !== null && scrollTopRef.current > 0) {
+      preRef.current.scrollTop = scrollTopRef.current;
+    }
+  }, [virtualized]);
+  return virtualized
+    ? <VirtualToolText text={text} className={className} config={config} scrollTopRef={scrollTopRef} />
+    : (
+      <pre
+        ref={preRef}
+        className={className}
+        onScroll={(event) => { scrollTopRef.current = event.currentTarget.scrollTop; }}
+      >
+        {text}
+      </pre>
+    );
+}
+
+interface ChunkCache {
+  readonly text: string;
+  readonly chunkChars: number;
+  readonly chunks: readonly string[];
+  readonly sealedEndOffset: number;
+  readonly sealedCount: number;
+}
+
+function splitToolTextChunks(text: string, chunkChars: number, startOffset = 0): string[] {
+  const values: string[] = [];
+  const halfChunk = Math.floor(chunkChars / 2);
+  for (let offset = startOffset; offset < text.length;) {
+    let end = Math.min(text.length, offset + chunkChars);
+    if (end < text.length) {
+      const minNewline = offset + halfChunk + 1;
+      for (let pos = end; pos >= minNewline; pos -= 1) {
+        if (text.codePointAt(pos) === 10) {
+          end = pos + 1;
+          break;
+        }
+      }
+    }
+    if (end < text.length && /[\uD800-\uDBFF]/u.test(text[end - 1]!)) end -= 1;
+    values.push(text.slice(offset, end));
+    offset = end;
+  }
+  return values;
 }
 
 function VirtualToolText({
   text,
   className,
   config,
+  scrollTopRef,
 }: {
   text: string;
   className: string;
   config: ToolTextVirtualizeConfig;
+  scrollTopRef: MutableRefObject<number>;
 }) {
   const scroll = useRef<HTMLDivElement>(null);
   const chunkChars = Math.max(512, config.chunkChars);
+  const chunkCacheRef = useRef<ChunkCache | null>(null);
   const chunks = useMemo(() => {
-    const values: string[] = [];
-    const halfChunk = Math.floor(chunkChars / 2);
-    for (let offset = 0; offset < text.length;) {
-      let end = Math.min(text.length, offset + chunkChars);
-      if (end < text.length) {
-        const minNewline = offset + halfChunk + 1;
-        for (let pos = end; pos >= minNewline; pos -= 1) {
-          if (text.charCodeAt(pos) === 10) {
-            end = pos + 1;
-            break;
-          }
-        }
-      }
-      if (end < text.length && /[\uD800-\uDBFF]/u.test(text[end - 1]!)) end -= 1;
-      values.push(text.slice(offset, end));
-      offset = end;
+    const prev = chunkCacheRef.current;
+    let nextChunks: string[];
+    if (
+      prev !== null &&
+      prev.chunkChars === chunkChars &&
+      prev.sealedCount > 0 &&
+      text.startsWith(prev.text)
+    ) {
+      // Keep already-sealed prefix chunks byte-identical while streaming appends
+      // so virtualized chunk heights and scroll offsets never retro-shift.
+      const tail = splitToolTextChunks(text, chunkChars, prev.sealedEndOffset);
+      nextChunks = [...prev.chunks.slice(0, prev.sealedCount), ...tail];
+    } else {
+      nextChunks = splitToolTextChunks(text, chunkChars, 0);
     }
-    return values;
+    const sealedCount = Math.max(0, nextChunks.length - 1);
+    let sealedEndOffset = 0;
+    for (let i = 0; i < sealedCount; i += 1) sealedEndOffset += nextChunks[i]!.length;
+    chunkCacheRef.current = { text, chunkChars, chunks: nextChunks, sealedEndOffset, sealedCount };
+    return nextChunks;
   }, [text, chunkChars]);
   const virtualizer = useVirtualizer({
     count: chunks.length,
@@ -132,9 +184,15 @@ function VirtualToolText({
       const height = Math.round(entry?.borderBoxSize?.[0]?.blockSize ?? element.getBoundingClientRect().height);
       if (height > 0) return height;
       const index = instance.indexFromElement(element);
-      return instance.options.estimateSize(index >= 0 ? index : 0);
+      return instance.options.estimateSize(Math.max(index, 0));
     },
   });
+  useLayoutEffect(() => {
+    const element = scroll.current;
+    if (element !== null && scrollTopRef.current > 0) {
+      element.scrollTop = scrollTopRef.current;
+    }
+  }, [scrollTopRef]);
   useEffect(() => {
     const element = scroll.current;
     if (element === null) return;
@@ -151,8 +209,15 @@ function VirtualToolText({
     return () => { element.removeEventListener('kiki:reveal-tool-match', reveal); };
   }, [text, chunks, virtualizer]);
   const scrollClassName = className.includes('overflow-auto') ? className : `overflow-auto ${className}`;
+  const containerStyle = HAS_MAX_HEIGHT_CLASS.test(className) ? undefined : { height: config.initialHeight };
   return (
-    <div ref={scroll} className={scrollClassName} style={{ height: config.initialHeight }} data-virtual-tool-text>
+    <div
+      ref={scroll}
+      className={scrollClassName}
+      style={containerStyle}
+      data-virtual-tool-text
+      onScroll={(event) => { scrollTopRef.current = event.currentTarget.scrollTop; }}
+    >
       <div style={{ height: virtualizer.getTotalSize(), position: 'relative' }}>
         {virtualizer.getVirtualItems().map((item) => <pre key={item.key} data-index={item.index} ref={virtualizer.measureElement} className="m-0 whitespace-pre-wrap break-words" style={{ position: 'absolute', top: 0, left: 0, width: '100%', transform: `translateY(${item.start}px)` }}>{chunks[item.index]}</pre>)}
       </div>

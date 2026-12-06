@@ -134,6 +134,14 @@ export class ThinkingComponent implements Component, MouseRoutable {
     const marker = this.expanded
       ? currentTheme.fg('primary', FOLD_EXPANDED_MARK)
       : currentTheme.fg('textMuted', FOLD_COLLAPSED_MARK);
+    // While live and expanded, keep the top header line completely static so
+    // spinner ticks, elapsed duration, and streaming headline updates never
+    // mutate a row that has scrolled above TuiMainScreen's viewportTop (which
+    // would force a full-screen clear on every tick). The live status renders
+    // at the bottom tail instead.
+    if (isLive && this.expanded) {
+      return truncateToWidth(`  ${marker} ${currentTheme.fg('textDim', 'Thinking')}`, Math.max(1, width), '…');
+    }
     const headline = extractThinkingSummary(this.text, { streaming: isLive });
     const duration = formatThinkingDuration(this.durationMs);
     const parts: string[] = [];
@@ -146,6 +154,17 @@ export class ThinkingComponent implements Component, MouseRoutable {
     if (duration !== undefined) parts.push(duration);
     const label = parts.join(' · ');
     return truncateToWidth(`  ${marker} ${currentTheme.fg('textDim', label)}`, Math.max(1, width), '…');
+  }
+
+  private buildLiveFooterLine(width: number): string {
+    const headline = extractThinkingSummary(this.text, { streaming: true });
+    const duration = formatThinkingDuration(this.durationMs);
+    const spinner = BRAILLE_SPINNER_FRAMES[this.spinnerFrame] ?? BRAILLE_SPINNER_FRAMES[0];
+    const parts: string[] = [
+      headline !== undefined ? `${spinner} Thinking: ${headline}` : `${spinner} Thinking`,
+    ];
+    if (duration !== undefined) parts.push(duration);
+    return truncateToWidth(`  ${currentTheme.fg('textDim', parts.join(' · '))}`, Math.max(1, width), '…');
   }
 
   render(width: number): string[] {
@@ -165,7 +184,12 @@ export class ThinkingComponent implements Component, MouseRoutable {
     let rendered: string[];
     if (this.mode === 'live') {
       if (this.expanded) {
-        rendered = ['', header, ...contentLines.map((line) => MESSAGE_INDENT + line)];
+        rendered = [
+          '',
+          header,
+          ...contentLines.map((line) => MESSAGE_INDENT + line),
+          this.buildLiveFooterLine(width),
+        ];
       } else {
         const visibleLines =
           contentLines.length > THINKING_PREVIEW_LINES

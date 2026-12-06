@@ -621,7 +621,28 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		}
 
 		// Differential rendering can only touch what was actually visible.
-		// If the first changed line is above the previous viewport, we need a full redraw.
+		// If every changed line is strictly above the previous viewport and the
+		// total line count did not change (e.g. an off-screen spinner tick or
+		// header-only status flip), the visible viewport is already identical:
+		// record the updated buffer without wiping screen and scrollback.
+		if (
+			firstChanged < prevViewportTop &&
+			lastChanged < prevViewportTop &&
+			newLines.length === this.previousLines.length &&
+			this.deleteChangedKittyImages(firstChanged, lastChanged).length === 0
+		) {
+			this.positionHardwareCursor(cursorPos, newLines.length);
+			this.previousLines = newLines;
+			this.previousRawLines = rawLines;
+			this.previousLineImageIds = lineImageIds;
+			this.previousKittyImageIds = this.unionKittyImageIds(lineImageIds);
+			this.previousWidth = width;
+			this.previousHeight = height;
+			this.previousViewportTop = prevViewportTop;
+			return;
+		}
+
+		// Otherwise, if the first changed line is above the previous viewport, we need a full redraw.
 		if (firstChanged < prevViewportTop) {
 			logRedraw(`firstChanged < viewportTop (${firstChanged} < ${prevViewportTop})`);
 			fullRender(true);

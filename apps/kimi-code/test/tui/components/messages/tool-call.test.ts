@@ -1,7 +1,8 @@
-import { visibleWidth, type TUI } from '@kiki/pi-tui';
+import { TuiMainScreen, visibleWidth, type Terminal, type TUI } from '@kiki/pi-tui';
 import chalk from 'chalk';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { ThinkingComponent } from '#/tui/components/messages/thinking';
 import { extractKeyArgument, ToolCallComponent } from '#/tui/components/messages/tool-call';
 import { COMMAND_PREVIEW_LINES } from '#/tui/constant/rendering';
 import { STATUS_BULLET } from '#/tui/constant/symbols';
@@ -2259,6 +2260,136 @@ describe('ToolCallComponent', () => {
       expect(expanded).toContain('Loading full output…');
 
       component.dispose();
+    });
+  });
+
+  describe('streaming expand stability in TuiMainScreen', () => {
+    function createMainScreenHarness(cols = 100, rows = 30) {
+      const writes: string[] = [];
+      const terminal: Terminal = {
+        columns: cols,
+        rows,
+        kittyProtocolActive: false,
+        start: () => {},
+        stop: () => {},
+        drainInput: async () => {},
+        write: (data: string) => {
+          writes.push(data);
+        },
+        moveBy: () => {},
+        hideCursor: () => {},
+        showCursor: () => {},
+        clearLine: () => {},
+        clearFromCursor: () => {},
+        clearScreen: () => {},
+        setTitle: () => {},
+        setProgress: () => {},
+      };
+      const tui = new TuiMainScreen(terminal);
+      tui.start();
+      const flush = () => {
+        (tui as unknown as { doRender(): void }).doRender();
+      };
+      const clearWritesCount = () =>
+        writes.filter((chunk) => chunk.includes('\x1B[2J') || chunk.includes('\x1B[3J')).length;
+      return { tui, writes, flush, clearWritesCount };
+    }
+
+    it('avoids full-screen clears when expanded ThinkingComponent streams past viewport with spinner and duration updates', () => {
+      vi.useFakeTimers();
+      const { tui, flush, clearWritesCount } = createMainScreenHarness(100, 30);
+      const thinking = new ThinkingComponent('', true, 'live', tui);
+      thinking.setExpanded(true);
+      tui.addChild(thinking);
+      flush();
+      const initialRedraws = tui.fullRedraws;
+
+      let acc = '';
+      for (let i = 1; i <= 80; i++) {
+        acc +=
+          i % 10 === 0
+            ? `**Phase ${String(i)}**\n`
+            : `Expanded thought line ${String(i)} streaming smoothly.\n`;
+        thinking.setText(acc);
+        if (i % 5 === 0) thinking.setDurationMs(i * 1000);
+        vi.advanceTimersByTime(80);
+        flush();
+      }
+
+      expect(tui.fullRedraws).toBe(initialRedraws);
+      expect(clearWritesCount()).toBe(0);
+      thinking.dispose();
+      tui.stop();
+    });
+
+    it('avoids full-screen clears when expanded Bash ToolCallComponent streams liveOutput past 50KB with progress updates', () => {
+      const { tui, flush, clearWritesCount } = createMainScreenHarness(100, 30);
+      const tool = new ToolCallComponent(
+        { id: 'call_bash_stream', name: 'Bash', args: { command: 'pnpm build' } },
+        undefined,
+        tui,
+      );
+      tool.setExpanded(true);
+      tui.addChild(tool);
+      flush();
+      const initialRedraws = tui.fullRedraws;
+
+      for (let i = 1; i <= 70; i++) {
+        const chunk = Array.from(
+          { length: 5 },
+          (_, k) => `stdout ${String((i - 1) * 5 + k + 1).padStart(4, '0')}: ${'x'.repeat(180)}\n`,
+        ).join('');
+        tool.appendLiveOutput(chunk);
+        if (i % 5 === 0) tool.appendProgress(`Running stage ${String(i)}/70`, { replace: true });
+        flush();
+      }
+
+      expect(tui.fullRedraws).toBe(initialRedraws);
+      expect(clearWritesCount()).toBe(0);
+      tool.dispose();
+      tui.stop();
+    });
+
+    it('avoids full-screen clears when an off-screen AgentRun spinner ticks above viewport', () => {
+      vi.useFakeTimers();
+      const { tui, flush, clearWritesCount } = createMainScreenHarness(100, 30);
+      const agent = new ToolCallComponent(
+        { id: 'call_agent_bg', name: 'AgentRun', args: { description: 'background research' } },
+        undefined,
+        tui,
+      );
+      agent.onSubagentSpawned({
+        agentId: 'sub_bg',
+        agentName: 'researcher',
+        runInBackground: false,
+      });
+      agent.onSubagentStarted({
+        agentId: 'sub_bg',
+        agentName: 'researcher',
+        runInBackground: false,
+      });
+      const filler = new ThinkingComponent(
+        Array.from({ length: 45 }, (_, i) => `filler row ${String(i + 1)}`).join('\n'),
+        true,
+        'finalized',
+        tui,
+      );
+      filler.setExpanded(true);
+      tui.addChild(agent);
+      tui.addChild(filler);
+      flush();
+      const initialRedraws = tui.fullRedraws;
+
+      for (let i = 0; i < 15; i++) {
+        vi.advanceTimersByTime(80);
+        flush();
+      }
+
+      expect(tui.fullRedraws).toBe(initialRedraws);
+      expect(clearWritesCount()).toBe(0);
+      agent.dispose();
+      filler.dispose();
+      tui.stop();
     });
   });
 });

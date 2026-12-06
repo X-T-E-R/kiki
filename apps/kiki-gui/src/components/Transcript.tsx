@@ -4470,6 +4470,7 @@ const TranscriptBody = memo(function TranscriptBody({
     if (!loaded || loadError !== undefined || !visible || scrollRef.current === null) return;
     const scroll = scrollRef.current;
     reconcileMountedRows(virtualizer);
+    syncContentHeight(virtualizer);
     const pendingPrepend = pendingPrependAnchorRef.current;
     if (pendingPrepend !== null) {
       pendingPrependAnchorRef.current = null;
