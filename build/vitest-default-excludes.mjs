@@ -21,4 +21,3 @@ export function defaultVitestMaxWorkers(win32Cap = 4) {
     ? Math.min(win32Cap, Math.max(2, Math.floor(availableParallelism() / 4)))
     : undefined;
 }
-
