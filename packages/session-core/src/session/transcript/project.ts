@@ -3516,7 +3516,7 @@ function promptOutcomeOf(prompt: TerminalPrompt, context: PromptOutcomeContext, 
     status: prompt.status,
     at: prompt.finishedAt,
     error: turn?.error ?? prompt.error,
-    errorDetails: turn?.errorDetails ?? prompt.errorDetails,
+    errorDetails: combineDistinctDiagnostics(turn?.errorDetails, prompt.errorDetails),
     delivered,
     inHistory,
   };
@@ -3650,7 +3650,7 @@ function normalizeStaleRunningPrompt(
       status,
       finishedAt: raw.finishedAt ?? ownerTurn.endedAt,
       error: raw.error ?? ownerTurn.error,
-      errorDetails: raw.errorDetails ?? ownerTurn.errorDetails,
+      errorDetails: combineDistinctDiagnostics(raw.errorDetails, ownerTurn.errorDetails),
     };
   }
   const hasPreviousPending =
@@ -4028,6 +4028,7 @@ function turnRetryFromItem(
             readonly maxAttempts: number;
             readonly delayMs: number;
             readonly errorName?: string;
+            readonly errorMessage?: string;
             readonly statusCode?: number;
           };
         }[];
@@ -4042,6 +4043,7 @@ function turnRetryFromItem(
     maxAttempts: step.retry.maxAttempts,
     delayMs: step.retry.delayMs,
     errorName: step.retry.errorName,
+    errorMessage: step.retry.errorMessage,
     statusCode: step.retry.statusCode,
   };
 }

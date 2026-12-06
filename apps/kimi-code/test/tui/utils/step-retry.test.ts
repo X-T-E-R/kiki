@@ -61,4 +61,14 @@ describe('formatStepRetryDetail', () => {
   it('returns the status code alone when the message is empty', () => {
     expect(formatStepRetryDetail(retry({ errorMessage: '' }))).toBe('429');
   });
+
+  it('sanitizes terminal escape sequences in error names and messages', () => {
+    const dirty = retry({
+      errorName: 'APIStatusError\u001B[2J',
+      errorMessage: '\u001B]52;c;cHduZWQ=\u0007Upstream \u001B[?1049hreset',
+      statusCode: 502,
+    });
+    expect(formatStepRetryLabel(dirty)).toBe('Retrying (2/10) · APIStatusError · in 4s');
+    expect(formatStepRetryDetail(dirty)).toBe('502 · Upstream reset');
+  });
 });

@@ -2602,6 +2602,7 @@ describe('canonical product gates via projectAgentTranscriptView', () => {
       maxAttempts: 10,
       delayMs: 60_000,
       errorName: 'APIStatusError',
+      errorMessage: '504 gateway timeout',
       statusCode: 504,
     });
 
@@ -8049,7 +8050,12 @@ describe('durable subagent turn outcomes', () => {
   it('recovers a running retry from wire without claiming it still runs after a cold interruption', () => {
     const active = replayAgentWire(CHILD_AGENT_ID, childRetryWireRecords);
     const live = projectAgentTranscriptView(createViewState('session_test'), CHILD_AGENT_ID, active);
-    expect(live.turnRetry).toMatchObject({ failedAttempt: 2, maxAttempts: 5, errorName: 'APIConnectionError' });
+    expect(live.turnRetry).toMatchObject({
+      failedAttempt: 2,
+      maxAttempts: 5,
+      errorName: 'APIConnectionError',
+      errorMessage: 'Connection closed',
+    });
     const reset = projectAgentTranscriptView(createViewState('session_reopened'), CHILD_AGENT_ID, active);
     expect(reset.turnRetry).toEqual(live.turnRetry);
     const interrupted = replayAgentWire(CHILD_AGENT_ID, childRetryWireRecords, true);

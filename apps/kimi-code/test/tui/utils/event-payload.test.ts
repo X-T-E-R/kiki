@@ -129,4 +129,36 @@ describe('error payload formatting', () => {
     expect(emojiFormatted).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/u);
     expect(emojiFormatted).not.toMatch(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u);
   });
+
+  it('preserves cause chains, status codes, error codes, and details on non-KimiError and KimiError instances', () => {
+    const h2Cause = Object.assign(
+      new Error('Stream closed with error code NGHTTP2_ENHANCE_YOUR_CALM'),
+      { code: 'ERR_HTTP2_STREAM_ERROR' },
+    );
+    const fetchErr = new TypeError('fetch failed', { cause: h2Cause });
+    expect(formatErrorMessage(fetchErr)).toBe(
+      'fetch failed — Stream closed with error code NGHTTP2_ENHANCE_YOUR_CALM (code=ERR_HTTP2_STREAM_ERROR)',
+    );
+
+    const statusErr = Object.assign(new Error('Upstream gateway failed'), {
+      statusCode: 502,
+      code: 'BAD_GATEWAY',
+      requestId: 'req-42',
+    });
+    expect(formatErrorMessage(statusErr)).toBe(
+      'Upstream gateway failed (status=502, code=BAD_GATEWAY, requestId=req-42)',
+    );
+
+    const kimiConnErr = new KimiError(ErrorCodes.PROVIDER_CONNECTION_ERROR, 'Connection error.', {
+      details: { networkErrorCode: 'ERR_HTTP2_STREAM_ERROR' },
+      cause: h2Cause,
+    });
+    expect(formatErrorMessage(kimiConnErr)).toBe(
+      '[provider.connection_error] Connection error. — Stream closed with error code NGHTTP2_ENHANCE_YOUR_CALM (code=ERR_HTTP2_STREAM_ERROR)',
+    );
+
+    expect(formatErrorMessage({ code: 40901, message: 'Session busy', status: 409 })).toBe(
+      'Session busy (status=409, code=40901)',
+    );
+  });
 });

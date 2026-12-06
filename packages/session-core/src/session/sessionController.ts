@@ -2503,7 +2503,7 @@ export class SessionController {
           resyncError: {
             message: errorMessage(error, 'Could not restore session'),
             code,
-            requestId: error instanceof ApiError ? error.requestId : undefined,
+            requestId: error instanceof ApiError || error instanceof RPCError ? error.requestId : undefined,
             retryable,
           },
         });

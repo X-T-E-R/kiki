@@ -833,6 +833,7 @@ export interface TurnRetryInfo {
   readonly maxAttempts: number;
   readonly delayMs: number;
   readonly errorName?: string;
+  readonly errorMessage?: string;
   readonly statusCode?: number;
 }
 

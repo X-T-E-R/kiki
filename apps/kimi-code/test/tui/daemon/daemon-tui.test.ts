@@ -205,7 +205,19 @@ function driver(
     queuedPromptMeta: {} as Record<string, unknown>,
     turnStartedAt: undefined as number | undefined,
     tasks: [] as Array<{ kind: string; status: string }>,
-    turnRetry: undefined as { failedAttempt: number; maxAttempts: number; delayMs: number } | undefined,
+    turnRetry: undefined as
+      | {
+          failedAttempt: number;
+          maxAttempts: number;
+          delayMs: number;
+          errorName?: string;
+          errorMessage?: string;
+          statusCode?: number;
+        }
+      | undefined,
+    resyncError: undefined as
+      | { message: string; code?: number; requestId?: string; retryable: boolean }
+      | undefined,
     resyncAttempt: 0,
     turnTail: undefined as { turnId: string } | undefined,
     goal: null as null | { status: 'active' | 'paused' | 'blocked' | 'complete' },
@@ -2657,7 +2669,14 @@ describe('DaemonTUI commands', () => {
       contextTokens: 10,
       maxContextTokens: 100,
       busy: true,
-      turnRetry: { failedAttempt: 1, maxAttempts: 3, delayMs: 4_000 },
+      turnRetry: {
+        failedAttempt: 1,
+        maxAttempts: 3,
+        delayMs: 4_000,
+        errorName: 'APIStatusError',
+        errorMessage: 'Upstream gateway timeout',
+        statusCode: 504,
+      },
       todos: Array.from({ length: 6 }, (_, index) => ({
         title: `Todo ${String(index)}`,
         status: index === 0 ? 'in_progress' : 'pending',
@@ -2673,12 +2692,27 @@ describe('DaemonTUI commands', () => {
     });
 
     expect(tui.state.appState.contextUsage).toBe(0.1);
-    expect(tui.state.appState.stepRetry).toMatchObject({ nextAttempt: 2, delayMs: 4_000 });
+    expect(tui.state.appState.stepRetry).toMatchObject({
+      nextAttempt: 2,
+      maxAttempts: 3,
+      delayMs: 4_000,
+      errorName: 'APIStatusError',
+      errorMessage: 'Upstream gateway timeout',
+      statusCode: 504,
+    });
     expect(tui.state.todoPanel.hasOverflow()).toBe(true);
     expect(tui.state.editor.onToggleTodoExpand?.()).toBe(true);
     expect(internal.showStatus).toHaveBeenCalledWith(
-      expect.stringContaining('Retrying (attempt 2 of 3) in 4s'),
-      { tone: 'normal', source: 'activity' },
+      expect.stringContaining('Retrying (2/3) · APIStatusError · in 4s'),
+      expect.objectContaining({
+        tone: 'normal',
+        source: 'activity',
+        activity: expect.objectContaining({
+          lead: 'Retrying (2/3) · APIStatusError · in 4s',
+          tone: 'warning',
+          subline: '504 · Upstream gateway timeout',
+        }),
+      }),
     );
     expect(tui.state.footer.render(120).join('\n')).toContain('task');
   });
@@ -3923,18 +3957,49 @@ describe('DaemonTUI commands', () => {
         internal.showStatus('Upload failed', 'error');
         vi.advanceTimersByTime(1_000);
         expect(frame()).toContain('Upload failed');
-        controllerState.turnRetry = { failedAttempt: 1, maxAttempts: 3, delayMs: 400 };
+        controllerState.turnRetry = {
+          failedAttempt: 4,
+          maxAttempts: 5,
+          delayMs: 400,
+          errorName: 'APIConnectionError',
+          errorMessage: '\u001B]52;c;bad\u0007Stream closed with error code NGHTTP2_ENHANCE_YOUR_CALM',
+        };
         vi.advanceTimersByTime(1_000);
-        expect(frame()).toContain('Retrying (attempt 2 of 3) in 1s');
+        const retryFrame = frame();
+        expect(retryFrame).toContain('Retrying (5/5) · APIConnectionError · in 1s');
+        expect(retryFrame).toContain('Stream closed with error code NGHTTP2_ENHANCE_YOUR_CALM');
+        expect(retryFrame).not.toContain('\u001B]52;');
+        controllerState.turnRetry = {
+          failedAttempt: 1,
+          maxAttempts: 5,
+          delayMs: 4_000,
+          errorName: 'APIStatusError',
+          errorMessage: 'Upstream gateway timeout',
+          statusCode: 504,
+        };
+        internal.renderActivityState(controllerState);
+        const statusRetryFrame = frame();
+        expect(statusRetryFrame).toContain('Retrying (2/5) · APIStatusError · in 4s');
+        expect(statusRetryFrame).toContain('504 · Upstream gateway timeout');
         expect(internal.activityTickTimer).toBeUndefined();
         controllerState.resyncing = true;
         internal.renderActivityState(controllerState);
         expect(frame()).toContain('Resyncing session');
         controllerState.resyncFailed = true;
+        controllerState.resyncError = {
+          message: 'Session was not found',
+          code: 40401,
+          requestId: 'req-99',
+          retryable: false,
+        };
         internal.showStatus('Must not hide /reload');
-        expect(frame()).toContain('Session resync failed. Run /reload to retry.');
+        const resyncFrame1 = frame();
+        expect(resyncFrame1).toContain('Session resync failed: Session was not found (code=40401, requestId=req-99).');
+        expect(resyncFrame1).toContain('Run /reload to retry.');
         internal.showStatus('Another error', 'error');
-        expect(frame()).toContain('Session resync failed. Run /reload to retry.');
+        const resyncFrame2 = frame();
+        expect(resyncFrame2).toContain('Session resync failed: Session was not found (code=40401, requestId=req-99).');
+        expect(resyncFrame2).toContain('Run /reload to retry.');
       } finally {
         internal.clearActivityTickTimer();
         internal.clearStatusNotice();

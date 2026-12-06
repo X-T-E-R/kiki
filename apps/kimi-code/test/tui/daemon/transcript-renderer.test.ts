@@ -302,7 +302,7 @@ describe('DaemonTranscriptRenderer', () => {
     const recovered = strip(container.render(100).join('\n'));
     expect(recovered).toContain('Failed durable request');
     expect(recovered).toContain('Prompt failed before delivery');
-    expect(recovered).toContain('Provider refused the saved prompt');
+    expect(recovered).toContain('[500] Provider refused the saved prompt');
     expect(recovered).toContain('Cancelled durable request');
     expect(recovered).toContain('Prompt aborted before delivery');
     expect(recovered).toContain('Held durable request');
@@ -1947,5 +1947,145 @@ describe('DaemonTranscriptRenderer', () => {
 
     renderer.dispose();
     manager.dispose();
+  });
+
+  it('surfaces NoticeBlock errorDetails across create, update, promptless turnTail, and expand while sanitizing escapes', () => {
+    const container = new Container();
+    const renderer = new DaemonTranscriptRenderer(container);
+    const longDetails = [
+      'status=502, code=ERR_HTTP2_STREAM_ERROR, requestId=req-77',
+      'Cause: Stream closed with error code NGHTTP2_ENHANCE_YOUR_CALM',
+      'Line 3 diagnostic detail',
+      'Line 4 deep stack frame only shown expanded',
+    ].join('\n');
+
+    renderer.sync(
+      [
+        {
+          kind: 'notice',
+          id: 'notice-err',
+          turnId: 't1',
+          tone: 'danger',
+          text: 'Connection error.',
+          errorDetails: longDetails,
+        },
+      ],
+      {
+        turnTail: {
+          turnId: 't2',
+          state: 'failed',
+          cancellation: undefined,
+          error: 'Turn failed',
+          errorDetails: 'status=503, upstreamErrorCode=overloaded_error',
+          endedAt: '2026-01-01T00:00:05.000Z',
+          durationMs: 1_000,
+          ttftMs: undefined,
+          usage: undefined,
+          tokensPerSecond: undefined,
+        },
+      },
+    );
+
+    const collapsed = strip(container.render(120).join('\n'));
+    expect(collapsed).toContain('Connection error.');
+    expect(collapsed).toContain('ERR_HTTP2_STREAM_ERROR');
+    expect(collapsed).toContain('NGHTTP2_ENHANCE_YOUR_CALM');
+    expect(collapsed).not.toContain('Line 4 deep stack frame only shown expanded');
+    expect(collapsed).toContain('Turn failed');
+    expect(collapsed).toContain('overloaded_error');
+
+    renderer.setExpanded(true);
+    const expanded = strip(container.render(120).join('\n'));
+    expect(expanded).toContain('Line 4 deep stack frame only shown expanded');
+
+    // In-place notice update must preserve errorDetails and sanitize terminal escapes.
+    renderer.sync([
+      {
+        kind: 'notice',
+        id: 'notice-err',
+        turnId: 't1',
+        tone: 'danger',
+        text: 'Updated \u001B[2Jfailure',
+        errorDetails: '\u001B]52;c;cHduZWQ=\u0007Updated upstream cause',
+      },
+    ]);
+    const updatedRaw = container.render(120).join('\n');
+    expect(updatedRaw).not.toContain('\u001B]52;');
+    expect(updatedRaw).not.toContain('\u001B[2J');
+    const updatedClean = strip(updatedRaw);
+    expect(updatedClean).toContain('Updated failure');
+    expect(updatedClean).toContain('Updated upstream cause');
+  });
+
+  it('surfaces promptOutcome errorDetails in collapsed mode, falls back when error is absent, and shows settled subagent and tool error codes', () => {
+    const container = new Container();
+    const renderer = new DaemonTranscriptRenderer(container);
+    renderer.sync([
+      {
+        kind: 'user',
+        id: 'u-no-error',
+        turnId: 't1',
+        text: 'First prompt',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        promptOutcome: {
+          status: 'failed',
+          delivered: true,
+          errorDetails: 'status=500, cause=Upstream closed stream',
+        },
+      },
+      {
+        kind: 'user',
+        id: 'u-generic-error',
+        turnId: 't2',
+        text: 'Second prompt',
+        createdAt: '2026-01-01T00:00:01.000Z',
+        promptOutcome: {
+          status: 'failed',
+          delivered: true,
+          error: 'Connection error.',
+          errorDetails: 'ERR_HTTP2_STREAM_ERROR: NGHTTP2_ENHANCE_YOUR_CALM',
+        },
+      },
+      {
+        kind: 'subagent',
+        id: 'sub-failed',
+        subagentId: 'child-1',
+        parentAgentId: 'main',
+        parentToolCallId: undefined,
+        name: 'worker',
+        description: 'Run verification',
+        model: undefined,
+        thinkingEffort: undefined,
+        status: 'failed',
+        summary: undefined,
+        error: 'Provider 502 Bad Gateway',
+        endedAt: '2026-01-01T00:00:02.000Z',
+        toolCallCount: 0,
+        transcript: [],
+      },
+      {
+        kind: 'tool',
+        id: 'tool-err-code',
+        toolCallId: 'tc-err-code',
+        name: 'mcp_tool',
+        argsText: '{}',
+        args: {},
+        display: undefined,
+        description: undefined,
+        status: 'error',
+        output: '',
+        isError: true,
+        errorCode: 'codex_mcp_approval_denied',
+        durationMs: 10,
+        progressText: undefined,
+      },
+    ]);
+
+    const collapsed = strip(container.render(120).join('\n'));
+    expect(collapsed).toContain('Reply failed · status=500, cause=Upstream closed stream');
+    expect(collapsed).toContain('Reply failed · Connection error.');
+    expect(collapsed).toContain('ERR_HTTP2_STREAM_ERROR: NGHTTP2_ENHANCE_YOUR_CALM');
+    expect(collapsed).toContain('Provider 502 Bad Gateway');
+    expect(collapsed).toContain('codex_mcp_approval_denied');
   });
 });

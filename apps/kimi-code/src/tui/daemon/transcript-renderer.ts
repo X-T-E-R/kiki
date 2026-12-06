@@ -57,10 +57,16 @@ import { ThinkingComponent } from '#/tui/components/messages/thinking';
 import { ToolCallComponent } from '#/tui/components/messages/tool-call';
 import { TruncatedOutputComponent } from '#/tui/components/messages/tool-renderers/truncated';
 import { UserMessageComponent } from '#/tui/components/messages/user-message';
-import { RESULT_PREVIEW_LINES, SHELL_ERROR_PREVIEW_LINES } from '#/tui/constant/rendering';
+import {
+  COLLAPSED_ERROR_DETAIL_MAX_CHARS,
+  COLLAPSED_ERROR_DETAIL_MAX_LINES,
+  RESULT_PREVIEW_LINES,
+  SHELL_ERROR_PREVIEW_LINES,
+} from '#/tui/constant/rendering';
 import { FOLD_COLLAPSED_MARK, FOLD_EXPANDED_MARK } from '#/tui/constant/symbols';
 import { currentTheme } from '#/tui/theme';
 import type { ToolCallBlockData, ToolResultBlockData } from '#/tui/types';
+import { formatErrorPayload } from '#/tui/utils/event-payload';
 import type { ImageAttachment } from '#/tui/utils/image-attachment-store';
 import { isRenderCacheEnabled } from '#/tui/utils/render-cache';
 import { sanitizeShellOutput } from '#/tui/utils/shell-output';
@@ -305,7 +311,7 @@ export class DaemonTranscriptRenderer {
         promptOutcome: item.admission === 'held' ? undefined : {
           status: item.admission === 'cancelled' ? 'aborted' : 'failed',
           delivered: false,
-          error: item.admission_error?.message,
+          error: item.admission_error === undefined ? undefined : formatAdmissionError(item.admission_error),
         },
       };
       return receipt;
@@ -358,6 +364,7 @@ export class DaemonTranscriptRenderer {
       if (
         component instanceof ToolCallComponent ||
         component instanceof DaemonUserMessageComponent ||
+        component instanceof DaemonNoticeComponent ||
         component instanceof ThinkingComponent ||
         component instanceof ProcessDetail ||
         component instanceof DaemonShellBlockComponent
@@ -919,6 +926,7 @@ export class DaemonTranscriptRenderer {
         mounted.component instanceof ThinkingComponent ||
         mounted.component instanceof ProcessDetail ||
         mounted.component instanceof DaemonShellBlockComponent ||
+        mounted.component instanceof DaemonNoticeComponent ||
         mounted.component instanceof ToolCallComponent
       ) {
         mounted.component.setExpanded(effectiveExpanded);
@@ -955,6 +963,8 @@ export class DaemonTranscriptRenderer {
     } else if (component instanceof DaemonUserMessageComponent) {
       component.setExpanded(effectiveExpanded);
       component.setShowTimestamp(this.showTimestamps);
+    } else if (component instanceof DaemonNoticeComponent) {
+      component.setExpanded(effectiveExpanded);
     }
     const next: MountedBlock = {
       kind: block.kind,
@@ -1003,8 +1013,14 @@ export function createBlockComponent(
       const cleanEvent = sanitizeShellOutput(block.event);
       const cleanMessage = block.message === undefined ? undefined : sanitizeShellOutput(block.message);
       const cleanError = block.error === undefined ? undefined : sanitizeShellOutput(block.error);
+      const errorHeadline =
+        cleanError === undefined ? undefined : cleanError.split(/\r?\n/u, 1)[0]?.trim();
+      const summary =
+        errorHeadline !== undefined && errorHeadline.length > 0
+          ? `${cleanName} · ${cleanEvent} · ${errorHeadline}`
+          : `${cleanName} · ${cleanEvent}`;
       return new ProcessDetail(
-        `${cleanName} · ${cleanEvent}`,
+        summary,
         [cleanName, cleanEvent, cleanMessage, cleanError].filter(Boolean).join('\n'),
         block.error ? 'error' : 'textDim',
         ui,
@@ -1053,12 +1069,7 @@ export function createBlockComponent(
       return new ProcessDetail(heading, `${heading}\n${cleanText}`, 'textDim', ui);
     }
     case 'notice': {
-      const text = sanitizeShellOutput(formatNoticeText(block));
-      return new Text(
-        block.tone === 'danger' ? currentTheme.fg('error', text) : currentTheme.dim(text),
-        2,
-        0,
-      );
+      return new DaemonNoticeComponent(block, expanded);
     }
   }
 }
@@ -1607,7 +1618,7 @@ function formatUserPromptStatus(block: UserBlock, expanded = false): string | un
     const label = outcome.status === 'aborted'
       ? outcome.delivered ? 'Prompt aborted' : 'Prompt aborted before delivery'
       : outcome.delivered ? 'Reply failed' : 'Prompt failed before delivery';
-    const rawDetail = expanded ? (outcome.errorDetails ?? outcome.error) : outcome.error;
+    const rawDetail = formatErrorWithDetails(outcome.error, outcome.errorDetails, expanded);
     const cleanDetail = rawDetail === undefined ? undefined : sanitizeShellOutput(rawDetail);
     const detail = cleanDetail === undefined || cleanDetail.length === 0 ? '' : ` · ${cleanDetail}`;
     return currentTheme.fg(outcome.status === 'failed' ? 'error' : 'warning', `${label}${detail}`);
@@ -1625,6 +1636,46 @@ function formatUserPromptStatus(block: UserBlock, expanded = false): string | un
     return currentTheme.dim(`${label} ${branchLabel}`);
   }
   return undefined;
+}
+
+class DaemonNoticeComponent extends RenderCachedContainer {
+  private readonly text = new Text('', 2, 0);
+  private rendered: string | undefined;
+
+  constructor(
+    private block: NoticeBlock,
+    private expanded = false,
+  ) {
+    super();
+    this.addChild(this.text);
+    this.syncText();
+  }
+
+  update(block: NoticeBlock): void {
+    this.block = block;
+    this.syncText();
+  }
+
+  setExpanded(expanded: boolean): void {
+    if (this.expanded === expanded) return;
+    this.expanded = expanded;
+    this.syncText();
+  }
+
+  override invalidate(): void {
+    super.invalidate();
+    this.syncText(true);
+  }
+
+  private syncText(force = false): void {
+    const clean = sanitizeShellOutput(formatNoticeText(this.block, this.expanded));
+    const styled =
+      this.block.tone === 'danger' ? currentTheme.fg('error', clean) : currentTheme.dim(clean);
+    if (force || styled !== this.rendered) {
+      this.rendered = styled;
+      this.text.setText(styled);
+    }
+  }
 }
 
 class DaemonAssistantMessageComponent extends RenderCachedContainer {
@@ -2054,10 +2105,7 @@ function updateMountedBlock(
       (component as Text).setText(currentTheme.dim(`/${block.name}${block.args === undefined ? '' : ` ${block.args}`}`));
       return;
     case 'notice': {
-      const text = formatNoticeText(block);
-      (component as Text).setText(
-        block.tone === 'danger' ? currentTheme.fg('error', text) : currentTheme.dim(text),
-      );
+      (component as DaemonNoticeComponent).update(block);
       return;
     }
     case 'system':
@@ -2111,11 +2159,16 @@ function toolResultData(
   meta?: ResolvedBlockContinuationMeta,
 ): ToolResultBlockData | undefined {
   if (block.status === 'running') return undefined;
-  const baseOutput = block.output === undefined ? '' : displayValue(block.output);
+  const isError = block.status === 'error' || block.isError === true;
+  let baseOutput = block.output === undefined ? '' : displayValue(block.output);
+  const errorCode = block.errorCode?.trim();
+  if (isError && errorCode !== undefined && errorCode.length > 0 && !baseOutput.includes(errorCode)) {
+    baseOutput = baseOutput.trim().length === 0 ? errorCode : `[${errorCode}] ${baseOutput}`;
+  }
   return {
     tool_call_id: block.toolCallId,
     output: meta?.rangeSuffix === undefined ? baseOutput : `${baseOutput}${meta.rangeSuffix}`,
-    is_error: block.status === 'error' || block.isError === true,
+    is_error: isError,
     note: meta?.note,
     continuationStatus: meta?.continuationStatus,
   };
@@ -2143,7 +2196,13 @@ function formatSubagent(block: Extract<Block, { kind: 'subagent' }>): string {
   const rawDetail = block.description ?? block.summary;
   const cleanName = sanitizeShellOutput(block.name);
   const cleanDetail = rawDetail === undefined ? undefined : sanitizeShellOutput(rawDetail);
-  return `${status} ${currentTheme.boldFg('primary', cleanName)}${cleanDetail === undefined ? '' : currentTheme.dim(` · ${cleanDetail}`)}`;
+  const cleanError =
+    block.error === undefined ? undefined : sanitizeShellOutput(block.error).split(/\r?\n/u, 1)[0]?.trim();
+  const errorSuffix =
+    cleanError !== undefined && cleanError.length > 0 && cleanDetail !== cleanError
+      ? currentTheme.fg('error', ` · ${cleanError}`)
+      : '';
+  return `${status} ${currentTheme.boldFg('primary', cleanName)}${cleanDetail === undefined ? '' : currentTheme.dim(` · ${cleanDetail}`)}${errorSuffix}`;
 }
 
 function disposeComponent(component: Component): void {
@@ -2189,7 +2248,9 @@ function prepareDisplayBlocks(
   const seenRecipes = new Set<string>();
   let lastVisibleId: string | undefined;
   let currentTurnId: string | undefined;
-  let activeTurnFailure: { readonly turnId: string; readonly normError: string } | undefined;
+  let activeTurnFailure:
+    | { readonly turnId: string; readonly normError: string; readonly normFormatted: string }
+    | undefined;
   let pendingFrameDanger: { readonly turnId: string; readonly normError: string } | undefined;
 
   const recordSuppressed = (id: string): void => {
@@ -2222,10 +2283,15 @@ function prepareDisplayBlocks(
         turnId !== undefined &&
         outcome !== undefined &&
         (outcome.status === 'failed' || outcome.status === 'aborted') &&
-        outcome.error !== undefined
+        (outcome.error !== undefined || outcome.errorDetails !== undefined)
       ) {
-        const normError = normalizeFailureText(outcome.error);
-        activeTurnFailure = normError.length > 0 ? { turnId, normError } : undefined;
+        const formatted = formatErrorWithDetails(outcome.error, outcome.errorDetails, false) ?? '';
+        const normFormatted = normalizeFailureText(formatted);
+        const normError = normalizeFailureText(outcome.error ?? formatted);
+        activeTurnFailure =
+          normFormatted.length > 0 || normError.length > 0
+            ? { turnId, normError, normFormatted }
+            : undefined;
       } else {
         activeTurnFailure = undefined;
       }
@@ -2270,14 +2336,20 @@ function prepareDisplayBlocks(
         continue;
       }
       if (!options.expanded && isTurnFailureNotice(block)) {
-        const normNotice = normalizeFailureText(formatNoticeText(block));
+        const normNotice = normalizeFailureText(formatNoticeText(block, false));
         if (normNotice.length > 0) {
           const explicitOutcome = isExplicitTurnOutcomeNotice(block);
+          const hasExtraDetails =
+            block.errorDetails !== undefined &&
+            block.errorDetails.trim().length > 0 &&
+            activeTurnFailure !== undefined &&
+            !activeTurnFailure.normFormatted.includes(normalizeFailureText(block.errorDetails));
           if (
             turnId !== undefined &&
             activeTurnFailure !== undefined &&
             turnId === activeTurnFailure.turnId &&
-            normNotice === activeTurnFailure.normError
+            !hasExtraDetails &&
+            (normNotice === activeTurnFailure.normFormatted || normNotice === activeTurnFailure.normError)
           ) {
             recordSuppressed(block.id);
             continue;
@@ -2439,7 +2511,72 @@ function isTurnFailureNotice(block: NoticeBlock): boolean {
   return block.tone === 'danger' || isExplicitTurnOutcomeNotice(block);
 }
 
-function formatNoticeText(block: NoticeBlock): string {
+function normalizeContainmentText(text: string): string {
+  return text.replaceAll(/\s+/gu, ' ').trim().toLowerCase();
+}
+
+function conciseErrorDetailsPreview(details: string): string {
+  const lines = details
+    .split(/\r?\n/u)
+    .map((line) => line.trimEnd())
+    .filter((line) => line.trim().length > 0);
+  if (lines.length === 0) return '';
+  let preview = lines.slice(0, COLLAPSED_ERROR_DETAIL_MAX_LINES).join('\n');
+  let truncated = lines.length > COLLAPSED_ERROR_DETAIL_MAX_LINES;
+  if (preview.length > COLLAPSED_ERROR_DETAIL_MAX_CHARS) {
+    preview = preview.slice(0, COLLAPSED_ERROR_DETAIL_MAX_CHARS - 1).trimEnd();
+    truncated = true;
+  }
+  return truncated ? `${preview}…` : preview;
+}
+
+function formatErrorWithDetails(
+  primary: string | undefined,
+  errorDetails: string | undefined,
+  expanded: boolean,
+): string | undefined {
+  const cleanPrimary = primary?.trim() ?? '';
+  const cleanDetails = errorDetails?.trim() ?? '';
+  if (cleanPrimary.length === 0 && cleanDetails.length === 0) return undefined;
+  if (cleanDetails.length === 0) return cleanPrimary;
+  if (cleanPrimary.length === 0) {
+    return expanded ? cleanDetails : conciseErrorDetailsPreview(cleanDetails);
+  }
+  const normPrimary = normalizeContainmentText(cleanPrimary);
+  const normDetails = normalizeContainmentText(cleanDetails);
+  if (normPrimary.includes(normDetails)) return cleanPrimary;
+  if (normDetails.includes(normPrimary)) {
+    return expanded ? cleanDetails : conciseErrorDetailsPreview(cleanDetails);
+  }
+  const detailText = expanded ? cleanDetails : conciseErrorDetailsPreview(cleanDetails);
+  return `${cleanPrimary}\n${detailText}`;
+}
+
+function formatAdmissionError(
+  admissionError: NonNullable<import('@kiki/protocol').PromptItem['admission_error']>,
+): string {
+  const extra = admissionError as {
+    readonly code?: unknown;
+    readonly message: string;
+    readonly details?: unknown;
+    readonly cause?: unknown;
+  };
+  const details =
+    typeof extra.details === 'object' && extra.details !== null && !Array.isArray(extra.details)
+      ? (extra.details as Record<string, unknown>)
+      : undefined;
+  if (typeof extra.code === 'number' && Number.isFinite(extra.code)) {
+    return formatErrorPayload({
+      code: extra.code,
+      message: extra.message,
+      details,
+      cause: extra.cause,
+    });
+  }
+  return extra.message;
+}
+
+function formatNoticeText(block: NoticeBlock, expanded = false): string {
   const trimmed = block.text.trim();
   if (block.compactionPhase !== undefined && trimmed === 'compaction') {
     if (block.compactionPhase === 'failed' && block.compactionFailure) {
@@ -2458,7 +2595,7 @@ function formatNoticeText(block: NoticeBlock): string {
     return `Branched from ${block.branchBase.sourceAgentId}`;
   }
   if (trimmed === 'interruption') return 'Interrupted';
-  return block.text;
+  return formatErrorWithDetails(block.text, block.errorDetails, expanded) ?? block.text;
 }
 
 function normalizeFailureText(text: string): string {

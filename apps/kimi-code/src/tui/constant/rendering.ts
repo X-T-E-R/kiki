@@ -32,6 +32,10 @@ export const NARROW_VIEWPORT_WIDTH = 72;
 // provider error bodies (occasionally whole HTML error pages) can't flood
 // the activity pane.
 export const RETRY_DETAIL_MAX_CHARS = 160;
+// Collapsed preview caps for inline errorDetails on notices and prompt outcomes
+// so upstream status/cause stays visible without flooding the viewport.
+export const COLLAPSED_ERROR_DETAIL_MAX_CHARS = 320;
+export const COLLAPSED_ERROR_DETAIL_MAX_LINES = 3;
 // Left indent (cells) for the detail line under the waiting spinner, aligning
 // it with the label text: 1 (the spinner Text's own paddingX) + 2 (moon
 // frame) + 1 (space between frame and label).

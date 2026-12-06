@@ -6,16 +6,17 @@ const UNDICI_GLOBAL_DISPATCHER_SYMBOL = Symbol.for('undici.globalDispatcher.1');
 
 /**
  * Default options for Kiki's dedicated LLM HTTP Agent.
- * Enables ALPN HTTP/2 negotiation (`allowH2: true`) with periodic PING frames
- * so HTTP/2-capable gateways reuse a single healthy session, while disabling
- * HTTP/1.1 idle keep-alive reuse (`pipelining: 0`) so HTTP/1.1 fallback avoids
- * stale-socket half-close races (`UND_ERR_SOCKET` / `ECONNRESET`) without
- * silently replaying non-idempotent POST requests.
+ * Uses HTTP/1.1 (`allowH2: false`) with idle keep-alive reuse disabled
+ * (`pipelining: 0`, sending `Connection: close`) so LLM traffic avoids both
+ * stale HTTP/1.1 keep-alive half-close races (`UND_ERR_SOCKET` / `ECONNRESET`)
+ * without silently replaying non-idempotent POST requests and Node 24 / undici
+ * HTTP/2 client session poisoning (`maxSessionMemory` byte leaks causing
+ * `ERR_HTTP2_STREAM_ERROR: NGHTTP2_ENHANCE_YOUR_CALM` and mid-upload abort
+ * stream orphans).
  */
 export const LLM_HTTP_AGENT_OPTIONS: Readonly<Agent.Options> = Object.freeze({
-  allowH2: true,
+  allowH2: false,
   pipelining: 0,
-  pingInterval: 30_000,
   headersTimeout: 0,
   bodyTimeout: 0,
   connectTimeout: 10_000,
@@ -103,14 +104,67 @@ function createNoTimeoutGlobalDispatcherDelegate(globalDispatcher: Dispatcher): 
   } as Dispatcher;
 }
 
-function fetchWithDispatcher(
+function isPoisonedHttp2SessionError(error: unknown): boolean {
+  const stack: unknown[] = [error];
+  const seen = new Set<unknown>();
+  while (stack.length > 0 && seen.size < 16) {
+    const current = stack.pop();
+    if (current === undefined || current === null || seen.has(current)) continue;
+    seen.add(current);
+    if (typeof current === 'string') {
+      if (
+        current.includes('ERR_HTTP2_STREAM_ERROR') &&
+        (current.includes('NGHTTP2_ENHANCE_YOUR_CALM') || current.includes('NGHTTP2_INTERNAL_ERROR'))
+      ) {
+        return true;
+      }
+      continue;
+    }
+    if (typeof current !== 'object') continue;
+    const record = current as {
+      readonly code?: unknown;
+      readonly message?: unknown;
+      readonly cause?: unknown;
+      readonly errors?: unknown;
+    };
+    const code = typeof record.code === 'string' ? record.code : '';
+    const message = typeof record.message === 'string' ? record.message : '';
+    if (
+      (code === 'ERR_HTTP2_STREAM_ERROR' || message.includes('ERR_HTTP2_STREAM_ERROR')) &&
+      (message.includes('NGHTTP2_ENHANCE_YOUR_CALM') || message.includes('NGHTTP2_INTERNAL_ERROR'))
+    ) {
+      return true;
+    }
+    if (record.cause !== undefined) stack.push(record.cause);
+    if (Array.isArray(record.errors)) {
+      for (const nested of record.errors) stack.push(nested);
+    }
+  }
+  return false;
+}
+
+function retireSharedLlmAgent(failedDispatcher: Dispatcher): void {
+  if (sharedLlmAgent === undefined || sharedLlmAgent !== failedDispatcher) return;
+  const stale = sharedLlmAgent;
+  sharedLlmAgent = undefined;
+  void stale.destroy().catch(() => undefined);
+}
+
+async function fetchWithDispatcher(
   input: Parameters<typeof fetch>[0],
   dispatcher: Dispatcher,
   init?: Parameters<typeof fetch>[1],
 ): Promise<Response> {
   const fetchInit: RequestInit = { ...init };
   Reflect.set(fetchInit, 'dispatcher', dispatcher);
-  return globalThis.fetch(input, fetchInit);
+  try {
+    return await globalThis.fetch(input, fetchInit);
+  } catch (error) {
+    if (isPoisonedHttp2SessionError(error)) {
+      retireSharedLlmAgent(dispatcher);
+    }
+    throw error;
+  }
 }
 
 /** Executes a prepared LLM `Request` using the controlled LLM HTTP Agent when no proxy, custom dispatcher, or stubbed global `fetch` is active. */

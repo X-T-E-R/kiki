@@ -90,13 +90,27 @@ describe('LLM HTTP transport agent and dispatcher compatibility', () => {
     await closeLlmHttpAgent();
   });
 
-  it('negotiates HTTP/2 over ALPN and reuses one healthy session across consecutive POSTs', async () => {
+  it('negotiates HTTP/1.1 with fresh Connection: close sockets on HTTP/2-capable TLS servers and survives an aborted large upload', async () => {
     const tls = createLoopbackTlsCert();
-    const sessions = new Set<object>();
+    const sockets = new Set<object>();
     const versions: string[] = [];
+    const connectionHeaders: Array<string | undefined> = [];
+    let stallUploadStarted: (() => void) | undefined;
+    const uploadStarted = new Promise<void>((resolve) => {
+      stallUploadStarted = resolve;
+    });
     const server = createHttp2SecureServer({ key: tls.key, cert: tls.cert, allowHTTP1: true }, (req, res) => {
       versions.push(req.httpVersion);
-      if (req.stream?.session !== undefined) sessions.add(req.stream.session);
+      sockets.add(req.socket);
+      connectionHeaders.push(req.headers.connection);
+      if (req.url === '/v1/stall-upload') {
+        req.pause();
+        req.on('close', () => {
+          if (!res.writableEnded) res.destroy();
+        });
+        stallUploadStarted?.();
+        return;
+      }
       req.resume();
       req.on('end', () => {
         res.writeHead(200, { 'content-type': 'application/json' });
@@ -117,14 +131,95 @@ describe('LLM HTTP transport agent and dispatcher compatibility', () => {
         expect(response.status).toBe(200);
         expect(await response.json()).toEqual({ ok: true });
       }
-      expect(LLM_HTTP_AGENT_OPTIONS.allowH2).toBe(true);
+      expect(LLM_HTTP_AGENT_OPTIONS.allowH2).toBe(false);
       expect(LLM_HTTP_AGENT_OPTIONS.pipelining).toBe(0);
-      expect(versions).toEqual(['2.0', '2.0', '2.0']);
-      expect(sessions.size).toBe(1);
+      expect(LLM_HTTP_AGENT_OPTIONS.pingInterval).toBeUndefined();
+      expect(versions).toEqual(['1.1', '1.1', '1.1']);
+      expect(connectionHeaders).toEqual(['close', 'close', 'close']);
+      expect(sockets.size).toBe(3);
+
+      const abortController = new AbortController();
+      const largeBody = Buffer.alloc(12 * 1024 * 1024, 0x61);
+      const stalledRequest = llmFetch(
+        new Request(`https://127.0.0.1:${port}/v1/stall-upload`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/octet-stream' },
+          body: largeBody,
+          signal: abortController.signal,
+        }),
+        { dispatcher: agent } as unknown as RequestInit,
+      );
+      await uploadStarted;
+      abortController.abort(new Error('user cancelled upload'));
+      await expect(stalledRequest).rejects.toThrow();
+
+      const followUp = await llmFetch(
+        new Request(`https://127.0.0.1:${port}/v1/messages`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ step: 'after-abort' }),
+        }),
+        { dispatcher: agent } as unknown as RequestInit,
+      );
+      expect(followUp.status).toBe(200);
+      expect(await followUp.json()).toEqual({ ok: true });
+      expect(versions.at(-1)).toBe('1.1');
     } finally {
       await agent.close();
+      for (const socket of sockets) {
+        (socket as { destroy?: () => void }).destroy?.();
+      }
       await new Promise<void>((resolve) => { server.close(() => { resolve(); }); });
     }
+  });
+
+  it('retires and replaces sharedLlmAgent when an HTTP/2 NGHTTP2_ENHANCE_YOUR_CALM or NGHTTP2_INTERNAL_ERROR failure is observed', async () => {
+    const firstShared = getLlmHttpAgent();
+    const destroyFirst = vi.spyOn(firstShared, 'destroy').mockRejectedValueOnce(new Error('already closing'));
+    const calmCause = Object.assign(
+      new Error('Stream closed with error code NGHTTP2_ENHANCE_YOUR_CALM'),
+      { code: 'ERR_HTTP2_STREAM_ERROR' },
+    );
+    const calmError = new TypeError('fetch failed', { cause: calmCause });
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockRejectedValueOnce(calmError));
+
+    await expect(
+      llmFetch(
+        new Request('https://example.test/v1/messages', { method: 'POST', body: '{}' }),
+        { dispatcher: firstShared } as unknown as RequestInit,
+      ),
+    ).rejects.toBe(calmError);
+    expect(destroyFirst).toHaveBeenCalledTimes(1);
+
+    const secondShared = getLlmHttpAgent();
+    expect(secondShared).not.toBe(firstShared);
+
+    const benignCause = Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+    const benignError = new TypeError('fetch failed', { cause: benignCause });
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockRejectedValueOnce(benignError));
+    await expect(
+      llmFetch(
+        new Request('https://example.test/v1/messages', { method: 'POST', body: '{}' }),
+        { dispatcher: secondShared } as unknown as RequestInit,
+      ),
+    ).rejects.toBe(benignError);
+    expect(getLlmHttpAgent()).toBe(secondShared);
+
+    const destroySecond = vi.spyOn(secondShared, 'destroy').mockResolvedValueOnce(undefined);
+    const internalCause = Object.assign(
+      new Error('Stream closed with error code NGHTTP2_INTERNAL_ERROR'),
+      { code: 'ERR_HTTP2_STREAM_ERROR' },
+    );
+    const internalError = new TypeError('fetch failed', { cause: internalCause });
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockRejectedValueOnce(internalError));
+    await expect(
+      llmFetch(
+        new Request('https://example.test/v1/messages', { method: 'POST', body: '{}' }),
+        { dispatcher: secondShared } as unknown as RequestInit,
+      ),
+    ).rejects.toBe(internalError);
+    expect(destroySecond).toHaveBeenCalledTimes(1);
+    expect(getLlmHttpAgent()).not.toBe(secondShared);
   });
 
   it('falls back cleanly to HTTP/1.1 TLS and plain HTTP/1.1 with Connection: close to eliminate stale keep-alive races', async () => {

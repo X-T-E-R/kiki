@@ -1,8 +1,10 @@
 import { RETRY_DETAIL_MAX_CHARS } from '../constant/rendering';
 import type { StepRetryState } from '../types';
+import { sanitizeShellOutput } from './shell-output';
 
 export function formatStepRetryLabel(retry: StepRetryState): string {
-  const base = `Retrying (${retry.nextAttempt}/${retry.maxAttempts}) · ${retry.errorName}`;
+  const errorName = sanitizeShellOutput(retry.errorName).replaceAll(/\s+/g, ' ').trim() || 'Error';
+  const base = `Retrying (${retry.nextAttempt}/${retry.maxAttempts}) · ${errorName}`;
   if (retry.phase === 'attempt') return base;
   const delaySeconds = Math.max(1, Math.ceil(retry.delayMs / 1000));
   return `${base} · in ${delaySeconds}s`;
@@ -10,7 +12,7 @@ export function formatStepRetryLabel(retry: StepRetryState): string {
 
 /** Detail line under the spinner: status code + provider message, single-line, capped. */
 export function formatStepRetryDetail(retry: StepRetryState): string {
-  const message = retry.errorMessage.replaceAll(/\s+/g, ' ').trim();
+  const message = sanitizeShellOutput(retry.errorMessage).replaceAll(/\s+/g, ' ').trim();
   const code = retry.statusCode === undefined ? '' : String(retry.statusCode);
   const detail = [code, message].filter((part) => part.length > 0).join(' · ');
   return detail.length > RETRY_DETAIL_MAX_CHARS

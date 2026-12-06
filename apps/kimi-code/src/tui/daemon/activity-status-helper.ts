@@ -1,7 +1,10 @@
-import type { Block } from '@kiki/session-core/session';
+import type { Block, SessionViewState } from '@kiki/session-core/session';
 
 import type { ActivityLineParts } from '#/tui/components/chrome/activity-line';
 import { STATUS_NOTICE_TTL_MS } from '#/tui/constant/rendering';
+import type { StepRetryState } from '#/tui/types';
+import { sanitizeShellOutput } from '#/tui/utils/shell-output';
+import { formatStepRetryDetail, formatStepRetryLabel } from '#/tui/utils/step-retry';
 
 export interface BusyActivityMessageInput {
   readonly runningTasks: number;
@@ -364,7 +367,49 @@ export function formatWaitingActivityLine(
   };
 }
 
+/** The status line while a provider step retry is backing off between attempts. */
+export function formatRetryActivityLine(
+  retry: StepRetryState,
+  hasDraft: boolean,
+): ActivityLineParts {
+  const detail = formatStepRetryDetail(retry);
+  return {
+    lead: formatStepRetryLabel(retry),
+    tone: 'warning',
+    details: [],
+    hint: hasDraft ? 'Esc twice to interrupt' : 'Esc to interrupt',
+    subline: detail.length > 0 ? detail : undefined,
+    sublineTone: 'error',
+  };
+}
+
+/** Compact single-line diagnostic summary for a session resync failure. */
+export function formatResyncErrorDetail(
+  error: NonNullable<SessionViewState['resyncError']> | undefined,
+): string | undefined {
+  if (error === undefined) return undefined;
+  const cleanMessage = sanitizeShellOutput(error.message).replaceAll(/\s+/gu, ' ').trim();
+  const items: string[] = [];
+  if (error.code !== undefined && !cleanMessage.includes(String(error.code))) {
+    items.push(`code=${String(error.code)}`);
+  }
+  const cleanReqId =
+    error.requestId === undefined
+      ? undefined
+      : sanitizeShellOutput(error.requestId).replaceAll(/\s+/gu, ' ').trim();
+  if (cleanReqId !== undefined && cleanReqId.length > 0 && !cleanMessage.includes(cleanReqId)) {
+    items.push(`requestId=${cleanReqId}`);
+  }
+  if (cleanMessage.length === 0) {
+    return items.length === 0 ? undefined : items.join(', ');
+  }
+  return items.length === 0 ? cleanMessage : `${cleanMessage} (${items.join(', ')})`;
+}
+
 /** Plain-text form of an activity line, kept as the status notice message. */
 export function activityLineText(parts: ActivityLineParts): string {
-  return [parts.lead, ...parts.details, ...(parts.hint === undefined ? [] : [parts.hint])].join(' · ');
+  const primary = [parts.lead, ...parts.details, ...(parts.hint === undefined ? [] : [parts.hint])].join(' · ');
+  return parts.subline === undefined || parts.subline.length === 0
+    ? primary
+    : `${primary}\n${parts.subline}`;
 }

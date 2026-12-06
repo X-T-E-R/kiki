@@ -133,8 +133,9 @@ import type { ApprovalPanelData, QuestionPanelResponse } from '#/tui/interaction
 import { currentTheme, getColorPalette } from '#/tui/theme';
 import { createTUIState, type TUIState } from '#/tui/tui-state';
 import { parseGoalCommand } from '#/tui/commands/goal-parse';
-import type { AppState, KimiTUIOptions } from '#/tui/types';
+import type { AppState, KimiTUIOptions, StepRetryState } from '#/tui/types';
 import { formatErrorMessage } from '#/tui/utils/event-payload';
+import { sanitizeShellOutput } from '#/tui/utils/shell-output';
 import { setMarkdownRenderLatex } from '#/tui/utils/markdown-options';
 import type { ProgramStatusReporter } from '#/tui/utils/program-status';
 import { thinkingEffortForModel } from '#/tui/utils/thinking-config';
@@ -200,6 +201,8 @@ import { DaemonTranscriptRenderer, TranscriptNoteComponent } from './transcript-
 import {
   activityLineText,
   formatBusyActivityLine,
+  formatResyncErrorDetail,
+  formatRetryActivityLine,
   formatWaitingActivityLine,
   resolveStatusNoticePolicy,
   TurnActivityTracker,
@@ -1825,7 +1828,7 @@ export class DaemonTUI {
               maxAttempts: view.turnRetry.maxAttempts,
               delayMs: view.turnRetry.delayMs,
               errorName: view.turnRetry.errorName ?? 'Error',
-              errorMessage: '',
+              errorMessage: view.turnRetry.errorMessage ?? '',
               statusCode: view.turnRetry.statusCode,
               phase: 'backoff',
             },
@@ -1953,11 +1956,19 @@ export class DaemonTUI {
 
     if (view.resyncFailed) {
       currentActivityKind = 'resyncFailed';
-      activityMessage = 'Session resync failed. Run /reload to retry.';
+      const detail = formatResyncErrorDetail(view.resyncError);
+      activityMessage =
+        detail === undefined
+          ? 'Session resync failed. Run /reload to retry.'
+          : `Session resync failed: ${detail}. Run /reload to retry.`;
       activityTone = 'error';
     } else if (view.resyncing) {
       currentActivityKind = 'resyncing';
-      activityMessage = `Resyncing session (attempt ${String(view.resyncAttempt)})…`;
+      const detail = formatResyncErrorDetail(view.resyncError);
+      activityMessage =
+        detail === undefined
+          ? `Resyncing session (attempt ${String(view.resyncAttempt)})…`
+          : `Resyncing session (attempt ${String(view.resyncAttempt)}): ${detail}…`;
     } else if (interaction !== undefined) {
       // awaiting_approval also counts as busy, but the turn is waiting on the
       // user, not working: say so instead of "Working" with a running clock.
@@ -1968,7 +1979,17 @@ export class DaemonTUI {
       );
     } else if (view.turnRetry !== undefined) {
       currentActivityKind = 'retry';
-      activityMessage = `Retrying (attempt ${String(view.turnRetry.failedAttempt + 1)} of ${String(view.turnRetry.maxAttempts)}) in ${String(Math.max(1, Math.ceil(view.turnRetry.delayMs / 1_000)))}s`;
+      this.activityHasDraft = this.state.editor.getText().length > 0;
+      const retryState: StepRetryState = {
+        nextAttempt: view.turnRetry.failedAttempt + 1,
+        maxAttempts: view.turnRetry.maxAttempts,
+        delayMs: view.turnRetry.delayMs,
+        errorName: view.turnRetry.errorName ?? 'Error',
+        errorMessage: view.turnRetry.errorMessage ?? '',
+        statusCode: view.turnRetry.statusCode,
+        phase: 'backoff',
+      };
+      activityLine = formatRetryActivityLine(retryState, this.activityHasDraft);
     } else if (view.busy) {
       currentActivityKind = 'busy';
       const runningTasks = view.tasks?.filter((task) => task.status === 'running').length ?? 0;
@@ -2009,7 +2030,7 @@ export class DaemonTUI {
       this.state.activityContainer.clear();
       this.state.activityContainer.addChild(new Spacer(1));
       this.state.activityContainer.addChild(
-        new Text(currentTheme.fg('error', activityMessage!), 0, 0),
+        new Text(currentTheme.fg('error', sanitizeShellOutput(activityMessage!)), 0, 0),
       );
       this.state.ui.requestRender();
       return;
@@ -6013,7 +6034,7 @@ export class DaemonTUI {
     this.state.activityContainer.addChild(
       normalizedOptions.activity !== undefined
         ? new ActivityLineComponent(normalizedOptions.activity)
-        : new Text(currentTheme.fg(tone === 'error' ? 'error' : 'textDim', message), 0, 0),
+        : new Text(currentTheme.fg(tone === 'error' ? 'error' : 'textDim', sanitizeShellOutput(message)), 0, 0),
     );
     this.state.ui.requestRender();
   }

@@ -8,6 +8,7 @@ import {
 
 import { FOLD_COLLAPSED_MARK, FOLD_EXPANDED_MARK, STATUS_BULLET } from '#/tui/constant/symbols';
 import { currentTheme } from '#/tui/theme';
+import { sanitizeShellOutput } from '#/tui/utils/shell-output';
 
 export interface LiveSubagentRowData {
   readonly blockId: string;
@@ -90,8 +91,11 @@ export class LiveSubagentCardComponent implements Component, MouseRoutable {
     const marker = this.data.expanded
       ? currentTheme.fg('primary', FOLD_EXPANDED_MARK)
       : currentTheme.fg('textMuted', FOLD_COLLAPSED_MARK);
-    const desc = this.data.description ? currentTheme.dim(` · ${this.data.description}`) : '';
-    const lead = `  ${marker} ${statusBadge(this.data.status, this.data.isLive)} ${currentTheme.boldFg('primary', this.data.name)}${desc}`;
+    const cleanName = sanitizeShellOutput(this.data.name);
+    const cleanDesc =
+      this.data.description === undefined ? undefined : sanitizeShellOutput(this.data.description);
+    const desc = cleanDesc ? currentTheme.dim(` · ${cleanDesc}`) : '';
+    const lead = `  ${marker} ${statusBadge(this.data.status, this.data.isLive)} ${currentTheme.boldFg('primary', cleanName)}${desc}`;
     let headerLine = lead;
     let inspectStartCol = -1;
     let inspectEndCol = -1;
@@ -116,14 +120,15 @@ export class LiveSubagentCardComponent implements Component, MouseRoutable {
 
     const lines = ['', headerLine];
     if (this.data.error !== undefined && this.data.error.length > 0) {
-      const errFirst = this.data.error.split(/\r?\n/u, 1)[0] ?? this.data.error;
+      const cleanError = sanitizeShellOutput(this.data.error);
+      const errFirst = cleanError.split(/\r?\n/u, 1)[0] ?? cleanError;
       lines.push(truncateToWidth(`      ${currentTheme.fg('error', `Error: ${errFirst}`)}`, safeWidth, '…'));
     } else if (hasDistinctActivity(this.data.status, this.data.activity)) {
-      lines.push(truncateToWidth(`      ${currentTheme.dim(this.data.activity)}`, safeWidth, '…'));
+      lines.push(truncateToWidth(`      ${currentTheme.dim(sanitizeShellOutput(this.data.activity))}`, safeWidth, '…'));
     }
 
     if (this.data.expanded && this.data.summary !== undefined && this.data.summary.length > 0) {
-      for (const rawLine of this.data.summary.split(/\r?\n/u)) {
+      for (const rawLine of sanitizeShellOutput(this.data.summary).split(/\r?\n/u)) {
         lines.push(truncateToWidth(`      ${currentTheme.dim(rawLine)}`, safeWidth, '…'));
       }
     }
@@ -226,8 +231,11 @@ export class LiveSubagentGroupComponent implements Component, MouseRoutable {
       const childMarker = row.expanded
         ? currentTheme.fg('primary', FOLD_EXPANDED_MARK)
         : currentTheme.fg('textMuted', FOLD_COLLAPSED_MARK);
-      const desc = row.description ? currentTheme.dim(` · ${row.description}`) : '';
-      const lead = `  ${currentTheme.dim(branch)} ${childMarker} ${statusBadge(row.status, row.isLive)} ${currentTheme.fg('primary', row.name)}${desc}`;
+      const cleanRowName = sanitizeShellOutput(row.name);
+      const cleanRowDesc =
+        row.description === undefined ? undefined : sanitizeShellOutput(row.description);
+      const desc = cleanRowDesc ? currentTheme.dim(` · ${cleanRowDesc}`) : '';
+      const lead = `  ${currentTheme.dim(branch)} ${childMarker} ${statusBadge(row.status, row.isLive)} ${currentTheme.fg('primary', cleanRowName)}${desc}`;
 
       let rowLine = lead;
       let inspectStartCol = -1;
@@ -255,17 +263,18 @@ export class LiveSubagentGroupComponent implements Component, MouseRoutable {
       lines.push(rowLine);
 
       if (row.error !== undefined && row.error.length > 0) {
-        const firstErr = row.error.split(/\r?\n/u, 1)[0] ?? row.error;
+        const cleanRowError = sanitizeShellOutput(row.error);
+        const firstErr = cleanRowError.split(/\r?\n/u, 1)[0] ?? cleanRowError;
         lines.push(
           truncateToWidth(`  ${currentTheme.dim(cont)}  ${currentTheme.fg('error', `Error: ${firstErr}`)}`, safeWidth, '…'),
         );
       } else if (row.isLive && hasDistinctActivity(row.status, row.activity)) {
         lines.push(
-          truncateToWidth(`  ${currentTheme.dim(cont)}  ${currentTheme.dim(row.activity)}`, safeWidth, '…'),
+          truncateToWidth(`  ${currentTheme.dim(cont)}  ${currentTheme.dim(sanitizeShellOutput(row.activity))}`, safeWidth, '…'),
         );
       }
       if (row.expanded && row.summary !== undefined && row.summary.length > 0) {
-        for (const rawLine of row.summary.split(/\r?\n/u).slice(0, 6)) {
+        for (const rawLine of sanitizeShellOutput(row.summary).split(/\r?\n/u).slice(0, 6)) {
           lines.push(truncateToWidth(`  ${currentTheme.dim(cont)}  ${currentTheme.dim(rawLine)}`, safeWidth, '…'));
         }
       }

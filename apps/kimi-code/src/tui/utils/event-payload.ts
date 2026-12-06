@@ -99,11 +99,18 @@ export function formatErrorMessage(error: unknown): string {
       cause: error.cause,
     });
   }
-  return error instanceof Error ? error.message : String(error);
+  if (error instanceof Error) {
+    return formatGenericErrorRecord(error);
+  }
+  if (typeof error === 'object' && error !== null) {
+    const formatted = formatGenericErrorRecord(error);
+    if (formatted !== undefined) return formatted;
+  }
+  return String(error);
 }
 
 interface ErrorPayloadLike {
-  readonly code: string;
+  readonly code: string | number;
   readonly message: string;
   readonly details?: Record<string, unknown>;
   readonly cause?: unknown;
@@ -111,47 +118,163 @@ interface ErrorPayloadLike {
 
 export function formatErrorPayload(error: ErrorPayloadLike): string {
   const filteredMessage = formatProviderFilteredMessage(error.details);
-  if (filteredMessage !== undefined) return `[${error.code}] ${filteredMessage}`;
-  const causeMessage = readCauseMessage(error.cause);
+  if (filteredMessage !== undefined) return `[${String(error.code)}] ${filteredMessage}`;
+  const causeSummary = formatCauseChain(error.cause);
   const rawBaseMessage =
     error.message === 'The provider request ended without an observed outcome.' &&
-    causeMessage !== undefined
-      ? `${causeMessage} (${error.message})`
+    causeSummary !== undefined
+      ? `${causeSummary} (${error.message})`
       : error.message;
   const promotedCause = summarizeUpstreamCause(rawBaseMessage, error.details);
   const normalizedOuter = rawBaseMessage.replaceAll(/\s+/g, ' ').trim();
-  const baseMessage =
+  let baseMessage =
     promotedCause === undefined
       ? rawBaseMessage
       : normalizedOuter.length > 0 && normalizedOuter !== promotedCause
         ? `${promotedCause} (${normalizedOuter})`
         : promotedCause;
+  if (
+    causeSummary !== undefined &&
+    error.message !== 'The provider request ended without an observed outcome.' &&
+    !baseMessage.includes(causeSummary)
+  ) {
+    baseMessage = baseMessage.length > 0 ? `${baseMessage} — ${causeSummary}` : causeSummary;
+  }
   const diagnosticSuffix = formatDiagnosticSuffix(error.details, baseMessage);
-  return `[${error.code}] ${baseMessage}${diagnosticSuffix}`;
+  return `[${String(error.code)}] ${baseMessage}${diagnosticSuffix}`;
 }
 
-function readCauseMessage(cause: unknown): string | undefined {
-  if (typeof cause === 'string' && cause.trim().length > 0) return cause.trim();
-  if (typeof cause === 'object' && cause !== null && 'message' in cause) {
-    const msg = (cause as { message?: unknown }).message;
-    if (typeof msg === 'string' && msg.trim().length > 0) return msg.trim();
-  }
+function asPlainRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function readNumericStatus(record: Record<string, unknown>): number | undefined {
+  const value = record['statusCode'] ?? record['status'] ?? record['upstreamStatus'];
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function readErrorCodeValue(record: Record<string, unknown>): string | undefined {
+  const value = record['code'];
+  if (typeof value === 'string' && value.trim().length > 0) return value.trim();
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
   return undefined;
 }
 
-function formatDiagnosticSuffix(
+function formatGenericErrorRecord(error: Error): string;
+function formatGenericErrorRecord(error: object): string | undefined;
+function formatGenericErrorRecord(error: object): string | undefined {
+  const record = error as Record<string, unknown>;
+  const rawMessage = typeof record['message'] === 'string' ? record['message'].trim() : '';
+  const fallbackName = error instanceof Error ? (error.name || 'Error') : '';
+  if (rawMessage.length === 0 && fallbackName.length === 0) return undefined;
+
+  const details = asPlainRecord(record['details']);
+  const baseInput = rawMessage.length > 0 ? rawMessage : fallbackName;
+  const promotedCause = summarizeUpstreamCause(baseInput, details);
+  const normalizedOuter = baseInput.replaceAll(/\s+/g, ' ').trim();
+  let text =
+    promotedCause === undefined
+      ? baseInput
+      : normalizedOuter.length > 0 && normalizedOuter !== promotedCause
+        ? `${promotedCause} (${normalizedOuter})`
+        : promotedCause;
+
+  const causeSummary = formatCauseChain(record['cause']);
+  if (causeSummary !== undefined && !text.includes(causeSummary)) {
+    text = `${text} — ${causeSummary}`;
+  }
+
+  const items: string[] = [];
+  const status = readNumericStatus(record);
+  if (status !== undefined && !text.includes(String(status))) {
+    items.push(`status=${String(status)}`);
+  }
+  const code = readErrorCodeValue(record);
+  if (code !== undefined && !text.includes(code)) {
+    items.push(`code=${code}`);
+  }
+  const reason = stringDetail(record, 'reason')?.trim();
+  if (
+    reason !== undefined &&
+    reason.length > 0 &&
+    (code !== undefined || reason.includes('.')) &&
+    !text.includes(reason)
+  ) {
+    items.push(`reason=${reason}`);
+  }
+  const requestId = stringDetail(record, 'requestId')?.trim();
+  if (requestId !== undefined && requestId.length > 0 && !text.includes(requestId)) {
+    items.push(`requestId=${requestId}`);
+  }
+  const detailItems = collectDiagnosticItems(details, `${text} ${items.join(' ')}`);
+  items.push(...detailItems);
+  return items.length === 0 ? text : `${text} (${items.join(', ')})`;
+}
+
+function formatCauseChain(cause: unknown): string | undefined {
+  const parts: string[] = [];
+  const seen = new Set<unknown>();
+  let current: unknown = cause;
+  while (current !== undefined && current !== null && parts.length < 4 && !seen.has(current)) {
+    seen.add(current);
+    if (typeof current === 'string') {
+      const trimmed = current.trim();
+      if (trimmed.length > 0 && !parts.some((part) => part.includes(trimmed))) {
+        parts.push(trimmed);
+      }
+      break;
+    }
+    if (typeof current !== 'object') break;
+    const record = current as Record<string, unknown>;
+    const message = typeof record['message'] === 'string' ? record['message'].trim() : '';
+    const code = readErrorCodeValue(record);
+    const status = readNumericStatus(record);
+    const meta: string[] = [];
+    if (status !== undefined && !message.includes(String(status))) {
+      meta.push(`status=${String(status)}`);
+    }
+    if (code !== undefined && !message.includes(code)) {
+      meta.push(`code=${code}`);
+    }
+    const label =
+      message.length > 0
+        ? meta.length > 0
+          ? `${message} (${meta.join(', ')})`
+          : message
+        : meta.length > 0
+          ? meta.join(', ')
+          : '';
+    if (label.length > 0 && !parts.some((part) => part.includes(label))) {
+      parts.push(label);
+    }
+    current = record['cause'];
+  }
+  return parts.length === 0 ? undefined : parts.join(' → ');
+}
+
+function collectDiagnosticItems(
   details: Record<string, unknown> | undefined,
   message: string,
-): string {
-  if (details === undefined) return '';
+): string[] {
+  if (details === undefined) return [];
   const items: string[] = [];
-  const status = details['statusCode'] ?? details['upstreamStatus'];
-  if (typeof status === 'number' && !message.includes(String(status))) {
+  const status = readNumericStatus(details);
+  if (status !== undefined && !message.includes(String(status))) {
     items.push(`status=${String(status)}`);
   }
   const upstreamCode = stringDetail(details, 'upstreamErrorCode');
   if (upstreamCode !== undefined && !message.includes(upstreamCode)) {
     items.push(`code=${upstreamCode}`);
+  }
+  const networkCode = stringDetail(details, 'networkErrorCode');
+  if (
+    networkCode !== undefined &&
+    networkCode !== upstreamCode &&
+    !message.includes(networkCode)
+  ) {
+    items.push(`code=${networkCode}`);
   }
   const upstreamType = stringDetail(details, 'upstreamErrorType');
   if (
@@ -169,6 +292,14 @@ function formatDiagnosticSuffix(
   if (traceId !== undefined && !message.includes(traceId)) {
     items.push(`traceId=${traceId}`);
   }
+  return items;
+}
+
+function formatDiagnosticSuffix(
+  details: Record<string, unknown> | undefined,
+  message: string,
+): string {
+  const items = collectDiagnosticItems(details, message);
   return items.length === 0 ? '' : ` (${items.join(', ')})`;
 }
 
