@@ -296,9 +296,30 @@ export class DaemonTranscriptRenderer {
             createdAt: tail.endedAt,
           }
         : undefined;
+    const heldAdmissionErrors = new Map<string, string>();
+    for (const item of ingress) {
+      if (item.admission === 'held' && item.admission_error !== undefined) {
+        heldAdmissionErrors.set(item.prompt_id, formatAdmissionError(item.admission_error));
+      }
+    }
+    const baseBlocks =
+      heldAdmissionErrors.size === 0
+        ? blocks
+        : blocks.map((block) => {
+            if (
+              block.kind !== 'user' ||
+              block.steerStatus !== 'held' ||
+              block.promptId === undefined ||
+              block.admissionError !== undefined
+            ) {
+              return block;
+            }
+            const admissionError = heldAdmissionErrors.get(block.promptId);
+            return admissionError === undefined ? block : { ...block, admissionError };
+          });
     const receipts: UserBlock[] = ingress.filter((item) =>
       (item.admission === 'failed' || item.admission === 'cancelled' || item.admission === 'held') &&
-      !blocks.some((block) => block.kind === 'user' && block.promptId === item.prompt_id),
+      !baseBlocks.some((block) => block.kind === 'user' && block.promptId === item.prompt_id),
     ).map((item) => {
       const admissionError =
         item.admission_error === undefined ? undefined : formatAdmissionError(item.admission_error);
@@ -321,9 +342,9 @@ export class DaemonTranscriptRenderer {
     });
     this.lastBlocks =
       promptlessTailFailure === undefined && receipts.length === 0
-        ? blocks
+        ? baseBlocks
         : [
-            ...blocks,
+            ...baseBlocks,
             ...(promptlessTailFailure === undefined ? [] : [promptlessTailFailure]),
             ...receipts,
           ];
@@ -1817,6 +1838,14 @@ interface ShellBlockViewData {
 }
 
 const SHELL_ESC_OR_C1_RE = /[\u001B\u0090\u0098\u009B\u009D\u009E\u009F]/;
+const CLOSED_CONTROL_STRING_RE =
+  /\u001B\][\s\S]*?(?:\u0007|\u001B\\)|\u009D[\s\S]*?(?:\u0007|\u009C)|\u001B[P_^X][\s\S]*?\u001B\\|[\u0090\u0098\u009E\u009F][\s\S]*?\u009C/g;
+const CONTROL_STRING_OPENER_RE = /\u001B[\]P_^X]|[\u0090\u0098\u009D\u009E\u009F]/;
+
+function hasOpenShellControlString(text: string): boolean {
+  if (!CONTROL_STRING_OPENER_RE.test(text)) return false;
+  return CONTROL_STRING_OPENER_RE.test(text.replace(CLOSED_CONTROL_STRING_RE, ''));
+}
 
 function firstLineAndHiddenCount(text: string): { readonly firstLine: string; readonly hiddenLines: number } {
   let end = text.length;
@@ -1928,6 +1957,7 @@ class DaemonShellBlockComponent implements Component, MouseRoutable {
   private rawCommand: string | undefined;
   private rawOutput: string;
   private sanitizedOutput: string;
+  private openControlString: boolean;
   private expanded: boolean;
   private onToggleExpanded: ((expanded: boolean) => void) | undefined;
   private readonly expandedOutputWrapper = new IncrementalWrappedLines({ indent: 2 });
@@ -1962,6 +1992,7 @@ class DaemonShellBlockComponent implements Component, MouseRoutable {
     this.rawCommand = block.command;
     this.rawOutput = `${block.output}${meta?.rangeSuffix ?? ''}`;
     this.sanitizedOutput = sanitizeShellOutput(this.rawOutput);
+    this.openControlString = hasOpenShellControlString(this.rawOutput);
     this.data = buildShellBlockViewData(
       block,
       meta,
@@ -1974,15 +2005,18 @@ class DaemonShellBlockComponent implements Component, MouseRoutable {
   updateFromBlock(block: ShellBlock, meta?: ResolvedBlockContinuationMeta): void {
     const nextRawOutput = `${block.output}${meta?.rangeSuffix ?? ''}`;
     if (nextRawOutput !== this.rawOutput) {
+      const delta = nextRawOutput.slice(this.rawOutput.length);
       if (
         this.rawOutput.length > 0 &&
         nextRawOutput.startsWith(this.rawOutput) &&
-        !SHELL_ESC_OR_C1_RE.test(nextRawOutput.slice(this.rawOutput.length)) &&
+        !this.openControlString &&
+        !SHELL_ESC_OR_C1_RE.test(delta) &&
         !SHELL_ESC_OR_C1_RE.test(this.rawOutput.slice(-64))
       ) {
-        this.sanitizedOutput += sanitizeShellOutput(nextRawOutput.slice(this.rawOutput.length));
+        this.sanitizedOutput += sanitizeShellOutput(delta);
       } else {
         this.sanitizedOutput = sanitizeShellOutput(nextRawOutput);
+        this.openControlString = hasOpenShellControlString(nextRawOutput);
       }
       this.rawOutput = nextRawOutput;
     }

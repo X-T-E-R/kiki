@@ -2234,4 +2234,75 @@ describe('DaemonTranscriptRenderer', () => {
     expect(strip(second.join('\n'))).toContain('step 25 trailing');
     expect(strip(second.join('\n'))).not.toContain('step 1 ');
   });
+
+  it('retains durable ingress diagnostics on a single held row when a local steer echo owns the same promptId', () => {
+    const container = new Container();
+    const renderer = new DaemonTranscriptRenderer(container);
+    const heldEcho: Block = {
+      kind: 'user',
+      id: 'user-held-echo-1',
+      promptId: 'prompt-held-echo-1',
+      userMessageId: 'prompt-held-echo-1',
+      text: 'Switch to the new test plan now',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      steerStatus: 'held',
+    };
+    const ingress: PromptItem[] = [
+      {
+        prompt_id: 'prompt-held-echo-1',
+        user_message_id: 'prompt-held-echo-1',
+        status: 'pending',
+        content: [{ type: 'text', text: 'Switch to the new test plan now' }],
+        created_at: '2026-01-01T00:00:00.000Z',
+        admission: 'held',
+        admission_error: {
+          code: 40928,
+          message: 'Delivery uncertain during switch',
+          cause: 'HTTP/2 stream reset (code=ERR_HTTP2_STREAM_ERROR)',
+          details: { statusCode: 503, requestId: 'req-held-echo-9' },
+        },
+      },
+    ];
+
+    renderer.sync([heldEcho], ingress);
+    expect(container.children).toHaveLength(1);
+    const rendered = strip(container.render(240).join('\n'));
+    expect(rendered).toContain(
+      'On hold · [40928] Delivery uncertain during switch — HTTP/2 stream reset (code=ERR_HTTP2_STREAM_ERROR) (status=503, requestId=req-held-echo-9) · review saved prompt',
+    );
+    expect(rendered.match(/Switch to the new test plan now/g)).toHaveLength(1);
+  });
+
+  it('strips long BEL-terminated OSC titles split across shell snapshots identically to one-shot rendering', () => {
+    const firstChunk = `before\n\u001B]0;${'T'.repeat(90)}`;
+    const fullOutput = `${firstChunk}SUFFIX_MUST_NOT_LEAK\u0007after\n`;
+
+    const streamedContainer = new Container();
+    const streamedRenderer = new DaemonTranscriptRenderer(streamedContainer);
+    const baseShell = {
+      kind: 'shell' as const,
+      id: 'shell-split-osc',
+      commandId: 'cmd-split-osc',
+      command: 'echo title',
+      output: firstChunk,
+      done: false,
+      isError: false,
+      turnId: 't1',
+    };
+    streamedRenderer.sync([baseShell]);
+    streamedRenderer.setExpanded(true);
+    streamedContainer.children[0]!.render(80);
+    streamedRenderer.sync([{ ...baseShell, output: fullOutput, done: true }]);
+    const streamedLines = strip(streamedContainer.children[0]!.render(80).join('\n'));
+
+    const oneShotContainer = new Container();
+    const oneShotRenderer = new DaemonTranscriptRenderer(oneShotContainer);
+    oneShotRenderer.sync([{ ...baseShell, output: fullOutput, done: true }]);
+    oneShotRenderer.setExpanded(true);
+    const oneShotLines = strip(oneShotContainer.children[0]!.render(80).join('\n'));
+
+    expect(streamedLines).not.toContain('SUFFIX_MUST_NOT_LEAK');
+    expect(streamedLines).toContain('after');
+    expect(streamedLines).toBe(oneShotLines);
+  });
 });
