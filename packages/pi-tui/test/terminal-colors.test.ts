@@ -1,5 +1,5 @@
 import assert from "node:assert";
-import { describe, it } from "node:test";
+import { describe, it, mock } from "node:test";
 import {
 	type Component,
 	isOsc10ForegroundColorResponse,
@@ -7,6 +7,7 @@ import {
 	parseOsc10ForegroundColor,
 	parseOsc11BackgroundColor,
 	parseTerminalColorSchemeReport,
+	StdinBuffer,
 	type Terminal,
 	type TUI,
 	TuiMainScreen,
@@ -404,6 +405,79 @@ describe("TUI.queryTerminalForegroundColor", () => {
 		} finally {
 			tui.stop();
 		}
+	});
+
+	it("reassembles split OSC 10/11 replies across timeout boundaries and ignores bracketed paste", async () => {
+		mock.timers.enable({ apis: ["setTimeout"] });
+		const terminal = new TestTerminal();
+		const tui: TUI = new TuiMainScreen(terminal);
+		const component = new InputRecorder();
+		const stdinBuffer = new StdinBuffer({ timeout: 50, escapeTimeout: 30 });
+		stdinBuffer.on("data", (seq) => terminal.sendInput(seq));
+		stdinBuffer.on("paste", (content) => terminal.sendInput(`\x1b[200~${content}\x1b[201~`));
+
+		tui.addChild(component);
+		tui.setFocus(component);
+		tui.start();
+		try {
+			// Split across StdinBuffer's 50ms sequence timeout: ESC ] 11 ; #262 then 70ms later 626\x07
+			const bgQuery = tui.queryTerminalBackgroundColor({ timeoutMs: 1000 });
+			stdinBuffer.process("\x1b]11;#262");
+			mock.timers.tick(70);
+			stdinBuffer.process("626\x07");
+
+			assert.deepStrictEqual(await bgQuery, { r: 38, g: 38, b: 38 });
+			assert.deepStrictEqual(component.inputs, []);
+
+			// Split after lone ESC (30ms escape timeout) followed by ]10;rgb:eeee/eeee/eeee\x07
+			const fgQuery = tui.queryTerminalForegroundColor({ timeoutMs: 1000 });
+			stdinBuffer.process("\x1b");
+			mock.timers.tick(35); // lone ESC flushes at 30ms (divergence #9 preserved)
+			stdinBuffer.process("]10;rgb:eeee/eeee/eeee\x07");
+
+			assert.deepStrictEqual(await fgQuery, { r: 238, g: 238, b: 238 });
+			assert.deepStrictEqual(component.inputs, ["\x1b"]);
+
+			// Bracketed paste containing literal ]10;? passes through completely untouched along with subsequent keys
+			component.inputs.length = 0;
+			stdinBuffer.process("\x1b[200~printf '\\e]10;?\\a'\x1b[201~");
+			stdinBuffer.process("next\r");
+			assert.deepStrictEqual(component.inputs, [
+				"\x1b[200~printf '\\e]10;?\\a'\x1b[201~",
+				"n",
+				"e",
+				"x",
+				"t",
+				"\r",
+			]);
+		} finally {
+			stdinBuffer.destroy();
+			tui.stop();
+			mock.timers.reset();
+		}
+	});
+
+	it("does not write OSC or DSR queries after stop and cancels in-flight DSR queries on stop", async () => {
+		const terminal = new TestTerminal();
+		const tui: TUI = new TuiMainScreen(terminal);
+		tui.start();
+
+		const inFlightScheme = tui.queryTerminalColorScheme({ timeoutMs: 5000 });
+		const inFlightFg = tui.queryTerminalForegroundColor({ timeoutMs: 5000 });
+		const inFlightBg = tui.queryTerminalBackgroundColor({ timeoutMs: 5000 });
+
+		terminal.writes.length = 0;
+		tui.stop();
+
+		assert.strictEqual(await inFlightScheme, undefined);
+		assert.strictEqual(await inFlightFg, undefined);
+		assert.strictEqual(await inFlightBg, undefined);
+
+		terminal.writes.length = 0;
+		assert.strictEqual(await tui.queryTerminalForegroundColor({ timeoutMs: 100 }), undefined);
+		assert.strictEqual(await tui.queryTerminalBackgroundColor({ timeoutMs: 100 }), undefined);
+		assert.strictEqual(await tui.queryTerminalColorScheme({ timeoutMs: 100 }), undefined);
+		assert.deepStrictEqual(terminal.writes, []);
 	});
 });
 

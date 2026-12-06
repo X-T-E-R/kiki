@@ -98,6 +98,8 @@ export { ProcessTerminal, type Terminal } from "./terminal.ts";
 export {
 	isOsc10ForegroundColorResponse,
 	isOsc11BackgroundColorResponse,
+	isPartialOscColorResponse,
+	matchLeadingOscColorResponse,
 	parseOsc10ForegroundColor,
 	parseOsc11BackgroundColor,
 	parseTerminalColorSchemeReport,

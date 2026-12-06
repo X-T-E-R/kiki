@@ -41,14 +41,6 @@ export const OSC10_RESPONSE_PREFIX = `${ESC}]10;`;
 export const OSC10_RESPONSE_PREFIX_NO_ESC = ']10;';
 export const OSC11_RESPONSE_PREFIX = `${ESC}]11;`;
 export const OSC11_RESPONSE_PREFIX_NO_ESC = ']11;';
-export const OSC_COLOR_RESPONSE_PREFIXES = [
-  OSC10_RESPONSE_PREFIX,
-  OSC11_RESPONSE_PREFIX,
-] as const;
-export const OSC_COLOR_RESPONSE_NO_ESC_PREFIXES = [
-  OSC10_RESPONSE_PREFIX_NO_ESC,
-  OSC11_RESPONSE_PREFIX_NO_ESC,
-] as const;
 
 // Keep notification/title payloads bounded so terminal tabs and desktop
 // notifications stay readable.

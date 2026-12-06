@@ -57,10 +57,28 @@ function parseOscRgbColorPayload(payload: string): RgbColor | undefined {
 
 const OSC10_FOREGROUND_COLOR_RESPONSE_PATTERN = /^\x1b\]10;([^\x07\x1b]*)(?:\x07|\x1b\\)$/i;
 const OSC11_BACKGROUND_COLOR_RESPONSE_PATTERN = /^\x1b\]11;([^\x07\x1b]*)(?:\x07|\x1b\\)$/i;
+const LEADING_OSC_COLOR_RESPONSE_PATTERN =
+	/^\x1b\]1[01];[^\x07\x1b]*(?:\x07|\x1b\\)|^\]1[01];(?:rgba?:[0-9a-f]{1,4}\/[0-9a-f]{1,4}\/[0-9a-f]{1,4}(?:\/[0-9a-f]{1,4})?|#(?:[0-9a-f]{12}|[0-9a-f]{9}|[0-9a-f]{6}|[0-9a-f]{3}))(?:\x07|\x1b\\)/i;
+const PARTIAL_OSC_COLOR_WITH_ESC_PATTERN =
+	/^\x1b\](?:1(?:[01](?:;(?:r(?:g(?:b(?:a?)?)?)?|rgb:(?:[0-9a-f]{1,4}\/){0,2}[0-9a-f]{0,4}\x1b?|rgba:(?:[0-9a-f]{1,4}\/){0,3}[0-9a-f]{0,4}\x1b?|#[0-9a-f]{0,12}\x1b?)?)?)?)?$/i;
+const PARTIAL_OSC_COLOR_NO_ESC_PATTERN =
+	/^\]1[01];(?:rgb:(?:[0-9a-f]{1,4}\/){0,2}[0-9a-f]{0,4}\x1b?|rgba:(?:[0-9a-f]{1,4}\/){0,3}[0-9a-f]{0,4}\x1b?|#[0-9a-f]{0,12}\x1b?)$/i;
 const COLOR_SCHEME_REPORT_PATTERN = /^(?:\x1b\[\?997;(1|2)n)+$/;
 
 export function isOsc10ForegroundColorResponse(data: string): boolean {
 	return OSC10_FOREGROUND_COLOR_RESPONSE_PATTERN.test(data);
+}
+
+export function isPartialOscColorResponse(data: string): boolean {
+	if (data.length < 2) {
+		return false;
+	}
+	return PARTIAL_OSC_COLOR_WITH_ESC_PATTERN.test(data) || PARTIAL_OSC_COLOR_NO_ESC_PATTERN.test(data);
+}
+
+export function matchLeadingOscColorResponse(data: string): string | undefined {
+	const match = LEADING_OSC_COLOR_RESPONSE_PATTERN.exec(data);
+	return match?.[0];
 }
 
 export function parseOsc10ForegroundColor(data: string): RgbColor | undefined {

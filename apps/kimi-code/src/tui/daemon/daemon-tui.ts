@@ -317,7 +317,7 @@ export class DaemonTUI {
   private readonly lazyCacheInFlight = new Set<string>();
   private readonly lazyCacheFetchedAt = new Map<string, number>();
   private configPersistChain: Promise<void> = Promise.resolve();
-  private themePreviewGeneration = 0;
+  private themeChangeGeneration = 0;
   private mcpAuthAbort: AbortController | undefined;
   private startupOverridesPending = true;
   private runModel: string | undefined;
@@ -5033,26 +5033,26 @@ export class DaemonTUI {
   private showThemePicker(): void {
     const snapshotPalette = currentTheme.palette;
     const snapshotTheme = this.state.appState.theme;
-    const baseGen = ++this.themePreviewGeneration;
+    ++this.themeChangeGeneration;
 
     const picker = new ThemeSelectorComponent({
       currentValue: snapshotTheme,
       onHighlightChange: (candidate) => {
-        const gen = ++this.themePreviewGeneration;
+        const gen = ++this.themeChangeGeneration;
         void this.resolveThemePalette(candidate)
           .then((palette) => {
-            if (this.themePreviewGeneration !== gen || this.stopped) return;
+            if (this.themeChangeGeneration !== gen || this.stopped) return;
             currentTheme.setPalette(palette);
             this.state.ui.invalidate();
             this.state.ui.requestRender(true);
           })
           .catch((error: unknown) => {
-            if (this.themePreviewGeneration !== gen) return;
+            if (this.themeChangeGeneration !== gen) return;
             this.showStatus(`Theme preview failed: ${formatErrorMessage(error)}`, 'error');
           });
       },
       onSelect: (theme) => {
-        this.themePreviewGeneration = baseGen + 10_000;
+        ++this.themeChangeGeneration;
         this.restoreEditor();
         void this.applyTheme(theme, true).catch((error: unknown) => {
           currentTheme.setPalette(snapshotPalette);
@@ -5062,7 +5062,7 @@ export class DaemonTUI {
         });
       },
       onCancel: () => {
-        this.themePreviewGeneration = baseGen + 10_000;
+        ++this.themeChangeGeneration;
         currentTheme.setPalette(snapshotPalette);
         this.setAppState({ theme: snapshotTheme });
         this.state.ui.invalidate();
@@ -5090,7 +5090,9 @@ export class DaemonTUI {
     if (theme === 'auto') {
       if (this.stopped) return getBuiltInPalette('dark');
       if (this.state.screenController.isStarted()) {
-        const resolved = await resolveLiveTerminalTheme(this.state.ui);
+        const resolved = await resolveLiveTerminalTheme(this.state.ui, {
+          isActive: () => !this.stopped && this.state.screenController.isStarted(),
+        });
         return getBuiltInPalette(resolved);
       }
       return getColorPalette('auto');
@@ -5120,8 +5122,9 @@ export class DaemonTUI {
       this.showStatus(this.state.appState.theme);
       return;
     }
+    const gen = ++this.themeChangeGeneration;
     const palette = await this.resolveThemePalette(theme as AppState['theme']);
-    if (this.stopped) return;
+    if (this.stopped || this.themeChangeGeneration !== gen) return;
     currentTheme.setPalette(palette);
     this.setAppState({ theme: theme as AppState['theme'] });
     if (persist) {

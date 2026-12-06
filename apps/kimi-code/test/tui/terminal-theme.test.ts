@@ -10,6 +10,7 @@ import { DEFAULT_TUI_CONFIG } from '#/tui/config';
 import {
   OSC10_QUERY,
   OSC11_QUERY,
+  QUERY_TERMINAL_THEME,
   TERMINAL_FOCUS_IN,
 } from '#/tui/constant/terminal';
 import { DaemonTUI } from '#/tui/daemon/daemon-tui';
@@ -317,6 +318,41 @@ describe('terminal theme input parsing & live tracking', () => {
     expect(inputState.oscBuffer).toBe('');
   });
 
+  it('never strips or buffers inside bracketed paste and never swallows non-color ]10;? or mismatched keys', () => {
+    const onTheme = vi.fn();
+    const inputState = createTerminalThemeInputState();
+
+    // Whole bracketed paste containing literal ]10;? passes through verbatim
+    const pastePayload = "\u001B[200~printf '\\e]10;?\\a'\u001B[201~";
+    expect(handleTerminalThemeInput(pastePayload, onTheme, inputState)).toBeUndefined();
+    expect(inputState.oscBuffer).toBe('');
+    expect(inputState.inBracketedPaste).toBe(false);
+
+    // Subsequent keys are never swallowed
+    expect(handleTerminalThemeInput('next\r', onTheme, inputState)).toBeUndefined();
+
+    // Split bracketed paste across chunks containing even a valid-looking OSC 11 string passes through untouched
+    expect(handleTerminalThemeInput('\u001B[200~echo \u001B]11;#262626\u0007', onTheme, inputState)).toBeUndefined();
+    expect(inputState.inBracketedPaste).toBe(true);
+    expect(handleTerminalThemeInput(' done\u001B[201~', onTheme, inputState)).toBeUndefined();
+    expect(inputState.inBracketedPaste).toBe(false);
+    expect(onTheme).not.toHaveBeenCalled();
+
+    // Bare ]10;? outside paste is never buffered
+    expect(handleTerminalThemeInput(']10;?', onTheme, inputState)).toBeUndefined();
+    expect(inputState.oscBuffer).toBe('');
+
+    // Partial color prefix followed by invalid character releases buffered text + incoming key immediately
+    expect(handleTerminalThemeInput('\u001B]11;#262', onTheme, inputState)).toEqual({
+      consume: true,
+    });
+    expect(handleTerminalThemeInput('z', onTheme, inputState)).toEqual({
+      data: '\u001B]11;#262z',
+    });
+    expect(inputState.oscBuffer).toBe('');
+    expect(handleTerminalThemeInput('next', onTheme, inputState)).toBeUndefined();
+  });
+
   it('tracks Mode 2031 notifications and debounced resize re-probes on real TuiMainScreen', async () => {
     vi.useFakeTimers();
     const terminal = new MockTerminal();
@@ -408,6 +444,22 @@ describe('terminal theme input parsing & live tracking', () => {
       });
       await vi.advanceTimersByTimeAsync(120);
       await expect(defaultPromise).resolves.toBe('dark');
+
+      // 5. Stopping UI during live probe must NOT fall through and write CSI ? 996 n
+      terminal.writes.length = 0;
+      let started = true;
+      const stoppedPromise = resolveLiveTerminalTheme(ui, {
+        timeoutMs: 250,
+        settleGraceMs: 40,
+        isActive: () => started,
+      });
+      expect(terminal.writes).toContain(OSC10_QUERY);
+      expect(terminal.writes).toContain(OSC11_QUERY);
+      terminal.writes.length = 0;
+      started = false;
+      ui.stop();
+      await expect(stoppedPromise).resolves.toBe('dark');
+      expect(terminal.writes).not.toContain(QUERY_TERMINAL_THEME);
     } finally {
       ui.stop();
     }
@@ -633,6 +685,59 @@ describe('DaemonTUI live auto-theme switching', () => {
     terminal.sendInput('\u001B');
     expect(currentTheme.palette).toBe(lightColors);
     expect(tui.state.appState.theme).toBe('light');
+  });
+
+  it('prevents stale /theme auto from overwriting newer explicit /theme light, open ThemeSelector, or writing DSR after ui.stop', async () => {
+    vi.useFakeTimers();
+    currentTheme.setPalette(darkColors);
+    const { tui, terminal, internal } = await startMockDaemonTui('dark');
+    const persistSpy = vi.spyOn(
+      tui as unknown as { persistTuiConfigPatch: (patch: { theme: string }) => void },
+      'persistTuiConfigPatch',
+    );
+
+    // 1. Start `/theme auto` (in-flight live probe), then supersede with `/theme light`
+    const staleAutoPromise = internal.applyTheme('auto', true);
+    await internal.applyTheme('light', true);
+    expect(tui.state.appState.theme).toBe('light');
+    expect(currentTheme.palette).toBe(lightColors);
+    expect(persistSpy).toHaveBeenCalledTimes(1);
+    expect(persistSpy).toHaveBeenLastCalledWith({ theme: 'light' });
+
+    // Stale probe finishes returning dark — must NOT overwrite palette, appState, or tui.toml
+    terminal.sendInput('\u001B]10;#eeeeee\u0007');
+    terminal.sendInput('\u001B]11;#262626\u0007');
+    await staleAutoPromise;
+    expect(tui.state.appState.theme).toBe('light');
+    expect(currentTheme.palette).toBe(lightColors);
+    expect(persistSpy).toHaveBeenCalledTimes(1);
+
+    // 2. Start `/theme auto`, then open ThemeSelector before probe finishes — picker must not be clobbered
+    persistSpy.mockClear();
+    const pendingAutoBeforePicker = internal.applyTheme('auto', true);
+    internal.showThemePicker();
+    terminal.sendInput('\u001B]10;#eeeeee\u0007');
+    terminal.sendInput('\u001B]11;#262626\u0007');
+    await pendingAutoBeforePicker;
+    expect(tui.state.appState.theme).toBe('light');
+    expect(currentTheme.palette).toBe(lightColors);
+    expect(persistSpy).not.toHaveBeenCalled();
+    terminal.sendInput('\u001B'); // close picker
+
+    // 3. Bracketed paste with literal ]10;? reaches editor intact along with subsequent keys
+    terminal.sendInput("\u001B[200~printf '\\e]10;?\\a'\u001B[201~");
+    terminal.sendInput(' ');
+    terminal.sendInput('next');
+    expect(tui.state.editor.getText()).toBe("printf '\\e]10;?\\a' next");
+
+    // 4. Stopping UI (like openExternalEditor) during pending /theme auto must NOT write CSI ? 996 n
+    terminal.writes.length = 0;
+    const autoDuringStop = internal.applyTheme('auto', false);
+    expect(terminal.writes).toContain(OSC10_QUERY);
+    terminal.writes.length = 0;
+    tui.state.ui.stop({ preserveScreen: true });
+    await autoDuringStop;
+    expect(terminal.writes).not.toContain(QUERY_TERMINAL_THEME);
   });
 });
 

@@ -11,6 +11,8 @@ import type { Terminal } from "./terminal.ts";
 import {
 	isOsc10ForegroundColorResponse,
 	isOsc11BackgroundColorResponse,
+	isPartialOscColorResponse,
+	matchLeadingOscColorResponse,
 	parseOsc10ForegroundColor,
 	parseOsc11BackgroundColor,
 	parseTerminalColorSchemeReport,
@@ -51,6 +53,10 @@ export interface Component {
 
 export type TuiInputListenerResult = { consume?: boolean; data?: string } | undefined;
 export type TuiInputListener = (data: string) => TuiInputListenerResult;
+const BRACKETED_PASTE_START = "\x1b[200~";
+const BRACKETED_PASTE_END = "\x1b[201~";
+const OSC_COLOR_FRAGMENT_TIMEOUT_MS = 150;
+
 type PendingOscColorQuery = {
 	settled: boolean;
 	resolve: ((rgb: RgbColor | undefined) => void) | undefined;
@@ -358,6 +364,10 @@ export abstract class TuiBase extends Container implements TUI {
 	protected stopped = false;
 	private pendingOsc10ForegroundQueries: PendingOscColorQuery[] = [];
 	private pendingOsc11BackgroundQueries: PendingOscColorQuery[] = [];
+	private pendingColorSchemeQueries = new Set<() => void>();
+	private oscColorReplyBuffer = "";
+	private oscColorReplyTimer: NodeJS.Timeout | undefined;
+	private inBracketedPaste = false;
 	private terminalResizeListeners = new Set<() => void>();
 	private terminalColorSchemeListeners = new Set<(scheme: TerminalColorScheme) => void>();
 	private terminalColorSchemeNotificationsEnabled = false;
@@ -782,8 +792,11 @@ export abstract class TuiBase extends Container implements TUI {
 	stop(options: TuiStopOptions = {}): void {
 		this.stopped = true;
 		this.cancelRenderTimer();
+		this.clearOscColorReplyBuffer();
+		this.inBracketedPaste = false;
 		this.cancelPendingOscColorQueries(this.pendingOsc10ForegroundQueries);
 		this.cancelPendingOscColorQueries(this.pendingOsc11BackgroundQueries);
+		this.cancelPendingColorSchemeQueries();
 		if (this.terminalColorSchemeNotificationsEnabled) {
 			this.terminal.write("\x1b[?2031l");
 		}
@@ -856,16 +869,108 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	private handleTerminalInput(data: string): void {
-		if (this.consumeOsc10ForegroundResponse(data)) {
+		if (this.inBracketedPaste || data.includes(BRACKETED_PASTE_START)) {
+			if (this.oscColorReplyBuffer.length > 0) {
+				const pending = this.oscColorReplyBuffer;
+				this.clearOscColorReplyBuffer();
+				this.dispatchTerminalInput(pending);
+			}
+			this.updateBracketedPasteState(data);
+			this.dispatchTerminalInput(data);
 			return;
 		}
-		if (this.consumeOsc11BackgroundResponse(data)) {
+
+		if (this.oscColorReplyBuffer.length > 0) {
+			const candidate = this.oscColorReplyBuffer + data;
+			const leadingOsc = matchLeadingOscColorResponse(candidate);
+			if (leadingOsc !== undefined) {
+				this.clearOscColorReplyBuffer();
+				this.consumeNormalizedOscColorResponse(leadingOsc);
+				const trailing = candidate.slice(leadingOsc.length);
+				if (trailing.length > 0) {
+					this.handleTerminalInput(trailing);
+				}
+				return;
+			}
+			if (isPartialOscColorResponse(candidate)) {
+				this.setOscColorReplyBuffer(candidate);
+				return;
+			}
+			const pending = this.oscColorReplyBuffer;
+			this.clearOscColorReplyBuffer();
+			this.dispatchTerminalInput(pending);
+			this.handleTerminalInput(data);
 			return;
 		}
+
+		const leadingOsc = matchLeadingOscColorResponse(data);
+		if (leadingOsc !== undefined) {
+			this.consumeNormalizedOscColorResponse(leadingOsc);
+			const trailing = data.slice(leadingOsc.length);
+			if (trailing.length > 0) {
+				this.handleTerminalInput(trailing);
+			}
+			return;
+		}
+
+		if (isPartialOscColorResponse(data)) {
+			this.setOscColorReplyBuffer(data);
+			return;
+		}
+
 		if (this.consumeTerminalColorSchemeReport(data)) {
 			return;
 		}
 
+		this.dispatchTerminalInput(data);
+	}
+
+	private updateBracketedPasteState(data: string): void {
+		let pos = 0;
+		while (pos < data.length) {
+			if (!this.inBracketedPaste) {
+				const startIdx = data.indexOf(BRACKETED_PASTE_START, pos);
+				if (startIdx === -1) return;
+				this.inBracketedPaste = true;
+				pos = startIdx + BRACKETED_PASTE_START.length;
+			} else {
+				const endIdx = data.indexOf(BRACKETED_PASTE_END, pos);
+				if (endIdx === -1) return;
+				this.inBracketedPaste = false;
+				pos = endIdx + BRACKETED_PASTE_END.length;
+			}
+		}
+	}
+
+	private setOscColorReplyBuffer(value: string): void {
+		this.clearOscColorReplyTimer();
+		this.oscColorReplyBuffer = value;
+		this.oscColorReplyTimer = setTimeout(() => {
+			this.oscColorReplyTimer = undefined;
+			if (this.stopped || this.oscColorReplyBuffer.length === 0) return;
+			const flushed = this.oscColorReplyBuffer;
+			this.oscColorReplyBuffer = "";
+			this.dispatchTerminalInput(flushed);
+		}, OSC_COLOR_FRAGMENT_TIMEOUT_MS);
+	}
+
+	private clearOscColorReplyTimer(): void {
+		if (!this.oscColorReplyTimer) return;
+		clearTimeout(this.oscColorReplyTimer);
+		this.oscColorReplyTimer = undefined;
+	}
+
+	private clearOscColorReplyBuffer(): void {
+		this.clearOscColorReplyTimer();
+		this.oscColorReplyBuffer = "";
+	}
+
+	private consumeNormalizedOscColorResponse(sequence: string): boolean {
+		const normalized = sequence.startsWith("\x1b") ? sequence : `\x1b${sequence}`;
+		return this.consumeOsc10ForegroundResponse(normalized) || this.consumeOsc11BackgroundResponse(normalized);
+	}
+
+	private dispatchTerminalInput(data: string): void {
 		if (this.inputListeners.size > 0) {
 			let current = data;
 			for (const listener of this.inputListeners) {
@@ -1405,19 +1510,31 @@ export abstract class TuiBase extends Container implements TUI {
 		});
 	}
 
+	private cancelPendingColorSchemeQueries(): void {
+		for (const cancel of [...this.pendingColorSchemeQueries]) {
+			cancel();
+		}
+		this.pendingColorSchemeQueries.clear();
+	}
+
 	/**
 	 * Query the terminal's color-scheme preference with DSR (`CSI ? 996 n`).
 	 * Terminals that support the color palette notification protocol reply with
 	 * `CSI ? 997 ; 1 n` for dark or `CSI ? 997 ; 2 n` for light.
 	 */
 	queryTerminalColorScheme({ timeoutMs }: { timeoutMs: number }): Promise<TerminalColorScheme | undefined> {
+		if (this.stopped) {
+			return Promise.resolve(undefined);
+		}
 		return new Promise((resolve) => {
 			let settled = false;
 			let timer: NodeJS.Timeout | undefined;
 			let unsubscribe: () => void = () => {};
+			const cancel = () => settle(undefined);
 			const settle = (scheme: TerminalColorScheme | undefined) => {
 				if (settled) return;
 				settled = true;
+				this.pendingColorSchemeQueries.delete(cancel);
 				if (timer) {
 					clearTimeout(timer);
 					timer = undefined;
@@ -1426,8 +1543,9 @@ export abstract class TuiBase extends Container implements TUI {
 				resolve(scheme);
 			};
 
+			this.pendingColorSchemeQueries.add(cancel);
 			unsubscribe = this.onTerminalColorSchemeChange(settle);
-			timer = setTimeout(() => settle(undefined), timeoutMs);
+			timer = setTimeout(cancel, timeoutMs);
 			this.terminal.write("\x1b[?996n");
 		});
 	}

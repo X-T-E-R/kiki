@@ -1,9 +1,8 @@
-import type { RgbColor, TUI } from '@kiki/pi-tui';
+import { isPartialOscColorResponse, type RgbColor, type TUI } from '@kiki/pi-tui';
 
 import {
+  ESC,
   OSC_COLOR_RESPONSE,
-  OSC_COLOR_RESPONSE_NO_ESC_PREFIXES,
-  OSC_COLOR_RESPONSE_PREFIXES,
   TERMINAL_THEME_DARK,
   TERMINAL_THEME_DETECT_SETTLE_GRACE_MS,
   TERMINAL_THEME_INPUT_BUFFER_MAX_LENGTH,
@@ -30,6 +29,8 @@ export {
 } from '#/tui/constant/terminal';
 
 const TERMINAL_THEME_REPORT_GLOBAL = /\u001B\[\?997;(1|2)n/g;
+const BRACKETED_PASTE_START = '\u001B[200~';
+const BRACKETED_PASTE_END = '\u001B[201~';
 
 export function hasTerminalThemeReport(data: string): boolean {
   return data.includes(TERMINAL_THEME_DARK) || data.includes(TERMINAL_THEME_LIGHT);
@@ -37,6 +38,7 @@ export function hasTerminalThemeReport(data: string): boolean {
 
 export interface TerminalThemeInputState {
   oscBuffer: string;
+  inBracketedPaste: boolean;
 }
 
 export type TerminalThemeInputResult =
@@ -47,7 +49,7 @@ export type TerminalThemeInputResult =
   | undefined;
 
 export function createTerminalThemeInputState(): TerminalThemeInputState {
-  return { oscBuffer: '' };
+  return { oscBuffer: '', inBracketedPaste: false };
 }
 
 export function handleTerminalThemeInput(
@@ -55,34 +57,89 @@ export function handleTerminalThemeInput(
   onTheme: (theme: ResolvedTheme) => void,
   inputState: TerminalThemeInputState = createTerminalThemeInputState(),
 ): TerminalThemeInputResult {
+  const hadBuffered = inputState.oscBuffer !== '';
+  let output = '';
+  let pos = 0;
+
+  while (pos < data.length) {
+    if (inputState.inBracketedPaste) {
+      const endIdx = data.indexOf(BRACKETED_PASTE_END, pos);
+      if (endIdx === -1) {
+        output += data.slice(pos);
+        break;
+      }
+      const afterEnd = endIdx + BRACKETED_PASTE_END.length;
+      output += data.slice(pos, afterEnd);
+      inputState.inBracketedPaste = false;
+      pos = afterEnd;
+      continue;
+    }
+
+    const startIdx = data.indexOf(BRACKETED_PASTE_START, pos);
+    const segment = startIdx === -1 ? data.slice(pos) : data.slice(pos, startIdx);
+    if (segment.length > 0) {
+      output += processNonPasteSegment(segment, onTheme, inputState);
+    }
+
+    if (startIdx === -1) break;
+
+    if (inputState.oscBuffer !== '') {
+      output += inputState.oscBuffer;
+      inputState.oscBuffer = '';
+    }
+    output += BRACKETED_PASTE_START;
+    inputState.inBracketedPaste = true;
+    pos = startIdx + BRACKETED_PASTE_START.length;
+  }
+
+  if (!hadBuffered && inputState.oscBuffer === '' && output === data) {
+    return undefined;
+  }
+  return resultFromRemaining(output);
+}
+
+function processNonPasteSegment(
+  segment: string,
+  onTheme: (theme: ResolvedTheme) => void,
+  inputState: TerminalThemeInputState,
+): string {
   if (inputState.oscBuffer !== '') {
-    const candidate = `${inputState.oscBuffer}${data}`;
+    const candidate = `${inputState.oscBuffer}${segment}`;
     const stripped = stripOscColorAndSchemeReports(candidate, onTheme);
     if (stripped !== candidate) {
       inputState.oscBuffer = '';
       const partialStart = findPartialOscColorStart(stripped);
       if (partialStart !== -1) {
         inputState.oscBuffer = stripped.slice(partialStart);
-        return resultFromRemaining(stripped.slice(0, partialStart));
+        return stripped.slice(0, partialStart);
       }
-      return resultFromRemaining(stripped);
+      return stripped;
     }
 
-    inputState.oscBuffer =
-      candidate.length > TERMINAL_THEME_INPUT_BUFFER_MAX_LENGTH ? '' : candidate;
-    return { consume: true };
+    if (
+      isPartialOscColorResponse(candidate) &&
+      candidate.length <= TERMINAL_THEME_INPUT_BUFFER_MAX_LENGTH
+    ) {
+      inputState.oscBuffer = candidate;
+      return '';
+    }
+
+    inputState.oscBuffer = '';
+    const partialStart = findPartialOscColorStart(candidate);
+    if (partialStart > 0) {
+      inputState.oscBuffer = candidate.slice(partialStart);
+      return candidate.slice(0, partialStart);
+    }
+    return candidate;
   }
 
-  const remaining = stripOscColorAndSchemeReports(data, onTheme);
+  const remaining = stripOscColorAndSchemeReports(segment, onTheme);
   const partialStart = findPartialOscColorStart(remaining);
   if (partialStart !== -1) {
     inputState.oscBuffer = remaining.slice(partialStart);
-    return resultFromRemaining(remaining.slice(0, partialStart));
+    return remaining.slice(0, partialStart);
   }
-
-  if (remaining !== data) return resultFromRemaining(remaining);
-
-  return undefined;
+  return remaining;
 }
 
 function stripOscColorAndSchemeReports(
@@ -127,25 +184,13 @@ function stripOscColorAndSchemeReports(
 }
 
 function findPartialOscColorStart(data: string): number {
-  let best = -1;
-  for (const prefix of OSC_COLOR_RESPONSE_PREFIXES) {
-    const idx = data.indexOf(prefix);
-    if (idx !== -1 && (best === -1 || idx < best)) best = idx;
-  }
-  for (const prefix of OSC_COLOR_RESPONSE_NO_ESC_PREFIXES) {
-    const idx = data.indexOf(prefix);
-    if (idx !== -1 && (best === -1 || idx < best)) best = idx;
-  }
-  if (best !== -1) return best;
-
   for (let i = 0; i < data.length; i++) {
-    const suffix = data.slice(i);
-    if (suffix.length <= 1) continue;
-    for (const prefix of OSC_COLOR_RESPONSE_PREFIXES) {
-      if (prefix.startsWith(suffix)) return i;
+    const ch = data[i];
+    if (ch !== ESC && ch !== ']') continue;
+    if (isPartialOscColorResponse(data.slice(i))) {
+      return i;
     }
   }
-
   return -1;
 }
 
@@ -237,12 +282,14 @@ export interface ResolveLiveTerminalThemeOptions {
   readonly timeoutMs?: number;
   readonly settleGraceMs?: number;
   readonly colorFgBg?: string;
+  readonly isActive?: () => boolean;
 }
 
 export async function resolveLiveTerminalTheme(
   ui: LiveTerminalThemeQueryTarget,
   options: ResolveLiveTerminalThemeOptions = {},
 ): Promise<ResolvedTheme> {
+  if (options.isActive?.() === false) return 'dark';
   const timeoutMs = options.timeoutMs ?? TERMINAL_THEME_LIVE_QUERY_TIMEOUT_MS;
   const fromColors = await queryLiveTerminalColorsTheme(
     ui,
@@ -250,6 +297,7 @@ export async function resolveLiveTerminalTheme(
     options.settleGraceMs ?? TERMINAL_THEME_DETECT_SETTLE_GRACE_MS,
   );
   if (fromColors !== null) return fromColors;
+  if (options.isActive?.() === false) return 'dark';
 
   const fromScheme = await ui.queryTerminalColorScheme({ timeoutMs }).catch(() => undefined);
   if (fromScheme !== undefined) return fromScheme;

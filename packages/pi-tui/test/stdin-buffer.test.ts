@@ -416,6 +416,21 @@ describe("StdinBuffer", () => {
 				"y",
 			]);
 		});
+
+		it("preserves ESC-less OSC 10/11 color replies without buffering bare ]10;?", () => {
+			processInput("]10;rgb:eeee/eeee/eeee\x07");
+			assert.deepStrictEqual(emittedSequences, ["]10;rgb:eeee/eeee/eeee\x07"]);
+
+			emittedSequences.length = 0;
+			processInput("]11;#262");
+			assert.deepStrictEqual(emittedSequences, []);
+			processInput("626\x07");
+			assert.deepStrictEqual(emittedSequences, ["]11;#262626\x07"]);
+
+			emittedSequences.length = 0;
+			processInput("]10;?");
+			assert.deepStrictEqual(emittedSequences, ["]", "1", "0", ";", "?"]);
+		});
 	});
 
 	describe("Edge Cases", () => {
