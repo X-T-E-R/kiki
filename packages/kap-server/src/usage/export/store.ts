@@ -721,15 +721,26 @@ export class UsageExportStore {
       return { acknowledged, rejected, remaining };
     });
   }
-  releaseBatch(id: string, batch: string, quarantine = false): void {
+  releaseBatch(id: string, batch: string, quarantine = false, remoteUncertain = false): void {
     this.transaction(() => {
-      this.stmt("UPDATE outbox SET state=?,batch=NULL WHERE dest=? AND batch=? AND state='inflight'").run(quarantine ? 'quarantined' : 'pending', id, batch);
+      const nextBatch = quarantine && remoteUncertain ? 'remote-uncertain' : null;
+      this.stmt("UPDATE outbox SET state=?,batch=? WHERE dest=? AND batch=? AND state='inflight'").run(quarantine ? 'quarantined' : 'pending', nextBatch, id, batch);
       this.stmt('DELETE FROM batches WHERE dest=? AND batch=?').run(id, batch);
       if (!quarantine) {
         this.stmt("DELETE FROM bucket_origins WHERE kind='outbox' AND dest=? AND (bucket,revision) IN (SELECT bucket,revision FROM outbox WHERE dest=? AND state='pending' AND revision < (SELECT MAX(newer.revision) FROM outbox newer WHERE newer.dest=outbox.dest AND newer.bucket=outbox.bucket AND +newer.state='pending'))").run(id, id);
         this.stmt("DELETE FROM outbox WHERE dest=? AND state='pending' AND revision < (SELECT MAX(newer.revision) FROM outbox newer WHERE newer.dest=outbox.dest AND newer.bucket=outbox.bucket AND +newer.state='pending')").run(id);
       }
     });
+  }
+  hasSupersededReplace(id: string, batch: UsageExportBatch): boolean {
+    const versionStmt = this.stmt('SELECT item FROM versions WHERE dest=? AND bucket=?');
+    for (const item of batch.items) {
+      if (item.operation !== 'replace') continue;
+      const row = versionStmt.get(id, item.bucket_id) as Row | undefined;
+      if (row === undefined) continue;
+      if (usageExportItemSchema.parse(JSON.parse(String(row['item']))).operation === 'delete') return true;
+    }
+    return false;
   }
   withdraw(id: string): void {
     this.transaction(() => {
@@ -742,7 +753,7 @@ export class UsageExportStore {
   }
   retryQuarantined(id: string): void {
     this.transaction(() => {
-      this.stmt("UPDATE outbox SET state='pending',batch=NULL WHERE dest=? AND state='quarantined'").run(id);
+      this.stmt("UPDATE outbox SET state='pending',batch=NULL WHERE dest=? AND state='quarantined' AND (batch IS NULL OR batch!='remote-uncertain')").run(id);
       this.stmt("DELETE FROM bucket_origins WHERE kind='outbox' AND dest=? AND (bucket,revision) IN (SELECT bucket,revision FROM outbox WHERE dest=? AND state='pending' AND revision < (SELECT MAX(newer.revision) FROM outbox newer WHERE newer.dest=outbox.dest AND newer.bucket=outbox.bucket AND +newer.state='pending'))").run(id, id);
       this.stmt("DELETE FROM outbox WHERE dest=? AND state='pending' AND revision < (SELECT MAX(newer.revision) FROM outbox newer WHERE newer.dest=outbox.dest AND newer.bucket=outbox.bucket AND +newer.state='pending')").run(id);
     });
@@ -771,9 +782,9 @@ export class UsageExportStore {
   }
   exportQueue(id: string): UsageExportItem[] { return (this.stmt('SELECT item FROM outbox WHERE dest=? ORDER BY created,bucket,revision').all(id) as Row[]).map((row) => usageExportItemSchema.parse(JSON.parse(String(row['item'])))); }
   ack(id: string, bucket: string): { revision: number; hash: string } | undefined { const row = this.stmt('SELECT revision,hash FROM acknowledgements WHERE dest=? AND bucket=?').get(id, bucket) as Row | undefined; return row === undefined ? undefined : { revision: Number(row['revision']), hash: String(row['hash']) }; }
-  acknowledgedRelated(id: string, batch: UsageExportBatch): { acknowledged: UsageExportItem; current: UsageExportItem | null; sameBucket: boolean; mappingVersion: string | null }[] {
+  acknowledgedRelated(id: string, batch: UsageExportBatch): { acknowledged: UsageExportItem; current: UsageExportItem | null; sameBucket: boolean; mappingVersion: string | null; uncertain: boolean }[] {
     if (batch.items.length === 0) return [];
-    const result: { acknowledged: UsageExportItem; current: UsageExportItem | null; sameBucket: boolean; mappingVersion: string | null }[] = [];
+    const result: { acknowledged: UsageExportItem; current: UsageExportItem | null; sameBucket: boolean; mappingVersion: string | null; uncertain: boolean }[] = [];
     const versionStmt = this.stmt('SELECT item FROM versions WHERE dest=? AND bucket=?');
     const outboxOriginStmt = this.stmt('SELECT origins FROM outbox WHERE dest=? AND bucket=? AND revision=?');
     const batchByBucket = new Map<string, UsageExportItem[]>();
@@ -799,10 +810,28 @@ export class UsageExportStore {
       const slice = originList.slice(offset, offset + 200);
       const placeholders = slice.map(() => '?').join(',');
       const rows = this.db
-        .prepare(`SELECT DISTINCT bucket FROM bucket_origins WHERE kind='ack' AND dest=? AND origin IN (${placeholders})`)
+        .prepare(`SELECT DISTINCT bucket FROM bucket_origins WHERE kind IN ('ack','outbox') AND dest=? AND origin IN (${placeholders})`)
         .all(id, ...slice) as Row[];
       for (const row of rows) candidateBuckets.add(String(row['bucket']));
     }
+    const pushCandidate = (row: Row, uncertain: boolean): void => {
+      const acknowledged = usageExportItemSchema.parse(JSON.parse(String(row['item'])));
+      const currentRow = versionStmt.get(id, String(row['bucket'])) as Row | undefined;
+      const current = currentRow === undefined ? null : usageExportItemSchema.parse(JSON.parse(String(currentRow['item'])));
+      const mappingVersion = row['mapping_version'] === null || row['mapping_version'] === undefined ? null : String(row['mapping_version']);
+      const sameBucketItems = batchByBucket.get(acknowledged.bucket_id);
+      if (sameBucketItems !== undefined && sameBucketItems.some((item) => item.stream_id === acknowledged.stream_id)) {
+        result.push({ acknowledged, current, sameBucket: true, mappingVersion, uncertain });
+        return;
+      }
+      if (acknowledged.operation !== 'replace' || acknowledged.bucket === null || current?.payload_hash === acknowledged.payload_hash) return;
+      const startMatches = replaceByStartAt.get(acknowledged.bucket.start_at);
+      if (startMatches === undefined) return;
+      const oldOrigins = JSON.parse(String(row['origins'])) as string[];
+      if (startMatches.some(({ origins }) => oldOrigins.some((source) => origins.has(source)))) {
+        result.push({ acknowledged, current, sameBucket: false, mappingVersion, uncertain });
+      }
+    };
     const candidateList = [...candidateBuckets];
     for (let offset = 0; offset < candidateList.length; offset += 200) {
       const slice = candidateList.slice(offset, offset + 200);
@@ -810,24 +839,11 @@ export class UsageExportStore {
       const ackRows = this.db
         .prepare(`SELECT bucket,item,origins,mapping_version FROM acknowledgements WHERE dest=? AND item IS NOT NULL AND bucket IN (${placeholders})`)
         .all(id, ...slice) as Row[];
-      for (const row of ackRows) {
-        const acknowledged = usageExportItemSchema.parse(JSON.parse(String(row['item'])));
-        const currentRow = versionStmt.get(id, String(row['bucket'])) as Row | undefined;
-        const current = currentRow === undefined ? null : usageExportItemSchema.parse(JSON.parse(String(currentRow['item'])));
-        const mappingVersion = row['mapping_version'] === null || row['mapping_version'] === undefined ? null : String(row['mapping_version']);
-        const sameBucketItems = batchByBucket.get(acknowledged.bucket_id);
-        if (sameBucketItems !== undefined && sameBucketItems.some((item) => item.stream_id === acknowledged.stream_id)) {
-          result.push({ acknowledged, current, sameBucket: true, mappingVersion });
-          continue;
-        }
-        if (acknowledged.operation !== 'replace' || acknowledged.bucket === null || current?.payload_hash === acknowledged.payload_hash) continue;
-        const startMatches = replaceByStartAt.get(acknowledged.bucket.start_at);
-        if (startMatches === undefined) continue;
-        const oldOrigins = JSON.parse(String(row['origins'])) as string[];
-        if (startMatches.some(({ origins }) => oldOrigins.some((source) => origins.has(source)))) {
-          result.push({ acknowledged, current, sameBucket: false, mappingVersion });
-        }
-      }
+      for (const row of ackRows) pushCandidate(row, false);
+      const uncertainRows = this.db
+        .prepare(`SELECT bucket,item,origins FROM outbox WHERE dest=? AND state='quarantined' AND batch='remote-uncertain' AND bucket IN (${placeholders})`)
+        .all(id, ...slice) as Row[];
+      for (const row of uncertainRows) pushCandidate(row, true);
     }
     return result;
   }

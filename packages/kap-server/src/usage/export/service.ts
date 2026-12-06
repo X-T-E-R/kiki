@@ -8,7 +8,7 @@ import { digest, opaqueId, projectSource } from './projection';
 import { UsageExportStore } from './store';
 import { UsageExportSecretStore } from './secrets';
 import { postUsageExport, validateExportTarget } from './transport';
-import { requiresVibeRemoteRebuild, vibeAcknowledgedMappingVersion } from './vibe';
+import { VIBE_MAPPING_VERSION, requiresVibeRemoteRebuild, vibeAcknowledgedMappingVersion } from './vibe';
 import { usageExportHandoffArmSchema, usageExportHandoffSchema, type UsageExportHandoff, type UsageExportHandoffArm, type UsageExportReceipt } from '@kiki/protocol';
 import { armUsageExportHandoff, confirmNativeHandoff, planUsageExportHandoff, planUsageExportRollback, recordLegacyHandoffReceipt, nativeHandoffScope } from './migration';
 import { activateCollectorHandoff, canonicalExportHome, readCollectorHandoff, resumeCollectorHandoff } from './handoffFile';
@@ -411,13 +411,23 @@ export class UsageExportService {
     for (let i = 0; i < 10 && !this.closing && sourceRevision === this.sourceRevision; i++) {
       destination = this.store.get(id); if (!destination.enabled) return;
       const batch = this.store.take(id, maxItems, adapter.maxBodyBytes); if (batch === undefined) { this.nextNormal(id); return; }
+      if (adapter.kind === 'vibe' && this.store.hasSupersededReplace(id, batch)) {
+        this.store.releaseBatch(id, batch.batch_id, true, true);
+        this.store.update(id, { state: 'remote-diverged', next_at: this.now() + 1000, error_category: 'remote_diverged' });
+        await yieldToEventLoop();
+        continue;
+      }
       const controller = new AbortController(); this.controllers.set(id, controller);
       const timeout = setTimeout(() => controller.abort(), 60_000); timeout.unref();
       let result: UsageExportAdapterResult;
       try {
         const related = adapter.kind === 'vibe' ? this.store.acknowledgedRelated(id, batch) : [];
-        const mappingVersion = (item: UsageExportItem): string => vibeAcknowledgedMappingVersion(related.find((entry) => entry.acknowledged.stream_id === item.stream_id && entry.acknowledged.bucket_id === item.bucket_id)?.mappingVersion);
-        const identityDiverged = adapter.kind === 'vibe' && related.some((entry) => !entry.sameBucket && entry.current !== null && (entry.current.operation === 'delete' || requiresVibeRemoteRebuild(entry.acknowledged, entry.current, vibeAcknowledgedMappingVersion(entry.mappingVersion))));
+        const entryMappingVersion = (entry: (typeof related)[number]): string => entry.uncertain ? (adapter.mappingVersion ?? VIBE_MAPPING_VERSION) : vibeAcknowledgedMappingVersion(entry.mappingVersion);
+        const mappingVersion = (item: UsageExportItem): string => {
+          const match = related.find((entry) => entry.acknowledged.stream_id === item.stream_id && entry.acknowledged.bucket_id === item.bucket_id);
+          return match === undefined ? vibeAcknowledgedMappingVersion(undefined) : entryMappingVersion(match);
+        };
+        const identityDiverged = adapter.kind === 'vibe' && related.some((entry) => !entry.sameBucket && entry.current !== null && (entry.current.operation === 'delete' || requiresVibeRemoteRebuild(entry.acknowledged, entry.current, entryMappingVersion(entry))));
         result = identityDiverged ? { outcome: 'remote-diverged', errorCategory: 'remote_diverged' } : await adapter.send(structuredClone(batch), this.context(destination, controller.signal, batch.batch_id, () => !this.closing && sourceRevision === this.sourceRevision && this.store.get(id).enabled && this.store.get(id).consent_fingerprint === this.fingerprint(this.store.get(id)), related.filter((entry) => entry.sameBucket).map((entry) => entry.acknowledged), adapter.kind === 'vibe' ? mappingVersion : undefined));
       }
       catch { result = { outcome: 'retry', errorCategory: 'network' }; }

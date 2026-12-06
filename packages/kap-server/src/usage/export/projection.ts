@@ -61,31 +61,37 @@ export interface SourceContribution {
 }
 export function digest(value: unknown): string { return createHash('sha256').update(JSON.stringify(value)).digest('hex'); }
 export function opaqueId(secret: string, value: string): string { return createHmac('sha256', secret).update(value).digest('hex'); }
+const PUBLIC_MODEL_SEGMENT = /^[A-Za-z0-9._:-]+$/;
+const VERSION = '\\d+(?:[.-]\\d{1,2}){0,2}';
+const TIER = '[a-z]{2,12}';
+const DATE_YYYYMMDD = '20\\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\\d|3[01])';
+const DATE_MMDD = '(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\\d|3[01])';
+const DATE_MM_DD = '(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\\d|3[01])';
+const STD_SUFFIX = `(?:preview|lite|latest|high|medium|low|fast|highspeed|pro|mini|nano|flash|code|thinking|instruct|chat|reasoner|uncensored|beta|reasoning|non-reasoning|coder|max|turbo|plus|codex|lightning|luna|256k|\\d{1,3}b|${DATE_YYYYMMDD}|${DATE_MMDD}|${DATE_MM_DD})`;
 const PUBLIC_MODEL_PATTERNS = [
-  /^gpt-\d+(?:\.\d+)?(?:-(?:mini|nano|pro|chat|codex|luna|sol|astra|flash|preview|latest))*$/i,
-  /^claude-(?:opus|sonnet|haiku|fable)-\d+(?:[-.]\d+)*(?:-(?:high|medium|low|fast|preview|latest|\d{8}))*$/i,
-  /^(?:deepseek|kimi|glm)-[a-z]?\d+(?:[.-]\d+)*(?:-(?:flash|thinking|chat|reasoner|preview|instruct|latest|luna|pro|lite|uncensored|\d{4}))*$/i,
-  /^kimi-(?:k\d+(?:\.\d+)?|for-coding)(?:-(?:thinking|instruct|preview|latest|pro|highspeed|256k))*$/i,
-  /^k[23](?:\.\d+)?(?:-(?:pro|256k|thinking|instruct|preview|latest))*$/i,
-  /^gemini-\d+(?:\.\d+)?-(?:pro|flash|ultra|nano|neon|hydrogen|carbon|argon)(?:-(?:preview|lite|latest|\d{2}-\d{2}))*$/i,
-  /^swe-\d+(?:\.\d+)?(?:-(?:flash|lightning|pro|mini|preview|latest))*$/i,
-  /^MiniMax-M\d+(?:\.\d+)?(?:-(?:flash|highspeed|preview|latest|pro))*$/i,
-  /^Qwen\/Qwen\d+(?:\.\d+)?(?:-(?:Flash|Thinking|Instruct|Coder|Max|Turbo|Plus|\d+B))*$/i,
-  /^qwen\d+(?:\.\d+)?(?:-(?:flash|thinking|instruct|coder|max|turbo|plus|\d+b))*$/i,
-  /^grok-\d+(?:\.\d+)?(?:-(?:fast|reasoning|non-reasoning|beta|latest))*$/i,
+  new RegExp(`^gpt-${VERSION}(?:-${TIER})?(?:-${STD_SUFFIX})*$`, 'i'),
+  new RegExp(`^claude-${TIER}-${VERSION}(?:-${STD_SUFFIX})*$`, 'i'),
+  new RegExp(`^gemini-${VERSION}-${TIER}(?:-${STD_SUFFIX})*$`, 'i'),
+  new RegExp(`^(?:deepseek|glm)-[a-z]?${VERSION}(?:-${STD_SUFFIX})*$`, 'i'),
+  new RegExp(`^kimi-(?:k${VERSION}|for-coding)(?:-${STD_SUFFIX})*$`, 'i'),
+  new RegExp(`^k[23](?:\\.\\d{1,2})?(?:-${STD_SUFFIX})*$`, 'i'),
+  new RegExp(`^swe-${VERSION}(?:-${STD_SUFFIX})*$`, 'i'),
+  new RegExp(`^MiniMax-M${VERSION}(?:-${STD_SUFFIX})*$`, 'i'),
+  new RegExp(`^(?:Qwen\\/)?qwen${VERSION}(?:-${STD_SUFFIX})*$`, 'i'),
+  new RegExp(`^grok-${VERSION}(?:-${STD_SUFFIX})*$`, 'i'),
 ];
 export const PUBLIC_MODEL_RULES_REVISION = digest(PUBLIC_MODEL_PATTERNS.map((pattern) => `${pattern.source}/${pattern.flags}`));
 function matchesPublicModel(candidate: string): boolean {
   return candidate.length > 0 && candidate.length <= 160 && PUBLIC_MODEL_PROTOCOL.test(candidate) && PUBLIC_MODEL_PATTERNS.some((pattern) => pattern.test(candidate));
 }
 export function normalizePublicModel(model: string): string | undefined {
-  if (matchesPublicModel(model)) return model;
-  if (!model.includes('/')) return undefined;
+  if (!model.includes('/')) return matchesPublicModel(model) ? model : undefined;
   const segments = model.split('/');
-  const last = segments.at(-1);
-  if (last === undefined || last.length === 0) return undefined;
+  if (segments.some((segment) => segment.length === 0 || segment === '.' || segment === '..' || !PUBLIC_MODEL_SEGMENT.test(segment))) return undefined;
+  if (matchesPublicModel(model)) return model;
+  const last = segments.at(-1)!;
   const previous = segments.at(-2);
-  if (previous !== undefined && previous.length > 0) {
+  if (previous !== undefined) {
     const qualified = `${previous}/${last}`;
     if (matchesPublicModel(qualified)) return qualified;
   }
@@ -154,6 +160,7 @@ function resolvePrice(pricing: IModelPricingService, explicitKey: string | undef
 }
 export function projectSource(source: UsageExportSource, pricing: IModelPricingService): SourceContribution {
   const buckets = new Map<string, Contribution>(); let invalidRecords = 0;
+  const priceCache = new Map<string, ReturnType<typeof resolvePrice>>();
   for (const record of source.records) {
     if (!Number.isSafeInteger(record.time) || record.time < 0 || record.time > 8_640_000_000_000_000 || typeof record.model !== 'string' || record.model.length > 8192) { invalidRecords++; continue; }
     const start = Math.floor(record.time / HALF_HOUR_MS) * HALF_HOUR_MS;
@@ -162,7 +169,12 @@ export function projectSource(source: UsageExportSource, pricing: IModelPricingS
     const key = JSON.stringify([start, alias, upstream]);
     let bucket = buckets.get(key);
     const explicit = configuredBilling(pricing, alias, record.model);
-    const resolvedPrice = resolvePrice(pricing, explicit?.key, upstream, record.model);
+    const priceCacheKey = JSON.stringify([explicit?.key ?? null, upstream, record.model]);
+    let resolvedPrice = priceCache.get(priceCacheKey);
+    if (resolvedPrice === undefined) {
+      resolvedPrice = resolvePrice(pricing, explicit?.key, upstream, record.model);
+      priceCache.set(priceCacheKey, resolvedPrice);
+    }
     const priceModel = resolvedPrice.model;
     const billingModel = explicit === undefined ? undefined : explicitPublicModel(pricing, explicit.name);
     if (bucket === undefined) {
