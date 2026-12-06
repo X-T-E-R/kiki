@@ -79,5 +79,5 @@ export async function readCodexModelsCache(homeDir: string): Promise<CodexModels
     seen.add(model.remoteId);
     models.push(model);
   }
-  return { fetchedAt: Number.isFinite(fetched) ? fetched : null, models };
+  return { fetchedAt: Number.isFinite(fetched) && fetched >= 0 ? fetched : null, models };
 }
