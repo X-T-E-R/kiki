@@ -50,5 +50,7 @@ describe('readCodexModelsCache', () => {
     await expect(readCodexModelsCache(home)).rejects.toThrow('larger than 4 MiB');
     await write({ fetched_at: 'bad', models: [{ slug: 'a', visibility: 'list' }] });
     expect((await readCodexModelsCache(home))?.fetchedAt).toBeNull();
+    await write({ fetched_at: '1969-12-31T23:59:59Z', models: [{ slug: 'a', visibility: 'list' }] });
+    expect((await readCodexModelsCache(home))?.fetchedAt).toBeNull();
   });
 });
