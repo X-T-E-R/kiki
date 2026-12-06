@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, renameSync, rmSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { usageExportDestinationSchema, usageExportItemSchema, usageExportReceiptSchema, type UsageExportBatch, type UsageExportDestination, type UsageExportItem, type UsageExportQueue, type UsageExportReceipt } from '@kiki/protocol';
-import { contributionPublicModel, digest, opaqueId, parseStoredContribution, publicBucket, addTokens, addQuality, type Contribution, type SourceContribution } from './projection';
+import { PUBLIC_MODEL_RULES_REVISION, contributionPublicModel, digest, opaqueId, parseStoredContribution, publicBucket, addTokens, addQuality, type Contribution, type SourceContribution } from './projection';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 
 const PROJECTION_PAGE_ROWS = 4;
@@ -424,7 +424,7 @@ export class UsageExportStore {
       this.transaction(() => { this.assertProjection(id, plan); this.publishDestination(id, plan); if (this.totalBytes() > this.capacity()) throw new Error('export-queue-full'); });
     });
   }
-  private projectionStamp(destination: UsageExportDestination): string { return digest({ scope: destination.scope, stream: destination.stream_id, target: destination.target, account: destination.account_fingerprint, enabled: destination.enabled, consent: destination.consent_fingerprint }); }
+  private projectionStamp(destination: UsageExportDestination): string { return digest({ scope: destination.scope, stream: destination.stream_id, target: destination.target, account: destination.account_fingerprint, enabled: destination.enabled, consent: destination.consent_fingerprint, publicModelRules: PUBLIC_MODEL_RULES_REVISION }); }
   private createProjectionContext(destination: UsageExportDestination, identityKey: string): ProjectionContext {
     return {
       destination,

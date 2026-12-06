@@ -61,22 +61,35 @@ export interface SourceContribution {
 }
 export function digest(value: unknown): string { return createHash('sha256').update(JSON.stringify(value)).digest('hex'); }
 export function opaqueId(secret: string, value: string): string { return createHmac('sha256', secret).update(value).digest('hex'); }
-const PUBLIC_MODEL_ROUTES = new Set(['axon', 'axon-message', 'axon-chat', 'kimi-code', 'anthropic', 'deepseek', 'z-ai', 'hub', 'stealth', 'st', 'minimax']);
 const PUBLIC_MODEL_PATTERNS = [
-    /^gpt-\d+(?:\.\d+)?(?:-(?:mini|nano|pro|chat|codex|luna|sol|astra|flash|preview|latest))*$/i,
-    /^claude-(?:opus|sonnet|haiku)-\d+(?:[-.]\d+)*(?:-\d{8})?$/i,
-    /^(?:deepseek|kimi|glm)-[a-z]?\d+(?:[.-]\d+)*(?:-(?:flash|thinking|chat|reasoner|preview|instruct|latest|luna))*$/i,
-    /^kimi-k\d+(?:\.\d+)?(?:-(?:thinking|instruct|preview|latest))*$/i,
-    /^gemini-\d+(?:\.\d+)?-(?:pro|flash)(?:-(?:preview|lite|latest|\d{2}-\d{2}))*$/i,
-    /^MiniMax-M\d+(?:\.\d+)?(?:-(?:highspeed|preview))*$/i,
-    /^Qwen\/Qwen\d+(?:\.\d+)?(?:-(?:Flash|Thinking|Instruct|Coder|Max|Turbo|Plus|\d+B))*$/i,
-    /^qwen\d+(?:\.\d+)?(?:-(?:flash|thinking|instruct|coder|max|turbo|plus|\d+b))*$/i,
-    /^grok-\d+(?:\.\d+)?(?:-(?:fast|reasoning|non-reasoning|beta|latest))*$/i,
+  /^gpt-\d+(?:\.\d+)?(?:-(?:mini|nano|pro|chat|codex|luna|sol|astra|flash|preview|latest))*$/i,
+  /^claude-(?:opus|sonnet|haiku|fable)-\d+(?:[-.]\d+)*(?:-(?:high|medium|low|fast|preview|latest|\d{8}))*$/i,
+  /^(?:deepseek|kimi|glm)-[a-z]?\d+(?:[.-]\d+)*(?:-(?:flash|thinking|chat|reasoner|preview|instruct|latest|luna|pro|lite|uncensored|\d{4}))*$/i,
+  /^kimi-(?:k\d+(?:\.\d+)?|for-coding)(?:-(?:thinking|instruct|preview|latest|pro|highspeed|256k))*$/i,
+  /^k[23](?:\.\d+)?(?:-(?:pro|256k|thinking|instruct|preview|latest))*$/i,
+  /^gemini-\d+(?:\.\d+)?-(?:pro|flash|ultra|nano|neon|hydrogen|carbon|argon)(?:-(?:preview|lite|latest|\d{2}-\d{2}))*$/i,
+  /^swe-\d+(?:\.\d+)?(?:-(?:flash|lightning|pro|mini|preview|latest))*$/i,
+  /^MiniMax-M\d+(?:\.\d+)?(?:-(?:flash|highspeed|preview|latest|pro))*$/i,
+  /^Qwen\/Qwen\d+(?:\.\d+)?(?:-(?:Flash|Thinking|Instruct|Coder|Max|Turbo|Plus|\d+B))*$/i,
+  /^qwen\d+(?:\.\d+)?(?:-(?:flash|thinking|instruct|coder|max|turbo|plus|\d+b))*$/i,
+  /^grok-\d+(?:\.\d+)?(?:-(?:fast|reasoning|non-reasoning|beta|latest))*$/i,
 ];
+export const PUBLIC_MODEL_RULES_REVISION = digest(PUBLIC_MODEL_PATTERNS.map((pattern) => `${pattern.source}/${pattern.flags}`));
+function matchesPublicModel(candidate: string): boolean {
+  return candidate.length > 0 && candidate.length <= 160 && PUBLIC_MODEL_PROTOCOL.test(candidate) && PUBLIC_MODEL_PATTERNS.some((pattern) => pattern.test(candidate));
+}
 export function normalizePublicModel(model: string): string | undefined {
-  let id = model;
-  for (;;) { const slash = id.indexOf('/'); if (slash <= 0 || !PUBLIC_MODEL_ROUTES.has(id.slice(0, slash))) break; id = id.slice(slash + 1); }
-  return id.length <= 160 && PUBLIC_MODEL_PATTERNS.some((pattern) => pattern.test(id)) ? id : undefined;
+  if (matchesPublicModel(model)) return model;
+  if (!model.includes('/')) return undefined;
+  const segments = model.split('/');
+  const last = segments.at(-1);
+  if (last === undefined || last.length === 0) return undefined;
+  const previous = segments.at(-2);
+  if (previous !== undefined && previous.length > 0) {
+    const qualified = `${previous}/${last}`;
+    if (matchesPublicModel(qualified)) return qualified;
+  }
+  return matchesPublicModel(last) ? last : undefined;
 }
 export function protocolPublicModel(model: string): string | undefined {
   return model.length > 0 && model.length <= 160 && PUBLIC_MODEL_PROTOCOL.test(model) ? model : undefined;
@@ -117,6 +130,28 @@ export function addQuality(target: UsageExportQuality, quality: UsageExportQuali
   for (const key of ['known_records', 'missing_records', 'legacy_zero_records', 'invalid_records', 'estimated_records'] as const) target[key] += quality[key];
   target.mapping_unknown ||= quality.mapping_unknown; target.price_unknown ||= quality.price_unknown; target.complete &&= quality.complete;
 }
+function resolvePrice(pricing: IModelPricingService, explicitKey: string | undefined, upstream: string | null, recordModel: string): { model: string; price: ReturnType<IModelPricingService['resolve']> } {
+  if (explicitKey !== undefined) return { model: explicitKey, price: pricing.resolve(explicitKey) };
+  if (upstream !== null) {
+    const direct = pricing.resolve(upstream);
+    if (direct !== undefined) return { model: upstream, price: direct };
+    const normalized = normalizePublicModel(upstream);
+    if (normalized !== undefined && normalized !== upstream) {
+      const matched = pricing.resolve(normalized);
+      if (matched !== undefined) return { model: normalized, price: matched };
+    }
+    return { model: upstream, price: undefined };
+  }
+  const direct = pricing.resolve(recordModel);
+  if (direct !== undefined) return { model: recordModel, price: direct };
+  const normalized = normalizePublicModel(recordModel);
+  if (normalized !== undefined && normalized !== recordModel) {
+    const matched = pricing.resolve(normalized);
+    if (matched !== undefined) return { model: normalized, price: matched };
+    return { model: normalized, price: undefined };
+  }
+  return { model: recordModel, price: undefined };
+}
 export function projectSource(source: UsageExportSource, pricing: IModelPricingService): SourceContribution {
   const buckets = new Map<string, Contribution>(); let invalidRecords = 0;
   for (const record of source.records) {
@@ -127,10 +162,11 @@ export function projectSource(source: UsageExportSource, pricing: IModelPricingS
     const key = JSON.stringify([start, alias, upstream]);
     let bucket = buckets.get(key);
     const explicit = configuredBilling(pricing, alias, record.model);
-    const priceModel = explicit?.key ?? upstream ?? normalizePublicModel(record.model) ?? record.model;
+    const resolvedPrice = resolvePrice(pricing, explicit?.key, upstream, record.model);
+    const priceModel = resolvedPrice.model;
     const billingModel = explicit === undefined ? undefined : explicitPublicModel(pricing, explicit.name);
     if (bucket === undefined) {
-      const price = pricing.resolve(priceModel);
+      const price = resolvedPrice.price;
       const pricingVersion = digest(price === undefined ? { unknown: true } : { model: price.catalogModel, prices: price.prices, currency: price.currency ?? 'USD' });
       bucket = { start, model_alias: alias, upstream_model_id: upstream, ...(billingModel === undefined ? {} : { billing_model: billingModel }), tokens: emptyTokens(), quality: emptyQuality(), cost: 0, pricing_version: pricingVersion }; buckets.set(key, bucket);
     }

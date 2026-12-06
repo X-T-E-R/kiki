@@ -37,7 +37,7 @@ import { UsageExportSecretStore, type ExportKeyring } from '../src/usage/export/
 import { UsageExportService } from '../src/usage/export/service';
 import { UsageExportReceiver, createUsageExportReceiverServer } from '../src/usage/export/receiver';
 import { createWebhookUsageAdapter } from '../src/usage/export/webhook';
-import { addTokens, digest, emptyTokens, normalizePublicModel, opaqueId, projectSource } from '../src/usage/export/projection';
+import { PUBLIC_MODEL_RULES_REVISION, addTokens, digest, emptyTokens, normalizePublicModel, opaqueId, projectSource } from '../src/usage/export/projection';
 import { registerUsageExportRoutes } from '../src/routes/usageExport';
 import Fastify from 'fastify';
 import { createKlient } from '@kiki/klient/http';
@@ -1462,9 +1462,9 @@ describe('explicit billing name', () => {
     const argon = { input: 2e-6, output: 1e-5, read: 1e-7, write: 4e-6 };
     const nested = { input: 5e-6, output: 6e-6, read: 5e-7, write: 7e-6 };
     const kept = { input: 8e-6, output: 9e-6, read: 8e-7, write: 1e-5 };
-    const catalogKey = 'gemini/gemini-4-argon';
+    const catalogKey = 'gemini/gemini-4-unlisted';
     const nestedKey = 'fireworks_ai/accounts/fireworks/models/minimax-m3';
-    const keptKey = 'proxy/gemini-4-argon';
+    const keptKey = 'proxy/gemini-4-unlisted';
     const customKey = 'not/a-catalog-key';
     await writeFile(join(pricingHome, 'prices.json'), JSON.stringify({
       'gpt-5': price(rates.gpt), 'claude-sonnet-4-5': price(rates.gpt), 'private-upstream': price(rates.upstream),
@@ -1507,15 +1507,15 @@ describe('explicit billing name', () => {
       return total;
     };
     const expectedTokens = { input_other: 50, output: 15, input_cache_read: 20, input_cache_creation: 25 };
-    expect(normalizePublicModel('gemini-4-argon')).toBeUndefined();
+    expect(normalizePublicModel('gemini-4-unlisted')).toBeUndefined();
     expect(pricing.billingName('my-argon')).toBe(catalogKey);
-    expect(pricing.publicBillingName(catalogKey)).toBe('gemini-4-argon');
+    expect(pricing.publicBillingName(catalogKey)).toBe('gemini-4-unlisted');
     expect(pricing.publicBillingName(nestedKey)).toBeUndefined();
     expect(pricing.publicBillingName(keptKey)).toBeUndefined();
     expect(pricing.publicBillingName(customKey)).toBeUndefined();
     expect(pricing.resolve('my-argon')?.catalogModel).toBe(catalogKey);
-    const spec = named('gemini-4-argon');
-    expect(spec?.bucket).toMatchObject({ model: 'gemini-4-argon', quality: { mapping_unknown: false, price_unknown: false } });
+    const spec = named('gemini-4-unlisted');
+    expect(spec?.bucket).toMatchObject({ model: 'gemini-4-unlisted', quality: { mapping_unknown: false, price_unknown: false } });
     expect(spec?.bucket?.cost.usd_estimated).toBeCloseTo(costOf(argon), 12);
     expect(spec?.bucket?.cost.usd_estimated).not.toBeCloseTo(costOf(rates.upstream), 12);
     expect(named(catalogKey)).toBeUndefined();
@@ -1536,14 +1536,14 @@ describe('explicit billing name', () => {
     expect(pricedUsage.summary.cost_usd_estimated).toBeCloseTo(costOf(argon) + costOf(nested) + costOf(kept) + costOf(rates.gpt), 12);
     expect(pricedUsage.reliability.unknown_price_models).toContain('my-custom');
     expect(pricedUsage.reliability.unknown_price_models).not.toContain('my-argon');
-    expect(pricedUsage.reliability.unknown_price_models).not.toContain('gemini-4-argon');
+    expect(pricedUsage.reliability.unknown_price_models).not.toContain('gemini-4-unlisted');
     const groups = pricedUsage.trend.flatMap((bucket) => bucket.groups.map((group) => group.key));
     expect(groups).toEqual(expect.arrayContaining(['my-argon', 'my-nested', 'my-kept', 'my-custom', 'gpt-5']));
-    expect(groups).not.toContain('gemini-4-argon');
+    expect(groups).not.toContain('gemini-4-unlisted');
     expect(groups).not.toContain(catalogKey);
 
     await f.restart();
-    expect(f.store.preview(d.id).items.some((item) => item.bucket?.model === 'gemini-4-argon')).toBe(true);
+    expect(f.store.preview(d.id).items.some((item) => item.bucket?.model === 'gemini-4-unlisted')).toBe(true);
     expect(f.store.preview(d.id).items.some((item) => item.bucket?.model === catalogKey)).toBe(false);
     expect(summed()).toEqual(expectedTokens);
 
@@ -1551,7 +1551,7 @@ describe('explicit billing name', () => {
     await f.service.scan();
     expect([await wireSize('argon'), await wireSize('nested'), await wireSize('kept'), await wireSize('custom'), await wireSize('stable')]).toEqual(wires);
     expect({ revision: named('gpt-5')?.revision, hash: named('gpt-5')?.payload_hash, tokens: named('gpt-5')?.bucket?.tokens, cost: named('gpt-5')?.bucket?.cost.usd_estimated }).toEqual(stable);
-    expect({ revision: named('gemini-4-argon')?.revision, hash: named('gemini-4-argon')?.payload_hash }).toEqual(argonIdentity);
+    expect({ revision: named('gemini-4-unlisted')?.revision, hash: named('gemini-4-unlisted')?.payload_hash }).toEqual(argonIdentity);
     expect(named(customKey)).toBeUndefined();
     expect(named('still/not-a-key')?.bucket).toMatchObject({ model: 'still/not-a-key', quality: { mapping_unknown: false, price_unknown: true } });
     expect(summed()).toEqual(expectedTokens);
@@ -1693,6 +1693,169 @@ describe('explicit billing name', () => {
     expect(f.store.meta('pricing-revision')).not.toBe(firstRevision);
     expect(await wireSize()).toBe(wires);
     expect(models['my-argon']?.model).toBe('wire-remote-argon');
+  });
+
+  it('normalizes modern public models behind arbitrary routing prefixes while anonymizing non-public tails and preserving pricing lookup', async () => {
+    const publicCases: readonly [string, string][] = [
+      ['provider/subroute/gemini-4-neon', 'gemini-4-neon'],
+      ['gcp-native/gemini-4-hydrogen', 'gemini-4-hydrogen'],
+      ['proxy/tier/gemini-4-carbon', 'gemini-4-carbon'],
+      ['provider/gemini-4-argon', 'gemini-4-argon'],
+      ['proxy/devin/claude-fable-5-2', 'claude-fable-5-2'],
+      ['connection:demo/router/claude-opus-5-5-high', 'claude-opus-5-5-high'],
+      ['proxy/devin/swe-2.1', 'swe-2.1'],
+      ['proxy/devin/swe-2', 'swe-2'],
+      ['proxy/devin/swe-2-flash', 'swe-2-flash'],
+      ['proxy/devin/swe-2.1-lightning', 'swe-2.1-lightning'],
+      ['kimi-code/k3', 'k3'],
+      ['kimi-code/k3-256k', 'k3-256k'],
+      ['provider/k3.1-pro', 'k3.1-pro'],
+      ['kimi-code/kimi-for-coding', 'kimi-for-coding'],
+      ['provider/subroute/deepseek-v4.1-flash', 'deepseek-v4.1-flash'],
+      ['provider/deepseek-v4-flash-uncensored', 'deepseek-v4-flash-uncensored'],
+      ['z-ai/glm-5.3', 'glm-5.3'],
+      ['provider/MiniMax-M3.1-Flash-Preview', 'MiniMax-M3.1-Flash-Preview'],
+      ['openai/gpt-6-luna', 'gpt-6-luna'],
+      ['openai/gpt-6.1-sol', 'gpt-6.1-sol'],
+      ['provider/sub/gpt-6.3-astra', 'gpt-6.3-astra'],
+      ['provider/subroute/Qwen/Qwen3.8-Flash', 'Qwen/Qwen3.8-Flash'],
+      ['Qwen/Qwen3.8-Flash', 'Qwen/Qwen3.8-Flash'],
+    ];
+    for (const [raw, expected] of publicCases) {
+      expect(normalizePublicModel(raw)).toBe(expected);
+    }
+    const privateCases = [
+      'private/project-name',
+      'billing-spec-argon',
+      'my-corp/secret-finetune-v1',
+      'my-corp/internal-finetune',
+      'foo/bar/internal-model',
+      'my-corp/gpt-5-internal-branch',
+      'my-corp/gpt-5-secret-branch',
+      'k1-internal',
+      'proxy/gpt-5/',
+      'gemini-4-unlisted',
+      'proxy/gemini-4-unlisted',
+      `proxy/gpt-${'5'.repeat(160)}`,
+    ];
+    for (const raw of privateCases) {
+      expect(normalizePublicModel(raw)).toBeUndefined();
+    }
+    expect(PUBLIC_MODEL_RULES_REVISION).toMatch(/^[a-f0-9]{64}$/);
+
+    const pricingHome = await mkdtemp(join(tmpdir(), 'kiki-public-norm-price-'));
+    cleanup.push(() => rm(pricingHome, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }));
+    await writeFile(join(pricingHome, 'prices.json'), JSON.stringify({
+      'gpt-5': price(rates.gpt),
+      'claude-sonnet-4-5': price(rates.gpt),
+    }));
+    const pricing = new ModelPricingService(
+      { homeDir: pricingHome } as unknown as Bootstrap,
+      stubLog(),
+      new TomlAtomicDocumentStore(new FileStorageService(pricingHome)),
+      { ready: Promise.resolve(), get: () => ({}) } as unknown as IConfigService,
+      { scheduleRefresh: false, minimumKeys: 1, vendoredPath: join(pricingHome, 'prices.json') },
+    );
+    cleanup.push(async () => { pricing.dispose(); await drainModelPricingDisposals(); });
+    await pricing.ready;
+
+    const projected = projectSource({
+      key: 'work\0pricing-check',
+      workspaceId: 'work',
+      kind: 'session',
+      records: [
+        { time: T + 1, model: 'provider/subroute/gpt-5', usageKnown: true, usage: tokens },
+        { time: T + 2, model: 'kimi-code/k3', usageKnown: true, usage: tokens },
+      ],
+    }, pricing);
+    const gptBucket = projected.buckets.find((b) => b.model_alias === 'provider/subroute/gpt-5');
+    const k3Bucket = projected.buckets.find((b) => b.model_alias === 'kimi-code/k3');
+    expect(gptBucket?.quality.price_unknown).toBe(false);
+    expect(gptBucket?.cost).toBeCloseTo(costOf(rates.gpt), 12);
+    expect(k3Bucket?.quality.price_unknown).toBe(false);
+    expect(k3Bucket?.cost).toBeGreaterThan(0);
+  });
+
+  it('re-projects stale published plans on rule updates while protecting already-acknowledged Vibe buckets and delivering new windows cleanly', async () => {
+    const f = await fixture();
+    const startA = new Date(T).toISOString();
+    const startB = new Date(T + 1_800_000).toISOString();
+    const usage = { output: tokens.output, inputCacheRead: tokens.inputCacheRead, inputCacheCreation: tokens.inputCacheCreation };
+    const preUpgradeModel = 'provider/subroute/pre-upgrade-unrecognized';
+    const upgradedModel = 'provider/subroute/gemini-4-neon';
+    f.add('rule-upgrade');
+    await f.write('rule-upgrade', 'main', [record(T + 1, tokens.inputOther, usage, preUpgradeModel)]);
+
+    const posts: { buckets: { model: string; bucketStart: string; inputTokens: number; source: string }[] }[] = [];
+    const adapter = createVibeUsageAdapter();
+    f.service.registerAdapter({
+      ...adapter,
+      send: (batch, context) => adapter.send(batch, {
+        ...context,
+        post: async (request) => {
+          posts.push(JSON.parse(gunzipSync(request.body).toString('utf8')));
+          return { status: 200, body: JSON.stringify({ ingested: 1, sessions: 0 }) };
+        },
+      }),
+    });
+    const d = await f.service.saveDraft({
+      draft: {
+        label: 'VibeUpgrade',
+        target: { kind: 'vibe', endpoint: 'https://example.test/api/usage/ingest' },
+        schedule_minutes: 0,
+        scope: { start_at: T, end_at: null, include_ephemeral: false, excluded_workspace_ids: [] },
+      },
+    });
+    await enable(f.service, d.id);
+    await f.service.syncNow(d.id);
+    expect(posts).toHaveLength(1);
+    expect(posts[0]!.buckets[0]!.bucketStart).toBe(startA);
+    expect(posts[0]!.buckets[0]!.model.startsWith('custom-')).toBe(true);
+    const ackBucketId = f.store.preview(d.id).items[0]!.bucket_id;
+    expect(f.store.ack(d.id, ackBucketId)?.revision).toBe(1);
+
+    const generation = f.store.meta('source-generation') ?? '';
+    const currentDest = f.store.get(d.id);
+    const legacyPlanKey = `${generation}:${digest({
+      scope: currentDest.scope,
+      stream: currentDest.stream_id,
+      target: currentDest.target,
+      account: currentDest.account_fingerprint,
+      enabled: currentDest.enabled,
+      consent: currentDest.consent_fingerprint,
+    })}`;
+    expect(f.store.meta(`published-plan:${d.id}`)).not.toBe(legacyPlanKey);
+
+    const db = new DatabaseSync(join(f.home, 'export.sqlite'));
+    try {
+      db.prepare('UPDATE sources SET data = REPLACE(data, ?, ?)').run(preUpgradeModel, upgradedModel);
+      db.prepare('UPDATE meta SET value = ? WHERE key = ?').run(legacyPlanKey, `published-plan:${d.id}`);
+    } finally {
+      db.close();
+    }
+
+    await f.service.deliver(d.id);
+    expect(posts).toHaveLength(1);
+    expect(f.store.meta(`published-plan:${d.id}`)).not.toBe(legacyPlanKey);
+    expect(f.store.get(d.id).state).toBe('remote-diverged');
+    const renamed = f.store.preview(d.id).items.find((item) => item.bucket?.start_at === startA);
+    expect(renamed?.bucket?.model).toBe('gemini-4-neon');
+    expect(f.store.ack(d.id, renamed?.bucket_id ?? '')).toBeUndefined();
+    expect(f.store.ack(d.id, ackBucketId)?.revision).toBe(1);
+
+    await f.write('rule-upgrade', 'main', [
+      record(T + 1, tokens.inputOther, usage, upgradedModel),
+      record(T + 1_800_000 + 1, tokens.inputOther, usage, upgradedModel),
+    ]);
+    await f.service.syncNow(d.id);
+    expect(posts).toHaveLength(2);
+    expect(posts[1]!.buckets).toEqual([
+      expect.objectContaining({ source: 'kiki', model: 'gemini-4-neon', bucketStart: startB, inputTokens: 15, cachedInputTokens: 4, outputTokens: 3, totalTokens: 18 }),
+    ]);
+    expect(posts.filter((post) => post.buckets.some((bucket) => bucket.bucketStart === startA))).toHaveLength(1);
+    const later = f.store.preview(d.id).items.find((item) => item.bucket?.start_at === startB);
+    expect(later?.bucket?.model).toBe('gemini-4-neon');
+    expect(f.store.ack(d.id, later?.bucket_id ?? '')?.revision).toBe(1);
   });
 });
 
