@@ -11,6 +11,7 @@
 
 import {
   useCallback,
+  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -141,6 +142,7 @@ export interface TimelineFollowHandle extends TimelineScrollOps {
   readonly captureProseAnchor: () => void;
   readonly initialScrollDoneRef: MutableRefObject<boolean>;
   readonly onScrollElementChanged: (node: HTMLDivElement | null, previous: HTMLDivElement | null) => void;
+  readonly onContentElementChanged: (node: HTMLDivElement | null) => void;
 }
 
 export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFollowHandle {
@@ -175,6 +177,9 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
   const rectListenersRef = useRef(new Set<(rect: TimelineViewportRect) => void>());
   const initialScrollDoneRef = useRef(false);
   const lastTotalSizeRef = useRef(0);
+  const observedWindowHeightRef = useRef(0);
+  const observedWindowHasTailRef = useRef(false);
+  const windowObserverRef = useRef<ResizeObserver | null>(null);
 
   const observeScrollRect = useCallback((
     instance: TranscriptVirtualizer,
@@ -212,16 +217,15 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
     let nextTotalSize = target.getTotalSize();
     const content = contentRef.current;
     if (content !== null) {
-      const windowEl = content.firstElementChild;
-      if (windowEl instanceof HTMLElement && windowEl.hasAttribute('data-transcript-virtual-window')) {
+      // Use the ResizeObserver-reported virtual window height (zero forced
+      // synchronous layout) to ensure contentRef covers a growing row before
+      // itemSizeCache catches up.
+      const observedHeight = observedWindowHeightRef.current;
+      if (observedHeight > 0) {
         const firstItem = target.getVirtualItems()[0];
         const windowStart = firstItem === undefined ? 0 : firstItem.start - target.options.scrollMargin;
-        const windowHeight = windowEl.offsetHeight;
-        if (windowHeight > 0) {
-          const hasTailChild = windowEl.lastElementChild?.hasAttribute('data-transcript-tail-slot') === true;
-          const windowBottom = windowStart + windowHeight + (hasTailChild ? 28 : 0);
-          if (windowBottom > nextTotalSize) nextTotalSize = windowBottom;
-        }
+        const windowBottom = windowStart + observedHeight + (observedWindowHasTailRef.current ? 28 : 0);
+        if (windowBottom > nextTotalSize) nextTotalSize = windowBottom;
       }
       const heightText = `${nextTotalSize}px`;
       if (content.style.height !== heightText) {
@@ -375,6 +379,49 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
       releaseHold?.();
     }
   }, [followStore, scrollRef, syncContentHeight, virtualizerRef]);
+
+  const onContentElementChanged = useCallback((node: HTMLDivElement | null) => {
+    windowObserverRef.current?.disconnect();
+    windowObserverRef.current = null;
+    observedWindowHeightRef.current = 0;
+    observedWindowHasTailRef.current = false;
+    if (node === null || typeof ResizeObserver === 'undefined') return;
+    const windowEl = node.firstElementChild;
+    if (!(windowEl instanceof HTMLElement) || !windowEl.hasAttribute('data-transcript-virtual-window')) return;
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries.at(-1);
+      if (entry === undefined) return;
+      observedWindowHeightRef.current = Math.ceil(entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height);
+      observedWindowHasTailRef.current =
+        windowEl.lastElementChild?.hasAttribute('data-transcript-tail-slot') === true;
+      const currentInstance = virtualizerRef.current;
+      if (currentInstance === null) return;
+      syncContentHeight(currentInstance);
+      const el = scrollRef.current;
+      if (
+        visibleRef.current &&
+        !callbacksRef.current.isResetPending() &&
+        !(callbacksRef.current.isDisclosureHoldActive?.() === true) &&
+        isFollowing() &&
+        initialScrollDoneRef.current &&
+        !callbacksRef.current.isOlderOwningPrepend() &&
+        !callbacksRef.current.isNavRestorePending() &&
+        el !== null &&
+        el.isConnected &&
+        el.clientHeight > 0 &&
+        el.scrollHeight - el.clientHeight - el.scrollTop > 0.5
+      ) {
+        landAtEnd();
+      }
+    });
+    observer.observe(windowEl);
+    windowObserverRef.current = observer;
+  }, [isFollowing, landAtEnd, scrollRef, syncContentHeight, virtualizerRef, visibleRef]);
+
+  useEffect(() => () => {
+    windowObserverRef.current?.disconnect();
+    windowObserverRef.current = null;
+  }, []);
 
   const stickController = useMemo<TranscriptStickController>(() => ({
     isFollowing,
@@ -590,6 +637,7 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
     captureProseAnchor,
     initialScrollDoneRef,
     onScrollElementChanged,
+    onContentElementChanged,
   }), [
     follow,
     isFollowing,
@@ -606,5 +654,6 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
     releaseFollow,
     captureProseAnchor,
     onScrollElementChanged,
+    onContentElementChanged,
   ]);
 }

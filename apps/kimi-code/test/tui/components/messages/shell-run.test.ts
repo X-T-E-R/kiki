@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ShellRunComponent } from '#/tui/components/messages/shell-run';
 
@@ -173,5 +173,29 @@ describe('ShellRunComponent finished collapse', () => {
     c.setExpanded(true);
     const expanded = stripTheme(c.render(80).join('\n'));
     expect(expanded).toContain('boom');
+  });
+
+  it('reuses sealed wrapped body lines across appends and 1s timer ticks when expanded', () => {
+    vi.useFakeTimers();
+    try {
+      const c = create();
+      c.setExpanded(true);
+      c.append('line-1\nline-2\nline-3\n');
+      const first = c.render(80);
+
+      c.append('line-4\n');
+      const second = c.render(80);
+      expect(second[0]).toBe(first[0]);
+      expect(second[1]).toBe(first[1]);
+      expect(second[2]).toBe(first[2]);
+
+      vi.advanceTimersByTime(1000);
+      const afterTick = c.render(80);
+      expect(afterTick[0]).toBe(second[0]);
+      expect(afterTick[3]).toBe(second[3]);
+      expect(stripTheme(afterTick.join('\n'))).toContain('(1s)');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

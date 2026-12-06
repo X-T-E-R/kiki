@@ -4246,6 +4246,7 @@ const TranscriptBody = memo(function TranscriptBody({
     recordProgrammaticWrite,
     initialScrollDoneRef,
     onScrollElementChanged,
+    onContentElementChanged,
   } = timelineFollow;
   const disclosureHold = useDisclosureHold({
     scrollElement,
@@ -4265,7 +4266,8 @@ const TranscriptBody = memo(function TranscriptBody({
   }, [onScrollElementChanged]);
   const handleContentRef = useCallback((node: HTMLDivElement | null) => {
     contentRef.current = node;
-  }, []);
+    onContentElementChanged(node);
+  }, [onContentElementChanged]);
 
   const prevVirtualNodesRef = useRef<readonly TranscriptVirtualNode[] | null>(null);
   const pendingPrependAnchorRef = useRef<{
@@ -4513,7 +4515,6 @@ const TranscriptBody = memo(function TranscriptBody({
       !navRestorePendingRef.current &&
       pendingResetRestoreRef.current === null
     ) {
-      syncContentHeight(virtualizer);
       if (scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop > 0.5) {
         landAtEnd();
       }

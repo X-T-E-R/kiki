@@ -28,6 +28,15 @@ export class AssistantMessageComponent implements Component {
   private showBullet: boolean;
 
   private renderCache: { width: number; lines: string[] } | undefined;
+  private linePrefixCache:
+    | {
+        width: number;
+        showBullet: boolean;
+        bulletPrefix: string;
+        contentLines: string[];
+        truncatedLines: string[];
+      }
+    | undefined;
 
   constructor(showBullet: boolean = true) {
     this.showBullet = showBullet;
@@ -84,6 +93,7 @@ export class AssistantMessageComponent implements Component {
     // theme changes the cached strings contain stale colours, so we rebuild
     // the Markdown child with the new theme while preserving transient mode.
     this.markRenderDirty();
+    this.linePrefixCache = undefined;
     this.contentContainer.clear();
     this.markdown = undefined;
 
@@ -118,15 +128,35 @@ export class AssistantMessageComponent implements Component {
     const prefix = this.showBullet ? STATUS_BULLET : MESSAGE_INDENT;
     const contentWidth = Math.max(1, safeWidth - visibleWidth(prefix));
     const contentLines = this.contentContainer.render(contentWidth);
+    const bulletPrefix = this.showBullet ? currentTheme.fg('text', STATUS_BULLET) : MESSAGE_INDENT;
 
-    const lines: string[] = [''];
+    const prev = isRenderCacheEnabled() ? this.linePrefixCache : undefined;
+    const canReusePrefix =
+      prev !== undefined &&
+      prev.width === safeWidth &&
+      prev.showBullet === this.showBullet &&
+      prev.bulletPrefix === bulletPrefix;
+
+    const truncatedLines: string[] = [''];
     for (let i = 0; i < contentLines.length; i++) {
-      const p =
-        i === 0 && this.showBullet ? currentTheme.fg('text', STATUS_BULLET) : MESSAGE_INDENT;
-      lines.push(p + contentLines[i]);
+      const contentLine = contentLines[i]!;
+      if (canReusePrefix && i < prev.contentLines.length && prev.contentLines[i] === contentLine) {
+        truncatedLines.push(prev.truncatedLines[i + 1]!);
+      } else {
+        const p = i === 0 && this.showBullet ? bulletPrefix : MESSAGE_INDENT;
+        truncatedLines.push(truncateToWidth(p + contentLine, safeWidth, '…'));
+      }
     }
-    const rendered = markOsc133Zone(lines.map((line) => truncateToWidth(line, safeWidth, '…')));
+
+    const rendered = markOsc133Zone(truncatedLines.slice());
     if (isRenderCacheEnabled()) {
+      this.linePrefixCache = {
+        width: safeWidth,
+        showBullet: this.showBullet,
+        bulletPrefix,
+        contentLines,
+        truncatedLines,
+      };
       this.renderCache = { width: safeWidth, lines: rendered };
     }
     return rendered;

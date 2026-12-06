@@ -11,7 +11,6 @@ import {
   sanitizeThinkingText,
 } from '@kiki/session-core/session';
 import {
-  Text,
   truncateToWidth,
   type Component,
   type MouseRoutable,
@@ -27,13 +26,25 @@ import {
 } from '#/tui/constant/rendering';
 import { FOLD_COLLAPSED_MARK, FOLD_EXPANDED_MARK } from '#/tui/constant/symbols';
 import { currentTheme } from '#/tui/theme';
+import { IncrementalWrappedLines } from '#/tui/utils/incremental-lines';
 import { isRenderCacheEnabled } from '#/tui/utils/render-cache';
 
 export type ThinkingRenderMode = 'live' | 'finalized';
 
+const THINKING_SANITIZE_SENTINEL = /<!--|\[REDACTED\]|\r/;
+
+function sanitizePreservingTrailingNewlines(text: string): string {
+  const cleaned = sanitizeThinkingText(text);
+  if (cleaned.length === 0) return '';
+  let end = text.length;
+  while (end > 0 && text.codePointAt(end - 1) === 10) end--;
+  return end < text.length ? cleaned + text.slice(end) : cleaned;
+}
+
 export class ThinkingComponent implements Component, MouseRoutable {
   private text: string;
   private cleanText: string;
+  private cachedHeadline: { readonly text: string; readonly streaming: boolean; readonly value: string | undefined } | undefined;
   private mode: ThinkingRenderMode;
   private expanded = false;
   private durationMs: number | undefined;
@@ -41,11 +52,13 @@ export class ThinkingComponent implements Component, MouseRoutable {
   private readonly ui: TUI | undefined;
   private spinnerFrame = 0;
   private spinnerInterval: ReturnType<typeof setInterval> | undefined;
-  // Hold a single Text instance so pi-tui's (text, width) → lines cache
-  // actually survives across renders. Re-constructing per render destroys
-  // the cache and forces full re-wrap on every frame, which dominates CPU
-  // once the transcript accumulates many finalized thinking blocks.
-  private readonly textComponent: Text;
+  // Hold an incremental line wrapper so streaming appends only wrap the
+  // trailing logical line(s) instead of re-wrapping the entire thinking trace
+  // on every token delta, and spinner ticks reuse sealed lines verbatim.
+  private readonly bodyLines = new IncrementalWrappedLines({
+    prefix: MESSAGE_INDENT,
+    trimTrailingEmpty: true,
+  });
 
   private renderCache: { width: number; lines: string[] } | undefined;
   private hasTruncationHint = false;
@@ -57,10 +70,9 @@ export class ThinkingComponent implements Component, MouseRoutable {
     ui?: TUI,
   ) {
     this.text = text;
-    this.cleanText = sanitizeThinkingText(text);
+    this.cleanText = sanitizePreservingTrailingNewlines(text);
     this.mode = mode;
     this.ui = ui;
-    this.textComponent = new Text(this.styled(this.cleanText), 0, 0);
     if (mode === 'live') {
       this.startSpinner();
     }
@@ -72,15 +84,39 @@ export class ThinkingComponent implements Component, MouseRoutable {
 
   invalidate(): void {
     this.markRenderDirty();
-    this.textComponent.setText(this.styled(this.cleanText));
+    this.bodyLines.invalidate();
   }
 
   setText(text: string): void {
     if (this.text === text) return;
+    const prevText = this.text;
     this.text = text;
-    this.cleanText = sanitizeThinkingText(text);
+    this.cachedHeadline = undefined;
+    if (
+      prevText.length > 0 &&
+      this.cleanText.length > 0 &&
+      text.startsWith(prevText) &&
+      !THINKING_SANITIZE_SENTINEL.test(text.slice(Math.max(0, prevText.length - 16)))
+    ) {
+      // Fast O(delta) append when neither the join boundary nor the new chunk
+      // contains HTML comments, redaction markers, or CRs. Trailing newlines
+      // are trimmed lazily by `IncrementalWrappedLines({ trimTrailingEmpty })`.
+      const delta = text.slice(prevText.length);
+      this.cleanText += delta;
+    } else {
+      this.cleanText = sanitizePreservingTrailingNewlines(text);
+    }
     this.markRenderDirty();
-    this.textComponent.setText(this.styled(this.cleanText));
+  }
+
+  private getHeadline(streaming: boolean): string | undefined {
+    const cached = this.cachedHeadline;
+    if (cached !== undefined && cached.text === this.text && cached.streaming === streaming) {
+      return cached.value;
+    }
+    const value = extractThinkingSummary(this.text, { streaming });
+    this.cachedHeadline = { text: this.text, streaming, value };
+    return value;
   }
 
   setDurationMs(durationMs: number | undefined): void {
@@ -93,9 +129,7 @@ export class ThinkingComponent implements Component, MouseRoutable {
     this.onToggleExpanded = listener;
   }
 
-  private styled(text: string): string {
-    return currentTheme.italicFg('textDim', text);
-  }
+  private styleLine = (line: string): string => currentTheme.italicFg('textDim', line);
 
   finalize(): void {
     if (this.mode === 'finalized') return;
@@ -142,7 +176,7 @@ export class ThinkingComponent implements Component, MouseRoutable {
     if (isLive && this.expanded) {
       return truncateToWidth(`  ${marker} ${currentTheme.fg('textDim', 'Thinking')}`, Math.max(1, width), '…');
     }
-    const headline = extractThinkingSummary(this.text, { streaming: isLive });
+    const headline = this.getHeadline(isLive);
     const duration = formatThinkingDuration(this.durationMs);
     const parts: string[] = [];
     if (isLive) {
@@ -157,7 +191,7 @@ export class ThinkingComponent implements Component, MouseRoutable {
   }
 
   private buildLiveFooterLine(width: number): string {
-    const headline = extractThinkingSummary(this.text, { streaming: true });
+    const headline = this.getHeadline(true);
     const duration = formatThinkingDuration(this.durationMs);
     const spinner = BRAILLE_SPINNER_FRAMES[this.spinnerFrame] ?? BRAILLE_SPINNER_FRAMES[0];
     const parts: string[] = [
@@ -177,28 +211,23 @@ export class ThinkingComponent implements Component, MouseRoutable {
     }
 
     this.hasTruncationHint = false;
-    const contentWidth = Math.max(1, width - MESSAGE_INDENT.length);
-    const contentLines = this.cleanText.length > 0 ? this.textComponent.render(contentWidth) : [];
+    const contentLines =
+      this.cleanText.length > 0 ? this.bodyLines.render(this.cleanText, width, this.styleLine) : [];
     const header = this.buildHeaderLine(width);
 
     let rendered: string[];
     if (this.mode === 'live') {
       if (this.expanded) {
-        rendered = [
-          '',
-          header,
-          ...contentLines.map((line) => MESSAGE_INDENT + line),
-          this.buildLiveFooterLine(width),
-        ];
+        rendered = ['', header, ...contentLines, this.buildLiveFooterLine(width)];
       } else {
         const visibleLines =
           contentLines.length > THINKING_PREVIEW_LINES
             ? contentLines.slice(contentLines.length - THINKING_PREVIEW_LINES)
             : contentLines;
-        rendered = ['', header, ...visibleLines.map((line) => MESSAGE_INDENT + line)];
+        rendered = ['', header, ...visibleLines];
       }
     } else if (this.expanded) {
-      rendered = ['', header, ...contentLines.map((line) => MESSAGE_INDENT + line)];
+      rendered = ['', header, ...contentLines];
     } else {
       // Settled compact state: single informative header (`▸ Thought: <headline> · <duration>`)
       // with zero raw multi-line leakage.

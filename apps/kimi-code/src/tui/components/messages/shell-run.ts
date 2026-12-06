@@ -1,8 +1,8 @@
-import { Container, Text } from '@kiki/pi-tui';
+import { Container, Text, type Component } from '@kiki/pi-tui';
 
 import { SHELL_OUTPUT_PREVIEW_LINES } from '#/tui/constant/rendering';
 import { currentTheme } from '#/tui/theme';
-
+import { IncrementalWrappedLines } from '#/tui/utils/incremental-lines';
 import { formatBashOutputForDisplay, sanitizeShellOutput } from '#/tui/utils/shell-output';
 
 import { TruncatedOutputComponent } from './tool-renderers/truncated';
@@ -18,6 +18,92 @@ const MAX_COMBINED_CHARS = 256 * 1024;
 const KEEP_COMBINED_CHARS = 64 * 1024;
 
 const TRUNCATED_RUNNING_NOTICE = '... (output truncated)';
+// ESC or 8-bit C1 control introducers that can span across chunks.
+const ESC_OR_C1_RE = /[\u001B\u0090\u0098\u009B\u009D\u009E\u009F]/;
+
+class RunningShellView implements Component {
+  private readonly bodyWrapper = new IncrementalWrappedLines({
+    prefix: '  ',
+    trimTrailingEmpty: true,
+  });
+  private readonly noticeComponent = new Text('', 0, 0);
+  private readonly footerComponent = new Text('', 0, 0);
+  private readonly styleDimLine = (line: string): string => currentTheme.fg('textDim', line);
+
+  constructor(
+    private readonly getState: () => {
+      readonly backgrounded: boolean;
+      readonly expanded: boolean;
+      readonly truncated: boolean;
+      readonly sanitized: string;
+      readonly elapsedSec: number;
+    },
+  ) {}
+
+  invalidate(): void {
+    this.bodyWrapper.invalidate();
+    this.noticeComponent.invalidate();
+    this.footerComponent.invalidate();
+  }
+
+  render(width: number): string[] {
+    try {
+      const state = this.getState();
+      const dim = (s: string): string => currentTheme.fg('textDim', s);
+      if (state.backgrounded) {
+        this.footerComponent.setText(`  ${dim('Moved to background.')}`);
+        return this.footerComponent.render(width);
+      }
+
+      const trimmed = state.sanitized.trimEnd();
+      let bodyLines: string[];
+      let extra = 0;
+      if (trimmed.length === 0) {
+        this.noticeComponent.setText(`  ${dim('Running…')}`);
+        bodyLines = this.noticeComponent.render(width);
+      } else if (state.expanded) {
+        const wrapped = this.bodyWrapper.render(state.sanitized, width, this.styleDimLine);
+        if (state.truncated) {
+          this.noticeComponent.setText(`  ${dim(TRUNCATED_RUNNING_NOTICE)}`);
+          bodyLines = [...this.noticeComponent.render(width), ...wrapped];
+        } else {
+          bodyLines = wrapped;
+        }
+      } else {
+        // Collapsed live view only renders the last RUNNING_TAIL_LINES logical lines;
+        // count newlines directly without splitting/re-wrapping the entire buffer.
+        let lineCount = 1;
+        let tailStart = 0;
+        let newlinesFound = 0;
+        for (let i = trimmed.length - 1; i >= 0; i--) {
+          if (trimmed.codePointAt(i) === 10) {
+            lineCount++;
+            newlinesFound++;
+            if (newlinesFound === RUNNING_TAIL_LINES) {
+              tailStart = i + 1;
+            }
+          }
+        }
+        extra = Math.max(0, lineCount - RUNNING_TAIL_LINES);
+        const tailText = trimmed.slice(tailStart);
+        const formattedTail = tailText
+          .split('\n')
+          .map((line) => `  ${dim(line)}`)
+          .join('\n');
+        this.noticeComponent.setText(formattedTail);
+        bodyLines = this.noticeComponent.render(width);
+      }
+
+      const timing = `  ${dim(`${extra > 0 ? `+${extra} lines ` : ''}(${state.elapsedSec}s)`)}`;
+      const hint = `  ${dim('(Ctrl+B to run in background)')}`;
+      this.footerComponent.setText(`${timing}\n${hint}`);
+      return [...bodyLines, ...this.footerComponent.render(width)];
+    } catch {
+      this.footerComponent.setText('  (output unavailable)');
+      return this.footerComponent.render(width);
+    }
+  }
+}
 
 /**
  * Live view for a user-initiated `!` shell command. Two phases:
@@ -37,9 +123,14 @@ const TRUNCATED_RUNNING_NOTICE = '... (output truncated)';
  * buffer is capped, and every render/render-request path swallows errors.
  */
 export class ShellRunComponent extends Container {
-  private readonly textComponent: Text;
+  private readonly runningView: RunningShellView;
   private finalOutput = '';
   private combined = '';
+  // Incrementally sanitized mirror of `combined`: chunks without cross-line
+  // escape introducers append in O(chunk) instead of re-running 8 global
+  // regexes over up to 256 KiB on every chunk and 1s timer tick.
+  private sanitized = '';
+  private sanitizedDirty = false;
   private combinedTruncated = false;
   private running = true;
   private backgrounded = false;
@@ -50,17 +141,44 @@ export class ShellRunComponent extends Container {
 
   constructor(private readonly requestRender: () => void) {
     super();
-    this.textComponent = new Text(this.renderText(), 0, 0);
-    this.addChild(this.textComponent);
-    this.timer = setInterval(() => this.tick(), TIMER_INTERVAL_MS);
+    this.runningView = new RunningShellView(() => {
+      if (this.sanitizedDirty) {
+        this.sanitized = sanitizeShellOutput(this.combined);
+        this.sanitizedDirty = false;
+      }
+      return {
+        backgrounded: this.backgrounded,
+        expanded: this.expanded,
+        truncated: this.combinedTruncated,
+        sanitized: this.sanitized,
+        elapsedSec: Math.floor((Date.now() - this.startedAt) / 1000),
+      };
+    });
+    this.addChild(this.runningView);
+    this.timer = setInterval(() => {
+      this.tick();
+    }, TIMER_INTERVAL_MS);
   }
 
   append(text: string): void {
     if (this.disposed || !this.running || text.length === 0) return;
+    const prevCombined = this.combined;
     this.combined += text;
     if (this.combined.length > MAX_COMBINED_CHARS) {
-      this.combined = this.combined.slice(-KEEP_COMBINED_CHARS);
+      let cutStart = this.combined.length - KEEP_COMBINED_CHARS;
+      const newline = this.combined.indexOf('\n', cutStart);
+      if (newline !== -1 && newline + 1 < this.combined.length) {
+        cutStart = newline + 1;
+      }
+      this.combined = this.combined.slice(cutStart);
       this.combinedTruncated = true;
+      this.sanitizedDirty = true;
+    } else if (!this.sanitizedDirty) {
+      if (!ESC_OR_C1_RE.test(text) && !ESC_OR_C1_RE.test(prevCombined.slice(-64))) {
+        this.sanitized += sanitizeShellOutput(text);
+      } else {
+        this.sanitizedDirty = true;
+      }
     }
     this.flush();
   }
@@ -130,9 +248,6 @@ export class ShellRunComponent extends Container {
   private flush(): void {
     if (this.disposed) return;
     try {
-      if (this.running || this.backgrounded) {
-        this.textComponent.setText(this.renderText());
-      }
       this.requestRender();
     } catch {
       // Never let a render/render-request error escape into a timer or event
@@ -144,40 +259,6 @@ export class ShellRunComponent extends Container {
     if (this.timer !== undefined) {
       clearInterval(this.timer);
       this.timer = undefined;
-    }
-  }
-
-  private renderText(): string {
-    try {
-      if (this.backgrounded) {
-        return `  ${currentTheme.fg('textDim', 'Moved to background.')}`;
-      }
-      const elapsed = Math.floor((Date.now() - this.startedAt) / 1000);
-      const dim = (s: string): string => currentTheme.fg('textDim', s);
-      const trimmed = sanitizeShellOutput(this.combined).trimEnd();
-      let body: string;
-      let extra = 0;
-      if (trimmed.length === 0) {
-        body = `  ${dim('Running…')}`;
-      } else if (this.expanded) {
-        const notice = this.combinedTruncated ? `  ${dim(TRUNCATED_RUNNING_NOTICE)}\n` : '';
-        body =
-          notice +
-          trimmed
-            .split('\n')
-            .map((line) => `  ${dim(line)}`)
-            .join('\n');
-      } else {
-        const lines = trimmed.split('\n');
-        const tail = lines.slice(-RUNNING_TAIL_LINES);
-        extra = Math.max(0, lines.length - RUNNING_TAIL_LINES);
-        body = tail.map((line) => `  ${dim(line)}`).join('\n');
-      }
-      const timing = `  ${dim(`${extra > 0 ? `+${extra} lines ` : ''}(${elapsed}s)`)}`;
-      const hint = `  ${dim('(Ctrl+B to run in background)')}`;
-      return `${body}\n${timing}\n${hint}`;
-    } catch {
-      return '  (output unavailable)';
     }
   }
 }

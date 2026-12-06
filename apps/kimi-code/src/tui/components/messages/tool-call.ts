@@ -33,6 +33,7 @@ import { createMarkdownTheme } from '#/tui/theme/pi-tui-theme';
 import type { ToolCallBlockData, ToolResultBlockData } from '#/tui/types';
 import type { TokenUsage } from '@kiki/node-sdk';
 import { appendStreamingArgsPreview } from '#/tui/utils/event-payload';
+import { IncrementalLiveOutputComponent } from '#/tui/utils/incremental-lines';
 import { decodeMcpToolName } from '#/tui/utils/mcp-tool-name';
 import { isRenderCacheEnabled } from '#/tui/utils/render-cache';
 import { parseToolSideChannelNote } from '#/tui/utils/tool-note';
@@ -594,7 +595,7 @@ class PathHeaderLine implements Component {
           : this.rebuild(Math.min(pathWidth, width - HEADER_HANGING_INDENT.length - 2));
     }
     // Same tab expansion as pi-tui's Text, which this replaces.
-    text = text.replaceAll(/\t/g, '   ');
+    text = text.replaceAll('	', '   ');
     if (visibleWidth(text) <= width) return [text];
     // A terminal too narrow to spare the indent wraps flush, as before.
     const indent = width > HEADER_HANGING_INDENT.length * 2 ? HEADER_HANGING_INDENT : '';
@@ -753,6 +754,7 @@ export class ToolCallComponent extends Container implements MouseRoutable {
   private progressStatusRows = 0;
   private static readonly MAX_PROGRESS_LINES = 24;
   private liveOutput = '';
+  private liveOutputComponent: IncrementalLiveOutputComponent | undefined;
 
   /**
    * Registered by a group container (`AgentGroupComponent` or
@@ -886,6 +888,7 @@ export class ToolCallComponent extends Container implements MouseRoutable {
     // authoritative final state. Without this clear, a finished tool would
     // show both the streamed status lines and the final output stacked.
     this.progressLines = [];
+    this.liveOutputComponent = undefined;
     this.progressStatusRows = 0;
     this.liveOutput = '';
     this.finalizeSubagentElapsedIfNeeded();
@@ -975,7 +978,15 @@ export class ToolCallComponent extends Container implements MouseRoutable {
   appendLiveOutput(text: string): void {
     if (this.result !== undefined || text.length === 0) return;
     this.liveOutput = capLiveOutputBuffer(this.liveOutput + text);
-    this.rebuildContent();
+    if (
+      this.liveOutputComponent !== undefined &&
+      this.children.includes(this.liveOutputComponent)
+    ) {
+      this.liveOutputComponent.setText(this.liveOutput);
+      this.renderCache = undefined;
+    } else {
+      this.rebuildContent();
+    }
     this.notifySnapshotChange();
     this.ui?.requestRender();
   }
@@ -1761,19 +1772,18 @@ export class ToolCallComponent extends Container implements MouseRoutable {
   private buildLiveOutputBlock(): void {
     if (this.result !== undefined) return;
     if (this.liveOutput.length === 0) return;
-    this.addChild(
-      new ShellExecutionComponent({
-        result: {
-          tool_call_id: this.toolCall.id,
-          output: this.liveOutput,
-          is_error: false,
-        },
+    if (this.liveOutputComponent === undefined) {
+      this.liveOutputComponent = new IncrementalLiveOutputComponent(this.liveOutput, {
         expanded: this.expanded,
-        resultPreviewLines: RESULT_PREVIEW_LINES,
-        tailOutput: true,
+        maxLines: RESULT_PREVIEW_LINES,
+        color: 'textMuted',
         expandHint: true,
-      }),
-    );
+      });
+    } else {
+      this.liveOutputComponent.setText(this.liveOutput);
+      this.liveOutputComponent.setExpanded(this.expanded);
+    }
+    this.addChild(this.liveOutputComponent);
   }
 
   private buildSubagentBlock(): void {
