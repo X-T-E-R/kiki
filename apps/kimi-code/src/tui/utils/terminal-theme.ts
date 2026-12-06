@@ -84,7 +84,9 @@ export function handleTerminalThemeInput(
     if (startIdx === -1) break;
 
     if (inputState.oscBuffer !== '') {
-      output += inputState.oscBuffer;
+      if (!inputState.oscBuffer.startsWith(ESC)) {
+        output += inputState.oscBuffer;
+      }
       inputState.oscBuffer = '';
     }
     output += BRACKETED_PASTE_START;
@@ -124,13 +126,16 @@ function processNonPasteSegment(
       return '';
     }
 
+    const prevBuffer = inputState.oscBuffer;
     inputState.oscBuffer = '';
     const partialStart = findPartialOscColorStart(candidate);
     if (partialStart > 0) {
       inputState.oscBuffer = candidate.slice(partialStart);
-      return candidate.slice(0, partialStart);
+      return prevBuffer.startsWith(ESC)
+        ? candidate.slice(prevBuffer.length, partialStart)
+        : candidate.slice(0, partialStart);
     }
-    return candidate;
+    return prevBuffer.startsWith(ESC) ? segment : candidate;
   }
 
   const remaining = stripOscColorAndSchemeReports(segment, onTheme);

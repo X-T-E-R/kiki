@@ -342,15 +342,24 @@ describe('terminal theme input parsing & live tracking', () => {
     expect(handleTerminalThemeInput(']10;?', onTheme, inputState)).toBeUndefined();
     expect(inputState.oscBuffer).toBe('');
 
-    // Partial color prefix followed by invalid character releases buffered text + incoming key immediately
+    // Truncated ESC-led partial color prefix followed by an ordinary key drops the dead escape prefix so the key arrives standalone
     expect(handleTerminalThemeInput('\u001B]11;#262', onTheme, inputState)).toEqual({
       consume: true,
     });
     expect(handleTerminalThemeInput('z', onTheme, inputState)).toEqual({
-      data: '\u001B]11;#262z',
+      data: 'z',
     });
     expect(inputState.oscBuffer).toBe('');
-    expect(handleTerminalThemeInput('next', onTheme, inputState)).toBeUndefined();
+    expect(handleTerminalThemeInput(' next', onTheme, inputState)).toBeUndefined();
+
+    // Non-ESC literal prefix followed by a non-hex character preserves all typed characters
+    expect(handleTerminalThemeInput(']11;#262', onTheme, inputState)).toEqual({
+      consume: true,
+    });
+    expect(handleTerminalThemeInput('z', onTheme, inputState)).toEqual({
+      data: ']11;#262z',
+    });
+    expect(inputState.oscBuffer).toBe('');
   });
 
   it('tracks Mode 2031 notifications and debounced resize re-probes on real TuiMainScreen', async () => {
