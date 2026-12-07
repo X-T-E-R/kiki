@@ -646,6 +646,13 @@ export function useSessionMedia(
     const canUseSessionFs =
       sessionId !== undefined && typeof (client as { fsRead?: unknown }).fsRead === 'function';
     let storedByClientPreviewCache = previewOnly && clientOwnsPreviewCache(client);
+    const fallbackOptions = { ...options, maxBytes: fetchConfig.inlineFallbackMaxBytes };
+    const enforceInlineFallbackBudget = <T extends { bytes: Uint8Array }>(result: T): T => {
+      if (result.bytes.byteLength > fetchConfig.inlineFallbackMaxBytes) {
+        throw new ApiError({ code: 413, msg: 'preview_budget_exceeded', data: null });
+      }
+      return result;
+    };
     const readSession = (): Promise<{ bytes: Uint8Array; mime: string; name?: string; etag?: string; notModified?: boolean }> => {
       const primary = previewOnly
         ? client.readSessionMediaPreviewBytes(sessionId!, item.fileId!, options)
@@ -653,45 +660,51 @@ export function useSessionMedia(
       return primary.catch((error: unknown) => {
         if (controller.signal.aborted || !canFallbackToOriginal(error)) throw error;
         storedByClientPreviewCache = false;
-        return client.readSessionMediaBytes(sessionId!, item.fileId!, options);
+        return client.readSessionMediaBytes(sessionId!, item.fileId!, fallbackOptions).then(enforceInlineFallbackBudget);
       });
     };
-    const readHost = (): Promise<{ bytes: Uint8Array; mime: string; name?: string; etag?: string; notModified?: boolean }> => {
+    const readHost = async (): Promise<{ bytes: Uint8Array; mime: string; name?: string; etag?: string; notModified?: boolean }> => {
       const workspaceReadOptions = cached?.etag === undefined
         ? { signal: controller.signal }
         : { signal: controller.signal, ifNoneMatch: cached.etag };
       if (previewOnly && item.kind === 'video') {
         const inWorkspace = sessionId !== undefined && toWorkspaceRelativePath(hostPath!, preview?.cwd) !== undefined;
         if (remoteBrokered) {
-          return Promise.reject(
+          throw (
             inWorkspace
               ? new ApiError({ code: 413, msg: 'preview_unavailable', data: null })
-              : makeRemoteUnreadableError(),
+              : makeRemoteUnreadableError()
           );
         }
-        return client.readHostMediaPreviewBytes(hostPath!, options).catch((error: unknown) => {
+        try {
+          return await client.readHostMediaPreviewBytes(hostPath!, options);
+        } catch (error: unknown) {
           if (!localConnection && isRemoteUnavailableError(error) && inWorkspace) {
             throw new ApiError({ code: 413, msg: 'preview_unavailable', data: null });
           }
           throw error;
-        });
+        }
       }
       if (!localConnection && canUseSessionFs) {
         storedByClientPreviewCache = false;
         return readPreviewFileBytes(client, hostPath!, workspaceScope, workspaceReadOptions);
       }
-      const primary = previewOnly
-        ? client.readHostMediaPreviewBytes(hostPath!, options)
-        : client.readHostFileBytes(hostPath!, cached?.etag === undefined ? options : { ...options, ifNoneMatch: cached.etag });
-      return primary.catch((error: unknown) => {
+      try {
+        return previewOnly
+          ? await client.readHostMediaPreviewBytes(hostPath!, options)
+          : await client.readHostFileBytes(hostPath!, cached?.etag === undefined ? options : { ...options, ifNoneMatch: cached.etag });
+      } catch (error: unknown) {
         if (!controller.signal.aborted && canUseSessionFs && isRemoteUnavailableError(error)) {
           storedByClientPreviewCache = false;
           return readWorkspaceBytesViaSession(client, sessionId!, hostPath!, preview?.cwd, workspaceReadOptions);
         }
         if (controller.signal.aborted || !canFallbackToOriginal(error)) throw error;
         storedByClientPreviewCache = false;
-        return client.readHostFileBytes(hostPath!, cached?.etag === undefined ? options : { ...options, ifNoneMatch: cached.etag });
-      });
+        const hostFallbackOptions = cached?.etag === undefined
+          ? fallbackOptions
+          : { ...fallbackOptions, ifNoneMatch: cached.etag };
+        return enforceInlineFallbackBudget(await client.readHostFileBytes(hostPath!, hostFallbackOptions));
+      }
     };
     const scheduleRead = (
       task: () => Promise<{ bytes: Uint8Array; mime: string; name?: string; etag?: string; notModified?: boolean }>,

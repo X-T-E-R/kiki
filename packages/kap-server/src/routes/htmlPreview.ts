@@ -39,7 +39,7 @@ const PREVIEW_LINK_SHIM_EXTERNAL = Buffer.from(`<script>(()=>{${PREVIEW_LINK_SHI
 const TTL = 30 * 60 * 1000;
 const resourceOptions = { config: { htmlPreviewResource: true } };
 interface SessionHtmlResource { bytes: Buffer; mime: string; entryPath: string }
-interface LocalPreview { root: string; fileOnly?: string; sessionHtml?: SessionHtmlResource; excludedRoots: readonly string[]; expiresAt: number; allowExternal: boolean; networkMode: HtmlPreviewNetworkMode }
+interface LocalPreview { root: string; fileOnly?: string; sessionHtml?: SessionHtmlResource; excludedRoots: readonly string[]; expiresAt: number; allowExternal: boolean; networkMode: HtmlPreviewNetworkMode; ownerGrantId?: string }
 interface RemotePreview { connectionId: string; remoteId: string; expiresAt: number; allowExternal: boolean; dispose(): void }
 interface HtmlPreviewOptions {
   readonly allowAutomaticRoot?: boolean;
@@ -297,7 +297,7 @@ export function registerHtmlPreviewRoutes(app: FastifyInstance, core: Scope, man
   const entryOf = (id: string): LocalPreview => {
     sweep(); const entry = local.get(id); if (entry === undefined) throw new AdmissionError(404, 'html_preview_expired'); return entry;
   };
-  const open = async (body: unknown, signal?: AbortSignal): Promise<HtmlPreviewResponse> => {
+  const open = async (body: unknown, signal?: AbortSignal, ownerGrantId?: string): Promise<HtmlPreviewResponse> => {
     reserve();
     const input = htmlPreviewRequestSchema.parse(body);
     if (input.session_id !== undefined || input.file_id !== undefined) {
@@ -335,8 +335,9 @@ export function registerHtmlPreviewRoutes(app: FastifyInstance, core: Scope, man
         );
         if (trustedSource !== undefined && isAbsolute(trustedSource.path)) {
           requirePreviewFile(trustedSource.path);
-          const explicitRoot = allowAutomaticRoot ? undefined : trustedSource.workspaceRoot;
-          if ((allowAutomaticRoot || explicitRoot !== undefined) && (explicitRoot === undefined || (isAbsolute(explicitRoot) && inside(resolve(explicitRoot), resolve(trustedSource.path))))) {
+          const peerWorkspaceOnly = ownerGrantId !== undefined;
+          const explicitRoot = peerWorkspaceOnly || !allowAutomaticRoot ? trustedSource.workspaceRoot : undefined;
+          if (((!peerWorkspaceOnly && allowAutomaticRoot) || explicitRoot !== undefined) && (explicitRoot === undefined || (isAbsolute(explicitRoot) && inside(resolve(explicitRoot), resolve(trustedSource.path))))) {
             const sourceReal = await hostFs.realpath(trustedSource.path).catch(() => undefined);
             const dirReal = sourceReal !== undefined ? dirname(sourceReal) : await hostFs.realpath(dirname(trustedSource.path)).catch(() => undefined);
             if (dirReal !== undefined) {
@@ -389,9 +390,9 @@ export function registerHtmlPreviewRoutes(app: FastifyInstance, core: Scope, man
           entryPath = /\.(html?|xhtml)$/iu.test(rawName) ? rawName : `${rawName || 'index'}.html`;
         }
         const id = randomBytes(32).toString('hex'); const expiresAt = Date.now() + TTL;
-        local.set(id, { root, fileOnly, sessionHtml: { bytes, mime: resolvedMime, entryPath }, excludedRoots, expiresAt, allowExternal, networkMode });
+        local.set(id, { root, fileOnly, sessionHtml: { bytes, mime: resolvedMime, entryPath }, excludedRoots, expiresAt, allowExternal, networkMode, ownerGrantId });
         try {
-          const url = await documentUrl(id, entryPath, allowExternal);
+          const url = ownerGrantId !== undefined ? previewUrl(id, entryPath) : await documentUrl(id, entryPath, allowExternal);
           return { preview_id: id, expires_at: expiresAt, sandbox: HTML_PREVIEW_SANDBOX, url, network_mode: networkMode };
         } catch (error) { release(id); throw error; }
       } finally {
@@ -565,15 +566,36 @@ export function registerHtmlPreviewRoutes(app: FastifyInstance, core: Scope, man
   };
   app.post('/api/fs::html-preview', async (req, reply) => {
     try {
-      if (peerAudience(req) !== undefined) throw new AdmissionError(403, 'html_preview_target_owner_grant_required');
-      requireLocalClient(req);
+      const peer = peerAudience(req);
+      if (peer !== undefined) {
+        const input = htmlPreviewRequestSchema.parse(req.body);
+        if (
+          input.path !== undefined ||
+          input.root !== undefined ||
+          input.workspace_root !== undefined ||
+          (input.session_id === undefined && input.file_id === undefined)
+        ) {
+          throw new AdmissionError(403, 'html_preview_target_owner_grant_required');
+        }
+      } else {
+        requireLocalClient(req);
+      }
       return await withReplyCloseSignal(reply, async (signal) =>
-        reply.send(okEnvelope(await open(req.body, signal), req.id)),
+        reply.send(okEnvelope(await open(req.body, signal, peer?.grantId), req.id)),
       );
     } catch (error) { return sendError(error, reply); }
   });
   app.delete('/api/fs::html-preview/:previewId', async (req, reply) => {
-    await close((req.params as { previewId: string }).previewId); return reply.send(okEnvelope(null, req.id));
+    const previewId = (req.params as { previewId: string }).previewId;
+    const peer = peerAudience(req);
+    if (peer !== undefined) {
+      sweep();
+      const entry = local.get(previewId);
+      if (remote.has(previewId) || (entry !== undefined && entry.ownerGrantId !== peer.grantId)) {
+        return sendError(new AdmissionError(403, 'html_preview_target_owner_grant_required'), reply);
+      }
+    }
+    await close(previewId); return reply.send(okEnvelope(null, req.id));
   });
   app.post('/api/remote-connections/:connectionId/html-preview', async (req, reply) => {
     let id: string | undefined;
@@ -601,7 +623,7 @@ export function registerHtmlPreviewRoutes(app: FastifyInstance, core: Scope, man
         if (root === undefined) throw new AdmissionError(403, 'html_preview_target_owner_grant_required');
         forwardPayload = { path: input.path, root };
       }
-      if (input.allow_external_resources === true) forwardPayload['allow_external_resources'] = true;
+      if (input.allow_external_resources !== undefined) forwardPayload['allow_external_resources'] = input.allow_external_resources;
       const result = htmlPreviewResponseSchema.parse(await forward(connectionId, 'htmlPreviewOpen', forwardPayload));
       const allowExternal = result.network_mode === 'standalone-web' || result.network_mode === 'trusted-hybrid' || input.allow_external_resources === true;
       id = randomBytes(32).toString('hex');
@@ -621,10 +643,19 @@ export function registerHtmlPreviewRoutes(app: FastifyInstance, core: Scope, man
   });
   app.get('/api/html-preview/:previewId/resource', resourceOptions, async (req, reply) => {
     const previewId = (req.params as { previewId: string }).previewId;
-    const allowExternal = local.get(previewId)?.allowExternal ?? false;
+    const peer = peerAudience(req);
+    const previewEntry = local.get(previewId);
+    const allowExternal = peer === undefined || previewEntry?.ownerGrantId === peer.grantId ? (previewEntry?.allowExternal ?? false) : false;
     security(reply, false, allowExternal);
     try {
-      requireLocalClient(req);
+      if (peer !== undefined) {
+        const entry = entryOf(previewId);
+        if (entry.ownerGrantId !== peer.grantId || entry.sessionHtml === undefined) {
+          throw new AdmissionError(403, 'html_preview_target_owner_grant_required');
+        }
+      } else {
+        requireLocalClient(req);
+      }
       return await serveLocal(previewId, z.object({ path: z.string() }).parse(req.query).path, req, reply);
     }
     catch (error) { return sendError(error, reply); }

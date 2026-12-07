@@ -738,6 +738,22 @@ describe('attachment media kinds', () => {
       expect(containerStreamErr.querySelector('[data-message-media-failed]')).toBeNull();
       expect(containerStreamErr.querySelector('[data-message-media="audio"] audio')?.getAttribute('src')).toBe('blob:remote-voice-ogg');
       expect(readSessionMediaBytes).toHaveBeenCalledWith('session', 'blob-voice-stream-err', expect.anything());
+
+      // Corrupt/unplayable blob in fallback mode unmounts dead <audio> controls and exposes recovery button.
+      previewProbe.openAttachment.mockClear();
+      const blobAudio = containerStreamErr.querySelector<HTMLAudioElement>('[data-message-media="audio"] audio');
+      expect(blobAudio).not.toBeNull();
+      await act(async () => {
+        blobAudio!.dispatchEvent(new Event('error'));
+        await Promise.resolve();
+      });
+      expect(containerStreamErr.querySelector('[data-message-media="audio"] audio')).toBeNull();
+      const failedBtn = containerStreamErr.querySelector<HTMLButtonElement>('[data-message-media="audio"] [data-message-media-failed][data-message-media-decode-failed]');
+      expect(failedBtn).not.toBeNull();
+      act(() => { failedBtn!.click(); });
+      expect(previewProbe.openAttachment).toHaveBeenCalledWith(
+        expect.objectContaining({ kind: 'audio', fileId: 'blob-voice-stream-err' }),
+      );
     } finally {
       previewProbe.connection = null;
       configureRemoteMediaPlayback(false);

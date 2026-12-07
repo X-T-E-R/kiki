@@ -28,7 +28,7 @@ import { RemoteConnectionManager } from '../src/services/connections/manager';
 import { createOriginHook, isOriginAllowed } from '../src/middleware/origin';
 import { createSecurityHeadersHook } from '../src/middleware/securityHeaders';
 import { ConnectionAudience } from '../src/services/connections/audience';
-import type { ConnectionAdmission } from '../src/services/connections/admission';
+import { AdmissionError, type ConnectionAdmission } from '../src/services/connections/admission';
 
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).toReversed()) await cleanup(); });
@@ -825,6 +825,7 @@ describe('canonical session HTML attachment preview', () => {
 
     return {
       app,
+      core,
       root,
       outside,
       htmlPath,
@@ -1159,6 +1160,206 @@ describe('canonical session HTML attachment preview', () => {
     });
     expect(missingRoot.statusCode).toBe(403);
     expect(missingRoot.json()).toMatchObject({ msg: 'html_preview_target_owner_grant_required' });
+  });
+
+  it('authorizes paired peer session HTML open/resource/close end-to-end while blocking host paths, cross-peer access, and preserving allow_external_resources=false', async () => {
+    const f = await sessionHtmlAttachmentFixture();
+    await f.app.close();
+    const audience = new ConnectionAudience(
+      {
+        matchBearer: (token: string) =>
+          token === 'peer-a-token'
+            ? { id: 'grant-a', revision: 1 }
+            : token === 'peer-b-token'
+              ? { id: 'grant-b', revision: 1 }
+              : undefined,
+        authorize: () => { throw new AdmissionError(401, 'connection_not_approved'); },
+        attach: () => () => {},
+      } as unknown as ConnectionAdmission,
+      'target-owner-token',
+      async () => false,
+      () => 'target-space',
+    );
+    const targetApp = Fastify();
+    targetApp.addHook('onRequest', async (request, reply) => {
+      const auth = request.headers.authorization;
+      const token = typeof auth === 'string' && auth.startsWith('Bearer ') ? auth.slice(7) : '';
+      const ok = await audience.authorize(token, request, reply);
+      if (!ok) return reply;
+    });
+    registerHtmlPreviewRoutes(targetApp, f.core, {} as RemoteConnectionManager);
+    cleanups.push(() => targetApp.close());
+
+    const ownerLocalOpen = await targetApp.inject({
+      method: 'POST',
+      url: '/api/fs:html-preview',
+      headers: { authorization: 'Bearer target-owner-token' },
+      payload: { root: f.root, path: f.htmlPath },
+    });
+    expect(ownerLocalOpen.statusCode, ownerLocalOpen.body).toBe(200);
+    const ownerPreviewId = (ownerLocalOpen.json().data as { preview_id: string }).preview_id;
+
+    const forwardedBodies: unknown[] = [];
+    const manager = {
+      lease: (_id: string, parent?: AbortSignal) => {
+        const controller = new AbortController();
+        parent?.addEventListener('abort', () => controller.abort(), { once: true });
+        return { signal: controller.signal, release: () => { controller.abort(); } };
+      },
+      resolveTransport: () => ({}),
+      forward: async (_id: string, input: { operation: string; params?: { previewId?: string }; query?: { path?: string }; body?: unknown }) => {
+        if (input.operation === 'htmlPreviewOpen') forwardedBodies.push(input.body);
+        const path = input.operation === 'htmlPreviewOpen'
+          ? '/api/fs:html-preview'
+          : input.operation === 'htmlPreviewClose'
+            ? '/api/fs:html-preview/' + input.params?.previewId
+            : '/api/html-preview/' + input.params?.previewId + '/resource?path=' + encodeURIComponent(input.query?.path ?? '');
+        const res = await targetApp.inject({
+          method: input.operation === 'htmlPreviewOpen' ? 'POST' : input.operation === 'htmlPreviewClose' ? 'DELETE' : 'GET',
+          url: path,
+          remoteAddress: '192.0.2.20',
+          headers: {
+            host: 'target.example.test:4096',
+            authorization: 'Bearer peer-a-token',
+            ...(input.body === undefined ? {} : { 'content-type': 'application/json' }),
+          },
+          payload: input.body === undefined ? undefined : JSON.stringify(input.body),
+        });
+        return new Response(new Uint8Array(res.rawPayload), {
+          status: res.statusCode,
+          headers: Object.fromEntries(
+            Object.entries(res.headers)
+              .filter(([, value]) => value !== undefined)
+              .map(([key, value]) => [key, Array.isArray(value) ? value.join(', ') : String(value)]),
+          ),
+        });
+      },
+    };
+    const broker = Fastify();
+    registerHtmlPreviewRoutes(
+      broker,
+      { accessor: { get: () => ({ realpath: () => { throw new Error('must not read broker filesystem'); } }) } } as unknown as Scope,
+      manager as unknown as RemoteConnectionManager,
+    );
+    cleanups.push(() => broker.close());
+
+    const opened = await broker.inject({
+      method: 'POST',
+      url: '/api/remote-connections/example/html-preview',
+      payload: {
+        session_id: 'sess-1',
+        file_id: f.v1BlobId,
+        source_id: f.v1SourceIdA,
+        name: 'index.html',
+        allow_external_resources: false,
+      },
+    });
+    expect(opened.statusCode, opened.body).toBe(200);
+    expect(forwardedBodies).toEqual([{
+      session_id: 'sess-1',
+      file_id: f.v1BlobId,
+      source_id: f.v1SourceIdA,
+      name: 'index.html',
+      allow_external_resources: false,
+    }]);
+    const openedData = opened.json().data as { url: string; preview_id: string; network_mode: string };
+    expect(openedData.network_mode).toBe('local-tree');
+
+    const entry = await broker.inject(openedData.url);
+    expect(entry.statusCode).toBe(200);
+    expect(entry.body).toBe(f.sentHtmlV1);
+    const css = await broker.inject(new URL('./style.css', openedData.url).pathname);
+    expect(css.statusCode).toBe(200);
+    expect(css.body).toBe('body{color:#b4491d}');
+
+    const directPeerOpen = await targetApp.inject({
+      method: 'POST',
+      url: '/api/fs:html-preview',
+      remoteAddress: '192.0.2.20',
+      headers: { host: 'target.example.test:4096', authorization: 'Bearer peer-a-token' },
+      payload: { session_id: 'sess-1', file_id: f.v1BlobId, source_id: f.v1SourceIdA, name: 'index.html' },
+    });
+    expect(directPeerOpen.statusCode, directPeerOpen.body).toBe(200);
+    const peerPreviewId = (directPeerOpen.json().data as { preview_id: string }).preview_id;
+
+    const peerHostPath = await targetApp.inject({
+      method: 'POST',
+      url: '/api/fs:html-preview',
+      remoteAddress: '192.0.2.20',
+      headers: { host: 'target.example.test:4096', authorization: 'Bearer peer-a-token' },
+      payload: { root: f.root, path: f.htmlPath },
+    });
+    expect(peerHostPath.statusCode).toBe(403);
+    expect(peerHostPath.json()).toMatchObject({ msg: 'html_preview_target_owner_grant_required' });
+
+    const peerMixedPayload = await targetApp.inject({
+      method: 'POST',
+      url: '/api/fs:html-preview',
+      remoteAddress: '192.0.2.20',
+      headers: { host: 'target.example.test:4096', authorization: 'Bearer peer-a-token' },
+      payload: { session_id: 'sess-1', file_id: f.v1BlobId, path: f.htmlPath, root: f.root },
+    });
+    expect(peerMixedPayload.statusCode).toBe(403);
+    expect(peerMixedPayload.json()).toMatchObject({ msg: 'html_preview_target_owner_grant_required' });
+
+    const otherPeerRead = await targetApp.inject({
+      method: 'GET',
+      url: `/api/html-preview/${peerPreviewId}/resource?path=index.html`,
+      remoteAddress: '192.0.2.21',
+      headers: { host: 'target.example.test:4096', authorization: 'Bearer peer-b-token' },
+    });
+    expect(otherPeerRead.statusCode).toBe(403);
+    expect(otherPeerRead.json()).toMatchObject({ msg: 'html_preview_target_owner_grant_required' });
+
+    const peerReadOwner = await targetApp.inject({
+      method: 'GET',
+      url: `/api/html-preview/${ownerPreviewId}/resource?path=index.html`,
+      remoteAddress: '192.0.2.20',
+      headers: { host: 'target.example.test:4096', authorization: 'Bearer peer-a-token' },
+    });
+    expect(peerReadOwner.statusCode).toBe(403);
+    expect(peerReadOwner.json()).toMatchObject({ msg: 'html_preview_target_owner_grant_required' });
+
+    const otherPeerDelete = await targetApp.inject({
+      method: 'DELETE',
+      url: `/api/fs:html-preview/${peerPreviewId}`,
+      remoteAddress: '192.0.2.21',
+      headers: { host: 'target.example.test:4096', authorization: 'Bearer peer-b-token' },
+    });
+    expect(otherPeerDelete.statusCode).toBe(403);
+    expect(otherPeerDelete.json()).toMatchObject({ msg: 'html_preview_target_owner_grant_required' });
+
+    const peerDeleteOwner = await targetApp.inject({
+      method: 'DELETE',
+      url: `/api/fs:html-preview/${ownerPreviewId}`,
+      remoteAddress: '192.0.2.20',
+      headers: { host: 'target.example.test:4096', authorization: 'Bearer peer-a-token' },
+    });
+    expect(peerDeleteOwner.statusCode).toBe(403);
+    expect(peerDeleteOwner.json()).toMatchObject({ msg: 'html_preview_target_owner_grant_required' });
+
+    const closedOwn = await targetApp.inject({
+      method: 'DELETE',
+      url: `/api/fs:html-preview/${peerPreviewId}`,
+      remoteAddress: '192.0.2.20',
+      headers: { host: 'target.example.test:4096', authorization: 'Bearer peer-a-token' },
+    });
+    expect(closedOwn.statusCode).toBe(200);
+
+    const afterClose = await targetApp.inject({
+      method: 'GET',
+      url: `/api/html-preview/${peerPreviewId}/resource?path=index.html`,
+      remoteAddress: '192.0.2.20',
+      headers: { host: 'target.example.test:4096', authorization: 'Bearer peer-a-token' },
+    });
+    expect(afterClose.statusCode).toBe(404);
+
+    const closedBroker = await broker.inject({
+      method: 'DELETE',
+      url: `/api/fs:html-preview/${openedData.preview_id}`,
+    });
+    expect(closedBroker.statusCode).toBe(200);
+    expect((await broker.inject(openedData.url)).statusCode).toBe(404);
   });
 });
 

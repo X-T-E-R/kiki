@@ -2083,4 +2083,104 @@ describe('filesystem.previewHostFile (#31)', () => {
       await channel.close();
     }
   });
+
+  it('allows fs:read base64 JSON envelopes above 4 MiB while keeping unrelated JSON endpoints capped at 4 MiB', async () => {
+    const rawBytes = new Uint8Array(3.6 * 1024 * 1024);
+    rawBytes.fill(0x5a);
+    const base64Payload = Buffer.from(rawBytes).toString('base64');
+    expect(Buffer.byteLength(base64Payload)).toBeGreaterThan(4 * 1024 * 1024);
+    const oversizedMeta = 'x'.repeat(4 * 1024 * 1024 + 1024);
+
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+      if (url.pathname === '/api/sessions/sess-1/fs:read') {
+        return envelope({
+          path: 'assets/large.png',
+          content: base64Payload,
+          encoding: 'base64',
+          size: rawBytes.byteLength,
+          truncated: false,
+          etag: '"large-1"',
+          mime: 'image/png',
+          is_binary: true,
+        });
+      }
+      if (url.pathname === '/api/meta') {
+        return envelope({ padding: oversizedMeta });
+      }
+      throw new Error(`Unexpected path: ${url.pathname}`);
+    });
+
+    const channel = new HttpChannel({ endpoint: 'http://example.test', token: 'fixture-token', fetch: fetchMock });
+    try {
+      const read = await channel.rest.sessions.fsRead('sess-1', {
+        path: 'assets/large.png',
+        encoding: 'base64',
+        length: 10_485_760,
+      });
+      expect(read.content.length).toBe(base64Payload.length);
+      expect(read.size).toBe(rawBytes.byteLength);
+
+      await expect(channel.rest.meta()).rejects.toMatchObject({ code: 50001 });
+    } finally {
+      await channel.close();
+    }
+  });
+
+  it('enforces maxBytes on sessions.media via Content-Length fast-reject and streaming abort', async () => {
+    let chunkedPulls = 0;
+    let contentLengthPulled = false;
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+      if (url.pathname.endsWith('/media/small-svg')) {
+        return new Response(new TextEncoder().encode('<svg/>'), {
+          status: 200,
+          headers: { 'content-type': 'image/svg+xml', 'content-length': '6' },
+        });
+      }
+      if (url.pathname.endsWith('/media/declared-huge')) {
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            contentLengthPulled = true;
+            controller.enqueue(new Uint8Array(64));
+            controller.close();
+          },
+        }, { highWaterMark: 0 });
+        return new Response(body, {
+          status: 200,
+          headers: { 'content-type': 'image/png', 'content-length': String(10 * 1024 * 1024) },
+        });
+      }
+      if (url.pathname.endsWith('/media/streamed-huge')) {
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            chunkedPulls += 1;
+            if (chunkedPulls <= 100) controller.enqueue(new Uint8Array(64 * 1024));
+            else controller.close();
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { 'content-type': 'image/png' },
+        });
+      }
+      throw new Error(`Unexpected path: ${url.pathname}`);
+    });
+
+    const channel = new HttpChannel({ endpoint: 'http://example.test', token: 'fixture-token', fetch: fetchMock });
+    try {
+      const small = await channel.rest.sessions.media('sess-1', 'small-svg', { maxBytes: 128 * 1024 });
+      expect(small.bytes.byteLength).toBe(6);
+
+      await expect(channel.rest.sessions.media('sess-1', 'declared-huge', { maxBytes: 128 * 1024 }))
+        .rejects.toThrow('Media preview exceeds its byte budget');
+      expect(contentLengthPulled).toBe(false);
+
+      await expect(channel.rest.sessions.media('sess-1', 'streamed-huge', { maxBytes: 128 * 1024 }))
+        .rejects.toThrow('Media preview exceeds its byte budget');
+      expect(chunkedPulls).toBeLessThan(10);
+    } finally {
+      await channel.close();
+    }
+  });
 });

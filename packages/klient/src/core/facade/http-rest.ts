@@ -275,6 +275,7 @@ export interface HttpRestMediaOptions extends HttpRestRequestOptions {
   readonly ifNoneMatch?: string;
   readonly range?: string;
   readonly mediaType?: string;
+  readonly maxBytes?: number;
 }
 
 export interface HttpRestMediaReceipt {

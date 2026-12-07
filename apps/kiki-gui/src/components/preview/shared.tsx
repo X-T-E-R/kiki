@@ -39,7 +39,6 @@ import {
   readWorkspaceBytesViaSession,
   readWorkspaceTextViaSession,
   SESSION_FS_READ_MAX_BYTES,
-  SESSION_FS_READ_TEXT_BYTES,
   toWorkspaceRelativePath,
   type SessionWorkspaceReadScope,
 } from './workspaceFileRead';
@@ -52,7 +51,6 @@ export {
   readWorkspaceBytesViaSession,
   readWorkspaceTextViaSession,
   SESSION_FS_READ_MAX_BYTES,
-  SESSION_FS_READ_TEXT_BYTES,
   toWorkspaceRelativePath,
   type SessionWorkspaceReadScope,
 };

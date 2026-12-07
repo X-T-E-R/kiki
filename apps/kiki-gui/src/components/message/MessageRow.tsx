@@ -437,11 +437,15 @@ function AudioAttachment({ attachment, voice }: { readonly attachment: MessageAt
     .filter((part): part is string => part !== undefined && part !== '').join(' · ');
   const resolvedSrc = playback.status === 'ready' ? playback.url : load.status === 'ready' ? load.url : undefined;
   const [stickySrc, setStickySrc] = useState<{ readonly key: string; readonly url: string } | null>(null);
+  const [blobFailedKey, setBlobFailedKey] = useState<string | null>(null);
   const mediaKey = `${preview?.sessionId ?? ''}\0${item.fileId ?? item.path ?? item.url ?? ''}\0${attempt}`;
   if (resolvedSrc !== undefined && (stickySrc?.key !== mediaKey || stickySrc.url !== resolvedSrc)) {
     setStickySrc({ key: mediaKey, url: resolvedSrc });
   }
-  const activeSrc = resolvedSrc ?? (playback.status !== 'failed' && load.status !== 'failed' && stickySrc?.key === mediaKey ? stickySrc.url : undefined);
+  const blobFailed = blobFailedKey === mediaKey;
+  const activeSrc = blobFailed
+    ? undefined
+    : (resolvedSrc ?? (playback.status !== 'failed' && load.status !== 'failed' && stickySrc?.key === mediaKey ? stickySrc.url : undefined));
   let body: ReactNode;
   if (activeSrc !== undefined) {
     body = (
@@ -454,20 +458,23 @@ function AudioAttachment({ attachment, voice }: { readonly attachment: MessageAt
         onEnded={(event) => { unregisterInlineMediaElement(event.currentTarget); }}
         onError={(event) => {
           unregisterInlineMediaElement(event.currentTarget);
+          setStickySrc(null);
           if (playback.status === 'ready') {
-            setStickySrc(null);
             playback.fail();
+            return;
           }
+          setBlobFailedKey(mediaKey);
         }}
         aria-label={caption}
         className="h-10 w-full max-w-[320px]"
       />
     );
-  } else if (playback.status === 'failed' || load.status === 'failed') {
+  } else if (blobFailed || playback.status === 'failed' || load.status === 'failed') {
     body = (
       <button
         type="button"
         data-message-media-failed
+        data-message-media-decode-failed={blobFailed ? '' : undefined}
         onClick={() => {
           if (playback.status === 'failed') setAttempt((value) => value + 1);
           else preview?.openAttachment(item);

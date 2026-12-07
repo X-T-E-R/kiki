@@ -396,11 +396,12 @@ export function createHttpRestFacade(transport: HttpRestTransport, validator?: H
       ),
       fsRead: (sessionId: string, body, options) => transport.json<FsReadResponse>(
         `/sessions/${encodeURIComponent(sessionId)}/fs:read`,
-        { method: 'POST', body, signal: options?.signal, timeoutMs: options?.timeoutMs },
+        { method: 'POST', body, signal: options?.signal, timeoutMs: options?.timeoutMs, maxResponseBytes: fsReadMaxResponseBytes(body.length) },
       ),
       media: async (sessionId: string, fileId: string, options) => readBinary(
         transport, `/sessions/${encodeURIComponent(sessionId)}/media/${encodeURIComponent(fileId)}`,
         { signal: options?.signal, timeoutMs: options?.timeoutMs, headers: mediaHeaders(options) },
+        options?.maxBytes,
       ),
       mediaPreview: async (sessionId: string, fileId: string, options) => readBinary(
         transport, `/sessions/${encodeURIComponent(sessionId)}/media/${encodeURIComponent(fileId)}/preview`,
@@ -897,7 +898,7 @@ export function createHttpRestFacade(transport: HttpRestTransport, validator?: H
       ),
       readHostFileBytes: (path: string, options) => readBinary(transport, '/fs:content', {
         query: { path }, signal: options?.signal, timeoutMs: options?.timeoutMs, headers: mediaHeaders(options),
-      }),
+      }, options?.maxBytes),
       readHostMediaPreview: (path, options) => readBinary(transport, '/fs:content', {
         query: { path, preview: 'media' }, signal: options?.signal, timeoutMs: options?.timeoutMs, headers: mediaHeaders(options),
       }, MEDIA_PREVIEW_MAX_BYTES),
@@ -1135,10 +1136,25 @@ function mediaMetadata(response: Response): Omit<import('../../core/facade/http-
   return { mime, name, etag: response.headers.get('etag') ?? undefined, contentRange, totalBytes: total !== undefined && Number.isSafeInteger(total) && total >= 0 ? total : undefined, notModified: response.status === 304 };
 }
 
+const FS_READ_MAX_LENGTH_BYTES = 10_485_760;
+const FS_READ_DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+const FS_READ_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+const FS_READ_ENVELOPE_OVERHEAD_BYTES = 64 * 1024;
+
+function fsReadMaxResponseBytes(length: number | undefined): number {
+  const clamped = Math.min(FS_READ_MAX_LENGTH_BYTES, Math.max(0, Math.trunc(length ?? 1_048_576)));
+  const encoded = Math.ceil((clamped * 4) / 3) + FS_READ_ENVELOPE_OVERHEAD_BYTES;
+  return Math.min(FS_READ_MAX_RESPONSE_BYTES, Math.max(FS_READ_DEFAULT_MAX_RESPONSE_BYTES, encoded));
+}
+
 async function consumeMedia(response: Response, sink: import('../../core/facade/http-rest.js').HttpRestMediaSink, signal?: AbortSignal, maxBytes = Infinity): Promise<import('../../core/facade/http-rest.js').HttpRestMediaReceipt> {
   const metadata = mediaMetadata(response);
   let bytes = 0;
   signal?.throwIfAborted();
+  if (metadata.totalBytes !== undefined && metadata.totalBytes > maxBytes) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error('Media preview exceeds its byte budget');
+  }
   if (response.body === null) return { ...metadata, bytes };
   const reader = response.body.getReader();
   const onAbort = () => { void reader.cancel(signal?.reason).catch(() => {}); };

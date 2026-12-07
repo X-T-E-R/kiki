@@ -2363,5 +2363,47 @@ describe('lazy preview and lightbox chunk boundaries (#34)', () => {
       expect(document.querySelector('[data-preview-attachment-error]')).not.toBeNull();
     });
   });
+
+  it('bounds unknown-size remote inline image fallback on HTTP 415/40001 to inlineFallbackMaxBytes', async () => {
+    mocks.remote = true;
+    try {
+      const svgBytes = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>');
+      const oversizedBytes = new Uint8Array(5 * 1024 * 1024);
+      mocks.readSessionMediaPreviewBytes.mockRejectedValue(
+        new ApiError({ code: 40001, msg: 'HTTP 415 unsupported image preview', data: null }),
+      );
+      mocks.readSessionMediaBytes.mockImplementation(async (_sid: string, fileId: string, options?: { maxBytes?: number }) => {
+        expect(options?.maxBytes).toBe(4 * 1024 * 1024);
+        if (fileId === 'file_svg_unknown_size') {
+          return { bytes: svgBytes, mime: 'image/svg+xml', name: 'vector.svg' };
+        }
+        if (fileId === 'file_huge_unknown_size') {
+          return { bytes: oversizedBytes, mime: 'image/png', name: 'huge.png' };
+        }
+        throw new Error(`Unexpected fileId: ${fileId}`);
+      });
+
+      const { root, container } = makeRoot();
+      await renderSettled(
+        root,
+        <MediaPreviewProvider cwd="/work" sessionId="session_remote_415">
+          <MediaPartList
+            media={[
+              { kind: 'image', fileId: 'file_svg_unknown_size', name: 'vector.svg', mime: 'image/svg+xml' },
+              { kind: 'image', fileId: 'file_huge_unknown_size', name: 'huge.png', mime: 'image/png' },
+            ]}
+          />
+        </MediaPreviewProvider>,
+      );
+
+      await vi.waitFor(() => {
+        expect(container.querySelector('img[alt="vector.svg"]')?.getAttribute('src')).toBeTruthy();
+        expect(container.querySelector('[data-media-failure-kind="preview_unavailable"]')?.textContent).toContain('huge.png');
+      });
+      expect(container.querySelector('img[alt="huge.png"]')).toBeNull();
+    } finally {
+      mocks.remote = false;
+    }
+  });
 });
 

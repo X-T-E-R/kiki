@@ -146,6 +146,7 @@ export function PreviewAttachmentView({
 
   const [mode, setMode] = useState<'rendered' | 'source'>('rendered');
   const [attempt, setAttempt] = useState(0);
+  const [failedMediaBlobKey, setFailedMediaBlobKey] = useState<string | null>(null);
   const [searchNonce, setSearchNonce] = useState(0);
   const [htmlPreviewState, setHtmlPreviewState] = useState<HtmlPreviewState>({ status: 'idle' });
   const [allowExternalScope, setAllowExternalScope] = useState<{
@@ -219,6 +220,8 @@ export function PreviewAttachmentView({
     playback.status === 'fallback' &&
     (!html || mode === 'source' || htmlPreviewState.status === 'error');
   const load = useSessionMedia(canonicalItem, sessionId, shouldLoadBytes, false, attempt);
+  const mediaBlobKey = `${tabKey}\0${attempt}\0${load.status === 'ready' ? load.url : ''}`;
+  const blobPlaybackFailed = failedMediaBlobKey === mediaBlobKey;
   const isImageAttachment = resource.type === 'image' || canonicalItem.kind === 'image';
   const openAttachmentLightbox = useCallback((fallbackSrc: string) => {
     if (
@@ -871,13 +874,66 @@ export function PreviewAttachmentView({
                   </button>
                 }
               />
+            ) : (load.mime.startsWith('video/') || effectiveResource.type === 'video' || load.mime.startsWith('audio/') || effectiveResource.type === 'audio') && blobPlaybackFailed ? (
+              <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-4" data-preview-attachment-error data-preview-media-decode-error>
+                <MediaLoadFailure
+                  name={name}
+                  decode
+                  failureKind="decode"
+                  onRetry={() => {
+                    setFailedMediaBlobKey(null);
+                    setAttempt((value) => value + 1);
+                  }}
+                />
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    data-download-file
+                    onClick={() => { void downloadAttachment(); }}
+                    className={INK_BUTTON_CLASS}
+                  >
+                    {t('media.download')}
+                  </button>
+                  {actionIds.has('open-with-default-app') && trustedPath !== undefined && host.openPath !== undefined ? (
+                    <button
+                      type="button"
+                      data-open-default-app
+                      onClick={() => {
+                        runToastAction(
+                          isCopy ? t('preview.openOriginalFile') : t('file.openDefaultApp'),
+                          () => host.openPath!(trustedPath),
+                        );
+                      }}
+                      className={BODY_ACTION_CLASS}
+                    >
+                      {isCopy ? t('preview.openOriginalFile') : t('file.open')}
+                    </button>
+                  ) : null}
+                </div>
+              </div>
             ) : load.mime.startsWith('video/') || effectiveResource.type === 'video' ? (
               <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-3">
-                <video ref={registerMediaElement} src={load.url} controls playsInline data-preview-video className="max-h-full max-w-full" />
+                <video
+                  ref={registerMediaElement}
+                  src={load.url}
+                  controls
+                  playsInline
+                  onError={() => { setFailedMediaBlobKey(mediaBlobKey); }}
+                  data-preview-video
+                  className="max-h-full max-w-full"
+                />
               </div>
             ) : load.mime.startsWith('audio/') || effectiveResource.type === 'audio' ? (
               <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-3">
-                <audio ref={registerMediaElement} src={load.url} controls preload="metadata" data-preview-audio className="w-full max-w-2xl" />
+                <audio
+                  ref={registerMediaElement}
+                  src={load.url}
+                  controls
+                  preload="metadata"
+                  onError={() => { setFailedMediaBlobKey(mediaBlobKey); }}
+                  data-preview-audio
+                  className="w-full max-w-2xl"
+                />
               </div>
             ) : textPreview || html || effectiveResource.type === 'text' || effectiveResource.type === 'markdown' ? (
               (() => {

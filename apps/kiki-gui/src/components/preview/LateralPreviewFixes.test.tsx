@@ -6,7 +6,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { API_CODES, ApiError } from '@kiki/session-core/transport';
-import { browserHost, HostProvider } from '#/host';
+import { browserHost, HostProvider, type HostAdapter } from '#/host';
 import { I18nProvider } from '#/i18n';
 import { applyTheme, isDarkTheme } from '#/lib/theme';
 import { ConnectionContext, type ConnectionValue } from '#/state/connection';
@@ -19,6 +19,7 @@ import { KikiMarkdownPre } from '../markdown/KikiCodeBlock';
 import { MarkdownFileImage } from '../markdown/MarkdownFileImage';
 import { MediaPartList } from '../mediaParts';
 import { MediaPreviewContext, type MediaPreviewApi } from '../mediaPreviewContext';
+import { PreviewAttachmentView } from './AttachmentTabView';
 import { DocumentTabView } from './DocumentTabView';
 import { ImageTabView } from './ImageTabView';
 import { AudioTabView, VideoTabView } from './MediaTabView';
@@ -612,5 +613,110 @@ describe('P1-7 & P2-1: ImageTabView MIME sniffing, SVG Source toggle, ImageViewp
     expect(container.querySelector('[data-media-failure-kind="missing"]')?.textContent).toContain('outside.png');
     expect(container.querySelector('audio')?.getAttribute('src')).toMatch(/^blob:/);
     expect(container.querySelector('[data-media-video-placeholder]')?.textContent).toContain('clip.mp4');
+  });
+
+  it('replaces dead blob audio/video controls in AttachmentTabView on decode error with a working download action', async () => {
+    const corruptBytes = new Uint8Array([0x00, 0x01, 0x02, 0x03]);
+    const written: Uint8Array[] = [];
+    const hostWithSave: HostAdapter = {
+      ...browserHost,
+      openSaveSink: vi.fn(async () => ({
+        streaming: true,
+        write: async (chunk: Uint8Array) => { written.push(chunk); },
+        close: async () => true,
+        abort: async () => {},
+      })),
+    };
+    const downloadSessionMedia = vi.fn(async (_sid: string, _fid: string, sink: (chunk: Uint8Array, progress: { bytes: number; totalBytes?: number }) => Promise<void>) => {
+      await sink(corruptBytes, { bytes: corruptBytes.byteLength, totalBytes: corruptBytes.byteLength });
+      return { bytes: corruptBytes.byteLength, mime: 'audio/ogg', notModified: false };
+    });
+    const readSessionMediaBytes = vi.fn(async (_sid: string, fileId: string) => ({
+      bytes: corruptBytes,
+      mime: fileId === 'bad-video' ? 'video/mp4' : 'audio/ogg',
+      name: fileId === 'bad-video' ? 'corrupt.mp4' : 'corrupt.ogg',
+    }));
+    const remoteConnection = withConnection(
+      {
+        isBrokeredRemote: true,
+        readingOptions: () => ({ timeoutMs: 0 }),
+        readSessionMediaBytes,
+        downloadSessionMedia,
+      },
+      {
+        scopeId: 'remote:space-1',
+        connectionSource: 'remote',
+        config: { url: 'https://remote.example.test', token: '' },
+      },
+    );
+
+    const { container } = mount(
+      <I18nProvider>
+        <HostProvider host={hostWithSave}>
+          <ConnectionContext.Provider value={remoteConnection}>
+            <PreviewAttachmentView
+              tabKey="tab-bad-audio"
+              resource={{
+                type: 'audio',
+                name: 'corrupt.ogg',
+                mime: 'audio/ogg',
+                source: { kind: 'session-copy', sessionId: 'sess-1', fileId: 'bad-audio' },
+              }}
+              sessionId="sess-1"
+              visible
+              onOpenImage={vi.fn()}
+            />
+          </ConnectionContext.Provider>
+        </HostProvider>
+      </I18nProvider>,
+    );
+    await flush();
+
+    const audioEl = container.querySelector<HTMLAudioElement>('[data-preview-audio]');
+    expect(audioEl).not.toBeNull();
+    act(() => { audioEl!.dispatchEvent(new Event('error')); });
+    await flush();
+
+    expect(container.querySelector('[data-preview-audio]')).toBeNull();
+    expect(container.querySelector('[data-preview-attachment-error][data-preview-media-decode-error]')).not.toBeNull();
+    const downloadBtn = container.querySelector<HTMLButtonElement>('[data-preview-media-decode-error] [data-download-file]');
+    expect(downloadBtn).not.toBeNull();
+    await act(async () => {
+      downloadBtn!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(downloadSessionMedia).toHaveBeenCalledWith('sess-1', 'bad-audio', expect.any(Function), expect.anything());
+    expect(written).toHaveLength(1);
+
+    const { container: videoContainer } = mount(
+      <I18nProvider>
+        <HostProvider host={hostWithSave}>
+          <ConnectionContext.Provider value={remoteConnection}>
+            <PreviewAttachmentView
+              tabKey="tab-bad-video"
+              resource={{
+                type: 'video',
+                name: 'corrupt.mp4',
+                mime: 'video/mp4',
+                source: { kind: 'session-copy', sessionId: 'sess-1', fileId: 'bad-video' },
+              }}
+              sessionId="sess-1"
+              visible
+              onOpenImage={vi.fn()}
+            />
+          </ConnectionContext.Provider>
+        </HostProvider>
+      </I18nProvider>,
+    );
+    await flush();
+
+    const videoEl = videoContainer.querySelector<HTMLVideoElement>('[data-preview-video]');
+    expect(videoEl).not.toBeNull();
+    act(() => { videoEl!.dispatchEvent(new Event('error')); });
+    await flush();
+
+    expect(videoContainer.querySelector('[data-preview-video]')).toBeNull();
+    expect(videoContainer.querySelector('[data-preview-attachment-error][data-preview-media-decode-error] [data-download-file]')).not.toBeNull();
   });
 });

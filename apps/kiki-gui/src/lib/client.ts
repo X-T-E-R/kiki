@@ -2130,7 +2130,7 @@ export class KikiClient {
     fileId: string,
     options?: import('@kiki/klient').HttpRestMediaOptions,
   ): Promise<{ bytes: Uint8Array; mime: string; name?: string }> {
-    if (options?.ifNoneMatch !== undefined) {
+    if (options?.ifNoneMatch !== undefined || options?.maxBytes !== undefined) {
       return this.run(this.rest.sessions.media(sessionId, fileId, { ...this.readingOptions(), ...options }));
     }
     return this.sharedMediaFlight(
