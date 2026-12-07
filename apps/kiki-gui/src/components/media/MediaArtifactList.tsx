@@ -44,19 +44,9 @@ import { MediaKindGlyph } from './MediaKindGlyph';
 import { useSessionMediaPlayback } from '../useSessionMediaPlayback';
 import { inlineMediaCleanupRef, notifyInlineMediaPlay, unregisterInlineMediaElement } from '../inlineMediaCoordinator';
 import { isOnKikiComputer } from '../imageActions';
+import { artifactToMediaRef, isProvenPreviewOf, visibleArtifacts } from './mediaJobParser';
 
-/** An SDK artifact as the existing media surface already understands. */
-export function artifactToMediaRef(artifact: MediaArtifact): MediaRef {
-  return {
-    // The shared media vocabulary has no audio kind; audio rides as a file
-    // reference and gets its own row treatment below.
-    kind: artifact.kind === 'image' || artifact.kind === 'video' ? artifact.kind : 'file',
-    fileId: artifact.file_id,
-    name: artifact.name,
-    mime: artifact.mime,
-    size: artifact.bytes,
-  };
-}
+export { artifactToMediaRef, isProvenPreviewOf, visibleArtifacts };
 
 function formatSeconds(seconds: number): string {
   const whole = Math.max(0, Math.round(seconds));
@@ -82,41 +72,6 @@ export function artifactFacts(artifact: MediaArtifact): string {
     .join(' · ');
 }
 
-/**
- * A preview is the same media as an original only when both name the same
- * session-media `file_id` or the artifact metadata explicitly links their
- * identities, and that original is complete. A shared stem,
- * `preview`/`thumb` filename, or any other label is not an association the
- * provider recorded. An incomplete original does not hide its preview.
- */
-export function isProvenPreviewOf(preview: MediaArtifact, original: MediaArtifact): boolean {
-  if (preview.role !== 'preview') return false;
-  if (original.role !== 'original' || original.complete !== true) return false;
-  if (original.kind === 'file' && preview.kind === 'image') return false;
-  if (preview.file_id !== '' && preview.file_id === original.file_id) return true;
-  return metadataMatches(preview.metadata, ['original_id', 'originalId', 'parent_id', 'parentId'], original.id)
-    || metadataMatches(preview.metadata, ['original_file_id', 'originalFileId'], original.file_id)
-    || metadataMatches(original.metadata, ['preview_id', 'previewId'], preview.id)
-    || metadataMatches(original.metadata, ['preview_file_id', 'previewFileId'], preview.file_id);
-}
-
-function metadataMatches(metadata: MediaArtifact['metadata'], keys: readonly string[], expected: string): boolean {
-  if (metadata === undefined) return false;
-  return keys.some((key) => metadata[key] === expected);
-}
-
-export function visibleArtifacts(artifacts: readonly MediaArtifact[]): readonly MediaArtifact[] {
-  const completeOriginals = artifacts.filter(
-    (artifact) => artifact.role === 'original' && artifact.complete === true,
-  );
-  if (completeOriginals.length === 0) return artifacts;
-  return artifacts.filter((artifact) => {
-    if (artifact.role !== 'preview') return true;
-    const hasProvenOriginal = completeOriginals.some((orig) => isProvenPreviewOf(artifact, orig));
-    return !hasProvenOriginal;
-  });
-}
-
 export function MediaArtifactList({
   artifacts,
   sessionId,
@@ -133,8 +88,8 @@ export function MediaArtifactList({
   if (visible.length === 0) return null;
   return (
     <div className="mt-1.5 flex flex-col gap-1.5" data-media-artifacts={visible.length}>
-      {visible.map((artifact) => (
-        <MediaArtifactRow key={artifact.id} artifact={artifact} sessionId={sessionId} agentId={agentId} />
+      {visible.map((artifact, index) => (
+        <MediaArtifactRow key={artifact.id} artifact={artifact} sessionId={sessionId} agentId={agentId} galleryIndex={index} />
       ))}
     </div>
   );
@@ -144,10 +99,12 @@ function MediaArtifactRow({
   artifact,
   sessionId,
   agentId,
+  galleryIndex,
 }: {
   readonly artifact: MediaArtifact;
   readonly sessionId?: string;
   readonly agentId?: string;
+  readonly galleryIndex: number;
 }) {
   const { t } = useI18n();
   const preview = useMediaPreview();
@@ -169,7 +126,7 @@ function MediaArtifactRow({
           data-media-role={artifact.role}
           onContextMenu={rowMenu.openMenu}
         >
-          <MediaPart item={item} agentId={agentId} />
+          <MediaPart item={item} agentId={agentId} galleryIndex={galleryIndex} galleryLane={2} />
           {degraded ? null : (
             <span className="min-w-0 flex-1">
               <span className="block truncate text-[12px] text-ink" title={artifact.name}>{artifact.name}</span>

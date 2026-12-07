@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import type { Block } from '@kiki/session-core/session';
-import { blockGalleryImages, galleryImageId, orderedGalleryImages, type GalleryImage } from './mediaGallery';
+import type { Block, MessageBlock, ToolBlock } from '@kiki/session-core/session';
+import {
+  blockGalleryImages,
+  extractMarkdownImageEntries,
+  galleryImageId,
+  orderedGalleryImages,
+  resolveGalleryImages,
+  type GalleryImage,
+} from './mediaGallery';
 
 function entry(id: string, order: readonly number[], agentId = 'main'): GalleryImage {
   return { id, agentId, order, item: { kind: 'image', url: id } };
@@ -41,5 +48,138 @@ describe('gallery order', () => {
     expect(images.map((image) => image.id)).toEqual(['main:file:a', 'main:url:https://example.test/b.png']);
     expect(images.map((image) => image.order)).toEqual([[0, 1, 0], [1, 1, 0]]);
     expect(galleryImageId({ kind: 'image' }, 'main')).toBeUndefined();
+  });
+
+  it('re-projects stale registered block indices after older-history prepend and mid-list turn expansion', () => {
+    const old0 = { id: 'old-0', kind: 'assistant', text: '', streaming: false, createdAt: undefined, media: [{ kind: 'image', fileId: 'img-old-0' }] } as unknown as Block;
+    const old1 = { id: 'old-1', kind: 'assistant', text: '', streaming: false, createdAt: undefined, media: [{ kind: 'image', fileId: 'img-old-1' }] } as unknown as Block;
+    const stepMid = { id: 'step-mid', kind: 'tool', toolCallId: 'c-mid', name: 'ReadMediaFile', status: 'done', argsText: '', args: {}, display: undefined, description: undefined, output: undefined, isError: undefined, durationMs: undefined, progressText: undefined, media: [{ kind: 'image', fileId: 'img-mid' }] } as unknown as Block;
+    const later = { id: 'later', kind: 'assistant', text: '', streaming: false, createdAt: undefined, media: [{ kind: 'image', fileId: 'img-later' }] } as unknown as Block;
+    const blocks = [old0, old1, stepMid, later];
+
+    // Simulate stale mount-time registrations from before history prepend & step hydration,
+    // plus a removed block and an unowned preview-tab image (blockId: undefined).
+    const staleRegistered: GalleryImage[] = [
+      {
+        id: 'main:file:img-later',
+        agentId: 'main',
+        order: [0, 1, 0],
+        occurrenceId: '["later",1,0]',
+        blockId: 'later',
+        item: { kind: 'image', fileId: 'img-later' },
+      },
+      {
+        id: 'main:file:img-removed',
+        agentId: 'main',
+        order: [0, 1, 0],
+        occurrenceId: '["removed",1,0]',
+        blockId: 'removed',
+        item: { kind: 'image', fileId: 'img-removed' },
+      },
+      {
+        id: 'main:path:/work/readme-fig.png',
+        agentId: 'main',
+        order: [0, 0, 0],
+        blockId: undefined,
+        item: { kind: 'image', path: '/work/readme-fig.png' },
+      },
+    ];
+
+    const resolved = resolveGalleryImages({ blocks, registered: staleRegistered, agentId: 'main' });
+    expect(resolved.map((img) => img.item.fileId)).toEqual(['img-old-0', 'img-old-1', 'img-mid', 'img-later']);
+    expect(resolved.map((img) => img.order[0])).toEqual([0, 1, 2, 3]);
+  });
+
+  it('extracts tool output media, media-job artifacts, message visual attachments, and unmounted Markdown images in exact order', () => {
+    const dataUrl = 'data:image/png;base64,AAAA';
+    const toolOutputBlock: ToolBlock = {
+      kind: 'tool',
+      id: 'tool-out',
+      toolCallId: 'c1',
+      name: 'ReadMediaFile',
+      status: 'done',
+      argsText: '',
+      args: {},
+      display: undefined,
+      description: undefined,
+      output: [{ type: 'image_url', imageUrl: { url: dataUrl } }],
+      isError: undefined,
+      durationMs: undefined,
+      progressText: undefined,
+    };
+    const mediaJobBlock: ToolBlock = {
+      kind: 'tool',
+      id: 'tool-job',
+      toolCallId: 'c2',
+      name: 'generate',
+      status: 'done',
+      argsText: '',
+      args: {},
+      display: undefined,
+      description: undefined,
+      output: JSON.stringify({
+        type: 'media_generation',
+        job: {
+          job_id: 'j1',
+          state: 'completed',
+          artifacts: [
+            { id: 'a-z', kind: 'image', role: 'original', complete: true, file_id: 'art-z', name: 'z.png', mime: 'image/png', bytes: 10 },
+            { id: 'a-a', kind: 'image', role: 'original', complete: true, file_id: 'art-a', name: 'a.png', mime: 'image/png', bytes: 10 },
+          ],
+        },
+      }),
+      isError: undefined,
+      durationMs: undefined,
+      progressText: undefined,
+    };
+    const msgBlock: MessageBlock = {
+      kind: 'message',
+      id: 'msg-1',
+      origin: 'send_message',
+      status: 'sent',
+      text: 'See ![inline](kimi-file://md-z)',
+      attachments: [
+        { blobId: 'att-z', path: 'z.png', kind: 'image', mimeType: 'image/png' },
+        { blobId: 'att-vid', path: 'clip.mp4', kind: 'video', mimeType: 'video/mp4' },
+        { blobId: 'att-a', path: 'a.png', kind: 'image', mimeType: 'image/png' },
+      ],
+      deliveredTo: ['internal'],
+    };
+    const assistantText = 'Intro:\n![first](kimi-file://asst-z)\n\n```md\n![code-example](kimi-file://ignored)\n```\n\n![second](kimi-file://asst-a)';
+    const assistantBlock = {
+      kind: 'assistant',
+      id: 'asst-1',
+      text: assistantText,
+      media: [
+        { kind: 'image', fileId: 'asst-z' },
+        { kind: 'image', fileId: 'asst-extra' },
+      ],
+      streaming: false,
+      createdAt: undefined,
+    } as unknown as Block;
+
+    const images = blockGalleryImages([toolOutputBlock, mediaJobBlock, msgBlock, assistantBlock], 'main', { sessionId: 's1' });
+    const firstOffset = assistantText.indexOf('![first]');
+    const secondOffset = assistantText.indexOf('![second]');
+    expect(images.map((img) => ({ id: img.id, order: img.order, occ: img.occurrenceId }))).toEqual([
+      { id: `main:url:${dataUrl}`, order: [0, 1, 0], occ: '["tool-out",1,0]' },
+      { id: 'main:file:art-z', order: [1, 2, 0], occ: '["tool-job",2,0]' },
+      { id: 'main:file:art-a', order: [1, 2, 1], occ: '["tool-job",2,1]' },
+      { id: 'main:file:md-z', order: [2, 0, 4], occ: '["msg-1",0,4]' },
+      { id: 'main:file:att-z', order: [2, 1, 0], occ: '["msg-1",1,0]' },
+      { id: 'main:file:att-a', order: [2, 1, 2], occ: '["msg-1",1,2]' },
+      { id: 'main:file:asst-z', order: [3, 0, firstOffset], occ: `["asst-1",0,${firstOffset}]` },
+      { id: 'main:file:asst-a', order: [3, 0, secondOffset], occ: `["asst-1",0,${secondOffset}]` },
+      { id: 'main:file:asst-extra', order: [3, 1, 1], occ: '["asst-1",1,1]' },
+    ]);
+  });
+
+  it('scans Markdown images skipping code fences and inline code while preserving verbatim offsets', () => {
+    const md = 'Inline `![nope](https://example.test/nope.png)` then ![z](https://example.test/z.png)\n\n![a](https://example.test/a.png)';
+    const entries = extractMarkdownImageEntries(md);
+    expect(entries.map((e) => ({ url: e.item.url, offset: e.offset }))).toEqual([
+      { url: 'https://example.test/z.png', offset: md.indexOf('![z]') },
+      { url: 'https://example.test/a.png', offset: md.indexOf('![a]') },
+    ]);
   });
 });

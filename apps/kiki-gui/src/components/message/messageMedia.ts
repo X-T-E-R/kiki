@@ -10,7 +10,7 @@
  */
 
 import { resolveHostPath, type MediaRef } from '@kiki/session-core/composer/media';
-import type { MessageAttachment } from '@kiki/session-core/session';
+import type { MessageAttachment, MessageBlock, MessageChannelDelivery } from '@kiki/session-core/session';
 
 export type MessageMediaKind = 'image' | 'video' | 'audio' | 'file';
 
@@ -103,6 +103,12 @@ export function messageAttachmentSubtype(attachment: MessageAttachment): Message
 /** A voice note is the sender's declared intent; an audio file stays audio. */
 export function isVoiceIntent(attachment: MessageAttachment): boolean {
   return attachment.kind?.trim().toLowerCase() === 'voice';
+}
+
+/** Attachments this conversation did not receive, according to its own channel. */
+export function withheldKinds(block: MessageBlock): ReadonlySet<string> {
+  const internal: MessageChannelDelivery | undefined = block.channels?.find((channel) => channel.channelId === 'internal');
+  return new Set(internal?.status === 'delivered' ? internal.unsupported ?? [] : []);
 }
 
 /** The receipt's own kind token, for matching a channel's `unsupported` list. */
@@ -235,8 +241,8 @@ function safeDecodeUrlPathname(pathname: string): string {
 export function extractMessageWebLinks(text: string): readonly MessageWebLink[] {
   if (!text.includes('http://') && !text.includes('https://')) return [];
   const stripped = text
-    .replace(/```[\s\S]*?```/gu, ' ')
-    .replace(/`[^`\n]+`/gu, ' ');
+    .replaceAll(/```[\s\S]*?```/gu, ' ')
+    .replaceAll(/`[^`\n]+`/gu, ' ');
   const seen = new Set<string>();
   const links: MessageWebLink[] = [];
 

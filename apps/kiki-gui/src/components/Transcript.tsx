@@ -81,7 +81,7 @@ import {
   type TimelineNode,
   type TranscriptVirtualNode,
 } from './timeline/useTimelineRows';
-import { isUndoAnchorOrigin, type TextPresentation, type ContentRef, parseDaemonFileRefFileId, parseMediaBlobRef } from '@kiki/transcript';
+import { isUndoAnchorOrigin, type TextPresentation, type ContentRef } from '@kiki/transcript';
 import { defaultRangeExtractor, useVirtualizer, type Virtualizer } from '@tanstack/react-virtual';
 
 import type { ApprovalDecision, QuestionAnswer, SessionInterruptedWork, SessionSeedMode } from '@kiki/protocol';
@@ -234,7 +234,8 @@ import { Markdown } from './Markdown';
 import { AgentRefResolutionProvider } from './AgentRefChip';
 import { RenderedImageScope, useRenderedImageTargets } from './markdown/renderedImages';
 import { MediaPart, MediaPartList, useActiveDraftKey, type MediaFailureKind } from './mediaParts';
-import { basenameOf, extractToolOutputMedia, toolResultMedia, unwrapFileLinkTarget, type MediaRef } from '@kiki/session-core/composer/media';
+import { basenameOf, extractToolOutputMedia, toolResultMedia, type MediaRef } from '@kiki/session-core/composer/media';
+import { matchesMediaRef } from './mediaGallery';
 import { MediaGalleryOrder, useMediaPreview } from './mediaPreviewContext';
 import { ElapsedClock, RelativeTime } from './RelativeTime';
 import { formatWorkingDuration } from './composerWorking';
@@ -1117,77 +1118,24 @@ const UserMessage = memo(function UserMessage({
   );
 });
 
-function parseFileUriPath(target: string): string | undefined {
-  if (!/^file:\/\//i.test(target)) return undefined;
-  try {
-    const url = new URL(target);
-    let path = decodeURIComponent(url.pathname);
-    if (/^\/[A-Za-z]:\//.test(path)) path = path.slice(1);
-    if (url.hostname !== '' && url.hostname !== 'localhost') path = `//${url.hostname}${path}`;
-    return path === '' ? undefined : path;
-  } catch {
-    return undefined;
-  }
-}
+export { matchesMediaRef };
 
-function normalizePath(p: string): string {
-  return p.replaceAll('\\', '/');
-}
-
-export function matchesMediaRef(item: MediaRef, rawTarget: string): boolean {
-  if (item.kind !== 'image') return false;
-
-  const unwrapped = unwrapFileLinkTarget(rawTarget) ?? rawTarget;
-  const target = unwrapped.trim();
-  if (target === '') return false;
-
-  // Canonical fileId match (exact equality, not suffix/substring)
-  if (item.fileId !== undefined) {
-    const daemonFileId = parseDaemonFileRefFileId(target);
-    if (daemonFileId !== undefined && daemonFileId === item.fileId) return true;
-    if (target === item.fileId || target === `kimi-file://${item.fileId}`) return true;
-  }
-
-  // Canonical blobHash match (exact equality, not substring)
-  if (item.blobHash !== undefined) {
-    const blobref = parseMediaBlobRef(target);
-    if (blobref !== undefined && blobref.hash === item.blobHash) return true;
-    if (target === item.blobHash) return true;
-  }
-
-  // Canonical detail.attachmentId match (exact equality, not substring)
-  if (item.detail?.attachmentId !== undefined) {
-    if (target === item.detail.attachmentId || target === `attachment://${item.detail.attachmentId}`) {
-      return true;
-    }
-  }
-
-  // Canonical URL match (exact string equality, preserving query and hash)
-  if (item.url !== undefined) {
-    if (target === item.url) return true;
-  }
-
-  // Canonical file path match (exact normalized path equality, not suffix or filename-only match)
-  if (item.path !== undefined) {
-    const normItemPath = normalizePath(item.path);
-    const fileUriPath = parseFileUriPath(target);
-    const candidatePath = fileUriPath !== undefined ? normalizePath(fileUriPath) : normalizePath(target);
-    if (candidatePath === normItemPath) return true;
-  }
-
-  return false;
-}
-
-export function filterMediaNotRenderedInText(
+function filterIndexedMediaNotRenderedInText(
   media: readonly MediaRef[] | undefined,
   targets: readonly string[],
-): readonly MediaRef[] | undefined {
-  if (media === undefined || media.length === 0 || targets.length === 0) return media;
+): { readonly media: readonly MediaRef[]; readonly indices: readonly number[] } | undefined {
+  if (media === undefined || media.length === 0) return undefined;
+  if (targets.length === 0) {
+    return { media, indices: media.map((_, index) => index) };
+  }
   const remainingTargets = [...targets];
   const filtered: MediaRef[] = [];
-  for (const item of media) {
+  const indices: number[] = [];
+  for (let index = 0; index < media.length; index += 1) {
+    const item = media[index]!;
     if (item.kind !== 'image') {
       filtered.push(item);
+      indices.push(index);
       continue;
     }
     const matchIndex = remainingTargets.findIndex((target) => matchesMediaRef(item, target));
@@ -1195,16 +1143,24 @@ export function filterMediaNotRenderedInText(
       remainingTargets.splice(matchIndex, 1);
     } else {
       filtered.push(item);
+      indices.push(index);
     }
   }
-  return filtered.length > 0 ? filtered : undefined;
+  return filtered.length > 0 ? { media: filtered, indices } : undefined;
+}
+
+export function filterMediaNotRenderedInText(
+  media: readonly MediaRef[] | undefined,
+  targets: readonly string[],
+): readonly MediaRef[] | undefined {
+  return filterIndexedMediaNotRenderedInText(media, targets)?.media;
 }
 
 function DedupedAssistantMedia({ media }: { readonly media: readonly MediaRef[] | undefined }) {
   const targets = useRenderedImageTargets();
-  const visible = filterMediaNotRenderedInText(media, targets);
+  const visible = filterIndexedMediaNotRenderedInText(media, targets);
   if (visible === undefined) return null;
-  return <MediaPartList media={visible} />;
+  return <MediaPartList media={visible.media} galleryIndices={visible.indices} />;
 }
 
 const AssistantMessage = memo(function AssistantMessage({
@@ -1646,7 +1602,7 @@ function withGalleryOrder(
  * not the row id the projection minted for it.
  */
 function galleryBlockId(block: Block): string {
-  return block.kind === 'message' ? block.sourceTool?.id ?? block.id : block.id;
+  return block.kind === 'message' ? block.sourceTool?.id ?? block.sourceBlock?.id ?? block.id : block.id;
 }
 
 const ToolGroupRow = memo(
@@ -3776,6 +3732,19 @@ const TranscriptBody = memo(function TranscriptBody({
     });
   }, []);
   const messageContext = useMessageViewContext();
+  const mediaPreview = useMediaPreview();
+  const registerAgentBlocks = mediaPreview?.registerAgentBlocks;
+  const galleryBlocksOwner = useMemo(() => ({}), []);
+  useLayoutEffect(() => {
+    if (registerAgentBlocks === undefined) return;
+    registerAgentBlocks(agentId, galleryBlocksOwner, state.blocks);
+  }, [registerAgentBlocks, agentId, galleryBlocksOwner, state.blocks]);
+  useLayoutEffect(() => {
+    if (registerAgentBlocks === undefined) return;
+    return () => {
+      registerAgentBlocks(agentId, galleryBlocksOwner, undefined);
+    };
+  }, [registerAgentBlocks, agentId, galleryBlocksOwner]);
   const phoneMode = usePhoneMode();
   const placement = useInteractionPlacement();
   const {

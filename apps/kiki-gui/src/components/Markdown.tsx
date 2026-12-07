@@ -35,7 +35,8 @@ import { KikiMarkdownPre, StreamingCodeIncompleteContext } from './markdown/Kiki
 import { KikiMarkdownSpan } from './markdown/KikiMathDisplay';
 import { KikiMarkdownTable, KikiTableDataCell, KikiTableHeaderCell } from './markdown/KikiMarkdownTable';
 import { MarkdownFileImage } from './markdown/MarkdownFileImage';
-import { rehypeImageGalleryParagraph, remarkGfmAlerts, type GfmAlertKind } from './markdown/remarkAlerts';
+import { MarkdownOffsetProvider } from './markdown/markdownOffsetContext';
+import { rehypeImageGalleryParagraph, rehypeImageOffsets, remarkGfmAlerts, type GfmAlertKind } from './markdown/remarkAlerts';
 import { StreamingTailContext } from './markdown/tableViewContext';
 import { findMarkdownHeading, indexMarkdownHeadings, slugifyMarkdownHeading } from './markdown/headingNavigation';
 import { projectTextWithAnnotationMarks } from './markdown/annotationMarks';
@@ -624,6 +625,7 @@ function getDerivedPluginLists(runtime: LoadedStreamdownRuntime): DerivedPluginL
       out.push(name === 'sanitize' ? extendSanitizeProtocols(plugin) : plugin);
     }
     out.push(rehypeImageGalleryParagraph);
+    out.push(rehypeImageOffsets);
     return out;
   };
   const imageRehypePlugins = buildRehypePlugins(true);
@@ -670,6 +672,8 @@ type StreamdownPluginConfig = NonNullable<ComponentProps<typeof Streamdown>['plu
 
 const StreamingMarkdownBlock = memo(function StreamingMarkdownBlock({
   raw,
+  startOffset,
+  endOffset,
   refDefinitions,
   isMutableStreaming,
   isLiveTail,
@@ -683,6 +687,8 @@ const StreamingMarkdownBlock = memo(function StreamingMarkdownBlock({
   renderers,
 }: {
   readonly raw: string;
+  readonly startOffset: number;
+  readonly endOffset: number;
   readonly refDefinitions: string;
   readonly isMutableStreaming: boolean;
   readonly isLiveTail: boolean;
@@ -711,37 +717,43 @@ const StreamingMarkdownBlock = memo(function StreamingMarkdownBlock({
   const streamdownKey = `${mathPlugin === undefined ? '0' : 'm'}:${refDefinitions}`;
 
   return (
-    <StreamingTailContext.Provider value={isLiveTail}>
-      <StreamingCodeIncompleteContext.Provider value={isOpenFence}>
-        <runtime.Streamdown
-          key={streamdownKey}
-          mode="streaming"
-          parseIncompleteMarkdown={isLiveTail}
-          parseMarkdownIntoBlocksFn={singleStreamingBlock}
-          isAnimating={isLiveTail}
-          plugins={blockPlugins}
-          remarkPlugins={remarkPlugins as never}
-          rehypePlugins={rehypePlugins as never}
-          components={renderers}
-          // Streamdown's link safety defaults to ON and blocks any href it
-          // cannot open, drawing it as a greyed "Blocked URL" chip that is not a
-          // link at all. It is a click-time "open this external page?" prompt,
-          // not a security boundary: the URI sanitizer already ran (javascript:
-          // and data: never survive), and Kiki routes every external click
-          // through `openExternalUrl` and every in-app one through the router.
-          // Leaving it on also swallowed a bare `127.0.0.1:63474` that a GFM
-          // autolink had absorbed a trailing `**` into, so a bold preview URL
-          // read as literal markdown next to a broken bold marker. The real
-          // boundaries — the sanitizer and our own anchor — stay on.
-          linkSafety={LINK_SAFETY}
-          // kiki draws its own chrome; streamdown's built-in action rows stay off.
-          controls={CONTROLS}
-          className={isMutableStreaming ? 'kiki-md-block kiki-md-block--mutable space-y-0' : 'kiki-md-block space-y-0'}
-        >
-          {content}
-        </runtime.Streamdown>
-      </StreamingCodeIncompleteContext.Provider>
-    </StreamingTailContext.Provider>
+    <MarkdownOffsetProvider
+      baseOffset={startOffset}
+      sourceSpan={endOffset - startOffset}
+      normalizedLength={normalizedRaw.length}
+    >
+      <StreamingTailContext.Provider value={isLiveTail}>
+        <StreamingCodeIncompleteContext.Provider value={isOpenFence}>
+          <runtime.Streamdown
+            key={streamdownKey}
+            mode="streaming"
+            parseIncompleteMarkdown={isLiveTail}
+            parseMarkdownIntoBlocksFn={singleStreamingBlock}
+            isAnimating={isLiveTail}
+            plugins={blockPlugins}
+            remarkPlugins={remarkPlugins as never}
+            rehypePlugins={rehypePlugins as never}
+            components={renderers}
+            // Streamdown's link safety defaults to ON and blocks any href it
+            // cannot open, drawing it as a greyed "Blocked URL" chip that is not a
+            // link at all. It is a click-time "open this external page?" prompt,
+            // not a security boundary: the URI sanitizer already ran (javascript:
+            // and data: never survive), and Kiki routes every external click
+            // through `openExternalUrl` and every in-app one through the router.
+            // Leaving it on also swallowed a bare `127.0.0.1:63474` that a GFM
+            // autolink had absorbed a trailing `**` into, so a bold preview URL
+            // read as literal markdown next to a broken bold marker. The real
+            // boundaries — the sanitizer and our own anchor — stay on.
+            linkSafety={LINK_SAFETY}
+            // kiki draws its own chrome; streamdown's built-in action rows stay off.
+            controls={CONTROLS}
+            className={isMutableStreaming ? 'kiki-md-block kiki-md-block--mutable space-y-0' : 'kiki-md-block space-y-0'}
+          >
+            {content}
+          </runtime.Streamdown>
+        </StreamingCodeIncompleteContext.Provider>
+      </StreamingTailContext.Provider>
+    </MarkdownOffsetProvider>
   );
 });
 
@@ -1185,6 +1197,8 @@ export const Markdown = memo(function Markdown({
             <StreamingMarkdownBlock
               key={block.key}
               raw={block.raw}
+              startOffset={block.startOffset}
+              endOffset={block.endOffset}
               refDefinitions={resolveBlockRefDefinitions(block, streamDoc.refDefMap)}
               isMutableStreaming={isMutableStreaming}
               isLiveTail={isLiveTail}

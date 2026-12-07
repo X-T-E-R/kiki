@@ -1,19 +1,46 @@
 // @vitest-environment jsdom
-import { act, type ReactNode } from 'react';
+import { act, useLayoutEffect, useMemo, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { I18nProvider } from '../i18n';
 import { resetMediaOutcomes } from './imageActions';
+import { Markdown } from './Markdown';
+import { ensureStreamdownRuntime } from './markdown/streamdown-runtime';
+import { MediaArtifactList } from './media/MediaArtifactList';
 import { MediaPartList, MediaPreviewProvider } from './mediaPreview';
 import { LazyMediaLightbox, LazyPreviewWorkspace } from './preview/PreviewLoadBoundary';
 import { MediaGalleryOrder, useMediaPreview } from './mediaPreviewContext';
+import { MessageRow } from './message/MessageRow';
 import type { MediaRef } from '@kiki/session-core/composer/media';
-import { agentTranscriptToBlocks, type MediaRun, type SessionViewState, type ToolBlock } from '@kiki/session-core/session';
+import { agentTranscriptToBlocks, type Block, type MediaRun, type MessageBlock, type SessionViewState, type ToolBlock } from '@kiki/session-core/session';
 import { AgentTranscript, TranscriptFactReducer, TranscriptWireAdapter, type AgentTranscriptSnapshot } from '@kiki/transcript';
 import { MediaRunRow } from './timeline/FoldRows';
+import type { MediaArtifact } from '../lib/mediaSources';
+import { ConnectionContext, type ConnectionValue } from '../state/connection';
 
-vi.mock('../state/connection', () => ({ useOptionalConnection: () => ({ client: undefined, scopeId: 'gallery' }) }));
+const connectionState: { client: unknown; scopeId: string } = {
+  client: undefined,
+  scopeId: 'gallery',
+};
+
+const TINY_PNG_BYTES = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+
+function createFakeMediaClient(names: Readonly<Record<string, string>> = {}) {
+  return {
+    readingOptions: () => ({}),
+    readSessionMediaPreviewBytes: vi.fn(async (_sessionId: string, fileId: string) => ({
+      bytes: TINY_PNG_BYTES,
+      mime: 'image/png',
+      name: names[fileId] ?? `${fileId}.png`,
+    })),
+    readSessionMediaBytes: vi.fn(async (_sessionId: string, fileId: string) => ({
+      bytes: TINY_PNG_BYTES,
+      mime: 'image/png',
+      name: names[fileId] ?? `${fileId}.png`,
+    })),
+  };
+}
 
 const roots: Root[] = [];
 const containers: HTMLDivElement[] = [];
@@ -24,8 +51,28 @@ function render(node: ReactNode): HTMLDivElement {
   const root = createRoot(container);
   roots.push(root);
   containers.push(container);
-  act(() => { flushSync(() => { root.render(<I18nProvider>{node}</I18nProvider>); }); });
+  act(() => {
+    flushSync(() => {
+      root.render(
+        <ConnectionContext.Provider value={connectionState as unknown as ConnectionValue}>
+          <I18nProvider>{node}</I18nProvider>
+        </ConnectionContext.Provider>,
+      );
+    });
+  });
   return container;
+}
+
+function rerender(root: Root, node: ReactNode): void {
+  act(() => {
+    flushSync(() => {
+      root.render(
+        <ConnectionContext.Provider value={connectionState as unknown as ConnectionValue}>
+          <I18nProvider>{node}</I18nProvider>
+        </ConnectionContext.Provider>,
+      );
+    });
+  });
 }
 
 function showRemoteImages(container: ParentNode): void {
@@ -36,11 +83,19 @@ function showRemoteImages(container: ParentNode): void {
 
 beforeEach(async () => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  connectionState.client = undefined;
   vi.stubGlobal('IntersectionObserver', undefined);
-  await Promise.all([LazyPreviewWorkspace.preload(), LazyMediaLightbox.preload()]);
+  if (typeof URL.createObjectURL !== 'function') {
+    vi.stubGlobal('URL', Object.assign(URL, {
+      createObjectURL: vi.fn(() => 'blob:test-media'),
+      revokeObjectURL: vi.fn(),
+    }));
+  }
+  await Promise.all([LazyPreviewWorkspace.preload(), LazyMediaLightbox.preload(), ensureStreamdownRuntime()]);
 });
 
 afterEach(async () => {
+  connectionState.client = undefined;
   for (const root of roots.splice(0)) await act(async () => { root.unmount(); });
   for (const container of containers.splice(0)) container.remove();
   vi.unstubAllGlobals();
@@ -90,11 +145,7 @@ describe('image gallery', () => {
     const container = render(<MediaPreviewProvider sessionId="session"><MediaPartList media={[first, second]} /><Open item={first} /></MediaPreviewProvider>);
     showRemoteImages(container);
     expect(container.querySelectorAll('img')).toHaveLength(2);
-    act(() => {
-      flushSync(() => {
-        roots[0]!.render(<I18nProvider><MediaPreviewProvider sessionId="session"><Open item={first} /></MediaPreviewProvider></I18nProvider>);
-      });
-    });
+    rerender(roots[0]!, <MediaPreviewProvider sessionId="session"><Open item={first} /></MediaPreviewProvider>);
     expect(container.querySelector('img')).toBeNull();
     act(() => { container.querySelector<HTMLButtonElement>('[data-open-kept]')!.click(); });
     expect(document.querySelector('[role="dialog"]')?.textContent).toContain('1 / 2');
@@ -160,7 +211,8 @@ describe('image gallery', () => {
     expect(document.querySelector('[role="dialog"] [aria-label="Previous image"]')).toBeNull();
   });
 
-  it('renders a bounded wire result with two attachments and only its first output image once per call', () => {
+  it('renders a bounded wire result with two attachments and only its first output image once per call', async () => {
+    connectionState.client = createFakeMediaClient();
     const originals = [
       'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGOYai27z02DoTdQdFeCCgAfDQRLsfu+ogAAAABJRU5ErkJggg==',
       'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGOQnWrttsCNQXS1sdMuJwActQRLdz7l3wAAAABJRU5ErkJggg==',
@@ -223,6 +275,7 @@ describe('image gallery', () => {
     const container = render(<MediaPreviewProvider sessionId="session" sessionViewState={view}>
       <MediaRunRow run={run} agentId="main" blockOrder={order} />
     </MediaPreviewProvider>);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
     const thumbs = container.querySelectorAll('[data-media-thumb]');
     expect(thumbs).toHaveLength(3);
     act(() => { thumbs[0]!.querySelector('button')!.click(); });
@@ -272,5 +325,384 @@ describe('image gallery', () => {
     expect(dialog.textContent).toContain('1235 / 5000');
     expect(dialog.querySelectorAll('[data-lightbox-thumb]').length).toBeLessThanOrEqual(40);
     expect(dialog.querySelectorAll('img').length).toBeLessThanOrEqual(41);
+  });
+
+  it('keeps true updated block order after virtualized unmount, older-history prepend, and mid-list turn expansion', () => {
+    const imgOld0: MediaRef = { kind: 'image', url: 'data:image/png;base64,OLD0', name: 'old-0.png' };
+    const imgOld1: MediaRef = { kind: 'image', url: 'data:image/png;base64,OLD1', name: 'old-1.png' };
+    const imgMid: MediaRef = { kind: 'image', url: 'data:image/png;base64,MID', name: 'mid.png' };
+    const imgLater: MediaRef = { kind: 'image', url: 'data:image/png;base64,LATER', name: 'later.png' };
+    const makeBlock = (id: string, media: MediaRef): Block => ({
+      kind: 'assistant',
+      id,
+      text: '',
+      media: [media],
+      streaming: false,
+      createdAt: undefined,
+    });
+    const laterBlock = makeBlock('block-later', imgLater);
+    const initialView = { sessionId: 'session', blocks: [laterBlock] } as unknown as SessionViewState;
+
+    function Open({ item }: { item: MediaRef }) {
+      const preview = useMediaPreview();
+      return <button type="button" data-open onClick={() => { preview?.openGalleryImage?.(item, 'main'); }}>open</button>;
+    }
+
+    // Mount laterBlock at stale index 0 so it registers order [0, 1, 0].
+    const container = render(
+      <MediaPreviewProvider sessionId="session" sessionViewState={initialView}>
+        <MediaGalleryOrder agentId="main" order={0} blockId="block-later">
+          <MediaPartList media={[imgLater]} />
+        </MediaGalleryOrder>
+        <Open item={imgOld0} />
+      </MediaPreviewProvider>,
+    );
+
+    // Virtualizer unmounts block-later, older history prepends 2 blocks, and a mid-list turn expands.
+    const expandedView = {
+      sessionId: 'session',
+      blocks: [
+        makeBlock('block-old-0', imgOld0),
+        makeBlock('block-old-1', imgOld1),
+        makeBlock('block-mid', imgMid),
+        laterBlock,
+      ],
+    } as unknown as SessionViewState;
+
+    rerender(
+      roots[0]!,
+      <MediaPreviewProvider sessionId="session" sessionViewState={expandedView}>
+        <Open item={imgOld0} />
+      </MediaPreviewProvider>,
+    );
+
+    // Open at old-0 and walk forward: must traverse old-0 -> old-1 -> mid -> later (never stale later at front).
+    act(() => { container.querySelector<HTMLButtonElement>('[data-open]')!.click(); });
+    const seen: (string | null)[] = [];
+    for (let step = 0; step < 4; step += 1) {
+      seen.push(document.querySelector('[role="dialog"] img')?.getAttribute('src') ?? null);
+      if (step < 3) {
+        act(() => { document.querySelector<HTMLButtonElement>('[aria-label="Next image"]')!.click(); });
+      }
+    }
+    expect(seen).toEqual([imgOld0.url, imgOld1.url, imgMid.url, imgLater.url]);
+
+    // While lightbox is open on later (4 / 4), prepend an even older block: stay anchored on later (5 / 5).
+    const imgAncient: MediaRef = { kind: 'image', url: 'data:image/png;base64,ANCIENT', name: 'ancient.png' };
+    const furtherPrependedView = {
+      sessionId: 'session',
+      blocks: [makeBlock('block-ancient', imgAncient), ...expandedView.blocks],
+    } as unknown as SessionViewState;
+    rerender(
+      roots[0]!,
+      <MediaPreviewProvider sessionId="session" sessionViewState={furtherPrependedView}>
+        <Open item={imgOld0} />
+      </MediaPreviewProvider>,
+    );
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('5 / 5');
+    expect(document.querySelector('[role="dialog"] img')?.getAttribute('src')).toBe(imgLater.url);
+  });
+
+  it('orders multi-paragraph streaming Markdown images strictly by document offset rather than per-chunk reset or alphabet', () => {
+    const zUrl = 'https://example.test/z.png';
+    const aUrl = 'https://example.test/a.png';
+    const markdown = `See figure:\n![z](${zUrl})\n\n![a](${aUrl})`;
+    const container = render(
+      <MediaPreviewProvider sessionId="session">
+        <MediaGalleryOrder agentId="main" order={0} blockId="md-stream">
+          <Markdown text={markdown} streaming />
+        </MediaGalleryOrder>
+      </MediaPreviewProvider>,
+    );
+    showRemoteImages(container);
+    const buttons = [...container.querySelectorAll<HTMLButtonElement>('button.kiki-md-img-trigger')];
+    expect(buttons).toHaveLength(2);
+    // Click first image (z.png): must be 1 / 2, and Next must advance to a.png (2 / 2).
+    act(() => { buttons[0]!.click(); });
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('1 / 2');
+    expect(document.querySelector('[role="dialog"] img')?.getAttribute('src')).toBe(zUrl);
+    act(() => { document.querySelector<HTMLButtonElement>('[aria-label="Next image"]')!.click(); });
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('2 / 2');
+    expect(document.querySelector('[role="dialog"] img')?.getAttribute('src')).toBe(aUrl);
+  });
+
+  it('keeps monotonic order across multi-segment StaticDocument and raw HTML img nodes without AST positions', async () => {
+    const zUrl = 'https://example.test/seg-z.png';
+    const aUrl = 'https://example.test/seg-a.png';
+    const filler = Array.from({ length: 180 }, (_, idx) => `Paragraph ${idx} `.repeat(8)).join('\n\n');
+    const longStaticMarkdown = `Lead text:\n![z](${zUrl})\n\n${filler}\n\n![a](${aUrl})`;
+    expect(longStaticMarkdown.length).toBeGreaterThan(16_000);
+    const container = render(
+      <MediaPreviewProvider sessionId="session">
+        <MediaGalleryOrder agentId="main" order={0} blockId="static-long">
+          <Markdown text={longStaticMarkdown} mode="static" />
+        </MediaGalleryOrder>
+      </MediaPreviewProvider>,
+    );
+    // Let StaticDocument progressive segment timers flush all segments.
+    for (let tick = 0; tick < 15; tick += 1) {
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    }
+    showRemoteImages(container);
+    const buttons = [...container.querySelectorAll<HTMLButtonElement>('button.kiki-md-img-trigger')];
+    expect(buttons).toHaveLength(2);
+    act(() => { buttons[0]!.click(); });
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('1 / 2');
+    expect(document.querySelector('[role="dialog"] img')?.getAttribute('src')).toBe(zUrl);
+    act(() => { document.querySelector<HTMLButtonElement>('[aria-label="Next image"]')!.click(); });
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('2 / 2');
+    expect(document.querySelector('[role="dialog"] img')?.getAttribute('src')).toBe(aUrl);
+  });
+
+  it('registers kimi-file Markdown images once in document order before block attachments without lane-1 collision', async () => {
+    connectionState.client = createFakeMediaClient({
+      'md-z': 'md-z.png',
+      'md-a': 'md-a.png',
+      'att-1': 'att-1.png',
+    });
+    const markdown = 'First:\n![first](kimi-file://md-z)\n\n![second](kimi-file://md-a)';
+    const assistantBlock: Block = {
+      kind: 'assistant',
+      id: 'asst-md-daemon',
+      text: markdown,
+      media: [{ kind: 'image', fileId: 'att-1', name: 'att-1.png' }],
+      streaming: false,
+      createdAt: undefined,
+    };
+    const view = { sessionId: 'session', blocks: [assistantBlock] } as unknown as SessionViewState;
+    const container = render(
+      <MediaPreviewProvider sessionId="session" sessionViewState={view}>
+        <MediaGalleryOrder agentId="main" order={0} blockId="asst-md-daemon">
+          <Markdown text={markdown} streaming />
+          <MediaPartList media={assistantBlock.media!} />
+        </MediaGalleryOrder>
+      </MediaPreviewProvider>,
+    );
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    const thumbButtons = [...container.querySelectorAll<HTMLButtonElement>('button')].filter(
+      (btn) => btn.querySelector('img') !== null,
+    );
+    expect(thumbButtons).toHaveLength(3);
+
+    // Click the second inline kimi-file image (md-a): must open at 2 / 3 with zero duplicates.
+    act(() => { thumbButtons[1]!.click(); });
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('2 / 3');
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('md-a.png');
+
+    act(() => { document.querySelector<HTMLButtonElement>('[aria-label="Previous image"]')!.click(); });
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('1 / 3');
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('md-z.png');
+
+    act(() => { document.querySelector<HTMLButtonElement>('[aria-label="Next image"]')!.click(); });
+    act(() => { document.querySelector<HTMLButtonElement>('[aria-label="Next image"]')!.click(); });
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('3 / 3');
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('att-1.png');
+  });
+
+  it('preserves exact non-alphabetical order in MediaArtifactList and MessageRow with zero slot-0 collisions', async () => {
+    connectionState.client = createFakeMediaClient({
+      'art-z': 'z-art.png',
+      'art-a': 'a-art.png',
+      'art-m': 'm-art.png',
+      'msg-z': 'z-msg.png',
+      'msg-a': 'a-msg.png',
+      'msg-m': 'm-msg.png',
+    });
+    const artifacts: MediaArtifact[] = [
+      { id: '1', kind: 'image', role: 'original', complete: true, file_id: 'art-z', name: 'z-art.png', mime: 'image/png', bytes: 10 },
+      { id: '2', kind: 'image', role: 'original', complete: true, file_id: 'art-a', name: 'a-art.png', mime: 'image/png', bytes: 10 },
+      { id: '3', kind: 'image', role: 'original', complete: true, file_id: 'art-m', name: 'm-art.png', mime: 'image/png', bytes: 10 },
+    ];
+    const messageBlock: MessageBlock = {
+      kind: 'message',
+      id: 'msg-multi',
+      origin: 'send_message',
+      status: 'sent',
+      text: 'Delivered images',
+      attachments: [
+        { blobId: 'msg-z', path: 'z-msg.png', kind: 'image', mimeType: 'image/png' },
+        { blobId: 'msg-a', path: 'a-msg.png', kind: 'image', mimeType: 'image/png' },
+        { blobId: 'msg-m', path: 'm-msg.png', kind: 'image', mimeType: 'image/png' },
+      ],
+      deliveredTo: ['internal'],
+    };
+    const container = render(
+      <MediaPreviewProvider sessionId="session">
+        <MediaGalleryOrder agentId="main" order={0} blockId="job-block">
+          <MediaArtifactList artifacts={artifacts} sessionId="session" agentId="main" />
+        </MediaGalleryOrder>
+        <MediaGalleryOrder agentId="main" order={1} blockId="msg-multi">
+          <MessageRow
+            block={messageBlock}
+            speaker={{ id: 'bot', name: 'Bot' }}
+            continued={false}
+            currentSessionId="session"
+          />
+        </MediaGalleryOrder>
+      </MediaPreviewProvider>,
+    );
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    const buttons = [...container.querySelectorAll<HTMLButtonElement>('button')].filter(
+      (btn) => btn.querySelector('img') !== null,
+    );
+    expect(buttons).toHaveLength(6);
+
+    act(() => { buttons[0]!.click(); });
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    const titles: string[] = [];
+    for (let step = 0; step < 6; step += 1) {
+      const dialog = document.querySelector('[role="dialog"]')!;
+      expect(dialog.textContent).toContain(`${step + 1} / 6`);
+      titles.push(dialog.querySelector('[title]')?.getAttribute('title') ?? '');
+      if (step < 5) {
+        act(() => { dialog.querySelector<HTMLButtonElement>('[aria-label="Next image"]')!.click(); });
+        await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+      }
+    }
+    expect(titles).toEqual(['z-art.png', 'a-art.png', 'm-art.png', 'z-msg.png', 'a-msg.png', 'm-msg.png']);
+  });
+
+  it('handles ToolBlock output media, unmounted tools, and duplicate occurrences of the same file with unique filmstrip keys', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      connectionState.client = createFakeMediaClient({ 'same-file': 'same.png' });
+      const unmountedTool: ToolBlock = {
+        kind: 'tool',
+        id: 'tool-0',
+        toolCallId: 'c0',
+        name: 'ReadMediaFile',
+        status: 'done',
+        argsText: '',
+        args: {},
+        display: undefined,
+        description: undefined,
+        output: [{ type: 'image_url', imageUrl: { url: 'data:image/png;base64,UNMOUNTED' } }],
+        isError: undefined,
+        durationMs: undefined,
+        progressText: undefined,
+      };
+      const dupTool1: ToolBlock = {
+        ...unmountedTool,
+        id: 'tool-1',
+        toolCallId: 'c1',
+        output: undefined,
+        media: [{ kind: 'image', fileId: 'same-file', name: 'same.png' }],
+      };
+      const dupTool2: ToolBlock = {
+        ...unmountedTool,
+        id: 'tool-2',
+        toolCallId: 'c2',
+        output: undefined,
+        media: [{ kind: 'image', fileId: 'same-file', name: 'same.png' }],
+      };
+      const view = { sessionId: 'session', blocks: [unmountedTool, dupTool1, dupTool2] } as unknown as SessionViewState;
+      const run: MediaRun = { kind: 'media-run', id: 'run-dup', turnId: 't1', members: [dupTool1, dupTool2], latest: true };
+      const order = new Map([['tool-1', 1], ['tool-2', 2]]);
+      const container = render(
+        <MediaPreviewProvider sessionId="session" sessionViewState={view}>
+          <MediaRunRow run={run} agentId="main" blockOrder={order} />
+        </MediaPreviewProvider>,
+      );
+      await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+      const thumbs = container.querySelectorAll('[data-media-thumb] button');
+      expect(thumbs).toHaveLength(2);
+
+      // Click the second occurrence of same-file: must open 3 / 3 (after unmounted tool-0 and first dup tool-1).
+      act(() => { (thumbs[1] as HTMLButtonElement).click(); });
+      await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain('3 / 3');
+      expect(document.querySelectorAll('[data-lightbox-thumb]')).toHaveLength(3);
+
+      // Click first filmstrip thumb: jumps to unmounted tool-0's output image.
+      act(() => { document.querySelector<HTMLButtonElement>('[data-lightbox-thumb="0"]')!.click(); });
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain('1 / 3');
+      expect(document.querySelector('[role="dialog"] img')?.getAttribute('src')).toBe('data:image/png;base64,UNMOUNTED');
+
+      // Zero React duplicate key warnings.
+      const keyWarnings = errorSpy.mock.calls.filter((args) => String(args[0]).includes('same key'));
+      expect(keyWarnings).toHaveLength(0);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('tracks live subagent blocks after prepend independently from main even with colliding blockIds', () => {
+    const mainImg: MediaRef = { kind: 'image', url: 'data:image/png;base64,MAIN', name: 'main.png' };
+    const subOldImg: MediaRef = { kind: 'image', url: 'data:image/png;base64,SUBOLD', name: 'sub-old.png' };
+    const subLaterImg: MediaRef = { kind: 'image', url: 'data:image/png;base64,SUBLATER', name: 'sub-later.png' };
+
+    const mainView = {
+      sessionId: 'session',
+      blocks: [{ kind: 'assistant', id: 'shared-id', text: '', media: [mainImg], streaming: false, createdAt: undefined }],
+    } as unknown as SessionViewState;
+
+    const subLaterBlock: Block = {
+      kind: 'assistant',
+      id: 'shared-id',
+      text: '',
+      media: [subLaterImg],
+      streaming: false,
+      createdAt: undefined,
+    };
+    const subOldBlock: Block = {
+      kind: 'assistant',
+      id: 'sub-old',
+      text: '',
+      media: [subOldImg],
+      streaming: false,
+      createdAt: undefined,
+    };
+
+    function SubagentHarness({ subBlocks, mountLater }: { subBlocks: readonly Block[]; mountLater: boolean }) {
+      const preview = useMediaPreview();
+      const owner = useMemo(() => ({}), []);
+      useLayoutEffect(() => {
+        preview?.registerAgentBlocks?.('sub-1', owner, subBlocks);
+      }, [preview, owner, subBlocks]);
+      useLayoutEffect(() => () => {
+        preview?.registerAgentBlocks?.('sub-1', owner, undefined);
+      }, [preview, owner]);
+      return (
+        <>
+          {mountLater ? (
+            <MediaGalleryOrder agentId="sub-1" order={0} blockId="shared-id">
+              <MediaPartList media={[subLaterImg]} agentId="sub-1" />
+            </MediaGalleryOrder>
+          ) : null}
+          <button
+            type="button"
+            data-open-sub
+            onClick={() => { preview?.openGalleryImage?.(subOldImg, 'sub-1'); }}
+          >
+            open sub
+          </button>
+        </>
+      );
+    }
+
+    // Initially sub-1 has only subLaterBlock at index 0 (colliding blockId 'shared-id' with main).
+    const container = render(
+      <MediaPreviewProvider sessionId="session" sessionViewState={mainView}>
+        <SubagentHarness subBlocks={[subLaterBlock]} mountLater />
+      </MediaPreviewProvider>,
+    );
+
+    // Subagent history prepends subOldBlock and virtualizer unmounts subLaterBlock.
+    rerender(
+      roots[0]!,
+      <MediaPreviewProvider sessionId="session" sessionViewState={mainView}>
+        <SubagentHarness subBlocks={[subOldBlock, subLaterBlock]} mountLater={false} />
+      </MediaPreviewProvider>,
+    );
+
+    act(() => { container.querySelector<HTMLButtonElement>('[data-open-sub]')!.click(); });
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('1 / 2');
+    expect(document.querySelector('[role="dialog"] img')?.getAttribute('src')).toBe(subOldImg.url);
+    act(() => { document.querySelector<HTMLButtonElement>('[aria-label="Next image"]')!.click(); });
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('2 / 2');
+    expect(document.querySelector('[role="dialog"] img')?.getAttribute('src')).toBe(subLaterImg.url);
   });
 });

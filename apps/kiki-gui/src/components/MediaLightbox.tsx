@@ -622,7 +622,7 @@ export function MediaLightbox({ src, name, identity = src ?? 'image', loading = 
             const thumbLabel = thumb.label ?? `${t('media.image')} ${thumbIndex + 1}`;
             return (
               <button
-                key={thumb.id}
+                key={`${thumb.id}:${thumbIndex}`}
                 type="button"
                 role="option"
                 aria-selected={active}

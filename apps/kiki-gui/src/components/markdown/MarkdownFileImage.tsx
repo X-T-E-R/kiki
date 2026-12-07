@@ -10,11 +10,13 @@ import { safeImagePreviewName } from '../imagePreviewName';
 import { MediaLoadFailure, MediaPart, useGalleryImage, useMessageImageMenu, useSessionMedia, type MediaFailureKind } from '../mediaParts';
 import { useMediaPreview } from '../mediaPreviewContext';
 import { RemoteImageGate } from '../RemoteImageGate';
+import { resolveMarkdownImageOffset, useMarkdownOffset } from './markdownOffsetContext';
 import { useRecordRenderedImage } from './renderedImages';
 
 type ImageProps = ComponentProps<'img'> & {
   documentDirectory?: string;
   node?: unknown;
+  'data-md-offset'?: string;
 };
 
 export function MarkdownFileImage(props: ImageProps) {
@@ -23,9 +25,10 @@ export function MarkdownFileImage(props: ImageProps) {
   return <RemoteImageGate source={source} alt={props.alt}><LoadedMarkdownFileImage {...props} /></RemoteImageGate>;
 }
 
-function LoadedMarkdownFileImage({ src, srcSet: _srcSet, alt, title, node: _node, documentDirectory, ...props }: ImageProps) {
+function LoadedMarkdownFileImage({ src, srcSet: _srcSet, alt, title, node: _node, documentDirectory, 'data-md-offset': mdOffset, ...props }: ImageProps) {
   const client = useOptionalConnection()?.client;
   const preview = useMediaPreview();
+  const offsetScope = useMarkdownOffset();
   const { t } = useI18n();
   const target = typeof src === 'string' ? unwrapFileLinkTarget(src) ?? src : undefined;
   const directory = documentDirectory ?? preview?.cwd;
@@ -50,15 +53,20 @@ function LoadedMarkdownFileImage({ src, srcSet: _srcSet, alt, title, node: _node
   });
   const name = safeImagePreviewName({ metadataName: load.status === 'ready' ? load.name : undefined, path });
   const galleryItem = useMemo<MediaRef>(() => ({ kind: 'image', fileId, path: localPath, url: localPath === undefined && typeof src === 'string' ? src : undefined, name }), [fileId, localPath, src, name]);
-  const offset = (_node as { position?: { start?: { offset?: number } } } | undefined)?.position?.start?.offset ?? 0;
-  const openImage = useGalleryImage(galleryItem, 0, undefined, offset);
+  const daemonItem = useMemo<MediaRef | undefined>(() => (fileId === undefined ? undefined : { kind: 'image', fileId }), [fileId]);
+  const parsedMdOffset = mdOffset === undefined ? Number.NaN : Number(mdOffset);
+  const localOffset = Number.isFinite(parsedMdOffset)
+    ? parsedMdOffset
+    : ((_node as { position?: { start?: { offset?: number } } } | undefined)?.position?.start?.offset ?? 0);
+  const offset = resolveMarkdownImageOffset(localOffset, offsetScope);
+  const openImage = useGalleryImage(fileId === undefined ? galleryItem : undefined, 0, undefined, offset);
   const label = name ?? t('media.image');
   const description = safeImagePreviewName({ name: alt }) ?? label;
   const url = path === undefined ? src : load.status === 'ready' ? load.url : undefined;
   const imageMenu = useMessageImageMenu(galleryItem, typeof url === 'string' ? url : undefined, description);
   const explicitCaption = typeof title === 'string' && title.trim() !== '' ? title.trim() : undefined;
 
-  if (fileId !== undefined) return <MediaPart item={{ kind: 'image', fileId }} />;
+  if (daemonItem !== undefined) return <MediaPart item={daemonItem} markdownOffset={offset} />;
 
   if (path !== undefined && (load.status === 'failed' || failure)) {
     const failureKind: MediaFailureKind = failure ? 'decode' : (load.status === 'failed' ? (load.failureKind ?? 'transient') : 'transient');

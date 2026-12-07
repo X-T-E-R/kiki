@@ -66,18 +66,27 @@ export function useActiveDraftKey(sessionId?: string, agentId?: string): string 
   return resolveActiveDraftKey(connection?.scopeId, effectiveSessionId, pathname);
 }
 
-export function useGalleryImage(item: MediaRef, attachmentIndex = 0, agentId?: string, markdownOffset?: number) {
+export function useGalleryImage(
+  item: MediaRef | undefined,
+  attachmentIndex = 0,
+  agentId?: string,
+  markdownOffset?: number,
+  galleryLane?: number,
+) {
   const preview = useMediaPreview();
   const order = useMediaGalleryOrder();
   const owner = order?.agentId ?? agentId ?? 'main';
-  const id = galleryImageId(item, owner);
-  const occurrenceId = galleryOccurrenceId(order?.blockId, markdownOffset ?? attachmentIndex, markdownOffset === undefined ? 1 : 0);
+  const id = item === undefined ? undefined : galleryImageId(item, owner);
+  const lane = markdownOffset !== undefined ? 0 : (galleryLane ?? 1);
+  const slot = markdownOffset ?? attachmentIndex;
+  const occurrenceId = galleryOccurrenceId(order?.blockId, slot, lane);
   const register = preview?.registerGalleryImage;
   useEffect(() => {
-    if (item.kind !== 'image' || id === undefined || item.detail !== undefined || register === undefined) return;
-    register({ id, agentId: owner, order: [order?.order ?? 0, markdownOffset === undefined ? 1 : 0, markdownOffset ?? attachmentIndex], occurrenceId, blockId: order?.blockId, item: canonicalGalleryItem(item, owner) });
-  }, [register, id, owner, order?.order, attachmentIndex, markdownOffset, occurrenceId, item]);
+    if (item === undefined || item.kind !== 'image' || id === undefined || item.detail !== undefined || register === undefined) return;
+    register({ id, agentId: owner, order: [order?.order ?? 0, lane, slot], occurrenceId, blockId: order?.blockId, item: canonicalGalleryItem(item, owner) });
+  }, [register, id, owner, order?.order, order?.blockId, lane, slot, occurrenceId, item]);
   return (initialSrc?: string) => {
+    if (item === undefined) return;
     const prepared = canonicalGalleryItem(item, owner);
     if (preview?.openGalleryImage !== undefined) {
       preview.openGalleryImage(prepared, owner, initialSrc, occurrenceId);
@@ -1589,6 +1598,8 @@ interface MediaPartProps {
   agentId?: string;
   size?: MediaThumbSize;
   galleryIndex?: number;
+  markdownOffset?: number;
+  galleryLane?: number;
   onStripFailure?: (kind: MediaFailureKind) => void;
 }
 
@@ -1600,9 +1611,9 @@ export function MediaPart(props: MediaPartProps) {
   return <LoadedMediaPart {...props} />;
 }
 
-function LoadedMediaPart({ item, agentId, size = 'default', galleryIndex = 0, onStripFailure }: MediaPartProps) {
+function LoadedMediaPart({ item, agentId, size = 'default', galleryIndex = 0, markdownOffset, galleryLane, onStripFailure }: MediaPartProps) {
   const order = useMediaGalleryOrder();
-  const openImage = useGalleryImage(item, galleryIndex, agentId);
+  const openImage = useGalleryImage(item, galleryIndex, agentId, markdownOffset, galleryLane);
   const hasLoadableMedia =
     item.blobHash !== undefined ||
     item.fileId !== undefined ||
@@ -1633,11 +1644,23 @@ function LoadedMediaPart({ item, agentId, size = 'default', galleryIndex = 0, on
 }
 
 /** Thumbnails + chips for the media refs carried by a transcript block. */
-export function MediaPartList({ media, align = 'start', agentId }: { media: readonly MediaRef[]; align?: 'start' | 'end'; agentId?: string }) {
+export function MediaPartList({
+  media,
+  align = 'start',
+  agentId,
+  galleryIndices,
+}: {
+  media: readonly MediaRef[];
+  align?: 'start' | 'end';
+  agentId?: string;
+  galleryIndices?: readonly number[];
+}) {
   if (media.length === 0) return null;
   return (
     <div className={`mt-1.5 flex flex-wrap gap-2 ${align === 'end' ? 'justify-end' : ''}`}>
-      {media.map((item, index) => <MediaPart key={index} item={item} agentId={agentId} galleryIndex={index} />)}
+      {media.map((item, index) => (
+        <MediaPart key={galleryIndices?.[index] ?? index} item={item} agentId={agentId} galleryIndex={galleryIndices?.[index] ?? index} />
+      ))}
     </div>
   );
 }

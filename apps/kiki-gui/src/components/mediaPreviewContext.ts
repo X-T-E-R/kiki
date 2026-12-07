@@ -6,6 +6,7 @@
 
 import { createContext, createElement, useContext, type ReactNode } from 'react';
 import type { FileReference, MediaRef } from '@kiki/session-core/composer/media';
+import type { Block } from '@kiki/session-core/session';
 import type { PreviewResource } from '../state/previewResource';
 import type { GalleryImage } from './mediaGallery';
 
@@ -28,6 +29,8 @@ export interface MediaPreviewApi {
   readonly openGalleryImage?: (item: MediaRef, agentId?: string, initialSrc?: string, occurrenceId?: string) => void;
   /** Retain source descriptors, never a thumbnail's expiring blob URL. */
   readonly registerGalleryImage?: (image: GalleryImage) => void;
+  /** Register an agent timeline's live block list so gallery order tracks prepends and expansions. */
+  readonly registerAgentBlocks?: (agentId: string, owner: object, blocks: readonly Block[] | undefined) => void;
   /** Open any unified PreviewResource (live host file or session copy) in the resident preview workspace. */
   readonly openResource?: (resource: PreviewResource, navigation?: FileReference, size?: number) => void;
   /** Open a raw filesystem path or an already-resolved FileReference. Strings

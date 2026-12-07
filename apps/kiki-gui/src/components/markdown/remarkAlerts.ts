@@ -15,6 +15,7 @@ interface HastElementLike {
   readonly type?: string;
   readonly tagName?: string;
   readonly value?: string;
+  readonly position?: { readonly start?: { readonly offset?: number } };
   properties?: Record<string, unknown>;
   readonly children?: readonly HastElementLike[];
 }
@@ -123,6 +124,32 @@ export function rehypeImageGalleryParagraph() {
         if (onlyImages && imageCount >= 2) {
           node.properties = { ...node.properties, dataImageGallery: 'true' };
         }
+      }
+      if (node.children !== undefined) {
+        for (const child of node.children) visit(child);
+      }
+    };
+    visit(tree);
+  };
+}
+
+/**
+ * Stamp a strictly increasing chunk-local character offset (`data-md-offset`) on
+ * every `<img>` element in pre-order traversal. Preserves AST `position.start.offset`
+ * when present and monotonic, and synthesizes a deterministic fallback (`prev + 1`)
+ * when raw HTML or upstream transforms drop `position`.
+ */
+export function rehypeImageOffsets() {
+  return (tree: HastElementLike) => {
+    let lastOffset = -1;
+    const visit = (node: HastElementLike): void => {
+      if (node.type === 'element' && node.tagName === 'img') {
+        const raw = node.position?.start?.offset;
+        const offset = typeof raw === 'number' && Number.isFinite(raw) && raw > lastOffset
+          ? raw
+          : lastOffset + 1;
+        lastOffset = offset;
+        node.properties = { ...node.properties, dataMdOffset: String(offset) };
       }
       if (node.children !== undefined) {
         for (const child of node.children) visit(child);

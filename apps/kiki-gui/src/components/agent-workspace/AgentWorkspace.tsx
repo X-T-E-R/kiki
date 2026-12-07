@@ -15,7 +15,7 @@
  */
 
 import { randomUuid } from '@kiki/session-core/util';
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode, type RefObject } from 'react';
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { Drawer } from '@base-ui/react/drawer';
 import { useQueryClient } from '@tanstack/react-query';
@@ -1885,6 +1885,18 @@ function ChildAgentWorkspace({
     () => timelineBlocks === agentBlocks ? agentState : { ...agentState, blocks: timelineBlocks },
     [agentState, agentBlocks, timelineBlocks],
   );
+  const ambientRegisterAgentBlocks = inheritMediaPreview ? ambientMediaPreview?.registerAgentBlocks : undefined;
+  const workspaceGalleryOwner = useMemo(() => ({}), []);
+  useLayoutEffect(() => {
+    if (ambientRegisterAgentBlocks === undefined) return;
+    ambientRegisterAgentBlocks(agentId, workspaceGalleryOwner, timelineBlocks);
+  }, [ambientRegisterAgentBlocks, agentId, workspaceGalleryOwner, timelineBlocks]);
+  useLayoutEffect(() => {
+    if (ambientRegisterAgentBlocks === undefined) return;
+    return () => {
+      ambientRegisterAgentBlocks(agentId, workspaceGalleryOwner, undefined);
+    };
+  }, [ambientRegisterAgentBlocks, agentId, workspaceGalleryOwner]);
   const handleCancelQueued = useMemo(
     () => controller === null ? undefined : (promptId: string) => { void timelineActions.cancelQueued(promptId); },
     [controller, timelineActions.cancelQueued],

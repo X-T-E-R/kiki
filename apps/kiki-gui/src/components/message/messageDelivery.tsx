@@ -11,7 +11,7 @@
  */
 
 import type { I18nKey } from '@kiki/session-core/i18n';
-import type { MessageBlock, MessageChannelDelivery } from '@kiki/session-core/session';
+import type { MessageBlock } from '@kiki/session-core/session';
 
 import { useI18n } from '../../i18n';
 import { plainFailure } from '../agent-panel/failureText';
@@ -161,8 +161,4 @@ export function DeliveryNotes({ block, onOpenProcess }: { readonly block: Messag
   );
 }
 
-/** Attachments this conversation did not receive, according to its own channel. */
-export function withheldKinds(block: MessageBlock): ReadonlySet<string> {
-  const internal: MessageChannelDelivery | undefined = block.channels?.find((channel) => channel.channelId === 'internal');
-  return new Set(internal?.status === 'delivered' ? internal.unsupported ?? [] : []);
-}
+export { withheldKinds } from './messageMedia';

@@ -395,15 +395,15 @@ function WebLinkPreviewCard({ link }: { readonly link: MessageWebLink }) {
  * row. A clip keeps a play mark over its poster so it is not mistaken for a
  * still picture.
  */
-function VisualAttachment({ attachment, kind }: { readonly attachment: MessageAttachment; readonly kind: 'image' | 'video' }) {
+function VisualAttachment({ attachment, kind, galleryIndex = 0 }: { readonly attachment: MessageAttachment; readonly kind: 'image' | 'video'; readonly galleryIndex?: number }) {
   const item = useMemo(
     () => messageMediaRef(attachment, kind, undefined, trustedAttachmentOrigin(attachment)),
     [attachment, kind],
   );
-  if (kind === 'image') return <MediaPart item={item} />;
+  if (kind === 'image') return <MediaPart item={item} galleryIndex={galleryIndex} />;
   return (
     <span className="relative inline-flex max-w-full">
-      <MediaPart item={item} />
+      <MediaPart item={item} galleryIndex={galleryIndex} />
       <span aria-hidden className="pointer-events-none absolute inset-0 flex items-center justify-center">
         <span className="flex h-8 w-8 items-center justify-center rounded-full bg-ink/45">
           <span className="ml-0.5 h-0 w-0 border-y-[5px] border-l-[8px] border-y-transparent border-l-paper" />
@@ -501,7 +501,7 @@ function AudioAttachment({ attachment, voice }: { readonly attachment: MessageAt
 }
 
 /** One receipt attachment, drawn as what the send declared it to be. */
-export function MessageAttachmentView({ attachment, readable }: { readonly attachment: MessageAttachment; readonly readable: boolean }) {
+export function MessageAttachmentView({ attachment, readable, galleryIndex }: { readonly attachment: MessageAttachment; readonly readable: boolean; readonly galleryIndex?: number }) {
   const kind = messageMediaKind(attachment);
   if (kind === 'file' || !readable) {
     return (
@@ -514,7 +514,7 @@ export function MessageAttachmentView({ attachment, readable }: { readonly attac
     <div data-message-media={kind} data-message-voice={isVoiceIntent(attachment) ? '' : undefined}>
       {kind === 'audio'
         ? <AudioAttachment attachment={attachment} voice={isVoiceIntent(attachment)} />
-        : <VisualAttachment attachment={attachment} kind={kind} />}
+        : <VisualAttachment attachment={attachment} kind={kind} galleryIndex={galleryIndex} />}
     </div>
   );
 }
@@ -573,7 +573,7 @@ export const MessageRow = memo(function MessageRow({
   // The preview reads media through the open session; a blob owned by another
   // sender session is shown but not opened from here.
   const readable = block.sourceSessionId === undefined || block.sourceSessionId === currentSessionId;
-  const quote = useMemo(() => replyToText?.replace(/\s+/g, ' ').trim(), [replyToText]);
+  const quote = useMemo(() => replyToText?.replaceAll(/\s+/g, ' ').trim(), [replyToText]);
   // Where this body came from decides which bounded field continues: a
   // promoted reply is assistant prose, a delivered message is the call's own
   // argument text.
@@ -683,8 +683,8 @@ export const MessageRow = memo(function MessageRow({
             <div className="mt-2 flex flex-col gap-1.5">
               {visual.length > 0 ? (
                 <div className="flex flex-wrap items-start gap-2">
-                  {visual.map((attachment) => (
-                    <MessageAttachmentView key={attachment.blobId} attachment={attachment} readable={readable} />
+                  {visual.map((attachment, index) => (
+                    <MessageAttachmentView key={attachment.blobId} attachment={attachment} readable={readable} galleryIndex={index} />
                   ))}
                 </div>
               ) : null}

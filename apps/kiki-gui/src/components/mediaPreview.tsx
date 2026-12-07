@@ -44,7 +44,7 @@ import {
   type PreviewTabsState,
   type ResidentPluginEntry,
 } from '../state/previewWorkspace';
-import type { AgentForest, SessionController, SessionViewState } from '@kiki/session-core/session';
+import type { AgentForest, Block, SessionController, SessionViewState } from '@kiki/session-core/session';
 import type { AgentWorkspaceNavigation } from './agent-workspace';
 import { lazyComponent } from '../lib/lazyComponent';
 import { useOptionalConversationShell } from './ConversationShell';
@@ -58,7 +58,7 @@ import { useDirtyReporter } from './dirtyGuard';
 import { isOnKikiComputer } from './imageActions';
 import { ActiveDraftKeyProvider, attachmentName } from './mediaParts';
 import { remoteImageUrl } from './RemoteImageGate';
-import { blockGalleryImages, canonicalGalleryItem, galleryImageId, orderedGalleryImages, type GalleryImage } from './mediaGallery';
+import { galleryImageId, resolveGalleryImages, type GalleryImage } from './mediaGallery';
 import type { PreviewCloseAction, ShellPreviewHostPayload } from './MediaPreviewOverlays';
 import {
   MediaPreviewContext,
@@ -151,6 +151,25 @@ function affectedPluginKeysByClose(
   return keys;
 }
 
+function sameGallerySequence(a: readonly GalleryImage[], b: readonly GalleryImage[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const left = a[i]!;
+    const right = b[i]!;
+    if (
+      left.id !== right.id ||
+      left.occurrenceId !== right.occurrenceId ||
+      left.item.fileId !== right.item.fileId ||
+      left.item.path !== right.item.path ||
+      left.item.url !== right.item.url
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function MediaPreviewProvider({
   cwd,
   sessionId,
@@ -197,28 +216,74 @@ export function MediaPreviewProvider({
   );
   const [lightboxAnnotations, setLightboxAnnotations] = useState<Record<string, AnnotationRecord>>({});
   const [image, setImage] = useState<{ src: string; name?: string; sourcePath?: string; client: unknown; sessionId?: string; agentId: string; targetAgentId?: string } | null>(null);
-  const [gallery, setGallery] = useState<{ images: readonly GalleryImage[]; selected: number; client: unknown; sessionId?: string; scopeAgentId: string; targetAgentId?: string; seededId?: string; seededSrc?: string } | null>(null);
+  const [gallery, setGallery] = useState<{
+    images: readonly GalleryImage[];
+    selected: number;
+    agentId: string;
+    targetItem: MediaRef;
+    selectedOccurrenceId?: string;
+    selectedId: string;
+    client: unknown;
+    sessionId?: string;
+    scopeAgentId: string;
+    targetAgentId?: string;
+    seededId?: string;
+    seededSrc?: string;
+  } | null>(null);
+  const [agentBlocksVersion, setAgentBlocksVersion] = useState(0);
+  const galleryAgentIdRef = useRef<string | null>(null);
+  galleryAgentIdRef.current = gallery === null ? null : gallery.agentId;
   const registeredImages = useRef<{ client: unknown; sessionId?: string; agentId: string; images: Map<string, GalleryImage> }>({ client: clientIdentity, sessionId, agentId: snapshotAgentId, images: new Map() });
   if (registeredImages.current.client !== clientIdentity || registeredImages.current.sessionId !== sessionId || registeredImages.current.agentId !== snapshotAgentId) {
     registeredImages.current = { client: clientIdentity, sessionId, agentId: snapshotAgentId, images: new Map() };
   }
+  const registeredAgentBlocks = useRef<{
+    client: unknown;
+    sessionId?: string;
+    blocksByAgent: Map<string, { readonly owner: object; readonly blocks: readonly Block[] }>;
+  }>({ client: clientIdentity, sessionId, blocksByAgent: new Map() });
+  if (registeredAgentBlocks.current.client !== clientIdentity || registeredAgentBlocks.current.sessionId !== sessionId) {
+    registeredAgentBlocks.current = { client: clientIdentity, sessionId, blocksByAgent: new Map() };
+  }
   const registerGalleryImage = useCallback((entry: GalleryImage) => {
-    registeredImages.current.images.set(entry.occurrenceId ?? entry.id, entry);
+    registeredImages.current.images.set(`${entry.agentId}\0${entry.occurrenceId ?? entry.id}`, entry);
+    if (galleryAgentIdRef.current === entry.agentId) {
+      setAgentBlocksVersion((version) => version + 1);
+    }
+  }, []);
+  const registerAgentBlocks = useCallback((agentId: string, owner: object, blocks: readonly Block[] | undefined) => {
+    const store = registeredAgentBlocks.current.blocksByAgent;
+    const current = store.get(agentId);
+    if (blocks === undefined) {
+      if (current === undefined || current.owner !== owner) return;
+      store.delete(agentId);
+    } else {
+      if (current !== undefined && current.owner === owner && current.blocks === blocks) return;
+      store.set(agentId, { owner, blocks });
+    }
+    if (galleryAgentIdRef.current === agentId) {
+      setAgentBlocksVersion((version) => version + 1);
+    }
   }, []);
   const imagesFor = useCallback((item: MediaRef, agentId = snapshotAgentId) => {
     const id = galleryImageId(item, agentId);
     if (id === undefined) return [];
-    const blocks = sessionViewState?.sessionId === sessionId ? sessionViewState?.blocks : undefined;
-    const activeBlocks = blocks === undefined ? undefined : new Set(blocks.map((block) => block.id));
-    const registered = [...registeredImages.current.images.values()].filter((entry) =>
-      activeBlocks === undefined || entry.blockId === undefined || entry.agentId !== snapshotAgentId || activeBlocks.has(entry.blockId));
-    const approved = new Set(registered.map((entry) => entry.item.url).filter((url) => url !== undefined));
-    const source = blocks === undefined ? [] : blockGalleryImages(blocks, snapshotAgentId).filter(({ item: entry }) =>
-      remoteImageUrl(entry.url, clientIdentity?.baseUrl) === undefined || entry.url === item.url || (entry.url !== undefined && approved.has(entry.url)));
-    const entries = [...source, ...registered];
-    if (!entries.some((entry) => entry.id === id)) entries.push({ id, agentId, order: [Number.MAX_SAFE_INTEGER], item: canonicalGalleryItem(item, agentId) });
-    return orderedGalleryImages(entries, agentId);
-  }, [clientIdentity, sessionId, snapshotAgentId, sessionViewState]);
+    const registeredBlocks = registeredAgentBlocks.current.blocksByAgent.get(agentId)?.blocks;
+    const fallbackBlocks = agentId === snapshotAgentId && sessionViewState?.sessionId === sessionId
+      ? sessionViewState?.blocks
+      : undefined;
+    const blocks = registeredBlocks ?? fallbackBlocks;
+    return resolveGalleryImages({
+      blocks,
+      registered: [...registeredImages.current.images.values()],
+      agentId,
+      targetItem: item,
+      cwd,
+      sessionId,
+      isAllowedRemoteUrl: (url, approved) =>
+        remoteImageUrl(url, clientIdentity?.baseUrl) === undefined || url === item.url || (url !== undefined && approved.has(url)),
+    });
+  }, [clientIdentity, cwd, sessionId, snapshotAgentId, sessionViewState]);
   const openGalleryImage = useCallback((item: MediaRef, agentId?: string, initialSrc?: string, occurrenceId?: string) => {
     const effectiveAgentId = agentId ?? snapshotAgentId;
     const id = galleryImageId(item, effectiveAgentId);
@@ -227,8 +292,22 @@ export function MediaPreviewProvider({
     const selected = occurrenceId === undefined ? -1 : images.findIndex((entry) => entry.occurrenceId === occurrenceId);
     const index = selected < 0 ? images.findIndex((entry) => entry.id === id) : selected;
     if (index < 0) return;
+    const chosen = images[index]!;
     setImage(null);
-    setGallery({ images, selected: index, client: clientIdentity, sessionId, scopeAgentId: snapshotAgentId, targetAgentId: agentId, seededId: initialSrc === undefined ? undefined : id, seededSrc: initialSrc });
+    setGallery({
+      images,
+      selected: index,
+      agentId: effectiveAgentId,
+      targetItem: item,
+      selectedOccurrenceId: chosen.occurrenceId,
+      selectedId: chosen.id,
+      client: clientIdentity,
+      sessionId,
+      scopeAgentId: snapshotAgentId,
+      targetAgentId: agentId,
+      seededId: initialSrc === undefined ? undefined : id,
+      seededSrc: initialSrc,
+    });
   }, [clientIdentity, imagesFor, sessionId, snapshotAgentId]);
   useEffect(() => { setImage(null); setGallery(null); setLightboxAnnotations({}); }, [clientIdentity, sessionId, snapshotAgentId]);
 
@@ -684,6 +763,7 @@ export function MediaPreviewProvider({
       },
       openGalleryImage,
       registerGalleryImage,
+      registerAgentBlocks,
       openResource,
       openFile,
       openAttachment: (item, galleryAgentId) => {
@@ -723,6 +803,7 @@ export function MediaPreviewProvider({
       snapshotAgentId,
       openGalleryImage,
       registerGalleryImage,
+      registerAgentBlocks,
       openResource,
       openFile,
       openAttachmentInWorkspace,
@@ -850,14 +931,52 @@ export function MediaPreviewProvider({
     };
   }, [ownsShellPreviewHost, unregisterShellPreviewHost, shellPreviewOwner]);
 
-  const activeGallery =
-    gallery !== null &&
-    gallery.client === clientIdentity &&
-    gallery.sessionId === sessionId &&
-    gallery.scopeAgentId === snapshotAgentId &&
-    gallery.images[gallery.selected] !== undefined
-      ? gallery
-      : null;
+  const stableGalleryImagesRef = useRef<readonly GalleryImage[]>([]);
+  const activeGallery = useMemo(() => {
+    if (
+      gallery === null ||
+      gallery.client !== clientIdentity ||
+      gallery.sessionId !== sessionId ||
+      gallery.scopeAgentId !== snapshotAgentId
+    ) {
+      return null;
+    }
+    void agentBlocksVersion;
+    const liveImages = imagesFor(gallery.targetItem, gallery.agentId);
+    const liveSelected = gallery.selectedOccurrenceId !== undefined
+      ? liveImages.findIndex((entry) => entry.occurrenceId === gallery.selectedOccurrenceId)
+      : liveImages.findIndex((entry) => entry.id === gallery.selectedId);
+    if (liveSelected >= 0) {
+      const images = sameGallerySequence(stableGalleryImagesRef.current, liveImages)
+        ? stableGalleryImagesRef.current
+        : liveImages;
+      stableGalleryImagesRef.current = images;
+      return { ...gallery, images, selected: liveSelected };
+    }
+    if (gallery.images[gallery.selected] !== undefined) {
+      stableGalleryImagesRef.current = gallery.images;
+      return gallery;
+    }
+    return null;
+  }, [gallery, clientIdentity, sessionId, snapshotAgentId, imagesFor, agentBlocksVersion]);
+  const activeGalleryRef = useRef(activeGallery);
+  activeGalleryRef.current = activeGallery;
+  const handleSelectGallery = useCallback((selected: number) => {
+    const currentActive = activeGalleryRef.current;
+    setGallery((current) => {
+      if (current === null) return null;
+      const images = currentActive?.images ?? current.images;
+      const chosen = images[selected];
+      if (chosen === undefined) return current;
+      return {
+        ...current,
+        images,
+        selected,
+        selectedOccurrenceId: chosen.occurrenceId,
+        selectedId: chosen.id,
+      };
+    });
+  }, []);
   const activeImage =
     image !== null &&
     image.client === clientIdentity &&
@@ -917,7 +1036,7 @@ export function MediaPreviewProvider({
             confirmCloseRun={confirmCloseRun}
             onCancelConfirmClose={() => { setConfirmClose(null); }}
             activeGallery={activeGallery}
-            onSelectGallery={(selected) => { setGallery((current) => current === null ? null : { ...current, selected }); }}
+            onSelectGallery={handleSelectGallery}
             onCloseGallery={() => { setGallery(null); }}
             activeImage={activeImage}
             onCloseImage={() => { setImage(null); }}

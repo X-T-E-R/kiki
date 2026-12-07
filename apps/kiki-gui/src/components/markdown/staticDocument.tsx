@@ -3,6 +3,7 @@ import type { Streamdown } from 'streamdown';
 
 import { getStreamdownRuntime, useStreamdownRuntime } from './streamdown-runtime';
 import { isPathologicalMarkdown } from './markdownSafety';
+import { MarkdownOffsetProvider } from './markdownOffsetContext';
 
 const SEGMENT_TARGET = 2000;
 const LARGE_DOCUMENT = 16_000;
@@ -41,6 +42,15 @@ export function StaticDocument({ children = '', ...props }: ComponentProps<typeo
     () => (pathological ? [children] : splitStaticDocument(children)),
     [children, pathological, runtime],
   );
+  const segmentOffsets = useMemo(() => {
+    const offsets: number[] = [];
+    let cursor = 0;
+    for (const segment of segments) {
+      offsets.push(cursor);
+      cursor += segment.length;
+    }
+    return offsets;
+  }, [segments]);
   const [progress, setProgress] = useState({ segments, count: 1 });
   const count = progress.segments === segments ? progress.count : 1;
   if (progress.segments !== segments) setProgress({ segments, count });
@@ -61,7 +71,12 @@ export function StaticDocument({ children = '', ...props }: ComponentProps<typeo
   }
   const StreamdownView = runtime.Streamdown;
   if (segments.length === 1) return <StreamdownView {...props}>{children}</StreamdownView>;
-  return <div aria-busy={count < segments.length}>{segments.slice(0, count).map((segment, index) => (
-    <StreamdownView key={index} {...props}>{segment}</StreamdownView>
-  ))}</div>;
+  return <div aria-busy={count < segments.length}>{segments.slice(0, count).map((segment, index) => {
+    const baseOffset = segmentOffsets[index] ?? 0;
+    return (
+      <MarkdownOffsetProvider key={baseOffset} baseOffset={baseOffset}>
+        <StreamdownView {...props}>{segment}</StreamdownView>
+      </MarkdownOffsetProvider>
+    );
+  })}</div>;
 }
