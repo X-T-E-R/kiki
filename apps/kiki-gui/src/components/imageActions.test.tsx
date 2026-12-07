@@ -145,7 +145,7 @@ describe('saveMediaToDisk', () => {
   it('classifies an original read failure without putting raw text in the body', async () => {
     const client = clientWith([]);
     client.downloadHostFile = async () => { throw new Error('private backend detail'); };
-    const error = await saveMediaToDisk({ path: '/missing.png' }, 'shot.png', { openSaveSink: async () => fakeSink() }, client, 'session-1').catch((failure: unknown) => failure);
+    const error = await saveMediaToDisk({ path: '/missing.png' }, 'shot.png', { openSaveSink: async () => fakeSink() }, client, 'session-1').catch((error: unknown) => error);
     expect(imageDownloadFailureText(error, label)).toBe('media.downloadReadFailed');
     expect(String(error)).toContain('private backend detail');
   });
@@ -153,7 +153,7 @@ describe('saveMediaToDisk', () => {
   it('keeps destination write failures distinct from the surrounding stream read', async () => {
     const sink = fakeSink();
     sink.write = async () => { throw new Error('disk full'); };
-    const error = await saveMediaToDisk({ fileId: 'file-1' }, 'shot.png', { openSaveSink: async () => sink }, clientWith([[1]]), 'session-1').catch((failure: unknown) => failure);
+    const error = await saveMediaToDisk({ fileId: 'file-1' }, 'shot.png', { openSaveSink: async () => sink }, clientWith([[1]]), 'session-1').catch((error: unknown) => error);
     expect(imageDownloadFailureText(error, label)).toBe('media.downloadWriteFailed');
     expect(imageDownloadFailureText(new DOMException('denied', 'NotAllowedError'), label)).toBe('media.downloadDenied');
     expect(imageDownloadFailureText(new Error('raw detail'), label)).toBe('media.downloadFailed');
@@ -161,6 +161,72 @@ describe('saveMediaToDisk', () => {
 
   it('throws when the reference has no readable source', async () => {
     await expect(saveMediaToDisk({}, 'shot.png', {}, undefined, 'session-1')).rejects.toThrow('no readable source');
+  });
+
+  it('prefers downloadSessionMedia on remote connections when both fileId and path are present, and falls back to workspace fsRead for host-path-only remote images', async () => {
+    const downloadSessionMedia = vi.fn(async (_s: string, _f: string, sink: (chunk: Uint8Array, progress: { bytes: number; totalBytes?: number }) => Promise<void>) => {
+      await sink(new Uint8Array([7, 8]), { bytes: 2, totalBytes: 2 });
+    });
+    const downloadHostFile = vi.fn(async () => {
+      throw Object.assign(new Error('Operation is not available to a remote space'), { code: 40301 });
+    });
+    const fsRead = vi.fn(async () => ({
+      encoding: 'base64' as const,
+      content: btoa(String.fromCodePoint(10, 11, 12)),
+      mime: 'image/png',
+      etag: '"ws-1"',
+      truncated: false,
+      is_binary: true,
+    }));
+    const client: MediaDownloadClient = {
+      readingOptions: () => ({ timeoutMs: 0 }),
+      downloadSessionMedia,
+      downloadHostFile,
+      fsRead: fsRead as unknown as MediaDownloadClient['fsRead'],
+    };
+
+    // Case 1: remote with both fileId and path -> uses downloadSessionMedia directly, never downloadHostFile.
+    await saveMediaToDisk(
+      { fileId: 'file-remote-1', path: '/work/out/shot.png' },
+      'shot.png',
+      { openSaveSink: async () => fakeSink() },
+      client,
+      'session-1',
+      undefined,
+      { localKikiComputer: false, workspaceRoot: '/work', remoteBrokered: true },
+    );
+    expect(downloadSessionMedia).toHaveBeenCalledWith('session-1', 'file-remote-1', expect.anything(), expect.anything());
+    expect(downloadHostFile).not.toHaveBeenCalled();
+    expect(sinkWrites).toEqual([[7, 8]]);
+
+    // Case 2: remote workspace-path-only (no fileId) -> reads via fsRead and writes to sink.
+    sinkWrites.length = 0;
+    await saveMediaToDisk(
+      { path: '/work/out/fig.png' },
+      'fig.png',
+      { openSaveSink: async () => fakeSink() },
+      client,
+      'session-1',
+      undefined,
+      { localKikiComputer: false, workspaceRoot: '/work', remoteBrokered: true },
+    );
+    expect(fsRead).toHaveBeenCalledWith('session-1', expect.objectContaining({ path: 'out/fig.png', encoding: 'base64' }), expect.anything());
+    expect(downloadHostFile).not.toHaveBeenCalled();
+    expect(sinkWrites).toEqual([[10, 11, 12]]);
+
+    // Case 3: omitted scope where downloadHostFile rejects with 40301 -> rescues via downloadSessionMedia.
+    sinkWrites.length = 0;
+    downloadSessionMedia.mockClear();
+    await saveMediaToDisk(
+      { fileId: 'file-remote-2', path: '/work/out/shot2.png' },
+      'shot2.png',
+      { openSaveSink: async () => fakeSink() },
+      client,
+      'session-1',
+    );
+    expect(downloadHostFile).toHaveBeenCalledTimes(1);
+    expect(downloadSessionMedia).toHaveBeenCalledWith('session-1', 'file-remote-2', expect.anything(), expect.anything());
+    expect(sinkWrites).toEqual([[7, 8]]);
   });
 });
 
@@ -198,7 +264,7 @@ describe('copyImageBitmap', () => {
 
   it('shows the source failure rather than a generic clipboard failure', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('Failed to fetch'); }));
-    const error = await copyImageBitmap('blob:expired').catch((failure: unknown) => failure);
+    const error = await copyImageBitmap('blob:expired').catch((error: unknown) => error);
     expect(imageCopyFailureText(error, label, 'tauri')).toBe('media.copyReadFailed');
     expect(String(error)).toContain('TypeError: Failed to fetch');
   });
@@ -214,7 +280,7 @@ describe('copyImageBitmap', () => {
     const Image = vi.fn();
     vi.stubGlobal('Image', Image);
     vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('CORS blocked'); }));
-    const error = await copyImageBitmap('https://example.test/private.png').catch((failure: unknown) => failure);
+    const error = await copyImageBitmap('https://example.test/private.png').catch((error: unknown) => error);
     expect(imageCopyFailureText(error, label, 'browser')).toBe('media.copyReadFailed');
     expect(Image).not.toHaveBeenCalled();
   });

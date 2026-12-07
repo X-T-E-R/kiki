@@ -893,11 +893,11 @@ describe('session Range playback', () => {
       ? <video src={load.url} onError={load.fail} /> : <span data-playback-status={load.status}>{load.status}</span>;
   }
   async function attachment(item: MediaRef) {
-    const { root } = makeRoot();
+    const { root, container } = makeRoot();
     const api = { current: null as MediaPreviewApi | null };
     await renderSettled(root, <MediaPreviewProvider sessionId="session-a" apiRef={api}>{null}</MediaPreviewProvider>);
     await act(async () => { api.current!.openAttachment(item); });
-    return { root, api };
+    return { root, container, api };
   }
   beforeEach(() => {
     mocks.remote = false;
@@ -1071,6 +1071,187 @@ describe('session Range playback', () => {
     mocks.readSessionMediaBytes.mockResolvedValueOnce({ bytes: new Uint8Array([1, 2]), mime: 'video/mp4' });
     await attachment({ ...video, fileId: 'blobref:main:fallback-remote' });
     expect(mocks.readSessionMediaBytes).toHaveBeenCalledWith('session-a', 'blobref:main:fallback-remote', expect.anything());
+  });
+
+  it('falls back to readSessionMediaBytes on broker 40301, 403 media_preview_forbidden, brokered short-circuit, and remote stream onError across AudioPart, AttachmentTabView, and AudioOriginal', async () => {
+    mocks.remote = true;
+    configureRemoteMediaPlayback(true);
+    mocks.readSessionMediaBytes.mockResolvedValue({ bytes: new Uint8Array([1, 2, 3]), mime: 'audio/ogg' });
+
+    // 1. AudioPart: broker 40301 ("Operation is not available to a remote space") falls back cleanly to <audio controls>.
+    mocks.openMediaPlayback.mockRejectedValueOnce({ code: 40301, message: 'Operation is not available to a remote space' });
+    const audioPartRoot = makeRoot();
+    await renderSettled(
+      audioPartRoot.root,
+      <MediaPreviewProvider sessionId="session-a">
+        <MediaPartList media={[{ kind: 'audio', fileId: 'remote-audio-40301', mime: 'audio/ogg', name: 'output.ogg' }]} />
+      </MediaPreviewProvider>,
+    );
+    expect(audioPartRoot.container.querySelector('[data-media-broken]')).toBeNull();
+    expect(audioPartRoot.container.querySelector('audio')?.getAttribute('src')).toBe('blob:kiki-session-media');
+
+    // 2. AudioPart: remote capability URL firing <audio onError> rescues via authenticated readSessionMediaBytes without trapping audioFailedState.
+    mocks.openMediaPlayback.mockResolvedValueOnce(descriptor('remote-audio-err', 'audio/ogg'));
+    const streamErrRoot = makeRoot();
+    await renderSettled(
+      streamErrRoot.root,
+      <MediaPreviewProvider sessionId="session-a">
+        <MediaPartList media={[{ kind: 'audio', fileId: 'remote-audio-stream-err', mime: 'audio/ogg', name: 'voice.ogg' }]} />
+      </MediaPreviewProvider>,
+    );
+    const streamAudio = streamErrRoot.container.querySelector('audio')!;
+    expect(streamAudio.getAttribute('src')).toBe('http://localhost:8080/media-preview/remote-audio-err');
+    Object.defineProperty(streamAudio, 'error', { configurable: true, value: { code: 2 } });
+    await act(async () => {
+      streamAudio.dispatchEvent(new Event('error'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mocks.closeMediaPlayback).toHaveBeenCalledWith('remote-audio-err', { timeoutMs: 10_000 });
+    expect(streamErrRoot.container.querySelector('[data-media-broken]')).toBeNull();
+    expect(streamErrRoot.container.querySelector('audio')?.getAttribute('src')).toBe('blob:kiki-session-media');
+
+    // 3. AttachmentTabView: 403 media_preview_forbidden falls back to authenticated video bytes, and remote capability <video onError> rescues via bytes.
+    mocks.openMediaPlayback.mockRejectedValueOnce({ status: 403, reason: 'media_preview_forbidden' });
+    mocks.readSessionMediaBytes.mockResolvedValueOnce({ bytes: new Uint8Array([4, 5]), mime: 'video/mp4' });
+    const forbiddenTab = await attachment({ ...video, fileId: 'remote-video-403' });
+    expect(forbiddenTab.container.querySelector('[data-preview-workspace] video')?.getAttribute('src')).toBe('blob:kiki-session-media');
+
+    mocks.openMediaPlayback.mockResolvedValueOnce(descriptor('remote-vid-err', 'video/mp4'));
+    mocks.readSessionMediaBytes.mockResolvedValueOnce({ bytes: new Uint8Array([6, 7]), mime: 'video/mp4' });
+    const streamTab = await attachment({ ...video, fileId: 'remote-video-stream-err' });
+    const remoteVid = streamTab.container.querySelector<HTMLVideoElement>('[data-preview-workspace] video')!;
+    expect(remoteVid.getAttribute('src')).toBe('http://localhost:8080/media-preview/remote-vid-err');
+    await act(async () => {
+      remoteVid.dispatchEvent(new Event('error'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(streamTab.container.querySelector('[data-preview-workspace] video')?.getAttribute('src')).toBe('blob:kiki-session-media');
+
+    // 4. AudioOriginal (MediaArtifactList): brokered client short-circuits openMediaPlayback and loads via readSessionMediaBytes.
+    mocks.openMediaPlayback.mockClear();
+    mocks.activeClient = {
+      readingOptions: () => ({ timeoutMs: 0 }),
+      isBrokeredRemote: true,
+      readSessionMediaBytes: mocks.readSessionMediaBytes,
+      readHostFileBytes: mocks.readHostFileBytes,
+      readSessionMediaPreviewBytes: mocks.readSessionMediaPreviewBytes,
+      readHostMediaPreviewBytes: mocks.readHostMediaPreviewBytes,
+      downloadSessionMedia: mocks.downloadSessionMedia,
+      downloadHostFile: mocks.downloadHostFile,
+      baseUrl: 'http://localhost:8080',
+      klient: { rest: { sessions: { openMediaPlayback: mocks.openMediaPlayback, closeMediaPlayback: mocks.closeMediaPlayback } } },
+    };
+    const voiceBlock = makeToolBlock({
+      id: 'tool-voice-brokered',
+      name: 'plugin__kiki_voice__speak',
+      output: JSON.stringify({
+        type: 'media_generation',
+        job: {
+          job_id: 'voice-job-brokered',
+          request_id: 'req-brokered',
+          state: 'succeeded',
+          provider: 'kiki-media/tts',
+          artifacts: [{
+            id: 'art-brokered',
+            kind: 'audio',
+            role: 'original',
+            complete: true,
+            file_id: 'file-brokered-audio',
+            name: 'brokered.ogg',
+            mime: 'audio/ogg',
+            bytes: 512,
+          }],
+        },
+      }),
+    });
+    const artifactRoot = makeRoot();
+    await renderSettled(
+      artifactRoot.root,
+      <MediaPreviewProvider sessionId="session-a">
+        <ToolCard block={voiceBlock} agentId="main" />
+      </MediaPreviewProvider>,
+    );
+    await act(async () => {
+      artifactRoot.container.querySelector('[data-tool] [data-activity-toggle]')?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await act(async () => {
+      artifactRoot.container.querySelector<HTMLButtonElement>('[data-media-audio="art-brokered"]')?.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mocks.openMediaPlayback).not.toHaveBeenCalled();
+    expect(artifactRoot.container.querySelector('audio[data-media-audio="art-brokered"]')?.getAttribute('src')).toBe('blob:kiki-session-media');
+  });
+
+  it('downloads remote GalleryLightbox originals via downloadSessionMedia (when fileId present) and fsRead (when workspace-path-only)', async () => {
+    mocks.remote = true;
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const fsRead = vi.fn(async () => ({
+      encoding: 'base64' as const,
+      content: btoa(String.fromCodePoint(...pngBytes)),
+      mime: 'image/png',
+      etag: '"ws-etag"',
+      truncated: false,
+      is_binary: true,
+    }));
+    mocks.activeClient = {
+      readingOptions: () => ({ timeoutMs: 0 }),
+      isBrokeredRemote: true,
+      readSessionMediaBytes: mocks.readSessionMediaBytes,
+      readHostFileBytes: mocks.readHostFileBytes,
+      readSessionMediaPreviewBytes: mocks.readSessionMediaPreviewBytes,
+      readHostMediaPreviewBytes: mocks.readHostMediaPreviewBytes,
+      downloadSessionMedia: mocks.downloadSessionMedia,
+      downloadHostFile: mocks.downloadHostFile,
+      fsRead,
+      baseUrl: 'http://localhost:8080',
+      klient: { rest: { sessions: { openMediaPlayback: mocks.openMediaPlayback, closeMediaPlayback: mocks.closeMediaPlayback } } },
+    };
+    mocks.readSessionMediaBytes.mockResolvedValue({ bytes: pngBytes, mime: 'image/png' });
+    mocks.downloadSessionMedia.mockImplementation(async (_sid, _fid, sink) => {
+      await sink(pngBytes, { bytes: pngBytes.byteLength, totalBytes: pngBytes.byteLength });
+    });
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+
+    // Case 1: Image with BOTH fileId and host path on remote -> must use downloadSessionMedia, never downloadHostFile.
+    const dualRoot = makeRoot();
+    await renderSettled(
+      dualRoot.root,
+      <MediaPreviewProvider sessionId="session-a" cwd="/work">
+        <MediaPartList media={[{ kind: 'image', fileId: 'file-dual-1', path: '/work/out/shot.png', name: 'shot.png', mime: 'image/png' }]} />
+      </MediaPreviewProvider>,
+    );
+    await act(async () => { dualRoot.container.querySelector('img')?.closest('button')?.click(); });
+    const dualDialog = [...document.body.querySelectorAll('[role="dialog"]')].find((d) => d.querySelector('[data-lightbox-viewport]') !== null);
+    await act(async () => { dualDialog?.querySelector('img')?.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 8, clientY: 8 })); });
+    await act(async () => { document.querySelector<HTMLButtonElement>('[data-lightbox-image-menu] [data-menu-item="save-image"]')?.click(); });
+    expect(mocks.downloadSessionMedia).toHaveBeenCalledWith('session-a', 'file-dual-1', expect.anything(), expect.anything());
+    expect(mocks.downloadHostFile).not.toHaveBeenCalled();
+    expect(clickSpy).toHaveBeenCalledTimes(1);
+
+    // Close first dialog before testing workspace-path-only image.
+    await act(async () => { dualRoot.root.unmount(); });
+    document.body.querySelectorAll('[role="dialog"]').forEach((d) => { d.remove(); });
+
+    // Case 2: Workspace-path-only image (no fileId) on remote -> must read & download via fsRead, never downloadHostFile.
+    fsRead.mockClear();
+    mocks.downloadHostFile.mockClear();
+    const wsRoot = makeRoot();
+    await renderSettled(
+      wsRoot.root,
+      <MediaPreviewProvider sessionId="session-a" cwd="/work">
+        <MediaPartList media={[{ kind: 'image', path: '/work/out/fig.png', name: 'fig.png', mime: 'image/png' }]} />
+      </MediaPreviewProvider>,
+    );
+    await act(async () => { wsRoot.container.querySelector('img')?.closest('button')?.click(); });
+    const wsDialog = [...document.body.querySelectorAll('[role="dialog"]')].find((d) => d.querySelector('[data-lightbox-viewport]') !== null);
+    await act(async () => { wsDialog?.querySelector('img')?.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 8, clientY: 8 })); });
+    await act(async () => { document.querySelector<HTMLButtonElement>('[data-lightbox-image-menu] [data-menu-item="save-image"]')?.click(); });
+    expect(fsRead).toHaveBeenCalledWith('session-a', expect.objectContaining({ path: 'out/fig.png', encoding: 'base64' }), expect.anything());
+    expect(mocks.downloadHostFile).not.toHaveBeenCalled();
+    expect(clickSpy).toHaveBeenCalledTimes(2);
   });
 });
 

@@ -588,9 +588,19 @@ export function registerHtmlPreviewRoutes(app: FastifyInstance, core: Scope, man
         }
       }
       const input = htmlPreviewRequestSchema.parse(req.body);
-      const root = input.root ?? input.workspace_root;
-      if (root === undefined) throw new AdmissionError(403, 'html_preview_target_owner_grant_required');
-      const forwardPayload: Record<string, unknown> = { path: input.path, root };
+      let forwardPayload: Record<string, unknown>;
+      if (input.session_id !== undefined || input.file_id !== undefined) {
+        if (input.session_id === undefined || input.file_id === undefined) {
+          throw new AdmissionError(400, 'preview_path_and_root_must_be_absolute');
+        }
+        forwardPayload = { session_id: input.session_id, file_id: input.file_id };
+        if (input.source_id !== undefined) forwardPayload['source_id'] = input.source_id;
+        if (input.name !== undefined) forwardPayload['name'] = input.name;
+      } else {
+        const root = input.root ?? input.workspace_root;
+        if (root === undefined) throw new AdmissionError(403, 'html_preview_target_owner_grant_required');
+        forwardPayload = { path: input.path, root };
+      }
       if (input.allow_external_resources === true) forwardPayload['allow_external_resources'] = true;
       const result = htmlPreviewResponseSchema.parse(await forward(connectionId, 'htmlPreviewOpen', forwardPayload));
       const allowExternal = result.network_mode === 'standalone-web' || result.network_mode === 'trusted-hybrid' || input.allow_external_resources === true;

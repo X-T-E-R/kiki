@@ -28,7 +28,7 @@ import {
 } from '#/state/previewResource';
 import { CodeEditor } from '../CodeEditor';
 import { Icon } from '../icons';
-import { imageDownloadFailureText, imageDownloadSink, imageDownloadStep, saveMediaToDisk } from '../imageActions';
+import { imageDownloadFailureText, imageDownloadSink, imageDownloadStep, saveMediaToDisk, streamMediaSourceToSink } from '../imageActions';
 import { safeImagePreviewName } from '../imagePreviewName';
 import { ImageViewport } from '../ImageViewport';
 import { Markdown } from '../Markdown';
@@ -91,6 +91,7 @@ export function PreviewAttachmentView({
   const client = connection?.client;
   const mediaPreview = useMediaPreview();
   const remoteScope = !isLocalKikiComputer(connection);
+  const remoteBrokered = connection?.connectionSource === 'remote' || client?.isBrokeredRemote === true;
   const { source } = resource;
   const sessionId =
     source.kind === 'session-copy' && source.sessionId !== ''
@@ -372,8 +373,12 @@ export function PreviewAttachmentView({
     const hostPath = fileId !== undefined ? undefined : (source.kind === 'host-file' ? source.path : undefined);
     const canStream =
       client !== undefined &&
-      ((hostPath !== undefined && typeof (client as { downloadHostFile?: unknown }).downloadHostFile === 'function') ||
+      ((hostPath !== undefined && (
+        typeof (client as { downloadHostFile?: unknown }).downloadHostFile === 'function' ||
+        (sessionId !== undefined && typeof (client as { fsRead?: unknown }).fsRead === 'function')
+      )) ||
         (sessionId !== undefined && fileId !== undefined && typeof (client as { downloadSessionMedia?: unknown }).downloadSessionMedia === 'function'));
+    const downloadScope = { localKikiComputer: !remoteScope, workspaceRoot, remoteBrokered };
     if (!canStream) {
       try {
         await saveMediaToDisk(
@@ -386,6 +391,8 @@ export function PreviewAttachmentView({
           host,
           client as Parameters<typeof saveMediaToDisk>[3],
           sessionId,
+          undefined,
+          downloadScope,
         );
         setTransfer({ status: 'saved' });
       } catch (error) {
@@ -414,18 +421,19 @@ export function PreviewAttachmentView({
       }
       controller.signal.throwIfAborted();
       const target = imageDownloadSink(sink);
-      const consume: import('@kiki/klient').HttpRestMediaSink = async (chunk, progress) => {
+      const consume = async (chunk: Uint8Array, progress: { bytes: number; totalBytes?: number }) => {
         await target.write(chunk);
         if (!controller.signal.aborted) {
           setTransfer({ status: 'downloading', bytes: progress.bytes, total: progress.totalBytes });
         }
       };
-      const options = { ...client.readingOptions(), signal: controller.signal };
-      await imageDownloadStep('read', () =>
-        hostPath !== undefined
-          ? client.downloadHostFile(hostPath, consume, options)
-          : client.downloadSessionMedia(sessionId!, fileId!, consume, options),
-      );
+      await imageDownloadStep('read', () => streamMediaSourceToSink(
+        { path: hostPath, fileId },
+        client as Parameters<typeof streamMediaSourceToSink>[1],
+        sessionId,
+        consume,
+        { signal: controller.signal, ...downloadScope },
+      ));
       controller.signal.throwIfAborted();
       setTransfer({ status: 'saving' });
       const saved = await target.close();
@@ -440,7 +448,7 @@ export function PreviewAttachmentView({
     } finally {
       if (downloadControllerRef.current === controller) downloadControllerRef.current = null;
     }
-  }, [url, fileId, source, load, downloadName, name, size, host, client, sessionId, t]);
+  }, [url, fileId, source, load, downloadName, name, size, host, client, sessionId, remoteScope, workspaceRoot, remoteBrokered, t]);
 
   const decodedText = useMemo(
     () => (load.status === 'ready' && (textPreview || html) ? new TextDecoder().decode(load.bytes) : undefined),

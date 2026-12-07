@@ -17,6 +17,7 @@ import { parseSvgRasterDimensions } from '../imageActions';
 import { ImageViewport } from '../ImageViewport';
 import { KikiMarkdownPre } from '../markdown/KikiCodeBlock';
 import { MarkdownFileImage } from '../markdown/MarkdownFileImage';
+import { MediaPartList } from '../mediaParts';
 import { MediaPreviewContext, type MediaPreviewApi } from '../mediaPreviewContext';
 import { DocumentTabView } from './DocumentTabView';
 import { ImageTabView } from './ImageTabView';
@@ -517,5 +518,99 @@ describe('P1-7 & P2-1: ImageTabView MIME sniffing, SVG Source toggle, ImageViewp
       </I18nProvider>,
     );
     expect(container.querySelector('[data-preview-tab] [aria-label]')).not.toBeNull();
+  });
+
+  it('reads remote workspace-path Markdown images and host-path audio via fsRead, classifies outside-workspace paths as missing, and shows a video play-card placeholder without calling /api/fs:content', async () => {
+    const pngBytes = Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a);
+    const oggBytes = Uint8Array.of(0x4f, 0x67, 0x67, 0x53);
+    const fsRead = vi.fn(async (_sessionId: string, body: { path: string }) => {
+      if (body.path === 'out/fig.png') {
+        return {
+          encoding: 'base64' as const,
+          content: btoa(String.fromCodePoint(...pngBytes)),
+          mime: 'image/png',
+          etag: '"fig-1"',
+          truncated: false,
+          is_binary: true,
+        };
+      }
+      if (body.path === 'out/voice.ogg') {
+        return {
+          encoding: 'base64' as const,
+          content: btoa(String.fromCodePoint(...oggBytes)),
+          mime: 'audio/ogg',
+          etag: '"voice-1"',
+          truncated: false,
+          is_binary: true,
+        };
+      }
+      throw new Error(`Unexpected fsRead path: ${body.path}`);
+    });
+    const readHostMediaPreviewBytes = vi.fn(async () => {
+      throw Object.assign(new Error('Operation is not available to a remote space'), { code: 40301 });
+    });
+    const readHostFileBytes = vi.fn(async () => {
+      throw Object.assign(new Error('Operation is not available to a remote space'), { code: 40301 });
+    });
+    const previewApi: MediaPreviewApi = {
+      cwd: '/work',
+      sessionId: 'sess-remote-1',
+      openFile: vi.fn(),
+      openImage: vi.fn(),
+      openAttachment: vi.fn(),
+      previewTabCount: 0,
+      previewPanelOpen: false,
+      togglePreviewPanel: vi.fn(),
+      openAgentPanel: vi.fn(),
+      openBuiltinSkill: vi.fn(),
+      activeAgentPanelId: undefined,
+    };
+    const remoteConnection = withConnection(
+      {
+        isBrokeredRemote: true,
+        readingOptions: () => ({ timeoutMs: 0 }),
+        fsRead,
+        readHostMediaPreviewBytes,
+        readHostFileBytes,
+      },
+      {
+        scopeId: 'remote:space-1',
+        connectionSource: 'remote',
+        config: { url: 'https://remote.example.test', token: '' },
+      },
+    );
+
+    const { container } = mount(
+      <I18nProvider>
+        <HostProvider host={browserHost}>
+          <ConnectionContext.Provider value={remoteConnection}>
+            <MediaPreviewContext.Provider value={previewApi}>
+              <>
+                <MarkdownFileImage src="./out/fig.png" alt="Figure" />
+                <MarkdownFileImage src="/etc/outside.png" alt="Outside" />
+                <MediaPartList
+                  media={[
+                    { kind: 'audio', path: './out/voice.ogg', mime: 'audio/ogg', name: 'voice.ogg' },
+                    { kind: 'video', path: './out/clip.mp4', mime: 'video/mp4', name: 'clip.mp4' },
+                  ]}
+                />
+              </>
+            </MediaPreviewContext.Provider>
+          </ConnectionContext.Provider>
+        </HostProvider>
+      </I18nProvider>,
+    );
+    await flush();
+
+    expect(readHostMediaPreviewBytes).not.toHaveBeenCalled();
+    expect(readHostFileBytes).not.toHaveBeenCalled();
+    expect(fsRead).toHaveBeenCalledWith('sess-remote-1', expect.objectContaining({ path: 'out/fig.png', encoding: 'base64' }), expect.anything());
+    expect(fsRead).toHaveBeenCalledWith('sess-remote-1', expect.objectContaining({ path: 'out/voice.ogg', encoding: 'base64' }), expect.anything());
+    expect(fsRead).not.toHaveBeenCalledWith('sess-remote-1', expect.objectContaining({ path: 'out/clip.mp4' }), expect.anything());
+
+    expect(container.querySelector('img[alt="Figure"]')?.getAttribute('src')).toMatch(/^blob:/);
+    expect(container.querySelector('[data-media-failure-kind="missing"]')?.textContent).toContain('outside.png');
+    expect(container.querySelector('audio')?.getAttribute('src')).toMatch(/^blob:/);
+    expect(container.querySelector('[data-media-video-placeholder]')?.textContent).toContain('clip.mp4');
   });
 });

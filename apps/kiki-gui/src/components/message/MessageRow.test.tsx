@@ -21,7 +21,7 @@ import { browserHost, HostProvider } from '../../host';
 import { I18nProvider } from '../../i18n';
 import { ConnectionContext, type ConnectionValue } from '../../state/connection';
 import { MediaPreviewContext } from '../mediaPreviewContext';
-import { configureRemoteMediaPlayback } from '../useSessionMediaPlayback';
+import { clearSessionMediaPlaybackCache, configureRemoteMediaPlayback } from '../useSessionMediaPlayback';
 import { MessageAttachmentView, MessageRow } from './MessageRow';
 import { deliveryNotes } from './messageDelivery';
 import { extractMessageWebLinks, messageAttachmentSubtype } from './messageMedia';
@@ -627,6 +627,124 @@ describe('attachment media kinds', () => {
     act(() => {
       document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     });
+  });
+
+  it('falls back to authenticated session media bytes for remote voice attachments on broker 40301, brokered short-circuit, and stream onError', async () => {
+    const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:remote-voice-ogg');
+    const revokeObjectURL = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    configureRemoteMediaPlayback(true);
+    clearSessionMediaPlaybackCache();
+    try {
+      const oggBytes = new Uint8Array([0x4f, 0x67, 0x67, 0x53]);
+      const voiceA: MessageAttachment = {
+        blobId: 'blob-voice-40301',
+        path: '/remote/output.ogg',
+        title: 'output.ogg',
+        mimeType: 'audio/ogg',
+        size: 155 * 1024,
+        kind: 'voice',
+      };
+      const openMediaPlayback = vi.fn().mockRejectedValue({
+        code: 40301,
+        message: 'Operation is not available to a remote space',
+      });
+      const closeMediaPlayback = vi.fn().mockResolvedValue(undefined);
+      const readSessionMediaBytes = vi.fn(async () => ({ bytes: oggBytes, mime: 'audio/ogg', name: 'output.ogg' }));
+
+      previewProbe.connection = {
+        scopeId: 'remote:space-1',
+        spaceKey: 'remote:space-1',
+        connectionSource: 'remote',
+        client: {
+          baseUrl: 'http://127.0.0.1:8787',
+          readingOptions: () => ({ timeoutMs: 0 }),
+          readSessionMediaBytes,
+          klient: { rest: { sessions: { openMediaPlayback, closeMediaPlayback } } },
+        },
+      };
+
+      const container403 = draw(message({ attachments: [voiceA] }));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(container403.querySelector('[data-message-media-failed]')).toBeNull();
+      const audio403 = container403.querySelector<HTMLAudioElement>('[data-message-media="audio"] audio');
+      expect(audio403).not.toBeNull();
+      expect(audio403?.getAttribute('src')).toBe('blob:remote-voice-ogg');
+      expect(readSessionMediaBytes).toHaveBeenCalledWith('session', 'blob-voice-40301', expect.anything());
+
+      // Brokered remote KikiClient (`isBrokeredRemote: true`) short-circuits without firing doomed openMediaPlayback.
+      const voiceB: MessageAttachment = { ...voiceA, blobId: 'blob-voice-brokered', size: 78 * 1024 };
+      openMediaPlayback.mockClear();
+      readSessionMediaBytes.mockClear();
+      previewProbe.connection = {
+        scopeId: 'remote:space-2',
+        spaceKey: 'remote:space-2',
+        connectionSource: 'remote',
+        client: {
+          baseUrl: 'http://127.0.0.1:8787',
+          isBrokeredRemote: true,
+          readingOptions: () => ({ timeoutMs: 0 }),
+          readSessionMediaBytes,
+          klient: { rest: { sessions: { openMediaPlayback, closeMediaPlayback } } },
+        },
+      };
+      const containerBrokered = draw(message({ attachments: [voiceB] }));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(openMediaPlayback).not.toHaveBeenCalled();
+      expect(containerBrokered.querySelector('[data-message-media-failed]')).toBeNull();
+      expect(containerBrokered.querySelector('[data-message-media="audio"] audio')?.getAttribute('src')).toBe('blob:remote-voice-ogg');
+
+      // Direct LAN remote capability URL that fails at runtime (<audio onError>) downgrades cleanly to authenticated bytes.
+      const voiceC: MessageAttachment = { ...voiceA, blobId: 'blob-voice-stream-err' };
+      openMediaPlayback.mockReset().mockResolvedValueOnce({
+        preview_id: 'remote-cap-1',
+        url: '/media-preview/remote-cap-1',
+        mime: 'audio/ogg',
+        size: 78 * 1024,
+        expires_at: Date.now() + 60_000,
+      });
+      readSessionMediaBytes.mockClear();
+      previewProbe.connection = {
+        scopeId: 'remote:lan-1',
+        spaceKey: 'remote:lan-1',
+        connectionSource: 'app-shell',
+        client: {
+          baseUrl: 'https://lan.example.test',
+          readingOptions: () => ({ timeoutMs: 0 }),
+          readSessionMediaBytes,
+          klient: { rest: { sessions: { openMediaPlayback, closeMediaPlayback } } },
+        },
+      };
+      const containerStreamErr = draw(message({ attachments: [voiceC] }));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const capAudio = containerStreamErr.querySelector<HTMLAudioElement>('[data-message-media="audio"] audio');
+      expect(capAudio?.getAttribute('src')).toBe('https://lan.example.test/media-preview/remote-cap-1');
+      await act(async () => {
+        capAudio!.dispatchEvent(new Event('error'));
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(closeMediaPlayback).toHaveBeenCalledWith('remote-cap-1', { timeoutMs: 10_000 });
+      expect(containerStreamErr.querySelector('[data-message-media-failed]')).toBeNull();
+      expect(containerStreamErr.querySelector('[data-message-media="audio"] audio')?.getAttribute('src')).toBe('blob:remote-voice-ogg');
+      expect(readSessionMediaBytes).toHaveBeenCalledWith('session', 'blob-voice-stream-err', expect.anything());
+    } finally {
+      previewProbe.connection = null;
+      configureRemoteMediaPlayback(false);
+      clearSessionMediaPlaybackCache();
+      createObjectURL.mockRestore();
+      revokeObjectURL.mockRestore();
+    }
   });
 });
 

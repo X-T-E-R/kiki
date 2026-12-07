@@ -28,11 +28,30 @@ function isRemoteMediaPlaybackEnabled(): boolean {
   return true;
 }
 
+const UNSUPPORTED_PLAYBACK_REASONS = new Set([
+  'media_preview_requires_local_connection',
+  'media_preview_forbidden',
+  'local_owner_required',
+]);
+
 function unsupportedPlayback(error: unknown): boolean {
   if (typeof error !== 'object' || error === null) return false;
-  const { code, reason, message } = error as { code?: number; reason?: string; message?: string };
-  return code === 404 || code === 405 || code === 501 || reason === 'media_preview_requires_local_connection'
-    || (code === 40301 && message === 'media_preview_requires_local_connection');
+  const { code, status, reason, msg, message } = error as {
+    code?: number;
+    status?: number;
+    reason?: string;
+    msg?: string;
+    message?: string;
+  };
+  if (
+    code === 403 || code === 40301 || code === 404 || code === 405 || code === 501
+    || status === 403 || status === 404 || status === 405 || status === 501
+  ) {
+    return true;
+  }
+  if (typeof reason === 'string' && UNSUPPORTED_PLAYBACK_REASONS.has(reason)) return true;
+  const text = typeof msg === 'string' ? msg : typeof message === 'string' ? message : '';
+  return UNSUPPORTED_PLAYBACK_REASONS.has(text) || text.includes('Operation is not available to a remote space');
 }
 
 interface CachedPlaybackEntry {
@@ -98,6 +117,16 @@ function failEntry(entry: CachedPlaybackEntry, attempt: number): void {
   entry.mime = undefined;
   entry.expiresAt = undefined;
   entry.failedAtAttempt = attempt;
+  notifyEntry(entry);
+}
+
+function fallbackEntry(entry: CachedPlaybackEntry): void {
+  releaseGrant(entry);
+  entry.status = 'fallback';
+  entry.url = undefined;
+  entry.mime = undefined;
+  entry.expiresAt = undefined;
+  entry.failedAtAttempt = undefined;
   notifyEntry(entry);
 }
 
@@ -204,14 +233,17 @@ export function evictSessionMediaPlayback(client: KikiClient | undefined, sessio
   }
 }
 
-function snapshotEntry(entry: CachedPlaybackEntry | undefined, attempt: number): PlaybackLoad {
+function snapshotEntry(entry: CachedPlaybackEntry | undefined, attempt: number, remote: boolean): PlaybackLoad {
   if (entry === undefined) return { status: 'loading' };
   if (isEntryUsableReady(entry)) {
     return {
       status: 'ready',
       url: entry.url,
       mime: entry.mime,
-      fail: () => { failEntry(entry, attempt); },
+      fail: () => {
+        if (remote) fallbackEntry(entry);
+        else failEntry(entry, attempt);
+      },
     };
   }
   if (entry.status === 'fallback') return { status: 'fallback' };
@@ -235,7 +267,7 @@ export function useSessionMediaPlayback(
   remote: boolean,
   attempt: number,
 ): PlaybackLoad {
-  const remoteBlocked = remote && !isRemoteMediaPlaybackEnabled();
+  const remoteBlocked = (remote && !isRemoteMediaPlaybackEnabled()) || client?.isBrokeredRemote === true;
   const eligible = item.path === undefined && item.fileId !== undefined && sessionId !== undefined
     && (item.kind === 'video' || item.kind === 'audio' || /^(?:video|audio)\//i.test(item.mime ?? ''));
   const fileId = item.fileId;
@@ -269,7 +301,7 @@ export function useSessionMediaPlayback(
     ?? (activeEntryRef.current?.key === key && activeEntryRef.current.client === client
       ? activeEntryRef.current
       : undefined);
-  return snapshotEntry(cached, attempt);
+  return snapshotEntry(cached, attempt, remote);
 }
 
 // ---- Shared host-media preview cache (local Kiki computer paths) ----

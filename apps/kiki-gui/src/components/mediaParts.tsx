@@ -27,6 +27,14 @@ import { RemoteImageGate } from './RemoteImageGate';
 import { lazyComponent } from '../lib/lazyComponent';
 import { useTranscriptDetail } from './transcriptDetail';
 import { activateInlineVideo, inlineMediaCleanupRef, notifyInlineMediaPlay, unregisterInlineMediaElement } from './inlineMediaCoordinator';
+import {
+  isRemoteUnavailableError,
+  makeRemoteUnreadableError,
+  readPreviewFileBytes,
+  readWorkspaceBytesViaSession,
+  toWorkspaceRelativePath,
+  type SessionWorkspaceReadScope,
+} from './preview/workspaceFileRead';
 
 const AudioPart = lazyComponent(() => import('./MediaPartAudio').then((m) => m.AudioPart));
 
@@ -442,16 +450,28 @@ export function isMediaPreviewUnavailable(error: unknown): boolean {
     error instanceof Error && /exceeds its byte budget|preview_budget_exceeded|HTTP 413|HTTP 415/i.test(error.message);
 }
 
+function isPreviewByteBudgetError(error: unknown): boolean {
+  if (error instanceof ApiError && (error.code === 413 || error.reason === 'preview_budget_exceeded')) {
+    return true;
+  }
+  return error instanceof Error && /exceeds its byte budget|preview_budget_exceeded|HTTP 413/i.test(error.message);
+}
+
 export function classifyMediaFailure(
   error: unknown,
   previewOnly = false,
   _kind?: MediaRef['kind'] | 'audio' | 'file',
 ): MediaFailureKind {
+  if (isRemoteUnavailableError(error)) {
+    return 'missing';
+  }
   if (error instanceof ApiError) {
     const code = error.code;
     const reason = error.reason;
     if (
       code === API_CODES.SESSION_NOT_FOUND ||
+      code === 403 ||
+      code === 40301 ||
       code === 404 ||
       code === 410 ||
       code === 40404 ||
@@ -459,14 +479,18 @@ export function classifyMediaFailure(
       code === 40409 ||
       code === 40402 ||
       reason === 'media_preview_not_found' ||
-      reason === 'file_not_found'
+      reason === 'file_not_found' ||
+      reason === 'local_owner_required' ||
+      reason === 'remote_unreadable'
     ) {
       return 'missing';
     }
     if (code === 415) return 'decode';
     if (
       code === 413 ||
+      code === 41302 ||
       reason === 'preview_budget_exceeded' ||
+      reason === 'fs.too_large' ||
       (previewOnly && code === API_CODES.REQUEST_INVALID)
     ) {
       return 'preview_unavailable';
@@ -483,13 +507,26 @@ export function classifyMediaFailure(
     }
   }
   if (typeof error === 'object' && error !== null && !(error instanceof Error)) {
-    const rec = error as { readonly code?: unknown; readonly status?: unknown; readonly reason?: unknown };
+    const rec = error as { readonly code?: unknown; readonly status?: unknown; readonly reason?: unknown; readonly msg?: unknown };
     const code = typeof rec.code === 'number' ? rec.code : typeof rec.status === 'number' ? rec.status : undefined;
-    if (code === 404 || code === 410 || code === 40407 || code === 40409 || code === 40402 || rec.reason === 'media_preview_not_found') {
+    if (
+      code === 403 ||
+      code === 40301 ||
+      code === 404 ||
+      code === 410 ||
+      code === 40407 ||
+      code === 40409 ||
+      code === 40402 ||
+      rec.reason === 'media_preview_not_found' ||
+      rec.reason === 'local_owner_required' ||
+      rec.reason === 'remote_unreadable'
+    ) {
       return 'missing';
     }
     if (code === 415) return 'decode';
-    if (code === 413 || rec.reason === 'preview_budget_exceeded') return 'preview_unavailable';
+    if (code === 413 || code === 41302 || rec.reason === 'preview_budget_exceeded' || rec.msg === 'fs.too_large') {
+      return 'preview_unavailable';
+    }
     if (code === 503 || code === 40923 || (code !== undefined && code >= 500 && code < 600)) return 'transient';
   }
   const message =
@@ -500,13 +537,13 @@ export function classifyMediaFailure(
         : typeof error === 'object' && error !== null && typeof (error as { message?: unknown }).message === 'string'
           ? (error as { message: string }).message
           : '';
-  if (/\b(?:ENOENT|ENOTDIR|FILE_NOT_FOUND|SESSION_NOT_FOUND|HTTP 404|HTTP 410|40407|40409|40402|not found|no longer available)\b/i.test(message)) {
+  if (/\b(?:ENOENT|ENOTDIR|FILE_NOT_FOUND|SESSION_NOT_FOUND|HTTP 403|HTTP 404|HTTP 410|40301|40407|40409|40402|local_owner_required|remote_unreadable|not found|no longer available)\b/i.test(message)) {
     return 'missing';
   }
   if (/\b(?:MEDIA_ERR_DECODE|HTTP 415|unsupported media|decode)\b/i.test(message)) {
     return 'decode';
   }
-  if (/\b(?:HTTP 413|preview_budget_exceeded|exceeds its byte budget|preview unavailable|preview_unavailable)\b/i.test(message)) {
+  if (/\b(?:HTTP 413|41302|fs\.too_large|file too large|preview_budget_exceeded|exceeds its byte budget|preview unavailable|preview_unavailable)\b/i.test(message)) {
     return 'preview_unavailable';
   }
   return 'transient';
@@ -522,6 +559,7 @@ export function useSessionMedia(
   const connection = useOptionalConnection();
   const client = connection?.client;
   const localConnection = isLocalMediaConnection(connection);
+  const remoteBrokered = connection?.connectionSource === 'remote' || client?.isBrokeredRemote === true;
   const scopeId = (connection as { scopeId?: string } | undefined)?.scopeId ?? '';
   const baseUrl = (client as { baseUrl?: string } | undefined)?.baseUrl ?? '';
   const scopeKey = `${scopeId}\0${baseUrl}`;
@@ -594,28 +632,63 @@ export function useSessionMedia(
     }
     const options = { ...client.readingOptions(), signal: controller.signal, mediaType: item.mime };
     const fetchConfig = getMediaFetchConfig();
-    const allowInlineOriginalFallback =
-      previewOnly &&
-      item.kind === 'image' &&
-      localConnection &&
-      (item.size === undefined || item.size <= fetchConfig.inlineFallbackMaxBytes);
+    const canFallbackToOriginal = (error: unknown): boolean => {
+      if (!previewOnly || item.kind !== 'image' || !isMediaPreviewUnavailable(error)) return false;
+      if (item.size !== undefined) return item.size <= fetchConfig.inlineFallbackMaxBytes;
+      return localConnection || !isPreviewByteBudgetError(error);
+    };
+    const workspaceScope: SessionWorkspaceReadScope = {
+      sessionId,
+      workspaceRoot: preview?.cwd,
+      localKikiComputer: localConnection,
+      remoteBrokered,
+    };
+    const canUseSessionFs =
+      sessionId !== undefined && typeof (client as { fsRead?: unknown }).fsRead === 'function';
     let storedByClientPreviewCache = previewOnly && clientOwnsPreviewCache(client);
     const readSession = (): Promise<{ bytes: Uint8Array; mime: string; name?: string; etag?: string; notModified?: boolean }> => {
       const primary = previewOnly
         ? client.readSessionMediaPreviewBytes(sessionId!, item.fileId!, options)
         : client.readSessionMediaBytes(sessionId!, item.fileId!, options);
       return primary.catch((error: unknown) => {
-        if (!allowInlineOriginalFallback || controller.signal.aborted || !isMediaPreviewUnavailable(error)) throw error;
+        if (controller.signal.aborted || !canFallbackToOriginal(error)) throw error;
         storedByClientPreviewCache = false;
         return client.readSessionMediaBytes(sessionId!, item.fileId!, options);
       });
     };
     const readHost = (): Promise<{ bytes: Uint8Array; mime: string; name?: string; etag?: string; notModified?: boolean }> => {
+      const workspaceReadOptions = cached?.etag === undefined
+        ? { signal: controller.signal }
+        : { signal: controller.signal, ifNoneMatch: cached.etag };
+      if (previewOnly && item.kind === 'video') {
+        const inWorkspace = sessionId !== undefined && toWorkspaceRelativePath(hostPath!, preview?.cwd) !== undefined;
+        if (remoteBrokered) {
+          return Promise.reject(
+            inWorkspace
+              ? new ApiError({ code: 413, msg: 'preview_unavailable', data: null })
+              : makeRemoteUnreadableError(),
+          );
+        }
+        return client.readHostMediaPreviewBytes(hostPath!, options).catch((error: unknown) => {
+          if (!localConnection && isRemoteUnavailableError(error) && inWorkspace) {
+            throw new ApiError({ code: 413, msg: 'preview_unavailable', data: null });
+          }
+          throw error;
+        });
+      }
+      if (!localConnection && canUseSessionFs) {
+        storedByClientPreviewCache = false;
+        return readPreviewFileBytes(client, hostPath!, workspaceScope, workspaceReadOptions);
+      }
       const primary = previewOnly
         ? client.readHostMediaPreviewBytes(hostPath!, options)
         : client.readHostFileBytes(hostPath!, cached?.etag === undefined ? options : { ...options, ifNoneMatch: cached.etag });
       return primary.catch((error: unknown) => {
-        if (!allowInlineOriginalFallback || controller.signal.aborted || !isMediaPreviewUnavailable(error)) throw error;
+        if (!controller.signal.aborted && canUseSessionFs && isRemoteUnavailableError(error)) {
+          storedByClientPreviewCache = false;
+          return readWorkspaceBytesViaSession(client, sessionId!, hostPath!, preview?.cwd, workspaceReadOptions);
+        }
+        if (controller.signal.aborted || !canFallbackToOriginal(error)) throw error;
         storedByClientPreviewCache = false;
         return client.readHostFileBytes(hostPath!, cached?.etag === undefined ? options : { ...options, ifNoneMatch: cached.etag });
       });
@@ -689,7 +762,7 @@ export function useSessionMedia(
       revokeThumbnail();
       revokeObject();
     };
-  }, [attempt, client, enabled, localConnection, previewOnly, providerOwner, scopeKey, item.blobHash, item.fileId, hostPath, item.mime, item.kind, item.size, sessionId, setLoad]);
+  }, [attempt, client, enabled, localConnection, preview?.cwd, previewOnly, providerOwner, remoteBrokered, scopeKey, item.blobHash, item.fileId, hostPath, item.mime, item.kind, item.size, sessionId, setLoad]);
 
   return load;
 }
@@ -733,6 +806,7 @@ export function useMessageImageMenu(item: MediaRef, src: string | undefined, lab
   const client = connection?.client;
   const preview = useMediaPreview();
   const localKikiComputer = isOnKikiComputer(connection);
+  const remoteBrokered = connection?.connectionSource === 'remote' || client?.isBrokeredRemote === true;
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const openMenu = useCallback((event: React.MouseEvent) => {
     event.preventDefault();
@@ -750,11 +824,13 @@ export function useMessageImageMenu(item: MediaRef, src: string | undefined, lab
         host,
         client as Parameters<typeof saveMediaToDisk>[3],
         preview?.sessionId,
+        undefined,
+        { localKikiComputer, workspaceRoot: preview?.cwd, remoteBrokered },
       );
     } catch (error) {
       pushToast({ tone: 'error', text: imageDownloadFailureText(error, t), detail: errorToText(error) });
     }
-  }, [item.url, hostPath, item.fileId, src, downloadName, host, client, preview?.sessionId, t]);
+  }, [item.url, hostPath, item.fileId, src, downloadName, host, client, preview?.sessionId, preview?.cwd, localKikiComputer, remoteBrokered, t]);
   const onCopyImage = useCallback(async () => {
     if (src === undefined) return;
     try {

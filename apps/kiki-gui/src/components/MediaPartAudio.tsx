@@ -83,6 +83,13 @@ export function AudioPart({ item }: { item: MediaRef }) {
           onEnded={(event) => { unregisterInlineMediaElement(event.currentTarget); }}
           onError={(event) => {
             unregisterInlineMediaElement(event.currentTarget);
+            if (playback.status === 'ready') {
+              setStickySrc(null);
+              if (remotePlayback) {
+                playback.fail();
+                return;
+              }
+            }
             const errCode = event.currentTarget.error?.code;
             const isNetwork = errCode === 1 || errCode === 2;
             setAudioFailedState({ key: mediaKey, kind: isNetwork ? 'transient' : 'decode' });

@@ -645,6 +645,7 @@ export function createRemoteSpaceClient(options: {
   return new KikiClient({
     baseUrl: endpoint, token: options.token, timeoutMs: options.timeoutMs,
     onSessionMutation: options.onSessionMutation,
+    brokeredRemote: true,
     transport: createConnectionTransport({ ...options, endpoint }),
   });
 }
@@ -715,6 +716,8 @@ export interface KikiClientOptions {
   readonly token?: string;
   /** Per-request deadline; defaults to 30 seconds. */
   readonly timeoutMs?: number;
+  /** True when routed through the remote-connection broker (`createConnectionTransport`). */
+  readonly brokeredRemote?: boolean;
   /** Refresh connection-scoped attention data after an acknowledged user action. */
   readonly onSessionMutation?: (sessionId: string) => void;
 }
@@ -847,6 +850,7 @@ export class KikiClient {
   private get token(): string | undefined { return this.connection.token; }
   readonly ownsMediaFetchLane = true;
   readonly isRemoteTransport: boolean;
+  readonly isBrokeredRemote: boolean;
   private readonly rebindTransport: ReturnType<typeof createRebindableKlient>['rebind'];
   private readonly suspendTransport: ReturnType<typeof createRebindableKlient>['suspend'];
   readonly klient: ReturnType<typeof createKlient>;
@@ -873,6 +877,7 @@ export class KikiClient {
     this.onSessionMutation = options.onSessionMutation;
     this.fixedMediaBaseUrl = options.mediaBaseUrl;
     this.transport = options.transport;
+    this.isBrokeredRemote = options.brokeredRemote === true;
     this.isRemoteTransport = isRemoteBaseUrl(options.baseUrl, options.transport !== undefined);
     this.connection = { baseUrl: options.baseUrl, token: options.token || undefined, signal: new AbortController() };
     const transport = createRebindableKlient({

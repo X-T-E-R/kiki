@@ -297,7 +297,7 @@ describe('thumbnail recovery', () => {
     }
   });
 
-  it('never auto-downloads raw original images on remote connections or oversized (>4 MiB) items during scroll', async () => {
+  it('blocks inline raw-original fallback for oversized (>4 MiB) images while allowing remote session images within inlineFallbackMaxBytes to fall back cleanly', async () => {
     fixture.preview.mockRejectedValue(new ApiError({ code: 413, msg: 'preview_budget_exceeded', data: null }));
 
     // Case 1: oversized (> 4 MiB) local image must not auto-download raw original inline
@@ -314,13 +314,13 @@ describe('thumbnail recovery', () => {
     expect(fixture.original).not.toHaveBeenCalled();
     expect(container.querySelector('[data-media-broken="read"]')).not.toBeNull();
 
-    // Case 2: remote connection must never auto-download raw original inline
+    // Case 2: oversized (> 4 MiB) remote image also must not auto-download raw original inline
     fixture.connectionOverrides = { connectionSource: 'remote', scopeId: 'remote:space-1', spaceKey: 'remote:space-1' };
     await act(async () => {
       root.render(
         <TestShell>
-          <MediaPreviewProvider sessionId="session-remote">
-            <MediaPartList media={[{ kind: 'image', fileId: 'remote-img', name: 'remote.png', mime: 'image/png' }]} />
+          <MediaPreviewProvider sessionId="session-remote-huge">
+            <MediaPartList media={[{ kind: 'image', fileId: 'remote-huge', name: 'remote-huge.png', mime: 'image/png', size: 12 * 1024 * 1024 }]} />
           </MediaPreviewProvider>
         </TestShell>,
       );
@@ -328,6 +328,28 @@ describe('thumbnail recovery', () => {
     await flush();
     expect(fixture.original).not.toHaveBeenCalled();
     expect(container.querySelector('[data-media-broken="read"]')).not.toBeNull();
+
+    // Case 3: remote image within inlineFallbackMaxBytes falls back to readSessionMediaBytes on 413/415/40001
+    for (const [suffix, error] of [
+      ['413', new ApiError({ code: 413, msg: 'preview_budget_exceeded', data: null })],
+      ['415', new ApiError({ code: 415, msg: 'unsupported svg preview', data: null })],
+      ['40001', new ApiError({ code: 40001, msg: 'preview unsupported', data: null })],
+    ] as const) {
+      fixture.preview.mockRejectedValueOnce(error);
+      await act(async () => {
+        root.render(
+          <TestShell>
+            <MediaPreviewProvider sessionId="session-remote">
+              <MediaPartList media={[{ kind: 'image', fileId: `remote-img-${suffix}`, name: `remote-${suffix}.png`, mime: 'image/png', size: 512 * 1024 }]} />
+            </MediaPreviewProvider>
+          </TestShell>,
+        );
+      });
+      await flush();
+      expect(fixture.original).toHaveBeenCalledWith('session-remote', `remote-img-${suffix}`, expect.anything());
+      expect(container.querySelector(`img[alt="remote-${suffix}.png"]`)).not.toBeNull();
+      expect(container.querySelector('[data-media-broken]')).toBeNull();
+    }
   });
 
   it('revokes both thumbnailUrl (immediately on ready) and objectUrl with 0 leaked ObjectURLs across 200 cycles', async () => {

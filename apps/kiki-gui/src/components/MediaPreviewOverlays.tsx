@@ -15,7 +15,7 @@ import {
 } from '../state/previewWorkspace';
 import type { PreviewWorkspaceProps } from './PreviewWorkspace';
 import type { AgentWorkspaceNavigation } from './agent-workspace';
-import { httpImageLink, mediaOutcomeKey, resolveImageMime } from './imageActions';
+import { httpImageLink, mediaOutcomeKey, resolveImageMime, streamMediaSourceToSink } from './imageActions';
 import { imagePreviewLabel, safeImagePreviewName } from './imagePreviewName';
 import type { GalleryImage } from './mediaGallery';
 import type { AnnotationRecord, MediaLightboxThumbnail } from './MediaLightbox';
@@ -496,12 +496,16 @@ function GalleryLightbox({
   const { t } = useI18n();
   const connection = useOptionalConnection();
   const client = connection?.client;
+  const remoteBrokered = connection?.connectionSource === 'remote' || client?.isBrokeredRemote === true;
   const preview = useMediaPreview();
   const hostPath = image.item.path === undefined ? undefined : resolveHostPath(image.item.path, preview?.cwd);
   const [retry, setRetry] = useState({ id: image.id, attempt: 0 });
   const hasCanonicalSource =
     (sessionId !== undefined && image.item.fileId !== undefined && typeof (client as { readSessionMediaBytes?: unknown } | undefined)?.readSessionMediaBytes === 'function') ||
-    (hostPath !== undefined && typeof (client as { readHostFileBytes?: unknown } | undefined)?.readHostFileBytes === 'function');
+    (hostPath !== undefined && (
+      typeof (client as { readHostFileBytes?: unknown } | undefined)?.readHostFileBytes === 'function' ||
+      (sessionId !== undefined && typeof (client as { fsRead?: unknown } | undefined)?.fsRead === 'function')
+    ));
   const retryAttempt = retry.id === image.id ? retry.attempt : 0;
   const load = useSessionMedia(image.item, sessionId, hasCanonicalSource, false, retryAttempt);
   const bytes = load.status === 'ready' ? load.bytes : undefined;
@@ -522,15 +526,19 @@ function GalleryLightbox({
   const onSaveOriginal = useMemo(() => {
     if (client === undefined || (hostPath === undefined && (sessionId === undefined || image.item.fileId === undefined))) return undefined;
     return async (sink: HostSaveSink, signal: AbortSignal, onProgress: (bytes: number, total?: number) => void) => {
-      const consume: import('@kiki/klient').HttpRestMediaSink = async (chunk, progress) => {
+      const consume = async (chunk: Uint8Array, progress: { bytes: number; totalBytes?: number }) => {
         await sink.write(chunk);
         onProgress(progress.bytes, progress.totalBytes);
       };
-      const options = { ...client.readingOptions(), signal };
-      if (hostPath !== undefined) await client.downloadHostFile(hostPath, consume, options);
-      else await client.downloadSessionMedia(sessionId!, image.item.fileId!, consume, options);
+      await streamMediaSourceToSink(
+        { path: hostPath, fileId: image.item.fileId },
+        client as Parameters<typeof streamMediaSourceToSink>[1],
+        sessionId,
+        consume,
+        { signal, localKikiComputer, workspaceRoot: preview?.cwd, remoteBrokered },
+      );
     };
-  }, [client, sessionId, hostPath, image.item.fileId]);
+  }, [client, sessionId, hostPath, image.item.fileId, localKikiComputer, preview?.cwd, remoteBrokered]);
 
   const thumbnails = useMemo<readonly MediaLightboxThumbnail[] | undefined>(
     () => (images.length > 1

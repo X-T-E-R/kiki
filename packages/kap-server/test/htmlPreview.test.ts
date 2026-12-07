@@ -1081,6 +1081,85 @@ describe('canonical session HTML attachment preview', () => {
     expect((await f.app.inject(crossUrl)).body).toBe(f.crossSessionHtml);
     expect((await f.app.inject(new URL('./style.css', crossUrl).pathname)).statusCode).toBe(404);
   });
+
+  it('forwards remote session HTML attachment previews through /api/remote-connections/:id/html-preview while still requiring root for host-path previews', async () => {
+    const f = await sessionHtmlAttachmentFixture();
+    const endpoint = await f.app.listen({ host: '127.0.0.1', port: 0 });
+    const forwardedBodies: unknown[] = [];
+    const manager = {
+      lease: (_id: string, parent?: AbortSignal) => {
+        const controller = new AbortController();
+        parent?.addEventListener('abort', () => controller.abort(), { once: true });
+        return { signal: controller.signal, release: () => { controller.abort(); } };
+      },
+      resolveTransport: () => ({}),
+      forward: async (_id: string, input: { operation: string; params?: { previewId?: string }; query?: { path?: string }; body?: unknown }, signal: AbortSignal) => {
+        if (input.operation === 'htmlPreviewOpen') forwardedBodies.push(input.body);
+        const path = input.operation === 'htmlPreviewOpen'
+          ? '/api/fs:html-preview'
+          : input.operation === 'htmlPreviewClose'
+            ? '/api/fs:html-preview/' + input.params?.previewId
+            : '/api/html-preview/' + input.params?.previewId + '/resource?path=' + encodeURIComponent(input.query?.path ?? '');
+        return fetch(endpoint + path, {
+          signal,
+          method: input.operation === 'htmlPreviewOpen' ? 'POST' : input.operation === 'htmlPreviewClose' ? 'DELETE' : 'GET',
+          headers: { 'content-type': 'application/json' },
+          body: input.body === undefined ? undefined : JSON.stringify(input.body),
+        });
+      },
+    };
+    const broker = Fastify();
+    registerHtmlPreviewRoutes(
+      broker,
+      { accessor: { get: () => ({ realpath: () => { throw new Error('must not read broker filesystem'); } }) } } as unknown as Scope,
+      manager as unknown as RemoteConnectionManager,
+    );
+    cleanups.push(() => broker.close());
+
+    const opened = await broker.inject({
+      method: 'POST',
+      url: '/api/remote-connections/example/html-preview',
+      payload: {
+        session_id: 'sess-1',
+        file_id: f.v1BlobId,
+        source_id: f.v1SourceIdA,
+        name: 'index.html',
+        path: join(f.outside, 'secret.js'),
+        root: f.outside,
+      },
+    });
+    expect(opened.statusCode, opened.body).toBe(200);
+    expect(forwardedBodies).toEqual([{
+      session_id: 'sess-1',
+      file_id: f.v1BlobId,
+      source_id: f.v1SourceIdA,
+      name: 'index.html',
+    }]);
+    const openedData = opened.json().data as { url: string; preview_id: string };
+    expect(new URL(openedData.url).hostname).toMatch(/^[a-f0-9]{32}\.kiki-document\.localhost$/u);
+    const entry = await broker.inject(openedData.url);
+    expect(entry.statusCode).toBe(200);
+    expect(entry.body).toBe(f.sentHtmlV1);
+    const css = await broker.inject(new URL('./style.css', openedData.url).pathname);
+    expect(css.statusCode).toBe(200);
+    expect(css.body).toBe('body{color:#b4491d}');
+
+    const halfSession = await broker.inject({
+      method: 'POST',
+      url: '/api/remote-connections/example/html-preview',
+      payload: { session_id: 'sess-1' },
+    });
+    expect(halfSession.statusCode).toBe(400);
+    expect(halfSession.json()).toMatchObject({ msg: 'preview_path_and_root_must_be_absolute' });
+
+    const missingRoot = await broker.inject({
+      method: 'POST',
+      url: '/api/remote-connections/example/html-preview',
+      payload: { path: f.htmlPath },
+    });
+    expect(missingRoot.statusCode).toBe(403);
+    expect(missingRoot.json()).toMatchObject({ msg: 'html_preview_target_owner_grant_required' });
+  });
 });
 
 it('injects link navigation shim only on document navigations and handles hash, relative, and external links cleanly', async () => {

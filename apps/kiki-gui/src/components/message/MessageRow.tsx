@@ -454,7 +454,10 @@ function AudioAttachment({ attachment, voice }: { readonly attachment: MessageAt
         onEnded={(event) => { unregisterInlineMediaElement(event.currentTarget); }}
         onError={(event) => {
           unregisterInlineMediaElement(event.currentTarget);
-          if (playback.status === 'ready') playback.fail();
+          if (playback.status === 'ready') {
+            setStickySrc(null);
+            playback.fail();
+          }
         }}
         aria-label={caption}
         className="h-10 w-full max-w-[320px]"

@@ -3,6 +3,7 @@ import { resolveHostPath } from '@kiki/session-core/composer/media';
 import type { I18nKey } from '@kiki/session-core/i18n';
 
 import { copyImageToClipboard, copyTextToClipboard, isPngBlob, readBlobBytes } from '../lib/clipboard';
+import type { KikiClient } from '../lib/client';
 import { browserSaveSink, bufferedSaveSink } from '../host/saveSink';
 import { isDesktopHostKind, type HostAdapter, type HostSaveSink } from '../host/host';
 import {
@@ -13,6 +14,7 @@ import {
   type PreviewResource,
 } from '../state/previewResource';
 import type { MiniMenuEntry } from './MiniContextMenu';
+import { isRemoteUnavailableError, readPreviewFileBytes } from './preview/workspaceFileRead';
 
 const COPY_IMAGE = 'media.copyImage' as I18nKey;
 const URL_SCHEME = /^(?:https?|data|blob|kimi-file|blobref):/i;
@@ -102,9 +104,17 @@ export function useMediaReady(key: string | undefined, onReady: () => void): voi
  * host download entry points the lightbox and attachment dialog already use.
  */
 export interface MediaDownloadClient {
-  readingOptions(): { timeoutMs: number };
-  downloadSessionMedia(sessionId: string, fileId: string, sink: (chunk: Uint8Array, progress: { bytes: number; totalBytes?: number }) => Promise<void>, options?: { signal?: AbortSignal }): Promise<unknown>;
-  downloadHostFile(path: string, sink: (chunk: Uint8Array, progress: { bytes: number; totalBytes?: number }) => Promise<void>, options?: { signal?: AbortSignal }): Promise<unknown>;
+  readingOptions?: () => { timeoutMs: number };
+  downloadSessionMedia(sessionId: string, fileId: string, sink: (chunk: Uint8Array, progress: { bytes: number; totalBytes?: number }) => Promise<void>, options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<unknown>;
+  downloadHostFile(path: string, sink: (chunk: Uint8Array, progress: { bytes: number; totalBytes?: number }) => Promise<void>, options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<unknown>;
+  readHostFileBytes?: KikiClient['readHostFileBytes'];
+  fsRead?: KikiClient['fsRead'];
+}
+
+export interface MediaDownloadScope {
+  readonly localKikiComputer?: boolean;
+  readonly workspaceRoot?: string;
+  readonly remoteBrokered?: boolean;
 }
 
 export interface MediaSaveHost {
@@ -143,6 +153,70 @@ export function imageDownloadFailureText(error: unknown, t: (key: I18nKey) => st
 }
 
 /**
+ * Stream a canonical session-media or host-file source into a sink, preferring
+ * canonical session media and workspace `fs:read` on remote connections so
+ * brokered spaces never fail on unwhitelisted `/api/fs:content`.
+ */
+export async function streamMediaSourceToSink(
+  item: { readonly path?: string; readonly fileId?: string },
+  client: MediaDownloadClient,
+  sessionId: string | undefined,
+  consume: (chunk: Uint8Array, progress: { bytes: number; totalBytes?: number }) => Promise<void>,
+  options?: { readonly signal?: AbortSignal } & MediaDownloadScope,
+): Promise<void> {
+  const signal = options?.signal;
+  const localKikiComputer = options?.localKikiComputer;
+  const workspaceRoot = options?.workspaceRoot;
+  const remoteBrokered = options?.remoteBrokered;
+  const hasSessionFile = item.fileId !== undefined && sessionId !== undefined;
+  const readOptions = { ...(typeof client.readingOptions === 'function' ? client.readingOptions() : {}), signal };
+
+  if (hasSessionFile && localKikiComputer === false) {
+    await client.downloadSessionMedia(sessionId!, item.fileId!, consume, readOptions);
+    return;
+  }
+
+  if (item.path !== undefined) {
+    const canUseSessionFs = sessionId !== undefined && typeof client.fsRead === 'function';
+    const streamWorkspaceBytes = async () => {
+      const { bytes } = await readPreviewFileBytes(
+        client,
+        item.path!,
+        { sessionId, workspaceRoot, localKikiComputer, remoteBrokered },
+        { signal },
+      );
+      await consume(bytes, { bytes: bytes.byteLength, totalBytes: bytes.byteLength });
+    };
+
+    if (localKikiComputer === false && canUseSessionFs) {
+      await streamWorkspaceBytes();
+      return;
+    }
+
+    try {
+      await client.downloadHostFile(item.path, consume, readOptions);
+      return;
+    } catch (error) {
+      if (isRemoteUnavailableError(error)) {
+        if (hasSessionFile) {
+          await client.downloadSessionMedia(sessionId!, item.fileId!, consume, readOptions);
+          return;
+        }
+        if (canUseSessionFs) {
+          await streamWorkspaceBytes();
+          return;
+        }
+      }
+      throw error;
+    }
+  }
+
+  if (hasSessionFile) {
+    await client.downloadSessionMedia(sessionId!, item.fileId!, consume, readOptions);
+  }
+}
+
+/**
  * Save one media reference to a host save sink, streaming the original bytes.
  * A session-media id or host path streams through the client; a ready URL
  * (data:, blob:, http) is fetched once and written. Returns false when the
@@ -155,6 +229,7 @@ export async function saveMediaToDisk(
   client: MediaDownloadClient | undefined,
   sessionId: string | undefined,
   signal?: AbortSignal,
+  scope?: MediaDownloadScope,
 ): Promise<boolean> {
   // A canonical or host path streams its original bytes through the client into
   // the host save sink (the desktop's native save dialog, or the browser's
@@ -167,9 +242,13 @@ export async function saveMediaToDisk(
     if (opened === null) return false;
     const sink = imageDownloadSink(opened);
     try {
-      await imageDownloadStep('read', () => item.path !== undefined
-        ? client.downloadHostFile(item.path, async (chunk) => { await sink.write(chunk); }, { signal })
-        : client.downloadSessionMedia(sessionId!, item.fileId!, async (chunk) => { await sink.write(chunk); }, { signal }));
+      await imageDownloadStep('read', () => streamMediaSourceToSink(
+        item,
+        client,
+        sessionId,
+        async (chunk) => { await sink.write(chunk); },
+        { signal, ...scope },
+      ));
       return await sink.close();
     } catch (error) {
       await sink.abort().catch(() => {});
@@ -297,7 +376,7 @@ function parseSvgRoot(svgText: string): Element | undefined {
   if (typeof DOMParser !== 'function') return undefined;
   const parsed = new DOMParser().parseFromString(svgText, 'image/svg+xml');
   const root = parsed.documentElement;
-  if (root.localName !== 'svg' || parsed.getElementsByTagName('parsererror').length > 0) return undefined;
+  if (root.localName !== 'svg' || parsed.querySelectorAll('parsererror').length > 0) return undefined;
   return root;
 }
 
