@@ -18,6 +18,7 @@ import { stringify } from 'smol-toml';
 import { IAgentPromptService } from '#/agent/prompt/prompt';
 import { IAgentContextRebuildService } from '#/agent/contextRebuild/contextRebuild';
 import { IAgentFullCompactionService } from '#/agent/fullCompaction/fullCompaction';
+import { resolveAutoCompact } from '#/agent/fullCompaction/autoCompact';
 import { IAgentExternalHooksService } from '#/features/externalHooks/agent/agentExternalHooks';
 import { makeHookRunner } from '../../features/externalHooks/runner-stub';
 import { IModelCatalogMutationService } from '#/app/kosongConfig/modelCatalogMutation';
@@ -1396,5 +1397,48 @@ REVIEWER BODY`,
     expect(profile.getParentSteering()).toBeUndefined();
     const otherDiag = await profile.getPromptDiagnostics();
     expect(otherDiag.recipe_model_binding).toBeUndefined();
+  });
+
+  it('keeps model_profiles auto_compact active when the bound model also uses a recipe', async () => {
+    const selected = resolvedRecipeSchema.parse({
+      revision: 'recipe-ac-r1',
+      branches: { main: { system: 'RECIPE MAIN', fields: {} }, sub: { fields: {} }, independent: { fields: {} } },
+      dependencies: [],
+      origins: [],
+      model: { parameters: { temperature: 0.4 } },
+      model_origins: {},
+    });
+    ctx = createTestAgent(
+      homeDirServices(homeDir),
+      appServices((reg) => reg.definePartialInstance(IRecipeService, { resolve: async () => selected, onDidChange: Event.None as Event<void> })),
+    );
+    const baseModel = ctx.kimiConfig.models![MOCK_MODEL]!;
+    ctx.kimiConfig = {
+      ...ctx.kimiConfig,
+      models: {
+        ...ctx.kimiConfig.models,
+        [MOCK_MODEL]: { ...baseModel, maxContextSize: 1_000_000, autoCompact: 400_000, recipe: 'recipe-ac' },
+        [OTHER_MODEL]: { ...baseModel, model: 'other-model', maxContextSize: 1_000_000, autoCompact: 400_000, recipe: 'recipe-ac' },
+      },
+    };
+    const role = normalizeAgentProfile({
+      name: 'director',
+      autoCompact: 180_000,
+      systemPrompt: () => 'DIRECTOR BODY',
+      modelProfiles: [
+        { alias: MOCK_MODEL, autoCompact: 200_000 },
+        { alias: OTHER_MODEL },
+      ],
+    });
+    const profile = ctx.get(IAgentProfileService);
+    await profile.bind({ resolvedProfile: role, model: MOCK_MODEL });
+    const matchedContext = profile.resolveModelContext();
+    expect(matchedContext.profileAutoCompact).toBe(200_000);
+    expect(resolveAutoCompact(matchedContext)).toMatchObject({ tokens: 200_000, source: 'profile' });
+
+    await profile.bind({ resolvedProfile: role, model: OTHER_MODEL });
+    const fallbackContext = profile.resolveModelContext();
+    expect(fallbackContext.profileAutoCompact).toBe(180_000);
+    expect(resolveAutoCompact(fallbackContext)).toMatchObject({ tokens: 180_000, source: 'profile' });
   });
 });

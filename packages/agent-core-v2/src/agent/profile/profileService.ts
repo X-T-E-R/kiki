@@ -3457,7 +3457,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     const candidate = this.profileState.profileName === undefined ? undefined : this.catalog.get(this.profileState.profileName);
     const profile = candidate?.definitionId !== undefined && candidate.definitionId === bound?.definitionId
       ? candidate : bound;
-    const entry = this.getRecipeModelSettings(model.id) === undefined ? resolveModelProfileEntry(profile?.modelProfiles, model.id, (id) => this.models.resolveId(id)) : undefined;
+    const entry = resolveModelProfileEntry(profile?.modelProfiles, model.id, (id) => this.models.resolveId(id));
     return {
       modelAlias,
       modelCapabilities: this.getModelCapabilities(),
