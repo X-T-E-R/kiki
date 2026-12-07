@@ -40,7 +40,7 @@ import type {
   AgentRunRequest,
 } from '#/session/subagent/subagent';
 
-import { brokenOriginalResumeRefusal, IAgentExecutionService, type AgentExecutionRunContext, type AgentExecutionRunOptions } from './execution';
+import { brokenOriginalResumeRefusal, IAgentExecutionService, type AgentExecutionRunContext, type AgentExecutionRunOptions, type ExternalSteerAttempt } from './execution';
 import { ExecutorHintDelivery, ExecutorSessionUpdated, externalExecutorKey, externalStateForGeneration } from './externalExecutorOps';
 import { ILocalSessionCatalog } from '#/app/agentExecutor/localSessionCatalog';
 import { localSourceFromRef, type LocalExecutorSessionSource } from '#/app/agentExecutor/localSessionRef';
@@ -352,9 +352,10 @@ export class AgentExecutionService implements IAgentExecutionService {
   steer(
     message: ContextMessage,
     trailingMessages?: readonly ContextMessage[],
+    attempt?: ExternalSteerAttempt,
   ): Promise<boolean | 'unknown'> {
     if (this.status().state !== 'running') return Promise.resolve(false);
-    return this.session?.steer?.(message, trailingMessages) ?? Promise.resolve(false);
+    return this.session?.steer?.(message, trailingMessages, attempt) ?? Promise.resolve(false);
   }
 
   cancel(reason?: unknown): boolean {

@@ -1171,6 +1171,8 @@ interface PromptEnqueuedPayload {
 interface PromptExternalSteerStartedPayload {
   _name: 'prompt.external_steer_started';
   promptIds: string[];
+  attemptId?: string;
+  turnId?: number;
 }
 
 /**

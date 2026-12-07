@@ -6,6 +6,7 @@ import {
   codexUsageLimitResetAt,
   type CodexNotification,
   type CodexRateLimitSnapshot,
+  type CodexRequestObserver,
   type CodexServerRequest,
   type CodexServerRequestResponder,
   type CodexThreadResult,
@@ -31,6 +32,7 @@ import {
   type AgentExecutionStatus,
   type AgentExecutorContext,
   type AgentExecutorSession,
+  type ExternalSteerAttempt,
 } from '#/app/agentExecutor/agentExecutor';
 import type { IDisposable } from '#/_base/di/lifecycle';
 import { IAgentContextMemoryService } from '#/agent/contextMemory/contextMemory';
@@ -94,8 +96,14 @@ interface CodexClientLike extends CodexRewindClient {
     onEvent: (event: NormalizedExecutorEvent) => void | Promise<void>,
     onDeliveryAttempt?: () => void,
   ): Promise<CodexTurnHandle>;
-  request(method: string, params: unknown, signal?: AbortSignal): Promise<unknown>;
+  request(method: string, params: unknown, signal?: AbortSignal, observer?: CodexRequestObserver): Promise<unknown>;
   shutdown(reason?: unknown): Promise<void>;
+}
+
+const CODEX_DEFINITE_REFUSAL_CODES = new Set<number>([-32601, -32600, -32602]);
+
+function isDefiniteCodexRefusal(error: unknown): boolean {
+  return error instanceof CodexRemoteError && CODEX_DEFINITE_REFUSAL_CODES.has(error.remoteCode);
 }
 
 interface MutableExternalTurn extends Turn {
@@ -498,13 +506,17 @@ export class CodexAppServerExecutorSession implements AgentExecutorSession {
       ready.resolve();
       options.onReady?.();
     } catch (error) {
-      const outcomeUnknown = acknowledged || (deliveryAttempted && !(error instanceof CodexRemoteError));
-      attempt.possibleDelivery = outcomeUnknown;
-      const classify = (cause: unknown): unknown => outcomeUnknown
+      const outcomeUnknown = !acknowledged && deliveryAttempted && !(error instanceof CodexRemoteError);
+      attempt.possibleDelivery = acknowledged || outcomeUnknown;
+      const classify = (cause: unknown): unknown => acknowledged
         ? new Error2(ErrorCodes.EXECUTOR_SESSION_FAILED,
-            'Codex may have received this prompt, but its start could not be confirmed. Inspect the external session before starting another run.',
-            { cause, details: { executorId: this.context.descriptor.id, threadId: opened.threadId, deliveryOutcome: 'unknown' } })
-        : this.#normalizeCodexFailure(cause);
+            'Codex started this turn, but local session recording failed. Inspect the external session before starting another run.',
+            { cause, details: { executorId: this.context.descriptor.id, threadId: opened.threadId, turnId: handle?.turnId, deliveryOutcome: 'started' } })
+        : outcomeUnknown
+          ? new Error2(ErrorCodes.EXECUTOR_SESSION_FAILED,
+              'Codex may have received this prompt, but its start could not be confirmed. Inspect the external session before starting another run.',
+              { cause, details: { executorId: this.context.descriptor.id, threadId: opened.threadId, deliveryOutcome: 'unknown' } })
+          : this.#normalizeCodexFailure(cause);
       const failure = classify(await this.#authUpdates.then(() => error, (authError: unknown) => authError));
       turn.state = controller.signal.aborted ? 'cancelled' : 'failed';
       ready.reject(toError(failure, 'Codex turn failed to start'));
@@ -565,28 +577,75 @@ export class CodexAppServerExecutorSession implements AgentExecutorSession {
     return active?.turn.id === turnId && await active.recorder.toolsSettled(active.turn.signal) && this.#active === active;
   }
 
-  async steer(message: import('#/agent/contextMemory/types').ContextMessage): Promise<boolean | 'unknown'> {
+  async steer(
+    message: import('#/agent/contextMemory/types').ContextMessage,
+    _trailingMessages?: readonly import('#/agent/contextMemory/types').ContextMessage[],
+    attempt?: ExternalSteerAttempt,
+  ): Promise<boolean | 'unknown'> {
     const active = this.#active;
     const remote = this.#client.status();
-    if (active === undefined || active.turn.signal.aborted || remote.threadId !== this.#threadId || !remote.turnId) return false;
+    if (
+      active === undefined ||
+      active.turn.signal.aborted ||
+      (remote.state !== 'ready' && remote.state !== 'turning') ||
+      remote.threadId !== this.#threadId ||
+      !remote.turnId
+    ) return false;
     if (message.content.length === 0 || message.content.some((part) => part.type !== 'text')) return false;
     const text = message.content.map((part) => part.type === 'text' ? part.text : '').join('\n');
     if (text.trim().length === 0) return false;
-    const discardEcho = active.recorder.expectUserEcho(text);
-    let accepted = false;
+    const expectedTurnId = remote.turnId;
+    const discardEcho = attempt === undefined
+      ? active.recorder.expectUserEcho(text)
+      : active.recorder.expectUserEcho(text, attempt.attemptId);
+    let deliveryAttempted = false;
+    let foregroundSettled = false;
+    let outcome: boolean | 'unknown' = false;
+    let lateDecisionEmitted = false;
     try {
       const response = await this.#client.request('turn/steer', {
         threadId: remote.threadId,
-        expectedTurnId: remote.turnId,
+        expectedTurnId,
         input: [{ type: 'text', text }],
-      }, active.turn.signal);
-      accepted = typeof response === 'object' && response !== null && 'turnId' in response && response.turnId === remote.turnId;
-      return accepted;
+      }, active.turn.signal, {
+        onDeliveryAttempt: () => { deliveryAttempted = true; },
+        onSettled: (settled) => {
+          if (!foregroundSettled || outcome !== 'unknown' || !deliveryAttempted || lateDecisionEmitted) return;
+          if (settled.ok) {
+            const value = settled.value;
+            if (typeof value === 'object' && value !== null && 'turnId' in value && (value as { turnId?: unknown }).turnId === expectedTurnId) {
+              lateDecisionEmitted = true;
+              attempt?.onReceipt('delivered');
+            }
+          } else if (isDefiniteCodexRefusal(settled.error)) {
+            lateDecisionEmitted = true;
+            discardEcho();
+            attempt?.onReceipt('not_delivered');
+          }
+        },
+      });
+      outcome = typeof response === 'object' && response !== null && 'turnId' in response && response.turnId === expectedTurnId
+        ? true
+        : 'unknown';
+      return outcome;
     } catch (error) {
-      if (error instanceof CodexRemoteError || error instanceof CodexClientError || active.turn.signal.aborted) return 'unknown';
+      if (isDefiniteCodexRefusal(error)) {
+        outcome = false;
+        return false;
+      }
+      const attempted = deliveryAttempted || error instanceof CodexRemoteError;
+      if (!attempted && (error instanceof CodexClientError || active.turn.signal.aborted)) {
+        outcome = false;
+        return false;
+      }
+      if (error instanceof CodexRemoteError || error instanceof CodexClientError || active.turn.signal.aborted) {
+        outcome = 'unknown';
+        return 'unknown';
+      }
       throw error;
     } finally {
-      if (!accepted) discardEcho();
+      foregroundSettled = true;
+      if (outcome === false) discardEcho();
     }
   }
 

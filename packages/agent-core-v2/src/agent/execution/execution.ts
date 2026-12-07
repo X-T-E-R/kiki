@@ -7,8 +7,10 @@ import type {
   AgentRunRequest,
   RunAgentOptions,
 } from '#/session/subagent/subagent';
-import type { AgentExecutionStatus } from '#/app/agentExecutor/agentExecutor';
+import type { AgentExecutionStatus, ExternalSteerAttempt } from '#/app/agentExecutor/agentExecutor';
 import type { ContextMessage } from '#/agent/contextMemory/types';
+
+export type { ExternalSteerAttempt };
 
 export interface AgentExecutionRunContext {
   readonly signal: AbortSignal;
@@ -46,6 +48,7 @@ export interface IAgentExecutionService {
   steer?(
     message: ContextMessage,
     trailingMessages?: readonly ContextMessage[],
+    attempt?: ExternalSteerAttempt,
   ): Promise<boolean | 'unknown'>;
   cancel(reason?: unknown): boolean;
   settled(): Promise<void>;

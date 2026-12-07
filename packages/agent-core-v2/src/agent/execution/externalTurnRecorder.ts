@@ -157,7 +157,7 @@ export class ExternalTurnRecorder {
   #promptId: string | undefined;
   #outboundEchoSuppressed = false;
   #promptEchoSuppressed = false;
-  readonly #expectedUserEchoes: Array<{ text: string }> = [];
+  readonly #expectedUserEchoes: Array<{ readonly text: string; readonly attemptId?: string }> = [];
   readonly #userSegments: UserSegment[] = [];
   readonly #committedUsers = new Map<string, { text: string; origin: PromptOrigin }>();
   readonly #tools = new Map<string, RecordedTool>();
@@ -230,8 +230,8 @@ export class ExternalTurnRecorder {
     }
   }
 
-  expectUserEcho(text: string): () => void {
-    const echo = { text };
+  expectUserEcho(text: string, attemptId?: string): () => void {
+    const echo = attemptId === undefined ? { text } : { text, attemptId };
     this.#expectedUserEchoes.push(echo);
     return () => {
       const index = this.#expectedUserEchoes.indexOf(echo);

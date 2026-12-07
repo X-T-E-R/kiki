@@ -231,6 +231,14 @@ export interface AgentExecutionStatus {
   readonly startedAt?: number;
 }
 
+/** Attempt-scoped observer for correlated late settlement of an external steer RPC. */
+export interface ExternalSteerAttempt {
+  readonly attemptId: string;
+  readonly turnId: number;
+  readonly onReceipt: (decision: 'delivered' | 'not_delivered') => void;
+  readonly markPreSubmissionFailure?: () => void;
+}
+
 export interface AgentExecutorSession {
   run(
     request: AgentRunRequest,
@@ -244,6 +252,7 @@ export interface AgentExecutorSession {
   steer?(
     message: import('#/agent/contextMemory/types').ContextMessage,
     trailingMessages?: readonly import('#/agent/contextMemory/types').ContextMessage[],
+    attempt?: ExternalSteerAttempt,
   ): Promise<boolean | 'unknown'>;
   updateBinding?(binding: ProfileBindingSnapshot): void;
   cancel(reason?: unknown): boolean;
@@ -317,7 +326,7 @@ export function agentExecutorBindingFingerprint(binding: ProfileBindingSnapshot,
       executorPrompt: binding.executorPrompt,
       allowKikiSubagents: binding.allowKikiSubagents === true ? true : undefined,
       injectKikiMcp: binding.injectKikiMcp,
-      kikiContext: binding.kikiContext?.length ? [...new Set(binding.kikiContext)].sort() : undefined,
+      kikiContext: binding.kikiContext?.length ? [...new Set(binding.kikiContext)].toSorted() : undefined,
       renderGeneration: binding.renderGeneration,
     }))
     .digest('hex');

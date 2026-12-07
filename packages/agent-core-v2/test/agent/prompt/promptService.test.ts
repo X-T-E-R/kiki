@@ -269,7 +269,11 @@ function harness(loopOptions: StubLoopOptions = { pendingTurnResult: true }) {
   let activeTasks: readonly AgentTaskInfo[] = [];
   const taskService = { list: vi.fn(() => activeTasks) };
   const externalTurns: Array<{ finish(): void }> = [];
-  const externalSteer = vi.fn(async (): Promise<boolean | 'unknown'> => true);
+  const externalSteer = vi.fn(async (
+    _message?: ContextMessage,
+    _trailingMessages?: readonly ContextMessage[],
+    _attempt?: import('#/agent/execution/execution').ExternalSteerAttempt,
+  ): Promise<boolean | 'unknown'> => true);
   const waitForSteerBoundary = vi.fn(async (_turnId: number): Promise<boolean> => true);
   const externalRun = vi.fn(async () => {
     const finished = deferred<{ type: 'completed'; steps: number; truncated: boolean }>();
@@ -614,9 +618,11 @@ describe('AgentPromptService', () => {
     const queued = await prompt.enqueue({ id: 'queued', message: message('change direction') });
     expect(queued.state).toBe('pending');
     await expect(prompt.steer([queued.id])).resolves.toEqual([queued]);
-    expect(externalSteer).toHaveBeenCalledWith(expect.objectContaining({
-      content: [{ type: 'text', text: 'change direction' }],
-    }));
+    expect(externalSteer).toHaveBeenCalledWith(
+      expect.objectContaining({ content: [{ type: 'text', text: 'change direction' }] }),
+      undefined,
+      expect.objectContaining({ attemptId: expect.any(String), turnId: 200, onReceipt: expect.any(Function) }),
+    );
     expect(deliveries).toEqual([expect.objectContaining({ method: 'native_steer', status: 'delivered' })]);
     expect(externalRun).toHaveBeenCalledTimes(1);
     expect(loop.launches).toEqual([]);
@@ -716,7 +722,11 @@ describe('AgentPromptService', () => {
     expect(externalSteer).not.toHaveBeenCalled();
     boundary.resolve(true);
     await expect(Promise.all([first, second, third])).resolves.toEqual([[three], [one], [two]]);
-    expect(externalSteer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ content: [...three.message.content, ...one.message.content, ...two.message.content] }));
+    expect(externalSteer).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ content: [...three.message.content, ...one.message.content, ...two.message.content] }),
+      undefined,
+      expect.objectContaining({ attemptId: expect.any(String), turnId: 200, onReceipt: expect.any(Function) }),
+    );
     expect(context.get().slice(-3).map(entry => entry.id)).toEqual(['third-message', 'first-message', 'second-message']);
     expect(deliveries.map(event => [event.promptId, event.status])).toEqual([['three', 'delivered'], ['one', 'delivered'], ['two', 'delivered']]);
     expect(externalRun).toHaveBeenCalledTimes(1);
@@ -781,6 +791,159 @@ describe('AgentPromptService', () => {
     expect(prompt.list().pending).toEqual([expect.objectContaining({ id: first.id, deliveryReason: 'external_retry' })]);
     expect(prompt.abort(first.id)).toBe(true);
     await Promise.all([first.completion, second.completion]);
+  });
+
+  it('auto-reconciles an unknown external steer on correlated late delivered receipt while turn is active or after it ended', async () => {
+    const { prompt, context, setExecutor, externalSteer, externalTurns, eventBus } = harness();
+    const steeredEvents: PromptSteered[] = [];
+    const deliveries: ExecutorHintDelivery[] = [];
+    eventBus.subscribe(PromptSteered, (event) => steeredEvents.push(event));
+    eventBus.subscribe(ExecutorHintDelivery, (event) => deliveries.push(event));
+    setExecutor('codex-app-server');
+
+    const active = await prompt.enqueue({ id: 'active-1', message: message('work 1') });
+    await active.launched;
+    let attempt1: import('#/agent/execution/execution').ExternalSteerAttempt | undefined;
+    externalSteer.mockImplementationOnce(async (_msg, _trailing, attempt) => {
+      attempt1 = attempt;
+      return 'unknown';
+    });
+    const queued1 = await prompt.enqueue({ id: 'late-active', userMessageId: 'logical-late-active', message: message('adjust now') });
+    await prompt.acceptSteer([queued1.id]);
+    expect(queued1.deliveryReason).toBe('external_retry');
+    expect(prompt.list().pending.map(item => item.id)).toEqual([queued1.id]);
+
+    attempt1!.onReceipt('delivered');
+    await vi.waitFor(() => expect(queued1.state).toBe('steered'));
+    expect(queued1.deliveryReason).toBeUndefined();
+    expect(prompt.list().pending).toEqual([]);
+    expect(steeredEvents).toHaveLength(1);
+    expect(steeredEvents[0]).toMatchObject({ activePromptId: 'active-1', promptIds: ['late-active'] });
+    expect(context.get().filter(entry => entry.id === 'logical-late-active')).toHaveLength(1);
+    expect(deliveries.at(-1)).toMatchObject({ promptId: 'late-active', method: 'native_steer', status: 'delivered', turnId: 200 });
+    externalTurns[0]!.finish();
+    await Promise.all([active.completion, queued1.completion]);
+
+    const active2 = await prompt.enqueue({ id: 'active-2', message: message('work 2') });
+    await active2.launched;
+    let attempt2: import('#/agent/execution/execution').ExternalSteerAttempt | undefined;
+    externalSteer.mockImplementationOnce(async (_msg, _trailing, attempt) => {
+      attempt2 = attempt;
+      return 'unknown';
+    });
+    const queued2 = await prompt.enqueue({ id: 'late-post-turn', userMessageId: 'logical-post-turn', message: message('late after end') });
+    await prompt.acceptSteer([queued2.id]);
+    expect(queued2.deliveryReason).toBe('external_retry');
+    externalTurns[1]!.finish();
+    await active2.completion;
+    expect(prompt.list().active).toBeUndefined();
+
+    attempt2!.onReceipt('delivered');
+    await expect(queued2.completion).resolves.toMatchObject({ promptId: 'late-post-turn', state: 'completed' });
+    expect(queued2.deliveryReason).toBeUndefined();
+    expect(prompt.list().pending).toEqual([]);
+    expect(context.get().filter(entry => entry.id === 'logical-post-turn')).toHaveLength(1);
+  });
+
+  it('downgrades external_retry on correlated late not_delivered and launches the prompt on the next turn', async () => {
+    const { prompt, setExecutor, externalSteer, externalTurns } = harness();
+    setExecutor('codex-app-server');
+    const active = await prompt.enqueue({ id: 'active', message: message('work') });
+    await active.launched;
+    let capturedAttempt: import('#/agent/execution/execution').ExternalSteerAttempt | undefined;
+    externalSteer.mockImplementationOnce(async (_msg, _trailing, attempt) => {
+      capturedAttempt = attempt;
+      return 'unknown';
+    });
+    const queued = await prompt.enqueue({ id: 'queued', message: message('follow up') });
+    await prompt.acceptSteer([queued.id]);
+    expect(queued.deliveryReason).toBe('external_retry');
+
+    capturedAttempt!.onReceipt('not_delivered');
+    await vi.waitFor(() => expect(queued.deliveryReason).toBe('executor_deferred'));
+    externalTurns[0]!.finish();
+    await active.completion;
+    expect((await queued.launched)?.id).toBe(201);
+    externalTurns[1]!.finish();
+    await queued.completion;
+  });
+
+  it('ignores stale late receipts after cancel, edit, explicit retry, or identical text on another prompt', async () => {
+    const { prompt, setExecutor, externalSteer, externalTurns } = harness();
+    setExecutor('codex-app-server');
+    const active = await prompt.enqueue({ id: 'active', message: message('work') });
+    await active.launched;
+
+    const attempts = new Map<string, import('#/agent/execution/execution').ExternalSteerAttempt>();
+    externalSteer.mockImplementation(async (msg, _trailing, attempt) => {
+      const text = msg?.content[0]?.type === 'text' ? msg.content[0].text : '';
+      attempts.set(`${text}:${attempts.size}`, attempt!);
+      return 'unknown';
+    });
+
+    const cancelled = await prompt.enqueue({ id: 'p-cancel', message: message('cancel-me') });
+    await prompt.acceptSteer([cancelled.id]);
+    expect(prompt.abort(cancelled.id)).toBe(true);
+    attempts.get('cancel-me:0')!.onReceipt('delivered');
+    await Promise.resolve();
+    expect(cancelled.state).toBe('cancelled');
+
+    const edited = await prompt.enqueue({ id: 'p-edit', message: message('edit-me') });
+    await prompt.acceptSteer([edited.id]);
+    prompt.replace(edited.id, [{ type: 'text', text: 'edited text' }]);
+    attempts.get('edit-me:1')!.onReceipt('delivered');
+    await Promise.resolve();
+    expect(edited.state).toBe('pending');
+    expect(edited.deliveryReason).toBe('external_retry');
+    expect(prompt.abort(edited.id)).toBe(true);
+
+    const sameA = await prompt.enqueue({ id: 'same-a', message: message('继续') });
+    const sameB = await prompt.enqueue({ id: 'same-b', message: message('继续') });
+    await prompt.acceptSteer([sameA.id]);
+    await prompt.acceptSteer([sameB.id]);
+    const attemptA = [...attempts.values()][2]!;
+    const attemptB = [...attempts.values()][3]!;
+    expect(attemptA.attemptId).not.toBe(attemptB.attemptId);
+    attemptA.onReceipt('delivered');
+    await vi.waitFor(() => expect(sameA.state).toBe('steered'));
+    expect(sameB.state).toBe('pending');
+    expect(sameB.deliveryReason).toBe('external_retry');
+
+    externalSteer.mockImplementationOnce(async () => 'unknown');
+    await prompt.acceptSteer([sameB.id], undefined, { retryQuarantined: true });
+    attemptB.onReceipt('delivered');
+    await Promise.resolve();
+    expect(sameB.state).toBe('pending');
+    expect(sameB.deliveryReason).toBe('external_retry');
+
+    expect(prompt.abort(sameB.id)).toBe(true);
+    externalTurns[0]!.finish();
+    await Promise.all([active.completion, cancelled.completion, edited.completion, sameA.completion, sameB.completion]);
+  });
+
+  it('honors expectedTurnId on external acceptSteer and treats pre-submission failure as deferred rather than external_retry', async () => {
+    const { prompt, setExecutor, externalSteer, externalTurns } = harness();
+    setExecutor('grok-acp');
+    const active = await prompt.enqueue({ id: 'active', message: message('work') });
+    await active.launched;
+
+    const mismatched = await prompt.enqueue({ id: 'mismatched', message: message('wrong turn') });
+    await prompt.acceptSteer([mismatched.id], 999);
+    expect(externalSteer).not.toHaveBeenCalled();
+    expect(mismatched.deliveryReason).toBe('executor_deferred');
+    expect(prompt.abort(mismatched.id)).toBe(true);
+
+    externalSteer.mockImplementationOnce(async (_msg, _trailing, attempt) => {
+      attempt?.markPreSubmissionFailure?.();
+      throw new Error('local attachment staging failed before RPC');
+    });
+    const preFail = await prompt.enqueue({ id: 'pre-fail', message: message('pre failure') });
+    await prompt.acceptSteer([preFail.id]);
+    expect(preFail.deliveryReason).toBe('executor_deferred');
+    expect(prompt.abort(preFail.id)).toBe(true);
+
+    externalTurns[0]!.finish();
+    await Promise.all([active.completion, mismatched.completion, preFail.completion]);
   });
 
   it.each(['ordinary', 'deferred', 'unknown', 'in-flight'] as const)('restores external delivery evidence separately from a queue recovery hold: %s', async previous => {

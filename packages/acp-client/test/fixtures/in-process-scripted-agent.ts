@@ -30,7 +30,8 @@ export interface InProcessAgentScript {
   readonly modeConfigUpdate?: { readonly value: string; readonly sessionId?: string };
   readonly sessionResponseMeta?: Record<string, unknown>;
   readonly initializeMeta?: Record<string, unknown>;
-  readonly steeringOutcome?: 'injected' | 'promptRequired' | 'startedNewTurn' | 'deliveryUnknown' | 'unknown' | 'reject' | 'abort' | 'hang';
+  readonly steeringOutcome?: 'injected' | 'promptRequired' | 'startedNewTurn' | 'deliveryUnknown' | 'unknown' | 'reject' | 'internal_error' | 'abort' | 'hang';
+  readonly steeringPromise?: () => Promise<'injected' | 'promptRequired' | 'startedNewTurn' | 'deliveryUnknown' | 'reject' | 'internal_error'>;
 }
 
 export interface InProcessAgentHistory {
@@ -201,14 +202,16 @@ export function createInProcessScriptedAgent(
     .onRequest('_session/steering', (params: unknown) => params, async ({ params }) => {
       history.methods.push('_session/steering');
       history.steeringParams.push(params);
-      if (script.steeringOutcome === 'reject') throw RequestError.methodNotFound('_session/steering');
-      if (script.steeringOutcome === 'abort') {
+      const outcome = script.steeringPromise !== undefined ? await script.steeringPromise() : script.steeringOutcome;
+      if (outcome === 'reject') throw RequestError.methodNotFound('_session/steering');
+      if (outcome === 'internal_error') throw new RequestError(-32603, 'upstream steering transport failed');
+      if (outcome === 'abort') {
         const error = new Error('steering aborted');
         error.name = 'AbortError';
         throw error;
       }
-      if (script.steeringOutcome === 'hang') await new Promise<void>(() => undefined);
-      return { outcome: script.steeringOutcome ?? 'injected' };
+      if (outcome === 'hang') await new Promise<void>(() => undefined);
+      return { outcome: outcome ?? 'injected' };
     })
     .onNotification(methods.agent.session.cancel, () => {
       history.cancelCount += 1;

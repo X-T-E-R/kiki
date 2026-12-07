@@ -40,6 +40,27 @@ import {
   mapAcpSessionNotification,
   type NormalizedExecutorEvent,
 } from '#/events';
+/** Optional foreground timeout and correlated late-settlement observer for ACP steering RPCs. */
+export interface AcpSteerObserver {
+  readonly foregroundTimeoutMs?: number;
+  readonly onReceipt?: (decision: 'delivered' | 'not_delivered') => void;
+}
+
+const DEFAULT_ACP_STEER_FOREGROUND_TIMEOUT_MS = 10_000;
+const ACP_STEER_DEFINITE_REFUSAL_CODES = new Set<number>([-32601, -32600, -32602]);
+
+function isDefiniteAcpSteerRefusal(error: unknown): boolean {
+  return error instanceof RequestError && ACP_STEER_DEFINITE_REFUSAL_CODES.has(error.code);
+}
+
+function classifyAcpSteerResponse(response: unknown): 'injected' | 'startedNewTurn' | 'promptRequired' | 'unknown' {
+  const outcome = objectValue(response)?.['outcome'];
+  if (outcome === 'injected' || outcome === 'startedNewTurn' || outcome === 'promptRequired') {
+    return outcome;
+  }
+  return 'unknown';
+}
+
 import { normalizeDevinSessionUpdate } from '#/flavors';
 import { parseExecutorSessionRefEnvelope } from '#/session-ref';
 import { airSessionFailure } from '#/session-failure';
@@ -1149,7 +1170,10 @@ export class AcpProcessClient {
     active.rejectTurn(failure);
   }
 
-  async steer(prompt: readonly import('@agentclientprotocol/sdk').ContentBlock[]): Promise<boolean | 'unknown'> {
+  async steer(
+    prompt: readonly import('@agentclientprotocol/sdk').ContentBlock[],
+    observer?: AcpSteerObserver,
+  ): Promise<boolean | 'unknown'> {
     const active = this.#activeTurn;
     const connection = this.#connection;
     const session = this.#openResult;
@@ -1189,32 +1213,86 @@ export class AcpProcessClient {
     }
     const steering = objectValue(session.initialize._meta?.['steering']);
     if (steering?.['supported'] !== true || this.#steeringDetached) return false;
+    let foregroundSettled = false;
+    let foregroundOutcome: boolean | 'unknown' = 'unknown';
+    let lateDecisionEmitted = false;
+    const emitLate = (decision: 'delivered' | 'not_delivered'): void => {
+      if (!foregroundSettled || foregroundOutcome !== 'unknown' || lateDecisionEmitted) return;
+      lateDecisionEmitted = true;
+      observer?.onReceipt?.(decision);
+    };
+    const closed = connection.closed.then(() => {
+      throw this.#disconnectError('ACP connection closed during steering');
+    });
+    void closed.catch(() => undefined);
+    const rpcPromise = connection.agent.request('_session/steering', {
+      sessionId: session.sessionId,
+      prompt,
+      _meta: { steering: { idleBehavior: 'promptRequired' } },
+    }, { cancellationSignal: active.signal });
+    void rpcPromise.then(
+      (response) => {
+        const classified = classifyAcpSteerResponse(response);
+        if (classified === 'injected') {
+          emitLate('delivered');
+        } else if (classified === 'startedNewTurn') {
+          this.#steeringDetached = true;
+          emitLate('delivered');
+        } else if (classified === 'promptRequired') {
+          emitLate('not_delivered');
+        }
+      },
+      (error) => {
+        if (isDefiniteAcpSteerRefusal(error)) {
+          emitLate('not_delivered');
+        }
+      },
+    );
+    const timeoutMs = observer?.foregroundTimeoutMs ?? DEFAULT_ACP_STEER_FOREGROUND_TIMEOUT_MS;
+    const foregroundTimeoutSentinel = Symbol('acp-steer-foreground-timeout');
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const foregroundTimeout = new Promise<typeof foregroundTimeoutSentinel>((resolve) => {
+      timer = setTimeout(() => {
+        resolve(foregroundTimeoutSentinel);
+      }, timeoutMs);
+      timer.unref?.();
+    });
     try {
-      const closed = connection.closed.then(() => {
-        throw this.#disconnectError('ACP connection closed during steering');
-      });
-      void closed.catch(() => undefined);
-      const response = await Promise.race([
-        connection.agent.request('_session/steering', {
-          sessionId: session.sessionId,
-          prompt,
-          _meta: { steering: { idleBehavior: 'promptRequired' } },
-        }, { cancellationSignal: active.signal }),
-        closed,
-      ]);
-      const outcome = objectValue(response)?.['outcome'];
-      if (outcome === 'injected') return true;
-      if (outcome === 'startedNewTurn') {
-        this.#steeringDetached = true;
+      const response = await Promise.race([rpcPromise, closed, foregroundTimeout]);
+      if (response === foregroundTimeoutSentinel) {
+        foregroundOutcome = 'unknown';
+        return 'unknown';
+      }
+      const classified = classifyAcpSteerResponse(response);
+      if (classified === 'injected') {
+        foregroundOutcome = true;
         return true;
       }
-      if (outcome === 'deliveryUnknown') return 'unknown';
-      return false;
+      if (classified === 'startedNewTurn') {
+        this.#steeringDetached = true;
+        foregroundOutcome = true;
+        return true;
+      }
+      if (classified === 'promptRequired') {
+        foregroundOutcome = false;
+        return false;
+      }
+      foregroundOutcome = 'unknown';
+      return 'unknown';
     } catch (error) {
-      if (error instanceof RequestError && error.code !== RequestError.requestCancelled().code) return false;
+      if (isDefiniteAcpSteerRefusal(error)) {
+        foregroundOutcome = false;
+        return false;
+      }
       if (error instanceof RequestError || active.signal.aborted || connection.signal.aborted ||
-          error instanceof AcpClientError || (error instanceof Error && error.name === 'AbortError')) return 'unknown';
+          error instanceof AcpClientError || (error instanceof Error && error.name === 'AbortError')) {
+        foregroundOutcome = 'unknown';
+        return 'unknown';
+      }
       throw error;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      foregroundSettled = true;
     }
   }
 

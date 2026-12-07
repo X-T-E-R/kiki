@@ -26,7 +26,7 @@ import { ContextUndo } from '#/agent/contextMemory/contextEvents';
 import { newMessageId } from '#/agent/contextMemory/messageId';
 import { deliveryOriginOf, newDeliveryId } from '#/agent/contextMemory/messageDelivery';
 import { USER_PROMPT_ORIGIN, type BundledSkillActivation, type ContextMessage, type PromptOrigin } from '#/agent/contextMemory/types';
-import { IAgentExecutionService } from '#/agent/execution/execution';
+import { IAgentExecutionService, type ExternalSteerAttempt } from '#/agent/execution/execution';
 import { ExecutorHintDelivery } from '#/agent/execution/externalExecutorOps';
 import { IAgentFullCompactionService } from '#/agent/fullCompaction/fullCompaction';
 import { IAgentLoopService, TurnPersistenceError, type EnqueueReceipt, type Turn, type TurnResult } from '#/agent/loop/loop';
@@ -177,11 +177,23 @@ export class PromptSteerAccepted extends Event2<{ readonly promptIds: readonly s
   static override readonly schema = z.object({ promptIds: z.array(z.string().min(1)).min(1) });
 }
 
-export class PromptExternalSteerStarted extends Event2<{ readonly promptIds: readonly string[] }> {
+export interface PromptExternalSteerStartedPayload {
+  readonly promptIds: readonly string[];
+  readonly attemptId?: string;
+  readonly turnId?: number;
+}
+
+export class PromptExternalSteerStarted extends Event2<PromptExternalSteerStartedPayload> {
   declare readonly promptIds: readonly string[];
+  declare readonly attemptId: string | undefined;
+  declare readonly turnId: number | undefined;
   static override readonly type = 'prompt.external_steer_started';
   static override readonly durable = true;
-  static override readonly schema = PromptSteerAccepted.schema;
+  static override readonly schema = z.object({
+    promptIds: z.array(z.string().min(1)).min(1),
+    attemptId: z.string().min(1).optional(),
+    turnId: z.number().int().nonnegative().optional(),
+  });
 }
 
 export const promptResolutionKey = defineState('promptResolution', (): Map<string, true> => new Map())
@@ -2369,6 +2381,7 @@ export class AgentPromptService implements IAgentPromptService {
     item.message = item.execution?.profile !== undefined || item.execution?.execution !== undefined ? nextMessage
       : this.instantiation.invokeFunction(accessor => prepareAgentReferences(nextMessage, item.userMessageId, accessor));
     item.revision += 1;
+    this.latestExternalSteerAttemptByPrompt.delete(item.id);
     const execution = this.syncGoalCreationObjective(item, content);
     void this.dispatcher.dispatch(
       new PromptReplaced({
@@ -2543,6 +2556,22 @@ export class AgentPromptService implements IAgentPromptService {
   private readonly steerAcceptances = new Map<string, Promise<void>>();
   private readonly externalSteerBatches = new Map<number | undefined, { readonly ids: Set<string>; readonly done: Promise<void> }>();
   private externalSteerTail = Promise.resolve();
+  private readonly pendingExternalSteerAttempts = new Map<string, {
+    readonly attemptId: string;
+    readonly activePromptId: string;
+    readonly activeTurn: Turn;
+    readonly members: readonly { readonly promptId: string; readonly revision: number }[];
+    foregroundSettled: boolean;
+    earlyDecision?: 'delivered' | 'not_delivered';
+    settled: boolean;
+  }>();
+  private readonly latestExternalSteerAttemptByPrompt = new Map<string, string>();
+  private readonly recentTurnOutcomes = new Map<number, {
+    readonly activePromptId: string;
+    readonly state: 'completed' | 'failed' | 'cancelled';
+    readonly result: TurnResult;
+  }>();
+  private externalSteerSettlementTail = Promise.resolve();
 
   async acceptSteer(
     promptIds: readonly string[],
@@ -2571,21 +2600,26 @@ export class AgentPromptService implements IAgentPromptService {
           this.interruptedCohortPromptIds.delete(item.id);
           this.attachRecordWorkAdmission(item, 'restored-prompt');
         }
+        const effectiveTargetTurnId = options?.expectedTurnId ?? targetTurnId;
         const turnId = this.active?.turn.id;
-        let batch = this.externalSteerBatches.get(turnId);
+        const targetMatches = effectiveTargetTurnId === undefined || turnId === effectiveTargetTurnId;
+        const batchKey = targetMatches ? turnId : undefined;
+        let batch = this.externalSteerBatches.get(batchKey);
         if (batch === undefined) {
           const ids = new Set<string>();
           const done = this.externalSteerTail.then(async () => {
             const execution = this.instantiation.invokeFunction(accessor => accessor.get(IAgentExecutionService));
             let ready = false;
             try {
-              ready = turnId !== undefined && this.active?.turn.id === turnId &&
+              ready = targetMatches && turnId !== undefined && this.active?.turn.id === turnId &&
                 (await execution.waitForSteerBoundary?.(turnId) ?? true);
             } finally {
-              this.externalSteerBatches.delete(turnId);
+              this.externalSteerBatches.delete(batchKey);
             }
             const pending = [...ids].filter(id => this.pending.some(item => item.id === id));
-            if (pending.length > 0 && this.closing === undefined) await this.steerExternal(pending, true, ready && this.active?.turn.id === turnId);
+            if (pending.length > 0 && this.closing === undefined) {
+              await this.steerExternal(pending, true, ready && this.active?.turn.id === turnId, effectiveTargetTurnId);
+            }
           }).finally(() => {
             for (const id of ids) {
               this.steerAcceptances.delete(id);
@@ -2594,7 +2628,7 @@ export class AgentPromptService implements IAgentPromptService {
             if (this.active === undefined) this.scheduleNext();
           });
           batch = { ids, done };
-          this.externalSteerBatches.set(turnId, batch);
+          this.externalSteerBatches.set(batchKey, batch);
           this.externalSteerTail = done.catch(() => {});
         }
         for (const item of fresh) {
@@ -3037,7 +3071,12 @@ export class AgentPromptService implements IAgentPromptService {
     }
   }
 
-  private async steerExternal(promptIds: readonly string[], retainUnknown = false, deliverInTurn = true): Promise<readonly PromptHandle[]> {
+  private async steerExternal(
+    promptIds: readonly string[],
+    retainUnknown = false,
+    deliverInTurn = true,
+    targetTurnId?: number,
+  ): Promise<readonly PromptHandle[]> {
     if (promptIds.length === 0) throw new Error2(ErrorCodes.REQUEST_INVALID, 'prompt_ids must not be empty');
     const ids = new Set(promptIds);
     if (ids.size !== promptIds.length || this.pending.filter((item) => ids.has(item.id)).length !== ids.size) {
@@ -3048,8 +3087,10 @@ export class AgentPromptService implements IAgentPromptService {
       throw new Error2(ErrorCodes.REQUEST_INVALID, 'Prompts with a model-switch dependency or different execution binding must run as their own turn');
     }
     const active = this.active;
+    const effectiveDeliverInTurn = deliverInTurn && active !== undefined && (targetTurnId === undefined || active.turn.id === targetTurnId);
     let deliveryAttempted = false;
     let outcome: boolean | 'unknown' = false;
+    let registeredAttemptId: string | undefined;
     this.activateRestoredQueue();
     for (const item of selected) {
       this.interruptedCohortPromptIds.delete(item.id);
@@ -3063,22 +3104,71 @@ export class AgentPromptService implements IAgentPromptService {
       const message = mergeSteerMessages(selected);
       const execution = this.instantiation.invokeFunction((accessor) => accessor.get(IAgentExecutionService));
       const textOnly = message.content.every((part) => part.type === 'text');
-      if (deliverInTurn && active !== undefined && textOnly && execution.steer !== undefined) {
+      const canAttemptInTurn = effectiveDeliverInTurn && active !== undefined && (targetTurnId === undefined || active.turn.id === targetTurnId) && textOnly && execution.steer !== undefined;
+      if (canAttemptInTurn) {
+        const attemptId = randomUUID();
+        registeredAttemptId = attemptId;
+        const attemptState: {
+          readonly attemptId: string;
+          readonly activePromptId: string;
+          readonly activeTurn: Turn;
+          readonly members: readonly { readonly promptId: string; readonly revision: number }[];
+          foregroundSettled: boolean;
+          earlyDecision?: 'delivered' | 'not_delivered';
+          settled: boolean;
+        } = {
+          attemptId,
+          activePromptId: active.id,
+          activeTurn: active.turn,
+          members: selected.map(item => ({ promptId: item.id, revision: item.revision })),
+          foregroundSettled: false,
+          settled: false,
+        };
+        this.pendingExternalSteerAttempts.set(attemptId, attemptState);
+        for (const item of selected) this.latestExternalSteerAttemptByPrompt.set(item.id, attemptId);
+        let preSubmissionFailed = false;
+        const externalAttempt: ExternalSteerAttempt = {
+          attemptId,
+          turnId: active.turn.id,
+          markPreSubmissionFailure: () => { preSubmissionFailed = true; },
+          onReceipt: (decision) => {
+            const current = this.pendingExternalSteerAttempts.get(attemptId);
+            if (current === undefined || current.settled) return;
+            if (!current.foregroundSettled) {
+              current.earlyDecision = decision;
+              return;
+            }
+            this.enqueueExternalSteerSettlement(attemptId, decision);
+          },
+        };
         if (retainUnknown) {
           if (this.executionControl.isHeld()) await this.executionControl.retainAgent(this.scopeContext.agentId);
-          await this.dispatcher.dispatchDurably(new PromptExternalSteerStarted({ promptIds: selected.map(item => item.id) }));
+          await this.dispatcher.dispatchDurably(new PromptExternalSteerStarted({
+            promptIds: selected.map(item => item.id),
+            attemptId,
+            turnId: active.turn.id,
+          }));
         }
         if (this.closing === undefined && this.active === active && selected.every(item => this.pending.includes(item))) {
           deliveryAttempted = true;
-          try { outcome = await execution.steer(message); }
+          try { outcome = await execution.steer!(message, undefined, externalAttempt); }
           catch (error) {
-            if (!retainUnknown) throw error;
-            outcome = 'unknown';
+            if (preSubmissionFailed) {
+              deliveryAttempted = false;
+              if (!retainUnknown) throw error;
+              outcome = false;
+            } else {
+              if (!retainUnknown) throw error;
+              outcome = 'unknown';
+            }
           }
         }
       }
       const remaining = selected.filter(item => this.pending.includes(item));
-      if (remaining.length === 0) return selected.map(item => item.handle);
+      if (remaining.length === 0) {
+        if (registeredAttemptId !== undefined) this.retireExternalSteerAttempt(registeredAttemptId);
+        return selected.map(item => item.handle);
+      }
       if (outcome === 'unknown') {
         for (const item of remaining) {
           this.immediatePromptIds.delete(item.id);
@@ -3091,32 +3181,23 @@ export class AgentPromptService implements IAgentPromptService {
             method: 'undelivered', status: 'undelivered',
           }));
         }
-      } else if (outcome === true && active !== undefined) {
-        for (const item of remaining) {
-          const materialized = item.message.origin?.kind === 'agent_message'
-            ? hasMailboxMessageInContext(this.context.get(), item.message) : item.alreadyMaterialized;
-          if (!materialized) {
-            const { message, captions } = this.extractCompressionCaptions(item.message);
-            this.appendPrompt(message, captions);
+        if (retainUnknown) await this.wire.flush();
+        if (registeredAttemptId !== undefined) {
+          const attemptState = this.pendingExternalSteerAttempts.get(registeredAttemptId);
+          if (attemptState !== undefined && !attemptState.settled) {
+            attemptState.foregroundSettled = true;
+            if (attemptState.earlyDecision !== undefined) {
+              const decision = attemptState.earlyDecision;
+              attemptState.earlyDecision = undefined;
+              this.enqueueExternalSteerSettlement(registeredAttemptId, decision);
+            }
           }
-          this.pending.splice(this.pending.indexOf(item), 1);
-          this.recoveryPendingIds.delete(item.id);
-          this.queuedExternalSteerIds.delete(item.id);
-          item.state = 'steered';
-          item.launchedDeferred.resolve(active.turn);
-          this.steeredTurnIds.set(item.id, active.turn.id);
         }
-        this.steered.set(active.id, [...(this.steered.get(active.id) ?? []), ...remaining]);
-        for (const item of remaining) this.originalPromptMessages.delete(item.id);
-        await this.dispatcher.dispatch(new PromptSteered({
-          activePromptId: active.id, promptIds: remaining.map((item) => item.id),
-          content: remaining.flatMap((item) => stripBundledSkillBlocks(item.message)), steeredAt: new Date().toISOString(),
-        }));
-        for (const item of remaining) await this.dispatcher.dispatch(new ExecutorHintDelivery({
-          turnId: active.turn.id, executorId: this.profile.data().executorId, promptId: item.id, origin: item.message.origin?.kind ?? 'user',
-          method: 'native_steer', status: 'delivered',
-        }));
-        this.syncRecoveryHold();
+        return selected.map((item) => item.handle);
+      }
+      if (registeredAttemptId !== undefined) this.retireExternalSteerAttempt(registeredAttemptId);
+      if (outcome === true && active !== undefined) {
+        await this.commitExternalSteerDelivered(remaining, active.id, active.turn);
       } else {
         this.promoteSendNow(remaining, this.queuedExternalSteerIds);
         for (const item of remaining) {
@@ -3132,6 +3213,7 @@ export class AgentPromptService implements IAgentPromptService {
       if (retainUnknown) await this.wire.flush();
       return selected.map((item) => item.handle);
     } catch (error) {
+      if (registeredAttemptId !== undefined) this.retireExternalSteerAttempt(registeredAttemptId);
       if (deliveryAttempted && selected.some(item => this.pending.includes(item))) {
         for (const item of selected) {
           if (!this.pending.includes(item)) continue;
@@ -3144,6 +3226,138 @@ export class AgentPromptService implements IAgentPromptService {
     } finally {
       for (const item of selected) this.steeringPromptIds.delete(item.id);
       if (this.active === undefined) this.scheduleNext();
+    }
+  }
+
+  private retireExternalSteerAttempt(attemptId: string): void {
+    const attempt = this.pendingExternalSteerAttempts.get(attemptId);
+    if (attempt !== undefined) attempt.settled = true;
+    this.pendingExternalSteerAttempts.delete(attemptId);
+    for (const [promptId, owner] of this.latestExternalSteerAttemptByPrompt) {
+      if (owner === attemptId) this.latestExternalSteerAttemptByPrompt.delete(promptId);
+    }
+  }
+
+  private enqueueExternalSteerSettlement(attemptId: string, decision: 'delivered' | 'not_delivered'): void {
+    this.externalSteerSettlementTail = this.externalSteerSettlementTail
+      .then(() => this.settleExternalSteerAttempt(attemptId, decision))
+      .catch(onUnexpectedError);
+  }
+
+  private async settleExternalSteerAttempt(attemptId: string, decision: 'delivered' | 'not_delivered'): Promise<void> {
+    const attempt = this.pendingExternalSteerAttempts.get(attemptId);
+    if (attempt === undefined || attempt.settled || this.closing !== undefined) return;
+    attempt.settled = true;
+    this.pendingExternalSteerAttempts.delete(attemptId);
+    const surviving: Record[] = [];
+    for (const member of attempt.members) {
+      const owner = this.latestExternalSteerAttemptByPrompt.get(member.promptId);
+      if (owner === attemptId) this.latestExternalSteerAttemptByPrompt.delete(member.promptId);
+      if (owner !== attemptId) continue;
+      const item = this.pending.find(candidate => candidate.id === member.promptId);
+      if (item === undefined || item.revision !== member.revision || item.deliveryReason !== 'external_retry') continue;
+      surviving.push(item);
+    }
+    if (surviving.length === 0) return;
+    if (decision === 'delivered') {
+      await this.commitExternalSteerDelivered(surviving, attempt.activePromptId, attempt.activeTurn);
+      await this.wire.flush();
+      return;
+    }
+    this.promoteSendNow(surviving, this.queuedExternalSteerIds);
+    for (const item of surviving) {
+      this.recoveryPendingIds.delete(item.id);
+      this.immediatePromptIds.add(item.id);
+      this.queuedExternalSteerIds.add(item.id);
+      this.setPromptDeliveryReason(item, this.active === undefined ? 'no_active_turn' : 'executor_deferred');
+      this.attachRecordWorkAdmission(item, 'restored-prompt');
+      await this.dispatcher.dispatch(new ExecutorHintDelivery({
+        executorId: this.profile.data().executorId,
+        promptId: item.id,
+        origin: item.message.origin?.kind ?? 'user',
+        method: 'next_turn_preamble',
+        status: 'queued',
+      }));
+    }
+    await this.wire.flush();
+    this.scheduleNext();
+  }
+
+  private async commitExternalSteerDelivered(
+    items: readonly Record[],
+    activePromptId: string,
+    activeTurn: Turn,
+  ): Promise<void> {
+    const turnStillActive = this.active?.id === activePromptId && this.active.turn.id === activeTurn.id;
+    const recorded = turnStillActive
+      ? undefined
+      : (this.recentTurnOutcomes.get(activeTurn.id) ?? {
+          activePromptId,
+          state: 'completed' as const,
+          result: { type: 'completed' as const, steps: 1, truncated: false },
+        });
+    for (const item of items) {
+      const materialized = item.message.origin?.kind === 'agent_message'
+        ? hasMailboxMessageInContext(this.context.get(), item.message)
+        : item.alreadyMaterialized || this.context.get().some(existing => existing.id === item.userMessageId);
+      if (!materialized) {
+        const { message, captions } = this.extractCompressionCaptions(item.message);
+        this.appendPrompt(message, captions);
+      }
+      const pendingIndex = this.pending.indexOf(item);
+      if (pendingIndex >= 0) this.pending.splice(pendingIndex, 1);
+      this.recoveryPendingIds.delete(item.id);
+      this.queuedExternalSteerIds.delete(item.id);
+      this.immediatePromptIds.delete(item.id);
+      this.interruptedCohortPromptIds.delete(item.id);
+      item.deliveryReason = undefined;
+      this.originalPromptMessages.delete(item.id);
+      if (turnStillActive) {
+        item.state = 'steered';
+        item.launchedDeferred.resolve(activeTurn);
+        this.steeredTurnIds.set(item.id, activeTurn.id);
+        if (this.active?.workAdmission !== undefined) this.attachRecordWorkAdmission(item, 'resumed-steer', true);
+      } else {
+        item.launchedDeferred.resolve(activeTurn);
+        item.state = recorded!.state;
+        item.completionDeferred.resolve({ promptId: item.id, result: recorded!.result, state: recorded!.state });
+        this.steeredTurnIds.delete(item.id);
+        this.releaseRecordWorkAdmission(item);
+      }
+    }
+    if (turnStillActive) {
+      this.steered.set(activePromptId, [...(this.steered.get(activePromptId) ?? []), ...items]);
+    }
+    await this.dispatcher.dispatch(new PromptSteered({
+      activePromptId,
+      promptIds: items.map((item) => item.id),
+      content: items.flatMap((item) => stripBundledSkillBlocks(item.message)),
+      steeredAt: new Date().toISOString(),
+    }));
+    for (const item of items) {
+      await this.dispatcher.dispatch(new ExecutorHintDelivery({
+        turnId: activeTurn.id,
+        executorId: this.profile.data().executorId,
+        promptId: item.id,
+        origin: item.message.origin?.kind ?? 'user',
+        method: 'native_steer',
+        status: 'delivered',
+      }));
+    }
+    this.syncRecoveryHold();
+  }
+
+  private recordRecentTurnOutcome(
+    turnId: number,
+    activePromptId: string,
+    state: 'completed' | 'failed' | 'cancelled',
+    result: TurnResult,
+  ): void {
+    this.recentTurnOutcomes.delete(turnId);
+    this.recentTurnOutcomes.set(turnId, { activePromptId, state, result });
+    if (this.recentTurnOutcomes.size > 32) {
+      const oldest = this.recentTurnOutcomes.keys().next().value;
+      if (oldest !== undefined) this.recentTurnOutcomes.delete(oldest);
     }
   }
 
@@ -3268,6 +3482,7 @@ export class AgentPromptService implements IAgentPromptService {
     this.pendingLaunchSteerIds.delete(item.id);
     this.recoveryPendingIds.delete(item.id);
     this.interruptedCohortPromptIds.delete(item.id);
+    this.latestExternalSteerAttemptByPrompt.delete(item.id);
     if (this.queuedExternalSteerIds.delete(item.id)) void this.dispatcher.dispatch(new ExecutorHintDelivery({
       executorId: this.profile.data().executorId, promptId: item.id, origin: item.message.origin?.kind ?? 'user', method: 'undelivered', status: 'undelivered',
     })).catch(onUnexpectedError);
@@ -3307,6 +3522,7 @@ export class AgentPromptService implements IAgentPromptService {
     this.pendingLaunchSteerIds.delete(item.id);
     this.recoveryPendingIds.delete(item.id);
     this.interruptedCohortPromptIds.delete(item.id);
+    this.latestExternalSteerAttemptByPrompt.delete(item.id);
     item.launchedDeferred.resolve(undefined);
     item.completionDeferred.resolve({ promptId: item.id, result: undefined, state: 'cancelled' });
   }
@@ -3354,6 +3570,10 @@ export class AgentPromptService implements IAgentPromptService {
       } else this.abort(active.id, reason);
       await active.turn.result;
     }
+    for (const attemptId of this.pendingExternalSteerAttempts.keys()) {
+      this.retireExternalSteerAttempt(attemptId);
+    }
+    await this.externalSteerSettlementTail;
     await this.recoveryFlight;
     await Promise.allSettled(this.pendingAbortCommits);
   }
@@ -3877,8 +4097,10 @@ export class AgentPromptService implements IAgentPromptService {
 
   private settle(item: Record, result: TurnResult): void {
     if (this.active?.id !== item.id) return;
+    const endedTurnId = this.active.turn.id;
     this.active = undefined;
     const state = result.type === 'cancelled' ? 'cancelled' : result.type === 'failed' ? 'failed' : 'completed';
+    this.recordRecentTurnOutcome(endedTurnId, item.id, state, result);
     item.state = state; item.completionDeferred.resolve({ promptId: item.id, result, state });
     for (const child of this.steered.get(item.id) ?? []) {
       child.state = state;

@@ -4,6 +4,7 @@ import { createControlledPromise } from '@antfu/utils';
 import {
   AcpProcessClient,
   AcpClientError,
+  AcpProtocolError,
   antigravitySecurityWarning,
   antigravitySessionMode,
   antigravitySubagentLaunches,
@@ -31,6 +32,7 @@ import {
   type AcpProcessClient as AcpProcessClientType,
   type AcpSessionConfigOption,
   type AcpSessionConfigSelection,
+  type AcpSteerObserver,
   type AcpTurnHandle,
   type AcpTurnResult,
   type ExecutorSessionRefEnvelope,
@@ -127,7 +129,10 @@ interface AcpClientLike {
   startTurn(
     request: Parameters<AcpProcessClientType['startTurn']>[0],
   ): Promise<AcpTurnHandle<NormalizedExecutorEvent>>;
-  steer?(prompt: Parameters<AcpProcessClientType['steer']>[0]): Promise<boolean | 'unknown'>;
+  steer?(
+    prompt: Parameters<AcpProcessClientType['steer']>[0],
+    observer?: AcpSteerObserver,
+  ): Promise<boolean | 'unknown'>;
   supportsPromptSteering?(): boolean;
   advertisedCommands?(): readonly string[];
   logout?(signal?: AbortSignal): Promise<boolean>;
@@ -552,9 +557,9 @@ export class AcpAgentExecutorSession implements AgentExecutorSession {
             await this.#configure(actual, controller.signal, losses);
           const permissionId = this.context.descriptor.permissionModeMapping?.configId ??
             (this.context.descriptor.permission?.via === 'config_option' ? this.context.descriptor.permission.configId : undefined);
-          const controlIds = [this.context.descriptor.modelConfigId, this.context.descriptor.thoughtConfigId, permissionId];
+          const controlIds = new Set([this.context.descriptor.modelConfigId, this.context.descriptor.thoughtConfigId, permissionId]);
           for (const option of configured.configOptions) {
-            if (!['model', 'thought_level', 'native_agent', 'mode'].includes(option.category ?? '') && !controlIds.includes(option.id)) continue;
+            if (!['model', 'thought_level', 'native_agent', 'mode'].includes(option.category ?? '') && !controlIds.has(option.id)) continue;
             assertConfigured(restored.configOptions, { configId: option.id, value: option.currentValue }, 'resumed session control');
           }
           if (configured.currentModeId !== undefined && restored.currentModeId !== configured.currentModeId) {
@@ -734,16 +739,27 @@ export class AcpAgentExecutorSession implements AgentExecutorSession {
     return await active.recorder.toolsSettled(boundary) && this.#active === active;
   }
 
-  async steer(message: ContextMessage): Promise<boolean | 'unknown'> {
+  async steer(
+    message: ContextMessage,
+    _trailingMessages?: readonly ContextMessage[],
+    attempt?: import('#/app/agentExecutor/agentExecutor').ExternalSteerAttempt,
+  ): Promise<boolean | 'unknown'> {
     const active = this.#active;
     if (active === undefined || this.#client.steer === undefined || !await this.waitForSteerBoundary(active.turn.id)) return false;
     const attachmentParts = extractExternalAttachmentParts(message.content);
-    const { blocks: resolvedAttachments, promotedParts } = await resolveAcpAttachmentsDetailed(attachmentParts, {
-      embeddedContext: this.#lastOpened?.capabilities.promptCapabilities?.embeddedContext === true,
-      isLocalRuntime: this.#isLocalRuntime(),
-      enforceAntigravityLimits: executorSourceId(this.context.descriptor) === 'antigravity-acp',
-      mediaStore: this.#mediaStore(),
-    });
+    let resolvedAttachments: Awaited<ReturnType<typeof resolveAcpAttachmentsDetailed>>['blocks'];
+    let promotedParts: Awaited<ReturnType<typeof resolveAcpAttachmentsDetailed>>['promotedParts'];
+    try {
+      ({ blocks: resolvedAttachments, promotedParts } = await resolveAcpAttachmentsDetailed(attachmentParts, {
+        embeddedContext: this.#lastOpened?.capabilities.promptCapabilities?.embeddedContext === true,
+        isLocalRuntime: this.#isLocalRuntime(),
+        enforceAntigravityLimits: executorSourceId(this.context.descriptor) === 'antigravity-acp',
+        mediaStore: this.#mediaStore(),
+      }));
+    } catch (error) {
+      attempt?.markPreSubmissionFailure?.();
+      throw error;
+    }
     const fallbackText = message.content
       .filter((part): part is Extract<(typeof message.content)[number], { type: 'text' }> => part.type === 'text')
       .map((part) => part.text)
@@ -753,13 +769,28 @@ export class AcpAgentExecutorSession implements AgentExecutorSession {
       ...(text.length > 0 || resolvedAttachments.length === 0 ? [{ type: 'text' as const, text }] : []),
       ...resolvedAttachments,
     ];
-    const discardEcho = active.recorder.expectUserEcho(text);
+    const discardEcho = attempt === undefined
+      ? active.recorder.expectUserEcho(text)
+      : active.recorder.expectUserEcho(text, attempt.attemptId);
     let outcome: boolean | 'unknown' = false;
     try {
-      outcome = await this.#client.steer(steerBlocks);
+      outcome = await this.#client.steer(
+        steerBlocks,
+        attempt === undefined
+          ? undefined
+          : {
+              onReceipt: (decision) => {
+                if (decision === 'not_delivered') discardEcho();
+                attempt.onReceipt(decision);
+              },
+            },
+      );
       return outcome;
+    } catch (error) {
+      if (error instanceof AcpProtocolError) attempt?.markPreSubmissionFailure?.();
+      throw error;
     } finally {
-      if (outcome !== true) discardEcho();
+      if (outcome === false) discardEcho();
     }
   }
 
@@ -2121,7 +2152,7 @@ function legacyAgyRecoveryProof(
     terminalError,
     disclosedCwd,
     additionalDirectories: additionalDirectories?.length ? [...additionalDirectories] : undefined,
-    tools: tools.sort((a, b) => a.stepIndex - b.stepIndex),
+    tools: tools.toSorted((a, b) => a.stepIndex - b.stepIndex),
   };
 }
 

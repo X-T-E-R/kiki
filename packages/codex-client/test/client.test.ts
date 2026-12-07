@@ -1252,4 +1252,47 @@ describe('Codex thread history pagination and rate limit tracking', () => {
 
     await client.shutdown();
   });
+
+  it('reports onDeliveryAttempt only when written and delivers correlated late onSettled after request timeout', async () => {
+    const fixture = scriptedProcess();
+    const client = turnClient(fixture, { requestTimeoutMs: 25 });
+    await client.connect();
+
+    const preAborted = new AbortController();
+    preAborted.abort(new Error('already aborted'));
+    const preAttempt = vi.fn();
+    const preSettled = vi.fn();
+    await expect(client.request('turn/steer', { threadId: 'thread-1' }, preAborted.signal, {
+      onDeliveryAttempt: preAttempt,
+      onSettled: preSettled,
+    })).rejects.toThrow();
+    expect(preAttempt).not.toHaveBeenCalled();
+    expect(preSettled).not.toHaveBeenCalled();
+
+    const onDeliveryAttempt = vi.fn();
+    const settledOutcomes: Array<{ ok: true; value: unknown } | { ok: false; error: unknown }> = [];
+    const timedOut = client.request('turn/steer', { threadId: 'thread-1', expectedTurnId: 'turn-1' }, undefined, {
+      onDeliveryAttempt,
+      onSettled: (outcome) => { settledOutcomes.push(outcome); },
+    }).catch((error: unknown) => error);
+    const frame = await waitForFrame(fixture, 'turn/steer');
+    expect(onDeliveryAttempt).toHaveBeenCalledOnce();
+    await expect(timedOut).resolves.toMatchObject({ code: 'timeout' });
+    expect(settledOutcomes).toEqual([]);
+
+    respondToFrame(fixture, frame, { turnId: 'turn-1' });
+    await vi.waitFor(() => expect(settledOutcomes).toEqual([{ ok: true, value: { turnId: 'turn-1' } }]));
+
+    const lateErrorOutcomes: Array<{ ok: true; value: unknown } | { ok: false; error: unknown }> = [];
+    const timedOutErr = client.request('turn/steer', { threadId: 'thread-1', expectedTurnId: 'turn-2' }, undefined, {
+      onSettled: (outcome) => { lateErrorOutcomes.push(outcome); },
+    }).catch((error: unknown) => error);
+    const errFrame = await waitForFrame(fixture, 'turn/steer', 2);
+    await expect(timedOutErr).resolves.toMatchObject({ code: 'timeout' });
+    fixture.stdout.write(`${JSON.stringify({ id: errFrame.id, error: { code: -32602, message: 'invalid expectedTurnId' } })}\n`);
+    await vi.waitFor(() => expect(lateErrorOutcomes).toHaveLength(1));
+    expect(lateErrorOutcomes[0]).toMatchObject({ ok: false, error: { code: 'remote', remoteCode: -32602 } });
+
+    await client.shutdown();
+  });
 });

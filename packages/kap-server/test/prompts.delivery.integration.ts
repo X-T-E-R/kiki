@@ -2442,4 +2442,109 @@ describe('server-v2 /api prompts', () => {
       await new Promise<void>(resolve => provider.close(() => resolve()));
     }
   }, 60_000);
+
+  it.each(['delivered', 'not_delivered'] as const)('auto-reconciles a held durable external steer once the correlated late %s receipt arrives', async (lateDecision) => {
+    const baseCore = fixture.server!.core;
+    const profileName = `durable-ext-late-${lateDecision}`;
+    baseCore.accessor.get(IAgentProfileRegistry).register({
+      sourceId: `durable-ext-late-${lateDecision}`,
+      priority: 50,
+      contribution: {
+        profiles: [normalizeAgentProfile({
+          name: profileName,
+          definitionId: `fixture:${profileName}`,
+          executor: 'grok-acp',
+          modelAlias: 'grok-raw',
+          systemPrompt: () => 'DURABLE_EXT_LATE',
+        })],
+      },
+    });
+    const registry = baseCore.accessor.get(IAgentExecutorRegistry);
+    const originalResolve = registry.resolveExecutable.bind(registry);
+    const held = holdExternalSession();
+    let capturedAttempt: import('@kiki/agent-core-v2').ExternalSteerAttempt | undefined;
+    const steer = vi.fn(async (
+      _message: unknown,
+      _trailing?: unknown,
+      attempt?: import('@kiki/agent-core-v2').ExternalSteerAttempt,
+    ): Promise<boolean | 'unknown'> => {
+      capturedAttempt = attempt;
+      return 'unknown';
+    });
+    const executor = vi.spyOn(registry, 'resolveExecutable').mockImplementation(async (executorId, options): Promise<ResolvedAgentExecutor> => executorId === 'grok-acp' ? {
+      descriptor: { ...registry.get(executorId)!, command: process.execPath, revision: 'fixture' },
+      options: registry.resolve(executorId, options ?? {}).options,
+      provider: {
+        id: 'durable-ext-late-fixture',
+        protocol: 'acp-v1',
+        validateOptions: value => value as Record<string, string | number | boolean>,
+        validateBinding: binding => ({ ok: true, binding }),
+        create: () => ({ ...held.session, steer }) as unknown as AgentExecutorSession,
+      },
+    } : originalResolve(executorId, options));
+    try {
+      const id = await createSession(fixture.home!);
+      const root = `/api/sessions/${id}/prompts`;
+      const initial = await call('POST', root, {
+        prompt_id: `ext-active-${lateDecision}`,
+        profile: profileName,
+        content: [{ type: 'text', text: 'Keep external turn active.' }],
+      });
+      expect(initial.body.code, initial.body.msg).toBe(0);
+      const main = getLiveSessionById(baseCore.accessor, id)!.accessor.get(IAgentLifecycleService).get('main')!;
+      const prompt = main.accessor.get(IAgentPromptService);
+      await vi.waitFor(() => expect(prompt.list().active?.id).toBe(`ext-active-${lateDecision}`));
+
+      const steerPromptId = `durable-late-${lateDecision}`;
+      const submitted = await call('POST', root, {
+        admission: 'durable',
+        prompt_id: steerPromptId,
+        delivery_mode: 'steer',
+        content: [{ type: 'text', text: 'Late external steer.' }],
+      });
+      expect(submitted.body.code, submitted.body.msg).toBe(0);
+
+      await vi.waitFor(async () => {
+        const current = await call('GET', `${root}/${steerPromptId}?admission=durable`);
+        expect(current.body).toMatchObject({ code: 0, data: { admission: 'held' } });
+      }, { timeout: 5_000 });
+      expect(capturedAttempt).toBeDefined();
+      expect(steer).toHaveBeenCalledTimes(1);
+
+      capturedAttempt!.onReceipt(lateDecision);
+
+      if (lateDecision === 'delivered') {
+        await vi.waitFor(async () => {
+          const current = await call('GET', `${root}/${steerPromptId}?admission=durable`);
+          expect(current.body).toMatchObject({
+            code: 0,
+            data: { admission: 'admitted', delivery_state: 'steered' },
+          });
+        }, { timeout: 5_000 });
+        expect(prompt.list().pending).toEqual([]);
+        const replay = await call('POST', root, {
+          prompt_id: steerPromptId,
+          delivery_mode: 'steer',
+          content: [{ type: 'text', text: 'Late external steer.' }],
+        });
+        expect(replay.body).toMatchObject({ code: 0, data: { prompt_id: steerPromptId, delivery_state: 'steered' } });
+        expect(steer).toHaveBeenCalledTimes(1);
+      } else {
+        await vi.waitFor(async () => {
+          const current = await call('GET', `${root}/${steerPromptId}?admission=durable`);
+          expect(current.body).toMatchObject({
+            code: 0,
+            data: { admission: 'admitted', delivery_state: 'queued', delivery_reason: 'executor_deferred' },
+          });
+        }, { timeout: 5_000 });
+        expect(prompt.list().pending).toEqual([
+          expect.objectContaining({ id: steerPromptId, deliveryReason: 'executor_deferred' }),
+        ]);
+        expect(prompt.abort(steerPromptId)).toBe(true);
+      }
+    } finally {
+      held.finish();
+      executor.mockRestore();
+    }
+  }, 30_000);
 });

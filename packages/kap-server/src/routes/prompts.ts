@@ -12,6 +12,7 @@ import { sendMappedError as dispatchMappedError, type MappedErrorSpec } from './
 
 import {
   DEFAULT_AGENT_PROFILE_NAME,
+  DisposableStore,
   IAtomicDocumentStore,
   IBootstrapService,
   IFileSystemStorageService,
@@ -42,6 +43,8 @@ import {
   isUserActivatableSkillType,
   promptMetadataTextFromContentParts,
   ProfileError,
+  PromptDeliveryReasonChanged,
+  PromptSteered,
   SubagentCompleted,
   SubagentFailed,
   SubagentStarted,
@@ -441,7 +444,66 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
       } finally { await lease.dispose(); }
     },
   });
-  app.addHook?.('preClose', () => ingress.close());
+  const reconcileSubscriptions = new DisposableStore();
+  const sessionReconcileScopes = new Map<string, DisposableStore>();
+  const attachSessionExternalReconcile = (session: ISessionScopeHandle) => {
+    const sessionId = session.accessor.get(ISessionContext).sessionId;
+    void sessionReconcileScopes.get(sessionId)?.dispose();
+    const sessionScope = new DisposableStore();
+    sessionReconcileScopes.set(sessionId, sessionScope);
+    const lifecycle = session.accessor.get(IAgentLifecycleService);
+    const agentScopes = new Map<string, DisposableStore>();
+    const attachAgent = (agent: { readonly id: string; readonly accessor: { get<T>(id: import('@kiki/agent-core-v2').ServiceIdentifier<T>): T } }) => {
+      void agentScopes.get(agent.id)?.dispose();
+      const agentScope = new DisposableStore();
+      agentScopes.set(agent.id, agentScope);
+      const bus = agent.accessor.get(IEventBus);
+      agentScope.add(bus.subscribe(PromptSteered, (event) => {
+        for (const promptId of event.promptIds) {
+          void ingress.reconcileExternalUncertainty(sessionId, agent.id, promptId, { kind: 'steered' });
+        }
+      }));
+      agentScope.add(bus.subscribe(PromptDeliveryReasonChanged, (event) => {
+        if (event.deliveryReason === 'executor_deferred' || event.deliveryReason === 'no_active_turn') {
+          void ingress.reconcileExternalUncertainty(sessionId, agent.id, event.promptId, {
+            kind: 'queued',
+            deliveryReason: event.deliveryReason,
+          });
+        }
+      }));
+    };
+    sessionScope.add({
+      dispose: () => {
+        for (const scope of agentScopes.values()) void scope.dispose();
+        agentScopes.clear();
+      },
+    });
+    sessionScope.add(lifecycle.onWillCreate((agent) => attachAgent(agent)));
+    sessionScope.add(lifecycle.onDidDispose((agentId) => {
+      void agentScopes.get(agentId)?.dispose();
+      agentScopes.delete(agentId);
+    }));
+    for (const agent of lifecycle.list()) attachAgent(agent);
+  };
+  const sessionManager = core.accessor.get(ISessionManager);
+  for (const session of sessionManager.list()) attachSessionExternalReconcile(session);
+  if (sessionManager.onDidCreateSession !== undefined) {
+    reconcileSubscriptions.add(sessionManager.onDidCreateSession(({ handle }) => {
+      attachSessionExternalReconcile(handle);
+    }));
+  }
+  if (sessionManager.onDidCloseSession !== undefined) {
+    reconcileSubscriptions.add(sessionManager.onDidCloseSession(({ sessionId }) => {
+      void sessionReconcileScopes.get(sessionId)?.dispose();
+      sessionReconcileScopes.delete(sessionId);
+    }));
+  }
+  app.addHook?.('preClose', () => {
+    void reconcileSubscriptions.dispose();
+    for (const scope of sessionReconcileScopes.values()) void scope.dispose();
+    sessionReconcileScopes.clear();
+    return ingress.close();
+  });
   app.addHook?.('onListen', async () => { ingress.start(); });
   let modelSwitchReader: PersistedModelSwitchReader | undefined;
   const switchParams = z.object({ session_id: z.string().min(1), agent_id: z.string().min(1) });
@@ -1025,10 +1087,14 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
           const queue = resolved.prompt.list();
           const pending = queue.pending.find(item => item.id === result.prompt_id);
           if (pending === undefined) {
+            if (resolved.prompt.lookup(result.prompt_id)?.steered === true) {
+              return { ...result, delivery_state: 'steered' as const };
+            }
             return { ...result, delivery_reason: 'prompt_no_longer_pending' as const };
           }
           if (replayedSubmission && (resolved.profile.data().executorId ?? 'native') !== 'native') {
             if (ingressExecution !== undefined && pending.deliveryReason === 'external_retry') {
+              ingressExecution.onExternalUncertainty?.(result);
               throw new Error2(ErrorCodes.REQUEST_INVALID, 'The external delivery result is unknown. Check the executor result before explicitly retrying the quarantined prompt.');
             }
             return { ...result, delivery_state: 'queued' as const, delivery_reason: pending.deliveryReason };
@@ -1049,6 +1115,7 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
               delivery_reason: error.code === ErrorCodes.REQUEST_INVALID ? 'steer_rejected' as const : 'prompt_no_longer_pending' as const };
           }
           if (ingressExecution !== undefined && handle?.deliveryReason === 'external_retry') {
+            ingressExecution.onExternalUncertainty?.(result);
             throw new Error2(ErrorCodes.REQUEST_INVALID, 'The external delivery result is unknown. Check the executor result before explicitly retrying the quarantined prompt.');
           }
           return { ...result,

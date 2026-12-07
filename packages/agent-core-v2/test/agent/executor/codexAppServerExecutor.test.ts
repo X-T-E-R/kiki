@@ -360,7 +360,12 @@ function createHarness(options: HarnessOptions = {}) {
     status: () => resolveTurnCompletion === undefined
       ? { state: 'ready' as const, agentVersion: options.agentVersion }
       : { state: 'turning' as const, threadId: 'thread-new', turnId: 'turn-1', agentVersion: options.agentVersion },
-    request: vi.fn(async (_method: string, _params: unknown) => options.steerResponse ?? { turnId: 'turn-1' }),
+    request: vi.fn(async (
+      _method: string,
+      _params: unknown,
+      _signal?: AbortSignal,
+      _observer?: import('@kiki/codex-client').CodexRequestObserver,
+    ) => options.steerResponse ?? { turnId: 'turn-1' }),
     connect: async () => {},
     readThreadHistory: async function* () {},
     readThreadHistoryMode: async () => 'legacy' as const,
@@ -778,23 +783,91 @@ describe('Codex app-server external executor', () => {
     }
   });
 
-  it('delivers a text steer into the active remote turn and rejects stale acknowledgments', async () => {
+  it('delivers a text steer into the active remote turn and marks mismatched turn acknowledgments unknown', async () => {
     const harness = createHarness({ deferTurnCompletion: true });
     await harness.session.run({ kind: 'prompt', prompt: 'work' }, { signal: new AbortController().signal });
     const message: ContextMessage = {
       role: 'user', content: [{ type: 'text', text: 'adjust course' }], toolCalls: [],
     };
     expect(await harness.session.steer(message)).toBe(true);
-    expect(harness.client.request).toHaveBeenCalledWith('turn/steer', {
-      threadId: 'thread-new', expectedTurnId: 'turn-1', input: [{ type: 'text', text: 'adjust course' }],
-    }, expect.any(AbortSignal));
+    expect(harness.client.request).toHaveBeenCalledWith(
+      'turn/steer',
+      { threadId: 'thread-new', expectedTurnId: 'turn-1', input: [{ type: 'text', text: 'adjust course' }] },
+      expect.any(AbortSignal),
+      expect.objectContaining({ onDeliveryAttempt: expect.any(Function), onSettled: expect.any(Function) }),
+    );
     expect(await harness.session.steer({ ...message, content: [{ type: 'image_url', imageUrl: { url: 'https://example.test/image.png' } }] })).toBe(false);
     await harness.session.shutdown();
 
     const stale = createHarness({ deferTurnCompletion: true, steerResponse: { turnId: 'earlier-turn' } });
     await stale.session.run({ kind: 'prompt', prompt: 'work' }, { signal: new AbortController().signal });
-    expect(await stale.session.steer(message)).toBe(false);
+    expect(await stale.session.steer(message)).toBe('unknown');
     await stale.session.shutdown();
+  });
+
+  it('classifies pre-write failures, definite refusals, post-write uncertainty, and correlated late receipts on turn/steer', async () => {
+    const harness = createHarness({ deferTurnCompletion: true });
+    const message: ContextMessage = { role: 'user', content: [{ type: 'text', text: 'nudge' }], toolCalls: [] };
+    try {
+      await harness.session.run({ kind: 'prompt', prompt: 'work' }, { signal: new AbortController().signal });
+
+      harness.client.request.mockImplementationOnce(async () => {
+        throw new CodexClientError('closed', 'client closed before write');
+      });
+      expect(await harness.session.steer(message)).toBe(false);
+
+      for (const remoteCode of [-32601, -32600, -32602] as const) {
+        harness.client.request.mockImplementationOnce(async (_m, _p, _s, observer) => {
+          observer?.onDeliveryAttempt?.();
+          throw new CodexRemoteError('1', remoteCode, `refused ${remoteCode}`);
+        });
+        expect(await harness.session.steer(message)).toBe(false);
+      }
+
+      for (const error of [
+        new CodexRemoteError('1', -32603, 'internal error after write'),
+        new CodexRemoteError('1', -32000, 'server error after write'),
+        new CodexClientError('timeout', 'steer timed out'),
+      ]) {
+        harness.client.request.mockImplementationOnce(async (_m, _p, _s, observer) => {
+          observer?.onDeliveryAttempt?.();
+          throw error;
+        });
+        expect(await harness.session.steer(message)).toBe('unknown');
+      }
+
+      let lateObserver: import('@kiki/codex-client').CodexRequestObserver | undefined;
+      harness.client.request.mockImplementationOnce(async (_m, _p, _s, observer) => {
+        lateObserver = observer;
+        observer?.onDeliveryAttempt?.();
+        throw new CodexClientError('timeout', 'steer timed out');
+      });
+      const deliveredReceipts: Array<'delivered' | 'not_delivered'> = [];
+      expect(await harness.session.steer(message, undefined, {
+        attemptId: 'att-delivered',
+        turnId: 2,
+        onReceipt: (decision) => { deliveredReceipts.push(decision); },
+      })).toBe('unknown');
+      lateObserver?.onSettled?.({ ok: true, value: { turnId: 'turn-1' } });
+      expect(deliveredReceipts).toEqual(['delivered']);
+
+      let lateRefusalObserver: import('@kiki/codex-client').CodexRequestObserver | undefined;
+      harness.client.request.mockImplementationOnce(async (_m, _p, _s, observer) => {
+        lateRefusalObserver = observer;
+        observer?.onDeliveryAttempt?.();
+        throw new CodexClientError('timeout', 'steer timed out');
+      });
+      const refusedReceipts: Array<'delivered' | 'not_delivered'> = [];
+      expect(await harness.session.steer(message, undefined, {
+        attemptId: 'att-refused',
+        turnId: 2,
+        onReceipt: (decision) => { refusedReceipts.push(decision); },
+      })).toBe('unknown');
+      lateRefusalObserver?.onSettled?.({ ok: false, error: new CodexRemoteError('2', -32602, 'invalid expectedTurnId') });
+      expect(refusedReceipts).toEqual(['not_delivered']);
+    } finally {
+      await harness.session.shutdown();
+    }
   });
 
   it('validates the exact model, maps the native thread and turn settings, and records output', async () => {

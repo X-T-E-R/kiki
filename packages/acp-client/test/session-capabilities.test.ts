@@ -528,13 +528,63 @@ describe('AcpProcessClient steering consumption', () => {
     }
   });
 
-  it.each(['promptRequired', 'unknown', 'reject', 'abort'] as const)('leaves %s unconsumed', async (outcome) => {
+  it.each(['promptRequired', 'reject'] as const)('leaves definite refusal %s unconsumed', async (outcome) => {
     const { client, turn } = await duringPrompt(outcome);
     try {
       await expect(client.steer([{ type: 'text', text: 'later' }])).resolves.toBe(false);
     } finally {
       await turn.cancel();
       await client.shutdown();
+    }
+  });
+
+  it.each(['unknown', 'internal_error', 'abort'] as const)('treats post-write uncertain %s steering outcome as unknown', async (outcome) => {
+    const { client, turn } = await duringPrompt(outcome);
+    try {
+      await expect(client.steer([{ type: 'text', text: 'later' }])).resolves.toBe('unknown');
+    } finally {
+      await turn.cancel();
+      await client.shutdown();
+    }
+  });
+
+  it.each([
+    ['injected', 'delivered'],
+    ['promptRequired', 'not_delivered'],
+    ['reject', 'not_delivered'],
+  ] as const)('bounds foreground steer wait and emits correlated late %s -> %s receipt', async (lateOutcome, expectedReceipt) => {
+    let resolveSteer!: (value: 'injected' | 'promptRequired' | 'reject') => void;
+    const steerGate = new Promise<'injected' | 'promptRequired' | 'reject'>((resolve) => { resolveSteer = resolve; });
+    const opened = await openWithScriptedAgent({
+      hangPrompt: true,
+      initializeMeta: steeringMeta,
+      steeringPromise: () => steerGate,
+    }, {});
+    const turn = await opened.client.startTurn({
+      prompt: 'work',
+      signal: new AbortController().signal,
+      session: { cwd: 'C:/workspace' },
+    });
+    void turn.completion.catch(() => undefined);
+    try {
+      await whenPrompting(opened.history.methods);
+      const receipts: Array<'delivered' | 'not_delivered'> = [];
+      const outcome = await opened.client.steer([{ type: 'text', text: 'slow steer' }], {
+        foregroundTimeoutMs: 25,
+        onReceipt: (decision) => { receipts.push(decision); },
+      });
+      expect(outcome).toBe('unknown');
+      expect(receipts).toEqual([]);
+      resolveSteer(lateOutcome);
+      const deadline = Date.now() + 2_000;
+      while (receipts.length === 0 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(receipts).toEqual([expectedReceipt]);
+    } finally {
+      resolveSteer('promptRequired');
+      await turn.cancel();
+      await opened.client.shutdown();
     }
   });
 });

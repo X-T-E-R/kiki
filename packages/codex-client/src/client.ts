@@ -37,6 +37,14 @@ import type {
   HostProcessServiceLike,
 } from '#/types';
 
+/** Optional write-attempt and correlated settlement observer for outbound JSON-RPC requests. */
+export interface CodexRequestObserver {
+  readonly onDeliveryAttempt?: () => void;
+  readonly onSettled?: (
+    outcome: { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly error: unknown },
+  ) => void;
+}
+
 type JsonObject = Record<string, unknown>;
 
 /** Adapts Paseo's Apache-2.0 transport limit to backpressured JSONL response isolation. */
@@ -413,9 +421,17 @@ export class CodexAppServerClient {
     method: string,
     params: unknown,
     signal?: AbortSignal,
+    observer?: CodexRequestObserver,
   ): Promise<unknown> {
     if (this.#state !== 'ready' && this.#state !== 'turning') throw closedError(this.#state);
-    return this.#requestCore(method, params, this.descriptor.requestTimeoutMs ?? DEFAULT_CODEX_REQUEST_TIMEOUT_MS, signal);
+    return this.#requestCore(
+      method,
+      params,
+      this.descriptor.requestTimeoutMs ?? DEFAULT_CODEX_REQUEST_TIMEOUT_MS,
+      signal,
+      observer?.onDeliveryAttempt,
+      observer?.onSettled,
+    );
   }
 
   shutdown(reason?: unknown): Promise<void> {
@@ -512,12 +528,19 @@ export class CodexAppServerClient {
     timeoutOverride?: number,
     signal?: AbortSignal,
     onDeliveryAttempt?: () => void,
+    onSettled?: CodexRequestObserver['onSettled'],
   ): Promise<unknown> {
     if (signal?.aborted) throw aborted(method, signal.reason);
     const id = `kiki-${++this.#requestSequence}`;
     const response = new Promise<unknown>((resolve, reject) => {
       this.#pending.set(id, { method, resolve, reject });
     });
+    if (onSettled !== undefined) {
+      void response.then(
+        (value) => { onSettled({ ok: true, value }); },
+        (error) => { onSettled({ ok: false, error }); },
+      );
+    }
     void response.catch(() => undefined);
     try {
       await this.#write({ id, method, params }, onDeliveryAttempt);

@@ -742,10 +742,14 @@ export class SessionDispatchService implements ISessionDispatchService {
     if (saved !== undefined) assertResumeFingerprint(saved.fingerprint, fingerprint);
     if (saved !== undefined && (childData.executorId ?? 'native') !== 'native' &&
       (saved.state === 'started' || (saved.externalStart !== 'not_sent' && (saved.state === 'ready' || saved.externalStart !== undefined)))) {
+      const confirmedStarted = saved.state === 'started' || saved.externalStart === 'started';
       throw new Error2(ErrorCodes.EXECUTOR_SESSION_FAILED,
-        'This resume may already have delivered an external prompt. Inspect the original remote session and saved task result; this operation will not send the prompt again.',
+        confirmedStarted
+          ? 'This resume already started an external turn. Inspect the original remote session and saved task result; this operation will not send the prompt again.'
+          : 'This resume may already have delivered an external prompt. Inspect the original remote session and saved task result; this operation will not send the prompt again.',
         { details: { operationId, agentId: child.agentId, executorId: childData.executorId, turnId: saved.turnId,
-          externalStart: saved.externalStart ?? (saved.state === 'started' ? 'started' : 'unconfirmed'), deliveryOutcome: 'unknown' } });
+          externalStart: saved.externalStart ?? (confirmedStarted ? 'started' : 'unconfirmed'),
+          deliveryOutcome: confirmedStarted ? 'started' : 'unknown' } });
     }
     const contextMode = resolveResumeContextMode(options.bindingOverride);
     if (childData.execution !== undefined && childData.modelAlias === undefined && options.bindingOverride?.modelAlias === undefined) {
@@ -901,12 +905,14 @@ export class SessionDispatchService implements ISessionDispatchService {
       }
       return handle;
     } catch (error) {
-      const unknown = isCodedError(error) && error.details?.['deliveryOutcome'] === 'unknown';
-      if (external && (record.externalStart === 'attempting' || unknown)) {
-        try { await persistExternalStart('unknown'); }
+      const deliveryOutcome = isCodedError(error) ? error.details?.['deliveryOutcome'] : undefined;
+      const confirmedStarted = deliveryOutcome === 'started';
+      const unknown = deliveryOutcome === 'unknown';
+      if (external && (confirmedStarted || record.externalStart === 'attempting' || unknown)) {
+        try { await persistExternalStart(confirmedStarted ? 'started' : 'unknown'); }
         catch (saveError) { this.log.warn('external resume outcome could not be saved; retained attempt still prevents replay', { operationId: record.operationId, agentId: child.agentId, error: saveError }); }
       }
-      if (record.externalStart !== 'attempting' && record.externalStart !== 'unknown' && !unknown) {
+      if (record.externalStart !== 'attempting' && record.externalStart !== 'unknown' && record.externalStart !== 'started' && !unknown && !confirmedStarted) {
         this.resumeRuns.delete(JSON.stringify([child.agentId, record.operationId]));
       }
       throw error;
