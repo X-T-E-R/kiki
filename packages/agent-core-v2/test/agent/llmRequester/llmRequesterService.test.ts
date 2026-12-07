@@ -2711,11 +2711,12 @@ describe('AgentLLMRequesterService interrupted response retry', () => {
 
   it('retracts streamed text and retries mid-stream provider_event overload/rate_limit errors when onAttemptRetry is provided', async () => {
     vi.useFakeTimers();
-    for (const code of ['overloaded_error', 'server_error', 'service_unavailable', 'rate_limit_error'] as const) {
+    for (const code of ['overloaded_error', 'server_error', 'service_unavailable', 'rate_limit_error', 'upstream_unavailable'] as const) {
       const calls = { value: 0 };
       const base = createRequester(calls, null);
       const baseRequest = base.request.bind(base);
       const error = markProviderEventError(new ChatProviderError(`mid-stream ${code}`), code);
+      if (code === 'upstream_unavailable') attachErrorDetails(error, { upstreamErrorType: 'server_error' });
       noteExecutedRequestDelivery(error);
       const requester: ModelRequester = {
         ...base,

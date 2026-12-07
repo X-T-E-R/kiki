@@ -391,15 +391,21 @@ function sdkResponsesRequestError(
   error: unknown,
   convertErrorHook?: (error: unknown) => ChatProviderError | undefined,
 ): ChatProviderError | undefined {
-  if (!(error instanceof OpenAIAPIError) || error.status !== undefined) return undefined;
-  const message = `Error: ${error.message}`;
-  const metadata = providerStreamErrorDetails(error.error, error.requestID, parseTraceId(error.headers), message);
-  if (!isPermanentResponsesRequestError(metadata['upstreamErrorCode'], metadata['upstreamErrorType'])) return undefined;
-  const hooked = convertErrorHook?.(error);
-  const failure = hooked === undefined
-    ? new APIStatusError(400, message, error.requestID, undefined, parseTraceId(error.headers))
-    : attachErrorDetails(hooked, { retry: false });
-  return attachErrorDetails(markProviderEventError(failure, error.code), { ...metadata, errorSource: 'provider_event' });
+  if (!(error instanceof OpenAIAPIError) || error.status !== undefined || error.error === undefined) return undefined;
+  const raw = asRawObject(error.error);
+  if (raw === null) return undefined;
+  const body = readObjectField(raw, 'error') ?? raw;
+  const code = readNullableStringField(body, 'code') ?? (typeof error.code === 'string' ? error.code : null);
+  const message = readStringField(body, 'message') ?? error.message;
+  const param = readNullableStringField(body, 'param') ?? (typeof error.param === 'string' ? error.param : null);
+  return errorFromOpenAIResponsesEvent('OpenAI Responses stream error', code, message, param, {
+    rawEvent: error.error,
+    hookInput: error,
+    convertErrorHook,
+    requestId: error.requestID ?? null,
+    traceId: parseTraceId(error.headers),
+    headers: error.headers,
+  });
 }
 
 function errorFromOpenAIResponsesEvent(
@@ -409,7 +415,11 @@ function errorFromOpenAIResponsesEvent(
   param: string | null,
   options?: {
     readonly rawEvent?: unknown;
+    readonly hookInput?: unknown;
     readonly convertErrorHook?: (error: unknown) => ChatProviderError | undefined;
+    readonly requestId?: string | null;
+    readonly traceId?: string | null;
+    readonly headers?: unknown;
   },
 ): ChatProviderError {
   const formatted = formatResponsesErrorEvent(code, message, param);
@@ -422,50 +432,69 @@ function errorFromOpenAIResponsesEvent(
   const bodyObj = asRawObject(body);
   const rawType = bodyObj === null ? undefined : readStringField(bodyObj, 'type');
   const embeddedHeaders = bodyObj === null ? undefined : readObjectField(bodyObj, 'headers');
-  const retryAfterMs = readEmbeddedBodyRetryAfterMs(bodyObj);
+  const retryAfterMs = readEmbeddedBodyRetryAfterMs(bodyObj)
+    ?? (options?.headers === undefined ? null : parseRetryAfterMs(options.headers));
+  const requestId = options?.requestId ?? (raw === null ? null : readNullableStringField(raw, 'request_id') ?? null);
+  const traceId = options?.traceId ?? null;
   const withEventDetails = (error: ChatProviderError): ChatProviderError => {
     const metadata = providerStreamErrorDetails({
       error: body ?? { type: 'error', code },
       request_id: raw?.['request_id'],
-    }, undefined, undefined, error.message);
+    }, options?.requestId ?? undefined, options?.traceId ?? undefined, error.message);
     return noteExplicitUpstreamRetryDenial(attachErrorDetails(markProviderEventError(error, code), {
       ...metadata,
       ...Object.fromEntries(Object.entries(safeProviderFailureDetails(error.details)).filter(([, value]) => value !== null)),
       errorSource: 'provider_event',
-    }), body, embeddedHeaders);
+    }), body, embeddedHeaders ?? options?.headers);
   };
   if (code === 'websocket_connection_limit_reached') {
     return withEventDetails(new APIConnectionError(fullMessage));
   }
-  const hooked = options?.convertErrorHook?.(options.rawEvent ?? { code, message, param });
+  const hooked = options?.convertErrorHook?.(options.hookInput ?? options.rawEvent ?? { code, message, param });
   if (hooked !== undefined) {
-    if (isPermanentResponsesRequestError(code, body?.['type'])) attachErrorDetails(hooked, { retry: false });
+    if (isPermanentResponsesRequestError(code, rawType)) attachErrorDetails(hooked, { retry: false });
     return withEventDetails(hooked);
   }
   const closure = forwardedClosureError(body, fullMessage);
   if (closure !== undefined) return withEventDetails(closure);
   if (isContextOverflowErrorCode(code)) {
-    return withEventDetails(new APIContextOverflowError(400, fullMessage));
+    return withEventDetails(new APIContextOverflowError(400, fullMessage, requestId, retryAfterMs, traceId));
   }
   if (isStructuredQuotaExhaustedCode(code) || isStructuredQuotaExhaustedCode(rawType)) {
-    return withEventDetails(new APIProviderQuotaExhaustedError(fullMessage, null, retryAfterMs));
+    return withEventDetails(new APIProviderQuotaExhaustedError(fullMessage, requestId, retryAfterMs, traceId));
   }
-  if (isPermanentResponsesRequestError(code, body?.['type'])) {
-    return withEventDetails(new APIStatusError(400, fullMessage));
+  if (isPermanentResponsesRequestError(code, rawType)) {
+    return withEventDetails(new APIStatusError(400, fullMessage, requestId, retryAfterMs, traceId));
   }
-  if (code === 'rate_limit_exceeded' || readEmbeddedStatusCode(message) === 429) {
-    return withEventDetails(new APIProviderRateLimitError(fullMessage, null, retryAfterMs));
+  if (code === 'rate_limit_exceeded' || code === 'rate_limit_error' || readEmbeddedStatusCode(message) === 429) {
+    return withEventDetails(new APIProviderRateLimitError(fullMessage, requestId, retryAfterMs, traceId));
   }
   if (
     code === 'overloaded_error' ||
+    code === 'upstream_unavailable' ||
+    code === 'service_unavailable' ||
+    rawType === 'service_unavailable' ||
     rawType === 'service_unavailable_error' ||
     rawType === 'overloaded_error' ||
     (code === 'server_error' && /overload|unavailable|capacity/i.test(message))
   ) {
-    return withEventDetails(new APIProviderOverloadedError(503, fullMessage, null, retryAfterMs));
+    return withEventDetails(new APIProviderOverloadedError(503, fullMessage, requestId, retryAfterMs, traceId));
   }
-  if (code === 'server_error' || rawType === 'server_error') {
-    return withEventDetails(new APIStatusError(500, fullMessage, null, retryAfterMs));
+  if (code === 'bad_gateway') {
+    return withEventDetails(new APIStatusError(502, fullMessage, requestId, retryAfterMs, traceId));
+  }
+  if (code === 'gateway_timeout') {
+    return withEventDetails(new APIStatusError(504, fullMessage, requestId, retryAfterMs, traceId));
+  }
+  if (
+    code === 'server_error' ||
+    code === 'upstream_error' ||
+    code === 'internal_error' ||
+    code === 'internal_server_error' ||
+    rawType === 'server_error' ||
+    rawType === 'internal_server_error'
+  ) {
+    return withEventDetails(new APIStatusError(500, fullMessage, requestId, retryAfterMs, traceId));
   }
   return withEventDetails(new ChatProviderError(fullMessage));
 }

@@ -615,6 +615,13 @@ const TRANSIENT_STREAM_ERROR_CODES: ReadonlySet<string> = new Set([
   'overloaded_error',
   'service_unavailable',
   'rate_limit_error',
+  'rate_limit_exceeded',
+  'upstream_unavailable',
+  'upstream_error',
+  'bad_gateway',
+  'gateway_timeout',
+  'internal_error',
+  'internal_server_error',
 ]);
 
 const TRANSIENT_STREAM_ERROR_TYPES: ReadonlySet<string> = new Set([
@@ -623,6 +630,8 @@ const TRANSIENT_STREAM_ERROR_TYPES: ReadonlySet<string> = new Set([
   'server_error',
   'overloaded_error',
   'rate_limit_error',
+  'api_error',
+  'internal_server_error',
 ]);
 
 export function isRetryableUncommittedStreamOverloadError(error: unknown): boolean {
@@ -631,12 +640,25 @@ export function isRetryableUncommittedStreamOverloadError(error: unknown): boole
     const details = providerErrorMetadata(cause);
     const source = details['errorSource'];
     if (source !== 'provider_event' && source !== 'provider_stream') return false;
-    if (cause instanceof APIProviderQuotaExhaustedError) return false;
-    if (typeof code === 'string' && code.length > 0) {
-      return TRANSIENT_STREAM_ERROR_CODES.has(code);
+    if (
+      cause instanceof APIProviderQuotaExhaustedError ||
+      cause instanceof APIContextOverflowError ||
+      cause instanceof APIRequestTooLargeError ||
+      (cause instanceof APIStatusError && NON_OVERRIDABLE_CLIENT_STATUS_CODES.has(cause.statusCode))
+    ) {
+      return false;
     }
-    if (cause instanceof APIProviderOverloadedError || cause instanceof APIProviderRateLimitError) return true;
     const type = details['upstreamErrorType'];
+    const subCode = readUpstreamSafetySubCode(details);
+    if (
+      (typeof code === 'string' && (isSafetyProviderErrorCode(code) || isContextOverflowErrorCode(code) || isStructuredQuotaExhaustedCode(code))) ||
+      (typeof type === 'string' && (isSafetyProviderErrorCode(type) || isStructuredQuotaExhaustedCode(type))) ||
+      (typeof subCode === 'string' && isSafetyProviderErrorCode(subCode))
+    ) {
+      return false;
+    }
+    if (typeof code === 'string' && TRANSIENT_STREAM_ERROR_CODES.has(code)) return true;
+    if (cause instanceof APIProviderOverloadedError || cause instanceof APIProviderRateLimitError) return true;
     return typeof type === 'string' && TRANSIENT_STREAM_ERROR_TYPES.has(type);
   });
 }

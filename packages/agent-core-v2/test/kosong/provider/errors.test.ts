@@ -21,6 +21,8 @@ import { attachErrorDetails } from '#/errors';
 import { permitsFailureContinuation, requiresNewMessageContinuation } from '#/features/externalHooks/internal/failureRecovery';
 import {
   APIConnectionError,
+  APIContextOverflowError,
+  APIProviderOverloadedError,
   APIProviderQuotaExhaustedError,
   APIProviderRateLimitError,
   APIStatusError,
@@ -38,6 +40,7 @@ import {
   markProviderHttpError,
   networkErrorLogFields,
   normalizeAPIStatusError,
+  noteExecutedRequestDelivery,
   noteExplicitUpstreamRetryDenial,
   sameRequestRetryProhibition,
 } from '#/kosong/contract/errors';
@@ -978,8 +981,7 @@ describe.each(['failed', 'error', 'sdk'] as const)('Responses classification pre
       code: 'rate_limit_exceeded', type: 'invalid_request_error', message: 'Too many requests.',
     }), true)).catch((error: unknown) => error);
     expect(isRetryableGenerateError(failure)).toBe(true);
-    if (shape !== 'sdk') expect(failure).toMatchObject({ name: 'APIProviderRateLimitError', statusCode: 429 });
-    else expect(failure).toMatchObject({ name: 'ChatProviderError' });
+    expect(failure).toMatchObject({ name: 'APIProviderRateLimitError', statusCode: 429 });
   });
 
   it('does not let embedded status_code=429 override invalid_encrypted_content', async () => {
@@ -1041,6 +1043,80 @@ describe('Responses flat permanent error events', () => {
       upstreamErrorCode: 'invalid_encrypted_content', upstreamErrorType: 'error', responsesTransport: { transport },
     });
     expect(isRetryableGenerateError(failure)).toBe(false);
+  });
+
+  it.each(['sse', 'ws'] as const)('classifies mid-stream upstream_unavailable as 503 overload and retryable uncommitted stream overload over %s', async transport => {
+    const source = transport === 'sse'
+      ? OpenAIStream.fromSSEResponse(new Response(
+        `event: response.output_item.added\ndata: ${JSON.stringify({
+          type: 'response.output_item.added', output_index: 0,
+          item: { id: 'fc_1', type: 'function_call', call_id: 'call_1', name: 'Read', arguments: '' },
+        })}\n\n` +
+        `event: error\ndata: ${JSON.stringify({
+          type: 'error',
+          error: { type: 'server_error', code: 'upstream_unavailable', message: 'upstream service is unavailable' },
+        })}\n\n`,
+        { headers: { 'content-type': 'text/event-stream', 'x-request-id': 'req-unavail', 'x-trace-id': 'trace-unavail' } },
+      ), new AbortController())
+      : streamEvents([
+        {
+          type: 'response.output_item.added', output_index: 0,
+          item: { id: 'fc_1', type: 'function_call', call_id: 'call_1', name: 'Read', arguments: '' },
+        },
+        {
+          type: 'response.failed',
+          response: {
+            id: 'resp_1', status: 'failed', output: [],
+            error: { type: 'server_error', code: 'upstream_unavailable', message: 'upstream service is unavailable' },
+          },
+        },
+      ]);
+    const failure = await consume(new OpenAIResponsesStreamedMessage(source, true, undefined, undefined, () => ({
+      transport, webSocketCapabilities: transport === 'ws', webSocketCapabilityVersion: transport === 'ws' ? 2 : null, webSocketConnectionAgeMs: transport === 'ws' ? 1000 : null,
+    }))).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(APIProviderOverloadedError);
+    expect(failure).toMatchObject({ name: 'APIProviderOverloadedError', statusCode: 503 });
+    expect(toErrorPayload(failure).details).toMatchObject({
+      errorSource: 'provider_event',
+      upstreamErrorType: 'server_error',
+      upstreamErrorCode: 'upstream_unavailable',
+      request_delivery: 'executed',
+      request_output: 'observed',
+    });
+    if (transport === 'sse') {
+      expect(toErrorPayload(failure).details).toMatchObject({ requestId: 'req-unavail', traceId: 'trace-unavail' });
+    }
+    expect(isRetryableUncommittedStreamOverloadError(failure)).toBe(true);
+  });
+
+  it('falls back to transient stream error types for unrecognized gateway codes while keeping permanent and vetoed codes non-retryable', () => {
+    const gatewayReset = convertOpenAIError(new OpenAIAPIError(undefined, {
+      error: { type: 'server_error', code: 'upstream_stream_reset', message: 'backend reset' },
+    }, 'backend reset', new Headers()));
+    noteExecutedRequestDelivery(gatewayReset);
+    expect(isRetryableUncommittedStreamOverloadError(gatewayReset)).toBe(true);
+
+    const anthropicApiError = convertAnthropicError(new AnthropicAPIError(undefined, {
+      type: 'error',
+      error: { type: 'api_error', message: 'unknown error, 100 (1000)' },
+    }, 'unknown error, 100 (1000)', new Headers()));
+    expect(isRetryableUncommittedStreamOverloadError(anthropicApiError)).toBe(true);
+
+    const terminal = markProviderEventError(new ChatProviderError('terminal'), 'gateway_stream_terminal_error');
+    attachErrorDetails(terminal, { upstreamErrorType: 'server_error' });
+    expect(isRetryableUncommittedStreamOverloadError(terminal)).toBe(false);
+
+    const safety = markProviderEventError(new ChatProviderError('blocked'), 'content_policy_violation');
+    attachErrorDetails(safety, { upstreamErrorType: 'server_error' });
+    expect(isRetryableUncommittedStreamOverloadError(safety)).toBe(false);
+
+    const overflow = markProviderEventError(new APIContextOverflowError(400, 'too long'), 'context_length_exceeded');
+    attachErrorDetails(overflow, { upstreamErrorType: 'server_error' });
+    expect(isRetryableUncommittedStreamOverloadError(overflow)).toBe(false);
+
+    const vetoed = markProviderEventError(new APIProviderOverloadedError(503, 'unavailable'), 'upstream_unavailable');
+    attachErrorDetails(vetoed, { upstreamErrorType: 'server_error', upstream_retryable: false });
+    expect(isRetryableUncommittedStreamOverloadError(vetoed)).toBe(false);
   });
 });
 
@@ -1118,8 +1194,11 @@ describe('Responses forwarded WebSocket close errors', () => {
     const failure = await consume(new OpenAIResponsesStreamedMessage(source, true)).catch((error: unknown) => error);
     expect(toErrorPayload(failure)).toMatchObject(type === 'invalid_request_error'
       ? { name: 'APIStatusError', code: 'provider.api_error', details: { statusCode: 400 } }
-      : { name: 'ChatProviderError', code: 'provider.api_error' });
+      : type === 'insufficient_quota'
+        ? { name: 'APIProviderQuotaExhaustedError', code: 'provider.api_error', details: { statusCode: 429 } }
+        : { name: 'ChatProviderError', code: 'provider.api_error' });
     expect(isRetryableRequestInterruption(failure)).toBe(false);
+    expect(isRetryableUncommittedStreamOverloadError(failure)).toBe(false);
   });
 
   it('preserves HTTP rejection status even when its body describes an upstream close', async () => {
