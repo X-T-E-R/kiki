@@ -2689,4 +2689,230 @@ describe('server-v2 /api prompts', () => {
       executor.mockRestore();
     }
   }, 30_000);
+
+  it('aborts persisted external-hold reconciliation cleanly with zero unhandled rejections if the session unloads mid-read', async () => {
+    const baseCore = fixture.server!.core;
+    const profileName = 'durable-ext-unload-reconcile';
+    baseCore.accessor.get(IAgentProfileRegistry).register({
+      sourceId: profileName,
+      priority: 50,
+      contribution: {
+        profiles: [normalizeAgentProfile({
+          name: profileName,
+          definitionId: `fixture:${profileName}`,
+          executor: 'grok-acp',
+          modelAlias: 'grok-raw',
+          systemPrompt: () => 'DURABLE_EXT_UNLOAD',
+        })],
+      },
+    });
+    const registry = baseCore.accessor.get(IAgentExecutorRegistry);
+    const originalResolve = registry.resolveExecutable.bind(registry);
+    const held = holdExternalSession();
+    const steer = vi.fn(async (): Promise<boolean | 'unknown'> => 'unknown');
+    const executor = vi.spyOn(registry, 'resolveExecutable').mockImplementation(async (executorId, options): Promise<ResolvedAgentExecutor> => executorId === 'grok-acp' ? {
+      descriptor: { ...registry.get(executorId)!, command: process.execPath, revision: 'fixture' },
+      options: registry.resolve(executorId, options ?? {}).options,
+      provider: {
+        id: 'durable-ext-unload-fixture',
+        protocol: 'acp-v1',
+        validateOptions: value => value as Record<string, string | number | boolean>,
+        validateBinding: binding => ({ ok: true, binding }),
+        create: () => ({ ...held.session, steer }) as unknown as AgentExecutorSession,
+      },
+    } : originalResolve(executorId, options));
+    const documents = baseCore.accessor.get(IAtomicDocumentStore);
+    const originalGet = documents.get.bind(documents);
+    const readEntered = promiseGate<void>();
+    const readRelease = promiseGate<void>();
+    let interceptScope: string | undefined;
+    const getSpy = vi.spyOn(documents, 'get').mockImplementation(async (scope, key) => {
+      const value = await originalGet(scope, key);
+      if (interceptScope !== undefined && scope === `${interceptScope}/prompt-ingress/requests`) {
+        interceptScope = undefined;
+        readEntered.resolve();
+        await readRelease.promise;
+      }
+      return value;
+    });
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const id = await createSession(fixture.home!);
+      const root = `/api/sessions/${id}/prompts`;
+      const initial = await call('POST', root, {
+        prompt_id: 'ext-active-unload',
+        profile: profileName,
+        content: [{ type: 'text', text: 'Keep external turn active.' }],
+      });
+      expect(initial.body.code, initial.body.msg).toBe(0);
+      const session = getLiveSessionById(baseCore.accessor, id)!;
+      const scope = session.accessor.get(ISessionContext).scope();
+      const main = session.accessor.get(IAgentLifecycleService).get('main')!;
+      const prompt = main.accessor.get(IAgentPromptService);
+      await vi.waitFor(() => expect(prompt.list().active?.id).toBe('ext-active-unload'));
+
+      const steerPromptId = 'durable-unload-steer';
+      await call('POST', root, {
+        admission: 'durable',
+        prompt_id: steerPromptId,
+        delivery_mode: 'steer',
+        content: [{ type: 'text', text: 'Unload mid-reconcile.' }],
+      });
+      await vi.waitFor(async () => {
+        const current = await call('GET', `${root}/${steerPromptId}?admission=durable`);
+        expect(current.body).toMatchObject({ code: 0, data: { admission: 'held' } });
+      }, { timeout: 5_000 });
+
+      held.finish();
+      await vi.waitFor(() => expect(prompt.list().active).toBeUndefined(), { timeout: 5_000 });
+      await main.accessor.get(IWireService).flush();
+      await closeSessionById(baseCore.accessor, id);
+
+      interceptScope = scope;
+      await baseCore.accessor.get(ISessionManager).resume(id);
+      await readEntered.promise;
+      await closeSessionById(baseCore.accessor, id);
+      readRelease.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(unhandled).toEqual([]);
+    } finally {
+      readRelease.resolve();
+      process.off('unhandledRejection', onUnhandled);
+      getSpy.mockRestore();
+      held.finish();
+      executor.mockRestore();
+    }
+  }, 30_000);
+
+  it('converges a held external steer after restart when late refusal ran to a durable fallback turn while ingress writes were failing', async () => {
+    const baseCore = fixture.server!.core;
+    const profileName = 'durable-ext-fallback-terminal';
+    baseCore.accessor.get(IAgentProfileRegistry).register({
+      sourceId: profileName,
+      priority: 50,
+      contribution: {
+        profiles: [normalizeAgentProfile({
+          name: profileName,
+          definitionId: `fixture:${profileName}`,
+          executor: 'grok-acp',
+          modelAlias: 'grok-raw',
+          systemPrompt: () => 'DURABLE_EXT_FALLBACK',
+        })],
+      },
+    });
+    const registry = baseCore.accessor.get(IAgentExecutorRegistry);
+    const originalResolve = registry.resolveExecutable.bind(registry);
+    const activeTurn = holdExternalSession();
+    const fallbackTurn = holdExternalSession();
+    let runCount = 0;
+    let capturedAttempt: import('@kiki/agent-core-v2').ExternalSteerAttempt | undefined;
+    const run = vi.fn(() => {
+      runCount += 1;
+      return runCount === 1 ? activeTurn.session.run() : fallbackTurn.session.run();
+    });
+    const steer = vi.fn(async (
+      _message: unknown,
+      _trailing?: unknown,
+      attempt?: import('@kiki/agent-core-v2').ExternalSteerAttempt,
+    ): Promise<boolean | 'unknown'> => {
+      capturedAttempt = attempt;
+      return 'unknown';
+    });
+    const executor = vi.spyOn(registry, 'resolveExecutable').mockImplementation(async (executorId, options): Promise<ResolvedAgentExecutor> => executorId === 'grok-acp' ? {
+      descriptor: { ...registry.get(executorId)!, command: process.execPath, revision: 'fixture' },
+      options: registry.resolve(executorId, options ?? {}).options,
+      provider: {
+        id: 'durable-ext-fallback-fixture',
+        protocol: 'acp-v1',
+        validateOptions: value => value as Record<string, string | number | boolean>,
+        validateBinding: binding => ({ ok: true, binding }),
+        create: () => ({ ...activeTurn.session, run, steer }) as unknown as AgentExecutorSession,
+      },
+    } : originalResolve(executorId, options));
+    const documents = baseCore.accessor.get(IAtomicDocumentStore);
+    const originalSet = documents.set.bind(documents);
+    let failAllResultWrites = false;
+    const setSpy = vi.spyOn(documents, 'set').mockImplementation(async (scope, key, value) => {
+      if (failAllResultWrites && scope.endsWith('/prompt-ingress/results')) {
+        throw new Error('persistent ingress result write outage');
+      }
+      return originalSet(scope, key, value);
+    });
+    try {
+      const id = await createSession(fixture.home!);
+      const root = `/api/sessions/${id}/prompts`;
+      const initial = await call('POST', root, {
+        prompt_id: 'ext-active-fallback',
+        profile: profileName,
+        content: [{ type: 'text', text: 'First external turn.' }],
+      });
+      expect(initial.body.code, initial.body.msg).toBe(0);
+      const session = getLiveSessionById(baseCore.accessor, id)!;
+      const main = session.accessor.get(IAgentLifecycleService).get('main')!;
+      const prompt = main.accessor.get(IAgentPromptService);
+      await vi.waitFor(() => expect(prompt.list().active?.id).toBe('ext-active-fallback'));
+
+      const steerPromptId = 'durable-fallback-terminal-steer';
+      await call('POST', root, {
+        admission: 'durable',
+        prompt_id: steerPromptId,
+        delivery_mode: 'steer',
+        content: [{ type: 'text', text: 'Run as fallback after late refusal.' }],
+      });
+      await vi.waitFor(async () => {
+        const current = await call('GET', `${root}/${steerPromptId}?admission=durable`);
+        expect(current.body).toMatchObject({ code: 0, data: { admission: 'held' } });
+      }, { timeout: 5_000 });
+      expect(steer).toHaveBeenCalledTimes(1);
+
+      failAllResultWrites = true;
+      capturedAttempt!.onReceipt('not_delivered');
+      await vi.waitFor(() => {
+        expect(prompt.list().pending).toEqual([
+          expect.objectContaining({ id: steerPromptId, deliveryReason: 'executor_deferred' }),
+        ]);
+      }, { timeout: 5_000 });
+
+      activeTurn.finish();
+      await vi.waitFor(() => expect(prompt.list().active?.id).toBe(steerPromptId), { timeout: 5_000 });
+      expect(runCount).toBe(2);
+      fallbackTurn.finish();
+      await vi.waitFor(() => {
+        expect(prompt.lookup(steerPromptId)).toMatchObject({ phase: 'terminal' });
+        expect(prompt.list().active).toBeUndefined();
+      }, { timeout: 5_000 });
+      expect((await call('GET', `${root}/${steerPromptId}?admission=durable`)).body).toMatchObject({
+        code: 0,
+        data: { admission: 'held' },
+      });
+
+      await main.accessor.get(IWireService).flush();
+      await closeSessionById(baseCore.accessor, id);
+      expect(getLiveSessionById(baseCore.accessor, id)).toBeUndefined();
+
+      failAllResultWrites = false;
+      const coldGet = await call('GET', `${root}/${steerPromptId}?admission=durable`);
+      expect(coldGet.body).toMatchObject({ code: 0, data: { admission: 'held' } });
+      expect(getLiveSessionById(baseCore.accessor, id)).toBeUndefined();
+
+      await baseCore.accessor.get(ISessionManager).resume(id);
+      await vi.waitFor(async () => {
+        const current = await call('GET', `${root}/${steerPromptId}?admission=durable`);
+        expect(current.body).toMatchObject({
+          code: 0,
+          data: { admission: 'admitted', delivery_state: 'queued', delivery_reason: 'executor_deferred' },
+        });
+      }, { timeout: 5_000 });
+      expect(steer).toHaveBeenCalledTimes(1);
+      expect(runCount).toBe(2);
+    } finally {
+      failAllResultWrites = false;
+      setSpy.mockRestore();
+      activeTurn.finish();
+      fallbackTurn.finish();
+      executor.mockRestore();
+    }
+  }, 30_000);
 });

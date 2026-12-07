@@ -1154,23 +1154,29 @@ export class PromptIngress {
     sessionId: string,
     agentId: string,
     resolveSettlement: (promptId: string) => ExternalUncertaintySettlement | undefined,
+    signal?: AbortSignal,
   ): Promise<void> {
-    if (this.closed) return;
+    const isCancelled = (): boolean => this.closed || signal?.aborted === true;
+    if (isCancelled()) return;
     let target: Target;
     try {
       target = await this.target(sessionId, agentId);
     } catch {
       return;
     }
+    if (isCancelled()) return;
     const index = await this.documents().get<Index>(`${target.scope}/prompt-ingress`, INDEX_KEY).catch(() => undefined);
-    if (index === undefined || index.next <= 0) return;
+    if (isCancelled() || index === undefined || index.next <= 0) return;
     const totalPages = Math.ceil(index.next / PAGE_SIZE);
     for (let pageNumber = 0; pageNumber < totalPages; pageNumber += 1) {
-      if (this.closed) return;
+      if (isCancelled()) return;
       const page = await this.readPageOrRebuild(target, pageNumber).catch(() => undefined);
+      if (isCancelled()) return;
       for (const key of page?.keys ?? []) {
-        if (this.closed || key === null || key === undefined) continue;
+        if (isCancelled()) return;
+        if (key === null || key === undefined) continue;
         const entry = await this.read(target, key).catch(() => undefined);
+        if (isCancelled()) return;
         if (
           entry === undefined ||
           entry.agentId !== agentId ||
@@ -1184,8 +1190,9 @@ export class PromptIngress {
         const token = this.externalUncertaintyToken(sessionId, agentId, promptId);
         const progressKey = `${target.scope}/${key}`;
         this.heldExternalUncertainties.set(token, { target, key, progressKey });
+        if (isCancelled()) return;
         const settlement = resolveSettlement(promptId);
-        if (settlement !== undefined) {
+        if (settlement !== undefined && !isCancelled()) {
           await this.reconcileExternalUncertainty(sessionId, agentId, promptId, settlement);
         }
       }

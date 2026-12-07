@@ -3352,10 +3352,18 @@ export class AgentPromptService implements IAgentPromptService {
     }
     for (const item of items) {
       if (turnStillActive) {
-        item.state = 'steered';
+        if (
+          !item.outcomeCommitted &&
+          item.state !== 'completed' &&
+          item.state !== 'failed' &&
+          item.state !== 'cancelled' &&
+          item.state !== 'blocked'
+        ) {
+          item.state = 'steered';
+          this.steeredTurnIds.set(item.id, activeTurn.id);
+          if (this.active?.workAdmission !== undefined) this.attachRecordWorkAdmission(item, 'resumed-steer', true);
+        }
         item.launchedDeferred.resolve(activeTurn);
-        this.steeredTurnIds.set(item.id, activeTurn.id);
-        if (this.active?.workAdmission !== undefined) this.attachRecordWorkAdmission(item, 'resumed-steer', true);
       } else {
         const completion: PromptCompletion = { promptId: item.id, result: recorded!.result, state: recorded!.state };
         if (!item.outcomeCommitted) {

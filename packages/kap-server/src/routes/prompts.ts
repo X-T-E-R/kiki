@@ -17,6 +17,7 @@ import {
   IBootstrapService,
   IFileSystemStorageService,
   IHostFileSystem,
+  IInstantiationService,
   agentScopeOf,
   sessionScopeOf,
   workspacePersistenceScope,
@@ -422,6 +423,17 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
   ): ExternalUncertaintySettlement | undefined => {
     const info = prompt.lookup(promptId);
     if (info?.steered === true) return { kind: 'steered' };
+    if (info?.phase === 'launched') {
+      return { kind: 'queued', deliveryReason: 'executor_deferred' };
+    }
+    if (
+      info?.phase === 'terminal' &&
+      (info.turnId !== undefined ||
+        info.terminal?.turnId !== undefined ||
+        (info.terminal !== undefined && info.terminal.state !== 'cancelled'))
+    ) {
+      return { kind: 'queued', deliveryReason: 'executor_deferred' };
+    }
     const pending = prompt.list().pending.find((item) => item.id === promptId);
     if (pending?.deliveryReason === 'executor_deferred' || pending?.deliveryReason === 'no_active_turn') {
       return { kind: 'queued', deliveryReason: pending.deliveryReason };
@@ -473,11 +485,30 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
     const sessionScope = new DisposableStore();
     sessionReconcileScopes.set(sessionId, sessionScope);
     const lifecycle = session.accessor.get(IAgentLifecycleService);
-    const agentScopes = new Map<string, DisposableStore>();
+    const agentScopes = new Map<string, { readonly scope: DisposableStore; readonly controller: AbortController }>();
+    const disposeAgentScope = (agentId: string) => {
+      const entry = agentScopes.get(agentId);
+      if (entry === undefined) return;
+      agentScopes.delete(agentId);
+      entry.controller.abort();
+      void entry.scope.dispose();
+    };
+    const ensureAgentEntry = (agent: { readonly id: string; readonly accessor: { get<T>(id: import('@kiki/agent-core-v2').ServiceIdentifier<T>): T } }) => {
+      const existing = agentScopes.get(agent.id);
+      if (existing !== undefined) return existing;
+      const scope = new DisposableStore();
+      const controller = new AbortController();
+      const entry = { scope, controller };
+      agentScopes.set(agent.id, entry);
+      scope.add(agent.accessor.get(IInstantiationService).onWillDispose(() => {
+        if (agentScopes.get(agent.id) === entry) disposeAgentScope(agent.id);
+        else controller.abort();
+      }));
+      return entry;
+    };
     const attachAgent = (agent: { readonly id: string; readonly accessor: { get<T>(id: import('@kiki/agent-core-v2').ServiceIdentifier<T>): T } }) => {
-      void agentScopes.get(agent.id)?.dispose();
-      const agentScope = new DisposableStore();
-      agentScopes.set(agent.id, agentScope);
+      disposeAgentScope(agent.id);
+      const { scope: agentScope } = ensureAgentEntry(agent);
       const bus = agent.accessor.get(IEventBus);
       agentScope.add(bus.subscribe(PromptSteered, (event) => {
         for (const promptId of event.promptIds) {
@@ -494,21 +525,44 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
       }));
     };
     const reconcileAgentPersisted = (agent: { readonly id: string; readonly accessor: { get<T>(id: import('@kiki/agent-core-v2').ServiceIdentifier<T>): T } }) => {
-      void ingress.reconcilePersistedExternalHolds(sessionId, agent.id, (promptId) =>
-        resolveExternalSettlementFromPrompt(agent.accessor.get(IAgentPromptService), promptId));
+      const { controller } = ensureAgentEntry(agent);
+      if (controller.signal.aborted) return;
+      let prompt: IAgentPromptService;
+      try {
+        prompt = agent.accessor.get(IAgentPromptService);
+      } catch {
+        return;
+      }
+      void ingress.reconcilePersistedExternalHolds(
+        sessionId,
+        agent.id,
+        (promptId) => controller.signal.aborted ? undefined : resolveExternalSettlementFromPrompt(prompt, promptId),
+        controller.signal,
+      ).catch((error) => {
+        core.accessor.get(ILogService).warn('failed to reconcile persisted external prompt holds', {
+          sessionId,
+          agentId: agent.id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
     };
     sessionScope.add({
       dispose: () => {
-        for (const scope of agentScopes.values()) void scope.dispose();
-        agentScopes.clear();
+        for (const agentId of agentScopes.keys()) disposeAgentScope(agentId);
       },
     });
+    sessionScope.add(session.accessor.get(IInstantiationService).onWillDispose(() => {
+      if (sessionReconcileScopes.get(sessionId) === sessionScope) {
+        sessionReconcileScopes.delete(sessionId);
+      }
+      void sessionScope.dispose();
+    }));
     sessionScope.add(lifecycle.onWillCreate((agent) => attachAgent(agent)));
     sessionScope.add(lifecycle.onDidCreate((agent) => reconcileAgentPersisted(agent)));
-    sessionScope.add(lifecycle.onDidDispose((agentId) => {
-      void agentScopes.get(agentId)?.dispose();
-      agentScopes.delete(agentId);
-    }));
+    if (lifecycle.onWillRemove !== undefined) {
+      sessionScope.add(lifecycle.onWillRemove((agentId) => disposeAgentScope(agentId)));
+    }
+    sessionScope.add(lifecycle.onDidDispose((agentId) => disposeAgentScope(agentId)));
     for (const agent of lifecycle.list()) {
       attachAgent(agent);
       reconcileAgentPersisted(agent);
@@ -519,6 +573,12 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
   if (sessionManager.onDidCreateSession !== undefined) {
     reconcileSubscriptions.add(sessionManager.onDidCreateSession(({ handle }) => {
       attachSessionExternalReconcile(handle);
+    }));
+  }
+  if (sessionManager.onWillCloseSession !== undefined) {
+    reconcileSubscriptions.add(sessionManager.onWillCloseSession(({ sessionId }) => {
+      void sessionReconcileScopes.get(sessionId)?.dispose();
+      sessionReconcileScopes.delete(sessionId);
     }));
   }
   if (sessionManager.onDidCloseSession !== undefined) {
