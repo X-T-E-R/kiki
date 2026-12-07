@@ -2215,13 +2215,24 @@ export class AgentPromptService implements IAgentPromptService {
     return handle;
   }
 
+  private buildPromptTerminalResult(record: Record, completion: PromptCompletion, turn: Turn | undefined): PromptTerminalResult {
+    const result = completion.result;
+    return {
+      promptId: record.id,
+      turnId: turn?.id,
+      state: completion.state,
+      result: result?.type === 'failed'
+        ? { ...result, error: toErrorPayload(result.error) }
+        : result?.type === 'cancelled'
+          ? { ...result, reason: toErrorPayload(result.reason) }
+          : result,
+    };
+  }
+
   private commitOutcome(record: Record, completion: PromptCompletion, turn: Turn | undefined): void {
     if (record.outcomeCommitted) return;
     record.outcomeCommitted = true;
-    const result = completion.result;
-    const terminal: PromptTerminalResult = { promptId: record.id, turnId: turn?.id, state: completion.state,
-      result: result?.type === 'failed' ? { ...result, error: toErrorPayload(result.error) }
-        : result?.type === 'cancelled' ? { ...result, reason: toErrorPayload(result.reason) } : result };
+    const terminal = this.buildPromptTerminalResult(record, completion, turn);
     void withoutRestoreAttempt(() => this.timePhase(record.id, 'prompt_outcome_commit', () => this.dispatcher.dispatch(new PromptOutcomeCommitted({ terminal }))).catch(onUnexpectedError));
   }
 
@@ -3270,7 +3281,6 @@ export class AgentPromptService implements IAgentPromptService {
       this.immediatePromptIds.add(item.id);
       this.queuedExternalSteerIds.add(item.id);
       this.setPromptDeliveryReason(item, this.active === undefined ? 'no_active_turn' : 'executor_deferred');
-      this.attachRecordWorkAdmission(item, 'restored-prompt');
       await this.dispatcher.dispatch(new ExecutorHintDelivery({
         executorId: this.profile.data().executorId,
         promptId: item.id,
@@ -3280,6 +3290,14 @@ export class AgentPromptService implements IAgentPromptService {
       }));
     }
     await this.wire.flush();
+    for (const item of surviving) {
+      if (!this.pending.includes(item) || item.workAdmission !== undefined) continue;
+      try {
+        this.attachRecordWorkAdmission(item, 'restored-prompt', true);
+      } catch {
+        break;
+      }
+    }
     this.scheduleNext();
   }
 
@@ -3302,7 +3320,7 @@ export class AgentPromptService implements IAgentPromptService {
         : item.alreadyMaterialized || this.context.get().some(existing => existing.id === item.userMessageId);
       if (!materialized) {
         const { message, captions } = this.extractCompressionCaptions(item.message);
-        this.appendPrompt(message, captions);
+        this.appendPrompt(message, captions, activeTurn.id);
       }
       const pendingIndex = this.pending.indexOf(item);
       if (pendingIndex >= 0) this.pending.splice(pendingIndex, 1);
@@ -3312,18 +3330,6 @@ export class AgentPromptService implements IAgentPromptService {
       this.interruptedCohortPromptIds.delete(item.id);
       item.deliveryReason = undefined;
       this.originalPromptMessages.delete(item.id);
-      if (turnStillActive) {
-        item.state = 'steered';
-        item.launchedDeferred.resolve(activeTurn);
-        this.steeredTurnIds.set(item.id, activeTurn.id);
-        if (this.active?.workAdmission !== undefined) this.attachRecordWorkAdmission(item, 'resumed-steer', true);
-      } else {
-        item.launchedDeferred.resolve(activeTurn);
-        item.state = recorded!.state;
-        item.completionDeferred.resolve({ promptId: item.id, result: recorded!.result, state: recorded!.state });
-        this.steeredTurnIds.delete(item.id);
-        this.releaseRecordWorkAdmission(item);
-      }
     }
     if (turnStillActive) {
       this.steered.set(activePromptId, [...(this.steered.get(activePromptId) ?? []), ...items]);
@@ -3343,6 +3349,26 @@ export class AgentPromptService implements IAgentPromptService {
         method: 'native_steer',
         status: 'delivered',
       }));
+    }
+    for (const item of items) {
+      if (turnStillActive) {
+        item.state = 'steered';
+        item.launchedDeferred.resolve(activeTurn);
+        this.steeredTurnIds.set(item.id, activeTurn.id);
+        if (this.active?.workAdmission !== undefined) this.attachRecordWorkAdmission(item, 'resumed-steer', true);
+      } else {
+        const completion: PromptCompletion = { promptId: item.id, result: recorded!.result, state: recorded!.state };
+        if (!item.outcomeCommitted) {
+          item.outcomeCommitted = true;
+          const terminal = this.buildPromptTerminalResult(item, completion, activeTurn);
+          await this.dispatcher.dispatch(new PromptOutcomeCommitted({ terminal }));
+        }
+        item.launchedDeferred.resolve(activeTurn);
+        item.state = recorded!.state;
+        item.completionDeferred.resolve(completion);
+        this.steeredTurnIds.delete(item.id);
+        this.releaseRecordWorkAdmission(item);
+      }
     }
     this.syncRecoveryHold();
   }
@@ -4292,7 +4318,7 @@ export class AgentPromptService implements IAgentPromptService {
     }
     return { message: captions.length === 0 ? message : { ...message, content: parts }, captions };
   }
-  private appendPrompt(message: ContextMessage, captions: readonly string[]): void {
+  private appendPrompt(message: ContextMessage, captions: readonly string[], turnId?: number): void {
     const ownerPromptId = message.id ?? newMessageId();
     for (const caption of captions) {
       this.reminders.appendSystemReminder(caption, {
@@ -4305,6 +4331,7 @@ export class AgentPromptService implements IAgentPromptService {
       this.context.appendManaged({ ...message, id: ownerPromptId }, {
         deliveryId: newDeliveryId(),
         messageId: ownerPromptId,
+        turnId,
         deliveredAt: new Date().toISOString(),
         origin: deliveryOriginOf(message.origin),
       });

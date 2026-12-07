@@ -6103,3 +6103,57 @@ it('limits cold interrupted_turn stamps to the unresolved pre-crash cohort and c
   expect(recoveredTranscript.getPrompts().get('after-recovery')?.deliveryReason).toBeUndefined();
 });
 
+it('projects a late external steer delivery with explicit original turnId onto that earlier turn instead of the currently active turn', () => {
+  const transcript = new AgentTranscript('main');
+  const reducer = new TranscriptFactReducer(transcript);
+  const adapter = new TranscriptWireAdapter('main');
+
+  reducer.apply(adapter.add({
+    type: 'turn.prompt',
+    turnId: 10,
+    promptId: 'p-turn-10',
+    input: [{ type: 'text', text: 'turn ten prompt' }],
+    origin: { kind: 'user' },
+    time: 1000,
+  }));
+  reducer.apply(adapter.add({ type: 'turn.ended', turnId: 10, reason: 'completed', time: 1100 }));
+  reducer.apply(adapter.add({
+    type: 'turn.prompt',
+    turnId: 11,
+    promptId: 'p-turn-11',
+    input: [{ type: 'text', text: 'turn eleven prompt' }],
+    origin: { kind: 'user' },
+    time: 1200,
+  }));
+  reducer.apply(adapter.add({
+    type: 'context.append_message',
+    message: {
+      id: 'late-steer-msg-10',
+      role: 'user',
+      content: [{ type: 'text', text: 'late steer for turn 10' }],
+      toolCalls: [],
+      origin: { kind: 'user' },
+    },
+    delivery: {
+      deliveryId: 'dlv_late_10',
+      messageId: 'late-steer-msg-10',
+      turnId: 10,
+      deliveredAt: '2026-01-01T00:00:02.000Z',
+      origin: 'user',
+    },
+    time: 1300,
+  }));
+  reducer.apply(adapter.finish());
+
+  const turn10Frames = transcript.getTurn('t10')?.steps.flatMap(step => step.frames) ?? [];
+  const turn11Frames = transcript.getTurn('t11')?.steps.flatMap(step => step.frames) ?? [];
+  expect(turn10Frames).toContainEqual(expect.objectContaining({
+    kind: 'text',
+    role: 'user',
+    frameId: 'late-steer-msg-10',
+    text: 'late steer for turn 10',
+  }));
+  expect(turn11Frames.some(frame => frame.frameId === 'late-steer-msg-10')).toBe(false);
+  expect(transcript.getItems().some(item => item.kind === 'marker' && item.marker === 'message.delivery')).toBe(false);
+});
+

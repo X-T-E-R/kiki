@@ -138,7 +138,12 @@ import { ensureSessionAgent } from '../lib/sessionAgent';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { parseActionSuffix } from './action-suffix';
 import { KLIENT_CALL_BODY_LIMIT_BYTES } from '../transport/klient/registerKlientHttp';
-import { PromptIngress, type PromptIngressExecution, type PromptIngressResult } from '../services/promptIngress';
+import {
+  PromptIngress,
+  type ExternalUncertaintySettlement,
+  type PromptIngressExecution,
+  type PromptIngressResult,
+} from '../services/promptIngress';
 import { mountRoute, type RouteHost } from '../middleware/routeHost';
 
 export const PROMPT_BODY_LIMIT_BYTES = KLIENT_CALL_BODY_LIMIT_BYTES;
@@ -411,7 +416,23 @@ async function validateProfileSelection(
 }
 
 export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptService?: TranscriptService): void {
+  const resolveExternalSettlementFromPrompt = (
+    prompt: IAgentPromptService,
+    promptId: string,
+  ): ExternalUncertaintySettlement | undefined => {
+    const info = prompt.lookup(promptId);
+    if (info?.steered === true) return { kind: 'steered' };
+    const pending = prompt.list().pending.find((item) => item.id === promptId);
+    if (pending?.deliveryReason === 'executor_deferred' || pending?.deliveryReason === 'no_active_turn') {
+      return { kind: 'queued', deliveryReason: pending.deliveryReason };
+    }
+    return undefined;
+  };
   const ingress = new PromptIngress(core, {
+    resolveExternalSettlement: (sessionId, agentId, promptId) => {
+      const prompt = core.accessor.get(ISessionManager).get(sessionId)?.accessor.get(IAgentLifecycleService).get(agentId)?.accessor.get(IAgentPromptService);
+      return prompt === undefined ? undefined : resolveExternalSettlementFromPrompt(prompt, promptId);
+    },
     projectDelivery: (sessionId, agentId, result) => {
       if (result.delivery_state !== 'accepted') return result;
       const prompt = core.accessor.get(ISessionManager).get(sessionId)?.accessor.get(IAgentLifecycleService).get(agentId)?.accessor.get(IAgentPromptService);
@@ -472,6 +493,10 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
         }
       }));
     };
+    const reconcileAgentPersisted = (agent: { readonly id: string; readonly accessor: { get<T>(id: import('@kiki/agent-core-v2').ServiceIdentifier<T>): T } }) => {
+      void ingress.reconcilePersistedExternalHolds(sessionId, agent.id, (promptId) =>
+        resolveExternalSettlementFromPrompt(agent.accessor.get(IAgentPromptService), promptId));
+    };
     sessionScope.add({
       dispose: () => {
         for (const scope of agentScopes.values()) void scope.dispose();
@@ -479,11 +504,15 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
       },
     });
     sessionScope.add(lifecycle.onWillCreate((agent) => attachAgent(agent)));
+    sessionScope.add(lifecycle.onDidCreate((agent) => reconcileAgentPersisted(agent)));
     sessionScope.add(lifecycle.onDidDispose((agentId) => {
       void agentScopes.get(agentId)?.dispose();
       agentScopes.delete(agentId);
     }));
-    for (const agent of lifecycle.list()) attachAgent(agent);
+    for (const agent of lifecycle.list()) {
+      attachAgent(agent);
+      reconcileAgentPersisted(agent);
+    }
   };
   const sessionManager = core.accessor.get(ISessionManager);
   for (const session of sessionManager.list()) attachSessionExternalReconcile(session);

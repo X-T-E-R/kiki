@@ -224,6 +224,7 @@ interface Consumer {
   submit(sessionId: string, execution: PromptIngressExecution): Promise<PromptIngressResult>;
   cancel(sessionId: string, agentId: string, promptId: string, signal: AbortSignal, queuedOnly?: boolean): Promise<void>;
   projectDelivery?(sessionId: string, agentId: string, result: PromptItem): PromptItem;
+  resolveExternalSettlement?(sessionId: string, agentId: string, promptId: string): ExternalUncertaintySettlement | undefined;
 }
 
 const WORKER_LOCK_RETRY_DELAYS_MS = [100, 250, 500, 1_000, 2_000] as const;
@@ -247,6 +248,7 @@ export class PromptIngress {
   private readonly inFlightDurableSteers = new Map<string, { readonly target: Target; readonly key: string; readonly progressKey: string }>();
   private readonly heldExternalUncertainties = new Map<string, { readonly target: Target; readonly key: string; readonly progressKey: string }>();
   private readonly pendingExternalReconciliations = new Map<string, ExternalUncertaintySettlement>();
+  private readonly externalReconcileRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private closed = false;
   private outboxFlight?: Promise<void>;
   private rerunOutbox = false;
@@ -763,6 +765,12 @@ export class PromptIngress {
           const repairedContent = await this.retainMedia(target, body.content);
           await this.documents().set(`${target.scope}/prompt-ingress/payloads`, `${key}.json`, { ...body, content: repairedContent, admission: undefined });
         }
+        if (current.admission === 'held' && current.cancelRequested !== true && current.externalUncertaintyHold !== undefined) {
+          const settled = this.consumer.resolveExternalSettlement?.(sessionId, agentId, current.externalUncertaintyHold.promptId);
+          if (settled !== undefined) {
+            return this.applyHeldExternalSettlementLocked(target, key, current, settled);
+          }
+        }
         await this.publish(target, current);
         if (waitingSwitch && current.admission === 'waiting_switch') await this.registerSwitchEntry(target, key);
         return current;
@@ -881,11 +889,18 @@ export class PromptIngress {
       if ((current.admission !== 'held' && current.admission !== 'failed') || this.unsettledSubmits.has(progressKey)) {
         return current;
       }
+      if (current.admission === 'held' && current.cancelRequested !== true && current.externalUncertaintyHold !== undefined) {
+        const settled = this.consumer.resolveExternalSettlement?.(sessionId, agentId, current.externalUncertaintyHold.promptId);
+        if (settled !== undefined) {
+          return this.applyHeldExternalSettlementLocked(target, key, current, settled);
+        }
+      }
       const next: Entry = { ...current, owner: this.owner, admission: 'restoring', error: undefined, duplicateOf: undefined, externalUncertaintyHold: undefined };
       await this.publish(target, next);
       return next;
     });
     const uncertaintyToken = this.externalUncertaintyToken(sessionId, agentId, promptId);
+    this.clearExternalReconcileRetry(uncertaintyToken);
     this.heldExternalUncertainties.delete(uncertaintyToken);
     this.pendingExternalReconciliations.delete(uncertaintyToken);
     if (resumed.owner === this.owner && resumed.admission === 'restoring') this.schedule(target, resumed);
@@ -909,6 +924,7 @@ export class PromptIngress {
       return next;
     });
     const uncertaintyToken = this.externalUncertaintyToken(sessionId, agentId, promptId);
+    this.clearExternalReconcileRetry(uncertaintyToken);
     this.heldExternalUncertainties.delete(uncertaintyToken);
     this.pendingExternalReconciliations.delete(uncertaintyToken);
     if (entry === undefined || entry.admission === 'admitted') return undefined;
@@ -1091,14 +1107,101 @@ export class PromptIngress {
       : { ...base, delivery_state: 'queued', delivery_reason: settlement.deliveryReason };
   }
 
+  private clearExternalReconcileRetry(token: string): void {
+    const timer = this.externalReconcileRetryTimers.get(token);
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    this.externalReconcileRetryTimers.delete(token);
+  }
+
+  private async applyHeldExternalSettlementLocked(
+    target: Target,
+    key: string,
+    current: Entry,
+    settlement: ExternalUncertaintySettlement,
+  ): Promise<Entry> {
+    const promptId = current.externalUncertaintyHold?.promptId ?? current.body.prompt_id!;
+    const storedBase = await this.documents().get<PromptIngressResult>(`${target.scope}/prompt-ingress/results`, `${key}.json`);
+    const baseReceipt: PromptIngressResult = storedBase ?? {
+      prompt_id: promptId,
+      user_message_id: promptId,
+      status: 'queued',
+      content: (await this.payload(target, key)).content,
+      created_at: current.createdAt,
+      append_timing: current.body.append_timing ?? 'agent_idle',
+      revision: 0,
+    };
+    const resolved = this.buildResolvedExternalReceipt(baseReceipt, settlement);
+    await this.documents().set(`${target.scope}/prompt-ingress/results`, `${key}.json`, resolved);
+    const compact: PromptIngressResult = { ...resolved, content: this.preview(resolved.content), resolved_parts: undefined };
+    const admitted: Entry = {
+      ...current,
+      owner: this.owner,
+      result: compact,
+      admission: 'admitted',
+      error: undefined,
+      externalUncertaintyHold: undefined,
+    };
+    await this.publish(target, admitted);
+    const token = this.externalUncertaintyToken(target.sessionId, current.agentId, promptId);
+    this.clearExternalReconcileRetry(token);
+    this.pendingExternalReconciliations.delete(token);
+    this.heldExternalUncertainties.delete(token);
+    return admitted;
+  }
+
+  async reconcilePersistedExternalHolds(
+    sessionId: string,
+    agentId: string,
+    resolveSettlement: (promptId: string) => ExternalUncertaintySettlement | undefined,
+  ): Promise<void> {
+    if (this.closed) return;
+    let target: Target;
+    try {
+      target = await this.target(sessionId, agentId);
+    } catch {
+      return;
+    }
+    const index = await this.documents().get<Index>(`${target.scope}/prompt-ingress`, INDEX_KEY).catch(() => undefined);
+    if (index === undefined || index.next <= 0) return;
+    const totalPages = Math.ceil(index.next / PAGE_SIZE);
+    for (let pageNumber = 0; pageNumber < totalPages; pageNumber += 1) {
+      if (this.closed) return;
+      const page = await this.readPageOrRebuild(target, pageNumber).catch(() => undefined);
+      for (const key of page?.keys ?? []) {
+        if (this.closed || key === null || key === undefined) continue;
+        const entry = await this.read(target, key).catch(() => undefined);
+        if (
+          entry === undefined ||
+          entry.agentId !== agentId ||
+          entry.admission !== 'held' ||
+          entry.cancelRequested === true ||
+          entry.externalUncertaintyHold === undefined
+        ) {
+          continue;
+        }
+        const promptId = entry.externalUncertaintyHold.promptId;
+        const token = this.externalUncertaintyToken(sessionId, agentId, promptId);
+        const progressKey = `${target.scope}/${key}`;
+        this.heldExternalUncertainties.set(token, { target, key, progressKey });
+        const settlement = resolveSettlement(promptId);
+        if (settlement !== undefined) {
+          await this.reconcileExternalUncertainty(sessionId, agentId, promptId, settlement);
+        }
+      }
+    }
+  }
+
   async reconcileExternalUncertainty(
     sessionId: string,
     agentId: string,
     promptId: string,
     settlement: ExternalUncertaintySettlement,
+    attempt = 0,
   ): Promise<void> {
     if (this.closed) return;
     const token = this.externalUncertaintyToken(sessionId, agentId, promptId);
+    this.clearExternalReconcileRetry(token);
     const tracked = this.inFlightDurableSteers.get(token) ?? this.heldExternalUncertainties.get(token);
     if (tracked === undefined) return;
     this.pendingExternalReconciliations.set(token, settlement);
@@ -1116,7 +1219,6 @@ export class PromptIngress {
         const current = await this.read(tracked.target, tracked.key);
         if (
           current === undefined ||
-          current.owner !== this.owner ||
           current.admission !== 'held' ||
           current.cancelRequested === true ||
           current.externalUncertaintyHold?.promptId !== promptId
@@ -1125,36 +1227,31 @@ export class PromptIngress {
           this.heldExternalUncertainties.delete(token);
           return;
         }
-        const storedBase = await this.documents().get<PromptIngressResult>(`${tracked.target.scope}/prompt-ingress/results`, `${tracked.key}.json`);
-        const baseReceipt: PromptIngressResult = storedBase ?? {
-          prompt_id: promptId,
-          user_message_id: promptId,
-          status: 'queued',
-          content: (await this.payload(tracked.target, tracked.key)).content,
-          created_at: current.createdAt,
-          append_timing: current.body.append_timing ?? 'agent_idle',
-          revision: 0,
-        };
-        const resolved = this.buildResolvedExternalReceipt(baseReceipt, latest);
-        await this.documents().set(`${tracked.target.scope}/prompt-ingress/results`, `${tracked.key}.json`, resolved);
-        const compact: PromptIngressResult = { ...resolved, content: this.preview(resolved.content), resolved_parts: undefined };
-        await this.publish(tracked.target, {
-          ...current,
-          result: compact,
-          admission: 'admitted',
-          error: undefined,
-          externalUncertaintyHold: undefined,
-        });
-        this.pendingExternalReconciliations.delete(token);
-        this.heldExternalUncertainties.delete(token);
+        await this.applyHeldExternalSettlementLocked(tracked.target, tracked.key, current, latest);
       });
     } catch (error) {
       this.core.accessor.get(ILogService).warn('failed to reconcile held external prompt uncertainty', {
         sessionId,
         agentId,
         promptId,
+        attempt,
         error: error instanceof Error ? error.message : String(error),
       });
+      const retryDelaysMs = [500, 2_000, 5_000];
+      const delayMs = retryDelaysMs[attempt];
+      if (delayMs !== undefined && !this.closed) {
+        const timer = setTimeout(() => {
+          this.externalReconcileRetryTimers.delete(token);
+          if (!this.closed) {
+            const latest = this.pendingExternalReconciliations.get(token);
+            if (latest !== undefined) {
+              void this.reconcileExternalUncertainty(sessionId, agentId, promptId, latest, attempt + 1);
+            }
+          }
+        }, delayMs);
+        timer.unref?.();
+        this.externalReconcileRetryTimers.set(token, timer);
+      }
     }
   }
 
@@ -1473,6 +1570,8 @@ export class PromptIngress {
 
   async close(): Promise<void> {
     this.closed = true;
+    for (const timer of this.externalReconcileRetryTimers.values()) clearTimeout(timer);
+    this.externalReconcileRetryTimers.clear();
     this.inFlightDurableSteers.clear();
     this.heldExternalUncertainties.clear();
     this.pendingExternalReconciliations.clear();

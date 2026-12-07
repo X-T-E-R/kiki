@@ -843,6 +843,97 @@ describe('AgentPromptService', () => {
     expect(queued2.deliveryReason).toBeUndefined();
     expect(prompt.list().pending).toEqual([]);
     expect(context.get().filter(entry => entry.id === 'logical-post-turn')).toHaveLength(1);
+    expect(prompt.lookup('late-post-turn')).toMatchObject({
+      phase: 'terminal',
+      steered: true,
+      turnId: 201,
+      terminal: { promptId: 'late-post-turn', turnId: 201, state: 'completed' },
+    });
+  });
+
+  it('attributes late delivered steers to their original turn when a later turn is active and commits durable terminal outcome before flush', async () => {
+    const { prompt, context, setExecutor, externalSteer, externalTurns, dispatcher, eventBus } = harness();
+    setExecutor('codex-app-server');
+    const appendSpy = vi.spyOn(context, 'appendManaged');
+    const orderedEvents: string[] = [];
+    eventBus.subscribe(PromptSteered, () => orderedEvents.push('steered'));
+    eventBus.subscribe(ExecutorHintDelivery, (event) => {
+      if (event.status === 'delivered') orderedEvents.push(`hint:${event.turnId}`);
+    });
+    eventBus.subscribe(PromptOutcomeCommitted, (event) => {
+      if (event.terminal.promptId === 'late-turn-1') {
+        orderedEvents.push(`outcome:${event.terminal.turnId}:${event.terminal.state}`);
+      }
+    });
+
+    const first = await prompt.enqueue({ id: 'turn-1', message: message('first turn') });
+    await first.launched;
+    let firstAttempt: import('#/agent/execution/execution').ExternalSteerAttempt | undefined;
+    externalSteer.mockImplementationOnce(async (_msg, _trailing, attempt) => {
+      firstAttempt = attempt;
+      return 'unknown';
+    });
+    const steered = await prompt.enqueue({ id: 'late-turn-1', userMessageId: 'logical-late-turn-1', message: message('belongs to turn 1') });
+    await prompt.acceptSteer([steered.id]);
+    expect(steered.deliveryReason).toBe('external_retry');
+
+    externalTurns[0]!.finish();
+    await first.completion;
+
+    const second = await prompt.enqueue({ id: 'turn-2', message: message('second turn') });
+    expect((await second.launched)?.id).toBe(201);
+    expect(prompt.list().active?.id).toBe('turn-2');
+
+    firstAttempt!.onReceipt('delivered');
+    await expect(steered.completion).resolves.toMatchObject({ promptId: 'late-turn-1', state: 'completed' });
+    expect(appendSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'logical-late-turn-1' }),
+      expect.objectContaining({ messageId: 'logical-late-turn-1', turnId: 200 }),
+    );
+    expect(orderedEvents).toEqual(['steered', 'hint:200', 'outcome:200:completed']);
+    expect(prompt.lookup('late-turn-1')).toMatchObject({
+      phase: 'terminal',
+      steered: true,
+      turnId: 200,
+      terminal: { promptId: 'late-turn-1', turnId: 200, state: 'completed' },
+    });
+    await dispatcher.flush();
+    externalTurns[1]!.finish();
+    await second.completion;
+  });
+
+  it('persists durable unquarantine on late not_delivered even when work admission is fenced', async () => {
+    const { target, prompt, setExecutor, externalSteer, externalTurns, eventBus } = harness();
+    const workAdmission = target.accessor.get(IWorkAdmissionService);
+    setExecutor('codex-app-server');
+    const queuedHints: ExecutorHintDelivery[] = [];
+    eventBus.subscribe(ExecutorHintDelivery, (event) => {
+      if (event.promptId === 'fenced-late' && event.status === 'queued') queuedHints.push(event);
+    });
+    const active = await prompt.enqueue({ id: 'active', message: message('work') });
+    await active.launched;
+    let capturedAttempt: import('#/agent/execution/execution').ExternalSteerAttempt | undefined;
+    externalSteer.mockImplementationOnce(async (_msg, _trailing, attempt) => {
+      capturedAttempt = attempt;
+      return 'unknown';
+    });
+    const queued = await prompt.enqueue({ id: 'fenced-late', message: message('unquarantine while fenced') });
+    await prompt.acceptSteer([queued.id]);
+    expect(queued.deliveryReason).toBe('external_retry');
+
+    const acquireSpy = vi.spyOn(workAdmission, 'acquire').mockImplementation(() => {
+      throw new Error2(ErrorCodes.WORK_ADMISSION_FENCED, 'server switching');
+    });
+    try {
+      capturedAttempt!.onReceipt('not_delivered');
+      await vi.waitFor(() => expect(queued.deliveryReason).toBe('executor_deferred'));
+      expect(queuedHints).toHaveLength(1);
+    } finally {
+      acquireSpy.mockRestore();
+    }
+    expect(prompt.abort(queued.id)).toBe(true);
+    externalTurns[0]!.finish();
+    await Promise.all([active.completion, queued.completion]);
   });
 
   it('downgrades external_retry on correlated late not_delivered and launches the prompt on the next turn', async () => {

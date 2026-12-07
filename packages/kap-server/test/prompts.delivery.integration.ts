@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer as createHttpServer } from 'node:http';
 import { Readable } from 'node:stream';
@@ -2543,6 +2544,147 @@ describe('server-v2 /api prompts', () => {
         expect(prompt.abort(steerPromptId)).toBe(true);
       }
     } finally {
+      held.finish();
+      executor.mockRestore();
+    }
+  }, 30_000);
+
+  it('recovers a persisted externalUncertaintyHold after transient write failure and restart without re-steering or waking on cold GET', async () => {
+    const baseCore = fixture.server!.core;
+    const profileName = 'durable-ext-restart-recover';
+    baseCore.accessor.get(IAgentProfileRegistry).register({
+      sourceId: profileName,
+      priority: 50,
+      contribution: {
+        profiles: [normalizeAgentProfile({
+          name: profileName,
+          definitionId: `fixture:${profileName}`,
+          executor: 'grok-acp',
+          modelAlias: 'grok-raw',
+          systemPrompt: () => 'DURABLE_EXT_RESTART',
+        })],
+      },
+    });
+    const registry = baseCore.accessor.get(IAgentExecutorRegistry);
+    const originalResolve = registry.resolveExecutable.bind(registry);
+    const held = holdExternalSession();
+    let capturedAttempt: import('@kiki/agent-core-v2').ExternalSteerAttempt | undefined;
+    const steer = vi.fn(async (
+      _message: unknown,
+      _trailing?: unknown,
+      attempt?: import('@kiki/agent-core-v2').ExternalSteerAttempt,
+    ): Promise<boolean | 'unknown'> => {
+      capturedAttempt = attempt;
+      return 'unknown';
+    });
+    const executor = vi.spyOn(registry, 'resolveExecutable').mockImplementation(async (executorId, options): Promise<ResolvedAgentExecutor> => executorId === 'grok-acp' ? {
+      descriptor: { ...registry.get(executorId)!, command: process.execPath, revision: 'fixture' },
+      options: registry.resolve(executorId, options ?? {}).options,
+      provider: {
+        id: 'durable-ext-restart-fixture',
+        protocol: 'acp-v1',
+        validateOptions: value => value as Record<string, string | number | boolean>,
+        validateBinding: binding => ({ ok: true, binding }),
+        create: () => ({ ...held.session, steer }) as unknown as AgentExecutorSession,
+      },
+    } : originalResolve(executorId, options));
+    const documents = baseCore.accessor.get(IAtomicDocumentStore);
+    const originalSet = documents.set.bind(documents);
+    let failNextResultWrite = false;
+    const setSpy = vi.spyOn(documents, 'set').mockImplementation(async (scope, key, value) => {
+      if (failNextResultWrite && scope.endsWith('/prompt-ingress/results')) {
+        failNextResultWrite = false;
+        throw new Error('transient ingress result write failure');
+      }
+      return originalSet(scope, key, value);
+    });
+    try {
+      const id = await createSession(fixture.home!);
+      const root = `/api/sessions/${id}/prompts`;
+      const initial = await call('POST', root, {
+        prompt_id: 'ext-active-restart',
+        profile: profileName,
+        content: [{ type: 'text', text: 'Keep external turn active.' }],
+      });
+      expect(initial.body.code, initial.body.msg).toBe(0);
+      const session = getLiveSessionById(baseCore.accessor, id)!;
+      const scope = session.accessor.get(ISessionContext).scope();
+      const main = session.accessor.get(IAgentLifecycleService).get('main')!;
+      const prompt = main.accessor.get(IAgentPromptService);
+      await vi.waitFor(() => expect(prompt.list().active?.id).toBe('ext-active-restart'));
+
+      const steerPromptId = 'durable-restart-steer';
+      const submitted = await call('POST', root, {
+        admission: 'durable',
+        prompt_id: steerPromptId,
+        delivery_mode: 'steer',
+        content: [{ type: 'text', text: 'Steer before crash.' }],
+      });
+      expect(submitted.body.code, submitted.body.msg).toBe(0);
+      await vi.waitFor(async () => {
+        const current = await call('GET', `${root}/${steerPromptId}?admission=durable`);
+        expect(current.body).toMatchObject({ code: 0, data: { admission: 'held' } });
+      }, { timeout: 5_000 });
+      expect(steer).toHaveBeenCalledTimes(1);
+
+      held.finish();
+      await vi.waitFor(() => expect(prompt.list().active).toBeUndefined(), { timeout: 5_000 });
+
+      failNextResultWrite = true;
+      capturedAttempt!.onReceipt('delivered');
+
+      await vi.waitFor(async () => {
+        const current = await call('GET', `${root}/${steerPromptId}?admission=durable`);
+        expect(current.body).toMatchObject({
+          code: 0,
+          data: { admission: 'admitted', delivery_state: 'steered' },
+        });
+      }, { timeout: 5_000 });
+
+      const waitRetry = await call('POST', root, {
+        prompt_id: steerPromptId,
+        delivery_mode: 'steer',
+        wait: true,
+        content: [{ type: 'text', text: 'Steer before crash.' }],
+      });
+      expect(waitRetry.body).toMatchObject({
+        code: 0,
+        data: { prompt_id: steerPromptId, delivery_state: 'steered', turn_result: { status: 'cancelled' } },
+      });
+      expect(steer).toHaveBeenCalledTimes(1);
+
+      await main.accessor.get(IWireService).flush();
+      await closeSessionById(baseCore.accessor, id);
+      expect(getLiveSessionById(baseCore.accessor, id)).toBeUndefined();
+
+      const reqKey = `${createHash('sha256').update(JSON.stringify(['main', steerPromptId])).digest('hex')}.json`;
+      const persisted = await documents.get<Record<string, unknown>>(`${scope}/prompt-ingress/requests`, reqKey);
+      expect(persisted).toBeDefined();
+      await originalSet(`${scope}/prompt-ingress/requests`, reqKey, {
+        ...persisted,
+        owner: 'previous-server-owner',
+        admission: 'held',
+        result: undefined,
+        error: { code: 40001, message: 'The external delivery result is unknown.' },
+        externalUncertaintyHold: { promptId: steerPromptId },
+      });
+
+      const coldGet = await call('GET', `${root}/${steerPromptId}?admission=durable`);
+      expect(coldGet.body).toMatchObject({ code: 0, data: { admission: 'held' } });
+      expect(getLiveSessionById(baseCore.accessor, id)).toBeUndefined();
+      expect(steer).toHaveBeenCalledTimes(1);
+
+      await baseCore.accessor.get(ISessionManager).resume(id);
+      await vi.waitFor(async () => {
+        const current = await call('GET', `${root}/${steerPromptId}?admission=durable`);
+        expect(current.body).toMatchObject({
+          code: 0,
+          data: { admission: 'admitted', delivery_state: 'steered' },
+        });
+      }, { timeout: 5_000 });
+      expect(steer).toHaveBeenCalledTimes(1);
+    } finally {
+      setSpy.mockRestore();
       held.finish();
       executor.mockRestore();
     }
