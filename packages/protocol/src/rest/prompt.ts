@@ -148,7 +148,7 @@ export type PromptAdmissionState = z.infer<typeof promptAdmissionStateSchema>;
 
 export const promptDeliveryReasonSchema = /* @__PURE__ */ z.enum([
   'target_changed', 'prompt_no_longer_pending', 'steer_rejected', 'external_retry',
-  'model_switch_boundary', 'no_active_turn', 'executor_deferred',
+  'model_switch_boundary', 'no_active_turn', 'executor_deferred', 'interrupted_turn',
 ]);
 export type PromptDeliveryReason = z.infer<typeof promptDeliveryReasonSchema>;
 

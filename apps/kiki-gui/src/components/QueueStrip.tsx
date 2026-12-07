@@ -48,7 +48,14 @@ import { parseSelectionCarryovers, selectionCarryoverPreviewText } from '@kiki/s
 import type { MediaRef } from '@kiki/session-core/composer/media';
 import { isOrdinaryQueueItem, replaceAgentRefs, type QueuedPromptPreview, type TranscriptDetailStatus } from '@kiki/session-core/session';
 import type { TranscriptGlobalEntityCoverage } from '@kiki/transcript';
-import { mergeSessionQueueRows, pendingModelSwitchChange, resolveModelSwitchQueueIndex, type SessionQueueRow } from '@kiki/session-core/session/modelSwitchQueue';
+import {
+  pendingModelSwitchChange,
+  projectSessionQueue,
+  resolveCanonicalMoveTargetIndex,
+  resolveModelSwitchQueueIndex,
+  type ProjectedSessionQueueRow,
+  type SessionQueueBand,
+} from '@kiki/session-core/session/modelSwitchQueue';
 import { useI18n } from '../i18n';
 import type { QueuedModelSwitch } from '../lib/client';
 import { useCoarsePointer } from '../lib/layoutHooks';
@@ -154,11 +161,15 @@ function QueueMediaItem({
 export function QueueHeaderSummary({
   count,
   heldCount = 0,
+  reviewCount = 0,
+  waitingCount = 0,
   first,
 }: {
   readonly count: number;
   readonly heldCount?: number;
-  /** Next prompt in drain order: what the collapsed bar previews, and when it sends. */
+  readonly reviewCount?: number;
+  readonly waitingCount?: number;
+  /** Next eligible prompt in drain order; absent when all queued prompts are waiting or need review. */
   readonly first?: Pick<QueuedPromptPreview, 'text' | 'presentation' | 'media'> & {
     readonly timing?: DeferredAppendTiming;
     readonly cronDeliveryMode?: CronDeliveryMode;
@@ -180,6 +191,16 @@ export function QueueHeaderSummary({
       {count > 0 ? (
         <span data-queue-count className="shrink-0 font-normal text-section-ink tabular-nums">
           {tp('composer.queueStack.count', count)}
+        </span>
+      ) : null}
+      {reviewCount > 0 ? (
+        <span data-queue-review-count className="shrink-0 font-normal text-attention tabular-nums">
+          {t('queue.reviewSummary', { count: reviewCount })}
+        </span>
+      ) : null}
+      {first === undefined && waitingCount > 0 ? (
+        <span data-queue-waiting-count className="shrink-0 font-normal text-ink-soft tabular-nums">
+          {t('queue.waitingSummary', { count: waitingCount })}
         </span>
       ) : null}
       {heldCount > 0 ? (
@@ -345,34 +366,60 @@ export function QueueStrip({
     promptId: string; pointerId: number; x: number; y: number; active: boolean;
   } | null>(null);
   const armTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // Drag reorder: the dragged row's id plus the insertion slot (in pre-removal
-  // terms, 0..rows.length) the pointer currently hovers.
+  // Drag reorder: the dragged row's id plus the stable row anchor and side
+  // the pointer currently hovers (resolved back to canonical queueOrder index).
   const [dragId, setDragId] = useState<string | null>(null);
-  const [dropSlot, setDropSlot] = useState<number | null>(null);
-  // One drain order over both kinds: messages keep their state order, a
-  // switch claims its engine-assigned shared slot. A message move's target
-  // index is then the very index the engine splices by.
-  const rows = useMemo<readonly SessionQueueRow[]>(
-    () => mergeSessionQueueRows(
-      items.map((item) => ({ promptId: item.promptId, queuePosition: item.queuePosition })),
-      (modelSwitches ?? [])
-        .filter((entry) => entry.queueIndex >= 0)
-        .map((entry) => ({
-          operationId: entry.input.operationId,
-          queueIndex: resolveModelSwitchQueueIndex(entry.input.operationId, entry.queueIndex, queuedPromptMeta),
+  const [dropTarget, setDropTarget] = useState<{ readonly targetId: string; readonly placement: 'before' | 'after' } | null>(null);
+  const projection = useMemo(
+    () =>
+      projectSessionQueue({
+        messages: items.map((item) => ({
+          promptId: item.promptId,
+          queuePosition: item.queuePosition,
+          appendTiming: item.appendTiming,
+          deliveryReason: item.deliveryReason,
+          steerAccepted: item.steerAccepted,
         })),
-    ),
-    [items, modelSwitches, queuedPromptMeta],
+        switches: (modelSwitches ?? [])
+          .filter((entry) => entry.queueIndex >= 0)
+          .map((entry) => ({
+            operationId: entry.input.operationId,
+            queueIndex: resolveModelSwitchQueueIndex(entry.input.operationId, entry.queueIndex, queuedPromptMeta),
+            state: entry.receipt.state,
+            quarantineReason: entry.quarantineReason,
+          })),
+        tasks: agentRefTasks,
+        editingItemId: editingPromptId,
+        isTimingReady: agentRefTasks === undefined && timingReady !== undefined ? timingReady : undefined,
+      }),
+    [items, modelSwitches, queuedPromptMeta, agentRefTasks, editingPromptId, timingReady],
   );
+  const rows = projection.rows;
   const itemById = useMemo(() => new Map(items.map((item) => [item.promptId, item])), [items]);
   const idleIds = useMemo(() => new Set(items.filter((item) => item.originKind === 'cron_job' && !item.steerAccepted && item.cronDeliveryMode === 'idle').map((item) => item.promptId)), [items]);
-  const sendOrderIndexes = rows.flatMap((row, index) => row.kind === 'message' && idleIds.has(row.promptId) ? [] : [index]);
+  const bandRows = useMemo<Readonly<Record<SessionQueueBand, readonly ProjectedSessionQueueRow[]>>>(() => {
+    const ready: ProjectedSessionQueueRow[] = [];
+    const waiting: ProjectedSessionQueueRow[] = [];
+    const review: ProjectedSessionQueueRow[] = [];
+    for (const row of rows) {
+      if (row.kind === 'message' && idleIds.has(row.itemId)) continue;
+      if (row.band === 'ready') ready.push(row);
+      else if (row.band === 'waiting') waiting.push(row);
+      else review.push(row);
+    }
+    return { ready, waiting, review };
+  }, [rows, idleIds]);
+  const displayedRows = useMemo<readonly ProjectedSessionQueueRow[]>(
+    () => [...bandRows.ready, ...bandRows.waiting, ...bandRows.review],
+    [bandRows],
+  );
+  const showBandHeaders = bandRows.waiting.length > 0 || bandRows.review.length > 0;
   const switchById = useMemo(
     () => new Map((modelSwitches ?? []).map((entry) => [entry.input.operationId, entry])),
     [modelSwitches],
   );
   const rowKeys = useMemo(
-    () => new Set(rows.map((row) => (row.kind === 'message' ? row.promptId : row.operationId))),
+    () => new Set(rows.map((row) => row.itemId)),
     [rows],
   );
   useEffect(() => {
@@ -414,10 +461,12 @@ export function QueueStrip({
   // HTML5 drag never fires on a touch screen: outside sort mode the grips
   // stay hidden there, and the header's sort toggle is the way in.
   const gripsVisible = draggable && (!coarsePointer || sortMode);
-  // Edit hold: the edited row and every row behind it wait for the edit.
+  // Edit hold: the edited row always waits; rows behind it wait only when the
+  // edited row would otherwise be eligible right now (matching narrow editHold).
   const editIndex = editingPromptId === undefined
     ? -1
-    : rows.findIndex((row) => row.kind === 'message' && row.promptId === editingPromptId);
+    : rows.findIndex((row) => row.kind === 'message' && row.itemId === editingPromptId);
+  const editBlocksTail = editIndex >= 0 && projection.editHoldBlocksTail;
 
   const run = (promptId: string, action: (promptId: string) => Promise<void> | void) => {
     if (pendingIds.includes(promptId)) return;
@@ -443,17 +492,27 @@ export function QueueStrip({
     run(promptId, onRemove);
   };
 
-  const moveBy = (promptId: string, index: number, delta: -1 | 1) => {
+  const moveBy = (promptId: string, delta: -1 | 1) => {
     if (onMove === undefined || interactionLocked) return;
-    const targetIndex = sendOrderIndexes[sendOrderIndexes.indexOf(index) + delta];
-    if (targetIndex === undefined) return;
+    const visualIndex = displayedRows.findIndex((row) => row.kind === 'message' && row.itemId === promptId);
+    if (visualIndex < 0) return;
+    const neighbor = displayedRows[visualIndex + delta];
+    if (neighbor === undefined) return;
+    const targetIndex = resolveCanonicalMoveTargetIndex(
+      rows,
+      promptId,
+      neighbor.itemId,
+      delta < 0 ? 'before' : 'after',
+    );
+    const fromIndex = rows.findIndex((row) => row.kind === 'message' && row.itemId === promptId);
+    if (targetIndex === undefined || fromIndex < 0 || targetIndex === fromIndex) return;
     run(promptId, (id) => onMove(id, targetIndex));
   };
 
   const clearDrag = () => {
     pointerDragRef.current = null;
     setDragId(null);
-    setDropSlot(null);
+    setDropTarget(null);
   };
 
   // Keep internal sorting out of native HTML5/OLE drag-and-drop: on Windows
@@ -466,7 +525,9 @@ export function QueueStrip({
     pointerDragRef.current = { promptId, pointerId: event.pointerId, x: event.clientX, y: event.clientY, active: false };
   };
 
-  const pointerSlot = (event: PointerEvent<HTMLButtonElement>): number | null => {
+  const pointerDropTarget = (
+    event: PointerEvent<HTMLButtonElement>,
+  ): { readonly targetId: string; readonly placement: 'before' | 'after' } | null => {
     const list = listRef.current;
     if (list === null) return null;
     const rect = list.getBoundingClientRect();
@@ -474,11 +535,21 @@ export function QueueStrip({
     const viewport = list.closest<HTMLElement>('.composer-header-scroll')?.getBoundingClientRect();
     if (viewport !== undefined && (event.clientY < viewport.top || event.clientY > viewport.bottom)) return null;
     const rowElements = Array.from(list.querySelectorAll<HTMLElement>('[data-queue-item], [data-queue-model-switch]'));
-    const index = rowElements.findIndex((element) => {
+    if (rowElements.length === 0) return null;
+    const hit = rowElements.find((element) => {
       const box = element.getBoundingClientRect();
       return event.clientY < box.top + box.height / 2;
     });
-    return index < 0 ? rows.length : Number(rowElements[index]!.dataset['queueIndex']);
+    if (hit !== undefined) {
+      const targetId = hit.dataset['queueItem'] ?? hit.dataset['queueModelSwitch'];
+      return targetId === undefined ? null : { targetId, placement: 'before' };
+    }
+    if (!showBandHeaders && rows.length > 0) {
+      return { targetId: rows.at(-1)!.itemId, placement: 'after' };
+    }
+    const last = rowElements.at(-1)!;
+    const targetId = last.dataset['queueItem'] ?? last.dataset['queueModelSwitch'];
+    return targetId === undefined ? null : { targetId, placement: 'after' };
   };
 
   const handlePointerMove = (event: PointerEvent<HTMLButtonElement>) => {
@@ -493,24 +564,23 @@ export function QueueStrip({
       if (event.clientY < rect.top + 24) scroll.scrollTop -= 12;
       else if (event.clientY > rect.bottom - 24) scroll.scrollTop += 12;
     }
-    setDropSlot(pointerSlot(event));
+    setDropTarget(pointerDropTarget(event));
   };
 
   const handlePointerUp = (event: PointerEvent<HTMLButtonElement>) => {
     const drag = pointerDragRef.current;
     if (drag === null || drag.pointerId !== event.pointerId) return;
-    const from = rows.findIndex((row) => row.kind === 'message' && row.promptId === drag.promptId);
-    const slot = drag.active ? pointerSlot(event) : null;
+    const target = drag.active ? pointerDropTarget(event) : null;
     clearDrag();
     if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
-    if (onMove === undefined || interactionLocked || editingPromptId === drag.promptId || from < 0 || slot === null) return;
-    // The engine's target index counts the list AFTER the row is lifted out.
-    const targetIndex = slot > from ? slot - 1 : slot;
-    if (targetIndex === from) return;
+    if (onMove === undefined || interactionLocked || editingPromptId === drag.promptId || target === null) return;
+    const targetIndex = resolveCanonicalMoveTargetIndex(rows, drag.promptId, target.targetId, target.placement);
+    const fromIndex = rows.findIndex((row) => row.kind === 'message' && row.itemId === drag.promptId);
+    if (targetIndex === undefined || fromIndex < 0 || targetIndex === fromIndex) return;
     run(drag.promptId, (id) => onMove(id, targetIndex));
   };
 
-  const handleKeyDown = (event: KeyboardEvent, promptId: string, index: number) => {
+  const handleKeyDown = (event: KeyboardEvent, promptId: string) => {
     if (event.key === 'Escape' && pointerDragRef.current !== null) {
       event.preventDefault();
       event.stopPropagation();
@@ -519,24 +589,22 @@ export function QueueStrip({
       return;
     } else if (event.key === 'ArrowUp') {
       event.preventDefault();
-      moveBy(promptId, index, -1);
+      moveBy(promptId, -1);
     } else if (event.key === 'ArrowDown') {
       event.preventDefault();
-      moveBy(promptId, index, 1);
+      moveBy(promptId, 1);
     }
   };
 
   const rowNodes: ReactNode[] = [];
   const idleNodes: ReactNode[] = [];
-  rows.forEach((row, index) => {
-    if (dropSlot === index) {
-      rowNodes.push(<li key={`drop-${index}`} aria-hidden className="pointer-events-none mx-1 h-0.5 rounded-full bg-accent" />);
-    }
+  const renderRow = (row: ProjectedSessionQueueRow, rankInBand: number | undefined): ReactNode => {
+    const index = row.canonicalIndex;
     if (row.kind === 'modelSwitch') {
-      const entry = switchById.get(row.operationId);
-      if (entry === undefined) return;
-      const pending = pendingIds.includes(row.operationId);
-      const waitsForEdit = editIndex >= 0 && index > editIndex;
+      const entry = switchById.get(row.itemId);
+      if (entry === undefined) return null;
+      const pending = pendingIds.includes(row.itemId);
+      const waitsForEdit = row.editHeld && editBlocksTail;
       const change = pendingModelSwitchChange({
         from: resolveModelId?.(entry.receipt.fromModel) ?? entry.receipt.fromModel,
         to: resolveModelId?.(entry.input.model) ?? entry.input.model,
@@ -547,11 +615,14 @@ export function QueueStrip({
       const effort = entry.input.thinking === null ? t('composer.execution.defaultEffort') : entry.input.thinking ?? '';
       const pendingLabel = t(change === 'model' ? 'modelSwitch.pendingLine' : `modelSwitch.pendingLine.${change}` as I18nKey,
         { model: entry.receipt.toModel, effort, mode: t(`modelSwitch.modeName.${entry.input.mode}` as I18nKey) });
-      rowNodes.push(
+      return (
         <li
-          key={`switch-${row.operationId}`}
-          data-queue-model-switch={row.operationId}
+          key={`switch-${row.itemId}`}
+          data-queue-model-switch={row.itemId}
           data-queue-index={index}
+          data-queue-band={row.band}
+          data-queue-next={row.id === projection.nextToRunId ? '' : undefined}
+          data-queue-quarantine={row.quarantineReason}
           data-model-switch-state={entry.receipt.state}
           data-queue-waits-edit={waitsForEdit ? '' : undefined}
           className="anim-enter group flex min-h-8 items-center gap-2 rounded-md px-1.5 py-0.5 transition-colors duration-[var(--kiki-motion-quick)] hover:bg-ink/[0.04] focus-within:bg-ink/[0.04]"
@@ -560,7 +631,7 @@ export function QueueStrip({
               numbers line up; a control item does not reorder. */}
           {gripsVisible ? <span aria-hidden className={sortMode ? 'h-11 w-11 shrink-0' : 'h-5 w-4 shrink-0'} /> : null}
           <span aria-hidden className="w-4 shrink-0 text-right text-[12px] text-ink-faint tabular-nums">
-            {sendOrderIndexes.indexOf(index) + 1}
+            {rankInBand !== undefined ? rankInBand : '·'}
           </span>
           <Icon name="arrowRight" size={12} className="shrink-0 text-ink-faint" />
           <span className="min-w-0 flex-1 truncate text-[13px] text-ink-soft" title={entry.input.model}>
@@ -573,6 +644,11 @@ export function QueueStrip({
               )
               : pendingLabel}
           </span>
+          {row.quarantineReason === 'interrupted_turn' ? (
+            <span data-queue-quarantine-badge="interrupted_turn" className="shrink-0 rounded-[4px] bg-attention/10 px-1.5 py-0.5 text-[11px] text-attention">
+              {t('queue.quarantine.interruptedTurn')}
+            </span>
+          ) : null}
           {waitsForEdit ? (
             <span data-queue-waits-hint className="shrink-0 text-[12px] text-ink-faint">
               {t('queue.waitsForEdit')}
@@ -580,11 +656,11 @@ export function QueueStrip({
           ) : null}
           {entry.receipt.state === 'pending' ? (
             <span data-queue-model-switch-actions className="ml-auto flex shrink-0 items-center gap-0.5">
-              {onEditModelSwitch !== undefined ? (
+              {onEditModelSwitch !== undefined && row.quarantineReason === undefined ? (
                 <button
                   type="button"
                   disabled={pending}
-                  onClick={() => { onEditModelSwitch(row.operationId); }}
+                  onClick={() => { onEditModelSwitch(row.itemId); }}
                   className="h-7 rounded-md px-2 text-[12px] font-normal text-ink-soft transition-colors duration-[var(--kiki-motion-quick)] hover:bg-ink/[0.05] hover:text-ink disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-selected-ink/40 focus-visible:outline-none"
                 >
                   {t('modelSwitch.action.edit')}
@@ -594,7 +670,7 @@ export function QueueStrip({
                 <button
                   type="button"
                   disabled={pending}
-                  onClick={() => { run(row.operationId, (id) => onCancelModelSwitch(id)); }}
+                  onClick={() => { run(row.itemId, (id) => onCancelModelSwitch(id)); }}
                   className="h-7 rounded-md px-2 text-[12px] font-normal text-ink-soft transition-colors duration-[var(--kiki-motion-quick)] hover:bg-ink/[0.05] hover:text-ink disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-selected-ink/40 focus-visible:outline-none"
                 >
                   {t('modelSwitch.action.cancel')}
@@ -602,18 +678,18 @@ export function QueueStrip({
               ) : null}
             </span>
           ) : null}
-        </li>,
+        </li>
       );
-      return;
     }
-    const item = itemById.get(row.promptId);
-    if (item === undefined) return;
+    const item = itemById.get(row.itemId);
+    if (item === undefined) return null;
     const pending = pendingIds.includes(item.promptId);
     const isEditing = editingPromptId === item.promptId;
     const editLocked = editingPromptId !== undefined && !isEditing;
     const armed = armedRemoveId === item.promptId;
+    const quarantined = row.quarantineReason !== undefined;
     // Priority cron deliveries do not wait for the ordinary queue's edit hold.
-    const waitsForEdit = isOrdinaryQueueItem(item) && editIndex >= 0 && index > editIndex;
+    const waitsForEdit = isOrdinaryQueueItem(item) && row.editHeld && !isEditing;
     const timing = item.appendTiming ?? 'agent_idle';
     const controls = item.runtimeControls;
     const controlProfile = controls?.profile ?? controls?.execution?.profile;
@@ -624,25 +700,19 @@ export function QueueStrip({
       controlModel === undefined ? undefined : resolveModelId?.(controlModel) ?? controlModel,
       controlThinking,
     ].filter((value): value is string => value !== undefined);
-    // A scheduled prompt the engine holds outside the ordinary send order:
-    // `idle` and `steer`. Its row is here so its text is readable, not because
-    // it is one of the messages the user is waiting to send — so it carries
-    // the timing that holds it instead of the per-message timing picker, and
-    // none of the controls that would re-order or rush it. The same predicate
-    // the composer header counts with, so a row and the count cannot disagree.
     const held = !isOrdinaryQueueItem(item);
-    // Idle timing belongs to the leading region, not to each occurrence row.
     const idle = idleIds.has(item.promptId);
     const effectiveCronMode = item.steerAccepted ? 'steer' : item.cronDeliveryMode;
     const heldMode = held && !idle ? effectiveCronMode : undefined;
-    // A `queue` cron record really is in the user's send order, so it keeps
-    // the same drag handle, timing picker and Send now as a typed message.
-    const reordering = draggable && !held;
-    (idle ? idleNodes : rowNodes).push(
+    const reordering = draggable && !held && !quarantined;
+    return (
       <li
         key={item.promptId}
         data-queue-item={item.promptId}
         data-queue-index={index}
+        data-queue-band={row.band}
+        data-queue-next={row.id === projection.nextToRunId ? '' : undefined}
+        data-queue-quarantine={row.quarantineReason}
         data-queue-held={held ? effectiveCronMode : undefined}
         data-queue-waits-edit={waitsForEdit ? '' : undefined}
         className={`anim-enter group flex min-h-8 flex-wrap items-center gap-2 rounded-md px-1.5 py-0.5 transition-colors duration-[var(--kiki-motion-quick)] ${
@@ -658,7 +728,7 @@ export function QueueStrip({
             onPointerCancel={clearDrag}
             onLostPointerCapture={clearDrag}
             style={{ touchAction: 'none' }}
-            onKeyDown={(event) => { handleKeyDown(event, item.promptId, index); }}
+            onKeyDown={(event) => { handleKeyDown(event, item.promptId); }}
             disabled={pending || interactionLocked || isEditing}
             title={t('queue.dragHandleTitle')}
             aria-label={t('queue.dragHandleAria')}
@@ -668,17 +738,16 @@ export function QueueStrip({
           >
             <Icon name="grip" size={sortMode ? 16 : 12} />
           </button>
+        ) : gripsVisible && !idle ? (
+          <span aria-hidden className={sortMode ? 'h-11 w-11 shrink-0' : 'h-5 w-4 shrink-0'} />
         ) : null}
         {idle ? null : <span aria-hidden className="w-4 shrink-0 text-right text-[12px] text-ink-faint tabular-nums">
-          {sendOrderIndexes.indexOf(index) + 1}
+          {rankInBand !== undefined ? rankInBand : '·'}
         </span>}
         {item.originKind === 'cron_job' ? (
           <details className="group/cron min-w-0 flex-1 basis-36 text-[13px] text-ink">
             <summary className="flex cursor-pointer items-center gap-2 rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-selected-ink/40">
               <span className="shrink-0 rounded bg-ink/[0.05] px-1.5 py-0.5 text-[11px] text-ink-soft">{t('transcript.marker.cron')}</span>
-              {/* Only a held row is marked, and held means the record carries a
-                  mode; a legacy or `queue` record is in the ordinary FIFO and is
-                  shown as one, because that is still where it is. */}
               {heldMode === undefined
                 ? null
                 : <span data-queue-held-mode className="shrink-0 text-[11px] text-ink-faint">
@@ -715,17 +784,28 @@ export function QueueStrip({
             {controlParts.join(' · ')}
           </span>
         ) : null}
+        {row.quarantineReason !== undefined ? (
+          <span
+            data-queue-quarantine-badge={row.quarantineReason}
+            className="shrink-0 rounded-[4px] bg-attention/10 px-1.5 py-0.5 text-[11px] text-attention"
+          >
+            {t(row.quarantineReason === 'external_retry' ? 'queue.quarantine.externalRetry' : 'queue.quarantine.interruptedTurn')}
+          </span>
+        ) : row.band === 'waiting' && !isEditing && !held && !armed && touchOpenId !== item.promptId ? (
+          <span
+            data-queue-waiting-timing={timing}
+            className="shrink-0 text-[11px] text-ink-faint group-hover:hidden"
+          >
+            {t(TIMING_SHORT_KEY[timing])}
+          </span>
+        ) : null}
         {isEditing ? (
           <span data-queue-edit-status className="shrink-0 text-[12px] text-ink-soft">
-            {/* The edited prompt's own start condition, so a met condition
-                ("after subagents" and they are done) reads as ready, not stuck. */}
             {timingReady?.(timing) === true
               ? t('queue.editReady')
               : t('queue.editWaiting', { timing: t(TIMING_SHORT_KEY[timing]) })}
           </span>
         ) : sortMode ? (
-          // Reorder-only mode: the row's actions rest until Done, so a drag
-          // never starts on a button.
           waitsForEdit ? (
             <span data-queue-waits-hint className="shrink-0 text-[12px] text-ink-faint">
               {t('queue.waitsForEdit')}
@@ -749,10 +829,10 @@ export function QueueStrip({
           ) : null}
           <span
             data-queue-row-actions
-            data-shown={armed || touchOpenId === item.promptId ? '' : undefined}
+            data-shown={armed || touchOpenId === item.promptId || quarantined ? '' : undefined}
             className="dock-reveal ml-auto flex shrink-0 items-center gap-0.5"
           >
-            {onChangeTiming !== undefined && !held ? (
+            {onChangeTiming !== undefined && !held && !quarantined ? (
               <SearchableSelect
                 ariaLabel={t('queue.timingAria')}
                 triggerData={{ 'data-timing-picker': item.promptId }}
@@ -761,20 +841,20 @@ export function QueueStrip({
                 value={item.appendTiming ?? 'agent_idle'}
                 align="end"
                 placement="above"
-                options={QUEUE_TIMINGS.map((timing) => ({
-                  value: timing,
-                  label: t(TIMING_SHORT_KEY[timing]),
-                  dataAttrs: { 'data-timing': timing },
+                options={QUEUE_TIMINGS.map((optionTiming) => ({
+                  value: optionTiming,
+                  label: t(TIMING_SHORT_KEY[optionTiming]),
+                  dataAttrs: { 'data-timing': optionTiming },
                 }))}
                 onChange={(next) => {
-                  const timing = next as DeferredAppendTiming;
-                  if (timing === (item.appendTiming ?? 'agent_idle')) return;
-                  run(item.promptId, (id) => onChangeTiming(id, timing));
+                  const nextTiming = next as DeferredAppendTiming;
+                  if (nextTiming === (item.appendTiming ?? 'agent_idle')) return;
+                  run(item.promptId, (id) => onChangeTiming(id, nextTiming));
                 }}
                 buttonClassName="flex h-7 items-center gap-1 rounded-md border border-transparent bg-transparent px-1.5 text-[12px] text-ink-soft transition-colors duration-[var(--kiki-motion-quick)] hover:bg-ink/[0.05] hover:text-ink disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-selected-ink/40 focus-visible:outline-none"
               />
             ) : null}
-            {onEdit !== undefined && !held && item.originKind !== 'cron_job' && (item.text !== '' || (item.media?.length ?? 0) > 0) ? (
+            {onEdit !== undefined && !held && !quarantined && item.originKind !== 'cron_job' && (item.text !== '' || (item.media?.length ?? 0) > 0) ? (
               <button
                 type="button"
                 disabled={pending || editLocked}
@@ -786,21 +866,17 @@ export function QueueStrip({
                 {t('sv.queueEdit')}
               </button>
             ) : null}
-            {/* A held job gets no send now and no note saying why. Its badge
-                and its timing chip already say what it is, and a greyed-out
-                control beside a real one reads as a broken row rather than as
-                a deliberate one. Remove stays: the record is real work that
-                can be withdrawn. */}
             {held ? null : (
               <button
                 type="button"
+                data-queue-retry-action={row.quarantineReason === 'external_retry' ? '' : undefined}
                 disabled={pending || sendNowDisabled || sendNowUnavailable !== undefined}
                 onClick={() => { run(item.promptId, onSendNow); }}
                 title={sendNowDisabled ? t('sv.sendPaused') : sendNowUnavailable ?? t('sv.queueSendNowTitle')}
-                aria-label={t('sv.queueSendNow')}
+                aria-label={row.quarantineReason === 'external_retry' ? t('queue.retryAction') : t('sv.queueSendNow')}
                 className="h-7 rounded-md px-2 text-[12px] font-normal text-ink transition-colors duration-[var(--kiki-motion-quick)] hover:bg-ink/[0.05] disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-selected-ink/40 focus-visible:outline-none"
               >
-                {t('sv.queueSendNow')}
+                {row.quarantineReason === 'external_retry' ? t('queue.retryAction') : t('sv.queueSendNow')}
               </button>
             )}
             <button
@@ -815,23 +891,58 @@ export function QueueStrip({
                 }
               }}
               title={armed ? t('queue.removeConfirmTitle') : t('sv.queueRemoveTitle')}
-              aria-label={armed ? t('queue.removeConfirm') : t('sv.queueRemove')}
+              aria-label={armed ? t('queue.removeConfirm') : quarantined ? t('queue.discardAction') : t('sv.queueRemove')}
               className={`h-7 rounded-md px-2 text-[12px] font-normal transition-colors disabled:opacity-50 focus-visible:ring-2 focus-visible:outline-none ${
                 armed
                   ? 'bg-danger/10 text-danger hover:bg-danger/15 focus-visible:ring-danger/50'
                   : 'text-ink-soft hover:bg-ink/[0.05] hover:text-ink focus-visible:ring-selected-ink/40'
               }`}
             >
-              {armed ? t('queue.removeConfirm') : t('sv.queueRemove')}
+              {armed ? t('queue.removeConfirm') : quarantined ? t('queue.discardAction') : t('sv.queueRemove')}
             </button>
           </span>
           </>
         )}
-      </li>,
+      </li>
     );
-  });
-  if (dropSlot === rows.length) {
-    rowNodes.push(<li key="drop-end" aria-hidden className="pointer-events-none mx-1 h-0.5 rounded-full bg-accent" />);
+  };
+
+  for (const row of rows) {
+    if (row.kind === 'message' && idleIds.has(row.itemId)) {
+      const node = renderRow(row, undefined);
+      if (node !== null) idleNodes.push(node);
+    }
+  }
+
+  const bandOrder: readonly SessionQueueBand[] = ['ready', 'waiting', 'review'];
+  for (const band of bandOrder) {
+    const members = bandRows[band];
+    if (members.length === 0) continue;
+    if (showBandHeaders) {
+      rowNodes.push(
+        <li
+          key={`band-${band}`}
+          aria-hidden
+          data-queue-band-header={band}
+          className={`flex items-center gap-1.5 px-1.5 pt-1.5 pb-0.5 text-[11px] font-normal first:pt-0 ${
+            band === 'review' ? 'text-attention' : 'text-ink-faint'
+          }`}
+        >
+          <span>{t(`queue.band.${band}` as I18nKey)}</span>
+          <span className="tabular-nums opacity-70">{members.length}</span>
+        </li>,
+      );
+    }
+    members.forEach((row, indexInBand) => {
+      if (dropTarget !== null && dropTarget.placement === 'before' && dropTarget.targetId === row.itemId) {
+        rowNodes.push(<li key={`drop-before-${row.itemId}`} aria-hidden className="pointer-events-none mx-1 h-0.5 rounded-full bg-accent" />);
+      }
+      const node = renderRow(row, band === 'ready' ? indexInBand + 1 : undefined);
+      if (node !== null) rowNodes.push(node);
+      if (dropTarget !== null && dropTarget.placement === 'after' && dropTarget.targetId === row.itemId) {
+        rowNodes.push(<li key={`drop-after-${row.itemId}`} aria-hidden className="pointer-events-none mx-1 h-0.5 rounded-full bg-accent" />);
+      }
+    });
   }
 
   return (
@@ -902,7 +1013,7 @@ export function QueueStrip({
           </button>
         )}
       </header>
-      {editIndex >= 0 ? (
+      {editBlocksTail ? (
         <p id={noticeId} role="status" data-queue-hold-notice className="flex items-center gap-1.5 px-1.5 pb-1 text-[12px] text-ink-soft">
           <Icon name="hold" size={12} className="shrink-0 text-ink-faint" />
           <span className="min-w-0">

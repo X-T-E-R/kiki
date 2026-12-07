@@ -16,8 +16,10 @@ import { taskReceiptSchema, type TaskReceipt } from './task';
 import { configResponseSchema, type ConfigResponse } from './rest/config';
 import {
   deferredAppendTimingSchema,
+  promptDeliveryReasonSchema,
   promptQueueHoldSchema,
   type DeferredAppendTiming,
+  type PromptDeliveryReason,
   type PromptQueueHold,
 } from './rest/prompt';
 import {
@@ -1183,6 +1185,12 @@ export interface PromptQueueHoldChangedEvent {
   readonly hold: PromptQueueHold | null;
 }
 
+export interface PromptDeliveryReasonChangedEvent {
+  readonly type: 'prompt.delivery_reason_changed';
+  readonly promptId: string;
+  readonly deliveryReason: PromptDeliveryReason | null;
+}
+
 /** A queued prompt left the queue and became the agent's active turn. */
 export interface PromptStartedEvent {
   readonly type: 'prompt.started';
@@ -1366,6 +1374,7 @@ export type AgentEvent =
   | PromptSubmittedEvent
   | PromptQueuedEvent
   | PromptQueueHoldChangedEvent
+  | PromptDeliveryReasonChangedEvent
   | PromptStartedEvent
   | PromptReplacedEvent
   | PromptMovedEvent
@@ -2426,6 +2435,12 @@ export const promptQueueHoldChangedEventSchema = z.object({
   hold: promptQueueHoldSchema.nullable(),
 }) satisfies z.ZodType<PromptQueueHoldChangedEvent>;
 
+export const promptDeliveryReasonChangedEventSchema = z.object({
+  type: z.literal('prompt.delivery_reason_changed'),
+  promptId: z.string(),
+  deliveryReason: promptDeliveryReasonSchema.nullable(),
+}) satisfies z.ZodType<PromptDeliveryReasonChangedEvent>;
+
 export const promptStartedEventSchema = z.object({
   type: z.literal('prompt.started'),
   promptId: z.string(),
@@ -2602,6 +2617,7 @@ export const agentEventSchema = z.discriminatedUnion('type', [
   promptSubmittedEventSchema,
   promptQueuedEventSchema,
   promptQueueHoldChangedEventSchema,
+  promptDeliveryReasonChangedEventSchema,
   promptStartedEventSchema,
   promptReplacedEventSchema,
   promptMovedEventSchema,

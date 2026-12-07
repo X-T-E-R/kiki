@@ -24,7 +24,10 @@ export type QueueBannerPhase =
   | 'preparing'
   | 'waiting_tool'
   | 'waiting_step'
-  | 'queued';
+  | 'queued'
+  | 'waiting_subagents'
+  | 'waiting_tasks'
+  | 'needs_review';
 
 export interface QueueBannerItem {
   readonly id: string;
@@ -41,6 +44,9 @@ const PHASE_LABELS: Readonly<Record<QueueBannerPhase, string>> = {
   waiting_tool: 'After tool',
   waiting_step: 'After step',
   queued: 'Next turn',
+  waiting_subagents: 'After subagents',
+  waiting_tasks: 'After tasks',
+  needs_review: 'Needs review',
 };
 
 function sanitizePreview(preview: string): string {
@@ -155,8 +161,16 @@ export class QueueBannerComponent implements Component {
     const turnItems: QueueBannerItem[] = [];
     const queuedItems: QueueBannerItem[] = [];
     for (const item of this.items) {
-      if (item.phase === 'queued') queuedItems.push(item);
-      else turnItems.push(item);
+      if (
+        item.phase === 'queued' ||
+        item.phase === 'waiting_subagents' ||
+        item.phase === 'waiting_tasks' ||
+        item.phase === 'needs_review'
+      ) {
+        queuedItems.push(item);
+      } else {
+        turnItems.push(item);
+      }
     }
 
     const canEdit = this.items.some((item) => item.withdrawable === true);

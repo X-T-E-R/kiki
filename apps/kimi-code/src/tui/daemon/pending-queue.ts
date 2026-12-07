@@ -1,5 +1,9 @@
 import { latestTurnId } from '@kiki/session-core/session';
 import {
+  isQuarantinedDeliveryReason,
+  projectSessionQueue,
+} from '@kiki/session-core/session/modelSwitchQueue';
+import {
   isOrdinaryQueueItem,
   queuedPromptPreviews,
 } from '@kiki/session-core/session/transcript/selectors';
@@ -115,12 +119,34 @@ export function buildFocusedPendingProjection(
   if (isMain && Array.isArray(view.queuedPromptIds) && view.queuedPromptIds.length > 0) {
     const queueView =
       view.queuedPromptMeta === undefined ? { ...view, queuedPromptMeta: {} } : view;
-    for (const item of queuedPromptPreviews(queueView)) {
-      if (!isOrdinaryQueueItem(item)) continue;
+    const previews = queuedPromptPreviews(queueView).filter(isOrdinaryQueueItem);
+    const projection = projectSessionQueue({
+      messages: previews.map((item) => ({
+        promptId: item.promptId,
+        queuePosition: item.queuePosition,
+        appendTiming: item.appendTiming,
+        deliveryReason: item.deliveryReason,
+        steerAccepted: item.steerAccepted,
+      })),
+      tasks: view.tasks,
+    });
+    const projectedById = new Map(projection.rows.map((row) => [row.itemId, row]));
+    const legacyGlobalHold = recoveryHeld && projection.review.length === 0;
+    for (const item of previews) {
       if (isSeen(item.promptId, item.userMessageId)) continue;
       markSeen(item.promptId, item.userMessageId);
 
       const isCron = item.originKind === 'cron_job';
+      const projected = projectedById.get(item.promptId);
+      const quarantined = isQuarantinedDeliveryReason(item.deliveryReason);
+      const phase: QueueBannerPhase =
+        projected?.band === 'review' || quarantined
+          ? 'needs_review'
+          : projected?.band === 'waiting'
+            ? item.appendTiming === 'subagents_done'
+              ? 'waiting_subagents'
+              : 'waiting_tasks'
+            : 'queued';
       const userBlock = view.blocks.find(
         (block): block is UserBlock =>
           block.kind === 'user' &&
@@ -139,13 +165,13 @@ export function buildFocusedPendingProjection(
       entries.push({
         promptId: item.promptId,
         userMessageId: item.userMessageId,
-        phase: 'queued',
+        phase,
         preview,
         createdAt: userBlock?.createdAt,
         queuePosition: item.queuePosition,
         orderIndex: entries.length,
-        withdrawable: !isCron && !recoveryHeld,
-        acceleratable: !isCron && !recoveryHeld,
+        withdrawable: !isCron && !legacyGlobalHold && !quarantined,
+        acceleratable: !isCron && !legacyGlobalHold && !quarantined,
       });
     }
   }

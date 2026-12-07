@@ -26,6 +26,7 @@ export interface TurnModelState {
   readonly anchorTurnIds: readonly number[];
   readonly activeTurnIds?: readonly number[];
   readonly openTurnIds?: readonly number[];
+  readonly recoveryTurnId?: number;
   readonly lastEnded?: {
     readonly turnId: number;
     readonly reason: 'completed' | 'cancelled' | 'failed' | 'blocked';
@@ -136,6 +137,7 @@ interface MutableTurnModelState {
   anchorTurnIds: number[];
   activeTurnIds?: number[];
   openTurnIds?: number[];
+  recoveryTurnId?: number;
   lastEnded?: TurnModelState['lastEnded'];
 }
 
@@ -166,6 +168,7 @@ function ensureMutableTurnState(state: TurnModelState, silent: boolean): Mutable
     anchorTurnIds: [...state.anchorTurnIds],
     activeTurnIds: state.activeTurnIds === undefined ? undefined : [...state.activeTurnIds],
     openTurnIds: state.openTurnIds === undefined ? undefined : [...state.openTurnIds],
+    recoveryTurnId: state.recoveryTurnId,
     lastEnded: state.lastEnded,
   };
 }
@@ -258,10 +261,10 @@ export const turnKey = defineState(
     if (!Number.isInteger(turnId)) return;
     const needsClock = turnId >= s.nextTurnId;
     const active = s.activeTurnIds;
-    const activeTailHit = active !== undefined && active.length > 0 && active[active.length - 1] === turnId;
+    const activeTailHit = active !== undefined && active.length > 0 && active.at(-1) === turnId;
     const shouldTrackOpen = s.lastEnded === undefined || turnId > s.lastEnded.turnId;
     const open = s.openTurnIds;
-    const openTailHit = !shouldTrackOpen || (open !== undefined && open.length > 0 && open[open.length - 1] === turnId);
+    const openTailHit = !shouldTrackOpen || (open !== undefined && open.length > 0 && open.at(-1) === turnId);
     const shouldClearLastEnded = s.lastEnded !== undefined && turnId > s.lastEnded.turnId;
     if (!needsClock && activeTailHit && openTailHit && !shouldClearLastEnded) return;
     const draft = ensureMutableTurnState(s, ctx.silent);
@@ -281,6 +284,9 @@ export const turnKey = defineState(
     advanceTurnClockMutable(draft, Math.max(draft.nextTurnId, turnId + 1));
     appendTurnIdField(draft, 'activeTurnIds', turnId, ctx.silent);
     appendTurnIdField(draft, 'openTurnIds', turnId, ctx.silent);
+    if (e.origin.kind === 'system_trigger' && e.origin.name === 'interruption_recovery') {
+      draft.recoveryTurnId = turnId;
+    }
     if (isUndoAnchorOrigin(e.origin)) {
       draft.authorizedInputTurnId = turnId;
       draft.anchorTurnIds.push(turnId);
@@ -313,6 +319,9 @@ export const turnKey = defineState(
     draft.openTurnIds = firstRemoved === undefined
       ? []
       : (draft.openTurnIds ?? []).filter((id) => id < firstRemoved);
+    if (draft.recoveryTurnId !== undefined && (firstRemoved === undefined || draft.recoveryTurnId >= firstRemoved)) {
+      draft.recoveryTurnId = undefined;
+    }
     if (lastEnded !== undefined && (firstRemoved === undefined || lastEnded.turnId >= firstRemoved)) {
       draft.lastEnded = undefined;
     }
@@ -323,6 +332,7 @@ export const turnKey = defineState(
     draft.anchorTurnIds = [];
     draft.activeTurnIds = [];
     draft.openTurnIds = [];
+    draft.recoveryTurnId = undefined;
     return ctx.silent ? draft : undefined;
   })
   .on(ContextClear, (s, _e, ctx) => {
@@ -330,6 +340,7 @@ export const turnKey = defineState(
     draft.anchorTurnIds = [];
     draft.activeTurnIds = [];
     draft.openTurnIds = [];
+    draft.recoveryTurnId = undefined;
     return ctx.silent ? draft : undefined;
   })
   .on(TurnCancel, (s, e, ctx) => {
@@ -344,13 +355,15 @@ export const turnKey = defineState(
     const draft = ensureMutableTurnState(s, ctx.silent);
     if (e.turnId >= draft.nextTurnId) advanceTurnClockMutable(draft, e.turnId + 1);
     const authorized = e.turnId === draft.authorizedInputTurnId;
+    const recoveredInterrupted = e.reason === 'completed' && draft.recoveryTurnId !== undefined && e.turnId === draft.recoveryTurnId;
+    if (draft.recoveryTurnId === e.turnId) draft.recoveryTurnId = undefined;
     const open = draft.openTurnIds;
     if (open === undefined) {
       draft.openTurnIds = [];
     } else if (open.length > 0) {
       let removed = false;
       for (let i = open.length - 1; i >= 0; i -= 1) {
-        if (open[i] === e.turnId) {
+        if (open[i] === e.turnId || (recoveredInterrupted && open[i]! <= e.turnId)) {
           open.splice(i, 1);
           removed = true;
         }

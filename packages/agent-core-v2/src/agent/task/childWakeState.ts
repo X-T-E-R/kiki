@@ -58,12 +58,14 @@ export function inspectLiveChildWakeState(handle: IAgentScopeHandle): LiveChildW
     !loop.finalizing &&
     (loop.state === 'running' || (loop.pendingTurnIds?.length ?? 0) > 0);
   const executionRunning = executionState === 'starting' || executionState === 'running';
-  const prompts = optionalFromHandle(handle, IAgentPromptService)?.list();
+  const promptService = optionalFromHandle(handle, IAgentPromptService);
+  const prompts = promptService?.list();
   const promptQueued =
     prompts !== undefined &&
     (prompts.active !== undefined ||
       prompts.launching !== undefined ||
-      ((prompts.pending?.length ?? 0) > 0 && prompts.hold === undefined));
+      promptService?.hasActivePendingWork?.() === true ||
+      (promptService?.hasActivePendingWork === undefined && (prompts.pending?.length ?? 0) > 0 && prompts.hold === undefined));
   const wakeNotificationPending =
     optionalFromHandle(handle, IAgentTaskService)?.hasPendingWakeNotification?.() === true;
   return {

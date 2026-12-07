@@ -260,7 +260,8 @@ export class SessionActivityView extends Disposable implements ISessionActivityV
     const busy = cleanupPending || fold?.turnActive === true || activity?.turn !== undefined || background || tasks?.hasUnfinishedWork() === true || goalActive ||
       loop?.state === 'running' || loop?.finalizing === true || loop?.persistenceFailure !== undefined || loop?.hasPendingRequests === true ||
       (loop?.pendingTurnIds?.length ?? 0) > 0 || prompt?.active !== undefined || prompt?.launching !== undefined ||
-      (prompt?.pending.length ?? 0) > 0 || prompts?.hasReadyPending?.() === true || executorActive;
+      prompts?.hasActivePendingWork?.() === true || (prompts?.hasActivePendingWork === undefined && (prompt?.pending.length ?? 0) > 0) ||
+      prompts?.hasReadyPending?.() === true || executorActive;
     return { busy, executing, cleanupPending };
   }
 

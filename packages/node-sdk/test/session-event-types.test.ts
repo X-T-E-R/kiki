@@ -137,6 +137,7 @@ describe('Event public types', () => {
         case 'prompt.timing_changed':
         case 'prompt.launch_committed':
         case 'prompt.moved':
+        case 'prompt.delivery_reason_changed':
         case 'prompt.queue_hold_changed':
           return;
         case 'prompt.outcome_committed': {

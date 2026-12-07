@@ -244,6 +244,12 @@ export function isAgentTaskTerminal(status: AgentTaskStatus): boolean {
   return TERMINAL_STATUSES.has(status);
 }
 
+function timingBlockerScope(info: Pick<AgentTaskInfo, 'kind' | 'lifetime'>): 'agent' | 'finite_task' | undefined {
+  if (info.kind === 'agent') return 'agent';
+  if ((info.kind === 'process' || info.kind === 'media') && info.lifetime !== 'service') return 'finite_task';
+  return undefined;
+}
+
 function coerceTimeoutSettlement(
   entry: ManagedTask,
   settlement: AgentTaskSettlement,
@@ -357,6 +363,7 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
   private restoreDisposed = false;
   private restorePending = false;
   private unarchiveRecoveryPending = false;
+  private readonly inFlightTimingHandoffs = new Map<symbol, 'agent' | 'finite_task'>();
   private readonly atomicDocs: IAtomicDocumentStore;
   private readonly session: ISessionContext;
 
@@ -741,6 +748,7 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
     const wakeToken = terminal.terminalNotificationSuppressed !== true
       ? { taskId: terminal.taskId, generation: this.notificationUndoGeneration, info: terminal }
       : undefined;
+    const handoffToken = this.beginTimingHandoff(terminal);
     await this.runWithWakeToken(wakeToken, async () => {
       const existing = this.ghosts.get(info.taskId) ?? await this.persistence.readTask(info.taskId);
       const committed = existing?.status === info.status && existing.receiptVerification === 'verified'
@@ -755,8 +763,11 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
         await this.dispatcher.flush();
         await this.notifyAgentTask(committed);
       } finally {
+        this.endTimingHandoff(handoffToken);
         this.eventBus.publish(new TaskSettlementReady({ info: committed }));
       }
+    }).finally(() => {
+      this.endTimingHandoff(handoffToken);
     });
   }
 
@@ -776,11 +787,15 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
     }
     if (TERMINAL_STATUSES.has(entry.status)) {
       const wakeToken = this.pendingWakeTokenFor(entry);
+      const handoffToken = this.isDetached(entry) ? this.beginTimingHandoff(this.toInfo(entry)) : undefined;
+      let handedOff = false;
       void this.runWithWakeToken(wakeToken, async () => {
         await this.commitTerminal(entry);
         if (!this.restoreDisposed && entry.cleanupFailure === undefined) {
-          this.fireTerminalEffects(entry);
+          handedOff = this.fireTerminalEffects(entry, handoffToken);
         }
+      }).finally(() => {
+        if (!handedOff) this.endTimingHandoff(handoffToken);
       }).then(() => this.archiveTask(entry)).catch((error) => {
         this.log.error('task archival failed; retaining execution record', { taskId, error });
       });
@@ -1141,6 +1156,28 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
       ) {
         return true;
       }
+    }
+    return false;
+  }
+
+  hasTimingBlocker(timing: 'subagents_done' | 'tasks_done'): boolean {
+    if (this.restoreDisposed) return false;
+    if (this.restorePending && !this.restoreExhausted) return true;
+    const matches = (scope: 'agent' | 'finite_task' | undefined): boolean =>
+      timing === 'subagents_done' ? scope === 'agent' : scope !== undefined;
+    for (const scope of this.inFlightTimingHandoffs.values()) {
+      if (matches(scope)) return true;
+    }
+    for (const entry of this.tasks.values()) {
+      if (!entry.visible) continue;
+      const info = this.toInfo(entry);
+      if (!matches(timingBlockerScope(info))) continue;
+      if (!TERMINAL_STATUSES.has(entry.status) || entry.cleanupFailure !== undefined) return true;
+    }
+    for (const ghost of this.ghosts.values()) {
+      if (this.localTaskIds.has(ghost.taskId)) continue;
+      if (!matches(timingBlockerScope(ghost))) continue;
+      if (!TERMINAL_STATUSES.has(ghost.status) || ghost.cleanupPending === true) return true;
     }
     return false;
   }
@@ -2369,6 +2406,8 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
       await this.persistLive(entry);
       return false;
     }
+    const handoffToken = entry.visible && this.isDetached(entry) ? this.beginTimingHandoff(info) : undefined;
+    let handedOff = false;
     entry.status = settlement.status;
     entry.endedAt = Date.now();
     entry.stopReason =
@@ -2376,26 +2415,31 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
     entry.foregroundSignalCleanup?.();
     entry.foregroundSignalCleanup = undefined;
     const foregroundRelease = entry.foregroundRelease;
-    const completed = await this.runWithWakeToken(this.pendingWakeTokenFor(entry), async () => {
-      this.fireWorkChange();
-      await entry.handleSubscription?.dispose();
-      entry.handleSubscription = undefined;
-      if (entry.timeoutHandle !== undefined) {
-        clearTimeout(entry.timeoutHandle);
-        entry.timeoutHandle = undefined;
-      }
-      if (this.marksTerminalNotificationSuppressed(entry)) {
-        entry.terminalNotificationSuppressed = true;
+    let completed = false;
+    try {
+      completed = await this.runWithWakeToken(this.pendingWakeTokenFor(entry), async () => {
         this.fireWorkChange();
-      }
-      if (entry.visible && (this.isDetached(entry) || entry.outputPersistStarted ||
-        (entry.finalOutput !== undefined && Buffer.byteLength(entry.finalOutput, 'utf-8') > MAX_OUTPUT_BYTES))) {
-        await this.commitTerminal(entry);
-      }
-      if (this.restoreDisposed || entry.cleanupFailure !== undefined) return false;
-      this.fireTerminalEffects(entry);
-      return true;
-    });
+        await entry.handleSubscription?.dispose();
+        entry.handleSubscription = undefined;
+        if (entry.timeoutHandle !== undefined) {
+          clearTimeout(entry.timeoutHandle);
+          entry.timeoutHandle = undefined;
+        }
+        if (this.marksTerminalNotificationSuppressed(entry)) {
+          entry.terminalNotificationSuppressed = true;
+          this.fireWorkChange();
+        }
+        if (entry.visible && (this.isDetached(entry) || entry.outputPersistStarted ||
+          (entry.finalOutput !== undefined && Buffer.byteLength(entry.finalOutput, 'utf-8') > MAX_OUTPUT_BYTES))) {
+          await this.commitTerminal(entry);
+        }
+        if (this.restoreDisposed || entry.cleanupFailure !== undefined) return false;
+        handedOff = this.fireTerminalEffects(entry, handoffToken);
+        return true;
+      });
+    } finally {
+      if (!handedOff) this.endTimingHandoff(handoffToken);
+    }
     if (!completed) return false;
     foregroundRelease?.resolve('terminal');
     this.resolveWaiters(entry);
@@ -2438,12 +2482,25 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
     });
   }
 
-  private fireTerminalEffects(entry: ManagedTask): void {
-    if (entry.terminalFired || !entry.visible) return;
-    if (!this.isDetached(entry)) return;
+  private beginTimingHandoff(info: Pick<AgentTaskInfo, 'kind' | 'lifetime'>): symbol | undefined {
+    const scope = timingBlockerScope(info);
+    if (scope === undefined) return undefined;
+    const token = Symbol('timingHandoff');
+    this.inFlightTimingHandoffs.set(token, scope);
+    return token;
+  }
+
+  private endTimingHandoff(token: symbol | undefined): void {
+    if (token !== undefined) this.inFlightTimingHandoffs.delete(token);
+  }
+
+  private fireTerminalEffects(entry: ManagedTask, existingHandoffToken?: symbol): boolean {
+    if (entry.terminalFired || !entry.visible) return false;
+    if (!this.isDetached(entry)) return false;
     const info = this.toInfo(entry);
     const tail = this.retainedOutputTail(entry);
     const wakeToken = this.pendingWakeTokenFor(entry);
+    const handoffToken = existingHandoffToken ?? this.beginTimingHandoff(info);
     entry.terminalFired = true;
     entry.notificationPromise = this.runWithWakeToken(wakeToken, async () => {
       let outputTail = tail;
@@ -2452,17 +2509,23 @@ export class AgentTaskService extends Disposable implements IAgentTaskService {
           outputTail = (await this.getOutputSnapshot(info.taskId, TERMINAL_OUTPUT_TAIL_BYTES)).preview;
         } catch {}
       }
-      if (this.restoreDisposed) return;
+      if (this.restoreDisposed) {
+        this.endTimingHandoff(handoffToken);
+        return;
+      }
       this.recordTaskTerminated(info, outputTail);
       try {
         await this.dispatcher.flush();
         await this.notifyAgentTask(info);
       } finally {
+        this.endTimingHandoff(handoffToken);
         this.eventBus.publish(new TaskSettlementReady({ info }));
       }
     }).catch((error) => {
+      this.endTimingHandoff(handoffToken);
       this.log.error('task notification delivery failed', { taskId: info.taskId, error });
     });
+    return true;
   }
 
   private retainedOutputTail(entry: ManagedTask): string | undefined {

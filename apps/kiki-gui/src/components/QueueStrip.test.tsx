@@ -1285,3 +1285,61 @@ describe('QueueStrip sort mode (coarse pointer)', () => {
     expect(sortToggle(container)).toBeNull();
   });
 });
+
+describe('QueueStrip Ready / Waiting / Needs-Review bands', () => {
+  it('separates Ready, Waiting, and Needs-Review bands, never marks waiting rows as next, and maps banded drags to canonical queueOrder', async () => {
+    const onMove = vi.fn();
+    const onSendNow = vi.fn();
+    const onRemove = vi.fn();
+    const { container } = await renderStrip({
+      items: [
+        { promptId: 'wait-1', text: 'Wait for subagents', queuePosition: 0, appendTiming: 'subagents_done' },
+        { promptId: 'ready-1', text: 'Run first when idle', queuePosition: 1, appendTiming: 'agent_idle' },
+        { promptId: 'ready-2', text: 'Run second when idle', queuePosition: 2, appendTiming: 'agent_idle' },
+        { promptId: 'ext-1', text: 'External unknown', queuePosition: 3, appendTiming: 'agent_idle', deliveryReason: 'external_retry' },
+        { promptId: 'int-1', text: 'Interrupted cohort', queuePosition: 4, appendTiming: 'agent_idle', deliveryReason: 'interrupted_turn' },
+      ],
+      agentRefTasks: [{ task_id: 'sub-1', session_id: 's1', kind: 'subagent', description: 'child', status: 'running', created_at: '2026-01-01T00:00:00.000Z' }],
+      onMove,
+      onSendNow,
+      onRemove,
+    });
+
+    expect(Array.from(container.querySelectorAll('[data-queue-band-header]')).map((el) => el.getAttribute('data-queue-band-header')))
+      .toEqual(['ready', 'waiting', 'review']);
+    expect(rows(container).map((row) => row.dataset['queueItem'])).toEqual(['ready-1', 'ready-2', 'wait-1', 'ext-1', 'int-1']);
+    expect(container.querySelector('[data-queue-item="ready-1"]')?.hasAttribute('data-queue-next')).toBe(true);
+    expect(container.querySelector('[data-queue-item="wait-1"]')?.hasAttribute('data-queue-next')).toBe(false);
+    expect(container.querySelector('[data-queue-item="ext-1"] [data-queue-quarantine-badge="external_retry"]')).not.toBeNull();
+    expect(container.querySelector('[data-queue-item="int-1"] [data-queue-quarantine-badge="interrupted_turn"]')).not.toBeNull();
+
+    const retryButton = container.querySelector<HTMLButtonElement>('[data-queue-item="ext-1"] [data-queue-retry-action]')!;
+    expect(retryButton).not.toBeNull();
+    await click(retryButton);
+    expect(onSendNow).toHaveBeenCalledWith('ext-1');
+
+    const readyRow = container.querySelector('[data-queue-item="ready-1"]')!;
+    await keydown(readyRow.querySelector('button[aria-label="Reorder this queued prompt"]')!, 'ArrowDown');
+    expect(onMove).toHaveBeenCalledWith('ready-1', 2);
+  });
+
+  it('does not label a sole waiting item as next and suppresses tail edit-hold when editing a waiting row', async () => {
+    const { container } = await renderStrip({
+      items: [
+        { promptId: 'wait-only', text: 'Waiting on subagents', queuePosition: 0, appendTiming: 'subagents_done' },
+        { promptId: 'ready-tail', text: 'Ready behind parked edit', queuePosition: 1, appendTiming: 'agent_idle' },
+      ],
+      editingPromptId: 'wait-only',
+      agentRefTasks: [{ task_id: 'sub-1', session_id: 's1', kind: 'subagent', description: 'child', status: 'running', created_at: '2026-01-01T00:00:00.000Z' }],
+    });
+    expect(container.querySelector('[data-queue-hold-notice]')).toBeNull();
+    expect(container.querySelector('[data-queue-item="ready-tail"]')?.hasAttribute('data-queue-waits-edit')).toBe(false);
+    expect(container.querySelector('[data-queue-item="ready-tail"]')?.hasAttribute('data-queue-next')).toBe(true);
+
+    const soleWaiting = await renderStrip({
+      items: [{ promptId: 'wait-only', text: 'Waiting on subagents', queuePosition: 0, appendTiming: 'subagents_done' }],
+      agentRefTasks: [{ task_id: 'sub-1', session_id: 's1', kind: 'subagent', description: 'child', status: 'running', created_at: '2026-01-01T00:00:00.000Z' }],
+    });
+    expect(soleWaiting.container.querySelector('[data-queue-next]')).toBeNull();
+  });
+});

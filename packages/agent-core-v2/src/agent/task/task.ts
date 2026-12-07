@@ -136,6 +136,8 @@ export interface IAgentTaskService {
   hasUnfinishedWork(includeRestoration?: boolean): boolean;
   hasWorkPreventingPausedExit?(): boolean;
   hasPendingWakeNotification?(): boolean;
+  /** True while tasks, cleanup, terminal notification handoff, or restoration still block deferred prompt timing. */
+  hasTimingBlocker?(timing: 'subagents_done' | 'tasks_done'): boolean;
   checkpointExecutionWait(taskId: string): Promise<void>;
   restoreExecutionWait(taskId: string): Promise<void>;
   persistOutput(taskId: string): void;

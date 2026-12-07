@@ -54,6 +54,7 @@ export const taskSchema = /* @__PURE__ */ z.object({
   tool_call_id: z.string().optional(),
   question_count: z.number().int().nonnegative().optional(),
   task_kind: z.string().optional(),
+  lifetime: z.enum(['finite', 'service']).optional(),
   source_ref: agentRunSourceSchema.optional(),
   profile: z.string().optional(),
   run_in_background: z.boolean().optional(),

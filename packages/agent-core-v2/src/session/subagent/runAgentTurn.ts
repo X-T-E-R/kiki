@@ -113,12 +113,6 @@ async function launchRunPrompt(target: AgentExecutorAgentContext, input: PromptI
       signal.throwIfAborted();
       if (prompt.state === 'pending') onQueued();
     }
-    if (prompt.state === 'pending' && prompts.list().hold?.reason === 'recovery') {
-      const loop = target.accessor.get(IAgentLoopService);
-      await abortable(loop.settled({ rejectOnPersistenceFailure: true }), signal);
-      signal.throwIfAborted();
-      if (prompt.state === 'pending') await prompts.steer([prompt.id]);
-    }
     return await prompt.launched;
   } finally {
     signal.removeEventListener('abort', cancel);
@@ -132,7 +126,10 @@ function queuedBehindWork(target: AgentExecutorAgentContext, promptId: string): 
   if (prompts.active !== undefined) return true;
   if (prompts.launching !== undefined && prompts.launching.id !== promptId) return true;
   if (prompts.hold !== undefined) return true;
-  if (prompts.pending.length > 0 && prompts.pending[0]?.id !== promptId) return true;
+  const blockingPending = prompts.pending.find(
+    (item) => item.deliveryReason !== 'external_retry' && item.deliveryReason !== 'interrupted_turn',
+  );
+  if (blockingPending !== undefined && blockingPending.id !== promptId) return true;
   try {
     const compaction = target.accessor.get(IAgentFullCompactionService);
     if (compaction.compacting !== null) return true;

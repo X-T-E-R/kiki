@@ -1,3 +1,4 @@
+import type { TranscriptPromptDeliveryReason } from '@kiki/transcript';
 import { ErrorCode } from '@kiki/protocol';
 import type {
   ApprovalResolveRequest,
@@ -498,6 +499,7 @@ export interface AgentTranscriptTask {
   readonly kind: 'shell' | 'subagent' | 'tool' | 'other';
   readonly state: 'running' | 'completed' | 'failed' | 'timed_out' | 'killed' | 'lost';
   readonly detached: boolean;
+  readonly lifetime?: 'finite' | 'service';
   readonly name?: string;
   readonly subagentName?: string;
   readonly model?: string;
@@ -562,6 +564,7 @@ export interface AgentTranscriptPrompt {
   readonly abortedBeforeStart?: boolean;
   readonly steeredAt?: string;
   readonly appendTiming?: DeferredAppendTiming;
+  readonly deliveryReason?: TranscriptPromptDeliveryReason;
   readonly revision?: number;
 }
 

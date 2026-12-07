@@ -37,6 +37,11 @@ import {
 import { ComposerHeader, type ComposerHeaderSection } from './ComposerHeader';
 import { GoalCard, GoalHeaderSummary, GoalPauseButton, goalShowsInHeader, RecoveryHoldBar } from './GoalCard';
 import type { DraftSkillHandoff } from './NewSessionDraft';
+import {
+  isTimingReadyForTasks,
+  projectSessionQueue,
+  resolveModelSwitchQueueIndex,
+} from '@kiki/session-core/session/modelSwitchQueue';
 import { QueueHeaderSummary, QueueStrip } from './QueueStrip';
 import { SubmissionRecovery } from './SubmissionRecovery';
 import { AdmissionScope, filterIngressForAgent, useAdmissionScope, withAdmissionUserBlocks, withOptimisticUserBlock } from './timeline/AdmissionLine';
@@ -5651,17 +5656,34 @@ boundExecution,
   const handleGoalCancel = useCallback(() => client.cancelAgentGoal(sessionId), [client, sessionId]);
 
   // ---- composer header: goal + queue as the card's top row ----
-  // Readiness mirrors the engine's timing rule (promptService.isTimingReady)
-  // from the client's view: idle, then no running subagent, then no running
-  // task. Display only — the engine stays the authority on dispatch.
+  // Readiness uses the shared engine-parity projection from session-core.
   const agentIdle = !state.busy;
-  const runningSubagents = state.tasks.some((task) => task.status === 'running' && task.kind === 'subagent');
-  const anyRunningTask = state.tasks.some((task) => task.status === 'running');
   const queueTimingReady = useCallback(
-    (timing: DeferredAppendTiming) =>
-      agentIdle &&
-      (timing === 'agent_idle' || (timing === 'subagents_done' ? !runningSubagents : !anyRunningTask)),
-    [agentIdle, runningSubagents, anyRunningTask],
+    (timing: DeferredAppendTiming) => agentIdle && isTimingReadyForTasks(timing, state.tasks),
+    [agentIdle, state.tasks],
+  );
+  const queueProjection = useMemo(
+    () =>
+      projectSessionQueue({
+        messages: ordinaryQueuedItems.map((item) => ({
+          promptId: item.promptId,
+          queuePosition: item.queuePosition,
+          appendTiming: item.appendTiming,
+          deliveryReason: item.deliveryReason,
+          steerAccepted: item.steerAccepted,
+        })),
+        switches: modelSwitches.switches
+          .filter((entry) => entry.queueIndex >= 0)
+          .map((entry) => ({
+            operationId: entry.input.operationId,
+            queueIndex: resolveModelSwitchQueueIndex(entry.input.operationId, entry.queueIndex, state.queuedPromptMeta),
+            state: entry.receipt.state,
+            quarantineReason: entry.quarantineReason,
+          })),
+        tasks: state.tasks,
+        editingItemId: queueEdit?.promptId,
+      }),
+    [ordinaryQueuedItems, modelSwitches.switches, state.queuedPromptMeta, state.tasks, queueEdit?.promptId],
   );
   const headerGoal = goalShowsInHeader(state.goal) ? state.goal : undefined;
   const headerGoalSection = useMemo<ComposerHeaderSection | undefined>(() => (
@@ -5689,7 +5711,7 @@ boundExecution,
       }).recoverable,
     [state.busy, state.turnTail, state.session?.interrupted_work],
   );
-  const showRecoveryHoldBar = recoveryHold && !hasInterruptionRecovery;
+  const showRecoveryHoldBar = recoveryHold && !hasInterruptionRecovery && queueProjection.review.length === 0;
   // The composer footer carries connection facts and actionable continuation only;
   // idle completed-history prompt caps stay out of the footer unless recovery
   // hold, held/failed durable ingress, or an explicit load error needs attention.
@@ -5717,12 +5739,16 @@ boundExecution,
     const nextItem =
       heldCronItems.find((item) => item.steerAccepted || item.cronDeliveryMode === 'steer') ??
       heldCronItems[0] ??
-      ordinaryQueuedItems[0];
+      (queueProjection.nextToRunId === undefined
+        ? undefined
+        : ordinaryQueuedItems.find((item) => item.promptId === queueProjection.nextToRunId));
     return {
       summary: (
         <QueueHeaderSummary
           count={queuedItemCount}
           heldCount={heldCronItems.length}
+          reviewCount={queueProjection.review.length}
+          waitingCount={queueProjection.waiting.length}
           first={nextItem === undefined ? undefined : {
             text: nextItem.text,
             presentation: nextItem.presentation,
@@ -5764,7 +5790,7 @@ boundExecution,
       ),
     };
   }, [
-    queuedItems, ordinaryQueuedItems, queuedItemCount, queueRowCount, heldCronItems, queueEdit, headerGoal, t, handleSendNowQueued, mainTimelineActions.cancelQueued,
+    queuedItems, ordinaryQueuedItems, queuedItemCount, queueRowCount, heldCronItems, queueProjection, queueEdit, headerGoal, t, handleSendNowQueued, mainTimelineActions.cancelQueued,
     handleRemoveQueuedAttachment, handleStartQueueEdit, handleMoveQueued, handleQueuedTiming,
     handleClearQueue, state.resyncing, state.resyncFailed, queueTimingReady, nativeSteeringUnavailable,
     modelSwitches.switches, state.queuedPromptMeta, modelSwitchActions.edit, modelSwitchActions.cancel, modelsQuery.data,

@@ -3,9 +3,12 @@ import { describe, expect, it } from 'vitest';
 import {
   MODEL_SWITCH_QUEUE_ID_PREFIX,
   isModelSwitchQueueId,
+  isTimingReadyForTasks,
   mergeSessionQueueRows,
   modelSwitchOperationIdFromQueueId,
   pendingModelSwitchChange,
+  projectSessionQueue,
+  resolveCanonicalMoveTargetIndex,
 } from './modelSwitchQueue';
 
 describe('model switch queue ids', () => {
@@ -91,5 +94,53 @@ describe('pendingModelSwitchChange', () => {
   });
   it.each(['fresh', 'compact'] as const)('keeps unchanged-effort %s as a context change', mode => {
     expect(pendingModelSwitchChange({ from: 'example/model', to: 'example/model', mode, originalThinking: 'high', targetThinking: 'high' })).toBe(mode);
+  });
+});
+
+describe('projectSessionQueue & resolveCanonicalMoveTargetIndex', () => {
+  it('classifies Ready, Waiting, and Needs-Review bands with engine-parity task rules and narrow edit hold', () => {
+    const tasks = [
+      { status: 'running', kind: 'subagent' },
+      { status: 'running', kind: 'bash', lifetime: 'service' },
+      { status: 'running', kind: 'question' },
+    ];
+    expect(isTimingReadyForTasks('agent_idle', tasks)).toBe(true);
+    expect(isTimingReadyForTasks('subagents_done', tasks)).toBe(false);
+    expect(isTimingReadyForTasks('tasks_done', tasks)).toBe(false);
+    expect(isTimingReadyForTasks('tasks_done', [
+      { status: 'running', kind: 'bash', lifetime: 'service' },
+      { status: 'running', kind: 'question' },
+    ])).toBe(true);
+    expect(isTimingReadyForTasks('tasks_done', [
+      { status: 'running', kind: 'media', lifetime: 'finite' },
+    ])).toBe(false);
+
+    const projection = projectSessionQueue({
+      messages: [
+        { promptId: 'wait-sub', queuePosition: 0, appendTiming: 'subagents_done' },
+        { promptId: 'ready-idle', queuePosition: 1, appendTiming: 'agent_idle' },
+        { promptId: 'review-ext', queuePosition: 2, appendTiming: 'agent_idle', deliveryReason: 'external_retry' },
+        { promptId: 'review-int', queuePosition: 3, appendTiming: 'agent_idle', deliveryReason: 'interrupted_turn' },
+      ],
+      tasks,
+      editingItemId: 'wait-sub',
+    });
+
+    expect(projection.ready.map((row) => row.itemId)).toEqual(['ready-idle']);
+    expect(projection.waiting.map((row) => row.itemId)).toEqual(['wait-sub']);
+    expect(projection.review.map((row) => row.itemId)).toEqual(['review-ext', 'review-int']);
+    expect(projection.nextToRunId).toBe('ready-idle');
+    expect(projection.editHoldBlocksTail).toBe(false);
+    expect(projection.rows.find((row) => row.itemId === 'ready-idle')?.editHeld).toBe(false);
+
+    const onlyWaiting = projectSessionQueue({
+      messages: [{ promptId: 'sole-wait', queuePosition: 0, appendTiming: 'subagents_done' }],
+      tasks,
+    });
+    expect(onlyWaiting.ready).toEqual([]);
+    expect(onlyWaiting.nextToRunId).toBeUndefined();
+
+    expect(resolveCanonicalMoveTargetIndex(projection.rows, 'ready-idle', 'wait-sub', 'before')).toBe(0);
+    expect(resolveCanonicalMoveTargetIndex(projection.rows, 'wait-sub', 'ready-idle', 'after')).toBe(1);
   });
 });

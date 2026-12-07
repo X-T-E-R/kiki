@@ -624,6 +624,13 @@ export const transcriptPromptSchema = z.object({
   queuePosition: z.number().int().nonnegative().optional(),
   abortedBeforeStart: z.boolean().optional(),
   steerAccepted: z.literal(true).optional(),
+  deliveryReason: z.enum([
+    'model_switch_boundary',
+    'no_active_turn',
+    'executor_deferred',
+    'external_retry',
+    'interrupted_turn',
+  ]).optional(),
   steeredAt: z.string().optional(),
   appendTiming: z.enum(['agent_idle', 'subagents_done', 'tasks_done']).optional(),
   revision: z.number().int().nonnegative().optional(),

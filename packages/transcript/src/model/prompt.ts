@@ -11,6 +11,13 @@ export type TranscriptPromptStatus =
 
 export type TranscriptPromptAppendTiming = 'agent_idle' | 'subagents_done' | 'tasks_done';
 
+export type TranscriptPromptDeliveryReason =
+  | 'model_switch_boundary'
+  | 'no_active_turn'
+  | 'executor_deferred'
+  | 'external_retry'
+  | 'interrupted_turn';
+
 export interface TranscriptPromptDetailRef {
   readonly kind: 'prompt';
   readonly promptId: PromptId;
@@ -56,6 +63,7 @@ export interface TranscriptPrompt extends ContentWindow {
   /** True when the prompt was aborted before it ever started. */
   readonly abortedBeforeStart?: boolean;
   readonly steerAccepted?: true;
+  readonly deliveryReason?: TranscriptPromptDeliveryReason;
   /** Set when the prompt was rerouted by a steer. */
   readonly steeredAt?: string;
   /** Effective deferred-append timing; absent on older projections. */

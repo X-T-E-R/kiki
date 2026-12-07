@@ -27,6 +27,7 @@ import type { PromptOutcomeCommitted } from '@kiki/agent-core-v2/agent/prompt/pr
 import type {
   PromptAborted,
   PromptCompleted,
+  PromptDeliveryReasonChanged,
   PromptMoved,
   PromptQueued,
   PromptQueueHoldChanged,
@@ -127,6 +128,9 @@ type PromptQueuedEvent = { readonly type: 'prompt.queued' } & PromptQueued & Pro
 type PromptQueueHoldChangedEvent = {
   readonly type: 'prompt.queue_hold_changed';
 } & PromptQueueHoldChanged;
+type PromptDeliveryReasonChangedEvent = {
+  readonly type: 'prompt.delivery_reason_changed';
+} & PromptDeliveryReasonChanged;
 type PromptReplacedEvent = { readonly type: 'prompt.replaced' } & PromptReplaced & PromptSchedulingFields;
 type PromptMovedEvent = { readonly type: 'prompt.moved' } & PromptMoved;
 interface PromptTimingChangedPayload {
@@ -184,6 +188,7 @@ export type LiveAdapterBusEvent =
   | PromptSteeredEvent
   | PromptQueuedEvent
   | PromptQueueHoldChangedEvent
+  | PromptDeliveryReasonChangedEvent
   | PromptReplacedEvent
   | PromptMovedEvent
   | PromptTimingChangedEvent
@@ -423,6 +428,8 @@ export class AgentTranscriptLiveAdapter {
         return this.onPromptQueued(event);
       case 'prompt.queue_hold_changed':
         return this.onPromptQueueHoldChanged(event);
+      case 'prompt.delivery_reason_changed':
+        return this.onPromptDeliveryReasonChanged(event);
       case 'prompt.replaced':
         return this.onPromptReplaced(event);
       case 'prompt.moved':
@@ -1873,6 +1880,8 @@ export class AgentTranscriptLiveAdapter {
       finishedAt: prev?.finishedAt,
       queuePosition: prev?.queuePosition,
       abortedBeforeStart: prev?.abortedBeforeStart,
+      steerAccepted: prev?.steerAccepted,
+      deliveryReason: prev?.deliveryReason,
       steeredAt: prev?.steeredAt,
       appendTiming: event.appendTiming ?? prev?.appendTiming,
       revision: event.revision ?? prev?.revision,
@@ -1885,6 +1894,16 @@ export class AgentTranscriptLiveAdapter {
     return [{ op: 'meta.merge', meta: { promptQueueHold: event.hold } }];
   }
 
+  private onPromptDeliveryReasonChanged(event: PromptDeliveryReasonChangedEvent): TranscriptOperation[] {
+    const existing = this.prompts.get(event.promptId);
+    if (existing === undefined) return [];
+    const prompt = this.upsertPrompt(event.promptId, (prev) => ({
+      ...(prev ?? existing),
+      deliveryReason: event.deliveryReason ?? undefined,
+    }));
+    return [{ op: 'prompt.upsert', prompt }];
+  }
+
   private onPromptTimingChanged(event: PromptTimingChangedEvent): TranscriptOperation[] {
     const prompt = this.upsertPrompt(event.promptId, (prev) => ({
       promptId: event.promptId,
@@ -1895,6 +1914,8 @@ export class AgentTranscriptLiveAdapter {
       finishedAt: prev?.finishedAt,
       queuePosition: prev?.queuePosition,
       abortedBeforeStart: prev?.abortedBeforeStart,
+      steerAccepted: prev?.steerAccepted,
+      deliveryReason: prev?.deliveryReason,
       steeredAt: prev?.steeredAt,
       appendTiming: event.appendTiming,
       revision: event.revision,
@@ -1928,6 +1949,8 @@ export class AgentTranscriptLiveAdapter {
       finishedAt: prev?.finishedAt,
       queuePosition: prev?.queuePosition,
       abortedBeforeStart: prev?.abortedBeforeStart,
+      steerAccepted: prev?.steerAccepted,
+      deliveryReason: prev?.deliveryReason,
       steeredAt: prev?.steeredAt,
       appendTiming: event.appendTiming ?? prev?.appendTiming,
       revision: event.revision ?? prev?.revision,
@@ -1949,6 +1972,8 @@ export class AgentTranscriptLiveAdapter {
         finishedAt: prev?.finishedAt,
         queuePosition,
         abortedBeforeStart: prev?.abortedBeforeStart,
+        steerAccepted: prev?.steerAccepted,
+        deliveryReason: prev?.deliveryReason,
         steeredAt: prev?.steeredAt,
         appendTiming: prev?.appendTiming,
         revision: prev?.revision,

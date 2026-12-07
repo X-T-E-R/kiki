@@ -1139,6 +1139,9 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
       await this.appendLogStore.drainRetirements();
       await handle.accessor.get(ISessionMetadata).drain();
     }
+    for (const agent of agents.list()) {
+      agent.accessor.get(IAgentPromptService).preservePendingForClose();
+    }
     this.disposeCheckpointScheduling(sessionId);
     this.sessions.delete(sessionId);
     await handle.dispose();
@@ -1196,7 +1199,8 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
         return (execution === 'idle' || execution === 'closed') && !tasks.hasUnfinishedWork() && !referencedAgents().has(id);
       };
       return (record: DispatchResumeRecord): boolean => {
-        if (prompts.hold !== undefined) return false;
+        if (prompts.hold !== undefined || prompts.pending.some((item) =>
+          item.deliveryReason === 'external_retry' || item.deliveryReason === 'interrupted_turn')) return false;
         if (record.turnId === undefined) return agentQuiescent();
         if (openTurns.has(record.turnId)) return false;
         const promptId = record.request.kind === 'prompt' ? record.request.promptId ?? `resume-prompt:${record.operationId}` : undefined;
@@ -1215,8 +1219,10 @@ export class SessionLifecycleService extends Disposable implements ISessionLifec
 
   private unloadBlocker(handle: ISessionScopeHandle): SessionUnloadRefusal | undefined {
     for (const agent of handle.accessor.get(IAgentLifecycleService).list()) {
-      const prompts = agent.accessor.get(IAgentPromptService).list();
-      if (prompts.active !== undefined || prompts.launching !== undefined || prompts.pending.length > 0 || prompts.hold !== undefined) return 'agent_prompt';
+      const promptService = agent.accessor.get(IAgentPromptService);
+      const prompts = promptService.list();
+      const hasActivePending = promptService.hasActivePendingWork?.() ?? (prompts.pending.length > 0 || prompts.hold !== undefined);
+      if (prompts.active !== undefined || prompts.launching !== undefined || hasActivePending) return 'agent_prompt';
       const loop = agent.accessor.get(IAgentLoopService).status();
       if (loop.state !== 'idle' || loop.pendingTurnIds.length > 0 || loop.hasPendingRequests) return 'agent_loop';
       const executionState = agent.accessor.get(IAgentExecutionService).status().state;

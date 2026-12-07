@@ -100,8 +100,10 @@ describe('POST /sessions/:session_id/recover', () => {
     readonly enqueueDelayMs?: number;
     readonly branchUnfinishedTurn?: boolean;
     readonly recoveryHold?: { readonly reason: 'recovery'; readonly count: number };
-    readonly pendingPromptIds?: readonly string[];
+    readonly pendingPrompts?: readonly { readonly id: string; readonly deliveryReason?: 'normal' | 'external_retry' | 'interrupted_turn' }[];
     readonly branchRecoveryHold?: { readonly reason: 'recovery'; readonly count: number };
+    readonly completionState?: 'completed' | 'failed' | 'cancelled';
+    readonly deferCompletion?: boolean;
   }) {
     const enqueued: unknown[] = [];
     const branchEnqueued: unknown[] = [];
@@ -109,6 +111,10 @@ describe('POST /sessions/:session_id/recover', () => {
     const publishedEvents: unknown[] = [];
     const resumedQueues: number[] = [];
     const branchResumedQueues: number[] = [];
+    const releasedCohorts: number[] = [];
+    const branchReleasedCohorts: number[] = [];
+    const moved: Array<{ id: string; index: number }> = [];
+    let resolveCompletion: ((result: { state: 'completed' | 'failed' | 'cancelled' }) => void) | undefined;
     let currentMeta: Record<string, unknown> = {
       id: 'session-1',
       createdAt: 1,
@@ -142,16 +148,30 @@ describe('POST /sessions/:session_id/recover', () => {
           list: () => ({
             active: undefined,
             launching: undefined,
-            pending: (options.pendingPromptIds ?? []).map((id) => ({ id })),
+            pending: (options.pendingPrompts ?? []).map((item) => ({ ...item })),
             hold: options.recoveryHold,
           }),
           resumeRecoveredQueue: () => { resumedQueues.push(1); },
+          releaseInterruptedCohort: () => {
+            releasedCohorts.push(1);
+            return (options.pendingPrompts ?? []).filter((item) => item.deliveryReason === 'interrupted_turn').length;
+          },
+          move: (id: string, index: number) => {
+            moved.push({ id, index });
+            return { ok: true };
+          },
           enqueue: async (input: unknown) => {
             if (options.enqueueDelayMs !== undefined) {
               await new Promise((resolve) => setTimeout(resolve, options.enqueueDelayMs));
             }
             enqueued.push(input);
-            return { id: `prompt-recovery-${enqueued.length}` };
+            const id = `prompt-recovery-${enqueued.length}`;
+            const completion = options.deferCompletion
+              ? new Promise<{ state: 'completed' | 'failed' | 'cancelled' }>((resolve) => {
+                  resolveCompletion = resolve;
+                })
+              : Promise.resolve({ state: options.completionState ?? 'completed' });
+            return { id, status: 'running', completion };
           },
         },
       ],
@@ -206,9 +226,18 @@ describe('POST /sessions/:session_id/recover', () => {
             hold: options.branchRecoveryHold,
           }),
           resumeRecoveredQueue: () => { branchResumedQueues.push(1); },
+          releaseInterruptedCohort: () => {
+            branchReleasedCohorts.push(1);
+            return 0;
+          },
+          move: () => ({ ok: true }),
           enqueue: async (input: unknown) => {
             branchEnqueued.push(input);
-            return { id: `branch-prompt-recovery-${branchEnqueued.length}` };
+            return {
+              id: `branch-prompt-recovery-${branchEnqueued.length}`,
+              status: 'running',
+              completion: Promise.resolve({ state: 'completed' }),
+            };
           },
         },
       ],
@@ -298,6 +327,12 @@ describe('POST /sessions/:session_id/recover', () => {
       publishedEvents,
       resumedQueues,
       branchResumedQueues,
+      releasedCohorts,
+      branchReleasedCohorts,
+      moved,
+      settleRecovery: (state: 'completed' | 'failed' | 'cancelled') => {
+        resolveCompletion?.({ state });
+      },
     };
   }
 
@@ -386,14 +421,15 @@ describe('POST /sessions/:session_id/recover', () => {
     expect(harness.branchEnqueued).toHaveLength(1);
   });
 
-  it('releases held prompt queue in one click when recovering an interrupted turn without injecting a duplicate prompt', async () => {
+  it('enqueues interruption recovery ahead of an interrupted_turn cohort and releases the cohort only on completed recovery', async () => {
     const harness = setupRoute({
       unfinishedTurn: true,
       lostTask: true,
-      recoveryHold: { reason: 'recovery', count: 1 },
-      pendingPromptIds: ['prompt-queued-1'],
-      branchUnfinishedTurn: true,
-      branchRecoveryHold: { reason: 'recovery', count: 1 },
+      pendingPrompts: [
+        { id: 'prompt-cohort-1', deliveryReason: 'interrupted_turn' },
+        { id: 'prompt-ext-1', deliveryReason: 'external_retry' },
+      ],
+      deferCompletion: true,
     });
     const res = await harness.invoke({});
     expect(res.code).toBe(0);
@@ -401,12 +437,45 @@ describe('POST /sessions/:session_id/recover', () => {
       session_id: 'session-1',
       agent_id: 'main',
       status: 'recovered',
-      prompt_id: 'prompt-queued-1',
+      prompt_id: 'prompt-recovery-1',
     });
-    expect(harness.resumedQueues).toHaveLength(1);
-    expect(harness.branchResumedQueues).toHaveLength(1);
-    expect(harness.enqueued).toHaveLength(0);
+    expect(harness.enqueued).toHaveLength(1);
+    expect(harness.releasedCohorts).toHaveLength(0);
+    expect(harness.resumedQueues).toHaveLength(0);
     expect(harness.metadataPatches).toContainEqual(expect.objectContaining({ interruptedWork: undefined }));
+
+    harness.settleRecovery('completed');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(harness.releasedCohorts).toHaveLength(1);
+  });
+
+  it('retains the interrupted_turn cohort when recovery fails or is cancelled', async () => {
+    for (const outcome of ['failed', 'cancelled'] as const) {
+      const harness = setupRoute({
+        unfinishedTurn: true,
+        pendingPrompts: [{ id: 'prompt-cohort-1', deliveryReason: 'interrupted_turn' }],
+        completionState: outcome,
+      });
+      const res = await harness.invoke({});
+      expect(res.code).toBe(0);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(harness.releasedCohorts).toHaveLength(0);
+    }
+  });
+
+  it('releases an interrupted_turn cohort directly when no unfinished turn or lost task remains', async () => {
+    const harness = setupRoute({
+      unfinishedTurn: false,
+      lostTask: false,
+      pendingPrompts: [{ id: 'prompt-cohort-1', deliveryReason: 'interrupted_turn' }],
+    });
+    const res = await harness.invoke({});
+    expect(res.code).toBe(0);
+    expect(res.data).toMatchObject({ status: 'recovered' });
+    expect(harness.releasedCohorts).toHaveLength(1);
+    expect(harness.enqueued).toHaveLength(0);
   });
 
   it('releases a model-switch-only recoveryHold without injecting a spurious interruption_recovery prompt', async () => {
@@ -414,7 +483,7 @@ describe('POST /sessions/:session_id/recover', () => {
       unfinishedTurn: false,
       lostTask: false,
       recoveryHold: { reason: 'recovery', count: 1 },
-      pendingPromptIds: [],
+      pendingPrompts: [],
     });
     const res = await harness.invoke({});
     expect(res.code).toBe(0);

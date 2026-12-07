@@ -1029,9 +1029,9 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
           }
           if (replayedSubmission && (resolved.profile.data().executorId ?? 'native') !== 'native') {
             if (ingressExecution !== undefined && pending.deliveryReason === 'external_retry') {
-              throw new Error2(ErrorCodes.REQUEST_INVALID, 'The external delivery result is unknown. Check the executor result before explicitly releasing the held prompt queue.');
+              throw new Error2(ErrorCodes.REQUEST_INVALID, 'The external delivery result is unknown. Check the executor result before explicitly retrying the quarantined prompt.');
             }
-            return { ...result, delivery_state: 'queued' as const, delivery_reason: 'external_retry' as const };
+            return { ...result, delivery_state: 'queued' as const, delivery_reason: pending.deliveryReason };
           }
           signal?.throwIfAborted();
           const activeTurnId = resolved.accessor.get(IAgentLoopService).status().activeTurnId;
@@ -1323,7 +1323,12 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
           requestLog(req)?.info({ session_id, prompt_id: parsed.id }, 'prompt aborted');
           reply.send(okEnvelope({ aborted }, req.id));
         } else {
-          reply.send(okEnvelope(await steerPendingPrompts(resolved.prompt, [parsed.id], resolved.accessor.get(IAgentLoopService).status().activeTurnId), req.id));
+          reply.send(okEnvelope(await steerPendingPrompts(
+            resolved.prompt,
+            [parsed.id],
+            resolved.accessor.get(IAgentLoopService).status().activeTurnId,
+            { retryQuarantined: true },
+          ), req.id));
         }
       } catch (error) {
         if (!replaced) await preparedMedia?.discard();
@@ -1422,7 +1427,7 @@ async function steerPendingPrompts(
   prompt: IAgentPromptService,
   promptIds: readonly string[],
   activeTurnId?: number,
-  options?: { readonly accelerate?: boolean; readonly expectedTurnId?: number },
+  options?: { readonly accelerate?: boolean; readonly expectedTurnId?: number; readonly retryQuarantined?: boolean },
 ): Promise<z.infer<typeof promptSteerResultSchema>> {
   const accelerate = options?.accelerate === true;
   const pending = () => new Set(prompt.list().pending.map((item) => item.id));
@@ -1473,7 +1478,11 @@ async function steerPendingPrompts(
     throw new Error2(ErrorCodes.PROMPT_NOT_FOUND, 'one or more prompts were not found');
   }
   try {
-    const handles = await prompt.acceptSteer(promptIds, activeTurnId);
+    const handles = await prompt.acceptSteer(
+      promptIds,
+      activeTurnId,
+      options?.retryQuarantined === true ? { retryQuarantined: true } : undefined,
+    );
     return disposition() ?? projectSteerResult(prompt, handles, promptIds, activeTurnId);
   } catch (error) {
     if (isError2(error) && error.code === ErrorCodes.PROMPT_NOT_FOUND && promptIds.every(id => prompt.lookup(id) !== undefined)) {
@@ -1536,6 +1545,7 @@ export function projectPromptSnapshot(prompt: PromptQueueSnapshot['pending'][num
     user_message_id: prompt.userMessageId,
     status,
     delivery_state: prompt.deliveryState,
+    delivery_reason: prompt.deliveryReason,
     origin,
     content: projectPromptContentParts(content),
     runtime_controls: prompt.execution === undefined ? undefined : {

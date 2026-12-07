@@ -17,6 +17,7 @@ export const modelSwitchReceiptSchema = /* @__PURE__ */ z.object({
 export const queuedModelSwitchSchema = /* @__PURE__ */ z.object({
   input: modelSwitchInputSchema, receipt: modelSwitchReceiptSchema, revision: z.number().int().nonnegative(),
   originalBinding: z.object({ model: z.string(), thinking: z.string() }), placement: z.literal('setting').optional(), queueIndex: z.number().int(),
+  quarantineReason: z.literal('interrupted_turn').optional(),
 });
 
 export const modelSwitchQueuedEventSchema = /* @__PURE__ */ z.object({

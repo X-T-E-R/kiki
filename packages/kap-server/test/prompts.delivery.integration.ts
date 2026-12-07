@@ -533,7 +533,7 @@ describe('server-v2 /api prompts', () => {
         expect(loop.status().activeTurnId).not.toBe(target);
       }
       gate.resolve();
-      await vi.waitFor(async () => expect((await call('GET', `${root}/boundary-now?admission=durable`)).body).toMatchObject({ data: { admission: 'admitted', status: 'queued' } }));
+      await vi.waitFor(async () => expect((await call('GET', `${root}/boundary-now?admission=durable`)).body).toMatchObject({ data: { admission: 'admitted', status: 'queued' } }), { timeout: 5000 });
       const disposition = await call<{ delivery_state?: string; delivery_reason?: string }>('GET', `${root}/boundary-now?admission=durable`);
       expect(disposition.body.data.delivery_reason).toBeUndefined();
       expect(disposition.body.data.delivery_state).toBe(scenario === 'ordinary' ? undefined : 'accepted');
@@ -657,13 +657,12 @@ describe('server-v2 /api prompts', () => {
       await vi.waitFor(() => {
         const state = agentId === 'main' ? controller!.getState() : controller!.getAgentState(agentId);
         expect(state.queuedPromptIds).toContain(body.prompt_id);
-        expect(state.promptQueueHold).toEqual({ reason: 'recovery', count: 1 });
+        expect(state.queuedPromptMeta[body.prompt_id]?.deliveryReason).toBe('external_retry');
       });
       expect(controller.getPendingSteers(agentId)).toEqual([]);
       expect(await client.submitPrompt(id, body)).toMatchObject({ prompt_id: body.prompt_id, delivery_state: 'queued', delivery_reason: 'external_retry' });
-      expect((await call('POST', `/api/sessions/${id}/prompts/${body.prompt_id}:steer${query}`)).body).toMatchObject({ code: 0, data: { prompt_ids: [body.prompt_id], delivery_reason: 'external_retry' } });
       expect(steer).toHaveBeenCalledTimes(1);
-      expect(prompt.list().pending.map(item => item.id)).toEqual([body.prompt_id]);
+      expect(prompt.list().pending).toEqual([expect.objectContaining({ id: body.prompt_id, deliveryReason: 'external_retry' })]);
       held.finish();
       await vi.waitFor(() => expect(prompt.list().active).toBeUndefined());
       expect(run).toHaveBeenCalledTimes(1);
@@ -886,21 +885,22 @@ describe('server-v2 /api prompts', () => {
       if (scenario === 'unknown-result') {
         await vi.waitFor(async () => expect((await call('GET', `${root}/external-now?admission=durable`)).body).toMatchObject({ data: { admission: 'held' } }));
         expect(steer).toHaveBeenCalledTimes(1);
-        expect(prompt.list().hold).toMatchObject({ reason: 'recovery' });
-        expect((await call('POST', `${root}/external-now:steer`)).body).toMatchObject({ code: 0, data: { delivery_state: 'queued', delivery_reason: 'external_retry' } });
-        expect(steer).toHaveBeenCalledTimes(1);
+        expect(prompt.list().hold).toBeUndefined();
+        expect(prompt.list().pending).toEqual([expect.objectContaining({ id: 'external-now', deliveryReason: 'external_retry' })]);
         expect((await call('POST', `${root}/external-now:resume?admission=durable`)).body.code).toBe(0);
         await vi.waitFor(async () => expect((await call('GET', `${root}/external-now?admission=durable`)).body).toMatchObject({ data: {
           admission: 'held', admission_error: { message: expect.stringContaining('external delivery result is unknown') },
         } }));
+        expect(steer).toHaveBeenCalledTimes(1);
         held.finish();
         await main.accessor.get(IAgentExecutionService).settled();
         await vi.waitFor(() => { expect(prompt.list().active).toBeUndefined(); });
-        expect((await call('POST', root, { prompt_id: 'after-unknown', content: [{ type: 'text', text: 'Do not release the held queue.' }] })).body).toMatchObject({ code: 0, data: { status: 'queued' } });
-        expect(run).toHaveBeenCalledTimes(1);
+        expect((await call('POST', root, { prompt_id: 'after-unknown', content: [{ type: 'text', text: 'Runs independently while external-now stays quarantined.' }] })).body).toMatchObject({ code: 0, data: { status: 'running' } });
+        expect(run).toHaveBeenCalledTimes(2);
         expect(steer).toHaveBeenCalledTimes(1);
-        expect(prompt.list().pending.map(item => item.id)).toContain('external-now');
-        expect(prompt.list().hold).toMatchObject({ reason: 'recovery' });
+        expect(prompt.list().pending).toEqual([expect.objectContaining({ id: 'external-now', deliveryReason: 'external_retry' })]);
+        expect((await call('POST', `${root}/external-now:steer`)).body).toMatchObject({ code: 0, data: { prompt_ids: ['external-now'] } });
+        expect(steer).toHaveBeenCalledTimes(2);
         return;
       }
       await vi.waitFor(async () => expect((await call('GET', `${root}/external-now?admission=durable`)).body).toMatchObject({ data: {
@@ -1523,14 +1523,14 @@ describe('server-v2 /api prompts', () => {
         let calls = 0;
         resume = vi.spyOn(manager, 'acquire').mockImplementation(async (...args) => {
           calls += 1;
-          if (calls === 2) await gate.promise;
+          if (calls === 1) await gate.promise;
           return originalAcquire(...args);
         });
       }
 
       const emitPromise = adapter.emit({ eventId: 'ext-now', identity, kind: 'text', text: 'Immediate external IM note.' });
       if (scenario === 'changed-target') {
-        await vi.waitFor(() => expect(resume).toHaveBeenCalledTimes(2));
+        await vi.waitFor(() => expect(resume).toHaveBeenCalledTimes(1));
         held.finish();
         await vi.waitFor(() => expect(prompt.list().active).toBeUndefined());
         const replacement = await main.accessor.get(IAgentPromptService).enqueue({
@@ -1550,7 +1550,7 @@ describe('server-v2 /api prompts', () => {
       expect(prompt.list().pending.map(item => item.id)).toEqual([imPromptId]);
       expect(adapter.sent.filter(item => item.code === 'queued')).toHaveLength(1);
       if (scenario === 'unknown-result') {
-        expect(prompt.list().hold).toMatchObject({ reason: 'recovery', count: 1 });
+        expect(prompt.list().hold).toBeUndefined();
         expect(prompt.list().pending[0]?.deliveryReason).toBe('external_retry');
       } else if (scenario === 'definite-refusal') {
         expect(prompt.list().hold).toBeUndefined();

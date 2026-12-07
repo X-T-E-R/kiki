@@ -453,8 +453,10 @@ export class TranscriptWireAdapter {
       this.storeStep(stepId, step);
       operations.push({ op: 'step.upsert', turnId: step.turnId, step });
     }
+    let hadInterruptedTurn = false;
     for (const [turnId, previous] of this.#turnHeaders) {
       if (previous.state !== 'running' || preserveOpenTurnIds?.has(turnId)) continue;
+      hadInterruptedTurn = true;
       const turn: TurnHeader = {
         ...previous,
         state: 'cancelled',
@@ -463,6 +465,12 @@ export class TranscriptWireAdapter {
       };
       this.#turnHeaders.set(turnId, turn);
       operations.push({ op: 'turn.upsert', turn });
+    }
+    if (hadInterruptedTurn) {
+      for (const prompt of this.#prompts.values()) {
+        if (prompt.status !== 'queued' || prompt.deliveryReason === 'external_retry' || prompt.deliveryReason === 'interrupted_turn') continue;
+        operations.push(this.storePrompt({ ...prompt, deliveryReason: 'interrupted_turn' }));
+      }
     }
     for (const [interactionId, interaction] of this.#interactions) {
       if (interaction.state !== 'pending') continue;
@@ -654,6 +662,15 @@ export class TranscriptWireAdapter {
         if (this.#hiddenPromptIds.has(id)) return [];
         const previous = this.lookups?.prompt?.(id) ?? this.#prompts.get(id);
         return previous?.status === 'queued' ? [this.storePrompt({ ...previous, steerAccepted: true })] : [];
+      });
+    }
+    if (record.type === 'prompt.external_steer_started') {
+      return stringArrayOf(record['promptIds']).flatMap(id => {
+        if (this.#hiddenPromptIds.has(id)) return [];
+        const previous = this.lookups?.prompt?.(id) ?? this.#prompts.get(id);
+        return previous?.status === 'queued'
+          ? [this.storePrompt({ ...previous, deliveryReason: 'external_retry' })]
+          : [];
       });
     }
     const terminal = objectOf(record['terminal']);
@@ -1020,7 +1037,23 @@ export class TranscriptWireAdapter {
       ];
     }
     if (record.type === 'executor.prompt.delivery') {
-      return [this.marker(record, ordinal, 'executor.prompt.delivery')];
+      const operations: TranscriptOperation[] = [this.marker(record, ordinal, 'executor.prompt.delivery')];
+      const promptId = stringOf(record['promptId']);
+      if (promptId !== undefined && !this.#hiddenPromptIds.has(promptId)) {
+        const previous = this.lookups?.prompt?.(promptId) ?? this.#prompts.get(promptId);
+        if (previous?.status === 'queued') {
+          const status = stringOf(record['status']);
+          const deliveryReason: TranscriptPrompt['deliveryReason'] = status === 'undelivered'
+            ? 'external_retry'
+            : status === 'queued'
+              ? 'executor_deferred'
+              : undefined;
+          if (previous.deliveryReason !== deliveryReason) {
+            operations.push(this.storePrompt({ ...previous, deliveryReason }));
+          }
+        }
+      }
+      return operations;
     }
     if (record.type === 'executor.tool.display') return this.externalToolDisplay(record);
     if (record.type === 'executor.runtime.update') {

@@ -5692,6 +5692,7 @@ function transcriptTaskToSessionTask(task: TranscriptTask | AgentTranscriptTask)
     tool_call_id: task.toolCallId,
     question_count: task.questionCount,
     task_kind: task.taskKind,
+    lifetime: task.lifetime,
     source_ref: task.sourceRef,
     run_in_background: task.detached,
     exit_code: task.exitCode,
@@ -5831,16 +5832,17 @@ export function projectAgentTranscriptView(
     const queuePosition = prompt.queuePosition ?? existing?.queuePosition;
     const runtimeControls = prompt.runtimeControls ?? existing?.runtimeControls;
     const userMessageId = prompt.userMessageId ?? existing?.userMessageId;
+    const deliveryReason = prompt.deliveryReason;
     const parts = promptContentParts(prompt.content);
     if (prompt.originKind === 'cron_job') {
       const steerAccepted = prompt.steerAccepted === true ? true : undefined;
-      queuedPromptMeta[prompt.promptId] = { appendTiming, revision, queuePosition, runtimeControls, userMessageId, steerAccepted, originKind: prompt.originKind, content: parts, cronDeliveryMode: prompt.originDeliveryMode ?? existing?.cronDeliveryMode };
+      queuedPromptMeta[prompt.promptId] = { appendTiming, revision, queuePosition, runtimeControls, userMessageId, steerAccepted, deliveryReason, originKind: prompt.originKind, content: parts, cronDeliveryMode: prompt.originDeliveryMode ?? existing?.cronDeliveryMode };
     } else {
       const content = parts.length > 0 ? parts : existing?.content;
       queuedPromptMeta[prompt.promptId] =
-        existing !== undefined && existing.appendTiming === appendTiming && existing.revision === revision && existing.queuePosition === queuePosition && existing.runtimeControls === runtimeControls && existing.userMessageId === userMessageId && existing.content === content
+        existing !== undefined && existing.appendTiming === appendTiming && existing.revision === revision && existing.queuePosition === queuePosition && existing.runtimeControls === runtimeControls && existing.userMessageId === userMessageId && existing.deliveryReason === deliveryReason && existing.content === content
           ? existing
-          : { appendTiming, revision, queuePosition, runtimeControls, userMessageId, content };
+          : { appendTiming, revision, queuePosition, runtimeControls, userMessageId, deliveryReason, content };
     }
   }
   const switchPositions = snapshot.meta.modelSwitchQueuePositions;

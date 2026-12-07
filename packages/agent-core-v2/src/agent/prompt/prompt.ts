@@ -111,7 +111,7 @@ export interface PromptSnapshot {
   readonly revision?: number;
   readonly error?: import('#/_base/errors/serialize').ErrorPayload;
   readonly deliveryState?: 'accepted';
-  readonly deliveryReason?: 'model_switch_boundary' | 'no_active_turn' | 'executor_deferred' | 'external_retry';
+  readonly deliveryReason?: 'model_switch_boundary' | 'no_active_turn' | 'executor_deferred' | 'external_retry' | 'interrupted_turn';
 }
 
 export interface PromptHandle extends PromptSnapshot {
@@ -128,7 +128,7 @@ export interface PromptQueueHold {
 }
 
 export interface PromptQueueSnapshot {
-  readonly modelSwitches?: readonly (import('./modelSwitchQueueOps').QueuedModelSwitch & { readonly queueIndex: number })[];
+  readonly modelSwitches?: readonly (import('./modelSwitchQueueOps').QueuedModelSwitch & { readonly queueIndex: number; readonly quarantineReason?: 'interrupted_turn' })[];
   readonly active: PromptSnapshot | undefined;
   readonly pending: readonly PromptSnapshot[];
   /** A prompt past admission that has not been assigned a turn yet. */
@@ -229,13 +229,14 @@ export interface AcceptSteerOptions {
   readonly preemptForeground?: boolean;
   readonly accelerate?: boolean;
   readonly expectedTurnId?: number;
+  readonly retryQuarantined?: boolean;
 }
 
 export interface IAgentPromptService {
   readonly _serviceBrand: undefined;
   switchModel(input: import('#/agent/modelSwitch/modelSwitch').ModelSwitchInput): Promise<import('#/agent/modelSwitch/modelSwitch').ModelSwitchReceipt>;
   getModelSwitch(operationId: string): import('#/agent/modelSwitch/modelSwitch').ModelSwitchReceipt | undefined;
-  listModelSwitches(): readonly (import('./modelSwitchQueueOps').QueuedModelSwitch & { readonly queueIndex: number })[];
+  listModelSwitches(): readonly (import('./modelSwitchQueueOps').QueuedModelSwitch & { readonly queueIndex: number; readonly quarantineReason?: 'interrupted_turn' })[];
   updateModelSwitch(input: import('#/agent/modelSwitch/modelSwitch').ModelSwitchInput, expectedRevision?: number): Promise<import('#/agent/modelSwitch/modelSwitch').ModelSwitchReceipt>;
   cancelModelSwitch(operationId: string): Promise<import('#/agent/modelSwitch/modelSwitch').ModelSwitchReceipt>;
   recoverModelSwitch(operationId: string, action: 'retry' | 'keep_original', mode?: import('#/agent/modelSwitch/modelSwitch').ModelSwitchMode): Promise<import('#/agent/modelSwitch/modelSwitch').ModelSwitchReceipt>;
@@ -257,7 +258,9 @@ export interface IAgentPromptService {
   list(): PromptQueueSnapshot;
   hasReadyPending(): boolean;
   hasQueuedWork(): boolean;
+  hasActivePendingWork(): boolean;
   resumeRecoveredQueue(): void;
+  releaseInterruptedCohort(): void;
   /** Replaces caller-visible content in place; text-only edits retain attachments unless replaceAttachments is true. */
   replace(promptId: string, content: readonly ContentPart[], replaceAttachments?: boolean): PromptHandle;
   changeTiming(

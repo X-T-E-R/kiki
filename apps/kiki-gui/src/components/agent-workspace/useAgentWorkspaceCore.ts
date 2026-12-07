@@ -125,6 +125,7 @@ const SEND_NOW_QUEUED_KEYS: Readonly<Record<PromptDeliveryReason, I18nKey>> = {
   prompt_no_longer_pending: 'sv.steerQueuedNotPending',
   steer_rejected: 'sv.steerQueuedRejected',
   external_retry: 'sv.steerQueuedExternalUnknown',
+  interrupted_turn: 'queue.quarantine.interruptedTurn',
   executor_deferred: 'sv.steerQueuedExternal',
   model_switch_boundary: 'sv.steerQueuedModelBoundary',
 };

@@ -31,11 +31,11 @@ import { ExecutorHintDelivery } from '#/agent/execution/externalExecutorOps';
 import { IAgentFullCompactionService } from '#/agent/fullCompaction/fullCompaction';
 import { IAgentLoopService, TurnPersistenceError, type EnqueueReceipt, type Turn, type TurnResult } from '#/agent/loop/loop';
 import { IAgentLLMRequesterService } from '#/agent/llmRequester/llmRequester';
-import { TurnEnded, TurnPrompt, TurnSteer } from '#/agent/loop/turnOps';
+import { TurnEnded, TurnPrompt, TurnSteer, hasUnfinishedTurn, turnKey } from '#/agent/loop/turnOps';
 import { IAgentStateService } from '#/agent/state/agentState';
 import { IAgentSystemReminderService } from '#/agent/systemReminder/systemReminder';
 import { IAgentTaskService, type AgentTaskInfo } from '#/agent/task/task';
-import { TaskSettlementReady } from '#/agent/task/taskOps';
+import { TaskRestorationSettled, TaskSettlementReady } from '#/agent/task/taskOps';
 import type { ExecutableToolResult } from '#/tool/toolContract';
 import type { ToolDidExecuteContext } from '#/agent/toolExecutor/toolHooks';
 import { IAgentToolExecutorService } from '#/agent/toolExecutor/toolExecutor';
@@ -227,6 +227,17 @@ export class PromptQueueHoldChanged extends Event2<PromptQueueHoldChangedPayload
   static override readonly observable = true;
 }
 export interface PromptQueueHoldChanged extends PromptQueueHoldChangedPayload {}
+
+export interface PromptDeliveryReasonChangedPayload {
+  readonly promptId: string;
+  readonly deliveryReason: PromptSnapshot['deliveryReason'] | null;
+}
+
+export class PromptDeliveryReasonChanged extends Event2<PromptDeliveryReasonChangedPayload> {
+  static override readonly type = 'prompt.delivery_reason_changed';
+  static override readonly observable = true;
+}
+export interface PromptDeliveryReasonChanged extends PromptDeliveryReasonChangedPayload {}
 
 export interface PromptEnqueuedPayload {
   readonly schemaVersion: 1;
@@ -856,9 +867,11 @@ export class AgentPromptService implements IAgentPromptService {
   private readonly steeringPromptIds = new Set<string>();
   private readonly steerHookControllers = new Map<string, AbortController>();
   private readonly recoveryPendingIds = new Set<string>();
+  private readonly interruptedCohortPromptIds = new Set<string>();
+  private readonly interruptedCohortSwitchIds = new Set<string>();
   private steering = 0;
   private waitingForLoop = false;
-  private recoveryHold = false;
+  private restoredDormant = false;
   private recoveryFlight: Promise<void> | undefined;
   /** The single queued prompt a client is editing; it and everything after it wait. */
   private editHold: { readonly promptId: string; timer: ReturnType<typeof setTimeout> } | undefined;
@@ -900,10 +913,8 @@ export class AgentPromptService implements IAgentPromptService {
       const held = state.phase !== 'running';
       if (executionControl.isDurablyPaused()) this.releaseDurablyPausedAdmissions();
       if (state.phase === 'resuming' || (executionWasHeld && !held)) {
+        this.activateRestoredQueue();
         this.ensurePendingWorkAdmissions();
-      }
-      if (executionWasHeld && !held) {
-        this.resumeRecoveredQueue();
       }
       executionWasHeld = held;
       if (!executionControl.isHeld()) this.scheduleNext();
@@ -925,7 +936,13 @@ export class AgentPromptService implements IAgentPromptService {
     const taskSettlementSubscription = eventBus.subscribe(TaskSettlementReady, () => {
       this.scheduleNext();
     });
-    instantiation.onWillDispose(() => taskSettlementSubscription.dispose());
+    const taskRestorationSubscription = eventBus.subscribe(TaskRestorationSettled, () => {
+      this.scheduleNext();
+    });
+    instantiation.onWillDispose(() => {
+      void taskSettlementSubscription.dispose();
+      void taskRestorationSubscription.dispose();
+    });
     toolExecutor.hooks.onDidExecuteTool.register('prompt-service-delivery', async (ctx, next) => {
       await this.deliverToolResult(ctx);
       await next();
@@ -979,6 +996,28 @@ export class AgentPromptService implements IAgentPromptService {
     }
   }
 
+  private activateRestoredQueue(): void {
+    if (!this.restoredDormant) return;
+    this.restoredDormant = false;
+    this.ensurePendingWorkAdmissions();
+  }
+
+  private isPromptQuarantined(item: Record): boolean {
+    return item.deliveryReason === 'external_retry' ||
+      item.deliveryReason === 'interrupted_turn' ||
+      this.interruptedCohortPromptIds.has(item.id);
+  }
+
+  private isModelSwitchQuarantined(operationId: string): boolean {
+    return this.interruptedCohortSwitchIds.has(operationId);
+  }
+
+  private setPromptDeliveryReason(item: Record, reason: PromptSnapshot['deliveryReason']): void {
+    if (item.deliveryReason === reason) return;
+    item.deliveryReason = reason;
+    this.publishDeliveryReasonChanged(item.id, reason);
+  }
+
   private ensurePendingWorkAdmissions(): void {
     if (this.active !== undefined && this.active.workAdmission === undefined) {
       try {
@@ -988,14 +1027,15 @@ export class AgentPromptService implements IAgentPromptService {
         }
       } catch { return; }
     }
-    if (this.recoveryHold) return;
+    if (this.restoredDormant) return;
     for (const record of this.pending) {
-      if (record.workAdmission !== undefined) continue;
+      if (record.workAdmission !== undefined || this.isPromptQuarantined(record)) continue;
       try { this.attachRecordWorkAdmission(record, 'restored-prompt', true); }
       catch { return; }
     }
     for (const entry of this.states.get(modelSwitchQueueKey).values()) {
       if (entry.receipt.state !== 'pending' && entry.receipt.state !== 'preparing') continue;
+      if (this.isModelSwitchQuarantined(entry.input.operationId)) continue;
       try { this.admitModelSwitch(entry.input.operationId, true); }
       catch { return; }
     }
@@ -1041,6 +1081,7 @@ export class AgentPromptService implements IAgentPromptService {
     return [...this.states.get(modelSwitchQueueKey).values()].map((entry) => ({
       ...entry, receipt: this.getModelSwitch(entry.input.operationId) ?? entry.receipt,
       queueIndex: this.queueOrder.indexOf(modelSwitchQueueId(entry.input.operationId)),
+      quarantineReason: this.interruptedCohortSwitchIds.has(entry.input.operationId) ? 'interrupted_turn' : undefined,
     }));
   }
 
@@ -1079,6 +1120,7 @@ export class AgentPromptService implements IAgentPromptService {
       await this.dispatcher.dispatch(new ModelSwitchQueued({ entry: { input: { ...input }, receipt, revision: 0, originalBinding, placement }, queueIndex: this.queueOrder.length }));
       await this.wire.flush();
     });
+    this.activateRestoredQueue();
     this.releaseFinishedModelSwitches();
     if (this.getModelSwitch(input.operationId)?.state === 'preparing' && this.switchFlight?.operationId !== input.operationId
       && !this.queueOrder.includes(modelSwitchQueueId(input.operationId))) {
@@ -1155,6 +1197,7 @@ export class AgentPromptService implements IAgentPromptService {
     const receipt: ModelSwitchReceipt = { ...entry.receipt, state: 'cancelled' };
     await this.dispatcher.dispatch(new ModelSwitchQueueStatus({ operationId, receipt }));
     await this.wire.flush();
+    this.interruptedCohortSwitchIds.delete(operationId);
     this.releaseFinishedModelSwitches();
     this.syncRecoveryHold();
     this.scheduleNext();
@@ -1207,6 +1250,8 @@ export class AgentPromptService implements IAgentPromptService {
       const input = changedMode ? { ...entry.input, mode: mode!, intent: undefined } : entry.input;
       const receipt: ModelSwitchReceipt = { ...current, mode: input.mode, state: current.state === 'preparing' ? 'preparing' : 'pending', error: undefined };
       const oldIndex = this.queueOrder.indexOf(modelSwitchQueueId(operationId));
+      this.interruptedCohortSwitchIds.delete(operationId);
+      this.activateRestoredQueue();
       this.admitModelSwitch(operationId);
       await this.dispatcher.dispatch(new ModelSwitchQueued({ entry: { ...entry, input, receipt, placement: changedMode ? undefined : entry.placement, revision: entry.revision + (changedMode ? 1 : 0) }, queueIndex: oldIndex < 0 ? this.queueOrder.length : oldIndex }));
       await this.wire.flush();
@@ -1651,8 +1696,8 @@ export class AgentPromptService implements IAgentPromptService {
       this.detachPendingForClose(record);
       throw submissionCancelled(id);
     }
-    const idle = this.active === undefined && !this.launching && this.switchFlight === undefined;
-    const queued = !this.isDependencyReady(record.execution) || this.recoveryHold || this.isEditHeld(this.pending.length) || !idle || !this.isTimingReady(record.appendTiming) || this.loop.status().state === 'running' || this.fullCompaction.compacting !== null;
+    this.activateRestoredQueue();
+    const queued = !this.canLaunchImmediately(record);
     const enqueued: PromptEnqueuedPayload = {
       schemaVersion: 1,
       promptId: record.id,
@@ -1701,7 +1746,6 @@ export class AgentPromptService implements IAgentPromptService {
     this.publishSubmitted(record, queued ? 'queued' : 'running');
     if (queued) {
       this.publishQueued(record);
-      if (this.recoveryHold) this.publishQueueHoldChanged();
     }
     if (input.nativeSteer !== undefined) {
       await this.acceptSteer([record.id], input.nativeSteer.turnId, {
@@ -1893,8 +1937,49 @@ export class AgentPromptService implements IAgentPromptService {
     return false;
   }
 
+  hasActivePendingWork(): boolean {
+    if (this.restoredDormant) return false;
+    if (this.switchFlight !== undefined) return true;
+    if (this.pending.some((item) => !this.isPromptQuarantined(item))) return true;
+    for (const entry of this.states.get(modelSwitchQueueKey).values()) {
+      if ((entry.receipt.state === 'pending' || entry.receipt.state === 'preparing') &&
+          !this.isModelSwitchQuarantined(entry.input.operationId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   hasReadyPending(): boolean {
+    if (this.restoredDormant) return false;
     return this.switchFlight !== undefined || this.nextReadyQueueId() !== undefined;
+  }
+
+  private canLaunchImmediately(record: Record): boolean {
+    if (this.recoveryFlight !== undefined) return false;
+    const pausedChildAllowed = this.executionControl.isPausing() &&
+      this.scopeContext.parentAgentId !== undefined &&
+      record.parentReceiptManaged === true;
+    if (this.executionControl.isHeld() && !pausedChildAllowed) return false;
+    if (this.active !== undefined || this.launching || this.switchFlight !== undefined || this.waitingForLoop || this.steering > 0) return false;
+    if (this.loop.status().state !== 'idle') return false;
+    if (this.fullCompaction.compacting !== null) return false;
+    if (!this.isDependencyReady(record.execution) || !this.isTimingReady(record.appendTiming)) return false;
+    const cronPriority = record.message.origin?.kind === 'cron_job' &&
+      (record.message.origin.deliveryMode === 'idle' || record.message.origin.deliveryMode === 'steer');
+    if (!cronPriority && this.isEditHoldBlockingTail()) return false;
+    const existingReady = this.nextReadyQueueId();
+    if (existingReady === undefined) return true;
+    if (!cronPriority) return false;
+    const existingPrompt = this.pending.find((item) => item.id === existingReady);
+    if (existingPrompt === undefined) {
+      const switchId = existingReady.startsWith(MODEL_SWITCH_QUEUE_PREFIX) ? existingReady.slice(MODEL_SWITCH_QUEUE_PREFIX.length) : undefined;
+      const entry = switchId === undefined ? undefined : this.states.get(modelSwitchQueueKey).get(switchId);
+      return entry?.placement !== 'setting';
+    }
+    const existingCronPriority = existingPrompt.message.origin?.kind === 'cron_job' &&
+      (existingPrompt.message.origin.deliveryMode === 'idle' || existingPrompt.message.origin.deliveryMode === 'steer');
+    return !existingCronPriority && this.lookup(existingPrompt.id)?.steerAccepted !== true;
   }
 
   private orderedAcceptedPending(): Record[] {
@@ -1915,7 +2000,7 @@ export class AgentPromptService implements IAgentPromptService {
   private nextReadyQueueId(): string | undefined {
     const setting = [...this.states.get(modelSwitchQueueKey).values()].find(entry =>
       entry.placement === 'setting' && (entry.receipt.state === 'pending' || entry.receipt.state === 'preparing') &&
-      (!this.recoveryHold || this.immediateModelSwitchIds.has(entry.input.operationId)));
+      (!this.isModelSwitchQuarantined(entry.input.operationId) || this.immediateModelSwitchIds.has(entry.input.operationId)));
     if (setting !== undefined) return modelSwitchQueueId(setting.input.operationId);
     const accepted = this.orderedAcceptedPending();
     if (
@@ -1935,22 +2020,50 @@ export class AgentPromptService implements IAgentPromptService {
     return priority ?? this.queueOrder.find((id) => {
       const prompt = this.pending.find((item) => item.id === id);
       if (prompt !== undefined) return this.isReadyPending(prompt, this.pending.indexOf(prompt));
-      return this.isQueuedModelSwitch(id) && (this.immediateModelSwitchIds.has(id.slice(MODEL_SWITCH_QUEUE_PREFIX.length)) || (!this.recoveryHold && !this.isQueueSlotEditHeld(id)));
+      if (!this.isQueuedModelSwitch(id)) return false;
+      const opId = id.slice(MODEL_SWITCH_QUEUE_PREFIX.length);
+      return this.immediateModelSwitchIds.has(opId) || (!this.isModelSwitchQuarantined(opId) && !this.isQueueSlotEditHeld(id));
     });
   }
 
   private isReadyPending(item: Record, index: number): boolean {
-    if (this.steeringPromptIds.has(item.id) || !this.isDependencyReady(item.execution)) return false;
-    if (this.immediatePromptIds.has(item.id) || (!this.recoveryHold && this.lookup(item.id)?.steerAccepted)) return true;
+    if (this.steeringPromptIds.has(item.id) || this.isPromptQuarantined(item) || !this.isDependencyReady(item.execution)) return false;
+    if (this.immediatePromptIds.has(item.id) || this.lookup(item.id)?.steerAccepted) return true;
     const cronPriority = item.message.origin?.kind === 'cron_job' &&
       (item.message.origin.deliveryMode === 'idle' || item.message.origin.deliveryMode === 'steer');
-    return !this.recoveryHold && (cronPriority || !this.isEditHeld(index)) && this.isTimingReady(item.appendTiming);
+    return (cronPriority || !this.isEditHeld(index)) && this.isTimingReady(item.appendTiming);
+  }
+
+  private isEditHoldTargetEligibleNow(heldId: string): boolean {
+    const prompt = this.pending.find((item) => item.id === heldId);
+    if (prompt !== undefined) {
+      if (this.steeringPromptIds.has(prompt.id) || this.isPromptQuarantined(prompt) || !this.isDependencyReady(prompt.execution)) {
+        return false;
+      }
+      if (this.immediatePromptIds.has(prompt.id) || this.lookup(prompt.id)?.steerAccepted) return true;
+      return this.isTimingReady(prompt.appendTiming);
+    }
+    if (this.isQueuedModelSwitch(heldId)) {
+      const opId = heldId.slice(MODEL_SWITCH_QUEUE_PREFIX.length);
+      return !this.isModelSwitchQuarantined(opId);
+    }
+    return false;
+  }
+
+  private isEditHoldBlockingTail(): boolean {
+    if (this.editHold === undefined) return false;
+    if (this.queueOrder.indexOf(this.editHold.promptId) < 0) return false;
+    return this.isEditHoldTargetEligibleNow(this.editHold.promptId);
   }
 
   private isQueueSlotEditHeld(id: string): boolean {
     if (this.editHold === undefined) return false;
+    if (this.editHold.promptId === id) return true;
     const heldIndex = this.queueOrder.indexOf(this.editHold.promptId);
-    return heldIndex >= 0 && this.queueOrder.indexOf(id) >= heldIndex;
+    if (heldIndex < 0) return false;
+    const itemIndex = this.queueOrder.indexOf(id);
+    if (itemIndex < heldIndex) return false;
+    return this.isEditHoldTargetEligibleNow(this.editHold.promptId);
   }
 
   private isEditHeld(index: number): boolean {
@@ -1998,16 +2111,45 @@ export class AgentPromptService implements IAgentPromptService {
       void this.recoveryFlight.then(() => this.resumeRecoveredQueue(), onUnexpectedError);
       return;
     }
-    if (!this.recoveryHold) return;
+    if (!this.restoredDormant) {
+      this.scheduleNext();
+      return;
+    }
     const admission = this.workAdmission.acquire('recovered-queue');
     try {
       admission.run(() => {
-        for (const record of this.pending) this.attachRecordWorkAdmission(record, 'restored-prompt');
-        for (const entry of this.states.get(modelSwitchQueueKey).values()) {
-          if (entry.receipt.state === 'pending' || entry.receipt.state === 'preparing') this.admitModelSwitch(entry.input.operationId);
+        this.activateRestoredQueue();
+        this.scheduleNext();
+      });
+    } finally { admission.dispose(); }
+  }
+
+  releaseInterruptedCohort(): void {
+    if (this.recoveryFlight !== undefined) {
+      void this.recoveryFlight.then(() => this.releaseInterruptedCohort(), onUnexpectedError);
+      return;
+    }
+    this.activateRestoredQueue();
+    if (this.interruptedCohortPromptIds.size === 0 && this.interruptedCohortSwitchIds.size === 0) {
+      this.scheduleNext();
+      return;
+    }
+    const admission = this.workAdmission.acquire('recovered-queue');
+    try {
+      admission.run(() => {
+        for (const record of this.pending) {
+          if (!this.interruptedCohortPromptIds.delete(record.id)) continue;
+          if (record.deliveryReason === 'interrupted_turn') {
+            this.setPromptDeliveryReason(record, undefined);
+          }
+          this.attachRecordWorkAdmission(record, 'restored-prompt');
         }
-        this.recoveryHold = false;
-        this.publishQueueHoldChanged();
+        this.interruptedCohortPromptIds.clear();
+        for (const operationId of this.interruptedCohortSwitchIds) {
+          const state = this.getModelSwitch(operationId)?.state;
+          if (state === 'pending' || state === 'preparing') this.admitModelSwitch(operationId);
+        }
+        this.interruptedCohortSwitchIds.clear();
         this.scheduleNext();
       });
     } finally { admission.dispose(); }
@@ -2019,18 +2161,15 @@ export class AgentPromptService implements IAgentPromptService {
     return entry?.receipt.state === 'pending' || entry?.receipt.state === 'preparing';
   }
 
-  private recoveryQueueCount(): number {
-    return this.pending.length + [...this.states.get(modelSwitchQueueKey).values()].filter(entry =>
-      entry.receipt.state === 'pending' || entry.receipt.state === 'preparing').length;
-  }
-
   private queueHold(): PromptQueueHold | undefined {
-    const count = this.recoveryQueueCount();
-    return this.recoveryHold && count > 0 ? { reason: 'recovery', count } : undefined;
+    return undefined;
   }
 
   private isTimingReady(timing: DeferredAppendTiming): boolean {
     if (timing === 'agent_idle') return true;
+    if (this.tasks.hasTimingBlocker !== undefined) {
+      return !this.tasks.hasTimingBlocker(timing);
+    }
     const active = this.tasks.list(true);
     if (active.some((task) => task.kind === 'agent')) return false;
     if (timing === 'subagents_done') return true;
@@ -2088,10 +2227,11 @@ export class AgentPromptService implements IAgentPromptService {
   private async restorePendingEntries(): Promise<void> {
     const persisted = this.states.get(promptQueueKey);
     const identities = this.states.get(promptIdentityKey);
+    const interruptedTurn = this.states.has(turnKey) && hasUnfinishedTurn(this.states.get(turnKey));
     const liveIds = new Set(this.pending.map((item) => item.id));
     if (this.active !== undefined) liveIds.add(this.active.id);
     if (this.launchingPrompt !== undefined) liveIds.add(this.launchingPrompt.record.id);
-    let recovered = 0;
+    let hasNonQuarantined = false;
     for (const promptId of persisted.order) {
       if (liveIds.has(promptId)) continue;
       const entry = persisted.entries.get(promptId) as PersistedPromptQueueEntry | undefined;
@@ -2100,6 +2240,11 @@ export class AgentPromptService implements IAgentPromptService {
           identity.phase !== 'pending' || identity.currentRequest === undefined) continue;
       const launchedDeferred = deferred<Turn | undefined>();
       const completionDeferred = deferred<PromptCompletion>();
+      const deliveryReason: PromptSnapshot['deliveryReason'] = entry.externalDeliveryReason === 'external_retry'
+        ? 'external_retry'
+        : interruptedTurn
+          ? 'interrupted_turn'
+          : entry.externalDeliveryReason;
       const record = {
         id: entry.promptId,
         userMessageId: entry.userMessageId,
@@ -2113,11 +2258,10 @@ export class AgentPromptService implements IAgentPromptService {
         alreadyMaterialized: entry.alreadyMaterialized,
         appendTiming: entry.appendTiming,
         revision: entry.revision,
-        deliveryReason: entry.externalDeliveryReason,
+        deliveryReason,
         launchedDeferred,
         completionDeferred,
       } as Record;
-      this.recoveryHold = true;
       await this.rememberOriginalPromptMessage(record.id, record.originalMessage);
       if (this.closing !== undefined) {
         if (this.closing === 'preserve-pending') this.detachPendingForClose(record);
@@ -2129,17 +2273,28 @@ export class AgentPromptService implements IAgentPromptService {
       record.handle = this.createHandle(record);
       this.pending.push(record);
       this.recoveryPendingIds.add(record.id);
-      if (record.deliveryReason !== undefined) this.queuedExternalSteerIds.add(record.id);
+      if (deliveryReason === 'interrupted_turn') {
+        this.interruptedCohortPromptIds.add(record.id);
+      } else if (deliveryReason !== 'external_retry') {
+        hasNonQuarantined = true;
+      }
+      if (entry.externalDeliveryReason !== undefined || deliveryReason === 'external_retry') {
+        this.queuedExternalSteerIds.add(record.id);
+      }
       liveIds.add(record.id);
-      recovered += 1;
     }
     const queueIndex = new Map(persisted.order.map((id, index) => [id, index]));
     this.pending.sort((left, right) =>
       (queueIndex.get(left.id) ?? Number.MAX_SAFE_INTEGER) - (queueIndex.get(right.id) ?? Number.MAX_SAFE_INTEGER));
-    const hasQueuedModelSwitch = [...this.states.get(modelSwitchQueueKey).values()].some(entry =>
-      entry.receipt.state === 'pending' || entry.receipt.state === 'preparing');
-    if (recovered > 0 || hasQueuedModelSwitch) this.recoveryHold = true;
-    else if (this.recoveryQueueCount() === 0) this.recoveryHold = false;
+    for (const entry of this.states.get(modelSwitchQueueKey).values()) {
+      if (entry.receipt.state !== 'pending' && entry.receipt.state !== 'preparing') continue;
+      if (interruptedTurn) {
+        this.interruptedCohortSwitchIds.add(entry.input.operationId);
+      } else {
+        hasNonQuarantined = true;
+      }
+    }
+    this.restoredDormant = hasNonQuarantined;
   }
 
   private async rememberOriginalPromptMessage(
@@ -2278,6 +2433,7 @@ export class AgentPromptService implements IAgentPromptService {
     order.splice(targetIndex, 0, id);
     this.pending.sort((left, right) => order.indexOf(left.id) - order.indexOf(right.id));
     void this.dispatcher.dispatch(new PromptMoved({ promptId: id, targetIndex, queuedPromptIds: order, movedAt: new Date().toISOString() }));
+    this.scheduleNext();
   }
 
   private promoteSendNow(items: readonly Record[], promoted: ReadonlySet<string>): void {
@@ -2391,11 +2547,18 @@ export class AgentPromptService implements IAgentPromptService {
     const selected = this.pending.filter(item => ids.has(item.id));
     if (ids.size === 0) throw new Error2(ErrorCodes.REQUEST_INVALID, 'prompt_ids must not be empty');
     if (ids.size !== promptIds.length || selected.length !== ids.size) throw new Error2(ErrorCodes.PROMPT_NOT_FOUND, 'one or more prompts are not pending');
+    const retryQuarantined = options?.retryQuarantined === true;
+    const eligible = selected.filter(item => !this.isPromptQuarantined(item) || retryQuarantined);
     if ((this.profile.data().executorId ?? 'native') !== 'native') {
-      const fresh = selected.filter(item => !this.steerAcceptances.has(item.id) && item.deliveryReason !== 'external_retry');
+      const fresh = eligible.filter(item => !this.steerAcceptances.has(item.id));
       if (fresh.length > 0) {
         if (fresh.some(item => item.execution?.afterModelSwitch !== undefined || this.hasExecutionBindingChange(item.execution, item.id))) {
           throw new Error2(ErrorCodes.REQUEST_INVALID, 'Prompts with a model-switch dependency or different execution binding must run as their own turn');
+        }
+        this.activateRestoredQueue();
+        for (const item of fresh) {
+          this.interruptedCohortPromptIds.delete(item.id);
+          this.attachRecordWorkAdmission(item, 'restored-prompt');
         }
         const turnId = this.active?.turn.id;
         let batch = this.externalSteerBatches.get(turnId);
@@ -2432,6 +2595,15 @@ export class AgentPromptService implements IAgentPromptService {
       await Promise.all(selected.map(item => this.steerAcceptances.get(item.id)).filter(promise => promise !== undefined));
       return selected.map(item => item.handle);
     }
+    if (eligible.length === 0) return selected.map(item => item.handle);
+    this.activateRestoredQueue();
+    for (const item of eligible) {
+      if (this.isPromptQuarantined(item)) {
+        this.interruptedCohortPromptIds.delete(item.id);
+        this.setPromptDeliveryReason(item, undefined);
+        this.attachRecordWorkAdmission(item, 'restored-prompt');
+      }
+    }
     const accelerate = options?.accelerate === true;
     const preemptForeground = accelerate || options?.preemptForeground !== false;
     const expectedTurnId = options?.expectedTurnId;
@@ -2450,9 +2622,9 @@ export class AgentPromptService implements IAgentPromptService {
         item.execution?.goalControl !== undefined ||
         (item.execution?.planMode !== undefined && this.plan.isActive !== undefined && item.execution.planMode !== this.plan.isActive));
     if (preemptForeground && !accelerate) {
-      for (const item of selected) this.passiveSteerPromptIds.delete(item.id);
+      for (const item of eligible) this.passiveSteerPromptIds.delete(item.id);
     }
-    const fresh = selected.filter(item => !this.steerAcceptances.has(item.id));
+    const fresh = eligible.filter(item => !this.steerAcceptances.has(item.id));
     if (fresh.length > 0) {
       for (const item of fresh) {
         this.steeringPromptIds.add(item.id);
@@ -2492,15 +2664,15 @@ export class AgentPromptService implements IAgentPromptService {
         this.steerAcceptances.set(item.id, acceptance);
         void item.completionDeferred.promise.then(() => { this.steerAcceptances.delete(item.id); });
       }
-    } else if (preemptForeground && !accelerate && canPreemptItems(selected)) {
+    } else if (preemptForeground && !accelerate && canPreemptItems(eligible)) {
       const batch = activeTurnId === undefined ? undefined : this.steerBatches.get(activeTurnId);
       if (batch !== undefined) batch.preemptForeground = true;
       const release = this.loop.preemptForegroundForInput?.(activeTurnId!);
       if (release !== undefined) queueMicrotask(release);
     }
-    await Promise.all(selected.map(item => this.steerAcceptances.get(item.id)).filter(promise => promise !== undefined));
+    await Promise.all(eligible.map(item => this.steerAcceptances.get(item.id)).filter(promise => promise !== undefined));
     if (accelerate) {
-      this.acceleratePendingSteer(selected, effectiveTargetTurnId);
+      this.acceleratePendingSteer(eligible, effectiveTargetTurnId);
     }
     return selected.map(item => item.handle);
   }
@@ -2656,13 +2828,18 @@ export class AgentPromptService implements IAgentPromptService {
       throw new Error2(ErrorCodes.PROMPT_NOT_FOUND, 'one or more prompts are not pending');
     }
     const selected = preserveOrder ? promptIds.map(id => this.pending.find(item => item.id === id)!) : this.pending.filter(item => ids.has(item.id));
-    for (const item of selected) item.deliveryReason = undefined;
+    this.activateRestoredQueue();
+    for (const item of selected) {
+      this.interruptedCohortPromptIds.delete(item.id);
+      this.setPromptDeliveryReason(item, undefined);
+      this.attachRecordWorkAdmission(item, 'restored-prompt');
+    }
     const directBindingBoundary = targetTurnId !== undefined && selected.some(item =>
       !this.boundarySteeringIds.has(item.id) && this.hasExecutionBindingChange(item.execution, item.id)) &&
       selected.every(item => item.execution === undefined || !this.hasExecutionBindingChange({ ...item.execution, model: undefined, thinking: undefined, modelSwitchMode: undefined }));
     if (directBindingBoundary || selected.some(item => item.execution?.afterModelSwitch !== undefined && !this.boundarySteeringIds.has(item.id))) {
       for (const item of selected) {
-        item.deliveryReason = 'model_switch_boundary';
+        this.setPromptDeliveryReason(item, 'model_switch_boundary');
         this.acceptedBoundaryPromptIds.add(item.id);
       }
       void this.scheduleSwitchBoundary(selected);
@@ -2671,7 +2848,7 @@ export class AgentPromptService implements IAgentPromptService {
     if (targetTurnId === undefined) {
       this.promoteSendNow(selected, this.immediatePromptIds);
       for (const item of selected) {
-        item.deliveryReason = 'no_active_turn';
+        this.setPromptDeliveryReason(item, 'no_active_turn');
         this.immediatePromptIds.add(item.id);
       }
       this.scheduleNext();
@@ -2863,8 +3040,11 @@ export class AgentPromptService implements IAgentPromptService {
     const active = this.active;
     let deliveryAttempted = false;
     let outcome: boolean | 'unknown' = false;
+    this.activateRestoredQueue();
     for (const item of selected) {
-      item.deliveryReason = undefined;
+      this.interruptedCohortPromptIds.delete(item.id);
+      this.setPromptDeliveryReason(item, undefined);
+      this.attachRecordWorkAdmission(item, 'restored-prompt');
       this.steeringPromptIds.add(item.id);
     }
     try {
@@ -2890,9 +3070,10 @@ export class AgentPromptService implements IAgentPromptService {
       const remaining = selected.filter(item => this.pending.includes(item));
       if (remaining.length === 0) return selected.map(item => item.handle);
       if (outcome === 'unknown') {
-        this.recoveryHold = true;
         for (const item of remaining) {
-          item.deliveryReason = 'external_retry';
+          this.immediatePromptIds.delete(item.id);
+          this.releaseRecordWorkAdmission(item);
+          this.setPromptDeliveryReason(item, 'external_retry');
           this.recoveryPendingIds.add(item.id);
           this.queuedExternalSteerIds.add(item.id);
           await this.dispatcher.dispatch(new ExecutorHintDelivery({
@@ -2900,7 +3081,6 @@ export class AgentPromptService implements IAgentPromptService {
             method: 'undelivered', status: 'undelivered',
           }));
         }
-        this.publishQueueHoldChanged();
       } else if (outcome === true && active !== undefined) {
         for (const item of remaining) {
           const materialized = item.message.origin?.kind === 'agent_message'
@@ -2930,7 +3110,8 @@ export class AgentPromptService implements IAgentPromptService {
       } else {
         this.promoteSendNow(remaining, this.queuedExternalSteerIds);
         for (const item of remaining) {
-          item.deliveryReason = this.active === undefined ? 'no_active_turn' : 'executor_deferred';
+          this.immediatePromptIds.add(item.id);
+          this.setPromptDeliveryReason(item, this.active === undefined ? 'no_active_turn' : 'executor_deferred');
           this.queuedExternalSteerIds.add(item.id);
           await this.dispatcher.dispatch(new ExecutorHintDelivery({
             executorId: this.profile.data().executorId, promptId: item.id, origin: item.message.origin?.kind ?? 'user',
@@ -2942,9 +3123,12 @@ export class AgentPromptService implements IAgentPromptService {
       return selected.map((item) => item.handle);
     } catch (error) {
       if (deliveryAttempted && selected.some(item => this.pending.includes(item))) {
-        for (const item of selected) item.deliveryReason = 'external_retry';
-        this.recoveryHold = true;
-        this.publishQueueHoldChanged();
+        for (const item of selected) {
+          if (!this.pending.includes(item)) continue;
+          this.immediatePromptIds.delete(item.id);
+          this.releaseRecordWorkAdmission(item);
+          this.setPromptDeliveryReason(item, 'external_retry');
+        }
       }
       throw error;
     } finally {
@@ -3046,15 +3230,21 @@ export class AgentPromptService implements IAgentPromptService {
     const [item] = this.pending.splice(index, 1) as [Record];
     this.cancelUnlaunched(item, true);
     this.syncRecoveryHold();
+    this.scheduleNext();
     return true;
   }
 
   private syncRecoveryHold(): void {
     this.releaseFinishedModelSwitches();
     this.syncEditHold();
-    if (!this.recoveryHold) return;
-    if (this.recoveryQueueCount() === 0 && this.recoveryFlight === undefined) this.recoveryHold = false;
-    this.publishQueueHoldChanged();
+    if (!this.restoredDormant) return;
+    const hasPendingNonQuarantined = this.pending.some((item) => !this.isPromptQuarantined(item)) ||
+      [...this.states.get(modelSwitchQueueKey).values()].some((entry) =>
+        (entry.receipt.state === 'pending' || entry.receipt.state === 'preparing') &&
+        !this.isModelSwitchQuarantined(entry.input.operationId));
+    if (!hasPendingNonQuarantined && this.recoveryFlight === undefined) {
+      this.restoredDormant = false;
+    }
   }
 
   private cancelUnlaunched(item: Record, beforeStart: boolean): void {
@@ -3064,6 +3254,7 @@ export class AgentPromptService implements IAgentPromptService {
     this.passiveSteerPromptIds.delete(item.id);
     this.pendingLaunchSteerIds.delete(item.id);
     this.recoveryPendingIds.delete(item.id);
+    this.interruptedCohortPromptIds.delete(item.id);
     if (this.queuedExternalSteerIds.delete(item.id)) void this.dispatcher.dispatch(new ExecutorHintDelivery({
       executorId: this.profile.data().executorId, promptId: item.id, origin: item.message.origin?.kind ?? 'user', method: 'undelivered', status: 'undelivered',
     })).catch(onUnexpectedError);
@@ -3102,6 +3293,7 @@ export class AgentPromptService implements IAgentPromptService {
     this.passiveSteerPromptIds.delete(item.id);
     this.pendingLaunchSteerIds.delete(item.id);
     this.recoveryPendingIds.delete(item.id);
+    this.interruptedCohortPromptIds.delete(item.id);
     item.launchedDeferred.resolve(undefined);
     item.completionDeferred.resolve({ promptId: item.id, result: undefined, state: 'cancelled' });
   }
@@ -3158,6 +3350,7 @@ export class AgentPromptService implements IAgentPromptService {
   }
 
   private async injectAdmitted(message: ContextMessage, options?: PromptInjectOptions): Promise<Turn | undefined> {
+    this.activateRestoredQueue();
     const managed = options?.promptId !== undefined && options.retryFingerprint !== undefined;
     if (!managed && options?.promptId !== undefined && this.injectFlights.has(options.promptId)) {
       throw new Error2(ErrorCodes.PROMPT_ID_CONFLICT, `prompt_id '${options.promptId}' is already in use`);
@@ -3272,6 +3465,7 @@ export class AgentPromptService implements IAgentPromptService {
   }
 
   async retry(options?: { readonly parentReceiptManaged?: boolean }): Promise<Turn | undefined> {
+    this.activateRestoredQueue();
     return (await this.loop.enqueue(new RetryStepRequest(options?.parentReceiptManaged)).assigned).turn;
   }
 
@@ -3339,11 +3533,12 @@ export class AgentPromptService implements IAgentPromptService {
   }
 
   private async startNext(): Promise<void> {
+    if (this.restoredDormant || this.recoveryFlight !== undefined) return;
     if (this.executionControl.isHeld()) {
       await this.executionControl.ready();
       if (this.executionControl.isHeld() && !this.executionControl.isPausing()) return;
     }
-    if (this.closing || this.active !== undefined || this.launching || this.switchFlight !== undefined || this.waitingForLoop || this.steering > 0) return;
+    if (this.restoredDormant || this.closing || this.active !== undefined || this.launching || this.switchFlight !== undefined || this.waitingForLoop || this.steering > 0) return;
     if (this.fullCompaction.compacting !== null && this.loop.status().state !== 'running') return;
     const candidateId = this.nextReadyQueueId();
     if (candidateId === undefined) return;
@@ -3357,9 +3552,10 @@ export class AgentPromptService implements IAgentPromptService {
   }
 
   private async startNextAdmitted(): Promise<void> {
+    if (this.restoredDormant || this.recoveryFlight !== undefined) return;
     await this.executionControl.ready();
     if (this.executionControl.isHeld() && !this.executionControl.isPausing()) return;
-    if (this.closing || this.active !== undefined || this.launching || this.switchFlight !== undefined || this.waitingForLoop || this.steering > 0) return;
+    if (this.restoredDormant || this.closing || this.active !== undefined || this.launching || this.switchFlight !== undefined || this.waitingForLoop || this.steering > 0) return;
     if (this.fullCompaction.compacting !== null && this.loop.status().state !== 'running') return;
     const candidateId = this.nextReadyQueueId();
     if (candidateId === undefined) return;
@@ -3525,7 +3721,10 @@ export class AgentPromptService implements IAgentPromptService {
       controller.signal.throwIfAborted();
       if (item.execution?.permissionMode !== undefined) this.permissionMode.setMode(item.execution.permissionMode);
       if (item.execution?.planGate !== undefined) this.plan.setGate(item.execution.planGate);
-      const recovered = deliverable.some(candidate => this.recoveryPendingIds.delete(candidate.id));
+      let recovered = false;
+      for (const candidate of deliverable) {
+        if (this.recoveryPendingIds.delete(candidate.id)) recovered = true;
+      }
       let turn: Turn | undefined;
       if ((this.profile.data().executorId ?? 'native') === 'native') {
         const receipt = this.loop.enqueue(
@@ -3916,8 +4115,8 @@ export class AgentPromptService implements IAgentPromptService {
     if ((record.message.origin ?? USER_PROMPT_ORIGIN).kind !== 'user') return;
     void this.dispatcher.dispatch(new PromptStarted({ agentId: this.scopeContext.agentId, promptId: record.id }));
   }
-  private publishQueueHoldChanged(): void {
-    void this.dispatcher.dispatch(new PromptQueueHoldChanged({ hold: this.queueHold() ?? null }));
+  private publishDeliveryReasonChanged(promptId: string, deliveryReason: PromptSnapshot['deliveryReason']): void {
+    void this.dispatcher.dispatch(new PromptDeliveryReasonChanged({ promptId, deliveryReason: deliveryReason ?? null }));
   }
   private publishAborted(record: Record, beforeStart: boolean): void {
     this.acceptedBoundaryPromptIds.delete(record.id);
@@ -3945,7 +4144,7 @@ const MODEL_SWITCH_QUEUE_PREFIX = '\u0000model-switch:';
 function modelSwitchQueueId(operationId: string): string { return `${MODEL_SWITCH_QUEUE_PREFIX}${operationId}`; }
 
 function isBlockingFiniteTask(task: AgentTaskInfo): boolean {
-  return task.kind === 'agent' || (task.kind === 'process' && task.lifetime !== 'service');
+  return task.kind === 'agent' || ((task.kind === 'process' || task.kind === 'media') && task.lifetime !== 'service');
 }
 function deferred<T>(): Deferred<T> { let resolve!: (value: T) => void; let reject!: (reason: unknown) => void; const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; }); return { promise, resolve, reject }; }
 function submissionCancelled(promptId: string): Error2 {

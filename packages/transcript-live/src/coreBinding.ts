@@ -607,6 +607,7 @@ function promptFromSnapshot(
     promptId: snapshot.id,
     status,
     steerAccepted: snapshot.deliveryState === 'accepted' ? true : undefined,
+    deliveryReason: snapshot.deliveryReason,
     runtimeControls: snapshot.execution === undefined ? undefined : {
       execution: snapshot.execution.execution,
       profile: snapshot.execution.profile,

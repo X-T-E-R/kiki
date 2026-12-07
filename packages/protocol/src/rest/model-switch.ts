@@ -30,6 +30,7 @@ export const queuedModelSwitchSchema = /* @__PURE__ */ z.object({
   revision: z.number().int().nonnegative(),
   originalBinding: z.object({ model: z.string(), thinking: z.string() }),
   queueIndex: z.number().int(),
+  quarantineReason: z.literal('interrupted_turn').optional(),
 });
 
 export const modelSwitchActionSchema = /* @__PURE__ */ z.discriminatedUnion('action', [

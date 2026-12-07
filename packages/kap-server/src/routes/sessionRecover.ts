@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
+  ErrorCodes,
   IAgentExecutionService,
   IAgentLifecycleService,
   IAgentPromptService,
@@ -8,6 +9,7 @@ import {
   IEventService,
   ISessionMetadata,
   MAIN_AGENT_ID,
+  isError2,
   type AgentTaskInfo,
   type Scope,
 } from '@kiki/agent-core-v2';
@@ -328,8 +330,12 @@ export function registerSessionRecoverRoute(app: RouteHost, core: Scope): void {
           });
         }
 
+        const hasInterruptedCohort = (snapshot: ReturnType<IAgentPromptService['list']>): boolean =>
+          snapshot.pending.some((item) => item.deliveryReason === 'interrupted_turn') ||
+          (snapshot.modelSwitches?.some((entry) => entry.quarantineReason === 'interrupted_turn') ?? false);
+        const hasTargetInterruptedCohort = hasInterruptedCohort(queue);
         const hasRecoveryHold = queue.hold?.reason === 'recovery';
-        if (targets.length === 0 && !hasRecoveryHold) {
+        if (targets.length === 0 && !hasTargetInterruptedCohort && !hasRecoveryHold) {
           if (meta.interruptedWork !== undefined || staleBoot) {
             await metadata.update(
               { interruptedWork: undefined, activeRunBootId: undefined, activeRunAgentIds: undefined },
@@ -359,12 +365,40 @@ export function registerSessionRecoverRoute(app: RouteHost, core: Scope): void {
           targetAgentId === MAIN_AGENT_ID &&
           !targetHasUnfinished &&
           targetOwnedLostCount === 0 &&
+          !hasTargetInterruptedCohort &&
           !hasRecoveryHold &&
           meta.interruptedWork?.mainInterrupted !== true &&
           interruptedBranchIds.length > 0;
 
         let promptId: string | undefined;
         let wokeAny = false;
+        const enqueueRecoveryTurn = async (
+          ownerPrompts: IAgentPromptService,
+          reminderBody: string,
+          onCompleted: () => void,
+        ): Promise<string> => {
+          const handle = await ownerPrompts.enqueue({
+            message: {
+              id: randomUUID(),
+              role: 'user',
+              content: [{ type: 'text', text: `<system-reminder>\n${reminderBody}\n</system-reminder>` }],
+              toolCalls: [],
+              origin: { kind: 'system_trigger', name: 'interruption_recovery' },
+            },
+            waitForLaunch: false,
+          });
+          if (handle.state === 'pending' && ownerPrompts.list().pending.some((item) => item.id === handle.id)) {
+            try {
+              ownerPrompts.move(handle.id, 0);
+            } catch (error) {
+              if (!isError2(error) || error.code !== ErrorCodes.PROMPT_NOT_FOUND) throw error;
+            }
+          }
+          void handle.completion?.then((completion) => {
+            if (completion.state === 'completed') onCompleted();
+          }, () => undefined);
+          return handle.id;
+        };
         if (branchOnlyRecovery) {
           for (const branchId of interruptedBranchIds) {
             const branchHandle = lifecycle.get(branchId) ?? (await ensureSessionAgent(core, session, branchId).catch(() => undefined));
@@ -382,29 +416,12 @@ export function registerSessionRecoverRoute(app: RouteHost, core: Scope): void {
               continue;
             }
             const branchLostTasks = lostTasks.filter((task) => task.ownerAgentId === branchId);
-            const branchHold = branchQueue.hold?.reason === 'recovery';
-            const branchHasHeldItems = branchHold && (branchQueue.pending.length > 0 || (branchQueue.hold?.count ?? 0) > 0);
-            if (branchHold) {
-              branchPrompts.resumeRecoveredQueue();
-            }
-            if (branchHasHeldItems) {
-              promptId ??= branchQueue.pending[0]?.id;
-              wokeAny = true;
-            } else {
-              const reminderBody = buildRecoveryReminderBody(branchId, targets, branchLostTasks);
-              const handle = await branchPrompts.enqueue({
-                message: {
-                  id: randomUUID(),
-                  role: 'user',
-                  content: [{ type: 'text', text: `<system-reminder>\n${reminderBody}\n</system-reminder>` }],
-                  toolCalls: [],
-                  origin: { kind: 'system_trigger', name: 'interruption_recovery' },
-                },
-                waitForLaunch: false,
-              });
-              promptId ??= handle.id;
-              wokeAny = true;
-            }
+            const reminderBody = buildRecoveryReminderBody(branchId, targets, branchLostTasks);
+            const id = await enqueueRecoveryTurn(branchPrompts, reminderBody, () => {
+              branchPrompts.releaseInterruptedCohort();
+            });
+            promptId ??= id;
+            wokeAny = true;
           }
           if (!wokeAny) {
             reply.send(
@@ -420,37 +437,19 @@ export function registerSessionRecoverRoute(app: RouteHost, core: Scope): void {
             );
             return;
           }
+        } else if (targets.length === 0) {
+          if (hasTargetInterruptedCohort) prompts.releaseInterruptedCohort?.();
+          if (hasRecoveryHold) prompts.resumeRecoveredQueue();
         } else {
-          const hasHeldItems = hasRecoveryHold && (queue.pending.length > 0 || (queue.hold?.count ?? 0) > 0);
-          if (hasRecoveryHold) {
-            prompts.resumeRecoveredQueue();
-          }
-          if (targetAgentId === MAIN_AGENT_ID && interruptedBranchIds.length > 0) {
-            for (const branchId of interruptedBranchIds) {
-              const branchHandle = lifecycle.get(branchId);
-              if (branchHandle === undefined) continue;
-              const branchPrompts = branchHandle.accessor.get(IAgentPromptService);
-              if (branchPrompts.list().hold?.reason === 'recovery') {
-                branchPrompts.resumeRecoveredQueue();
+          const reminderBody = buildRecoveryReminderBody(targetAgentId, targets, lostTasks);
+          promptId = await enqueueRecoveryTurn(prompts, reminderBody, () => {
+            prompts.releaseInterruptedCohort?.();
+            if (targetAgentId === MAIN_AGENT_ID && interruptedBranchIds.length > 0) {
+              for (const branchId of interruptedBranchIds) {
+                lifecycle.get(branchId)?.accessor.get(IAgentPromptService).releaseInterruptedCohort?.();
               }
             }
-          }
-          if (hasHeldItems) {
-            promptId = queue.pending[0]?.id;
-          } else {
-            const reminderBody = buildRecoveryReminderBody(targetAgentId, targets, lostTasks);
-            const handle = await prompts.enqueue({
-              message: {
-                id: randomUUID(),
-                role: 'user',
-                content: [{ type: 'text', text: `<system-reminder>\n${reminderBody}\n</system-reminder>` }],
-                toolCalls: [],
-                origin: { kind: 'system_trigger', name: 'interruption_recovery' },
-              },
-              waitForLaunch: false,
-            });
-            promptId = handle.id;
-          }
+          });
         }
 
         const nextRecoveredAt = Date.now();

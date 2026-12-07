@@ -9,7 +9,7 @@ import { Readable } from 'node:stream';
 
 import { DisposableStore } from '#/_base/di/lifecycle';
 import { createServices } from '#/_base/di/test';
-import { Event } from '#/_base/event';
+import { Emitter, Event } from '#/_base/event';
 import { IAgentBlobService } from '#/agent/blob/agentBlobService';
 import { IAgentContextMemoryService } from '#/agent/contextMemory/contextMemory';
 import type { ContextMessage } from '#/agent/contextMemory/types';
@@ -18,7 +18,7 @@ import { IAgentFullCompactionService } from '#/agent/fullCompaction/fullCompacti
 import { IAgentLoopService } from '#/agent/loop/loop';
 import { IAgentLLMRequesterService } from '#/agent/llmRequester/llmRequester';
 import { turnPromptText } from '#/agent/loop/turnEvents';
-import { TurnSteer } from '#/agent/loop/turnOps';
+import { TurnEnded, TurnPrompt, TurnSteer, hasUnfinishedTurn, turnKey } from '#/agent/loop/turnOps';
 import { IAgentExecutionService } from '#/agent/execution/execution';
 import { ISessionExecutionControl } from '#/session/executionControl/executionControl';
 import { stubExecutionControl } from '../../session/executionControl/stubs';
@@ -32,6 +32,7 @@ import {
   AgentPromptService,
   PromptAborted,
   PromptCompleted,
+  PromptDeliveryReasonChanged,
   PromptEnqueued,
   PromptExternalSteerStarted,
   PromptLaunchCommitted,
@@ -57,6 +58,7 @@ import {
 import { IAgentScopeContext, makeAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { IAgentSystemReminderService } from '#/agent/systemReminder/systemReminder';
 import { IAgentTaskService, type AgentTaskInfo } from '#/agent/task/task';
+import { TaskRestorationSettled } from '#/agent/task/taskOps';
 import { AgentSystemReminderService } from '#/agent/systemReminder/systemReminderService';
 import { IAgentToolExecutorService } from '#/agent/toolExecutor/toolExecutor';
 import { IAgentToolPolicyService } from '#/agent/toolPolicy/toolPolicy';
@@ -277,6 +279,28 @@ function harness(loopOptions: StubLoopOptions = { pendingTurnResult: true }) {
     externalTurns.push({ finish: () => finished.resolve({ type: 'completed', steps: 1, truncated: false }) });
     return { agentId: 'main', turn, completion: finished.promise.then(() => ({ summary: '' })) };
   });
+  let execPhase: 'running' | 'paused' = 'running';
+  let execReadyGate = deferred<void>();
+  execReadyGate.resolve();
+  const execChange = disposables.add(new Emitter<{ readonly phase: 'running' | 'paused'; readonly agents: readonly never[] }>());
+  const baseExecControl = stubExecutionControl();
+  const executionControl = {
+    ...baseExecControl,
+    onDidChange: execChange.event as ISessionExecutionControl['onDidChange'],
+    isHeld: () => execPhase !== 'running',
+    isDurablyPaused: () => execPhase === 'paused',
+    ready: () => execReadyGate.promise,
+    setPhase: (next: 'running' | 'paused') => {
+      if (execPhase === next) return;
+      execPhase = next;
+      if (next === 'paused') {
+        execReadyGate = deferred<void>();
+      } else {
+        execReadyGate.resolve();
+      }
+      execChange.fire({ phase: next, agents: [] });
+    },
+  };
   const ix = createServices(disposables, {
     strict: true, additionalServices: (reg) => {
       registerStateServices(reg);
@@ -298,7 +322,7 @@ function harness(loopOptions: StubLoopOptions = { pendingTurnResult: true }) {
       reg.define(IEventBus, EventBusService);
       reg.define(IAgentSystemReminderService, AgentSystemReminderService);
       reg.define(ISessionHistoryMutationService, SessionHistoryMutationService);
-      reg.defineInstance(ISessionExecutionControl, stubExecutionControl());
+      reg.defineInstance(ISessionExecutionControl, executionControl);
       reg.define(IWorkAdmissionService, WorkAdmissionService);
       reg.define(IAgentPromptService, AgentPromptService);
       reg.definePartialInstance(IAgentExecutionService, { run: externalRun, steer: externalSteer, waitForPromptRun: async () => {}, waitForSteerBoundary });
@@ -335,6 +359,7 @@ function harness(loopOptions: StubLoopOptions = { pendingTurnResult: true }) {
     waitForSteerBoundary,
     externalTurns,
     fullCompaction,
+    executionControl,
     eventBus: ix.get(IEventBus),
     dispatcher: ix.get(IEventDispatcher),
     states: ix.get(IAgentStateService),
@@ -752,7 +777,8 @@ describe('AgentPromptService', () => {
     externalTurns[0]!.finish();
     await active.completion;
     expect(externalRun).toHaveBeenCalledTimes(1);
-    expect(prompt.list().hold).toEqual({ reason: 'recovery', count: 1 });
+    expect(prompt.list().hold).toBeUndefined();
+    expect(prompt.list().pending).toEqual([expect.objectContaining({ id: first.id, deliveryReason: 'external_retry' })]);
     expect(prompt.abort(first.id)).toBe(true);
     await Promise.all([first.completion, second.completion]);
   });
@@ -770,17 +796,21 @@ describe('AgentPromptService', () => {
     else if (previous !== 'ordinary') await dispatcher.dispatch(new ExecutorHintDelivery({ promptId: 'restored', origin: 'user',
       method: unknown ? 'undelivered' : 'next_turn_preamble', status: unknown ? 'undelivered' : 'queued' }));
     await dispatcher.hooks.onDidRestore.run({});
-    expect(prompt.list().hold).toEqual({ reason: 'recovery', count: 1 });
+    expect(prompt.list().hold).toBeUndefined();
+    expect(prompt.list().pending).toEqual([
+      expect.objectContaining({ id: 'restored', deliveryReason: unknown ? 'external_retry' : previous === 'deferred' ? 'executor_deferred' : undefined }),
+    ]);
     const [selected] = await prompt.acceptSteer(['restored']);
     expect(selected).toMatchObject({ id: 'restored', userMessageId: 'logical-restored', state: unknown ? 'pending' : 'steered' });
     expect(externalSteer).toHaveBeenCalledTimes(unknown ? 0 : 1);
-    expect(prompt.list().hold).toEqual(unknown ? { reason: 'recovery', count: 1 } : undefined);
+    expect(prompt.list().hold).toBeUndefined();
     externalTurns[0]!.finish();
     await active.completion;
     expect(externalRun).toHaveBeenCalledTimes(1);
     if (unknown) {
       await prompt.acceptSteer(['restored']);
       expect(externalSteer).not.toHaveBeenCalled();
+      expect(prompt.list().pending).toEqual([expect.objectContaining({ id: 'restored', deliveryReason: 'external_retry' })]);
       expect(prompt.abort('restored')).toBe(true);
     }
     await selected!.completion;
@@ -807,16 +837,22 @@ describe('AgentPromptService', () => {
     expect(externalSteer).toHaveBeenCalledTimes(1);
     expect(queued.state).toBe('pending');
     expect(queued.deliveryReason).toBe('external_retry');
-    expect(prompt.list().hold).toMatchObject({ reason: 'recovery' });
+    expect(prompt.list().hold).toBeUndefined();
     expect(deliveries).toEqual([expect.objectContaining({ method: 'undelivered', status: 'undelivered' })]);
     externalTurns[0]!.finish();
     await active.completion;
     expect(externalRun).toHaveBeenCalledTimes(1);
     expect(queued.state).toBe('pending');
     prompt.resumeRecoveredQueue();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(externalRun).toHaveBeenCalledTimes(1);
+    expect(queued.state).toBe('pending');
+    expect(queued.deliveryReason).toBe('external_retry');
+    await prompt.acceptSteer([queued.id], undefined, { retryQuarantined: true });
     expect((await queued.launched)?.id).toBe(201);
     expect(deliveries).toEqual([
       expect.objectContaining({ status: 'undelivered' }),
+      expect.objectContaining({ method: 'next_turn_preamble', status: 'queued' }),
       expect.objectContaining({ turnId: 201, method: 'next_turn_preamble', status: 'delivered' }),
     ]);
     externalTurns[1]!.finish();
@@ -1531,7 +1567,8 @@ describe('AgentPromptService', () => {
     const cold = harness({ manualTurnResult: true });
     for (const entry of entries) await cold.dispatcher.dispatch(new PromptEnqueued(entry));
     await cold.dispatcher.hooks.onDidRestore.run({});
-    expect(cold.prompt.list().hold).toEqual({ reason: 'recovery', count: 2 });
+    expect(cold.prompt.list().hold).toBeUndefined();
+    expect(cold.prompt.hasActivePendingWork()).toBe(false);
     expect(cold.prompt.list().pending.map((item) => [item.id, item.userMessageId])).toEqual([
       ['request-restore-one', 'logical-restore-one'],
       ['request-restore-two', 'logical-restore-two'],
@@ -1555,7 +1592,8 @@ describe('AgentPromptService', () => {
     await dispatcher.dispatch(new PromptSteerAccepted({ promptIds: ['existing-now'] }));
     await dispatcher.hooks.onDidRestore.run({});
     expect(loop.launches).toEqual([]);
-    expect(prompt.list().hold).toEqual({ reason: 'recovery', count: 4 });
+    expect(prompt.list().hold).toBeUndefined();
+    expect(prompt.hasActivePendingWork()).toBe(false);
     expect(prompt.list().pending.map(item => [item.id, item.deliveryState])).toEqual([
       ['ordinary-first', undefined], ['existing-now', 'accepted'], ['new-now', 'accepted'], ['ordinary-last', undefined],
     ]);
@@ -1607,7 +1645,8 @@ describe('AgentPromptService', () => {
 
     await dispatcher.hooks.onDidRestore.run({});
     expect(prompt.list().pending.map((item) => item.id)).toEqual(['canonical-cron']);
-    expect(prompt.list().hold).toEqual({ reason: 'recovery', count: 1 });
+    expect(prompt.list().hold).toBeUndefined();
+    expect(prompt.hasActivePendingWork()).toBe(false);
     expect(loop.launches).toEqual([0]);
 
     expect(prompt.abort('canonical-cron')).toBe(true);
@@ -1658,7 +1697,8 @@ describe('AgentPromptService', () => {
       expect(prompt.list().pending.map((item) => item.id)).toEqual(['ordinary-a', 'ordinary-b', 'cron-b']);
       expect(states.get(promptQueueKey).order).toEqual(['ordinary-a', 'ordinary-b', 'cron-b']);
       expect(states.get(promptQueueKey).entries.get('cron-b')).toMatchObject({ message: { origin: { jobId: 'cron-b-job', recurring: true } } });
-      expect(prompt.list().hold).toEqual({ reason: 'recovery', count: 3 });
+      expect(prompt.list().hold).toBeUndefined();
+      expect(prompt.hasActivePendingWork()).toBe(false);
       expect(loop.launches).toEqual([0]);
     } finally {
       loop.settleActive();
@@ -1695,13 +1735,14 @@ describe('AgentPromptService', () => {
       await new Promise<void>((resolve) => setImmediate(resolve));
       expect(loop.launches).toEqual([0]);
       expect(prompt.list().pending.map((item) => item.id)).toEqual(['recovered-a']);
-      expect(prompt.list().hold).toEqual({ reason: 'recovery', count: 1 });
+      expect(prompt.list().hold).toBeUndefined();
     } finally {
       release.resolve();
       await restore;
     }
     expect(prompt.list().pending.map((item) => item.id)).toEqual(['recovered-a', 'recovered-b']);
-    expect(prompt.list().hold).toEqual({ reason: 'recovery', count: 2 });
+    expect(prompt.list().hold).toBeUndefined();
+    expect(prompt.hasActivePendingWork()).toBe(false);
     expect(loop.launches).toEqual([0]);
     prompt.resumeRecoveredQueue();
     await vi.waitFor(() => expect(loop.launches).toEqual([0, 1]));
@@ -2566,12 +2607,13 @@ describe('AgentPromptService', () => {
     }
     await dispatcher.hooks.onDidRestore.run({});
     setActiveTasks([{ taskId: 'busy-child', description: 'agent', status: 'running', startedAt: 1, endedAt: null, kind: 'agent' }]);
-    expect(prompt.list().hold).toEqual({ reason: 'recovery', count });
+    expect(prompt.list().hold).toBeUndefined();
+    expect(prompt.hasActivePendingWork()).toBe(false);
     expect(loop.status().activeTurnId).toBeUndefined();
     const selectedId = `recovered-${count - 1}`;
     await expect(prompt.steer([selectedId, 'missing'])).rejects.toMatchObject({ code: ErrorCodes.PROMPT_NOT_FOUND });
     expect(loop.launches).toEqual([]);
-    expect(prompt.list().hold).toEqual({ reason: 'recovery', count });
+    expect(prompt.hasActivePendingWork()).toBe(false);
 
     const [selected] = await prompt.steer([selectedId]);
     expect((await selected!.launched)?.id).toBe(0);
@@ -2580,15 +2622,14 @@ describe('AgentPromptService', () => {
     expect(prompt.list().active?.id).toBe(selectedId);
     expect(states.get(promptQueueKey).order).not.toContain(selectedId);
     expect(prompt.list().pending).toHaveLength(count - 1);
-    expect(prompt.list().hold).toEqual(count === 1 ? undefined : { reason: 'recovery', count: count - 1 });
+    expect(prompt.list().hold).toBeUndefined();
 
     loop.settleActive();
     await selected!.completion;
     expect(loop.launches).toEqual([0]);
     if (count > 1) {
-      const fresh = await prompt.enqueue({ id: 'fresh', message: message('new message') });
+      const fresh = await prompt.enqueue({ id: 'fresh', message: message('new message'), appendTiming: 'tasks_done' });
       expect(fresh.state).toBe('pending');
-      expect(prompt.list().hold).toEqual({ reason: 'recovery', count });
       setActiveTasks([]);
       prompt.resumeRecoveredQueue();
       await vi.waitFor(() => expect(loop.launches).toEqual([0, 1]));
@@ -2646,17 +2687,15 @@ describe('AgentPromptService', () => {
     expect(prompt.list()).toMatchObject({
       active: undefined,
       pending: [{ id: 'recovered', revision: 1 }],
-      hold: { reason: 'recovery', count: 1 },
+      hold: undefined,
     });
-    await vi.waitFor(() => {
-      expect(holds).toEqual([{ reason: 'recovery', count: 1 }]);
-    });
+    expect(prompt.hasActivePendingWork()).toBe(false);
+    expect(holds).toEqual([]);
 
     prompt.resumeRecoveredQueue();
     expect(prompt.list().hold).toBeUndefined();
 
     await vi.waitFor(() => {
-      expect(holds).toEqual([{ reason: 'recovery', count: 1 }, null]);
       expect(goal.createGoal).toHaveBeenCalledWith({ objective: 'restored objective' });
     });
   });
@@ -3750,8 +3789,9 @@ describe('AgentPromptService', () => {
     await dispatcher.hooks.onDidRestore.run({});
     expect(prompt.list()).toMatchObject({
       pending: [{ id: 'recovered' }],
-      hold: { reason: 'recovery', count: 1 },
+      hold: undefined,
     });
+    expect(prompt.hasActivePendingWork()).toBe(false);
     expect(states.get(promptQueueKey).entries.has('recovered')).toBe(true);
 
     expect(prompt.abort('recovered')).toBe(true);
@@ -4519,5 +4559,235 @@ describe('AgentPromptService', () => {
     loop.drainNextBatch(context);
     loop.settleActive();
     await expect(queued.completion).resolves.toMatchObject({ state: 'completed' });
+  });
+
+  it('quarantines only the unknown external_retry prompt while allowing unrelated fresh prompts to run and rejecting non-explicit retries', async () => {
+    const { prompt, setExecutor, externalSteer, externalRun, externalTurns, executionControl, eventBus } = harness();
+    const reasonChanges: Array<{ promptId: string; deliveryReason: string | null }> = [];
+    eventBus.subscribe(PromptDeliveryReasonChanged, (event) => {
+      reasonChanges.push({ promptId: event.promptId, deliveryReason: event.deliveryReason });
+    });
+    setExecutor('grok-acp');
+    externalSteer.mockResolvedValueOnce('unknown' as never);
+
+    const active = await prompt.enqueue({ id: 'ext-active', message: message('active') });
+    await active.launched;
+    const unknownPrompt = await prompt.enqueue({ id: 'ext-unknown', message: message('maybe delivered') });
+    await prompt.acceptSteer([unknownPrompt.id]);
+    expect(unknownPrompt.deliveryReason).toBe('external_retry');
+    expect(prompt.list().hold).toBeUndefined();
+    expect(reasonChanges).toContainEqual({ promptId: 'ext-unknown', deliveryReason: 'external_retry' });
+
+    externalTurns[0]!.finish();
+    await active.completion;
+    expect(externalRun).toHaveBeenCalledTimes(1);
+    expect(prompt.hasActivePendingWork()).toBe(false);
+
+    const fresh = await prompt.enqueue({ id: 'ext-fresh', message: message('unrelated work') });
+    expect((await fresh.launched)?.id).toBe(201);
+    expect(externalRun).toHaveBeenCalledTimes(2);
+    expect(prompt.list().pending).toEqual([expect.objectContaining({ id: 'ext-unknown', deliveryReason: 'external_retry' })]);
+
+    await prompt.acceptSteer([unknownPrompt.id], 201, { accelerate: true });
+    expect(externalSteer).toHaveBeenCalledTimes(1);
+    executionControl.setPhase('paused');
+    executionControl.setPhase('running');
+    prompt.resumeRecoveredQueue();
+    prompt.releaseInterruptedCohort();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(externalSteer).toHaveBeenCalledTimes(1);
+    expect(unknownPrompt.deliveryReason).toBe('external_retry');
+
+    externalTurns[1]!.finish();
+    await fresh.completion;
+    expect(externalRun).toHaveBeenCalledTimes(2);
+
+    await prompt.acceptSteer([unknownPrompt.id], undefined, { retryQuarantined: true });
+    expect((await unknownPrompt.launched)?.id).toBe(202);
+    expect(unknownPrompt.deliveryReason).toBe('no_active_turn');
+    externalTurns[2]!.finish();
+    await unknownPrompt.completion;
+  });
+
+  it('quarantines interrupted_turn cohorts and switches on unfinished-turn restore, isolates external_retry, and tracks recoveryTurnId on turnKey', async () => {
+    const { prompt, dispatcher, loop, states, eventBus } = harness({ manualTurnResult: true });
+    states.contributeState(turnKey);
+    await dispatcher.dispatch(new TurnPrompt({
+      turnId: 0,
+      origin: { kind: 'user' },
+      input: [{ type: 'text', text: 'crashed turn' }],
+    }));
+    expect(hasUnfinishedTurn(states.get(turnKey))).toBe(true);
+
+    await dispatcher.dispatch(new PromptEnqueued({
+      schemaVersion: 1,
+      promptId: 'cohort-p',
+      userMessageId: 'cohort-p',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      message: message('after crash'),
+      alreadyMaterialized: false,
+      appendTiming: 'agent_idle',
+      revision: 0,
+      queueIndex: 0,
+    }));
+    await dispatcher.dispatch(new PromptEnqueued({
+      schemaVersion: 1,
+      promptId: 'ext-p',
+      userMessageId: 'ext-p',
+      createdAt: '2026-01-01T00:00:01.000Z',
+      message: message('unknown external'),
+      alreadyMaterialized: false,
+      appendTiming: 'agent_idle',
+      revision: 0,
+      queueIndex: 1,
+    }));
+    await dispatcher.dispatch(new PromptExternalSteerStarted({ promptIds: ['ext-p'] }));
+
+    await dispatcher.hooks.onDidRestore.run({});
+    expect(prompt.list().hold).toBeUndefined();
+    expect(prompt.hasActivePendingWork()).toBe(false);
+    expect(prompt.list().pending).toEqual([
+      expect.objectContaining({ id: 'cohort-p', deliveryReason: 'interrupted_turn' }),
+      expect.objectContaining({ id: 'ext-p', deliveryReason: 'external_retry' }),
+    ]);
+
+    eventBus.publish(new TaskRestorationSettled({}));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(loop.launches).toEqual([]);
+
+    await dispatcher.dispatch(new TurnPrompt({
+      turnId: 1,
+      origin: { kind: 'user' },
+      input: [{ type: 'text', text: 'unrelated turn' }],
+    }));
+    await dispatcher.dispatch(new TurnEnded({ turnId: 1, reason: 'completed', steps: 1 }));
+    expect(hasUnfinishedTurn(states.get(turnKey))).toBe(true);
+
+    await dispatcher.dispatch(new TurnPrompt({
+      turnId: 2,
+      origin: { kind: 'system_trigger', name: 'interruption_recovery' },
+      input: [{ type: 'text', text: 'recover attempt 1' }],
+    }));
+    await dispatcher.dispatch(new TurnEnded({ turnId: 2, reason: 'failed', steps: 1 }));
+    expect(hasUnfinishedTurn(states.get(turnKey))).toBe(true);
+
+    await dispatcher.dispatch(new TurnPrompt({
+      turnId: 3,
+      origin: { kind: 'system_trigger', name: 'interruption_recovery' },
+      input: [{ type: 'text', text: 'recover attempt 2' }],
+    }));
+    await dispatcher.dispatch(new TurnEnded({ turnId: 3, reason: 'completed', steps: 1 }));
+    expect(hasUnfinishedTurn(states.get(turnKey))).toBe(false);
+
+    prompt.releaseInterruptedCohort();
+    await vi.waitFor(() => expect(prompt.list().active?.id).toBe('cohort-p'));
+    expect(prompt.list().pending).toEqual([expect.objectContaining({ id: 'ext-p', deliveryReason: 'external_retry' })]);
+    loop.settleActive();
+    await prompt.drain(new Error('cleanup'));
+  });
+
+  it('enforces enqueueNow admission parity (Bug A): pauses/edit-hold/ready-ahead return queued while parked subagents_done lets agent_idle launch immediately', async () => {
+    const { prompt, loop, setActiveTasks, executionControl } = harness({ manualTurnResult: true });
+    setActiveTasks([{ taskId: 'sub-1', description: 'child', status: 'running', startedAt: 1, endedAt: null, kind: 'agent' }]);
+
+    const parked = await prompt.enqueue({ id: 'parked-sub', message: message('after subagents'), appendTiming: 'subagents_done' });
+    expect(parked.state).toBe('pending');
+    expect(loop.launches).toEqual([]);
+
+    const immediate = await prompt.enqueue({ id: 'fresh-idle', message: message('runs now'), appendTiming: 'agent_idle' });
+    expect(immediate.state).toBe('running');
+    expect((await immediate.launched)?.id).toBe(0);
+    loop.settleActive();
+    await immediate.completion;
+
+    executionControl.setPhase('paused');
+    const whilePaused = await prompt.enqueue({ id: 'while-paused', message: message('wait for resume') });
+    expect(whilePaused.state).toBe('pending');
+    expect(loop.launches).toEqual([0]);
+
+    executionControl.setPhase('running');
+    await vi.waitFor(() => expect(prompt.list().active?.id).toBe('while-paused'));
+    loop.settleActive();
+    await whilePaused.completion;
+    expect(prompt.abort('parked-sub')).toBe(true);
+  });
+
+  it('narrows editHold to eligible rows and wakes immediately on move ahead or abort (Bug B)', async () => {
+    const { prompt, loop, setActiveTasks } = harness({ manualTurnResult: true });
+    setActiveTasks([{ taskId: 'sub-1', description: 'child', status: 'running', startedAt: 1, endedAt: null, kind: 'agent' }]);
+
+    const parked = await prompt.enqueue({ id: 'parked-sub', message: message('waiting on subagent'), appendTiming: 'subagents_done' });
+    expect(parked.state).toBe('pending');
+    prompt.setEditHold(parked.id, true);
+
+    const readyBehind = await prompt.enqueue({ id: 'ready-behind', message: message('must not be blocked by parked edit') });
+    expect(readyBehind.state).toBe('running');
+    expect((await readyBehind.launched)?.id).toBe(0);
+
+    const eligibleFirst = await prompt.enqueue({ id: 'eligible-1', message: message('first ready') });
+    const eligibleSecond = await prompt.enqueue({ id: 'eligible-2', message: message('second ready') });
+    prompt.setEditHold(eligibleFirst.id, true);
+    loop.settleActive();
+    await readyBehind.completion;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(prompt.list().active).toBeUndefined();
+
+    prompt.move(eligibleSecond.id, 0);
+    await vi.waitFor(() => expect(prompt.list().active?.id).toBe('eligible-2'));
+    const eligibleThird = await prompt.enqueue({ id: 'eligible-3', message: message('third ready') });
+    loop.settleActive();
+    await eligibleSecond.completion;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(prompt.list().active).toBeUndefined();
+
+    expect(prompt.abort(eligibleFirst.id)).toBe(true);
+    await vi.waitFor(() => expect(prompt.list().active?.id).toBe('eligible-3'));
+    loop.settleActive();
+    await eligibleThird.completion;
+    expect(prompt.abort(parked.id)).toBe(true);
+  });
+
+  it('respects hasTimingBlocker, media finite tasks, service/question exemptions, and TaskRestorationSettled wake (Bug C)', async () => {
+    const { prompt, loop, setActiveTasks, eventBus } = harness({ manualTurnResult: true });
+    setActiveTasks([
+      { taskId: 'svc-1', description: 'dev server', status: 'running', startedAt: 1, endedAt: null, kind: 'process', lifetime: 'service' },
+      { taskId: 'q-1', description: 'question', status: 'running', startedAt: 1, endedAt: null, kind: 'question' },
+    ]);
+    const unaffected = await prompt.enqueue({ id: 'tasks-done-clear', message: message('service and question do not block'), appendTiming: 'tasks_done' });
+    expect(unaffected.state).toBe('running');
+    loop.settleActive();
+    await unaffected.completion;
+
+    setActiveTasks([
+      { taskId: 'media-1', description: 'render clip', status: 'running', startedAt: 1, endedAt: null, kind: 'media', lifetime: 'finite' },
+    ]);
+    const blockedByMedia = await prompt.enqueue({ id: 'wait-media', message: message('wait for finite media'), appendTiming: 'tasks_done' });
+    expect(blockedByMedia.state).toBe('pending');
+
+    setActiveTasks([]);
+    eventBus.publish(new TaskRestorationSettled({}));
+    await vi.waitFor(() => expect(prompt.list().active?.id).toBe('wait-media'));
+    loop.settleActive();
+    await blockedByMedia.completion;
+  });
+
+  it('lets external Send now fallback bypass deferred appendTiming while preserving pause and external_retry boundaries (Bug D)', async () => {
+    const { prompt, setExecutor, externalSteer, externalRun, externalTurns, setActiveTasks } = harness();
+    setExecutor('grok-acp');
+    externalSteer.mockResolvedValueOnce(false);
+    setActiveTasks([{ taskId: 'sub-1', description: 'child', status: 'running', startedAt: 1, endedAt: null, kind: 'agent' }]);
+
+    const active = await prompt.enqueue({ id: 'ext-a', message: message('running') });
+    await active.launched;
+    const deferredPrompt = await prompt.enqueue({ id: 'ext-deferred', message: message('rush me'), appendTiming: 'subagents_done' });
+    await prompt.acceptSteer([deferredPrompt.id]);
+    expect(deferredPrompt.deliveryReason).toBe('executor_deferred');
+
+    externalTurns[0]!.finish();
+    await active.completion;
+    expect((await deferredPrompt.launched)?.id).toBe(201);
+    expect(externalRun).toHaveBeenCalledTimes(2);
+    externalTurns[1]!.finish();
+    await deferredPrompt.completion;
   });
 });

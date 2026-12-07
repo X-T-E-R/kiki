@@ -6,6 +6,7 @@ import type {
   GoalSnapshot,
   Message,
   PermissionMode,
+  PromptDeliveryReason,
   PromptStatus,
   QuestionRequest,
   Session,
@@ -1080,6 +1081,7 @@ export interface QueuedPromptMeta {
   readonly revision?: number;
   readonly userMessageId?: string;
   readonly steerAccepted?: boolean;
+  readonly deliveryReason?: PromptDeliveryReason;
   readonly originKind?: 'cron_job';
   readonly content?: Message['content'];
   /**
@@ -1103,6 +1105,7 @@ export interface QueuedPromptPreview {
   readonly presentation?: import('@kiki/transcript').TextPresentation;
   readonly originKind?: 'cron_job';
   readonly steerAccepted?: boolean;
+  readonly deliveryReason?: PromptDeliveryReason;
   /** Scheduled delivery mode; absent on a legacy cron record, which reads FIFO. */
   readonly cronDeliveryMode?: CronDeliveryMode;
   readonly media?: readonly MediaRef[];
