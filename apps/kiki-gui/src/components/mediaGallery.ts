@@ -118,6 +118,46 @@ const REF_DEF_LINE_RE = /^ {0,3}\[([^\]\n]+)\]:[ \t]*(?:<([^>\n]+)>|([^\s\n]+))/
 const IMG_SRC_ATTR_RE = /\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/i;
 const IMG_ALT_ATTR_RE = /\balt\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i;
 const BROWSER_URL_RE = /^(?:https?:\/\/|data:|blob:)/i;
+const BLANK_LINE_RE = /^[ \t]*$/;
+const NON_PARAGRAPH_SINGLE_LINE_RE = /^ {0,3}(?:#{1,6}(?:[ \t]|$)|(?:[-*_][ \t]*){3,}$|<!--)/;
+
+function stripBlockquotePrefix(line: string): { readonly quoteDepth: number; readonly rest: string } {
+  let index = 0;
+  let quoteDepth = 0;
+  while (index < line.length) {
+    let spaces = 0;
+    while (index + spaces < line.length && line[index + spaces] === ' ' && spaces < 3) spaces += 1;
+    if (line[index + spaces] !== '>') break;
+    index += spaces + 1;
+    if (line[index] === ' ') index += 1;
+    quoteDepth += 1;
+  }
+  return { quoteDepth, rest: line.slice(index) };
+}
+
+function isIndentedCodeLine(rest: string): boolean {
+  if (BLANK_LINE_RE.test(rest)) return false;
+  let cols = 0;
+  for (let idx = 0; idx < rest.length; idx += 1) {
+    const ch = rest[idx]!;
+    if (ch === ' ') {
+      cols += 1;
+    } else if (ch === '\t') {
+      cols += 4 - (cols % 4);
+    } else {
+      return cols >= 4;
+    }
+    if (cols >= 4) return true;
+  }
+  return false;
+}
+
+function htmlCommentEnd(text: string, start: number): number {
+  if (text.startsWith('<!-->', start)) return start + 5;
+  if (text.startsWith('<!--->', start)) return start + 6;
+  const close = text.indexOf('-->', start + 4);
+  return close === -1 ? -1 : close + 3;
+}
 
 function normalizeMarkdownRefLabel(label: string): string {
   return label.replaceAll(/[\t\n\r ]+/g, ' ').trim().toLowerCase();
@@ -128,6 +168,10 @@ function collectMarkdownRefDefs(text: string): ReadonlyMap<string, string> {
   const defs = new Map<string, string>();
   let fenceChar: '`' | '~' | null = null;
   let fenceLen = 0;
+  let fenceQuoteDepth = 0;
+  let canStartIndentedCode = true;
+  let inIndentedCode = false;
+  let inHtmlComment = false;
   let pos = 0;
   const len = text.length;
   while (pos < len) {
@@ -137,24 +181,68 @@ function collectMarkdownRefDefs(text: string): ReadonlyMap<string, string> {
     const line = text.slice(pos, contentEnd);
     pos = lineEnd < len ? lineEnd + 1 : len;
 
-    if (fenceChar !== null) {
-      const close = FENCE_CLOSE_RE.exec(line);
-      if (close !== null && close[1]![0] === fenceChar && close[1]!.length >= fenceLen) {
-        fenceChar = null;
-        fenceLen = 0;
+    if (inHtmlComment) {
+      if (line.includes('-->')) {
+        inHtmlComment = false;
+        canStartIndentedCode = true;
       }
       continue;
     }
-    const open = FENCE_OPEN_RE.exec(line);
-    if (open !== null) {
-      const marker = open[1]!;
-      if (marker[0] !== '`' || !line.slice(open[0].length).includes('`')) {
-        fenceChar = marker[0] as '`' | '~';
-        fenceLen = marker.length;
+
+    const { quoteDepth, rest } = stripBlockquotePrefix(line);
+    if (fenceChar !== null) {
+      if (fenceQuoteDepth > 0 && quoteDepth < fenceQuoteDepth) {
+        fenceChar = null;
+        fenceLen = 0;
+        fenceQuoteDepth = 0;
+        canStartIndentedCode = true;
+      } else {
+        const close = quoteDepth === fenceQuoteDepth ? FENCE_CLOSE_RE.exec(rest) : null;
+        if (close !== null && close[1]![0] === fenceChar && close[1]!.length >= fenceLen) {
+          fenceChar = null;
+          fenceLen = 0;
+          fenceQuoteDepth = 0;
+          canStartIndentedCode = true;
+        }
         continue;
       }
     }
-    const match = REF_DEF_LINE_RE.exec(line);
+
+    if (BLANK_LINE_RE.test(rest)) {
+      canStartIndentedCode = true;
+      continue;
+    }
+    if ((inIndentedCode || canStartIndentedCode) && isIndentedCodeLine(rest)) {
+      inIndentedCode = true;
+      canStartIndentedCode = true;
+      continue;
+    }
+    inIndentedCode = false;
+
+    const open = FENCE_OPEN_RE.exec(rest);
+    if (open !== null) {
+      const marker = open[1]!;
+      if (marker[0] !== '`' || !rest.slice(open[0].length).includes('`')) {
+        fenceChar = marker[0] as '`' | '~';
+        fenceLen = marker.length;
+        fenceQuoteDepth = quoteDepth;
+        continue;
+      }
+    }
+
+    const trimmedRest = rest.trimStart();
+    if (trimmedRest.startsWith('<!--')) {
+      const closeIndex = htmlCommentEnd(trimmedRest, 0);
+      if (closeIndex === -1) {
+        inHtmlComment = true;
+        continue;
+      }
+      canStartIndentedCode = true;
+      if (closeIndex >= trimmedRest.length) continue;
+    }
+
+    canStartIndentedCode = NON_PARAGRAPH_SINGLE_LINE_RE.test(rest);
+    const match = REF_DEF_LINE_RE.exec(rest);
     if (match !== null) {
       const label = normalizeMarkdownRefLabel(match[1]!);
       const dest = (match[2] ?? match[3] ?? '').trim();
@@ -248,6 +336,9 @@ export function extractMarkdownImageEntries(text: string, cwd?: string): Markdow
   let atLineStart = true;
   let fenceChar: '`' | '~' | null = null;
   let fenceLen = 0;
+  let fenceQuoteDepth = 0;
+  let canStartIndentedCode = true;
+  let inIndentedCode = false;
 
   while (i < len) {
     if (atLineStart) {
@@ -255,27 +346,63 @@ export function extractMarkdownImageEntries(text: string, cwd?: string): Markdow
       if (lineEnd === -1) lineEnd = len;
       const contentEnd = lineEnd > i && text.codePointAt(lineEnd - 1) === 13 ? lineEnd - 1 : lineEnd;
       const line = text.slice(i, contentEnd);
+      const { quoteDepth, rest } = stripBlockquotePrefix(line);
       if (fenceChar !== null) {
-        const close = FENCE_CLOSE_RE.exec(line);
-        if (close !== null && close[1]![0] === fenceChar && close[1]!.length >= fenceLen) {
+        if (fenceQuoteDepth > 0 && quoteDepth < fenceQuoteDepth) {
           fenceChar = null;
           fenceLen = 0;
-        }
-        i = lineEnd < len ? lineEnd + 1 : len;
-        atLineStart = true;
-        continue;
-      }
-      const open = FENCE_OPEN_RE.exec(line);
-      if (open !== null) {
-        const marker = open[1]!;
-        if (marker[0] !== '`' || !line.slice(open[0].length).includes('`')) {
-          fenceChar = marker[0] as '`' | '~';
-          fenceLen = marker.length;
+          fenceQuoteDepth = 0;
+          canStartIndentedCode = true;
+        } else {
+          const close = quoteDepth === fenceQuoteDepth ? FENCE_CLOSE_RE.exec(rest) : null;
+          if (close !== null && close[1]![0] === fenceChar && close[1]!.length >= fenceLen) {
+            fenceChar = null;
+            fenceLen = 0;
+            fenceQuoteDepth = 0;
+            canStartIndentedCode = true;
+          }
           i = lineEnd < len ? lineEnd + 1 : len;
           atLineStart = true;
           continue;
         }
       }
+      if (BLANK_LINE_RE.test(rest)) {
+        canStartIndentedCode = true;
+        i = lineEnd < len ? lineEnd + 1 : len;
+        atLineStart = true;
+        continue;
+      }
+      if ((inIndentedCode || canStartIndentedCode) && isIndentedCodeLine(rest)) {
+        inIndentedCode = true;
+        canStartIndentedCode = true;
+        i = lineEnd < len ? lineEnd + 1 : len;
+        atLineStart = true;
+        continue;
+      }
+      inIndentedCode = false;
+      const open = FENCE_OPEN_RE.exec(rest);
+      if (open !== null) {
+        const marker = open[1]!;
+        if (marker[0] !== '`' || !rest.slice(open[0].length).includes('`')) {
+          fenceChar = marker[0] as '`' | '~';
+          fenceLen = marker.length;
+          fenceQuoteDepth = quoteDepth;
+          i = lineEnd < len ? lineEnd + 1 : len;
+          atLineStart = true;
+          continue;
+        }
+      }
+      const trimmedRest = rest.trimStart();
+      if (trimmedRest.startsWith('<!--')) {
+        const commentStart = i + (line.length - rest.length) + (rest.length - trimmedRest.length);
+        const commentEnd = htmlCommentEnd(text, commentStart);
+        if (commentEnd === -1) break;
+        canStartIndentedCode = true;
+        i = commentEnd;
+        atLineStart = false;
+        continue;
+      }
+      canStartIndentedCode = NON_PARAGRAPH_SINGLE_LINE_RE.test(rest);
       atLineStart = false;
     }
 
@@ -313,6 +440,14 @@ export function extractMarkdownImageEntries(text: string, cwd?: string): Markdow
       }
       i += ticks;
       continue;
+    }
+    if (ch === '<' && text.startsWith('<!--', i)) {
+      const commentEnd = htmlCommentEnd(text, i);
+      if (commentEnd !== -1) {
+        i = commentEnd;
+        atLineStart = false;
+        continue;
+      }
     }
     if (ch === '!' && i + 1 < len && text[i + 1] === '[') {
       const start = i;

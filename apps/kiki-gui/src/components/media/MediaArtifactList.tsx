@@ -108,7 +108,7 @@ function MediaArtifactRow({
 }) {
   const { t } = useI18n();
   const preview = useMediaPreview();
-  const item = artifactToMediaRef(artifact);
+  const item = useMemo(() => artifactToMediaRef(artifact), [artifact]);
   const meta = artifactFacts(artifact);
   const rowMenu = useMediaRefMenu(item, artifact.name, sessionId);
   // Without a preview surface there is nothing to click, so the row shows a

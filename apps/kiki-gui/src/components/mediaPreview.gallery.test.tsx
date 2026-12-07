@@ -3,6 +3,8 @@ import { act, useLayoutEffect, useMemo, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { MemoryRouter } from 'react-router-dom';
 import { I18nProvider } from '../i18n';
 import { resetMediaOutcomes } from './imageActions';
 import { Markdown } from './Markdown';
@@ -12,8 +14,10 @@ import { MediaPartList, MediaPreviewProvider } from './mediaPreview';
 import { LazyMediaLightbox, LazyPreviewWorkspace } from './preview/PreviewLoadBoundary';
 import { MediaGalleryOrder, useMediaPreview } from './mediaPreviewContext';
 import { MessageRow } from './message/MessageRow';
+import { MessageViewContext } from './message/messageViewContext';
+import { Transcript } from './Transcript';
 import type { MediaRef } from '@kiki/session-core/composer/media';
-import { agentTranscriptToBlocks, type Block, type MediaRun, type MessageBlock, type SessionViewState, type ToolBlock } from '@kiki/session-core/session';
+import { agentTranscriptToBlocks, createViewState, type Block, type MediaRun, type MessageBlock, type SessionViewState, type ToolBlock } from '@kiki/session-core/session';
 import { AgentTranscript, TranscriptFactReducer, TranscriptWireAdapter, type AgentTranscriptSnapshot } from '@kiki/transcript';
 import { MediaRunRow } from './timeline/FoldRows';
 import type { MediaArtifact } from '../lib/mediaSources';
@@ -25,6 +29,12 @@ const connectionState: { client: unknown; scopeId: string } = {
 };
 
 const TINY_PNG_BYTES = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+
+const BATCH_MESSAGE_VIEW_CONTEXT = {
+  persona: { id: 'p1', name: 'Bot', description: '' },
+  sessionId: 'session',
+  internalProse: true,
+};
 
 function createFakeMediaClient(names: Readonly<Record<string, string>> = {}) {
   return {
@@ -428,9 +438,10 @@ describe('image gallery', () => {
 
   it('keeps monotonic order across multi-segment StaticDocument and raw HTML img nodes without AST positions', async () => {
     const zUrl = 'https://example.test/seg-z.png';
+    const rawMidUrl = 'https://example.test/seg-raw-mid.png';
     const aUrl = 'https://example.test/seg-a.png';
     const filler = Array.from({ length: 180 }, (_, idx) => `Paragraph ${idx} `.repeat(8)).join('\n\n');
-    const longStaticMarkdown = `Lead text:\n![z](${zUrl})\n\n${filler}\n\n![a](${aUrl})`;
+    const longStaticMarkdown = `Lead text:\n![z](${zUrl})\n\n<img src="${rawMidUrl}" alt="raw-mid" />\n\n${filler}\n\n![a](${aUrl})`;
     expect(longStaticMarkdown.length).toBeGreaterThan(16_000);
     const container = render(
       <MediaPreviewProvider sessionId="session">
@@ -445,12 +456,15 @@ describe('image gallery', () => {
     }
     showRemoteImages(container);
     const buttons = [...container.querySelectorAll<HTMLButtonElement>('button.kiki-md-img-trigger')];
-    expect(buttons).toHaveLength(2);
+    expect(buttons).toHaveLength(3);
     act(() => { buttons[0]!.click(); });
-    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('1 / 2');
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('1 / 3');
     expect(document.querySelector('[role="dialog"] img')?.getAttribute('src')).toBe(zUrl);
     act(() => { document.querySelector<HTMLButtonElement>('[aria-label="Next image"]')!.click(); });
-    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('2 / 2');
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('2 / 3');
+    expect(document.querySelector('[role="dialog"] img')?.getAttribute('src')).toBe(rawMidUrl);
+    act(() => { document.querySelector<HTMLButtonElement>('[aria-label="Next image"]')!.click(); });
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('3 / 3');
     expect(document.querySelector('[role="dialog"] img')?.getAttribute('src')).toBe(aUrl);
   });
 
@@ -704,5 +718,245 @@ describe('image gallery', () => {
     act(() => { document.querySelector<HTMLButtonElement>('[aria-label="Next image"]')!.click(); });
     expect(document.querySelector('[role="dialog"]')?.textContent).toContain('2 / 2');
     expect(document.querySelector('[role="dialog"] img')?.getAttribute('src')).toBe(subLaterImg.url);
+  });
+
+  it('preserves live subagent gallery order when a second coexisting view unmounts', () => {
+    const subOldImg: MediaRef = { kind: 'image', url: 'data:image/png;base64,COEXISTOLD', name: 'old.png' };
+    const subLaterImg: MediaRef = { kind: 'image', url: 'data:image/png;base64,COEXISTLATER', name: 'later.png' };
+    const subOldBlock: Block = {
+      kind: 'assistant',
+      id: 'sub-old',
+      text: '',
+      media: [subOldImg],
+      streaming: false,
+      createdAt: undefined,
+    };
+    const subLaterBlock: Block = {
+      kind: 'assistant',
+      id: 'sub-later',
+      text: '',
+      media: [subLaterImg],
+      streaming: false,
+      createdAt: undefined,
+    };
+
+    function AgentBlocksRegistrar({ agentId, blocks }: { agentId: string; blocks: readonly Block[] }) {
+      const preview = useMediaPreview();
+      const owner = useMemo(() => ({}), []);
+      useLayoutEffect(() => {
+        preview?.registerAgentBlocks?.(agentId, owner, blocks);
+      }, [preview, agentId, owner, blocks]);
+      useLayoutEffect(() => () => {
+        preview?.registerAgentBlocks?.(agentId, owner, undefined);
+      }, [preview, agentId, owner]);
+      return null;
+    }
+
+    function SubOpener() {
+      const preview = useMediaPreview();
+      return (
+        <button type="button" data-open-coexist onClick={() => { preview?.openGalleryImage?.(subOldImg, 'sub-1'); }}>
+          open
+        </button>
+      );
+    }
+
+    const initialBlocks = [subLaterBlock];
+    const prependedBlocks = [subOldBlock, subLaterBlock];
+    const container = render(
+      <MediaPreviewProvider sessionId="session">
+        <AgentBlocksRegistrar agentId="sub-1" blocks={initialBlocks} />
+        <AgentBlocksRegistrar agentId="sub-1" blocks={initialBlocks} />
+        <MediaGalleryOrder agentId="sub-1" order={0} blockId="sub-later">
+          <MediaPartList media={[subLaterImg]} agentId="sub-1" />
+        </MediaGalleryOrder>
+        <SubOpener />
+      </MediaPreviewProvider>,
+    );
+
+    // Unmount the second view while the surviving view updates to prepended blocks.
+    rerender(
+      roots[0]!,
+      <MediaPreviewProvider sessionId="session">
+        <AgentBlocksRegistrar agentId="sub-1" blocks={prependedBlocks} />
+        <MediaGalleryOrder agentId="sub-1" order={0} blockId="sub-later">
+          <MediaPartList media={[subLaterImg]} agentId="sub-1" />
+        </MediaGalleryOrder>
+        <SubOpener />
+      </MediaPreviewProvider>,
+    );
+
+    act(() => { container.querySelector<HTMLButtonElement>('[data-open-coexist]')!.click(); });
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('1 / 2');
+    expect(document.querySelector('[role="dialog"] img')?.getAttribute('src')).toBe(subOldImg.url);
+    act(() => { document.querySelector<HTMLButtonElement>('[aria-label="Next image"]')!.click(); });
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('2 / 2');
+    expect(document.querySelector('[role="dialog"] img')?.getAttribute('src')).toBe(subLaterImg.url);
+  });
+
+  it('keeps batch SendMessage rows ordered with repeated attachments and remote Markdown images in Transcript', async () => {
+    connectionState.client = createFakeMediaClient({
+      'dup-img': 'dup.png',
+      'tail-img': 'tail.png',
+    });
+    const remoteUrl = 'https://example.test/batch-remote.png';
+    const sourceTool: ToolBlock = {
+      kind: 'tool',
+      id: 'call-batch-1',
+      toolCallId: 'call-batch-1',
+      name: 'SendMessage',
+      status: 'done',
+      argsText: '',
+      args: {},
+      display: undefined,
+      description: undefined,
+      output: undefined,
+      isError: undefined,
+      durationMs: undefined,
+      progressText: undefined,
+    };
+    const msg0: MessageBlock = {
+      kind: 'message',
+      id: 'call-batch-1:message:0',
+      origin: 'send_message',
+      status: 'sent',
+      text: `First batch:\n![remote](${remoteUrl})`,
+      attachments: [
+        { blobId: 'dup-img', path: 'dup.png', kind: 'image', mimeType: 'image/png' },
+      ],
+      deliveredTo: ['user'],
+      sourceTool,
+      turnId: 't1',
+    };
+    const msg1: MessageBlock = {
+      kind: 'message',
+      id: 'call-batch-1:message:1',
+      origin: 'send_message',
+      status: 'sent',
+      text: 'Second batch',
+      attachments: [
+        { blobId: 'dup-img', path: 'dup.png', kind: 'image', mimeType: 'image/png' },
+      ],
+      deliveredTo: ['user'],
+      sourceTool,
+      turnId: 't1',
+    };
+    const tailBlock: Block = {
+      kind: 'assistant',
+      id: 'asst-tail',
+      text: 'Closing reply',
+      media: [{ kind: 'image', fileId: 'tail-img', name: 'tail.png' }],
+      streaming: false,
+      createdAt: undefined,
+      turnId: 't2',
+    };
+    const blocks: Block[] = [msg0, msg1, tailBlock];
+    const transcriptState: SessionViewState = {
+      ...createViewState('session'),
+      loaded: true,
+      transcriptReady: true,
+      blocks,
+    };
+
+    const originalHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight');
+    const originalWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetWidth');
+    const originalClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight');
+    const originalScrollHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollHeight');
+    const originalScrollTo = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollTo');
+    const originalResizeObserver = globalThis.ResizeObserver;
+
+    class StaticResizeObserver {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
+      configurable: true,
+      get(this: HTMLElement) { return Object.hasOwn(this.dataset, 'transcriptScroll') ? 4000 : 40; },
+    });
+    Object.defineProperty(HTMLElement.prototype, 'offsetWidth', {
+      configurable: true,
+      get(this: HTMLElement) { return Object.hasOwn(this.dataset, 'transcriptScroll') ? 760 : 0; },
+    });
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', {
+      configurable: true,
+      get(this: HTMLElement) { return Object.hasOwn(this.dataset, 'transcriptScroll') ? 4000 : 0; },
+    });
+    Object.defineProperty(HTMLElement.prototype, 'scrollHeight', {
+      configurable: true,
+      get(this: HTMLElement) { return Object.hasOwn(this.dataset, 'transcriptScroll') ? 4000 : 0; },
+    });
+    Object.defineProperty(HTMLElement.prototype, 'scrollTo', { configurable: true, value() {} });
+    globalThis.ResizeObserver = StaticResizeObserver as unknown as typeof ResizeObserver;
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    try {
+      for (const viewMode of ['process', 'message'] as const) {
+        const container = render(
+          <MemoryRouter>
+            <QueryClientProvider client={queryClient}>
+              <MessageViewContext.Provider value={BATCH_MESSAGE_VIEW_CONTEXT}>
+                <MediaPreviewProvider sessionId="session" sessionViewState={transcriptState}>
+                  <Transcript
+                    state={transcriptState}
+                    agentId="main"
+                    view={viewMode}
+                    onLoadOlder={() => Promise.resolve(false)}
+                    onResolveApproval={() => Promise.resolve()}
+                    onAnswerQuestion={() => Promise.resolve()}
+                    onDismissQuestion={() => Promise.resolve()}
+                  />
+                </MediaPreviewProvider>
+              </MessageViewContext.Provider>
+            </QueryClientProvider>
+          </MemoryRouter>,
+        );
+        await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+        showRemoteImages(container);
+        await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+        // Order must be: 1/4 remoteUrl (msg0 lane 0), 2/4 dup.png (msg0 lane 1),
+        // 3/4 dup.png (msg1 lane 1), 4/4 tail.png (tailBlock lane 1).
+        const remoteTrigger = container.querySelector<HTMLButtonElement>('button.kiki-md-img-trigger');
+        expect(remoteTrigger).not.toBeNull();
+        act(() => { remoteTrigger!.click(); });
+        await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+        expect(document.querySelector('[role="dialog"]')?.textContent).toContain('1 / 4');
+        expect(document.querySelector('[role="dialog"] img')?.getAttribute('src')).toBe(remoteUrl);
+
+        act(() => { document.querySelector<HTMLButtonElement>('[aria-label="Next image"]')!.click(); });
+        await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+        expect(document.querySelector('[role="dialog"]')?.textContent).toContain('2 / 4');
+        expect(document.querySelector('[role="dialog"]')?.textContent).toContain('dup.png');
+
+        act(() => { document.querySelector<HTMLButtonElement>('[aria-label="Next image"]')!.click(); });
+        await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+        expect(document.querySelector('[role="dialog"]')?.textContent).toContain('3 / 4');
+        expect(document.querySelector('[role="dialog"]')?.textContent).toContain('dup.png');
+
+        act(() => { document.querySelector<HTMLButtonElement>('[aria-label="Next image"]')!.click(); });
+        await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+        expect(document.querySelector('[role="dialog"]')?.textContent).toContain('4 / 4');
+        expect(document.querySelector('[role="dialog"]')?.textContent).toContain('tail.png');
+
+        // Unmount before testing the next view mode.
+        const root = roots.pop()!;
+        act(() => { flushSync(() => { root.unmount(); }); });
+        containers.pop()?.remove();
+      }
+    } finally {
+      queryClient.clear();
+      globalThis.ResizeObserver = originalResizeObserver;
+      const restore = (key: PropertyKey, desc: PropertyDescriptor | undefined) => {
+        if (desc === undefined) delete (HTMLElement.prototype as unknown as Record<PropertyKey, unknown>)[key];
+        else Object.defineProperty(HTMLElement.prototype, key, desc);
+      };
+      restore('offsetHeight', originalHeight);
+      restore('offsetWidth', originalWidth);
+      restore('clientHeight', originalClientHeight);
+      restore('scrollHeight', originalScrollHeight);
+      restore('scrollTo', originalScrollTo);
+    }
   });
 });

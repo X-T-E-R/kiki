@@ -182,4 +182,63 @@ describe('gallery order', () => {
       { url: 'https://example.test/a.png', offset: md.indexOf('![a]') },
     ]);
   });
+
+  it('skips HTML comments, blockquoted fences, and 4-space/tab indented code blocks without suppressing real block.media', () => {
+    const md = [
+      '    ![indent-start](kimi-file://real-1)',
+      '',
+      '<!-- ![comment-inline](kimi-file://real-2) -->',
+      '',
+      '<!--',
+      '![comment-multi](kimi-file://real-3)',
+      '<img src="https://example.test/comment-raw.png" alt="c" />',
+      '-->',
+      '',
+      '> ```md',
+      '> ![quoted-fence](kimi-file://real-4)',
+      '> ```',
+      '> ![quoted-real](https://example.test/quoted-real.png)',
+      '',
+      '> ~~~',
+      '> ![quoted-tilde](https://example.test/quoted-tilde.png)',
+      '> ~~~',
+      '',
+      'Paragraph before indented code:',
+      '',
+      '\t![tab-indent](kimi-file://real-5)',
+      '    ![space-indent](https://example.test/space-indent.png)',
+      '',
+      '![visible-end](https://example.test/visible-end.png)',
+    ].join('\n');
+
+    const entries = extractMarkdownImageEntries(md);
+    expect(entries.map((e) => ({ url: e.item.url, offset: e.offset }))).toEqual([
+      { url: 'https://example.test/quoted-real.png', offset: md.indexOf('![quoted-real]') },
+      { url: 'https://example.test/visible-end.png', offset: md.indexOf('![visible-end]') },
+    ]);
+
+    const assistantBlock = {
+      kind: 'assistant',
+      id: 'asst-non-rendered',
+      text: md,
+      media: [
+        { kind: 'image', fileId: 'real-1' },
+        { kind: 'image', fileId: 'real-2' },
+        { kind: 'image', fileId: 'real-4' },
+        { kind: 'image', fileId: 'real-5' },
+      ],
+      streaming: false,
+      createdAt: undefined,
+    } as unknown as Block;
+
+    const gallery = blockGalleryImages([assistantBlock], 'main');
+    expect(gallery.map((img) => ({ id: img.id, order: img.order }))).toEqual([
+      { id: 'main:url:https://example.test/quoted-real.png', order: [0, 0, md.indexOf('![quoted-real]')] },
+      { id: 'main:url:https://example.test/visible-end.png', order: [0, 0, md.indexOf('![visible-end]')] },
+      { id: 'main:file:real-1', order: [0, 1, 0] },
+      { id: 'main:file:real-2', order: [0, 1, 1] },
+      { id: 'main:file:real-4', order: [0, 1, 2] },
+      { id: 'main:file:real-5', order: [0, 1, 3] },
+    ]);
+  });
 });

@@ -151,6 +151,52 @@ function affectedPluginKeysByClose(
   return keys;
 }
 
+function latestAgentBlocks(owners: ReadonlyMap<object, readonly Block[]> | undefined): readonly Block[] | undefined {
+  if (owners === undefined || owners.size === 0) return undefined;
+  let latest: readonly Block[] | undefined;
+  for (const blocks of owners.values()) latest = blocks;
+  return latest;
+}
+
+function sameGalleryOrder(a: readonly number[], b: readonly number[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sameGalleryMediaRef(a: MediaRef, b: MediaRef): boolean {
+  return (
+    a === b || (
+      a.kind === b.kind &&
+      a.fileId === b.fileId &&
+      a.path === b.path &&
+      a.url === b.url &&
+      a.name === b.name &&
+      a.mime === b.mime &&
+      a.blobHash === b.blobHash &&
+      a.size === b.size &&
+      a.sourceId === b.sourceId &&
+      a.origin?.path === b.origin?.path &&
+      a.detail?.agentId === b.detail?.agentId &&
+      a.detail?.attachmentId === b.detail?.attachmentId
+    )
+  );
+}
+
+function sameGalleryEntry(a: GalleryImage | undefined, b: GalleryImage): boolean {
+  return (
+    a !== undefined &&
+    a.id === b.id &&
+    a.agentId === b.agentId &&
+    a.occurrenceId === b.occurrenceId &&
+    a.blockId === b.blockId &&
+    sameGalleryOrder(a.order, b.order) &&
+    sameGalleryMediaRef(a.item, b.item)
+  );
+}
+
 function sameGallerySequence(a: readonly GalleryImage[], b: readonly GalleryImage[]): boolean {
   if (a === b) return true;
   if (a.length !== b.length) return false;
@@ -240,35 +286,44 @@ export function MediaPreviewProvider({
   const registeredAgentBlocks = useRef<{
     client: unknown;
     sessionId?: string;
-    blocksByAgent: Map<string, { readonly owner: object; readonly blocks: readonly Block[] }>;
+    blocksByAgent: Map<string, Map<object, readonly Block[]>>;
   }>({ client: clientIdentity, sessionId, blocksByAgent: new Map() });
   if (registeredAgentBlocks.current.client !== clientIdentity || registeredAgentBlocks.current.sessionId !== sessionId) {
     registeredAgentBlocks.current = { client: clientIdentity, sessionId, blocksByAgent: new Map() };
   }
   const registerGalleryImage = useCallback((entry: GalleryImage) => {
-    registeredImages.current.images.set(`${entry.agentId}\0${entry.occurrenceId ?? entry.id}`, entry);
+    const key = `${entry.agentId}\0${entry.occurrenceId ?? entry.id}`;
+    const previous = registeredImages.current.images.get(key);
+    if (sameGalleryEntry(previous, entry)) return;
+    registeredImages.current.images.set(key, entry);
     if (galleryAgentIdRef.current === entry.agentId) {
       setAgentBlocksVersion((version) => version + 1);
     }
   }, []);
   const registerAgentBlocks = useCallback((agentId: string, owner: object, blocks: readonly Block[] | undefined) => {
     const store = registeredAgentBlocks.current.blocksByAgent;
-    const current = store.get(agentId);
+    const existingOwners = store.get(agentId);
+    const previousLatest = latestAgentBlocks(existingOwners);
     if (blocks === undefined) {
-      if (current === undefined || current.owner !== owner) return;
-      store.delete(agentId);
+      if (existingOwners === undefined || !existingOwners.has(owner)) return;
+      existingOwners.delete(owner);
+      if (existingOwners.size === 0) store.delete(agentId);
     } else {
-      if (current !== undefined && current.owner === owner && current.blocks === blocks) return;
-      store.set(agentId, { owner, blocks });
+      if (existingOwners !== undefined && existingOwners.get(owner) === blocks) return;
+      const owners = existingOwners ?? new Map<object, readonly Block[]>();
+      if (existingOwners === undefined) store.set(agentId, owners);
+      owners.delete(owner);
+      owners.set(owner, blocks);
     }
-    if (galleryAgentIdRef.current === agentId) {
+    const nextLatest = latestAgentBlocks(store.get(agentId));
+    if (nextLatest !== previousLatest && galleryAgentIdRef.current === agentId) {
       setAgentBlocksVersion((version) => version + 1);
     }
   }, []);
   const imagesFor = useCallback((item: MediaRef, agentId = snapshotAgentId) => {
     const id = galleryImageId(item, agentId);
     if (id === undefined) return [];
-    const registeredBlocks = registeredAgentBlocks.current.blocksByAgent.get(agentId)?.blocks;
+    const registeredBlocks = latestAgentBlocks(registeredAgentBlocks.current.blocksByAgent.get(agentId));
     const fallbackBlocks = agentId === snapshotAgentId && sessionViewState?.sessionId === sessionId
       ? sessionViewState?.blocks
       : undefined;

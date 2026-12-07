@@ -1596,12 +1596,23 @@ function withGalleryOrder(
 }
 
 /**
- * The block whose place in the gallery a row's content takes. A delivered
- * message is projected from its SendMessage call, and the call is the block
- * that actually lives in the session's blocks — so the call owns the place,
- * not the row id the projection minted for it.
+ * The block whose place in the gallery a row's content takes. Projected
+ * SendMessage blocks that live directly in `state.blocks` (including batch
+ * `${tool.id}:message:${index}` rows) own their own `block.id`; views projected
+ * on top of `state.blocks` (like `ordinary_final` replies backed by an
+ * assistant block or legacy raw-ToolBlock SendMessage rows) fall back to their
+ * source block's id.
  */
-function galleryBlockId(block: Block): string {
+function galleryBlockId(
+  block: {
+    readonly kind: string;
+    readonly id: string;
+    readonly sourceTool?: { readonly id: string };
+    readonly sourceBlock?: { readonly id: string };
+  },
+  blockOrder: ReadonlyMap<string, number>,
+): string {
+  if (blockOrder.has(block.id)) return block.id;
   return block.kind === 'message' ? block.sourceTool?.id ?? block.sourceBlock?.id ?? block.id : block.id;
 }
 
@@ -2266,7 +2277,7 @@ const MessageViewRow = memo(function MessageViewRow({
   // reply its assistant block's, the block that really lives in `state.blocks`;
   // an activity summary is a projection of many, so its members carry their own
   // above and the summary itself has no index to hand over.
-  const galleryId = node.kind === 'message' ? node.sourceTool?.id ?? node.sourceBlock?.id ?? node.id : node.id;
+  const galleryId = galleryBlockId(node, blockOrder);
   const showActions = mutateReply || (mutateHandoff && !editing);
   return (
     <div data-block-id={node.id} data-turn-id={turnId} data-message-view-row={node.kind}
@@ -2795,7 +2806,7 @@ const TranscriptRow = memo(
       ) : member.kind === 'shell' ? (
         withGalleryOrder(member.id, agentId, blockOrder, <ShellMessage block={member} />)
       ) : (
-        withGalleryOrder(galleryBlockId(member), agentId, blockOrder, (
+        withGalleryOrder(galleryBlockId(member, blockOrder), agentId, blockOrder, (
           <BlockView
             block={member}
             nested={inFold}
