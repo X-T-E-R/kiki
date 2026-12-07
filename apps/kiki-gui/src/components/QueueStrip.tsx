@@ -494,9 +494,12 @@ export function QueueStrip({
 
   const moveBy = (promptId: string, delta: -1 | 1) => {
     if (onMove === undefined || interactionLocked) return;
-    const visualIndex = displayedRows.findIndex((row) => row.kind === 'message' && row.itemId === promptId);
-    if (visualIndex < 0) return;
-    const neighbor = displayedRows[visualIndex + delta];
+    const movingRow = displayedRows.find((row) => row.kind === 'message' && row.itemId === promptId);
+    if (movingRow === undefined || movingRow.band === 'review') return;
+    const bandRows = displayedRows.filter((row) => row.band === movingRow.band);
+    const bandIndex = bandRows.findIndex((row) => row.kind === 'message' && row.itemId === promptId);
+    if (bandIndex < 0) return;
+    const neighbor = bandRows[bandIndex + delta];
     if (neighbor === undefined) return;
     const targetIndex = resolveCanonicalMoveTargetIndex(
       rows,
@@ -527,14 +530,18 @@ export function QueueStrip({
 
   const pointerDropTarget = (
     event: PointerEvent<HTMLButtonElement>,
+    dragPromptId: string,
   ): { readonly targetId: string; readonly placement: 'before' | 'after' } | null => {
     const list = listRef.current;
     if (list === null) return null;
+    const dragRow = displayedRows.find((row) => row.kind === 'message' && row.itemId === dragPromptId);
+    if (dragRow === undefined || dragRow.band === 'review') return null;
     const rect = list.getBoundingClientRect();
     if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) return null;
     const viewport = list.closest<HTMLElement>('.composer-header-scroll')?.getBoundingClientRect();
     if (viewport !== undefined && (event.clientY < viewport.top || event.clientY > viewport.bottom)) return null;
-    const rowElements = Array.from(list.querySelectorAll<HTMLElement>('[data-queue-item], [data-queue-model-switch]'));
+    const rowElements = Array.from(list.querySelectorAll<HTMLElement>('[data-queue-item], [data-queue-model-switch]'))
+      .filter((element) => element.dataset['queueBand'] === dragRow.band);
     if (rowElements.length === 0) return null;
     const hit = rowElements.find((element) => {
       const box = element.getBoundingClientRect();
@@ -564,13 +571,13 @@ export function QueueStrip({
       if (event.clientY < rect.top + 24) scroll.scrollTop -= 12;
       else if (event.clientY > rect.bottom - 24) scroll.scrollTop += 12;
     }
-    setDropTarget(pointerDropTarget(event));
+    setDropTarget(pointerDropTarget(event, drag.promptId));
   };
 
   const handlePointerUp = (event: PointerEvent<HTMLButtonElement>) => {
     const drag = pointerDragRef.current;
     if (drag === null || drag.pointerId !== event.pointerId) return;
-    const target = drag.active ? pointerDropTarget(event) : null;
+    const target = drag.active ? pointerDropTarget(event, drag.promptId) : null;
     clearDrag();
     if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
     if (onMove === undefined || interactionLocked || editingPromptId === drag.promptId || target === null) return;

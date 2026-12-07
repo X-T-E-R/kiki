@@ -158,7 +158,7 @@ describe('AgentTaskService.hasTimingBlocker', () => {
       kind: 'media',
       description: 'render clip',
       start: ({ settle }) => { settleMedia = settle; },
-      toInfo: (base) => ({ ...base, kind: 'media', lifetime: 'finite' }),
+      toInfo: (base) => ({ ...base, kind: 'media', jobId: 'media-job-1', lifetime: 'finite' }),
     }, { detached: true });
     expect(svc.hasTimingBlocker?.('subagents_done')).toBe(false);
     expect(svc.hasTimingBlocker?.('tasks_done')).toBe(true);
@@ -185,7 +185,7 @@ describe('AgentTaskService.hasTimingBlocker', () => {
       });
     });
 
-    const settleAgentDone = settleAgent({ status: 'completed', finalOutput: 'done' });
+    const settleAgentDone = settleAgent({ status: 'completed' });
     await flushStarted;
     expect(svc.list(true).some((task) => task.kind === 'agent')).toBe(false);
     expect(svc.hasTimingBlocker?.('subagents_done')).toBe(true);
@@ -197,7 +197,7 @@ describe('AgentTaskService.hasTimingBlocker', () => {
     expect(svc.hasTimingBlocker?.('subagents_done')).toBe(false);
     expect(svc.hasTimingBlocker?.('tasks_done')).toBe(true);
 
-    await settleMedia({ status: 'completed', finalOutput: 'rendered' });
+    await settleMedia({ status: 'completed' });
     await vi.waitFor(() => expect(svc.hasTimingBlocker?.('tasks_done')).toBe(false));
     await svc.suppressTerminalNotification(serviceId);
     await svc.stop(serviceId);

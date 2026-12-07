@@ -1299,7 +1299,7 @@ describe('QueueStrip Ready / Waiting / Needs-Review bands', () => {
         { promptId: 'ext-1', text: 'External unknown', queuePosition: 3, appendTiming: 'agent_idle', deliveryReason: 'external_retry' },
         { promptId: 'int-1', text: 'Interrupted cohort', queuePosition: 4, appendTiming: 'agent_idle', deliveryReason: 'interrupted_turn' },
       ],
-      agentRefTasks: [{ task_id: 'sub-1', session_id: 's1', kind: 'subagent', description: 'child', status: 'running', created_at: '2026-01-01T00:00:00.000Z' }],
+      agentRefTasks: [{ id: 'sub-1', session_id: 's1', kind: 'subagent', description: 'child', status: 'running', created_at: '2026-01-01T00:00:00.000Z' }],
       onMove,
       onSendNow,
       onRemove,
@@ -1330,7 +1330,7 @@ describe('QueueStrip Ready / Waiting / Needs-Review bands', () => {
         { promptId: 'ready-tail', text: 'Ready behind parked edit', queuePosition: 1, appendTiming: 'agent_idle' },
       ],
       editingPromptId: 'wait-only',
-      agentRefTasks: [{ task_id: 'sub-1', session_id: 's1', kind: 'subagent', description: 'child', status: 'running', created_at: '2026-01-01T00:00:00.000Z' }],
+      agentRefTasks: [{ id: 'sub-1', session_id: 's1', kind: 'subagent', description: 'child', status: 'running', created_at: '2026-01-01T00:00:00.000Z' }],
     });
     expect(container.querySelector('[data-queue-hold-notice]')).toBeNull();
     expect(container.querySelector('[data-queue-item="ready-tail"]')?.hasAttribute('data-queue-waits-edit')).toBe(false);
@@ -1338,8 +1338,51 @@ describe('QueueStrip Ready / Waiting / Needs-Review bands', () => {
 
     const soleWaiting = await renderStrip({
       items: [{ promptId: 'wait-only', text: 'Waiting on subagents', queuePosition: 0, appendTiming: 'subagents_done' }],
-      agentRefTasks: [{ task_id: 'sub-1', session_id: 's1', kind: 'subagent', description: 'child', status: 'running', created_at: '2026-01-01T00:00:00.000Z' }],
+      agentRefTasks: [{ id: 'sub-1', session_id: 's1', kind: 'subagent', description: 'child', status: 'running', created_at: '2026-01-01T00:00:00.000Z' }],
     });
     expect(soleWaiting.container.querySelector('[data-queue-next]')).toBeNull();
+  });
+
+  it('constrains keyboard and pointer reorder strictly within the moving item band when Waiting canonically precedes Ready (F2)', async () => {
+    const onMove = vi.fn();
+    const { container } = await renderStrip({
+      items: [
+        { promptId: 'wait-1', text: 'Waiting first in canonical order', queuePosition: 0, appendTiming: 'subagents_done' },
+        { promptId: 'ready-1', text: 'Ready first', queuePosition: 1, appendTiming: 'agent_idle' },
+        { promptId: 'ready-2', text: 'Ready second', queuePosition: 2, appendTiming: 'agent_idle' },
+        { promptId: 'wait-2', text: 'Waiting second', queuePosition: 3, appendTiming: 'tasks_done' },
+      ],
+      agentRefTasks: [{ id: 'sub-1', session_id: 's1', kind: 'subagent', description: 'child', status: 'running', created_at: '2026-01-01T00:00:00.000Z' }],
+      onMove,
+    });
+    expect(rows(container).map((row) => row.dataset['queueItem'])).toEqual(['ready-1', 'ready-2', 'wait-1', 'wait-2']);
+
+    const readyLastHandle = container.querySelector<HTMLButtonElement>('[data-queue-item="ready-2"] button[aria-label="Reorder this queued prompt"]')!;
+    await keydown(readyLastHandle, 'ArrowDown');
+    expect(onMove).not.toHaveBeenCalled();
+
+    const waitFirstHandle = container.querySelector<HTMLButtonElement>('[data-queue-item="wait-1"] button[aria-label="Reorder this queued prompt"]')!;
+    await keydown(waitFirstHandle, 'ArrowUp');
+    expect(onMove).not.toHaveBeenCalled();
+
+    await keydown(waitFirstHandle, 'ArrowDown');
+    expect(onMove).toHaveBeenCalledExactlyOnceWith('wait-1', 3);
+
+    onMove.mockClear();
+    queueGeometry(container);
+    await pointer(readyLastHandle, 'pointerdown', 150);
+    await pointer(readyLastHandle, 'pointermove', 240);
+    await pointer(readyLastHandle, 'pointerup', 240);
+    expect(onMove).not.toHaveBeenCalled();
+
+    await pointer(waitFirstHandle, 'pointerdown', 190);
+    await pointer(waitFirstHandle, 'pointermove', 100);
+    await pointer(waitFirstHandle, 'pointerup', 100);
+    expect(onMove).not.toHaveBeenCalled();
+
+    await pointer(waitFirstHandle, 'pointerdown', 190);
+    await pointer(waitFirstHandle, 'pointermove', 245);
+    await pointer(waitFirstHandle, 'pointerup', 245);
+    expect(onMove).toHaveBeenCalledExactlyOnceWith('wait-1', 3);
   });
 });

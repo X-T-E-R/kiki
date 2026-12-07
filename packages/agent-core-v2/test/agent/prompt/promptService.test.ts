@@ -1698,7 +1698,7 @@ describe('AgentPromptService', () => {
       expect(states.get(promptQueueKey).order).toEqual(['ordinary-a', 'ordinary-b', 'cron-b']);
       expect(states.get(promptQueueKey).entries.get('cron-b')).toMatchObject({ message: { origin: { jobId: 'cron-b-job', recurring: true } } });
       expect(prompt.list().hold).toBeUndefined();
-      expect(prompt.hasActivePendingWork()).toBe(false);
+      expect(prompt.hasActivePendingWork()).toBe(true);
       expect(loop.launches).toEqual([0]);
     } finally {
       loop.settleActive();
@@ -4751,7 +4751,7 @@ describe('AgentPromptService', () => {
     const { prompt, loop, setActiveTasks, eventBus } = harness({ manualTurnResult: true });
     setActiveTasks([
       { taskId: 'svc-1', description: 'dev server', status: 'running', startedAt: 1, endedAt: null, kind: 'process', lifetime: 'service' },
-      { taskId: 'q-1', description: 'question', status: 'running', startedAt: 1, endedAt: null, kind: 'question' },
+      { taskId: 'q-1', description: 'question', status: 'running', startedAt: 1, endedAt: null, kind: 'question', questionCount: 1 },
     ]);
     const unaffected = await prompt.enqueue({ id: 'tasks-done-clear', message: message('service and question do not block'), appendTiming: 'tasks_done' });
     expect(unaffected.state).toBe('running');
@@ -4759,7 +4759,7 @@ describe('AgentPromptService', () => {
     await unaffected.completion;
 
     setActiveTasks([
-      { taskId: 'media-1', description: 'render clip', status: 'running', startedAt: 1, endedAt: null, kind: 'media', lifetime: 'finite' },
+      { taskId: 'media-1', description: 'render clip', status: 'running', startedAt: 1, endedAt: null, kind: 'media', jobId: 'media-job-1', lifetime: 'finite' },
     ]);
     const blockedByMedia = await prompt.enqueue({ id: 'wait-media', message: message('wait for finite media'), appendTiming: 'tasks_done' });
     expect(blockedByMedia.state).toBe('pending');
@@ -4789,5 +4789,68 @@ describe('AgentPromptService', () => {
     expect(externalRun).toHaveBeenCalledTimes(2);
     externalTurns[1]!.finish();
     await deferredPrompt.completion;
+  });
+
+  it('auto-resumes safe restored prompts on TaskRestorationSettled without launching on cold restore or immediate abort (F1)', async () => {
+    const first = harness({ manualTurnResult: true });
+    await first.dispatcher.dispatch(new PromptEnqueued({
+      schemaVersion: 1,
+      promptId: 'safe-restored',
+      userMessageId: 'safe-restored',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      message: message('resume after restore settles'),
+      alreadyMaterialized: false,
+      appendTiming: 'agent_idle',
+      revision: 0,
+      queueIndex: 0,
+    }));
+    await first.dispatcher.hooks.onDidRestore.run({});
+    expect(first.prompt.list().active).toBeUndefined();
+    expect(first.prompt.list().pending.map((item) => item.id)).toEqual(['safe-restored']);
+    expect(first.prompt.list().hold).toBeUndefined();
+
+    first.eventBus.publish(new TaskRestorationSettled({}));
+    await vi.waitFor(() => expect(first.prompt.list().active?.id).toBe('safe-restored'));
+    first.loop.settleActive();
+    await vi.waitFor(() => expect(first.prompt.list().active).toBeUndefined());
+
+    const second = harness({ manualTurnResult: true });
+    await second.dispatcher.dispatch(new PromptEnqueued({
+      schemaVersion: 1,
+      promptId: 'abort-before-settle',
+      userMessageId: 'abort-before-settle',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      message: message('cancel immediately'),
+      alreadyMaterialized: false,
+      appendTiming: 'agent_idle',
+      revision: 0,
+      queueIndex: 0,
+    }));
+    await second.dispatcher.hooks.onDidRestore.run({});
+    expect(second.prompt.abort('abort-before-settle')).toBe(true);
+    second.eventBus.publish(new TaskRestorationSettled({}));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(second.prompt.list().active).toBeUndefined();
+    expect(second.prompt.list().pending).toEqual([]);
+    expect(second.loop.launches).toEqual([]);
+
+    const third = harness({ manualTurnResult: true });
+    await third.dispatcher.dispatch(new PromptEnqueued({
+      schemaVersion: 1,
+      promptId: 'restored-a',
+      userMessageId: 'restored-a',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      message: message('first restored'),
+      alreadyMaterialized: false,
+      appendTiming: 'agent_idle',
+      revision: 0,
+      queueIndex: 0,
+    }));
+    await third.dispatcher.hooks.onDidRestore.run({});
+    const appendedB = await third.prompt.enqueue({ id: 'appended-b', message: message('second appended') });
+    expect(third.prompt.abort('restored-a')).toBe(true);
+    await vi.waitFor(() => expect(third.prompt.list().active?.id).toBe('appended-b'));
+    third.loop.settleActive();
+    await appendedB.completion;
   });
 });

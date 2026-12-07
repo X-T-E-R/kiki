@@ -1,5 +1,6 @@
 import { AgentTaskPersistence } from '@kiki/agent-core-v2/agent/task/persist';
 import { TaskSettlementReady } from '@kiki/agent-core-v2/agent/task/taskOps';
+import { TurnPrompt } from '@kiki/agent-core-v2/agent/loop/turnOps';
 import { solidPng } from './helpers/png';
 import {
   IAgentTitlePromptSource,
@@ -220,12 +221,17 @@ describe('server-v2 /api prompts', () => {
     expect(Array.isArray(list.body.data.queued)).toBe(true);
   });
 
-  it('projects a replay-restored recovery hold through the prompt list', async () => {
+  it('projects a replay-restored interrupted_turn quarantine without a global recovery hold and keeps observe=true inert', async () => {
     const id = await createSession(fixture.home as string);
     await createMainAgent(id);
     const session = getLiveSessionById(fixture.server!.core.accessor, id)!;
     const main = session.accessor.get(IAgentLifecycleService).get('main')!;
     const dispatcher = main.accessor.get(IEventDispatcher);
+    await dispatcher.dispatch(new TurnPrompt({
+      turnId: 0,
+      input: [{ type: 'text', text: 'crashed turn' }],
+      origin: { kind: 'user' },
+    }));
     await dispatcher.dispatch(new PromptEnqueued({
       schemaVersion: 1,
       promptId: 'recovered-prompt',
@@ -246,20 +252,34 @@ describe('server-v2 /api prompts', () => {
 
     const list = await call<{
       active: PromptItemWire | null;
-      queued: PromptItemWire[];
+      queued: Array<PromptItemWire & { delivery_reason?: string }>;
       recovery_hold?: { reason: 'recovery'; count: number };
     }>('GET', `/api/sessions/${id}/prompts`);
 
     expect(list.body.code).toBe(0);
     expect(list.body.data.queued.map((prompt) => prompt.prompt_id)).toEqual(['recovered-prompt']);
-    expect(list.body.data.recovery_hold).toEqual({ reason: 'recovery', count: 1 });
+    expect(list.body.data.queued[0]?.delivery_reason).toBe('interrupted_turn');
+    expect(list.body.data.recovery_hold).toBeUndefined();
+
+    await closeSessionById(fixture.server!.core.accessor, id);
+    const coldObserve = await call<{ active: PromptItemWire | null; queued: PromptItemWire[] }>(
+      'GET',
+      `/api/sessions/${id}/prompts?observe=true`,
+    );
+    expect(coldObserve.body.code).toBe(0);
+    expect(getLiveSessionById(fixture.server!.core.accessor, id)).toBeUndefined();
   });
 
-  it.each([false, true])('sends a selected held prompt after cold resume without releasing the rest (bulk=%s)', async (bulk) => {
+  it.each([false, true])('sends a selected quarantined prompt after cold resume without releasing the rest (bulk=%s)', async (bulk) => {
     const id = await createSession(fixture.home as string);
     await createMainAgent(id);
     const session = getLiveSessionById(fixture.server!.core.accessor, id)!;
     const dispatcher = session.accessor.get(IAgentLifecycleService).get('main')!.accessor.get(IEventDispatcher);
+    await dispatcher.dispatch(new TurnPrompt({
+      turnId: 0,
+      input: [{ type: 'text', text: 'interrupted before close' }],
+      origin: { kind: 'user' },
+    }));
     for (const [queueIndex, promptId] of ['held-first', 'send-now'].entries()) {
       await dispatcher.dispatch(new PromptEnqueued({
         schemaVersion: 1,
@@ -278,7 +298,8 @@ describe('server-v2 /api prompts', () => {
     await createHeldMainAgent(id);
     const main = getLiveSessionById(fixture.server!.core.accessor, id)!.accessor.get(IAgentLifecycleService).get('main')!;
     const prompt = main.accessor.get(IAgentPromptService);
-    expect(prompt.list().hold).toEqual({ reason: 'recovery', count: 2 });
+    expect(prompt.list().hold).toBeUndefined();
+    expect(prompt.list().pending.map((item) => item.deliveryReason)).toEqual(['interrupted_turn', 'interrupted_turn']);
     expect(main.accessor.get(IAgentLoopService).status().activeTurnId).toBeUndefined();
 
     const sent = bulk
@@ -287,11 +308,11 @@ describe('server-v2 /api prompts', () => {
     expect(sent.body.code, sent.body.msg).toBe(0);
     await vi.waitFor(() => expect(prompt.list().active?.id).toBe('send-now'));
     expect(prompt.list().pending.map((item) => item.id)).toEqual(['held-first']);
-    expect(prompt.list().hold).toEqual({ reason: 'recovery', count: 1 });
+    expect(prompt.list().pending[0]?.deliveryReason).toBe('interrupted_turn');
     prompt.abort('send-now');
     await main.accessor.get(IAgentLoopService).settled();
-    expect(prompt.list().hold).toEqual({ reason: 'recovery', count: 1 });
     expect(prompt.list().pending.map((item) => item.id)).toEqual(['held-first']);
+    expect(prompt.list().pending[0]?.deliveryReason).toBe('interrupted_turn');
   });
 
   it('applies an optional plan_gate override before prompt execution', async () => {
@@ -448,7 +469,7 @@ describe('server-v2 /api prompts', () => {
     const texts = bundled?.content
       .filter((part) => part.type === 'text')
       .map((part) => part.text);
-    expect(texts?.[texts.length - 1]).toBe('Review this change.');
+    expect(texts.at(-1)).toBe('Review this change.');
 
     const projected = projectPromptSnapshot({
       id: 'msg_1',

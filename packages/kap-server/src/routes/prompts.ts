@@ -1049,7 +1049,7 @@ export function registerPromptsRoutes(app: RouteHost, core: Scope, transcriptSer
               delivery_reason: error.code === ErrorCodes.REQUEST_INVALID ? 'steer_rejected' as const : 'prompt_no_longer_pending' as const };
           }
           if (ingressExecution !== undefined && handle?.deliveryReason === 'external_retry') {
-            throw new Error2(ErrorCodes.REQUEST_INVALID, 'The external delivery result is unknown. Check the executor result before explicitly releasing the held prompt queue.');
+            throw new Error2(ErrorCodes.REQUEST_INVALID, 'The external delivery result is unknown. Check the executor result before explicitly retrying the quarantined prompt.');
           }
           return { ...result,
             status: handle?.state === 'blocked' ? 'blocked' as const : handle?.state === 'running' ? 'running' as const : result.status,

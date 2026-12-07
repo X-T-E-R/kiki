@@ -143,6 +143,10 @@ export interface TranscriptWireAdapterCheckpoint {
   readonly queueOrder?: readonly string[];
   readonly hiddenPromptIds?: readonly string[];
   readonly promptUserMessageIds?: readonly [string, string][];
+  readonly openTurnOrdinals?: readonly number[];
+  readonly recoveryTurnOrdinals?: readonly number[];
+  readonly latestTurnOrdinal?: number;
+  readonly promptQueuedAtTurnOrdinal?: readonly [string, number][];
   readonly deliveries?: readonly [string, MessageDelivery][];
   readonly messageProjection?: MessageProjectionCheckpoint;
 }
@@ -182,6 +186,10 @@ export class TranscriptWireAdapter {
   readonly #bindingSettingIds = new Set<string>();
   readonly #hiddenPromptIds = new Set<string>();
   readonly #promptUserMessageIds = new Map<string, string>();
+  readonly #openTurnOrdinals = new Set<number>();
+  readonly #recoveryTurnOrdinals = new Set<number>();
+  readonly #promptQueuedAtTurnOrdinal = new Map<string, number>();
+  #latestTurnOrdinal: number | undefined;
   readonly #openBlockedBatchIds = new Set<string>();
   readonly #deliveries = new Map<string, MessageDelivery>();
   readonly #deliveryUndoRecords = new Map<string, DeliveryUndoRecord>();
@@ -270,6 +278,10 @@ export class TranscriptWireAdapter {
       queueOrder: [...this.#queueOrder],
       hiddenPromptIds: [...this.#hiddenPromptIds],
       promptUserMessageIds: [...this.#promptUserMessageIds],
+      openTurnOrdinals: [...this.#openTurnOrdinals],
+      recoveryTurnOrdinals: [...this.#recoveryTurnOrdinals],
+      latestTurnOrdinal: this.#latestTurnOrdinal,
+      promptQueuedAtTurnOrdinal: [...this.#promptQueuedAtTurnOrdinal],
       deliveries: [...this.#deliveries],
       messageProjection: {
         deliveries: [...this.#deliveryUndoRecords], frames: [...this.#frameRecords],
@@ -369,6 +381,10 @@ export class TranscriptWireAdapter {
     }
     replaceSet(this.#hiddenPromptIds, checkpoint.hiddenPromptIds ?? []);
     replaceMap(this.#promptUserMessageIds, checkpoint.promptUserMessageIds ?? []);
+    replaceSet(this.#openTurnOrdinals, checkpoint.openTurnOrdinals ?? []);
+    replaceSet(this.#recoveryTurnOrdinals, checkpoint.recoveryTurnOrdinals ?? []);
+    this.#latestTurnOrdinal = checkpoint.latestTurnOrdinal;
+    replaceMap(this.#promptQueuedAtTurnOrdinal, checkpoint.promptQueuedAtTurnOrdinal ?? []);
     this.#openBlockedBatchIds.clear();
     replaceMap(this.#deliveries, checkpoint.deliveries ?? []);
     replaceMap(this.#deliveryUndoRecords, checkpoint.messageProjection?.deliveries ?? []);
@@ -453,10 +469,12 @@ export class TranscriptWireAdapter {
       this.storeStep(stepId, step);
       operations.push({ op: 'step.upsert', turnId: step.turnId, step });
     }
-    let hadInterruptedTurn = false;
+    const unresolvedInterruptedTurnOrdinals = new Set<number>();
     for (const [turnId, previous] of this.#turnHeaders) {
       if (previous.state !== 'running' || preserveOpenTurnIds?.has(turnId)) continue;
-      hadInterruptedTurn = true;
+      if (this.#openTurnOrdinals.has(previous.ordinal)) {
+        unresolvedInterruptedTurnOrdinals.add(previous.ordinal);
+      }
       const turn: TurnHeader = {
         ...previous,
         state: 'cancelled',
@@ -466,9 +484,11 @@ export class TranscriptWireAdapter {
       this.#turnHeaders.set(turnId, turn);
       operations.push({ op: 'turn.upsert', turn });
     }
-    if (hadInterruptedTurn) {
+    if (unresolvedInterruptedTurnOrdinals.size > 0) {
       for (const prompt of this.#prompts.values()) {
         if (prompt.status !== 'queued' || prompt.deliveryReason === 'external_retry' || prompt.deliveryReason === 'interrupted_turn') continue;
+        const queuedAtTurn = this.#promptQueuedAtTurnOrdinal.get(prompt.promptId);
+        if (queuedAtTurn === undefined || !unresolvedInterruptedTurnOrdinals.has(queuedAtTurn)) continue;
         operations.push(this.storePrompt({ ...prompt, deliveryReason: 'interrupted_turn' }));
       }
     }
@@ -679,6 +699,11 @@ export class TranscriptWireAdapter {
     if (record.type === 'prompt.enqueued') {
       const rawQueuePosition = numberOf(record['queueIndex']);
       this.insertQueueSlot(promptId, rawQueuePosition);
+      if (this.#latestTurnOrdinal !== undefined && this.#openTurnOrdinals.has(this.#latestTurnOrdinal)) {
+        this.#promptQueuedAtTurnOrdinal.set(promptId, this.#latestTurnOrdinal);
+      } else {
+        this.#promptQueuedAtTurnOrdinal.delete(promptId);
+      }
       const message = objectOf(record['message']);
       const userMessageId = stringOf(record['userMessageId']) ?? stringOf(message?.['id']);
       if (userMessageId !== undefined) this.#promptUserMessageIds.set(promptId, userMessageId);
@@ -760,12 +785,14 @@ export class TranscriptWireAdapter {
     }
     if (record.type === 'prompt.launch_committed') {
       this.#openBlockedBatchIds.clear();
+      this.#promptQueuedAtTurnOrdinal.delete(promptId);
       this.removeQueueSlot(promptId);
       return [
         this.storePrompt({
           ...promptOrMinimal(previous, promptId, record),
           status: 'running',
           queuePosition: undefined,
+          deliveryReason: undefined,
           revision: numberOf(record['revision']) ?? previous?.revision,
         }),
         ...this.compactQueuedPositions(),
@@ -775,6 +802,7 @@ export class TranscriptWireAdapter {
       const terminalPromptId = stringOf(terminal?.['promptId']);
       if (terminalPromptId === undefined) return [];
       this.#openBlockedBatchIds.delete(terminalPromptId);
+      this.#promptQueuedAtTurnOrdinal.delete(terminalPromptId);
       this.removeQueueSlot(terminalPromptId);
       const state = stringOf(terminal?.['state']);
       const status: TranscriptPrompt['status'] = state === 'cancelled' ? 'aborted'
@@ -788,6 +816,7 @@ export class TranscriptWireAdapter {
           status,
           finishedAt: isoOf(record.time) ?? prior?.finishedAt,
           queuePosition: undefined,
+          deliveryReason: undefined,
           abortedBeforeStart: status === 'aborted' ? prior?.abortedBeforeStart : undefined,
           error: projectedError.error ?? prior?.error,
           errorDetails: projectedError.errorDetails ?? prior?.errorDetails,
@@ -807,12 +836,14 @@ export class TranscriptWireAdapter {
       } else {
         this.#openBlockedBatchIds.clear();
       }
+      this.#promptQueuedAtTurnOrdinal.delete(promptId);
       this.removeQueueSlot(promptId);
       return [
         this.storePrompt({
           ...promptOrMinimal(previous, promptId, record),
           status,
           queuePosition: undefined,
+          deliveryReason: undefined,
           finishedAt: promptRecordTime(record, ['finishedAt']) ?? previous?.finishedAt,
           error: nextError,
           errorDetails: projectedError.errorDetails ?? previous?.errorDetails,
@@ -822,12 +853,14 @@ export class TranscriptWireAdapter {
     }
     if (record.type === 'prompt.aborted') {
       this.#openBlockedBatchIds.clear();
+      this.#promptQueuedAtTurnOrdinal.delete(promptId);
       this.removeQueueSlot(promptId);
       return [
         this.storePrompt({
           ...promptOrMinimal(previous, promptId, record),
           status: 'aborted',
           queuePosition: undefined,
+          deliveryReason: undefined,
           finishedAt: promptRecordTime(record, ['abortedAt']) ?? previous?.finishedAt,
           abortedBeforeStart:
             record['beforeStart'] === true ? true : previous?.abortedBeforeStart,
@@ -838,8 +871,12 @@ export class TranscriptWireAdapter {
     if (record.type === 'prompt.steered') {
       const activePromptId = stringOf(record['activePromptId']) ?? promptId;
       const steeredAt = promptRecordTime(record, ['steeredAt']) ?? isoOf(record.time) ?? new Date(0).toISOString();
+      this.#promptQueuedAtTurnOrdinal.delete(activePromptId);
       this.removeQueueSlot(activePromptId);
-      for (const id of stringArrayOf(record['promptIds'])) this.removeQueueSlot(id);
+      for (const id of stringArrayOf(record['promptIds'])) {
+        this.#promptQueuedAtTurnOrdinal.delete(id);
+        this.removeQueueSlot(id);
+      }
       const operations: TranscriptOperation[] = [];
       if (!this.#hiddenPromptIds.has(activePromptId)) {
         const content = projectPromptContent(record['content']);
@@ -849,6 +886,7 @@ export class TranscriptWireAdapter {
           ...activePrior,
           status: isTerminalPromptStatus(activePrior.status) ? activePrior.status : 'running',
           queuePosition: undefined,
+          deliveryReason: undefined,
           content:
             activePrior.originKind === 'cron_job'
               ? activePrior.content
@@ -863,7 +901,7 @@ export class TranscriptWireAdapter {
         if (id === activePromptId || this.#hiddenPromptIds.has(id)) continue;
         const prior = this.#prompts.get(id) ?? minimalPrompt(id, record);
         operations.push(
-          this.storePrompt({ ...prior, status: 'completed', queuePosition: undefined, finishedAt: steeredAt, steeredAt }),
+          this.storePrompt({ ...prior, status: 'completed', queuePosition: undefined, deliveryReason: undefined, finishedAt: steeredAt, steeredAt }),
         );
       }
       return [...operations, ...this.compactQueuedPositions()];
@@ -1662,6 +1700,12 @@ export class TranscriptWireAdapter {
     };
     this.#canonicalTurns.add(turnId);
     this.trackTurn(turnId);
+    if (terminal) {
+      this.#openTurnOrdinals.delete(activity.turnId);
+    } else {
+      this.#openTurnOrdinals.add(activity.turnId);
+      this.#latestTurnOrdinal = activity.turnId;
+    }
     this.#turnHeaders.set(turnId, turn);
     this.#currentTurnId = turnId;
     return [{ op: 'turn.upsert', turn }];
@@ -1687,6 +1731,12 @@ export class TranscriptWireAdapter {
     const turnId = `t${turnOrdinal}`;
     this.#canonicalTurns.add(turnId);
     this.trackTurn(turnId);
+    this.#openTurnOrdinals.add(turnOrdinal);
+    this.#latestTurnOrdinal = turnOrdinal;
+    const rawOrigin = objectOf(record['origin']);
+    if (rawOrigin?.['kind'] === 'system_trigger' && rawOrigin['name'] === 'interruption_recovery') {
+      this.#recoveryTurnOrdinals.add(turnOrdinal);
+    }
     const explicitPromptId = stringOf(record['promptId']);
     const promptId = explicitPromptId ?? stringOf(record['messageId']);
     const messageId = promptId === undefined
@@ -2703,6 +2753,29 @@ export class TranscriptWireAdapter {
       rawReason === 'cancelled' || rawReason === 'failed' || rawReason === 'blocked'
         ? rawReason
         : 'completed';
+    const wasRecoveryTurn = this.#recoveryTurnOrdinals.delete(n);
+    this.#openTurnOrdinals.delete(n);
+    if (wasRecoveryTurn && reason === 'completed') {
+      for (const openOrdinal of this.#openTurnOrdinals) {
+        if (openOrdinal > n) continue;
+        this.#openTurnOrdinals.delete(openOrdinal);
+        const priorTurnId = `t${openOrdinal}`;
+        const priorTurn = this.#turnHeaders.get(priorTurnId);
+        if (priorTurn?.state === 'running') {
+          const closed: TurnHeader = {
+            ...priorTurn,
+            state: 'cancelled',
+            cancellation: this.#cancelRequests.get(priorTurnId) ?? 'recovery',
+            endedAt,
+          };
+          this.#turnHeaders.set(priorTurnId, closed);
+          operations.push({ op: 'turn.upsert', turn: closed });
+        }
+      }
+      for (const [queuedId, queuedAt] of this.#promptQueuedAtTurnOrdinal) {
+        if (queuedAt <= n) this.#promptQueuedAtTurnOrdinal.delete(queuedId);
+      }
+    }
     const durationMs = numberOf(record['durationMs']);
     const cancellation = reason === 'cancelled' ? turnEndCancellation(record, this.#cancelRequests.get(turnId)) : undefined;
     this.#cancelRequests.delete(turnId);
@@ -2995,7 +3068,14 @@ export class TranscriptWireAdapter {
     if (turns.length === 0) return [];
     const ids = turns.flatMap((turnId) => [turnId, ...(this.#turnOwnedItemIds.get(turnId) ?? [])]);
     const removedToolIds = new Set(turns.flatMap((turnId) => [...(this.#toolIdsByTurn.get(turnId) ?? [])]));
+    const removedOrdinals = new Set<number>();
     for (const turnId of turns) {
+      const removedHeader = this.#turnHeaders.get(turnId);
+      if (removedHeader !== undefined) {
+        removedOrdinals.add(removedHeader.ordinal);
+        this.#openTurnOrdinals.delete(removedHeader.ordinal);
+        this.#recoveryTurnOrdinals.delete(removedHeader.ordinal);
+      }
       this.#turnIds.delete(turnId);
       this.#releasedTurnIds.delete(turnId);
       this.#undoAnchors.delete(turnId);
@@ -3034,7 +3114,15 @@ export class TranscriptWireAdapter {
     for (const [key, record] of this.#frameRecords) {
       if (removed.has(record.operation.turnId)) this.#frameRecords.delete(key);
     }
+    if (removedOrdinals.size > 0) {
+      for (const [queuedId, queuedAt] of this.#promptQueuedAtTurnOrdinal) {
+        if (removedOrdinals.has(queuedAt)) this.#promptQueuedAtTurnOrdinal.delete(queuedId);
+      }
+    }
     this.#currentTurnId = this.#turns.at(-1);
+    this.#latestTurnOrdinal = this.#currentTurnId === undefined
+      ? undefined
+      : this.#turnHeaders.get(this.#currentTurnId)?.ordinal;
     this.#currentPromptId = undefined;
     return [{ op: 'items.remove', ids }];
   }

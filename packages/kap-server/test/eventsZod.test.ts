@@ -1,6 +1,7 @@
 import {
   PromptAborted,
   PromptCompleted,
+  PromptDeliveryReasonChanged,
   PromptQueued,
   PromptQueueHoldChanged,
   PromptReplaced,
@@ -22,6 +23,7 @@ import {
 
 const ENGINE_PROMPT_EVENTS = [
   PromptQueued,
+  PromptDeliveryReasonChanged,
   PromptQueueHoldChanged,
   PromptStarted,
   PromptSubmitted,
@@ -73,6 +75,17 @@ describe('events-zod prompt lifecycle coverage', () => {
     ).toEqual({
       type: 'prompt.queue_hold_changed',
       hold: { reason: 'recovery', count: 1 },
+    });
+    expect(
+      agentEventSchema.parse({
+        type: 'prompt.delivery_reason_changed',
+        promptId: 'prompt_1',
+        deliveryReason: 'external_retry',
+      }),
+    ).toEqual({
+      type: 'prompt.delivery_reason_changed',
+      promptId: 'prompt_1',
+      deliveryReason: 'external_retry',
     });
   });
 });

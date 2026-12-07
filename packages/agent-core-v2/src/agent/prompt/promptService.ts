@@ -937,6 +937,7 @@ export class AgentPromptService implements IAgentPromptService {
       this.scheduleNext();
     });
     const taskRestorationSubscription = eventBus.subscribe(TaskRestorationSettled, () => {
+      this.activateRestoredQueue();
       this.scheduleNext();
     });
     instantiation.onWillDispose(() => {
@@ -997,7 +998,7 @@ export class AgentPromptService implements IAgentPromptService {
   }
 
   private activateRestoredQueue(): void {
-    if (!this.restoredDormant) return;
+    if (!this.restoredDormant || this.executionControl.isHeld()) return;
     this.restoredDormant = false;
     this.ensurePendingWorkAdmissions();
   }
@@ -2076,6 +2077,7 @@ export class AgentPromptService implements IAgentPromptService {
     if (!held) {
       if (this.editHold?.promptId !== promptId) return;
       this.releaseEditHold();
+      this.activateRestoredQueue();
       this.scheduleNext();
       return;
     }
@@ -2378,6 +2380,8 @@ export class AgentPromptService implements IAgentPromptService {
         replacedAt: new Date().toISOString(),
       }),
     );
+    this.activateRestoredQueue();
+    this.scheduleNext();
     return item.handle;
   }
 
@@ -2414,6 +2418,7 @@ export class AgentPromptService implements IAgentPromptService {
       revision: item.revision,
       changedAt: new Date().toISOString(),
     }));
+    this.activateRestoredQueue();
     this.scheduleNext();
     return item.handle;
   }
@@ -2433,6 +2438,7 @@ export class AgentPromptService implements IAgentPromptService {
     order.splice(targetIndex, 0, id);
     this.pending.sort((left, right) => order.indexOf(left.id) - order.indexOf(right.id));
     void this.dispatcher.dispatch(new PromptMoved({ promptId: id, targetIndex, queuedPromptIds: order, movedAt: new Date().toISOString() }));
+    this.activateRestoredQueue();
     this.scheduleNext();
   }
 
@@ -2548,7 +2554,12 @@ export class AgentPromptService implements IAgentPromptService {
     if (ids.size === 0) throw new Error2(ErrorCodes.REQUEST_INVALID, 'prompt_ids must not be empty');
     if (ids.size !== promptIds.length || selected.length !== ids.size) throw new Error2(ErrorCodes.PROMPT_NOT_FOUND, 'one or more prompts are not pending');
     const retryQuarantined = options?.retryQuarantined === true;
-    const eligible = selected.filter(item => !this.isPromptQuarantined(item) || retryQuarantined);
+    const accelerate = options?.accelerate === true;
+    const eligible = selected.filter(item => {
+      if (item.deliveryReason === 'external_retry') return retryQuarantined;
+      if (this.isPromptQuarantined(item)) return !accelerate;
+      return true;
+    });
     if ((this.profile.data().executorId ?? 'native') !== 'native') {
       const fresh = eligible.filter(item => !this.steerAcceptances.has(item.id));
       if (fresh.length > 0) {
@@ -2604,7 +2615,6 @@ export class AgentPromptService implements IAgentPromptService {
         this.attachRecordWorkAdmission(item, 'restored-prompt');
       }
     }
-    const accelerate = options?.accelerate === true;
     const preemptForeground = accelerate || options?.preemptForeground !== false;
     const expectedTurnId = options?.expectedTurnId;
     const effectiveTargetTurnId = expectedTurnId ?? targetTurnId;
@@ -3203,7 +3213,7 @@ export class AgentPromptService implements IAgentPromptService {
     return true;
   }
 
-  private cancelLivePrompt(promptId: string, reason: Error): boolean | undefined {
+  private cancelLivePrompt(promptId: string, reason: Error, activateRemaining = true): boolean | undefined {
     this.promptSwitchControllers.get(promptId)?.abort(reason);
     if (this.active?.id === promptId) return this.loop.cancel(this.active.turn.id, reason) || this.active.turn.cancel(reason);
     const flight = this.steeringFlights.get(promptId);
@@ -3230,6 +3240,9 @@ export class AgentPromptService implements IAgentPromptService {
     const [item] = this.pending.splice(index, 1) as [Record];
     this.cancelUnlaunched(item, true);
     this.syncRecoveryHold();
+    if (activateRemaining && this.closing === undefined && this.pending.some((candidate) => !this.isPromptQuarantined(candidate))) {
+      this.activateRestoredQueue();
+    }
     this.scheduleNext();
     return true;
   }
@@ -3470,7 +3483,7 @@ export class AgentPromptService implements IAgentPromptService {
   }
 
   async clear(): Promise<void> {
-    for (const item of this.pending.slice()) this.abort(item.id);
+    for (const item of this.pending.slice()) this.cancelLivePrompt(item.id, userCancellationReason(), false);
     if (this.launchingPrompt !== undefined) this.abort(this.launchingPrompt.record.id);
     if (this.active !== undefined) this.abort(this.active.id);
     await this.context.clear();

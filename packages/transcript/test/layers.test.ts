@@ -6041,3 +6041,65 @@ it('preserves active live compaction on finish while interrupting unfinished com
   ]);
 });
 
+it('limits cold interrupted_turn stamps to the unresolved pre-crash cohort and closes earlier open turns on completed recovery (F3)', () => {
+  const unresolvedTranscript = new AgentTranscript('main');
+  const unresolvedReducer = new TranscriptFactReducer(unresolvedTranscript);
+  const unresolvedAdapter = new TranscriptWireAdapter('main');
+  unresolvedReducer.apply(unresolvedAdapter.add({ type: 'turn.prompt', turnId: 0, input: [{ type: 'text', text: 'crashed' }], origin: { kind: 'user' }, time: 1000 }));
+  unresolvedReducer.apply(unresolvedAdapter.add({
+    type: 'prompt.enqueued',
+    promptId: 'pre-crash',
+    message: { role: 'user', content: [{ type: 'text', text: 'queued during crash' }], origin: { kind: 'user' } },
+    queueIndex: 0,
+    time: 1001,
+  }));
+  unresolvedReducer.apply(unresolvedAdapter.add({ type: 'turn.prompt', turnId: 1, input: [{ type: 'text', text: 'later completed' }], origin: { kind: 'user' }, time: 2000 }));
+  unresolvedReducer.apply(unresolvedAdapter.add({ type: 'turn.ended', turnId: 1, reason: 'completed', time: 2001 }));
+  unresolvedReducer.apply(unresolvedAdapter.add({
+    type: 'prompt.enqueued',
+    promptId: 'fresh-post-crash',
+    message: { role: 'user', content: [{ type: 'text', text: 'fresh while idle' }], origin: { kind: 'user' } },
+    queueIndex: 1,
+    time: 2002,
+  }));
+  unresolvedReducer.apply(unresolvedAdapter.finish());
+
+  expect(unresolvedTranscript.getPrompts().get('pre-crash')?.deliveryReason).toBe('interrupted_turn');
+  expect(unresolvedTranscript.getPrompts().get('fresh-post-crash')?.deliveryReason).toBeUndefined();
+
+  const recoveredTranscript = new AgentTranscript('main');
+  const recoveredReducer = new TranscriptFactReducer(recoveredTranscript);
+  const sourceAdapter = new TranscriptWireAdapter('main');
+  recoveredReducer.apply(sourceAdapter.add({ type: 'turn.prompt', turnId: 0, input: [{ type: 'text', text: 'crashed' }], origin: { kind: 'user' }, time: 3000 }));
+  recoveredReducer.apply(sourceAdapter.add({
+    type: 'prompt.enqueued',
+    promptId: 'released-by-recovery',
+    message: { role: 'user', content: [{ type: 'text', text: 'waiting on recovery' }], origin: { kind: 'user' } },
+    queueIndex: 0,
+    time: 3001,
+  }));
+  const checkpoint = sourceAdapter.checkpoint();
+  const resumedAdapter = new TranscriptWireAdapter('main');
+  resumedAdapter.restore(checkpoint);
+  recoveredReducer.apply(resumedAdapter.add({
+    type: 'turn.prompt',
+    turnId: 1,
+    input: [{ type: 'text', text: 'recover interrupted turn' }],
+    origin: { kind: 'system_trigger', name: 'interruption_recovery' },
+    time: 4000,
+  }));
+  recoveredReducer.apply(resumedAdapter.add({ type: 'turn.ended', turnId: 1, reason: 'completed', time: 4001 }));
+  recoveredReducer.apply(resumedAdapter.add({
+    type: 'prompt.enqueued',
+    promptId: 'after-recovery',
+    message: { role: 'user', content: [{ type: 'text', text: 'queued after recovery' }], origin: { kind: 'user' } },
+    queueIndex: 1,
+    time: 4002,
+  }));
+  recoveredReducer.apply(resumedAdapter.finish());
+
+  expect(recoveredTranscript.getTurn('t0')?.state).toBe('cancelled');
+  expect(recoveredTranscript.getPrompts().get('released-by-recovery')?.deliveryReason).toBeUndefined();
+  expect(recoveredTranscript.getPrompts().get('after-recovery')?.deliveryReason).toBeUndefined();
+});
+
