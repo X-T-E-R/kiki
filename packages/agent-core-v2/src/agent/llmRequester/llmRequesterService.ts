@@ -34,7 +34,7 @@ import { IAgentScopeContext } from '#/agent/scopeContext/scopeContext';
 import { IAgentStateService } from '#/agent/state/agentState';
 import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
 import type { ISubagentTool } from '#/agent/tools/agent/agent';
-import { IAgentToolSelectService } from '#/agent/toolSelect/toolSelect';
+import { CALL_TOOL_NAME, IAgentToolSelectService } from '#/agent/toolSelect/toolSelect';
 import { IAgentMediaResolverService } from '#/agent/media/mediaResolver';
 import { IAgentUsageService } from '#/agent/usage/usage';
 import { RETRY_SECTION, type RetryConfig } from '#/agent/stepRetry/configSection';
@@ -179,7 +179,10 @@ import {
   ToolCallIdNormalizer,
   type ToolCallIdResponseNormalizer,
 } from './toolCallIdNormalizer';
-import { projectDynamicToolSchemas } from './dynamicToolProjection';
+import {
+  projectDynamicToolSchemas,
+  type RawBridgeCallRecord,
+} from './dynamicToolProjection';
 import { applyExtensionUpdatesSnapshot, PromptCacheWindow } from './promptCacheWindow';
 import {
   applyMediaReplacements,
@@ -222,6 +225,7 @@ export const KIKI_INFINITE_RETRY_ENV = 'KIKI_INFINITE_RETRY';
 
 const MALFORMED_FUNCTION_CALL_MAX_ATTEMPTS = 4;
 const MISSING_TERMINAL_MAX_ATTEMPTS = 3;
+const MAX_RAW_BRIDGE_CALLS = 256;
 
 function responseTransportLogFields(error: unknown): Partial<ResponsesTransportDiagnostics> {
   const visited = new Set<object>();
@@ -375,6 +379,7 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
   private responsesTransportGeneration = 0;
   private lastTurnEnvelope: TurnCacheEnvelope | undefined;
   private readonly coldCompactionSnapshots = new Map<string, ColdCompactionFrozenSnapshot>();
+  private readonly rawBridgeCalls = new Map<string, RawBridgeCallRecord>();
 
   armAnthropicResponseCapture(input: AnthropicResponseCaptureInput): AnthropicResponseCaptureStatus {
     if (input?.sessionId !== this.sessionContext.sessionId || input?.agentId !== this.agentContext.agentId) {
@@ -893,6 +898,8 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
           resolvedMessages,
           request.model.protocol,
           usesKimiToolSchema(request.model.providerType),
+          request.tools,
+          this.rawBridgeCalls,
         ),
         request.model,
         { unmarkedOpaquePolicy },
@@ -1103,6 +1110,17 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
 
         const finalizedCalls = toolCallIds.remapFinalizedCalls(message.toolCalls);
         const routedCalls = finalizedCalls.map((call) => this.toolSelect.resolveBridgeCall(call));
+        for (let i = 0; i < finalizedCalls.length; i += 1) {
+          const original = finalizedCalls[i]!;
+          const routed = routedCalls[i]!;
+          if (routed !== original && original.name === CALL_TOOL_NAME && original.arguments !== null) {
+            this.recordRawBridgeCall(routed.id, {
+              name: routed.name,
+              canonicalArguments: routed.arguments,
+              rawArguments: original.arguments,
+            });
+          }
+        }
         if (finalizedCalls !== message.toolCalls || routedCalls.some((call, index) => call !== finalizedCalls[index])) {
           message = { ...message, toolCalls: routedCalls };
         }
@@ -1162,7 +1180,13 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
           params.maxCompletionTokens;
         const effectiveThinkingBudget = capturedProviderEvidence?.anthropic?.effectiveThinkingBudget;
         const projectedResponse = projectMessagesForModelTarget(
-          [message],
+          projectDynamicToolSchemas(
+            [message],
+            request.model.protocol,
+            usesKimiToolSchema(request.model.providerType),
+            request.tools,
+            this.rawBridgeCalls,
+          ),
           request.model,
           { unmarkedOpaquePolicy },
         )[0] ?? message;
@@ -2502,6 +2526,16 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
     if (timing.serverDecodeMs !== undefined) payload['serverDecodeMs'] = timing.serverDecodeMs;
     if (timing.clientConsumeMs !== undefined) payload['clientConsumeMs'] = timing.clientConsumeMs;
     this.log.info('llm response', payload);
+  }
+
+  private recordRawBridgeCall(callId: string, record: RawBridgeCallRecord): void {
+    if (this.rawBridgeCalls.has(callId)) {
+      this.rawBridgeCalls.delete(callId);
+    } else if (this.rawBridgeCalls.size >= MAX_RAW_BRIDGE_CALLS) {
+      const oldest = this.rawBridgeCalls.keys().next().value;
+      if (oldest !== undefined) this.rawBridgeCalls.delete(oldest);
+    }
+    this.rawBridgeCalls.set(callId, record);
   }
 
   private defaultTools(): readonly Tool[] {

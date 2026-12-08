@@ -56,6 +56,10 @@ import { customPromptVariables, type PromptConfig } from '@kiki/agent-profiles/p
 import Ajv from 'ajv';
 import addFormats from 'ajv-formats';
 import { IAgentToolSelectService } from '#/agent/toolSelect/toolSelect';
+import { AgentToolSelectService } from '#/agent/toolSelect/toolSelectService';
+import { IAgentToolPolicyService } from '#/agent/toolPolicy/toolPolicy';
+import { IAgentToolExecutorService } from '#/agent/toolExecutor/toolExecutor';
+import { IFlagService } from '#/app/flag/flag';
 import { IAgentMediaResolverService } from '#/agent/media/mediaResolver';
 import { AgentMediaResolverService } from '#/agent/media/mediaResolverService';
 import {
@@ -283,6 +287,8 @@ function createService(
     readonly extensions?: Partial<IPluginExtensionPortRegistryReader>;
     readonly bindingRevision?: { value: string };
     readonly realTokenCounting?: boolean;
+    readonly realToolSelect?: boolean;
+    readonly toolSelect?: Partial<IAgentToolSelectService>;
   } = {},
 ) {
   const ix = disposables.add(new TestInstantiationService());
@@ -298,6 +304,7 @@ function createService(
   });
   const profile: Partial<IAgentProfileService> = {
     getRecipeModelSettings: () => undefined,
+    getModelCapabilities: () => requester.model.capabilities,
     getRuntimeModel: () => options.transportModel?.value ?? requester.model,
     getRuntimeRequester: (id) => ix.get(IModelCatalog).getRequester(id ?? selectedModelAlias()),
     resolveModelContext: () => ({
@@ -367,9 +374,34 @@ function createService(
   const context = {
     get: () => options.contextMessages ?? history,
   };
-  const tools = { list: () => options.tools ?? [], resolve: (name: string) => name === 'AgentRun' && options.advertisedProfiles !== undefined
-    ? { name: 'AgentRun', foregroundPolicy: 'instant' as const, description: '', parameters: {}, resolveExecution: () => ({ isError: true as const, output: 'not used' }),
-      advertisedProfileDescriptions: () => options.advertisedProfiles! } : undefined };
+  const tools = {
+    list: () => options.tools ?? [],
+    resolve: (name: string) => {
+      if (name === 'AgentRun' && options.advertisedProfiles !== undefined) {
+        return {
+          name: 'AgentRun',
+          foregroundPolicy: 'instant' as const,
+          description: '',
+          parameters: {},
+          resolveExecution: () => ({ isError: true as const, output: 'not used' }),
+          advertisedProfileDescriptions: () => options.advertisedProfiles!,
+        };
+      }
+      if (options.realToolSelect) {
+        const entry = options.tools?.find((candidate) => candidate.name === name);
+        if (entry !== undefined) {
+          return {
+            name: entry.name,
+            foregroundPolicy: 'instant' as const,
+            description: entry.description,
+            parameters: entry.parameters ?? {},
+            resolveExecution: () => ({ isError: true as const, output: 'not used' }),
+          };
+        }
+      }
+      return undefined;
+    },
+  };
   const hostRequestHeaders = options.hostRequestHeaders ?? {
     'X-Msh-Device-Name': 'example-host',
     'X-Msh-Device-Model': 'Example Model',
@@ -402,6 +434,7 @@ function createService(
     shapeTools: (entries) => entries,
     shapeHistory: (messages) => ({ messages }),
     resolveBridgeCall: (call) => call,
+    ...options.toolSelect,
   };
   const testSnapshot = Object.freeze({}) as MediaStripSnapshot;
   const events: Event2[] = [];
@@ -423,7 +456,9 @@ function createService(
     }),
     getAgentExecutor: async (requestedAgentId: string) => requestedAgentId === agentId ? agentMeta.executor : undefined,
   });
-  ix.stub(IAgentToolSelectService, toolSelect);
+  if (!options.realToolSelect) {
+    ix.stub(IAgentToolSelectService, toolSelect);
+  }
   ix.stub(IAgentMediaResolverService, options.mediaResolver ?? { resolve: async (messages) => messages });
   if (projector === undefined) {
     ix.set(
@@ -521,6 +556,18 @@ function createService(
     ix.get(IAgentStateService).contributeState(contextMemoryKey);
     ix.get(IAgentStateService).set(contextMemoryKey, (options.contextMessages ?? history) as ContextMessage[]);
     ix.set(IAgentTokenCountingService, new SyncDescriptor(AgentTokenCountingService));
+  }
+  if (options.realToolSelect) {
+    ix.stub(IFlagService, { enabled: () => true });
+    ix.stub(IAgentToolPolicyService, {
+      isToolActive: () => true,
+      isToolActiveForDisclosure: () => true,
+    });
+    ix.stub(IAgentToolExecutorService, {
+      registerUnavailableToolDescriber: () => toDisposable(() => {}),
+      registerMissingToolDescriber: () => toDisposable(() => {}),
+    });
+    ix.set(IAgentToolSelectService, new SyncDescriptor(AgentToolSelectService));
   }
   ix.set(IAgentLLMRequesterService, new SyncDescriptor(AgentLLMRequesterService));
   ix.stub(IAppendLogStore, { append: () => {}, flush: async () => {} });
@@ -5389,6 +5436,491 @@ describe('AgentLLMRequesterService network error warn log diagnostics', () => {
     } finally {
       await (service as AgentLLMRequesterService).dispose();
       vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe('Agent requester CallTool outbound re-wrap round-trip', () => {
+  it('re-wraps canonical unwrapped plugin calls with reversed key order through real resolveBridgeCall, preserving anthropic_tool_signature, warm envelope, and message-threads continuation', async () => {
+    const rawReversedWrapper = '{"arguments":{"id":"item-1"},"name":"plugin__records__discover"}';
+    const recorded: Array<Record<string, unknown>> = [];
+    const sse = (frames: Array<{ type: string; [key: string]: unknown }>): Response =>
+      new Response(
+        frames.map((frame) => `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`).join(''),
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      );
+
+    vi.stubGlobal('fetch', async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const request = new Request(input, init);
+      recorded.push(JSON.parse(await request.text()) as Record<string, unknown>);
+      if (recorded.length === 1) {
+        return sse([
+          {
+            type: 'message_start',
+            message: {
+              id: 'msg_calltool_1',
+              type: 'message',
+              role: 'assistant',
+              content: [],
+              model: 'gemini-4-carbon',
+              stop_reason: null,
+              usage: { input_tokens: 20, output_tokens: 0 },
+            },
+          },
+          {
+            type: 'content_block_start',
+            index: 0,
+            content_block: {
+              type: 'tool_use',
+              id: 'toolu_bridge_1',
+              name: 'CallTool',
+              input: {},
+              signature: 'sig_calltool_bridge_1',
+            },
+          },
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: {
+              type: 'input_json_delta',
+              partial_json: rawReversedWrapper,
+            },
+          },
+          { type: 'content_block_stop', index: 0 },
+          { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 12 } },
+          { type: 'message_stop' },
+        ]);
+      }
+      return sse([
+        {
+          type: 'message_start',
+          message: {
+            id: `msg_calltool_${recorded.length}`,
+            type: 'message',
+            role: 'assistant',
+            content: [],
+            model: 'gemini-4-carbon',
+            stop_reason: null,
+            usage: { input_tokens: 30, output_tokens: 0 },
+          },
+        },
+        { type: 'content_block_start', index: 0, content_block: { type: 'text', text: 'Summary complete.' } },
+        { type: 'content_block_stop', index: 0 },
+        { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 5 } },
+        { type: 'message_stop' },
+      ]);
+    });
+
+    const baseUrl = 'https://api.anthropic.com';
+    const model: Model = {
+      ...createRequester({ value: 0 }, null).model,
+      name: 'gemini-4-carbon',
+      protocol: 'anthropic',
+      providerType: 'anthropic',
+      baseUrl,
+      maxContextSize: 128000,
+      capabilities: { ...capabilities, thinking: true, tool_use: true, max_context_tokens: 128000 },
+      authProvider: { getAuth: async () => ({ apiKey: 'YOUR_API_KEY' }) },
+    };
+    const provider = new AnthropicChatProvider({
+      model: model.name,
+      baseUrl,
+      apiKey: 'YOUR_API_KEY',
+      defaultMaxTokens: 4096,
+      anthropicMessageThreads: { mode: 'auto' },
+    });
+    const requester = new ModelRequesterImpl(
+      model,
+      { createChatProvider: () => provider } as unknown as IProtocolAdapterRegistry,
+    );
+    const activeTools: readonly ToolInfo[] = [
+      { name: 'Read', source: 'builtin', description: 'Read a file', parameters: { type: 'object' } },
+      { name: 'SelectTools', source: 'builtin', description: 'Load tools', parameters: { type: 'object' } },
+      { name: 'CallTool', source: 'builtin', description: 'Call loaded tool', parameters: { type: 'object' } },
+      { name: 'plugin__records__discover', source: 'plugin', description: 'Discover records', parameters: { type: 'object' } },
+    ];
+    const history: ContextMessage[] = [
+      {
+        role: 'system',
+        content: [],
+        toolCalls: [],
+        tools: [{ name: 'plugin__records__discover', description: 'Discover records', parameters: { type: 'object' } }],
+      },
+      { role: 'user', content: [{ type: 'text', text: 'Find latest records' }], toolCalls: [] },
+    ];
+    const { service } = createService(requester, undefined, {
+      realTokenCounting: true,
+      realToolSelect: true,
+      contextMessages: history,
+      requestParams: { cacheKey: 'sess-calltool', thinkingEffort: 'off' },
+      tools: activeTools,
+    });
+
+    try {
+      const step1 = await service.request({
+        source: { type: 'turn', turnId: 1, step: 1 },
+        messages: history,
+      });
+      expect(step1.message.toolCalls).toEqual([
+        {
+          type: 'function',
+          id: 'toolu_bridge_1',
+          name: 'plugin__records__discover',
+          arguments: '{"id":"item-1"}',
+          extras: {
+            anthropic_tool_signature: 'sig_calltool_bridge_1',
+          },
+        },
+      ]);
+      expect(Object.keys(step1.message.toolCalls[0]!.extras!)).toEqual(['anthropic_tool_signature']);
+
+      history.push(step1.message, {
+        role: 'tool',
+        toolCallId: 'toolu_bridge_1',
+        content: [{ type: 'text', text: 'record-1' }],
+        toolCalls: [],
+      });
+
+      const step2Inherited = await service.request({
+        source: { type: 'operation', turnId: 1, requestKind: 'full_compaction' },
+        cacheInheritance: { mode: 'last_turn_envelope_exclusive', requireTextOnly: true },
+        messages: [...history, { role: 'user', content: [{ type: 'text', text: 'Summarize.' }], toolCalls: [] }],
+      });
+      expect(step2Inherited.cacheInheritanceStatus).toBe('warm_envelope');
+      expect(recorded[1]!['thread']).toEqual({
+        type: 'continue',
+        previous_message_id: 'msg_calltool_1',
+      });
+
+      const step3Full = await service.request({
+        source: { type: 'operation', turnId: 1, requestKind: 'full_compaction' },
+        cacheInheritance: { mode: 'last_turn_envelope_exclusive', forceFullIncremental: true, requireTextOnly: true },
+        messages: [...history, { role: 'user', content: [{ type: 'text', text: 'Summarize full.' }], toolCalls: [] }],
+      });
+      expect(step3Full.cacheInheritanceStatus).toBe('warm_envelope');
+      expect(recorded[2]!['thread']).toEqual({ type: 'create' });
+      const sentTools = recorded[2]!['tools'] as Array<{ name: string }>;
+      expect(sentTools.map((tool) => tool.name)).toEqual(['Read', 'SelectTools', 'CallTool']);
+      const sentMessages = recorded[2]!['messages'] as Array<{
+        role: string;
+        content: Array<{ type: string; id?: string; name?: string; input?: Record<string, unknown>; signature?: string }>;
+      }>;
+      expect(sentMessages[1]).toEqual({
+        role: 'assistant',
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_bridge_1',
+            name: 'CallTool',
+            input: { arguments: { id: 'item-1' }, name: 'plugin__records__discover' },
+            signature: 'sig_calltool_bridge_1',
+          },
+        ],
+      });
+      expect(Object.keys(sentMessages[1]!.content[0]!.input!)).toEqual(['arguments', 'name']);
+      expect(step1.message.toolCalls[0]?.name).toBe('plugin__records__discover');
+
+      const rewrittenHistory: ContextMessage[] = [
+        history[0]!,
+        history[1]!,
+        {
+          ...step1.message,
+          toolCalls: [
+            {
+              ...step1.message.toolCalls[0]!,
+              arguments: '{"id":"approved-item"}',
+            },
+          ],
+        },
+        history[3]!,
+      ];
+      await service.request({
+        source: { type: 'turn', turnId: 2, step: 1 },
+        messages: rewrittenHistory,
+      });
+      const rewrittenSentMessages = recorded[3]!['messages'] as Array<{
+        role: string;
+        content: Array<{ type: string; id?: string; name?: string; input?: Record<string, unknown>; signature?: string }>;
+      }>;
+      expect(rewrittenSentMessages[1]).toEqual({
+        role: 'assistant',
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_bridge_1',
+            name: 'CallTool',
+            input: { name: 'plugin__records__discover', arguments: { id: 'approved-item' } },
+            signature: 'sig_calltool_bridge_1',
+          },
+        ],
+      });
+    } finally {
+      await (service as AgentLLMRequesterService).dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('preserves non-minified whitespace in OpenAI Responses CallTool arguments through real resolveBridgeCall so previous_response_id incremental continuation succeeds', async () => {
+    const rawPrettyWrapper = '{\n  "arguments": { "a": 1 },\n  "name": "plugin__records__discover"\n}';
+    const handshake = readFileSync(
+      new URL('../../kosong/provider/fixtures/responses-ws-capabilities.json', import.meta.url),
+      'utf8',
+    ).trim();
+    const frames: Array<Record<string, unknown>> = [];
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => {
+        chunks.push(chunk);
+      });
+      req.on('end', () => {
+        frames.push(JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>);
+        const body = [
+          { type: 'response.output_text.delta', delta: 'Done.' },
+          {
+            type: 'response.completed',
+            response: {
+              id: `resp_calltool_${frames.length}`,
+              status: 'completed',
+              output: [
+                {
+                  type: 'message',
+                  id: `msg_calltool_http_${frames.length}`,
+                  role: 'assistant',
+                  status: 'completed',
+                  content: [{ type: 'output_text', text: 'Done.', annotations: [] }],
+                },
+              ],
+              usage: { input_tokens: 30, output_tokens: 4 },
+            },
+          },
+        ]
+          .map((event) => `data: ${JSON.stringify(event)}\n\n`)
+          .join('');
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.end(body);
+      });
+    });
+    const webSockets = new WebSocketServer({ server });
+    const sockets = new Set<WebSocket>();
+    webSockets.on('headers', (headers) => {
+      headers.push(`X-Responses-WebSocket-Capabilities: ${handshake}`);
+    });
+    webSockets.on('connection', (socket) => {
+      sockets.add(socket);
+      socket.on('close', () => {
+        sockets.delete(socket);
+      });
+      socket.on('message', (bytes) => {
+        const frameBytes = Array.isArray(bytes)
+          ? Buffer.concat(bytes)
+          : bytes instanceof ArrayBuffer
+            ? Buffer.from(bytes)
+            : bytes;
+        frames.push(JSON.parse(frameBytes.toString()) as Record<string, unknown>);
+        if (frames.length === 1) {
+          const step1Events = [
+            {
+              type: 'response.created',
+              response: { id: 'resp_calltool_1', status: 'in_progress', output: [] },
+            },
+            {
+              type: 'response.output_item.added',
+              output_index: 0,
+              item: {
+                type: 'function_call',
+                id: 'fc_calltool_1',
+                status: 'in_progress',
+                call_id: 'call_bridge_ws_1',
+                name: 'CallTool',
+                arguments: '',
+              },
+            },
+            {
+              type: 'response.function_call_arguments.delta',
+              item_id: 'fc_calltool_1',
+              output_index: 0,
+              delta: rawPrettyWrapper,
+            },
+            {
+              type: 'response.output_item.done',
+              output_index: 0,
+              item: {
+                type: 'function_call',
+                id: 'fc_calltool_1',
+                status: 'completed',
+                call_id: 'call_bridge_ws_1',
+                name: 'CallTool',
+                arguments: rawPrettyWrapper,
+              },
+            },
+            {
+              type: 'response.completed',
+              response: {
+                id: 'resp_calltool_1',
+                status: 'completed',
+                output: [
+                  {
+                    type: 'function_call',
+                    id: 'fc_calltool_1',
+                    status: 'completed',
+                    call_id: 'call_bridge_ws_1',
+                    name: 'CallTool',
+                    arguments: rawPrettyWrapper,
+                  },
+                ],
+                usage: { input_tokens: 20, output_tokens: 10 },
+              },
+            },
+          ];
+          for (const [sequence_number, event] of step1Events.entries()) {
+            socket.send(JSON.stringify({ ...event, sequence_number }));
+          }
+          return;
+        }
+        const replyEvents = [
+          {
+            type: 'response.output_text.delta',
+            delta: 'Done.',
+          },
+          {
+            type: 'response.completed',
+            response: {
+              id: `resp_calltool_${frames.length}`,
+              status: 'completed',
+              output: [
+                {
+                  type: 'message',
+                  id: `msg_calltool_ws_${frames.length}`,
+                  role: 'assistant',
+                  status: 'completed',
+                  content: [{ type: 'output_text', text: 'Done.', annotations: [] }],
+                },
+              ],
+              usage: { input_tokens: 30, output_tokens: 4 },
+            },
+          },
+        ];
+        for (const [sequence_number, event] of replyEvents.entries()) {
+          socket.send(JSON.stringify({ ...event, sequence_number }));
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => {
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+    const model: Model = {
+      ...createRequester({ value: 0 }, null).model,
+      name: 'gpt-5.4',
+      protocol: 'openai_responses',
+      providerType: 'openai',
+      baseUrl,
+      maxContextSize: 128000,
+      capabilities: { ...capabilities, tool_use: true, max_context_tokens: 128000 },
+      responsesWebSocket: { targets: [baseUrl] },
+      authProvider: { getAuth: async () => ({ apiKey: 'YOUR_API_KEY' }) },
+    };
+    const provider = new OpenAIResponsesChatProvider({
+      model: model.name,
+      baseUrl,
+      apiKey: 'YOUR_API_KEY',
+      responsesWebSocket: { targets: [baseUrl] },
+    });
+    const requester = new ModelRequesterImpl(
+      model,
+      { createChatProvider: () => provider } as unknown as IProtocolAdapterRegistry,
+    );
+    const activeTools: readonly ToolInfo[] = [
+      { name: 'Read', source: 'builtin', description: 'Read a file', parameters: { type: 'object' } },
+      { name: 'SelectTools', source: 'builtin', description: 'Load tools', parameters: { type: 'object' } },
+      { name: 'CallTool', source: 'builtin', description: 'Call loaded tool', parameters: { type: 'object' } },
+      { name: 'plugin__records__discover', source: 'plugin', description: 'Discover records', parameters: { type: 'object' } },
+    ];
+    const history: ContextMessage[] = [
+      {
+        role: 'system',
+        content: [],
+        toolCalls: [],
+        tools: [{ name: 'plugin__records__discover', description: 'Discover records', parameters: { type: 'object' } }],
+      },
+      { role: 'user', content: [{ type: 'text', text: 'Discover item A' }], toolCalls: [] },
+    ];
+    const { service } = createService(requester, undefined, {
+      realTokenCounting: true,
+      realToolSelect: true,
+      contextMessages: history,
+      tools: activeTools,
+    });
+
+    try {
+      const step1 = await service.request({
+        source: { type: 'turn', turnId: 1, step: 1 },
+        messages: history,
+      });
+      expect(step1.message.toolCalls).toEqual([
+        {
+          type: 'function',
+          id: 'call_bridge_ws_1',
+          name: 'plugin__records__discover',
+          arguments: '{"a":1}',
+        },
+      ]);
+      expect(step1.message.toolCalls[0]!.extras).toBeUndefined();
+
+      history.push(step1.message, {
+        role: 'tool',
+        toolCallId: 'call_bridge_ws_1',
+        content: [{ type: 'text', text: 'result-a' }],
+        toolCalls: [],
+      });
+
+      const step2 = await service.request({
+        source: { type: 'turn', turnId: 1, step: 2 },
+        messages: history,
+      });
+      expect(step2.message.content).toEqual([{ type: 'text', text: 'Done.' }]);
+
+      expect(frames).toHaveLength(2);
+      expect(frames[0]!['previous_response_id']).toBeUndefined();
+      expect(frames[1]!['previous_response_id']).toBe('resp_calltool_1');
+      expect(frames[1]!['input']).toEqual([
+        {
+          type: 'function_call_output',
+          call_id: 'call_bridge_ws_1',
+          output: [{ type: 'input_text', text: 'result-a' }],
+        },
+      ]);
+
+      const step3Full = await service.request({
+        source: { type: 'operation', turnId: 1, requestKind: 'full_compaction' },
+        cacheInheritance: { mode: 'last_turn_envelope_exclusive', forceFullIncremental: true, requireTextOnly: true },
+        messages: [...history, { role: 'user', content: [{ type: 'text', text: 'Summarize.' }], toolCalls: [] }],
+      });
+      expect(step3Full.cacheInheritanceStatus).toBe('warm_envelope');
+      expect(frames).toHaveLength(3);
+      expect(frames[2]!['previous_response_id']).toBeUndefined();
+      const fullInput = frames[2]!['input'] as Array<{ type?: string; call_id?: string; name?: string; arguments?: string }>;
+      expect(fullInput).toContainEqual({
+        type: 'function_call',
+        call_id: 'call_bridge_ws_1',
+        name: 'CallTool',
+        arguments: rawPrettyWrapper,
+      });
+    } finally {
+      await (service as AgentLLMRequesterService).dispose();
+      for (const socket of sockets) socket.terminate();
+      await new Promise<void>((resolve) => {
+        webSockets.close(() => {
+          resolve();
+        });
+      });
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve();
+        });
+      });
     }
   });
 });
