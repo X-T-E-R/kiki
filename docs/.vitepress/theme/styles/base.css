@@ -1,12 +1,11 @@
 /**
- * Base overrides applied to all pages.
- * Touches typography, links, inline code, code blocks, custom blocks, blockquotes, navbar, sidebar.
- * Emulates kiki-gui aesthetic: Fraunces display serif headings, Space Grotesk body,
- * JetBrains Mono code, warm paper surfaces, and warm ink tones.
+ * Documentation inner-page craft — unified with the E4 paper-and-ink aesthetic.
+ * Clean sans-serif typography, frosted nav, limestone sidebar with soft active pill,
+ * restrained stone inline code, deep-ink code blocks, borderless left-accent callouts,
+ * and hairline-only tables.
  */
 
 html {
-  font-feature-settings: 'cv11', 'ss01', 'ss03';
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
@@ -17,273 +16,428 @@ body {
   color: var(--vp-c-text-1);
 }
 
-/* --- Top navbar: warm frosted paper look --- */
-.VPNav,
-.VPNavBar {
-  background: rgba(247, 243, 236, 0.88) !important;
-  backdrop-filter: saturate(160%) blur(16px);
-  -webkit-backdrop-filter: saturate(160%) blur(16px);
-}
-.dark .VPNav,
-.dark .VPNavBar {
-  background: rgba(22, 19, 15, 0.88) !important;
-}
-.VPNavBar.has-sidebar .content,
-.VPNavBar:not(.home) {
-  border-bottom: 1px solid var(--vp-c-divider);
+code,
+kbd,
+samp,
+pre {
+  font-family: var(--vp-font-family-mono);
+  font-feature-settings: 'liga' 0, 'calt' 0;
 }
 
-/* --- Sidebar: brand-tinted active item, slim left accent bar --- */
-.VPSidebar {
-  background-color: var(--vp-c-bg) !important;
+/* --- Top navbar: frosted warm paper / obsidian --- */
+.VPNav,
+.VPNavBar {
+  background-color: rgba(246, 245, 240, 0.86) !important;
+  backdrop-filter: saturate(150%) blur(14px);
+  -webkit-backdrop-filter: saturate(150%) blur(14px);
 }
-.VPSidebarItem.is-active > .item .link .text,
-.VPSidebarItem.is-active > .item > .text {
-  color: var(--vp-c-brand-1);
+
+.dark .VPNav,
+.dark .VPNavBar {
+  background-color: rgba(18, 18, 16, 0.86) !important;
+}
+
+.VPNavBar.has-sidebar .content-body {
+  background-color: transparent !important;
+}
+
+.VPNavBar.has-sidebar .curtain {
+  display: none;
+}
+
+.VPNavBar:not(.home) .divider-line,
+.VPNavBar.has-sidebar .divider-line {
+  background-color: var(--vp-c-divider);
+}
+
+.VPNavBarTitle .logo {
+  border-radius: 5px;
+}
+
+.VPNavBarTitle .title {
   font-weight: 600;
+  letter-spacing: -0.02em;
 }
+
+/* Borderless stone search pill */
+.DocSearch-Button,
+.VPNavBarSearch .DocSearch-Button {
+  background-color: var(--kiki-color-stone-soft) !important;
+  border: 1px solid transparent !important;
+  border-radius: 999px !important;
+  color: var(--vp-c-text-2) !important;
+  transition: background-color var(--kiki-transition), color var(--kiki-transition);
+}
+
+.DocSearch-Button:hover,
+.VPNavBarSearch .DocSearch-Button:hover {
+  background-color: var(--kiki-color-stone-hover) !important;
+  border-color: transparent !important;
+  color: var(--vp-c-text-1) !important;
+}
+
+.DocSearch-Button .DocSearch-Button-Key {
+  border-color: var(--vp-c-divider) !important;
+  background: var(--vp-c-bg-elv) !important;
+  color: var(--vp-c-text-3) !important;
+}
+
+/* --- Left sidebar: limestone / obsidian tonal separation --- */
+.VPSidebar {
+  background-color: var(--vp-c-bg-alt) !important;
+  border-right: 1px solid var(--vp-c-divider);
+}
+
+.VPNavBarTitle.has-sidebar .title {
+  border-bottom-color: transparent !important;
+}
+
+.VPSidebar .group + .group {
+  border-top-color: var(--vp-c-divider);
+}
+
+.VPSidebarItem.level-0 > .item > .text {
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--vp-c-text-3);
+}
+
+.VPSidebarItem.is-link > .item {
+  border-radius: 8px;
+  padding: 2px 10px;
+  margin: 1px -10px;
+  transition: background-color var(--kiki-transition), color var(--kiki-transition);
+}
+
+.VPSidebarItem.is-link > .item:hover {
+  background-color: rgba(20, 20, 19, 0.04);
+}
+
+.dark .VPSidebarItem.is-link > .item:hover {
+  background-color: rgba(242, 240, 234, 0.05);
+}
+
 .VPSidebarItem.is-link.is-active > .item {
   position: relative;
+  background-color: var(--vp-c-bg-elv);
+  box-shadow: var(--vp-shadow-1);
 }
+
 .VPSidebarItem.is-link.is-active > .item::before {
   content: '';
   position: absolute;
-  left: -14px;
+  left: 0;
   top: 50%;
   transform: translateY(-50%);
-  width: 3px;
+  width: 2.5px;
   height: 16px;
   border-radius: 2px;
-  background: var(--kiki-brand-gradient);
+  background-color: var(--vp-c-brand-2);
 }
 
-/* --- Headings: Fraunces display serif styling --- */
+.VPSidebarItem.is-active > .item .link .text,
+.VPSidebarItem.is-active > .item > .text {
+  color: var(--vp-c-text-1);
+  font-weight: 600;
+}
+
+/* --- Headings: crisp modern sans-serif (zero SimSun) --- */
 .vp-doc h1,
 .vp-doc h2,
 .vp-doc h3,
 .vp-doc h4 {
-  font-family: var(--kiki-font-display);
+  font-family: var(--vp-font-family-base);
   font-weight: 600;
-  letter-spacing: -0.025em;
+  letter-spacing: -0.022em;
   color: var(--vp-c-text-1);
 }
-.vp-doc h1 {
-  font-size: 2.25rem;
-  line-height: 1.2;
-  margin-bottom: 24px;
+
+html[lang^='zh'] .vp-doc h1,
+html[lang^='zh'] .vp-doc h2,
+html[lang^='zh'] .vp-doc h3,
+html[lang^='zh'] .vp-doc h4 {
+  letter-spacing: -0.01em;
 }
+
+.vp-doc h1 {
+  font-size: 2.05rem;
+  line-height: 1.24;
+  margin-bottom: 20px;
+}
+
 .vp-doc h2 {
   border-top: 1px solid var(--vp-c-divider);
-  padding-top: 28px;
-  margin-top: 48px;
-  font-size: 1.65rem;
-  line-height: 1.3;
+  padding-top: 26px;
+  margin-top: 44px;
+  font-size: 1.48rem;
+  line-height: 1.32;
 }
+
 .vp-doc h3 {
-  font-size: 1.3rem;
-  margin-top: 32px;
+  font-size: 1.18rem;
+  line-height: 1.4;
+  margin-top: 28px;
+}
+
+.vp-doc p,
+.vp-doc li {
+  line-height: 1.75;
 }
 
 /* --- Links --- */
 .vp-doc a:not(.header-anchor) {
   color: var(--vp-c-brand-1);
   text-decoration: underline;
-  text-decoration-color: rgba(232, 89, 12, 0.3);
-  text-underline-offset: 4px;
-  text-decoration-thickness: 1.5px;
-  transition: text-decoration-color var(--kiki-transition), color var(--kiki-transition);
+  text-decoration-color: rgba(200, 50, 20, 0.28);
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1px;
   font-weight: 500;
+  transition: text-decoration-color var(--kiki-transition), color var(--kiki-transition);
 }
+
+.dark .vp-doc a:not(.header-anchor) {
+  text-decoration-color: rgba(238, 91, 62, 0.34);
+}
+
 .vp-doc a:not(.header-anchor):hover {
   color: var(--vp-c-brand-2);
   text-decoration-color: currentColor;
 }
 
-/* --- Inline code --- */
+/* --- Inline code: quiet stone chip, zero outer box border --- */
 .vp-doc :not(pre) > code {
-  background: var(--kiki-color-bubble-user);
-  color: var(--vp-c-brand-3);
-  border: 1px solid var(--kiki-color-hairline);
+  background-color: var(--vp-code-bg);
+  color: var(--vp-code-color);
+  border: none;
   padding: 2px 6px;
-  border-radius: 6px;
+  border-radius: 5px;
+  font-size: 0.86em;
   font-weight: 500;
-  font-size: 0.875em;
-}
-.dark .vp-doc :not(pre) > code {
-  background: var(--kiki-color-bubble-user);
-  color: var(--vp-c-brand-1);
-  border-color: var(--kiki-color-hairline);
+  font-feature-settings: 'liga' 0, 'calt' 0;
 }
 
-/* Inline code inside headings: drop the chip border, keep monospace */
 .vp-doc :is(h1, h2, h3, h4, h5, h6) code {
   background: transparent;
-  border: none;
   padding: 0;
   border-radius: 0;
   font-size: 0.9em;
   font-weight: inherit;
-  color: var(--vp-c-brand-1);
+  color: inherit;
 }
 
-/* --- Code blocks --- */
+/* --- Code blocks: warm deep ink + razor hairline, zero heavy shadow --- */
 .vp-doc div[class*='language-'] {
   border-radius: var(--kiki-radius-code);
-  background: var(--kiki-color-shell);
-  color: #fffdf8;
-  margin: 24px 0;
-  box-shadow: var(--vp-shadow-2);
-  border: 1px solid var(--kiki-color-hairline);
+  background-color: var(--kiki-color-shell);
+  color: #F2F0EA;
+  margin: 22px 0;
+  box-shadow: none;
+  border: 1px solid rgba(255, 255, 255, 0.07);
 }
-.dark .vp-doc div[class*='language-'] {
-  background: var(--kiki-color-shell);
-  border-color: var(--kiki-color-hairline-strong);
-}
+
 .vp-doc div[class*='language-'] pre {
-  padding: 20px 24px;
+  padding: 18px 22px;
 }
+
 .vp-doc div[class*='language-'] code {
   font-family: var(--vp-font-family-mono);
   font-size: 13.5px;
-  line-height: 1.7;
-}
-.vp-doc div[class*='language-'] .lang {
-  color: #8a7f6d;
-  font-size: 12px;
-}
-.vp-doc div[class*='language-'] button.copy {
-  border-radius: 8px;
+  line-height: 1.68;
+  font-feature-settings: 'liga' 0, 'calt' 0;
 }
 
-/* --- Blockquote --- */
-.vp-doc blockquote {
-  border-left: 3px solid var(--kiki-color-accent);
-  background: var(--kiki-color-bubble-user);
-  padding: 14px 18px;
-  border-radius: 0 var(--kiki-radius-code) var(--kiki-radius-code) 0;
-  margin: 20px 0;
-  border-top: 1px solid var(--kiki-color-hairline);
-  border-right: 1px solid var(--kiki-color-hairline);
-  border-bottom: 1px solid var(--kiki-color-hairline);
+.vp-doc div[class*='language-'] .lang {
+  color: #8A847A;
+  font-size: 11.5px;
 }
+
+.vp-doc div[class*='language-'] button.copy {
+  border-radius: 6px;
+  border-color: rgba(255, 255, 255, 0.1);
+}
+
+/* --- Blockquote: tonal surface + left bar only --- */
+.vp-doc blockquote {
+  border: none;
+  border-left: 2.5px solid var(--vp-c-brand-1);
+  background-color: var(--vp-c-bg-alt);
+  padding: 14px 18px;
+  border-radius: 0 8px 8px 0;
+  margin: 20px 0;
+}
+
 .vp-doc blockquote > p {
   color: var(--vp-c-text-2);
   margin: 0;
 }
 
-/* --- Custom blocks (tip / warning / danger / info) --- */
+/* --- Custom blocks: borderless tonal fills + 2.5px semantic left bar --- */
 .vp-doc .custom-block {
-  border-radius: var(--kiki-radius-code);
-  border: 1px solid var(--vp-c-divider);
-  padding: 16px 20px;
+  border: none;
+  border-left: 2.5px solid var(--vp-c-text-3);
+  border-radius: 0 8px 8px 0;
+  padding: 14px 18px;
   margin: 20px 0;
 }
+
 .vp-doc .custom-block .custom-block-title {
+  font-size: 13.5px;
   font-weight: 600;
-  letter-spacing: -0.005em;
+  letter-spacing: 0.01em;
 }
 
 .vp-doc .custom-block.tip {
-  background: var(--kiki-color-accent-soft);
-  border-color: rgba(232, 89, 12, 0.25);
+  background-color: var(--vp-custom-block-tip-bg);
+  border-left-color: var(--vp-c-brand-1);
   color: var(--vp-c-text-1);
 }
+
 .vp-doc .custom-block.tip .custom-block-title {
   color: var(--vp-c-brand-1);
 }
 
-.vp-doc .custom-block.warning {
-  background: var(--kiki-color-amber-card);
-  border-color: var(--kiki-color-amber-rule);
+.vp-doc .custom-block.info {
+  background-color: var(--vp-custom-block-info-bg);
+  border-left-color: var(--vp-c-text-3);
   color: var(--vp-c-text-1);
 }
+
+.vp-doc .custom-block.info .custom-block-title {
+  color: var(--vp-c-text-2);
+}
+
+.vp-doc .custom-block.warning {
+  background-color: var(--vp-custom-block-warning-bg);
+  border-left-color: var(--kiki-color-amber-rule);
+  color: var(--vp-c-text-1);
+}
+
 .vp-doc .custom-block.warning .custom-block-title {
   color: var(--kiki-color-amber-ink);
 }
 
 .vp-doc .custom-block.danger {
-  background: #fdeee9;
-  border-color: rgba(201, 42, 42, 0.3);
+  background-color: var(--vp-custom-block-danger-bg);
+  border-left-color: var(--kiki-color-danger);
   color: var(--vp-c-text-1);
 }
-.dark .vp-doc .custom-block.danger {
-  background: #2d1614;
-  border-color: rgba(255, 107, 107, 0.3);
-}
+
 .vp-doc .custom-block.danger .custom-block-title {
   color: var(--kiki-color-danger);
 }
 
-.vp-doc .custom-block.info {
-  background: var(--kiki-color-bubble-user);
-  border-color: var(--kiki-color-hairline-strong);
-  color: var(--vp-c-text-1);
-}
-.vp-doc .custom-block.info .custom-block-title {
-  color: var(--vp-c-text-2);
+/* --- Tables: clean horizontal rules only, zero outer cage --- */
+.vp-doc table {
+  border-collapse: collapse;
+  border-spacing: 0;
+  width: 100%;
+  border: none;
+  background: transparent;
+  margin: 22px 0;
 }
 
-/* --- Tables --- */
-.vp-doc table {
-  border-radius: var(--kiki-radius-code);
-  overflow: hidden;
-  border-collapse: separate;
-  border-spacing: 0;
-  display: table;
-  width: 100%;
-  border: 1px solid var(--vp-c-divider);
-  background: var(--kiki-color-panel);
-}
 .vp-doc tr {
   background: transparent !important;
-  border-top: 1px solid var(--vp-c-divider);
-}
-.vp-doc tr:first-child { border-top: none; }
-.vp-doc th {
-  background: var(--kiki-color-bubble-user);
-  font-weight: 600;
-  color: var(--vp-c-text-1);
+  border-top: none;
+  border-bottom: 1px solid var(--vp-c-divider);
 }
 
-/* --- Outline / TOC --- */
+.vp-doc thead tr {
+  border-bottom: 1px solid var(--vp-c-border);
+}
+
+.vp-doc th,
+.vp-doc td {
+  border: none;
+  padding: 11px 14px;
+}
+
+.vp-doc th {
+  background-color: var(--vp-c-bg-alt);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--vp-c-text-1);
+  text-align: left;
+}
+
+.vp-doc th:first-child {
+  border-radius: 6px 0 0 6px;
+}
+
+.vp-doc th:last-child {
+  border-radius: 0 6px 6px 0;
+}
+
+/* --- Screenshots & images inside docs --- */
+.vp-doc img {
+  border-radius: 10px;
+  border: 1px solid var(--vp-c-divider);
+}
+
+/* --- Right outline / TOC --- */
+.VPDocAsideOutline .outline-marker {
+  background-color: var(--vp-c-brand-2);
+}
+
 .VPDocAsideOutline .outline-link.active,
 .VPDocAsideOutline .outline-link:hover {
   color: var(--vp-c-brand-1);
 }
 
-/* --- Buttons globally (e.g. hero CTAs) --- */
+/* --- Buttons --- */
 .VPButton.brand {
-  background: var(--kiki-brand-gradient) !important;
+  background-color: var(--vp-button-brand-bg) !important;
   border: none !important;
-  box-shadow: var(--vp-shadow-3);
-  color: #fffdf8 !important;
-  transition: transform var(--kiki-transition), box-shadow var(--kiki-transition);
+  color: var(--vp-button-brand-text) !important;
+  transition: background-color var(--kiki-transition), transform var(--kiki-transition);
 }
+
 .VPButton.brand:hover {
-  transform: translateY(-2px);
-  box-shadow: var(--vp-shadow-4);
+  background-color: var(--vp-button-brand-hover-bg) !important;
 }
+
 .VPButton.alt {
-  background: var(--vp-button-alt-bg) !important;
-  border: 1px solid var(--vp-button-alt-border) !important;
-  color: var(--vp-c-text-1) !important;
-  transition: border-color var(--kiki-transition), transform var(--kiki-transition), background var(--kiki-transition);
+  background-color: var(--vp-button-alt-bg) !important;
+  border: none !important;
+  color: var(--vp-button-alt-text) !important;
+  transition: background-color var(--kiki-transition);
 }
+
 .VPButton.alt:hover {
-  border-color: var(--vp-c-brand-1) !important;
-  background: var(--vp-button-alt-hover-bg) !important;
-  transform: translateY(-2px);
+  background-color: var(--vp-button-alt-hover-bg) !important;
 }
 
-/* --- Hero default frontmatter (used as fallback) --- */
-.VPHero .name,
-.VPHero .text {
-  font-family: var(--kiki-font-display);
-  letter-spacing: -0.03em;
+/* --- Prev / Next doc pager & footer --- */
+.VPDocFooter .pager-link {
+  border-color: var(--vp-c-divider);
+  background-color: var(--vp-c-bg-elv);
+  border-radius: 10px;
+  transition: border-color var(--kiki-transition), background-color var(--kiki-transition);
 }
 
-/* --- Footer --- */
+.VPDocFooter .pager-link:hover {
+  border-color: var(--vp-c-border);
+}
+
 .VPFooter {
   border-top: 1px solid var(--vp-c-divider);
   background: transparent;
+}
+
+/* --- Redirect shell ground --- */
+.e4-redirect-shell {
+  min-height: 100vh;
+  background-color: #F6F5F0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .DocSearch-Button,
+  .VPSidebarItem.is-link > .item,
+  .vp-doc a:not(.header-anchor),
+  .VPButton.brand,
+  .VPButton.alt,
+  .VPDocFooter .pager-link {
+    transition: none;
+  }
 }

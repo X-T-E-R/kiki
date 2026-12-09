@@ -3,22 +3,36 @@ import { existsSync, mkdirSync, renameSync, rmSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { usageExportDestinationSchema, usageExportItemSchema, usageExportReceiptSchema, type UsageExportBatch, type UsageExportDestination, type UsageExportItem, type UsageExportQueue, type UsageExportReceipt } from '@kiki/protocol';
-import { contributionSchema, contributionPublicModel, digest, opaqueId, publicBucket, addTokens, addQuality, type Contribution, type SourceContribution } from './projection';
+import { PUBLIC_MODEL_RULES_REVISION, contributionPublicModel, digest, opaqueId, parseStoredContribution, publicBucket, addTokens, addQuality, type Contribution, type SourceContribution } from './projection';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 
+const PROJECTION_PAGE_ROWS = 4;
+const PROJECTION_SLICE_MS = 8;
+const PROJECTION_SLICE_BUCKETS = 256;
+const PROJECTION_SLICE_BYTES = 131_072;
+
 interface Row { [key: string]: string | number | null }
-interface SourceRow { id: Uint8Array; workspace: string; kind: string; data: string }
+interface SourceRow { id_blob: Uint8Array; workspace: string; kind: string; data: string }
 interface PrivateDestination { destination: UsageExportDestination; identityKey: string }
 interface ProjectionPlan {
   buckets: Map<string, ReturnType<typeof publicBucket>>;
   hashes: Map<string, string>;
   origins: Map<string, Set<string>>;
+  originLists: Map<string, readonly string[]>;
   originsJson: Map<string, string>;
   destinationStamp: string;
   sourceGeneration: string | null;
 }
 interface StoredVersionSummary { revision: number; hash: string; origins: string }
 interface ProjectionAccumulator { contribution: Contribution; pricingVersions: Set<string> }
+interface ProjectionContext {
+  destination: UsageExportDestination;
+  identityKey: string;
+  excludedWorkspaces: Set<string>;
+  modelCache: Map<string, string>;
+  bucketKeyCache: Map<number, Map<string, string>>;
+}
+interface ProjectionSliceState { startedAt: number; buckets: number; bytes: number }
 function isSqliteCorruptionError(error: unknown): boolean {
   if (typeof error !== 'object' || error === null) return false;
   const candidate = error as { errcode?: unknown; errstr?: unknown; message?: unknown };
@@ -156,21 +170,25 @@ export class UsageExportStore {
     if (this.meta('bucket-origins-v1') === 'true') return;
     this.transaction(() => {
       this.db.exec(`
+        DROP INDEX IF EXISTS bucket_origins_lookup;
         INSERT OR IGNORE INTO bucket_origins(kind,dest,bucket,revision,origin)
-          SELECT 'version',v.dest,v.bucket,v.revision,j.value FROM versions v, json_each(v.origins) j WHERE typeof(j.value)='text';
+          SELECT 'version',v.dest,v.bucket,v.revision,j.value FROM versions v, json_each(v.origins) j WHERE v.origins!='[]' AND typeof(j.value)='text';
         INSERT OR IGNORE INTO bucket_origins(kind,dest,bucket,revision,origin)
-          SELECT 'outbox',o.dest,o.bucket,o.revision,j.value FROM outbox o, json_each(o.origins) j WHERE typeof(j.value)='text';
+          SELECT 'outbox',o.dest,o.bucket,o.revision,j.value FROM outbox o, json_each(o.origins) j WHERE o.origins!='[]' AND typeof(j.value)='text';
         INSERT OR IGNORE INTO bucket_origins(kind,dest,bucket,revision,origin)
-          SELECT 'ack',a.dest,a.bucket,a.revision,j.value FROM acknowledgements a, json_each(a.origins) j WHERE typeof(j.value)='text';
+          SELECT 'ack',a.dest,a.bucket,a.revision,j.value FROM acknowledgements a, json_each(a.origins) j WHERE a.origins!='[]' AND typeof(j.value)='text';
+        CREATE INDEX IF NOT EXISTS bucket_origins_lookup ON bucket_origins(origin,kind,dest);
       `);
       this.setMeta('bucket-origins-v1', 'true');
     });
   }
-  private syncOrigins(kind: 'version' | 'outbox' | 'ack', dest: string, bucket: string, revision: number, origins: readonly string[]): void {
-    if (kind === 'outbox') {
-      this.stmt('DELETE FROM bucket_origins WHERE kind=? AND dest=? AND bucket=? AND revision=?').run(kind, dest, bucket, revision);
-    } else {
-      this.stmt('DELETE FROM bucket_origins WHERE kind=? AND dest=? AND bucket=?').run(kind, dest, bucket);
+  private syncOrigins(kind: 'version' | 'outbox' | 'ack', dest: string, bucket: string, revision: number, origins: readonly string[], skipDelete = false): void {
+    if (!skipDelete) {
+      if (kind === 'outbox') {
+        this.stmt('DELETE FROM bucket_origins WHERE kind=? AND dest=? AND bucket=? AND revision=?').run(kind, dest, bucket, revision);
+      } else {
+        this.stmt('DELETE FROM bucket_origins WHERE kind=? AND dest=? AND bucket=?').run(kind, dest, bucket);
+      }
     }
     const insert = this.stmt('INSERT OR IGNORE INTO bucket_origins(kind,dest,bucket,revision,origin) VALUES(?,?,?,?,?)');
     for (const origin of origins) insert.run(kind, dest, bucket, revision, origin);
@@ -268,7 +286,7 @@ export class UsageExportStore {
   }
   stage(run: string, source: SourceContribution): void {
     this.assertWriter();
-    this.stmt('INSERT INTO staging VALUES(?,?,?,?,?,?) ON CONFLICT(run,id) DO UPDATE SET workspace=excluded.workspace,kind=excluded.kind,data=excluded.data,invalid=excluded.invalid').run(run, source.key, source.workspaceId, source.kind, JSON.stringify(source.buckets.map((bucket) => contributionSchema.parse(bucket))), source.invalidRecords);
+    this.stmt('INSERT INTO staging VALUES(?,?,?,?,?,?) ON CONFLICT(run,id) DO UPDATE SET workspace=excluded.workspace,kind=excluded.kind,data=excluded.data,invalid=excluded.invalid').run(run, source.key, source.workspaceId, source.kind, JSON.stringify(source.buckets.map((bucket) => parseStoredContribution(bucket))), source.invalidRecords);
   }
   discardStage(run: string): void { this.assertWriter(); this.stmt('DELETE FROM staging WHERE run=?').run(run); }
   retireSession(workspaceId: string, sessionId: string): void {
@@ -335,13 +353,34 @@ export class UsageExportStore {
       this.setMeta('source-generation', randomUUID());
     });
   }
+  private hasStagedSourceChanges(run: string, operationsComplete: boolean): boolean {
+    const upserted = this.stmt(`SELECT 1 FROM staging st LEFT JOIN sources s ON s.id=st.id
+      WHERE st.run=? AND (s.id IS NULL OR s.workspace IS NOT st.workspace OR s.kind IS NOT st.kind OR s.data IS NOT st.data OR s.invalid IS NOT st.invalid)
+      LIMIT 1`).get(run);
+    if (upserted !== undefined) return true;
+    if (!operationsComplete) return false;
+    const deleted = this.stmt("SELECT 1 FROM sources s WHERE s.kind='operation' AND NOT EXISTS (SELECT 1 FROM staging st WHERE st.run=? AND st.id=s.id) LIMIT 1").get(run);
+    return deleted !== undefined;
+  }
+  private destinationNeedsPublish(destination: UsageExportDestination, sourceGeneration: string | null): boolean {
+    if (!destination.enabled || this.meta(`withdrawn:${destination.id}`) === 'true') return false;
+    if (destination.state === 'queue-full') return true;
+    return this.meta(`published-plan:${destination.id}`) !== `${sourceGeneration ?? ''}:${this.projectionStamp(destination)}`;
+  }
   async publishStageAsync(run: string, complete = true, incompleteReason: string | null = null, operationsComplete = false): Promise<void> {
     return this.withProjection(async () => {
-      if (!operationsComplete) this.db.prepare("DELETE FROM staging WHERE run=? AND kind='operation'").run(run);
+      if (!operationsComplete) this.stmt("DELETE FROM staging WHERE run=? AND kind='operation'").run(run);
+      const sourcesChanged = this.hasStagedSourceChanges(run, operationsComplete);
+      const currentGeneration = this.meta('source-generation');
       const plans = new Map<string, ProjectionPlan>();
-      for (const destination of this.list()) if (destination.enabled) plans.set(destination.id, await this.projectionPlan(destination.id, run, undefined, operationsComplete));
+      for (const destination of this.list()) {
+        if (!destination.enabled || this.meta(`withdrawn:${destination.id}`) === 'true') continue;
+        if (sourcesChanged || this.destinationNeedsPublish(destination, currentGeneration)) {
+          plans.set(destination.id, await this.projectionPlan(destination.id, run, undefined, operationsComplete));
+        }
+      }
       this.publishStage(run, complete, incompleteReason, plans, false, operationsComplete);
-      const remove = this.db.prepare('DELETE FROM staging WHERE rowid IN (SELECT rowid FROM staging WHERE run=? LIMIT 16)');
+      const remove = this.stmt('DELETE FROM staging WHERE rowid IN (SELECT rowid FROM staging WHERE run=? LIMIT 16)');
       for (;;) {
         this.assertWriter();
         if (remove.run(run).changes === 0) break;
@@ -351,21 +390,27 @@ export class UsageExportStore {
   }
   publishStage(run: string, complete = true, incompleteReason: string | null = null, plans?: Map<string, ProjectionPlan>, cleanup = true, operationsComplete = false): void {
     this.transaction(() => {
+      const deletedOps = operationsComplete ? Number(this.stmt("DELETE FROM sources WHERE kind='operation' AND id NOT IN (SELECT id FROM staging WHERE run=?)").run(run).changes) : 0;
+      const missing = (this.stmt("SELECT COUNT(*) AS n FROM sources WHERE kind!='operation' AND id NOT IN (SELECT id FROM staging WHERE run=?)").get(run) as Row)['n'];
+      const upsertedSources = Number(this.stmt('INSERT INTO sources SELECT id,workspace,kind,data,invalid FROM staging WHERE run=? ON CONFLICT(id) DO UPDATE SET workspace=excluded.workspace,kind=excluded.kind,data=excluded.data,invalid=excluded.invalid WHERE sources.workspace IS NOT excluded.workspace OR sources.kind IS NOT excluded.kind OR sources.data IS NOT excluded.data OR sources.invalid IS NOT excluded.invalid').run(run).changes);
+      const sourcesChanged = deletedOps > 0 || upsertedSources > 0;
+      const currentGeneration = this.meta('source-generation');
+      const nextGeneration = sourcesChanged ? randomUUID() : currentGeneration;
+      const toPublish = this.list().filter((destination) =>
+        destination.enabled
+        && this.meta(`withdrawn:${destination.id}`) !== 'true'
+        && (sourcesChanged || this.destinationNeedsPublish(destination, currentGeneration)),
+      );
       if (plans !== undefined) {
-        const enabled = this.list().filter((destination) => destination.enabled);
-        if (enabled.length !== plans.size || enabled.some((destination) => !plans.has(destination.id))) throw new Error('export-projection-changed');
-        for (const [id, plan] of plans) this.assertProjection(id, plan);
+        if (toPublish.some((destination) => !plans.has(destination.id))) throw new Error('export-projection-changed');
+        for (const destination of toPublish) this.assertProjection(destination.id, plans.get(destination.id)!);
       }
-      if (operationsComplete) this.db.prepare("DELETE FROM sources WHERE kind='operation' AND id NOT IN (SELECT id FROM staging WHERE run=?)").run(run);
-      const missing = (this.db.prepare("SELECT COUNT(*) AS n FROM sources WHERE kind!='operation' AND id NOT IN (SELECT id FROM staging WHERE run=?)").get(run) as Row)['n'];
-      this.db.prepare('INSERT INTO sources SELECT id,workspace,kind,data,invalid FROM staging WHERE run=? ON CONFLICT(id) DO UPDATE SET workspace=excluded.workspace,kind=excluded.kind,data=excluded.data,invalid=excluded.invalid WHERE sources.workspace IS NOT excluded.workspace OR sources.kind IS NOT excluded.kind OR sources.data IS NOT excluded.data OR sources.invalid IS NOT excluded.invalid').run(run);
-      const nextGeneration = randomUUID();
       if (complete) this.setMeta('scan-complete', 'true');
       this.setMeta('scan-error', incompleteReason ?? (Number(missing) > 0 ? 'source-missing-retained-gap' : ''));
-      for (const destination of this.list()) if (destination.enabled) this.publishDestination(destination.id, plans?.get(destination.id), nextGeneration);
+      for (const destination of toPublish) this.publishDestination(destination.id, plans?.get(destination.id), nextGeneration ?? '');
       if (this.totalBytes() > this.capacity()) throw new Error('export-queue-full');
-      this.setMeta('source-generation', nextGeneration);
-      if (cleanup) this.db.prepare('DELETE FROM staging WHERE run=?').run(run);
+      if (sourcesChanged && nextGeneration !== null) this.setMeta('source-generation', nextGeneration);
+      if (cleanup) this.stmt('DELETE FROM staging WHERE run=?').run(run);
     });
   }
   refreshDestination(id: string): void { this.transaction(() => { this.publishDestination(id); if (this.totalBytes() > this.capacity()) throw new Error('export-queue-full'); }); }
@@ -379,69 +424,172 @@ export class UsageExportStore {
       this.transaction(() => { this.assertProjection(id, plan); this.publishDestination(id, plan); if (this.totalBytes() > this.capacity()) throw new Error('export-queue-full'); });
     });
   }
-  private projectionStamp(destination: UsageExportDestination): string { return digest({ scope: destination.scope, stream: destination.stream_id, target: destination.target, account: destination.account_fingerprint, enabled: destination.enabled, consent: destination.consent_fingerprint }); }
-  private accumulateProjection(row: SourceRow, destination: UsageExportDestination, identityKey: string, groups: Map<string, ProjectionAccumulator>, origins: Map<string, Set<string>>): void {
-    if (destination.scope.excluded_workspace_ids.includes(String(row['workspace'])) || (row['kind'] === 'ephemeral' && !destination.scope.include_ephemeral)) return;
-    const buckets: unknown = JSON.parse(String(row['data'])); if (!Array.isArray(buckets)) throw new Error('invalid-stored-contribution');
-    for (const value of buckets) {
-      const bucket = contributionSchema.parse(value);
-      if (bucket.start < destination.scope.start_at || (destination.scope.end_at !== null && bucket.start >= destination.scope.end_at)) continue;
-      const model = contributionPublicModel(bucket, identityKey).model;
-      const key = opaqueId(identityKey, JSON.stringify(['kiki-public-model-v1', bucket.start, model]));
-      const group = groups.get(key);
-      if (group === undefined) groups.set(key, { contribution: { ...bucket, tokens: { ...bucket.tokens }, quality: { ...bucket.quality } }, pricingVersions: new Set([bucket.pricing_version]) });
-      else {
-        addTokens(group.contribution.tokens, bucket.tokens); addQuality(group.contribution.quality, bucket.quality); group.pricingVersions.add(bucket.pricing_version);
-        group.contribution.cost = group.contribution.cost === null || bucket.cost === null ? null : group.contribution.cost + bucket.cost;
+  private projectionStamp(destination: UsageExportDestination): string { return digest({ scope: destination.scope, stream: destination.stream_id, target: destination.target, account: destination.account_fingerprint, enabled: destination.enabled, consent: destination.consent_fingerprint, publicModelRules: PUBLIC_MODEL_RULES_REVISION }); }
+  private createProjectionContext(destination: UsageExportDestination, identityKey: string): ProjectionContext {
+    return {
+      destination,
+      identityKey,
+      excludedWorkspaces: new Set(destination.scope.excluded_workspace_ids),
+      modelCache: new Map(),
+      bucketKeyCache: new Map(),
+    };
+  }
+  private cachedPublicModel(bucket: Contribution, context: ProjectionContext): string {
+    const explicit = bucket.billing_model ?? undefined;
+    if (explicit !== undefined) return explicit;
+    const raw = bucket.upstream_model_id ?? bucket.model_alias;
+    let model = context.modelCache.get(raw);
+    if (model === undefined) {
+      model = contributionPublicModel(bucket, context.identityKey).model;
+      context.modelCache.set(raw, model);
+    }
+    return model;
+  }
+  private cachedBucketKey(start: number, model: string, context: ProjectionContext): string {
+    let byModel = context.bucketKeyCache.get(start);
+    if (byModel === undefined) {
+      byModel = new Map();
+      context.bucketKeyCache.set(start, byModel);
+    }
+    let key = byModel.get(model);
+    if (key === undefined) {
+      key = opaqueId(context.identityKey, JSON.stringify(['kiki-public-model-v1', start, model]));
+      byModel.set(model, key);
+    }
+    return key;
+  }
+  private accumulateBucket(
+    value: unknown,
+    rowId: string,
+    context: ProjectionContext,
+    groups: Map<string, ProjectionAccumulator>,
+    origins: Map<string, Set<string>>,
+  ): void {
+    const bucket = parseStoredContribution(value);
+    const scope = context.destination.scope;
+    if (bucket.start < scope.start_at || (scope.end_at !== null && bucket.start >= scope.end_at)) return;
+    const model = this.cachedPublicModel(bucket, context);
+    const key = this.cachedBucketKey(bucket.start, model, context);
+    const group = groups.get(key);
+    if (group === undefined) {
+      groups.set(key, { contribution: { ...bucket, tokens: { ...bucket.tokens }, quality: { ...bucket.quality } }, pricingVersions: new Set([bucket.pricing_version]) });
+    } else {
+      addTokens(group.contribution.tokens, bucket.tokens);
+      addQuality(group.contribution.quality, bucket.quality);
+      group.pricingVersions.add(bucket.pricing_version);
+      group.contribution.cost = group.contribution.cost === null || bucket.cost === null ? null : group.contribution.cost + bucket.cost;
+    }
+    let related = origins.get(key);
+    if (related === undefined) {
+      related = new Set<string>();
+      origins.set(key, related);
+    }
+    related.add(rowId);
+  }
+  private accumulateProjection(
+    row: SourceRow,
+    context: ProjectionContext,
+    groups: Map<string, ProjectionAccumulator>,
+    origins: Map<string, Set<string>>,
+  ): void {
+    if (context.excludedWorkspaces.has(String(row.workspace)) || (row.kind === 'ephemeral' && !context.destination.scope.include_ephemeral)) return;
+    const buckets: unknown = JSON.parse(String(row.data));
+    if (!Array.isArray(buckets)) throw new Error('invalid-stored-contribution');
+    const rowId = Buffer.from(row.id_blob).toString('utf8');
+    for (const value of buckets) this.accumulateBucket(value, rowId, context, groups, origins);
+  }
+  private async yieldProjectionSlice(slice: ProjectionSliceState): Promise<void> {
+    await yieldToEventLoop();
+    if (this.closed) throw new Error('export-writer-unavailable');
+    slice.startedAt = performance.now();
+    slice.buckets = 0;
+    slice.bytes = 0;
+  }
+  private async accumulateProjectionAsync(
+    row: SourceRow,
+    context: ProjectionContext,
+    groups: Map<string, ProjectionAccumulator>,
+    origins: Map<string, Set<string>>,
+    slice: ProjectionSliceState,
+  ): Promise<void> {
+    if (context.excludedWorkspaces.has(String(row.workspace)) || (row.kind === 'ephemeral' && !context.destination.scope.include_ephemeral)) return;
+    const raw = String(row.data);
+    const buckets: unknown = JSON.parse(raw);
+    if (!Array.isArray(buckets)) throw new Error('invalid-stored-contribution');
+    slice.bytes += raw.length;
+    if (slice.bytes >= PROJECTION_SLICE_BYTES || performance.now() - slice.startedAt >= PROJECTION_SLICE_MS) {
+      await this.yieldProjectionSlice(slice);
+    }
+    const rowId = Buffer.from(row.id_blob).toString('utf8');
+    for (let i = 0; i < buckets.length; i++) {
+      this.accumulateBucket(buckets[i], rowId, context, groups, origins);
+      slice.buckets++;
+      if (slice.buckets >= PROJECTION_SLICE_BUCKETS || ((i & 63) === 63 && performance.now() - slice.startedAt >= PROJECTION_SLICE_MS)) {
+        await this.yieldProjectionSlice(slice);
       }
-      const related = origins.get(key) ?? new Set<string>(); related.add(Buffer.from(row.id).toString('utf8')); origins.set(key, related);
     }
   }
   private async finishProjectionAsync(
     groups: Map<string, ProjectionAccumulator>,
     origins: Map<string, Set<string>>,
     identityKey: string,
-  ): Promise<{ buckets: ProjectionPlan['buckets']; hashes: Map<string, string>; originsJson: Map<string, string> }> {
+    slice: ProjectionSliceState,
+  ): Promise<{ buckets: ProjectionPlan['buckets']; hashes: Map<string, string>; originLists: Map<string, readonly string[]>; originsJson: Map<string, string> }> {
     const buckets: ProjectionPlan['buckets'] = new Map();
     const hashes = new Map<string, string>();
+    const originLists = new Map<string, readonly string[]>();
     const originsJson = new Map<string, string>();
     let processed = 0;
     for (const [key, group] of groups) {
       const bucket = publicBucket([group.contribution], identityKey);
       bucket.cost.pricing_version = digest([...group.pricingVersions].toSorted());
+      const sortedOrigins = [...(origins.get(key) ?? [])].toSorted();
       buckets.set(key, bucket);
       hashes.set(key, digest({ operation: 'replace', bucket }));
-      originsJson.set(key, JSON.stringify([...(origins.get(key) ?? [])].toSorted()));
+      originLists.set(key, sortedOrigins);
+      originsJson.set(key, JSON.stringify(sortedOrigins));
       processed += 1;
-      if (processed % 64 === 0) await yieldToEventLoop();
+      if (processed % 64 === 0 || performance.now() - slice.startedAt >= PROJECTION_SLICE_MS) {
+        await this.yieldProjectionSlice(slice);
+      }
     }
-    return { buckets, hashes, originsJson };
+    return { buckets, hashes, originLists, originsJson };
   }
   private finishProjection(groups: Map<string, ProjectionAccumulator>, identityKey: string): ProjectionPlan['buckets'] {
     return new Map([...groups].map(([key, group]) => { const bucket = publicBucket([group.contribution], identityKey); bucket.cost.pricing_version = digest([...group.pricingVersions].toSorted()); return [key, bucket]; }));
   }
   private projected(id: string): Map<string, ReturnType<typeof publicBucket>> {
-    const { destination, identityKey } = this.privateDestination(id); const groups = new Map<string, ProjectionAccumulator>(); this.projectedOrigins.clear();
-    for (const row of this.db.prepare('SELECT CAST(id AS BLOB) AS id,workspace,kind,data FROM sources').iterate() as Iterable<SourceRow>) this.accumulateProjection(row, destination, identityKey, groups, this.projectedOrigins);
+    const { destination, identityKey } = this.privateDestination(id); const groups = new Map<string, ProjectionAccumulator>(); const context = this.createProjectionContext(destination, identityKey); this.projectedOrigins.clear();
+    for (const row of this.stmt('SELECT CAST(id AS BLOB) AS id_blob,workspace,kind,data FROM sources').iterate() as Iterable<SourceRow>) this.accumulateProjection(row, context, groups, this.projectedOrigins);
     return this.finishProjection(groups, identityKey);
   }
   private async projectionPlan(id: string, run?: string, override?: UsageExportDestination, operationsComplete = false): Promise<ProjectionPlan> {
     const saved = this.privateDestination(id); const destination = override ?? saved.destination; const identityKey = saved.identityKey; const sourceGeneration = this.meta('source-generation');
-    const groups = new Map<string, ProjectionAccumulator>(); const origins = new Map<string, Set<string>>(); let cursor = '';
+    const groups = new Map<string, ProjectionAccumulator>(); const origins = new Map<string, Set<string>>(); const context = this.createProjectionContext(destination, identityKey);
+    const slice: ProjectionSliceState = { startedAt: performance.now(), buckets: 0, bytes: 0 };
+    let cursor = '';
+    const pageStmt = run === undefined
+      ? this.stmt(`SELECT CAST(id AS BLOB) AS id_blob,workspace,kind,data FROM sources WHERE id>? ORDER BY id LIMIT ${PROJECTION_PAGE_ROWS}`)
+      : this.stmt(`SELECT id AS sort_id, CAST(id AS BLOB) AS id_blob,workspace,kind,data FROM staging WHERE run=? AND id>?
+          UNION ALL SELECT id AS sort_id, CAST(id AS BLOB) AS id_blob,workspace,kind,data FROM sources
+            WHERE id>? AND (?=0 OR kind!='operation') AND id NOT IN (SELECT id FROM staging WHERE run=?)
+          ORDER BY sort_id LIMIT ${PROJECTION_PAGE_ROWS}`);
     for (;;) {
       const rows = (run === undefined
-        ? this.db.prepare('SELECT CAST(id AS BLOB) AS id,workspace,kind,data FROM sources WHERE id>? ORDER BY id LIMIT 16').all(cursor)
-        : this.db.prepare(`SELECT CAST(id AS BLOB) AS id,workspace,kind,data FROM staging WHERE run=? AND id>?
-            UNION ALL SELECT CAST(id AS BLOB) AS id,workspace,kind,data FROM sources
-              WHERE id>? AND (?=0 OR kind!='operation') AND id NOT IN (SELECT id FROM staging WHERE run=?)
-            ORDER BY id LIMIT 16`).all(run, cursor, cursor, Number(operationsComplete), run)) as unknown as SourceRow[];
+        ? pageStmt.all(cursor)
+        : pageStmt.all(run, cursor, cursor, Number(operationsComplete), run)) as unknown as SourceRow[];
       if (rows.length === 0) break;
-      for (const row of rows) this.accumulateProjection(row, destination, identityKey, groups, origins);
-      cursor = Buffer.from(rows.at(-1)!.id).toString('utf8'); await yieldToEventLoop();
+      for (const row of rows) {
+        await this.accumulateProjectionAsync(row, context, groups, origins, slice);
+        if (sourceGeneration !== this.meta('source-generation')) throw new Error('export-projection-changed');
+      }
+      cursor = Buffer.from(rows.at(-1)!.id_blob).toString('utf8');
+      await this.yieldProjectionSlice(slice);
+      if (sourceGeneration !== this.meta('source-generation')) throw new Error('export-projection-changed');
     }
-    const finished = await this.finishProjectionAsync(groups, origins, identityKey);
+    const finished = await this.finishProjectionAsync(groups, origins, identityKey, slice);
     if (sourceGeneration !== this.meta('source-generation') || this.projectionStamp(saved.destination) !== this.projectionStamp(this.get(id))) throw new Error('export-projection-changed');
-    return { buckets: finished.buckets, hashes: finished.hashes, origins, originsJson: finished.originsJson, sourceGeneration, destinationStamp: this.projectionStamp(saved.destination) };
+    return { buckets: finished.buckets, hashes: finished.hashes, origins, originLists: finished.originLists, originsJson: finished.originsJson, sourceGeneration, destinationStamp: this.projectionStamp(saved.destination) };
   }
   private assertProjection(id: string, plan: ProjectionPlan): void { if (plan.sourceGeneration !== this.meta('source-generation') || plan.destinationStamp !== this.projectionStamp(this.get(id))) throw new Error('export-projection-changed'); }
   async previewAsync(id: string, limit = 20): Promise<{ items: UsageExportItem[]; total: number }> {
@@ -464,7 +612,7 @@ export class UsageExportStore {
   private publishDestination(id: string, plan?: ProjectionPlan, sourceGenerationOverride?: string): void {
     if (this.meta(`withdrawn:${id}`) === 'true') return;
     const destination = this.get(id); const projected = plan?.buckets ?? this.projected(id);
-    if (plan !== undefined) { this.projectedOrigins.clear(); for (const [key, origins] of plan.origins) this.projectedOrigins.set(key, origins); }
+    if (plan !== undefined) this.projectedOrigins.clear();
     const existing = new Map<string, StoredVersionSummary>();
     for (const row of this.stmt('SELECT bucket,revision,hash,origins FROM versions WHERE dest=?').iterate(id) as Iterable<Row>) {
       existing.set(String(row['bucket']), {
@@ -473,15 +621,17 @@ export class UsageExportStore {
         origins: String(row['origins'] ?? '[]'),
       });
     }
+    const emptyDestination = existing.size === 0 && this.stmt('SELECT 1 FROM outbox WHERE dest=? LIMIT 1').get(id) === undefined && this.stmt('SELECT 1 FROM bucket_origins WHERE dest=? LIMIT 1').get(id) === undefined;
+    const createdAt = Date.now();
     for (const [bucketId, previous] of existing) {
-      if (!projected.has(bucketId)) this.version(id, bucketId, 'delete', null, destination.stream_id, previous);
+      if (!projected.has(bucketId)) this.version(id, bucketId, 'delete', null, destination.stream_id, previous, undefined, undefined, undefined, false, createdAt);
     }
     for (const [key, bucket] of projected) {
       const previous = existing.get(key);
       const precomputedHash = plan?.hashes.get(key);
       const precomputedOrigins = plan?.originsJson.get(key);
       if (previous !== undefined && precomputedHash !== undefined && previous.hash === precomputedHash && previous.origins === precomputedOrigins) continue;
-      this.version(id, key, 'replace', bucket, destination.stream_id, previous, precomputedHash, precomputedOrigins);
+      this.version(id, key, 'replace', bucket, destination.stream_id, previous, precomputedHash, precomputedOrigins, plan?.originLists.get(key), emptyDestination, createdAt);
     }
     const publishedDestination = destination.state === 'queue-full' ? this.update(id, { state: 'ready', error_category: null }) : destination;
     const publishedGeneration = sourceGenerationOverride ?? this.meta('source-generation') ?? '';
@@ -496,11 +646,14 @@ export class UsageExportStore {
     preloaded?: StoredVersionSummary,
     precomputedHash?: string,
     precomputedOrigins?: string,
+    precomputedOriginList?: readonly string[],
+    emptyDestination = false,
+    createdAt?: number,
   ): void {
-    const previous = preloaded ?? ((): StoredVersionSummary | undefined => {
+    const previous = preloaded ?? (emptyDestination ? undefined : ((): StoredVersionSummary | undefined => {
       const row = this.stmt('SELECT revision,hash,origins FROM versions WHERE dest=? AND bucket=?').get(id, bucketId) as Row | undefined;
       return row === undefined ? undefined : { revision: Number(row['revision']), hash: String(row['hash']), origins: String(row['origins'] ?? '[]') };
-    })();
+    })());
     const origins = precomputedOrigins ?? (this.projectedOrigins.has(bucketId)
       ? JSON.stringify([...this.projectedOrigins.get(bucketId) ?? []].toSorted())
       : previous?.origins ?? '[]');
@@ -508,19 +661,21 @@ export class UsageExportStore {
     if (previous?.hash === payloadHash) {
       if (previous.origins !== origins) {
         this.stmt('UPDATE versions SET origins=? WHERE dest=? AND bucket=?').run(origins, id, bucketId);
-        this.syncOrigins('version', id, bucketId, previous.revision, JSON.parse(origins) as string[]);
+        this.syncOrigins('version', id, bucketId, previous.revision, precomputedOriginList ?? (JSON.parse(origins) as string[]));
       }
       return;
     }
-    const originList = JSON.parse(origins) as string[];
+    const originList = precomputedOriginList ?? (JSON.parse(origins) as string[]);
     const item = usageExportItemSchema.parse({ schema_version: 'kiki.usage.bucket.v1', stream_id: streamId ?? this.get(id).stream_id, bucket_id: bucketId, revision: (previous?.revision ?? 0) + 1, payload_hash: payloadHash, operation, bucket });
     const json = JSON.stringify(item);
     this.stmt('INSERT INTO versions(dest,bucket,revision,hash,item,origins) VALUES(?,?,?,?,?,?) ON CONFLICT(dest,bucket) DO UPDATE SET revision=excluded.revision,hash=excluded.hash,item=excluded.item,origins=excluded.origins').run(id, bucketId, item.revision, payloadHash, json, origins);
-    this.syncOrigins('version', id, bucketId, item.revision, originList);
-    this.stmt("DELETE FROM bucket_origins WHERE kind='outbox' AND dest=? AND bucket=? AND revision IN (SELECT revision FROM outbox WHERE dest=? AND bucket=? AND state='pending')").run(id, bucketId, id, bucketId);
-    this.stmt("DELETE FROM outbox WHERE dest=? AND bucket=? AND state='pending'").run(id, bucketId);
-    this.stmt("INSERT INTO outbox(dest,bucket,revision,item,bytes,state,batch,created,origins) VALUES(?,?,?,?,?,'pending',NULL,?,?)").run(id, bucketId, item.revision, json, Buffer.byteLength(json), Date.now(), origins);
-    this.syncOrigins('outbox', id, bucketId, item.revision, originList);
+    this.syncOrigins('version', id, bucketId, item.revision, originList, emptyDestination);
+    if (!emptyDestination) {
+      this.stmt("DELETE FROM bucket_origins WHERE kind='outbox' AND dest=? AND bucket=? AND revision IN (SELECT revision FROM outbox WHERE dest=? AND bucket=? AND +state='pending')").run(id, bucketId, id, bucketId);
+      this.stmt("DELETE FROM outbox WHERE dest=? AND bucket=? AND +state='pending'").run(id, bucketId);
+    }
+    this.stmt("INSERT INTO outbox(dest,bucket,revision,item,bytes,state,batch,created,origins) VALUES(?,?,?,?,?,'pending',NULL,?,?)").run(id, bucketId, item.revision, json, Buffer.byteLength(json), createdAt ?? Date.now(), origins);
+    this.syncOrigins('outbox', id, bucketId, item.revision, originList, emptyDestination);
   }
   take(id: string, maxItems: number, maxBytes: number): UsageExportBatch | undefined {
     return this.transaction(() => {
@@ -566,15 +721,26 @@ export class UsageExportStore {
       return { acknowledged, rejected, remaining };
     });
   }
-  releaseBatch(id: string, batch: string, quarantine = false): void {
+  releaseBatch(id: string, batch: string, quarantine = false, remoteUncertain = false): void {
     this.transaction(() => {
-      this.stmt("UPDATE outbox SET state=?,batch=NULL WHERE dest=? AND batch=? AND state='inflight'").run(quarantine ? 'quarantined' : 'pending', id, batch);
+      const nextBatch = quarantine && remoteUncertain ? 'remote-uncertain' : null;
+      this.stmt("UPDATE outbox SET state=?,batch=? WHERE dest=? AND batch=? AND state='inflight'").run(quarantine ? 'quarantined' : 'pending', nextBatch, id, batch);
       this.stmt('DELETE FROM batches WHERE dest=? AND batch=?').run(id, batch);
       if (!quarantine) {
-        this.stmt("DELETE FROM bucket_origins WHERE kind='outbox' AND dest=? AND (bucket,revision) IN (SELECT bucket,revision FROM outbox WHERE dest=? AND state='pending' AND revision < (SELECT MAX(newer.revision) FROM outbox newer WHERE newer.dest=outbox.dest AND newer.bucket=outbox.bucket AND newer.state='pending'))").run(id, id);
-        this.stmt("DELETE FROM outbox WHERE dest=? AND state='pending' AND revision < (SELECT MAX(newer.revision) FROM outbox newer WHERE newer.dest=outbox.dest AND newer.bucket=outbox.bucket AND newer.state='pending')").run(id);
+        this.stmt("DELETE FROM bucket_origins WHERE kind='outbox' AND dest=? AND (bucket,revision) IN (SELECT bucket,revision FROM outbox WHERE dest=? AND state='pending' AND revision < (SELECT MAX(newer.revision) FROM outbox newer WHERE newer.dest=outbox.dest AND newer.bucket=outbox.bucket AND +newer.state='pending'))").run(id, id);
+        this.stmt("DELETE FROM outbox WHERE dest=? AND state='pending' AND revision < (SELECT MAX(newer.revision) FROM outbox newer WHERE newer.dest=outbox.dest AND newer.bucket=outbox.bucket AND +newer.state='pending')").run(id);
       }
     });
+  }
+  hasSupersededReplace(id: string, batch: UsageExportBatch): boolean {
+    const versionStmt = this.stmt('SELECT item FROM versions WHERE dest=? AND bucket=?');
+    for (const item of batch.items) {
+      if (item.operation !== 'replace') continue;
+      const row = versionStmt.get(id, item.bucket_id) as Row | undefined;
+      if (row === undefined) continue;
+      if (usageExportItemSchema.parse(JSON.parse(String(row['item']))).operation === 'delete') return true;
+    }
+    return false;
   }
   withdraw(id: string): void {
     this.transaction(() => {
@@ -587,9 +753,9 @@ export class UsageExportStore {
   }
   retryQuarantined(id: string): void {
     this.transaction(() => {
-      this.stmt("UPDATE outbox SET state='pending',batch=NULL WHERE dest=? AND state='quarantined'").run(id);
-      this.stmt("DELETE FROM bucket_origins WHERE kind='outbox' AND dest=? AND (bucket,revision) IN (SELECT bucket,revision FROM outbox WHERE dest=? AND state='pending' AND revision < (SELECT MAX(newer.revision) FROM outbox newer WHERE newer.dest=outbox.dest AND newer.bucket=outbox.bucket AND newer.state='pending'))").run(id, id);
-      this.stmt("DELETE FROM outbox WHERE dest=? AND state='pending' AND revision < (SELECT MAX(newer.revision) FROM outbox newer WHERE newer.dest=outbox.dest AND newer.bucket=outbox.bucket AND newer.state='pending')").run(id);
+      this.stmt("UPDATE outbox SET state='pending',batch=NULL WHERE dest=? AND state='quarantined' AND (batch IS NULL OR batch!='remote-uncertain')").run(id);
+      this.stmt("DELETE FROM bucket_origins WHERE kind='outbox' AND dest=? AND (bucket,revision) IN (SELECT bucket,revision FROM outbox WHERE dest=? AND state='pending' AND revision < (SELECT MAX(newer.revision) FROM outbox newer WHERE newer.dest=outbox.dest AND newer.bucket=outbox.bucket AND +newer.state='pending'))").run(id, id);
+      this.stmt("DELETE FROM outbox WHERE dest=? AND state='pending' AND revision < (SELECT MAX(newer.revision) FROM outbox newer WHERE newer.dest=outbox.dest AND newer.bucket=outbox.bucket AND +newer.state='pending')").run(id);
     });
   }
   clearQueue(id: string): void {
@@ -616,9 +782,9 @@ export class UsageExportStore {
   }
   exportQueue(id: string): UsageExportItem[] { return (this.stmt('SELECT item FROM outbox WHERE dest=? ORDER BY created,bucket,revision').all(id) as Row[]).map((row) => usageExportItemSchema.parse(JSON.parse(String(row['item'])))); }
   ack(id: string, bucket: string): { revision: number; hash: string } | undefined { const row = this.stmt('SELECT revision,hash FROM acknowledgements WHERE dest=? AND bucket=?').get(id, bucket) as Row | undefined; return row === undefined ? undefined : { revision: Number(row['revision']), hash: String(row['hash']) }; }
-  acknowledgedRelated(id: string, batch: UsageExportBatch): { acknowledged: UsageExportItem; current: UsageExportItem | null; sameBucket: boolean; mappingVersion: string | null }[] {
+  acknowledgedRelated(id: string, batch: UsageExportBatch): { acknowledged: UsageExportItem; current: UsageExportItem | null; sameBucket: boolean; mappingVersion: string | null; uncertain: boolean }[] {
     if (batch.items.length === 0) return [];
-    const result: { acknowledged: UsageExportItem; current: UsageExportItem | null; sameBucket: boolean; mappingVersion: string | null }[] = [];
+    const result: { acknowledged: UsageExportItem; current: UsageExportItem | null; sameBucket: boolean; mappingVersion: string | null; uncertain: boolean }[] = [];
     const versionStmt = this.stmt('SELECT item FROM versions WHERE dest=? AND bucket=?');
     const outboxOriginStmt = this.stmt('SELECT origins FROM outbox WHERE dest=? AND bucket=? AND revision=?');
     const batchByBucket = new Map<string, UsageExportItem[]>();
@@ -644,10 +810,28 @@ export class UsageExportStore {
       const slice = originList.slice(offset, offset + 200);
       const placeholders = slice.map(() => '?').join(',');
       const rows = this.db
-        .prepare(`SELECT DISTINCT bucket FROM bucket_origins WHERE kind='ack' AND dest=? AND origin IN (${placeholders})`)
+        .prepare(`SELECT DISTINCT bucket FROM bucket_origins WHERE kind IN ('ack','outbox') AND dest=? AND origin IN (${placeholders})`)
         .all(id, ...slice) as Row[];
       for (const row of rows) candidateBuckets.add(String(row['bucket']));
     }
+    const pushCandidate = (row: Row, uncertain: boolean): void => {
+      const acknowledged = usageExportItemSchema.parse(JSON.parse(String(row['item'])));
+      const currentRow = versionStmt.get(id, String(row['bucket'])) as Row | undefined;
+      const current = currentRow === undefined ? null : usageExportItemSchema.parse(JSON.parse(String(currentRow['item'])));
+      const mappingVersion = row['mapping_version'] === null || row['mapping_version'] === undefined ? null : String(row['mapping_version']);
+      const sameBucketItems = batchByBucket.get(acknowledged.bucket_id);
+      if (sameBucketItems !== undefined && sameBucketItems.some((item) => item.stream_id === acknowledged.stream_id)) {
+        result.push({ acknowledged, current, sameBucket: true, mappingVersion, uncertain });
+        return;
+      }
+      if (acknowledged.operation !== 'replace' || acknowledged.bucket === null || current?.payload_hash === acknowledged.payload_hash) return;
+      const startMatches = replaceByStartAt.get(acknowledged.bucket.start_at);
+      if (startMatches === undefined) return;
+      const oldOrigins = JSON.parse(String(row['origins'])) as string[];
+      if (startMatches.some(({ origins }) => oldOrigins.some((source) => origins.has(source)))) {
+        result.push({ acknowledged, current, sameBucket: false, mappingVersion, uncertain });
+      }
+    };
     const candidateList = [...candidateBuckets];
     for (let offset = 0; offset < candidateList.length; offset += 200) {
       const slice = candidateList.slice(offset, offset + 200);
@@ -655,24 +839,11 @@ export class UsageExportStore {
       const ackRows = this.db
         .prepare(`SELECT bucket,item,origins,mapping_version FROM acknowledgements WHERE dest=? AND item IS NOT NULL AND bucket IN (${placeholders})`)
         .all(id, ...slice) as Row[];
-      for (const row of ackRows) {
-        const acknowledged = usageExportItemSchema.parse(JSON.parse(String(row['item'])));
-        const currentRow = versionStmt.get(id, String(row['bucket'])) as Row | undefined;
-        const current = currentRow === undefined ? null : usageExportItemSchema.parse(JSON.parse(String(currentRow['item'])));
-        const mappingVersion = row['mapping_version'] === null || row['mapping_version'] === undefined ? null : String(row['mapping_version']);
-        const sameBucketItems = batchByBucket.get(acknowledged.bucket_id);
-        if (sameBucketItems !== undefined && sameBucketItems.some((item) => item.stream_id === acknowledged.stream_id)) {
-          result.push({ acknowledged, current, sameBucket: true, mappingVersion });
-          continue;
-        }
-        if (acknowledged.operation !== 'replace' || acknowledged.bucket === null || current?.payload_hash === acknowledged.payload_hash) continue;
-        const startMatches = replaceByStartAt.get(acknowledged.bucket.start_at);
-        if (startMatches === undefined) continue;
-        const oldOrigins = JSON.parse(String(row['origins'])) as string[];
-        if (startMatches.some(({ origins }) => oldOrigins.some((source) => origins.has(source)))) {
-          result.push({ acknowledged, current, sameBucket: false, mappingVersion });
-        }
-      }
+      for (const row of ackRows) pushCandidate(row, false);
+      const uncertainRows = this.db
+        .prepare(`SELECT bucket,item,origins FROM outbox WHERE dest=? AND state='quarantined' AND batch='remote-uncertain' AND bucket IN (${placeholders})`)
+        .all(id, ...slice) as Row[];
+      for (const row of uncertainRows) pushCandidate(row, true);
     }
     return result;
   }

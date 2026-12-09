@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import type { ContextRebuildControl as ContextRebuildSnapshot } from '@kiki/klient';
 import { MAIN_AGENT_ID } from '@kiki/session-core/session';
+import { isSessionLockedError } from '@kiki/session-core/transport';
 import { useI18n } from '../../i18n';
 import { useOptionalConnection } from '../../state/connection';
 import { Toggle } from '../controls';
@@ -49,11 +50,11 @@ export function ContextRebuildControl({
     setActionError(undefined);
     setBusy(false);
   }
-  const query = useQuery({
+  const query = useQuery<ContextRebuildSnapshot>({
     queryKey: ['context-rebuild', sessionId, agentId, identity],
     enabled: readable,
     retry: false,
-    refetchInterval: readable ? 5_000 : false,
+    refetchInterval: (current) => readable && !isSessionLockedError(current.state.error) ? 5_000 : false,
     queryFn: ({ signal }) => klient!.session(sessionId).agent(agentId).contextRebuildControl({ signal }),
   });
 
@@ -69,9 +70,9 @@ export function ContextRebuildControl({
     setActionError(undefined);
     void work().then(() => {
       if (owner.current === actionOwner) return query.refetch();
-    }, (failure: unknown) => {
+    }, (error: unknown) => {
       if (owner.current !== actionOwner) return;
-      setActionError(messageOf(failure));
+      setActionError(messageOf(error));
       return query.refetch();
     }).finally(() => {
       if (owner.current === actionOwner) setBusy(false);

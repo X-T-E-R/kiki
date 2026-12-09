@@ -41,6 +41,7 @@ export interface AgentFileDefinition {
   readonly contributionRoot: string;
   readonly private: boolean;
   readonly allowParentNotify?: boolean;
+  readonly parentSteering?: string;
   readonly permissionMode?: import('./agentProfile').AgentPermissionMode;
   readonly description: string;
   readonly whenToUse?: string;

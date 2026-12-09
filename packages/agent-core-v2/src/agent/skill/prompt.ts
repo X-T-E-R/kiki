@@ -1,7 +1,9 @@
 import { escapeXml } from '#/_base/utils/xml-escape';
 import { promptMetadataTextFromText } from '#/agent/prompt/promptMetadataText';
+import { CALL_TOOL_NAME, SELECT_TOOLS_TOOL_NAME } from '#/agent/toolSelect/toolSelect';
 import type { SkillSource } from '#/app/skillCatalog/types';
 
+import type { PluginSkillToolsHint } from './pluginSkillUsage';
 import type { SkillActivationInput } from './skill';
 
 export function promptMetadataTextFromSkill(input: SkillActivationInput): string | undefined {
@@ -20,6 +22,7 @@ export interface RenderSkillPromptInput {
   readonly skillSource?: SkillSource | undefined;
   readonly skillDir?: string | undefined;
   readonly skillPath?: string;
+  readonly pluginTools?: PluginSkillToolsHint;
 }
 
 interface RenderSkillLoadedBlockInput extends RenderSkillPromptInput {
@@ -47,11 +50,25 @@ export function renderModelToolSkillPrompt(input: RenderModelToolSkillPromptInpu
 }
 
 export function renderSkillLoadedBlock(input: RenderSkillLoadedBlockInput): string {
+  const pluginToolsLine = renderPluginToolsHint(input.pluginTools);
   return [
     `<skill-loaded${renderSkillAttributes(input)}>`,
+    ...(pluginToolsLine === undefined ? [] : [pluginToolsLine, '']),
     input.skillContent,
     '</skill-loaded>',
   ].join('\n');
+}
+
+function renderPluginToolsHint(hint: PluginSkillToolsHint | undefined): string | undefined {
+  if (hint === undefined || hint.tools.length === 0) return undefined;
+  const list = hint.tools.join(', ');
+  if (hint.disclosure === 'call_tool') {
+    return `Active plugin tools (load with ${SELECT_TOOLS_TOOL_NAME}, then call through ${CALL_TOOL_NAME} using these exact names): ${list}`;
+  }
+  if (hint.disclosure === 'select') {
+    return `Active plugin tools (load with ${SELECT_TOOLS_TOOL_NAME}, then call using these exact names): ${list}`;
+  }
+  return `Active plugin tools (use these exact names): ${list}`;
 }
 
 function renderSkillAttributes(input: RenderSkillLoadedBlockInput): string {

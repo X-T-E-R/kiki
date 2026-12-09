@@ -2,7 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { ref, type LiveRef } from '#/_base/di/instantiation';
 import { IPluginService } from '#/app/plugin/plugin';
 import { IPluginUsageService } from '#/app/pluginUsage/pluginUsage';
-import { assertPluginSkillUsage } from '#/agent/skill/pluginSkillUsage';
+import { assertPluginSkillUsage, resolvePluginSkillToolsHint, type PluginSkillToolsHint } from '#/agent/skill/pluginSkillUsage';
+import { IAgentToolPolicyService } from '#/agent/toolPolicy/toolPolicy';
+import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
+import { IAgentToolSelectService } from '#/agent/toolSelect/toolSelect';
 import { ErrorCodes, isError2 } from '#/errors';
 import { IAgentRuntimeService, inspectAgentRuntime, inspectAgentWorkspaceRoots } from '#/agent/runtimeBinding/agentRuntime';
 import { ISessionWorkspaceContext } from '#/session/workspaceContext/workspaceContext';
@@ -56,6 +59,9 @@ export class SkillTool implements ISkillTool {
     @IPluginUsageService private readonly usage?: IPluginUsageService,
     @ref(IAgentContextMemoryService) private readonly contextMemory?: LiveRef<IAgentContextMemoryService>,
     @ref(ISessionExternalHooksService) private readonly sessionHooks?: LiveRef<ISessionExternalHooksService>,
+    @ref(IAgentToolRegistryService) private readonly toolRegistry?: LiveRef<IAgentToolRegistryService>,
+    @ref(IAgentToolPolicyService) private readonly toolPolicy?: LiveRef<IAgentToolPolicyService>,
+    @ref(IAgentToolSelectService) private readonly toolSelect?: LiveRef<IAgentToolSelectService>,
   ) {}
 
   async resolveExecution(args: SkillToolInput): Promise<ToolExecution> {
@@ -130,7 +136,13 @@ export class SkillTool implements ISkillTool {
             return errorResult(`Skill "${definition.name}" is disabled.`);
           }
           const pluginId = await this.plugins?.pluginSkillOwner?.(actualPath);
-          return await executeModelSkill(this.catalog, this.skill, args, this.effectiveQueryDepth(), this.sessionContext.sessionId, definition, this.sessionHooks?.current, pluginId);
+          const pluginTools = await resolvePluginSkillToolsHint(
+            pluginId,
+            this.toolRegistry?.current,
+            this.toolPolicy?.current,
+            this.toolSelect?.current,
+          );
+          return await executeModelSkill(this.catalog, this.skill, args, this.effectiveQueryDepth(), this.sessionContext.sessionId, definition, this.sessionHooks?.current, pluginId, pluginTools);
         } finally {
           lease.dispose();
         }
@@ -139,7 +151,7 @@ export class SkillTool implements ISkillTool {
   }
 
   withInitialQueryDepth(initialQueryDepth: number): SkillTool {
-    const clone = new SkillTool(this.catalog, this.skill, this.sessionContext, this.runtime, this.workspace, this.plugins, this.usage, this.contextMemory, this.sessionHooks);
+    const clone = new SkillTool(this.catalog, this.skill, this.sessionContext, this.runtime, this.workspace, this.plugins, this.usage, this.contextMemory, this.sessionHooks, this.toolRegistry, this.toolPolicy, this.toolSelect);
     clone.queryDepth = initialQueryDepth;
     return clone;
   }
@@ -165,7 +177,13 @@ export class SkillTool implements ISkillTool {
       }
       catch (error) { if (isError2(error)) return errorResult(error.message); throw error; }
     }
-    return executeModelSkill(this.catalog, this.skill, args, this.effectiveQueryDepth(), this.sessionContext.sessionId, undefined, this.sessionHooks?.current, pluginId);
+    const pluginTools = await resolvePluginSkillToolsHint(
+      pluginId,
+      this.toolRegistry?.current,
+      this.toolPolicy?.current,
+      this.toolSelect?.current,
+    );
+    return executeModelSkill(this.catalog, this.skill, args, this.effectiveQueryDepth(), this.sessionContext.sessionId, undefined, this.sessionHooks?.current, pluginId, pluginTools);
   }
 }
 
@@ -241,6 +259,7 @@ export async function executeModelSkill(
   explicitDefinition?: SkillDefinition,
   sessionHooks?: ISessionExternalHooksService,
   explicitPluginId?: string,
+  pluginTools?: PluginSkillToolsHint,
 ): Promise<ExecutableToolResult> {
   const currentDepth = queryDepth;
   if (currentDepth >= MAX_SKILL_QUERY_DEPTH) {
@@ -288,6 +307,7 @@ export async function executeModelSkill(
           skillSource: skill.source,
           skillDir: skill.dir,
           skillPath: args.path === undefined ? undefined : skill.path,
+          pluginTools,
           trigger,
         }),
       },

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CompactionStartedEvent, CompactionCancelledEvent, CompactionCompletedEvent, CompactSessionResponse } from '@kiki/protocol';
+import { isSessionLockedError } from '@kiki/session-core/transport';
 import type { KikiClient } from '../lib/client';
 import { pushToast } from '../lib/toasts';
 
@@ -79,6 +80,7 @@ export function useCompactionProgress(client: KikiClient, sessionId: string | un
     const agent = client.klient.session(sessionId).agent('main');
     const events = agent.events;
     let active = true;
+    let locked = false;
     let generation = 0;
     let subscriptions: { dispose(): void }[] = [];
     const update = (event: CompactionProgressEvent) => {
@@ -87,11 +89,18 @@ export function useCompactionProgress(client: KikiClient, sessionId: string | un
       setProgress((current) => applyCompactionProgress(current, event));
     };
     const recheck = () => {
+      if (locked) return;
       const current = generation;
       void Promise.all([agent.isCompacting(), agent.getLoopStatus()]).then(([compacting, loop]) => {
         if (!active || current !== generation) return;
         setProgress((value) => reconcileCompactionProgress(value, { compacting, turnRunning: loop.state === 'running' }, attachedRef.current));
-      }, () => undefined);
+      }, (error: unknown) => {
+        if (!active || current !== generation) return;
+        if (isSessionLockedError(error)) {
+          locked = true;
+          setProgress((value) => (value?.unconfirmed === true ? { ...value, unconfirmed: false } : value));
+        }
+      });
     };
     recheckRef.current = recheck;
     const attach = () => {

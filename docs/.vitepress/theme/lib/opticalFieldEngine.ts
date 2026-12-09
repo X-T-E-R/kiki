@@ -355,7 +355,11 @@ void main() {
 `
 
 const FRAGMENT_SHADER_100 = `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
 precision highp float;
+#else
+precision mediump float;
+#endif
 varying vec2 vUv;
 ${FRAGMENT_BODY}
 void main() {
@@ -471,9 +475,15 @@ export function mountOpticalFieldEngine(
 
   const syncSize = () => {
     const rect = host.getBoundingClientRect()
-    const dpr = Math.min(window.devicePixelRatio || 1, 2)
-    const width = Math.max(1, Math.round(rect.width * dpr))
-    const height = Math.max(1, Math.round(rect.height * dpr))
+    const isMobile = rect.width < 768
+    const dpr = Math.min(window.devicePixelRatio || 1, isMobile ? 1.35 : 1.75)
+    let width = Math.max(1, Math.round(rect.width * dpr))
+    let height = Math.max(1, Math.round(rect.height * dpr))
+    if (!isMobile && width > 2200) {
+      const scale = 2200 / width
+      width = 2200
+      height = Math.max(1, Math.round(height * scale))
+    }
     if (canvas.width !== width || canvas.height !== height) {
       canvas.width = width
       canvas.height = height

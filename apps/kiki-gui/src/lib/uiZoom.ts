@@ -129,10 +129,12 @@ export function unzoomedPoint(x: number, y: number): { readonly x: number; reado
  */
 export function startZoomSync(host: Pick<HostAdapter, 'setZoom'>): () => void {
   let generation = 0;
+  let lastNativeZoom: UiZoomPercent | null = null;
   const sync = (): void => {
     const token = ++generation;
     const zoom = normalizeUiZoom(readSettings().uiZoom);
     if (host.setZoom === undefined) {
+      lastNativeZoom = null;
       applyCssRootZoom(zoom);
       return;
     }
@@ -141,10 +143,21 @@ export function startZoomSync(host: Pick<HostAdapter, 'setZoom'>): () => void {
     }
     void host.setZoom(zoom / 100).then((applied) => {
       if (token !== generation) return;
-      if (applied) clearCssRootZoom(zoom);
-      else applyCssRootZoom(zoom);
+      if (applied) {
+        const hadCssZoom = typeof document !== 'undefined' && document.documentElement.style.zoom !== '';
+        const nativeChanged = lastNativeZoom !== null && lastNativeZoom !== zoom;
+        lastNativeZoom = zoom;
+        clearCssRootZoom(zoom);
+        if (!hadCssZoom && nativeChanged && typeof window !== 'undefined') {
+          window.dispatchEvent(new Event(KIKI_ZOOM_CHANGE_EVENT));
+        }
+      } else {
+        lastNativeZoom = null;
+        applyCssRootZoom(zoom);
+      }
     }, () => {
       if (token !== generation) return;
+      lastNativeZoom = null;
       applyCssRootZoom(zoom);
     });
   };

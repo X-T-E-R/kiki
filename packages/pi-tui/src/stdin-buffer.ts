@@ -18,6 +18,7 @@
  */
 
 import { EventEmitter } from "events";
+import { isPartialOscColorResponse, matchLeadingOscColorResponse } from "./terminal-colors.ts";
 
 const ESC = "\x1b";
 const DEFAULT_SEQUENCE_TIMEOUT_MS = 50;
@@ -244,6 +245,19 @@ function extractCompleteSequences(buffer: string): { sequences: string[]; remain
 				return { sequences, remainder: remaining };
 			}
 		} else {
+			// Preserve complete or partial ESC-less OSC 10/11 color replies
+			// (e.g., when a leading lone ESC timed out before the payload arrived).
+			if (remaining.startsWith("]10;") || remaining.startsWith("]11;")) {
+				const completeNoEsc = matchLeadingOscColorResponse(remaining);
+				if (completeNoEsc !== undefined) {
+					sequences.push(completeNoEsc);
+					pos += completeNoEsc.length;
+					continue;
+				}
+				if (isPartialOscColorResponse(remaining)) {
+					return { sequences, remainder: remaining };
+				}
+			}
 			// Not an escape sequence - take a single character
 			sequences.push(remaining[0]!);
 			pos++;

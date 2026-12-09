@@ -18,6 +18,7 @@ import { useNavigate, useParams } from 'react-router-dom';
 import type { I18nKey } from '@kiki/session-core/i18n';
 import type { AgentForest, SessionController, SessionViewState } from '@kiki/session-core/session';
 import { MAIN_AGENT_ID, snapshotSubagentAgentId } from '@kiki/session-core/session';
+import { isSessionLockedError } from '@kiki/session-core/transport';
 import { panelTotalTokens, projectedAgentPanelMetrics, sumAgentTreeMetrics, UNKNOWN_AGENT_PANEL_METRICS } from '@kiki/session-core/session/agentPanel';
 import type { AgentPanelMetrics } from '@kiki/protocol';
 import type { TranscriptTodoNotes, TranscriptTodoNotesMeta } from '@kiki/transcript';
@@ -388,9 +389,9 @@ export function AgentPanelContainer({ state, forest, agentId, visible = true, pa
     },
     enabled: metricsWanted && visible && state.loaded && !state.resyncing,
     staleTime: 5_000,
-    refetchInterval: (current) => metricsWanted && visible && active && current.state.data?.metrics?.[agentId] !== undefined ? 15_000 : false,
+    refetchInterval: (current) => metricsWanted && visible && active && !isSessionLockedError(current.state.error) && current.state.data?.metrics?.[agentId] !== undefined ? 15_000 : false,
     refetchIntervalInBackground: false,
-    refetchOnWindowFocus: metricsWanted && visible && active,
+    refetchOnWindowFocus: (current) => metricsWanted && visible && active && !isSessionLockedError(current.state.error),
     retry: false,
   });
   const capabilities = part === 'profile' ? catalog : header;
@@ -432,9 +433,9 @@ export function AgentPanelContainer({ state, forest, agentId, visible = true, pa
   const sessionState = controller?.getState() ?? state;
   const roster = sessionState.snapshotSubagents;
   const ids = useMemo(() => (isSessionTree
-    ? [...new Set([MAIN_AGENT_ID, agentId, ...Object.keys(forest.byId), ...roster.map(snapshotSubagentAgentId), ...Object.keys(headerMetrics)])].sort()
+    ? [...new Set([MAIN_AGENT_ID, agentId, ...Object.keys(forest.byId), ...roster.map(snapshotSubagentAgentId), ...Object.keys(headerMetrics)])].toSorted()
     : showsTree
-      ? [...new Set([agentId, ...subtreeDescendants])].sort()
+      ? [...new Set([agentId, ...subtreeDescendants])].toSorted()
       : [agentId]), [isSessionTree, showsTree, agentId, subtreeDescendants, forest.byId, roster, headerMetrics]);
   const rosterRef = isSessionTree ? sessionState.contentRefs?.find((ref) => ref.source.kind === 'snapshot' && ref.kind === 'array' && ref.path.length === 1 && ref.path[0] === 'subagents') : undefined;
   const rosterTruncated = rosterRef !== undefined;
@@ -574,7 +575,7 @@ export function AgentPanelContainer({ state, forest, agentId, visible = true, pa
     enabled: canSettle && requestIds.length > 0 && !settleBlocked,
     staleTime: Number.POSITIVE_INFINITY,
     refetchInterval: (current) => {
-      if (!canSettle || settleBlocked || current.state.status !== 'success') return false;
+      if (!canSettle || settleBlocked || isSessionLockedError(current.state.error) || current.state.status !== 'success') return false;
       if (!active && current.state.dataUpdateCount >= IDLE_SETTLE_MAX_POLLS) return false;
       return panelMetricsContinuationDelay(current.state.data?.metrics, requestIds, current.state.dataUpdateCount);
     },

@@ -10,6 +10,7 @@ import {
   clearCssRootZoom,
   cssZoomFactor,
   desktopZoomShortcut,
+  KIKI_ZOOM_CHANGE_EVENT,
   startZoomSync,
   unzoomedPoint,
   unzoomedRect,
@@ -64,6 +65,18 @@ describe('uiZoom synchronization and viewport geometry', () => {
       });
       expect(document.documentElement.dataset['kikiZoom']).toBe('140');
       expect(cssZoomFactor()).toBe(1);
+
+      const zoomEvents = vi.fn();
+      window.addEventListener(KIKI_ZOOM_CHANGE_EVENT, zoomEvents);
+      try {
+        writeSettings({ uiZoom: 110 });
+        await vi.waitFor(() => {
+          expect(setZoom).toHaveBeenCalledWith(1.1);
+          expect(zoomEvents).toHaveBeenCalledTimes(1);
+        });
+      } finally {
+        window.removeEventListener(KIKI_ZOOM_CHANGE_EVENT, zoomEvents);
+      }
     } finally {
       stop();
     }

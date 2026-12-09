@@ -23,6 +23,21 @@ describe('terminal focus tracking', () => {
     expect(handleTerminalFocusInput(state, 'x')).toBeUndefined();
   });
 
+  it('invokes optional onFocusChange callback on focus-in and focus-out', () => {
+    const state = { focused: true };
+    const onFocusChange = vi.fn();
+
+    expect(handleTerminalFocusInput(state, TERMINAL_FOCUS_OUT, onFocusChange)).toEqual({
+      consume: true,
+    });
+    expect(handleTerminalFocusInput(state, TERMINAL_FOCUS_IN, onFocusChange)).toEqual({
+      consume: true,
+    });
+    expect(handleTerminalFocusInput(state, 'a', onFocusChange)).toBeUndefined();
+
+    expect(onFocusChange.mock.calls).toEqual([[false], [true]]);
+  });
+
   it('enables focus reporting and removes the listener on dispose', () => {
     const listeners: Array<(data: string) => { consume: true } | undefined> = [];
     const removeInputListener = vi.fn();

@@ -57,6 +57,7 @@ export interface WindowServiceDeps {
   readonly setDockVisible?: (visible: boolean) => void;
   readonly setNativeTheme?: (theme: 'light' | 'dark' | 'system') => void;
   readonly isDarkTheme?: () => boolean;
+  readonly onMacImeResync?: (reason: 'zoom') => void;
   readonly resolveLaunchExecutable: () => string;
   readonly currentExe?: string;
   readonly currentDir?: string;
@@ -224,6 +225,7 @@ export class WindowService {
   private creatingWindow: Promise<ManagedWindowLike> | null = null;
   private quitting = false;
   private closingKeepTray = false;
+  private lastZoomFactor: number | null = null;
 
   constructor(private readonly deps: WindowServiceDeps) {
     this.platform = deps.platform ?? process.platform;
@@ -345,6 +347,7 @@ export class WindowService {
         win.close();
       }
       this.mainWindow = null;
+      this.lastZoomFactor = null;
     } finally {
       this.closingKeepTray = false;
     }
@@ -372,6 +375,7 @@ export class WindowService {
   onWindowClosed(closedWindow: ManagedWindowLike): void {
     if (this.mainWindow === closedWindow) {
       this.mainWindow = null;
+      this.lastZoomFactor = null;
     }
   }
 
@@ -408,6 +412,11 @@ export class WindowService {
     const win = this.currentWindow;
     if (win === null || !Number.isFinite(factor) || factor <= 0) return false;
     win.setZoomFactor(factor);
+    const changed = this.lastZoomFactor !== factor;
+    this.lastZoomFactor = factor;
+    if (this.platform === 'darwin' && changed) {
+      this.deps.onMacImeResync?.('zoom');
+    }
     return true;
   }
 

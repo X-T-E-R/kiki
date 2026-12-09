@@ -27,6 +27,7 @@ import { Navigate, useLocation } from 'react-router-dom';
 
 import { RPCError, type TerminalConnectionStatus as WsStatus } from '@kiki/klient';
 import type { MetaResponse, RemoteConnection } from '@kiki/protocol';
+import { isSessionLockedError } from '@kiki/session-core/transport';
 import { settingsServerSnapshot, settingsSnapshot, subscribeSettings } from '@kiki/session-core/settings';
 
 import { Icon, Spinner } from '../components/icons';
@@ -134,7 +135,7 @@ function normalizePoolKey(targetId: string): {
 }
 
 function isNonRetryablePlaceError(error: unknown): boolean {
-  if (isLocalHomeColdError(error)) return true;
+  if (isLocalHomeColdError(error) || isSessionLockedError(error)) return true;
   if (error instanceof ApiError) {
     if (
       error.source === 'transport'

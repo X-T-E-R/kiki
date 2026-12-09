@@ -1,8 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { EventEmitter } from 'node:events';
 import {
   parseLaunchArgs,
   resolveInstanceIdentity,
 } from '#/main/launchArgs';
+import { attachMacImeResync } from '#/main/macImeSync';
 import {
   buildTrayMenuTemplate,
   formatTrayTooltip,
@@ -531,5 +533,118 @@ describe('WindowService and TrayService', () => {
         zh: true,
       }),
     ).toBe('Kiki · 后台运行中（Main space）');
+  });
+
+  it('synchronizes macOS IME bounds across move, resize, fullscreen, display, focus, and zoom events while remaining a no-op off darwin', async () => {
+    vi.useFakeTimers();
+    try {
+      const winEmitter = new EventEmitter();
+      const screenEmitter = new EventEmitter();
+      const calls: string[] = [];
+      let visible = true;
+      let focused = true;
+      let destroyed = false;
+      const macWin = {
+        isDestroyed: () => destroyed,
+        isVisible: () => visible,
+        isFocused: () => focused,
+        blurWebView: () => calls.push('blurWebView'),
+        focusOnWebView: () => calls.push('focusOnWebView'),
+        on: (event: string, listener: (...args: unknown[]) => void) => winEmitter.on(event, listener),
+        removeListener: (event: string, listener: (...args: unknown[]) => void) =>
+          winEmitter.removeListener(event, listener),
+      };
+      const screenStub = {
+        on: (event: string, listener: (...args: unknown[]) => void) => screenEmitter.on(event, listener),
+        removeListener: (event: string, listener: (...args: unknown[]) => void) =>
+          screenEmitter.removeListener(event, listener),
+      };
+
+      // Non-darwin platforms attach zero listeners and emit nothing.
+      const win32Handle = attachMacImeResync(macWin, {
+        platform: 'win32',
+        screen: screenStub,
+        sendImeResync: () => calls.push('win32-ime'),
+      });
+      expect(winEmitter.listenerCount('moved')).toBe(0);
+      expect(screenEmitter.listenerCount('display-metrics-changed')).toBe(0);
+      win32Handle.trigger('zoom');
+      await vi.advanceTimersByTimeAsync(200);
+      expect(calls).toEqual([]);
+      win32Handle.dispose();
+
+      // macOS attaches listeners and coalesces bursty resize/display-metrics events.
+      const handle = attachMacImeResync(macWin, {
+        platform: 'darwin',
+        screen: screenStub,
+        sendImeResync: () => calls.push('ime-resync'),
+      });
+      winEmitter.emit('resize');
+      winEmitter.emit('resize');
+      screenEmitter.emit('display-metrics-changed');
+      expect(calls).toEqual([]);
+      await vi.advanceTimersByTimeAsync(40);
+      expect(calls).toEqual(['ime-resync']);
+
+      // Moving/focusing/zooming emits immediately plus a settled pass after animation.
+      calls.length = 0;
+      winEmitter.emit('moved');
+      expect(calls).toEqual(['ime-resync']);
+      await vi.advanceTimersByTimeAsync(120);
+      expect(calls).toEqual(['ime-resync', 'ime-resync']);
+
+      // Fullscreen Space transitions emit immediate + settled resync without blurring WebView (preserving active IME composition).
+      calls.length = 0;
+      winEmitter.emit('enter-full-screen');
+      expect(calls).toEqual(['ime-resync']);
+      await vi.advanceTimersByTimeAsync(120);
+      expect(calls).toEqual(['ime-resync', 'ime-resync']);
+
+      // Hidden windows suppress geometry resyncs; closed detaches all listeners cleanly.
+      calls.length = 0;
+      visible = false;
+      winEmitter.emit('moved');
+      await vi.advanceTimersByTimeAsync(200);
+      expect(calls).toEqual([]);
+
+      visible = true;
+      focused = true;
+      winEmitter.emit('closed');
+      destroyed = true;
+      expect(winEmitter.listenerCount('moved')).toBe(0);
+      expect(screenEmitter.listenerCount('display-metrics-changed')).toBe(0);
+      handle.trigger('zoom');
+      await vi.advanceTimersByTimeAsync(200);
+      expect(calls).toEqual([]);
+
+      // WindowService.setZoom notifies macOS IME resync when zoom factor changes.
+      const zoomReasons: string[] = [];
+      const fakeZoomWin = createFakeWindow();
+      const darwinService = new WindowService({
+        platform: 'darwin',
+        windowMode: { presetId: 'kiki', windowId: 'w-mac' },
+        spaceWindowMode: 'switch',
+        startWindowless: false,
+        getCloseToTray: () => true,
+        isTrayActive: () => true,
+        createBrowserWindow: async () => fakeZoomWin,
+        getDaemonOrigin: () => 'http://127.0.0.1:41234',
+        ensureDaemonOrigin: async () => 'http://127.0.0.1:41234',
+        detachDesktop: () => undefined,
+        releaseAppQuit: () => undefined,
+        onMacImeResync: (reason) => zoomReasons.push(reason),
+        resolveLaunchExecutable: () => '/Applications/Kiki.app/Contents/MacOS/Kiki',
+      });
+      await darwinService.showMainWindow();
+      expect(darwinService.setZoom(1)).toBe(true);
+      expect(darwinService.setZoom(1)).toBe(true);
+      expect(darwinService.setZoom(1.25)).toBe(true);
+      expect(darwinService.setZoom(1.25)).toBe(true);
+      expect(darwinService.setZoom(1)).toBe(true);
+      // Fires only when zoom factor actually changes (null -> 1 -> 1.25 -> 1).
+      expect(zoomReasons).toEqual(['zoom', 'zoom', 'zoom']);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

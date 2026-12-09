@@ -107,21 +107,34 @@ export function promptConfigurationChannels(input: {
       sources: sources(input.cognition?.[slot]),
     });
   }
+  const profileParentSteering = profile.parentSteering !== undefined && profile.parentSteering.trim().length > 0;
+  if (profileParentSteering) {
+    channels.push({
+      id: 'profile.parent_steering',
+      channel: 'cognition_parent_steering',
+      state: position === 'sub' ? 'effective' : 'inactive',
+      reason: position === 'sub'
+        ? 'Sent as a model-only reminder to the parent agent when this subagent returns or sends an upward message.'
+        : 'Only subagent bindings send parent_steering when returning or messaging their parent.',
+      sources: [{ surface: 'profile', kind: 'inline', path: profile.sourcePath, order: 0 }],
+    });
+  }
   const recipe = input.recipe;
   if (recipe === undefined) return channels;
   const effective = recipe.resolved.branches[position];
   const result = channels.map((channel) => (channel.id === 'cognition.steering' && effective.steering !== undefined || channel.id === 'cognition.anchor' && effective.anchor !== undefined)
     ? { ...channel, state: 'shadowed' as const, reason: 'A higher-priority Recipe supplies this cognition slot; the saved value is retained.' } : channel);
-  return [...result, ...recipePromptChannels(recipe, position)];
+  return [...result, ...recipePromptChannels(recipe, position, profileParentSteering)];
 }
 
-function recipePromptChannels(recipe: NonNullable<import('#/agent/cognition/cognitionConfig').CognitionBinding['recipe']>, position: DelegationPosition): AgentPromptChannel[] {
+function recipePromptChannels(recipe: NonNullable<import('#/agent/cognition/cognitionConfig').CognitionBinding['recipe']>, position: DelegationPosition, profileParentSteering = false): AgentPromptChannel[] {
   const result: AgentPromptChannel[] = [];
   const layers = recipe.resolved.layers ?? [{ surface: 'model' as const, installation_id: recipe.installation_id, resolved: recipe.resolved }];
   for (const [index, layer] of layers.entries()) for (const slot of ['system', 'steering', 'parent_steering', 'anchor'] as const) {
     const branch = layer.resolved.branches[position];
     const origins = layer.resolved.origins.filter((origin) => origin.position === position && origin.slot === slot);
-    const shadowed = layers.slice(index + 1).some((next) => next.resolved.branches[position][slot] !== undefined);
+    const overriddenByProfile = slot === 'parent_steering' && profileParentSteering;
+    const shadowed = overriddenByProfile || layers.slice(index + 1).some((next) => next.resolved.branches[position][slot] !== undefined);
     const rawContent = slot === 'anchor' ? branch.anchor?.content : branch[slot];
     const nonEmpty = rawContent !== undefined && rawContent.trim().length > 0;
     const state = branch[slot] === undefined
@@ -131,17 +144,19 @@ function recipePromptChannels(recipe: NonNullable<import('#/agent/cognition/cogn
         : shadowed
           ? 'shadowed'
           : 'effective';
-    const reason = shadowed && state === 'shadowed'
-      ? 'A higher-priority Recipe supplies this slot.'
-      : slot === 'parent_steering' && branch.parent_steering !== undefined
-        ? position !== 'sub'
-          ? 'Only subagent bindings send parent_steering when returning or messaging their parent.'
-          : !nonEmpty
-            ? 'All sources in this slot were filtered out by option gates.'
-            : 'Sent as a model-only reminder to the parent agent when this subagent returns or sends an upward message.'
-        : slot === 'anchor'
-          ? 'Replaces only the Recipe system segment within its request window; role, persona, delegation and shared instructions remain active.'
-          : undefined;
+    const reason = overriddenByProfile && state === 'shadowed'
+      ? 'The profile parent_steering overrides this Recipe slot.'
+      : shadowed && state === 'shadowed'
+        ? 'A higher-priority Recipe supplies this slot.'
+        : slot === 'parent_steering' && branch.parent_steering !== undefined
+          ? position !== 'sub'
+            ? 'Only subagent bindings send parent_steering when returning or messaging their parent.'
+            : !nonEmpty
+              ? 'All sources in this slot were filtered out by option gates.'
+              : 'Sent as a model-only reminder to the parent agent when this subagent returns or sends an upward message.'
+          : slot === 'anchor'
+            ? 'Replaces only the Recipe system segment within its request window; role, persona, delegation and shared instructions remain active.'
+            : undefined;
     result.push({ id: `recipe.${layer.surface}.${slot}`, channel: slot === 'system' ? 'system' : `cognition_${slot}`, state,
       reason,
       recipe: { installation_id: layer.installation_id, revision: layer.resolved.revision, name: layer.resolved.name, slot, content: rawContent, origins: origins.map((origin) => ({ ...origin })) },
@@ -160,6 +175,7 @@ export function frozenRecipeDiagnostics(snapshot: import('@kiki/protocol').Agent
     const matching = current?.layers?.find((entry) => entry.surface === layer.surface && entry.installation_id === layer.installation_id && entry.resolved.revision === layer.resolved.revision);
     return { ...layer, resolved: { ...layer.resolved, name: layer.resolved.name ?? frozenReference?.name ?? matching?.resolved.name } };
   }) } };
+  const profileParentSteering = snapshot.channels.some((channel) => channel.id === 'profile.parent_steering' && channel.state === 'effective');
   return {
     ...snapshot,
     recipe_model_binding: {
@@ -168,7 +184,7 @@ export function frozenRecipeDiagnostics(snapshot: import('@kiki/protocol').Agent
       ...snapshot.recipe_model_binding,
       references: named.resolved.layers.map((layer) => ({ surface: layer.surface, installation_id: layer.installation_id, revision: layer.resolved.revision, name: layer.resolved.name })),
     },
-    channels: [...snapshot.channels.filter((channel) => channel.recipe === undefined), ...recipePromptChannels(named, binding.position)],
+    channels: [...snapshot.channels.filter((channel) => channel.recipe === undefined), ...recipePromptChannels(named, binding.position, profileParentSteering)],
   };
 }
 

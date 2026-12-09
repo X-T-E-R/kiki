@@ -84,6 +84,7 @@ export function projectDynamicToolSchemas(
   kimiProvider: boolean,
   tools?: readonly Tool[],
   rawBridgeCalls?: ReadonlyMap<string, RawBridgeCallRecord>,
+  historicallyLoadedDynamicTools?: ReadonlySet<string>,
 ): readonly Message[] {
   if (kimiProvider || (protocol !== 'openai' && protocol !== 'openai_responses' && protocol !== 'anthropic')) {
     return messages;
@@ -101,6 +102,11 @@ export function projectDynamicToolSchemas(
     for (const message of messages) {
       if (message.tools === undefined) continue;
       for (const tool of message.tools) knownDeferredTools.add(tool.name);
+    }
+    if (historicallyLoadedDynamicTools !== undefined) {
+      for (const name of historicallyLoadedDynamicTools) {
+        knownDeferredTools.add(name);
+      }
     }
   }
   const rewrappedCallIds = new Set<string>();

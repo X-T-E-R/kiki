@@ -22,7 +22,7 @@ import { stubSessionIndexMirror } from '../../agent-core-v2/test/app/sessionInde
 import { EventService } from '@kiki/agent-core-v2/app/event/eventService';
 import { SyncDescriptor } from '@kiki/agent-core-v2/_base/di/descriptors';
 import { TestInstantiationService } from '@kiki/agent-core-v2/_base/di/test';
-import { VIBE_FRIENDS_INGEST_ENDPOINT, usageExportBatchSchema, usageExportItemSchema, type UsageExportBatch, type UsageExportDestination } from '@kiki/protocol';
+import { VIBE_FRIENDS_INGEST_ENDPOINT, usageExportBatchSchema, usageExportItemSchema, type UsageExportBatch, type UsageExportDestination, type UsageExportItem } from '@kiki/protocol';
 import type { VibeAuthRequest } from '../src/usage/export/vibeAuth';
 import { VIBE_MAPPING_VERSION, createVibeUsageAdapter } from '../src/usage/export/vibe';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -37,7 +37,7 @@ import { UsageExportSecretStore, type ExportKeyring } from '../src/usage/export/
 import { UsageExportService } from '../src/usage/export/service';
 import { UsageExportReceiver, createUsageExportReceiverServer } from '../src/usage/export/receiver';
 import { createWebhookUsageAdapter } from '../src/usage/export/webhook';
-import { addTokens, digest, emptyTokens, normalizePublicModel, opaqueId, projectSource } from '../src/usage/export/projection';
+import { PUBLIC_MODEL_RULES_REVISION, addTokens, digest, emptyTokens, normalizePublicModel, opaqueId, projectSource } from '../src/usage/export/projection';
 import { registerUsageExportRoutes } from '../src/routes/usageExport';
 import Fastify from 'fastify';
 import { createKlient } from '@kiki/klient/http';
@@ -1462,9 +1462,9 @@ describe('explicit billing name', () => {
     const argon = { input: 2e-6, output: 1e-5, read: 1e-7, write: 4e-6 };
     const nested = { input: 5e-6, output: 6e-6, read: 5e-7, write: 7e-6 };
     const kept = { input: 8e-6, output: 9e-6, read: 8e-7, write: 1e-5 };
-    const catalogKey = 'gemini/gemini-4-argon';
+    const catalogKey = 'gemini/billing-spec-argon';
     const nestedKey = 'fireworks_ai/accounts/fireworks/models/minimax-m3';
-    const keptKey = 'proxy/gemini-4-argon';
+    const keptKey = 'proxy/billing-spec-argon';
     const customKey = 'not/a-catalog-key';
     await writeFile(join(pricingHome, 'prices.json'), JSON.stringify({
       'gpt-5': price(rates.gpt), 'claude-sonnet-4-5': price(rates.gpt), 'private-upstream': price(rates.upstream),
@@ -1507,15 +1507,15 @@ describe('explicit billing name', () => {
       return total;
     };
     const expectedTokens = { input_other: 50, output: 15, input_cache_read: 20, input_cache_creation: 25 };
-    expect(normalizePublicModel('gemini-4-argon')).toBeUndefined();
+    expect(normalizePublicModel('billing-spec-argon')).toBeUndefined();
     expect(pricing.billingName('my-argon')).toBe(catalogKey);
-    expect(pricing.publicBillingName(catalogKey)).toBe('gemini-4-argon');
+    expect(pricing.publicBillingName(catalogKey)).toBe('billing-spec-argon');
     expect(pricing.publicBillingName(nestedKey)).toBeUndefined();
     expect(pricing.publicBillingName(keptKey)).toBeUndefined();
     expect(pricing.publicBillingName(customKey)).toBeUndefined();
     expect(pricing.resolve('my-argon')?.catalogModel).toBe(catalogKey);
-    const spec = named('gemini-4-argon');
-    expect(spec?.bucket).toMatchObject({ model: 'gemini-4-argon', quality: { mapping_unknown: false, price_unknown: false } });
+    const spec = named('billing-spec-argon');
+    expect(spec?.bucket).toMatchObject({ model: 'billing-spec-argon', quality: { mapping_unknown: false, price_unknown: false } });
     expect(spec?.bucket?.cost.usd_estimated).toBeCloseTo(costOf(argon), 12);
     expect(spec?.bucket?.cost.usd_estimated).not.toBeCloseTo(costOf(rates.upstream), 12);
     expect(named(catalogKey)).toBeUndefined();
@@ -1536,14 +1536,14 @@ describe('explicit billing name', () => {
     expect(pricedUsage.summary.cost_usd_estimated).toBeCloseTo(costOf(argon) + costOf(nested) + costOf(kept) + costOf(rates.gpt), 12);
     expect(pricedUsage.reliability.unknown_price_models).toContain('my-custom');
     expect(pricedUsage.reliability.unknown_price_models).not.toContain('my-argon');
-    expect(pricedUsage.reliability.unknown_price_models).not.toContain('gemini-4-argon');
+    expect(pricedUsage.reliability.unknown_price_models).not.toContain('billing-spec-argon');
     const groups = pricedUsage.trend.flatMap((bucket) => bucket.groups.map((group) => group.key));
     expect(groups).toEqual(expect.arrayContaining(['my-argon', 'my-nested', 'my-kept', 'my-custom', 'gpt-5']));
-    expect(groups).not.toContain('gemini-4-argon');
+    expect(groups).not.toContain('billing-spec-argon');
     expect(groups).not.toContain(catalogKey);
 
     await f.restart();
-    expect(f.store.preview(d.id).items.some((item) => item.bucket?.model === 'gemini-4-argon')).toBe(true);
+    expect(f.store.preview(d.id).items.some((item) => item.bucket?.model === 'billing-spec-argon')).toBe(true);
     expect(f.store.preview(d.id).items.some((item) => item.bucket?.model === catalogKey)).toBe(false);
     expect(summed()).toEqual(expectedTokens);
 
@@ -1551,7 +1551,7 @@ describe('explicit billing name', () => {
     await f.service.scan();
     expect([await wireSize('argon'), await wireSize('nested'), await wireSize('kept'), await wireSize('custom'), await wireSize('stable')]).toEqual(wires);
     expect({ revision: named('gpt-5')?.revision, hash: named('gpt-5')?.payload_hash, tokens: named('gpt-5')?.bucket?.tokens, cost: named('gpt-5')?.bucket?.cost.usd_estimated }).toEqual(stable);
-    expect({ revision: named('gemini-4-argon')?.revision, hash: named('gemini-4-argon')?.payload_hash }).toEqual(argonIdentity);
+    expect({ revision: named('billing-spec-argon')?.revision, hash: named('billing-spec-argon')?.payload_hash }).toEqual(argonIdentity);
     expect(named(customKey)).toBeUndefined();
     expect(named('still/not-a-key')?.bucket).toMatchObject({ model: 'still/not-a-key', quality: { mapping_unknown: false, price_unknown: true } });
     expect(summed()).toEqual(expectedTokens);
@@ -1693,5 +1693,779 @@ describe('explicit billing name', () => {
     expect(f.store.meta('pricing-revision')).not.toBe(firstRevision);
     expect(await wireSize()).toBe(wires);
     expect(models['my-argon']?.model).toBe('wire-remote-argon');
+  });
+
+  it('normalizes modern public models behind arbitrary routing prefixes while anonymizing non-public tails and preserving pricing lookup', async () => {
+    const publicCases: readonly [string, string][] = [
+      ['provider/subroute/gemini-4-neon', 'gemini-4-neon'],
+      ['gcp-native/gemini-4-hydrogen', 'gemini-4-hydrogen'],
+      ['proxy/tier/gemini-4-carbon', 'gemini-4-carbon'],
+      ['provider/gemini-4-argon', 'gemini-4-argon'],
+      ['provider/gemini-4-xenon', 'gemini-4-xenon'],
+      ['proxy/devin/claude-fable-5-2', 'claude-fable-5-2'],
+      ['provider/claude-myth-6-0', 'claude-myth-6-0'],
+      ['connection:demo/router/claude-opus-5-5-high', 'claude-opus-5-5-high'],
+      ['proxy/devin/swe-2.1', 'swe-2.1'],
+      ['proxy/devin/swe-2', 'swe-2'],
+      ['proxy/devin/swe-2-flash', 'swe-2-flash'],
+      ['proxy/devin/swe-2.1-lightning', 'swe-2.1-lightning'],
+      ['kimi-code/k3', 'k3'],
+      ['kimi-code/k3-256k', 'k3-256k'],
+      ['provider/k3.1-pro', 'k3.1-pro'],
+      ['kimi-code/kimi-for-coding', 'kimi-for-coding'],
+      ['dashscope/kimi-k2.7-code', 'kimi-k2.7-code'],
+      ['kimi-code/kimi-k2.7-code-highspeed', 'kimi-k2.7-code-highspeed'],
+      ['provider/subroute/deepseek-v4.1-flash', 'deepseek-v4.1-flash'],
+      ['provider/deepseek-v4-flash-uncensored', 'deepseek-v4-flash-uncensored'],
+      ['provider/deepseek-v4-flash-0731', 'deepseek-v4-flash-0731'],
+      ['provider/deepseek-v4-pro-0813', 'deepseek-v4-pro-0813'],
+      ['z-ai/glm-5.3', 'glm-5.3'],
+      ['provider/MiniMax-M3.1-Flash-Preview', 'MiniMax-M3.1-Flash-Preview'],
+      ['openai/gpt-6-luna', 'gpt-6-luna'],
+      ['openai/gpt-6.1-sol', 'gpt-6.1-sol'],
+      ['provider/sub/gpt-6.3-astra', 'gpt-6.3-astra'],
+      ['provider/subroute/Qwen/Qwen3.8-Flash', 'Qwen/Qwen3.8-Flash'],
+      ['Qwen/Qwen3.8-Flash', 'Qwen/Qwen3.8-Flash'],
+    ];
+    for (const [raw, expected] of publicCases) {
+      expect(normalizePublicModel(raw)).toBe(expected);
+    }
+    const privateCases = [
+      'private/project-name',
+      'billing-spec-argon',
+      'my-corp/secret-finetune-v1',
+      'my-corp/internal-finetune',
+      'foo/bar/internal-model',
+      'my-corp/gpt-5-internal-branch',
+      'my-corp/gpt-5-secret-branch',
+      'test-corp/claude-sonnet-4-5-1234567890',
+      'test-corp/deepseek-v4-flash-4321',
+      'test-corp/deepseek-v4-4321',
+      'test-corp/../gpt-5',
+      'test-corp/./gpt-5',
+      'test-corp//gpt-5',
+      '/gpt-5',
+      'proxy/gpt-5/',
+      'bad space/gpt-5',
+      'k1-internal',
+      `proxy/gpt-${'5'.repeat(160)}`,
+    ];
+    for (const raw of privateCases) {
+      expect(normalizePublicModel(raw)).toBeUndefined();
+    }
+    expect(PUBLIC_MODEL_RULES_REVISION).toMatch(/^[a-f0-9]{64}$/);
+
+    const pricingHome = await mkdtemp(join(tmpdir(), 'kiki-public-norm-price-'));
+    cleanup.push(() => rm(pricingHome, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }));
+    await writeFile(join(pricingHome, 'prices.json'), JSON.stringify({
+      'gpt-5': price(rates.gpt),
+      'claude-sonnet-4-5': price(rates.gpt),
+    }));
+    const pricing = new ModelPricingService(
+      { homeDir: pricingHome } as unknown as Bootstrap,
+      stubLog(),
+      new TomlAtomicDocumentStore(new FileStorageService(pricingHome)),
+      { ready: Promise.resolve(), get: () => ({}) } as unknown as IConfigService,
+      { scheduleRefresh: false, minimumKeys: 1, vendoredPath: join(pricingHome, 'prices.json') },
+    );
+    cleanup.push(async () => { pricing.dispose(); await drainModelPricingDisposals(); });
+    await pricing.ready;
+
+    const projected = projectSource({
+      key: 'work\0pricing-check',
+      workspaceId: 'work',
+      kind: 'session',
+      records: [
+        { time: T + 1, model: 'provider/subroute/gpt-5', usageKnown: true, usage: tokens },
+        { time: T + 2, model: 'kimi-code/k3', usageKnown: true, usage: tokens },
+      ],
+    }, pricing);
+    const gptBucket = projected.buckets.find((b) => b.model_alias === 'provider/subroute/gpt-5');
+    const k3Bucket = projected.buckets.find((b) => b.model_alias === 'kimi-code/k3');
+    expect(gptBucket?.quality.price_unknown).toBe(false);
+    expect(gptBucket?.cost).toBeCloseTo(costOf(rates.gpt), 12);
+    expect(k3Bucket?.quality.price_unknown).toBe(false);
+    expect(k3Bucket?.cost).toBeGreaterThan(0);
+
+    const resolveSpy = vi.fn(priced.resolve);
+    const cachedPricing: Pricing = { ...priced, resolve: resolveSpy };
+    projectSource({
+      key: 'work\0pricing-cache',
+      workspaceId: 'work',
+      kind: 'session',
+      records: Array.from({ length: 20 }, (_, i) => ({ time: T + i, model: 'provider/subroute/gpt-5', usageKnown: true, usage: tokens })),
+    }, cachedPricing);
+    expect(resolveSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('quarantines a stale in-flight Vibe batch after a rule upgrade without re-POSTing custom-* and delivers new windows under the public model', async () => {
+    const f = await fixture();
+    const startA = new Date(T).toISOString();
+    const startB = new Date(T + 1_800_000).toISOString();
+    const usage = { output: tokens.output, inputCacheRead: tokens.inputCacheRead, inputCacheCreation: tokens.inputCacheCreation };
+    const preUpgradeModel = 'provider/subroute/pre-upgrade-inflight';
+    const upgradedModel = 'provider/subroute/gemini-4-neon';
+    f.add('inflight-upgrade');
+    await f.write('inflight-upgrade', 'main', [record(T + 1, tokens.inputOther, usage, preUpgradeModel)]);
+
+    let status = 503;
+    const posts: { buckets: { model: string; bucketStart: string; inputTokens: number; source: string }[] }[] = [];
+    const registerVibe = (service: UsageExportService) => {
+      const adapter = createVibeUsageAdapter();
+      service.registerAdapter({
+        ...adapter,
+        send: (batch, context) => adapter.send(batch, {
+          ...context,
+          post: async (request) => {
+            posts.push(JSON.parse(gunzipSync(request.body).toString('utf8')));
+            return status === 200
+              ? { status: 200, body: JSON.stringify({ ingested: 1, sessions: 0 }) }
+              : { status, body: JSON.stringify({ error: 'service_unavailable' }) };
+          },
+        }),
+      });
+    };
+    registerVibe(f.service);
+    const d = await f.service.saveDraft({
+      draft: {
+        label: 'VibeInflightUpgrade',
+        target: { kind: 'vibe', endpoint: 'https://example.test/api/usage/ingest' },
+        schedule_minutes: 0,
+        scope: { start_at: T, end_at: null, include_ephemeral: false, excluded_workspace_ids: [] },
+      },
+    });
+    await enable(f.service, d.id);
+    await f.service.syncNow(d.id);
+    expect(posts).toHaveLength(1);
+    expect(posts[0]!.buckets[0]!.bucketStart).toBe(startA);
+    expect(posts[0]!.buckets[0]!.model.startsWith('custom-')).toBe(true);
+    expect(f.store.queue(d.id).inflight).toBe(1);
+
+    const generation = f.store.meta('source-generation') ?? '';
+    const currentDest = f.store.get(d.id);
+    const legacyPlanKey = `${generation}:${digest({
+      scope: currentDest.scope,
+      stream: currentDest.stream_id,
+      target: currentDest.target,
+      account: currentDest.account_fingerprint,
+      enabled: currentDest.enabled,
+      consent: currentDest.consent_fingerprint,
+    })}`;
+    const db = new DatabaseSync(join(f.home, 'export.sqlite'));
+    try {
+      db.prepare('UPDATE sources SET data = REPLACE(data, ?, ?)').run(preUpgradeModel, upgradedModel);
+      db.prepare('UPDATE meta SET value = ? WHERE key = ?').run(legacyPlanKey, `published-plan:${d.id}`);
+    } finally {
+      db.close();
+    }
+
+    status = 200;
+    await f.restart();
+    registerVibe(f.service);
+    await f.service.deliver(d.id, true);
+    expect(posts).toHaveLength(1);
+    expect(f.store.get(d.id).state).toBe('remote-diverged');
+    expect(f.store.queue(d.id).inflight).toBe(0);
+    expect(f.store.queue(d.id).pending).toBe(0);
+    const renamed = f.store.preview(d.id).items.find((item) => item.bucket?.start_at === startA);
+    expect(renamed?.bucket?.model).toBe('gemini-4-neon');
+
+    f.service.retry(d.id);
+    await f.service.deliver(d.id, true);
+    expect(posts).toHaveLength(1);
+    expect(f.store.get(d.id).state).toBe('remote-diverged');
+
+    await f.write('inflight-upgrade', 'main', [
+      record(T + 1, tokens.inputOther, usage, upgradedModel),
+      record(T + 1_800_000 + 1, tokens.inputOther, usage, upgradedModel),
+    ]);
+    await f.service.syncNow(d.id);
+    expect(posts).toHaveLength(2);
+    expect(posts[1]!.buckets).toEqual([
+      expect.objectContaining({ source: 'kiki', model: 'gemini-4-neon', bucketStart: startB, inputTokens: 15, cachedInputTokens: 4, outputTokens: 3, totalTokens: 18 }),
+    ]);
+    expect(posts.filter((post) => post.buckets.some((bucket) => bucket.bucketStart === startA))).toHaveLength(1);
+    const later = f.store.preview(d.id).items.find((item) => item.bucket?.start_at === startB);
+    expect(f.store.ack(d.id, later?.bucket_id ?? '')?.revision).toBe(1);
+  });
+
+  it('re-projects stale published plans on rule updates while protecting already-acknowledged Vibe buckets and delivering new windows cleanly', async () => {
+    const f = await fixture();
+    const startA = new Date(T).toISOString();
+    const startB = new Date(T + 1_800_000).toISOString();
+    const usage = { output: tokens.output, inputCacheRead: tokens.inputCacheRead, inputCacheCreation: tokens.inputCacheCreation };
+    const preUpgradeModel = 'provider/subroute/pre-upgrade-unrecognized';
+    const upgradedModel = 'provider/subroute/gemini-4-neon';
+    f.add('rule-upgrade');
+    await f.write('rule-upgrade', 'main', [record(T + 1, tokens.inputOther, usage, preUpgradeModel)]);
+
+    const posts: { buckets: { model: string; bucketStart: string; inputTokens: number; source: string }[] }[] = [];
+    const adapter = createVibeUsageAdapter();
+    f.service.registerAdapter({
+      ...adapter,
+      send: (batch, context) => adapter.send(batch, {
+        ...context,
+        post: async (request) => {
+          posts.push(JSON.parse(gunzipSync(request.body).toString('utf8')));
+          return { status: 200, body: JSON.stringify({ ingested: 1, sessions: 0 }) };
+        },
+      }),
+    });
+    const d = await f.service.saveDraft({
+      draft: {
+        label: 'VibeUpgrade',
+        target: { kind: 'vibe', endpoint: 'https://example.test/api/usage/ingest' },
+        schedule_minutes: 0,
+        scope: { start_at: T, end_at: null, include_ephemeral: false, excluded_workspace_ids: [] },
+      },
+    });
+    await enable(f.service, d.id);
+    await f.service.syncNow(d.id);
+    expect(posts).toHaveLength(1);
+    expect(posts[0]!.buckets[0]!.bucketStart).toBe(startA);
+    expect(posts[0]!.buckets[0]!.model.startsWith('custom-')).toBe(true);
+    const ackBucketId = f.store.preview(d.id).items[0]!.bucket_id;
+    expect(f.store.ack(d.id, ackBucketId)?.revision).toBe(1);
+
+    const generation = f.store.meta('source-generation') ?? '';
+    const currentDest = f.store.get(d.id);
+    const legacyPlanKey = `${generation}:${digest({
+      scope: currentDest.scope,
+      stream: currentDest.stream_id,
+      target: currentDest.target,
+      account: currentDest.account_fingerprint,
+      enabled: currentDest.enabled,
+      consent: currentDest.consent_fingerprint,
+    })}`;
+    expect(f.store.meta(`published-plan:${d.id}`)).not.toBe(legacyPlanKey);
+
+    const db = new DatabaseSync(join(f.home, 'export.sqlite'));
+    try {
+      db.prepare('UPDATE sources SET data = REPLACE(data, ?, ?)').run(preUpgradeModel, upgradedModel);
+      db.prepare('UPDATE meta SET value = ? WHERE key = ?').run(legacyPlanKey, `published-plan:${d.id}`);
+    } finally {
+      db.close();
+    }
+
+    await f.service.deliver(d.id);
+    expect(posts).toHaveLength(1);
+    expect(f.store.meta(`published-plan:${d.id}`)).not.toBe(legacyPlanKey);
+    expect(f.store.get(d.id).state).toBe('remote-diverged');
+    const renamed = f.store.preview(d.id).items.find((item) => item.bucket?.start_at === startA);
+    expect(renamed?.bucket?.model).toBe('gemini-4-neon');
+    expect(f.store.ack(d.id, renamed?.bucket_id ?? '')).toBeUndefined();
+    expect(f.store.ack(d.id, ackBucketId)?.revision).toBe(1);
+
+    await f.write('rule-upgrade', 'main', [
+      record(T + 1, tokens.inputOther, usage, upgradedModel),
+      record(T + 1_800_000 + 1, tokens.inputOther, usage, upgradedModel),
+    ]);
+    await f.service.syncNow(d.id);
+    expect(posts).toHaveLength(2);
+    expect(posts[1]!.buckets).toEqual([
+      expect.objectContaining({ source: 'kiki', model: 'gemini-4-neon', bucketStart: startB, inputTokens: 15, cachedInputTokens: 4, outputTokens: 3, totalTokens: 18 }),
+    ]);
+    expect(posts.filter((post) => post.buckets.some((bucket) => bucket.bucketStart === startA))).toHaveLength(1);
+    const later = f.store.preview(d.id).items.find((item) => item.bucket?.start_at === startB);
+    expect(later?.bucket?.model).toBe('gemini-4-neon');
+    expect(f.store.ack(d.id, later?.bucket_id ?? '')?.revision).toBe(1);
+  });
+});
+
+describe('usage export event-loop storm prevention and cooperative projection', () => {
+  it('drains multi-batch backlogs, quarantines, and batch-shrink retries across 1s ticks without repeating scan(), then rescans on schedule expiry', async () => {
+    let now = T;
+    const f = await fixture({}, () => now);
+    f.add('backlog');
+    const records = Array.from({ length: 25 }, (_, i) => record(T + i * 1_800_000 + 1, i + 1));
+    await f.write('backlog', 'main', records);
+    const delivered: string[] = [];
+    let mode: 'deliver' | 'quarantine' | 'shrink' = 'deliver';
+    let shrinkOnce = true;
+    f.service.registerAdapter({
+      ...createWebhookUsageAdapter(),
+      maxBatchItems: 1,
+      send: async (batch) => {
+        if (mode === 'quarantine') return { outcome: 'invalid', errorCategory: 'invalid_protocol' };
+        if (mode === 'shrink' && shrinkOnce && batch.items.length > 1) {
+          shrinkOnce = false;
+          return { outcome: 'too-large', errorCategory: 'http_too_large' };
+        }
+        for (const item of batch.items) delivered.push(item.bucket_id);
+        return {
+          outcome: 'delivered',
+          receipt: {
+            schema_version: 'kiki.usage.receipt.v1',
+            batch_id: batch.batch_id,
+            items: batch.items.map((item) => ({
+              stream_id: item.stream_id,
+              bucket_id: item.bucket_id,
+              revision: item.revision,
+              payload_hash: item.payload_hash,
+              status: 'applied' as const,
+            })),
+          },
+        };
+      },
+    });
+    const d = await destination(f.service);
+    await f.service.saveDraft({
+      draft: { id: d.id, label: d.label, target: d.target, scope: d.scope, schedule_minutes: 120 },
+      auto_upload: true,
+    });
+    const readSpy = vi.spyOn(f.reader, 'readExportSources');
+    try {
+      await f.service.tick();
+      expect(readSpy).toHaveBeenCalledTimes(1);
+      expect(delivered).toHaveLength(10);
+      expect(f.store.get(d.id).next_at).toBe(T + 1000);
+
+      now = T + 1000;
+      await f.service.tick();
+      expect(readSpy).toHaveBeenCalledTimes(1);
+      expect(delivered).toHaveLength(20);
+      expect(f.store.get(d.id).next_at).toBe(T + 2000);
+
+      now = T + 2000;
+      await f.service.tick();
+      expect(readSpy).toHaveBeenCalledTimes(1);
+      expect(delivered).toHaveLength(25);
+      expect(f.store.queue(d.id).pending).toBe(0);
+      const nextScheduled = f.store.get(d.id).next_at!;
+      expect(nextScheduled).toBe(T + 2000 + 7_200_000);
+
+      now = nextScheduled;
+      await f.service.tick();
+      expect(readSpy).toHaveBeenCalledTimes(2);
+
+      const qRecords = Array.from({ length: 13 }, (_, i) => record(T + (100 + i) * 1_800_000 + 1, 5));
+      await f.write('backlog', 'main', [...records, ...qRecords]);
+      mode = 'quarantine';
+      now = f.store.get(d.id).next_at!;
+      await f.service.tick();
+      expect(readSpy).toHaveBeenCalledTimes(3);
+      expect(f.store.queue(d.id).quarantined).toBe(10);
+      expect(f.store.queue(d.id).pending).toBe(3);
+      expect(f.store.get(d.id).next_at).toBe(now + 1000);
+
+      now += 1000;
+      await f.service.tick();
+      expect(readSpy).toHaveBeenCalledTimes(3);
+      expect(f.store.queue(d.id).quarantined).toBe(13);
+      expect(f.store.queue(d.id).pending).toBe(0);
+
+      f.service.registerAdapter({
+        ...createWebhookUsageAdapter(),
+        maxBatchItems: 4,
+        send: async (batch) => {
+          if (shrinkOnce && batch.items.length > 1) {
+            shrinkOnce = false;
+            return { outcome: 'too-large', errorCategory: 'http_too_large' };
+          }
+          for (const item of batch.items) delivered.push(item.bucket_id);
+          return {
+            outcome: 'delivered',
+            receipt: {
+              schema_version: 'kiki.usage.receipt.v1',
+              batch_id: batch.batch_id,
+              items: batch.items.map((item) => ({
+                stream_id: item.stream_id,
+                bucket_id: item.bucket_id,
+                revision: item.revision,
+                payload_hash: item.payload_hash,
+                status: 'applied' as const,
+              })),
+            },
+          };
+        },
+      });
+      mode = 'shrink';
+      shrinkOnce = true;
+      f.service.retry(d.id);
+      await f.service.tick();
+      expect(readSpy).toHaveBeenCalledTimes(4);
+      expect(f.store.get(d.id).state).toBe('retrying');
+      expect(f.store.get(d.id).next_at).toBe(now + 1000);
+
+      now += 1000;
+      await f.service.tick();
+      expect(readSpy).toHaveBeenCalledTimes(4);
+      expect(f.store.queue(d.id).pending).toBe(0);
+    } finally {
+      readSpy.mockRestore();
+    }
+  });
+
+  it('short-circuits zero-change scan() without advancing source-generation or re-running projectionPlan/publishDestination', async () => {
+    const f = await fixture();
+    f.add('steady');
+    await f.write('steady', 'main', [record(T + 1, 10), record(T + 1_800_001, 20)]);
+    const d = await destination(f.service);
+    await enable(f.service, d.id);
+    await f.service.scan();
+    const generationBefore = f.store.meta('source-generation');
+    const publishedBefore = f.store.meta(`published-plan:${d.id}`);
+    const queueBefore = f.store.exportQueue(d.id);
+    expect(generationBefore).not.toBeNull();
+    expect(publishedBefore).not.toBeNull();
+
+    const storeInternal = f.store as unknown as {
+      projectionPlan: (...args: unknown[]) => Promise<unknown>;
+      publishDestination: (...args: unknown[]) => void;
+    };
+    const planSpy = vi.spyOn(storeInternal, 'projectionPlan');
+    const publishSpy = vi.spyOn(storeInternal, 'publishDestination');
+    try {
+      await f.service.scan();
+      await f.service.scan(true);
+      expect(planSpy).not.toHaveBeenCalled();
+      expect(publishSpy).not.toHaveBeenCalled();
+      expect(f.store.meta('source-generation')).toBe(generationBefore);
+      expect(f.store.meta(`published-plan:${d.id}`)).toBe(publishedBefore);
+      expect(f.store.exportQueue(d.id)).toEqual(queueBefore);
+      expect(f.service.status()).toMatchObject({ scan_complete: true, scan_error: null });
+
+      f.store.update(d.id, { state: 'queue-full', error_category: 'queue-full' });
+      await f.service.scan();
+      expect(planSpy).toHaveBeenCalledTimes(1);
+      expect(publishSpy).toHaveBeenCalledTimes(1);
+      expect(f.store.get(d.id).state).toBe('ready');
+      expect(f.store.meta('source-generation')).toBe(generationBefore);
+
+      await f.write('steady', 'main', [record(T + 1, 15), record(T + 1_800_001, 20)]);
+      await f.service.scan();
+      expect(f.store.meta('source-generation')).not.toBe(generationBefore);
+      expect(f.store.preview(d.id).items.reduce((sum, item) => sum + item.bucket!.tokens.input_other, 0)).toBe(35);
+    } finally {
+      planSpy.mockRestore();
+      publishSpy.mockRestore();
+    }
+  });
+
+  it('cooperatively yields during large single-row and multi-source projectionPlan() with byte-level parity to synchronous projection', async () => {
+    const f = await fixture();
+    const d = await destination(f.service);
+    await enable(f.service, d.id);
+    const largeRecords = Array.from({ length: 1200 }, (_, i) => ({
+      time: T + i * 1_800_000 + 1,
+      model: i % 3 === 0 ? 'gpt-5' : i % 3 === 1 ? 'custom-local-model' : 'axon/gpt-5',
+      usageKnown: true,
+      usage: { inputOther: 10 + (i % 7), inputCacheRead: 2, inputCacheCreation: 3, output: 4 },
+    }));
+    const largeContribution = projectSource({ key: 'work\0huge-single-row', workspaceId: 'work', kind: 'session', records: largeRecords }, priced);
+    expect(JSON.stringify(largeContribution.buckets).length).toBeGreaterThan(250_000);
+    f.store.stage('large-yield', largeContribution);
+    for (let s = 0; s < 8; s++) {
+      const extraRecords = Array.from({ length: 20 }, (_, i) => ({
+        time: T + (s * 10 + i) * 1_800_000 + 5,
+        model: i % 2 === 0 ? 'gpt-5' : 'custom-local-model',
+        usageKnown: true,
+        usage: { inputOther: s + 1, inputCacheRead: 1, inputCacheCreation: 1, output: 2 },
+      }));
+      f.store.stage('large-yield', projectSource({ key: `work\0extra-${String(s).padStart(2, '0')}`, workspaceId: 'work', kind: 'session', records: extraRecords }, priced));
+    }
+
+    const measureYields = async <T>(work: () => Promise<T>): Promise<{ value: T; yields: number }> => {
+      let yields = 0;
+      let active = true;
+      let handle: NodeJS.Immediate;
+      const bump = () => {
+        if (!active) return;
+        yields++;
+        handle = setImmediate(bump);
+      };
+      handle = setImmediate(bump);
+      try {
+        const value = await work();
+        return { value, yields };
+      } finally {
+        active = false;
+        clearImmediate(handle);
+      }
+    };
+
+    const published = await measureYields(() => f.store.publishStageAsync('large-yield'));
+    expect(published.yields).toBeGreaterThanOrEqual(5);
+
+    const asyncPreview = await measureYields(() => f.store.previewAsync(d.id, 2000));
+    expect(asyncPreview.yields).toBeGreaterThanOrEqual(5);
+    const syncPreview = f.store.preview(d.id, 2000);
+    expect(asyncPreview.value.total).toBe(syncPreview.total);
+    expect(JSON.stringify(asyncPreview.value)).toBe(JSON.stringify(syncPreview));
+    expect(f.store.exportQueue(d.id).length).toBe(syncPreview.total);
+  });
+
+  it('immediately triggers re-projection and delivery for privacy retirement and pricing changes during active 1s delivery continuations', async () => {
+    const pricingHome = await mkdtemp(join(tmpdir(), 'kiki-elu-pricing-'));
+    cleanup.push(() => rm(pricingHome, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }));
+    await writeFile(join(pricingHome, 'prices.json'), JSON.stringify({
+      'gpt-5': { input_cost_per_token: 1e-6, output_cost_per_token: 2e-6, cache_read_input_token_cost: 1e-7, cache_creation_input_token_cost: 1e-6 },
+      'billing-spec-v2': { input_cost_per_token: 3e-6, output_cost_per_token: 4e-6, cache_read_input_token_cost: 3e-7, cache_creation_input_token_cost: 3e-6 },
+    }));
+    const models: Record<string, ModelRecord> = { 'my-alias': { provider: 'proxy', model: 'wire-remote' } };
+    const pricing = new ModelPricingService(
+      { homeDir: pricingHome } as unknown as Bootstrap,
+      stubLog(),
+      new TomlAtomicDocumentStore(new FileStorageService(pricingHome)),
+      { ready: Promise.resolve(), get: () => models } as unknown as IConfigService,
+      { scheduleRefresh: false, minimumKeys: 1, vendoredPath: join(pricingHome, 'prices.json') },
+    );
+    cleanup.push(async () => { pricing.dispose(); await drainModelPricingDisposals(); });
+    await pricing.ready;
+
+    let now = T;
+    const f = await fixture({}, () => now, undefined, undefined, undefined, pricing);
+    const kept = f.add('kept-session');
+    const secretSession = f.add('secret-session');
+    await f.write(kept.id, 'main', Array.from({ length: 15 }, (_, i) => ({ ...record(T + i * 1_800_000 + 1, 10, undefined, 'my-alias'), modelAlias: 'my-alias' })));
+    await f.write(secretSession.id, 'main', Array.from({ length: 12 }, (_, i) => record(T + (50 + i) * 1_800_000 + 1, 20)));
+    const delivered: UsageExportItem[] = [];
+    f.service.registerAdapter({
+      ...createWebhookUsageAdapter(),
+      maxBatchItems: 1,
+      send: async (batch) => {
+        delivered.push(...batch.items);
+        return {
+          outcome: 'delivered',
+          receipt: {
+            schema_version: 'kiki.usage.receipt.v1',
+            batch_id: batch.batch_id,
+            items: batch.items.map((item) => ({
+              stream_id: item.stream_id,
+              bucket_id: item.bucket_id,
+              revision: item.revision,
+              payload_hash: item.payload_hash,
+              status: 'applied' as const,
+            })),
+          },
+        };
+      },
+    });
+    const d = await destination(f.service);
+    await f.service.saveDraft({
+      draft: { id: d.id, label: d.label, target: d.target, scope: d.scope, schedule_minutes: 120 },
+      auto_upload: true,
+    });
+    const readSpy = vi.spyOn(f.reader, 'readExportSources');
+    try {
+      await f.service.tick();
+      expect(readSpy).toHaveBeenCalledTimes(1);
+      expect(f.store.get(d.id).next_at).toBe(T + 1000);
+
+      const privateSession = { ...secretSession, private: true };
+      f.sessions[1] = privateSession;
+      await f.core.accessor.get(IUsageFactStore).setSessionPrivacy(privateSession);
+      now = T + 1000;
+      await f.service.tick();
+      expect(readSpy).toHaveBeenCalledTimes(2);
+      expect(f.store.preview(d.id).total).toBe(15);
+
+      const genBeforePricing = f.store.meta('source-generation');
+      models['my-alias'] = { provider: 'proxy', model: 'wire-remote', pricingModel: 'billing-spec-v2' };
+      now = T + 2000;
+      await f.service.tick();
+      expect(readSpy).toHaveBeenCalledTimes(3);
+      expect(f.store.meta('source-generation')).not.toBe(genBeforePricing);
+      expect(f.store.preview(d.id).items.some((item) => item.bucket?.model === 'billing-spec-v2')).toBe(true);
+    } finally {
+      readSpy.mockRestore();
+    }
+  });
+
+  it('does not trigger a spurious scan while another destination is still in-flight during parallel continuations', async () => {
+    let now = T;
+    const f = await fixture({}, () => now);
+    f.add('parallel-drain');
+    await f.write('parallel-drain', 'main', Array.from({ length: 14 }, (_, i) => record(T + i * 1_800_000 + 1, i + 1)));
+    let slowRelease!: () => void;
+    let slowEntered!: () => void;
+    const slowStarted = new Promise<void>((resolve) => { slowEntered = resolve; });
+    const slowGate = new Promise<void>((resolve) => { slowRelease = resolve; });
+    let slowBlocked = false;
+    const delivered = new Map<string, number>();
+    f.service.registerAdapter({
+      ...createWebhookUsageAdapter(),
+      maxBatchItems: 1,
+      send: async (batch, context) => {
+        const endpoint = context.target.kind === 'webhook' ? context.target.endpoint : '';
+        if (endpoint.includes('slow') && !slowBlocked) {
+          slowBlocked = true;
+          slowEntered();
+          await slowGate;
+        }
+        delivered.set(endpoint, (delivered.get(endpoint) ?? 0) + batch.items.length);
+        return {
+          outcome: 'delivered',
+          receipt: {
+            schema_version: 'kiki.usage.receipt.v1',
+            batch_id: batch.batch_id,
+            items: batch.items.map((item) => ({
+              stream_id: item.stream_id,
+              bucket_id: item.bucket_id,
+              revision: item.revision,
+              payload_hash: item.payload_hash,
+              status: 'applied' as const,
+            })),
+          },
+        };
+      },
+    });
+    const fast = await destination(f.service, 'https://fast.example.test/usage');
+    const slow = await destination(f.service, 'https://slow.example.test/usage');
+    await f.service.saveDraft({ draft: { id: fast.id, label: fast.label, target: fast.target, scope: fast.scope, schedule_minutes: 120 }, auto_upload: true });
+    await f.service.saveDraft({ draft: { id: slow.id, label: slow.label, target: slow.target, scope: slow.scope, schedule_minutes: 120 }, auto_upload: true });
+    const readSpy = vi.spyOn(f.reader, 'readExportSources');
+    try {
+      f.service.start();
+      f.store.update(fast.id, { next_at: now });
+      f.store.update(slow.id, { next_at: now });
+      const firstTick = f.service.tick();
+      await slowStarted;
+      await vi.waitFor(() => { expect(delivered.get('https://fast.example.test/usage')).toBe(10); });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(readSpy).toHaveBeenCalledTimes(1);
+
+      now = T + 1000;
+      await f.service.tick();
+      expect(readSpy).toHaveBeenCalledTimes(1);
+      expect(delivered.get('https://fast.example.test/usage')).toBe(14);
+
+      slowRelease();
+      await firstTick;
+      expect(delivered.get('https://slow.example.test/usage')).toBe(10);
+      expect(readSpy).toHaveBeenCalledTimes(1);
+
+      now = f.store.get(slow.id).next_at!;
+      await f.service.tick();
+      expect(readSpy).toHaveBeenCalledTimes(1);
+      expect(delivered.get('https://slow.example.test/usage')).toBe(14);
+    } finally {
+      slowRelease();
+      readSpy.mockRestore();
+    }
+  });
+
+  it('retries non-budget incomplete scans once on the next 1s continuation and backs off persistent failures', async () => {
+    let now = T;
+    const f = await fixture({}, () => now);
+    f.add('incomplete-recovery');
+    await f.write('incomplete-recovery', 'main', Array.from({ length: 25 }, (_, i) => record(T + i * 1_800_000 + 1, i + 1)));
+    f.service.registerAdapter({
+      ...createWebhookUsageAdapter(),
+      maxBatchItems: 1,
+      send: async (batch) => ({
+        outcome: 'delivered',
+        receipt: {
+          schema_version: 'kiki.usage.receipt.v1',
+          batch_id: batch.batch_id,
+          items: batch.items.map((item) => ({
+            stream_id: item.stream_id,
+            bucket_id: item.bucket_id,
+            revision: item.revision,
+            payload_hash: item.payload_hash,
+            status: 'applied' as const,
+          })),
+        },
+      }),
+    });
+    const d = await destination(f.service);
+    await enable(f.service, d.id);
+    const origRead = f.reader.readExportSources.bind(f.reader);
+    let incompleteRemaining = 1;
+    const readSpy = vi.spyOn(f.reader, 'readExportSources').mockImplementation(async (consume, includeEphemeral) => {
+      if (incompleteRemaining > 0) {
+        incompleteRemaining--;
+        await origRead(consume, includeEphemeral);
+        return { complete: false, reason: 'retained-incomplete', sources: 1, operationsComplete: false };
+      }
+      return origRead(consume, includeEphemeral);
+    });
+    try {
+      await f.service.tick();
+      expect(readSpy).toHaveBeenCalledTimes(1);
+      expect(f.service.status()).toMatchObject({ scan_complete: true, scan_error: 'retained-incomplete' });
+      expect(f.store.get(d.id).next_at).toBe(T + 1000);
+
+      now = T + 1000;
+      await f.service.tick();
+      expect(readSpy).toHaveBeenCalledTimes(2);
+      expect(f.service.status()).toMatchObject({ scan_complete: true, scan_error: null });
+
+      now = T + 2000;
+      await f.service.tick();
+      expect(readSpy).toHaveBeenCalledTimes(2);
+      expect(f.store.queue(d.id).pending).toBe(0);
+      expect(f.store.get(d.id).next_at).toBeNull();
+
+      await f.write('incomplete-recovery', 'main', Array.from({ length: 45 }, (_, i) => record(T + (100 + i) * 1_800_000 + 1, i + 1)));
+      f.store.update(d.id, { next_at: now });
+      incompleteRemaining = 10;
+      await f.service.tick();
+      expect(readSpy).toHaveBeenCalledTimes(3);
+      now += 1000;
+      await f.service.tick();
+      expect(readSpy).toHaveBeenCalledTimes(4);
+      now += 1000;
+      await f.service.tick();
+      expect(readSpy).toHaveBeenCalledTimes(4);
+      now += 29_000;
+      await f.service.tick();
+      expect(readSpy).toHaveBeenCalledTimes(5);
+    } finally {
+      readSpy.mockRestore();
+    }
+  });
+
+  it('backs off persistent incomplete scans on cold restart before any scan completes', async () => {
+    let now = T;
+    const f = await fixture({}, () => now);
+    f.add('cold-incomplete');
+    await f.write('cold-incomplete', 'main', Array.from({ length: 45 }, (_, i) => record(T + i * 1_800_000 + 1, i + 1)));
+    const d = await destination(f.service);
+    await enable(f.service, d.id);
+
+    const restarted = await f.restart();
+    restarted.registerAdapter({
+      ...createWebhookUsageAdapter(),
+      maxBatchItems: 1,
+      send: async (batch) => ({
+        outcome: 'delivered',
+        receipt: {
+          schema_version: 'kiki.usage.receipt.v1',
+          batch_id: batch.batch_id,
+          items: batch.items.map((item) => ({
+            stream_id: item.stream_id,
+            bucket_id: item.bucket_id,
+            revision: item.revision,
+            payload_hash: item.payload_hash,
+            status: 'applied' as const,
+          })),
+        },
+      }),
+    });
+    const origRead = UsageAggregationService.prototype.readExportSources;
+    const readSpy = vi.spyOn(UsageAggregationService.prototype, 'readExportSources').mockImplementation(async function (this: UsageAggregationService, consume, includeEphemeral) {
+      await origRead.call(this, consume, includeEphemeral);
+      return { complete: false, reason: 'retained-incomplete', sources: 1, operationsComplete: false };
+    });
+    try {
+      f.store.update(d.id, { next_at: now });
+      await restarted.tick();
+      expect(readSpy).toHaveBeenCalledTimes(1);
+
+      now += 1000;
+      await restarted.tick();
+      expect(readSpy).toHaveBeenCalledTimes(2);
+
+      now += 1000;
+      await restarted.tick();
+      expect(readSpy).toHaveBeenCalledTimes(2);
+
+      now += 29_000;
+      await restarted.tick();
+      expect(readSpy).toHaveBeenCalledTimes(3);
+    } finally {
+      readSpy.mockRestore();
+    }
   });
 });

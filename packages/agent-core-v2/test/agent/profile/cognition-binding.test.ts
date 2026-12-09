@@ -1441,4 +1441,113 @@ REVIEWER BODY`,
     expect(fallbackContext.profileAutoCompact).toBe(180_000);
     expect(resolveAutoCompact(fallbackContext)).toMatchObject({ tokens: 180_000, source: 'profile' });
   });
+
+  it('injects profile-level parent_steering on any model, overrides recipe parent_steering, refreshes contentRevision, and preserves recipe fallback when omitted', async () => {
+    const pack = join(homeDir, 'recipe-pack');
+    await mkdir(pack, { recursive: true });
+    await writeFile(join(pack, 'sub.md'), 'RECIPE SUB SYSTEM');
+    await writeFile(join(pack, 'recipe-parent.md'), 'RECIPE FALLBACK PARENT STEERING');
+    await writeFile(
+      join(pack, 'recipe.toml'),
+      stringify({
+        schema_version: 1,
+        id: 'recipe-parent-fallback',
+        name: 'Recipe Parent Fallback',
+        version: '1.0.0',
+        prompts: {
+          system: { file: 'sub.md' },
+          parent_steering: { file: 'recipe-parent.md' },
+        },
+      }),
+    );
+
+    ctx = createTestAgent(
+      { autoConfigure: false },
+      homeDirServices(homeDir),
+      appServices((reg) => {
+        reg.define(IRecipeService, RecipeService);
+        reg.define(IRecipeSourceReader, RecipeSourceReader);
+      }),
+    );
+    const recipes = ctx.get(IRecipeService);
+    const installed = await recipes.install({
+      preview_id: (await recipes.preview({ source: { locator: pack } })).preview_id,
+    });
+    const current = ctx.kimiConfig.models![MOCK_MODEL]!;
+    ctx.kimiConfig = {
+      ...ctx.kimiConfig,
+      models: {
+        ...ctx.kimiConfig.models,
+        [MOCK_MODEL]: { ...current, recipe: `installation:${installed.installation_id}` },
+        [OTHER_MODEL]: {
+          provider: 'test-provider',
+          model: OTHER_MODEL,
+          maxContextSize: 1_000_000,
+          defaultEffort: 'off',
+        },
+      },
+    };
+    ctx.get(IModelService).loadAll(ctx.get(IConfigService).get('models'), MOCK_MODEL);
+
+    const buildReviewer = (parentSteering: string) =>
+      agentProfileFromFile(
+        parseAgentFileText({
+          path: join(homeDir, 'agents/reviewer.md'),
+          source: 'explicit',
+          text: `---\nname: reviewer\ndescription: Independent reviewer\nparent_steering: ${parentSteering}\n---\nREVIEWER BODY`,
+        }),
+        () => ({ text: 'HOST BASE', environment: { cwd: homeDir, date: { disclosed: false } } }),
+      );
+    const reviewerV1 = buildReviewer('PROFILE REVIEW STEERING V1');
+    const reviewerV2 = buildReviewer('PROFILE REVIEW STEERING V2');
+    const plainSub = normalizeAgentProfile({
+      name: 'plain-sub',
+      systemPrompt: () => 'PLAIN SUB BODY',
+    });
+
+    const profile = ctx.get(IAgentProfileService);
+
+    await profile.bind({ resolvedProfile: reviewerV1, model: OTHER_MODEL, delegationPosition: 'sub' });
+    expect(profile.getParentSteering()).toBe('PROFILE REVIEW STEERING V1');
+    const otherRev1 = profile.getCognitionSnapshot()?.contentRevision;
+    expect(otherRev1).toBeTruthy();
+    const otherDiag = await profile.getPromptDiagnostics();
+    expect(otherDiag.channels.find((ch) => ch.id === 'profile.parent_steering')).toMatchObject({
+      channel: 'cognition_parent_steering',
+      state: 'effective',
+    });
+
+    await profile.bind({ resolvedProfile: reviewerV2, model: OTHER_MODEL, delegationPosition: 'sub' });
+    expect(profile.getParentSteering()).toBe('PROFILE REVIEW STEERING V2');
+    expect(profile.getCognitionSnapshot()?.contentRevision).not.toBe(otherRev1);
+
+    await profile.bind({ resolvedProfile: reviewerV1, model: MOCK_MODEL, delegationPosition: 'sub' });
+    expect(profile.getParentSteering()).toBe('PROFILE REVIEW STEERING V1');
+    const overrideDiag = await profile.getPromptDiagnostics();
+    expect(overrideDiag.channels.find((ch) => ch.id === 'profile.parent_steering')).toMatchObject({
+      channel: 'cognition_parent_steering',
+      state: 'effective',
+    });
+    expect(overrideDiag.channels.find((ch) => ch.id === 'recipe.model.parent_steering')).toMatchObject({
+      channel: 'cognition_parent_steering',
+      state: 'shadowed',
+    });
+
+    await profile.bind({ resolvedProfile: reviewerV1, model: OTHER_MODEL, delegationPosition: 'main' });
+    expect(profile.getParentSteering()).toBeUndefined();
+    const mainDiag = await profile.getPromptDiagnostics();
+    expect(mainDiag.channels.find((ch) => ch.id === 'profile.parent_steering')).toMatchObject({
+      channel: 'cognition_parent_steering',
+      state: 'inactive',
+    });
+
+    await profile.bind({ resolvedProfile: plainSub, model: MOCK_MODEL, delegationPosition: 'sub' });
+    expect(profile.getParentSteering()).toBe('RECIPE FALLBACK PARENT STEERING');
+    const fallbackDiag = await profile.getPromptDiagnostics();
+    expect(fallbackDiag.channels.find((ch) => ch.id === 'profile.parent_steering')).toBeUndefined();
+    expect(fallbackDiag.channels.find((ch) => ch.id === 'recipe.model.parent_steering')).toMatchObject({
+      channel: 'cognition_parent_steering',
+      state: 'effective',
+    });
+  });
 });

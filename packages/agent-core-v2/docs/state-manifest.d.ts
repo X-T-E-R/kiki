@@ -5405,6 +5405,7 @@ export interface AgentStateSnapshot {
         readonly contributionRoot: string;
         readonly private: boolean;
         readonly allowParentNotify?: boolean;
+        readonly parentSteering?: string;
         readonly permissionMode?: 'manual' | 'auto' | 'review' | 'yolo';
         readonly description: string;
         readonly whenToUse?: string;
@@ -5728,6 +5729,7 @@ export interface AgentStateSnapshot {
       readonly override?: boolean;
       readonly private?: boolean;
       readonly allowParentNotify?: boolean;
+      readonly parentSteering?: string;
       readonly permissionMode?: 'manual' | 'auto' | 'review' | 'yolo';
       readonly main?: boolean;
       readonly tools?: readonly string[];
@@ -6236,6 +6238,7 @@ export interface AgentStateSnapshot {
           readonly contributionRoot: string;
           readonly private: boolean;
           readonly allowParentNotify?: boolean;
+          readonly parentSteering?: string;
           readonly permissionMode?: 'manual' | 'auto' | 'review' | 'yolo';
           readonly description: string;
           readonly whenToUse?: string;
@@ -7236,6 +7239,7 @@ export interface AgentStateSnapshot {
             readonly contributionRoot: string;
             readonly private: boolean;
             readonly allowParentNotify?: boolean;
+            readonly parentSteering?: string;
             readonly permissionMode?: 'manual' | 'auto' | 'review' | 'yolo';
             readonly description: string;
             readonly whenToUse?: string;
@@ -7562,6 +7566,7 @@ export interface AgentStateSnapshot {
           readonly contributionRoot: string;
           readonly private: boolean;
           readonly allowParentNotify?: boolean;
+          readonly parentSteering?: string;
           readonly permissionMode?: 'manual' | 'auto' | 'review' | 'yolo';
           readonly description: string;
           readonly whenToUse?: string;

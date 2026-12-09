@@ -179,6 +179,7 @@ import {
   ToolCallIdNormalizer,
   type ToolCallIdResponseNormalizer,
 } from './toolCallIdNormalizer';
+import { collectLoadedDynamicToolNames } from '#/agent/toolSelect/dynamicTools';
 import {
   projectDynamicToolSchemas,
   type RawBridgeCallRecord,
@@ -782,6 +783,8 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
     };
     this.retryAttribution = { key: retryKey, value: attribution };
     this.toolCallIdNormalizer.seedFrom(this.context.get());
+    const historicalLoadedDynamicTools = collectLoadedDynamicToolNames(request.messages);
+    const kimiToolSchema = usesKimiToolSchema(request.model.providerType);
     const { messages: shaped, sourceIndexes } = this.toolSelect.shapeHistory(request.messages);
     const matchedEnvelope = request.matchedEnvelope;
     const isReadonlyCompaction = request.cacheInheritance?.requireTextOnly === true;
@@ -897,9 +900,10 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
         projectDynamicToolSchemas(
           resolvedMessages,
           request.model.protocol,
-          usesKimiToolSchema(request.model.providerType),
+          kimiToolSchema,
           request.tools,
           this.rawBridgeCalls,
+          historicalLoadedDynamicTools,
         ),
         request.model,
         { unmarkedOpaquePolicy },
@@ -1183,9 +1187,10 @@ export class AgentLLMRequesterService extends Disposable implements IAgentLLMReq
           projectDynamicToolSchemas(
             [message],
             request.model.protocol,
-            usesKimiToolSchema(request.model.providerType),
+            kimiToolSchema,
             request.tools,
             this.rawBridgeCalls,
+            historicalLoadedDynamicTools,
           ),
           request.model,
           { unmarkedOpaquePolicy },

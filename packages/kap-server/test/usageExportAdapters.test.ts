@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 import type { IModelPricingService } from '../src/pricing/modelPricingService';
-import { projectSource } from '../src/usage/export/projection';
+import { contributionSchema, parseStoredContribution, projectSource } from '../src/usage/export/projection';
 import { UsageExportStore } from '../src/usage/export/store';
 import { gunzipSync } from 'node:zlib';
 
@@ -718,5 +718,45 @@ describe('Fake-IP usage export and Vibe auth connection planning', () => {
     ).rejects.toThrow('unsafe_endpoint');
     expect(lookupFn).not.toHaveBeenCalled();
     expect(dohResolveFn).not.toHaveBeenCalled();
+  });
+});
+describe('stored contribution validation parity', () => {
+  const valid = {
+    start: cutoff,
+    model_alias: 'gpt-5',
+    upstream_model_id: null,
+    tokens: { input_other: 10, input_cache_read: 2, input_cache_creation: 3, output: 4 },
+    quality: { known_records: 1, missing_records: 0, legacy_zero_records: 0, invalid_records: 0, estimated_records: 0, mapping_unknown: false, price_unknown: false, complete: true },
+    cost: 0.001,
+    pricing_version: hash,
+  };
+
+  it('matches contributionSchema.parse on valid and malformed payloads without loosening strictness', () => {
+    expect(parseStoredContribution(valid)).toEqual(contributionSchema.parse(valid));
+    const withBilling = { ...valid, billing_model: 'gemini-4-argon' };
+    expect(parseStoredContribution(withBilling)).toEqual(contributionSchema.parse(withBilling));
+    const withNullBilling = { ...valid, billing_model: null, cost: null, upstream_model_id: 'gpt-5' };
+    expect(parseStoredContribution(withNullBilling)).toEqual(contributionSchema.parse(withNullBilling));
+    const malformed: unknown[] = [
+      null,
+      [],
+      { ...valid, extra: true },
+      { ...valid, start: -1 },
+      { ...valid, start: 1.5 },
+      { ...valid, billing_model: 'bad model' },
+      { ...valid, billing_model: '' },
+      { ...valid, pricing_version: 'not-a-hash' },
+      { ...valid, cost: -1 },
+      { ...valid, cost: Number.POSITIVE_INFINITY },
+      { ...valid, tokens: { ...valid.tokens, extra: 1 } },
+      { ...valid, tokens: { ...valid.tokens, input_other: -1 } },
+      { ...valid, quality: { ...valid.quality, extra: false } },
+      { ...valid, quality: { ...valid.quality, complete: 'yes' } },
+      JSON.parse(`{"__proto__":{"polluted":true},"start":${cutoff},"model_alias":"gpt-5","upstream_model_id":null,"tokens":{"input_other":1,"input_cache_read":0,"input_cache_creation":0,"output":0},"quality":{"known_records":1,"missing_records":0,"legacy_zero_records":0,"invalid_records":0,"estimated_records":0,"mapping_unknown":false,"price_unknown":false,"complete":true},"cost":null,"pricing_version":"${hash}"}`),
+    ];
+    for (const candidate of malformed) {
+      expect(() => contributionSchema.parse(candidate)).toThrow();
+      expect(() => parseStoredContribution(candidate)).toThrow();
+    }
   });
 });

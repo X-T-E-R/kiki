@@ -190,6 +190,7 @@ export interface AgentProfile extends AgentModelParameters, AgentModelConstraint
   readonly override?: boolean;
   readonly private?: boolean;
   readonly allowParentNotify?: boolean;
+  readonly parentSteering?: string;
   readonly permissionMode?: AgentPermissionMode;
   readonly main?: boolean;
   readonly tools?: readonly string[];

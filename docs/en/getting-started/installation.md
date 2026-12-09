@@ -29,7 +29,7 @@ On Windows, Kiki's Bash tools need [Git for Windows](https://gitforwindows.org/)
 2. Download the desktop bundle for your system and its adjacent `.sha256` file. Compare the published hash with your downloaded file (`shasum -a 256 <file>` on macOS, `sha256sum <file>` on Linux, or `Get-FileHash <file> -Algorithm SHA256` in Windows PowerShell).
 3. Install it: run the Windows installer or `sudo apt install ./Kiki_*.deb`; on Linux AppImage, run `chmod +x Kiki_*.AppImage` then `./Kiki_*.AppImage`; on macOS, mount the dmg and drag Kiki to Applications.
 
-The macOS dmg is **not Apple-signed or notarized**. After verifying the hash, Control-click the app in Applications and choose **Open** on first launch, then confirm **Open** in the dialog. If macOS still blocks it, remove the quarantine flag from that copy with `xattr -dr com.apple.quarantine /Applications/Kiki.app`.
+Official `0.7+` macOS dmg releases are **signed with an Apple Developer ID certificate and notarized**, so they launch directly after dragging Kiki to Applications. For `0.6.2` or unsigned local builds, verify the hash, Control-click the app in Applications, choose **Open** on first launch, and confirm **Open**; if macOS still blocks it, remove the quarantine flag from that copy with `xattr -dr com.apple.quarantine /Applications/Kiki.app`.
 
 The dmg puts no `kiki` command on your `PATH`. To use the bundled CLI from a terminal, first check that `/usr/local/bin/kiki` does not already exist, then run:
 

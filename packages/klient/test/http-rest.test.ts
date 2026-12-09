@@ -463,10 +463,12 @@ describe('HTTP REST domains', () => {
       await expect(channel.rest.sessions.getPersonaSettings('session/example')).resolves.toEqual(projected);
       await channel.rest.sessions.applyPersonaSettings('session/example');
       await channel.rest.sessions.applyPersonaSettings('session/example', { restoreDefaults: true });
+      await channel.rest.sessions.applyPersonaSettings('session/example', { onlyIfLive: true });
       expect(calls).toEqual([
         { path: '/api/sessions/session%2Fexample/persona-settings', method: 'GET', body: undefined },
         { path: '/api/sessions/session%2Fexample/persona-settings', method: 'POST', body: {} },
         { path: '/api/sessions/session%2Fexample/persona-settings', method: 'POST', body: { restoreDefaults: true } },
+        { path: '/api/sessions/session%2Fexample/persona-settings', method: 'POST', body: { onlyIfLive: true } },
       ]);
     } finally { await channel.close(); }
   });

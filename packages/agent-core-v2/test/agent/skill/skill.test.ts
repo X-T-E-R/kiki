@@ -45,6 +45,10 @@ import {
 import { SkillTool } from '#/agent/tools/skill/skillTool';
 import { ITelemetryService } from '#/app/telemetry/telemetry';
 import { IAgentToolRegistryService } from '#/agent/toolRegistry/toolRegistry';
+import { TOOL_SELECT_FLAG_ENV } from '#/agent/toolSelect/flag';
+import { IAgentToolSelectService } from '#/agent/toolSelect/toolSelect';
+import '#/agent/tools/select-tools/selectToolsTool';
+import '#/agent/tools/select-tools/callTool';
 import type { Turn } from '#/agent/loop/loop';
 import { executeTool } from '../../tools/fixtures/execute-tool';
 import { stubSkill } from '../../app/skillCatalog/stubs';
@@ -974,6 +978,108 @@ describe('AgentSkillService busy delivery (harness)', () => {
       const rejected = history.find((m) => m.role === 'tool' && m.toolCallId === rejectedId);
       expect(rejected).toBeDefined();
       expect(JSON.stringify(rejected?.content)).toContain(`exceeded the maximum depth of ${String(MAX_SKILL_QUERY_DEPTH)}`);
+    }
+  });
+
+  it('injects exact active plugin tool names with SelectTools and CallTool guidance when loading a plugin skill', async () => {
+    const catalog = new InMemorySkillCatalog();
+    catalog.register(stubSkill('bilibili-operator', {
+      source: 'extra',
+      path: '/plugins/kiki-bilibili/skills/bilibili-operator/SKILL.md',
+      dir: '/plugins/kiki-bilibili/skills/bilibili-operator',
+      content: 'Use bilibili_discover and bilibili_watch.',
+      plugin: { id: 'kiki-bilibili' },
+      metadata: {},
+    }));
+    catalog.register(stubSkill('plain-skill', {
+      source: 'user',
+      content: 'Plain instructions.',
+      metadata: {},
+    }));
+    ctx = createTestAgent(skillServices(catalog));
+    const registry = ctx.get(IAgentToolRegistryService);
+    const regDiscover = registry.register({
+      name: 'plugin__kiki_bilibili__bilibili_discover',
+      foregroundPolicy: 'instant',
+      description: 'Discover',
+      parameters: { type: 'object', properties: {} },
+      resolveExecution: () => ({ approvalRule: '', execute: async () => ({ output: 'ok' }) }),
+    }, { source: 'plugin' });
+    const regWatch = registry.register({
+      name: 'plugin__kiki_bilibili__bilibili_watch',
+      foregroundPolicy: 'instant',
+      description: 'Watch',
+      parameters: { type: 'object', properties: {} },
+      resolveExecution: () => ({ approvalRule: '', execute: async () => ({ output: 'ok' }) }),
+    }, { source: 'plugin' });
+    const regOther = registry.register({
+      name: 'plugin__other_plugin__other_tool',
+      foregroundPolicy: 'instant',
+      description: 'Other',
+      parameters: { type: 'object', properties: {} },
+      resolveExecution: () => ({ approvalRule: '', execute: async () => ({ output: 'ok' }) }),
+    }, { source: 'plugin' });
+    const regDisabled = registry.register({
+      name: 'plugin__kiki_bilibili__bilibili_publish',
+      foregroundPolicy: 'instant',
+      description: 'Publish',
+      parameters: { type: 'object', properties: {} },
+      resolveExecution: () => ({ approvalRule: '', execute: async () => ({ output: 'ok' }) }),
+    }, { source: 'plugin' });
+    try {
+      vi.stubEnv(TOOL_SELECT_FLAG_ENV, '1');
+      ctx.get(IAgentToolSelectService);
+      ctx.configure({
+        provider: {
+          type: 'anthropic',
+          apiKey: 'test-key',
+          baseUrl: 'https://api.example.test/v1',
+          model: 'gemini-4-neon',
+        },
+        modelCapabilities: {
+          image_in: false,
+          video_in: false,
+          audio_in: false,
+          thinking: false,
+          tool_use: true,
+          max_context_tokens: 128_000,
+        },
+        tools: [
+          'Skill',
+          'plugin__kiki_bilibili__bilibili_discover',
+          'plugin__kiki_bilibili__bilibili_watch',
+          'plugin__other_plugin__other_tool',
+        ],
+      });
+
+      ctx.mockNextResponse({ type: 'function', id: 'call_plugin_skill', name: 'Skill', arguments: JSON.stringify({ skill: 'bilibili-operator' }) });
+      ctx.mockNextResponse({ type: 'function', id: 'call_plain_skill', name: 'Skill', arguments: JSON.stringify({ skill: 'plain-skill' }) });
+      ctx.mockNextResponse({ type: 'text', text: 'done' });
+
+      await ctx.rpc.prompt({ input: [{ type: 'text', text: 'load both skills' }] });
+      await ctx.untilTurnEnd();
+
+      const skillMessages = ctx.contextData().history
+        .filter((m) => m.role === 'user' && m.origin?.kind === 'skill_activation')
+        .map((m) => m.content.map((p) => (p.type === 'text' ? p.text : '')).join(''));
+
+      const biliMsg = skillMessages.find((text) => text.includes('name="bilibili-operator"'));
+      expect(biliMsg).toBeDefined();
+      expect(biliMsg).toContain(
+        'Active plugin tools (load with SelectTools, then call through CallTool using these exact names): plugin__kiki_bilibili__bilibili_discover, plugin__kiki_bilibili__bilibili_watch',
+      );
+      expect(biliMsg).not.toContain('plugin__kiki_bilibili__bilibili_publish');
+      expect(biliMsg).not.toContain('plugin__other_plugin__other_tool');
+
+      const plainMsg = skillMessages.find((text) => text.includes('name="plain-skill"'));
+      expect(plainMsg).toBeDefined();
+      expect(plainMsg).not.toContain('Active plugin tools');
+    } finally {
+      vi.unstubAllEnvs();
+      await regDiscover.dispose();
+      await regWatch.dispose();
+      await regOther.dispose();
+      await regDisabled.dispose();
     }
   });
 });

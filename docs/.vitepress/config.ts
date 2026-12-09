@@ -1,5 +1,4 @@
 import { defineConfig } from 'vitepress'
-import { withMermaid } from 'vitepress-plugin-mermaid'
 import llmstxt from 'vitepress-plugin-llms'
 import { legacyRoutes } from './legacy-routes'
 
@@ -10,25 +9,17 @@ const base = rawBase
     : `/${rawBase}/`
   : '/'
 
-const mermaidOptimizeDeps = [
-  '@braintree/sanitize-url',
-  'dayjs',
-  'debug',
-  'cytoscape-cose-bilkent',
-  'cytoscape',
-]
-
 const legacyRedirectPaths = new Set([
   ...legacyRoutes.map(({ locale, from }) => `${locale}/${from}`),
   'en/customization/datasource',
   'zh/customization/datasource',
 ])
 
-const config = withMermaid(defineConfig({
+const config = defineConfig({
   base,
   title: 'Kiki',
   titleTemplate: ':title | Kiki (kiki-agent)',
-  description: 'Kiki (kiki-agent) — Bring your models. Own the harness. Open-source local agent runtime for multi-model dispatch across Claude, Codex, Gemini, Kimi, and local models, with real desktop, browser, and 60fps Android verification.',
+  description: 'Kiki (kiki-agent) — One session. Every model on its best job. Open-source multi-model agent app and CLI on your machine (desktop installer includes the CLI and local daemon): delegate across Claude, Codex, Gemini, or local models, drive browsers, desktops, 60fps phones, and Office docs, and keep jobs moving in the background.',
   sitemap: {
     hostname: 'https://x-t-e-r.github.io/kiki/',
     transformItems: (items) => items.filter((item) => {
@@ -40,15 +31,6 @@ const config = withMermaid(defineConfig({
   head: [
     ['link', { rel: 'icon', type: 'image/x-icon', href: `${base}favicon.ico` }],
     ['link', { rel: 'icon', type: 'image/svg+xml', href: `${base}kiki-logo.svg` }],
-    ['link', { rel: 'preconnect', href: 'https://fonts.googleapis.com' }],
-    ['link', { rel: 'preconnect', href: 'https://fonts.gstatic.com', crossorigin: '' }],
-    [
-      'link',
-      {
-        rel: 'stylesheet',
-        href: 'https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap',
-      },
-    ],
     ['meta', { name: 'theme-color', content: '#F6F5F0' }],
   ],
 
@@ -80,7 +62,7 @@ const config = withMermaid(defineConfig({
       link: '/zh/',
       title: 'Kiki',
       titleTemplate: ':title | Kiki（kiki-agent）',
-      description: 'Kiki（kiki-agent）— 自带模型，跑你自己的 Agent 引擎。开源本机 Agent 运行时文档，支持跨模型分工互查、桌面与 60fps 真机实测及明文 ~/.kiki 配置。',
+      description: 'Kiki（kiki-agent）— 一个会话，让不同模型一起干活。跑在你电脑上的开源多模型 Agent 工作台（桌面安装包已内置 CLI 与后台服务），支持并行派活、操作浏览器/桌面/Android 手机与文档、后台续跑与手机接手。',
       themeConfig: {
         nav: [
           { text: '快速上手', link: '/zh/getting-started/installation', activeMatch: '/zh/getting-started/' },
@@ -216,7 +198,7 @@ const config = withMermaid(defineConfig({
       link: '/en/',
       title: 'Kiki',
       titleTemplate: ':title | Kiki (kiki-agent)',
-      description: 'Kiki (kiki-agent) documentation — Bring your models. Own the harness. Open-source local agent runtime with multi-model split & review, real desktop and 60fps Android testing, and plain ~/.kiki files.',
+      description: 'Kiki (kiki-agent) documentation — One session. Every model on its best job. Open-source multi-model agent app and CLI on your machine with parallel delegation, browser/desktop/phone/Office automation, and background execution.',
       themeConfig: {
         nav: [
           { text: 'Getting started', link: '/en/getting-started/installation', activeMatch: '/en/getting-started/' },
@@ -358,8 +340,12 @@ const config = withMermaid(defineConfig({
   },
 
   vite: {
-    optimizeDeps: {
-      include: mermaidOptimizeDeps.map((dep) => `mermaid > ${dep}`),
+    esbuild: {
+      target: 'es2020',
+    },
+    build: {
+      target: ['es2020', 'safari14', 'chrome87', 'firefox78'],
+      cssTarget: ['safari14', 'chrome87', 'firefox78'],
     },
     plugins: [
       llmstxt({
@@ -370,13 +356,7 @@ const config = withMermaid(defineConfig({
       }),
     ],
   },
-}))
-
-if (config.vite?.optimizeDeps?.include) {
-  config.vite.optimizeDeps.include = config.vite.optimizeDeps.include.filter(
-    (dep) => !mermaidOptimizeDeps.includes(dep),
-  )
-}
+})
 
 for (const locale of ['en', 'zh']) {
   const sidebar = config.locales?.[locale]?.themeConfig?.sidebar

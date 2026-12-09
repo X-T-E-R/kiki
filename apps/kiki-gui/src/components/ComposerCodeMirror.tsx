@@ -5,6 +5,59 @@ import { insertNewline, standardKeymap } from '@codemirror/commands';
 import { findAgentRefs, findConversationRefs } from '@kiki/session-core/composer';
 import { markInteractiveInputActive } from '@kiki/session-core/session';
 import { normalizeComposerText, registerComposerInput, type ComposerInputHandle } from '../lib/composerInput';
+import { KIKI_ZOOM_CHANGE_EVENT } from '../lib/uiZoom';
+
+/**
+ * Re-apply the CodeMirror selection onto the DOM `Selection` via `removeAllRanges()`
+ * and a fresh `Range` (avoiding a no-op `sel.collapse` on the identical node/offset)
+ * so Chromium recomputes and sends fresh `SelectionBounds` to macOS `NSTextInputClient`.
+ */
+export function syncNativeImeSelection(view: EditorView): boolean {
+  if (
+    !view.dom.isConnected
+    || !view.hasFocus
+    || view.composing
+    || view.compositionStarted
+    || view.state.readOnly
+  ) {
+    return false;
+  }
+  view.requestMeasure();
+  const sel = window.getSelection();
+  if (sel === null) return false;
+  const main = view.state.selection.main;
+  try {
+    const headPos = view.domAtPos(main.head);
+    if (!view.contentDOM.contains(headPos.node)) return false;
+    if (main.empty) {
+      const range = document.createRange();
+      range.setStart(headPos.node, headPos.offset);
+      range.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      return true;
+    }
+    const anchorPos = view.domAtPos(main.anchor);
+    if (!view.contentDOM.contains(anchorPos.node)) return false;
+    sel.removeAllRanges();
+    if (main.anchor > main.head && typeof sel.setBaseAndExtent === 'function') {
+      sel.setBaseAndExtent(anchorPos.node, anchorPos.offset, headPos.node, headPos.offset);
+      return true;
+    }
+    const range = document.createRange();
+    if (main.anchor <= main.head) {
+      range.setStart(anchorPos.node, anchorPos.offset);
+      range.setEnd(headPos.node, headPos.offset);
+    } else {
+      range.setStart(headPos.node, headPos.offset);
+      range.setEnd(anchorPos.node, anchorPos.offset);
+    }
+    sel.addRange(range);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export interface ComposerReferenceLabel {
   readonly raw: string;
@@ -282,7 +335,9 @@ export function ComposerCodeMirror(props: ComposerInputProps) {
     let compositionEndGeneration = 0;
     let pendingCompositionStartAfterFlush = false;
     let pendingBlurAfterComposition = false;
+    let pendingImeResyncAfterComposition = false;
     let hiddenWithFocus = false;
+    let scheduleImeResyncRef: (() => void) | null = null;
     suppressFocusCallbacksRef.current = false;
     let observingCompositionDom = false;
     let hasUnflushedCompositionDomMutation = false;
@@ -421,6 +476,10 @@ export function ComposerCodeMirror(props: ComposerInputProps) {
       }
       if (shouldDeliverDeferredBlur && !view.hasFocus && !suppressFocusCallbacksRef.current) {
         propsRef.current.onBlur();
+      }
+      if (pendingImeResyncAfterComposition) {
+        pendingImeResyncAfterComposition = false;
+        scheduleImeResyncRef?.();
       }
       if (compositionRefreshFrame !== 0) cancelAnimationFrame(compositionRefreshFrame);
       compositionRefreshFrame = requestAnimationFrame(() => {
@@ -620,28 +679,48 @@ export function ComposerCodeMirror(props: ComposerInputProps) {
     propsRef.current.inputRef.current = handle;
     const unregister = registerComposerInput(handle);
     let imeSyncFrame = 0;
+    let lastSyncedRect: { left: number; top: number; width: number; height: number } | null = null;
+    const isImeComposing = (): boolean =>
+      composingRef.current
+      || view.composing
+      || view.compositionStarted
+      || awaitingCompositionEndFlushRef.current;
+    const readEditorRect = () => {
+      const rect = view.dom.getBoundingClientRect();
+      return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
+    };
+    const rectMoved = (
+      prev: { left: number; top: number; width: number; height: number } | null,
+      next: { left: number; top: number; width: number; height: number },
+    ): boolean =>
+      prev === null
+      || Math.abs(prev.left - next.left) >= 0.5
+      || Math.abs(prev.top - next.top) >= 0.5
+      || Math.abs(prev.width - next.width) >= 0.5
+      || Math.abs(prev.height - next.height) >= 0.5;
     const syncNativeImeCaretRect = () => {
+      if (isImeComposing()) {
+        pendingImeResyncAfterComposition = true;
+        return;
+      }
       if (imeSyncFrame !== 0) cancelAnimationFrame(imeSyncFrame);
       imeSyncFrame = requestAnimationFrame(() => {
         imeSyncFrame = 0;
-        if (!view.dom.isConnected || !view.hasFocus || composingRef.current || view.composing || propsRef.current.disabled) return;
-        view.requestMeasure();
-        if (!view.state.selection.main.empty) return;
-        const sel = window.getSelection();
-        if (sel === null || sel.rangeCount === 0) return;
-        try {
-          const domPos = view.domAtPos(view.state.selection.main.head);
-          if (view.contentDOM.contains(domPos.node)) {
-            sel.collapse(domPos.node, domPos.offset);
-          }
-        } catch {
-          // Ignore transient detached text nodes while CodeMirror reconciles decorations.
+        if (!view.dom.isConnected || propsRef.current.disabled) return;
+        if (isImeComposing()) {
+          pendingImeResyncAfterComposition = true;
+          return;
+        }
+        if (!view.hasFocus) return;
+        if (syncNativeImeSelection(view)) {
+          lastSyncedRect = readEditorRect();
         }
       });
     };
+    scheduleImeResyncRef = syncNativeImeCaretRect;
     const onVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
-        if (view.hasFocus && !composingRef.current && !view.composing) {
+        if (view.hasFocus && !isImeComposing()) {
           hiddenWithFocus = true;
           suppressFocusCallbacksRef.current = true;
           try {
@@ -665,20 +744,52 @@ export function ComposerCodeMirror(props: ComposerInputProps) {
       }
       syncNativeImeCaretRect();
     };
+    const layoutResizeObserver = typeof ResizeObserver === 'function'
+      ? new ResizeObserver(() => {
+          if (!view.dom.isConnected || propsRef.current.disabled || !view.hasFocus) return;
+          if (isImeComposing()) {
+            pendingImeResyncAfterComposition = true;
+            return;
+          }
+          const nextRect = readEditorRect();
+          if (rectMoved(lastSyncedRect, nextRect)) {
+            syncNativeImeCaretRect();
+          }
+        })
+      : null;
+    if (layoutResizeObserver !== null) {
+      const observed = new Set<Element>([view.dom]);
+      for (const selector of ['[data-composer-seat]', '.conversation-middle', 'main']) {
+        const ancestor = container.closest(selector);
+        if (ancestor !== null) observed.add(ancestor);
+      }
+      for (const target of observed) {
+        layoutResizeObserver.observe(target);
+      }
+    }
+    const visualViewport = window.visualViewport;
     window.addEventListener('focus', syncNativeImeCaretRect);
     window.addEventListener('resize', syncNativeImeCaretRect);
     window.addEventListener('kiki:ime-resync', syncNativeImeCaretRect);
+    window.addEventListener(KIKI_ZOOM_CHANGE_EVENT, syncNativeImeCaretRect);
+    visualViewport?.addEventListener('resize', syncNativeImeCaretRect);
+    visualViewport?.addEventListener('scroll', syncNativeImeCaretRect);
     document.addEventListener('visibilitychange', onVisibilityChange);
     syncNativeImeCaretRect();
     return () => {
       suppressFocusCallbacksRef.current = true;
+      scheduleImeResyncRef = null;
       disconnectCompositionDom();
+      layoutResizeObserver?.disconnect();
       if (imeSyncFrame !== 0) cancelAnimationFrame(imeSyncFrame);
       if (compositionFlushFrame !== 0) cancelAnimationFrame(compositionFlushFrame);
       if (compositionRefreshFrame !== 0) cancelAnimationFrame(compositionRefreshFrame);
       window.removeEventListener('focus', syncNativeImeCaretRect);
       window.removeEventListener('resize', syncNativeImeCaretRect);
       window.removeEventListener('kiki:ime-resync', syncNativeImeCaretRect);
+      window.removeEventListener(KIKI_ZOOM_CHANGE_EVENT, syncNativeImeCaretRect);
+      visualViewport?.removeEventListener('resize', syncNativeImeCaretRect);
+      visualViewport?.removeEventListener('scroll', syncNativeImeCaretRect);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       unregister();
       if (propsRef.current.inputRef.current === handle) {

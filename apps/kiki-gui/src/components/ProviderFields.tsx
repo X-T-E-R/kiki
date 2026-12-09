@@ -1057,9 +1057,17 @@ export function ProviderFields({
         }
         const suggestions = result.discovered?.find((group) => group.provider_id === refreshProviderId);
         if (suggestions !== undefined) {
-          setProbeFeedback({ tone: 'success', text: suggestions.models.length === 0
-            ? t('st.fetchModels.noNewSuggestions')
-            : t('st.fetchModels.suggestions', { count: suggestions.models.length }) });
+          const fromCodexCache = suggestions.source === 'local_codex_cache';
+          const text = fromCodexCache
+            ? suggestions.models.length === 0
+              ? t('st.fetchModels.localCodexCacheEmpty')
+              : suggestions.fetched_at === null
+                ? t('st.fetchModels.localCodexCacheUndated', { count: suggestions.models.length })
+                : t('st.fetchModels.localCodexCache', { count: suggestions.models.length, date: new Date(suggestions.fetched_at).toLocaleDateString(locale) })
+            : suggestions.models.length === 0
+              ? t('st.fetchModels.noNewSuggestions')
+              : t('st.fetchModels.suggestions', { count: suggestions.models.length });
+          setProbeFeedback({ tone: 'success', text });
           return;
         }
         setProbeFeedback(result.unchanged.includes(refreshProviderId)

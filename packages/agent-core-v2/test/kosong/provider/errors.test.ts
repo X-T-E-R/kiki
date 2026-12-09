@@ -151,8 +151,8 @@ describe('SDK stream error metadata', () => {
     },
   );
 
-  it('classifies type-only Anthropic SSE overloaded_error, rate_limit_error, and service_unavailable as retryable uncommitted stream overloads while rejecting unnamed 429', async () => {
-    for (const type of ['overloaded_error', 'rate_limit_error', 'service_unavailable'] as const) {
+  it('classifies type-only Anthropic SSE overloaded_error, rate_limit_error, service_unavailable, and api_error as retryable uncommitted stream overloads while rejecting vetoes, 4xx, and non-transient codes', async () => {
+    for (const type of ['overloaded_error', 'rate_limit_error', 'service_unavailable', 'api_error'] as const) {
       const sse = `event: error\ndata: ${JSON.stringify({ type: 'error', error: { type, message: `${type} mid-stream` } })}\n\n`;
       const response = new Response(sse, { headers: { 'content-type': 'text/event-stream' } });
       const stream = AnthropicStream.fromSSEResponse(response, new AbortController());
@@ -165,6 +165,49 @@ describe('SDK stream error metadata', () => {
       const converted = convertAnthropicError(source);
       expect(isRetryableUncommittedStreamOverloadError(converted)).toBe(true);
     }
+    const codedApiError = markProviderEventError(new ChatProviderError('upstream api error'), 'api_error');
+    expect(isRetryableUncommittedStreamOverloadError(codedApiError)).toBe(true);
+
+    const retryableFalse = convertAnthropicError(new AnthropicAPIError(undefined, {
+      type: 'error',
+      error: { type: 'api_error', message: 'unknown error', retryable: false },
+    }, undefined, new Headers(), 'api_error'));
+    expect(isRetryableUncommittedStreamOverloadError(retryableFalse)).toBe(false);
+
+    const localVeto = attachErrorDetails(markProviderEventError(new ChatProviderError('vetoed'), 'api_error'), { retry: false });
+    expect(isRetryableUncommittedStreamOverloadError(localVeto)).toBe(false);
+
+    const client400 = attachErrorDetails(new APIStatusError(400, 'bad request', 'req-400'), {
+      errorSource: 'provider_event',
+      upstreamErrorType: 'api_error',
+    });
+    expect(isRetryableUncommittedStreamOverloadError(client400)).toBe(false);
+
+    for (const payload of [
+      { type: 'error', error: { type: 'api_error', status: 400, message: 'invalid prompt payload' } },
+      { type: 'error', error: { type: 'api_error', retry: false, message: 'explicit retry denial' } },
+      { type: 'error', error: { type: 'api_error', retryable: false, message: 'explicit retryable denial' } },
+    ]) {
+      const sse = `event: error\ndata: ${JSON.stringify(payload)}\n\n`;
+      const response = new Response(sse, { headers: { 'content-type': 'text/event-stream' } });
+      const stream = AnthropicStream.fromSSEResponse(response, new AbortController());
+      let source: unknown;
+      try {
+        await consume(stream);
+      } catch (error) {
+        source = error;
+      }
+      const converted = convertAnthropicError(source);
+      expect(isRetryableUncommittedStreamOverloadError(converted)).toBe(false);
+      expect(isRetryableGenerateError(converted)).toBe(false);
+    }
+
+    const nonTransientCode = convertAnthropicError(new AnthropicAPIError(undefined, {
+      type: 'error',
+      error: { type: 'api_error', code: 'stream_failed', message: 'custom failure' },
+    }, undefined, new Headers(), 'api_error'));
+    expect(isRetryableUncommittedStreamOverloadError(nonTransientCode)).toBe(false);
+
     const unnamed429 = attachErrorDetails(new APIStatusError(429, 'slow down', 'req-429'), {
       errorSource: 'provider_event',
     });

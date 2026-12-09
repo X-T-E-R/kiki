@@ -385,6 +385,8 @@ kiki
 
 在 [**设置 → 模型与智能体 → 模型 → 连接**](../guides/settings.md#连接)中，**用账号登录**提供 Kimi Code、GitHub Copilot、ChatGPT（Codex）三种选项。选择账号后打开验证地址、输入设备码，等待页面显示「已连接」。对应账号须有相关订阅或服务权限；可用模型取决于账号。退出登录会移除该账号的托管连接与模型。这些是登录方式，并非新的 `type` 协议值：Kimi Code 与 Copilot 使用 OpenAI 兼容请求，ChatGPT Codex 使用指向 Codex 端点的 `openai_responses`。OAuth 凭据存放在 `credentials/` 的 JSON 文件中（见[数据路径](./data-locations.md)）；API 密钥存放在 `credentials/credentials.toml`。CLI 的 `/login`、`/logout` 目前仍只管理 Kimi Code。
 
+关联了本机 Codex 目录的 ChatGPT（Codex）连接保留你手工填写的模型（`model_source = "static"`），点击**测试连接并拉取模型**时不会访问网络，而是读取该 Codex 目录下 `models_cache.json` 中 Codex 自己列出的模型，把尚未添加的作为建议列出，并标注来自本机 Codex 缓存及 Codex 保存该缓存的日期。选择模型并保存之前不会添加任何内容，手工填写的模型也不会被替换。文件不存在时，先运行一次 Codex 再刷新。其他由手工维护模型的连接则会提示未执行连接测试或远端拉取。
+
 ## 请求身份
 
 上面的小节决定 Kiki 连到哪个端点、用哪把密钥；**请求身份**（request identity）决定每个请求以哪个客户端的身份发出——它写入发往 provider 端点的 `User-Agent` 和额外请求头，服务端据此把这段流量认成 Codex CLI、Claude Code、Grok Build、OpenCode 或 Kiki 自己的客户端。它与 [`[identity]`](./config-files.md#identity)（运行时显示名称和 slug）是两件不同的事。

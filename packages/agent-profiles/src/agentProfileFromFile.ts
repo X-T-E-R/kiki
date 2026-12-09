@@ -32,6 +32,7 @@ export function agentProfileFromFile(
     override: definition.override || definition.source === 'explicit',
     private: definition.private,
     allowParentNotify: definition.allowParentNotify,
+    parentSteering: definition.parentSteering,
     permissionMode: definition.permissionMode,
     main: definition.main,
     tools: definition.tools,

@@ -5526,7 +5526,7 @@ const SessionRow = memo(function SessionRow({
             <span
               data-session-time
               className={`min-w-13 shrink-0 text-right text-[12px] leading-4 font-normal text-ink-faint tabular-nums ${
-                temporary ? '' : menuOpen ? 'invisible' : 'group-focus-within:invisible group-hover:invisible [@media(hover:none)]:invisible'
+                temporary ? '' : menuOpen ? 'invisible' : 'group-focus-within:invisible group-hover:invisible [@media(hover:none)_and_(any-hover:none)]:invisible'
               }`}
             >
               {/* The row's own activity — not the family aggregate that ordered it. */}
@@ -5534,7 +5534,7 @@ const SessionRow = memo(function SessionRow({
             </span>
           </span>
           {hasFacts || touchTime ? (
-            <span className={`mt-px min-w-0 items-center gap-1.5 text-[12px] leading-4 text-ink-faint ${hasFacts ? 'flex' : 'hidden [@media(hover:none)]:flex'}`}>
+            <span className={`mt-px min-w-0 items-center gap-1.5 text-[12px] leading-4 text-ink-faint ${hasFacts ? 'flex' : 'hidden [@media(hover:none)_and_(any-hover:none)]:flex'}`}>
               {spaceStamp !== undefined ? (
                 <span data-session-space-label className="inline-flex shrink-0 items-center">
                   <SpaceStamp
@@ -5600,7 +5600,7 @@ const SessionRow = memo(function SessionRow({
                 // Without hover the ⋯ covers the first line's time slot for
                 // good (it is the only way into the row menu on iOS), so on
                 // touch the time ends this line instead.
-                <span data-session-time-touch className="ml-auto hidden shrink-0 pl-1 tabular-nums [@media(hover:none)]:inline">
+                <span data-session-time-touch className="ml-auto hidden shrink-0 pl-1 tabular-nums [@media(hover:none)_and_(any-hover:none)]:inline">
                   <RelativeTime at={session.own_updated_at ?? session.updated_at} />
                 </span>
               ) : null}
@@ -5615,7 +5615,7 @@ const SessionRow = memo(function SessionRow({
       {temporary ? null : (
       <div
         className={`absolute top-0.5 right-1 flex items-center transition-opacity duration-[var(--kiki-motion-quick)] ${
-          menuOpen ? 'opacity-100' : 'opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100'
+          menuOpen ? 'opacity-100' : 'opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 [@media(hover:none)_and_(any-hover:none)]:opacity-100'
         }`}
       >
         {archived ? null : (
@@ -5629,7 +5629,7 @@ const SessionRow = memo(function SessionRow({
               event.stopPropagation();
               onTogglePin();
             }}
-            className={`flex h-7 w-7 items-center justify-center rounded-md pointer-coarse:h-11 pointer-coarse:w-11 [@media(hover:none)]:hidden transition-colors hover:bg-ink/[0.06] disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent ${
+            className={`flex h-7 w-7 items-center justify-center rounded-md pointer-coarse:h-11 pointer-coarse:w-11 [@media(hover:none)_and_(any-hover:none)]:hidden transition-colors hover:bg-ink/[0.06] disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent ${
               pinned ? 'text-ink-soft' : 'text-ink-faint hover:text-ink'
             }`}
           >
@@ -5793,14 +5793,14 @@ const RoomConversationRow = memo(function RoomConversationRow({
             <span
               data-room-time
               className={`min-w-13 shrink-0 text-right text-[12px] leading-4 font-normal text-ink-faint tabular-nums ${
-                menuOpen ? 'invisible' : 'group-focus-within:invisible group-hover:invisible [@media(hover:none)]:invisible'
+                menuOpen ? 'invisible' : 'group-focus-within:invisible group-hover:invisible [@media(hover:none)_and_(any-hover:none)]:invisible'
               }`}
             >
               <RelativeTime at={item.updated_at} />
             </span>
           </span>
           {/* Always there on touch: it carries the time the ⋯ covers above. */}
-          <span className={`mt-px min-w-0 items-center gap-1.5 text-[12px] leading-4 text-ink-faint ${hasFacts ? 'flex' : 'hidden [@media(hover:none)]:flex'}`}>
+          <span className={`mt-px min-w-0 items-center gap-1.5 text-[12px] leading-4 text-ink-faint ${hasFacts ? 'flex' : 'hidden [@media(hover:none)_and_(any-hover:none)]:flex'}`}>
             {spaceStamp !== undefined ? (
               <span data-room-space-label className="inline-flex shrink-0 items-center">
                 <SpaceStamp
@@ -5832,7 +5832,7 @@ const RoomConversationRow = memo(function RoomConversationRow({
               <span data-room-archive-error className="min-w-0 truncate" title={fact.text}>{fact.text}</span>
             )}
             {archived ? <span className="shrink-0">{visibleLocation === undefined && fact === undefined ? '' : '· '}{t('sidebar.archived')}</span> : null}
-            <span data-room-time-touch className="ml-auto hidden shrink-0 pl-1 tabular-nums [@media(hover:none)]:inline">
+            <span data-room-time-touch className="ml-auto hidden shrink-0 pl-1 tabular-nums [@media(hover:none)_and_(any-hover:none)]:inline">
               <RelativeTime at={item.updated_at} />
             </span>
           </span>
@@ -5843,7 +5843,7 @@ const RoomConversationRow = memo(function RoomConversationRow({
         * toggle, then the full action menu, over the trailing time slot. */}
       <div
         className={`absolute top-0.5 right-1 flex items-center transition-opacity duration-[var(--kiki-motion-quick)] ${
-          menuOpen ? 'opacity-100' : 'opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100'
+          menuOpen ? 'opacity-100' : 'opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 [@media(hover:none)_and_(any-hover:none)]:opacity-100'
         }`}
       >
         {archived ? null : (
@@ -5857,7 +5857,7 @@ const RoomConversationRow = memo(function RoomConversationRow({
               event.stopPropagation();
               onTogglePin();
             }}
-            className={`flex h-7 w-7 items-center justify-center rounded-md pointer-coarse:h-11 pointer-coarse:w-11 [@media(hover:none)]:hidden transition-colors hover:bg-ink/[0.06] disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent ${
+            className={`flex h-7 w-7 items-center justify-center rounded-md pointer-coarse:h-11 pointer-coarse:w-11 [@media(hover:none)_and_(any-hover:none)]:hidden transition-colors hover:bg-ink/[0.06] disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent ${
               item.pinned ? 'text-ink-soft' : 'text-ink-faint hover:text-ink'
             }`}
           >
@@ -6237,14 +6237,14 @@ const WorkspaceGroupHeader = memo(function WorkspaceGroupHeader({
       <span
         data-session-group-meta
         className={`flex shrink-0 items-center gap-1 text-ink-faint ${
-          hasActions ? 'group-focus-within/ws:invisible group-hover/ws:invisible [@media(hover:none)]:hidden' : ''
+          hasActions ? 'group-focus-within/ws:invisible group-hover/ws:invisible [@media(hover:none)_and_(any-hover:none)]:hidden' : ''
         }`}
       >
         {pinned ? <span data-session-group-pinned className="flex items-center"><PinIcon /></span> : null}
         <span data-session-group-count className="font-normal tabular-nums">{countText}</span>
       </span>
       {hasActions ? (
-        <span aria-hidden className={`hidden shrink-0 [@media(hover:none)]:block ${bothActions ? 'w-12' : 'w-6'}`} />
+        <span aria-hidden className={`hidden shrink-0 [@media(hover:none)_and_(any-hover:none)]:block ${bothActions ? 'w-12' : 'w-6'}`} />
       ) : null}
     </>
   );
@@ -6278,7 +6278,7 @@ const WorkspaceGroupHeader = memo(function WorkspaceGroupHeader({
           }}
           className={`absolute top-1/2 ${
             onTogglePin === undefined ? 'right-1' : 'right-7'
-          } flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md bg-canvas text-ink-faint transition-[opacity,background-color,color] duration-[var(--kiki-motion-quick)] hover:bg-ink/[0.06] hover:text-ink focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink opacity-0 group-focus-within/ws:opacity-100 group-hover/ws:opacity-100 [@media(hover:none)]:opacity-100`}
+          } flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md bg-canvas text-ink-faint transition-[opacity,background-color,color] duration-[var(--kiki-motion-quick)] hover:bg-ink/[0.06] hover:text-ink focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink opacity-0 group-focus-within/ws:opacity-100 group-hover/ws:opacity-100 [@media(hover:none)_and_(any-hover:none)]:opacity-100`}
         >
           <Icon name="plus" size={14} />
         </button>
@@ -6294,7 +6294,7 @@ const WorkspaceGroupHeader = memo(function WorkspaceGroupHeader({
           onClick={onTogglePin}
           className={`absolute top-1/2 right-1 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md bg-canvas transition-[opacity,background-color,color] duration-[var(--kiki-motion-quick)] hover:bg-ink/[0.06] hover:text-ink disabled:opacity-50 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-selected-ink ${
             pinned ? 'text-ink-soft' : 'text-ink-faint'
-          } opacity-0 group-focus-within/ws:opacity-100 group-hover/ws:opacity-100 [@media(hover:none)]:opacity-100`}
+          } opacity-0 group-focus-within/ws:opacity-100 group-hover/ws:opacity-100 [@media(hover:none)_and_(any-hover:none)]:opacity-100`}
         >
           <Icon name="pin" size={14} />
         </button>
@@ -7040,7 +7040,7 @@ function SidebarFilterMenu({
                 className={`mr-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded transition-colors hover:bg-paper disabled:opacity-50 pointer-coarse:h-11 pointer-coarse:w-11 ${
                   workspace.pinned
                     ? 'text-ink-soft'
-                    : 'text-transparent group-focus-within:text-ink-faint group-hover:text-ink-faint hover:!text-ink [@media(hover:none)]:text-ink-faint'
+                    : 'text-transparent group-focus-within:text-ink-faint group-hover:text-ink-faint hover:!text-ink [@media(hover:none)_and_(any-hover:none)]:text-ink-faint'
                 }`}
               >
                 <PinIcon />

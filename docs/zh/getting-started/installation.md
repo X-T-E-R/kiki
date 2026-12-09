@@ -29,7 +29,7 @@ Windows 上，Kiki 的 Bash 工具需要 [Git for Windows](https://gitforwindows
 2. 下载对应桌面构建和同名的 `.sha256` 文件，比较发布哈希与下载文件的哈希。macOS 用 `shasum -a 256 <文件>`，Linux 用 `sha256sum <文件>`，Windows PowerShell 用 `Get-FileHash <文件> -Algorithm SHA256`。
 3. Windows 运行安装包；Linux deb 运行 `sudo apt install ./Kiki_*.deb`；Linux AppImage 先运行 `chmod +x Kiki_*.AppImage`，再运行 `./Kiki_*.AppImage`；macOS 挂载 dmg 并把 Kiki 拖入「应用程序」。
 
-macOS dmg **未经 Apple 签名或公证**。校验哈希后，首次启动时在「应用程序」里按住 Control 键点按 Kiki，选择 **打开** 并确认；若系统仍然阻拦，可运行 `xattr -dr com.apple.quarantine /Applications/Kiki.app` 清除这份应用的隔离标记。
+官方 `0.7+` 正式版 macOS dmg 已通过 **Apple Developer ID 签名与公证**，拖入「应用程序」后可直接启动。若安装 `0.6.2` 等旧版本或未签名的本地构建，校验哈希后首次启动时在「应用程序」里按住 Control 键点按 Kiki，选择 **打开** 并确认；若系统仍然阻拦，可运行 `xattr -dr com.apple.quarantine /Applications/Kiki.app` 清除该副本的隔离标记。
 
 dmg 不会把 `kiki` 命令加入 `PATH`。若要在终端使用内置 CLI，先确认 `/usr/local/bin/kiki` 不存在，再依次运行：
 

@@ -130,7 +130,14 @@ import {
   adaptQuestionResponse,
 } from '#/tui/interactions/question-adapter';
 import type { ApprovalPanelData, QuestionPanelResponse } from '#/tui/interactions/types';
-import { currentTheme, getColorPalette } from '#/tui/theme';
+import {
+  currentTheme,
+  getBuiltInPalette,
+  getColorPalette,
+  palettesEqual,
+  type ColorPalette,
+  type ResolvedTheme,
+} from '#/tui/theme';
 import { createTUIState, type TUIState } from '#/tui/tui-state';
 import { parseGoalCommand } from '#/tui/commands/goal-parse';
 import type { AppState, KimiTUIOptions, StepRetryState } from '#/tui/types';
@@ -140,6 +147,11 @@ import { setMarkdownRenderLatex } from '#/tui/utils/markdown-options';
 import type { ProgramStatusReporter } from '#/tui/utils/program-status';
 import { thinkingEffortForModel } from '#/tui/utils/thinking-config';
 import { installTerminalFocusTracking } from '#/tui/utils/terminal-focus';
+import {
+  installTerminalThemeTracking,
+  resolveLiveTerminalTheme,
+  type TerminalThemeTrackingHandle,
+} from '#/tui/utils/terminal-theme';
 import { notifyTerminalOnce } from '#/tui/utils/terminal-notification';
 import { buildExportMarkdown } from '#/tui/utils/export-markdown';
 import {
@@ -313,7 +325,7 @@ export class DaemonTUI {
   private readonly lazyCacheInFlight = new Set<string>();
   private readonly lazyCacheFetchedAt = new Map<string, number>();
   private configPersistChain: Promise<void> = Promise.resolve();
-  private themePreviewGeneration = 0;
+  private themeChangeGeneration = 0;
   private mcpAuthAbort: AbortController | undefined;
   private startupOverridesPending = true;
   private runModel: string | undefined;
@@ -354,6 +366,7 @@ export class DaemonTUI {
   private wasBusy = false;
   private completedTurns = 0;
   private disposeFocusTracking: (() => void) | undefined;
+  private themeTracker: TerminalThemeTrackingHandle | undefined;
   private authFlowTimer: ReturnType<typeof setTimeout> | undefined;
   /** fd binary for `@` mentions; null keeps the built-in directory scan. */
   private fdPath: string | null = null;
@@ -448,9 +461,22 @@ export class DaemonTUI {
     const subscriptions = configEvents.map((event) => this.client.klient.events.on(event, () => { void this.programStatus.refreshConfig(); }));
     for (const subscription of subscriptions) void subscription.ready.catch((error) => { this.showStatus(formatErrorMessage(error), 'error'); });
     this.disposeConfigEvents = () => { for (const subscription of subscriptions) subscription.dispose(); };
+    this.themeTracker = installTerminalThemeTracking(
+      this.state.ui,
+      (resolved) => {
+        this.applyAutoDetectedTheme(resolved);
+      },
+      {
+        shouldAutoDetect: () =>
+          !this.stopped &&
+          !(this.state.editorContainer.children[0] instanceof ThemeSelectorComponent) &&
+          this.state.appState.theme === 'auto',
+      },
+    );
     // Focus reports let `[notifications] notification_condition = "unfocused"`
-    // stay quiet while the user is looking at this terminal.
-    this.disposeFocusTracking = installTerminalFocusTracking(this.state);
+    // stay quiet while the user is looking at this terminal, and trigger a
+    // debounced OSC 10/11 re-probe when theme is `'auto'`.
+    this.installFocusTracking();
     // An installed fd makes `@` completion fast and .gitignore-aware; the
     // built-in scan stops at 2,000 entries. Probing runs `fd --version`, so do
     // it after the first frame. This only looks for an fd that is already
@@ -577,6 +603,10 @@ export class DaemonTUI {
     });
     await cleanup(() => {
       this.state.footer.dispose();
+    });
+    await cleanup(() => {
+      this.themeTracker?.dispose();
+      this.themeTracker = undefined;
     });
     await cleanup(() => {
       this.disposeFocusTracking?.();
@@ -988,7 +1018,7 @@ export class DaemonTUI {
       // The child shared stdin; pause it so start() attaches a fresh reader.
       process.stdin.pause();
       ui.start();
-      if (trackFocus) this.disposeFocusTracking = installTerminalFocusTracking(this.state);
+      if (trackFocus) this.installFocusTracking();
       ui.requestRender(true);
       this.state.externalEditorRunning = false;
     }
@@ -5184,29 +5214,35 @@ export class DaemonTUI {
     this.mountEditorReplacement(confirm);
   }
 
+  private installFocusTracking(): void {
+    this.disposeFocusTracking = installTerminalFocusTracking(this.state, (focused) => {
+      if (focused) this.themeTracker?.scheduleReprobe();
+    });
+  }
+
   private showThemePicker(): void {
-    const snapshotPalette = { ...currentTheme.palette };
+    const snapshotPalette = currentTheme.palette;
     const snapshotTheme = this.state.appState.theme;
-    const baseGen = ++this.themePreviewGeneration;
+    ++this.themeChangeGeneration;
 
     const picker = new ThemeSelectorComponent({
       currentValue: snapshotTheme,
       onHighlightChange: (candidate) => {
-        const gen = ++this.themePreviewGeneration;
-        void getColorPalette(candidate as AppState['theme'])
+        const gen = ++this.themeChangeGeneration;
+        void this.resolveThemePalette(candidate)
           .then((palette) => {
-            if (this.themePreviewGeneration !== gen || this.stopped) return;
+            if (this.themeChangeGeneration !== gen || this.stopped) return;
             currentTheme.setPalette(palette);
             this.state.ui.invalidate();
             this.state.ui.requestRender(true);
           })
           .catch((error: unknown) => {
-            if (this.themePreviewGeneration !== gen) return;
+            if (this.themeChangeGeneration !== gen) return;
             this.showStatus(`Theme preview failed: ${formatErrorMessage(error)}`, 'error');
           });
       },
       onSelect: (theme) => {
-        this.themePreviewGeneration = baseGen + 10_000;
+        ++this.themeChangeGeneration;
         this.restoreEditor();
         void this.applyTheme(theme, true).catch((error: unknown) => {
           currentTheme.setPalette(snapshotPalette);
@@ -5216,7 +5252,7 @@ export class DaemonTUI {
         });
       },
       onCancel: () => {
-        this.themePreviewGeneration = baseGen + 10_000;
+        ++this.themeChangeGeneration;
         currentTheme.setPalette(snapshotPalette);
         this.setAppState({ theme: snapshotTheme });
         this.state.ui.invalidate();
@@ -5240,12 +5276,45 @@ export class DaemonTUI {
     await this.client.activateSkill(controller.sessionId, 'init');
   }
 
+  private async resolveThemePalette(theme: AppState['theme']): Promise<ColorPalette> {
+    if (theme === 'auto') {
+      if (this.stopped) return getBuiltInPalette('dark');
+      if (this.state.screenController.isStarted()) {
+        const resolved = await resolveLiveTerminalTheme(this.state.ui, {
+          isActive: () => !this.stopped && this.state.screenController.isStarted(),
+        });
+        return getBuiltInPalette(resolved);
+      }
+      return getColorPalette('auto');
+    }
+    return getColorPalette(theme);
+  }
+
+  private applyAutoDetectedTheme(resolved: ResolvedTheme): void {
+    if (
+      this.stopped ||
+      this.state.editorContainer.children[0] instanceof ThemeSelectorComponent ||
+      this.state.appState.theme !== 'auto'
+    ) {
+      return;
+    }
+    const nextPalette = getBuiltInPalette(resolved);
+    if (palettesEqual(currentTheme.palette, nextPalette)) {
+      return;
+    }
+    currentTheme.setPalette(nextPalette);
+    this.state.ui.invalidate();
+    this.state.ui.requestRender(true);
+  }
+
   private async applyTheme(theme: string, persist = false): Promise<void> {
     if (theme === '') {
       this.showStatus(this.state.appState.theme);
       return;
     }
-    const palette = await getColorPalette(theme as AppState['theme']);
+    const gen = ++this.themeChangeGeneration;
+    const palette = await this.resolveThemePalette(theme as AppState['theme']);
+    if (this.stopped || this.themeChangeGeneration !== gen) return;
     currentTheme.setPalette(palette);
     this.setAppState({ theme: theme as AppState['theme'] });
     if (persist) {

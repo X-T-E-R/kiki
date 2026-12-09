@@ -104,6 +104,7 @@ export const API_CODES = {
   APPROVAL_EXPIRED: ErrorCode.APPROVAL_EXPIRED,
   QUESTION_EXPIRED: ErrorCode.QUESTION_EXPIRED,
   TERMINAL_NOT_FOUND: 40414,
+  SESSION_LOCKED: ErrorCode.SESSION_LOCKED,
   MESSAGE_ACTION_UNAVAILABLE: 40936,
   SESSION_CURSOR_MISMATCH: 40937,
   SESSION_INDEX_BUILDING: 40939,
@@ -114,6 +115,54 @@ export function isUnconfirmedTransportError(error: unknown): boolean {
 }
 
 const API_ERROR_CODE_SUFFIX = /\s*\(code -?\d+\)$/;
+const API_ERROR_CODE_PATTERN = /\(code (-?\d+)\)/;
+const SESSION_LOCKED_TEXT_PATTERN =
+  /\b(?:storage\.locked|session\.locked|SESSION_LOCKED)\b|\b(?:storage|session(?:\s+index)?)\s+is\s+locked\s+by\s+another\s+process\b|\bsession\s+"[^"]+"\s+is\s+active\s+in\s+another\s+process\b|\(code 40933\)/i;
+
+/** Extract a numeric Kiki API/RPC error code from known error shapes or a `(code N)` suffix. */
+export function extractApiErrorCode(error: unknown): number | undefined {
+  if (error instanceof ApiError) return error.code;
+  if (typeof error === 'object' && error !== null) {
+    const code = (error as { readonly code?: unknown }).code;
+    if (typeof code === 'number' && Number.isFinite(code)) return code;
+    const message = (error as { readonly message?: unknown }).message;
+    if (typeof message === 'string') {
+      const match = API_ERROR_CODE_PATTERN.exec(message);
+      if (match !== null) return Number(match[1]);
+    }
+  }
+  return undefined;
+}
+
+/** Whether a raw error/protocol-detail string describes a `40933` (`SESSION_LOCKED` / `storage.locked`) conflict. */
+export function isSessionLockedMessage(message: string | undefined): boolean {
+  return typeof message === 'string' && SESSION_LOCKED_TEXT_PATTERN.test(message);
+}
+
+/**
+ * Whether an error indicates the session is locked by another process/window
+ * (`ErrorCode.SESSION_LOCKED` / `40933` / `storage.locked`). Locked sessions
+ * cannot self-heal via high-frequency polling and require stopping automatic
+ * retries until the user explicitly retries.
+ */
+export function isSessionLockedError(error: unknown): boolean {
+  if (error === null || error === undefined) return false;
+  if (typeof error === 'string') return isSessionLockedMessage(error);
+  if (extractApiErrorCode(error) === API_CODES.SESSION_LOCKED) return true;
+  if (typeof error === 'object') {
+    const record = error as { readonly code?: unknown; readonly reason?: unknown; readonly message?: unknown };
+    if (record.code === 'storage.locked' || record.code === 'session.locked' || record.code === 'SESSION_LOCKED') {
+      return true;
+    }
+    if (record.reason === 'storage.locked' || record.reason === 'session.locked') {
+      return true;
+    }
+    if (typeof record.message === 'string' && isSessionLockedMessage(record.message)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * The whole error text says the session entity is gone. A sentence having a

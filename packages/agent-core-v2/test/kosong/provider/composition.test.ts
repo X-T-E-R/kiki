@@ -33,7 +33,9 @@ import {
   APIProviderRateLimitError,
   APIStatusError,
   isRetryableGenerateError,
+  isRetryableUncommittedStreamOverloadError,
   readProviderEventErrorCode,
+  requestDeliveryProvenance,
 } from '#/kosong/contract/errors';
 import type { Message } from '#/kosong/contract/message';
 import type {
@@ -3212,7 +3214,7 @@ describe('provider-aware accepted image mimes', () => {
 });
 
 describe('Anthropic audio_url passthrough and audioIn capability gating', () => {
-  const SAMPLE_B64 = Buffer.from('RIFF\x04\x00\x00\x00WAVE').toString('base64');
+  const SAMPLE_B64 = Buffer.from('RIFF\u0004\u0000\u0000\u0000WAVE').toString('base64');
   const AUDIO_HISTORY = (url: string): Message[] => [
     {
       role: 'user',
@@ -4165,6 +4167,102 @@ describe('completion authority from the provider protocol', () => {
 
     expect(stream.finishReason).toBe('completed');
     expect(stream.completionAuthority).toBeUndefined();
+  });
+
+  it('retries Anthropic streams that emit empty block starts before an api_error event and stops unconditionally retrying once substantive output was emitted', async () => {
+    const emptyStartEvents = [
+      { type: 'message_start', message: { id: 'msg_empty_think', usage: { input_tokens: 10, output_tokens: 0 } } },
+      { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } },
+      { type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } },
+      { type: 'content_block_start', index: 2, content_block: { type: 'redacted_thinking', data: '' } },
+      { type: 'error', error: { type: 'api_error', message: 'unknown error, 100 (1000)' } },
+    ];
+    const provider = new AnthropicChatProvider({ model: 'example-model', apiKey: 'sk-probe', baseUrl: 'https://api.example.test' });
+    const client = sdkClient(provider) as { messages: { create: unknown } };
+    client.messages.create = vi.fn().mockResolvedValue((async function* () {
+      for (const evt of emptyStartEvents) yield evt;
+    })());
+
+    const emitted: unknown[] = [];
+    const emptyFailure = await generate(provider, '', [], PROBE_HISTORY, {
+      onMessagePart: (part) => { emitted.push(part); },
+    }).catch((error: unknown) => error);
+    expect(emitted).toEqual([]);
+    expect(requestDeliveryProvenance(emptyFailure)).toBeUndefined();
+    expect(toErrorPayload(emptyFailure).details).not.toHaveProperty('request_output');
+    expect(isRetryableGenerateError(emptyFailure)).toBe(true);
+    expect(isRetryableUncommittedStreamOverloadError(emptyFailure)).toBe(true);
+
+    client.messages.create = vi.fn().mockResolvedValue((async function* () {
+      yield { type: 'message_start', message: { id: 'msg_partial_text', usage: { input_tokens: 10, output_tokens: 2 } } };
+      yield { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } };
+      yield { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'real reasoning' } };
+      yield { type: 'error', error: { type: 'api_error', message: 'unknown error, 100 (1000)' } };
+    })());
+    const partialEmitted: unknown[] = [];
+    const partialFailure = await generate(provider, '', [], PROBE_HISTORY, {
+      onMessagePart: (part) => { partialEmitted.push(part); },
+    }).catch((error: unknown) => error);
+    expect(partialEmitted).toEqual([{ type: 'think', think: 'real reasoning' }]);
+    expect(requestDeliveryProvenance(partialFailure)).toBe('executed');
+    expect(toErrorPayload(partialFailure).details).toMatchObject({ request_output: 'observed' });
+    expect(isRetryableGenerateError(partialFailure)).toBe(false);
+
+    for (const mode of ['empty-thinking', 'non-empty-text'] as const) {
+      let requests = 0;
+      const attempt1 = mode === 'empty-thinking'
+        ? emptyStartEvents
+        : [
+            { type: 'message_start', message: { id: 'msg_partial', usage: { input_tokens: 10, output_tokens: 2 } } },
+            { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+            { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'partial answer' } },
+            { type: 'error', error: { type: 'api_error', message: 'unknown error, 100 (1000)' } },
+          ];
+      const attempt2 = [
+        { type: 'message_start', message: { id: 'msg_recovered', usage: { input_tokens: 10, output_tokens: 3 } } },
+        { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+        { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Recovered answer.' } },
+        { type: 'content_block_stop', index: 0 },
+        { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 3 } },
+        { type: 'message_stop' },
+      ];
+      const server = createServer((request, response) => {
+        const fixture = requests++ === 0 ? attempt1 : attempt2;
+        request.resume();
+        request.on('end', () => {
+          response.writeHead(200, { 'content-type': 'text/event-stream' });
+          response.end(fixture.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''));
+        });
+      });
+      await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+      const address = server.address();
+      if (address === null || typeof address === 'string') throw new Error('fixture server has no address');
+      const liveProvider = new AnthropicChatProvider({ model: 'fixture', apiKey: 'YOUR_API_KEY', baseUrl: `http://127.0.0.1:${address.port}/v1` });
+      class FixtureRegistry extends ProtocolAdapterRegistry {
+        override createChatProvider(): ChatProvider { return liveProvider; }
+      }
+      const ctx = createTestAgent(permissionModeServices('yolo'), appService(IProtocolAdapterRegistry, new FixtureRegistry()), {
+        initialConfig: { retry: { retryPartialResponses: false, policies: [{ match: '.*', backoff: 1 }] } },
+      });
+      try {
+        await ctx.rpc.prompt({ input: [{ type: 'text', text: 'Reply cleanly.' }] });
+        await ctx.untilTurnEnd();
+        const wire = ctx.allEvents.filter(entry => entry.type === '[wire]');
+        if (mode === 'empty-thinking') {
+          expect(requests).toBe(2);
+          expect(wire.find(entry => entry.event === 'turn.ended')?.args).toMatchObject({ reason: 'completed' });
+          expect(wire.filter(entry => entry.event === 'turn.step.retrying')).toHaveLength(1);
+        } else {
+          expect(requests).toBe(1);
+          expect(wire.find(entry => entry.event === 'turn.ended')?.args).toMatchObject({ reason: 'failed' });
+          expect(wire.filter(entry => entry.event === 'turn.step.retrying')).toHaveLength(0);
+        }
+      } finally {
+        await ctx.dispose();
+        server.closeAllConnections();
+        await new Promise<void>(resolve => server.close(() => resolve()));
+      }
+    }
   });
 
   it.each([

@@ -1,6 +1,9 @@
+import Anthropic from '@anthropic-ai/sdk';
 import { describe, expect, it } from 'vitest';
+import { generate } from '#/kosong/contract/generate';
 import type { Message } from '#/kosong/contract/message';
 import type { Tool } from '#/kosong/contract/tool';
+import { AnthropicChatProvider } from '#/kosong/provider/bases/anthropic/anthropic';
 import {
   projectDynamicToolSchemas,
   type RawBridgeCallRecord,
@@ -22,6 +25,14 @@ const bridgeTools: readonly Tool[] = [
   { name: 'browser__agent_browser_snapshot', description: 'Snapshot.', parameters: { type: 'object' }, deferred: true },
   { name: 'custom_deferred_tool', description: 'Deferred tool.', parameters: { type: 'object' }, deferred: true },
 ];
+const callTool: Tool = { name: 'CallTool', description: 'Run loaded tool.', parameters: { type: 'object' } };
+const readTool: Tool = { name: 'Read', description: 'Read file.', parameters: { type: 'object' } };
+const deferredPluginTool: Tool = {
+  name: 'plugin__kiki_bilibili__bilibili_discover',
+  description: 'Discover videos.',
+  parameters: { type: 'object' },
+  deferred: true,
+};
 
 describe('projectDynamicToolSchemas', () => {
   it.each(['openai', 'openai_responses', 'anthropic'] as const)('%s renders each loaded schema as one stable chronological message', (protocol) => {
@@ -74,7 +85,7 @@ describe('projectDynamicToolSchemas', () => {
           id: 'tc-plugin',
           name: 'plugin__records__discover',
           arguments: '{"query":"alpha"}',
-          extras: { anthropic_tool_signature: 'sig-plugin-1' },
+          extras: { anthropic_tool_signature: 'sig-plugin-1', thought_signature_b64: 'thought-1' },
         },
         {
           type: 'function',
@@ -128,7 +139,7 @@ describe('projectDynamicToolSchemas', () => {
         id: 'tc-plugin',
         name: 'CallTool',
         arguments: '{"name":"plugin__records__discover","arguments":{"query":"alpha"}}',
-        extras: { anthropic_tool_signature: 'sig-plugin-1' },
+        extras: { anthropic_tool_signature: 'sig-plugin-1', thought_signature_b64: 'thought-1' },
       },
       {
         type: 'function',
@@ -383,5 +394,145 @@ describe('projectDynamicToolSchemas', () => {
     expect('extras' in (projected[0]?.toolCalls[1] ?? {})).toBe(false);
     expect(projectDynamicToolSchemas([assistant], 'openai', true, bridgeTools, rawBridgeCalls)).toBeInstanceOf(Array);
     expect(projectDynamicToolSchemas([assistant], 'openai', true, bridgeTools, rawBridgeCalls)[0]).toBe(assistant);
+  });
+
+  it('rewraps historically disabled dynamic tools without wrapping bare mistakes or malformed arguments', () => {
+    const assistant: Message = {
+      role: 'assistant',
+      content: [],
+      toolCalls: [
+        { type: 'function', id: 'tc-old', name: 'custom_old_run', arguments: '{"step":1}' },
+        { type: 'function', id: 'tc-bad-json', name: 'custom_old_run', arguments: '{not-json' },
+        { type: 'function', id: 'tc-array', name: 'custom_old_run', arguments: '[1,2]' },
+        { type: 'function', id: 'tc-bare', name: 'bilibili_discover', arguments: '{"q":"x"}' },
+      ],
+    };
+
+    const projected = projectDynamicToolSchemas(
+      [assistant],
+      'anthropic',
+      false,
+      [readTool, callTool],
+      undefined,
+      new Set(['custom_old_run']),
+    );
+
+    expect(projected[0]?.toolCalls).toEqual([
+      {
+        type: 'function',
+        id: 'tc-old',
+        name: 'CallTool',
+        arguments: JSON.stringify({ name: 'custom_old_run', arguments: { step: 1 } }),
+      },
+      assistant.toolCalls[1],
+      assistant.toolCalls[2],
+      assistant.toolCalls[3],
+    ]);
+  });
+
+  it('keeps Anthropic message threads on continue across CallTool unwrap and rewrap even when server returns reversed JSON key order', async () => {
+    const sentBodies: Array<Record<string, unknown>> = [];
+    let callIndex = 0;
+    const provider = new AnthropicChatProvider({
+      model: 'claude-sonnet-4-6',
+      apiKey: 'YOUR_API_KEY',
+      baseUrl: 'https://api.anthropic.com',
+      stream: false,
+      defaultMaxTokens: 1024,
+      anthropicMessageThreads: { mode: 'auto' },
+      clientFactory: () => new Anthropic({
+        apiKey: 'YOUR_API_KEY',
+        baseURL: 'https://api.anthropic.com',
+        maxRetries: 0,
+        fetch: async (input, init) => {
+          sentBodies.push(JSON.parse(await new Request(input, init).text()) as Record<string, unknown>);
+          callIndex += 1;
+          const payload = callIndex === 1
+            ? {
+                id: 'msg_calltool_1',
+                type: 'message',
+                role: 'assistant',
+                model: 'claude-sonnet-4-6',
+                stop_reason: 'tool_use',
+                stop_sequence: null,
+                usage: { input_tokens: 10, output_tokens: 5 },
+                content: [
+                  {
+                    type: 'tool_use',
+                    id: 'toolu_bili_1',
+                    name: 'CallTool',
+                    input: {
+                      arguments: { z: 2, a: 1 },
+                      name: deferredPluginTool.name,
+                    },
+                  },
+                ],
+              }
+            : {
+                id: 'msg_calltool_2',
+                type: 'message',
+                role: 'assistant',
+                model: 'claude-sonnet-4-6',
+                stop_reason: 'end_turn',
+                stop_sequence: null,
+                usage: { input_tokens: 12, output_tokens: 4 },
+                content: [{ type: 'text', text: 'done' }],
+              };
+          return new Response(JSON.stringify(payload), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        },
+      }),
+    });
+
+    const tools: readonly Tool[] = [readTool, callTool, deferredPluginTool];
+    const baseHistory: Message[] = [
+      user,
+      { role: 'system', content: [], toolCalls: [], tools: [deferredPluginTool] },
+    ];
+
+    const turn1 = await generate(
+      provider,
+      'stable system',
+      [...tools],
+      [...projectDynamicToolSchemas(baseHistory, 'anthropic', false, tools)],
+      undefined,
+      { threadScopeKey: 'sess-calltool\0main' },
+    );
+    expect(sentBodies[0]?.['thread']).toEqual({ type: 'create' });
+
+    const unwrappedCall = turn1.message.toolCalls[0]!;
+    const parsedCall = JSON.parse(unwrappedCall.arguments!) as { name: string; arguments: Record<string, unknown> };
+    const storedAssistant: Message = {
+      ...turn1.message,
+      toolCalls: [
+        {
+          ...unwrappedCall,
+          name: parsedCall.name,
+          arguments: JSON.stringify(parsedCall.arguments),
+        },
+      ],
+    };
+    const toolResult: Message = {
+      role: 'tool',
+      toolCallId: unwrappedCall.id,
+      content: [{ type: 'text', text: 'ok' }],
+      toolCalls: [],
+    };
+    const turn2History = [...baseHistory, storedAssistant, toolResult];
+
+    await generate(
+      provider,
+      'stable system',
+      [...tools],
+      [...projectDynamicToolSchemas(turn2History, 'anthropic', false, tools)],
+      undefined,
+      { threadScopeKey: 'sess-calltool\0main' },
+    );
+    expect(sentBodies[1]?.['thread']).toEqual({
+      type: 'continue',
+      previous_message_id: 'msg_calltool_1',
+    });
   });
 });
