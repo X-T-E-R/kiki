@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { chmod, link, lstat, mkdir, open, readdir, readFile, rename, rm, rmdir, stat, unlink } from 'node:fs/promises';
-import { DatabaseSync } from 'node:sqlite';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { dirname, join, relative, resolve } from 'pathe';
 
@@ -18,13 +17,17 @@ import {
   REPLAY_CHECKPOINT_SUBSCOPE,
   rehydrateColdReplayCheckpoint,
   slimColdReplayCheckpoint,
+  type SlimReplayCheckpointResult,
 } from '#/session/replayCheckpointArchive';
 import { REPLAY_ABI_VERSION } from '#/state/eventDispatcherService';
+
+import { checkSqliteSuccessorReady, type SqliteSuccessorCheckResult } from './sqliteSuccessorCheck';
+
+export { checkSqliteSuccessorReady, type SqliteSuccessorCheckResult };
 
 const STREAM_CHUNK_BYTES = 64 * 1024;
 const QUARANTINE_RETENTION_DAYS = 14;
 const DEFAULT_SLIM_MIN_AGE_DAYS = 30;
-const SQLITE_MAGIC = Buffer.from('SQLite format 3\0', 'ascii');
 const TERMINAL_AGENT_STATUSES = new Set(['completed', 'failed', 'cancelled', 'killed']);
 const QUARANTINE_RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u;
 
@@ -34,16 +37,19 @@ export const RETIRED_STORAGE_ALLOWLIST = [
     relativePath: 'cache/query-store-v3',
     successorRelativePath: 'cache/query-store-sqlite-v1/index.sqlite',
     kind: 'query_store_legacy',
+    autoQuarantineEligible: false,
   },
   {
     relativePath: 'cache/query-store-v4',
     successorRelativePath: 'cache/query-store-sqlite-v1/index.sqlite',
     kind: 'query_store_legacy',
+    autoQuarantineEligible: false,
   },
   {
     relativePath: 'search-index',
     successorRelativePath: 'search-index-v2/index.sqlite',
     kind: 'search_index_legacy',
+    autoQuarantineEligible: true,
   },
 ] as const;
 
@@ -151,12 +157,29 @@ export interface StorageDeduplicateReport {
   readonly items: readonly DeduplicateItemRecord[];
 }
 
+/** Async checker verifying that a retired root's SQLite successor database is present and passes `PRAGMA quick_check`. */
+export type SqliteSuccessorChecker = (
+  homeDir: string,
+  successorRelativePath: string,
+  signal?: AbortSignal,
+) => Promise<SqliteSuccessorCheckResult>;
+
+/** Async executor performing lossless replay checkpoint slimming for one agent directory. */
+export type CheckpointSlimmer = (
+  agentDir: string,
+  lightweightStateNames: ReadonlySet<string>,
+  expectedAbi: number,
+  signal?: AbortSignal,
+) => Promise<SlimReplayCheckpointResult>;
+
 /** Options controlling `cleanRetired()` execution. */
 export interface StorageCleanRetiredOptions {
   readonly apply?: boolean;
   readonly purgeQuarantine?: boolean;
   readonly rollbackRunId?: string;
   readonly minQuarantineAgeDays?: number;
+  readonly onlyAutoEligible?: boolean;
+  readonly checkSqliteSuccessor?: SqliteSuccessorChecker;
   readonly signal?: AbortSignal;
 }
 
@@ -234,6 +257,7 @@ export interface SessionCheckpointSlimOptions {
   readonly now?: number;
   readonly maxCheckpoints?: number;
   readonly deadlineMs?: number;
+  readonly slimCheckpoint?: CheckpointSlimmer;
   readonly signal?: AbortSignal;
 }
 
@@ -355,50 +379,6 @@ async function verifyColdRangeRead(filePath: string, expectedSize: number, expec
   }
   const actualSha = await digestFileSha256(filePath, signal).catch(() => undefined);
   return actualSha === expectedSha256;
-}
-
-async function checkSqliteSuccessorReady(
-  homeDir: string,
-  successorRelativePath: string,
-): Promise<{ readonly ready: boolean; readonly reason?: string }> {
-  const fullPath = join(homeDir, successorRelativePath);
-  const info = await lstat(fullPath).catch(() => undefined);
-  if (info === undefined || info.isSymbolicLink() || !info.isFile()) {
-    return { ready: false, reason: 'successor_missing' };
-  }
-  if (info.size < 100) {
-    return { ready: false, reason: 'successor_too_small' };
-  }
-  const handle = await open(fullPath, 'r').catch(() => undefined);
-  if (handle === undefined) {
-    return { ready: false, reason: 'successor_unreadable' };
-  }
-  try {
-    const header = Buffer.alloc(16);
-    const { bytesRead } = await handle.read(header, 0, 16, 0);
-    if (bytesRead !== 16 || !header.equals(SQLITE_MAGIC)) {
-      return { ready: false, reason: 'successor_invalid_sqlite_header' };
-    }
-  } finally {
-    await handle.close();
-  }
-  let db: DatabaseSync | undefined;
-  try {
-    db = new DatabaseSync(fullPath, { readOnly: true });
-    const checkRow = db.prepare('PRAGMA quick_check').get() as { readonly quick_check?: string } | undefined;
-    if (checkRow?.quick_check !== 'ok') {
-      return { ready: false, reason: 'successor_quick_check_failed' };
-    }
-    const tablesRow = db.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table'").get() as { readonly count?: number } | undefined;
-    if (typeof tablesRow?.count !== 'number' || tablesRow.count < 1) {
-      return { ready: false, reason: 'successor_schema_empty' };
-    }
-    return { ready: true };
-  } catch {
-    return { ready: false, reason: 'successor_sqlite_unreadable' };
-  } finally {
-    db?.close();
-  }
 }
 
 function isEnoentError(error: unknown): boolean {
@@ -650,7 +630,8 @@ export async function slimSessionColdCheckpoints(
     }
     eligibleCount += 1;
     originalBytes += primaryInfo.size;
-    const res = await slimColdReplayCheckpoint(agentDir, LIGHTWEIGHT_STATE_NAMES, REPLAY_ABI_VERSION, signal);
+    const runSlim = options.slimCheckpoint ?? slimColdReplayCheckpoint;
+    const res = await runSlim(agentDir, LIGHTWEIGHT_STATE_NAMES, REPLAY_ABI_VERSION, signal);
     if (res.status === 'slimmed') {
       slimmedCount += 1;
       slimmedBytes += res.projectionBytes + res.archiveBytes;
@@ -1339,15 +1320,20 @@ export class StorageGovernanceService {
   async cleanRetired(options: StorageCleanRetiredOptions = {}): Promise<StorageCleanRetiredReport> {
     const signal = options.signal;
     signal?.throwIfAborted();
+    const checkSuccessor = options.checkSqliteSuccessor ?? checkSqliteSuccessorReady;
     if (options.rollbackRunId !== undefined) {
       return this.rollbackRetiredQuarantine(options.rollbackRunId, options.apply === true, signal);
     }
     if (options.purgeQuarantine === true) {
       const requestedDays = options.minQuarantineAgeDays ?? QUARANTINE_RETENTION_DAYS;
       const effectiveDays = Math.max(QUARANTINE_RETENTION_DAYS, requestedDays);
-      return this.purgeExpiredQuarantine(options.apply === true, effectiveDays, signal);
+      return this.purgeExpiredQuarantine(options.apply === true, effectiveDays, checkSuccessor, signal);
     }
     const apply = options.apply === true;
+    const allowlist =
+      options.onlyAutoEligible === true
+        ? RETIRED_STORAGE_ALLOWLIST.filter((entry) => entry.autoQuarantineEligible)
+        : RETIRED_STORAGE_ALLOWLIST;
     const items: CleanRetiredItemResult[] = [];
     const plannedCandidates: Array<{
       readonly entry: RetiredStorageAllowlistEntry;
@@ -1357,7 +1343,7 @@ export class StorageGovernanceService {
     }> = [];
     let quarantinedBytes = 0;
 
-    for (const entry of RETIRED_STORAGE_ALLOWLIST) {
+    for (const entry of allowlist) {
       signal?.throwIfAborted();
       const targetPath = resolve(this.homeDir, entry.relativePath);
       if (!isInsideHome(this.homeDir, targetPath)) {
@@ -1388,7 +1374,7 @@ export class StorageGovernanceService {
         files = 1;
         bytes = rootInfo.size;
       }
-      const successor = await checkSqliteSuccessorReady(this.homeDir, entry.successorRelativePath);
+      const successor = await checkSuccessor(this.homeDir, entry.successorRelativePath, signal);
       if (!successor.ready) {
         items.push({
           relativePath: entry.relativePath,
@@ -1766,6 +1752,7 @@ export class StorageGovernanceService {
   private async purgeExpiredQuarantine(
     apply: boolean,
     minAgeDays: number,
+    checkSuccessor: SqliteSuccessorChecker,
     signal?: AbortSignal,
   ): Promise<StorageCleanRetiredReport> {
     const manifestsDir = resolve(this.homeDir, 'store', 'storage-governance', 'quarantine');
@@ -1822,7 +1809,7 @@ export class StorageGovernanceService {
           });
           continue;
         }
-        const successor = await checkSqliteSuccessorReady(this.homeDir, validated.allowlisted.successorRelativePath);
+        const successor = await checkSuccessor(this.homeDir, validated.allowlisted.successorRelativePath, signal);
         if (!successor.ready) {
           remainingEntries.push(entry);
           items.push({

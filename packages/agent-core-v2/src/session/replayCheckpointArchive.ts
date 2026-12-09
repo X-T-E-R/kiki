@@ -421,6 +421,7 @@ export async function slimColdReplayCheckpoint(
       reclaimedBytes: 0,
     };
   }
+  signal?.throwIfAborted();
   const decodedFull = decodeReplayCheckpointGraph(envelope.graph) as {
     readonly states?: readonly { readonly name: string; readonly value: unknown; readonly meta: unknown }[];
   };
@@ -435,11 +436,14 @@ export async function slimColdReplayCheckpoint(
       reclaimedBytes: 0,
     };
   }
+  signal?.throwIfAborted();
   const projectedEntries = decodedFull.states.filter((entry) => lightweightStateNames.has(entry.name));
   const projectedGraph = encodeReplayCheckpointGraph({ states: projectedEntries });
   const originalSha256 = createHash('sha256').update(rawBytes).digest('hex');
+  signal?.throwIfAborted();
   const { archiveKey, compressed } = compressArchiveBytes(rawBytes);
 
+  signal?.throwIfAborted();
   const roundTrip = decompressArchiveBytes(compressed, archiveKey);
   if (
     roundTrip.byteLength !== originalBytes ||
@@ -487,50 +491,62 @@ export async function slimColdReplayCheckpoint(
   signal?.throwIfAborted();
   const archivePath = join(ckptDir, archiveKey);
   const projectionPath = join(ckptDir, COLD_CHECKPOINT_PROJECTION_KEY);
-  await writeFileAtomicDurable(archivePath, compressed);
-  await writeFileAtomicDurable(projectionPath, projectionBytes);
-
-  const verifiedArchive = decompressArchiveBytes(await readFile(archivePath), archiveKey);
-  if (
-    verifiedArchive.byteLength !== originalBytes ||
-    createHash('sha256').update(verifiedArchive).digest('hex') !== originalSha256
-  ) {
-    await unlink(projectionPath).catch(() => undefined);
-    await unlink(archivePath).catch(() => undefined);
-    return {
-      agentDir,
-      status: 'skipped',
-      reason: 'post_write_verification_failed',
-      originalBytes,
-      projectionBytes: 0,
-      archiveBytes: 0,
-      reclaimedBytes: 0,
-    };
-  }
-  let projectionReadbackOk = false;
   try {
-    const readbackParsed = JSON.parse(textDecoder.decode(await readFile(projectionPath)));
-    if (isColdCheckpointProjection(readbackParsed) && readbackParsed.replayAbi === expectedAbi) {
-      decodeReplayCheckpointStates(readbackParsed.projectedGraph, new Set(readbackParsed.projectedStateNames));
-      projectionReadbackOk = true;
-    }
-  } catch {
-    projectionReadbackOk = false;
-  }
-  if (!projectionReadbackOk) {
-    await unlink(projectionPath).catch(() => undefined);
-    await unlink(archivePath).catch(() => undefined);
-    return {
-      agentDir,
-      status: 'skipped',
-      reason: 'projection_readback_failed',
-      originalBytes,
-      projectionBytes: 0,
-      archiveBytes: 0,
-      reclaimedBytes: 0,
-    };
-  }
+    await writeFileAtomicDurable(archivePath, compressed);
+    signal?.throwIfAborted();
+    await writeFileAtomicDurable(projectionPath, projectionBytes);
+    signal?.throwIfAborted();
 
+    const verifiedArchive = decompressArchiveBytes(await readFile(archivePath), archiveKey);
+    signal?.throwIfAborted();
+    if (
+      verifiedArchive.byteLength !== originalBytes ||
+      createHash('sha256').update(verifiedArchive).digest('hex') !== originalSha256
+    ) {
+      await unlink(projectionPath).catch(() => undefined);
+      await unlink(archivePath).catch(() => undefined);
+      return {
+        agentDir,
+        status: 'skipped',
+        reason: 'post_write_verification_failed',
+        originalBytes,
+        projectionBytes: 0,
+        archiveBytes: 0,
+        reclaimedBytes: 0,
+      };
+    }
+    let projectionReadbackOk = false;
+    try {
+      const readbackParsed = JSON.parse(textDecoder.decode(await readFile(projectionPath)));
+      if (isColdCheckpointProjection(readbackParsed) && readbackParsed.replayAbi === expectedAbi) {
+        decodeReplayCheckpointStates(readbackParsed.projectedGraph, new Set(readbackParsed.projectedStateNames));
+        projectionReadbackOk = true;
+      }
+    } catch {
+      projectionReadbackOk = false;
+    }
+    if (!projectionReadbackOk) {
+      await unlink(projectionPath).catch(() => undefined);
+      await unlink(archivePath).catch(() => undefined);
+      return {
+        agentDir,
+        status: 'skipped',
+        reason: 'projection_readback_failed',
+        originalBytes,
+        projectionBytes: 0,
+        archiveBytes: 0,
+        reclaimedBytes: 0,
+      };
+    }
+
+    signal?.throwIfAborted();
+  } catch (error) {
+    if (signal?.aborted) {
+      await unlink(projectionPath).catch(() => undefined);
+      await unlink(archivePath).catch(() => undefined);
+    }
+    throw error;
+  }
   await unlink(primaryPath);
   return {
     agentDir,

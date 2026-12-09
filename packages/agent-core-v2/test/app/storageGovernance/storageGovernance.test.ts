@@ -361,4 +361,60 @@ describe('StorageGovernanceService safety hardening', () => {
 
     await expect(governance.cleanRetired({ rollbackRunId: '../escape', apply: false })).rejects.toThrow('Invalid quarantine run id');
   });
+
+  it('restricts onlyAutoEligible cleanRetired to search-index, skips successor check when absent, and preserves manual cleanup for legacy query stores', async () => {
+    const homeDir = await makeTempDir('kiki-sg-auto-eligible-');
+    const searchRetired = join(homeDir, 'search-index');
+    const queryV3Retired = join(homeDir, 'cache', 'query-store-v3');
+    const queryV4Retired = join(homeDir, 'cache', 'query-store-v4');
+    await mkdir(searchRetired, { recursive: true });
+    await mkdir(queryV3Retired, { recursive: true });
+    await mkdir(queryV4Retired, { recursive: true });
+    await writeFile(join(searchRetired, 'legacy.bin'), Buffer.alloc(1024, 0x11));
+    await writeFile(join(queryV3Retired, 'legacy-v3.db'), Buffer.alloc(2048, 0x22));
+    await writeFile(join(queryV4Retired, 'legacy-v4.db'), Buffer.alloc(3072, 0x33));
+
+    await mkdir(join(homeDir, 'search-index-v2'), { recursive: true });
+    await mkdir(join(homeDir, 'cache', 'query-store-sqlite-v1'), { recursive: true });
+    createValidSqliteDb(join(homeDir, 'search-index-v2', 'index.sqlite'));
+    createValidSqliteDb(join(homeDir, 'cache', 'query-store-sqlite-v1', 'index.sqlite'));
+
+    const checkedSuccessors: string[] = [];
+    const governance = new StorageGovernanceService(homeDir);
+    const autoReport = await governance.cleanRetired({
+      apply: true,
+      onlyAutoEligible: true,
+      checkSqliteSuccessor: async (targetHome, relPath, signal) => {
+        checkedSuccessors.push(relPath);
+        const { checkSqliteSuccessorReady } = await import('#/app/storageGovernance/sqliteSuccessorCheck');
+        return checkSqliteSuccessorReady(targetHome, relPath, signal);
+      },
+    });
+
+    expect(autoReport.items.map((item) => item.relativePath)).toEqual(['search-index']);
+    expect(autoReport.items[0]?.status).toBe('quarantined');
+    expect(checkedSuccessors).toEqual(['search-index-v2/index.sqlite']);
+    await expect(stat(searchRetired)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect((await stat(join(queryV3Retired, 'legacy-v3.db'))).size).toBe(2048);
+    expect((await stat(join(queryV4Retired, 'legacy-v4.db'))).size).toBe(3072);
+
+    checkedSuccessors.length = 0;
+    const secondAutoReport = await governance.cleanRetired({
+      apply: true,
+      onlyAutoEligible: true,
+      checkSqliteSuccessor: async (targetHome, relPath, signal) => {
+        checkedSuccessors.push(relPath);
+        const { checkSqliteSuccessorReady } = await import('#/app/storageGovernance/sqliteSuccessorCheck');
+        return checkSqliteSuccessorReady(targetHome, relPath, signal);
+      },
+    });
+    expect(secondAutoReport.items).toEqual([{ relativePath: 'search-index', bytes: 0, files: 0, status: 'absent' }]);
+    expect(checkedSuccessors).toEqual([]);
+
+    const manualReport = await governance.cleanRetired({ apply: true });
+    expect(manualReport.items.find((item) => item.relativePath === 'cache/query-store-v3')?.status).toBe('quarantined');
+    expect(manualReport.items.find((item) => item.relativePath === 'cache/query-store-v4')?.status).toBe('quarantined');
+    await expect(stat(queryV3Retired)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(stat(queryV4Retired)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
 });

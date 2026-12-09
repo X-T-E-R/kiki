@@ -19,7 +19,8 @@ import {
 } from './wireJournalTask';
 import { executeWireGoalScan, type WireGoalScanOperation } from './goalScanTask';
 import { parseThreadTurnRecord } from '#/app/threadCommunication/threadTurnRecord';
-import { readCheckpointStatesFromPath } from '#/session/replayCheckpointArchive';
+import { checkSqliteSuccessorReady } from '#/app/storageGovernance/sqliteSuccessorCheck';
+import { readCheckpointStatesFromPath, slimColdReplayCheckpoint } from '#/session/replayCheckpointArchive';
 import {
   REPLAY_ABI_VERSION,
   type ReplayCheckpointWire,
@@ -44,6 +45,17 @@ export type CpuOperation =
   | { readonly type: 'wire.threadTurnRecord'; readonly input: MessagePort }
   | WireGoalScanOperation
   | { readonly type: 'checkpoint.read'; readonly path: string; readonly names: readonly string[] }
+  | {
+      readonly type: 'checkpoint.slim';
+      readonly agentDir: string;
+      readonly lightweightStateNames: readonly string[];
+      readonly expectedAbi: number;
+    }
+  | {
+      readonly type: 'storage.checkSqliteSuccessor';
+      readonly homeDir: string;
+      readonly successorRelativePath: string;
+    }
   | FileLineRangeOperation
   | { readonly type: 'file.tailRange'; readonly path: string; readonly options: Omit<TailRangeOptions, 'signal'> }
   | { readonly type: 'workspace.pathFilter'; readonly root: string; readonly paths: readonly string[] }
@@ -104,6 +116,15 @@ export async function executeCpuOperation(operation: CpuOperation, signal?: Abor
     case 'wire.parseJournalStream': return executeWireParseJournalStream(operation, signal);
     case 'wire.goalScan': return executeWireGoalScan(operation, signal);
     case 'checkpoint.read': return readCheckpointStatesFromFile(operation.path, operation.names, signal);
+    case 'checkpoint.slim':
+      return slimColdReplayCheckpoint(
+        operation.agentDir,
+        new Set(operation.lightweightStateNames),
+        operation.expectedAbi,
+        signal,
+      );
+    case 'storage.checkSqliteSuccessor':
+      return checkSqliteSuccessorReady(operation.homeDir, operation.successorRelativePath, signal);
     case 'wire.threadTurnRecord': {
       const chunks: string[] = [];
       for await (const chunk of decodeWireInput(operation.input, signal)) {

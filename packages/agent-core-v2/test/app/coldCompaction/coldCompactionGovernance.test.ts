@@ -3,11 +3,15 @@ import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from '
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { resolve as normalizePath } from 'pathe';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { Emitter } from '#/_base/event';
 import type { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import { ColdCompactionService } from '#/app/coldCompaction/coldCompactionService';
+import type { ICpuWorkerService } from '#/app/cpuWorker/cpuWorkerService';
+import type { CpuRequestOptions } from '#/app/cpuWorker/host';
+import { createCpuPool } from '#/app/cpuWorker/runtime';
 import type { ISessionIndex, SessionSummary } from '#/app/sessionIndex/sessionIndex';
 import type { ISessionManager } from '#/app/sessionManager/sessionManager';
 import { JsonAtomicDocumentStore } from '#/persistence/backends/node-fs/atomicDocumentStore';
@@ -33,6 +37,32 @@ async function makeTempDir(prefix: string): Promise<string> {
   return dir;
 }
 
+interface RecordedCpuCall {
+  readonly operation: Record<string, unknown>;
+  readonly options?: CpuRequestOptions;
+}
+
+function createTrackedCpuWorkers(): {
+  readonly workers: ICpuWorkerService;
+  readonly calls: RecordedCpuCall[];
+  readonly close: () => Promise<void>;
+} {
+  const pool = createCpuPool({ maxWorkers: 2, warmWorkers: 1 });
+  const calls: RecordedCpuCall[] = [];
+  const workers: ICpuWorkerService = {
+    _serviceBrand: undefined,
+    request<T>(operation: unknown, options?: CpuRequestOptions): Promise<T> {
+      calls.push({ operation: operation as Record<string, unknown>, options });
+      return pool.request<T>(operation, options);
+    },
+  };
+  return {
+    workers,
+    calls,
+    close: () => pool.close(),
+  };
+}
+
 function createValidSqliteDb(dbPath: string): void {
   const db = new DatabaseSync(dbPath);
   db.exec('CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO docs (body) VALUES (\'ok\');');
@@ -42,8 +72,8 @@ function createValidSqliteDb(dbPath: string): void {
 async function writeAgentWithCheckpoint(
   agentDir: string,
   mtimeMs: number,
-  options: { readonly largeWire?: boolean } = {},
-): Promise<{ readonly originalSha256: string; readonly wireBytes: Buffer; readonly wireMtimeMs: number }> {
+  options: { readonly largeWire?: boolean; readonly messageCount?: number; readonly messageBytes?: number } = {},
+): Promise<{ readonly originalSha256: string; readonly originalBytes: number; readonly wireBytes: Buffer; readonly wireMtimeMs: number }> {
   const ckptDir = join(agentDir, REPLAY_CHECKPOINT_SUBSCOPE);
   await mkdir(ckptDir, { recursive: true });
   const wireBytes = options.largeWire
@@ -59,10 +89,17 @@ async function writeAgentWithCheckpoint(
   await utimes(wirePath, stamped, stamped);
   const wireStat = await stat(wirePath);
 
+  const messageCount = options.messageCount ?? 100;
+  const messageBytes = options.messageBytes ?? 2048;
   const largeContext = {
-    messages: Array.from({ length: 100 }, (_, i) => ({
+    messages: Array.from({ length: messageCount }, (_, i) => ({
       role: 'assistant',
-      content: [{ type: 'text', text: `cold leaf checkpoint block ${i} ${'k'.repeat(2048)}` }],
+      content: [
+        {
+          type: 'text',
+          text: `cold leaf checkpoint block ${i} ${(i.toString(36).padStart(4, '0') + 'k'.repeat(60)).repeat(Math.max(1, Math.ceil(messageBytes / 64))).slice(0, messageBytes)}`,
+        },
+      ],
     })),
   };
   const graph = encodeReplayCheckpointGraph({
@@ -102,6 +139,7 @@ async function writeAgentWithCheckpoint(
   await utimes(primaryPath, stamped, stamped);
   return {
     originalSha256: createHash('sha256').update(raw).digest('hex'),
+    originalBytes: raw.byteLength,
     wireBytes,
     wireMtimeMs: wireStat.mtimeMs,
   };
@@ -120,6 +158,7 @@ describe('ColdCompactionService automated checkpoint slimming and retired-root q
     const homeDir = await makeTempDir('kiki-cc-age-');
     const storage = new FileStorageService(homeDir);
     const docs = new JsonAtomicDocumentStore(storage);
+    const cpu = createTrackedCpuWorkers();
     let service: ColdCompactionService | undefined;
     try {
       const wsId = 'wd_cc';
@@ -164,19 +203,27 @@ describe('ColdCompactionService automated checkpoint slimming and retired-root q
 
       let slimMinAgeDays = 7;
       const configChanged = new Emitter<{ readonly domain: string }>();
-      service = new ColdCompactionService(bootstrap, storage, index, manager, {
-        get: () => ({
-          enabled: false,
-          minIdleAgeMs: 1_800_000,
-          maxSessionsPerSweep: 4,
-          reclaimSparse: true,
-          slimCheckpoints: true,
-          slimCheckpointMinAgeDays: slimMinAgeDays,
-          maxSlimCheckpointsPerSweep: 16,
-          quarantineRetiredRoots: false,
-        }),
-        onDidSectionChange: configChanged.event,
-      } as never);
+      service = new ColdCompactionService(
+        bootstrap,
+        storage,
+        index,
+        manager,
+        {
+          get: () => ({
+            enabled: false,
+            minIdleAgeMs: 1_800_000,
+            maxSessionsPerSweep: 4,
+            reclaimSparse: true,
+            slimCheckpoints: true,
+            slimCheckpointMinAgeDays: slimMinAgeDays,
+            maxSlimCheckpointsPerSweep: 16,
+            quarantineRetiredRoots: false,
+          }),
+          onDidSectionChange: configChanged.event,
+        } as never,
+        undefined,
+        cpu.workers,
+      );
 
       const pass1 = await service.runIdlePass(4);
       expect(pass1).toBe(1);
@@ -198,6 +245,10 @@ describe('ColdCompactionService automated checkpoint slimming and retired-root q
       expect(pass3Aged).toBe(1);
       expect(service.status().checkpointsSlimmed).toBe(1);
       expect(service.status().checkpointBytesReclaimed).toBeGreaterThan(0);
+      expect(cpu.calls).toHaveLength(1);
+      expect(cpu.calls[0]?.operation['type']).toBe('checkpoint.slim');
+      expect(cpu.calls[0]?.options?.priority).toBe('low');
+      expect(cpu.calls[0]?.options?.signal).toBeInstanceOf(AbortSignal);
 
       const ckptFiles = await readdir(join(leafDir, REPLAY_CHECKPOINT_SUBSCOPE));
       expect(ckptFiles).toContain(COLD_CHECKPOINT_PROJECTION_KEY);
@@ -222,6 +273,7 @@ describe('ColdCompactionService automated checkpoint slimming and retired-root q
       expect(createHash('sha256').update(restoredRaw).digest('hex')).toBe(seeded.originalSha256);
     } finally {
       await service?.dispose();
+      await cpu.close();
       await storage.close();
     }
   }, 30_000);
@@ -229,6 +281,7 @@ describe('ColdCompactionService automated checkpoint slimming and retired-root q
   it('skips main, delegator, non-terminal, private, ephemeral, live, and execution-control-blocked sessions while respecting sweep caps and foreground preemption', async () => {
     const homeDir = await makeTempDir('kiki-cc-guards-');
     const storage = new FileStorageService(homeDir);
+    const cpu = createTrackedCpuWorkers();
     let service: ColdCompactionService | undefined;
     try {
       const wsId = 'wd_guard';
@@ -323,18 +376,26 @@ describe('ColdCompactionService automated checkpoint slimming and retired-root q
         get: (id: string) => (id === 'sess_live' ? ({ id: 'sess_live' } as never) : undefined),
       } as unknown as ISessionManager;
 
-      service = new ColdCompactionService(bootstrap, storage, index, manager, {
-        get: () => ({
-          enabled: false,
-          minIdleAgeMs: 1_800_000,
-          maxSessionsPerSweep: 10,
-          reclaimSparse: false,
-          slimCheckpoints: true,
-          slimCheckpointMinAgeDays: 7,
-          maxSlimCheckpointsPerSweep: 2,
-          quarantineRetiredRoots: false,
-        }),
-      } as never);
+      service = new ColdCompactionService(
+        bootstrap,
+        storage,
+        index,
+        manager,
+        {
+          get: () => ({
+            enabled: false,
+            minIdleAgeMs: 1_800_000,
+            maxSessionsPerSweep: 10,
+            reclaimSparse: false,
+            slimCheckpoints: true,
+            slimCheckpointMinAgeDays: 7,
+            maxSlimCheckpointsPerSweep: 2,
+            quarantineRetiredRoots: false,
+          }),
+        } as never,
+        undefined,
+        cpu.workers,
+      );
 
       willAccess.fire('sess_preempted');
 
@@ -357,30 +418,38 @@ describe('ColdCompactionService automated checkpoint slimming and retired-root q
       }
     } finally {
       await service?.dispose();
+      await cpu.close();
       await storage.close();
     }
   }, 30_000);
 
-  it('auto-quarantines allowlisted retired roots during idle sweeps only when SQLite successor passes quick_check without touching workspaces or usage caches', async () => {
+  it('auto-quarantines only search-index via low-priority CPU worker while leaving legacy Usage query stores, workspaces, and usage caches untouched', async () => {
     const homeDir = await makeTempDir('kiki-cc-retired-');
     const storage = new FileStorageService(homeDir);
+    const cpu = createTrackedCpuWorkers();
     let service: ColdCompactionService | undefined;
+    let secondService: ColdCompactionService | undefined;
     try {
       const workspaceFile = join(homeDir, 'workspaces', 'proj', 'keep.txt');
       const usageCacheFile = join(homeDir, 'cache', 'usage-read-model-v2', 'index.sqlite');
       const searchRetired = join(homeDir, 'search-index');
-      const queryRetired = join(homeDir, 'cache', 'query-store-v4');
+      const queryV3Retired = join(homeDir, 'cache', 'query-store-v3');
+      const queryV4Retired = join(homeDir, 'cache', 'query-store-v4');
       await mkdir(join(homeDir, 'workspaces', 'proj'), { recursive: true });
       await mkdir(join(homeDir, 'cache', 'usage-read-model-v2'), { recursive: true });
       await mkdir(searchRetired, { recursive: true });
-      await mkdir(queryRetired, { recursive: true });
+      await mkdir(queryV3Retired, { recursive: true });
+      await mkdir(queryV4Retired, { recursive: true });
       await writeFile(workspaceFile, 'workspace-keep', 'utf8');
       await writeFile(usageCacheFile, 'usage-keep', 'utf8');
       await writeFile(join(searchRetired, 'legacy.bin'), Buffer.alloc(1024, 0x10));
-      await writeFile(join(queryRetired, 'legacy.bin'), Buffer.alloc(2048, 0x20));
+      await writeFile(join(queryV3Retired, 'legacy-v3.bin'), Buffer.alloc(1536, 0x18));
+      await writeFile(join(queryV4Retired, 'legacy-v4.bin'), Buffer.alloc(2048, 0x20));
 
       await mkdir(join(homeDir, 'search-index-v2'), { recursive: true });
+      await mkdir(join(homeDir, 'cache', 'query-store-sqlite-v1'), { recursive: true });
       createValidSqliteDb(join(homeDir, 'search-index-v2', 'index.sqlite'));
+      createValidSqliteDb(join(homeDir, 'cache', 'query-store-sqlite-v1', 'index.sqlite'));
 
       const bootstrap = { homeDir, scope: (domain: string) => domain } as unknown as IBootstrapService;
       const index = {
@@ -389,16 +458,24 @@ describe('ColdCompactionService automated checkpoint slimming and retired-root q
       } as unknown as ISessionIndex;
       const manager = { get: () => undefined } as unknown as ISessionManager;
 
-      service = new ColdCompactionService(bootstrap, storage, index, manager, {
-        get: () => ({
-          enabled: false,
-          minIdleAgeMs: 1_800_000,
-          maxSessionsPerSweep: 1,
-          reclaimSparse: false,
-          slimCheckpoints: false,
-          quarantineRetiredRoots: true,
-        }),
-      } as never);
+      service = new ColdCompactionService(
+        bootstrap,
+        storage,
+        index,
+        manager,
+        {
+          get: () => ({
+            enabled: false,
+            minIdleAgeMs: 1_800_000,
+            maxSessionsPerSweep: 1,
+            reclaimSparse: false,
+            slimCheckpoints: false,
+            quarantineRetiredRoots: true,
+          }),
+        } as never,
+        undefined,
+        cpu.workers,
+      );
 
       expect((await stat(searchRetired)).isDirectory()).toBe(true);
       expect(service.status().retiredRootsQuarantined).toBe(0);
@@ -407,17 +484,177 @@ describe('ColdCompactionService automated checkpoint slimming and retired-root q
 
       expect(service.status().retiredRootsQuarantined).toBe(1);
       expect(service.status().retiredBytesQuarantined).toBe(1024);
+      expect(cpu.calls).toHaveLength(1);
+      expect(cpu.calls[0]?.operation).toEqual({
+        type: 'storage.checkSqliteSuccessor',
+        homeDir: normalizePath(homeDir),
+        successorRelativePath: 'search-index-v2/index.sqlite',
+      });
+      expect(cpu.calls[0]?.options?.priority).toBe('low');
+      expect(cpu.calls[0]?.options?.signal).toBeInstanceOf(AbortSignal);
       await expect(stat(searchRetired)).rejects.toMatchObject({ code: 'ENOENT' });
-      expect((await stat(queryRetired)).isDirectory()).toBe(true);
+      expect((await stat(join(queryV3Retired, 'legacy-v3.bin'))).size).toBe(1536);
+      expect((await stat(join(queryV4Retired, 'legacy-v4.bin'))).size).toBe(2048);
       expect(await readFile(workspaceFile, 'utf8')).toBe('workspace-keep');
       expect(await readFile(usageCacheFile, 'utf8')).toBe('usage-keep');
 
       const quarantineRuns = await readdir(join(homeDir, 'cache', '.quarantine-retired'));
       expect(quarantineRuns).toHaveLength(1);
       expect((await stat(join(homeDir, 'cache', '.quarantine-retired', quarantineRuns[0]!, 'search-index', 'legacy.bin'))).size).toBe(1024);
+
+      cpu.calls.length = 0;
+      secondService = new ColdCompactionService(
+        bootstrap,
+        storage,
+        index,
+        manager,
+        {
+          get: () => ({
+            enabled: false,
+            minIdleAgeMs: 1_800_000,
+            maxSessionsPerSweep: 1,
+            reclaimSparse: false,
+            slimCheckpoints: false,
+            quarantineRetiredRoots: true,
+          }),
+        } as never,
+        undefined,
+        cpu.workers,
+      );
+      await secondService.runIdlePass(1);
+      expect(cpu.calls).toHaveLength(0);
     } finally {
+      await secondService?.dispose();
       await service?.dispose();
+      await cpu.close();
       await storage.close();
     }
   }, 30_000);
+
+  it('offloads multi-MB checkpoint slimming onto real CPU worker threads without blocking main-thread timers and skips auto-work when cpuWorkers is absent', async () => {
+    const homeDir = await makeTempDir('kiki-cc-offload-');
+    const storage = new FileStorageService(homeDir);
+    const cpu = createTrackedCpuWorkers();
+    let withoutWorkers: ColdCompactionService | undefined;
+    let service: ColdCompactionService | undefined;
+    try {
+      const wsId = 'wd_offload';
+      const sessionId = 'sess_large_ckpt';
+      const sessionDir = join(homeDir, 'sessions', wsId, sessionId);
+      const oldMs = Date.now() - 10 * 86_400_000;
+      const leafDir = join(sessionDir, 'agents', 'leaf-big');
+      const seeded = await writeAgentWithCheckpoint(leafDir, oldMs, { messageCount: 640, messageBytes: 8192 });
+      expect(seeded.originalBytes).toBeGreaterThan(4 * 1024 * 1024);
+
+      await writeFile(
+        join(sessionDir, 'state.json'),
+        JSON.stringify({
+          id: sessionId,
+          workspaceId: wsId,
+          archived: false,
+          private: false,
+          createdAt: oldMs,
+          updatedAt: oldMs,
+          agents: {
+            main: { type: 'main' },
+            'leaf-big': {
+              type: 'sub',
+              status: 'completed',
+              taskId: 'task-big',
+              delegator: { kind: 'agent', agentId: 'main' },
+            },
+          },
+        }),
+        'utf8',
+      );
+      const searchRetired = join(homeDir, 'search-index');
+      await mkdir(searchRetired, { recursive: true });
+      await writeFile(join(searchRetired, 'legacy.bin'), Buffer.alloc(512, 0x33));
+      await mkdir(join(homeDir, 'search-index-v2'), { recursive: true });
+      createValidSqliteDb(join(homeDir, 'search-index-v2', 'index.sqlite'));
+
+      const summaries: SessionSummary[] = [
+        { id: sessionId, workspaceId: wsId, createdAt: oldMs, updatedAt: oldMs, archived: false, private: false },
+      ];
+      const bootstrap = { homeDir, scope: (domain: string) => domain } as unknown as IBootstrapService;
+      const index = {
+        get: async (id: string) => summaries.find((s) => s.id === id),
+        listRecent: async () => ({ items: summaries }),
+      } as unknown as ISessionIndex;
+      const manager = { get: () => undefined } as unknown as ISessionManager;
+
+      withoutWorkers = new ColdCompactionService(bootstrap, storage, index, manager, {
+        get: () => ({
+          enabled: false,
+          minIdleAgeMs: 1_800_000,
+          maxSessionsPerSweep: 4,
+          reclaimSparse: false,
+          slimCheckpoints: true,
+          slimCheckpointMinAgeDays: 7,
+          maxSlimCheckpointsPerSweep: 4,
+          quarantineRetiredRoots: true,
+        }),
+      } as never);
+      await withoutWorkers.runIdlePass(4);
+      expect(withoutWorkers.status().checkpointsSlimmed).toBe(0);
+      expect(withoutWorkers.status().retiredRootsQuarantined).toBe(0);
+      expect((await stat(join(leafDir, REPLAY_CHECKPOINT_SUBSCOPE, REPLAY_CHECKPOINT_PRIMARY_KEY))).isFile()).toBe(true);
+      expect((await stat(searchRetired)).isDirectory()).toBe(true);
+
+      service = new ColdCompactionService(
+        bootstrap,
+        storage,
+        index,
+        manager,
+        {
+          get: () => ({
+            enabled: false,
+            minIdleAgeMs: 1_800_000,
+            maxSessionsPerSweep: 4,
+            reclaimSparse: false,
+            slimCheckpoints: true,
+            slimCheckpointMinAgeDays: 7,
+            maxSlimCheckpointsPerSweep: 4,
+            quarantineRetiredRoots: true,
+          }),
+        } as never,
+        undefined,
+        cpu.workers,
+      );
+
+      let ticks = 0;
+      let maxLagMs = 0;
+      let lastTickAt = performance.now();
+      const probe = setInterval(() => {
+        const now = performance.now();
+        const lag = Math.max(0, now - lastTickAt - 5);
+        if (lag > maxLagMs) maxLagMs = lag;
+        lastTickAt = now;
+        ticks += 1;
+      }, 5);
+      try {
+        const progressed = await service.runIdlePass(4);
+        expect(progressed).toBe(1);
+      } finally {
+        clearInterval(probe);
+      }
+
+      expect(ticks).toBeGreaterThan(0);
+      expect(maxLagMs).toBeLessThan(250);
+      expect(service.status().checkpointsSlimmed).toBe(1);
+      expect(service.status().retiredRootsQuarantined).toBe(1);
+      expect(cpu.calls.map((c) => c.operation['type'])).toEqual(['storage.checkSqliteSuccessor', 'checkpoint.slim']);
+      expect(cpu.calls.every((c) => c.options?.priority === 'low' && c.options?.signal instanceof AbortSignal)).toBe(true);
+
+      const rehydrated = await rehydrateColdReplayCheckpoint(leafDir, REPLAY_ABI_VERSION);
+      expect(rehydrated.restored).toBe(true);
+      const restoredRaw = await readFile(join(leafDir, REPLAY_CHECKPOINT_SUBSCOPE, REPLAY_CHECKPOINT_PRIMARY_KEY));
+      expect(createHash('sha256').update(restoredRaw).digest('hex')).toBe(seeded.originalSha256);
+    } finally {
+      await withoutWorkers?.dispose();
+      await service?.dispose();
+      await cpu.close();
+      await storage.close();
+    }
+  }, 45_000);
 });

@@ -5,14 +5,19 @@ import { registerScopedService, ScopeActivation } from '#/_base/di/scope';
 import { ILogService } from '#/_base/log/log';
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import { IConfigService } from '#/app/config/config';
+import { ICpuWorkerService } from '#/app/cpuWorker/cpuWorkerService';
 import { LifecycleScope } from '#/app/scopes';
 import { ISessionIndex, type SessionSummary } from '#/app/sessionIndex/sessionIndex';
 import { ISessionManager } from '#/app/sessionManager/sessionManager';
 import {
   StorageGovernanceService,
   slimSessionColdCheckpoints,
+  type CheckpointSlimmer,
   type SessionCheckpointSlimResult,
+  type SqliteSuccessorCheckResult,
+  type SqliteSuccessorChecker,
 } from '#/app/storageGovernance/storageGovernanceService';
+import type { SlimReplayCheckpointResult } from '#/session/replayCheckpointArchive';
 import { SESSION_LOCK_SCOPE, sessionLockKey } from '#/persistence/backends/node-fs/fileLock';
 import { warmSparseFileWorker } from '#/persistence/backends/node-fs/sparseFile';
 import type { ColdUnsealOptions } from '#/persistence/coldSegmentLog';
@@ -80,6 +85,7 @@ export class ColdCompactionService extends Disposable implements IColdCompaction
     @ISessionManager private readonly sessions: ISessionManager,
     @IConfigService private readonly config?: IConfigService,
     @ILogService private readonly log?: ILogService,
+    @ICpuWorkerService private readonly cpuWorkers?: ICpuWorkerService,
   ) {
     super();
     if (this.sessions.onWillAccessSession !== undefined) {
@@ -313,6 +319,8 @@ export class ColdCompactionService extends Disposable implements IColdCompaction
 
   private async maybeQuarantineRetiredRoots(now: number): Promise<void> {
     if (this.retiredQuarantineDone || this.disposalAbort.signal.aborted) return;
+    const workers = this.cpuWorkers;
+    if (workers === undefined) return;
     if (
       this.lastRetiredQuarantineAttemptAt !== undefined &&
       now - this.lastRetiredQuarantineAttemptAt < RETIRED_QUARANTINE_RETRY_INTERVAL_MS
@@ -322,9 +330,20 @@ export class ColdCompactionService extends Disposable implements IColdCompaction
     const homeDir = this.resolveHomeDir();
     if (homeDir === undefined) return;
     this.lastRetiredQuarantineAttemptAt = now;
+    const checkSqliteSuccessor: SqliteSuccessorChecker = (targetHomeDir, successorRelativePath, signal) =>
+      workers.request<SqliteSuccessorCheckResult>(
+        {
+          type: 'storage.checkSqliteSuccessor',
+          homeDir: targetHomeDir,
+          successorRelativePath,
+        },
+        { priority: 'low', signal },
+      );
     try {
       const report = await new StorageGovernanceService(homeDir).cleanRetired({
         apply: true,
+        onlyAutoEligible: true,
+        checkSqliteSuccessor,
         signal: this.disposalAbort.signal,
       });
       const quarantinedCount = report.items.filter((item) => item.status === 'quarantined').length;
@@ -388,12 +407,24 @@ export class ColdCompactionService extends Disposable implements IColdCompaction
           }
 
           let slimResult: SessionCheckpointSlimResult | undefined;
-          if (plan.needsSlim && plan.maxCheckpoints > 0 && Date.now() < plan.slimDeadlineMs) {
+          const workers = this.cpuWorkers;
+          if (plan.needsSlim && workers !== undefined && plan.maxCheckpoints > 0 && Date.now() < plan.slimDeadlineMs) {
+            const slimCheckpoint: CheckpointSlimmer = (agentDir, lightweightStateNames, expectedAbi, signal) =>
+              workers.request<SlimReplayCheckpointResult>(
+                {
+                  type: 'checkpoint.slim',
+                  agentDir,
+                  lightweightStateNames: [...lightweightStateNames],
+                  expectedAbi,
+                },
+                { priority: 'low', signal },
+              );
             slimResult = await slimSessionColdCheckpoints(sessionDir, {
               minAgeDays: cfg.slimCheckpointMinAgeDays,
               now: plan.now,
               maxCheckpoints: plan.maxCheckpoints,
               deadlineMs: plan.slimDeadlineMs,
+              slimCheckpoint,
               signal: effectiveSignal,
             });
             if (slimResult.slimmedCount > 0) {
@@ -415,7 +446,9 @@ export class ColdCompactionService extends Disposable implements IColdCompaction
         plan.needsWire,
       );
     } catch (error) {
-      if (error instanceof ForegroundSessionPreemptionError) return undefined;
+      if (error instanceof ForegroundSessionPreemptionError || (error instanceof Error && error.name === 'AbortError')) {
+        return undefined;
+      }
       throw error;
     }
   }
@@ -501,6 +534,7 @@ export class ColdCompactionService extends Disposable implements IColdCompaction
         const remainingSlimBudget = cfg.maxSlimCheckpointsPerSweep - slimmedInSweep;
         const needsSlim =
           cfg.slimCheckpoints &&
+          this.cpuWorkers !== undefined &&
           summary.private !== true &&
           remainingSlimBudget > 0 &&
           Date.now() < slimDeadlineMs &&
