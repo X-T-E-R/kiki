@@ -1,0 +1,49 @@
+/* One conversation inside a host page: no sidebar, no window chrome. The host
+ * frames the view, so the stage sits flush and the sheet loses its float. */
+.kiki-embed .app-stage {
+  padding: 0;
+  gap: 0;
+}
+
+.kiki-embed .app-sheet {
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.kiki-embed-empty {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  color: var(--color-ink-faint);
+  font-size: 14px;
+}
+
+/* The host owns navigation: there is no sidebar to open in either chat or studio mode. */
+.kiki-embed [data-sidebar-menu] {
+  display: none;
+}
+
+/* Default chat-embed profile: hide Kiki session/control chrome so the iframe
+ * renders as a compact conversation panel inside nb-hub. Studio mode omits the
+ * `.kiki-embed--chat` class so native Kiki controls stay accessible. */
+.kiki-embed--chat [data-add-menu],
+.kiki-embed--chat [data-session-actions],
+.kiki-embed--chat [data-persona-header-toggle],
+.kiki-embed--chat [data-composer-status] > [data-status-segment],
+.kiki-embed--chat [data-context-meter] {
+  display: none;
+}
+
+.kiki-embed--chat [data-session-identity-title],
+.kiki-embed--chat [data-session-workspace],
+.kiki-embed--chat [data-session-cwd],
+.kiki-embed--chat [data-private-mark],
+.kiki-embed--chat h1:has(> [data-session-title]) {
+  display: none;
+}
+
+.kiki-embed--chat [data-rail-toggle] {
+  display: none;
+}

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { resolveModelSwitchQueueIndex } from '@kiki/session-core/session/modelSwitchQueue';
 
 import { API_CODES, ApiError, type AgentModelSwitchEvent, type QueuedModelSwitch } from '../../lib/client';
+import { isForbiddenHttpError, useEmbedMode } from '../../embed/embedContext';
 import { useConnection } from '../../state/connection';
 
 export interface ModelSwitchesHandle {
@@ -26,6 +27,9 @@ export function useModelSwitches(
   queuedPromptMeta?: Readonly<Record<string, { readonly queuePosition?: number }>>,
 ): ModelSwitchesHandle {
   const { client, scopeId, wsStatus } = useConnection();
+  const embedMode = useEmbedMode();
+  const embedModeRef = useRef(embedMode);
+  embedModeRef.current = embedMode;
   // KikiClient owns one stable Klient; a new React wrapper is not a new connection.
   const identity = client.klient;
   const [operations, setOperations] = useState<ReadonlyMap<string, QueuedModelSwitch>>(new Map());
@@ -108,6 +112,12 @@ export function useModelSwitches(
         if (disposed || request !== readId) return;
         reading = false;
         sinceRead = [];
+        if (embedModeRef.current !== null && isForbiddenHttpError(error)) {
+          failed = false;
+          setError(undefined);
+          setLoading(false);
+          return;
+        }
         failed = true;
         const preparing = error instanceof ApiError && error.code === API_CODES.REQUEST_INVALID &&
           (error.details as { reason?: unknown } | undefined)?.reason === 'model_switch_queue_preparing';

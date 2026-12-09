@@ -25,6 +25,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { PluginUsageItem, PluginUsageResponse, PluginUsageTarget } from '@kiki/protocol';
 import { errorText } from '@kiki/session-core/i18n';
 
+import { fallbackOnEmbedForbidden, useEmbedMode } from '../../embed/embedContext';
 import { useI18n } from '../../i18n';
 import type { PluginSummary } from '../../lib/client';
 import { useConnection } from '../../state/connection';
@@ -67,8 +68,18 @@ export interface PluginPickerItem {
  * It does not send a message, write a global default, or turn the plugin on
  * in any other workspace. A master switch that is off cannot be turned on.
  */
+const EMPTY_EMBED_PLUGIN_USAGE: PluginUsageResponse = {
+  home_id: '',
+  target: { workspace_id: '', name: '', root: '' },
+  revision: 0,
+  apply_state: 'applied',
+  errors: [],
+  plugins: [],
+};
+
 export function usePluginPicker(sessionId: string | undefined, workspaceId?: string) {
   const { client, scopeId, spaceKey, connectionId } = useConnection();
+  const embedMode = useEmbedMode();
   const { t, locale } = useI18n();
   const queryClient = useQueryClient();
   const installed = useInstalledPlugins();
@@ -85,7 +96,11 @@ export function usePluginPicker(sessionId: string | undefined, workspaceId?: str
   const draft = target === undefined;
   const workspaceUsage = useQuery({
     queryKey: typeof workspaceId === 'string' && workspaceId !== '' ? PLUGIN_QUERY_KEYS.usage(workspaceId) : ['plugin-usage', 'draft-none'],
-    queryFn: () => client.getPluginUsage({ workspace_id: workspaceId! }),
+    queryFn: () => fallbackOnEmbedForbidden(
+      embedMode,
+      () => client.getPluginUsage({ workspace_id: workspaceId! }),
+      () => EMPTY_EMBED_PLUGIN_USAGE,
+    ),
     enabled: draft && typeof workspaceId === 'string' && workspaceId !== '' && typeof client.getPluginUsage === 'function',
     staleTime: 5_000,
     retry: false,
@@ -97,7 +112,11 @@ export function usePluginPicker(sessionId: string | undefined, workspaceId?: str
 
   const read = useQuery({
     queryKey: target === undefined ? ['plugin-usage', 'none'] : PLUGIN_QUERY_KEYS.usage(target.session_id),
-    queryFn: () => client.getPluginUsage(target!),
+    queryFn: () => fallbackOnEmbedForbidden(
+      embedMode,
+      () => client.getPluginUsage(target!),
+      () => EMPTY_EMBED_PLUGIN_USAGE,
+    ),
     enabled: target !== undefined,
     staleTime: 5_000,
     retry: false,

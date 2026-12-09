@@ -30,6 +30,7 @@ import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tansta
 import type { Klient, McpServerEntry, McpServerLocator, McpSessionCapability } from '@kiki/klient';
 import { errorText } from '@kiki/session-core/i18n';
 
+import { fallbackOnEmbedForbidden, useEmbedMode } from '../../embed/embedContext';
 import { useI18n } from '../../i18n';
 import type { KikiClient } from '../../lib/client';
 import { isPeerConnectionSource } from '../../lib/peerAccess';
@@ -164,6 +165,7 @@ interface McpPickFailureNotice extends McpPickFailure {
 
 export function useMcpPicker(sessionId: string | undefined) {
   const { client, scopeId, spaceKey, connectionId, connectionSource } = useConnection();
+  const embedMode = useEmbedMode();
   const { locale } = useI18n();
   const queryClient = useQueryClient();
   const [failure, setFailure] = useState<McpPickFailureNotice | undefined>(undefined);
@@ -200,7 +202,7 @@ export function useMcpPicker(sessionId: string | undefined) {
   const mcpCatalog = client.klient?.global?.mcp;
   const draftCatalog = useQuery({
     queryKey: ['draft-mcp-catalog', connectionKey] as const,
-    queryFn: () => mcpCatalog!.list!(),
+    queryFn: () => fallbackOnEmbedForbidden(embedMode, () => mcpCatalog!.list!(), () => []),
     enabled: !scoped && !peerConnection && typeof mcpCatalog?.list === 'function',
     staleTime: 5_000,
     retry: false,
@@ -209,15 +211,22 @@ export function useMcpPicker(sessionId: string | undefined) {
   const read = useQuery({
     queryKey: key,
     queryFn: async (): Promise<McpRead> => {
-      if (port !== undefined) return { kind: 'port', capabilities: await port.list() };
+      if (port !== undefined) {
+        return {
+          kind: 'port',
+          capabilities: await fallbackOnEmbedForbidden(embedMode, () => port.list(), () => []),
+        };
+      }
       if (surface?.getMcpServers === undefined) {
         throw new Error('this connection cannot read a conversation’s MCP servers');
       }
       // No port: the reads this GUI already has answer the same question minus
       // the override metadata, which is why those rows carry no switch.
       const [servers, catalog] = await Promise.all([
-        surface.getMcpServers(),
-        peerConnection ? Promise.resolve([]) : client.klient.global.mcp.list(),
+        fallbackOnEmbedForbidden(embedMode, () => surface.getMcpServers!(), () => []),
+        peerConnection
+          ? Promise.resolve([])
+          : fallbackOnEmbedForbidden(embedMode, () => client.klient.global.mcp.list(), () => []),
       ]);
       return { kind: 'reads', rows: mcpFallbackRows({ servers, catalog }) };
     },

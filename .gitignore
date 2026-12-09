@@ -7,6 +7,7 @@ dist-single/
 dist-native/
 dist-android/
 dist-npm/
+dist-embed/
 
 # Android Gradle and native build output
 /apps/kiki-android/.gradle/

@@ -28,6 +28,7 @@
 import { useCallback, useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, useTransition, type DragEvent, type FocusEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useFsSearchFeed, type FsSearchFeedSearch } from '../lib/fsSearchFeed';
+import { fallbackOnEmbedForbidden, shouldRetryInEmbed, useEmbedMode } from '../embed/embedContext';
 import { isPeerConnectionSource } from '../lib/peerAccess';
 import { formatThinkingEffortWord } from '../lib/thinkingEffort';
 import { useNavigate } from 'react-router-dom';
@@ -1464,11 +1465,12 @@ function ComposerFull({
   // keyboard-active row; null falls back to activeIndex.
   const [slashHoverIndex, setSlashHoverIndex] = useState<number | null>(null);
 
+  const embedMode = useEmbedMode();
   const modelsQuery = useQuery({
     queryKey: ['models'],
-    queryFn: () => client.listModels(),
+    queryFn: () => fallbackOnEmbedForbidden(embedMode, () => client.listModels(), () => ({ items: [] })),
     staleTime: 60_000,
-    retry: retryCatalog,
+    retry: (failureCount, error) => shouldRetryInEmbed(embedMode, error, retryCatalog(failureCount, error)),
     retryDelay: catalogRetryDelay,
     refetchInterval: catalogRefetchInterval,
   });
@@ -1531,10 +1533,14 @@ function ComposerFull({
   const deferSecondaryBoot = useDeferSecondaryBootQueries();
   const agentProfilesQuery = useQuery({
     queryKey: agentProfileCatalogQueryKey(agentProfileCatalogMode),
-    queryFn: () => loadAgentProfileCatalog(client, agentProfileCatalogMode),
+    queryFn: () => fallbackOnEmbedForbidden(
+      embedMode,
+      () => loadAgentProfileCatalog(client, agentProfileCatalogMode),
+      () => ({ items: [], complete: true }),
+    ),
     enabled: !deferSecondaryBoot && agentProfileCatalogMode.mode !== 'disabled',
     staleTime: 60_000,
-    retry: retryCatalog,
+    retry: (failureCount, error) => shouldRetryInEmbed(embedMode, error, retryCatalog(failureCount, error)),
     retryDelay: catalogRetryDelay,
     refetchInterval: (query) => catalogRefetchInterval(query) || agentProfileCatalogRefetchInterval(query),
   });

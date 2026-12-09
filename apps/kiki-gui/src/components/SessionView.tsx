@@ -13,7 +13,17 @@ import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-quer
 import { useLocation, useMatch, useNavigate, useParams } from 'react-router-dom';
 
 import type { DeferredAppendTiming, MessageContent, PermissionMode, PromptPlanGate, PromptSkillActivation, PromptSubmission, Session, SessionPendingInteraction, SessionSeedMode } from '@kiki/protocol';
+import type { SelectionQuote } from '@kiki/session-core/composer';
 import { mediaFromContentParts, mediaRefWithAttachmentDetail } from '@kiki/session-core/composer/media';
+import { useEmbedMode } from '../embed/embedContext';
+import { useEmbedContextBridge } from '../embed/embedContextBridge';
+import {
+  applyEmbedContextMessage,
+  emptyEmbedContextOwnership,
+  pruneEmbedAttachmentOwnership,
+  pruneEmbedQuoteOwnership,
+  type EmbedContextOwnership,
+} from '../embed/embedContextState';
 
 import { AgentWorkspace, countPendingInteractions, HEADER_ICON_BUTTON, PanelIcon, ResyncStatusBanner, sendNowNotice, sendNowQueuedNotice, useAgentWorkspaceCore, WorkspaceHeader, type AgentWorkspaceNavigation } from './agent-workspace';
 import { ConfirmDialog } from './ConfirmDialog';
@@ -2985,6 +2995,64 @@ export function SessionView({
     revealOwnSend,
   } = mainCore;
 
+  const embedMode = useEmbedMode();
+  const embedBridge = useEmbedContextBridge();
+  const [embedQuotes, setEmbedQuotes] = useState<readonly SelectionQuote[]>([]);
+  const embedQuotesRef = useRef<readonly SelectionQuote[]>(embedQuotes);
+  embedQuotesRef.current = embedQuotes;
+  const embedOwnershipRef = useRef<EmbedContextOwnership>(emptyEmbedContextOwnership());
+
+  const updateAttachmentsWithEmbedSync = useCallback((
+    next:
+      | readonly ComposerAttachment[]
+      | ((previous: readonly ComposerAttachment[]) => readonly ComposerAttachment[]),
+  ) => {
+    updateAttachments((previous) => {
+      const updated = typeof next === 'function' ? next(previous) : next;
+      embedOwnershipRef.current = pruneEmbedAttachmentOwnership(embedOwnershipRef.current, updated);
+      return updated;
+    });
+  }, [updateAttachments]);
+
+  const handleRemoveEmbedQuote = useCallback((id: string) => {
+    setEmbedQuotes((current) => {
+      const next = current.filter((item) => item.id !== id);
+      embedQuotesRef.current = next;
+      embedOwnershipRef.current = pruneEmbedQuoteOwnership(embedOwnershipRef.current, next);
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (embedBridge === null) return;
+    return embedBridge.registerReceiver({
+      sessionId,
+      apply: (message) => {
+        const next = applyEmbedContextMessage(
+          {
+            draft: draftRef.current,
+            attachments: attachmentsRef.current,
+            quotes: embedQuotesRef.current,
+            ownership: embedOwnershipRef.current,
+          },
+          message,
+        );
+        embedOwnershipRef.current = next.ownership;
+        if (next.draft !== draftRef.current) {
+          updateDraft(next.draft);
+        }
+        if (next.attachments !== attachmentsRef.current) {
+          attachmentsRef.current = next.attachments;
+          updateAttachments(next.attachments);
+        }
+        if (next.quotes !== embedQuotesRef.current) {
+          embedQuotesRef.current = next.quotes;
+          setEmbedQuotes(next.quotes);
+        }
+      },
+    });
+  }, [embedBridge, sessionId, draftRef, attachmentsRef, updateDraft, updateAttachments]);
+
   // Embedded terminal panel: per-session manager (terminal list + attach
   // state) and per-session persisted panel chrome (open, height). The
   // manager opens lazily — no PTY attaches until the panel is shown.
@@ -3286,6 +3354,7 @@ export function SessionView({
     initialPageParam: undefined as string | undefined,
     queryFn: ({ pageParam }) => client.listEphemeralSessions({ before_id: pageParam, page_size: 50 }),
     getNextPageParam: (page) => page.has_more ? page.next_cursor : undefined,
+    enabled: embedMode === null,
     refetchInterval: (query) =>
       wsStatus === 'open'
         ? ((Array.isArray(query.state.data?.pages) && Array.isArray(query.state.data.pages[0]?.items) ? query.state.data.pages[0].items.length : 0) > 0 ? 60_000 : false)
@@ -3801,7 +3870,8 @@ export function SessionView({
         // quote as a Markdown blockquote — exactly what the transcript renders
         // back. The wire protocol stays untouched.
         const currentAnnotations = draftSelectionsRef.current;
-        const carry = serializeSelectionCarryover(currentAnnotations, text, options?.presentation);
+        const currentEmbedQuotes = embedQuotesRef.current;
+        const carry = serializeSelectionCarryover(currentAnnotations, text, options?.presentation, currentEmbedQuotes);
         const content = options?.firstMessage?.submission?.content ?? buildPromptContent(carry.quotedText, composerAttachments, carry.presentation);
         if (content === null || pendingSendRef.current) return;
         const textPart = content.find((part) => part.type === 'text');
@@ -3842,6 +3912,8 @@ export function SessionView({
         if (options?.now === true) {
           const sentAnnotationsNow = currentAnnotations;
           const sentNowIds = new Set(sentAnnotationsNow.map((annotation) => annotation.id));
+          const sentEmbedQuotesNow = currentEmbedQuotes;
+          const sentEmbedNowIds = new Set(sentEmbedQuotesNow.map((item) => item.id));
           let compositionReleased = false;
           const releaseComposition = () => {
             if (compositionReleased) return;
@@ -3850,9 +3922,18 @@ export function SessionView({
               && JSON.stringify(attachmentsRef.current) === JSON.stringify(composerAttachments)) {
               updateDraft('');
               updateAttachments([]);
+              embedOwnershipRef.current = emptyEmbedContextOwnership();
             }
             if (composerOwnerActive.current) {
               setAnnotations((current) => current.filter((annotation) => !sentNowIds.has(annotation.id)));
+              if (sentEmbedNowIds.size > 0) {
+                setEmbedQuotes((current) => {
+                  const next = current.filter((item) => !sentEmbedNowIds.has(item.id));
+                  embedQuotesRef.current = next;
+                  embedOwnershipRef.current = pruneEmbedQuoteOwnership(embedOwnershipRef.current, next);
+                  return next;
+                });
+              }
             } else {
               updateStoredAnnotations(sessionId, (current) => current.filter((item) => !sentNowIds.has(item.id)));
             }
@@ -3886,6 +3967,14 @@ export function SessionView({
               if (result.outcome === 'failed' || result.outcome === 'cancelled') {
                 if (composerOwnerActive.current) {
                   setAnnotations((current) => restoreSentAnnotations(current, sentAnnotationsNow));
+                  if (sentEmbedQuotesNow.length > 0) {
+                    setEmbedQuotes((current) => {
+                      const existing = new Set(current.map((item) => item.id));
+                      const next = [...sentEmbedQuotesNow.filter((item) => !existing.has(item.id)), ...current];
+                      embedQuotesRef.current = next;
+                      return next;
+                    });
+                  }
                   const recovery = recoverFailedSubmission(draftRef.current, attachmentsRef.current, submittedDraft, composerAttachments);
                   if (recovery !== undefined) {
                     updateDraft(recovery.text);
@@ -3922,6 +4011,14 @@ export function SessionView({
                 // Nothing reached the turn: the text goes back to its author.
                 if (composerOwnerActive.current) {
                   setAnnotations((current) => restoreSentAnnotations(current, sentAnnotationsNow));
+                  if (sentEmbedQuotesNow.length > 0) {
+                    setEmbedQuotes((current) => {
+                      const existing = new Set(current.map((item) => item.id));
+                      const next = [...sentEmbedQuotesNow.filter((item) => !existing.has(item.id)), ...current];
+                      embedQuotesRef.current = next;
+                      return next;
+                    });
+                  }
                   const recovery = recoverFailedSubmission(draftRef.current, attachmentsRef.current, submittedDraft, composerAttachments);
                   if (recovery !== undefined) {
                     updateDraft(recovery.text);
@@ -3982,9 +4079,19 @@ export function SessionView({
         // the user composes after a failure toast appears.
         const sentAnnotations = currentAnnotations;
         const sentIds = new Set(sentAnnotations.map((annotation) => annotation.id));
+        const sentEmbedQuotes = currentEmbedQuotes;
+        const sentEmbedQuoteIds = new Set(sentEmbedQuotes.map((item) => item.id));
         const restoreCapturedSubmission = () => {
           if (composerOwnerActive.current) {
             setAnnotations((current) => restoreSentAnnotations(current, sentAnnotations));
+            if (sentEmbedQuotes.length > 0) {
+              setEmbedQuotes((current) => {
+                const existing = new Set(current.map((item) => item.id));
+                const next = [...sentEmbedQuotes.filter((item) => !existing.has(item.id)), ...current];
+                embedQuotesRef.current = next;
+                return next;
+              });
+            }
             const recovery = recoverFailedSubmission(draftRef.current, attachmentsRef.current, submittedDraft, composerAttachments);
             if (recovery !== undefined) {
               updateDraft(recovery.text);
@@ -4035,9 +4142,18 @@ export function SessionView({
               && JSON.stringify(attachmentsRef.current) === JSON.stringify(composerAttachments)))) {
               updateDraft('');
               updateAttachments([]);
+              embedOwnershipRef.current = emptyEmbedContextOwnership();
             }
             if (composerOwnerActive.current) {
               setAnnotations((current) => current.filter((annotation) => !sentIds.has(annotation.id)));
+              if (sentEmbedQuoteIds.size > 0) {
+                setEmbedQuotes((current) => {
+                  const next = current.filter((item) => !sentEmbedQuoteIds.has(item.id));
+                  embedQuotesRef.current = next;
+                  embedOwnershipRef.current = pruneEmbedQuoteOwnership(embedOwnershipRef.current, next);
+                  return next;
+                });
+              }
             } else {
               updateStoredAnnotations(sessionId, (current) => current.filter((item) => !sentIds.has(item.id)));
             }
@@ -6130,7 +6246,9 @@ boundExecution,
             agentProfileCatalogMode={agentProfileCatalogMode}
             attachments={queueEdit?.attachments ?? attachments}
             attachmentScopeKey={queueEdit?.owner}
-            onChangeAttachments={queueEdit === null ? updateAttachments : updateQueueEditAttachments}
+            onChangeAttachments={queueEdit === null ? updateAttachmentsWithEmbedSync : updateQueueEditAttachments}
+            quotes={embedQuotes.length > 0 ? embedQuotes : undefined}
+            onRemoveQuoteItem={embedQuotes.length > 0 ? handleRemoveEmbedQuote : undefined}
             onActivateSkill={handleActivateSkill}
             onSessionAction={runSessionAction}
             onSideQuestion={composerEngine?.fork === false ? undefined : startSideQuestion}
@@ -6205,7 +6323,9 @@ boundExecution,
     profileWorkspaceId,
     agentProfileCatalogMode,
     attachments,
-    updateAttachments,
+    updateAttachmentsWithEmbedSync,
+    embedQuotes,
+    handleRemoveEmbedQuote,
     handleActivateSkill,
     runSessionAction,
     startSideQuestion,

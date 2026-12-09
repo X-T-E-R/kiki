@@ -155,6 +155,7 @@ import {
 } from '@kiki/session-core/session';
 import { plainInline } from '@kiki/session-core/util';
 import { useI18n } from '../i18n';
+import { useEmbedMode } from '../embed/embedContext';
 import { anySignal } from '../lib/abortSignal';
 import {
   locateInTimeline,
@@ -3477,6 +3478,7 @@ const TranscriptBody = memo(function TranscriptBody({
   onCompactContext,
 }: TranscriptProps) {
   const { t } = useI18n();
+  const embedMode = useEmbedMode();
   const controller = useTranscriptController();
   const connection = useOptionalConnection();
   const sessionCacheKey = state.sessionId === ''
@@ -6087,14 +6089,14 @@ const TranscriptBody = memo(function TranscriptBody({
         {showEmptyWordmark ? (
           <div className="flex h-full min-h-full flex-1 flex-col items-center justify-center gap-3 pb-4 opacity-70">
             <Wordmark size="lg" />
-            {sessionRemainderPending ? null : state.historyCoverageKind === 'unknown' ? (
+            {sessionRemainderPending ? null : state.historyCoverageKind === 'unknown' && embedMode === null ? (
               <span role="img" data-history-unverified title={t('transcript.historyPartial')} aria-label={t('transcript.historyPartial')} className="inline-flex text-ink-faint">
                 <Icon name="partial" size={12} />
               </span>
             ) : (
               <p className="text-[13px] text-ink-faint">{t('transcript.blank')}</p>
             )}
-            {state.historyCoverageKind === 'unknown' || readingRestoreFailed !== null ? (
+            {(state.historyCoverageKind === 'unknown' && embedMode === null) || readingRestoreFailed !== null ? (
               <button
                 type="button"
                 disabled={blankRetrying}

@@ -79,6 +79,7 @@ import type { KikiConfigResponse } from '../../lib/client';
 import { fsSearchRequestBody, type FsSearchPageArgs } from '../../lib/fsSearchFeed';
 import { useProfileFilePreview } from '../../lib/profileFilePreview';
 import { pushToast } from '../../lib/toasts';
+import { fallbackOnEmbedForbidden, shouldRetryInEmbed, useEmbedMode } from '../../embed/embedContext';
 import { useConnection } from '../../state/connection';
 import { DEFAULT_AGENT_PROFILE, type Composer } from '../Composer';
 import { useSessionHarness, type SessionHarness } from '../harness/sessionHarness';
@@ -689,17 +690,21 @@ export function useAgentWorkspaceCore(
   ]);
 
   // ---- 3. Catalog, config, profile/child bindings & model switching ----
+  const embedMode = useEmbedMode();
   const modelsQuery = useQuery({
     queryKey: ['models'],
-    queryFn: () => client.listModels(),
+    queryFn: () => fallbackOnEmbedForbidden(embedMode, () => client.listModels(), () => ({ items: [] })),
     enabled: !deferModelsQuery || controller === null || timeline.state.transcriptReady || timeline.state.loaded,
     staleTime: 60_000,
+    retry: (failureCount, error) => shouldRetryInEmbed(embedMode, error, failureCount < 3),
   });
   const configQuery = useQuery({
     queryKey: ['config'],
-    queryFn: () => client.getConfig(),
+    queryFn: (): ReturnType<typeof client.getConfig> =>
+      fallbackOnEmbedForbidden(embedMode, () => client.getConfig(), () => ({ providers: {} })),
     enabled: typeof client.getConfig === 'function',
     staleTime: 60_000,
+    retry: (failureCount, error) => shouldRetryInEmbed(embedMode, error, failureCount < 3),
   });
 
   const executorCatalog = useExecutorCatalog();
@@ -719,7 +724,11 @@ export function useAgentWorkspaceCore(
   const deferSecondaryBoot = useDeferSecondaryBootQueries();
   const agentProfilesQuery = useQuery({
     queryKey: agentProfileCatalogQueryKey(agentProfileCatalogMode),
-    queryFn: () => loadAgentProfileCatalog(client, agentProfileCatalogMode),
+    queryFn: () => fallbackOnEmbedForbidden(
+      embedMode,
+      () => loadAgentProfileCatalog(client, agentProfileCatalogMode),
+      () => ({ items: [], complete: true }),
+    ),
     enabled: !deferSecondaryBoot && mainProfileCatalog !== undefined && agentProfileCatalogMode.mode !== 'disabled',
     staleTime: 60_000,
     retry: false,

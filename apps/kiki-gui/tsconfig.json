@@ -17,6 +17,7 @@
     "src",
     "vite",
     "vite.config.ts",
+    "vite.embed.config.ts",
     "../../packages/session-core/src",
     "../../packages/protocol/src",
     "../../packages/transcript/src"

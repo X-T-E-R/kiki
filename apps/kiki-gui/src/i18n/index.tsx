@@ -31,6 +31,15 @@ import { formatDuration, formatTokens, relativeTime, timeUntil } from '@kiki/ses
 
 export type { Locale } from '@kiki/session-core/i18n';
 
+export type I18nOverrides = Partial<Record<Locale, Partial<Record<I18nKey, string>>>>;
+
+function fill(text: string, params?: I18nParams): string {
+  if (params === undefined) return text;
+  return text.replaceAll(/\{(\w+)\}/g, (match, name: string) =>
+    Object.prototype.hasOwnProperty.call(params, name) ? String(params[name]) : match,
+  );
+}
+
 export interface TimeFormatters {
   readonly relativeTime: (iso: string) => string;
   readonly timeUntil: (iso: string) => string;
@@ -90,7 +99,13 @@ export async function ensureInitialLocaleLoaded(): Promise<void> {
   await ensureLocaleLoaded(initialLocale());
 }
 
-export function I18nProvider({ children }: { children: ReactNode }) {
+export function I18nProvider({
+  children,
+  overrides,
+}: {
+  children: ReactNode;
+  overrides?: I18nOverrides;
+}) {
   const [locale, setLocaleState] = useState<Locale>(initialLocale);
   const [, setDictionaryRevision] = useState(0);
 
@@ -125,13 +140,21 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const t = useCallback(
-    (key: I18nKey, params?: I18nParams) => translate(locale, key, params),
-    [locale],
+    (key: I18nKey, params?: I18nParams) => {
+      const custom = overrides?.[locale]?.[key];
+      if (custom !== undefined) return fill(custom, params);
+      return translate(locale, key, params);
+    },
+    [locale, overrides],
   );
   const tp = useCallback(
-    (base: PluralBase, count: number, params?: I18nParams) =>
-      translatePlural(locale, base, count, params),
-    [locale],
+    (base: PluralBase, count: number, params?: I18nParams) => {
+      const suffix = locale === 'zh' ? 'other' : count === 1 ? 'one' : 'other';
+      const custom = overrides?.[locale]?.[`${base}.${suffix}` as I18nKey];
+      if (custom !== undefined) return fill(custom, { count, ...params });
+      return translatePlural(locale, base, count, params);
+    },
+    [locale, overrides],
   );
 
   const time = useMemo<TimeFormatters>(() => {

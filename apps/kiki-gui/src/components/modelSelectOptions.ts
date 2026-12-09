@@ -3,6 +3,7 @@ import type { ModelCatalogItem, ProviderCatalogItem } from '@kiki/protocol';
 import type { OAuthMethodStatus } from '@kiki/klient';
 import type { I18nKey } from '@kiki/session-core/i18n';
 
+import { fallbackOnEmbedForbidden, shouldRetryInEmbed, useEmbedMode } from '../embed/embedContext';
 import { useConnection } from '../state/connection';
 import { vendorLabelFor } from './providerPresets';
 import type { SearchableSelectOption, SearchableSelectOptionBadge } from './SearchableSelect';
@@ -153,17 +154,20 @@ function resolveProviderGroupLabel(
  */
 export function useProviderGroupLabel(): (providerId: string) => string {
   const { client } = useConnection();
+  const embedMode = useEmbedMode();
   const providersQuery = useQuery({
     queryKey: ['providers'],
-    queryFn: () => client.listProviders(),
+    queryFn: () => fallbackOnEmbedForbidden(embedMode, () => client.listProviders(), () => ({ items: [] })),
     staleTime: 60_000,
     enabled: typeof client.listProviders === 'function',
+    retry: (failureCount, error) => shouldRetryInEmbed(embedMode, error, failureCount < 3),
   });
   const methodsQuery = useQuery({
     queryKey: OAUTH_METHODS_QUERY_KEY,
-    queryFn: () => client.listOAuthMethods(),
+    queryFn: () => fallbackOnEmbedForbidden(embedMode, () => client.listOAuthMethods(), () => []),
     staleTime: 60_000,
     enabled: typeof client.listOAuthMethods === 'function',
+    retry: (failureCount, error) => shouldRetryInEmbed(embedMode, error, failureCount < 3),
   });
   return resolveProviderGroupLabel(providersQuery.data?.items, methodsQuery.data);
 }

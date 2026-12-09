@@ -10,6 +10,7 @@ import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import type { SshHost, SshHostInput, SshHostStatus, SshSessionHostsResponse } from '@kiki/protocol';
 
 import type { KikiClient } from './client';
+import { fallbackOnEmbedForbidden, shouldRetryInEmbed, useEmbedMode } from '../embed/embedContext';
 import { isLocalOwnerRequiredError } from './peerAccess';
 
 export type { SshHost, SshHostInput, SshHostStatus } from '@kiki/protocol';
@@ -112,37 +113,45 @@ export function useNativeSshEnabled(client: KikiClient | null, scopeKey?: string
 }
 
 export function useSshHosts(client: KikiClient, enabled = true) {
+  const embedMode = useEmbedMode();
   return useQuery({
     queryKey: sshKeys.hosts(),
-    queryFn: async () => (await sshApi(client).list()).hosts,
+    queryFn: () => fallbackOnEmbedForbidden(embedMode, async () => (await sshApi(client).list()).hosts, () => []),
     enabled,
-    retry: (failureCount, error) => !isLocalOwnerRequiredError(error) && failureCount < 2,
+    retry: (failureCount, error) => shouldRetryInEmbed(embedMode, error, !isLocalOwnerRequiredError(error) && failureCount < 2),
     staleTime: 10_000,
   });
 }
 
 export function useSshHostsWithStatus(client: KikiClient, enabled = true) {
+  const embedMode = useEmbedMode();
   return useQuery({
     queryKey: sshKeys.hostsWithStatus(),
-    queryFn: async () => {
-      const response = await sshApi(client).list();
-      return {
-        hosts: response.hosts,
-        statuses: response.statuses ?? {},
-      };
-    },
+    queryFn: () => fallbackOnEmbedForbidden(
+      embedMode,
+      async () => {
+        const response = await sshApi(client).list();
+        return {
+          hosts: response.hosts,
+          statuses: response.statuses ?? {},
+        };
+      },
+      () => ({ hosts: [], statuses: {} }),
+    ),
     enabled,
-    retry: (failureCount, error) => !isLocalOwnerRequiredError(error) && failureCount < 2,
+    retry: (failureCount, error) => shouldRetryInEmbed(embedMode, error, !isLocalOwnerRequiredError(error) && failureCount < 2),
     staleTime: 10_000,
   });
 }
 
 export function useSessionSshHosts(client: KikiClient, sessionId: string | undefined, enabled = true) {
+  const embedMode = useEmbedMode();
   return useQuery({
     queryKey: sshKeys.session(sessionId ?? ''),
-    queryFn: async (): Promise<SshSessionHostsResponse['hosts']> => (await sshApi(client).sessionHosts(sessionId!)).hosts,
+    queryFn: (): Promise<SshSessionHostsResponse['hosts']> =>
+      fallbackOnEmbedForbidden(embedMode, async () => (await sshApi(client).sessionHosts(sessionId!)).hosts, () => []),
     enabled: enabled && sessionId !== undefined,
-    retry: (failureCount, error) => !isLocalOwnerRequiredError(error) && failureCount < 2,
+    retry: (failureCount, error) => shouldRetryInEmbed(embedMode, error, !isLocalOwnerRequiredError(error) && failureCount < 2),
     staleTime: 5_000,
     refetchOnWindowFocus: true,
   });

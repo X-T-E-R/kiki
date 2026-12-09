@@ -17,6 +17,7 @@ import type {
 } from '@kiki/protocol';
 
 import type { KikiClient } from './client';
+import { fallbackOnEmbedForbidden, shouldRetryInEmbed, useEmbedMode } from '../embed/embedContext';
 import { isLocalOwnerRequiredError } from './peerAccess';
 
 export type {
@@ -101,16 +102,17 @@ export function useSessionMeshLease(
   sessionId: string | undefined,
   enabled = true,
 ) {
+  const embedMode = useEmbedMode();
   const api = meshApi(client);
   const canQuery = enabled && sessionId !== undefined && typeof api?.getSessionLease === 'function';
   return useQuery({
     queryKey: meshKeys.sessionLease(sessionId ?? ''),
     queryFn: async (): Promise<MeshContextProjection | null> => {
       if (api?.getSessionLease === undefined || sessionId === undefined) return null;
-      return api.getSessionLease(sessionId);
+      return fallbackOnEmbedForbidden(embedMode, () => api.getSessionLease!(sessionId), () => null);
     },
     enabled: canQuery,
-    retry: (failureCount, error) => !isLocalOwnerRequiredError(error) && failureCount < 1,
+    retry: (failureCount, error) => shouldRetryInEmbed(embedMode, error, !isLocalOwnerRequiredError(error) && failureCount < 1),
     staleTime: 5_000,
     refetchOnWindowFocus: true,
   });

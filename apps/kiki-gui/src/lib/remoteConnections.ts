@@ -41,6 +41,7 @@ import {
 } from '@kiki/protocol';
 import type { I18nKey } from '@kiki/session-core/i18n';
 
+import { fallbackOnEmbedForbidden, isForbiddenHttpError, shouldRetryInEmbed, useEmbedMode } from '../embed/embedContext';
 import type { KikiClient } from './client';
 import { isLocalOwnerRequiredError } from './peerAccess';
 import { readHomeViewRoute } from './spaceViewState';
@@ -100,17 +101,22 @@ export function useRemoteConnections(
   client: KikiClient | null,
   options?: { readonly poll?: boolean; readonly staleTime?: number },
 ) {
+  const embedMode = useEmbedMode();
   const poll = options?.poll !== false;
   return useQuery({
     queryKey: [...remoteConnectionKeys.list(), client?.baseUrl ?? null],
     queryFn: async () => {
       if (client === null) throw new Error('The local control connection is not ready.');
-      return connectionsApi(client).list();
+      return fallbackOnEmbedForbidden(embedMode, () => connectionsApi(client).list(), () => []);
     },
     placeholderData: (previous) => (previous !== undefined && previous.length > 0 ? previous : undefined),
     enabled: client !== null && client.klient?.rest?.connections !== undefined,
-    retry: (failureCount, error) => !isLocalOwnerRequiredError(error) && failureCount < 2,
-    refetchInterval: (query) => (!poll || isLocalOwnerRequiredError(query.state.error) ? false : 8_000),
+    retry: (failureCount, error) => shouldRetryInEmbed(embedMode, error, !isLocalOwnerRequiredError(error) && failureCount < 2),
+    refetchInterval: (query) => (
+      !poll || isLocalOwnerRequiredError(query.state.error) || (embedMode !== null && isForbiddenHttpError(query.state.error))
+        ? false
+        : 8_000
+    ),
     refetchIntervalInBackground: false,
     refetchOnReconnect: true,
     refetchOnWindowFocus: poll,
@@ -529,7 +535,7 @@ export type EndpointNetworkKind = 'lan' | 'tailscale' | 'https' | 'other';
 export function endpointNetworkKind(endpoint: string): EndpointNetworkKind {
   try {
     const url = new URL(endpoint);
-    const bare = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    const bare = url.hostname.toLowerCase().replaceAll(/^\[|\]$/g, '');
     if (bare.endsWith('.ts.net') || bare.endsWith('.tailscale.net') || bare.startsWith('fd7a:115c:a1e0:')) {
       return 'tailscale';
     }
@@ -705,6 +711,6 @@ export function pairingCodeIssue(raw: string): I18nKey | null {
 
 /** Uppercase and insert the hyphen as the eight characters arrive. */
 export function formatPairingCode(raw: string): string {
-  const compact = raw.toUpperCase().replace(/[^23456789ABCDEFGHJKLMNPQRSTUVWXYZ]/g, '').slice(0, 8);
+  const compact = raw.toUpperCase().replaceAll(/[^23456789ABCDEFGHJKLMNPQRSTUVWXYZ]/g, '').slice(0, 8);
   return compact.length <= 4 ? compact : `${compact.slice(0, 4)}-${compact.slice(4)}`;
 }

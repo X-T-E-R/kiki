@@ -7,6 +7,7 @@ import {
   selectionCarryoverPresentation,
   writeComposerState,
   type SelectionAnnotation,
+  type SelectionQuote,
   type SelectionSourceAnchor,
 } from '@kiki/session-core/composer';
 import { MAIN_AGENT_ID, type Block } from '@kiki/session-core/session';
@@ -88,13 +89,14 @@ export function serializeSelectionCarryover(
   annotations: readonly SelectionAnnotation[],
   text: string,
   basePresentation?: TextPresentation,
+  quotes: readonly SelectionQuote[] = [],
 ): {
   readonly quotedText: string;
   readonly presentation: TextPresentation | undefined;
   readonly sentAnnotations: readonly SelectionAnnotation[];
   readonly sentIds: ReadonlySet<string>;
 } {
-  const carry = selectionCarryoverPresentation(annotations, []);
+  const carry = selectionCarryoverPresentation(annotations, quotes);
   const quotedText = `${carry.prefix}${text}`;
   const spans = [
     ...carry.presentation.spans,

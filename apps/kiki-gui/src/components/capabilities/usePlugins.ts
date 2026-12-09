@@ -8,6 +8,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 
 import type { PluginUsageTarget } from '@kiki/protocol';
 
+import { fallbackOnEmbedForbidden, shouldRetryInEmbed, useEmbedMode } from '../../embed/embedContext';
 import type { PluginInfo, PluginMarketplaceEntry, PluginSummary } from '../../lib/client';
 import { localizeEntry, type CatalogLocale } from '../../lib/pluginCatalog';
 import { invalidatePluginQueries } from '../../lib/pluginFreshness';
@@ -29,10 +30,12 @@ export const PLUGIN_QUERY_KEYS = {
 
 export function useInstalledPlugins() {
   const { client } = useConnection();
+  const embedMode = useEmbedMode();
   return useQuery({
     queryKey: PLUGIN_QUERY_KEYS.installed,
-    queryFn: () => client.listPlugins(),
+    queryFn: () => fallbackOnEmbedForbidden(embedMode, () => client.listPlugins(), () => ({ plugins: [] })),
     staleTime: 15_000,
+    retry: (failureCount, error) => shouldRetryInEmbed(embedMode, error, failureCount < 3),
   });
 }
 
