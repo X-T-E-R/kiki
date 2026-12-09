@@ -87,6 +87,8 @@ export interface TimelineViewport {
   recordProgrammaticWrite(cause?: ProgrammaticScrollCause): void;
   /** True while one or more programmatic scroll holds are active. */
   isProgrammaticScrollActive(): boolean;
+  /** True when `scrollTop` matches the latest programmatic resize-adjustment write. */
+  isAtProgrammaticResizeOffset(scrollTop: number): boolean;
   /** True when the scroll box currently has scrollable content overflowing the viewport. */
   readonly contentScrollsUp: () => boolean;
   /** Broadcast that follow mode just transitioned from `following` to `released`. */
@@ -611,6 +613,10 @@ export function attachTimelineViewport(scrollNode: HTMLElement): TimelineViewpor
       sampleActualGeometry(true);
     },
     isProgrammaticScrollActive: () => programmaticHolds > 0,
+    isAtProgrammaticResizeOffset: (scrollTop: number) =>
+      lastProgrammaticCause === 'resize' &&
+      lastProgrammaticTop !== null &&
+      Math.abs(scrollTop - lastProgrammaticTop) <= 1,
     contentScrollsUp,
     followReleased: () => {
       if (disposed) return;

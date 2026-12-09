@@ -153,9 +153,6 @@ import { retryRootReadModelDelay, retryRootReadModelQuery } from './lib/readMode
 // Pages and shellchrome a cold `/s/:id` session view never renders initially
 // are downloaded lazily, keeping mobile cold-open transfer and parse small.
 const Sidebar = lazyPage(() => import('./components/Sidebar').then((m) => m.Sidebar));
-const DesktopResizableShell = lazyPage(() =>
-  import('./components/DesktopResizableShell').then((m) => m.DesktopResizableShell),
-);
 const NewSessionPage = lazyPage(() => import('./components/NewSessionPage').then((m) => m.NewSessionPage));
 const ActivityPage = lazyPage(() => import('./components/ActivityPage').then((m) => m.ActivityPage));
 const SpacesOverviewPage = lazyPage(() =>
@@ -1531,7 +1528,6 @@ function NormalApp() {
     (layoutPrefs.autoHideSingleSpaceRail !== true || multiSpace.hasMultipleSpaces);
   const desktopSessionPanelOpen =
     !drawerStage && layoutPrefs.sidebarCollapsed !== true;
-  const dockedSidebarSplit = wideDockedDesktop && desktopSessionPanelOpen;
   const [sidebarMounted, setSidebarMounted] = useState(!deferSecondaryBoot);
   useEffect(() => {
     if (!deferSecondaryBoot) setSidebarMounted(true);
@@ -1550,17 +1546,16 @@ function NormalApp() {
         <aside
           id="app-sidebar"
           inert={drawerClosed}
-          className={dockedSidebarSplit ? 'app-sidebar !w-full' : `app-sidebar ${sidebarOpen ? 'open' : ''}`}
+          className={`app-sidebar ${sidebarOpen ? 'open' : ''}`}
         />
       }
     >
       <Sidebar
         id="app-sidebar"
         inert={drawerClosed}
-        dockedInPanelGroup={dockedSidebarSplit}
         railDocked={desktopRailActive}
         temporaryOpen={sidebarOpen && !wideDockedDesktop}
-        className={dockedSidebarSplit ? 'app-sidebar !w-full' : `app-sidebar ${sidebarOpen ? 'open' : ''}`}
+        className={`app-sidebar ${sidebarOpen ? 'open' : ''}`}
         activeSessionId={activeSessionId}
         sessions={sessions}
         personaSessions={personaSessions}
@@ -2005,71 +2000,62 @@ function NormalApp() {
         sessionReachable={isSessionReachable}
       >
       <div ref={setDrawerHostEl} className="flex h-full overflow-hidden bg-canvas">
-      {!drawerStage ? (
-        <AppRail
-          sessionPanelOpen={desktopSessionPanelOpen}
-          needsYouCount={inboxTriage.allSpacesInbox.needsYouCount}
-          unreadCount={Math.max(0, inboxTriage.allSpacesInbox.total - inboxTriage.allSpacesInbox.needsYouCount)}
-          multiSpaceSources={multiSpace.sources}
-          healthBySpace={multiSpace.healthBySpace}
-          localHomeStatuses={multiSpace.localHomeStatuses}
-          hasMultipleSpaces={effectiveHasMultipleSpaces}
-          forceSingleSpaceFallback={forceSingleSpaceFallback}
-        />
-      ) : null}
-      {dockedSidebarSplit ? (
-        <Suspense
-          fallback={(
-            <>
-              {sidebarNode}
-              {stageNode}
-            </>
-          )}
+      {/* Keep `stageNode` in one invariant React tree position across desktop
+          sidebar collapse/expand, 1360px/768px breakpoint crossings, and mobile
+          drawer transitions so <Routes>/<ConversationShell>/<Transcript> never
+          unmount and lose scroll position. */}
+      <Drawer.Provider>
+        <Drawer.Root
+          open={drawerStage && sidebarOpen}
+          modal="trap-focus"
+          onOpenChange={(nextOpen, eventDetails) => {
+            setSidebarSwiping(false);
+            if (!drawerStage) return;
+            if (
+              !nextOpen &&
+              (eventDetails.reason === 'escape-key' ||
+                (eventDetails.reason === 'outside-press' && anyOverlayOpen(['app-sidebar'])))
+            ) {
+              // Inner sheets/popovers (e.g. SpaceSwitchSheet) own outside-press and Escape first.
+              eventDetails.cancel();
+              return;
+            }
+            setSidebarOpen(nextOpen);
+          }}
+          swipeDirection="left"
         >
-          <DesktopResizableShell
-            defaultSidebarWidth={layoutPrefs.sidebarWidth}
-            resizeAriaLabel={t('sidebar.resizeAria')}
-            sidebar={sidebarNode}
-            stage={stageNode}
-          />
-        </Suspense>
-      ) : drawerStage ? (
-        <Drawer.Provider>
-          <Drawer.Root
-            open={sidebarOpen}
-            modal="trap-focus"
-            onOpenChange={(nextOpen, eventDetails) => {
-              setSidebarSwiping(false);
-              if (
-                !nextOpen &&
-                (eventDetails.reason === 'escape-key' ||
-                  (eventDetails.reason === 'outside-press' && anyOverlayOpen(['app-sidebar'])))
-              ) {
-                // Inner sheets/popovers (e.g. SpaceSwitchSheet) own outside-press and Escape first.
-                eventDetails.cancel();
-                return;
-              }
-              setSidebarOpen(nextOpen);
-            }}
-            swipeDirection="left"
-          >
-            {!sidebarOpen && !quickSwitcherOpen && !shortcutsOpen && workSetup === null ? (
-              <Drawer.SwipeArea
-                swipeDirection="right"
-                data-workbench-swipe-area=""
-                onPointerDown={() => {
-                  setSidebarMounted(true);
-                  setSidebarSwiping(true);
-                }}
-                onPointerUp={() => { setSidebarSwiping(false); }}
-                onPointerCancel={() => { setSidebarSwiping(false); }}
-                className="fixed top-[calc(3rem+var(--kiki-safe-top-inset,0px))] bottom-[calc(5.5rem+var(--kiki-safe-bottom-inset,0px))] left-0 z-30 w-9"
-              />
-            ) : null}
-            {!sidebarOpen && !sidebarSwiping ? sidebarNode : null}
-            <Drawer.Indent className="kiki-drawer-indent">
-              {stageNode}
-            </Drawer.Indent>
+          {!drawerStage ? (
+            <AppRail
+              sessionPanelOpen={desktopSessionPanelOpen}
+              needsYouCount={inboxTriage.allSpacesInbox.needsYouCount}
+              unreadCount={Math.max(0, inboxTriage.allSpacesInbox.total - inboxTriage.allSpacesInbox.needsYouCount)}
+              multiSpaceSources={multiSpace.sources}
+              healthBySpace={multiSpace.healthBySpace}
+              localHomeStatuses={multiSpace.localHomeStatuses}
+              hasMultipleSpaces={effectiveHasMultipleSpaces}
+              forceSingleSpaceFallback={forceSingleSpaceFallback}
+            />
+          ) : null}
+          {drawerStage && !sidebarOpen && !quickSwitcherOpen && !shortcutsOpen && workSetup === null ? (
+            <Drawer.SwipeArea
+              swipeDirection="right"
+              data-workbench-swipe-area=""
+              onPointerDown={() => {
+                setSidebarMounted(true);
+                setSidebarSwiping(true);
+              }}
+              onPointerUp={() => { setSidebarSwiping(false); }}
+              onPointerCancel={() => { setSidebarSwiping(false); }}
+              className="fixed top-[calc(3rem+var(--kiki-safe-top-inset,0px))] bottom-[calc(5.5rem+var(--kiki-safe-bottom-inset,0px))] left-0 z-30 w-9"
+            />
+          ) : null}
+          {drawerStage
+            ? (!sidebarOpen && !sidebarSwiping ? sidebarNode : null)
+            : (!desktopRailActive || desktopSessionPanelOpen ? sidebarNode : null)}
+          <Drawer.Indent className="kiki-drawer-indent h-full">
+            {stageNode}
+          </Drawer.Indent>
+          {drawerStage ? (
             <Drawer.Portal container={drawerHostEl}>
               <Drawer.Backdrop
                 data-sidebar-backdrop=""
@@ -2084,14 +2070,9 @@ function NormalApp() {
                 </Drawer.Popup>
               </Drawer.Viewport>
             </Drawer.Portal>
-          </Drawer.Root>
-        </Drawer.Provider>
-      ) : (
-        <>
-          {!desktopRailActive || desktopSessionPanelOpen ? sidebarNode : null}
-          {stageNode}
-        </>
-      )}
+          ) : null}
+        </Drawer.Root>
+      </Drawer.Provider>
 
 
       {sidebarOpen ? (

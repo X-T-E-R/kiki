@@ -2105,6 +2105,18 @@ export function Sidebar({
     value: sidebarWidthValue,
     min: SIDEBAR_MIN_WIDTH,
     max: SIDEBAR_MAX_WIDTH,
+    resolveBounds: () => {
+      const viewportWidth = typeof window === 'undefined' ? 0 : window.innerWidth;
+      const maxForStage =
+        viewportWidth > 0
+          ? Math.max(SIDEBAR_MIN_WIDTH, viewportWidth - 480 - (railDocked ? 52 : 0))
+          : SIDEBAR_MAX_WIDTH;
+      return {
+        startValue: sidebarWidthValue,
+        min: SIDEBAR_MIN_WIDTH,
+        max: Math.min(SIDEBAR_MAX_WIDTH, maxForStage),
+      };
+    },
     onChange: (value, final) => {
       setSidebarWidthValue(value);
       if (final) writeLayoutPreferences({ sidebarWidth: value });
@@ -2114,6 +2126,20 @@ export function Sidebar({
       writeLayoutPreferences({ sidebarWidth: SIDEBAR_DEFAULT_WIDTH });
     },
   });
+  const handleSidebarResizerKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
+    const step = event.shiftKey ? 32 : 16;
+    let nextWidth: number | null = null;
+    if (event.key === 'ArrowLeft') nextWidth = sidebarWidthValue - step;
+    else if (event.key === 'ArrowRight') nextWidth = sidebarWidthValue + step;
+    else if (event.key === 'Home') nextWidth = SIDEBAR_MIN_WIDTH;
+    else if (event.key === 'End') nextWidth = SIDEBAR_MAX_WIDTH;
+    else if (event.key === 'Enter') nextWidth = SIDEBAR_DEFAULT_WIDTH;
+    if (nextWidth === null) return;
+    event.preventDefault();
+    const clamped = Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, Math.round(nextWidth)));
+    setSidebarWidthValue(clamped);
+    writeLayoutPreferences({ sidebarWidth: clamped });
+  }, [sidebarWidthValue]);
 
   // Desktop collapse: below md the sidebar stays App's drawer (sidebarOpen);
   // from md up it follows the window width until the user picks a side — the
@@ -3741,11 +3767,18 @@ export function Sidebar({
       {dockedInPanelGroup ? null : (
         <div
           data-sidebar-resizer
+          role="separator"
+          aria-orientation="vertical"
+          aria-label={t('sidebar.resizeAria')}
+          aria-valuemin={SIDEBAR_MIN_WIDTH}
+          aria-valuemax={SIDEBAR_MAX_WIDTH}
+          aria-valuenow={sidebarWidthValue}
+          tabIndex={0}
           className="app-sidebar__resizer hidden md:block"
-          aria-hidden
           title={t('sidebar.resizeAria')}
           onPointerDown={startResize}
           onDoubleClick={reset}
+          onKeyDown={handleSidebarResizerKeyDown}
         />
       )}
       <div className="flex h-12 shrink-0 items-center gap-1 pr-2.5 pl-[18px]" data-sidebar-header>

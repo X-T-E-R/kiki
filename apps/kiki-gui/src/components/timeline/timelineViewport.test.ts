@@ -633,4 +633,22 @@ describe('attachTimelineViewport single DOM input bus', () => {
     expect(t.events).toEqual([{ source: 'key', key: ' ', direction: 'up' }]);
     expect(follow).toEqual({ mode: 'released', atEnd: true });
   });
+
+  it('tracks programmatic resize offsets for same-frame scroll-compensation tolerance', () => {
+    const t = makeScroller({ scrollHeight: 2400, clientHeight: 600, scrollTop: 900 });
+    expect(t.viewport.isAtProgrammaticResizeOffset(900)).toBe(false);
+
+    const release = t.viewport.holdProgrammaticScroll('resize');
+    t.scroll.scrollTop = 980;
+    t.viewport.recordProgrammaticWrite('resize');
+    release();
+
+    expect(t.viewport.isAtProgrammaticResizeOffset(980)).toBe(true);
+    expect(t.viewport.isAtProgrammaticResizeOffset(980.8)).toBe(true);
+    expect(t.viewport.isAtProgrammaticResizeOffset(900)).toBe(false);
+
+    // Consuming a matching scroll event clears the pending programmatic write marker.
+    t.scroll.dispatchEvent(new Event('scroll'));
+    expect(t.viewport.isAtProgrammaticResizeOffset(980)).toBe(false);
+  });
 });

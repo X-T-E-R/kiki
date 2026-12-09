@@ -474,7 +474,7 @@ export function useTimelineFollow(options: UseTimelineFollowOptions): TimelineFo
       }
       const isInitialObservation = !heightChanged && !widthChanged;
       if (
-        (heightChanged || isInitialObservation) &&
+        (heightChanged || widthChanged || isInitialObservation) &&
         isFollowing() &&
         initialScrollDoneRef.current &&
         !callbacksRef.current.isNavRestorePending() &&

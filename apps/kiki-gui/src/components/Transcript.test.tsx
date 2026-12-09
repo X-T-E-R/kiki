@@ -698,6 +698,97 @@ describe('AssistantMessage single-root zero-unmount streaming cutover', () => {
     expect(messageCounts.get('act-1')).toBe(1);
     expect(messageCounts.get('msg-1')).toBe(1);
     expect(messageCounts.get('msg-tail')).toBe(2);
+
+    // 3. Row-scoped memoization on tail append & older-page prepend:
+    //    Fresh whole-timeline maps (blockOrder, promotedReplyIds, forkableAssistantIds,
+    //    latestFinalAssistantId) on tail append skip untouched rows, and shifting `index`
+    //    on older-page prepend updates `data-index` without re-rendering untouched row bodies!
+    const appendUser = userBlock({ id: 'u-r1', text: 'Earlier prompt', turnId: 't1' });
+    const appendAsst1 = assistantBlock('a-r1', 'Earlier reply', { turnId: 't1' });
+    const appendAsst2 = assistantBlock('a-r2', 'Second reply', { turnId: 't2' });
+    const appendTail = assistantBlock('a-r3', 'New tail reply', { turnId: 't3' });
+    const olderPrepended = userBlock({ id: 'u-old-0', text: 'Prepended older prompt', turnId: 't0' });
+    const { root: sRoot, container: sContainer } = makeRoot();
+    const renderScoped = (
+      nodes: readonly Block[],
+      opts: {
+        blockOrder: ReadonlyMap<string, number>;
+        latestFinalAssistantId: string;
+        forkableAssistantIds: ReadonlySet<string>;
+        promotedReplyIds: ReadonlySet<string>;
+        previousLastIndex: number;
+      },
+    ) => renderSettled(
+      sRoot,
+      <TranscriptRowDispatcher
+        virtualItems={makeItems(nodes)}
+        virtualNodes={nodes}
+        virtualizer={fakeVirtualizer}
+        previousLastIndex={opts.previousLastIndex}
+        onDetach={noop}
+        topEdge={topEdge}
+        blockById={emptyMap}
+        detailLoads={{}}
+        supersededIncidents={supersededLookup}
+        lastWorkOrReplyVirtualIndex={nodes.length - 1}
+        executionBadges={emptyMap}
+        incompleteTurns={emptySet}
+        closedFoldTurns={emptySet}
+        nonUserTurns={emptySet}
+        noticePlacementContext={noticeCtx}
+        offshootsByBlockId={undefined}
+        shared={{
+          ...sharedProcess,
+          blockOrder: opts.blockOrder,
+          latestFinalAssistantId: opts.latestFinalAssistantId,
+          forkableAssistantIds: opts.forkableAssistantIds,
+          promotedReplyIds: opts.promotedReplyIds,
+        }}
+        renderers={renderers}
+      />,
+    );
+
+    await renderScoped([appendUser, appendAsst1, appendAsst2], {
+      blockOrder: new Map([['u-r1', 0], ['a-r1', 1], ['a-r2', 2]]),
+      latestFinalAssistantId: 'a-r2',
+      forkableAssistantIds: new Set(['a-r1', 'a-r2']),
+      promotedReplyIds: new Set(['a-r1', 'a-r2']),
+      previousLastIndex: 2,
+    });
+    expect(processCounts.get('u-r1')).toBe(1);
+    expect(processCounts.get('a-r1')).toBe(1);
+    expect(processCounts.get('a-r2')).toBe(1);
+
+    // Tail append with fresh collections: u-r1 and a-r1 MUST NOT re-render;
+    // only a-r2 (lost latestFinalAssistantId) and new a-r3 render.
+    await renderScoped([appendUser, appendAsst1, appendAsst2, appendTail], {
+      blockOrder: new Map([['u-r1', 0], ['a-r1', 1], ['a-r2', 2], ['a-r3', 3]]),
+      latestFinalAssistantId: 'a-r3',
+      forkableAssistantIds: new Set(['a-r1', 'a-r2', 'a-r3']),
+      promotedReplyIds: new Set(['a-r1', 'a-r2', 'a-r3']),
+      previousLastIndex: 2,
+    });
+    expect(processCounts.get('u-r1')).toBe(1);
+    expect(processCounts.get('a-r1')).toBe(1);
+    expect(processCounts.get('a-r2')).toBe(2);
+    expect(processCounts.get('a-r3')).toBe(1);
+
+    // Older-page prepend shifts every existing row's virtual index (+1) while keeping
+    // monotonic blockOrder stable: `data-index` updates, yet untouched row bodies skip re-render!
+    await renderScoped([olderPrepended, appendUser, appendAsst1, appendAsst2, appendTail], {
+      blockOrder: new Map([['u-old-0', -1], ['u-r1', 0], ['a-r1', 1], ['a-r2', 2], ['a-r3', 3]]),
+      latestFinalAssistantId: 'a-r3',
+      forkableAssistantIds: new Set(['a-r1', 'a-r2', 'a-r3']),
+      promotedReplyIds: new Set(['a-r1', 'a-r2', 'a-r3']),
+      previousLastIndex: 3,
+    });
+    expect(sContainer.querySelector('[data-row-key="a-r1"]')?.getAttribute('data-index')).toBe('2');
+    expect(sContainer.querySelector('[data-row-key="a-r3"]')?.getAttribute('data-index')).toBe('4');
+    // u-r1 was previously `first: true` and became `first: false`, so it updates once;
+    // a-r1, a-r2, a-r3 had ZERO content/shared changes and MUST NOT re-render!
+    expect(processCounts.get('a-r1')).toBe(1);
+    expect(processCounts.get('a-r2')).toBe(2);
+    expect(processCounts.get('a-r3')).toBe(1);
     expect(lastQuotedText.get('msg-1')).toBe('Original quote');
 
     // Now change ONLY the quoted block: msg-1 must re-render with the new quote while act-1 stays untouched.

@@ -221,6 +221,7 @@ export function installTranscriptAnchoring(
     scrollTop: number;
   } | undefined;
   let pendingProseResizeKey: VirtualItem['key'] | undefined;
+  let pendingAboveResizeDelta = 0;
   let anchorRaf: number | undefined;
 
   const cancelAnchorRaf = () => {
@@ -232,6 +233,7 @@ export function installTranscriptAnchoring(
 
   const captureProseAnchor = () => {
     anchor = undefined;
+    pendingAboveResizeDelta = 0;
     if (
       disposed ||
       scroll === null ||
@@ -308,6 +310,7 @@ export function installTranscriptAnchoring(
     }
     if (nav.source === 'scroll') {
       markTranscriptScrolling(scroll);
+      pendingAboveResizeDelta = 0;
       if (nav.programmatic) {
         // Explicit resize compensations (TanStack adjustment or TA-F01 inset
         // correction) keep the existing prose anchor synced; programmatic
@@ -347,7 +350,7 @@ export function installTranscriptAnchoring(
         stick.stop();
       } else if (
         stick.isFollowing() &&
-        resize.nextHeight < resize.prevHeight &&
+        (resize.nextHeight < resize.prevHeight || Math.abs(resize.nextWidth - resize.prevWidth) > 0.5) &&
         resize.scrollHeight - resize.nextHeight - resize.scrollTop > 0.5
       ) {
         stick.landAtEnd();
@@ -365,7 +368,7 @@ export function installTranscriptAnchoring(
   }
 
   const previousShouldAdjust = instance.shouldAdjustScrollPositionOnItemSizeChange;
-  instance.shouldAdjustScrollPositionOnItemSizeChange = (item: VirtualItem) => {
+  instance.shouldAdjustScrollPositionOnItemSizeChange = (item: VirtualItem, delta: number) => {
     if (disposed) return false;
     if (options?.isEnabled !== undefined && !options.isEnabled()) return false;
     const element = instance.scrollElement;
@@ -384,6 +387,9 @@ export function installTranscriptAnchoring(
       endThreshold: TRANSCRIPT_END_THRESHOLD,
     })) {
       if (pendingProseResizeKey === item.key) pendingProseResizeKey = undefined;
+      if (!following && anchor !== undefined && Number.isFinite(delta)) {
+        pendingAboveResizeDelta += delta;
+      }
       return true;
     }
     if (!following && anchor !== undefined && anchor.key === item.key) {
@@ -394,24 +400,43 @@ export function installTranscriptAnchoring(
 
   const compensateProseAnchor = (): number => {
     const resizedKey = pendingProseResizeKey;
+    const aboveResizeDelta = pendingAboveResizeDelta;
     pendingProseResizeKey = undefined;
+    pendingAboveResizeDelta = 0;
     if (
       disposed ||
-      resizedKey === undefined ||
       anchor === undefined ||
-      anchor.key !== resizedKey ||
       stick.isFollowing() ||
       scroll === null ||
       instance.scrollElement !== scroll ||
       !scroll.isConnected ||
-      scroll.clientHeight <= 0 ||
-      anchor.row !== instance.elementsCache.get(resizedKey) ||
-      !anchor.prose.isConnected ||
-      !anchor.row.contains(anchor.prose) ||
-      Math.abs(scroll.scrollTop - anchor.scrollTop) > 0.5
+      scroll.clientHeight <= 0
     ) {
       return 0;
     }
+    const atCapturedScrollTop = Math.abs(scroll.scrollTop - anchor.scrollTop) <= 0.5;
+    const atAboveAdjustedScrollTop =
+      aboveResizeDelta !== 0 &&
+      Math.abs(scroll.scrollTop - Math.max(0, anchor.scrollTop + aboveResizeDelta)) <= 1;
+    const atProgrammaticResizeScrollTop = viewport?.isAtProgrammaticResizeOffset(scroll.scrollTop) === true;
+    if (resizedKey === undefined) {
+      if (atAboveAdjustedScrollTop || atProgrammaticResizeScrollTop) {
+        anchor.scrollTop = scroll.scrollTop;
+      }
+      return 0;
+    }
+    if (
+      anchor.key !== resizedKey ||
+      anchor.row !== instance.elementsCache.get(resizedKey) ||
+      !anchor.prose.isConnected ||
+      !anchor.row.contains(anchor.prose)
+    ) {
+      return 0;
+    }
+    if (!atCapturedScrollTop && !atAboveAdjustedScrollTop && !atProgrammaticResizeScrollTop) {
+      return 0;
+    }
+    anchor.scrollTop = scroll.scrollTop;
     const zoom = cssZoomFactor();
     const inset = (anchor.prose.getBoundingClientRect().top - anchor.row.getBoundingClientRect().top) / zoom;
     const delta = inset - anchor.inset;

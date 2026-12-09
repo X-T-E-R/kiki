@@ -188,27 +188,47 @@ export function useOlderHistoryPagination(
     // stacking another scroll listener directly on the DOM node.
     const activeViewport = viewportRef.current;
     const unsubCapture = activeViewport !== null
-      ? activeViewport.subscribe((nav) => {
-        if (nav.source === 'scroll') capture();
-      })
+      ? (() => {
+        const unsubNav = activeViewport.subscribe((nav) => {
+          if (nav.source === 'scroll') capture();
+        });
+        const unsubResize = activeViewport.subscribeResize(() => {
+          capture();
+        });
+        return () => {
+          unsubNav();
+          unsubResize();
+        };
+      })()
       : (() => {
         scroll?.addEventListener('scroll', capture, { passive: true });
         return () => { scroll?.removeEventListener('scroll', capture); };
       })();
-    let frame: number;
+    let frame = 0;
     const captureFrame = () => {
       capture();
-      frame = requestAnimationFrame(captureFrame);
+      if (
+        !signal.aborted &&
+        stateRef.current.blocks === beforeBlocks &&
+        instance?.options.getItemKey(0) === firstKey
+      ) {
+        frame = requestAnimationFrame(captureFrame);
+      }
     };
-    frame = requestAnimationFrame(captureFrame);
+    if (typeof requestAnimationFrame === 'function') {
+      frame = requestAnimationFrame(captureFrame);
+    }
     let loadedPage = false;
     try {
       loadedPage = await readOlderPage(signal);
+      capture();
     } catch {
       loadedPage = false;
     } finally {
       unsubCapture();
-      cancelAnimationFrame(frame);
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(frame);
+      }
     }
     const stillActiveRequest = olderRequestRef.current === null || olderRequestRef.current.signal === signal;
     if (olderRequestRef.current?.signal === signal) olderInflightRef.current = false;
@@ -418,9 +438,13 @@ export function useOlderHistoryPagination(
   ]);
 
   // Automatically fill a measured underfilled viewport with older pages until scrollable.
+  const underfillCheckRef = useRef<(() => void) | null>(null);
   useEffect(() => {
     const scroll = scrollRef.current;
-    if (!loaded || !visible || scroll === null || underfillStartedRef.current) return;
+    if (!loaded || !visible || scroll === null || underfillStartedRef.current) {
+      underfillCheckRef.current = null;
+      return;
+    }
     let frame = 0;
     const check = () => {
       cancelAnimationFrame(frame);
@@ -444,6 +468,7 @@ export function useOlderHistoryPagination(
         });
       });
     };
+    underfillCheckRef.current = check;
     const unsubViewportResize = viewportRef.current?.subscribeResize(check);
     const content = scroll.querySelector('[data-transcript-virtual-content]');
     const observer = content !== null && typeof ResizeObserver === 'function' ? new ResizeObserver(check) : null;
@@ -451,6 +476,7 @@ export function useOlderHistoryPagination(
     check();
     return () => {
       cancelAnimationFrame(frame);
+      if (underfillCheckRef.current === check) underfillCheckRef.current = null;
       unsubViewportResize?.();
       observer?.disconnect();
     };
@@ -462,13 +488,25 @@ export function useOlderHistoryPagination(
     visibleRef,
     loaded,
     visible,
-    state.blocks,
     state.hasMoreHistory,
     state.loadingOlder,
     state.olderError,
     state.transcriptResetVersion,
     requestOlderAtReadingAnchor,
   ]);
+  useEffect(() => {
+    const scroll = scrollRef.current;
+    if (
+      underfillStartedRef.current ||
+      underfillCheckRef.current === null ||
+      scroll === null ||
+      scroll.clientHeight <= 0 ||
+      scroll.scrollHeight > scroll.clientHeight
+    ) {
+      return;
+    }
+    underfillCheckRef.current();
+  }, [scrollRef, state.blocks]);
 
   return useMemo(() => ({
     olderBatchActive,

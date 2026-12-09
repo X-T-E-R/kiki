@@ -1799,9 +1799,91 @@ export function useTimelineRows({
     senderIdentitiesRef.current = map;
     return map;
   }, [referencedSenderIds, state.snapshotSubagents, agentNames]);
-  const blockOrder = useStableMap(() => {
+  const blockOrderRef = useRef<Map<string, number>>(new Map());
+  const blockOrder = useMemo<ReadonlyMap<string, number>>(() => {
+    const nextBlocks = state.blocks;
+    const prev = blockOrderRef.current;
+    if (nextBlocks.length === 0) {
+      if (prev.size === 0) return prev;
+      const empty = new Map<string, number>();
+      blockOrderRef.current = empty;
+      return empty;
+    }
+    // Preserve surviving block order values across pure tail appends, older-page
+    // prepends, and front trims so existing mounted rows never bust React.memo
+    // due to whole-timeline gallery order renumbering.
+    let firstKnownIdx = -1;
+    let lastKnownIdx = -1;
+    let prevSeenOrder = Number.NEGATIVE_INFINITY;
+    let canPreserve = prev.size > 0;
+    let hasInteriorUnknown = false;
+    const seenIds = new Set<string>();
+    for (let i = 0; i < nextBlocks.length; i += 1) {
+      const id = nextBlocks[i]!.id;
+      if (seenIds.has(id)) continue;
+      seenIds.add(id);
+      const existing = prev.get(id);
+      if (existing !== undefined) {
+        if (existing <= prevSeenOrder) {
+          canPreserve = false;
+          break;
+        }
+        if (firstKnownIdx === -1) firstKnownIdx = i;
+        else if (hasInteriorUnknown) {
+          canPreserve = false;
+          break;
+        }
+        lastKnownIdx = i;
+        prevSeenOrder = existing;
+      } else if (firstKnownIdx !== -1) {
+        hasInteriorUnknown = true;
+      }
+    }
     const map = new Map<string, number>();
-    state.blocks.forEach((block, index) => { if (!map.has(block.id)) map.set(block.id, index); });
+    if (canPreserve && firstKnownIdx !== -1) {
+      const firstKnownOrder = prev.get(nextBlocks[firstKnownIdx]!.id)!;
+      const lastKnownOrder = prev.get(nextBlocks[lastKnownIdx]!.id)!;
+      let prefixCount = 0;
+      const prefixIds = new Set<string>();
+      for (let i = 0; i < firstKnownIdx; i += 1) {
+        const id = nextBlocks[i]!.id;
+        if (!prefixIds.has(id)) {
+          prefixIds.add(id);
+          prefixCount += 1;
+        }
+      }
+      let nextPrefixOrder = firstKnownOrder - prefixCount;
+      let nextSuffixOrder = lastKnownOrder + 1;
+      for (let i = 0; i < nextBlocks.length; i += 1) {
+        const id = nextBlocks[i]!.id;
+        if (map.has(id)) continue;
+        if (i < firstKnownIdx) {
+          map.set(id, nextPrefixOrder);
+          nextPrefixOrder += 1;
+        } else if (i <= lastKnownIdx) {
+          map.set(id, prev.get(id)!);
+        } else {
+          map.set(id, nextSuffixOrder);
+          nextSuffixOrder += 1;
+        }
+      }
+    } else {
+      for (let i = 0; i < nextBlocks.length; i += 1) {
+        const id = nextBlocks[i]!.id;
+        if (!map.has(id)) map.set(id, i);
+      }
+    }
+    if (map.size === prev.size) {
+      let identical = true;
+      for (const [key, value] of map) {
+        if (prev.get(key) !== value) {
+          identical = false;
+          break;
+        }
+      }
+      if (identical) return prev;
+    }
+    blockOrderRef.current = map;
     return map;
   }, [state.blocks]);
   const hasUnresolvedApproval = useMemo(
@@ -1839,14 +1921,21 @@ export function useTimelineRows({
     () => flattenExpandedFolds(groupedNodes, effectiveOpenFolds),
     [groupedNodes, effectiveOpenFolds],
   );
-  const virtualNodeKeys = useMemo(() => {
+  const virtualNodeKeysRef = useRef<readonly string[]>([]);
+  const virtualNodeKeys = useMemo<readonly string[]>(() => {
     const seen = new Map<string, number>();
-    return virtualNodes.map((node) => {
+    const next = virtualNodes.map((node) => {
       const base = virtualNodeKey(node);
       const count = seen.get(base) ?? 0;
       seen.set(base, count + 1);
       return count === 0 ? base : `${base}#${count}`;
     });
+    const prev = virtualNodeKeysRef.current;
+    if (prev.length === next.length && next.every((key, index) => prev[index] === key)) {
+      return prev;
+    }
+    virtualNodeKeysRef.current = next;
+    return next;
   }, [virtualNodes]);
   const lastWorkOrReplyVirtualIndex = useMemo(() => {
     let lastWorkOrReply = -1;

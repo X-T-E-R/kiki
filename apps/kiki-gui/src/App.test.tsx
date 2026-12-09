@@ -971,4 +971,62 @@ describe('App sidebar Escape wiring', () => {
       writeLayoutPreferences({ groupBy: 'time' });
     }
   });
+
+  it('keeps the main .app-stage DOM node mounted across desktop sidebar collapse, 1360px, and 768px crossings', async () => {
+    let viewportWidth = 1440;
+    const listeners = new Map<string, Set<() => void>>();
+    const evalMedia = (media: string) => {
+      const maxMatch = media.match(/\(max-width:\s*(\d+)px\)/);
+      if (maxMatch) return viewportWidth <= Number(maxMatch[1]);
+      const minMatch = media.match(/\(min-width:\s*(\d+)px\)/);
+      if (minMatch) return viewportWidth >= Number(minMatch[1]);
+      return false;
+    };
+    vi.stubGlobal('matchMedia', (media: string) => ({
+      media,
+      get matches() { return evalMedia(media); },
+      addEventListener: (_event: string, listener: () => void) => {
+        let bucket = listeners.get(media);
+        if (!bucket) {
+          bucket = new Set();
+          listeners.set(media, bucket);
+        }
+        bucket.add(listener);
+      },
+      removeEventListener: (_event: string, listener: () => void) => {
+        listeners.get(media)?.delete(listener);
+      },
+    }));
+    const setViewportWidth = async (nextWidth: number) => {
+      viewportWidth = nextWidth;
+      await act(async () => {
+        for (const bucket of listeners.values()) {
+          for (const listener of bucket) listener();
+        }
+      });
+    };
+
+    writeLayoutPreferences({ sidebarCollapsed: false });
+    await mountApp();
+    const initialStage = container.querySelector('.app-stage');
+    expect(initialStage).not.toBeNull();
+
+    // 1. Toggle desktop sidebar collapse/expand at 1440px.
+    await act(async () => { writeLayoutPreferences({ sidebarCollapsed: true }); });
+    expect(container.querySelector('.app-stage')).toBe(initialStage);
+    await act(async () => { writeLayoutPreferences({ sidebarCollapsed: false }); });
+    expect(container.querySelector('.app-stage')).toBe(initialStage);
+
+    // 2. Cross 1360px threshold (1440 -> 1200 -> 1440).
+    await setViewportWidth(1200);
+    expect(container.querySelector('.app-stage')).toBe(initialStage);
+    await setViewportWidth(1440);
+    expect(container.querySelector('.app-stage')).toBe(initialStage);
+
+    // 3. Cross 768px drawerStage threshold (1440 -> 600 -> 1440).
+    await setViewportWidth(600);
+    expect(container.querySelector('.app-stage')).toBe(initialStage);
+    await setViewportWidth(1440);
+    expect(container.querySelector('.app-stage')).toBe(initialStage);
+  });
 });

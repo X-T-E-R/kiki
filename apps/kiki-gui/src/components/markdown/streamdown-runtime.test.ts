@@ -98,4 +98,24 @@ describe('streamdown dynamic import retry', () => {
       warn.mockRestore();
     }
   }, 15_000);
+
+  it('normalizes both defaultRemarkPlugins.gfm and cjk strikethrough plugins to singleTilde: false while preserving cjk autolink split and remarkPluginsBefore', async () => {
+    vi.resetModules();
+    const mod = await import('./streamdown-runtime');
+    const runtime = await mod.ensureStreamdownRuntime();
+    expect(runtime).not.toBeNull();
+    const gfmEntry = runtime!.defaultRemarkPlugins['gfm'];
+    expect(Array.isArray(gfmEntry)).toBe(true);
+    expect((gfmEntry as readonly unknown[])[1]).toMatchObject({ singleTilde: false });
+    expect(runtime!.defaultRemarkPlugins['codeMeta']).toBeDefined();
+
+    expect(runtime!.cjk.remarkPluginsBefore.length).toBeGreaterThan(0);
+    expect(runtime!.cjk.remarkPluginsAfter.length).toBeGreaterThanOrEqual(2);
+    // CJK autolink splitter remains untouched; strikethrough extension gets { singleTilde: false }.
+    expect(typeof runtime!.cjk.remarkPluginsAfter[0]).toBe('function');
+    const cjkStrike = runtime!.cjk.remarkPluginsAfter[1];
+    expect(Array.isArray(cjkStrike)).toBe(true);
+    expect((cjkStrike as readonly unknown[])[1]).toMatchObject({ singleTilde: false });
+    expect(runtime!.cjk.remarkPlugins).toContain(cjkStrike);
+  });
 });

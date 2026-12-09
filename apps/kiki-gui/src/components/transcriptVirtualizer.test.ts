@@ -563,7 +563,7 @@ describe('hydrated row measurement', () => {
       toJSON: () => ({}),
     } as DOMRect);
     const scroll = document.createElement('div');
-    document.body.appendChild(scroll);
+    document.body.append(scroll);
     let scrollTop = 1020;
     Object.defineProperty(scroll, 'scrollTop', {
       get: () => scrollTop,
@@ -584,7 +584,7 @@ describe('hydrated row measurement', () => {
     targetParagraph.textContent = 'Target Find match further down inside the same row.';
     md.append(firstParagraph, targetParagraph);
     row.append(md);
-    scroll.appendChild(row);
+    scroll.append(row);
 
     const firstInset = 80;
     let targetInset = 920;
@@ -650,6 +650,121 @@ describe('hydrated row measurement', () => {
       expect(scrollTop).toBe(2040);
       expect(Math.abs(afterTop - beforeTop)).toBeLessThanOrEqual(1);
     } finally {
+      handle.dispose();
+      viewport.dispose();
+      scroll.remove();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('applies intra-row prose anchor compensation after TanStack adjusts scrollTop for an above-viewport row during width resize, while still bailing out on genuine manual scroll', () => {
+    const scroll = document.createElement('div');
+    document.body.append(scroll);
+    let scrollTop = 1000;
+    const scrollHeight = 4000;
+    const clientHeight = 600;
+    Object.defineProperty(scroll, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTop,
+      set: (value: number) => { scrollTop = value; },
+    });
+    Object.defineProperty(scroll, 'scrollHeight', { configurable: true, get: () => scrollHeight });
+    Object.defineProperty(scroll, 'clientHeight', { configurable: true, get: () => clientHeight });
+    Object.defineProperty(scroll, 'clientWidth', { configurable: true, get: () => 760 });
+    const rect = (top: number, height: number): DOMRect =>
+      ({ top, bottom: top + height, height, left: 0, right: 760, width: 760, x: 0, y: top, toJSON: () => ({}) }) as DOMRect;
+    vi.spyOn(scroll, 'getBoundingClientRect').mockImplementation(() => rect(0, clientHeight));
+
+    const aboveRow = document.createElement('div');
+    aboveRow.dataset['index'] = '0';
+    aboveRow.dataset['rowKey'] = 'row-above';
+    const spanningRow = document.createElement('div');
+    spanningRow.dataset['index'] = '1';
+    spanningRow.dataset['rowKey'] = 'row-spanning';
+    const md = document.createElement('div');
+    md.className = 'kiki-md';
+    const p1 = document.createElement('p');
+    p1.textContent = 'Leading paragraph that wraps taller when narrowed.';
+    const p2 = document.createElement('p');
+    p2.textContent = 'Target paragraph anchored at viewport top.';
+    md.append(p1, p2);
+    spanningRow.append(md);
+    scroll.append(aboveRow, spanningRow);
+
+    let aboveHeight = 900;
+    let spanningHeight = 800;
+    let p2Inset = 180;
+    vi.spyOn(aboveRow, 'getBoundingClientRect').mockImplementation(() => rect(0 - scrollTop, aboveHeight));
+    vi.spyOn(spanningRow, 'getBoundingClientRect').mockImplementation(() => rect(aboveHeight - scrollTop, spanningHeight));
+    // p1 sits completely above the viewport top (900 - 1000 = -100, height 80 -> bottom -20)
+    // so captureProseAnchor picks p2 (top = +80) as the visible prose anchor.
+    vi.spyOn(p1, 'getBoundingClientRect').mockImplementation(() => rect(aboveHeight - scrollTop, 80));
+    vi.spyOn(p2, 'getBoundingClientRect').mockImplementation(() => rect(aboveHeight + p2Inset - scrollTop, 40));
+
+    let following = false;
+    const stick = {
+      isFollowing: () => following,
+      stop: () => { following = false; },
+      landAtEnd: () => { following = true; },
+    };
+    const viewport = attachTimelineViewport(scroll);
+    let handle: ReturnType<typeof installTranscriptAnchoring> | null = null;
+    const instance = new Virtualizer<HTMLDivElement, HTMLDivElement>({
+      count: 2,
+      getScrollElement: () => scroll,
+      estimateSize: (index) => (index === 0 ? aboveHeight : spanningHeight),
+      getItemKey: (index) => (index === 0 ? 'row-above' : 'row-spanning'),
+      scrollToFn: (offset, options) => {
+        const adjustments = options?.adjustments ?? 0;
+        const cause = adjustments !== 0 ? 'resize' : 'navigation';
+        const release = viewport.holdProgrammaticScroll(cause);
+        try {
+          scroll.scrollTop = offset + adjustments;
+          viewport.recordProgrammaticWrite(cause);
+        } finally {
+          release();
+        }
+      },
+      observeElementRect: (_inst, cb) => { cb({ width: 760, height: 600 }); },
+      observeElementOffset: (_inst, cb) => { cb(scrollTop, false); },
+      onChange: () => { handle?.compensateProseAnchor(); },
+    });
+    const cleanupMount = instance._didMount();
+    instance._willUpdate();
+    instance.getVirtualItems();
+    instance.elementsCache.set('row-above', aboveRow);
+    instance.elementsCache.set('row-spanning', spanningRow);
+    instance.itemSizeCache.set('row-above', aboveHeight);
+    instance.itemSizeCache.set('row-spanning', spanningHeight);
+    instance.scrollOffset = scrollTop;
+
+    handle = installTranscriptAnchoring(instance, stick, { viewport });
+
+    try {
+      // Capture initial prose anchor at scrollTop=1000 (p2 is at screen top = 80).
+      scroll.dispatchEvent(new Event('scroll'));
+      const p2TopBefore = p2.getBoundingClientRect().top;
+
+      // Narrowing viewport grows row-above (+70px) and p1 inside row-spanning (+55px)
+      // in one synchronous ResizeObserver batch BEFORE any async scroll event arrives.
+      aboveHeight = 970;
+      p2Inset = 235;
+      spanningHeight = 855;
+      instance.resizeItem(0, aboveHeight);
+      instance.resizeItem(1, spanningHeight);
+
+      // Both above-row (+70) and intra-row prose (+55) adjustments apply cleanly!
+      expect(scrollTop).toBe(1125);
+      expect(Math.abs(p2.getBoundingClientRect().top - p2TopBefore)).toBeLessThanOrEqual(1);
+
+      // Genuine manual scroll without resize adjustment still causes compensateProseAnchor to bail out.
+      scrollTop = 1400; // User scrolled away before async scroll event fires.
+      p2Inset = 290;
+      spanningHeight = 910;
+      instance.resizeItem(1, spanningHeight);
+      expect(scrollTop).toBe(1400);
+    } finally {
+      cleanupMount();
       handle.dispose();
       viewport.dispose();
       scroll.remove();

@@ -34,6 +34,17 @@ import {
   type UIEvent as ReactUIEvent,
 } from 'react';
 import {
+  rowAgentNamesEqual,
+  rowBlockOrderEqual,
+  rowChildBlocksEqual,
+  rowFailedTailTurnEqual,
+  rowForestEqual,
+  rowForkableAssistantEqual,
+  rowLatestFinalAssistantEqual,
+  rowPromotedReplyEqual,
+  rowSenderIdentitiesEqual,
+  rowStoppedTailTurnEqual,
+  rowSubagentFormOverridesEqual,
   TranscriptRowDispatcher,
   type TopEdgeViewState,
   type TranscriptRowDispatcherSharedProps,
@@ -1694,8 +1705,10 @@ const ToolGroupRow = memo(
     prev.group.startedAt === next.group.startedAt &&
     prev.agentNames === next.agentNames &&
     prev.onOpenAgent === next.onOpenAgent &&
-    prev.blockOrder === next.blockOrder &&
-    prev.group.tools.every((tool, index) => tool === next.group.tools[index]),
+    prev.group.tools.every((tool, index) =>
+      tool === next.group.tools[index] &&
+      prev.blockOrder.get(tool.id) === next.blockOrder.get(tool.id),
+    ),
 );
 
 /** The end row with its agent's name, model and run time (live node first). */
@@ -2294,7 +2307,25 @@ const MessageViewRow = memo(function MessageViewRow({
         onRegenerate={() => { rowActions.onRegenerate(reply); }} onFork={(seed) => rowActions.onFork(reply, seed)} /> : null}
     </div>
   );
-});
+}, (prev, next) =>
+  timelineNodesEqual(prev.node, next.node) &&
+  prev.previousSpeakerKey === next.previousSpeakerKey &&
+  prev.quotedBlock === next.quotedBlock &&
+  prev.agentId === next.agentId &&
+  rowAgentNamesEqual(prev.node, prev.agentNames, next.agentNames) &&
+  rowSenderIdentitiesEqual(prev.node, prev.senderIdentities, next.senderIdentities) &&
+  rowChildBlocksEqual(prev.node, prev.childBlocks, next.childBlocks) &&
+  rowForestEqual(prev.node, prev.forest, next.forest) &&
+  prev.onOpenAgent === next.onOpenAgent &&
+  prev.onLocateDispatch === next.onLocateDispatch &&
+  prev.onOpenProcess === next.onOpenProcess &&
+  rowBlockOrderEqual(prev.node, prev.blockOrder, next.blockOrder) &&
+  prev.rowActions === next.rowActions &&
+  rowLatestFinalAssistantEqual(prev.node, prev.latestFinalAssistantId, next.latestFinalAssistantId) &&
+  rowForkableAssistantEqual(prev.node, prev.forkableAssistantIds, next.forkableAssistantIds) &&
+  prev.superseded === next.superseded &&
+  prev.quietSettledErrors === next.quietSettledErrors,
+);
 
 function SubagentEventLine({ block, onOpen }: { block: SubagentBlock; onOpen?: () => void }) {
   const { t } = useI18n();
@@ -2537,60 +2568,6 @@ type TranscriptRowProps = {
   quietSettledErrors?: boolean;
   crossThreadBubble?: boolean;
 };
-
-function nodeUsesAgentNames(node: RenderNode | HistoryFoldMemberNode): boolean {
-  if (node.kind === 'history-fold-member') return nodeUsesAgentNames(node.member);
-  return (
-    node.kind === 'history-fold' ||
-    node.kind === 'approval' ||
-    node.kind === 'question' ||
-    node.kind === 'tool' ||
-    node.kind === 'tool-group'
-  );
-}
-
-function subagentBranchEqual(
-  node: RenderNode | HistoryFoldMemberNode,
-  previousForest: AgentForest | undefined,
-  nextForest: AgentForest | undefined,
-): boolean {
-  if (node.kind === 'history-fold-member') {
-    return subagentBranchEqual(node.member, previousForest, nextForest);
-  }
-  if (node.kind === 'history-fold') return true;
-  if (node.kind === 'subagent-group') {
-    return node.members.every((member) => subagentBranchEqual(member, previousForest, nextForest));
-  }
-  if (node.kind === 'subagent-ended') {
-    return previousForest?.byId[node.agentId] === nextForest?.byId[node.agentId];
-  }
-  if (node.kind !== 'subagent') return true;
-  return previousForest?.byId[node.subagentId] === nextForest?.byId[node.subagentId];
-}
-
-/** Assistant block ids a row draws. */
-function assistantIdsOf(node: RenderNode | HistoryFoldMemberNode): string[] {
-  if (node.kind === 'history-fold-member') return assistantIdsOf(node.member);
-  if (node.kind === 'assistant') return [node.id];
-  return [];
-}
-
-/**
- * Whether the delivered-reply set changed for anything this row draws. The set
- * is rebuilt whenever the blocks change, but a row only cares about its own
- * assistant blocks, so a token elsewhere never repaints it.
- */
-function promotionEqual(previous: TranscriptRowProps, next: TranscriptRowProps): boolean {
-  if (previous.promotedReplyIds === next.promotedReplyIds) return true;
-  const ids = [...assistantIdsOf(previous.node), ...assistantIdsOf(next.node)];
-  return ids.every((id) => previous.promotedReplyIds?.has(id) === next.promotedReplyIds?.has(id));
-}
-
-function forkableAssistantEqual(previous: TranscriptRowProps, next: TranscriptRowProps): boolean {
-  if (previous.forkableAssistantIds === next.forkableAssistantIds) return true;
-  const ids = [...assistantIdsOf(previous.node), ...assistantIdsOf(next.node)];
-  return ids.every((id) => previous.forkableAssistantIds?.has(id) === next.forkableAssistantIds?.has(id));
-}
 
 /**
  * One transcript row. This memo boundary is what keeps a streaming delta
@@ -2883,18 +2860,19 @@ const TranscriptRow = memo(
     prev.readOnly === next.readOnly &&
     prev.approvalShortcutHints === next.approvalShortcutHints &&
     prev.onRetryPending === next.onRetryPending &&
-    (!nodeUsesAgentNames(prev.node) || prev.agentNames === next.agentNames) &&
-    (prev.node.kind !== 'user' || prev.senderIdentities === next.senderIdentities) &&
-    subagentBranchEqual(prev.node, prev.forest, next.forest) &&
+    rowAgentNamesEqual(prev.node, prev.agentNames, next.agentNames) &&
+    rowSenderIdentitiesEqual(prev.node, prev.senderIdentities, next.senderIdentities) &&
+    rowChildBlocksEqual(prev.node, prev.childBlocks, next.childBlocks) &&
+    rowForestEqual(prev.node, prev.forest, next.forest) &&
     prev.rowActions === next.rowActions &&
-    prev.latestFinalAssistantId === next.latestFinalAssistantId &&
+    rowLatestFinalAssistantEqual(prev.node, prev.latestFinalAssistantId, next.latestFinalAssistantId) &&
     prev.annotations === next.annotations &&
     prev.executionBadge === next.executionBadge &&
-    prev.stoppedTailTurnId === next.stoppedTailTurnId &&
+    rowStoppedTailTurnEqual(prev.node, prev.stoppedTailTurnId, next.stoppedTailTurnId) &&
     prev.superseded === next.superseded &&
-    prev.failedTailTurnId === next.failedTailTurnId &&
-    prev.subagentFormOverrides === next.subagentFormOverrides &&
-    prev.blockOrder === next.blockOrder &&
+    rowFailedTailTurnEqual(prev.node, prev.failedTailTurnId, next.failedTailTurnId) &&
+    rowSubagentFormOverridesEqual(prev.node, prev.subagentFormOverrides, next.subagentFormOverrides) &&
+    rowBlockOrderEqual(prev.node, prev.blockOrder, next.blockOrder) &&
     prev.onToggleSubagentForm === next.onToggleSubagentForm &&
     (prev.node.kind !== 'history-fold' || prev.openFolds.has(prev.node.id) === next.openFolds.has(next.node.id)) &&
     prev.foldIncomplete === next.foldIncomplete &&
@@ -2906,8 +2884,8 @@ const TranscriptRow = memo(
     prev.onCancelQueued === next.onCancelQueued &&
     prev.onOpenAgent === next.onOpenAgent &&
     prev.onLocateDispatch === next.onLocateDispatch &&
-    promotionEqual(prev, next) &&
-    forkableAssistantEqual(prev, next) &&
+    rowPromotedReplyEqual(prev.node, prev.promotedReplyIds, next.promotedReplyIds) &&
+    rowForkableAssistantEqual(prev.node, prev.forkableAssistantIds, next.forkableAssistantIds) &&
     prev.nonUserTurn === next.nonUserTurn &&
     prev.noticePlacement === next.noticePlacement &&
     prev.quietSettledErrors === next.quietSettledErrors &&
@@ -4339,6 +4317,11 @@ const TranscriptBody = memo(function TranscriptBody({
     );
   }, []);
 
+  const getItemKey = useCallback(
+    (index: number) => virtualNodeKeys[index] ?? virtualNodeKey(virtualNodesRef.current[index]),
+    [virtualNodeKeys],
+  );
+
   const virtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>({
     count: virtualNodes.length,
     getScrollElement: () => scrollRef.current,
@@ -4346,7 +4329,7 @@ const TranscriptBody = memo(function TranscriptBody({
     estimateSize: estimateRowSize,
     initialMeasurementsCache,
     measureElement: measureTranscriptRow,
-    getItemKey: (index) => virtualNodeKeys[index] ?? virtualNodeKey(virtualNodes[index]),
+    getItemKey,
     scrollEndThreshold: TRANSCRIPT_END_THRESHOLD,
     overscan: TRANSCRIPT_OVERSCAN,
     rangeExtractor,
@@ -5495,14 +5478,36 @@ const TranscriptBody = memo(function TranscriptBody({
     departingReadingAnchorRef.current = visibleRef.current && scrollRef.current?.isConnected === true && virtualizer.scrollElement === scrollRef.current
       ? captureTranscriptAnchor(virtualizer, true, virtualNodesRef.current, isFollowingBottom()) : navViewportAnchorRef.current;
   }, [reading.visitId, virtualizer, isFollowingBottom, clearOlderIntent]);
-  // Persist the 16-session LRU cache entry before unmount, cache-key change,
-  // or hiding (`visible: true -> false`), while the scroll box still has live layout.
+  // Capture the latest live reading anchor and persist the 16-session LRU cache
+  // entry before unmount, cache-key change, or hiding (`visible: true -> false`),
+  // while the scroll box still has live layout.
   useInsertionEffect(() => {
-    if (!visible || sessionCacheKey === null) return undefined;
+    if (!visible) return undefined;
     return () => {
-      persistSessionCache(sessionCacheKey);
+      const instance = virtualizerRef.current;
+      const scroll = scrollRef.current;
+      if (
+        initialScrollDoneRef.current &&
+        scroll !== null &&
+        scroll.isConnected &&
+        scroll.clientHeight > 0 &&
+        instance !== null &&
+        instance.scrollElement === scroll
+      ) {
+        const following = isFollowingBottom();
+        viewportAnchorRef.current = captureTranscriptAnchor(instance, false, virtualNodesRef.current, following);
+        navViewportAnchorRef.current = captureTranscriptAnchor(instance, true, virtualNodesRef.current, following);
+        lastLaidOutScrollTopRef.current = scroll.scrollTop;
+        if (scroll.clientWidth > 0) {
+          viewportWidthRef.current = scroll.clientWidth;
+          lastLaidOutViewportWidthRef.current = scroll.clientWidth;
+        }
+      }
+      if (sessionCacheKey !== null) {
+        persistSessionCache(sessionCacheKey);
+      }
     };
-  }, [sessionCacheKey, visible, persistSessionCache]);
+  }, [sessionCacheKey, visible, persistSessionCache, isFollowingBottom, initialScrollDoneRef]);
   useLayoutEffect(() => {
     departingReadingAnchorRef.current = null;
   }, [reading.visitId]);

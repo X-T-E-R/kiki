@@ -327,7 +327,238 @@ function sameTopEdge(
   );
 }
 
-function sameDispatchedShared<TRowActions>(
+function sameTurnId(a: string | undefined, b: string | undefined): boolean {
+  if (a === undefined || b === undefined) return false;
+  return normalizeTurnId(a) === normalizeTurnId(b);
+}
+
+function galleryBlockIdForMessage(
+  node: MessageBlock,
+  blockOrder: ReadonlyMap<string, number>,
+): string {
+  if (blockOrder.has(node.id)) return node.id;
+  return node.sourceTool?.id ?? node.sourceBlock?.id ?? node.id;
+}
+
+export function rowBlockOrderEqual(
+  node: TranscriptVirtualNode | undefined,
+  prevOrder: ReadonlyMap<string, number>,
+  nextOrder: ReadonlyMap<string, number>,
+): boolean {
+  if (prevOrder === nextOrder || node === undefined) return true;
+  if (node.kind === 'history-fold-member') {
+    return rowBlockOrderEqual(node.member, prevOrder, nextOrder);
+  }
+  if (node.kind === 'history-fold' || node.kind === 'turn-gap') return true;
+  if (node.kind === 'tool-group') {
+    return node.tools.every((tool) => prevOrder.get(tool.id) === nextOrder.get(tool.id));
+  }
+  if (node.kind === 'media-run') {
+    return node.members.every((tool) => prevOrder.get(tool.id) === nextOrder.get(tool.id));
+  }
+  if (node.kind === 'subagent-group') {
+    return node.members.every((member) => prevOrder.get(member.id) === nextOrder.get(member.id));
+  }
+  if (node.kind === 'activity-summary') {
+    return node.members.every((member) => {
+      const id = member.kind === 'subagent-ended' ? member.note.id : member.id;
+      return prevOrder.get(id) === nextOrder.get(id);
+    });
+  }
+  if (node.kind === 'subagent-ended') {
+    return prevOrder.get(node.note.id) === nextOrder.get(node.note.id);
+  }
+  if (node.kind === 'message') {
+    const prevId = galleryBlockIdForMessage(node, prevOrder);
+    const nextId = galleryBlockIdForMessage(node, nextOrder);
+    return prevId === nextId && prevOrder.get(prevId) === nextOrder.get(nextId);
+  }
+  return prevOrder.get(node.id) === nextOrder.get(node.id);
+}
+
+export function rowLatestFinalAssistantEqual(
+  node: TranscriptVirtualNode | undefined,
+  prevId: string | undefined,
+  nextId: string | undefined,
+): boolean {
+  if (prevId === nextId || node === undefined) return true;
+  if (node.kind === 'history-fold-member') {
+    return rowLatestFinalAssistantEqual(node.member, prevId, nextId);
+  }
+  if (node.kind === 'assistant') {
+    return (node.id === prevId) === (node.id === nextId);
+  }
+  if (node.kind === 'message' && node.sourceBlock !== undefined) {
+    return (node.sourceBlock.id === prevId) === (node.sourceBlock.id === nextId);
+  }
+  return true;
+}
+
+export function rowStoppedTailTurnEqual(
+  node: TranscriptVirtualNode | undefined,
+  prevTurnId: string | undefined,
+  nextTurnId: string | undefined,
+): boolean {
+  if (prevTurnId === nextTurnId || node === undefined) return true;
+  const inner = node.kind === 'history-fold-member' ? node.member : node;
+  if (inner.kind !== 'assistant') return true;
+  return sameTurnId(inner.turnId, prevTurnId) === sameTurnId(inner.turnId, nextTurnId);
+}
+
+export function rowFailedTailTurnEqual(
+  node: TranscriptVirtualNode | undefined,
+  prevTurnId: string | undefined,
+  nextTurnId: string | undefined,
+): boolean {
+  if (prevTurnId === nextTurnId || node === undefined) return true;
+  const inner = node.kind === 'history-fold-member' ? node.member : node;
+  if (inner.kind !== 'tool') return true;
+  return sameTurnId(inner.turnId, prevTurnId) === sameTurnId(inner.turnId, nextTurnId);
+}
+
+export function rowPromotedReplyEqual(
+  node: TranscriptVirtualNode | undefined,
+  prevSet: ReadonlySet<string> | undefined,
+  nextSet: ReadonlySet<string> | undefined,
+): boolean {
+  if (prevSet === nextSet || node === undefined) return true;
+  const inner = node.kind === 'history-fold-member' ? node.member : node;
+  if (inner.kind !== 'assistant') return true;
+  return prevSet?.has(inner.id) === nextSet?.has(inner.id);
+}
+
+export function rowForkableAssistantEqual(
+  node: TranscriptVirtualNode | undefined,
+  prevSet: ReadonlySet<string> | undefined,
+  nextSet: ReadonlySet<string> | undefined,
+): boolean {
+  if (prevSet === nextSet || node === undefined) return true;
+  const inner = node.kind === 'history-fold-member' ? node.member : node;
+  if (inner.kind === 'assistant') {
+    return prevSet?.has(inner.id) === nextSet?.has(inner.id);
+  }
+  if (inner.kind === 'message' && inner.sourceBlock !== undefined) {
+    return prevSet?.has(inner.sourceBlock.id) === nextSet?.has(inner.sourceBlock.id);
+  }
+  return true;
+}
+
+export function rowAgentNamesEqual(
+  node: TranscriptVirtualNode | undefined,
+  prevMap: ReadonlyMap<string, string>,
+  nextMap: ReadonlyMap<string, string>,
+): boolean {
+  if (prevMap === nextMap || node === undefined) return true;
+  const inner = node.kind === 'history-fold-member' ? node.member : node;
+  if (
+    inner.kind === 'history-fold' ||
+    inner.kind === 'approval' ||
+    inner.kind === 'question' ||
+    inner.kind === 'tool' ||
+    inner.kind === 'tool-group'
+  ) {
+    return false;
+  }
+  if (inner.kind === 'activity-summary') {
+    return !inner.members.some((member) => member.kind === 'tool');
+  }
+  return true;
+}
+
+function userSenderIdentitiesEqual(
+  block: UserBlock,
+  prevMap: ReadonlyMap<string, SenderIdentity> | undefined,
+  nextMap: ReadonlyMap<string, SenderIdentity> | undefined,
+): boolean {
+  const senderId = block.agentMessage?.senderAgentId;
+  if (senderId !== undefined && senderId !== '' && prevMap?.get(senderId) !== nextMap?.get(senderId)) {
+    return false;
+  }
+  const branchId = block.branchFold?.branchId;
+  if (branchId !== undefined && branchId !== '' && prevMap?.get(branchId) !== nextMap?.get(branchId)) {
+    return false;
+  }
+  return true;
+}
+
+export function rowSenderIdentitiesEqual(
+  node: TranscriptVirtualNode | undefined,
+  prevMap: ReadonlyMap<string, SenderIdentity> | undefined,
+  nextMap: ReadonlyMap<string, SenderIdentity> | undefined,
+): boolean {
+  if (prevMap === nextMap || node === undefined) return true;
+  const inner = node.kind === 'history-fold-member' ? node.member : node;
+  if (inner.kind === 'user') {
+    return userSenderIdentitiesEqual(inner, prevMap, nextMap);
+  }
+  if (inner.kind === 'activity-summary') {
+    return inner.members.every((member) =>
+      member.kind !== 'user' || userSenderIdentitiesEqual(member, prevMap, nextMap),
+    );
+  }
+  return true;
+}
+
+export function rowChildBlocksEqual(
+  node: TranscriptVirtualNode | undefined,
+  prevMap: ReadonlyMap<string, SubagentBlock>,
+  nextMap: ReadonlyMap<string, SubagentBlock>,
+): boolean {
+  if (prevMap === nextMap || node === undefined) return true;
+  const inner = node.kind === 'history-fold-member' ? node.member : node;
+  if (inner.kind === 'subagent-ended') {
+    return prevMap.get(inner.agentId) === nextMap.get(inner.agentId);
+  }
+  if (inner.kind === 'activity-summary') {
+    return inner.members.every((member) =>
+      member.kind !== 'subagent-ended' || prevMap.get(member.agentId) === nextMap.get(member.agentId),
+    );
+  }
+  return true;
+}
+
+export function rowForestEqual(
+  node: TranscriptVirtualNode | undefined,
+  prevForest: AgentForest | undefined,
+  nextForest: AgentForest | undefined,
+): boolean {
+  if (prevForest === nextForest || node === undefined) return true;
+  const inner = node.kind === 'history-fold-member' ? node.member : node;
+  if (inner.kind === 'subagent') {
+    return prevForest?.byId[inner.subagentId] === nextForest?.byId[inner.subagentId];
+  }
+  if (inner.kind === 'subagent-group') {
+    return inner.members.every((member) => prevForest?.byId[member.subagentId] === nextForest?.byId[member.subagentId]);
+  }
+  if (inner.kind === 'subagent-ended') {
+    return prevForest?.byId[inner.agentId] === nextForest?.byId[inner.agentId];
+  }
+  if (inner.kind === 'activity-summary') {
+    return inner.members.every((member) =>
+      member.kind !== 'subagent-ended' || prevForest?.byId[member.agentId] === nextForest?.byId[member.agentId],
+    );
+  }
+  return true;
+}
+
+export function rowSubagentFormOverridesEqual(
+  node: TranscriptVirtualNode | undefined,
+  prevMap: ReadonlyMap<string, SubagentCardForm>,
+  nextMap: ReadonlyMap<string, SubagentCardForm>,
+): boolean {
+  if (prevMap === nextMap || node === undefined) return true;
+  const inner = node.kind === 'history-fold-member' ? node.member : node;
+  if (inner.kind === 'subagent') {
+    return prevMap.get(inner.subagentId) === nextMap.get(inner.subagentId);
+  }
+  if (inner.kind === 'subagent-group') {
+    return inner.members.every((member) => prevMap.get(member.subagentId) === nextMap.get(member.subagentId));
+  }
+  return true;
+}
+
+function sameDispatchedSharedForNode<TRowActions>(
+  node: TranscriptVirtualNode | undefined,
   prev: TranscriptRowDispatcherSharedProps<TRowActions>,
   next: TranscriptRowDispatcherSharedProps<TRowActions>,
 ): boolean {
@@ -340,15 +571,15 @@ function sameDispatchedShared<TRowActions>(
     prev.crossThreadBubble === next.crossThreadBubble &&
     prev.quietSettledErrors === next.quietSettledErrors &&
     prev.approvalShortcutHints === next.approvalShortcutHints &&
-    prev.agentNames === next.agentNames &&
-    prev.senderIdentities === next.senderIdentities &&
-    prev.childBlocks === next.childBlocks &&
-    prev.forest === next.forest &&
+    rowAgentNamesEqual(node, prev.agentNames, next.agentNames) &&
+    rowSenderIdentitiesEqual(node, prev.senderIdentities, next.senderIdentities) &&
+    rowChildBlocksEqual(node, prev.childBlocks, next.childBlocks) &&
+    rowForestEqual(node, prev.forest, next.forest) &&
     prev.rowActions === next.rowActions &&
-    prev.latestFinalAssistantId === next.latestFinalAssistantId &&
-    prev.stoppedTailTurnId === next.stoppedTailTurnId &&
-    prev.failedTailTurnId === next.failedTailTurnId &&
-    prev.subagentFormOverrides === next.subagentFormOverrides &&
+    rowLatestFinalAssistantEqual(node, prev.latestFinalAssistantId, next.latestFinalAssistantId) &&
+    rowStoppedTailTurnEqual(node, prev.stoppedTailTurnId, next.stoppedTailTurnId) &&
+    rowFailedTailTurnEqual(node, prev.failedTailTurnId, next.failedTailTurnId) &&
+    rowSubagentFormOverridesEqual(node, prev.subagentFormOverrides, next.subagentFormOverrides) &&
     prev.onToggleSubagentForm === next.onToggleSubagentForm &&
     prev.onToggleFold === next.onToggleFold &&
     prev.onResolveApproval === next.onResolveApproval &&
@@ -361,11 +592,178 @@ function sameDispatchedShared<TRowActions>(
     prev.onOpenProcess === next.onOpenProcess &&
     prev.onOpenForkSession === next.onOpenForkSession &&
     prev.onOpenBranchAgent === next.onOpenBranchAgent &&
-    prev.blockOrder === next.blockOrder &&
-    prev.promotedReplyIds === next.promotedReplyIds &&
-    prev.forkableAssistantIds === next.forkableAssistantIds
+    rowBlockOrderEqual(node, prev.blockOrder, next.blockOrder) &&
+    rowPromotedReplyEqual(node, prev.promotedReplyIds, next.promotedReplyIds) &&
+    rowForkableAssistantEqual(node, prev.forkableAssistantIds, next.forkableAssistantIds)
   );
 }
+
+type DispatchedRowBodyProps<TRowActions> = Omit<
+  DispatchedRowProps<TRowActions>,
+  'index' | 'rowKey' | 'virtualizer' | 'onDetach' | 'arriving'
+>;
+
+function DispatchedTranscriptRowBodyInner<TRowActions>({
+  first,
+  topEdge,
+  spacing,
+  node,
+  previousSpeakerKey,
+  quotedBlock,
+  turnTailId,
+  isTurnTail,
+  turnIncomplete,
+  turnFoldClosed,
+  gapReadStatus,
+  nodeSuperseded,
+  executionBadge,
+  foldIncomplete,
+  nonUserTurn,
+  noticePlacement,
+  offshoots,
+  shared,
+  renderers,
+}: DispatchedRowBodyProps<TRowActions>) {
+  const { ProcessRow, MessageRow, QuestionSpeakerHead } = renderers;
+  const isMessageRow =
+    node !== undefined &&
+    ((shared.view === 'message' && isMessageViewOwnRow(node, shared.crossThreadBubble)) || node.kind === 'message');
+  const isDialogUser = node !== undefined && !isMessageRow && isDialogUserNode(node, shared.crossThreadBubble);
+
+  return (
+    <div className={`mx-auto flex max-w-[var(--kiki-chat-content-width,760px)] flex-col gap-4 px-6 ${spacing}`}>
+      {first && topEdge !== undefined ? renderers.renderTopEdge(topEdge) : null}
+      {shared.visible && turnTailId !== undefined ? renderers.renderTurnPreviewLease(shared.agentId, turnTailId) : null}
+      {node === undefined ? null : isMessageRow ? (
+        <div
+          data-transcript-lane="agent"
+          data-mobile-msg={node.kind === 'message' && node.handoff === undefined ? 'assistant' : undefined}
+          className={AGENT_LANE}
+        >
+          <MessageRow
+            node={node}
+            previousSpeakerKey={previousSpeakerKey}
+            quotedBlock={quotedBlock}
+            agentId={shared.agentId}
+            agentNames={shared.agentNames}
+            senderIdentities={shared.senderIdentities}
+            childBlocks={shared.childBlocks}
+            forest={shared.forest}
+            onOpenAgent={shared.onOpenAgent}
+            onLocateDispatch={shared.onLocateDispatch}
+            onOpenProcess={shared.view === 'message' ? shared.onOpenProcess : undefined}
+            blockOrder={shared.blockOrder}
+            rowActions={shared.readOnly ? undefined : shared.rowActions}
+            latestFinalAssistantId={shared.latestFinalAssistantId}
+            forkableAssistantIds={shared.forkableAssistantIds}
+            superseded={nodeSuperseded}
+            quietSettledErrors={shared.quietSettledErrors}
+          />
+        </div>
+      ) : (
+        <div
+          data-transcript-lane={isDialogUser ? 'user' : 'agent'}
+          data-mobile-msg={
+            isDialogUser
+              ? 'user'
+              : node.kind === 'assistant'
+                ? 'assistant'
+                : undefined
+          }
+          className={isDialogUser ? undefined : AGENT_LANE}
+        >
+          {shared.view === 'message' && node.kind === 'question' && previousSpeakerKey !== 'bot:self'
+            ? <QuestionSpeakerHead />
+            : null}
+          <ProcessRow
+            node={node as RenderNode | HistoryFoldMemberNode}
+            agentId={shared.agentId}
+            readOnly={shared.readOnly}
+            approvalShortcutHints={shared.approvalShortcutHints}
+            agentNames={shared.agentNames}
+            senderIdentities={shared.senderIdentities}
+            childBlocks={shared.childBlocks}
+            forest={shared.forest}
+            rowActions={shared.rowActions}
+            latestFinalAssistantId={shared.latestFinalAssistantId}
+            executionBadge={executionBadge}
+            stoppedTailTurnId={
+              (node.kind === 'assistant' || (node.kind === 'history-fold-member' && node.member.kind === 'assistant'))
+                ? shared.stoppedTailTurnId
+                : undefined
+            }
+            superseded={nodeSuperseded}
+            failedTailTurnId={shared.failedTailTurnId}
+            subagentFormOverrides={shared.subagentFormOverrides}
+            onToggleSubagentForm={shared.onToggleSubagentForm}
+            openFolds={shared.openFolds}
+            foldIncomplete={foldIncomplete}
+            gapReadStatus={gapReadStatus}
+            onToggleFold={shared.onToggleFold}
+            onResolveApproval={shared.onResolveApproval}
+            onAnswerQuestion={shared.onAnswerQuestion}
+            onDismissQuestion={shared.onDismissQuestion}
+            onCancelQueued={shared.onCancelQueued}
+            onRetryPending={shared.onRetryPending}
+            onOpenAgent={shared.onOpenAgent}
+            onLocateDispatch={shared.onLocateDispatch}
+            blockOrder={shared.blockOrder}
+            promotedReplyIds={shared.promotedReplyIds}
+            forkableAssistantIds={shared.forkableAssistantIds}
+            nonUserTurn={nonUserTurn}
+            noticePlacement={noticePlacement}
+            quietSettledErrors={shared.quietSettledErrors}
+            crossThreadBubble={shared.crossThreadBubble}
+          />
+          {(node.kind === 'user' || node.kind === 'assistant') && offshoots !== undefined && offshoots.length > 0
+            ? renderers.renderOffshootRail(
+                offshoots,
+                isDialogUser ? 'right' : 'left',
+                (forkSessionId) => { shared.onOpenForkSession?.(forkSessionId); },
+                (branchAgentId) => { (shared.onOpenBranchAgent ?? shared.onOpenAgent)?.(branchAgentId); },
+              )
+            : null}
+        </div>
+      )}
+      {isTurnTail && turnTailId !== undefined && !turnIncomplete
+        ? renderers.renderTurnStepsContinuation(turnTailId, shared.visible, !turnFoldClosed)
+        : null}
+    </div>
+  );
+}
+
+function sameDispatchedRowBodyProps<TRowActions>(
+  prev: DispatchedRowBodyProps<TRowActions>,
+  next: DispatchedRowBodyProps<TRowActions>,
+): boolean {
+  return (
+    prev.first === next.first &&
+    (!prev.first || sameTopEdge(prev.topEdge, next.topEdge)) &&
+    prev.spacing === next.spacing &&
+    timelineNodesEqual(prev.node, next.node) &&
+    prev.previousSpeakerKey === next.previousSpeakerKey &&
+    prev.quotedBlock === next.quotedBlock &&
+    prev.turnTailId === next.turnTailId &&
+    prev.isTurnTail === next.isTurnTail &&
+    prev.turnIncomplete === next.turnIncomplete &&
+    prev.turnFoldClosed === next.turnFoldClosed &&
+    prev.gapReadStatus === next.gapReadStatus &&
+    prev.nodeSuperseded === next.nodeSuperseded &&
+    prev.executionBadge === next.executionBadge &&
+    prev.foldOpen === next.foldOpen &&
+    prev.foldIncomplete === next.foldIncomplete &&
+    prev.nonUserTurn === next.nonUserTurn &&
+    prev.noticePlacement === next.noticePlacement &&
+    prev.offshoots === next.offshoots &&
+    prev.renderers === next.renderers &&
+    sameDispatchedSharedForNode(prev.node, prev.shared, next.shared)
+  );
+}
+
+const DispatchedTranscriptRowBody = memo(
+  DispatchedTranscriptRowBodyInner,
+  sameDispatchedRowBodyProps,
+) as typeof DispatchedTranscriptRowBodyInner;
 
 function DispatchedTranscriptRowInner<TRowActions>({
   index,
@@ -386,6 +784,7 @@ function DispatchedTranscriptRowInner<TRowActions>({
   gapReadStatus,
   nodeSuperseded,
   executionBadge,
+  foldOpen,
   foldIncomplete,
   nonUserTurn,
   noticePlacement,
@@ -393,12 +792,6 @@ function DispatchedTranscriptRowInner<TRowActions>({
   shared,
   renderers,
 }: DispatchedRowProps<TRowActions>) {
-  const { ProcessRow, MessageRow, QuestionSpeakerHead } = renderers;
-  const isMessageRow =
-    node !== undefined &&
-    ((shared.view === 'message' && isMessageViewOwnRow(node, shared.crossThreadBubble)) || node.kind === 'message');
-  const isDialogUser = node !== undefined && !isMessageRow && isDialogUserNode(node, shared.crossThreadBubble);
-
   return (
     <MeasuredTranscriptRow
       rowKey={rowKey}
@@ -407,104 +800,28 @@ function DispatchedTranscriptRowInner<TRowActions>({
       arriving={arriving}
       onDetach={onDetach}
     >
-      <div className={`mx-auto flex max-w-[var(--kiki-chat-content-width,760px)] flex-col gap-4 px-6 ${spacing}`}>
-        {first && topEdge !== undefined ? renderers.renderTopEdge(topEdge) : null}
-        {shared.visible && turnTailId !== undefined ? renderers.renderTurnPreviewLease(shared.agentId, turnTailId) : null}
-        {node === undefined ? null : isMessageRow ? (
-          <div
-            data-transcript-lane="agent"
-            data-mobile-msg={node.kind === 'message' && node.handoff === undefined ? 'assistant' : undefined}
-            className={AGENT_LANE}
-          >
-            <MessageRow
-              node={node}
-              previousSpeakerKey={previousSpeakerKey}
-              quotedBlock={quotedBlock}
-              agentId={shared.agentId}
-              agentNames={shared.agentNames}
-              senderIdentities={shared.senderIdentities}
-              childBlocks={shared.childBlocks}
-              forest={shared.forest}
-              onOpenAgent={shared.onOpenAgent}
-              onLocateDispatch={shared.onLocateDispatch}
-              onOpenProcess={shared.view === 'message' ? shared.onOpenProcess : undefined}
-              blockOrder={shared.blockOrder}
-              rowActions={shared.readOnly ? undefined : shared.rowActions}
-              latestFinalAssistantId={shared.latestFinalAssistantId}
-              forkableAssistantIds={shared.forkableAssistantIds}
-              superseded={nodeSuperseded}
-              quietSettledErrors={shared.quietSettledErrors}
-            />
-          </div>
-        ) : (
-          <div
-            data-transcript-lane={isDialogUser ? 'user' : 'agent'}
-            data-mobile-msg={
-              isDialogUser
-                ? 'user'
-                : node.kind === 'assistant'
-                  ? 'assistant'
-                  : undefined
-            }
-            className={isDialogUser ? undefined : AGENT_LANE}
-          >
-            {shared.view === 'message' && node.kind === 'question' && previousSpeakerKey !== 'bot:self'
-              ? <QuestionSpeakerHead />
-              : null}
-            <ProcessRow
-              node={node as RenderNode | HistoryFoldMemberNode}
-              agentId={shared.agentId}
-              readOnly={shared.readOnly}
-              approvalShortcutHints={shared.approvalShortcutHints}
-              agentNames={shared.agentNames}
-              senderIdentities={shared.senderIdentities}
-              childBlocks={shared.childBlocks}
-              forest={shared.forest}
-              rowActions={shared.rowActions}
-              latestFinalAssistantId={shared.latestFinalAssistantId}
-              executionBadge={executionBadge}
-              stoppedTailTurnId={
-                (node.kind === 'assistant' || (node.kind === 'history-fold-member' && node.member.kind === 'assistant'))
-                  ? shared.stoppedTailTurnId
-                  : undefined
-              }
-              superseded={nodeSuperseded}
-              failedTailTurnId={shared.failedTailTurnId}
-              subagentFormOverrides={shared.subagentFormOverrides}
-              onToggleSubagentForm={shared.onToggleSubagentForm}
-              openFolds={shared.openFolds}
-              foldIncomplete={foldIncomplete}
-              gapReadStatus={gapReadStatus}
-              onToggleFold={shared.onToggleFold}
-              onResolveApproval={shared.onResolveApproval}
-              onAnswerQuestion={shared.onAnswerQuestion}
-              onDismissQuestion={shared.onDismissQuestion}
-              onCancelQueued={shared.onCancelQueued}
-              onRetryPending={shared.onRetryPending}
-              onOpenAgent={shared.onOpenAgent}
-              onLocateDispatch={shared.onLocateDispatch}
-              blockOrder={shared.blockOrder}
-              promotedReplyIds={shared.promotedReplyIds}
-              forkableAssistantIds={shared.forkableAssistantIds}
-              nonUserTurn={nonUserTurn}
-              noticePlacement={noticePlacement}
-              quietSettledErrors={shared.quietSettledErrors}
-              crossThreadBubble={shared.crossThreadBubble}
-            />
-            {(node.kind === 'user' || node.kind === 'assistant') && offshoots !== undefined && offshoots.length > 0
-              ? renderers.renderOffshootRail(
-                  offshoots,
-                  isDialogUser ? 'right' : 'left',
-                  (forkSessionId) => { shared.onOpenForkSession?.(forkSessionId); },
-                  (branchAgentId) => { (shared.onOpenBranchAgent ?? shared.onOpenAgent)?.(branchAgentId); },
-                )
-              : null}
-          </div>
-        )}
-        {isTurnTail && turnTailId !== undefined && !turnIncomplete
-          ? renderers.renderTurnStepsContinuation(turnTailId, shared.visible, !turnFoldClosed)
-          : null}
-      </div>
+      <DispatchedTranscriptRowBody
+        first={first}
+        topEdge={topEdge}
+        spacing={spacing}
+        node={node}
+        previousSpeakerKey={previousSpeakerKey}
+        quotedBlock={quotedBlock}
+        turnTailId={turnTailId}
+        isTurnTail={isTurnTail}
+        turnIncomplete={turnIncomplete}
+        turnFoldClosed={turnFoldClosed}
+        gapReadStatus={gapReadStatus}
+        nodeSuperseded={nodeSuperseded}
+        executionBadge={executionBadge}
+        foldOpen={foldOpen}
+        foldIncomplete={foldIncomplete}
+        nonUserTurn={nonUserTurn}
+        noticePlacement={noticePlacement}
+        offshoots={offshoots}
+        shared={shared}
+        renderers={renderers}
+      />
     </MeasuredTranscriptRow>
   );
 }
@@ -516,27 +833,7 @@ const DispatchedTranscriptRow = memo(
     prev.rowKey === next.rowKey &&
     prev.virtualizer === next.virtualizer &&
     prev.onDetach === next.onDetach &&
-    prev.arriving === next.arriving &&
-    prev.first === next.first &&
-    (!prev.first || sameTopEdge(prev.topEdge, next.topEdge)) &&
-    prev.spacing === next.spacing &&
-    timelineNodesEqual(prev.node, next.node) &&
-    prev.previousSpeakerKey === next.previousSpeakerKey &&
-    prev.quotedBlock === next.quotedBlock &&
-    prev.turnTailId === next.turnTailId &&
-    prev.isTurnTail === next.isTurnTail &&
-    prev.turnIncomplete === next.turnIncomplete &&
-    prev.turnFoldClosed === next.turnFoldClosed &&
-    prev.gapReadStatus === next.gapReadStatus &&
-    prev.nodeSuperseded === next.nodeSuperseded &&
-    prev.executionBadge === next.executionBadge &&
-    prev.foldOpen === next.foldOpen &&
-    prev.foldIncomplete === next.foldIncomplete &&
-    prev.nonUserTurn === next.nonUserTurn &&
-    prev.noticePlacement === next.noticePlacement &&
-    prev.offshoots === next.offshoots &&
-    prev.renderers === next.renderers &&
-    sameDispatchedShared(prev.shared, next.shared),
+    sameDispatchedRowBodyProps(prev, next),
 ) as typeof DispatchedTranscriptRowInner;
 
 export function TranscriptRowDispatcher<TRowActions>({

@@ -2140,3 +2140,38 @@ describe('zero-unmount streaming Markdown pipeline', () => {
     expect(selection.toString()).toBe(beforeSelected);
   });
 });
+
+describe('Markdown GFM strikethrough single-tilde discipline', () => {
+  const CJK_APPROX_PROSE =
+    '宽带巨型星座（Starlink ~1.1 万 + OneWeb/Kuiper/千帆/国网 ~1,600）+ 全球四大导航星座（GPS/北斗/GLONASS/Galileo 各 30–40 颗 ≈ 140 颗）+ GEO 电视广播/气象（~560 颗）+ 商业遥感/科研/军用（~3,000–4,000 颗）';
+
+  it('keeps single-tilde approximation numbers intact with zero <del> tags across static, streaming, and inline modes', async () => {
+    const cases: readonly { label: string; node: ReactNode }[] = [
+      { label: 'static', node: <Markdown text={CJK_APPROX_PROSE} mode="static" /> },
+      { label: 'streaming', node: <Markdown text={CJK_APPROX_PROSE} streaming={true} /> },
+      { label: 'inline', node: <Markdown text={CJK_APPROX_PROSE} mode="static" variant="inline" /> },
+    ];
+    for (const tc of cases) {
+      const probe = makeRoot();
+      await renderSettled(probe.root, <MemoryRouter>{tc.node}</MemoryRouter>);
+      expect(probe.container.querySelectorAll('del'), `mode=${tc.label}`).toHaveLength(0);
+      expect(probe.container.textContent, `mode=${tc.label}`).toContain('~1.1 万');
+      expect(probe.container.textContent, `mode=${tc.label}`).toContain('~1,600');
+      expect(probe.container.textContent, `mode=${tc.label}`).toContain('~560 颗');
+      expect(probe.container.textContent, `mode=${tc.label}`).toContain('~3,000–4,000 颗');
+    }
+  });
+
+  it('still renders double-tilde strikethrough for ASCII and CJK-adjacent prose', async () => {
+    const text = 'Keep ~~deleted~~ and 这是~~已删除~~文字 intact.';
+    for (const streaming of [false, true]) {
+      const probe = makeRoot();
+      await renderSettled(
+        probe.root,
+        <MemoryRouter><Markdown text={text} mode={streaming ? 'streaming' : 'static'} streaming={streaming} /></MemoryRouter>,
+      );
+      const dels = [...probe.container.querySelectorAll('del')].map((el) => el.textContent);
+      expect(dels).toEqual(['deleted', '已删除']);
+    }
+  });
+});
