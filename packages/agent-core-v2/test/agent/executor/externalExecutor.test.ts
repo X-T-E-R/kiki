@@ -3484,6 +3484,134 @@ describe('ACP external executor', () => {
 
     expect(harness.usageRecords[0]?.[3]).toMatchObject({ usageKnown: false });
   });
+
+  it('deduplicates identical ACP executor.tool.display ticks while retaining transitions, payload changes, late updates, synthetic closures, and single media materialization', async () => {
+    const dispatched: Event2<any>[] = [];
+    const loopEvents: unknown[] = [];
+    const materialize = vi.fn(async (input: { fileId: string }) => `/tmp/${input.fileId}`);
+    const services = new Map<unknown, unknown>([
+      [IEventDispatcher, { dispatch: async (event: Event2<any>) => { dispatched.push(event); } }],
+      [IWireService, { flush: async () => {} }],
+      [IAgentContextMemoryService, {
+        get: () => [],
+        appendManaged: () => {},
+        appendLoopEvent: (event: unknown) => { loopEvents.push(event); },
+      }],
+      [IAgentUsageService, { _serviceBrand: undefined, record: () => {}, status: () => ({}), onDidRecord: () => ({ dispose: () => {} }) }],
+      [ISessionContext, { sessionId: 'dedup-session', isPrivate: () => false }],
+      [ISessionMediaStore, { materialize }],
+    ]);
+    const recorder = new ExternalTurnRecorder(
+      { id: 'dedup-agent', accessor: { get: (id: unknown) => services.get(id) as never } },
+      7,
+      'dedup-session',
+      { executorId: 'example-acp', protocol: 'acp-v1', model: 'grok-4.7', resumeMode: 'new', profileDelivery: 'native' },
+    );
+    await recorder.begin('run tool', { kind: 'user' }, [], 'prompt-dedup');
+
+    const pngBase64 = Buffer.from('fake-png-bytes').toString('base64');
+    await recorder.record({
+      type: 'tool.call',
+      toolCallId: 'call-media',
+      title: 'Inspect screenshot',
+      kind: 'other',
+      status: 'in_progress',
+      rawInput: { target: 'screen' },
+      content: [{ type: 'image', mimeType: 'image/png', data: pngBase64 }],
+    });
+    expect(materialize).toHaveBeenCalledTimes(1);
+
+    await recorder.record({
+      type: 'tool.call',
+      toolCallId: 'call-repeat',
+      title: 'Run command',
+      kind: 'execute',
+      status: 'in_progress',
+      rawInput: { command: 'echo hi' },
+      content: [{ type: 'text', text: 'running...' }],
+    });
+    for (let index = 0; index < 1_000; index++) {
+      await recorder.record({
+        type: 'tool.update',
+        toolCallId: 'call-repeat',
+        title: 'Run command',
+        kind: 'execute',
+        status: 'in_progress',
+        rawInput: { command: 'echo hi' },
+        content: [{ type: 'text', text: 'running...' }],
+      });
+    }
+    await recorder.record({
+      type: 'tool.update',
+      toolCallId: 'call-repeat',
+      title: 'Run command',
+      kind: 'execute',
+      status: 'completed',
+      rawInput: { command: 'echo hi' },
+      content: [{ type: 'text', text: 'done' }],
+      rawOutput: { exitCode: 0, text: 'done' },
+    });
+
+    const repeatDisplaysBeforeLate = dispatched.filter(
+      (event): event is ExecutorToolDisplay => event instanceof ExecutorToolDisplay && event.toolCallId === recorder.toolCallId('call-repeat'),
+    );
+    expect(repeatDisplaysBeforeLate).toHaveLength(2);
+    expect(repeatDisplaysBeforeLate.map((event) => event.state)).toEqual(['running', 'done']);
+    const repeatResults = dispatched.filter(
+      (event) => event.type === 'tool.result' && (event as { toolCallId?: string }).toolCallId === recorder.toolCallId('call-repeat'),
+    );
+    expect(repeatResults).toHaveLength(1);
+
+    await recorder.record({
+      type: 'tool.update',
+      toolCallId: 'call-repeat',
+      title: 'Run command',
+      kind: 'execute',
+      status: 'completed',
+      rawInput: { command: 'echo hi' },
+      content: [{ type: 'text', text: 'done' }],
+      rawOutput: { exitCode: 0, text: 'done' },
+    });
+    await recorder.record({
+      type: 'tool.update',
+      toolCallId: 'call-repeat',
+      title: 'Run command',
+      kind: 'execute',
+      status: 'completed',
+      rawInput: { command: 'echo hi' },
+      content: [{ type: 'text', text: 'done' }],
+      rawOutput: { exitCode: 0, text: 'done', enrichment: { durationMs: 42 } },
+    });
+    const repeatDisplaysAfterLate = dispatched.filter(
+      (event): event is ExecutorToolDisplay => event instanceof ExecutorToolDisplay && event.toolCallId === recorder.toolCallId('call-repeat'),
+    );
+    expect(repeatDisplaysAfterLate).toHaveLength(3);
+
+    await recorder.record({
+      type: 'tool.call',
+      toolCallId: 'call-dangling',
+      title: 'Dangling tool',
+      kind: 'other',
+      status: 'in_progress',
+    });
+    await recorder.fail(new Error('stream dropped'));
+
+    const danglingDisplays = dispatched.filter(
+      (event): event is ExecutorToolDisplay => event instanceof ExecutorToolDisplay && event.toolCallId === recorder.toolCallId('call-dangling'),
+    );
+    expect(danglingDisplays.map((event) => [event.state, event.synthetic])).toEqual([
+      ['running', undefined],
+      ['error', true],
+    ]);
+    const mediaDisplays = dispatched.filter(
+      (event): event is ExecutorToolDisplay => event instanceof ExecutorToolDisplay && event.toolCallId === recorder.toolCallId('call-media'),
+    );
+    expect(mediaDisplays.map((event) => [event.state, event.synthetic])).toEqual([
+      ['running', undefined],
+      ['interrupted', false],
+    ]);
+    expect(loopEvents.some((event) => (event as { type?: string }).type === 'tool.result')).toBe(true);
+  });
 });
 
 

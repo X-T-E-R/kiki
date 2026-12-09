@@ -113,7 +113,7 @@ import {
 } from '#/agent/profile/delegationContext';
 import { IBootstrapService } from '#/app/bootstrap/bootstrap';
 import { IConfigService } from '#/app/config/config';
-import { IAgentMemorySnapshot } from '#/app/memory/memorySnapshot';
+import { IAgentMemorySnapshot, type MemoryPersonaContext } from '#/app/memory/memorySnapshot';
 import { IPersonaStore } from '#/app/persona/personaStore';
 import { ISessionActivityView } from '#/session/sessionActivity/sessionActivity';
 import type { PersonaSnapshot } from '@kiki/agent-profiles/personaFile';
@@ -238,6 +238,8 @@ import {
   getAgentToolContributions,
 } from '#/agent/toolRegistry/toolContribution';
 import {
+  foldProfileActiveToolsBind,
+  foldProfileBind,
   profileActiveToolsKey,
   ConfigUpdate,
   ProfileBind,
@@ -248,6 +250,7 @@ import {
   WarningIssued,
   type ActiveToolsState,
   type ConfigUpdatePayload,
+  type ProfileBindPayload,
   type ProfileModelState,
 } from './profileOps';
 
@@ -848,6 +851,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     const previousModelAlias = this.profileState.modelAlias;
     this.syncOptionalCapabilityTrustTier(alias);
     this.memorySnapshot.invalidate();
+    const memoryReadContext = input.memoryReadContext ?? this.profileState.memoryReadContext;
     let context: SystemPromptContext;
     try {
       context = input.deferPromptContext === true
@@ -860,7 +864,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
             productName: (await this.identity.resolved()).displayName,
             replyStyleGuide: this.bootstrap.args.replyStyleGuide,
           })
-        : await this.buildSystemPromptContext(renderProfile, undefined, persona ?? null, alias);
+        : await this.buildSystemPromptContext(renderProfile, undefined, persona ?? null, alias, memoryReadContext);
     } catch (error) {
       this.syncOptionalCapabilityTrustTier(previousModelAlias);
       this.memorySnapshot.invalidate();
@@ -921,7 +925,16 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     });
 
     await this.assertProfileToolPatterns(renderProfile, input.inheritedUserToolNames, input.unavailableTools);
-    const assembled = await this.assembleBoundSystemPrompt(renderProfile, context, alias, undefined, persona, input.roomPrompt ?? this.profileState.roomPrompt, recipe ?? null);
+    const assembled = await this.assembleBoundSystemPrompt(
+      renderProfile,
+      context,
+      alias,
+      undefined,
+      persona,
+      input.roomPrompt ?? this.profileState.roomPrompt,
+      recipe ?? null,
+      input.preserveUnchangedRenderGeneration === true,
+    );
     const systemPrompt = assembled.text;
     this.cacheAgentsMdWarning(context);
     assertCurrent?.();
@@ -930,10 +943,10 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     this.activeToolNamesOverlay = undefined;
     this.promptFieldSnapshot = assembled.promptFields;
     this.promptConfigurationSignature = this.promptFieldSignature(profile, alias, assembled.promptFields);
-    await this.dispatcher.dispatch(new ProfileBind({
+    const bindPayload: ProfileBindPayload = {
       endpoint,
       toolOverride: mergeToolBindingOverride(this.profileState.toolOverride, input.toolOverride),
-      memoryReadContext: input.memoryReadContext ?? this.profileState.memoryReadContext,
+      memoryReadContext,
       personaId: persona?.definition.id,
       personaRevision: persona?.revision,
       personaOverrides: persona === undefined ? undefined : input.personaOverrides ?? {
@@ -976,7 +989,24 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
       spawnPolicy,
       appliedLease: input.lease,
       boundProfile: { ...freezeBoundProfile(profile, assembled.promptBase, endpoint), promptContextPending: input.deferPromptContext === true ? true : undefined },
-    }));
+    };
+    const currentProfileState = this.profileState;
+    const currentActiveTools = this.states.get(profileActiveToolsKey);
+    const preserveUnchanged = input.preserveUnchangedRenderGeneration === true
+      && currentProfileState.profileName !== undefined
+      && currentProfileState.renderGeneration > 0
+      && currentProfileState.execution === undefined
+      && canonicalWireEqual(
+        currentProfileState,
+        foldProfileBind(currentProfileState, { ...bindPayload, renderGeneration: currentProfileState.renderGeneration }),
+      )
+      && canonicalWireEqual(
+        currentActiveTools,
+        foldProfileActiveToolsBind(currentActiveTools, bindPayload),
+      );
+    if (!preserveUnchanged) {
+      await this.dispatcher.dispatch(new ProfileBind(bindPayload));
+    }
     if (endpoint !== undefined) this.endpointVault.retain(endpoint);
     this.personaSnapshot = persona;
     this.memorySnapshot.configurePersona(this.profileState.memoryReadContext ?? memoryPersonaContext(persona));
@@ -1619,7 +1649,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
         });
     const normalizedRouteBinding = routeBinding?.ok === true ? routeBinding.binding : undefined;
     await this.sessionToolPolicy.ready;
-    const context = await this.buildSystemPromptContext(profile, undefined, persona ?? null);
+    const context = await this.buildSystemPromptContext(profile, undefined, persona ?? null, undefined, input.memoryReadContext ?? this.profileState.memoryReadContext);
     this.assertRouteBindable(selection.route?.id);
     const assembled = await this.assembleBoundSystemPrompt(profile, context, alias ?? '', undefined, persona, input.roomPrompt ?? this.profileState.roomPrompt);
     if (alias !== undefined && this.delegationPosition !== 'main') assertSubagentModelNotDenied(this.config, alias);
@@ -3000,6 +3030,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     persona?: PersonaSnapshot,
     roomPrompt?: string,
     selected?: import('@kiki/protocol').ResolvedRecipe | null,
+    preserveUnchangedCognitionRevision = false,
   ): Promise<{ readonly text: string; readonly environment: EnvironmentDisclosureSnapshot; readonly promptBase: import('./boundProfile').BoundPromptBase; readonly promptFields: ResolvedPromptFieldOverrides; readonly personaPositionExplicit: boolean; readonly personaBaseHasIdentity: boolean }> {
     const frozen = savedBase?.inputs;
     const recipe = frozen === undefined ? selected === undefined ? await this.selectedRecipe(alias, (profile.executor ?? 'native') !== 'native', profile) : selected ?? undefined : structuredClone(frozen.cognition.recipe?.resolved) as import('@kiki/protocol').ResolvedRecipe | undefined;
@@ -3043,7 +3074,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
           promptFields,
           withModel,
         )
-      : frozen === undefined ? await this.applyCognitionOverlay(withModel, alias, false, recipe ?? null, profile)
+      : frozen === undefined ? await this.applyCognitionOverlay(withModel, alias, false, recipe ?? null, profile, preserveUnchangedCognitionRevision)
         : applyOverlay(applyOverlay(withModel, frozen.cognition.slots?.overlay, frozen.cognition.config?.overlayMode),
           frozen.cognition.recipe?.resolved.layers === undefined ? undefined : frozen.cognition.recipe.resolved.branches[this.delegationPosition].system, 'append');
     if (frozen !== undefined) this.cognitionBinding = structuredClone(frozen.cognition);
@@ -3263,6 +3294,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     external = this.isExternalExecutor,
     selected?: import('@kiki/protocol').ResolvedRecipe | null,
     profile: Omit<BoundProfile, 'endpoint'> | undefined = this.profileState.boundProfile ?? this.resolveActiveProfile(),
+    preserveUnchangedRevision = false,
   ): Promise<string> {
     const recipe = selected === undefined ? await this.selectedRecipe(modelAlias, external, profile) : selected ?? undefined;
     const branch = recipe?.branches[this.delegationPosition];
@@ -3288,11 +3320,22 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
       const slots = { ...nativeSlots, steering: branch?.steering ?? nativeSlots.steering, parentSteering, anchor: branch?.anchor?.content ?? nativeSlots.anchor };
       const steeringSources = await loadSteeringSources(this.hostFs, this.bootstrap.homeDir, config, branch, this.hostEnv.pathClass);
       const modelSettings = recipe === undefined ? undefined : snapshotRecipeModelSettings(this.models.get(modelAlias) ?? this.models.getEffective?.(modelAlias) ?? {}, recipe.model);
+      const contentRevision = createHash('sha256').update(JSON.stringify({ alias: this.models.resolveId(modelAlias) ?? modelAlias, position: this.delegationPosition, config, slots, steeringSources, recipe: recipe === undefined ? undefined : recipeRevisionContent(recipe), modelSettings })).digest('hex');
+      const previousCognition = this.profileState.boundProfile?.promptBase?.inputs?.cognition;
+      const unchangedCognition = preserveUnchangedRevision
+        && previousCognition !== undefined
+        && previousCognition.contentRevision === contentRevision
+        && previousCognition.modelAlias === modelAlias
+        && previousCognition.position === this.delegationPosition;
+      const revision = unchangedCognition
+        ? previousCognition.revision
+        : Math.max(this.cognitionRevision, previousCognition?.revision ?? 0) + 1;
+      this.cognitionRevision = Math.max(this.cognitionRevision, revision);
       this.cognitionBinding = {
         position: this.delegationPosition,
         modelAlias,
-        revision: ++this.cognitionRevision,
-        contentRevision: createHash('sha256').update(JSON.stringify({ alias: this.models.resolveId(modelAlias) ?? modelAlias, position: this.delegationPosition, config, slots, steeringSources, recipe: recipe === undefined ? undefined : recipeRevisionContent(recipe), modelSettings })).digest('hex'),
+        revision,
+        contentRevision,
         config: config === undefined ? undefined : structuredClone(config),
         modelSettings,
         recipe: recipe === undefined ? undefined : { installation_id: recipe.layers?.at(-1)?.installation_id ?? this.models.get(modelAlias)?.recipe ?? '', resolved: recipe },
@@ -4414,6 +4457,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     options?: ApplyProfileOptions,
     personaOverride?: PersonaSnapshot | null,
     modelAliasOverride?: string,
+    memoryReadContextOverride?: MemoryPersonaContext,
   ): Promise<SystemPromptContext> {
     const excludeGlobalAgentsMd = isUntrustedTrustTier(this.effectiveTrustTier(modelAliasOverride));
     const preloadedAgentsMd = await this.workspaceInstructionsSnapshot(excludeGlobalAgentsMd);
@@ -4453,7 +4497,7 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     const pluginSections = await this.resolvePluginSections();
     const now = this.clock.now();
     const timeZone = this.clock.timeZone();
-    const memory = await this.readMemoryForPersonaOverride(personaOverride);
+    const memory = await this.readMemoryForPersonaOverride(personaOverride, memoryReadContextOverride);
     const context: SystemPromptContext = {
       ...base,
       space: projectSpaceIdentity(this.bootstrap),
@@ -4484,11 +4528,14 @@ export class AgentProfileService extends Disposable implements IAgentProfileServ
     return enabled && (profile?.executor ?? 'native') === 'native' ? stablePromptContext(effective) : effective;
   }
 
-  private async readMemoryForPersonaOverride(persona: PersonaSnapshot | null | undefined): Promise<string> {
+  private async readMemoryForPersonaOverride(
+    persona: PersonaSnapshot | null | undefined,
+    memoryReadContext?: MemoryPersonaContext,
+  ): Promise<string> {
     const lastKnown = this.states.get(dynamicPromptKey)?.context.memory;
-    if (persona === undefined) return this.memorySnapshot.get(lastKnown);
+    if (persona === undefined && memoryReadContext === undefined) return this.memorySnapshot.get(lastKnown);
     const previous = this.memorySnapshot.getPersona();
-    this.memorySnapshot.configurePersona(memoryPersonaContext(persona));
+    this.memorySnapshot.configurePersona(memoryReadContext ?? memoryPersonaContext(persona));
     try {
       return await this.memorySnapshot.get(lastKnown);
     } finally {
@@ -4689,6 +4736,33 @@ function bindingAdvisoriesEqual(
   return right.every((advisory, index) =>
     left?.[index] !== undefined && bindingAdvisoryKey(left[index]) === bindingAdvisoryKey(advisory),
   );
+}
+
+function canonicalWireEqual(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object') return false;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+    for (let index = 0; index < left.length; index++) {
+      if (!canonicalWireEqual(left[index], right[index])) return false;
+    }
+    return true;
+  }
+  const leftRecord = left as Record<string, unknown>;
+  const rightRecord = right as Record<string, unknown>;
+  let leftDefined = 0;
+  for (const key of Object.keys(leftRecord)) {
+    const leftValue = leftRecord[key];
+    if (leftValue === undefined) continue;
+    leftDefined++;
+    const rightValue = rightRecord[key];
+    if (rightValue === undefined || !canonicalWireEqual(leftValue, rightValue)) return false;
+  }
+  let rightDefined = 0;
+  for (const key of Object.keys(rightRecord)) {
+    if (rightRecord[key] !== undefined) rightDefined++;
+  }
+  return leftDefined === rightDefined;
 }
 
 registerScopedService(

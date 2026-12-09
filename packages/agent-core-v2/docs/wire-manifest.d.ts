@@ -1010,7 +1010,7 @@ interface ProfileDynamicSnapshotPayload {
   revision: number;
   /** SystemPromptContext */
   context: import('@kiki/agent-profiles/agentProfile').AgentProfileContext & { pluginBlocks?: Readonly<Record<string, string>>, agentsMdWarning?: string, agentsMdPaths?: string[], agentsMdFiles?: import('#/agent/agentsMdReminder/instructionCoverage').InstructionFile[] };
-  content: string;
+  content?: string;
   hash: string;
 }
 

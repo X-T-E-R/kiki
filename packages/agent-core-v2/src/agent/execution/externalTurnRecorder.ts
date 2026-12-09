@@ -127,6 +127,7 @@ interface RecordedTool {
   rawInput?: unknown;
   acp?: AcpToolState;
   outputSnapshot?: string | readonly ContentPart[] | null;
+  lastDisplayDigest?: string;
   terminal: boolean;
 }
 
@@ -682,6 +683,7 @@ export class ExternalTurnRecorder {
       return;
     }
     const namespacedId = this.toolCallId(event.toolCallId);
+    const acp = this.metadata.protocol === 'acp-v1' ? mergeAcpToolState(undefined, event) : undefined;
     const tool: RecordedTool = {
       remoteId: event.toolCallId,
       namespacedId,
@@ -689,8 +691,8 @@ export class ExternalTurnRecorder {
       kind: event.kind,
       status: event.status,
       rawInput: this.metadata.protocol === 'acp-v1' ? event.rawInput : boundedUnknown(event.rawInput),
-      acp: this.metadata.protocol === 'acp-v1' ? mergeAcpToolState(undefined, event) : undefined,
-      outputSnapshot: event.content === undefined ? undefined : (await this.#toolSnapshot(event.content)) ?? null,
+      acp,
+      outputSnapshot: acp !== undefined || event.content === undefined ? undefined : (await this.#toolSnapshot(event.content)) ?? null,
       terminal: false,
     };
     if (event.rawInput === undefined) this.losses.add('tool_input_partial');
@@ -854,18 +856,28 @@ export class ExternalTurnRecorder {
 
   async #acpToolSnapshot(tool: RecordedTool, state?: 'running' | 'done' | 'error' | 'interrupted', synthetic?: boolean): Promise<void> {
     const acp = tool.acp!;
-    await this.#dispatcher.dispatch(new ExecutorToolDisplay({
-      turnId: this.turnId, stepId: this.stepId, toolCallId: tool.namespacedId,
-      name: acp.title, input: acp.rawInput, display: acpToolDisplay(acp),
-      output: { ...acpToolOutput(acp, this.remoteSessionId, tool.remoteId),
+    const payload = {
+      turnId: this.turnId,
+      stepId: this.stepId,
+      toolCallId: tool.namespacedId,
+      name: acp.title,
+      input: acp.rawInput,
+      display: acpToolDisplay(acp),
+      output: {
+        ...acpToolOutput(acp, this.remoteSessionId, tool.remoteId),
         content: Array.isArray(tool.outputSnapshot) ? tool.outputSnapshot : acp.content,
         rawOutput: Array.isArray(tool.outputSnapshot) ? tool.outputSnapshot : acp.rawOutput,
         text: Array.isArray(tool.outputSnapshot) ? tool.outputSnapshot.map((part) => part.type === 'text' ? part.text : '').filter(Boolean).join('\n') : acp.text,
         media: Array.isArray(tool.outputSnapshot) ? tool.outputSnapshot : [],
-        synthetic },
+        synthetic,
+      },
       state: state ?? (acp.status === 'completed' ? 'done' : acp.status === 'failed' ? 'error' : acp.status === 'cancelled' ? 'interrupted' : 'running'),
       synthetic,
-    }));
+    };
+    const digest = executorToolDisplayDigest(payload);
+    if (digest !== undefined && tool.lastDisplayDigest === digest) return;
+    tool.lastDisplayDigest = digest;
+    await this.#dispatcher.dispatch(new ExecutorToolDisplay(payload));
   }
 
   async #runtimeUpdate(
@@ -1355,4 +1367,30 @@ function stringOf(value: unknown): string | undefined {
 
 function numberOf(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function executorToolDisplayDigest(payload: unknown): string | undefined {
+  try {
+    return createHash('sha256').update(canonicalJson(payload)).digest('hex');
+  } catch {
+    return undefined;
+  }
+}
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value) ?? 'null';
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => (item === undefined ? 'null' : canonicalJson(item))).join(',')}]`;
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).toSorted();
+  const entries: string[] = [];
+  for (const key of keys) {
+    const item = record[key];
+    if (item === undefined) continue;
+    entries.push(`${JSON.stringify(key)}:${canonicalJson(item)}`);
+  }
+  return `{${entries.join(',')}}`;
 }

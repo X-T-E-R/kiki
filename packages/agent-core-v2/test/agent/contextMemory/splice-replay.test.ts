@@ -600,4 +600,61 @@ describe('AgentContextMemoryService (wire-backed)', () => {
     expect(replay.agentState.get(contextMemoryKey)).toHaveLength(2);
   });
 
+  it('omits contextSummary on wire when equal to summary and preserves both when they differ', async () => {
+    const equalHost = buildHost(KEY);
+    equalHost.svc.append(userMessage('first'));
+    equalHost.svc.append(userMessage('second'));
+    const equalResult = equalHost.svc.applyCompaction({
+      summary: 'identical handoff summary',
+      contextSummary: 'identical handoff summary',
+      compactedCount: 1,
+      tokensBefore: 100,
+    });
+    expect(equalResult.summary).toBe('identical handoff summary');
+    expect(equalResult.contextSummary).toBe('identical handoff summary');
+    await equalHost.dispatcher.flush();
+    const equalRecords = await readRecords(equalHost.log);
+    const equalCompaction = equalRecords.find((record) => record.type === 'context.apply_compaction');
+    expect(equalCompaction).toBeDefined();
+    expect(equalCompaction!['summary']).toBe('identical handoff summary');
+    expect('contextSummary' in equalCompaction!).toBe(false);
+
+    const equalReplay = buildHost(REPLAY_KEY);
+    await restoreTestEventDispatcher(
+      equalReplay.dispatcher,
+      equalReplay.log,
+      testWireScope(SCOPE, REPLAY_KEY),
+      equalRecords,
+    );
+    expect(equalReplay.agentState.get(contextMemoryKey)).toEqual(equalHost.agentState.get(contextMemoryKey));
+
+    const diffHost = buildHost(KEY);
+    diffHost.svc.append(userMessage('alpha'));
+    diffHost.svc.append(userMessage('beta'));
+    const diffResult = diffHost.svc.applyCompaction({
+      summary: 'raw summary',
+      contextSummary: 'prefixed model summary',
+      compactedCount: 1,
+      tokensBefore: 100,
+    });
+    expect(diffResult.summary).toBe('raw summary');
+    expect(diffResult.contextSummary).toBe('prefixed model summary');
+    await diffHost.dispatcher.flush();
+    const diffRecords = await readRecords(diffHost.log);
+    const diffCompaction = diffRecords.find((record) => record.type === 'context.apply_compaction');
+    expect(diffCompaction).toBeDefined();
+    expect(diffCompaction!['summary']).toBe('raw summary');
+    expect(diffCompaction!['contextSummary']).toBe('prefixed model summary');
+
+    const diffReplay = buildHost(REPLAY_KEY);
+    await restoreTestEventDispatcher(
+      diffReplay.dispatcher,
+      diffReplay.log,
+      testWireScope(SCOPE, REPLAY_KEY),
+      diffRecords,
+    );
+    expect(diffReplay.agentState.get(contextMemoryKey)).toEqual(diffHost.agentState.get(contextMemoryKey));
+    expect(diffReplay.agentState.get(contextMemoryKey).map(textOf)).toContain('prefixed model summary');
+  });
+
 });

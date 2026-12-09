@@ -17,16 +17,27 @@ import { memoryAuthorityUpdate, memorySnapshotDelivery } from '#/app/memory/memo
 import { IAgentProfileService, type SystemPromptContext } from './profile';
 
 const snapshotSchema = z.object({ enabled: z.boolean(), revision: z.number().int().positive(),
-  context: z.custom<SystemPromptContext>(), content: z.string(), hash: z.string() });
+  context: z.custom<SystemPromptContext>(), content: z.string().optional(), hash: z.string() });
+const normalizedSnapshotSchema = snapshotSchema.transform((snapshot) => ({
+  ...snapshot,
+  content: snapshot.content ?? dynamicPromptContent(snapshot.context),
+}));
+export type DynamicPromptSnapshot = z.infer<typeof normalizedSnapshotSchema>;
 export class ProfileDynamicSnapshot extends Event2<z.infer<typeof snapshotSchema>> {
   static override readonly type = 'profile.dynamic_snapshot';
   static override readonly durable = true;
   static override readonly schema = snapshotSchema;
 }
 export interface ProfileDynamicSnapshot extends z.infer<typeof snapshotSchema> {}
-export const dynamicPromptKey = defineState('profile.dynamicSnapshot', (): z.infer<typeof snapshotSchema> | undefined => undefined)
-  .replayable({ schema: snapshotSchema.optional() })
-  .on(ProfileDynamicSnapshot, (_state, event) => ({ enabled: event.enabled, revision: event.revision, context: event.context, content: event.content, hash: event.hash }));
+export const dynamicPromptKey = defineState('profile.dynamicSnapshot', (): DynamicPromptSnapshot | undefined => undefined)
+  .replayable({ schema: normalizedSnapshotSchema.optional() })
+  .on(ProfileDynamicSnapshot, (_state, event) => ({
+    enabled: event.enabled,
+    revision: event.revision,
+    context: event.context,
+    content: event.content ?? dynamicPromptContent(event.context),
+    hash: event.hash,
+  }));
 
 export function dynamicPromptSections(context: SystemPromptContext): Record<string, string> {
   return {

@@ -168,7 +168,7 @@ export class AgentContextMemoryService extends Disposable implements IAgentConte
     void this.dispatcher.dispatch(
       new ContextApplyCompaction({
         summary: result.summary,
-        contextSummary: result.contextSummary,
+        contextSummary: result.contextSummary === result.summary ? undefined : result.contextSummary,
         fileReads: input.fileReads,
         compactedCount: result.compactedCount,
         tokensBefore: result.tokensBefore,

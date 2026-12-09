@@ -142,12 +142,14 @@ const profileBindSchema = z.object({
   boundProfile: z.custom<import('./boundProfile').BoundProfile>().optional(),
 }).transform(upgradePersistedSubagentPermissions);
 
-export class ProfileBind extends Event2<z.infer<typeof profileBindSchema>> {
+export type ProfileBindPayload = z.infer<typeof profileBindSchema>;
+
+export class ProfileBind extends Event2<ProfileBindPayload> {
   static override readonly type = 'profile.bind';
   static override readonly durable = true;
   static override readonly schema = profileBindSchema;
 }
-export interface ProfileBind extends z.infer<typeof profileBindSchema> {}
+export interface ProfileBind extends ProfileBindPayload {}
 
 const configUpdateSchema = z.object({
   endpoint: boundEndpointSchema.nullable().optional(),
@@ -232,16 +234,11 @@ export class WarningIssued extends Event2<WarningIssuedPayload> {
 }
 export interface WarningIssued extends WarningIssuedPayload {}
 
-export const profileKey = defineState(
-  'profile',
-  (): ProfileModelState => ({
-    thinkingLevel: 'off',
-    thinkingEffortAdjusted: false,
-    systemPrompt: '',
-    renderGeneration: 0,
-  }),
-).replayable({ schema: z.custom<ProfileModelState>() })
-  .on(ProfileBind, (s, e) => ({
+export function foldProfileBind(
+  s: ProfileModelState,
+  e: ProfileBindPayload,
+): ProfileModelState {
+  return {
     endpoint: e.endpoint,
     driver: e.driver,
     toolOverride: e.toolOverride,
@@ -291,7 +288,26 @@ export const profileKey = defineState(
     appliedLease: e.appliedLease,
     boundProfile: e.boundProfile,
     toolAllowPolicies: e.toolAllowPolicies,
-  }))
+  };
+}
+
+export function foldProfileActiveToolsBind(
+  _s: ActiveToolsState,
+  e: Pick<ProfileBindPayload, 'activeToolNames'>,
+): ActiveToolsState {
+  return e.activeToolNames;
+}
+
+export const profileKey = defineState(
+  'profile',
+  (): ProfileModelState => ({
+    thinkingLevel: 'off',
+    thinkingEffortAdjusted: false,
+    systemPrompt: '',
+    renderGeneration: 0,
+  }),
+).replayable({ schema: z.custom<ProfileModelState>() })
+  .on(ProfileBind, (s, e) => foldProfileBind(s, e))
   .on(ConfigUpdate, applyConfigUpdate)
   .on(ToolsSetActiveTools, (s, e) => {
     if (s.boundProfile !== undefined) s.boundProfile = { ...s.boundProfile, tools: castDraft(e.names), toolsSource: 'declared' };
@@ -418,8 +434,9 @@ export const profileActiveToolsKey = defineState(
     return nothing as unknown as ActiveToolsState;
   })
   .on(ToolsPolicyRefreshed, (_s, e) => e.names === undefined ? nothing as unknown as ActiveToolsState : e.names)
-  .on(ProfileBind, (s, e) =>
-    e.activeToolNames === undefined && s !== undefined
+  .on(ProfileBind, (s, e) => {
+    const next = foldProfileActiveToolsBind(s, e);
+    return next === undefined && s !== undefined
       ? (nothing as unknown as ActiveToolsState)
-      : e.activeToolNames,
-  );
+      : next;
+  });

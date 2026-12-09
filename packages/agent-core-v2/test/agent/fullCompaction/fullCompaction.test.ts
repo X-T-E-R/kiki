@@ -662,11 +662,11 @@ describe('FullCompaction', () => {
       await profile.applyProfile(EXACT_COMPACTION_REFRESH_PROFILE);
       profile.update({ activeToolNames: ['Read'] });
 
-      const { dynamicPromptKey } = await import('#/agent/profile/dynamicPrompt');
+      const { dynamicPromptKey, dynamicPromptSections } = await import('#/agent/profile/dynamicPrompt');
       const states = ctx.get(IAgentStateService);
       const stableSystem = profile.data().systemPrompt;
       expect(stableSystem).toContain('cwd:See runtime snapshot');
-      expect(states.get(dynamicPromptKey)?.content).toContain('old project instructions');
+      expect(dynamicPromptSections(states.get(dynamicPromptKey)!.context)['instructions']).toContain('old project instructions');
 
       const refreshSpy = vi.spyOn(profile, 'refreshSystemPrompt');
       const memory = ctx.get(IAgentMemorySnapshot);
@@ -683,8 +683,8 @@ describe('FullCompaction', () => {
       expect(refreshSpy).toHaveBeenCalledTimes(1);
       expect(memoryInvalidation).not.toHaveBeenCalled();
       expect(profile.data().systemPrompt).toBe(stableSystem);
-      expect(states.get(dynamicPromptKey)?.content).toContain('new project instructions');
-      expect(states.get(dynamicPromptKey)?.content).not.toContain('old project instructions');
+      expect(dynamicPromptSections(states.get(dynamicPromptKey)!.context)['instructions']).toContain('new project instructions');
+      expect(dynamicPromptSections(states.get(dynamicPromptKey)!.context)['instructions']).not.toContain('old project instructions');
       expect(profile.getActiveToolNames()).toEqual(['Read']);
     } finally {
       rmSync(homeDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });

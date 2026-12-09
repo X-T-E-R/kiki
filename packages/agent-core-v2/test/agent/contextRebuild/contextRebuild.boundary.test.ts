@@ -3,16 +3,21 @@ import { Event } from '#/_base/event';
 import { resolvedRecipeSchema } from '@kiki/protocol';
 import { IRecipeService } from '#/app/recipes/recipes';
 
+import { IAgentContextInjectorService } from '#/agent/contextInjector/contextInjector';
 import { IAgentContextMemoryService } from '#/agent/contextMemory/contextMemory';
 import { IAgentContextRebuildService } from '#/agent/contextRebuild/contextRebuild';
 import { IAgentFullCompactionService } from '#/agent/fullCompaction/fullCompaction';
 import { IAgentMcpService } from '#/agent/mcp/mcp';
 import { IAgentPermissionModeService } from '#/agent/permissionMode/permissionMode';
+import { dynamicPromptKey, IDynamicPromptInjection } from '#/agent/profile/dynamicPrompt';
 import { IAgentProfileService } from '#/agent/profile/profile';
+import { IAgentStateService } from '#/agent/state/agentState';
+import { IMemoryStore, type MemoryStoreSnapshot } from '#/app/memory/memoryStore';
 import { ISessionContextSourceReloader } from '#/session/contextRebuild/contextSourceReloader';
 import { ISessionTodoService } from '#/session/todo/sessionTodo';
 import { DEFAULT_AGENT_PROFILE_NAME, normalizeAgentProfile } from '#/app/agentProfileCatalog/agentProfileCatalog';
 import { ISessionAgentProfileCatalog } from '#/session/sessionAgentProfileCatalog/sessionAgentProfileCatalog';
+import { IEventDispatcher } from '#/state/eventDispatcher';
 import { IWireService } from '#/wire/wire';
 import { appServices, InMemoryWireRecordPersistence, sessionServices, testAgent, type TestAgentContext } from '../../harness';
 
@@ -342,6 +347,210 @@ describe('context rebuild at the committed compaction boundary', () => {
     expect((await ctx.persistedWireRecords()).filter((record) => record.type === 'context_rebuild.preference'))
       .toEqual([expect.objectContaining({ enabled })]);
     expect(ctx.llmCalls).toHaveLength(0);
+  }, 30_000);
+
+  it('suppresses no-op native profile.bind across 100 unchanged restores and emits on real mutations', async () => {
+    const persistence = new InMemoryWireRecordPersistence();
+    let body = 'STABLE NATIVE BODY';
+    let tools: readonly string[] = ['Read', 'Write'];
+    let disallowedTools: readonly string[] = ['Bash'];
+    const reload = vi.fn(async () => ({ instructionsChanged: false, pluginsChanged: false }));
+    const create = () => {
+      const ctx = testAgent({ persistence, autoConfigure: false }, sessionServices((reg) => {
+        reg.defineInstance(ISessionContextSourceReloader, { _serviceBrand: undefined, reload });
+      }));
+      agents.push(ctx);
+      const role = normalizeAgentProfile({
+        name: DEFAULT_AGENT_PROFILE_NAME,
+        systemPrompt: () => body,
+        tools: [...tools],
+        disallowedTools: [...disallowedTools],
+      });
+      const catalog = ctx.get(ISessionAgentProfileCatalog);
+      vi.spyOn(catalog, 'get').mockImplementation((name) => name === role.name ? role : undefined);
+      vi.spyOn(catalog, 'getDefault').mockReturnValue(role);
+      ctx.get(IAgentContextRebuildService);
+      return ctx;
+    };
+
+    const initial = create();
+    const initialProfile = initial.get(IAgentProfileService);
+    await initialProfile.bind({ profile: DEFAULT_AGENT_PROFILE_NAME, model: 'mock-model', thinking: 'off' });
+    const initialGeneration = initialProfile.data().renderGeneration ?? 0;
+    expect(initialGeneration).toBeGreaterThan(0);
+    const initialTools = initialProfile.getActiveToolNames();
+    initial.mockNextResponse({ type: 'text', text: 'live response' });
+    await initial.rpc.prompt({ input: [{ type: 'text', text: 'baseline prompt' }] });
+    await initial.untilTurnEnd();
+    const initialDiagnostics = await initialProfile.getPromptDiagnostics();
+    const initialRequest = initial.llmCalls.at(-1)!;
+    await initial.get(IWireService).flush();
+    const initialBindCount = (await initial.persistedWireRecords()).filter((record) => record.type === 'profile.bind').length;
+    expect(initialBindCount).toBe(1);
+    expect(await initial.get(IEventDispatcher).saveReplayCheckpoint?.()).toBe(true);
+    await initial.dispose();
+
+    for (let index = 0; index < 100; index++) {
+      const reopened = create();
+      await reopened.restorePersisted();
+      const profile = reopened.get(IAgentProfileService);
+      expect(profile.data().renderGeneration).toBe(initialGeneration);
+      expect(profile.getActiveToolNames()).toEqual(initialTools);
+      if (index === 0 || index === 99) {
+        expect(await profile.getPromptDiagnostics()).toEqual(initialDiagnostics);
+      }
+      await reopened.get(IWireService).flush();
+      await reopened.dispose();
+    }
+
+    const afterUnchanged = create();
+    await afterUnchanged.restorePersisted();
+    const afterUnchangedBinds = (await afterUnchanged.persistedWireRecords()).filter((record) => record.type === 'profile.bind');
+    expect(afterUnchangedBinds).toHaveLength(initialBindCount);
+    expect(afterUnchanged.get(IAgentProfileService).data().renderGeneration).toBe(initialGeneration);
+    expect(afterUnchanged.get(IAgentProfileService).getActiveToolNames()).toEqual(initialTools);
+    afterUnchanged.mockNextResponse({ type: 'text', text: 'replayed response' });
+    await afterUnchanged.rpc.prompt({ input: [{ type: 'text', text: 'check request parity' }] });
+    await afterUnchanged.untilTurnEnd();
+    expect(afterUnchanged.llmCalls.at(-1)?.systemPrompt).toBe(initialRequest.systemPrompt);
+    expect(afterUnchanged.llmCalls.at(-1)?.tools).toEqual(initialRequest.tools);
+    await afterUnchanged.get(IWireService).flush();
+    await afterUnchanged.dispose();
+
+    body = 'MUTATED NATIVE BODY';
+    const afterBodyChange = create();
+    await afterBodyChange.restorePersisted();
+    expect(afterBodyChange.get(IAgentProfileService).data().renderGeneration).toBe(initialGeneration + 1);
+    expect(afterBodyChange.get(IAgentProfileService).getSystemPrompt()).toContain('MUTATED NATIVE BODY');
+    await afterBodyChange.get(IWireService).flush();
+    expect((await afterBodyChange.persistedWireRecords()).filter((record) => record.type === 'profile.bind')).toHaveLength(initialBindCount + 1);
+    await afterBodyChange.dispose();
+
+    disallowedTools = ['Bash', 'Edit'];
+    const afterPolicyChange = create();
+    await afterPolicyChange.restorePersisted();
+    expect(afterPolicyChange.get(IAgentProfileService).data().renderGeneration).toBe(initialGeneration + 2);
+    expect(afterPolicyChange.get(IAgentProfileService).data().disallowedTools).toEqual(['Bash', 'Edit']);
+    await afterPolicyChange.get(IWireService).flush();
+    expect((await afterPolicyChange.persistedWireRecords()).filter((record) => record.type === 'profile.bind')).toHaveLength(initialBindCount + 2);
+    await afterPolicyChange.dispose();
+
+    tools = ['Write', 'Read'];
+    const afterToolsChange = create();
+    await afterToolsChange.restorePersisted();
+    expect(afterToolsChange.get(IAgentProfileService).data().renderGeneration).toBe(initialGeneration + 3);
+    expect(afterToolsChange.get(IAgentProfileService).getActiveToolNames()).toEqual(['Write', 'Read']);
+    await afterToolsChange.get(IWireService).flush();
+    expect((await afterToolsChange.persistedWireRecords()).filter((record) => record.type === 'profile.bind')).toHaveLength(initialBindCount + 3);
+    await afterToolsChange.dispose();
+
+    const settled = create();
+    await settled.restorePersisted();
+    expect(settled.get(IAgentProfileService).data().renderGeneration).toBe(initialGeneration + 3);
+    await settled.get(IWireService).flush();
+    expect((await settled.persistedWireRecords()).filter((record) => record.type === 'profile.bind')).toHaveLength(initialBindCount + 3);
+  }, 60_000);
+
+  it('eliminates profile.dynamic_snapshot memory ping-pong across restore and step head while still refreshing changed memory', async () => {
+    const persistence = new InMemoryWireRecordPersistence();
+    let entries: MemoryStoreSnapshot['entries'] = [];
+    let generation = 'sqlite:1:1';
+    const reload = vi.fn(async () => ({ instructionsChanged: false, pluginsChanged: false }));
+    const create = () => {
+      const ctx = testAgent(
+        {
+          persistence,
+          autoConfigure: false,
+          initialConfig: { memory: { enabled: true, approval: 'auto', budget: 4_000, workspaces: {} } },
+        },
+        appServices((reg) => {
+          reg.definePartialInstance(IMemoryStore, {
+            onDidChange: Event.None as Event<import('#/app/memory/memoryStore').MemoryStoreChange>,
+            prepare: async () => undefined,
+            checkpoint: async () => generation,
+            snapshot: async (scopes): Promise<MemoryStoreSnapshot> => ({
+              generation,
+              entries: entries.filter((entry) => scopes.some((scope) => JSON.stringify(scope) === JSON.stringify(entry.scope))),
+            }),
+          });
+        }),
+        sessionServices((reg) => {
+          reg.defineInstance(ISessionContextSourceReloader, { _serviceBrand: undefined, reload });
+        }),
+      );
+      agents.push(ctx);
+      const role = normalizeAgentProfile({ name: DEFAULT_AGENT_PROFILE_NAME, systemPrompt: () => 'STABLE MEMORY AGENT' });
+      const catalog = ctx.get(ISessionAgentProfileCatalog);
+      vi.spyOn(catalog, 'get').mockImplementation((name) => name === role.name ? role : undefined);
+      vi.spyOn(catalog, 'getDefault').mockReturnValue(role);
+      ctx.get(IAgentContextRebuildService);
+      ctx.get(IDynamicPromptInjection);
+      return ctx;
+    };
+
+    entries = [{
+      id: 'm_storage_dedup',
+      type: 'reference',
+      title: 'Storage wire dedup invariant',
+      body: 'Always preserve authoritative memory projection during restore without ping-pong.',
+      revision: 'rev-1',
+      status: 'active',
+      pinned: false,
+      created: '2026-10-01T00:00:00Z',
+      updated: '2026-10-01T00:00:00Z',
+      source: { writer: 'import' },
+      reason: 'Storage wire dedup rule',
+      scope: { kind: 'global' },
+    }];
+
+    const first = create();
+    await first.get(IAgentProfileService).bind({ profile: DEFAULT_AGENT_PROFILE_NAME, model: 'mock-model', thinking: 'off' });
+    first.mockNextResponse({ type: 'text', text: 'acknowledged' });
+    await first.rpc.prompt({ input: [{ type: 'text', text: 'Review storage wire dedup invariant' }] });
+    await first.untilTurnEnd();
+    const initialSnapshot = first.get(IAgentStateService).get(dynamicPromptKey)!;
+    expect(initialSnapshot.context.memory).toContain('m_storage_dedup');
+    const initialInjections = first.get(IAgentContextMemoryService).get()
+      .filter((message) => message.origin?.kind === 'injection' && message.origin.variant === 'runtime_snapshot').length;
+    await first.get(IWireService).flush();
+    const baselineSnapshots = (await first.persistedWireRecords()).filter((record) => record.type === 'profile.dynamic_snapshot').length;
+    await first.dispose();
+
+    for (let cycle = 0; cycle < 3; cycle++) {
+      const reopened = create();
+      await reopened.restorePersisted();
+      expect(reopened.get(IAgentStateService).get(dynamicPromptKey)?.context.memory).toContain('m_storage_dedup');
+      await reopened.get(IAgentContextInjectorService).reconcileAllAtSafeBoundary();
+      const afterInjections = reopened.get(IAgentContextMemoryService).get()
+        .filter((message) => message.origin?.kind === 'injection' && message.origin.variant === 'runtime_snapshot').length;
+      expect(afterInjections).toBe(initialInjections);
+      await reopened.get(IWireService).flush();
+      expect((await reopened.persistedWireRecords()).filter((record) => record.type === 'profile.dynamic_snapshot')).toHaveLength(baselineSnapshots);
+      await reopened.dispose();
+    }
+
+    generation = 'sqlite:1:2';
+    entries = [...entries, {
+      id: 'm_storage_dedup_extra',
+      type: 'reference',
+      title: 'Storage wire dedup follow-up',
+      body: 'Additional saved memory matching storage wire dedup.',
+      revision: 'rev-2',
+      status: 'active',
+      pinned: false,
+      created: '2026-10-02T00:00:00Z',
+      updated: '2026-10-02T00:00:00Z',
+      source: { writer: 'import' },
+      reason: 'Follow-up storage wire dedup rule',
+      scope: { kind: 'global' },
+    }];
+
+    const refreshed = create();
+    await refreshed.restorePersisted();
+    expect(refreshed.get(IAgentStateService).get(dynamicPromptKey)?.context.memory).toContain('m_storage_dedup_extra');
+    await refreshed.get(IAgentContextInjectorService).reconcileAllAtSafeBoundary();
+    await refreshed.get(IWireService).flush();
+    expect((await refreshed.persistedWireRecords()).filter((record) => record.type === 'profile.dynamic_snapshot')).toHaveLength(baselineSnapshots + 1);
   }, 30_000);
 });
 

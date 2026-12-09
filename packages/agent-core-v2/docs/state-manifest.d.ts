@@ -4647,6 +4647,7 @@ export interface AgentStateSnapshot {
   // src/agent/profile/dynamicPrompt.ts
   // replayable · durable — folds: ProfileDynamicSnapshot
   'profile.dynamicSnapshot': {
+    content: string;
     enabled: boolean;
     revision: number;
     context: /* SystemPromptContext — packages/agent-core-v2/src/agent/profile/profile.ts */ {
@@ -4686,7 +4687,6 @@ export interface AgentStateSnapshot {
       readonly promptFields?: Readonly<Record<string, string>>;
       [key: string]: unknown;
     };
-    content: string;
     hash: string;
   } | undefined;
   // src/agent/profile/profileOps.ts

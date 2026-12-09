@@ -308,7 +308,7 @@ describe('AgentProfileService.applyProfile', () => {
     await writeFile(join(workDir, 'changed.txt'), 'new work');
     await svc.refreshSystemPrompt();
     expect(svc.data().systemPrompt).toBe(first);
-    expect(states.get(dynamicPromptKey)?.content).not.toContain('changed.txt');
+    expect(dynamicPromptSections(states.get(dynamicPromptKey)!.context)['workspace']).not.toContain('changed.txt');
     await injector.reconcileAllAtSafeBoundary();
     expect(host.get(IAgentContextMemoryService).get().slice(0, original.length)).toEqual(original);
     const messages = host.get(IAgentContextMemoryService).get().filter((message) => message.origin?.kind === 'injection' && message.origin.variant === 'runtime_snapshot');
@@ -1086,6 +1086,46 @@ describe('AgentProfileService.applyProfile', () => {
       expect(svc.data().systemPrompt).toBe('render:2');
     });
     change.dispose();
+  });
+
+  it('replays profile.dynamic_snapshot wire records and checkpoints with content omitted while producers still write content', async () => {
+    const { ctx: host, profile: svc } = buildContext();
+    const { IAgentStateService } = await import('#/agent/state/agentState');
+    const { IEventDispatcher } = await import('#/state/eventDispatcher');
+    const { event2FromRecord } = await import('#/app/event/event2');
+    const {
+      dynamicPromptContent,
+      dynamicPromptKey,
+      ProfileDynamicSnapshot,
+    } = await import('#/agent/profile/dynamicPrompt');
+    const { IWireService } = await import('#/wire/wire');
+
+    await svc.applyProfile(pluginProfile);
+    await host.get(IWireService).flush();
+    const persisted = (await host.persistedWireRecords()).filter((record) => record.type === 'profile.dynamic_snapshot');
+    expect(persisted.length).toBeGreaterThanOrEqual(1);
+    const latest = persisted.at(-1)!;
+    expect(typeof latest['content']).toBe('string');
+
+    const { content: _omitted, ...withoutContent } = latest;
+    void _omitted;
+    const decoded = event2FromRecord(ProfileDynamicSnapshot, withoutContent);
+    expect(decoded).toBeInstanceOf(ProfileDynamicSnapshot);
+    expect((decoded as InstanceType<typeof ProfileDynamicSnapshot>).content).toBeUndefined();
+
+    const expectedContent = dynamicPromptContent(withoutContent['context'] as Parameters<typeof dynamicPromptContent>[0]);
+    const parsedCheckpoint = dynamicPromptKey.replayable!.schema.safeParse({
+      enabled: withoutContent['enabled'],
+      revision: withoutContent['revision'],
+      context: withoutContent['context'],
+      hash: withoutContent['hash'],
+    });
+    expect(parsedCheckpoint.success).toBe(true);
+    expect(parsedCheckpoint.success ? parsedCheckpoint.data?.content : undefined).toBe(expectedContent);
+
+    await host.get(IEventDispatcher).dispatch(decoded!);
+    const folded = host.get(IAgentStateService).get(dynamicPromptKey);
+    expect(folded?.content).toBe(expectedContent);
   });
 
   it('skips plugin sections beyond the aggregate byte budget and warns once', async () => {
